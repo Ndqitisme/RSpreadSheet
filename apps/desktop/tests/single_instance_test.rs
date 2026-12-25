@@ -8,8 +8,10 @@
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+use rspreadsheet_desktop::single_instance::PIPE_NAME_PREFIX;
 use rspreadsheet_desktop::single_instance::{
-    PIPE_NAME_PREFIX, SingleInstanceOutcome, SingleInstancePayload, SingleInstanceServer,
+    SingleInstanceOutcome, SingleInstancePayload, SingleInstanceServer,
     default_pipe_name, forward_to_primary, try_acquire_or_forward,
 };
 

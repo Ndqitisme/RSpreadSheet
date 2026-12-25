@@ -17,8 +17,11 @@ mod common;
 
 use std::fs;
 use std::process::Command;
+#[cfg(windows)]
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(windows)]
+use std::time::Instant;
 
 use common::{PersistentTestDir, build_valid_vietnamese_biff8_xls};
 use futures_util::{SinkExt, StreamExt};
@@ -31,6 +34,7 @@ use rspreadsheet_desktop::ipc_router::{
     HostSideEffect, IpcResponse, IpcRouter, decode_base64, encode_base64,
 };
 use rspreadsheet_desktop::lan_server::sanitize_room_id_from_title;
+#[cfg(windows)]
 use rspreadsheet_desktop::single_instance::{
     PIPE_NAME_PREFIX, SingleInstanceOutcome, SingleInstancePayload, SingleInstanceServer,
     current_user_tag, forward_to_primary, try_acquire_or_forward,

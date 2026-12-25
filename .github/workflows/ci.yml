@@ -91,11 +91,11 @@ jobs:
           pnpm --filter @rspreadsheet/wasm run build:wasm
           pnpm --filter @rspreadsheet/wasm-xls run build:wasm
 
-      - name: Typecheck all NPM packages
-        run: pnpm -r run typecheck
-
       - name: Build all NPM packages and verify WASM assets
         run: pnpm -r run build
+
+      - name: Typecheck all NPM packages
+        run: pnpm -r run typecheck
 
       - name: Test all NPM packages
         run: pnpm -r run test

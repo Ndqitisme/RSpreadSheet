@@ -9,9 +9,12 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
 use crate::print_bridge::{DesktopPrintOrientation, DesktopPrintSetup};
 
 /// Default maximum time an unacknowledged `SharedBuffer` handle is kept alive before automatic `.Close()`.

@@ -2,6 +2,7 @@
 /target/
 **/target/
 **/pkg/
+!packages/*/src/pkg/
 **/*.rs.bk
 *.pdb
 *.wasm.map

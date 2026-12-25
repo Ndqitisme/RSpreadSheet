@@ -441,7 +441,7 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
     let protocol_roots = asset_roots.clone();
 
     // Warm Stone Light page background `(250, 248, 245, 255)` = `#FAF8F5` prevents white flash (`GD9`).
-    let mut builder = WebViewBuilder::new_with_web_context(&mut web_context)
+    let builder = WebViewBuilder::new_with_web_context(&mut web_context)
         .with_background_color((250, 248, 245, 255))
         .with_clipboard(true)
         .with_asynchronous_custom_protocol(
@@ -466,12 +466,12 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
         .with_url(CUSTOM_PROTOCOL_ENTRY_URL);
 
     #[cfg(windows)]
-    {
+    let builder = {
         use wry::{Theme, WebViewBuilderExtWindows};
-        builder = builder
+        builder
             .with_theme(Theme::Light)
-            .with_browser_extensions_enabled(false);
-    }
+            .with_browser_extensions_enabled(false)
+    };
 
     let webview = builder
         .build(&window)
