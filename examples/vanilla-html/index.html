@@ -1,0 +1,396 @@
+<!DOCTYPE html>
+<html lang="vi" data-rs-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RSpreadsheet — Vanilla HTML + WASM Example</title>
+  <link rel="stylesheet" href="../../packages/theme/dist/tokens.css" />
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      font-family: var(--rs-font-ui, "Segoe UI", system-ui, -apple-system, sans-serif);
+      background: var(--rs-bg-page, #faf8f5);
+      color: var(--rs-text-primary, #22252a);
+      overflow: hidden;
+    }
+
+    .app-shell {
+      display: flex;
+      flex-direction: column;
+      width: 100%;
+      height: 100%;
+    }
+
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 8px 14px;
+      border-bottom: 1px solid var(--rs-border, #e8e4de);
+      background: var(--rs-bg-surface, #ffffff);
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 600;
+      font-size: 14px;
+    }
+
+    .badge {
+      font-size: 12px;
+      font-weight: 500;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--rs-bg-subtle, #fbfaf8);
+      color: var(--rs-text-secondary, #565b62);
+      border: 1px solid var(--rs-border, #e8e4de);
+    }
+
+    .badge[data-state="ready"] {
+      color: #166534;
+      border-color: #bbf7d0;
+      background: #f0fdf4;
+    }
+
+    html[data-rs-theme="dark"] .badge[data-state="ready"] {
+      color: #86efac;
+      border-color: #166534;
+      background: #14532d;
+    }
+
+    .actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .btn {
+      appearance: none;
+      border: 1px solid var(--rs-border-strong, #d8d2c9);
+      background: var(--rs-bg-surface, #ffffff);
+      color: var(--rs-text-primary, #22252a);
+      border-radius: 6px;
+      padding: 6px 11px;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background-color 120ms ease, border-color 120ms ease;
+    }
+
+    .btn:hover {
+      background: var(--rs-bg-hover, #f4f1ec);
+    }
+
+    .btn-primary {
+      background: var(--rs-accent-strong, #1d6ad0);
+      border-color: var(--rs-accent-strong, #1d6ad0);
+      color: var(--rs-on-accent, #ffffff);
+    }
+
+    .btn-primary:hover {
+      background: var(--rs-accent-strong-hover, #1757b0);
+    }
+
+    .status-banner {
+      padding: 6px 14px;
+      font-size: 12.5px;
+      border-bottom: 1px solid var(--rs-border, #e8e4de);
+      background: var(--rs-bg-subtle, #fbfaf8);
+      color: var(--rs-text-secondary, #565b62);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .status-banner[data-tone="error"] {
+      background: var(--rs-error-soft, #fae8e8);
+      color: var(--rs-error, #be3b3b);
+      border-color: var(--rs-error, #be3b3b);
+    }
+
+    .workspace {
+      flex: 1 1 auto;
+      min-height: 0;
+      position: relative;
+    }
+
+    r-spreadsheet {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+  </style>
+
+  <!--
+    Import Map pointing directly to workspace `packages/*/dist/` outputs.
+    Run any static HTTP server from the repository root (see README.md),
+    then open: http://localhost:8080/examples/vanilla-html/
+  -->
+  <script type="importmap">
+  {
+    "imports": {
+      "@rspreadsheet/theme": "../../packages/theme/dist/index.js",
+      "@rspreadsheet/theme/palette": "../../packages/theme/dist/palette.js",
+      "@rspreadsheet/theme/icons": "../../packages/theme/dist/icons.js",
+      "@rspreadsheet/plugin-sdk": "../../packages/plugin-sdk/dist/index.js",
+      "@rspreadsheet/plugin-sdk/types": "../../packages/plugin-sdk/dist/types.js",
+      "@rspreadsheet/plugin-sdk/semver": "../../packages/plugin-sdk/dist/semver.js",
+      "@rspreadsheet/plugin-sdk/registry": "../../packages/plugin-sdk/dist/registry.js",
+      "@rspreadsheet/collab": "../../packages/collab/dist/index.js",
+      "@rspreadsheet/collab/client": "../../packages/collab/dist/client.js",
+      "@rspreadsheet/collab/protocol": "../../packages/collab/dist/protocol.js",
+      "@rspreadsheet/collab/storage": "../../packages/collab/dist/storage.js",
+      "@rspreadsheet/collab/types": "../../packages/collab/dist/types.js",
+      "@rspreadsheet/core": "../../packages/core/dist/index.js",
+      "@rspreadsheet/core/element": "../../packages/core/dist/element.js",
+      "@rspreadsheet/core/backend": "../../packages/core/dist/backend.js",
+      "@rspreadsheet/core/print": "../../packages/core/dist/print.js",
+      "@rspreadsheet/wasm": "../../packages/wasm/dist/index.js",
+      "@rspreadsheet/wasm-xls": "../../packages/wasm-xls/dist/index.js"
+    }
+  }
+  </script>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span>RSpreadsheet · Vanilla HTML</span>
+        <span id="engine-badge" class="badge">Đang nạp WASM...</span>
+      </div>
+      <div class="actions">
+        <input id="file-input" type="file" accept=".csv,.tsv,.xls,.xlsx" hidden />
+        <button id="btn-import" type="button" class="btn">Nhập .csv / .xls / .xlsx</button>
+        <button id="btn-export-xlsx" type="button" class="btn btn-primary">Xuất .xlsx</button>
+        <button id="btn-export-csv" type="button" class="btn">Xuất .csv</button>
+        <button id="btn-print" type="button" class="btn">Xem in / PDF</button>
+        <button id="btn-sample" type="button" class="btn">Nạp lại dữ liệu mẫu</button>
+        <button id="btn-theme" type="button" class="btn" aria-pressed="false">Chế độ Tối</button>
+      </div>
+    </header>
+
+    <div id="status-bar" class="status-banner" role="status" aria-live="polite">
+      <span id="status-text">Đang khởi tạo lõi tính toán WebAssembly (303 hàm Excel 365)...</span>
+      <span id="xls-note">Chunk .xls (BIFF8): chưa tải (tải lười khi mở tệp .xls)</span>
+    </div>
+
+    <main class="workspace">
+      <r-spreadsheet id="sheet" theme="light" locale="vi-VN" mode="sheet"></r-spreadsheet>
+    </main>
+  </div>
+
+  <script type="module">
+    import {
+      WasmBackendAdapter,
+      defineSpreadsheetElement,
+      detectSpreadsheetFormat,
+    } from '@rspreadsheet/core';
+    import {
+      WorkbookEngine,
+      loadWasmModule,
+    } from '@rspreadsheet/wasm';
+
+    defineSpreadsheetElement('r-spreadsheet');
+
+    const sheetEl = document.getElementById('sheet');
+    const engineBadge = document.getElementById('engine-badge');
+    const statusBar = document.getElementById('status-bar');
+    const statusText = document.getElementById('status-text');
+    const xlsNote = document.getElementById('xls-note');
+    const fileInput = document.getElementById('file-input');
+    const btnTheme = document.getElementById('btn-theme');
+
+    let currentTheme = 'light';
+
+    function setStatus(message, tone = 'info') {
+      statusText.textContent = message;
+      statusBar.dataset.tone = tone;
+    }
+
+    function downloadBytes(bytes, fileName, mimeType) {
+      const blob = new Blob([bytes], { type: mimeType });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = fileName;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+    }
+
+    /**
+     * Seeds a Vietnamese sales & pricing workbook exercising Excel 365 dynamic arrays
+     * (`XLOOKUP`, `FILTER`, `GROUPBY`, `LET`/`LAMBDA`) and `vi-VN` numeric formatting.
+     */
+    function seedSampleWorkbook(backend) {
+      const now = Date.now();
+      const rows = [
+        ['Mã SP', 'Tên sản phẩm', 'Khu vực', 'Số lượng', 'Đơn giá', 'Thành tiền'],
+        ['SP01', 'Cà phê Robusta', 'Miền Nam', '120', '185000', '=D2*E2'],
+        ['SP02', 'Trà Oolong', 'Miền Trung', '80', '240000', '=D3*E3'],
+        ['SP03', 'Hạt điều rang', 'Miền Nam', '65', '310000', '=D4*E4'],
+        ['SP04', 'Tiêu đen hữu cơ', 'Miền Bắc', '95', '195000', '=D5*E5'],
+        ['SP05', 'Mật ong hoa cà phê', 'Miền Trung', '50', '275000', '=D6*E6'],
+        ['', '', 'Tổng doanh thu', '=SUM(D2:D6)', '', '=SUM(F2:F6)'],
+      ];
+
+      for (let r = 0; r < rows.length; r += 1) {
+        const row = rows[r];
+        for (let c = 0; c < row.length; c += 1) {
+          if (row[c] !== '') {
+            backend.setCellInput(0, r, c, row[c], now);
+          }
+        }
+      }
+
+      // Excel 365: XLOOKUP
+      backend.setCellInput(0, 0, 7, 'Tra cứu XLOOKUP', now);
+      backend.setCellInput(0, 1, 7, 'Mã cần tra', now);
+      backend.setCellInput(0, 1, 8, 'SP03', now);
+      backend.setCellInput(0, 2, 7, 'Tên sản phẩm', now);
+      backend.setCellInput(0, 2, 8, '=XLOOKUP(I2,A2:A6,B2:B6,"Không thấy")', now);
+      backend.setCellInput(0, 3, 7, 'Đơn giá', now);
+      backend.setCellInput(0, 3, 8, '=XLOOKUP(I2,A2:A6,E2:E6,0)', now);
+
+      // Excel 365: LET + LAMBDA (chiết khấu bậc thang theo tổng doanh thu)
+      backend.setCellInput(0, 5, 7, 'LET + LAMBDA', now);
+      backend.setCellInput(0, 6, 7, 'Sau chiết khấu 5%', now);
+      backend.setCellInput(
+        0,
+        6,
+        8,
+        '=LET(tong,F7,chietKhau,LAMBDA(x,IF(x>=50000000,x*0.95,x)),chietKhau(tong))',
+        now,
+      );
+
+      // Excel 365: FILTER (lọc các dòng thuộc Miền Nam)
+      backend.setCellInput(0, 9, 0, 'FILTER · Miền Nam', now);
+      backend.setCellInput(0, 10, 0, '=FILTER(A2:F6,C2:C6="Miền Nam","Trống")', now);
+
+      // Excel 365: GROUPBY (tổng hợp doanh thu theo Khu vực)
+      backend.setCellInput(0, 9, 7, 'GROUPBY · Khu vực', now);
+      backend.setCellInput(0, 10, 7, '=GROUPBY(C2:C6,F2:F6,SUM)', now);
+    }
+
+    async function bootstrap() {
+      const wasmBinding = await loadWasmModule();
+      const fnCount = WorkbookEngine.supported_function_count();
+
+      // Lazy loader for legacy `.xls` (OLE2 BIFF8/BIFF5) — loaded ONLY when user imports a `.xls` file.
+      const xlsLazyLoader = async (ole2Bytes) => {
+        setStatus('Phát hiện tệp .xls cổ điển (OLE2) — đang tải lười @rspreadsheet/wasm-xls...');
+        const xlsMod = await import('@rspreadsheet/wasm-xls');
+        const xlsxBytes = await xlsMod.convertXlsToXlsx(ole2Bytes);
+        xlsNote.textContent = 'Chunk .xls (BIFF8): đã tải lười thành công';
+        return { kind: 'xlsx-bytes', bytes: xlsxBytes };
+      };
+
+      const backend = new WasmBackendAdapter({
+        localeId: 'vi-VN',
+        wasmModule: wasmBinding,
+        xlsLazyLoader,
+      });
+      await backend.init();
+
+      seedSampleWorkbook(backend);
+      sheetEl.backend = backend;
+
+      engineBadge.textContent = `WASM · ${fnCount} hàm Excel 365`;
+      engineBadge.dataset.state = 'ready';
+      setStatus(
+        `Sẵn sàng (locale vi-VN). Thử sửa ô I2 (SP01..SP05) hoặc số lượng ở cột D để xem XLOOKUP, FILTER, GROUPBY, LET/LAMBDA tính lại tức thì.`,
+      );
+
+      document.getElementById('btn-import').addEventListener('click', () => {
+        fileInput.click();
+      });
+
+      fileInput.addEventListener('change', async () => {
+        const file = fileInput.files?.[0];
+        fileInput.value = '';
+        if (!file) return;
+        try {
+          const bytes = new Uint8Array(await file.arrayBuffer());
+          const detected = detectSpreadsheetFormat(bytes);
+          await sheetEl.loadBytes(bytes, false);
+          setStatus(
+            `Đã mở "${file.name}" (${bytes.byteLength.toLocaleString('vi-VN')} byte, nhận diện magic bytes: ${detected.toUpperCase()}).`,
+          );
+        } catch (err) {
+          setStatus(`Lỗi mở tệp "${file.name}": ${err instanceof Error ? err.message : String(err)}`, 'error');
+        }
+      });
+
+      document.getElementById('btn-export-xlsx').addEventListener('click', async () => {
+        try {
+          const bytes = await sheetEl.saveXlsx();
+          downloadBytes(
+            bytes,
+            'rspreadsheet-sample.xlsx',
+            'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          );
+          setStatus(`Đã xuất rspreadsheet-sample.xlsx (${bytes.byteLength.toLocaleString('vi-VN')} byte).`);
+        } catch (err) {
+          setStatus(`Lỗi xuất .xlsx: ${err instanceof Error ? err.message : String(err)}`, 'error');
+        }
+      });
+
+      document.getElementById('btn-export-csv').addEventListener('click', async () => {
+        try {
+          const bytes = await sheetEl.saveCsv(undefined, 0x2c, true);
+          downloadBytes(bytes, 'rspreadsheet-sample.csv', 'text/csv;charset=utf-8');
+          setStatus(`Đã xuất rspreadsheet-sample.csv (${bytes.byteLength.toLocaleString('vi-VN')} byte, UTF-8 BOM).`);
+        } catch (err) {
+          setStatus(`Lỗi xuất .csv: ${err instanceof Error ? err.message : String(err)}`, 'error');
+        }
+      });
+
+      document.getElementById('btn-print').addEventListener('click', () => {
+        sheetEl.openPrintPreview();
+      });
+
+      document.getElementById('btn-sample').addEventListener('click', async () => {
+        const fresh = new WasmBackendAdapter({
+          localeId: 'vi-VN',
+          wasmModule: wasmBinding,
+          xlsLazyLoader,
+        });
+        await fresh.init();
+        seedSampleWorkbook(fresh);
+        sheetEl.backend = fresh;
+        setStatus('Đã nạp lại bảng tính mẫu Excel 365 (XLOOKUP, FILTER, GROUPBY, LET/LAMBDA).');
+      });
+
+      btnTheme.addEventListener('click', () => {
+        currentTheme = currentTheme === 'light' ? 'dark' : 'light';
+        document.documentElement.dataset.rsTheme = currentTheme;
+        sheetEl.setTheme(currentTheme);
+        btnTheme.textContent = currentTheme === 'dark' ? 'Chế độ Sáng' : 'Chế độ Tối';
+        btnTheme.setAttribute('aria-pressed', String(currentTheme === 'dark'));
+      });
+    }
+
+    bootstrap().catch((err) => {
+      engineBadge.textContent = 'Lỗi nạp WASM';
+      setStatus(
+        `Không khởi tạo được @rspreadsheet/wasm: ${err instanceof Error ? err.message : String(err)}. Hãy chạy static HTTP server từ thư mục gốc repo (không mở trực tiếp qua file://).`,
+        'error',
+      );
+    });
+  </script>
+</body>
+</html>

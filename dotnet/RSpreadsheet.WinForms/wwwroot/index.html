@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RSpreadsheet</title>
+  <link rel="stylesheet" href="/assets/theme/tokens.css" />
+  <script type="importmap">
+  {
+    "imports": {
+      "@rspreadsheet/theme": "/assets/theme/index.js",
+      "@rspreadsheet/theme/palette": "/assets/theme/palette.js",
+      "@rspreadsheet/theme/icons": "/assets/theme/icons.js",
+      "@rspreadsheet/plugin-sdk": "/assets/plugin-sdk/index.js",
+      "@rspreadsheet/plugin-sdk/types": "/assets/plugin-sdk/types.js",
+      "@rspreadsheet/plugin-sdk/semver": "/assets/plugin-sdk/semver.js",
+      "@rspreadsheet/plugin-sdk/registry": "/assets/plugin-sdk/registry.js",
+      "@rspreadsheet/collab": "/assets/collab/index.js",
+      "@rspreadsheet/collab/client": "/assets/collab/client.js",
+      "@rspreadsheet/collab/protocol": "/assets/collab/protocol.js",
+      "@rspreadsheet/collab/storage": "/assets/collab/storage.js",
+      "@rspreadsheet/collab/types": "/assets/collab/types.js",
+      "@rspreadsheet/core": "/assets/core/index.js",
+      "@rspreadsheet/core/element": "/assets/core/element.js",
+      "@rspreadsheet/core/backend": "/assets/core/backend.js",
+      "@rspreadsheet/core/print": "/assets/core/print.js",
+      "@rspreadsheet/wasm": "/assets/wasm/index.js",
+      "@rspreadsheet/wasm-xls": "/assets/wasm-xls/index.js"
+    }
+  }
+  </script>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: var(--rs-bg-page, #FAF8F5);
+      color: var(--rs-text-primary, #22252A);
+      font-family: var(--rs-font-ui, 'Inter', 'Be Vietnam Pro', 'Segoe UI', system-ui, sans-serif);
+    }
+
+    #rs-app-shell {
+      width: 100%;
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+    }
+
+    #rs-host {
+      display: block;
+      width: 100%;
+      height: 100%;
+      flex: 1 1 auto;
+      min-height: 0;
+    }
+
+    #rs-print-host {
+      display: none;
+      width: 100%;
+      min-height: 100%;
+      background: #FFFFFF;
+      color: #22252A;
+    }
+
+    html.rs-print-mode,
+    html.rs-print-mode body {
+      overflow: visible !important;
+      background: #FFFFFF !important;
+      color: #22252A !important;
+      color-scheme: light !important;
+      height: auto !important;
+    }
+
+    html.rs-print-mode #rs-app-shell {
+      display: none !important;
+    }
+
+    html.rs-print-mode #rs-print-host {
+      display: block !important;
+    }
+
+    @media print {
+      html, body {
+        overflow: visible !important;
+        height: auto !important;
+      }
+      html[data-rs-print-light="true"],
+      html[data-rs-print-light="true"] body {
+        background: #FFFFFF !important;
+        color: #22252A !important;
+        color-scheme: light !important;
+      }
+      #rs-app-shell {
+        display: none !important;
+      }
+      #rs-print-host {
+        display: block !important;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div id="rs-app-shell">
+    <r-spreadsheet id="rs-host" theme="light" locale="vi-VN" mode="sheet"></r-spreadsheet>
+  </div>
+  <div id="rs-print-host" aria-hidden="true"></div>
+  <script type="module" src="/host-bridge.js"></script>
+</body>
+</html>

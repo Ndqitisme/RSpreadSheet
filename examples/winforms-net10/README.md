@@ -1,0 +1,29 @@
+# C# WinForms Sample (`examples/winforms-net10`)
+
+Ứng dụng Windows Forms (.NET 8 / .NET 10) nhúng trực tiếp `RSpreadsheetControl` từ `RSpreadsheet.WinForms` (đã tích hợp sẵn cả 2 chunk WASM `@rspreadsheet/wasm` 303 hàm Excel 365 và `@rspreadsheet/wasm-xls` tải lười `.xls` BIFF8/BIFF5).
+
+## Tính năng minh họa
+
+- Nhúng `RSpreadsheetControl` (`Dock = DockStyle.Fill`) với `Culture = "vi-VN"`, hỗ trợ chuyển đổi nóng `RSpreadsheetTheme.Light` / `RSpreadsheetTheme.Dark`.
+- Nạp dữ liệu mẫu & công thức Excel 365 (`SUM`, `XLOOKUP`) thông qua `SetCellInputAsync`.
+- Mở tệp `.xlsx`/`.xls`/`.csv` không sao chép thừa qua WebView2 `CoreWebView2SharedBuffer` (`LoadFileAsync`).
+- Lưu `.xlsx` (`ExportXlsxBytesAsync`), xuất `.csv` UTF-8 BOM (`ExportCsvAsync`), xuất PDF Vector nền giấy trắng (`PrintToPdfAsync`), mở hộp thoại in Windows (`ShowPrintDialogAsync`).
+- Kết nối cộng tác mạng LAN `RSWS v1` bằng mã PIN 6 số (`ConnectCollabAsync` / `DisconnectCollabAsync`).
+
+## Biên dịch & chạy
+
+Từ thư mục gốc repo `RSpreadsheet` (đảm bảo đã chạy `pnpm build` trước đó để có asset web trong `packages/*/dist`):
+
+```bash
+# Biên dịch kiểm chứng Release (net10.0-windows)
+dotnet build examples/winforms-net10/RSpreadsheetSample.csproj -c Release
+
+# Chạy trên Windows
+dotnet run --project examples/winforms-net10/RSpreadsheetSample.csproj
+```
+
+Khi dùng ngoài monorepo, thay `<ProjectReference>` trong `RSpreadsheetSample.csproj` bằng gói NuGet:
+
+```xml
+<PackageReference Include="RSpreadsheet.WinForms" Version="0.1.0" />
+```

@@ -1,0 +1,24 @@
+//! OpenXML (`.xlsx` / `.xlsm`) reader, writer, formula prefix normalizer, shared-formula translator,
+//! stylesheet codec, and `xl/metadata.xml` (`XLDAPR`) merger.
+
+pub mod metadata;
+pub mod prefix;
+pub mod reader;
+pub mod shared_formula;
+pub mod styles;
+pub mod writer;
+pub mod xml_util;
+
+pub use metadata::{
+    CONTENT_TYPE_SHEET_METADATA, OpcRelationship, ParsedMetadataInfo, REL_TYPE_SHEET_METADATA,
+    XDA_NAMESPACE, XLDAPR_EXT_URI, XLDAPR_METADATA_NAME, build_or_merge_xldapr_metadata,
+    parse_metadata_xml, parse_rels_xml, resolve_opc_target, write_rels_xml,
+};
+pub use prefix::{ensure_openxml_formula_prefixes, strip_openxml_formula_prefixes};
+pub use reader::read_xlsx_bytes;
+pub use shared_formula::translate_shared_formula;
+pub use styles::{
+    ColorPalette, DEFAULT_OFFICE_THEME_COLORS, ParsedStylesheet, STANDARD_INDEXED_COLORS,
+    apply_openxml_tint, parse_styles_xml, write_styles_xml,
+};
+pub use writer::write_xlsx_bytes;

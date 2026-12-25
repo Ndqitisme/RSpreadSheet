@@ -1,0 +1,679 @@
+//! `[MS-XLSX]` OpenXML formula prefix normalizer (`_xlfn.`, `_xlws.`, `_xlpm.`) and stripper.
+//!
+//! Synchronized 100% 1-to-1 with `rspreadsheet-calc::xlfn::openxml_function_prefix` (`B9`):
+//! - On `.xlsx` import, `_xlfn.`, `_xlws.`, and `_xlpm.` prefixes are cleanly removed outside
+//!   string literals (`"..."`), quoted sheet names (`'...'`), and structured table references (`[...]`)
+//!   so users always see clean formulas like `=FILTER(A2:B10, LET(x, B2:B10, x > 5))`.
+//! - On `.xlsx` export, modern Excel 2010–365 functions automatically receive their mandated
+//!   `_xlfn.` or `_xlfn._xlws.` (`FILTER`, `SORT`, `PY`) prefix (deduplicating any stacked prefixes),
+//!   and `LET` / `LAMBDA` lexical parameters automatically receive `_xlpm.` at declaration sites,
+//!   value reference sites (including range endpoints `a:b` / `a.:.b`), and callable invocation sites
+//!   (`fn(5)`) without touching structured table names (`t[Col]`) or `[A)B]` column brackets.
+
+use std::collections::HashSet;
+
+#[inline]
+fn is_ident_start(ch: char) -> bool {
+    ch.is_alphabetic() || ch == '_' || ch == '\\'
+}
+
+#[inline]
+fn is_ident_continue(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '_' | '.' | '\\')
+}
+
+/// Scans an identifier starting at `start` (where `src[start..]` begins with `is_ident_start`),
+/// stopping before any `.` that starts an Excel 365 `TRIMRANGE` operator (`.:` or `.:.`).
+fn scan_formula_ident(src: &str, start: usize) -> usize {
+    let bytes = src.as_bytes();
+    let Some(first) = src[start..].chars().next() else {
+        return start;
+    };
+    let mut i = start + first.len_utf8();
+    while i < bytes.len() {
+        let Some(c2) = src[i..].chars().next() else {
+            break;
+        };
+        if c2 == '.' && bytes.get(i + 1) == Some(&b':') {
+            break;
+        }
+        if is_ident_continue(c2) {
+            i += c2.len_utf8();
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+/// Advances past a structured reference `[...]` starting at `open_idx` (`bytes[open_idx] == b'['`),
+/// respecting nested brackets `[[#Data],[Col]]` and Excel single-quote escapes (`']`, `'[`, `')`, `''`).
+pub(crate) fn skip_structured_ref_brackets(src: &str, open_idx: usize) -> usize {
+    let bytes = src.as_bytes();
+    let mut i = open_idx + 1;
+    let mut depth = 1usize;
+    while i < bytes.len() && depth > 0 {
+        if bytes[i] == b'\'' && i + 1 < bytes.len() {
+            i += 1;
+            i += src[i..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        }
+        match bytes[i] {
+            b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b']' => {
+                depth -= 1;
+                i += 1;
+            }
+            _ => {
+                i += src[i..].chars().next().map_or(1, char::len_utf8);
+            }
+        }
+    }
+    i
+}
+
+/// Functions mandated by `[MS-XLSX]` §2.3.2.1 to carry the compound `_xlfn._xlws.` prefix.
+/// Synchronized 1-to-1 with `rspreadsheet-calc::xlfn::openxml_function_prefix`.
+fn needs_xlfn_xlws_prefix(upper_name: &str) -> bool {
+    matches!(upper_name, "FILTER" | "SORT" | "PY")
+}
+
+/// Functions mandated by `[MS-XLSX]` §2.3.2 to carry the `_xlfn.` prefix.
+/// Synchronized 1-to-1 with `rspreadsheet-calc::xlfn::openxml_function_prefix` (`102` functions).
+fn needs_xlfn_prefix(upper_name: &str) -> bool {
+    matches!(
+        upper_name,
+        "XLOOKUP"
+            | "XMATCH"
+            | "SORTBY"
+            | "UNIQUE"
+            | "SEQUENCE"
+            | "RANDARRAY"
+            | "VSTACK"
+            | "HSTACK"
+            | "TOCOL"
+            | "TOROW"
+            | "WRAPROWS"
+            | "WRAPCOLS"
+            | "TAKE"
+            | "DROP"
+            | "CHOOSEROWS"
+            | "CHOOSECOLS"
+            | "EXPAND"
+            | "TRIMRANGE"
+            | "SINGLE"
+            | "ANCHORARRAY"
+            | "FORMULATEXT"
+            | "SHEET"
+            | "SHEETS"
+            | "LET"
+            | "LAMBDA"
+            | "MAP"
+            | "REDUCE"
+            | "SCAN"
+            | "MAKEARRAY"
+            | "BYROW"
+            | "BYCOL"
+            | "ISOMITTED"
+            | "GROUPBY"
+            | "PIVOTBY"
+            | "PERCENTOF"
+            | "TEXTSPLIT"
+            | "TEXTJOIN"
+            | "TEXTBEFORE"
+            | "TEXTAFTER"
+            | "CONCAT"
+            | "NUMBERVALUE"
+            | "UNICHAR"
+            | "UNICODE"
+            | "ARRAYTOTEXT"
+            | "VALUETOTEXT"
+            | "REGEXTEST"
+            | "REGEXEXTRACT"
+            | "REGEXREPLACE"
+            | "IFS"
+            | "SWITCH"
+            | "XOR"
+            | "IFNA"
+            | "ISFORMULA"
+            | "MINIFS"
+            | "MAXIFS"
+            | "MODE.SNGL"
+            | "MODE.MULT"
+            | "PERCENTILE.INC"
+            | "PERCENTILE.EXC"
+            | "QUARTILE.INC"
+            | "QUARTILE.EXC"
+            | "RANK.EQ"
+            | "RANK.AVG"
+            | "STDEV.S"
+            | "STDEV.P"
+            | "VAR.S"
+            | "VAR.P"
+            | "COVARIANCE.P"
+            | "COVARIANCE.S"
+            | "AGGREGATE"
+            | "CEILING.MATH"
+            | "CEILING.PRECISE"
+            | "FLOOR.MATH"
+            | "FLOOR.PRECISE"
+            | "COT"
+            | "COTH"
+            | "CSC"
+            | "CSCH"
+            | "SEC"
+            | "SECH"
+            | "ACOT"
+            | "ACOTH"
+            | "COMBINA"
+            | "PERMUTATIONA"
+            | "BASE"
+            | "DECIMAL"
+            | "BITAND"
+            | "BITOR"
+            | "BITXOR"
+            | "BITLSHIFT"
+            | "BITRSHIFT"
+            | "MUNIT"
+            | "ARABIC"
+            | "FORECAST.LINEAR"
+            | "NORM.S.DIST"
+            | "NORM.S.INV"
+            | "NORM.DIST"
+            | "NORM.INV"
+            | "DAYS"
+            | "ISOWEEKNUM"
+            | "PDURATION"
+            | "RRI"
+    )
+}
+
+/// Strips leading `'='` and removes `_xlfn.`, `_xlws.`, and `_xlpm.` identifier prefixes outside
+/// string literals (`"..."`), single-quoted sheet names (`'...'`), and structured references (`[...]`).
+pub fn strip_openxml_formula_prefixes(raw_xml_formula: &str) -> String {
+    let src = raw_xml_formula.strip_prefix('=').unwrap_or(raw_xml_formula);
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+    let bytes = src.as_bytes();
+
+    while i < bytes.len() {
+        let Some(ch) = src[i..].chars().next() else {
+            break;
+        };
+        if ch == '"' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'"' {
+                    i += 1;
+                    if i < bytes.len() && bytes[i] == b'"' {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += src[i..].chars().next().map_or(1, char::len_utf8);
+            }
+            out.push_str(&src[start..i]);
+            continue;
+        }
+        if ch == '\'' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    i += 1;
+                    if i < bytes.len() && bytes[i] == b'\'' {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += src[i..].chars().next().map_or(1, char::len_utf8);
+            }
+            out.push_str(&src[start..i]);
+            continue;
+        }
+        if ch == '[' {
+            let end = skip_structured_ref_brackets(src, i);
+            out.push_str(&src[i..end]);
+            i = end;
+            continue;
+        }
+
+        if is_ident_start(ch) {
+            let start = i;
+            i = scan_formula_ident(src, start);
+            let ident = &src[start..i];
+            out.push_str(strip_ident_prefixes(ident));
+            continue;
+        }
+
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+fn strip_ident_prefixes(mut ident: &str) -> &str {
+    while ident.len() > 6
+        && (ident[..6].eq_ignore_ascii_case("_xlfn.")
+            || ident[..6].eq_ignore_ascii_case("_xlws.")
+            || ident[..6].eq_ignore_ascii_case("_xlpm."))
+    {
+        ident = &ident[6..];
+    }
+    ident
+}
+
+fn strip_xlpm_prefixes(mut ident: &str) -> (&str, bool) {
+    let mut stripped = false;
+    while ident.len() > 6 && ident[..6].eq_ignore_ascii_case("_xlpm.") {
+        ident = &ident[6..];
+        stripped = true;
+    }
+    (ident, stripped)
+}
+
+/// Ensures an OpenXML `<f>` formula string:
+/// 1. Has NO leading `'='` (which would cause Excel to display a File Repair dialog).
+/// 2. Prefixes modern Excel functions with `_xlfn.` or `_xlfn._xlws.` (deduplicating stacked prefixes).
+/// 3. Prefixes `LET(...)` and `LAMBDA(...)` parameter declarations, value references (including `a:b`
+///    and `a.:.b`), and callable parameter invocations (`fn(5)`) with `_xlpm.`.
+pub fn ensure_openxml_formula_prefixes(formula_src: &str) -> String {
+    let trimmed = formula_src.trim_start();
+    let core = trimmed.strip_prefix('=').unwrap_or(trimmed);
+    let active_params: HashSet<String> = HashSet::new();
+    rewrite_expr_with_scope(core, &active_params)
+}
+
+fn rewrite_expr_with_scope(src: &str, scope_params: &HashSet<String>) -> String {
+    let mut out = String::with_capacity(src.len() + 16);
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let Some(ch) = src[i..].chars().next() else {
+            break;
+        };
+
+        if ch == '"' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'"' {
+                    i += 1;
+                    if i < bytes.len() && bytes[i] == b'"' {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += src[i..].chars().next().map_or(1, char::len_utf8);
+            }
+            out.push_str(&src[start..i]);
+            continue;
+        }
+
+        if ch == '\'' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    i += 1;
+                    if i < bytes.len() && bytes[i] == b'\'' {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += src[i..].chars().next().map_or(1, char::len_utf8);
+            }
+            out.push_str(&src[start..i]);
+            continue;
+        }
+
+        if ch == '[' {
+            let end = skip_structured_ref_brackets(src, i);
+            out.push_str(&src[i..end]);
+            i = end;
+            continue;
+        }
+
+        if is_ident_start(ch) {
+            let prev_byte = if i > 0 { Some(bytes[i - 1]) } else { None };
+            let start = i;
+            i = scan_formula_ident(src, start);
+            let ident = &src[start..i];
+            let next_non_ws = src[i..].bytes().find(|b| !b.is_ascii_whitespace());
+
+            // Check if this identifier is a callable invocation `NAME(...)`.
+            if next_non_ws == Some(b'(') && prev_byte != Some(b'!') {
+                let bare = strip_ident_prefixes(ident);
+                let bare_upper = bare.to_ascii_uppercase();
+
+                // Special lexical scoping for `LET(...)` and `LAMBDA(...)` (`_xlpm.`).
+                if bare_upper == "LET" || bare_upper == "LAMBDA" {
+                    if let Some((open_idx, close_idx)) = find_matching_call_parens(src, i) {
+                        let inner = &src[open_idx + 1..close_idx];
+                        let rewritten_call =
+                            rewrite_let_or_lambda(&bare_upper, inner, scope_params);
+                        out.push_str(&rewritten_call);
+                        i = close_idx + 1;
+                        continue;
+                    }
+                }
+
+                // Scoped `LET`/`LAMBDA` callable variable invocation (e.g. `LET(fn, LAMBDA(v, v*2), fn(5))`).
+                if scope_params.contains(&bare_upper)
+                    || (ident.len() > 6 && ident[..6].eq_ignore_ascii_case("_xlpm."))
+                {
+                    out.push_str("_xlpm.");
+                    out.push_str(bare);
+                    continue;
+                }
+
+                out.push_str(&prefix_function_ident(ident, bare, &bare_upper));
+                continue;
+            }
+
+            // Otherwise, check if `ident` is a scoped `LET`/`LAMBDA` parameter reference.
+            // Must NOT touch:
+            // - Sheet-qualified reference RHS (`Sheet1!x` -> `prev_byte == Some(b'!')`)
+            // - Explicit `$`-anchored cell/column (`$X:$Y` -> `prev_byte == Some(b'$')`)
+            // - Unquoted sheet prefix (`x!A1` -> `next_non_ws == Some(b'!')`)
+            // - 3D sheet span start (`Sheet1:Sheet3!A1` -> `next_non_ws == Some(b':') && is_3d_sheet_colon(...)`)
+            // - Structured table name (`t[Col]` -> `next_non_ws == Some(b'[')`)
+            let is_non_param_syntax = prev_byte == Some(b'!')
+                || prev_byte == Some(b'$')
+                || next_non_ws == Some(b'!')
+                || next_non_ws == Some(b'[')
+                || (next_non_ws == Some(b':') && is_3d_sheet_colon(&src[i..]));
+
+            if !is_non_param_syntax {
+                let (bare_param, had_xlpm) = strip_xlpm_prefixes(ident);
+                let upper = bare_param.to_ascii_uppercase();
+                if had_xlpm || scope_params.contains(&upper) {
+                    out.push_str("_xlpm.");
+                    out.push_str(bare_param);
+                    continue;
+                }
+            }
+
+            out.push_str(ident);
+            continue;
+        }
+
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+/// Checks if `rest` (starting right after the first identifier, where the next non-whitespace byte
+/// is `':'`) forms a 3D sheet span `:SheetEnd!`.
+fn is_3d_sheet_colon(rest: &str) -> bool {
+    let trimmed = rest.trim_start();
+    let Some(after_colon) = trimmed.strip_prefix(':') else {
+        return false;
+    };
+    let after_ws = after_colon.trim_start();
+    let Some(first) = after_ws.chars().next() else {
+        return false;
+    };
+    if !is_ident_start(first) {
+        return false;
+    }
+    let end = scan_formula_ident(after_ws, 0);
+    after_ws[end..].trim_start().starts_with('!')
+}
+
+fn prefix_function_ident(raw_ident: &str, bare: &str, bare_upper: &str) -> String {
+    if needs_xlfn_xlws_prefix(bare_upper) {
+        format!("_xlfn._xlws.{bare}")
+    } else if needs_xlfn_prefix(bare_upper) {
+        format!("_xlfn.{bare}")
+    } else {
+        // Deduplicate any stacked `_xlfn.` / `_xlws.` prefixes on unrecognized future functions
+        // while keeping standard ECMA-376 functions (`SUM`, `WORKDAY.INTL`, etc.) unprefixed.
+        let mut cur = raw_ident;
+        let mut saw_xlfn = false;
+        let mut saw_xlws = false;
+        while cur.len() > 6 {
+            if cur[..6].eq_ignore_ascii_case("_xlfn.") {
+                saw_xlfn = true;
+                cur = &cur[6..];
+            } else if cur[..6].eq_ignore_ascii_case("_xlws.") {
+                saw_xlws = true;
+                cur = &cur[6..];
+            } else {
+                break;
+            }
+        }
+        if saw_xlws {
+            format!("_xlfn._xlws.{cur}")
+        } else if saw_xlfn {
+            format!("_xlfn.{cur}")
+        } else {
+            raw_ident.to_string()
+        }
+    }
+}
+
+fn find_matching_call_parens(src: &str, after_ident: usize) -> Option<(usize, usize)> {
+    let bytes = src.as_bytes();
+    let mut i = after_ident;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= bytes.len() || bytes[i] != b'(' {
+        return None;
+    }
+    let open_idx = i;
+    i += 1;
+    let mut depth = 1usize;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        if i < bytes.len() && bytes[i] == b'"' {
+                            i += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'\'' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\'' {
+                        i += 1;
+                        if i < bytes.len() && bytes[i] == b'\'' {
+                            i += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'[' => {
+                // Skip structured table reference `[A)B]` so embedded `(` or `)` never corrupts call depth!
+                i = skip_structured_ref_brackets(src, i);
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((open_idx, i));
+                }
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn split_top_level_args(inner: &str) -> Vec<&str> {
+    let bytes = inner.as_bytes();
+    let mut args = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut paren_depth = 0usize;
+    let mut brace_depth = 0usize;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        if i < bytes.len() && bytes[i] == b'"' {
+                            i += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'\'' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\'' {
+                        i += 1;
+                        if i < bytes.len() && bytes[i] == b'\'' {
+                            i += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'[' => {
+                i = skip_structured_ref_brackets(inner, i);
+            }
+            b'(' => {
+                paren_depth += 1;
+                i += 1;
+            }
+            b')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                i += 1;
+            }
+            b'{' => {
+                brace_depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                i += 1;
+            }
+            b',' if paren_depth == 0 && brace_depth == 0 => {
+                args.push(&inner[start..i]);
+                i += 1;
+                start = i;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    args.push(&inner[start..]);
+    args
+}
+
+fn extract_clean_param_name(arg: &str) -> Option<(&str, String)> {
+    let trimmed = arg.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (bare, _) = strip_xlpm_prefixes(trimmed);
+    let mut chars = bare.chars();
+    let first = chars.next()?;
+    if !is_ident_start(first) {
+        return None;
+    }
+    if !chars.all(is_ident_continue) {
+        return None;
+    }
+    Some((bare, bare.to_ascii_uppercase()))
+}
+
+fn format_param_decl(raw_arg: &str, bare_name: &str) -> String {
+    let leading_ws_len = raw_arg.len() - raw_arg.trim_start().len();
+    let trailing_ws_len = raw_arg.len() - raw_arg.trim_end().len();
+    let leading = &raw_arg[..leading_ws_len];
+    let trailing = &raw_arg[raw_arg.len() - trailing_ws_len..];
+    format!("{leading}_xlpm.{bare_name}{trailing}")
+}
+
+fn rewrite_let_or_lambda(
+    func_upper: &str,
+    inner: &str,
+    outer_params: &HashSet<String>,
+) -> String {
+    let args = split_top_level_args(inner);
+    let mut local_scope = outer_params.clone();
+    let mut rewritten_args = Vec::with_capacity(args.len());
+
+    if func_upper == "LET" && args.len() >= 3 && args.len() % 2 == 1 {
+        let pair_count = (args.len() - 1) / 2;
+        for p in 0..pair_count {
+            let name_arg = args[2 * p];
+            let val_arg = args[2 * p + 1];
+            // Value expression for `p` sees outer params + previously bound LET variables `0..p`.
+            let rewritten_val = rewrite_expr_with_scope(val_arg, &local_scope);
+            if let Some((bare, upper)) = extract_clean_param_name(name_arg) {
+                rewritten_args.push(format_param_decl(name_arg, bare));
+                rewritten_args.push(rewritten_val);
+                local_scope.insert(upper);
+            } else {
+                rewritten_args.push(rewrite_expr_with_scope(name_arg, &local_scope));
+                rewritten_args.push(rewritten_val);
+            }
+        }
+        let body_arg = args[args.len() - 1];
+        rewritten_args.push(rewrite_expr_with_scope(body_arg, &local_scope));
+        return format!("_xlfn.LET({})", rewritten_args.join(","));
+    }
+
+    if func_upper == "LAMBDA" && !args.is_empty() {
+        for &param_arg in &args[..args.len() - 1] {
+            if let Some((bare, upper)) = extract_clean_param_name(param_arg) {
+                rewritten_args.push(format_param_decl(param_arg, bare));
+                local_scope.insert(upper);
+            } else {
+                rewritten_args.push(rewrite_expr_with_scope(param_arg, &local_scope));
+            }
+        }
+        let body_arg = args[args.len() - 1];
+        rewritten_args.push(rewrite_expr_with_scope(body_arg, &local_scope));
+        return format!("_xlfn.LAMBDA({})", rewritten_args.join(","));
+    }
+
+    // Fallback for malformed arity: still prefix `_xlfn.LET`/`_xlfn.LAMBDA` and rewrite inner args.
+    for arg in args {
+        rewritten_args.push(rewrite_expr_with_scope(arg, &local_scope));
+    }
+    format!("_xlfn.{func_upper}({})", rewritten_args.join(","))
+}

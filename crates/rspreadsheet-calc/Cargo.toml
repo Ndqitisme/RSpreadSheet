@@ -1,0 +1,13 @@
+[package]
+name = "rspreadsheet-calc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Formula lexer/parser, stable-ID AST, incremental dirty-subgraph DAG evaluator, dynamic array spill engine, and Excel 365 function library for RSpreadsheet."
+
+[dependencies]
+rspreadsheet-model = { path = "../rspreadsheet-model" }
+rspreadsheet-locale = { path = "../rspreadsheet-locale" }
+regex-lite = "0.1"

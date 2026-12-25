@@ -1,0 +1,522 @@
+<!DOCTYPE html>
+<html lang="vi" data-rs-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RSpreadsheet — LAN Collaboration (2-Tab CRDT + IndexedDB)</title>
+  <link rel="stylesheet" href="../../packages/theme/dist/tokens.css" />
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      font-family: var(--rs-font-ui, "Segoe UI", system-ui, -apple-system, sans-serif);
+      background: var(--rs-bg-page, #faf8f5);
+      color: var(--rs-text-primary, #22252a);
+      overflow: hidden;
+    }
+
+    .app-shell {
+      display: flex;
+      flex-direction: column;
+      width: 100%;
+      height: 100%;
+    }
+
+    .connect-bar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 10px;
+      border-bottom: 1px solid var(--rs-border, #e8e4de);
+      background: var(--rs-bg-surface, #ffffff);
+      flex-wrap: wrap;
+    }
+
+    .field {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 12px;
+      color: var(--rs-text-secondary, #565b62);
+      white-space: nowrap;
+    }
+
+    .input {
+      border: 1px solid var(--rs-border-strong, #d8d2c9);
+      border-radius: 6px;
+      padding: 5px 7px;
+      font-size: 12.5px;
+      background: var(--rs-bg-surface, #ffffff);
+      color: var(--rs-text-primary, #22252a);
+    }
+
+    .input-url { width: 196px; font-family: var(--rs-font-mono, ui-monospace, monospace); }
+    .input-room { width: 96px; font-family: var(--rs-font-mono, ui-monospace, monospace); }
+    .input-pin { width: 76px; font-family: var(--rs-font-mono, ui-monospace, monospace); letter-spacing: 0.08em; }
+    .input-name { width: 120px; }
+
+    .btn {
+      appearance: none;
+      border: 1px solid var(--rs-border-strong, #d8d2c9);
+      background: var(--rs-bg-surface, #ffffff);
+      color: var(--rs-text-primary, #22252a);
+      border-radius: 6px;
+      padding: 5px 9px;
+      font-size: 12.5px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    .btn:hover:not(:disabled) {
+      background: var(--rs-bg-hover, #f4f1ec);
+    }
+
+    .btn:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+
+    .btn-primary {
+      background: var(--rs-accent-strong, #1d6ad0);
+      border-color: var(--rs-accent-strong, #1d6ad0);
+      color: var(--rs-on-accent, #ffffff);
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      background: var(--rs-accent-strong-hover, #1757b0);
+    }
+
+    .btn-danger {
+      background: var(--rs-error, #be3b3b);
+      border-color: var(--rs-error, #be3b3b);
+      color: #ffffff;
+    }
+
+    .status-strip {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 6px 12px;
+      font-size: 12.5px;
+      border-bottom: 1px solid var(--rs-border, #e8e4de);
+      background: var(--rs-bg-subtle, #fbfaf8);
+      flex-wrap: wrap;
+    }
+
+    .status-left, .status-right {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid var(--rs-border, #e8e4de);
+      background: var(--rs-bg-surface, #ffffff);
+    }
+
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #9ca3af;
+    }
+
+    .pill[data-state="connected"] .dot { background: #16a34a; }
+    .pill[data-state="connecting"] .dot,
+    .pill[data-state="reconnecting"] .dot { background: #d97706; }
+    .pill[data-state="error"] .dot { background: #dc2626; }
+
+    .peers {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .peer-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 500;
+      color: #ffffff;
+    }
+
+    .workspace {
+      flex: 1 1 auto;
+      min-height: 0;
+    }
+
+    r-spreadsheet {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+  </style>
+
+  <script type="importmap">
+  {
+    "imports": {
+      "@rspreadsheet/theme": "../../packages/theme/dist/index.js",
+      "@rspreadsheet/theme/palette": "../../packages/theme/dist/palette.js",
+      "@rspreadsheet/theme/icons": "../../packages/theme/dist/icons.js",
+      "@rspreadsheet/plugin-sdk": "../../packages/plugin-sdk/dist/index.js",
+      "@rspreadsheet/plugin-sdk/types": "../../packages/plugin-sdk/dist/types.js",
+      "@rspreadsheet/plugin-sdk/semver": "../../packages/plugin-sdk/dist/semver.js",
+      "@rspreadsheet/plugin-sdk/registry": "../../packages/plugin-sdk/dist/registry.js",
+      "@rspreadsheet/collab": "../../packages/collab/dist/index.js",
+      "@rspreadsheet/collab/client": "../../packages/collab/dist/client.js",
+      "@rspreadsheet/collab/protocol": "../../packages/collab/dist/protocol.js",
+      "@rspreadsheet/collab/storage": "../../packages/collab/dist/storage.js",
+      "@rspreadsheet/collab/types": "../../packages/collab/dist/types.js",
+      "@rspreadsheet/core": "../../packages/core/dist/index.js",
+      "@rspreadsheet/core/element": "../../packages/core/dist/element.js",
+      "@rspreadsheet/core/backend": "../../packages/core/dist/backend.js",
+      "@rspreadsheet/core/print": "../../packages/core/dist/print.js",
+      "@rspreadsheet/wasm": "../../packages/wasm/dist/index.js",
+      "@rspreadsheet/wasm-xls": "../../packages/wasm-xls/dist/index.js"
+    }
+  }
+  </script>
+</head>
+<body>
+  <div class="app-shell">
+    <form id="connect-form" class="connect-bar">
+      <label class="field">
+        <span>WS Server</span>
+        <input id="ws-url" class="input input-url" type="text" value="ws://127.0.0.1:8787/ws" required />
+      </label>
+      <label class="field">
+        <span>Phòng</span>
+        <input id="room-id" class="input input-room" type="text" value="demo-lan" pattern="[a-zA-Z0-9_-]{1,64}" required />
+      </label>
+      <label class="field">
+        <span>PIN 6 số</span>
+        <input id="room-pin" class="input input-pin" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" placeholder="123456" required />
+      </label>
+      <label class="field">
+        <span>Tên hiển thị</span>
+        <input id="display-name" class="input input-name" type="text" maxlength="40" value="Người dùng A" required />
+      </label>
+
+      <button id="btn-connect" type="submit" class="btn btn-primary" disabled>Kết nối</button>
+      <button id="btn-disconnect" type="button" class="btn btn-danger" disabled>Ngắt kết nối</button>
+      <button id="btn-open-tab" type="button" class="btn">Mở Tab 2</button>
+      <button id="btn-undo" type="button" class="btn" title="Hoàn tác cục bộ theo từng peer (không đè sửa đổi của đồng nghiệp)">Hoàn tác (Peer)</button>
+      <button id="btn-redo" type="button" class="btn">Làm lại</button>
+      <button id="btn-export" type="button" class="btn">Xuất .xlsx</button>
+    </form>
+
+    <div class="status-strip" role="status" aria-live="polite">
+      <div class="status-left">
+        <span id="conn-pill" class="pill" data-state="disconnected">
+          <span class="dot"></span>
+          <span id="conn-label">Chưa kết nối</span>
+        </span>
+        <span id="queue-badge">Hàng đợi offline (IndexedDB): 0 op</span>
+        <span id="info-msg">Khởi động rspreadsheet-server rồi nhập mã PIN 6 số để cộng tác giữa 2 tab.</span>
+      </div>
+      <div class="status-right">
+        <div id="peers-list" class="peers"></div>
+      </div>
+    </div>
+
+    <main class="workspace">
+      <r-spreadsheet id="sheet" theme="light" locale="vi-VN" mode="sheet"></r-spreadsheet>
+    </main>
+  </div>
+
+  <script type="module">
+    import {
+      WasmBackendAdapter,
+      defineSpreadsheetElement,
+    } from '@rspreadsheet/core';
+    import { loadWasmModule } from '@rspreadsheet/wasm';
+    import {
+      LanCollabClient,
+      createOfflineOpStore,
+    } from '@rspreadsheet/collab';
+    import { getPeerPresenceColor } from '@rspreadsheet/theme';
+
+    defineSpreadsheetElement('r-spreadsheet');
+
+    const sheetEl = document.getElementById('sheet');
+    const form = document.getElementById('connect-form');
+    const wsUrlInput = document.getElementById('ws-url');
+    const roomInput = document.getElementById('room-id');
+    const pinInput = document.getElementById('room-pin');
+    const nameInput = document.getElementById('display-name');
+    const btnConnect = document.getElementById('btn-connect');
+    const btnDisconnect = document.getElementById('btn-disconnect');
+    const connPill = document.getElementById('conn-pill');
+    const connLabel = document.getElementById('conn-label');
+    const queueBadge = document.getElementById('queue-badge');
+    const infoMsg = document.getElementById('info-msg');
+    const peersList = document.getElementById('peers-list');
+
+    // Allow pre-filling via query parameters when opening Tab 2
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('ws')) wsUrlInput.value = params.get('ws');
+    if (params.get('room')) roomInput.value = params.get('room');
+    if (params.get('pin')) pinInput.value = params.get('pin');
+    if (params.get('name')) nameInput.value = params.get('name');
+
+    let offlineStore = null;
+    let storeKind = 'IndexedDB';
+    let activeClient = null;
+    let detachGridCollab = null;
+    let unsubStatus = null;
+    let queuePollTimer = null;
+    let bootstrapReady = false;
+
+    function updateConnState(state, message) {
+      connPill.dataset.state = state;
+      const labels = {
+        disconnected: 'Chưa kết nối',
+        connecting: 'Đang kết nối...',
+        connected: 'Đang đồng bộ LAN',
+        reconnecting: 'Mất mạng · Đang thử nối lại...',
+        error: 'Lỗi kết nối',
+      };
+      connLabel.textContent = labels[state] || state;
+      if (message) {
+        infoMsg.textContent = message;
+      }
+      const busy = state === 'connecting';
+      const active = state === 'connected' || state === 'reconnecting';
+      btnConnect.disabled = !bootstrapReady || busy || active;
+      btnDisconnect.disabled = !active && !busy;
+    }
+
+    function renderPeers(peers) {
+      peersList.textContent = '';
+      for (const peer of peers) {
+        const chip = document.createElement('span');
+        chip.className = 'peer-chip';
+        const palette = getPeerPresenceColor(peer.colorSlot ?? 0);
+        chip.style.backgroundColor = palette.tagFill;
+        chip.style.color = palette.tagText ?? '#ffffff';
+        const pos = peer.cursor ? ` · R${peer.cursor.row + 1}C${peer.cursor.col + 1}` : '';
+        chip.textContent = `${peer.displayName}${pos}`;
+        peersList.appendChild(chip);
+      }
+    }
+
+    async function refreshPendingCount() {
+      if (!offlineStore) return;
+      const roomId = roomInput.value.trim() || 'demo-lan';
+      try {
+        const pending = await offlineStore.getPendingCount(roomId);
+        queueBadge.textContent = `Hàng đợi offline (${storeKind}): ${pending} op`;
+      } catch {
+        // Ignore transient read errors while closing
+      }
+    }
+
+    async function disconnectCurrent() {
+      if (queuePollTimer !== null) {
+        clearInterval(queuePollTimer);
+        queuePollTimer = null;
+      }
+      if (unsubStatus) {
+        unsubStatus();
+        unsubStatus = null;
+      }
+      if (detachGridCollab) {
+        detachGridCollab();
+        detachGridCollab = null;
+      }
+      if (activeClient) {
+        try {
+          await activeClient.disconnect();
+        } catch {
+          // Best-effort cleanup
+        }
+        activeClient = null;
+      }
+      renderPeers([]);
+      updateConnState('disconnected', 'Đã ngắt kết nối khỏi phòng LAN.');
+      await refreshPendingCount();
+    }
+
+    // Attach synchronous submit handler before async bootstrap so early Enter/clicks never reload via GET
+    form.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      if (!bootstrapReady) {
+        return;
+      }
+      await disconnectCurrent();
+
+      const rawWs = wsUrlInput.value.trim().replace(/\/+$/, '');
+      const roomId = roomInput.value.trim();
+      const pin = pinInput.value.trim();
+      const displayName = nameInput.value.trim() || 'Đồng nghiệp';
+      const endpointUrl = rawWs.endsWith('/ws')
+        ? `${rawWs}/${encodeURIComponent(roomId)}`
+        : rawWs;
+
+      updateConnState('connecting', `Đang bắt tay RSWS v1 tới ${endpointUrl}...`);
+
+      const client = new LanCollabClient(
+        {
+          endpointUrl,
+          roomId,
+          displayName,
+          auth: { kind: 'pin', token: pin },
+          reconnect: {
+            enabled: true,
+            initialDelayMs: 500,
+            maxDelayMs: 10000,
+          },
+        },
+        {
+          store: offlineStore,
+          handshakeTimeoutMs: 6000,
+          presenceIntervalMs: 60,
+        },
+      );
+      activeClient = client;
+
+      unsubStatus = client.subscribe({
+        onStateChange: (state) => {
+          if (state === 'reconnecting') {
+            updateConnState(
+              state,
+              'Mất kết nối máy chủ — thao tác mới đang được xếp vào hàng đợi IndexedDB và tự đồng bộ khi có mạng.',
+            );
+          } else if (state === 'connected') {
+            updateConnState(state, `Đã kết nối phòng "${roomId}" với tên "${displayName}".`);
+          } else {
+            updateConnState(state);
+          }
+          void refreshPendingCount();
+        },
+        onWelcome: (info) => {
+          // Assign server-issued peerId to the WASM CRDT replica so per-peer Undo isolates local edits.
+          sheetEl.backend.wasmEngine?.set_collab_peer_id?.(info.assignedPeerId);
+          renderPeers(info.activePeers);
+          updateConnState(
+            'connected',
+            `Đã vào phòng "${roomId}" (Peer #${info.assignedPeerId}, ${info.activePeers.length} thành viên khác).`,
+          );
+          void refreshPendingCount();
+        },
+        onPresence: (peers) => {
+          renderPeers(peers);
+        },
+        onAck: () => {
+          void refreshPendingCount();
+        },
+        onError: (err) => {
+          updateConnState('error', `Lỗi RSWS (${err.code}): ${err.message}`);
+        },
+      });
+
+      detachGridCollab = sheetEl.attachCollabSession(client, displayName);
+
+      try {
+        await client.connect(sheetEl.backend.collabStateVector());
+        queuePollTimer = setInterval(() => void refreshPendingCount(), 1000);
+      } catch (err) {
+        updateConnState(
+          'error',
+          `Không kết nối được: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    });
+
+    async function bootstrap() {
+      const wasmBinding = await loadWasmModule();
+      const backend = new WasmBackendAdapter({
+        localeId: 'vi-VN',
+        wasmModule: wasmBinding,
+        xlsLazyLoader: async (ole2Bytes) => {
+          const xlsMod = await import('@rspreadsheet/wasm-xls');
+          return { kind: 'xlsx-bytes', bytes: await xlsMod.convertXlsToXlsx(ole2Bytes) };
+        },
+      });
+      await backend.init();
+      sheetEl.backend = backend;
+
+      offlineStore = await createOfflineOpStore({
+        dbName: 'rspreadsheet-example-collab-lan',
+        onFallbackToMemory: () => {
+          storeKind = 'Memory fallback';
+        },
+      });
+      await refreshPendingCount();
+
+      bootstrapReady = true;
+      updateConnState('disconnected');
+
+      btnDisconnect.addEventListener('click', () => {
+        void disconnectCurrent();
+      });
+
+      document.getElementById('btn-open-tab').addEventListener('click', () => {
+        const nextUrl = new URL(window.location.href);
+        nextUrl.searchParams.set('ws', wsUrlInput.value.trim());
+        nextUrl.searchParams.set('room', roomInput.value.trim());
+        nextUrl.searchParams.set('pin', pinInput.value.trim());
+        const currentName = nameInput.value.trim();
+        nextUrl.searchParams.set('name', currentName === 'Người dùng A' ? 'Người dùng B' : `${currentName} (2)`);
+        window.open(nextUrl.toString(), '_blank', 'noopener');
+      });
+
+      document.getElementById('btn-undo').addEventListener('click', () => {
+        if (sheetEl.backend.undo(Date.now())) {
+          void sheetEl.controller.broadcastLocalChanges();
+          infoMsg.textContent = 'Đã hoàn tác (Per-Peer Undo — chỉ lùi thao tác của chính peer này).';
+        }
+      });
+
+      document.getElementById('btn-redo').addEventListener('click', () => {
+        if (sheetEl.backend.redo(Date.now())) {
+          void sheetEl.controller.broadcastLocalChanges();
+          infoMsg.textContent = 'Đã làm lại thao tác cục bộ.';
+        }
+      });
+
+      document.getElementById('btn-export').addEventListener('click', async () => {
+        const bytes = await sheetEl.saveXlsx();
+        const blob = new Blob([bytes], {
+          type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `${roomInput.value.trim() || 'collab'}.xlsx`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+      });
+    }
+
+    bootstrap().catch((err) => {
+      updateConnState(
+        'error',
+        `Lỗi khởi tạo WASM/IndexedDB: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    });
+  </script>
+</body>
+</html>

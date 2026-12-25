@@ -1,0 +1,308 @@
+/*
+ * @rspreadsheet/theme — Warm Stone Design Tokens
+ * Licensed under MIT OR Apache-2.0.
+ * Mirrors docs/DESIGN.md verbatim (Light & Dark designed independently, WCAG 2.1 AA verified).
+ */
+
+:root,
+[data-rs-theme="light"] {
+  color-scheme: light;
+
+  /* Typography — Vietnamese diacritics verified (Inter, Be Vietnam Pro, JetBrains Mono + CJK fallback) */
+  --rs-font-ui: 'Inter', 'Be Vietnam Pro', 'Segoe UI', system-ui, -apple-system, 'Microsoft YaHei UI', 'PingFang SC', 'Noto Sans SC', sans-serif;
+  --rs-font-mono: 'JetBrains Mono', 'Cascadia Mono', 'Consolas', ui-monospace, monospace;
+  --rs-font-cjk: 'Microsoft YaHei UI', 'PingFang SC', 'Noto Sans SC', 'Hiragino Sans GB', 'Microsoft JhengHei', sans-serif;
+
+  /* Type scale (6 sizes, 3 weights: 400 / 600 / 700, line-height >= 1.45 on small sizes for Vietnamese stacked diacritics) */
+  --rs-text-xs: 11px;
+  --rs-leading-xs: 16px;
+  --rs-text-sm: 12px;
+  --rs-leading-sm: 18px;
+  --rs-text-md: 13px;
+  --rs-leading-md: 20px;
+  --rs-text-base: 15px;
+  --rs-leading-base: 22px;
+  --rs-text-lg: 17px;
+  --rs-leading-lg: 24px;
+  --rs-text-xl: 20px;
+  --rs-leading-xl: 28px;
+
+  --rs-weight-regular: 400;
+  --rs-weight-semibold: 600;
+  --rs-weight-bold: 700;
+
+  /* Spacing rhythm (multiples of 4) */
+  --rs-space-1: 4px;
+  --rs-space-2: 8px;
+  --rs-space-3: 12px;
+  --rs-space-4: 16px;
+  --rs-space-6: 24px;
+  --rs-space-8: 32px;
+  --rs-space-12: 48px;
+
+  /* Radii (3 tiers, innerRadius = max(0, outerRadius - padding)) */
+  --rs-radius-sm: 6px;
+  --rs-radius-md: 8px;
+  --rs-radius-menu: 10px;
+  --rs-radius-lg: 12px;
+
+  /* Component geometry (96 DPI / 100% zoom) */
+  --rs-row-height: 30px;
+  --rs-row-min-height: 20px;
+  --rs-col-width: 120px;
+  --rs-col-min-width: 36px;
+  --rs-col-header-height: 28px;
+  --rs-col-header-height-table: 32px;
+  --rs-row-header-width: 44px;
+  --rs-row-header-width-table: 40px;
+  --rs-cell-pad-x: 8px;
+  --rs-cell-pad-x-table: 10px;
+  --rs-header-strip-height: 64px;
+  --rs-ribbon-height: 96px;
+  --rs-toolbar-compact-height: 40px;
+  --rs-formula-bar-height: 48px;
+  --rs-footer-height: 32px;
+  --rs-sheet-tab-height: 30px;
+  --rs-sheet-tab-max-width: 200px;
+  --rs-filter-popup-width: 296px;
+  --rs-context-menu-min-width: 188px;
+  --rs-hit-target-mouse: 24px;
+  --rs-hit-target-touch: 44px;
+
+  /* Surfaces (Warm Stone Light) */
+  --rs-bg-page: #FAF8F5;
+  --rs-bg-surface: #FFFFFF;
+  --rs-bg-header: #F6F3EF;
+  --rs-bg-subtle: #FBFAF8;
+  --rs-bg-hover: #F4F1EC;
+  --rs-bg-active: #EDE9E2;
+
+  /* Text */
+  --rs-text-primary: #22252A;
+  --rs-text-label: #4A4F56;
+  --rs-text-secondary: #565B62;
+  --rs-text-muted: #6B6F76;
+  --rs-text-disabled: #A3A7AD;
+
+  /* Gridlines & Borders */
+  --rs-gridline: #EFECE7;
+  --rs-border: #E8E4DE;
+  --rs-border-strong: #D8D2C9;
+  --rs-border-control: #8F8980;
+  --rs-separator: #EFEBE4;
+
+  /* Single Accent */
+  --rs-accent: #4295F5;
+  --rs-accent-strong: #1D6AD0;
+  --rs-accent-strong-hover: #1757B0;
+  --rs-accent-text: #306EC3;
+  --rs-accent-indicator: #2E7DE0;
+  --rs-accent-soft: #EAF3FE;
+  --rs-on-accent: #FFFFFF;
+
+  /* Semantic Status */
+  --rs-success: #1F7A48;
+  --rs-success-soft: #E3F3E9;
+  --rs-warning: #8C5E08;
+  --rs-warning-soft: #F9F0DB;
+  --rs-error: #BE3B3B;
+  --rs-error-soft: #FAE8E8;
+  --rs-highlight-bg: #FEF3C7;
+  --rs-highlight-text: #92400E;
+
+  /* Spreadsheet Canvas Specific */
+  --rs-selection-fill: rgba(66, 149, 245, 0.10);
+  --rs-fill-handle-border: #FFFFFF;
+  --rs-marching-ants: #22252A;
+  --rs-marching-ants-gap: #FFFFFF;
+  --rs-frozen-shadow: rgba(34, 30, 26, 0.14);
+  --rs-scroll-thumb: #D6D0C8;
+  --rs-scroll-thumb-hover: #B8B1A7;
+  --rs-lead-triangle: #CFC8BF;
+  --rs-find-match-wash: rgba(245, 158, 11, 0.19);
+  --rs-find-match-active-wash: rgba(245, 158, 11, 0.34);
+  --rs-find-match-border: #D97706;
+
+  /* Peer Presence (12 slots — border matches active theme, tagFill >= 4.55:1 with #FFFFFF) */
+  --rs-peer-0: #E53935;
+  --rs-peer-0-tag: #DB3733;
+  --rs-peer-0-fill: rgba(229, 57, 53, 0.14);
+  --rs-peer-1: #1E88E5;
+  --rs-peer-1-tag: #1B78CB;
+  --rs-peer-1-fill: rgba(30, 136, 229, 0.14);
+  --rs-peer-2: #43A047;
+  --rs-peer-2-tag: #38853B;
+  --rs-peer-2-fill: rgba(67, 160, 71, 0.14);
+  --rs-peer-3: #DC7B00;
+  --rs-peer-3-tag: #B06200;
+  --rs-peer-3-fill: rgba(251, 140, 0, 0.14);
+  --rs-peer-4: #8E24AA;
+  --rs-peer-4-tag: #8E24AA;
+  --rs-peer-4-fill: rgba(142, 36, 170, 0.14);
+  --rs-peer-5: #00A2B6;
+  --rs-peer-5-tag: #008292;
+  --rs-peer-5-fill: rgba(0, 172, 193, 0.14);
+  --rs-peer-6: #3949AB;
+  --rs-peer-6-tag: #3949AB;
+  --rs-peer-6-fill: rgba(57, 73, 171, 0.14);
+  --rs-peer-7: #F4511E;
+  --rs-peer-7-tag: #D1451A;
+  --rs-peer-7-fill: rgba(244, 81, 30, 0.14);
+  --rs-peer-8: #6D4C41;
+  --rs-peer-8-tag: #6D4C41;
+  --rs-peer-8-fill: rgba(109, 76, 65, 0.14);
+  --rs-peer-9: #00897B;
+  --rs-peer-9-tag: #008477;
+  --rs-peer-9-fill: rgba(0, 137, 123, 0.14);
+  --rs-peer-10: #70A13C;
+  --rs-peer-10-tag: #5A8130;
+  --rs-peer-10-fill: rgba(124, 179, 66, 0.14);
+  --rs-peer-11: #D81B60;
+  --rs-peer-11-tag: #D81B60;
+  --rs-peer-11-fill: rgba(216, 27, 96, 0.14);
+
+  /* Elevation Shadows (warm-neutral downward light) */
+  --rs-shadow-e1: 0 1px 3px rgba(34, 30, 26, 0.08), 0 1px 2px rgba(34, 30, 26, 0.04);
+  --rs-shadow-e2: 0 8px 24px rgba(34, 30, 26, 0.14), 0 1px 4px rgba(34, 30, 26, 0.07);
+  --rs-shadow-e3: 0 16px 40px rgba(34, 30, 26, 0.18), 0 2px 8px rgba(34, 30, 26, 0.08);
+
+  /* Motion Tokens (0ms for high-frequency grid ops; GPU-only transform/opacity) */
+  --rs-duration-instant: 0ms;
+  --rs-duration-press: 90ms;
+  --rs-duration-hover: 140ms;
+  --rs-duration-popup-in: 160ms;
+  --rs-duration-popup-out: 110ms;
+  --rs-duration-dialog-in: 220ms;
+  --rs-duration-dialog-out: 160ms;
+  --rs-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --rs-ease-in: cubic-bezier(0.4, 0, 1, 1);
+  --rs-marching-ants-state: running;
+}
+
+[data-rs-theme="dark"] {
+  color-scheme: dark;
+
+  /* Surfaces (Warm Stone Dark — designed independently, never inverted) */
+  --rs-bg-page: #221F1C;
+  --rs-bg-surface: #2B2724;
+  --rs-bg-header: #322E29;
+  --rs-bg-subtle: #262320;
+  --rs-bg-hover: #332E2A;
+  --rs-bg-active: #3B362F;
+
+  /* Text */
+  --rs-text-primary: #EDE9E4;
+  --rs-text-label: #C5BFB6;
+  --rs-text-secondary: #B3ACA3;
+  --rs-text-muted: #A49E96;
+  --rs-text-disabled: #6E6961;
+
+  /* Gridlines & Borders */
+  --rs-gridline: #3B362F;
+  --rs-border: #3B362F;
+  --rs-border-strong: #4A443C;
+  --rs-border-control: #7A736A;
+  --rs-separator: #37322B;
+
+  /* Single Accent */
+  --rs-accent: #4295F5;
+  --rs-accent-strong: #1D6AD0;
+  --rs-accent-strong-hover: #1757B0;
+  --rs-accent-text: #6EB0F8;
+  --rs-accent-indicator: #4295F5;
+  --rs-accent-soft: #303D4E;
+  --rs-on-accent: #FFFFFF;
+
+  /* Semantic Status */
+  --rs-success: #4CC38A;
+  --rs-success-soft: #1F3328;
+  --rs-warning: #E2B93B;
+  --rs-warning-soft: #383020;
+  --rs-error: #E5766B;
+  --rs-error-soft: #3A2626;
+  --rs-highlight-bg: #40331C;
+  --rs-highlight-text: #F3BC63;
+
+  /* Spreadsheet Canvas Specific */
+  --rs-selection-fill: rgba(66, 149, 245, 0.16);
+  --rs-fill-handle-border: #2B2724;
+  --rs-marching-ants: #EDE9E4;
+  --rs-marching-ants-gap: #2B2724;
+  --rs-frozen-shadow: rgba(0, 0, 0, 0.42);
+  --rs-scroll-thumb: #4A443D;
+  --rs-scroll-thumb-hover: #6E675E;
+  --rs-lead-triangle: #4A443D;
+  --rs-find-match-wash: rgba(243, 188, 99, 0.22);
+  --rs-find-match-active-wash: rgba(243, 188, 99, 0.38);
+  --rs-find-match-border: #F3BC63;
+
+  /* Peer Presence Dark Borders (>= 3.50:1 on #2B2724) */
+  --rs-peer-0: #E53935;
+  --rs-peer-1: #1E88E5;
+  --rs-peer-2: #43A047;
+  --rs-peer-3: #FB8C00;
+  --rs-peer-4: #AA5BBF;
+  --rs-peer-5: #00ACC1;
+  --rs-peer-6: #6A76C0;
+  --rs-peer-7: #F4511E;
+  --rs-peer-8: #8F766D;
+  --rs-peer-9: #038B7D;
+  --rs-peer-10: #7CB342;
+  --rs-peer-11: #DD3B76;
+
+  /* Elevation Shadows */
+  --rs-shadow-e1: 0 1px 3px rgba(0, 0, 0, 0.35), 0 1px 2px rgba(0, 0, 0, 0.20);
+  --rs-shadow-e2: 0 8px 24px rgba(0, 0, 0, 0.45), 0 1px 4px rgba(0, 0, 0, 0.25);
+  --rs-shadow-e3: 0 16px 40px rgba(0, 0, 0, 0.50), 0 2px 8px rgba(0, 0, 0, 0.30);
+}
+
+/* Numeric alignment utility for row headers, numeric columns, status bar totals, and filter counts */
+.rs-tabular-nums {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}
+
+.rs-font-ui {
+  font-family: var(--rs-font-ui);
+}
+
+.rs-font-mono {
+  font-family: var(--rs-font-mono);
+}
+
+/* Keyboard focus ring (visible only for keyboard navigation) */
+.rs-focusable:focus-visible {
+  outline: 2px solid var(--rs-accent-indicator);
+  outline-offset: 1px;
+}
+
+/* Mobile touch rule (prevents Safari/iOS auto-zoom on input focus — GD3) */
+@media (max-width: 768px) {
+  .rs-input,
+  [data-rs-root] input,
+  [data-rs-root] textarea {
+    font-size: max(16px, 1rem);
+    line-height: 24px;
+  }
+}
+
+/* Reduced motion: disable slide/scale/bounce and marching-ants phase; keep opacity fades <= 120ms */
+@media (prefers-reduced-motion: reduce) {
+  :root,
+  [data-rs-theme="light"],
+  [data-rs-theme="dark"] {
+    --rs-duration-press: 0ms;
+    --rs-duration-hover: 0ms;
+    --rs-duration-popup-in: 120ms;
+    --rs-duration-popup-out: 100ms;
+    --rs-duration-dialog-in: 120ms;
+    --rs-duration-dialog-out: 100ms;
+    --rs-marching-ants-state: paused;
+  }
+
+  [data-rs-root] *,
+  [data-rs-root] *::before,
+  [data-rs-root] *::after {
+    scroll-behavior: auto !important;
+  }
+}

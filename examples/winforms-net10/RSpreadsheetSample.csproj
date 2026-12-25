@@ -1,0 +1,37 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <!-- Supports net10.0-windows (and net8.0-windows when the .NET 8 desktop apphost pack is available) -->
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <AssemblyName>RSpreadsheetSample</AssemblyName>
+    <RootNamespace>RSpreadsheetSample</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Local monorepo reference (builds directly against dotnet/RSpreadsheet.WinForms) -->
+    <ProjectReference Include="..\..\dotnet\RSpreadsheet.WinForms\RSpreadsheet.WinForms.csproj" />
+
+    <!--
+      When consuming from NuGet outside this repository, replace the ProjectReference above with:
+      <PackageReference Include="RSpreadsheet.WinForms" Version="0.1.0" />
+    -->
+  </ItemGroup>
+
+  <!--
+    When using ProjectReference (rather than NuGet buildTransitive), strip Microsoft.Web.WebView2.Wpf
+    in WinForms-only apps so MSBuild does not emit MSB3277 (WindowsBase 4.0 vs 5.0).
+  -->
+  <Target Name="RemoveWebView2WpfReference" BeforeTargets="ResolveAssemblyReferences">
+    <ItemGroup>
+      <Reference Remove="@(Reference)" Condition="'%(Filename)' == 'Microsoft.Web.WebView2.Wpf'" />
+    </ItemGroup>
+  </Target>
+
+</Project>

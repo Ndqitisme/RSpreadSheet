@@ -1,0 +1,35 @@
+{
+  "name": "@rspreadsheet/wasm-xls",
+  "version": "0.1.0",
+  "description": "Lazy-loaded WebAssembly (.xls BIFF8/BIFF5 to .xlsx and per-sheet TSV) decoder chunk for RSpreadsheet.",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "sideEffects": false,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./pkg/rspreadsheet_xls_bg.wasm": "./dist/pkg/rspreadsheet_xls_bg.wasm"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE-MIT",
+    "LICENSE-APACHE"
+  ],
+  "scripts": {
+    "build:wasm": "node ../../scripts/build-wasm.mjs --crate crates/rspreadsheet-xls-wasm --out-dir packages/wasm-xls/dist/pkg --out-name rspreadsheet_xls",
+    "build:ts": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node -e \"const fs = require('node:fs'); for (const req of ['dist/pkg/rspreadsheet_xls_bg.wasm', 'dist/pkg/rspreadsheet_xls.js', 'dist/pkg/rspreadsheet_xls.d.ts']) { if (!fs.existsSync(req)) { console.error('Missing ' + req + ' (run build:wasm first)'); process.exit(1); } } const maps = fs.readdirSync('dist', { recursive: true }).filter((p) => String(p).endsWith('.map')); if (maps.length > 0) { console.error('Unexpected .map files in dist:', maps); process.exit(1); }\"",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test test/*.test.mjs",
+    "clean": "node -e \"const fs = require('node:fs'); for (const f of ['dist/index.js', 'dist/index.d.ts']) fs.rmSync(f, { force: true });\"",
+    "clean:all": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\""
+  },
+  "devDependencies": {
+    "typescript": "^5.8.3"
+  }
+}

@@ -1,0 +1,12 @@
+[package]
+name = "rspreadsheet-layout"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Fenwick-tree pixel spatial index, 4-pane viewport layout, WCAG CellInkMap dark-mode contrast lifting, print pagination, and zero-copy binary render command buffer for RSpreadsheet."
+
+[dependencies]
+rspreadsheet-model = { path = "../rspreadsheet-model" }
+rspreadsheet-locale = { path = "../rspreadsheet-locale" }

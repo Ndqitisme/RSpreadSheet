@@ -1,0 +1,61 @@
+[package]
+name = "rspreadsheet-server"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.89"
+license.workspace = true
+repository.workspace = true
+description = "Embeddable library and standalone CLI LAN / On-Premise collaboration server speaking RSWS v1 with WAL durability and atomic .xlsx persistence for RSpreadsheet."
+
+[lib]
+name = "rspreadsheet_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rspreadsheet-server"
+path = "src/main.rs"
+
+[dependencies]
+rspreadsheet-model = { path = "../rspreadsheet-model" }
+rspreadsheet-locale = { path = "../rspreadsheet-locale" }
+rspreadsheet-calc = { path = "../rspreadsheet-calc" }
+rspreadsheet-collab = { path = "../rspreadsheet-collab" }
+rspreadsheet-xlsx = { path = "../rspreadsheet-xlsx" }
+axum = { version = "0.8.4", default-features = false, features = [
+    "http1",
+    "json",
+    "original-uri",
+    "query",
+    "tokio",
+] }
+bytes = "1"
+http = "1"
+hyper = { version = "1", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+tokio = { version = "1.54", default-features = false, features = [
+    "fs",
+    "io-util",
+    "macros",
+    "net",
+    "rt-multi-thread",
+    "signal",
+    "sync",
+    "time",
+] }
+tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
+tokio-util = { version = "0.7", default-features = false, features = ["rt"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+sha2 = "0.10"
+hmac = "0.12"
+subtle = "2.6"
+getrandom = "0.3"
+crc32fast = "1.5"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", default-features = false, features = ["std", "fs"] }
+
+[dev-dependencies]
+rspreadsheet-wasm = { path = "../rspreadsheet-wasm" }
+tokio-tungstenite = "0.29"

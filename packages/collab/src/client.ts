@@ -1,0 +1,1562 @@
+/**
+ * @rspreadsheet/collab — Local-First LAN WebSocket Client & SyncAdapterPlugin
+ *
+ * Implements `@rspreadsheet/plugin-sdk` `SyncAdapterSession` and `SyncAdapterPlugin`
+ * over the RSWS v1 binary protocol with:
+ * - Persistent offline queue (`OfflineOpStore`: IndexedDB or Memory)
+ * - Idempotent delta replay on reconnect, cleared only after `ACK_CHECKPOINT`
+ * - Exponential backoff with jitter (stops retrying on non-retryable auth/protocol errors)
+ * - Presence throttling <= 20 packets/s (>= 50 ms minimum interval) & stale peer cleanup
+ * - Full dependency injection for `WebSocket` so 100% of logic is testable offline in Node
+ *
+ * Licensed under MIT OR Apache-2.0.
+ */
+
+import {
+  MAX_RSWS_FRAME_BYTES,
+  RSWS_PROTOCOL_VERSION,
+  RswsErrorCode,
+  RswsFrameType,
+  RswsProtocolError,
+  decodeRswsFrame,
+  encodeRswsFrame,
+  isRetryableRswsErrorCode,
+} from './protocol.js';
+import {
+  MemoryOpStore,
+  type OfflineOpStore,
+  type StoredSnapshotRecord,
+} from './storage.js';
+import type {
+  CollabLogFn,
+  PluginHostContext,
+  SyncAdapterCallbacks,
+  SyncAdapterPlugin,
+  SyncAdapterSession,
+  SyncAuthConfig,
+  SyncConnectionState,
+  SyncErrorPayload,
+  SyncPeerPresence,
+  SyncSessionConfig,
+  WebSocketConstructor,
+  WebSocketFactory,
+  WebSocketLike,
+} from './types.js';
+
+/** WebSocket readyState constants (RFC 6455). */
+const WS_OPEN = 1;
+const WS_CLOSING = 2;
+const WS_CLOSED = 3;
+
+/** Hard minimum presence send interval: 50 ms (guarantees <= 20 packets/second). */
+export const MIN_PRESENCE_INTERVAL_MS = 50;
+
+const DEFAULT_INITIAL_RECONNECT_MS = 500;
+const DEFAULT_MAX_RECONNECT_MS = 30_000;
+const DEFAULT_RECONNECT_MULTIPLIER = 2;
+const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;
+const DEFAULT_PRESENCE_STALE_MS = 30_000;
+
+export const LAN_COLLAB_PROTOCOL_ID = 'rsws-lan';
+export const LAN_COLLAB_PLUGIN_ID = 'rspreadsheet.collab-lan';
+
+export interface LanCollabClientOptions {
+  /** Custom `OfflineOpStore` (defaults to `MemoryOpStore`). */
+  readonly store?: OfflineOpStore;
+  /** Optional `WebSocket` constructor for DI (e.g. MockWebSocket or `ws`). */
+  readonly WebSocket?: WebSocketConstructor;
+  /** Optional factory returning a `WebSocketLike` instance (takes priority over `WebSocket`). */
+  readonly webSocketFactory?: WebSocketFactory;
+  /** Minimum interval between outgoing `PRESENCE_UPDATE` frames in ms (clamped >= 50 ms). */
+  readonly presenceIntervalMs?: number;
+  /** Time in ms after which silent remote peers are evicted from `activePeers`. Default: 30,000 ms. */
+  readonly presenceStaleTimeoutMs?: number;
+  /** Timeout in ms waiting for `SERVER_WELCOME` after socket open. Default: 10,000 ms. */
+  readonly handshakeTimeoutMs?: number;
+  /** Maximum RSWS binary frame size in bytes (clamped <= 16 MiB). */
+  readonly maxFrameBytes?: number;
+  /**
+   * Optional predicate that determines whether a queued delta is already
+   * reflected in an `ACK_CHECKPOINT` `stateVector`.
+   *
+   * RSWS v1 ACK contract (MC5 zero-data-loss guarantee):
+   * - Every outgoing `OP_DELTA` carries `clientSeq` (the monotonic `OfflineOpStore` seq).
+   * - When `isDeltaCoveredByStateVector` is provided, pending deltas are pruned
+   *   if and only if `isDeltaCoveredByStateVector(delta, serverStateVector)` returns `true`.
+   * - Otherwise, pending deltas are pruned ONLY when `ACK_CHECKPOINT` carries an
+   *   explicit `ackedClientSeq` matching that exact queued delta's `seq`.
+   * - The client NEVER blindly shifts/drops the oldest in-flight op on an
+   *   unattributed `ACK_CHECKPOINT` (preventing silent data loss after `ERROR_FRAME`).
+   */
+  readonly isDeltaCoveredByStateVector?: (
+    delta: Uint8Array,
+    serverStateVector: Uint8Array,
+  ) => boolean;
+  /** Optional clock provider for deterministic tests. */
+  readonly now?: () => number;
+  /** Optional PRNG in `[0, 1)` for deterministic backoff jitter tests. */
+  readonly random?: () => number;
+  /** Optional structured logger. */
+  readonly log?: CollabLogFn;
+}
+
+interface TrackedPeer {
+  readonly presence: SyncPeerPresence;
+  lastSeenMs: number;
+}
+
+interface PendingConnectDeferred {
+  resolve: () => void;
+  reject: (err: Error) => void;
+}
+
+/**
+ * Local-First LAN WebSocket Collaboration Client implementing `SyncAdapterSession`.
+ */
+export class LanCollabClient implements SyncAdapterSession {
+  readonly config: SyncSessionConfig;
+  readonly store: OfflineOpStore;
+
+  private readonly ownsStore: boolean;
+  private readonly wsFactory: WebSocketFactory;
+  private readonly presenceIntervalMs: number;
+  private readonly presenceStaleTimeoutMs: number;
+  private readonly handshakeTimeoutMs: number;
+  private readonly maxFrameBytes: number;
+  private readonly isDeltaCoveredByStateVector?: (
+    delta: Uint8Array,
+    serverStateVector: Uint8Array,
+  ) => boolean;
+  private readonly now: () => number;
+  private readonly random: () => number;
+  private readonly log?: CollabLogFn;
+
+  private _state: SyncConnectionState = 'disconnected';
+  private _peerId: number | null = null;
+  private _colorSlot: number | null = null;
+  private _lastServerStateVector: Uint8Array = new Uint8Array(0);
+  private localStateVector: Uint8Array = new Uint8Array(0);
+
+  private socket: WebSocketLike | null = null;
+  private connectionGen = 0;
+  private welcomed = false;
+  private disposed = false;
+  private manualDisconnect = false;
+  private suppressReconnect = false;
+  private reconnectAttempts = 0;
+
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private handshakeTimer: ReturnType<typeof setTimeout> | null = null;
+  private presenceTimer: ReturnType<typeof setTimeout> | null = null;
+  private stalePeerTimer: ReturnType<typeof setInterval> | null = null;
+
+  private lastPresenceSentAtMs = Number.NEGATIVE_INFINITY;
+  private queuedPresence: SyncPeerPresence | null = null;
+  private lastLocalPresence: SyncPeerPresence | null = null;
+
+  private readonly peers = new Map<number, TrackedPeer>();
+  private readonly subscribers = new Set<SyncAdapterCallbacks>();
+  private readonly inFlightSeqs: number[] = [];
+  private readonly inFlightSeqSet = new Set<number>();
+  private queueMutex: Promise<void> = Promise.resolve();
+  private connectDeferred: PendingConnectDeferred | null = null;
+  private consecutiveSendFailures = 0;
+
+  constructor(config: SyncSessionConfig, options: LanCollabClientOptions = {}) {
+    validateSessionConfig(config);
+    validateClientOptions(options);
+    this.config = {
+      ...config,
+      endpointUrl: config.endpointUrl.trim(),
+      roomId: config.roomId.trim(),
+    };
+
+    if (options.store) {
+      this.store = options.store;
+      this.ownsStore = false;
+    } else {
+      this.store = new MemoryOpStore({
+        ...(options.now ? { now: options.now } : {}),
+        maxDeltaBytes: resolveClientMaxFrameBytes(options.maxFrameBytes),
+      });
+      this.ownsStore = true;
+    }
+
+    this.wsFactory = resolveWebSocketFactory(options);
+    this.presenceIntervalMs = Math.max(
+      MIN_PRESENCE_INTERVAL_MS,
+      options.presenceIntervalMs ?? MIN_PRESENCE_INTERVAL_MS,
+    );
+    this.presenceStaleTimeoutMs = Math.max(
+      1_000,
+      options.presenceStaleTimeoutMs ?? DEFAULT_PRESENCE_STALE_MS,
+    );
+    this.handshakeTimeoutMs = Math.max(
+      100,
+      options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS,
+    );
+    this.maxFrameBytes = resolveClientMaxFrameBytes(options.maxFrameBytes);
+    if (options.isDeltaCoveredByStateVector) {
+      this.isDeltaCoveredByStateVector = options.isDeltaCoveredByStateVector;
+    }
+    this.now = options.now ?? (() => Date.now());
+    this.random = options.random ?? (() => Math.random());
+    if (options.log) {
+      this.log = options.log;
+    }
+  }
+
+  get state(): SyncConnectionState {
+    return this._state;
+  }
+
+  get peerId(): number | null {
+    return this._peerId;
+  }
+
+  get colorSlot(): number | null {
+    return this._colorSlot;
+  }
+
+  get activePeers(): readonly SyncPeerPresence[] {
+    return Array.from(this.peers.values(), (entry) => entry.presence);
+  }
+
+  get lastServerStateVector(): Uint8Array {
+    return this._lastServerStateVector.slice();
+  }
+
+  /** Updates the local engine state vector used in future `CLIENT_HELLO` reconnect handshakes. */
+  updateLocalStateVector(stateVector: Uint8Array): void {
+    this.localStateVector = stateVector.slice();
+  }
+
+  async saveLocalSnapshot(snapshot: Uint8Array, stateVector: Uint8Array): Promise<void> {
+    this.assertNotDisposed();
+    this.localStateVector = stateVector.slice();
+    await this.store.saveSnapshot(this.config.roomId, snapshot, stateVector);
+  }
+
+  async loadLocalSnapshot(): Promise<StoredSnapshotRecord | null> {
+    this.assertNotDisposed();
+    return this.store.loadSnapshot(this.config.roomId);
+  }
+
+  async getPendingDeltaCount(): Promise<number> {
+    this.assertNotDisposed();
+    return this.store.getPendingCount(this.config.roomId);
+  }
+
+  subscribe(callbacks: SyncAdapterCallbacks): () => void {
+    this.subscribers.add(callbacks);
+    return () => {
+      this.subscribers.delete(callbacks);
+    };
+  }
+
+  /**
+   * Opens a WebSocket connection to the LAN sync server and resolves once
+   * `SERVER_WELCOME` has been received and processed.
+   */
+  connect(initialStateVector: Uint8Array): Promise<void> {
+    this.assertNotDisposed();
+    this.localStateVector = initialStateVector.slice();
+    this.manualDisconnect = false;
+    this.suppressReconnect = false;
+    this.reconnectAttempts = 0;
+
+    if (this._state === 'connected' && this.welcomed && this.socket?.readyState === WS_OPEN) {
+      return Promise.resolve();
+    }
+
+    this.clearAllTimers();
+    this.rejectPendingConnect(new Error('Superseded by a new connect() call.'));
+    this.teardownSocket(true);
+
+    return new Promise<void>((resolve, reject) => {
+      this.connectDeferred = { resolve, reject };
+      this.openConnection(false);
+    });
+  }
+
+  /**
+   * Gracefully closes the active WebSocket connection, notifies peers of
+   * departure when open, cancels all timers, and preserves any unacknowledged
+   * pending deltas inside `OfflineOpStore`.
+   */
+  async disconnect(): Promise<void> {
+    const prevSocket = this.socket;
+    const wasWelcomed = this.welcomed;
+    const leavePresence = this.lastLocalPresence;
+
+    this.connectionGen += 1;
+    const disconnectGen = this.connectionGen;
+    this.manualDisconnect = true;
+    this.suppressReconnect = true;
+    this.welcomed = false;
+    this.clearAllTimers();
+    this.rejectPendingConnect(new Error('Disconnected before SERVER_WELCOME was received.'));
+
+    if (prevSocket && prevSocket.readyState === WS_OPEN && wasWelcomed && leavePresence) {
+      try {
+        const leaveFrame = encodeRswsFrame(
+          {
+            type: RswsFrameType.PresenceUpdate,
+            presence: leavePresence,
+            leaving: true,
+          },
+          { maxFrameBytes: this.maxFrameBytes },
+        );
+        prevSocket.send(leaveFrame);
+      } catch {
+        // Best-effort leave notification on disconnect.
+      }
+    }
+
+    this.teardownSocket(true);
+    this.resetInFlightTracking();
+    this.queuedPresence = null;
+
+    this.transitionAndClearPeers('disconnected', disconnectGen, true);
+  }
+
+  /**
+   * Persists a CRDT delta into `OfflineOpStore` and transmits it as an `OP_DELTA`
+   * frame if connected. If offline or sending fails, the delta remains safely in
+   * `OfflineOpStore` and is automatically replayed upon reconnect.
+   *
+   * Rejects the entire delta without truncation if the resulting frame exceeds
+   * 16 MiB (`MAX_RSWS_FRAME_BYTES`).
+   */
+  async sendDelta(delta: Uint8Array): Promise<void> {
+    this.assertNotDisposed();
+
+    // Validate full wire size (including u64 clientSeq header) before persisting or sending (MC5: never truncate).
+    try {
+      encodeRswsFrame(
+        { type: RswsFrameType.OpDelta, delta, clientSeq: 0 },
+        { maxFrameBytes: this.maxFrameBytes },
+      );
+    } catch (err) {
+      if (err instanceof RswsProtocolError && err.code === 'FRAME_TOO_LARGE') {
+        this.emitError({
+          code: RswsErrorCode.FrameTooLarge,
+          message: err.message,
+          retryable: false,
+        });
+      }
+      throw err;
+    }
+
+    await this.store.appendPendingDelta(this.config.roomId, delta);
+
+    if (this.isReadyToSend()) {
+      await this.flushPendingDeltas(this.connectionGen);
+    }
+  }
+
+  /**
+   * Sends ephemeral cursor/selection awareness throttled to <= 20 packets/s
+   * (>= 50 ms spacing) with trailing-edge coalescing so final cursor state is
+   * never lost.
+   */
+  sendPresence(presence: SyncPeerPresence): void {
+    if (this.disposed) {
+      return;
+    }
+
+    const normalized: SyncPeerPresence = {
+      ...presence,
+      peerId: this._peerId ?? presence.peerId,
+      colorSlot: this._colorSlot ?? presence.colorSlot,
+    };
+    this.lastLocalPresence = normalized;
+
+    if (!this.isReadyToSend()) {
+      this.queuedPresence = normalized;
+      return;
+    }
+
+    const nowMs = this.now();
+    const elapsed = nowMs - this.lastPresenceSentAtMs;
+    if (elapsed < 0 || elapsed >= this.presenceIntervalMs) {
+      this.clearPresenceTimer();
+      this.queuedPresence = null;
+      this.transmitPresenceNow(normalized, nowMs);
+      return;
+    }
+
+    this.queuedPresence = normalized;
+    if (this.presenceTimer === null) {
+      this.schedulePresenceFlush(Math.max(1, this.presenceIntervalMs - elapsed));
+    }
+  }
+
+  private schedulePresenceFlush(waitMs: number): void {
+    this.presenceTimer = setTimeout(() => {
+      this.presenceTimer = null;
+      if (this.disposed || !this.isReadyToSend() || !this.queuedPresence) {
+        return;
+      }
+      const nowMs = this.now();
+      const elapsed = nowMs - this.lastPresenceSentAtMs;
+      if (elapsed >= 0 && elapsed < this.presenceIntervalMs) {
+        this.schedulePresenceFlush(Math.max(1, this.presenceIntervalMs - elapsed));
+        return;
+      }
+      const latest = this.queuedPresence;
+      this.queuedPresence = null;
+      this.transmitPresenceNow(latest, nowMs);
+    }, waitMs);
+  }
+
+  /** Explicitly notifies peers that the local user left the room (if connected). */
+  leavePresence(): void {
+    if (this.disposed || !this.isReadyToSend() || !this.lastLocalPresence) {
+      return;
+    }
+    this.clearPresenceTimer();
+    this.queuedPresence = null;
+    try {
+      const frame = encodeRswsFrame(
+        {
+          type: RswsFrameType.PresenceUpdate,
+          presence: this.lastLocalPresence,
+          leaving: true,
+        },
+        { maxFrameBytes: this.maxFrameBytes },
+      );
+      this.socket?.send(frame);
+    } catch {
+      // Ignore send errors on best-effort leave.
+    }
+  }
+
+  async dispose(): Promise<void> {
+    if (this.disposed) {
+      return;
+    }
+    this.disposed = true;
+    await this.disconnect();
+    this.subscribers.clear();
+    if (this.ownsStore) {
+      await this.store.close();
+    }
+  }
+
+  /* ============================================================================
+   * Connection Lifecycle & Wire Handling
+   * ============================================================================ */
+
+  private openConnection(isReconnect: boolean): void {
+    if (this.disposed || this.manualDisconnect) {
+      return;
+    }
+
+    this.connectionGen += 1;
+    const gen = this.connectionGen;
+    this.welcomed = false;
+    this.resetInFlightTracking();
+    this.setState(isReconnect ? 'reconnecting' : 'connecting');
+
+    // Guard against disconnect()/dispose()/connect() invoked synchronously inside onStateChange.
+    if (gen !== this.connectionGen || this.disposed || this.manualDisconnect) {
+      return;
+    }
+
+    let ws: WebSocketLike;
+    try {
+      ws = this.wsFactory(this.config.endpointUrl);
+    } catch (err) {
+      if (gen !== this.connectionGen || this.disposed || this.manualDisconnect) {
+        return;
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      this.emitError({
+        code: 'WS_CREATE_FAILED',
+        message: `Failed to create WebSocket for "${this.config.endpointUrl}": ${message}`,
+        retryable: true,
+      });
+      this.handleConnectionFailure(gen, new Error(message));
+      return;
+    }
+
+    if (gen !== this.connectionGen || this.disposed || this.manualDisconnect) {
+      try {
+        ws.onopen = null;
+        ws.onmessage = null;
+        ws.onerror = null;
+        ws.onclose = null;
+        if (ws.readyState !== WS_CLOSING && ws.readyState !== WS_CLOSED) {
+          ws.close(1000, 'Connection aborted');
+        }
+      } catch {
+        // Ignore close errors on aborted socket.
+      }
+      return;
+    }
+
+    this.socket = ws;
+    ws.binaryType = 'arraybuffer';
+
+    // Strict per-connection FIFO queue ensuring sequential frame processing (even for async Blobs).
+    let incomingChain: Promise<void> = Promise.resolve();
+
+    this.startHandshakeTimer(gen);
+
+    ws.onopen = () => {
+      if (gen !== this.connectionGen || this.disposed || this.manualDisconnect) {
+        return;
+      }
+      this.sendClientHello(gen, ws);
+    };
+
+    ws.onmessage = (event) => {
+      if (gen !== this.connectionGen || this.disposed || this.manualDisconnect) {
+        return;
+      }
+      const rawData = event.data;
+      incomingChain = incomingChain
+        .then(() => this.handleRawMessage(gen, rawData))
+        .catch((err) => {
+          if (gen !== this.connectionGen || this.disposed || this.manualDisconnect) {
+            return;
+          }
+          this.log?.('error', 'Unexpected error handling incoming RSWS frame', err);
+          this.emitError({
+            code: RswsErrorCode.MalformedFrame,
+            message: err instanceof Error ? err.message : String(err),
+            retryable: false,
+          });
+        });
+    };
+
+    ws.onerror = () => {
+      if (gen !== this.connectionGen || this.disposed || this.manualDisconnect) {
+        return;
+      }
+      this.log?.('warn', 'WebSocket transport error occurred', {
+        endpointUrl: this.config.endpointUrl,
+        roomId: this.config.roomId,
+      });
+    };
+
+    ws.onclose = (event) => {
+      if (gen !== this.connectionGen || this.disposed) {
+        return;
+      }
+      this.clearHandshakeTimer();
+      this.clearStalePeerTimer();
+      this.clearPresenceTimer();
+      this.socket = null;
+      this.welcomed = false;
+      this.resetInFlightTracking();
+
+      if (this.manualDisconnect || this.suppressReconnect) {
+        const nextState = this._state !== 'error' ? 'disconnected' : null;
+        this.transitionAndClearPeers(nextState, gen);
+        return;
+      }
+
+      const reason = event?.reason
+        ? `WebSocket closed (code ${event.code ?? 1006}: ${event.reason})`
+        : `WebSocket closed (code ${event?.code ?? 1006})`;
+      this.handleConnectionFailure(gen, new Error(reason));
+    };
+  }
+
+  private sendClientHello(gen: number, ws: WebSocketLike): void {
+    if (gen !== this.connectionGen || this.disposed || this.manualDisconnect) {
+      return;
+    }
+    try {
+      const helloFrame = encodeRswsFrame(
+        {
+          type: RswsFrameType.ClientHello,
+          protocolVersion: RSWS_PROTOCOL_VERSION,
+          roomId: this.config.roomId,
+          authTokenOrPin: formatAuthTokenOrPin(this.config.auth),
+          stateVector: this.localStateVector,
+          displayName: this.config.displayName,
+        },
+        { maxFrameBytes: this.maxFrameBytes },
+      );
+      ws.send(helloFrame);
+    } catch (err) {
+      if (gen !== this.connectionGen || this.disposed || this.manualDisconnect) {
+        return;
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      if (err instanceof RswsProtocolError) {
+        const deferred = this.connectDeferred;
+        this.connectDeferred = null;
+        this.suppressReconnect = true;
+        this.connectionGen += 1;
+        const fatalGen = this.connectionGen;
+        this.clearAllTimers();
+        this.teardownSocket(true);
+        if (this.transitionAndClearPeers('error', fatalGen)) {
+          this.emitError({
+            code: err.code,
+            message: `Failed to send CLIENT_HELLO: ${message}`,
+            retryable: false,
+          });
+        }
+        deferred?.reject(err);
+      } else {
+        this.teardownSocket(true);
+        this.emitError({
+          code: 'HELLO_SEND_FAILED',
+          message: `Failed to send CLIENT_HELLO: ${message}`,
+          retryable: true,
+        });
+        if (gen !== this.connectionGen || this.disposed || this.manualDisconnect) {
+          return;
+        }
+        this.handleConnectionFailure(gen, err instanceof Error ? err : new Error(message));
+      }
+    }
+  }
+
+  private async handleRawMessage(gen: number, rawData: unknown): Promise<void> {
+    if (gen !== this.connectionGen || this.disposed || this.manualDisconnect) {
+      return;
+    }
+
+    let bytes: Uint8Array;
+    try {
+      bytes = await toUint8Array(rawData);
+    } catch (err) {
+      if (gen !== this.connectionGen || this.disposed || this.manualDisconnect) return;
+      this.emitError({
+        code: RswsErrorCode.MalformedFrame,
+        message: err instanceof Error ? err.message : 'Received non-binary WebSocket message.',
+        retryable: false,
+      });
+      return;
+    }
+
+    if (gen !== this.connectionGen || this.disposed || this.manualDisconnect) {
+      return;
+    }
+
+    let frame;
+    try {
+      frame = decodeRswsFrame(bytes, { maxFrameBytes: this.maxFrameBytes });
+    } catch (err) {
+      const isTooLarge = err instanceof RswsProtocolError && err.code === 'FRAME_TOO_LARGE';
+      this.emitError({
+        code: isTooLarge ? RswsErrorCode.FrameTooLarge : RswsErrorCode.MalformedFrame,
+        message: err instanceof Error ? err.message : String(err),
+        retryable: false,
+      });
+      return;
+    }
+
+    if (gen !== this.connectionGen || this.disposed || this.manualDisconnect) {
+      return;
+    }
+
+    switch (frame.type) {
+      case RswsFrameType.ServerWelcome:
+        this.handleServerWelcome(gen, frame);
+        break;
+      case RswsFrameType.OpDelta:
+        this.handleIncomingOpDelta(frame);
+        break;
+      case RswsFrameType.PresenceUpdate:
+        this.handleIncomingPresence(frame);
+        break;
+      case RswsFrameType.AckCheckpoint:
+        await this.handleAckCheckpoint(gen, frame);
+        break;
+      case RswsFrameType.ErrorFrame:
+        this.handleServerErrorFrame(gen, frame);
+        break;
+      case RswsFrameType.ClientHello:
+        this.emitError({
+          code: RswsErrorCode.MalformedFrame,
+          message: 'Client unexpectedly received CLIENT_HELLO frame from server.',
+          retryable: false,
+        });
+        break;
+    }
+  }
+
+  private handleServerWelcome(
+    gen: number,
+    frame: Extract<ReturnType<typeof decodeRswsFrame>, { type: typeof RswsFrameType.ServerWelcome }>,
+  ): void {
+    if (gen !== this.connectionGen || this.disposed || this.manualDisconnect) {
+      return;
+    }
+
+    this.clearHandshakeTimer();
+    this.welcomed = true;
+    this.reconnectAttempts = 0;
+    this.consecutiveSendFailures = 0;
+    this._peerId = frame.assignedPeerId;
+    this._colorSlot = frame.colorSlot;
+
+    const nowMs = this.now();
+    this.peers.clear();
+    for (const peer of frame.activePeers) {
+      if (peer.peerId !== frame.assignedPeerId) {
+        this.peers.set(peer.peerId, { presence: peer, lastSeenMs: nowMs });
+      }
+    }
+
+    this.setState('connected');
+    if (gen !== this.connectionGen || this.disposed || this.manualDisconnect) {
+      return;
+    }
+
+    this.startStalePeerTimer();
+
+    const deferred = this.connectDeferred;
+    this.connectDeferred = null;
+    deferred?.resolve();
+
+    const welcomePayload = {
+      assignedPeerId: frame.assignedPeerId,
+      colorSlot: frame.colorSlot,
+      ...(frame.missingDelta.byteLength > 0 ? { missingDelta: frame.missingDelta } : {}),
+      activePeers: this.activePeers,
+    };
+
+    for (const sub of [...this.subscribers]) {
+      if (gen !== this.connectionGen || this.disposed || this.manualDisconnect) {
+        return;
+      }
+      try {
+        sub.onWelcome?.(welcomePayload);
+      } catch (err) {
+        this.log?.('error', 'Subscriber onWelcome threw an error', err);
+      }
+    }
+    if (gen !== this.connectionGen || this.disposed || this.manualDisconnect) {
+      return;
+    }
+
+    this.emitPresence();
+    if (gen !== this.connectionGen || this.disposed || this.manualDisconnect) {
+      return;
+    }
+
+    // Replay all unacknowledged deltas persisted while offline (errors routed to onError, never unhandled).
+    void this.flushPendingDeltas(gen).catch((err) => {
+      if (this.disposed) return;
+      this.log?.('error', 'Unexpected error flushing pending deltas after SERVER_WELCOME', err);
+      this.emitError({
+        code: 'OFFLINE_STORE_FLUSH_FAILED',
+        message: err instanceof Error ? err.message : String(err),
+        retryable: true,
+      });
+    });
+
+    // Flush queued local presence if user moved cursor while reconnecting.
+    if (this.queuedPresence) {
+      const pending = this.queuedPresence;
+      this.queuedPresence = null;
+      this.sendPresence(pending);
+    }
+  }
+
+  private handleIncomingOpDelta(
+    frame: Extract<ReturnType<typeof decodeRswsFrame>, { type: typeof RswsFrameType.OpDelta }>,
+  ): void {
+    const envelope = {
+      roomId: this.config.roomId,
+      delta: frame.delta,
+      ...(frame.originPeerId !== undefined ? { originPeerId: frame.originPeerId } : {}),
+      receivedAtMs: this.now(),
+    };
+    for (const sub of [...this.subscribers]) {
+      try {
+        sub.onDelta?.(envelope);
+      } catch (err) {
+        this.log?.('error', 'Subscriber onDelta threw an error', err);
+      }
+    }
+  }
+
+  private handleIncomingPresence(
+    frame: Extract<ReturnType<typeof decodeRswsFrame>, { type: typeof RswsFrameType.PresenceUpdate }>,
+  ): void {
+    const { presence, leaving } = frame;
+    if (this._peerId !== null && presence.peerId === this._peerId) {
+      return;
+    }
+
+    if (leaving) {
+      if (this.peers.delete(presence.peerId)) {
+        this.emitPresence();
+      }
+      return;
+    }
+
+    this.peers.set(presence.peerId, {
+      presence,
+      lastSeenMs: this.now(),
+    });
+    this.emitPresence();
+  }
+
+  private async handleAckCheckpoint(
+    gen: number,
+    frame: Extract<ReturnType<typeof decodeRswsFrame>, { type: typeof RswsFrameType.AckCheckpoint }>,
+  ): Promise<void> {
+    if (gen !== this.connectionGen || this.disposed || this.manualDisconnect) {
+      return;
+    }
+
+    this._lastServerStateVector = frame.stateVector.slice();
+
+    try {
+      await this.runSerializedQueueOp(async () => {
+        if (gen !== this.connectionGen || this.disposed || this.manualDisconnect) {
+          return;
+        }
+        if (this.isDeltaCoveredByStateVector) {
+          const pending = await this.store.listPendingDeltas(this.config.roomId);
+          const coveredSeqs: number[] = [];
+          for (const rec of pending) {
+            if (this.isDeltaCoveredByStateVector(rec.delta, frame.stateVector)) {
+              coveredSeqs.push(rec.seq);
+            }
+          }
+          if (coveredSeqs.length > 0) {
+            await this.store.removePendingDeltas(this.config.roomId, coveredSeqs);
+            if (gen === this.connectionGen) {
+              this.removeFromInFlight(coveredSeqs);
+            }
+          }
+        } else if (frame.ackedClientSeq !== undefined) {
+          const ackedSeq = frame.ackedClientSeq;
+          await this.store.removePendingDeltas(this.config.roomId, [ackedSeq]);
+          if (gen === this.connectionGen) {
+            this.removeFromInFlight([ackedSeq]);
+          }
+        } else {
+          // MC5 safety: never blindly pop inFlightSeqs.shift() without either
+          // an explicit ackedClientSeq or a state-vector coverage predicate.
+          this.log?.(
+            'warn',
+            'Received ACK_CHECKPOINT without ackedClientSeq and no isDeltaCoveredByStateVector predicate configured; preserving pending deltas in OfflineOpStore.',
+          );
+        }
+      });
+    } catch (err) {
+      if (this.disposed) {
+        return;
+      }
+      this.log?.('error', 'Failed to prune acknowledged deltas from OfflineOpStore', err);
+      this.emitError({
+        code: 'OFFLINE_STORE_ACK_FAILED',
+        message: err instanceof Error ? err.message : String(err),
+        retryable: true,
+      });
+    }
+
+    if (gen !== this.connectionGen || this.disposed || this.manualDisconnect) {
+      return;
+    }
+
+    const ackPayload = {
+      stateVector: frame.stateVector.slice(),
+      serverTimestampMs: frame.serverTimestampMs ?? this.now(),
+      ...(frame.ackedClientSeq !== undefined ? { ackedClientSeq: frame.ackedClientSeq } : {}),
+    };
+    for (const sub of [...this.subscribers]) {
+      try {
+        sub.onAck?.(ackPayload);
+      } catch (err) {
+        this.log?.('error', 'Subscriber onAck threw an error', err);
+      }
+    }
+  }
+
+  private handleServerErrorFrame(
+    gen: number,
+    frame: Extract<ReturnType<typeof decodeRswsFrame>, { type: typeof RswsFrameType.ErrorFrame }>,
+  ): void {
+    if (gen !== this.connectionGen || this.disposed || this.manualDisconnect) {
+      return;
+    }
+
+    const retryable = isRetryableRswsErrorCode(frame.errorCode);
+    const reason =
+      frame.reason.trim().length > 0
+        ? frame.reason
+        : `Server returned error code ${frame.errorCode}.`;
+
+    const payload: SyncErrorPayload = {
+      code: frame.errorCode,
+      message: reason,
+      retryable,
+    };
+
+    const isFatalSessionError =
+      frame.errorCode === RswsErrorCode.AuthFailed ||
+      frame.errorCode === RswsErrorCode.AuthExpired ||
+      frame.errorCode === RswsErrorCode.InvalidProtocol ||
+      frame.errorCode === RswsErrorCode.RoomNotFound;
+
+    if (isFatalSessionError || (!this.welcomed && !retryable)) {
+      const deferred = this.connectDeferred;
+      this.connectDeferred = null;
+      this.suppressReconnect = true;
+      this.connectionGen += 1;
+      const fatalGen = this.connectionGen;
+      this.clearAllTimers();
+      this.teardownSocket(true);
+      this.welcomed = false;
+      this.resetInFlightTracking();
+      if (this.transitionAndClearPeers('error', fatalGen)) {
+        this.emitError(payload);
+      }
+      deferred?.reject(new Error(`[RSWS ${frame.errorCode}] ${reason}`));
+      return;
+    }
+
+    // Non-fatal server error (e.g., FORBIDDEN_WRITE, FRAME_TOO_LARGE, RATE_LIMITED):
+    // surface clearly to UI without killing a healthy authenticated connection.
+    this.emitError(payload);
+  }
+
+  /* ============================================================================
+   * Offline Queue Flush & Backoff Reconnect
+   * ============================================================================ */
+
+  private runSerializedQueueOp<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.queueMutex.then(fn, fn);
+    this.queueMutex = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  private removeFromInFlight(seqs: readonly number[]): void {
+    const removeSet = new Set(seqs);
+    for (let i = this.inFlightSeqs.length - 1; i >= 0; i -= 1) {
+      const seq = this.inFlightSeqs[i]!;
+      if (removeSet.has(seq)) {
+        this.inFlightSeqs.splice(i, 1);
+        this.inFlightSeqSet.delete(seq);
+      }
+    }
+    for (const seq of seqs) {
+      this.inFlightSeqSet.delete(seq);
+    }
+  }
+
+  private async flushPendingDeltas(gen: number): Promise<void> {
+    await this.runSerializedQueueOp(async () => {
+      if (gen !== this.connectionGen || !this.isReadyToSend()) {
+        return;
+      }
+      try {
+        const pending = await this.store.listPendingDeltas(this.config.roomId);
+        for (const rec of pending) {
+          if (gen !== this.connectionGen || !this.isReadyToSend()) {
+            return;
+          }
+          if (this.inFlightSeqSet.has(rec.seq)) {
+            continue;
+          }
+          let frameBytes: Uint8Array;
+          try {
+            frameBytes = encodeRswsFrame(
+              { type: RswsFrameType.OpDelta, delta: rec.delta, clientSeq: rec.seq },
+              { maxFrameBytes: this.maxFrameBytes },
+            );
+          } catch (err) {
+            this.emitError({
+              code: RswsErrorCode.FrameTooLarge,
+              message: err instanceof Error ? err.message : String(err),
+              retryable: false,
+            });
+            return;
+          }
+          const sent = this.transmitPendingFrame(gen, rec.seq, frameBytes);
+          if (!sent) {
+            return;
+          }
+        }
+      } catch (err) {
+        if (this.disposed) {
+          return;
+        }
+        this.log?.('error', 'Failed to flush pending deltas from OfflineOpStore', err);
+        this.emitError({
+          code: 'OFFLINE_STORE_FLUSH_FAILED',
+          message: err instanceof Error ? err.message : String(err),
+          retryable: true,
+        });
+      }
+    });
+  }
+
+  private transmitPendingFrame(gen: number, seq: number, frameBytes: Uint8Array): boolean {
+    if (!this.socket || this.socket.readyState !== WS_OPEN || !this.welcomed) {
+      return false;
+    }
+    try {
+      this.inFlightSeqs.push(seq);
+      this.inFlightSeqSet.add(seq);
+      this.socket.send(frameBytes);
+      this.consecutiveSendFailures = 0;
+      return true;
+    } catch (err) {
+      // Remove from in-flight tracking, KEEP intact in OfflineOpStore for retry (MC5).
+      const idx = this.inFlightSeqs.lastIndexOf(seq);
+      if (idx >= 0) {
+        this.inFlightSeqs.splice(idx, 1);
+      }
+      this.inFlightSeqSet.delete(seq);
+      this.consecutiveSendFailures += 1;
+      const message = err instanceof Error ? err.message : String(err);
+      // Close broken transport first so any re-entrant connect() inside onError is untouched.
+      this.teardownSocket(true);
+      this.welcomed = false;
+      this.resetInFlightTracking();
+      this.emitError({
+        code: 'SEND_FAILED',
+        message: `Failed to send OP_DELTA (attempt #${this.consecutiveSendFailures}); delta preserved in offline store: ${message}`,
+        retryable: true,
+      });
+      if (gen !== this.connectionGen || this.disposed || this.manualDisconnect) {
+        return false;
+      }
+      this.handleConnectionFailure(gen, new Error(`WebSocket send failed: ${message}`));
+      return false;
+    }
+  }
+
+  private transmitPresenceNow(presence: SyncPeerPresence, nowMs: number): void {
+    if (!this.socket || this.socket.readyState !== WS_OPEN || !this.welcomed) {
+      return;
+    }
+    try {
+      const frame = encodeRswsFrame(
+        { type: RswsFrameType.PresenceUpdate, presence },
+        { maxFrameBytes: this.maxFrameBytes },
+      );
+      this.socket.send(frame);
+      this.lastPresenceSentAtMs = nowMs;
+    } catch (err) {
+      this.log?.('warn', 'Failed to send PRESENCE_UPDATE', err);
+    }
+  }
+
+  private handleConnectionFailure(gen: number, cause: Error): void {
+    if (gen !== this.connectionGen || this.disposed || this.manualDisconnect) {
+      return;
+    }
+
+    const reconnectCfg = this.config.reconnect;
+    const enabled = reconnectCfg ? reconnectCfg.enabled : true;
+    const maxAttempts = reconnectCfg?.maxAttempts ?? Number.POSITIVE_INFINITY;
+
+    if (!enabled || this.suppressReconnect || this.reconnectAttempts >= maxAttempts) {
+      const deferred = this.connectDeferred;
+      this.connectDeferred = null;
+      this.clearAllTimers();
+      if (this.transitionAndClearPeers('error', gen) && !this.manualDisconnect) {
+        this.emitError({
+          code: 'CONNECTION_FAILED',
+          message: cause.message,
+          retryable: false,
+        });
+      }
+      deferred?.reject(cause);
+      return;
+    }
+
+    const rawInitial = reconnectCfg?.initialDelayMs;
+    const initialDelay =
+      rawInitial !== undefined && Number.isFinite(rawInitial) && rawInitial > 0
+        ? Math.max(1, rawInitial)
+        : DEFAULT_INITIAL_RECONNECT_MS;
+    const rawMax = reconnectCfg?.maxDelayMs;
+    const maxDelay =
+      rawMax !== undefined && Number.isFinite(rawMax) && rawMax > 0
+        ? Math.max(initialDelay, rawMax)
+        : Math.max(initialDelay, DEFAULT_MAX_RECONNECT_MS);
+    const rawMultiplier = reconnectCfg?.multiplier;
+    const multiplier =
+      rawMultiplier !== undefined && Number.isFinite(rawMultiplier) && rawMultiplier >= 1
+        ? rawMultiplier
+        : DEFAULT_RECONNECT_MULTIPLIER;
+
+    const delayMs = computeBackoffWithJitter(
+      this.reconnectAttempts,
+      initialDelay,
+      maxDelay,
+      this.random,
+      multiplier,
+    );
+    this.reconnectAttempts += 1;
+
+    this.setState('reconnecting');
+    if (gen !== this.connectionGen || this.disposed || this.manualDisconnect || this.suppressReconnect) {
+      return;
+    }
+    this.clearReconnectTimer();
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (gen !== this.connectionGen || this.disposed || this.manualDisconnect || this.suppressReconnect) {
+        return;
+      }
+      this.openConnection(true);
+    }, delayMs);
+  }
+
+  /* ============================================================================
+   * Timers, Cleanup & Event Emitters
+   * ============================================================================ */
+
+  private startHandshakeTimer(gen: number): void {
+    this.clearHandshakeTimer();
+    this.handshakeTimer = setTimeout(() => {
+      this.handshakeTimer = null;
+      if (gen !== this.connectionGen || this.disposed || this.welcomed) {
+        return;
+      }
+      this.teardownSocket(true);
+      this.handleConnectionFailure(
+        gen,
+        new Error(`RSWS handshake timed out after ${this.handshakeTimeoutMs} ms waiting for SERVER_WELCOME.`),
+      );
+    }, this.handshakeTimeoutMs);
+  }
+
+  private startStalePeerTimer(): void {
+    this.clearStalePeerTimer();
+    const sweepInterval = Math.max(500, Math.min(5_000, Math.floor(this.presenceStaleTimeoutMs / 2)));
+    this.stalePeerTimer = setInterval(() => {
+      if (this.disposed || !this.welcomed) {
+        return;
+      }
+      const nowMs = this.now();
+      const cutoff = nowMs - this.presenceStaleTimeoutMs;
+      let changed = false;
+      for (const [peerId, entry] of this.peers) {
+        if (entry.lastSeenMs > nowMs) {
+          // Clamp if system clock jumped backwards so peer does not stay immortal.
+          entry.lastSeenMs = nowMs;
+        }
+        if (entry.lastSeenMs <= cutoff) {
+          this.peers.delete(peerId);
+          changed = true;
+        }
+      }
+      if (changed) {
+        this.emitPresence();
+      }
+    }, sweepInterval);
+  }
+
+  private teardownSocket(sendClose: boolean): void {
+    this.clearHandshakeTimer();
+    this.clearStalePeerTimer();
+    this.clearPresenceTimer();
+
+    const ws = this.socket;
+    this.socket = null;
+    if (!ws) {
+      return;
+    }
+    ws.onopen = null;
+    ws.onmessage = null;
+    ws.onerror = null;
+    ws.onclose = null;
+    if (sendClose && ws.readyState !== WS_CLOSING && ws.readyState !== WS_CLOSED) {
+      try {
+        ws.close(1000, 'Client disconnected');
+      } catch {
+        // Ignore close errors on already-broken sockets.
+      }
+    }
+  }
+
+  /**
+   * Clears tracked peers, transitions connection state FIRST, and then emits
+   * `onPresence([])` only if the connection generation has not changed.
+   *
+   * Ordering state transition before `onPresence([])` guarantees that a
+   * synchronous `connect()` inside `onPresence([])` can never have its new
+   * `'connecting'`/`'connected'` state overwritten by the retiring transition.
+   */
+  private transitionAndClearPeers(
+    nextState: SyncConnectionState | null,
+    expectedGen: number,
+    allowWhenDisposed = false,
+  ): boolean {
+    const hadPeers = this.peers.size > 0;
+    this.peers.clear();
+    if (nextState !== null) {
+      this.setState(nextState);
+    }
+    if (this.connectionGen !== expectedGen || (!allowWhenDisposed && this.disposed)) {
+      return false;
+    }
+    if (hadPeers) {
+      this.emitPresence();
+    }
+    return this.connectionGen === expectedGen && (allowWhenDisposed || !this.disposed);
+  }
+
+  private resetInFlightTracking(): void {
+    this.inFlightSeqs.length = 0;
+    this.inFlightSeqSet.clear();
+  }
+
+  private clearAllTimers(): void {
+    this.clearReconnectTimer();
+    this.clearHandshakeTimer();
+    this.clearPresenceTimer();
+    this.clearStalePeerTimer();
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private clearHandshakeTimer(): void {
+    if (this.handshakeTimer !== null) {
+      clearTimeout(this.handshakeTimer);
+      this.handshakeTimer = null;
+    }
+  }
+
+  private clearPresenceTimer(): void {
+    if (this.presenceTimer !== null) {
+      clearTimeout(this.presenceTimer);
+      this.presenceTimer = null;
+    }
+  }
+
+  private clearStalePeerTimer(): void {
+    if (this.stalePeerTimer !== null) {
+      clearInterval(this.stalePeerTimer);
+      this.stalePeerTimer = null;
+    }
+  }
+
+  private rejectPendingConnect(err: Error): void {
+    const deferred = this.connectDeferred;
+    this.connectDeferred = null;
+    deferred?.reject(err);
+  }
+
+  private isReadyToSend(): boolean {
+    return (
+      !this.disposed &&
+      this.welcomed &&
+      this._state === 'connected' &&
+      this.socket !== null &&
+      this.socket.readyState === WS_OPEN
+    );
+  }
+
+  private setState(next: SyncConnectionState): void {
+    if (this._state === next) {
+      return;
+    }
+    this._state = next;
+    for (const sub of [...this.subscribers]) {
+      try {
+        sub.onStateChange?.(next);
+      } catch (err) {
+        this.log?.('error', 'Subscriber onStateChange threw an error', err);
+      }
+    }
+  }
+
+  private emitPresence(): void {
+    const snapshot = this.activePeers;
+    for (const sub of [...this.subscribers]) {
+      try {
+        sub.onPresence?.(snapshot);
+      } catch (err) {
+        this.log?.('error', 'Subscriber onPresence threw an error', err);
+      }
+    }
+  }
+
+  private emitError(payload: SyncErrorPayload): void {
+    for (const sub of [...this.subscribers]) {
+      try {
+        sub.onError?.(payload);
+      } catch (err) {
+        this.log?.('error', 'Subscriber onError threw an error', err);
+      }
+    }
+  }
+
+  private assertNotDisposed(): void {
+    if (this.disposed) {
+      throw new Error('LanCollabClient has been disposed.');
+    }
+  }
+}
+
+/* ============================================================================
+ * SyncAdapterPlugin Factory
+ * ============================================================================ */
+
+export interface LanCollabPluginOptions extends Omit<LanCollabClientOptions, 'store'> {
+  /** Optional plugin manifest id override. Default: `'rspreadsheet.collab-lan'`. */
+  readonly id?: string;
+  /** Optional protocol id override. Default: `'rsws-lan'`. */
+  readonly protocolId?: string;
+  /** Optional store factory called for each created session. */
+  readonly createStore?: (config: SyncSessionConfig) => OfflineOpStore;
+}
+
+/**
+ * Creates a `SyncAdapterPlugin` compliant with `@rspreadsheet/plugin-sdk`
+ * (`PluginRegistry.register(createLanCollabPlugin())`).
+ */
+export function createLanCollabPlugin(options: LanCollabPluginOptions = {}): SyncAdapterPlugin {
+  let hostCtx: PluginHostContext | null = null;
+  const activeSessions = new Set<LanCollabClient>();
+
+  return {
+    id: options.id ?? LAN_COLLAB_PLUGIN_ID,
+    name: 'RSpreadsheet LAN Collaboration',
+    version: '0.1.0',
+    apiVersion: '^1.0.0',
+    description: 'Local-First LAN WebSocket (RSWS v1) collaboration adapter with offline delta queue.',
+    license: 'MIT OR Apache-2.0',
+    kind: 'sync-adapter',
+    protocolId: options.protocolId ?? LAN_COLLAB_PROTOCOL_ID,
+    displayName: 'Local LAN WebSocket (RSWS v1)',
+
+    activate(ctx: PluginHostContext): void {
+      hostCtx = ctx;
+    },
+
+    async deactivate(): Promise<void> {
+      const sessions = [...activeSessions];
+      activeSessions.clear();
+      hostCtx = null;
+      await Promise.allSettled(sessions.map((s) => s.dispose()));
+    },
+
+    createSession(config: SyncSessionConfig): SyncAdapterSession {
+      const store = options.createStore?.(config);
+      const clientLog: CollabLogFn | undefined =
+        options.log ?? (hostCtx ? (lvl, msg, details) => hostCtx?.log(lvl, msg, details) : undefined);
+
+      const client = new LanCollabClient(config, {
+        ...options,
+        ...(store ? { store } : {}),
+        ...(clientLog ? { log: clientLog } : {}),
+      });
+
+      const originalDispose = client.dispose.bind(client);
+      client.dispose = async () => {
+        activeSessions.delete(client);
+        await originalDispose();
+      };
+
+      activeSessions.add(client);
+      return client;
+    },
+  };
+}
+
+/* ============================================================================
+ * Pure Utility Helpers
+ * ============================================================================ */
+
+export function computeBackoffWithJitter(
+  attempt: number,
+  initialDelayMs: number,
+  maxDelayMs: number,
+  random: () => number = Math.random,
+  multiplier: number = DEFAULT_RECONNECT_MULTIPLIER,
+): number {
+  const safeInitial =
+    typeof initialDelayMs === 'number' && Number.isFinite(initialDelayMs) && initialDelayMs > 0
+      ? initialDelayMs
+      : DEFAULT_INITIAL_RECONNECT_MS;
+  const safeMax =
+    typeof maxDelayMs === 'number' && Number.isFinite(maxDelayMs) && maxDelayMs > 0
+      ? Math.max(safeInitial, maxDelayMs)
+      : Math.max(safeInitial, DEFAULT_MAX_RECONNECT_MS);
+  const safeMultiplier =
+    typeof multiplier === 'number' && Number.isFinite(multiplier) && multiplier >= 1
+      ? multiplier
+      : DEFAULT_RECONNECT_MULTIPLIER;
+  const safeAttempt =
+    typeof attempt === 'number' && Number.isFinite(attempt)
+      ? Math.max(0, Math.min(30, Math.floor(attempt)))
+      : 0;
+  const exp = Math.min(safeMax, safeInitial * Math.pow(safeMultiplier, safeAttempt));
+  const rawR = random();
+  const r = typeof rawR === 'number' && Number.isFinite(rawR) ? Math.min(1, Math.max(0, rawR)) : 0.5;
+  // Equal jitter: [0.5 * exp, 1.0 * exp]
+  return Math.max(1, Math.round(exp * (0.5 + 0.5 * r)));
+}
+
+function validateSessionConfig(config: SyncSessionConfig): void {
+  if (!config || typeof config !== 'object') {
+    throw new TypeError('SyncSessionConfig must be an object.');
+  }
+  if (typeof config.endpointUrl !== 'string' || config.endpointUrl.trim().length === 0) {
+    throw new TypeError('SyncSessionConfig.endpointUrl must be a non-empty ws:// or wss:// URL.');
+  }
+  const url = config.endpointUrl.trim();
+  if (!/^wss?:\/\//i.test(url)) {
+    throw new RangeError(
+      `SyncSessionConfig.endpointUrl must start with "ws://" or "wss://", got "${url}".`,
+    );
+  }
+  if (typeof config.roomId !== 'string' || config.roomId.trim().length === 0) {
+    throw new TypeError('SyncSessionConfig.roomId must be a non-empty string.');
+  }
+  if (typeof config.displayName !== 'string') {
+    throw new TypeError('SyncSessionConfig.displayName must be a string.');
+  }
+  if (config.reconnect !== undefined) {
+    const r = config.reconnect;
+    if (
+      r.initialDelayMs !== undefined &&
+      (typeof r.initialDelayMs !== 'number' || !Number.isFinite(r.initialDelayMs) || r.initialDelayMs <= 0)
+    ) {
+      throw new RangeError(
+        `SyncSessionConfig.reconnect.initialDelayMs must be a finite positive number, got ${String(r.initialDelayMs)}.`,
+      );
+    }
+    if (
+      r.maxDelayMs !== undefined &&
+      (typeof r.maxDelayMs !== 'number' || !Number.isFinite(r.maxDelayMs) || r.maxDelayMs <= 0)
+    ) {
+      throw new RangeError(
+        `SyncSessionConfig.reconnect.maxDelayMs must be a finite positive number, got ${String(r.maxDelayMs)}.`,
+      );
+    }
+    if (
+      r.multiplier !== undefined &&
+      (typeof r.multiplier !== 'number' || !Number.isFinite(r.multiplier) || r.multiplier < 1)
+    ) {
+      throw new RangeError(
+        `SyncSessionConfig.reconnect.multiplier must be a finite number >= 1, got ${String(r.multiplier)}.`,
+      );
+    }
+    if (
+      r.maxAttempts !== undefined &&
+      (typeof r.maxAttempts !== 'number' || Number.isNaN(r.maxAttempts) || r.maxAttempts < 0)
+    ) {
+      throw new RangeError(
+        `SyncSessionConfig.reconnect.maxAttempts must be a non-negative number (or Infinity), got ${String(r.maxAttempts)}.`,
+      );
+    }
+  }
+}
+
+function validateClientOptions(options: LanCollabClientOptions): void {
+  if (
+    options.presenceIntervalMs !== undefined &&
+    (typeof options.presenceIntervalMs !== 'number' ||
+      !Number.isFinite(options.presenceIntervalMs) ||
+      options.presenceIntervalMs <= 0)
+  ) {
+    throw new RangeError(
+      `LanCollabClientOptions.presenceIntervalMs must be a finite positive number, got ${String(options.presenceIntervalMs)}.`,
+    );
+  }
+  if (
+    options.presenceStaleTimeoutMs !== undefined &&
+    (typeof options.presenceStaleTimeoutMs !== 'number' ||
+      !Number.isFinite(options.presenceStaleTimeoutMs) ||
+      options.presenceStaleTimeoutMs <= 0)
+  ) {
+    throw new RangeError(
+      `LanCollabClientOptions.presenceStaleTimeoutMs must be a finite positive number, got ${String(options.presenceStaleTimeoutMs)}.`,
+    );
+  }
+  if (
+    options.handshakeTimeoutMs !== undefined &&
+    (typeof options.handshakeTimeoutMs !== 'number' ||
+      !Number.isFinite(options.handshakeTimeoutMs) ||
+      options.handshakeTimeoutMs <= 0)
+  ) {
+    throw new RangeError(
+      `LanCollabClientOptions.handshakeTimeoutMs must be a finite positive number, got ${String(options.handshakeTimeoutMs)}.`,
+    );
+  }
+}
+
+function formatAuthTokenOrPin(auth?: SyncAuthConfig): string {
+  if (!auth || auth.kind === 'none') {
+    return '';
+  }
+  const token = auth.token ?? '';
+  if (auth.kind === 'bearer') {
+    const trimmed = token.trim();
+    if (trimmed.length === 0) return '';
+    return /^Bearer\s+/i.test(trimmed) ? trimmed : `Bearer ${trimmed}`;
+  }
+  return token;
+}
+
+function resolveWebSocketFactory(options: LanCollabClientOptions): WebSocketFactory {
+  if (options.webSocketFactory) {
+    return options.webSocketFactory;
+  }
+  if (options.WebSocket) {
+    const Ctor = options.WebSocket;
+    return (url, protocols) => new Ctor(url, protocols);
+  }
+  return (url, protocols) => {
+    const GlobalWs = (globalThis as { WebSocket?: WebSocketConstructor }).WebSocket;
+    if (typeof GlobalWs !== 'function') {
+      throw new Error(
+        'No WebSocket constructor available in globalThis. Pass `WebSocket` or `webSocketFactory` in LanCollabClientOptions.',
+      );
+    }
+    return new GlobalWs(url, protocols);
+  };
+}
+
+function resolveClientMaxFrameBytes(override?: number): number {
+  if (override === undefined) {
+    return MAX_RSWS_FRAME_BYTES;
+  }
+  if (!Number.isInteger(override) || override <= 0 || override > MAX_RSWS_FRAME_BYTES) {
+    throw new RangeError(
+      `maxFrameBytes must be an integer in 1..${MAX_RSWS_FRAME_BYTES}, got ${String(override)}.`,
+    );
+  }
+  return override;
+}
+
+async function toUint8Array(data: unknown): Promise<Uint8Array> {
+  if (data instanceof Uint8Array) {
+    return data;
+  }
+  if (data instanceof ArrayBuffer) {
+    return new Uint8Array(data);
+  }
+  if (ArrayBuffer.isView(data)) {
+    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  }
+  if (
+    typeof data === 'object' &&
+    data !== null &&
+    'arrayBuffer' in data &&
+    typeof (data as { arrayBuffer?: unknown }).arrayBuffer === 'function'
+  ) {
+    const buf = await (data as { arrayBuffer(): Promise<ArrayBuffer> }).arrayBuffer();
+    return new Uint8Array(buf);
+  }
+  throw new TypeError(`Expected binary WebSocket frame (ArrayBuffer/Uint8Array/Blob), got ${typeof data}.`);
+}

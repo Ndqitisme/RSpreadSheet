@@ -1,0 +1,10 @@
+[package]
+name = "rspreadsheet-model"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Headless sparse grid, stable 2D axis identifiers, style/string interners, and workbook data model for RSpreadsheet."
+
+[dependencies]

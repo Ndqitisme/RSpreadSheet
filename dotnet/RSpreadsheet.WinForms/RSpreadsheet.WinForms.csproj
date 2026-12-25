@@ -1,0 +1,156 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>net8.0-windows;net10.0-windows</TargetFrameworks>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <Deterministic>true</Deterministic>
+    <NeutralLanguage>en</NeutralLanguage>
+
+    <!-- NuGet Package Metadata -->
+    <PackageId>RSpreadsheet.WinForms</PackageId>
+    <Version>0.1.0</Version>
+    <Authors>RSpreadsheet Contributors</Authors>
+    <Company>RSpreadsheet</Company>
+    <Product>RSpreadsheet.WinForms</Product>
+    <Description>Lightweight, high-performance WinForms spreadsheet control powered by RSpreadsheet (&lt;r-spreadsheet&gt; HTML5 Canvas + WebView2 SharedBuffer + vector Light-paper PDF export + optional LAN collaboration).</Description>
+    <PackageTags>spreadsheet;excel;xlsx;xls;csv;winforms;webview2;reogrid;rspreadsheet</PackageTags>
+    <PackageLicenseExpression>MIT OR Apache-2.0</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <RepositoryType>git</RepositoryType>
+    <ContentTargetFolders>contentFiles</ContentTargetFolders>
+    <IncludeContentInPack>true</IncludeContentInPack>
+
+    <!-- Repository Paths -->
+    <RSpreadsheetRepoRoot>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)\..\..'))</RSpreadsheetRepoRoot>
+    <RSpreadsheetPackagesDir>$(RSpreadsheetRepoRoot)\packages</RSpreadsheetPackagesDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.3856.49" PrivateAssets="analyzers" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="RSpreadsheet.WinForms.Tests" />
+  </ItemGroup>
+
+  <!-- Root README and dual license files embedded in NuGet package -->
+  <ItemGroup>
+    <None Include="$(RSpreadsheetRepoRoot)\README.md" Pack="true" PackagePath="\" Link="README.md" />
+    <None Include="$(RSpreadsheetRepoRoot)\LICENSE-MIT" Pack="true" PackagePath="\" Link="LICENSE-MIT" />
+    <None Include="$(RSpreadsheetRepoRoot)\LICENSE-APACHE" Pack="true" PackagePath="\" Link="LICENSE-APACHE" />
+    <None Include="buildTransitive\RSpreadsheet.WinForms.targets" Pack="true" PackagePath="buildTransitive\RSpreadsheet.WinForms.targets" />
+    <None Include="buildTransitive\RSpreadsheet.WinForms.targets" Pack="true" PackagePath="build\RSpreadsheet.WinForms.targets" />
+  </ItemGroup>
+
+  <!-- Host shell files (index.html + host-bridge.js) -->
+  <ItemGroup>
+    <Content Include="wwwroot\index.html"
+             CopyToOutputDirectory="PreserveNewest"
+             Pack="true"
+             PackagePath="contentFiles\any\any\wwwroot\index.html"
+             PackageCopyToOutput="true"
+             PackageFlatten="false" />
+    <Content Include="wwwroot\host-bridge.js"
+             CopyToOutputDirectory="PreserveNewest"
+             Pack="true"
+             PackagePath="contentFiles\any\any\wwwroot\host-bridge.js"
+             PackageCopyToOutput="true"
+             PackageFlatten="false" />
+  </ItemGroup>
+
+  <!-- Built @rspreadsheet/* ES module dist assets -->
+  <ItemGroup>
+    <Content Include="$(RSpreadsheetPackagesDir)\theme\dist\**\*"
+             Exclude="$(RSpreadsheetPackagesDir)\theme\dist\**\*.d.ts;$(RSpreadsheetPackagesDir)\theme\dist\**\*.map"
+             Condition="Exists('$(RSpreadsheetPackagesDir)\theme\dist')"
+             Link="wwwroot\assets\theme\%(RecursiveDir)%(Filename)%(Extension)"
+             CopyToOutputDirectory="PreserveNewest"
+             Pack="true"
+             PackagePath="contentFiles\any\any\wwwroot\assets\theme\%(RecursiveDir)%(Filename)%(Extension)"
+             PackageCopyToOutput="true"
+             PackageFlatten="false" />
+
+    <Content Include="$(RSpreadsheetPackagesDir)\plugin-sdk\dist\**\*"
+             Exclude="$(RSpreadsheetPackagesDir)\plugin-sdk\dist\**\*.d.ts;$(RSpreadsheetPackagesDir)\plugin-sdk\dist\**\*.map"
+             Condition="Exists('$(RSpreadsheetPackagesDir)\plugin-sdk\dist')"
+             Link="wwwroot\assets\plugin-sdk\%(RecursiveDir)%(Filename)%(Extension)"
+             CopyToOutputDirectory="PreserveNewest"
+             Pack="true"
+             PackagePath="contentFiles\any\any\wwwroot\assets\plugin-sdk\%(RecursiveDir)%(Filename)%(Extension)"
+             PackageCopyToOutput="true"
+             PackageFlatten="false" />
+
+    <Content Include="$(RSpreadsheetPackagesDir)\collab\dist\**\*"
+             Exclude="$(RSpreadsheetPackagesDir)\collab\dist\**\*.d.ts;$(RSpreadsheetPackagesDir)\collab\dist\**\*.map"
+             Condition="Exists('$(RSpreadsheetPackagesDir)\collab\dist')"
+             Link="wwwroot\assets\collab\%(RecursiveDir)%(Filename)%(Extension)"
+             CopyToOutputDirectory="PreserveNewest"
+             Pack="true"
+             PackagePath="contentFiles\any\any\wwwroot\assets\collab\%(RecursiveDir)%(Filename)%(Extension)"
+             PackageCopyToOutput="true"
+             PackageFlatten="false" />
+
+    <Content Include="$(RSpreadsheetPackagesDir)\core\dist\**\*"
+             Exclude="$(RSpreadsheetPackagesDir)\core\dist\**\*.d.ts;$(RSpreadsheetPackagesDir)\core\dist\**\*.map"
+             Condition="Exists('$(RSpreadsheetPackagesDir)\core\dist')"
+             Link="wwwroot\assets\core\%(RecursiveDir)%(Filename)%(Extension)"
+             CopyToOutputDirectory="PreserveNewest"
+             Pack="true"
+             PackagePath="contentFiles\any\any\wwwroot\assets\core\%(RecursiveDir)%(Filename)%(Extension)"
+             PackageCopyToOutput="true"
+             PackageFlatten="false" />
+
+    <!-- Optional Wave 4 drop-in WASM packages (automatically bundled when present, zero C# changes required) -->
+    <Content Include="$(RSpreadsheetPackagesDir)\wasm\dist\**\*"
+             Exclude="$(RSpreadsheetPackagesDir)\wasm\dist\**\*.d.ts;$(RSpreadsheetPackagesDir)\wasm\dist\**\*.map"
+             Condition="Exists('$(RSpreadsheetPackagesDir)\wasm\dist')"
+             Link="wwwroot\assets\wasm\%(RecursiveDir)%(Filename)%(Extension)"
+             CopyToOutputDirectory="PreserveNewest"
+             Pack="true"
+             PackagePath="contentFiles\any\any\wwwroot\assets\wasm\%(RecursiveDir)%(Filename)%(Extension)"
+             PackageCopyToOutput="true"
+             PackageFlatten="false" />
+
+    <Content Include="$(RSpreadsheetPackagesDir)\wasm-xls\dist\**\*"
+             Exclude="$(RSpreadsheetPackagesDir)\wasm-xls\dist\**\*.d.ts;$(RSpreadsheetPackagesDir)\wasm-xls\dist\**\*.map"
+             Condition="Exists('$(RSpreadsheetPackagesDir)\wasm-xls\dist')"
+             Link="wwwroot\assets\wasm-xls\%(RecursiveDir)%(Filename)%(Extension)"
+             CopyToOutputDirectory="PreserveNewest"
+             Pack="true"
+             PackagePath="contentFiles\any\any\wwwroot\assets\wasm-xls\%(RecursiveDir)%(Filename)%(Extension)"
+             PackageCopyToOutput="true"
+             PackageFlatten="false" />
+  </ItemGroup>
+
+  <!-- Prevent MSB3277 (WindowsBase 4.0 vs 5.0) caused by Microsoft.Web.WebView2 adding WPF assembly in WinForms-only projects -->
+  <Target Name="RemoveWebView2WpfReference" BeforeTargets="ResolveAssemblyReferences">
+    <ItemGroup>
+      <Reference Remove="@(Reference)" Condition="'%(Filename)' == 'Microsoft.Web.WebView2.Wpf'" />
+    </ItemGroup>
+  </Target>
+
+  <!-- Verify required built web packages and license files exist before compile/pack -->
+  <Target Name="ValidateRSpreadsheetWebAssets" BeforeTargets="CoreCompile;GenerateNuspec">
+    <Error Condition="!Exists('$(RSpreadsheetPackagesDir)\theme\dist\index.js') Or !Exists('$(RSpreadsheetPackagesDir)\theme\dist\tokens.css')"
+           Text="Missing built @rspreadsheet/theme assets under '$(RSpreadsheetPackagesDir)\theme\dist'. Run 'pnpm build' at the repository root first." />
+    <Error Condition="!Exists('$(RSpreadsheetPackagesDir)\plugin-sdk\dist\index.js')"
+           Text="Missing built @rspreadsheet/plugin-sdk assets under '$(RSpreadsheetPackagesDir)\plugin-sdk\dist'. Run 'pnpm build' at the repository root first." />
+    <Error Condition="!Exists('$(RSpreadsheetPackagesDir)\collab\dist\index.js')"
+           Text="Missing built @rspreadsheet/collab assets under '$(RSpreadsheetPackagesDir)\collab\dist'. Run 'pnpm build' at the repository root first." />
+    <Error Condition="!Exists('$(RSpreadsheetPackagesDir)\core\dist\index.js') Or !Exists('$(RSpreadsheetPackagesDir)\core\dist\element.js')"
+           Text="Missing built @rspreadsheet/core assets under '$(RSpreadsheetPackagesDir)\core\dist'. Run 'pnpm build' at the repository root first." />
+    <Error Condition="!Exists('$(RSpreadsheetPackagesDir)\wasm\dist\index.js') Or !Exists('$(RSpreadsheetPackagesDir)\wasm\dist\pkg\rspreadsheet_wasm_bg.wasm')"
+           Text="Missing built @rspreadsheet/wasm assets under '$(RSpreadsheetPackagesDir)\wasm\dist'. Run 'pnpm build' at the repository root first." />
+    <Error Condition="!Exists('$(RSpreadsheetPackagesDir)\wasm-xls\dist\index.js') Or !Exists('$(RSpreadsheetPackagesDir)\wasm-xls\dist\pkg\rspreadsheet_xls_bg.wasm')"
+           Text="Missing built @rspreadsheet/wasm-xls assets under '$(RSpreadsheetPackagesDir)\wasm-xls\dist'. Run 'pnpm build' at the repository root first." />
+    <Error Condition="!Exists('$(RSpreadsheetRepoRoot)\LICENSE-MIT') Or !Exists('$(RSpreadsheetRepoRoot)\LICENSE-APACHE') Or !Exists('$(RSpreadsheetRepoRoot)\README.md')"
+           Text="Missing repository README.md, LICENSE-MIT, or LICENSE-APACHE at '$(RSpreadsheetRepoRoot)'." />
+  </Target>
+
+</Project>

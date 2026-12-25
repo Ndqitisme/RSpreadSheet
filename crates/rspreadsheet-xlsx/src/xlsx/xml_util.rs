@@ -1,0 +1,557 @@
+//! Low-level `quick-xml 0.43` helpers: entity/character-reference decoding, OpenXML `_xHHHH_`
+//! `ST_Xstring` unescaping/escaping, attribute extraction, and namespace-complete raw XML subtree
+//! capture (for `<extLst>`).
+
+use std::borrow::Cow;
+
+use quick_xml::Reader;
+use quick_xml::XmlVersion;
+use quick_xml::escape::resolve_predefined_entity;
+use quick_xml::events::{BytesRef, BytesStart, Event};
+use quick_xml::writer::Writer;
+
+use crate::IoError;
+
+/// Extracts a normalized attribute value matching `key` verbatim (e.g. `"r:id"`).
+pub fn attr_exact(e: &BytesStart<'_>, key: &str) -> Result<Option<String>, IoError> {
+    for attr_res in e.attributes().with_checks(false) {
+        let attr = attr_res.map_err(|err| IoError::Xml(err.to_string()))?;
+        if attr.key.as_ref() == key {
+            let val = attr
+                .normalized_value(XmlVersion::Implicit1_0)
+                .map_err(|err| IoError::Xml(err.to_string()))?;
+            return Ok(Some(val.into_owned()));
+        }
+    }
+    Ok(None)
+}
+
+/// Extracts a normalized attribute value matching `local_key` (ignoring namespace prefix).
+pub fn attr_local(e: &BytesStart<'_>, local_key: &str) -> Result<Option<String>, IoError> {
+    for attr_res in e.attributes().with_checks(false) {
+        let attr = attr_res.map_err(|err| IoError::Xml(err.to_string()))?;
+        if attr.key.local_name().as_ref() == local_key {
+            let val = attr
+                .normalized_value(XmlVersion::Implicit1_0)
+                .map_err(|err| IoError::Xml(err.to_string()))?;
+            return Ok(Some(val.into_owned()));
+        }
+    }
+    Ok(None)
+}
+
+/// Parses an OpenXML `ST_Boolean` attribute (`"1"` / `"true"` -> `true`, `"0"` / `"false"` -> `false`).
+#[inline]
+pub fn parse_xml_bool(val: &str) -> bool {
+    let t = val.trim();
+    t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("on")
+}
+
+/// Parses an OpenXML boolean toggle tag like `<b/>` (default `true`) vs `<b val="0"/>` (`false`).
+pub fn parse_toggle_tag_bool(e: &BytesStart<'_>) -> Result<bool, IoError> {
+    match attr_local(e, "val")? {
+        None => Ok(true),
+        Some(v) => Ok(parse_xml_bool(&v)),
+    }
+}
+
+/// Appends a resolved `Event::GeneralRef` (`&amp;`, `&lt;`, `&#10;`, `&#x000A;`) into `out`.
+pub fn push_general_ref(r: &BytesRef<'_>, out: &mut String) -> Result<(), IoError> {
+    if let Some(ch) = r
+        .resolve_char_ref()
+        .map_err(|err| IoError::Xml(err.to_string()))?
+    {
+        out.push(ch);
+        return Ok(());
+    }
+    let name = r.as_ref();
+    if let Some(resolved) = resolve_predefined_entity(name) {
+        out.push_str(resolved);
+        return Ok(());
+    }
+    Err(IoError::Xml(format!("unrecognized XML entity &{name};")))
+}
+
+/// Reads the full text content of an already-opened element `<tag>...</tag>` (handling
+/// `Event::Text`, `Event::CData`, and `Event::GeneralRef` in `quick-xml 0.43`) up to its matching
+/// closing tag.
+pub fn read_element_text(
+    reader: &mut Reader<&[u8]>,
+    start: &BytesStart<'_>,
+) -> Result<String, IoError> {
+    let end_name = start.name();
+    let mut depth = 1usize;
+    let mut out = String::new();
+    let mut buf = Vec::new();
+
+    loop {
+        buf.clear();
+        match reader
+            .read_event_into(&mut buf)
+            .map_err(|e| IoError::Xml(e.to_string()))?
+        {
+            Event::Start(e) => {
+                if e.name() == end_name {
+                    depth += 1;
+                }
+            }
+            Event::End(e) => {
+                if e.name() == end_name {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
+            Event::Text(t) => {
+                out.push_str(&t.xml10_content());
+            }
+            Event::CData(c) => {
+                out.push_str(&c.xml10_content());
+            }
+            Event::GeneralRef(r) => {
+                push_general_ref(&r, &mut out)?;
+            }
+            Event::Eof => {
+                return Err(IoError::Xml(format!(
+                    "unexpected EOF inside <{}>",
+                    end_name.as_ref()
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+/// Extracts all `xmlns:<prefix>="<uri>"` declarations from `e`, appending `(prefix, uri)` into `out`.
+pub fn extract_xmlns_bindings(
+    e: &BytesStart<'_>,
+    out: &mut Vec<(String, String)>,
+) -> Result<(), IoError> {
+    for attr_res in e.attributes().with_checks(false) {
+        let attr = attr_res.map_err(|err| IoError::Xml(err.to_string()))?;
+        let key = attr.key.as_ref();
+        if let Some(prefix) = key.strip_prefix("xmlns:") {
+            if !prefix.is_empty() {
+                let val = attr
+                    .normalized_value(XmlVersion::Implicit1_0)
+                    .map_err(|err| IoError::Xml(err.to_string()))?;
+                out.push((prefix.to_string(), val.into_owned()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Captures an entire raw XML subtree `<tag ...>...</tag>` verbatim as UTF-8 bytes
+/// (used for lossless round-trip of `<extLst>` at both workbook and worksheet levels).
+pub fn capture_raw_element(
+    reader: &mut Reader<&[u8]>,
+    start: &BytesStart<'_>,
+    is_empty: bool,
+) -> Result<Vec<u8>, IoError> {
+    capture_raw_element_with_ns(reader, start, is_empty, &[])
+}
+
+/// Captures `<tag ...>...</tag>` and hoists any needed `xmlns:<prefix>` declarations from
+/// `ancestor_ns` (such as `<workbook>` or `<worksheet>` root tags) directly onto `<tag>` so
+/// `<extLst>` remains 100% self-contained and W3C XML Namespace valid across round-trips.
+pub fn capture_raw_element_with_ns(
+    reader: &mut Reader<&[u8]>,
+    start: &BytesStart<'_>,
+    is_empty: bool,
+    ancestor_ns: &[(String, String)],
+) -> Result<Vec<u8>, IoError> {
+    let mut raw_writer = Writer::new(Vec::new());
+    if is_empty {
+        raw_writer
+            .write_event(Event::Empty(start.borrow()))
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+        return ensure_ext_lst_namespaces(&raw_writer.into_inner(), ancestor_ns, &[]);
+    }
+
+    raw_writer
+        .write_event(Event::Start(start.borrow()))
+        .map_err(|e| IoError::Xml(e.to_string()))?;
+
+    let target_name = start.name();
+    let mut depth = 1usize;
+    let mut buf = Vec::new();
+
+    loop {
+        buf.clear();
+        let ev = reader
+            .read_event_into(&mut buf)
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+        match &ev {
+            Event::Start(e) => {
+                if e.name() == target_name {
+                    depth += 1;
+                }
+                raw_writer
+                    .write_event(ev.borrow())
+                    .map_err(|err| IoError::Xml(err.to_string()))?;
+            }
+            Event::End(e) => {
+                raw_writer
+                    .write_event(ev.borrow())
+                    .map_err(|err| IoError::Xml(err.to_string()))?;
+                if e.name() == target_name {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
+            Event::Eof => {
+                return Err(IoError::Xml(format!(
+                    "unexpected EOF while capturing raw <{}>",
+                    target_name.as_ref()
+                )));
+            }
+            _ => {
+                raw_writer
+                    .write_event(ev.borrow())
+                    .map_err(|err| IoError::Xml(err.to_string()))?;
+            }
+        }
+    }
+
+    let captured = raw_writer.into_inner();
+    ensure_ext_lst_namespaces(&captured, ancestor_ns, &[])
+}
+
+/// Ensures every namespace prefix referenced inside `raw_ext_lst` (on element QNames, attribute
+/// QNames, and `Ignorable`/`Requires`/`MustUnderstand`/`ProcessContent` prefix-list attributes)
+/// is declared in scope (either via `already_declared_on_parent` or inside `raw_ext_lst` itself),
+/// injecting any missing `xmlns:<prefix>="<uri>"` declarations onto the root `<extLst>` element.
+pub fn ensure_ext_lst_namespaces(
+    raw_ext_lst: &[u8],
+    available_ancestor_ns: &[(String, String)],
+    already_declared_on_parent: &[&str],
+) -> Result<Vec<u8>, IoError> {
+    let mut reader = Reader::from_reader(raw_ext_lst);
+    reader.config_mut().trim_text(false);
+
+    let mut scope_stack: Vec<Vec<String>> = vec![
+        already_declared_on_parent
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+    ];
+    let mut missing_prefixes: Vec<String> = Vec::new();
+    let mut buf = Vec::new();
+
+    loop {
+        buf.clear();
+        let ev = reader
+            .read_event_into(&mut buf)
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+        match ev {
+            Event::Start(e) => {
+                let mut local_decls = Vec::new();
+                collect_local_xmlns_prefixes(&e, &mut local_decls)?;
+                scope_stack.push(local_decls);
+                record_missing_prefixes_on_tag(&e, &scope_stack, &mut missing_prefixes)?;
+            }
+            Event::Empty(e) => {
+                let mut local_decls = Vec::new();
+                collect_local_xmlns_prefixes(&e, &mut local_decls)?;
+                scope_stack.push(local_decls);
+                record_missing_prefixes_on_tag(&e, &scope_stack, &mut missing_prefixes)?;
+                scope_stack.pop();
+            }
+            Event::End(_) => {
+                if scope_stack.len() > 1 {
+                    scope_stack.pop();
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+
+    if missing_prefixes.is_empty() {
+        return Ok(raw_ext_lst.to_vec());
+    }
+
+    let mut reader2 = Reader::from_reader(raw_ext_lst);
+    reader2.config_mut().trim_text(false);
+    let mut writer = Writer::new(Vec::with_capacity(
+        raw_ext_lst.len() + missing_prefixes.len() * 72,
+    ));
+    let mut patched_root = false;
+
+    loop {
+        buf.clear();
+        let ev = reader2
+            .read_event_into(&mut buf)
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+        match &ev {
+            Event::Start(e) if !patched_root => {
+                patched_root = true;
+                let mut root = e.to_owned();
+                append_missing_xmlns_attrs(&mut root, &missing_prefixes, available_ancestor_ns);
+                writer
+                    .write_event(Event::Start(root))
+                    .map_err(|err| IoError::Xml(err.to_string()))?;
+            }
+            Event::Empty(e) if !patched_root => {
+                patched_root = true;
+                let mut root = e.to_owned();
+                append_missing_xmlns_attrs(&mut root, &missing_prefixes, available_ancestor_ns);
+                writer
+                    .write_event(Event::Empty(root))
+                    .map_err(|err| IoError::Xml(err.to_string()))?;
+            }
+            Event::Eof => break,
+            _ => {
+                writer
+                    .write_event(ev.borrow())
+                    .map_err(|err| IoError::Xml(err.to_string()))?;
+            }
+        }
+    }
+
+    Ok(writer.into_inner())
+}
+
+fn collect_local_xmlns_prefixes(
+    e: &BytesStart<'_>,
+    out: &mut Vec<String>,
+) -> Result<(), IoError> {
+    for attr_res in e.attributes().with_checks(false) {
+        let attr = attr_res.map_err(|err| IoError::Xml(err.to_string()))?;
+        if let Some(p) = attr.key.as_ref().strip_prefix("xmlns:") {
+            if !p.is_empty() {
+                out.push(p.to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_prefix_declared(prefix: &str, scope_stack: &[Vec<String>]) -> bool {
+    if prefix.is_empty() || prefix == "xml" || prefix == "xmlns" {
+        return true;
+    }
+    scope_stack
+        .iter()
+        .any(|frame| frame.iter().any(|p| p == prefix))
+}
+
+fn push_unique_missing(prefix: &str, scope_stack: &[Vec<String>], missing: &mut Vec<String>) {
+    if !is_prefix_declared(prefix, scope_stack) && !missing.iter().any(|m| m == prefix) {
+        missing.push(prefix.to_string());
+    }
+}
+
+fn record_missing_prefixes_on_tag(
+    e: &BytesStart<'_>,
+    scope_stack: &[Vec<String>],
+    missing: &mut Vec<String>,
+) -> Result<(), IoError> {
+    if let Some((elem_prefix, _)) = e.name().as_ref().split_once(':') {
+        push_unique_missing(elem_prefix, scope_stack, missing);
+    }
+
+    for attr_res in e.attributes().with_checks(false) {
+        let attr = attr_res.map_err(|err| IoError::Xml(err.to_string()))?;
+        let key = attr.key.as_ref();
+        if key == "xmlns" || key.starts_with("xmlns:") {
+            continue;
+        }
+        let attr_prefix_opt = key.split_once(':').map(|(p, _)| p);
+        if let Some(attr_prefix) = attr_prefix_opt {
+            push_unique_missing(attr_prefix, scope_stack, missing);
+        }
+        let local = attr.key.local_name();
+        if matches!(
+            local.as_ref(),
+            "Ignorable" | "Requires" | "MustUnderstand" | "ProcessContent"
+        ) {
+            let val = attr
+                .normalized_value(XmlVersion::Implicit1_0)
+                .map_err(|err| IoError::Xml(err.to_string()))?;
+            for tok in val.split_whitespace() {
+                let p = tok.split(':').next().unwrap_or("");
+                push_unique_missing(p, scope_stack, missing);
+            }
+        } else if attr_prefix_opt == Some("xsi") && local.as_ref() == "type" {
+            let val = attr
+                .normalized_value(XmlVersion::Implicit1_0)
+                .map_err(|err| IoError::Xml(err.to_string()))?;
+            if let Some((qname_prefix, _)) = val.trim().split_once(':') {
+                push_unique_missing(qname_prefix, scope_stack, missing);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn append_missing_xmlns_attrs(
+    root: &mut BytesStart<'_>,
+    missing_prefixes: &[String],
+    available_ancestor_ns: &[(String, String)],
+) {
+    for prefix in missing_prefixes {
+        let uri = available_ancestor_ns
+            .iter()
+            .rev()
+            .find(|(p, _)| p == prefix)
+            .map(|(_, u)| u.clone())
+            .unwrap_or_else(|| known_openxml_ext_namespace_uri(prefix));
+        let attr_name = format!("xmlns:{prefix}");
+        root.push_attribute((attr_name.as_str(), uri.as_str()));
+    }
+}
+
+fn known_openxml_ext_namespace_uri(prefix: &str) -> String {
+    let std_uri = match prefix {
+        "r" => "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+        "mc" => "http://schemas.openxmlformats.org/markup-compatibility/2006",
+        "xsi" => "http://www.w3.org/2001/XMLSchema-instance",
+        "x" => "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+        "a" => "http://schemas.openxmlformats.org/drawingml/2006/main",
+        "c" => "http://schemas.openxmlformats.org/drawingml/2006/chart",
+        "xdr" => "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing",
+        "v" => "urn:schemas-microsoft-com:vml",
+        "o" => "urn:schemas-microsoft-com:office:office",
+        "x14" => "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main",
+        "x14ac" => "http://schemas.microsoft.com/office/spreadsheetml/2009/9/ac",
+        "xm" => "http://schemas.microsoft.com/office/excel/2006/main",
+        "x15" => "http://schemas.microsoft.com/office/spreadsheetml/2010/11/main",
+        "x15ac" => "http://schemas.microsoft.com/office/spreadsheetml/2010/11/ac",
+        "x16" => "http://schemas.microsoft.com/office/spreadsheetml/2014/main",
+        "x16r2" => "http://schemas.microsoft.com/office/spreadsheetml/2015/02/main",
+        "x16r3" => "http://schemas.microsoft.com/office/spreadsheetml/2018/08/main",
+        "xr" => "http://schemas.microsoft.com/office/spreadsheetml/2014/revision",
+        "xr2" => "http://schemas.microsoft.com/office/spreadsheetml/2015/revision2",
+        "xr3" => "http://schemas.microsoft.com/office/spreadsheetml/2016/revision3",
+        "xr6" => "http://schemas.microsoft.com/office/spreadsheetml/2016/revision6",
+        "xr10" => "http://schemas.microsoft.com/office/spreadsheetml/2016/revision10",
+        "xr16" => "http://schemas.microsoft.com/office/spreadsheetml/2017/revision16",
+        "xda" => "http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray",
+        "xlrd" => "http://schemas.microsoft.com/office/spreadsheetml/2017/richdata",
+        "xlrd2" => "http://schemas.microsoft.com/office/spreadsheetml/2017/richdata2",
+        "xcalcf" => "http://schemas.microsoft.com/office/spreadsheetml/2018/calcfeatures",
+        "xlPr" => "http://schemas.microsoft.com/office/spreadsheetml/2016/01/main",
+        _ => return format!("urn:schemas-microsoft-com:office:spreadsheetml:ext:{prefix}"),
+    };
+    std_uri.to_string()
+}
+
+/// Skips the remainder of an opened element `<tag>...</tag>`.
+pub fn skip_element(reader: &mut Reader<&[u8]>, start: &BytesStart<'_>) -> Result<(), IoError> {
+    let mut buf = Vec::new();
+    reader
+        .read_to_end_into(start.name(), &mut buf)
+        .map_err(|e| IoError::Xml(e.to_string()))?;
+    Ok(())
+}
+
+/// Unescapes OpenXML `ST_Xstring` `_xHHHH_` hexadecimal escapes (ECMA-376 Part 1 §22.9.2.19),
+/// e.g. `"_x000D_\n"` -> `"\r\n"`, `"_x005F_x000D_"` -> `"_x000D_"`.
+pub fn unescape_openxml_xstring(s: &str) -> Cow<'_, str> {
+    if !s.contains("_x") && !s.contains("_X") {
+        return Cow::Borrowed(s);
+    }
+
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if i + 7 <= bytes.len()
+            && bytes[i] == b'_'
+            && matches!(bytes[i + 1], b'x' | b'X')
+            && bytes[i + 6] == b'_'
+            && bytes[i + 2..i + 6].iter().all(u8::is_ascii_hexdigit)
+        {
+            if let Ok(code) = u32::from_str_radix(&s[i + 2..i + 6], 16) {
+                if let Some(ch) = char::from_u32(code) {
+                    out.push(ch);
+                    i += 7;
+                    continue;
+                }
+            }
+        }
+        let Some(ch) = s[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    Cow::Owned(out)
+}
+
+/// Escapes control characters disallowed in XML 1.0 (`0x00..=0x1F` except `\t` and `\n`, plus `\r`
+/// and literal `_xHHHH_` sequences) using OpenXML `ST_Xstring` `_xHHHH_` notation.
+pub fn escape_openxml_xstring(s: &str) -> Cow<'_, str> {
+    let bytes = s.as_bytes();
+    let needs_escape = s.chars().any(|ch| {
+        let code = ch as u32;
+        (code < 0x20 && ch != '\t' && ch != '\n') || ch == '\u{FFFE}' || ch == '\u{FFFF}'
+    }) || has_literal_xstring_pattern(bytes);
+
+    if !needs_escape {
+        return Cow::Borrowed(s);
+    }
+
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 7 <= bytes.len()
+            && bytes[i] == b'_'
+            && matches!(bytes[i + 1], b'x' | b'X')
+            && bytes[i + 6] == b'_'
+            && bytes[i + 2..i + 6].iter().all(u8::is_ascii_hexdigit)
+        {
+            // Escape the leading `_` as `_x005F_` so literal `_x000D_` round-trips unchanged!
+            out.push_str("_x005F_");
+            i += 1;
+            continue;
+        }
+        let Some(ch) = s[i..].chars().next() else {
+            break;
+        };
+        let code = ch as u32;
+        if (code < 0x20 && ch != '\t' && ch != '\n') || ch == '\u{FFFE}' || ch == '\u{FFFF}' {
+            out.push_str(&format!("_x{code:04X}_"));
+        } else {
+            out.push(ch);
+        }
+        i += ch.len_utf8();
+    }
+
+    Cow::Owned(out)
+}
+
+fn has_literal_xstring_pattern(bytes: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i + 7 <= bytes.len() {
+        if bytes[i] == b'_'
+            && matches!(bytes[i + 1], b'x' | b'X')
+            && bytes[i + 6] == b'_'
+            && bytes[i + 2..i + 6].iter().all(u8::is_ascii_hexdigit)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Returns `true` if `<t>` requires `xml:space="preserve"` so leading/trailing spaces or newlines
+/// are never stripped by Excel or XML parsers.
+#[inline]
+pub fn needs_xml_space_preserve(s: &str) -> bool {
+    s.starts_with(|c: char| c.is_whitespace())
+        || s.ends_with(|c: char| c.is_whitespace())
+        || s.contains('\n')
+        || s.contains('\r')
+        || s.contains('\t')
+        || s.contains("  ")
+}

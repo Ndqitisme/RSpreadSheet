@@ -1,0 +1,893 @@
+//! Round-4 Surgical Adversarial Regression Suite closing all 4 defects from `#171`:
+//! - `N1`: `64`- and `100`-level nested higher-order & short-circuit functions invoked via
+//!   `EtaBuiltin` (`LET(m, MAP, m(...))`, `DefinedName` `MY_MAP = MAP`, inline `(IF(TRUE, MAP, REDUCE))(...)`,
+//!   `REDUCE`/`SCAN`/`BYROW`/`BYCOL`/`MAKEARRAY`, `IFS`/`SWITCH`/`CHOOSE`/`IF`/`IFERROR`/`IFNA`, and
+//!   value-level `EtaBuiltin` callbacks) on a hard-locked `1 MiB` thread stack (`debug` & `--release`).
+//! - `N2`: `upgrade_ast_axes` marks `*changed = true` whenever `AxisSpanWitness` is refreshed on
+//!   mid-range insertions, preserving newly inserted interior rows/columns across subsequent boundary deletions
+//!   on both small (`A2:A5`) and `> 4,096`-entry (`A101:A5100`, `CW1:GMB1`, `101:5100`) spans.
+//! - `N4`: `circular_spill_ghosts` / `circular_spill_owners` track relative visual `(dr, dc)` offsets
+//!   from `anchor` and reconcile across `insert_rows_at` / `insert_cols_at` / `remove_row_at`, breaking
+//!   ghost-spill cycles cleanly when former ghost cells shift outside the spill footprint (including cross-sheet)
+//!   while keeping true cycles locked in `#CALC!`.
+//! - `V5`: Exact `PendingTail` delta resolution across all 5 combinations of partially-deleted mid-insert batches,
+//!   repeated 1-row mid-insert+delete runs merged ahead of natural tail deletions, pure natural tail expansion/deletion,
+//!   and multi-peer (`peer = 0, 1, 2`) row & column (`=SUM(A1:ZZ1)`) edits.
+
+use rspreadsheet_calc::{CalcGraph, FormulaDialect};
+use rspreadsheet_model::{
+    CellCoord, CellError, CellValue, ColId, DefinedName, FormulaId, RowId, SheetId, Workbook,
+};
+
+fn set_num(wb: &mut Workbook, sheet: SheetId, r: u32, c: u32, n: f64) -> (SheetId, RowId, ColId) {
+    let st = wb.sheet_mut(sheet).unwrap();
+    let (rid, cid) = st.set_value_at(r, c, CellValue::Number(n)).unwrap();
+    (sheet, rid, cid)
+}
+
+fn set_formula(
+    wb: &mut Workbook,
+    calc: &mut CalcGraph,
+    sheet: SheetId,
+    r: u32,
+    c: u32,
+    src: &str,
+) -> (FormulaId, (SheetId, RowId, ColId)) {
+    let (rid, cid) = wb.sheet_mut(sheet).unwrap().ensure_cell_ids(r, c).unwrap();
+    let fid = calc.parse_and_bind(wb, (sheet, rid, cid), src).unwrap();
+    (fid, (sheet, rid, cid))
+}
+
+fn val_at(wb: &Workbook, sheet: SheetId, r: u32, c: u32) -> CellValue {
+    wb.sheet(sheet).unwrap().get_value_at(r, c)
+}
+
+fn num_at(wb: &Workbook, sheet: SheetId, r: u32, c: u32) -> f64 {
+    match val_at(wb, sheet, r, c) {
+        CellValue::Number(n) => n,
+        other => panic!("expected Number at ({r},{c}), got {other:?}"),
+    }
+}
+
+fn build_let_eta_map(levels: usize) -> String {
+    let mut inner = String::from("1");
+    for i in 0..levels {
+        inner = format!("LET(m{i}, MAP, m{i}({{1}}, LAMBDA(x{i}, x{i} + {inner})))");
+    }
+    format!("={inner}")
+}
+
+fn build_def_eta_map(levels: usize) -> String {
+    let mut inner = String::from("1");
+    for i in 0..levels {
+        inner = format!("MY_MAP({{1}}, LAMBDA(x{i}, x{i} + {inner}))");
+    }
+    format!("={inner}")
+}
+
+fn build_inline_callee_eta_map(levels: usize) -> String {
+    let mut inner = String::from("1");
+    for i in 0..levels {
+        inner = format!("IF(TRUE, MAP, REDUCE)({{1}}, LAMBDA(x{i}, x{i} + {inner}))");
+    }
+    format!("={inner}")
+}
+
+fn build_let_eta_reduce(levels: usize) -> String {
+    let mut inner = String::from("0");
+    for i in 0..levels {
+        inner = format!(
+            "LET(r{i}, REDUCE, r{i}(0, {{1}}, LAMBDA(a{i}, x{i}, a{i} + x{i} + {inner})))"
+        );
+    }
+    format!("={inner}")
+}
+
+fn build_def_eta_reduce(levels: usize) -> String {
+    let mut inner = String::from("0");
+    for i in 0..levels {
+        inner = format!("MY_REDUCE(0, {{1}}, LAMBDA(a{i}, x{i}, a{i} + x{i} + {inner}))");
+    }
+    format!("={inner}")
+}
+
+fn build_let_eta_scan(levels: usize) -> String {
+    let mut inner = String::from("0");
+    for i in 0..levels {
+        inner = format!(
+            "LET(s{i}, SCAN, @s{i}(0, {{1}}, LAMBDA(a{i}, x{i}, a{i} + x{i} + {inner})))"
+        );
+    }
+    format!("={inner}")
+}
+
+fn build_def_eta_byrow(levels: usize) -> String {
+    let mut inner = String::from("0");
+    for i in 0..levels {
+        inner = format!("@MY_BYROW({{1}}, LAMBDA(r{i}, SUM(r{i}) + {inner}))");
+    }
+    format!("={inner}")
+}
+
+fn build_def_eta_bycol(levels: usize) -> String {
+    let mut inner = String::from("0");
+    for i in 0..levels {
+        inner = format!("@MY_BYCOL({{1}}, LAMBDA(c{i}, SUM(c{i}) + {inner}))");
+    }
+    format!("={inner}")
+}
+
+fn build_def_eta_makearray(levels: usize) -> String {
+    let mut inner = String::from("0");
+    for i in 0..levels {
+        inner = format!("@MY_MAKEARRAY(1, 1, LAMBDA(r{i}, c{i}, r{i} + {inner}))");
+    }
+    format!("={inner}")
+}
+
+fn build_let_eta_ifs(levels: usize) -> String {
+    let mut inner = String::from("0");
+    for i in 0..levels {
+        // Note: `1/0` in untaken branch also verifies lazy short-circuiting through EtaBuiltin!
+        inner = format!("LET(f{i}, IFS, f{i}(FALSE, 1/0, TRUE, 1 + ({inner})))");
+    }
+    format!("={inner}")
+}
+
+fn build_def_eta_switch(levels: usize) -> String {
+    let mut inner = String::from("0");
+    for _ in 0..levels {
+        inner = format!("MY_SWITCH(2, 1, 1/0, 2, 1 + ({inner}), 1/0)");
+    }
+    format!("={inner}")
+}
+
+fn build_def_eta_choose(levels: usize) -> String {
+    let mut inner = String::from("0");
+    for _ in 0..levels {
+        inner = format!("MY_CHOOSE(2, 1/0, 1 + ({inner}), 1/0)");
+    }
+    format!("={inner}")
+}
+
+// ============================================================================
+// N1: EtaBuiltin higher-order & control-flow calls at 64 & 100 levels on 1 MiB stack
+// ============================================================================
+
+#[test]
+fn regression_r4_n1_eta_builtin_let_and_defined_name_64_and_100_on_1mib_stack() {
+    let handle = std::thread::Builder::new()
+        .name("wasm-1mib-r4-n1".into())
+        .stack_size(1024 * 1024)
+        .spawn(|| {
+            let mut wb = Workbook::new();
+            let s0 = wb.active_sheet;
+            let mut calc = CalcGraph::new();
+
+            for (alias, target) in [
+                ("MY_MAP", "MAP"),
+                ("MY_REDUCE", "REDUCE"),
+                ("MY_SCAN", "SCAN"),
+                ("MY_BYROW", "BYROW"),
+                ("MY_BYCOL", "BYCOL"),
+                ("MY_MAKEARRAY", "MAKEARRAY"),
+                ("MY_IFS", "IFS"),
+                ("MY_SWITCH", "SWITCH"),
+                ("MY_CHOOSE", "CHOOSE"),
+            ] {
+                wb.set_defined_name(DefinedName::new(alias, None, target));
+            }
+
+            // 1. Exact #171 reproducers at 64 AND 100 levels:
+            //    `LET(m, MAP, m({1}, LAMBDA(...)))` & `MY_MAP({1}, LAMBDA(...))`
+            set_formula(&mut wb, &mut calc, s0, 0, 0, &build_let_eta_map(64));
+            set_formula(&mut wb, &mut calc, s0, 1, 0, &build_let_eta_map(100));
+            set_formula(&mut wb, &mut calc, s0, 2, 0, &build_def_eta_map(64));
+            set_formula(&mut wb, &mut calc, s0, 3, 0, &build_def_eta_map(100));
+            set_formula(
+                &mut wb,
+                &mut calc,
+                s0,
+                4,
+                0,
+                &build_inline_callee_eta_map(100),
+            );
+
+            // 2. All sibling higher-order builtins via LET & DefinedName EtaBuiltin at 64 & 100 levels
+            set_formula(&mut wb, &mut calc, s0, 5, 0, &build_let_eta_reduce(64));
+            set_formula(&mut wb, &mut calc, s0, 6, 0, &build_def_eta_reduce(100));
+            set_formula(&mut wb, &mut calc, s0, 7, 0, &build_let_eta_scan(64));
+            set_formula(&mut wb, &mut calc, s0, 8, 0, &build_def_eta_byrow(100));
+            set_formula(&mut wb, &mut calc, s0, 9, 0, &build_def_eta_bycol(100));
+            set_formula(&mut wb, &mut calc, s0, 10, 0, &build_def_eta_makearray(100));
+
+            // 3. Control-flow short-circuit builtins via LET & DefinedName EtaBuiltin at 64 & 100 levels
+            set_formula(&mut wb, &mut calc, s0, 11, 0, &build_let_eta_ifs(64));
+            set_formula(&mut wb, &mut calc, s0, 12, 0, &build_let_eta_ifs(100));
+            set_formula(&mut wb, &mut calc, s0, 13, 0, &build_def_eta_switch(100));
+            set_formula(&mut wb, &mut calc, s0, 14, 0, &build_def_eta_choose(100));
+
+            // 4. Value-level EtaBuiltin callbacks passed into MAP / MAKEARRAY / REDUCE
+            set_formula(
+                &mut wb,
+                &mut calc,
+                s0,
+                15,
+                0,
+                "=SUM(MAP({TRUE;FALSE}, {10;20}, {30;40}, IF))",
+            );
+            set_formula(
+                &mut wb,
+                &mut calc,
+                s0,
+                16,
+                0,
+                "=SUM(MAP({1;2}, {100;200}, {300;400}, CHOOSE))",
+            );
+            set_formula(
+                &mut wb,
+                &mut calc,
+                s0,
+                17,
+                0,
+                "=SUM(MAP({#DIV/0!;5}, {99;88}, IFERROR))",
+            );
+            set_formula(
+                &mut wb,
+                &mut calc,
+                s0,
+                18,
+                0,
+                "=SUM(MAP({FALSE;TRUE}, {10;15}, {TRUE;TRUE}, {25;35}, IFS))",
+            );
+            set_formula(
+                &mut wb,
+                &mut calc,
+                s0,
+                19,
+                0,
+                "=SUM(MAP({2;9}, {1;1}, {10;10}, {2;2}, {20;20}, {70;70}, SWITCH))",
+            );
+
+            // 5. Exceeding MAX_EVAL_DEPTH (200 levels * 2 FuncCalls = 400 > 256, within MAX_PARSE_DEPTH 1024)
+            //    via LET/DefinedName EtaBuiltin + circular DefinedName alias returns #CALC! cleanly!
+            wb.set_defined_name(DefinedName::new("LOOP_A", None, "LOOP_B"));
+            wb.set_defined_name(DefinedName::new("LOOP_B", None, "LOOP_A"));
+            set_formula(&mut wb, &mut calc, s0, 20, 0, &build_let_eta_map(200));
+            set_formula(&mut wb, &mut calc, s0, 21, 0, &build_def_eta_map(300));
+            set_formula(&mut wb, &mut calc, s0, 22, 0, "=LOOP_A(1)");
+
+            let rep = calc.recalculate_dirty(&mut wb, &[]);
+            assert!(rep.circular_cells.is_empty());
+
+            assert_eq!(num_at(&wb, s0, 0, 0), 65.0);
+            assert_eq!(num_at(&wb, s0, 1, 0), 101.0);
+            assert_eq!(num_at(&wb, s0, 2, 0), 65.0);
+            assert_eq!(num_at(&wb, s0, 3, 0), 101.0);
+            assert_eq!(num_at(&wb, s0, 4, 0), 101.0);
+
+            assert_eq!(num_at(&wb, s0, 5, 0), 64.0);
+            assert_eq!(num_at(&wb, s0, 6, 0), 100.0);
+            assert_eq!(num_at(&wb, s0, 7, 0), 64.0);
+            assert_eq!(num_at(&wb, s0, 8, 0), 100.0);
+            assert_eq!(num_at(&wb, s0, 9, 0), 100.0);
+            assert_eq!(num_at(&wb, s0, 10, 0), 100.0);
+
+            assert_eq!(num_at(&wb, s0, 11, 0), 64.0);
+            assert_eq!(num_at(&wb, s0, 12, 0), 100.0);
+            assert_eq!(num_at(&wb, s0, 13, 0), 100.0);
+            assert_eq!(num_at(&wb, s0, 14, 0), 100.0);
+
+            assert_eq!(num_at(&wb, s0, 15, 0), 50.0); // 10 + 40
+            assert_eq!(num_at(&wb, s0, 16, 0), 500.0); // 100 + 400
+            assert_eq!(num_at(&wb, s0, 17, 0), 104.0); // 99 + 5
+            assert_eq!(num_at(&wb, s0, 18, 0), 40.0); // 25 + 15
+            assert_eq!(num_at(&wb, s0, 19, 0), 90.0); // 20 + 70
+
+            assert_eq!(val_at(&wb, s0, 20, 0), CellValue::Error(CellError::Calc));
+            assert_eq!(val_at(&wb, s0, 21, 0), CellValue::Error(CellError::Calc));
+            assert_eq!(val_at(&wb, s0, 22, 0), CellValue::Error(CellError::Calc));
+        })
+        .expect("spawn 1 MiB stack thread");
+
+    handle
+        .join()
+        .expect("1 MiB stack thread overflowed or panicked");
+}
+
+// ============================================================================
+// N2: Witness refresh persists `*changed = true` across mid-insert + boundary delete
+// ============================================================================
+
+#[test]
+fn regression_r4_n2_witness_refresh_persists_inserted_interior_rows_and_cols() {
+    // 1. Exact #171 Case 1:
+    //    `A1..A5 = 1`, `=SUM(A2:A5)` -> `insert_rows_at(2, 1, 0)` + `A3 = 100` + `recalculate_dirty`
+    //    (`=SUM(A2:A6)` = `104.0`) -> `remove_row_at(1)` (delete `A2`) -> `=SUM(A2:A5)` (`103.0`)!
+    {
+        let mut wb = Workbook::new();
+        let s0 = wb.active_sheet;
+        wb.sheet_mut(s0).unwrap().ensure_grid_size(10, 3).unwrap();
+        for r in 0..5u32 {
+            set_num(&mut wb, s0, r, 0, 1.0);
+        }
+        let mut calc = CalcGraph::new();
+        let (fid, _) = set_formula(&mut wb, &mut calc, s0, 0, 1, "=SUM(A2:A5)");
+        calc.recalculate_dirty(&mut wb, &[]);
+        assert_eq!(num_at(&wb, s0, 0, 1), 4.0);
+
+        wb.sheet_mut(s0).unwrap().insert_rows_at(2, 1, 0).unwrap();
+        let a3 = set_num(&mut wb, s0, 2, 0, 100.0);
+        calc.recalculate_dirty(&mut wb, &[a3]);
+        assert_eq!(
+            calc.format_formula(&wb, fid, FormulaDialect::DisplayLocale),
+            "=SUM(A2:A6)"
+        );
+        assert_eq!(num_at(&wb, s0, 0, 1), 104.0);
+
+        wb.sheet_mut(s0).unwrap().remove_row_at(1);
+        assert_eq!(
+            calc.format_formula(&wb, fid, FormulaDialect::DisplayLocale),
+            "=SUM(A2:A5)"
+        );
+        calc.recalculate_dirty(&mut wb, &[]);
+        assert_eq!(
+            calc.format_formula(&wb, fid, FormulaDialect::DisplayLocale),
+            "=SUM(A2:A5)"
+        );
+        assert_eq!(num_at(&wb, s0, 0, 1), 103.0);
+    }
+
+    // 2. Exact #171 Case 2 (> 4,096 rows):
+    //    `=SUM(A101:A5100)` (`1.0` each, `A1..A100 = 1000.0`) -> `insert_rows_at(101, 500, 0)` (`= 1.0`)
+    //    + `recalculate_dirty` (`5500.0`) -> `remove_row_at(100)` (delete `A101`)
+    //    -> `=SUM(A101:A5599)` (`5499.0`), plus reversed `A5100:A101` & whole-row `101:5100`!
+    {
+        let mut wb = Workbook::new();
+        let s0 = wb.active_sheet;
+        wb.sheet_mut(s0).unwrap().ensure_grid_size(5_150, 4).unwrap();
+        for r in 0..100u32 {
+            set_num(&mut wb, s0, r, 0, 1000.0); // Outer rows above A101
+        }
+        for r in 100..5_100u32 {
+            set_num(&mut wb, s0, r, 0, 1.0);
+        }
+
+        let mut calc = CalcGraph::new();
+        let (fid_fwd, _) = set_formula(&mut wb, &mut calc, s0, 0, 1, "=SUM(A101:A5100)");
+        let (fid_rev, _) = set_formula(&mut wb, &mut calc, s0, 0, 2, "=SUM(A5100:A101)");
+        let (fid_row, _) = set_formula(&mut wb, &mut calc, s0, 0, 3, "=SUM(101:5100)");
+        calc.recalculate_dirty(&mut wb, &[]);
+        assert_eq!(num_at(&wb, s0, 0, 1), 5000.0);
+        assert_eq!(num_at(&wb, s0, 0, 2), 5000.0);
+        assert_eq!(num_at(&wb, s0, 0, 3), 5000.0);
+
+        wb.sheet_mut(s0)
+            .unwrap()
+            .insert_rows_at(101, 500, 0)
+            .unwrap();
+        for r in 101..601u32 {
+            set_num(&mut wb, s0, r, 0, 1.0);
+        }
+        calc.recalculate_dirty(&mut wb, &[]);
+        assert_eq!(
+            calc.format_formula(&wb, fid_fwd, FormulaDialect::DisplayLocale),
+            "=SUM(A101:A5600)"
+        );
+        assert_eq!(num_at(&wb, s0, 0, 1), 5500.0);
+        assert_eq!(num_at(&wb, s0, 0, 2), 5500.0);
+        assert_eq!(num_at(&wb, s0, 0, 3), 5500.0);
+
+        // Delete top boundary row A101 (`idx = 100`) -> MUST preserve all 500 newly inserted rows!
+        wb.sheet_mut(s0).unwrap().remove_row_at(100);
+        assert_eq!(
+            calc.format_formula(&wb, fid_fwd, FormulaDialect::DisplayLocale),
+            "=SUM(A101:A5599)"
+        );
+        assert_eq!(
+            calc.format_formula(&wb, fid_rev, FormulaDialect::DisplayLocale),
+            "=SUM(A101:A5599)"
+        );
+        assert_eq!(
+            calc.format_formula(&wb, fid_row, FormulaDialect::DisplayLocale),
+            "=SUM(101:5599)"
+        );
+        calc.recalculate_dirty(&mut wb, &[]);
+        assert_eq!(
+            calc.format_formula(&wb, fid_fwd, FormulaDialect::DisplayLocale),
+            "=SUM(A101:A5599)"
+        );
+        assert_eq!(num_at(&wb, s0, 0, 1), 5499.0);
+        assert_eq!(num_at(&wb, s0, 0, 2), 5499.0);
+        assert_eq!(num_at(&wb, s0, 0, 3), 5499.0);
+    }
+
+    // 3. Column axis counterpart (`=SUM(B1:E1)` + `insert_cols_at(2, 1, 0)` + `remove_col_at(1)`)
+    {
+        let mut wb = Workbook::new();
+        let s0 = wb.active_sheet;
+        wb.sheet_mut(s0).unwrap().ensure_grid_size(3, 10).unwrap();
+        for c in 0..5u32 {
+            set_num(&mut wb, s0, 0, c, 1.0);
+        }
+        let mut calc = CalcGraph::new();
+        let (fid, _) = set_formula(&mut wb, &mut calc, s0, 1, 0, "=SUM(B1:E1)");
+        calc.recalculate_dirty(&mut wb, &[]);
+        assert_eq!(num_at(&wb, s0, 1, 0), 4.0);
+
+        wb.sheet_mut(s0).unwrap().insert_cols_at(2, 1, 0).unwrap();
+        let c1 = set_num(&mut wb, s0, 0, 2, 100.0);
+        calc.recalculate_dirty(&mut wb, &[c1]);
+        assert_eq!(
+            calc.format_formula(&wb, fid, FormulaDialect::DisplayLocale),
+            "=SUM(B1:F1)"
+        );
+        assert_eq!(num_at(&wb, s0, 1, 0), 104.0);
+
+        wb.sheet_mut(s0).unwrap().remove_col_at(1);
+        assert_eq!(
+            calc.format_formula(&wb, fid, FormulaDialect::DisplayLocale),
+            "=SUM(B1:E1)"
+        );
+        calc.recalculate_dirty(&mut wb, &[]);
+        assert_eq!(
+            calc.format_formula(&wb, fid, FormulaDialect::DisplayLocale),
+            "=SUM(B1:E1)"
+        );
+        assert_eq!(num_at(&wb, s0, 1, 0), 103.0);
+
+        // Bottom-boundary deletion counterpart: `=SUM(A2:A5)` + `insert_rows_at(4, 1, 0)` + `A5=100`
+        // + `recalculate_dirty` (`=SUM(A2:A6)` = `104.0`) -> `remove_row_at(5)` (delete `A6`) -> `=SUM(A2:A5)` (`103.0`)!
+        let mut wb_bot = Workbook::new();
+        let sb = wb_bot.active_sheet;
+        wb_bot.sheet_mut(sb).unwrap().ensure_grid_size(10, 3).unwrap();
+        for r in 0..5u32 {
+            set_num(&mut wb_bot, sb, r, 0, 1.0);
+        }
+        let mut calc_bot = CalcGraph::new();
+        let (fid_bot, _) = set_formula(&mut wb_bot, &mut calc_bot, sb, 0, 1, "=SUM(A2:A5)");
+        calc_bot.recalculate_dirty(&mut wb_bot, &[]);
+        wb_bot.sheet_mut(sb).unwrap().insert_rows_at(4, 1, 0).unwrap();
+        let a5 = set_num(&mut wb_bot, sb, 4, 0, 100.0);
+        calc_bot.recalculate_dirty(&mut wb_bot, &[a5]);
+        assert_eq!(num_at(&wb_bot, sb, 0, 1), 104.0);
+        wb_bot.sheet_mut(sb).unwrap().remove_row_at(5);
+        assert_eq!(
+            calc_bot.format_formula(&wb_bot, fid_bot, FormulaDialect::DisplayLocale),
+            "=SUM(A2:A5)"
+        );
+        calc_bot.recalculate_dirty(&mut wb_bot, &[]);
+        assert_eq!(num_at(&wb_bot, sb, 0, 1), 103.0);
+    }
+}
+
+// ============================================================================
+// N4: Ghost-spill cycles break cleanly when row/col insertion shifts cell out of footprint
+// ============================================================================
+
+#[test]
+fn regression_r4_n4_insert_row_or_col_breaks_ghost_spill_cycle_while_true_cycles_hold() {
+    // 1. Exact #171 reproducer (in BOTH registration orders):
+    //    `A1 = =IFERROR(B2, 0) + D1` (`D1=1`), `B1 = =VSTACK(1, A1 + 1)` -> `#CALC!`
+    //    -> `insert_rows_at(1, 1, 0)` pushes `A1`'s ref to `B3` while `B1` (`2x1`) only spills `B1:B2`!
+    //    -> Recovers `circular_cells == []`, `A1 = 1.0`, `B1 = 1.0`, `B2 = 2.0`, `B3 = Empty`!
+    //    -> Subsequent `remove_row_at(1)` pulls `B3` back to `B2` and re-locks `[A1, B1]` in `#CALC!`!
+    for reverse_order in [false, true] {
+        let mut wb = Workbook::new();
+        let s0 = wb.active_sheet;
+        set_num(&mut wb, s0, 0, 3, 1.0); // D1 = 1.0
+        let mut calc = CalcGraph::new();
+
+        let (fid_a1, a1, b1) = if !reverse_order {
+            let (fa, a1) = set_formula(&mut wb, &mut calc, s0, 0, 0, "=IFERROR(B2, 0) + D1");
+            let (_, b1) = set_formula(&mut wb, &mut calc, s0, 0, 1, "=VSTACK(1, A1 + 1)");
+            (fa, a1, b1)
+        } else {
+            let (_, b1) = set_formula(&mut wb, &mut calc, s0, 0, 1, "=VSTACK(1, A1 + 1)");
+            let (fa, a1) = set_formula(&mut wb, &mut calc, s0, 0, 0, "=IFERROR(B2, 0) + D1");
+            (fa, a1, b1)
+        };
+
+        let mut expected_circ = vec![
+            CellCoord::new(a1.0, a1.1, a1.2),
+            CellCoord::new(b1.0, b1.1, b1.2),
+        ];
+        expected_circ.sort_unstable();
+
+        let r1 = calc.recalculate_dirty(&mut wb, &[]);
+        assert_eq!(r1.circular_cells, expected_circ);
+        assert_eq!(val_at(&wb, s0, 0, 0), CellValue::Error(CellError::Calc));
+        assert_eq!(val_at(&wb, s0, 0, 1), CellValue::Error(CellError::Calc));
+
+        // Insert 1 row between B1 (`row 0`) and B2 (`row 1`) -> breaks cycle!
+        wb.sheet_mut(s0).unwrap().insert_rows_at(1, 1, 0).unwrap();
+        assert_eq!(
+            calc.format_formula(&wb, fid_a1, FormulaDialect::DisplayLocale),
+            "=IFERROR(B3,0)+D1"
+        );
+        let r2 = calc.recalculate_dirty(&mut wb, &[]);
+        assert!(r2.circular_cells.is_empty());
+        assert_eq!(num_at(&wb, s0, 0, 0), 1.0); // A1 = 1.0
+        assert_eq!(num_at(&wb, s0, 0, 1), 1.0); // B1 = 1.0
+        assert_eq!(num_at(&wb, s0, 1, 1), 2.0); // B2 = 2.0
+        assert_eq!(val_at(&wb, s0, 2, 1), CellValue::Empty); // B3 = Empty
+
+        // Delete inserted row (`remove_row_at(1)`) -> pulls B3 back to B2, restoring cycle `#CALC!`!
+        wb.sheet_mut(s0).unwrap().remove_row_at(1);
+        let r3 = calc.recalculate_dirty(&mut wb, &[]);
+        assert_eq!(r3.circular_cells, expected_circ);
+        assert_eq!(val_at(&wb, s0, 0, 0), CellValue::Error(CellError::Calc));
+        assert_eq!(val_at(&wb, s0, 0, 1), CellValue::Error(CellError::Calc));
+        assert_eq!(val_at(&wb, s0, 1, 1), CellValue::Empty);
+    }
+
+    // 2. Horizontal `HSTACK` + `insert_cols_at(2, 1, 0)` breaks cycle cleanly!
+    {
+        let mut wb = Workbook::new();
+        let s0 = wb.active_sheet;
+        set_num(&mut wb, s0, 0, 3, 1.0); // D1 = 1.0
+        let mut calc = CalcGraph::new();
+        let (_, a1) = set_formula(&mut wb, &mut calc, s0, 0, 0, "=IFERROR(C1, 0) + D1");
+        let (_, b1) = set_formula(&mut wb, &mut calc, s0, 0, 1, "=HSTACK(1, A1 + 1)");
+        let mut expected_circ = vec![
+            CellCoord::new(a1.0, a1.1, a1.2),
+            CellCoord::new(b1.0, b1.1, b1.2),
+        ];
+        expected_circ.sort_unstable();
+
+        let r1 = calc.recalculate_dirty(&mut wb, &[]);
+        assert_eq!(r1.circular_cells, expected_circ);
+
+        wb.sheet_mut(s0).unwrap().insert_cols_at(2, 1, 0).unwrap();
+        let r2 = calc.recalculate_dirty(&mut wb, &[]);
+        assert!(r2.circular_cells.is_empty());
+        assert_eq!(num_at(&wb, s0, 0, 0), 1.0); // A1 = 1.0
+        assert_eq!(num_at(&wb, s0, 0, 1), 1.0); // B1 = 1.0
+        assert_eq!(num_at(&wb, s0, 0, 2), 2.0); // C1 = 2.0
+        assert_eq!(val_at(&wb, s0, 0, 3), CellValue::Empty); // old C1 (now D1) = Empty
+    }
+
+    // 3. Adversarial checks where cycle is NOT broken by `insert_rows_at`:
+    //    (a) `insert_rows_at(0, 1, 0)` shifts BOTH `B1 -> B2` AND `B2 -> B3` together -> stays `#CALC!`!
+    //    (b) `A1 = =IFERROR(INDIRECT("B2"), 0) + D1` + `insert_rows_at(1, 1, 0)` -> still reads `"B2"` -> stays `#CALC!`!
+    //    (c) Cross-sheet `Sheet2!A1 = =IFERROR(Sheet1!B2, 0) + 1`, `Sheet1!B1 = =VSTACK(1, Sheet2!A1 + 1)`
+    //        -> `Sheet1.insert_rows_at(1, 1, 0)` wakes `Sheet2!A1` and recovers cleanly!
+    {
+        // (a) Insert above B1 (`idx = 0`)
+        let mut wb = Workbook::new();
+        let s0 = wb.active_sheet;
+        set_num(&mut wb, s0, 0, 3, 1.0);
+        let mut calc = CalcGraph::new();
+        let (_, a1) = set_formula(&mut wb, &mut calc, s0, 0, 0, "=IFERROR(B2, 0) + D1");
+        let (_, b1) = set_formula(&mut wb, &mut calc, s0, 0, 1, "=VSTACK(1, A1 + 1)");
+        let mut expected_circ = vec![
+            CellCoord::new(a1.0, a1.1, a1.2),
+            CellCoord::new(b1.0, b1.1, b1.2),
+        ];
+        expected_circ.sort_unstable();
+        assert_eq!(calc.recalculate_dirty(&mut wb, &[]).circular_cells, expected_circ);
+
+        wb.sheet_mut(s0).unwrap().insert_rows_at(0, 1, 0).unwrap();
+        let rep_above = calc.recalculate_dirty(&mut wb, &[]);
+        assert_eq!(rep_above.circular_cells, expected_circ);
+        assert_eq!(val_at(&wb, s0, 1, 0), CellValue::Error(CellError::Calc));
+        assert_eq!(val_at(&wb, s0, 1, 1), CellValue::Error(CellError::Calc));
+
+        // (b) `INDIRECT("B2")` + `insert_rows_at(1, 1, 0)`
+        let mut wb_ind = Workbook::new();
+        let si = wb_ind.active_sheet;
+        set_num(&mut wb_ind, si, 0, 3, 1.0);
+        let mut calc_ind = CalcGraph::new();
+        let (_, ia1) =
+            set_formula(&mut wb_ind, &mut calc_ind, si, 0, 0, "=IFERROR(INDIRECT(\"B2\"), 0) + D1");
+        let (_, ib1) = set_formula(&mut wb_ind, &mut calc_ind, si, 0, 1, "=VSTACK(1, A1 + 1)");
+        let mut exp_ind = vec![
+            CellCoord::new(ia1.0, ia1.1, ia1.2),
+            CellCoord::new(ib1.0, ib1.1, ib1.2),
+        ];
+        exp_ind.sort_unstable();
+        assert_eq!(
+            calc_ind.recalculate_dirty(&mut wb_ind, &[]).circular_cells,
+            exp_ind
+        );
+        wb_ind.sheet_mut(si).unwrap().insert_rows_at(1, 1, 0).unwrap();
+        let rep_ind = calc_ind.recalculate_dirty(&mut wb_ind, &[]);
+        assert_eq!(rep_ind.circular_cells, exp_ind);
+        assert_eq!(val_at(&wb_ind, si, 0, 0), CellValue::Error(CellError::Calc));
+        assert_eq!(val_at(&wb_ind, si, 0, 1), CellValue::Error(CellError::Calc));
+
+        // (c) Cross-sheet ghost-spill cycle broken by `Sheet1.insert_rows_at(1, 1, 0)`
+        let mut wb_xs = Workbook::new();
+        let s1 = wb_xs.active_sheet;
+        let s2 = wb_xs.add_sheet("Sheet2").unwrap();
+        let mut calc_xs = CalcGraph::new();
+        let (_, s2_a1) =
+            set_formula(&mut wb_xs, &mut calc_xs, s2, 0, 0, "=IFERROR(Sheet1!B2, 0) + 1");
+        let (_, s1_b1) =
+            set_formula(&mut wb_xs, &mut calc_xs, s1, 0, 1, "=VSTACK(1, Sheet2!A1 + 1)");
+        let mut exp_xs = vec![
+            CellCoord::new(s2_a1.0, s2_a1.1, s2_a1.2),
+            CellCoord::new(s1_b1.0, s1_b1.1, s1_b1.2),
+        ];
+        exp_xs.sort_unstable();
+        assert_eq!(
+            calc_xs.recalculate_dirty(&mut wb_xs, &[]).circular_cells,
+            exp_xs
+        );
+
+        wb_xs.sheet_mut(s1).unwrap().insert_rows_at(1, 1, 0).unwrap();
+        let rep_xs = calc_xs.recalculate_dirty(&mut wb_xs, &[]);
+        assert!(rep_xs.circular_cells.is_empty());
+        assert_eq!(num_at(&wb_xs, s2, 0, 0), 1.0);
+        assert_eq!(num_at(&wb_xs, s1, 0, 1), 1.0);
+        assert_eq!(num_at(&wb_xs, s1, 1, 1), 2.0);
+
+        // (d) 3x1 spill `B1 = =VSTACK(1, 2, A1 + 1)`, `A1 = =IFERROR(B2, 0) + D1`:
+        //     1st `insert_rows_at(1, 1, 0)` shifts ref `B2 -> B3` (STILL inside `B1:B3` -> `#CALC!`),
+        //     `remove_row_at(1)` shifts ref `B3 -> B2` (STILL inside `B1:B3` without aliasing bug -> `#CALC!`),
+        //     then 2x `insert_rows_at(1, 1, 0)` shifts ref `B2 -> B4` (OUTSIDE `B1:B3` -> recovers!)!
+        let mut wb_3 = Workbook::new();
+        let s3 = wb_3.active_sheet;
+        set_num(&mut wb_3, s3, 0, 3, 1.0);
+        let mut calc_3 = CalcGraph::new();
+        let (_, a3) = set_formula(&mut wb_3, &mut calc_3, s3, 0, 0, "=IFERROR(B2, 0) + D1");
+        let (_, b3) = set_formula(&mut wb_3, &mut calc_3, s3, 0, 1, "=VSTACK(1, 2, A1 + 1)");
+        let mut exp_3 = vec![
+            CellCoord::new(a3.0, a3.1, a3.2),
+            CellCoord::new(b3.0, b3.1, b3.2),
+        ];
+        exp_3.sort_unstable();
+        assert_eq!(calc_3.recalculate_dirty(&mut wb_3, &[]).circular_cells, exp_3);
+
+        wb_3.sheet_mut(s3).unwrap().insert_rows_at(1, 1, 0).unwrap(); // ref at B3 (dr=2) -> still circular!
+        assert_eq!(calc_3.recalculate_dirty(&mut wb_3, &[]).circular_cells, exp_3);
+        wb_3.sheet_mut(s3).unwrap().remove_row_at(1); // ref back at B2 (dr=1) -> still circular!
+        assert_eq!(calc_3.recalculate_dirty(&mut wb_3, &[]).circular_cells, exp_3);
+
+        wb_3.sheet_mut(s3).unwrap().insert_rows_at(1, 2, 0).unwrap(); // ref at B4 -> breaks cycle!
+        let rep_3_ok = calc_3.recalculate_dirty(&mut wb_3, &[]);
+        assert!(rep_3_ok.circular_cells.is_empty());
+        assert_eq!(num_at(&wb_3, s3, 0, 0), 1.0);
+        assert_eq!(num_at(&wb_3, s3, 0, 1), 1.0);
+        assert_eq!(num_at(&wb_3, s3, 1, 1), 2.0);
+        assert_eq!(num_at(&wb_3, s3, 2, 1), 2.0);
+        assert_eq!(val_at(&wb_3, s3, 3, 1), CellValue::Empty);
+    }
+}
+
+// ============================================================================
+// V5: All 5 PendingTail combinations from #171 & #172
+// ============================================================================
+
+#[test]
+fn regression_r4_v5_all_five_pending_tail_insert_delete_natural_and_multipeer_combinations() {
+    for use_calc_hook in [false, true] {
+        // (1) Sheet 10 rows `=SUM(A1:A100000)` -> `insert_rows_at(2, 2, 0)` + `remove_row_at(2)` (+1 net row)
+        //     -> MUST be `=SUM(A1:A100001)`! (Also check removing the 2nd inserted row `idx = 3`!)
+        for del_idx in [2u32, 3u32] {
+            let mut wb = Workbook::new();
+            let s0 = wb.active_sheet;
+            wb.sheet_mut(s0).unwrap().ensure_grid_size(10, 2).unwrap();
+            let mut calc = CalcGraph::new();
+            let (fid, _) = set_formula(&mut wb, &mut calc, s0, 0, 1, "=SUM(A1:A100000)");
+            calc.recalculate_dirty(&mut wb, &[]);
+
+            wb.sheet_mut(s0).unwrap().insert_rows_at(2, 2, 0).unwrap();
+            assert_eq!(
+                calc.format_formula(&wb, fid, FormulaDialect::DisplayLocale),
+                "=SUM(A1:A100002)"
+            );
+            if use_calc_hook {
+                calc.remove_rows_at(&mut wb, s0, del_idx, 1);
+            } else {
+                wb.sheet_mut(s0).unwrap().remove_row_at(del_idx);
+            }
+            assert_eq!(
+                calc.format_formula(&wb, fid, FormulaDialect::DisplayLocale),
+                "=SUM(A1:A100001)"
+            );
+            calc.recalculate_dirty(&mut wb, &[]);
+            assert_eq!(
+                calc.format_formula(&wb, fid, FormulaDialect::DisplayLocale),
+                "=SUM(A1:A100001)"
+            );
+        }
+
+        // (2) Sheet 10 rows `=SUM(A1:A100000)` -> `2 x [insert_rows_at(2, 1, 0) + remove_row_at(2)]`
+        //     + `A50 = 10` + `remove_row_at(49)` -> MUST shrink to `=SUM(A1:A99999)`!
+        {
+            let mut wb = Workbook::new();
+            let s0 = wb.active_sheet;
+            wb.sheet_mut(s0).unwrap().ensure_grid_size(10, 2).unwrap();
+            let mut calc = CalcGraph::new();
+            let (fid, _) = set_formula(&mut wb, &mut calc, s0, 0, 1, "=SUM(A1:A100000)");
+            calc.recalculate_dirty(&mut wb, &[]);
+
+            for _ in 0..2 {
+                wb.sheet_mut(s0).unwrap().insert_rows_at(2, 1, 0).unwrap();
+                if use_calc_hook {
+                    calc.remove_rows_at(&mut wb, s0, 2, 1);
+                } else {
+                    wb.sheet_mut(s0).unwrap().remove_row_at(2);
+                }
+            }
+            assert_eq!(
+                calc.format_formula(&wb, fid, FormulaDialect::DisplayLocale),
+                "=SUM(A1:A100000)"
+            );
+
+            set_num(&mut wb, s0, 49, 0, 10.0); // A50 = 10
+            assert_eq!(
+                calc.format_formula(&wb, fid, FormulaDialect::DisplayLocale),
+                "=SUM(A1:A100000)"
+            );
+
+            if use_calc_hook {
+                calc.remove_rows_at(&mut wb, s0, 49, 1);
+            } else {
+                wb.sheet_mut(s0).unwrap().remove_row_at(49);
+            }
+            assert_eq!(
+                calc.format_formula(&wb, fid, FormulaDialect::DisplayLocale),
+                "=SUM(A1:A99999)"
+            );
+            calc.recalculate_dirty(&mut wb, &[]);
+            assert_eq!(
+                calc.format_formula(&wb, fid, FormulaDialect::DisplayLocale),
+                "=SUM(A1:A99999)"
+            );
+        }
+
+        // Also check batch `insert_rows_at(2, 3, 0)` + delete all 3 + `A50 = 10` + `remove_row_at(49)` -> `=SUM(A1:A99999)`!
+        {
+            let mut wb = Workbook::new();
+            let s0 = wb.active_sheet;
+            wb.sheet_mut(s0).unwrap().ensure_grid_size(10, 2).unwrap();
+            let mut calc = CalcGraph::new();
+            let (fid, _) = set_formula(&mut wb, &mut calc, s0, 0, 1, "=SUM(A1:A100000)");
+            calc.recalculate_dirty(&mut wb, &[]);
+
+            wb.sheet_mut(s0).unwrap().insert_rows_at(2, 3, 0).unwrap();
+            if use_calc_hook {
+                calc.remove_rows_at(&mut wb, s0, 2, 3);
+            } else {
+                for _ in 0..3 {
+                    wb.sheet_mut(s0).unwrap().remove_row_at(2);
+                }
+            }
+            set_num(&mut wb, s0, 49, 0, 10.0);
+            if use_calc_hook {
+                calc.remove_rows_at(&mut wb, s0, 49, 1);
+            } else {
+                wb.sheet_mut(s0).unwrap().remove_row_at(49);
+            }
+            assert_eq!(
+                calc.format_formula(&wb, fid, FormulaDialect::DisplayLocale),
+                "=SUM(A1:A99999)"
+            );
+        }
+
+        // (3) & (4) Sheet 10 rows -> `insert_rows_at(2, 1, 0)` + `remove_row_at(2)` -> `=SUM(A1:A100000)`,
+        //     then `A50 = 10` -> `=SUM(A1:A100000)` -> `remove_row_at(49)` -> `=SUM(A1:A99999)`
+        //     -> `A60 = 25` -> `=SUM(A1:A99999)` (`25.0`)!
+        {
+            let mut wb = Workbook::new();
+            let s0 = wb.active_sheet;
+            wb.sheet_mut(s0).unwrap().ensure_grid_size(10, 2).unwrap();
+            let mut calc = CalcGraph::new();
+            let (fid, _) = set_formula(&mut wb, &mut calc, s0, 0, 1, "=SUM(A1:A100000)");
+            calc.recalculate_dirty(&mut wb, &[]);
+
+            wb.sheet_mut(s0).unwrap().insert_rows_at(2, 1, 0).unwrap();
+            if use_calc_hook {
+                calc.remove_rows_at(&mut wb, s0, 2, 1);
+            } else {
+                wb.sheet_mut(s0).unwrap().remove_row_at(2);
+            }
+            assert_eq!(
+                calc.format_formula(&wb, fid, FormulaDialect::DisplayLocale),
+                "=SUM(A1:A100000)"
+            );
+
+            set_num(&mut wb, s0, 49, 0, 10.0);
+            assert_eq!(
+                calc.format_formula(&wb, fid, FormulaDialect::DisplayLocale),
+                "=SUM(A1:A100000)"
+            );
+
+            if use_calc_hook {
+                calc.remove_rows_at(&mut wb, s0, 49, 1);
+            } else {
+                wb.sheet_mut(s0).unwrap().remove_row_at(49);
+            }
+            assert_eq!(
+                calc.format_formula(&wb, fid, FormulaDialect::DisplayLocale),
+                "=SUM(A1:A99999)"
+            );
+
+            let a60 = set_num(&mut wb, s0, 59, 0, 25.0);
+            assert_eq!(
+                calc.format_formula(&wb, fid, FormulaDialect::DisplayLocale),
+                "=SUM(A1:A99999)"
+            );
+            calc.recalculate_dirty(&mut wb, &[a60]);
+            assert_eq!(
+                calc.format_formula(&wb, fid, FormulaDialect::DisplayLocale),
+                "=SUM(A1:A99999)"
+            );
+            assert_eq!(num_at(&wb, s0, 0, 1), 25.0);
+        }
+
+        // (5) Multi-peer (`peer = 1`, `peer = 2`, `peer = 0`) + mixed deletions + natural tail deletions
+        //     on BOTH rows (`=SUM(A1:A100000)`) AND columns (`=SUM(A1:ZZ1)`)!
+        {
+            let mut wb = Workbook::new();
+            let s0 = wb.active_sheet;
+            wb.sheet_mut(s0).unwrap().ensure_grid_size(10, 10).unwrap();
+            let mut calc = CalcGraph::new();
+            let (fid_r, _) = set_formula(&mut wb, &mut calc, s0, 0, 1, "=SUM(A1:A100000)");
+            let (fid_c, _) = set_formula(&mut wb, &mut calc, s0, 1, 0, "=SUM(A1:ZZ1)");
+            calc.recalculate_dirty(&mut wb, &[]);
+
+            // Row axis:
+            // +2 rows (peer=1) - 1 row (peer=1) = +1
+            // +1 row  (peer=2) - 1 row (peer=2) = +0
+            // +2 rows (peer=0) - 1 row (peer=0) = +1  (cumulative +2: A100002)
+            // + natural A50=10 - remove_row_at(49) = -1 (cumulative +1: A100001)
+            wb.sheet_mut(s0).unwrap().insert_rows_at(2, 2, 1).unwrap();
+            wb.sheet_mut(s0).unwrap().remove_row_at(2);
+            wb.sheet_mut(s0).unwrap().insert_rows_at(4, 1, 2).unwrap();
+            wb.sheet_mut(s0).unwrap().remove_row_at(4);
+            wb.sheet_mut(s0).unwrap().insert_rows_at(1, 2, 0).unwrap();
+            wb.sheet_mut(s0).unwrap().remove_row_at(1);
+            assert_eq!(
+                calc.format_formula(&wb, fid_r, FormulaDialect::DisplayLocale),
+                "=SUM(A1:A100002)"
+            );
+            let a50 = set_num(&mut wb, s0, 49, 0, 10.0);
+            if use_calc_hook {
+                calc.remove_rows_at(&mut wb, s0, 49, 1);
+            } else {
+                wb.sheet_mut(s0).unwrap().remove_row_at(49);
+            }
+            assert_eq!(
+                calc.format_formula(&wb, fid_r, FormulaDialect::DisplayLocale),
+                "=SUM(A1:A100001)"
+            );
+
+            // Column axis (`ZZ` = col 701 -> +2 cols `AAA`, `AAB`; -1 natural tail col -> `AAA`!):
+            // +1 col (peer=1) - 1 col (peer=1) = +0
+            // +2 cols (peer=0) - 1 col (peer=0) = +1 (`AAA1`)
+            // + natural col 40 (`AO1 = 7`) - remove_col_at(40) = -1 (`ZZ1`)!
+            wb.sheet_mut(s0).unwrap().insert_cols_at(3, 1, 1).unwrap();
+            wb.sheet_mut(s0).unwrap().remove_col_at(3);
+            wb.sheet_mut(s0).unwrap().insert_cols_at(2, 2, 0).unwrap();
+            wb.sheet_mut(s0).unwrap().remove_col_at(2);
+            assert_eq!(
+                calc.format_formula(&wb, fid_c, FormulaDialect::DisplayLocale),
+                "=SUM(A1:AAA1)"
+            );
+            set_num(&mut wb, s0, 0, 40, 7.0);
+            if use_calc_hook {
+                calc.remove_cols_at(&mut wb, s0, 40, 1);
+            } else {
+                wb.sheet_mut(s0).unwrap().remove_col_at(40);
+            }
+            assert_eq!(
+                calc.format_formula(&wb, fid_c, FormulaDialect::DisplayLocale),
+                "=SUM(A1:ZZ1)"
+            );
+
+            let _ = a50;
+            calc.recalculate_dirty(&mut wb, &[]);
+            assert_eq!(
+                calc.format_formula(&wb, fid_r, FormulaDialect::DisplayLocale),
+                "=SUM(A1:A100001)"
+            );
+            assert_eq!(
+                calc.format_formula(&wb, fid_c, FormulaDialect::DisplayLocale),
+                "=SUM(A1:ZZ1)"
+            );
+        }
+    }
+}

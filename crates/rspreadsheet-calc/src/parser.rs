@@ -1,0 +1,2179 @@
+//! Full Excel & Excel 365 formula lexer and Pratt precedence-climbing parser with bounded
+//! nesting depth (`MAX_PARSE_DEPTH`), lexical `LET`/`LAMBDA` parameter disambiguation,
+//! cross-sheet range validation, and automatic `_xlfn.`/`_xlws.`/`_xlpm.` stripping.
+
+use std::fmt;
+
+use rspreadsheet_locale::NumberCulture;
+use rspreadsheet_model::{
+    CellError, CellValue, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, SheetId, SheetStore, Workbook,
+    col_letters_to_index, excel_names_eq_ignore_case, parse_a1_cell,
+};
+
+use crate::ast::{
+    ArrayLiteralItem, AxisSpanWitness, BinaryOp, BoundAxis, BoundSheet, BuiltinOrLambda, ExprAst,
+    UnaryOp,
+};
+use crate::xlfn::strip_openxml_prefix;
+
+/// Maximum nested parenthesis / function-call / operator / lexical-scope depth accepted by the
+/// iterative parser (`1,024` levels — handles `500`-level nested parens, operators, `LET`, and `LAMBDA`
+/// on `1 MiB` WASM stacks in `O(1)` call stack, while rejecting pathological multi-thousand-level bombs
+/// with a clean [`ParseError`]).
+pub const MAX_PARSE_DEPTH: usize = 1024;
+
+/// Formula syntax or coordinate binding error with byte offset and human-readable reason.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ParseError {
+    pub offset: usize,
+    pub message: String,
+}
+
+impl ParseError {
+    pub fn new(offset: usize, message: impl Into<String>) -> Self {
+        Self {
+            offset,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "formula parse error at byte {}: {}",
+            self.offset, self.message
+        )
+    }
+}
+
+impl std::error::Error for ParseError {}
+
+#[derive(Clone, PartialEq, Debug)]
+enum TokenKind {
+    Number(f64),
+    String(String),
+    Error(CellError),
+    /// Quoted sheet prefix immediately followed by `'!'` (`'Kho hàng'!` -> `"Kho hàng"`).
+    QuotedSheetPrefix(String),
+    /// Unquoted identifier, A1 coordinate (`$A$1`, `C2`, `$D`, `$5`), or function name (`_xlfn.XLOOKUP`).
+    Ident(String),
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Caret,
+    Percent,
+    Amp,
+    At,
+    Hash,
+    Colon,
+    /// Trim-reference range operators (`.:.`, `:.`, `.:`) in Excel 365 (`A1.:.E10`).
+    TrimColon { trim_lead: bool, trim_trail: bool },
+    Bang,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    /// Function argument separator (`,` in `en-US`/OpenXML, `;` in `vi-VN`).
+    ArgSep,
+    /// Array literal column separator (`,` in `en-US`, `\` in comma-decimal locales).
+    ArrayColSep,
+    /// Array literal row separator (`;`).
+    Semicolon,
+    Eof,
+}
+
+#[derive(Clone, Debug)]
+struct Token {
+    kind: TokenKind,
+    offset: usize,
+    had_leading_space: bool,
+}
+
+struct Lexer<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    culture: NumberCulture,
+    brace_depth: u32,
+}
+
+impl<'a> Lexer<'a> {
+    fn new(src: &'a str, culture: NumberCulture) -> Self {
+        let mut pos = 0;
+        let bytes = src.as_bytes();
+        // Skip optional leading whitespace + single leading '='
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos < bytes.len() && bytes[pos] == b'=' {
+            pos += 1;
+        }
+        Self {
+            src,
+            bytes,
+            pos,
+            culture,
+            brace_depth: 0,
+        }
+    }
+
+    fn tokenize_all(&mut self) -> Result<Vec<Token>, ParseError> {
+        let mut tokens = Vec::with_capacity(16);
+        loop {
+            let tok = self.next_token()?;
+            let is_eof = tok.kind == TokenKind::Eof;
+            tokens.push(tok);
+            if is_eof {
+                break;
+            }
+        }
+        Ok(tokens)
+    }
+
+    fn next_token(&mut self) -> Result<Token, ParseError> {
+        let mut had_leading_space = false;
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+            had_leading_space = true;
+            self.pos += 1;
+        }
+
+        let start = self.pos;
+        if start >= self.bytes.len() {
+            return Ok(Token {
+                kind: TokenKind::Eof,
+                offset: start,
+                had_leading_space,
+            });
+        }
+
+        let b = self.bytes[start];
+        match b {
+            b'"' => {
+                self.pos += 1;
+                let mut s = String::new();
+                let mut closed = false;
+                while self.pos < self.src.len() {
+                    let ch = self.src[self.pos..].chars().next().unwrap();
+                    self.pos += ch.len_utf8();
+                    if ch == '"' {
+                        if self.pos < self.bytes.len() && self.bytes[self.pos] == b'"' {
+                            self.pos += 1;
+                            s.push('"');
+                        } else {
+                            closed = true;
+                            break;
+                        }
+                    } else {
+                        s.push(ch);
+                    }
+                }
+                if !closed {
+                    return Err(ParseError::new(start, "unterminated string literal"));
+                }
+                Ok(Token {
+                    kind: TokenKind::String(s),
+                    offset: start,
+                    had_leading_space,
+                })
+            }
+            b'\'' => {
+                self.pos += 1;
+                let mut sheet_name = String::new();
+                let mut closed = false;
+                while self.pos < self.src.len() {
+                    let ch = self.src[self.pos..].chars().next().unwrap();
+                    self.pos += ch.len_utf8();
+                    if ch == '\'' {
+                        if self.pos < self.bytes.len() && self.bytes[self.pos] == b'\'' {
+                            self.pos += 1;
+                            sheet_name.push('\'');
+                        } else {
+                            closed = true;
+                            break;
+                        }
+                    } else {
+                        sheet_name.push(ch);
+                    }
+                }
+                if !closed {
+                    return Err(ParseError::new(start, "unterminated quoted sheet name"));
+                }
+                if self.pos >= self.bytes.len() || self.bytes[self.pos] != b'!' {
+                    return Err(ParseError::new(
+                        self.pos,
+                        "expected '!' after quoted sheet name",
+                    ));
+                }
+                self.pos += 1; // consume '!'
+                if sheet_name.is_empty() {
+                    return Err(ParseError::new(start, "empty sheet name in reference"));
+                }
+                Ok(Token {
+                    kind: TokenKind::QuotedSheetPrefix(sheet_name),
+                    offset: start,
+                    had_leading_space,
+                })
+            }
+            b'#' => {
+                if let Some((err, consumed)) = try_lex_error_literal(&self.src[start..]) {
+                    self.pos += consumed;
+                    Ok(Token {
+                        kind: TokenKind::Error(err),
+                        offset: start,
+                        had_leading_space,
+                    })
+                } else {
+                    self.pos += 1;
+                    Ok(Token {
+                        kind: TokenKind::Hash,
+                        offset: start,
+                        had_leading_space,
+                    })
+                }
+            }
+            b'+' => {
+                self.pos += 1;
+                Ok(Token {
+                    kind: TokenKind::Plus,
+                    offset: start,
+                    had_leading_space,
+                })
+            }
+            b'-' => {
+                self.pos += 1;
+                Ok(Token {
+                    kind: TokenKind::Minus,
+                    offset: start,
+                    had_leading_space,
+                })
+            }
+            b'*' => {
+                self.pos += 1;
+                Ok(Token {
+                    kind: TokenKind::Star,
+                    offset: start,
+                    had_leading_space,
+                })
+            }
+            b'/' => {
+                self.pos += 1;
+                Ok(Token {
+                    kind: TokenKind::Slash,
+                    offset: start,
+                    had_leading_space,
+                })
+            }
+            b'^' => {
+                self.pos += 1;
+                Ok(Token {
+                    kind: TokenKind::Caret,
+                    offset: start,
+                    had_leading_space,
+                })
+            }
+            b'%' => {
+                self.pos += 1;
+                Ok(Token {
+                    kind: TokenKind::Percent,
+                    offset: start,
+                    had_leading_space,
+                })
+            }
+            b'&' => {
+                self.pos += 1;
+                Ok(Token {
+                    kind: TokenKind::Amp,
+                    offset: start,
+                    had_leading_space,
+                })
+            }
+            b'@' => {
+                self.pos += 1;
+                Ok(Token {
+                    kind: TokenKind::At,
+                    offset: start,
+                    had_leading_space,
+                })
+            }
+            b':' => {
+                if self.pos + 1 < self.bytes.len() && self.bytes[self.pos + 1] == b'.' {
+                    self.pos += 2;
+                    Ok(Token {
+                        kind: TokenKind::TrimColon {
+                            trim_lead: true,
+                            trim_trail: false,
+                        },
+                        offset: start,
+                        had_leading_space,
+                    })
+                } else {
+                    self.pos += 1;
+                    Ok(Token {
+                        kind: TokenKind::Colon,
+                        offset: start,
+                        had_leading_space,
+                    })
+                }
+            }
+            b'.' if self.pos + 1 < self.bytes.len() && self.bytes[self.pos + 1] == b':' => {
+                if self.pos + 2 < self.bytes.len() && self.bytes[self.pos + 2] == b'.' {
+                    self.pos += 3;
+                    Ok(Token {
+                        kind: TokenKind::TrimColon {
+                            trim_lead: true,
+                            trim_trail: true,
+                        },
+                        offset: start,
+                        had_leading_space,
+                    })
+                } else {
+                    self.pos += 2;
+                    Ok(Token {
+                        kind: TokenKind::TrimColon {
+                            trim_lead: false,
+                            trim_trail: true,
+                        },
+                        offset: start,
+                        had_leading_space,
+                    })
+                }
+            }
+            b'!' => {
+                self.pos += 1;
+                Ok(Token {
+                    kind: TokenKind::Bang,
+                    offset: start,
+                    had_leading_space,
+                })
+            }
+            b'=' => {
+                self.pos += 1;
+                Ok(Token {
+                    kind: TokenKind::Eq,
+                    offset: start,
+                    had_leading_space,
+                })
+            }
+            b'<' => {
+                if self.pos + 1 < self.bytes.len() && self.bytes[self.pos + 1] == b'>' {
+                    self.pos += 2;
+                    Ok(Token {
+                        kind: TokenKind::Ne,
+                        offset: start,
+                        had_leading_space,
+                    })
+                } else if self.pos + 1 < self.bytes.len() && self.bytes[self.pos + 1] == b'=' {
+                    self.pos += 2;
+                    Ok(Token {
+                        kind: TokenKind::Le,
+                        offset: start,
+                        had_leading_space,
+                    })
+                } else {
+                    self.pos += 1;
+                    Ok(Token {
+                        kind: TokenKind::Lt,
+                        offset: start,
+                        had_leading_space,
+                    })
+                }
+            }
+            b'>' => {
+                if self.pos + 1 < self.bytes.len() && self.bytes[self.pos + 1] == b'=' {
+                    self.pos += 2;
+                    Ok(Token {
+                        kind: TokenKind::Ge,
+                        offset: start,
+                        had_leading_space,
+                    })
+                } else {
+                    self.pos += 1;
+                    Ok(Token {
+                        kind: TokenKind::Gt,
+                        offset: start,
+                        had_leading_space,
+                    })
+                }
+            }
+            b'(' => {
+                self.pos += 1;
+                Ok(Token {
+                    kind: TokenKind::LParen,
+                    offset: start,
+                    had_leading_space,
+                })
+            }
+            b')' => {
+                self.pos += 1;
+                Ok(Token {
+                    kind: TokenKind::RParen,
+                    offset: start,
+                    had_leading_space,
+                })
+            }
+            b'{' => {
+                self.brace_depth += 1;
+                self.pos += 1;
+                Ok(Token {
+                    kind: TokenKind::LBrace,
+                    offset: start,
+                    had_leading_space,
+                })
+            }
+            b'}' => {
+                self.brace_depth = self.brace_depth.saturating_sub(1);
+                self.pos += 1;
+                Ok(Token {
+                    kind: TokenKind::RBrace,
+                    offset: start,
+                    had_leading_space,
+                })
+            }
+            b'\\' if self.brace_depth > 0 => {
+                self.pos += 1;
+                Ok(Token {
+                    kind: TokenKind::ArrayColSep,
+                    offset: start,
+                    had_leading_space,
+                })
+            }
+            b';' => {
+                self.pos += 1;
+                let kind = if self.brace_depth > 0 {
+                    TokenKind::Semicolon
+                } else if self.culture.list_sep == ';' {
+                    TokenKind::ArgSep
+                } else {
+                    TokenKind::Semicolon
+                };
+                Ok(Token {
+                    kind,
+                    offset: start,
+                    had_leading_space,
+                })
+            }
+            b',' if self.culture.decimal_sep != ',' => {
+                self.pos += 1;
+                let kind = if self.brace_depth > 0 {
+                    TokenKind::ArrayColSep
+                } else {
+                    TokenKind::ArgSep
+                };
+                Ok(Token {
+                    kind,
+                    offset: start,
+                    had_leading_space,
+                })
+            }
+            b',' if self.culture.decimal_sep == ',' => {
+                if self.pos + 1 < self.bytes.len() && self.bytes[self.pos + 1].is_ascii_digit() {
+                    self.lex_number(start, had_leading_space)
+                } else {
+                    Err(ParseError::new(
+                        start,
+                        "unexpected ',' in vi-VN formula mode (use ';' to separate arguments)",
+                    ))
+                }
+            }
+            b'.' if self.culture.decimal_sep == '.'
+                && self.pos + 1 < self.bytes.len()
+                && self.bytes[self.pos + 1].is_ascii_digit() =>
+            {
+                self.lex_number(start, had_leading_space)
+            }
+            b'0'..=b'9' => {
+                let mut d_end = start;
+                while d_end < self.bytes.len() && self.bytes[d_end].is_ascii_digit() {
+                    d_end += 1;
+                }
+                let next_is_range_colon = d_end < self.bytes.len()
+                    && (self.bytes[d_end] == b':'
+                        || (self.bytes[d_end] == b'.'
+                            && d_end + 1 < self.bytes.len()
+                            && self.bytes[d_end + 1] == b':'));
+                if next_is_range_colon {
+                    self.pos = d_end;
+                    return Ok(Token {
+                        kind: TokenKind::Ident(self.src[start..d_end].to_string()),
+                        offset: start,
+                        had_leading_space,
+                    });
+                }
+                self.lex_number(start, had_leading_space)
+            }
+            _ => {
+                let ch = self.src[start..].chars().next().unwrap();
+                if is_ident_start(ch) {
+                    self.pos += ch.len_utf8();
+                    while self.pos < self.src.len() {
+                        let c = self.src[self.pos..].chars().next().unwrap();
+                        if c == '.'
+                            && self.pos + 1 < self.bytes.len()
+                            && self.bytes[self.pos + 1] == b':'
+                        {
+                            break;
+                        }
+                        if is_ident_continue(c) {
+                            self.pos += c.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    Ok(Token {
+                        kind: TokenKind::Ident(self.src[start..self.pos].to_string()),
+                        offset: start,
+                        had_leading_space,
+                    })
+                } else {
+                    Err(ParseError::new(
+                        start,
+                        format!("unexpected character {ch:?}"),
+                    ))
+                }
+            }
+        }
+    }
+
+    fn lex_number(&mut self, start: usize, had_leading_space: bool) -> Result<Token, ParseError> {
+        let dec = self.culture.decimal_sep as u8;
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+            self.pos += 1;
+        }
+        if self.pos < self.bytes.len()
+            && self.bytes[self.pos] == dec
+            && !(dec == b'.'
+                && self.pos + 1 < self.bytes.len()
+                && self.bytes[self.pos + 1] == b':')
+        {
+            self.pos += 1;
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+        }
+        if self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b'e' | b'E') {
+            let save = self.pos;
+            self.pos += 1;
+            if self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b'+' | b'-') {
+                self.pos += 1;
+            }
+            let exp_digits_start = self.pos;
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+            if self.pos == exp_digits_start {
+                self.pos = save;
+            }
+        }
+
+        let raw = &self.src[start..self.pos];
+        let normalized = if dec != b'.' {
+            raw.replace(self.culture.decimal_sep, ".")
+        } else {
+            raw.to_string()
+        };
+        let val: f64 = normalized
+            .parse()
+            .map_err(|_| ParseError::new(start, format!("invalid numeric literal {raw:?}")))?;
+        if !val.is_finite() {
+            return Err(ParseError::new(
+                start,
+                format!("numeric literal {raw:?} overflows IEEE 754 f64"),
+            ));
+        }
+        Ok(Token {
+            kind: TokenKind::Number(if val == 0.0 { 0.0 } else { val }),
+            offset: start,
+            had_leading_space,
+        })
+    }
+}
+
+fn is_ident_start(ch: char) -> bool {
+    ch == '$' || ch == '_' || ch == '\\' || ch.is_alphabetic()
+}
+
+fn is_ident_continue(ch: char) -> bool {
+    ch == '$' || ch == '_' || ch == '.' || ch == '\\' || ch.is_alphanumeric()
+}
+
+fn try_lex_error_literal(s: &str) -> Option<(CellError, usize)> {
+    const TABLE: &[(&str, CellError)] = &[
+        ("#DIV/0!", CellError::Div0),
+        ("#VALUE!", CellError::Value),
+        ("#SPILL!", CellError::Spill),
+        ("#NULL!", CellError::Null),
+        ("#NAME?", CellError::Name),
+        ("#CALC!", CellError::Calc),
+        ("#REF!", CellError::Ref),
+        ("#NUM!", CellError::Num),
+        ("#N/A", CellError::NA),
+    ];
+    for &(lit, err) in TABLE {
+        if s.len() >= lit.len() && s[..lit.len()].eq_ignore_ascii_case(lit) {
+            if lit == "#N/A" {
+                if let Some(next_ch) = s[lit.len()..].chars().next() {
+                    if next_ch.is_alphanumeric() || next_ch == '?' || next_ch == '!' {
+                        continue;
+                    }
+                }
+            }
+            return Some((err, lit.len()));
+        }
+    }
+    None
+}
+
+/// Parses `formula_src` using standard Excel / OpenXML invariant syntax (`.` decimal, `,` separator)
+/// and binds all cell/range/sheet coordinates to stable IDs on `wb`.
+pub fn parse_formula(
+    wb: &Workbook,
+    owner_sheet: SheetId,
+    formula_src: &str,
+) -> Result<ExprAst, ParseError> {
+    parse_formula_with_culture(wb, owner_sheet, formula_src, &NumberCulture::EN_US)
+}
+
+/// Parses `formula_src` using the specified `culture` (e.g. `NumberCulture::VI_VN_PINNED` with `,` decimal and `;` arg separator)
+/// and binds coordinates to stable IDs on `wb`.
+pub fn parse_formula_with_culture(
+    wb: &Workbook,
+    owner_sheet: SheetId,
+    formula_src: &str,
+    culture: &NumberCulture,
+) -> Result<ExprAst, ParseError> {
+    let trimmed = formula_src.trim();
+    if trimmed.is_empty() || trimmed == "=" {
+        return Err(ParseError::new(0, "empty formula"));
+    }
+    let mut lexer = Lexer::new(formula_src, *culture);
+    let tokens = lexer.tokenize_all()?;
+    let mut parser = Parser {
+        wb,
+        owner_sheet,
+        tokens,
+        idx: 0,
+        lexical_params: Vec::new(),
+    };
+    let expr = parser.parse_expr_iterative()?;
+    if parser.peek().kind != TokenKind::Eof {
+        let tok = parser.peek();
+        return Err(ParseError::new(
+            tok.offset,
+            format!("unexpected trailing token {:?}", tok.kind),
+        ));
+    }
+    Ok(expr)
+}
+
+#[derive(Clone, Copy)]
+enum EndpointKind {
+    Cell {
+        row: u32,
+        col: u32,
+        abs_row: bool,
+        abs_col: bool,
+    },
+    Col {
+        col: u32,
+        abs_col: bool,
+    },
+    Row {
+        row: u32,
+        abs_row: bool,
+    },
+}
+
+struct SecondEndpointPeek {
+    rhs_sheet: Option<String>,
+    rhs_sheet_offset: usize,
+    ep: EndpointKind,
+    consumed: usize,
+}
+
+enum PendingInfix {
+    Binary(BinaryOp),
+    TrimRange { trim_lead: bool, trim_trail: bool },
+}
+
+enum ParseCont {
+    PrefixUnary {
+        ops: Vec<UnaryOp>,
+    },
+    InfixRhs {
+        lhs: ExprAst,
+        op: PendingInfix,
+        r_bp: u8,
+        op_offset: usize,
+    },
+    ParenGroup {
+        union_lhs: Option<ExprAst>,
+    },
+    FuncArgs {
+        stripped_name: String,
+        had_xlpm: bool,
+        fn_offset: usize,
+        args: Vec<ExprAst>,
+    },
+    LetArgs {
+        base_scope_len: usize,
+        args: Vec<ExprAst>,
+        pending_param: Option<String>,
+    },
+    LambdaBody {
+        base_scope_len: usize,
+        args: Vec<ExprAst>,
+    },
+    CalleeArgs {
+        callee: ExprAst,
+        args: Vec<ExprAst>,
+    },
+}
+
+enum ParseState {
+    ExpectOperand,
+    HaveExpr(Box<ExprAst>),
+}
+
+struct Parser<'a> {
+    wb: &'a Workbook,
+    owner_sheet: SheetId,
+    tokens: Vec<Token>,
+    idx: usize,
+    lexical_params: Vec<String>,
+}
+
+impl<'a> Parser<'a> {
+    #[inline]
+    fn peek(&self) -> &Token {
+        &self.tokens[self.idx.min(self.tokens.len() - 1)]
+    }
+
+    #[inline]
+    fn peek_n(&self, n: usize) -> &Token {
+        &self.tokens[(self.idx + n).min(self.tokens.len() - 1)]
+    }
+
+    #[inline]
+    fn bump(&mut self) -> Token {
+        let tok = self.tokens[self.idx].clone();
+        if self.idx + 1 < self.tokens.len() {
+            self.idx += 1;
+        }
+        tok
+    }
+
+    fn is_lexical_param(&self, ident: &str) -> bool {
+        self.lexical_params
+            .iter()
+            .any(|p| excel_names_eq_ignore_case(p, ident))
+    }
+
+    fn schedule_let_slot(
+        &mut self,
+        base_scope_len: usize,
+        mut args: Vec<ExprAst>,
+        frames: &mut Vec<ParseCont>,
+    ) -> ParseState {
+        let is_param_slot = if let TokenKind::Ident(ref raw_id) = self.peek().kind {
+            self.peek_n(1).kind == TokenKind::ArgSep
+                && self.has_arg_sep_after_next_expr()
+                && is_valid_param_name(raw_id)
+        } else {
+            false
+        };
+        let pending_param = if is_param_slot {
+            let id_tok = self.bump();
+            let TokenKind::Ident(raw_id) = id_tok.kind else {
+                unreachable!()
+            };
+            let (clean_param, _) = strip_openxml_prefix(&raw_id);
+            let param_str = clean_param.to_string();
+            args.push(ExprAst::NameRef(param_str.clone().into_boxed_str()));
+            self.bump(); // ','
+            Some(param_str)
+        } else {
+            None
+        };
+        frames.push(ParseCont::LetArgs {
+            base_scope_len,
+            args,
+            pending_param,
+        });
+        if matches!(self.peek().kind, TokenKind::ArgSep | TokenKind::RParen) {
+            ParseState::HaveExpr(Box::new(ExprAst::OmittedArg))
+        } else {
+            ParseState::ExpectOperand
+        }
+    }
+
+    /// 100% heap-stack iterative Pratt expression parser (`O(1)` Rust call-stack usage regardless of
+    /// parenthesis, unary, binary, `LET`, `LAMBDA`, or function-argument nesting depth up to [`MAX_PARSE_DEPTH`]).
+    fn parse_expr_iterative(&mut self) -> Result<ExprAst, ParseError> {
+        let mut frames: Vec<ParseCont> = Vec::new();
+        let mut state = ParseState::ExpectOperand;
+
+        loop {
+            match state {
+                ParseState::ExpectOperand => {
+                    let mut prefix_ops: Vec<UnaryOp> = Vec::new();
+                    loop {
+                        let op = match self.peek().kind {
+                            TokenKind::Plus => UnaryOp::Plus,
+                            TokenKind::Minus => UnaryOp::Minus,
+                            TokenKind::At => UnaryOp::ImplicitIntersection,
+                            _ => break,
+                        };
+                        let off = self.peek().offset;
+                        if frames.len() + prefix_ops.len() >= MAX_PARSE_DEPTH {
+                            return Err(ParseError::new(
+                                off,
+                                format!(
+                                    "formula nesting exceeds MAX_PARSE_DEPTH ({MAX_PARSE_DEPTH})"
+                                ),
+                            ));
+                        }
+                        self.bump();
+                        prefix_ops.push(op);
+                    }
+                    if !prefix_ops.is_empty() {
+                        frames.push(ParseCont::PrefixUnary { ops: prefix_ops });
+                    }
+
+                    // 1. Parenthesized sub-expression / union `(a)` or `(A1:B2, C3:D4)` -> push onto heap `frames`!
+                    if self.peek().kind == TokenKind::LParen {
+                        let off = self.peek().offset;
+                        if frames.len() >= MAX_PARSE_DEPTH {
+                            return Err(ParseError::new(
+                                off,
+                                format!(
+                                    "formula nesting exceeds MAX_PARSE_DEPTH ({MAX_PARSE_DEPTH})"
+                                ),
+                            ));
+                        }
+                        self.bump();
+                        frames.push(ParseCont::ParenGroup { union_lhs: None });
+                        state = ParseState::ExpectOperand;
+                        continue;
+                    }
+
+                    // 2. Function call `FUNC(a, b, ...)`, including heap-stack lexical `LET(...)` & `LAMBDA(...)`!
+                    if let TokenKind::Ident(ref raw_ident) = self.peek().kind {
+                        if self.peek_n(1).kind == TokenKind::LParen
+                            && !self.peek_n(1).had_leading_space
+                        {
+                            let fn_offset = self.peek().offset;
+                            if frames.len() >= MAX_PARSE_DEPTH {
+                                return Err(ParseError::new(
+                                    fn_offset,
+                                    format!(
+                                        "formula nesting exceeds MAX_PARSE_DEPTH ({MAX_PARSE_DEPTH})"
+                                    ),
+                                ));
+                            }
+                            let (stripped_peek, had_xlpm) = strip_openxml_prefix(raw_ident);
+                            let upper_peek = stripped_peek.to_ascii_uppercase();
+                            let is_lexical_param_name = self.is_lexical_param(stripped_peek);
+
+                            if !had_xlpm && upper_peek == "LET" && !is_lexical_param_name {
+                                self.bump(); // `LET`
+                                self.bump(); // `'('`
+                                if self.peek().kind == TokenKind::RParen {
+                                    return Err(ParseError::new(
+                                        fn_offset,
+                                        "LET requires at least 3 arguments (name1, value1, calculation)",
+                                    ));
+                                }
+                                let base_scope_len = self.lexical_params.len();
+                                state = self.schedule_let_slot(
+                                    base_scope_len,
+                                    Vec::new(),
+                                    &mut frames,
+                                );
+                                continue;
+                            }
+
+                            if !had_xlpm && upper_peek == "LAMBDA" && !is_lexical_param_name {
+                                self.bump(); // `LAMBDA`
+                                self.bump(); // `'('`
+                                if self.peek().kind == TokenKind::RParen {
+                                    return Err(ParseError::new(
+                                        fn_offset,
+                                        "LAMBDA requires at least a body expression",
+                                    ));
+                                }
+                                let base_scope_len = self.lexical_params.len();
+                                let mut args = Vec::new();
+                                loop {
+                                    let is_param_slot =
+                                        if let TokenKind::Ident(ref raw_id) = self.peek().kind {
+                                            self.peek_n(1).kind == TokenKind::ArgSep
+                                                && is_valid_param_name(raw_id)
+                                        } else {
+                                            false
+                                        };
+                                    if is_param_slot {
+                                        let id_tok = self.bump();
+                                        let TokenKind::Ident(raw_id) = id_tok.kind else {
+                                            unreachable!()
+                                        };
+                                        let (clean_param, _) = strip_openxml_prefix(&raw_id);
+                                        let param_str = clean_param.to_string();
+                                        self.lexical_params.push(param_str.clone());
+                                        args.push(ExprAst::NameRef(param_str.into_boxed_str()));
+                                        self.bump(); // `','`
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                frames.push(ParseCont::LambdaBody {
+                                    base_scope_len,
+                                    args,
+                                });
+                                state = ParseState::ExpectOperand;
+                                continue;
+                            }
+
+                            let stripped_owned = stripped_peek.to_string();
+                            self.bump(); // ident
+                            self.bump(); // '('
+                            if self.peek().kind == TokenKind::RParen {
+                                self.bump();
+                                let call_ast = self.finalize_named_function_call(
+                                    &stripped_owned,
+                                    had_xlpm,
+                                    fn_offset,
+                                    Vec::new(),
+                                )?;
+                                state = ParseState::HaveExpr(Box::new(call_ast));
+                                continue;
+                            }
+                            frames.push(ParseCont::FuncArgs {
+                                stripped_name: stripped_owned,
+                                had_xlpm,
+                                fn_offset,
+                                args: Vec::new(),
+                            });
+                            if matches!(self.peek().kind, TokenKind::ArgSep | TokenKind::RParen) {
+                                state = ParseState::HaveExpr(Box::new(ExprAst::OmittedArg));
+                            } else {
+                                state = ParseState::ExpectOperand;
+                            }
+                            continue;
+                        }
+                    }
+
+                    // 3. Leaf atom
+                    let atom = self.parse_atom_only()?;
+                    state = ParseState::HaveExpr(Box::new(atom));
+                }
+
+                ParseState::HaveExpr(expr_box) => {
+                    let mut expr = *expr_box;
+                    // Tightest atom suffixes: `#` spill operator and chained `(...)(args)` callee invocation!
+                    loop {
+                        if self.peek().kind == TokenKind::Hash {
+                            self.bump();
+                            if let ExprAst::CellRef {
+                                ref mut spill_range,
+                                ..
+                            } = expr
+                            {
+                                *spill_range = true;
+                            } else {
+                                expr = ExprAst::FuncCall {
+                                    func: BuiltinOrLambda::Named("ANCHORARRAY".into()),
+                                    args: vec![expr],
+                                };
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    if self.peek().kind == TokenKind::LParen && !self.peek().had_leading_space {
+                        let off = self.peek().offset;
+                        if frames.len() >= MAX_PARSE_DEPTH {
+                            return Err(ParseError::new(
+                                off,
+                                format!(
+                                    "formula nesting exceeds MAX_PARSE_DEPTH ({MAX_PARSE_DEPTH})"
+                                ),
+                            ));
+                        }
+                        self.bump(); // '('
+                        if self.peek().kind == TokenKind::RParen {
+                            self.bump();
+                            state = ParseState::HaveExpr(Box::new(ExprAst::FuncCall {
+                                func: BuiltinOrLambda::Callee(Box::new(expr)),
+                                args: Vec::new(),
+                            }));
+                            continue;
+                        }
+                        frames.push(ParseCont::CalleeArgs {
+                            callee: expr,
+                            args: Vec::new(),
+                        });
+                        if matches!(self.peek().kind, TokenKind::ArgSep | TokenKind::RParen) {
+                            state = ParseState::HaveExpr(Box::new(ExprAst::OmittedArg));
+                        } else {
+                            state = ParseState::ExpectOperand;
+                        }
+                        continue;
+                    }
+
+                    let frame_min_bp: u8 = match frames.last() {
+                        Some(ParseCont::PrefixUnary { .. }) => 60,
+                        Some(ParseCont::InfixRhs { r_bp, .. }) => *r_bp,
+                        _ => 0,
+                    };
+
+                    // Postfix `%` (`l_bp = 65`)
+                    if self.peek().kind == TokenKind::Percent && 65 >= frame_min_bp {
+                        let off = self.peek().offset;
+                        if frames.len() >= MAX_PARSE_DEPTH {
+                            return Err(ParseError::new(
+                                off,
+                                format!(
+                                    "formula nesting exceeds MAX_PARSE_DEPTH ({MAX_PARSE_DEPTH})"
+                                ),
+                            ));
+                        }
+                        self.bump();
+                        state = ParseState::HaveExpr(Box::new(ExprAst::UnaryOp {
+                            op: UnaryOp::Percent,
+                            expr: Box::new(expr),
+                        }));
+                        continue;
+                    }
+
+                    // Whitespace range intersection (`l_bp = 75, r_bp = 76`)
+                    if 75 >= frame_min_bp
+                        && self.peek().had_leading_space
+                        && is_ref_expr(&expr)
+                        && self.can_start_ref_atom()
+                    {
+                        let off = self.peek().offset;
+                        if frames.len() >= MAX_PARSE_DEPTH {
+                            return Err(ParseError::new(
+                                off,
+                                format!(
+                                    "formula nesting exceeds MAX_PARSE_DEPTH ({MAX_PARSE_DEPTH})"
+                                ),
+                            ));
+                        }
+                        frames.push(ParseCont::InfixRhs {
+                            lhs: expr,
+                            op: PendingInfix::Binary(BinaryOp::Intersect),
+                            r_bp: 76,
+                            op_offset: off,
+                        });
+                        state = ParseState::ExpectOperand;
+                        continue;
+                    }
+
+                    // Dynamic range `:` & `TrimColon` (`l_bp = 80, r_bp = 81`)
+                    if 80 >= frame_min_bp {
+                        match self.peek().kind {
+                            TokenKind::Colon => {
+                                let off = self.bump().offset;
+                                if frames.len() >= MAX_PARSE_DEPTH {
+                                    return Err(ParseError::new(
+                                        off,
+                                        format!(
+                                            "formula nesting exceeds MAX_PARSE_DEPTH ({MAX_PARSE_DEPTH})"
+                                        ),
+                                    ));
+                                }
+                                frames.push(ParseCont::InfixRhs {
+                                    lhs: expr,
+                                    op: PendingInfix::Binary(BinaryOp::Range),
+                                    r_bp: 81,
+                                    op_offset: off,
+                                });
+                                state = ParseState::ExpectOperand;
+                                continue;
+                            }
+                            TokenKind::TrimColon {
+                                trim_lead,
+                                trim_trail,
+                            } => {
+                                let off = self.bump().offset;
+                                if frames.len() >= MAX_PARSE_DEPTH {
+                                    return Err(ParseError::new(
+                                        off,
+                                        format!(
+                                            "formula nesting exceeds MAX_PARSE_DEPTH ({MAX_PARSE_DEPTH})"
+                                        ),
+                                    ));
+                                }
+                                frames.push(ParseCont::InfixRhs {
+                                    lhs: expr,
+                                    op: PendingInfix::TrimRange {
+                                        trim_lead,
+                                        trim_trail,
+                                    },
+                                    r_bp: 81,
+                                    op_offset: off,
+                                });
+                                state = ParseState::ExpectOperand;
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    // Standard binary operators (`^`, `*`, `/`, `+`, `-`, `&`, `=`, `<>`, `<`, `<=`, `>`, `>=`)
+                    if let Some((bop, l_bp, r_bp)) = infix_binding_power(&self.peek().kind) {
+                        if l_bp >= frame_min_bp {
+                            let off = self.bump().offset;
+                            if frames.len() >= MAX_PARSE_DEPTH {
+                                return Err(ParseError::new(
+                                    off,
+                                    format!(
+                                        "formula nesting exceeds MAX_PARSE_DEPTH ({MAX_PARSE_DEPTH})"
+                                    ),
+                                ));
+                            }
+                            frames.push(ParseCont::InfixRhs {
+                                lhs: expr,
+                                op: PendingInfix::Binary(bop),
+                                r_bp,
+                                op_offset: off,
+                            });
+                            state = ParseState::ExpectOperand;
+                            continue;
+                        }
+                    }
+
+                    // Unwind top continuation frame!
+                    let Some(top) = frames.pop() else {
+                        return Ok(expr);
+                    };
+                    match top {
+                        ParseCont::PrefixUnary { ops } => {
+                            let mut acc = expr;
+                            for op in ops.into_iter().rev() {
+                                acc = ExprAst::UnaryOp {
+                                    op,
+                                    expr: Box::new(acc),
+                                };
+                            }
+                            state = ParseState::HaveExpr(Box::new(acc));
+                        }
+                        ParseCont::InfixRhs {
+                            lhs,
+                            op,
+                            op_offset,
+                            ..
+                        } => {
+                            let combined = match op {
+                                PendingInfix::Binary(bop) => ExprAst::BinaryOp {
+                                    op: bop,
+                                    lhs: Box::new(lhs),
+                                    rhs: Box::new(expr),
+                                },
+                                PendingInfix::TrimRange {
+                                    trim_lead,
+                                    trim_trail,
+                                } => {
+                                    let range_expr =
+                                        self.merge_or_range_op(lhs, expr, op_offset)?;
+                                    let mode_num = match (trim_lead, trim_trail) {
+                                        (true, true) => 3.0,
+                                        (true, false) => 1.0,
+                                        (false, true) => 2.0,
+                                        (false, false) => 0.0,
+                                    };
+                                    ExprAst::FuncCall {
+                                        func: BuiltinOrLambda::Named("TRIMRANGE".into()),
+                                        args: vec![
+                                            range_expr,
+                                            ExprAst::Literal(CellValue::Number(mode_num)),
+                                            ExprAst::Literal(CellValue::Number(mode_num)),
+                                        ],
+                                    }
+                                }
+                            };
+                            state = ParseState::HaveExpr(Box::new(combined));
+                        }
+                        ParseCont::ParenGroup { union_lhs } => {
+                            let acc = match union_lhs {
+                                Some(prev) => ExprAst::BinaryOp {
+                                    op: BinaryOp::Union,
+                                    lhs: Box::new(prev),
+                                    rhs: Box::new(expr),
+                                },
+                                None => expr,
+                            };
+                            if self.peek().kind == TokenKind::ArgSep {
+                                self.bump();
+                                frames.push(ParseCont::ParenGroup {
+                                    union_lhs: Some(acc),
+                                });
+                                state = ParseState::ExpectOperand;
+                            } else if self.peek().kind == TokenKind::RParen {
+                                self.bump();
+                                state = ParseState::HaveExpr(Box::new(acc));
+                            } else {
+                                return Err(ParseError::new(
+                                    self.peek().offset,
+                                    "expected closing ')'",
+                                ));
+                            }
+                        }
+                        ParseCont::FuncArgs {
+                            stripped_name,
+                            had_xlpm,
+                            fn_offset,
+                            mut args,
+                        } => {
+                            args.push(expr);
+                            if self.peek().kind == TokenKind::ArgSep {
+                                self.bump();
+                                if self.peek().kind == TokenKind::RParen {
+                                    self.bump();
+                                    args.push(ExprAst::OmittedArg);
+                                    let call_ast = self.finalize_named_function_call(
+                                        &stripped_name,
+                                        had_xlpm,
+                                        fn_offset,
+                                        args,
+                                    )?;
+                                    state = ParseState::HaveExpr(Box::new(call_ast));
+                                } else {
+                                    frames.push(ParseCont::FuncArgs {
+                                        stripped_name,
+                                        had_xlpm,
+                                        fn_offset,
+                                        args,
+                                    });
+                                    if matches!(
+                                        self.peek().kind,
+                                        TokenKind::ArgSep | TokenKind::RParen
+                                    ) {
+                                        state = ParseState::HaveExpr(Box::new(ExprAst::OmittedArg));
+                                    } else {
+                                        state = ParseState::ExpectOperand;
+                                    }
+                                }
+                            } else if self.peek().kind == TokenKind::RParen {
+                                self.bump();
+                                let call_ast = self.finalize_named_function_call(
+                                    &stripped_name,
+                                    had_xlpm,
+                                    fn_offset,
+                                    args,
+                                )?;
+                                state = ParseState::HaveExpr(Box::new(call_ast));
+                            } else {
+                                return Err(ParseError::new(
+                                    self.peek().offset,
+                                    format!(
+                                        "expected ',' or ')' in argument list, found {:?}",
+                                        self.peek().kind
+                                    ),
+                                ));
+                            }
+                        }
+                        ParseCont::LetArgs {
+                            base_scope_len,
+                            mut args,
+                            pending_param,
+                        } => {
+                            args.push(expr);
+                            if let Some(param_str) = pending_param {
+                                self.lexical_params.push(param_str);
+                            }
+                            if self.peek().kind == TokenKind::ArgSep {
+                                self.bump();
+                                state = self.schedule_let_slot(
+                                    base_scope_len,
+                                    args,
+                                    &mut frames,
+                                );
+                            } else if self.peek().kind == TokenKind::RParen {
+                                self.bump();
+                                self.lexical_params.truncate(base_scope_len);
+                                state = ParseState::HaveExpr(Box::new(ExprAst::FuncCall {
+                                    func: BuiltinOrLambda::Named("LET".into()),
+                                    args,
+                                }));
+                            } else {
+                                self.lexical_params.truncate(base_scope_len);
+                                return Err(ParseError::new(
+                                    self.peek().offset,
+                                    "expected ',' or ')' in LET",
+                                ));
+                            }
+                        }
+                        ParseCont::LambdaBody {
+                            base_scope_len,
+                            mut args,
+                        } => {
+                            self.lexical_params.truncate(base_scope_len);
+                            if self.peek().kind != TokenKind::RParen {
+                                return Err(ParseError::new(
+                                    self.peek().offset,
+                                    "expected ')' after LAMBDA body (LAMBDA parameters before body must be valid identifiers)",
+                                ));
+                            }
+                            self.bump();
+                            args.push(expr);
+                            state = ParseState::HaveExpr(Box::new(ExprAst::FuncCall {
+                                func: BuiltinOrLambda::Named("LAMBDA".into()),
+                                args,
+                            }));
+                        }
+                        ParseCont::CalleeArgs {
+                            callee,
+                            mut args,
+                        } => {
+                            args.push(expr);
+                            if self.peek().kind == TokenKind::ArgSep {
+                                self.bump();
+                                if self.peek().kind == TokenKind::RParen {
+                                    self.bump();
+                                    args.push(ExprAst::OmittedArg);
+                                    state = ParseState::HaveExpr(Box::new(ExprAst::FuncCall {
+                                        func: BuiltinOrLambda::Callee(Box::new(callee)),
+                                        args,
+                                    }));
+                                } else {
+                                    frames.push(ParseCont::CalleeArgs { callee, args });
+                                    if matches!(
+                                        self.peek().kind,
+                                        TokenKind::ArgSep | TokenKind::RParen
+                                    ) {
+                                        state = ParseState::HaveExpr(Box::new(ExprAst::OmittedArg));
+                                    } else {
+                                        state = ParseState::ExpectOperand;
+                                    }
+                                }
+                            } else if self.peek().kind == TokenKind::RParen {
+                                self.bump();
+                                state = ParseState::HaveExpr(Box::new(ExprAst::FuncCall {
+                                    func: BuiltinOrLambda::Callee(Box::new(callee)),
+                                    args,
+                                }));
+                            } else {
+                                return Err(ParseError::new(
+                                    self.peek().offset,
+                                    format!(
+                                        "expected ',' or ')' in argument list, found {:?}",
+                                        self.peek().kind
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn finalize_named_function_call(
+        &self,
+        stripped_name: &str,
+        had_xlpm: bool,
+        fn_offset: usize,
+        mut args: Vec<ExprAst>,
+    ) -> Result<ExprAst, ParseError> {
+        let upper = stripped_name.to_ascii_uppercase();
+        if !had_xlpm && upper == "SINGLE" {
+            if args.len() != 1 {
+                return Err(ParseError::new(
+                    fn_offset,
+                    "SINGLE (@) expects exactly 1 argument",
+                ));
+            }
+            return Ok(ExprAst::UnaryOp {
+                op: UnaryOp::ImplicitIntersection,
+                expr: Box::new(args.pop().unwrap()),
+            });
+        }
+        if !had_xlpm && upper == "ANCHORARRAY" {
+            if args.len() != 1 {
+                return Err(ParseError::new(
+                    fn_offset,
+                    "ANCHORARRAY (#) expects exactly 1 argument",
+                ));
+            }
+            let mut target = args.pop().unwrap();
+            if let ExprAst::CellRef {
+                ref mut spill_range,
+                ..
+            } = target
+            {
+                *spill_range = true;
+                return Ok(target);
+            }
+            return Ok(ExprAst::FuncCall {
+                func: BuiltinOrLambda::Named("ANCHORARRAY".into()),
+                args: vec![target],
+            });
+        }
+        let callee_name = if had_xlpm || self.is_lexical_param(stripped_name) {
+            stripped_name.to_string()
+        } else {
+            upper
+        };
+        Ok(ExprAst::FuncCall {
+            func: BuiltinOrLambda::Named(callee_name.into_boxed_str()),
+            args,
+        })
+    }
+
+    #[inline]
+    fn can_start_ref_atom(&self) -> bool {
+        matches!(
+            self.peek().kind,
+            TokenKind::Ident(_) | TokenKind::QuotedSheetPrefix(_) | TokenKind::LParen
+        )
+    }
+
+    fn parse_atom_only(&mut self) -> Result<ExprAst, ParseError> {
+        let tok = self.peek().clone();
+        match tok.kind {
+            TokenKind::Number(n) => {
+                self.bump();
+                Ok(ExprAst::Literal(CellValue::Number(n)))
+            }
+            TokenKind::String(s) => {
+                self.bump();
+                Ok(ExprAst::TextLiteral(s.into_boxed_str()))
+            }
+            TokenKind::Error(e) => {
+                self.bump();
+                Ok(ExprAst::Literal(CellValue::Error(e)))
+            }
+            TokenKind::LBrace => self.parse_array_literal(),
+            TokenKind::QuotedSheetPrefix(sheet_name) => {
+                if sheet_name.contains(':') && self.wb.sheet_by_name(&sheet_name).is_none() {
+                    return Err(ParseError::new(
+                        tok.offset,
+                        "3D multi-sheet references are not supported",
+                    ));
+                }
+                self.bump();
+                let bound_sheet = self.bind_sheet_name(&sheet_name);
+                self.parse_after_sheet_prefix(bound_sheet, &sheet_name, tok.offset)
+            }
+            TokenKind::Ident(raw_ident) => {
+                if self.peek_n(1).kind == TokenKind::Bang && !self.peek_n(1).had_leading_space {
+                    self.bump();
+                    self.bump();
+                    let bound_sheet = self.bind_sheet_name(&raw_ident);
+                    return self.parse_after_sheet_prefix(bound_sheet, &raw_ident, tok.offset);
+                }
+
+                self.bump(); // consume identifier
+                let (stripped, had_xlpm) = strip_openxml_prefix(&raw_ident);
+
+                if had_xlpm || (!raw_ident.contains('$') && self.is_lexical_param(stripped)) {
+                    return Ok(ExprAst::NameRef(stripped.into()));
+                }
+
+                // Case 3: Static range starting on current sheet (`A1:B10`, `D:D`, `5:5`, `A1.:.E10`)
+                // OR 3D / cross-sheet range attempt (`Sheet1:Sheet2!A1`, `A1:Sheet2!B5`)!
+                if matches!(
+                    self.peek().kind,
+                    TokenKind::Colon | TokenKind::TrimColon { .. }
+                ) {
+                    if let Some(peek2) = self.try_peek_second_endpoint() {
+                        if let Some(ref rhs_sheet) = peek2.rhs_sheet {
+                            // If LHS had no `!` and RHS has `rhs_sheet!`:
+                            // 1. Reject 3D sheet-range syntax `Sheet1:Sheet2!A1` (`ep1` invalid or `raw_ident` names a different sheet)
+                            // 2. Reject `A1:Sheet2!B5` unless `rhs_sheet` matches `self.owner_sheet`'s actual name!
+                            let owner_matches = self
+                                .wb
+                                .sheet(self.owner_sheet)
+                                .is_some_and(|s| excel_names_eq_ignore_case(&s.name, rhs_sheet));
+                            let lhs_names_other_sheet = self.wb.sheets.iter().any(|s| {
+                                excel_names_eq_ignore_case(&s.name, &raw_ident)
+                                    && !excel_names_eq_ignore_case(&s.name, rhs_sheet)
+                            });
+                            if !owner_matches
+                                || lhs_names_other_sheet
+                                || parse_endpoint_token(&raw_ident).is_none()
+                            {
+                                return Err(ParseError::new(
+                                    peek2.rhs_sheet_offset,
+                                    format!(
+                                        "3D or mismatched cross-sheet range endpoint '{rhs_sheet}!'"
+                                    ),
+                                ));
+                            }
+                        }
+
+                        if let Some(ep1) = parse_endpoint_token(&raw_ident) {
+                            let colon_tok = self.bump().kind;
+                            for _ in 0..peek2.consumed {
+                                self.bump();
+                            }
+                            let range_ast = self.build_bound_range(
+                                BoundSheet::Current,
+                                ep1,
+                                peek2.ep,
+                                tok.offset,
+                            )?;
+                            return Ok(wrap_trim_colon_if_needed(colon_tok, range_ast));
+                        }
+                    }
+                }
+
+                // Case 4: Boolean literals `TRUE` / `FALSE`
+                if stripped.eq_ignore_ascii_case("TRUE") {
+                    return Ok(ExprAst::Literal(CellValue::Bool(true)));
+                }
+                if stripped.eq_ignore_ascii_case("FALSE") {
+                    return Ok(ExprAst::Literal(CellValue::Bool(false)));
+                }
+
+                // Case 5: Single cell reference (`A1`, `$C$10`, `XFD1048576`)
+                if let Some((vr, vc, abs_r, abs_c)) = parse_a1_cell(&raw_ident) {
+                    let target_sheet = self.wb.sheet(self.owner_sheet);
+                    let row = BoundAxis::bind_on_axis(
+                        target_sheet.map(|s| &s.rows),
+                        vr,
+                        abs_r,
+                        EXCEL_MAX_ROWS,
+                    );
+                    let col = BoundAxis::bind_on_axis(
+                        target_sheet.map(|s| &s.cols),
+                        vc,
+                        abs_c,
+                        EXCEL_MAX_COLS,
+                    );
+                    let spill_range = if self.peek().kind == TokenKind::Hash {
+                        self.bump();
+                        true
+                    } else {
+                        false
+                    };
+                    return Ok(ExprAst::CellRef {
+                        sheet: BoundSheet::Current,
+                        row,
+                        col,
+                        spill_range,
+                    });
+                }
+
+                // Case 6: Defined name or eta-reduced function name
+                Ok(ExprAst::NameRef(stripped.into()))
+            }
+            other => Err(ParseError::new(
+                tok.offset,
+                format!("unexpected token {other:?} in expression"),
+            )),
+        }
+    }
+
+    #[inline(never)]
+    fn parse_after_sheet_prefix(
+        &mut self,
+        bound_sheet: BoundSheet,
+        lhs_sheet_name: &str,
+        prefix_offset: usize,
+    ) -> Result<ExprAst, ParseError> {
+        let next = self.peek().clone();
+        match next.kind {
+            TokenKind::Error(CellError::Ref) => {
+                self.bump();
+                Ok(ExprAst::CellRef {
+                    sheet: bound_sheet,
+                    row: BoundAxis::Deleted,
+                    col: BoundAxis::Deleted,
+                    spill_range: false,
+                })
+            }
+            TokenKind::Error(err) => {
+                self.bump();
+                Ok(ExprAst::Literal(CellValue::Error(err)))
+            }
+            TokenKind::Number(n)
+                if matches!(
+                    self.peek_n(1).kind,
+                    TokenKind::Colon | TokenKind::TrimColon { .. }
+                ) =>
+            {
+                self.bump();
+                let r_str = format!("{}", n as u64);
+                let Some(ep1) = parse_endpoint_token(&r_str) else {
+                    return Err(ParseError::new(next.offset, "invalid row reference"));
+                };
+                self.finish_sheet_qualified_range(bound_sheet, lhs_sheet_name, ep1, prefix_offset)
+            }
+            TokenKind::Ident(ident) => {
+                self.bump();
+                if matches!(
+                    self.peek().kind,
+                    TokenKind::Colon | TokenKind::TrimColon { .. }
+                ) {
+                    if let Some(ep1) = parse_endpoint_token(&ident) {
+                        if self.try_peek_second_endpoint().is_some() {
+                            return self.finish_sheet_qualified_range(
+                                bound_sheet,
+                                lhs_sheet_name,
+                                ep1,
+                                prefix_offset,
+                            );
+                        }
+                    }
+                }
+                if let Some((vr, vc, abs_r, abs_c)) = parse_a1_cell(&ident) {
+                    let target_sheet = self.resolve_sheet_store(&bound_sheet);
+                    let row = BoundAxis::bind_on_axis(
+                        target_sheet.map(|s| &s.rows),
+                        vr,
+                        abs_r,
+                        EXCEL_MAX_ROWS,
+                    );
+                    let col = BoundAxis::bind_on_axis(
+                        target_sheet.map(|s| &s.cols),
+                        vc,
+                        abs_c,
+                        EXCEL_MAX_COLS,
+                    );
+                    let spill_range = if self.peek().kind == TokenKind::Hash {
+                        self.bump();
+                        true
+                    } else {
+                        false
+                    };
+                    return Ok(ExprAst::CellRef {
+                        sheet: bound_sheet,
+                        row,
+                        col,
+                        spill_range,
+                    });
+                }
+                Err(ParseError::new(
+                    next.offset,
+                    format!("invalid cell or range coordinate {ident:?} after sheet '!'"),
+                ))
+            }
+            _ => Err(ParseError::new(
+                next.offset,
+                "expected cell, range, or #REF! after sheet '!'",
+            )),
+        }
+    }
+
+    fn finish_sheet_qualified_range(
+        &mut self,
+        bound_sheet: BoundSheet,
+        lhs_sheet_name: &str,
+        ep1: EndpointKind,
+        offset: usize,
+    ) -> Result<ExprAst, ParseError> {
+        let colon_tok = self.bump().kind;
+        let Some(peek2) = self.try_peek_second_endpoint_at(0) else {
+            return Err(ParseError::new(
+                self.peek().offset,
+                "expected valid range endpoint after ':'",
+            ));
+        };
+        if let Some(ref rhs_sheet) = peek2.rhs_sheet {
+            if !excel_names_eq_ignore_case(lhs_sheet_name, rhs_sheet) {
+                return Err(ParseError::new(
+                    peek2.rhs_sheet_offset,
+                    format!(
+                        "mismatched worksheet names in range: '{lhs_sheet_name}!' vs '{rhs_sheet}!'"
+                    ),
+                ));
+            }
+        }
+        for _ in 0..peek2.consumed {
+            self.bump();
+        }
+        let range_ast = self.build_bound_range(bound_sheet, ep1, peek2.ep, offset)?;
+        Ok(wrap_trim_colon_if_needed(colon_tok, range_ast))
+    }
+
+    /// Peeks past `:` (at `peek_n(1..)`) to check if the RHS is a static range endpoint
+    /// (capturing any explicit second sheet prefix `'Sheet'!B10` or `Sheet!B10` so mismatched sheets are caught).
+    fn try_peek_second_endpoint(&self) -> Option<SecondEndpointPeek> {
+        self.try_peek_second_endpoint_at(1)
+    }
+
+    fn try_peek_second_endpoint_at(&self, base_offset: usize) -> Option<SecondEndpointPeek> {
+        let t0 = &self.tokens[(self.idx + base_offset).min(self.tokens.len() - 1)];
+        match &t0.kind {
+            TokenKind::QuotedSheetPrefix(s) => {
+                let t1 = &self.tokens[(self.idx + base_offset + 1).min(self.tokens.len() - 1)];
+                let ep = token_as_endpoint(t1)?;
+                Some(SecondEndpointPeek {
+                    rhs_sheet: Some(s.clone()),
+                    rhs_sheet_offset: t0.offset,
+                    ep,
+                    consumed: 2,
+                })
+            }
+            TokenKind::Ident(s) => {
+                let t1 = &self.tokens[(self.idx + base_offset + 1).min(self.tokens.len() - 1)];
+                if t1.kind == TokenKind::Bang && !t1.had_leading_space {
+                    let t2 = &self.tokens[(self.idx + base_offset + 2).min(self.tokens.len() - 1)];
+                    let ep = token_as_endpoint(t2)?;
+                    return Some(SecondEndpointPeek {
+                        rhs_sheet: Some(s.clone()),
+                        rhs_sheet_offset: t0.offset,
+                        ep,
+                        consumed: 3,
+                    });
+                }
+                if t1.kind == TokenKind::LParen && !t1.had_leading_space {
+                    return None;
+                }
+                let ep = token_as_endpoint(t0)?;
+                Some(SecondEndpointPeek {
+                    rhs_sheet: None,
+                    rhs_sheet_offset: t0.offset,
+                    ep,
+                    consumed: 1,
+                })
+            }
+            TokenKind::Number(_) => {
+                let ep = token_as_endpoint(t0)?;
+                Some(SecondEndpointPeek {
+                    rhs_sheet: None,
+                    rhs_sheet_offset: t0.offset,
+                    ep,
+                    consumed: 1,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    #[inline(never)]
+    fn build_bound_range(
+        &self,
+        sheet: BoundSheet,
+        ep1: EndpointKind,
+        ep2: EndpointKind,
+        offset: usize,
+    ) -> Result<ExprAst, ParseError> {
+        let st = self.resolve_sheet_store(&sheet);
+        let r_ax = st.map(|s| &s.rows);
+        let c_ax = st.map(|s| &s.cols);
+
+        match (ep1, ep2) {
+            (
+                EndpointKind::Cell {
+                    row: r1,
+                    col: c1,
+                    abs_row: ar1,
+                    abs_col: ac1,
+                },
+                EndpointKind::Cell {
+                    row: r2,
+                    col: c2,
+                    abs_row: ar2,
+                    abs_col: ac2,
+                },
+            ) => Ok(ExprAst::RangeRef {
+                sheet,
+                r1: BoundAxis::bind_on_axis(r_ax, r1, ar1, EXCEL_MAX_ROWS),
+                c1: BoundAxis::bind_on_axis(c_ax, c1, ac1, EXCEL_MAX_COLS),
+                r2: BoundAxis::bind_on_axis(r_ax, r2, ar2, EXCEL_MAX_ROWS),
+                c2: BoundAxis::bind_on_axis(c_ax, c2, ac2, EXCEL_MAX_COLS),
+                row_witness: AxisSpanWitness::capture(r_ax, r1, r2),
+                col_witness: AxisSpanWitness::capture(c_ax, c1, c2),
+            }),
+            (
+                EndpointKind::Col {
+                    col: c1,
+                    abs_col: ac1,
+                },
+                EndpointKind::Col {
+                    col: c2,
+                    abs_col: ac2,
+                },
+            ) => Ok(ExprAst::RangeRef {
+                sheet,
+                r1: BoundAxis::WholeAxis,
+                c1: BoundAxis::bind_on_axis(c_ax, c1, ac1, EXCEL_MAX_COLS),
+                r2: BoundAxis::WholeAxis,
+                c2: BoundAxis::bind_on_axis(c_ax, c2, ac2, EXCEL_MAX_COLS),
+                row_witness: AxisSpanWitness::default(),
+                col_witness: AxisSpanWitness::capture(c_ax, c1, c2),
+            }),
+            (
+                EndpointKind::Row {
+                    row: r1,
+                    abs_row: ar1,
+                },
+                EndpointKind::Row {
+                    row: r2,
+                    abs_row: ar2,
+                },
+            ) => Ok(ExprAst::RangeRef {
+                sheet,
+                r1: BoundAxis::bind_on_axis(r_ax, r1, ar1, EXCEL_MAX_ROWS),
+                c1: BoundAxis::WholeAxis,
+                r2: BoundAxis::bind_on_axis(r_ax, r2, ar2, EXCEL_MAX_ROWS),
+                c2: BoundAxis::WholeAxis,
+                row_witness: AxisSpanWitness::capture(r_ax, r1, r2),
+                col_witness: AxisSpanWitness::default(),
+            }),
+            _ => Err(ParseError::new(
+                offset,
+                "mismatched range endpoints (must be Cell:Cell, Col:Col, or Row:Row)",
+            )),
+        }
+    }
+
+    fn merge_or_range_op(
+        &self,
+        lhs: ExprAst,
+        rhs: ExprAst,
+        colon_offset: usize,
+    ) -> Result<ExprAst, ParseError> {
+        if let (
+            ExprAst::CellRef {
+                sheet: ref s1,
+                row: r1,
+                col: c1,
+                spill_range: false,
+            },
+            ExprAst::CellRef {
+                sheet: ref s2,
+                row: r2,
+                col: c2,
+                spill_range: false,
+            },
+        ) = (&lhs, &rhs)
+        {
+            if !self.bound_sheets_compatible(s1, s2) {
+                return Err(ParseError::new(
+                    colon_offset,
+                    "cross-sheet range endpoints must belong to the same worksheet",
+                ));
+            }
+            let st = self.resolve_sheet_store(s1);
+            let r_ax = st.map(|s| &s.rows);
+            let c_ax = st.map(|s| &s.cols);
+            let row_witness = match (
+                r1.resolve_index(r_ax, EXCEL_MAX_ROWS),
+                r2.resolve_index(r_ax, EXCEL_MAX_ROWS),
+            ) {
+                (Some((vr1, _)), Some((vr2, _))) => AxisSpanWitness::capture(r_ax, vr1, vr2),
+                _ => AxisSpanWitness::default(),
+            };
+            let col_witness = match (
+                c1.resolve_index(c_ax, EXCEL_MAX_COLS),
+                c2.resolve_index(c_ax, EXCEL_MAX_COLS),
+            ) {
+                (Some((vc1, _)), Some((vc2, _))) => AxisSpanWitness::capture(c_ax, vc1, vc2),
+                _ => AxisSpanWitness::default(),
+            };
+            return Ok(ExprAst::RangeRef {
+                sheet: s1.clone(),
+                r1: *r1,
+                c1: *c1,
+                r2: *r2,
+                c2: *c2,
+                row_witness,
+                col_witness,
+            });
+        }
+        Ok(ExprAst::BinaryOp {
+            op: BinaryOp::Range,
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+        })
+    }
+
+    fn bound_sheets_compatible(&self, s1: &BoundSheet, s2: &BoundSheet) -> bool {
+        if s1 == s2 || *s2 == BoundSheet::Current {
+            return true;
+        }
+        let id1 = match s1 {
+            BoundSheet::Current => Some(self.owner_sheet),
+            BoundSheet::Local(sid) => Some(*sid),
+            BoundSheet::Named(n) => self.wb.sheet_id_by_name(n),
+        };
+        let id2 = match s2 {
+            BoundSheet::Current => Some(self.owner_sheet),
+            BoundSheet::Local(sid) => Some(*sid),
+            BoundSheet::Named(n) => self.wb.sheet_id_by_name(n),
+        };
+        matches!((id1, id2), (Some(a), Some(b)) if a == b)
+    }
+
+    fn bind_sheet_name(&self, raw_unquoted: &str) -> BoundSheet {
+        if let Some(sid) = self.wb.sheet_id_by_name(raw_unquoted) {
+            BoundSheet::Local(sid)
+        } else {
+            BoundSheet::Named(raw_unquoted.into())
+        }
+    }
+
+    fn resolve_sheet_store(&self, sheet: &BoundSheet) -> Option<&'a SheetStore> {
+        match sheet {
+            BoundSheet::Current => self.wb.sheet(self.owner_sheet),
+            BoundSheet::Local(sid) => self.wb.sheet(*sid),
+            BoundSheet::Named(name) => self.wb.sheet_by_name(name),
+        }
+    }
+
+    fn has_arg_sep_after_next_expr(&self) -> bool {
+        let mut i = self.idx + 2;
+        let mut paren_depth = 0i32;
+        let mut brace_depth = 0i32;
+        while i < self.tokens.len() {
+            match self.tokens[i].kind {
+                TokenKind::LParen => paren_depth += 1,
+                TokenKind::RParen => {
+                    if paren_depth == 0 {
+                        return false;
+                    }
+                    paren_depth -= 1;
+                }
+                TokenKind::LBrace => brace_depth += 1,
+                TokenKind::RBrace => brace_depth = (brace_depth - 1).max(0),
+                TokenKind::ArgSep if paren_depth == 0 && brace_depth == 0 => return true,
+                TokenKind::Eof => return false,
+                _ => {}
+            }
+            i += 1;
+        }
+        false
+    }
+
+    #[inline(never)]
+    fn parse_array_literal(&mut self) -> Result<ExprAst, ParseError> {
+        let brace_offset = self.peek().offset;
+        self.bump(); // '{'
+        if self.peek().kind == TokenKind::RBrace {
+            return Err(ParseError::new(
+                brace_offset,
+                "array literal '{}' cannot be empty",
+            ));
+        }
+
+        let mut rows: Vec<Vec<ArrayLiteralItem>> = Vec::new();
+        let mut current_row: Vec<ArrayLiteralItem> = Vec::new();
+        let mut expected_cols: Option<usize> = None;
+
+        loop {
+            let item = self.parse_array_item()?;
+            current_row.push(item);
+
+            match self.peek().kind {
+                TokenKind::ArrayColSep | TokenKind::ArgSep => {
+                    self.bump();
+                }
+                TokenKind::Semicolon => {
+                    self.bump();
+                    if let Some(cols) = expected_cols {
+                        if current_row.len() != cols {
+                            return Err(ParseError::new(
+                                self.peek().offset,
+                                "inconsistent column count across rows in array constant",
+                            ));
+                        }
+                    } else {
+                        expected_cols = Some(current_row.len());
+                    }
+                    rows.push(std::mem::take(&mut current_row));
+                }
+                TokenKind::RBrace => {
+                    self.bump();
+                    if let Some(cols) = expected_cols {
+                        if current_row.len() != cols {
+                            return Err(ParseError::new(
+                                self.peek().offset,
+                                "inconsistent column count across rows in array constant",
+                            ));
+                        }
+                    }
+                    rows.push(current_row);
+                    break;
+                }
+                _ => {
+                    return Err(ParseError::new(
+                        self.peek().offset,
+                        "expected ',', ';', or '}' in array constant",
+                    ));
+                }
+            }
+        }
+
+        Ok(ExprAst::ArrayLiteral(rows))
+    }
+
+    fn parse_array_item(&mut self) -> Result<ArrayLiteralItem, ParseError> {
+        let mut sign = 1.0f64;
+        let mut had_sign = false;
+        while matches!(self.peek().kind, TokenKind::Plus | TokenKind::Minus) {
+            if self.bump().kind == TokenKind::Minus {
+                sign = -sign;
+            }
+            had_sign = true;
+        }
+
+        let tok = self.peek().clone();
+        match tok.kind {
+            TokenKind::Number(n) => {
+                self.bump();
+                let mut v = n * sign;
+                while self.peek().kind == TokenKind::Percent {
+                    self.bump();
+                    v /= 100.0;
+                }
+                Ok(ArrayLiteralItem::Number(if v == 0.0 { 0.0 } else { v }))
+            }
+            TokenKind::String(s) if !had_sign => {
+                self.bump();
+                Ok(ArrayLiteralItem::Text(s.into_boxed_str()))
+            }
+            TokenKind::Error(e) if !had_sign => {
+                self.bump();
+                Ok(ArrayLiteralItem::Error(e))
+            }
+            TokenKind::Ident(id) if !had_sign => {
+                if id.eq_ignore_ascii_case("TRUE") {
+                    self.bump();
+                    Ok(ArrayLiteralItem::Bool(true))
+                } else if id.eq_ignore_ascii_case("FALSE") {
+                    self.bump();
+                    Ok(ArrayLiteralItem::Bool(false))
+                } else {
+                    Err(ParseError::new(
+                        tok.offset,
+                        format!("array constants can only contain literals, found {id:?}"),
+                    ))
+                }
+            }
+            _ => Err(ParseError::new(
+                tok.offset,
+                "invalid element in array constant",
+            )),
+        }
+    }
+}
+
+#[inline]
+const fn infix_binding_power(kind: &TokenKind) -> Option<(BinaryOp, u8, u8)> {
+    match *kind {
+        TokenKind::Eq => Some((BinaryOp::Eq, 10, 11)),
+        TokenKind::Ne => Some((BinaryOp::Ne, 10, 11)),
+        TokenKind::Lt => Some((BinaryOp::Lt, 10, 11)),
+        TokenKind::Le => Some((BinaryOp::Le, 10, 11)),
+        TokenKind::Gt => Some((BinaryOp::Gt, 10, 11)),
+        TokenKind::Ge => Some((BinaryOp::Ge, 10, 11)),
+        TokenKind::Amp => Some((BinaryOp::Concat, 20, 21)),
+        TokenKind::Plus => Some((BinaryOp::Add, 30, 31)),
+        TokenKind::Minus => Some((BinaryOp::Sub, 30, 31)),
+        TokenKind::Star => Some((BinaryOp::Mul, 40, 41)),
+        TokenKind::Slash => Some((BinaryOp::Div, 40, 41)),
+        // Excel `^` is LEFT-associative (`2^3^2 == (2^3)^2 == 64`).
+        TokenKind::Caret => Some((BinaryOp::Pow, 50, 51)),
+        _ => None,
+    }
+}
+
+fn wrap_trim_colon_if_needed(colon_tok: TokenKind, range_ast: ExprAst) -> ExprAst {
+    if let TokenKind::TrimColon {
+        trim_lead,
+        trim_trail,
+    } = colon_tok
+    {
+        let mode_num = match (trim_lead, trim_trail) {
+            (true, true) => 3.0,
+            (true, false) => 1.0,
+            (false, true) => 2.0,
+            (false, false) => 0.0,
+        };
+        ExprAst::FuncCall {
+            func: BuiltinOrLambda::Named("TRIMRANGE".into()),
+            args: vec![
+                range_ast,
+                ExprAst::Literal(CellValue::Number(mode_num)),
+                ExprAst::Literal(CellValue::Number(mode_num)),
+            ],
+        }
+    } else {
+        range_ast
+    }
+}
+
+fn is_valid_param_name(raw: &str) -> bool {
+    let (clean, _) = strip_openxml_prefix(raw);
+    !clean.is_empty()
+        && !clean.contains('$')
+        && !clean.eq_ignore_ascii_case("TRUE")
+        && !clean.eq_ignore_ascii_case("FALSE")
+}
+
+fn is_ref_expr(expr: &ExprAst) -> bool {
+    matches!(
+        expr,
+        ExprAst::CellRef { .. }
+            | ExprAst::RangeRef { .. }
+            | ExprAst::NameRef(_)
+            | ExprAst::FuncCall { .. }
+            | ExprAst::BinaryOp {
+                op: BinaryOp::Range | BinaryOp::Intersect | BinaryOp::Union,
+                ..
+            }
+    )
+}
+
+fn token_as_endpoint(tok: &Token) -> Option<EndpointKind> {
+    match &tok.kind {
+        TokenKind::Ident(s) => parse_endpoint_token(s),
+        TokenKind::Number(n) => {
+            if *n >= 1.0 && *n <= EXCEL_MAX_ROWS as f64 && n.fract() == 0.0 {
+                Some(EndpointKind::Row {
+                    row: (*n as u32) - 1,
+                    abs_row: false,
+                })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_endpoint_token(s: &str) -> Option<EndpointKind> {
+    if let Some((row, col, abs_row, abs_col)) = parse_a1_cell(s) {
+        return Some(EndpointKind::Cell {
+            row,
+            col,
+            abs_row,
+            abs_col,
+        });
+    }
+
+    let (abs, rest) = match s.strip_prefix('$') {
+        Some(r) => (true, r),
+        None => (false, s),
+    };
+    if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphabetic()) {
+        let col = col_letters_to_index(rest)?;
+        if col < EXCEL_MAX_COLS {
+            return Some(EndpointKind::Col { col, abs_col: abs });
+        }
+    }
+
+    if !rest.is_empty() && rest.as_bytes()[0] != b'0' && rest.bytes().all(|b| b.is_ascii_digit()) {
+        let row_1based: u32 = rest.parse().ok()?;
+        let row = row_1based.checked_sub(1)?;
+        if row < EXCEL_MAX_ROWS {
+            return Some(EndpointKind::Row { row, abs_row: abs });
+        }
+    }
+
+    None
+}

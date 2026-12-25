@@ -1,0 +1,118 @@
+/**
+ * @rspreadsheet/theme — Self-hosted Lucide SVG Icons (zero runtime/CDN dependencies)
+ * Licensed under MIT OR Apache-2.0; icon geometry derived from Lucide (ISC, see LICENSE-LUCIDE).
+ *
+ * Every icon is stored as a single compact SVG path `d` string on the standard 24x24 Lucide grid
+ * (`strokeWidth = 1.5`, `strokeLinecap = "round"`, `strokeLinejoin = "round"`), making it directly
+ * usable both in SVG DOM (`renderIconSvg`) and HTML5 Canvas (`new Path2D(ICONS[name])`).
+ */
+
+export const ICONS = Object.freeze({
+  bold: 'M6 12h9a4 4 0 0 1 0 8H7a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h7a4 4 0 0 1 0 8',
+  italic: 'M19 4h-9 M14 20H5 M15 4 9 20',
+  underline: 'M6 4v6a6 6 0 0 0 12 0V4 M4 20h16',
+  strikethrough: 'M16 4H9a3 3 0 0 0-2.83 4 M14 12a4 4 0 0 1 0 8H6 M4 12h16',
+  'align-left': 'M15 12H3 M17 18H3 M21 6H3',
+  'align-center': 'M17 12H7 M19 18H5 M21 6H3',
+  'align-right': 'M21 12H9 M21 18H7 M21 6H3',
+  wrap: 'M3 6h18 M3 12h15a3 3 0 1 1 0 6h-4 M16 16l-2 2 2 2 M3 18h7',
+  merge: 'M12 21v-6 M12 9V3 M3 15h18 M3 9h18 M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z',
+  borders: 'M12 3v18 M3 12h18 M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z',
+  'fill-color': 'm19 11-8-8-8.6 8.6a2 2 0 0 0 0 2.8l5.2 5.2c.8.8 2 .8 2.8 0L19 11Z M5 2 10 7 M2 13h15 M22 20a2 2 0 1 1-4 0c0-1.6 1.7-2.4 2-4 .3 1.6 2 2.4 2 4Z',
+  'text-color': 'M4 20h16 M6 16 12 4l6 12 M8 12h8',
+  undo: 'M9 14 4 9l5-5 M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11',
+  redo: 'm15 14 5-5-5-5 M20 9H9.5A5.5 5.5 0 0 0 4 14.5A5.5 5.5 0 0 0 9.5 20H13',
+  'format-painter': 'M4 2h12a2 2 0 0 1 2 2v2a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2Z M10 16v-2a2 2 0 0 1 2-2h8a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2 M9 16h2a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1H9a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1Z',
+  filter: 'M22 3H2l8 9.46V19l4 2v-8.54L22 3Z',
+  'sort-asc': 'm3 8 4-4 4 4 M7 4v16 M11 12h4 M11 16h7 M11 20h10',
+  'sort-desc': 'm3 16 4 4 4-4 M7 20V4 M11 4h10 M11 8h7 M11 12h4',
+  freeze: 'M2 12h20 M12 2v20 M20 16l-4-4 4-4 M4 8l4 4-4 4 M16 4l-4 4-4-4 M8 20l4-4 4 4',
+  sum: 'M18 7V5a1 1 0 0 0-1-1H6.5a.5.5 0 0 0-.4.8l4.5 6a2 2 0 0 1 0 2.4l-4.5 6a.5.5 0 0 0 .4.8H17a1 1 0 0 0 1-1v-2',
+  'insert-row': 'M9 3h11a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1H9a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1Z M2 9l3 3-3 3 M9 15h11a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1H9a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1Z',
+  'insert-col': 'M4 8h4a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1Z M9 2l3 3 3-3 M16 8h4a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1h-4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1Z',
+  delete: 'M3 6h18 M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6 M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2 M10 11v6 M14 11v6',
+  search: 'M11 3a8 8 0 1 0 0 16 8 8 0 1 0 0-16Z M21 21l-4.3-4.3',
+  print: 'M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2 M6 9V3a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v6 M7 14h10a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1Z',
+  download: 'M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4 M7 10l5 5 5-5 M12 15V3',
+  upload: 'M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4 M17 8l-5-5-5 5 M12 3v12',
+  'share-lan': 'M17 16h4a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1h-4a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1Z M3 16h4a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1Z M10 2h4a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1h-4a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1Z M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3 M12 12V8',
+  sun: 'M12 8a4 4 0 1 0 0 8 4 4 0 1 0 0-8Z M12 2v2 M12 20v2 M4.93 4.93l1.41 1.41 M17.66 17.66l1.41 1.41 M2 12h2 M20 12h2 M6.34 17.66l-1.41 1.41 M19.07 4.93l-1.41 1.41',
+  moon: 'M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z',
+  plus: 'M5 12h14 M12 5v14',
+  'chevron-down': 'M6 9l6 6 6-6',
+  x: 'M18 6 6 18 M6 6l12 12',
+  check: 'M20 6 9 17l-5-5',
+  lock: 'M5 11h14a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2Z M7 11V7a5 5 0 0 1 10 0v4',
+  comment: 'M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2Z',
+  chart: 'M3 3v16a2 2 0 0 0 2 2h16 M18 17V9 M13 17V5 M8 17v-3',
+  table: 'M12 3v18 M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z M3 9h18 M3 15h18',
+  settings: 'M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2Z M12 9a3 3 0 1 0 0 6 3 3 0 1 0 0-6Z',
+} as const);
+
+export type IconName = keyof typeof ICONS;
+
+export const ICON_NAMES: readonly IconName[] = Object.freeze(
+  Object.keys(ICONS) as IconName[],
+);
+
+export const DEFAULT_ICON_SIZE = 16;
+export const DEFAULT_ICON_STROKE_WIDTH = 1.5;
+
+export interface RenderIconSvgOptions {
+  /** Pixel width and height of the SVG element (default: 16). */
+  readonly size?: number;
+  /** Stroke thickness (default: 1.5, matching docs/DESIGN.md). */
+  readonly strokeWidth?: number;
+  /** Stroke color (default: "currentColor"). */
+  readonly color?: string;
+  /** Optional CSS class attribute. */
+  readonly className?: string;
+  /** Accessible label; when omitted, `aria-hidden="true"` is emitted. */
+  readonly ariaLabel?: string;
+}
+
+/** Type guard checking whether a string is a built-in icon name. */
+export function hasIcon(name: string): name is IconName {
+  return Object.hasOwn(ICONS, name);
+}
+
+/** Returns the SVG path `d` string for a built-in icon. */
+export function getIconPath(name: IconName): string {
+  if (!hasIcon(name)) {
+    throw new RangeError(`Unknown icon name: "${String(name)}"`);
+  }
+  return ICONS[name];
+}
+
+/** Renders a self-contained, attribute-escaped `<svg>` markup string for any built-in icon. */
+export function renderIconSvg(
+  name: IconName,
+  options: RenderIconSvgOptions = {},
+): string {
+  if (!hasIcon(name)) {
+    throw new RangeError(`Unknown icon name: "${String(name)}"`);
+  }
+  const path = ICONS[name];
+  const size = options.size ?? DEFAULT_ICON_SIZE;
+  const strokeWidth = options.strokeWidth ?? DEFAULT_ICON_STROKE_WIDTH;
+  const color = escapeAttr(options.color ?? 'currentColor');
+  const classAttr = options.className ? ` class="${escapeAttr(options.className)}"` : '';
+  const ariaAttr = options.ariaLabel
+    ? ` role="img" aria-label="${escapeAttr(options.ariaLabel)}"`
+    : ' aria-hidden="true"';
+
+  return (
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 24 24"` +
+    ` fill="none" stroke="${color}" stroke-width="${strokeWidth}"` +
+    ` stroke-linecap="round" stroke-linejoin="round"${classAttr}${ariaAttr}>` +
+    `<path d="${path}"/></svg>`
+  );
+}
+
+function escapeAttr(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}

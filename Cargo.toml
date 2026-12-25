@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rspreadsheet-model",
+    "crates/rspreadsheet-locale",
+    "crates/rspreadsheet-calc",
+    "crates/rspreadsheet-layout",
+    "crates/rspreadsheet-xlsx",
+    "crates/rspreadsheet-io-xls",
+    "crates/rspreadsheet-collab",
+    "crates/rspreadsheet-server",
+    "crates/rspreadsheet-wasm",
+    "crates/rspreadsheet-xls-wasm",
+    "apps/desktop",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/ndqitvn/RSpreadsheet"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"

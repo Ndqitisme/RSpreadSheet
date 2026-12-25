@@ -1,0 +1,29 @@
+{
+  "name": "rspreadsheet-example-react-vite",
+  "version": "0.1.0",
+  "private": true,
+  "description": "React 18 + Vite + TypeScript example embedding <RSpreadsheet /> with @rspreadsheet/wasm and lazy @rspreadsheet/wasm-xls.",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "bundle": "tsc --noEmit && vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@rspreadsheet/core": "workspace:*",
+    "@rspreadsheet/react": "workspace:*",
+    "@rspreadsheet/theme": "workspace:*",
+    "@rspreadsheet/wasm": "workspace:*",
+    "@rspreadsheet/wasm-xls": "workspace:*",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "^5.8.3",
+    "vite": "^6.2.0"
+  }
+}

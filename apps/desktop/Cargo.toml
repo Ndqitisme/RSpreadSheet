@@ -1,0 +1,71 @@
+[package]
+name = "rspreadsheet-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.89"
+license.workspace = true
+repository.workspace = true
+description = "Ultra-lightweight standalone native Desktop spreadsheet application for RSpreadsheet (wry + tao + WebView2 SharedBuffer + vector PDF print + 1-click LAN collaboration)."
+build = "build.rs"
+
+[lib]
+name = "rspreadsheet_desktop"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rspreadsheet"
+path = "src/main.rs"
+
+[dependencies]
+# Core data model, native .csv/.xlsx/.xls I/O, and embeddable LAN RSWS v1 collaboration server.
+# NOTE: `rspreadsheet-calc` is intentionally NOT linked here because the embedded `@rspreadsheet/wasm`
+# UI bundle already includes all 303 Excel 365 functions + 60 FPS RSF1 rendering without binary duplication.
+rspreadsheet-model = { path = "../../crates/rspreadsheet-model" }
+rspreadsheet-xlsx = { path = "../../crates/rspreadsheet-xlsx" }
+rspreadsheet-io-xls = { path = "../../crates/rspreadsheet-io-xls" }
+rspreadsheet-server = { path = "../../crates/rspreadsheet-server" }
+
+wry = "0.58"
+tao = "0.38"
+http = "1"
+tokio = { version = "1.54", default-features = false, features = [
+    "fs",
+    "io-util",
+    "macros",
+    "net",
+    "rt-multi-thread",
+    "sync",
+    "time",
+] }
+tokio-util = { version = "0.7", default-features = false, features = ["rt"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+crc32fast = "1.5"
+getrandom = "0.3"
+dunce = "1"
+
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39"
+windows-core = "0.62"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+tokio-tungstenite = "0.29"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+rspreadsheet-collab = { path = "../../crates/rspreadsheet-collab" }

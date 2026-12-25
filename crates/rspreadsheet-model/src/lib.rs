@@ -1,0 +1,48 @@
+//! `rspreadsheet-model` — Pure-`std` headless spreadsheet data model with CRDT-ready stable IDs,
+//! `O(1)` string & style interners, `O(1)` bidirectional axis indices, `64`-row sparse chunks with
+//! a `DenseNumericRow` fast-path, and lossless OpenXML `UnknownPartsStore`.
+
+#![forbid(unsafe_code)]
+
+pub mod axis;
+pub mod features;
+pub mod ids;
+pub mod intern;
+pub mod sheet;
+pub mod style;
+pub mod value;
+pub mod workbook;
+
+pub use axis::{
+    AxisError, AxisIndex, AxisMetric, DEFAULT_COL_WIDTH_PX, DEFAULT_ROW_HEIGHT_PX,
+    MIN_COL_WIDTH_PX, MIN_ROW_HEIGHT_PX, SHEET_COL_HEADER_HEIGHT_PX, SHEET_ROW_HEADER_WIDTH_PX,
+    TABLE_COL_HEADER_HEIGHT_PX, TABLE_ROW_HEADER_WIDTH_PX,
+};
+pub use features::{
+    AutoFilterState, CellComment, CfValueObject, ColumnFilter, ColumnFilterKind,
+    ComparisonOperator, ConditionalFormatKind, ConditionalFormatRule, DataValidationKind,
+    DataValidationRule, DxfStyle, HeaderFooterSetup, Hyperlink, IconSetKind, MergeError,
+    MergedRegion, PageMargins, PageOrder, PageOrientation, PageSetup, PaperSize, SortOrder,
+    SortSpec, TableColumnDef, TableDef, TableStyleInfo, TotalsRowFunction, ValidationErrorStyle,
+    resolve_stable_range,
+};
+pub use ids::{
+    CellCoord, ColId, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, FormulaId, MAX_PEER_ID, MAX_SEQ, RowId,
+    SEQ_BITS, SheetId, StableAxisId, StableRange, StringId, StyleId, VisualRect,
+    col_index_to_letters, col_letters_to_index, format_a1, parse_a1_cell, quote_sheet_name,
+    unquote_sheet_name,
+};
+pub use intern::{StringInterner, StringInternerError};
+pub use sheet::{
+    CHUNK_ROWS, CellExtra, CellView, CompactCell, DenseNumericRow, GridBoundsError, SheetStore,
+    SheetVisibility,
+};
+pub use style::{
+    BorderEdge, BorderStyle, CellBorders, CellStyle, HorizontalAlign, RichTextRun, StyleTable,
+    StyleTableError, UnderlineStyle, VerticalAlign,
+};
+pub use value::{CellError, CellValue};
+pub use workbook::{
+    DefinedName, MAX_SHEET_NAME_CHARS, UnknownPartsStore, Workbook, WorkbookError,
+    excel_names_eq_ignore_case, validate_sheet_name,
+};

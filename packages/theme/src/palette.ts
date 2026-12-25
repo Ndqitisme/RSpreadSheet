@@ -1,0 +1,571 @@
+/**
+ * @rspreadsheet/theme — Warm Stone Palette, Peer Presence, ARGB u32 & WCAG 2.1 Utilities
+ * Licensed under MIT OR Apache-2.0.
+ */
+
+export type ThemeMode = 'light' | 'dark';
+
+export interface CanvasThemeTokens {
+  readonly mode: ThemeMode;
+  readonly pageBg: string;
+  readonly cellBg: string;
+  readonly headerBg: string;
+  readonly footerBg: string;
+  readonly hoverBg: string;
+  readonly pressedBg: string;
+  readonly cellText: string;
+  readonly labelText: string;
+  readonly secondaryText: string;
+  readonly headerText: string;
+  readonly disabledText: string;
+  readonly gridLine: string;
+  readonly headBorder: string;
+  readonly borderStrong: string;
+  readonly controlBorder: string;
+  readonly separator: string;
+  readonly accent: string;
+  readonly accentStrong: string;
+  readonly accentStrongHover: string;
+  readonly accentText: string;
+  readonly accentIndicator: string;
+  readonly selectedHeaderBg: string;
+  readonly onAccent: string;
+  readonly success: string;
+  readonly successSoft: string;
+  readonly warning: string;
+  readonly warningSoft: string;
+  readonly error: string;
+  readonly errorSoft: string;
+  readonly highlightBg: string;
+  readonly highlightText: string;
+  readonly selectionFill: string;
+  readonly fillHandleBorder: string;
+  readonly leadTriangle: string;
+  readonly marchingAnts: string;
+  readonly marchingAntsGap: string;
+  readonly frozenShadow: string;
+  readonly scrollThumb: string;
+  readonly scrollThumbHover: string;
+  readonly inkOnLightFill: string;
+  readonly inkOnDarkFill: string;
+  readonly findMatchWash: string;
+  readonly findMatchActiveWash: string;
+  readonly findMatchBorder: string;
+}
+
+export type CanvasThemeOverrides = Partial<Omit<CanvasThemeTokens, 'mode'>>;
+
+export interface PeerPresenceColor {
+  readonly slot: number;
+  readonly name: string;
+  /** Original canonical color stored in data/protocol. */
+  readonly base: string;
+  /** 2px selection border on Light surface (#FFFFFF), >= 3.0:1 WCAG. */
+  readonly borderLight: string;
+  /** 2px selection border on Dark surface (#2B2724), >= 3.5:1 WCAG. */
+  readonly borderDark: string;
+  /** Name tag background paired with #FFFFFF text, >= 4.5:1 WCAG. */
+  readonly tagFill: string;
+  /** Name tag foreground text color (#FFFFFF). */
+  readonly tagText: string;
+  /** Translucent multi-cell selection wash. */
+  readonly selectionFill: string;
+}
+
+export interface ArgbComponents {
+  readonly a: number;
+  readonly r: number;
+  readonly g: number;
+  readonly b: number;
+}
+
+export interface RustThemeArgs {
+  readonly darkMode: boolean;
+  readonly cellBack: number;
+  readonly cellText: number;
+  readonly darkInk: number;
+  readonly lightInk: number;
+  readonly gridLine: number;
+}
+
+export type WcagLevel = 'normal-text' | 'large-text' | 'ui-component';
+
+/** Warm Stone Light palette (exact mirror of docs/DESIGN.md). */
+export const LIGHT_CANVAS_TOKENS: Readonly<CanvasThemeTokens> = Object.freeze({
+  mode: 'light',
+  pageBg: '#FAF8F5',
+  cellBg: '#FFFFFF',
+  headerBg: '#F6F3EF',
+  footerBg: '#FBFAF8',
+  hoverBg: '#F4F1EC',
+  pressedBg: '#EDE9E2',
+  cellText: '#22252A',
+  labelText: '#4A4F56',
+  secondaryText: '#565B62',
+  headerText: '#6B6F76',
+  disabledText: '#A3A7AD',
+  gridLine: '#EFECE7',
+  headBorder: '#E8E4DE',
+  borderStrong: '#D8D2C9',
+  controlBorder: '#8F8980',
+  separator: '#EFEBE4',
+  accent: '#4295F5',
+  accentStrong: '#1D6AD0',
+  accentStrongHover: '#1757B0',
+  accentText: '#306EC3',
+  accentIndicator: '#2E7DE0',
+  selectedHeaderBg: '#EAF3FE',
+  onAccent: '#FFFFFF',
+  success: '#1F7A48',
+  successSoft: '#E3F3E9',
+  warning: '#8C5E08',
+  warningSoft: '#F9F0DB',
+  error: '#BE3B3B',
+  errorSoft: '#FAE8E8',
+  highlightBg: '#FEF3C7',
+  highlightText: '#92400E',
+  selectionFill: 'rgba(66, 149, 245, 0.10)',
+  fillHandleBorder: '#FFFFFF',
+  leadTriangle: '#CFC8BF',
+  marchingAnts: '#22252A',
+  marchingAntsGap: '#FFFFFF',
+  frozenShadow: 'rgba(34, 30, 26, 0.14)',
+  scrollThumb: '#D6D0C8',
+  scrollThumbHover: '#B8B1A7',
+  inkOnLightFill: '#22252A',
+  inkOnDarkFill: '#EDE9E4',
+  findMatchWash: 'rgba(245, 158, 11, 0.19)',
+  findMatchActiveWash: 'rgba(245, 158, 11, 0.34)',
+  findMatchBorder: '#D97706',
+});
+
+/** Warm Stone Dark palette (designed independently — exact mirror of docs/DESIGN.md). */
+export const DARK_CANVAS_TOKENS: Readonly<CanvasThemeTokens> = Object.freeze({
+  mode: 'dark',
+  pageBg: '#221F1C',
+  cellBg: '#2B2724',
+  headerBg: '#322E29',
+  footerBg: '#262320',
+  hoverBg: '#332E2A',
+  pressedBg: '#3B362F',
+  cellText: '#EDE9E4',
+  labelText: '#C5BFB6',
+  secondaryText: '#B3ACA3',
+  headerText: '#A49E96',
+  disabledText: '#6E6961',
+  gridLine: '#3B362F',
+  headBorder: '#3B362F',
+  borderStrong: '#4A443C',
+  controlBorder: '#7A736A',
+  separator: '#37322B',
+  accent: '#4295F5',
+  accentStrong: '#1D6AD0',
+  accentStrongHover: '#1757B0',
+  accentText: '#6EB0F8',
+  accentIndicator: '#4295F5',
+  selectedHeaderBg: '#303D4E',
+  onAccent: '#FFFFFF',
+  success: '#4CC38A',
+  successSoft: '#1F3328',
+  warning: '#E2B93B',
+  warningSoft: '#383020',
+  error: '#E5766B',
+  errorSoft: '#3A2626',
+  highlightBg: '#40331C',
+  highlightText: '#F3BC63',
+  selectionFill: 'rgba(66, 149, 245, 0.16)',
+  fillHandleBorder: '#2B2724',
+  leadTriangle: '#4A443D',
+  marchingAnts: '#EDE9E4',
+  marchingAntsGap: '#2B2724',
+  frozenShadow: 'rgba(0, 0, 0, 0.42)',
+  scrollThumb: '#4A443D',
+  scrollThumbHover: '#6E675E',
+  inkOnLightFill: '#22252A',
+  inkOnDarkFill: '#EDE9E4',
+  findMatchWash: 'rgba(243, 188, 99, 0.22)',
+  findMatchActiveWash: 'rgba(243, 188, 99, 0.38)',
+  findMatchBorder: '#F3BC63',
+});
+
+/** 12 Peer Presence colors (slots 0..11, exact mirror of docs/DESIGN.md Section 3.5). */
+export const PEER_PRESENCE_PALETTE: readonly PeerPresenceColor[] = Object.freeze([
+  Object.freeze({
+    slot: 0,
+    name: 'Red',
+    base: '#E53935',
+    borderLight: '#E53935',
+    borderDark: '#E53935',
+    tagFill: '#DB3733',
+    tagText: '#FFFFFF',
+    selectionFill: 'rgba(229, 57, 53, 0.14)',
+  }),
+  Object.freeze({
+    slot: 1,
+    name: 'Blue',
+    base: '#1E88E5',
+    borderLight: '#1E88E5',
+    borderDark: '#1E88E5',
+    tagFill: '#1B78CB',
+    tagText: '#FFFFFF',
+    selectionFill: 'rgba(30, 136, 229, 0.14)',
+  }),
+  Object.freeze({
+    slot: 2,
+    name: 'Green',
+    base: '#43A047',
+    borderLight: '#43A047',
+    borderDark: '#43A047',
+    tagFill: '#38853B',
+    tagText: '#FFFFFF',
+    selectionFill: 'rgba(67, 160, 71, 0.14)',
+  }),
+  Object.freeze({
+    slot: 3,
+    name: 'Amber',
+    base: '#FB8C00',
+    borderLight: '#DC7B00',
+    borderDark: '#FB8C00',
+    tagFill: '#B06200',
+    tagText: '#FFFFFF',
+    selectionFill: 'rgba(251, 140, 0, 0.14)',
+  }),
+  Object.freeze({
+    slot: 4,
+    name: 'Purple',
+    base: '#8E24AA',
+    borderLight: '#8E24AA',
+    borderDark: '#AA5BBF',
+    tagFill: '#8E24AA',
+    tagText: '#FFFFFF',
+    selectionFill: 'rgba(142, 36, 170, 0.14)',
+  }),
+  Object.freeze({
+    slot: 5,
+    name: 'Cyan',
+    base: '#00ACC1',
+    borderLight: '#00A2B6',
+    borderDark: '#00ACC1',
+    tagFill: '#008292',
+    tagText: '#FFFFFF',
+    selectionFill: 'rgba(0, 172, 193, 0.14)',
+  }),
+  Object.freeze({
+    slot: 6,
+    name: 'Indigo',
+    base: '#3949AB',
+    borderLight: '#3949AB',
+    borderDark: '#6A76C0',
+    tagFill: '#3949AB',
+    tagText: '#FFFFFF',
+    selectionFill: 'rgba(57, 73, 171, 0.14)',
+  }),
+  Object.freeze({
+    slot: 7,
+    name: 'DeepOrange',
+    base: '#F4511E',
+    borderLight: '#F4511E',
+    borderDark: '#F4511E',
+    tagFill: '#D1451A',
+    tagText: '#FFFFFF',
+    selectionFill: 'rgba(244, 81, 30, 0.14)',
+  }),
+  Object.freeze({
+    slot: 8,
+    name: 'Brown',
+    base: '#6D4C41',
+    borderLight: '#6D4C41',
+    borderDark: '#8F766D',
+    tagFill: '#6D4C41',
+    tagText: '#FFFFFF',
+    selectionFill: 'rgba(109, 76, 65, 0.14)',
+  }),
+  Object.freeze({
+    slot: 9,
+    name: 'Teal',
+    base: '#00897B',
+    borderLight: '#00897B',
+    borderDark: '#038B7D',
+    tagFill: '#008477',
+    tagText: '#FFFFFF',
+    selectionFill: 'rgba(0, 137, 123, 0.14)',
+  }),
+  Object.freeze({
+    slot: 10,
+    name: 'Olive',
+    base: '#7CB342',
+    borderLight: '#70A13C',
+    borderDark: '#7CB342',
+    tagFill: '#5A8130',
+    tagText: '#FFFFFF',
+    selectionFill: 'rgba(124, 179, 66, 0.14)',
+  }),
+  Object.freeze({
+    slot: 11,
+    name: 'Magenta',
+    base: '#D81B60',
+    borderLight: '#D81B60',
+    borderDark: '#DD3B76',
+    tagFill: '#D81B60',
+    tagText: '#FFFFFF',
+    selectionFill: 'rgba(216, 27, 96, 0.14)',
+  }),
+]);
+
+/**
+ * Resolves a complete CanvasThemeTokens object for the requested mode,
+ * merging any defined override fields without mutating the base presets.
+ */
+export function resolveThemeTokens(
+  mode: ThemeMode,
+  overrides?: CanvasThemeOverrides,
+): CanvasThemeTokens {
+  const base = mode === 'dark' ? DARK_CANVAS_TOKENS : LIGHT_CANVAS_TOKENS;
+  if (!overrides) {
+    return { ...base };
+  }
+  const merged: Record<string, string> = { ...base };
+  for (const [key, value] of Object.entries(overrides)) {
+    if (key !== 'mode' && typeof value === 'string' && value.length > 0 && Object.hasOwn(base, key)) {
+      merged[key] = value;
+    }
+  }
+  return merged as unknown as CanvasThemeTokens;
+}
+
+/**
+ * Deterministic peer color lookup by numeric slot (0..11, wrapped via modulo)
+ * or by identity key string (e.g. `${userId}:${sessionId}` via FNV-1a 32-bit hash).
+ */
+export function getPeerPresenceColor(slotOrKey: number | string): PeerPresenceColor {
+  const count = PEER_PRESENCE_PALETTE.length;
+  let idx: number;
+  if (typeof slotOrKey === 'number') {
+    const intSlot = Number.isFinite(slotOrKey) ? Math.trunc(slotOrKey) : 0;
+    idx = ((intSlot % count) + count) % count;
+  } else {
+    let hash = 0x811c9dc5;
+    for (let i = 0; i < slotOrKey.length; i++) {
+      hash ^= slotOrKey.charCodeAt(i);
+      hash = Math.imul(hash, 0x01000193) >>> 0;
+    }
+    idx = hash % count;
+  }
+  return PEER_PRESENCE_PALETTE[idx]!;
+}
+
+/** Packs 8-bit A, R, G, B channels into an unsigned 32-bit 0xAARRGGBB integer for Rust FFI/WASM. */
+export function packArgb(a: number, r: number, g: number, b: number): number {
+  const aa = clampByte(a);
+  const rr = clampByte(r);
+  const gg = clampByte(g);
+  const bb = clampByte(b);
+  return (((aa << 24) | (rr << 16) | (gg << 8) | bb) >>> 0);
+}
+
+/** Unpacks an unsigned 32-bit 0xAARRGGBB integer into 8-bit A, R, G, B channels. */
+export function unpackArgb(argb: number): ArgbComponents {
+  const u32 = argb >>> 0;
+  return {
+    a: (u32 >>> 24) & 0xff,
+    r: (u32 >>> 16) & 0xff,
+    g: (u32 >>> 8) & 0xff,
+    b: u32 & 0xff,
+  };
+}
+
+/**
+ * Converts a CSS hex color (`#RGB`, `#RGBA`, `#RRGGBB`, `#RRGGBBAA`) into an
+ * unsigned 32-bit `0xAARRGGBB` integer compatible with Rust `CellInkMap` & `FrameEncoder`.
+ */
+export function hexToArgb(hex: string): number {
+  const trimmed = hex.trim();
+  const raw = trimmed.startsWith('#') ? trimmed.slice(1) : trimmed;
+
+  if (!/^[0-9a-fA-F]+$/.test(raw)) {
+    throw new RangeError(`Invalid hex color: "${hex}"`);
+  }
+
+  let r: number;
+  let g: number;
+  let b: number;
+  let a = 0xff;
+
+  if (raw.length === 3 || raw.length === 4) {
+    r = parseInt(raw[0]! + raw[0]!, 16);
+    g = parseInt(raw[1]! + raw[1]!, 16);
+    b = parseInt(raw[2]! + raw[2]!, 16);
+    if (raw.length === 4) {
+      a = parseInt(raw[3]! + raw[3]!, 16);
+    }
+  } else if (raw.length === 6 || raw.length === 8) {
+    r = parseInt(raw.slice(0, 2), 16);
+    g = parseInt(raw.slice(2, 4), 16);
+    b = parseInt(raw.slice(4, 6), 16);
+    if (raw.length === 8) {
+      a = parseInt(raw.slice(6, 8), 16);
+    }
+  } else {
+    throw new RangeError(`Invalid hex color length (${raw.length}): "${hex}"`);
+  }
+
+  return packArgb(a, r, g, b);
+}
+
+const CSS_RGB_COMMA_RE =
+  /^rgba?\(\s*([+-]?(?:\d+\.?\d*|\.\d+))\s*,\s*([+-]?(?:\d+\.?\d*|\.\d+))\s*,\s*([+-]?(?:\d+\.?\d*|\.\d+))(?:\s*,\s*([+-]?(?:\d+\.?\d*|\.\d+)(%)?))?\s*\)$/i;
+
+const CSS_RGB_SPACE_RE =
+  /^rgba?\(\s*([+-]?(?:\d+\.?\d*|\.\d+))\s+([+-]?(?:\d+\.?\d*|\.\d+))\s+([+-]?(?:\d+\.?\d*|\.\d+))(?:\s*\/\s*([+-]?(?:\d+\.?\d*|\.\d+)(%)?))?\s*\)$/i;
+
+/**
+ * Converts a CSS color (`#RGB`, `#RGBA`, `#RRGGBB`, `#RRGGBBAA`, `'transparent'`,
+ * `rgb(r, g, b)`, `rgba(r, g, b, a)`, or CSS Color 4 `rgb(r g b / a)`) into unsigned
+ * 32-bit `0xAARRGGBB`. Rejects bare hex strings without `#` and out-of-range channels.
+ */
+export function cssColorToArgb(color: string): number {
+  const trimmed = color.trim();
+  if (trimmed.toLowerCase() === 'transparent') {
+    return 0x00000000;
+  }
+  if (trimmed.startsWith('#')) {
+    return hexToArgb(trimmed);
+  }
+  const match = CSS_RGB_COMMA_RE.exec(trimmed) ?? CSS_RGB_SPACE_RE.exec(trimmed);
+  if (!match) {
+    throw new RangeError(`Unsupported CSS color format: "${color}"`);
+  }
+  const r = Number(match[1]);
+  const g = Number(match[2]);
+  const b = Number(match[3]);
+  if (
+    !Number.isFinite(r) ||
+    !Number.isFinite(g) ||
+    !Number.isFinite(b) ||
+    r < 0 ||
+    r > 255 ||
+    g < 0 ||
+    g > 255 ||
+    b < 0 ||
+    b > 255
+  ) {
+    throw new RangeError(`RGB channel out of [0, 255] range in color: "${color}"`);
+  }
+
+  let alphaFloat = 1;
+  if (match[4] !== undefined) {
+    const isPercent = match[5] === '%';
+    const rawAlpha = isPercent ? Number(match[4].slice(0, -1)) : Number(match[4]);
+    const maxAlpha = isPercent ? 100 : 1;
+    if (!Number.isFinite(rawAlpha) || rawAlpha < 0 || rawAlpha > maxAlpha) {
+      throw new RangeError(`Alpha channel out of range in color: "${color}"`);
+    }
+    alphaFloat = isPercent ? rawAlpha / 100 : rawAlpha;
+  }
+
+  const a = Math.round(alphaFloat * 255);
+  return packArgb(a, Math.round(r), Math.round(g), Math.round(b));
+}
+
+/**
+ * Converts an unsigned 32-bit `0xAARRGGBB` integer back to a CSS uppercase hex string.
+ * Emits `#RRGGBB` when opaque (unless `includeAlpha === true`), otherwise `#RRGGBBAA`.
+ */
+export function argbToHex(argb: number, includeAlpha = false): string {
+  const { a, r, g, b } = unpackArgb(argb);
+  const rgb = `#${toHex2(r)}${toHex2(g)}${toHex2(b)}`;
+  if (!includeAlpha && a === 0xff) {
+    return rgb;
+  }
+  return `${rgb}${toHex2(a)}`;
+}
+
+/** Converts an unsigned 32-bit `0xAARRGGBB` integer into a CSS `rgba(r, g, b, a)` string. */
+export function argbToRgba(argb: number): string {
+  const { a, r, g, b } = unpackArgb(argb);
+  const alpha = Number((a / 255).toFixed(4));
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
+/**
+ * Extracts unsigned `0xAARRGGBB` parameters ready to pass directly into
+ * Rust `WorkbookEngine.set_theme_tokens` and `CellInkMap::new`.
+ */
+export function toRustThemeArgs(tokens: CanvasThemeTokens): RustThemeArgs {
+  return {
+    darkMode: tokens.mode === 'dark',
+    cellBack: cssColorToArgb(tokens.cellBg),
+    cellText: cssColorToArgb(tokens.cellText),
+    darkInk: cssColorToArgb(tokens.inkOnLightFill),
+    lightInk: cssColorToArgb(tokens.inkOnDarkFill),
+    gridLine: cssColorToArgb(tokens.gridLine),
+  };
+}
+
+/**
+ * Computes W3C WCAG 2.1 relative luminance in `[0, 1]` for an opaque color.
+ */
+export function relativeLuminance(color: string | number): number {
+  const argb = typeof color === 'number' ? color >>> 0 : cssColorToArgb(color);
+  const { r, g, b } = unpackArgb(argb);
+  return 0.2126 * srgbToLinear(r) + 0.7152 * srgbToLinear(g) + 0.0722 * srgbToLinear(b);
+}
+
+/**
+ * Computes the WCAG 2.1 contrast ratio in `[1, 21]` between `foreground` and `background`.
+ * If `foreground` has alpha < 255, it is alpha-composited over `background` first.
+ */
+export function wcagContrastRatio(
+  foreground: string | number,
+  background: string | number,
+): number {
+  const fgArgb = typeof foreground === 'number' ? foreground >>> 0 : cssColorToArgb(foreground);
+  const bgArgb = typeof background === 'number' ? background >>> 0 : cssColorToArgb(background);
+
+  const fg = unpackArgb(fgArgb);
+  const bg = unpackArgb(bgArgb);
+
+  let effectiveFg = fgArgb;
+  if (fg.a < 0xff) {
+    const alpha = fg.a / 255;
+    const inv = 1 - alpha;
+    effectiveFg = packArgb(
+      0xff,
+      Math.round(fg.r * alpha + bg.r * inv),
+      Math.round(fg.g * alpha + bg.g * inv),
+      Math.round(fg.b * alpha + bg.b * inv),
+    );
+  }
+
+  const l1 = relativeLuminance(effectiveFg);
+  const l2 = relativeLuminance(bgArgb);
+  const lighter = Math.max(l1, l2);
+  const darker = Math.min(l1, l2);
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+/** Checks whether a color pair passes WCAG 2.1 AA (`>= 4.5` normal text, `>= 3.0` large text / UI). */
+export function meetsWcagAA(
+  foreground: string | number,
+  background: string | number,
+  level: WcagLevel = 'normal-text',
+): boolean {
+  const threshold = level === 'normal-text' ? 4.5 : 3.0;
+  return wcagContrastRatio(foreground, background) >= threshold;
+}
+
+function clampByte(n: number): number {
+  if (!Number.isFinite(n)) {
+    return 0;
+  }
+  return Math.min(255, Math.max(0, Math.round(n)));
+}
+
+function toHex2(byte: number): string {
+  return byte.toString(16).toUpperCase().padStart(2, '0');
+}
+
+function srgbToLinear(channel8: number): number {
+  const s = channel8 / 255;
+  return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+}

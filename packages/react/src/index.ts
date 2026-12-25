@@ -1,0 +1,42 @@
+/**
+ * @rspreadsheet/react — Public Entry Point
+ * Licensed under MIT OR Apache-2.0.
+ */
+
+export { RSpreadsheet } from './RSpreadsheet.js';
+
+export {
+  useRSpreadsheet,
+  useSheetCollabStatus,
+  useSheetSelection,
+} from './hooks.js';
+
+export type {
+  CellChangeEvent,
+  CellCoord,
+  CellRange,
+  CellSnapshot,
+  GridDisplayMode,
+  LanCollabOptions,
+  PluginRegistry,
+  RSpreadsheetElement,
+  RSpreadsheetErrorEvent,
+  RSpreadsheetHandle,
+  RSpreadsheetLocale,
+  RSpreadsheetPlugin,
+  RSpreadsheetProps,
+  SelectionChangeEvent,
+  SheetBackend,
+  SheetChangeEvent,
+  SheetCollabStatus,
+  SheetSelectionState,
+  SheetTabInfo,
+  SyncAdapterPlugin,
+  SyncAdapterSession,
+  SyncAuthConfig,
+  SyncConnectionState,
+  SyncPeerPresence,
+  SyncSessionConfig,
+  ThemePreference,
+  UseRSpreadsheetResult,
+} from './types.js';

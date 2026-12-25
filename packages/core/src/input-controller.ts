@@ -1,0 +1,1995 @@
+/**
+ * @rspreadsheet/core — Excel-Grade Input Controller, Vietnamese/CJK IME `<textarea>` Mirror & ARIA Live Region
+ *
+ * Implements:
+ * - Inline `<textarea>` mirror anchored at exact active cell coordinates (NEVER `-9999px`) so
+ *   Windows Unikey/EVKey (Telex/VNI) and macOS/Windows CJK IME candidate windows stay pinned to the cell.
+ * - Complete `compositionstart` / `compositionupdate` / `compositionend` + `beforeinput` + `input`
+ *   state machine guaranteeing 0 dropped Vietnamese diacritics (`ệ`, `ộ`, `ữ`, `ẳ`) and 0 character duplication.
+ * - ReoGrid `ArrowOrigin` (NOTICE.md 2026-10-30): plain Arrow after whole-row or whole-column selection
+ *   steps 1 cell from the focused cell (`activeCell`) instead of jumping to `endCol = 16383` / `endRow = 1048575`,
+ *   while `Shift+Arrow` continues extending from the moving selection end.
+ * - `F4` reference lock cycling (`A1` -> `$A$1` -> `A$1` -> `$A1` -> `A1`) for cells & ranges.
+ * - Multi-range selection (`Ctrl+Click`), `Ctrl+Arrow` data-edge jump, `Tab`/`Enter`/`Esc`, `F2`,
+ *   `Ctrl+Z/Y`, `Ctrl+C/V/X`, `Ctrl+B/I/U`, `Ctrl+F`, `Ctrl+P`, `Delete`/`Backspace`, and ARIA live announcements.
+ * - Remote collab edit protection (GD6): remote deltas never clobber selection or an active IME/text edit.
+ *
+ * Licensed under MIT OR Apache-2.0.
+ */
+
+import type { CellCoord, CellRange } from '@rspreadsheet/plugin-sdk';
+import {
+  EXCEL_MAX_ROWS,
+  formatCellAddress,
+  formatRangeAddress,
+  lettersToColIndex,
+  normalizeRange,
+  parseClipboardData,
+  serializeClipboardData,
+  type ClipboardSerializedPayload,
+  type SupportedLocaleId,
+} from './clipboard.js';
+import type { SheetBackend } from './backend.js';
+import type { CanvasViewportRenderer } from './canvas-renderer.js';
+
+/* ============================================================================
+ * 1. F4 Formula Reference Lock Toggle (`A1` -> `$A$1` -> `A$1` -> `$A1` -> `A1`)
+ * ============================================================================ */
+
+export interface FormulaLockToggleResult {
+  readonly text: string;
+  readonly selectionStart: number;
+  readonly selectionEnd: number;
+  readonly changed: boolean;
+}
+
+const FORMULA_REF_TOKEN_RE =
+  /((?:'(?:[^']|'')+'|[A-Za-z0-9_.\u00C0-\u1EF9]+)!)?(\$?)([A-Za-z]{1,3})(\$?)([1-9]\d{0,6})(?::(\$?)([A-Za-z]{1,3})(\$?)([1-9]\d{0,6}))?/g;
+
+function cycleSingleLockState(
+  absCol: boolean,
+  colLetters: string,
+  absRow: boolean,
+  rowDigits: string,
+): string {
+  // Excel F4 cycle: relative (A1) -> absolute ($A$1) -> abs-row (A$1) -> abs-col ($A1) -> relative (A1)
+  if (!absCol && !absRow) {
+    return `$${colLetters}$${rowDigits}`;
+  }
+  if (absCol && absRow) {
+    return `${colLetters}$${rowDigits}`;
+  }
+  if (!absCol && absRow) {
+    return `$${colLetters}${rowDigits}`;
+  }
+  return `${colLetters}${rowDigits}`;
+}
+
+/**
+ * Toggles `$` absolute locks on the cell or range reference touching `[caretStart, caretEnd]`
+ * inside a formula string (`=SUM(A1:B5)` -> `=SUM($A$1:$B$5)` -> `=SUM(A$1:B$5)` -> `=SUM($A1:$B5)` -> `=SUM(A1:B5)`).
+ */
+export function toggleFormulaReferenceLock(
+  formulaText: string,
+  caretStart: number,
+  caretEnd = caretStart,
+): FormulaLockToggleResult {
+  if (!formulaText.trimStart().startsWith('=')) {
+    return {
+      text: formulaText,
+      selectionStart: caretStart,
+      selectionEnd: caretEnd,
+      changed: false,
+    };
+  }
+
+  const selLo = Math.max(0, Math.min(caretStart, caretEnd));
+  const selHi = Math.min(formulaText.length, Math.max(caretStart, caretEnd));
+
+  // Build mask of double-quoted string literal positions so `"A1"` inside strings is never mutated!
+  const inDoubleQuote = new Uint8Array(formulaText.length);
+  let insideStr = false;
+  for (let i = 0; i < formulaText.length; i++) {
+    if (formulaText[i] === '"') {
+      inDoubleQuote[i] = 1;
+      insideStr = !insideStr;
+    } else if (insideStr) {
+      inDoubleQuote[i] = 1;
+    }
+  }
+
+  FORMULA_REF_TOKEN_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  const edits: { readonly start: number; readonly end: number; readonly replacement: string }[] = [];
+
+  while ((match = FORMULA_REF_TOKEN_RE.exec(formulaText)) !== null) {
+    const tokenStart = match.index;
+    const tokenEnd = tokenStart + match[0].length;
+
+    if (inDoubleQuote[tokenStart] === 1) {
+      continue;
+    }
+    // Reject function names like `LOG10(` or `ATAN2(` and trailing identifier suffixes
+    const nextChar = formulaText[tokenEnd] ?? '';
+    if (nextChar === '(' || /[A-Za-z0-9_.]/.test(nextChar)) {
+      continue;
+    }
+    // Reject tokens glued onto an identifier prefix without a sheet `!`
+    if (!match[1] && tokenStart > 0) {
+      const prevChar = formulaText[tokenStart - 1] ?? '';
+      if (/[A-Za-z0-9_.]/.test(prevChar)) {
+        continue;
+      }
+    }
+
+    // Validate Excel column (A..XFD) and row (1..1048576) bounds
+    const c1Idx = lettersToColIndex(match[3]!);
+    const r1Num = Number(match[5]!);
+    if (c1Idx === null || r1Num < 1 || r1Num > EXCEL_MAX_ROWS) {
+      continue;
+    }
+    if (match[7] !== undefined && match[9] !== undefined) {
+      const c2Idx = lettersToColIndex(match[7]);
+      const r2Num = Number(match[9]);
+      if (c2Idx === null || r2Num < 1 || r2Num > EXCEL_MAX_ROWS) {
+        continue;
+      }
+    }
+
+    const touchesCaret =
+      selLo === selHi
+        ? selLo >= tokenStart && selLo <= tokenEnd
+        : selLo < tokenEnd && selHi > tokenStart;
+
+    if (!touchesCaret) {
+      continue;
+    }
+
+    const sheetPrefix = match[1] ?? '';
+    const c1Abs = match[2] === '$';
+    const c1Col = match[3]!;
+    const r1Abs = match[4] === '$';
+    const r1Row = match[5]!;
+
+    let replacement = `${sheetPrefix}${cycleSingleLockState(c1Abs, c1Col, r1Abs, r1Row)}`;
+    if (match[7] !== undefined && match[9] !== undefined) {
+      const c2Abs = match[6] === '$';
+      const c2Col = match[7];
+      const r2Abs = match[8] === '$';
+      const r2Row = match[9];
+      replacement += `:${cycleSingleLockState(c2Abs, c2Col, r2Abs, r2Row)}`;
+    }
+
+    edits.push({ start: tokenStart, end: tokenEnd, replacement });
+    if (selLo === selHi) {
+      break;
+    }
+  }
+
+  if (edits.length === 0) {
+    return {
+      text: formulaText,
+      selectionStart: caretStart,
+      selectionEnd: caretEnd,
+      changed: false,
+    };
+  }
+
+  if (selLo === selHi) {
+    const only = edits[0]!;
+    const updated =
+      formulaText.slice(0, only.start) + only.replacement + formulaText.slice(only.end);
+    const newEnd = only.start + only.replacement.length;
+    return {
+      text: updated,
+      selectionStart: newEnd,
+      selectionEnd: newEnd,
+      changed: true,
+    };
+  }
+
+  let updated = '';
+  let cursor = 0;
+  let totalDelta = 0;
+  let firstEditStart = edits[0]!.start;
+  let lastEditNewEnd = 0;
+
+  for (const ed of edits) {
+    updated += formulaText.slice(cursor, ed.start) + ed.replacement;
+    totalDelta += ed.replacement.length - (ed.end - ed.start);
+    lastEditNewEnd = updated.length;
+    cursor = ed.end;
+  }
+  updated += formulaText.slice(cursor);
+
+  const nextSelStart = Math.min(selLo, firstEditStart);
+  const nextSelEnd = Math.max(selHi + totalDelta, lastEditNewEnd);
+
+  return {
+    text: updated,
+    selectionStart: nextSelStart,
+    selectionEnd: nextSelEnd,
+    changed: true,
+  };
+}
+
+/* ============================================================================
+ * 2. Structural DOM / Event Contracts (100% Testable in Browser & Headless Node)
+ * ============================================================================ */
+
+export interface TextareaMirrorLike {
+  value: string;
+  selectionStart: number;
+  selectionEnd: number;
+  readOnly?: boolean;
+  style: Record<string, string>;
+  focus(options?: { preventScroll?: boolean }): void;
+  select?(): void;
+  setSelectionRange?(start: number, end: number): void;
+  addEventListener?(type: string, listener: (ev: unknown) => void): void;
+  removeEventListener?(type: string, listener: (ev: unknown) => void): void;
+}
+
+export interface AriaLiveElementLike {
+  textContent: string | null;
+  setAttribute?(name: string, value: string): void;
+}
+
+export interface GridKeyEventLike {
+  readonly key: string;
+  readonly code?: string;
+  readonly keyCode?: number;
+  readonly ctrlKey?: boolean;
+  readonly metaKey?: boolean;
+  readonly shiftKey?: boolean;
+  readonly altKey?: boolean;
+  readonly isComposing?: boolean;
+  preventDefault?(): void;
+  stopPropagation?(): void;
+}
+
+export interface GridCompositionEventLike {
+  readonly data?: string | null;
+}
+
+export interface GridInputEventLike {
+  readonly inputType?: string;
+  readonly data?: string | null;
+  readonly isComposing?: boolean;
+  preventDefault?(): void;
+}
+
+export interface GridPointerEventLike {
+  /** X coordinate relative to canvas top-left in CSS px. */
+  readonly offsetX: number;
+  /** Y coordinate relative to canvas top-left in CSS px. */
+  readonly offsetY: number;
+  readonly button?: number;
+  readonly ctrlKey?: boolean;
+  readonly metaKey?: boolean;
+  readonly shiftKey?: boolean;
+  readonly detail?: number;
+  preventDefault?(): void;
+}
+
+export type SelectionAxisScope = 'cells' | 'whole-rows' | 'whole-cols' | 'all';
+
+export interface InputControllerCallbacks {
+  onSelectionChange?(info: {
+    readonly activeCell: CellCoord | null;
+    readonly primaryRange: CellRange | null;
+    readonly extraRanges: readonly CellRange[];
+    readonly scope: SelectionAxisScope;
+    readonly addressLabel: string;
+  }): void;
+  onEditDraftChange?(draftText: string, isEditing: boolean): void;
+  onCommitCell?(coord: CellCoord, committedText: string): void;
+  onClipboardWrite?(payload: ClipboardSerializedPayload): void;
+  onRequestFind?(replaceMode: boolean): void;
+  onRequestPrint?(): void;
+  onRequestFilterPopup?(col: number, anchorRect: { x: number; y: number; w: number; h: number }): void;
+  onRequestContextMenu?(info: {
+    readonly target: 'cell' | 'row-header' | 'col-header';
+    readonly clientX: number;
+    readonly clientY: number;
+    readonly row: number;
+    readonly col: number;
+  }): void;
+  onSheetSwitched?(sheetIndex: number): void;
+  onDataMutated?(): void;
+}
+
+export interface InputControllerOptions {
+  readonly backend: SheetBackend;
+  readonly renderer?: CanvasViewportRenderer | null;
+  readonly textarea: TextareaMirrorLike;
+  readonly ariaLiveRegion?: AriaLiveElementLike | null;
+  readonly ariaActiveCellNode?: AriaLiveElementLike | null;
+  readonly readOnly?: boolean;
+  readonly callbacks?: InputControllerCallbacks;
+}
+
+/* ============================================================================
+ * 3. SpreadsheetInputController
+ * ============================================================================ */
+
+export class SpreadsheetInputController {
+  private backend: SheetBackend;
+  private renderer: CanvasViewportRenderer | null;
+  readonly textarea: TextareaMirrorLike;
+  private readonly ariaLive: AriaLiveElementLike | null;
+  private readonly ariaCellNode: AriaLiveElementLike | null;
+  private readOnly: boolean;
+  private readonly callbacks: InputControllerCallbacks;
+
+  // Selection state (supports ClearSelection null state, ArrowOrigin, and Ctrl+Click multi-ranges)
+  private activeCell: CellCoord | null = { row: 0, col: 0 };
+  private selectionAnchor: CellCoord | null = { row: 0, col: 0 };
+  private selectionEnd: CellCoord | null = { row: 0, col: 0 };
+  private selectionScope: SelectionAxisScope = 'cells';
+  private extraRanges: CellRange[] = [];
+
+  private copyRange: CellRange | null = null;
+  private isCutMode = false;
+  private internalClipboard: ClipboardSerializedPayload | null = null;
+
+  // Editing & Vietnamese/CJK IME state machine
+  private editing = false;
+  private editCoord: CellCoord | null = null;
+  private editSheetIdx = 0;
+  private editOpeningText = '';
+  private editOpenedByTyping = false;
+  private editDirty = false;
+  private composing = false;
+  private compositionJustEnded = false;
+
+  // Pointer drag tracking
+  private dragMode:
+    | null
+    | { readonly kind: 'cells' }
+    | { readonly kind: 'rows'; readonly anchorRow: number }
+    | { readonly kind: 'cols'; readonly anchorCol: number }
+    | { readonly kind: 'resize-col'; readonly col: number; readonly startX: number; readonly startW: number }
+    | { readonly kind: 'resize-row'; readonly row: number; readonly startY: number; readonly startH: number }
+    | { readonly kind: 'fill-handle'; readonly sourceRange: CellRange } = null;
+
+  private readonly boundHandlers: { readonly type: string; readonly fn: (e: unknown) => void }[] =
+    [];
+  private lastPrimaryDownMs = 0;
+  private lastPrimaryDownX = -1000;
+  private lastPrimaryDownY = -1000;
+
+  constructor(options: InputControllerOptions) {
+    this.backend = options.backend;
+    this.renderer = options.renderer ?? null;
+    this.textarea = options.textarea;
+    this.ariaLive = options.ariaLiveRegion ?? null;
+    this.ariaCellNode = options.ariaActiveCellNode ?? null;
+    this.readOnly = Boolean(options.readOnly);
+    this.callbacks = options.callbacks ?? {};
+
+    this.bindTextareaEvents();
+    this.syncSelectionToBackend();
+    this.repositionTextareaMirror();
+    this.updateAriaAnnouncement();
+  }
+
+  get isEditing(): boolean {
+    return this.editing;
+  }
+
+  get isComposing(): boolean {
+    return this.composing;
+  }
+
+  get currentActiveCell(): CellCoord | null {
+    return this.activeCell ? { ...this.activeCell } : null;
+  }
+
+  get currentPrimaryRange(): CellRange | null {
+    if (!this.selectionAnchor || !this.selectionEnd) return null;
+    return normalizeRange({
+      startRow: this.selectionAnchor.row,
+      startCol: this.selectionAnchor.col,
+      endRow: this.selectionEnd.row,
+      endCol: this.selectionEnd.col,
+    });
+  }
+
+  get currentExtraRanges(): readonly CellRange[] {
+    return this.extraRanges.slice();
+  }
+
+  get allSelectedRanges(): readonly CellRange[] {
+    const primary = this.currentPrimaryRange;
+    return primary ? [...this.extraRanges, primary] : this.extraRanges.slice();
+  }
+
+  get currentScope(): SelectionAxisScope {
+    return this.selectionScope;
+  }
+
+  get draftValue(): string {
+    return this.textarea.value;
+  }
+
+  get lastInternalClipboard(): ClipboardSerializedPayload | null {
+    return this.internalClipboard;
+  }
+
+  setReadOnly(ro: boolean): void {
+    this.readOnly = ro;
+    if (this.textarea.readOnly !== undefined) {
+      this.textarea.readOnly = ro;
+    }
+    if (ro && this.editing) {
+      this.cancelEdit();
+    }
+  }
+
+  setRenderer(renderer: CanvasViewportRenderer | null): void {
+    this.renderer = renderer;
+    this.repositionTextareaMirror();
+  }
+
+  setBackend(backend: SheetBackend): void {
+    this.backend = backend;
+    this.syncSelectionToBackend();
+    this.repositionTextareaMirror();
+  }
+
+  /* --------------------------------------------------------------------------
+   * Selection Management (`ClearSelection`, Whole Row/Col, Multi-Range, NameBox)
+   * -------------------------------------------------------------------------- */
+
+  /** Clears selection completely (ReoGrid `NOTICE.md` 2026-10-20: next arrow selects top-left visible cell). */
+  clearSelection(): void {
+    if (this.editing) {
+      this.cancelEdit();
+    }
+    this.activeCell = null;
+    this.selectionAnchor = null;
+    this.selectionEnd = null;
+    this.selectionScope = 'cells';
+    this.extraRanges = [];
+    this.syncSelectionToBackend();
+    this.repositionTextareaMirror();
+    this.updateAriaAnnouncement();
+  }
+
+  selectCell(row: number, col: number, appendMultiRange = false): void {
+    if (this.editing) {
+      this.commitEdit();
+    }
+    const sheetIdx = this.backend.getActiveSheetIndex();
+    const metrics = this.backend.getSheetMetrics(sheetIdx);
+    const r = clamp(row, 0, metrics.rowCount - 1);
+    const c = clamp(col, 0, metrics.colCount - 1);
+    const merge = this.backend.getMergedRegionAt(sheetIdx, r, c);
+
+    if (appendMultiRange && this.currentPrimaryRange) {
+      this.extraRanges.push(this.currentPrimaryRange);
+    } else if (!appendMultiRange) {
+      this.extraRanges = [];
+    }
+
+    if (merge) {
+      this.activeCell = { row: merge.startRow, col: merge.startCol };
+      this.selectionAnchor = { row: merge.startRow, col: merge.startCol };
+      this.selectionEnd = { row: merge.endRow, col: merge.endCol };
+    } else {
+      this.activeCell = { row: r, col: c };
+      this.selectionAnchor = { row: r, col: c };
+      this.selectionEnd = { row: r, col: c };
+    }
+    this.selectionScope = 'cells';
+    this.ensureCellVisible(r, c);
+    this.syncSelectionToBackend();
+    this.repositionTextareaMirror();
+    this.updateAriaAnnouncement();
+  }
+
+  selectRange(range: CellRange, focusCell?: CellCoord, appendMultiRange = false): void {
+    if (this.editing) {
+      this.commitEdit();
+    }
+    const sheetIdx = this.backend.getActiveSheetIndex();
+    const metrics = this.backend.getSheetMetrics(sheetIdx);
+    const norm = normalizeRange(range);
+    const r1 = clamp(norm.startRow, 0, metrics.rowCount - 1);
+    const c1 = clamp(norm.startCol, 0, metrics.colCount - 1);
+    const r2 = clamp(norm.endRow, 0, metrics.rowCount - 1);
+    const c2 = clamp(norm.endCol, 0, metrics.colCount - 1);
+
+    if (appendMultiRange && this.currentPrimaryRange) {
+      this.extraRanges.push(this.currentPrimaryRange);
+    } else if (!appendMultiRange) {
+      this.extraRanges = [];
+    }
+
+    this.selectionAnchor = { row: r1, col: c1 };
+    this.selectionEnd = { row: r2, col: c2 };
+    this.activeCell = focusCell
+      ? { row: clamp(focusCell.row, r1, r2), col: clamp(focusCell.col, c1, c2) }
+      : { row: r1, col: c1 };
+    this.selectionScope = 'cells';
+    this.syncSelectionToBackend();
+    this.repositionTextareaMirror();
+    this.updateAriaAnnouncement();
+  }
+
+  /**
+   * Selects entire row(s) (`startRow..endRow`, columns `0..colCount-1`), preserving
+   * `activeCell` (`ArrowOrigin`) at `(startRow, focusedCol)` per ReoGrid `NOTICE.md` (2026-10-30).
+   */
+  selectWholeRows(startRow: number, endRow = startRow, appendMultiRange = false): void {
+    if (this.editing) {
+      this.commitEdit();
+    }
+    const sheetIdx = this.backend.getActiveSheetIndex();
+    const metrics = this.backend.getSheetMetrics(sheetIdx);
+    const r1 = clamp(startRow, 0, metrics.rowCount - 1);
+    const r2 = clamp(endRow, 0, metrics.rowCount - 1);
+
+    if (appendMultiRange && this.currentPrimaryRange) {
+      this.extraRanges.push(this.currentPrimaryRange);
+    } else if (!appendMultiRange) {
+      this.extraRanges = [];
+    }
+
+    const originCol = this.activeCell ? this.activeCell.col : this.getTopLeftVisibleCell().col;
+    this.activeCell = { row: r1, col: clamp(originCol, 0, metrics.colCount - 1) };
+    this.selectionAnchor = { row: r1, col: 0 };
+    this.selectionEnd = { row: r2, col: metrics.colCount - 1 };
+    this.selectionScope = 'whole-rows';
+    this.syncSelectionToBackend();
+    this.repositionTextareaMirror();
+    this.updateAriaAnnouncement();
+  }
+
+  /**
+   * Selects entire column(s) (`startCol..endCol`, rows `0..rowCount-1`), preserving
+   * `activeCell` (`ArrowOrigin`) at `(focusedRow, startCol)` per ReoGrid `NOTICE.md` (2026-10-30).
+   */
+  selectWholeCols(startCol: number, endCol = startCol, appendMultiRange = false): void {
+    if (this.editing) {
+      this.commitEdit();
+    }
+    const sheetIdx = this.backend.getActiveSheetIndex();
+    const metrics = this.backend.getSheetMetrics(sheetIdx);
+    const c1 = clamp(startCol, 0, metrics.colCount - 1);
+    const c2 = clamp(endCol, 0, metrics.colCount - 1);
+
+    if (appendMultiRange && this.currentPrimaryRange) {
+      this.extraRanges.push(this.currentPrimaryRange);
+    } else if (!appendMultiRange) {
+      this.extraRanges = [];
+    }
+
+    const originRow = this.activeCell ? this.activeCell.row : this.getTopLeftVisibleCell().row;
+    this.activeCell = { row: clamp(originRow, 0, metrics.rowCount - 1), col: c1 };
+    this.selectionAnchor = { row: 0, col: c1 };
+    this.selectionEnd = { row: metrics.rowCount - 1, col: c2 };
+    this.selectionScope = 'whole-cols';
+    this.syncSelectionToBackend();
+    this.repositionTextareaMirror();
+    this.updateAriaAnnouncement();
+  }
+
+  selectAll(): void {
+    if (this.editing) {
+      this.commitEdit();
+    }
+    const sheetIdx = this.backend.getActiveSheetIndex();
+    const metrics = this.backend.getSheetMetrics(sheetIdx);
+    const origin = this.activeCell ?? this.getTopLeftVisibleCell();
+    this.extraRanges = [];
+    this.activeCell = origin;
+    this.selectionAnchor = { row: 0, col: 0 };
+    this.selectionEnd = { row: metrics.rowCount - 1, col: metrics.colCount - 1 };
+    this.selectionScope = 'all';
+    this.syncSelectionToBackend();
+    this.repositionTextareaMirror();
+    this.updateAriaAnnouncement();
+  }
+
+  /* --------------------------------------------------------------------------
+   * Inline `<textarea>` Mirror & Vietnamese/CJK IME Lifecycle
+   * -------------------------------------------------------------------------- */
+
+  private bindTextareaEvents(): void {
+    if (!this.textarea.addEventListener) return;
+
+    const add = (type: string, fn: (e: unknown) => void): void => {
+      this.textarea.addEventListener!(type, fn);
+      this.boundHandlers.push({ type, fn });
+    };
+
+    add('compositionstart', (ev) => this.handleCompositionStart(ev as GridCompositionEventLike));
+    add('compositionupdate', (ev) => this.handleCompositionUpdate(ev as GridCompositionEventLike));
+    add('compositionend', (ev) => this.handleCompositionEnd(ev as GridCompositionEventLike));
+    add('beforeinput', (ev) => this.handleBeforeInput(ev as GridInputEventLike));
+    add('input', (ev) => this.handleInput(ev as GridInputEventLike));
+    add('keydown', (ev) => this.handleKeyDown(ev as GridKeyEventLike));
+  }
+
+  /** Begins editing the active cell (`F2`, double-click, Formula Bar focus, or first typed/IME keystroke). */
+  startEdit(
+    options: {
+      readonly initialText?: string;
+      readonly byTyping?: boolean;
+      readonly focusMirror?: boolean;
+    } = {},
+  ): boolean {
+    if (this.readOnly) return false;
+    if (!this.activeCell) {
+      this.activeCell = this.getTopLeftVisibleCell();
+      this.selectionAnchor = { ...this.activeCell };
+      this.selectionEnd = { ...this.activeCell };
+    }
+    if (this.editing) return true;
+
+    const sheetIdx = this.backend.getActiveSheetIndex();
+    const coord = { ...this.activeCell };
+    const snap = this.backend.getCellSnapshot(sheetIdx, coord.row, coord.col);
+    const shouldFocusMirror = options.focusMirror !== false;
+
+    this.editing = true;
+    this.editCoord = coord;
+    this.editSheetIdx = sheetIdx;
+    this.editOpenedByTyping = Boolean(options.byTyping);
+    this.editOpeningText = snap.editText;
+    this.editDirty = Boolean(options.byTyping);
+
+    if (options.initialText !== undefined) {
+      this.textarea.value = options.initialText;
+      const end = options.initialText.length;
+      if (shouldFocusMirror) {
+        this.textarea.selectionStart = end;
+        this.textarea.selectionEnd = end;
+        this.textarea.setSelectionRange?.(end, end);
+      }
+    } else if (!options.byTyping) {
+      this.textarea.value = snap.editText;
+      const end = snap.editText.length;
+      if (shouldFocusMirror) {
+        this.textarea.selectionStart = end;
+        this.textarea.selectionEnd = end;
+        this.textarea.setSelectionRange?.(end, end);
+      }
+    }
+
+    this.repositionTextareaMirror();
+    if (shouldFocusMirror) {
+      this.textarea.focus({ preventScroll: true });
+    }
+    this.callbacks.onEditDraftChange?.(this.textarea.value, true);
+    return true;
+  }
+
+  /** Syncs Formula Bar text directly into the active edit buffer. */
+  setDraftFromFormulaBar(nextText: string): void {
+    if (this.readOnly) return;
+    if (!this.editing) {
+      this.startEdit({ initialText: nextText, byTyping: false, focusMirror: false });
+      this.editDirty = true;
+    } else {
+      this.textarea.value = nextText;
+      this.editDirty = true;
+      this.callbacks.onEditDraftChange?.(this.textarea.value, true);
+    }
+  }
+
+  /**
+   * Commits the current `<textarea>` value into the worksheet.
+   * Respects ReoGrid `NOTICE.md` (B64 review 2026-10-18): opening an edit with `F2`/double-click
+   * and committing with the opening text untouched writes nothing!
+   */
+  commitEdit(): boolean {
+    if (!this.editing || !this.editCoord) return false;
+    if (this.composing) {
+      this.composing = false;
+    }
+
+    const finalValue = this.textarea.value;
+    const coord = this.editCoord;
+    const sheetIdx = this.editSheetIdx;
+    const shouldWrite =
+      this.editOpenedByTyping || this.editDirty || finalValue !== this.editOpeningText;
+
+    this.editing = false;
+    this.editCoord = null;
+    this.editDirty = false;
+    this.editOpenedByTyping = false;
+    this.textarea.value = '';
+    this.repositionTextareaMirror();
+
+    if (shouldWrite && !this.readOnly) {
+      this.backend.setCellInput(sheetIdx, coord.row, coord.col, finalValue, Date.now());
+      this.callbacks.onCommitCell?.(coord, finalValue);
+      this.callbacks.onDataMutated?.();
+      this.renderer?.invalidate();
+    }
+    this.callbacks.onEditDraftChange?.('', false);
+    this.updateAriaAnnouncement();
+    return shouldWrite;
+  }
+
+  cancelEdit(): void {
+    if (!this.editing) return;
+    this.editing = false;
+    this.composing = false;
+    this.compositionJustEnded = false;
+    this.editCoord = null;
+    this.editDirty = false;
+    this.editOpenedByTyping = false;
+    this.textarea.value = '';
+    this.repositionTextareaMirror();
+    this.callbacks.onEditDraftChange?.('', false);
+    this.textarea.focus({ preventScroll: true });
+  }
+
+  handleCompositionStart(_ev: GridCompositionEventLike): void {
+    if (this.readOnly) return;
+    this.composing = true;
+    this.compositionJustEnded = false;
+    if (!this.editing) {
+      // Do NOT overwrite textarea.value during compositionstart — IME owns the buffer!
+      this.startEdit({ byTyping: true });
+    }
+    this.editDirty = true;
+  }
+
+  handleCompositionUpdate(_ev: GridCompositionEventLike): void {
+    if (this.readOnly) return;
+    this.composing = true;
+    this.editDirty = true;
+    // Idempotent read directly from textarea.value — never manual string append!
+    this.callbacks.onEditDraftChange?.(this.textarea.value, this.editing);
+  }
+
+  handleCompositionEnd(_ev: GridCompositionEventLike): void {
+    this.composing = false;
+    this.compositionJustEnded = true;
+    this.editDirty = true;
+    // Clear micro-guard on next tick so Enter confirming CJK/IME candidate never closes cell prematurely
+    queueMicrotask(() => {
+      this.compositionJustEnded = false;
+    });
+    this.callbacks.onEditDraftChange?.(this.textarea.value, this.editing);
+  }
+
+  handleBeforeInput(ev: GridInputEventLike): void {
+    if (this.readOnly) {
+      ev.preventDefault?.();
+      return;
+    }
+    if (!this.editing) {
+      const type = ev.inputType ?? '';
+      if (
+        type === 'insertText' ||
+        type === 'insertCompositionText' ||
+        type === 'insertFromComposition'
+      ) {
+        // Keep textarea.value untouched so native browser/Unikey backspace-replace & composition flow cleanly!
+        this.startEdit({ byTyping: true });
+      }
+    }
+  }
+
+  handleInput(_ev: GridInputEventLike): void {
+    if (this.readOnly) return;
+    if (!this.editing && this.textarea.value.length > 0) {
+      // Unikey / direct input arrived while idle: promote cleanly without touching textarea.value!
+      this.startEdit({ byTyping: true });
+    }
+    if (this.editing) {
+      this.editDirty = true;
+      this.callbacks.onEditDraftChange?.(this.textarea.value, true);
+    }
+  }
+
+  /**
+   * Repositions the DOM `<textarea>` mirror directly over the active cell's exact CSS coordinates
+   * (NEVER `-9999px`!), following theme colors live (ReoGrid `NOTICE.md` 2026-10-19 & GD8).
+   */
+  repositionTextareaMirror(): void {
+    const st = this.textarea.style;
+    if (!this.activeCell) {
+      st['left'] = '44px';
+      st['top'] = '28px';
+      st['width'] = '120px';
+      st['height'] = '30px';
+      st['opacity'] = '0';
+      st['pointerEvents'] = 'none';
+      return;
+    }
+
+    const sheetIdx = this.backend.getActiveSheetIndex();
+    const metrics = this.backend.getSheetMetrics(sheetIdx);
+    const vp = this.renderer?.viewport ?? {
+      scrollX: 0,
+      scrollY: 0,
+      viewportWidth: 800,
+      viewportHeight: 500,
+      dpr: 1,
+      zoom: 1,
+    };
+
+    const ac = this.activeCell;
+    const merge = this.backend.getMergedRegionAt(sheetIdx, ac.row, ac.col);
+    const targetRange = merge ?? {
+      startRow: ac.row,
+      startCol: ac.col,
+      endRow: ac.row,
+      endCol: ac.col,
+    };
+
+    const offX = targetRange.startCol < metrics.frozenCols ? 0 : vp.scrollX;
+    const offY = targetRange.startRow < metrics.frozenRows ? 0 : vp.scrollY;
+
+    const rawX =
+      metrics.rowHeaderWidthPx + this.backend.getColOffsetPx(sheetIdx, targetRange.startCol) - offX;
+    const rawY =
+      metrics.colHeaderHeightPx + this.backend.getRowOffsetPx(sheetIdx, targetRange.startRow) - offY;
+
+    let cellW = 0;
+    for (let c = targetRange.startCol; c <= targetRange.endCol; c++) {
+      cellW += this.backend.getColWidthPx(sheetIdx, c);
+    }
+    let cellH = 0;
+    for (let r = targetRange.startRow; r <= targetRange.endRow; r++) {
+      cellH += this.backend.getRowHeightPx(sheetIdx, r);
+    }
+
+    // Clamp mirror inside visible viewport bounds so OS IME candidate popup stays on-screen
+    const clampedX = clamp(rawX, metrics.rowHeaderWidthPx, Math.max(metrics.rowHeaderWidthPx, vp.viewportWidth - 24));
+    const clampedY = clamp(rawY, metrics.colHeaderHeightPx, Math.max(metrics.colHeaderHeightPx, vp.viewportHeight - 20));
+
+    st['position'] = 'absolute';
+    st['left'] = `${Math.round(clampedX)}px`;
+    st['top'] = `${Math.round(clampedY)}px`;
+    st['width'] = `${Math.max(48, Math.round(cellW))}px`;
+    st['height'] = `${Math.max(22, Math.round(cellH))}px`;
+    st['boxSizing'] = 'border-box';
+
+    if (this.editing) {
+      const tokens = this.renderer?.themeTokens;
+      st['opacity'] = '1';
+      st['pointerEvents'] = 'auto';
+      st['zIndex'] = '20';
+      st['background'] = tokens ? tokens.cellBg : 'var(--rs-bg-surface, #FFFFFF)';
+      st['color'] = tokens ? tokens.cellText : 'var(--rs-text-primary, #22252A)';
+      st['border'] = `2px solid ${tokens ? tokens.accent : 'var(--rs-accent, #4295F5)'}`;
+      st['outline'] = 'none';
+      st['padding'] = '3px 6px';
+      st['resize'] = 'none';
+      st['overflow'] = 'hidden';
+    } else {
+      // Idle invisible mirror at exact cell coordinates: ready for instant Vietnamese/CJK IME first keystroke!
+      st['opacity'] = '0';
+      st['pointerEvents'] = 'none';
+      st['zIndex'] = '1';
+    }
+  }
+
+  /* --------------------------------------------------------------------------
+   * Excel Keyboard Navigation & Shortcuts
+   * -------------------------------------------------------------------------- */
+
+  handleKeyDown(ev: GridKeyEventLike): boolean {
+    // 1. Strict IME Guard: NEVER steal keys while Vietnamese/CJK IME composition is active!
+    if (
+      this.composing ||
+      this.compositionJustEnded ||
+      ev.isComposing ||
+      ev.keyCode === 229
+    ) {
+      return false;
+    }
+
+    const ctrl = Boolean(ev.ctrlKey || ev.metaKey);
+    const shift = Boolean(ev.shiftKey);
+    const alt = Boolean(ev.altKey);
+    const key = ev.key;
+
+    // 2. Keys while cell editor is open
+    if (this.editing) {
+      if (key === 'Escape') {
+        ev.preventDefault?.();
+        this.cancelEdit();
+        return true;
+      }
+      if (key === 'F4' && !ctrl && !alt) {
+        ev.preventDefault?.();
+        const toggled = toggleFormulaReferenceLock(
+          this.textarea.value,
+          this.textarea.selectionStart,
+          this.textarea.selectionEnd,
+        );
+        if (toggled.changed) {
+          this.textarea.value = toggled.text;
+          this.textarea.selectionStart = toggled.selectionStart;
+          this.textarea.selectionEnd = toggled.selectionEnd;
+          this.textarea.setSelectionRange?.(toggled.selectionStart, toggled.selectionEnd);
+          this.editDirty = true;
+          this.callbacks.onEditDraftChange?.(toggled.text, true);
+        }
+        return true;
+      }
+      if (key === 'Enter' && alt) {
+        // Alt+Enter inserts line break inside cell and enables wrap
+        ev.preventDefault?.();
+        const pos = this.textarea.selectionStart;
+        const end = this.textarea.selectionEnd;
+        const cur = this.textarea.value;
+        this.textarea.value = `${cur.slice(0, pos)}\n${cur.slice(end)}`;
+        this.textarea.selectionStart = pos + 1;
+        this.textarea.selectionEnd = pos + 1;
+        this.textarea.setSelectionRange?.(pos + 1, pos + 1);
+        this.editDirty = true;
+        if (this.editCoord) {
+          this.backend.setRangeStyle(
+            this.editSheetIdx,
+            {
+              startRow: this.editCoord.row,
+              startCol: this.editCoord.col,
+              endRow: this.editCoord.row,
+              endCol: this.editCoord.col,
+            },
+            { wrap: true },
+          );
+        }
+        this.callbacks.onEditDraftChange?.(this.textarea.value, true);
+        return true;
+      }
+      if (key === 'Enter' && !ctrl && !alt) {
+        ev.preventDefault?.();
+        this.commitEdit();
+        this.moveByTabOrEnter(shift ? -1 : 1, 0);
+        return true;
+      }
+      if (key === 'Tab' && !ctrl && !alt) {
+        ev.preventDefault?.();
+        this.commitEdit();
+        this.moveByTabOrEnter(0, shift ? -1 : 1);
+        return true;
+      }
+      return false;
+    }
+
+    // 3. Recovery from `ClearSelection()` (ReoGrid NOTICE.md 2026-10-20)
+    if (
+      !this.activeCell &&
+      (key.startsWith('Arrow') ||
+        key === 'Home' ||
+        key === 'End' ||
+        key === 'PageUp' ||
+        key === 'PageDown' ||
+        key === 'Tab' ||
+        key === 'Enter')
+    ) {
+      ev.preventDefault?.();
+      const topLeft = this.getTopLeftVisibleCell();
+      this.selectCell(topLeft.row, topLeft.col, false);
+      return true;
+    }
+
+    // 4. Global Grid Shortcuts (Ctrl+Z/Y, Ctrl+C/X/V, Ctrl+B/I/U, Ctrl+F, Ctrl+P, Ctrl+A)
+    if (ctrl && !alt) {
+      const lower = key.toLowerCase();
+      if (lower === 'z' && !shift) {
+        ev.preventDefault?.();
+        if (!this.readOnly && this.backend.undo(Date.now())) {
+          this.callbacks.onDataMutated?.();
+          this.renderer?.invalidate();
+          this.updateAriaAnnouncement();
+        }
+        return true;
+      }
+      if (lower === 'y' || (lower === 'z' && shift)) {
+        ev.preventDefault?.();
+        if (!this.readOnly && this.backend.redo(Date.now())) {
+          this.callbacks.onDataMutated?.();
+          this.renderer?.invalidate();
+          this.updateAriaAnnouncement();
+        }
+        return true;
+      }
+      if (lower === 'c') {
+        ev.preventDefault?.();
+        this.copySelection(false);
+        return true;
+      }
+      if (lower === 'x') {
+        ev.preventDefault?.();
+        if (!this.readOnly) this.copySelection(true);
+        return true;
+      }
+      if (lower === 'v') {
+        ev.preventDefault?.();
+        if (!this.readOnly && this.internalClipboard) {
+          this.pasteClipboardData({
+            html: this.internalClipboard.html,
+            plainText: this.internalClipboard.plainText,
+          });
+        }
+        return true;
+      }
+      if (lower === 'b' && !this.readOnly) {
+        ev.preventDefault?.();
+        this.toggleSelectionStyleFlag('bold');
+        return true;
+      }
+      if (lower === 'i' && !this.readOnly) {
+        ev.preventDefault?.();
+        this.toggleSelectionStyleFlag('italic');
+        return true;
+      }
+      if (lower === 'u' && !this.readOnly) {
+        ev.preventDefault?.();
+        this.toggleSelectionStyleFlag('underline');
+        return true;
+      }
+      if (lower === 'f' || lower === 'h') {
+        ev.preventDefault?.();
+        this.callbacks.onRequestFind?.(lower === 'h');
+        return true;
+      }
+      if (lower === 'p') {
+        ev.preventDefault?.();
+        this.callbacks.onRequestPrint?.();
+        return true;
+      }
+      if (lower === 'a') {
+        ev.preventDefault?.();
+        this.selectAll();
+        return true;
+      }
+    }
+
+    // Ctrl+PageUp/PageDown (Excel/WebView2) & Alt+PageUp/PageDown (browser-safe when Chrome intercepts Ctrl+PageDown)
+    if ((ctrl !== alt) && !shift && (key === 'PageUp' || key === 'PageDown')) {
+      ev.preventDefault?.();
+      ev.stopPropagation?.();
+      const sheets = this.backend.listSheets();
+      if (sheets.length > 1) {
+        const curIdx = this.backend.getActiveSheetIndex();
+        const nextIdx =
+          key === 'PageDown'
+            ? Math.min(sheets.length - 1, curIdx + 1)
+            : Math.max(0, curIdx - 1);
+        if (nextIdx !== curIdx) {
+          this.backend.setActiveSheetIndex(nextIdx);
+          this.syncSelectionToBackend();
+          this.repositionTextareaMirror();
+          this.updateAriaAnnouncement();
+          this.callbacks.onSheetSwitched?.(nextIdx);
+          this.renderer?.renderNow();
+        }
+      }
+      return true;
+    }
+
+    // Alt+ArrowDown opens the column Filter Popup for the active cell's column
+    if (alt && !ctrl && key === 'ArrowDown' && this.activeCell) {
+      const sheetIdx = this.backend.getActiveSheetIndex();
+      const filterRange = this.backend.getAutoFilterRange(sheetIdx);
+      const targetCol = this.activeCell.col;
+      if (
+        filterRange &&
+        targetCol >= filterRange.startCol &&
+        targetCol <= filterRange.endCol
+      ) {
+        ev.preventDefault?.();
+        const metrics = this.backend.getSheetMetrics(sheetIdx);
+        const vp = this.renderer?.viewport ?? {
+          scrollX: 0,
+          scrollY: 0,
+          viewportWidth: 800,
+          viewportHeight: 500,
+          dpr: 1,
+        };
+        const anchorRow = filterRange.startRow;
+        const offX = targetCol < metrics.frozenCols ? 0 : vp.scrollX;
+        const offY = anchorRow < metrics.frozenRows ? 0 : vp.scrollY;
+        const cellX = metrics.rowHeaderWidthPx + this.backend.getColOffsetPx(sheetIdx, targetCol) - offX;
+        const cellY = metrics.colHeaderHeightPx + this.backend.getRowOffsetPx(sheetIdx, anchorRow) - offY;
+        const cellW = this.backend.getColWidthPx(sheetIdx, targetCol);
+        const cellH = this.backend.getRowHeightPx(sheetIdx, anchorRow);
+        this.callbacks.onRequestFilterPopup?.(targetCol, {
+          x: cellX,
+          y: cellY + cellH,
+          w: cellW,
+          h: cellH,
+        });
+        return true;
+      }
+    }
+
+    // 5. Arrow Navigation (including ReoGrid `ArrowOrigin` + `Shift+Arrow` + `Ctrl+Arrow`)
+    if (
+      key === 'ArrowUp' ||
+      key === 'ArrowDown' ||
+      key === 'ArrowLeft' ||
+      key === 'ArrowRight'
+    ) {
+      ev.preventDefault?.();
+      const dr = key === 'ArrowDown' ? 1 : key === 'ArrowUp' ? -1 : 0;
+      const dc = key === 'ArrowRight' ? 1 : key === 'ArrowLeft' ? -1 : 0;
+      this.navigateByArrow(dr, dc, shift, ctrl);
+      return true;
+    }
+
+    if (key === 'Tab' && !ctrl && !alt) {
+      ev.preventDefault?.();
+      this.moveByTabOrEnter(0, shift ? -1 : 1);
+      return true;
+    }
+
+    if (key === 'Enter' && !ctrl && !alt) {
+      ev.preventDefault?.();
+      this.moveByTabOrEnter(shift ? -1 : 1, 0);
+      return true;
+    }
+
+    if (key === 'Escape') {
+      if (this.copyRange) {
+        ev.preventDefault?.();
+        this.copyRange = null;
+        this.isCutMode = false;
+        this.syncSelectionToBackend();
+        return true;
+      }
+      return false;
+    }
+
+    if (key === 'F2' && !ctrl && !alt) {
+      ev.preventDefault?.();
+      this.startEdit({ byTyping: false });
+      return true;
+    }
+
+    if ((key === 'ContextMenu' || (key === 'F10' && shift)) && this.activeCell) {
+      ev.preventDefault?.();
+      const sheetIdx = this.backend.getActiveSheetIndex();
+      const metrics = this.backend.getSheetMetrics(sheetIdx);
+      const vp = this.renderer?.viewport ?? {
+        scrollX: 0,
+        scrollY: 0,
+        viewportWidth: 800,
+        viewportHeight: 500,
+        dpr: 1,
+      };
+      const offX = this.activeCell.col < metrics.frozenCols ? 0 : vp.scrollX;
+      const offY = this.activeCell.row < metrics.frozenRows ? 0 : vp.scrollY;
+      const x =
+        metrics.rowHeaderWidthPx + this.backend.getColOffsetPx(sheetIdx, this.activeCell.col) - offX;
+      const y =
+        metrics.colHeaderHeightPx + this.backend.getRowOffsetPx(sheetIdx, this.activeCell.row) - offY;
+      this.callbacks.onRequestContextMenu?.({
+        target: 'cell',
+        clientX: Math.max(8, x + 20),
+        clientY: Math.max(8, y + 15),
+        row: this.activeCell.row,
+        col: this.activeCell.col,
+      });
+      return true;
+    }
+
+    if (key === ' ' && !ctrl && !alt && !this.readOnly && this.activeCell) {
+      const sheetIdx = this.backend.getActiveSheetIndex();
+      const snap = this.backend.getCellSnapshot(sheetIdx, this.activeCell.row, this.activeCell.col);
+      if (snap.style.checkbox) {
+        ev.preventDefault?.();
+        const nextVal = !(snap.rawValue === true || snap.displayText.toUpperCase() === 'TRUE');
+        this.backend.setCellInput(
+          sheetIdx,
+          this.activeCell.row,
+          this.activeCell.col,
+          nextVal ? 'TRUE' : 'FALSE',
+          Date.now(),
+        );
+        this.callbacks.onDataMutated?.();
+        this.renderer?.invalidate();
+        this.updateAriaAnnouncement();
+        return true;
+      }
+    }
+
+    if ((key === 'Delete' || key === 'Backspace') && !ctrl && !alt && !this.readOnly) {
+      ev.preventDefault?.();
+      const sheetIdx = this.backend.getActiveSheetIndex();
+      for (const range of this.allSelectedRanges) {
+        this.backend.clearRangeContents(sheetIdx, range, Date.now());
+      }
+      this.callbacks.onDataMutated?.();
+      this.renderer?.invalidate();
+      this.updateAriaAnnouncement();
+      return true;
+    }
+
+    if (key === 'Home' && this.activeCell) {
+      ev.preventDefault?.();
+      if (ctrl) {
+        this.selectCell(0, 0, false);
+      } else {
+        this.selectCell(this.activeCell.row, 0, false);
+      }
+      return true;
+    }
+
+    return false;
+  }
+
+  private navigateByArrow(dr: number, dc: number, extendSelection: boolean, jumpEdge: boolean): void {
+    const sheetIdx = this.backend.getActiveSheetIndex();
+    const metrics = this.backend.getSheetMetrics(sheetIdx);
+    const ac = this.activeCell ?? this.getTopLeftVisibleCell();
+
+    if (!extendSelection) {
+      // Plain Arrow key:
+      // Per ReoGrid NOTICE.md (2026-10-30), ALWAYS move from `activeCell` (`ArrowOrigin`),
+      // even after a whole-row (`endCol = maxCols - 1`) or whole-column (`endRow = maxRows - 1`) selection!
+      let baseRow = ac.row;
+      let baseCol = ac.col;
+      const merge = this.backend.getMergedRegionAt(sheetIdx, baseRow, baseCol);
+      if (merge && !jumpEdge) {
+        if (dr > 0) baseRow = merge.endRow;
+        if (dc > 0) baseCol = merge.endCol;
+      }
+
+      const target = jumpEdge
+        ? this.computeCtrlArrowTarget(sheetIdx, ac.row, ac.col, dr, dc, metrics.rowCount, metrics.colCount)
+        : this.stepVisibleAxis(sheetIdx, baseRow, baseCol, dr, dc, metrics.rowCount, metrics.colCount);
+
+      this.selectCell(target.row, target.col, false);
+      return;
+    }
+
+    // Shift+Arrow: extends from the moving end (`selectionEnd`), leaving `selectionAnchor` and `activeCell` intact!
+    const anchor = this.selectionAnchor ?? ac;
+    const moving = this.selectionEnd ?? ac;
+
+    let nextEnd: CellCoord;
+    if (this.selectionScope === 'whole-rows' && dc === 0) {
+      const target = jumpEdge
+        ? this.computeCtrlArrowTarget(sheetIdx, moving.row, ac.col, dr, 0, metrics.rowCount, metrics.colCount)
+        : this.stepVisibleAxis(sheetIdx, moving.row, ac.col, dr, 0, metrics.rowCount, metrics.colCount);
+      nextEnd = { row: target.row, col: metrics.colCount - 1 };
+    } else if (this.selectionScope === 'whole-cols' && dr === 0) {
+      const target = jumpEdge
+        ? this.computeCtrlArrowTarget(sheetIdx, ac.row, moving.col, 0, dc, metrics.rowCount, metrics.colCount)
+        : this.stepVisibleAxis(sheetIdx, ac.row, moving.col, 0, dc, metrics.rowCount, metrics.colCount);
+      nextEnd = { row: metrics.rowCount - 1, col: target.col };
+    } else {
+      this.selectionScope = 'cells';
+      nextEnd = jumpEdge
+        ? this.computeCtrlArrowTarget(sheetIdx, moving.row, moving.col, dr, dc, metrics.rowCount, metrics.colCount)
+        : this.stepVisibleAxis(sheetIdx, moving.row, moving.col, dr, dc, metrics.rowCount, metrics.colCount);
+    }
+
+    this.selectionAnchor = anchor;
+    this.selectionEnd = nextEnd;
+    this.ensureCellVisible(
+      this.selectionScope === 'whole-cols' ? ac.row : nextEnd.row,
+      this.selectionScope === 'whole-rows' ? ac.col : nextEnd.col,
+    );
+    this.syncSelectionToBackend();
+    this.updateAriaAnnouncement();
+  }
+
+  private stepVisibleAxis(
+    sheetIdx: number,
+    row: number,
+    col: number,
+    dr: number,
+    dc: number,
+    rowCount: number,
+    colCount: number,
+  ): CellCoord {
+    let nr = clamp(row + dr, 0, rowCount - 1);
+    let nc = clamp(col + dc, 0, colCount - 1);
+    while (dr !== 0 && nr > 0 && nr < rowCount - 1 && this.backend.isRowHidden(sheetIdx, nr)) {
+      nr += dr;
+    }
+    while (dc !== 0 && nc > 0 && nc < colCount - 1 && this.backend.isColHidden(sheetIdx, nc)) {
+      nc += dc;
+    }
+    return { row: clamp(nr, 0, rowCount - 1), col: clamp(nc, 0, colCount - 1) };
+  }
+
+  private computeCtrlArrowTarget(
+    sheetIdx: number,
+    row: number,
+    col: number,
+    dr: number,
+    dc: number,
+    rowCount: number,
+    colCount: number,
+  ): CellCoord {
+    const isOccupied = (r: number, c: number): boolean =>
+      this.backend.getCellSnapshot(sheetIdx, r, c).valueKind !== 'empty';
+
+    const inBounds = (r: number, c: number): boolean =>
+      r >= 0 && r < rowCount && c >= 0 && c < colCount;
+
+    const nextR = row + dr;
+    const nextC = col + dc;
+    if (!inBounds(nextR, nextC)) {
+      return { row, col };
+    }
+
+    const curHas = isOccupied(row, col);
+    const nextHas = isOccupied(nextR, nextC);
+    // Limit scan window to reasonable jump horizon so 1M empty rows complete in < 0.5ms
+    const maxSteps = 5_000;
+    let r = nextR;
+    let c = nextC;
+    let steps = 0;
+
+    if (curHas && nextHas) {
+      // Walk to the last consecutive non-empty cell
+      while (inBounds(r + dr, c + dc) && isOccupied(r + dr, c + dc) && steps < maxSteps) {
+        r += dr;
+        c += dc;
+        steps++;
+      }
+      return { row: r, col: c };
+    }
+
+    // Walk across empty gap until the first non-empty cell (or sheet boundary)
+    while (inBounds(r, c) && !isOccupied(r, c) && steps < maxSteps) {
+      if (!inBounds(r + dr, c + dc)) {
+        return { row: r, col: c };
+      }
+      r += dr;
+      c += dc;
+      steps++;
+    }
+    if (!isOccupied(r, c)) {
+      return {
+        row: dr > 0 ? rowCount - 1 : dr < 0 ? 0 : row,
+        col: dc > 0 ? colCount - 1 : dc < 0 ? 0 : col,
+      };
+    }
+    return { row: r, col: c };
+  }
+
+  private moveByTabOrEnter(dr: number, dc: number): void {
+    const sheetIdx = this.backend.getActiveSheetIndex();
+    const metrics = this.backend.getSheetMetrics(sheetIdx);
+    const ac = this.activeCell ?? this.getTopLeftVisibleCell();
+    const range = this.currentPrimaryRange;
+
+    const isMultiCell =
+      range !== null &&
+      this.selectionScope === 'cells' &&
+      (range.endRow > range.startRow || range.endCol > range.startCol);
+
+    if (isMultiCell && range) {
+      let nr = ac.row + dr;
+      let nc = ac.col + dc;
+      if (dc !== 0) {
+        if (nc > range.endCol) {
+          nc = range.startCol;
+          nr = nr + 1 > range.endRow ? range.startRow : nr + 1;
+        } else if (nc < range.startCol) {
+          nc = range.endCol;
+          nr = nr - 1 < range.startRow ? range.endRow : nr - 1;
+        }
+      } else if (dr !== 0) {
+        if (nr > range.endRow) {
+          nr = range.startRow;
+          nc = nc + 1 > range.endCol ? range.startCol : nc + 1;
+        } else if (nr < range.startRow) {
+          nr = range.endRow;
+          nc = nc - 1 < range.startCol ? range.endCol : nc - 1;
+        }
+      }
+      this.activeCell = { row: nr, col: nc };
+      this.ensureCellVisible(nr, nc);
+      this.syncSelectionToBackend();
+      this.repositionTextareaMirror();
+      this.updateAriaAnnouncement();
+      return;
+    }
+
+    const next = this.stepVisibleAxis(
+      sheetIdx,
+      ac.row,
+      ac.col,
+      dr,
+      dc,
+      metrics.rowCount,
+      metrics.colCount,
+    );
+    this.selectCell(next.row, next.col, false);
+  }
+
+  /* --------------------------------------------------------------------------
+   * Pointer Hit-Testing (Cells, Headers, Resize Handles, Checkboxes, Filter, Fill Handle)
+   * -------------------------------------------------------------------------- */
+
+  handlePointerDown(ev: GridPointerEventLike): void {
+    const sheetIdx = this.backend.getActiveSheetIndex();
+    const metrics = this.backend.getSheetMetrics(sheetIdx);
+    const vp = this.renderer?.viewport ?? {
+      scrollX: 0,
+      scrollY: 0,
+      viewportWidth: 800,
+      viewportHeight: 500,
+      dpr: 1,
+      zoom: 1,
+    };
+    const x = ev.offsetX / (vp.zoom ?? 1);
+    const y = ev.offsetY / (vp.zoom ?? 1);
+    const headerW = metrics.rowHeaderWidthPx;
+    const headerH = metrics.colHeaderHeightPx;
+    const frozenX = headerW + metrics.frozenWidthPx;
+    const frozenY = headerH + metrics.frozenHeightPx;
+    const ctrl = Boolean(ev.ctrlKey || ev.metaKey);
+
+    // Right-click opens Context Menu while keeping multi-cell selection if clicked inside it
+    if (ev.button === 2) {
+      ev.preventDefault?.();
+      const hit = this.hitTestGridCoord(sheetIdx, metrics, x, y, vp.scrollX, vp.scrollY);
+      if (y < headerH && x >= headerW) {
+        if (!this.currentPrimaryRange || hit.col < this.currentPrimaryRange.startCol || hit.col > this.currentPrimaryRange.endCol) {
+          this.selectWholeCols(hit.col, hit.col, false);
+        }
+        this.callbacks.onRequestContextMenu?.({
+          target: 'col-header',
+          clientX: ev.offsetX,
+          clientY: ev.offsetY,
+          row: 0,
+          col: hit.col,
+        });
+        return;
+      }
+      if (x < headerW && y >= headerH) {
+        if (!this.currentPrimaryRange || hit.row < this.currentPrimaryRange.startRow || hit.row > this.currentPrimaryRange.endRow) {
+          this.selectWholeRows(hit.row, hit.row, false);
+        }
+        this.callbacks.onRequestContextMenu?.({
+          target: 'row-header',
+          clientX: ev.offsetX,
+          clientY: ev.offsetY,
+          row: hit.row,
+          col: 0,
+        });
+        return;
+      }
+      const pr = this.currentPrimaryRange;
+      if (
+        !pr ||
+        hit.row < pr.startRow ||
+        hit.row > pr.endRow ||
+        hit.col < pr.startCol ||
+        hit.col > pr.endCol
+      ) {
+        this.selectCell(hit.row, hit.col, false);
+      }
+      this.callbacks.onRequestContextMenu?.({
+        target: 'cell',
+        clientX: ev.offsetX,
+        clientY: ev.offsetY,
+        row: hit.row,
+        col: hit.col,
+      });
+      return;
+    }
+
+    // Primary button click on Canvas MUST call preventDefault() so the browser's default
+    // mousedown focus-reset does not blur the inline `<textarea>` mirror back to `document.body`!
+    const button = ev.button ?? 0;
+    if (button !== 0) {
+      return;
+    }
+    ev.preventDefault?.();
+
+    const nowMs = Date.now();
+    const isSyntheticDouble =
+      (ev.detail ?? 0) >= 2 ||
+      (nowMs - this.lastPrimaryDownMs <= 340 &&
+        Math.abs(x - this.lastPrimaryDownX) <= 6 &&
+        Math.abs(y - this.lastPrimaryDownY) <= 6);
+    this.lastPrimaryDownMs = isSyntheticDouble ? 0 : nowMs;
+    this.lastPrimaryDownX = x;
+    this.lastPrimaryDownY = y;
+
+    // 1. Lead Corner (Select All)
+    if (x < headerW && y < headerH) {
+      this.selectAll();
+      this.textarea.focus({ preventScroll: true });
+      return;
+    }
+
+    // 2. Column Header (Resize ±4px, Double-Click AutoFit, or Whole-Column Selection)
+    if (y < headerH && x >= headerW) {
+      const scrollOffX = x < frozenX ? 0 : vp.scrollX;
+      const contentX = x - headerW + scrollOffX;
+      const colHit = this.backend.colAtContentX(sheetIdx, contentX);
+      const colW = this.backend.getColWidthPx(sheetIdx, colHit.col);
+      const nearRightEdge = colW - colHit.offsetPx <= 4;
+      const nearLeftEdge = colHit.offsetPx <= 4 && colHit.col > 0;
+
+      if (nearRightEdge || nearLeftEdge) {
+        const resizeCol = nearRightEdge ? colHit.col : colHit.col - 1;
+        if (isSyntheticDouble) {
+          this.backend.autoFitColumn(sheetIdx, resizeCol);
+          this.renderer?.invalidate();
+          this.textarea.focus({ preventScroll: true });
+          return;
+        }
+        this.dragMode = {
+          kind: 'resize-col',
+          col: resizeCol,
+          startX: x,
+          startW: this.backend.getColWidthPx(sheetIdx, resizeCol),
+        };
+        this.textarea.focus({ preventScroll: true });
+        return;
+      }
+
+      if (ev.shiftKey && this.selectionAnchor) {
+        this.selectWholeCols(this.selectionAnchor.col, colHit.col, false);
+      } else {
+        this.selectWholeCols(colHit.col, colHit.col, ctrl);
+      }
+      this.dragMode = { kind: 'cols', anchorCol: colHit.col };
+      this.textarea.focus({ preventScroll: true });
+      return;
+    }
+
+    // 3. Row Header (Resize ±4px or Whole-Row Selection)
+    if (x < headerW && y >= headerH) {
+      const scrollOffY = y < frozenY ? 0 : vp.scrollY;
+      const contentY = y - headerH + scrollOffY;
+      const rowHit = this.backend.rowAtContentY(sheetIdx, contentY);
+      const rowH = this.backend.getRowHeightPx(sheetIdx, rowHit.row);
+      const nearBottomEdge = rowH - rowHit.offsetPx <= 4;
+
+      if (nearBottomEdge) {
+        this.dragMode = {
+          kind: 'resize-row',
+          row: rowHit.row,
+          startY: y,
+          startH: rowH,
+        };
+        this.textarea.focus({ preventScroll: true });
+        return;
+      }
+
+      if (ev.shiftKey && this.selectionAnchor) {
+        this.selectWholeRows(this.selectionAnchor.row, rowHit.row, false);
+      } else {
+        this.selectWholeRows(rowHit.row, rowHit.row, ctrl);
+      }
+      this.dragMode = { kind: 'rows', anchorRow: rowHit.row };
+      this.textarea.focus({ preventScroll: true });
+      return;
+    }
+
+    // 4. Fill Handle check (8x8px corner of primary selection)
+    const pr = this.currentPrimaryRange;
+    if (pr && !this.readOnly) {
+      const offX = pr.endCol < metrics.frozenCols ? 0 : vp.scrollX;
+      const offY = pr.endRow < metrics.frozenRows ? 0 : vp.scrollY;
+      const hx =
+        headerW +
+        this.backend.getColOffsetPx(sheetIdx, pr.endCol) +
+        this.backend.getColWidthPx(sheetIdx, pr.endCol) -
+        offX;
+      const hy =
+        headerH +
+        this.backend.getRowOffsetPx(sheetIdx, pr.endRow) +
+        this.backend.getRowHeightPx(sheetIdx, pr.endRow) -
+        offY;
+      if (Math.abs(x - hx) <= 6 && Math.abs(y - hy) <= 6) {
+        this.dragMode = { kind: 'fill-handle', sourceRange: pr };
+        this.textarea.focus({ preventScroll: true });
+        return;
+      }
+    }
+
+    // 5. Cell Body (Filter Button, Checkbox, Double-Click Edit, or Selection)
+    const hit = this.hitTestGridCoord(sheetIdx, metrics, x, y, vp.scrollX, vp.scrollY);
+    const cellOffX = hit.col < metrics.frozenCols ? 0 : vp.scrollX;
+    const cellOffY = hit.row < metrics.frozenRows ? 0 : vp.scrollY;
+    const cellX = headerW + this.backend.getColOffsetPx(sheetIdx, hit.col) - cellOffX;
+    const cellY = headerH + this.backend.getRowOffsetPx(sheetIdx, hit.row) - cellOffY;
+    const cellW = this.backend.getColWidthPx(sheetIdx, hit.col);
+    const cellH = this.backend.getRowHeightPx(sheetIdx, hit.row);
+
+    // Filter button inside AutoFilter header row
+    const filterRange = this.backend.getAutoFilterRange(sheetIdx);
+    if (
+      filterRange &&
+      hit.row === filterRange.startRow &&
+      hit.col >= filterRange.startCol &&
+      hit.col <= filterRange.endCol &&
+      x >= cellX + cellW - 24
+    ) {
+      this.callbacks.onRequestFilterPopup?.(hit.col, {
+        x: cellX,
+        y: cellY + cellH,
+        w: cellW,
+        h: cellH,
+      });
+      return;
+    }
+
+    // Interactive checkbox toggle inside cell
+    const snap = this.backend.getCellSnapshot(sheetIdx, hit.row, hit.col);
+    if (
+      snap.style.checkbox &&
+      !this.readOnly &&
+      Math.abs(x - (cellX + cellW / 2)) <= 10 &&
+      Math.abs(y - (cellY + cellH / 2)) <= 10
+    ) {
+      this.selectCell(hit.row, hit.col, false);
+      const nextVal = !(snap.rawValue === true || snap.displayText.toUpperCase() === 'TRUE');
+      this.backend.setCellInput(
+        sheetIdx,
+        hit.row,
+        hit.col,
+        nextVal ? 'TRUE' : 'FALSE',
+        Date.now(),
+      );
+      this.callbacks.onDataMutated?.();
+      this.renderer?.invalidate();
+      this.textarea.focus({ preventScroll: true });
+      return;
+    }
+
+    if (isSyntheticDouble && !this.readOnly) {
+      this.selectCell(hit.row, hit.col, false);
+      this.startEdit({ byTyping: false });
+      return;
+    }
+
+    if (ev.shiftKey && this.selectionAnchor) {
+      this.selectionEnd = { row: hit.row, col: hit.col };
+      this.selectionScope = 'cells';
+      this.syncSelectionToBackend();
+      this.updateAriaAnnouncement();
+    } else {
+      this.selectCell(hit.row, hit.col, ctrl);
+    }
+
+    this.dragMode = { kind: 'cells' };
+    this.textarea.focus({ preventScroll: true });
+  }
+
+  handlePointerMove(ev: GridPointerEventLike): void {
+    if (!this.dragMode) return;
+    const sheetIdx = this.backend.getActiveSheetIndex();
+    const metrics = this.backend.getSheetMetrics(sheetIdx);
+    const vp = this.renderer?.viewport ?? {
+      scrollX: 0,
+      scrollY: 0,
+      viewportWidth: 800,
+      viewportHeight: 500,
+      dpr: 1,
+      zoom: 1,
+    };
+    const x = ev.offsetX / (vp.zoom ?? 1);
+    const y = ev.offsetY / (vp.zoom ?? 1);
+
+    if (this.dragMode.kind === 'resize-col') {
+      const nextW = Math.max(36, this.dragMode.startW + (x - this.dragMode.startX));
+      this.backend.setColWidth(sheetIdx, this.dragMode.col, nextW);
+      this.repositionTextareaMirror();
+      this.renderer?.invalidate();
+      return;
+    }
+    if (this.dragMode.kind === 'resize-row') {
+      const nextH = Math.max(20, this.dragMode.startH + (y - this.dragMode.startY));
+      this.backend.setRowHeight(sheetIdx, this.dragMode.row, nextH);
+      this.repositionTextareaMirror();
+      this.renderer?.invalidate();
+      return;
+    }
+
+    const hit = this.hitTestGridCoord(sheetIdx, metrics, x, y, vp.scrollX, vp.scrollY);
+    if (this.dragMode.kind === 'rows') {
+      this.selectionEnd = { row: hit.row, col: metrics.colCount - 1 };
+      this.syncSelectionToBackend();
+    } else if (this.dragMode.kind === 'cols') {
+      this.selectionEnd = { row: metrics.rowCount - 1, col: hit.col };
+      this.syncSelectionToBackend();
+    } else if (this.dragMode.kind === 'cells') {
+      this.selectionEnd = { row: hit.row, col: hit.col };
+      this.syncSelectionToBackend();
+    } else if (this.dragMode.kind === 'fill-handle') {
+      const src = this.dragMode.sourceRange;
+      this.selectionAnchor = { row: src.startRow, col: src.startCol };
+      this.selectionEnd = {
+        row: Math.max(src.endRow, hit.row),
+        col: Math.max(src.endCol, hit.col),
+      };
+      this.syncSelectionToBackend();
+    }
+  }
+
+  handlePointerUp(): void {
+    if (!this.dragMode) return;
+    if (this.dragMode.kind === 'fill-handle' && !this.readOnly) {
+      const src = this.dragMode.sourceRange;
+      const dest = this.currentPrimaryRange;
+      if (dest && (dest.endRow > src.endRow || dest.endCol > src.endCol)) {
+        this.executeAutoFill(src, dest);
+      }
+    }
+    this.dragMode = null;
+  }
+
+  private executeAutoFill(src: CellRange, dest: CellRange): void {
+    const sheetIdx = this.backend.getActiveSheetIndex();
+    const srcRows = src.endRow - src.startRow + 1;
+    const srcCols = src.endCol - src.startCol + 1;
+
+    for (let r = dest.startRow; r <= dest.endRow; r++) {
+      for (let c = dest.startCol; c <= dest.endCol; c++) {
+        if (r >= src.startRow && r <= src.endRow && c >= src.startCol && c <= src.endCol) {
+          continue;
+        }
+        const sr = src.startRow + ((r - src.startRow) % srcRows);
+        const sc = src.startCol + ((c - src.startCol) % srcCols);
+        const snap = this.backend.getCellSnapshot(sheetIdx, sr, sc);
+        this.backend.setCellInput(sheetIdx, r, c, snap.rawInput, Date.now());
+      }
+    }
+    this.callbacks.onDataMutated?.();
+    this.renderer?.invalidate();
+  }
+
+  /* --------------------------------------------------------------------------
+   * Clipboard Integration (`Ctrl+C`, `Ctrl+X`, `Ctrl+V`) & Remote Collab Safety (GD6)
+   * -------------------------------------------------------------------------- */
+
+  copySelection(isCut = false, machineLocale?: SupportedLocaleId): ClipboardSerializedPayload | null {
+    const range = this.currentPrimaryRange;
+    if (!range) return null;
+    const sheetIdx = this.backend.getActiveSheetIndex();
+    const block = this.backend.getClipboardBlock(sheetIdx, range);
+    const sheetLocale = this.backend.getLocale();
+    const payload = serializeClipboardData(block, {
+      sheetLocale,
+      machineLocale: machineLocale ?? sheetLocale,
+    });
+
+    this.copyRange = range;
+    this.isCutMode = isCut;
+    this.internalClipboard = payload;
+    this.syncSelectionToBackend();
+    this.callbacks.onClipboardWrite?.(payload);
+    return payload;
+  }
+
+  pasteClipboardData(
+    input: { readonly html?: string; readonly plainText?: string },
+    sourceLocale?: SupportedLocaleId,
+  ): CellRange | null {
+    if (this.readOnly) return null;
+    const ac = this.activeCell ?? this.getTopLeftVisibleCell();
+    const sheetIdx = this.backend.getActiveSheetIndex();
+    const targetLocale = this.backend.getLocale();
+    const parsed = parseClipboardData(input, {
+      sourceLocale: sourceLocale ?? targetLocale,
+      targetLocale,
+    });
+    if (parsed.rowCount === 0 || parsed.colCount === 0) return null;
+
+    if (this.isCutMode && this.copyRange) {
+      this.backend.clearRangeContents(sheetIdx, this.copyRange, Date.now());
+      this.copyRange = null;
+      this.isCutMode = false;
+    }
+
+    const pastedRange = this.backend.applyParsedClipboard(
+      sheetIdx,
+      ac.row,
+      ac.col,
+      parsed,
+      Date.now(),
+    );
+    this.selectRange(pastedRange, ac, false);
+    this.callbacks.onDataMutated?.();
+    this.renderer?.invalidate();
+    return pastedRange;
+  }
+
+  /**
+   * Invoked when a remote collaboration delta arrives (GD6):
+   * - Preserves the user's current selection and scroll offset.
+   * - NEVER overwrites or cancels an in-progress `<textarea>` edit or IME composition!
+   */
+  notifyRemoteDeltaApplied(): void {
+    this.syncSelectionToBackend();
+    if (!this.editing) {
+      this.updateAriaAnnouncement();
+    }
+    this.renderer?.invalidate();
+  }
+
+  /* --------------------------------------------------------------------------
+   * Internal Helpers (Scrolling, ARIA Live Region, Formatting Toggles)
+   * -------------------------------------------------------------------------- */
+
+  private toggleSelectionStyleFlag(flag: 'bold' | 'italic' | 'underline'): void {
+    const ac = this.activeCell;
+    if (!ac) return;
+    const sheetIdx = this.backend.getActiveSheetIndex();
+    const snap = this.backend.getCellSnapshot(sheetIdx, ac.row, ac.col);
+    const nextVal = !Boolean(snap.style[flag]);
+    for (const range of this.allSelectedRanges) {
+      this.backend.setRangeStyle(sheetIdx, range, { [flag]: nextVal }, Date.now());
+    }
+    this.callbacks.onDataMutated?.();
+    this.renderer?.invalidate();
+  }
+
+  private getTopLeftVisibleCell(): CellCoord {
+    const sheetIdx = this.backend.getActiveSheetIndex();
+    const metrics = this.backend.getSheetMetrics(sheetIdx);
+    const vp = this.renderer?.viewport ?? {
+      scrollX: 0,
+      scrollY: 0,
+      viewportWidth: 800,
+      viewportHeight: 500,
+      dpr: 1,
+    };
+    const row =
+      metrics.frozenRows > 0
+        ? 0
+        : this.backend.rowAtContentY(sheetIdx, vp.scrollY).row;
+    const col =
+      metrics.frozenCols > 0
+        ? 0
+        : this.backend.colAtContentX(sheetIdx, vp.scrollX).col;
+    return { row, col };
+  }
+
+  private hitTestGridCoord(
+    sheetIdx: number,
+    metrics: ReturnType<SheetBackend['getSheetMetrics']>,
+    x: number,
+    y: number,
+    scrollX: number,
+    scrollY: number,
+  ): CellCoord {
+    const headerW = metrics.rowHeaderWidthPx;
+    const headerH = metrics.colHeaderHeightPx;
+    const frozenX = headerW + metrics.frozenWidthPx;
+    const frozenY = headerH + metrics.frozenHeightPx;
+
+    const offX = x < frozenX ? 0 : scrollX;
+    const offY = y < frozenY ? 0 : scrollY;
+    const contentX = Math.max(0, x - headerW + offX);
+    const contentY = Math.max(0, y - headerH + offY);
+
+    return {
+      row: this.backend.rowAtContentY(sheetIdx, contentY).row,
+      col: this.backend.colAtContentX(sheetIdx, contentX).col,
+    };
+  }
+
+  private ensureCellVisible(row: number, col: number): void {
+    if (!this.renderer) return;
+    const sheetIdx = this.backend.getActiveSheetIndex();
+    const metrics = this.backend.getSheetMetrics(sheetIdx);
+    const vp = this.renderer.viewport;
+    const zoom = vp.zoom ?? 1;
+    const vw = vp.viewportWidth / zoom;
+    const vh = vp.viewportHeight / zoom;
+
+    let nextScrollX = vp.scrollX;
+    let nextScrollY = vp.scrollY;
+
+    if (col >= metrics.frozenCols) {
+      const colLeft = this.backend.getColOffsetPx(sheetIdx, col) - metrics.frozenWidthPx;
+      const colRight = colLeft + this.backend.getColWidthPx(sheetIdx, col);
+      const visibleW = Math.max(40, vw - metrics.rowHeaderWidthPx - metrics.frozenWidthPx);
+      if (colLeft < nextScrollX) {
+        nextScrollX = colLeft;
+      } else if (colRight > nextScrollX + visibleW) {
+        nextScrollX = colRight - visibleW;
+      }
+    }
+
+    if (row >= metrics.frozenRows) {
+      const rowTop = this.backend.getRowOffsetPx(sheetIdx, row) - metrics.frozenHeightPx;
+      const rowBottom = rowTop + this.backend.getRowHeightPx(sheetIdx, row);
+      const visibleH = Math.max(30, vh - metrics.colHeaderHeightPx - metrics.frozenHeightPx);
+      if (rowTop < nextScrollY) {
+        nextScrollY = rowTop;
+      } else if (rowBottom > nextScrollY + visibleH) {
+        nextScrollY = rowBottom - visibleH;
+      }
+    }
+
+    if (nextScrollX !== vp.scrollX || nextScrollY !== vp.scrollY) {
+      this.renderer.setViewport({ scrollX: nextScrollX, scrollY: nextScrollY });
+    }
+  }
+
+  private syncSelectionToBackend(): void {
+    const primary = this.currentPrimaryRange;
+    this.backend.setSelectionState({
+      activeCell: this.activeCell,
+      primaryRange: primary,
+      extraRanges: this.extraRanges,
+      copyRange: this.copyRange,
+      isCut: this.isCutMode,
+    });
+    this.renderer?.invalidate();
+
+    let addressLabel = 'Empty';
+    if (primary) {
+      addressLabel =
+        this.activeCell &&
+        primary.startRow === primary.endRow &&
+        primary.startCol === primary.endCol
+          ? formatCellAddress(this.activeCell.row, this.activeCell.col)
+          : formatRangeAddress(primary);
+    }
+
+    this.callbacks.onSelectionChange?.({
+      activeCell: this.activeCell,
+      primaryRange: primary,
+      extraRanges: this.extraRanges,
+      scope: this.selectionScope,
+      addressLabel,
+    });
+  }
+
+  private updateAriaAnnouncement(): void {
+    const isVi = this.backend.getLocale().toLowerCase().startsWith('vi');
+    if (!this.activeCell) {
+      if (this.ariaLive) {
+        this.ariaLive.textContent = isVi ? 'Chưa chọn ô' : 'No cell selected';
+      }
+      return;
+    }
+
+    const sheetIdx = this.backend.getActiveSheetIndex();
+    const { row, col } = this.activeCell;
+    const snap = this.backend.getCellSnapshot(sheetIdx, row, col);
+    const addr = formatCellAddress(row, col);
+
+    this.ariaCellNode?.setAttribute?.('aria-rowindex', String(row + 1));
+    this.ariaCellNode?.setAttribute?.('aria-colindex', String(col + 1));
+
+    if (!this.ariaLive) return;
+
+    const valPart =
+      snap.displayText.length > 0
+        ? snap.displayText
+        : isVi
+          ? 'trống'
+          : 'blank';
+    const formulaSuffix = snap.formula
+      ? isVi
+        ? ', chứa công thức'
+        : ', has formula'
+      : '';
+    this.ariaLive.textContent = isVi
+      ? `Ô ${addr}, ${valPart}${formulaSuffix}`
+      : `Cell ${addr}, ${valPart}${formulaSuffix}`;
+  }
+
+  dispose(): void {
+    if (this.textarea.removeEventListener) {
+      for (const h of this.boundHandlers) {
+        this.textarea.removeEventListener(h.type, h.fn);
+      }
+    }
+    this.boundHandlers.length = 0;
+  }
+}
+
+function clamp(v: number, lo: number, hi: number): number {
+  return Math.min(hi, Math.max(lo, v));
+}

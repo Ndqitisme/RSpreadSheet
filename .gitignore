@@ -1,0 +1,66 @@
+# Rust / Cargo / WASM
+/target/
+**/target/
+**/pkg/
+**/*.rs.bk
+*.pdb
+*.wasm.map
+
+# Node / pnpm / Web
+node_modules/
+**/node_modules/
+dist/
+**/dist/
+build/
+**/build/
+.turbo/
+.vite/
+.cache/
+.parcel-cache/
+.next/
+coverage/
+playwright-report/
+test-results/
+*.tsbuildinfo
+*.tgz
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# .NET / C# / WebView2
+bin/
+obj/
+**/bin/
+**/obj/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+.vs/
+TestResults/
+*.nupkg
+*.snupkg
+*.zip
+*.WebView2/
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+
+# Logs & Temp
+*.log
+*.tmp
+*.bak
+*.swp
+*~
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json

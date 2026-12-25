@@ -1,0 +1,3065 @@
+//! Streaming OpenXML `.xlsx` / `.xlsm` reader (`read_xlsx_bytes`) preserving 100% of Unknown Parts,
+//! `<extLst>`, `xl/metadata.xml` (`XLDAPR`), cached `<v>` values, leading-zero `t="str"` / `inlineStr`
+//! strings, Rich Text runs (without trailing newlines or missing-font-size panics), out-of-order
+//! shared formulas (slave before master), and fast-path `DenseNumericRow` blocks.
+
+use std::collections::{HashMap, HashSet};
+
+use quick_xml::Reader;
+use quick_xml::events::{BytesStart, Event};
+use rspreadsheet_locale::parse_date_input;
+use rspreadsheet_model::{
+    AutoFilterState, AxisMetric, CellCoord, CellError, CellValue, CfValueObject, ColId,
+    ColumnFilter, ColumnFilterKind, ComparisonOperator, ConditionalFormatKind,
+    ConditionalFormatRule, DEFAULT_COL_WIDTH_PX, DEFAULT_ROW_HEIGHT_PX, DataValidationKind,
+    DataValidationRule, DefinedName, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, FormulaId,
+    Hyperlink, IconSetKind, MergedRegion, PageOrder, PageOrientation, PaperSize, RichTextRun,
+    RowId, SheetId, SheetStore, SheetVisibility, SortOrder, SortSpec, StableRange, StyleId,
+    ValidationErrorStyle, VisualRect, Workbook, col_letters_to_index, parse_a1_cell,
+    unquote_sheet_name, validate_sheet_name,
+};
+
+use crate::opc::{OpcArchive, OpcError};
+use crate::xlsx::metadata::{
+    INTERNAL_ROUNDTRIP_SIDECAR_PATH, OpcRelationship, ParsedMetadataInfo, PreservedCellMeta,
+    PreservedWorkbookTab, RoundtripSidecar, encode_roundtrip_sidecar, parse_metadata_xml,
+    parse_rels_xml, resolve_opc_target,
+};
+use crate::xlsx::prefix::{split_top_level_args, strip_openxml_formula_prefixes};
+use crate::xlsx::shared_formula::translate_shared_formula;
+use crate::xlsx::styles::{
+    ColorPalette, ParsedStylesheet, parse_hex_argb, parse_rich_run_props, parse_styles_xml,
+};
+use crate::xlsx::xml_util::{
+    attr_exact, attr_local, capture_raw_element_with_ns, extract_xmlns_bindings, parse_xml_bool,
+    read_element_text, skip_element, unescape_openxml_xstring,
+};
+use crate::{
+    DeferredFormula, IoError, LoadOptions, SpreadsheetFileFormat, detect_format_magic,
+};
+
+const REL_TYPE_OFFICE_DOCUMENT: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument";
+const REL_TYPE_OFFICE_DOCUMENT_STRICT: &str =
+    "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument";
+
+const REL_TYPE_WORKSHEET: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet";
+const REL_TYPE_WORKSHEET_STRICT: &str =
+    "http://purl.oclc.org/ooxml/officeDocument/relationships/worksheet";
+
+const REL_TYPE_STYLES: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles";
+const REL_TYPE_STYLES_STRICT: &str =
+    "http://purl.oclc.org/ooxml/officeDocument/relationships/styles";
+
+const REL_TYPE_SHARED_STRINGS: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings";
+const REL_TYPE_SHARED_STRINGS_STRICT: &str =
+    "http://purl.oclc.org/ooxml/officeDocument/relationships/sharedStrings";
+
+const REL_TYPE_THEME: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme";
+const REL_TYPE_THEME_STRICT: &str =
+    "http://purl.oclc.org/ooxml/officeDocument/relationships/theme";
+
+const REL_TYPE_SHEET_METADATA: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/sheetMetadata";
+
+const REL_TYPE_HYPERLINK: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink";
+
+#[derive(Clone, Debug)]
+struct SharedStringEntry {
+    plain: String,
+    runs: Option<Vec<RichTextRun>>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct WorkbookSheetDecl {
+    pub(crate) name: String,
+    pub(crate) xml_sheet_id: Option<u32>,
+    pub(crate) rel_id: String,
+    pub(crate) raw_state: Option<String>,
+    pub(crate) visibility: SheetVisibility,
+}
+
+#[derive(Clone, Debug)]
+struct RawDefinedName {
+    name: String,
+    local_sheet_idx: Option<usize>,
+    formula: String,
+    comment: Option<String>,
+    hidden: bool,
+}
+
+/// Checks whether an OLE2 container is actually an encrypted OpenXML workbook (`EncryptedPackage`).
+pub(crate) fn contains_ole2_encrypted_package(bytes: &[u8]) -> bool {
+    // UTF-16LE `"EncryptedPackage"` inside OLE2 directory sectors.
+    const NEEDLE_UTF16LE: &[u8] = b"E\0n\0c\0r\0y\0p\0t\0e\0d\0P\0a\0c\0k\0a\0g\0e\0";
+    bytes
+        .windows(NEEDLE_UTF16LE.len())
+        .any(|w| w == NEEDLE_UTF16LE)
+}
+
+/// Reads an OpenXML `.xlsx` / `.xlsm` byte buffer into a [`Workbook`] and a list of
+/// [`DeferredFormula`]s ready for optional AST binding in `rspreadsheet-calc`.
+pub fn read_xlsx_bytes(
+    bytes: &[u8],
+    opts: &LoadOptions,
+) -> Result<(Workbook, Vec<DeferredFormula>), IoError> {
+    if bytes.is_empty() {
+        return Err(IoError::EmptyInput);
+    }
+
+    match detect_format_magic(bytes) {
+        SpreadsheetFileFormat::Xlsx => {}
+        SpreadsheetFileFormat::Xls => {
+            if contains_ole2_encrypted_package(bytes) {
+                return Err(IoError::Encrypted);
+            }
+            return Err(IoError::FormatMismatch {
+                expected: "XLSX (OPC ZIP)",
+                detected: SpreadsheetFileFormat::Xls,
+            });
+        }
+        SpreadsheetFileFormat::Csv => {
+            return Err(IoError::FormatMismatch {
+                expected: "XLSX (OPC ZIP)",
+                detected: SpreadsheetFileFormat::Csv,
+            });
+        }
+    }
+
+    let archive = match OpcArchive::read_with_limit(bytes, opts.max_uncompressed_bytes) {
+        Ok(a) => a,
+        Err(OpcError::EncryptedEntry(_)) => return Err(IoError::Encrypted),
+        Err(other) => return Err(IoError::Zip(other)),
+    };
+
+    // 1. Locate main workbook part via `_rels/.rels` (defaulting to `xl/workbook.xml`).
+    let workbook_path = find_workbook_part_path(&archive)?;
+    let wb_dir = parent_dir(&workbook_path);
+    let wb_rels_path = rels_path_for(&workbook_path);
+
+    let workbook_xml = archive
+        .get(&workbook_path)
+        .ok_or_else(|| IoError::MissingRequiredPart(workbook_path.clone()))?;
+
+    let wb_rels: Vec<OpcRelationship> = match archive.get(&wb_rels_path) {
+        Some(raw) => parse_rels_xml(raw)?,
+        None => Vec::new(),
+    };
+    let rel_by_id: HashMap<&str, &OpcRelationship> =
+        wb_rels.iter().map(|r| (r.id.as_str(), r)).collect();
+
+    // 2. Locate optional `theme1.xml`, `styles.xml`, `sharedStrings.xml`, and `metadata.xml`.
+    let theme_path = find_rel_target(&wb_rels, &wb_dir, &[REL_TYPE_THEME, REL_TYPE_THEME_STRICT])
+        .unwrap_or_else(|| join_dir(&wb_dir, "theme/theme1.xml"));
+    let styles_path =
+        find_rel_target(&wb_rels, &wb_dir, &[REL_TYPE_STYLES, REL_TYPE_STYLES_STRICT])
+            .unwrap_or_else(|| join_dir(&wb_dir, "styles.xml"));
+    let sst_path = find_rel_target(
+        &wb_rels,
+        &wb_dir,
+        &[REL_TYPE_SHARED_STRINGS, REL_TYPE_SHARED_STRINGS_STRICT],
+    )
+    .unwrap_or_else(|| join_dir(&wb_dir, "sharedStrings.xml"));
+    let metadata_path = find_rel_target(&wb_rels, &wb_dir, &[REL_TYPE_SHEET_METADATA])
+        .unwrap_or_else(|| join_dir(&wb_dir, "metadata.xml"));
+
+    let mut wb = Workbook::empty();
+
+    // 3. Parse theme + styles.
+    let palette = match archive.get(&theme_path) {
+        Some(raw) => ColorPalette::from_theme_xml(raw),
+        None => ColorPalette::default(),
+    };
+    let stylesheet = match archive.get(&styles_path) {
+        Some(raw) => parse_styles_xml(raw, palette, &mut wb.styles)?,
+        None => ParsedStylesheet {
+            palette,
+            ..ParsedStylesheet::default()
+        },
+    };
+
+    // 4. Parse `sharedStrings.xml` (respecting ReoGrid `NOTICE.md` 2026-12-22 rules).
+    let sst: Vec<SharedStringEntry> = match archive.get(&sst_path) {
+        Some(raw) => parse_shared_strings_xml(raw, &stylesheet.palette)?,
+        None => Vec::new(),
+    };
+
+    // 5. Parse `xl/metadata.xml` (`XLDAPR` dynamic array indices).
+    let meta_info: ParsedMetadataInfo = match archive.get(&metadata_path) {
+        Some(raw) => parse_metadata_xml(raw)?,
+        None => ParsedMetadataInfo::default(),
+    };
+
+    // 6. Parse `workbook.xml` (`date1904`, `activeTab`, `<sheets>`, `<definedNames>`, `<extLst>`).
+    let parsed_wb = parse_workbook_xml(workbook_xml)?;
+    wb.date_system_1904 = parsed_wb.date1904;
+    wb.unknown_parts.workbook_ext_lst = parsed_wb.ext_lst;
+
+    if let Some(ct) = archive.get("[Content_Types].xml") {
+        wb.unknown_parts.preserved_content_types = ct.to_vec();
+    }
+    if let Some(wrels) = archive.get(&wb_rels_path) {
+        wb.unknown_parts.preserved_workbook_rels = wrels.to_vec();
+    }
+
+    // Track which ZIP parts we actively parse & regenerate so every other part in the ZIP
+    // (`xl/charts/*`, `xl/pivotTables/*`, `xl/vbaProject.bin`, `xl/drawings/*`, `xl/metadata.xml`,
+    // `xl/worksheets/_rels/*`, `docProps/*`, `customXml/*`, `.rels`, `[Content_Types].xml`, AND
+    // original `xl/workbook.xml` which is guarded by `written_paths_lower` on export) is preserved
+    // 100% byte-for-byte in `wb.unknown_parts.raw_zip_entries` without duplicating multi-megabyte
+    // worksheet XML in RAM!
+    let mut regenerated_keys_lower: HashSet<String> = HashSet::new();
+    if let Some(k) = archive.resolve_key(&styles_path) {
+        regenerated_keys_lower.insert(k.to_ascii_lowercase());
+    }
+    if let Some(k) = archive.resolve_key(&sst_path) {
+        regenerated_keys_lower.insert(k.to_ascii_lowercase());
+    }
+
+    let mut sidecar = RoundtripSidecar {
+        orig_wb_path: Some(workbook_path.clone()),
+        xf0_style_id: stylesheet
+            .xf_to_style_id
+            .first()
+            .copied()
+            .filter(|&sid| sid != StyleId::DEFAULT),
+        tabs: Vec::with_capacity(parsed_wb.sheets.len()),
+        cell_meta: Vec::new(),
+    };
+
+    let mut used_xml_sheet_ids: HashSet<u32> = parsed_wb
+        .sheets
+        .iter()
+        .filter_map(|d| d.xml_sheet_id.filter(|&id| id > 0))
+        .collect();
+    let mut next_fallback_xml_sheet_id = 1u32;
+
+    let mut all_formulas: Vec<DeferredFormula> = Vec::new();
+    let mut next_formula_id: u32 = 0;
+    let mut wb_decl_idx_to_sheet_id: Vec<Option<SheetId>> =
+        Vec::with_capacity(parsed_wb.sheets.len());
+
+    for decl in &parsed_wb.sheets {
+        let xml_sheet_id = match decl.xml_sheet_id.filter(|&id| id > 0) {
+            Some(id) => id,
+            None => {
+                while used_xml_sheet_ids.contains(&next_fallback_xml_sheet_id) {
+                    next_fallback_xml_sheet_id = next_fallback_xml_sheet_id.saturating_add(1);
+                }
+                let id = next_fallback_xml_sheet_id;
+                used_xml_sheet_ids.insert(id);
+                id
+            }
+        };
+
+        let Some(rel) = rel_by_id.get(decl.rel_id.as_str()).copied() else {
+            wb_decl_idx_to_sheet_id.push(None);
+            continue;
+        };
+        if rel.rel_type != REL_TYPE_WORKSHEET && rel.rel_type != REL_TYPE_WORKSHEET_STRICT {
+            // Chartsheet / Dialogsheet / Macrosheet: preserve tab entry & keep part untouched in `unknown_parts`!
+            sidecar.tabs.push(PreservedWorkbookTab::NonWorksheet {
+                name: decl.name.clone(),
+                xml_sheet_id,
+                state: decl.raw_state.clone(),
+                rel_id: decl.rel_id.clone(),
+            });
+            wb_decl_idx_to_sheet_id.push(None);
+            continue;
+        }
+
+        let target_path = resolve_opc_target(&wb_dir, &rel.target);
+        let Some(sheet_xml) = archive.get(&target_path) else {
+            return Err(IoError::MissingRequiredPart(target_path));
+        };
+        if let Some(actual_key) = archive.resolve_key(&target_path) {
+            regenerated_keys_lower.insert(actual_key.to_ascii_lowercase());
+        }
+
+        let rel_target_from_xl = if wb_dir.eq_ignore_ascii_case("xl") {
+            rel.target.clone()
+        } else if let Some(sub) = target_path.strip_prefix("xl/") {
+            sub.to_string()
+        } else {
+            format!("/{target_path}")
+        };
+
+        let sheet_rels_path = rels_path_for(&target_path);
+        let sheet_rels = match archive.get(&sheet_rels_path) {
+            Some(raw) => parse_rels_xml(raw)?,
+            None => Vec::new(),
+        };
+
+        let safe_name = make_unique_valid_sheet_name(&decl.name, &wb);
+        let sid = wb
+            .add_sheet(safe_name)
+            .map_err(|e| IoError::Model(e.to_string()))?;
+        if let Some(sh) = wb.sheet_mut(sid) {
+            sh.visible = decl.visibility;
+        }
+
+        sidecar.tabs.push(PreservedWorkbookTab::Worksheet {
+            model_sheet_id: sid,
+            xml_sheet_id,
+            rel_id: decl.rel_id.clone(),
+            rel_target: rel_target_from_xl,
+            zip_path: target_path.clone(),
+        });
+
+        parse_worksheet_xml(
+            sheet_xml,
+            &sheet_rels,
+            &parent_dir(&target_path),
+            &mut wb,
+            sid,
+            &sst,
+            &stylesheet,
+            &meta_info,
+            opts,
+            &mut next_formula_id,
+            &mut all_formulas,
+            &mut sidecar.cell_meta,
+        )?;
+
+        wb_decl_idx_to_sheet_id.push(Some(sid));
+    }
+
+    if wb.sheets.is_empty() {
+        return Err(IoError::InvalidSpreadsheetStructure(
+            "workbook contains no valid worksheets".to_string(),
+        ));
+    }
+
+    // Set active sheet from `workbookView@activeTab` if valid.
+    if let Some(active_tab) = parsed_wb.active_tab {
+        if let Some(Some(sid)) = wb_decl_idx_to_sheet_id.get(active_tab) {
+            wb.active_sheet = *sid;
+        }
+    }
+
+    // 7. Resolve `<definedNames>` (routing `_xlnm.Print_Area` and `_xlnm.Print_Titles` to their
+    //    authoritative `SheetStore::page_setup` fields without storing stale duplicate copies in
+    //    `wb.defined_names`, and never leaking invalid/non-worksheet `localSheetId` to global scope).
+    for raw_dn in parsed_wb.defined_names {
+        let scope = match raw_dn.local_sheet_idx {
+            Some(idx) => match wb_decl_idx_to_sheet_id.get(idx).copied().flatten() {
+                Some(sid) => Some(sid),
+                None => continue,
+            },
+            None => None,
+        };
+        if raw_dn.name.eq_ignore_ascii_case("_xlnm.Print_Area") {
+            if let Some(sid) = scope {
+                if apply_print_area_defined_name(&mut wb, sid, &raw_dn.formula) {
+                    continue;
+                }
+            }
+        } else if raw_dn.name.eq_ignore_ascii_case("_xlnm.Print_Titles") {
+            if let Some(sid) = scope {
+                if apply_print_titles_defined_name(&mut wb, sid, &raw_dn.formula) {
+                    continue;
+                }
+            }
+        }
+        let mut def = DefinedName::new(raw_dn.name, scope, raw_dn.formula);
+        def.comment = raw_dn.comment;
+        def.hidden = raw_dn.hidden;
+        wb.set_defined_name(def);
+    }
+
+    // 8. Populate `wb.unknown_parts.raw_zip_entries` with 100% of untouched ZIP entries byte-for-byte
+    //    plus our internal round-trip binding sidecar.
+    for (path, data) in archive.into_entries() {
+        if !regenerated_keys_lower.contains(&path.to_ascii_lowercase()) {
+            wb.unknown_parts.raw_zip_entries.insert(path, data);
+        }
+    }
+    let sidecar_bytes = encode_roundtrip_sidecar(&sidecar)?;
+    wb.unknown_parts
+        .raw_zip_entries
+        .insert(INTERNAL_ROUNDTRIP_SIDECAR_PATH.to_string(), sidecar_bytes);
+
+    Ok((wb, all_formulas))
+}
+
+fn find_workbook_part_path(archive: &OpcArchive) -> Result<String, IoError> {
+    if let Some(root_rels_raw) = archive.get("_rels/.rels") {
+        let rels = parse_rels_xml(root_rels_raw)?;
+        for r in &rels {
+            if r.rel_type == REL_TYPE_OFFICE_DOCUMENT
+                || r.rel_type == REL_TYPE_OFFICE_DOCUMENT_STRICT
+            {
+                return Ok(resolve_opc_target("", &r.target));
+            }
+        }
+    }
+    if archive.get("xl/workbook.xml").is_some() {
+        return Ok("xl/workbook.xml".to_string());
+    }
+    Err(IoError::MissingRequiredPart("xl/workbook.xml".to_string()))
+}
+
+fn find_rel_target(rels: &[OpcRelationship], base_dir: &str, types: &[&str]) -> Option<String> {
+    rels.iter()
+        .find(|r| types.contains(&r.rel_type.as_str()))
+        .map(|r| resolve_opc_target(base_dir, &r.target))
+}
+
+pub(crate) fn parent_dir(path: &str) -> String {
+    match path.rfind('/') {
+        Some(idx) => path[..idx].to_string(),
+        None => String::new(),
+    }
+}
+
+pub(crate) fn join_dir(dir: &str, sub: &str) -> String {
+    if dir.is_empty() {
+        sub.to_string()
+    } else {
+        format!("{dir}/{sub}")
+    }
+}
+
+pub(crate) fn rels_path_for(part_path: &str) -> String {
+    match part_path.rfind('/') {
+        Some(idx) => {
+            let dir = &part_path[..idx];
+            let file = &part_path[idx + 1..];
+            format!("{dir}/_rels/{file}.rels")
+        }
+        None => format!("_rels/{part_path}.rels"),
+    }
+}
+
+#[inline]
+fn sheet_mut_or_err(wb: &mut Workbook, sheet_id: SheetId) -> Result<&mut SheetStore, IoError> {
+    wb.sheet_mut(sheet_id)
+        .ok_or_else(|| IoError::Model(format!("worksheet SheetId({}) missing", sheet_id.0)))
+}
+
+struct ParsedWorkbookXml {
+    date1904: bool,
+    active_tab: Option<usize>,
+    sheets: Vec<WorkbookSheetDecl>,
+    defined_names: Vec<RawDefinedName>,
+    ext_lst: Option<Vec<u8>>,
+}
+
+pub(crate) fn parse_workbook_sheet_decls(bytes: &[u8]) -> Result<Vec<WorkbookSheetDecl>, IoError> {
+    Ok(parse_workbook_xml(bytes)?.sheets)
+}
+
+fn parse_workbook_xml(bytes: &[u8]) -> Result<ParsedWorkbookXml, IoError> {
+    let mut reader = Reader::from_reader(bytes);
+    reader.config_mut().trim_text(false);
+
+    let mut date1904 = false;
+    let mut active_tab = None;
+    let mut sheets = Vec::new();
+    let mut defined_names = Vec::new();
+    let mut ext_lst = None;
+    let mut root_xmlns: Vec<(String, String)> = Vec::new();
+    let mut buf = Vec::new();
+
+    loop {
+        buf.clear();
+        match reader
+            .read_event_into(&mut buf)
+            .map_err(|e| IoError::Xml(e.to_string()))?
+        {
+            Event::Start(e) => match e.local_name().as_ref() {
+                "workbook" => {
+                    extract_xmlns_bindings(&e, &mut root_xmlns)?;
+                }
+                "workbookPr" => {
+                    if let Some(d) = attr_local(&e, "date1904")? {
+                        date1904 = parse_xml_bool(&d);
+                    }
+                    skip_element(&mut reader, &e)?;
+                }
+                "workbookView" => {
+                    if let Some(at) = attr_local(&e, "activeTab")? {
+                        active_tab = at.trim().parse::<usize>().ok();
+                    }
+                    skip_element(&mut reader, &e)?;
+                }
+                "sheet" => {
+                    if let Some(decl) = extract_sheet_decl(&e)? {
+                        sheets.push(decl);
+                    }
+                    skip_element(&mut reader, &e)?;
+                }
+                "definedName" => {
+                    let name = attr_local(&e, "name")?.unwrap_or_default();
+                    let local_sheet_idx = attr_local(&e, "localSheetId")?
+                        .and_then(|s| s.trim().parse::<usize>().ok());
+                    let comment = attr_local(&e, "comment")?;
+                    let hidden = attr_local(&e, "hidden")?
+                        .as_deref()
+                        .map(parse_xml_bool)
+                        .unwrap_or(false);
+                    let raw_f = read_element_text(&mut reader, &e)?;
+                    let formula = strip_openxml_formula_prefixes(raw_f.trim());
+                    if !name.is_empty() && !formula.is_empty() {
+                        defined_names.push(RawDefinedName {
+                            name,
+                            local_sheet_idx,
+                            formula,
+                            comment,
+                            hidden,
+                        });
+                    }
+                }
+                "extLst" => {
+                    ext_lst = Some(capture_raw_element_with_ns(
+                        &mut reader,
+                        &e,
+                        false,
+                        &root_xmlns,
+                    )?);
+                }
+                _ => {}
+            },
+            Event::Empty(e) => match e.local_name().as_ref() {
+                "workbookPr" => {
+                    if let Some(d) = attr_local(&e, "date1904")? {
+                        date1904 = parse_xml_bool(&d);
+                    }
+                }
+                "workbookView" => {
+                    if let Some(at) = attr_local(&e, "activeTab")? {
+                        active_tab = at.trim().parse::<usize>().ok();
+                    }
+                }
+                "sheet" => {
+                    if let Some(decl) = extract_sheet_decl(&e)? {
+                        sheets.push(decl);
+                    }
+                }
+                "extLst" => {
+                    ext_lst = Some(capture_raw_element_with_ns(
+                        &mut reader,
+                        &e,
+                        true,
+                        &root_xmlns,
+                    )?);
+                }
+                _ => {}
+            },
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+
+    Ok(ParsedWorkbookXml {
+        date1904,
+        active_tab,
+        sheets,
+        defined_names,
+        ext_lst,
+    })
+}
+
+fn extract_sheet_decl(e: &BytesStart<'_>) -> Result<Option<WorkbookSheetDecl>, IoError> {
+    let Some(name) = attr_local(e, "name")? else {
+        return Ok(None);
+    };
+    let xml_sheet_id = attr_local(e, "sheetId")?.and_then(|s| s.trim().parse::<u32>().ok());
+    let rel_id = match attr_exact(e, "r:id")? {
+        Some(id) => id,
+        None => match attr_local(e, "id")? {
+            Some(id) => id,
+            None => return Ok(None),
+        },
+    };
+    let raw_state = attr_local(e, "state")?;
+    let visibility = match raw_state.as_deref() {
+        Some("hidden") => SheetVisibility::Hidden,
+        Some("veryHidden") => SheetVisibility::VeryHidden,
+        _ => SheetVisibility::Visible,
+    };
+    Ok(Some(WorkbookSheetDecl {
+        name,
+        xml_sheet_id,
+        rel_id,
+        raw_state,
+        visibility,
+    }))
+}
+
+fn make_unique_valid_sheet_name(raw_name: &str, wb: &Workbook) -> String {
+    if validate_sheet_name(raw_name).is_ok() && wb.sheet_by_name(raw_name).is_none() {
+        return raw_name.to_string();
+    }
+
+    let mut cleaned: String = raw_name
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, ':' | '\\' | '/' | '?' | '*' | '[' | ']') {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    cleaned = cleaned.trim_matches('\'').to_string();
+    if cleaned.is_empty() {
+        cleaned = "Sheet".to_string();
+    }
+    // Truncate to at most 31 UTF-16 code units.
+    cleaned = truncate_utf16(&cleaned, 31);
+    cleaned = cleaned.trim_matches('\'').to_string();
+    if cleaned.is_empty() {
+        cleaned = "Sheet".to_string();
+    }
+
+    if validate_sheet_name(&cleaned).is_ok() && wb.sheet_by_name(&cleaned).is_none() {
+        return cleaned;
+    }
+
+    for suffix_num in 2..=65535u32 {
+        let suffix = format!("_{suffix_num}");
+        let max_base = 31usize.saturating_sub(suffix.len());
+        let base = truncate_utf16(&cleaned, max_base);
+        let candidate = format!("{}{suffix}", base.trim_matches('\''));
+        if validate_sheet_name(&candidate).is_ok() && wb.sheet_by_name(&candidate).is_none() {
+            return candidate;
+        }
+    }
+    format!("Sheet{}", wb.sheets.len() + 1)
+}
+
+fn truncate_utf16(s: &str, max_units: usize) -> String {
+    let mut used = 0usize;
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        let w = ch.len_utf16();
+        if used + w > max_units {
+            break;
+        }
+        used += w;
+        out.push(ch);
+    }
+    out
+}
+
+/// Parses `xl/sharedStrings.xml` following ReoGrid `NOTICE.md` (2026-12-22):
+/// - Direct concatenation of `<r><t>` runs with **NO synthetic trailing newline**.
+/// - Missing `<sz>` in `<rPr>` leaves `font_size_pt: None` cleanly without panic.
+/// - Skips `<rPh>` (phonetic furigana) and `<phoneticPr>` completely.
+fn parse_shared_strings_xml(
+    bytes: &[u8],
+    palette: &ColorPalette,
+) -> Result<Vec<SharedStringEntry>, IoError> {
+    let mut reader = Reader::from_reader(bytes);
+    reader.config_mut().trim_text(false);
+
+    let mut items = Vec::new();
+    let mut buf = Vec::new();
+
+    loop {
+        buf.clear();
+        match reader
+            .read_event_into(&mut buf)
+            .map_err(|e| IoError::Xml(e.to_string()))?
+        {
+            Event::Start(e) if e.local_name().as_ref() == "si" => {
+                items.push(parse_string_item(&mut reader, palette, "si")?);
+            }
+            Event::Empty(e) if e.local_name().as_ref() == "si" => {
+                items.push(SharedStringEntry {
+                    plain: String::new(),
+                    runs: None,
+                });
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+
+    Ok(items)
+}
+
+fn parse_string_item(
+    reader: &mut Reader<&[u8]>,
+    palette: &ColorPalette,
+    end_tag: &str,
+) -> Result<SharedStringEntry, IoError> {
+    let mut plain = String::new();
+    let mut runs: Vec<RichTextRun> = Vec::new();
+    let mut saw_run = false;
+    let mut buf = Vec::new();
+
+    loop {
+        buf.clear();
+        match reader
+            .read_event_into(&mut buf)
+            .map_err(|e| IoError::Xml(e.to_string()))?
+        {
+            Event::Start(e) => match e.local_name().as_ref() {
+                "t" => {
+                    let raw = read_element_text(reader, &e)?;
+                    let unescaped = unescape_openxml_xstring(&raw);
+                    plain.push_str(&unescaped);
+                }
+                "r" => {
+                    saw_run = true;
+                    let run = parse_rich_text_run(reader, palette)?;
+                    plain.push_str(&run.text);
+                    if !run.text.is_empty() {
+                        runs.push(run);
+                    }
+                }
+                "rPh" | "phoneticPr" => {
+                    // Phonetic guide runs (furigana): MUST skip so plain text isn't polluted!
+                    skip_element(reader, &e)?;
+                }
+                _ => skip_element(reader, &e)?,
+            },
+            Event::End(e) if e.local_name().as_ref() == end_tag => break,
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+
+    Ok(SharedStringEntry {
+        plain,
+        runs: if saw_run && !runs.is_empty() {
+            Some(runs)
+        } else {
+            None
+        },
+    })
+}
+
+fn parse_rich_text_run(
+    reader: &mut Reader<&[u8]>,
+    palette: &ColorPalette,
+) -> Result<RichTextRun, IoError> {
+    let mut run = RichTextRun::default();
+    let mut buf = Vec::new();
+
+    loop {
+        buf.clear();
+        match reader
+            .read_event_into(&mut buf)
+            .map_err(|e| IoError::Xml(e.to_string()))?
+        {
+            Event::Start(e) => match e.local_name().as_ref() {
+                "rPr" => parse_rich_run_props(reader, palette, &mut run)?,
+                "t" => {
+                    let raw = read_element_text(reader, &e)?;
+                    run.text.push_str(&unescape_openxml_xstring(&raw));
+                }
+                _ => skip_element(reader, &e)?,
+            },
+            Event::Empty(e) if e.local_name().as_ref() == "rPr" => {}
+            Event::End(e) if e.local_name().as_ref() == "r" => break,
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+
+    Ok(run)
+}
+
+#[derive(Clone, Debug)]
+struct SharedFormulaMaster {
+    master_pos: (u32, u32),
+    raw_xml_formula: String,
+}
+
+#[derive(Clone, Debug)]
+struct PendingSharedSlave {
+    shared_index: u32,
+    slave_pos: (u32, u32),
+    coord: CellCoord,
+    had_cached_value: bool,
+}
+
+#[derive(Clone, Debug)]
+enum ParsedCellFormula {
+    Normal {
+        raw_xml: String,
+        array_ref: Option<VisualRect>,
+        is_array_tag: bool,
+    },
+    SharedMaster {
+        si: u32,
+        raw_xml: String,
+    },
+    SharedSlave {
+        si: u32,
+    },
+}
+
+struct ParsedRowCell {
+    v_col: u32,
+    style: StyleId,
+    value: CellValue,
+    had_cached_value: bool,
+    rich_runs: Option<Vec<RichTextRun>>,
+    formula: Option<ParsedCellFormula>,
+    is_xldapr_cm: bool,
+    non_xldapr_cm: Option<u32>,
+    vm: Option<u32>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_worksheet_xml(
+    bytes: &[u8],
+    sheet_rels: &[OpcRelationship],
+    _sheet_dir: &str,
+    wb: &mut Workbook,
+    sheet_id: SheetId,
+    sst: &[SharedStringEntry],
+    stylesheet: &ParsedStylesheet,
+    meta_info: &ParsedMetadataInfo,
+    opts: &LoadOptions,
+    next_formula_id: &mut u32,
+    all_formulas: &mut Vec<DeferredFormula>,
+    preserved_cell_meta: &mut Vec<PreservedCellMeta>,
+) -> Result<(), IoError> {
+    let mut reader = Reader::from_reader(bytes);
+    reader.config_mut().trim_text(false);
+
+    let hyperlink_targets: HashMap<&str, &str> = sheet_rels
+        .iter()
+        .filter(|r| r.rel_type == REL_TYPE_HYPERLINK)
+        .map(|r| (r.id.as_str(), r.target.as_str()))
+        .collect();
+
+    let mut shared_masters: HashMap<u32, SharedFormulaMaster> = HashMap::new();
+    let mut pending_slaves: Vec<PendingSharedSlave> = Vec::new();
+    let mut raw_merge_refs: Vec<VisualRect> = Vec::new();
+    let mut raw_row_breaks: Vec<u32> = Vec::new();
+    let mut raw_col_breaks: Vec<u32> = Vec::new();
+    let mut root_xmlns: Vec<(String, String)> = Vec::new();
+
+    let mut buf = Vec::new();
+
+    loop {
+        buf.clear();
+        match reader
+            .read_event_into(&mut buf)
+            .map_err(|e| IoError::Xml(e.to_string()))?
+        {
+            Event::Start(e) => match e.local_name().as_ref() {
+                "worksheet" => {
+                    extract_xmlns_bindings(&e, &mut root_xmlns)?;
+                }
+                "sheetPr" => parse_sheet_pr(&mut reader, wb, sheet_id, &stylesheet.palette)?,
+                "dimension" => {
+                    skip_element(&mut reader, &e)?;
+                }
+                "sheetViews" => parse_sheet_views(&mut reader, wb, sheet_id)?,
+                "sheetFormatPr" => {
+                    apply_sheet_format_pr(&e, wb, sheet_id)?;
+                    skip_element(&mut reader, &e)?;
+                }
+                "cols" => parse_cols_section(&mut reader, wb, sheet_id)?,
+                "sheetData" => parse_sheet_data_section(
+                    &mut reader,
+                    wb,
+                    sheet_id,
+                    sst,
+                    stylesheet,
+                    meta_info,
+                    opts,
+                    &mut shared_masters,
+                    &mut pending_slaves,
+                    next_formula_id,
+                    all_formulas,
+                    preserved_cell_meta,
+                )?,
+                "mergeCells" => parse_merge_cells_section(&mut reader, &mut raw_merge_refs)?,
+                "autoFilter" => parse_auto_filter_section(&mut reader, &e, wb, sheet_id)?,
+                "dataValidations" => parse_data_validations_section(&mut reader, wb, sheet_id)?,
+                "conditionalFormatting" => parse_conditional_formatting_section(
+                    &mut reader,
+                    &e,
+                    wb,
+                    sheet_id,
+                    stylesheet,
+                )?,
+                "hyperlinks" => {
+                    parse_hyperlinks_section(&mut reader, wb, sheet_id, &hyperlink_targets)?
+                }
+                "printOptions" => {
+                    apply_print_options(&e, wb, sheet_id)?;
+                    skip_element(&mut reader, &e)?;
+                }
+                "pageMargins" => {
+                    apply_page_margins(&e, wb, sheet_id)?;
+                    skip_element(&mut reader, &e)?;
+                }
+                "pageSetup" => {
+                    apply_page_setup_tag(&e, wb, sheet_id)?;
+                    skip_element(&mut reader, &e)?;
+                }
+                "headerFooter" => parse_header_footer_section(&mut reader, &e, wb, sheet_id)?,
+                "rowBreaks" => parse_breaks_section(&mut reader, "rowBreaks", &mut raw_row_breaks)?,
+                "colBreaks" => parse_breaks_section(&mut reader, "colBreaks", &mut raw_col_breaks)?,
+                "extLst" => {
+                    let raw = capture_raw_element_with_ns(&mut reader, &e, false, &root_xmlns)?;
+                    sheet_mut_or_err(wb, sheet_id)?.raw_ext_lst = Some(raw);
+                }
+                _ => skip_element(&mut reader, &e)?,
+            },
+            Event::Empty(e) => match e.local_name().as_ref() {
+                "dimension" => {}
+                "sheetFormatPr" => apply_sheet_format_pr(&e, wb, sheet_id)?,
+                "autoFilter" => apply_empty_auto_filter(&e, wb, sheet_id)?,
+                "printOptions" => apply_print_options(&e, wb, sheet_id)?,
+                "pageMargins" => apply_page_margins(&e, wb, sheet_id)?,
+                "pageSetup" => apply_page_setup_tag(&e, wb, sheet_id)?,
+                "extLst" => {
+                    let raw = capture_raw_element_with_ns(&mut reader, &e, true, &root_xmlns)?;
+                    sheet_mut_or_err(wb, sheet_id)?.raw_ext_lst = Some(raw);
+                }
+                _ => {}
+            },
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+
+    // Resolve all deferred shared-formula slaves AFTER scanning the entire `<sheetData>`!
+    // Per ReoGrid `NOTICE.md` (2026-12-02): works seamlessly even when a slave cell appeared
+    // BEFORE its master cell in XML, and never panics or overwrites cached `<v>` if the master
+    // is missing or empty!
+    for slave in pending_slaves {
+        let Some(master) = shared_masters.get(&slave.shared_index) else {
+            continue;
+        };
+        if master.raw_xml_formula.trim().is_empty() {
+            continue;
+        }
+        let shifted_raw = translate_shared_formula(
+            &master.raw_xml_formula,
+            master.master_pos,
+            slave.slave_pos,
+        );
+        let clean_formula = strip_openxml_formula_prefixes(&shifted_raw);
+        let fid = FormulaId(*next_formula_id);
+        *next_formula_id = next_formula_id.saturating_add(1);
+
+        if let Some(sh) = wb.sheet_mut(sheet_id) {
+            sh.set_formula(slave.coord.row, slave.coord.col, Some(fid));
+        }
+        all_formulas.push(DeferredFormula {
+            coord: slave.coord,
+            formula_id: fid,
+            formula: clean_formula,
+            raw_xml_formula: shifted_raw,
+            is_dynamic_array: false,
+            array_ref: None,
+            shared_group_index: Some(slave.shared_index),
+            needs_recalc: opts.recalculate_on_load || !slave.had_cached_value,
+        });
+    }
+
+    // Apply merged regions & manual page breaks.
+    if let Some(sh) = wb.sheet_mut(sheet_id) {
+        for rect in raw_merge_refs {
+            if rect.bottom_row < EXCEL_MAX_ROWS
+                && rect.right_col < EXCEL_MAX_COLS
+                && sh
+                    .ensure_grid_size(rect.bottom_row + 1, rect.right_col + 1)
+                    .is_ok()
+            {
+                if let (Some(tr), Some(lc), Some(br), Some(rc)) = (
+                    sh.rows.id_at(rect.top_row),
+                    sh.cols.id_at(rect.left_col),
+                    sh.rows.id_at(rect.bottom_row),
+                    sh.cols.id_at(rect.right_col),
+                ) {
+                    let _ = sh.add_merge(MergedRegion::new(tr, lc, br, rc));
+                }
+            }
+        }
+
+        for r_break in raw_row_breaks {
+            if r_break < EXCEL_MAX_ROWS && sh.rows.try_ensure_len(r_break + 1).is_ok() {
+                if let Some(rid) = sh.rows.id_at(r_break) {
+                    if !sh.page_setup.manual_row_breaks.contains(&rid) {
+                        sh.page_setup.manual_row_breaks.push(rid);
+                    }
+                }
+            }
+        }
+
+        for c_break in raw_col_breaks {
+            if c_break < EXCEL_MAX_COLS && sh.cols.try_ensure_len(c_break + 1).is_ok() {
+                if let Some(cid) = sh.cols.id_at(c_break) {
+                    if !sh.page_setup.manual_col_breaks.contains(&cid) {
+                        sh.page_setup.manual_col_breaks.push(cid);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Converts OpenXML row height in points (`72 pt/in`) to pixels at 96 DPI.
+#[inline]
+pub(crate) fn points_to_px(pt: f64) -> u16 {
+    ((pt * 96.0 / 72.0).round().clamp(1.0, u16::MAX as f64)) as u16
+}
+
+/// Converts pixels at 96 DPI back to OpenXML points (`72 pt/in`).
+#[inline]
+pub(crate) fn px_to_points(px: u16) -> f64 {
+    (px as f64) * 72.0 / 96.0
+}
+
+/// Converts OpenXML column width (character units) to pixels at 96 DPI (`width * 7 + 5`).
+#[inline]
+pub(crate) fn excel_col_width_to_px(width: f64) -> u16 {
+    if !width.is_finite() || width <= 0.0 {
+        0
+    } else if width < 1.0 {
+        (width * 12.0).round().clamp(0.0, u16::MAX as f64) as u16
+    } else {
+        (width * 7.0 + 5.0).round().clamp(1.0, u16::MAX as f64) as u16
+    }
+}
+
+/// Exact inverse of [`excel_col_width_to_px`].
+#[inline]
+pub(crate) fn px_to_excel_col_width(px: u16) -> f64 {
+    if px == 0 {
+        0.0
+    } else if px < 12 {
+        (px as f64) / 12.0
+    } else {
+        ((px as f64) - 5.0) / 7.0
+    }
+}
+
+fn parse_sheet_pr(
+    reader: &mut Reader<&[u8]>,
+    wb: &mut Workbook,
+    sheet_id: SheetId,
+    palette: &ColorPalette,
+) -> Result<(), IoError> {
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader
+            .read_event_into(&mut buf)
+            .map_err(|e| IoError::Xml(e.to_string()))?
+        {
+            Event::Start(e) => {
+                apply_sheet_pr_child(&e, wb, sheet_id, palette)?;
+                skip_element(reader, &e)?;
+            }
+            Event::Empty(e) => {
+                apply_sheet_pr_child(&e, wb, sheet_id, palette)?;
+            }
+            Event::End(e) if e.local_name().as_ref() == "sheetPr" => break,
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn apply_sheet_pr_child(
+    e: &BytesStart<'_>,
+    wb: &mut Workbook,
+    sheet_id: SheetId,
+    palette: &ColorPalette,
+) -> Result<(), IoError> {
+    match e.local_name().as_ref() {
+        "tabColor" => {
+            if let Some(argb) = palette.resolve_color_tag(e)? {
+                sheet_mut_or_err(wb, sheet_id)?.tab_color_argb = Some(argb);
+            }
+        }
+        "pageSetUpPr" => {
+            if let Some(fit) = attr_local(e, "fitToPage")? {
+                sheet_mut_or_err(wb, sheet_id)?.page_setup.use_fit_to_page = parse_xml_bool(&fit);
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn parse_sheet_views(
+    reader: &mut Reader<&[u8]>,
+    wb: &mut Workbook,
+    sheet_id: SheetId,
+) -> Result<(), IoError> {
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader
+            .read_event_into(&mut buf)
+            .map_err(|e| IoError::Xml(e.to_string()))?
+        {
+            Event::Start(e) if e.local_name().as_ref() == "pane" => {
+                apply_pane_freeze(&e, wb, sheet_id)?;
+                skip_element(reader, &e)?;
+            }
+            Event::Empty(e) if e.local_name().as_ref() == "pane" => {
+                apply_pane_freeze(&e, wb, sheet_id)?;
+            }
+            Event::End(e) if e.local_name().as_ref() == "sheetViews" => break,
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn apply_pane_freeze(
+    e: &BytesStart<'_>,
+    wb: &mut Workbook,
+    sheet_id: SheetId,
+) -> Result<(), IoError> {
+    let state = attr_local(e, "state")?;
+    let is_frozen = matches!(state.as_deref(), Some("frozen" | "frozenSplit"));
+    if !is_frozen {
+        return Ok(());
+    }
+    let x_split = attr_local(e, "xSplit")?
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .map(|v| v.max(0.0).round() as u32)
+        .unwrap_or(0);
+    let y_split = attr_local(e, "ySplit")?
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .map(|v| v.max(0.0).round() as u32)
+        .unwrap_or(0);
+    let sh = sheet_mut_or_err(wb, sheet_id)?;
+    sh.frozen_cols = x_split;
+    sh.frozen_rows = y_split;
+    Ok(())
+}
+
+fn apply_sheet_format_pr(
+    e: &BytesStart<'_>,
+    wb: &mut Workbook,
+    sheet_id: SheetId,
+) -> Result<(), IoError> {
+    let sh = sheet_mut_or_err(wb, sheet_id)?;
+    if let Some(ht_s) = attr_local(e, "defaultRowHeight")? {
+        if let Ok(pt) = ht_s.trim().parse::<f64>() {
+            if pt.is_finite() && pt > 0.0 {
+                sh.rows.set_default_size_px(points_to_px(pt));
+            }
+        }
+    }
+    if let Some(cw_s) = attr_local(e, "defaultColWidth")? {
+        if let Ok(w) = cw_s.trim().parse::<f64>() {
+            if w.is_finite() && w > 0.0 {
+                sh.cols.set_default_size_px(excel_col_width_to_px(w));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_cols_section(
+    reader: &mut Reader<&[u8]>,
+    wb: &mut Workbook,
+    sheet_id: SheetId,
+) -> Result<(), IoError> {
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader
+            .read_event_into(&mut buf)
+            .map_err(|e| IoError::Xml(e.to_string()))?
+        {
+            Event::Start(e) if e.local_name().as_ref() == "col" => {
+                apply_col_tag(&e, wb, sheet_id)?;
+                skip_element(reader, &e)?;
+            }
+            Event::Empty(e) if e.local_name().as_ref() == "col" => {
+                apply_col_tag(&e, wb, sheet_id)?;
+            }
+            Event::End(e) if e.local_name().as_ref() == "cols" => break,
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn apply_col_tag(e: &BytesStart<'_>, wb: &mut Workbook, sheet_id: SheetId) -> Result<(), IoError> {
+    let Some(min_1b) = attr_local(e, "min")?.and_then(|s| s.trim().parse::<u32>().ok()) else {
+        return Ok(());
+    };
+    let Some(max_1b) = attr_local(e, "max")?.and_then(|s| s.trim().parse::<u32>().ok()) else {
+        return Ok(());
+    };
+    if min_1b == 0 || max_1b < min_1b {
+        return Ok(());
+    }
+    let start_col = min_1b - 1;
+    if start_col >= EXCEL_MAX_COLS {
+        return Ok(());
+    }
+    // Note: Excel sometimes writes `<col min="10" max="16384" hidden="1"/>` or default styling across
+    // all remaining columns; cap bulk expansion safely when purely default, or cap to `EXCEL_MAX_COLS - 1`.
+    let end_col = (max_1b - 1).min(EXCEL_MAX_COLS - 1);
+
+    let width_opt = attr_local(e, "width")?.and_then(|s| s.trim().parse::<f64>().ok());
+    let custom_width = attr_local(e, "customWidth")?
+        .as_deref()
+        .map(parse_xml_bool)
+        .unwrap_or(false);
+    let hidden = attr_local(e, "hidden")?
+        .as_deref()
+        .map(parse_xml_bool)
+        .unwrap_or(false);
+    let outline_level = attr_local(e, "outlineLevel")?
+        .and_then(|s| s.trim().parse::<u8>().ok())
+        .unwrap_or(0);
+
+    let explicitly_sized = custom_width || width_opt.is_some();
+    if !explicitly_sized && !hidden && outline_level == 0 {
+        return Ok(());
+    }
+
+    let sh = sheet_mut_or_err(wb, sheet_id)?;
+    let default_px = sh.cols.default_size_px();
+    let size_px = width_opt
+        .map(excel_col_width_to_px)
+        .unwrap_or(if default_px > 0 {
+            default_px
+        } else {
+            DEFAULT_COL_WIDTH_PX
+        });
+
+    sh.cols
+        .try_ensure_len(end_col + 1)
+        .map_err(|err| IoError::Model(err.to_string()))?;
+    let metric = AxisMetric {
+        size_px,
+        explicitly_sized,
+        hidden,
+        outline_level,
+    };
+    for c in start_col..=end_col {
+        if let Some(cid) = sh.cols.id_at(c) {
+            sh.cols.set_metric(cid, metric);
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_sheet_data_section(
+    reader: &mut Reader<&[u8]>,
+    wb: &mut Workbook,
+    sheet_id: SheetId,
+    sst: &[SharedStringEntry],
+    stylesheet: &ParsedStylesheet,
+    meta_info: &ParsedMetadataInfo,
+    opts: &LoadOptions,
+    shared_masters: &mut HashMap<u32, SharedFormulaMaster>,
+    pending_slaves: &mut Vec<PendingSharedSlave>,
+    next_formula_id: &mut u32,
+    all_formulas: &mut Vec<DeferredFormula>,
+    preserved_cell_meta: &mut Vec<PreservedCellMeta>,
+) -> Result<(), IoError> {
+    let mut buf = Vec::new();
+    let mut next_auto_row: u32 = 0;
+    let mut row_cells: Vec<ParsedRowCell> = Vec::with_capacity(32);
+    let mut dense_nums: Vec<f64> = Vec::with_capacity(32);
+    let mut opt_dense_nums: Vec<Option<f64>> = Vec::with_capacity(32);
+
+    loop {
+        buf.clear();
+        match reader
+            .read_event_into(&mut buf)
+            .map_err(|e| IoError::Xml(e.to_string()))?
+        {
+            Event::Start(e) if e.local_name().as_ref() == "row" => {
+                let v_row = extract_row_index(&e, next_auto_row)?;
+                next_auto_row = v_row.saturating_add(1);
+                apply_row_metric_attrs(&e, wb, sheet_id, v_row)?;
+
+                row_cells.clear();
+                parse_row_cells(
+                    reader,
+                    wb,
+                    v_row,
+                    sst,
+                    stylesheet,
+                    meta_info,
+                    &mut row_cells,
+                )?;
+
+                commit_worksheet_row(
+                    wb,
+                    sheet_id,
+                    v_row,
+                    &mut row_cells,
+                    opts,
+                    shared_masters,
+                    pending_slaves,
+                    next_formula_id,
+                    all_formulas,
+                    preserved_cell_meta,
+                    &mut dense_nums,
+                    &mut opt_dense_nums,
+                )?;
+            }
+            Event::Empty(e) if e.local_name().as_ref() == "row" => {
+                let v_row = extract_row_index(&e, next_auto_row)?;
+                next_auto_row = v_row.saturating_add(1);
+                apply_row_metric_attrs(&e, wb, sheet_id, v_row)?;
+            }
+            Event::End(e) if e.local_name().as_ref() == "sheetData" => break,
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn extract_row_index(e: &BytesStart<'_>, fallback: u32) -> Result<u32, IoError> {
+    if let Some(r_str) = attr_local(e, "r")? {
+        let r_1b = r_str.trim().parse::<u32>().map_err(|_| {
+            IoError::InvalidSpreadsheetStructure(format!("invalid row index r={r_str:?}"))
+        })?;
+        if r_1b == 0 || r_1b > EXCEL_MAX_ROWS {
+            return Err(IoError::InvalidSpreadsheetStructure(format!(
+                "row index r={r_1b} out of Excel bounds 1..={EXCEL_MAX_ROWS}"
+            )));
+        }
+        Ok(r_1b - 1)
+    } else {
+        if fallback >= EXCEL_MAX_ROWS {
+            return Err(IoError::InvalidSpreadsheetStructure(format!(
+                "row count exceeds Excel limit {EXCEL_MAX_ROWS}"
+            )));
+        }
+        Ok(fallback)
+    }
+}
+
+fn apply_row_metric_attrs(
+    e: &BytesStart<'_>,
+    wb: &mut Workbook,
+    sheet_id: SheetId,
+    v_row: u32,
+) -> Result<(), IoError> {
+    let ht_opt = attr_local(e, "ht")?.and_then(|s| s.trim().parse::<f64>().ok());
+    let custom_height = attr_local(e, "customHeight")?
+        .as_deref()
+        .map(parse_xml_bool)
+        .unwrap_or(false);
+    let hidden = attr_local(e, "hidden")?
+        .as_deref()
+        .map(parse_xml_bool)
+        .unwrap_or(false);
+    let outline_level = attr_local(e, "outlineLevel")?
+        .and_then(|s| s.trim().parse::<u8>().ok())
+        .unwrap_or(0);
+
+    let explicitly_sized = custom_height || ht_opt.is_some();
+    if !explicitly_sized && !hidden && outline_level == 0 {
+        return Ok(());
+    }
+
+    let sh = sheet_mut_or_err(wb, sheet_id)?;
+    sh.rows
+        .try_ensure_len(v_row + 1)
+        .map_err(|err| IoError::Model(err.to_string()))?;
+    let default_px = sh.rows.default_size_px();
+    let size_px = ht_opt
+        .filter(|&pt| pt.is_finite() && pt > 0.0)
+        .map(points_to_px)
+        .unwrap_or(if default_px > 0 {
+            default_px
+        } else {
+            DEFAULT_ROW_HEIGHT_PX
+        });
+    if let Some(rid) = sh.rows.id_at(v_row) {
+        sh.rows.set_metric(
+            rid,
+            AxisMetric {
+                size_px,
+                explicitly_sized,
+                hidden,
+                outline_level,
+            },
+        );
+    }
+    Ok(())
+}
+
+fn parse_row_cells(
+    reader: &mut Reader<&[u8]>,
+    wb: &mut Workbook,
+    v_row: u32,
+    sst: &[SharedStringEntry],
+    stylesheet: &ParsedStylesheet,
+    meta_info: &ParsedMetadataInfo,
+    out_cells: &mut Vec<ParsedRowCell>,
+) -> Result<(), IoError> {
+    let mut buf = Vec::new();
+    let mut next_auto_col: u32 = 0;
+
+    loop {
+        buf.clear();
+        match reader
+            .read_event_into(&mut buf)
+            .map_err(|e| IoError::Xml(e.to_string()))?
+        {
+            Event::Start(e) if e.local_name().as_ref() == "c" => {
+                let cell = parse_single_cell(
+                    reader,
+                    &e,
+                    false,
+                    wb,
+                    v_row,
+                    &mut next_auto_col,
+                    sst,
+                    stylesheet,
+                    meta_info,
+                )?;
+                out_cells.push(cell);
+            }
+            Event::Empty(e) if e.local_name().as_ref() == "c" => {
+                let cell = parse_single_cell(
+                    reader,
+                    &e,
+                    true,
+                    wb,
+                    v_row,
+                    &mut next_auto_col,
+                    sst,
+                    stylesheet,
+                    meta_info,
+                )?;
+                out_cells.push(cell);
+            }
+            Event::End(e) if e.local_name().as_ref() == "row" => break,
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_single_cell(
+    reader: &mut Reader<&[u8]>,
+    c_elem: &BytesStart<'_>,
+    is_empty_tag: bool,
+    wb: &mut Workbook,
+    v_row: u32,
+    next_auto_col: &mut u32,
+    sst: &[SharedStringEntry],
+    stylesheet: &ParsedStylesheet,
+    meta_info: &ParsedMetadataInfo,
+) -> Result<ParsedRowCell, IoError> {
+    let v_col = if let Some(r_attr) = attr_local(c_elem, "r")? {
+        let (_r, c, _, _) = parse_a1_cell(r_attr.trim()).ok_or_else(|| {
+            IoError::InvalidSpreadsheetStructure(format!("invalid cell reference r={r_attr:?}"))
+        })?;
+        *next_auto_col = c.saturating_add(1);
+        c
+    } else {
+        let c = *next_auto_col;
+        if c >= EXCEL_MAX_COLS {
+            return Err(IoError::InvalidSpreadsheetStructure(format!(
+                "column count exceeds Excel limit {EXCEL_MAX_COLS}"
+            )));
+        }
+        *next_auto_col = c + 1;
+        c
+    };
+    let _ = v_row;
+
+    let default_xf_style = stylesheet
+        .xf_to_style_id
+        .first()
+        .copied()
+        .unwrap_or(StyleId::DEFAULT);
+    let style = match attr_local(c_elem, "s")? {
+        Some(s_str) => s_str
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .and_then(|xf_idx| stylesheet.xf_to_style_id.get(xf_idx).copied())
+            .unwrap_or(default_xf_style),
+        None => default_xf_style,
+    };
+
+    let cell_type = attr_local(c_elem, "t")?;
+    let raw_cm = attr_local(c_elem, "cm")?.and_then(|s| s.trim().parse::<u32>().ok());
+    let vm = attr_local(c_elem, "vm")?.and_then(|s| s.trim().parse::<u32>().ok());
+    let is_xldapr_cm = raw_cm.is_some_and(|cm| meta_info.xldapr_cm_indices.contains(&cm));
+    let non_xldapr_cm = raw_cm.filter(|cm| !meta_info.xldapr_cm_indices.contains(cm));
+
+    if is_empty_tag {
+        return Ok(ParsedRowCell {
+            v_col,
+            style,
+            value: CellValue::Empty,
+            had_cached_value: false,
+            rich_runs: None,
+            formula: None,
+            is_xldapr_cm,
+            non_xldapr_cm,
+            vm,
+        });
+    }
+
+    let mut raw_v: Option<String> = None;
+    let mut inline_str: Option<SharedStringEntry> = None;
+    let mut formula: Option<ParsedCellFormula> = None;
+    let mut buf = Vec::new();
+
+    loop {
+        buf.clear();
+        match reader
+            .read_event_into(&mut buf)
+            .map_err(|e| IoError::Xml(e.to_string()))?
+        {
+            Event::Start(e) => match e.local_name().as_ref() {
+                "f" => {
+                    formula = parse_f_tag(reader, &e, false)?;
+                }
+                "v" => {
+                    raw_v = Some(read_element_text(reader, &e)?);
+                }
+                "is" => {
+                    inline_str = Some(parse_string_item(reader, &stylesheet.palette, "is")?);
+                }
+                _ => skip_element(reader, &e)?,
+            },
+            Event::Empty(e) => match e.local_name().as_ref() {
+                "f" => {
+                    formula = parse_f_tag(reader, &e, true)?;
+                }
+                "v" => {
+                    raw_v = Some(String::new());
+                }
+                "is" => {
+                    inline_str = Some(SharedStringEntry {
+                        plain: String::new(),
+                        runs: None,
+                    });
+                }
+                _ => {}
+            },
+            Event::End(e) if e.local_name().as_ref() == "c" => break,
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+
+    // Decode cell value according to `t` attribute:
+    // CRITICAL RULE #4 & ReoGrid `NOTICE.md` (2026-12-23):
+    // `t="str"` and `t="inlineStr"` / `t="s"` MUST NEVER be coerced through a number parser!
+    // Strings with leading zeros such as `"0518431563"` stay `CellValue::Text` verbatim!
+    let mut rich_runs = None;
+    let mut had_cached_value = false;
+
+    let value = match cell_type.as_deref() {
+        Some("inlineStr" | "is") => {
+            if let Some(entry) = inline_str {
+                had_cached_value = true;
+                rich_runs = entry.runs;
+                let sid = wb
+                    .strings
+                    .try_intern(&entry.plain)
+                    .map_err(|e| IoError::Model(e.to_string()))?;
+                CellValue::Text(sid)
+            } else if let Some(v) = raw_v {
+                had_cached_value = true;
+                let unescaped = unescape_openxml_xstring(&v);
+                let sid = wb
+                    .strings
+                    .try_intern(&unescaped)
+                    .map_err(|e| IoError::Model(e.to_string()))?;
+                CellValue::Text(sid)
+            } else {
+                CellValue::Empty
+            }
+        }
+        Some("str") => match raw_v {
+            Some(v) => {
+                had_cached_value = true;
+                let unescaped = unescape_openxml_xstring(&v);
+                let sid = wb
+                    .strings
+                    .try_intern(&unescaped)
+                    .map_err(|e| IoError::Model(e.to_string()))?;
+                CellValue::Text(sid)
+            }
+            None => CellValue::Empty,
+        },
+        Some("s") => match raw_v {
+            Some(v) if !v.trim().is_empty() => {
+                let idx = v.trim().parse::<usize>().map_err(|_| {
+                    IoError::InvalidSpreadsheetStructure(format!("invalid SST index {v:?}"))
+                })?;
+                let entry = sst.get(idx).ok_or_else(|| {
+                    IoError::InvalidSpreadsheetStructure(format!(
+                        "SST index {idx} out of bounds (len={})",
+                        sst.len()
+                    ))
+                })?;
+                had_cached_value = true;
+                rich_runs = entry.runs.clone();
+                let sid = wb
+                    .strings
+                    .try_intern(&entry.plain)
+                    .map_err(|e| IoError::Model(e.to_string()))?;
+                CellValue::Text(sid)
+            }
+            _ => CellValue::Empty,
+        },
+        Some("b") => match raw_v {
+            Some(v) if !v.trim().is_empty() => {
+                had_cached_value = true;
+                CellValue::Bool(parse_xml_bool(&v))
+            }
+            _ => CellValue::Empty,
+        },
+        Some("e") => match raw_v {
+            Some(v) if !v.trim().is_empty() => {
+                had_cached_value = true;
+                CellValue::Error(CellError::parse(&v).unwrap_or(CellError::Value))
+            }
+            _ => CellValue::Empty,
+        },
+        Some("d") => match raw_v {
+            Some(v) if !v.trim().is_empty() => {
+                had_cached_value = true;
+                if let Some(serial) = parse_date_input(&v, wb.date_system_1904) {
+                    CellValue::from_f64(serial)
+                } else {
+                    let sid = wb
+                        .strings
+                        .try_intern(&v)
+                        .map_err(|e| IoError::Model(e.to_string()))?;
+                    CellValue::Text(sid)
+                }
+            }
+            _ => CellValue::Empty,
+        },
+        Some("n") | None => match raw_v {
+            Some(v) if !v.trim().is_empty() => {
+                had_cached_value = true;
+                if let Ok(num) = v.trim().parse::<f64>() {
+                    CellValue::from_f64(num)
+                } else if let Some(err) = CellError::parse(v.trim()) {
+                    CellValue::Error(err)
+                } else if cell_type.is_none() {
+                    let sid = wb
+                        .strings
+                        .try_intern(&v)
+                        .map_err(|e| IoError::Model(e.to_string()))?;
+                    CellValue::Text(sid)
+                } else {
+                    CellValue::Error(CellError::Value)
+                }
+            }
+            _ => CellValue::Empty,
+        },
+        Some(_) => match raw_v {
+            Some(v) if !v.is_empty() => {
+                had_cached_value = true;
+                let sid = wb
+                    .strings
+                    .try_intern(&v)
+                    .map_err(|e| IoError::Model(e.to_string()))?;
+                CellValue::Text(sid)
+            }
+            _ => CellValue::Empty,
+        },
+    };
+
+    Ok(ParsedRowCell {
+        v_col,
+        style,
+        value,
+        had_cached_value,
+        rich_runs,
+        formula,
+        is_xldapr_cm,
+        non_xldapr_cm,
+        vm,
+    })
+}
+
+fn parse_f_tag(
+    reader: &mut Reader<&[u8]>,
+    e: &BytesStart<'_>,
+    is_empty_tag: bool,
+) -> Result<Option<ParsedCellFormula>, IoError> {
+    let f_type = attr_local(e, "t")?;
+    let si_opt = attr_local(e, "si")?.and_then(|s| s.trim().parse::<u32>().ok());
+    let ref_rect = attr_local(e, "ref")?.and_then(|r| parse_a1_range_or_cell(&r));
+
+    let raw_xml = if is_empty_tag {
+        String::new()
+    } else {
+        read_element_text(reader, e)?
+    };
+
+    match f_type.as_deref() {
+        Some("shared") => {
+            let Some(si) = si_opt else {
+                if raw_xml.trim().is_empty() {
+                    return Ok(None);
+                }
+                return Ok(Some(ParsedCellFormula::Normal {
+                    raw_xml,
+                    array_ref: ref_rect,
+                    is_array_tag: false,
+                }));
+            };
+            if !raw_xml.trim().is_empty() {
+                Ok(Some(ParsedCellFormula::SharedMaster { si, raw_xml }))
+            } else {
+                Ok(Some(ParsedCellFormula::SharedSlave { si }))
+            }
+        }
+        Some("array") => {
+            if raw_xml.trim().is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(ParsedCellFormula::Normal {
+                    raw_xml,
+                    array_ref: ref_rect,
+                    is_array_tag: true,
+                }))
+            }
+        }
+        _ => {
+            if raw_xml.trim().is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(ParsedCellFormula::Normal {
+                    raw_xml,
+                    array_ref: ref_rect,
+                    is_array_tag: false,
+                }))
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_worksheet_row(
+    wb: &mut Workbook,
+    sheet_id: SheetId,
+    v_row: u32,
+    row_cells: &mut [ParsedRowCell],
+    opts: &LoadOptions,
+    shared_masters: &mut HashMap<u32, SharedFormulaMaster>,
+    pending_slaves: &mut Vec<PendingSharedSlave>,
+    next_formula_id: &mut u32,
+    all_formulas: &mut Vec<DeferredFormula>,
+    preserved_cell_meta: &mut Vec<PreservedCellMeta>,
+    dense_nums: &mut Vec<f64>,
+    opt_dense_nums: &mut Vec<Option<f64>>,
+) -> Result<(), IoError> {
+    if row_cells.is_empty() {
+        return Ok(());
+    }
+
+    row_cells.sort_by_key(|c| c.v_col);
+    let min_col = row_cells.first().map_or(0, |c| c.v_col);
+    let max_col = row_cells.last().map_or(0, |c| c.v_col);
+
+    // Preserve any non-`XLDAPR` `cm` and/or `vm` attributes (e.g. Excel 365 Rich Data) keyed by
+    // stable `(SheetId, RowId, ColId)` even if the row uses the `DenseNumericRow` fast-path!
+    if row_cells
+        .iter()
+        .any(|c| c.non_xldapr_cm.is_some() || c.vm.is_some())
+    {
+        let sh = sheet_mut_or_err(wb, sheet_id)?;
+        sh.ensure_grid_size(v_row + 1, max_col + 1)
+            .map_err(|e| IoError::Model(e.to_string()))?;
+        if let Some(rid) = sh.rows.id_at(v_row) {
+            for c in row_cells.iter() {
+                if c.non_xldapr_cm.is_some() || c.vm.is_some() {
+                    if let Some(cid) = sh.cols.id_at(c.v_col) {
+                        let was_empty_on_import = c.value.is_empty()
+                            && c.formula.is_none()
+                            && c.rich_runs.is_none();
+                        preserved_cell_meta.push(PreservedCellMeta {
+                            sheet_id,
+                            row_id: rid,
+                            col_id: cid,
+                            non_xldapr_cm: c.non_xldapr_cm,
+                            vm: c.vm,
+                            was_empty_on_import,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Check if this row qualifies for the `DenseNumericRow` fast-path:
+    // Every populated cell on the row must be a finite `CellValue::Number`, default style (`StyleId::DEFAULT`),
+    // with no formula and no rich text!
+    let eligible_dense = row_cells.iter().all(|c| {
+        c.style.is_default()
+            && c.formula.is_none()
+            && c.rich_runs.is_none()
+            && matches!(c.value, CellValue::Number(n) if n.is_finite())
+    });
+
+    if eligible_dense {
+        let span_len = (max_col - min_col + 1) as usize;
+
+        // Ensure dense bitmask storage isn't wasted on ultra-wide empty gaps (e.g. col 0 and col 5000).
+        if span_len <= row_cells.len().saturating_mul(4) {
+            let sh = sheet_mut_or_err(wb, sheet_id)?;
+            sh.ensure_grid_size(v_row + 1, max_col + 1)
+                .map_err(|e| IoError::Model(e.to_string()))?;
+            let rid = sh
+                .rows
+                .id_at(v_row)
+                .ok_or_else(|| IoError::Model(format!("missing RowId at row {v_row}")))?;
+
+            if span_len == row_cells.len() {
+                dense_nums.clear();
+                dense_nums.reserve(span_len);
+                for c in row_cells.iter() {
+                    if let CellValue::Number(n) = c.value {
+                        dense_nums.push(n);
+                    }
+                }
+                sh.try_bulk_load_row_numbers(rid, min_col, dense_nums)
+                    .map_err(|e| IoError::Model(e.to_string()))?;
+            } else {
+                opt_dense_nums.clear();
+                opt_dense_nums.resize(span_len, None);
+                for c in row_cells.iter() {
+                    if let CellValue::Number(n) = c.value {
+                        opt_dense_nums[(c.v_col - min_col) as usize] = Some(n);
+                    }
+                }
+                sh.try_bulk_load_row_optional_numbers(rid, min_col, opt_dense_nums)
+                    .map_err(|e| IoError::Model(e.to_string()))?;
+            }
+            return Ok(());
+        }
+    }
+
+    // General sparse path (mixed values, styles, formulas, rich-text runs).
+    let sh = sheet_mut_or_err(wb, sheet_id)?;
+    sh.ensure_grid_size(v_row + 1, max_col + 1)
+        .map_err(|e| IoError::Model(e.to_string()))?;
+    let rid = sh
+        .rows
+        .id_at(v_row)
+        .ok_or_else(|| IoError::Model(format!("missing RowId at row {v_row}")))?;
+
+    for c in row_cells.iter_mut() {
+        let Some(cid) = sh.cols.id_at(c.v_col) else {
+            continue;
+        };
+        let coord = CellCoord::new(sheet_id, rid, cid);
+
+        let assigned_fid = match c.formula.take() {
+            None => None,
+            Some(ParsedCellFormula::Normal {
+                raw_xml,
+                array_ref,
+                is_array_tag,
+            }) => {
+                let fid = FormulaId(*next_formula_id);
+                *next_formula_id = next_formula_id.saturating_add(1);
+                let clean = strip_openxml_formula_prefixes(&raw_xml);
+                let is_dyn = c.is_xldapr_cm;
+                let effective_array_ref = if is_array_tag {
+                    Some(
+                        array_ref.unwrap_or_else(|| {
+                            VisualRect::normalized(v_row, c.v_col, v_row, c.v_col)
+                        }),
+                    )
+                } else {
+                    array_ref
+                };
+                all_formulas.push(DeferredFormula {
+                    coord,
+                    formula_id: fid,
+                    formula: clean,
+                    raw_xml_formula: raw_xml,
+                    is_dynamic_array: is_dyn,
+                    array_ref: effective_array_ref,
+                    shared_group_index: None,
+                    needs_recalc: opts.recalculate_on_load || !c.had_cached_value,
+                });
+                Some(fid)
+            }
+            Some(ParsedCellFormula::SharedMaster { si, raw_xml }) => {
+                shared_masters.insert(
+                    si,
+                    SharedFormulaMaster {
+                        master_pos: (v_row, c.v_col),
+                        raw_xml_formula: raw_xml.clone(),
+                    },
+                );
+                let fid = FormulaId(*next_formula_id);
+                *next_formula_id = next_formula_id.saturating_add(1);
+                let clean = strip_openxml_formula_prefixes(&raw_xml);
+                all_formulas.push(DeferredFormula {
+                    coord,
+                    formula_id: fid,
+                    formula: clean,
+                    raw_xml_formula: raw_xml,
+                    is_dynamic_array: c.is_xldapr_cm,
+                    array_ref: None,
+                    shared_group_index: Some(si),
+                    needs_recalc: opts.recalculate_on_load || !c.had_cached_value,
+                });
+                Some(fid)
+            }
+            Some(ParsedCellFormula::SharedSlave { si }) => {
+                pending_slaves.push(PendingSharedSlave {
+                    shared_index: si,
+                    slave_pos: (v_row, c.v_col),
+                    coord,
+                    had_cached_value: c.had_cached_value,
+                });
+                None
+            }
+        };
+
+        sh.set_cell(rid, cid, c.value.clone(), assigned_fid, c.style);
+        if let Some(runs) = c.rich_runs.take() {
+            sh.set_rich_text(rid, cid, Some(runs));
+        }
+    }
+
+    Ok(())
+}
+
+pub(crate) fn parse_a1_range_or_cell(s: &str) -> Option<VisualRect> {
+    let trimmed = s.trim();
+    if let Some((a, b)) = trimmed.split_once(':') {
+        let (r1, c1, _, _) = parse_a1_cell(a.trim())?;
+        let (r2, c2, _, _) = parse_a1_cell(b.trim())?;
+        Some(VisualRect::normalized(r1, c1, r2, c2))
+    } else {
+        let (r, c, _, _) = parse_a1_cell(trimmed)?;
+        Some(VisualRect::normalized(r, c, r, c))
+    }
+}
+
+fn ensure_stable_range(sh: &mut SheetStore, rect: VisualRect) -> Result<StableRange, IoError> {
+    sh.ensure_grid_size(rect.bottom_row + 1, rect.right_col + 1)
+        .map_err(|e| IoError::Model(e.to_string()))?;
+    let top = sh
+        .rows
+        .id_at(rect.top_row)
+        .ok_or_else(|| IoError::Model("missing top RowId".to_string()))?;
+    let left = sh
+        .cols
+        .id_at(rect.left_col)
+        .ok_or_else(|| IoError::Model("missing left ColId".to_string()))?;
+    let bot = sh
+        .rows
+        .id_at(rect.bottom_row)
+        .ok_or_else(|| IoError::Model("missing bottom RowId".to_string()))?;
+    let right = sh
+        .cols
+        .id_at(rect.right_col)
+        .ok_or_else(|| IoError::Model("missing right ColId".to_string()))?;
+    Ok(StableRange::new(top, left, bot, right))
+}
+
+fn parse_sqref_ranges(sh: &mut SheetStore, sqref: &str) -> Result<Vec<StableRange>, IoError> {
+    let mut out = Vec::new();
+    for tok in sqref.split_whitespace() {
+        if let Some(rect) = parse_a1_range_or_cell(tok) {
+            out.push(ensure_stable_range(sh, rect)?);
+        }
+    }
+    Ok(out)
+}
+
+fn parse_merge_cells_section(
+    reader: &mut Reader<&[u8]>,
+    out_merges: &mut Vec<VisualRect>,
+) -> Result<(), IoError> {
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader
+            .read_event_into(&mut buf)
+            .map_err(|e| IoError::Xml(e.to_string()))?
+        {
+            Event::Start(e) if e.local_name().as_ref() == "mergeCell" => {
+                if let Some(r) = attr_local(&e, "ref")? {
+                    if let Some(rect) = parse_a1_range_or_cell(&r) {
+                        out_merges.push(rect);
+                    }
+                }
+                skip_element(reader, &e)?;
+            }
+            Event::Empty(e) if e.local_name().as_ref() == "mergeCell" => {
+                if let Some(r) = attr_local(&e, "ref")? {
+                    if let Some(rect) = parse_a1_range_or_cell(&r) {
+                        out_merges.push(rect);
+                    }
+                }
+            }
+            Event::End(e) if e.local_name().as_ref() == "mergeCells" => break,
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn apply_empty_auto_filter(
+    e: &BytesStart<'_>,
+    wb: &mut Workbook,
+    sheet_id: SheetId,
+) -> Result<(), IoError> {
+    if let Some(r) = attr_local(e, "ref")? {
+        if let Some(rect) = parse_a1_range_or_cell(&r) {
+            let sh = sheet_mut_or_err(wb, sheet_id)?;
+            let range = ensure_stable_range(sh, rect)?;
+            sh.auto_filter = Some(AutoFilterState {
+                range,
+                column_filters: Vec::new(),
+                sort_specs: Vec::new(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn parse_auto_filter_section(
+    reader: &mut Reader<&[u8]>,
+    start: &BytesStart<'_>,
+    wb: &mut Workbook,
+    sheet_id: SheetId,
+) -> Result<(), IoError> {
+    let Some(ref_str) = attr_local(start, "ref")? else {
+        return skip_element(reader, start);
+    };
+    let Some(rect) = parse_a1_range_or_cell(&ref_str) else {
+        return skip_element(reader, start);
+    };
+
+    let range = {
+        let sh = sheet_mut_or_err(wb, sheet_id)?;
+        ensure_stable_range(sh, rect)?
+    };
+
+    let mut column_filters: Vec<ColumnFilter> = Vec::new();
+    let mut sort_specs: Vec<SortSpec> = Vec::new();
+    let mut buf = Vec::new();
+
+    loop {
+        buf.clear();
+        match reader
+            .read_event_into(&mut buf)
+            .map_err(|e| IoError::Xml(e.to_string()))?
+        {
+            Event::Start(e) => match e.local_name().as_ref() {
+                "filterColumn" => {
+                    let col_offset = attr_local(&e, "colId")?
+                        .and_then(|s| s.trim().parse::<u32>().ok())
+                        .unwrap_or(0);
+                    let target_vcol = rect.left_col.saturating_add(col_offset);
+                    let cid_opt = {
+                        let sh = sheet_mut_or_err(wb, sheet_id)?;
+                        let _ = sh.cols.try_ensure_len(target_vcol + 1);
+                        sh.cols.id_at(target_vcol)
+                    };
+                    let kind_opt = parse_filter_column_inner(reader)?;
+                    if let (Some(cid), Some(kind)) = (cid_opt, kind_opt) {
+                        column_filters.push(ColumnFilter { col: cid, kind });
+                    }
+                }
+                "sortState" => {
+                    parse_sort_state_inner(reader, wb, sheet_id, &mut sort_specs)?;
+                }
+                _ => skip_element(reader, &e)?,
+            },
+            Event::End(e) if e.local_name().as_ref() == "autoFilter" => break,
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+
+    sheet_mut_or_err(wb, sheet_id)?.auto_filter = Some(AutoFilterState {
+        range,
+        column_filters,
+        sort_specs,
+    });
+    Ok(())
+}
+
+fn parse_filter_column_inner(
+    reader: &mut Reader<&[u8]>,
+) -> Result<Option<ColumnFilterKind>, IoError> {
+    let mut allowed = HashSet::new();
+    let mut include_blanks = false;
+    let mut saw_filters = false;
+    let mut buf = Vec::new();
+
+    loop {
+        buf.clear();
+        match reader
+            .read_event_into(&mut buf)
+            .map_err(|e| IoError::Xml(e.to_string()))?
+        {
+            Event::Start(e) => match e.local_name().as_ref() {
+                "filters" => {
+                    saw_filters = true;
+                    if let Some(bl) = attr_local(&e, "blank")? {
+                        include_blanks = parse_xml_bool(&bl);
+                    }
+                }
+                "filter" => {
+                    saw_filters = true;
+                    if let Some(v) = attr_local(&e, "val")? {
+                        allowed.insert(v);
+                    }
+                    skip_element(reader, &e)?;
+                }
+                _ => skip_element(reader, &e)?,
+            },
+            Event::Empty(e) => match e.local_name().as_ref() {
+                "filters" => {
+                    saw_filters = true;
+                    if let Some(bl) = attr_local(&e, "blank")? {
+                        include_blanks = parse_xml_bool(&bl);
+                    }
+                }
+                "filter" => {
+                    saw_filters = true;
+                    if let Some(v) = attr_local(&e, "val")? {
+                        allowed.insert(v);
+                    }
+                }
+                _ => {}
+            },
+            Event::End(e) if e.local_name().as_ref() == "filterColumn" => break,
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+
+    if saw_filters {
+        Ok(Some(ColumnFilterKind::Values {
+            allowed,
+            include_blanks,
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
+fn parse_sort_state_inner(
+    reader: &mut Reader<&[u8]>,
+    wb: &mut Workbook,
+    sheet_id: SheetId,
+    sort_specs: &mut Vec<SortSpec>,
+) -> Result<(), IoError> {
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader
+            .read_event_into(&mut buf)
+            .map_err(|e| IoError::Xml(e.to_string()))?
+        {
+            Event::Start(e) if e.local_name().as_ref() == "sortCondition" => {
+                apply_sort_condition(&e, wb, sheet_id, sort_specs)?;
+                skip_element(reader, &e)?;
+            }
+            Event::Empty(e) if e.local_name().as_ref() == "sortCondition" => {
+                apply_sort_condition(&e, wb, sheet_id, sort_specs)?;
+            }
+            Event::End(e) if e.local_name().as_ref() == "sortState" => break,
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn apply_sort_condition(
+    e: &BytesStart<'_>,
+    wb: &mut Workbook,
+    sheet_id: SheetId,
+    sort_specs: &mut Vec<SortSpec>,
+) -> Result<(), IoError> {
+    let desc = attr_local(e, "descending")?
+        .as_deref()
+        .map(parse_xml_bool)
+        .unwrap_or(false);
+    if let Some(r) = attr_local(e, "ref")? {
+        if let Some(rect) = parse_a1_range_or_cell(&r) {
+            let sh = sheet_mut_or_err(wb, sheet_id)?;
+            let _ = sh.cols.try_ensure_len(rect.left_col + 1);
+            if let Some(cid) = sh.cols.id_at(rect.left_col) {
+                sort_specs.push(SortSpec {
+                    col: cid,
+                    order: if desc {
+                        SortOrder::Descending
+                    } else {
+                        SortOrder::Ascending
+                    },
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_data_validations_section(
+    reader: &mut Reader<&[u8]>,
+    wb: &mut Workbook,
+    sheet_id: SheetId,
+) -> Result<(), IoError> {
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader
+            .read_event_into(&mut buf)
+            .map_err(|e| IoError::Xml(e.to_string()))?
+        {
+            Event::Start(e) if e.local_name().as_ref() == "dataValidation" => {
+                if let Some(rule) = parse_single_data_validation(reader, &e, false, wb, sheet_id)? {
+                    sheet_mut_or_err(wb, sheet_id)?.data_validations.push(rule);
+                }
+            }
+            Event::Empty(e) if e.local_name().as_ref() == "dataValidation" => {
+                if let Some(rule) = parse_single_data_validation(reader, &e, true, wb, sheet_id)? {
+                    sheet_mut_or_err(wb, sheet_id)?.data_validations.push(rule);
+                }
+            }
+            Event::End(e) if e.local_name().as_ref() == "dataValidations" => break,
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn parse_single_data_validation(
+    reader: &mut Reader<&[u8]>,
+    e: &BytesStart<'_>,
+    is_empty: bool,
+    wb: &mut Workbook,
+    sheet_id: SheetId,
+) -> Result<Option<DataValidationRule>, IoError> {
+    let sqref = attr_local(e, "sqref")?.unwrap_or_default();
+    let v_type = attr_local(e, "type")?;
+    let operator = parse_comparison_operator(attr_local(e, "operator")?.as_deref());
+    let allow_blank = attr_local(e, "allowBlank")?
+        .as_deref()
+        .map(parse_xml_bool)
+        .unwrap_or(false);
+    // Note: in OpenXML, `showDropDown="1"` bizarrely means **HIDE** the dropdown arrow!
+    let hide_dropdown = attr_local(e, "showDropDown")?
+        .as_deref()
+        .map(parse_xml_bool)
+        .unwrap_or(false);
+    let show_input_message = attr_local(e, "showInputMessage")?
+        .as_deref()
+        .map(parse_xml_bool)
+        .unwrap_or(false);
+    let show_error_message = attr_local(e, "showErrorMessage")?
+        .as_deref()
+        .map(parse_xml_bool)
+        .unwrap_or(false);
+    let error_style = match attr_local(e, "errorStyle")?.as_deref() {
+        Some("warning") => ValidationErrorStyle::Warning,
+        Some("information") => ValidationErrorStyle::Information,
+        _ => ValidationErrorStyle::Stop,
+    };
+    let prompt_title = attr_local(e, "promptTitle")?;
+    let prompt_message = attr_local(e, "prompt")?;
+    let error_title = attr_local(e, "errorTitle")?;
+    let error_message = attr_local(e, "error")?;
+
+    let mut formula1 = String::new();
+    let mut formula2: Option<String> = None;
+
+    if !is_empty {
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match reader
+                .read_event_into(&mut buf)
+                .map_err(|err| IoError::Xml(err.to_string()))?
+            {
+                Event::Start(inner) => match inner.local_name().as_ref() {
+                    "formula1" => {
+                        formula1 = strip_openxml_formula_prefixes(&read_element_text(reader, &inner)?);
+                    }
+                    "formula2" => {
+                        let f2 = strip_openxml_formula_prefixes(&read_element_text(reader, &inner)?);
+                        if !f2.is_empty() {
+                            formula2 = Some(f2);
+                        }
+                    }
+                    _ => skip_element(reader, &inner)?,
+                },
+                Event::End(end) if end.local_name().as_ref() == "dataValidation" => break,
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+    }
+
+    let ranges = {
+        let sh = sheet_mut_or_err(wb, sheet_id)?;
+        parse_sqref_ranges(sh, &sqref)?
+    };
+    if ranges.is_empty() {
+        return Ok(None);
+    }
+
+    let kind = match v_type.as_deref() {
+        Some("list") => DataValidationKind::List {
+            source: formula1,
+            show_dropdown: !hide_dropdown,
+        },
+        Some("whole") => DataValidationKind::Whole {
+            operator,
+            formula1,
+            formula2,
+        },
+        Some("decimal") => DataValidationKind::Decimal {
+            operator,
+            formula1,
+            formula2,
+        },
+        Some("date" | "time") => DataValidationKind::Date {
+            operator,
+            formula1,
+            formula2,
+        },
+        Some("custom") => DataValidationKind::Custom { formula: formula1 },
+        _ => return Ok(None),
+    };
+
+    Ok(Some(DataValidationRule {
+        ranges,
+        kind,
+        allow_blank,
+        show_input_message,
+        prompt_title,
+        prompt_message,
+        show_error_message,
+        error_style,
+        error_title,
+        error_message,
+    }))
+}
+
+pub(crate) fn parse_comparison_operator(op: Option<&str>) -> ComparisonOperator {
+    match op {
+        None | Some("between") => ComparisonOperator::Between,
+        Some("notBetween") => ComparisonOperator::NotBetween,
+        Some("equal") => ComparisonOperator::Equal,
+        Some("notEqual") => ComparisonOperator::NotEqual,
+        Some("greaterThan") => ComparisonOperator::GreaterThan,
+        Some("lessThan") => ComparisonOperator::LessThan,
+        Some("greaterThanOrEqual") => ComparisonOperator::GreaterOrEqual,
+        Some("lessThanOrEqual") => ComparisonOperator::LessOrEqual,
+        Some(_) => ComparisonOperator::Between,
+    }
+}
+
+fn parse_conditional_formatting_section(
+    reader: &mut Reader<&[u8]>,
+    start: &BytesStart<'_>,
+    wb: &mut Workbook,
+    sheet_id: SheetId,
+    stylesheet: &ParsedStylesheet,
+) -> Result<(), IoError> {
+    let sqref = attr_local(start, "sqref")?.unwrap_or_default();
+    let ranges = {
+        let sh = sheet_mut_or_err(wb, sheet_id)?;
+        parse_sqref_ranges(sh, &sqref)?
+    };
+
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader
+            .read_event_into(&mut buf)
+            .map_err(|e| IoError::Xml(e.to_string()))?
+        {
+            Event::Start(e) if e.local_name().as_ref() == "cfRule" => {
+                if let Some(rule) = parse_cf_rule(reader, &e, false, &ranges, stylesheet)? {
+                    sheet_mut_or_err(wb, sheet_id)?
+                        .conditional_formats
+                        .push(rule);
+                }
+            }
+            Event::Empty(e) if e.local_name().as_ref() == "cfRule" => {
+                if let Some(rule) = parse_cf_rule(reader, &e, true, &ranges, stylesheet)? {
+                    sheet_mut_or_err(wb, sheet_id)?
+                        .conditional_formats
+                        .push(rule);
+                }
+            }
+            Event::End(e) if e.local_name().as_ref() == "conditionalFormatting" => break,
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn parse_cf_rule(
+    reader: &mut Reader<&[u8]>,
+    e: &BytesStart<'_>,
+    is_empty: bool,
+    ranges: &[StableRange],
+    stylesheet: &ParsedStylesheet,
+) -> Result<Option<ConditionalFormatRule>, IoError> {
+    let rule_type = attr_local(e, "type")?.unwrap_or_default();
+    let priority = attr_local(e, "priority")?
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(1);
+    let stop_if_true = attr_local(e, "stopIfTrue")?
+        .as_deref()
+        .map(parse_xml_bool)
+        .unwrap_or(false);
+    let operator = parse_comparison_operator(attr_local(e, "operator")?.as_deref());
+    let dxf_style = attr_local(e, "dxfId")?
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .and_then(|id| stylesheet.dxfs.get(id).cloned())
+        .unwrap_or_default();
+
+    let mut formulas: Vec<String> = Vec::new();
+    let mut color_scale: Option<ConditionalFormatKind> = None;
+    let mut data_bar: Option<ConditionalFormatKind> = None;
+    let mut icon_set: Option<ConditionalFormatKind> = None;
+
+    if !is_empty {
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match reader
+                .read_event_into(&mut buf)
+                .map_err(|err| IoError::Xml(err.to_string()))?
+            {
+                Event::Start(inner) => match inner.local_name().as_ref() {
+                    "formula" => {
+                        let f = strip_openxml_formula_prefixes(&read_element_text(reader, &inner)?);
+                        formulas.push(f);
+                    }
+                    "colorScale" => {
+                        color_scale = parse_color_scale_inner(reader, &stylesheet.palette)?;
+                    }
+                    "dataBar" => {
+                        data_bar = parse_data_bar_inner(reader, &inner, &stylesheet.palette)?;
+                    }
+                    "iconSet" => {
+                        icon_set = parse_icon_set_inner(reader, &inner)?;
+                    }
+                    _ => skip_element(reader, &inner)?,
+                },
+                Event::End(end) if end.local_name().as_ref() == "cfRule" => break,
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+    }
+
+    if ranges.is_empty() {
+        return Ok(None);
+    }
+
+    let kind = match rule_type.as_str() {
+        "cellIs" => ConditionalFormatKind::CellValue {
+            operator,
+            formula1: formulas.first().cloned().unwrap_or_default(),
+            formula2: formulas.get(1).cloned(),
+            style: dxf_style,
+        },
+        "expression" => ConditionalFormatKind::Formula {
+            formula: formulas.first().cloned().unwrap_or_default(),
+            style: dxf_style,
+        },
+        "colorScale" => match color_scale {
+            Some(k) => k,
+            None => return Ok(None),
+        },
+        "dataBar" => match data_bar {
+            Some(k) => k,
+            None => return Ok(None),
+        },
+        "iconSet" => match icon_set {
+            Some(k) => k,
+            None => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+
+    Ok(Some(ConditionalFormatRule {
+        ranges: ranges.to_vec(),
+        priority,
+        stop_if_true,
+        kind,
+    }))
+}
+
+fn parse_cfvo_tag(e: &BytesStart<'_>) -> Result<(CfValueObject, bool), IoError> {
+    let t = attr_local(e, "type")?.unwrap_or_default();
+    let val_str = attr_local(e, "val")?.unwrap_or_default();
+    let gte = attr_local(e, "gte")?
+        .as_deref()
+        .map(parse_xml_bool)
+        .unwrap_or(true);
+    let obj = match t.as_str() {
+        "min" => CfValueObject::Min,
+        "max" => CfValueObject::Max,
+        "num" => CfValueObject::Number(val_str.trim().parse::<f64>().unwrap_or(0.0)),
+        "percent" => CfValueObject::Percent(val_str.trim().parse::<f64>().unwrap_or(0.0)),
+        "percentile" => CfValueObject::Percentile(val_str.trim().parse::<f64>().unwrap_or(0.0)),
+        "formula" => CfValueObject::Formula(strip_openxml_formula_prefixes(&val_str)),
+        _ => CfValueObject::Min,
+    };
+    Ok((obj, gte))
+}
+
+fn parse_color_scale_inner(
+    reader: &mut Reader<&[u8]>,
+    palette: &ColorPalette,
+) -> Result<Option<ConditionalFormatKind>, IoError> {
+    let mut cfvos = Vec::new();
+    let mut colors = Vec::new();
+    let mut buf = Vec::new();
+
+    loop {
+        buf.clear();
+        match reader
+            .read_event_into(&mut buf)
+            .map_err(|e| IoError::Xml(e.to_string()))?
+        {
+            Event::Start(e) => match e.local_name().as_ref() {
+                "cfvo" => {
+                    cfvos.push(parse_cfvo_tag(&e)?.0);
+                    skip_element(reader, &e)?;
+                }
+                "color" => {
+                    colors.push(palette.resolve_color_tag(&e)?.unwrap_or(0xFFFF_FFFF));
+                    skip_element(reader, &e)?;
+                }
+                _ => skip_element(reader, &e)?,
+            },
+            Event::Empty(e) => match e.local_name().as_ref() {
+                "cfvo" => cfvos.push(parse_cfvo_tag(&e)?.0),
+                "color" => colors.push(palette.resolve_color_tag(&e)?.unwrap_or(0xFFFF_FFFF)),
+                _ => {}
+            },
+            Event::End(e) if e.local_name().as_ref() == "colorScale" => break,
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+
+    if cfvos.len() >= 3 && colors.len() >= 3 {
+        Ok(Some(ConditionalFormatKind::ColorScale {
+            min: (cfvos[0].clone(), colors[0]),
+            mid: Some((cfvos[1].clone(), colors[1])),
+            max: (cfvos[2].clone(), colors[2]),
+        }))
+    } else if cfvos.len() >= 2 && colors.len() >= 2 {
+        Ok(Some(ConditionalFormatKind::ColorScale {
+            min: (cfvos[0].clone(), colors[0]),
+            mid: None,
+            max: (cfvos[1].clone(), colors[1]),
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
+fn parse_data_bar_inner(
+    reader: &mut Reader<&[u8]>,
+    start: &BytesStart<'_>,
+    palette: &ColorPalette,
+) -> Result<Option<ConditionalFormatKind>, IoError> {
+    let show_value = attr_local(start, "showValue")?
+        .as_deref()
+        .map(parse_xml_bool)
+        .unwrap_or(true);
+    let mut cfvos = Vec::new();
+    let mut fill_argb = 0xFF63_8EC6;
+    let mut buf = Vec::new();
+
+    loop {
+        buf.clear();
+        match reader
+            .read_event_into(&mut buf)
+            .map_err(|e| IoError::Xml(e.to_string()))?
+        {
+            Event::Start(e) => match e.local_name().as_ref() {
+                "cfvo" => {
+                    cfvos.push(parse_cfvo_tag(&e)?.0);
+                    skip_element(reader, &e)?;
+                }
+                "color" => {
+                    if let Some(c) = palette.resolve_color_tag(&e)? {
+                        fill_argb = c;
+                    }
+                    skip_element(reader, &e)?;
+                }
+                _ => skip_element(reader, &e)?,
+            },
+            Event::Empty(e) => match e.local_name().as_ref() {
+                "cfvo" => cfvos.push(parse_cfvo_tag(&e)?.0),
+                "color" => {
+                    if let Some(c) = palette.resolve_color_tag(&e)? {
+                        fill_argb = c;
+                    }
+                }
+                _ => {}
+            },
+            Event::End(e) if e.local_name().as_ref() == "dataBar" => break,
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+
+    if cfvos.len() >= 2 {
+        Ok(Some(ConditionalFormatKind::DataBar {
+            min: cfvos[0].clone(),
+            max: cfvos[1].clone(),
+            fill_argb,
+            border_argb: None,
+            negative_fill_argb: None,
+            show_value,
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
+fn parse_icon_set_inner(
+    reader: &mut Reader<&[u8]>,
+    start: &BytesStart<'_>,
+) -> Result<Option<ConditionalFormatKind>, IoError> {
+    let kind = match attr_local(start, "iconSet")?.as_deref() {
+        Some("3TrafficLights1" | "3TrafficLights2") => IconSetKind::TrafficLights3,
+        Some("3Flags") => IconSetKind::Flags3,
+        Some("3Symbols" | "3Symbols2") => IconSetKind::Symbols3,
+        Some("4Arrows" | "4ArrowsGray") => IconSetKind::Arrows4,
+        Some("4Rating") => IconSetKind::Ratings4,
+        Some("4TrafficLights") => IconSetKind::TrafficLights4,
+        Some("5Arrows" | "5ArrowsGray") => IconSetKind::Arrows5,
+        Some("5Quarters") => IconSetKind::Quarters5,
+        Some("5Rating") => IconSetKind::Ratings5,
+        _ => IconSetKind::Arrows3,
+    };
+    let show_value = attr_local(start, "showValue")?
+        .as_deref()
+        .map(parse_xml_bool)
+        .unwrap_or(true);
+    let reverse = attr_local(start, "reverse")?
+        .as_deref()
+        .map(parse_xml_bool)
+        .unwrap_or(false);
+
+    let mut thresholds = Vec::new();
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader
+            .read_event_into(&mut buf)
+            .map_err(|e| IoError::Xml(e.to_string()))?
+        {
+            Event::Start(e) if e.local_name().as_ref() == "cfvo" => {
+                thresholds.push(parse_cfvo_tag(&e)?);
+                skip_element(reader, &e)?;
+            }
+            Event::Empty(e) if e.local_name().as_ref() == "cfvo" => {
+                thresholds.push(parse_cfvo_tag(&e)?);
+            }
+            Event::End(e) if e.local_name().as_ref() == "iconSet" => break,
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+
+    Ok(Some(ConditionalFormatKind::IconSet {
+        kind,
+        thresholds,
+        reverse,
+        show_value,
+    }))
+}
+
+fn parse_hyperlinks_section(
+    reader: &mut Reader<&[u8]>,
+    wb: &mut Workbook,
+    sheet_id: SheetId,
+    hyperlink_targets: &HashMap<&str, &str>,
+) -> Result<(), IoError> {
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader
+            .read_event_into(&mut buf)
+            .map_err(|e| IoError::Xml(e.to_string()))?
+        {
+            Event::Start(e) if e.local_name().as_ref() == "hyperlink" => {
+                apply_hyperlink_tag(&e, wb, sheet_id, hyperlink_targets)?;
+                skip_element(reader, &e)?;
+            }
+            Event::Empty(e) if e.local_name().as_ref() == "hyperlink" => {
+                apply_hyperlink_tag(&e, wb, sheet_id, hyperlink_targets)?;
+            }
+            Event::End(e) if e.local_name().as_ref() == "hyperlinks" => break,
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn apply_hyperlink_tag(
+    e: &BytesStart<'_>,
+    wb: &mut Workbook,
+    sheet_id: SheetId,
+    hyperlink_targets: &HashMap<&str, &str>,
+) -> Result<(), IoError> {
+    let Some(ref_str) = attr_local(e, "ref")? else {
+        return Ok(());
+    };
+    let Some(rect) = parse_a1_range_or_cell(&ref_str) else {
+        return Ok(());
+    };
+    let rel_id = attr_exact(e, "r:id")?.or(attr_local(e, "id")?);
+    let location = attr_local(e, "location")?;
+    let tooltip = attr_local(e, "tooltip")?;
+    let display = attr_local(e, "display")?;
+
+    let target = match rel_id
+        .as_deref()
+        .and_then(|id| hyperlink_targets.get(id).copied())
+    {
+        Some(ext) => ext.to_string(),
+        None => location.clone().unwrap_or_default(),
+    };
+    if target.is_empty() && location.is_none() {
+        return Ok(());
+    }
+
+    let sh = sheet_mut_or_err(wb, sheet_id)?;
+    let (rid, cid) = sh
+        .ensure_cell_ids(rect.top_row, rect.left_col)
+        .map_err(|err| IoError::Model(err.to_string()))?;
+    sh.set_hyperlink(
+        rid,
+        cid,
+        Some(Hyperlink {
+            target,
+            location,
+            tooltip,
+            display,
+        }),
+    );
+    Ok(())
+}
+
+fn apply_print_options(
+    e: &BytesStart<'_>,
+    wb: &mut Workbook,
+    sheet_id: SheetId,
+) -> Result<(), IoError> {
+    let ps = &mut sheet_mut_or_err(wb, sheet_id)?.page_setup;
+    if let Some(v) = attr_local(e, "gridLines")? {
+        ps.print_gridlines = parse_xml_bool(&v);
+    }
+    if let Some(v) = attr_local(e, "headings")? {
+        ps.print_headings = parse_xml_bool(&v);
+    }
+    if let Some(v) = attr_local(e, "horizontalCentered")? {
+        ps.center_horizontally = parse_xml_bool(&v);
+    }
+    if let Some(v) = attr_local(e, "verticalCentered")? {
+        ps.center_vertically = parse_xml_bool(&v);
+    }
+    Ok(())
+}
+
+fn apply_page_margins(
+    e: &BytesStart<'_>,
+    wb: &mut Workbook,
+    sheet_id: SheetId,
+) -> Result<(), IoError> {
+    let m = &mut sheet_mut_or_err(wb, sheet_id)?.page_setup.margins;
+    if let Some(v) = attr_local(e, "left")?.and_then(|s| s.trim().parse::<f64>().ok()) {
+        if v.is_finite() && v >= 0.0 {
+            m.left_in = v;
+        }
+    }
+    if let Some(v) = attr_local(e, "right")?.and_then(|s| s.trim().parse::<f64>().ok()) {
+        if v.is_finite() && v >= 0.0 {
+            m.right_in = v;
+        }
+    }
+    if let Some(v) = attr_local(e, "top")?.and_then(|s| s.trim().parse::<f64>().ok()) {
+        if v.is_finite() && v >= 0.0 {
+            m.top_in = v;
+        }
+    }
+    if let Some(v) = attr_local(e, "bottom")?.and_then(|s| s.trim().parse::<f64>().ok()) {
+        if v.is_finite() && v >= 0.0 {
+            m.bottom_in = v;
+        }
+    }
+    if let Some(v) = attr_local(e, "header")?.and_then(|s| s.trim().parse::<f64>().ok()) {
+        if v.is_finite() && v >= 0.0 {
+            m.header_in = v;
+        }
+    }
+    if let Some(v) = attr_local(e, "footer")?.and_then(|s| s.trim().parse::<f64>().ok()) {
+        if v.is_finite() && v >= 0.0 {
+            m.footer_in = v;
+        }
+    }
+    Ok(())
+}
+
+fn apply_page_setup_tag(
+    e: &BytesStart<'_>,
+    wb: &mut Workbook,
+    sheet_id: SheetId,
+) -> Result<(), IoError> {
+    let ps = &mut sheet_mut_or_err(wb, sheet_id)?.page_setup;
+    if let Some(code) = attr_local(e, "paperSize")?.and_then(|s| s.trim().parse::<u16>().ok()) {
+        if let Some(paper) = PaperSize::from_openxml_code(code) {
+            ps.paper_size = paper;
+        }
+    }
+    if let Some(orient) = attr_local(e, "orientation")? {
+        ps.orientation = if orient.eq_ignore_ascii_case("landscape") {
+            PageOrientation::Landscape
+        } else {
+            PageOrientation::Portrait
+        };
+    }
+    if let Some(scale) = attr_local(e, "scale")?.and_then(|s| s.trim().parse::<u16>().ok()) {
+        ps.scale_percent = scale.clamp(10, 400);
+    }
+    if let Some(ftw) = attr_local(e, "fitToWidth")?.and_then(|s| s.trim().parse::<u16>().ok()) {
+        ps.fit_to_width = if ftw == 0 { None } else { Some(ftw) };
+    }
+    if let Some(fth) = attr_local(e, "fitToHeight")?.and_then(|s| s.trim().parse::<u16>().ok()) {
+        ps.fit_to_height = if fth == 0 { None } else { Some(fth) };
+    }
+    if let Some(po) = attr_local(e, "pageOrder")? {
+        ps.page_order = if po.eq_ignore_ascii_case("overThenDown") {
+            PageOrder::OverThenDown
+        } else {
+            PageOrder::DownThenOver
+        };
+    }
+    if let Some(bw) = attr_local(e, "blackAndWhite")? {
+        ps.black_and_white = parse_xml_bool(&bw);
+    }
+    Ok(())
+}
+
+fn parse_header_footer_section(
+    reader: &mut Reader<&[u8]>,
+    start: &BytesStart<'_>,
+    wb: &mut Workbook,
+    sheet_id: SheetId,
+) -> Result<(), IoError> {
+    let different_odd_even = attr_local(start, "differentOddEven")?
+        .as_deref()
+        .map(parse_xml_bool)
+        .unwrap_or(false);
+    let different_first = attr_local(start, "differentFirst")?
+        .as_deref()
+        .map(parse_xml_bool)
+        .unwrap_or(false);
+
+    let mut odd_header = None;
+    let mut odd_footer = None;
+    let mut even_header = None;
+    let mut even_footer = None;
+    let mut first_header = None;
+    let mut first_footer = None;
+
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader
+            .read_event_into(&mut buf)
+            .map_err(|e| IoError::Xml(e.to_string()))?
+        {
+            Event::Start(e) => match e.local_name().as_ref() {
+                "oddHeader" => odd_header = Some(read_element_text(reader, &e)?),
+                "oddFooter" => odd_footer = Some(read_element_text(reader, &e)?),
+                "evenHeader" => even_header = Some(read_element_text(reader, &e)?),
+                "evenFooter" => even_footer = Some(read_element_text(reader, &e)?),
+                "firstHeader" => first_header = Some(read_element_text(reader, &e)?),
+                "firstFooter" => first_footer = Some(read_element_text(reader, &e)?),
+                _ => skip_element(reader, &e)?,
+            },
+            Event::End(e) if e.local_name().as_ref() == "headerFooter" => break,
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+
+    let hf = &mut sheet_mut_or_err(wb, sheet_id)?.page_setup.header_footer;
+    hf.different_odd_even = different_odd_even;
+    hf.different_first = different_first;
+    hf.odd_header = odd_header;
+    hf.odd_footer = odd_footer;
+    hf.even_header = even_header;
+    hf.even_footer = even_footer;
+    hf.first_header = first_header;
+    hf.first_footer = first_footer;
+    Ok(())
+}
+
+fn parse_breaks_section(
+    reader: &mut Reader<&[u8]>,
+    end_tag: &str,
+    out_breaks: &mut Vec<u32>,
+) -> Result<(), IoError> {
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader
+            .read_event_into(&mut buf)
+            .map_err(|e| IoError::Xml(e.to_string()))?
+        {
+            Event::Start(e) if e.local_name().as_ref() == "brk" => {
+                if let Some(id_1b) = attr_local(&e, "id")?.and_then(|s| s.trim().parse::<u32>().ok())
+                {
+                    let is_man = attr_local(&e, "man")?
+                        .as_deref()
+                        .map(parse_xml_bool)
+                        .unwrap_or(true);
+                    if is_man && id_1b > 0 {
+                        out_breaks.push(id_1b);
+                    }
+                }
+                skip_element(reader, &e)?;
+            }
+            Event::Empty(e) if e.local_name().as_ref() == "brk" => {
+                if let Some(id_1b) = attr_local(&e, "id")?.and_then(|s| s.trim().parse::<u32>().ok())
+                {
+                    let is_man = attr_local(&e, "man")?
+                        .as_deref()
+                        .map(parse_xml_bool)
+                        .unwrap_or(true);
+                    if is_man && id_1b > 0 {
+                        out_breaks.push(id_1b);
+                    }
+                }
+            }
+            Event::End(e) if e.local_name().as_ref() == end_tag => break,
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    let _ = parse_hex_argb;
+    let _ = unquote_sheet_name;
+    Ok(())
+}
+
+fn apply_print_area_defined_name(wb: &mut Workbook, sheet_id: SheetId, formula: &str) -> bool {
+    let parts = split_top_level_args(formula);
+    if parts.len() != 1 {
+        return false;
+    }
+    let rhs = match parts[0].rfind('!') {
+        Some(pos) => &parts[0][pos + 1..],
+        None => parts[0],
+    };
+    if let Some(rect) = parse_a1_range_or_cell(rhs) {
+        if let Some(sh) = wb.sheet_mut(sheet_id) {
+            if let Ok(sr) = ensure_stable_range(sh, rect) {
+                sh.page_setup.print_area = Some(sr);
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn apply_print_titles_defined_name(wb: &mut Workbook, sheet_id: SheetId, formula: &str) -> bool {
+    let parts = split_top_level_args(formula);
+    if parts.is_empty() {
+        return false;
+    }
+    let mut applied_any = false;
+    for part in parts {
+        let rhs = match part.rfind('!') {
+            Some(pos) => part[pos + 1..].trim(),
+            None => part.trim(),
+        };
+        let Some((a, b)) = rhs.split_once(':') else {
+            return false;
+        };
+        let a_clean = a.trim().trim_start_matches('$');
+        let b_clean = b.trim().trim_start_matches('$');
+
+        if a_clean.bytes().all(|c| c.is_ascii_digit())
+            && b_clean.bytes().all(|c| c.is_ascii_digit())
+        {
+            if let (Ok(r1), Ok(r2)) = (a_clean.parse::<u32>(), b_clean.parse::<u32>()) {
+                if r1 > 0 && r2 >= r1 && r2 <= EXCEL_MAX_ROWS {
+                    if let Some(sh) = wb.sheet_mut(sheet_id) {
+                        if sh.rows.try_ensure_len(r2).is_ok() {
+                            if let (Some(id1), Some(id2)) =
+                                (sh.rows.id_at(r1 - 1), sh.rows.id_at(r2 - 1))
+                            {
+                                sh.page_setup.print_title_rows = Some((id1, id2));
+                                applied_any = true;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            return false;
+        } else if let (Some(c1), Some(c2)) =
+            (col_letters_to_index(a_clean), col_letters_to_index(b_clean))
+        {
+            if c2 >= c1 && c2 < EXCEL_MAX_COLS {
+                if let Some(sh) = wb.sheet_mut(sheet_id) {
+                    if sh.cols.try_ensure_len(c2 + 1).is_ok() {
+                        if let (Some(id1), Some(id2)) = (sh.cols.id_at(c1), sh.cols.id_at(c2)) {
+                            sh.page_setup.print_title_cols = Some((id1, id2));
+                            applied_any = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+            return false;
+        } else {
+            return false;
+        }
+    }
+    let _ = RowId::INVALID;
+    let _ = ColId::INVALID;
+    applied_any
+}

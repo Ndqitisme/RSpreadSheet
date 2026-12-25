@@ -1,0 +1,2330 @@
+//! Formula Abstract Syntax Tree anchored to `StableId` (`RowId` / `ColId` / `SheetId`),
+//! boundary-shrinking range witnesses, external sheet resolver trait, iterative AST walkers/drop,
+//! and round-trip formula formatter (`DisplayLocale` / `OpenXmlXlfn`).
+
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
+use rspreadsheet_locale::{NumberCulture, round_15_significant};
+use rspreadsheet_model::{
+    AxisIndex, CellError, CellValue, ColId, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, RowId, SheetId,
+    SheetStore, StableAxisId, StringInterner, Workbook, col_index_to_letters,
+    excel_names_eq_ignore_case, format_a1, quote_sheet_name,
+};
+
+use crate::xlfn::{
+    is_dynamic_array_function_name, is_volatile_function_name, openxml_function_prefix,
+};
+
+/// Resolves external or cross-workbook sheet names during formula evaluation
+/// (inheriting ReoGrid `NOTICE.md` 2026-10-21: missing sheets evaluate to `#REF!`,
+/// never silently falling back to the formula's own worksheet).
+pub trait SheetReferenceResolver: Send + Sync {
+    /// Looks up an external worksheet and its workbook string interner by unquoted sheet name.
+    fn resolve_sheet<'a>(&'a self, name: &str) -> Option<(&'a SheetStore, &'a StringInterner)>;
+}
+
+/// Axis coordinate bound to a stable `RowId` or `ColId` so concurrent row/column
+/// insertions, deletions, and moves automatically shift A1 addresses without string rewriting.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum BoundAxis<Id> {
+    /// Anchored directly to a live `StableId` on the target worksheet's axis.
+    Live { id: Id, absolute: bool },
+    /// Coordinate beyond the target worksheet's currently materialized sparse axis tail
+    /// at immutable `parse_and_bind(&Workbook)` time. Tracks `anchor_before`, `base_p0_seq`,
+    /// `base_epoch`, and `base_live_p0` so explicit mid-insertions/deletions (including
+    /// `insert_rows_at(..., peer_id = 0)` followed by deleting that row!) shift `visual_idx`
+    /// accurately while pure natural tail appends leave `visual_idx` unchanged.
+    PendingTail {
+        visual_idx: u32,
+        anchor_before: Option<(Id, u32)>,
+        base_p0_seq: u64,
+        base_epoch: u64,
+        base_live_p0: u32,
+        base_other_dead: u32,
+        absolute: bool,
+    },
+    /// Full-column (`D:D`) or full-row (`5:5`) wildcard on the orthogonal axis.
+    WholeAxis,
+    /// Deleted row/column target (`#REF!`).
+    Deleted,
+}
+
+fn max_peer0_seq<Id: StableAxisId>(axis: &AxisIndex<Id>) -> u64 {
+    let mut max_seq = 0u64;
+    for &id in axis.as_slice() {
+        if id.peer_id() == 0 {
+            let s = id.seq();
+            if s > max_seq {
+                max_seq = s;
+            }
+        }
+    }
+    max_seq
+}
+
+fn count_live_peer0_up_to<Id: StableAxisId>(axis: &AxisIndex<Id>, max_seq: u64) -> u32 {
+    let mut cnt = 0u32;
+    for &id in axis.as_slice() {
+        if id.peer_id() == 0 && id.seq() <= max_seq {
+            cnt += 1;
+        }
+    }
+    cnt
+}
+
+/// Returns `(max_minted_peer0_seq, total_dead_other_peers, completely_dead_other_peers)` on `axis`.
+/// Fast `O(len)` zero-allocation scan when `layout_epoch <= 1` (no removals/mid-inserts yet).
+fn probe_minted_watermarks<Id: StableAxisId>(axis: &AxisIndex<Id>) -> (u64, u32, u64) {
+    if axis.layout_epoch() <= 1 {
+        return (max_peer0_seq(axis), 0, 0);
+    }
+    let mut probe = axis.clone();
+    let max_p0 = match probe.try_insert_at(probe.len(), 1, 0) {
+        Ok(ids) => ids[0].seq().saturating_sub(1),
+        Err(_) => max_peer0_seq(axis),
+    };
+
+    let mut live_by_peer: Vec<(u32, u64)> = Vec::new();
+    for &id in axis.as_slice() {
+        let p = id.peer_id();
+        if p != 0 {
+            if let Some(entry) = live_by_peer.iter_mut().find(|(ep, _)| *ep == p) {
+                entry.1 += 1;
+            } else {
+                live_by_peer.push((p, 1));
+            }
+        }
+    }
+    for cand in 1..=16u32 {
+        if !live_by_peer.iter().any(|(ep, _)| *ep == cand) {
+            live_by_peer.push((cand, 0));
+        }
+    }
+
+    let mut total_other_dead = 0u64;
+    let mut completely_dead_other = 0u64;
+    for (p, live_cnt) in live_by_peer {
+        if let Ok(ids) = probe.try_insert_at(probe.len(), 1, p) {
+            let minted = ids[0].seq().saturating_sub(1);
+            if minted > 0 {
+                let dead = minted.saturating_sub(live_cnt);
+                total_other_dead = total_other_dead.saturating_add(dead);
+                if live_cnt == 0 {
+                    completely_dead_other += 1;
+                }
+            }
+        }
+    }
+    (
+        max_p0,
+        u32::try_from(total_other_dead).unwrap_or(u32::MAX),
+        completely_dead_other,
+    )
+}
+
+fn resolve_pending_tail_prefix<Id: StableAxisId>(
+    ax: &AxisIndex<Id>,
+    anchor_before: Option<(Id, u32)>,
+    base_p0_seq: u64,
+) -> (i64, usize, i64) {
+    match anchor_before {
+        Some((anchor_id, old_idx)) => {
+            let old_len = (old_idx as i64) + 1;
+            if let Some(new_idx) = ax.index_of(anchor_id) {
+                (
+                    (new_idx as i64) - (old_idx as i64),
+                    (new_idx + 1) as usize,
+                    old_len,
+                )
+            } else {
+                // Anchor itself was deleted; locate end of surviving prefix (`peer_id == 0 && seq <= base_p0_seq`).
+                let slice = ax.as_slice();
+                let mut last_prefix_pos: Option<usize> = None;
+                for (pos, &id) in slice.iter().enumerate() {
+                    if id.peer_id() == 0 && id.seq() <= base_p0_seq {
+                        last_prefix_pos = Some(pos);
+                    }
+                }
+                let cur_prefix_end = last_prefix_pos.map_or(0, |p| p + 1);
+                (
+                    (cur_prefix_end as i64) - old_len,
+                    cur_prefix_end,
+                    old_len,
+                )
+            }
+        }
+        None => (0i64, 0usize, 0i64),
+    }
+}
+
+impl<Id: StableAxisId> BoundAxis<Id> {
+    /// Binds `visual_idx` against `axis` (if available) within `max_limit`.
+    pub fn bind_on_axis(
+        axis: Option<&AxisIndex<Id>>,
+        visual_idx: u32,
+        absolute: bool,
+        max_limit: u32,
+    ) -> Self {
+        if visual_idx >= max_limit {
+            return Self::Deleted;
+        }
+        match axis {
+            Some(ax) => {
+                if let Some(id) = ax.id_at(visual_idx) {
+                    Self::Live { id, absolute }
+                } else {
+                    let anchor_before = if ax.is_empty() {
+                        None
+                    } else {
+                        let last_idx = ax.len() - 1;
+                        ax.id_at(last_idx).map(|id| (id, last_idx))
+                    };
+                    let (base_p0_seq, base_other_dead, _) = probe_minted_watermarks(ax);
+                    let base_epoch = ax.layout_epoch();
+                    let base_live_p0 = count_live_peer0_up_to(ax, base_p0_seq);
+                    Self::PendingTail {
+                        visual_idx,
+                        anchor_before,
+                        base_p0_seq,
+                        base_epoch,
+                        base_live_p0,
+                        base_other_dead,
+                        absolute,
+                    }
+                }
+            }
+            None => Self::PendingTail {
+                visual_idx,
+                anchor_before: None,
+                base_p0_seq: 0,
+                base_epoch: 1,
+                base_live_p0: 0,
+                base_other_dead: 0,
+                absolute,
+            },
+        }
+    }
+
+    /// For a `PendingTail`, returns the current visual index where the post-capture tail begins on `ax`.
+    fn pending_tail_start(&self, ax: &AxisIndex<Id>) -> Option<u32> {
+        match *self {
+            Self::PendingTail {
+                anchor_before,
+                base_p0_seq,
+                ..
+            } => {
+                let (_, tail_start, _) =
+                    resolve_pending_tail_prefix(ax, anchor_before, base_p0_seq);
+                u32::try_from(tail_start).ok()
+            }
+            _ => None,
+        }
+    }
+
+    fn resolve_pending_with_policy(
+        &self,
+        ax: &AxisIndex<Id>,
+        max_limit: u32,
+        policy: DeletedTargetPolicy,
+    ) -> Option<u32> {
+        let Self::PendingTail {
+            visual_idx,
+            anchor_before,
+            base_p0_seq,
+            base_epoch,
+            base_live_p0,
+            base_other_dead,
+            ..
+        } = *self
+        else {
+            return None;
+        };
+        let (prefix_delta, tail_start, old_prefix_len) =
+            resolve_pending_tail_prefix(ax, anchor_before, base_p0_seq);
+        let mut target = (visual_idx as i64) + prefix_delta;
+        let slice = ax.as_slice();
+        if tail_start <= slice.len() {
+            let tail = &slice[tail_start..];
+            target = adjust_pending_tail_over_slice(
+                ax,
+                tail,
+                tail_start,
+                old_prefix_len,
+                base_p0_seq,
+                base_epoch,
+                base_live_p0,
+                base_other_dead,
+                visual_idx as i64,
+                target,
+                policy,
+            )?;
+        }
+        if target < 0 || target >= max_limit as i64 {
+            None
+        } else {
+            Some(target as u32)
+        }
+    }
+
+    /// Resolves this bound axis coordinate to `(visual_idx, absolute)` against `axis`.
+    /// Returns `None` if deleted or out of Excel bounds.
+    pub fn resolve_index(&self, axis: Option<&AxisIndex<Id>>, max_limit: u32) -> Option<(u32, bool)> {
+        match *self {
+            Self::Live { id, absolute } => {
+                let ax = axis?;
+                let idx = ax.index_of(id)?;
+                if idx < max_limit {
+                    Some((idx, absolute))
+                } else {
+                    None
+                }
+            }
+            Self::PendingTail {
+                visual_idx,
+                absolute,
+                ..
+            } => {
+                let Some(ax) = axis else {
+                    return (visual_idx < max_limit).then_some((visual_idx, absolute));
+                };
+                let resolved = self.resolve_pending_with_policy(
+                    ax,
+                    max_limit,
+                    DeletedTargetPolicy::StrictNone,
+                )?;
+                Some((resolved, absolute))
+            }
+            Self::WholeAxis | Self::Deleted => None,
+        }
+    }
+
+    /// Upgrades `PendingTail` to `Live` if `axis` now covers the resolved visual index,
+    /// or refreshes `PendingTail` checkpoint (`visual_idx`, `anchor_before`, `base_p0_seq`)
+    /// if the axis grew partially toward `visual_idx`.
+    pub fn try_upgrade_in_place(&mut self, axis: &AxisIndex<Id>, max_limit: u32) {
+        if matches!(self, Self::PendingTail { .. }) {
+            if let Some((idx, absolute)) = self.resolve_index(Some(axis), max_limit) {
+                if let Some(id) = axis.id_at(idx) {
+                    *self = Self::Live { id, absolute };
+                } else {
+                    *self = Self::bind_on_axis(Some(axis), idx, absolute, max_limit);
+                }
+            } else {
+                *self = Self::Deleted;
+            }
+        }
+    }
+
+    #[inline]
+    pub const fn absolute_flag(&self) -> bool {
+        match *self {
+            Self::Live { absolute, .. } | Self::PendingTail { absolute, .. } => absolute,
+            Self::WholeAxis | Self::Deleted => false,
+        }
+    }
+
+    #[inline]
+    pub const fn is_whole_axis(&self) -> bool {
+        matches!(self, Self::WholeAxis)
+    }
+
+    #[inline]
+    pub const fn is_deleted(&self) -> bool {
+        matches!(self, Self::Deleted)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeletedTargetPolicy {
+    StrictNone,
+    ShrinkForward,
+    ShrinkBackward,
+}
+
+fn apply_deleted_gap_policy(
+    gap_first_orig: i64,
+    gap_last_orig: i64,
+    cur_orig: &mut i64,
+    target: &mut i64,
+    policy: DeletedTargetPolicy,
+) -> bool {
+    if *cur_orig >= gap_first_orig && *cur_orig <= gap_last_orig {
+        match policy {
+            DeletedTargetPolicy::StrictNone => return false,
+            DeletedTargetPolicy::ShrinkForward => {
+                let new_orig = gap_last_orig + 1;
+                *target += new_orig - *cur_orig;
+                *cur_orig = new_orig;
+            }
+            DeletedTargetPolicy::ShrinkBackward => {
+                let new_orig = gap_first_orig - 1;
+                if new_orig < 0 {
+                    return false;
+                }
+                *target -= *cur_orig - new_orig;
+                *cur_orig = new_orig;
+                return true;
+            }
+        }
+    }
+    if gap_first_orig < *cur_orig {
+        let deleted_before = (gap_last_orig.min(*cur_orig - 1) - gap_first_orig + 1).max(0);
+        *target -= deleted_before;
+    }
+    true
+}
+
+/// Scans `tail` (`&ax.as_slice()[tail_start..]`) to distinguish natural `ensure_len` tail expansions
+/// (`peer_id == 0`, monotonically increasing `seq > base_p0_seq`) from explicit mid-insertions
+/// (`insert_rows_at` / `insert_cols_at`, including `peer_id == 0` mid-insertions that were later
+/// deleted!) and natural-row deletions (both interior gaps and trailing deletions of newly
+/// materialized natural rows).
+///
+/// Returns `None` under [`DeletedTargetPolicy::StrictNone`] if `orig_visual_idx` itself was
+/// materialized by `ensure_len` and then deleted.
+#[allow(clippy::too_many_arguments)]
+fn adjust_pending_tail_over_slice<Id: StableAxisId>(
+    ax: &AxisIndex<Id>,
+    tail: &[Id],
+    tail_start: usize,
+    old_prefix_len: i64,
+    base_p0_seq: u64,
+    base_epoch: u64,
+    base_live_p0: u32,
+    base_other_dead: u32,
+    orig_visual_idx: i64,
+    initial_target: i64,
+    policy: DeletedTargetPolicy,
+) -> Option<i64> {
+    let mut target = initial_target;
+
+    // Fast path: if `layout_epoch` has not changed since capture, zero deletions and zero
+    // mid-insertions have occurred anywhere on `ax` (only pure tail appends!).
+    if ax.layout_epoch() == base_epoch {
+        for (offset, &id) in tail.iter().enumerate() {
+            let is_nat = id.peer_id() == 0 && id.seq() > base_p0_seq;
+            if !is_nat {
+                let cur_idx = (tail_start + offset) as i64;
+                if cur_idx <= target {
+                    target += 1;
+                }
+            }
+        }
+        return Some(target);
+    }
+
+    // Fast check: are all `peer_id == 0 && seq > base_p0_seq` entries in `tail` strictly ascending?
+    let mut prev_p0 = base_p0_seq;
+    let mut p0_strictly_ascending = true;
+    for &id in tail {
+        if id.peer_id() == 0 && id.seq() > base_p0_seq {
+            if id.seq() <= prev_p0 {
+                p0_strictly_ascending = false;
+                break;
+            }
+            prev_p0 = id.seq();
+        }
+    }
+
+    // Only allocate a suffix-min buffer in the rare case where `insert_at(..., peer_id = 0)` spliced
+    // higher-seq `peer_id == 0` IDs ahead of lower-seq `ensure_len` IDs.
+    let suffix_min_p0: Vec<u64> = if p0_strictly_ascending {
+        Vec::new()
+    } else {
+        let mut smin = vec![u64::MAX; tail.len()];
+        let mut running = u64::MAX;
+        for (i, &id) in tail.iter().enumerate().rev() {
+            if id.peer_id() == 0 && id.seq() > base_p0_seq && id.seq() < running {
+                running = id.seq();
+            }
+            smin[i] = running;
+        }
+        smin
+    };
+
+    // Collect contiguous sequence runs in `(base_p0_seq + 1)..=max_minted` that are NO LONGER alive
+    // anywhere on `ax` (note: an ID alive in `prefix` via `insert_rows_at(2, 1, 0)` is NOT dead!).
+    let (max_minted, cur_other_dead, completely_dead_other) = probe_minted_watermarks(ax);
+    let mut dead_runs: Vec<(u64, u64)> = Vec::new();
+    let mut dead_new_p0_count = 0u64;
+    if max_minted > base_p0_seq {
+        let mut run_start: Option<u64> = None;
+        for s in (base_p0_seq + 1)..=max_minted {
+            if !ax.contains(Id::from_peer_seq(0, s)) {
+                dead_new_p0_count += 1;
+                if run_start.is_none() {
+                    run_start = Some(s);
+                }
+            } else if let Some(lo) = run_start.take() {
+                dead_runs.push((lo, s - 1));
+            }
+        }
+        if let Some(lo) = run_start {
+            dead_runs.push((lo, max_minted));
+        }
+    }
+
+    // Distinguish dead IDs minted by `ensure_len` (`+0` layout_epoch to mint, `+1` to delete)
+    // from dead IDs minted by `insert_at(idx < len, count, 0)`:
+    // (A) Dead siblings of a partially-surviving `LiveMid` batch (`insert_rows_at(2, 2, 0)` + `remove_row_at(2)`),
+    //     whose `+1` batch `layout_epoch` is already carried by the surviving `LiveMid` row(s); AND
+    // (B) Completely-deleted `insert_at` batches (`+1` batch `layout_epoch` + `+1` per deleted row),
+    //     accounting accurately for multi-row single batches AND multiple 1-row batches merged into one dead run!
+    if !dead_runs.is_empty() {
+        let full_slice = ax.as_slice();
+        let mut cur_live_old_p0 = 0u64;
+        let mut cur_other_peers = 0u64;
+        let mut prev_old_seq = 0u64;
+        let mut old_move_inversions = 0u64;
+
+        let mut live_p0_mid_runs = 0u64;
+        let mut in_p0_mid_run = false;
+        let mut prev_p0_mid_seq = 0u64;
+
+        let mut other_peer_runs = 0u64;
+        let mut in_other_run = false;
+        let mut prev_other_peer = 0u32;
+        let mut prev_other_seq = 0u64;
+
+        let mut live_mid_seqs: Vec<u64> = Vec::new();
+        let mut live_nat_seqs: Vec<u64> = Vec::new();
+
+        for (pos, &id) in full_slice.iter().enumerate() {
+            if id.peer_id() == 0 {
+                in_other_run = false;
+                if id.seq() <= base_p0_seq {
+                    cur_live_old_p0 += 1;
+                    if id.seq() < prev_old_seq {
+                        old_move_inversions += 1;
+                    } else {
+                        prev_old_seq = id.seq();
+                    }
+                    in_p0_mid_run = false;
+                } else {
+                    let is_mid = if pos < tail_start {
+                        true
+                    } else {
+                        let off = pos - tail_start;
+                        !p0_strictly_ascending && id.seq() > suffix_min_p0[off]
+                    };
+                    if is_mid {
+                        live_mid_seqs.push(id.seq());
+                        if !in_p0_mid_run || id.seq() <= prev_p0_mid_seq {
+                            live_p0_mid_runs += 1;
+                            in_p0_mid_run = true;
+                        }
+                        prev_p0_mid_seq = id.seq();
+                    } else {
+                        live_nat_seqs.push(id.seq());
+                        in_p0_mid_run = false;
+                    }
+                }
+            } else {
+                in_p0_mid_run = false;
+                cur_other_peers += 1;
+                if !in_other_run
+                    || id.peer_id() != prev_other_peer
+                    || id.seq() <= prev_other_seq
+                {
+                    other_peer_runs += 1;
+                    in_other_run = true;
+                }
+                prev_other_peer = id.peer_id();
+                prev_other_seq = id.seq();
+            }
+        }
+
+        live_mid_seqs.sort_unstable();
+
+        // Step A: Any dead run adjacent in sequence space to a surviving `LiveMid` ID belongs to
+        // that surviving `insert_at(..., count >= 2, 0)` batch (unless it borders a surviving
+        // `LiveNat` tail on the left, which came from a prior `ensure_len` tail deletion).
+        if !live_mid_seqs.is_empty() {
+            dead_runs.retain(|&(lo, hi)| {
+                let follows_live_mid =
+                    lo > base_p0_seq + 1 && live_mid_seqs.binary_search(&(lo - 1)).is_ok();
+                let precedes_live_mid = live_mid_seqs.binary_search(&(hi + 1)).is_ok()
+                    && (lo == base_p0_seq + 1 || live_nat_seqs.binary_search(&(lo - 1)).is_err());
+                !(follows_live_mid || precedes_live_mid)
+            });
+        }
+
+        // Step B: Strip completely-deleted `insert_at(..., 0)` batches using exact `layout_epoch` accounting.
+        if !dead_runs.is_empty() {
+            let base_other_peers =
+                (old_prefix_len.max(0) as u64).saturating_sub(base_live_p0 as u64);
+            let deleted_old_p0 = (base_live_p0 as u64).saturating_sub(cur_live_old_p0);
+            let new_other_dead = (cur_other_dead as u64).saturating_sub(base_other_dead as u64);
+            let deleted_other_fallback = base_other_peers.saturating_sub(cur_other_peers);
+            let total_other_deletes = new_other_dead.max(deleted_other_fallback);
+
+            let min_delete_epochs = deleted_old_p0
+                .saturating_add(dead_new_p0_count)
+                .saturating_add(total_other_deletes);
+
+            let new_other_live = cur_other_peers.saturating_sub(base_other_peers);
+            let live_other_batches = if new_other_live > 0 {
+                other_peer_runs.min(new_other_live).max(1)
+            } else {
+                0
+            };
+            let dead_other_batches = if base_other_dead == 0 && new_other_dead > 0 {
+                completely_dead_other
+            } else {
+                0
+            };
+
+            let explained_non_del = live_p0_mid_runs
+                .saturating_add(live_other_batches)
+                .saturating_add(dead_other_batches)
+                .saturating_add(old_move_inversions);
+            let epoch_delta = ax.layout_epoch().wrapping_sub(base_epoch);
+            let mut rem_batches = epoch_delta
+                .saturating_sub(min_delete_epochs)
+                .saturating_sub(explained_non_del) as usize;
+
+            if rem_batches > 0 {
+                let first_nat_seq = live_nat_seqs.first().copied();
+                let last_nat_seq = live_nat_seqs.last().copied();
+                match (first_nat_seq, last_nat_seq) {
+                    (Some(f_nat), Some(l_nat)) => {
+                        // 1. Pre-natural dead runs (`hi < f_nat`) were minted before `ensure_len`!
+                        //    A run of length `L` absorbs `min(rem_batches, L)` mid-insert batches.
+                        while rem_batches > 0
+                            && dead_runs.first().is_some_and(|&(_, hi)| hi < f_nat)
+                        {
+                            let (lo, hi) = dead_runs.remove(0);
+                            let run_len = ((hi - lo + 1) as usize).max(1);
+                            rem_batches = rem_batches.saturating_sub(run_len);
+                        }
+                        // 2. Post-natural dead runs (`lo > l_nat`) absorb any remaining mid-insert batches.
+                        while rem_batches > 0
+                            && dead_runs.last().is_some_and(|&(lo, _)| lo > l_nat)
+                        {
+                            let (lo, hi) = dead_runs.pop().unwrap();
+                            let run_len = ((hi - lo + 1) as usize).max(1);
+                            rem_batches = rem_batches.saturating_sub(run_len);
+                        }
+                        // 3. Interior dead runs between `ensure_len` waves (`f_nat < lo && hi < l_nat`).
+                        while rem_batches > 0 && !dead_runs.is_empty() {
+                            let (lo, hi) = dead_runs.pop().unwrap();
+                            let run_len = ((hi - lo + 1) as usize).max(1);
+                            rem_batches = rem_batches.saturating_sub(run_len);
+                        }
+                    }
+                    _ => {
+                        while rem_batches > 0 && !dead_runs.is_empty() {
+                            let (lo, hi) = dead_runs.pop().unwrap();
+                            let run_len = ((hi - lo + 1) as usize).max(1);
+                            rem_batches = rem_batches.saturating_sub(run_len);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut cur_orig = orig_visual_idx;
+    let mut nat_pos = old_prefix_len;
+    let mut run_idx = 0usize;
+
+    for (offset, &id) in tail.iter().enumerate() {
+        let cur_idx = (tail_start + offset) as i64;
+        let is_natural = if id.peer_id() == 0 && id.seq() > base_p0_seq {
+            if p0_strictly_ascending {
+                true
+            } else {
+                id.seq() <= suffix_min_p0[offset]
+            }
+        } else {
+            false
+        };
+
+        if is_natural {
+            let s = id.seq();
+            while run_idx < dead_runs.len() && dead_runs[run_idx].1 < s {
+                let (lo, hi) = dead_runs[run_idx];
+                let len = (hi - lo + 1) as i64;
+                let gap_first_orig = nat_pos;
+                let gap_last_orig = nat_pos + len - 1;
+                if !apply_deleted_gap_policy(
+                    gap_first_orig,
+                    gap_last_orig,
+                    &mut cur_orig,
+                    &mut target,
+                    policy,
+                ) {
+                    return None;
+                }
+                nat_pos += len;
+                run_idx += 1;
+            }
+            nat_pos += 1;
+        } else {
+            // Explicit row/column insertion (`insert_rows_at` / `insert_cols_at`)!
+            if cur_idx <= target {
+                target += 1;
+            }
+        }
+    }
+
+    // Apply any remaining trailing deleted natural `ensure_len` runs.
+    while run_idx < dead_runs.len() {
+        let (lo, hi) = dead_runs[run_idx];
+        let len = (hi - lo + 1) as i64;
+        let gap_first_orig = nat_pos;
+        let gap_last_orig = nat_pos + len - 1;
+        if !apply_deleted_gap_policy(
+            gap_first_orig,
+            gap_last_orig,
+            &mut cur_orig,
+            &mut target,
+            policy,
+        ) {
+            return None;
+        }
+        nat_pos += len;
+        run_idx += 1;
+    }
+
+    Some(target)
+}
+
+/// Retains the exact `StableId` span for materialized range coordinates via shared `Arc<[Id]>`,
+/// so deleting boundary rows or columns directly on `SheetStore` (whether 80 rows or 2,500+ rows
+/// on `> 4,096`-row spans!) shrinks `A101:A5100 -> A36:A2900` and `A1:A5000 -> A1:A2870`
+/// without ever expanding outward past the original range boundaries, turning into `#REF!`
+/// only when the entire span is deleted.
+#[derive(Clone, Debug)]
+pub struct AxisSpanWitness<Id> {
+    pub head: Arc<[Id]>,
+    pub tail: Arc<[Id]>,
+    captured_epoch: u64,
+}
+
+impl<Id> Default for AxisSpanWitness<Id> {
+    fn default() -> Self {
+        Self {
+            head: Arc::from([]),
+            tail: Arc::from([]),
+            captured_epoch: 0,
+        }
+    }
+}
+
+impl<Id> PartialEq for AxisSpanWitness<Id> {
+    #[inline]
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl<Id> Eq for AxisSpanWitness<Id> {}
+
+impl<Id> Hash for AxisSpanWitness<Id> {
+    #[inline]
+    fn hash<H: Hasher>(&self, _state: &mut H) {}
+}
+
+impl<Id: StableAxisId> AxisSpanWitness<Id> {
+    /// Legacy window constant preserved for API compatibility.
+    pub const CAP: usize = 2048;
+    /// Legacy span constant preserved for API compatibility.
+    pub const FULL_SPAN_CAP: usize = 4096;
+
+    /// Captures all materialized `StableId`s across `[idx1.min(idx2) ..= idx1.max(idx2)]`.
+    pub fn capture(axis: Option<&AxisIndex<Id>>, idx1: u32, idx2: u32) -> Self {
+        let Some(ax) = axis else {
+            return Self::default();
+        };
+        if ax.is_empty() {
+            return Self::default();
+        }
+        let lo = idx1.min(idx2);
+        let hi = idx1.max(idx2);
+        if lo >= ax.len() {
+            return Self::default();
+        }
+        let clamped_hi = hi.min(ax.len() - 1);
+        let full = ax.as_slice();
+        let slice = &full[lo as usize..=clamped_hi as usize];
+        Self {
+            head: Arc::from(slice),
+            tail: Arc::from([]),
+            captured_epoch: ax.layout_epoch(),
+        }
+    }
+
+    /// Returns `true` in `O(1)` if this witness already reflects `ax` across `[idx1..=idx2]`
+    /// with no intervening layout mutations or newly materialized span entries.
+    #[inline]
+    pub fn is_up_to_date(&self, ax: &AxisIndex<Id>, idx1: u32, idx2: u32) -> bool {
+        if self.captured_epoch != ax.layout_epoch() {
+            return false;
+        }
+        if ax.is_empty() {
+            return self.head.is_empty();
+        }
+        let lo = idx1.min(idx2);
+        let hi = idx1.max(idx2);
+        if lo >= ax.len() {
+            return self.head.is_empty();
+        }
+        let clamped_hi = hi.min(ax.len() - 1);
+        let expected_len = (clamped_hi - lo + 1) as usize;
+        self.head.len() == expected_len && self.tail.is_empty()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.head.is_empty() && self.tail.is_empty()
+    }
+
+    fn min_max_alive(&self, ax: &AxisIndex<Id>) -> Option<(u32, u32)> {
+        let mut min_v = u32::MAX;
+        let mut max_v = 0u32;
+        let mut any_alive = false;
+
+        for &id in self.head.iter() {
+            if let Some(v) = ax.index_of(id) {
+                min_v = min_v.min(v);
+                max_v = max_v.max(v);
+                any_alive = true;
+            }
+        }
+        for &id in self.tail.iter() {
+            if let Some(v) = ax.index_of(id) {
+                min_v = min_v.min(v);
+                max_v = max_v.max(v);
+                any_alive = true;
+            }
+        }
+        if any_alive {
+            Some((min_v, max_v))
+        } else {
+            None
+        }
+    }
+}
+
+/// Resolves a range endpoint pair `(a1, a2)` against `axis`, automatically shrinking deleted
+/// boundary endpoints via `witness` (and unmaterialized `PendingTail` spans!) when surviving interior
+/// cells remain (Excel range-shrinking rule, supporting both forward `A2:A5` and reversed `A5:A2` ranges).
+pub fn resolve_range_axis_pair<Id: StableAxisId>(
+    a1: &BoundAxis<Id>,
+    a2: &BoundAxis<Id>,
+    witness: &AxisSpanWitness<Id>,
+    axis: Option<&AxisIndex<Id>>,
+    max_limit: u32,
+) -> Option<((u32, bool), (u32, bool))> {
+    if a1.is_deleted() || a2.is_deleted() || a1.is_whole_axis() || a2.is_whole_axis() {
+        return None;
+    }
+    let r1 = a1.resolve_index(axis, max_limit);
+    let r2 = a2.resolve_index(axis, max_limit);
+    match (r1, r2) {
+        (Some(p1), Some(p2)) => Some((p1, p2)),
+        (None, Some((v2, abs2))) => {
+            let ax = axis?;
+            let mut min_opt: Option<u32> = None;
+            let mut max_opt: Option<u32> = None;
+            let mut extend = |lo_cand: u32, hi_cand: u32| {
+                min_opt = Some(min_opt.map_or(lo_cand, |m| m.min(lo_cand)));
+                max_opt = Some(max_opt.map_or(hi_cand, |m| m.max(hi_cand)));
+            };
+            if let Some((w_min, w_max)) = witness.min_max_alive(ax) {
+                extend(w_min, w_max);
+            }
+            match (a1, a2) {
+                (BoundAxis::Live { .. }, BoundAxis::PendingTail { .. }) => {
+                    if let Some(t_start) = a2.pending_tail_start(ax) {
+                        if t_start <= v2 {
+                            extend(t_start, v2);
+                        }
+                    }
+                }
+                (
+                    BoundAxis::PendingTail {
+                        visual_idx: orig1, ..
+                    },
+                    BoundAxis::PendingTail {
+                        visual_idx: orig2, ..
+                    },
+                ) => {
+                    if orig1 <= orig2 {
+                        if let Some(fwd) = a1.resolve_pending_with_policy(
+                            ax,
+                            max_limit,
+                            DeletedTargetPolicy::ShrinkForward,
+                        ) {
+                            if fwd <= v2 {
+                                extend(fwd, v2);
+                            }
+                        }
+                    } else if let Some(bwd) = a1.resolve_pending_with_policy(
+                        ax,
+                        max_limit,
+                        DeletedTargetPolicy::ShrinkBackward,
+                    ) {
+                        if bwd >= v2 {
+                            extend(v2, bwd);
+                        }
+                    }
+                }
+                (BoundAxis::PendingTail { .. }, BoundAxis::Live { .. }) => {
+                    if let Some(bwd) = a1.resolve_pending_with_policy(
+                        ax,
+                        max_limit,
+                        DeletedTargetPolicy::ShrinkBackward,
+                    ) {
+                        if bwd >= v2 {
+                            extend(v2, bwd);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let (Some(s_min), Some(s_max)) = (min_opt, max_opt) else {
+                return None;
+            };
+            let lo = s_min.min(v2);
+            let hi = s_max.max(v2);
+            let shrunk_v1 = if v2 == hi { lo } else { hi };
+            if shrunk_v1 < max_limit && v2 < max_limit {
+                Some(((shrunk_v1, a1.absolute_flag()), (v2, abs2)))
+            } else {
+                None
+            }
+        }
+        (Some((v1, abs1)), None) => {
+            let ax = axis?;
+            let mut min_opt: Option<u32> = None;
+            let mut max_opt: Option<u32> = None;
+            let mut extend = |lo_cand: u32, hi_cand: u32| {
+                min_opt = Some(min_opt.map_or(lo_cand, |m| m.min(lo_cand)));
+                max_opt = Some(max_opt.map_or(hi_cand, |m| m.max(hi_cand)));
+            };
+            if let Some((w_min, w_max)) = witness.min_max_alive(ax) {
+                extend(w_min, w_max);
+            }
+            match (a1, a2) {
+                (BoundAxis::PendingTail { .. }, BoundAxis::Live { .. }) => {
+                    if let Some(t_start) = a1.pending_tail_start(ax) {
+                        if t_start <= v1 {
+                            extend(t_start, v1);
+                        }
+                    }
+                }
+                (BoundAxis::Live { .. }, BoundAxis::PendingTail { .. }) => {
+                    if let Some(bwd) = a2.resolve_pending_with_policy(
+                        ax,
+                        max_limit,
+                        DeletedTargetPolicy::ShrinkBackward,
+                    ) {
+                        if bwd >= v1 {
+                            extend(v1, bwd);
+                        }
+                    }
+                }
+                (
+                    BoundAxis::PendingTail {
+                        visual_idx: orig1, ..
+                    },
+                    BoundAxis::PendingTail {
+                        visual_idx: orig2, ..
+                    },
+                ) => {
+                    if orig1 <= orig2 {
+                        if let Some(bwd) = a2.resolve_pending_with_policy(
+                            ax,
+                            max_limit,
+                            DeletedTargetPolicy::ShrinkBackward,
+                        ) {
+                            if bwd >= v1 {
+                                extend(v1, bwd);
+                            }
+                        }
+                    } else if let Some(fwd) = a2.resolve_pending_with_policy(
+                        ax,
+                        max_limit,
+                        DeletedTargetPolicy::ShrinkForward,
+                    ) {
+                        if fwd <= v1 {
+                            extend(fwd, v1);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let (Some(s_min), Some(s_max)) = (min_opt, max_opt) else {
+                return None;
+            };
+            let lo = s_min.min(v1);
+            let hi = s_max.max(v1);
+            let shrunk_v2 = if v1 == lo { hi } else { lo };
+            if v1 < max_limit && shrunk_v2 < max_limit {
+                Some(((v1, abs1), (shrunk_v2, a2.absolute_flag())))
+            } else {
+                None
+            }
+        }
+        (None, None) => {
+            let ax = axis?;
+            let mut min_opt: Option<u32> = None;
+            let mut max_opt: Option<u32> = None;
+            let mut extend = |lo_cand: u32, hi_cand: u32| {
+                min_opt = Some(min_opt.map_or(lo_cand, |m| m.min(lo_cand)));
+                max_opt = Some(max_opt.map_or(hi_cand, |m| m.max(hi_cand)));
+            };
+            if let Some((w_min, w_max)) = witness.min_max_alive(ax) {
+                extend(w_min, w_max);
+            }
+            match (a1, a2) {
+                (
+                    BoundAxis::PendingTail {
+                        visual_idx: orig1, ..
+                    },
+                    BoundAxis::PendingTail {
+                        visual_idx: orig2, ..
+                    },
+                ) => {
+                    let (lo_pt, hi_pt) = if orig1 <= orig2 { (a1, a2) } else { (a2, a1) };
+                    if let (Some(f), Some(b)) = (
+                        lo_pt.resolve_pending_with_policy(
+                            ax,
+                            max_limit,
+                            DeletedTargetPolicy::ShrinkForward,
+                        ),
+                        hi_pt.resolve_pending_with_policy(
+                            ax,
+                            max_limit,
+                            DeletedTargetPolicy::ShrinkBackward,
+                        ),
+                    ) {
+                        if f <= b {
+                            extend(f, b);
+                        }
+                    }
+                }
+                (BoundAxis::Live { .. }, BoundAxis::PendingTail { .. }) => {
+                    if let (Some(t_start), Some(b)) = (
+                        a2.pending_tail_start(ax),
+                        a2.resolve_pending_with_policy(
+                            ax,
+                            max_limit,
+                            DeletedTargetPolicy::ShrinkBackward,
+                        ),
+                    ) {
+                        if t_start <= b {
+                            extend(t_start, b);
+                        }
+                    }
+                }
+                (BoundAxis::PendingTail { .. }, BoundAxis::Live { .. }) => {
+                    if let (Some(t_start), Some(b)) = (
+                        a1.pending_tail_start(ax),
+                        a1.resolve_pending_with_policy(
+                            ax,
+                            max_limit,
+                            DeletedTargetPolicy::ShrinkBackward,
+                        ),
+                    ) {
+                        if t_start <= b {
+                            extend(t_start, b);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let (Some(min_v), Some(max_v)) = (min_opt, max_opt) else {
+                return None;
+            };
+            if min_v < max_limit && max_v < max_limit {
+                Some(((min_v, a1.absolute_flag()), (max_v, a2.absolute_flag())))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Worksheet target of a cell or range reference.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum BoundSheet {
+    /// Unqualified reference on the formula's own worksheet (`A1`).
+    Current,
+    /// Qualified reference bound to an existing worksheet in the same [`Workbook`] (`Sheet2!A1`).
+    Local(SheetId),
+    /// Sheet name not yet present in [`Workbook`] or belonging to an external workbook
+    /// resolved dynamically via [`SheetReferenceResolver`] (`'Kho hàng'!A1`).
+    Named(Box<str>),
+}
+
+/// Unary formula operators.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum UnaryOp {
+    /// Leading `+` (`+C2&"-"&D2`).
+    Plus,
+    /// Leading `-` (`-A1`).
+    Minus,
+    /// Postfix `%` (`50%` -> `0.5`).
+    Percent,
+    /// Prefix `@` implicit intersection (`@A1:A10`, serialized as `_xlfn.SINGLE(A1:A10)` in OpenXML).
+    ImplicitIntersection,
+}
+
+/// Binary formula operators ordered with exact Excel precedence semantics.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum BinaryOp {
+    /// Dynamic range operator `:` (`A1:INDEX(A1:A10, 5)`).
+    Range,
+    /// Whitespace range intersection (`A1:C3 B2:D4`).
+    Intersect,
+    /// Comma multi-area union inside parentheses (`(A1:B2, C3:D4)`).
+    Union,
+    /// Exponentiation `^` (left-associative in Excel: `2^3^2 == 64`).
+    Pow,
+    /// Multiplication `*`.
+    Mul,
+    /// Division `/`.
+    Div,
+    /// Addition `+`.
+    Add,
+    /// Subtraction `-`.
+    Sub,
+    /// Text concatenation `&`.
+    Concat,
+    /// Equality `=`.
+    Eq,
+    /// Inequality `<>`.
+    Ne,
+    /// Less-than `<`.
+    Lt,
+    /// Less-than-or-equal `<=`.
+    Le,
+    /// Greater-than `>`.
+    Gt,
+    /// Greater-than-or-equal `>=`.
+    Ge,
+}
+
+impl BinaryOp {
+    /// Operator precedence level used for round-trip parenthesization (higher binds tighter).
+    #[inline]
+    pub const fn precedence(self) -> u8 {
+        match self {
+            Self::Range => 80,
+            Self::Intersect => 75,
+            Self::Union => 70,
+            Self::Pow => 50,
+            Self::Mul | Self::Div => 40,
+            Self::Add | Self::Sub => 30,
+            Self::Concat => 20,
+            Self::Eq | Self::Ne | Self::Lt | Self::Le | Self::Gt | Self::Ge => 10,
+        }
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Range => ":",
+            Self::Intersect => " ",
+            Self::Union => ",",
+            Self::Pow => "^",
+            Self::Mul => "*",
+            Self::Div => "/",
+            Self::Add => "+",
+            Self::Sub => "-",
+            Self::Concat => "&",
+            Self::Eq => "=",
+            Self::Ne => "<>",
+            Self::Lt => "<",
+            Self::Le => "<=",
+            Self::Gt => ">",
+            Self::Ge => ">=",
+        }
+    }
+}
+
+/// Scalar element inside an array constant `{1, 2; "a", TRUE}`.
+#[derive(Clone, PartialEq, Debug)]
+pub enum ArrayLiteralItem {
+    Empty,
+    Number(f64),
+    Bool(bool),
+    Text(Box<str>),
+    Error(CellError),
+}
+
+/// Function callee: either a named builtin/custom/lexical identifier or an inline expression (`LAMBDA(x,x+1)(5)`).
+#[derive(Clone, PartialEq, Debug)]
+pub enum BuiltinOrLambda {
+    Named(Box<str>),
+    Callee(Box<ExprAst>),
+}
+
+/// Trim mode for Excel 365 Trim References (`A1.:.E10`, `A1:.E10`, `A1.:E10`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum TrimRefMode {
+    None,
+    Leading,
+    Trailing,
+    Both,
+}
+
+/// Stable-ID-anchored Excel Formula Abstract Syntax Tree.
+///
+/// Implements iterative `Drop`, spine-iterative `Clone` and `PartialEq`, and heap-stack walkers
+/// so deep expression trees never overflow constrained `1 MiB` WASM / worker call stacks.
+#[derive(Debug)]
+pub enum ExprAst {
+    /// Numeric, boolean, error, or interned cell literal.
+    Literal(CellValue),
+    /// Inline string literal (`"hello"`) stored directly in the AST without mutating `Workbook::strings` during parse.
+    TextLiteral(Box<str>),
+    /// Omitted argument slot in a function call (`f(a, , c)`).
+    OmittedArg,
+    /// Constant 2D array literal (`{1,2;3,4}`).
+    ArrayLiteral(Vec<Vec<ArrayLiteralItem>>),
+    /// Single cell reference (`A1`, `$B$2`, `'Kho hàng'!C3`, `A1#`, `Kho!#REF!`).
+    CellRef {
+        sheet: BoundSheet,
+        row: BoundAxis<RowId>,
+        col: BoundAxis<ColId>,
+        spill_range: bool,
+    },
+    /// Rectangular cell/row/column range reference (`A1:B10`, `D:D`, `5:5`, `'Kho hàng'!$A$1:$C$20`).
+    RangeRef {
+        sheet: BoundSheet,
+        r1: BoundAxis<RowId>,
+        c1: BoundAxis<ColId>,
+        r2: BoundAxis<RowId>,
+        c2: BoundAxis<ColId>,
+        row_witness: AxisSpanWitness<RowId>,
+        col_witness: AxisSpanWitness<ColId>,
+    },
+    /// Defined name, `LET`/`LAMBDA` lexical variable, or eta-reduced function identifier (`SUM`).
+    NameRef(Box<str>),
+    /// Prefix/postfix unary operation (`+`, `-`, `%`, `@`).
+    UnaryOp {
+        op: UnaryOp,
+        expr: Box<ExprAst>,
+    },
+    /// Binary operation (`^`, `*`, `/`, `+`, `-`, `&`, `=`, `<>`, `<`, `<=`, `>`, `>=`, `:`, ` `, `,`).
+    BinaryOp {
+        op: BinaryOp,
+        lhs: Box<ExprAst>,
+        rhs: Box<ExprAst>,
+    },
+    /// Function or lambda invocation.
+    FuncCall {
+        func: BuiltinOrLambda,
+        args: Vec<ExprAst>,
+    },
+}
+
+impl ExprAst {
+    #[inline]
+    fn has_nested_children(&self) -> bool {
+        match self {
+            Self::UnaryOp { expr, .. } => !matches!(**expr, Self::OmittedArg),
+            Self::BinaryOp { lhs, rhs, .. } => {
+                !matches!(**lhs, Self::OmittedArg) || !matches!(**rhs, Self::OmittedArg)
+            }
+            Self::FuncCall { func, args } => {
+                !args.is_empty() || matches!(func, BuiltinOrLambda::Callee(_))
+            }
+            _ => false,
+        }
+    }
+
+    fn drain_children_into(&mut self, stack: &mut Vec<ExprAst>) {
+        match self {
+            Self::UnaryOp { expr, .. } => {
+                let child = std::mem::replace(&mut **expr, Self::OmittedArg);
+                if child.has_nested_children() {
+                    stack.push(child);
+                }
+            }
+            Self::BinaryOp { lhs, rhs, .. } => {
+                let left = std::mem::replace(&mut **lhs, Self::OmittedArg);
+                let right = std::mem::replace(&mut **rhs, Self::OmittedArg);
+                if left.has_nested_children() {
+                    stack.push(left);
+                }
+                if right.has_nested_children() {
+                    stack.push(right);
+                }
+            }
+            Self::FuncCall { func, args } => {
+                if let BuiltinOrLambda::Callee(callee_box) = func {
+                    let callee = std::mem::replace(&mut **callee_box, Self::OmittedArg);
+                    if callee.has_nested_children() {
+                        stack.push(callee);
+                    }
+                }
+                for child in std::mem::take(args) {
+                    if child.has_nested_children() {
+                        stack.push(child);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Drop for ExprAst {
+    fn drop(&mut self) {
+        if !self.has_nested_children() {
+            return;
+        }
+        let mut stack = Vec::new();
+        self.drain_children_into(&mut stack);
+        while let Some(mut node) = stack.pop() {
+            node.drain_children_into(&mut stack);
+        }
+    }
+}
+
+enum CloneTask<'a> {
+    Visit(&'a ExprAst),
+    BuildUnary(UnaryOp),
+    BuildBinary(BinaryOp),
+    BuildNamedCall(&'a str, usize),
+    BuildCalleeCall(usize),
+}
+
+impl Clone for ExprAst {
+    fn clone(&self) -> Self {
+        let mut tasks = vec![CloneTask::Visit(self)];
+        let mut vals: Vec<ExprAst> = Vec::new();
+
+        while let Some(task) = tasks.pop() {
+            match task {
+                CloneTask::Visit(node) => match node {
+                    Self::Literal(v) => vals.push(Self::Literal(v.clone())),
+                    Self::TextLiteral(s) => vals.push(Self::TextLiteral(s.clone())),
+                    Self::OmittedArg => vals.push(Self::OmittedArg),
+                    Self::ArrayLiteral(rows) => vals.push(Self::ArrayLiteral(rows.clone())),
+                    Self::CellRef {
+                        sheet,
+                        row,
+                        col,
+                        spill_range,
+                    } => vals.push(Self::CellRef {
+                        sheet: sheet.clone(),
+                        row: *row,
+                        col: *col,
+                        spill_range: *spill_range,
+                    }),
+                    Self::RangeRef {
+                        sheet,
+                        r1,
+                        c1,
+                        r2,
+                        c2,
+                        row_witness,
+                        col_witness,
+                    } => vals.push(Self::RangeRef {
+                        sheet: sheet.clone(),
+                        r1: *r1,
+                        c1: *c1,
+                        r2: *r2,
+                        c2: *c2,
+                        row_witness: row_witness.clone(),
+                        col_witness: col_witness.clone(),
+                    }),
+                    Self::NameRef(s) => vals.push(Self::NameRef(s.clone())),
+                    Self::UnaryOp { op, expr } => {
+                        tasks.push(CloneTask::BuildUnary(*op));
+                        tasks.push(CloneTask::Visit(expr));
+                    }
+                    Self::BinaryOp { op, lhs, rhs } => {
+                        tasks.push(CloneTask::BuildBinary(*op));
+                        tasks.push(CloneTask::Visit(rhs));
+                        tasks.push(CloneTask::Visit(lhs));
+                    }
+                    Self::FuncCall { func, args } => match func {
+                        BuiltinOrLambda::Named(name) => {
+                            tasks.push(CloneTask::BuildNamedCall(name, args.len()));
+                            for arg in args.iter().rev() {
+                                tasks.push(CloneTask::Visit(arg));
+                            }
+                        }
+                        BuiltinOrLambda::Callee(callee) => {
+                            tasks.push(CloneTask::BuildCalleeCall(args.len()));
+                            for arg in args.iter().rev() {
+                                tasks.push(CloneTask::Visit(arg));
+                            }
+                            tasks.push(CloneTask::Visit(callee));
+                        }
+                    },
+                },
+                CloneTask::BuildUnary(op) => {
+                    let expr = vals.pop().expect("clone unary operand");
+                    vals.push(Self::UnaryOp {
+                        op,
+                        expr: Box::new(expr),
+                    });
+                }
+                CloneTask::BuildBinary(op) => {
+                    let rhs = vals.pop().expect("clone binary rhs");
+                    let lhs = vals.pop().expect("clone binary lhs");
+                    vals.push(Self::BinaryOp {
+                        op,
+                        lhs: Box::new(lhs),
+                        rhs: Box::new(rhs),
+                    });
+                }
+                CloneTask::BuildNamedCall(name, arity) => {
+                    let args = vals.split_off(vals.len() - arity);
+                    vals.push(Self::FuncCall {
+                        func: BuiltinOrLambda::Named(name.into()),
+                        args,
+                    });
+                }
+                CloneTask::BuildCalleeCall(arity) => {
+                    let args = vals.split_off(vals.len() - arity);
+                    let callee = vals.pop().expect("clone callee");
+                    vals.push(Self::FuncCall {
+                        func: BuiltinOrLambda::Callee(Box::new(callee)),
+                        args,
+                    });
+                }
+            }
+        }
+
+        vals.pop().expect("cloned root ExprAst")
+    }
+}
+
+impl PartialEq for ExprAst {
+    fn eq(&self, other: &Self) -> bool {
+        let mut pairs: Vec<(&ExprAst, &ExprAst)> = vec![(self, other)];
+        while let Some((a, b)) = pairs.pop() {
+            match (a, b) {
+                (Self::Literal(x), Self::Literal(y)) => {
+                    if x != y {
+                        return false;
+                    }
+                }
+                (Self::TextLiteral(x), Self::TextLiteral(y)) => {
+                    if x != y {
+                        return false;
+                    }
+                }
+                (Self::OmittedArg, Self::OmittedArg) => {}
+                (Self::ArrayLiteral(x), Self::ArrayLiteral(y)) => {
+                    if x != y {
+                        return false;
+                    }
+                }
+                (
+                    Self::CellRef {
+                        sheet: s1,
+                        row: r1,
+                        col: c1,
+                        spill_range: sp1,
+                    },
+                    Self::CellRef {
+                        sheet: s2,
+                        row: r2,
+                        col: c2,
+                        spill_range: sp2,
+                    },
+                ) => {
+                    if s1 != s2 || r1 != r2 || c1 != c2 || sp1 != sp2 {
+                        return false;
+                    }
+                }
+                (
+                    Self::RangeRef {
+                        sheet: s1,
+                        r1: ar1,
+                        c1: ac1,
+                        r2: ar2,
+                        c2: ac2,
+                        ..
+                    },
+                    Self::RangeRef {
+                        sheet: s2,
+                        r1: br1,
+                        c1: bc1,
+                        r2: br2,
+                        c2: bc2,
+                        ..
+                    },
+                ) => {
+                    if s1 != s2 || ar1 != br1 || ac1 != bc1 || ar2 != br2 || ac2 != bc2 {
+                        return false;
+                    }
+                }
+                (Self::NameRef(x), Self::NameRef(y)) => {
+                    if x != y {
+                        return false;
+                    }
+                }
+                (
+                    Self::UnaryOp { op: op1, expr: e1 },
+                    Self::UnaryOp { op: op2, expr: e2 },
+                ) => {
+                    if op1 != op2 {
+                        return false;
+                    }
+                    pairs.push((e1, e2));
+                }
+                (
+                    Self::BinaryOp {
+                        op: op1,
+                        lhs: l1,
+                        rhs: r1,
+                    },
+                    Self::BinaryOp {
+                        op: op2,
+                        lhs: l2,
+                        rhs: r2,
+                    },
+                ) => {
+                    if op1 != op2 {
+                        return false;
+                    }
+                    pairs.push((r1, r2));
+                    pairs.push((l1, l2));
+                }
+                (
+                    Self::FuncCall {
+                        func: f1,
+                        args: args1,
+                    },
+                    Self::FuncCall {
+                        func: f2,
+                        args: args2,
+                    },
+                ) => {
+                    if args1.len() != args2.len() {
+                        return false;
+                    }
+                    match (f1, f2) {
+                        (BuiltinOrLambda::Named(n1), BuiltinOrLambda::Named(n2)) => {
+                            if n1 != n2 {
+                                return false;
+                            }
+                        }
+                        (BuiltinOrLambda::Callee(c1), BuiltinOrLambda::Callee(c2)) => {
+                            pairs.push((c1, c2));
+                        }
+                        _ => return false,
+                    }
+                    for (x, y) in args1.iter().zip(args2.iter()) {
+                        pairs.push((x, y));
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+
+/// Output dialect for [`crate::CalcGraph::format_formula`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum FormulaDialect {
+    /// Formula bar display string with leading `'='`, stripped of `_xlfn.` / `_xlws.` / `_xlpm.`
+    /// prefixes, using the graph's configured [`NumberCulture`].
+    DisplayLocale,
+    /// Formula bar display string with leading `'='` using an explicit [`NumberCulture`].
+    DisplayWithCulture(NumberCulture),
+    /// OpenXML `<f>` serialization without leading `'='`, invariant `.` decimal and `,` separators,
+    /// and full `[MS-XLSX]` `_xlfn.` / `_xlws.` / `_xlpm.` prefixes.
+    OpenXmlXlfn,
+}
+
+/// Metadata bundle returned by [`crate::CalcGraph::formula_export`] so `rspreadsheet-wasm` and
+/// `rspreadsheet-xlsx` can emit OpenXML `<f>`, `_xlfn.`, `cm="1"` (`XLDAPR`), and `ref="A1:C5"`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct FormulaExport {
+    /// OpenXML `<f>` formula text (no leading `'='`, includes `_xlfn.` / `_xlws.` / `_xlpm.`).
+    pub xml_formula: String,
+    /// `true` when this cell requires `XLDAPR` dynamic-array metadata (`cm` attribute + `xl/metadata.xml`).
+    pub is_dynamic_array: bool,
+    /// A1 range string (`"B2:D5"` or `"B2"`) when `is_dynamic_array` is active on a live anchor cell.
+    pub spill_ref: Option<String>,
+}
+
+impl ExprAst {
+    /// Returns `true` if any node in this AST invokes a volatile function (`NOW`, `TODAY`, `RAND`, `RANDBETWEEN`, `RANDARRAY`, `INDIRECT`, `OFFSET`).
+    pub fn contains_volatile(&self) -> bool {
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            match node {
+                Self::Literal(_)
+                | Self::TextLiteral(_)
+                | Self::OmittedArg
+                | Self::ArrayLiteral(_)
+                | Self::CellRef { .. }
+                | Self::RangeRef { .. }
+                | Self::NameRef(_) => {}
+                Self::UnaryOp { expr, .. } => stack.push(expr),
+                Self::BinaryOp { lhs, rhs, .. } => {
+                    stack.push(rhs);
+                    stack.push(lhs);
+                }
+                Self::FuncCall { func, args } => {
+                    match func {
+                        BuiltinOrLambda::Named(name) if is_volatile_function_name(name) => {
+                            return true;
+                        }
+                        BuiltinOrLambda::Named(_) => {}
+                        BuiltinOrLambda::Callee(c) => stack.push(c),
+                    }
+                    for arg in args {
+                        stack.push(arg);
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Returns `true` if this AST depends on visual row/column indices (`ROW`, `COLUMN`, `ROWS`, `COLUMNS`, `OFFSET`, `INDIRECT`, `SUBTOTAL`, `AGGREGATE`, `ADDRESS`).
+    pub fn is_layout_sensitive(&self) -> bool {
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            match node {
+                Self::Literal(_)
+                | Self::TextLiteral(_)
+                | Self::OmittedArg
+                | Self::ArrayLiteral(_) => {}
+                Self::CellRef { spill_range, .. } => {
+                    if *spill_range {
+                        return true;
+                    }
+                }
+                Self::RangeRef { .. } | Self::NameRef(_) => return true,
+                Self::UnaryOp { expr, .. } => stack.push(expr),
+                Self::BinaryOp { lhs, rhs, .. } => {
+                    stack.push(rhs);
+                    stack.push(lhs);
+                }
+                Self::FuncCall { func, args } => {
+                    match func {
+                        BuiltinOrLambda::Named(name)
+                            if matches!(
+                                name.as_ref(),
+                                "ROW"
+                                    | "COLUMN"
+                                    | "ROWS"
+                                    | "COLUMNS"
+                                    | "OFFSET"
+                                    | "INDIRECT"
+                                    | "SUBTOTAL"
+                                    | "AGGREGATE"
+                                    | "ADDRESS"
+                                    | "FORMULATEXT"
+                            ) =>
+                        {
+                            return true;
+                        }
+                        BuiltinOrLambda::Named(_) => {}
+                        BuiltinOrLambda::Callee(c) => stack.push(c),
+                    }
+                    for arg in args {
+                        stack.push(arg);
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Static heuristic indicating whether this AST uses Excel 365 dynamic-array constructs
+    /// (unless wrapped at top-level in `@` implicit intersection).
+    pub fn is_static_dynamic_array(&self) -> bool {
+        if matches!(
+            self,
+            Self::UnaryOp {
+                op: UnaryOp::ImplicitIntersection,
+                ..
+            }
+        ) {
+            return false;
+        }
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            match node {
+                Self::ArrayLiteral(_) => return true,
+                Self::CellRef { spill_range, .. } => {
+                    if *spill_range {
+                        return true;
+                    }
+                }
+                Self::Literal(_)
+                | Self::TextLiteral(_)
+                | Self::OmittedArg
+                | Self::RangeRef { .. }
+                | Self::NameRef(_) => {}
+                Self::UnaryOp { op, expr } => {
+                    if *op != UnaryOp::ImplicitIntersection {
+                        stack.push(expr);
+                    }
+                }
+                Self::BinaryOp { lhs, rhs, .. } => {
+                    stack.push(rhs);
+                    stack.push(lhs);
+                }
+                Self::FuncCall { func, args } => {
+                    match func {
+                        BuiltinOrLambda::Named(name) if is_dynamic_array_function_name(name) => {
+                            return true;
+                        }
+                        BuiltinOrLambda::Named(_) => {}
+                        BuiltinOrLambda::Callee(c) => stack.push(c),
+                    }
+                    for arg in args {
+                        stack.push(arg);
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+enum FmtTask<'a> {
+    Node {
+        node: &'a ExprAst,
+        parent_prec: u8,
+        is_right_operand_same_prec: bool,
+    },
+    PushChar(char),
+    PushStr(&'static str),
+    PushOwned(String),
+    PushLexicalParam(&'a str),
+    TruncateLexicalParams(usize),
+}
+
+/// Formats `ast` anchored on `owner_sheet` using `dialect` and `default_culture`
+/// via an explicit heap worklist (0 call-stack recursion).
+pub fn format_expr_ast(
+    wb: &Workbook,
+    owner_sheet: SheetId,
+    ast: &ExprAst,
+    dialect: FormulaDialect,
+    default_culture: &NumberCulture,
+) -> String {
+    let (openxml, culture) = match dialect {
+        FormulaDialect::DisplayLocale => (false, *default_culture),
+        FormulaDialect::DisplayWithCulture(c) => (false, c),
+        FormulaDialect::OpenXmlXlfn => (true, NumberCulture::EN_US),
+    };
+    let mut out = String::with_capacity(64);
+    if !openxml {
+        out.push('=');
+    }
+    let mut lexical_params: Vec<&str> = Vec::new();
+    let mut tasks: Vec<FmtTask<'_>> = vec![FmtTask::Node {
+        node: ast,
+        parent_prec: 0,
+        is_right_operand_same_prec: false,
+    }];
+
+    while let Some(task) = tasks.pop() {
+        match task {
+            FmtTask::PushChar(ch) => out.push(ch),
+            FmtTask::PushStr(s) => out.push_str(s),
+            FmtTask::PushOwned(s) => out.push_str(&s),
+            FmtTask::PushLexicalParam(p) => lexical_params.push(p),
+            FmtTask::TruncateLexicalParams(len) => lexical_params.truncate(len),
+            FmtTask::Node {
+                node,
+                parent_prec,
+                is_right_operand_same_prec,
+            } => fmt_step(
+                wb,
+                owner_sheet,
+                node,
+                openxml,
+                &culture,
+                &mut lexical_params,
+                parent_prec,
+                is_right_operand_same_prec,
+                &mut out,
+                &mut tasks,
+            ),
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fmt_step<'a>(
+    wb: &Workbook,
+    owner_sheet: SheetId,
+    node: &'a ExprAst,
+    openxml: bool,
+    culture: &NumberCulture,
+    lexical_params: &mut Vec<&'a str>,
+    parent_prec: u8,
+    is_right_operand_same_prec: bool,
+    out: &mut String,
+    tasks: &mut Vec<FmtTask<'a>>,
+) {
+    let sep = culture.list_sep;
+    match node {
+        ExprAst::Literal(val) => match val {
+            CellValue::Empty => {}
+            CellValue::Number(n) => fmt_number(*n, culture, out),
+            CellValue::Bool(b) => out.push_str(if *b { "TRUE" } else { "FALSE" }),
+            CellValue::Text(sid) => fmt_quoted_string(wb.strings.get(*sid), out),
+            CellValue::Error(e) => out.push_str(e.as_str()),
+        },
+        ExprAst::TextLiteral(s) => fmt_quoted_string(s, out),
+        ExprAst::OmittedArg => {}
+        ExprAst::ArrayLiteral(rows) => {
+            let col_sep = if openxml || culture.decimal_sep == '.' {
+                ','
+            } else {
+                '\\'
+            };
+            out.push('{');
+            for (r_idx, row) in rows.iter().enumerate() {
+                if r_idx > 0 {
+                    out.push(';');
+                }
+                for (c_idx, item) in row.iter().enumerate() {
+                    if c_idx > 0 {
+                        out.push(col_sep);
+                    }
+                    match item {
+                        ArrayLiteralItem::Empty => {}
+                        ArrayLiteralItem::Number(n) => fmt_number(*n, culture, out),
+                        ArrayLiteralItem::Bool(b) => {
+                            out.push_str(if *b { "TRUE" } else { "FALSE" })
+                        }
+                        ArrayLiteralItem::Text(s) => fmt_quoted_string(s, out),
+                        ArrayLiteralItem::Error(e) => out.push_str(e.as_str()),
+                    }
+                }
+            }
+            out.push('}');
+        }
+        ExprAst::CellRef {
+            sheet,
+            row,
+            col,
+            spill_range,
+        } => {
+            if openxml && *spill_range {
+                out.push_str("_xlfn.ANCHORARRAY(");
+                fmt_cell_ref_core(wb, owner_sheet, sheet, row, col, false, out);
+                out.push(')');
+            } else {
+                fmt_cell_ref_core(wb, owner_sheet, sheet, row, col, *spill_range, out);
+            }
+        }
+        ExprAst::RangeRef {
+            sheet,
+            r1,
+            c1,
+            r2,
+            c2,
+            row_witness,
+            col_witness,
+        } => {
+            fmt_range_ref(
+                wb,
+                owner_sheet,
+                sheet,
+                r1,
+                c1,
+                r2,
+                c2,
+                row_witness,
+                col_witness,
+                out,
+            );
+        }
+        ExprAst::NameRef(name) => {
+            let is_param = lexical_params
+                .iter()
+                .any(|p| excel_names_eq_ignore_case(p, name));
+            if openxml && is_param {
+                out.push_str("_xlpm.");
+                out.push_str(name);
+            } else if openxml && !openxml_function_prefix(&name.to_ascii_uppercase()).is_empty() {
+                let upper = name.to_ascii_uppercase();
+                let is_defined = wb.defined_name(name, Some(owner_sheet)).is_some();
+                if !is_defined {
+                    out.push_str(openxml_function_prefix(&upper));
+                }
+                out.push_str(name);
+            } else {
+                out.push_str(name);
+            }
+        }
+        ExprAst::UnaryOp { op, expr } => match op {
+            UnaryOp::ImplicitIntersection => {
+                if openxml {
+                    out.push_str("_xlfn.SINGLE(");
+                    tasks.push(FmtTask::PushChar(')'));
+                    tasks.push(FmtTask::Node {
+                        node: expr,
+                        parent_prec: 0,
+                        is_right_operand_same_prec: false,
+                    });
+                } else {
+                    let my_prec = 60u8;
+                    let need_parens = my_prec < parent_prec;
+                    if need_parens {
+                        out.push('(');
+                    }
+                    out.push('@');
+                    if need_parens {
+                        tasks.push(FmtTask::PushChar(')'));
+                    }
+                    tasks.push(FmtTask::Node {
+                        node: expr,
+                        parent_prec: my_prec,
+                        is_right_operand_same_prec: false,
+                    });
+                }
+            }
+            UnaryOp::Plus | UnaryOp::Minus => {
+                let my_prec = 60u8;
+                let need_parens = my_prec < parent_prec;
+                if need_parens {
+                    out.push('(');
+                }
+                out.push(if *op == UnaryOp::Plus { '+' } else { '-' });
+                if need_parens {
+                    tasks.push(FmtTask::PushChar(')'));
+                }
+                tasks.push(FmtTask::Node {
+                    node: expr,
+                    parent_prec: my_prec,
+                    is_right_operand_same_prec: false,
+                });
+            }
+            UnaryOp::Percent => {
+                let my_prec = 65u8;
+                let need_parens = my_prec < parent_prec;
+                if need_parens {
+                    out.push('(');
+                    tasks.push(FmtTask::PushChar(')'));
+                }
+                tasks.push(FmtTask::PushChar('%'));
+                tasks.push(FmtTask::Node {
+                    node: expr,
+                    parent_prec: my_prec,
+                    is_right_operand_same_prec: false,
+                });
+            }
+        },
+        ExprAst::BinaryOp { op, lhs, rhs } => {
+            let my_prec = op.precedence();
+            let force_union_parens = *op == BinaryOp::Union && parent_prec == 0;
+            let need_parens =
+                force_union_parens || my_prec < parent_prec || is_right_operand_same_prec;
+            if need_parens {
+                out.push('(');
+                tasks.push(FmtTask::PushChar(')'));
+            }
+            let rhs_same_prec = matches!(
+                rhs.as_ref(),
+                ExprAst::BinaryOp { op: r_op, .. }
+                    if r_op.precedence() == my_prec
+                        && matches!(
+                            op,
+                            BinaryOp::Sub
+                                | BinaryOp::Div
+                                | BinaryOp::Pow
+                                | BinaryOp::Eq
+                                | BinaryOp::Ne
+                                | BinaryOp::Lt
+                                | BinaryOp::Le
+                                | BinaryOp::Gt
+                                | BinaryOp::Ge
+                        )
+            );
+            tasks.push(FmtTask::Node {
+                node: rhs,
+                parent_prec: my_prec,
+                is_right_operand_same_prec: rhs_same_prec,
+            });
+            if *op == BinaryOp::Union {
+                tasks.push(FmtTask::PushChar(sep));
+            } else {
+                tasks.push(FmtTask::PushStr(op.as_str()));
+            }
+            tasks.push(FmtTask::Node {
+                node: lhs,
+                parent_prec: my_prec,
+                is_right_operand_same_prec: false,
+            });
+        }
+        ExprAst::FuncCall { func, args } => match func {
+            BuiltinOrLambda::Named(name) => {
+                let upper = name.to_ascii_uppercase();
+                if upper == "LET" {
+                    if openxml {
+                        out.push_str("_xlfn.LET(");
+                    } else {
+                        out.push_str("LET(");
+                    }
+                    let base_len = lexical_params.len();
+                    let pair_end = args.len().saturating_sub(1);
+                    // Build forward sequence of tasks for LET arguments, then push in reverse onto `tasks`!
+                    let mut seq: Vec<FmtTask<'a>> = Vec::with_capacity(args.len() * 3 + 2);
+                    let mut i = 0;
+                    while i < args.len() {
+                        if i > 0 {
+                            seq.push(FmtTask::PushChar(sep));
+                        }
+                        if i < pair_end && i % 2 == 0 {
+                            if let Some(param_name) = extract_ident_name(&args[i]) {
+                                let mut decl = String::new();
+                                if openxml {
+                                    decl.push_str("_xlpm.");
+                                }
+                                decl.push_str(param_name);
+                                seq.push(FmtTask::PushOwned(decl));
+                                if i + 1 < args.len() {
+                                    seq.push(FmtTask::PushChar(sep));
+                                    seq.push(FmtTask::Node {
+                                        node: &args[i + 1],
+                                        parent_prec: 0,
+                                        is_right_operand_same_prec: false,
+                                    });
+                                }
+                                seq.push(FmtTask::PushLexicalParam(param_name));
+                                i += 2;
+                                continue;
+                            }
+                        }
+                        seq.push(FmtTask::Node {
+                            node: &args[i],
+                            parent_prec: 0,
+                            is_right_operand_same_prec: false,
+                        });
+                        i += 1;
+                    }
+                    seq.push(FmtTask::TruncateLexicalParams(base_len));
+                    seq.push(FmtTask::PushChar(')'));
+                    for t in seq.into_iter().rev() {
+                        tasks.push(t);
+                    }
+                    return;
+                }
+                if upper == "LAMBDA" {
+                    if openxml {
+                        out.push_str("_xlfn.LAMBDA(");
+                    } else {
+                        out.push_str("LAMBDA(");
+                    }
+                    let base_len = lexical_params.len();
+                    let param_count = args.len().saturating_sub(1);
+                    let mut seq: Vec<FmtTask<'a>> = Vec::with_capacity(args.len() * 2 + 2);
+                    for (idx, arg) in args.iter().enumerate() {
+                        if idx > 0 {
+                            seq.push(FmtTask::PushChar(sep));
+                        }
+                        if idx < param_count {
+                            if let Some(param_name) = extract_ident_name(arg) {
+                                let mut decl = String::new();
+                                if openxml {
+                                    decl.push_str("_xlpm.");
+                                }
+                                decl.push_str(param_name);
+                                seq.push(FmtTask::PushOwned(decl));
+                                seq.push(FmtTask::PushLexicalParam(param_name));
+                                continue;
+                            }
+                        }
+                        seq.push(FmtTask::Node {
+                            node: arg,
+                            parent_prec: 0,
+                            is_right_operand_same_prec: false,
+                        });
+                    }
+                    seq.push(FmtTask::TruncateLexicalParams(base_len));
+                    seq.push(FmtTask::PushChar(')'));
+                    for t in seq.into_iter().rev() {
+                        tasks.push(t);
+                    }
+                    return;
+                }
+
+                let is_param_fn = lexical_params
+                    .iter()
+                    .any(|p| excel_names_eq_ignore_case(p, name));
+                if openxml {
+                    if is_param_fn {
+                        out.push_str("_xlpm.");
+                        out.push_str(name);
+                    } else {
+                        out.push_str(openxml_function_prefix(&upper));
+                        out.push_str(&upper);
+                    }
+                } else if is_param_fn {
+                    out.push_str(name);
+                } else {
+                    out.push_str(&upper);
+                }
+                out.push('(');
+                tasks.push(FmtTask::PushChar(')'));
+                for (idx, arg) in args.iter().enumerate().rev() {
+                    tasks.push(FmtTask::Node {
+                        node: arg,
+                        parent_prec: 0,
+                        is_right_operand_same_prec: false,
+                    });
+                    if idx > 0 {
+                        tasks.push(FmtTask::PushChar(sep));
+                    }
+                }
+            }
+            BuiltinOrLambda::Callee(callee) => {
+                let wrap =
+                    !matches!(callee.as_ref(), ExprAst::FuncCall { .. } | ExprAst::NameRef(_));
+                tasks.push(FmtTask::PushChar(')'));
+                for (idx, arg) in args.iter().enumerate().rev() {
+                    tasks.push(FmtTask::Node {
+                        node: arg,
+                        parent_prec: 0,
+                        is_right_operand_same_prec: false,
+                    });
+                    if idx > 0 {
+                        tasks.push(FmtTask::PushChar(sep));
+                    }
+                }
+                tasks.push(FmtTask::PushChar('('));
+                if wrap {
+                    tasks.push(FmtTask::PushChar(')'));
+                }
+                tasks.push(FmtTask::Node {
+                    node: callee,
+                    parent_prec: 0,
+                    is_right_operand_same_prec: false,
+                });
+                if wrap {
+                    tasks.push(FmtTask::PushChar('('));
+                }
+            }
+        },
+    }
+}
+
+fn extract_ident_name(expr: &ExprAst) -> Option<&str> {
+    match expr {
+        ExprAst::NameRef(s) => Some(s.as_ref()),
+        _ => None,
+    }
+}
+
+fn fmt_number(val: f64, culture: &NumberCulture, out: &mut String) {
+    if !val.is_finite() {
+        out.push_str(CellError::Num.as_str());
+        return;
+    }
+    let clean = round_15_significant(val);
+    if clean == 0.0 {
+        out.push('0');
+        return;
+    }
+    let mut s = clean.to_string();
+    if culture.decimal_sep != '.' {
+        if let Some(dot) = s.find('.') {
+            let mut buf = [0u8; 4];
+            s.replace_range(dot..dot + 1, culture.decimal_sep.encode_utf8(&mut buf));
+        }
+    }
+    out.push_str(&s);
+}
+
+fn fmt_quoted_string(s: &str, out: &mut String) {
+    out.push('"');
+    for ch in s.chars() {
+        if ch == '"' {
+            out.push('"');
+            out.push('"');
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('"');
+}
+
+/// Resolves `BoundSheet` against `wb` for coordinate formatting:
+/// - `Ok((Some(sheet_prefix), Option<&SheetStore>))` when the sheet reference is valid (or external `Named`).
+/// - `Err(())` when `BoundSheet::Local(sid)` points to a worksheet that was deleted from `wb` (`#REF!`).
+fn resolve_sheet_for_format<'a>(
+    wb: &'a Workbook,
+    owner_sheet: SheetId,
+    sheet: &BoundSheet,
+) -> Result<(Option<String>, Option<&'a SheetStore>), ()> {
+    match sheet {
+        BoundSheet::Current => Ok((None, wb.sheet(owner_sheet))),
+        BoundSheet::Local(sid) => {
+            let Some(st) = wb.sheet(*sid) else {
+                return Err(());
+            };
+            let prefix = format!("{}!", quote_sheet_name(&st.name));
+            Ok((Some(prefix), Some(st)))
+        }
+        BoundSheet::Named(name) => {
+            let prefix = format!("{}!", quote_sheet_name(name));
+            Ok((Some(prefix), wb.sheet_by_name(name)))
+        }
+    }
+}
+
+fn fmt_cell_ref_core(
+    wb: &Workbook,
+    owner_sheet: SheetId,
+    sheet: &BoundSheet,
+    row: &BoundAxis<RowId>,
+    col: &BoundAxis<ColId>,
+    spill_range: bool,
+    out: &mut String,
+) {
+    let Ok((prefix_opt, st_opt)) = resolve_sheet_for_format(wb, owner_sheet, sheet) else {
+        out.push_str("#REF!");
+        return;
+    };
+
+    // Preserve explicit `Kho!#REF!` when both axes were explicitly parsed as `Deleted` on a qualified sheet.
+    if row.is_deleted() && col.is_deleted() {
+        if let Some(prefix) = prefix_opt {
+            if matches!(sheet, BoundSheet::Named(_) | BoundSheet::Local(_)) {
+                out.push_str(&prefix);
+            }
+        }
+        out.push_str("#REF!");
+        return;
+    }
+
+    let r_axis = st_opt.map(|s| &s.rows);
+    let c_axis = st_opt.map(|s| &s.cols);
+    let Some((vr, abs_r)) = row.resolve_index(r_axis, EXCEL_MAX_ROWS) else {
+        out.push_str("#REF!");
+        return;
+    };
+    let Some((vc, abs_c)) = col.resolve_index(c_axis, EXCEL_MAX_COLS) else {
+        out.push_str("#REF!");
+        return;
+    };
+
+    if let Some(prefix) = prefix_opt {
+        out.push_str(&prefix);
+    }
+    out.push_str(&format_a1(vr, vc, abs_r, abs_c));
+    if spill_range {
+        out.push('#');
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fmt_range_ref(
+    wb: &Workbook,
+    owner_sheet: SheetId,
+    sheet: &BoundSheet,
+    r1: &BoundAxis<RowId>,
+    c1: &BoundAxis<ColId>,
+    r2: &BoundAxis<RowId>,
+    c2: &BoundAxis<ColId>,
+    row_witness: &AxisSpanWitness<RowId>,
+    col_witness: &AxisSpanWitness<ColId>,
+    out: &mut String,
+) {
+    let Ok((prefix_opt, st_opt)) = resolve_sheet_for_format(wb, owner_sheet, sheet) else {
+        out.push_str("#REF!");
+        return;
+    };
+    let r_axis = st_opt.map(|s| &s.rows);
+    let c_axis = st_opt.map(|s| &s.cols);
+
+    // Case 1: Full-column reference `D:D` or `$D:$F` (`r1` & `r2` are `WholeAxis`)
+    if r1.is_whole_axis() && r2.is_whole_axis() {
+        let Some(((vc1, abs_c1), (vc2, abs_c2))) =
+            resolve_range_axis_pair(c1, c2, col_witness, c_axis, EXCEL_MAX_COLS)
+        else {
+            out.push_str("#REF!");
+            return;
+        };
+        let ((lo_c, lo_abs), (hi_c, hi_abs)) = if vc1 <= vc2 {
+            ((vc1, abs_c1), (vc2, abs_c2))
+        } else {
+            ((vc2, abs_c2), (vc1, abs_c1))
+        };
+        if let Some(prefix) = prefix_opt {
+            out.push_str(&prefix);
+        }
+        if lo_abs {
+            out.push('$');
+        }
+        out.push_str(&col_index_to_letters(lo_c));
+        out.push(':');
+        if hi_abs {
+            out.push('$');
+        }
+        out.push_str(&col_index_to_letters(hi_c));
+        return;
+    }
+
+    // Case 2: Full-row reference `5:5` or `$5:$10` (`c1` & `c2` are `WholeAxis`)
+    if c1.is_whole_axis() && c2.is_whole_axis() {
+        let Some(((vr1, abs_r1), (vr2, abs_r2))) =
+            resolve_range_axis_pair(r1, r2, row_witness, r_axis, EXCEL_MAX_ROWS)
+        else {
+            out.push_str("#REF!");
+            return;
+        };
+        let ((lo_r, lo_abs), (hi_r, hi_abs)) = if vr1 <= vr2 {
+            ((vr1, abs_r1), (vr2, abs_r2))
+        } else {
+            ((vr2, abs_r2), (vr1, abs_r1))
+        };
+        if let Some(prefix) = prefix_opt {
+            out.push_str(&prefix);
+        }
+        if lo_abs {
+            out.push('$');
+        }
+        out.push_str(&(lo_r as u64 + 1).to_string());
+        out.push(':');
+        if hi_abs {
+            out.push('$');
+        }
+        out.push_str(&(hi_r as u64 + 1).to_string());
+        return;
+    }
+
+    // Case 3: Standard rectangular range `A1:B10`
+    let (Some(((vr1, abs_r1), (vr2, abs_r2))), Some(((vc1, abs_c1), (vc2, abs_c2)))) = (
+        resolve_range_axis_pair(r1, r2, row_witness, r_axis, EXCEL_MAX_ROWS),
+        resolve_range_axis_pair(c1, c2, col_witness, c_axis, EXCEL_MAX_COLS),
+    ) else {
+        out.push_str("#REF!");
+        return;
+    };
+
+    let ((top_r, top_abs), (bot_r, bot_abs)) = if vr1 <= vr2 {
+        ((vr1, abs_r1), (vr2, abs_r2))
+    } else {
+        ((vr2, abs_r2), (vr1, abs_r1))
+    };
+    let ((left_c, left_abs), (right_c, right_abs)) = if vc1 <= vc2 {
+        ((vc1, abs_c1), (vc2, abs_c2))
+    } else {
+        ((vc2, abs_c2), (vc1, abs_c1))
+    };
+
+    if let Some(prefix) = prefix_opt {
+        out.push_str(&prefix);
+    }
+    out.push_str(&format_a1(top_r, left_c, top_abs, left_abs));
+    out.push(':');
+    out.push_str(&format_a1(bot_r, right_c, bot_abs, right_abs));
+}

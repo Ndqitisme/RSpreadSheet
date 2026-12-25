@@ -1,0 +1,2711 @@
+//! Streaming OpenXML `.xlsx` / `.xlsm` writer (`write_xlsx_bytes`) with:
+//! - Automatic `[MS-XLSX]` `_xlfn.` / `_xlws.` / `_xlpm.` formula prefixing.
+//! - Automatic creation or depth-safe non-destructive splicing of `xl/metadata.xml` (`XLDAPR`
+//!   `{BDBB8CDC-FA1E-496E-A857-3C3F30C029C3}`), `sheetMetadata` relationship, `[Content_Types].xml`
+//!   override, `cm="<idx>"` + `<f t="array" ref="...">` on Dynamic Array anchor cells, AND
+//!   preservation of non-`XLDAPR` `cm`/`vm` attributes (e.g. Excel 365 Rich Data).
+//! - Exact `SheetId` ↔ `(sheetId, r:id, target path)` binding preservation (immune to out-of-order
+//!   `.rels` or sheet deletion/insertion), orphan `sheet{k}.xml.rels` cleanup on deleted sheets
+//!   and deleted external hyperlinks, and preservation of non-worksheet tabs (Chartsheets).
+//! - Complete W3C XML Namespace validity (`0 Undeclared prefix`) across `<extLst>` round-trips.
+//! - 100% byte-for-byte preservation of Unknown Parts (`xl/charts/*`, `xl/pivotTables/*`,
+//!   `xl/pivotCache/*`, `xl/drawings/*`, `xl/media/*`, `xl/slicers/*`, `xl/vbaProject.bin`,
+//!   `docProps/*`, `customXml/*`), `<drawing>`/`<legacyDrawing>`/`<tableParts>`, `.rels`, and
+//!   `[Content_Types].xml`.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use quick_xml::Reader;
+use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
+use quick_xml::writer::Writer;
+use rspreadsheet_locale::round_15_significant;
+use rspreadsheet_model::{
+    CellCoord, CellError, CellValue, CellView, CfValueObject, ColId, ColumnFilterKind,
+    ComparisonOperator, ConditionalFormatKind, DataValidationKind, DxfStyle, Hyperlink,
+    IconSetKind, PageOrder, PageOrientation, RichTextRun, RowId, SheetId, SheetStore,
+    SheetVisibility, SortOrder, StableRange, StyleId, ValidationErrorStyle, VisualRect, Workbook,
+    col_index_to_letters, excel_names_eq_ignore_case, format_a1, quote_sheet_name,
+    resolve_stable_range,
+};
+
+use crate::opc::OpcWriter;
+use crate::xlsx::metadata::{
+    CONTENT_TYPE_SHEET_METADATA, INTERNAL_ROUNDTRIP_SIDECAR_PATH, OpcRelationship,
+    PreservedCellMeta, PreservedWorkbookTab, REL_TYPE_SHEET_METADATA, RoundtripSidecar,
+    build_or_merge_xldapr_metadata, decode_roundtrip_sidecar, is_internal_sidecar_path,
+    parse_rels_xml, resolve_opc_target, write_rels_xml,
+};
+use crate::xlsx::prefix::ensure_openxml_formula_prefixes;
+use crate::xlsx::reader::{
+    parse_workbook_sheet_decls, px_to_excel_col_width, px_to_points, rels_path_for,
+};
+use crate::xlsx::styles::{write_styles_xml_with_xf0, write_underline_tag};
+use crate::xlsx::xml_util::{
+    attr_local, ensure_ext_lst_namespaces, escape_openxml_xstring, needs_xml_space_preserve,
+    skip_element,
+};
+use crate::{FormulaExport, FormulaExportSource, IoError};
+
+const REL_TYPE_OFFICE_DOCUMENT: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument";
+const REL_TYPE_WORKSHEET: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet";
+const REL_TYPE_WORKSHEET_STRICT: &str =
+    "http://purl.oclc.org/ooxml/officeDocument/relationships/worksheet";
+const REL_TYPE_STYLES: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles";
+const REL_TYPE_STYLES_STRICT: &str =
+    "http://purl.oclc.org/ooxml/officeDocument/relationships/styles";
+const REL_TYPE_SHARED_STRINGS: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings";
+const REL_TYPE_SHARED_STRINGS_STRICT: &str =
+    "http://purl.oclc.org/ooxml/officeDocument/relationships/sharedStrings";
+const REL_TYPE_HYPERLINK: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink";
+const REL_TYPE_DRAWING: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing";
+const REL_TYPE_VML_DRAWING: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/vmlDrawing";
+const REL_TYPE_TABLE: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/table";
+
+const CT_WORKBOOK_XLSX: &str =
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml";
+const CT_WORKBOOK_XLSM: &str = "application/vnd.ms-excel.sheet.macroEnabled.main+xml";
+const CT_WORKSHEET: &str =
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml";
+const CT_STYLES: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml";
+const CT_SHARED_STRINGS: &str =
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml";
+const CT_RELS: &str = "application/vnd.openxmlformats-package.relationships+xml";
+const CT_XML: &str = "application/xml";
+const CT_VBA_PROJECT: &str = "application/vnd.ms-office.vbaProject";
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct RichRunHashKey {
+    text: String,
+    font_family: Option<String>,
+    font_size_bits: Option<u32>,
+    bold: bool,
+    italic: bool,
+    underline: rspreadsheet_model::UnderlineStyle,
+    strike: bool,
+    fg_argb: Option<u32>,
+}
+
+impl RichRunHashKey {
+    fn from_run(r: &RichTextRun) -> Self {
+        let font_size_bits = r.font_size_pt.map(|v| {
+            if v == 0.0 {
+                0.0f32.to_bits()
+            } else if v.is_nan() {
+                f32::NAN.to_bits()
+            } else {
+                v.to_bits()
+            }
+        });
+        Self {
+            text: r.text.clone(),
+            font_family: r.font_family.clone(),
+            font_size_bits,
+            bold: r.bold,
+            italic: r.italic,
+            underline: r.underline,
+            strike: r.strike,
+            fg_argb: r.fg_argb,
+        }
+    }
+}
+
+enum SstItem {
+    Plain(String),
+    Rich(Vec<RichTextRun>),
+}
+
+#[derive(Default)]
+struct SharedStringsBuilder {
+    entries: Vec<SstItem>,
+    plain_index: HashMap<String, u32>,
+    rich_index: HashMap<Vec<RichRunHashKey>, u32>,
+    total_refs: u32,
+}
+
+impl SharedStringsBuilder {
+    fn intern_plain(&mut self, text: &str) -> u32 {
+        self.total_refs = self.total_refs.saturating_add(1);
+        if let Some(&idx) = self.plain_index.get(text) {
+            return idx;
+        }
+        let idx = self.entries.len() as u32;
+        self.entries.push(SstItem::Plain(text.to_string()));
+        self.plain_index.insert(text.to_string(), idx);
+        idx
+    }
+
+    fn intern_rich(&mut self, runs: &[RichTextRun]) -> u32 {
+        self.total_refs = self.total_refs.saturating_add(1);
+        let key: Vec<RichRunHashKey> = runs.iter().map(RichRunHashKey::from_run).collect();
+        if let Some(&idx) = self.rich_index.get(&key) {
+            return idx;
+        }
+        let idx = self.entries.len() as u32;
+        self.entries.push(SstItem::Rich(runs.to_vec()));
+        self.rich_index.insert(key, idx);
+        idx
+    }
+
+    fn to_xml_bytes(&self) -> Result<Vec<u8>, IoError> {
+        let mut writer = Writer::new(Vec::with_capacity(512 + self.entries.len() * 64));
+        writer
+            .write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), Some("yes"))))
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+
+        let mut root = BytesStart::new("sst");
+        let count_s = self.total_refs.to_string();
+        let uniq_s = self.entries.len().to_string();
+        root.extend_attributes([
+            (
+                "xmlns",
+                "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+            ),
+            ("count", count_s.as_str()),
+            ("uniqueCount", uniq_s.as_str()),
+        ]);
+        writer
+            .write_event(Event::Start(root))
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+
+        for item in &self.entries {
+            writer
+                .write_event(Event::Start(BytesStart::new("si")))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+            match item {
+                SstItem::Plain(text) => {
+                    write_t_tag(&mut writer, text)?;
+                }
+                SstItem::Rich(runs) => {
+                    for run in runs {
+                        write_rich_run(&mut writer, run)?;
+                    }
+                }
+            }
+            writer
+                .write_event(Event::End(BytesEnd::new("si")))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+        }
+
+        writer
+            .write_event(Event::End(BytesEnd::new("sst")))
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+        Ok(writer.into_inner())
+    }
+}
+
+fn write_t_tag(writer: &mut Writer<Vec<u8>>, text: &str) -> Result<(), IoError> {
+    let escaped_x = escape_openxml_xstring(text);
+    let mut t = BytesStart::new("t");
+    if needs_xml_space_preserve(&escaped_x) {
+        t.push_attribute(("xml:space", "preserve"));
+    }
+    writer
+        .write_event(Event::Start(t))
+        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer
+        .write_event(Event::Text(BytesText::new(&escaped_x)))
+        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer
+        .write_event(Event::End(BytesEnd::new("t")))
+        .map_err(|e| IoError::Xml(e.to_string()))?;
+    Ok(())
+}
+
+fn write_rich_run(writer: &mut Writer<Vec<u8>>, run: &RichTextRun) -> Result<(), IoError> {
+    writer
+        .write_event(Event::Start(BytesStart::new("r")))
+        .map_err(|e| IoError::Xml(e.to_string()))?;
+
+    let has_props = run.font_family.is_some()
+        || run.font_size_pt.is_some()
+        || run.bold
+        || run.italic
+        || run.strike
+        || run.underline.is_underlined()
+        || run.fg_argb.is_some();
+
+    if has_props {
+        writer
+            .write_event(Event::Start(BytesStart::new("rPr")))
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+        if run.bold {
+            writer
+                .write_event(Event::Empty(BytesStart::new("b")))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+        }
+        if run.italic {
+            writer
+                .write_event(Event::Empty(BytesStart::new("i")))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+        }
+        if run.strike {
+            writer
+                .write_event(Event::Empty(BytesStart::new("strike")))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+        }
+        write_underline_tag(writer, run.underline)?;
+        if let Some(sz_pt) = run.font_size_pt {
+            if sz_pt.is_finite() && sz_pt > 0.0 {
+                let mut sz = BytesStart::new("sz");
+                let sz_s = format!("{sz_pt}");
+                sz.push_attribute(("val", sz_s.as_str()));
+                writer
+                    .write_event(Event::Empty(sz))
+                    .map_err(|e| IoError::Xml(e.to_string()))?;
+            }
+        }
+        if let Some(argb) = run.fg_argb {
+            let mut col = BytesStart::new("color");
+            let hex = format!("{argb:08X}");
+            col.push_attribute(("rgb", hex.as_str()));
+            writer
+                .write_event(Event::Empty(col))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+        }
+        if let Some(ref fam) = run.font_family {
+            let mut rf = BytesStart::new("rFont");
+            rf.push_attribute(("val", fam.as_str()));
+            writer
+                .write_event(Event::Empty(rf))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+        }
+        writer
+            .write_event(Event::End(BytesEnd::new("rPr")))
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+    }
+
+    write_t_tag(writer, &run.text)?;
+
+    writer
+        .write_event(Event::End(BytesEnd::new("r")))
+        .map_err(|e| IoError::Xml(e.to_string()))?;
+    Ok(())
+}
+
+enum SheetRelsUpdate {
+    Unchanged,
+    Updated(Vec<u8>),
+    RemoveEmpty,
+}
+
+#[derive(Clone, Debug)]
+struct PlannedSheet {
+    xml_sheet_id: u32,
+    rel_id: String,
+    rel_target: String, // relative to `xl/`, e.g. `"worksheets/sheet1.xml"`
+    zip_path: String,   // `"xl/worksheets/sheet1.xml"`
+}
+
+#[derive(Clone, Debug)]
+enum FinalWorkbookTab {
+    Worksheet {
+        sheet_idx: usize,
+        xml_sheet_id: u32,
+        rel_id: String,
+    },
+    NonWorksheet {
+        name: String,
+        xml_sheet_id: u32,
+        state: Option<String>,
+        rel_id: String,
+    },
+}
+
+/// Recovers round-trip binding info from `INTERNAL_ROUNDTRIP_SIDECAR_PATH`, falling back to
+/// parsing any preserved `"xl/workbook.xml"` + `preserved_wb_rels` if the sidecar wasn't present.
+fn load_or_fallback_roundtrip_sidecar(
+    wb: &Workbook,
+    preserved_wb_rels: &[OpcRelationship],
+) -> Result<RoundtripSidecar, IoError> {
+    if let Some(raw_sidecar) = find_raw_entry_ci(
+        &wb.unknown_parts.raw_zip_entries,
+        INTERNAL_ROUNDTRIP_SIDECAR_PATH,
+    ) {
+        return decode_roundtrip_sidecar(raw_sidecar);
+    }
+
+    let Some(raw_wb_xml) = find_raw_entry_ci(&wb.unknown_parts.raw_zip_entries, "xl/workbook.xml")
+    else {
+        return Ok(RoundtripSidecar::default());
+    };
+
+    let decls = parse_workbook_sheet_decls(raw_wb_xml)?;
+    let rel_by_id: HashMap<&str, &OpcRelationship> = preserved_wb_rels
+        .iter()
+        .map(|r| (r.id.as_str(), r))
+        .collect();
+
+    let mut tabs = Vec::with_capacity(decls.len());
+    let mut used_xml_ids: HashSet<u32> = decls
+        .iter()
+        .filter_map(|d| d.xml_sheet_id.filter(|&id| id > 0))
+        .collect();
+    let mut next_fallback_id = 1u32;
+    let mut next_model_ws_idx = 0u16;
+
+    for decl in decls {
+        let xml_sheet_id = match decl.xml_sheet_id.filter(|&id| id > 0) {
+            Some(id) => id,
+            None => {
+                while used_xml_ids.contains(&next_fallback_id) {
+                    next_fallback_id = next_fallback_id.saturating_add(1);
+                }
+                let id = next_fallback_id;
+                used_xml_ids.insert(id);
+                id
+            }
+        };
+        let Some(rel) = rel_by_id.get(decl.rel_id.as_str()).copied() else {
+            continue;
+        };
+        if rel.rel_type == REL_TYPE_WORKSHEET || rel.rel_type == REL_TYPE_WORKSHEET_STRICT {
+            let zip_path = resolve_opc_target("xl", &rel.target);
+            tabs.push(PreservedWorkbookTab::Worksheet {
+                model_sheet_id: SheetId(next_model_ws_idx),
+                xml_sheet_id,
+                rel_id: decl.rel_id,
+                rel_target: rel.target.clone(),
+                zip_path,
+            });
+            next_model_ws_idx = next_model_ws_idx.saturating_add(1);
+        } else {
+            tabs.push(PreservedWorkbookTab::NonWorksheet {
+                name: decl.name,
+                xml_sheet_id,
+                state: decl.raw_state,
+                rel_id: decl.rel_id,
+            });
+        }
+    }
+
+    Ok(RoundtripSidecar {
+        orig_wb_path: Some("xl/workbook.xml".to_string()),
+        xf0_style_id: None,
+        tabs,
+        cell_meta: Vec::new(),
+    })
+}
+
+/// Serializes a [`Workbook`] and its formulas (via [`FormulaExportSource`]) into a valid OpenXML
+/// `.xlsx` / `.xlsm` OPC ZIP byte buffer, preserving 100% of Unknown Parts.
+pub fn write_xlsx_bytes(
+    wb: &Workbook,
+    formulas: &dyn FormulaExportSource,
+) -> Result<Vec<u8>, IoError> {
+    if wb.sheets.is_empty() {
+        return Err(IoError::InvalidSpreadsheetStructure(
+            "cannot export a workbook with 0 sheets".to_string(),
+        ));
+    }
+
+    let preserved_wb_rels = if !wb.unknown_parts.preserved_workbook_rels.is_empty() {
+        parse_rels_xml(&wb.unknown_parts.preserved_workbook_rels)?
+    } else if let Some(raw) =
+        find_raw_entry_ci(&wb.unknown_parts.raw_zip_entries, "xl/_rels/workbook.xml.rels")
+    {
+        parse_rels_xml(raw)?
+    } else {
+        Vec::new()
+    };
+
+    let sidecar = load_or_fallback_roundtrip_sidecar(wb, &preserved_wb_rels)?;
+
+    // 1. Collect differential `<dxf>` styles for conditional formatting rules and serialize `xl/styles.xml`
+    //    (preserving non-Calibri workbook default `xf[0]` font such as `"Times New Roman"` 11pt).
+    let (dxfs, dxf_index_map) = collect_workbook_dxfs(wb);
+    let (styles_xml, style_to_xf) =
+        write_styles_xml_with_xf0(&wb.styles, &dxfs, sidecar.xf0_style_id)?;
+
+    // 2. Pre-resolve exported formulas across all worksheets so we know ahead of time whether any
+    //    Dynamic Array formula is present (which requires `xl/metadata.xml` `XLDAPR` + `cm`).
+    let mut resolved_formulas: HashMap<CellCoord, FormulaExport> = HashMap::new();
+    let mut any_dynamic_array = false;
+
+    for sh in &wb.sheets {
+        for (_, _, rid, cid, cell) in sh.iter_populated_cells() {
+            if let Some(fid) = cell.formula {
+                let coord = CellCoord::new(sh.id, rid, cid);
+                if let Some(mut fe) = formulas.formula_for_cell(coord, fid) {
+                    fe.xml_formula = ensure_openxml_formula_prefixes(&fe.xml_formula);
+                    if fe.is_dynamic_array {
+                        any_dynamic_array = true;
+                    }
+                    resolved_formulas.insert(coord, fe);
+                }
+            }
+        }
+    }
+
+    // 3. Build or non-destructively merge `xl/metadata.xml` when `any_dynamic_array == true`.
+    let existing_meta_raw = find_raw_entry_ci(&wb.unknown_parts.raw_zip_entries, "xl/metadata.xml");
+    let (merged_metadata_xml, xldapr_cm_idx) = if any_dynamic_array {
+        let (xml, cm_idx) = build_or_merge_xldapr_metadata(existing_meta_raw)?;
+        (Some(xml), Some(cm_idx))
+    } else {
+        (None, None)
+    };
+
+    // 4. Plan `xl/_rels/workbook.xml.rels` and `<sheets>` mapping each `SheetId` directly to its
+    //    exact original `(sheetId, r:id, target path)` (never by `.rels` positional index `i`!).
+    let existing_ws_rels: Vec<&OpcRelationship> = preserved_wb_rels
+        .iter()
+        .filter(|r| r.rel_type == REL_TYPE_WORKSHEET || r.rel_type == REL_TYPE_WORKSHEET_STRICT)
+        .collect();
+
+    let mut orig_ws_by_sheet_id: HashMap<SheetId, (u32, String, String, String)> = HashMap::new();
+    let mut all_orig_ws_zip_paths_lower: HashSet<String> = HashSet::new();
+    let mut used_xml_sheet_ids: HashSet<u32> = HashSet::new();
+    let mut used_rel_ids: HashSet<String> =
+        preserved_wb_rels.iter().map(|r| r.id.clone()).collect();
+
+    for old_ws in &existing_ws_rels {
+        all_orig_ws_zip_paths_lower
+            .insert(resolve_opc_target("xl", &old_ws.target).to_ascii_lowercase());
+    }
+    for tab in &sidecar.tabs {
+        match tab {
+            PreservedWorkbookTab::Worksheet {
+                model_sheet_id,
+                xml_sheet_id,
+                rel_id,
+                rel_target,
+                zip_path,
+            } => {
+                used_xml_sheet_ids.insert(*xml_sheet_id);
+                used_rel_ids.insert(rel_id.clone());
+                all_orig_ws_zip_paths_lower.insert(zip_path.to_ascii_lowercase());
+                orig_ws_by_sheet_id.insert(
+                    *model_sheet_id,
+                    (
+                        *xml_sheet_id,
+                        rel_id.clone(),
+                        rel_target.clone(),
+                        zip_path.clone(),
+                    ),
+                );
+            }
+            PreservedWorkbookTab::NonWorksheet {
+                xml_sheet_id,
+                rel_id,
+                ..
+            } => {
+                used_xml_sheet_ids.insert(*xml_sheet_id);
+                used_rel_ids.insert(rel_id.clone());
+            }
+        }
+    }
+
+    let mut used_ws_targets_lower: HashSet<String> = HashSet::new();
+    let mut planned_sheets: Vec<PlannedSheet> = Vec::with_capacity(wb.sheets.len());
+
+    for (i, sh) in wb.sheets.iter().enumerate() {
+        if let Some((xml_sheet_id, rel_id, rel_target, zip_path)) = orig_ws_by_sheet_id.get(&sh.id)
+        {
+            if !used_ws_targets_lower.contains(&zip_path.to_ascii_lowercase()) {
+                used_ws_targets_lower.insert(zip_path.to_ascii_lowercase());
+                planned_sheets.push(PlannedSheet {
+                    xml_sheet_id: *xml_sheet_id,
+                    rel_id: rel_id.clone(),
+                    rel_target: rel_target.clone(),
+                    zip_path: zip_path.clone(),
+                });
+                continue;
+            }
+        } else if sidecar.tabs.is_empty() {
+            // Manual workbook without sidecar / `xl/workbook.xml`: match by `sh.id.0`, never `i`!
+            if let Some(old_rel) = existing_ws_rels.get(sh.id.0 as usize) {
+                let zip_path = resolve_opc_target("xl", &old_rel.target);
+                if !used_ws_targets_lower.contains(&zip_path.to_ascii_lowercase()) {
+                    used_ws_targets_lower.insert(zip_path.to_ascii_lowercase());
+                    let xml_sheet_id = alloc_next_xml_sheet_id(&mut used_xml_sheet_ids);
+                    planned_sheets.push(PlannedSheet {
+                        xml_sheet_id,
+                        rel_id: old_rel.id.clone(),
+                        rel_target: old_rel.target.clone(),
+                        zip_path,
+                    });
+                    continue;
+                }
+            }
+        }
+
+        // Newly added worksheet: allocate fresh `rId`, fresh `sheetId`, and a `worksheets/sheet{n}.xml`
+        // target that NEVER collides with any live OR deleted original worksheet (preventing a new
+        // sheet from inheriting a deleted sheet's `sheet{k}.xml.rels` drawings/charts!).
+        let rel_id = alloc_next_rel_id(&mut used_rel_ids);
+        let xml_sheet_id = alloc_next_xml_sheet_id(&mut used_xml_sheet_ids);
+        let mut sheet_num = i + 1;
+        let (rel_target, zip_path) = loop {
+            let rt = format!("worksheets/sheet{sheet_num}.xml");
+            let zp = format!("xl/{rt}");
+            let zp_lower = zp.to_ascii_lowercase();
+            if !used_ws_targets_lower.contains(&zp_lower)
+                && !all_orig_ws_zip_paths_lower.contains(&zp_lower)
+            {
+                used_ws_targets_lower.insert(zp_lower);
+                break (rt, zp);
+            }
+            sheet_num += 1;
+        };
+        planned_sheets.push(PlannedSheet {
+            xml_sheet_id,
+            rel_id,
+            rel_target,
+            zip_path,
+        });
+    }
+
+    // Track deleted worksheet paths AND their orphan `xl/worksheets/_rels/sheet{k}.xml.rels` files!
+    let mut deleted_part_paths_lower: HashSet<String> = HashSet::new();
+    for orig_zp_lower in &all_orig_ws_zip_paths_lower {
+        if !used_ws_targets_lower.contains(orig_zp_lower) {
+            deleted_part_paths_lower.insert(orig_zp_lower.clone());
+            deleted_part_paths_lower.insert(rels_path_for(orig_zp_lower).to_ascii_lowercase());
+        }
+    }
+    if let Some(ref orig_wb) = sidecar.orig_wb_path {
+        if !orig_wb.eq_ignore_ascii_case("xl/workbook.xml") {
+            deleted_part_paths_lower.insert(orig_wb.to_ascii_lowercase());
+            deleted_part_paths_lower.insert(rels_path_for(orig_wb).to_ascii_lowercase());
+        }
+    }
+
+    // Index preserved non-`XLDAPR` `cm`/`vm` attributes per worksheet.
+    let mut cell_meta_by_sheet: HashMap<SheetId, HashMap<(RowId, ColId), PreservedCellMeta>> =
+        HashMap::new();
+    for cm in &sidecar.cell_meta {
+        cell_meta_by_sheet
+            .entry(cm.sheet_id)
+            .or_default()
+            .insert((cm.row_id, cm.col_id), *cm);
+    }
+
+    // 5. Serialize all live worksheets & collect shared strings + any updated/deleted worksheet `.rels`.
+    let mut sst_builder = SharedStringsBuilder::default();
+    let mut written_worksheets: Vec<(String, Vec<u8>)> = Vec::with_capacity(wb.sheets.len());
+    let mut updated_sheet_rels: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+
+    for (idx, sh) in wb.sheets.iter().enumerate() {
+        let plan = &planned_sheets[idx];
+        let sh_rels_path = rels_path_for(&plan.zip_path);
+        let existing_sh_rels =
+            match find_raw_entry_ci(&wb.unknown_parts.raw_zip_entries, &sh_rels_path) {
+                Some(raw) => parse_rels_xml(raw)?,
+                None => Vec::new(),
+            };
+        let sh_cell_meta = cell_meta_by_sheet.get(&sh.id);
+
+        let (sheet_xml, rels_update) = write_worksheet_xml(
+            wb,
+            sh,
+            &existing_sh_rels,
+            &style_to_xf,
+            &dxf_index_map,
+            &resolved_formulas,
+            xldapr_cm_idx,
+            sh_cell_meta,
+            &mut sst_builder,
+        )?;
+        written_worksheets.push((plan.zip_path.clone(), sheet_xml));
+        match rels_update {
+            SheetRelsUpdate::Unchanged => {}
+            SheetRelsUpdate::Updated(sh_rels_bytes) => {
+                updated_sheet_rels.insert(sh_rels_path, sh_rels_bytes);
+            }
+            SheetRelsUpdate::RemoveEmpty => {
+                deleted_part_paths_lower.insert(sh_rels_path.to_ascii_lowercase());
+            }
+        }
+    }
+
+    let sst_xml = sst_builder.to_xml_bytes()?;
+
+    // 6. Build final `xl/_rels/workbook.xml.rels`.
+    let mut final_wb_rels: Vec<OpcRelationship> = Vec::new();
+    for ps in &planned_sheets {
+        final_wb_rels.push(OpcRelationship {
+            id: ps.rel_id.clone(),
+            rel_type: REL_TYPE_WORKSHEET.to_string(),
+            target: ps.rel_target.clone(),
+            target_mode: None,
+        });
+    }
+
+    let mut has_styles_rel = false;
+    let mut has_sst_rel = false;
+    let mut has_meta_rel = false;
+
+    for r in &preserved_wb_rels {
+        if r.rel_type == REL_TYPE_WORKSHEET || r.rel_type == REL_TYPE_WORKSHEET_STRICT {
+            continue; // Emitted accurately for surviving/added worksheets above.
+        }
+        if r.rel_type == REL_TYPE_STYLES || r.rel_type == REL_TYPE_STYLES_STRICT {
+            has_styles_rel = true;
+            final_wb_rels.push(OpcRelationship {
+                id: r.id.clone(),
+                rel_type: REL_TYPE_STYLES.to_string(),
+                target: "styles.xml".to_string(),
+                target_mode: None,
+            });
+            continue;
+        }
+        if r.rel_type == REL_TYPE_SHARED_STRINGS || r.rel_type == REL_TYPE_SHARED_STRINGS_STRICT {
+            has_sst_rel = true;
+            final_wb_rels.push(OpcRelationship {
+                id: r.id.clone(),
+                rel_type: REL_TYPE_SHARED_STRINGS.to_string(),
+                target: "sharedStrings.xml".to_string(),
+                target_mode: None,
+            });
+            continue;
+        }
+        if r.rel_type == REL_TYPE_SHEET_METADATA {
+            has_meta_rel = true;
+        }
+        // Keep 100% of non-worksheet relationships (`chartsheet`, `vbaProject.bin`, `pivotCache`, `theme`, `customXml`, etc.)!
+        final_wb_rels.push(r.clone());
+    }
+
+    if !has_styles_rel {
+        final_wb_rels.push(OpcRelationship {
+            id: alloc_next_rel_id(&mut used_rel_ids),
+            rel_type: REL_TYPE_STYLES.to_string(),
+            target: "styles.xml".to_string(),
+            target_mode: None,
+        });
+    }
+    if !has_sst_rel {
+        final_wb_rels.push(OpcRelationship {
+            id: alloc_next_rel_id(&mut used_rel_ids),
+            rel_type: REL_TYPE_SHARED_STRINGS.to_string(),
+            target: "sharedStrings.xml".to_string(),
+            target_mode: None,
+        });
+    }
+    if merged_metadata_xml.is_some() && !has_meta_rel {
+        final_wb_rels.push(OpcRelationship {
+            id: alloc_next_rel_id(&mut used_rel_ids),
+            rel_type: REL_TYPE_SHEET_METADATA.to_string(),
+            target: "metadata.xml".to_string(),
+            target_mode: None,
+        });
+    }
+
+    let wb_rels_xml = write_rels_xml(&final_wb_rels)?;
+
+    // 7. Interleave surviving/added worksheets with any preserved non-worksheet tabs (Chartsheets,
+    //    Dialogsheets, Macrosheets) and build `xl/workbook.xml`.
+    let final_tabs = build_final_workbook_tabs(wb, &planned_sheets, &sidecar.tabs, &orig_ws_by_sheet_id);
+    let workbook_xml = write_workbook_xml(wb, &final_tabs)?;
+
+    // 8. Build or merge `[Content_Types].xml` preserving 100% of unknown `<Default>` and `<Override>` entries!
+    let has_vba_project =
+        find_raw_entry_ci(&wb.unknown_parts.raw_zip_entries, "xl/vbaProject.bin").is_some();
+    let has_metadata_part = merged_metadata_xml.is_some() || existing_meta_raw.is_some();
+    let preserved_ct = if !wb.unknown_parts.preserved_content_types.is_empty() {
+        Some(wb.unknown_parts.preserved_content_types.as_slice())
+    } else {
+        find_raw_entry_ci(&wb.unknown_parts.raw_zip_entries, "[Content_Types].xml")
+    };
+    let live_ws_zip_paths: Vec<&str> = planned_sheets.iter().map(|p| p.zip_path.as_str()).collect();
+    let content_types_xml = build_or_merge_content_types_xml(
+        preserved_ct,
+        &live_ws_zip_paths,
+        &deleted_part_paths_lower,
+        sidecar.orig_wb_path.as_deref(),
+        has_metadata_part,
+        has_vba_project,
+    )?;
+
+    // 9. Build or preserve `_rels/.rels` (normalizing `officeDocument` target to `xl/workbook.xml` if needed).
+    let root_rels_xml = match find_raw_entry_ci(&wb.unknown_parts.raw_zip_entries, "_rels/.rels") {
+        Some(raw) if sidecar.orig_wb_path.as_deref().is_none_or(|p| p.eq_ignore_ascii_case("xl/workbook.xml")) => {
+            raw.to_vec()
+        }
+        Some(raw) => {
+            let mut rrels = parse_rels_xml(raw)?;
+            for r in &mut rrels {
+                if r.rel_type == REL_TYPE_OFFICE_DOCUMENT {
+                    r.target = "xl/workbook.xml".to_string();
+                }
+            }
+            write_rels_xml(&rrels)?
+        }
+        None => write_rels_xml(&[OpcRelationship {
+            id: "rId1".to_string(),
+            rel_type: REL_TYPE_OFFICE_DOCUMENT.to_string(),
+            target: "xl/workbook.xml".to_string(),
+            target_mode: None,
+        }])?,
+    };
+
+    // 10. Assemble the OPC ZIP package deterministically.
+    let mut opc = OpcWriter::new();
+    let mut written_paths_lower: HashSet<String> = HashSet::new();
+
+    write_opc_part(
+        &mut opc,
+        &mut written_paths_lower,
+        "[Content_Types].xml",
+        &content_types_xml,
+    )?;
+    write_opc_part(&mut opc, &mut written_paths_lower, "_rels/.rels", &root_rels_xml)?;
+    write_opc_part(
+        &mut opc,
+        &mut written_paths_lower,
+        "xl/workbook.xml",
+        &workbook_xml,
+    )?;
+    write_opc_part(
+        &mut opc,
+        &mut written_paths_lower,
+        "xl/_rels/workbook.xml.rels",
+        &wb_rels_xml,
+    )?;
+    write_opc_part(&mut opc, &mut written_paths_lower, "xl/styles.xml", &styles_xml)?;
+    write_opc_part(
+        &mut opc,
+        &mut written_paths_lower,
+        "xl/sharedStrings.xml",
+        &sst_xml,
+    )?;
+
+    if let Some(ref meta_bytes) = merged_metadata_xml {
+        write_opc_part(&mut opc, &mut written_paths_lower, "xl/metadata.xml", meta_bytes)?;
+    }
+
+    for (ws_path, ws_bytes) in &written_worksheets {
+        write_opc_part(&mut opc, &mut written_paths_lower, ws_path, ws_bytes)?;
+    }
+    for (rels_path, rels_bytes) in &updated_sheet_rels {
+        write_opc_part(&mut opc, &mut written_paths_lower, rels_path, rels_bytes)?;
+    }
+
+    // Write back 100% of untouched unknown parts (`xl/charts/*`, `xl/chartsheets/*`, `xl/pivotTables/*`,
+    // `xl/vbaProject.bin`, `xl/drawings/*`, `xl/media/*`, `xl/slicers/*`, `docProps/*`, `customXml/*`,
+    // untouched `.rels`, etc.), skipping internal round-trip sidecars and deleted parts!
+    for (path, raw_bytes) in &wb.unknown_parts.raw_zip_entries {
+        if is_internal_sidecar_path(path) {
+            continue;
+        }
+        let lower = path.to_ascii_lowercase();
+        if written_paths_lower.contains(&lower) {
+            continue;
+        }
+        if deleted_part_paths_lower.contains(&lower) {
+            continue;
+        }
+        write_opc_part(&mut opc, &mut written_paths_lower, path, raw_bytes)?;
+    }
+
+    Ok(opc.finish())
+}
+
+fn build_final_workbook_tabs(
+    wb: &Workbook,
+    planned_sheets: &[PlannedSheet],
+    sidecar_tabs: &[PreservedWorkbookTab],
+    orig_ws_by_sheet_id: &HashMap<SheetId, (u32, String, String, String)>,
+) -> Vec<FinalWorkbookTab> {
+    let live_sheet_ids: HashSet<SheetId> = wb.sheets.iter().map(|s| s.id).collect();
+    let mut before_ws: HashMap<SheetId, Vec<FinalWorkbookTab>> = HashMap::new();
+    let mut after_last_orig_ws: Vec<FinalWorkbookTab> = Vec::new();
+
+    for (t_idx, tab) in sidecar_tabs.iter().enumerate() {
+        if let PreservedWorkbookTab::NonWorksheet {
+            name,
+            xml_sheet_id,
+            state,
+            rel_id,
+        } = tab
+        {
+            let non_ws = FinalWorkbookTab::NonWorksheet {
+                name: name.clone(),
+                xml_sheet_id: *xml_sheet_id,
+                state: state.clone(),
+                rel_id: rel_id.clone(),
+            };
+            let next_surviving_ws = sidecar_tabs[t_idx + 1..].iter().find_map(|later| match later {
+                PreservedWorkbookTab::Worksheet { model_sheet_id, .. }
+                    if live_sheet_ids.contains(model_sheet_id) =>
+                {
+                    Some(*model_sheet_id)
+                }
+                _ => None,
+            });
+            match next_surviving_ws {
+                Some(anchor_sid) => before_ws.entry(anchor_sid).or_default().push(non_ws),
+                None => after_last_orig_ws.push(non_ws),
+            }
+        }
+    }
+
+    let last_surviving_orig_sid = wb
+        .sheets
+        .iter()
+        .rev()
+        .find(|s| orig_ws_by_sheet_id.contains_key(&s.id))
+        .map(|s| s.id);
+
+    let mut final_tabs = Vec::with_capacity(wb.sheets.len() + sidecar_tabs.len());
+    if last_surviving_orig_sid.is_none() {
+        final_tabs.append(&mut after_last_orig_ws);
+    }
+
+    for (idx, sh) in wb.sheets.iter().enumerate() {
+        if let Some(mut preceding_non_ws) = before_ws.remove(&sh.id) {
+            final_tabs.append(&mut preceding_non_ws);
+        }
+        final_tabs.push(FinalWorkbookTab::Worksheet {
+            sheet_idx: idx,
+            xml_sheet_id: planned_sheets[idx].xml_sheet_id,
+            rel_id: planned_sheets[idx].rel_id.clone(),
+        });
+        if Some(sh.id) == last_surviving_orig_sid {
+            final_tabs.append(&mut after_last_orig_ws);
+        }
+    }
+
+    final_tabs
+}
+
+fn write_opc_part(
+    opc: &mut OpcWriter,
+    written_paths_lower: &mut HashSet<String>,
+    path: &str,
+    data: &[u8],
+) -> Result<(), IoError> {
+    opc.add_auto(path, data)?;
+    written_paths_lower.insert(path.to_ascii_lowercase());
+    Ok(())
+}
+
+fn find_raw_entry_ci<'a>(map: &'a BTreeMap<String, Vec<u8>>, target: &str) -> Option<&'a [u8]> {
+    if let Some(v) = map.get(target) {
+        return Some(v.as_slice());
+    }
+    map.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(target))
+        .map(|(_, v)| v.as_slice())
+}
+
+fn alloc_next_rel_id(used: &mut HashSet<String>) -> String {
+    let mut n = 1u32;
+    loop {
+        let cand = format!("rId{n}");
+        if !used.contains(&cand) {
+            used.insert(cand.clone());
+            return cand;
+        }
+        n += 1;
+    }
+}
+
+fn alloc_next_xml_sheet_id(used: &mut HashSet<u32>) -> u32 {
+    let mut n = 1u32;
+    loop {
+        if !used.contains(&n) {
+            used.insert(n);
+            return n;
+        }
+        n = n.saturating_add(1);
+    }
+}
+
+fn collect_workbook_dxfs(wb: &Workbook) -> (Vec<DxfStyle>, HashMap<usize, u32>) {
+    // Maps `(sheet_idx << 20 | rule_idx)` to `dxfId`.
+    let mut dxfs: Vec<DxfStyle> = Vec::new();
+    let mut rule_to_dxf: HashMap<usize, u32> = HashMap::new();
+
+    for (s_idx, sh) in wb.sheets.iter().enumerate() {
+        for (r_idx, rule) in sh.conditional_formats.iter().enumerate() {
+            let style_opt = match &rule.kind {
+                ConditionalFormatKind::CellValue { style, .. } => Some(style),
+                ConditionalFormatKind::Formula { style, .. } => Some(style),
+                _ => None,
+            };
+            if let Some(st) = style_opt {
+                let dxf_id = match dxfs.iter().position(|existing| existing == st) {
+                    Some(pos) => pos as u32,
+                    None => {
+                        let id = dxfs.len() as u32;
+                        dxfs.push(st.clone());
+                        id
+                    }
+                };
+                rule_to_dxf.insert((s_idx << 20) | r_idx, dxf_id);
+            }
+        }
+    }
+    (dxfs, rule_to_dxf)
+}
+
+fn write_workbook_xml(wb: &Workbook, final_tabs: &[FinalWorkbookTab]) -> Result<Vec<u8>, IoError> {
+    let mut sheet_id_to_tab_idx: HashMap<SheetId, usize> = HashMap::with_capacity(wb.sheets.len());
+    for (tab_idx, tab) in final_tabs.iter().enumerate() {
+        if let FinalWorkbookTab::Worksheet { sheet_idx, .. } = tab {
+            sheet_id_to_tab_idx.insert(wb.sheets[*sheet_idx].id, tab_idx);
+        }
+    }
+
+    let mut writer = Writer::new(Vec::with_capacity(1024));
+    writer
+        .write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), Some("yes"))))
+        .map_err(|e| IoError::Xml(e.to_string()))?;
+
+    let mut root = BytesStart::new("workbook");
+    root.extend_attributes([
+        (
+            "xmlns",
+            "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+        ),
+        (
+            "xmlns:r",
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+        ),
+    ]);
+    writer
+        .write_event(Event::Start(root))
+        .map_err(|e| IoError::Xml(e.to_string()))?;
+
+    // `<workbookPr>`
+    let mut wb_pr = BytesStart::new("workbookPr");
+    if wb.date_system_1904 {
+        wb_pr.push_attribute(("date1904", "1"));
+    }
+    writer
+        .write_event(Event::Empty(wb_pr))
+        .map_err(|e| IoError::Xml(e.to_string()))?;
+
+    // `<bookViews><workbookView activeTab="..."/></bookViews>`
+    let active_tab_idx = sheet_id_to_tab_idx
+        .get(&wb.active_sheet)
+        .copied()
+        .or_else(|| {
+            wb.sheets
+                .first()
+                .and_then(|s| sheet_id_to_tab_idx.get(&s.id).copied())
+        })
+        .unwrap_or(0);
+    writer
+        .write_event(Event::Start(BytesStart::new("bookViews")))
+        .map_err(|e| IoError::Xml(e.to_string()))?;
+    let mut wv = BytesStart::new("workbookView");
+    let at_s = active_tab_idx.to_string();
+    wv.push_attribute(("activeTab", at_s.as_str()));
+    writer
+        .write_event(Event::Empty(wv))
+        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer
+        .write_event(Event::End(BytesEnd::new("bookViews")))
+        .map_err(|e| IoError::Xml(e.to_string()))?;
+
+    // `<sheets>` (both live worksheets and preserved non-worksheet tabs like Chartsheets!)
+    writer
+        .write_event(Event::Start(BytesStart::new("sheets")))
+        .map_err(|e| IoError::Xml(e.to_string()))?;
+    for tab in final_tabs {
+        match tab {
+            FinalWorkbookTab::Worksheet {
+                sheet_idx,
+                xml_sheet_id,
+                rel_id,
+            } => {
+                let sh = &wb.sheets[*sheet_idx];
+                let mut s_elem = BytesStart::new("sheet");
+                let sheet_id_s = xml_sheet_id.to_string();
+                s_elem.extend_attributes([
+                    ("name", sh.name.as_str()),
+                    ("sheetId", sheet_id_s.as_str()),
+                ]);
+                match sh.visible {
+                    SheetVisibility::Visible => {}
+                    SheetVisibility::Hidden => s_elem.push_attribute(("state", "hidden")),
+                    SheetVisibility::VeryHidden => s_elem.push_attribute(("state", "veryHidden")),
+                }
+                s_elem.push_attribute(("r:id", rel_id.as_str()));
+                writer
+                    .write_event(Event::Empty(s_elem))
+                    .map_err(|e| IoError::Xml(e.to_string()))?;
+            }
+            FinalWorkbookTab::NonWorksheet {
+                name,
+                xml_sheet_id,
+                state,
+                rel_id,
+            } => {
+                let mut s_elem = BytesStart::new("sheet");
+                let sheet_id_s = xml_sheet_id.to_string();
+                s_elem.extend_attributes([("name", name.as_str()), ("sheetId", sheet_id_s.as_str())]);
+                if let Some(ref st) = state {
+                    s_elem.push_attribute(("state", st.as_str()));
+                }
+                s_elem.push_attribute(("r:id", rel_id.as_str()));
+                writer
+                    .write_event(Event::Empty(s_elem))
+                    .map_err(|e| IoError::Xml(e.to_string()))?;
+            }
+        }
+    }
+    writer
+        .write_event(Event::End(BytesEnd::new("sheets")))
+        .map_err(|e| IoError::Xml(e.to_string()))?;
+
+    // `<definedNames>`
+    let all_dns = collect_export_defined_names(wb, &sheet_id_to_tab_idx);
+    if !all_dns.is_empty() {
+        writer
+            .write_event(Event::Start(BytesStart::new("definedNames")))
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+        for dn in &all_dns {
+            let mut elem = BytesStart::new("definedName");
+            elem.push_attribute(("name", dn.name.as_str()));
+            if let Some(local_idx) = dn.local_sheet_idx {
+                let ls_s = local_idx.to_string();
+                elem.push_attribute(("localSheetId", ls_s.as_str()));
+            }
+            if dn.hidden {
+                elem.push_attribute(("hidden", "1"));
+            }
+            if let Some(ref comment) = dn.comment {
+                elem.push_attribute(("comment", comment.as_str()));
+            }
+            writer
+                .write_event(Event::Start(elem))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+            let xml_f = ensure_openxml_formula_prefixes(&dn.formula);
+            writer
+                .write_event(Event::Text(BytesText::new(&xml_f)))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer
+                .write_event(Event::End(BytesEnd::new("definedName")))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+        }
+        writer
+            .write_event(Event::End(BytesEnd::new("definedNames")))
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+    }
+
+    // Preserved workbook-level `<extLst>` (guaranteed W3C XML Namespace complete!).
+    if let Some(ref raw_ext) = wb.unknown_parts.workbook_ext_lst {
+        use std::io::Write;
+        let ns_safe = ensure_ext_lst_namespaces(raw_ext, &[], &["r"])?;
+        writer
+            .get_mut()
+            .write_all(&ns_safe)
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+    }
+
+    writer
+        .write_event(Event::End(BytesEnd::new("workbook")))
+        .map_err(|e| IoError::Xml(e.to_string()))?;
+    Ok(writer.into_inner())
+}
+
+struct ExportDefinedName {
+    name: String,
+    local_sheet_idx: Option<usize>,
+    formula: String,
+    comment: Option<String>,
+    hidden: bool,
+}
+
+fn collect_export_defined_names(
+    wb: &Workbook,
+    sheet_id_to_tab_idx: &HashMap<SheetId, usize>,
+) -> Vec<ExportDefinedName> {
+    let mut out = Vec::new();
+    for dn in &wb.defined_names {
+        let local_sheet_idx = match dn.scope {
+            Some(sid) => {
+                // If `sid` was deleted from `wb.sheets`, DROP this local defined name instead of
+                // leaking it into workbook-global scope (`localSheetId = None`)!
+                let Some(&tab_idx) = sheet_id_to_tab_idx.get(&sid) else {
+                    continue;
+                };
+                if let Some(sh) = wb.sheet(sid) {
+                    if excel_names_eq_ignore_case(&dn.name, "_xlnm.Print_Area")
+                        && sh.page_setup.print_area.is_some()
+                    {
+                        // Authoritative `sh.page_setup.print_area` is synthesized below with the
+                        // current sheet name & current range!
+                        continue;
+                    }
+                    if excel_names_eq_ignore_case(&dn.name, "_xlnm.Print_Titles")
+                        && (sh.page_setup.print_title_rows.is_some()
+                            || sh.page_setup.print_title_cols.is_some())
+                    {
+                        continue;
+                    }
+                }
+                Some(tab_idx)
+            }
+            None => None,
+        };
+        out.push(ExportDefinedName {
+            name: dn.name.clone(),
+            local_sheet_idx,
+            formula: dn.formula.clone(),
+            comment: dn.comment.clone(),
+            hidden: dn.hidden,
+        });
+    }
+
+    // Synthesize `_xlnm.Print_Area` and `_xlnm.Print_Titles` from `sheet.page_setup` using the
+    // worksheet's current name, current `StableRange`, and exact `<sheets>` tab index.
+    for sh in &wb.sheets {
+        let Some(&tab_idx) = sheet_id_to_tab_idx.get(&sh.id) else {
+            continue;
+        };
+        let quoted_sh = quote_sheet_name(&sh.name);
+        if let Some(ref pa) = sh.page_setup.print_area {
+            let already = out.iter().any(|d| {
+                d.local_sheet_idx == Some(tab_idx)
+                    && excel_names_eq_ignore_case(&d.name, "_xlnm.Print_Area")
+            });
+            if !already {
+                if let Some(rect) = resolve_stable_range(pa, &sh.rows, &sh.cols) {
+                    let formula = format!(
+                        "{}!{}:{}",
+                        quoted_sh,
+                        format_a1(rect.top_row, rect.left_col, true, true),
+                        format_a1(rect.bottom_row, rect.right_col, true, true)
+                    );
+                    out.push(ExportDefinedName {
+                        name: "_xlnm.Print_Area".to_string(),
+                        local_sheet_idx: Some(tab_idx),
+                        formula,
+                        comment: None,
+                        hidden: false,
+                    });
+                }
+            }
+        }
+
+        let has_title_rows = sh.page_setup.print_title_rows.is_some();
+        let has_title_cols = sh.page_setup.print_title_cols.is_some();
+        if has_title_rows || has_title_cols {
+            let already = out.iter().any(|d| {
+                d.local_sheet_idx == Some(tab_idx)
+                    && excel_names_eq_ignore_case(&d.name, "_xlnm.Print_Titles")
+            });
+            if !already {
+                let mut parts = Vec::new();
+                if let Some((c1, c2)) = sh.page_setup.print_title_cols {
+                    if let (Some(vc1), Some(vc2)) = (sh.cols.index_of(c1), sh.cols.index_of(c2)) {
+                        let lo = vc1.min(vc2);
+                        let hi = vc1.max(vc2);
+                        parts.push(format!(
+                            "{}!${}:${}",
+                            quoted_sh,
+                            col_index_to_letters(lo),
+                            col_index_to_letters(hi)
+                        ));
+                    }
+                }
+                if let Some((r1, r2)) = sh.page_setup.print_title_rows {
+                    if let (Some(vr1), Some(vr2)) = (sh.rows.index_of(r1), sh.rows.index_of(r2)) {
+                        let lo = vr1.min(vr2) + 1;
+                        let hi = vr1.max(vr2) + 1;
+                        parts.push(format!("{}!${lo}:${hi}", quoted_sh));
+                    }
+                }
+                if !parts.is_empty() {
+                    out.push(ExportDefinedName {
+                        name: "_xlnm.Print_Titles".to_string(),
+                        local_sheet_idx: Some(tab_idx),
+                        formula: parts.join(","),
+                        comment: None,
+                        hidden: false,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_worksheet_xml(
+    wb: &Workbook,
+    sh: &SheetStore,
+    existing_sh_rels: &[OpcRelationship],
+    style_to_xf: &[u32],
+    dxf_index_map: &HashMap<usize, u32>,
+    resolved_formulas: &HashMap<CellCoord, FormulaExport>,
+    xldapr_cm_idx: Option<u32>,
+    sh_cell_meta: Option<&HashMap<(RowId, ColId), PreservedCellMeta>>,
+    sst_builder: &mut SharedStringsBuilder,
+) -> Result<(Vec<u8>, SheetRelsUpdate), IoError> {
+    let sheet_idx = wb
+        .sheets
+        .iter()
+        .position(|s| s.id == sh.id)
+        .unwrap_or(0);
+
+    let mut writer = Writer::new(Vec::with_capacity(4096));
+    writer
+        .write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), Some("yes"))))
+        .map_err(|e| IoError::Xml(e.to_string()))?;
+
+    let mut root = BytesStart::new("worksheet");
+    root.extend_attributes([
+        (
+            "xmlns",
+            "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+        ),
+        (
+            "xmlns:r",
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+        ),
+    ]);
+    writer
+        .write_event(Event::Start(root))
+        .map_err(|e| IoError::Xml(e.to_string()))?;
+
+    // 1. `<sheetPr>` (strict ECMA-376 position #1)
+    if sh.tab_color_argb.is_some() || sh.page_setup.use_fit_to_page {
+        writer
+            .write_event(Event::Start(BytesStart::new("sheetPr")))
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+        if let Some(argb) = sh.tab_color_argb {
+            let mut tc = BytesStart::new("tabColor");
+            let hex = format!("{argb:08X}");
+            tc.push_attribute(("rgb", hex.as_str()));
+            writer
+                .write_event(Event::Empty(tc))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+        }
+        if sh.page_setup.use_fit_to_page {
+            let mut psp = BytesStart::new("pageSetUpPr");
+            psp.push_attribute(("fitToPage", "1"));
+            writer
+                .write_event(Event::Empty(psp))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+        }
+        writer
+            .write_event(Event::End(BytesEnd::new("sheetPr")))
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+    }
+
+    // 2. `<dimension ref="..."/>`
+    let dim_ref = match sh.used_visual_bounds() {
+        Some(rect) => format_visual_rect_a1(rect),
+        None => "A1".to_string(),
+    };
+    let mut dim_elem = BytesStart::new("dimension");
+    dim_elem.push_attribute(("ref", dim_ref.as_str()));
+    writer
+        .write_event(Event::Empty(dim_elem))
+        .map_err(|e| IoError::Xml(e.to_string()))?;
+
+    // 3. `<sheetViews>` (with optional Freeze Panes `<pane>`)
+    writer
+        .write_event(Event::Start(BytesStart::new("sheetViews")))
+        .map_err(|e| IoError::Xml(e.to_string()))?;
+    let mut sv = BytesStart::new("sheetView");
+    sv.push_attribute(("workbookViewId", "0"));
+    if sh.id == wb.active_sheet {
+        sv.push_attribute(("tabSelected", "1"));
+    }
+    if sh.frozen_rows > 0 || sh.frozen_cols > 0 {
+        writer
+            .write_event(Event::Start(sv))
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+        let mut pane = BytesStart::new("pane");
+        if sh.frozen_cols > 0 {
+            let xs = sh.frozen_cols.to_string();
+            pane.push_attribute(("xSplit", xs.as_str()));
+        }
+        if sh.frozen_rows > 0 {
+            let ys = sh.frozen_rows.to_string();
+            pane.push_attribute(("ySplit", ys.as_str()));
+        }
+        let top_left = format_a1(sh.frozen_rows, sh.frozen_cols, false, false);
+        let active_pane = match (sh.frozen_rows > 0, sh.frozen_cols > 0) {
+            (true, true) => "bottomRight",
+            (true, false) => "bottomLeft",
+            (false, true) => "topRight",
+            (false, false) => "topLeft",
+        };
+        pane.extend_attributes([
+            ("topLeftCell", top_left.as_str()),
+            ("activePane", active_pane),
+            ("state", "frozen"),
+        ]);
+        writer
+            .write_event(Event::Empty(pane))
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer
+            .write_event(Event::End(BytesEnd::new("sheetView")))
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+    } else {
+        writer
+            .write_event(Event::Empty(sv))
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+    }
+    writer
+        .write_event(Event::End(BytesEnd::new("sheetViews")))
+        .map_err(|e| IoError::Xml(e.to_string()))?;
+
+    // 4. `<sheetFormatPr>`
+    let mut sfp = BytesStart::new("sheetFormatPr");
+    let def_row_pt = format!("{}", px_to_points(sh.rows.default_size_px()));
+    let def_col_w = format!("{:.4}", px_to_excel_col_width(sh.cols.default_size_px()));
+    sfp.extend_attributes([
+        ("defaultRowHeight", def_row_pt.as_str()),
+        ("defaultColWidth", def_col_w.as_str()),
+    ]);
+    writer
+        .write_event(Event::Empty(sfp))
+        .map_err(|e| IoError::Xml(e.to_string()))?;
+
+    // 5. `<cols>` (ONLY emitted when at least one column has custom width / hidden / outline!)
+    let col_runs = collect_custom_col_runs(sh);
+    if !col_runs.is_empty() {
+        writer
+            .write_event(Event::Start(BytesStart::new("cols")))
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+        for (min_1b, max_1b, m) in col_runs {
+            let mut c_elem = BytesStart::new("col");
+            let min_s = min_1b.to_string();
+            let max_s = max_1b.to_string();
+            let w_s = format!("{:.6}", px_to_excel_col_width(m.size_px));
+            c_elem.extend_attributes([
+                ("min", min_s.as_str()),
+                ("max", max_s.as_str()),
+                ("width", w_s.as_str()),
+            ]);
+            if m.explicitly_sized {
+                c_elem.push_attribute(("customWidth", "1"));
+            }
+            if m.hidden {
+                c_elem.push_attribute(("hidden", "1"));
+            }
+            if m.outline_level > 0 {
+                let ol_s = m.outline_level.to_string();
+                c_elem.push_attribute(("outlineLevel", ol_s.as_str()));
+            }
+            writer
+                .write_event(Event::Empty(c_elem))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+        }
+        writer
+            .write_event(Event::End(BytesEnd::new("cols")))
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+    }
+
+    // 6. `<sheetData>`
+    let mut hyperlinks_to_write: Vec<(u32, u32, Hyperlink)> = Vec::new();
+    write_sheet_data_section(
+        &mut writer,
+        wb,
+        sh,
+        style_to_xf,
+        resolved_formulas,
+        xldapr_cm_idx,
+        sh_cell_meta,
+        sst_builder,
+        &mut hyperlinks_to_write,
+    )?;
+
+    // 7. `<autoFilter>`
+    if let Some(ref af) = sh.auto_filter {
+        if let Some(rect) = resolve_stable_range(&af.range, &sh.rows, &sh.cols) {
+            write_auto_filter_section(&mut writer, sh, af, rect)?;
+        }
+    }
+
+    // 8. `<mergeCells>`
+    let active_merges = sh.active_merges();
+    if !active_merges.is_empty() {
+        let mut mc_root = BytesStart::new("mergeCells");
+        let cnt_s = active_merges.len().to_string();
+        mc_root.push_attribute(("count", cnt_s.as_str()));
+        writer
+            .write_event(Event::Start(mc_root))
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+        for (_, rect) in &active_merges {
+            let mut mc = BytesStart::new("mergeCell");
+            let r_str = format_visual_rect_a1(*rect);
+            mc.push_attribute(("ref", r_str.as_str()));
+            writer
+                .write_event(Event::Empty(mc))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+        }
+        writer
+            .write_event(Event::End(BytesEnd::new("mergeCells")))
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+    }
+
+    // 9. `<conditionalFormatting>`
+    for (r_idx, rule) in sh.conditional_formats.iter().enumerate() {
+        if let Some(sqref) = format_sqref(&rule.ranges, sh) {
+            let dxf_id = dxf_index_map.get(&((sheet_idx << 20) | r_idx)).copied();
+            write_conditional_format_rule(&mut writer, rule, &sqref, dxf_id)?;
+        }
+    }
+
+    // 10. `<dataValidations>`
+    let valid_dvs: Vec<(&rspreadsheet_model::DataValidationRule, String)> = sh
+        .data_validations
+        .iter()
+        .filter_map(|dv| format_sqref(&dv.ranges, sh).map(|sq| (dv, sq)))
+        .collect();
+    if !valid_dvs.is_empty() {
+        let mut dv_root = BytesStart::new("dataValidations");
+        let cnt_s = valid_dvs.len().to_string();
+        dv_root.push_attribute(("count", cnt_s.as_str()));
+        writer
+            .write_event(Event::Start(dv_root))
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+        for (dv, sqref) in valid_dvs {
+            write_data_validation_rule(&mut writer, dv, &sqref)?;
+        }
+        writer
+            .write_event(Event::End(BytesEnd::new("dataValidations")))
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+    }
+
+    // 11. `<hyperlinks>` (preserving existing sheet `.rels` and pruning orphan `.rels` when the
+    //     last external hyperlink on a sheet is deleted!)
+    let mut final_sh_rels: Vec<OpcRelationship> = existing_sh_rels
+        .iter()
+        .filter(|r| r.rel_type != REL_TYPE_HYPERLINK)
+        .cloned()
+        .collect();
+    let mut sh_rel_ids: HashSet<String> = final_sh_rels.iter().map(|r| r.id.clone()).collect();
+    let had_old_hlink_rels = existing_sh_rels
+        .iter()
+        .any(|r| r.rel_type == REL_TYPE_HYPERLINK);
+    let mut added_hlink_rels = false;
+
+    if !hyperlinks_to_write.is_empty() {
+        writer
+            .write_event(Event::Start(BytesStart::new("hyperlinks")))
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+        for (vr, vc, hl) in &hyperlinks_to_write {
+            let mut h_elem = BytesStart::new("hyperlink");
+            let a1 = format_a1(*vr, *vc, false, false);
+            h_elem.push_attribute(("ref", a1.as_str()));
+
+            let is_external = !hl.target.is_empty()
+                && (hl.target.contains("://")
+                    || hl.target.starts_with("mailto:")
+                    || hl.location.as_deref() != Some(hl.target.as_str()));
+            if is_external {
+                let rid = alloc_next_rel_id(&mut sh_rel_ids);
+                h_elem.push_attribute(("r:id", rid.as_str()));
+                final_sh_rels.push(OpcRelationship {
+                    id: rid,
+                    rel_type: REL_TYPE_HYPERLINK.to_string(),
+                    target: hl.target.clone(),
+                    target_mode: Some("External".to_string()),
+                });
+                added_hlink_rels = true;
+            }
+            if let Some(ref loc) = hl.location {
+                h_elem.push_attribute(("location", loc.as_str()));
+            } else if !is_external && !hl.target.is_empty() {
+                h_elem.push_attribute(("location", hl.target.as_str()));
+            }
+            if let Some(ref tip) = hl.tooltip {
+                h_elem.push_attribute(("tooltip", tip.as_str()));
+            }
+            if let Some(ref disp) = hl.display {
+                h_elem.push_attribute(("display", disp.as_str()));
+            }
+            writer
+                .write_event(Event::Empty(h_elem))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+        }
+        writer
+            .write_event(Event::End(BytesEnd::new("hyperlinks")))
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+    }
+
+    // 12. `<printOptions>`
+    let ps = &sh.page_setup;
+    if ps.print_gridlines
+        || ps.print_headings
+        || ps.center_horizontally
+        || ps.center_vertically
+    {
+        let mut po = BytesStart::new("printOptions");
+        if ps.print_gridlines {
+            po.extend_attributes([("gridLines", "1"), ("gridLinesSet", "1")]);
+        }
+        if ps.print_headings {
+            po.push_attribute(("headings", "1"));
+        }
+        if ps.center_horizontally {
+            po.push_attribute(("horizontalCentered", "1"));
+        }
+        if ps.center_vertically {
+            po.push_attribute(("verticalCentered", "1"));
+        }
+        writer
+            .write_event(Event::Empty(po))
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+    }
+
+    // 13. `<pageMargins>`
+    {
+        let m = &ps.margins;
+        let mut pm = BytesStart::new("pageMargins");
+        let l = format!("{}", m.left_in);
+        let r = format!("{}", m.right_in);
+        let t = format!("{}", m.top_in);
+        let b = format!("{}", m.bottom_in);
+        let h = format!("{}", m.header_in);
+        let f = format!("{}", m.footer_in);
+        pm.extend_attributes([
+            ("left", l.as_str()),
+            ("right", r.as_str()),
+            ("top", t.as_str()),
+            ("bottom", b.as_str()),
+            ("header", h.as_str()),
+            ("footer", f.as_str()),
+        ]);
+        writer
+            .write_event(Event::Empty(pm))
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+    }
+
+    // 14. `<pageSetup>`
+    {
+        let mut p_elem = BytesStart::new("pageSetup");
+        if let Some(code) = ps.paper_size.openxml_code() {
+            let cs = code.to_string();
+            p_elem.push_attribute(("paperSize", cs.as_str()));
+        }
+        let orient = match ps.orientation {
+            PageOrientation::Portrait => "portrait",
+            PageOrientation::Landscape => "landscape",
+        };
+        p_elem.push_attribute(("orientation", orient));
+        if !ps.use_fit_to_page && ps.scale_percent != 100 {
+            let sc = ps.scale_percent.to_string();
+            p_elem.push_attribute(("scale", sc.as_str()));
+        }
+        if ps.use_fit_to_page {
+            let ftw = ps.fit_to_width.unwrap_or(0).to_string();
+            let fth = ps.fit_to_height.unwrap_or(0).to_string();
+            p_elem.extend_attributes([
+                ("fitToWidth", ftw.as_str()),
+                ("fitToHeight", fth.as_str()),
+            ]);
+        }
+        if ps.page_order == PageOrder::OverThenDown {
+            p_elem.push_attribute(("pageOrder", "overThenDown"));
+        }
+        if ps.black_and_white {
+            p_elem.push_attribute(("blackAndWhite", "1"));
+        }
+        writer
+            .write_event(Event::Empty(p_elem))
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+    }
+
+    // 15. `<headerFooter>`
+    let hf = &ps.header_footer;
+    if hf.odd_header.is_some()
+        || hf.odd_footer.is_some()
+        || hf.even_header.is_some()
+        || hf.even_footer.is_some()
+        || hf.first_header.is_some()
+        || hf.first_footer.is_some()
+    {
+        let mut hf_elem = BytesStart::new("headerFooter");
+        if hf.different_odd_even {
+            hf_elem.push_attribute(("differentOddEven", "1"));
+        }
+        if hf.different_first {
+            hf_elem.push_attribute(("differentFirst", "1"));
+        }
+        writer
+            .write_event(Event::Start(hf_elem))
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+        for (tag, val_opt) in [
+            ("oddHeader", &hf.odd_header),
+            ("oddFooter", &hf.odd_footer),
+            ("evenHeader", &hf.even_header),
+            ("evenFooter", &hf.even_footer),
+            ("firstHeader", &hf.first_header),
+            ("firstFooter", &hf.first_footer),
+        ] {
+            if let Some(txt) = val_opt {
+                writer
+                    .write_event(Event::Start(BytesStart::new(tag)))
+                    .map_err(|e| IoError::Xml(e.to_string()))?;
+                writer
+                    .write_event(Event::Text(BytesText::new(txt)))
+                    .map_err(|e| IoError::Xml(e.to_string()))?;
+                writer
+                    .write_event(Event::End(BytesEnd::new(tag)))
+                    .map_err(|e| IoError::Xml(e.to_string()))?;
+            }
+        }
+        writer
+            .write_event(Event::End(BytesEnd::new("headerFooter")))
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+    }
+
+    // 16 & 17. `<rowBreaks>` and `<colBreaks>`
+    let mut r_breaks: Vec<u32> = ps
+        .manual_row_breaks
+        .iter()
+        .filter_map(|&rid| sh.rows.index_of(rid))
+        .collect();
+    r_breaks.sort_unstable();
+    r_breaks.dedup();
+    if !r_breaks.is_empty() {
+        write_breaks_section(&mut writer, "rowBreaks", &r_breaks, 16_383)?;
+    }
+
+    let mut c_breaks: Vec<u32> = ps
+        .manual_col_breaks
+        .iter()
+        .filter_map(|&cid| sh.cols.index_of(cid))
+        .collect();
+    c_breaks.sort_unstable();
+    c_breaks.dedup();
+    if !c_breaks.is_empty() {
+        write_breaks_section(&mut writer, "colBreaks", &c_breaks, 1_048_575)?;
+    }
+
+    // 18–20. Preserved worksheet relationship references (`<drawing>`, `<legacyDrawing>`, `<tableParts>`)
+    // in exact ECMA-376 `CT_Worksheet` order so Charts, Drawings, Comments/VML, and Tables remain 100% linked!
+    for r in existing_sh_rels {
+        if r.rel_type == REL_TYPE_DRAWING {
+            let mut d = BytesStart::new("drawing");
+            d.push_attribute(("r:id", r.id.as_str()));
+            writer
+                .write_event(Event::Empty(d))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+        }
+    }
+    for r in existing_sh_rels {
+        if r.rel_type == REL_TYPE_VML_DRAWING {
+            let mut ld = BytesStart::new("legacyDrawing");
+            ld.push_attribute(("r:id", r.id.as_str()));
+            writer
+                .write_event(Event::Empty(ld))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+        }
+    }
+    let table_rels: Vec<&OpcRelationship> = existing_sh_rels
+        .iter()
+        .filter(|r| r.rel_type == REL_TYPE_TABLE)
+        .collect();
+    if !table_rels.is_empty() {
+        let mut tp_root = BytesStart::new("tableParts");
+        let cnt = table_rels.len().to_string();
+        tp_root.push_attribute(("count", cnt.as_str()));
+        writer
+            .write_event(Event::Start(tp_root))
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+        for tr in table_rels {
+            let mut tp = BytesStart::new("tablePart");
+            tp.push_attribute(("r:id", tr.id.as_str()));
+            writer
+                .write_event(Event::Empty(tp))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+        }
+        writer
+            .write_event(Event::End(BytesEnd::new("tableParts")))
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+    }
+
+    // 21. Preserved worksheet-level `<extLst>` (guaranteed W3C XML Namespace complete!).
+    if let Some(ref raw_ext) = sh.raw_ext_lst {
+        use std::io::Write;
+        let ns_safe = ensure_ext_lst_namespaces(raw_ext, &[], &["r"])?;
+        writer
+            .get_mut()
+            .write_all(&ns_safe)
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+    }
+
+    writer
+        .write_event(Event::End(BytesEnd::new("worksheet")))
+        .map_err(|e| IoError::Xml(e.to_string()))?;
+
+    let rels_update = if added_hlink_rels || had_old_hlink_rels {
+        if final_sh_rels.is_empty() {
+            SheetRelsUpdate::RemoveEmpty
+        } else {
+            SheetRelsUpdate::Updated(write_rels_xml(&final_sh_rels)?)
+        }
+    } else {
+        SheetRelsUpdate::Unchanged
+    };
+
+    Ok((writer.into_inner(), rels_update))
+}
+
+fn collect_custom_col_runs(sh: &SheetStore) -> Vec<(u32, u32, rspreadsheet_model::AxisMetric)> {
+    if sh.cols.custom_metric_count() == 0 {
+        return Vec::new();
+    }
+    let mut runs: Vec<(u32, u32, rspreadsheet_model::AxisMetric)> = Vec::new();
+    for (v_col, cid) in sh.cols.iter() {
+        let m = sh.cols.metric_of(cid);
+        if !m.explicitly_sized && !m.hidden && m.outline_level == 0 {
+            continue;
+        }
+        let col_1b = v_col + 1;
+        if let Some(last) = runs.last_mut() {
+            if last.1 + 1 == col_1b && last.2 == m {
+                last.1 = col_1b;
+                continue;
+            }
+        }
+        runs.push((col_1b, col_1b, m));
+    }
+    runs
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_sheet_data_section(
+    writer: &mut Writer<Vec<u8>>,
+    wb: &Workbook,
+    sh: &SheetStore,
+    style_to_xf: &[u32],
+    resolved_formulas: &HashMap<CellCoord, FormulaExport>,
+    xldapr_cm_idx: Option<u32>,
+    sh_cell_meta: Option<&HashMap<(RowId, ColId), PreservedCellMeta>>,
+    sst_builder: &mut SharedStringsBuilder,
+    hyperlinks_out: &mut Vec<(u32, u32, Hyperlink)>,
+) -> Result<(), IoError> {
+    let mut populated = sh.iter_populated_cells();
+
+    // If any empty-on-import cells carry preserved non-`XLDAPR` `cm`/`vm` attributes (e.g. blank
+    // Rich Data placeholders `<c r="A2" cm="1" vm="1"/>`), merge them into `populated` so they
+    // aren't dropped!
+    if let Some(meta_map) = sh_cell_meta {
+        let has_empty_meta = meta_map.values().any(|m| m.was_empty_on_import);
+        if has_empty_meta {
+            let existing_coords: HashSet<(RowId, ColId)> =
+                populated.iter().map(|&(_, _, r, c, _)| (r, c)).collect();
+            let mut added_any = false;
+            for (&(rid, cid), m) in meta_map {
+                if m.was_empty_on_import && !existing_coords.contains(&(rid, cid)) {
+                    if let (Some(vr), Some(vc)) = (sh.rows.index_of(rid), sh.cols.index_of(cid)) {
+                        populated.push((vr, vc, rid, cid, CellView::default()));
+                        added_any = true;
+                    }
+                }
+            }
+            if added_any {
+                populated.sort_by_key(|&(vr, vc, _, _, _)| (vr, vc));
+            }
+        }
+    }
+
+    let mut cell_idx = 0usize;
+    let total_rows = sh.rows.len();
+    let has_any_custom_row_metric = sh.rows.custom_metric_count() > 0;
+
+    writer
+        .write_event(Event::Start(BytesStart::new("sheetData")))
+        .map_err(|e| IoError::Xml(e.to_string()))?;
+
+    let mut v_row = 0u32;
+    while v_row < total_rows {
+        if !has_any_custom_row_metric {
+            if cell_idx >= populated.len() {
+                break;
+            }
+            v_row = populated[cell_idx].0;
+        }
+        let Some(rid) = sh.rows.id_at(v_row) else {
+            v_row += 1;
+            continue;
+        };
+        let row_metric = sh.rows.metric_of(rid);
+        let has_custom_metric =
+            row_metric.explicitly_sized || row_metric.hidden || row_metric.outline_level > 0;
+
+        let row_cell_start = cell_idx;
+        while cell_idx < populated.len() && populated[cell_idx].0 == v_row {
+            cell_idx += 1;
+        }
+        let row_cells = &populated[row_cell_start..cell_idx];
+
+        if !has_custom_metric && row_cells.is_empty() {
+            v_row += 1;
+            continue;
+        }
+
+        let mut r_elem = BytesStart::new("row");
+        let r_1b = (v_row + 1).to_string();
+        r_elem.push_attribute(("r", r_1b.as_str()));
+        if row_metric.explicitly_sized {
+            let ht_s = format!("{}", px_to_points(row_metric.size_px));
+            r_elem.extend_attributes([("ht", ht_s.as_str()), ("customHeight", "1")]);
+        }
+        if row_metric.hidden {
+            r_elem.push_attribute(("hidden", "1"));
+        }
+        if row_metric.outline_level > 0 {
+            let ol_s = row_metric.outline_level.to_string();
+            r_elem.push_attribute(("outlineLevel", ol_s.as_str()));
+        }
+
+        if row_cells.is_empty() {
+            writer
+                .write_event(Event::Empty(r_elem))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+            v_row += 1;
+            continue;
+        }
+
+        writer
+            .write_event(Event::Start(r_elem))
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+
+        for &(vr, vc, crid, ccid, ref cell_view) in row_cells {
+            if cell_view.has_extra {
+                if let Some(hl) = sh.get_hyperlink(crid, ccid) {
+                    hyperlinks_out.push((vr, vc, hl.clone()));
+                }
+            }
+
+            let coord = CellCoord::new(sh.id, crid, ccid);
+            let f_export = resolved_formulas.get(&coord);
+            let xf_idx = style_to_xf
+                .get(cell_view.style.0 as usize)
+                .copied()
+                .unwrap_or(0);
+
+            let a1 = format_a1(vr, vc, false, false);
+            let mut c_elem = BytesStart::new("c");
+            c_elem.push_attribute(("r", a1.as_str()));
+            if xf_idx > 0 {
+                let s_str = xf_idx.to_string();
+                c_elem.push_attribute(("s", s_str.as_str()));
+            }
+
+            let preserved_cm_vm = sh_cell_meta.and_then(|m| m.get(&(crid, ccid))).filter(|m| {
+                !matches!(cell_view.value, CellValue::Empty)
+                    || f_export.is_some()
+                    || m.was_empty_on_import
+            });
+            let mut has_cm_or_vm = false;
+
+            let is_dyn = f_export.is_some_and(|fe| fe.is_dynamic_array);
+            if is_dyn {
+                if let Some(cm) = xldapr_cm_idx {
+                    let cm_s = cm.to_string();
+                    c_elem.push_attribute(("cm", cm_s.as_str()));
+                    has_cm_or_vm = true;
+                }
+            } else if let Some(orig_cm) = preserved_cm_vm.and_then(|m| m.non_xldapr_cm) {
+                let cm_s = orig_cm.to_string();
+                c_elem.push_attribute(("cm", cm_s.as_str()));
+                has_cm_or_vm = true;
+            }
+
+            if let Some(orig_vm) = preserved_cm_vm.and_then(|m| m.vm) {
+                let vm_s = orig_vm.to_string();
+                c_elem.push_attribute(("vm", vm_s.as_str()));
+                has_cm_or_vm = true;
+            }
+
+            // Determine `t` attribute and `<v>` string representation.
+            let has_formula = f_export.is_some();
+            let mut v_text_opt: Option<String> = None;
+
+            match &cell_view.value {
+                CellValue::Empty => {}
+                CellValue::Number(n) => {
+                    if n.is_finite() {
+                        let clean = round_15_significant(*n);
+                        v_text_opt = Some(if clean == 0.0 {
+                            "0".to_string()
+                        } else {
+                            clean.to_string()
+                        });
+                    } else {
+                        c_elem.push_attribute(("t", "e"));
+                        v_text_opt = Some(CellError::Num.as_str().to_string());
+                    }
+                }
+                CellValue::Bool(b) => {
+                    c_elem.push_attribute(("t", "b"));
+                    v_text_opt = Some(if *b { "1" } else { "0" }.to_string());
+                }
+                CellValue::Error(err) => {
+                    c_elem.push_attribute(("t", "e"));
+                    v_text_opt = Some(err.as_str().to_string());
+                }
+                CellValue::Text(sid) => {
+                    let plain_str = wb.strings.get(*sid);
+                    if has_formula {
+                        // OpenXML rule: formula cells returning text use `t="str"` with inline `<v>`
+                        // (preserving leading zeros like `"0518431563"`!).
+                        c_elem.push_attribute(("t", "str"));
+                        v_text_opt = Some(escape_openxml_xstring(plain_str).into_owned());
+                    } else {
+                        c_elem.push_attribute(("t", "s"));
+                        let sst_idx = if let Some(runs) = sh.get_rich_text(crid, ccid) {
+                            sst_builder.intern_rich(runs)
+                        } else {
+                            sst_builder.intern_plain(plain_str)
+                        };
+                        v_text_opt = Some(sst_idx.to_string());
+                    }
+                }
+            }
+
+            if f_export.is_none() && v_text_opt.is_none() {
+                // Styled or metadata-carrying empty cell
+                if xf_idx > 0 || has_cm_or_vm {
+                    writer
+                        .write_event(Event::Empty(c_elem))
+                        .map_err(|e| IoError::Xml(e.to_string()))?;
+                }
+                continue;
+            }
+
+            writer
+                .write_event(Event::Start(c_elem))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+
+            if let Some(fe) = f_export {
+                let mut f_elem = BytesStart::new("f");
+                if fe.is_dynamic_array || fe.spill_ref.is_some() {
+                    f_elem.push_attribute(("t", "array"));
+                    let ref_val = fe.spill_ref.as_deref().unwrap_or(a1.as_str());
+                    f_elem.push_attribute(("ref", ref_val));
+                }
+                writer
+                    .write_event(Event::Start(f_elem))
+                    .map_err(|e| IoError::Xml(e.to_string()))?;
+                writer
+                    .write_event(Event::Text(BytesText::new(&fe.xml_formula)))
+                    .map_err(|e| IoError::Xml(e.to_string()))?;
+                writer
+                    .write_event(Event::End(BytesEnd::new("f")))
+                    .map_err(|e| IoError::Xml(e.to_string()))?;
+            }
+
+            if let Some(v_txt) = v_text_opt {
+                writer
+                    .write_event(Event::Start(BytesStart::new("v")))
+                    .map_err(|e| IoError::Xml(e.to_string()))?;
+                writer
+                    .write_event(Event::Text(BytesText::new(&v_txt)))
+                    .map_err(|e| IoError::Xml(e.to_string()))?;
+                writer
+                    .write_event(Event::End(BytesEnd::new("v")))
+                    .map_err(|e| IoError::Xml(e.to_string()))?;
+            }
+
+            writer
+                .write_event(Event::End(BytesEnd::new("c")))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+        }
+
+        writer
+            .write_event(Event::End(BytesEnd::new("row")))
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+        v_row += 1;
+    }
+
+    writer
+        .write_event(Event::End(BytesEnd::new("sheetData")))
+        .map_err(|e| IoError::Xml(e.to_string()))?;
+
+    let _ = StyleId::DEFAULT;
+    Ok(())
+}
+
+fn format_visual_rect_a1(rect: VisualRect) -> String {
+    if rect.is_single_cell() {
+        format_a1(rect.top_row, rect.left_col, false, false)
+    } else {
+        format!(
+            "{}:{}",
+            format_a1(rect.top_row, rect.left_col, false, false),
+            format_a1(rect.bottom_row, rect.right_col, false, false)
+        )
+    }
+}
+
+fn format_sqref(ranges: &[StableRange], sh: &SheetStore) -> Option<String> {
+    let mut parts = Vec::with_capacity(ranges.len());
+    for r in ranges {
+        if let Some(rect) = resolve_stable_range(r, &sh.rows, &sh.cols) {
+            parts.push(format_visual_rect_a1(rect));
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
+}
+
+fn write_auto_filter_section(
+    writer: &mut Writer<Vec<u8>>,
+    sh: &SheetStore,
+    af: &rspreadsheet_model::AutoFilterState,
+    rect: VisualRect,
+) -> Result<(), IoError> {
+    let mut af_elem = BytesStart::new("autoFilter");
+    let ref_s = format_visual_rect_a1(rect);
+    af_elem.push_attribute(("ref", ref_s.as_str()));
+
+    if af.column_filters.is_empty() && af.sort_specs.is_empty() {
+        return writer
+            .write_event(Event::Empty(af_elem))
+            .map_err(|e| IoError::Xml(e.to_string()));
+    }
+
+    writer
+        .write_event(Event::Start(af_elem))
+        .map_err(|e| IoError::Xml(e.to_string()))?;
+
+    for cf in &af.column_filters {
+        let Some(vcol) = sh.cols.index_of(cf.col) else {
+            continue;
+        };
+        if vcol < rect.left_col || vcol > rect.right_col {
+            continue;
+        }
+        let rel_col = (vcol - rect.left_col).to_string();
+        if let ColumnFilterKind::Values {
+            allowed,
+            include_blanks,
+        } = &cf.kind
+        {
+            let mut fc = BytesStart::new("filterColumn");
+            fc.push_attribute(("colId", rel_col.as_str()));
+            writer
+                .write_event(Event::Start(fc))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+
+            let mut fs = BytesStart::new("filters");
+            if *include_blanks {
+                fs.push_attribute(("blank", "1"));
+            }
+            writer
+                .write_event(Event::Start(fs))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+            let mut sorted_vals: Vec<&str> = allowed.iter().map(String::as_str).collect();
+            sorted_vals.sort_unstable();
+            for val in sorted_vals {
+                let mut f_item = BytesStart::new("filter");
+                f_item.push_attribute(("val", val));
+                writer
+                    .write_event(Event::Empty(f_item))
+                    .map_err(|e| IoError::Xml(e.to_string()))?;
+            }
+            writer
+                .write_event(Event::End(BytesEnd::new("filters")))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer
+                .write_event(Event::End(BytesEnd::new("filterColumn")))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+        }
+    }
+
+    if !af.sort_specs.is_empty() {
+        let mut ss = BytesStart::new("sortState");
+        ss.push_attribute(("ref", ref_s.as_str()));
+        writer
+            .write_event(Event::Start(ss))
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+        for sp in &af.sort_specs {
+            if let Some(vcol) = sh.cols.index_of(sp.col) {
+                let col_rect = VisualRect::normalized(rect.top_row, vcol, rect.bottom_row, vcol);
+                let col_ref = format_visual_rect_a1(col_rect);
+                let mut sc = BytesStart::new("sortCondition");
+                if sp.order == SortOrder::Descending {
+                    sc.push_attribute(("descending", "1"));
+                }
+                sc.push_attribute(("ref", col_ref.as_str()));
+                writer
+                    .write_event(Event::Empty(sc))
+                    .map_err(|e| IoError::Xml(e.to_string()))?;
+            }
+        }
+        writer
+            .write_event(Event::End(BytesEnd::new("sortState")))
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+    }
+
+    writer
+        .write_event(Event::End(BytesEnd::new("autoFilter")))
+        .map_err(|e| IoError::Xml(e.to_string()))?;
+    Ok(())
+}
+
+fn format_comparison_operator(op: ComparisonOperator) -> &'static str {
+    match op {
+        ComparisonOperator::Between => "between",
+        ComparisonOperator::NotBetween => "notBetween",
+        ComparisonOperator::Equal => "equal",
+        ComparisonOperator::NotEqual => "notEqual",
+        ComparisonOperator::GreaterThan => "greaterThan",
+        ComparisonOperator::LessThan => "lessThan",
+        ComparisonOperator::GreaterOrEqual => "greaterThanOrEqual",
+        ComparisonOperator::LessOrEqual => "lessThanOrEqual",
+    }
+}
+
+fn write_data_validation_rule(
+    writer: &mut Writer<Vec<u8>>,
+    dv: &rspreadsheet_model::DataValidationRule,
+    sqref: &str,
+) -> Result<(), IoError> {
+    let mut elem = BytesStart::new("dataValidation");
+    let (v_type, op_opt, f1, f2, hide_dropdown) = match &dv.kind {
+        DataValidationKind::List {
+            source,
+            show_dropdown,
+        } => ("list", None, source.as_str(), None, !*show_dropdown),
+        DataValidationKind::Whole {
+            operator,
+            formula1,
+            formula2,
+        } => (
+            "whole",
+            Some(*operator),
+            formula1.as_str(),
+            formula2.as_deref(),
+            false,
+        ),
+        DataValidationKind::Decimal {
+            operator,
+            formula1,
+            formula2,
+        } => (
+            "decimal",
+            Some(*operator),
+            formula1.as_str(),
+            formula2.as_deref(),
+            false,
+        ),
+        DataValidationKind::Date {
+            operator,
+            formula1,
+            formula2,
+        } => (
+            "date",
+            Some(*operator),
+            formula1.as_str(),
+            formula2.as_deref(),
+            false,
+        ),
+        DataValidationKind::Custom { formula } => ("custom", None, formula.as_str(), None, false),
+    };
+
+    elem.push_attribute(("type", v_type));
+    if let Some(op) = op_opt {
+        elem.push_attribute(("operator", format_comparison_operator(op)));
+    }
+    match dv.error_style {
+        ValidationErrorStyle::Stop => {}
+        ValidationErrorStyle::Warning => elem.push_attribute(("errorStyle", "warning")),
+        ValidationErrorStyle::Information => elem.push_attribute(("errorStyle", "information")),
+    }
+    if dv.allow_blank {
+        elem.push_attribute(("allowBlank", "1"));
+    }
+    if hide_dropdown {
+        elem.push_attribute(("showDropDown", "1"));
+    }
+    if dv.show_input_message {
+        elem.push_attribute(("showInputMessage", "1"));
+    }
+    if dv.show_error_message {
+        elem.push_attribute(("showErrorMessage", "1"));
+    }
+    if let Some(ref pt) = dv.prompt_title {
+        elem.push_attribute(("promptTitle", pt.as_str()));
+    }
+    if let Some(ref pm) = dv.prompt_message {
+        elem.push_attribute(("prompt", pm.as_str()));
+    }
+    if let Some(ref et) = dv.error_title {
+        elem.push_attribute(("errorTitle", et.as_str()));
+    }
+    if let Some(ref em) = dv.error_message {
+        elem.push_attribute(("error", em.as_str()));
+    }
+    elem.push_attribute(("sqref", sqref));
+
+    writer
+        .write_event(Event::Start(elem))
+        .map_err(|e| IoError::Xml(e.to_string()))?;
+
+    writer
+        .write_event(Event::Start(BytesStart::new("formula1")))
+        .map_err(|e| IoError::Xml(e.to_string()))?;
+    let f1_xml = ensure_openxml_formula_prefixes(f1);
+    writer
+        .write_event(Event::Text(BytesText::new(&f1_xml)))
+        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer
+        .write_event(Event::End(BytesEnd::new("formula1")))
+        .map_err(|e| IoError::Xml(e.to_string()))?;
+
+    if let Some(f2_raw) = f2 {
+        writer
+            .write_event(Event::Start(BytesStart::new("formula2")))
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+        let f2_xml = ensure_openxml_formula_prefixes(f2_raw);
+        writer
+            .write_event(Event::Text(BytesText::new(&f2_xml)))
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer
+            .write_event(Event::End(BytesEnd::new("formula2")))
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+    }
+
+    writer
+        .write_event(Event::End(BytesEnd::new("dataValidation")))
+        .map_err(|e| IoError::Xml(e.to_string()))?;
+    Ok(())
+}
+
+fn write_conditional_format_rule(
+    writer: &mut Writer<Vec<u8>>,
+    rule: &rspreadsheet_model::ConditionalFormatRule,
+    sqref: &str,
+    dxf_id: Option<u32>,
+) -> Result<(), IoError> {
+    let mut cf_root = BytesStart::new("conditionalFormatting");
+    cf_root.push_attribute(("sqref", sqref));
+    writer
+        .write_event(Event::Start(cf_root))
+        .map_err(|e| IoError::Xml(e.to_string()))?;
+
+    let mut r_elem = BytesStart::new("cfRule");
+    let prio_s = rule.priority.max(1).to_string();
+    let dxf_s = dxf_id.map(|id| id.to_string());
+
+    match &rule.kind {
+        ConditionalFormatKind::CellValue {
+            operator,
+            formula1,
+            formula2,
+            ..
+        } => {
+            r_elem.push_attribute(("type", "cellIs"));
+            if let Some(ref ds) = dxf_s {
+                r_elem.push_attribute(("dxfId", ds.as_str()));
+            }
+            r_elem.extend_attributes([
+                ("priority", prio_s.as_str()),
+                ("operator", format_comparison_operator(*operator)),
+            ]);
+            if rule.stop_if_true {
+                r_elem.push_attribute(("stopIfTrue", "1"));
+            }
+            writer
+                .write_event(Event::Start(r_elem))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+            write_cf_formula_child(writer, formula1)?;
+            if let Some(f2) = formula2 {
+                write_cf_formula_child(writer, f2)?;
+            }
+            writer
+                .write_event(Event::End(BytesEnd::new("cfRule")))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+        }
+        ConditionalFormatKind::Formula { formula, .. } => {
+            r_elem.push_attribute(("type", "expression"));
+            if let Some(ref ds) = dxf_s {
+                r_elem.push_attribute(("dxfId", ds.as_str()));
+            }
+            r_elem.push_attribute(("priority", prio_s.as_str()));
+            if rule.stop_if_true {
+                r_elem.push_attribute(("stopIfTrue", "1"));
+            }
+            writer
+                .write_event(Event::Start(r_elem))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+            write_cf_formula_child(writer, formula)?;
+            writer
+                .write_event(Event::End(BytesEnd::new("cfRule")))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+        }
+        ConditionalFormatKind::ColorScale { min, mid, max } => {
+            r_elem.extend_attributes([("type", "colorScale"), ("priority", prio_s.as_str())]);
+            writer
+                .write_event(Event::Start(r_elem))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer
+                .write_event(Event::Start(BytesStart::new("colorScale")))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+            write_cfvo_tag(writer, &min.0, None)?;
+            if let Some(m) = mid {
+                write_cfvo_tag(writer, &m.0, None)?;
+            }
+            write_cfvo_tag(writer, &max.0, None)?;
+
+            for argb in [Some(min.1), mid.as_ref().map(|m| m.1), Some(max.1)]
+                .into_iter()
+                .flatten()
+            {
+                let mut col = BytesStart::new("color");
+                let hex = format!("{argb:08X}");
+                col.push_attribute(("rgb", hex.as_str()));
+                writer
+                    .write_event(Event::Empty(col))
+                    .map_err(|e| IoError::Xml(e.to_string()))?;
+            }
+            writer
+                .write_event(Event::End(BytesEnd::new("colorScale")))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer
+                .write_event(Event::End(BytesEnd::new("cfRule")))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+        }
+        ConditionalFormatKind::DataBar {
+            min,
+            max,
+            fill_argb,
+            show_value,
+            ..
+        } => {
+            r_elem.extend_attributes([("type", "dataBar"), ("priority", prio_s.as_str())]);
+            writer
+                .write_event(Event::Start(r_elem))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+            let mut db = BytesStart::new("dataBar");
+            if !*show_value {
+                db.push_attribute(("showValue", "0"));
+            }
+            writer
+                .write_event(Event::Start(db))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+            write_cfvo_tag(writer, min, None)?;
+            write_cfvo_tag(writer, max, None)?;
+            let mut col = BytesStart::new("color");
+            let hex = format!("{fill_argb:08X}");
+            col.push_attribute(("rgb", hex.as_str()));
+            writer
+                .write_event(Event::Empty(col))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer
+                .write_event(Event::End(BytesEnd::new("dataBar")))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer
+                .write_event(Event::End(BytesEnd::new("cfRule")))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+        }
+        ConditionalFormatKind::IconSet {
+            kind,
+            thresholds,
+            reverse,
+            show_value,
+        } => {
+            r_elem.extend_attributes([("type", "iconSet"), ("priority", prio_s.as_str())]);
+            writer
+                .write_event(Event::Start(r_elem))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+            let mut is_elem = BytesStart::new("iconSet");
+            let name = match kind {
+                IconSetKind::Arrows3 => "3Arrows",
+                IconSetKind::TrafficLights3 => "3TrafficLights1",
+                IconSetKind::Flags3 => "3Flags",
+                IconSetKind::Symbols3 => "3Symbols",
+                IconSetKind::Arrows4 => "4Arrows",
+                IconSetKind::Ratings4 => "4Rating",
+                IconSetKind::TrafficLights4 => "4TrafficLights",
+                IconSetKind::Arrows5 => "5Arrows",
+                IconSetKind::Quarters5 => "5Quarters",
+                IconSetKind::Ratings5 => "5Rating",
+            };
+            is_elem.push_attribute(("iconSet", name));
+            if !*show_value {
+                is_elem.push_attribute(("showValue", "0"));
+            }
+            if *reverse {
+                is_elem.push_attribute(("reverse", "1"));
+            }
+            writer
+                .write_event(Event::Start(is_elem))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+            for (cfvo, gte) in thresholds {
+                write_cfvo_tag(writer, cfvo, Some(*gte))?;
+            }
+            writer
+                .write_event(Event::End(BytesEnd::new("iconSet")))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer
+                .write_event(Event::End(BytesEnd::new("cfRule")))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+        }
+    }
+
+    writer
+        .write_event(Event::End(BytesEnd::new("conditionalFormatting")))
+        .map_err(|e| IoError::Xml(e.to_string()))?;
+    Ok(())
+}
+
+fn write_cf_formula_child(writer: &mut Writer<Vec<u8>>, f: &str) -> Result<(), IoError> {
+    writer
+        .write_event(Event::Start(BytesStart::new("formula")))
+        .map_err(|e| IoError::Xml(e.to_string()))?;
+    let xml_f = ensure_openxml_formula_prefixes(f);
+    writer
+        .write_event(Event::Text(BytesText::new(&xml_f)))
+        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer
+        .write_event(Event::End(BytesEnd::new("formula")))
+        .map_err(|e| IoError::Xml(e.to_string()))?;
+    Ok(())
+}
+
+fn write_cfvo_tag(
+    writer: &mut Writer<Vec<u8>>,
+    cfvo: &CfValueObject,
+    gte: Option<bool>,
+) -> Result<(), IoError> {
+    let mut elem = BytesStart::new("cfvo");
+    match cfvo {
+        CfValueObject::Min => elem.push_attribute(("type", "min")),
+        CfValueObject::Max => elem.push_attribute(("type", "max")),
+        CfValueObject::Number(n) => {
+            let ns = n.to_string();
+            elem.extend_attributes([("type", "num"), ("val", ns.as_str())]);
+        }
+        CfValueObject::Percent(n) => {
+            let ns = n.to_string();
+            elem.extend_attributes([("type", "percent"), ("val", ns.as_str())]);
+        }
+        CfValueObject::Percentile(n) => {
+            let ns = n.to_string();
+            elem.extend_attributes([("type", "percentile"), ("val", ns.as_str())]);
+        }
+        CfValueObject::Formula(f) => {
+            let xf = ensure_openxml_formula_prefixes(f);
+            elem.extend_attributes([("type", "formula"), ("val", xf.as_str())]);
+        }
+    }
+    if gte == Some(false) {
+        elem.push_attribute(("gte", "0"));
+    }
+    writer
+        .write_event(Event::Empty(elem))
+        .map_err(|e| IoError::Xml(e.to_string()))
+}
+
+fn write_breaks_section(
+    writer: &mut Writer<Vec<u8>>,
+    tag: &str,
+    breaks_1based: &[u32],
+    max_orth: u32,
+) -> Result<(), IoError> {
+    let mut root = BytesStart::new(tag);
+    let cnt = breaks_1based.len().to_string();
+    root.extend_attributes([
+        ("count", cnt.as_str()),
+        ("manualBreakCount", cnt.as_str()),
+    ]);
+    writer
+        .write_event(Event::Start(root))
+        .map_err(|e| IoError::Xml(e.to_string()))?;
+    let max_s = max_orth.to_string();
+    for &b in breaks_1based {
+        let mut brk = BytesStart::new("brk");
+        let id_s = b.to_string();
+        brk.extend_attributes([
+            ("id", id_s.as_str()),
+            ("max", max_s.as_str()),
+            ("man", "1"),
+        ]);
+        writer
+            .write_event(Event::Empty(brk))
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+    }
+    writer
+        .write_event(Event::End(BytesEnd::new(tag)))
+        .map_err(|e| IoError::Xml(e.to_string()))?;
+    Ok(())
+}
+
+/// Non-destructively merges required SpreadsheetML content types into `[Content_Types].xml`,
+/// keeping 100% of existing `<Default>` and `<Override>` entries for Charts, Chartsheets, Pivots,
+/// Drawings, Slicers, CustomXML, and VBA Macro `vbaProject.bin`!
+fn build_or_merge_content_types_xml(
+    preserved_ct: Option<&[u8]>,
+    live_ws_zip_paths: &[&str],
+    deleted_part_paths_lower: &HashSet<String>,
+    orig_wb_path: Option<&str>,
+    has_metadata_part: bool,
+    has_vba_project: bool,
+) -> Result<Vec<u8>, IoError> {
+    let mut defaults: Vec<(String, String)> = Vec::new();
+    let mut overrides: Vec<(String, String)> = Vec::new();
+
+    if let Some(raw) = preserved_ct.filter(|b| !b.is_empty()) {
+        let mut reader = Reader::from_reader(raw);
+        reader.config_mut().trim_text(true);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match reader
+                .read_event_into(&mut buf)
+                .map_err(|e| IoError::Xml(e.to_string()))?
+            {
+                Event::Start(e) => {
+                    if e.local_name().as_ref() != "Types" {
+                        collect_ct_tag(&e, &mut defaults, &mut overrides)?;
+                        skip_element(&mut reader, &e)?;
+                    }
+                }
+                Event::Empty(e) => {
+                    collect_ct_tag(&e, &mut defaults, &mut overrides)?;
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+    }
+
+    // Ensure mandatory `rels` and `xml` defaults exist.
+    ensure_ct_default(&mut defaults, "rels", CT_RELS);
+    ensure_ct_default(&mut defaults, "xml", CT_XML);
+    if has_vba_project
+        && !overrides
+            .iter()
+            .any(|(p, _)| p.trim_start_matches('/').eq_ignore_ascii_case("xl/vbaProject.bin"))
+    {
+        ensure_ct_default(&mut defaults, "bin", CT_VBA_PROJECT);
+    }
+
+    // Capture any existing workbook content type (even from non-standard `xl/book.xml`) before
+    // pruning deleted part overrides.
+    let orig_wb_clean = orig_wb_path.map(|p| p.trim_start_matches('/'));
+    let existing_wb_ct = overrides
+        .iter()
+        .find(|(p, _)| {
+            let clean = p.trim_start_matches('/');
+            clean.eq_ignore_ascii_case("xl/workbook.xml")
+                || orig_wb_clean.is_some_and(|owb| clean.eq_ignore_ascii_case(owb))
+        })
+        .map(|(_, ct)| ct.clone());
+
+    // Remove deleted parts (deleted worksheets, non-standard relocated `xl/book.xml`, etc.) from overrides.
+    overrides.retain(|(part, _)| {
+        let clean = part.trim_start_matches('/').to_ascii_lowercase();
+        !deleted_part_paths_lower.contains(&clean)
+    });
+
+    // Ensure `/xl/workbook.xml` override (preserving `.xlsm` macro content type if VBA is present!).
+    let target_wb_ct = match existing_wb_ct {
+        Some(ct) => ct,
+        None if has_vba_project => CT_WORKBOOK_XLSM.to_string(),
+        None => CT_WORKBOOK_XLSX.to_string(),
+    };
+    upsert_ct_override(&mut overrides, "/xl/workbook.xml", &target_wb_ct);
+
+    for ws_zip in live_ws_zip_paths {
+        let part_name = format!("/{}", ws_zip.trim_start_matches('/'));
+        upsert_ct_override(&mut overrides, &part_name, CT_WORKSHEET);
+    }
+    upsert_ct_override(&mut overrides, "/xl/styles.xml", CT_STYLES);
+    upsert_ct_override(&mut overrides, "/xl/sharedStrings.xml", CT_SHARED_STRINGS);
+    if has_metadata_part {
+        upsert_ct_override(
+            &mut overrides,
+            "/xl/metadata.xml",
+            CONTENT_TYPE_SHEET_METADATA,
+        );
+    }
+
+    let mut writer = Writer::new(Vec::with_capacity(
+        256 + (defaults.len() + overrides.len()) * 110,
+    ));
+    writer
+        .write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), Some("yes"))))
+        .map_err(|e| IoError::Xml(e.to_string()))?;
+
+    let mut root = BytesStart::new("Types");
+    root.push_attribute((
+        "xmlns",
+        "http://schemas.openxmlformats.org/package/2006/content-types",
+    ));
+    writer
+        .write_event(Event::Start(root))
+        .map_err(|e| IoError::Xml(e.to_string()))?;
+
+    for (ext, ct) in &defaults {
+        let mut d = BytesStart::new("Default");
+        d.extend_attributes([("Extension", ext.as_str()), ("ContentType", ct.as_str())]);
+        writer
+            .write_event(Event::Empty(d))
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+    }
+    for (part, ct) in &overrides {
+        let mut ov = BytesStart::new("Override");
+        ov.extend_attributes([("PartName", part.as_str()), ("ContentType", ct.as_str())]);
+        writer
+            .write_event(Event::Empty(ov))
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+    }
+
+    writer
+        .write_event(Event::End(BytesEnd::new("Types")))
+        .map_err(|e| IoError::Xml(e.to_string()))?;
+    Ok(writer.into_inner())
+}
+
+fn collect_ct_tag(
+    e: &BytesStart<'_>,
+    defaults: &mut Vec<(String, String)>,
+    overrides: &mut Vec<(String, String)>,
+) -> Result<(), IoError> {
+    match e.local_name().as_ref() {
+        "Default" => {
+            if let (Some(ext), Some(ct)) =
+                (attr_local(e, "Extension")?, attr_local(e, "ContentType")?)
+            {
+                defaults.push((ext, ct));
+            }
+        }
+        "Override" => {
+            if let (Some(part), Some(ct)) =
+                (attr_local(e, "PartName")?, attr_local(e, "ContentType")?)
+            {
+                overrides.push((part, ct));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn ensure_ct_default(defaults: &mut Vec<(String, String)>, ext: &str, ct: &str) {
+    if !defaults.iter().any(|(e, _)| e.eq_ignore_ascii_case(ext)) {
+        defaults.push((ext.to_string(), ct.to_string()));
+    }
+}
+
+fn upsert_ct_override(overrides: &mut Vec<(String, String)>, part_name: &str, ct: &str) {
+    let target_clean = part_name.trim_start_matches('/');
+    if let Some((_, existing_ct)) = overrides
+        .iter_mut()
+        .find(|(p, _)| p.trim_start_matches('/').eq_ignore_ascii_case(target_clean))
+    {
+        *existing_ct = ct.to_string();
+    } else {
+        overrides.push((part_name.to_string(), ct.to_string()));
+    }
+}

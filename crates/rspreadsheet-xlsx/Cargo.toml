@@ -1,0 +1,16 @@
+[package]
+name = "rspreadsheet-xlsx"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.89"
+license.workspace = true
+repository.workspace = true
+description = "Bidirectional streaming OpenXML (.xlsx) reader/writer preserving Unknown Parts, _xlfn. prefixes, and XLDAPR metadata on pure-Rust OPC ZIP, plus SIMD CSV/TSV I/O for RSpreadsheet."
+
+[dependencies]
+rspreadsheet-model = { path = "../rspreadsheet-model" }
+rspreadsheet-locale = { path = "../rspreadsheet-locale" }
+quick-xml = "0.43"
+miniz_oxide = "0.8"
+crc32fast = "1.5"
+memchr = "2.8"

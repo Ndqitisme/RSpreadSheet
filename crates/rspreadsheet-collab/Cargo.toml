@@ -1,0 +1,11 @@
+[package]
+name = "rspreadsheet-collab"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure-std 2D spreadsheet CRDT with HLC LWW registers, fractional indexing with rebalancing, tombstones, RSOP binary op-log, per-peer undo, and time-travel for RSpreadsheet."
+
+[dependencies]
+rspreadsheet-model = { path = "../rspreadsheet-model" }

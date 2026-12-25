@@ -1,0 +1,23 @@
+//! `rspreadsheet-locale` — Pure-`std` Excel IEEE 754 15-digit float semantics, 1900/1904 serial
+//! date conversion (preserving Lotus 1-2-3 `1900-02-29 == 60`), 100% port of ReoGrid's pinned
+//! `vi-VN` `NumberCulture`, and compact SSF number/currency/percent/date/section formatting.
+
+#![forbid(unsafe_code)]
+
+pub mod culture;
+pub mod date;
+pub mod math;
+pub mod ssf;
+
+pub use culture::{CellFormatKind, NumberCulture, try_read_strict};
+pub use date::{
+    gregorian_days_in_month, is_gregorian_leap_year, parse_date_input, serial_to_ymdhms,
+    ymd_to_serial, ymdhms_to_serial,
+};
+pub use math::{
+    excel_float_cmp, excel_float_eq, excel_snap_add, excel_snap_sub, round_15_significant,
+};
+pub use ssf::{
+    FormattedText, builtin_num_fmt_code, format_excel_text, format_excel_value, format_general,
+    is_date_num_fmt,
+};

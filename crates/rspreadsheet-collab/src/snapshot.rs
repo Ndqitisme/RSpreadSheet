@@ -1,0 +1,1742 @@
+//! Time-Travel (`checkout_at`) & Compacted Snapshot Binary Serialization (`RSSN v1`)
+//! preventing unbounded RAM op-log growth in long-running collaborative sessions.
+
+use std::collections::{BTreeMap, HashSet};
+
+use rspreadsheet_model::{
+    AutoFilterState, AxisMetric, BorderEdge, BorderStyle, CellBorders, CellComment, CellCoord,
+    CellExtra, CellStyle, CfValueObject, ColId, ColumnFilter, ColumnFilterKind,
+    ComparisonOperator, ConditionalFormatKind, ConditionalFormatRule, DataValidationKind,
+    DataValidationRule, DefinedName, DxfStyle, HeaderFooterSetup, Hyperlink, IconSetKind,
+    PageMargins, PageOrder, PageOrientation, PageSetup, PaperSize, RichTextRun, RowId, SheetId,
+    SheetVisibility, SortOrder, SortSpec, StableRange, TableColumnDef, TableDef, TableStyleInfo,
+    TotalsRowFunction, UnderlineStyle, UnknownPartsStore, ValidationErrorStyle,
+};
+
+use crate::error::CollabError;
+use crate::frackey::FracKey;
+use crate::hlc::Hlc;
+use crate::oplog::{
+    CellContent, StateVector, VarReader, VarWriter, decode_axis_metric, decode_cell_content,
+    decode_cell_style, decode_coord, decode_frackey, decode_hlc, decode_merged_region,
+    decode_op_id, decode_visibility, encode_axis_metric, encode_cell_content, encode_cell_style,
+    encode_coord, encode_frackey, encode_hlc, encode_merged_region, encode_op_id,
+    encode_visibility,
+};
+use crate::replica::{
+    AxisEntry, CellRegister, LwwReg, MergeKey, SheetBaselineMeta, SheetCrdt, WorkbookBaseline,
+};
+
+/// 5-byte magic header for `RSSN v1` compacted snapshots.
+pub const RSSN_MAGIC: [u8; 5] = *b"RSSN\x01";
+
+/// Compacted CRDT snapshot capturing the exact winning LWW register states, tombstones,
+/// [`StateVector`], maximum [`Hlc`], and baseline workbook metadata in $O(\text{cells + axes})$
+/// space without historical op-log bloat.
+#[derive(Clone, PartialEq, Debug)]
+pub struct CompactedState {
+    pub max_hlc: Hlc,
+    pub state_vector: StateVector,
+    pub wb_baseline: WorkbookBaseline,
+    pub sheets: BTreeMap<SheetId, SheetCrdt>,
+    pub cells: BTreeMap<CellCoord, CellRegister>,
+}
+
+impl Default for CompactedState {
+    fn default() -> Self {
+        Self {
+            max_hlc: Hlc::ZERO,
+            state_vector: StateVector::new(),
+            wb_baseline: WorkbookBaseline::default(),
+            sheets: BTreeMap::new(),
+            cells: BTreeMap::new(),
+        }
+    }
+}
+
+/// Encodes a [`CompactedState`] into `RSSN v1` binary format.
+pub fn encode_compacted_state(snap: &CompactedState) -> Vec<u8> {
+    let mut w = VarWriter::with_capacity(64 + snap.cells.len() * 32);
+    w.write_raw(&RSSN_MAGIC);
+    encode_hlc(&mut w, snap.max_hlc);
+    snap.state_vector.encode_body(&mut w);
+    encode_workbook_baseline(&mut w, &snap.wb_baseline);
+
+    w.write_var_u32(snap.sheets.len() as u32);
+    for sheet in snap.sheets.values() {
+        encode_sheet_crdt(&mut w, sheet);
+    }
+
+    w.write_var_u32(snap.cells.len() as u32);
+    for (&coord, reg) in &snap.cells {
+        encode_coord(&mut w, coord);
+        encode_lww(&mut w, &reg.content, encode_cell_content);
+        encode_lww(&mut w, &reg.style, encode_cell_style);
+    }
+
+    w.into_bytes()
+}
+
+/// Decodes a [`CompactedState`] from `RSSN v1` binary format with strict bounds checking.
+pub fn decode_compacted_state(bytes: &[u8]) -> Result<CompactedState, CollabError> {
+    let mut r = VarReader::new(bytes);
+    r.expect_magic(&RSSN_MAGIC, "RSSN v1")?;
+    let max_hlc = decode_hlc(&mut r)?;
+    let state_vector = StateVector::decode_body(&mut r)?;
+    let wb_baseline = decode_workbook_baseline(&mut r)?;
+
+    let sheet_count = r.read_var_u32("CompactedState.sheet_count")? as usize;
+    if sheet_count.saturating_mul(16) > r.remaining() {
+        return Err(CollabError::TruncatedBuffer {
+            context: "CompactedState.sheets",
+        });
+    }
+    let mut sheets = BTreeMap::new();
+    for _ in 0..sheet_count {
+        let s = decode_sheet_crdt(&mut r)?;
+        if sheets.insert(s.id, s).is_some() {
+            return Err(CollabError::CorruptedPayload {
+                context: "duplicate SheetId in RSSN snapshot",
+            });
+        }
+    }
+
+    let cell_count = r.read_var_u32("CompactedState.cell_count")? as usize;
+    // Each cell record uses >= 18 bytes (`coord:18 + 2 LWW registers`).
+    if cell_count.saturating_mul(18) > r.remaining() {
+        return Err(CollabError::TruncatedBuffer {
+            context: "CompactedState.cells",
+        });
+    }
+    let mut cells = BTreeMap::new();
+    for _ in 0..cell_count {
+        let coord = decode_coord(&mut r)?;
+        let content: LwwReg<CellContent> = decode_lww(&mut r, decode_cell_content)?;
+        let style: LwwReg<CellStyle> = decode_lww(&mut r, decode_cell_style)?;
+        if cells.insert(coord, CellRegister { content, style }).is_some() {
+            return Err(CollabError::CorruptedPayload {
+                context: "duplicate CellCoord in RSSN snapshot",
+            });
+        }
+    }
+
+    r.expect_eof()?;
+    Ok(CompactedState {
+        max_hlc,
+        state_vector,
+        wb_baseline,
+        sheets,
+        cells,
+    })
+}
+
+/* ============================================================================
+ * Helpers for LWW Register & Baseline Metadata Encoding
+ * ============================================================================ */
+
+fn encode_lww<T, F>(w: &mut VarWriter, reg: &LwwReg<T>, encode_val: F)
+where
+    F: FnOnce(&mut VarWriter, &T),
+{
+    encode_hlc(w, reg.hlc);
+    encode_op_id(w, reg.origin_op);
+    encode_val(w, &reg.value);
+}
+
+fn decode_lww<T, F>(r: &mut VarReader<'_>, decode_val: F) -> Result<LwwReg<T>, CollabError>
+where
+    F: FnOnce(&mut VarReader<'_>) -> Result<T, CollabError>,
+{
+    let hlc = decode_hlc(r)?;
+    let origin_op = decode_op_id(r)?;
+    let value = decode_val(r)?;
+    Ok(LwwReg {
+        value,
+        hlc,
+        origin_op,
+    })
+}
+
+fn encode_workbook_baseline(w: &mut VarWriter, base: &WorkbookBaseline) {
+    w.write_u16_le(base.active_sheet.0);
+    w.write_bool(base.date_system_1904);
+    w.write_var_u32(base.defined_names.len() as u32);
+    for dn in &base.defined_names {
+        w.write_str(&dn.name);
+        match dn.scope {
+            Some(sid) => {
+                w.write_u8(1);
+                w.write_u16_le(sid.0);
+            }
+            None => w.write_u8(0),
+        }
+        w.write_str(&dn.formula);
+        w.write_opt_str(dn.comment.as_deref());
+        w.write_bool(dn.hidden);
+    }
+
+    // Preserved OpenXML UnknownPartsStore
+    w.write_var_u32(base.unknown_parts.raw_zip_entries.len() as u32);
+    for (path, data) in &base.unknown_parts.raw_zip_entries {
+        w.write_str(path);
+        w.write_bytes(data);
+    }
+    match &base.unknown_parts.workbook_ext_lst {
+        Some(ext) => {
+            w.write_u8(1);
+            w.write_bytes(ext);
+        }
+        None => w.write_u8(0),
+    }
+    w.write_bytes(&base.unknown_parts.preserved_content_types);
+    w.write_bytes(&base.unknown_parts.preserved_workbook_rels);
+}
+
+fn decode_workbook_baseline(r: &mut VarReader<'_>) -> Result<WorkbookBaseline, CollabError> {
+    let active_sheet = SheetId(r.read_u16_le("WorkbookBaseline.active_sheet")?);
+    let date_system_1904 = r.read_bool("WorkbookBaseline.date_system_1904")?;
+
+    let dn_count = r.read_var_u32("WorkbookBaseline.defined_names")? as usize;
+    if dn_count.saturating_mul(5) > r.remaining() {
+        return Err(CollabError::TruncatedBuffer {
+            context: "WorkbookBaseline.defined_names",
+        });
+    }
+    let mut defined_names = Vec::with_capacity(dn_count);
+    for _ in 0..dn_count {
+        let name = r.read_str("DefinedName.name")?;
+        let scope = match r.read_u8("DefinedName.scope_flag")? {
+            0 => None,
+            1 => Some(SheetId(r.read_u16_le("DefinedName.scope")?)),
+            _ => {
+                return Err(CollabError::CorruptedPayload {
+                    context: "DefinedName.scope_flag",
+                });
+            }
+        };
+        let formula = r.read_str("DefinedName.formula")?;
+        let comment = r.read_opt_str("DefinedName.comment")?;
+        let hidden = r.read_bool("DefinedName.hidden")?;
+        defined_names.push(DefinedName {
+            name,
+            scope,
+            formula,
+            comment,
+            hidden,
+        });
+    }
+
+    let zip_count = r.read_var_u32("UnknownPartsStore.raw_zip_entries")? as usize;
+    if zip_count.saturating_mul(2) > r.remaining() {
+        return Err(CollabError::TruncatedBuffer {
+            context: "UnknownPartsStore.raw_zip_entries",
+        });
+    }
+    let mut raw_zip_entries = BTreeMap::new();
+    for _ in 0..zip_count {
+        let path = r.read_str("UnknownPartsStore.path")?;
+        let data = r.read_bytes("UnknownPartsStore.data")?;
+        raw_zip_entries.insert(path, data);
+    }
+    let workbook_ext_lst = match r.read_u8("UnknownPartsStore.workbook_ext_lst_flag")? {
+        0 => None,
+        1 => Some(r.read_bytes("UnknownPartsStore.workbook_ext_lst")?),
+        _ => {
+            return Err(CollabError::CorruptedPayload {
+                context: "UnknownPartsStore.workbook_ext_lst_flag",
+            });
+        }
+    };
+    let preserved_content_types = r.read_bytes("UnknownPartsStore.preserved_content_types")?;
+    let preserved_workbook_rels = r.read_bytes("UnknownPartsStore.preserved_workbook_rels")?;
+
+    Ok(WorkbookBaseline {
+        active_sheet,
+        date_system_1904,
+        defined_names,
+        unknown_parts: UnknownPartsStore {
+            raw_zip_entries,
+            workbook_ext_lst,
+            preserved_content_types,
+            preserved_workbook_rels,
+        },
+    })
+}
+
+fn encode_sheet_crdt(w: &mut VarWriter, sheet: &SheetCrdt) {
+    w.write_u16_le(sheet.id.0);
+    encode_lww(w, &sheet.pos, encode_frackey);
+    encode_lww(w, &sheet.alive, |w, &b| w.write_bool(b));
+    encode_lww(w, &sheet.name, |w, s| w.write_str(s));
+    encode_lww(w, &sheet.visible, |w, &v| encode_visibility(w, v));
+    encode_lww(w, &sheet.tab_color_argb, |w, &c| w.write_opt_u32_le(c));
+
+    // Baseline sheet settings
+    w.write_u16_le(sheet.baseline.default_row_px);
+    w.write_u16_le(sheet.baseline.default_col_px);
+    w.write_var_u32(sheet.baseline.frozen_rows);
+    w.write_var_u32(sheet.baseline.frozen_cols);
+    match &sheet.baseline.raw_ext_lst {
+        Some(ext) => {
+            w.write_u8(1);
+            w.write_bytes(ext);
+        }
+        None => w.write_u8(0),
+    }
+    encode_page_setup(w, &sheet.baseline.page_setup);
+    encode_cell_extras(w, &sheet.baseline.extras);
+    encode_conditional_formats(w, &sheet.baseline.conditional_formats);
+    encode_data_validations(w, &sheet.baseline.data_validations);
+    encode_opt_auto_filter(w, sheet.baseline.auto_filter.as_ref());
+    encode_tables(w, &sheet.baseline.tables);
+
+    w.write_var_u32(sheet.rows.len() as u32);
+    for entry in sheet.rows.values() {
+        w.write_u64_le(entry.id.0);
+        encode_lww(w, &entry.pos, encode_frackey);
+        encode_lww(w, &entry.alive, |w, &b| w.write_bool(b));
+        encode_lww(w, &entry.metric, |w, &m| encode_axis_metric(w, m));
+    }
+
+    w.write_var_u32(sheet.cols.len() as u32);
+    for entry in sheet.cols.values() {
+        w.write_u64_le(entry.id.0);
+        encode_lww(w, &entry.pos, encode_frackey);
+        encode_lww(w, &entry.alive, |w, &b| w.write_bool(b));
+        encode_lww(w, &entry.metric, |w, &m| encode_axis_metric(w, m));
+    }
+
+    w.write_var_u32(sheet.merges.len() as u32);
+    for (&mkey, reg) in &sheet.merges {
+        encode_merged_region(w, mkey.into());
+        encode_lww(w, reg, |w, &b| w.write_bool(b));
+    }
+}
+
+fn decode_sheet_crdt(r: &mut VarReader<'_>) -> Result<SheetCrdt, CollabError> {
+    let id = SheetId(r.read_u16_le("SheetCrdt.id")?);
+    let pos: LwwReg<FracKey> = decode_lww(r, decode_frackey)?;
+    let alive: LwwReg<bool> = decode_lww(r, |r| r.read_bool("SheetCrdt.alive"))?;
+    let name: LwwReg<String> = decode_lww(r, |r| r.read_str("SheetCrdt.name"))?;
+    let visible: LwwReg<SheetVisibility> = decode_lww(r, decode_visibility)?;
+    let tab_color_argb: LwwReg<Option<u32>> =
+        decode_lww(r, |r| r.read_opt_u32_le("SheetCrdt.tab_color"))?;
+
+    let default_row_px = r.read_u16_le("SheetBaseline.default_row_px")?;
+    let default_col_px = r.read_u16_le("SheetBaseline.default_col_px")?;
+    let frozen_rows = r.read_var_u32("SheetBaseline.frozen_rows")?;
+    let frozen_cols = r.read_var_u32("SheetBaseline.frozen_cols")?;
+    let raw_ext_lst = match r.read_u8("SheetBaseline.raw_ext_lst_flag")? {
+        0 => None,
+        1 => Some(r.read_bytes("SheetBaseline.raw_ext_lst")?),
+        _ => {
+            return Err(CollabError::CorruptedPayload {
+                context: "SheetBaseline.raw_ext_lst_flag",
+            });
+        }
+    };
+    let page_setup = decode_page_setup(r)?;
+    let extras = decode_cell_extras(r)?;
+    let conditional_formats = decode_conditional_formats(r)?;
+    let data_validations = decode_data_validations(r)?;
+    let auto_filter = decode_opt_auto_filter(r)?;
+    let tables = decode_tables(r)?;
+
+    let row_count = r.read_var_u32("SheetCrdt.row_count")? as usize;
+    if row_count.saturating_mul(20) > r.remaining() {
+        return Err(CollabError::TruncatedBuffer {
+            context: "SheetCrdt.rows",
+        });
+    }
+    let mut rows = BTreeMap::new();
+    for _ in 0..row_count {
+        let rid = RowId(r.read_u64_le("RowId")?);
+        let r_pos = decode_lww(r, decode_frackey)?;
+        let r_alive = decode_lww(r, |r| r.read_bool("Row.alive"))?;
+        let r_metric: LwwReg<AxisMetric> = decode_lww(r, decode_axis_metric)?;
+        if rows
+            .insert(
+                rid,
+                AxisEntry {
+                    id: rid,
+                    pos: r_pos,
+                    alive: r_alive,
+                    metric: r_metric,
+                },
+            )
+            .is_some()
+        {
+            return Err(CollabError::CorruptedPayload {
+                context: "duplicate RowId in RSSN snapshot",
+            });
+        }
+    }
+
+    let col_count = r.read_var_u32("SheetCrdt.col_count")? as usize;
+    if col_count.saturating_mul(20) > r.remaining() {
+        return Err(CollabError::TruncatedBuffer {
+            context: "SheetCrdt.cols",
+        });
+    }
+    let mut cols = BTreeMap::new();
+    for _ in 0..col_count {
+        let cid = ColId(r.read_u64_le("ColId")?);
+        let c_pos = decode_lww(r, decode_frackey)?;
+        let c_alive = decode_lww(r, |r| r.read_bool("Col.alive"))?;
+        let c_metric: LwwReg<AxisMetric> = decode_lww(r, decode_axis_metric)?;
+        if cols
+            .insert(
+                cid,
+                AxisEntry {
+                    id: cid,
+                    pos: c_pos,
+                    alive: c_alive,
+                    metric: c_metric,
+                },
+            )
+            .is_some()
+        {
+            return Err(CollabError::CorruptedPayload {
+                context: "duplicate ColId in RSSN snapshot",
+            });
+        }
+    }
+
+    let merge_count = r.read_var_u32("SheetCrdt.merge_count")? as usize;
+    if merge_count.saturating_mul(32) > r.remaining() {
+        return Err(CollabError::TruncatedBuffer {
+            context: "SheetCrdt.merges",
+        });
+    }
+    let mut merges = BTreeMap::new();
+    for _ in 0..merge_count {
+        let region = decode_merged_region(r)?;
+        let reg = decode_lww(r, |r| r.read_bool("Merge.alive"))?;
+        if merges.insert(MergeKey::from(region), reg).is_some() {
+            return Err(CollabError::CorruptedPayload {
+                context: "duplicate MergedRegion in RSSN snapshot",
+            });
+        }
+    }
+
+    Ok(SheetCrdt {
+        id,
+        pos,
+        alive,
+        name,
+        visible,
+        tab_color_argb,
+        rows,
+        cols,
+        merges,
+        baseline: SheetBaselineMeta {
+            default_row_px,
+            default_col_px,
+            frozen_rows,
+            frozen_cols,
+            conditional_formats,
+            data_validations,
+            auto_filter,
+            tables,
+            page_setup,
+            raw_ext_lst,
+            extras,
+        },
+    })
+}
+
+fn encode_page_setup(w: &mut VarWriter, ps: &PageSetup) {
+    if *ps == PageSetup::default() {
+        w.write_u8(0);
+        return;
+    }
+    w.write_u8(1);
+    match ps.paper_size {
+        PaperSize::Letter => w.write_u8(0),
+        PaperSize::Legal => w.write_u8(1),
+        PaperSize::A3 => w.write_u8(2),
+        PaperSize::A4 => w.write_u8(3),
+        PaperSize::CustomMm {
+            width_mm,
+            height_mm,
+        } => {
+            w.write_u8(4);
+            w.write_u32_le(width_mm.to_bits());
+            w.write_u32_le(height_mm.to_bits());
+        }
+    }
+    w.write_u8(match ps.orientation {
+        PageOrientation::Portrait => 0,
+        PageOrientation::Landscape => 1,
+    });
+    w.write_u16_le(ps.scale_percent);
+    let flags = (if ps.use_fit_to_page { 0x01 } else { 0 })
+        | (if ps.print_gridlines { 0x02 } else { 0 })
+        | (if ps.print_headings { 0x04 } else { 0 })
+        | (if ps.black_and_white { 0x08 } else { 0 })
+        | (if ps.center_horizontally { 0x10 } else { 0 })
+        | (if ps.center_vertically { 0x20 } else { 0 })
+        | (if matches!(ps.page_order, PageOrder::OverThenDown) {
+            0x40
+        } else {
+            0
+        });
+    w.write_u8(flags);
+    encode_opt_u16(w, ps.fit_to_width);
+    encode_opt_u16(w, ps.fit_to_height);
+    w.write_u64_le(ps.margins.left_in.to_bits());
+    w.write_u64_le(ps.margins.right_in.to_bits());
+    w.write_u64_le(ps.margins.top_in.to_bits());
+    w.write_u64_le(ps.margins.bottom_in.to_bits());
+    w.write_u64_le(ps.margins.header_in.to_bits());
+    w.write_u64_le(ps.margins.footer_in.to_bits());
+    match ps.print_area {
+        Some(sr) => {
+            w.write_u8(1);
+            w.write_u64_le(sr.start_row.0);
+            w.write_u64_le(sr.start_col.0);
+            w.write_u64_le(sr.end_row.0);
+            w.write_u64_le(sr.end_col.0);
+        }
+        None => w.write_u8(0),
+    }
+    match ps.print_title_rows {
+        Some((r1, r2)) => {
+            w.write_u8(1);
+            w.write_u64_le(r1.0);
+            w.write_u64_le(r2.0);
+        }
+        None => w.write_u8(0),
+    }
+    match ps.print_title_cols {
+        Some((c1, c2)) => {
+            w.write_u8(1);
+            w.write_u64_le(c1.0);
+            w.write_u64_le(c2.0);
+        }
+        None => w.write_u8(0),
+    }
+    w.write_var_u32(ps.manual_row_breaks.len() as u32);
+    for &rid in &ps.manual_row_breaks {
+        w.write_u64_le(rid.0);
+    }
+    w.write_var_u32(ps.manual_col_breaks.len() as u32);
+    for &cid in &ps.manual_col_breaks {
+        w.write_u64_le(cid.0);
+    }
+    w.write_bool(ps.header_footer.different_odd_even);
+    w.write_bool(ps.header_footer.different_first);
+    w.write_opt_str(ps.header_footer.odd_header.as_deref());
+    w.write_opt_str(ps.header_footer.odd_footer.as_deref());
+    w.write_opt_str(ps.header_footer.even_header.as_deref());
+    w.write_opt_str(ps.header_footer.even_footer.as_deref());
+    w.write_opt_str(ps.header_footer.first_header.as_deref());
+    w.write_opt_str(ps.header_footer.first_footer.as_deref());
+}
+
+fn decode_page_setup(r: &mut VarReader<'_>) -> Result<PageSetup, CollabError> {
+    match r.read_u8("PageSetup.flag")? {
+        0 => Ok(PageSetup::default()),
+        1 => {
+            let paper_size = match r.read_u8("PageSetup.paper_size")? {
+                0 => PaperSize::Letter,
+                1 => PaperSize::Legal,
+                2 => PaperSize::A3,
+                3 => PaperSize::A4,
+                4 => PaperSize::CustomMm {
+                    width_mm: f32::from_bits(r.read_u32_le("PaperSize.width_mm")?),
+                    height_mm: f32::from_bits(r.read_u32_le("PaperSize.height_mm")?),
+                },
+                _ => {
+                    return Err(CollabError::CorruptedPayload {
+                        context: "PageSetup.paper_size",
+                    });
+                }
+            };
+            let orientation = match r.read_u8("PageSetup.orientation")? {
+                0 => PageOrientation::Portrait,
+                1 => PageOrientation::Landscape,
+                _ => {
+                    return Err(CollabError::CorruptedPayload {
+                        context: "PageSetup.orientation",
+                    });
+                }
+            };
+            let scale_percent = r.read_u16_le("PageSetup.scale_percent")?;
+            let flags = r.read_u8("PageSetup.flags")?;
+            if (flags & 0x80) != 0 {
+                return Err(CollabError::CorruptedPayload {
+                    context: "PageSetup.flags reserved bit",
+                });
+            }
+            let fit_to_width = decode_opt_u16(r, "PageSetup.fit_to_width")?;
+            let fit_to_height = decode_opt_u16(r, "PageSetup.fit_to_height")?;
+            let margins = PageMargins {
+                left_in: f64::from_bits(r.read_u64_le("PageMargins.left_in")?),
+                right_in: f64::from_bits(r.read_u64_le("PageMargins.right_in")?),
+                top_in: f64::from_bits(r.read_u64_le("PageMargins.top_in")?),
+                bottom_in: f64::from_bits(r.read_u64_le("PageMargins.bottom_in")?),
+                header_in: f64::from_bits(r.read_u64_le("PageMargins.header_in")?),
+                footer_in: f64::from_bits(r.read_u64_le("PageMargins.footer_in")?),
+            };
+            let print_area = match r.read_u8("PageSetup.print_area_flag")? {
+                0 => None,
+                1 => Some(StableRange {
+                    start_row: RowId(r.read_u64_le("print_area.start_row")?),
+                    start_col: ColId(r.read_u64_le("print_area.start_col")?),
+                    end_row: RowId(r.read_u64_le("print_area.end_row")?),
+                    end_col: ColId(r.read_u64_le("print_area.end_col")?),
+                }),
+                _ => {
+                    return Err(CollabError::CorruptedPayload {
+                        context: "PageSetup.print_area_flag",
+                    });
+                }
+            };
+            let print_title_rows = match r.read_u8("PageSetup.print_title_rows_flag")? {
+                0 => None,
+                1 => Some((
+                    RowId(r.read_u64_le("print_title_rows.0")?),
+                    RowId(r.read_u64_le("print_title_rows.1")?),
+                )),
+                _ => {
+                    return Err(CollabError::CorruptedPayload {
+                        context: "PageSetup.print_title_rows_flag",
+                    });
+                }
+            };
+            let print_title_cols = match r.read_u8("PageSetup.print_title_cols_flag")? {
+                0 => None,
+                1 => Some((
+                    ColId(r.read_u64_le("print_title_cols.0")?),
+                    ColId(r.read_u64_le("print_title_cols.1")?),
+                )),
+                _ => {
+                    return Err(CollabError::CorruptedPayload {
+                        context: "PageSetup.print_title_cols_flag",
+                    });
+                }
+            };
+            let rb_count = r.read_var_u32("PageSetup.manual_row_breaks")? as usize;
+            if rb_count.saturating_mul(8) > r.remaining() {
+                return Err(CollabError::TruncatedBuffer {
+                    context: "PageSetup.manual_row_breaks",
+                });
+            }
+            let mut manual_row_breaks = Vec::with_capacity(rb_count);
+            for _ in 0..rb_count {
+                manual_row_breaks.push(RowId(r.read_u64_le("manual_row_break")?));
+            }
+            let cb_count = r.read_var_u32("PageSetup.manual_col_breaks")? as usize;
+            if cb_count.saturating_mul(8) > r.remaining() {
+                return Err(CollabError::TruncatedBuffer {
+                    context: "PageSetup.manual_col_breaks",
+                });
+            }
+            let mut manual_col_breaks = Vec::with_capacity(cb_count);
+            for _ in 0..cb_count {
+                manual_col_breaks.push(ColId(r.read_u64_le("manual_col_break")?));
+            }
+            let header_footer = HeaderFooterSetup {
+                different_odd_even: r.read_bool("HeaderFooter.different_odd_even")?,
+                different_first: r.read_bool("HeaderFooter.different_first")?,
+                odd_header: r.read_opt_str("HeaderFooter.odd_header")?,
+                odd_footer: r.read_opt_str("HeaderFooter.odd_footer")?,
+                even_header: r.read_opt_str("HeaderFooter.even_header")?,
+                even_footer: r.read_opt_str("HeaderFooter.even_footer")?,
+                first_header: r.read_opt_str("HeaderFooter.first_header")?,
+                first_footer: r.read_opt_str("HeaderFooter.first_footer")?,
+            };
+            Ok(PageSetup {
+                paper_size,
+                orientation,
+                scale_percent,
+                use_fit_to_page: (flags & 0x01) != 0,
+                fit_to_width,
+                fit_to_height,
+                margins,
+                print_area,
+                print_title_rows,
+                print_title_cols,
+                manual_row_breaks,
+                manual_col_breaks,
+                print_gridlines: (flags & 0x02) != 0,
+                print_headings: (flags & 0x04) != 0,
+                black_and_white: (flags & 0x08) != 0,
+                center_horizontally: (flags & 0x10) != 0,
+                center_vertically: (flags & 0x20) != 0,
+                page_order: if (flags & 0x40) != 0 {
+                    PageOrder::OverThenDown
+                } else {
+                    PageOrder::DownThenOver
+                },
+                header_footer,
+            })
+        }
+        _ => Err(CollabError::CorruptedPayload {
+            context: "PageSetup.flag",
+        }),
+    }
+}
+
+fn encode_opt_u16(w: &mut VarWriter, opt: Option<u16>) {
+    match opt {
+        Some(v) => {
+            w.write_u8(1);
+            w.write_u16_le(v);
+        }
+        None => w.write_u8(0),
+    }
+}
+
+fn decode_opt_u16(r: &mut VarReader<'_>, context: &'static str) -> Result<Option<u16>, CollabError> {
+    match r.read_u8(context)? {
+        0 => Ok(None),
+        1 => Ok(Some(r.read_u16_le(context)?)),
+        _ => Err(CollabError::CorruptedPayload { context }),
+    }
+}
+
+fn encode_cell_extras(w: &mut VarWriter, extras: &BTreeMap<(RowId, ColId), CellExtra>) {
+    w.write_var_u32(extras.len() as u32);
+    for (&(rid, cid), extra) in extras {
+        w.write_u64_le(rid.0);
+        w.write_u64_le(cid.0);
+        w.write_bool(extra.checkbox);
+        match &extra.comment {
+            Some(c) => {
+                w.write_u8(1);
+                w.write_str(&c.author);
+                w.write_str(&c.text);
+                w.write_bool(c.resolved);
+            }
+            None => w.write_u8(0),
+        }
+        match &extra.hyperlink {
+            Some(h) => {
+                w.write_u8(1);
+                w.write_str(&h.target);
+                w.write_opt_str(h.location.as_deref());
+                w.write_opt_str(h.tooltip.as_deref());
+                w.write_opt_str(h.display.as_deref());
+            }
+            None => w.write_u8(0),
+        }
+        match &extra.rich_text {
+            Some(runs) => {
+                w.write_u8(1);
+                w.write_var_u32(runs.len() as u32);
+                for run in runs {
+                    w.write_str(&run.text);
+                    w.write_opt_str(run.font_family.as_deref());
+                    match run.font_size_pt {
+                        Some(pt) => {
+                            w.write_u8(1);
+                            w.write_u32_le(pt.to_bits());
+                        }
+                        None => w.write_u8(0),
+                    }
+                    let rf = (if run.bold { 0x01 } else { 0 })
+                        | (if run.italic { 0x02 } else { 0 })
+                        | (if run.strike { 0x04 } else { 0 });
+                    w.write_u8(rf);
+                    w.write_u8(run.underline as u8);
+                    w.write_opt_u32_le(run.fg_argb);
+                }
+            }
+            None => w.write_u8(0),
+        }
+    }
+}
+
+fn decode_cell_extras(
+    r: &mut VarReader<'_>,
+) -> Result<BTreeMap<(RowId, ColId), CellExtra>, CollabError> {
+    let count = r.read_var_u32("CellExtras.count")? as usize;
+    if count.saturating_mul(20) > r.remaining() {
+        return Err(CollabError::TruncatedBuffer {
+            context: "CellExtras",
+        });
+    }
+    let mut out = BTreeMap::new();
+    for _ in 0..count {
+        let rid = RowId(r.read_u64_le("CellExtra.row")?);
+        let cid = ColId(r.read_u64_le("CellExtra.col")?);
+        let checkbox = r.read_bool("CellExtra.checkbox")?;
+        let comment = match r.read_u8("CellExtra.comment_flag")? {
+            0 => None,
+            1 => Some(CellComment {
+                author: r.read_str("CellComment.author")?,
+                text: r.read_str("CellComment.text")?,
+                resolved: r.read_bool("CellComment.resolved")?,
+            }),
+            _ => {
+                return Err(CollabError::CorruptedPayload {
+                    context: "CellExtra.comment_flag",
+                });
+            }
+        };
+        let hyperlink = match r.read_u8("CellExtra.hyperlink_flag")? {
+            0 => None,
+            1 => Some(Hyperlink {
+                target: r.read_str("Hyperlink.target")?,
+                location: r.read_opt_str("Hyperlink.location")?,
+                tooltip: r.read_opt_str("Hyperlink.tooltip")?,
+                display: r.read_opt_str("Hyperlink.display")?,
+            }),
+            _ => {
+                return Err(CollabError::CorruptedPayload {
+                    context: "CellExtra.hyperlink_flag",
+                });
+            }
+        };
+        let rich_text = match r.read_u8("CellExtra.rich_text_flag")? {
+            0 => None,
+            1 => {
+                let run_count = r.read_var_u32("RichText.run_count")? as usize;
+                if run_count.saturating_mul(6) > r.remaining() {
+                    return Err(CollabError::TruncatedBuffer {
+                        context: "RichText.runs",
+                    });
+                }
+                let mut runs = Vec::with_capacity(run_count);
+                for _ in 0..run_count {
+                    let text = r.read_str("RichTextRun.text")?;
+                    let font_family = r.read_opt_str("RichTextRun.font_family")?;
+                    let font_size_pt = match r.read_u8("RichTextRun.font_size_flag")? {
+                        0 => None,
+                        1 => Some(f32::from_bits(r.read_u32_le("RichTextRun.font_size_pt")?)),
+                        _ => {
+                            return Err(CollabError::CorruptedPayload {
+                                context: "RichTextRun.font_size_flag",
+                            });
+                        }
+                    };
+                    let rf = r.read_u8("RichTextRun.flags")?;
+                    if (rf & !0x07) != 0 {
+                        return Err(CollabError::CorruptedPayload {
+                            context: "RichTextRun.flags reserved bit",
+                        });
+                    }
+                    let underline = match r.read_u8("RichTextRun.underline")? {
+                        0 => UnderlineStyle::None,
+                        1 => UnderlineStyle::Single,
+                        2 => UnderlineStyle::Double,
+                        3 => UnderlineStyle::SingleAccounting,
+                        4 => UnderlineStyle::DoubleAccounting,
+                        _ => {
+                            return Err(CollabError::CorruptedPayload {
+                                context: "RichTextRun.underline",
+                            });
+                        }
+                    };
+                    let fg_argb = r.read_opt_u32_le("RichTextRun.fg_argb")?;
+                    runs.push(RichTextRun {
+                        text,
+                        font_family,
+                        font_size_pt,
+                        bold: (rf & 0x01) != 0,
+                        italic: (rf & 0x02) != 0,
+                        underline,
+                        strike: (rf & 0x04) != 0,
+                        fg_argb,
+                    });
+                }
+                Some(runs)
+            }
+            _ => {
+                return Err(CollabError::CorruptedPayload {
+                    context: "CellExtra.rich_text_flag",
+                });
+            }
+        };
+        out.insert(
+            (rid, cid),
+            CellExtra {
+                rich_text,
+                comment,
+                hyperlink,
+                checkbox,
+            },
+        );
+    }
+    Ok(out)
+}
+
+/* ============================================================================
+ * Worksheet Rules Encoding: Conditional Formatting, Validation, AutoFilter, Tables
+ * ============================================================================ */
+
+fn encode_stable_range(w: &mut VarWriter, sr: StableRange) {
+    w.write_u64_le(sr.start_row.0);
+    w.write_u64_le(sr.start_col.0);
+    w.write_u64_le(sr.end_row.0);
+    w.write_u64_le(sr.end_col.0);
+}
+
+fn decode_stable_range(r: &mut VarReader<'_>) -> Result<StableRange, CollabError> {
+    Ok(StableRange {
+        start_row: RowId(r.read_u64_le("StableRange.start_row")?),
+        start_col: ColId(r.read_u64_le("StableRange.start_col")?),
+        end_row: RowId(r.read_u64_le("StableRange.end_row")?),
+        end_col: ColId(r.read_u64_le("StableRange.end_col")?),
+    })
+}
+
+fn encode_cmp_op(w: &mut VarWriter, op: ComparisonOperator) {
+    w.write_u8(match op {
+        ComparisonOperator::Between => 0,
+        ComparisonOperator::NotBetween => 1,
+        ComparisonOperator::Equal => 2,
+        ComparisonOperator::NotEqual => 3,
+        ComparisonOperator::GreaterThan => 4,
+        ComparisonOperator::LessThan => 5,
+        ComparisonOperator::GreaterOrEqual => 6,
+        ComparisonOperator::LessOrEqual => 7,
+    });
+}
+
+fn decode_cmp_op(r: &mut VarReader<'_>) -> Result<ComparisonOperator, CollabError> {
+    match r.read_u8("ComparisonOperator")? {
+        0 => Ok(ComparisonOperator::Between),
+        1 => Ok(ComparisonOperator::NotBetween),
+        2 => Ok(ComparisonOperator::Equal),
+        3 => Ok(ComparisonOperator::NotEqual),
+        4 => Ok(ComparisonOperator::GreaterThan),
+        5 => Ok(ComparisonOperator::LessThan),
+        6 => Ok(ComparisonOperator::GreaterOrEqual),
+        7 => Ok(ComparisonOperator::LessOrEqual),
+        _ => Err(CollabError::CorruptedPayload {
+            context: "ComparisonOperator",
+        }),
+    }
+}
+
+fn encode_opt_bool(w: &mut VarWriter, opt: Option<bool>) {
+    match opt {
+        None => w.write_u8(0),
+        Some(false) => w.write_u8(1),
+        Some(true) => w.write_u8(2),
+    }
+}
+
+fn decode_opt_bool(r: &mut VarReader<'_>, context: &'static str) -> Result<Option<bool>, CollabError> {
+    match r.read_u8(context)? {
+        0 => Ok(None),
+        1 => Ok(Some(false)),
+        2 => Ok(Some(true)),
+        _ => Err(CollabError::CorruptedPayload { context }),
+    }
+}
+
+fn encode_dxf_edge(w: &mut VarWriter, edge: BorderEdge) {
+    w.write_u8(edge.style as u8);
+    if !edge.is_none() {
+        w.write_opt_u32_le(edge.color_argb);
+    }
+}
+
+fn decode_dxf_edge(r: &mut VarReader<'_>) -> Result<BorderEdge, CollabError> {
+    let style = match r.read_u8("Dxf.BorderEdge.style")? {
+        0 => BorderStyle::None,
+        1 => BorderStyle::Thin,
+        2 => BorderStyle::Medium,
+        3 => BorderStyle::Thick,
+        4 => BorderStyle::Dashed,
+        5 => BorderStyle::Dotted,
+        6 => BorderStyle::Double,
+        7 => BorderStyle::Hair,
+        8 => BorderStyle::MediumDashed,
+        9 => BorderStyle::DashDot,
+        10 => BorderStyle::MediumDashDot,
+        11 => BorderStyle::DashDotDot,
+        12 => BorderStyle::MediumDashDotDot,
+        13 => BorderStyle::SlantDashDot,
+        _ => {
+            return Err(CollabError::CorruptedPayload {
+                context: "Dxf.BorderStyle",
+            });
+        }
+    };
+    let color_argb = if matches!(style, BorderStyle::None) {
+        None
+    } else {
+        r.read_opt_u32_le("Dxf.BorderEdge.color")?
+    };
+    Ok(BorderEdge { style, color_argb })
+}
+
+fn encode_dxf_style(w: &mut VarWriter, dxf: &DxfStyle) {
+    encode_opt_bool(w, dxf.bold);
+    encode_opt_bool(w, dxf.italic);
+    match dxf.underline {
+        Some(u) => {
+            w.write_u8(1);
+            w.write_u8(u as u8);
+        }
+        None => w.write_u8(0),
+    }
+    encode_opt_bool(w, dxf.strike);
+    w.write_opt_u32_le(dxf.fg_argb);
+    w.write_opt_u32_le(dxf.bg_argb);
+    match dxf.borders {
+        Some(b) => {
+            w.write_u8(1);
+            encode_dxf_edge(w, b.top);
+            encode_dxf_edge(w, b.right);
+            encode_dxf_edge(w, b.bottom);
+            encode_dxf_edge(w, b.left);
+        }
+        None => w.write_u8(0),
+    }
+    w.write_opt_str(dxf.num_fmt_code.as_deref());
+}
+
+fn decode_dxf_style(r: &mut VarReader<'_>) -> Result<DxfStyle, CollabError> {
+    let bold = decode_opt_bool(r, "DxfStyle.bold")?;
+    let italic = decode_opt_bool(r, "DxfStyle.italic")?;
+    let underline = match r.read_u8("DxfStyle.underline_flag")? {
+        0 => None,
+        1 => Some(match r.read_u8("DxfStyle.underline")? {
+            0 => UnderlineStyle::None,
+            1 => UnderlineStyle::Single,
+            2 => UnderlineStyle::Double,
+            3 => UnderlineStyle::SingleAccounting,
+            4 => UnderlineStyle::DoubleAccounting,
+            _ => {
+                return Err(CollabError::CorruptedPayload {
+                    context: "DxfStyle.underline",
+                });
+            }
+        }),
+        _ => {
+            return Err(CollabError::CorruptedPayload {
+                context: "DxfStyle.underline_flag",
+            });
+        }
+    };
+    let strike = decode_opt_bool(r, "DxfStyle.strike")?;
+    let fg_argb = r.read_opt_u32_le("DxfStyle.fg_argb")?;
+    let bg_argb = r.read_opt_u32_le("DxfStyle.bg_argb")?;
+    let borders = match r.read_u8("DxfStyle.borders_flag")? {
+        0 => None,
+        1 => Some(CellBorders {
+            top: decode_dxf_edge(r)?,
+            right: decode_dxf_edge(r)?,
+            bottom: decode_dxf_edge(r)?,
+            left: decode_dxf_edge(r)?,
+        }),
+        _ => {
+            return Err(CollabError::CorruptedPayload {
+                context: "DxfStyle.borders_flag",
+            });
+        }
+    };
+    let num_fmt_code = r.read_opt_str("DxfStyle.num_fmt_code")?;
+    Ok(DxfStyle {
+        bold,
+        italic,
+        underline,
+        strike,
+        fg_argb,
+        bg_argb,
+        borders,
+        num_fmt_code,
+    })
+}
+
+fn encode_cfvo(w: &mut VarWriter, cfvo: &CfValueObject) {
+    match cfvo {
+        CfValueObject::Min => w.write_u8(0),
+        CfValueObject::Max => w.write_u8(1),
+        CfValueObject::Number(v) => {
+            w.write_u8(2);
+            w.write_u64_le(v.to_bits());
+        }
+        CfValueObject::Percent(v) => {
+            w.write_u8(3);
+            w.write_u64_le(v.to_bits());
+        }
+        CfValueObject::Percentile(v) => {
+            w.write_u8(4);
+            w.write_u64_le(v.to_bits());
+        }
+        CfValueObject::Formula(s) => {
+            w.write_u8(5);
+            w.write_str(s);
+        }
+    }
+}
+
+fn decode_cfvo(r: &mut VarReader<'_>) -> Result<CfValueObject, CollabError> {
+    match r.read_u8("CfValueObject.tag")? {
+        0 => Ok(CfValueObject::Min),
+        1 => Ok(CfValueObject::Max),
+        2 => Ok(CfValueObject::Number(f64::from_bits(
+            r.read_u64_le("CfValueObject.Number")?,
+        ))),
+        3 => Ok(CfValueObject::Percent(f64::from_bits(
+            r.read_u64_le("CfValueObject.Percent")?,
+        ))),
+        4 => Ok(CfValueObject::Percentile(f64::from_bits(
+            r.read_u64_le("CfValueObject.Percentile")?,
+        ))),
+        5 => Ok(CfValueObject::Formula(
+            r.read_str("CfValueObject.Formula")?,
+        )),
+        _ => Err(CollabError::CorruptedPayload {
+            context: "CfValueObject.tag",
+        }),
+    }
+}
+
+fn encode_conditional_formats(w: &mut VarWriter, rules: &[ConditionalFormatRule]) {
+    w.write_var_u32(rules.len() as u32);
+    for rule in rules {
+        w.write_var_u32(rule.ranges.len() as u32);
+        for &sr in &rule.ranges {
+            encode_stable_range(w, sr);
+        }
+        w.write_u32_le(rule.priority);
+        w.write_bool(rule.stop_if_true);
+        match &rule.kind {
+            ConditionalFormatKind::CellValue {
+                operator,
+                formula1,
+                formula2,
+                style,
+            } => {
+                w.write_u8(0);
+                encode_cmp_op(w, *operator);
+                w.write_str(formula1);
+                w.write_opt_str(formula2.as_deref());
+                encode_dxf_style(w, style);
+            }
+            ConditionalFormatKind::Formula { formula, style } => {
+                w.write_u8(1);
+                w.write_str(formula);
+                encode_dxf_style(w, style);
+            }
+            ConditionalFormatKind::ColorScale { min, mid, max } => {
+                w.write_u8(2);
+                encode_cfvo(w, &min.0);
+                w.write_u32_le(min.1);
+                match mid {
+                    Some((m_vo, m_c)) => {
+                        w.write_u8(1);
+                        encode_cfvo(w, m_vo);
+                        w.write_u32_le(*m_c);
+                    }
+                    None => w.write_u8(0),
+                }
+                encode_cfvo(w, &max.0);
+                w.write_u32_le(max.1);
+            }
+            ConditionalFormatKind::DataBar {
+                min,
+                max,
+                fill_argb,
+                border_argb,
+                negative_fill_argb,
+                show_value,
+            } => {
+                w.write_u8(3);
+                encode_cfvo(w, min);
+                encode_cfvo(w, max);
+                w.write_u32_le(*fill_argb);
+                w.write_opt_u32_le(*border_argb);
+                w.write_opt_u32_le(*negative_fill_argb);
+                w.write_bool(*show_value);
+            }
+            ConditionalFormatKind::IconSet {
+                kind,
+                thresholds,
+                reverse,
+                show_value,
+            } => {
+                w.write_u8(4);
+                w.write_u8(match kind {
+                    IconSetKind::Arrows3 => 0,
+                    IconSetKind::TrafficLights3 => 1,
+                    IconSetKind::Flags3 => 2,
+                    IconSetKind::Symbols3 => 3,
+                    IconSetKind::Arrows4 => 4,
+                    IconSetKind::Ratings4 => 5,
+                    IconSetKind::TrafficLights4 => 6,
+                    IconSetKind::Arrows5 => 7,
+                    IconSetKind::Quarters5 => 8,
+                    IconSetKind::Ratings5 => 9,
+                });
+                w.write_var_u32(thresholds.len() as u32);
+                for (vo, gte) in thresholds {
+                    encode_cfvo(w, vo);
+                    w.write_bool(*gte);
+                }
+                w.write_bool(*reverse);
+                w.write_bool(*show_value);
+            }
+        }
+    }
+}
+
+fn decode_conditional_formats(
+    r: &mut VarReader<'_>,
+) -> Result<Vec<ConditionalFormatRule>, CollabError> {
+    let count = r.read_var_u32("ConditionalFormats.count")? as usize;
+    if count.saturating_mul(7) > r.remaining() {
+        return Err(CollabError::TruncatedBuffer {
+            context: "ConditionalFormats",
+        });
+    }
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let rc = r.read_var_u32("ConditionalFormat.ranges")? as usize;
+        if rc.saturating_mul(32) > r.remaining() {
+            return Err(CollabError::TruncatedBuffer {
+                context: "ConditionalFormat.ranges",
+            });
+        }
+        let mut ranges = Vec::with_capacity(rc);
+        for _ in 0..rc {
+            ranges.push(decode_stable_range(r)?);
+        }
+        let priority = r.read_u32_le("ConditionalFormat.priority")?;
+        let stop_if_true = r.read_bool("ConditionalFormat.stop_if_true")?;
+        let kind = match r.read_u8("ConditionalFormat.kind")? {
+            0 => ConditionalFormatKind::CellValue {
+                operator: decode_cmp_op(r)?,
+                formula1: r.read_str("CF.formula1")?,
+                formula2: r.read_opt_str("CF.formula2")?,
+                style: decode_dxf_style(r)?,
+            },
+            1 => ConditionalFormatKind::Formula {
+                formula: r.read_str("CF.formula")?,
+                style: decode_dxf_style(r)?,
+            },
+            2 => {
+                let min = (decode_cfvo(r)?, r.read_u32_le("CF.min_color")?);
+                let mid = match r.read_u8("CF.mid_flag")? {
+                    0 => None,
+                    1 => Some((decode_cfvo(r)?, r.read_u32_le("CF.mid_color")?)),
+                    _ => {
+                        return Err(CollabError::CorruptedPayload {
+                            context: "CF.mid_flag",
+                        });
+                    }
+                };
+                let max = (decode_cfvo(r)?, r.read_u32_le("CF.max_color")?);
+                ConditionalFormatKind::ColorScale { min, mid, max }
+            }
+            3 => ConditionalFormatKind::DataBar {
+                min: decode_cfvo(r)?,
+                max: decode_cfvo(r)?,
+                fill_argb: r.read_u32_le("CF.fill_argb")?,
+                border_argb: r.read_opt_u32_le("CF.border_argb")?,
+                negative_fill_argb: r.read_opt_u32_le("CF.negative_fill_argb")?,
+                show_value: r.read_bool("CF.show_value")?,
+            },
+            4 => {
+                let icon_kind = match r.read_u8("CF.IconSetKind")? {
+                    0 => IconSetKind::Arrows3,
+                    1 => IconSetKind::TrafficLights3,
+                    2 => IconSetKind::Flags3,
+                    3 => IconSetKind::Symbols3,
+                    4 => IconSetKind::Arrows4,
+                    5 => IconSetKind::Ratings4,
+                    6 => IconSetKind::TrafficLights4,
+                    7 => IconSetKind::Arrows5,
+                    8 => IconSetKind::Quarters5,
+                    9 => IconSetKind::Ratings5,
+                    _ => {
+                        return Err(CollabError::CorruptedPayload {
+                            context: "CF.IconSetKind",
+                        });
+                    }
+                };
+                let tc = r.read_var_u32("CF.thresholds")? as usize;
+                if tc.saturating_mul(2) > r.remaining() {
+                    return Err(CollabError::TruncatedBuffer {
+                        context: "CF.thresholds",
+                    });
+                }
+                let mut thresholds = Vec::with_capacity(tc);
+                for _ in 0..tc {
+                    thresholds.push((decode_cfvo(r)?, r.read_bool("CF.threshold_gte")?));
+                }
+                let reverse = r.read_bool("CF.reverse")?;
+                let show_value = r.read_bool("CF.show_value")?;
+                ConditionalFormatKind::IconSet {
+                    kind: icon_kind,
+                    thresholds,
+                    reverse,
+                    show_value,
+                }
+            }
+            _ => {
+                return Err(CollabError::CorruptedPayload {
+                    context: "ConditionalFormat.kind",
+                });
+            }
+        };
+        out.push(ConditionalFormatRule {
+            ranges,
+            priority,
+            stop_if_true,
+            kind,
+        });
+    }
+    Ok(out)
+}
+
+fn encode_data_validations(w: &mut VarWriter, rules: &[DataValidationRule]) {
+    w.write_var_u32(rules.len() as u32);
+    for rule in rules {
+        w.write_var_u32(rule.ranges.len() as u32);
+        for &sr in &rule.ranges {
+            encode_stable_range(w, sr);
+        }
+        match &rule.kind {
+            DataValidationKind::List {
+                source,
+                show_dropdown,
+            } => {
+                w.write_u8(0);
+                w.write_str(source);
+                w.write_bool(*show_dropdown);
+            }
+            DataValidationKind::Whole {
+                operator,
+                formula1,
+                formula2,
+            } => {
+                w.write_u8(1);
+                encode_cmp_op(w, *operator);
+                w.write_str(formula1);
+                w.write_opt_str(formula2.as_deref());
+            }
+            DataValidationKind::Decimal {
+                operator,
+                formula1,
+                formula2,
+            } => {
+                w.write_u8(2);
+                encode_cmp_op(w, *operator);
+                w.write_str(formula1);
+                w.write_opt_str(formula2.as_deref());
+            }
+            DataValidationKind::Date {
+                operator,
+                formula1,
+                formula2,
+            } => {
+                w.write_u8(3);
+                encode_cmp_op(w, *operator);
+                w.write_str(formula1);
+                w.write_opt_str(formula2.as_deref());
+            }
+            DataValidationKind::Custom { formula } => {
+                w.write_u8(4);
+                w.write_str(formula);
+            }
+        }
+        w.write_bool(rule.allow_blank);
+        w.write_bool(rule.show_input_message);
+        w.write_opt_str(rule.prompt_title.as_deref());
+        w.write_opt_str(rule.prompt_message.as_deref());
+        w.write_bool(rule.show_error_message);
+        w.write_u8(match rule.error_style {
+            ValidationErrorStyle::Stop => 0,
+            ValidationErrorStyle::Warning => 1,
+            ValidationErrorStyle::Information => 2,
+        });
+        w.write_opt_str(rule.error_title.as_deref());
+        w.write_opt_str(rule.error_message.as_deref());
+    }
+}
+
+fn decode_data_validations(r: &mut VarReader<'_>) -> Result<Vec<DataValidationRule>, CollabError> {
+    let count = r.read_var_u32("DataValidations.count")? as usize;
+    if count.saturating_mul(10) > r.remaining() {
+        return Err(CollabError::TruncatedBuffer {
+            context: "DataValidations",
+        });
+    }
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let rc = r.read_var_u32("DataValidation.ranges")? as usize;
+        if rc.saturating_mul(32) > r.remaining() {
+            return Err(CollabError::TruncatedBuffer {
+                context: "DataValidation.ranges",
+            });
+        }
+        let mut ranges = Vec::with_capacity(rc);
+        for _ in 0..rc {
+            ranges.push(decode_stable_range(r)?);
+        }
+        let kind = match r.read_u8("DataValidation.kind")? {
+            0 => DataValidationKind::List {
+                source: r.read_str("DV.source")?,
+                show_dropdown: r.read_bool("DV.show_dropdown")?,
+            },
+            1 => DataValidationKind::Whole {
+                operator: decode_cmp_op(r)?,
+                formula1: r.read_str("DV.formula1")?,
+                formula2: r.read_opt_str("DV.formula2")?,
+            },
+            2 => DataValidationKind::Decimal {
+                operator: decode_cmp_op(r)?,
+                formula1: r.read_str("DV.formula1")?,
+                formula2: r.read_opt_str("DV.formula2")?,
+            },
+            3 => DataValidationKind::Date {
+                operator: decode_cmp_op(r)?,
+                formula1: r.read_str("DV.formula1")?,
+                formula2: r.read_opt_str("DV.formula2")?,
+            },
+            4 => DataValidationKind::Custom {
+                formula: r.read_str("DV.formula")?,
+            },
+            _ => {
+                return Err(CollabError::CorruptedPayload {
+                    context: "DataValidation.kind",
+                });
+            }
+        };
+        let allow_blank = r.read_bool("DV.allow_blank")?;
+        let show_input_message = r.read_bool("DV.show_input_message")?;
+        let prompt_title = r.read_opt_str("DV.prompt_title")?;
+        let prompt_message = r.read_opt_str("DV.prompt_message")?;
+        let show_error_message = r.read_bool("DV.show_error_message")?;
+        let error_style = match r.read_u8("DV.error_style")? {
+            0 => ValidationErrorStyle::Stop,
+            1 => ValidationErrorStyle::Warning,
+            2 => ValidationErrorStyle::Information,
+            _ => {
+                return Err(CollabError::CorruptedPayload {
+                    context: "DV.error_style",
+                });
+            }
+        };
+        let error_title = r.read_opt_str("DV.error_title")?;
+        let error_message = r.read_opt_str("DV.error_message")?;
+        out.push(DataValidationRule {
+            ranges,
+            kind,
+            allow_blank,
+            show_input_message,
+            prompt_title,
+            prompt_message,
+            show_error_message,
+            error_style,
+            error_title,
+            error_message,
+        });
+    }
+    Ok(out)
+}
+
+fn encode_opt_auto_filter(w: &mut VarWriter, opt: Option<&AutoFilterState>) {
+    match opt {
+        None => w.write_u8(0),
+        Some(af) => {
+            w.write_u8(1);
+            encode_stable_range(w, af.range);
+            w.write_var_u32(af.column_filters.len() as u32);
+            for cf in &af.column_filters {
+                w.write_u64_le(cf.col.0);
+                match &cf.kind {
+                    ColumnFilterKind::Values {
+                        allowed,
+                        include_blanks,
+                    } => {
+                        w.write_u8(0);
+                        let mut sorted: Vec<&str> = allowed.iter().map(String::as_str).collect();
+                        sorted.sort_unstable();
+                        w.write_var_u32(sorted.len() as u32);
+                        for s in sorted {
+                            w.write_str(s);
+                        }
+                        w.write_bool(*include_blanks);
+                    }
+                    ColumnFilterKind::ContainsText {
+                        query,
+                        case_sensitive,
+                    } => {
+                        w.write_u8(1);
+                        w.write_str(query);
+                        w.write_bool(*case_sensitive);
+                    }
+                    ColumnFilterKind::Numeric {
+                        operator,
+                        value1,
+                        value2,
+                    } => {
+                        w.write_u8(2);
+                        encode_cmp_op(w, *operator);
+                        w.write_u64_le(value1.to_bits());
+                        match value2 {
+                            Some(v2) => {
+                                w.write_u8(1);
+                                w.write_u64_le(v2.to_bits());
+                            }
+                            None => w.write_u8(0),
+                        }
+                    }
+                }
+            }
+            w.write_var_u32(af.sort_specs.len() as u32);
+            for ss in &af.sort_specs {
+                w.write_u64_le(ss.col.0);
+                w.write_u8(match ss.order {
+                    SortOrder::Ascending => 0,
+                    SortOrder::Descending => 1,
+                });
+            }
+        }
+    }
+}
+
+fn decode_opt_auto_filter(r: &mut VarReader<'_>) -> Result<Option<AutoFilterState>, CollabError> {
+    match r.read_u8("AutoFilter.flag")? {
+        0 => Ok(None),
+        1 => {
+            let range = decode_stable_range(r)?;
+            let fc = r.read_var_u32("AutoFilter.column_filters")? as usize;
+            if fc.saturating_mul(10) > r.remaining() {
+                return Err(CollabError::TruncatedBuffer {
+                    context: "AutoFilter.column_filters",
+                });
+            }
+            let mut column_filters = Vec::with_capacity(fc);
+            for _ in 0..fc {
+                let col = ColId(r.read_u64_le("ColumnFilter.col")?);
+                let kind = match r.read_u8("ColumnFilter.kind")? {
+                    0 => {
+                        let vc = r.read_var_u32("ColumnFilter.allowed_count")? as usize;
+                        if vc > r.remaining() {
+                            return Err(CollabError::TruncatedBuffer {
+                                context: "ColumnFilter.allowed",
+                            });
+                        }
+                        let mut allowed = HashSet::with_capacity(vc);
+                        for _ in 0..vc {
+                            allowed.insert(r.read_str("ColumnFilter.val")?);
+                        }
+                        let include_blanks = r.read_bool("ColumnFilter.include_blanks")?;
+                        ColumnFilterKind::Values {
+                            allowed,
+                            include_blanks,
+                        }
+                    }
+                    1 => ColumnFilterKind::ContainsText {
+                        query: r.read_str("ColumnFilter.query")?,
+                        case_sensitive: r.read_bool("ColumnFilter.case_sensitive")?,
+                    },
+                    2 => {
+                        let operator = decode_cmp_op(r)?;
+                        let value1 = f64::from_bits(r.read_u64_le("ColumnFilter.value1")?);
+                        let value2 = match r.read_u8("ColumnFilter.value2_flag")? {
+                            0 => None,
+                            1 => Some(f64::from_bits(r.read_u64_le("ColumnFilter.value2")?)),
+                            _ => {
+                                return Err(CollabError::CorruptedPayload {
+                                    context: "ColumnFilter.value2_flag",
+                                });
+                            }
+                        };
+                        ColumnFilterKind::Numeric {
+                            operator,
+                            value1,
+                            value2,
+                        }
+                    }
+                    _ => {
+                        return Err(CollabError::CorruptedPayload {
+                            context: "ColumnFilter.kind",
+                        });
+                    }
+                };
+                column_filters.push(ColumnFilter { col, kind });
+            }
+            let sc = r.read_var_u32("AutoFilter.sort_specs")? as usize;
+            if sc.saturating_mul(9) > r.remaining() {
+                return Err(CollabError::TruncatedBuffer {
+                    context: "AutoFilter.sort_specs",
+                });
+            }
+            let mut sort_specs = Vec::with_capacity(sc);
+            for _ in 0..sc {
+                let col = ColId(r.read_u64_le("SortSpec.col")?);
+                let order = match r.read_u8("SortSpec.order")? {
+                    0 => SortOrder::Ascending,
+                    1 => SortOrder::Descending,
+                    _ => {
+                        return Err(CollabError::CorruptedPayload {
+                            context: "SortSpec.order",
+                        });
+                    }
+                };
+                sort_specs.push(SortSpec { col, order });
+            }
+            Ok(Some(AutoFilterState {
+                range,
+                column_filters,
+                sort_specs,
+            }))
+        }
+        _ => Err(CollabError::CorruptedPayload {
+            context: "AutoFilter.flag",
+        }),
+    }
+}
+
+fn encode_tables(w: &mut VarWriter, tables: &[TableDef]) {
+    w.write_var_u32(tables.len() as u32);
+    for t in tables {
+        w.write_u32_le(t.id);
+        w.write_str(&t.name);
+        w.write_str(&t.display_name);
+        encode_stable_range(w, t.range);
+        w.write_u32_le(t.header_row_count);
+        w.write_u32_le(t.totals_row_count);
+        w.write_var_u32(t.columns.len() as u32);
+        for c in &t.columns {
+            w.write_u32_le(c.id);
+            w.write_u64_le(c.col.0);
+            w.write_str(&c.name);
+            w.write_opt_str(c.calculated_column_formula.as_deref());
+            w.write_opt_str(c.totals_row_label.as_deref());
+            match c.totals_row_function {
+                None => w.write_u8(0),
+                Some(fn_kind) => {
+                    w.write_u8(1);
+                    w.write_u8(match fn_kind {
+                        TotalsRowFunction::None => 0,
+                        TotalsRowFunction::Sum => 1,
+                        TotalsRowFunction::Average => 2,
+                        TotalsRowFunction::Count => 3,
+                        TotalsRowFunction::CountNums => 4,
+                        TotalsRowFunction::Min => 5,
+                        TotalsRowFunction::Max => 6,
+                        TotalsRowFunction::StdDev => 7,
+                        TotalsRowFunction::Var => 8,
+                        TotalsRowFunction::Custom => 9,
+                    });
+                }
+            }
+            w.write_opt_str(c.totals_row_formula.as_deref());
+        }
+        w.write_opt_str(t.style_info.style_name.as_deref());
+        let sf = (if t.style_info.show_first_column {
+            0x01
+        } else {
+            0
+        }) | (if t.style_info.show_last_column {
+            0x02
+        } else {
+            0
+        }) | (if t.style_info.show_row_stripes {
+            0x04
+        } else {
+            0
+        }) | (if t.style_info.show_column_stripes {
+            0x08
+        } else {
+            0
+        });
+        w.write_u8(sf);
+        encode_opt_auto_filter(w, t.auto_filter.as_ref());
+    }
+}
+
+fn decode_tables(r: &mut VarReader<'_>) -> Result<Vec<TableDef>, CollabError> {
+    let count = r.read_var_u32("Tables.count")? as usize;
+    if count.saturating_mul(48) > r.remaining() {
+        return Err(CollabError::TruncatedBuffer { context: "Tables" });
+    }
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let id = r.read_u32_le("TableDef.id")?;
+        let name = r.read_str("TableDef.name")?;
+        let display_name = r.read_str("TableDef.display_name")?;
+        let range = decode_stable_range(r)?;
+        let header_row_count = r.read_u32_le("TableDef.header_row_count")?;
+        let totals_row_count = r.read_u32_le("TableDef.totals_row_count")?;
+        let cc = r.read_var_u32("TableDef.columns")? as usize;
+        if cc.saturating_mul(16) > r.remaining() {
+            return Err(CollabError::TruncatedBuffer {
+                context: "TableDef.columns",
+            });
+        }
+        let mut columns = Vec::with_capacity(cc);
+        for _ in 0..cc {
+            let cid_num = r.read_u32_le("TableColumnDef.id")?;
+            let col = ColId(r.read_u64_le("TableColumnDef.col")?);
+            let cname = r.read_str("TableColumnDef.name")?;
+            let calculated_column_formula = r.read_opt_str("TableColumnDef.calc_formula")?;
+            let totals_row_label = r.read_opt_str("TableColumnDef.totals_label")?;
+            let totals_row_function = match r.read_u8("TableColumnDef.totals_fn_flag")? {
+                0 => None,
+                1 => Some(match r.read_u8("TableColumnDef.totals_fn")? {
+                    0 => TotalsRowFunction::None,
+                    1 => TotalsRowFunction::Sum,
+                    2 => TotalsRowFunction::Average,
+                    3 => TotalsRowFunction::Count,
+                    4 => TotalsRowFunction::CountNums,
+                    5 => TotalsRowFunction::Min,
+                    6 => TotalsRowFunction::Max,
+                    7 => TotalsRowFunction::StdDev,
+                    8 => TotalsRowFunction::Var,
+                    9 => TotalsRowFunction::Custom,
+                    _ => {
+                        return Err(CollabError::CorruptedPayload {
+                            context: "TableColumnDef.totals_fn",
+                        });
+                    }
+                }),
+                _ => {
+                    return Err(CollabError::CorruptedPayload {
+                        context: "TableColumnDef.totals_fn_flag",
+                    });
+                }
+            };
+            let totals_row_formula = r.read_opt_str("TableColumnDef.totals_formula")?;
+            columns.push(TableColumnDef {
+                id: cid_num,
+                col,
+                name: cname,
+                calculated_column_formula,
+                totals_row_label,
+                totals_row_function,
+                totals_row_formula,
+            });
+        }
+        let style_name = r.read_opt_str("TableStyleInfo.style_name")?;
+        let sf = r.read_u8("TableStyleInfo.flags")?;
+        if (sf & !0x0F) != 0 {
+            return Err(CollabError::CorruptedPayload {
+                context: "TableStyleInfo.flags reserved bit",
+            });
+        }
+        let style_info = TableStyleInfo {
+            style_name,
+            show_first_column: (sf & 0x01) != 0,
+            show_last_column: (sf & 0x02) != 0,
+            show_row_stripes: (sf & 0x04) != 0,
+            show_column_stripes: (sf & 0x08) != 0,
+        };
+        let auto_filter = decode_opt_auto_filter(r)?;
+        out.push(TableDef {
+            id,
+            name,
+            display_name,
+            range,
+            header_row_count,
+            totals_row_count,
+            columns,
+            style_info,
+            auto_filter,
+        });
+    }
+    Ok(out)
+}

@@ -1,0 +1,511 @@
+//! Standalone CLI binary for the RSpreadsheet LAN / On-Premise Collaboration Server (`RSWS v1`).
+//!
+//! Supports explicit CLI flags and `RSPREADSHEET_*` environment variables. Prints the LAN share URL
+//! and 6-digit PIN directly to the interactive console while NEVER writing PINs, tokens, or HMAC
+//! secrets to any persistent log file (`may-chu-du-lieu.md` §3).
+
+#![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used, clippy::expect_used)]
+
+use std::env;
+use std::fmt;
+use std::io::{self, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use rspreadsheet_server::{
+    AuthConfig, CollabServer, DEFAULT_SAVE_INTERVAL_SECS, FixedRoomConfig, RateLimitConfig,
+    RoomManagerConfig, ServerConfig, ServerError, StorageLimits, generate_csprng_pin,
+    validate_room_id,
+};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+struct CliOptions {
+    bind: IpAddr,
+    port: u16,
+    room: Option<String>,
+    data_dir: Option<PathBuf>,
+    xlsx: Option<PathBuf>,
+    pin: Option<String>,
+    token: Option<String>,
+    read_only_token: Option<String>,
+    hmac_secret: Option<String>,
+    static_dir: Option<PathBuf>,
+    save_interval_secs: u64,
+    show_help: bool,
+    show_version: bool,
+}
+
+impl fmt::Debug for CliOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const fn redact_opt(present: bool) -> &'static str {
+            if present { "<REDACTED>" } else { "<NONE>" }
+        }
+        f.debug_struct("CliOptions")
+            .field("bind", &self.bind)
+            .field("port", &self.port)
+            .field("room", &self.room)
+            .field("data_dir", &self.data_dir)
+            .field("xlsx", &self.xlsx)
+            .field("pin", &redact_opt(self.pin.is_some()))
+            .field("token", &redact_opt(self.token.is_some()))
+            .field(
+                "read_only_token",
+                &redact_opt(self.read_only_token.is_some()),
+            )
+            .field("hmac_secret", &redact_opt(self.hmac_secret.is_some()))
+            .field("static_dir", &self.static_dir)
+            .field("save_interval_secs", &self.save_interval_secs)
+            .field("show_help", &self.show_help)
+            .field("show_version", &self.show_version)
+            .finish()
+    }
+}
+
+impl Default for CliOptions {
+    fn default() -> Self {
+        Self {
+            bind: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            port: 8787,
+            room: None,
+            data_dir: None,
+            xlsx: None,
+            pin: None,
+            token: None,
+            read_only_token: None,
+            hmac_secret: None,
+            static_dir: None,
+            save_interval_secs: DEFAULT_SAVE_INTERVAL_SECS,
+            show_help: false,
+            show_version: false,
+        }
+    }
+}
+
+fn print_help() {
+    let text = concat!(
+        "rspreadsheet-server ",
+        env!("CARGO_PKG_VERSION"),
+        "\n",
+        "LAN / On-Premise Real-Time Spreadsheet Collaboration Server (RSWS v1)\n\n",
+        "USAGE:\n",
+        "  rspreadsheet-server [OPTIONS]\n\n",
+        "OPTIONS (and matching ENVIRONMENT VARIABLES):\n",
+        "  --bind <IP>                   Bind IP address [env: RSPREADSHEET_BIND] (default: 0.0.0.0)\n",
+        "  --port <PORT>                 TCP port (0 = auto) [env: RSPREADSHEET_PORT] (default: 8787)\n",
+        "  --room <ROOM_ID>              Room ID ([a-zA-Z0-9_-]{1,64}) [env: RSPREADSHEET_ROOM]\n",
+        "  --data-dir <DIR>              Durable WAL & workbook directory [env: RSPREADSHEET_DATA_DIR]\n",
+        "  --xlsx <FILE.xlsx>            Share a specific .xlsx file with atomic backup saves [env: RSPREADSHEET_XLSX]\n",
+        "  --pin <6-DIGITS>              6-digit room PIN (auto-generated via CSPRNG if omitted) [env: RSPREADSHEET_PIN]\n",
+        "  --token <TOKEN>               Read-write Bearer access token [env: RSPREADSHEET_TOKEN]\n",
+        "  --read-only-token <TOKEN>     Read-only viewer Bearer token [env: RSPREADSHEET_READ_ONLY_TOKEN]\n",
+        "  --hmac-secret <SECRET>        HMAC-SHA256 secret for signed rsws1.* tokens [env: RSPREADSHEET_HMAC_SECRET]\n",
+        "  --static-dir <DIR>            Serve static web spreadsheet UI directory [env: RSPREADSHEET_STATIC_DIR]\n",
+        "  --save-interval-secs <SECS>   Periodic atomic .xlsx save interval (0 = on exit) [env: RSPREADSHEET_SAVE_INTERVAL_SECS] (default: 30)\n",
+        "  -h, --help                    Print help instructions\n",
+        "  -V, --version                 Print version\n"
+    );
+    let _ = io::stdout().write_all(text.as_bytes());
+}
+
+fn parse_cli_args<I>(args: I) -> Result<CliOptions, String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut opts = CliOptions::default();
+
+    // 1. Seed from environment variables first (CLI flags override ENV).
+    if let Ok(v) = env::var("RSPREADSHEET_BIND") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            opts.bind = trimmed.parse::<IpAddr>().map_err(|e| {
+                format!("invalid RSPREADSHEET_BIND={trimmed:?}: {e} (expected IPv4/IPv6 address)")
+            })?;
+        }
+    }
+    if let Ok(v) = env::var("RSPREADSHEET_PORT") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            opts.port = trimmed.parse::<u16>().map_err(|e| {
+                format!("invalid RSPREADSHEET_PORT={trimmed:?}: {e} (expected integer 0..65535)")
+            })?;
+        }
+    }
+    if let Ok(v) = env::var("RSPREADSHEET_ROOM") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            opts.room = Some(trimmed.to_owned());
+        }
+    }
+    if let Ok(v) = env::var("RSPREADSHEET_DATA_DIR") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            opts.data_dir = Some(PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(v) = env::var("RSPREADSHEET_XLSX") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            opts.xlsx = Some(PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(v) = env::var("RSPREADSHEET_PIN") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            opts.pin = Some(trimmed.to_owned());
+        }
+    }
+    if let Ok(v) = env::var("RSPREADSHEET_TOKEN") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            opts.token = Some(trimmed.to_owned());
+        }
+    }
+    if let Ok(v) = env::var("RSPREADSHEET_READ_ONLY_TOKEN") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            opts.read_only_token = Some(trimmed.to_owned());
+        }
+    }
+    if let Ok(v) = env::var("RSPREADSHEET_HMAC_SECRET") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            opts.hmac_secret = Some(trimmed.to_owned());
+        }
+    }
+    if let Ok(v) = env::var("RSPREADSHEET_STATIC_DIR") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            opts.static_dir = Some(PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(v) = env::var("RSPREADSHEET_SAVE_INTERVAL_SECS") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            opts.save_interval_secs = trimmed.parse::<u64>().map_err(|e| {
+                format!("invalid RSPREADSHEET_SAVE_INTERVAL_SECS={trimmed:?}: {e}")
+            })?;
+        }
+    }
+
+    // 2. Parse explicit CLI flags.
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                opts.show_help = true;
+                return Ok(opts);
+            }
+            "-V" | "--version" => {
+                opts.show_version = true;
+                return Ok(opts);
+            }
+            "--bind" => {
+                let val = next_value(&mut iter, "--bind")?;
+                opts.bind = val.parse::<IpAddr>().map_err(|e| {
+                    format!("invalid --bind value {val:?}: {e} (expected IP address like 0.0.0.0 or 127.0.0.1)")
+                })?;
+            }
+            "--port" => {
+                let val = next_value(&mut iter, "--port")?;
+                opts.port = val.parse::<u16>().map_err(|e| {
+                    format!("invalid --port value {val:?}: {e} (expected integer 0..65535)")
+                })?;
+            }
+            "--room" => {
+                opts.room = Some(next_value(&mut iter, "--room")?);
+            }
+            "--data-dir" => {
+                opts.data_dir = Some(PathBuf::from(next_value(&mut iter, "--data-dir")?));
+            }
+            "--xlsx" => {
+                opts.xlsx = Some(PathBuf::from(next_value(&mut iter, "--xlsx")?));
+            }
+            "--pin" => {
+                opts.pin = Some(next_value(&mut iter, "--pin")?);
+            }
+            "--token" => {
+                opts.token = Some(next_value(&mut iter, "--token")?);
+            }
+            "--read-only-token" => {
+                opts.read_only_token = Some(next_value(&mut iter, "--read-only-token")?);
+            }
+            "--hmac-secret" => {
+                opts.hmac_secret = Some(next_value(&mut iter, "--hmac-secret")?);
+            }
+            "--static-dir" => {
+                opts.static_dir = Some(PathBuf::from(next_value(&mut iter, "--static-dir")?));
+            }
+            "--save-interval-secs" => {
+                let val = next_value(&mut iter, "--save-interval-secs")?;
+                opts.save_interval_secs = val.parse::<u64>().map_err(|e| {
+                    format!("invalid --save-interval-secs value {val:?}: {e}")
+                })?;
+            }
+            unknown => {
+                return Err(format!(
+                    "unrecognized argument {unknown:?}; run `rspreadsheet-server --help` for usage"
+                ));
+            }
+        }
+    }
+
+    Ok(opts)
+}
+
+fn next_value<I>(iter: &mut I, flag: &str) -> Result<String, String>
+where
+    I: Iterator<Item = String>,
+{
+    iter.next()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| format!("missing value after {flag}"))
+}
+
+fn derive_room_id_from_xlsx(path: &Path) -> String {
+    let raw_stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("shared");
+    let mut sanitized = String::with_capacity(raw_stem.len().min(64));
+    for ch in raw_stem.chars() {
+        if sanitized.len() >= 64 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            sanitized.push(ch);
+        } else if (ch.is_whitespace() || ch == '.') && !sanitized.ends_with('-') {
+            sanitized.push('-');
+        }
+    }
+    let trimmed = sanitized.trim_matches('-');
+    if trimmed.is_empty() || validate_room_id(trimmed).is_err() {
+        "shared".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn build_server_config(opts: CliOptions) -> Result<(ServerConfig, String, bool), ServerError> {
+    let primary_room = match (&opts.room, &opts.xlsx) {
+        (Some(explicit), _) => {
+            validate_room_id(explicit)?;
+            explicit.clone()
+        }
+        (None, Some(xlsx_path)) => derive_room_id_from_xlsx(xlsx_path),
+        (None, None) => "default".to_string(),
+    };
+
+    // Never default persistent storage to %TEMP% (`TD7`).
+    let data_dir = match (&opts.data_dir, &opts.xlsx) {
+        (Some(dir), _) => dir.clone(),
+        (None, Some(xlsx_path)) => xlsx_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.join(".rspreadsheet-wal"))
+            .unwrap_or_else(|| PathBuf::from(".rspreadsheet-wal")),
+        (None, None) => PathBuf::from("rspreadsheet-data"),
+    };
+
+    let has_explicit_auth = opts.pin.is_some()
+        || opts.token.is_some()
+        || opts.read_only_token.is_some()
+        || opts.hmac_secret.is_some();
+
+    let (pin, auto_generated_pin) = if let Some(p) = opts.pin {
+        (Some(p), false)
+    } else if !has_explicit_auth {
+        (Some(generate_csprng_pin()?), true)
+    } else {
+        (None, false)
+    };
+
+    let auth = AuthConfig {
+        pin,
+        read_only_pin: None,
+        bearer_token: opts.token,
+        read_only_token: opts.read_only_token,
+        hmac_secret: opts.hmac_secret.map(String::into_bytes),
+        allow_anonymous: false,
+        ..AuthConfig::default()
+    };
+
+    let (fixed_room, auto_create_rooms) = match (&opts.xlsx, &opts.room) {
+        (Some(xlsx_path), _) => (
+            Some(FixedRoomConfig {
+                room_id: primary_room.clone(),
+                xlsx_path: xlsx_path.clone(),
+                initial_workbook: None,
+                initial_formulas: Vec::new(),
+            }),
+            false,
+        ),
+        (None, Some(_)) => (
+            Some(FixedRoomConfig {
+                room_id: primary_room.clone(),
+                xlsx_path: data_dir.join(format!("{primary_room}.xlsx")),
+                initial_workbook: None,
+                initial_formulas: Vec::new(),
+            }),
+            false,
+        ),
+        (None, None) => (None, true),
+    };
+
+    let rooms = RoomManagerConfig {
+        data_dir,
+        fixed_room,
+        auto_create_rooms,
+        storage_limits: StorageLimits::default(),
+        ..RoomManagerConfig::default()
+    };
+
+    let cfg = ServerConfig {
+        bind_addr: SocketAddr::new(opts.bind, opts.port),
+        auth,
+        rooms,
+        static_dir: opts.static_dir,
+        rate_limits: RateLimitConfig::default(),
+        save_interval_secs: opts.save_interval_secs,
+    };
+
+    Ok((cfg, primary_room, auto_generated_pin))
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    let opts = match parse_cli_args(raw_args) {
+        Ok(o) => o,
+        Err(err_msg) => {
+            let _ = writeln!(io::stderr(), "Error: {err_msg}");
+            return ExitCode::from(2);
+        }
+    };
+
+    if opts.show_help {
+        print_help();
+        return ExitCode::SUCCESS;
+    }
+    if opts.show_version {
+        let _ = writeln!(io::stdout(), "rspreadsheet-server {VERSION}");
+        return ExitCode::SUCCESS;
+    }
+
+    let (config, primary_room, auto_pin) = match build_server_config(opts) {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "Configuration error: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let data_dir_display = config.rooms.data_dir.display().to_string();
+    let xlsx_display = config
+        .rooms
+        .fixed_room
+        .as_ref()
+        .map(|f| f.xlsx_path.display().to_string());
+
+    let server = match CollabServer::start(config).await {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "Failed to start rspreadsheet-server: {err}");
+            return ExitCode::from(1);
+        }
+    };
+
+    // Interactive console banner (never written to persistent log files).
+    let _ = writeln!(
+        io::stdout(),
+        "RSpreadsheet LAN Collaboration Server v{VERSION} listening on {}",
+        server.local_addr()
+    );
+    let _ = writeln!(io::stdout(), "  Data directory : {data_dir_display}");
+    if let Some(xlsx) = xlsx_display {
+        let _ = writeln!(io::stdout(), "  Target .xlsx   : {xlsx}");
+    }
+    for (http_url, ws_url) in server.share_urls(&primary_room) {
+        let _ = writeln!(io::stdout(), "  Browser URL    : {http_url}");
+        let _ = writeln!(io::stdout(), "  RSWS Endpoint  : {ws_url}");
+    }
+    if let Some(pin) = server.pin() {
+        let tag = if auto_pin {
+            "auto-generated CSPRNG"
+        } else {
+            "configured"
+        };
+        let _ = writeln!(io::stdout(), "  6-Digit PIN    : {pin} ({tag})");
+    } else {
+        let _ = writeln!(io::stdout(), "  Auth Mode      : Bearer / HMAC-SHA256 Token");
+    }
+    let _ = writeln!(io::stdout(), "Press Ctrl+C to flush WAL, save .xlsx atomically, and exit.");
+    let _ = io::stdout().flush();
+
+    wait_for_shutdown_signal().await;
+    let _ = writeln!(
+        io::stdout(),
+        "\nShutting down gracefully (flushing WAL & saving .xlsx)..."
+    );
+
+    match server.shutdown().await {
+        Ok(saved) => {
+            let _ = writeln!(
+                io::stdout(),
+                "Shutdown complete ({} workbook(s) saved atomically).",
+                saved.len()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "Error during final atomic save: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_options_debug_redacts_all_secrets() {
+        let opts = CliOptions {
+            pin: Some("987654".to_string()),
+            token: Some("super-secret-rw-bearer".to_string()),
+            read_only_token: Some("super-secret-ro-bearer".to_string()),
+            hmac_secret: Some("super-secret-hmac-key".to_string()),
+            ..CliOptions::default()
+        };
+        let rendered = format!("{opts:?}");
+        assert!(!rendered.contains("987654"));
+        assert!(!rendered.contains("super-secret-rw-bearer"));
+        assert!(!rendered.contains("super-secret-ro-bearer"));
+        assert!(!rendered.contains("super-secret-hmac-key"));
+        assert!(rendered.contains("<REDACTED>"));
+    }
+}

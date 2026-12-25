@@ -1,0 +1,961 @@
+//! Pure-Rust Open Packaging Conventions (OPC) ZIP container reader & writer backed by
+//! `miniz_oxide` (DEFLATE) and `crc32fast` (CRC-32).
+//!
+//! Security & compatibility guarantees:
+//! - Supports `STORED (0)` and `DEFLATE (8)` methods per ECMA-376 Part 2.
+//! - Supports streaming `Data Descriptor` entries (General Purpose Bit 3 = `0x0008`) by resolving
+//!   authoritative sizes and CRC-32 checksums from the Central Directory.
+//! - Supports `ZIP64` End of Central Directory (`0x06064b50` + Locator `0x07064b50`) and `0x0001`
+//!   ZIP64 Extra Fields for large workbooks.
+//! - Blocks **ZIP-Slip / Path Traversal** (`..`, leading `/` or `\`, Windows drive letters `C:`, NUL bytes).
+//! - Blocks **Zip Bombs / WASM OOM** by bounding both declared and actual decompressed output via
+//!   `miniz_oxide::inflate::decompress_to_vec_with_limit` across the entire archive budget.
+//! - Detects encrypted ZIP entries (General Purpose Bit 0 = `0x0001`) and returns [`OpcError::EncryptedEntry`].
+
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
+
+use miniz_oxide::deflate::compress_to_vec;
+use miniz_oxide::inflate::{TINFLStatus, decompress_to_vec_with_limit};
+
+/// Default archive-wide decompression ceiling (`256 MiB`) protecting 32-bit WASM linear memory.
+pub const DEFAULT_MAX_UNCOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
+
+/// Maximum number of Central Directory entries accepted in a single OPC package.
+pub const MAX_ZIP_ENTRIES: usize = 65_535;
+
+const SIG_LOCAL_FILE_HEADER: u32 = 0x0403_4B50;
+const SIG_DATA_DESCRIPTOR: u32 = 0x0807_4B50;
+const SIG_CENTRAL_DIR_HEADER: u32 = 0x0201_4B50;
+const SIG_ZIP64_EOCD_RECORD: u32 = 0x0606_4B50;
+const SIG_ZIP64_EOCD_LOCATOR: u32 = 0x0706_4B50;
+const SIG_EOCD: u32 = 0x0605_4B50;
+
+const EXTRA_ID_ZIP64: u16 = 0x0001;
+
+const FLAG_ENCRYPTED: u16 = 0x0001;
+const FLAG_DATA_DESCRIPTOR: u16 = 0x0008;
+const FLAG_UTF8_NAME: u16 = 0x0800;
+
+const METHOD_STORED: u16 = 0;
+const METHOD_DEFLATE: u16 = 8;
+
+/// Valid MS-DOS date (`1980-01-01`) so strict unzip tools and Windows Explorer never flag `0x0000`.
+const DOS_DEFAULT_DATE: u16 = 0x0021;
+const DOS_DEFAULT_TIME: u16 = 0x0000;
+
+/// Compression method for an OPC ZIP entry.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ZipCompression {
+    Stored,
+    Deflate,
+}
+
+/// Errors produced when reading or writing an OPC ZIP container.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum OpcError {
+    EmptyArchive,
+    NotAZipArchive,
+    MissingEndOfCentralDirectory,
+    TruncatedHeader(&'static str),
+    InvalidSignature {
+        context: &'static str,
+        found: u32,
+    },
+    EncryptedEntry(String),
+    UnsupportedCompressionMethod {
+        entry: String,
+        method: u16,
+    },
+    PathTraversal(String),
+    TooManyEntries {
+        found: u64,
+        max: usize,
+    },
+    DecompressionLimitExceeded {
+        entry: String,
+        limit_bytes: usize,
+    },
+    DecompressionFailed {
+        entry: String,
+        detail: String,
+    },
+    SizeMismatch {
+        entry: String,
+        expected: usize,
+        actual: usize,
+    },
+    Crc32Mismatch {
+        entry: String,
+        expected: u32,
+        actual: u32,
+    },
+    InvalidUtf8EntryName,
+    DuplicateEntry(String),
+}
+
+impl fmt::Display for OpcError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyArchive => f.write_str("ZIP archive is empty (0 bytes)"),
+            Self::NotAZipArchive => f.write_str("input is not a valid ZIP/OPC archive"),
+            Self::MissingEndOfCentralDirectory => {
+                f.write_str("missing ZIP End of Central Directory (EOCD) record")
+            }
+            Self::TruncatedHeader(ctx) => write!(f, "truncated ZIP structure while reading {ctx}"),
+            Self::InvalidSignature { context, found } => {
+                write!(f, "invalid ZIP signature in {context}: {found:#010x}")
+            }
+            Self::EncryptedEntry(name) => {
+                write!(f, "ZIP entry {name:?} is password-encrypted")
+            }
+            Self::UnsupportedCompressionMethod { entry, method } => write!(
+                f,
+                "unsupported ZIP compression method {method} on entry {entry:?} (only Stored=0 and Deflate=8 are allowed)"
+            ),
+            Self::PathTraversal(raw) => {
+                write!(f, "unsafe or traversal ZIP entry path rejected: {raw:?}")
+            }
+            Self::TooManyEntries { found, max } => {
+                write!(f, "ZIP archive contains {found} entries, exceeding maximum of {max}")
+            }
+            Self::DecompressionLimitExceeded { entry, limit_bytes } => write!(
+                f,
+                "ZIP decompression limit ({limit_bytes} bytes) exceeded while unpacking {entry:?}"
+            ),
+            Self::DecompressionFailed { entry, detail } => {
+                write!(f, "DEFLATE decompression failed for {entry:?}: {detail}")
+            }
+            Self::SizeMismatch {
+                entry,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "uncompressed size mismatch for {entry:?}: header declared {expected} bytes, unpacked {actual} bytes"
+            ),
+            Self::Crc32Mismatch {
+                entry,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "CRC-32 mismatch for {entry:?}: expected {expected:#010x}, computed {actual:#010x}"
+            ),
+            Self::InvalidUtf8EntryName => f.write_str("ZIP entry filename is not valid UTF-8"),
+            Self::DuplicateEntry(name) => write!(
+                f,
+                "duplicate OPC ZIP entry path (case-insensitive per ECMA-376 Part 2): {name:?}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for OpcError {}
+
+#[inline]
+fn read_u16_le(buf: &[u8], off: usize) -> Option<u16> {
+    let slice = buf.get(off..off.checked_add(2)?)?;
+    Some(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+#[inline]
+fn read_u32_le(buf: &[u8], off: usize) -> Option<u32> {
+    let slice = buf.get(off..off.checked_add(4)?)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+#[inline]
+fn read_u64_le(buf: &[u8], off: usize) -> Option<u64> {
+    let slice = buf.get(off..off.checked_add(8)?)?;
+    Some(u64::from_le_bytes([
+        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+    ]))
+}
+
+/// Validates and canonicalizes an OPC ZIP entry path:
+/// - Rejects NUL bytes, leading `/` or `\`, Windows drive prefixes (`C:...`), and any `..` segment.
+/// - Normalizes `\` separators to `/`.
+/// - Returns `Ok(None)` for benign directory entries ending in `/`.
+pub fn sanitize_opc_path(raw_name: &str) -> Result<Option<String>, OpcError> {
+    if raw_name.is_empty() || raw_name.contains('\0') {
+        return Err(OpcError::PathTraversal(raw_name.to_string()));
+    }
+    if raw_name.starts_with('/') || raw_name.starts_with('\\') || raw_name.contains(':') {
+        return Err(OpcError::PathTraversal(raw_name.to_string()));
+    }
+
+    let is_dir = raw_name.ends_with('/') || raw_name.ends_with('\\');
+    let mut clean_segments: Vec<&str> = Vec::new();
+    for seg in raw_name.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(OpcError::PathTraversal(raw_name.to_string()));
+        }
+        clean_segments.push(seg);
+    }
+
+    if is_dir {
+        return Ok(None);
+    }
+    if clean_segments.is_empty() {
+        return Err(OpcError::PathTraversal(raw_name.to_string()));
+    }
+    let joined = clean_segments.join("/");
+    if joined.len() > u16::MAX as usize {
+        return Err(OpcError::PathTraversal(raw_name.to_string()));
+    }
+    Ok(Some(joined))
+}
+
+/// Decoded in-memory OPC ZIP archive holding validated, decompressed entries.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OpcArchive {
+    entries: BTreeMap<String, Vec<u8>>,
+}
+
+impl OpcArchive {
+    pub fn new() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+        }
+    }
+
+    /// Unpacks an OPC ZIP archive enforcing `DEFAULT_MAX_UNCOMPRESSED_BYTES` (`256 MiB`).
+    pub fn read(bytes: &[u8]) -> Result<Self, OpcError> {
+        Self::read_with_limit(bytes, DEFAULT_MAX_UNCOMPRESSED_BYTES)
+    }
+
+    /// Unpacks an OPC ZIP archive enforcing a custom `max_total_uncompressed` byte ceiling.
+    pub fn read_with_limit(bytes: &[u8], max_total_uncompressed: usize) -> Result<Self, OpcError> {
+        if bytes.is_empty() {
+            return Err(OpcError::EmptyArchive);
+        }
+        if bytes.len() < 22 {
+            return Err(OpcError::NotAZipArchive);
+        }
+
+        let eocd_pos = find_eocd(bytes).ok_or(OpcError::MissingEndOfCentralDirectory)?;
+
+        let total_entries_16 =
+            read_u16_le(bytes, eocd_pos + 10).ok_or(OpcError::TruncatedHeader("EOCD entries"))?;
+        let cd_size_32 =
+            read_u32_le(bytes, eocd_pos + 12).ok_or(OpcError::TruncatedHeader("EOCD cd_size"))?;
+        let cd_offset_32 =
+            read_u32_le(bytes, eocd_pos + 16).ok_or(OpcError::TruncatedHeader("EOCD cd_offset"))?;
+
+        let (total_entries, cd_size, cd_offset) = resolve_zip64_eocd(
+            bytes,
+            eocd_pos,
+            total_entries_16,
+            cd_size_32,
+            cd_offset_32,
+        )?;
+
+        if total_entries > MAX_ZIP_ENTRIES as u64 {
+            return Err(OpcError::TooManyEntries {
+                found: total_entries,
+                max: MAX_ZIP_ENTRIES,
+            });
+        }
+
+        let cd_start = usize::try_from(cd_offset)
+            .map_err(|_| OpcError::TruncatedHeader("Central Directory offset overflow"))?;
+        let cd_len = usize::try_from(cd_size)
+            .map_err(|_| OpcError::TruncatedHeader("Central Directory size overflow"))?;
+        let cd_end = cd_start
+            .checked_add(cd_len)
+            .filter(|&end| end <= bytes.len())
+            .ok_or(OpcError::TruncatedHeader("Central Directory bounds"))?;
+
+        let mut entries = BTreeMap::new();
+        let mut seen_paths_lower: HashSet<String> = HashSet::new();
+        let mut cursor = cd_start;
+        let mut total_uncompressed: usize = 0;
+
+        for _ in 0..total_entries {
+            if cursor.saturating_add(46) > cd_end {
+                return Err(OpcError::TruncatedHeader("Central Directory entry"));
+            }
+            let sig = read_u32_le(bytes, cursor)
+                .ok_or(OpcError::TruncatedHeader("Central Directory signature"))?;
+            if sig != SIG_CENTRAL_DIR_HEADER {
+                return Err(OpcError::InvalidSignature {
+                    context: "Central Directory File Header",
+                    found: sig,
+                });
+            }
+
+            let flags = read_u16_le(bytes, cursor + 8)
+                .ok_or(OpcError::TruncatedHeader("Central Directory flags"))?;
+            let method = read_u16_le(bytes, cursor + 10)
+                .ok_or(OpcError::TruncatedHeader("Central Directory method"))?;
+            let crc32_expected = read_u32_le(bytes, cursor + 16)
+                .ok_or(OpcError::TruncatedHeader("Central Directory crc32"))?;
+            let comp_32 = read_u32_le(bytes, cursor + 20)
+                .ok_or(OpcError::TruncatedHeader("Central Directory comp_size"))?;
+            let uncomp_32 = read_u32_le(bytes, cursor + 24)
+                .ok_or(OpcError::TruncatedHeader("Central Directory uncomp_size"))?;
+            let name_len = read_u16_le(bytes, cursor + 28)
+                .ok_or(OpcError::TruncatedHeader("Central Directory name_len"))?
+                as usize;
+            let extra_len = read_u16_le(bytes, cursor + 30)
+                .ok_or(OpcError::TruncatedHeader("Central Directory extra_len"))?
+                as usize;
+            let comment_len = read_u16_le(bytes, cursor + 32)
+                .ok_or(OpcError::TruncatedHeader("Central Directory comment_len"))?
+                as usize;
+            let local_off_32 = read_u32_le(bytes, cursor + 42)
+                .ok_or(OpcError::TruncatedHeader("Central Directory local_offset"))?;
+
+            let name_start = cursor + 46;
+            let extra_start = name_start
+                .checked_add(name_len)
+                .ok_or(OpcError::TruncatedHeader("CD filename"))?;
+            let comment_start = extra_start
+                .checked_add(extra_len)
+                .ok_or(OpcError::TruncatedHeader("CD extra"))?;
+            let next_cursor = comment_start
+                .checked_add(comment_len)
+                .filter(|&end| end <= cd_end)
+                .ok_or(OpcError::TruncatedHeader("CD entry tail"))?;
+
+            let raw_name = std::str::from_utf8(&bytes[name_start..extra_start])
+                .map_err(|_| OpcError::InvalidUtf8EntryName)?;
+
+            if (flags & FLAG_ENCRYPTED) != 0 {
+                return Err(OpcError::EncryptedEntry(raw_name.to_string()));
+            }
+
+            let (uncomp_64, comp_64, local_off_64) = parse_zip64_extra(
+                &bytes[extra_start..comment_start],
+                uncomp_32,
+                comp_32,
+                local_off_32,
+            )?;
+
+            cursor = next_cursor;
+
+            let Some(clean_path) = sanitize_opc_path(raw_name)? else {
+                // Benign directory entry (`xl/`, `docProps/`, etc.).
+                continue;
+            };
+            if !seen_paths_lower.insert(clean_path.to_ascii_lowercase()) {
+                return Err(OpcError::DuplicateEntry(clean_path));
+            }
+
+            let uncomp_size = usize::try_from(uncomp_64).map_err(|_| {
+                OpcError::DecompressionLimitExceeded {
+                    entry: clean_path.clone(),
+                    limit_bytes: max_total_uncompressed,
+                }
+            })?;
+            let comp_size = usize::try_from(comp_64)
+                .map_err(|_| OpcError::TruncatedHeader("compressed size overflow"))?;
+            let local_off = usize::try_from(local_off_64)
+                .map_err(|_| OpcError::TruncatedHeader("local header offset overflow"))?;
+
+            let remaining_budget = max_total_uncompressed
+                .checked_sub(total_uncompressed)
+                .ok_or_else(|| OpcError::DecompressionLimitExceeded {
+                    entry: clean_path.clone(),
+                    limit_bytes: max_total_uncompressed,
+                })?;
+
+            if uncomp_size > remaining_budget {
+                return Err(OpcError::DecompressionLimitExceeded {
+                    entry: clean_path,
+                    limit_bytes: max_total_uncompressed,
+                });
+            }
+
+            // Locate compressed payload via Local File Header (`0x04034b50`).
+            // Note: When `FLAG_DATA_DESCRIPTOR` (bit 3) is set in the local header, the local
+            // header's sizes/CRC may be 0 and a 12/16-byte data descriptor (`0x08074b50`) follows
+            // the compressed stream. Because we use `comp_size` and `crc32_expected` from the
+            // Central Directory, both standard and bit-3 streaming entries decode identically!
+            if local_off.saturating_add(30) > bytes.len() {
+                return Err(OpcError::TruncatedHeader("Local File Header"));
+            }
+            let local_sig = read_u32_le(bytes, local_off)
+                .ok_or(OpcError::TruncatedHeader("Local File Header signature"))?;
+            if local_sig != SIG_LOCAL_FILE_HEADER {
+                return Err(OpcError::InvalidSignature {
+                    context: "Local File Header",
+                    found: local_sig,
+                });
+            }
+            let local_flags = read_u16_le(bytes, local_off + 6)
+                .ok_or(OpcError::TruncatedHeader("Local File Header flags"))?;
+            if (local_flags & FLAG_ENCRYPTED) != 0 {
+                return Err(OpcError::EncryptedEntry(clean_path));
+            }
+            let local_name_len = read_u16_le(bytes, local_off + 26)
+                .ok_or(OpcError::TruncatedHeader("Local File Header name_len"))?
+                as usize;
+            let local_extra_len = read_u16_le(bytes, local_off + 28)
+                .ok_or(OpcError::TruncatedHeader("Local File Header extra_len"))?
+                as usize;
+
+            let data_start = local_off
+                .checked_add(30)
+                .and_then(|v| v.checked_add(local_name_len))
+                .and_then(|v| v.checked_add(local_extra_len))
+                .ok_or(OpcError::TruncatedHeader("Local File Header variable fields"))?;
+            let data_end = data_start
+                .checked_add(comp_size)
+                .filter(|&end| end <= bytes.len())
+                .ok_or(OpcError::TruncatedHeader("entry compressed data"))?;
+
+            // Optional sanity check when Data Descriptor bit 3 is set and followed by `0x08074b50`.
+            if ((flags | local_flags) & FLAG_DATA_DESCRIPTOR) != 0
+                && data_end.saturating_add(16) <= bytes.len()
+                && read_u32_le(bytes, data_end) == Some(SIG_DATA_DESCRIPTOR)
+            {
+                let dd_crc = read_u32_le(bytes, data_end + 4).unwrap_or(crc32_expected);
+                if dd_crc != crc32_expected {
+                    return Err(OpcError::Crc32Mismatch {
+                        entry: clean_path,
+                        expected: crc32_expected,
+                        actual: dd_crc,
+                    });
+                }
+            }
+
+            let comp_slice = &bytes[data_start..data_end];
+            let decompressed = match method {
+                METHOD_STORED => {
+                    if comp_size != uncomp_size {
+                        return Err(OpcError::SizeMismatch {
+                            entry: clean_path,
+                            expected: uncomp_size,
+                            actual: comp_size,
+                        });
+                    }
+                    comp_slice.to_vec()
+                }
+                METHOD_DEFLATE => match decompress_to_vec_with_limit(comp_slice, remaining_budget) {
+                    Ok(vec) => vec,
+                    Err(err) if err.status == TINFLStatus::HasMoreOutput => {
+                        return Err(OpcError::DecompressionLimitExceeded {
+                            entry: clean_path,
+                            limit_bytes: max_total_uncompressed,
+                        });
+                    }
+                    Err(err) => {
+                        return Err(OpcError::DecompressionFailed {
+                            entry: clean_path,
+                            detail: err.to_string(),
+                        });
+                    }
+                },
+                other => {
+                    return Err(OpcError::UnsupportedCompressionMethod {
+                        entry: clean_path,
+                        method: other,
+                    });
+                }
+            };
+
+            if decompressed.len() != uncomp_size {
+                return Err(OpcError::SizeMismatch {
+                    entry: clean_path,
+                    expected: uncomp_size,
+                    actual: decompressed.len(),
+                });
+            }
+
+            let crc_actual = crc32fast::hash(&decompressed);
+            if crc_actual != crc32_expected {
+                return Err(OpcError::Crc32Mismatch {
+                    entry: clean_path,
+                    expected: crc32_expected,
+                    actual: crc_actual,
+                });
+            }
+
+            total_uncompressed = total_uncompressed.saturating_add(decompressed.len());
+            entries.insert(clean_path, decompressed);
+        }
+
+        Ok(Self { entries })
+    }
+
+    #[inline]
+    pub fn entries(&self) -> &BTreeMap<String, Vec<u8>> {
+        &self.entries
+    }
+
+    #[inline]
+    pub fn into_entries(self) -> BTreeMap<String, Vec<u8>> {
+        self.entries
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Looks up a part by normalized OPC path, falling back to ASCII case-insensitive matching
+    /// per ECMA-376 Part 2 §9.1.1.4.
+    pub fn get(&self, path: &str) -> Option<&[u8]> {
+        let trimmed = path.trim_start_matches('/');
+        if let Some(v) = self.entries.get(trimmed) {
+            return Some(v.as_slice());
+        }
+        self.entries
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(trimmed))
+            .map(|(_, v)| v.as_slice())
+    }
+
+    /// Finds the exact stored key matching `path` (exact or ASCII case-insensitive).
+    pub fn resolve_key(&self, path: &str) -> Option<&str> {
+        let trimmed = path.trim_start_matches('/');
+        if let Some((k, _)) = self.entries.get_key_value(trimmed) {
+            return Some(k.as_str());
+        }
+        self.entries
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case(trimmed))
+            .map(String::as_str)
+    }
+
+    pub fn insert(&mut self, path: impl Into<String>, data: Vec<u8>) -> Result<(), OpcError> {
+        let raw = path.into();
+        let Some(clean) = sanitize_opc_path(&raw)? else {
+            return Err(OpcError::PathTraversal(raw));
+        };
+        if let Some(existing_key) = self
+            .entries
+            .keys()
+            .find(|k| k.as_str() != clean && k.eq_ignore_ascii_case(&clean))
+            .cloned()
+        {
+            self.entries.remove(&existing_key);
+        }
+        self.entries.insert(clean, data);
+        Ok(())
+    }
+}
+
+fn find_eocd(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < 22 {
+        return None;
+    }
+    let min_pos = bytes.len().saturating_sub(22 + (u16::MAX as usize));
+    let max_pos = bytes.len() - 22;
+
+    // First pass: exact comment-length match at EOF.
+    for pos in (min_pos..=max_pos).rev() {
+        if read_u32_le(bytes, pos) == Some(SIG_EOCD) {
+            let comment_len = read_u16_le(bytes, pos + 20)? as usize;
+            if pos + 22 + comment_len == bytes.len() {
+                return Some(pos);
+            }
+        }
+    }
+
+    // Second pass: tolerate benign trailing padding bytes after EOCD comment.
+    (min_pos..=max_pos)
+        .rev()
+        .find(|&pos| read_u32_le(bytes, pos) == Some(SIG_EOCD))
+}
+
+fn resolve_zip64_eocd(
+    bytes: &[u8],
+    eocd_pos: usize,
+    entries_16: u16,
+    cd_size_32: u32,
+    cd_offset_32: u32,
+) -> Result<(u64, u64, u64), OpcError> {
+    let needs_zip64 =
+        entries_16 == u16::MAX || cd_size_32 == u32::MAX || cd_offset_32 == u32::MAX;
+
+    if eocd_pos >= 20 {
+        let loc_pos = eocd_pos - 20;
+        if read_u32_le(bytes, loc_pos) == Some(SIG_ZIP64_EOCD_LOCATOR) {
+            let z64_off_u64 = read_u64_le(bytes, loc_pos + 8)
+                .ok_or(OpcError::TruncatedHeader("ZIP64 EOCD Locator"))?;
+            let z64_pos = usize::try_from(z64_off_u64)
+                .map_err(|_| OpcError::TruncatedHeader("ZIP64 EOCD offset overflow"))?;
+            if z64_pos.saturating_add(56) > bytes.len() {
+                return Err(OpcError::TruncatedHeader("ZIP64 EOCD Record"));
+            }
+            let sig = read_u32_le(bytes, z64_pos)
+                .ok_or(OpcError::TruncatedHeader("ZIP64 EOCD signature"))?;
+            if sig != SIG_ZIP64_EOCD_RECORD {
+                return Err(OpcError::InvalidSignature {
+                    context: "ZIP64 EOCD Record",
+                    found: sig,
+                });
+            }
+            let entries = read_u64_le(bytes, z64_pos + 32)
+                .ok_or(OpcError::TruncatedHeader("ZIP64 EOCD entries"))?;
+            let cd_size = read_u64_le(bytes, z64_pos + 40)
+                .ok_or(OpcError::TruncatedHeader("ZIP64 EOCD cd_size"))?;
+            let cd_offset = read_u64_le(bytes, z64_pos + 48)
+                .ok_or(OpcError::TruncatedHeader("ZIP64 EOCD cd_offset"))?;
+            return Ok((entries, cd_size, cd_offset));
+        }
+    }
+
+    if needs_zip64 {
+        return Err(OpcError::TruncatedHeader(
+            "ZIP64 sentinel present without ZIP64 EOCD Locator",
+        ));
+    }
+
+    Ok((entries_16 as u64, cd_size_32 as u64, cd_offset_32 as u64))
+}
+
+fn parse_zip64_extra(
+    extra: &[u8],
+    uncomp_32: u32,
+    comp_32: u32,
+    local_off_32: u32,
+) -> Result<(u64, u64, u64), OpcError> {
+    let mut uncomp = uncomp_32 as u64;
+    let mut comp = comp_32 as u64;
+    let mut local_off = local_off_32 as u64;
+
+    if uncomp_32 != u32::MAX && comp_32 != u32::MAX && local_off_32 != u32::MAX {
+        return Ok((uncomp, comp, local_off));
+    }
+
+    let mut pos = 0usize;
+    while pos.saturating_add(4) <= extra.len() {
+        let header_id =
+            read_u16_le(extra, pos).ok_or(OpcError::TruncatedHeader("ZIP64 extra header_id"))?;
+        let data_size = read_u16_le(extra, pos + 2)
+            .ok_or(OpcError::TruncatedHeader("ZIP64 extra data_size"))?
+            as usize;
+        let block_start = pos + 4;
+        let block_end = block_start
+            .checked_add(data_size)
+            .filter(|&end| end <= extra.len())
+            .ok_or(OpcError::TruncatedHeader("ZIP64 extra field"))?;
+
+        if header_id == EXTRA_ID_ZIP64 {
+            let block = &extra[block_start..block_end];
+            let mut bpos = 0usize;
+            if uncomp_32 == u32::MAX {
+                uncomp = read_u64_le(block, bpos)
+                    .ok_or(OpcError::TruncatedHeader("ZIP64 uncompressed size"))?;
+                bpos += 8;
+            }
+            if comp_32 == u32::MAX {
+                comp = read_u64_le(block, bpos)
+                    .ok_or(OpcError::TruncatedHeader("ZIP64 compressed size"))?;
+                bpos += 8;
+            }
+            if local_off_32 == u32::MAX {
+                local_off = read_u64_le(block, bpos)
+                    .ok_or(OpcError::TruncatedHeader("ZIP64 local header offset"))?;
+            }
+            return Ok((uncomp, comp, local_off));
+        }
+
+        pos = block_end;
+    }
+
+    Err(OpcError::TruncatedHeader(
+        "missing ZIP64 extra field for 0xFFFFFFFF sentinel",
+    ))
+}
+
+struct WrittenEntryMeta {
+    name: String,
+    flags: u16,
+    method: u16,
+    crc32: u32,
+    comp_size: u64,
+    uncomp_size: u64,
+    local_offset: u64,
+}
+
+/// Deterministic pure-Rust OPC ZIP writer supporting `STORED` & `DEFLATE` and automatic `ZIP64`
+/// fallback when archive size or entry count exceeds 32-bit ZIP bounds.
+pub struct OpcWriter {
+    buf: Vec<u8>,
+    cd_entries: Vec<WrittenEntryMeta>,
+    written_names_lower: HashSet<String>,
+    deflate_level: u8,
+}
+
+impl Default for OpcWriter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OpcWriter {
+    pub fn new() -> Self {
+        Self {
+            buf: Vec::with_capacity(16 * 1024),
+            cd_entries: Vec::new(),
+            written_names_lower: HashSet::new(),
+            deflate_level: 6,
+        }
+    }
+
+    pub fn with_deflate_level(level: u8) -> Self {
+        Self {
+            buf: Vec::with_capacity(16 * 1024),
+            cd_entries: Vec::new(),
+            written_names_lower: HashSet::new(),
+            deflate_level: level.min(10),
+        }
+    }
+
+    /// Chooses `Stored` for pre-compressed media (`png`, `jpg`, `jpeg`, `gif`, `webp`) or tiny
+    /// payloads, and `Deflate` for XML/binary parts.
+    pub fn add_auto(&mut self, path: &str, data: &[u8]) -> Result<(), OpcError> {
+        let lower = path.to_ascii_lowercase();
+        let is_precompressed_media = lower.ends_with(".png")
+            || lower.ends_with(".jpg")
+            || lower.ends_with(".jpeg")
+            || lower.ends_with(".gif")
+            || lower.ends_with(".webp");
+        let mode = if is_precompressed_media || data.len() < 48 {
+            ZipCompression::Stored
+        } else {
+            ZipCompression::Deflate
+        };
+        self.add_entry(path, data, mode)
+    }
+
+    /// Appends a single file entry to the ZIP stream after path-safety validation.
+    pub fn add_entry(
+        &mut self,
+        path: &str,
+        data: &[u8],
+        compression: ZipCompression,
+    ) -> Result<(), OpcError> {
+        let Some(clean_name) = sanitize_opc_path(path)? else {
+            return Err(OpcError::PathTraversal(path.to_string()));
+        };
+        if !self
+            .written_names_lower
+            .insert(clean_name.to_ascii_lowercase())
+        {
+            return Err(OpcError::DuplicateEntry(clean_name));
+        }
+
+        let crc32 = crc32fast::hash(data);
+        let uncomp_size = data.len() as u64;
+
+        let (method, compressed_buf);
+        let payload: &[u8] = match compression {
+            ZipCompression::Stored => {
+                method = METHOD_STORED;
+                data
+            }
+            ZipCompression::Deflate => {
+                compressed_buf = compress_to_vec(data, self.deflate_level);
+                if compressed_buf.len() < data.len() {
+                    method = METHOD_DEFLATE;
+                    compressed_buf.as_slice()
+                } else {
+                    method = METHOD_STORED;
+                    data
+                }
+            }
+        };
+
+        let comp_size = payload.len() as u64;
+        let local_offset = self.buf.len() as u64;
+        let flags = if clean_name.is_ascii() {
+            0
+        } else {
+            FLAG_UTF8_NAME
+        };
+
+        let needs_local_z64 = uncomp_size >= u32::MAX as u64 || comp_size >= u32::MAX as u64;
+        let version_needed: u16 = if needs_local_z64 { 45 } else { 20 };
+
+        let mut local_extra = Vec::new();
+        if needs_local_z64 {
+            local_extra.extend_from_slice(&EXTRA_ID_ZIP64.to_le_bytes());
+            local_extra.extend_from_slice(&16u16.to_le_bytes());
+            local_extra.extend_from_slice(&uncomp_size.to_le_bytes());
+            local_extra.extend_from_slice(&comp_size.to_le_bytes());
+        }
+
+        // Local File Header (30 bytes + name + extra)
+        self.buf
+            .extend_from_slice(&SIG_LOCAL_FILE_HEADER.to_le_bytes());
+        self.buf.extend_from_slice(&version_needed.to_le_bytes());
+        self.buf.extend_from_slice(&flags.to_le_bytes());
+        self.buf.extend_from_slice(&method.to_le_bytes());
+        self.buf.extend_from_slice(&DOS_DEFAULT_TIME.to_le_bytes());
+        self.buf.extend_from_slice(&DOS_DEFAULT_DATE.to_le_bytes());
+        self.buf.extend_from_slice(&crc32.to_le_bytes());
+        let local_comp_32 = if needs_local_z64 {
+            u32::MAX
+        } else {
+            comp_size as u32
+        };
+        let local_uncomp_32 = if needs_local_z64 {
+            u32::MAX
+        } else {
+            uncomp_size as u32
+        };
+        self.buf.extend_from_slice(&local_comp_32.to_le_bytes());
+        self.buf.extend_from_slice(&local_uncomp_32.to_le_bytes());
+        self.buf
+            .extend_from_slice(&(clean_name.len() as u16).to_le_bytes());
+        self.buf
+            .extend_from_slice(&(local_extra.len() as u16).to_le_bytes());
+        self.buf.extend_from_slice(clean_name.as_bytes());
+        self.buf.extend_from_slice(&local_extra);
+        self.buf.extend_from_slice(payload);
+
+        self.cd_entries.push(WrittenEntryMeta {
+            name: clean_name,
+            flags,
+            method,
+            crc32,
+            comp_size,
+            uncomp_size,
+            local_offset,
+        });
+        Ok(())
+    }
+
+    /// Finalizes the Central Directory (and ZIP64 EOCD if required) and returns the ZIP byte vector.
+    pub fn finish(mut self) -> Vec<u8> {
+        let cd_offset = self.buf.len() as u64;
+        let mut any_z64 = false;
+
+        for entry in &self.cd_entries {
+            let uncomp_z64 = entry.uncomp_size >= u32::MAX as u64;
+            let comp_z64 = entry.comp_size >= u32::MAX as u64;
+            let off_z64 = entry.local_offset >= u32::MAX as u64;
+            let entry_z64 = uncomp_z64 || comp_z64 || off_z64;
+            any_z64 |= entry_z64;
+
+            let mut cd_extra = Vec::new();
+            if entry_z64 {
+                let mut z64_payload = Vec::with_capacity(24);
+                if uncomp_z64 {
+                    z64_payload.extend_from_slice(&entry.uncomp_size.to_le_bytes());
+                }
+                if comp_z64 {
+                    z64_payload.extend_from_slice(&entry.comp_size.to_le_bytes());
+                }
+                if off_z64 {
+                    z64_payload.extend_from_slice(&entry.local_offset.to_le_bytes());
+                }
+                cd_extra.extend_from_slice(&EXTRA_ID_ZIP64.to_le_bytes());
+                cd_extra.extend_from_slice(&(z64_payload.len() as u16).to_le_bytes());
+                cd_extra.extend_from_slice(&z64_payload);
+            }
+
+            let ver_needed: u16 = if entry_z64 { 45 } else { 20 };
+            let comp_32 = if comp_z64 {
+                u32::MAX
+            } else {
+                entry.comp_size as u32
+            };
+            let uncomp_32 = if uncomp_z64 {
+                u32::MAX
+            } else {
+                entry.uncomp_size as u32
+            };
+            let off_32 = if off_z64 {
+                u32::MAX
+            } else {
+                entry.local_offset as u32
+            };
+
+            self.buf
+                .extend_from_slice(&SIG_CENTRAL_DIR_HEADER.to_le_bytes());
+            self.buf.extend_from_slice(&ver_needed.to_le_bytes()); // version made by
+            self.buf.extend_from_slice(&ver_needed.to_le_bytes()); // version needed
+            self.buf.extend_from_slice(&entry.flags.to_le_bytes());
+            self.buf.extend_from_slice(&entry.method.to_le_bytes());
+            self.buf.extend_from_slice(&DOS_DEFAULT_TIME.to_le_bytes());
+            self.buf.extend_from_slice(&DOS_DEFAULT_DATE.to_le_bytes());
+            self.buf.extend_from_slice(&entry.crc32.to_le_bytes());
+            self.buf.extend_from_slice(&comp_32.to_le_bytes());
+            self.buf.extend_from_slice(&uncomp_32.to_le_bytes());
+            self.buf
+                .extend_from_slice(&(entry.name.len() as u16).to_le_bytes());
+            self.buf
+                .extend_from_slice(&(cd_extra.len() as u16).to_le_bytes());
+            self.buf.extend_from_slice(&0u16.to_le_bytes()); // file comment len
+            self.buf.extend_from_slice(&0u16.to_le_bytes()); // disk number start
+            self.buf.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+            self.buf.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+            self.buf.extend_from_slice(&off_32.to_le_bytes());
+            self.buf.extend_from_slice(entry.name.as_bytes());
+            self.buf.extend_from_slice(&cd_extra);
+        }
+
+        let cd_size = (self.buf.len() as u64) - cd_offset;
+        let entry_count = self.cd_entries.len() as u64;
+        let needs_eocd64 = any_z64
+            || entry_count >= u16::MAX as u64
+            || cd_size >= u32::MAX as u64
+            || cd_offset >= u32::MAX as u64;
+
+        if needs_eocd64 {
+            let z64_eocd_offset = self.buf.len() as u64;
+            // ZIP64 End of Central Directory Record (56 bytes total; size of remaining record = 44)
+            self.buf
+                .extend_from_slice(&SIG_ZIP64_EOCD_RECORD.to_le_bytes());
+            self.buf.extend_from_slice(&44u64.to_le_bytes());
+            self.buf.extend_from_slice(&45u16.to_le_bytes()); // version made by
+            self.buf.extend_from_slice(&45u16.to_le_bytes()); // version needed
+            self.buf.extend_from_slice(&0u32.to_le_bytes()); // disk number
+            self.buf.extend_from_slice(&0u32.to_le_bytes()); // disk with CD
+            self.buf.extend_from_slice(&entry_count.to_le_bytes());
+            self.buf.extend_from_slice(&entry_count.to_le_bytes());
+            self.buf.extend_from_slice(&cd_size.to_le_bytes());
+            self.buf.extend_from_slice(&cd_offset.to_le_bytes());
+
+            // ZIP64 End of Central Directory Locator (20 bytes)
+            self.buf
+                .extend_from_slice(&SIG_ZIP64_EOCD_LOCATOR.to_le_bytes());
+            self.buf.extend_from_slice(&0u32.to_le_bytes()); // disk with ZIP64 EOCD
+            self.buf.extend_from_slice(&z64_eocd_offset.to_le_bytes());
+            self.buf.extend_from_slice(&1u32.to_le_bytes()); // total disks
+        }
+
+        // Standard End of Central Directory Record (22 bytes)
+        let entries_16 = if entry_count >= u16::MAX as u64 {
+            u16::MAX
+        } else {
+            entry_count as u16
+        };
+        let cd_size_32 = if cd_size >= u32::MAX as u64 {
+            u32::MAX
+        } else {
+            cd_size as u32
+        };
+        let cd_off_32 = if cd_offset >= u32::MAX as u64 {
+            u32::MAX
+        } else {
+            cd_offset as u32
+        };
+
+        self.buf.extend_from_slice(&SIG_EOCD.to_le_bytes());
+        self.buf.extend_from_slice(&0u16.to_le_bytes()); // disk number
+        self.buf.extend_from_slice(&0u16.to_le_bytes()); // disk with CD
+        self.buf.extend_from_slice(&entries_16.to_le_bytes());
+        self.buf.extend_from_slice(&entries_16.to_le_bytes());
+        self.buf.extend_from_slice(&cd_size_32.to_le_bytes());
+        self.buf.extend_from_slice(&cd_off_32.to_le_bytes());
+        self.buf.extend_from_slice(&0u16.to_le_bytes()); // comment length
+
+        self.buf
+    }
+}

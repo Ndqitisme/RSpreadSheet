@@ -1,0 +1,1649 @@
+//! Module 7: Date/Time (1900 with Lotus 1-2-3 `1900-02-29 == 60`, and 1904) & Financial Functions
+//! (`DATE`, `TIME`, `DATEVALUE`, `TIMEVALUE`, `YEAR`, `MONTH`, `DAY`, `HOUR`, `MINUTE`, `SECOND`,
+//! `TODAY`, `NOW`, `DAYS`, `DAYS360`, `DATEDIF`, `EDATE`, `EOMONTH`, `WORKDAY`, `WORKDAY.INTL`,
+//! `NETWORKDAYS`, `NETWORKDAYS.INTL`, `WEEKDAY`, `WEEKNUM`, `ISOWEEKNUM`, `YEARFRAC`, `PMT`, `IPMT`,
+//! `PPMT`, `PV`, `FV`, `NPV`, `XNPV`, `IRR`, `XIRR`, `MIRR`, `RATE`, `NPER`, `SLN`, `SYD`, `DB`,
+//! `DDB`, `EFFECT`, `NOMINAL`, `PDURATION`, `RRI`, `CUMIPMT`, `CUMPRINC`, `FVSCHEDULE`, `DOLLARDE`, `DOLLARFR`).
+
+use std::collections::HashSet;
+
+use rspreadsheet_locale::{
+    excel_float_eq, gregorian_days_in_month, is_gregorian_leap_year, parse_date_input,
+    serial_to_ymdhms, ymd_to_serial,
+};
+use rspreadsheet_model::CellError;
+
+use crate::eval::EvalSession;
+use crate::value::{EvalScalar, EvalValue};
+
+pub fn try_eval_eager(
+    session: &mut EvalSession<'_>,
+    upper_name: &str,
+    args: &[EvalValue],
+) -> Option<EvalValue> {
+    match upper_name {
+        "DATE" => Some(fn_date(session, args)),
+        "TIME" => Some(fn_time(session, args)),
+        "DATEVALUE" => Some(fn_datevalue(session, args)),
+        "TIMEVALUE" => Some(fn_timevalue(session, args)),
+        "YEAR" => Some(fn_dt_part(session, args, DtPart::Year)),
+        "MONTH" => Some(fn_dt_part(session, args, DtPart::Month)),
+        "DAY" => Some(fn_dt_part(session, args, DtPart::Day)),
+        "HOUR" => Some(fn_dt_part(session, args, DtPart::Hour)),
+        "MINUTE" => Some(fn_dt_part(session, args, DtPart::Minute)),
+        "SECOND" => Some(fn_dt_part(session, args, DtPart::Second)),
+        "TODAY" => Some(if args.is_empty() {
+            EvalValue::number(session.current_now_serial().floor())
+        } else {
+            EvalValue::error(CellError::Value)
+        }),
+        "NOW" => Some(if args.is_empty() {
+            EvalValue::number(session.current_now_serial())
+        } else {
+            EvalValue::error(CellError::Value)
+        }),
+        "DAYS" => Some(fn_days(session, args)),
+        "DAYS360" => Some(fn_days360(session, args)),
+        "DATEDIF" => Some(fn_datedif(session, args)),
+        "EDATE" => Some(fn_edate_or_eomonth(session, args, false)),
+        "EOMONTH" => Some(fn_edate_or_eomonth(session, args, true)),
+        "WORKDAY" => Some(fn_workday(session, args, false)),
+        "WORKDAY.INTL" => Some(fn_workday(session, args, true)),
+        "NETWORKDAYS" => Some(fn_networkdays(session, args, false)),
+        "NETWORKDAYS.INTL" => Some(fn_networkdays(session, args, true)),
+        "WEEKDAY" => Some(fn_weekday(session, args)),
+        "WEEKNUM" => Some(fn_weeknum(session, args)),
+        "ISOWEEKNUM" => Some(fn_isoweeknum(session, args)),
+        "YEARFRAC" => Some(fn_yearfrac(session, args)),
+        "PMT" => Some(fn_pmt(session, args)),
+        "IPMT" => Some(fn_ipmt_or_ppmt(session, args, true)),
+        "PPMT" => Some(fn_ipmt_or_ppmt(session, args, false)),
+        "PV" => Some(fn_pv(session, args)),
+        "FV" => Some(fn_fv(session, args)),
+        "NPV" => Some(fn_npv(session, args)),
+        "XNPV" => Some(fn_xnpv(session, args)),
+        "IRR" => Some(fn_irr(session, args)),
+        "XIRR" => Some(fn_xirr(session, args)),
+        "MIRR" => Some(fn_mirr(session, args)),
+        "RATE" => Some(fn_rate(session, args)),
+        "NPER" => Some(fn_nper(session, args)),
+        "SLN" => Some(fn_sln(session, args)),
+        "SYD" => Some(fn_syd(session, args)),
+        "DB" => Some(fn_db(session, args)),
+        "DDB" => Some(fn_ddb(session, args)),
+        "EFFECT" => Some(fn_effect_or_nominal(session, args, true)),
+        "NOMINAL" => Some(fn_effect_or_nominal(session, args, false)),
+        "PDURATION" => Some(fn_pduration(session, args)),
+        "RRI" => Some(fn_rri(session, args)),
+        "CUMIPMT" => Some(fn_cum_ipmt_or_princ(session, args, true)),
+        "CUMPRINC" => Some(fn_cum_ipmt_or_princ(session, args, false)),
+        "FVSCHEDULE" => Some(fn_fvschedule(session, args)),
+        "DOLLARDE" => Some(fn_dollarde_or_fr(session, args, true)),
+        "DOLLARFR" => Some(fn_dollarde_or_fr(session, args, false)),
+        _ => None,
+    }
+}
+
+fn coerce_date_serial(sc: &EvalScalar, date1904: bool) -> Result<f64, CellError> {
+    match sc {
+        EvalScalar::Error(e) => Err(*e),
+        EvalScalar::Text(s) => parse_date_input(s, date1904)
+            .or_else(|| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .ok_or(CellError::Value),
+        other => {
+            let n = other.to_number(date1904)?;
+            if n < 0.0 {
+                Err(CellError::Num)
+            } else {
+                Ok(n)
+            }
+        }
+    }
+}
+
+fn fn_date(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+    if args.len() != 3 {
+        return EvalValue::error(CellError::Value);
+    }
+    let date1904 = session.date1904();
+    let mut y = match session.to_scalar(&args[0]).to_i64_trunc(date1904) {
+        Ok(v) => v,
+        Err(e) => return EvalValue::error(e),
+    };
+    let m = match session.to_scalar(&args[1]).to_i64_trunc(date1904) {
+        Ok(v) => v,
+        Err(e) => return EvalValue::error(e),
+    };
+    let d = match session.to_scalar(&args[2]).to_i64_trunc(date1904) {
+        Ok(v) => v,
+        Err(e) => return EvalValue::error(e),
+    };
+
+    // Excel rule: `0 <= year <= 1899` adds `1900` (`DATE(108, 1, 2)` -> `2008-01-02`)!
+    if (0..=1899).contains(&y) {
+        y += 1900;
+    }
+    if !(1900..=9999).contains(&y) {
+        return EvalValue::error(CellError::Num);
+    }
+
+    // Normalize arbitrary `month` (`<= 0` or `> 12`) into `(adj_year, adj_month 1..=12)`
+    let total_months = y * 12 + (m - 1);
+    let adj_y = total_months.div_euclid(12) as i32;
+    let adj_m = (total_months.rem_euclid(12) + 1) as u32;
+    if !(1900..=9999).contains(&adj_y) {
+        return EvalValue::error(CellError::Num);
+    }
+
+    // Handle `1900-02-29` explicitly (`DATE(1900, 2, 29) == 60` in 1900 mode!), and day offset relative to first of `adj_m`
+    if !date1904 && adj_y == 1900 && adj_m == 2 && d == 29 {
+        return EvalValue::number(60.0);
+    }
+    let Some(first_of_month_serial) = ymd_to_serial(adj_y, adj_m, 1, date1904) else {
+        return EvalValue::error(CellError::Num);
+    };
+    let target_serial = first_of_month_serial + ((d - 1) as f64);
+    if target_serial < (if date1904 { 0.0 } else { 1.0 }) || target_serial > 2_958_465.0 {
+        return EvalValue::error(CellError::Num);
+    }
+    EvalValue::number(target_serial)
+}
+
+fn fn_time(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+    if args.len() != 3 {
+        return EvalValue::error(CellError::Value);
+    }
+    let date1904 = session.date1904();
+    let h = match session.to_scalar(&args[0]).to_i64_trunc(date1904) {
+        Ok(v) => v,
+        Err(e) => return EvalValue::error(e),
+    };
+    let m = match session.to_scalar(&args[1]).to_i64_trunc(date1904) {
+        Ok(v) => v,
+        Err(e) => return EvalValue::error(e),
+    };
+    let s = match session.to_scalar(&args[2]).to_i64_trunc(date1904) {
+        Ok(v) => v,
+        Err(e) => return EvalValue::error(e),
+    };
+    if h > 32767 || m > 32767 || s > 32767 {
+        return EvalValue::error(CellError::Num);
+    }
+    let total_secs = h * 3600 + m * 60 + s;
+    if total_secs < 0 {
+        return EvalValue::error(CellError::Num);
+    }
+    let sec_in_day = total_secs % 86_400;
+    EvalValue::number((sec_in_day as f64) / 86_400.0)
+}
+
+fn fn_datevalue(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+    if args.len() != 1 {
+        return EvalValue::error(CellError::Value);
+    }
+    let date1904 = session.date1904();
+    session.lift_unary(&args[0], |sc| match sc {
+        EvalScalar::Error(e) => EvalScalar::Error(*e),
+        EvalScalar::Text(s) => match parse_date_input(s, date1904) {
+            Some(ser) => EvalScalar::Number(ser.floor()),
+            None => EvalScalar::Error(CellError::Value),
+        },
+        _ => EvalScalar::Error(CellError::Value),
+    })
+}
+
+fn fn_timevalue(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+    if args.len() != 1 {
+        return EvalValue::error(CellError::Value);
+    }
+    let date1904 = session.date1904();
+    session.lift_unary(&args[0], |sc| match sc {
+        EvalScalar::Error(e) => EvalScalar::Error(*e),
+        EvalScalar::Text(s) => {
+            if let Some(ser) = parse_date_input(s, date1904) {
+                return EvalScalar::from_f64(ser - ser.floor());
+            }
+            // Standalone time string such as `"14:30"` or `"08:15:30"`
+            let probe = format!("2026-01-01 {}", s.trim());
+            match parse_date_input(&probe, date1904) {
+                Some(ser) => EvalScalar::from_f64(ser - ser.floor()),
+                None => EvalScalar::Error(CellError::Value),
+            }
+        }
+        _ => EvalScalar::Error(CellError::Value),
+    })
+}
+
+#[derive(Clone, Copy)]
+enum DtPart {
+    Year,
+    Month,
+    Day,
+    Hour,
+    Minute,
+    Second,
+}
+
+fn fn_dt_part(session: &mut EvalSession<'_>, args: &[EvalValue], part: DtPart) -> EvalValue {
+    if args.len() != 1 {
+        return EvalValue::error(CellError::Value);
+    }
+    let date1904 = session.date1904();
+    session.lift_unary(&args[0], |sc| {
+        let ser = match coerce_date_serial(sc, date1904) {
+            Ok(v) => v,
+            Err(e) => return EvalScalar::Error(e),
+        };
+        let Some((y, m, d, hh, mm, ss)) = serial_to_ymdhms(ser, date1904) else {
+            return EvalScalar::Error(CellError::Num);
+        };
+        let val = match part {
+            DtPart::Year => y as f64,
+            DtPart::Month => m as f64,
+            DtPart::Day => d as f64,
+            DtPart::Hour => hh as f64,
+            DtPart::Minute => mm as f64,
+            DtPart::Second => ss as f64,
+        };
+        EvalScalar::Number(val)
+    })
+}
+
+fn fn_days(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+    if args.len() != 2 {
+        return EvalValue::error(CellError::Value);
+    }
+    let date1904 = session.date1904();
+    let end_d = match coerce_date_serial(&session.to_scalar(&args[0]), date1904) {
+        Ok(v) => v.floor(),
+        Err(e) => return EvalValue::error(e),
+    };
+    let start_d = match coerce_date_serial(&session.to_scalar(&args[1]), date1904) {
+        Ok(v) => v.floor(),
+        Err(e) => return EvalValue::error(e),
+    };
+    EvalValue::number(end_d - start_d)
+}
+
+fn fn_days360(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+    if args.len() < 2 || args.len() > 3 {
+        return EvalValue::error(CellError::Value);
+    }
+    let date1904 = session.date1904();
+    let s1 = match coerce_date_serial(&session.to_scalar(&args[0]), date1904) {
+        Ok(v) => v.floor(),
+        Err(e) => return EvalValue::error(e),
+    };
+    let s2 = match coerce_date_serial(&session.to_scalar(&args[1]), date1904) {
+        Ok(v) => v.floor(),
+        Err(e) => return EvalValue::error(e),
+    };
+    let euro = match args.get(2) {
+        None | Some(EvalValue::Omitted) => false,
+        Some(v) => match session.to_scalar(v).to_bool() {
+            Ok(b) => b,
+            Err(e) => return EvalValue::error(e),
+        },
+    };
+    let (Some((y1, m1, mut d1, _, _, _)), Some((y2, m2, mut d2, _, _, _))) = (
+        serial_to_ymdhms(s1, date1904),
+        serial_to_ymdhms(s2, date1904),
+    ) else {
+        return EvalValue::error(CellError::Num);
+    };
+
+    if euro {
+        if d1 == 31 {
+            d1 = 30;
+        }
+        if d2 == 31 {
+            d2 = 30;
+        }
+    } else {
+        let last_feb1 = gregorian_days_in_month(y1, 2).unwrap_or(28);
+        let last_feb2 = gregorian_days_in_month(y2, 2).unwrap_or(28);
+        if m1 == 2 && d1 == last_feb1 && m2 == 2 && d2 == last_feb2 {
+            d2 = 30;
+        }
+        if d1 == 31 || (m1 == 2 && d1 == last_feb1) {
+            d1 = 30;
+        }
+        if d2 == 31 && d1 == 30 {
+            d2 = 30;
+        }
+    }
+
+    let days = (y2 - y1) * 360 + ((m2 as i32) - (m1 as i32)) * 30 + ((d2 as i32) - (d1 as i32));
+    EvalValue::number(days as f64)
+}
+
+fn fn_datedif(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+    if args.len() != 3 {
+        return EvalValue::error(CellError::Value);
+    }
+    let date1904 = session.date1904();
+    let s1 = match coerce_date_serial(&session.to_scalar(&args[0]), date1904) {
+        Ok(v) => v.floor(),
+        Err(e) => return EvalValue::error(e),
+    };
+    let s2 = match coerce_date_serial(&session.to_scalar(&args[1]), date1904) {
+        Ok(v) => v.floor(),
+        Err(e) => return EvalValue::error(e),
+    };
+    if s1 > s2 {
+        return EvalValue::error(CellError::Num);
+    }
+    let unit = match session.to_scalar(&args[2]).to_text(session.culture) {
+        Ok(u) => u.trim().to_ascii_uppercase(),
+        Err(e) => return EvalValue::error(e),
+    };
+
+    let (Some((y1, m1, d1, _, _, _)), Some((y2, m2, d2, _, _, _))) = (
+        serial_to_ymdhms(s1, date1904),
+        serial_to_ymdhms(s2, date1904),
+    ) else {
+        return EvalValue::error(CellError::Num);
+    };
+
+    let total_months = (y2 - y1) * 12 + (m2 as i32 - m1 as i32) - if d2 < d1 { 1 } else { 0 };
+    match unit.as_str() {
+        "D" => EvalValue::number(s2 - s1),
+        "M" => EvalValue::number(total_months.max(0) as f64),
+        "Y" => EvalValue::number((total_months.max(0) / 12) as f64),
+        "YM" => EvalValue::number((total_months.max(0) % 12) as f64),
+        "MD" => {
+            if d2 >= d1 {
+                EvalValue::number((d2 - d1) as f64)
+            } else {
+                let prev_m = if m2 == 1 { 12 } else { m2 - 1 };
+                let prev_y = if m2 == 1 { y2 - 1 } else { y2 };
+                let dim = gregorian_days_in_month(prev_y, prev_m).unwrap_or(30);
+                EvalValue::number(((dim + d2).saturating_sub(d1)) as f64)
+            }
+        }
+        "YD" => {
+            let cand_year = if (m2, d2) >= (m1, d1) { y2 } else { y2 - 1 };
+            let clamped_d1 = d1.min(gregorian_days_in_month(cand_year, m1).unwrap_or(28));
+            if let Some(anniv) = ymd_to_serial(cand_year, m1, clamped_d1, date1904) {
+                EvalValue::number((s2 - anniv).max(0.0))
+            } else {
+                EvalValue::error(CellError::Num)
+            }
+        }
+        _ => EvalValue::error(CellError::Num),
+    }
+}
+
+fn fn_edate_or_eomonth(
+    session: &mut EvalSession<'_>,
+    args: &[EvalValue],
+    end_of_month: bool,
+) -> EvalValue {
+    if args.len() != 2 {
+        return EvalValue::error(CellError::Value);
+    }
+    let date1904 = session.date1904();
+    let start_s = match coerce_date_serial(&session.to_scalar(&args[0]), date1904) {
+        Ok(v) => v.floor(),
+        Err(e) => return EvalValue::error(e),
+    };
+    let delta_m = match session.to_scalar(&args[1]).to_i64_trunc(date1904) {
+        Ok(m) => m,
+        Err(e) => return EvalValue::error(e),
+    };
+    let Some((y, m, d, _, _, _)) = serial_to_ymdhms(start_s, date1904) else {
+        return EvalValue::error(CellError::Num);
+    };
+
+    let tot_m = (y as i64) * 12 + ((m as i64) - 1) + delta_m;
+    let ny = tot_m.div_euclid(12) as i32;
+    let nm = (tot_m.rem_euclid(12) + 1) as u32;
+    let Some(max_d) = gregorian_days_in_month(ny, nm) else {
+        return EvalValue::error(CellError::Num);
+    };
+    let nd = if end_of_month { max_d } else { d.min(max_d) };
+    match ymd_to_serial(ny, nm, nd, date1904) {
+        Some(ser) => EvalValue::number(ser),
+        None => EvalValue::error(CellError::Num),
+    }
+}
+
+/// Parses `WORKDAY.INTL` / `NETWORKDAYS.INTL` weekend argument into `[bool; 7]` indexed by Monday=0..Sunday=6.
+fn parse_weekend_mask(
+    session: &mut EvalSession<'_>,
+    arg: Option<&EvalValue>,
+) -> Result<[bool; 7], CellError> {
+    let Some(v) = arg else {
+        return Ok([false, false, false, false, false, true, true]); // Sat & Sun
+    };
+    if v.is_omitted() {
+        return Ok([false, false, false, false, false, true, true]);
+    }
+    let sc = session.to_scalar(v);
+    if let EvalScalar::Text(s) = &sc {
+        if s.len() == 7 && s.bytes().all(|b| b == b'0' || b == b'1') {
+            let mut mask = [false; 7];
+            for (i, b) in s.bytes().enumerate() {
+                mask[i] = b == b'1';
+            }
+            if mask.iter().all(|&w| w) {
+                return Err(CellError::Value);
+            }
+            return Ok(mask);
+        }
+        return Err(CellError::Value);
+    }
+
+    let code = sc.to_i64_trunc(session.date1904())?;
+    let mut mask = [false; 7];
+    match code {
+        1 => {
+            mask[5] = true;
+            mask[6] = true;
+        }
+        2 => {
+            mask[6] = true;
+            mask[0] = true;
+        }
+        3 => {
+            mask[0] = true;
+            mask[1] = true;
+        }
+        4 => {
+            mask[1] = true;
+            mask[2] = true;
+        }
+        5 => {
+            mask[2] = true;
+            mask[3] = true;
+        }
+        6 => {
+            mask[3] = true;
+            mask[4] = true;
+        }
+        7 => {
+            mask[4] = true;
+            mask[5] = true;
+        }
+        11..=17 => {
+            mask[(code - 11) as usize] = true;
+        }
+        _ => return Err(CellError::Num),
+    }
+    Ok(mask)
+}
+
+fn collect_holiday_set(
+    session: &mut EvalSession<'_>,
+    arg: Option<&EvalValue>,
+) -> Result<HashSet<i64>, CellError> {
+    let mut set = HashSet::new();
+    let Some(v) = arg else {
+        return Ok(set);
+    };
+    if v.is_omitted() {
+        return Ok(set);
+    }
+    let date1904 = session.date1904();
+    let arr = session.to_array(v)?;
+    for sc in &arr.values {
+        if sc.is_empty() {
+            continue;
+        }
+        let d = coerce_date_serial(sc, date1904)?.floor() as i64;
+        set.insert(d);
+    }
+    Ok(set)
+}
+
+/// Monday=0 .. Sunday=6 for an integer Excel serial day.
+#[inline]
+fn weekday_mon0(day_serial: i64, date1904: bool) -> usize {
+    // Compare with `rspreadsheet_locale/src/date.rs` where `weekday_sun0`:
+    // 1900 mode: `(day_serial - 1).rem_euclid(7)` (Sun=0..Sat=6) -> Mon=0..Sun=6 is `(sun0 + 6) % 7`
+    let sun0 = if !date1904 {
+        (day_serial - 1).rem_euclid(7) as usize
+    } else {
+        (day_serial + 5).rem_euclid(7) as usize
+    };
+    (sun0 + 6) % 7
+}
+
+fn is_workday(
+    day_serial: i64,
+    date1904: bool,
+    weekend_mon0: &[bool; 7],
+    holidays: &HashSet<i64>,
+) -> bool {
+    !weekend_mon0[weekday_mon0(day_serial, date1904)] && !holidays.contains(&day_serial)
+}
+
+fn fn_workday(session: &mut EvalSession<'_>, args: &[EvalValue], intl: bool) -> EvalValue {
+    let max_args = if intl { 4 } else { 3 };
+    if args.len() < 2 || args.len() > max_args {
+        return EvalValue::error(CellError::Value);
+    }
+    let date1904 = session.date1904();
+    let mut cur = match coerce_date_serial(&session.to_scalar(&args[0]), date1904) {
+        Ok(v) => v.floor() as i64,
+        Err(e) => return EvalValue::error(e),
+    };
+    let mut rem_days = match session.to_scalar(&args[1]).to_i64_trunc(date1904) {
+        Ok(d) => d,
+        Err(e) => return EvalValue::error(e),
+    };
+
+    let weekend = if intl {
+        match parse_weekend_mask(session, args.get(2)) {
+            Ok(m) => m,
+            Err(e) => return EvalValue::error(e),
+        }
+    } else {
+        [false, false, false, false, false, true, true]
+    };
+    let holidays = match collect_holiday_set(session, args.get(if intl { 3 } else { 2 })) {
+        Ok(h) => h,
+        Err(e) => return EvalValue::error(e),
+    };
+
+    let step = if rem_days >= 0 { 1i64 } else { -1i64 };
+    rem_days = rem_days.abs();
+    if rem_days > 4_000_000 {
+        return EvalValue::error(CellError::Num);
+    }
+    while rem_days > 0 {
+        cur += step;
+        if !(0..=2_958_465).contains(&cur) {
+            return EvalValue::error(CellError::Num);
+        }
+        if is_workday(cur, date1904, &weekend, &holidays) {
+            rem_days -= 1;
+        }
+    }
+    EvalValue::number(cur as f64)
+}
+
+fn fn_networkdays(session: &mut EvalSession<'_>, args: &[EvalValue], intl: bool) -> EvalValue {
+    let max_args = if intl { 4 } else { 3 };
+    if args.len() < 2 || args.len() > max_args {
+        return EvalValue::error(CellError::Value);
+    }
+    let date1904 = session.date1904();
+    let d1 = match coerce_date_serial(&session.to_scalar(&args[0]), date1904) {
+        Ok(v) => v.floor() as i64,
+        Err(e) => return EvalValue::error(e),
+    };
+    let d2 = match coerce_date_serial(&session.to_scalar(&args[1]), date1904) {
+        Ok(v) => v.floor() as i64,
+        Err(e) => return EvalValue::error(e),
+    };
+    let weekend = if intl {
+        match parse_weekend_mask(session, args.get(2)) {
+            Ok(m) => m,
+            Err(e) => return EvalValue::error(e),
+        }
+    } else {
+        [false, false, false, false, false, true, true]
+    };
+    let holidays = match collect_holiday_set(session, args.get(if intl { 3 } else { 2 })) {
+        Ok(h) => h,
+        Err(e) => return EvalValue::error(e),
+    };
+
+    let (lo, hi, sign) = if d1 <= d2 {
+        (d1, d2, 1i64)
+    } else {
+        (d2, d1, -1i64)
+    };
+
+    // Fast `O(1)` full-week calculation + remainder days + O(|holidays|) adjustment!
+    let span = hi - lo + 1;
+    let full_weeks = span / 7;
+    let workdays_per_week = weekend.iter().filter(|&&w| !w).count() as i64;
+    let mut count = full_weeks * workdays_per_week;
+    for d in (lo + full_weeks * 7)..=hi {
+        if !weekend[weekday_mon0(d, date1904)] {
+            count += 1;
+        }
+    }
+    for &h in &holidays {
+        if h >= lo && h <= hi && !weekend[weekday_mon0(h, date1904)] {
+            count -= 1;
+        }
+    }
+    EvalValue::number((count * sign) as f64)
+}
+
+fn fn_weekday(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+    if args.is_empty() || args.len() > 2 {
+        return EvalValue::error(CellError::Value);
+    }
+    let date1904 = session.date1904();
+    let ser = match coerce_date_serial(&session.to_scalar(&args[0]), date1904) {
+        Ok(v) => v.floor() as i64,
+        Err(e) => return EvalValue::error(e),
+    };
+    let ret_type = match args.get(1) {
+        None | Some(EvalValue::Omitted) => 1i64,
+        Some(v) => match session.to_scalar(v).to_i64_trunc(date1904) {
+            Ok(t) => t,
+            Err(e) => return EvalValue::error(e),
+        },
+    };
+    let mon0 = weekday_mon0(ser, date1904) as i64; // Mon=0 .. Sun=6
+    let res = match ret_type {
+        1 | 17 => ((mon0 + 1) % 7) + 1, // Sun=1 .. Sat=7
+        2 | 11 => mon0 + 1,             // Mon=1 .. Sun=7
+        3 => mon0,                      // Mon=0 .. Sun=6
+        12 => ((mon0 + 6) % 7) + 1,     // Tue=1 .. Mon=7
+        13 => ((mon0 + 5) % 7) + 1,     // Wed=1 .. Tue=7
+        14 => ((mon0 + 4) % 7) + 1,     // Thu=1 .. Wed=7
+        15 => ((mon0 + 3) % 7) + 1,     // Fri=1 .. Thu=7
+        16 => ((mon0 + 2) % 7) + 1,     // Sat=1 .. Fri=7
+        _ => return EvalValue::error(CellError::Num),
+    };
+    EvalValue::number(res as f64)
+}
+
+fn fn_weeknum(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+    if args.is_empty() || args.len() > 2 {
+        return EvalValue::error(CellError::Value);
+    }
+    let date1904 = session.date1904();
+    let ser = match coerce_date_serial(&session.to_scalar(&args[0]), date1904) {
+        Ok(v) => v.floor() as i64,
+        Err(e) => return EvalValue::error(e),
+    };
+    let ret_type = match args.get(1) {
+        None | Some(EvalValue::Omitted) => 1i64,
+        Some(v) => match session.to_scalar(v).to_i64_trunc(date1904) {
+            Ok(t) => t,
+            Err(e) => return EvalValue::error(e),
+        },
+    };
+    if ret_type == 21 {
+        return fn_isoweeknum(session, &args[0..1]);
+    }
+    let week_start_mon0 = match ret_type {
+        1 | 17 => 6i64, // Sunday
+        2 | 11 => 0,    // Monday
+        12 => 1,        // Tuesday
+        13 => 2,        // Wednesday
+        14 => 3,        // Thursday
+        15 => 4,        // Friday
+        16 => 5,        // Saturday
+        _ => return EvalValue::error(CellError::Num),
+    };
+    let Some((y, _, _, _, _, _)) = serial_to_ymdhms(ser as f64, date1904) else {
+        return EvalValue::error(CellError::Num);
+    };
+    let Some(jan1) = ymd_to_serial(y, 1, 1, date1904) else {
+        return EvalValue::error(CellError::Num);
+    };
+    let jan1_i = jan1 as i64;
+    let jan1_offset = (weekday_mon0(jan1_i, date1904) as i64 - week_start_mon0).rem_euclid(7);
+    let week = ((ser - jan1_i) + jan1_offset) / 7 + 1;
+    EvalValue::number(week as f64)
+}
+
+fn fn_isoweeknum(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+    if args.len() != 1 {
+        return EvalValue::error(CellError::Value);
+    }
+    let date1904 = session.date1904();
+    let ser = match coerce_date_serial(&session.to_scalar(&args[0]), date1904) {
+        Ok(v) => v.floor() as i64,
+        Err(e) => return EvalValue::error(e),
+    };
+    // ISO 8601 week: week containing the Thursday of this Monday..Sunday week!
+    let mon0 = weekday_mon0(ser, date1904) as i64;
+    let thu_serial = ser + (3 - mon0);
+    let Some((iso_year, _, _, _, _, _)) = serial_to_ymdhms(thu_serial as f64, date1904) else {
+        return EvalValue::error(CellError::Num);
+    };
+    let Some(jan1_iso) = ymd_to_serial(iso_year, 1, 1, date1904) else {
+        return EvalValue::error(CellError::Num);
+    };
+    let days_since_jan1 = thu_serial - (jan1_iso as i64);
+    EvalValue::number((days_since_jan1 / 7 + 1) as f64)
+}
+
+fn fn_yearfrac(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+    if args.len() < 2 || args.len() > 3 {
+        return EvalValue::error(CellError::Value);
+    }
+    let date1904 = session.date1904();
+    let mut s1 = match coerce_date_serial(&session.to_scalar(&args[0]), date1904) {
+        Ok(v) => v.floor(),
+        Err(e) => return EvalValue::error(e),
+    };
+    let mut s2 = match coerce_date_serial(&session.to_scalar(&args[1]), date1904) {
+        Ok(v) => v.floor(),
+        Err(e) => return EvalValue::error(e),
+    };
+    let basis = match args.get(2) {
+        None | Some(EvalValue::Omitted) => 0i64,
+        Some(v) => match session.to_scalar(v).to_i64_trunc(date1904) {
+            Ok(b) if (0..=4).contains(&b) => b,
+            Ok(_) => return EvalValue::error(CellError::Num),
+            Err(e) => return EvalValue::error(e),
+        },
+    };
+    if s1 > s2 {
+        std::mem::swap(&mut s1, &mut s2);
+    }
+    if excel_float_eq(s1, s2) {
+        return EvalValue::number(0.0);
+    }
+
+    match basis {
+        0 => {
+            let d360 = fn_days360(
+                session,
+                &[
+                    EvalValue::number(s1),
+                    EvalValue::number(s2),
+                    EvalValue::boolean(false),
+                ],
+            );
+            match session.to_scalar(&d360).to_number(date1904) {
+                Ok(d) => EvalValue::number(d.abs() / 360.0),
+                Err(e) => EvalValue::error(e),
+            }
+        }
+        4 => {
+            let d360 = fn_days360(
+                session,
+                &[
+                    EvalValue::number(s1),
+                    EvalValue::number(s2),
+                    EvalValue::boolean(true),
+                ],
+            );
+            match session.to_scalar(&d360).to_number(date1904) {
+                Ok(d) => EvalValue::number(d.abs() / 360.0),
+                Err(e) => EvalValue::error(e),
+            }
+        }
+        2 => EvalValue::number((s2 - s1) / 360.0),
+        3 => EvalValue::number((s2 - s1) / 365.0),
+        1 => {
+            let (Some((y1, m1, d1, _, _, _)), Some((y2, m2, d2, _, _, _))) = (
+                serial_to_ymdhms(s1, date1904),
+                serial_to_ymdhms(s2, date1904),
+            ) else {
+                return EvalValue::error(CellError::Num);
+            };
+            let denom = if y1 == y2 {
+                if is_gregorian_leap_year(y1) {
+                    366.0
+                } else {
+                    365.0
+                }
+            } else if y2 == y1 + 1 && (m2 < m1 || (m2 == m1 && d2 <= d1)) {
+                // Within 1 year spanning a year boundary: check if Feb 29 falls inside [s1..=s2]
+                let has_feb29 = (is_gregorian_leap_year(y1)
+                    && (m1 < 2 || (m1 == 2 && d1 <= 29)))
+                    || (is_gregorian_leap_year(y2) && (m2 > 2 || (m2 == 2 && d2 == 29)));
+                if has_feb29 {
+                    366.0
+                } else {
+                    365.0
+                }
+            } else {
+                let mut sum_days = 0.0;
+                for y in y1..=y2 {
+                    sum_days += if is_gregorian_leap_year(y) {
+                        366.0
+                    } else {
+                        365.0
+                    };
+                }
+                sum_days / ((y2 - y1 + 1) as f64)
+            };
+            EvalValue::number((s2 - s1) / denom)
+        }
+        _ => unreachable!(),
+    }
+}
+
+// ============================================================================
+// Financial TVM & Cash-Flow Functions
+// ============================================================================
+
+fn parse_opt_num(
+    session: &mut EvalSession<'_>,
+    args: &[EvalValue],
+    idx: usize,
+    default: f64,
+) -> Result<f64, CellError> {
+    match args.get(idx) {
+        None | Some(EvalValue::Omitted) => Ok(default),
+        Some(v) => session.to_scalar(v).to_number(session.date1904()),
+    }
+}
+
+fn calc_pmt_raw(rate: f64, nper: f64, pv: f64, fv: f64, pay_type: f64) -> Option<f64> {
+    if excel_float_eq(nper, 0.0) {
+        return None;
+    }
+    let t = if excel_float_eq(pay_type, 0.0) {
+        0.0
+    } else {
+        1.0
+    };
+    if excel_float_eq(rate, 0.0) {
+        return Some(-(pv + fv) / nper);
+    }
+    let factor = (1.0 + rate).powf(nper);
+    if !factor.is_finite() {
+        return None;
+    }
+    let denom = (1.0 + rate * t) * (factor - 1.0);
+    if excel_float_eq(denom, 0.0) {
+        return None;
+    }
+    Some(-rate * (pv * factor + fv) / denom)
+}
+
+fn calc_fv_raw(rate: f64, nper: f64, pmt: f64, pv: f64, pay_type: f64) -> Option<f64> {
+    let t = if excel_float_eq(pay_type, 0.0) {
+        0.0
+    } else {
+        1.0
+    };
+    if excel_float_eq(rate, 0.0) {
+        return Some(-(pv + pmt * nper));
+    }
+    let factor = (1.0 + rate).powf(nper);
+    if !factor.is_finite() {
+        return None;
+    }
+    Some(-(pv * factor + pmt * (1.0 + rate * t) * (factor - 1.0) / rate))
+}
+
+fn calc_ipmt_raw(rate: f64, per: f64, nper: f64, pv: f64, fv: f64, pay_type: f64) -> Option<f64> {
+    if per < 1.0 || per > nper {
+        return None;
+    }
+    let t = if excel_float_eq(pay_type, 0.0) {
+        0.0
+    } else {
+        1.0
+    };
+    if t == 1.0 && excel_float_eq(per, 1.0) {
+        return Some(0.0);
+    }
+    let pmt = calc_pmt_raw(rate, nper, pv, fv, t)?;
+    let n = if t == 1.0 { per - 2.0 } else { per - 1.0 };
+    let bal = calc_fv_raw(rate, n, pmt, pv, t)?;
+    let ipmt = bal * rate;
+    Some(if t == 1.0 { ipmt / (1.0 + rate) } else { ipmt })
+}
+
+fn fn_pmt(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+    if args.len() < 3 || args.len() > 5 {
+        return EvalValue::error(CellError::Value);
+    }
+    let res = (|| -> Result<f64, CellError> {
+        let rate = parse_opt_num(session, args, 0, 0.0)?;
+        let nper = parse_opt_num(session, args, 1, 0.0)?;
+        let pv = parse_opt_num(session, args, 2, 0.0)?;
+        let fv = parse_opt_num(session, args, 3, 0.0)?;
+        let pay_type = parse_opt_num(session, args, 4, 0.0)?;
+        calc_pmt_raw(rate, nper, pv, fv, pay_type).ok_or(CellError::Num)
+    })();
+    match res {
+        Ok(v) => EvalValue::Scalar(EvalScalar::from_f64(v)),
+        Err(e) => EvalValue::error(e),
+    }
+}
+
+fn fn_ipmt_or_ppmt(session: &mut EvalSession<'_>, args: &[EvalValue], is_ipmt: bool) -> EvalValue {
+    if args.len() < 4 || args.len() > 6 {
+        return EvalValue::error(CellError::Value);
+    }
+    let res = (|| -> Result<f64, CellError> {
+        let rate = parse_opt_num(session, args, 0, 0.0)?;
+        let per = parse_opt_num(session, args, 1, 0.0)?;
+        let nper = parse_opt_num(session, args, 2, 0.0)?;
+        let pv = parse_opt_num(session, args, 3, 0.0)?;
+        let fv = parse_opt_num(session, args, 4, 0.0)?;
+        let pay_type = parse_opt_num(session, args, 5, 0.0)?;
+        let ipmt = calc_ipmt_raw(rate, per, nper, pv, fv, pay_type).ok_or(CellError::Num)?;
+        if is_ipmt {
+            Ok(ipmt)
+        } else {
+            let pmt = calc_pmt_raw(rate, nper, pv, fv, pay_type).ok_or(CellError::Num)?;
+            Ok(pmt - ipmt)
+        }
+    })();
+    match res {
+        Ok(v) => EvalValue::Scalar(EvalScalar::from_f64(v)),
+        Err(e) => EvalValue::error(e),
+    }
+}
+
+fn fn_pv(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+    if args.len() < 3 || args.len() > 5 {
+        return EvalValue::error(CellError::Value);
+    }
+    let res = (|| -> Result<f64, CellError> {
+        let rate = parse_opt_num(session, args, 0, 0.0)?;
+        let nper = parse_opt_num(session, args, 1, 0.0)?;
+        let pmt = parse_opt_num(session, args, 2, 0.0)?;
+        let fv = parse_opt_num(session, args, 3, 0.0)?;
+        let pay_type = parse_opt_num(session, args, 4, 0.0)?;
+        let t = if excel_float_eq(pay_type, 0.0) {
+            0.0
+        } else {
+            1.0
+        };
+        if excel_float_eq(rate, 0.0) {
+            return Ok(-(fv + pmt * nper));
+        }
+        let factor = (1.0 + rate).powf(nper);
+        if !factor.is_finite() || excel_float_eq(factor, 0.0) {
+            return Err(CellError::Num);
+        }
+        Ok(-(fv + pmt * (1.0 + rate * t) * (factor - 1.0) / rate) / factor)
+    })();
+    match res {
+        Ok(v) => EvalValue::Scalar(EvalScalar::from_f64(v)),
+        Err(e) => EvalValue::error(e),
+    }
+}
+
+fn fn_fv(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+    if args.len() < 3 || args.len() > 5 {
+        return EvalValue::error(CellError::Value);
+    }
+    let res = (|| -> Result<f64, CellError> {
+        let rate = parse_opt_num(session, args, 0, 0.0)?;
+        let nper = parse_opt_num(session, args, 1, 0.0)?;
+        let pmt = parse_opt_num(session, args, 2, 0.0)?;
+        let pv = parse_opt_num(session, args, 3, 0.0)?;
+        let pay_type = parse_opt_num(session, args, 4, 0.0)?;
+        calc_fv_raw(rate, nper, pmt, pv, pay_type).ok_or(CellError::Num)
+    })();
+    match res {
+        Ok(v) => EvalValue::Scalar(EvalScalar::from_f64(v)),
+        Err(e) => EvalValue::error(e),
+    }
+}
+
+fn fn_nper(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+    if args.len() < 3 || args.len() > 5 {
+        return EvalValue::error(CellError::Value);
+    }
+    let res = (|| -> Result<f64, CellError> {
+        let rate = parse_opt_num(session, args, 0, 0.0)?;
+        let pmt = parse_opt_num(session, args, 1, 0.0)?;
+        let pv = parse_opt_num(session, args, 2, 0.0)?;
+        let fv = parse_opt_num(session, args, 3, 0.0)?;
+        let pay_type = parse_opt_num(session, args, 4, 0.0)?;
+        let t = if excel_float_eq(pay_type, 0.0) {
+            0.0
+        } else {
+            1.0
+        };
+        if excel_float_eq(rate, 0.0) {
+            if excel_float_eq(pmt, 0.0) {
+                return Err(CellError::Num);
+            }
+            return Ok(-(pv + fv) / pmt);
+        }
+        let z = pmt * (1.0 + rate * t) / rate;
+        let ratio = (z - fv) / (pv + z);
+        if ratio <= 0.0 || 1.0 + rate <= 0.0 {
+            return Err(CellError::Num);
+        }
+        Ok(ratio.ln() / (1.0 + rate).ln())
+    })();
+    match res {
+        Ok(v) => EvalValue::Scalar(EvalScalar::from_f64(v)),
+        Err(e) => EvalValue::error(e),
+    }
+}
+
+fn fn_rate(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+    if args.len() < 3 || args.len() > 6 {
+        return EvalValue::error(CellError::Value);
+    }
+    let res = (|| -> Result<f64, CellError> {
+        let nper = parse_opt_num(session, args, 0, 0.0)?;
+        let pmt = parse_opt_num(session, args, 1, 0.0)?;
+        let pv = parse_opt_num(session, args, 2, 0.0)?;
+        let fv = parse_opt_num(session, args, 3, 0.0)?;
+        let pay_type = parse_opt_num(session, args, 4, 0.0)?;
+        let guess = parse_opt_num(session, args, 5, 0.10)?;
+        if nper <= 0.0 {
+            return Err(CellError::Num);
+        }
+        let t = if excel_float_eq(pay_type, 0.0) {
+            0.0
+        } else {
+            1.0
+        };
+
+        let eval_f = |r: f64| -> f64 {
+            if r.abs() < 1e-12 {
+                pv + pmt * nper + fv
+            } else {
+                let y = (1.0 + r).powf(nper);
+                pv * y + pmt * (1.0 + r * t) * (y - 1.0) / r + fv
+            }
+        };
+
+        let mut r = guess;
+        for _ in 0..100 {
+            if r <= -0.999999999 {
+                r = -0.999999;
+            }
+            let f = eval_f(r);
+            if f.abs() < 1e-10 {
+                return Ok(r);
+            }
+            let h = 1e-7 * (1.0 + r.abs());
+            let df = (eval_f(r + h) - eval_f(r - h)) / (2.0 * h);
+            if !df.is_finite() || df.abs() < 1e-15 {
+                break;
+            }
+            let next_r = r - f / df;
+            if (next_r - r).abs() < 1e-11 {
+                return Ok(next_r);
+            }
+            r = next_r;
+        }
+        Err(CellError::Num)
+    })();
+    match res {
+        Ok(v) => EvalValue::Scalar(EvalScalar::from_f64(v)),
+        Err(e) => EvalValue::error(e),
+    }
+}
+
+fn collect_cashflows(
+    session: &mut EvalSession<'_>,
+    args: &[EvalValue],
+) -> Result<Vec<f64>, CellError> {
+    let date1904 = session.date1904();
+    let mut cfs = Vec::new();
+    for arg in args {
+        match arg {
+            EvalValue::Omitted => {}
+            EvalValue::Scalar(sc) => {
+                if !sc.is_empty() {
+                    cfs.push(sc.to_number(date1904)?);
+                }
+            }
+            _ => {
+                let arr = session.to_array(arg)?;
+                for sc in &arr.values {
+                    if let Some(e) = sc.as_error() {
+                        return Err(e);
+                    }
+                    if let EvalScalar::Number(n) = sc {
+                        cfs.push(*n);
+                    }
+                }
+            }
+        }
+    }
+    Ok(cfs)
+}
+
+fn fn_npv(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+    if args.len() < 2 {
+        return EvalValue::error(CellError::Value);
+    }
+    let date1904 = session.date1904();
+    let rate = match session.to_scalar(&args[0]).to_number(date1904) {
+        Ok(r) => r,
+        Err(e) => return EvalValue::error(e),
+    };
+    if excel_float_eq(rate, -1.0) {
+        return EvalValue::error(CellError::Div0);
+    }
+    let cfs = match collect_cashflows(session, &args[1..]) {
+        Ok(c) => c,
+        Err(e) => return EvalValue::error(e),
+    };
+    let mut acc = 0.0;
+    let base = 1.0 + rate;
+    for (i, &cf) in cfs.iter().enumerate() {
+        acc += cf / base.powi((i + 1) as i32);
+    }
+    EvalValue::Scalar(EvalScalar::from_f64(acc))
+}
+
+fn fn_xnpv(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+    if args.len() != 3 {
+        return EvalValue::error(CellError::Value);
+    }
+    let date1904 = session.date1904();
+    let rate = match session.to_scalar(&args[0]).to_number(date1904) {
+        Ok(r) => r,
+        Err(e) => return EvalValue::error(e),
+    };
+    if rate <= -1.0 {
+        return EvalValue::error(CellError::Num);
+    }
+    let vals = match session.to_array(&args[1]) {
+        Ok(a) => a,
+        Err(e) => return EvalValue::error(e),
+    };
+    let dates = match session.to_array(&args[2]) {
+        Ok(a) => a,
+        Err(e) => return EvalValue::error(e),
+    };
+    if vals.values.len() != dates.values.len() || vals.values.is_empty() {
+        return EvalValue::error(CellError::Num);
+    }
+
+    let mut pairs = Vec::with_capacity(vals.values.len());
+    for (v_sc, d_sc) in vals.values.iter().zip(dates.values.iter()) {
+        let v = match v_sc.to_number(date1904) {
+            Ok(n) => n,
+            Err(e) => return EvalValue::error(e),
+        };
+        let d = match coerce_date_serial(d_sc, date1904) {
+            Ok(n) => n.floor(),
+            Err(e) => return EvalValue::error(e),
+        };
+        pairs.push((v, d));
+    }
+    let d0 = pairs[0].1;
+    let mut acc = 0.0;
+    for &(v, d) in &pairs {
+        if d < d0 {
+            return EvalValue::error(CellError::Num);
+        }
+        acc += v / (1.0 + rate).powf((d - d0) / 365.0);
+    }
+    EvalValue::Scalar(EvalScalar::from_f64(acc))
+}
+
+fn solve_root_newton_with_bisection<F>(eval_f: F, guess: f64) -> Option<f64>
+where
+    F: Fn(f64) -> f64,
+{
+    let mut r = guess.max(-0.99);
+    for _ in 0..80 {
+        let f = eval_f(r);
+        if !f.is_finite() {
+            break;
+        }
+        if f.abs() < 1e-10 {
+            return Some(r);
+        }
+        let h = 1e-7 * (1.0 + r.abs());
+        let df = (eval_f(r + h) - eval_f(r - h)) / (2.0 * h);
+        if !df.is_finite() || df.abs() < 1e-15 {
+            break;
+        }
+        let next = (r - f / df).max(-0.999999);
+        if (next - r).abs() < 1e-11 {
+            return Some(next);
+        }
+        r = next;
+    }
+
+    // Bracket search + Bisection fallback for steep cashflow polynomials
+    let probes = [-0.95, -0.5, -0.1, 0.0, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 50.0];
+    for win in probes.windows(2) {
+        let (mut a, mut b) = (win[0], win[1]);
+        let mut fa = eval_f(a);
+        let fb = eval_f(b);
+        if !fa.is_finite() || !fb.is_finite() {
+            continue;
+        }
+        if fa.abs() < 1e-10 {
+            return Some(a);
+        }
+        if fb.abs() < 1e-10 {
+            return Some(b);
+        }
+        if fa.signum() != fb.signum() {
+            for _ in 0..80 {
+                let mid = 0.5 * (a + b);
+                let fm = eval_f(mid);
+                if fm.abs() < 1e-10 || (b - a).abs() < 1e-12 {
+                    return Some(mid);
+                }
+                if fa.signum() == fm.signum() {
+                    a = mid;
+                    fa = fm;
+                } else {
+                    b = mid;
+                }
+            }
+            return Some(0.5 * (a + b));
+        }
+    }
+    None
+}
+
+fn fn_irr(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+    if args.is_empty() || args.len() > 2 {
+        return EvalValue::error(CellError::Value);
+    }
+    let cfs = match collect_cashflows(session, &args[0..1]) {
+        Ok(c) => c,
+        Err(e) => return EvalValue::error(e),
+    };
+    let has_pos = cfs.iter().any(|&v| v > 0.0);
+    let has_neg = cfs.iter().any(|&v| v < 0.0);
+    if !has_pos || !has_neg {
+        return EvalValue::error(CellError::Num);
+    }
+    let guess = match parse_opt_num(session, args, 1, 0.10) {
+        Ok(g) => g,
+        Err(e) => return EvalValue::error(e),
+    };
+
+    let root = solve_root_newton_with_bisection(
+        |r| {
+            let base = 1.0 + r;
+            let mut sum = 0.0;
+            let mut p = 1.0;
+            for &cf in &cfs {
+                sum += cf / p;
+                p *= base;
+            }
+            sum
+        },
+        guess,
+    );
+    match root {
+        Some(v) => EvalValue::Scalar(EvalScalar::from_f64(v)),
+        None => EvalValue::error(CellError::Num),
+    }
+}
+
+fn fn_xirr(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+    if args.len() < 2 || args.len() > 3 {
+        return EvalValue::error(CellError::Value);
+    }
+    let date1904 = session.date1904();
+    let vals = match session.to_array(&args[0]) {
+        Ok(a) => a,
+        Err(e) => return EvalValue::error(e),
+    };
+    let dates = match session.to_array(&args[1]) {
+        Ok(a) => a,
+        Err(e) => return EvalValue::error(e),
+    };
+    if vals.values.len() != dates.values.len() || vals.values.len() < 2 {
+        return EvalValue::error(CellError::Num);
+    }
+    let guess = match parse_opt_num(session, args, 2, 0.10) {
+        Ok(g) => g,
+        Err(e) => return EvalValue::error(e),
+    };
+
+    let mut pairs = Vec::with_capacity(vals.values.len());
+    let mut has_pos = false;
+    let mut has_neg = false;
+    for (vs, ds) in vals.values.iter().zip(dates.values.iter()) {
+        let v = match vs.to_number(date1904) {
+            Ok(n) => n,
+            Err(e) => return EvalValue::error(e),
+        };
+        let d = match coerce_date_serial(ds, date1904) {
+            Ok(n) => n.floor(),
+            Err(e) => return EvalValue::error(e),
+        };
+        if v > 0.0 {
+            has_pos = true;
+        } else if v < 0.0 {
+            has_neg = true;
+        }
+        pairs.push((v, d));
+    }
+    if !has_pos || !has_neg {
+        return EvalValue::error(CellError::Num);
+    }
+    let d0 = pairs[0].1;
+
+    let root = solve_root_newton_with_bisection(
+        |r| {
+            let base = 1.0 + r;
+            if base <= 0.0 {
+                return f64::NAN;
+            }
+            pairs
+                .iter()
+                .map(|&(v, d)| v / base.powf((d - d0) / 365.0))
+                .sum()
+        },
+        guess,
+    );
+    match root {
+        Some(v) => EvalValue::Scalar(EvalScalar::from_f64(v)),
+        None => EvalValue::error(CellError::Num),
+    }
+}
+
+fn fn_mirr(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+    if args.len() != 3 {
+        return EvalValue::error(CellError::Value);
+    }
+    let cfs = match collect_cashflows(session, &args[0..1]) {
+        Ok(c) => c,
+        Err(e) => return EvalValue::error(e),
+    };
+    let fin_rate = match parse_opt_num(session, args, 1, 0.0) {
+        Ok(r) => r,
+        Err(e) => return EvalValue::error(e),
+    };
+    let reinv_rate = match parse_opt_num(session, args, 2, 0.0) {
+        Ok(r) => r,
+        Err(e) => return EvalValue::error(e),
+    };
+    let n = cfs.len();
+    if n < 2 || excel_float_eq(fin_rate, -1.0) || excel_float_eq(reinv_rate, -1.0) {
+        return EvalValue::error(CellError::Div0);
+    }
+    let mut pv_neg = 0.0;
+    let mut fv_pos = 0.0;
+    for (i, &cf) in cfs.iter().enumerate() {
+        if cf < 0.0 {
+            pv_neg += cf / (1.0 + fin_rate).powi(i as i32);
+        } else if cf > 0.0 {
+            fv_pos += cf * (1.0 + reinv_rate).powi((n - 1 - i) as i32);
+        }
+    }
+    if excel_float_eq(pv_neg, 0.0) || excel_float_eq(fv_pos, 0.0) {
+        return EvalValue::error(CellError::Div0);
+    }
+    let mirr = (-fv_pos / pv_neg).powf(1.0 / ((n - 1) as f64)) - 1.0;
+    EvalValue::Scalar(EvalScalar::from_f64(mirr))
+}
+
+fn fn_sln(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+    if args.len() != 3 {
+        return EvalValue::error(CellError::Value);
+    }
+    let res = (|| -> Result<f64, CellError> {
+        let cost = parse_opt_num(session, args, 0, 0.0)?;
+        let salvage = parse_opt_num(session, args, 1, 0.0)?;
+        let life = parse_opt_num(session, args, 2, 0.0)?;
+        if excel_float_eq(life, 0.0) {
+            return Err(CellError::Div0);
+        }
+        Ok((cost - salvage) / life)
+    })();
+    match res {
+        Ok(v) => EvalValue::Scalar(EvalScalar::from_f64(v)),
+        Err(e) => EvalValue::error(e),
+    }
+}
+
+fn fn_syd(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+    if args.len() != 4 {
+        return EvalValue::error(CellError::Value);
+    }
+    let res = (|| -> Result<f64, CellError> {
+        let cost = parse_opt_num(session, args, 0, 0.0)?;
+        let salvage = parse_opt_num(session, args, 1, 0.0)?;
+        let life = parse_opt_num(session, args, 2, 0.0)?;
+        let per = parse_opt_num(session, args, 3, 0.0)?;
+        if life <= 0.0 || per <= 0.0 || per > life {
+            return Err(CellError::Num);
+        }
+        Ok((cost - salvage) * (life - per + 1.0) * 2.0 / (life * (life + 1.0)))
+    })();
+    match res {
+        Ok(v) => EvalValue::Scalar(EvalScalar::from_f64(v)),
+        Err(e) => EvalValue::error(e),
+    }
+}
+
+fn fn_db(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+    if args.len() < 4 || args.len() > 5 {
+        return EvalValue::error(CellError::Value);
+    }
+    let res = (|| -> Result<f64, CellError> {
+        let cost = parse_opt_num(session, args, 0, 0.0)?;
+        let salvage = parse_opt_num(session, args, 1, 0.0)?;
+        let life = parse_opt_num(session, args, 2, 0.0)?;
+        let period = parse_opt_num(session, args, 3, 0.0)?;
+        let month = parse_opt_num(session, args, 4, 12.0)?.trunc();
+        if cost < 0.0
+            || salvage < 0.0
+            || life <= 0.0
+            || period < 1.0
+            || !(1.0..=12.0).contains(&month)
+        {
+            return Err(CellError::Num);
+        }
+        let max_per = if excel_float_eq(month, 12.0) {
+            life
+        } else {
+            life + 1.0
+        };
+        if period > max_per {
+            return Err(CellError::Num);
+        }
+        if excel_float_eq(cost, 0.0) {
+            return Ok(0.0);
+        }
+        // Excel `DB` rounds `rate = 1 - (salvage / cost)^(1 / life)` to 3 decimal places!
+        let raw_rate = 1.0 - (salvage / cost).powf(1.0 / life);
+        let rate = (raw_rate * 1000.0).round() / 1000.0;
+
+        let p_int = period.trunc() as usize;
+        let first_dep = cost * rate * month / 12.0;
+        if p_int == 1 {
+            return Ok(first_dep);
+        }
+        let mut total_dep = first_dep;
+        let life_int = life.trunc() as usize;
+        for p in 2..=p_int {
+            let dep = if p == life_int + 1 && !excel_float_eq(month, 12.0) {
+                (cost - total_dep) * rate * (12.0 - month) / 12.0
+            } else {
+                (cost - total_dep) * rate
+            };
+            if p == p_int {
+                return Ok(dep);
+            }
+            total_dep += dep;
+        }
+        Ok(0.0)
+    })();
+    match res {
+        Ok(v) => EvalValue::Scalar(EvalScalar::from_f64(v)),
+        Err(e) => EvalValue::error(e),
+    }
+}
+
+fn fn_ddb(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+    if args.len() < 4 || args.len() > 5 {
+        return EvalValue::error(CellError::Value);
+    }
+    let res = (|| -> Result<f64, CellError> {
+        let cost = parse_opt_num(session, args, 0, 0.0)?;
+        let salvage = parse_opt_num(session, args, 1, 0.0)?;
+        let life = parse_opt_num(session, args, 2, 0.0)?;
+        let period = parse_opt_num(session, args, 3, 0.0)?;
+        let factor = parse_opt_num(session, args, 4, 2.0)?;
+        if cost < 0.0 || salvage < 0.0 || life <= 0.0 || period <= 0.0 || period > life || factor <= 0.0 {
+            return Err(CellError::Num);
+        }
+        let p_int = period.trunc() as usize;
+        let mut book = cost;
+        let mut dep = 0.0;
+        for _ in 1..=p_int {
+            dep = (book * (factor / life)).min((book - salvage).max(0.0));
+            book -= dep;
+        }
+        Ok(dep)
+    })();
+    match res {
+        Ok(v) => EvalValue::Scalar(EvalScalar::from_f64(v)),
+        Err(e) => EvalValue::error(e),
+    }
+}
+
+fn fn_effect_or_nominal(
+    session: &mut EvalSession<'_>,
+    args: &[EvalValue],
+    is_effect: bool,
+) -> EvalValue {
+    if args.len() != 2 {
+        return EvalValue::error(CellError::Value);
+    }
+    let res = (|| -> Result<f64, CellError> {
+        let r = parse_opt_num(session, args, 0, 0.0)?;
+        let npery = parse_opt_num(session, args, 1, 0.0)?.trunc();
+        if r <= 0.0 || npery < 1.0 {
+            return Err(CellError::Num);
+        }
+        if is_effect {
+            Ok((1.0 + r / npery).powf(npery) - 1.0)
+        } else {
+            Ok(npery * ((1.0 + r).powf(1.0 / npery) - 1.0))
+        }
+    })();
+    match res {
+        Ok(v) => EvalValue::Scalar(EvalScalar::from_f64(v)),
+        Err(e) => EvalValue::error(e),
+    }
+}
+
+fn fn_pduration(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+    if args.len() != 3 {
+        return EvalValue::error(CellError::Value);
+    }
+    let res = (|| -> Result<f64, CellError> {
+        let rate = parse_opt_num(session, args, 0, 0.0)?;
+        let pv = parse_opt_num(session, args, 1, 0.0)?;
+        let fv = parse_opt_num(session, args, 2, 0.0)?;
+        if rate <= 0.0 || pv <= 0.0 || fv <= 0.0 {
+            return Err(CellError::Num);
+        }
+        Ok((fv.ln() - pv.ln()) / (1.0 + rate).ln())
+    })();
+    match res {
+        Ok(v) => EvalValue::Scalar(EvalScalar::from_f64(v)),
+        Err(e) => EvalValue::error(e),
+    }
+}
+
+fn fn_rri(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+    if args.len() != 3 {
+        return EvalValue::error(CellError::Value);
+    }
+    let res = (|| -> Result<f64, CellError> {
+        let nper = parse_opt_num(session, args, 0, 0.0)?;
+        let pv = parse_opt_num(session, args, 1, 0.0)?;
+        let fv = parse_opt_num(session, args, 2, 0.0)?;
+        if nper <= 0.0 || excel_float_eq(pv, 0.0) || fv / pv < 0.0 {
+            return Err(CellError::Num);
+        }
+        Ok((fv / pv).powf(1.0 / nper) - 1.0)
+    })();
+    match res {
+        Ok(v) => EvalValue::Scalar(EvalScalar::from_f64(v)),
+        Err(e) => EvalValue::error(e),
+    }
+}
+
+fn fn_cum_ipmt_or_princ(
+    session: &mut EvalSession<'_>,
+    args: &[EvalValue],
+    is_ipmt: bool,
+) -> EvalValue {
+    if args.len() != 6 {
+        return EvalValue::error(CellError::Value);
+    }
+    let res = (|| -> Result<f64, CellError> {
+        let rate = parse_opt_num(session, args, 0, 0.0)?;
+        let nper = parse_opt_num(session, args, 1, 0.0)?;
+        let pv = parse_opt_num(session, args, 2, 0.0)?;
+        let start_p = parse_opt_num(session, args, 3, 0.0)?.ceil() as i64;
+        let end_p = parse_opt_num(session, args, 4, 0.0)?.trunc() as i64;
+        let pay_type = parse_opt_num(session, args, 5, 0.0)?;
+        if rate <= 0.0
+            || nper <= 0.0
+            || pv <= 0.0
+            || start_p < 1
+            || end_p < start_p
+            || (end_p as f64) > nper
+            || !(excel_float_eq(pay_type, 0.0) || excel_float_eq(pay_type, 1.0))
+        {
+            return Err(CellError::Num);
+        }
+        let pmt = calc_pmt_raw(rate, nper, pv, 0.0, pay_type).ok_or(CellError::Num)?;
+        let mut sum = 0.0;
+        for per in start_p..=end_p {
+            let ipmt =
+                calc_ipmt_raw(rate, per as f64, nper, pv, 0.0, pay_type).ok_or(CellError::Num)?;
+            sum += if is_ipmt { ipmt } else { pmt - ipmt };
+        }
+        Ok(sum)
+    })();
+    match res {
+        Ok(v) => EvalValue::Scalar(EvalScalar::from_f64(v)),
+        Err(e) => EvalValue::error(e),
+    }
+}
+
+fn fn_fvschedule(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+    if args.len() != 2 {
+        return EvalValue::error(CellError::Value);
+    }
+    let date1904 = session.date1904();
+    let mut principal = match session.to_scalar(&args[0]).to_number(date1904) {
+        Ok(p) => p,
+        Err(e) => return EvalValue::error(e),
+    };
+    let sched = match session.to_array(&args[1]) {
+        Ok(a) => a,
+        Err(e) => return EvalValue::error(e),
+    };
+    for sc in &sched.values {
+        if sc.is_empty() {
+            continue;
+        }
+        match sc.to_number(date1904) {
+            Ok(r) => principal *= 1.0 + r,
+            Err(e) => return EvalValue::error(e),
+        }
+    }
+    EvalValue::Scalar(EvalScalar::from_f64(principal))
+}
+
+fn fn_dollarde_or_fr(session: &mut EvalSession<'_>, args: &[EvalValue], to_dec: bool) -> EvalValue {
+    if args.len() != 2 {
+        return EvalValue::error(CellError::Value);
+    }
+    let res = (|| -> Result<f64, CellError> {
+        let dollar = parse_opt_num(session, args, 0, 0.0)?;
+        let frac = parse_opt_num(session, args, 1, 0.0)?.trunc();
+        if frac < 0.0 {
+            return Err(CellError::Num);
+        }
+        if excel_float_eq(frac, 0.0) {
+            return Err(CellError::Div0);
+        }
+        let sign = if dollar < 0.0 { -1.0 } else { 1.0 };
+        let abs_d = dollar.abs();
+        let whole = abs_d.floor();
+        let rem = abs_d - whole;
+        let digits = (frac.log10().floor() as i32 + 1).max(1);
+        let scale = 10f64.powi(digits);
+        if to_dec {
+            Ok(sign * (whole + (rem * scale) / frac))
+        } else {
+            Ok(sign * (whole + (rem * frac) / scale))
+        }
+    })();
+    match res {
+        Ok(v) => EvalValue::Scalar(EvalScalar::from_f64(v)),
+        Err(e) => EvalValue::error(e),
+    }
+}

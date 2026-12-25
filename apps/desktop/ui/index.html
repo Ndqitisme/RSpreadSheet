@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="vi" data-rs-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RSpreadsheet</title>
+  <link rel="stylesheet" href="/assets/theme/tokens.css" />
+  <link rel="stylesheet" href="/desktop.css" />
+  <script type="importmap">
+  {
+    "imports": {
+      "@rspreadsheet/theme": "/assets/theme/index.js",
+      "@rspreadsheet/theme/palette": "/assets/theme/palette.js",
+      "@rspreadsheet/theme/icons": "/assets/theme/icons.js",
+      "@rspreadsheet/plugin-sdk": "/assets/plugin-sdk/index.js",
+      "@rspreadsheet/plugin-sdk/types": "/assets/plugin-sdk/types.js",
+      "@rspreadsheet/plugin-sdk/semver": "/assets/plugin-sdk/semver.js",
+      "@rspreadsheet/plugin-sdk/registry": "/assets/plugin-sdk/registry.js",
+      "@rspreadsheet/collab": "/assets/collab/index.js",
+      "@rspreadsheet/collab/client": "/assets/collab/client.js",
+      "@rspreadsheet/collab/protocol": "/assets/collab/protocol.js",
+      "@rspreadsheet/collab/storage": "/assets/collab/storage.js",
+      "@rspreadsheet/collab/types": "/assets/collab/types.js",
+      "@rspreadsheet/core": "/assets/core/index.js",
+      "@rspreadsheet/core/element": "/assets/core/element.js",
+      "@rspreadsheet/core/backend": "/assets/core/backend.js",
+      "@rspreadsheet/core/print": "/assets/core/print.js",
+      "@rspreadsheet/wasm": "/assets/wasm/index.js",
+      "@rspreadsheet/wasm-xls": "/assets/wasm-xls/index.js"
+    }
+  }
+  </script>
+</head>
+<body>
+  <div id="rs-app-shell">
+    <!-- Top Desktop Chrome: Brand + Multi-Document Tab Bar + Operational Actions -->
+    <header id="rs-desktop-topbar" role="banner">
+      <div class="rs-brand" aria-label="RSpreadsheet">
+        <span class="rs-brand-mark" aria-hidden="true">
+          <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="18" height="18" rx="3" />
+            <path d="M3 9h18M9 9v12" />
+          </svg>
+        </span>
+        <span class="rs-brand-title">RSpreadsheet</span>
+      </div>
+
+      <!-- Multi-Document Tab Strip (1 single window / 1 shared CoreWebView2Environment) -->
+      <div class="rs-doc-tabs-wrap">
+        <div id="rs-doc-tabs" class="rs-doc-tabs" role="tablist" aria-label="Các bảng tính đang mở"></div>
+        <button id="btn-new-tab" type="button" class="rs-icon-btn" title="Tạo bảng tính mới (Ctrl+N)" aria-label="Tạo bảng tính mới">
+          <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M5 12h14M12 5v14" />
+          </svg>
+        </button>
+      </div>
+
+      <!-- File, Print/PDF, LAN Share & Theme Controls -->
+      <nav class="rs-desktop-actions" aria-label="Thao tác tệp và cộng tác">
+        <button id="btn-open-file" type="button" class="rs-action-btn" title="Mở tệp .xlsx, .xls, .csv (Ctrl+O)">
+          <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2" />
+          </svg>
+          <span>Mở tệp</span>
+        </button>
+
+        <button id="btn-save-file" type="button" class="rs-action-btn" title="Lưu bảng tính (Ctrl+S)">
+          <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z" />
+            <path d="M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7M7 3v4a1 1 0 0 0 1 1h7" />
+          </svg>
+          <span>Lưu</span>
+        </button>
+
+        <button id="btn-save-as" type="button" class="rs-action-btn" title="Lưu thành tệp mới .xlsx hoặc .csv (Ctrl+Shift+S)">
+          <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3" />
+          </svg>
+          <span>Lưu thành...</span>
+        </button>
+
+        <span class="rs-divider" aria-hidden="true"></span>
+
+        <button id="btn-print-pdf" type="button" class="rs-action-btn" title="Thiết lập trang in và xuất PDF Vector (Ctrl+P)">
+          <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2M6 9V3a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v6M7 14h10a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1Z" />
+          </svg>
+          <span>In &amp; PDF</span>
+        </button>
+
+        <button id="btn-share-lan" type="button" class="rs-action-btn rs-lan-btn" title="Chia sẻ cộng tác trực tiếp trong mạng LAN">
+          <span id="lan-live-dot" class="rs-lan-dot" hidden aria-hidden="true"></span>
+          <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M17 16h4a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1h-4a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1ZM3 16h4a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1ZM10 2h4a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1h-4a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1ZM5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3M12 12V8" />
+          </svg>
+          <span id="lan-btn-label">Chia sẻ LAN</span>
+        </button>
+
+        <button id="btn-toggle-theme" type="button" class="rs-icon-btn" title="Chuyển chế độ Sáng / Tối" aria-label="Chuyển chế độ Sáng / Tối">
+          <svg id="icon-theme-sun" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" hidden aria-hidden="true">
+            <circle cx="12" cy="12" r="4" />
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+          </svg>
+          <svg id="icon-theme-moon" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+          </svg>
+        </button>
+      </nav>
+    </header>
+
+    <!-- Crash Recovery Banner (%LOCALAPPDATA%\RSpreadsheet\recovery) -->
+    <div id="rs-recovery-banner" class="rs-recovery-banner" role="region" aria-label="Khôi phục bản sao tự động" hidden>
+      <div class="rs-recovery-text">
+        <strong>Bản sao tự động chưa lưu:</strong>
+        <span id="rs-recovery-summary">Phát hiện dữ liệu từ phiên làm việc trước.</span>
+      </div>
+      <div class="rs-recovery-btns">
+        <button id="btn-recovery-restore" type="button" class="rs-primary-btn rs-btn-sm">Khôi phục</button>
+        <button id="btn-recovery-discard" type="button" class="rs-action-btn rs-btn-sm">Bỏ qua</button>
+      </div>
+    </div>
+
+    <!-- Core Spreadsheet Surface (@rspreadsheet/core + @rspreadsheet/wasm 303 Excel 365 functions) -->
+    <main class="rs-workspace" role="main">
+      <r-spreadsheet id="rs-host" theme="light" locale="vi-VN" mode="sheet"></r-spreadsheet>
+    </main>
+  </div>
+
+  <!-- Offscreen / Print-Mode Light Paper Vector Host (Always #FFFFFF / #22252A) -->
+  <div id="rs-print-host" aria-hidden="true"></div>
+
+  <!-- 1-Click LAN Collaboration Modal -->
+  <dialog id="rs-lan-dialog" class="rs-dialog" aria-labelledby="lan-dialog-title">
+    <div class="rs-dialog-header">
+      <h2 id="lan-dialog-title">Chia sẻ cộng tác mạng LAN</h2>
+      <button type="button" class="rs-icon-btn" data-close-dialog="rs-lan-dialog" aria-label="Đóng hộp thoại">
+        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M18 6 6 18M6 6l12 12" />
+        </svg>
+      </button>
+    </div>
+
+    <div id="lan-inactive-panel" class="rs-dialog-body">
+      <p class="rs-dialog-desc">
+        Máy chủ cộng tác đang tắt (0 cổng mạng mở). Bấm <strong>"Bật chia sẻ LAN"</strong> để mở phòng đồng bộ thời gian thực ngay trên máy này kèm mã PIN 6 số bảo vệ.
+      </p>
+      <div class="rs-dialog-footer">
+        <button type="button" class="rs-action-btn" data-close-dialog="rs-lan-dialog">Đóng</button>
+        <button id="btn-lan-start" type="button" class="rs-primary-btn">Bật chia sẻ LAN</button>
+      </div>
+    </div>
+
+    <div id="lan-active-panel" class="rs-dialog-body" hidden>
+      <div class="rs-lan-grid">
+        <div id="lan-qr-box" class="rs-lan-qr" aria-label="Mã QR địa chỉ phòng LAN"></div>
+        <div class="rs-lan-details">
+          <div class="rs-field-group">
+            <label for="lan-url-input">Địa chỉ mở trên trình duyệt đồng nghiệp</label>
+            <div class="rs-input-row">
+              <input id="lan-url-input" type="text" class="rs-input rs-mono" readonly />
+              <button id="btn-copy-lan-url" type="button" class="rs-action-btn">Sao chép</button>
+            </div>
+          </div>
+
+          <div class="rs-field-group">
+            <label>Mã PIN phiên (6 chữ số)</label>
+            <div class="rs-input-row">
+              <code id="lan-pin-display" class="rs-pin-code">------</code>
+              <button id="btn-copy-lan-pin" type="button" class="rs-action-btn">Sao chép PIN</button>
+            </div>
+          </div>
+
+          <div class="rs-lan-status-chip">
+            <span class="rs-lan-dot"></span>
+            <span id="lan-peer-summary">Đang mở trên mạng nội bộ · 0 đồng nghiệp kết nối</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="rs-dialog-footer">
+        <button type="button" class="rs-action-btn" data-close-dialog="rs-lan-dialog">Thu gọn</button>
+        <button id="btn-lan-stop" type="button" class="rs-danger-btn">Dừng chia sẻ &amp; Lưu .xlsx</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Vector Print Preview & PDF Export Modal -->
+  <dialog id="rs-print-dialog" class="rs-dialog rs-dialog-wide" aria-labelledby="print-dialog-title">
+    <div class="rs-dialog-header">
+      <h2 id="print-dialog-title">Thiết lập trang in &amp; Xuất PDF Vector</h2>
+      <button type="button" class="rs-icon-btn" data-close-dialog="rs-print-dialog" aria-label="Đóng hộp thoại">
+        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M18 6 6 18M6 6l12 12" />
+        </svg>
+      </button>
+    </div>
+
+    <div class="rs-dialog-body rs-print-layout">
+      <aside class="rs-print-controls">
+        <div class="rs-field-group">
+          <label for="print-paper-size">Khổ giấy</label>
+          <select id="print-paper-size" class="rs-select">
+            <option value="A4" selected>A4 (210 × 297 mm)</option>
+            <option value="Letter">Letter (215,9 × 279,4 mm)</option>
+            <option value="A3">A3 (297 × 420 mm)</option>
+            <option value="Legal">Legal (215,9 × 355,6 mm)</option>
+          </select>
+        </div>
+
+        <div class="rs-field-group">
+          <label for="print-orientation">Hướng giấy</label>
+          <select id="print-orientation" class="rs-select">
+            <option value="portrait" selected>Dọc (Portrait)</option>
+            <option value="landscape">Ngang (Landscape)</option>
+          </select>
+        </div>
+
+        <div class="rs-field-group">
+          <label for="print-fit-mode">Co giãn vừa trang</label>
+          <select id="print-fit-mode" class="rs-select">
+            <option value="fit-columns" selected>Vừa tất cả cột trên 1 trang</option>
+            <option value="fit-sheet">Vừa toàn bộ trang tính trên 1 trang</option>
+            <option value="actual">Kích thước gốc (100%)</option>
+          </select>
+        </div>
+
+        <div class="rs-field-group">
+          <label for="print-repeat-rows">Lặp dòng tiêu đề ở đầu mỗi trang</label>
+          <input id="print-repeat-rows" type="number" min="0" max="20" value="0" class="rs-input rs-tabular" />
+        </div>
+
+        <label class="rs-checkbox-row">
+          <input id="print-gridlines" type="checkbox" checked />
+          <span>In đường kẻ lưới ô</span>
+        </label>
+
+        <label class="rs-checkbox-row">
+          <input id="print-headings" type="checkbox" />
+          <span>In tiêu đề hàng/cột (A, B, C / 1, 2, 3)</span>
+        </label>
+
+        <p class="rs-print-note">
+          Bản in và tệp PDF luôn xuất nền giấy trắng chữ đen sắc nét dạng vector, tách biệt hoàn toàn với chế độ Tối trên màn hình.
+        </p>
+      </aside>
+
+      <section class="rs-print-preview-pane" aria-label="Xem trước trang in">
+        <iframe id="rs-print-preview-frame" title="Xem trước bản in Vector"></iframe>
+      </section>
+    </div>
+
+    <div class="rs-dialog-footer">
+      <button type="button" class="rs-action-btn" data-close-dialog="rs-print-dialog">Hủy</button>
+      <button id="btn-system-print" type="button" class="rs-action-btn">In hệ thống...</button>
+      <button id="btn-export-pdf" type="button" class="rs-primary-btn">Xuất PDF Vector...</button>
+    </div>
+  </dialog>
+
+  <!-- Browser Colleague Join Modal (shown automatically when opening http://<lan-ip>:<port>/s/<room> in a web browser) -->
+  <dialog id="rs-join-lan-dialog" class="rs-dialog" aria-labelledby="join-lan-title">
+    <div class="rs-dialog-header">
+      <h2 id="join-lan-title">Tham gia bảng tính mạng LAN</h2>
+    </div>
+    <form id="form-join-lan" class="rs-dialog-body">
+      <div class="rs-field-group">
+        <label for="join-display-name">Tên hiển thị trên con trỏ</label>
+        <input id="join-display-name" type="text" maxlength="40" required class="rs-input" placeholder="Ví dụ: Nguyễn Văn A" />
+      </div>
+      <div class="rs-field-group">
+        <label for="join-pin-input">Mã PIN phiên (6 chữ số)</label>
+        <input id="join-pin-input" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required class="rs-input rs-mono rs-tabular" placeholder="000000" />
+      </div>
+      <p id="join-lan-error" class="rs-error-msg" hidden></p>
+      <div class="rs-dialog-footer">
+        <button id="btn-join-lan-submit" type="submit" class="rs-primary-btn">Kết nối phòng</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Status / Error Toast -->
+  <div id="rs-toast" class="rs-toast" role="status" aria-live="polite" hidden></div>
+
+  <script type="module" src="/desktop-bridge.js"></script>
+</body>
+</html>

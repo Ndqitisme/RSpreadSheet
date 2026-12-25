@@ -1,0 +1,3720 @@
+//! Incremental Dirty-Subgraph DAG, Volatile Set, Dynamic Dependency Tracker (`INDIRECT`/`OFFSET`/`SUMIF`/`AVERAGEIF`),
+//! Multi-Pass Dynamic Cycle Detection (`#CALC!`), Value-Equality Propagation Pruning, Boundary-Shrinking Range Hooks,
+//! and Dynamic Array Spill Manager.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+
+use rspreadsheet_locale::NumberCulture;
+use rspreadsheet_model::{
+    CellCoord, CellError, CellValue, ColId, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, FormulaId, RowId,
+    SheetId, VisualRect, Workbook, format_a1,
+};
+
+use crate::ast::{
+    AxisSpanWitness, BoundAxis, BoundSheet, BuiltinOrLambda, ExprAst, FormulaDialect,
+    FormulaExport, SheetReferenceResolver, format_expr_ast, resolve_range_axis_pair,
+};
+use crate::eval::{DynamicDep, EvalSession, ReadFormulaTracker};
+use crate::parser::{ParseError, parse_formula, parse_formula_with_culture};
+use crate::value::{Array2D, CustomFunction, EvalScalar, EvalValue};
+
+/// Bound range watched by a formula cell so insertions/edits anywhere inside the live rectangle
+/// mark the dependent formula dirty in `O(watchers_on_sheet)` without expanding `1,048,576` point edges.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct WatchedBoundRange {
+    r1: BoundAxis<RowId>,
+    c1: BoundAxis<ColId>,
+    r2: BoundAxis<RowId>,
+    c2: BoundAxis<ColId>,
+    row_witness: AxisSpanWitness<RowId>,
+    col_witness: AxisSpanWitness<ColId>,
+}
+
+impl WatchedBoundRange {
+    /// Resolves this watched range on `sheet` into `Some(VisualRect)` if any cells survive,
+    /// or `None` if the entire span was deleted (`#REF!`).
+    fn resolve(&self, sheet: &rspreadsheet_model::SheetStore) -> Option<VisualRect> {
+        if self.r1.is_deleted()
+            || self.c1.is_deleted()
+            || self.r2.is_deleted()
+            || self.c2.is_deleted()
+        {
+            return None;
+        }
+        if self.r1.is_whole_axis() && self.r2.is_whole_axis() {
+            let ((vc1, _), (vc2, _)) = resolve_range_axis_pair(
+                &self.c1,
+                &self.c2,
+                &self.col_witness,
+                Some(&sheet.cols),
+                EXCEL_MAX_COLS,
+            )?;
+            return Some(VisualRect::normalized(0, vc1, EXCEL_MAX_ROWS - 1, vc2));
+        }
+        if self.c1.is_whole_axis() && self.c2.is_whole_axis() {
+            let ((vr1, _), (vr2, _)) = resolve_range_axis_pair(
+                &self.r1,
+                &self.r2,
+                &self.row_witness,
+                Some(&sheet.rows),
+                EXCEL_MAX_ROWS,
+            )?;
+            return Some(VisualRect::normalized(vr1, 0, vr2, EXCEL_MAX_COLS - 1));
+        }
+        let ((vr1, _), (vr2, _)) = resolve_range_axis_pair(
+            &self.r1,
+            &self.r2,
+            &self.row_witness,
+            Some(&sheet.rows),
+            EXCEL_MAX_ROWS,
+        )?;
+        let ((vc1, _), (vc2, _)) = resolve_range_axis_pair(
+            &self.c1,
+            &self.c2,
+            &self.col_witness,
+            Some(&sheet.cols),
+            EXCEL_MAX_COLS,
+        )?;
+        Some(VisualRect::normalized(vr1, vc1, vr2, vc2))
+    }
+}
+
+#[derive(Clone, Debug)]
+struct FormulaEntry {
+    owner: CellCoord,
+    ast: ExprAst,
+    is_layout_sensitive: bool,
+    needs_initial_eval: bool,
+    last_was_dynamic_array: bool,
+    static_point_precedents: Vec<CellCoord>,
+    static_range_precedents: Vec<(SheetId, WatchedBoundRange)>,
+    static_spill_precedents: Vec<CellCoord>,
+    dynamic_precedents: Vec<DynamicDep>,
+    dynamic_spill_precedents: Vec<CellCoord>,
+}
+
+/// Active dynamic-array spill state for an anchor formula cell.
+#[derive(Clone, Debug, Default)]
+struct SpillEntry {
+    attempted_rect: Option<VisualRect>,
+    spill_dims: Option<(u32, u32)>,
+    ghost_cells: Vec<(CellCoord, CellValue)>,
+    blocked_cells: Vec<CellCoord>,
+    is_dynamic_result: bool,
+}
+
+/// Ghost spill cell slot retained for an anchor locked in `#CALC!`, tracking its relative
+/// visual offset `(dr, dc)` from `anchor` so intervening `insert_rows_at` / `insert_cols_at`
+/// never trap cells pushed outside the spill footprint in a stale circular reference.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct CircularGhostSlot {
+    coord: CellCoord,
+    dr: u32,
+    dc: u32,
+}
+
+/// Summary report returned after an incremental or full calculation pass.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct RecalcReport {
+    /// Number of formula cells actually evaluated during this pass.
+    pub evaluated_count: usize,
+    /// Coordinates of all cells (formula anchors and ghost spill cells) whose value changed.
+    pub changed_cells: Vec<CellCoord>,
+    /// Formula cells currently participating in a circular reference (assigned `#CALC!`).
+    pub circular_cells: Vec<CellCoord>,
+    /// Anchor cells blocked by `#SPILL!` paired with the obstructing cell coordinates.
+    pub spill_conflicts: Vec<(CellCoord, Vec<CellCoord>)>,
+}
+
+#[derive(Clone, Debug)]
+enum EvaluatedOutcome {
+    Scalar(EvalScalar),
+    DynamicArray(Array2D),
+    Circular,
+}
+
+struct SingleEvalResult {
+    val: EvalValue,
+    dyn_deps: Vec<DynamicDep>,
+    sp_deps: Vec<CellCoord>,
+    uneval_formula_reads: Vec<CellCoord>,
+    cycle_targets: Vec<CellCoord>,
+    next_rng: u64,
+}
+
+enum EvalCellStage {
+    ForcePrecs {
+        precs: Vec<CellCoord>,
+        idx: usize,
+    },
+    AfterLateDirty {
+        entry_snapshot: Box<FormulaEntry>,
+        res1_dyn_deps: Vec<DynamicDep>,
+        res1_sp_deps: Vec<CellCoord>,
+        late_dirty: Vec<CellCoord>,
+        idx: usize,
+    },
+}
+
+struct EvalCellFrame {
+    cell: CellCoord,
+    fid: FormulaId,
+    stage: EvalCellStage,
+}
+
+const MAX_REQUEUES_PER_CELL_PER_PASS: u8 = 8;
+
+/// Incremental Dirty-Subgraph Formula Calculation Graph & Dynamic Array Spill Engine.
+#[derive(Clone, Debug, Default)]
+struct CachedPopulatedRows {
+    rows_epoch: u64,
+    /// Strictly ascending `(visual_row, RowId)` for all live rows on the sheet where `has_row_data` is true.
+    rows: Vec<(u32, RowId)>,
+}
+
+pub struct CalcGraph {
+    formulas: HashMap<FormulaId, FormulaEntry>,
+    cell_to_fid: HashMap<CellCoord, FormulaId>,
+    next_fid: u32,
+
+    /// Reverse point-dependency edges: `precedent -> {dependent_formulas}`.
+    point_dependents: HashMap<CellCoord, HashSet<CellCoord>>,
+    /// Per-sheet static range watchers: `sheet_id -> [(dependent_formula, watched_range)]`.
+    range_watchers: HashMap<SheetId, Vec<(CellCoord, WatchedBoundRange)>>,
+    /// Per-sheet runtime dynamic range watchers (`INDIRECT` / `OFFSET` / `SUMIF` / `AVERAGEIF`): `sheet_id -> [(dependent, rect)]`.
+    dynamic_watchers: HashMap<SheetId, Vec<(CellCoord, VisualRect)>>,
+    /// Spill-reference watchers (`A1#`): `spill_anchor -> {dependent_formulas}`.
+    spill_dependents: HashMap<CellCoord, HashSet<CellCoord>>,
+    /// Formulas invoking volatile functions (`NOW`, `TODAY`, `RAND`, `RANDBETWEEN`, `RANDARRAY`, `INDIRECT`, `OFFSET`).
+    volatiles: HashSet<CellCoord>,
+    /// Formula cells currently locked in an unresolved circular reference (`#CALC!`).
+    active_circulars: HashSet<CellCoord>,
+
+    /// Spill state keyed by anchor cell coordinate.
+    spills: HashMap<CellCoord, SpillEntry>,
+    /// Reverse lookup from non-anchor ghost cell -> owning spill anchor.
+    spill_owners: HashMap<CellCoord, CellCoord>,
+    /// Historical ghost spill footprint retained for anchors currently locked in `active_circulars`
+    /// so cycles passing through ghost spill cells (`B2` of `B1 = =VSTACK(...)`) never lose their
+    /// dependency link when `clear_spill_of_anchor` clears `B2` to `CellValue::Empty`.
+    circular_spill_ghosts: HashMap<CellCoord, Vec<CircularGhostSlot>>,
+    /// Reverse lookup from cleared circular ghost cell -> `(circular_spill_anchor, dr, dc)`.
+    circular_spill_owners: HashMap<CellCoord, (CellCoord, u32, u32)>,
+    /// Former ghost cells whose circular anchor was replaced/removed prior to `recalculate_dirty`.
+    pending_wake_coords: HashSet<CellCoord>,
+
+    /// Observed `(rows.layout_epoch(), cols.layout_epoch())` per sheet to detect raw row/col insertions, deletions, or moves.
+    last_sheet_epochs: HashMap<SheetId, (u64, u64)>,
+    /// Verified sparse populated-row index per local sheet (`O(populated_rows)` full-column scans).
+    sheet_row_caches: std::sync::RwLock<HashMap<SheetId, CachedPopulatedRows>>,
+
+    custom_fns: HashMap<String, Box<dyn CustomFunction>>,
+    resolver: Option<Arc<dyn SheetReferenceResolver>>,
+    culture: NumberCulture,
+    rng_state: u64,
+    now_unix_ms: Option<f64>,
+    tz_offset_minutes: i32,
+}
+
+impl Default for CalcGraph {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CalcGraph {
+    /// Creates a new calculation engine using `NumberCulture::EN_US` display separators by default.
+    pub fn new() -> Self {
+        Self::with_culture(NumberCulture::EN_US)
+    }
+
+    /// Creates a new calculation engine configured with `culture` for `FormulaDialect::DisplayLocale`.
+    pub fn with_culture(culture: NumberCulture) -> Self {
+        Self {
+            formulas: HashMap::new(),
+            cell_to_fid: HashMap::new(),
+            next_fid: 1,
+            point_dependents: HashMap::new(),
+            range_watchers: HashMap::new(),
+            dynamic_watchers: HashMap::new(),
+            spill_dependents: HashMap::new(),
+            volatiles: HashSet::new(),
+            active_circulars: HashSet::new(),
+            spills: HashMap::new(),
+            spill_owners: HashMap::new(),
+            circular_spill_ghosts: HashMap::new(),
+            circular_spill_owners: HashMap::new(),
+            pending_wake_coords: HashSet::new(),
+            last_sheet_epochs: HashMap::new(),
+            sheet_row_caches: std::sync::RwLock::new(HashMap::new()),
+            custom_fns: HashMap::new(),
+            resolver: None,
+            culture,
+            rng_state: 0x853C_49E6_748F_EA9B,
+            now_unix_ms: None,
+            tz_offset_minutes: 0,
+        }
+    }
+
+    #[inline]
+    pub fn culture(&self) -> &NumberCulture {
+        &self.culture
+    }
+
+    #[inline]
+    pub fn set_culture(&mut self, culture: NumberCulture) {
+        self.culture = culture;
+    }
+
+    /// Configures an external [`SheetReferenceResolver`] for cross-workbook sheet references.
+    pub fn set_sheet_resolver(&mut self, resolver: Option<Arc<dyn SheetReferenceResolver>>) {
+        self.resolver = resolver;
+    }
+
+    /// Sets the Unix epoch clock in milliseconds for `NOW()` and `TODAY()`.
+    #[inline]
+    pub fn set_clock_unix_ms(&mut self, unix_ms: f64) {
+        self.now_unix_ms = Some(unix_ms);
+    }
+
+    /// Sets the local timezone offset in minutes relative to UTC (e.g. `+420` for `UTC+7` Vietnam).
+    #[inline]
+    pub fn set_timezone_offset_minutes(&mut self, offset_minutes: i32) {
+        self.tz_offset_minutes = offset_minutes;
+    }
+
+    /// Seeds the deterministic SplitMix64 PRNG backing `RAND`, `RANDBETWEEN`, and `RANDARRAY`.
+    #[inline]
+    pub fn set_random_seed(&mut self, seed: u64) {
+        self.rng_state = seed ^ 0x9E37_79B9_7F4A_7C15;
+    }
+
+    /// Registers a custom function plugin (`name` is matched case-insensitively).
+    pub fn register_custom_function(&mut self, name: &str, handler: Box<dyn CustomFunction>) {
+        let clean = crate::xlfn::strip_openxml_prefix(name.trim()).0;
+        self.custom_fns.insert(clean.to_ascii_uppercase(), handler);
+    }
+
+    #[inline]
+    pub(crate) fn custom_function(&self, upper_name: &str) -> Option<&dyn CustomFunction> {
+        self.custom_fns.get(upper_name).map(|b| &**b)
+    }
+
+    #[inline]
+    pub(crate) fn has_custom_function(&self, upper_name: &str) -> bool {
+        self.custom_fns.contains_key(upper_name)
+    }
+
+    /// Looks up the [`FormulaId`] bound to `cell`, if any.
+    #[inline]
+    pub fn formula_id_at(&self, cell: (SheetId, RowId, ColId)) -> Option<FormulaId> {
+        let coord = CellCoord::new(cell.0, cell.1, cell.2);
+        self.cell_to_fid.get(&coord).copied()
+    }
+
+    #[inline]
+    pub(crate) fn has_formula_coord(&self, coord: CellCoord) -> bool {
+        self.cell_to_fid.contains_key(&coord)
+    }
+
+    #[inline]
+    pub(crate) fn effective_spill_owner_coord(
+        &self,
+        wb: &Workbook,
+        coord: CellCoord,
+    ) -> Option<CellCoord> {
+        if !self.spill_owners.is_empty() {
+            if let Some(&owner) = self.spill_owners.get(&coord) {
+                return Some(owner);
+            }
+        }
+        if !self.circular_spill_owners.is_empty() {
+            if let Some(&(owner, dr, dc)) = self.circular_spill_owners.get(&coord) {
+                let sheet = wb.sheet(coord.sheet)?;
+                let avr = sheet.rows.index_of(owner.row)?;
+                let avc = sheet.cols.index_of(owner.col)?;
+                let vr = sheet.rows.index_of(coord.row)?;
+                let vc = sheet.cols.index_of(coord.col)?;
+                if avr.checked_add(dr) == Some(vr) && avc.checked_add(dc) == Some(vc) {
+                    return Some(owner);
+                }
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub(crate) fn is_active_circular_coord(&self, coord: CellCoord) -> bool {
+        !self.active_circulars.is_empty() && self.active_circulars.contains(&coord)
+    }
+
+    #[inline]
+    pub(crate) fn is_volatile_coord(&self, coord: CellCoord) -> bool {
+        !self.volatiles.is_empty() && self.volatiles.contains(&coord)
+    }
+
+    pub(crate) fn active_cell_spills_into_rect(
+        &self,
+        sheet: &rspreadsheet_model::SheetStore,
+        anchor: CellCoord,
+        rect: VisualRect,
+    ) -> bool {
+        if anchor.sheet != sheet.id {
+            return false;
+        }
+        if let Some(sp) = self.spills.get(&anchor) {
+            for &(gc, _) in &sp.ghost_cells {
+                if let (Some(vr), Some(vc)) =
+                    (sheet.rows.index_of(gc.row), sheet.cols.index_of(gc.col))
+                {
+                    if rect.contains(vr, vc) {
+                        return true;
+                    }
+                }
+            }
+        }
+        if let Some(ghosts) = self.circular_spill_ghosts.get(&anchor) {
+            if let (Some(avr), Some(avc)) = (
+                sheet.rows.index_of(anchor.row),
+                sheet.cols.index_of(anchor.col),
+            ) {
+                for slot in ghosts {
+                    if let (Some(vr), Some(vc)) = (
+                        sheet.rows.index_of(slot.coord.row),
+                        sheet.cols.index_of(slot.coord.col),
+                    ) {
+                        if avr.checked_add(slot.dr) == Some(vr)
+                            && avc.checked_add(slot.dc) == Some(vc)
+                            && rect.contains(vr, vc)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    pub(crate) fn for_each_spill_ghost_of_anchor_in_rect<F>(
+        &self,
+        sheet: &rspreadsheet_model::SheetStore,
+        anchor: CellCoord,
+        rect: VisualRect,
+        mut f: F,
+    ) where
+        F: FnMut(u32, u32),
+    {
+        if anchor.sheet != sheet.id {
+            return;
+        }
+        if let Some(sp) = self.spills.get(&anchor) {
+            for &(gc, _) in &sp.ghost_cells {
+                if let (Some(vr), Some(vc)) =
+                    (sheet.rows.index_of(gc.row), sheet.cols.index_of(gc.col))
+                {
+                    if rect.contains(vr, vc) {
+                        f(vr, vc);
+                    }
+                }
+            }
+        }
+        if let Some(ghosts) = self.circular_spill_ghosts.get(&anchor) {
+            if let (Some(avr), Some(avc)) = (
+                sheet.rows.index_of(anchor.row),
+                sheet.cols.index_of(anchor.col),
+            ) {
+                for slot in ghosts {
+                    if let (Some(vr), Some(vc)) = (
+                        sheet.rows.index_of(slot.coord.row),
+                        sheet.cols.index_of(slot.coord.col),
+                    ) {
+                        if avr.checked_add(slot.dr) == Some(vr)
+                            && avc.checked_add(slot.dc) == Some(vc)
+                            && rect.contains(vr, vc)
+                        {
+                            f(vr, vc);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn for_each_circular_spill_in_rect<F>(
+        &self,
+        sheet: &rspreadsheet_model::SheetStore,
+        rect: VisualRect,
+        mut f: F,
+    ) where
+        F: FnMut(CellCoord, CellCoord),
+    {
+        if self.circular_spill_owners.is_empty() {
+            return;
+        }
+        for (&gc, &(owner, dr, dc)) in &self.circular_spill_owners {
+            if gc.sheet == sheet.id {
+                if let (Some(avr), Some(avc), Some(vr), Some(vc)) = (
+                    sheet.rows.index_of(owner.row),
+                    sheet.cols.index_of(owner.col),
+                    sheet.rows.index_of(gc.row),
+                    sheet.cols.index_of(gc.col),
+                ) {
+                    if avr.checked_add(dr) == Some(vr)
+                        && avc.checked_add(dc) == Some(vc)
+                        && rect.contains(vr, vc)
+                    {
+                        f(gc, owner);
+                    }
+                }
+            }
+        }
+    }
+
+    fn clear_circular_spill_of_anchor(&mut self, anchor: CellCoord) -> Vec<CellCoord> {
+        let Some(ghosts) = self.circular_spill_ghosts.remove(&anchor) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(ghosts.len());
+        for slot in ghosts {
+            if self
+                .circular_spill_owners
+                .get(&slot.coord)
+                .is_some_and(|&(ow, _, _)| ow == anchor)
+            {
+                self.circular_spill_owners.remove(&slot.coord);
+            }
+            out.push(slot.coord);
+        }
+        out
+    }
+
+    /// Inspects the parsed [`ExprAst`] of `fid`.
+    #[inline]
+    pub fn ast_of(&self, fid: FormulaId) -> Option<&ExprAst> {
+        self.formulas.get(&fid).map(|e| &e.ast)
+    }
+
+    /// Pre-removal hook shrinking any bound range endpoints intersecting `[start_visual_row .. start_visual_row + count)`
+    /// on `target_sheet` (matching Excel's rule: deleting top/bottom rows of `A2:A5` shrinks to `A2:A4`,
+    /// while deleting the entire `A2:A5` span marks it `#REF!`).
+    ///
+    /// Note: Even when callers mutate `SheetStore::remove_row_at` directly without calling this hook,
+    /// [`AxisSpanWitness`] shrinks boundary deletions automatically; calling this hook additionally
+    /// handles bulk deletions larger than `AxisSpanWitness::CAP` (`64` rows) at once.
+    pub fn on_before_remove_rows(
+        &mut self,
+        wb: &Workbook,
+        target_sheet: SheetId,
+        start_visual_row: u32,
+        count: u32,
+    ) {
+        if count == 0 {
+            return;
+        }
+        let Some(sheet) = wb.sheet(target_sheet) else {
+            return;
+        };
+        let del_start = start_visual_row;
+        let del_end = start_visual_row.saturating_add(count - 1);
+
+        let fids: Vec<FormulaId> = self.formulas.keys().copied().collect();
+        for fid in fids {
+            let owner = self.formulas[&fid].owner;
+            let mut ast_clone = self.formulas[&fid].ast.clone();
+            let mut changed = false;
+            upgrade_ast_pending_tails_on_sheet(
+                wb,
+                owner.sheet,
+                target_sheet,
+                sheet,
+                true,
+                &mut ast_clone,
+                &mut changed,
+            );
+            shrink_ast_ranges_before_row_removal(
+                wb,
+                owner.sheet,
+                target_sheet,
+                sheet,
+                del_start,
+                del_end,
+                &mut ast_clone,
+                &mut changed,
+            );
+            if changed {
+                self.replace_entry_ast_and_static_edges(wb, fid, ast_clone);
+            }
+        }
+    }
+
+    /// Pre-removal hook shrinking any bound range endpoints intersecting `[start_visual_col .. start_visual_col + count)`
+    /// on `target_sheet` (matching Excel's rule: deleting left/right columns of `B1:E1` shrinks to `B1:D1`,
+    /// while deleting the entire `B1:E1` span marks it `#REF!`).
+    pub fn on_before_remove_cols(
+        &mut self,
+        wb: &Workbook,
+        target_sheet: SheetId,
+        start_visual_col: u32,
+        count: u32,
+    ) {
+        if count == 0 {
+            return;
+        }
+        let Some(sheet) = wb.sheet(target_sheet) else {
+            return;
+        };
+        let del_start = start_visual_col;
+        let del_end = start_visual_col.saturating_add(count - 1);
+
+        let fids: Vec<FormulaId> = self.formulas.keys().copied().collect();
+        for fid in fids {
+            let owner = self.formulas[&fid].owner;
+            let mut ast_clone = self.formulas[&fid].ast.clone();
+            let mut changed = false;
+            upgrade_ast_pending_tails_on_sheet(
+                wb,
+                owner.sheet,
+                target_sheet,
+                sheet,
+                false,
+                &mut ast_clone,
+                &mut changed,
+            );
+            shrink_ast_ranges_before_col_removal(
+                wb,
+                owner.sheet,
+                target_sheet,
+                sheet,
+                del_start,
+                del_end,
+                &mut ast_clone,
+                &mut changed,
+            );
+            if changed {
+                self.replace_entry_ast_and_static_edges(wb, fid, ast_clone);
+            }
+        }
+    }
+
+    /// Convenience helper invoking [`Self::on_before_remove_rows`] and removing `count` rows at `start_visual_row` on `wb`.
+    pub fn remove_rows_at(
+        &mut self,
+        wb: &mut Workbook,
+        target_sheet: SheetId,
+        start_visual_row: u32,
+        count: u32,
+    ) -> Vec<RowId> {
+        self.on_before_remove_rows(wb, target_sheet, start_visual_row, count);
+        let mut removed = Vec::with_capacity(count as usize);
+        if let Some(sheet) = wb.sheet_mut(target_sheet) {
+            for _ in 0..count {
+                if let Some(rid) = sheet.remove_row_at(start_visual_row) {
+                    removed.push(rid);
+                } else {
+                    break;
+                }
+            }
+        }
+        removed
+    }
+
+    /// Convenience helper invoking [`Self::on_before_remove_cols`] and removing `count` columns at `start_visual_col` on `wb`.
+    pub fn remove_cols_at(
+        &mut self,
+        wb: &mut Workbook,
+        target_sheet: SheetId,
+        start_visual_col: u32,
+        count: u32,
+    ) -> Vec<ColId> {
+        self.on_before_remove_cols(wb, target_sheet, start_visual_col, count);
+        let mut removed = Vec::with_capacity(count as usize);
+        if let Some(sheet) = wb.sheet_mut(target_sheet) {
+            for _ in 0..count {
+                if let Some(cid) = sheet.remove_col_at(start_visual_col) {
+                    removed.push(cid);
+                } else {
+                    break;
+                }
+            }
+        }
+        removed
+    }
+
+    fn replace_entry_ast_and_static_edges(
+        &mut self,
+        wb: &Workbook,
+        fid: FormulaId,
+        new_ast: ExprAst,
+    ) {
+        let Some(old_entry) = self.formulas.get(&fid).cloned() else {
+            return;
+        };
+        self.detach_static_edges(&old_entry);
+        let mut pts = Vec::new();
+        let mut rngs = Vec::new();
+        let mut sps = Vec::new();
+        collect_static_precedents(
+            wb,
+            old_entry.owner.sheet,
+            &new_ast,
+            &mut pts,
+            &mut rngs,
+            &mut sps,
+        );
+        if let Some(entry_mut) = self.formulas.get_mut(&fid) {
+            entry_mut.ast = new_ast;
+            entry_mut.static_point_precedents = pts;
+            entry_mut.static_range_precedents = rngs;
+            entry_mut.static_spill_precedents = sps;
+        }
+        let updated = self.formulas[&fid].clone();
+        self.attach_static_edges(&updated);
+    }
+
+    /// Returns the active [`VisualRect`] of a spilled dynamic-array anchor cell (if currently spilled without `#SPILL!`).
+    pub fn spill_rect_of(
+        &self,
+        wb: &Workbook,
+        anchor: (SheetId, RowId, ColId),
+    ) -> Option<VisualRect> {
+        let coord = CellCoord::new(anchor.0, anchor.1, anchor.2);
+        self.active_spill_rect_for_eval(wb, coord)
+    }
+
+    pub(crate) fn active_spill_rect_for_eval(
+        &self,
+        wb: &Workbook,
+        anchor: CellCoord,
+    ) -> Option<VisualRect> {
+        let sp = self.spills.get(&anchor)?;
+        if !sp.is_dynamic_result || !sp.blocked_cells.is_empty() {
+            return None;
+        }
+        let sheet = wb.sheet(anchor.sheet)?;
+        let vr = sheet.rows.index_of(anchor.row)?;
+        let vc = sheet.cols.index_of(anchor.col)?;
+        if sp.ghost_cells.is_empty() {
+            return Some(VisualRect {
+                top_row: vr,
+                left_col: vc,
+                bottom_row: vr,
+                right_col: vc,
+            });
+        }
+        let mut min_r = vr;
+        let mut max_r = vr;
+        let mut min_c = vc;
+        let mut max_c = vc;
+        for &(g, _) in &sp.ghost_cells {
+            if let (Some(gr), Some(gc)) = (sheet.rows.index_of(g.row), sheet.cols.index_of(g.col)) {
+                min_r = min_r.min(gr);
+                max_r = max_r.max(gr);
+                min_c = min_c.min(gc);
+                max_c = max_c.max(gc);
+            }
+        }
+        Some(VisualRect {
+            top_row: min_r,
+            left_col: min_c,
+            bottom_row: max_r,
+            right_col: max_c,
+        })
+    }
+
+    /// Returns the list of obstructing cells currently blocking `anchor` with `#SPILL!`, if any.
+    pub fn spill_blockers_of(&self, anchor: (SheetId, RowId, ColId)) -> Option<&[CellCoord]> {
+        let coord = CellCoord::new(anchor.0, anchor.1, anchor.2);
+        let sp = self.spills.get(&coord)?;
+        if sp.blocked_cells.is_empty() {
+            None
+        } else {
+            Some(&sp.blocked_cells)
+        }
+    }
+
+    /// If `cell` is currently a non-anchor ghost cell written by a spilled dynamic array,
+    /// returns `Some(anchor_coord)`.
+    #[inline]
+    pub fn is_spill_ghost(&self, cell: (SheetId, RowId, ColId)) -> Option<CellCoord> {
+        let coord = CellCoord::new(cell.0, cell.1, cell.2);
+        self.spill_owners.get(&coord).copied()
+    }
+
+    /// Parses an invariant / OpenXML formula string, strips `_xlfn.`/`_xlws.`/`_xlpm.`, binds coordinates
+    /// to stable `RowId`/`ColId`/`SheetId` on `wb`, and updates the dependency DAG.
+    pub fn parse_and_bind(
+        &mut self,
+        wb: &Workbook,
+        cell: (SheetId, RowId, ColId),
+        formula_src: &str,
+    ) -> Result<FormulaId, ParseError> {
+        let ast = parse_formula(wb, cell.0, formula_src)?;
+        Ok(self.install_bound_ast(wb, CellCoord::new(cell.0, cell.1, cell.2), ast))
+    }
+
+    /// Parses a formula string typed in the specified localized [`NumberCulture`].
+    pub fn parse_and_bind_localized(
+        &mut self,
+        wb: &Workbook,
+        cell: (SheetId, RowId, ColId),
+        formula_src: &str,
+        culture: &NumberCulture,
+    ) -> Result<FormulaId, ParseError> {
+        let ast = parse_formula_with_culture(wb, cell.0, formula_src, culture)?;
+        Ok(self.install_bound_ast(wb, CellCoord::new(cell.0, cell.1, cell.2), ast))
+    }
+
+    /// Convenience helper that parses & binds `formula_src` AND immediately attaches `Some(fid)` onto `wb`.
+    pub fn set_cell_formula(
+        &mut self,
+        wb: &mut Workbook,
+        cell: (SheetId, RowId, ColId),
+        formula_src: &str,
+    ) -> Result<FormulaId, ParseError> {
+        let fid = self.parse_and_bind(wb, cell, formula_src)?;
+        if let Some(sheet) = wb.sheet_mut(cell.0) {
+            sheet.set_formula(cell.1, cell.2, Some(fid));
+        }
+        Ok(fid)
+    }
+
+    /// Removes any formula bound to `cell`, clearing its DAG edges and any ghost spill cells it owned on `wb`.
+    pub fn remove_formula(&mut self, wb: &mut Workbook, cell: (SheetId, RowId, ColId)) {
+        let coord = CellCoord::new(cell.0, cell.1, cell.2);
+        self.clear_spill_of_anchor(wb, coord, &HashSet::new());
+        let former_circ = self.clear_circular_spill_of_anchor(coord);
+        self.pending_wake_coords.extend(former_circ);
+        self.spills.remove(&coord);
+        self.active_circulars.remove(&coord);
+        if let Some(fid) = self.cell_to_fid.remove(&coord) {
+            if let Some(entry) = self.formulas.remove(&fid) {
+                self.detach_static_edges(&entry);
+                self.detach_dynamic_edges(&entry);
+            }
+        }
+        self.volatiles.remove(&coord);
+        if let Some(sheet) = wb.sheet_mut(cell.0) {
+            if sheet.get_formula(cell.1, cell.2).is_some() {
+                sheet.set_formula(cell.1, cell.2, None);
+            }
+        }
+    }
+
+    fn install_bound_ast(&mut self, wb: &Workbook, owner: CellCoord, ast: ExprAst) -> FormulaId {
+        let fid = if let Some(&existing_fid) = self.cell_to_fid.get(&owner) {
+            if let Some(old_entry) = self.formulas.remove(&existing_fid) {
+                self.detach_static_edges(&old_entry);
+                self.detach_dynamic_edges(&old_entry);
+            }
+            existing_fid
+        } else {
+            let id = FormulaId(self.next_fid);
+            self.next_fid = self
+                .next_fid
+                .checked_add(1)
+                .expect("FormulaId space exhausted");
+            self.cell_to_fid.insert(owner, id);
+            id
+        };
+
+        self.active_circulars.remove(&owner);
+        let former_circ = self.clear_circular_spill_of_anchor(owner);
+        self.pending_wake_coords.extend(former_circ);
+        let is_volatile = ast.contains_volatile();
+        let is_layout_sensitive = ast.is_layout_sensitive();
+        let last_was_dynamic_array = ast.is_static_dynamic_array();
+
+        let mut static_points = Vec::new();
+        let mut static_ranges = Vec::new();
+        let mut static_spills = Vec::new();
+        collect_static_precedents(
+            wb,
+            owner.sheet,
+            &ast,
+            &mut static_points,
+            &mut static_ranges,
+            &mut static_spills,
+        );
+
+        let entry = FormulaEntry {
+            owner,
+            ast,
+            is_layout_sensitive,
+            needs_initial_eval: true,
+            last_was_dynamic_array,
+            static_point_precedents: static_points,
+            static_range_precedents: static_ranges,
+            static_spill_precedents: static_spills,
+            dynamic_precedents: Vec::new(),
+            dynamic_spill_precedents: Vec::new(),
+        };
+
+        self.attach_static_edges(&entry);
+        if is_volatile {
+            self.volatiles.insert(owner);
+        } else {
+            self.volatiles.remove(&owner);
+        }
+        self.formulas.insert(fid, entry);
+        fid
+    }
+
+    fn attach_static_edges(&mut self, entry: &FormulaEntry) {
+        for &pt in &entry.static_point_precedents {
+            self.point_dependents
+                .entry(pt)
+                .or_default()
+                .insert(entry.owner);
+        }
+        for (sid, rng) in &entry.static_range_precedents {
+            self.range_watchers
+                .entry(*sid)
+                .or_default()
+                .push((entry.owner, rng.clone()));
+        }
+        for &sp in &entry.static_spill_precedents {
+            self.spill_dependents
+                .entry(sp)
+                .or_default()
+                .insert(entry.owner);
+        }
+    }
+
+    fn detach_static_edges(&mut self, entry: &FormulaEntry) {
+        for pt in &entry.static_point_precedents {
+            if let Some(set) = self.point_dependents.get_mut(pt) {
+                set.remove(&entry.owner);
+                if set.is_empty() {
+                    self.point_dependents.remove(pt);
+                }
+            }
+        }
+        for (sid, _) in &entry.static_range_precedents {
+            if let Some(vec) = self.range_watchers.get_mut(sid) {
+                vec.retain(|(dep, _)| *dep != entry.owner);
+            }
+        }
+        for sp in &entry.static_spill_precedents {
+            if let Some(set) = self.spill_dependents.get_mut(sp) {
+                set.remove(&entry.owner);
+                if set.is_empty() {
+                    self.spill_dependents.remove(sp);
+                }
+            }
+        }
+    }
+
+    fn detach_dynamic_edges(&mut self, entry: &FormulaEntry) {
+        for dep in &entry.dynamic_precedents {
+            if let Some(vec) = self.dynamic_watchers.get_mut(&dep.sheet) {
+                vec.retain(|(owner, _)| *owner != entry.owner);
+            }
+        }
+        for sp in &entry.dynamic_spill_precedents {
+            if let Some(set) = self.spill_dependents.get_mut(sp) {
+                set.remove(&entry.owner);
+            }
+        }
+    }
+
+    fn update_dynamic_edges(
+        &mut self,
+        fid: FormulaId,
+        new_dyn: Vec<DynamicDep>,
+        new_spills: Vec<CellCoord>,
+    ) {
+        let Some(entry) = self.formulas.get(&fid) else {
+            return;
+        };
+        if entry.dynamic_precedents == new_dyn && entry.dynamic_spill_precedents == new_spills {
+            return;
+        }
+        let old_copy = entry.clone();
+        self.detach_dynamic_edges(&old_copy);
+        for dep in &new_dyn {
+            self.dynamic_watchers
+                .entry(dep.sheet)
+                .or_default()
+                .push((old_copy.owner, dep.rect));
+        }
+        for &sp in &new_spills {
+            self.spill_dependents
+                .entry(sp)
+                .or_default()
+                .insert(old_copy.owner);
+        }
+        if let Some(entry_mut) = self.formulas.get_mut(&fid) {
+            entry_mut.dynamic_precedents = new_dyn;
+            entry_mut.dynamic_spill_precedents = new_spills;
+        }
+    }
+
+    /// Formats `fid` in either `FormulaDialect::DisplayLocale` (`=XLOOKUP(...)`) or
+    /// `FormulaDialect::OpenXmlXlfn` (`_xlfn.XLOOKUP(...)` without leading `'='`).
+    pub fn format_formula(&self, wb: &Workbook, fid: FormulaId, mode: FormulaDialect) -> String {
+        let Some(entry) = self.formulas.get(&fid) else {
+            return String::new();
+        };
+        format_expr_ast(wb, entry.owner.sheet, &entry.ast, mode, &self.culture)
+    }
+
+    /// Exports OpenXML `<f>` metadata (`xml_formula`, `is_dynamic_array`, `spill_ref`).
+    pub fn formula_export(&self, wb: &Workbook, fid: FormulaId) -> Option<FormulaExport> {
+        let entry = self.formulas.get(&fid)?;
+        let xml_formula = self.format_formula(wb, fid, FormulaDialect::OpenXmlXlfn);
+        let is_dynamic_array =
+            entry.last_was_dynamic_array || entry.ast.is_static_dynamic_array();
+
+        let spill_ref = if is_dynamic_array {
+            if let Some(rect) = self.active_spill_rect_for_eval(wb, entry.owner) {
+                if rect.is_single_cell() {
+                    Some(format_a1(rect.top_row, rect.left_col, false, false))
+                } else {
+                    Some(format!(
+                        "{}:{}",
+                        format_a1(rect.top_row, rect.left_col, false, false),
+                        format_a1(rect.bottom_row, rect.right_col, false, false)
+                    ))
+                }
+            } else if let Some(sheet) = wb.sheet(entry.owner.sheet) {
+                if let (Some(vr), Some(vc)) = (
+                    sheet.rows.index_of(entry.owner.row),
+                    sheet.cols.index_of(entry.owner.col),
+                ) {
+                    Some(format_a1(vr, vc, false, false))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        Some(FormulaExport {
+            xml_formula,
+            is_dynamic_array,
+            spill_ref,
+        })
+    }
+
+    /// Recalculates every registered formula in the workbook.
+    pub fn recalculate_all(&mut self, wb: &mut Workbook) -> RecalcReport {
+        if let Ok(mut caches) = self.sheet_row_caches.write() {
+            caches.clear();
+        }
+        let all_owners: Vec<(SheetId, RowId, ColId)> = self
+            .cell_to_fid
+            .keys()
+            .map(|c| (c.sheet, c.row, c.col))
+            .collect();
+        for entry in self.formulas.values_mut() {
+            entry.needs_initial_eval = true;
+        }
+        self.recalculate_dirty(wb, &all_owners)
+    }
+
+    /// Incrementally recalculates only the dirty subgraph reachable from `dirty_seeds` plus
+    /// `volatile` formulas, pruning downstream propagation whenever `old_value == new_value`,
+    /// safely catching static & dynamic circular references (`#CALC!`), and managing dynamic-array spills.
+    pub fn recalculate_dirty(
+        &mut self,
+        wb: &mut Workbook,
+        dirty_seeds: &[(SheetId, RowId, ColId)],
+    ) -> RecalcReport {
+        let mut report = RecalcReport::default();
+        let seed_set: HashSet<CellCoord> = dirty_seeds
+            .iter()
+            .map(|&(s, r, c)| CellCoord::new(s, r, c))
+            .collect();
+        for &seed in &seed_set {
+            self.sync_cached_row_mutation(wb, seed.sheet, seed.row);
+        }
+
+        // Step 1: Upgrade any `PendingTail` coordinates and refresh shrunk boundary witnesses on local sheets!
+        self.upgrade_pending_tail_bindings(wb);
+
+        // Step 2: Detect formulas overwritten on `SheetStore` by plain constants or deleted rows/cols,
+        // and detect user edits inside active ghost spill cells or previously blocked `#SPILL!` cells.
+        let mut worklist: VecDeque<CellCoord> = VecDeque::new();
+        let mut queued: HashSet<CellCoord> = HashSet::new();
+
+        let enqueue = |c: CellCoord, q: &mut VecDeque<CellCoord>, s: &mut HashSet<CellCoord>| {
+            if s.insert(c) {
+                q.push_back(c);
+            }
+        };
+
+        let mut overwritten_formulas = Vec::new();
+        for (&coord, &fid) in &self.cell_to_fid {
+            let Some(entry) = self.formulas.get(&fid) else {
+                continue;
+            };
+            let Some(sheet) = wb.sheet(coord.sheet) else {
+                overwritten_formulas.push(coord);
+                continue;
+            };
+            if !sheet.rows.contains(coord.row) || !sheet.cols.contains(coord.col) {
+                overwritten_formulas.push(coord);
+                continue;
+            }
+            if !entry.needs_initial_eval && sheet.get_formula(coord.row, coord.col) != Some(fid) {
+                overwritten_formulas.push(coord);
+            }
+        }
+        for coord in overwritten_formulas {
+            self.remove_formula(wb, (coord.sheet, coord.row, coord.col));
+        }
+
+        self.reconcile_spill_edits(wb, &seed_set, &mut worklist, &mut queued);
+
+        // Step 3: Detect sheet axis layout shifts (`insert_rows_at`, `remove_row_at`, `move_row`, etc.)
+        let mut shifted_sheets = HashSet::new();
+        for sheet in &wb.sheets {
+            let cur_epochs = (sheet.rows.layout_epoch(), sheet.cols.layout_epoch());
+            let prev = self.last_sheet_epochs.insert(sheet.id, cur_epochs);
+            if let Some(prev_epochs) = prev {
+                if prev_epochs != cur_epochs {
+                    shifted_sheets.insert(sheet.id);
+                }
+            }
+        }
+        let live_sheet_ids: HashSet<SheetId> = wb.sheets.iter().map(|s| s.id).collect();
+        let mut had_deleted_sheet = false;
+        self.last_sheet_epochs.retain(|sid, _| {
+            let keep = live_sheet_ids.contains(sid);
+            if !keep {
+                had_deleted_sheet = true;
+            }
+            keep
+        });
+        if had_deleted_sheet {
+            if let Ok(mut caches) = self.sheet_row_caches.write() {
+                caches.retain(|sid, _| live_sheet_ids.contains(sid));
+            }
+        }
+
+        // Step 4: Two-wave worklist seeding:
+        // Wave 1 runs all non-volatile dirty seeds and their full multi-hop non-volatile chains
+        // (`D1 -> C1 -> A1`) to fixed-point with value-equality pruning BEFORE Wave 2 triggers
+        // volatile formulas (`INDIRECT`, `OFFSET`, `RAND`, `NOW`), ensuring volatiles never
+        // observe stale multi-hop values.
+        for entry in self.formulas.values() {
+            if entry.needs_initial_eval {
+                enqueue(entry.owner, &mut worklist, &mut queued);
+                continue;
+            }
+            if self.volatiles.contains(&entry.owner) {
+                continue;
+            }
+            if seed_set.contains(&entry.owner) {
+                enqueue(entry.owner, &mut worklist, &mut queued);
+                continue;
+            }
+            if had_deleted_sheet {
+                enqueue(entry.owner, &mut worklist, &mut queued);
+                continue;
+            }
+            if !shifted_sheets.is_empty()
+                && (entry.is_layout_sensitive
+                    || shifted_sheets.contains(&entry.owner.sheet)
+                    || ast_has_broken_ref(wb, entry.owner.sheet, &entry.ast))
+            {
+                enqueue(entry.owner, &mut worklist, &mut queued);
+            }
+        }
+
+        for &seed in &seed_set {
+            let mut seed_deps = VecDeque::new();
+            let mut seed_dep_set = HashSet::new();
+            self.collect_formula_output_dependents(wb, seed, &mut seed_deps, &mut seed_dep_set);
+            for dep in seed_deps {
+                if !self.volatiles.contains(&dep) {
+                    enqueue(dep, &mut worklist, &mut queued);
+                }
+            }
+        }
+        if !self.pending_wake_coords.is_empty() {
+            let pending_wakes: Vec<CellCoord> = self.pending_wake_coords.drain().collect();
+            for wc in pending_wakes {
+                let mut wake_deps = VecDeque::new();
+                let mut wake_set = HashSet::new();
+                self.collect_direct_dependents_of_cell(wb, wc, &mut wake_deps, &mut wake_set);
+                for dep in wake_deps {
+                    if !self.volatiles.contains(&dep) {
+                        enqueue(dep, &mut worklist, &mut queued);
+                    }
+                }
+            }
+        }
+
+        let has_live_volatiles = self
+            .volatiles
+            .iter()
+            .any(|vc| self.cell_to_fid.contains_key(vc));
+        if worklist.is_empty() && !has_live_volatiles {
+            self.populate_report_active_states(&HashSet::new(), &mut report);
+            return report;
+        }
+
+        // Step 5: Heap-stack wavefront evaluation with on-demand precedent ordering, runtime cycle reachability,
+        // two-wave volatile scheduling, unrestricted precedent-change requeueing, and value-equality pruning!
+        let mut evaluated_this_pass: HashSet<CellCoord> = HashSet::new();
+        let mut requeue_counts: HashMap<CellCoord, u8> = HashMap::new();
+        let mut probed_dyn_cycles: HashSet<(CellCoord, CellCoord)> = HashSet::new();
+        let mut overlay_values: HashMap<CellCoord, EvalScalar> = HashMap::new();
+        let mut changed_set: HashSet<CellCoord> = HashSet::new();
+        let mut circular_set: HashSet<CellCoord> = HashSet::new();
+        let mut volatiles_seeded = false;
+
+        loop {
+            while let Some(cell) = worklist.pop_front() {
+                if evaluated_this_pass.contains(&cell) || !self.cell_to_fid.contains_key(&cell) {
+                    continue;
+                }
+                self.evaluate_cell_iterative(
+                    wb,
+                    cell,
+                    &seed_set,
+                    &mut worklist,
+                    &mut queued,
+                    &mut evaluated_this_pass,
+                    &mut requeue_counts,
+                    &mut probed_dyn_cycles,
+                    &mut overlay_values,
+                    &mut changed_set,
+                    &mut circular_set,
+                    &mut report,
+                );
+            }
+
+            if !volatiles_seeded {
+                volatiles_seeded = true;
+                for &vc in &self.volatiles {
+                    if self.cell_to_fid.contains_key(&vc) && !evaluated_this_pass.contains(&vc) {
+                        queued.insert(vc);
+                        worklist.push_back(vc);
+                    }
+                }
+                if !worklist.is_empty() {
+                    continue;
+                }
+            }
+            break;
+        }
+
+        let mut changed_vec: Vec<CellCoord> = changed_set.into_iter().collect();
+        changed_vec.sort_unstable();
+        report.changed_cells = changed_vec;
+
+        self.populate_report_active_states(&circular_set, &mut report);
+        report
+    }
+
+    pub(crate) fn sync_cached_row_mutation(
+        &self,
+        wb: &Workbook,
+        sheet_id: SheetId,
+        row_id: RowId,
+    ) {
+        let Ok(mut guard) = self.sheet_row_caches.write() else {
+            return;
+        };
+        let Some(entry) = guard.get_mut(&sheet_id) else {
+            return;
+        };
+        let Some(sheet) = wb.sheet(sheet_id) else {
+            guard.remove(&sheet_id);
+            return;
+        };
+        if entry.rows_epoch != sheet.rows.layout_epoch() {
+            if sheet.has_row_data(row_id) {
+                if !entry.rows.iter().any(|&(_, r)| r == row_id) {
+                    if let Some(vr) = sheet.rows.index_of(row_id) {
+                        entry.rows.push((vr, row_id));
+                    }
+                }
+            } else {
+                entry.rows.retain(|&(_, r)| r != row_id);
+            }
+            return;
+        }
+        if sheet.has_row_data(row_id) {
+            if let Some(vr) = sheet.rows.index_of(row_id) {
+                match entry.rows.binary_search_by_key(&vr, |&(v, _)| v) {
+                    Ok(idx) => entry.rows[idx] = (vr, row_id),
+                    Err(idx) => entry.rows.insert(idx, (vr, row_id)),
+                }
+            }
+        } else if let Some(vr) = sheet.rows.index_of(row_id) {
+            if let Ok(idx) = entry.rows.binary_search_by_key(&vr, |&(v, _)| v) {
+                entry.rows.remove(idx);
+            }
+        } else {
+            entry.rows.retain(|&(_, r)| r != row_id);
+        }
+    }
+
+    /// Visits populated cells inside `rect` on a local sparse worksheet (`64 < pop <= 8_192`)
+    /// using the set-cardinality-verified populated-row index (`S_cached <= S_actual && |S_cached| == |S_actual|`).
+    /// Never holds the `RwLock` guard while invoking `f`.
+    pub(crate) fn visit_verified_sparse_rows<F>(
+        &self,
+        sheet: &rspreadsheet_model::SheetStore,
+        pop: usize,
+        rect: VisualRect,
+        mut f: F,
+    ) where
+        F: FnMut(u32, u32, RowId, ColId, rspreadsheet_model::CellView),
+    {
+        let r_start = rect.top_row;
+        let r_end = rect.bottom_row.min(sheet.rows.len() - 1);
+        let c_start = rect.left_col;
+        let c_end = rect.right_col.min(sheet.cols.len() - 1);
+        let cur_epoch = sheet.rows.layout_epoch();
+
+        let mut stack_vrs = [0u32; 512];
+        let mut heap_vrs: Vec<u32> = Vec::new();
+        let mut vr_count = 0usize;
+
+        {
+            let Ok(mut guard) = self.sheet_row_caches.write() else {
+                sheet.for_each_cell_in_visual_rect(rect, f);
+                return;
+            };
+
+            let mut hit = false;
+            if let Some(entry) = guard.get_mut(&sheet.id) {
+                if entry.rows.len() == pop
+                    && entry.rows.iter().all(|&(_, rid)| sheet.has_row_data(rid))
+                {
+                    if entry.rows_epoch != cur_epoch {
+                        let mut all_resolved = true;
+                        for slot in &mut entry.rows {
+                            if let Some(vr) = sheet.rows.index_of(slot.1) {
+                                slot.0 = vr;
+                            } else {
+                                all_resolved = false;
+                                break;
+                            }
+                        }
+                        if all_resolved {
+                            entry.rows.sort_unstable_by_key(|&(vr, _)| vr);
+                            entry.rows_epoch = cur_epoch;
+                            hit = true;
+                        }
+                    } else {
+                        hit = true;
+                    }
+                }
+            }
+
+            if !hit {
+                let full_rect = VisualRect {
+                    top_row: 0,
+                    left_col: 0,
+                    bottom_row: sheet.rows.len() - 1,
+                    right_col: sheet.cols.len() - 1,
+                };
+                let mut rows: Vec<(u32, RowId)> = Vec::with_capacity(pop);
+                sheet.for_each_cell_in_visual_rect(full_rect, |vr, _vc, rid, _cid, _view| {
+                    if rows.last().map_or(true, |&(last_vr, _)| last_vr != vr) {
+                        rows.push((vr, rid));
+                    }
+                });
+                guard.insert(
+                    sheet.id,
+                    CachedPopulatedRows {
+                        rows_epoch: cur_epoch,
+                        rows,
+                    },
+                );
+            }
+
+            if let Some(entry) = guard.get(&sheet.id) {
+                let lo = entry.rows.partition_point(|&(vr, _)| vr < r_start);
+                let hi = entry.rows.partition_point(|&(vr, _)| vr <= r_end);
+                let slice = &entry.rows[lo..hi];
+                vr_count = slice.len();
+                if vr_count <= stack_vrs.len() {
+                    for (dst, &(vr, _)) in stack_vrs[..vr_count].iter_mut().zip(slice.iter()) {
+                        *dst = vr;
+                    }
+                } else {
+                    heap_vrs.reserve(vr_count);
+                    for &(vr, _) in slice {
+                        heap_vrs.push(vr);
+                    }
+                }
+            }
+        }
+
+        let vrs: &[u32] = if vr_count <= stack_vrs.len() {
+            &stack_vrs[..vr_count]
+        } else {
+            &heap_vrs
+        };
+        for &vr in vrs {
+            let row_rect = VisualRect {
+                top_row: vr,
+                left_col: c_start,
+                bottom_row: vr,
+                right_col: c_end,
+            };
+            sheet.for_each_cell_in_visual_rect(row_rect, &mut f);
+        }
+    }
+
+    fn populate_report_active_states(
+        &mut self,
+        pass_circulars: &HashSet<CellCoord>,
+        report: &mut RecalcReport,
+    ) {
+        self.active_circulars
+            .retain(|c| self.cell_to_fid.contains_key(c));
+        let mut circ_union: HashSet<CellCoord> = self.active_circulars.clone();
+        for &c in pass_circulars {
+            if self.cell_to_fid.contains_key(&c) {
+                circ_union.insert(c);
+                self.active_circulars.insert(c);
+            }
+        }
+        let mut circ_vec: Vec<CellCoord> = circ_union.into_iter().collect();
+        circ_vec.sort_unstable();
+        report.circular_cells = circ_vec;
+
+        let mut conflicts: Vec<(CellCoord, Vec<CellCoord>)> = self
+            .spills
+            .iter()
+            .filter(|(_, sp)| !sp.blocked_cells.is_empty())
+            .map(|(&anchor, sp)| (anchor, sp.blocked_cells.clone()))
+            .collect();
+        conflicts.sort_unstable_by_key(|(a, _)| *a);
+        report.spill_conflicts = conflicts;
+    }
+
+    /// Evaluates `root_cell` and any on-demand dirty precedents iteratively using an explicit
+    /// heap work-stack (`0` Rust call-stack recursion, so linear chains of `1,000`–`50,000+` rows
+    /// evaluate cleanly on `1 MiB` WASM stacks without false `#CALC!` depth cutoffs).
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_cell_iterative(
+        &mut self,
+        wb: &mut Workbook,
+        root_cell: CellCoord,
+        seed_set: &HashSet<CellCoord>,
+        worklist: &mut VecDeque<CellCoord>,
+        queued: &mut HashSet<CellCoord>,
+        evaluated_this_pass: &mut HashSet<CellCoord>,
+        requeue_counts: &mut HashMap<CellCoord, u8>,
+        probed_dyn_cycles: &mut HashSet<(CellCoord, CellCoord)>,
+        overlay_values: &mut HashMap<CellCoord, EvalScalar>,
+        changed_set: &mut HashSet<CellCoord>,
+        circular_set: &mut HashSet<CellCoord>,
+        report: &mut RecalcReport,
+    ) {
+        if evaluated_this_pass.contains(&root_cell) {
+            return;
+        }
+        let Some(&root_fid) = self.cell_to_fid.get(&root_cell) else {
+            return;
+        };
+
+        let mut active_stack: Vec<CellCoord> = Vec::new();
+        let mut active_set: HashSet<CellCoord> = HashSet::new();
+        let mut frames: Vec<EvalCellFrame> = Vec::new();
+
+        active_stack.push(root_cell);
+        active_set.insert(root_cell);
+        let root_precs = self.queued_precedents_of(wb, root_fid, queued, evaluated_this_pass);
+        frames.push(EvalCellFrame {
+            cell: root_cell,
+            fid: root_fid,
+            stage: EvalCellStage::ForcePrecs {
+                precs: root_precs,
+                idx: 0,
+            },
+        });
+
+        'frames: while let Some(mut frame) = frames.pop() {
+            let cell = frame.cell;
+            let fid = frame.fid;
+
+            match &mut frame.stage {
+                EvalCellStage::ForcePrecs { precs, idx } => {
+                    // Evaluate already-queued dirty precedents BEFORE `cell` (skipping any on `active_stack`
+                    // so `run_single_eval` determines whether that branch is actually read at runtime rather
+                    // than short-circuited by `IF` / `CHOOSE`).
+                    while *idx < precs.len() {
+                        let prec = precs[*idx];
+                        *idx += 1;
+                        if !active_set.contains(&prec) && !evaluated_this_pass.contains(&prec) {
+                            if let Some(&prec_fid) = self.cell_to_fid.get(&prec) {
+                                frames.push(frame);
+                                active_stack.push(prec);
+                                active_set.insert(prec);
+                                let child_precs = self.queued_precedents_of(
+                                    wb,
+                                    prec_fid,
+                                    queued,
+                                    evaluated_this_pass,
+                                );
+                                frames.push(EvalCellFrame {
+                                    cell: prec,
+                                    fid: prec_fid,
+                                    stage: EvalCellStage::ForcePrecs {
+                                        precs: child_precs,
+                                        idx: 0,
+                                    },
+                                });
+                                continue 'frames;
+                            }
+                        }
+                    }
+
+                    let Some(entry_snapshot) = self.formulas.get(&fid).cloned() else {
+                        let popped = active_stack.pop();
+                        debug_assert_eq!(popped, Some(cell));
+                        active_set.remove(&cell);
+                        continue 'frames;
+                    };
+
+                    if circular_set.contains(&cell) {
+                        let popped = active_stack.pop();
+                        debug_assert_eq!(popped, Some(cell));
+                        active_set.remove(&cell);
+                        evaluated_this_pass.insert(cell);
+                        report.evaluated_count += 1;
+                        self.commit_cell_outcome(
+                            wb,
+                            cell,
+                            fid,
+                            EvaluatedOutcome::Circular,
+                            seed_set,
+                            worklist,
+                            queued,
+                            evaluated_this_pass,
+                            requeue_counts,
+                            circular_set,
+                            overlay_values,
+                            changed_set,
+                        );
+                        continue 'frames;
+                    }
+
+                    let include_evaluated_reads = requeue_counts.get(&cell).copied().unwrap_or(0)
+                        > 0
+                        || self.is_volatile_coord(cell);
+                    let res1 = self.run_single_eval(
+                        wb,
+                        &entry_snapshot,
+                        overlay_values,
+                        &active_stack,
+                        &active_set,
+                        evaluated_this_pass,
+                        include_evaluated_reads,
+                    );
+                    self.rng_state = res1.next_rng;
+
+                    // 1. Mark any direct `active_stack` cycle hits recorded by `EvalSession` (immune to `IFERROR`!).
+                    let mut hit_cycle = mark_active_stack_cycles(
+                        &active_stack,
+                        &res1.cycle_targets,
+                        circular_set,
+                    );
+
+                    // 2. Check `dyn_deps`, `sp_deps`, AND `uneval_formula_reads` against:
+                    //    (a) `active_stack` (direct dynamic cycle),
+                    //    (b) `queued && !evaluated_this_pass` (late-discovered dirty precedent), AND
+                    //    (c) formula cells reachable DOWNSTREAM from `active_stack` (catches `INDIRECT`/`OFFSET`
+                    //        cycles, static `IFERROR` cycles, AND ghost-spill `VSTACK` cycles!).
+                    let mut late_dirty: Vec<CellCoord> = Vec::new();
+                    let mut runtime_formula_targets: Vec<CellCoord> = Vec::new();
+
+                    for &rf in &res1.uneval_formula_reads {
+                        if !active_set.contains(&rf)
+                            && (!evaluated_this_pass.contains(&rf)
+                                || include_evaluated_reads
+                                || self.active_circulars.contains(&rf))
+                            && !runtime_formula_targets.contains(&rf)
+                        {
+                            runtime_formula_targets.push(rf);
+                        }
+                    }
+
+                    for dep in &res1.dyn_deps {
+                        if let Some(st) = wb.sheet(dep.sheet) {
+                            for (pos, &ac) in active_stack.iter().enumerate() {
+                                if ac.sheet == dep.sheet {
+                                    let direct_in = st
+                                        .rows
+                                        .index_of(ac.row)
+                                        .zip(st.cols.index_of(ac.col))
+                                        .is_some_and(|(vr, vc)| dep.rect.contains(vr, vc));
+                                    if direct_in
+                                        || self.active_cell_spills_into_rect(st, ac, dep.rect)
+                                    {
+                                        for &member in &active_stack[pos..] {
+                                            circular_set.insert(member);
+                                        }
+                                        hit_cycle = true;
+                                    }
+                                }
+                            }
+                            if !hit_cycle {
+                                for &fc in self.cell_to_fid.keys() {
+                                    if fc.sheet == dep.sheet && !active_set.contains(&fc) {
+                                        let direct_in = st
+                                            .rows
+                                            .index_of(fc.row)
+                                            .zip(st.cols.index_of(fc.col))
+                                            .is_some_and(|(vr, vc)| dep.rect.contains(vr, vc));
+                                        if direct_in
+                                            || self.active_cell_spills_into_rect(st, fc, dep.rect)
+                                        {
+                                            if queued.contains(&fc)
+                                                && !evaluated_this_pass.contains(&fc)
+                                                && !late_dirty.contains(&fc)
+                                            {
+                                                late_dirty.push(fc);
+                                            }
+                                            if (!evaluated_this_pass.contains(&fc)
+                                                || include_evaluated_reads
+                                                || self.active_circulars.contains(&fc))
+                                                && !runtime_formula_targets.contains(&fc)
+                                            {
+                                                runtime_formula_targets.push(fc);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    for &sp in &res1.sp_deps {
+                        if active_set.contains(&sp) {
+                            if let Some(pos) = active_stack.iter().position(|&c| c == sp) {
+                                for &member in &active_stack[pos..] {
+                                    circular_set.insert(member);
+                                }
+                            }
+                            hit_cycle = true;
+                        } else {
+                            if queued.contains(&sp)
+                                && !evaluated_this_pass.contains(&sp)
+                                && !late_dirty.contains(&sp)
+                            {
+                                late_dirty.push(sp);
+                            }
+                            if self.cell_to_fid.contains_key(&sp)
+                                && !evaluated_this_pass.contains(&sp)
+                                && !runtime_formula_targets.contains(&sp)
+                            {
+                                runtime_formula_targets.push(sp);
+                            }
+                        }
+                    }
+
+                    if !hit_cycle && !runtime_formula_targets.is_empty() {
+                        let (reached_targets, path_nodes) = self.find_downstream_paths_from_stack(
+                            wb,
+                            &active_stack,
+                            &runtime_formula_targets,
+                        );
+                        for target in reached_targets {
+                            if probed_dyn_cycles.insert((cell, target)) {
+                                for &pnode in &path_nodes {
+                                    if !active_set.contains(&pnode) {
+                                        evaluated_this_pass.remove(&pnode);
+                                        queued.insert(pnode);
+                                    }
+                                }
+                                if !late_dirty.contains(&target) {
+                                    late_dirty.push(target);
+                                }
+                            }
+                        }
+                    }
+
+                    if hit_cycle || circular_set.contains(&cell) {
+                        self.update_dynamic_edges(fid, res1.dyn_deps, res1.sp_deps);
+                        let popped = active_stack.pop();
+                        debug_assert_eq!(popped, Some(cell));
+                        active_set.remove(&cell);
+                        evaluated_this_pass.insert(cell);
+                        report.evaluated_count += 1;
+                        self.commit_cell_outcome(
+                            wb,
+                            cell,
+                            fid,
+                            EvaluatedOutcome::Circular,
+                            seed_set,
+                            worklist,
+                            queued,
+                            evaluated_this_pass,
+                            requeue_counts,
+                            circular_set,
+                            overlay_values,
+                            changed_set,
+                        );
+                    } else if !late_dirty.is_empty() {
+                        frames.push(EvalCellFrame {
+                            cell,
+                            fid,
+                            stage: EvalCellStage::AfterLateDirty {
+                                entry_snapshot: Box::new(entry_snapshot),
+                                res1_dyn_deps: res1.dyn_deps,
+                                res1_sp_deps: res1.sp_deps,
+                                late_dirty,
+                                idx: 0,
+                            },
+                        });
+                    } else {
+                        self.update_dynamic_edges(fid, res1.dyn_deps, res1.sp_deps);
+                        let outcome = if circular_set.contains(&cell) {
+                            EvaluatedOutcome::Circular
+                        } else {
+                            classify_finalized_value(res1.val)
+                        };
+                        let popped = active_stack.pop();
+                        debug_assert_eq!(popped, Some(cell));
+                        active_set.remove(&cell);
+                        evaluated_this_pass.insert(cell);
+                        report.evaluated_count += 1;
+                        self.commit_cell_outcome(
+                            wb,
+                            cell,
+                            fid,
+                            outcome,
+                            seed_set,
+                            worklist,
+                            queued,
+                            evaluated_this_pass,
+                            requeue_counts,
+                            circular_set,
+                            overlay_values,
+                            changed_set,
+                        );
+                    }
+                }
+
+                EvalCellStage::AfterLateDirty {
+                    entry_snapshot,
+                    res1_dyn_deps,
+                    res1_sp_deps,
+                    late_dirty,
+                    idx,
+                } => {
+                    while *idx < late_dirty.len() {
+                        let target = late_dirty[*idx];
+                        *idx += 1;
+                        if active_set.contains(&target) {
+                            if let Some(pos) = active_stack.iter().position(|&c| c == target) {
+                                for &member in &active_stack[pos..] {
+                                    circular_set.insert(member);
+                                }
+                            }
+                        } else if !evaluated_this_pass.contains(&target) {
+                            if let Some(&t_fid) = self.cell_to_fid.get(&target) {
+                                frames.push(frame);
+                                active_stack.push(target);
+                                active_set.insert(target);
+                                let child_precs = self.queued_precedents_of(
+                                    wb,
+                                    t_fid,
+                                    queued,
+                                    evaluated_this_pass,
+                                );
+                                frames.push(EvalCellFrame {
+                                    cell: target,
+                                    fid: t_fid,
+                                    stage: EvalCellStage::ForcePrecs {
+                                        precs: child_precs,
+                                        idx: 0,
+                                    },
+                                });
+                                continue 'frames;
+                            }
+                        }
+                    }
+
+                    let dyn_deps_taken = std::mem::take(res1_dyn_deps);
+                    let sp_deps_taken = std::mem::take(res1_sp_deps);
+                    let outcome = if circular_set.contains(&cell) {
+                        self.update_dynamic_edges(fid, dyn_deps_taken, sp_deps_taken);
+                        EvaluatedOutcome::Circular
+                    } else {
+                        let include_evaluated_reads =
+                            requeue_counts.get(&cell).copied().unwrap_or(0) > 0
+                                || self.is_volatile_coord(cell);
+                        let res2 = self.run_single_eval(
+                            wb,
+                            entry_snapshot,
+                            overlay_values,
+                            &active_stack,
+                            &active_set,
+                            evaluated_this_pass,
+                            include_evaluated_reads,
+                        );
+                        self.rng_state = res2.next_rng;
+                        let hit2 = mark_active_stack_cycles(
+                            &active_stack,
+                            &res2.cycle_targets,
+                            circular_set,
+                        );
+                        self.update_dynamic_edges(fid, res2.dyn_deps, res2.sp_deps);
+                        if hit2 || circular_set.contains(&cell) {
+                            EvaluatedOutcome::Circular
+                        } else {
+                            classify_finalized_value(res2.val)
+                        }
+                    };
+
+                    let popped = active_stack.pop();
+                    debug_assert_eq!(popped, Some(cell));
+                    active_set.remove(&cell);
+                    evaluated_this_pass.insert(cell);
+                    report.evaluated_count += 1;
+                    self.commit_cell_outcome(
+                        wb,
+                        cell,
+                        fid,
+                        outcome,
+                        seed_set,
+                        worklist,
+                        queued,
+                        evaluated_this_pass,
+                        requeue_counts,
+                        circular_set,
+                        overlay_values,
+                        changed_set,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Forward-BFS from `active_stack` over the formula dependency graph to check whether any
+    /// dynamic target in `targets` actually depends (directly or transitively) on a cell currently
+    /// on `active_stack`. Returns `(reached_targets, all_intermediate_nodes_on_paths)`.
+    fn find_downstream_paths_from_stack(
+        &self,
+        wb: &Workbook,
+        active_stack: &[CellCoord],
+        targets: &[CellCoord],
+    ) -> (Vec<CellCoord>, Vec<CellCoord>) {
+        let stack_set: HashSet<CellCoord> = active_stack.iter().copied().collect();
+        let mut bfs_q: VecDeque<CellCoord> = VecDeque::new();
+        let mut visited: HashSet<CellCoord> = stack_set.clone();
+        let mut reverse_parents: HashMap<CellCoord, Vec<CellCoord>> = HashMap::new();
+
+        for &ac in active_stack {
+            let mut direct_q = VecDeque::new();
+            let mut direct_s = HashSet::new();
+            self.collect_formula_output_dependents(wb, ac, &mut direct_q, &mut direct_s);
+            for dep in direct_q {
+                if !stack_set.contains(&dep) {
+                    reverse_parents.entry(dep).or_default().push(ac);
+                    if visited.insert(dep) {
+                        bfs_q.push_back(dep);
+                    }
+                }
+            }
+        }
+
+        if bfs_q.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+
+        while let Some(cur) = bfs_q.pop_front() {
+            let mut direct_q = VecDeque::new();
+            let mut direct_s = HashSet::new();
+            self.collect_formula_output_dependents(wb, cur, &mut direct_q, &mut direct_s);
+            for dep in direct_q {
+                if !stack_set.contains(&dep) {
+                    let parents = reverse_parents.entry(dep).or_default();
+                    if !parents.contains(&cur) {
+                        parents.push(cur);
+                    }
+                    if visited.insert(dep) {
+                        bfs_q.push_back(dep);
+                    }
+                }
+            }
+        }
+
+        let mut reached = Vec::new();
+        for &t in targets {
+            if visited.contains(&t) && !stack_set.contains(&t) {
+                reached.push(t);
+            }
+        }
+        if reached.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+
+        // Trace backwards from `reached` to collect only nodes lying on directed paths `active_stack -> ... -> t`.
+        let mut path_set: HashSet<CellCoord> = HashSet::new();
+        let mut back_q: VecDeque<CellCoord> = VecDeque::new();
+        for &t in &reached {
+            if path_set.insert(t) {
+                back_q.push_back(t);
+            }
+        }
+        while let Some(node) = back_q.pop_front() {
+            if let Some(ps) = reverse_parents.get(&node) {
+                for &p in ps {
+                    if !stack_set.contains(&p) && path_set.insert(p) {
+                        back_q.push_back(p);
+                    }
+                }
+            }
+        }
+
+        (reached, path_set.into_iter().collect())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_single_eval(
+        &self,
+        wb: &Workbook,
+        entry: &FormulaEntry,
+        overlay_values: &HashMap<CellCoord, EvalScalar>,
+        active_stack: &[CellCoord],
+        active_set: &HashSet<CellCoord>,
+        evaluated_this_pass: &HashSet<CellCoord>,
+        include_evaluated_reads: bool,
+    ) -> SingleEvalResult {
+        let mut session = EvalSession {
+            wb,
+            graph: self,
+            caller: entry.owner,
+            culture: &self.culture,
+            resolver: self.resolver.as_deref(),
+            depth: 0,
+            rng_state: self.rng_state,
+            now_unix_ms: self.now_unix_ms,
+            tz_offset_minutes: self.tz_offset_minutes,
+            dynamic_deps: Vec::new(),
+            spill_deps: Vec::new(),
+            cycle_targets: RefCell::new(Vec::new()),
+            overlay_values,
+            active_cells: active_stack,
+            active_set: Some(active_set),
+            evaluated_cells: Some(evaluated_this_pass),
+            include_evaluated_reads,
+            read_formulas: RefCell::new(ReadFormulaTracker::default()),
+        };
+        let empty_env = Arc::new(HashMap::new());
+        let raw_val = session.eval_expr(entry.owner.sheet, &entry.ast, &empty_env);
+        let val = session.finalize_top_level(raw_val);
+        SingleEvalResult {
+            val,
+            dyn_deps: session.dynamic_deps,
+            sp_deps: session.spill_deps,
+            uneval_formula_reads: session.read_formulas.into_inner().vec,
+            cycle_targets: session.cycle_targets.into_inner(),
+            next_rng: session.rng_state,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_cell_outcome(
+        &mut self,
+        wb: &mut Workbook,
+        anchor: CellCoord,
+        fid: FormulaId,
+        outcome: EvaluatedOutcome,
+        seed_set: &HashSet<CellCoord>,
+        worklist: &mut VecDeque<CellCoord>,
+        queued: &mut HashSet<CellCoord>,
+        evaluated_this_pass: &mut HashSet<CellCoord>,
+        requeue_counts: &mut HashMap<CellCoord, u8>,
+        circular_set: &HashSet<CellCoord>,
+        overlay_values: &mut HashMap<CellCoord, EvalScalar>,
+        changed_set: &mut HashSet<CellCoord>,
+    ) {
+        let was_initial = self
+            .formulas
+            .get(&fid)
+            .is_some_and(|e| e.needs_initial_eval);
+        let was_circular = self.active_circulars.contains(&anchor);
+        let is_circular = matches!(outcome, EvaluatedOutcome::Circular);
+        if let Some(entry_mut) = self.formulas.get_mut(&fid) {
+            entry_mut.needs_initial_eval = false;
+            entry_mut.last_was_dynamic_array = matches!(outcome, EvaluatedOutcome::DynamicArray(_))
+                || entry_mut.ast.is_static_dynamic_array();
+        }
+
+        if is_circular {
+            self.active_circulars.insert(anchor);
+        } else {
+            self.active_circulars.remove(&anchor);
+        }
+
+        let old_anchor_val = wb
+            .sheet(anchor.sheet)
+            .map_or(CellValue::Empty, |s| s.get_value(anchor.row, anchor.col));
+        let old_spill_dims = self.spills.get(&anchor).and_then(|sp| sp.spill_dims);
+        let old_ghosts: Vec<(CellCoord, CellValue)> = self
+            .spills
+            .get(&anchor)
+            .map(|sp| sp.ghost_cells.clone())
+            .unwrap_or_default();
+        let old_spill_rect = self.active_spill_rect_for_eval(wb, anchor);
+
+        let cleared_ghost_coords = self.clear_spill_of_anchor(wb, anchor, seed_set);
+        let mut modified_coords: Vec<CellCoord> = Vec::new();
+        let mut released_circular_ghosts: Vec<CellCoord> = Vec::new();
+
+        match outcome {
+            EvaluatedOutcome::Circular => {
+                // Retain historical ghost spill footprint for `anchor` across `#CALC!` turns using
+                // relative `(dr, dc)` offsets so row/col insertions between `anchor` and former ghost
+                // cells break the cycle cleanly instead of trapping shifted `RowId`/`ColId`s!
+                let mut retained_slots: Vec<CircularGhostSlot> = Vec::new();
+                if let Some((sr, sc)) = old_spill_dims {
+                    if sr > 1 || sc > 1 {
+                        if let Some(sheet) = wb.sheet(anchor.sheet) {
+                            if let (Some(avr), Some(avc)) = (
+                                sheet.rows.index_of(anchor.row),
+                                sheet.cols.index_of(anchor.col),
+                            ) {
+                                for dr in 0..sr {
+                                    for dc in 0..sc {
+                                        if dr == 0 && dc == 0 {
+                                            continue;
+                                        }
+                                        let Some(vr) = avr.checked_add(dr) else {
+                                            continue;
+                                        };
+                                        let Some(vc) = avc.checked_add(dc) else {
+                                            continue;
+                                        };
+                                        if let Some((rid, cid)) = sheet.cell_ids_at(vr, vc) {
+                                            let gc = CellCoord::new(anchor.sheet, rid, cid);
+                                            if sheet.get_formula(rid, cid).is_none()
+                                                && !self.cell_to_fid.contains_key(&gc)
+                                                && sheet.get_value(rid, cid).is_empty()
+                                                && self
+                                                    .spill_owners
+                                                    .get(&gc)
+                                                    .map_or(true, |&ow| ow == anchor)
+                                            {
+                                                retained_slots.push(CircularGhostSlot {
+                                                    coord: gc,
+                                                    dr,
+                                                    dc,
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if !old_ghosts.is_empty() {
+                    if let Some(sheet) = wb.sheet(anchor.sheet) {
+                        if let (Some(avr), Some(avc)) = (
+                            sheet.rows.index_of(anchor.row),
+                            sheet.cols.index_of(anchor.col),
+                        ) {
+                            for &(gc, _) in &old_ghosts {
+                                if let (Some(vr), Some(vc)) =
+                                    (sheet.rows.index_of(gc.row), sheet.cols.index_of(gc.col))
+                                {
+                                    if vr >= avr
+                                        && vc >= avc
+                                        && (vr != avr || vc != avc)
+                                        && sheet.get_formula(gc.row, gc.col).is_none()
+                                        && !self.cell_to_fid.contains_key(&gc)
+                                        && sheet.get_value(gc.row, gc.col).is_empty()
+                                        && self
+                                            .spill_owners
+                                            .get(&gc)
+                                            .map_or(true, |&ow| ow == anchor)
+                                    {
+                                        retained_slots.push(CircularGhostSlot {
+                                            coord: gc,
+                                            dr: vr - avr,
+                                            dc: vc - avc,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(existing) = self.circular_spill_ghosts.get(&anchor).cloned() {
+                    if let Some(sheet) = wb.sheet(anchor.sheet) {
+                        if let (Some(avr), Some(avc)) = (
+                            sheet.rows.index_of(anchor.row),
+                            sheet.cols.index_of(anchor.col),
+                        ) {
+                            for slot in existing {
+                                let gc = slot.coord;
+                                if sheet.rows.index_of(gc.row) == avr.checked_add(slot.dr)
+                                    && sheet.cols.index_of(gc.col) == avc.checked_add(slot.dc)
+                                    && sheet.get_formula(gc.row, gc.col).is_none()
+                                    && !self.cell_to_fid.contains_key(&gc)
+                                    && sheet.get_value(gc.row, gc.col).is_empty()
+                                    && self
+                                        .spill_owners
+                                        .get(&gc)
+                                        .map_or(true, |&ow| ow == anchor)
+                                {
+                                    retained_slots.push(slot);
+                                }
+                            }
+                        }
+                    }
+                }
+                self.clear_circular_spill_of_anchor(anchor);
+                if !retained_slots.is_empty() {
+                    for &slot in &retained_slots {
+                        self.circular_spill_owners
+                            .insert(slot.coord, (anchor, slot.dr, slot.dc));
+                    }
+                    self.circular_spill_ghosts.insert(anchor, retained_slots);
+                }
+
+                let err_cv = CellValue::Error(CellError::Calc);
+                if let Some(sheet) = wb.sheet_mut(anchor.sheet) {
+                    sheet.set_formula(anchor.row, anchor.col, Some(fid));
+                    sheet.set_value(anchor.row, anchor.col, err_cv.clone());
+                }
+                overlay_values.insert(anchor, EvalScalar::Error(CellError::Calc));
+                self.spills.remove(&anchor);
+                if old_anchor_val != err_cv || was_initial {
+                    modified_coords.push(anchor);
+                }
+                for (gc, _) in cleared_ghost_coords {
+                    overlay_values.insert(gc, EvalScalar::Empty);
+                    modified_coords.push(gc);
+                }
+            }
+            EvaluatedOutcome::Scalar(scalar) => {
+                released_circular_ghosts = self.clear_circular_spill_of_anchor(anchor);
+                let new_cv = scalar.clone().into_cell_value(wb);
+                if let Some(sheet) = wb.sheet_mut(anchor.sheet) {
+                    sheet.set_formula(anchor.row, anchor.col, Some(fid));
+                    sheet.set_value(anchor.row, anchor.col, new_cv.clone());
+                }
+                overlay_values.insert(anchor, scalar);
+                let is_static_da = self
+                    .formulas
+                    .get(&fid)
+                    .is_some_and(|e| e.ast.is_static_dynamic_array());
+                if is_static_da {
+                    self.spills.insert(
+                        anchor,
+                        SpillEntry {
+                            attempted_rect: None,
+                            spill_dims: Some((1, 1)),
+                            ghost_cells: Vec::new(),
+                            blocked_cells: Vec::new(),
+                            is_dynamic_result: true,
+                        },
+                    );
+                } else {
+                    self.spills.remove(&anchor);
+                }
+                if old_anchor_val != new_cv {
+                    modified_coords.push(anchor);
+                }
+                for (gc, old_gv) in cleared_ghost_coords {
+                    overlay_values.insert(gc, EvalScalar::Empty);
+                    if !old_gv.is_empty() {
+                        modified_coords.push(gc);
+                    }
+                }
+            }
+            EvaluatedOutcome::DynamicArray(arr) => {
+                released_circular_ghosts = self.clear_circular_spill_of_anchor(anchor);
+                self.apply_dynamic_array_spill(
+                    wb,
+                    anchor,
+                    fid,
+                    arr,
+                    &old_anchor_val,
+                    &old_ghosts,
+                    cleared_ghost_coords,
+                    overlay_values,
+                    &mut modified_coords,
+                );
+            }
+        }
+
+        let new_spill_rect = self.active_spill_rect_for_eval(wb, anchor);
+        let spill_shape_changed = old_spill_rect != new_spill_rect;
+
+        let exited_cycle = was_circular && !is_circular;
+
+        // Value-Equality Propagation Pruning!
+        if modified_coords.is_empty()
+            && !spill_shape_changed
+            && !exited_cycle
+            && released_circular_ghosts.is_empty()
+        {
+            return;
+        }
+
+        let mut try_wake_or_requeue = |dep: CellCoord, from_coord: CellCoord| {
+            if (dep == anchor && from_coord == anchor) || circular_set.contains(&dep) {
+                return;
+            }
+            if !evaluated_this_pass.contains(&dep) {
+                if queued.insert(dep) {
+                    worklist.push_back(dep);
+                }
+            } else {
+                let cnt = requeue_counts.entry(dep).or_insert(0);
+                if *cnt < MAX_REQUEUES_PER_CELL_PER_PASS {
+                    *cnt += 1;
+                    evaluated_this_pass.remove(&dep);
+                    queued.insert(dep);
+                    worklist.push_back(dep);
+                }
+            }
+        };
+
+        for &mc in &modified_coords {
+            self.sync_cached_row_mutation(wb, mc.sheet, mc.row);
+            changed_set.insert(mc);
+            let mut next_deps = VecDeque::new();
+            let mut next_set = HashSet::new();
+            self.collect_direct_dependents_of_cell(wb, mc, &mut next_deps, &mut next_set);
+            for dep in next_deps {
+                try_wake_or_requeue(dep, mc);
+            }
+        }
+
+        if exited_cycle && !modified_coords.contains(&anchor) {
+            let mut next_deps = VecDeque::new();
+            let mut next_set = HashSet::new();
+            self.collect_formula_output_dependents(wb, anchor, &mut next_deps, &mut next_set);
+            for dep in next_deps {
+                try_wake_or_requeue(dep, anchor);
+            }
+        }
+
+        for rgc in &released_circular_ghosts {
+            if !modified_coords.contains(rgc) {
+                let mut next_deps = VecDeque::new();
+                let mut next_set = HashSet::new();
+                self.collect_direct_dependents_of_cell(wb, *rgc, &mut next_deps, &mut next_set);
+                for dep in next_deps {
+                    try_wake_or_requeue(dep, *rgc);
+                }
+            }
+        }
+
+        // Wake `A1#` spill dependents whenever `spill_shape_changed` OR ANY cell in the spilled range
+        // (`anchor` OR any `ghost_cell`!) modified its value!
+        if spill_shape_changed || !modified_coords.is_empty() || exited_cycle {
+            if let Some(sp_deps) = self.spill_dependents.get(&anchor).cloned() {
+                for dep in sp_deps {
+                    try_wake_or_requeue(dep, anchor);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_dynamic_array_spill(
+        &mut self,
+        wb: &mut Workbook,
+        anchor: CellCoord,
+        fid: FormulaId,
+        arr: Array2D,
+        old_anchor_val: &CellValue,
+        old_ghosts: &[(CellCoord, CellValue)],
+        cleared_ghosts: Vec<(CellCoord, CellValue)>,
+        overlay_values: &mut HashMap<CellCoord, EvalScalar>,
+        modified_coords: &mut Vec<CellCoord>,
+    ) {
+        let Some((vr, vc)) = wb
+            .sheet(anchor.sheet)
+            .and_then(|s| Some((s.rows.index_of(anchor.row)?, s.cols.index_of(anchor.col)?)))
+        else {
+            return;
+        };
+
+        let end_row_u64 = (vr as u64) + (arr.rows as u64);
+        let end_col_u64 = (vc as u64) + (arr.cols as u64);
+
+        if end_row_u64 > EXCEL_MAX_ROWS as u64 || end_col_u64 > EXCEL_MAX_COLS as u64 {
+            let err_cv = CellValue::Error(CellError::Spill);
+            if let Some(sheet) = wb.sheet_mut(anchor.sheet) {
+                sheet.set_formula(anchor.row, anchor.col, Some(fid));
+                sheet.set_value(anchor.row, anchor.col, err_cv.clone());
+            }
+            overlay_values.insert(anchor, EvalScalar::Error(CellError::Spill));
+            self.spills.insert(
+                anchor,
+                SpillEntry {
+                    attempted_rect: None,
+                    spill_dims: None,
+                    ghost_cells: Vec::new(),
+                    blocked_cells: vec![anchor],
+                    is_dynamic_result: true,
+                },
+            );
+            if *old_anchor_val != err_cv {
+                modified_coords.push(anchor);
+            }
+            for (gc, old_gv) in cleared_ghosts {
+                overlay_values.insert(gc, EvalScalar::Empty);
+                if !old_gv.is_empty() {
+                    modified_coords.push(gc);
+                }
+            }
+            return;
+        }
+
+        let bot_row = (end_row_u64 - 1) as u32;
+        let right_col = (end_col_u64 - 1) as u32;
+        let target_rect = VisualRect {
+            top_row: vr,
+            left_col: vc,
+            bottom_row: bot_row,
+            right_col,
+        };
+
+        if let Some(sheet) = wb.sheet_mut(anchor.sheet) {
+            let _ = sheet.ensure_grid_size(bot_row + 1, right_col + 1);
+        }
+
+        let mut blockers: Vec<CellCoord> = Vec::new();
+        if !target_rect.is_single_cell() {
+            if let Some(sheet) = wb.sheet(anchor.sheet) {
+                for (m, m_rect) in sheet.active_merges() {
+                    if m_rect.intersects(target_rect) {
+                        blockers.push(CellCoord::new(anchor.sheet, m.top_row, m.left_col));
+                    }
+                }
+                for r_off in 0..(arr.rows as u32) {
+                    for c_off in 0..(arr.cols as u32) {
+                        if r_off == 0 && c_off == 0 {
+                            continue;
+                        }
+                        let tr = vr + r_off;
+                        let tc = vc + c_off;
+                        if let Some((rid, cid)) = sheet.cell_ids_at(tr, tc) {
+                            let coord = CellCoord::new(anchor.sheet, rid, cid);
+                            let view = sheet.get_cell(rid, cid);
+                            let has_other_formula =
+                                view.formula.is_some() || self.cell_to_fid.contains_key(&coord);
+                            let has_other_spill = self
+                                .spill_owners
+                                .get(&coord)
+                                .is_some_and(|&ow| ow != anchor);
+                            if (!view.value.is_empty() || has_other_formula || has_other_spill)
+                                && !blockers.contains(&coord)
+                            {
+                                blockers.push(coord);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !blockers.is_empty() {
+            let err_cv = CellValue::Error(CellError::Spill);
+            if let Some(sheet) = wb.sheet_mut(anchor.sheet) {
+                sheet.set_formula(anchor.row, anchor.col, Some(fid));
+                sheet.set_value(anchor.row, anchor.col, err_cv.clone());
+            }
+            overlay_values.insert(anchor, EvalScalar::Error(CellError::Spill));
+            self.spills.insert(
+                anchor,
+                SpillEntry {
+                    attempted_rect: Some(target_rect),
+                    spill_dims: None,
+                    ghost_cells: Vec::new(),
+                    blocked_cells: blockers,
+                    is_dynamic_result: true,
+                },
+            );
+            if *old_anchor_val != err_cv {
+                modified_coords.push(anchor);
+            }
+            for (gc, old_gv) in cleared_ghosts {
+                overlay_values.insert(gc, EvalScalar::Empty);
+                if !old_gv.is_empty() {
+                    modified_coords.push(gc);
+                }
+            }
+            return;
+        }
+
+        let old_ghost_map: HashMap<CellCoord, CellValue> = old_ghosts.iter().cloned().collect();
+        let mut new_ghosts: Vec<(CellCoord, CellValue)> =
+            Vec::with_capacity(arr.values.len().saturating_sub(1));
+
+        let top_left_scalar = arr.get(0, 0).clone();
+        let anchor_scalar = if top_left_scalar.is_empty() {
+            EvalScalar::Number(0.0)
+        } else {
+            top_left_scalar
+        };
+        let anchor_cv = anchor_scalar.clone().into_cell_value(wb);
+        if let Some(sheet) = wb.sheet_mut(anchor.sheet) {
+            sheet.set_formula(anchor.row, anchor.col, Some(fid));
+            sheet.set_value(anchor.row, anchor.col, anchor_cv.clone());
+        }
+        overlay_values.insert(anchor, anchor_scalar);
+        if *old_anchor_val != anchor_cv {
+            modified_coords.push(anchor);
+        }
+
+        for r in 0..arr.rows {
+            for c in 0..arr.cols {
+                if r == 0 && c == 0 {
+                    continue;
+                }
+                let raw_sc = arr.get(r, c).clone();
+                let sc = if raw_sc.is_empty() {
+                    EvalScalar::Number(0.0)
+                } else {
+                    raw_sc
+                };
+                let cv = sc.clone().into_cell_value(wb);
+                if let Some(sheet) = wb.sheet_mut(anchor.sheet) {
+                    if let Some((rid, cid)) = sheet.cell_ids_at(vr + r as u32, vc + c as u32) {
+                        let g_coord = CellCoord::new(anchor.sheet, rid, cid);
+                        sheet.set_value(rid, cid, cv.clone());
+                        overlay_values.insert(g_coord, sc);
+                        self.spill_owners.insert(g_coord, anchor);
+                        if old_ghost_map.get(&g_coord) != Some(&cv) {
+                            modified_coords.push(g_coord);
+                        }
+                        if self
+                            .circular_spill_owners
+                            .get(&g_coord)
+                            .is_some_and(|&(ow, _, _)| ow != anchor)
+                        {
+                            self.circular_spill_owners.remove(&g_coord);
+                        }
+                        new_ghosts.push((g_coord, cv));
+                    }
+                }
+            }
+        }
+
+        let new_ghost_coords: HashSet<CellCoord> = new_ghosts.iter().map(|(c, _)| *c).collect();
+        for (gc, old_gv) in cleared_ghosts {
+            if !new_ghost_coords.contains(&gc) {
+                overlay_values.insert(gc, EvalScalar::Empty);
+                if !old_gv.is_empty() {
+                    modified_coords.push(gc);
+                }
+            }
+        }
+
+        self.spills.insert(
+            anchor,
+            SpillEntry {
+                attempted_rect: None,
+                spill_dims: Some((arr.rows as u32, arr.cols as u32)),
+                ghost_cells: new_ghosts,
+                blocked_cells: Vec::new(),
+                is_dynamic_result: true,
+            },
+        );
+    }
+
+    fn clear_spill_of_anchor(
+        &mut self,
+        wb: &mut Workbook,
+        anchor: CellCoord,
+        seed_set: &HashSet<CellCoord>,
+    ) -> Vec<(CellCoord, CellValue)> {
+        let Some(sp) = self.spills.get_mut(&anchor) else {
+            return Vec::new();
+        };
+        let old_ghosts = std::mem::take(&mut sp.ghost_cells);
+        let mut cleared = Vec::with_capacity(old_ghosts.len());
+
+        for (g_coord, ghost_val) in old_ghosts {
+            if self.spill_owners.get(&g_coord) == Some(&anchor) {
+                self.spill_owners.remove(&g_coord);
+            }
+            let Some(sheet) = wb.sheet_mut(g_coord.sheet) else {
+                continue;
+            };
+            let current_val = sheet.get_value(g_coord.row, g_coord.col);
+            let has_formula = sheet.get_formula(g_coord.row, g_coord.col).is_some()
+                || self.cell_to_fid.contains_key(&g_coord);
+            let user_edited_same_val = seed_set.contains(&g_coord) && !current_val.is_empty();
+
+            if !has_formula && current_val == ghost_val && !user_edited_same_val {
+                sheet.set_value(g_coord.row, g_coord.col, CellValue::Empty);
+                cleared.push((g_coord, ghost_val));
+            }
+        }
+        cleared
+    }
+
+    fn reconcile_spill_edits(
+        &mut self,
+        wb: &mut Workbook,
+        seed_set: &HashSet<CellCoord>,
+        worklist: &mut VecDeque<CellCoord>,
+        queued: &mut HashSet<CellCoord>,
+    ) {
+        let mut dirty_anchors = Vec::new();
+        for (&anchor, sp) in &mut self.spills {
+            let Some(sheet) = wb.sheet(anchor.sheet) else {
+                continue;
+            };
+            let mut tampered = false;
+            sp.ghost_cells.retain(|(g_coord, ghost_val)| {
+                let cur_val = sheet.get_value(g_coord.row, g_coord.col);
+                let has_formula = sheet.get_formula(g_coord.row, g_coord.col).is_some()
+                    || self.cell_to_fid.contains_key(g_coord);
+                let user_edited = (seed_set.contains(g_coord) && !cur_val.is_empty())
+                    || has_formula
+                    || cur_val != *ghost_val;
+                if user_edited {
+                    self.spill_owners.remove(g_coord);
+                    tampered = true;
+                    false
+                } else {
+                    true
+                }
+            });
+            if tampered {
+                dirty_anchors.push(anchor);
+                continue;
+            }
+
+            if !sp.blocked_cells.is_empty() {
+                let obstacle_changed = sp.blocked_cells.iter().any(|bc| {
+                    seed_set.contains(bc)
+                        || (sheet.get_value(bc.row, bc.col).is_empty()
+                            && sheet.get_formula(bc.row, bc.col).is_none()
+                            && !self.cell_to_fid.contains_key(bc))
+                }) || sp.attempted_rect.is_some_and(|rect| {
+                    seed_set.iter().any(|sc| {
+                        sc.sheet == anchor.sheet
+                            && sheet
+                                .rows
+                                .index_of(sc.row)
+                                .zip(sheet.cols.index_of(sc.col))
+                                .is_some_and(|(vr, vc)| rect.contains(vr, vc))
+                    })
+                });
+                if obstacle_changed {
+                    dirty_anchors.push(anchor);
+                }
+            }
+        }
+
+        let circ_anchors: Vec<CellCoord> = self.circular_spill_ghosts.keys().copied().collect();
+        for anchor in circ_anchors {
+            let anchor_pos = wb.sheet(anchor.sheet).and_then(|s| {
+                Some((
+                    s.rows.index_of(anchor.row)?,
+                    s.cols.index_of(anchor.col)?,
+                ))
+            });
+            let Some((avr, avc)) = anchor_pos else {
+                let old_coords = self.clear_circular_spill_of_anchor(anchor);
+                self.pending_wake_coords.extend(old_coords);
+                continue;
+            };
+
+            if let Some(slots) = self.circular_spill_ghosts.get(&anchor) {
+                let mut need_r = 0u32;
+                let mut need_c = 0u32;
+                for slot in slots {
+                    if let (Some(vr), Some(vc)) = (avr.checked_add(slot.dr), avc.checked_add(slot.dc))
+                    {
+                        if vr < EXCEL_MAX_ROWS && vc < EXCEL_MAX_COLS {
+                            need_r = need_r.max(vr + 1);
+                            need_c = need_c.max(vc + 1);
+                        }
+                    }
+                }
+                if need_r > 0 || need_c > 0 {
+                    if let Some(sheet_mut) = wb.sheet_mut(anchor.sheet) {
+                        let _ = sheet_mut.ensure_grid_size(need_r, need_c);
+                    }
+                }
+            }
+
+            let Some(sheet) = wb.sheet(anchor.sheet) else {
+                continue;
+            };
+            let Some(mut slots) = self.circular_spill_ghosts.remove(&anchor) else {
+                continue;
+            };
+            // Phase 1: Detach all old `(coord -> anchor)` entries first so in-place shifts
+            // (e.g. `remove_row_at` shifting `dr = 2` up into `dr = 1`) never alias or clobber!
+            for s in &slots {
+                if self
+                    .circular_spill_owners
+                    .get(&s.coord)
+                    .is_some_and(|&(ow, _, _)| ow == anchor)
+                {
+                    self.circular_spill_owners.remove(&s.coord);
+                }
+            }
+
+            let mut tampered = false;
+            // Phase 2: Re-resolve every `(dr, dc)` offset at `(avr + dr, avc + dc)`.
+            slots.retain_mut(|slot| {
+                let old_gc = slot.coord;
+                let (Some(vr), Some(vc)) = (avr.checked_add(slot.dr), avc.checked_add(slot.dc))
+                else {
+                    self.pending_wake_coords.insert(old_gc);
+                    tampered = true;
+                    return false;
+                };
+                if vr >= EXCEL_MAX_ROWS || vc >= EXCEL_MAX_COLS {
+                    self.pending_wake_coords.insert(old_gc);
+                    tampered = true;
+                    return false;
+                }
+                let Some((rid, cid)) = sheet.cell_ids_at(vr, vc) else {
+                    self.pending_wake_coords.insert(old_gc);
+                    tampered = true;
+                    return false;
+                };
+                let cur_gc = CellCoord::new(anchor.sheet, rid, cid);
+                let cur_val = sheet.get_value(rid, cid);
+                let has_formula = sheet.get_formula(rid, cid).is_some()
+                    || self.cell_to_fid.contains_key(&cur_gc);
+                let other_spill = self
+                    .spill_owners
+                    .get(&cur_gc)
+                    .is_some_and(|&ow| ow != anchor);
+                if has_formula || !cur_val.is_empty() || other_spill {
+                    if cur_gc != old_gc {
+                        self.pending_wake_coords.insert(old_gc);
+                    }
+                    tampered = true;
+                    false
+                } else {
+                    if cur_gc != old_gc {
+                        self.pending_wake_coords.insert(old_gc);
+                        self.pending_wake_coords.insert(cur_gc);
+                        slot.coord = cur_gc;
+                        tampered = true;
+                    }
+                    true
+                }
+            });
+
+            // Phase 3: Re-attach all surviving `(coord -> (anchor, dr, dc))` entries cleanly.
+            if !slots.is_empty() {
+                for &s in &slots {
+                    self.circular_spill_owners
+                        .insert(s.coord, (anchor, s.dr, s.dc));
+                }
+                self.circular_spill_ghosts.insert(anchor, slots);
+            }
+            if tampered && !dirty_anchors.contains(&anchor) {
+                dirty_anchors.push(anchor);
+            }
+        }
+
+        for anchor in dirty_anchors {
+            if self.cell_to_fid.contains_key(&anchor) && queued.insert(anchor) {
+                worklist.push_back(anchor);
+            }
+        }
+    }
+
+    fn collect_direct_dependents_of_cell(
+        &self,
+        wb: &Workbook,
+        cell: CellCoord,
+        out_q: &mut VecDeque<CellCoord>,
+        out_set: &mut HashSet<CellCoord>,
+    ) {
+        let mut push = |dep: CellCoord| {
+            if self.cell_to_fid.contains_key(&dep) && out_set.insert(dep) {
+                out_q.push_back(dep);
+            }
+        };
+
+        if let Some(pts) = self.point_dependents.get(&cell) {
+            for &dep in pts {
+                push(dep);
+            }
+        }
+        if let Some(sps) = self.spill_dependents.get(&cell) {
+            for &dep in sps {
+                push(dep);
+            }
+        }
+
+        let pos_opt = wb
+            .sheet(cell.sheet)
+            .and_then(|s| Some((s, s.rows.index_of(cell.row)?, s.cols.index_of(cell.col)?)));
+
+        if let Some(watchers) = self.range_watchers.get(&cell.sheet) {
+            match pos_opt {
+                Some((sheet, vr, vc)) => {
+                    for (dep, wr) in watchers {
+                        match wr.resolve(sheet) {
+                            Some(rect) if rect.contains(vr, vc) => push(*dep),
+                            None => push(*dep),
+                            _ => {}
+                        }
+                    }
+                }
+                None => {
+                    for (dep, _) in watchers {
+                        push(*dep);
+                    }
+                }
+            }
+        }
+
+        if let Some(dyn_ws) = self.dynamic_watchers.get(&cell.sheet) {
+            match pos_opt {
+                Some((_, vr, vc)) => {
+                    for &(dep, rect) in dyn_ws {
+                        if rect.contains(vr, vc) {
+                            push(dep);
+                        }
+                    }
+                }
+                None => {
+                    for &(dep, _) in dyn_ws {
+                        push(dep);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Collects all direct dependents of `cell` AND, if `cell` owns spilled ghost cells
+    /// (currently active in `spills` or preserved in `circular_spill_ghosts`), all direct
+    /// dependents of `cell`'s ghost cells using bounding-rectangle intersection in `O(watchers)`.
+    fn collect_formula_output_dependents(
+        &self,
+        wb: &Workbook,
+        cell: CellCoord,
+        out_q: &mut VecDeque<CellCoord>,
+        out_set: &mut HashSet<CellCoord>,
+    ) {
+        self.collect_direct_dependents_of_cell(wb, cell, out_q, out_set);
+
+        let active_ghosts = self
+            .spills
+            .get(&cell)
+            .map(|sp| sp.ghost_cells.as_slice())
+            .unwrap_or(&[]);
+        let circ_ghosts = self
+            .circular_spill_ghosts
+            .get(&cell)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        if active_ghosts.is_empty() && circ_ghosts.is_empty() {
+            return;
+        }
+
+        let mut push = |dep: CellCoord| {
+            if self.cell_to_fid.contains_key(&dep) && out_set.insert(dep) {
+                out_q.push_back(dep);
+            }
+        };
+
+        let sheet_opt = wb.sheet(cell.sheet);
+        let mut bbox: Option<VisualRect> = None;
+        let mut extend_bbox = |gc: CellCoord| {
+            if let Some(pts) = self.point_dependents.get(&gc) {
+                for &dep in pts {
+                    push(dep);
+                }
+            }
+            if let Some(st) = sheet_opt {
+                if let (Some(vr), Some(vc)) = (st.rows.index_of(gc.row), st.cols.index_of(gc.col)) {
+                    bbox = Some(match bbox {
+                        None => VisualRect {
+                            top_row: vr,
+                            left_col: vc,
+                            bottom_row: vr,
+                            right_col: vc,
+                        },
+                        Some(b) => VisualRect {
+                            top_row: b.top_row.min(vr),
+                            left_col: b.left_col.min(vc),
+                            bottom_row: b.bottom_row.max(vr),
+                            right_col: b.right_col.max(vc),
+                        },
+                    });
+                }
+            }
+        };
+
+        for &(gc, _) in active_ghosts {
+            extend_bbox(gc);
+        }
+        if let Some(st) = sheet_opt {
+            if let (Some(avr), Some(avc)) = (
+                st.rows.index_of(cell.row),
+                st.cols.index_of(cell.col),
+            ) {
+                for slot in circ_ghosts {
+                    if st.rows.index_of(slot.coord.row) == avr.checked_add(slot.dr)
+                        && st.cols.index_of(slot.coord.col) == avc.checked_add(slot.dc)
+                    {
+                        extend_bbox(slot.coord);
+                    }
+                }
+            }
+        } else {
+            for slot in circ_ghosts {
+                extend_bbox(slot.coord);
+            }
+        }
+
+        if let (Some(st), Some(ghost_rect)) = (sheet_opt, bbox) {
+            if let Some(watchers) = self.range_watchers.get(&cell.sheet) {
+                for (dep, wr) in watchers {
+                    match wr.resolve(st) {
+                        Some(rect) if rect.intersects(ghost_rect) => push(*dep),
+                        None => push(*dep),
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(dyn_ws) = self.dynamic_watchers.get(&cell.sheet) {
+                for &(dep, rect) in dyn_ws {
+                    if rect.intersects(ghost_rect) {
+                        push(dep);
+                    }
+                }
+            }
+        }
+    }
+
+    fn effective_spill_rect_for_deps(
+        &self,
+        wb: &Workbook,
+        anchor: CellCoord,
+    ) -> Option<VisualRect> {
+        if let Some(rect) = self.active_spill_rect_for_eval(wb, anchor) {
+            return Some(rect);
+        }
+        let ghosts = self.circular_spill_ghosts.get(&anchor)?;
+        let sheet = wb.sheet(anchor.sheet)?;
+        let avr = sheet.rows.index_of(anchor.row)?;
+        let avc = sheet.cols.index_of(anchor.col)?;
+        let mut min_r = avr;
+        let mut max_r = avr;
+        let mut min_c = avc;
+        let mut max_c = avc;
+        for slot in ghosts {
+            if let (Some(gr), Some(gc_v)) = (
+                sheet.rows.index_of(slot.coord.row),
+                sheet.cols.index_of(slot.coord.col),
+            ) {
+                if avr.checked_add(slot.dr) == Some(gr) && avc.checked_add(slot.dc) == Some(gc_v) {
+                    min_r = min_r.min(gr);
+                    max_r = max_r.max(gr);
+                    min_c = min_c.min(gc_v);
+                    max_c = max_c.max(gc_v);
+                }
+            }
+        }
+        Some(VisualRect {
+            top_row: min_r,
+            left_col: min_c,
+            bottom_row: max_r,
+            right_col: max_c,
+        })
+    }
+
+    fn queued_precedents_of(
+        &self,
+        wb: &Workbook,
+        fid: FormulaId,
+        queued: &HashSet<CellCoord>,
+        evaluated: &HashSet<CellCoord>,
+    ) -> Vec<CellCoord> {
+        let Some(entry) = self.formulas.get(&fid) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut add = |c: CellCoord| {
+            if c != entry.owner
+                && queued.contains(&c)
+                && !evaluated.contains(&c)
+                && !out.contains(&c)
+            {
+                out.push(c);
+            }
+        };
+
+        for &pt in &entry.static_point_precedents {
+            add(pt);
+            if let Some(spill_anchor) = self.effective_spill_owner_coord(wb, pt) {
+                add(spill_anchor);
+            }
+        }
+        for &sp in &entry.static_spill_precedents {
+            add(sp);
+        }
+        for &sp in &entry.dynamic_spill_precedents {
+            add(sp);
+        }
+
+        if !entry.static_range_precedents.is_empty() || !entry.dynamic_precedents.is_empty() {
+            for &q in queued {
+                if q == entry.owner || evaluated.contains(&q) {
+                    continue;
+                }
+                let Some(q_sheet) = wb.sheet(q.sheet) else {
+                    continue;
+                };
+                let Some((q_vr, q_vc)) = q_sheet
+                    .rows
+                    .index_of(q.row)
+                    .zip(q_sheet.cols.index_of(q.col))
+                else {
+                    continue;
+                };
+                let q_rect = self.effective_spill_rect_for_deps(wb, q).unwrap_or(VisualRect {
+                    top_row: q_vr,
+                    left_col: q_vc,
+                    bottom_row: q_vr,
+                    right_col: q_vc,
+                });
+
+                for (sid, wr) in &entry.static_range_precedents {
+                    if *sid == q.sheet {
+                        if let Some(rect) = wr.resolve(q_sheet) {
+                            if rect.intersects(q_rect) {
+                                add(q);
+                            }
+                        }
+                    }
+                }
+                for d in &entry.dynamic_precedents {
+                    if d.sheet == q.sheet && d.rect.intersects(q_rect) {
+                        add(q);
+                    }
+                }
+            }
+        }
+
+        out
+    }
+
+    fn upgrade_pending_tail_bindings(&mut self, wb: &mut Workbook) {
+        let mut required_sizes: HashMap<SheetId, (u32, u32)> = HashMap::new();
+        for entry in self.formulas.values() {
+            collect_pending_tail_bounds(wb, entry.owner.sheet, &entry.ast, &mut required_sizes);
+        }
+        for (sid, (min_r, min_c)) in required_sizes {
+            if let Some(sheet) = wb.sheet_mut(sid) {
+                let _ = sheet.ensure_grid_size(
+                    min_r.min(EXCEL_MAX_ROWS),
+                    min_c.min(EXCEL_MAX_COLS),
+                );
+            }
+        }
+
+        let fids: Vec<FormulaId> = self.formulas.keys().copied().collect();
+        for fid in fids {
+            let mut changed = false;
+            let owner = self.formulas[&fid].owner;
+            let mut ast_clone = self.formulas[&fid].ast.clone();
+            upgrade_ast_axes(wb, owner.sheet, &mut ast_clone, &mut changed);
+            if changed {
+                self.replace_entry_ast_and_static_edges(wb, fid, ast_clone);
+            }
+        }
+    }
+}
+
+fn mark_active_stack_cycles(
+    active_stack: &[CellCoord],
+    cycle_targets: &[CellCoord],
+    circular_set: &mut HashSet<CellCoord>,
+) -> bool {
+    let mut hit = false;
+    for ct in cycle_targets {
+        if let Some(pos) = active_stack.iter().position(|c| c == ct) {
+            for &member in &active_stack[pos..] {
+                circular_set.insert(member);
+            }
+            hit = true;
+        }
+    }
+    hit
+}
+
+fn classify_finalized_value(val: EvalValue) -> EvaluatedOutcome {
+    match val {
+        EvalValue::Omitted => EvaluatedOutcome::Scalar(EvalScalar::Number(0.0)),
+        EvalValue::Scalar(s) => {
+            if s.is_empty() {
+                EvaluatedOutcome::Scalar(EvalScalar::Number(0.0))
+            } else {
+                EvaluatedOutcome::Scalar(s)
+            }
+        }
+        EvalValue::Callable(_) => EvaluatedOutcome::Scalar(EvalScalar::Error(CellError::Calc)),
+        EvalValue::Array(arr) => EvaluatedOutcome::DynamicArray(arr),
+        EvalValue::Reference(_) => EvaluatedOutcome::Scalar(EvalScalar::Error(CellError::Value)),
+    }
+}
+
+fn resolve_local_sheet_id(
+    wb: &Workbook,
+    owner_sheet: SheetId,
+    sheet: &BoundSheet,
+) -> Option<SheetId> {
+    match sheet {
+        BoundSheet::Current => Some(owner_sheet),
+        BoundSheet::Local(sid) => wb.sheet(*sid).map(|_| *sid),
+        BoundSheet::Named(name) => wb.sheet_id_by_name(name),
+    }
+}
+
+/// Iteratively collects static cell/range/spill precedents from `root_ast` (0 call-stack recursion).
+fn collect_static_precedents(
+    wb: &Workbook,
+    root_owner_sheet: SheetId,
+    root_ast: &ExprAst,
+    points: &mut Vec<CellCoord>,
+    ranges: &mut Vec<(SheetId, WatchedBoundRange)>,
+    spills: &mut Vec<CellCoord>,
+) {
+    let mut owned_defs: Vec<ExprAst> = Vec::new();
+    let mut visited_names: HashSet<(SheetId, String)> = HashSet::new();
+    let mut stack: Vec<(SheetId, *const ExprAst)> = vec![(root_owner_sheet, root_ast as *const _)];
+
+    // Safe without `unsafe`: instead of raw pointers into `owned_defs`, process a queue of `(SheetId, &ExprAst)`
+    // per tree level, pushing any parsed DefinedName ASTs into a secondary queue!
+    let _ = (&mut owned_defs, &mut stack);
+    let mut def_queue: VecDeque<(SheetId, ExprAst)> = VecDeque::new();
+
+    let mut walk_tree = |owner_sheet: SheetId,
+                         tree: &ExprAst,
+                         def_q: &mut VecDeque<(SheetId, ExprAst)>| {
+        let mut nodes = vec![tree];
+        while let Some(ast) = nodes.pop() {
+            match ast {
+                ExprAst::Literal(_)
+                | ExprAst::TextLiteral(_)
+                | ExprAst::OmittedArg
+                | ExprAst::ArrayLiteral(_) => {}
+                ExprAst::NameRef(name) => {
+                    if let Some(def) = wb.defined_name(name, Some(owner_sheet)) {
+                        let scope_sheet = def.scope.unwrap_or(owner_sheet);
+                        let key = (scope_sheet, name.to_lowercase());
+                        if visited_names.insert(key) {
+                            if let Ok(parsed) = parse_formula(wb, scope_sheet, &def.formula) {
+                                def_q.push_back((scope_sheet, parsed));
+                            }
+                        }
+                    }
+                }
+                ExprAst::CellRef {
+                    sheet,
+                    row,
+                    col,
+                    spill_range,
+                } => {
+                    let Some(sid) = resolve_local_sheet_id(wb, owner_sheet, sheet) else {
+                        continue;
+                    };
+                    if let (BoundAxis::Live { id: rid, .. }, BoundAxis::Live { id: cid, .. }) =
+                        (*row, *col)
+                    {
+                        let coord = CellCoord::new(sid, rid, cid);
+                        if *spill_range && !spills.contains(&coord) {
+                            spills.push(coord);
+                        }
+                        if !points.contains(&coord) {
+                            points.push(coord);
+                        }
+                    } else if !row.is_deleted() && !col.is_deleted() {
+                        ranges.push((
+                            sid,
+                            WatchedBoundRange {
+                                r1: *row,
+                                c1: *col,
+                                r2: *row,
+                                c2: *col,
+                                row_witness: AxisSpanWitness::default(),
+                                col_witness: AxisSpanWitness::default(),
+                            },
+                        ));
+                    }
+                }
+                ExprAst::RangeRef {
+                    sheet,
+                    r1,
+                    c1,
+                    r2,
+                    c2,
+                    row_witness,
+                    col_witness,
+                } => {
+                    if let Some(sid) = resolve_local_sheet_id(wb, owner_sheet, sheet) {
+                        ranges.push((
+                            sid,
+                            WatchedBoundRange {
+                                r1: *r1,
+                                c1: *c1,
+                                r2: *r2,
+                                c2: *c2,
+                                row_witness: row_witness.clone(),
+                                col_witness: col_witness.clone(),
+                            },
+                        ));
+                    }
+                }
+                ExprAst::UnaryOp { expr, .. } => nodes.push(expr),
+                ExprAst::BinaryOp { lhs, rhs, .. } => {
+                    nodes.push(rhs);
+                    nodes.push(lhs);
+                }
+                ExprAst::FuncCall { func, args } => {
+                    if let BuiltinOrLambda::Callee(c) = func {
+                        nodes.push(c);
+                    }
+                    for arg in args {
+                        nodes.push(arg);
+                    }
+                }
+            }
+        }
+    };
+
+    walk_tree(root_owner_sheet, root_ast, &mut def_queue);
+    while let Some((scope_sheet, def_ast)) = def_queue.pop_front() {
+        walk_tree(scope_sheet, &def_ast, &mut def_queue);
+    }
+}
+
+/// Iteratively collects `PendingTail` grid expansion bounds (0 call-stack recursion).
+fn collect_pending_tail_bounds(
+    wb: &Workbook,
+    owner_sheet: SheetId,
+    root_ast: &ExprAst,
+    req: &mut HashMap<SheetId, (u32, u32)>,
+) {
+    let mut stack = vec![root_ast];
+    while let Some(ast) = stack.pop() {
+        match ast {
+            ExprAst::CellRef {
+                sheet, row, col, ..
+            } => {
+                let Some(sid) = resolve_local_sheet_id(wb, owner_sheet, sheet) else {
+                    continue;
+                };
+                let st = wb.sheet(sid);
+                let mut need_r = 0u32;
+                let mut need_c = 0u32;
+                if matches!(row, BoundAxis::PendingTail { .. }) {
+                    if let Some((vr, _)) = row.resolve_index(st.map(|s| &s.rows), EXCEL_MAX_ROWS) {
+                        need_r = vr + 1;
+                    }
+                }
+                if matches!(col, BoundAxis::PendingTail { .. }) {
+                    if let Some((vc, _)) = col.resolve_index(st.map(|s| &s.cols), EXCEL_MAX_COLS) {
+                        need_c = vc + 1;
+                    }
+                }
+                if need_r > 0 || need_c > 0 {
+                    let entry = req.entry(sid).or_insert((0, 0));
+                    entry.0 = entry.0.max(need_r);
+                    entry.1 = entry.1.max(need_c);
+                }
+            }
+            ExprAst::RangeRef {
+                sheet,
+                r1,
+                c1,
+                r2,
+                c2,
+                ..
+            } => {
+                let Some(sid) = resolve_local_sheet_id(wb, owner_sheet, sheet) else {
+                    continue;
+                };
+                let st = wb.sheet(sid);
+                let mut need_r = 0u32;
+                let mut need_c = 0u32;
+                for r in [r1, r2] {
+                    if matches!(r, BoundAxis::PendingTail { .. }) {
+                        if let Some((vr, _)) = r.resolve_index(st.map(|s| &s.rows), EXCEL_MAX_ROWS)
+                        {
+                            need_r = need_r.max(vr + 1);
+                        }
+                    }
+                }
+                for c in [c1, c2] {
+                    if matches!(c, BoundAxis::PendingTail { .. }) {
+                        if let Some((vc, _)) = c.resolve_index(st.map(|s| &s.cols), EXCEL_MAX_COLS)
+                        {
+                            need_c = need_c.max(vc + 1);
+                        }
+                    }
+                }
+                if (need_r > 0 && need_r <= 65_536) || (need_c > 0 && need_c <= EXCEL_MAX_COLS) {
+                    let entry = req.entry(sid).or_insert((0, 0));
+                    if need_r <= 65_536 {
+                        entry.0 = entry.0.max(need_r);
+                    }
+                    entry.1 = entry.1.max(need_c);
+                }
+            }
+            ExprAst::UnaryOp { expr, .. } => stack.push(expr),
+            ExprAst::BinaryOp { lhs, rhs, .. } => {
+                stack.push(rhs);
+                stack.push(lhs);
+            }
+            ExprAst::FuncCall { func, args } => {
+                if let BuiltinOrLambda::Callee(c) = func {
+                    stack.push(c);
+                }
+                for arg in args {
+                    stack.push(arg);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Iteratively upgrades `PendingTail` coordinates AND re-anchors any shrunk `RangeRef` boundary
+/// endpoints to their surviving `StableId`s on `wb` (0 call-stack recursion).
+fn upgrade_ast_axes(
+    wb: &Workbook,
+    owner_sheet: SheetId,
+    root_ast: &mut ExprAst,
+    changed: &mut bool,
+) {
+    let mut stack = vec![root_ast];
+    while let Some(ast) = stack.pop() {
+        match ast {
+            ExprAst::CellRef {
+                sheet, row, col, ..
+            } => {
+                if let BoundSheet::Named(ref name) = sheet {
+                    if let Some(sid) = wb.sheet_id_by_name(name) {
+                        *sheet = BoundSheet::Local(sid);
+                        *changed = true;
+                    }
+                }
+                if let Some(sid) = resolve_local_sheet_id(wb, owner_sheet, sheet) {
+                    if let Some(st) = wb.sheet(sid) {
+                        let prev_r = *row;
+                        let prev_c = *col;
+                        row.try_upgrade_in_place(&st.rows, EXCEL_MAX_ROWS);
+                        col.try_upgrade_in_place(&st.cols, EXCEL_MAX_COLS);
+                        if *row != prev_r || *col != prev_c {
+                            *changed = true;
+                        }
+                    }
+                }
+            }
+            ExprAst::RangeRef {
+                sheet,
+                r1,
+                c1,
+                r2,
+                c2,
+                row_witness,
+                col_witness,
+            } => {
+                if let BoundSheet::Named(ref name) = sheet {
+                    if let Some(sid) = wb.sheet_id_by_name(name) {
+                        *sheet = BoundSheet::Local(sid);
+                        *changed = true;
+                    }
+                }
+                if let Some(sid) = resolve_local_sheet_id(wb, owner_sheet, sheet) {
+                    if let Some(st) = wb.sheet(sid) {
+                        let before = (*r1, *c1, *r2, *c2);
+                        let mut witness_changed = false;
+
+                        // Row axis: first shrink dead boundary endpoints via `row_witness` if needed, then upgrade PendingTail!
+                        if !r1.is_whole_axis() && !r2.is_whole_axis() && !r1.is_deleted() && !r2.is_deleted() {
+                            let r1_dead = r1.resolve_index(Some(&st.rows), EXCEL_MAX_ROWS).is_none();
+                            let r2_dead = r2.resolve_index(Some(&st.rows), EXCEL_MAX_ROWS).is_none();
+                            if r1_dead || r2_dead {
+                                if let Some(((vr1, abs1), (vr2, abs2))) = resolve_range_axis_pair(
+                                    r1,
+                                    r2,
+                                    row_witness,
+                                    Some(&st.rows),
+                                    EXCEL_MAX_ROWS,
+                                ) {
+                                    *r1 = BoundAxis::bind_on_axis(
+                                        Some(&st.rows),
+                                        vr1,
+                                        abs1,
+                                        EXCEL_MAX_ROWS,
+                                    );
+                                    *r2 = BoundAxis::bind_on_axis(
+                                        Some(&st.rows),
+                                        vr2,
+                                        abs2,
+                                        EXCEL_MAX_ROWS,
+                                    );
+                                    *row_witness =
+                                        AxisSpanWitness::capture(Some(&st.rows), vr1, vr2);
+                                } else {
+                                    *r1 = BoundAxis::Deleted;
+                                    *r2 = BoundAxis::Deleted;
+                                    *row_witness = AxisSpanWitness::default();
+                                }
+                                witness_changed = true;
+                            } else {
+                                let prev_r_pair = (*r1, *r2);
+                                r1.try_upgrade_in_place(&st.rows, EXCEL_MAX_ROWS);
+                                r2.try_upgrade_in_place(&st.rows, EXCEL_MAX_ROWS);
+                                if let (Some((vr1, _)), Some((vr2, _))) = (
+                                    r1.resolve_index(Some(&st.rows), EXCEL_MAX_ROWS),
+                                    r2.resolve_index(Some(&st.rows), EXCEL_MAX_ROWS),
+                                ) {
+                                    if (*r1, *r2) != prev_r_pair
+                                        || !row_witness.is_up_to_date(&st.rows, vr1, vr2)
+                                    {
+                                        *row_witness =
+                                            AxisSpanWitness::capture(Some(&st.rows), vr1, vr2);
+                                        witness_changed = true;
+                                    }
+                                }
+                            }
+                        }
+
+                        // Col axis: shrink dead boundary endpoints via `col_witness` if needed, then upgrade PendingTail!
+                        if !c1.is_whole_axis() && !c2.is_whole_axis() && !c1.is_deleted() && !c2.is_deleted() {
+                            let c1_dead = c1.resolve_index(Some(&st.cols), EXCEL_MAX_COLS).is_none();
+                            let c2_dead = c2.resolve_index(Some(&st.cols), EXCEL_MAX_COLS).is_none();
+                            if c1_dead || c2_dead {
+                                if let Some(((vc1, abs1), (vc2, abs2))) = resolve_range_axis_pair(
+                                    c1,
+                                    c2,
+                                    col_witness,
+                                    Some(&st.cols),
+                                    EXCEL_MAX_COLS,
+                                ) {
+                                    *c1 = BoundAxis::bind_on_axis(
+                                        Some(&st.cols),
+                                        vc1,
+                                        abs1,
+                                        EXCEL_MAX_COLS,
+                                    );
+                                    *c2 = BoundAxis::bind_on_axis(
+                                        Some(&st.cols),
+                                        vc2,
+                                        abs2,
+                                        EXCEL_MAX_COLS,
+                                    );
+                                    *col_witness =
+                                        AxisSpanWitness::capture(Some(&st.cols), vc1, vc2);
+                                } else {
+                                    *c1 = BoundAxis::Deleted;
+                                    *c2 = BoundAxis::Deleted;
+                                    *col_witness = AxisSpanWitness::default();
+                                }
+                                witness_changed = true;
+                            } else {
+                                let prev_c_pair = (*c1, *c2);
+                                c1.try_upgrade_in_place(&st.cols, EXCEL_MAX_COLS);
+                                c2.try_upgrade_in_place(&st.cols, EXCEL_MAX_COLS);
+                                if let (Some((vc1, _)), Some((vc2, _))) = (
+                                    c1.resolve_index(Some(&st.cols), EXCEL_MAX_COLS),
+                                    c2.resolve_index(Some(&st.cols), EXCEL_MAX_COLS),
+                                ) {
+                                    if (*c1, *c2) != prev_c_pair
+                                        || !col_witness.is_up_to_date(&st.cols, vc1, vc2)
+                                    {
+                                        *col_witness =
+                                            AxisSpanWitness::capture(Some(&st.cols), vc1, vc2);
+                                        witness_changed = true;
+                                    }
+                                }
+                            }
+                        }
+
+                        if (*r1, *c1, *r2, *c2) != before || witness_changed {
+                            *changed = true;
+                        }
+                    }
+                }
+            }
+            ExprAst::UnaryOp { expr, .. } => stack.push(expr),
+            ExprAst::BinaryOp { lhs, rhs, .. } => {
+                stack.push(rhs);
+                stack.push(lhs);
+            }
+            ExprAst::FuncCall { func, args } => {
+                if let BuiltinOrLambda::Callee(c) = func {
+                    stack.push(c);
+                }
+                for arg in args {
+                    stack.push(arg);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Checkpoints any `PendingTail` coordinates targeting `target_sheet` immediately BEFORE
+/// `on_before_remove_rows` / `on_before_remove_cols` deletes entries on `st`.
+fn upgrade_ast_pending_tails_on_sheet(
+    wb: &Workbook,
+    owner_sheet: SheetId,
+    target_sheet: SheetId,
+    st: &rspreadsheet_model::SheetStore,
+    rows_axis: bool,
+    root_ast: &mut ExprAst,
+    changed: &mut bool,
+) {
+    let mut stack = vec![root_ast];
+    while let Some(ast) = stack.pop() {
+        match ast {
+            ExprAst::CellRef {
+                sheet, row, col, ..
+            } => {
+                if resolve_local_sheet_id(wb, owner_sheet, sheet) != Some(target_sheet) {
+                    continue;
+                }
+                if rows_axis {
+                    let prev = *row;
+                    row.try_upgrade_in_place(&st.rows, EXCEL_MAX_ROWS);
+                    if *row != prev {
+                        *changed = true;
+                    }
+                } else {
+                    let prev = *col;
+                    col.try_upgrade_in_place(&st.cols, EXCEL_MAX_COLS);
+                    if *col != prev {
+                        *changed = true;
+                    }
+                }
+            }
+            ExprAst::RangeRef {
+                sheet,
+                r1,
+                c1,
+                r2,
+                c2,
+                row_witness,
+                col_witness,
+            } => {
+                if resolve_local_sheet_id(wb, owner_sheet, sheet) != Some(target_sheet) {
+                    continue;
+                }
+                if rows_axis {
+                    if !r1.is_whole_axis()
+                        && !r2.is_whole_axis()
+                        && !r1.is_deleted()
+                        && !r2.is_deleted()
+                    {
+                        let prev = (*r1, *r2);
+                        if matches!(r1, BoundAxis::PendingTail { .. })
+                            || matches!(r2, BoundAxis::PendingTail { .. })
+                        {
+                            r1.try_upgrade_in_place(&st.rows, EXCEL_MAX_ROWS);
+                            r2.try_upgrade_in_place(&st.rows, EXCEL_MAX_ROWS);
+                        }
+                        if let (Some((vr1, _)), Some((vr2, _))) = (
+                            r1.resolve_index(Some(&st.rows), EXCEL_MAX_ROWS),
+                            r2.resolve_index(Some(&st.rows), EXCEL_MAX_ROWS),
+                        ) {
+                            if (*r1, *r2) != prev || !row_witness.is_up_to_date(&st.rows, vr1, vr2)
+                            {
+                                *row_witness =
+                                    AxisSpanWitness::capture(Some(&st.rows), vr1, vr2);
+                                *changed = true;
+                            }
+                        } else if (*r1, *r2) != prev {
+                            *changed = true;
+                        }
+                    }
+                } else if !c1.is_whole_axis()
+                    && !c2.is_whole_axis()
+                    && !c1.is_deleted()
+                    && !c2.is_deleted()
+                {
+                    let prev = (*c1, *c2);
+                    if matches!(c1, BoundAxis::PendingTail { .. })
+                        || matches!(c2, BoundAxis::PendingTail { .. })
+                    {
+                        c1.try_upgrade_in_place(&st.cols, EXCEL_MAX_COLS);
+                        c2.try_upgrade_in_place(&st.cols, EXCEL_MAX_COLS);
+                    }
+                    if let (Some((vc1, _)), Some((vc2, _))) = (
+                        c1.resolve_index(Some(&st.cols), EXCEL_MAX_COLS),
+                        c2.resolve_index(Some(&st.cols), EXCEL_MAX_COLS),
+                    ) {
+                        if (*c1, *c2) != prev || !col_witness.is_up_to_date(&st.cols, vc1, vc2) {
+                            *col_witness = AxisSpanWitness::capture(Some(&st.cols), vc1, vc2);
+                            *changed = true;
+                        }
+                    } else if (*c1, *c2) != prev {
+                        *changed = true;
+                    }
+                }
+            }
+            ExprAst::UnaryOp { expr, .. } => stack.push(expr),
+            ExprAst::BinaryOp { lhs, rhs, .. } => {
+                stack.push(rhs);
+                stack.push(lhs);
+            }
+            ExprAst::FuncCall { func, args } => {
+                if let BuiltinOrLambda::Callee(c) = func {
+                    stack.push(c);
+                }
+                for arg in args {
+                    stack.push(arg);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shrink_ast_ranges_before_row_removal(
+    wb: &Workbook,
+    owner_sheet: SheetId,
+    target_sheet: SheetId,
+    st: &rspreadsheet_model::SheetStore,
+    del_start: u32,
+    del_end: u32,
+    root_ast: &mut ExprAst,
+    changed: &mut bool,
+) {
+    let mut stack = vec![root_ast];
+    while let Some(ast) = stack.pop() {
+        match ast {
+            ExprAst::RangeRef {
+                sheet,
+                r1,
+                r2,
+                row_witness,
+                ..
+            } => {
+                if resolve_local_sheet_id(wb, owner_sheet, sheet) != Some(target_sheet) {
+                    continue;
+                }
+                if r1.is_whole_axis() || r2.is_whole_axis() || r1.is_deleted() || r2.is_deleted() {
+                    continue;
+                }
+                let Some(((vr1, abs1), (vr2, abs2))) =
+                    resolve_range_axis_pair(r1, r2, row_witness, Some(&st.rows), EXCEL_MAX_ROWS)
+                else {
+                    continue;
+                };
+                let ((top_r, top_abs), (bot_r, bot_abs)) = if vr1 <= vr2 {
+                    ((vr1, abs1), (vr2, abs2))
+                } else {
+                    ((vr2, abs2), (vr1, abs1))
+                };
+                if del_end < top_r || del_start > bot_r {
+                    continue;
+                }
+                if del_start <= top_r && del_end >= bot_r {
+                    *r1 = BoundAxis::Deleted;
+                    *r2 = BoundAxis::Deleted;
+                    *row_witness = AxisSpanWitness::default();
+                    *changed = true;
+                } else if del_start <= top_r && del_end < bot_r {
+                    let new_top = del_end + 1;
+                    *r1 = BoundAxis::bind_on_axis(Some(&st.rows), new_top, top_abs, EXCEL_MAX_ROWS);
+                    *r2 = BoundAxis::bind_on_axis(Some(&st.rows), bot_r, bot_abs, EXCEL_MAX_ROWS);
+                    *row_witness = AxisSpanWitness::capture(Some(&st.rows), new_top, bot_r);
+                    *changed = true;
+                } else if del_start > top_r && del_end >= bot_r {
+                    let new_bot = del_start - 1;
+                    *r1 = BoundAxis::bind_on_axis(Some(&st.rows), top_r, top_abs, EXCEL_MAX_ROWS);
+                    *r2 = BoundAxis::bind_on_axis(Some(&st.rows), new_bot, bot_abs, EXCEL_MAX_ROWS);
+                    *row_witness = AxisSpanWitness::capture(Some(&st.rows), top_r, new_bot);
+                    *changed = true;
+                }
+            }
+            ExprAst::UnaryOp { expr, .. } => stack.push(expr),
+            ExprAst::BinaryOp { lhs, rhs, .. } => {
+                stack.push(rhs);
+                stack.push(lhs);
+            }
+            ExprAst::FuncCall { func, args } => {
+                if let BuiltinOrLambda::Callee(c) = func {
+                    stack.push(c);
+                }
+                for arg in args {
+                    stack.push(arg);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shrink_ast_ranges_before_col_removal(
+    wb: &Workbook,
+    owner_sheet: SheetId,
+    target_sheet: SheetId,
+    st: &rspreadsheet_model::SheetStore,
+    del_start: u32,
+    del_end: u32,
+    root_ast: &mut ExprAst,
+    changed: &mut bool,
+) {
+    let mut stack = vec![root_ast];
+    while let Some(ast) = stack.pop() {
+        match ast {
+            ExprAst::RangeRef {
+                sheet,
+                c1,
+                c2,
+                col_witness,
+                ..
+            } => {
+                if resolve_local_sheet_id(wb, owner_sheet, sheet) != Some(target_sheet) {
+                    continue;
+                }
+                if c1.is_whole_axis() || c2.is_whole_axis() || c1.is_deleted() || c2.is_deleted() {
+                    continue;
+                }
+                let Some(((vc1, abs1), (vc2, abs2))) =
+                    resolve_range_axis_pair(c1, c2, col_witness, Some(&st.cols), EXCEL_MAX_COLS)
+                else {
+                    continue;
+                };
+                let ((left_c, left_abs), (right_c, right_abs)) = if vc1 <= vc2 {
+                    ((vc1, abs1), (vc2, abs2))
+                } else {
+                    ((vc2, abs2), (vc1, abs1))
+                };
+                if del_end < left_c || del_start > right_c {
+                    continue;
+                }
+                if del_start <= left_c && del_end >= right_c {
+                    *c1 = BoundAxis::Deleted;
+                    *c2 = BoundAxis::Deleted;
+                    *col_witness = AxisSpanWitness::default();
+                    *changed = true;
+                } else if del_start <= left_c && del_end < right_c {
+                    let new_left = del_end + 1;
+                    *c1 =
+                        BoundAxis::bind_on_axis(Some(&st.cols), new_left, left_abs, EXCEL_MAX_COLS);
+                    *c2 = BoundAxis::bind_on_axis(
+                        Some(&st.cols),
+                        right_c,
+                        right_abs,
+                        EXCEL_MAX_COLS,
+                    );
+                    *col_witness = AxisSpanWitness::capture(Some(&st.cols), new_left, right_c);
+                    *changed = true;
+                } else if del_start > left_c && del_end >= right_c {
+                    let new_right = del_start - 1;
+                    *c1 = BoundAxis::bind_on_axis(Some(&st.cols), left_c, left_abs, EXCEL_MAX_COLS);
+                    *c2 = BoundAxis::bind_on_axis(
+                        Some(&st.cols),
+                        new_right,
+                        right_abs,
+                        EXCEL_MAX_COLS,
+                    );
+                    *col_witness = AxisSpanWitness::capture(Some(&st.cols), left_c, new_right);
+                    *changed = true;
+                }
+            }
+            ExprAst::UnaryOp { expr, .. } => stack.push(expr),
+            ExprAst::BinaryOp { lhs, rhs, .. } => {
+                stack.push(rhs);
+                stack.push(lhs);
+            }
+            ExprAst::FuncCall { func, args } => {
+                if let BuiltinOrLambda::Callee(c) = func {
+                    stack.push(c);
+                }
+                for arg in args {
+                    stack.push(arg);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Iteratively checks whether any cell or range reference in `root_ast` is broken (`#REF!`) (0 call-stack recursion).
+fn ast_has_broken_ref(wb: &Workbook, owner_sheet: SheetId, root_ast: &ExprAst) -> bool {
+    let mut stack = vec![root_ast];
+    while let Some(ast) = stack.pop() {
+        match ast {
+            ExprAst::CellRef {
+                sheet, row, col, ..
+            } => {
+                let Some(sid) = resolve_local_sheet_id(wb, owner_sheet, sheet) else {
+                    return true;
+                };
+                let Some(st) = wb.sheet(sid) else {
+                    return true;
+                };
+                if row.resolve_index(Some(&st.rows), EXCEL_MAX_ROWS).is_none()
+                    || col.resolve_index(Some(&st.cols), EXCEL_MAX_COLS).is_none()
+                {
+                    return true;
+                }
+            }
+            ExprAst::RangeRef {
+                sheet,
+                r1,
+                c1,
+                r2,
+                c2,
+                row_witness,
+                col_witness,
+            } => {
+                let Some(sid) = resolve_local_sheet_id(wb, owner_sheet, sheet) else {
+                    return true;
+                };
+                let Some(st) = wb.sheet(sid) else {
+                    return true;
+                };
+                if (WatchedBoundRange {
+                    r1: *r1,
+                    c1: *c1,
+                    r2: *r2,
+                    c2: *c2,
+                    row_witness: row_witness.clone(),
+                    col_witness: col_witness.clone(),
+                })
+                .resolve(st)
+                .is_none()
+                {
+                    return true;
+                }
+            }
+            ExprAst::UnaryOp { expr, .. } => stack.push(expr),
+            ExprAst::BinaryOp { lhs, rhs, .. } => {
+                stack.push(rhs);
+                stack.push(lhs);
+            }
+            ExprAst::FuncCall { func, args } => {
+                if let BuiltinOrLambda::Callee(c) = func {
+                    stack.push(c);
+                }
+                for arg in args {
+                    stack.push(arg);
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}

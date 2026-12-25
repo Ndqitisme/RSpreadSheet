@@ -1,0 +1,13 @@
+[package]
+name = "rspreadsheet-io-xls"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.89"
+license.workspace = true
+repository.workspace = true
+description = "Legacy Excel BIFF8/BIFF5 (.xls) reader module isolated for lazy-loaded WASM chunking and native desktop support in RSpreadsheet."
+
+[dependencies]
+rspreadsheet-model = { path = "../rspreadsheet-model" }
+rspreadsheet-locale = { path = "../rspreadsheet-locale" }
+calamine = { version = "0.41", default-features = false }

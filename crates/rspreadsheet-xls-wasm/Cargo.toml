@@ -1,0 +1,30 @@
+[package]
+name = "rspreadsheet-xls-wasm"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.89"
+license.workspace = true
+repository.workspace = true
+description = "Lazy-loaded WebAssembly (.xls BIFF8/BIFF5 -> .xlsx / TSV) converter chunk for RSpreadsheet."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rspreadsheet-io-xls = { path = "../rspreadsheet-io-xls" }
+rspreadsheet-xlsx = { path = "../rspreadsheet-xlsx" }
+wasm-bindgen = "0.2.131"
+
+[dev-dependencies]
+rspreadsheet-locale = { path = "../rspreadsheet-locale" }
+rspreadsheet-model = { path = "../rspreadsheet-model" }
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = [
+    "-Oz",
+    "--enable-bulk-memory",
+    "--enable-nontrapping-float-to-int",
+    "--enable-sign-ext",
+    "--enable-mutable-globals",
+    "--enable-reference-types",
+]

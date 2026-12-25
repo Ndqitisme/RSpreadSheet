@@ -1,0 +1,112 @@
+# Hướng dẫn Đóng góp cho RSpreadsheet
+
+Cảm ơn bạn đã quan tâm và đóng góp cho RSpreadsheet. Tài liệu này mô tả môi trường biên dịch, lệnh kiểm chứng bắt buộc và các chuẩn kỹ thuật của kho mã.
+
+---
+
+## 1. Công cụ yêu cầu
+
+- **Rust** với target `wasm32-unknown-unknown`:
+  - MSRV **`1.75`** cho 5 crate lõi thuần `std`: `rspreadsheet-model`, `rspreadsheet-locale`, `rspreadsheet-calc`, `rspreadsheet-layout`, `rspreadsheet-collab`.
+  - MSRV **`1.89`** cho 6 crate I/O, máy chủ, WASM và Desktop: `rspreadsheet-xlsx`, `rspreadsheet-io-xls`, `rspreadsheet-server`, `rspreadsheet-wasm`, `rspreadsheet-xls-wasm`, `rspreadsheet-desktop`.
+  - Cài target WebAssembly:
+    ```bash
+    rustup target add wasm32-unknown-unknown
+    ```
+- **`wasm-pack`** (`>= 0.13`, khuyến nghị `0.15+`) kèm `wasm-opt` (Binaryen) khi sửa `crates/rspreadsheet-wasm` hoặc `crates/rspreadsheet-xls-wasm`.
+- **Node.js `>= 20`** và **`pnpm >= 9`** (`packageManager: pnpm@12.29.0`).
+- **.NET SDK `10.0`** (tùy chọn — bắt buộc khi sửa `dotnet/` hoặc `examples/winforms-net10/`).
+- **Linux (khi build workspace có `apps/desktop`):** cài `pkg-config`, `libgtk-3-dev`, `libwebkit2gtk-4.1-dev`.
+
+---
+
+## 2. Lệnh Build, Test & Kiểm tĩnh chuẩn
+
+### Rust Workspace (11 crates)
+
+```bash
+# Kiểm tĩnh Clippy nghiêm ngặt (0 warnings)
+cargo clippy --workspace --all-targets -- -D warnings
+
+# Kiểm tra MSRV & đích wasm32
+cargo check -p rspreadsheet-wasm -p rspreadsheet-xls-wasm --target wasm32-unknown-unknown
+
+# Chạy toàn bộ unit & integration tests (11 crates)
+cargo test --workspace
+
+# Kiểm tra rustdoc không cảnh báo
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+```
+
+### WebAssembly (`wasm-pack`)
+
+> **Lưu ý quan trọng về `wasm-opt`:** `Cargo.toml` gốc sử dụng `strip = "debuginfo"` (không dùng `strip = true`) để giữ custom section `target_features` cho `wasm-bindgen`/`wasm-opt`. Cả `crates/rspreadsheet-wasm/Cargo.toml` và `crates/rspreadsheet-xls-wasm/Cargo.toml` đã khóa sẵn 6 cờ `wasm-opt` (`-Oz`, `--enable-bulk-memory`, `--enable-nontrapping-float-to-int`, `--enable-sign-ext`, `--enable-mutable-globals`, `--enable-reference-types`).
+
+```bash
+# Biên dịch 2 gói WASM (bắt buộc trên bản clone mới hoặc khi có thay đổi ở crates Rust;
+# scripts/build-wasm.mjs tự động thiết lập --remap-path-prefix và kiểm tra 0 dev paths)
+pnpm --filter @rspreadsheet/wasm run build:wasm
+pnpm --filter @rspreadsheet/wasm-xls run build:wasm
+```
+
+### TypeScript / NPM Workspace (8 packages)
+
+```bash
+pnpm install
+# Trên bản clone sạch chưa có dist/pkg/*.wasm, chạy build:wasm trước:
+pnpm --filter @rspreadsheet/wasm run build:wasm
+pnpm --filter @rspreadsheet/wasm-xls run build:wasm
+
+pnpm -r run typecheck
+pnpm -r run build
+pnpm -r run test
+
+# Xác nhận gói publish sạch (không lọt .map, không thiếu LICENSE-MIT/LICENSE-APACHE)
+for pkg in theme plugin-sdk collab core react wasm wasm-xls server; do
+  (cd "packages/$pkg" && npm pack --dry-run)
+done
+```
+
+### .NET WinForms & Ví dụ
+
+```bash
+# Build trước các asset web bắt buộc cho ValidateRSpreadsheetWebAssets
+pnpm -r run build
+
+# Build, test và đóng gói NuGet
+dotnet build dotnet/RSpreadsheet.sln -c Release
+dotnet test dotnet/RSpreadsheet.sln -c Release --no-build
+dotnet pack dotnet/RSpreadsheet.WinForms/RSpreadsheet.WinForms.csproj -c Release --no-build
+
+# Kiểm biên dịch ứng dụng mẫu WinForms
+dotnet build examples/winforms-net10/RSpreadsheetSample.csproj -c Release
+```
+
+---
+
+## 3. Chuẩn Mã nguồn Mở Bắt buộc
+
+1. **An toàn bộ nhớ tuyệt đối (`#![forbid(unsafe_code)]`):**
+   - Toàn bộ 10 crate trong `crates/` đều phải giữ `#![forbid(unsafe_code)]` (chỉ ngoại lệ Win32/WebView2 COM trong `apps/desktop/src/win_webview2.rs` khi gọi FFI hệ điều hành).
+2. **Không panic trên dữ liệu người dùng / mạng (`0` `.unwrap()` / `.expect()`):**
+   - Các crate lõi, máy chủ và WASM cấm sử dụng `.unwrap()`, `.expect()`, `panic!()`, `todo!()`, `unimplemented!()` trong `src/` (đã khóa `#![deny(clippy::unwrap_used, clippy::expect_used)]` ở server/WASM). Mọi lỗi đầu vào phải trả về `Result` kèm mã lỗi tường minh.
+3. **Không phát tán bí mật xác thực:**
+   - Mọi struct chứa PIN, Bearer token hoặc HMAC secret phải tự cài `fmt::Debug` ẩn giá trị (`<REDACTED>`).
+   - CLI wrapper không bao giờ truyền secret qua `argv` tới tiến trình con mà chuyển qua biến môi trường `RSPREADSHEET_*`.
+4. **Giữ tách bạch chunk `.xls` tải lười:**
+   - Tuyệt đối không kéo `calamine`, `encoding_rs` hoặc `rspreadsheet-io-xls` vào đồ thị phụ thuộc của `crates/rspreadsheet-wasm` để bảo vệ dung lượng tải ban đầu của `@rspreadsheet/wasm`.
+5. **Tương thích Excel `.xlsx` hai chiều:**
+   - Bảo toàn nguyên vẹn *Unknown Parts* (`vbaProject.bin`, Chart, PivotTable, Drawing, Slicer) và `<extLst>`.
+   - Mọi hàm mới Excel 365 đều phải có ánh xạ `_xlfn.`/`_xlpm.`/`_xlws.` và metadata mảng động `xl/metadata.xml` (`XLDAPR`) khi xuất `.xlsx`.
+   - Bổ sung bài kiểm thử round-trip OpenXML chuẩn (golden compatibility) trong `crates/rspreadsheet-xlsx/tests/` cho mọi bản vá tương thích công thức / OpenXML.
+6. **Không để tệp `.map` trong bản đóng gói phát hành** (`packages/*/dist/` phải sạch `.map`).
+7. **2 tệp giấy phép kép bắt buộc:**
+   - Mọi gói NPM được xuất bản (`packages/*`), gói NuGet (`RSpreadsheet.WinForms`), và bản Desktop Portable đều phải đính kèm đầy đủ cả hai tệp `LICENSE-MIT` và `LICENSE-APACHE` khớp với thư mục gốc.
+8. **Changesets cho gói NPM:**
+   - Với thay đổi ảnh hưởng API hoặc bản phát hành `@rspreadsheet/*`, tạo changeset qua `pnpm changeset`.
+
+---
+
+## 4. Giấy phép Đóng góp
+
+Trừ khi bạn tuyên bố khác một cách tường minh, mọi đóng góp gửi lên RSpreadsheet đều được cấp phép kép theo **MIT OR Apache-2.0**, không kèm bất kỳ điều khoản hay hạn chế bổ sung nào.

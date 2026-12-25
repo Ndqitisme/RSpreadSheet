@@ -1,0 +1,78 @@
+{
+  "name": "@rspreadsheet/core",
+  "version": "0.1.0",
+  "description": "Zero-copy RSF1 binary decoder, 4-viewport 60 FPS Canvas renderer, Excel-grade IME input controller, two-way HTML/TSV clipboard, vector print preview, and soft-UI <r-spreadsheet> Web Component.",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "sideEffects": [
+    "./dist/index.js",
+    "./dist/element.js"
+  ],
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./rsf1": {
+      "types": "./dist/rsf1.d.ts",
+      "import": "./dist/rsf1.js"
+    },
+    "./backend": {
+      "types": "./dist/backend.d.ts",
+      "import": "./dist/backend.js"
+    },
+    "./canvas-renderer": {
+      "types": "./dist/canvas-renderer.d.ts",
+      "import": "./dist/canvas-renderer.js"
+    },
+    "./input-controller": {
+      "types": "./dist/input-controller.d.ts",
+      "import": "./dist/input-controller.js"
+    },
+    "./clipboard": {
+      "types": "./dist/clipboard.d.ts",
+      "import": "./dist/clipboard.js"
+    },
+    "./chrome": {
+      "types": "./dist/chrome.d.ts",
+      "import": "./dist/chrome.js"
+    },
+    "./print": {
+      "types": "./dist/print.d.ts",
+      "import": "./dist/print.js"
+    },
+    "./element": {
+      "types": "./dist/element.d.ts",
+      "import": "./dist/element.js"
+    }
+  },
+  "files": [
+    "dist",
+    "LICENSE-MIT",
+    "LICENSE-APACHE"
+  ],
+  "dependencies": {
+    "@rspreadsheet/plugin-sdk": "workspace:*",
+    "@rspreadsheet/theme": "workspace:*"
+  },
+  "peerDependencies": {
+    "@rspreadsheet/collab": "^0.1.0"
+  },
+  "peerDependenciesMeta": {
+    "@rspreadsheet/collab": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@rspreadsheet/collab": "workspace:*",
+    "typescript": "^5.8.3"
+  },
+  "scripts": {
+    "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test test/*.test.mjs",
+    "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\""
+  }
+}

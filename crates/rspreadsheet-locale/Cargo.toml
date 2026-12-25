@@ -1,0 +1,10 @@
+[package]
+name = "rspreadsheet-locale"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Excel 15-digit IEEE 754 float semantics, 1900/1904 date systems, pinned vi-VN NumberCulture, and SSF value formatting for RSpreadsheet."
+
+[dependencies]
