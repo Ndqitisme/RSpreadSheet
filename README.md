@@ -1,224 +1,216 @@
 # RSpreadsheet
 
-Công cụ bảng tính mã nguồn mở đa nền tảng viết bằng **Rust**, **WebAssembly**, và **HTML5 Canvas** — tương thích `.xlsx` hai chiều (bảo toàn *Unknown Parts*, `_xlfn.`, `XLDAPR`), hỗ trợ **303 hàm Excel & Excel 365** (`XLOOKUP`, `FILTER`, `SORT`, `UNIQUE`, `GROUPBY`, `PIVOTBY`, `LET`, `LAMBDA`, `MAP`/`REDUCE`/`SCAN`, `REGEX*`), giao diện Web Component `<r-spreadsheet>` tự đóng gói 60 FPS, cộng tác trực tiếp qua mạng LAN (2D CRDT `RSWS v1` + IndexedDB offline-first), nhúng C# WinForms (`.NET 8` / `.NET 10`) và ứng dụng Desktop độc lập siêu nhẹ.
+[![CI](https://github.com/Ndqitisme/RSpreadSheet/actions/workflows/ci.yml/badge.svg)](https://github.com/Ndqitisme/RSpreadSheet/actions/workflows/ci.yml)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 
----
+RSpreadsheet is an embeddable spreadsheet engine and grid component written in Rust and compiled to WebAssembly. It is available as a Web Component, a React component, a WinForms control and a standalone desktop application.
 
-## Số đo Dung lượng & Hiệu năng Thực tế
+![RSpreadsheet running in the browser](docs/images/screenshot.png)
 
-Toàn bộ số liệu dưới đây được đo trực tiếp trên bản build phát hành của kho mã này (không dùng số ước lượng):
+> [!WARNING]
+> RSpreadsheet is in early development (0.1.0). The public API may change, and several editing features are not yet connected to the calculation engine. Read [Known limitations](#known-limitations) before using it with production data.
 
-| Thành phần / Chỉ số | Số đo thực tế | Ghi chú kỹ thuật |
-|---|---:|---|
-| **`@rspreadsheet/wasm`** (`rspreadsheet_wasm_bg.wasm`) | **`501.37 KiB` brotli** · **`657.19 KiB` gzip-9** (`1,851,627 B` raw) | 303 hàm Excel & Excel 365, Incremental DAG, `RSF1` zero-copy, `.xlsx`/`.csv` 2 chiều, 2D CRDT |
-| **`@rspreadsheet/wasm-xls`** (`rspreadsheet_xls_bg.wasm`) | **`311.55 KiB` brotli** · **`377.18 KiB` gzip-9** (`749,319 B` raw) | **Tải lười (`dynamic import`)** — `0 KiB` khi chỉ dùng `.xlsx`/`.csv`; nạp khi phát hiện magic bytes OLE2 `.xls` |
-| **Tính lại `=SUM(A:A)` trên 1.000.000 hàng** | **`0.26–0.32 ms`** | Lưới thưa theo khối + nhánh mảng phẳng `f64` + Incremental DAG |
-| **`rspreadsheet-server.exe`** (LAN / On-Premise) | **`2.63 MiB`** (`2,761,728 B`) | Binary Rust độc lập, `0` MinGW DLL, WAL `.rswal` + lưu `.xlsx` nguyên tử |
-| **Desktop Standalone Portable** (`apps/desktop`) | **`2.95 MiB` `.zip`** (`3,088,553 B`) · **`6.89 MiB` unpacked** (`7,223,821 B`) | 35 tệp (`rspreadsheet.exe` `3.42 MiB` + `WebView2Loader.dll` `157.11 KiB` + `ui/` đủ cả 2 chunk WASM), `0` MinGW DLL |
-| **`RSpreadsheet.WinForms.0.1.0.nupkg`** | **`1.35 MiB`** (`1,414,455 B`, 43 entries) | Nhúng sẵn `@rspreadsheet/{core,theme,collab,plugin-sdk,wasm,wasm-xls}`, đa mục tiêu `net8.0-windows` & `net10.0-windows` |
-| **Bộ kiểm thử tự động** | **`213/213` Rust** · **`116/116` Node (8 NPM)** · **`60/60` .NET** | `cargo clippy --workspace --all-targets -- -D warnings`: `0` warnings; `0` `.map` trong `dist/` |
+## Table of contents
 
----
+- [Features](#features)
+- [Known limitations](#known-limitations)
+- [Packages](#packages)
+- [Building from source](#building-from-source)
+- [Usage](#usage)
+- [Development](#development)
+- [Documentation](#documentation)
+- [Contributing](#contributing)
+- [License](#license)
 
-## Tích hợp Nhanh (Quick Start)
+## Features
 
-### 1. HTML thuần (`<r-spreadsheet>` + WASM + Lazy `.xls`)
+- **Formula engine**: 303 Excel functions, including dynamic arrays (`FILTER`, `SORT`, `UNIQUE`, `GROUPBY`), `XLOOKUP`, `LET` and `LAMBDA`, with incremental recalculation.
+- **File formats**: reads and writes `.xlsx` and `.csv`, reads legacy `.xls`. Parts of an `.xlsx` package that the engine does not interpret, such as charts, pivot tables and VBA projects, are kept when the file is saved. Macros are never executed.
+- **Rendering**: HTML5 Canvas grid with virtual scrolling, light and dark themes.
+- **Localization**: `vi-VN` and `en-US` number formats, argument separators and user interface.
+- **Printing**: print preview, and PDF export from the WinForms control.
+- **Collaboration**: CRDT-based synchronization through a self-hosted server, with PIN, bearer token or HMAC authentication.
+- **Plugins**: typed plugin SDK for extending the component.
 
-Xem ví dụ chạy trực tiếp tại [`examples/vanilla-html/`](examples/vanilla-html/README.md).
+## Known limitations
 
-```html
-<link rel="stylesheet" href="@rspreadsheet/theme/tokens.css" />
-<r-spreadsheet id="sheet" theme="light" locale="vi-VN" mode="sheet"></r-spreadsheet>
+In the WebAssembly backend, the calculation engine draws the grid and writes files, while a separate JavaScript model serves the toolbar, formula bar and cell API. The two are not fully synchronized, which has the following effects in 0.1.0:
 
-<script type="module">
-  import { WasmBackendAdapter, defineSpreadsheetElement } from '@rspreadsheet/core';
-  import { loadWasmModule } from '@rspreadsheet/wasm';
+| Area | Behavior |
+|---|---|
+| Formatting and structure | Cell styles, merged cells, frozen panes, column widths, sorting and find-and-replace applied through the UI are not drawn by the engine and are not saved to `.xlsx`. |
+| Opening `.xlsx` files | Column and row headers use default sizes and do not line up with the cells of a file that has its own row heights or column widths. Clicking a cell can select a different one. |
+| Formulas in opened files | The formula bar and `getCellSnapshot` return the calculated value instead of the formula. |
+| Advanced functions | Functions such as `XLOOKUP`, `VLOOKUP`, `SUMIF` and `FILTER` are calculated correctly in the grid and in saved files, but `getCellSnapshot`, `GetCellSnapshotAsync` and printed output return `#NAME?`. |
+| Files without cached values | Formulas appear empty when the file was generated by a library that does not store results, such as openpyxl. On the web, call `loadBytes(bytes, true)` to recalculate. The WinForms control has no equivalent option. |
+| Undo | Undo after a formatting change also reverts the previous cell edit in the engine. |
+| Read-only mode | `readonly` blocks keyboard and in-cell editing only. Toolbar, sheet tab and context menu commands remain active. |
+| Collaboration | Remote edits are applied to the engine but are not reflected in the formula bar or cell API. |
 
-  defineSpreadsheetElement('r-spreadsheet');
+Not planned: VBA execution, Power Query, Power Pivot (DAX) and Python in Excel.
 
-  const backend = new WasmBackendAdapter({
-    localeId: 'vi-VN',
-    wasmModule: () => loadWasmModule(),
-    xlsLazyLoader: async (ole2Bytes) => {
-      const { convertXlsToXlsx } = await import('@rspreadsheet/wasm-xls');
-      return { kind: 'xlsx-bytes', bytes: await convertXlsToXlsx(ole2Bytes) };
-    },
-  });
-  await backend.init();
+## Packages
 
-  const el = document.getElementById('sheet');
-  el.backend = backend;
-  backend.setCellInput(0, 0, 0, 'Doanh thu', Date.now());
-  backend.setCellInput(0, 0, 1, '=SUM(B2:B10)', Date.now());
-</script>
+The packages are not published to npm, NuGet or crates.io yet. Build them from this repository.
+
+| Package | Description |
+|---|---|
+| [`@rspreadsheet/core`](packages/core) | `<r-spreadsheet>` Web Component, Canvas renderer and input handling |
+| [`@rspreadsheet/react`](packages/react) | React 18 and 19 component and hooks |
+| [`@rspreadsheet/wasm`](packages/wasm) | WebAssembly engine (1.8 MB, 670 kB gzipped) |
+| [`@rspreadsheet/wasm-xls`](packages/wasm-xls) | Optional `.xls` reader, loaded on demand (750 kB, 385 kB gzipped) |
+| [`@rspreadsheet/theme`](packages/theme) | Design tokens and icons |
+| [`@rspreadsheet/plugin-sdk`](packages/plugin-sdk) | Plugin interfaces and registry |
+| [`@rspreadsheet/collab`](packages/collab) | Collaboration client |
+| [`@rspreadsheet/server`](packages/server) | Node.js wrapper for the collaboration server |
+| [`RSpreadsheet.WinForms`](dotnet/RSpreadsheet.WinForms) | WinForms control for .NET 8 and .NET 10, based on WebView2 |
+| [`apps/desktop`](apps/desktop) | Standalone desktop application |
+
+The Rust crates are located in [`crates/`](crates). See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for their responsibilities.
+
+## Building from source
+
+### Prerequisites
+
+- Rust 1.89 or later with the `wasm32-unknown-unknown` target
+- [wasm-pack](https://github.com/rustwasm/wasm-pack) 0.13 or later
+- Node.js 20 or later and [pnpm](https://pnpm.io)
+- .NET SDK 10.0 (WinForms control only)
+- `libgtk-3-dev` and `libwebkit2gtk-4.1-dev` (desktop application on Linux only)
+
+### Build
+
+```bash
+git clone https://github.com/Ndqitisme/RSpreadSheet.git
+cd RSpreadSheet
+rustup target add wasm32-unknown-unknown
+
+pnpm install
+pnpm --filter @rspreadsheet/wasm run build:wasm
+pnpm --filter @rspreadsheet/wasm-xls run build:wasm
+pnpm build
 ```
 
-### 2. React 18 / 19 (`@rspreadsheet/react`)
+To use the packages in another project, create tarballs with `pnpm pack` in each package directory and install them together.
 
-Xem ví dụ đầy đủ tại [`examples/react-vite/`](examples/react-vite/README.md).
+```bash
+# NuGet package
+dotnet pack dotnet/RSpreadsheet.WinForms/RSpreadsheet.WinForms.csproj -c Release -o artifacts/nuget
+
+# Collaboration server and desktop application
+cargo build --release -p rspreadsheet-server -p rspreadsheet-desktop
+```
+
+## Usage
+
+### Web Component
+
+```html
+<r-spreadsheet id="sheet" locale="en-US" theme="light" style="display: block; height: 600px"></r-spreadsheet>
+```
+
+```js
+import { WasmBackendAdapter, defineSpreadsheetElement } from '@rspreadsheet/core';
+import { loadWasmModule } from '@rspreadsheet/wasm';
+import '@rspreadsheet/theme/tokens.css';
+
+defineSpreadsheetElement();
+
+const backend = new WasmBackendAdapter({ localeId: 'en-US', wasmModule: () => loadWasmModule() });
+await backend.init();
+
+backend.setCellInput(0, 0, 0, '10');
+backend.setCellInput(0, 1, 0, '=A1*2');
+
+document.getElementById('sheet').backend = backend;
+```
+
+This example requires a bundler such as Vite. For a page without a build step, see [`examples/vanilla-html`](examples/vanilla-html).
+
+### React
 
 ```tsx
 import { useEffect, useState } from 'react';
 import { WasmBackendAdapter } from '@rspreadsheet/core';
-import { RSpreadsheet, useRSpreadsheet, useSheetSelection } from '@rspreadsheet/react';
+import { RSpreadsheet, useRSpreadsheet } from '@rspreadsheet/react';
 import { loadWasmModule } from '@rspreadsheet/wasm';
 import '@rspreadsheet/theme/tokens.css';
 
-export function SheetView() {
+export function Sheet() {
   const { ref, api } = useRSpreadsheet();
-  const selection = useSheetSelection(ref);
   const [backend, setBackend] = useState<WasmBackendAdapter>();
 
   useEffect(() => {
-    const adapter = new WasmBackendAdapter({
-      localeId: 'vi-VN',
-      wasmModule: () => loadWasmModule(),
-      xlsLazyLoader: async (ole2Bytes) => {
-        const { convertXlsToXlsx } = await import('@rspreadsheet/wasm-xls');
-        return { kind: 'xlsx-bytes', bytes: await convertXlsToXlsx(ole2Bytes) };
-      },
-    });
+    const adapter = new WasmBackendAdapter({ localeId: 'en-US', wasmModule: () => loadWasmModule() });
     void adapter.init().then(() => setBackend(adapter));
     return () => adapter.dispose();
   }, []);
 
   return (
-    <div style={{ width: '100%', height: '100vh', display: 'flex', flexDirection: 'column' }}>
-      <div>
-        Ô đang chọn: {selection.addressLabel}
-        <button onClick={() => void api.saveXlsx()}>Xuất .xlsx</button>
-      </div>
-      <RSpreadsheet ref={ref} backend={backend} locale="vi-VN" theme="light" />
+    <div style={{ height: 600, display: 'flex', flexDirection: 'column' }}>
+      <button onClick={() => void api.saveXlsx()}>Save</button>
+      <RSpreadsheet ref={ref} backend={backend} locale="en-US" />
     </div>
   );
 }
 ```
 
-### 3. Máy chủ Cộng tác LAN / On-Premise (`@rspreadsheet/server`)
+A complete project is available in [`examples/react-vite`](examples/react-vite).
 
-Xem chi tiết triển khai, bảo mật và Docker tại [`docs/SELF_HOSTING.md`](docs/SELF_HOSTING.md) và ví dụ 2 tab tại [`examples/collab-lan/`](examples/collab-lan/README.md).
+### WinForms
 
-```bash
-# Khởi động máy chủ LAN với mã PIN 6 số tự sinh (hoặc truyền RSPREADSHEET_PIN)
-npx @rspreadsheet/server --bind 0.0.0.0 --port 8787 --room ke-toan-q4 --data-dir ./rspreadsheet-data
-
-# Hoặc chia sẻ trực tiếp một tệp .xlsx hiện có (lưu nguyên tử kèm bản sao lưu .xlsx.bak)
-rspreadsheet-server --xlsx ./bao-cao.xlsx --port 8787
-```
-
-### 4. C# WinForms (`.NET 8` / `.NET 10`)
-
-Xem ứng dụng mẫu biên dịch trực tiếp tại [`examples/winforms-net10/`](examples/winforms-net10/README.md).
+The control requires the [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/).
 
 ```csharp
 using RSpreadsheet.WinForms;
 
-var sheet = new RSpreadsheetControl
-{
-    Dock = DockStyle.Fill,
-    Theme = RSpreadsheetTheme.Light,
-    Culture = "vi-VN",
-};
+var sheet = new RSpreadsheetControl { Dock = DockStyle.Fill, Culture = "en-US" };
 Controls.Add(sheet);
 
 await sheet.EnsureInitializedAsync();
-await sheet.LoadFileAsync("bao-cao.xlsx");
-await sheet.PrintToPdfAsync("bao-cao.pdf", new RSpreadsheetPrintOptions
-{
-    PaperSize = RSpreadsheetPaperSize.A4,
-    Orientation = RSpreadsheetPrintOrientation.Landscape,
-    FitMode = RSpreadsheetPrintFitMode.FitColumns,
-    ForceLightTheme = true,
-});
+await sheet.LoadFileAsync("report.xlsx");
+await sheet.PrintToPdfAsync("report.pdf");
 ```
 
-### 5. Ứng dụng Desktop Độc lập & Build từ Source (`apps/desktop`)
+The package copies a `wwwroot` directory to the build output. Deploy it next to the executable, including when publishing as a single file. If the application already uses WebView2, call `SharedWebViewEnvironment.Configure(userDataFolder: ...)` before creating the first control to set the user data folder.
+
+A complete project is available in [`examples/winforms-net10`](examples/winforms-net10).
+
+### Collaboration server
 
 ```bash
-# Trên bản clone sạch, cài phụ thuộc và biên dịch 2 gói WASM trước khi build workspace:
-pnpm install
-pnpm --filter @rspreadsheet/wasm run build:wasm
-pnpm --filter @rspreadsheet/wasm-xls run build:wasm
-pnpm build
-
-# Biên dịch ứng dụng Desktop gốc & máy chủ LAN (wry + tao + WebView2, 0 cần Electron/.NET)
-node scripts/build-wasm.mjs --cargo-release -p rspreadsheet-server -p rspreadsheet-desktop
-
-# Đóng gói bản Portable (RSpreadsheet-Portable.zip ~2.95 MiB trên Windows)
-pwsh -File apps/desktop/installer/portable-zip.ps1
+RSPREADSHEET_PIN=482910 ./target/release/rspreadsheet-server --bind 127.0.0.1 --port 8787 --room demo
 ```
 
----
+See [`docs/SELF_HOSTING.md`](docs/SELF_HOSTING.md) for authentication, persistence and Docker, and [`examples/collab-lan`](examples/collab-lan) for a client.
 
-## Phạm vi Tính năng & Non-Goals
+## Development
 
-### Đã hoàn thiện trong phiên bản hiện tại
-
-- **303 hàm Excel & Excel 365:** đầy đủ mảng động (`XLOOKUP`, `XMATCH`, `FILTER`, `SORT`, `SORTBY`, `UNIQUE`, `SEQUENCE`, `VSTACK`/`HSTACK`, `TOCOL`/`TOROW`, `TEXTSPLIT`, `GROUPBY`, `PIVOTBY`, `LET`, `LAMBDA`, `MAP`/`REDUCE`/`SCAN`/`BYROW`/`BYCOL`/`MAKEARRAY`, `REGEXMATCH`/`REGEXEXTRACT`/`REGEXREPLACE`, `TRIMRANGE`), tính lại tăng dần theo Incremental DAG, phát hiện chu trình `#CALC!` và tràn mảng `#SPILL!`.
-- **Tương thích định dạng `.xlsx` / `.csv` / `.xls`:**
-  - `.xlsx` hai chiều bằng OPC ZIP thuần Rust (`miniz_oxide` + `crc32fast`) + `quick-xml`, bảo toàn *Unknown Parts* (Chart, PivotTable, Drawing, Slicer, `extLst`, `vbaProject.bin`), tự sinh tiền tố `_xlfn.`/`_xlpm.`/`_xlws.` và `xl/metadata.xml` (`XLDAPR`).
-  - `.csv` / `.tsv` streaming RFC 4180 dùng `memchr` SIMD, tự nhận diện dấu phân cách `,`/`;`/`\t`, UTF-8 BOM, giữ số `0` đầu chuỗi cho mã số thuế / SĐT.
-  - `.xls` (BIFF8/BIFF5 OLE2, gồm codepage Windows-1258) chạy native trong `rspreadsheet-io-xls` hoặc tải lười qua `@rspreadsheet/wasm-xls` trên Web.
-- **Hiển thị 60 FPS & In ấn:** Giao thức nhị phân `RSF1` zero-copy trên WASM linear memory, 4-pane Frozen Rows/Cols, `CellInkMap` tự nâng tương phản WCAG 2.1 ở Dark Mode (chỉ ở tầng hiển thị, không làm đổi dữ liệu lưu/in ấn), xuất PDF/In ấn vector luôn dùng nền giấy trắng.
-- **Cộng tác LAN Cục bộ (Offline-First):** 2D CRDT (HLC + `FracKey` rebalance + Tombstones + Per-Peer Undo + Time-Travel `checkout`), giao thức nhị phân `RSWS v1`, hàng đợi IndexedDB, máy chủ `rspreadsheet-server` với WAL `.rswal` CRC-32, 3 chế độ xác thực (PIN 6 số, Bearer RW/RO, HMAC-SHA256 `rsws1.*`).
-- **Hệ thống Plugin SemVer 2.0.0:** 5 điểm mở rộng cách ly lỗi tại `@rspreadsheet/plugin-sdk`.
-
-### Non-Goals (Chủ đích không triển khai trong lõi)
-
-- **Không thực thi Macro VBA:** RSpreadsheet **bảo toàn nguyên vẹn `xl/vbaProject.bin`** khi đọc/ghi round-trip `.xlsx` để không phá tệp của người dùng Excel, nhưng không chạy mã VBA để đảm bảo an toàn sandbox và dung lượng nhỏ.
-- **Không hỗ trợ Power Query (M), Power Pivot / DAX, và Python-in-Excel.**
-- **Không chạy nền tảng đám mây bắt buộc:** Toàn bộ tính toán, lưu trữ và cộng tác LAN hoạt động cục bộ 100% offline-first.
-
----
-
-## Kiến trúc Monorepo
-
-Xem sơ đồ kiến trúc chi tiết, định dạng nhị phân `RSF1`/`RSOP`/`RSWS v1`, và thiết kế từng crate tại [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
-
-```text
-RSpreadsheet/
-├── crates/                     # 10 Rust workspace crates (#![forbid(unsafe_code)])
-│   ├── rspreadsheet-model      # Stable RowId/ColId, Sparse Grid, Style/String Interner, UnknownParts
-│   ├── rspreadsheet-locale     # NumberCulture (vi-VN/en-US), SSF format, 1900/1904 dates
-│   ├── rspreadsheet-calc       # Parser, Stable AST, Incremental DAG, Spill, 303 Excel 365 functions
-│   ├── rspreadsheet-layout     # Fenwick spatial index, 4-pane viewport, CellInkMap WCAG, RSF1 encoder
-│   ├── rspreadsheet-xlsx       # Lossless .xlsx OPC (miniz_oxide + quick-xml) + RFC 4180 SIMD .csv
-│   ├── rspreadsheet-io-xls     # Legacy .xls BIFF8/BIFF5 reader (calamine::Xls)
-│   ├── rspreadsheet-collab     # 2D CRDT (HLC, FracKey, RSOP/RSSN, PeerUndo) + RSWS v1 codec
-│   ├── rspreadsheet-server     # Embeddable & CLI LAN server (Axum + WAL .rswal + Atomic .xlsx)
-│   ├── rspreadsheet-wasm       # Core WASM WorkbookEngine (#[wasm_bindgen])
-│   └── rspreadsheet-xls-wasm   # Lazy-loaded .xls WASM decoder chunk
-├── apps/
-│   └── desktop/                # Standalone native Desktop app (wry + tao + WebView2, Crate #11)
-├── packages/                   # 8 NPM packages (@rspreadsheet/*)
-│   ├── theme/                  # Warm Stone Light/Dark tokens, WCAG contrast helpers, Lucide SVG icons
-│   ├── plugin-sdk/             # 5 extension points, SemVer 2.0.0, error-isolated PluginRegistry
-│   ├── collab/                 # RSWS v1 client, LanCollabClient, IndexedDbOpStore / MemoryOpStore
-│   ├── core/                   # RSF1 decoder, 4-pane Canvas renderer, IME, clipboard, print, <r-spreadsheet>
-│   ├── react/                  # <RSpreadsheet /> + useRSpreadsheet / useSheetSelection / useSheetCollabStatus
-│   ├── wasm/                   # @rspreadsheet/wasm JS/TS facade + rspreadsheet_wasm_bg.wasm
-│   ├── wasm-xls/               # @rspreadsheet/wasm-xls lazy loader + rspreadsheet_xls_bg.wasm
-│   └── server/                 # @rspreadsheet/server CLI wrapper, Node API, Dockerfile & compose
-├── dotnet/                     # RSpreadsheet.WinForms (net8.0-windows & net10.0-windows) + xUnit tests
-├── examples/                   # 4 runnable examples (vanilla-html, react-vite, collab-lan, winforms-net10)
-├── scripts/                    # Cross-platform path-remapped WASM & release binary build tooling
-└── docs/                       # ARCHITECTURE.md, PLUGIN_GUIDE.md, SELF_HOSTING.md, DESIGN.md
+```bash
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+pnpm -r run typecheck
+pnpm test
+dotnet test dotnet/RSpreadsheet.sln -c Release
 ```
 
----
+## Documentation
 
-## Tài liệu Chuyên sâu
+The following documents are written in Vietnamese.
 
-- [Kiến trúc kỹ thuật (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md)
-- [Hướng dẫn viết Plugin (`docs/PLUGIN_GUIDE.md`)](docs/PLUGIN_GUIDE.md)
-- [Hướng dẫn tự triển khai máy chủ LAN / On-Premise (`docs/SELF_HOSTING.md`)](docs/SELF_HOSTING.md)
-- [Hướng dẫn đóng góp (`CONTRIBUTING.md`)](CONTRIBUTING.md)
+- [Architecture](docs/ARCHITECTURE.md)
+- [Plugin guide](docs/PLUGIN_GUIDE.md)
+- [Self-hosting](docs/SELF_HOSTING.md)
 
----
+## Contributing
 
-## Giấy phép
+Bug reports and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for the development setup and required checks.
 
-Phát hành theo giấy phép kép (**dual-licensed**), người dùng có quyền chọn một trong hai:
+## License
 
-- [MIT License](LICENSE-MIT)
+Licensed under either of
+
 - [Apache License, Version 2.0](LICENSE-APACHE)
+- [MIT License](LICENSE-MIT)
+
+at your option.

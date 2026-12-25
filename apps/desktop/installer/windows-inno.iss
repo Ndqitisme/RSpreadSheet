@@ -6,7 +6,7 @@
 #define MyAppName "RSpreadsheet"
 #define MyAppVersion "0.1.0"
 #define MyAppPublisher "RSpreadsheet Contributors"
-#define MyAppURL "https://github.com/ndqitvn/RSpreadsheet"
+#define MyAppURL "https://github.com/Ndqitisme/RSpreadSheet"
 #define MyAppExeName "rspreadsheet.exe"
 
 #ifndef StageDir
