@@ -1,5 +1,5 @@
 //! Windows 10/11 Per-User (`HKCU`, zero Admin privileges required) file association installer and
-//! uninstaller for `.csv`, `.xls`, and `.xlsx` (`docs/IO_AND_DESKTOP_DECISION.md` §2.4).
+//! uninstaller for `.csv`, `.xls`, and `.xlsx`.
 //!
 //! Architecture:
 //! - Writes strictly under `HKEY_CURRENT_USER\Software\...` so standard non-elevated corporate
@@ -36,7 +36,7 @@ pub struct FileTypeSpec {
     pub icon_index: i32,
 }
 
-/// The three spreadsheet formats registered per `docs/IO_AND_DESKTOP_DECISION.md` §2.4.
+/// The three spreadsheet formats registered with the shell.
 pub const SUPPORTED_FILE_TYPES: [FileTypeSpec; 3] = [
     FileTypeSpec {
         extension: ".csv",

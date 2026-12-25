@@ -1,7 +1,7 @@
 /**
  * @rspreadsheet/core — 4-Viewport 60 FPS HiDPI Canvas Renderer
  *
- * Implements docs/DESIGN.md & docs/ENGINE_DECISION.md §4.3(4):
+ * Implements docs/DESIGN.md:
  * - Scales by `devicePixelRatio` with crisp 1px lines at `Math.floor(x) + 0.5 / dpr`
  * - 4-Viewport Freeze Panes clipping (`Top-Left`, `Top-Right`, `Bottom-Left`, `Bottom-Right`)
  * - 6px soft `FrozenEdgeShadow` (linear gradient, shown ONLY when scrolled past freeze line)

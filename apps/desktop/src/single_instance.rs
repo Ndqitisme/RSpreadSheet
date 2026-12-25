@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 /// Maximum UTF-8 JSON payload accepted over the single-instance pipe (`256 KiB` — ample for hundreds of long Win32 paths).
 pub const MAX_SINGLE_INSTANCE_PAYLOAD_BYTES: usize = 256 * 1024;
 
-/// Prefix for the per-user Windows Named Pipe (`docs/IO_AND_DESKTOP_DECISION.md` §2.4).
+/// Prefix for the per-user Windows Named Pipe.
 pub const PIPE_NAME_PREFIX: &str = r"\\.\pipe\RSpreadsheet.SingleInstance.";
 
 /// UTF-8 JSON message forwarded from a secondary launcher process to the primary window.

@@ -1,7 +1,7 @@
 //! Zero-copy Little-Endian `RSF1` binary render command buffer encoder (`FrameEncoder`) and
 //! strict reference decoder (`decode_rsf1_frame`).
 //!
-//! ## Wire Layout (`RSF1` v1 — Little-Endian, 100% compatible with `docs/ENGINE_DECISION.md` §4.3(4) & `@rspreadsheet/core`)
+//! ## Wire Layout (`RSF1` v1 — Little-Endian, 100% compatible with `@rspreadsheet/core`)
 //!
 //! ```text
 //! +-----------------------------------------------------------------------+
@@ -907,7 +907,7 @@ impl FrameEncoder {
         }
     }
 
-    /// Updates theme tokens directly (matching `WorkbookEngine::set_theme_tokens` in `docs/ENGINE_DECISION.md` §4.3(8)).
+    /// Updates theme tokens directly (matching `WorkbookEngine::set_theme_tokens`).
     pub fn set_theme_tokens(
         &mut self,
         dark_mode: bool,

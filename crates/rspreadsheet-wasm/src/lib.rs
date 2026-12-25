@@ -375,7 +375,7 @@ fn classify_user_input(
     }
 }
 
-/// Core WebAssembly spreadsheet engine (`docs/ENGINE_DECISION.md` §4.3(8)).
+/// Core WebAssembly spreadsheet engine.
 #[wasm_bindgen]
 pub struct WorkbookEngine {
     wb: Workbook,

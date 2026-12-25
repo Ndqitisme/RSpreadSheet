@@ -1,7 +1,7 @@
 /**
  * @rspreadsheet/core — Pagination Engine, Print Preview & Vector HTML/SVG Print Generator
  *
- * Implements docs/IO_AND_DESKTOP_DECISION.md §2.5 & docs/DESIGN.md §3.4(5):
+ * Implements docs/DESIGN.md §3.4(5):
  * - Page Setup (`A4` / `Letter` / `A3` / `Legal`, `Portrait` / `Landscape`,
  *   `Fit All Columns on One Page`, `Fit Sheet on One Page`, Repeat Header Rows/Cols, Gridlines, Headings)
  * - Strict Whole-Cell & Merge-Aware Pagination (NEVER slices a cell or fitable merged region across pages — TL1)
@@ -445,7 +445,7 @@ function buildPrintCellStyle(
   scale: number,
   showGridlines: boolean,
 ): string {
-  // CRITICAL RULE (docs/DESIGN.md §3.4(5) & IO_AND_DESKTOP_DECISION.md §2.5):
+  // CRITICAL RULE (docs/DESIGN.md §3.4(5)):
   // Print output ALWAYS uses raw stored workbook colors on pure white paper (#FFFFFF) with
   // InkOnLightFill (#22252A) default ink — completely ignoring Dark Mode CellInkMap!
   const defaultInk = LIGHT_CANVAS_TOKENS.inkOnLightFill; // #22252A

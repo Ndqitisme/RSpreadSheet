@@ -1,7 +1,7 @@
 /**
  * @rspreadsheet/collab — RSWS v1 Binary WebSocket Frame Codec (Little-Endian)
  *
- * Implements the 6 binary frames specified in `docs/ENGINE_DECISION.md` §4.3 (7)
+ * Implements the 6 `RSWS v1` binary frames
  * with explicit `flags: u8` headers (zero ambiguous trailing optional fields):
  * - 0x01 CLIENT_HELLO:
  *     [tag: u8][ver: u8][flags: u8][roomId: u16str][auth: u16str][sv: u32bytes]

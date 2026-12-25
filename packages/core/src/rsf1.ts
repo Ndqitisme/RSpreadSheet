@@ -1,7 +1,7 @@
 /**
  * @rspreadsheet/core — Zero-Copy RSF1 Binary Render Command Buffer Codec (Little-Endian)
  *
- * Implements docs/ENGINE_DECISION.md §4.3(4) exact wire layout:
+ * Exact wire layout:
  * - Header (32 bytes):
  *   [0..4]   u32 magic           = 0x31465352 ("RSF1")
  *   [4..6]   u16 viewport_flags  = bit0: show_frozen_row_shadow, bit1: show_frozen_col_shadow,

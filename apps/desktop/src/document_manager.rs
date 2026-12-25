@@ -800,7 +800,7 @@ impl DocumentManager {
                 }
                 SpreadsheetFileFormat::Xls => {
                     let (wb, formulas, converted_xlsx) = convert_xls_to_xlsx_bytes(raw_bytes)?;
-                    // Per IO_AND_DESKTOP_DECISION.md §1.3(3): never overwrite legacy BIFF8 `.xls` in-place;
+                    // Never overwrite legacy BIFF8 `.xls` in-place;
                     // prompt upgrading to `.xlsx` on Save.
                     (
                         DocumentFormat::Xls,

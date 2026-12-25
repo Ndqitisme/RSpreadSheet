@@ -62,7 +62,7 @@ pub fn detect_format_magic(bytes: &[u8]) -> SpreadsheetFileFormat {
 /// Configuration options controlling `.xlsx` and `.csv` import behavior.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct LoadOptions {
-    /// Per `docs/ENGINE_DECISION.md` §4.3(5) and ReoGrid `NOTICE.md` (2026-12-02):
+    /// Per ReoGrid `NOTICE.md` (2026-12-02):
     /// defaults to `false` so valid cached Excel `<v>` values render immediately (`First-Paint < 50 ms`)
     /// without redundant mid-load recalculation.
     pub recalculate_on_load: bool,

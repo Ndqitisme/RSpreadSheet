@@ -1,7 +1,7 @@
 //! RSWS v1 Binary WebSocket Frame Codec (Little-Endian) — 100% byte-for-byte compatible
 //! with `packages/collab/src/protocol.ts` (`@rspreadsheet/collab`).
 //!
-//! Wire frame specifications (`docs/ENGINE_DECISION.md` §4.3 (7) & `packages/collab/src/protocol.ts`):
+//! Wire frame specifications (`packages/collab/src/protocol.ts`):
 //! - `0x01 CLIENT_HELLO`:
 //!   `[tag: u8][ver: u8][flags: u8][room_id: u16str][auth: u16str][sv: u32bytes][display_name?: u16str if flags & 0x01]`
 //! - `0x02 SERVER_WELCOME`:

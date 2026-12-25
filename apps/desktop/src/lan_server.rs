@@ -1,5 +1,5 @@
 //! 1-Click Embedded LAN Collaboration Server (`DesktopLanShare`) wrapping `rspreadsheet_server::CollabServer`,
-//! plus a pure-Rust ISO/IEC 18004 QR Code vector SVG generator (`docs/IO_AND_DESKTOP_DECISION.md` §2.6).
+//! plus a pure-Rust ISO/IEC 18004 QR Code vector SVG generator.
 //!
 //! Security & lifecycle guarantees:
 //! - **OFF by default:** 0 open TCP ports and 0 background server tasks during single-user spreadsheet work.

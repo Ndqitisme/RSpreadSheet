@@ -677,7 +677,7 @@ body {
   border-color: var(--rs-success);
 }
 
-/* --- Vector Light-Paper Print Mode Isolation (docs/IO_AND_DESKTOP_DECISION.md §2.5) --- */
+/* --- Vector Light-Paper Print Mode Isolation --- */
 
 #rs-print-host {
   display: none;

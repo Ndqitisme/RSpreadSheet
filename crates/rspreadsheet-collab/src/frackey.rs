@@ -8,7 +8,7 @@ use rspreadsheet_model::StableAxisId;
 
 use crate::error::CollabError;
 
-/// Hard key-length threshold (`24` bytes per `docs/ENGINE_DECISION.md` §3.2 & §4.3 (6))
+/// Hard key-length threshold (`24` bytes)
 /// above which `rebalance_window()` is triggered automatically.
 pub const MAX_FRACKEY_LEN: usize = 24;
 

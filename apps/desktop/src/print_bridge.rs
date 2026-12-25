@@ -1,4 +1,4 @@
-//! Native Rust Vector HTML/CSS/SVG Print & PDF Pagination Bridge (`docs/IO_AND_DESKTOP_DECISION.md` §2.5).
+//! Native Rust Vector HTML/CSS/SVG Print & PDF Pagination Bridge.
 //!
 //! Invariants enforced (`TL1`, `GD1`, `docs/DESIGN.md` §3.4(5)):
 //! 1. **Always Light Paper:** Regardless of whether the Desktop UI is in `Dark` or `Light` mode,
@@ -27,7 +27,7 @@ const MM_PER_INCH: f64 = 25.4;
 const PRINT_ROW_HEADING_WIDTH_PX: f64 = 40.0;
 const PRINT_COL_HEADING_HEIGHT_PX: f64 = 24.0;
 
-/// Supported physical paper sizes (`docs/IO_AND_DESKTOP_DECISION.md` §2.5).
+/// Supported physical paper sizes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub enum DesktopPrintPaperSize {
     #[default]

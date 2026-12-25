@@ -2,7 +2,7 @@
 //! `ICoreWebView2_17`, `ICoreWebView2_16`, `ICoreWebView2_7`, `ICoreWebView2_3`) and native Win32
 //! Common File Dialogs (`GetOpenFileNameW` / `GetSaveFileNameW`) & console attachment.
 //!
-//! Handle lifecycle guarantees (`D3`, `linh-vuc/bang-tinh-da-nen-tang.md` §2):
+//! Handle lifecycle guarantees (`D3`):
 //! - Every `ICoreWebView2SharedBuffer` created via `CreateSharedBuffer` is tracked in
 //!   [`SharedBufferRegistry`] and explicitly `.Close()`d as soon as JavaScript posts
 //!   `file.ackSharedBuffer`, or when [`SharedBufferRegistry::reap_expired`] / [`Drop`] runs.
@@ -358,7 +358,7 @@ pub fn post_json_to_webview(webview: &wry::WebView, json_str: &str) -> Result<()
 
 /// Exports the current vector print document rendered in `webview` to `output_pdf_path` using
 /// `ICoreWebView2_7::PrintToPdf` with zero extra margins (CSS `@page` controls exact mm geometry)
-/// and `ShouldPrintBackgrounds = true` (`docs/IO_AND_DESKTOP_DECISION.md` §2.5).
+/// and `ShouldPrintBackgrounds = true`.
 #[cfg(windows)]
 pub fn export_webview_to_pdf<F>(
     webview: &wry::WebView,

@@ -1,6 +1,6 @@
 //! Per-Peer Transaction-Scoped Undo/Redo Manager (`PeerUndoManager`).
 //!
-//! Safety invariant (`linh-vuc/bang-tinh-da-nen-tang.md` & `docs/ENGINE_DECISION.md` §3.2):
+//! Safety invariant:
 //! `undo()` and `redo()` inspect each target register's current winning [`Hlc`] and ONLY revert
 //! or re-apply registers that still carry `applied_hlc` emitted by this exact peer's transaction.
 //! Any cell or axis modified more recently by a collaborator is preserved 100% untouched.

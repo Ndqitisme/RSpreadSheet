@@ -28,7 +28,7 @@ use crate::undo::{PeerUndoManager, UndoTarget, UndoTransition};
 /// Reserved origin peer ID (`0`) used for deterministic initial workbook bootstrapping.
 pub const BOOTSTRAP_PEER_ID: u32 = 0;
 
-/// Ephemeral cursor & selection awareness record (`docs/ENGINE_DECISION.md` §4.3 (6)).
+/// Ephemeral cursor & selection awareness record.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct PeerPresence {
     pub peer_id: u32,

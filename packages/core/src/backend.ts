@@ -1,6 +1,6 @@
 /**
  * @rspreadsheet/core — Flexible Backend Contract (`SheetBackend`) & 3 Production/Test Adapters:
- * 1. `WasmBackendAdapter` — 1:1 bridge to `WorkbookEngine` WASM (docs/ENGINE_DECISION.md §4.3(8))
+ * 1. `WasmBackendAdapter` — 1:1 bridge to `WorkbookEngine` WASM
  *    with zero-copy `Uint8Array(wasm.memory.buffer, ptr, len)` RSF1 frame access and automatic
  *    OLE2 magic-byte (`D0 CF 11 E0 A1 B1 1A E1`) lazy-loading for legacy `.xls` files.
  * 2. `RemoteHostBackendAdapter` — Desktop `wry` / C# WebView2 `SharedBuffer` zero-copy IPC adapter.
@@ -478,7 +478,7 @@ export interface BackendSheetChangeNotification {
 }
 
 /**
- * Unified backend contract matching `WorkbookEngine` WASM (`docs/ENGINE_DECISION.md` §4.3(8))
+ * Unified backend contract matching `WorkbookEngine` WASM
  * 1-to-1 on all core FFI methods, plus grid layout & UI metadata queries.
  */
 export interface SheetBackend {
@@ -611,7 +611,7 @@ export interface SheetBackend {
  * 4. WasmBackendAdapter — 1:1 Bridge to `WorkbookEngine` WASM + OLE2 `.xls` Lazy Loader
  * ============================================================================ */
 
-/** Exact §4.3(8) `WorkbookEngine` WASM FFI signature from `docs/ENGINE_DECISION.md`. */
+/** `WorkbookEngine` WASM FFI signature. */
 export interface WasmWorkbookEngineInstance {
   save_xlsx(): Uint8Array;
   save_csv(sheetIdx: number, delimiter: number, utf8Bom: boolean): Uint8Array;
