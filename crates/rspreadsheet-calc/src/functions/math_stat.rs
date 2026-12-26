@@ -505,7 +505,7 @@ impl SkippedRows {
             Self::Filtered => {
                 sheet.is_filtering() && {
                     let metric = sheet.rows.metric_of(row);
-                    metric.hidden && !metric.hidden_by_hand
+                    metric.hidden && (metric.hidden_by_filter || !metric.hidden_by_hand)
                 }
             }
         }

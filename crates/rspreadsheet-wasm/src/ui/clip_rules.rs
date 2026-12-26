@@ -284,15 +284,32 @@ impl WorkbookEngine {
                 let mut rule = written_for(base);
                 *rule.ranges_mut() = new_ranges;
                 let new_id = self.next_rule_id(store);
+                let mut edits = Vec::new();
                 match &mut rule {
                     Rule::Validation(rule) => rule.id = new_id,
                     Rule::Format(rule) => {
                         rule.id = new_id;
-                        let lowest = store.conditional_formats.iter().map(|r| r.priority).min();
-                        rule.priority = lowest.unwrap_or(2) - 1;
+                        let mut existing_rules: Vec<_> =
+                            store.conditional_formats.iter().collect();
+                        existing_rules.sort_by_key(|r| (r.priority, r.id.0));
+                        for (idx, existing) in existing_rules.into_iter().enumerate() {
+                            let target_priority = (idx as i32).saturating_add(2);
+                            if existing.priority != target_priority {
+                                let mut bumped = existing.clone();
+                                bumped.priority = target_priority;
+                                edits.push(SheetEdit::ConditionalFormat(
+                                    sheet_id,
+                                    bumped.id,
+                                    Some(bumped),
+                                ));
+                            }
+                        }
+                        rule.priority = 1;
                     }
                 }
-                rule
+                edits.push(rule.into_edit(sheet_id));
+                self.apply_edits(edits, now_ms)?;
+                continue;
             };
             self.apply_edits(vec![rule.into_edit(sheet_id)], now_ms)?;
         }

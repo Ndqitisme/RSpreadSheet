@@ -166,9 +166,21 @@ impl CalcRuleFormulas<'_> {
         typed: &HashMap<CellCoord, EvalScalar>,
         read: impl FnOnce(&mut EvalSession<'_>, EvalValue) -> T,
     ) -> Option<T> {
+        self.with_value_and_spills(formula, base, at, typed, None, read)
+    }
+
+    fn with_value_and_spills<T>(
+        &self,
+        formula: &str,
+        base: CellPos,
+        at: (CellCoord, CellPos),
+        typed: &HashMap<CellCoord, EvalScalar>,
+        spills: Option<&HashMap<CellCoord, Option<VisualRect>>>,
+        read: impl FnOnce(&mut EvalSession<'_>, EvalValue) -> T,
+    ) -> Option<T> {
         let formula = translate_shared_formula(formula, base, at.1);
         let ast = parse_formula(self.wb, at.0.sheet, &formula).ok()?;
-        let mut session = self.calc.session_at(self.wb, at.0, typed);
+        let mut session = self.calc.session_at_with_spills(self.wb, at.0, typed, spills);
         let value = session.eval_expr(at.0.sheet, &ast, &Default::default());
         Some(read(&mut session, value))
     }
@@ -200,9 +212,7 @@ fn literal_list(source: &str) -> Option<Vec<&str>> {
 }
 
 fn parse_time(text: &str) -> Option<f64> {
-    text.contains(':')
-        .then(|| parse_date_input(&format!("2000-01-01 {}", text.trim()), false))?
-        .map(f64::fract)
+    super::try_parse_time(text).map(|(serial, _)| serial)
 }
 
 fn compare(a: &EvalScalar, operator: ComparisonOperator, b: &EvalScalar, c: &EvalScalar) -> bool {
@@ -333,7 +343,7 @@ impl WorkbookEngine {
             return "[]".to_string();
         };
         let mut rules: Vec<_> = store.conditional_formats.iter().collect();
-        rules.sort_by_key(|rule| rule.priority);
+        rules.sort_by_key(|rule| (rule.priority, rule.id.0));
         let mut out = String::from("[");
         for rule in rules {
             self.push_format_json(&mut out, store, rule, (row, col));
@@ -1107,9 +1117,17 @@ impl WorkbookEngine {
                 })
             }
             DataValidationKind::Custom { formula } => {
-                let typed = HashMap::from([(coord, value)]);
-                let result =
-                    formulas.with_value(formula, base, place, &typed, |s, v| s.to_scalar(&v));
+                let (typed, spills) = self
+                    .calc
+                    .eval_overlay_dependents_with_spills(&self.wb, coord, value);
+                let result = formulas.with_value_and_spills(
+                    formula,
+                    base,
+                    place,
+                    &typed,
+                    Some(&spills),
+                    |s, v| s.to_scalar(&v),
+                );
                 match result {
                     Some(EvalScalar::Bool(b)) => b,
                     Some(EvalScalar::Number(n)) => n != 0.0,
@@ -1504,12 +1522,19 @@ impl WorkbookEngine {
                 unique: kind == "unique",
                 style: style(),
             },
-            "top" => ConditionalFormatKind::Top {
-                rank: fields.number("rank")?,
-                percent: fields.flag("percent"),
-                bottom: fields.flag("bottom"),
-                style: style(),
-            },
+            "top" => {
+                let rank: u32 = fields.number("rank")?;
+                let percent = fields.flag("percent");
+                if rank == 0 || (percent && rank > 100) {
+                    return Err(fields.invalid("rank"));
+                }
+                ConditionalFormatKind::Top {
+                    rank,
+                    percent,
+                    bottom: fields.flag("bottom"),
+                    style: style(),
+                }
+            }
             "average" => ConditionalFormatKind::Average {
                 below: fields.flag("below"),
                 or_equal: fields.flag("orEqual"),
@@ -1580,15 +1605,30 @@ impl WorkbookEngine {
             .conditional_formats
             .iter()
             .find(|rule| Some(rule.id) == rule_id(id));
-        let lowest = store
-            .conditional_formats
-            .iter()
-            .map(|rule| rule.priority)
-            .min();
+        let mut edits = Vec::new();
+        let priority = if let Some(existing) = old {
+            existing.priority
+        } else {
+            let mut existing_rules: Vec<_> = store.conditional_formats.iter().collect();
+            existing_rules.sort_by_key(|rule| (rule.priority, rule.id.0));
+            for (idx, existing) in existing_rules.into_iter().enumerate() {
+                let target_priority = (idx as i32).saturating_add(2);
+                if existing.priority != target_priority {
+                    let mut bumped = existing.clone();
+                    bumped.priority = target_priority;
+                    edits.push(SheetEdit::ConditionalFormat(
+                        sheet_id,
+                        bumped.id,
+                        Some(bumped),
+                    ));
+                }
+            }
+            1
+        };
         let mut rule = ConditionalFormatRule {
             id: rule_id(id).unwrap_or_else(|| self.next_rule_id(store)),
             ranges,
-            priority: old.map_or(lowest.unwrap_or(2) - 1, |rule| rule.priority),
+            priority,
             stop_if_true: false,
             kind: self.format_from(&fields, old.map(|rule| &rule.kind), sheet_id)?,
         };
@@ -1596,10 +1636,8 @@ impl WorkbookEngine {
         rule.stop_if_true = fields.flag("stopIfTrue") && rule.kind.style().is_some();
         move_formulas(rule.kind.formulas_mut(), at, base);
         let id = rule.id;
-        self.apply_edits(
-            vec![SheetEdit::ConditionalFormat(sheet_id, id, Some(rule))],
-            now_ms,
-        )?;
+        edits.push(SheetEdit::ConditionalFormat(sheet_id, id, Some(rule)));
+        self.apply_edits(edits, now_ms)?;
         Ok(id.0.to_string())
     }
 
@@ -1625,9 +1663,23 @@ impl WorkbookEngine {
         let sheet_id = self.require_sheet_id(sheet)?;
         self.sync_edit_group();
         let rules = &self.wb.sheets[sheet as usize].conditional_formats;
-        let edits = ids
+        let mut ordered: Vec<&ConditionalFormatRule> = Vec::with_capacity(rules.len());
+        let mut seen = HashSet::with_capacity(rules.len());
+        for id in ids {
+            if let Some(rule) = rules.iter().find(|rule| Some(rule.id) == rule_id(id)) {
+                if seen.insert(rule.id) {
+                    ordered.push(rule);
+                }
+            }
+        }
+        let mut rest: Vec<&ConditionalFormatRule> = rules
             .iter()
-            .filter_map(|id| rules.iter().find(|rule| Some(rule.id) == rule_id(id)))
+            .filter(|rule| !seen.contains(&rule.id))
+            .collect();
+        rest.sort_by_key(|rule| (rule.priority, rule.id.0));
+        ordered.extend(rest);
+        let edits = ordered
+            .into_iter()
             .zip(1..)
             .filter(|(rule, priority)| rule.priority != *priority)
             .map(|(rule, priority)| {

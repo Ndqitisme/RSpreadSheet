@@ -1963,54 +1963,61 @@ impl SheetStore {
         }
     }
 
-    /// Iterates over all live cells holding non-default data (`value`, `formula`, `style`, or `extra`)
-    /// in visual `(row_idx, col_idx)` order.
-    pub fn iter_populated_cells(&self) -> Vec<(u32, u32, RowId, ColId, CellView)> {
-        let mut out = Vec::new();
-        for (v_row, rid) in self.rows.iter() {
-            match self.row_storage(rid) {
-                None | Some(RowStorage::Empty) => {}
-                Some(RowStorage::DenseNumeric(dense)) => {
-                    for (i, &cid) in dense.col_ids().iter().enumerate() {
-                        if dense.is_valid_at(i) {
-                            if let Some(v_col) = self.cols.index_of(cid) {
-                                out.push((
-                                    v_row,
-                                    v_col,
-                                    rid,
-                                    cid,
-                                    CellView {
-                                        value: CellValue::Number(dense.values()[i]),
-                                        formula: None,
-                                        style: StyleId::DEFAULT,
-                                        has_extra: self.extras.contains_key(&(rid, cid)),
-                                    },
-                                ));
-                            }
-                        }
-                    }
-                }
-                Some(RowStorage::Sparse(sparse)) => {
-                    for &(cid, ref cell) in &sparse.cells {
+    /// Visits every populated cell stored directly in `row`'s `DenseNumericRow` or `SparseRow`
+    /// without allocating or touching other rows (does not include extras-only empty cells).
+    pub fn for_each_stored_cell_in_row<F>(&self, row: RowId, mut f: F)
+    where
+        F: FnMut(u32, ColId, CellView),
+    {
+        match self.row_storage(row) {
+            None | Some(RowStorage::Empty) => {}
+            Some(RowStorage::DenseNumeric(dense)) => {
+                for (i, &cid) in dense.col_ids().iter().enumerate() {
+                    if dense.is_valid_at(i) {
                         if let Some(v_col) = self.cols.index_of(cid) {
-                            out.push((
-                                v_row,
+                            f(
                                 v_col,
-                                rid,
                                 cid,
                                 CellView {
-                                    value: cell.value.clone(),
-                                    formula: cell.formula(),
-                                    style: cell.style,
-                                    has_extra: self.extras.contains_key(&(rid, cid)),
+                                    value: CellValue::Number(dense.values()[i]),
+                                    formula: None,
+                                    style: StyleId::DEFAULT,
+                                    has_extra: self.extras.contains_key(&(row, cid)),
                                 },
-                            ));
+                            );
                         }
                     }
                 }
             }
+            Some(RowStorage::Sparse(sparse)) => {
+                for &(cid, ref cell) in &sparse.cells {
+                    if let Some(v_col) = self.cols.index_of(cid) {
+                        f(
+                            v_col,
+                            cid,
+                            CellView {
+                                value: cell.value.clone(),
+                                formula: cell.formula(),
+                                style: cell.style,
+                                has_extra: self.extras.contains_key(&(row, cid)),
+                            },
+                        );
+                    }
+                }
+            }
         }
-        // Include cells that only carry extras (comment/hyperlink/checkbox) without value/style/formula.
+    }
+
+    /// Visits every live cell that carries an entry in `extras` (`comment`, `hyperlink`, `rich_text`,
+    /// or `checkbox`) without any stored value/formula/style in `row_storage`.
+    pub fn for_each_extras_only_cell<F>(&self, mut f: F)
+    where
+        F: FnMut(u32, u32, RowId, ColId),
+    {
+        if self.extras.is_empty() {
+            return;
+        }
+        let mut extras_only: Vec<(u32, u32, RowId, ColId)> = Vec::new();
         for &(rid, cid) in self.extras.keys() {
             let Some(v_row) = self.rows.index_of(rid) else {
                 continue;
@@ -2024,7 +2031,91 @@ impl SheetStore {
                 Some(RowStorage::Sparse(s)) => s.get(cid).is_some(),
             };
             if !already_included {
-                out.push((
+                extras_only.push((v_row, v_col, rid, cid));
+            }
+        }
+        if extras_only.len() > 1 {
+            extras_only.sort_unstable_by_key(|&(vr, vc, _, _)| (vr, vc));
+        }
+        for (vr, vc, rid, cid) in extras_only {
+            f(vr, vc, rid, cid);
+        }
+    }
+
+    /// Visits every live cell holding non-default data (`value`, `formula`, `style`, or `extra`)
+    /// with zero intermediate `Vec` allocation.
+    pub fn for_each_populated_cell<F>(&self, mut f: F)
+    where
+        F: FnMut(u32, u32, RowId, ColId, CellView),
+    {
+        for (v_row, rid) in self.rows.iter() {
+            match self.row_storage(rid) {
+                None | Some(RowStorage::Empty) => {}
+                Some(RowStorage::DenseNumeric(dense)) => {
+                    for (i, &cid) in dense.col_ids().iter().enumerate() {
+                        if dense.is_valid_at(i) {
+                            if let Some(v_col) = self.cols.index_of(cid) {
+                                f(
+                                    v_row,
+                                    v_col,
+                                    rid,
+                                    cid,
+                                    CellView {
+                                        value: CellValue::Number(dense.values()[i]),
+                                        formula: None,
+                                        style: StyleId::DEFAULT,
+                                        has_extra: self.extras.contains_key(&(rid, cid)),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                Some(RowStorage::Sparse(sparse)) => {
+                    for &(cid, ref cell) in &sparse.cells {
+                        if let Some(v_col) = self.cols.index_of(cid) {
+                            f(
+                                v_row,
+                                v_col,
+                                rid,
+                                cid,
+                                CellView {
+                                    value: cell.value.clone(),
+                                    formula: cell.formula(),
+                                    style: cell.style,
+                                    has_extra: self.extras.contains_key(&(rid, cid)),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // Include cells that only carry extras (comment/hyperlink/checkbox) without value/style/formula,
+        // sorted by visual `(row, col)` so iteration order is 100% deterministic across processes.
+        if !self.extras.is_empty() {
+            let mut extras_only: Vec<(u32, u32, RowId, ColId)> = Vec::new();
+            for &(rid, cid) in self.extras.keys() {
+                let Some(v_row) = self.rows.index_of(rid) else {
+                    continue;
+                };
+                let Some(v_col) = self.cols.index_of(cid) else {
+                    continue;
+                };
+                let already_included = match self.row_storage(rid) {
+                    None | Some(RowStorage::Empty) => false,
+                    Some(RowStorage::DenseNumeric(d)) => d.get_number(cid, &self.cols).is_some(),
+                    Some(RowStorage::Sparse(s)) => s.get(cid).is_some(),
+                };
+                if !already_included {
+                    extras_only.push((v_row, v_col, rid, cid));
+                }
+            }
+            if extras_only.len() > 1 {
+                extras_only.sort_unstable_by_key(|&(vr, vc, _, _)| (vr, vc));
+            }
+            for (v_row, v_col, rid, cid) in extras_only {
+                f(
                     v_row,
                     v_col,
                     rid,
@@ -2035,9 +2126,18 @@ impl SheetStore {
                         style: StyleId::DEFAULT,
                         has_extra: true,
                     },
-                ));
+                );
             }
         }
+    }
+
+    /// Iterates over all live cells holding non-default data (`value`, `formula`, `style`, or `extra`)
+    /// in visual `(row_idx, col_idx)` order.
+    pub fn iter_populated_cells(&self) -> Vec<(u32, u32, RowId, ColId, CellView)> {
+        let mut out = Vec::new();
+        self.for_each_populated_cell(|vr, vc, rid, cid, view| {
+            out.push((vr, vc, rid, cid, view));
+        });
         out.sort_unstable_by_key(|&(vr, vc, _, _, _)| (vr, vc));
         out
     }

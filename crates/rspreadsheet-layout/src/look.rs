@@ -458,9 +458,9 @@ fn prepare_rules(
     sheet: &SheetStore,
     formulas: Option<&dyn RuleFormulas>,
 ) -> Vec<PreparedCfRule> {
-    // The lowest OpenXML priority wins, and the order of the list on ties.
+    // The lowest OpenXML priority wins; tie-break deterministically by RuleId across CRDT peers.
     let mut ordered: Vec<&ConditionalFormatRule> = sheet.conditional_formats.iter().collect();
-    ordered.sort_by_key(|rule| rule.priority);
+    ordered.sort_by_key(|rule| (rule.priority, rule.id.0));
     ordered
         .into_iter()
         .filter_map(|rule| {
@@ -726,6 +726,9 @@ fn prepare_rule_kind(
             bottom,
             style,
         } => {
+            if *rank == 0 {
+                return None;
+            }
             let sorted = RangeNumericStats::collect(source, true)?.sorted;
             let count = if *percent {
                 (sorted.len() as u64 * u64::from(*rank) / 100) as usize

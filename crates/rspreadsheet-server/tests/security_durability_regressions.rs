@@ -937,6 +937,7 @@ async fn test_reg_05_reject_compacted_watermark_bootstrap_spoofing_and_seq_poiso
                 content: CellContent {
                     value: CrdtValue::text("bootstrap spoof"),
                     formula: None,
+                    is_cse_array: false,
                 },
             },
         }]);

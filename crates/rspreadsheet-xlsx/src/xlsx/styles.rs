@@ -9,6 +9,7 @@
 //!   `<dxfs>` (differential styles for conditional formatting).
 
 use std::collections::HashMap;
+use std::io::BufRead;
 
 use quick_xml::Reader;
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, Event};
@@ -131,6 +132,28 @@ impl ColorPalette {
         pal
     }
 
+    /// Resolves an OpenXML `<color .../>` tag inside a `<font>` / `<rPr>` element.
+    ///
+    /// Excel writes `<color theme="1"/>` (no tint, `dk1` / windowText) for cells with Automatic
+    /// Font Color. Mapping untinted `theme="1"` to `None` preserves automatic font semantics for
+    /// AutoFilter (`hasAutoFont` / Filter by Automatic Font Color) and light/dark UI rendering,
+    /// while explicit `<color rgb="FF000000"/>` and tinted `theme="1"` colors remain explicit ARGB.
+    pub fn resolve_font_color_tag(&self, e: &BytesStart<'_>) -> Result<Option<u32>, IoError> {
+        let tint = attr_local(e, "tint")?
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .unwrap_or(0.0);
+
+        if attr_local(e, "rgb")?.is_none() {
+            if let Some(theme_str) = attr_local(e, "theme")? {
+                if theme_str.trim().parse::<usize>() == Ok(1) && tint == 0.0 {
+                    return Ok(None);
+                }
+            }
+        }
+
+        self.resolve_color_tag(e)
+    }
+
     /// Resolves an OpenXML `<color rgb="..." theme="..." indexed="..." tint="..." auto="..."/>` tag.
     pub fn resolve_color_tag(&self, e: &BytesStart<'_>) -> Result<Option<u32>, IoError> {
         let tint = attr_local(e, "tint")?
@@ -220,6 +243,9 @@ fn extract_drawingml_color(e: &BytesStart<'_>) -> Option<u32> {
 
 pub fn parse_hex_argb(hex: &str) -> Option<u32> {
     let clean = hex.trim().trim_start_matches('#');
+    if !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     match clean.len() {
         6 => {
             let rgb = u32::from_str_radix(clean, 16).ok()?;
@@ -504,8 +530,8 @@ fn parse_fonts_section(
     Ok(())
 }
 
-fn parse_single_font(
-    reader: &mut Reader<&[u8]>,
+fn parse_single_font<R: BufRead>(
+    reader: &mut Reader<R>,
     palette: &ColorPalette,
     end_tag: &str,
 ) -> Result<ParsedFont, IoError> {
@@ -535,8 +561,8 @@ fn parse_single_font(
 /// Shared property parser for `<font>` in `styles.xml` AND `<rPr>` in Rich Text runs (`sharedStrings.xml` / `inlineStr`).
 ///
 /// Per ReoGrid `NOTICE.md` (2026-12-22), missing `<sz>` leaves `size_pt: None` cleanly without error!
-pub(crate) fn parse_rich_run_props(
-    reader: &mut Reader<&[u8]>,
+pub(crate) fn parse_rich_run_props<R: BufRead>(
+    reader: &mut Reader<R>,
     palette: &ColorPalette,
     run: &mut RichTextRun,
 ) -> Result<(), IoError> {
@@ -587,7 +613,7 @@ fn apply_font_prop_tag(
             };
         }
         "color" => {
-            f.color_argb = palette.resolve_color_tag(e)?;
+            f.color_argb = palette.resolve_font_color_tag(e)?;
         }
         _ => {}
     }
@@ -671,6 +697,75 @@ fn parse_single_fill(
         None | Some("none") | Some("gray125") => Ok(None),
         Some("solid") => Ok(fg.or(bg)),
         Some(_) => Ok(fg.or(bg)),
+    }
+}
+
+/// Parses `<fill>` inside a differential `<dxf>` record (Conditional Formatting / Color Filter).
+///
+/// In OpenXML `<dxfs>`:
+/// - Conditional Formatting solid fills omit `patternType` and place the fill color in `<bgColor>`.
+/// - Excel `<colorFilter>` (and openpyxl/LibreOffice CF) specify `patternType="solid"` with the
+///   color in `<fgColor>` and white (`FFFFFFFF`) or `indexed="65"` in `<bgColor>`.
+/// - Excel `<colorFilter>` Automatic Font Color specifies `patternType="solid"` with
+///   `<fgColor auto="1"/>`, and No Fill specifies `patternType="none"`.
+fn parse_single_dxf_fill(
+    reader: &mut Reader<&[u8]>,
+    palette: &ColorPalette,
+) -> Result<Option<u32>, IoError> {
+    let mut pattern_type: Option<String> = None;
+    let mut fg: Option<u32> = None;
+    let mut fg_auto = false;
+    let mut bg: Option<u32> = None;
+    let mut buf = Vec::new();
+
+    loop {
+        buf.clear();
+        match reader
+            .read_event_into(&mut buf)
+            .map_err(|e| IoError::Xml(e.to_string()))?
+        {
+            Event::Start(e) => match e.local_name().as_ref() {
+                "patternFill" => {
+                    pattern_type = attr_local(&e, "patternType")?;
+                }
+                "fgColor" => {
+                    fg_auto = attr_local(&e, "auto")?
+                        .as_deref()
+                        .is_some_and(parse_xml_bool);
+                    fg = palette.resolve_color_tag(&e)?;
+                    skip_element(reader, &e)?;
+                }
+                "bgColor" => {
+                    bg = palette.resolve_color_tag(&e)?;
+                    skip_element(reader, &e)?;
+                }
+                _ => {}
+            },
+            Event::Empty(e) => match e.local_name().as_ref() {
+                "patternFill" => {
+                    pattern_type = attr_local(&e, "patternType")?;
+                }
+                "fgColor" => {
+                    fg_auto = attr_local(&e, "auto")?
+                        .as_deref()
+                        .is_some_and(parse_xml_bool);
+                    fg = palette.resolve_color_tag(&e)?;
+                }
+                "bgColor" => {
+                    bg = palette.resolve_color_tag(&e)?;
+                }
+                _ => {}
+            },
+            Event::End(e) if e.local_name().as_ref() == "fill" => break,
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+
+    match pattern_type.as_deref() {
+        Some("none") | Some("gray125") => Ok(None),
+        None => Ok(bg.or(fg)),
+        Some(_) => Ok(if fg_auto { None } else { fg.or(bg) }),
     }
 }
 
@@ -1066,7 +1161,7 @@ fn parse_single_dxf(
                     }
                 }
                 "fill" => {
-                    dxf.bg_argb = parse_single_fill(reader, palette)?;
+                    dxf.bg_argb = parse_single_dxf_fill(reader, palette)?;
                 }
                 "border" => {
                     let b = parse_single_border(reader, palette)?;
@@ -1102,22 +1197,47 @@ struct ExportFontKey {
     fg_argb: Option<u32>,
 }
 
+/// Differential `<dxf>` entry serialized into `xl/styles.xml`.
+///
+/// Excel requires different `<fill><patternFill>` representations for Conditional Formatting vs
+/// AutoFilter `<colorFilter>` entries:
+/// - Conditional Formatting uses `<patternFill><bgColor rgb="..."/></patternFill>` (omitting
+///   `patternType`) so Excel paints the exact interior fill color.
+/// - AutoFilter `<colorFilter>` stores BOTH cell color and font color (`cellColor="0"`) inside
+///   `<fill><patternFill patternType="solid"><fgColor rgb="FFRRGGBB"/><bgColor rgb="FFFFFFFF"/></patternFill></fill>`,
+///   No Fill as `patternType="none"` with `indexed="64"`/`indexed="65"`, and Automatic Font Color
+///   as `patternType="solid"` with `fgColor auto="1"` and `bgColor indexed="65"`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) enum ExportDxf {
+    ConditionalFormat(DxfStyle),
+    ColorFilterSolid(u32),
+    ColorFilterNoFill,
+    ColorFilterAutoFont,
+}
+
 /// Serializes `style_table` and differential `dxfs` into a valid ECMA-376 `xl/styles.xml` stream,
 /// returning `(xml_bytes, style_id_to_xf_idx_map)`.
 pub fn write_styles_xml(
     style_table: &StyleTable,
     dxfs: &[DxfStyle],
 ) -> Result<(Vec<u8>, Vec<u32>), IoError> {
-    write_styles_xml_with_xf0(style_table, dxfs, None)
+    let wrapped: Vec<ExportDxf> = dxfs
+        .iter()
+        .cloned()
+        .map(ExportDxf::ConditionalFormat)
+        .collect();
+    write_styles_xml_with_export_dxfs(style_table, &wrapped, None, None)
 }
 
-/// Serializes `style_table` and `dxfs` into `xl/styles.xml`, placing `xf0_style_id` (when present,
-/// e.g. `"Times New Roman"` 11pt from an imported workbook's `cellXfs[0]`) at `xf[0]` / `font[0]`
-/// so the workbook-wide default font survives round-trips losslessly.
-pub(crate) fn write_styles_xml_with_xf0(
+/// Serializes `style_table` and typed [`ExportDxf`] entries into `xl/styles.xml`, placing
+/// `xf0_style_override` (or `xf0_style_id` when present, e.g. `"Times New Roman"` 11pt from an
+/// imported workbook's `cellXfs[0]`) at `xf[0]` / `font[0]` so the workbook-wide default font
+/// survives round-trips losslessly even after CRDT `StyleTable` re-indexing.
+pub(crate) fn write_styles_xml_with_export_dxfs(
     style_table: &StyleTable,
-    dxfs: &[DxfStyle],
+    dxfs: &[ExportDxf],
     xf0_style_id: Option<StyleId>,
+    xf0_style_override: Option<&CellStyle>,
 ) -> Result<(Vec<u8>, Vec<u32>), IoError> {
     let mut custom_num_fmts: Vec<(u16, String)> = Vec::new();
     let mut custom_fmt_by_code: HashMap<String, u16> = HashMap::new();
@@ -1125,7 +1245,11 @@ pub(crate) fn write_styles_xml_with_xf0(
     let mut next_custom_fmt_id: u16 = 164;
 
     // Reserve custom numFmtIds already explicitly declared >= 164.
-    for (_, cs) in style_table.iter() {
+    for cs in style_table
+        .iter()
+        .map(|(_, cs)| cs)
+        .chain(xf0_style_override)
+    {
         if let Some(ref code) = cs.num_fmt_code {
             let id = if cs.num_fmt_id >= 164 && !used_fmt_ids.contains_key(&cs.num_fmt_id) {
                 cs.num_fmt_id
@@ -1149,10 +1273,17 @@ pub(crate) fn write_styles_xml_with_xf0(
         }
     }
 
-    let effective_xf0_sid = xf0_style_id
-        .filter(|&sid| style_table.resolve(sid).is_some())
-        .unwrap_or(StyleId::DEFAULT);
-    let base_xf0_style = style_table.get(effective_xf0_sid);
+    let effective_xf0_sid = if xf0_style_override.is_some() {
+        None
+    } else {
+        Some(
+            xf0_style_id
+                .filter(|&sid| style_table.resolve(sid).is_some())
+                .unwrap_or(StyleId::DEFAULT),
+        )
+    };
+    let base_xf0_style = xf0_style_override
+        .unwrap_or_else(|| style_table.get(effective_xf0_sid.unwrap_or(StyleId::DEFAULT)));
     let default_font_family = base_xf0_style
         .font_family
         .as_deref()
@@ -1244,9 +1375,11 @@ pub(crate) fn write_styles_xml_with_xf0(
         }
     };
 
-    // Emit `effective_xf0_sid` at `cellXfs[0]` first!
+    // Emit `base_xf0_style` at `cellXfs[0]` first!
     xfs.push(build_xf_entry(base_xf0_style));
-    style_to_xf[effective_xf0_sid.0 as usize] = 0;
+    if let Some(sid) = effective_xf0_sid {
+        style_to_xf[sid.0 as usize] = 0;
+    }
 
     let xf0_is_plain_font_default = !base_xf0_style.bold
         && !base_xf0_style.italic
@@ -1263,7 +1396,11 @@ pub(crate) fn write_styles_xml_with_xf0(
         && base_xf0_style.indent == 0;
 
     for (sid, cs) in style_table.iter() {
-        if sid == effective_xf0_sid {
+        if Some(sid) == effective_xf0_sid {
+            continue;
+        }
+        if xf0_style_override.is_some() && cs == base_xf0_style {
+            style_to_xf[sid.0 as usize] = 0;
             continue;
         }
         if sid == StyleId::DEFAULT && xf0_is_plain_font_default {
@@ -1530,7 +1667,7 @@ pub(crate) fn write_styles_xml_with_xf0(
             .write_event(Event::Start(dxfs_root))
             .map_err(|e| IoError::Xml(e.to_string()))?;
         for d in dxfs {
-            write_dxf_element(&mut writer, d)?;
+            write_export_dxf_element(&mut writer, d)?;
         }
         writer
             .write_event(Event::End(BytesEnd::new("dxfs")))
@@ -1564,8 +1701,8 @@ fn font_key_of_with_default(cs: &CellStyle, default_family: &str) -> ExportFontK
     }
 }
 
-pub(crate) fn write_underline_tag(
-    writer: &mut Writer<Vec<u8>>,
+pub(crate) fn write_underline_tag<W: std::io::Write>(
+    writer: &mut Writer<W>,
     u: UnderlineStyle,
 ) -> Result<(), IoError> {
     match u {
@@ -1676,6 +1813,137 @@ fn write_single_border_edge(
     }
 }
 
+fn write_dxf_fill(writer: &mut Writer<Vec<u8>>, argb: u32) -> Result<(), IoError> {
+    writer
+        .write_event(Event::Start(BytesStart::new("fill")))
+        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer
+        .write_event(Event::Start(BytesStart::new("patternFill")))
+        .map_err(|e| IoError::Xml(e.to_string()))?;
+    let mut bg = BytesStart::new("bgColor");
+    let hex = format!("{argb:08X}");
+    bg.push_attribute(("rgb", hex.as_str()));
+    writer
+        .write_event(Event::Empty(bg))
+        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer
+        .write_event(Event::End(BytesEnd::new("patternFill")))
+        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer
+        .write_event(Event::End(BytesEnd::new("fill")))
+        .map_err(|e| IoError::Xml(e.to_string()))?;
+    Ok(())
+}
+
+fn write_export_dxf_element(
+    writer: &mut Writer<Vec<u8>>,
+    entry: &ExportDxf,
+) -> Result<(), IoError> {
+    match entry {
+        ExportDxf::ConditionalFormat(d) => write_dxf_element(writer, d),
+        ExportDxf::ColorFilterSolid(argb) => {
+            writer
+                .write_event(Event::Start(BytesStart::new("dxf")))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer
+                .write_event(Event::Start(BytesStart::new("fill")))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+            let mut pf = BytesStart::new("patternFill");
+            pf.push_attribute(("patternType", "solid"));
+            writer
+                .write_event(Event::Start(pf))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+            let mut fg = BytesStart::new("fgColor");
+            let hex = format!("{:08X}", 0xFF00_0000 | (argb & 0x00FF_FFFF));
+            fg.push_attribute(("rgb", hex.as_str()));
+            writer
+                .write_event(Event::Empty(fg))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+            let mut bg = BytesStart::new("bgColor");
+            bg.push_attribute(("rgb", "FFFFFFFF"));
+            writer
+                .write_event(Event::Empty(bg))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer
+                .write_event(Event::End(BytesEnd::new("patternFill")))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer
+                .write_event(Event::End(BytesEnd::new("fill")))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer
+                .write_event(Event::End(BytesEnd::new("dxf")))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+            Ok(())
+        }
+        ExportDxf::ColorFilterNoFill => {
+            writer
+                .write_event(Event::Start(BytesStart::new("dxf")))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer
+                .write_event(Event::Start(BytesStart::new("fill")))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+            let mut pf = BytesStart::new("patternFill");
+            pf.push_attribute(("patternType", "none"));
+            writer
+                .write_event(Event::Start(pf))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+            let mut fg = BytesStart::new("fgColor");
+            fg.push_attribute(("indexed", "64"));
+            writer
+                .write_event(Event::Empty(fg))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+            let mut bg = BytesStart::new("bgColor");
+            bg.push_attribute(("indexed", "65"));
+            writer
+                .write_event(Event::Empty(bg))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer
+                .write_event(Event::End(BytesEnd::new("patternFill")))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer
+                .write_event(Event::End(BytesEnd::new("fill")))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer
+                .write_event(Event::End(BytesEnd::new("dxf")))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+            Ok(())
+        }
+        ExportDxf::ColorFilterAutoFont => {
+            writer
+                .write_event(Event::Start(BytesStart::new("dxf")))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer
+                .write_event(Event::Start(BytesStart::new("fill")))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+            let mut pf = BytesStart::new("patternFill");
+            pf.push_attribute(("patternType", "solid"));
+            writer
+                .write_event(Event::Start(pf))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+            let mut fg = BytesStart::new("fgColor");
+            fg.push_attribute(("auto", "1"));
+            writer
+                .write_event(Event::Empty(fg))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+            let mut bg = BytesStart::new("bgColor");
+            bg.push_attribute(("indexed", "65"));
+            writer
+                .write_event(Event::Empty(bg))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer
+                .write_event(Event::End(BytesEnd::new("patternFill")))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer
+                .write_event(Event::End(BytesEnd::new("fill")))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer
+                .write_event(Event::End(BytesEnd::new("dxf")))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+            Ok(())
+        }
+    }
+}
+
 fn write_dxf_element(writer: &mut Writer<Vec<u8>>, d: &DxfStyle) -> Result<(), IoError> {
     writer
         .write_event(Event::Start(BytesStart::new("dxf")))
@@ -1727,7 +1995,7 @@ fn write_dxf_element(writer: &mut Writer<Vec<u8>>, d: &DxfStyle) -> Result<(), I
             .map_err(|e| IoError::Xml(e.to_string()))?;
     }
     if let Some(bg) = d.bg_argb {
-        write_solid_fill(writer, bg)?;
+        write_dxf_fill(writer, bg)?;
     }
     if let Some(ref b) = d.borders {
         write_border_element(writer, b)?;

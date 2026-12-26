@@ -14,21 +14,22 @@
 //!   `[Content_Types].xml`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{BufWriter, Write};
 
 use quick_xml::Reader;
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::writer::Writer;
 use rspreadsheet_locale::round_15_significant;
 use rspreadsheet_model::{
-    CellCoord, CellError, CellValue, CellView, CfValueObject, ColId, ColumnFilterKind,
-    ComparisonOperator, ConditionalFormatKind, DataValidationKind, DxfStyle, Hyperlink,
-    IconSetKind, PageOrder, PageOrientation, RichTextRun, RowId, SheetId, SheetStore,
-    SheetVisibility, SortOrder, StableRange, StyleId, TextOperator, ValidationErrorStyle,
-    VisualRect, Workbook, col_index_to_letters, excel_names_eq_ignore_case, format_a1,
-    quote_sheet_name, resolve_stable_range, rule_base_cell,
+    CellCoord, CellError, CellStyle, CellValue, CellView, CfValueObject, ColId, ColumnFilterKind,
+    ComparisonOperator, ConditionalFormatKind, DataValidationKind, Hyperlink, IconSetKind,
+    PageOrder, PageOrientation, RichTextRun, RowId, SheetId, SheetStore, SheetVisibility,
+    SortOrder, StableRange, StringId, StyleId, TextOperator, ValidationErrorStyle, VisualRect,
+    Workbook, col_index_to_letters, excel_names_eq_ignore_case, format_a1, quote_sheet_name,
+    resolve_stable_range, rule_base_cell,
 };
 
-use crate::opc::OpcWriter;
+use crate::opc::{OpcWriter, ZipCompression};
 use crate::xlsx::comments::{
     CT_COMMENTS, CT_VML_DRAWING, REL_TYPE_VML_DRAWING, plan_sheet_comments,
 };
@@ -40,9 +41,10 @@ use crate::xlsx::metadata::{
 };
 use crate::xlsx::prefix::ensure_openxml_formula_prefixes;
 use crate::xlsx::reader::{
-    parse_workbook_sheet_decls, px_to_excel_col_width, px_to_points, rels_path_for,
+    parse_a1_range_or_cell, parse_workbook_sheet_decls, px_to_excel_col_width, px_to_points,
+    rels_path_for,
 };
-use crate::xlsx::styles::{write_styles_xml_with_xf0, write_underline_tag};
+use crate::xlsx::styles::{ExportDxf, write_styles_xml_with_export_dxfs, write_underline_tag};
 use crate::xlsx::xml_util::{
     attr_local, ensure_ext_lst_namespaces, escape_openxml_xstring, needs_xml_space_preserve,
     skip_element,
@@ -63,6 +65,10 @@ const REL_TYPE_SHARED_STRINGS: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings";
 const REL_TYPE_SHARED_STRINGS_STRICT: &str =
     "http://purl.oclc.org/ooxml/officeDocument/relationships/sharedStrings";
+const REL_TYPE_CALC_CHAIN: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/calcChain";
+const REL_TYPE_CALC_CHAIN_STRICT: &str =
+    "http://purl.oclc.org/ooxml/officeDocument/relationships/calcChain";
 const REL_TYPE_HYPERLINK: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink";
 const REL_TYPE_DRAWING: &str =
@@ -119,28 +125,35 @@ impl RichRunHashKey {
 }
 
 enum SstItem {
-    Plain(String),
+    Plain(StringId),
     Rich(Vec<RichTextRun>),
 }
 
 #[derive(Default)]
 struct SharedStringsBuilder {
     entries: Vec<SstItem>,
-    plain_index: HashMap<String, u32>,
+    /// Direct `StringId -> sst_idx` lookup (`u32::MAX` = not yet emitted), avoiding cloning every
+    /// unique workbook string twice during export.
+    sid_to_sst: Vec<u32>,
     rich_index: HashMap<Vec<RichRunHashKey>, u32>,
     total_refs: u32,
 }
 
 impl SharedStringsBuilder {
-    fn intern_plain(&mut self, text: &str) -> u32 {
+    fn intern_plain_id(&mut self, sid: StringId) -> u32 {
         self.total_refs = self.total_refs.saturating_add(1);
-        if let Some(&idx) = self.plain_index.get(text) {
-            return idx;
+        let idx = sid.0 as usize;
+        if idx >= self.sid_to_sst.len() {
+            self.sid_to_sst.resize(idx + 1, u32::MAX);
         }
-        let idx = self.entries.len() as u32;
-        self.entries.push(SstItem::Plain(text.to_string()));
-        self.plain_index.insert(text.to_string(), idx);
-        idx
+        let existing = self.sid_to_sst[idx];
+        if existing != u32::MAX {
+            return existing;
+        }
+        let sst_idx = self.entries.len() as u32;
+        self.entries.push(SstItem::Plain(sid));
+        self.sid_to_sst[idx] = sst_idx;
+        sst_idx
     }
 
     fn intern_rich(&mut self, runs: &[RichTextRun]) -> u32 {
@@ -155,15 +168,24 @@ impl SharedStringsBuilder {
         idx
     }
 
-    fn to_xml_bytes(&self) -> Result<Vec<u8>, IoError> {
-        let mut writer = Writer::new(Vec::with_capacity(512 + self.entries.len() * 64));
+    fn write_xml_to<W: Write>(self, wb: &Workbook, out: W) -> Result<W, IoError> {
+        let SharedStringsBuilder {
+            entries,
+            sid_to_sst,
+            rich_index,
+            total_refs,
+        } = self;
+        drop(sid_to_sst);
+        drop(rich_index);
+
+        let mut writer = Writer::new(out);
         writer
             .write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), Some("yes"))))
             .map_err(|e| IoError::Xml(e.to_string()))?;
 
         let mut root = BytesStart::new("sst");
-        let count_s = self.total_refs.to_string();
-        let uniq_s = self.entries.len().to_string();
+        let count_s = total_refs.to_string();
+        let uniq_s = entries.len().to_string();
         root.extend_attributes([
             (
                 "xmlns",
@@ -176,13 +198,13 @@ impl SharedStringsBuilder {
             .write_event(Event::Start(root))
             .map_err(|e| IoError::Xml(e.to_string()))?;
 
-        for item in &self.entries {
+        for item in &entries {
             writer
                 .write_event(Event::Start(BytesStart::new("si")))
                 .map_err(|e| IoError::Xml(e.to_string()))?;
             match item {
-                SstItem::Plain(text) => {
-                    write_t_tag(&mut writer, text)?;
+                SstItem::Plain(sid) => {
+                    write_t_tag(&mut writer, wb.strings.get(*sid))?;
                 }
                 SstItem::Rich(runs) => {
                     for run in runs {
@@ -202,7 +224,7 @@ impl SharedStringsBuilder {
     }
 }
 
-fn write_t_tag(writer: &mut Writer<Vec<u8>>, text: &str) -> Result<(), IoError> {
+fn write_t_tag<W: Write>(writer: &mut Writer<W>, text: &str) -> Result<(), IoError> {
     let escaped_x = escape_openxml_xstring(text);
     let mut t = BytesStart::new("t");
     if needs_xml_space_preserve(&escaped_x) {
@@ -220,7 +242,7 @@ fn write_t_tag(writer: &mut Writer<Vec<u8>>, text: &str) -> Result<(), IoError> 
     Ok(())
 }
 
-fn write_rich_run(writer: &mut Writer<Vec<u8>>, run: &RichTextRun) -> Result<(), IoError> {
+fn write_rich_run<W: Write>(writer: &mut Writer<W>, run: &RichTextRun) -> Result<(), IoError> {
     writer
         .write_event(Event::Start(BytesStart::new("r")))
         .map_err(|e| IoError::Xml(e.to_string()))?;
@@ -390,9 +412,27 @@ fn load_or_fallback_roundtrip_sidecar(
     Ok(RoundtripSidecar {
         orig_wb_path: Some("xl/workbook.xml".to_string()),
         xf0_style_id: None,
+        xf0_style: None,
         tabs,
         cell_meta: Vec::new(),
     })
+}
+
+/// Extracts the authoritative `cellXfs[0]` default [`CellStyle`] recorded during `.xlsx` import,
+/// before any subsequent CRDT `StyleTable` re-indexing can invalidate `xf0StyleId`.
+pub fn extract_xf0_style(wb: &Workbook) -> Option<CellStyle> {
+    let raw_sidecar = find_raw_entry_ci(
+        &wb.unknown_parts.raw_zip_entries,
+        INTERNAL_ROUNDTRIP_SIDECAR_PATH,
+    )?;
+    let sidecar = decode_roundtrip_sidecar(raw_sidecar).ok()?;
+    if let Some(style) = sidecar.xf0_style {
+        return Some(style);
+    }
+    match sidecar.xf0_style_id {
+        Some(sid) if sid != StyleId::DEFAULT => wb.styles.resolve(sid).cloned(),
+        _ => Some(CellStyle::default()),
+    }
 }
 
 /// Serializes a [`Workbook`] and its formulas (via [`FormulaExportSource`]) into a valid OpenXML
@@ -400,6 +440,17 @@ fn load_or_fallback_roundtrip_sidecar(
 pub fn write_xlsx_bytes(
     wb: &Workbook,
     formulas: &dyn FormulaExportSource,
+) -> Result<Vec<u8>, IoError> {
+    write_xlsx_bytes_with_xf0(wb, formulas, None)
+}
+
+/// Like [`write_xlsx_bytes`], but uses `xf0_style_override` as the authoritative `cellXfs[0]`
+/// default style instead of trusting a potentially stale `xf0StyleId` after CRDT `StyleTable`
+/// re-indexing.
+pub fn write_xlsx_bytes_with_xf0(
+    wb: &Workbook,
+    formulas: &dyn FormulaExportSource,
+    xf0_style_override: Option<&CellStyle>,
 ) -> Result<Vec<u8>, IoError> {
     if wb.sheets.is_empty() {
         return Err(IoError::InvalidSpreadsheetStructure(
@@ -419,19 +470,24 @@ pub fn write_xlsx_bytes(
 
     let sidecar = load_or_fallback_roundtrip_sidecar(wb, &preserved_wb_rels)?;
 
-    // 1. Collect differential `<dxf>` styles for conditional formatting rules and serialize `xl/styles.xml`
-    //    (preserving non-Calibri workbook default `xf[0]` font such as `"Times New Roman"` 11pt).
-    let (dxfs, dxf_index_map) = collect_workbook_dxfs(wb);
-    let (styles_xml, style_to_xf) =
-        write_styles_xml_with_xf0(&wb.styles, &dxfs, sidecar.xf0_style_id)?;
+    // 1. Collect differential `<dxf>` styles for conditional formatting rules and color filters,
+    //    then serialize `xl/styles.xml` (preserving non-Calibri workbook default `xf[0]` font).
+    let (dxfs, dxf_index_map, filter_color_dxf_map) = collect_workbook_dxfs(wb);
+    let effective_xf0_override = xf0_style_override.or(sidecar.xf0_style.as_ref());
+    let (styles_xml, style_to_xf) = write_styles_xml_with_export_dxfs(
+        &wb.styles,
+        &dxfs,
+        sidecar.xf0_style_id,
+        effective_xf0_override,
+    )?;
 
-    // 2. Pre-resolve exported formulas across all worksheets so we know ahead of time whether any
-    //    Dynamic Array formula is present (which requires `xl/metadata.xml` `XLDAPR` + `cm`).
+    // 2. Pre-resolve exported formulas across all worksheets without materializing a full-sheet
+    //    populated-cells `Vec` (zero intermediate cell copies on multi-million-cell workbooks!).
     let mut resolved_formulas: HashMap<CellCoord, FormulaExport> = HashMap::new();
     let mut any_dynamic_array = false;
 
     for sh in &wb.sheets {
-        for (_, _, rid, cid, cell) in sh.iter_populated_cells() {
+        sh.for_each_populated_cell(|_, _, rid, cid, cell| {
             if let Some(fid) = cell.formula {
                 let coord = CellCoord::new(sh.id, rid, cid);
                 if let Some(mut fe) = formulas.formula_for_cell(coord, fid) {
@@ -442,7 +498,7 @@ pub fn write_xlsx_bytes(
                     resolved_formulas.insert(coord, fe);
                 }
             }
-        }
+        });
     }
 
     // 3. Build or non-destructively merge `xl/metadata.xml` when `any_dynamic_array == true`.
@@ -566,6 +622,16 @@ pub fn write_xlsx_bytes(
 
     // Track deleted worksheet paths AND their orphan `xl/worksheets/_rels/sheet{k}.xml.rels` files!
     let mut deleted_part_paths_lower: HashSet<String> = HashSet::new();
+    // Always drop stale `xl/calcChain.xml` (and any calcChain relationship target): Excel
+    // regenerates the calculation chain automatically on open, whereas a stale `calcChain.xml`
+    // referencing modified/deleted formulas triggers a File Repair / Corruption dialog in Excel!
+    deleted_part_paths_lower.insert("xl/calcchain.xml".to_string());
+    for r in &preserved_wb_rels {
+        if r.rel_type == REL_TYPE_CALC_CHAIN || r.rel_type == REL_TYPE_CALC_CHAIN_STRICT {
+            deleted_part_paths_lower
+                .insert(resolve_opc_target("xl", &r.target).to_ascii_lowercase());
+        }
+    }
     for orig_zp_lower in &all_orig_ws_zip_paths_lower {
         if !used_ws_targets_lower.contains(orig_zp_lower) {
             deleted_part_paths_lower.insert(orig_zp_lower.clone());
@@ -589,10 +655,8 @@ pub fn write_xlsx_bytes(
             .insert((cm.row_id, cm.col_id), *cm);
     }
 
-    // 5. Serialize all live worksheets & collect shared strings + any updated/deleted worksheet `.rels`.
-    let mut sst_builder = SharedStringsBuilder::default();
-    let mut written_worksheets: Vec<(String, Vec<u8>)> = Vec::with_capacity(wb.sheets.len());
-    let mut updated_sheet_rels: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    // 5. Plan comments & worksheet `.rels` ahead of time so `[Content_Types].xml` can be built
+    //    before streaming multi-megabyte worksheet XML directly into the ZIP DEFLATE writer.
     let mut comment_parts: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut taken_paths: HashSet<String> = wb
         .unknown_parts
@@ -600,6 +664,8 @@ pub fn write_xlsx_bytes(
         .keys()
         .map(|p| p.to_ascii_lowercase())
         .collect();
+    let mut planned_sheet_rels: Vec<(String, Vec<OpcRelationship>, bool)> =
+        Vec::with_capacity(wb.sheets.len());
 
     for (idx, sh) in wb.sheets.iter().enumerate() {
         let plan = &planned_sheets[idx];
@@ -623,38 +689,8 @@ pub fn write_xlsx_bytes(
         }
         let comment_rels_changed = comments.rels.is_some();
         let existing_sh_rels = comments.rels.unwrap_or(existing_sh_rels);
-        let sh_cell_meta = cell_meta_by_sheet.get(&sh.id);
-
-        let (sheet_xml, rels_update) = write_worksheet_xml(
-            wb,
-            sh,
-            &existing_sh_rels,
-            &style_to_xf,
-            &dxf_index_map,
-            &resolved_formulas,
-            xldapr_cm_idx,
-            sh_cell_meta,
-            &mut sst_builder,
-        )?;
-        written_worksheets.push((plan.zip_path.clone(), sheet_xml));
-        match rels_update {
-            SheetRelsUpdate::Unchanged if !comment_rels_changed => {}
-            SheetRelsUpdate::Unchanged if existing_sh_rels.is_empty() => {
-                deleted_part_paths_lower.insert(sh_rels_path.to_ascii_lowercase());
-            }
-            SheetRelsUpdate::Unchanged => {
-                updated_sheet_rels.insert(sh_rels_path, write_rels_xml(&existing_sh_rels)?);
-            }
-            SheetRelsUpdate::Updated(sh_rels_bytes) => {
-                updated_sheet_rels.insert(sh_rels_path, sh_rels_bytes);
-            }
-            SheetRelsUpdate::RemoveEmpty => {
-                deleted_part_paths_lower.insert(sh_rels_path.to_ascii_lowercase());
-            }
-        }
+        planned_sheet_rels.push((sh_rels_path, existing_sh_rels, comment_rels_changed));
     }
-
-    let sst_xml = sst_builder.to_xml_bytes()?;
 
     // 6. Build final `xl/_rels/workbook.xml.rels`.
     let mut final_wb_rels: Vec<OpcRelationship> = Vec::new();
@@ -672,8 +708,12 @@ pub fn write_xlsx_bytes(
     let mut has_meta_rel = false;
 
     for r in &preserved_wb_rels {
-        if r.rel_type == REL_TYPE_WORKSHEET || r.rel_type == REL_TYPE_WORKSHEET_STRICT {
-            continue; // Emitted accurately for surviving/added worksheets above.
+        if r.rel_type == REL_TYPE_WORKSHEET
+            || r.rel_type == REL_TYPE_WORKSHEET_STRICT
+            || r.rel_type == REL_TYPE_CALC_CHAIN
+            || r.rel_type == REL_TYPE_CALC_CHAIN_STRICT
+        {
+            continue; // Emitted accurately for surviving/added worksheets above; stale calcChain dropped.
         }
         if r.rel_type == REL_TYPE_STYLES || r.rel_type == REL_TYPE_STYLES_STRICT {
             has_styles_rel = true;
@@ -800,20 +840,73 @@ pub fn write_xlsx_bytes(
         &wb_rels_xml,
     )?;
     write_opc_part(&mut opc, &mut written_paths_lower, "xl/styles.xml", &styles_xml)?;
-    write_opc_part(
-        &mut opc,
-        &mut written_paths_lower,
-        "xl/sharedStrings.xml",
-        &sst_xml,
-    )?;
+    drop(styles_xml);
 
     if let Some(ref meta_bytes) = merged_metadata_xml {
         write_opc_part(&mut opc, &mut written_paths_lower, "xl/metadata.xml", meta_bytes)?;
     }
 
-    for (ws_path, ws_bytes) in &written_worksheets {
-        write_opc_part(&mut opc, &mut written_paths_lower, ws_path, ws_bytes)?;
+    // Stream each worksheet directly into the ZIP DEFLATE writer without materializing uncompressed
+    // multi-hundred-megabyte XML buffers in RAM, collecting shared strings & updated `.rels` on the fly.
+    let mut sst_builder = SharedStringsBuilder::default();
+    let mut updated_sheet_rels: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+
+    for (idx, sh) in wb.sheets.iter().enumerate() {
+        let plan = &planned_sheets[idx];
+        let (ref sh_rels_path, ref existing_sh_rels, comment_rels_changed) =
+            planned_sheet_rels[idx];
+        let sh_cell_meta = cell_meta_by_sheet.get(&sh.id);
+
+        let entry_writer = opc.begin_stream_entry(&plan.zip_path, ZipCompression::Deflate)?;
+        let mut buf_writer = BufWriter::with_capacity(64 * 1024, entry_writer);
+        let rels_update = write_worksheet_xml_to(
+            &mut buf_writer,
+            wb,
+            sh,
+            existing_sh_rels,
+            &style_to_xf,
+            &dxf_index_map,
+            &filter_color_dxf_map,
+            &resolved_formulas,
+            xldapr_cm_idx,
+            sh_cell_meta,
+            &mut sst_builder,
+        )?;
+        let entry_writer = buf_writer
+            .into_inner()
+            .map_err(|e| IoError::Xml(e.error().to_string()))?;
+        entry_writer.finish()?;
+        written_paths_lower.insert(plan.zip_path.to_ascii_lowercase());
+
+        match rels_update {
+            SheetRelsUpdate::Unchanged if !comment_rels_changed => {}
+            SheetRelsUpdate::Unchanged if existing_sh_rels.is_empty() => {
+                deleted_part_paths_lower.insert(sh_rels_path.to_ascii_lowercase());
+            }
+            SheetRelsUpdate::Unchanged => {
+                updated_sheet_rels.insert(sh_rels_path.clone(), write_rels_xml(existing_sh_rels)?);
+            }
+            SheetRelsUpdate::Updated(sh_rels_bytes) => {
+                updated_sheet_rels.insert(sh_rels_path.clone(), sh_rels_bytes);
+            }
+            SheetRelsUpdate::RemoveEmpty => {
+                deleted_part_paths_lower.insert(sh_rels_path.to_ascii_lowercase());
+            }
+        }
     }
+
+    // Stream `xl/sharedStrings.xml` directly into the ZIP DEFLATE writer as well.
+    {
+        let sst_writer = opc.begin_stream_entry("xl/sharedStrings.xml", ZipCompression::Deflate)?;
+        let buf_writer = BufWriter::with_capacity(64 * 1024, sst_writer);
+        let buf_writer = sst_builder.write_xml_to(wb, buf_writer)?;
+        let sst_writer = buf_writer
+            .into_inner()
+            .map_err(|e| IoError::Xml(e.error().to_string()))?;
+        sst_writer.finish()?;
+        written_paths_lower.insert("xl/sharedstrings.xml".to_string());
+    }
+
     for (path, bytes) in &comment_parts {
         write_opc_part(&mut opc, &mut written_paths_lower, path, bytes)?;
     }
@@ -952,27 +1045,57 @@ fn alloc_next_xml_sheet_id(used: &mut HashSet<u32>) -> u32 {
     }
 }
 
-fn collect_workbook_dxfs(wb: &Workbook) -> (Vec<DxfStyle>, HashMap<usize, u32>) {
-    // Maps `(sheet_idx << 20 | rule_idx)` to `dxfId`.
-    let mut dxfs: Vec<DxfStyle> = Vec::new();
+type CollectedWorkbookDxfs = (
+    Vec<ExportDxf>,
+    HashMap<usize, u32>,
+    HashMap<(usize, ColId), u32>,
+);
+
+fn collect_workbook_dxfs(wb: &Workbook) -> CollectedWorkbookDxfs {
+    // Maps `(sheet_idx << 20 | rule_idx)` to `dxfId` for CF rules, and `(sheet_idx, col_id)` to
+    // `dxfId` for AutoFilter `<colorFilter>` entries (always emitting a `dxfId` for every color
+    // filter mode — Cell Color, No Fill, Font Color, and Automatic Font Color — as Excel requires).
+    let mut dxfs: Vec<ExportDxf> = Vec::new();
     let mut rule_to_dxf: HashMap<usize, u32> = HashMap::new();
+    let mut filter_to_dxf: HashMap<(usize, ColId), u32> = HashMap::new();
+
+    let mut intern_dxf = |entry: ExportDxf| -> u32 {
+        match dxfs.iter().position(|existing| *existing == entry) {
+            Some(pos) => pos as u32,
+            None => {
+                let id = dxfs.len() as u32;
+                dxfs.push(entry);
+                id
+            }
+        }
+    };
 
     for (s_idx, sh) in wb.sheets.iter().enumerate() {
         for (r_idx, rule) in sh.conditional_formats.iter().enumerate() {
             if let Some(st) = rule.kind.style() {
-                let dxf_id = match dxfs.iter().position(|existing| existing == st) {
-                    Some(pos) => pos as u32,
-                    None => {
-                        let id = dxfs.len() as u32;
-                        dxfs.push(st.clone());
-                        id
-                    }
-                };
+                let dxf_id = intern_dxf(ExportDxf::ConditionalFormat(st.clone()));
                 rule_to_dxf.insert((s_idx << 20) | r_idx, dxf_id);
             }
         }
+        if let Some(ref af) = sh.auto_filter {
+            for cf in &af.column_filters {
+                if let ColumnFilterKind::Color {
+                    cell_color,
+                    color_argb,
+                } = cf.kind
+                {
+                    let entry = match color_argb {
+                        Some(argb) => ExportDxf::ColorFilterSolid(0xFF00_0000 | (argb & 0x00FF_FFFF)),
+                        None if cell_color => ExportDxf::ColorFilterNoFill,
+                        None => ExportDxf::ColorFilterAutoFont,
+                    };
+                    let dxf_id = intern_dxf(entry);
+                    filter_to_dxf.insert((s_idx, cf.col), dxf_id);
+                }
+            }
+        }
     }
-    (dxfs, rule_to_dxf)
+    (dxfs, rule_to_dxf, filter_to_dxf)
 }
 
 fn write_workbook_xml(wb: &Workbook, final_tabs: &[FinalWorkbookTab]) -> Result<Vec<u8>, IoError> {
@@ -1261,24 +1384,26 @@ fn collect_export_defined_names(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn write_worksheet_xml(
+fn write_worksheet_xml_to<W: Write>(
+    out: W,
     wb: &Workbook,
     sh: &SheetStore,
     existing_sh_rels: &[OpcRelationship],
     style_to_xf: &[u32],
     dxf_index_map: &HashMap<usize, u32>,
+    filter_color_dxf_map: &HashMap<(usize, ColId), u32>,
     resolved_formulas: &HashMap<CellCoord, FormulaExport>,
     xldapr_cm_idx: Option<u32>,
     sh_cell_meta: Option<&HashMap<(RowId, ColId), PreservedCellMeta>>,
     sst_builder: &mut SharedStringsBuilder,
-) -> Result<(Vec<u8>, SheetRelsUpdate), IoError> {
+) -> Result<SheetRelsUpdate, IoError> {
     let sheet_idx = wb
         .sheets
         .iter()
         .position(|s| s.id == sh.id)
         .unwrap_or(0);
 
-    let mut writer = Writer::new(Vec::with_capacity(4096));
+    let mut writer = Writer::new(out);
     writer
         .write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), Some("yes"))))
         .map_err(|e| IoError::Xml(e.to_string()))?;
@@ -1447,7 +1572,7 @@ fn write_worksheet_xml(
     // 7. `<autoFilter>`
     if let Some(ref af) = sh.auto_filter {
         if let Some(rect) = resolve_stable_range(&af.range, &sh.rows, &sh.cols) {
-            write_auto_filter_section(&mut writer, sh, af, rect)?;
+            write_auto_filter_section(&mut writer, sh, sheet_idx, af, rect, filter_color_dxf_map)?;
         }
     }
 
@@ -1473,13 +1598,25 @@ fn write_worksheet_xml(
             .map_err(|e| IoError::Xml(e.to_string()))?;
     }
 
-    // 9. `<conditionalFormatting>`, with priorities counted from 1 as Excel requires.
+    // 9. `<conditionalFormatting>`, with strictly unique positive priorities as Excel requires.
     let lowest = sh.conditional_formats.iter().map(|r| r.priority).min();
     let raise = lowest.map_or(0, |p| 1i32.saturating_sub(p).max(0));
+    let mut order: Vec<usize> = (0..sh.conditional_formats.len()).collect();
+    order.sort_by_key(|&i| (sh.conditional_formats[i].priority, sh.conditional_formats[i].id, i));
+    let mut unique_priorities = vec![0i32; sh.conditional_formats.len()];
+    let mut next_prio = 1i32;
+    for idx in order {
+        let desired = sh.conditional_formats[idx]
+            .priority
+            .saturating_add(raise)
+            .max(next_prio);
+        unique_priorities[idx] = desired;
+        next_prio = desired.saturating_add(1);
+    }
     for (r_idx, rule) in sh.conditional_formats.iter().enumerate() {
         if let Some(sqref) = format_sqref(&rule.ranges, sh) {
             let dxf_id = dxf_index_map.get(&((sheet_idx << 20) | r_idx)).copied();
-            let priority = rule.priority.saturating_add(raise);
+            let priority = unique_priorities[r_idx];
             let (row, col) = rule_base_cell(&rule.ranges, sh).unwrap_or_default();
             let first_cell = format_a1(row, col, false, false);
             write_conditional_format_rule(&mut writer, rule, priority, &sqref, &first_cell, dxf_id)?;
@@ -1759,7 +1896,6 @@ fn write_worksheet_xml(
 
     // 21. Preserved worksheet-level `<extLst>` (guaranteed W3C XML Namespace complete!).
     if let Some(ref raw_ext) = sh.raw_ext_lst {
-        use std::io::Write;
         let ns_safe = ensure_ext_lst_namespaces(raw_ext, &[], &["r"])?;
         writer
             .get_mut()
@@ -1781,7 +1917,7 @@ fn write_worksheet_xml(
         SheetRelsUpdate::Unchanged
     };
 
-    Ok((writer.into_inner(), rels_update))
+    Ok(rels_update)
 }
 
 fn collect_custom_col_runs(sh: &SheetStore) -> Vec<(u32, u32, rspreadsheet_model::AxisMetric)> {
@@ -1807,8 +1943,8 @@ fn collect_custom_col_runs(sh: &SheetStore) -> Vec<(u32, u32, rspreadsheet_model
 }
 
 #[allow(clippy::too_many_arguments)]
-fn write_sheet_data_section(
-    writer: &mut Writer<Vec<u8>>,
+fn write_sheet_data_section<W: Write>(
+    writer: &mut Writer<W>,
     wb: &Workbook,
     sh: &SheetStore,
     style_to_xf: &[u32],
@@ -1818,64 +1954,84 @@ fn write_sheet_data_section(
     sst_builder: &mut SharedStringsBuilder,
     hyperlinks_out: &mut Vec<(u32, u32, Hyperlink)>,
 ) -> Result<(), IoError> {
-    let mut populated = sh.iter_populated_cells();
+    // Index rare extras-only cells and empty-on-import preserved metadata cells by `RowId`
+    // so we stream row-by-row with O(cols_in_row) temporary RAM instead of materializing all
+    // populated cells across the entire worksheet into a single giant `Vec`.
+    let mut extras_only_by_row: HashMap<RowId, Vec<(u32, ColId)>> = HashMap::new();
+    sh.for_each_extras_only_cell(|_, vc, rid, cid| {
+        extras_only_by_row.entry(rid).or_default().push((vc, cid));
+    });
 
-    // If any empty-on-import cells carry preserved non-`XLDAPR` `cm`/`vm` attributes (e.g. blank
-    // Rich Data placeholders `<c r="A2" cm="1" vm="1"/>`), merge them into `populated` so they
-    // aren't dropped!
+    let mut empty_meta_by_row: HashMap<RowId, Vec<(u32, ColId)>> = HashMap::new();
     if let Some(meta_map) = sh_cell_meta {
-        let has_empty_meta = meta_map.values().any(|m| m.was_empty_on_import);
-        if has_empty_meta {
-            let existing_coords: HashSet<(RowId, ColId)> =
-                populated.iter().map(|&(_, _, r, c, _)| (r, c)).collect();
-            let mut added_any = false;
-            for (&(rid, cid), m) in meta_map {
-                if m.was_empty_on_import && !existing_coords.contains(&(rid, cid)) {
-                    if let (Some(vr), Some(vc)) = (sh.rows.index_of(rid), sh.cols.index_of(cid)) {
-                        populated.push((vr, vc, rid, cid, CellView::default()));
-                        added_any = true;
-                    }
+        for (&(rid, cid), m) in meta_map {
+            if m.was_empty_on_import {
+                if let (Some(_), Some(vc)) = (sh.rows.index_of(rid), sh.cols.index_of(cid)) {
+                    empty_meta_by_row.entry(rid).or_default().push((vc, cid));
                 }
-            }
-            if added_any {
-                populated.sort_by_key(|&(vr, vc, _, _, _)| (vr, vc));
             }
         }
     }
 
-    let mut cell_idx = 0usize;
-    let total_rows = sh.rows.len();
-    let has_any_custom_row_metric = sh.rows.custom_metric_count() > 0;
+    // Collect active array/spill rectangles on this sheet so non-anchor spilled text cells are
+    // written as inline formula strings (`t="str"`) rather than Shared Strings (`t="s"`), matching
+    // Excel's cached spill representation and avoiding `#VALUE!` in manual calculation mode.
+    let mut spill_rects: Vec<VisualRect> = Vec::new();
+    for (coord, fe) in resolved_formulas {
+        if coord.sheet == sh.id && (fe.is_dynamic_array || fe.spill_ref.is_some()) {
+            if let Some(ref sref) = fe.spill_ref {
+                if let Some(rect) = parse_a1_range_or_cell(sref) {
+                    if !rect.is_single_cell() {
+                        spill_rects.push(rect);
+                    }
+                }
+            }
+        }
+    }
 
     writer
         .write_event(Event::Start(BytesStart::new("sheetData")))
         .map_err(|e| IoError::Xml(e.to_string()))?;
 
-    let mut v_row = 0u32;
-    while v_row < total_rows {
-        if !has_any_custom_row_metric {
-            if cell_idx >= populated.len() {
-                break;
-            }
-            v_row = populated[cell_idx].0;
-        }
-        let Some(rid) = sh.rows.id_at(v_row) else {
-            v_row += 1;
-            continue;
-        };
+    let mut row_cells: Vec<(u32, ColId, CellView)> = Vec::new();
+
+    for (v_row, rid) in sh.rows.iter() {
         let row_metric = sh.rows.metric_of(rid);
         let has_custom_metric =
             row_metric.explicitly_sized || row_metric.hidden || row_metric.outline_level > 0;
 
-        let row_cell_start = cell_idx;
-        while cell_idx < populated.len() && populated[cell_idx].0 == v_row {
-            cell_idx += 1;
+        row_cells.clear();
+        sh.for_each_stored_cell_in_row(rid, |vc, cid, view| {
+            row_cells.push((vc, cid, view));
+        });
+        if let Some(extra_cols) = extras_only_by_row.get(&rid) {
+            for &(vc, cid) in extra_cols {
+                row_cells.push((
+                    vc,
+                    cid,
+                    CellView {
+                        value: CellValue::Empty,
+                        formula: None,
+                        style: StyleId::DEFAULT,
+                        has_extra: true,
+                    },
+                ));
+            }
         }
-        let row_cells = &populated[row_cell_start..cell_idx];
+        if let Some(meta_cols) = empty_meta_by_row.get(&rid) {
+            for &(vc, cid) in meta_cols {
+                if !row_cells.iter().any(|&(_, existing_cid, _)| existing_cid == cid) {
+                    row_cells.push((vc, cid, CellView::default()));
+                }
+            }
+        }
 
         if !has_custom_metric && row_cells.is_empty() {
-            v_row += 1;
             continue;
+        }
+
+        if row_cells.len() > 1 && row_cells.windows(2).any(|w| w[0].0 > w[1].0) {
+            row_cells.sort_unstable_by_key(|&(vc, _, _)| vc);
         }
 
         let mut r_elem = BytesStart::new("row");
@@ -1897,7 +2053,6 @@ fn write_sheet_data_section(
             writer
                 .write_event(Event::Empty(r_elem))
                 .map_err(|e| IoError::Xml(e.to_string()))?;
-            v_row += 1;
             continue;
         }
 
@@ -1905,7 +2060,9 @@ fn write_sheet_data_section(
             .write_event(Event::Start(r_elem))
             .map_err(|e| IoError::Xml(e.to_string()))?;
 
-        for &(vr, vc, crid, ccid, ref cell_view) in row_cells {
+        for &(vc, ccid, ref cell_view) in &row_cells {
+            let vr = v_row;
+            let crid = rid;
             if cell_view.has_extra {
                 if let Some(hl) = sh.get_hyperlink(crid, ccid) {
                     hyperlinks_out.push((vr, vc, hl.clone()));
@@ -1981,18 +2138,25 @@ fn write_sheet_data_section(
                     v_text_opt = Some(err.as_str().to_string());
                 }
                 CellValue::Text(sid) => {
-                    let plain_str = wb.strings.get(*sid);
-                    if has_formula {
-                        // OpenXML rule: formula cells returning text use `t="str"` with inline `<v>`
-                        // (preserving leading zeros like `"0518431563"`!).
+                    let in_spill_rect = !spill_rects.is_empty()
+                        && spill_rects.iter().any(|r| r.contains(vr, vc));
+                    if has_formula || in_spill_rect {
+                        // OpenXML rule: formula cells and spilled dynamic-array cells returning
+                        // text use `t="str"` with inline `<v>` (preserving leading zeros and
+                        // preventing `#VALUE!` in Excel!).
+                        let plain_str = wb.strings.get(*sid);
                         c_elem.push_attribute(("t", "str"));
                         v_text_opt = Some(escape_openxml_xstring(plain_str).into_owned());
                     } else {
                         c_elem.push_attribute(("t", "s"));
-                        let sst_idx = if let Some(runs) = sh.get_rich_text(crid, ccid) {
-                            sst_builder.intern_rich(runs)
+                        let sst_idx = if cell_view.has_extra {
+                            if let Some(runs) = sh.get_rich_text(crid, ccid) {
+                                sst_builder.intern_rich(runs)
+                            } else {
+                                sst_builder.intern_plain_id(*sid)
+                            }
                         } else {
-                            sst_builder.intern_plain(plain_str)
+                            sst_builder.intern_plain_id(*sid)
                         };
                         v_text_opt = Some(sst_idx.to_string());
                     }
@@ -2051,7 +2215,6 @@ fn write_sheet_data_section(
         writer
             .write_event(Event::End(BytesEnd::new("row")))
             .map_err(|e| IoError::Xml(e.to_string()))?;
-        v_row += 1;
     }
 
     writer
@@ -2088,11 +2251,13 @@ fn format_sqref(ranges: &[StableRange], sh: &SheetStore) -> Option<String> {
     }
 }
 
-fn write_auto_filter_section(
-    writer: &mut Writer<Vec<u8>>,
+fn write_auto_filter_section<W: Write>(
+    writer: &mut Writer<W>,
     sh: &SheetStore,
+    sheet_idx: usize,
     af: &rspreadsheet_model::AutoFilterState,
     rect: VisualRect,
+    filter_color_dxf_map: &HashMap<(usize, ColId), u32>,
 ) -> Result<(), IoError> {
     let mut af_elem = BytesStart::new("autoFilter");
     let ref_s = format_visual_rect_a1(rect);
@@ -2121,7 +2286,8 @@ fn write_auto_filter_section(
         writer
             .write_event(Event::Start(fc))
             .map_err(|e| IoError::Xml(e.to_string()))?;
-        write_column_filter(writer, &cf.kind)?;
+        let color_dxf_id = filter_color_dxf_map.get(&(sheet_idx, cf.col)).copied();
+        write_column_filter(writer, &cf.kind, color_dxf_id)?;
         writer
             .write_event(Event::End(BytesEnd::new("filterColumn")))
             .map_err(|e| IoError::Xml(e.to_string()))?;
@@ -2158,9 +2324,10 @@ fn write_auto_filter_section(
     Ok(())
 }
 
-fn write_column_filter(
-    writer: &mut Writer<Vec<u8>>,
+fn write_column_filter<W: Write>(
+    writer: &mut Writer<W>,
     kind: &ColumnFilterKind,
+    color_dxf_id: Option<u32>,
 ) -> Result<(), IoError> {
     let flag = |on: bool| if on { "1" } else { "0" };
     let (list, items) = match kind {
@@ -2205,9 +2372,7 @@ fn write_column_filter(
                     let operator = format_comparison_operator(condition.operator);
                     item.push_attribute(("operator", operator));
                 }
-                // Excel stores "is blank" as a comparison with one space.
-                let blank = condition.value.is_empty();
-                item.push_attribute(("val", if blank { " " } else { condition.value.as_str() }));
+                item.push_attribute(("val", condition.value.as_str()));
                 items.push(item);
             }
             (list, items)
@@ -2228,6 +2393,18 @@ fn write_column_filter(
         ColumnFilterKind::Average { above } => {
             let mut item = BytesStart::new("dynamicFilter");
             item.push_attribute(("type", if *above { "aboveAverage" } else { "belowAverage" }));
+            return writer
+                .write_event(Event::Empty(item))
+                .map_err(|e| IoError::Xml(e.to_string()));
+        }
+        ColumnFilterKind::Color { cell_color, .. } => {
+            let mut item = BytesStart::new("colorFilter");
+            if let Some(dxf_id) = color_dxf_id {
+                item.push_attribute(("dxfId", dxf_id.to_string().as_str()));
+            }
+            if !*cell_color {
+                item.push_attribute(("cellColor", "0"));
+            }
             return writer
                 .write_event(Event::Empty(item))
                 .map_err(|e| IoError::Xml(e.to_string()));
@@ -2258,8 +2435,8 @@ fn format_comparison_operator(op: ComparisonOperator) -> &'static str {
     }
 }
 
-fn write_data_validation_rule(
-    writer: &mut Writer<Vec<u8>>,
+fn write_data_validation_rule<W: Write>(
+    writer: &mut Writer<W>,
     dv: &rspreadsheet_model::DataValidationRule,
     sqref: &str,
 ) -> Result<(), IoError> {
@@ -2403,8 +2580,8 @@ fn write_data_validation_rule(
     Ok(())
 }
 
-fn write_conditional_format_rule(
-    writer: &mut Writer<Vec<u8>>,
+fn write_conditional_format_rule<W: Write>(
+    writer: &mut Writer<W>,
     rule: &rspreadsheet_model::ConditionalFormatRule,
     priority: i32,
     sqref: &str,
@@ -2562,8 +2739,29 @@ fn write_conditional_format_rule(
             writer
                 .write_event(Event::Start(is_elem))
                 .map_err(|e| IoError::Xml(e.to_string()))?;
-            for (cfvo, gte) in thresholds {
-                write_cfvo_tag(writer, cfvo, Some(*gte))?;
+            let required_count = match kind {
+                IconSetKind::Arrows3
+                | IconSetKind::TrafficLights3
+                | IconSetKind::Flags3
+                | IconSetKind::Symbols3 => 3usize,
+                IconSetKind::Arrows4 | IconSetKind::Ratings4 | IconSetKind::TrafficLights4 => {
+                    4usize
+                }
+                IconSetKind::Arrows5 | IconSetKind::Quarters5 | IconSetKind::Ratings5 => 5usize,
+            };
+            if thresholds.len() >= required_count {
+                for (cfvo, gte) in thresholds.iter().take(required_count) {
+                    write_cfvo_tag(writer, cfvo, Some(*gte))?;
+                }
+            } else {
+                for i in 0..required_count {
+                    if let Some((cfvo, gte)) = thresholds.get(i) {
+                        write_cfvo_tag(writer, cfvo, Some(*gte))?;
+                    } else {
+                        let pct = ((i * 100) + required_count / 2) / required_count;
+                        write_cfvo_tag(writer, &CfValueObject::Percent(pct as f64), Some(true))?;
+                    }
+                }
             }
             writer
                 .write_event(Event::End(BytesEnd::new("iconSet")))
@@ -2648,7 +2846,7 @@ fn highlight_rule_attributes(
     }
 }
 
-fn write_cf_formula_child(writer: &mut Writer<Vec<u8>>, f: &str) -> Result<(), IoError> {
+fn write_cf_formula_child<W: Write>(writer: &mut Writer<W>, f: &str) -> Result<(), IoError> {
     writer
         .write_event(Event::Start(BytesStart::new("formula")))
         .map_err(|e| IoError::Xml(e.to_string()))?;
@@ -2662,8 +2860,8 @@ fn write_cf_formula_child(writer: &mut Writer<Vec<u8>>, f: &str) -> Result<(), I
     Ok(())
 }
 
-fn write_cfvo_tag(
-    writer: &mut Writer<Vec<u8>>,
+fn write_cfvo_tag<W: Write>(
+    writer: &mut Writer<W>,
     cfvo: &CfValueObject,
     gte: Option<bool>,
 ) -> Result<(), IoError> {
@@ -2696,8 +2894,8 @@ fn write_cfvo_tag(
         .map_err(|e| IoError::Xml(e.to_string()))
 }
 
-fn write_breaks_section(
-    writer: &mut Writer<Vec<u8>>,
+fn write_breaks_section<W: Write>(
+    writer: &mut Writer<W>,
     tag: &str,
     breaks_1based: &[u32],
     max_orth: u32,

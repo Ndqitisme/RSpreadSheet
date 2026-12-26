@@ -343,15 +343,33 @@ impl ConditionalFormatKind {
         let quoted = |text: &str| format!("\"{}\"", text.replace('"', "\"\""));
         Some(match self {
             Self::Formula { formula, .. } => formula.clone(),
-            Self::Text { operator, text, .. } => {
-                let text = quoted(text);
-                match operator {
-                    TextOperator::Contains => format!("NOT(ISERROR(SEARCH({text},{cell})))"),
-                    TextOperator::NotContains => format!("ISERROR(SEARCH({text},{cell}))"),
-                    TextOperator::BeginsWith => format!("LEFT({cell},LEN({text}))={text}"),
-                    TextOperator::EndsWith => format!("RIGHT({cell},LEN({text}))={text}"),
+            Self::Text { operator, text, .. } => match operator {
+                TextOperator::Contains | TextOperator::NotContains => {
+                    let mut escaped = String::with_capacity(text.len());
+                    for ch in text.chars() {
+                        if matches!(ch, '~' | '*' | '?') {
+                            escaped.push('~');
+                        }
+                        escaped.push(ch);
+                    }
+                    let pattern = quoted(&escaped);
+                    match operator {
+                        TextOperator::Contains => {
+                            format!("NOT(ISERROR(SEARCH({pattern},{cell})))")
+                        }
+                        TextOperator::NotContains => format!("ISERROR(SEARCH({pattern},{cell}))"),
+                        _ => unreachable!(),
+                    }
                 }
-            }
+                TextOperator::BeginsWith => {
+                    let text = quoted(text);
+                    format!("LEFT({cell},LEN({text}))={text}")
+                }
+                TextOperator::EndsWith => {
+                    let text = quoted(text);
+                    format!("RIGHT({cell},LEN({text}))={text}")
+                }
+            },
             Self::Blanks { blank: true, .. } => format!("LEN(TRIM({cell}))=0"),
             Self::Blanks { .. } => format!("LEN(TRIM({cell}))>0"),
             Self::Errors { error: true, .. } => format!("ISERROR({cell})"),
@@ -566,6 +584,12 @@ pub enum ColumnFilterKind {
     },
     /// Numbers above or below the average of the column.
     Average { above: bool },
+    /// Cells matching a fill colour (`cell_color = true`) or font colour (`cell_color = false`).
+    /// `color_argb = None` matches "no fill" / "automatic font colour".
+    Color {
+        cell_color: bool,
+        color_argb: Option<u32>,
+    },
 }
 
 /// Active filter attached to a specific [`ColId`].

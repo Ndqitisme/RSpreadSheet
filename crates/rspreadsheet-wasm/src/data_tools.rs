@@ -537,17 +537,21 @@ impl WorkbookEngine {
         texts: &BTreeMap<rspreadsheet_model::StringId, usize>,
         ranks: &[u32],
     ) -> SortKey {
-        let Some((rid, cid)) = store.cell_ids_at(row, level.col) else {
-            return SortKey::Blank;
-        };
-        let view = store.get_cell(rid, cid);
         let rgb = |argb: Option<u32>| argb.map(|c| c & 0x00FF_FFFF);
-        let style = self.wb.styles.get(view.style);
+        let ids = store.cell_ids_at(row, level.col);
+        let style_id = ids.map_or(rspreadsheet_model::StyleId::DEFAULT, |(rid, cid)| {
+            store.get_style(rid, cid)
+        });
+        let style = self.wb.styles.get(style_id);
         match level.by {
             SortBy::Fill(color) => return SortKey::Color(rgb(style.bg_argb) == color),
             SortBy::Font(color) => return SortKey::Color(rgb(style.fg_argb) == color),
             SortBy::Value => {}
         }
+        let Some((rid, cid)) = ids else {
+            return SortKey::Blank;
+        };
+        let view = store.get_cell(rid, cid);
         match view.value {
             CellValue::Empty => SortKey::Blank,
             CellValue::Number(n) => SortKey::Number(n),
@@ -592,10 +596,33 @@ impl WorkbookEngine {
         let store = &self.wb.sheets[sheet as usize];
         let height =
             Self::merged_block_height(store, rect).ok_or(WasmEngineError::SortAcrossMergedCells)?;
-        // As in Excel, hidden rows stay where they are.
+        let filter_rect = self.filter_rect(sheet);
+        let sorting_auto_filter = filter_rect.is_some_and(|f| {
+            rect.top_row > f.top_row
+                && rect.bottom_row <= f.bottom_row
+                && rect.left_col <= f.right_col
+                && rect.right_col >= f.left_col
+        });
+        let filtering = store.is_filtering();
+        // As in Excel, manually hidden rows stay where they are; when sorting an AutoFilter
+        // range while a filter is active, rows hidden only by the filter are sorted together with
+        // the rest of the range and the filter is reapplied afterwards so clearing it leaves the
+        // full dataset sorted cleanly.
         let blocks: Vec<u32> = (rect.top_row..=rect.bottom_row)
             .step_by(height as usize)
-            .filter(|r| !self.spatials[sheet as usize].is_row_hidden(*r))
+            .filter(|&r| {
+                if !self.spatials[sheet as usize].is_row_hidden(r) {
+                    return true;
+                }
+                if sorting_auto_filter && filtering {
+                    store
+                        .rows
+                        .id_at(r)
+                        .is_none_or(|rid| !store.rows.metric_of(rid).hidden_by_hand)
+                } else {
+                    false
+                }
+            })
             .collect();
         let mut order: Vec<(u32, Vec<SortKey>)> = blocks
             .iter()
@@ -624,7 +651,7 @@ impl WorkbookEngine {
             }
         }
         let filter = store.auto_filter.clone().filter(|_| {
-            self.filter_rect(sheet).is_some_and(|f| {
+            filter_rect.is_some_and(|f| {
                 (f.top_row + 1, f.bottom_row) == (rect.top_row, rect.bottom_row)
                     && by_value.iter().all(|c| (f.left_col..=f.right_col).contains(c))
             })
@@ -647,7 +674,13 @@ impl WorkbookEngine {
                     })
                 })
                 .collect();
-            result = self.apply_edits(vec![SheetEdit::AutoFilter(sheet_id, Some(filter))], now_ms);
+            result = if filtering {
+                self.apply_filter_state(sheet, filter, now_ms)
+            } else {
+                self.apply_edits(vec![SheetEdit::AutoFilter(sheet_id, Some(filter))], now_ms)
+            };
+        } else if result.is_ok() && sorting_auto_filter && filtering {
+            result = self.refresh_filter_native(sheet, false, now_ms);
         }
         self.end_edit_group();
         result
@@ -733,6 +766,24 @@ impl WorkbookEngine {
         result.map(|()| removed)
     }
 
+    /// Pure-Rust native equivalent of [`Self::split_text`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn split_text_with_options_native(
+        &mut self,
+        sheet: u16,
+        source: &[u32],
+        delimiters: &str,
+        merge: bool,
+        quote: Option<char>,
+        breaks: Option<Vec<u32>>,
+        formats: &[String],
+        target: &[u32],
+        now_ms: f64,
+    ) -> Result<(), WasmEngineError> {
+        let rule = SplitRule::new(delimiters, merge, quote, breaks);
+        self.split_text_native(sheet, source, &rule, formats, target, now_ms)
+    }
+
     fn split_text_native(
         &mut self,
         sheet: u16,
@@ -810,7 +861,12 @@ impl WorkbookEngine {
         let input = match dated {
             Some((value, auto_format)) => ClassifiedCellInput::Number { value, auto_format },
             None => {
-                let as_text = format == SplitFormat::Text || part.starts_with(['\'', '=']);
+                // When the user explicitly chose a Date order (`dmy`/`mdy`/`ymd`) and the text
+                // is not valid in that order, keep it as text (as Excel does) instead of falling
+                // back to the locale's default date order.
+                let as_text = format == SplitFormat::Text
+                    || matches!(format, SplitFormat::Date(_))
+                    || part.starts_with(['\'', '=']);
                 if as_text && !part.is_empty() {
                     ClassifiedCellInput::Text {
                         text: part.to_string(),
@@ -888,9 +944,27 @@ impl WorkbookEngine {
         grand_label: &str,
         now_ms: f64,
     ) -> Result<(), WasmEngineError> {
+        if !cols.is_empty() {
+            if group_col < rect.left_col || group_col > rect.right_col {
+                return Err(WasmEngineError::CellOutOfBounds {
+                    row: rect.top_row,
+                    col: group_col,
+                });
+            }
+            for &c in cols {
+                if c < rect.left_col || c > rect.right_col {
+                    return Err(WasmEngineError::CellOutOfBounds {
+                        row: rect.top_row,
+                        col: c,
+                    });
+                }
+            }
+        }
+
         let mut existing: Vec<u32> = (rect.top_row..=rect.bottom_row)
             .filter(|&row| self.is_subtotal_row(sheet, row, rect))
             .collect();
+        let effective_cols: Vec<u32> = cols.iter().copied().filter(|&c| c != group_col).collect();
         let store = &self.wb.sheets[sheet as usize];
         let mut previous = None;
         let mut groups = 0;
@@ -899,7 +973,7 @@ impl WorkbookEngine {
             groups += usize::from(title != previous);
             previous = title;
         }
-        if groups > MAX_SUBTOTALS && !cols.is_empty() {
+        if groups > MAX_SUBTOTALS && !effective_cols.is_empty() {
             return Err(WasmEngineError::TooManyGroups);
         }
         if replace && !existing.is_empty() {
@@ -909,9 +983,24 @@ impl WorkbookEngine {
             self.delete_row_set(sheet, &existing, now_ms)?;
             rect.bottom_row -= existing.len() as u32;
             existing.clear();
+            // Clear stale outline levels left behind by removed subtotals.
+            let mut reset_edits = Vec::new();
+            let store = &self.wb.sheets[sheet as usize];
+            for row in rect.top_row..=rect.bottom_row {
+                if let Some(rid) = store.rows.id_at(row) {
+                    let mut m = store.rows.metric_of(rid);
+                    if m.outline_level != 0 {
+                        m.outline_level = 0;
+                        reset_edits.push(SheetEdit::Row(store.id, rid, m));
+                    }
+                }
+            }
+            if !reset_edits.is_empty() {
+                self.apply_edits(reset_edits, now_ms)?;
+            }
         }
 
-        if cols.is_empty() {
+        if effective_cols.is_empty() {
             return Ok(());
         }
 
@@ -944,28 +1033,33 @@ impl WorkbookEngine {
         at.push(rect.bottom_row + 1);
         self.insert_rows_at(sheet, &at, now_ms)?;
 
-        // (row, label, first and last row to total, row to take the formats from)
-        let mut rows: Vec<(u32, String, u32, u32, u32)> = (0..)
+        // (row, label, first and last row to total, row to take the formats from, is_grand)
+        let mut rows: Vec<(u32, String, u32, u32, u32, bool)> = (0..)
             .zip(&groups)
             .map(|(i, g)| {
                 let label = group_label.replace("{}", &g.title);
-                (g.last + 1 + i, label, g.first + i, g.last + i, g.last + i)
+                (g.last + 1 + i, label, g.first + i, g.last + i, g.last + i, false)
             })
             .collect();
         let added = groups.len() as u32;
+        let grand_row = rect.bottom_row + 1 + added;
         rows.push((
-            rect.bottom_row + 1 + added,
+            grand_row,
             grand_label.to_string(),
             rect.top_row,
             rect.bottom_row + added,
             last_data + added - 1,
+            true,
         ));
+        let group_subtotal_rows: HashSet<u32> =
+            rows.iter().filter(|r| !r.5).map(|r| r.0).collect();
+
         self.edit_cells(now_ms, |engine, now| {
             let mut touched = Vec::new();
-            for (row, label, first, last, like) in rows {
+            for (row, label, first, last, like, _) in rows {
                 for col in rect.left_col..=rect.right_col {
                     let mut style = engine.read_record(sheet, like, col).style;
-                    let total = cols.contains(&col);
+                    let total = effective_cols.contains(&col);
                     // The label is text, and a count has no currency or date format.
                     if col == group_col || (total && matches!(function, 2 | 3)) {
                         style.num_fmt_id = 0;
@@ -976,7 +1070,10 @@ impl WorkbookEngine {
                     if style != CellStyle::default() {
                         engine.apply_edit(SheetEdit::Style(coord, style), now)?;
                     }
-                    if total {
+                    if col == group_col {
+                        let text = CellValue::Text(engine.wb.strings.intern(&label));
+                        engine.write_plain_cell_value(coord, text, None, now)?;
+                    } else if total {
                         let letters = rspreadsheet_model::col_index_to_letters(col);
                         let sep = engine.culture.list_sep;
                         let formula = format!(
@@ -985,9 +1082,6 @@ impl WorkbookEngine {
                             last + 1
                         );
                         engine.apply_single_cell_edit(coord.sheet, row, col, &formula, now, false)?;
-                    } else if col == group_col {
-                        let text = CellValue::Text(engine.wb.strings.intern(&label));
-                        engine.write_plain_cell_value(coord, text, None, now)?;
                     } else {
                         continue;
                     }
@@ -995,7 +1089,35 @@ impl WorkbookEngine {
                 }
             }
             Ok(touched)
-        })
+        })?;
+
+        // Set Excel-compatible outline levels so Excel displays 1/2/3 outline collapse buttons:
+        // detail rows = outlineLevel 2 (Excel OutlineLevel 3),
+        // group subtotal rows = outlineLevel 1 (Excel OutlineLevel 2),
+        // grand total row = outlineLevel 0 (Excel OutlineLevel 1).
+        let mut outline_edits = Vec::new();
+        let store = &self.wb.sheets[sheet as usize];
+        for row in rect.top_row..=grand_row {
+            let Some(rid) = store.rows.id_at(row) else {
+                continue;
+            };
+            let target_level: u8 = if row == grand_row {
+                0
+            } else if group_subtotal_rows.contains(&row) {
+                1
+            } else {
+                2
+            };
+            let mut m = store.rows.metric_of(rid);
+            if m.outline_level != target_level {
+                m.outline_level = target_level;
+                outline_edits.push(SheetEdit::Row(store.id, rid, m));
+            }
+        }
+        if !outline_edits.is_empty() {
+            self.apply_edits(outline_edits, now_ms)?;
+        }
+        Ok(())
     }
 
     /// Inserts one blank row before each of the given positions (ascending) in a single pass.

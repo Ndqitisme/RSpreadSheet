@@ -467,11 +467,59 @@ pub fn show_system_print_dialog(webview: &wry::WebView) -> Result<(), WinWebView
     })
 }
 
+/// Returns `true` only when `address` begins with an explicit allowed scheme followed by `:`
+/// (`http:`, `https:`, `mailto:`, `tel:`, ASCII case-insensitive), contains no control characters
+/// or leading/trailing whitespace, has a non-empty target (without leading whitespace), and — for
+/// `http`/`https` — begins with `//` followed by a non-empty host containing no whitespace.
+///
+/// Bare words without a colon (such as `"http"` or `"mailto"`), header-injection payloads with
+/// `\r`/`\n`/`\0`, and ambiguous forms such as `"http:calc.exe"` are rejected so OS shell launchers
+/// cannot resolve them to a local file/executable or inject arguments.
+pub fn is_allowed_external_address(address: &str) -> bool {
+    if address.is_empty()
+        || address != address.trim()
+        || address.chars().any(char::is_control)
+    {
+        return false;
+    }
+    let Some((scheme, rest)) = address.split_once(':') else {
+        return false;
+    };
+    if rest.trim().is_empty() || rest.starts_with(char::is_whitespace) {
+        return false;
+    }
+    match scheme.to_ascii_lowercase().as_str() {
+        "http" | "https" => {
+            let Some(after_slashes) = rest.strip_prefix("//") else {
+                return false;
+            };
+            let authority = after_slashes
+                .split(['/', '?', '#'])
+                .next()
+                .unwrap_or("");
+            if authority.is_empty() || authority.chars().any(char::is_whitespace) {
+                return false;
+            }
+            let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+            let host = if let Some(ipv6_rest) = host_port.strip_prefix('[') {
+                let Some((ipv6, _)) = ipv6_rest.split_once(']') else {
+                    return false;
+                };
+                ipv6
+            } else {
+                host_port.split_once(':').map_or(host_port, |(h, _)| h)
+            };
+            !host.is_empty()
+        }
+        "mailto" | "tel" => true,
+        _ => false,
+    }
+}
+
 /// Opens a web or mail address in the default program. Anything else is ignored: a workbook must not
 /// be able to start a program.
 pub fn open_address(address: &str) {
-    let scheme = address.split(':').next().unwrap_or("").to_ascii_lowercase();
-    if !matches!(scheme.as_str(), "http" | "https" | "mailto" | "tel") {
+    if !is_allowed_external_address(address) {
         return;
     }
     #[cfg(windows)]
@@ -696,5 +744,79 @@ mod win32_dialogs {
             let dir = PathBuf::from(&parts[0]);
             parts[1..].iter().map(|name| dir.join(name)).collect()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_allowed_external_address, open_address};
+
+    #[test]
+    fn allowed_external_address_requires_explicit_colon_after_scheme() {
+        for valid in [
+            "http://example.com",
+            "https://example.com/path?a=1#frag",
+            "HTTPS://EXAMPLE.COM",
+            "HTTP://localhost:8080",
+            "http://[::1]:8080/index.html",
+            "https://user@example.com:443/a",
+            "mailto:user@example.com",
+            "MailTo:team@example.com?subject=Hi",
+            "tel:+84901234567",
+            "TEL:19001234",
+        ] {
+            assert!(
+                is_allowed_external_address(valid),
+                "expected allowed address: {valid:?}"
+            );
+        }
+
+        for rejected in [
+            "",
+            "http",
+            "https",
+            "mailto",
+            "tel",
+            "HTTP",
+            "http:",
+            "https:",
+            "mailto:",
+            "tel:",
+            "http:   ",
+            "https:\t",
+            "http:\r\n",
+            "mailto:a@b\r\nBcc:evil@x",
+            "mailto: user@example.com",
+            "tel: 1234",
+            "http:calc.exe",
+            "https:example.com",
+            "http://",
+            "http:///path",
+            "http://:8080/path",
+            "http://user@/path",
+            "http://bad host/path",
+            "http://[::1/path",
+            "http://example.com\0evil",
+            "https://example.com\nfoo",
+            " https://example.com",
+            "https://example.com ",
+            "file:///C:/Windows/System32/cmd.exe",
+            "javascript:alert(1)",
+            "cmd.exe",
+            r"C:\Windows\System32\calc.exe",
+            r"\\server\share\payload.exe",
+            "ms-msdt:/id",
+        ] {
+            assert!(
+                !is_allowed_external_address(rejected),
+                "expected rejected address: {rejected:?}"
+            );
+        }
+
+        // Rejected addresses must return immediately without invoking the OS shell.
+        open_address("http");
+        open_address("mailto");
+        open_address("tel");
+        open_address("http:");
     }
 }

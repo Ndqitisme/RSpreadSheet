@@ -2966,3 +2966,354 @@ fn cells_allocated_before_the_first_edit_keep_later_edits() {
     );
     assert_eq!(late, Err(CollabError::UnknownAxisId));
 }
+
+#[test]
+fn regression_r1_color_filter_hidden_by_filter_copy_defined_names_and_compact_bootstrap() {
+    use rspreadsheet_collab::{Record, RecordKey};
+    use rspreadsheet_model::{
+        AutoFilterState, AxisMetric, ColumnFilter, ColumnFilterKind, DefinedName, StyleId,
+    };
+
+    // 1. Color Filter (#31 #1), hidden_by_filter (#31 #7), CopySheetContents DefinedName (#31 #25)
+    let mut wb = Workbook::new();
+    let s0 = wb.sheets[0].id;
+    wb.sheet_mut(s0).unwrap().ensure_grid_size(10, 4).unwrap();
+    let r2 = wb.sheet(s0).unwrap().rows.id_at(2).unwrap();
+    let c0 = wb.sheet(s0).unwrap().cols.id_at(0).unwrap();
+    let c1 = wb.sheet(s0).unwrap().cols.id_at(1).unwrap();
+    let range = wb
+        .sheet(s0)
+        .unwrap()
+        .stable_range(rspreadsheet_model::VisualRect::normalized(0, 0, 5, 2))
+        .unwrap();
+
+    let mut rep = CollabReplica::new(1);
+    rep.bootstrap_from_workbook(&wb, 1_000);
+
+    // Apply Color Filter (both cell fill & font auto) and hidden_by_filter + sheet-scoped DefinedName
+    let af = AutoFilterState {
+        range,
+        column_filters: vec![
+            ColumnFilter {
+                col: c0,
+                kind: ColumnFilterKind::Color {
+                    cell_color: true,
+                    color_argb: Some(0xFFFF_0000),
+                },
+            },
+            ColumnFilter {
+                col: c1,
+                kind: ColumnFilterKind::Color {
+                    cell_color: false,
+                    color_argb: None,
+                },
+            },
+        ],
+        sort_specs: Vec::new(),
+    };
+    rep.try_apply_local_mutation(
+        &mut wb,
+        LocalMutation::SetAutoFilter {
+            sheet: s0,
+            filter: Some(af.clone()),
+        },
+        1_010,
+    )
+    .unwrap();
+    let mut metric = AxisMetric::default_for(21);
+    metric.hidden = true;
+    metric.hidden_by_hand = true;
+    metric.hidden_by_filter = true;
+    rep.try_apply_local_mutation(
+        &mut wb,
+        LocalMutation::SetRowMetric {
+            sheet: s0,
+            row: r2,
+            metric,
+        },
+        1_020,
+    )
+    .unwrap();
+    rep.try_apply_local_mutation(
+        &mut wb,
+        LocalMutation::SetRecord {
+            key: RecordKey::DefinedName(Some(s0), "localn".to_string()),
+            record: Some(Record::DefinedName(DefinedName::new(
+                "LocalN",
+                Some(s0),
+                "Sheet1!$A$1:$A$5",
+            ))),
+        },
+        1_030,
+    )
+    .unwrap();
+
+    // Add second sheet & CopySheetContents -> must copy LocalN scoped to s1!
+    rep.try_apply_local_mutation(
+        &mut wb,
+        LocalMutation::AddSheet {
+            name: "Sheet1 (2)".to_string(),
+        },
+        1_040,
+    )
+    .unwrap();
+    let s1 = wb.sheet_id_by_name("Sheet1 (2)").unwrap();
+    rep.try_apply_local_mutation(
+        &mut wb,
+        LocalMutation::CopySheetContents {
+            from: s0,
+            to: s1,
+        },
+        1_050,
+    )
+    .unwrap();
+
+    assert!(
+        wb.defined_names
+            .iter()
+            .any(|n| n.scope == Some(s1) && n.name == "LocalN"),
+        "CopySheetContents must duplicate sheet-scoped DefinedName onto target sheet"
+    );
+
+    // Sync via RSOP delta AND via RSSN v2 compacted snapshot to a fresh peer
+    let mut peer_wb = Workbook::empty();
+    let mut peer = CollabReplica::new(2);
+    let delta = rep.export_delta_since(&peer.encode_state_vector()).unwrap();
+    peer.import_remote_delta(&mut peer_wb, &delta, 2_000).unwrap();
+
+    assert_eq!(peer_wb.sheet(s0).unwrap().auto_filter.as_ref(), Some(&af));
+    let m_peer = peer_wb.sheet(s0).unwrap().rows.metric_of(r2);
+    assert!(m_peer.hidden && m_peer.hidden_by_hand && m_peer.hidden_by_filter);
+    assert!(
+        peer_wb
+            .defined_names
+            .iter()
+            .any(|n| n.scope == Some(s1) && n.name == "LocalN")
+    );
+
+    let snap = rep.export_compacted_snapshot(&wb);
+    let mut snap_wb = Workbook::empty();
+    let mut snap_peer = CollabReplica::new(3);
+    snap_peer
+        .import_compacted_snapshot(&mut snap_wb, &snap)
+        .unwrap();
+    assert_eq!(snap_wb.sheet(s0).unwrap().auto_filter.as_ref(), Some(&af));
+    let m_snap = snap_wb.sheet(s0).unwrap().rows.metric_of(r2);
+    assert!(m_snap.hidden && m_snap.hidden_by_hand && m_snap.hidden_by_filter);
+
+    // 2. Compact bootstrap (#32 #6): 2,000 cells -> 0 bootstrap oplog entries, exact COW delta, checkout_at & compaction
+    let mut big_wb = Workbook::new();
+    let bs0 = big_wb.sheets[0].id;
+    let bold_sid = big_wb.styles.intern(CellStyle {
+        bold: true,
+        ..CellStyle::default()
+    });
+    {
+        let st = big_wb.sheet_mut(bs0).unwrap();
+        st.ensure_grid_size(200, 10).unwrap();
+    }
+    for r in 0..200u32 {
+        for c in 0..10u32 {
+            let val = if c % 2 == 0 {
+                CellValue::Number((r * 10 + c) as f64)
+            } else {
+                let tid = big_wb.strings.intern(&format!("row-{r}"));
+                CellValue::Text(tid)
+            };
+            let st = big_wb.sheet_mut(bs0).unwrap();
+            let (rid, cid) = st.ensure_cell_ids(r, c).unwrap();
+            st.set_cell(rid, cid, val, None, if r == 0 { bold_sid } else { StyleId::DEFAULT });
+        }
+    }
+
+    let mut big_rep = CollabReplica::new(10);
+    big_rep.bootstrap_from_workbook(&big_wb, 5_000);
+    assert_eq!(
+        big_rep.oplog_len(),
+        0,
+        "bootstrap_from_workbook must not bloat oplog with bootstrap ops"
+    );
+
+    // Mutate one bootstrap cell and verify remote sync + checkout_at
+    let (br0, bc0) = big_wb.sheet(bs0).unwrap().cell_ids_at(0, 0).unwrap();
+    big_rep
+        .try_apply_local_mutation(
+            &mut big_wb,
+            LocalMutation::set_cell_value(bs0, br0, bc0, 9999.0),
+            6_000,
+        )
+        .unwrap();
+    assert_eq!(big_rep.oplog_len(), 1);
+
+    let mut sync_wb = Workbook::empty();
+    let mut sync_rep = CollabReplica::new(11);
+    let full_delta = big_rep
+        .export_delta_since(&sync_rep.encode_state_vector())
+        .unwrap();
+    sync_rep
+        .import_remote_delta(&mut sync_wb, &full_delta, 6_500)
+        .unwrap();
+    assert_eq!(
+        sync_wb.sheet(bs0).unwrap().get_value_at(0, 0),
+        CellValue::Number(9999.0)
+    );
+    assert_eq!(
+        sync_wb.sheet(bs0).unwrap().get_value_at(199, 8),
+        CellValue::Number(1998.0)
+    );
+    let t_sid = sync_wb
+        .sheet(bs0)
+        .unwrap()
+        .get_value_at(199, 9)
+        .as_text()
+        .unwrap();
+    assert_eq!(sync_wb.strings.get(t_sid), "row-199");
+
+    // Checkout at time before edit (5_500) must reconstruct original 0.0 from COW overwritten record!
+    let past_wb = big_rep.try_checkout_at(Hlc::new(5_500, 0, 0)).unwrap();
+    assert_eq!(
+        past_wb.sheet(bs0).unwrap().get_value_at(0, 0),
+        CellValue::Number(0.0)
+    );
+}
+
+#[test]
+fn regression_r2_deterministic_extras_bootstrap_cse_flag_and_default_style() {
+    use rspreadsheet_collab::{
+        BOOTSTRAP_PEER_ID, CellContent, CollabReplica, CrdtOp, CrdtValue, Hlc, LocalMutation, OpId,
+        OpPayload, StateVector,
+    };
+    use rspreadsheet_model::{CellComment, CellCoord, CellStyle, Hyperlink, Workbook};
+
+    // 1. #49 #3: Deterministic bootstrap across 8 empty cells carrying only comments/hyperlinks.
+    let make_wb = || {
+        let mut wb = Workbook::new();
+        let s0 = wb.sheets[0].id;
+        let sh = wb.sheet_mut(s0).unwrap();
+        sh.ensure_grid_size(12, 12).unwrap();
+        for i in 0..8u32 {
+            let (rid, cid) = sh.ensure_cell_ids(i, i).unwrap();
+            if i % 2 == 0 {
+                sh.set_comment(
+                    rid,
+                    cid,
+                    Some(CellComment {
+                        author: "A".to_string(),
+                        text: format!("note-{i}"),
+                        resolved: false,
+                    }),
+                );
+            } else {
+                sh.set_hyperlink(
+                    rid,
+                    cid,
+                    Some(Hyperlink {
+                        target: format!("https://example.com/{i}"),
+                        location: None,
+                        tooltip: None,
+                        display: None,
+                    }),
+                );
+            }
+        }
+        wb
+    };
+
+    let mut first_delta = None;
+    for _ in 0..10 {
+        let wb = make_wb();
+        let mut rep = CollabReplica::new(1);
+        rep.bootstrap_from_workbook(&wb, 0);
+        let delta = rep.export_delta_since(&[]).unwrap();
+        match &first_delta {
+            None => first_delta = Some(delta),
+            Some(expected) => assert_eq!(
+                &delta, expected,
+                "bootstrap_from_workbook with extras-only cells must produce byte-identical deltas"
+            ),
+        }
+    }
+
+    // 2. #49 #8 + #9: is_cse_array and SetDefaultStyle survive RSOP delta, compact_oplog, RSSN v2, and undo/redo.
+    let mut wb = Workbook::new();
+    let s0 = wb.sheets[0].id;
+    let (r0, c0) = wb.sheet_mut(s0).unwrap().ensure_cell_ids(0, 0).unwrap();
+    let coord = CellCoord::new(s0, r0, c0);
+    let mut rep = CollabReplica::new(1);
+    rep.bootstrap_from_workbook(&wb, 0);
+
+    let sv = StateVector::decode(&rep.encode_state_vector()).unwrap();
+    let base_seq = sv.max_seq_for_peer(BOOTSTRAP_PEER_ID);
+    let arial = CellStyle {
+        font_family: Some("Times New Roman".to_string()),
+        font_size_pt: 12.0,
+        ..CellStyle::default()
+    };
+    rep.seed_bootstrap_formula_ops(
+        vec![
+            CrdtOp {
+                id: OpId::new(BOOTSTRAP_PEER_ID, base_seq + 1),
+                hlc: Hlc::new(1, 1, BOOTSTRAP_PEER_ID),
+                payload: OpPayload::SetDefaultStyle {
+                    style: Some(arial.clone()),
+                },
+            },
+            CrdtOp {
+                id: OpId::new(BOOTSTRAP_PEER_ID, base_seq + 2),
+                hlc: Hlc::new(1, 1, BOOTSTRAP_PEER_ID),
+                payload: OpPayload::SetCellContent {
+                    coord,
+                    content: CellContent {
+                        value: CrdtValue::number(42.0),
+                        formula: Some("=SUM(A2:A4*B2:B4)".to_string()),
+                        is_cse_array: true,
+                    },
+                },
+            },
+        ],
+        1,
+    )
+    .unwrap();
+
+    assert!(rep.cell_is_cse_array(coord));
+    assert_eq!(rep.default_style(), Some(&arial));
+
+    // Edit CSE cell to constant then undo -> is_cse_array must be restored!
+    rep.try_apply_local_mutation(
+        &mut wb,
+        LocalMutation::set_cell_value(s0, r0, c0, 999.0),
+        100,
+    )
+    .unwrap();
+    assert!(!rep.cell_is_cse_array(coord));
+    assert!(!rep.undo(&mut wb, 110).is_empty());
+    assert!(rep.cell_is_cse_array(coord));
+
+    // RSOP delta sync to fresh peer -> preserves both is_cse_array and default_style.
+    let delta = rep.export_delta_since(&[]).unwrap();
+    let mut peer_wb = Workbook::empty();
+    let mut peer = CollabReplica::new(2);
+    peer.import_remote_delta(&mut peer_wb, &delta, 200).unwrap();
+    assert!(peer.cell_is_cse_array(coord));
+    assert_eq!(peer.default_style(), Some(&arial));
+
+    // Compact oplog + RSSN v2 snapshot + post-compaction RSOP delta -> still preserves both!
+    rep.compact_oplog();
+    let post_compact_delta = rep.export_delta_since(&[]).unwrap();
+    let mut peer3_wb = Workbook::empty();
+    let mut peer3 = CollabReplica::new(3);
+    peer3
+        .import_remote_delta(&mut peer3_wb, &post_compact_delta, 300)
+        .unwrap();
+    assert!(peer3.cell_is_cse_array(coord));
+    assert_eq!(peer3.default_style(), Some(&arial));
+
+    let snap = rep.export_compacted_snapshot(&wb);
+    let mut snap_wb = Workbook::empty();
+    let mut snap_peer = CollabReplica::new(4);
+    snap_peer
+        .import_compacted_snapshot(&mut snap_wb, &snap)
+        .unwrap();
+    assert!(snap_peer.cell_is_cse_array(coord));
+    assert_eq!(snap_peer.default_style(), Some(&arial));
+}

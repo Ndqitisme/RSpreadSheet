@@ -233,11 +233,10 @@ impl Series {
                 step,
                 at_month_end,
             } => {
-                let months = i64::from(*year) * 12 + i64::from(*month) - 1 + step * n;
-                let (y, m) = (
-                    months.div_euclid(12) as i32,
-                    months.rem_euclid(12) as u32 + 1,
-                );
+                let delta = step.checked_mul(n)?;
+                let months = (i64::from(*year) * 12 + i64::from(*month) - 1).checked_add(delta)?;
+                let y = i32::try_from(months.div_euclid(12)).ok()?;
+                let m = months.rem_euclid(12) as u32 + 1;
                 let last = days_in_month(y, m);
                 let d = if *at_month_end {
                     last
@@ -253,10 +252,11 @@ impl Series {
                 digits,
                 cycle,
             } => {
-                let number = first + step * n;
+                let delta = step.checked_mul(n)?;
+                let number = first.checked_add(delta)?;
                 let number = match cycle {
-                    Some(c) => (number - 1).rem_euclid(*c) + 1,
-                    None => number.abs(),
+                    Some(c) => number.checked_sub(1)?.rem_euclid(*c) + 1,
+                    None => number.checked_abs()?,
                 };
                 Seed::Text(format!("{prefix}{number:0digits$}"))
             }
@@ -266,7 +266,9 @@ impl Series {
                 step,
                 case,
             } => {
-                let i = (first + step * n).rem_euclid(list.len() as i64) as usize;
+                let len = list.len() as i64;
+                let offset = (step.rem_euclid(len) * n.rem_euclid(len)).rem_euclid(len);
+                let i = (first.rem_euclid(len) + offset).rem_euclid(len) as usize;
                 Seed::Text(case.apply(list[i]))
             }
         })

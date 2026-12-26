@@ -460,6 +460,9 @@ impl From<CellError> for CrdtValue {
 pub struct CellContent {
     pub value: CrdtValue,
     pub formula: Option<String>,
+    /// Preserves legacy single-cell CSE array flag (`<f t="array" ref="C10">` without `XLDAPR`)
+    /// across undo/redo, `RSOP` deltas, and `RSSN v2` snapshots.
+    pub is_cse_array: bool,
 }
 
 impl CellContent {
@@ -468,6 +471,7 @@ impl CellContent {
         Self {
             value: CrdtValue::Empty,
             formula: None,
+            is_cse_array: false,
         }
     }
 
@@ -513,6 +517,10 @@ pub enum OpPayload {
     SetSheetTabColor {
         sheet: SheetId,
         argb: Option<u32>,
+    },
+    /// Workbook-wide default cell style (`cellXfs[0]` / Normal font) replicated to joining peers.
+    SetDefaultStyle {
+        style: Option<CellStyle>,
     },
     SetSheetFreeze {
         sheet: SheetId,
@@ -717,6 +725,10 @@ pub(crate) fn encode_crdt_op(w: &mut VarWriter, op: &CrdtOp) {
             w.write_u16_le(sheet.0);
             w.write_opt_u32_le(*argb);
         }
+        OpPayload::SetDefaultStyle { style } => {
+            w.write_u8(0x09);
+            encode_opt_cell_style(w, style.as_ref());
+        }
         OpPayload::UpsertRow {
             sheet,
             row,
@@ -866,6 +878,9 @@ pub(crate) fn decode_crdt_op(r: &mut VarReader<'_>) -> Result<CrdtOp, CollabErro
         0x08 => OpPayload::SetSheetTabColor {
             sheet: SheetId(r.read_u16_le("SetSheetTabColor.sheet")?),
             argb: r.read_opt_u32_le("SetSheetTabColor.argb")?,
+        },
+        0x09 => OpPayload::SetDefaultStyle {
+            style: decode_opt_cell_style(r)?,
         },
         0x10 => OpPayload::UpsertRow {
             sheet: SheetId(r.read_u16_le("UpsertRow.sheet")?),
@@ -1084,7 +1099,8 @@ pub(crate) fn encode_axis_metric(w: &mut VarWriter, metric: AxisMetric) {
     w.write_u16_le(metric.size_px);
     let flags = (if metric.explicitly_sized { 0x01 } else { 0 })
         | (if metric.hidden { 0x02 } else { 0 })
-        | (if metric.hidden_by_hand { 0x04 } else { 0 });
+        | (if metric.hidden_by_hand { 0x04 } else { 0 })
+        | (if metric.hidden_by_filter { 0x08 } else { 0 });
     w.write_u8(flags);
     w.write_u8(metric.outline_level);
 }
@@ -1093,7 +1109,7 @@ pub(crate) fn encode_axis_metric(w: &mut VarWriter, metric: AxisMetric) {
 pub(crate) fn decode_axis_metric(r: &mut VarReader<'_>) -> Result<AxisMetric, CollabError> {
     let size_px = r.read_u16_le("AxisMetric.size_px")?;
     let flags = r.read_u8("AxisMetric.flags")?;
-    if (flags & !0x07) != 0 {
+    if (flags & !0x0F) != 0 {
         return Err(CollabError::CorruptedPayload {
             context: "AxisMetric reserved flag bits",
         });
@@ -1104,6 +1120,7 @@ pub(crate) fn decode_axis_metric(r: &mut VarReader<'_>) -> Result<AxisMetric, Co
         explicitly_sized: (flags & 0x01) != 0,
         hidden: (flags & 0x02) != 0,
         hidden_by_hand: (flags & 0x04) != 0,
+        hidden_by_filter: (flags & 0x08) != 0,
         outline_level,
     })
 }
@@ -1156,13 +1173,54 @@ pub(crate) fn decode_crdt_value(r: &mut VarReader<'_>) -> Result<CrdtValue, Coll
 
 pub(crate) fn encode_cell_content(w: &mut VarWriter, content: &CellContent) {
     encode_crdt_value(w, &content.value);
-    w.write_opt_str(content.formula.as_deref());
+    match content.formula.as_deref() {
+        None => w.write_u8(0),
+        Some(f) => {
+            w.write_u8(if content.is_cse_array { 2 } else { 1 });
+            w.write_str(f);
+        }
+    }
 }
 
 pub(crate) fn decode_cell_content(r: &mut VarReader<'_>) -> Result<CellContent, CollabError> {
     let value = decode_crdt_value(r)?;
-    let formula = r.read_opt_str("CellContent.formula")?;
-    Ok(CellContent { value, formula })
+    let (formula, is_cse_array) = match r.read_u8("CellContent.formula_flag")? {
+        0 => (None, false),
+        1 => (Some(r.read_str("CellContent.formula")?), false),
+        2 => (Some(r.read_str("CellContent.formula")?), true),
+        _ => {
+            return Err(CollabError::CorruptedPayload {
+                context: "CellContent.formula_flag",
+            });
+        }
+    };
+    Ok(CellContent {
+        value,
+        formula,
+        is_cse_array,
+    })
+}
+
+pub(crate) fn encode_opt_cell_style(w: &mut VarWriter, style: Option<&CellStyle>) {
+    match style {
+        None => w.write_u8(0),
+        Some(st) => {
+            w.write_u8(1);
+            encode_cell_style(w, st);
+        }
+    }
+}
+
+pub(crate) fn decode_opt_cell_style(
+    r: &mut VarReader<'_>,
+) -> Result<Option<CellStyle>, CollabError> {
+    match r.read_u8("OptCellStyle.flag")? {
+        0 => Ok(None),
+        1 => Ok(Some(decode_cell_style(r)?)),
+        _ => Err(CollabError::CorruptedPayload {
+            context: "OptCellStyle.flag",
+        }),
+    }
 }
 
 pub(crate) fn encode_cell_style(w: &mut VarWriter, style: &CellStyle) {

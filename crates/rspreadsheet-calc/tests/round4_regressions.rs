@@ -891,3 +891,228 @@ fn regression_r4_v5_all_five_pending_tail_insert_delete_natural_and_multipeer_co
         }
     }
 }
+
+#[test]
+fn regression_r2_overlay_dynamic_array_spill_and_groupby_pivotby_single_key_depth2() {
+    use rspreadsheet_calc::EvalScalar;
+    use rspreadsheet_model::{CellCoord, CellError};
+
+    // 1. #49 #10: eval_overlay_dependents propagates dynamic-array spill cells (B5:B6) into C5=SUM(B5:B6) & D5=SUM(B5#).
+    {
+        let mut wb = Workbook::new();
+        let s0 = wb.active_sheet;
+        wb.sheet_mut(s0).unwrap().ensure_grid_size(10, 5).unwrap();
+        let (_, r_a5, c_a5) = set_num(&mut wb, s0, 4, 0, 10.0); // A5 = 10
+        let (_, r_a6, c_a6) = set_num(&mut wb, s0, 5, 0, 20.0); // A6 = 20
+        let _ = (r_a5, c_a5);
+
+        let mut calc = CalcGraph::new();
+        set_formula(&mut wb, &mut calc, s0, 4, 1, "=A5:A6*2"); // B5 -> B5=20, B6=40
+        set_formula(&mut wb, &mut calc, s0, 4, 2, "=SUM(B5:B6)"); // C5 -> 60
+        set_formula(&mut wb, &mut calc, s0, 4, 3, "=SUM(B5#)"); // D5 -> 60
+        calc.recalculate_all(&mut wb);
+
+        assert_eq!(num_at(&wb, s0, 4, 1), 20.0);
+        assert_eq!(num_at(&wb, s0, 5, 1), 40.0);
+        assert_eq!(num_at(&wb, s0, 4, 2), 60.0);
+        assert_eq!(num_at(&wb, s0, 4, 3), 60.0);
+
+        let seed_a6 = CellCoord::new(s0, r_a6, c_a6);
+        let overlay = calc.eval_overlay_dependents(&wb, seed_a6, EvalScalar::Number(50.0));
+        let sh = wb.sheet(s0).unwrap();
+        let (r_b5, c_b5) = sh.cell_ids_at(4, 1).unwrap();
+        let (r_b6, c_b6) = sh.cell_ids_at(5, 1).unwrap();
+        let (r_c5, c_c5) = sh.cell_ids_at(4, 2).unwrap();
+        let (r_d5, c_d5) = sh.cell_ids_at(4, 3).unwrap();
+
+        assert_eq!(overlay.get(&CellCoord::new(s0, r_b5, c_b5)), Some(&EvalScalar::Number(20.0)));
+        assert_eq!(overlay.get(&CellCoord::new(s0, r_b6, c_b6)), Some(&EvalScalar::Number(100.0)));
+        assert_eq!(overlay.get(&CellCoord::new(s0, r_c5, c_c5)), Some(&EvalScalar::Number(120.0)));
+        assert_eq!(overlay.get(&CellCoord::new(s0, r_d5, c_d5)), Some(&EvalScalar::Number(120.0)));
+
+        // Workbook remains unmutated.
+        assert_eq!(num_at(&wb, s0, 5, 1), 40.0);
+        assert_eq!(num_at(&wb, s0, 4, 2), 60.0);
+    }
+
+    // 2. #49 #14: GROUPBY / PIVOTBY with 1 key column and total_depth = ±2 returns #VALUE!.
+    {
+        let mut wb = Workbook::new();
+        let s0 = wb.active_sheet;
+        let t_a = wb.strings.intern("A");
+        let t_b = wb.strings.intern("B");
+        let t_x = wb.strings.intern("X");
+        let t_y = wb.strings.intern("Y");
+        {
+            let sh = wb.sheet_mut(s0).unwrap();
+            sh.ensure_grid_size(10, 10).unwrap();
+            for (r, (k1, k2, v)) in [(t_a, t_x, 10.0), (t_a, t_y, 20.0), (t_b, t_x, 30.0)]
+                .into_iter()
+                .enumerate()
+            {
+                let (rid, c0) = sh.ensure_cell_ids(r as u32, 0).unwrap();
+                let (_, c1) = sh.ensure_cell_ids(r as u32, 1).unwrap();
+                let (_, c2) = sh.ensure_cell_ids(r as u32, 2).unwrap();
+                sh.set_value(rid, c0, CellValue::Text(k1));
+                sh.set_value(rid, c1, CellValue::Text(k2));
+                sh.set_value(rid, c2, CellValue::Number(v));
+            }
+        }
+
+        let mut calc = CalcGraph::new();
+        set_formula(&mut wb, &mut calc, s0, 0, 4, "=GROUPBY(A1:A3,C1:C3,SUM,0,2)");
+        set_formula(&mut wb, &mut calc, s0, 1, 4, "=GROUPBY(A1:A3,C1:C3,SUM,0,-2)");
+        set_formula(&mut wb, &mut calc, s0, 2, 4, "=PIVOTBY(A1:A3,B1:B3,C1:C3,SUM,0,2,,1)");
+        set_formula(&mut wb, &mut calc, s0, 3, 4, "=PIVOTBY(A1:A3,B1:B3,C1:C3,SUM,0,1,,2)");
+        set_formula(&mut wb, &mut calc, s0, 4, 4, "=PIVOTBY(A1:A3,B1:B3,C1:C3,SUM,0,-2,,-2)");
+        // 2 key columns + total_depth = 2 still works!
+        set_formula(&mut wb, &mut calc, s0, 0, 6, "=GROUPBY(A1:B3,C1:C3,SUM,0,2)");
+        calc.recalculate_all(&mut wb);
+
+        let sh = wb.sheet(s0).unwrap();
+        for r in 0..5u32 {
+            assert_eq!(
+                sh.get_value_at(r, 4),
+                CellValue::Error(CellError::Value),
+                "row {r} single-key total_depth=±2 must evaluate to #VALUE!"
+            );
+        }
+        assert!(
+            !matches!(sh.get_value_at(0, 6), CellValue::Error(_)),
+            "2-key GROUPBY with total_depth=2 must succeed"
+        );
+    }
+}
+
+/// #62 #3: `CalcGraph::eval_overlay_dependents` covers all three spill overlay edge cases:
+/// (a) newly expanded spill pushes downstream dependents into `order` and runs additional passes,
+/// (b) `seed` on an active spill ghost pulls `spill_owners[seed]` into BFS, blocks its spill, and
+///     preserves `seed` in `overlay` while clearing sibling ghosts,
+/// (c) `SpillRef` (`B1#`) resolves against hypothetical overlay spill bounds (expand, shrink, block).
+#[test]
+fn regression_62_3_eval_overlay_dependents_all_three_cases() {
+    use rspreadsheet_calc::EvalScalar;
+    use rspreadsheet_model::VisualRect;
+
+    // (a) Newly expanded spill pushes new dependent `D1 = B2*10` (and chained `E1 = D2*10`) into `order`.
+    {
+        let mut wb = Workbook::new();
+        let s0 = wb.active_sheet;
+        wb.sheet_mut(s0).unwrap().ensure_grid_size(10, 6).unwrap();
+        let (_, r_a1, c_a1) = set_num(&mut wb, s0, 0, 0, 1.0); // A1 = 1
+        let mut calc = CalcGraph::new();
+        set_formula(&mut wb, &mut calc, s0, 0, 1, "=SEQUENCE(A1)"); // B1 = 1 (1x1, no ghosts)
+        set_formula(&mut wb, &mut calc, s0, 0, 3, "=B2*10"); // D1 = B2*10 (initially 0)
+        set_formula(&mut wb, &mut calc, s0, 1, 3, "=SEQUENCE(B2)"); // D2 = 0 -> expands when B2=2
+        set_formula(&mut wb, &mut calc, s0, 0, 4, "=D3*100"); // E1 depends on D2's new spill D3!
+        calc.recalculate_all(&mut wb);
+
+        let seed_a1 = CellCoord::new(s0, r_a1, c_a1);
+        let overlay = calc.eval_overlay_dependents(&wb, seed_a1, EvalScalar::Number(3.0));
+        let sh = wb.sheet(s0).unwrap();
+        let coord = |r, c| {
+            let (rid, cid) = sh.cell_ids_at(r, c).unwrap();
+            CellCoord::new(s0, rid, cid)
+        };
+        assert_eq!(overlay.get(&coord(1, 1)), Some(&EvalScalar::Number(2.0))); // B2
+        assert_eq!(overlay.get(&coord(2, 1)), Some(&EvalScalar::Number(3.0))); // B3
+        assert_eq!(overlay.get(&coord(0, 3)), Some(&EvalScalar::Number(20.0))); // D1 = B2*10
+        assert_eq!(overlay.get(&coord(2, 3)), Some(&EvalScalar::Number(2.0))); // D3 from SEQUENCE(2)
+        assert_eq!(overlay.get(&coord(0, 4)), Some(&EvalScalar::Number(200.0))); // E1 = D3*100
+    }
+
+    // (b) `seed` on active spill ghost `B6` pulls owner `B5` into BFS, blocks `B5` with `#SPILL!`,
+    //     preserves `overlay[B6] = 99`, and clears sibling ghost `B7` to `Empty`.
+    {
+        let mut wb = Workbook::new();
+        let s0 = wb.active_sheet;
+        wb.sheet_mut(s0).unwrap().ensure_grid_size(10, 5).unwrap();
+        set_num(&mut wb, s0, 4, 0, 10.0); // A5 = 10
+        set_num(&mut wb, s0, 5, 0, 20.0); // A6 = 20
+        set_num(&mut wb, s0, 6, 0, 30.0); // A7 = 30
+        let mut calc = CalcGraph::new();
+        set_formula(&mut wb, &mut calc, s0, 4, 1, "=A5:A7*2"); // B5 spills B5:B7 (20, 40, 60)
+        set_formula(&mut wb, &mut calc, s0, 4, 2, "=ISERROR(B5)"); // C5 = FALSE
+        set_formula(&mut wb, &mut calc, s0, 6, 2, "=B7"); // C7 = 60
+        calc.recalculate_all(&mut wb);
+        assert_eq!(num_at(&wb, s0, 5, 1), 40.0);
+        assert_eq!(num_at(&wb, s0, 6, 1), 60.0);
+
+        let sh = wb.sheet(s0).unwrap();
+        let coord = |r, c| {
+            let (rid, cid) = sh.cell_ids_at(r, c).unwrap();
+            CellCoord::new(s0, rid, cid)
+        };
+        let seed_b6 = coord(5, 1);
+        let (overlay, spills) =
+            calc.eval_overlay_dependents_with_spills(&wb, seed_b6, EvalScalar::Number(99.0));
+
+        assert_eq!(overlay.get(&seed_b6), Some(&EvalScalar::Number(99.0)));
+        assert_eq!(overlay.get(&coord(4, 1)), Some(&EvalScalar::Error(CellError::Spill))); // B5
+        assert_eq!(overlay.get(&coord(6, 1)), Some(&EvalScalar::Empty)); // B7 sibling ghost cleared
+        assert_eq!(overlay.get(&coord(4, 2)), Some(&EvalScalar::Bool(true))); // C5 = ISERROR(B5)
+        assert_eq!(overlay.get(&coord(6, 2)), Some(&EvalScalar::Number(0.0))); // C7 = B7 (Empty -> 0)
+        assert_eq!(spills.get(&coord(4, 1)), Some(&None));
+    }
+
+    // (c) `SpillRef` (`B1#`) resolves overlay spill bounds when expanding, shrinking, and blocking.
+    {
+        let mut wb = Workbook::new();
+        let s0 = wb.active_sheet;
+        wb.sheet_mut(s0).unwrap().ensure_grid_size(10, 5).unwrap();
+        let (_, r_a1, c_a1) = set_num(&mut wb, s0, 0, 0, 2.0); // A1 = 2
+        let mut calc = CalcGraph::new();
+        set_formula(&mut wb, &mut calc, s0, 0, 1, "=SEQUENCE(A1)"); // B1 spills B1:B2
+        set_formula(&mut wb, &mut calc, s0, 0, 2, "=SUM(B1#)"); // C1 = 3
+        calc.recalculate_all(&mut wb);
+        assert_eq!(num_at(&wb, s0, 0, 2), 3.0);
+
+        let sh = wb.sheet(s0).unwrap();
+        let coord = |r, c| {
+            let (rid, cid) = sh.cell_ids_at(r, c).unwrap();
+            CellCoord::new(s0, rid, cid)
+        };
+        let seed_a1 = CellCoord::new(s0, r_a1, c_a1);
+
+        // Expand: A1 = 4 -> B1# = B1:B4 -> SUM(B1#) = 10
+        let (ov_exp, sp_exp) =
+            calc.eval_overlay_dependents_with_spills(&wb, seed_a1, EvalScalar::Number(4.0));
+        assert_eq!(ov_exp.get(&coord(0, 2)), Some(&EvalScalar::Number(10.0)));
+        assert_eq!(
+            sp_exp.get(&coord(0, 1)),
+            Some(&Some(VisualRect {
+                top_row: 0,
+                left_col: 1,
+                bottom_row: 3,
+                right_col: 1,
+            }))
+        );
+
+        // Shrink: A1 = 1 -> B1# = B1:B1 -> SUM(B1#) = 1
+        let (ov_shr, sp_shr) =
+            calc.eval_overlay_dependents_with_spills(&wb, seed_a1, EvalScalar::Number(1.0));
+        assert_eq!(ov_shr.get(&coord(0, 2)), Some(&EvalScalar::Number(1.0)));
+        assert_eq!(
+            sp_shr.get(&coord(0, 1)),
+            Some(&Some(VisualRect {
+                top_row: 0,
+                left_col: 1,
+                bottom_row: 0,
+                right_col: 1,
+            }))
+        );
+
+        // Block ghost B2 = 99 -> B1 = #SPILL! -> C1 = SUM(B1#) = #SPILL!
+        let (ov_blk, sp_blk) =
+            calc.eval_overlay_dependents_with_spills(&wb, coord(1, 1), EvalScalar::Number(99.0));
+        assert_eq!(
+            ov_blk.get(&coord(0, 1)),
+            Some(&EvalScalar::Error(CellError::Spill))
+        );
+        assert_eq!(
+            ov_blk.get(&coord(0, 2)),
+            Some(&EvalScalar::Error(CellError::Spill))
+        );
+        assert_eq!(sp_blk.get(&coord(0, 1)), Some(&None));
+    }
+}

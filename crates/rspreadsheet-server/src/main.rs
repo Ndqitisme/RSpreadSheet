@@ -9,7 +9,7 @@
 
 use std::env;
 use std::fmt;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -374,6 +374,19 @@ fn build_server_config(opts: CliOptions) -> Result<(ServerConfig, String, bool),
     Ok((cfg, primary_room, auto_generated_pin))
 }
 
+fn format_auth_banner_line(pin: Option<&str>, auto_pin: bool, stdout_is_terminal: bool) -> String {
+    match (pin, auto_pin, stdout_is_terminal) {
+        (Some(pin), true, true) => {
+            format!("  6-Digit PIN    : {pin} (auto-generated CSPRNG)")
+        }
+        (Some(_), true, false) => {
+            "  Auth Mode      : 6-Digit PIN (auto-generated CSPRNG; suppressed on non-interactive stdout; set RSPREADSHEET_PIN/RSPREADSHEET_TOKEN for headless use)".to_string()
+        }
+        (Some(_), false, _) => "  Auth Mode      : 6-Digit PIN (configured)".to_string(),
+        (None, _, _) => "  Auth Mode      : Bearer / HMAC-SHA256 Token".to_string(),
+    }
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let raw_args: Vec<String> = env::args().skip(1).collect();
@@ -431,16 +444,8 @@ async fn main() -> ExitCode {
         let _ = writeln!(io::stdout(), "  Browser URL    : {http_url}");
         let _ = writeln!(io::stdout(), "  RSWS Endpoint  : {ws_url}");
     }
-    if let Some(pin) = server.pin() {
-        let tag = if auto_pin {
-            "auto-generated CSPRNG"
-        } else {
-            "configured"
-        };
-        let _ = writeln!(io::stdout(), "  6-Digit PIN    : {pin} ({tag})");
-    } else {
-        let _ = writeln!(io::stdout(), "  Auth Mode      : Bearer / HMAC-SHA256 Token");
-    }
+    let auth_line = format_auth_banner_line(server.pin(), auto_pin, io::stdout().is_terminal());
+    let _ = writeln!(io::stdout(), "{auth_line}");
     let _ = writeln!(io::stdout(), "Press Ctrl+C to flush WAL, save .xlsx atomically, and exit.");
     let _ = io::stdout().flush();
 
@@ -507,5 +512,27 @@ mod tests {
         assert!(!rendered.contains("super-secret-ro-bearer"));
         assert!(!rendered.contains("super-secret-hmac-key"));
         assert!(rendered.contains("<REDACTED>"));
+    }
+
+    #[test]
+    fn auth_banner_prints_auto_pin_only_on_interactive_terminal() {
+        let auto_tty = format_auth_banner_line(Some("852800"), true, true);
+        assert!(auto_tty.contains("852800"));
+        assert!(auto_tty.contains("auto-generated CSPRNG"));
+
+        let auto_non_tty = format_auth_banner_line(Some("852800"), true, false);
+        assert!(!auto_non_tty.contains("852800"));
+        assert!(auto_non_tty.contains("suppressed on non-interactive stdout"));
+
+        let configured_tty = format_auth_banner_line(Some("482910"), false, true);
+        assert!(!configured_tty.contains("482910"));
+        assert!(configured_tty.contains("configured"));
+
+        let configured_non_tty = format_auth_banner_line(Some("482910"), false, false);
+        assert!(!configured_non_tty.contains("482910"));
+        assert!(configured_non_tty.contains("configured"));
+
+        let token_mode = format_auth_banner_line(None, false, false);
+        assert!(token_mode.contains("Bearer / HMAC-SHA256 Token"));
     }
 }

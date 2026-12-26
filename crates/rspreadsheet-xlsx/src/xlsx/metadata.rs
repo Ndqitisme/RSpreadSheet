@@ -7,7 +7,10 @@ use std::collections::HashSet;
 use quick_xml::Reader;
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, Event};
 use quick_xml::writer::Writer;
-use rspreadsheet_model::{ColId, RowId, SheetId, StyleId};
+use rspreadsheet_model::{
+    BorderEdge, BorderStyle, CellBorders, CellStyle, ColId, HorizontalAlign, RowId, SheetId,
+    StyleId, UnderlineStyle, VerticalAlign,
+};
 
 use crate::IoError;
 use crate::xlsx::xml_util::{attr_local, parse_xml_bool, skip_element};
@@ -749,6 +752,7 @@ pub(crate) struct PreservedCellMeta {
 pub(crate) struct RoundtripSidecar {
     pub orig_wb_path: Option<String>,
     pub xf0_style_id: Option<StyleId>,
+    pub xf0_style: Option<CellStyle>,
     pub tabs: Vec<PreservedWorkbookTab>,
     pub cell_meta: Vec<PreservedCellMeta>,
 }
@@ -772,6 +776,10 @@ pub(crate) fn encode_roundtrip_sidecar(sidecar: &RoundtripSidecar) -> Result<Vec
     writer
         .write_event(Event::Start(root))
         .map_err(|e| IoError::Xml(e.to_string()))?;
+
+    if let Some(ref xf0) = sidecar.xf0_style {
+        write_xf0_style_element(&mut writer, xf0)?;
+    }
 
     for tab in &sidecar.tabs {
         match tab {
@@ -870,6 +878,9 @@ pub(crate) fn decode_roundtrip_sidecar(bytes: &[u8]) -> Result<RoundtripSidecar,
                         .and_then(|s| s.trim().parse::<u16>().ok())
                         .map(StyleId);
                 }
+                "xf0Style" => {
+                    out.xf0_style = Some(decode_xf0_style_element(&e)?);
+                }
                 "wsTab" => {
                     if let (Some(m_id), Some(x_id), Some(rel_id), Some(rel_target), Some(zip_path)) = (
                         attr_local(&e, "modelId")?.and_then(|s| s.trim().parse::<u16>().ok()),
@@ -934,4 +945,214 @@ pub(crate) fn decode_roundtrip_sidecar(bytes: &[u8]) -> Result<RoundtripSidecar,
     }
 
     Ok(out)
+}
+
+fn border_style_to_u8(style: BorderStyle) -> u8 {
+    style as u8
+}
+
+fn border_style_from_u8(v: u8) -> BorderStyle {
+    match v {
+        1 => BorderStyle::Thin,
+        2 => BorderStyle::Medium,
+        3 => BorderStyle::Thick,
+        4 => BorderStyle::Dashed,
+        5 => BorderStyle::Dotted,
+        6 => BorderStyle::Double,
+        7 => BorderStyle::Hair,
+        8 => BorderStyle::MediumDashed,
+        9 => BorderStyle::DashDot,
+        10 => BorderStyle::MediumDashDot,
+        11 => BorderStyle::DashDotDot,
+        12 => BorderStyle::MediumDashDotDot,
+        13 => BorderStyle::SlantDashDot,
+        _ => BorderStyle::None,
+    }
+}
+
+fn underline_from_u8(v: u8) -> UnderlineStyle {
+    match v {
+        1 => UnderlineStyle::Single,
+        2 => UnderlineStyle::Double,
+        3 => UnderlineStyle::SingleAccounting,
+        4 => UnderlineStyle::DoubleAccounting,
+        _ => UnderlineStyle::None,
+    }
+}
+
+fn h_align_from_u8(v: u8) -> HorizontalAlign {
+    match v {
+        1 => HorizontalAlign::Left,
+        2 => HorizontalAlign::Center,
+        3 => HorizontalAlign::Right,
+        4 => HorizontalAlign::Fill,
+        5 => HorizontalAlign::Justify,
+        6 => HorizontalAlign::CenterContinuous,
+        7 => HorizontalAlign::Distributed,
+        _ => HorizontalAlign::General,
+    }
+}
+
+fn v_align_from_u8(v: u8) -> VerticalAlign {
+    match v {
+        0 => VerticalAlign::Top,
+        2 => VerticalAlign::Bottom,
+        3 => VerticalAlign::Justify,
+        4 => VerticalAlign::Distributed,
+        _ => VerticalAlign::Middle,
+    }
+}
+
+fn write_xf0_style_element(
+    writer: &mut Writer<Vec<u8>>,
+    style: &CellStyle,
+) -> Result<(), IoError> {
+    let mut e = BytesStart::new("xf0Style");
+    if let Some(ref fam) = style.font_family {
+        e.push_attribute(("ff", fam.as_str()));
+    }
+    let fsz = style.font_size_pt.to_bits().to_string();
+    e.push_attribute(("fsz", fsz.as_str()));
+    if style.bold {
+        e.push_attribute(("b", "1"));
+    }
+    if style.italic {
+        e.push_attribute(("i", "1"));
+    }
+    if style.underline != UnderlineStyle::None {
+        let u = (style.underline as u8).to_string();
+        e.push_attribute(("u", u.as_str()));
+    }
+    if style.strike {
+        e.push_attribute(("s", "1"));
+    }
+    if let Some(fg) = style.fg_argb {
+        let hex = format!("{fg:08X}");
+        e.push_attribute(("fg", hex.as_str()));
+    }
+    if let Some(bg) = style.bg_argb {
+        let hex = format!("{bg:08X}");
+        e.push_attribute(("bg", hex.as_str()));
+    }
+    for (sk, ck, edge) in [
+        ("bt", "btc", style.borders.top),
+        ("br", "brc", style.borders.right),
+        ("bb", "bbc", style.borders.bottom),
+        ("bl", "blc", style.borders.left),
+    ] {
+        if !edge.is_none() {
+            let st = border_style_to_u8(edge.style).to_string();
+            e.push_attribute((sk, st.as_str()));
+            if let Some(c) = edge.color_argb {
+                let hex = format!("{c:08X}");
+                e.push_attribute((ck, hex.as_str()));
+            }
+        }
+    }
+    if style.h_align != HorizontalAlign::General {
+        let ha = (style.h_align as u8).to_string();
+        e.push_attribute(("ha", ha.as_str()));
+    }
+    if style.v_align != VerticalAlign::Middle {
+        let va = (style.v_align as u8).to_string();
+        e.push_attribute(("va", va.as_str()));
+    }
+    if style.wrap_text {
+        e.push_attribute(("w", "1"));
+    }
+    if style.indent != 0 {
+        let ind = style.indent.to_string();
+        e.push_attribute(("ind", ind.as_str()));
+    }
+    if style.num_fmt_id != 0 {
+        let nfi = style.num_fmt_id.to_string();
+        e.push_attribute(("nfi", nfi.as_str()));
+    }
+    if let Some(ref code) = style.num_fmt_code {
+        e.push_attribute(("nfc", code.as_str()));
+    }
+    if style.checkbox {
+        e.push_attribute(("cb", "1"));
+    }
+    writer
+        .write_event(Event::Empty(e))
+        .map_err(|err| IoError::Xml(err.to_string()))?;
+    Ok(())
+}
+
+fn decode_xf0_style_element(e: &BytesStart<'_>) -> Result<CellStyle, IoError> {
+    let mut style = CellStyle {
+        font_family: attr_local(e, "ff")?,
+        ..CellStyle::default()
+    };
+    if let Some(fsz) = attr_local(e, "fsz")? {
+        if let Ok(bits) = fsz.trim().parse::<u32>() {
+            let pt = f32::from_bits(bits);
+            if pt.is_finite() && pt > 0.0 {
+                style.font_size_pt = pt;
+            }
+        }
+    }
+    if let Some(b) = attr_local(e, "b")? {
+        style.bold = parse_xml_bool(&b);
+    }
+    if let Some(i) = attr_local(e, "i")? {
+        style.italic = parse_xml_bool(&i);
+    }
+    if let Some(u) = attr_local(e, "u")? {
+        if let Ok(v) = u.trim().parse::<u8>() {
+            style.underline = underline_from_u8(v);
+        }
+    }
+    if let Some(s) = attr_local(e, "s")? {
+        style.strike = parse_xml_bool(&s);
+    }
+    if let Some(fg) = attr_local(e, "fg")? {
+        style.fg_argb = u32::from_str_radix(fg.trim(), 16).ok();
+    }
+    if let Some(bg) = attr_local(e, "bg")? {
+        style.bg_argb = u32::from_str_radix(bg.trim(), 16).ok();
+    }
+    let parse_edge = |sk: &str, ck: &str| -> Result<BorderEdge, IoError> {
+        let st = attr_local(e, sk)?
+            .and_then(|v| v.trim().parse::<u8>().ok())
+            .map(border_style_from_u8)
+            .unwrap_or(BorderStyle::None);
+        let col = attr_local(e, ck)?.and_then(|v| u32::from_str_radix(v.trim(), 16).ok());
+        Ok(BorderEdge::new(st, col))
+    };
+    style.borders = CellBorders {
+        top: parse_edge("bt", "btc")?,
+        right: parse_edge("br", "brc")?,
+        bottom: parse_edge("bb", "bbc")?,
+        left: parse_edge("bl", "blc")?,
+    };
+    if let Some(ha) = attr_local(e, "ha")? {
+        if let Ok(v) = ha.trim().parse::<u8>() {
+            style.h_align = h_align_from_u8(v);
+        }
+    }
+    if let Some(va) = attr_local(e, "va")? {
+        if let Ok(v) = va.trim().parse::<u8>() {
+            style.v_align = v_align_from_u8(v);
+        }
+    }
+    if let Some(w) = attr_local(e, "w")? {
+        style.wrap_text = parse_xml_bool(&w);
+    }
+    if let Some(ind) = attr_local(e, "ind")? {
+        if let Ok(v) = ind.trim().parse::<u8>() {
+            style.indent = v;
+        }
+    }
+    if let Some(nfi) = attr_local(e, "nfi")? {
+        if let Ok(v) = nfi.trim().parse::<u16>() {
+            style.num_fmt_id = v;
+        }
+    }
+    style.num_fmt_code = attr_local(e, "nfc")?;
+    if let Some(cb) = attr_local(e, "cb")? {
+        style.checkbox = parse_xml_bool(&cb);
+    }
+    Ok(style)
 }

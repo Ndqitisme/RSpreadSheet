@@ -357,6 +357,7 @@ fn fenwick_spatial_index_1_048_576_rows_hidden_chasm_u64_overflow_and_4_pane_hit
                 explicitly_sized: true,
                 hidden: false,
                 hidden_by_hand: false,
+                hidden_by_filter: false,
                 outline_level: 0,
             },
         );
@@ -1014,6 +1015,7 @@ fn paginate_15x120_fit_to_width_1_repeat_rows_0_1_never_splits_cells_or_staggere
                 explicitly_sized: false,
                 hidden: true,
                 hidden_by_hand: false,
+                hidden_by_filter: false,
                 outline_level: 0,
             },
         );
@@ -1025,6 +1027,7 @@ fn paginate_15x120_fit_to_width_1_repeat_rows_0_1_never_splits_cells_or_staggere
                 explicitly_sized: false,
                 hidden: true,
                 hidden_by_hand: false,
+                hidden_by_filter: false,
                 outline_level: 0,
             },
         );
@@ -1405,6 +1408,7 @@ fn round2_adversarial_empty_sheets_all_hidden_axes_hidden_freeze_panes_and_js_wi
                     explicitly_sized: false,
                     hidden: true,
                     hidden_by_hand: false,
+                    hidden_by_filter: false,
                     outline_level: 0,
                 },
             );
@@ -2579,6 +2583,7 @@ fn regression_r2_l1_print_skips_zero_size_unhidden_rows_and_cols() {
             explicitly_sized: true,
             hidden: false,
             hidden_by_hand: false,
+            hidden_by_filter: false,
             outline_level: 0,
         };
         let r1 = sheet.rows.id_at(1).unwrap();
@@ -2620,6 +2625,7 @@ fn regression_r2_l1_print_skips_zero_size_unhidden_rows_and_cols() {
             explicitly_sized: true,
             hidden: false,
             hidden_by_hand: false,
+            hidden_by_filter: false,
             outline_level: 0,
         };
         for r in [0u32, 2u32] {

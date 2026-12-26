@@ -178,6 +178,28 @@ pub(crate) fn push_json_str(out: &mut String, s: &str) {
     out.push('"');
 }
 
+pub(crate) fn time_edit_text(serial: f64) -> Option<String> {
+    if !serial.is_finite() || !(0.0..1.0).contains(&serial) {
+        return None;
+    }
+    const MS_PER_DAY: u64 = 86_400_000;
+    let total_ms = ((serial * (MS_PER_DAY as f64)).round() as u64).min(MS_PER_DAY - 1);
+    let total_secs = (total_ms / 1_000) as u32;
+    let rem_ms = (total_ms % 1_000) as u32;
+    let h = total_secs / 3600;
+    let m = (total_secs / 60) % 60;
+    let s = total_secs % 60;
+    Some(if rem_ms != 0 {
+        let frac = format!("{rem_ms:03}");
+        let trimmed = frac.trim_end_matches('0');
+        format!("{h:02}:{m:02}:{s:02}.{trimmed}")
+    } else if s == 0 {
+        format!("{h:02}:{m:02}")
+    } else {
+        format!("{h:02}:{m:02}:{s:02}")
+    })
+}
+
 pub(crate) fn push_css_color(out: &mut String, argb: u32) {
     let _ = write!(out, "\"#{:06X}\"", argb & 0x00FF_FFFF);
 }
@@ -518,31 +540,52 @@ pub(crate) fn shown_text_at(
 
 /// Tells the rows a file keeps hidden by hand from those its filter hides: the format does not.
 pub(crate) fn mark_rows_hidden_by_hand(wb: &mut Workbook, culture: &NumberCulture) {
-    let mut found = Vec::new();
+    let mut by_hand = Vec::new();
+    let mut by_filter = Vec::new();
     for (i, store) in wb.sheets.iter().enumerate() {
-        let Some(af) = store.auto_filter.as_ref().filter(|af| !af.column_filters.is_empty()) else {
+        if store.rows.custom_metric_count() == 0 {
             continue;
-        };
-        let Some(rect) = resolve_stable_range(&af.range, &store.rows, &store.cols) else {
-            continue;
-        };
-        let rows = rect.top_row + 1..=rect.bottom_row;
-        let tests = column_tests(store, af, &rows);
-        for row in rows {
-            let Some(rid) = store.rows.id_at(row) else {
-                break;
-            };
-            if store.rows.metric_of(rid).hidden
-                && row_passes(wb, culture, store, &tests, row)
-            {
-                found.push((i, rid));
+        }
+        let active_filter = store
+            .auto_filter
+            .as_ref()
+            .filter(|af| !af.column_filters.is_empty())
+            .and_then(|af| {
+                let rect = resolve_stable_range(&af.range, &store.rows, &store.cols)?;
+                let rows = rect.top_row + 1..=rect.bottom_row;
+                let tests = column_tests(store, af, &rows);
+                Some((rows, tests))
+            });
+        for (row, rid) in store.rows.iter() {
+            if !store.rows.metric_of(rid).hidden {
+                continue;
+            }
+            match &active_filter {
+                Some((rows, tests)) if rows.contains(&row) => {
+                    if row_passes(wb, culture, store, tests, row) {
+                        by_hand.push((i, rid));
+                    } else {
+                        by_filter.push((i, rid));
+                    }
+                }
+                _ => {
+                    by_hand.push((i, rid));
+                }
             }
         }
     }
-    for (i, rid) in found {
+    for (i, rid) in by_hand {
         let rows = &mut wb.sheets[i].rows;
         let mut metric = rows.metric_of(rid);
         metric.hidden_by_hand = true;
+        metric.hidden_by_filter = false;
+        rows.set_metric(rid, metric);
+    }
+    for (i, rid) in by_filter {
+        let rows = &mut wb.sheets[i].rows;
+        let mut metric = rows.metric_of(rid);
+        metric.hidden_by_hand = false;
+        metric.hidden_by_filter = true;
         rows.set_metric(rid, metric);
     }
 }
@@ -557,13 +600,13 @@ pub(crate) fn fit_rows_to_fonts(wb: &mut Workbook) {
     let Workbook { sheets, styles, .. } = wb;
     for sheet in sheets {
         let mut tallest: HashMap<RowId, f32> = HashMap::new();
-        for (_, _, rid, _, view) in sheet.iter_populated_cells() {
+        sheet.for_each_populated_cell(|_, _, rid, _, view| {
             let pt = styles.get(view.style).font_size_pt;
             if pt > DEFAULT_FONT_SIZE_PT {
                 let max = tallest.entry(rid).or_insert(pt);
                 *max = max.max(pt);
             }
-        }
+        });
         for (rid, pt) in tallest {
             let mut metric = sheet.rows.metric_of(rid);
             if !metric.explicitly_sized && metric.size_px < line_height_px(pt) {
@@ -1018,7 +1061,8 @@ impl WorkbookEngine {
             .map_or_else(Vec::new, |r| flat_rect(r).to_vec())
     }
 
-    /// Distinct displayed values of a filter column as JSON `FilterValueEntry[]`, unsorted.
+    /// Distinct displayed values of a filter column as JSON `FilterValueEntry[]`, unsorted,
+    /// cascading across other active column filters (as in Excel).
     #[must_use]
     pub fn column_values(&self, sheet: u16, col: u32) -> String {
         // Number of rows with the value, and whether the filter lets it through.
@@ -1031,11 +1075,36 @@ impl WorkbookEngine {
                 .auto_filter
                 .as_ref()
                 .map_or_else(Vec::new, |af| column_tests(store, af, &rows));
-            let test = tests.iter().find(|(c, _)| *c == col).map(|(_, test)| test);
+            let self_test = tests.iter().find(|(c, _)| *c == col).map(|(_, test)| test);
+            let other_tests: Vec<&(u32, super::filter::ColumnTest<'_>)> =
+                tests.iter().filter(|(c, _)| *c != col).collect();
             for r in rows {
+                let passes_others = other_tests.iter().all(|(c, t)| {
+                    let shown = self.display_at(store, r, *c);
+                    let sid = store
+                        .cell_ids_at(r, *c)
+                        .map_or(StyleId::DEFAULT, |(rid, cid)| store.get_style(rid, cid));
+                    t.passes(
+                        &store.get_value_at(r, *c),
+                        self.wb.styles.get(sid),
+                        &shown,
+                        self.wb.date_system_1904,
+                    )
+                });
+                if !passes_others {
+                    continue;
+                }
                 let text = self.display_at(store, r, col);
-                let passes = test.is_none_or(|test| {
-                    test.passes(&store.get_value_at(r, col), &text, self.wb.date_system_1904)
+                let sid = store
+                    .cell_ids_at(r, col)
+                    .map_or(StyleId::DEFAULT, |(rid, cid)| store.get_style(rid, cid));
+                let passes = self_test.is_none_or(|test| {
+                    test.passes(
+                        &store.get_value_at(r, col),
+                        self.wb.styles.get(sid),
+                        &text,
+                        self.wb.date_system_1904,
+                    )
                 });
                 let entry = values.entry(text).or_default();
                 entry.0 += 1;
@@ -1347,7 +1416,10 @@ impl WorkbookEngine {
             CellValue::Error(err) => err.as_str().to_string(),
             CellValue::Number(n) => match number_format_category(style) {
                 "percent" => format!("{}%", self.number_edit_text(round_15_significant(*n * 100.0))),
-                "date" => self.date_edit_text(*n).unwrap_or_else(|| self.number_edit_text(*n)),
+                "date" => self
+                    .date_edit_text(*n)
+                    .or_else(|| time_edit_text(*n))
+                    .unwrap_or_else(|| self.number_edit_text(*n)),
                 _ => self.number_edit_text(*n),
             },
             CellValue::Text(sid) => {
@@ -1889,8 +1961,10 @@ impl WorkbookEngine {
             };
             let current = store.rows.metric_of(rid);
             let mut metric = current;
+            let filtered_out = hide(row);
             metric.hidden_by_hand = current.hidden && (current.hidden_by_hand || !filtering);
-            metric.hidden = metric.hidden_by_hand || hide(row);
+            metric.hidden_by_filter = filtered_out;
+            metric.hidden = metric.hidden_by_hand || filtered_out;
             if metric != current {
                 edits.push(SheetEdit::Row(store.id, rid, metric));
             }

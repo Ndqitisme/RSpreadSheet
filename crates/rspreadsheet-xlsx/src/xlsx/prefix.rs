@@ -233,14 +233,120 @@ pub fn strip_openxml_formula_prefixes(raw_xml_formula: &str) -> String {
 }
 
 fn strip_ident_prefixes(mut ident: &str) -> &str {
-    while ident.len() > 6
-        && (ident[..6].eq_ignore_ascii_case("_xlfn.")
-            || ident[..6].eq_ignore_ascii_case("_xlws.")
-            || ident[..6].eq_ignore_ascii_case("_xlpm."))
-    {
-        ident = &ident[6..];
+    loop {
+        if ident.len() > 7 && ident[..7].eq_ignore_ascii_case("_xleta.") {
+            ident = &ident[7..];
+        } else if ident.len() > 6
+            && (ident[..6].eq_ignore_ascii_case("_xlfn.")
+                || ident[..6].eq_ignore_ascii_case("_xlws.")
+                || ident[..6].eq_ignore_ascii_case("_xlpm."))
+        {
+            ident = &ident[6..];
+        } else {
+            break;
+        }
     }
     ident
+}
+
+/// Built-in functions that Excel 365 serializes with the `_xleta.` eta-reduced lambda prefix when
+/// passed bare (without `LAMBDA(...)`) as a callable argument to `GROUPBY`, `PIVOTBY`, `BYROW`,
+/// `BYCOL`, `MAP`, `SCAN`, or `REDUCE`.
+fn is_eta_reducible_builtin(upper: &str) -> bool {
+    matches!(
+        upper,
+        "SUM"
+            | "AVERAGE"
+            | "MEDIAN"
+            | "COUNT"
+            | "COUNTA"
+            | "MAX"
+            | "MIN"
+            | "PRODUCT"
+            | "STDEV.S"
+            | "STDEV.P"
+            | "VAR.S"
+            | "VAR.P"
+            | "PERCENTOF"
+            | "ARRAYTOTEXT"
+            | "CONCAT"
+            | "AND"
+            | "OR"
+            | "XOR"
+            | "MODE.SNGL"
+            | "SINGLE"
+            | "GEOMEAN"
+            | "HARMEAN"
+            | "AVEDEV"
+            | "DEVSQ"
+            | "SUMSQ"
+            | "KURT"
+            | "SKEW"
+            | "STDEVA"
+            | "STDEVPA"
+            | "VARA"
+            | "VARPA"
+            | "ISBLANK"
+            | "ISNUMBER"
+            | "ISTEXT"
+            | "ISLOGICAL"
+            | "ISERROR"
+            | "ISERR"
+            | "ISNA"
+            | "ISFORMULA"
+            | "ABS"
+            | "SQRT"
+            | "LEN"
+            | "LOWER"
+            | "UPPER"
+            | "TRIM"
+            | "CLEAN"
+            | "SIGN"
+            | "EVEN"
+            | "ODD"
+            | "INT"
+            | "EXP"
+            | "LN"
+            | "LOG10"
+            | "SIN"
+            | "COS"
+            | "TAN"
+            | "NOT"
+    )
+}
+
+/// Argument index carrying the callable/lambda parameter for higher-order Excel 365 functions.
+fn eta_callable_arg_index(func_upper: &str, arg_count: usize) -> Option<usize> {
+    match func_upper {
+        "GROUPBY" | "SCAN" | "REDUCE" if arg_count >= 3 => Some(2),
+        "PIVOTBY" if arg_count >= 4 => Some(3),
+        "BYROW" | "BYCOL" if arg_count >= 2 => Some(1),
+        "MAP" if arg_count >= 2 => Some(arg_count - 1),
+        _ => None,
+    }
+}
+
+fn rewrite_eta_callable_arg(raw_arg: &str, scope_params: &HashSet<String>) -> String {
+    let trimmed = raw_arg.trim();
+    if trimmed.is_empty() {
+        return raw_arg.to_string();
+    }
+    let bare = strip_ident_prefixes(trimmed);
+    let mut chars = bare.chars();
+    let is_plain_ident = chars
+        .next()
+        .is_some_and(|first| is_ident_start(first) && chars.all(is_ident_continue));
+    if is_plain_ident {
+        let upper = bare.to_ascii_uppercase();
+        if !scope_params.contains(&upper) && is_eta_reducible_builtin(&upper) {
+            let leading_ws_len = raw_arg.len() - raw_arg.trim_start().len();
+            let trailing_ws_len = raw_arg.len() - raw_arg.trim_end().len();
+            let leading = &raw_arg[..leading_ws_len];
+            let trailing = &raw_arg[raw_arg.len() - trailing_ws_len..];
+            return format!("{leading}_xleta.{bare}{trailing}");
+        }
+    }
+    rewrite_expr_with_scope(raw_arg, scope_params)
 }
 
 fn strip_xlpm_prefixes(mut ident: &str) -> (&str, bool) {
@@ -336,6 +442,33 @@ fn rewrite_expr_with_scope(src: &str, scope_params: &HashSet<String>) -> String 
                         let rewritten_call =
                             rewrite_let_or_lambda(&bare_upper, inner, scope_params);
                         out.push_str(&rewritten_call);
+                        i = close_idx + 1;
+                        continue;
+                    }
+                }
+
+                // Higher-order Excel 365 functions accepting bare eta-reduced builtins (`_xleta.SUM`).
+                if matches!(
+                    bare_upper.as_str(),
+                    "GROUPBY" | "PIVOTBY" | "BYROW" | "BYCOL" | "MAP" | "SCAN" | "REDUCE"
+                ) {
+                    if let Some((open_idx, close_idx)) = find_matching_call_parens(src, i) {
+                        let inner = &src[open_idx + 1..close_idx];
+                        let args = split_top_level_args(inner);
+                        let eta_idx = eta_callable_arg_index(&bare_upper, args.len());
+                        let mut rewritten_args = Vec::with_capacity(args.len());
+                        for (idx, arg) in args.iter().enumerate() {
+                            if Some(idx) == eta_idx {
+                                rewritten_args.push(rewrite_eta_callable_arg(arg, scope_params));
+                            } else {
+                                rewritten_args.push(rewrite_expr_with_scope(arg, scope_params));
+                            }
+                        }
+                        let prefix_name = prefix_function_ident(ident, bare, &bare_upper);
+                        out.push_str(&prefix_name);
+                        out.push('(');
+                        out.push_str(&rewritten_args.join(","));
+                        out.push(')');
                         i = close_idx + 1;
                         continue;
                     }

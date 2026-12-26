@@ -14,12 +14,28 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
+use std::io::{self, Read, Write};
 
 use miniz_oxide::deflate::compress_to_vec;
+use miniz_oxide::deflate::core::{CompressorOxide, create_comp_flags_from_zip_params};
+use miniz_oxide::deflate::stream::deflate as stream_deflate;
+use miniz_oxide::inflate::stream::{InflateState, inflate as stream_inflate};
 use miniz_oxide::inflate::{TINFLStatus, decompress_to_vec_with_limit};
+use miniz_oxide::{DataFormat, MZFlush, MZStatus};
 
-/// Default archive-wide decompression ceiling (`256 MiB`) protecting 32-bit WASM linear memory.
+/// Default archive-wide decompression ceiling (`256 MiB`) protecting 32-bit WASM linear memory
+/// for buffered (non-streamed) OPC entries.
 pub const DEFAULT_MAX_UNCOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
+
+/// Maximum uncompressed size allowed for a single streamed XML entry (`4 GiB`).
+pub const MAX_STREAMED_XML_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Maximum decompression expansion ratio allowed for streamed XML entries once output exceeds
+/// [`XML_RATIO_CHECK_FLOOR_BYTES`] (real `.xlsx` worksheets expand ~10–40x; zip bombs >1000x).
+pub const MAX_XML_EXPANSION_RATIO: u64 = 200;
+
+/// Minimum emitted bytes before the streaming expansion-ratio zip-bomb guard activates (`16 MiB`).
+pub const XML_RATIO_CHECK_FLOOR_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Maximum number of Central Directory entries accepted in a single OPC package.
 pub const MAX_ZIP_ENTRIES: usize = 65_535;
@@ -425,6 +441,7 @@ impl OpcArchive {
             }
 
             let comp_slice = &bytes[data_start..data_end];
+            let max_output = uncomp_size.min(remaining_budget);
             let decompressed = match method {
                 METHOD_STORED => {
                     if comp_size != uncomp_size {
@@ -436,7 +453,7 @@ impl OpcArchive {
                     }
                     comp_slice.to_vec()
                 }
-                METHOD_DEFLATE => match decompress_to_vec_with_limit(comp_slice, remaining_budget) {
+                METHOD_DEFLATE => match decompress_to_vec_with_limit(comp_slice, max_output) {
                     Ok(vec) => vec,
                     Err(err) if err.status == TINFLStatus::HasMoreOutput => {
                         return Err(OpcError::DecompressionLimitExceeded {
@@ -543,6 +560,618 @@ impl OpcArchive {
         }
         self.entries.insert(clean, data);
         Ok(())
+    }
+}
+
+/// Validated metadata for a single ZIP entry in a lazy [`OpcPackage`].
+#[derive(Clone, Debug)]
+struct LazyEntryMeta {
+    method: u16,
+    crc32_expected: u32,
+    uncomp_size: u64,
+    data_start: usize,
+    data_end: usize,
+}
+
+/// Zero-decompression Central Directory index over an in-memory OPC ZIP buffer.
+///
+/// Allows small parts (`workbook.xml`, `styles.xml`, `.rels`, unknown parts) to be unpacked into
+/// `Vec<u8>` under a strict total budget while large XML entries (`xl/worksheets/sheet*.xml`,
+/// `xl/sharedStrings.xml`) are streamed incrementally through [`OpcEntryStream`] without ever
+/// materializing multi-hundred-megabyte XML buffers in RAM.
+pub(crate) struct OpcPackage<'a> {
+    bytes: &'a [u8],
+    entries: BTreeMap<String, LazyEntryMeta>,
+}
+
+/// Archive-wide cumulative decompression budget enforced across ALL entries (both buffered
+/// metadata/parts and streamed `sharedStrings.xml` / `sheet*.xml`), preventing multi-sheet
+/// zip-bombs and WASM32 out-of-memory hangs.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DecompressionBudget {
+    pub max_total_bytes: u64,
+    pub total_uncompressed: u64,
+    pub total_compressed: u64,
+    pub max_ratio: u64,
+    pub ratio_floor: u64,
+}
+
+impl DecompressionBudget {
+    pub(crate) fn new(max_total_bytes: usize) -> Self {
+        Self {
+            max_total_bytes: max_total_bytes as u64,
+            total_uncompressed: 0,
+            total_compressed: 0,
+            max_ratio: MAX_XML_EXPANSION_RATIO,
+            ratio_floor: XML_RATIO_CHECK_FLOOR_BYTES,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn limit_usize(&self) -> usize {
+        usize::try_from(self.max_total_bytes).unwrap_or(usize::MAX)
+    }
+
+    #[inline]
+    pub(crate) fn remaining_usize(&self) -> usize {
+        usize::try_from(self.max_total_bytes.saturating_sub(self.total_uncompressed))
+            .unwrap_or(usize::MAX)
+    }
+
+    /// Checks whether adding `(add_uncomp, add_comp)` bytes would exceed either the cumulative
+    /// uncompressed ceiling or the cumulative zip-bomb expansion ratio once output crosses
+    /// `ratio_floor`.
+    pub(crate) fn check_projected(
+        &self,
+        entry: &str,
+        add_uncomp: u64,
+        add_comp: u64,
+    ) -> Result<(), OpcError> {
+        let proj_uncomp = self.total_uncompressed.saturating_add(add_uncomp);
+        if proj_uncomp > self.max_total_bytes {
+            return Err(OpcError::DecompressionLimitExceeded {
+                entry: entry.to_string(),
+                limit_bytes: self.limit_usize(),
+            });
+        }
+        let proj_comp = self.total_compressed.saturating_add(add_comp);
+        if proj_uncomp > self.ratio_floor
+            && proj_uncomp > proj_comp.max(1).saturating_mul(self.max_ratio)
+        {
+            return Err(OpcError::DecompressionLimitExceeded {
+                entry: entry.to_string(),
+                limit_bytes: self.limit_usize(),
+            });
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn record(&mut self, uncomp: u64, comp: u64) {
+        self.total_uncompressed = self.total_uncompressed.saturating_add(uncomp);
+        self.total_compressed = self.total_compressed.saturating_add(comp);
+    }
+}
+
+impl<'a> OpcPackage<'a> {
+    /// Parses and validates the EOCD, ZIP64 EOCD, Central Directory, and every Local File Header
+    /// (blocking ZIP-slip paths, encrypted entries, duplicate case-insensitive entries, and
+    /// truncated/corrupt headers) without decompressing any payload bytes.
+    pub fn open(bytes: &'a [u8]) -> Result<Self, OpcError> {
+        if bytes.is_empty() {
+            return Err(OpcError::EmptyArchive);
+        }
+        if bytes.len() < 22 {
+            return Err(OpcError::NotAZipArchive);
+        }
+
+        let eocd_pos = find_eocd(bytes).ok_or(OpcError::MissingEndOfCentralDirectory)?;
+        let total_entries_16 =
+            read_u16_le(bytes, eocd_pos + 10).ok_or(OpcError::TruncatedHeader("EOCD entries"))?;
+        let cd_size_32 =
+            read_u32_le(bytes, eocd_pos + 12).ok_or(OpcError::TruncatedHeader("EOCD cd_size"))?;
+        let cd_offset_32 =
+            read_u32_le(bytes, eocd_pos + 16).ok_or(OpcError::TruncatedHeader("EOCD cd_offset"))?;
+
+        let (total_entries, cd_size, cd_offset) = resolve_zip64_eocd(
+            bytes,
+            eocd_pos,
+            total_entries_16,
+            cd_size_32,
+            cd_offset_32,
+        )?;
+
+        if total_entries > MAX_ZIP_ENTRIES as u64 {
+            return Err(OpcError::TooManyEntries {
+                found: total_entries,
+                max: MAX_ZIP_ENTRIES,
+            });
+        }
+
+        let cd_start = usize::try_from(cd_offset)
+            .map_err(|_| OpcError::TruncatedHeader("Central Directory offset overflow"))?;
+        let cd_len = usize::try_from(cd_size)
+            .map_err(|_| OpcError::TruncatedHeader("Central Directory size overflow"))?;
+        let cd_end = cd_start
+            .checked_add(cd_len)
+            .filter(|&end| end <= bytes.len())
+            .ok_or(OpcError::TruncatedHeader("Central Directory bounds"))?;
+
+        let mut entries = BTreeMap::new();
+        let mut seen_paths_lower: HashSet<String> = HashSet::new();
+        let mut cursor = cd_start;
+
+        for _ in 0..total_entries {
+            if cursor.saturating_add(46) > cd_end {
+                return Err(OpcError::TruncatedHeader("Central Directory entry"));
+            }
+            let sig = read_u32_le(bytes, cursor)
+                .ok_or(OpcError::TruncatedHeader("Central Directory signature"))?;
+            if sig != SIG_CENTRAL_DIR_HEADER {
+                return Err(OpcError::InvalidSignature {
+                    context: "Central Directory File Header",
+                    found: sig,
+                });
+            }
+
+            let flags = read_u16_le(bytes, cursor + 8)
+                .ok_or(OpcError::TruncatedHeader("Central Directory flags"))?;
+            let method = read_u16_le(bytes, cursor + 10)
+                .ok_or(OpcError::TruncatedHeader("Central Directory method"))?;
+            let crc32_expected = read_u32_le(bytes, cursor + 16)
+                .ok_or(OpcError::TruncatedHeader("Central Directory crc32"))?;
+            let comp_32 = read_u32_le(bytes, cursor + 20)
+                .ok_or(OpcError::TruncatedHeader("Central Directory comp_size"))?;
+            let uncomp_32 = read_u32_le(bytes, cursor + 24)
+                .ok_or(OpcError::TruncatedHeader("Central Directory uncomp_size"))?;
+            let name_len = read_u16_le(bytes, cursor + 28)
+                .ok_or(OpcError::TruncatedHeader("Central Directory name_len"))?
+                as usize;
+            let extra_len = read_u16_le(bytes, cursor + 30)
+                .ok_or(OpcError::TruncatedHeader("Central Directory extra_len"))?
+                as usize;
+            let comment_len = read_u16_le(bytes, cursor + 32)
+                .ok_or(OpcError::TruncatedHeader("Central Directory comment_len"))?
+                as usize;
+            let local_off_32 = read_u32_le(bytes, cursor + 42)
+                .ok_or(OpcError::TruncatedHeader("Central Directory local_offset"))?;
+
+            let name_start = cursor + 46;
+            let extra_start = name_start
+                .checked_add(name_len)
+                .ok_or(OpcError::TruncatedHeader("CD filename"))?;
+            let comment_start = extra_start
+                .checked_add(extra_len)
+                .ok_or(OpcError::TruncatedHeader("CD extra"))?;
+            let next_cursor = comment_start
+                .checked_add(comment_len)
+                .filter(|&end| end <= cd_end)
+                .ok_or(OpcError::TruncatedHeader("CD entry tail"))?;
+
+            let raw_name = std::str::from_utf8(&bytes[name_start..extra_start])
+                .map_err(|_| OpcError::InvalidUtf8EntryName)?;
+            if (flags & FLAG_ENCRYPTED) != 0 {
+                return Err(OpcError::EncryptedEntry(raw_name.to_string()));
+            }
+
+            let (uncomp_64, comp_64, local_off_64) = parse_zip64_extra(
+                &bytes[extra_start..comment_start],
+                uncomp_32,
+                comp_32,
+                local_off_32,
+            )?;
+
+            cursor = next_cursor;
+
+            let Some(clean_path) = sanitize_opc_path(raw_name)? else {
+                continue;
+            };
+            if !seen_paths_lower.insert(clean_path.to_ascii_lowercase()) {
+                return Err(OpcError::DuplicateEntry(clean_path));
+            }
+
+            let comp_size = usize::try_from(comp_64)
+                .map_err(|_| OpcError::TruncatedHeader("compressed size overflow"))?;
+            let local_off = usize::try_from(local_off_64)
+                .map_err(|_| OpcError::TruncatedHeader("local header offset overflow"))?;
+
+            if local_off.saturating_add(30) > bytes.len() {
+                return Err(OpcError::TruncatedHeader("Local File Header"));
+            }
+            let local_sig = read_u32_le(bytes, local_off)
+                .ok_or(OpcError::TruncatedHeader("Local File Header signature"))?;
+            if local_sig != SIG_LOCAL_FILE_HEADER {
+                return Err(OpcError::InvalidSignature {
+                    context: "Local File Header",
+                    found: local_sig,
+                });
+            }
+            let local_flags = read_u16_le(bytes, local_off + 6)
+                .ok_or(OpcError::TruncatedHeader("Local File Header flags"))?;
+            if (local_flags & FLAG_ENCRYPTED) != 0 {
+                return Err(OpcError::EncryptedEntry(clean_path));
+            }
+            let local_name_len = read_u16_le(bytes, local_off + 26)
+                .ok_or(OpcError::TruncatedHeader("Local File Header name_len"))?
+                as usize;
+            let local_extra_len = read_u16_le(bytes, local_off + 28)
+                .ok_or(OpcError::TruncatedHeader("Local File Header extra_len"))?
+                as usize;
+
+            let data_start = local_off
+                .checked_add(30)
+                .and_then(|v| v.checked_add(local_name_len))
+                .and_then(|v| v.checked_add(local_extra_len))
+                .ok_or(OpcError::TruncatedHeader("Local File Header variable fields"))?;
+            let data_end = data_start
+                .checked_add(comp_size)
+                .filter(|&end| end <= bytes.len())
+                .ok_or(OpcError::TruncatedHeader("entry compressed data"))?;
+
+            if ((flags | local_flags) & FLAG_DATA_DESCRIPTOR) != 0
+                && data_end.saturating_add(16) <= bytes.len()
+                && read_u32_le(bytes, data_end) == Some(SIG_DATA_DESCRIPTOR)
+            {
+                let dd_crc = read_u32_le(bytes, data_end + 4).unwrap_or(crc32_expected);
+                if dd_crc != crc32_expected {
+                    return Err(OpcError::Crc32Mismatch {
+                        entry: clean_path,
+                        expected: crc32_expected,
+                        actual: dd_crc,
+                    });
+                }
+            }
+
+            entries.insert(
+                clean_path,
+                LazyEntryMeta {
+                    method,
+                    crc32_expected,
+                    uncomp_size: uncomp_64,
+                    data_start,
+                    data_end,
+                },
+            );
+        }
+
+        Ok(Self { bytes, entries })
+    }
+
+    pub fn resolve_key(&self, path: &str) -> Option<&str> {
+        let trimmed = path.trim_start_matches('/');
+        if let Some((k, _)) = self.entries.get_key_value(trimmed) {
+            return Some(k.as_str());
+        }
+        self.entries
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case(trimmed))
+            .map(String::as_str)
+    }
+
+    pub fn contains(&self, path: &str) -> bool {
+        self.resolve_key(path).is_some()
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.entries.keys().map(String::as_str)
+    }
+
+    /// Fully unpacks a single buffered entry into `Vec<u8>`, charging `budget` against the
+    /// archive-wide cumulative byte ceiling and expansion-ratio guard.
+    pub fn read_entry_buffered(
+        &self,
+        path: &str,
+        budget: &mut DecompressionBudget,
+    ) -> Result<Option<Vec<u8>>, OpcError> {
+        let Some(key) = self.resolve_key(path) else {
+            return Ok(None);
+        };
+        let meta = &self.entries[key];
+        let comp_slice = &self.bytes[meta.data_start..meta.data_end];
+        let comp_len = comp_slice.len() as u64;
+        budget.check_projected(key, meta.uncomp_size, comp_len)?;
+        let remaining_budget = budget.remaining_usize();
+        let uncomp_size = usize::try_from(meta.uncomp_size).map_err(|_| {
+            OpcError::DecompressionLimitExceeded {
+                entry: key.to_string(),
+                limit_bytes: budget.limit_usize(),
+            }
+        })?;
+        if uncomp_size > remaining_budget {
+            return Err(OpcError::DecompressionLimitExceeded {
+                entry: key.to_string(),
+                limit_bytes: budget.limit_usize(),
+            });
+        }
+        let max_output = uncomp_size.min(remaining_budget);
+        let decompressed = match meta.method {
+            METHOD_STORED => {
+                if comp_slice.len() != uncomp_size {
+                    return Err(OpcError::SizeMismatch {
+                        entry: key.to_string(),
+                        expected: uncomp_size,
+                        actual: comp_slice.len(),
+                    });
+                }
+                comp_slice.to_vec()
+            }
+            METHOD_DEFLATE => match decompress_to_vec_with_limit(comp_slice, max_output) {
+                Ok(vec) => vec,
+                Err(err) if err.status == TINFLStatus::HasMoreOutput => {
+                    return Err(OpcError::DecompressionLimitExceeded {
+                        entry: key.to_string(),
+                        limit_bytes: budget.limit_usize(),
+                    });
+                }
+                Err(err) => {
+                    return Err(OpcError::DecompressionFailed {
+                        entry: key.to_string(),
+                        detail: err.to_string(),
+                    });
+                }
+            },
+            other => {
+                return Err(OpcError::UnsupportedCompressionMethod {
+                    entry: key.to_string(),
+                    method: other,
+                });
+            }
+        };
+        if decompressed.len() != uncomp_size {
+            return Err(OpcError::SizeMismatch {
+                entry: key.to_string(),
+                expected: uncomp_size,
+                actual: decompressed.len(),
+            });
+        }
+        let crc_actual = crc32fast::hash(&decompressed);
+        if crc_actual != meta.crc32_expected {
+            return Err(OpcError::Crc32Mismatch {
+                entry: key.to_string(),
+                expected: meta.crc32_expected,
+                actual: crc_actual,
+            });
+        }
+        budget.check_projected(key, decompressed.len() as u64, comp_len)?;
+        budget.record(decompressed.len() as u64, comp_len);
+        Ok(Some(decompressed))
+    }
+
+    /// Opens a streaming reader over an entry (such as a large worksheet XML or `sharedStrings.xml`),
+    /// enforcing the archive-wide cumulative [`DecompressionBudget`] (both byte ceiling and
+    /// cumulative expansion-ratio zip-bomb guard), per-entry declared-size bounds, and streaming
+    /// CRC-32 + exact size verification at EOF.
+    pub fn stream_entry(
+        &self,
+        path: &str,
+        budget: &DecompressionBudget,
+    ) -> Result<Option<OpcEntryStream<'a>>, OpcError> {
+        let Some(key) = self.resolve_key(path) else {
+            return Ok(None);
+        };
+        let meta = &self.entries[key];
+        let comp_slice = &self.bytes[meta.data_start..meta.data_end];
+        let comp_len = comp_slice.len() as u64;
+        if meta.uncomp_size > MAX_STREAMED_XML_BYTES {
+            return Err(OpcError::DecompressionLimitExceeded {
+                entry: key.to_string(),
+                limit_bytes: budget.limit_usize(),
+            });
+        }
+        budget.check_projected(key, meta.uncomp_size, comp_len)?;
+        let mode = match meta.method {
+            METHOD_STORED => {
+                if comp_len != meta.uncomp_size {
+                    return Err(OpcError::SizeMismatch {
+                        entry: key.to_string(),
+                        expected: usize::try_from(meta.uncomp_size).unwrap_or(usize::MAX),
+                        actual: comp_slice.len(),
+                    });
+                }
+                StreamMode::Stored { pos: 0 }
+            }
+            METHOD_DEFLATE => StreamMode::Deflate {
+                state: InflateState::new_boxed(DataFormat::Raw),
+                in_pos: 0,
+            },
+            other => {
+                return Err(OpcError::UnsupportedCompressionMethod {
+                    entry: key.to_string(),
+                    method: other,
+                });
+            }
+        };
+        Ok(Some(OpcEntryStream {
+            entry: key.to_string(),
+            comp_slice,
+            mode,
+            declared_uncomp: meta.uncomp_size,
+            crc32_expected: meta.crc32_expected,
+            budget: *budget,
+            emitted: 0,
+            hasher: crc32fast::Hasher::new(),
+            finished: false,
+            error: None,
+        }))
+    }
+}
+
+enum StreamMode {
+    Stored {
+        pos: usize,
+    },
+    Deflate {
+        state: Box<InflateState>,
+        in_pos: usize,
+    },
+}
+
+/// Streaming `std::io::Read` decompressor for an OPC ZIP entry with cumulative zip-bomb and CRC-32 verification.
+pub(crate) struct OpcEntryStream<'a> {
+    entry: String,
+    comp_slice: &'a [u8],
+    mode: StreamMode,
+    declared_uncomp: u64,
+    crc32_expected: u32,
+    budget: DecompressionBudget,
+    emitted: u64,
+    hasher: crc32fast::Hasher,
+    finished: bool,
+    error: Option<OpcError>,
+}
+
+impl OpcEntryStream<'_> {
+    pub fn take_error(&mut self) -> Option<OpcError> {
+        self.error.take()
+    }
+
+    /// Returns `(emitted_uncompressed_bytes, compressed_bytes)` for charging the archive budget.
+    pub fn byte_counts(&self) -> (u64, u64) {
+        (self.emitted, self.comp_slice.len() as u64)
+    }
+
+    /// Drains any unread trailing bytes and validates exact uncompressed size and CRC-32 checksum.
+    pub fn finish(&mut self) -> Result<(), OpcError> {
+        if let Some(err) = self.error.take() {
+            return Err(err);
+        }
+        if !self.finished {
+            let mut scratch = [0u8; 8192];
+            while !self.finished {
+                match self.read(&mut scratch) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(_) => {
+                        if let Some(err) = self.error.take() {
+                            return Err(err);
+                        }
+                        return Err(OpcError::DecompressionFailed {
+                            entry: self.entry.clone(),
+                            detail: "unexpected stream read error".to_string(),
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(err) = self.error.take() {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn fail(&mut self, err: OpcError) -> io::Error {
+        let msg = err.to_string();
+        self.finished = true;
+        self.error = Some(err);
+        io::Error::other(msg)
+    }
+
+    fn verify_eof(&mut self) -> Result<(), OpcError> {
+        if self.emitted != self.declared_uncomp {
+            return Err(OpcError::SizeMismatch {
+                entry: self.entry.clone(),
+                expected: usize::try_from(self.declared_uncomp).unwrap_or(usize::MAX),
+                actual: usize::try_from(self.emitted).unwrap_or(usize::MAX),
+            });
+        }
+        let crc_actual = self.hasher.clone().finalize();
+        if crc_actual != self.crc32_expected {
+            return Err(OpcError::Crc32Mismatch {
+                entry: self.entry.clone(),
+                expected: self.crc32_expected,
+                actual: crc_actual,
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Read for OpcEntryStream<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(ref err) = self.error {
+            return Err(io::Error::other(err.to_string()));
+        }
+        if self.finished || buf.is_empty() {
+            return Ok(0);
+        }
+
+        let (written, reached_end) = match &mut self.mode {
+            StreamMode::Stored { pos } => {
+                let avail = &self.comp_slice[*pos..];
+                let n = avail.len().min(buf.len());
+                buf[..n].copy_from_slice(&avail[..n]);
+                *pos += n;
+                (n, *pos >= self.comp_slice.len())
+            }
+            StreamMode::Deflate { state, in_pos } => {
+                let mut total_written = 0usize;
+                let mut ended = false;
+                while total_written == 0 {
+                    let res = stream_inflate(
+                        state,
+                        &self.comp_slice[*in_pos..],
+                        buf,
+                        MZFlush::None,
+                    );
+                    *in_pos += res.bytes_consumed;
+                    total_written += res.bytes_written;
+                    match res.status {
+                        Ok(MZStatus::Ok) => {
+                            if res.bytes_written == 0 && res.bytes_consumed == 0 {
+                                return Err(self.fail(OpcError::DecompressionFailed {
+                                    entry: self.entry.clone(),
+                                    detail: "truncated or stalled DEFLATE stream".to_string(),
+                                }));
+                            }
+                        }
+                        Ok(MZStatus::StreamEnd) => {
+                            ended = true;
+                            break;
+                        }
+                        Ok(MZStatus::NeedDict) => {
+                            return Err(self.fail(OpcError::DecompressionFailed {
+                                entry: self.entry.clone(),
+                                detail: "unexpected preset dictionary in raw DEFLATE".to_string(),
+                            }));
+                        }
+                        Err(err) => {
+                            return Err(self.fail(OpcError::DecompressionFailed {
+                                entry: self.entry.clone(),
+                                detail: format!("{err:?}"),
+                            }));
+                        }
+                    }
+                }
+                (total_written, ended)
+            }
+        };
+
+        if written > 0 {
+            self.hasher.update(&buf[..written]);
+            self.emitted = self.emitted.saturating_add(written as u64);
+            let comp_len = self.comp_slice.len() as u64;
+            if self.emitted > self.declared_uncomp {
+                return Err(self.fail(OpcError::DecompressionLimitExceeded {
+                    entry: self.entry.clone(),
+                    limit_bytes: self.budget.limit_usize(),
+                }));
+            }
+            if let Err(err) = self
+                .budget
+                .check_projected(&self.entry, self.emitted, comp_len)
+            {
+                return Err(self.fail(err));
+            }
+        }
+
+        if reached_end {
+            self.finished = true;
+            if let Err(err) = self.verify_eof() {
+                return Err(self.fail(err));
+            }
+        }
+
+        Ok(written)
     }
 }
 
@@ -830,6 +1459,78 @@ impl OpcWriter {
         Ok(())
     }
 
+    /// Opens a streaming entry writer that compresses chunks directly into the underlying ZIP
+    /// buffer on the fly without materializing the full uncompressed XML payload in RAM.
+    pub fn begin_stream_entry(
+        &mut self,
+        path: &str,
+        compression: ZipCompression,
+    ) -> Result<OpcEntryWriter<'_>, OpcError> {
+        let Some(clean_name) = sanitize_opc_path(path)? else {
+            return Err(OpcError::PathTraversal(path.to_string()));
+        };
+        if !self
+            .written_names_lower
+            .insert(clean_name.to_ascii_lowercase())
+        {
+            return Err(OpcError::DuplicateEntry(clean_name));
+        }
+
+        let method = match compression {
+            ZipCompression::Stored => METHOD_STORED,
+            ZipCompression::Deflate => METHOD_DEFLATE,
+        };
+        let local_offset = self.buf.len() as u64;
+        let flags = if clean_name.is_ascii() {
+            0
+        } else {
+            FLAG_UTF8_NAME
+        };
+
+        // Write Local File Header with placeholder crc32/sizes; patched in-place on `finish()`.
+        self.buf
+            .extend_from_slice(&SIG_LOCAL_FILE_HEADER.to_le_bytes());
+        self.buf.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        self.buf.extend_from_slice(&flags.to_le_bytes());
+        self.buf.extend_from_slice(&method.to_le_bytes());
+        self.buf.extend_from_slice(&DOS_DEFAULT_TIME.to_le_bytes());
+        self.buf.extend_from_slice(&DOS_DEFAULT_DATE.to_le_bytes());
+        self.buf.extend_from_slice(&0u32.to_le_bytes()); // crc32 placeholder
+        self.buf.extend_from_slice(&0u32.to_le_bytes()); // comp_size placeholder
+        self.buf.extend_from_slice(&0u32.to_le_bytes()); // uncomp_size placeholder
+        self.buf
+            .extend_from_slice(&(clean_name.len() as u16).to_le_bytes());
+        self.buf.extend_from_slice(&0u16.to_le_bytes()); // extra_len = 0
+        self.buf.extend_from_slice(clean_name.as_bytes());
+        let data_start = self.buf.len();
+
+        let mode = match compression {
+            ZipCompression::Stored => StreamWriteMode::Stored,
+            ZipCompression::Deflate => {
+                // `window_bits = -15` emits raw DEFLATE (RFC 1951) with no zlib wrapper header.
+                let comp_flags =
+                    create_comp_flags_from_zip_params(self.deflate_level as i32, -15, 0);
+                StreamWriteMode::Deflate {
+                    compressor: Box::new(CompressorOxide::new(comp_flags)),
+                    scratch: vec![0u8; 32 * 1024],
+                }
+            }
+        };
+
+        Ok(OpcEntryWriter {
+            opc: self,
+            name: clean_name,
+            flags,
+            method,
+            local_offset,
+            data_start,
+            hasher: crc32fast::Hasher::new(),
+            uncomp_size: 0,
+            mode,
+            finished: false,
+        })
+    }
+
     /// Finalizes the Central Directory (and ZIP64 EOCD if required) and returns the ZIP byte vector.
     pub fn finish(mut self) -> Vec<u8> {
         let cd_offset = self.buf.len() as u64;
@@ -957,5 +1658,160 @@ impl OpcWriter {
         self.buf.extend_from_slice(&0u16.to_le_bytes()); // comment length
 
         self.buf
+    }
+}
+
+enum StreamWriteMode {
+    Stored,
+    Deflate {
+        compressor: Box<CompressorOxide>,
+        scratch: Vec<u8>,
+    },
+}
+
+/// Streaming [`std::io::Write`] handle that compresses and checksums an OPC ZIP entry directly
+/// into [`OpcWriter`]'s output buffer without buffering the full uncompressed entry in memory.
+pub struct OpcEntryWriter<'a> {
+    opc: &'a mut OpcWriter,
+    name: String,
+    flags: u16,
+    method: u16,
+    local_offset: u64,
+    data_start: usize,
+    hasher: crc32fast::Hasher,
+    uncomp_size: u64,
+    mode: StreamWriteMode,
+    finished: bool,
+}
+
+impl OpcEntryWriter<'_> {
+    /// Finalizes the DEFLATE stream (if compressed), patches the Local File Header with exact
+    /// CRC-32 and byte sizes (or writes a ZIP64 Data Descriptor when >= 4 GiB), and registers
+    /// the entry in the Central Directory.
+    pub fn finish(mut self) -> Result<(), OpcError> {
+        self.finish_inner()
+    }
+
+    fn finish_inner(&mut self) -> Result<(), OpcError> {
+        if self.finished {
+            return Ok(());
+        }
+        self.finished = true;
+
+        if let StreamWriteMode::Deflate {
+            compressor,
+            scratch,
+        } = &mut self.mode
+        {
+            loop {
+                let res = stream_deflate(compressor, &[], scratch, MZFlush::Finish);
+                if res.bytes_written > 0 {
+                    self.opc
+                        .buf
+                        .extend_from_slice(&scratch[..res.bytes_written]);
+                }
+                match res.status {
+                    Ok(MZStatus::StreamEnd) => break,
+                    Ok(MZStatus::Ok) => continue,
+                    Ok(MZStatus::NeedDict) | Err(_) => {
+                        return Err(OpcError::DecompressionFailed {
+                            entry: self.name.clone(),
+                            detail: "streaming DEFLATE finish failed".to_string(),
+                        });
+                    }
+                }
+            }
+        }
+
+        let crc32 = self.hasher.clone().finalize();
+        let comp_size = (self.opc.buf.len() - self.data_start) as u64;
+        let off = self.local_offset as usize;
+        let mut final_flags = self.flags;
+
+        if self.uncomp_size < u32::MAX as u64 && comp_size < u32::MAX as u64 {
+            self.opc.buf[off + 14..off + 18].copy_from_slice(&crc32.to_le_bytes());
+            self.opc.buf[off + 18..off + 22].copy_from_slice(&(comp_size as u32).to_le_bytes());
+            self.opc.buf[off + 22..off + 26]
+                .copy_from_slice(&(self.uncomp_size as u32).to_le_bytes());
+        } else {
+            final_flags |= FLAG_DATA_DESCRIPTOR;
+            self.opc.buf[off + 4..off + 6].copy_from_slice(&45u16.to_le_bytes());
+            self.opc.buf[off + 6..off + 8].copy_from_slice(&final_flags.to_le_bytes());
+            self.opc
+                .buf
+                .extend_from_slice(&SIG_DATA_DESCRIPTOR.to_le_bytes());
+            self.opc.buf.extend_from_slice(&crc32.to_le_bytes());
+            self.opc.buf.extend_from_slice(&comp_size.to_le_bytes());
+            self.opc
+                .buf
+                .extend_from_slice(&self.uncomp_size.to_le_bytes());
+        }
+
+        self.opc.cd_entries.push(WrittenEntryMeta {
+            name: std::mem::take(&mut self.name),
+            flags: final_flags,
+            method: self.method,
+            crc32,
+            comp_size,
+            uncomp_size: self.uncomp_size,
+            local_offset: self.local_offset,
+        });
+        Ok(())
+    }
+}
+
+impl Write for OpcEntryWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.hasher.update(buf);
+        self.uncomp_size = self.uncomp_size.saturating_add(buf.len() as u64);
+
+        match &mut self.mode {
+            StreamWriteMode::Stored => {
+                self.opc.buf.extend_from_slice(buf);
+            }
+            StreamWriteMode::Deflate {
+                compressor,
+                scratch,
+            } => {
+                let mut pos = 0usize;
+                while pos < buf.len() {
+                    let res = stream_deflate(compressor, &buf[pos..], scratch, MZFlush::None);
+                    if res.bytes_written > 0 {
+                        self.opc
+                            .buf
+                            .extend_from_slice(&scratch[..res.bytes_written]);
+                    }
+                    pos += res.bytes_consumed;
+                    match res.status {
+                        Ok(MZStatus::Ok) => {
+                            if res.bytes_consumed == 0 && res.bytes_written == 0 {
+                                return Err(io::Error::other(
+                                    "streaming DEFLATE made no progress",
+                                ));
+                            }
+                        }
+                        Ok(MZStatus::StreamEnd) => break,
+                        Ok(MZStatus::NeedDict) => {
+                            return Err(io::Error::other(
+                                "streaming DEFLATE returned unexpected NeedDict",
+                            ));
+                        }
+                        Err(err) => {
+                            return Err(io::Error::other(format!(
+                                "streaming DEFLATE failed: {err:?}"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }

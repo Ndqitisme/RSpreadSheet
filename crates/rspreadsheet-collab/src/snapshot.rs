@@ -18,9 +18,9 @@ use crate::frackey::FracKey;
 use crate::hlc::Hlc;
 use crate::oplog::{
     CellContent, FreezePanes, OpId, StateVector, VarReader, VarWriter, decode_axis_metric, decode_cell_content,
-    decode_cell_style, decode_coord, decode_frackey, decode_freeze, decode_opt_comment, decode_hlc, decode_merged_region,
+    decode_cell_style, decode_coord, decode_frackey, decode_freeze, decode_opt_cell_style, decode_opt_comment, decode_hlc, decode_merged_region,
     decode_op_id, decode_visibility, encode_axis_metric, encode_cell_content, encode_cell_style,
-    encode_coord, encode_frackey, encode_freeze, encode_opt_comment, encode_hlc, encode_merged_region, encode_op_id,
+    encode_coord, encode_frackey, encode_freeze, encode_opt_cell_style, encode_opt_comment, encode_hlc, encode_merged_region, encode_op_id,
     encode_visibility,
 };
 use crate::records::{
@@ -44,6 +44,7 @@ pub struct CompactedState {
     pub max_hlc: Hlc,
     pub state_vector: StateVector,
     pub wb_baseline: WorkbookBaseline,
+    pub default_style: LwwReg<Option<CellStyle>>,
     pub sheets: BTreeMap<SheetId, SheetCrdt>,
     pub cells: BTreeMap<CellCoord, CellRegister>,
     pub records: Records,
@@ -55,6 +56,7 @@ impl Default for CompactedState {
             max_hlc: Hlc::ZERO,
             state_vector: StateVector::new(),
             wb_baseline: WorkbookBaseline::default(),
+            default_style: LwwReg::zero(None),
             sheets: BTreeMap::new(),
             cells: BTreeMap::new(),
             records: Records::new(),
@@ -69,6 +71,9 @@ pub fn encode_compacted_state(snap: &CompactedState) -> Vec<u8> {
     encode_hlc(&mut w, snap.max_hlc);
     snap.state_vector.encode_body(&mut w);
     encode_workbook_baseline(&mut w, &snap.wb_baseline);
+    encode_lww(&mut w, &snap.default_style, |w, st| {
+        encode_opt_cell_style(w, st.as_ref());
+    });
 
     w.write_var_u32(snap.sheets.len() as u32);
     for sheet in snap.sheets.values() {
@@ -100,6 +105,11 @@ pub fn decode_compacted_state(bytes: &[u8]) -> Result<CompactedState, CollabErro
     let mut state_vector = StateVector::decode_body(&mut r)?;
     let mut old_records = Vec::new();
     let wb_baseline = decode_workbook_baseline(&mut r, v1.then_some(&mut old_records))?;
+    let default_style = if v1 {
+        LwwReg::zero(None)
+    } else {
+        decode_lww(&mut r, decode_opt_cell_style)?
+    };
 
     let sheet_count = r.read_var_u32("CompactedState.sheet_count")? as usize;
     if sheet_count.saturating_mul(16) > r.remaining() {
@@ -165,6 +175,7 @@ pub fn decode_compacted_state(bytes: &[u8]) -> Result<CompactedState, CollabErro
         max_hlc,
         state_vector,
         wb_baseline,
+        default_style,
         sheets,
         cells,
         records,
@@ -1754,6 +1765,20 @@ pub(crate) fn encode_opt_auto_filter(w: &mut VarWriter, opt: Option<&AutoFilterS
                         w.write_u8(6);
                         w.write_bool(*above);
                     }
+                    ColumnFilterKind::Color {
+                        cell_color,
+                        color_argb,
+                    } => {
+                        w.write_u8(7);
+                        w.write_bool(*cell_color);
+                        match color_argb {
+                            Some(argb) => {
+                                w.write_u8(1);
+                                w.write_u32_le(*argb);
+                            }
+                            None => w.write_u8(0),
+                        }
+                    }
                 }
             }
             w.write_var_u32(af.sort_specs.len() as u32);
@@ -1857,6 +1882,22 @@ pub(crate) fn decode_opt_auto_filter(r: &mut VarReader<'_>) -> Result<Option<Aut
                     6 => ColumnFilterKind::Average {
                         above: r.read_bool("ColumnFilter.above")?,
                     },
+                    7 => {
+                        let cell_color = r.read_bool("ColumnFilter.cell_color")?;
+                        let color_argb = match r.read_u8("ColumnFilter.color_flag")? {
+                            0 => None,
+                            1 => Some(r.read_u32_le("ColumnFilter.color_argb")?),
+                            _ => {
+                                return Err(CollabError::CorruptedPayload {
+                                    context: "ColumnFilter.color_flag",
+                                });
+                            }
+                        };
+                        ColumnFilterKind::Color {
+                            cell_color,
+                            color_argb,
+                        }
+                    }
                     _ => {
                         return Err(CollabError::CorruptedPayload {
                             context: "ColumnFilter.kind",

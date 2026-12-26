@@ -66,6 +66,8 @@ impl WorkbookEngine {
         if let Some(x) = found {
             let coord = CellCoord::new(sheet_id, row, col);
             self.begin_edit_group();
+            #[cfg(not(feature = "collab"))]
+            self.record_fallback_step();
             let written =
                 self.write_plain_cell_value(coord, CellValue::Number(x), None, sanitize_now_ms(now_ms));
             self.end_edit_group();
@@ -80,23 +82,25 @@ impl WorkbookEngine {
 fn solve(start: f64, mut off: impl FnMut(f64) -> Option<f64>) -> Option<f64> {
     let step = if start == 0.0 { 1.0 } else { start.abs() * 0.01 };
     let mut best = (start, f64::INFINITY);
-    // The last points seen on either side of the goal.
-    let (mut below, mut above) = (None, None);
-    let mut probe = |x: f64, best: &mut (f64, f64)| -> Option<f64> {
+    let mut samples: Vec<(f64, f64)> = Vec::with_capacity(192);
+    let mut probe = |x: f64, best: &mut (f64, f64), samples: &mut Vec<(f64, f64)>| -> Option<f64> {
+        if !x.is_finite() {
+            return None;
+        }
         let y = off(x).filter(|y| y.is_finite())?;
         if y.abs() < best.1.abs() {
             *best = (x, y);
         }
-        *(if y < 0.0 { &mut below } else { &mut above }) = Some(x);
+        samples.push((x, y));
         Some(y)
     };
     const EXACT: f64 = 1e-10;
 
-    let (mut x0, mut y0) = (start, probe(start, &mut best));
+    let (mut x0, mut y0) = (start, probe(start, &mut best, &mut samples));
     let mut x1 = start + step;
     for _ in 0..50 {
         let Some(a) = y0 else { break };
-        let y1 = probe(x1, &mut best);
+        let y1 = probe(x1, &mut best, &mut samples);
         let Some(b) = y1 else {
             // Past the edge of what the formula accepts, such as LN(0).
             x1 = x0 + (x1 - x0) / 2.0;
@@ -111,27 +115,98 @@ fn solve(start: f64, mut off: impl FnMut(f64) -> Option<f64>) -> Option<f64> {
         }
         (x0, y0, x1) = (x1, y1, next);
     }
+
     if best.1.abs() >= EXACT {
         for k in 0..64 {
             let reach = step * 2f64.powi(k);
+            if !reach.is_finite() {
+                break;
+            }
             for x in [start + reach, start - reach] {
-                probe(x, &mut best);
+                probe(x, &mut best, &mut samples);
             }
         }
-        if let (Some(mut lo), Some(mut hi)) = (below, above) {
-            for _ in 0..200 {
-                let mid = lo + (hi - lo) / 2.0;
-                if mid == lo || mid == hi || best.1.abs() < EXACT {
+
+        // Collect all adjacent sign-change intervals sorted by proximity to zero so real roots
+        // are refined ahead of poles (e.g. `=1/(A1-10)` where `[8, 16]` crosses a pole while
+        // `[16, 32]` brackets the true root `20`).
+        samples.sort_by(|a, b| a.0.total_cmp(&b.0));
+        samples.dedup_by(|a, b| a.0 == b.0);
+        let mut brackets: Vec<(f64, f64, f64, f64)> = Vec::new();
+        for w in samples.windows(2) {
+            let (xa, ya) = w[0];
+            let (xb, yb) = w[1];
+            if (ya < 0.0 && yb > 0.0) || (ya > 0.0 && yb < 0.0) {
+                brackets.push((xa, ya, xb, yb));
+            }
+        }
+        brackets.sort_by(|a, b| {
+            let sa = a.1.abs().min(a.3.abs());
+            let sb = b.1.abs().min(b.3.abs());
+            sa.total_cmp(&sb)
+        });
+
+        for (xa, ya, xb, yb) in brackets.into_iter().take(8) {
+            if best.1.abs() < EXACT {
+                break;
+            }
+            let (mut lo, mut y_lo, mut hi, mut y_hi) = if ya < 0.0 {
+                (xa, ya, xb, yb)
+            } else {
+                (xb, yb, xa, ya)
+            };
+            let mut pole_blowups = 0u32;
+            for _ in 0..120 {
+                if best.1.abs() < EXACT {
                     break;
                 }
-                match off(mid) {
-                    Some(y) => {
-                        if y.abs() < best.1.abs() {
-                            best = (mid, y);
-                        }
-                        *(if y < 0.0 { &mut lo } else { &mut hi }) = mid;
+                let mid = lo + (hi - lo) / 2.0;
+                if mid == lo || mid == hi {
+                    break;
+                }
+                // Try secant inside the bracket when well-behaved, falling back to midpoint.
+                let secant = if y_hi != y_lo {
+                    let s = lo - y_lo * (hi - lo) / (y_hi - y_lo);
+                    let (min_x, max_x) = if lo < hi { (lo, hi) } else { (hi, lo) };
+                    let margin = (max_x - min_x) * 0.05;
+                    (s.is_finite() && s > min_x + margin && s < max_x - margin).then_some(s)
+                } else {
+                    None
+                };
+                let candidates = [
+                    secant,
+                    Some(mid),
+                    Some(lo + (hi - lo) * 0.25),
+                    Some(lo + (hi - lo) * 0.75),
+                ];
+                let mut eval = None;
+                for cand in candidates.into_iter().flatten() {
+                    if cand == lo || cand == hi {
+                        continue;
                     }
-                    None => break,
+                    if let Some(y) = off(cand).filter(|y| y.is_finite()) {
+                        eval = Some((cand, y));
+                        break;
+                    }
+                }
+                let Some((x_m, y_m)) = eval else {
+                    break;
+                };
+                if y_m.abs() < best.1.abs() {
+                    best = (x_m, y_m);
+                    pole_blowups = 0;
+                } else if y_m.abs() > y_lo.abs().max(y_hi.abs()) * 2.0 {
+                    pole_blowups += 1;
+                    if pole_blowups >= 8 {
+                        break;
+                    }
+                }
+                if y_m < 0.0 {
+                    lo = x_m;
+                    y_lo = y_m;
+                } else {
+                    hi = x_m;
+                    y_hi = y_m;
                 }
             }
         }

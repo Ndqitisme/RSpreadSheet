@@ -173,7 +173,10 @@ impl WorkbookEngine {
         }
         self.edit_axis(sheet, cols, spans, now_ms, |_, index, metric| {
             metric.hidden_by_hand = hidden;
-            metric.hidden = hidden || filtered_out.contains(&index);
+            if !hidden {
+                metric.hidden_by_filter = filtered_out.contains(&index);
+            }
+            metric.hidden = hidden || metric.hidden_by_filter;
         })
     }
 
@@ -482,21 +485,47 @@ impl WorkbookEngine {
             let formulas: Vec<_> = snap
                 .formulas
                 .iter()
-                .filter(|(at, _)| at.sheet == from)
+                .filter(|(at, _, _)| at.sheet == from)
                 .cloned()
                 .collect();
             let id = self.wb.add_sheet(name.clone())?;
+            let orig_name = self.wb.sheets[sheet as usize].name.clone();
             let mut copy = self.wb.sheets[sheet as usize].clone();
             (copy.id, copy.name) = (id, name.clone());
             copy.visible = SheetVisibility::Visible;
             copy.tables.clear();
             copy.raw_ext_lst = None;
+            for rule in &mut copy.conditional_formats {
+                for formula in rule.kind.formulas_mut() {
+                    *formula = rewrite_sheet_refs_in_formula(formula, &orig_name, &name);
+                }
+            }
+            for rule in &mut copy.data_validations {
+                for formula in rule.kind.formulas_mut() {
+                    *formula = rewrite_sheet_refs_in_formula(formula, &orig_name, &name);
+                }
+            }
             self.wb.sheets.pop();
             self.wb.sheets.insert(sheet as usize + 1, copy);
+            let local_names: Vec<_> = self
+                .wb
+                .defined_names
+                .iter()
+                .filter(|dn| dn.scope == Some(from))
+                .cloned()
+                .collect();
+            for mut dn in local_names {
+                dn.scope = Some(id);
+                dn.formula = rewrite_sheet_refs_in_formula(&dn.formula, &orig_name, &name);
+                self.wb.set_defined_name(dn);
+            }
             self.fallback_undo.record(snap);
-            for (at, text) in formulas {
+            for (at, text, is_cse_array) in formulas {
                 let coord = CellCoord::new(id, at.row, at.col);
-                if let Ok(rec) = self.bind_formula_with_locale_fallback(coord, &text, true) {
+                let rewritten = rewrite_sheet_refs_in_formula(&text, &orig_name, &name);
+                if let Ok(mut rec) = self.bind_formula_with_locale_fallback(coord, &rewritten, true)
+                {
+                    rec.is_cse_array = is_cse_array;
                     self.bound_formulas.insert(coord, rec);
                 }
             }
@@ -550,6 +579,32 @@ impl WorkbookEngine {
     }
 }
 
+/// Rewrites explicit references to `orig_name` inside a copied sheet's formula (`'O''Brien'!A1`)
+/// so they point to the duplicated sheet `new_name` (`'O''Brien (2)'!A1`).
+#[cfg(not(feature = "collab"))]
+fn rewrite_sheet_refs_in_formula(formula: &str, orig_name: &str, new_name: &str) -> String {
+    let pieces = rspreadsheet_model::formula_refs::split_formula_refs(formula);
+    let mut rebuilt = String::with_capacity(formula.len());
+    for piece in pieces {
+        match piece {
+            rspreadsheet_model::formula_refs::FormulaPiece::Sheet(s)
+                if s.strip_suffix('!').is_some_and(|n| {
+                    let unquoted = rspreadsheet_model::unquote_sheet_name(n);
+                    rspreadsheet_model::excel_names_eq_ignore_case(
+                        unquoted.as_deref().unwrap_or(n),
+                        orig_name,
+                    )
+                }) =>
+            {
+                rebuilt.push_str(&rspreadsheet_model::quote_sheet_name(new_name));
+                rebuilt.push('!');
+            }
+            other => rebuilt.push_str(&other.to_string()),
+        }
+    }
+    rebuilt
+}
+
 /// Lines one paragraph takes at `per_line` characters, breaking between words.
 fn wrapped_lines(paragraph: &str, per_line: usize) -> usize {
     let mut lines = 1;
@@ -579,5 +634,73 @@ mod tests {
         assert_eq!(wrapped_lines("một hai ba bốn", 10), 2);
         assert_eq!(wrapped_lines("abcdefghijkl", 5), 3);
         assert_eq!(wrapped_lines("ab abcdefghij c", 5), 4);
+    }
+
+    #[cfg(not(feature = "collab"))]
+    #[test]
+    fn duplicate_sheet_no_default_features_rewrites_formulas_cf_and_dv_with_apostrophe() {
+        let mut e = crate::WorkbookEngine::new("en-US");
+        e.rename_sheet_native(0, "O'Brien").unwrap();
+        e.set_cell_input_native(0, 0, 0, "10", 1_000.0).unwrap();
+        e.set_cell_input_native(0, 1, 0, "='O''Brien'!A1*2", 1_001.0)
+            .unwrap();
+        assert_eq!(e.get_cell_display(0, 1, 0), "20");
+
+        let cf_fields: Vec<String> = [
+            "kind",
+            "formula",
+            "formula1",
+            "='O''Brien'!$A$1>50",
+            "style.bgColor",
+            "#FF0000",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        e.set_conditional_format_native(0, "", &[0, 0, 0, 0], cf_fields, (0, 0), 1_002.0)
+            .unwrap();
+
+        let dv_fields: Vec<String> = [
+            "kind",
+            "custom",
+            "formula1",
+            "='O''Brien'!$A$1>0",
+            "showError",
+            "true",
+            "errorStyle",
+            "stop",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        e.set_data_validation_native(0, &[0, 1, 0, 1], dv_fields, (0, 1), 1_003.0)
+            .unwrap();
+
+        let dup_idx = e.duplicate_sheet_native(0, 1_004.0).unwrap();
+        assert_eq!(dup_idx, 1);
+
+        e.set_cell_input_native(dup_idx, 0, 0, "100", 1_005.0)
+            .unwrap();
+        assert_eq!(
+            e.get_cell_display(dup_idx, 1, 0),
+            "200",
+            "duplicated sheet formula must point to duplicated sheet"
+        );
+        assert_eq!(
+            e.get_cell_display(0, 1, 0),
+            "20",
+            "original sheet must stay untouched"
+        );
+
+        let cf_json = e.conditional_formats(dup_idx, 0, 0);
+        assert!(
+            cf_json.contains("O''Brien (2)"),
+            "duplicated CF formula must reference 'O''Brien (2)': {cf_json}"
+        );
+        let dv_json = e.data_validations(dup_idx, 0, 1);
+        assert!(
+            dv_json.contains("O''Brien (2)"),
+            "duplicated DV formula must reference 'O''Brien (2)': {dv_json}"
+        );
     }
 }

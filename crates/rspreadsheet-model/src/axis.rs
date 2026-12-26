@@ -74,6 +74,8 @@ pub struct AxisMetric {
     pub hidden: bool,
     /// Set on a hidden row that stays hidden when the filter lets it through again.
     pub hidden_by_hand: bool,
+    /// Set on a row currently hidden because it does not match the active AutoFilter.
+    pub hidden_by_filter: bool,
     pub outline_level: u8,
 }
 
@@ -85,6 +87,7 @@ impl AxisMetric {
             explicitly_sized: false,
             hidden: false,
             hidden_by_hand: false,
+            hidden_by_filter: false,
             outline_level: 0,
         }
     }
@@ -96,6 +99,7 @@ impl AxisMetric {
             explicitly_sized: true,
             hidden: false,
             hidden_by_hand: false,
+            hidden_by_filter: false,
             outline_level: 0,
         }
     }
@@ -112,7 +116,11 @@ impl AxisMetric {
 
     #[inline]
     const fn is_purely_default(self) -> bool {
-        !self.explicitly_sized && !self.hidden && self.outline_level == 0
+        !self.explicitly_sized
+            && !self.hidden
+            && !self.hidden_by_hand
+            && !self.hidden_by_filter
+            && self.outline_level == 0
     }
 }
 

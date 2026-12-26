@@ -5,13 +5,15 @@
 //! across all peers.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use rspreadsheet_model::{
-    AutoFilterState, AxisMetric, CellComment, CellCoord, CellExtra, CellStyle, ColId,
-    DEFAULT_COL_WIDTH_PX, DEFAULT_ROW_HEIGHT_PX, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, Hyperlink,
-    MAX_PEER_ID, MAX_SHEET_NAME_CHARS, MergeError, MergedRegion, PageSetup, RowId, RuleId, SheetId,
-    SheetStore, SheetVisibility, StableAxisId, StableRange, StyleId, TableDef, UnknownPartsStore,
-    VisualRect, Workbook, WorkbookError, excel_names_eq_ignore_case, validate_sheet_name,
+    AutoFilterState, AxisMetric, CellComment, CellCoord, CellError, CellExtra, CellStyle,
+    CellValue, ColId, DEFAULT_COL_WIDTH_PX, DEFAULT_ROW_HEIGHT_PX, EXCEL_MAX_COLS, EXCEL_MAX_ROWS,
+    Hyperlink, MAX_PEER_ID, MAX_SHEET_NAME_CHARS, MergeError, MergedRegion, PageSetup, RowId,
+    RuleId, SheetId, SheetStore, SheetVisibility, StableAxisId, StableRange, StyleId, TableDef,
+    UnknownPartsStore, VisualRect, Workbook, WorkbookError, excel_names_eq_ignore_case,
+    validate_sheet_name,
 };
 
 use crate::error::CollabError;
@@ -21,7 +23,9 @@ use crate::oplog::{
     CellContent, CrdtOp, CrdtValue, FreezePanes, OpId, OpPayload, StateVector, decode_rsop_delta,
     encode_rsop_delta, encode_rsop_deltas,
 };
-use crate::records::{Record, RecordKey, Records, UsedAxes, anchor_record, project_rules};
+use crate::records::{
+    Record, RecordKey, Records, UsedAxes, anchor_record, project_rules, retarget_record_sheet,
+};
 use crate::rsws::{RswsPeerPresence, StableCellCoord, StableCellRange};
 use crate::snapshot::{CompactedState, decode_compacted_state, encode_compacted_state};
 use crate::undo::{PeerUndoManager, Relinks, UndoTarget, UndoTransition};
@@ -67,6 +71,13 @@ pub enum LocalMutation {
         col: ColId,
         value: CrdtValue,
         formula: Option<String>,
+    },
+    /// Sets a cell's full [`CellContent`], including legacy single-cell CSE array metadata.
+    SetCellContent {
+        sheet: SheetId,
+        row: RowId,
+        col: ColId,
+        content: CellContent,
     },
     SetStyle {
         sheet: SheetId,
@@ -407,29 +418,634 @@ impl SheetCrdt {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug)]
+struct CellPools {
+    /// Index 0 is always `CellStyle::default()`.
+    styles: Vec<Arc<CellStyle>>,
+    style_to_id: HashMap<Arc<CellStyle>, u32>,
+    strings: Vec<Arc<str>>,
+    string_to_id: HashMap<Arc<str>, u32>,
+}
+
+impl Default for CellPools {
+    fn default() -> Self {
+        let def = Arc::new(CellStyle::default());
+        let mut style_to_id = HashMap::new();
+        style_to_id.insert(Arc::clone(&def), 0);
+        Self {
+            styles: vec![def],
+            style_to_id,
+            strings: Vec::new(),
+            string_to_id: HashMap::new(),
+        }
+    }
+}
+
+impl CellPools {
+    fn intern_style(&mut self, style: &CellStyle) -> u32 {
+        if *style == CellStyle::default() {
+            return 0;
+        }
+        if let Some(&id) = self.style_to_id.get(style) {
+            return id;
+        }
+        let id = self.styles.len() as u32;
+        let arc = Arc::new(style.clone());
+        self.styles.push(Arc::clone(&arc));
+        self.style_to_id.insert(arc, id);
+        id
+    }
+
+    fn style_of(&self, id: u32) -> &CellStyle {
+        self.styles
+            .get(id as usize)
+            .map(Arc::as_ref)
+            .unwrap_or_else(|| self.styles[0].as_ref())
+    }
+
+    fn intern_str(&mut self, s: &str) -> u32 {
+        if let Some(&id) = self.string_to_id.get(s) {
+            return id;
+        }
+        let id = self.strings.len() as u32;
+        let arc: Arc<str> = Arc::from(s);
+        self.strings.push(Arc::clone(&arc));
+        self.string_to_id.insert(arc, id);
+        id
+    }
+
+    fn str_of(&self, id: u32) -> &str {
+        self.strings.get(id as usize).map_or("", Arc::as_ref)
+    }
+
+    fn intern_value(&mut self, val: &CrdtValue) -> CompactValue {
+        match val {
+            CrdtValue::Empty => CompactValue::Empty,
+            CrdtValue::NumberBits(b) => CompactValue::NumberBits(*b),
+            CrdtValue::Bool(b) => CompactValue::Bool(*b),
+            CrdtValue::Text(s) => CompactValue::Text(self.intern_str(s)),
+            CrdtValue::Error(e) => CompactValue::Error(*e),
+        }
+    }
+
+    fn expand_value(&self, val: CompactValue) -> CrdtValue {
+        match val {
+            CompactValue::Empty => CrdtValue::Empty,
+            CompactValue::NumberBits(b) => CrdtValue::NumberBits(b),
+            CompactValue::Bool(b) => CrdtValue::Bool(b),
+            CompactValue::Text(id) => CrdtValue::Text(self.str_of(id).to_owned()),
+            CompactValue::Error(e) => CrdtValue::Error(e),
+        }
+    }
+
+    fn value_to_model(&self, val: CompactValue, wb: &mut Workbook) -> CellValue {
+        match val {
+            CompactValue::Empty => CellValue::Empty,
+            CompactValue::NumberBits(b) => CellValue::from_f64(f64::from_bits(b)),
+            CompactValue::Bool(b) => CellValue::Bool(b),
+            CompactValue::Text(id) => CellValue::Text(wb.strings.intern(self.str_of(id))),
+            CompactValue::Error(e) => CellValue::Error(e),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CompactValue {
+    Empty,
+    NumberBits(u64),
+    Bool(bool),
+    Text(u32),
+    Error(CellError),
+}
+
+impl CompactValue {
+    #[inline]
+    const fn is_empty(self) -> bool {
+        matches!(self, Self::Empty)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct FullCellReg {
+    content_value: CompactValue,
+    content_formula: Option<u32>,
+    content_is_cse_array: bool,
+    content_hlc: Hlc,
+    content_op: OpId,
+    style_id: u32,
+    style_hlc: Hlc,
+    style_op: OpId,
+}
+
+/// 24-byte compact cell register: unmodified bootstrap cells require zero heap allocations
+/// and share interned styles/strings via [`CellPools`]. Any post-bootstrap edit or formula
+/// promotes only that single cell to `Full`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum CompactCellReg {
+    BootstrapEmpty {
+        style_id: u32,
+        style_seq: u32,
+    },
+    BootstrapNum {
+        bits: u64,
+        content_seq: u32,
+        style_id: u32,
+        style_seq: u32,
+    },
+    BootstrapText {
+        str_id: u32,
+        content_seq: u32,
+        style_id: u32,
+        style_seq: u32,
+    },
+    BootstrapBool {
+        val: bool,
+        content_seq: u32,
+        style_id: u32,
+        style_seq: u32,
+    },
+    BootstrapError {
+        err: CellError,
+        content_seq: u32,
+        style_id: u32,
+        style_seq: u32,
+    },
+    Full(Box<FullCellReg>),
+}
+
+impl Default for CompactCellReg {
+    #[inline]
+    fn default() -> Self {
+        Self::BootstrapEmpty {
+            style_id: 0,
+            style_seq: 0,
+        }
+    }
+}
+
+impl CompactCellReg {
+    fn from_bootstrap(
+        value: CompactValue,
+        content_seq: u64,
+        style_id: u32,
+        style_seq: u64,
+    ) -> Self {
+        if let (Ok(cseq), Ok(sseq)) = (u32::try_from(content_seq), u32::try_from(style_seq)) {
+            return match value {
+                CompactValue::Empty if cseq == 0 => Self::BootstrapEmpty {
+                    style_id,
+                    style_seq: sseq,
+                },
+                CompactValue::NumberBits(bits) if cseq > 0 => Self::BootstrapNum {
+                    bits,
+                    content_seq: cseq,
+                    style_id,
+                    style_seq: sseq,
+                },
+                CompactValue::Text(str_id) if cseq > 0 => Self::BootstrapText {
+                    str_id,
+                    content_seq: cseq,
+                    style_id,
+                    style_seq: sseq,
+                },
+                CompactValue::Bool(val) if cseq > 0 => Self::BootstrapBool {
+                    val,
+                    content_seq: cseq,
+                    style_id,
+                    style_seq: sseq,
+                },
+                CompactValue::Error(err) if cseq > 0 => Self::BootstrapError {
+                    err,
+                    content_seq: cseq,
+                    style_id,
+                    style_seq: sseq,
+                },
+                _ => Self::Full(Box::new(FullCellReg {
+                    content_value: value,
+                    content_formula: None,
+                    content_is_cse_array: false,
+                    content_hlc: if content_seq > 0 { Hlc::BOOTSTRAP } else { Hlc::ZERO },
+                    content_op: if content_seq > 0 {
+                        OpId::new(BOOTSTRAP_PEER_ID, content_seq)
+                    } else {
+                        OpId::ZERO
+                    },
+                    style_id,
+                    style_hlc: if style_seq > 0 { Hlc::BOOTSTRAP } else { Hlc::ZERO },
+                    style_op: if style_seq > 0 {
+                        OpId::new(BOOTSTRAP_PEER_ID, style_seq)
+                    } else {
+                        OpId::ZERO
+                    },
+                })),
+            };
+        }
+        Self::Full(Box::new(FullCellReg {
+            content_value: value,
+            content_formula: None,
+            content_is_cse_array: false,
+            content_hlc: if content_seq > 0 { Hlc::BOOTSTRAP } else { Hlc::ZERO },
+            content_op: if content_seq > 0 {
+                OpId::new(BOOTSTRAP_PEER_ID, content_seq)
+            } else {
+                OpId::ZERO
+            },
+            style_id,
+            style_hlc: if style_seq > 0 { Hlc::BOOTSTRAP } else { Hlc::ZERO },
+            style_op: if style_seq > 0 {
+                OpId::new(BOOTSTRAP_PEER_ID, style_seq)
+            } else {
+                OpId::ZERO
+            },
+        }))
+    }
+
+    fn from_cell_register(reg: &CellRegister, pools: &mut CellPools) -> Self {
+        let value = pools.intern_value(&reg.content.value.value);
+        let formula = reg
+            .content
+            .value
+            .formula
+            .as_deref()
+            .map(|f| pools.intern_str(f));
+        let is_cse_array = reg.content.value.is_cse_array;
+        let style_id = pools.intern_style(&reg.style.value);
+
+        let content_is_boot = formula.is_none()
+            && !is_cse_array
+            && ((reg.content.hlc == Hlc::ZERO && reg.content.origin_op == OpId::ZERO && value.is_empty())
+                || (reg.content.hlc == Hlc::BOOTSTRAP
+                    && reg.content.origin_op.peer_id == BOOTSTRAP_PEER_ID
+                    && reg.content.origin_op.seq > 0
+                    && !value.is_empty()));
+        let style_is_boot = (reg.style.hlc == Hlc::ZERO
+            && reg.style.origin_op == OpId::ZERO
+            && style_id == 0)
+            || (reg.style.hlc == Hlc::BOOTSTRAP
+                && reg.style.origin_op.peer_id == BOOTSTRAP_PEER_ID
+                && reg.style.origin_op.seq > 0);
+        if content_is_boot && style_is_boot {
+            return Self::from_bootstrap(
+                value,
+                reg.content.origin_op.seq,
+                style_id,
+                reg.style.origin_op.seq,
+            );
+        }
+        Self::Full(Box::new(FullCellReg {
+            content_value: value,
+            content_formula: formula,
+            content_is_cse_array: is_cse_array,
+            content_hlc: reg.content.hlc,
+            content_op: reg.content.origin_op,
+            style_id,
+            style_hlc: reg.style.hlc,
+            style_op: reg.style.origin_op,
+        }))
+    }
+
+    #[inline]
+    fn content_value(&self) -> CompactValue {
+        match *self {
+            Self::BootstrapEmpty { .. } => CompactValue::Empty,
+            Self::BootstrapNum { bits, .. } => CompactValue::NumberBits(bits),
+            Self::BootstrapText { str_id, .. } => CompactValue::Text(str_id),
+            Self::BootstrapBool { val, .. } => CompactValue::Bool(val),
+            Self::BootstrapError { err, .. } => CompactValue::Error(err),
+            Self::Full(ref f) => f.content_value,
+        }
+    }
+
+    #[inline]
+    fn content_formula(&self) -> Option<u32> {
+        match self {
+            Self::Full(f) => f.content_formula,
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn content_is_cse_array(&self) -> bool {
+        match self {
+            Self::Full(f) => f.content_is_cse_array,
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn content_hlc(&self) -> Hlc {
+        match *self {
+            Self::BootstrapEmpty { .. } => Hlc::ZERO,
+            Self::BootstrapNum { .. }
+            | Self::BootstrapText { .. }
+            | Self::BootstrapBool { .. }
+            | Self::BootstrapError { .. } => Hlc::BOOTSTRAP,
+            Self::Full(ref f) => f.content_hlc,
+        }
+    }
+
+    #[inline]
+    fn content_op(&self) -> OpId {
+        match *self {
+            Self::BootstrapEmpty { .. } => OpId::ZERO,
+            Self::BootstrapNum { content_seq, .. }
+            | Self::BootstrapText { content_seq, .. }
+            | Self::BootstrapBool { content_seq, .. }
+            | Self::BootstrapError { content_seq, .. } => {
+                OpId::new(BOOTSTRAP_PEER_ID, u64::from(content_seq))
+            }
+            Self::Full(ref f) => f.content_op,
+        }
+    }
+
+    #[inline]
+    fn style_id(&self) -> u32 {
+        match *self {
+            Self::BootstrapEmpty { style_id, .. }
+            | Self::BootstrapNum { style_id, .. }
+            | Self::BootstrapText { style_id, .. }
+            | Self::BootstrapBool { style_id, .. }
+            | Self::BootstrapError { style_id, .. } => style_id,
+            Self::Full(ref f) => f.style_id,
+        }
+    }
+
+    #[inline]
+    fn style_hlc(&self) -> Hlc {
+        match *self {
+            Self::BootstrapEmpty { style_seq, .. }
+            | Self::BootstrapNum { style_seq, .. }
+            | Self::BootstrapText { style_seq, .. }
+            | Self::BootstrapBool { style_seq, .. }
+            | Self::BootstrapError { style_seq, .. } => {
+                if style_seq > 0 {
+                    Hlc::BOOTSTRAP
+                } else {
+                    Hlc::ZERO
+                }
+            }
+            Self::Full(ref f) => f.style_hlc,
+        }
+    }
+
+    #[inline]
+    fn style_op(&self) -> OpId {
+        match *self {
+            Self::BootstrapEmpty { style_seq, .. }
+            | Self::BootstrapNum { style_seq, .. }
+            | Self::BootstrapText { style_seq, .. }
+            | Self::BootstrapBool { style_seq, .. }
+            | Self::BootstrapError { style_seq, .. } => {
+                if style_seq > 0 {
+                    OpId::new(BOOTSTRAP_PEER_ID, u64::from(style_seq))
+                } else {
+                    OpId::ZERO
+                }
+            }
+            Self::Full(ref f) => f.style_op,
+        }
+    }
+
+    #[inline]
+    fn is_content_empty(&self) -> bool {
+        self.content_value().is_empty() && self.content_formula().is_none()
+    }
+
+    fn to_cell_content(&self, pools: &CellPools) -> CellContent {
+        CellContent {
+            value: pools.expand_value(self.content_value()),
+            formula: self.content_formula().map(|id| pools.str_of(id).to_owned()),
+            is_cse_array: self.content_is_cse_array(),
+        }
+    }
+
+    fn to_cell_register(&self, pools: &CellPools) -> CellRegister {
+        CellRegister {
+            content: LwwReg {
+                value: self.to_cell_content(pools),
+                hlc: self.content_hlc(),
+                origin_op: self.content_op(),
+            },
+            style: LwwReg {
+                value: pools.style_of(self.style_id()).clone(),
+                hlc: self.style_hlc(),
+                origin_op: self.style_op(),
+            },
+        }
+    }
+
+    fn promote_to_full(&mut self) -> &mut FullCellReg {
+        if !matches!(self, Self::Full(_)) {
+            let full = FullCellReg {
+                content_value: self.content_value(),
+                content_formula: self.content_formula(),
+                content_is_cse_array: self.content_is_cse_array(),
+                content_hlc: self.content_hlc(),
+                content_op: self.content_op(),
+                style_id: self.style_id(),
+                style_hlc: self.style_hlc(),
+                style_op: self.style_op(),
+            };
+            *self = Self::Full(Box::new(full));
+        }
+        match self {
+            Self::Full(f) => f,
+            _ => unreachable!(),
+        }
+    }
+
+    fn apply_content(
+        &mut self,
+        value: CompactValue,
+        formula: Option<u32>,
+        is_cse_array: bool,
+        hlc: Hlc,
+        op: OpId,
+    ) -> bool {
+        if hlc <= self.content_hlc() {
+            return false;
+        }
+        let full = self.promote_to_full();
+        full.content_value = value;
+        full.content_formula = formula;
+        full.content_is_cse_array = is_cse_array && formula.is_some();
+        full.content_hlc = hlc;
+        full.content_op = op;
+        true
+    }
+
+    fn apply_style(&mut self, style_id: u32, hlc: Hlc, op: OpId) -> bool {
+        if hlc <= self.style_hlc() {
+            return false;
+        }
+        let full = self.promote_to_full();
+        full.style_id = style_id;
+        full.style_hlc = hlc;
+        full.style_op = op;
+        true
+    }
+}
+
+#[derive(Clone)]
 struct CrdtCoreState {
     wb_baseline: WorkbookBaseline,
+    default_style: LwwReg<Option<CellStyle>>,
     sheets: BTreeMap<SheetId, SheetCrdt>,
-    cells: BTreeMap<CellCoord, CellRegister>,
+    /// Populated cells grouped by `(SheetId, RowId)`, each inner `Vec` sorted ascending by `ColId`.
+    cells: BTreeMap<(SheetId, RowId), Vec<(ColId, CompactCellReg)>>,
+    pools: CellPools,
     records: Records,
+}
+
+impl Default for CrdtCoreState {
+    fn default() -> Self {
+        Self {
+            wb_baseline: WorkbookBaseline::default(),
+            default_style: LwwReg::zero(None),
+            sheets: BTreeMap::new(),
+            cells: BTreeMap::new(),
+            pools: CellPools::default(),
+            records: Records::new(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct InternalCompactedBase {
+    max_hlc: Hlc,
+    state_vector: StateVector,
+    core: Arc<CrdtCoreState>,
 }
 
 /// The workbook `snap` describes.
 pub(crate) fn materialize(snap: &CompactedState) -> Workbook {
-    CrdtCoreState {
-        wb_baseline: snap.wb_baseline.clone(),
-        sheets: snap.sheets.clone(),
-        cells: snap.cells.clone(),
-        records: snap.records.clone(),
-    }
-    .materialize_workbook()
+    CrdtCoreState::from_compacted(snap).materialize_workbook()
 }
 
 impl CrdtCoreState {
+    fn from_compacted(snap: &CompactedState) -> Self {
+        let mut core = Self {
+            wb_baseline: snap.wb_baseline.clone(),
+            default_style: snap.default_style.clone(),
+            sheets: snap.sheets.clone(),
+            cells: BTreeMap::new(),
+            pools: CellPools::default(),
+            records: snap.records.clone(),
+        };
+        for (&coord, reg) in &snap.cells {
+            let compact = CompactCellReg::from_cell_register(reg, &mut core.pools);
+            core.cells
+                .entry((coord.sheet, coord.row))
+                .or_default()
+                .push((coord.col, compact));
+        }
+        for row_vec in core.cells.values_mut() {
+            row_vec.sort_unstable_by_key(|&(c, _)| c);
+            row_vec.shrink_to_fit();
+        }
+        core
+    }
+
+    fn to_compacted(&self, max_hlc: Hlc, state_vector: StateVector) -> CompactedState {
+        let mut cells = BTreeMap::new();
+        for (&(sheet, row), row_vec) in &self.cells {
+            for &(col, ref reg) in row_vec {
+                cells.insert(CellCoord::new(sheet, row, col), reg.to_cell_register(&self.pools));
+            }
+        }
+        CompactedState {
+            max_hlc,
+            state_vector,
+            wb_baseline: self.wb_baseline.clone(),
+            default_style: self.default_style.clone(),
+            sheets: self.sheets.clone(),
+            cells,
+            records: self.records.clone(),
+        }
+    }
+
+    fn get_cell(&self, coord: CellCoord) -> Option<&CompactCellReg> {
+        let row_vec = self.cells.get(&(coord.sheet, coord.row))?;
+        let idx = row_vec.binary_search_by_key(&coord.col, |&(c, _)| c).ok()?;
+        Some(&row_vec[idx].1)
+    }
+
+    fn get_or_insert_cell(&mut self, coord: CellCoord) -> &mut CompactCellReg {
+        let row_vec = self.cells.entry((coord.sheet, coord.row)).or_default();
+        match row_vec.binary_search_by_key(&coord.col, |&(c, _)| c) {
+            Ok(idx) => &mut row_vec[idx].1,
+            Err(idx) => {
+                row_vec.insert(idx, (coord.col, CompactCellReg::default()));
+                &mut row_vec[idx].1
+            }
+        }
+    }
+
     fn apply_op(&mut self, op: &CrdtOp, dirty: &mut BTreeSet<CellCoord>) -> bool {
+        self.apply_op_with_boot_cow(op, dirty, None)
+    }
+
+    fn apply_op_with_boot_cow(
+        &mut self,
+        op: &CrdtOp,
+        dirty: &mut BTreeSet<CellCoord>,
+        mut boot_overwritten: Option<&mut BTreeMap<OpId, CrdtOp>>,
+    ) -> bool {
         let hlc = op.hlc;
         let oid = op.id;
+        let save_boot = hlc > Hlc::BOOTSTRAP;
+        let is_boot = |r_hlc: Hlc, r_op: OpId| {
+            save_boot && r_hlc == Hlc::BOOTSTRAP && r_op.peer_id == BOOTSTRAP_PEER_ID && r_op.seq > 0
+        };
+        let save_sheet_boot = |entry: &SheetCrdt, reg_hlc: Hlc, reg_op: OpId, cow: &mut Option<&mut BTreeMap<OpId, CrdtOp>>| {
+            if is_boot(reg_hlc, reg_op) {
+                if let Some(map) = cow.as_deref_mut() {
+                    map.entry(reg_op).or_insert_with(|| CrdtOp {
+                        id: reg_op,
+                        hlc: Hlc::BOOTSTRAP,
+                        payload: OpPayload::UpsertSheet {
+                            sheet: entry.id,
+                            name: entry.name.value.clone(),
+                            pos: entry.pos.value.clone(),
+                            visible: entry.visible.value,
+                            tab_color_argb: entry.tab_color_argb.value,
+                        },
+                    });
+                }
+            }
+        };
+        let save_row_boot = |sheet: SheetId, entry: &AxisEntry<RowId>, reg_hlc: Hlc, reg_op: OpId, cow: &mut Option<&mut BTreeMap<OpId, CrdtOp>>| {
+            if is_boot(reg_hlc, reg_op) {
+                if let Some(map) = cow.as_deref_mut() {
+                    map.entry(reg_op).or_insert_with(|| CrdtOp {
+                        id: reg_op,
+                        hlc: Hlc::BOOTSTRAP,
+                        payload: OpPayload::UpsertRow {
+                            sheet,
+                            row: entry.id,
+                            pos: entry.pos.value.clone(),
+                            metric: entry.metric.value,
+                        },
+                    });
+                }
+            }
+        };
+        let save_col_boot = |sheet: SheetId, entry: &AxisEntry<ColId>, reg_hlc: Hlc, reg_op: OpId, cow: &mut Option<&mut BTreeMap<OpId, CrdtOp>>| {
+            if is_boot(reg_hlc, reg_op) {
+                if let Some(map) = cow.as_deref_mut() {
+                    map.entry(reg_op).or_insert_with(|| CrdtOp {
+                        id: reg_op,
+                        hlc: Hlc::BOOTSTRAP,
+                        payload: OpPayload::UpsertCol {
+                            sheet,
+                            col: entry.id,
+                            pos: entry.pos.value.clone(),
+                            metric: entry.metric.value,
+                        },
+                    });
+                }
+            }
+        };
         match &op.payload {
             OpPayload::UpsertSheet {
                 sheet,
@@ -442,6 +1058,15 @@ impl CrdtCoreState {
                     .sheets
                     .entry(*sheet)
                     .or_insert_with(|| SheetCrdt::placeholder(*sheet));
+                for (r_hlc, r_op) in [
+                    (entry.pos.hlc, entry.pos.origin_op),
+                    (entry.alive.hlc, entry.alive.origin_op),
+                    (entry.name.hlc, entry.name.origin_op),
+                    (entry.visible.hlc, entry.visible.origin_op),
+                    (entry.tab_color_argb.hlc, entry.tab_color_argb.origin_op),
+                ] {
+                    save_sheet_boot(entry, r_hlc, r_op, &mut boot_overwritten);
+                }
                 let mut changed = false;
                 changed |= entry.pos.apply(pos.clone(), hlc, oid);
                 changed |= entry.alive.apply(true, hlc, oid);
@@ -458,6 +1083,7 @@ impl CrdtCoreState {
                     .sheets
                     .entry(*sheet)
                     .or_insert_with(|| SheetCrdt::placeholder(*sheet));
+                save_sheet_boot(entry, entry.alive.hlc, entry.alive.origin_op, &mut boot_overwritten);
                 let changed = entry.alive.apply(*alive, hlc, oid);
                 if changed {
                     self.collect_sheet_cells(*sheet, dirty);
@@ -469,6 +1095,7 @@ impl CrdtCoreState {
                     .sheets
                     .entry(*sheet)
                     .or_insert_with(|| SheetCrdt::placeholder(*sheet));
+                save_sheet_boot(entry, entry.name.hlc, entry.name.origin_op, &mut boot_overwritten);
                 let changed = entry.name.apply(name.clone(), hlc, oid);
                 if changed {
                     self.collect_sheet_cells(*sheet, dirty);
@@ -480,40 +1107,105 @@ impl CrdtCoreState {
                     .sheets
                     .entry(*sheet)
                     .or_insert_with(|| SheetCrdt::placeholder(*sheet));
+                save_sheet_boot(entry, entry.pos.hlc, entry.pos.origin_op, &mut boot_overwritten);
                 entry.pos.apply(pos.clone(), hlc, oid)
             }
-            OpPayload::SetSheetVisible { sheet, visible } => self
-                .sheets
-                .entry(*sheet)
-                .or_insert_with(|| SheetCrdt::placeholder(*sheet))
-                .visible
-                .apply(*visible, hlc, oid),
-            OpPayload::SetSheetTabColor { sheet, argb } => self
-                .sheets
-                .entry(*sheet)
-                .or_insert_with(|| SheetCrdt::placeholder(*sheet))
-                .tab_color_argb
-                .apply(*argb, hlc, oid),
-            OpPayload::SetSheetFreeze { sheet, freeze } => self
-                .sheets
-                .entry(*sheet)
-                .or_insert_with(|| SheetCrdt::placeholder(*sheet))
-                .freeze
-                .apply(*freeze, hlc, oid),
-            OpPayload::SetAutoFilter { sheet, filter } => self
-                .sheets
-                .entry(*sheet)
-                .or_insert_with(|| SheetCrdt::placeholder(*sheet))
-                .auto_filter
-                .apply(filter.clone(), hlc, oid),
-            OpPayload::SetCellComment { coord, comment } => self
-                .sheets
-                .entry(coord.sheet)
-                .or_insert_with(|| SheetCrdt::placeholder(coord.sheet))
-                .comments
-                .entry((coord.row, coord.col))
-                .or_insert_with(|| LwwReg::zero(None))
-                .apply(comment.clone(), hlc, oid),
+            OpPayload::SetSheetVisible { sheet, visible } => {
+                let entry = self
+                    .sheets
+                    .entry(*sheet)
+                    .or_insert_with(|| SheetCrdt::placeholder(*sheet));
+                save_sheet_boot(entry, entry.visible.hlc, entry.visible.origin_op, &mut boot_overwritten);
+                entry.visible.apply(*visible, hlc, oid)
+            }
+            OpPayload::SetSheetTabColor { sheet, argb } => {
+                let entry = self
+                    .sheets
+                    .entry(*sheet)
+                    .or_insert_with(|| SheetCrdt::placeholder(*sheet));
+                save_sheet_boot(
+                    entry,
+                    entry.tab_color_argb.hlc,
+                    entry.tab_color_argb.origin_op,
+                    &mut boot_overwritten,
+                );
+                entry.tab_color_argb.apply(*argb, hlc, oid)
+            }
+            OpPayload::SetDefaultStyle { style } => {
+                if is_boot(self.default_style.hlc, self.default_style.origin_op) {
+                    if let Some(map) = boot_overwritten {
+                        map.entry(self.default_style.origin_op)
+                            .or_insert_with(|| CrdtOp {
+                                id: self.default_style.origin_op,
+                                hlc: Hlc::BOOTSTRAP,
+                                payload: OpPayload::SetDefaultStyle {
+                                    style: self.default_style.value.clone(),
+                                },
+                            });
+                    }
+                }
+                self.default_style.apply(style.clone(), hlc, oid)
+            }
+            OpPayload::SetSheetFreeze { sheet, freeze } => {
+                let entry = self
+                    .sheets
+                    .entry(*sheet)
+                    .or_insert_with(|| SheetCrdt::placeholder(*sheet));
+                if is_boot(entry.freeze.hlc, entry.freeze.origin_op) {
+                    if let Some(map) = boot_overwritten {
+                        map.entry(entry.freeze.origin_op).or_insert_with(|| CrdtOp {
+                            id: entry.freeze.origin_op,
+                            hlc: Hlc::BOOTSTRAP,
+                            payload: OpPayload::SetSheetFreeze {
+                                sheet: *sheet,
+                                freeze: entry.freeze.value,
+                            },
+                        });
+                    }
+                }
+                entry.freeze.apply(*freeze, hlc, oid)
+            }
+            OpPayload::SetAutoFilter { sheet, filter } => {
+                let entry = self
+                    .sheets
+                    .entry(*sheet)
+                    .or_insert_with(|| SheetCrdt::placeholder(*sheet));
+                if is_boot(entry.auto_filter.hlc, entry.auto_filter.origin_op) {
+                    if let Some(map) = boot_overwritten {
+                        map.entry(entry.auto_filter.origin_op).or_insert_with(|| CrdtOp {
+                            id: entry.auto_filter.origin_op,
+                            hlc: Hlc::BOOTSTRAP,
+                            payload: OpPayload::SetAutoFilter {
+                                sheet: *sheet,
+                                filter: entry.auto_filter.value.clone(),
+                            },
+                        });
+                    }
+                }
+                entry.auto_filter.apply(filter.clone(), hlc, oid)
+            }
+            OpPayload::SetCellComment { coord, comment } => {
+                let reg = self
+                    .sheets
+                    .entry(coord.sheet)
+                    .or_insert_with(|| SheetCrdt::placeholder(coord.sheet))
+                    .comments
+                    .entry((coord.row, coord.col))
+                    .or_insert_with(|| LwwReg::zero(None));
+                if is_boot(reg.hlc, reg.origin_op) {
+                    if let Some(map) = boot_overwritten {
+                        map.entry(reg.origin_op).or_insert_with(|| CrdtOp {
+                            id: reg.origin_op,
+                            hlc: Hlc::BOOTSTRAP,
+                            payload: OpPayload::SetCellComment {
+                                coord: *coord,
+                                comment: reg.value.clone(),
+                            },
+                        });
+                    }
+                }
+                reg.apply(comment.clone(), hlc, oid)
+            }
             OpPayload::UpsertRow {
                 sheet,
                 row,
@@ -529,6 +1221,13 @@ impl CrdtCoreState {
                     .rows
                     .entry(*row)
                     .or_insert_with(|| AxisEntry::placeholder(*row, def_px));
+                for (r_hlc, r_op) in [
+                    (entry.pos.hlc, entry.pos.origin_op),
+                    (entry.alive.hlc, entry.alive.origin_op),
+                    (entry.metric.hlc, entry.metric.origin_op),
+                ] {
+                    save_row_boot(*sheet, entry, r_hlc, r_op, &mut boot_overwritten);
+                }
                 let mut changed = false;
                 changed |= entry.pos.apply(pos.clone(), hlc, oid);
                 changed |= entry.alive.apply(true, hlc, oid);
@@ -548,6 +1247,7 @@ impl CrdtCoreState {
                     .rows
                     .entry(*row)
                     .or_insert_with(|| AxisEntry::placeholder(*row, def_px));
+                save_row_boot(*sheet, entry, entry.alive.hlc, entry.alive.origin_op, &mut boot_overwritten);
                 let changed = entry.alive.apply(*alive, hlc, oid);
                 if changed {
                     self.collect_row_cells(*sheet, *row, dirty);
@@ -564,6 +1264,7 @@ impl CrdtCoreState {
                     .rows
                     .entry(*row)
                     .or_insert_with(|| AxisEntry::placeholder(*row, def_px));
+                save_row_boot(*sheet, entry, entry.pos.hlc, entry.pos.origin_op, &mut boot_overwritten);
                 let changed = entry.pos.apply(pos.clone(), hlc, oid);
                 if changed {
                     self.collect_row_cells(*sheet, *row, dirty);
@@ -580,6 +1281,7 @@ impl CrdtCoreState {
                     .rows
                     .entry(*row)
                     .or_insert_with(|| AxisEntry::placeholder(*row, def_px));
+                save_row_boot(*sheet, entry, entry.metric.hlc, entry.metric.origin_op, &mut boot_overwritten);
                 entry.metric.apply(*metric, hlc, oid)
             }
             OpPayload::UpsertCol {
@@ -597,6 +1299,13 @@ impl CrdtCoreState {
                     .cols
                     .entry(*col)
                     .or_insert_with(|| AxisEntry::placeholder(*col, def_px));
+                for (r_hlc, r_op) in [
+                    (entry.pos.hlc, entry.pos.origin_op),
+                    (entry.alive.hlc, entry.alive.origin_op),
+                    (entry.metric.hlc, entry.metric.origin_op),
+                ] {
+                    save_col_boot(*sheet, entry, r_hlc, r_op, &mut boot_overwritten);
+                }
                 let mut changed = false;
                 changed |= entry.pos.apply(pos.clone(), hlc, oid);
                 changed |= entry.alive.apply(true, hlc, oid);
@@ -616,6 +1325,7 @@ impl CrdtCoreState {
                     .cols
                     .entry(*col)
                     .or_insert_with(|| AxisEntry::placeholder(*col, def_px));
+                save_col_boot(*sheet, entry, entry.alive.hlc, entry.alive.origin_op, &mut boot_overwritten);
                 let changed = entry.alive.apply(*alive, hlc, oid);
                 if changed {
                     self.collect_col_cells(*sheet, *col, dirty);
@@ -632,6 +1342,7 @@ impl CrdtCoreState {
                     .cols
                     .entry(*col)
                     .or_insert_with(|| AxisEntry::placeholder(*col, def_px));
+                save_col_boot(*sheet, entry, entry.pos.hlc, entry.pos.origin_op, &mut boot_overwritten);
                 let changed = entry.pos.apply(pos.clone(), hlc, oid);
                 if changed {
                     self.collect_col_cells(*sheet, *col, dirty);
@@ -648,19 +1359,57 @@ impl CrdtCoreState {
                     .cols
                     .entry(*col)
                     .or_insert_with(|| AxisEntry::placeholder(*col, def_px));
+                save_col_boot(*sheet, entry, entry.metric.hlc, entry.metric.origin_op, &mut boot_overwritten);
                 entry.metric.apply(*metric, hlc, oid)
             }
             OpPayload::SetCellContent { coord, content } => {
-                let reg = self.cells.entry(*coord).or_default();
-                let changed = reg.content.apply(content.clone(), hlc, oid);
+                let c_val = self.pools.intern_value(&content.value);
+                let c_formula = content.formula.as_deref().map(|f| self.pools.intern_str(f));
+                if let Some(map) = boot_overwritten.as_deref_mut() {
+                    if let Some(existing) = self.get_cell(*coord) {
+                        let old_hlc = existing.content_hlc();
+                        let old_op = existing.content_op();
+                        if is_boot(old_hlc, old_op) {
+                            let old_content = existing.to_cell_content(&self.pools);
+                            map.entry(old_op).or_insert_with(|| CrdtOp {
+                                id: old_op,
+                                hlc: Hlc::BOOTSTRAP,
+                                payload: OpPayload::SetCellContent {
+                                    coord: *coord,
+                                    content: old_content,
+                                },
+                            });
+                        }
+                    }
+                }
+                let reg = self.get_or_insert_cell(*coord);
+                let changed = reg.apply_content(c_val, c_formula, content.is_cse_array, hlc, oid);
                 if changed {
                     dirty.insert(*coord);
                 }
                 changed
             }
             OpPayload::SetCellStyle { coord, style } => {
-                let reg = self.cells.entry(*coord).or_default();
-                let changed = reg.style.apply(style.clone(), hlc, oid);
+                let s_id = self.pools.intern_style(style);
+                if let Some(map) = boot_overwritten.as_deref_mut() {
+                    if let Some(existing) = self.get_cell(*coord) {
+                        let old_hlc = existing.style_hlc();
+                        let old_op = existing.style_op();
+                        if is_boot(old_hlc, old_op) {
+                            let old_style = self.pools.style_of(existing.style_id()).clone();
+                            map.entry(old_op).or_insert_with(|| CrdtOp {
+                                id: old_op,
+                                hlc: Hlc::BOOTSTRAP,
+                                payload: OpPayload::SetCellStyle {
+                                    coord: *coord,
+                                    style: old_style,
+                                },
+                            });
+                        }
+                    }
+                }
+                let reg = self.get_or_insert_cell(*coord);
+                let changed = reg.apply_style(s_id, hlc, oid);
                 if changed {
                     dirty.insert(*coord);
                 }
@@ -679,17 +1428,44 @@ impl CrdtCoreState {
                     .merges
                     .entry(MergeKey::from(*region))
                     .or_insert_with(|| LwwReg::zero(false));
+                if is_boot(reg.hlc, reg.origin_op) {
+                    if let Some(map) = boot_overwritten {
+                        map.entry(reg.origin_op).or_insert_with(|| CrdtOp {
+                            id: reg.origin_op,
+                            hlc: Hlc::BOOTSTRAP,
+                            payload: OpPayload::SetMergeAlive {
+                                sheet: *sheet,
+                                region: *region,
+                                alive: reg.value,
+                            },
+                        });
+                    }
+                }
                 let changed = reg.apply(*alive, hlc, oid);
                 if changed {
                     dirty.insert(CellCoord::new(*sheet, region.top_row, region.left_col));
                 }
                 changed
             }
-            OpPayload::SetRecord { key, record } => self
-                .records
-                .entry(key.clone())
-                .or_insert_with(|| LwwReg::zero(None))
-                .apply(record.clone(), hlc, oid),
+            OpPayload::SetRecord { key, record } => {
+                let reg = self
+                    .records
+                    .entry(key.clone())
+                    .or_insert_with(|| LwwReg::zero(None));
+                if is_boot(reg.hlc, reg.origin_op) {
+                    if let Some(map) = boot_overwritten {
+                        map.entry(reg.origin_op).or_insert_with(|| CrdtOp {
+                            id: reg.origin_op,
+                            hlc: Hlc::BOOTSTRAP,
+                            payload: OpPayload::SetRecord {
+                                key: key.clone(),
+                                record: reg.value.clone(),
+                            },
+                        });
+                    }
+                }
+                reg.apply(record.clone(), hlc, oid)
+            }
             OpPayload::CompactedWatermark { .. } => false,
         }
     }
@@ -757,27 +1533,29 @@ impl CrdtCoreState {
     }
 
     fn collect_sheet_cells(&self, sheet: SheetId, dirty: &mut BTreeSet<CellCoord>) {
-        let lo = CellCoord::new(sheet, RowId(0), ColId(0));
-        let hi = CellCoord::new(sheet, RowId(u64::MAX), ColId(u64::MAX));
-        for (&coord, _) in self.cells.range(lo..=hi) {
-            dirty.insert(coord);
+        let lo = (sheet, RowId(0));
+        let hi = (sheet, RowId(u64::MAX));
+        for (&(s, row), row_vec) in self.cells.range(lo..=hi) {
+            for &(col, _) in row_vec {
+                dirty.insert(CellCoord::new(s, row, col));
+            }
         }
     }
 
     fn collect_row_cells(&self, sheet: SheetId, row: RowId, dirty: &mut BTreeSet<CellCoord>) {
-        let lo = CellCoord::new(sheet, row, ColId(0));
-        let hi = CellCoord::new(sheet, row, ColId(u64::MAX));
-        for (&coord, _) in self.cells.range(lo..=hi) {
-            dirty.insert(coord);
+        if let Some(row_vec) = self.cells.get(&(sheet, row)) {
+            for &(col, _) in row_vec {
+                dirty.insert(CellCoord::new(sheet, row, col));
+            }
         }
     }
 
     fn collect_col_cells(&self, sheet: SheetId, col: ColId, dirty: &mut BTreeSet<CellCoord>) {
-        let lo = CellCoord::new(sheet, RowId(0), ColId(0));
-        let hi = CellCoord::new(sheet, RowId(u64::MAX), ColId(u64::MAX));
-        for (&coord, _) in self.cells.range(lo..=hi) {
-            if coord.col == col {
-                dirty.insert(coord);
+        let lo = (sheet, RowId(0));
+        let hi = (sheet, RowId(u64::MAX));
+        for (&(s, row), row_vec) in self.cells.range(lo..=hi) {
+            if row_vec.binary_search_by_key(&col, |&(c, _)| c).is_ok() {
+                dirty.insert(CellCoord::new(s, row, col));
             }
         }
     }
@@ -839,28 +1617,33 @@ impl CrdtCoreState {
 
             // Populate live cells in canonical visual `(row_idx, col_idx)` order so
             // `wb.strings` and `wb.styles` receive identical interned IDs across all peers!
+            let mut style_cache: Vec<Option<StyleId>> = vec![None; self.pools.styles.len()];
+            style_cache[0] = Some(StyleId::DEFAULT);
             for r_entry in &live_rows {
                 let rid = r_entry.id;
-                let lo = CellCoord::new(sc.id, rid, ColId(0));
-                let hi = CellCoord::new(sc.id, rid, ColId(u64::MAX));
+                let Some(row_vec) = self.cells.get(&(sc.id, rid)) else {
+                    continue;
+                };
                 // Collect populated cells on this live row and sort by live visual column index.
-                let mut row_cells: Vec<(u32, ColId, &CellRegister)> = Vec::new();
-                for (&coord, reg) in self.cells.range(lo..=hi) {
-                    if reg.content.value.value.is_empty() && reg.style.value == CellStyle::default()
-                    {
+                let mut row_cells: Vec<(u32, ColId, &CompactCellReg)> = Vec::new();
+                for &(cid, ref reg) in row_vec {
+                    if reg.content_value().is_empty() && reg.style_id() == 0 {
                         continue;
                     }
-                    if let Some(v_col) = store.cols.index_of(coord.col) {
-                        row_cells.push((v_col, coord.col, reg));
+                    if let Some(v_col) = store.cols.index_of(cid) {
+                        row_cells.push((v_col, cid, reg));
                     }
                 }
                 row_cells.sort_unstable_by_key(|&(vc, _, _)| vc);
                 for (_, cid, reg) in row_cells {
-                    let val = reg.content.value.value.to_model(&mut wb);
-                    let style_id = if reg.style.value == CellStyle::default() {
-                        StyleId::DEFAULT
+                    let val = self.pools.value_to_model(reg.content_value(), &mut wb);
+                    let sid_idx = reg.style_id() as usize;
+                    let style_id = if let Some(cached) = style_cache[sid_idx] {
+                        cached
                     } else {
-                        wb.styles.intern(reg.style.value.clone())
+                        let interned = wb.styles.intern(self.pools.style_of(reg.style_id()).clone());
+                        style_cache[sid_idx] = Some(interned);
+                        interned
                     };
                     store.set_cell(rid, cid, val, None, style_id);
                 }
@@ -1040,9 +1823,11 @@ pub struct CollabReplica {
     clock: HlcClock,
     local_op_seq: u64,
     next_axis_seq_by_peer32: HashMap<u32, u64>,
-    state: CrdtCoreState,
-    compacted_base: Option<CompactedState>,
+    state: Arc<CrdtCoreState>,
+    compacted_base: Option<Arc<InternalCompactedBase>>,
     compacted_watermark: StateVector,
+    bootstrap_watermark: StateVector,
+    bootstrap_overwritten: BTreeMap<OpId, CrdtOp>,
     oplog: Vec<CrdtOp>,
     state_vector: StateVector,
     undo_mgr: PeerUndoManager,
@@ -1061,9 +1846,11 @@ impl CollabReplica {
             clock: HlcClock::new(peer_id),
             local_op_seq: 0,
             next_axis_seq_by_peer32: HashMap::new(),
-            state: CrdtCoreState::default(),
+            state: Arc::new(CrdtCoreState::default()),
             compacted_base: None,
             compacted_watermark: StateVector::new(),
+            bootstrap_watermark: StateVector::new(),
+            bootstrap_overwritten: BTreeMap::new(),
             oplog: Vec::new(),
             state_vector: StateVector::new(),
             undo_mgr: PeerUndoManager::new(peer_id),
@@ -1112,10 +1899,21 @@ impl CollabReplica {
 
     /// Returns the winning formula source string (e.g. `"=SUM(A1:A5)"`) stored on `coord`, if any.
     pub fn cell_formula(&self, coord: CellCoord) -> Option<&str> {
+        let reg = self.state.get_cell(coord)?;
+        let fid = reg.content_formula()?;
+        Some(self.state.pools.str_of(fid))
+    }
+
+    /// Returns `true` when `coord` holds a legacy single-cell CSE array formula (`<f t="array">`).
+    pub fn cell_is_cse_array(&self, coord: CellCoord) -> bool {
         self.state
-            .cells
-            .get(&coord)
-            .and_then(|reg| reg.content.value.formula.as_deref())
+            .get_cell(coord)
+            .is_some_and(CompactCellReg::content_is_cse_array)
+    }
+
+    /// Returns the replicated workbook-wide default cell style (`cellXfs[0]` / Normal font), if set.
+    pub fn default_style(&self) -> Option<&CellStyle> {
+        self.state.default_style.value.as_ref()
     }
 
     /// Returns the current fractional position key of a live or tombstoned row on `sheet`.
@@ -1143,44 +1941,54 @@ impl CollabReplica {
     pub fn bootstrap_from_workbook(&mut self, wb: &Workbook, now_ms: u64) {
         self.local_op_seq = 0;
         self.next_axis_seq_by_peer32.clear();
-        self.state = CrdtCoreState::default();
         self.compacted_base = None;
         self.compacted_watermark = StateVector::new();
+        self.bootstrap_watermark = StateVector::new();
+        self.bootstrap_overwritten.clear();
         self.oplog.clear();
         self.state_vector = StateVector::new();
         self.undo_mgr.clear();
         self.bootstrapped = true;
         self.wb_canonicalized = true;
 
-        self.state.wb_baseline = WorkbookBaseline {
-            active_sheet: wb.active_sheet,
-            date_system_1904: wb.date_system_1904,
-            unknown_parts: wb.unknown_parts.clone(),
+        let mut core = CrdtCoreState {
+            wb_baseline: WorkbookBaseline {
+                active_sheet: wb.active_sheet,
+                date_system_1904: wb.date_system_1904,
+                unknown_parts: wb.unknown_parts.clone(),
+            },
+            ..Default::default()
         };
 
         let mut boot_seq = 0u64;
         let boot_hlc = Hlc::BOOTSTRAP;
         let sheet_keys = FracKey::between_n(None, None, wb.sheets.len());
+        let mut ignored = BTreeSet::new();
 
+        // Map local `Workbook` style/string IDs to `core.pools` indices once per unique entry.
+        let mut style_id_map: Vec<Option<u32>> = vec![Some(0)];
+        let mut str_id_map: Vec<Option<u32>> = Vec::new();
         let mut records: Vec<(RecordKey, Record)> = Vec::new();
 
         for (sheet_store, s_key) in wb.sheets.iter().zip(sheet_keys) {
             boot_seq += 1;
-            let op_sheet = CrdtOp {
-                id: OpId::new(BOOTSTRAP_PEER_ID, boot_seq),
-                hlc: boot_hlc,
-                payload: OpPayload::UpsertSheet {
-                    sheet: sheet_store.id,
-                    name: sheet_store.name.clone(),
-                    pos: s_key,
-                    visible: sheet_store.visible,
-                    tab_color_argb: sheet_store.tab_color_argb,
+            core.apply_op(
+                &CrdtOp {
+                    id: OpId::new(BOOTSTRAP_PEER_ID, boot_seq),
+                    hlc: boot_hlc,
+                    payload: OpPayload::UpsertSheet {
+                        sheet: sheet_store.id,
+                        name: sheet_store.name.clone(),
+                        pos: s_key,
+                        visible: sheet_store.visible,
+                        tab_color_argb: sheet_store.tab_color_argb,
+                    },
                 },
-            };
-            self.record_and_apply_bootstrap_op(op_sheet);
+                &mut ignored,
+            );
 
             // Capture preserved worksheet baseline metadata & extras.
-            if let Some(sc) = self.state.sheets.get_mut(&sheet_store.id) {
+            if let Some(sc) = core.sheets.get_mut(&sheet_store.id) {
                 sc.baseline = SheetBaselineMeta {
                     default_row_px: sheet_store.rows.default_size_px(),
                     default_col_px: sheet_store.cols.default_size_px(),
@@ -1193,51 +2001,56 @@ impl CollabReplica {
 
             let row_ids = sheet_store.rows.as_slice();
             let row_keys = FracKey::between_n(None, None, row_ids.len());
-            for (&rid, r_key) in row_ids.iter().zip(row_keys) {
-                self.observe_axis_id(rid);
-                let metric = sheet_store.rows.metric_of(rid);
-                boot_seq += 1;
-                self.record_and_apply_bootstrap_op(CrdtOp {
-                    id: OpId::new(BOOTSTRAP_PEER_ID, boot_seq),
-                    hlc: boot_hlc,
-                    payload: OpPayload::UpsertRow {
-                        sheet: sheet_store.id,
-                        row: rid,
-                        pos: r_key,
-                        metric,
-                    },
-                });
-            }
+            if let Some(sc) = core.sheets.get_mut(&sheet_store.id) {
+                for (&rid, r_key) in row_ids.iter().zip(row_keys) {
+                    self.observe_axis_id(rid);
+                    let metric = sheet_store.rows.metric_of(rid);
+                    boot_seq += 1;
+                    let oid = OpId::new(BOOTSTRAP_PEER_ID, boot_seq);
+                    sc.rows.insert(
+                        rid,
+                        AxisEntry {
+                            id: rid,
+                            pos: LwwReg::new(r_key, boot_hlc, oid),
+                            alive: LwwReg::new(true, boot_hlc, oid),
+                            metric: LwwReg::new(metric, boot_hlc, oid),
+                        },
+                    );
+                }
 
-            let col_ids = sheet_store.cols.as_slice();
-            let col_keys = FracKey::between_n(None, None, col_ids.len());
-            for (&cid, c_key) in col_ids.iter().zip(col_keys) {
-                self.observe_axis_id(cid);
-                let metric = sheet_store.cols.metric_of(cid);
-                boot_seq += 1;
-                self.record_and_apply_bootstrap_op(CrdtOp {
-                    id: OpId::new(BOOTSTRAP_PEER_ID, boot_seq),
-                    hlc: boot_hlc,
-                    payload: OpPayload::UpsertCol {
-                        sheet: sheet_store.id,
-                        col: cid,
-                        pos: c_key,
-                        metric,
-                    },
-                });
+                let col_ids = sheet_store.cols.as_slice();
+                let col_keys = FracKey::between_n(None, None, col_ids.len());
+                for (&cid, c_key) in col_ids.iter().zip(col_keys) {
+                    self.observe_axis_id(cid);
+                    let metric = sheet_store.cols.metric_of(cid);
+                    boot_seq += 1;
+                    let oid = OpId::new(BOOTSTRAP_PEER_ID, boot_seq);
+                    sc.cols.insert(
+                        cid,
+                        AxisEntry {
+                            id: cid,
+                            pos: LwwReg::new(c_key, boot_hlc, oid),
+                            alive: LwwReg::new(true, boot_hlc, oid),
+                            metric: LwwReg::new(metric, boot_hlc, oid),
+                        },
+                    );
+                }
             }
 
             for &(region, _) in &sheet_store.active_merges() {
                 boot_seq += 1;
-                self.record_and_apply_bootstrap_op(CrdtOp {
-                    id: OpId::new(BOOTSTRAP_PEER_ID, boot_seq),
-                    hlc: boot_hlc,
-                    payload: OpPayload::SetMergeAlive {
-                        sheet: sheet_store.id,
-                        region,
-                        alive: true,
+                core.apply_op(
+                    &CrdtOp {
+                        id: OpId::new(BOOTSTRAP_PEER_ID, boot_seq),
+                        hlc: boot_hlc,
+                        payload: OpPayload::SetMergeAlive {
+                            sheet: sheet_store.id,
+                            region,
+                            alive: true,
+                        },
                     },
-                });
+                    &mut ignored,
+                );
             }
 
             let freeze = FreezePanes {
@@ -1259,64 +2072,144 @@ impl CollabReplica {
             }
             for payload in view_payloads {
                 boot_seq += 1;
-                self.record_and_apply_bootstrap_op(CrdtOp {
-                    id: OpId::new(BOOTSTRAP_PEER_ID, boot_seq),
-                    hlc: boot_hlc,
-                    payload,
-                });
+                core.apply_op(
+                    &CrdtOp {
+                        id: OpId::new(BOOTSTRAP_PEER_ID, boot_seq),
+                        hlc: boot_hlc,
+                        payload,
+                    },
+                    &mut ignored,
+                );
             }
 
-            for (_, _, rid, cid, cell_view) in sheet_store.iter_populated_cells() {
-                let coord = CellCoord::new(sheet_store.id, rid, cid);
-                if !cell_view.value.is_empty() {
-                    boot_seq += 1;
-                    let crdt_val = CrdtValue::from_model(&cell_view.value, wb);
-                    self.record_and_apply_bootstrap_op(CrdtOp {
-                        id: OpId::new(BOOTSTRAP_PEER_ID, boot_seq),
-                        hlc: boot_hlc,
-                        payload: OpPayload::SetCellContent {
-                            coord,
-                            content: CellContent {
-                                value: crdt_val,
-                                formula: None,
-                            },
-                        },
-                    });
+            let mut cur_rid: Option<RowId> = None;
+            let mut cur_row_vec: Vec<(ColId, CompactCellReg)> = Vec::new();
+            let flush_row = |cells: &mut BTreeMap<(SheetId, RowId), Vec<(ColId, CompactCellReg)>>,
+                             sid: SheetId,
+                             rid_opt: &mut Option<RowId>,
+                             vec: &mut Vec<(ColId, CompactCellReg)>| {
+                if let Some(prev_rid) = rid_opt.take() {
+                    if !vec.is_empty() {
+                        let mut taken = std::mem::take(vec);
+                        taken.sort_unstable_by_key(|&(c, _)| c);
+                        match cells.entry((sid, prev_rid)) {
+                            std::collections::btree_map::Entry::Vacant(e) => {
+                                taken.shrink_to_fit();
+                                e.insert(taken);
+                            }
+                            std::collections::btree_map::Entry::Occupied(mut e) => {
+                                let dst = e.get_mut();
+                                dst.extend(taken);
+                                dst.sort_unstable_by_key(|&(c, _)| c);
+                            }
+                        }
+                    }
                 }
-                if !cell_view.style.is_default() {
-                    boot_seq += 1;
-                    let style = wb.styles.get(cell_view.style).clone();
-                    self.record_and_apply_bootstrap_op(CrdtOp {
-                        id: OpId::new(BOOTSTRAP_PEER_ID, boot_seq),
-                        hlc: boot_hlc,
-                        payload: OpPayload::SetCellStyle { coord, style },
-                    });
+            };
+
+            sheet_store.for_each_populated_cell(|_, _, rid, cid, cell_view| {
+                if cur_rid != Some(rid) {
+                    flush_row(&mut core.cells, sheet_store.id, &mut cur_rid, &mut cur_row_vec);
+                    cur_rid = Some(rid);
                 }
+
+                let (compact_val, content_seq) = if !cell_view.value.is_empty() {
+                    boot_seq += 1;
+                    let cv = match cell_view.value {
+                        CellValue::Empty => CompactValue::Empty,
+                        CellValue::Number(n) => {
+                            if !n.is_finite() {
+                                CompactValue::Error(CellError::Num)
+                            } else if n == 0.0 {
+                                CompactValue::NumberBits(0.0f64.to_bits())
+                            } else {
+                                CompactValue::NumberBits(n.to_bits())
+                            }
+                        }
+                        CellValue::Bool(b) => CompactValue::Bool(b),
+                        CellValue::Error(e) => CompactValue::Error(e),
+                        CellValue::Text(sid) => {
+                            let sidx = sid.0 as usize;
+                            if sidx >= str_id_map.len() {
+                                str_id_map.resize(sidx + 1, None);
+                            }
+                            let pool_id = match str_id_map[sidx] {
+                                Some(id) => id,
+                                None => {
+                                    let id = core.pools.intern_str(wb.strings.get(sid));
+                                    str_id_map[sidx] = Some(id);
+                                    id
+                                }
+                            };
+                            CompactValue::Text(pool_id)
+                        }
+                    };
+                    (cv, boot_seq)
+                } else {
+                    (CompactValue::Empty, 0)
+                };
+
+                let (pool_style_id, style_seq) = if !cell_view.style.is_default() {
+                    boot_seq += 1;
+                    let st_idx = cell_view.style.0 as usize;
+                    if st_idx >= style_id_map.len() {
+                        style_id_map.resize(st_idx + 1, None);
+                    }
+                    let pid = match style_id_map[st_idx] {
+                        Some(id) => id,
+                        None => {
+                            let id = core.pools.intern_style(wb.styles.get(cell_view.style));
+                            style_id_map[st_idx] = Some(id);
+                            id
+                        }
+                    };
+                    (pid, boot_seq)
+                } else {
+                    (0, 0)
+                };
+
+                if content_seq > 0 || style_seq > 0 {
+                    cur_row_vec.push((
+                        cid,
+                        CompactCellReg::from_bootstrap(
+                            compact_val,
+                            content_seq,
+                            pool_style_id,
+                            style_seq,
+                        ),
+                    ));
+                }
+
                 if cell_view.has_extra {
                     if let Some(extra) = sheet_store.get_extra(rid, cid) {
                         let mut extra = extra.clone();
+                        let coord = CellCoord::new(sheet_store.id, rid, cid);
                         if let Some(comment) = extra.comment.take() {
                             boot_seq += 1;
-                            self.record_and_apply_bootstrap_op(CrdtOp {
-                                id: OpId::new(BOOTSTRAP_PEER_ID, boot_seq),
-                                hlc: boot_hlc,
-                                payload: OpPayload::SetCellComment {
-                                    coord,
-                                    comment: Some(comment),
+                            core.apply_op(
+                                &CrdtOp {
+                                    id: OpId::new(BOOTSTRAP_PEER_ID, boot_seq),
+                                    hlc: boot_hlc,
+                                    payload: OpPayload::SetCellComment {
+                                        coord,
+                                        comment: Some(comment),
+                                    },
                                 },
-                            });
+                                &mut ignored,
+                            );
                         }
                         if let Some(link) = extra.hyperlink.take() {
                             records.push((RecordKey::Hyperlink(coord), Record::Hyperlink(link)));
                         }
                         if !extra.is_empty() {
-                            if let Some(sc) = self.state.sheets.get_mut(&sheet_store.id) {
+                            if let Some(sc) = core.sheets.get_mut(&sheet_store.id) {
                                 sc.baseline.extras.insert((rid, cid), extra);
                             }
                         }
                     }
                 }
-            }
+            });
+            flush_row(&mut core.cells, sheet_store.id, &mut cur_rid, &mut cur_row_vec);
         }
 
         for sheet in &wb.sheets {
@@ -1337,12 +2230,27 @@ impl CollabReplica {
             // All rows and columns of `wb` are registered above.
             let record = Some(anchor_record(wb, &key, record, &mut UsedAxes::new()));
             boot_seq += 1;
-            self.record_and_apply_bootstrap_op(CrdtOp {
-                id: OpId::new(BOOTSTRAP_PEER_ID, boot_seq),
-                hlc: boot_hlc,
-                payload: OpPayload::SetRecord { key, record },
-            });
+            core.apply_op(
+                &CrdtOp {
+                    id: OpId::new(BOOTSTRAP_PEER_ID, boot_seq),
+                    hlc: boot_hlc,
+                    payload: OpPayload::SetRecord { key, record },
+                },
+                &mut ignored,
+            );
         }
+
+        if boot_seq > 0 {
+            self.state_vector.peers.insert(
+                BOOTSTRAP_PEER_ID,
+                crate::oplog::PeerProgress {
+                    contiguous_seq: boot_seq,
+                    out_of_order: BTreeSet::new(),
+                },
+            );
+            self.bootstrap_watermark = self.state_vector.clone();
+        }
+        self.state = Arc::new(core);
 
         if self.peer_id == BOOTSTRAP_PEER_ID {
             self.local_op_seq = boot_seq;
@@ -1350,11 +2258,32 @@ impl CollabReplica {
         let _ = self.clock.observe_unbounded(boot_hlc, now_ms);
     }
 
-    fn record_and_apply_bootstrap_op(&mut self, op: CrdtOp) {
-        let mut ignored = BTreeSet::new();
-        self.state_vector.mark_seen(op.id);
-        self.state.apply_op(&op, &mut ignored);
-        self.oplog.push(op);
+    /// Deterministically seeds formula source strings into the CRDT state right after
+    /// [`Self::bootstrap_from_workbook`] without triggering a redundant full `Workbook` clone.
+    pub fn seed_bootstrap_formula_ops(
+        &mut self,
+        ops: Vec<CrdtOp>,
+        now_ms: u64,
+    ) -> Result<(), CollabError> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let mut dirty = BTreeSet::new();
+        let has_boot = !self.bootstrap_watermark.is_empty();
+        let state = Arc::make_mut(&mut self.state);
+        for op in ops {
+            let _ = self.clock.observe(op.hlc, now_ms)?;
+            if !self.state_vector.mark_seen(op.id) {
+                continue;
+            }
+            if op.id.peer_id == self.peer_id && op.id.seq > self.local_op_seq {
+                self.local_op_seq = op.id.seq;
+            }
+            let cow = has_boot.then_some(&mut self.bootstrap_overwritten);
+            state.apply_op_with_boot_cow(&op, &mut dirty, cow);
+            self.oplog.push(op);
+        }
+        Ok(())
     }
 
     /// Opens a grouped transaction on the local [`PeerUndoManager`].
@@ -1477,11 +2406,14 @@ impl CollabReplica {
                 let coord = CellCoord::new(sheet, row, col);
                 let (prev_content, prev_hlc) = self
                     .state
-                    .cells
-                    .get(&coord)
-                    .map(|r| (r.content.value.clone(), r.content.hlc))
+                    .get_cell(coord)
+                    .map(|r| (r.to_cell_content(&self.state.pools), r.content_hlc()))
                     .unwrap_or_else(|| (CellContent::empty(), Hlc::ZERO));
-                let next_content = CellContent { value, formula };
+                let next_content = CellContent {
+                    value,
+                    formula,
+                    is_cse_array: false,
+                };
                 if prev_content != next_content {
                     let hlc = self.emit_local_op(
                         now_ms,
@@ -1502,6 +2434,44 @@ impl CollabReplica {
                     );
                 }
             }
+            LocalMutation::SetCellContent {
+                sheet,
+                row,
+                col,
+                mut content,
+            } => {
+                self.ensure_sheet_exists(sheet)?;
+                self.heal_survivor_sheet_if_needed(now_ms, dirty)?;
+                self.ensure_local_axes_registered(wb, sheet, Some(row), Some(col), now_ms, dirty)?;
+                let coord = CellCoord::new(sheet, row, col);
+                let (prev_content, prev_hlc) = self
+                    .state
+                    .get_cell(coord)
+                    .map(|r| (r.to_cell_content(&self.state.pools), r.content_hlc()))
+                    .unwrap_or_else(|| (CellContent::empty(), Hlc::ZERO));
+                if content.formula.is_none() {
+                    content.is_cse_array = false;
+                }
+                if prev_content != content {
+                    let hlc = self.emit_local_op(
+                        now_ms,
+                        OpPayload::SetCellContent {
+                            coord,
+                            content: content.clone(),
+                        },
+                        dirty,
+                    )?;
+                    self.undo_mgr.record_local_change(
+                        prev_hlc,
+                        hlc,
+                        UndoTransition::CellContent {
+                            coord,
+                            prev: prev_content,
+                            next: content,
+                        },
+                    );
+                }
+            }
             LocalMutation::SetStyle {
                 sheet,
                 row,
@@ -1514,9 +2484,8 @@ impl CollabReplica {
                 let coord = CellCoord::new(sheet, row, col);
                 let (prev_style, prev_hlc) = self
                     .state
-                    .cells
-                    .get(&coord)
-                    .map(|r| (r.style.value.clone(), r.style.hlc))
+                    .get_cell(coord)
+                    .map(|r| (self.state.pools.style_of(r.style_id()).clone(), r.style_hlc()))
                     .unwrap_or_else(|| (CellStyle::default(), Hlc::ZERO));
                 if prev_style != style {
                     let hlc = self.emit_local_op(
@@ -2367,21 +3336,23 @@ impl CollabReplica {
                         metric: col.metric.value,
                     });
                 }
-                let lo = CellCoord::new(from, RowId(0), ColId(0));
-                let hi = CellCoord::new(from, RowId(u64::MAX), ColId(u64::MAX));
-                for (at, reg) in self.state.cells.range(lo..=hi) {
-                    let coord = CellCoord::new(to, at.row, at.col);
-                    if reg.content.value != CellContent::default() {
-                        ops.push(OpPayload::SetCellContent {
-                            coord,
-                            content: reg.content.value.clone(),
-                        });
-                    }
-                    if reg.style.value != CellStyle::default() {
-                        ops.push(OpPayload::SetCellStyle {
-                            coord,
-                            style: reg.style.value.clone(),
-                        });
+                let lo = (from, RowId(0));
+                let hi = (from, RowId(u64::MAX));
+                for (&(_, row), row_vec) in self.state.cells.range(lo..=hi) {
+                    for &(col, ref reg) in row_vec {
+                        let coord = CellCoord::new(to, row, col);
+                        if !reg.is_content_empty() {
+                            ops.push(OpPayload::SetCellContent {
+                                coord,
+                                content: reg.to_cell_content(&self.state.pools),
+                            });
+                        }
+                        if reg.style_id() != 0 {
+                            ops.push(OpPayload::SetCellStyle {
+                                coord,
+                                style: self.state.pools.style_of(reg.style_id()).clone(),
+                            });
+                        }
                     }
                 }
                 for (&(row, col), comment) in &source.comments {
@@ -2412,22 +3383,26 @@ impl CollabReplica {
                     argb: source.tab_color_argb.value,
                 });
                 for (key, reg) in &self.state.records {
-                    let key = match *key {
-                        RecordKey::ConditionalFormat(sheet, id) if sheet == from => {
-                            RecordKey::ConditionalFormat(to, id)
+                    let key = match key {
+                        RecordKey::ConditionalFormat(sheet, id) if *sheet == from => {
+                            RecordKey::ConditionalFormat(to, *id)
                         }
-                        RecordKey::DataValidation(sheet, id) if sheet == from => {
-                            RecordKey::DataValidation(to, id)
+                        RecordKey::DataValidation(sheet, id) if *sheet == from => {
+                            RecordKey::DataValidation(to, *id)
                         }
                         RecordKey::Hyperlink(at) if at.sheet == from => {
                             RecordKey::Hyperlink(CellCoord::new(to, at.row, at.col))
                         }
+                        RecordKey::DefinedName(Some(sheet), name_lower) if *sheet == from => {
+                            RecordKey::DefinedName(Some(to), name_lower.clone())
+                        }
                         _ => continue,
                     };
-                    if reg.value.is_some() {
+                    if let Some(mut record) = reg.value.clone() {
+                        retarget_record_sheet(&mut record, from, to);
                         ops.push(OpPayload::SetRecord {
                             key,
-                            record: reg.value.clone(),
+                            record: Some(record),
                         });
                     }
                 }
@@ -2450,7 +3425,7 @@ impl CollabReplica {
                     table.name = format!("{}_{id}", table.name);
                     table.display_name = format!("{}_{id}", table.display_name);
                 }
-                if let Some(sheet) = self.state.sheets.get_mut(&to) {
+                if let Some(sheet) = Arc::make_mut(&mut self.state).sheets.get_mut(&to) {
                     sheet.baseline = baseline;
                 }
             }
@@ -2820,10 +3795,18 @@ impl CollabReplica {
 
         if let Some(ref base) = self.compacted_base {
             if !remote_sv.covers(&base.state_vector) {
-                for op in synthesize_ops_from_compacted(base) {
+                for op in synthesize_ops_from_core(&base.core, false) {
                     if !remote_sv.has_seen(op.id) {
                         out_ops.push(op);
                     }
+                }
+            }
+        } else if !self.bootstrap_watermark.is_empty()
+            && !remote_sv.covers(&self.bootstrap_watermark)
+        {
+            for op in self.reconstruct_bootstrap_ops() {
+                if !remote_sv.has_seen(op.id) {
+                    out_ops.push(op);
                 }
             }
         }
@@ -2845,6 +3828,16 @@ impl CollabReplica {
         }
 
         Ok(out_ops)
+    }
+
+    fn reconstruct_bootstrap_ops(&self) -> Vec<CrdtOp> {
+        let mut by_id = self.bootstrap_overwritten.clone();
+        for op in synthesize_ops_from_core(&self.state, true) {
+            by_id.entry(op.id).or_insert(op);
+        }
+        let mut ops: Vec<CrdtOp> = by_id.into_values().collect();
+        ops.sort_by_key(|op| (op.hlc, op.id));
+        ops
     }
 
     /// Atomically decodes, validates, deduplicates by `(origin_peer, op_seq)`, and applies a
@@ -2871,6 +3864,7 @@ impl CollabReplica {
         let mut dirty = BTreeSet::new();
         let mut any_applied = false;
         let mut deferred_watermarks: Vec<StateVector> = Vec::new();
+        let has_boot = !self.bootstrap_watermark.is_empty();
         for op in incoming_ops {
             if let OpPayload::CompactedWatermark { state_vector } = op.payload {
                 deferred_watermarks.push(state_vector);
@@ -2882,7 +3876,8 @@ impl CollabReplica {
                 continue;
             }
             self.observe_op_ids(&op);
-            self.state.apply_op(&op, &mut dirty);
+            let cow = has_boot.then_some(&mut self.bootstrap_overwritten);
+            Arc::make_mut(&mut self.state).apply_op_with_boot_cow(&op, &mut dirty, cow);
             self.oplog.push(op);
             any_applied = true;
         }
@@ -2939,16 +3934,9 @@ impl CollabReplica {
     }
 
     fn checkout_at_clamped(&self, target_hlc: Hlc) -> Workbook {
+        let mut ignored = BTreeSet::new();
         let (mut temp, effective_hlc) = if let Some(ref base) = self.compacted_base {
-            (
-                CrdtCoreState {
-                    wb_baseline: base.wb_baseline.clone(),
-                    sheets: base.sheets.clone(),
-                    cells: base.cells.clone(),
-                    records: base.records.clone(),
-                },
-                target_hlc.max(base.max_hlc),
-            )
+            ((*base.core).clone(), target_hlc.max(base.max_hlc))
         } else {
             let mut init = CrdtCoreState {
                 wb_baseline: self.state.wb_baseline.clone(),
@@ -2960,10 +3948,16 @@ impl CollabReplica {
                 placeholder.baseline = sc.baseline.clone();
                 init.sheets.insert(sid, placeholder);
             }
+            if !self.bootstrap_watermark.is_empty() && target_hlc >= Hlc::BOOTSTRAP {
+                for op in self.reconstruct_bootstrap_ops() {
+                    if op.hlc <= target_hlc {
+                        init.apply_op(&op, &mut ignored);
+                    }
+                }
+            }
             (init, target_hlc)
         };
 
-        let mut ignored = BTreeSet::new();
         for op in &self.oplog {
             if op.hlc <= effective_hlc {
                 temp.apply_op(op, &mut ignored);
@@ -3014,13 +4008,15 @@ impl CollabReplica {
             .max(snap.state_vector.max_seq_for_peer(self.peer_id));
         self.state_vector = snap.state_vector.clone();
         self.compacted_watermark = snap.state_vector.clone();
-        self.state = CrdtCoreState {
-            wb_baseline: snap.wb_baseline.clone(),
-            sheets: snap.sheets.clone(),
-            cells: snap.cells.clone(),
-            records: snap.records.clone(),
-        };
-        self.compacted_base = Some(snap);
+        self.bootstrap_watermark = StateVector::new();
+        self.bootstrap_overwritten.clear();
+        let core = Arc::new(CrdtCoreState::from_compacted(&snap));
+        self.compacted_base = Some(Arc::new(InternalCompactedBase {
+            max_hlc: snap.max_hlc,
+            state_vector: snap.state_vector,
+            core: Arc::clone(&core),
+        }));
+        self.state = core;
         self.oplog.clear();
         self.undo_mgr.clear();
         self.bootstrapped = true;
@@ -3033,9 +4029,15 @@ impl CollabReplica {
     /// Folds all currently buffered `oplog` entries into `compacted_base` in-place, freeing
     /// `O(total_ops)` historical op-log memory down to `O(cells + axes)`.
     pub fn compact_oplog(&mut self) {
-        let snap = self.build_compacted_state();
-        self.compacted_watermark.merge_from(&snap.state_vector);
-        self.compacted_base = Some(snap);
+        let max_hlc = self.compute_max_hlc();
+        self.compacted_watermark.merge_from(&self.state_vector);
+        self.bootstrap_watermark = StateVector::new();
+        self.bootstrap_overwritten.clear();
+        self.compacted_base = Some(Arc::new(InternalCompactedBase {
+            max_hlc,
+            state_vector: self.state_vector.clone(),
+            core: Arc::clone(&self.state),
+        }));
         self.oplog.clear();
         self.oplog.shrink_to_fit();
     }
@@ -3044,7 +4046,7 @@ impl CollabReplica {
      * Internal Helpers
      * ============================================================================ */
 
-    fn build_compacted_state(&self) -> CompactedState {
+    fn compute_max_hlc(&self) -> Hlc {
         let mut max_hlc = self.clock.current();
         if let Some(ref prev_base) = self.compacted_base {
             if prev_base.max_hlc > max_hlc {
@@ -3055,6 +4057,9 @@ impl CollabReplica {
             if op.hlc > max_hlc {
                 max_hlc = op.hlc;
             }
+        }
+        if self.state.default_style.hlc > max_hlc {
+            max_hlc = self.state.default_style.hlc;
         }
         for sc in self.state.sheets.values() {
             for h in [
@@ -3095,25 +4100,27 @@ impl CollabReplica {
                 }
             }
         }
-        for reg in self.state.cells.values() {
-            if reg.content.hlc > max_hlc {
-                max_hlc = reg.content.hlc;
-            }
-            if reg.style.hlc > max_hlc {
-                max_hlc = reg.style.hlc;
+        for row_vec in self.state.cells.values() {
+            for (_, reg) in row_vec {
+                let c_hlc = reg.content_hlc();
+                if c_hlc > max_hlc {
+                    max_hlc = c_hlc;
+                }
+                let s_hlc = reg.style_hlc();
+                if s_hlc > max_hlc {
+                    max_hlc = s_hlc;
+                }
             }
         }
         for reg in self.state.records.values() {
             max_hlc = max_hlc.max(reg.hlc);
         }
-        CompactedState {
-            max_hlc,
-            state_vector: self.state_vector.clone(),
-            wb_baseline: self.state.wb_baseline.clone(),
-            sheets: self.state.sheets.clone(),
-            cells: self.state.cells.clone(),
-            records: self.state.records.clone(),
-        }
+        max_hlc
+    }
+
+    fn build_compacted_state(&self) -> CompactedState {
+        let max_hlc = self.compute_max_hlc();
+        self.state.to_compacted(max_hlc, self.state_vector.clone())
     }
 
     fn emit_local_op(
@@ -3134,7 +4141,8 @@ impl CollabReplica {
         let op = CrdtOp { id, hlc, payload };
         self.observe_op_ids(&op);
         self.state_vector.mark_seen(id);
-        self.state.apply_op(&op, dirty);
+        let cow = (!self.bootstrap_watermark.is_empty()).then_some(&mut self.bootstrap_overwritten);
+        Arc::make_mut(&mut self.state).apply_op_with_boot_cow(&op, dirty, cow);
         self.oplog.push(op);
         Ok(hlc)
     }
@@ -3553,6 +4561,9 @@ impl CollabReplica {
         match cmd {
             LocalMutation::SetCell {
                 sheet, row, col, ..
+            }
+            | LocalMutation::SetCellContent {
+                sheet, row, col, ..
             } => {
                 let Some(s) = wb.sheet(*sheet) else {
                     return FastWbPatch::FullRebuild;
@@ -3695,9 +4706,8 @@ impl CollabReplica {
                 let coord = CellCoord::new(sheet, row, col);
                 let val = self
                     .state
-                    .cells
-                    .get(&coord)
-                    .map(|r| r.content.value.value.to_model(wb))
+                    .get_cell(coord)
+                    .map(|r| self.state.pools.value_to_model(r.content_value(), wb))
                     .unwrap_or(rspreadsheet_model::CellValue::Empty);
                 let Some(store) = wb.sheet_mut(sheet) else {
                     return false;
@@ -3712,7 +4722,10 @@ impl CollabReplica {
                 }) {
                     return false;
                 }
-                let Some(style) = self.state.cells.get(&coord).map(|r| r.style.value.clone())
+                let Some(style) = self
+                    .state
+                    .get_cell(coord)
+                    .map(|r| self.state.pools.style_of(r.style_id()).clone())
                 else {
                     return true;
                 };
@@ -4481,13 +5494,18 @@ impl CollabReplica {
         // Another person's newer content in a cell of the container about to be hidden.
         let holds_newer = |lo: CellCoord, hi: CellCoord, col: Option<ColId>| {
             let inside = |c: ColId| col.map_or(true, |only| only == c);
-            self.state.cells.range(lo..=hi).any(|(at, reg)| {
-                inside(at.col)
-                    && ((!reg.content.value.is_empty()
-                        && by_others(reg.content.hlc, reg.content.origin_op))
-                        || (reg.style.value != CellStyle::default()
-                            && by_others(reg.style.hlc, reg.style.origin_op)))
-            }) || self.state.sheets.get(&lo.sheet).is_some_and(|s| {
+            self.state
+                .cells
+                .range((lo.sheet, lo.row)..=(hi.sheet, hi.row))
+                .any(|(_, row_vec)| {
+                    row_vec.iter().any(|&(c, ref reg)| {
+                        inside(c)
+                            && ((!reg.is_content_empty()
+                                && by_others(reg.content_hlc(), reg.content_op()))
+                                || (reg.style_id() != 0
+                                    && by_others(reg.style_hlc(), reg.style_op())))
+                    })
+                }) || self.state.sheets.get(&lo.sheet).is_some_and(|s| {
                 s.comments
                     .range((lo.row, ColId(0))..=(hi.row, ColId(u64::MAX)))
                     .any(|(&(_, c), reg)| {
@@ -4690,8 +5708,7 @@ impl CollabReplica {
         Ok(())
     }
 
-    fn current_target_hlc(&self, target: &crate::undo::UndoTarget) -> Hlc {
-        use crate::undo::UndoTarget;
+    fn current_target_hlc(&self, target: &UndoTarget) -> Hlc {
         match *target {
             UndoTarget::SheetAlive(s) => self
                 .state
@@ -4756,14 +5773,12 @@ impl CollabReplica {
                 .map_or(Hlc::ZERO, |e| e.metric.hlc),
             UndoTarget::CellContent(coord) => self
                 .state
-                .cells
-                .get(&coord)
-                .map_or(Hlc::ZERO, |reg| reg.content.hlc),
+                .get_cell(coord)
+                .map_or(Hlc::ZERO, CompactCellReg::content_hlc),
             UndoTarget::CellStyle(coord) => self
                 .state
-                .cells
-                .get(&coord)
-                .map_or(Hlc::ZERO, |reg| reg.style.hlc),
+                .get_cell(coord)
+                .map_or(Hlc::ZERO, CompactCellReg::style_hlc),
             UndoTarget::CellComment(coord) => self
                 .state
                 .sheets
@@ -5075,14 +6090,20 @@ fn plan_safe_axis_rebalance<Id: Copy>(
     rebalance_around_index(&keys, bad_idx, REBALANCE_TARGET_LEN)
 }
 
-/// Synthesizes strictly unique-`OpId` catch-up [`CrdtOp`]s from a [`CompactedState`] so even a
-/// brand-new peer connecting via `RSOP` delta sync after compaction converges 100%.
-fn synthesize_ops_from_compacted(base: &CompactedState) -> Vec<CrdtOp> {
+/// Synthesizes strictly unique-`OpId` [`CrdtOp`]s from a [`CrdtCoreState`] so even a brand-new
+/// peer connecting via `RSOP` delta sync after compaction or bootstrap converges 100%.
+///
+/// When `only_bootstrap == true`, emits only registers still at `(Hlc::BOOTSTRAP, BOOTSTRAP_PEER_ID)`.
+fn synthesize_ops_from_core(base: &CrdtCoreState, only_bootstrap: bool) -> Vec<CrdtOp> {
     let mut by_id: BTreeMap<OpId, CrdtOp> = BTreeMap::new();
+    let keep = |id: OpId, hlc: Hlc| -> bool {
+        id.seq > 0
+            && (!only_bootstrap || (hlc == Hlc::BOOTSTRAP && id.peer_id == BOOTSTRAP_PEER_ID))
+    };
 
     for sc in base.sheets.values() {
         let (created, created_hlc) = sc.created_by();
-        if created.seq > 0 {
+        if keep(created, created_hlc) {
             by_id.insert(
                 created,
                 CrdtOp {
@@ -5098,7 +6119,7 @@ fn synthesize_ops_from_compacted(base: &CompactedState) -> Vec<CrdtOp> {
                 },
             );
         }
-        if sc.pos.origin_op.seq > 0 && sc.pos.origin_op != created {
+        if keep(sc.pos.origin_op, sc.pos.hlc) && sc.pos.origin_op != created {
             by_id.insert(
                 sc.pos.origin_op,
                 CrdtOp {
@@ -5111,7 +6132,7 @@ fn synthesize_ops_from_compacted(base: &CompactedState) -> Vec<CrdtOp> {
                 },
             );
         }
-        if sc.name.origin_op.seq > 0 && sc.name.origin_op != created {
+        if keep(sc.name.origin_op, sc.name.hlc) && sc.name.origin_op != created {
             by_id.insert(
                 sc.name.origin_op,
                 CrdtOp {
@@ -5124,7 +6145,7 @@ fn synthesize_ops_from_compacted(base: &CompactedState) -> Vec<CrdtOp> {
                 },
             );
         }
-        if sc.alive.origin_op.seq > 0 && sc.alive.origin_op != created {
+        if keep(sc.alive.origin_op, sc.alive.hlc) && sc.alive.origin_op != created {
             by_id.insert(
                 sc.alive.origin_op,
                 CrdtOp {
@@ -5137,7 +6158,7 @@ fn synthesize_ops_from_compacted(base: &CompactedState) -> Vec<CrdtOp> {
                 },
             );
         }
-        if sc.visible.origin_op.seq > 0 && sc.visible.origin_op != created {
+        if keep(sc.visible.origin_op, sc.visible.hlc) && sc.visible.origin_op != created {
             by_id.insert(
                 sc.visible.origin_op,
                 CrdtOp {
@@ -5150,7 +6171,9 @@ fn synthesize_ops_from_compacted(base: &CompactedState) -> Vec<CrdtOp> {
                 },
             );
         }
-        if sc.tab_color_argb.origin_op.seq > 0 && sc.tab_color_argb.origin_op != created {
+        if keep(sc.tab_color_argb.origin_op, sc.tab_color_argb.hlc)
+            && sc.tab_color_argb.origin_op != created
+        {
             by_id.insert(
                 sc.tab_color_argb.origin_op,
                 CrdtOp {
@@ -5165,9 +6188,8 @@ fn synthesize_ops_from_compacted(base: &CompactedState) -> Vec<CrdtOp> {
         }
 
         for re in sc.rows.values() {
-            // Find whichever register still holds an `UpsertRow` op (if at least 2 registers share an OpId,
-            // or if `alive == true` and shares with `pos` or `metric`).
-            let shared_upsert = if re.alive.value && re.alive.origin_op.seq > 0
+            let shared_upsert = if re.alive.value
+                && re.alive.origin_op.seq > 0
                 && (re.alive.origin_op == re.pos.origin_op
                     || re.alive.origin_op == re.metric.origin_op)
             {
@@ -5179,20 +6201,22 @@ fn synthesize_ops_from_compacted(base: &CompactedState) -> Vec<CrdtOp> {
             };
 
             if let Some((uid, uhlc)) = shared_upsert {
-                by_id.insert(
-                    uid,
-                    CrdtOp {
-                        id: uid,
-                        hlc: uhlc,
-                        payload: OpPayload::UpsertRow {
-                            sheet: sc.id,
-                            row: re.id,
-                            pos: re.pos.value.clone(),
-                            metric: re.metric.value,
+                if keep(uid, uhlc) {
+                    by_id.insert(
+                        uid,
+                        CrdtOp {
+                            id: uid,
+                            hlc: uhlc,
+                            payload: OpPayload::UpsertRow {
+                                sheet: sc.id,
+                                row: re.id,
+                                pos: re.pos.value.clone(),
+                                metric: re.metric.value,
+                            },
                         },
-                    },
-                );
-                if re.pos.origin_op.seq > 0 && re.pos.origin_op != uid {
+                    );
+                }
+                if keep(re.pos.origin_op, re.pos.hlc) && re.pos.origin_op != uid {
                     by_id.insert(
                         re.pos.origin_op,
                         CrdtOp {
@@ -5206,7 +6230,7 @@ fn synthesize_ops_from_compacted(base: &CompactedState) -> Vec<CrdtOp> {
                         },
                     );
                 }
-                if re.metric.origin_op.seq > 0 && re.metric.origin_op != uid {
+                if keep(re.metric.origin_op, re.metric.hlc) && re.metric.origin_op != uid {
                     by_id.insert(
                         re.metric.origin_op,
                         CrdtOp {
@@ -5220,7 +6244,7 @@ fn synthesize_ops_from_compacted(base: &CompactedState) -> Vec<CrdtOp> {
                         },
                     );
                 }
-                if re.alive.origin_op.seq > 0 && re.alive.origin_op != uid {
+                if keep(re.alive.origin_op, re.alive.hlc) && re.alive.origin_op != uid {
                     by_id.insert(
                         re.alive.origin_op,
                         CrdtOp {
@@ -5235,7 +6259,7 @@ fn synthesize_ops_from_compacted(base: &CompactedState) -> Vec<CrdtOp> {
                     );
                 }
             } else {
-                if re.pos.origin_op.seq > 0 {
+                if keep(re.pos.origin_op, re.pos.hlc) {
                     by_id.insert(
                         re.pos.origin_op,
                         CrdtOp {
@@ -5249,7 +6273,7 @@ fn synthesize_ops_from_compacted(base: &CompactedState) -> Vec<CrdtOp> {
                         },
                     );
                 }
-                if re.metric.origin_op.seq > 0 {
+                if keep(re.metric.origin_op, re.metric.hlc) {
                     by_id.insert(
                         re.metric.origin_op,
                         CrdtOp {
@@ -5263,7 +6287,7 @@ fn synthesize_ops_from_compacted(base: &CompactedState) -> Vec<CrdtOp> {
                         },
                     );
                 }
-                if re.alive.origin_op.seq > 0 {
+                if keep(re.alive.origin_op, re.alive.hlc) {
                     by_id.insert(
                         re.alive.origin_op,
                         CrdtOp {
@@ -5281,7 +6305,8 @@ fn synthesize_ops_from_compacted(base: &CompactedState) -> Vec<CrdtOp> {
         }
 
         for ce in sc.cols.values() {
-            let shared_upsert = if ce.alive.value && ce.alive.origin_op.seq > 0
+            let shared_upsert = if ce.alive.value
+                && ce.alive.origin_op.seq > 0
                 && (ce.alive.origin_op == ce.pos.origin_op
                     || ce.alive.origin_op == ce.metric.origin_op)
             {
@@ -5293,20 +6318,22 @@ fn synthesize_ops_from_compacted(base: &CompactedState) -> Vec<CrdtOp> {
             };
 
             if let Some((uid, uhlc)) = shared_upsert {
-                by_id.insert(
-                    uid,
-                    CrdtOp {
-                        id: uid,
-                        hlc: uhlc,
-                        payload: OpPayload::UpsertCol {
-                            sheet: sc.id,
-                            col: ce.id,
-                            pos: ce.pos.value.clone(),
-                            metric: ce.metric.value,
+                if keep(uid, uhlc) {
+                    by_id.insert(
+                        uid,
+                        CrdtOp {
+                            id: uid,
+                            hlc: uhlc,
+                            payload: OpPayload::UpsertCol {
+                                sheet: sc.id,
+                                col: ce.id,
+                                pos: ce.pos.value.clone(),
+                                metric: ce.metric.value,
+                            },
                         },
-                    },
-                );
-                if ce.pos.origin_op.seq > 0 && ce.pos.origin_op != uid {
+                    );
+                }
+                if keep(ce.pos.origin_op, ce.pos.hlc) && ce.pos.origin_op != uid {
                     by_id.insert(
                         ce.pos.origin_op,
                         CrdtOp {
@@ -5320,7 +6347,7 @@ fn synthesize_ops_from_compacted(base: &CompactedState) -> Vec<CrdtOp> {
                         },
                     );
                 }
-                if ce.metric.origin_op.seq > 0 && ce.metric.origin_op != uid {
+                if keep(ce.metric.origin_op, ce.metric.hlc) && ce.metric.origin_op != uid {
                     by_id.insert(
                         ce.metric.origin_op,
                         CrdtOp {
@@ -5334,7 +6361,7 @@ fn synthesize_ops_from_compacted(base: &CompactedState) -> Vec<CrdtOp> {
                         },
                     );
                 }
-                if ce.alive.origin_op.seq > 0 && ce.alive.origin_op != uid {
+                if keep(ce.alive.origin_op, ce.alive.hlc) && ce.alive.origin_op != uid {
                     by_id.insert(
                         ce.alive.origin_op,
                         CrdtOp {
@@ -5349,7 +6376,7 @@ fn synthesize_ops_from_compacted(base: &CompactedState) -> Vec<CrdtOp> {
                     );
                 }
             } else {
-                if ce.pos.origin_op.seq > 0 {
+                if keep(ce.pos.origin_op, ce.pos.hlc) {
                     by_id.insert(
                         ce.pos.origin_op,
                         CrdtOp {
@@ -5363,7 +6390,7 @@ fn synthesize_ops_from_compacted(base: &CompactedState) -> Vec<CrdtOp> {
                         },
                     );
                 }
-                if ce.metric.origin_op.seq > 0 {
+                if keep(ce.metric.origin_op, ce.metric.hlc) {
                     by_id.insert(
                         ce.metric.origin_op,
                         CrdtOp {
@@ -5377,7 +6404,7 @@ fn synthesize_ops_from_compacted(base: &CompactedState) -> Vec<CrdtOp> {
                         },
                     );
                 }
-                if ce.alive.origin_op.seq > 0 {
+                if keep(ce.alive.origin_op, ce.alive.hlc) {
                     by_id.insert(
                         ce.alive.origin_op,
                         CrdtOp {
@@ -5395,7 +6422,7 @@ fn synthesize_ops_from_compacted(base: &CompactedState) -> Vec<CrdtOp> {
         }
 
         let mut push = |id: OpId, hlc: Hlc, payload: OpPayload| {
-            if id.seq > 0 {
+            if keep(id, hlc) {
                 by_id.insert(id, CrdtOp { id, hlc, payload });
             }
         };
@@ -5427,7 +6454,7 @@ fn synthesize_ops_from_compacted(base: &CompactedState) -> Vec<CrdtOp> {
         }
 
         for (&mkey, reg) in &sc.merges {
-            if reg.origin_op.seq > 0 {
+            if keep(reg.origin_op, reg.hlc) {
                 by_id.insert(
                     reg.origin_op,
                     CrdtOp {
@@ -5444,37 +6471,44 @@ fn synthesize_ops_from_compacted(base: &CompactedState) -> Vec<CrdtOp> {
         }
     }
 
-    for (&coord, reg) in &base.cells {
-        if reg.content.origin_op.seq > 0 {
-            by_id.insert(
-                reg.content.origin_op,
-                CrdtOp {
-                    id: reg.content.origin_op,
-                    hlc: reg.content.hlc,
-                    payload: OpPayload::SetCellContent {
-                        coord,
-                        content: reg.content.value.clone(),
+    for (&(sheet, row), row_vec) in &base.cells {
+        for &(col, ref reg) in row_vec {
+            let coord = CellCoord::new(sheet, row, col);
+            let c_op = reg.content_op();
+            let c_hlc = reg.content_hlc();
+            if keep(c_op, c_hlc) {
+                by_id.insert(
+                    c_op,
+                    CrdtOp {
+                        id: c_op,
+                        hlc: c_hlc,
+                        payload: OpPayload::SetCellContent {
+                            coord,
+                            content: reg.to_cell_content(&base.pools),
+                        },
                     },
-                },
-            );
-        }
-        if reg.style.origin_op.seq > 0 {
-            by_id.insert(
-                reg.style.origin_op,
-                CrdtOp {
-                    id: reg.style.origin_op,
-                    hlc: reg.style.hlc,
-                    payload: OpPayload::SetCellStyle {
-                        coord,
-                        style: reg.style.value.clone(),
+                );
+            }
+            let s_op = reg.style_op();
+            let s_hlc = reg.style_hlc();
+            if keep(s_op, s_hlc) {
+                by_id.insert(
+                    s_op,
+                    CrdtOp {
+                        id: s_op,
+                        hlc: s_hlc,
+                        payload: OpPayload::SetCellStyle {
+                            coord,
+                            style: base.pools.style_of(reg.style_id()).clone(),
+                        },
                     },
-                },
-            );
+                );
+            }
         }
     }
 
     for (key, reg) in &base.records {
-        if reg.origin_op.seq > 0 {
+        if keep(reg.origin_op, reg.hlc) {
             by_id.insert(
                 reg.origin_op,
                 CrdtOp {
@@ -5487,6 +6521,19 @@ fn synthesize_ops_from_compacted(base: &CompactedState) -> Vec<CrdtOp> {
                 },
             );
         }
+    }
+
+    if keep(base.default_style.origin_op, base.default_style.hlc) {
+        by_id.insert(
+            base.default_style.origin_op,
+            CrdtOp {
+                id: base.default_style.origin_op,
+                hlc: base.default_style.hlc,
+                payload: OpPayload::SetDefaultStyle {
+                    style: base.default_style.value.clone(),
+                },
+            },
+        );
     }
 
     let mut ops: Vec<CrdtOp> = by_id.into_values().collect();

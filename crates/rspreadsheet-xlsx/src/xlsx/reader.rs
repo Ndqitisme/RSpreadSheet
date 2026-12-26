@@ -4,22 +4,23 @@
 //! shared formulas (slave before master), and fast-path `DenseNumericRow` blocks.
 
 use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader};
 
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use rspreadsheet_locale::parse_date_input;
 use rspreadsheet_model::{
     AutoFilterState, AxisMetric, CellCoord, CellError, CellValue, CfValueObject, ColId,
-    ColumnFilter, ColumnFilterKind, ComparisonOperator, FilterCondition, ConditionalFormatKind,
+    ColumnFilter, ColumnFilterKind, ComparisonOperator, ConditionalFormatKind,
     ConditionalFormatRule, DEFAULT_COL_WIDTH_PX, DEFAULT_ROW_HEIGHT_PX, DataValidationKind,
-    DataValidationRule, DefinedName, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, FormulaId,
-    Hyperlink, IconSetKind, MergedRegion, PageOrder, PageOrientation, PaperSize, RichTextRun,
-    RowId, RuleId, SheetId, SheetStore, SheetVisibility, SortOrder, SortSpec, StableRange,
-    StyleId, TextOperator, TimePeriod, ValidationErrorStyle, VisualRect, Workbook, col_letters_to_index, parse_a1_cell,
-    unquote_sheet_name, validate_sheet_name,
+    DataValidationRule, DefinedName, DxfStyle, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, FilterCondition,
+    FormulaId, Hyperlink, IconSetKind, MergedRegion, PageOrder, PageOrientation, PaperSize,
+    RichTextRun, RowId, RuleId, SheetId, SheetStore, SheetVisibility, SortOrder, SortSpec,
+    StableRange, StyleId, TextOperator, TimePeriod, ValidationErrorStyle, VisualRect, Workbook,
+    col_letters_to_index, parse_a1_cell, unquote_sheet_name, validate_sheet_name,
 };
 
-use crate::opc::{OpcArchive, OpcError};
+use crate::opc::{DecompressionBudget, OpcError, OpcPackage};
 use crate::xlsx::comments::read_sheet_comments;
 use crate::xlsx::metadata::{
     INTERNAL_ROUNDTRIP_SIDECAR_PATH, OpcRelationship, ParsedMetadataInfo, PreservedCellMeta,
@@ -132,25 +133,51 @@ pub fn read_xlsx_bytes(
         }
     }
 
-    let archive = match OpcArchive::read_with_limit(bytes, opts.max_uncompressed_bytes) {
-        Ok(a) => a,
+    let pkg = match OpcPackage::open(bytes) {
+        Ok(p) => p,
         Err(OpcError::EncryptedEntry(_)) => return Err(IoError::Encrypted),
         Err(other) => return Err(IoError::Zip(other)),
     };
 
+    let mut budget = DecompressionBudget::new(opts.max_uncompressed_bytes);
+    let mut buffered_cache: HashMap<String, Vec<u8>> = HashMap::new();
+    let map_opc_err = |err: OpcError| match err {
+        OpcError::EncryptedEntry(_) => IoError::Encrypted,
+        other => IoError::Zip(other),
+    };
+    let read_part = |path: &str,
+                     cache: &mut HashMap<String, Vec<u8>>,
+                     budget: &mut DecompressionBudget|
+     -> Result<Option<Vec<u8>>, IoError> {
+        let Some(canon) = pkg.resolve_key(path) else {
+            return Ok(None);
+        };
+        if let Some(existing) = cache.get(canon) {
+            return Ok(Some(existing.clone()));
+        }
+        let Some(data) = pkg
+            .read_entry_buffered(canon, budget)
+            .map_err(map_opc_err)?
+        else {
+            return Ok(None);
+        };
+        cache.insert(canon.to_string(), data.clone());
+        Ok(Some(data))
+    };
+
     // 1. Locate main workbook part via `_rels/.rels` (defaulting to `xl/workbook.xml`).
-    let workbook_path = find_workbook_part_path(&archive)?;
+    let workbook_path = find_workbook_part_path_lazy(&pkg, &mut buffered_cache, &mut budget)?;
     let wb_dir = parent_dir(&workbook_path);
     let wb_rels_path = rels_path_for(&workbook_path);
 
-    let workbook_xml = archive
-        .get(&workbook_path)
+    let workbook_xml = read_part(&workbook_path, &mut buffered_cache, &mut budget)?
         .ok_or_else(|| IoError::MissingRequiredPart(workbook_path.clone()))?;
 
-    let wb_rels: Vec<OpcRelationship> = match archive.get(&wb_rels_path) {
-        Some(raw) => parse_rels_xml(raw)?,
-        None => Vec::new(),
-    };
+    let wb_rels: Vec<OpcRelationship> =
+        match read_part(&wb_rels_path, &mut buffered_cache, &mut budget)? {
+            Some(raw) => parse_rels_xml(&raw)?,
+            None => Vec::new(),
+        };
     let rel_by_id: HashMap<&str, &OpcRelationship> =
         wb_rels.iter().map(|r| (r.id.as_str(), r)).collect();
 
@@ -172,63 +199,80 @@ pub fn read_xlsx_bytes(
     let mut wb = Workbook::empty();
 
     // 3. Parse theme + styles.
-    let palette = match archive.get(&theme_path) {
-        Some(raw) => ColorPalette::from_theme_xml(raw),
+    let palette = match read_part(&theme_path, &mut buffered_cache, &mut budget)? {
+        Some(raw) => ColorPalette::from_theme_xml(&raw),
         None => ColorPalette::default(),
     };
-    let stylesheet = match archive.get(&styles_path) {
-        Some(raw) => parse_styles_xml(raw, palette, &mut wb.styles)?,
+    let stylesheet = match read_part(&styles_path, &mut buffered_cache, &mut budget)? {
+        Some(raw) => parse_styles_xml(&raw, palette, &mut wb.styles)?,
         None => ParsedStylesheet {
             palette,
             ..ParsedStylesheet::default()
         },
     };
 
-    // 4. Parse `sharedStrings.xml` (respecting ReoGrid `NOTICE.md` 2026-12-22 rules).
-    let sst: Vec<SharedStringEntry> = match archive.get(&sst_path) {
-        Some(raw) => parse_shared_strings_xml(raw, &stylesheet.palette)?,
+    // 4. Stream-parse `sharedStrings.xml` without materializing the full XML in RAM,
+    //    charging the archive-wide cumulative decompression budget.
+    let sst: Vec<SharedStringEntry> = match pkg
+        .stream_entry(&sst_path, &budget)
+        .map_err(map_opc_err)?
+    {
+        Some(stream) => {
+            let mut buf_reader = BufReader::with_capacity(64 * 1024, stream);
+            let res = parse_shared_strings_xml_reader(&mut buf_reader, &stylesheet.palette);
+            let mut stream = buf_reader.into_inner();
+            if let Some(opc_err) = stream.take_error() {
+                return Err(map_opc_err(opc_err));
+            }
+            let items = res?;
+            stream.finish().map_err(map_opc_err)?;
+            let (uncomp, comp) = stream.byte_counts();
+            budget.record(uncomp, comp);
+            items
+        }
         None => Vec::new(),
     };
 
     // 5. Parse `xl/metadata.xml` (`XLDAPR` dynamic array indices).
-    let meta_info: ParsedMetadataInfo = match archive.get(&metadata_path) {
-        Some(raw) => parse_metadata_xml(raw)?,
-        None => ParsedMetadataInfo::default(),
-    };
+    let meta_info: ParsedMetadataInfo =
+        match read_part(&metadata_path, &mut buffered_cache, &mut budget)? {
+            Some(raw) => parse_metadata_xml(&raw)?,
+            None => ParsedMetadataInfo::default(),
+        };
 
     // 6. Parse `workbook.xml` (`date1904`, `activeTab`, `<sheets>`, `<definedNames>`, `<extLst>`).
-    let parsed_wb = parse_workbook_xml(workbook_xml)?;
+    let parsed_wb = parse_workbook_xml(&workbook_xml)?;
     wb.date_system_1904 = parsed_wb.date1904;
     wb.unknown_parts.workbook_ext_lst = parsed_wb.ext_lst;
 
-    if let Some(ct) = archive.get("[Content_Types].xml") {
-        wb.unknown_parts.preserved_content_types = ct.to_vec();
+    if let Some(ct) = read_part("[Content_Types].xml", &mut buffered_cache, &mut budget)? {
+        wb.unknown_parts.preserved_content_types = ct;
     }
-    if let Some(wrels) = archive.get(&wb_rels_path) {
-        wb.unknown_parts.preserved_workbook_rels = wrels.to_vec();
+    if let Some(wrels) = read_part(&wb_rels_path, &mut buffered_cache, &mut budget)? {
+        wb.unknown_parts.preserved_workbook_rels = wrels;
     }
 
     // Track which ZIP parts we actively parse & regenerate so every other part in the ZIP
-    // (`xl/charts/*`, `xl/pivotTables/*`, `xl/vbaProject.bin`, `xl/drawings/*`, `xl/metadata.xml`,
-    // `xl/worksheets/_rels/*`, `docProps/*`, `customXml/*`, `.rels`, `[Content_Types].xml`, AND
-    // original `xl/workbook.xml` which is guarded by `written_paths_lower` on export) is preserved
-    // 100% byte-for-byte in `wb.unknown_parts.raw_zip_entries` without duplicating multi-megabyte
-    // worksheet XML in RAM!
+    // is preserved 100% byte-for-byte in `wb.unknown_parts.raw_zip_entries` without duplicating
+    // multi-megabyte worksheet XML in RAM!
     let mut regenerated_keys_lower: HashSet<String> = HashSet::new();
-    if let Some(k) = archive.resolve_key(&styles_path) {
+    if let Some(k) = pkg.resolve_key(&styles_path) {
         regenerated_keys_lower.insert(k.to_ascii_lowercase());
     }
-    if let Some(k) = archive.resolve_key(&sst_path) {
+    if let Some(k) = pkg.resolve_key(&sst_path) {
         regenerated_keys_lower.insert(k.to_ascii_lowercase());
     }
 
+    let xf0_style_id = stylesheet
+        .xf_to_style_id
+        .first()
+        .copied()
+        .filter(|&sid| sid != StyleId::DEFAULT);
+    let xf0_style = xf0_style_id.and_then(|sid| wb.styles.resolve(sid).cloned());
     let mut sidecar = RoundtripSidecar {
         orig_wb_path: Some(workbook_path.clone()),
-        xf0_style_id: stylesheet
-            .xf_to_style_id
-            .first()
-            .copied()
-            .filter(|&sid| sid != StyleId::DEFAULT),
+        xf0_style_id,
+        xf0_style,
         tabs: Vec::with_capacity(parsed_wb.sheets.len()),
         cell_meta: Vec::new(),
     };
@@ -275,12 +319,10 @@ pub fn read_xlsx_bytes(
         }
 
         let target_path = resolve_opc_target(&wb_dir, &rel.target);
-        let Some(sheet_xml) = archive.get(&target_path) else {
+        let Some(actual_key) = pkg.resolve_key(&target_path).map(str::to_string) else {
             return Err(IoError::MissingRequiredPart(target_path));
         };
-        if let Some(actual_key) = archive.resolve_key(&target_path) {
-            regenerated_keys_lower.insert(actual_key.to_ascii_lowercase());
-        }
+        regenerated_keys_lower.insert(actual_key.to_ascii_lowercase());
 
         let rel_target_from_xl = if wb_dir.eq_ignore_ascii_case("xl") {
             rel.target.clone()
@@ -291,8 +333,8 @@ pub fn read_xlsx_bytes(
         };
 
         let sheet_rels_path = rels_path_for(&target_path);
-        let sheet_rels = match archive.get(&sheet_rels_path) {
-            Some(raw) => parse_rels_xml(raw)?,
+        let sheet_rels = match read_part(&sheet_rels_path, &mut buffered_cache, &mut budget)? {
+            Some(raw) => parse_rels_xml(&raw)?,
             None => Vec::new(),
         };
 
@@ -312,8 +354,15 @@ pub fn read_xlsx_bytes(
             zip_path: target_path.clone(),
         });
 
-        parse_worksheet_xml(
-            sheet_xml,
+        let Some(sheet_stream) = pkg
+            .stream_entry(&actual_key, &budget)
+            .map_err(map_opc_err)?
+        else {
+            return Err(IoError::MissingRequiredPart(target_path));
+        };
+        let mut sheet_buf_reader = BufReader::with_capacity(64 * 1024, sheet_stream);
+        let parse_res = parse_worksheet_xml_reader(
+            &mut sheet_buf_reader,
             &sheet_rels,
             &parent_dir(&target_path),
             &mut wb,
@@ -325,9 +374,33 @@ pub fn read_xlsx_bytes(
             &mut next_formula_id,
             &mut all_formulas,
             &mut sidecar.cell_meta,
-        )?;
-        let comments = read_sheet_comments(&parent_dir(&target_path), &sheet_rels, |path| {
-            archive.get(path)
+        );
+        let mut sheet_stream = sheet_buf_reader.into_inner();
+        if let Some(opc_err) = sheet_stream.take_error() {
+            return Err(map_opc_err(opc_err));
+        }
+        parse_res?;
+        sheet_stream.finish().map_err(map_opc_err)?;
+        let (uncomp, comp) = sheet_stream.byte_counts();
+        budget.record(uncomp, comp);
+
+        // Preload comment part referenced by this sheet into `buffered_cache` so `read_sheet_comments`
+        // can inspect it cleanly.
+        let sheet_dir = parent_dir(&target_path);
+        for r in &sheet_rels {
+            if r.rel_type.ends_with("/comments") {
+                let cpath = resolve_opc_target(&sheet_dir, &r.target);
+                let _ = read_part(&cpath, &mut buffered_cache, &mut budget)?;
+            }
+        }
+        let comments = read_sheet_comments(&sheet_dir, &sheet_rels, |path| {
+            let trimmed = path.trim_start_matches('/');
+            buffered_cache.get(trimmed).map(Vec::as_slice).or_else(|| {
+                buffered_cache
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(trimmed))
+                    .map(|(_, v)| v.as_slice())
+            })
         })?;
         if let Some(sheet) = wb.sheet_mut(sid) {
             for ((row, col), comment) in comments {
@@ -386,10 +459,22 @@ pub fn read_xlsx_bytes(
 
     // 8. Populate `wb.unknown_parts.raw_zip_entries` with 100% of untouched ZIP entries byte-for-byte
     //    plus our internal round-trip binding sidecar.
-    for (path, data) in archive.into_entries() {
-        if !regenerated_keys_lower.contains(&path.to_ascii_lowercase()) {
-            wb.unknown_parts.raw_zip_entries.insert(path, data);
+    let all_keys: Vec<String> = pkg.keys().map(str::to_string).collect();
+    for path in all_keys {
+        if regenerated_keys_lower.contains(&path.to_ascii_lowercase()) {
+            continue;
         }
+        let data = if let Some(cached) = buffered_cache.remove(&path) {
+            cached
+        } else if let Some(unpacked) = pkg
+            .read_entry_buffered(&path, &mut budget)
+            .map_err(map_opc_err)?
+        {
+            unpacked
+        } else {
+            continue;
+        };
+        wb.unknown_parts.raw_zip_entries.insert(path, data);
     }
     let sidecar_bytes = encode_roundtrip_sidecar(&sidecar)?;
     wb.unknown_parts
@@ -399,9 +484,26 @@ pub fn read_xlsx_bytes(
     Ok((wb, all_formulas))
 }
 
-fn find_workbook_part_path(archive: &OpcArchive) -> Result<String, IoError> {
-    if let Some(root_rels_raw) = archive.get("_rels/.rels") {
-        let rels = parse_rels_xml(root_rels_raw)?;
+fn find_workbook_part_path_lazy(
+    pkg: &OpcPackage<'_>,
+    cache: &mut HashMap<String, Vec<u8>>,
+    budget: &mut DecompressionBudget,
+) -> Result<String, IoError> {
+    if let Some(canon) = pkg.resolve_key("_rels/.rels") {
+        let root_rels_raw = if let Some(existing) = cache.get(canon) {
+            existing.clone()
+        } else {
+            let data = pkg
+                .read_entry_buffered(canon, budget)
+                .map_err(|e| match e {
+                    OpcError::EncryptedEntry(_) => IoError::Encrypted,
+                    other => IoError::Zip(other),
+                })?
+                .unwrap_or_default();
+            cache.insert(canon.to_string(), data.clone());
+            data
+        };
+        let rels = parse_rels_xml(&root_rels_raw)?;
         for r in &rels {
             if r.rel_type == REL_TYPE_OFFICE_DOCUMENT
                 || r.rel_type == REL_TYPE_OFFICE_DOCUMENT_STRICT
@@ -410,7 +512,7 @@ fn find_workbook_part_path(archive: &OpcArchive) -> Result<String, IoError> {
             }
         }
     }
-    if archive.get("xl/workbook.xml").is_some() {
+    if pkg.contains("xl/workbook.xml") {
         return Ok("xl/workbook.xml".to_string());
     }
     Err(IoError::MissingRequiredPart("xl/workbook.xml".to_string()))
@@ -664,11 +766,11 @@ fn truncate_utf16(s: &str, max_units: usize) -> String {
 /// - Direct concatenation of `<r><t>` runs with **NO synthetic trailing newline**.
 /// - Missing `<sz>` in `<rPr>` leaves `font_size_pt: None` cleanly without panic.
 /// - Skips `<rPh>` (phonetic furigana) and `<phoneticPr>` completely.
-fn parse_shared_strings_xml(
-    bytes: &[u8],
+fn parse_shared_strings_xml_reader<R: BufRead>(
+    src: R,
     palette: &ColorPalette,
 ) -> Result<Vec<SharedStringEntry>, IoError> {
-    let mut reader = Reader::from_reader(bytes);
+    let mut reader = Reader::from_reader(src);
     reader.config_mut().trim_text(false);
 
     let mut items = Vec::new();
@@ -697,8 +799,8 @@ fn parse_shared_strings_xml(
     Ok(items)
 }
 
-pub(super) fn parse_string_item(
-    reader: &mut Reader<&[u8]>,
+pub(super) fn parse_string_item<R: BufRead>(
+    reader: &mut Reader<R>,
     palette: &ColorPalette,
     end_tag: &str,
 ) -> Result<SharedStringEntry, IoError> {
@@ -749,8 +851,8 @@ pub(super) fn parse_string_item(
     })
 }
 
-fn parse_rich_text_run(
-    reader: &mut Reader<&[u8]>,
+fn parse_rich_text_run<R: BufRead>(
+    reader: &mut Reader<R>,
     palette: &ColorPalette,
 ) -> Result<RichTextRun, IoError> {
     let mut run = RichTextRun::default();
@@ -823,8 +925,8 @@ struct ParsedRowCell {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn parse_worksheet_xml(
-    bytes: &[u8],
+fn parse_worksheet_xml_reader<R: BufRead>(
+    src: R,
     sheet_rels: &[OpcRelationship],
     _sheet_dir: &str,
     wb: &mut Workbook,
@@ -837,7 +939,7 @@ fn parse_worksheet_xml(
     all_formulas: &mut Vec<DeferredFormula>,
     preserved_cell_meta: &mut Vec<PreservedCellMeta>,
 ) -> Result<(), IoError> {
-    let mut reader = Reader::from_reader(bytes);
+    let mut reader = Reader::from_reader(src);
     reader.config_mut().trim_text(false);
 
     let hyperlink_targets: HashMap<&str, &str> = sheet_rels
@@ -890,7 +992,9 @@ fn parse_worksheet_xml(
                     preserved_cell_meta,
                 )?,
                 "mergeCells" => parse_merge_cells_section(&mut reader, &mut raw_merge_refs)?,
-                "autoFilter" => parse_auto_filter_section(&mut reader, &e, wb, sheet_id)?,
+                "autoFilter" => {
+                    parse_auto_filter_section(&mut reader, &e, wb, sheet_id, &stylesheet.dxfs)?
+                }
                 "dataValidations" => parse_data_validations_section(&mut reader, wb, sheet_id)?,
                 "conditionalFormatting" => parse_conditional_formatting_section(
                     &mut reader,
@@ -1057,8 +1161,8 @@ pub(crate) fn px_to_excel_col_width(px: u16) -> f64 {
     }
 }
 
-fn parse_sheet_pr(
-    reader: &mut Reader<&[u8]>,
+fn parse_sheet_pr<R: BufRead>(
+    reader: &mut Reader<R>,
     wb: &mut Workbook,
     sheet_id: SheetId,
     palette: &ColorPalette,
@@ -1107,8 +1211,8 @@ fn apply_sheet_pr_child(
     Ok(())
 }
 
-fn parse_sheet_views(
-    reader: &mut Reader<&[u8]>,
+fn parse_sheet_views<R: BufRead>(
+    reader: &mut Reader<R>,
     wb: &mut Workbook,
     sheet_id: SheetId,
 ) -> Result<(), IoError> {
@@ -1181,8 +1285,8 @@ fn apply_sheet_format_pr(
     Ok(())
 }
 
-fn parse_cols_section(
-    reader: &mut Reader<&[u8]>,
+fn parse_cols_section<R: BufRead>(
+    reader: &mut Reader<R>,
     wb: &mut Workbook,
     sheet_id: SheetId,
 ) -> Result<(), IoError> {
@@ -1262,6 +1366,7 @@ fn apply_col_tag(e: &BytesStart<'_>, wb: &mut Workbook, sheet_id: SheetId) -> Re
         explicitly_sized,
         hidden,
         hidden_by_hand: false,
+        hidden_by_filter: false,
         outline_level,
     };
     for c in start_col..=end_col {
@@ -1273,8 +1378,8 @@ fn apply_col_tag(e: &BytesStart<'_>, wb: &mut Workbook, sheet_id: SheetId) -> Re
 }
 
 #[allow(clippy::too_many_arguments)]
-fn parse_sheet_data_section(
-    reader: &mut Reader<&[u8]>,
+fn parse_sheet_data_section<R: BufRead>(
+    reader: &mut Reader<R>,
     wb: &mut Workbook,
     sheet_id: SheetId,
     sst: &[SharedStringEntry],
@@ -1408,7 +1513,8 @@ fn apply_row_metric_attrs(
                 size_px,
                 explicitly_sized,
                 hidden,
-                hidden_by_hand: false,
+                hidden_by_hand: hidden,
+                hidden_by_filter: false,
                 outline_level,
             },
         );
@@ -1416,8 +1522,8 @@ fn apply_row_metric_attrs(
     Ok(())
 }
 
-fn parse_row_cells(
-    reader: &mut Reader<&[u8]>,
+fn parse_row_cells<R: BufRead>(
+    reader: &mut Reader<R>,
     wb: &mut Workbook,
     v_row: u32,
     sst: &[SharedStringEntry],
@@ -1471,8 +1577,8 @@ fn parse_row_cells(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn parse_single_cell(
-    reader: &mut Reader<&[u8]>,
+fn parse_single_cell<R: BufRead>(
+    reader: &mut Reader<R>,
     c_elem: &BytesStart<'_>,
     is_empty_tag: bool,
     wb: &mut Workbook,
@@ -1715,8 +1821,8 @@ fn parse_single_cell(
     })
 }
 
-fn parse_f_tag(
-    reader: &mut Reader<&[u8]>,
+fn parse_f_tag<R: BufRead>(
+    reader: &mut Reader<R>,
     e: &BytesStart<'_>,
     is_empty_tag: bool,
 ) -> Result<Option<ParsedCellFormula>, IoError> {
@@ -2013,8 +2119,8 @@ fn parse_sqref_ranges(sh: &mut SheetStore, sqref: &str) -> Result<Vec<StableRang
     Ok(out)
 }
 
-fn parse_merge_cells_section(
-    reader: &mut Reader<&[u8]>,
+fn parse_merge_cells_section<R: BufRead>(
+    reader: &mut Reader<R>,
     out_merges: &mut Vec<VisualRect>,
 ) -> Result<(), IoError> {
     let mut buf = Vec::new();
@@ -2066,11 +2172,12 @@ fn apply_empty_auto_filter(
     Ok(())
 }
 
-fn parse_auto_filter_section(
-    reader: &mut Reader<&[u8]>,
+fn parse_auto_filter_section<R: BufRead>(
+    reader: &mut Reader<R>,
     start: &BytesStart<'_>,
     wb: &mut Workbook,
     sheet_id: SheetId,
+    dxfs: &[DxfStyle],
 ) -> Result<(), IoError> {
     let Some(ref_str) = attr_local(start, "ref")? else {
         return skip_element(reader, start);
@@ -2105,7 +2212,7 @@ fn parse_auto_filter_section(
                         let _ = sh.cols.try_ensure_len(target_vcol + 1);
                         sh.cols.id_at(target_vcol)
                     };
-                    let kind_opt = parse_filter_column_inner(reader)?;
+                    let kind_opt = parse_filter_column_inner(reader, dxfs)?;
                     if let (Some(cid), Some(kind)) = (cid_opt, kind_opt) {
                         column_filters.push(ColumnFilter { col: cid, kind });
                     }
@@ -2129,8 +2236,9 @@ fn parse_auto_filter_section(
     Ok(())
 }
 
-fn parse_filter_column_inner(
-    reader: &mut Reader<&[u8]>,
+fn parse_filter_column_inner<R: BufRead>(
+    reader: &mut Reader<R>,
+    dxfs: &[DxfStyle],
 ) -> Result<Option<ColumnFilterKind>, IoError> {
     let mut allowed = HashSet::new();
     let mut include_blanks = false;
@@ -2164,6 +2272,27 @@ fn parse_filter_column_inner(
                 "customFilters" => {
                     any = !attr_local(&e, "and")?.is_some_and(|v| parse_xml_bool(&v));
                 }
+                "colorFilter" => {
+                    let cell_color = attr_local(&e, "cellColor")?
+                        .as_deref()
+                        .map(parse_xml_bool)
+                        .unwrap_or(true);
+                    let color_argb = attr_local(&e, "dxfId")?
+                        .and_then(|s| s.trim().parse::<usize>().ok())
+                        .and_then(|id| dxfs.get(id))
+                        .and_then(|dxf| {
+                            if cell_color {
+                                dxf.bg_argb
+                            } else {
+                                dxf.bg_argb.or(dxf.fg_argb)
+                            }
+                        });
+                    kind = Some(ColumnFilterKind::Color {
+                        cell_color,
+                        color_argb,
+                    });
+                    skip_element(reader, &e)?;
+                }
                 _ => skip_element(reader, &e)?,
             },
             Event::Empty(e) => match e.local_name().as_ref() {
@@ -2184,8 +2313,28 @@ fn parse_filter_column_inner(
                         None => ComparisonOperator::Equal,
                         Some(op) => parse_comparison_operator(Some(&op)),
                     },
-                    value: attr_local(&e, "val")?.unwrap_or_default().trim().to_string(),
+                    value: attr_local(&e, "val")?.unwrap_or_default(),
                 }),
+                "colorFilter" => {
+                    let cell_color = attr_local(&e, "cellColor")?
+                        .as_deref()
+                        .map(parse_xml_bool)
+                        .unwrap_or(true);
+                    let color_argb = attr_local(&e, "dxfId")?
+                        .and_then(|s| s.trim().parse::<usize>().ok())
+                        .and_then(|id| dxfs.get(id))
+                        .and_then(|dxf| {
+                            if cell_color {
+                                dxf.bg_argb
+                            } else {
+                                dxf.bg_argb.or(dxf.fg_argb)
+                            }
+                        });
+                    kind = Some(ColumnFilterKind::Color {
+                        cell_color,
+                        color_argb,
+                    });
+                }
                 "top10" => {
                     let flag = |name, default| {
                         attr_local(&e, name).map(|v| v.map_or(default, |v| parse_xml_bool(&v)))
@@ -2234,8 +2383,8 @@ fn parse_filter_column_inner(
     })
 }
 
-fn parse_sort_state_inner(
-    reader: &mut Reader<&[u8]>,
+fn parse_sort_state_inner<R: BufRead>(
+    reader: &mut Reader<R>,
     wb: &mut Workbook,
     sheet_id: SheetId,
     sort_specs: &mut Vec<SortSpec>,
@@ -2291,8 +2440,8 @@ fn apply_sort_condition(
     Ok(())
 }
 
-fn parse_data_validations_section(
-    reader: &mut Reader<&[u8]>,
+fn parse_data_validations_section<R: BufRead>(
+    reader: &mut Reader<R>,
     wb: &mut Workbook,
     sheet_id: SheetId,
 ) -> Result<(), IoError> {
@@ -2348,9 +2497,20 @@ fn take_ext_data_validations(
                 ) {}
                 kept_from = reader.buffer_position() as usize;
             }
+            Event::Empty(e) if e.local_name().as_ref() == "dataValidations" => {
+                rest.extend_from_slice(&raw[kept_from..ext_start]);
+                while !matches!(
+                    reader.read_event().map_err(|e| IoError::Xml(e.to_string()))?,
+                    Event::End(_) | Event::Eof
+                ) {}
+                kept_from = reader.buffer_position() as usize;
+            }
             Event::Start(e) if e.local_name().as_ref() != "extLst" => {
                 has_other = true;
                 skip_element(&mut reader, &e)?;
+            }
+            Event::Empty(e) if e.local_name().as_ref() != "extLst" => {
+                has_other = true;
             }
             Event::Eof => break,
             _ => {}
@@ -2360,8 +2520,8 @@ fn take_ext_data_validations(
     Ok((has_other || kept_from == 0).then_some(rest))
 }
 
-fn parse_single_data_validation(
-    reader: &mut Reader<&[u8]>,
+fn parse_single_data_validation<R: BufRead>(
+    reader: &mut Reader<R>,
     e: &BytesStart<'_>,
     is_empty: bool,
     wb: &mut Workbook,
@@ -2500,8 +2660,8 @@ pub(crate) fn parse_comparison_operator(op: Option<&str>) -> ComparisonOperator 
     }
 }
 
-fn parse_conditional_formatting_section(
-    reader: &mut Reader<&[u8]>,
+fn parse_conditional_formatting_section<R: BufRead>(
+    reader: &mut Reader<R>,
     start: &BytesStart<'_>,
     wb: &mut Workbook,
     sheet_id: SheetId,
@@ -2536,8 +2696,8 @@ fn parse_conditional_formatting_section(
     Ok(())
 }
 
-fn parse_cf_rule(
-    reader: &mut Reader<&[u8]>,
+fn parse_cf_rule<R: BufRead>(
+    reader: &mut Reader<R>,
     e: &BytesStart<'_>,
     is_empty: bool,
     ranges: &[StableRange],
@@ -2706,8 +2866,8 @@ fn parse_cfvo_tag(e: &BytesStart<'_>) -> Result<(CfValueObject, bool), IoError> 
     Ok((obj, gte))
 }
 
-fn parse_color_scale_inner(
-    reader: &mut Reader<&[u8]>,
+fn parse_color_scale_inner<R: BufRead>(
+    reader: &mut Reader<R>,
     palette: &ColorPalette,
 ) -> Result<Option<ConditionalFormatKind>, IoError> {
     let mut cfvos = Vec::new();
@@ -2759,8 +2919,8 @@ fn parse_color_scale_inner(
     }
 }
 
-fn parse_data_bar_inner(
-    reader: &mut Reader<&[u8]>,
+fn parse_data_bar_inner<R: BufRead>(
+    reader: &mut Reader<R>,
     start: &BytesStart<'_>,
     palette: &ColorPalette,
 ) -> Result<Option<ConditionalFormatKind>, IoError> {
@@ -2820,8 +2980,8 @@ fn parse_data_bar_inner(
     }
 }
 
-fn parse_icon_set_inner(
-    reader: &mut Reader<&[u8]>,
+fn parse_icon_set_inner<R: BufRead>(
+    reader: &mut Reader<R>,
     start: &BytesStart<'_>,
 ) -> Result<Option<ConditionalFormatKind>, IoError> {
     let kind = match attr_local(start, "iconSet")?.as_deref() {
@@ -2874,8 +3034,8 @@ fn parse_icon_set_inner(
     }))
 }
 
-fn parse_hyperlinks_section(
-    reader: &mut Reader<&[u8]>,
+fn parse_hyperlinks_section<R: BufRead>(
+    reader: &mut Reader<R>,
     wb: &mut Workbook,
     sheet_id: SheetId,
     hyperlink_targets: &HashMap<&str, &str>,
@@ -3047,8 +3207,8 @@ fn apply_page_setup_tag(
     Ok(())
 }
 
-fn parse_header_footer_section(
-    reader: &mut Reader<&[u8]>,
+fn parse_header_footer_section<R: BufRead>(
+    reader: &mut Reader<R>,
     start: &BytesStart<'_>,
     wb: &mut Workbook,
     sheet_id: SheetId,
@@ -3103,8 +3263,8 @@ fn parse_header_footer_section(
     Ok(())
 }
 
-fn parse_breaks_section(
-    reader: &mut Reader<&[u8]>,
+fn parse_breaks_section<R: BufRead>(
+    reader: &mut Reader<R>,
     end_tag: &str,
     out_breaks: &mut Vec<u32>,
 ) -> Result<(), IoError> {

@@ -2067,8 +2067,8 @@ async fn test_cli_binary_spawn_and_negative_rsws_protocol_inputs()
     let bad_cli = Command::new(bin_path).arg("--unknown-flag").output()?;
     assert!(!bad_cli.status.success());
 
-    // 2. Spawn live CLI process on `127.0.0.1:0` with auto-generated CSPRNG PIN, hit `/health` &
-    //    `/api/rooms/cli_room/info`, then terminate ONLY that child process handle (`D2`).
+    // 2a. Spawn live CLI process on `127.0.0.1:0` with auto-generated CSPRNG PIN and redirected
+    //     non-interactive stdout -> MUST NOT print the auto-generated PIN to stdout/logs.
     struct ChildKillGuard(std::process::Child);
     impl Drop for ChildKillGuard {
         fn drop(&mut self) {
@@ -2078,6 +2078,84 @@ async fn test_cli_binary_spawn_and_negative_rsws_protocol_inputs()
     }
 
     let tmp = TempDirGuard::new("cli-bin")?;
+    {
+        let mut auto_child = ChildKillGuard(
+            Command::new(bin_path)
+                .arg("--bind")
+                .arg("127.0.0.1")
+                .arg("--port")
+                .arg("0")
+                .arg("--room")
+                .arg("cli_room")
+                .arg("--data-dir")
+                .arg(tmp.path().join("cli_data_auto"))
+                .arg("--save-interval-secs")
+                .arg("0")
+                .env_remove("RSPREADSHEET_PIN")
+                .env_remove("RSPREADSHEET_TOKEN")
+                .env_remove("RSPREADSHEET_READ_ONLY_TOKEN")
+                .env_remove("RSPREADSHEET_HMAC_SECRET")
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()?,
+        );
+
+        let auto_stdout = auto_child.0.stdout.take().ok_or("missing child stdout")?;
+        let (auto_addr, auto_banner) = timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || -> Result<(SocketAddr, String), String> {
+                use std::io::{BufRead, BufReader};
+                let mut lines_reader = BufReader::new(auto_stdout);
+                let mut bound_addr: Option<SocketAddr> = None;
+                let mut collected = String::new();
+                let mut line_buf = String::new();
+                for _ in 0..16 {
+                    line_buf.clear();
+                    let n = lines_reader
+                        .read_line(&mut line_buf)
+                        .map_err(|e| e.to_string())?;
+                    if n == 0 {
+                        break;
+                    }
+                    if let Some((_, addr_part)) = line_buf.split_once("listening on ") {
+                        bound_addr = Some(
+                            addr_part
+                                .trim()
+                                .parse::<SocketAddr>()
+                                .map_err(|e| e.to_string())?,
+                        );
+                    }
+                    collected.push_str(&line_buf);
+                    if line_buf.contains("Press Ctrl+C") {
+                        break;
+                    }
+                }
+                let addr =
+                    bound_addr.ok_or_else(|| "CLI did not print bound SocketAddr".to_string())?;
+                Ok((addr, collected))
+            }),
+        )
+        .await???;
+
+        assert!(
+            !auto_banner.contains("6-Digit PIN    :"),
+            "auto-generated PIN must NOT be printed on non-interactive stdout: {auto_banner}"
+        );
+        assert!(
+            auto_banner.contains("suppressed on non-interactive stdout"),
+            "expected non-interactive PIN suppression notice in banner: {auto_banner}"
+        );
+
+        let (st_auto_health, _, _) = raw_http_get(auto_addr, "/health", &[]).await?;
+        assert_eq!(st_auto_health, 200);
+        let (st_auto_unauth, _, _) = raw_http_get(auto_addr, "/api/rooms/cli_room/info", &[]).await?;
+        assert_eq!(st_auto_unauth, 401);
+        drop(auto_child);
+    }
+
+    // 2b. Spawn live CLI process on `127.0.0.1:0` with configured `RSPREADSHEET_PIN` ->
+    //     MUST NOT print the configured PIN to stdout/logs, while accepting it on HTTP/WS.
+    let cli_pin = "482910".to_string();
     let mut child = ChildKillGuard(
         Command::new(bin_path)
             .arg("--bind")
@@ -2090,21 +2168,25 @@ async fn test_cli_binary_spawn_and_negative_rsws_protocol_inputs()
             .arg(tmp.path().join("cli_data"))
             .arg("--save-interval-secs")
             .arg("0")
+            .env("RSPREADSHEET_PIN", &cli_pin)
+            .env_remove("RSPREADSHEET_TOKEN")
+            .env_remove("RSPREADSHEET_READ_ONLY_TOKEN")
+            .env_remove("RSPREADSHEET_HMAC_SECRET")
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()?,
     );
 
     let stdout = child.0.stdout.take().ok_or("missing child stdout")?;
-    let (cli_addr, cli_pin) = timeout(
+    let (cli_addr, cfg_banner) = timeout(
         Duration::from_secs(5),
         tokio::task::spawn_blocking(move || -> Result<(SocketAddr, String), String> {
             use std::io::{BufRead, BufReader};
             let mut lines_reader = BufReader::new(stdout);
             let mut bound_addr: Option<SocketAddr> = None;
-            let mut generated_pin: Option<String> = None;
+            let mut collected = String::new();
             let mut line_buf = String::new();
-            for _ in 0..12 {
+            for _ in 0..16 {
                 line_buf.clear();
                 let n = lines_reader
                     .read_line(&mut line_buf)
@@ -2120,24 +2202,25 @@ async fn test_cli_binary_spawn_and_negative_rsws_protocol_inputs()
                             .map_err(|e| e.to_string())?,
                     );
                 }
-                if let Some((_, pin_part)) = line_buf.split_once("6-Digit PIN    : ") {
-                    if let Some(pin_tok) = pin_part.split_whitespace().next() {
-                        generated_pin = Some(pin_tok.to_string());
-                    }
-                }
-                if bound_addr.is_some() && generated_pin.is_some() {
+                collected.push_str(&line_buf);
+                if line_buf.contains("Press Ctrl+C") {
                     break;
                 }
             }
             let addr = bound_addr.ok_or_else(|| "CLI did not print bound SocketAddr".to_string())?;
-            let pin = generated_pin
-                .ok_or_else(|| "CLI did not print auto-generated 6-digit PIN".to_string())?;
-            Ok((addr, pin))
+            Ok((addr, collected))
         }),
     )
     .await???;
 
-    assert_eq!(cli_pin.len(), 6);
+    assert!(
+        !cfg_banner.contains(&cli_pin),
+        "configured PIN must NEVER be printed to stdout/logs: {cfg_banner}"
+    );
+    assert!(
+        cfg_banner.contains("6-Digit PIN (configured)"),
+        "expected configured PIN auth mode notice in banner: {cfg_banner}"
+    );
 
     let (st_cli_health, _, _) = raw_http_get(cli_addr, "/health", &[]).await?;
     assert_eq!(st_cli_health, 200);
@@ -2507,6 +2590,141 @@ async fn test_new_room_web_wasm_a1_z100_export_and_atomic_save_xlsx_roundtrip()
                 "{label} (recalc={recalc}): Z100 mismatch"
             );
         }
+    }
+
+    Ok(())
+}
+
+/// #62 #2: `RoomManager::new` opening an `.xlsx` with custom `font[0]` (`Times New Roman` 12pt)
+/// must seed `default_style` into the room's `CollabReplica` so a WASM client joining via
+/// `join_room_native` preserves `Times New Roman` 12pt at `font[0]` on `save_xlsx_native()`
+/// (both when the workbook has zero formulas and when it contains formulas).
+#[tokio::test]
+async fn regression_62_2_room_manager_seeds_default_style_for_wasm_join_room()
+-> Result<(), Box<dyn std::error::Error>> {
+    use rspreadsheet_server::RoomManager;
+    use rspreadsheet_wasm::WorkbookEngine;
+    use rspreadsheet_xlsx::OpcWriter;
+
+    let styles_xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <fonts count="1"><font><sz val="12"/><name val="Times New Roman"/></font></fonts>
+  <fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>
+  <borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
+  <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+  <cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs>
+</styleSheet>"#;
+
+    let cases: &[(&str, &[u8])] = &[
+        (
+            "no-formulas",
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1"><c r="A1" s="0" t="inlineStr"><is><t>Header</t></is></c></row>
+  </sheetData>
+</worksheet>"#,
+        ),
+        (
+            "with-formulas",
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1"><c r="A1" s="0"><v>10</v></c><c r="B1" s="0"><f>A1*2</f><v>20</v></c></row>
+  </sheetData>
+</worksheet>"#,
+        ),
+    ];
+
+    for (label, sheet_xml) in cases {
+        let mut opc = OpcWriter::new();
+        opc.add_auto(
+            "[Content_Types].xml",
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>"#,
+        )?;
+        opc.add_auto(
+            "_rels/.rels",
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#,
+        )?;
+        opc.add_auto(
+            "xl/workbook.xml",
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets>
+</workbook>"#,
+        )?;
+        opc.add_auto(
+            "xl/_rels/workbook.xml.rels",
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+</Relationships>"#,
+        )?;
+        opc.add_auto("xl/styles.xml", styles_xml)?;
+        opc.add_auto("xl/worksheets/sheet1.xml", sheet_xml)?;
+        let seed_bytes = opc.finish();
+
+        let dir = TempDirGuard::new(&format!("xf0-{label}"))?;
+        let xlsx_path = dir.path().join("times_new_roman.xlsx");
+        fs::write(&xlsx_path, &seed_bytes)?;
+
+        let manager = RoomManager::new(RoomManagerConfig {
+            data_dir: dir.path().to_path_buf(),
+            fixed_room: Some(FixedRoomConfig {
+                room_id: "default".to_string(),
+                xlsx_path,
+                initial_workbook: None,
+                initial_formulas: Vec::new(),
+            }),
+            auto_create_rooms: false,
+            ..RoomManagerConfig::default()
+        })?;
+
+        let handle = manager.open_existing_room("default").await?;
+        let joined = handle.join_peer(RoomRole::ReadWrite, &[], None).await?;
+        let now = unix_now_ms() as f64;
+        let mut client = WorkbookEngine::join_room_native(
+            "en-US",
+            joined.welcome_frame.assigned_peer_id,
+            &joined.welcome_frame.missing_delta,
+            now,
+        )?;
+
+        client.set_cell_input_native(0, 4, 1, "client-edit", now + 10.0)?;
+        let saved_client = client.save_xlsx_native()?;
+        let zip_client = OpcArchive::read(&saved_client)?;
+        let st_client = std::str::from_utf8(
+            zip_client
+                .get("xl/styles.xml")
+                .ok_or("missing xl/styles.xml in client export")?,
+        )?;
+        assert!(
+            st_client.contains(r#"<font><sz val="12"/><name val="Times New Roman"/></font>"#),
+            "{label}: WASM client joined from server lost Times New Roman 12pt font[0]: {st_client}"
+        );
+
+        let saved_server = handle.export_xlsx_bytes().await?;
+        let zip_server = OpcArchive::read(&saved_server)?;
+        let st_server = std::str::from_utf8(
+            zip_server
+                .get("xl/styles.xml")
+                .ok_or("missing xl/styles.xml in server export")?,
+        )?;
+        assert!(
+            st_server.contains(r#"<font><sz val="12"/><name val="Times New Roman"/></font>"#),
+            "{label}: server export lost Times New Roman 12pt font[0]: {st_server}"
+        );
     }
 
     Ok(())

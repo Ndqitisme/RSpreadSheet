@@ -32,8 +32,8 @@ use rspreadsheet_calc::{
 };
 #[cfg(feature = "collab")]
 use rspreadsheet_collab::{
-    BOOTSTRAP_PEER_ID, CellContent, CollabReplica, CrdtOp, CrdtValue, Hlc, LocalMutation,
-    OpId, OpPayload, StateVector, encode_rsop_delta,
+    BOOTSTRAP_PEER_ID, CellContent, CollabReplica, CrdtOp, CrdtValue, Hlc, LocalMutation, OpId,
+    OpPayload, StateVector,
 };
 use rspreadsheet_layout::{
     CellInkMap, FrameEncoder, RenderFrameInput, SpillOverlayInput, ThemePalette,
@@ -51,7 +51,8 @@ use rspreadsheet_model::{
 use rspreadsheet_xlsx::DeferredFormula;
 use rspreadsheet_xlsx::{
     FormulaExport, FormulaExportSource, LoadOptions, SpreadsheetFileFormat, detect_format_magic,
-    read_csv_streaming, read_xlsx_bytes, write_csv_bytes, write_xlsx_bytes,
+    extract_xf0_style, read_csv_streaming, read_xlsx_bytes, write_csv_bytes,
+    write_xlsx_bytes_with_xf0,
 };
 use wasm_bindgen::prelude::*;
 
@@ -80,6 +81,8 @@ struct BoundFormulaRecord {
     collab_src: String,
     anchored_ast: ExprAst,
     installed_a1: String,
+    /// Preserves legacy single-cell CSE (`<f t="array" ref="C10">` without `XLDAPR`) across export.
+    is_cse_array: bool,
 }
 
 /// Minimum pre-materialized row count per worksheet so empty/small sheets render a complete
@@ -135,11 +138,28 @@ impl ThemeState {
 struct CalcFormulaExportAdapter<'a> {
     wb: &'a Workbook,
     calc: &'a CalcGraph,
+    bound_formulas: &'a HashMap<CellCoord, BoundFormulaRecord>,
 }
 
 impl FormulaExportSource for CalcFormulaExportAdapter<'_> {
-    fn formula_for_cell(&self, _coord: CellCoord, formula_id: FormulaId) -> Option<FormulaExport> {
-        let exp = self.calc.formula_export(self.wb, formula_id)?;
+    fn formula_for_cell(&self, coord: CellCoord, formula_id: FormulaId) -> Option<FormulaExport> {
+        let mut exp = self.calc.formula_export(self.wb, formula_id)?;
+        if !exp.is_dynamic_array
+            && exp.spill_ref.is_none()
+            && self
+                .bound_formulas
+                .get(&coord)
+                .is_some_and(|rec| rec.is_cse_array)
+        {
+            if let Some(sheet) = self.wb.sheet(coord.sheet) {
+                if let (Some(vr), Some(vc)) = (
+                    sheet.rows.index_of(coord.row),
+                    sheet.cols.index_of(coord.col),
+                ) {
+                    exp.spill_ref = Some(rspreadsheet_model::format_a1(vr, vc, false, false));
+                }
+            }
+        }
         Some(FormulaExport {
             xml_formula: exp.xml_formula,
             is_dynamic_array: exp.is_dynamic_array,
@@ -154,7 +174,7 @@ impl FormulaExportSource for CalcFormulaExportAdapter<'_> {
 #[derive(Clone)]
 struct FallbackSnapshot {
     wb: Workbook,
-    formulas: Vec<(CellCoord, String)>,
+    formulas: Vec<(CellCoord, String, bool)>,
 }
 
 #[cfg(not(feature = "collab"))]
@@ -362,6 +382,139 @@ fn try_parse_date(
     Some((serial, Some(format)))
 }
 
+/// Parses a typed time-of-day (`09:30`, `17:45:30`, `8:30 AM`, `2:15:00 PM`) into an Excel
+/// fractional day serial in `[0.0, 1.0)` plus its matching built-in Excel time number format.
+pub(crate) fn try_parse_time(input: &str) -> Option<(f64, Option<AutoFormat>)> {
+    let trimmed = input.trim();
+    if !trimmed.contains(':')
+        || trimmed.contains('/')
+        || trimmed.contains('-')
+        || !trimmed.as_bytes().first().is_some_and(u8::is_ascii_digit)
+    {
+        return None;
+    }
+
+    let bytes = trimmed.as_bytes();
+    let (core, am_pm) = if bytes.len() >= 2 {
+        let tail = &bytes[bytes.len() - 2..];
+        if tail.eq_ignore_ascii_case(b"AM") {
+            (trimmed[..bytes.len() - 2].trim_end(), Some(false))
+        } else if tail.eq_ignore_ascii_case(b"PM") {
+            (trimmed[..bytes.len() - 2].trim_end(), Some(true))
+        } else {
+            (trimmed, None)
+        }
+    } else {
+        (trimmed, None)
+    };
+
+    let mut parts = core.split(':');
+    let h_str = parts.next()?;
+    let m_str = parts.next()?;
+    let s_opt = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+
+    // Require 2-digit minutes on bare `H:MM` so ratios like `16:9` or `4:3` stay plain text.
+    let valid_m_len = if am_pm.is_none() && s_opt.is_none() {
+        m_str.len() == 2
+    } else {
+        (1..=2).contains(&m_str.len())
+    };
+    if h_str.is_empty()
+        || h_str.len() > 2
+        || !valid_m_len
+        || !h_str.bytes().all(|b| b.is_ascii_digit())
+        || !m_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+
+    let h_raw: u32 = h_str.parse().ok()?;
+    let minute: u32 = m_str.parse().ok()?;
+    if minute >= 60 {
+        return None;
+    }
+
+    let hour = match am_pm {
+        Some(is_pm) => {
+            if !(1..=12).contains(&h_raw) {
+                return None;
+            }
+            match (h_raw, is_pm) {
+                (12, false) => 0,
+                (12, true) => 12,
+                (h, true) => h + 12,
+                (h, false) => h,
+            }
+        }
+        None => {
+            if h_raw >= 24 {
+                return None;
+            }
+            h_raw
+        }
+    };
+
+    let has_seconds = s_opt.is_some();
+    let seconds_f64 = match s_opt {
+        None => 0.0,
+        Some(sec_part) => {
+            if sec_part.is_empty() {
+                return None;
+            }
+            let (whole_s, frac_s) = match sec_part.split_once('.') {
+                Some((w, f)) => {
+                    if w.is_empty()
+                        || w.len() > 2
+                        || f.is_empty()
+                        || !w.bytes().all(|b| b.is_ascii_digit())
+                        || !f.bytes().all(|b| b.is_ascii_digit())
+                    {
+                        return None;
+                    }
+                    (w, Some(f))
+                }
+                None => {
+                    if sec_part.len() > 2 || !sec_part.bytes().all(|b| b.is_ascii_digit()) {
+                        return None;
+                    }
+                    (sec_part, None)
+                }
+            };
+            let sec_int: u32 = whole_s.parse().ok()?;
+            if sec_int >= 60 {
+                return None;
+            }
+            let frac = match frac_s {
+                None => 0.0,
+                Some(f) => format!("0.{f}").parse::<f64>().ok()?,
+            };
+            f64::from(sec_int) + frac
+        }
+    };
+
+    let raw = (f64::from(hour) * 3600.0 + f64::from(minute) * 60.0 + seconds_f64) / 86_400.0;
+    let rounded = round_15_significant(raw);
+    let serial = if !rounded.is_finite() || rounded < 0.0 {
+        return None;
+    } else if rounded >= 1.0 {
+        // Keep sub-midnight fractional seconds strictly inside `[0.0, 1.0)` even if 15-digit
+        // rounding would otherwise reach `1.0` (which `date_edit_text` would format as 01/01/1900).
+        0.999_999_999_999_999
+    } else {
+        rounded
+    };
+    let fmt_id = match (am_pm.is_some(), has_seconds) {
+        (true, false) => 18,  // h:mm AM/PM
+        (true, true) => 19,   // h:mm:ss AM/PM
+        (false, false) => 20, // h:mm
+        (false, true) => 21,  // h:mm:ss
+    };
+    Some((serial, Some((fmt_id, None))))
+}
+
 fn is_explicit_text_style(style: &CellStyle) -> bool {
     style.num_fmt_id == 49
         || style
@@ -419,8 +572,9 @@ fn classify_user_input(
         }
     }
 
-    if let Some((value, auto_format)) =
-        try_parse_culture_number(input, culture).or_else(|| try_parse_date(trimmed, culture, date1904))
+    if let Some((value, auto_format)) = try_parse_culture_number(input, culture)
+        .or_else(|| try_parse_date(trimmed, culture, date1904))
+        .or_else(|| try_parse_time(trimmed))
     {
         return ClassifiedCellInput::Number { value, auto_format };
     }
@@ -458,7 +612,9 @@ pub struct WorkbookEngine {
     /// when `recalculate == false`; cleared automatically right before the first recalculation pass
     /// so Excel's own cached spill values never false-trigger `#SPILL!`.
     pending_loaded_spill_ghosts: HashSet<CellCoord>,
-    #[cfg(feature = "collab")]
+    /// Authoritative `cellXfs[0]` (`Normal`) style captured right after `.xlsx` import before CRDT
+    /// rematerialization can re-index `wb.styles`.
+    xf0_style: Option<CellStyle>,
     #[cfg(feature = "collab")]
     collab: CollabReplica,
     /// [`CollabReplica::projection_epoch`] that `bound_formulas` was last attached to.
@@ -518,7 +674,7 @@ impl WorkbookEngine {
             bound_formulas: HashMap::new(),
             retired_formula_remap: HashMap::new(),
             pending_loaded_spill_ghosts: HashSet::new(),
-            #[cfg(feature = "collab")]
+            xf0_style: None,
             #[cfg(feature = "collab")]
             collab,
             #[cfg(feature = "collab")]
@@ -1449,9 +1605,12 @@ impl WorkbookEngine {
             recalculate_on_load: recalculate,
             csv_delimiter_override: None,
             preserve_leading_zeros_in_csv: true,
-            max_uncompressed_bytes: MAX_WASM_INPUT_BYTES,
+            max_uncompressed_bytes: rspreadsheet_xlsx::DEFAULT_MAX_UNCOMPRESSED_BYTES,
         };
         let (mut wb, deferred_formulas) = read_xlsx_bytes(bytes, &opts)?;
+        // Capture `cellXfs[0]` (`Normal`) style BEFORE CRDT bootstrap/rematerialization can
+        // re-index `wb.styles` and invalidate `xf0StyleId`.
+        let xf0_style = extract_xf0_style(&wb);
         ui::fit_rows_to_fonts(&mut wb);
         for sheet in &mut wb.sheets {
             let r = sheet.rows.len().max(MIN_VIEWPORT_GRID_ROWS);
@@ -1533,6 +1692,7 @@ impl WorkbookEngine {
                         collab_src,
                         anchored_ast,
                         installed_a1,
+                        is_cse_array: !df.is_dynamic_array && df.array_ref.is_some(),
                     },
                 );
                 formula_seeds.push(cell_tuple);
@@ -1556,8 +1716,12 @@ impl WorkbookEngine {
         }
 
         #[cfg(feature = "collab")]
-        let collab =
-            Self::bootstrap_collab_with_formulas(&mut wb, &deferred_formulas, &bound_formulas)?;
+        let collab = Self::bootstrap_collab_with_formulas(
+            &mut wb,
+            &deferred_formulas,
+            &bound_formulas,
+            xf0_style.as_ref(),
+        )?;
 
         // Re-attach `FormulaId`s (in case `import_remote_delta` rematerialized `wb`) and either
         // recalculate immediately or restore cached `<v>` spill ghosts for zero-recalc first paint.
@@ -1611,7 +1775,7 @@ impl WorkbookEngine {
             bound_formulas,
             retired_formula_remap: HashMap::new(),
             pending_loaded_spill_ghosts,
-            #[cfg(feature = "collab")]
+            xf0_style,
             #[cfg(feature = "collab")]
             collab,
             #[cfg(feature = "collab")]
@@ -1661,7 +1825,7 @@ impl WorkbookEngine {
             bound_formulas: HashMap::new(),
             retired_formula_remap: HashMap::new(),
             pending_loaded_spill_ghosts: HashSet::new(),
-            #[cfg(feature = "collab")]
+            xf0_style: None,
             #[cfg(feature = "collab")]
             collab,
             #[cfg(feature = "collab")]
@@ -1676,18 +1840,32 @@ impl WorkbookEngine {
         wb: &mut Workbook,
         deferred_formulas: &[DeferredFormula],
         bound_formulas: &HashMap<CellCoord, BoundFormulaRecord>,
+        xf0_style: Option<&CellStyle>,
     ) -> Result<CollabReplica, WasmEngineError> {
         let mut collab = CollabReplica::new(alloc_distinct_peer_id());
         collab.bootstrap_from_workbook(wb, 0);
 
-        if !deferred_formulas.is_empty() {
-            // Deterministically seed formula strings in O(N) under `BOOTSTRAP_PEER_ID = 0` at
-            // `Hlc::new(1, 1, BOOTSTRAP_PEER_ID)` (> `Hlc::BOOTSTRAP`) with 0 `Workbook::clone()`
-            // and 0 local `PeerUndoManager` entries!
+        let custom_xf0 = xf0_style.filter(|st| **st != CellStyle::default());
+        if !deferred_formulas.is_empty() || custom_xf0.is_some() {
+            // Deterministically seed formula strings and custom workbook default style (`xf[0]`)
+            // in O(N) under `BOOTSTRAP_PEER_ID = 0` at `Hlc::new(1, 1, BOOTSTRAP_PEER_ID)`
+            // (> `Hlc::BOOTSTRAP`) with 0 `Workbook::clone()` and 0 local `PeerUndoManager` entries!
             let sv = StateVector::decode(&collab.encode_state_vector())?;
             let mut boot_seq = sv.max_seq_for_peer(BOOTSTRAP_PEER_ID);
             let seed_hlc = Hlc::new(1, 1, BOOTSTRAP_PEER_ID);
-            let mut seed_ops = Vec::with_capacity(deferred_formulas.len());
+            let mut seed_ops =
+                Vec::with_capacity(deferred_formulas.len() + usize::from(custom_xf0.is_some()));
+
+            if let Some(st) = custom_xf0 {
+                boot_seq = boot_seq.saturating_add(1);
+                seed_ops.push(CrdtOp {
+                    id: OpId::new(BOOTSTRAP_PEER_ID, boot_seq),
+                    hlc: seed_hlc,
+                    payload: OpPayload::SetDefaultStyle {
+                        style: Some(st.clone()),
+                    },
+                });
+            }
 
             for df in deferred_formulas {
                 let Some(rec) = bound_formulas.get(&df.coord) else {
@@ -1707,14 +1885,14 @@ impl WorkbookEngine {
                         content: CellContent {
                             value: crdt_val,
                             formula: Some(rec.collab_src.clone()),
+                            is_cse_array: rec.is_cse_array,
                         },
                     },
                 });
             }
 
             if !seed_ops.is_empty() {
-                let formula_seed_delta = encode_rsop_delta(&seed_ops);
-                let _ = collab.import_remote_delta(wb, &formula_seed_delta, 1)?;
+                collab.seed_bootstrap_formula_ops(seed_ops, 1)?;
             }
         }
 
@@ -1726,8 +1904,9 @@ impl WorkbookEngine {
         let adapter = CalcFormulaExportAdapter {
             wb: &self.wb,
             calc: &self.calc,
+            bound_formulas: &self.bound_formulas,
         };
-        let bytes = write_xlsx_bytes(&self.wb, &adapter)?;
+        let bytes = write_xlsx_bytes_with_xf0(&self.wb, &adapter, self.xf0_style.as_ref())?;
         Ok(bytes)
     }
 
@@ -1949,6 +2128,9 @@ impl WorkbookEngine {
             .collab
             .import_remote_delta(&mut self.wb, delta, now_u64)?;
         let applied_ops = self.collab.oplog_len().saturating_sub(oplog_before);
+        if let Some(default_st) = self.collab.default_style() {
+            self.xf0_style = Some(default_st.clone());
+        }
         if applied_ops > 0 || !dirty.is_empty() {
             self.reconcile_formulas_from_collab(&dirty);
             self.rebuild_all_spatials();
@@ -1983,6 +2165,28 @@ impl WorkbookEngine {
         now_u64: u64,
         fallback_bad_formula_to_text: bool,
     ) -> Result<CellCoord, WasmEngineError> {
+        self.apply_single_cell_edit_inner(
+            sheet_id,
+            row,
+            col,
+            input,
+            now_u64,
+            fallback_bad_formula_to_text,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_single_cell_edit_inner(
+        &mut self,
+        sheet_id: SheetId,
+        row: u32,
+        col: u32,
+        input: &str,
+        now_u64: u64,
+        fallback_bad_formula_to_text: bool,
+        is_cse_array: bool,
+    ) -> Result<CellCoord, WasmEngineError> {
         let sheet_count = self.wb.sheets.len();
         let (rid, cid, cur_style_id) = {
             let store = self
@@ -2011,7 +2215,8 @@ impl WorkbookEngine {
         match classified {
             ClassifiedCellInput::Formula(raw_formula) => {
                 match self.bind_formula_with_locale_fallback(coord, &raw_formula, true) {
-                    Ok(rec) => {
+                    Ok(mut rec) => {
+                        rec.is_cse_array = is_cse_array;
                         let fid = rec.fid;
                         #[cfg(feature = "collab")]
                         let collab_src = rec.collab_src.clone();
@@ -2064,15 +2269,29 @@ impl WorkbookEngine {
                                     }
                                 }
                             }
-                            self.collab.try_apply_local_mutation(
-                                &mut self.wb,
+                            let mutation = if is_cse_array {
+                                LocalMutation::SetCellContent {
+                                    sheet: sheet_id,
+                                    row: rid,
+                                    col: cid,
+                                    content: CellContent {
+                                        value: CrdtValue::Empty,
+                                        formula: Some(collab_src),
+                                        is_cse_array: true,
+                                    },
+                                }
+                            } else {
                                 LocalMutation::SetCell {
                                     sheet: sheet_id,
                                     row: rid,
                                     col: cid,
                                     value: CrdtValue::Empty,
                                     formula: Some(collab_src),
-                                },
+                                }
+                            };
+                            self.collab.try_apply_local_mutation(
+                                &mut self.wb,
+                                mutation,
                                 now_u64,
                             )?;
                         }
@@ -2246,6 +2465,7 @@ impl WorkbookEngine {
             collab_src,
             anchored_ast,
             installed_a1,
+            is_cse_array: false,
         })
     }
 
@@ -2478,7 +2698,11 @@ impl WorkbookEngine {
             let Some(source) = self.collab.cell_formula(coord) else {
                 continue;
             };
-            let known = self.bound_formulas.get(&coord).is_some_and(|rec| rec.collab_src == source);
+            let is_cse_array = self.collab.cell_is_cse_array(coord);
+            let known = self
+                .bound_formulas
+                .get(&coord)
+                .is_some_and(|rec| rec.collab_src == source && rec.is_cse_array == is_cse_array);
             if known || !is_encoded_crdt_formula(source) {
                 continue;
             }
@@ -2496,15 +2720,15 @@ impl WorkbookEngine {
             }
 
             let collab_formula = self.collab.cell_formula(coord).map(str::to_string);
+            let collab_is_cse = self.collab.cell_is_cse_array(coord);
             match collab_formula {
                 None => {
                     self.retire_formula_if_present(coord);
                 }
                 Some(collab_owned) => {
-                    let unchanged = self
-                        .bound_formulas
-                        .get(&coord)
-                        .is_some_and(|rec| rec.collab_src == collab_owned);
+                    let unchanged = self.bound_formulas.get(&coord).is_some_and(|rec| {
+                        rec.collab_src == collab_owned && rec.is_cse_array == collab_is_cse
+                    });
                     if !unchanged {
                         self.retire_formula_if_present(coord);
                         if is_encoded_crdt_formula(&collab_owned) {
@@ -2520,6 +2744,7 @@ impl WorkbookEngine {
                                             collab_src: collab_owned,
                                             anchored_ast,
                                             installed_a1: projected_a1,
+                                            is_cse_array: collab_is_cse,
                                         },
                                     );
                                 }
@@ -2535,6 +2760,7 @@ impl WorkbookEngine {
                                 false,
                             ) {
                                 rec.collab_src = collab_owned;
+                                rec.is_cse_array = collab_is_cse;
                                 self.bound_formulas.insert(coord, rec);
                             }
                         }
@@ -2775,7 +3001,7 @@ impl WorkbookEngine {
             let live = self
                 .canonical_formula_for_sheet(coord.sheet, rec.fid)
                 .unwrap_or_else(|| rec.installed_a1.clone());
-            formulas.push((coord, live));
+            formulas.push((coord, live, rec.is_cse_array));
         }
 
         // Strip transient dynamic-array spill ghosts and formula handles from the snapshot
@@ -2819,7 +3045,7 @@ impl WorkbookEngine {
         self.pending_loaded_spill_ghosts.clear();
         self.calc = CalcGraph::with_culture(self.culture);
         self.bound_formulas.clear();
-        for (coord, src) in snap.formulas {
+        for (coord, src, is_cse_array) in snap.formulas {
             let tuple = (coord.sheet, coord.row, coord.col);
             if let Ok(fid) = self.calc.parse_and_bind(&self.wb, tuple, &src) {
                 if let Some(store) = self.wb.sheet_mut(coord.sheet) {
@@ -2838,6 +3064,7 @@ impl WorkbookEngine {
                         collab_src,
                         anchored_ast,
                         installed_a1: src,
+                        is_cse_array,
                     },
                 );
             }

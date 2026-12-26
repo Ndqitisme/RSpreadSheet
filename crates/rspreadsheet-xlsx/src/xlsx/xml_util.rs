@@ -3,6 +3,7 @@
 //! capture (for `<extLst>`).
 
 use std::borrow::Cow;
+use std::io::BufRead;
 
 use quick_xml::Reader;
 use quick_xml::XmlVersion;
@@ -75,8 +76,8 @@ pub fn push_general_ref(r: &BytesRef<'_>, out: &mut String) -> Result<(), IoErro
 /// Reads the full text content of an already-opened element `<tag>...</tag>` (handling
 /// `Event::Text`, `Event::CData`, and `Event::GeneralRef` in `quick-xml 0.43`) up to its matching
 /// closing tag.
-pub fn read_element_text(
-    reader: &mut Reader<&[u8]>,
+pub fn read_element_text<R: BufRead>(
+    reader: &mut Reader<R>,
     start: &BytesStart<'_>,
 ) -> Result<String, IoError> {
     let end_name = start.name();
@@ -146,8 +147,8 @@ pub fn extract_xmlns_bindings(
 
 /// Captures an entire raw XML subtree `<tag ...>...</tag>` verbatim as UTF-8 bytes
 /// (used for lossless round-trip of `<extLst>` at both workbook and worksheet levels).
-pub fn capture_raw_element(
-    reader: &mut Reader<&[u8]>,
+pub fn capture_raw_element<R: BufRead>(
+    reader: &mut Reader<R>,
     start: &BytesStart<'_>,
     is_empty: bool,
 ) -> Result<Vec<u8>, IoError> {
@@ -157,8 +158,8 @@ pub fn capture_raw_element(
 /// Captures `<tag ...>...</tag>` and hoists any needed `xmlns:<prefix>` declarations from
 /// `ancestor_ns` (such as `<workbook>` or `<worksheet>` root tags) directly onto `<tag>` so
 /// `<extLst>` remains 100% self-contained and W3C XML Namespace valid across round-trips.
-pub fn capture_raw_element_with_ns(
-    reader: &mut Reader<&[u8]>,
+pub fn capture_raw_element_with_ns<R: BufRead>(
+    reader: &mut Reader<R>,
     start: &BytesStart<'_>,
     is_empty: bool,
     ancestor_ns: &[(String, String)],
@@ -443,7 +444,10 @@ fn known_openxml_ext_namespace_uri(prefix: &str) -> String {
 }
 
 /// Skips the remainder of an opened element `<tag>...</tag>`.
-pub fn skip_element(reader: &mut Reader<&[u8]>, start: &BytesStart<'_>) -> Result<(), IoError> {
+pub fn skip_element<R: BufRead>(
+    reader: &mut Reader<R>,
+    start: &BytesStart<'_>,
+) -> Result<(), IoError> {
     let mut buf = Vec::new();
     reader
         .read_to_end_into(start.name(), &mut buf)

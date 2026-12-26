@@ -549,7 +549,7 @@ impl WorkbookEngine {
             None => self.paste_clip(&clip, sheet, target, &options, now_ms),
         };
         self.end_edit_group();
-        if clip.cut.is_none() {
+        if clip.cut.is_none() || result.is_err() {
             self.clip = Some(clip);
         }
         result
@@ -1018,8 +1018,8 @@ impl WorkbookEngine {
             for m in &clip.merges {
                 engine.merge_at(sheet, *m, (top, left), now)?;
             }
-            for (coord, text) in formulas {
-                touched.push(engine.write_formula(coord, &text, now)?);
+            for (coord, text, is_cse_array) in formulas {
+                touched.push(engine.write_formula(coord, &text, is_cse_array, now)?);
             }
             Ok(touched)
         })?;
@@ -1043,6 +1043,7 @@ impl WorkbookEngine {
         &mut self,
         coord: CellCoord,
         text: &str,
+        is_cse_array: bool,
         now: u64,
     ) -> Result<CellCoord, WasmEngineError> {
         let at = self
@@ -1052,7 +1053,7 @@ impl WorkbookEngine {
         let Some((row, col)) = at else {
             return Ok(coord);
         };
-        self.apply_single_cell_edit(coord.sheet, row, col, text, now, true)
+        self.apply_single_cell_edit_inner(coord.sheet, row, col, text, now, true, is_cse_array)
     }
 
     fn filled_cells(&self, sheet: u16, rect: VisualRect) -> Vec<CellCoord> {
@@ -1065,7 +1066,7 @@ impl WorkbookEngine {
     }
 
     /// Formulas that change because cells move, with the place each one has afterwards.
-    fn formulas_after_move(&self, moved: &Move) -> Vec<(CellCoord, String)> {
+    fn formulas_after_move(&self, moved: &Move) -> Vec<(CellCoord, String, bool)> {
         let (Some(source), Some(target)) = (self.wb.sheet(moved.from), self.wb.sheet(moved.to))
         else {
             return Vec::new();
@@ -1131,7 +1132,7 @@ impl WorkbookEngine {
             } else {
                 coord
             };
-            out.push((after, self.formula_text(owner, &ast)));
+            out.push((after, self.formula_text(owner, &ast), rec.is_cse_array));
         }
         out
     }
@@ -1208,12 +1209,12 @@ impl WorkbookEngine {
                 }
             });
             if changed {
-                edits.push((coord, self.formula_text(to, &ast)));
+                edits.push((coord, self.formula_text(to, &ast), rec.is_cse_array));
             }
         }
         let mut touched = Vec::with_capacity(edits.len());
-        for (coord, text) in edits {
-            let at = self.write_formula(coord, &text, now)?;
+        for (coord, text, is_cse_array) in edits {
+            let at = self.write_formula(coord, &text, is_cse_array, now)?;
             touched.push((at.sheet, at.row, at.col));
         }
         self.resync_formulas_and_recalc(&touched);
@@ -1349,12 +1350,28 @@ impl WorkbookEngine {
                         if at.rem_euclid(i64::from(span)) != i64::from(first) || !fits {
                             continue;
                         }
-                        let corner = if down {
-                            (place - m.top_row, src.left_col)
+                        let (rel_merge, corner) = if down {
+                            (
+                                VisualRect::normalized(
+                                    0,
+                                    m.left_col,
+                                    m.bottom_row - m.top_row,
+                                    m.right_col,
+                                ),
+                                (place, src.left_col),
+                            )
                         } else {
-                            (src.top_row, place - m.left_col)
+                            (
+                                VisualRect::normalized(
+                                    m.top_row,
+                                    0,
+                                    m.bottom_row,
+                                    m.right_col - m.left_col,
+                                ),
+                                (src.top_row, place),
+                            )
                         };
-                        engine.merge_at(sheet, *m, corner, now)?;
+                        engine.merge_at(sheet, rel_merge, corner, now)?;
                     }
                 }
             }
@@ -1435,7 +1452,12 @@ impl WorkbookEngine {
             store.rows.len()
         };
         let open_ended = selected == 1 || selected >= grid;
-        let limit = if open_ended { room } else { selected };
+        const MAX_OPEN_ENDED_SERIES: u32 = 50_000;
+        let limit = if open_ended {
+            room.min(MAX_OPEN_ENDED_SERIES + 1)
+        } else {
+            selected
+        };
         if open_ended && stop.is_none() {
             return Err(WasmEngineError::SeriesNeedsStop);
         }
@@ -1454,25 +1476,71 @@ impl WorkbookEngine {
             let CellValue::Number(first) = store.get_value_at(row, col) else {
                 continue;
             };
+            if kind == "growth" && open_ended {
+                let stop_val = stop.expect("checked above");
+                if first == 0.0 || step == 1.0 || step == -1.0 {
+                    return Err(WasmEngineError::SeriesNeedsStop);
+                }
+                if step == 0.0 {
+                    // Sequence is `first, 0, 0, ...`: if `stop` lies strictly beyond 0 from
+                    // `first`, 0 can never reach `stop`.
+                    if (first > 0.0 && stop_val < 0.0) || (first < 0.0 && stop_val > 0.0) {
+                        return Err(WasmEngineError::SeriesNeedsStop);
+                    }
+                } else if step > 0.0 && step < 1.0 {
+                    if (first > 0.0 && stop_val <= 0.0) || (first < 0.0 && stop_val >= 0.0) {
+                        return Err(WasmEngineError::SeriesNeedsStop);
+                    }
+                } else if step < 0.0 && step > -1.0 && stop_val == 0.0 {
+                    return Err(WasmEngineError::SeriesNeedsStop);
+                }
+            }
             let passed = |value: f64| {
                 stop.is_some_and(|stop| {
-                    let grows = if kind == "growth" {
-                        step >= 1.0
+                    if kind == "growth" {
+                        if step < 0.0 {
+                            if step.abs() >= 1.0 {
+                                value.abs() > stop.abs()
+                            } else {
+                                value.abs() < stop.abs()
+                            }
+                        } else if step == 0.0 {
+                            if first > 0.0 {
+                                value < stop
+                            } else {
+                                value > stop
+                            }
+                        } else {
+                            let grows = (first >= 0.0 && step >= 1.0)
+                                || (first < 0.0 && step < 1.0);
+                            if grows { value > stop } else { value < stop }
+                        }
+                    } else if step >= 0.0 {
+                        value > stop
                     } else {
-                        step >= 0.0
-                    };
-                    if grows { value > stop } else { value < stop }
+                        value < stop
+                    }
                 })
             };
             let mut values = Vec::new();
             while (values.len() as u32) < limit {
                 let next = stepped(kind, first, step, values.len(), values.last(), date1904);
                 match next.filter(|v| v.is_finite() && !passed(*v)) {
-                    Some(value) => values.push(value),
+                    Some(value) => {
+                        if open_ended && values.last() == Some(&value) {
+                            // Degenerated to a constant (e.g. `step = 0` after step 1 or float
+                            // stagnation). If `value == stop` (e.g. `first=10, step=0, stop=0`),
+                            // we already reached `stop` and can finish cleanly!
+                            if stop == Some(value) {
+                                break;
+                            }
+                            return Err(WasmEngineError::SeriesNeedsStop);
+                        }
+                        values.push(value);
+                    }
                     None => break,
                 }
-                // Without a change from cell to cell the stop value is never reached.
-                if open_ended && values.len() > 1 && values[0] == values[1] {
+                if open_ended && (values.len() as u32) > MAX_OPEN_ENDED_SERIES {
                     return Err(WasmEngineError::SeriesNeedsStop);
                 }
             }
@@ -1493,6 +1561,13 @@ impl WorkbookEngine {
             area.right_col = area.left_col + longest - 1;
         } else if open_ended {
             area.bottom_row = area.top_row + longest - 1;
+        }
+        if self.wb.sheets[sheet as usize]
+            .active_merges()
+            .iter()
+            .any(|(_, m)| m.intersects(area))
+        {
+            return Err(WasmEngineError::MergedCellsInRange);
         }
         self.make_room(sheet, area, now_ms)?;
         self.edit_cells(now_ms, |engine, now| {
@@ -1602,9 +1677,15 @@ fn stepped(
     date1904: bool,
 ) -> Option<f64> {
     let count = n as f64;
-    let by_months = |months: f64| {
+    let by_months = |months: f64| -> Option<f64> {
+        if !months.is_finite() || months.abs() > 1e12 {
+            return None;
+        }
         let (y, m, d, ..) = serial_to_ymdhms(first.floor(), date1904)?;
-        let at = i64::from(y) * 12 + i64::from(m) - 1 + months as i64;
+        let at = i64::from(y)
+            .checked_mul(12)?
+            .checked_add(i64::from(m) - 1)?
+            .checked_add(months as i64)?;
         let (y, m) = (
             i32::try_from(at.div_euclid(12)).ok()?,
             at.rem_euclid(12) as u32 + 1,
@@ -1620,21 +1701,49 @@ fn stepped(
             let Some(&previous) = previous else {
                 return Some(first);
             };
-            let mut day = previous;
-            let mut left = step.trunc().abs() as u32;
-            while left > 0 {
-                day += step.signum();
-                left -= u32::from(!is_weekend(day, date1904));
+            let step_trunc = step.trunc();
+            if !step_trunc.is_finite() || step_trunc.abs() > 1e15 {
+                return None;
             }
-            Some(day)
+            let k = step_trunc as i64;
+            if k == 0 {
+                return Some(previous);
+            }
+            let prev_floor = previous.floor();
+            if !prev_floor.is_finite() || prev_floor.abs() > 1e15 {
+                return None;
+            }
+            let base_day = prev_floor as i64;
+            let frac = previous - prev_floor;
+            let shift = if date1904 { 6i64 } else { 0i64 };
+            // 0 = Sat, 1 = Sun, 2 = Mon, 3 = Tue, 4 = Wed, 5 = Thu, 6 = Fri
+            let dow = base_day.checked_add(shift)?.rem_euclid(7);
+            let target_day = if k > 0 {
+                let (mon, tot) = if dow >= 2 {
+                    let wd = dow - 2;
+                    (base_day.checked_sub(wd)?, wd.checked_add(k)?)
+                } else {
+                    let next_mon = base_day.checked_add(2 - dow)?;
+                    (next_mon, k.checked_sub(1)?)
+                };
+                let weeks = tot.div_euclid(5);
+                let rem = tot.rem_euclid(5);
+                mon.checked_add(weeks.checked_mul(7)?)?.checked_add(rem)?
+            } else {
+                let (mon, tot) = if dow >= 2 {
+                    let wd = dow - 2;
+                    (base_day.checked_sub(wd)?, wd.checked_add(k)?)
+                } else {
+                    let prev_fri = base_day.checked_sub(dow + 1)?;
+                    let prev_mon = prev_fri.checked_sub(4)?;
+                    (prev_mon, 4i64.checked_add(k.checked_add(1)?)?)
+                };
+                let weeks = tot.div_euclid(5);
+                let rem = tot.rem_euclid(5);
+                mon.checked_add(weeks.checked_mul(7)?)?.checked_add(rem)?
+            };
+            Some((target_day as f64) + frac)
         }
         _ => Some(round_15_significant(first + step * count)),
     }
-}
-
-fn is_weekend(serial: f64, date1904: bool) -> bool {
-    // 1904-01-01 (serial 0) was a Friday; serial 1 of the 1900 system shows as a Sunday.
-    let shift = if date1904 { 6 } else { 0 };
-    let day = (serial.floor() as i64 + shift).rem_euclid(7);
-    day == 0 || day == 1
 }

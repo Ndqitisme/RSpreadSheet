@@ -200,6 +200,57 @@ pub(crate) fn anchor_record(
     record
 }
 
+/// Retargets anchored references to `from` inside a copied sheet's record so they point to `to`.
+pub(crate) fn retarget_record_sheet(record: &mut Record, from: SheetId, to: SheetId) {
+    let formulas = match record {
+        Record::ConditionalFormat(rule) => rule.kind.formulas_mut(),
+        Record::DataValidation(rule) => rule.kind.formulas_mut(),
+        Record::DefinedName(name) => {
+            if name.scope == Some(from) {
+                name.scope = Some(to);
+            }
+            vec![&mut name.formula]
+        }
+        Record::Hyperlink(_) => return,
+    };
+    for formula in formulas {
+        *formula = retarget_anchored_formula(formula, from, to);
+    }
+}
+
+fn retarget_anchored_formula(formula: &str, from: SheetId, to: SheetId) -> String {
+    if !formula.contains(MARK) {
+        return formula.to_owned();
+    }
+    let from_str = from.0.to_string();
+    let to_str = to.0.to_string();
+    let mut out = String::with_capacity(formula.len());
+    let mut parts = formula.split(MARK);
+    while let Some(plain) = parts.next() {
+        out.push_str(plain);
+        if let Some(anchor) = parts.next() {
+            out.push(MARK);
+            if anchor.len() >= 3 {
+                let prefix = &anchor[..2];
+                let rest = &anchor[2..];
+                if let Some((sheet_part, tail)) = rest.split_once(',') {
+                    if sheet_part == from_str {
+                        out.push_str(prefix);
+                        out.push_str(&to_str);
+                        out.push(',');
+                        out.push_str(tail);
+                        out.push(MARK);
+                        continue;
+                    }
+                }
+            }
+            out.push_str(anchor);
+            out.push(MARK);
+        }
+    }
+    out
+}
+
 /// Anchors `formula`, written for the cell `base` of `home`. Relative references without a base
 /// (in a defined name) stay as they are, as in Excel.
 fn anchor_formula(

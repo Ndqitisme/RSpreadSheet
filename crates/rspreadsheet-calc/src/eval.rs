@@ -266,6 +266,10 @@ pub struct EvalSession<'a> {
     pub cycle_targets: RefCell<Vec<CellCoord>>,
     /// Freshly evaluated cell values computed earlier in the current recalculation pass.
     pub overlay_values: &'a HashMap<CellCoord, EvalScalar>,
+    /// Optional overlay spill rects computed during read-only hypothetical evaluation
+    /// (e.g. Custom Data Validation); `Some(rect)` overrides the spill bounds of `anchor`,
+    /// `None` indicates `anchor` no longer spills in the overlay (`#SPILL!` or scalar).
+    pub(crate) overlay_spills: Option<&'a HashMap<CellCoord, Option<VisualRect>>>,
     /// Active evaluation call stack for cycle detection when evaluating nested dirty precedents.
     pub active_cells: &'a [CellCoord],
     pub(crate) active_set: Option<&'a HashSet<CellCoord>>,
@@ -2498,6 +2502,21 @@ impl<'a> EvalSession<'a> {
                     if self.is_active_cell(anchor) {
                         self.record_cycle_hit(anchor);
                         return EvalValue::error(CellError::Calc);
+                    }
+                    if let Some(ov_rect) = self.overlay_spills.and_then(|m| m.get(&anchor)) {
+                        if let Some(rect) = *ov_rect {
+                            return EvalValue::Reference(ResolvedRef::single(
+                                SheetTarget::Local(sid),
+                                rect,
+                                false,
+                                false,
+                            ));
+                        }
+                        let anchor_val = self.read_cell_at(&SheetTarget::Local(sid), vr, vc);
+                        if anchor_val == EvalScalar::Error(CellError::Spill) {
+                            return EvalValue::error(CellError::Spill);
+                        }
+                        return EvalValue::error(CellError::Ref);
                     }
                     if let Some(rect) = self.graph.active_spill_rect_for_eval(self.wb, anchor) {
                         return EvalValue::Reference(ResolvedRef::single(

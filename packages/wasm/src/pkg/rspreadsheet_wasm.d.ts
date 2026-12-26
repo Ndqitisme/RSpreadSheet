@@ -98,11 +98,18 @@ export class WorkbookEngine {
      */
     collab_state_vector(): Uint8Array;
     /**
+     * Distinct fill and font colours present in a filter column (cascading across other active
+     * column filters) together with any active colour filter on `col`, returned as JSON:
+     * `{"fills":["#rrggbb",...],"hasNoFill":bool,"fonts":["#rrggbb",...],"hasAutoFont":bool,"active":null|{"cellColor":bool,"color":"#rrggbb"|null}}`.
+     */
+    column_colors(sheet: number, col: number): string;
+    /**
      * `1` ascending, `-1` descending, `0` when the filter column is not sorted.
      */
     column_sort_order(sheet: number, col: number): number;
     /**
-     * Distinct displayed values of a filter column as JSON `FilterValueEntry[]`, unsorted.
+     * Distinct displayed values of a filter column as JSON `FilterValueEntry[]`, unsorted,
+     * cascading across other active column filters (as in Excel).
      */
     column_values(sheet: number, col: number): string;
     /**
@@ -403,6 +410,12 @@ export class WorkbookEngine {
      */
     set_defined_name(sheet: number | null | undefined, name: string, formula: string, comment: string, now_ms: number): void;
     /**
+     * Filters a column by cell fill colour (`cell_color = true`) or font colour
+     * (`cell_color = false`). Pass `color = None` (or `""`) to match cells with no fill /
+     * automatic font colour; otherwise pass a hex colour (`"#RRGGBB"` or `"#AARRGGBB"`).
+     */
+    set_filter_color(sheet: number, col: number, cell_color: boolean, color: string | null | undefined, now_ms: number): void;
+    /**
      * Shows only the rows that meet `rules`, each written as `operator<TAB>value`; `any` joins two
      * comparisons with "or".
      */
@@ -560,6 +573,7 @@ export interface InitOutput {
     readonly workbookengine_collab_import_delta: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly workbookengine_collab_peer_id: (a: number) => number;
     readonly workbookengine_collab_state_vector: (a: number) => [number, number];
+    readonly workbookengine_column_colors: (a: number, b: number, c: number) => [number, number];
     readonly workbookengine_column_sort_order: (a: number, b: number, c: number) => number;
     readonly workbookengine_column_values: (a: number, b: number, c: number) => [number, number];
     readonly workbookengine_conditional_formats: (a: number, b: number, c: number, d: number) => [number, number];
@@ -632,6 +646,7 @@ export interface InitOutput {
     readonly workbookengine_set_conditional_format: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => [number, number, number, number];
     readonly workbookengine_set_data_validation: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number];
     readonly workbookengine_set_defined_name: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number];
+    readonly workbookengine_set_filter_color: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
     readonly workbookengine_set_filter_condition: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
     readonly workbookengine_set_find_matches: (a: number, b: number, c: number, d: number) => void;
     readonly workbookengine_set_freeze: (a: number, b: number, c: number, d: number, e: number) => [number, number];

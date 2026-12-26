@@ -1,6 +1,7 @@
 //! Which rows an AutoFilter shows, and the filter conditions as the user reads and types them.
 
 use std::collections::HashSet;
+use std::fmt::Write as _;
 
 use rspreadsheet_calc::WildcardMatcher;
 use rspreadsheet_locale::serial_to_ymdhms;
@@ -8,7 +9,7 @@ use rspreadsheet_model::{
     AutoFilterState, ColumnFilterKind, ComparisonOperator, FilterCondition,
 };
 
-use super::ui::{JsonFields, SheetEdit, push_json_str, shown_text_at};
+use super::ui::{JsonFields, SheetEdit, push_css_color, push_json_str, shown_text_at};
 use super::*;
 
 /// Names of comparisons in calls from JavaScript, the same as in `<customFilter operator>`.
@@ -49,6 +50,10 @@ pub(crate) enum ColumnTest<'a> {
     Custom {
         tests: Vec<CellTest>,
         any: bool,
+    },
+    Color {
+        cell_color: bool,
+        color_rgb: Option<u32>,
     },
 }
 
@@ -120,7 +125,13 @@ impl CellTest {
 }
 
 impl ColumnTest<'_> {
-    pub(crate) fn passes(&self, value: &CellValue, shown: &str, date1904: bool) -> bool {
+    pub(crate) fn passes(
+        &self,
+        value: &CellValue,
+        style: &CellStyle,
+        shown: &str,
+        date1904: bool,
+    ) -> bool {
         match self {
             Self::Values {
                 allowed,
@@ -147,6 +158,17 @@ impl ColumnTest<'_> {
                 } else {
                     tests.iter().all(|t| t.passes(value, shown))
                 }
+            }
+            Self::Color {
+                cell_color,
+                color_rgb,
+            } => {
+                let actual = if *cell_color {
+                    style.bg_argb
+                } else {
+                    style.fg_argb
+                };
+                actual.map(|c| c & 0x00FF_FFFF) == *color_rgb
             }
         }
     }
@@ -226,6 +248,13 @@ pub(crate) fn column_tests<'a>(
                     (!all.is_empty()).then(|| all.iter().sum::<f64>() / all.len() as f64),
                 )
             }
+            &ColumnFilterKind::Color {
+                cell_color,
+                color_argb,
+            } => ColumnTest::Color {
+                cell_color,
+                color_rgb: color_argb.map(|c| c & 0x00FF_FFFF),
+            },
         };
         out.push((col, test));
     }
@@ -241,7 +270,18 @@ pub(crate) fn row_passes(
 ) -> bool {
     tests.iter().all(|(col, test)| {
         let shown = shown_text_at(wb, culture, store, row, *col);
-        test.passes(&store.get_value_at(row, *col), &shown, wb.date_system_1904)
+        let style_id = store
+            .cell_ids_at(row, *col)
+            .map_or(rspreadsheet_model::StyleId::DEFAULT, |(rid, cid)| {
+                store.get_style(rid, cid)
+            });
+        let style = wb.styles.get(style_id);
+        test.passes(
+            &store.get_value_at(row, *col),
+            style,
+            &shown,
+            wb.date_system_1904,
+        )
     })
 }
 
@@ -274,7 +314,9 @@ impl WorkbookEngine {
             }
             Some(ColumnFilterKind::Average { above: true }) => vec![("aboveAverage", String::new())],
             Some(ColumnFilterKind::Average { above: false }) => vec![("belowAverage", String::new())],
-            Some(ColumnFilterKind::Values { .. }) | None => return String::new(),
+            Some(ColumnFilterKind::Values { .. } | ColumnFilterKind::Color { .. }) | None => {
+                return String::new();
+            }
         };
         let any = matches!(
             self.column_filter(sheet, col),
@@ -305,6 +347,122 @@ impl WorkbookEngine {
         self.filter_kind(sheet, col).name().to_string()
     }
 
+    /// Distinct fill and font colours present in a filter column (cascading across other active
+    /// column filters) together with any active colour filter on `col`, returned as JSON:
+    /// `{"fills":["#rrggbb",...],"hasNoFill":bool,"fonts":["#rrggbb",...],"hasAutoFont":bool,"active":null|{"cellColor":bool,"color":"#rrggbb"|null}}`.
+    #[must_use]
+    pub fn column_colors(&self, sheet: u16, col: u32) -> String {
+        let mut fills: Vec<u32> = Vec::new();
+        let mut fonts: Vec<u32> = Vec::new();
+        let mut has_no_fill = false;
+        let mut has_auto_font = false;
+        if let (Some(rows), Some(store)) = (
+            self.data_rows(sheet),
+            self.wb.sheets.get(sheet as usize),
+        ) {
+            let tests = store
+                .auto_filter
+                .as_ref()
+                .map_or_else(Vec::new, |af| column_tests(store, af, &rows));
+            let other_tests: Vec<&(u32, ColumnTest<'_>)> =
+                tests.iter().filter(|(c, _)| *c != col).collect();
+            for r in rows {
+                let passes_others = other_tests.iter().all(|(c, t)| {
+                    let shown = self.display_at(store, r, *c);
+                    let sid = store
+                        .cell_ids_at(r, *c)
+                        .map_or(rspreadsheet_model::StyleId::DEFAULT, |(rid, cid)| {
+                            store.get_style(rid, cid)
+                        });
+                    t.passes(
+                        &store.get_value_at(r, *c),
+                        self.wb.styles.get(sid),
+                        &shown,
+                        self.wb.date_system_1904,
+                    )
+                });
+                if !passes_others {
+                    continue;
+                }
+                let sid = store
+                    .cell_ids_at(r, col)
+                    .map_or(rspreadsheet_model::StyleId::DEFAULT, |(rid, cid)| {
+                        store.get_style(rid, cid)
+                    });
+                let style = self.wb.styles.get(sid);
+                match style.bg_argb {
+                    Some(c) => fills.push(0xFF00_0000 | (c & 0x00FF_FFFF)),
+                    None => has_no_fill = true,
+                }
+                match style.fg_argb {
+                    Some(c) => fonts.push(0xFF00_0000 | (c & 0x00FF_FFFF)),
+                    None => has_auto_font = true,
+                }
+            }
+        }
+        fills.sort_unstable();
+        fills.dedup();
+        fonts.sort_unstable();
+        fonts.dedup();
+
+        let mut out = String::new();
+        let mut json = JsonFields::open(&mut out);
+        for (name, colors) in [("fills", &fills), ("fonts", &fonts)] {
+            let list = json.key(name);
+            list.push('[');
+            for (i, &argb) in colors.iter().enumerate() {
+                if i > 0 {
+                    list.push(',');
+                }
+                push_css_color(list, argb);
+            }
+            list.push(']');
+        }
+        let _ = write!(json.key("hasNoFill"), "{has_no_fill}");
+        let _ = write!(json.key("hasAutoFont"), "{has_auto_font}");
+        let active_field = json.key("active");
+        match self.column_filter(sheet, col) {
+            Some(&ColumnFilterKind::Color {
+                cell_color,
+                color_argb,
+            }) => {
+                let mut act = JsonFields::open(active_field);
+                let _ = write!(act.key("cellColor"), "{cell_color}");
+                let col_field = act.key("color");
+                match color_argb {
+                    Some(argb) => push_css_color(col_field, argb),
+                    None => col_field.push_str("null"),
+                }
+                act.close();
+            }
+            _ => active_field.push_str("null"),
+        }
+        json.close();
+        out
+    }
+
+    /// Filters a column by cell fill colour (`cell_color = true`) or font colour
+    /// (`cell_color = false`). Pass `color = None` (or `""`) to match cells with no fill /
+    /// automatic font colour; otherwise pass a hex colour (`"#RRGGBB"` or `"#AARRGGBB"`).
+    pub fn set_filter_color(
+        &mut self,
+        sheet: u16,
+        col: u32,
+        cell_color: bool,
+        color: Option<String>,
+        now_ms: f64,
+    ) -> Result<(), JsValue> {
+        let color_argb = match color.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            None => None,
+            Some(hex) => Some(
+                parse_filter_hex_color(hex)
+                    .ok_or_else(|| JsValue::from_str(&WasmEngineError::InvalidFilterValue.to_string()))?,
+            ),
+        };
+        self.set_filter_color_native(sheet, col, cell_color, color_argb, now_ms)
+            .map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
     /// Shows only the rows that meet `rules`, each written as `operator<TAB>value`; `any` joins two
     /// comparisons with "or".
     pub fn set_filter_condition(
@@ -333,6 +491,26 @@ impl WorkbookEngine {
 }
 
 impl WorkbookEngine {
+    pub fn set_filter_color_native(
+        &mut self,
+        sheet: u16,
+        col: u32,
+        cell_color: bool,
+        color_argb: Option<u32>,
+        now_ms: f64,
+    ) -> Result<(), WasmEngineError> {
+        let normalized = color_argb.map(|c| 0xFF00_0000 | (c & 0x00FF_FFFF));
+        self.set_column_filter(
+            sheet,
+            col,
+            Some(ColumnFilterKind::Color {
+                cell_color,
+                color_argb: normalized,
+            }),
+            now_ms,
+        )
+    }
+
     pub fn set_filter_condition_native(
         &mut self,
         sheet: u16,
@@ -364,16 +542,22 @@ impl WorkbookEngine {
                 "aboveAverage" | "belowAverage" => ColumnFilterKind::Average {
                     above: op == "aboveAverage",
                 },
-                _ => ColumnFilterKind::Top {
-                    count: self
-                        .stored_operand(value)
+                "top" | "bottom" | "topPercent" | "bottomPercent" => {
+                    let percent = op.ends_with("Percent");
+                    let bottom = op.starts_with("bottom");
+                    let parsed = self
+                        .stored_operand(value.trim())
                         .parse::<f64>()
                         .ok()
-                        .filter(|n| *n >= 1.0)
-                        .ok_or(WasmEngineError::InvalidFilterCount)?,
-                    percent: op.ends_with("Percent"),
-                    bottom: op.starts_with("bottom"),
-                },
+                        .filter(|n| n.is_finite() && *n >= 1.0 && (!percent || *n <= 100.0))
+                        .ok_or(WasmEngineError::InvalidFilterCount)?;
+                    ColumnFilterKind::Top {
+                        count: parsed,
+                        percent,
+                        bottom,
+                    }
+                }
+                _ => return Err(WasmEngineError::InvalidFilterValue),
             });
         }
         let kind = kind.unwrap_or(ColumnFilterKind::Custom { conditions, any });
@@ -397,10 +581,18 @@ impl WorkbookEngine {
     }
 
     /// Text typed by the user as a filter operand, in the form it is stored in.
+    /// Leading/trailing spaces (such as `" "` or `" abc "`) are preserved verbatim so whitespace
+    /// filters remain distinct from blank cells (`""`).
     fn stored_operand(&self, typed: &str) -> String {
-        match classify_user_input(typed.trim(), &self.culture, self.wb.date_system_1904, false, true) {
+        if typed.is_empty() {
+            return String::new();
+        }
+        if typed != typed.trim() {
+            return typed.to_string();
+        }
+        match classify_user_input(typed, &self.culture, self.wb.date_system_1904, false, true) {
             ClassifiedCellInput::Number { value, .. } => value.to_string(),
-            _ => typed.trim().to_string(),
+            _ => typed.to_string(),
         }
     }
 
@@ -467,6 +659,22 @@ impl WorkbookEngine {
     }
 }
 
+/// Parses `"#RRGGBB"`, `"RRGGBB"`, `"#AARRGGBB"`, or `"AARRGGBB"` into `0xFFRRGGBB`.
+fn parse_filter_hex_color(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    match hex.len() {
+        6 => u32::from_str_radix(hex, 16).ok().map(|rgb| 0xFF00_0000 | rgb),
+        8 => u32::from_str_radix(hex, 16)
+            .ok()
+            .map(|argb| 0xFF00_0000 | (argb & 0x00FF_FFFF)),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -514,5 +722,17 @@ mod tests {
         assert_eq!(top_bound(numbers(), 40.0, true, true), Some(5.0));
         assert_eq!(top_bound(numbers(), 99.0, false, false), Some(1.0));
         assert_eq!(top_bound(Vec::new(), 3.0, false, false), None);
+    }
+
+    #[test]
+    fn parse_filter_hex_color_rejects_plus_sign_and_non_hex() {
+        assert_eq!(parse_filter_hex_color("#FF00AA"), Some(0xFFFF_00AA));
+        assert_eq!(parse_filter_hex_color("112233"), Some(0xFF11_2233));
+        assert_eq!(parse_filter_hex_color("#80AABBCC"), Some(0xFFAA_BBCC));
+        assert_eq!(parse_filter_hex_color("+FF000"), None);
+        assert_eq!(parse_filter_hex_color("+1234567"), None);
+        assert_eq!(parse_filter_hex_color("#+FF000"), None);
+        assert_eq!(parse_filter_hex_color("-FF000"), None);
+        assert_eq!(parse_filter_hex_color("GGGGGG"), None);
     }
 }

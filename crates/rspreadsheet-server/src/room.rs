@@ -33,8 +33,8 @@ use rspreadsheet_model::{
     UnknownPartsStore, VerticalAlign, Workbook,
 };
 use rspreadsheet_xlsx::{
-    DeferredFormula, FormulaExport, LoadOptions, MapFormulaSource, read_xlsx_bytes,
-    write_xlsx_bytes,
+    DeferredFormula, FormulaExport, LoadOptions, MapFormulaSource, extract_xf0_style,
+    read_xlsx_bytes, write_xlsx_bytes_with_xf0,
 };
 use tokio::sync::{Mutex, mpsc};
 
@@ -342,11 +342,13 @@ impl RoomState {
                 (default_new_room_workbook(), Vec::new())
             };
             wb = loaded_wb;
+            let xf0_style = extract_xf0_style(&wb);
             capture_xf0_style_sidecar(&mut wb);
             bootstrap_replica_with_formulas(
                 &mut replica,
                 &mut wb,
                 &deferred,
+                xf0_style.as_ref(),
                 &mut formula_coords,
                 &mut dynamic_array_coords,
                 now_ms,
@@ -646,11 +648,22 @@ impl RoomState {
                 let is_da = self.dynamic_array_coords.contains(&coord)
                     || is_excel365_dynamic_array_formula(&clean)
                     || calc_exp.as_ref().is_some_and(|e| e.is_dynamic_array);
-                let spill_ref = if any_needs_eval {
+                let is_cse = !is_da && self.replica.cell_is_cse_array(coord);
+                let mut spill_ref = if any_needs_eval {
                     calc_exp.and_then(|e| e.spill_ref)
                 } else {
                     None
                 };
+                if is_cse && spill_ref.is_none() {
+                    if let Some(sh) = export_wb.sheet(coord.sheet) {
+                        if let (Some(vr), Some(vc)) =
+                            (sh.rows.index_of(coord.row), sh.cols.index_of(coord.col))
+                        {
+                            spill_ref =
+                                Some(rspreadsheet_model::format_a1(vr, vc, false, false));
+                        }
+                    }
+                }
                 formula_src.insert_coord(
                     coord,
                     FormulaExport {
@@ -691,6 +704,7 @@ fn bootstrap_replica_with_formulas(
     replica: &mut CollabReplica,
     wb: &mut Workbook,
     deferred: &[DeferredFormula],
+    xf0_style: Option<&CellStyle>,
     formula_coords: &mut HashSet<CellCoord>,
     dynamic_array_coords: &mut HashSet<CellCoord>,
     now_ms: u64,
@@ -699,7 +713,8 @@ fn bootstrap_replica_with_formulas(
     formula_coords.clear();
     dynamic_array_coords.clear();
 
-    if deferred.is_empty() {
+    let custom_xf0 = xf0_style.filter(|st| **st != CellStyle::default());
+    if deferred.is_empty() && custom_xf0.is_none() {
         // Fold deterministic bootstrap operations (`BOOTSTRAP_PEER_ID = 0`) into `compacted_base`
         // immediately so `oplog_len()` strictly reflects post-bootstrap client edits (`0` on a
         // clean read-only room, avoiding spurious WAL rewrites on idle eviction).
@@ -712,6 +727,13 @@ fn bootstrap_replica_with_formulas(
     sorted_deferred.sort_by_key(|df| df.coord);
 
     let mut next_boot_seq = snap.state_vector.max_seq_for_peer(BOOTSTRAP_PEER_ID);
+
+    if let Some(st) = custom_xf0 {
+        next_boot_seq = next_boot_seq.saturating_add(1);
+        let oid = OpId::new(BOOTSTRAP_PEER_ID, next_boot_seq);
+        snap.default_style = LwwReg::new(Some(st.clone()), Hlc::BOOTSTRAP, oid);
+        snap.state_vector.mark_seen(oid);
+    }
 
     for df in sorted_deferred {
         let trimmed = df.formula.trim();
@@ -729,9 +751,11 @@ fn bootstrap_replica_with_formulas(
         }
 
         let crdt_formula = format!("={clean_body}");
+        let is_cse_array = !df.is_dynamic_array && df.array_ref.is_some();
         if let Some(reg) = snap.cells.get_mut(&df.coord) {
             if reg.content.origin_op.seq > 0 {
                 reg.content.value.formula = Some(crdt_formula);
+                reg.content.value.is_cse_array = is_cse_array;
             } else {
                 next_boot_seq = next_boot_seq.saturating_add(1);
                 let oid = OpId::new(BOOTSTRAP_PEER_ID, next_boot_seq);
@@ -739,6 +763,7 @@ fn bootstrap_replica_with_formulas(
                     CellContent {
                         value: CrdtValue::Empty,
                         formula: Some(crdt_formula),
+                        is_cse_array,
                     },
                     Hlc::BOOTSTRAP,
                     oid,
@@ -755,6 +780,7 @@ fn bootstrap_replica_with_formulas(
                         CellContent {
                             value: CrdtValue::Empty,
                             formula: Some(crdt_formula),
+                            is_cse_array,
                         },
                         Hlc::BOOTSTRAP,
                         oid,
@@ -1876,19 +1902,22 @@ impl RoomHandle {
     /// Serializes the room's current converged [`Workbook`] into OpenXML `.xlsx` bytes on Tokio's
     /// blocking pool without holding the room mutex across ZIP compression.
     pub async fn export_xlsx_bytes(&self) -> Result<Vec<u8>, ServerError> {
-        let (export_wb, formula_src) = {
+        let (export_wb, formula_src, xf0_override) = {
             let mut guard = self.inner.lock().await;
             guard.last_activity_ms = unix_now_ms();
-            guard.build_export_workbook()
+            let (wb, src) = guard.build_export_workbook();
+            let xf0 = guard.replica.default_style().cloned();
+            (wb, src, xf0)
         };
-        let bytes =
-            tokio::task::spawn_blocking(move || write_xlsx_bytes(&export_wb, &formula_src))
-                .await
-                .map_err(|e| {
-                    ServerError::Io(std::io::Error::other(format!(
-                        "blocking .xlsx export task aborted: {e}"
-                    )))
-                })??;
+        let bytes = tokio::task::spawn_blocking(move || {
+            write_xlsx_bytes_with_xf0(&export_wb, &formula_src, xf0_override.as_ref())
+        })
+        .await
+        .map_err(|e| {
+            ServerError::Io(std::io::Error::other(format!(
+                "blocking .xlsx export task aborted: {e}"
+            )))
+        })??;
         Ok(bytes)
     }
 

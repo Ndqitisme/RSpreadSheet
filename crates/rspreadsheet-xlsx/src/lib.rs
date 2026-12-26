@@ -19,8 +19,9 @@ pub use opc::{
     ZipCompression, sanitize_opc_path,
 };
 pub use xlsx::{
-    ensure_openxml_formula_prefixes, read_xlsx_bytes, strip_openxml_formula_prefixes,
-    translate_shared_formula, write_xlsx_bytes,
+    ensure_openxml_formula_prefixes, extract_xf0_style, read_xlsx_bytes,
+    strip_openxml_formula_prefixes, translate_shared_formula, write_xlsx_bytes,
+    write_xlsx_bytes_with_xf0,
 };
 
 /// Magic bytes of a standard ZIP Local File Header (`PK\x03\x04`).

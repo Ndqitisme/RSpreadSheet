@@ -2598,3 +2598,822 @@ fn rules_come_back_as_excel_wrote_them() {
     }
     assert!(!written.contains("x14:dataValidation"));
 }
+
+#[test]
+fn regression_r1_excel_compat_and_streaming_security() {
+    use rspreadsheet_model::{
+        AutoFilterState, ColumnFilter, ColumnFilterKind, ComparisonOperator,
+        ConditionalFormatKind, ConditionalFormatRule, DxfStyle, FilterCondition, IconSetKind,
+        RuleId, VisualRect,
+    };
+    use rspreadsheet_xlsx::{
+        FormulaExport, IoError, MapFormulaSource, OpcError, ensure_openxml_formula_prefixes,
+        strip_openxml_formula_prefixes,
+    };
+
+    // 1. #32 #1: Drop stale xl/calcChain.xml + rel + [Content_Types].xml override on export
+    {
+        let mut opc = OpcWriter::new();
+        opc.add_auto(
+            "[Content_Types].xml",
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/calcChain.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml"/>
+</Types>"#,
+        )
+        .unwrap();
+        opc.add_auto(
+            "_rels/.rels",
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#,
+        )
+        .unwrap();
+        opc.add_auto(
+            "xl/workbook.xml",
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets>
+</workbook>"#,
+        )
+        .unwrap();
+        opc.add_auto(
+            "xl/_rels/workbook.xml.rels",
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/calcChain" Target="calcChain.xml"/>
+</Relationships>"#,
+        )
+        .unwrap();
+        opc.add_auto(
+            "xl/calcChain.xml",
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><calcChain xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><c r="A3" i="1"/></calcChain>"#,
+        )
+        .unwrap();
+        opc.add_auto(
+            "xl/worksheets/sheet1.xml",
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>10</v></c></row></sheetData></worksheet>"#,
+        )
+        .unwrap();
+        let bytes = opc.finish();
+
+        let (wb, _) = read_xlsx_bytes(&bytes, &LoadOptions::default()).unwrap();
+        let saved = write_xlsx_bytes(&wb, &EmptyFormulaSource).unwrap();
+        let zip = OpcArchive::read(&saved).unwrap();
+        assert!(zip.get("xl/calcChain.xml").is_none(), "calcChain.xml must be dropped");
+        let rels = std::str::from_utf8(zip.get("xl/_rels/workbook.xml.rels").unwrap()).unwrap();
+        assert!(!rels.contains("calcChain"), "calcChain rel must be dropped: {rels}");
+        let ct = std::str::from_utf8(zip.get("[Content_Types].xml").unwrap()).unwrap();
+        assert!(!ct.contains("calcChain"), "calcChain Content_Types override must be dropped: {ct}");
+    }
+
+    // 2. #32 #2: CF <dxf><fill><patternFill><bgColor .../> write + read (both Excel bgColor & legacy solid fgColor)
+    {
+        let mut wb = Workbook::new();
+        wb.sheets[0].ensure_grid_size(3, 1).unwrap();
+        let sr = wb.sheets[0]
+            .stable_range(VisualRect::normalized(0, 0, 2, 0))
+            .unwrap();
+        wb.sheets[0].conditional_formats.push(ConditionalFormatRule {
+            id: RuleId(1),
+            ranges: vec![sr],
+            priority: 1,
+            stop_if_true: false,
+            kind: ConditionalFormatKind::Blanks {
+                blank: true,
+                style: DxfStyle {
+                    bg_argb: Some(0xFFFF_C7CE),
+                    ..DxfStyle::default()
+                },
+            },
+        });
+        let saved = write_xlsx_bytes(&wb, &EmptyFormulaSource).unwrap();
+        let zip = OpcArchive::read(&saved).unwrap();
+        let styles = std::str::from_utf8(zip.get("xl/styles.xml").unwrap()).unwrap();
+        assert!(
+            styles.contains(r#"<fill><patternFill><bgColor rgb="FFFFC7CE"/></patternFill></fill>"#),
+            "CF dxf fill must emit patternFill/bgColor without solid fgColor: {styles}"
+        );
+        let (reloaded, _) = read_xlsx_bytes(&saved, &LoadOptions::default()).unwrap();
+        assert_eq!(
+            reloaded.sheets[0].conditional_formats[0]
+                .kind
+                .style()
+                .and_then(|s| s.bg_argb),
+            Some(0xFFFF_C7CE)
+        );
+
+        // Legacy solid fgColor dxf fill must ALSO still be read!
+        let legacy_styles = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>
+  <fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>
+  <borders count="1"><border/></borders>
+  <cellXfs count="1"><xf/></cellXfs>
+  <dxfs count="1"><dxf><fill><patternFill patternType="solid"><fgColor rgb="FFC6EFCE"/><bgColor indexed="64"/></patternFill></fill></dxf></dxfs>
+</styleSheet>"#;
+        let sheet = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData>
+  <conditionalFormatting sqref="A1"><cfRule type="containsBlanks" dxfId="0" priority="1"><formula>LEN(TRIM(A1))=0</formula></cfRule></conditionalFormatting>
+</worksheet>"#;
+        let legacy_bytes = wrap_minimal_xlsx_archive(sheet, None, Some(legacy_styles.as_bytes()));
+        let (legacy_wb, _) = read_xlsx_bytes(&legacy_bytes, &LoadOptions::default()).unwrap();
+        assert_eq!(
+            legacy_wb.sheets[0].conditional_formats[0]
+                .kind
+                .style()
+                .and_then(|s| s.bg_argb),
+            Some(0xFFC6_EFCE)
+        );
+    }
+
+    // 3. #32 #3: Spilled text cells emit t="str" (not t="s"), and _xleta. prefix write + strip
+    {
+        assert_eq!(
+            ensure_openxml_formula_prefixes("GROUPBY(A2:A5,B2:B5,SUM)"),
+            "_xlfn.GROUPBY(A2:A5,B2:B5,_xleta.SUM)"
+        );
+        assert_eq!(
+            ensure_openxml_formula_prefixes("PIVOTBY(A2:A5,B2:B5,C2:C5,PERCENTOF)"),
+            "_xlfn.PIVOTBY(A2:A5,B2:B5,C2:C5,_xleta.PERCENTOF)"
+        );
+        assert_eq!(
+            strip_openxml_formula_prefixes("_xlfn.GROUPBY(A2:A5,B2:B5,_xleta.SUM)"),
+            "GROUPBY(A2:A5,B2:B5,SUM)"
+        );
+
+        let mut wb = Workbook::new();
+        let s0 = wb.sheets[0].id;
+        let anchor_t = wb.strings.intern("East");
+        let spill_t = wb.strings.intern("West");
+        let (r0, c0) = wb.sheets[0]
+            .set_value_at(0, 0, CellValue::Text(anchor_t))
+            .unwrap();
+        wb.sheets[0]
+            .set_value_at(1, 0, CellValue::Text(spill_t))
+            .unwrap();
+        wb.sheets[0].set_formula(r0, c0, Some(rspreadsheet_model::FormulaId(1)));
+
+        let mut src = MapFormulaSource::new();
+        src.insert_coord(
+            rspreadsheet_model::CellCoord::new(s0, r0, c0),
+            FormulaExport {
+                xml_formula: "GROUPBY(C1:C4,D1:D4,SUM)".to_string(),
+                is_dynamic_array: true,
+                spill_ref: Some("A1:A2".to_string()),
+            },
+        );
+        let saved = write_xlsx_bytes(&wb, &src).unwrap();
+        let zip = OpcArchive::read(&saved).unwrap();
+        let sh = std::str::from_utf8(zip.get("xl/worksheets/sheet1.xml").unwrap()).unwrap();
+        assert!(
+            sh.contains(r#"<c r="A2" t="str"><v>West</v></c>"#),
+            "spilled text cell must use t=\"str\", got: {sh}"
+        );
+        assert!(sh.contains("_xleta.SUM"), "GROUPBY SUM must emit _xleta.SUM: {sh}");
+    }
+
+    // 4. #31 #1 (<colorFilter>), #15 (customFilter whitespace), #19 (unique CF priority), #20 (<iconSet> <cfvo>), #26 (Event::Empty extLst)
+    {
+        let mut wb = Workbook::new();
+        wb.sheets[0].ensure_grid_size(5, 4).unwrap();
+        let col0 = wb.sheets[0].cols.id_at(0).unwrap();
+        let col1 = wb.sheets[0].cols.id_at(1).unwrap();
+        let col2 = wb.sheets[0].cols.id_at(2).unwrap();
+        let col3 = wb.sheets[0].cols.id_at(3).unwrap();
+        let af_range = wb.sheets[0]
+            .stable_range(VisualRect::normalized(0, 0, 4, 3))
+            .unwrap();
+        wb.sheets[0].auto_filter = Some(AutoFilterState {
+            range: af_range,
+            column_filters: vec![
+                ColumnFilter {
+                    col: col0,
+                    kind: ColumnFilterKind::Color {
+                        cell_color: true,
+                        color_argb: Some(0xFFFF_E066),
+                    },
+                },
+                ColumnFilter {
+                    col: col1,
+                    kind: ColumnFilterKind::Color {
+                        cell_color: false,
+                        color_argb: Some(0xFFCC_0000),
+                    },
+                },
+                ColumnFilter {
+                    col: col2,
+                    kind: ColumnFilterKind::Color {
+                        cell_color: true,
+                        color_argb: None,
+                    },
+                },
+                ColumnFilter {
+                    col: col3,
+                    kind: ColumnFilterKind::Custom {
+                        conditions: vec![
+                            FilterCondition {
+                                operator: ComparisonOperator::Equal,
+                                value: " ".to_string(),
+                            },
+                            FilterCondition {
+                                operator: ComparisonOperator::Equal,
+                                value: " abc ".to_string(),
+                            },
+                        ],
+                        any: true,
+                    },
+                },
+            ],
+            sort_specs: Vec::new(),
+        });
+        let cf_range = wb.sheets[0]
+            .stable_range(VisualRect::normalized(0, 0, 4, 0))
+            .unwrap();
+        wb.sheets[0].conditional_formats.push(ConditionalFormatRule {
+            id: RuleId(10),
+            ranges: vec![cf_range],
+            priority: 0,
+            stop_if_true: false,
+            kind: ConditionalFormatKind::Blanks {
+                blank: true,
+                style: DxfStyle::default(),
+            },
+        });
+        wb.sheets[0].conditional_formats.push(ConditionalFormatRule {
+            id: RuleId(20),
+            ranges: vec![cf_range],
+            priority: 0,
+            stop_if_true: false,
+            kind: ConditionalFormatKind::IconSet {
+                kind: IconSetKind::Arrows3,
+                thresholds: Vec::new(),
+                reverse: false,
+                show_value: true,
+            },
+        });
+
+        let saved = write_xlsx_bytes(&wb, &EmptyFormulaSource).unwrap();
+        let zip = OpcArchive::read(&saved).unwrap();
+        let sh = std::str::from_utf8(zip.get("xl/worksheets/sheet1.xml").unwrap()).unwrap();
+        assert!(sh.contains(r#"<colorFilter dxfId="#), "missing colorFilter: {sh}");
+        assert!(sh.contains(r#"cellColor="0""#), "missing font colorFilter cellColor=0: {sh}");
+        assert!(sh.contains(r#"val=" ""#), "single-space customFilter val lost: {sh}");
+        assert!(sh.contains(r#"val=" abc ""#), "padded customFilter val lost: {sh}");
+        assert!(
+            sh.contains(r#"priority="1""#) && sh.contains(r#"priority="2""#),
+            "duplicate/non-positive CF priorities must be normalized to unique positive 1,2: {sh}"
+        );
+        let cfvo_count = sh.matches("<cfvo ").count();
+        assert_eq!(cfvo_count, 3, "3Arrows iconSet with empty thresholds must emit 3 <cfvo> tags: {sh}");
+
+        let (reloaded, _) = read_xlsx_bytes(&saved, &LoadOptions::default()).unwrap();
+        let af_re = reloaded.sheets[0].auto_filter.as_ref().unwrap();
+        assert_eq!(
+            af_re.column_filters[0].kind,
+            ColumnFilterKind::Color {
+                cell_color: true,
+                color_argb: Some(0xFFFF_E066),
+            }
+        );
+        assert_eq!(
+            af_re.column_filters[1].kind,
+            ColumnFilterKind::Color {
+                cell_color: false,
+                color_argb: Some(0xFFCC_0000),
+            }
+        );
+        assert_eq!(
+            af_re.column_filters[2].kind,
+            ColumnFilterKind::Color {
+                cell_color: true,
+                color_argb: None,
+            }
+        );
+        assert_eq!(
+            af_re.column_filters[3].kind,
+            ColumnFilterKind::Custom {
+                conditions: vec![
+                    FilterCondition {
+                        operator: ComparisonOperator::Equal,
+                        value: " ".to_string(),
+                    },
+                    FilterCondition {
+                        operator: ComparisonOperator::Equal,
+                        value: " abc ".to_string(),
+                    },
+                ],
+                any: true,
+            }
+        );
+
+        // #31 #26: take_ext_data_validations preserves sibling <ext> containing only Event::Empty
+        let ext_sheet = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main">
+  <sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData>
+  <extLst>
+    <ext uri="{CCE6A557-97BC-4b89-ADB6-D9C93CAAB3DF}"><x14:dataValidations count="1"><x14:dataValidation type="list" allowBlank="1"><x14:formula1><xm:f>Sheet2!$A$1:$A$2</xm:f></x14:formula1><x14:sqref>A1</x14:sqref></x14:dataValidation></x14:dataValidations></ext>
+    <ext uri="{11111111-2222-3333-4444-555555555555}"><x14:foo/></ext>
+  </extLst>
+</worksheet>"#;
+        let ext_bytes = wrap_minimal_xlsx_archive(ext_sheet, None, None);
+        let (ext_wb, _) = read_xlsx_bytes(&ext_bytes, &LoadOptions::default()).unwrap();
+        let ext_saved = write_xlsx_bytes(&ext_wb, &EmptyFormulaSource).unwrap();
+        let ext_zip = OpcArchive::read(&ext_saved).unwrap();
+        let ext_sh =
+            std::str::from_utf8(ext_zip.get("xl/worksheets/sheet1.xml").unwrap()).unwrap();
+        assert!(
+            ext_sh.contains("x14:foo"),
+            "sibling Event::Empty <ext><x14:foo/></ext> must be preserved: {ext_sh}"
+        );
+    }
+
+    // 5. #32 #6 + #49 #4: Streaming XML enforces cumulative `LoadOptions::max_uncompressed_bytes`,
+    //    blocks single- and multi-sheet zip bombs, and rejects corrupted CRC-32 checksums.
+    {
+        let mut big_sheet = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#,
+        );
+        for r in 1..=3_000u32 {
+            big_sheet.push_str(&format!(
+                r#"<row r="{r}"><c r="A{r}"><v>{r}</v></c><c r="B{r}"><v>{}</v></c></row>"#,
+                r * 2
+            ));
+        }
+        big_sheet.push_str("</sheetData></worksheet>");
+        assert!(big_sheet.len() > 200_000);
+        let big_xlsx = wrap_minimal_xlsx_archive(big_sheet.as_bytes(), None, None);
+
+        // Under default budget (256 MiB), streamed sheet loads cleanly.
+        let (big_wb, _) = read_xlsx_bytes(&big_xlsx, &LoadOptions::default())
+            .expect("streaming XML entry must load cleanly within default uncompressed budget");
+        assert_eq!(big_wb.sheets[0].get_value_at(2999, 1), CellValue::Number(6000.0));
+
+        // Explicit `max_uncompressed_bytes` ceiling (64 KiB < 200 KB XML) MUST be enforced!
+        let small_limit_opts = LoadOptions {
+            max_uncompressed_bytes: 64 * 1024,
+            ..LoadOptions::default()
+        };
+        let limit_err = read_xlsx_bytes(&big_xlsx, &small_limit_opts).unwrap_err();
+        assert!(
+            matches!(limit_err, IoError::Zip(OpcError::DecompressionLimitExceeded { .. })),
+            "streamed sheet exceeding LoadOptions::max_uncompressed_bytes must fail with DecompressionLimitExceeded, got {limit_err:?}"
+        );
+
+        // Zip bomb (20 MiB of spaces compressed into ~20 KB inside sheet1.xml -> > 200x ratio after 16 MiB floor) MUST be rejected!
+        let bomb_payload = vec![b' '; 20 * 1024 * 1024];
+        let bomb_xlsx = wrap_minimal_xlsx_archive(&bomb_payload, None, None);
+        let err = read_xlsx_bytes(&bomb_xlsx, &LoadOptions::default()).unwrap_err();
+        assert!(
+            matches!(err, IoError::Zip(OpcError::DecompressionLimitExceeded { .. })),
+            "20 MiB whitespace zip bomb must be rejected with DecompressionLimitExceeded, got {err:?}"
+        );
+
+        // Corrupt CRC-32 inside streamed sheet1.xml MUST be rejected!
+        let mut bad_crc_xlsx = big_xlsx.clone();
+        if let Some(pos) = bad_crc_xlsx
+            .windows(4)
+            .rposition(|w| w == [0x50, 0x4B, 0x01, 0x02])
+        {
+            bad_crc_xlsx[pos + 16] ^= 0xFF;
+        }
+        let crc_err = read_xlsx_bytes(&bad_crc_xlsx, &LoadOptions::default()).unwrap_err();
+        assert!(
+            matches!(crc_err, IoError::Zip(OpcError::Crc32Mismatch { .. })),
+            "corrupted CRC-32 on streamed sheet must fail with Crc32Mismatch, got {crc_err:?}"
+        );
+    }
+}
+
+#[test]
+fn regression_r2_colorfilter_dxfs_auto_font_zipbomb_and_hidden_by_hand() {
+    use rspreadsheet_model::{
+        AutoFilterState, ColumnFilter, ColumnFilterKind, ConditionalFormatKind,
+        ConditionalFormatRule, DxfStyle, RuleId, StableRange, VisualRect,
+    };
+
+    // 1. #50 #1 + #2 + #49 #6: All 4 <colorFilter> modes emit mandatory dxfId with Excel <fill><patternFill>
+    //    semantics, while CF keeps <patternFill><bgColor rgb="..."/> untouched (#32 #2).
+    {
+        let mut wb = Workbook::new();
+        let s0 = wb.sheets[0].id;
+        {
+            let sh = wb.sheet_mut(s0).unwrap();
+            sh.ensure_grid_size(6, 5).unwrap();
+            for c in 0..4u32 {
+                let (r0, cc) = sh.ensure_cell_ids(0, c).unwrap();
+                sh.set_value(r0, cc, CellValue::Number((c + 1) as f64));
+            }
+            let r_start = sh.rows.id_at(0).unwrap();
+            let r_end = sh.rows.id_at(5).unwrap();
+            let c0 = sh.cols.id_at(0).unwrap();
+            let c1 = sh.cols.id_at(1).unwrap();
+            let c2 = sh.cols.id_at(2).unwrap();
+            let c3 = sh.cols.id_at(3).unwrap();
+            sh.auto_filter = Some(AutoFilterState {
+                range: StableRange::new(r_start, c0, r_end, c3),
+                column_filters: vec![
+                    ColumnFilter {
+                        col: c0,
+                        kind: ColumnFilterKind::Color {
+                            cell_color: true,
+                            color_argb: Some(0xFFFF_FF00),
+                        },
+                    },
+                    ColumnFilter {
+                        col: c1,
+                        kind: ColumnFilterKind::Color {
+                            cell_color: false,
+                            color_argb: Some(0xFFFF_0000),
+                        },
+                    },
+                    ColumnFilter {
+                        col: c2,
+                        kind: ColumnFilterKind::Color {
+                            cell_color: true,
+                            color_argb: None,
+                        },
+                    },
+                    ColumnFilter {
+                        col: c3,
+                        kind: ColumnFilterKind::Color {
+                            cell_color: false,
+                            color_argb: None,
+                        },
+                    },
+                ],
+                sort_specs: Vec::new(),
+            });
+            let cf_range = sh.stable_range(VisualRect::normalized(1, 0, 5, 0)).unwrap();
+            sh.conditional_formats.push(ConditionalFormatRule {
+                id: RuleId(1),
+                ranges: vec![cf_range],
+                priority: 1,
+                stop_if_true: false,
+                kind: ConditionalFormatKind::Blanks {
+                    blank: true,
+                    style: DxfStyle {
+                        bg_argb: Some(0xFFFF_C7CE),
+                        ..DxfStyle::default()
+                    },
+                },
+            });
+        }
+
+        let saved = write_xlsx_bytes(&wb, &EmptyFormulaSource).unwrap();
+        let zip = OpcArchive::read(&saved).unwrap();
+        let sh_xml = std::str::from_utf8(zip.get("xl/worksheets/sheet1.xml").unwrap()).unwrap();
+        let st_xml = std::str::from_utf8(zip.get("xl/styles.xml").unwrap()).unwrap();
+
+        // Every one of the 4 <colorFilter> tags must carry a `dxfId`.
+        assert_eq!(sh_xml.matches("<colorFilter ").count(), 4, "{sh_xml}");
+        assert_eq!(sh_xml.matches("<colorFilter dxfId=").count(), 4, "{sh_xml}");
+
+        // CF keeps <patternFill><bgColor rgb="FFFFC7CE"/></patternFill> without patternType="solid".
+        assert!(
+            st_xml.contains(r#"<patternFill><bgColor rgb="FFFFC7CE"/></patternFill>"#),
+            "CF dxf must keep bgColor-only patternFill: {st_xml}"
+        );
+        // CellColor & FontColor use patternType="solid" with fgColor + white bgColor.
+        assert!(
+            st_xml.contains(
+                r#"<patternFill patternType="solid"><fgColor rgb="FFFFFF00"/><bgColor rgb="FFFFFFFF"/></patternFill>"#
+            ),
+            "CellColor dxf mismatch: {st_xml}"
+        );
+        assert!(
+            st_xml.contains(
+                r#"<patternFill patternType="solid"><fgColor rgb="FFFF0000"/><bgColor rgb="FFFFFFFF"/></patternFill>"#
+            ),
+            "FontColor dxf must live in <fill><patternFill patternType=\"solid\">: {st_xml}"
+        );
+        // No Fill & Auto Font emit Excel-compliant dxfs.
+        assert!(
+            st_xml.contains(
+                r#"<patternFill patternType="none"><fgColor indexed="64"/><bgColor indexed="65"/></patternFill>"#
+            ),
+            "NoFill dxf mismatch: {st_xml}"
+        );
+        assert!(
+            st_xml.contains(
+                r#"<patternFill patternType="solid"><fgColor auto="1"/><bgColor indexed="65"/></patternFill>"#
+            ),
+            "AutoFont dxf mismatch: {st_xml}"
+        );
+
+        let (reloaded, _) = read_xlsx_bytes(&saved, &LoadOptions::default()).unwrap();
+        let af = reloaded.sheets[0].auto_filter.as_ref().unwrap();
+        assert_eq!(af.column_filters.len(), 4);
+        assert_eq!(
+            af.column_filters[0].kind,
+            ColumnFilterKind::Color {
+                cell_color: true,
+                color_argb: Some(0xFFFF_FF00),
+            }
+        );
+        assert_eq!(
+            af.column_filters[1].kind,
+            ColumnFilterKind::Color {
+                cell_color: false,
+                color_argb: Some(0xFFFF_0000),
+            }
+        );
+        assert_eq!(
+            af.column_filters[2].kind,
+            ColumnFilterKind::Color {
+                cell_color: true,
+                color_argb: None,
+            }
+        );
+        assert_eq!(
+            af.column_filters[3].kind,
+            ColumnFilterKind::Color {
+                cell_color: false,
+                color_argb: None,
+            }
+        );
+        assert_eq!(
+            reloaded.sheets[0].conditional_formats[0]
+                .kind
+                .style()
+                .unwrap()
+                .bg_argb,
+            Some(0xFFFF_C7CE)
+        );
+    }
+
+    // 2. #49 #6 + #50 #2 + #50 #3: Solid dxf prefers fgColor over bgColor; third-party <font>
+    //    colorFilter fallback works; <font><color theme="1"/></font> maps to automatic None.
+    {
+        let styles = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <fonts count="3">
+    <font><sz val="11"/><color theme="1"/><name val="Calibri"/></font>
+    <font><sz val="11"/><color rgb="FF000000"/><name val="Calibri"/></font>
+    <font><sz val="11"/><color theme="1" tint="0.5"/><name val="Calibri"/></font>
+  </fonts>
+  <fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>
+  <borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
+  <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+  <cellXfs count="3">
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
+    <xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/>
+    <xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0" applyFont="1"/>
+  </cellXfs>
+  <dxfs count="2">
+    <dxf><fill><patternFill patternType="solid"><fgColor rgb="FFFF0000"/><bgColor rgb="FFFFFFFF"/></patternFill></fill></dxf>
+    <dxf><font><color rgb="FF00AA00"/></font></dxf>
+  </dxfs>
+</styleSheet>"#;
+        let sheet = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1"><c r="A1" s="0"><v>1</v></c><c r="B1" s="1"><v>2</v></c><c r="C1" s="2"><v>3</v></c></row>
+    <row r="6" hidden="1"><c r="A6"><v>100</v></c></row>
+  </sheetData>
+  <autoFilter ref="A1:B2">
+    <filterColumn colId="0"><colorFilter dxfId="0"/></filterColumn>
+    <filterColumn colId="1"><colorFilter dxfId="1" cellColor="0"/></filterColumn>
+  </autoFilter>
+  <conditionalFormatting sqref="A1">
+    <cfRule type="cellIs" dxfId="0" priority="1" operator="greaterThan"><formula>0</formula></cfRule>
+  </conditionalFormatting>
+</worksheet>"#;
+        let bytes = wrap_minimal_xlsx_archive(sheet, None, Some(styles));
+        let (wb, _) = read_xlsx_bytes(&bytes, &LoadOptions::default()).unwrap();
+        let sh = &wb.sheets[0];
+
+        // Untinted theme="1" font is automatic (`None`), explicit rgb="FF000000" stays Some(black), tinted theme="1" stays Some(gray).
+        let s_auto = wb.styles.get(sh.get_style(sh.rows.id_at(0).unwrap(), sh.cols.id_at(0).unwrap()));
+        let s_black = wb.styles.get(sh.get_style(sh.rows.id_at(0).unwrap(), sh.cols.id_at(1).unwrap()));
+        let s_tinted = wb.styles.get(sh.get_style(sh.rows.id_at(0).unwrap(), sh.cols.id_at(2).unwrap()));
+        assert_eq!(s_auto.fg_argb, None, "untinted theme=1 font must resolve to automatic None");
+        assert_eq!(s_black.fg_argb, Some(0xFF00_0000), "explicit rgb=FF000000 must stay black");
+        assert!(s_tinted.fg_argb.is_some(), "tinted theme=1 font must resolve to tinted color");
+
+        // Solid dxf resolves fgColor (red), NOT bgColor (white).
+        assert_eq!(sh.conditional_formats[0].kind.style().unwrap().bg_argb, Some(0xFFFF_0000));
+        let af = sh.auto_filter.as_ref().unwrap();
+        assert_eq!(
+            af.column_filters[0].kind,
+            ColumnFilterKind::Color {
+                cell_color: true,
+                color_argb: Some(0xFFFF_0000),
+            }
+        );
+        assert_eq!(
+            af.column_filters[1].kind,
+            ColumnFilterKind::Color {
+                cell_color: false,
+                color_argb: Some(0xFF00_AA00),
+            }
+        );
+
+        // #49 #5: hidden row starts with hidden_by_hand = true so rows outside AF stay manual.
+        let r6 = sh.rows.id_at(5).unwrap();
+        let m6 = sh.rows.metric_of(r6);
+        assert!(m6.hidden && m6.hidden_by_hand && !m6.hidden_by_filter);
+    }
+
+    // 3. #49 #4: Multi-sheet zip-bomb (12 sheets x 15 MiB spaces < 16 MiB per-sheet floor) MUST
+    //    be rejected both by cumulative max_uncompressed_bytes AND by cumulative expansion ratio.
+    {
+        let mut opc = OpcWriter::new();
+        let mut ct = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>"#,
+        );
+        let mut wb_xml = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>"#,
+        );
+        let mut wb_rels = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+        );
+        let mut sheet_bomb = String::with_capacity(15 * 1024 * 1024 + 256);
+        sheet_bomb.push_str(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#);
+        sheet_bomb.extend(std::iter::repeat_n(' ', 15 * 1024 * 1024));
+        sheet_bomb.push_str("</sheetData></worksheet>");
+
+        for i in 1..=12u32 {
+            ct.push_str(&format!(
+                r#"<Override PartName="/xl/worksheets/sheet{i}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>"#
+            ));
+            wb_xml.push_str(&format!(
+                r#"<sheet name="S{i}" sheetId="{i}" r:id="rId{i}"/>"#
+            ));
+            wb_rels.push_str(&format!(
+                r#"<Relationship Id="rId{i}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{i}.xml"/>"#
+            ));
+            opc.add_auto(&format!("xl/worksheets/sheet{i}.xml"), sheet_bomb.as_bytes())
+                .unwrap();
+        }
+        ct.push_str("</Types>");
+        wb_xml.push_str("</sheets></workbook>");
+        wb_rels.push_str("</Relationships>");
+        opc.add_auto("[Content_Types].xml", ct.as_bytes()).unwrap();
+        opc.add_auto(
+            "_rels/.rels",
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+        )
+        .unwrap();
+        opc.add_auto("xl/workbook.xml", wb_xml.as_bytes()).unwrap();
+        opc.add_auto("xl/_rels/workbook.xml.rels", wb_rels.as_bytes())
+            .unwrap();
+        let bomb_bytes = opc.finish();
+
+        // Rejected under 32 MiB budget.
+        let err_budget = read_xlsx_bytes(
+            &bomb_bytes,
+            &LoadOptions {
+                max_uncompressed_bytes: 32 * 1024 * 1024,
+                ..LoadOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_budget, IoError::Zip(OpcError::DecompressionLimitExceeded { .. })),
+            "multi-sheet zip bomb must fail 32 MiB ceiling, got {err_budget:?}"
+        );
+
+        // ALSO rejected even under a huge 512 MiB budget because cumulative ratio > 200x after 16 MiB!
+        let err_ratio = read_xlsx_bytes(
+            &bomb_bytes,
+            &LoadOptions {
+                max_uncompressed_bytes: 512 * 1024 * 1024,
+                ..LoadOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_ratio, IoError::Zip(OpcError::DecompressionLimitExceeded { .. })),
+            "multi-sheet zip bomb must fail cumulative expansion ratio guard, got {err_ratio:?}"
+        );
+    }
+}
+
+/// #62 #5: `OpcPackage::read_entry_buffered` (and `OpcArchive::read_with_limit`) must clamp
+/// DEFLATE output at `declared_uncomp.min(remaining_budget)` so an entry that lies about a tiny
+/// uncompressed size (`uncomp_size = 10` for a 4 MiB payload) aborts immediately with
+/// `DecompressionLimitExceeded` rather than allocating 4 MiB and returning `SizeMismatch`.
+#[test]
+fn regression_62_5_read_entry_buffered_clamps_lying_declared_uncomp_size() {
+    let mut opc = OpcWriter::new();
+    opc.add_auto(
+        "[Content_Types].xml",
+        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>"#,
+    )
+    .unwrap();
+    opc.add_auto(
+        "_rels/.rels",
+        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#,
+    )
+    .unwrap();
+    opc.add_auto(
+        "xl/workbook.xml",
+        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets>
+</workbook>"#,
+    )
+    .unwrap();
+    opc.add_auto(
+        "xl/_rels/workbook.xml.rels",
+        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"#,
+    )
+    .unwrap();
+    opc.add_auto(
+        "xl/worksheets/sheet1.xml",
+        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>"#,
+    )
+    .unwrap();
+    // Valid 0-byte deflated entry must still round-trip cleanly with `max_output == 0`.
+    opc.add_entry("xl/empty_valid.bin", &[], ZipCompression::Deflate)
+        .unwrap();
+    let valid_bytes = opc.finish();
+    let valid_archive = OpcArchive::read(&valid_bytes).unwrap();
+    assert_eq!(valid_archive.get("xl/empty_valid.bin"), Some(&[][..]));
+    let (wb_ok, _) = read_xlsx_bytes(&valid_bytes, &LoadOptions::default()).unwrap();
+    assert_eq!(
+        wb_ok
+            .unknown_parts
+            .raw_zip_entries
+            .get("xl/empty_valid.bin")
+            .map(Vec::as_slice),
+        Some(&[][..])
+    );
+
+    // Now craft a package with an unknown buffered entry whose payload decompresses to 4 MiB
+    // while both its Local File Header and Central Directory lie `uncomp_size = 10`.
+    let mut lied_opc = OpcWriter::new();
+    for (k, v) in valid_archive.entries() {
+        lied_opc.add_auto(k, v).unwrap();
+    }
+    let big_payload = vec![0u8; 4 * 1024 * 1024];
+    lied_opc
+        .add_entry("xl/custom_lied.bin", &big_payload, ZipCompression::Deflate)
+        .unwrap();
+    let mut lied_zip = lied_opc.finish();
+
+    let target_name = b"xl/custom_lied.bin";
+    let mut patched_lfh = 0usize;
+    let mut patched_cd = 0usize;
+    for i in 0..lied_zip.len().saturating_sub(46) {
+        if lied_zip[i..i + 4] == 0x0403_4B50u32.to_le_bytes() {
+            let nlen = u16::from_le_bytes([lied_zip[i + 26], lied_zip[i + 27]]) as usize;
+            if nlen == target_name.len() && &lied_zip[i + 30..i + 30 + nlen] == target_name {
+                lied_zip[i + 22..i + 26].copy_from_slice(&10u32.to_le_bytes());
+                patched_lfh += 1;
+            }
+        } else if lied_zip[i..i + 4] == 0x0201_4B50u32.to_le_bytes() {
+            let nlen = u16::from_le_bytes([lied_zip[i + 28], lied_zip[i + 29]]) as usize;
+            if nlen == target_name.len() && &lied_zip[i + 46..i + 46 + nlen] == target_name {
+                lied_zip[i + 24..i + 28].copy_from_slice(&10u32.to_le_bytes());
+                patched_cd += 1;
+            }
+        }
+    }
+    assert_eq!(patched_lfh, 1);
+    assert_eq!(patched_cd, 1);
+
+    // Both `read_xlsx_bytes` (via `OpcPackage::read_entry_buffered`) and `OpcArchive::read_with_limit`
+    // under the full 256 MiB ceiling must reject at the declared 10-byte cap with
+    // `DecompressionLimitExceeded` (not `SizeMismatch { actual: 4_194_304 }`)!
+    let err_pkg = read_xlsx_bytes(&lied_zip, &LoadOptions::default()).unwrap_err();
+    assert!(
+        matches!(
+            err_pkg,
+            IoError::Zip(OpcError::DecompressionLimitExceeded { ref entry, .. })
+                if entry == "xl/custom_lied.bin"
+        ),
+        "OpcPackage::read_entry_buffered must clamp at declared_uncomp, got {err_pkg:?}"
+    );
+
+    let err_arch = OpcArchive::read_with_limit(&lied_zip, 256 * 1024 * 1024).unwrap_err();
+    assert!(
+        matches!(
+            err_arch,
+            OpcError::DecompressionLimitExceeded { ref entry, .. }
+                if entry == "xl/custom_lied.bin"
+        ),
+        "OpcArchive::read_with_limit must clamp at declared_uncomp, got {err_arch:?}"
+    );
+}

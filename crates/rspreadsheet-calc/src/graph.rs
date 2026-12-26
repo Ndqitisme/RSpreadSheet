@@ -900,7 +900,8 @@ impl CalcGraph {
             .map(|sheet| {
                 let sum = sheet.rows.hidden().fold(0u64, |sum, (row, metric)| {
                     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                    (row, metric.hidden_by_hand, sheet.is_filtering()).hash(&mut hasher);
+                    (row, metric.hidden_by_hand, metric.hidden_by_filter, sheet.is_filtering())
+                        .hash(&mut hasher);
                     sum.wrapping_add(hasher.finish())
                 });
                 (sheet.id, sum)
@@ -1967,6 +1968,18 @@ impl CalcGraph {
         at: CellCoord,
         values: &'a HashMap<CellCoord, EvalScalar>,
     ) -> EvalSession<'a> {
+        self.session_at_with_spills(wb, at, values, None)
+    }
+
+    /// Variant of [`Self::session_at`] that additionally resolves `SpillRef` (`A1#`) bounds against
+    /// `overlay_spills` before falling back to `self.spills`.
+    pub fn session_at_with_spills<'a>(
+        &'a self,
+        wb: &'a Workbook,
+        at: CellCoord,
+        values: &'a HashMap<CellCoord, EvalScalar>,
+        overlay_spills: Option<&'a HashMap<CellCoord, Option<VisualRect>>>,
+    ) -> EvalSession<'a> {
         EvalSession {
             wb,
             graph: self,
@@ -1981,12 +1994,336 @@ impl CalcGraph {
             spill_deps: Vec::new(),
             cycle_targets: RefCell::new(Vec::new()),
             overlay_values: values,
+            overlay_spills,
             active_cells: &[],
             active_set: None,
             evaluated_cells: None,
             include_evaluated_reads: false,
             read_formulas: RefCell::new(ReadFormulaTracker::default()),
         }
+    }
+
+    /// Builds a read-only overlay map starting from `(seed -> seed_val)` and evaluating any
+    /// transitive dependent formulas (including dynamic array spill outputs, e.g. `B5 = A5:A6*2`
+    /// spilling into `B5:B6` referenced by `C5 = SUM(B5:B6)` when validating a Custom Data
+    /// Validation rule `=C5<=100` on `A6`) without mutating `wb` or `self`.
+    pub fn eval_overlay_dependents(
+        &self,
+        wb: &Workbook,
+        seed: CellCoord,
+        seed_val: EvalScalar,
+    ) -> HashMap<CellCoord, EvalScalar> {
+        self.eval_overlay_dependents_with_spills(wb, seed, seed_val)
+            .0
+    }
+
+    /// Like [`Self::eval_overlay_dependents`], also returning per-anchor overlay spill bounds
+    /// (`Some(rect)` for active overlay spills, `None` when blocked/scalar) so `SpillRef` (`B1#`)
+    /// resolves against hypothetical overlay shapes both inside dependent formulas and in the
+    /// caller's rule formula.
+    pub fn eval_overlay_dependents_with_spills(
+        &self,
+        wb: &Workbook,
+        seed: CellCoord,
+        seed_val: EvalScalar,
+    ) -> (
+        HashMap<CellCoord, EvalScalar>,
+        HashMap<CellCoord, Option<VisualRect>>,
+    ) {
+        let mut overlay = HashMap::new();
+        overlay.insert(seed, seed_val);
+        let mut overlay_spills: HashMap<CellCoord, Option<VisualRect>> = HashMap::new();
+
+        let mut bfs: VecDeque<CellCoord> = VecDeque::new();
+        let mut seen: HashSet<CellCoord> = HashSet::new();
+        let mut order: Vec<CellCoord> = Vec::new();
+        seen.insert(seed);
+        self.collect_formula_output_dependents(wb, seed, &mut bfs, &mut seen);
+        if let Some(sp_deps) = self.spill_dependents.get(&seed) {
+            for &dep in sp_deps {
+                if self.cell_to_fid.contains_key(&dep) && seen.insert(dep) {
+                    bfs.push_back(dep);
+                }
+            }
+        }
+        if let Some(&owner) = self.spill_owners.get(&seed) {
+            if self.cell_to_fid.contains_key(&owner) && seen.insert(owner) {
+                bfs.push_back(owner);
+            }
+        }
+        for (&anchor, sp) in &self.spills {
+            if sp.blocked_cells.contains(&seed)
+                && self.cell_to_fid.contains_key(&anchor)
+                && seen.insert(anchor)
+            {
+                bfs.push_back(anchor);
+            }
+        }
+
+        const MAX_DEPS: usize = 4096;
+        while let Some(coord) = bfs.pop_front() {
+            if order.len() >= MAX_DEPS {
+                break;
+            }
+            if self.cell_to_fid.contains_key(&coord) {
+                order.push(coord);
+                self.collect_formula_output_dependents(wb, coord, &mut bfs, &mut seen);
+                if let Some(sp_deps) = self.spill_dependents.get(&coord) {
+                    for &dep in sp_deps {
+                        if self.cell_to_fid.contains_key(&dep) && seen.insert(dep) {
+                            bfs.push_back(dep);
+                        }
+                    }
+                }
+            }
+        }
+
+        if order.is_empty() {
+            return (overlay, overlay_spills);
+        }
+
+        // Track spilled ghost coordinates written by each formula anchor inside `overlay`,
+        // seeded with each formula's currently materialized spill ghosts so shrinking or
+        // erroring formulas clear their previous ghosts to `Empty` in `overlay`.
+        let mut overlay_ghosts: HashMap<CellCoord, Vec<CellCoord>> = HashMap::new();
+        for &dep in &order {
+            if let Some(sp) = self.spills.get(&dep) {
+                if !sp.ghost_cells.is_empty() {
+                    overlay_ghosts.insert(
+                        dep,
+                        sp.ghost_cells.iter().map(|&(gc, _)| gc).collect(),
+                    );
+                }
+            }
+        }
+
+        const MAX_OVERLAY_PASSES: usize = 32;
+        let mut pass = 0usize;
+        while pass < order.len().min(MAX_OVERLAY_PASSES) {
+            pass += 1;
+            let mut changed = false;
+            let mut newly_spilled: Vec<CellCoord> = Vec::new();
+            for &dep in &order {
+                let Some(&fid) = self.cell_to_fid.get(&dep) else {
+                    continue;
+                };
+                let Some(entry) = self.formulas.get(&fid) else {
+                    continue;
+                };
+                let mut sess =
+                    self.session_at_with_spills(wb, dep, &overlay, Some(&overlay_spills));
+                let val = sess.eval_expr(dep.sheet, &entry.ast, &Default::default());
+                let val = sess.finalize_top_level(val);
+
+                let prev_ghosts = overlay_ghosts.get(&dep).cloned().unwrap_or_default();
+                let next_spill_rect: Option<VisualRect> = match val {
+                    EvalValue::Array(arr) if arr.rows > 1 || arr.cols > 1 => {
+                        let mut next_ghosts: Vec<CellCoord> = Vec::new();
+                        let mut blocked = false;
+                        let mut resolved_rect: Option<VisualRect> = None;
+                        if let Some(sheet) = wb.sheet(dep.sheet) {
+                            if let (Some(avr), Some(avc)) = (
+                                sheet.rows.index_of(dep.row),
+                                sheet.cols.index_of(dep.col),
+                            ) {
+                                let end_r = (avr as u64) + (arr.rows as u64);
+                                let end_c = (avc as u64) + (arr.cols as u64);
+                                if end_r > EXCEL_MAX_ROWS as u64 || end_c > EXCEL_MAX_COLS as u64 {
+                                    blocked = true;
+                                } else {
+                                    // Check obstruction against overlay + workbook (ignoring `dep`'s
+                                    // own ghosts, EXCEPT `seed` which holds the candidate input).
+                                    'obs: for r in 0..arr.rows {
+                                        for c in 0..arr.cols {
+                                            if r == 0 && c == 0 {
+                                                continue;
+                                            }
+                                            if let Some((rid, cid)) =
+                                                sheet.cell_ids_at(avr + r as u32, avc + c as u32)
+                                            {
+                                                let gc = CellCoord::new(dep.sheet, rid, cid);
+                                                let is_own_ghost = gc != seed
+                                                    && (self
+                                                        .spill_owners
+                                                        .get(&gc)
+                                                        .is_some_and(|&ow| ow == dep)
+                                                        || prev_ghosts.contains(&gc));
+                                                if is_own_ghost {
+                                                    continue;
+                                                }
+                                                let occupied = if let Some(ov) = overlay.get(&gc) {
+                                                    !ov.is_empty()
+                                                } else {
+                                                    sheet.get_formula(rid, cid).is_some()
+                                                        || !sheet.get_value(rid, cid).is_empty()
+                                                };
+                                                if occupied {
+                                                    blocked = true;
+                                                    break 'obs;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if blocked {
+                                    let spill_err = EvalScalar::Error(CellError::Spill);
+                                    if overlay.get(&dep) != Some(&spill_err) {
+                                        overlay.insert(dep, spill_err);
+                                        changed = true;
+                                    }
+                                } else {
+                                    resolved_rect = Some(VisualRect {
+                                        top_row: avr,
+                                        left_col: avc,
+                                        bottom_row: (end_r - 1) as u32,
+                                        right_col: (end_c - 1) as u32,
+                                    });
+                                    let top_raw = arr.get(0, 0).clone();
+                                    let anchor_sc = if top_raw.is_empty() {
+                                        EvalScalar::Number(0.0)
+                                    } else {
+                                        top_raw
+                                    };
+                                    if overlay.get(&dep) != Some(&anchor_sc) {
+                                        overlay.insert(dep, anchor_sc);
+                                        changed = true;
+                                    }
+                                    for r in 0..arr.rows {
+                                        for c in 0..arr.cols {
+                                            if r == 0 && c == 0 {
+                                                continue;
+                                            }
+                                            if let Some((rid, cid)) =
+                                                sheet.cell_ids_at(avr + r as u32, avc + c as u32)
+                                            {
+                                                let gc = CellCoord::new(dep.sheet, rid, cid);
+                                                let raw = arr.get(r, c).clone();
+                                                let sc = if raw.is_empty() {
+                                                    EvalScalar::Number(0.0)
+                                                } else {
+                                                    raw
+                                                };
+                                                if overlay.get(&gc) != Some(&sc) {
+                                                    overlay.insert(gc, sc);
+                                                    changed = true;
+                                                    if !prev_ghosts.contains(&gc) {
+                                                        newly_spilled.push(gc);
+                                                    }
+                                                }
+                                                next_ghosts.push(gc);
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                let sc = sess.to_scalar(&EvalValue::Array(arr));
+                                if overlay.get(&dep) != Some(&sc) {
+                                    overlay.insert(dep, sc);
+                                    changed = true;
+                                }
+                            }
+                        }
+
+                        for old_gc in &prev_ghosts {
+                            if *old_gc != seed
+                                && !next_ghosts.contains(old_gc)
+                                && overlay.get(old_gc) != Some(&EvalScalar::Empty)
+                            {
+                                overlay.insert(*old_gc, EvalScalar::Empty);
+                                changed = true;
+                            }
+                        }
+                        if next_ghosts.is_empty() {
+                            overlay_ghosts.remove(&dep);
+                        } else {
+                            overlay_ghosts.insert(dep, next_ghosts);
+                        }
+                        resolved_rect
+                    }
+                    other => {
+                        let is_dynamic_1x1 = matches!(other, EvalValue::Array(_))
+                            || entry.ast.is_static_dynamic_array();
+                        let sc = sess.to_scalar(&other);
+                        let rect = if is_dynamic_1x1
+                            && !matches!(sc, EvalScalar::Error(CellError::Spill))
+                        {
+                            wb.sheet(dep.sheet).and_then(|s| {
+                                let vr = s.rows.index_of(dep.row)?;
+                                let vc = s.cols.index_of(dep.col)?;
+                                Some(VisualRect {
+                                    top_row: vr,
+                                    left_col: vc,
+                                    bottom_row: vr,
+                                    right_col: vc,
+                                })
+                            })
+                        } else {
+                            None
+                        };
+                        if overlay.get(&dep) != Some(&sc) {
+                            overlay.insert(dep, sc);
+                            changed = true;
+                        }
+                        for old_gc in &prev_ghosts {
+                            if *old_gc != seed && overlay.get(old_gc) != Some(&EvalScalar::Empty) {
+                                overlay.insert(*old_gc, EvalScalar::Empty);
+                                changed = true;
+                            }
+                        }
+                        overlay_ghosts.remove(&dep);
+                        rect
+                    }
+                };
+                let prev_spill_rect = overlay_spills
+                    .get(&dep)
+                    .copied()
+                    .unwrap_or_else(|| self.active_spill_rect_for_eval(wb, dep));
+                if prev_spill_rect != next_spill_rect {
+                    changed = true;
+                }
+                overlay_spills.insert(dep, next_spill_rect);
+            }
+            if !newly_spilled.is_empty() && order.len() < MAX_DEPS {
+                let prev_order_len = order.len();
+                let mut extra_q = VecDeque::new();
+                for gc in newly_spilled {
+                    self.collect_direct_dependents_of_cell(wb, gc, &mut extra_q, &mut seen);
+                }
+                while let Some(coord) = extra_q.pop_front() {
+                    if order.len() >= MAX_DEPS {
+                        break;
+                    }
+                    if self.cell_to_fid.contains_key(&coord) {
+                        order.push(coord);
+                        if let Some(sp) = self.spills.get(&coord) {
+                            if !sp.ghost_cells.is_empty() {
+                                overlay_ghosts.insert(
+                                    coord,
+                                    sp.ghost_cells.iter().map(|&(gc, _)| gc).collect(),
+                                );
+                            }
+                        }
+                        self.collect_formula_output_dependents(wb, coord, &mut extra_q, &mut seen);
+                        if let Some(sp_deps) = self.spill_dependents.get(&coord) {
+                            for &d in sp_deps {
+                                if self.cell_to_fid.contains_key(&d) && seen.insert(d) {
+                                    extra_q.push_back(d);
+                                }
+                            }
+                        }
+                    }
+                }
+                if order.len() > prev_order_len {
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        (overlay, overlay_spills)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2014,6 +2351,7 @@ impl CalcGraph {
             spill_deps: Vec::new(),
             cycle_targets: RefCell::new(Vec::new()),
             overlay_values,
+            overlay_spills: None,
             active_cells: active_stack,
             active_set: Some(active_set),
             evaluated_cells: Some(evaluated_this_pass),

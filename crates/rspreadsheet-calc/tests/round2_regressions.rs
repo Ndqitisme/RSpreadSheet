@@ -653,3 +653,388 @@ fn regression_v5_pending_tail_shrinks_on_deleting_newly_expanded_tail_row() {
         assert_eq!(num_at(&wb, s0, 0, 2), 99.0);
     }
 }
+
+// ============================================================================
+// Round-1 Audit Regressions (#31 #5, #6, #7, #16, #18)
+// ============================================================================
+
+fn set_text(wb: &mut Workbook, sheet: SheetId, r: u32, c: u32, s: &str) -> (SheetId, RowId, ColId) {
+    let sid = wb.strings.intern(s);
+    let st = wb.sheet_mut(sheet).unwrap();
+    let (rid, cid) = st.set_value_at(r, c, CellValue::Text(sid)).unwrap();
+    (sheet, rid, cid)
+}
+
+#[test]
+fn regression_r1_groupby_hierarchy_subtotals_field_relationship_and_filter_header() {
+    // (1) GROUPBY(A2:B4, C2:C4, SUM, 0, 2, -3): hierarchical sort by value col MUST NOT emit duplicate "East Total"
+    {
+        let mut wb = Workbook::new();
+        let s0 = wb.active_sheet;
+        set_text(&mut wb, s0, 1, 0, "East");
+        set_text(&mut wb, s0, 1, 1, "A");
+        set_num(&mut wb, s0, 1, 2, 100.0);
+        set_text(&mut wb, s0, 2, 0, "West");
+        set_text(&mut wb, s0, 2, 1, "A");
+        set_num(&mut wb, s0, 2, 2, 50.0);
+        set_text(&mut wb, s0, 3, 0, "East");
+        set_text(&mut wb, s0, 3, 1, "B");
+        set_num(&mut wb, s0, 3, 2, 10.0);
+
+        let mut calc = CalcGraph::new();
+        set_formula(&mut wb, &mut calc, s0, 0, 5, "=GROUPBY(A2:B4,C2:C4,SUM,0,2,-3)");
+        calc.recalculate_dirty(&mut wb, &[]);
+
+        // Expected hierarchy (East total 110 > West total 50; within East: A 100 > B 10):
+        // F1: East, A, 100
+        // F2: East, B, 10
+        // F3: East, Total/Tổng, 110 (single subtotal!)
+        // F4: West, A, 50
+        // F5: West, Total/Tổng, 50
+        // F6: Total/Tổng, "", 160
+        let mut east_subtotal_rows = 0;
+        for r in 0..10 {
+            if val_at(&wb, s0, r, 5) != CellValue::Empty
+                && str_at(&wb, s0, r, 5) == "East"
+                && val_at(&wb, s0, r, 6) != CellValue::Empty
+                && matches!(str_at(&wb, s0, r, 6).as_str(), "Total" | "Tổng")
+            {
+                east_subtotal_rows += 1;
+                assert_eq!(num_at(&wb, s0, r, 7), 110.0);
+            }
+        }
+        assert_eq!(east_subtotal_rows, 1, "East subtotal must appear exactly once");
+        assert_eq!(str_at(&wb, s0, 0, 5), "East");
+        assert_eq!(str_at(&wb, s0, 0, 6), "A");
+        assert_eq!(num_at(&wb, s0, 0, 7), 100.0);
+        assert_eq!(str_at(&wb, s0, 1, 5), "East");
+        assert_eq!(str_at(&wb, s0, 1, 6), "B");
+        assert_eq!(num_at(&wb, s0, 1, 7), 10.0);
+        assert_eq!(num_at(&wb, s0, 2, 7), 110.0);
+        assert_eq!(str_at(&wb, s0, 3, 5), "West");
+        assert_eq!(num_at(&wb, s0, 5, 7), 160.0);
+    }
+
+    // (2) 3-key GROUPBY with total_depth = 2 emits BOTH level-1 and level-2 subtotals
+    {
+        let mut wb = Workbook::new();
+        let s0 = wb.active_sheet;
+        for (r, &(k1, k2, k3, v)) in [
+            ("E", "X", "p", 10.0),
+            ("E", "X", "q", 20.0),
+            ("E", "Y", "p", 30.0),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let r = (r + 1) as u32;
+            set_text(&mut wb, s0, r, 0, k1);
+            set_text(&mut wb, s0, r, 1, k2);
+            set_text(&mut wb, s0, r, 2, k3);
+            set_num(&mut wb, s0, r, 3, v);
+        }
+
+        let mut calc = CalcGraph::new();
+        set_formula(&mut wb, &mut calc, s0, 0, 5, "=GROUPBY(A2:C4,D2:D4,SUM,0,2)");
+        calc.recalculate_dirty(&mut wb, &[]);
+
+        // Level-2 subtotal for (E, X, Total) = 30, level-1 subtotal for (E, Total, "") = 60, Grand = 60
+        let mut found_ex_sub = false;
+        let mut found_e_sub = false;
+        for r in 0..10 {
+            let v0 = val_at(&wb, s0, r, 5);
+            let v1 = val_at(&wb, s0, r, 6);
+            let v2 = val_at(&wb, s0, r, 7);
+            if v0 != CellValue::Empty && str_at(&wb, s0, r, 5) == "E" && v1 != CellValue::Empty {
+                let s1 = str_at(&wb, s0, r, 6);
+                let s2 = if v2 != CellValue::Empty {
+                    str_at(&wb, s0, r, 7)
+                } else {
+                    String::new()
+                };
+                if s1 == "X" && matches!(s2.as_str(), "Total" | "Tổng") {
+                    assert_eq!(num_at(&wb, s0, r, 8), 30.0);
+                    found_ex_sub = true;
+                } else if matches!(s1.as_str(), "Total" | "Tổng") && s2.is_empty() {
+                    assert_eq!(num_at(&wb, s0, r, 8), 60.0);
+                    found_e_sub = true;
+                }
+            }
+        }
+        assert!(found_ex_sub, "missing level-2 subtotal for (E, X)");
+        assert!(found_e_sub, "missing level-1 subtotal for (E)");
+    }
+
+    // (3) 8th arg field_relationship = 1 (Table flat sort) & rejection with total_depth = 2
+    {
+        let mut wb = Workbook::new();
+        let s0 = wb.active_sheet;
+        set_text(&mut wb, s0, 1, 0, "East");
+        set_text(&mut wb, s0, 1, 1, "A");
+        set_num(&mut wb, s0, 1, 2, 100.0);
+        set_text(&mut wb, s0, 2, 0, "West");
+        set_text(&mut wb, s0, 2, 1, "A");
+        set_num(&mut wb, s0, 2, 2, 50.0);
+        set_text(&mut wb, s0, 3, 0, "East");
+        set_text(&mut wb, s0, 3, 1, "B");
+        set_num(&mut wb, s0, 3, 2, 10.0);
+
+        let mut calc = CalcGraph::new();
+        // Flat sort by -3 with field_relationship=1 puts (East,A,100), (West,A,50), (East,B,10)!
+        set_formula(
+            &mut wb,
+            &mut calc,
+            s0,
+            0,
+            5,
+            "=GROUPBY(A2:B4,C2:C4,SUM,0,1,-3,,1)",
+        );
+        // Subtotals (total_depth=2) + Table relationship (1) -> #VALUE!
+        set_formula(
+            &mut wb,
+            &mut calc,
+            s0,
+            0,
+            10,
+            "=GROUPBY(A2:B4,C2:C4,SUM,0,2,-3,,1)",
+        );
+        calc.recalculate_dirty(&mut wb, &[]);
+
+        assert_eq!(str_at(&wb, s0, 0, 5), "East");
+        assert_eq!(num_at(&wb, s0, 0, 7), 100.0);
+        assert_eq!(str_at(&wb, s0, 1, 5), "West");
+        assert_eq!(num_at(&wb, s0, 1, 7), 50.0);
+        assert_eq!(str_at(&wb, s0, 2, 5), "East");
+        assert_eq!(num_at(&wb, s0, 2, 7), 10.0);
+        assert_eq!(val_at(&wb, s0, 0, 10), CellValue::Error(CellError::Value));
+    }
+
+    // (4) #31 #18: filter_array with text header row when field_headers = 3
+    {
+        let mut wb = Workbook::new();
+        let s0 = wb.active_sheet;
+        set_text(&mut wb, s0, 0, 0, "Cat");
+        set_text(&mut wb, s0, 0, 1, "Val");
+        set_text(&mut wb, s0, 0, 2, "Keep");
+        set_text(&mut wb, s0, 1, 0, "A");
+        set_num(&mut wb, s0, 1, 1, 10.0);
+        wb.sheet_mut(s0)
+            .unwrap()
+            .set_value_at(1, 2, CellValue::Bool(true))
+            .unwrap();
+        set_text(&mut wb, s0, 2, 0, "B");
+        set_num(&mut wb, s0, 2, 1, 25.0);
+        wb.sheet_mut(s0)
+            .unwrap()
+            .set_value_at(2, 2, CellValue::Bool(false))
+            .unwrap();
+
+        let mut calc = CalcGraph::new();
+        set_formula(&mut wb, &mut calc, s0, 0, 5, "=GROUPBY(A1:A3,B1:B3,SUM,3,,,C1:C3)");
+        calc.recalculate_dirty(&mut wb, &[]);
+        assert_eq!(str_at(&wb, s0, 0, 5), "Cat");
+        assert_eq!(str_at(&wb, s0, 1, 5), "A");
+        assert_eq!(num_at(&wb, s0, 1, 6), 10.0);
+        assert_eq!(num_at(&wb, s0, 2, 6), 10.0);
+    }
+}
+
+#[test]
+fn regression_r1_pivotby_subtotals_sort_by_value_out_of_range_and_percentof_relative_to() {
+    // (a) Row & Col subtotals (±2)
+    {
+        let mut wb = Workbook::new();
+        let s0 = wb.active_sheet;
+        for (idx, &(r1, r2, c1, c2, v)) in [
+            ("R1", "a", "C1", "x", 10.0),
+            ("R1", "b", "C1", "y", 20.0),
+            ("R2", "a", "C2", "x", 30.0),
+            ("R2", "b", "C1", "x", 40.0),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let r = (idx + 1) as u32;
+            set_text(&mut wb, s0, r, 0, r1);
+            set_text(&mut wb, s0, r, 1, r2);
+            set_text(&mut wb, s0, r, 2, c1);
+            set_text(&mut wb, s0, r, 3, c2);
+            set_num(&mut wb, s0, r, 4, v);
+        }
+
+        let mut calc = CalcGraph::new();
+        set_formula(
+            &mut wb,
+            &mut calc,
+            s0,
+            0,
+            6,
+            "=PIVOTBY(A2:B5,C2:D5,E2:E5,SUM,0,2,,2)",
+        );
+        calc.recalculate_dirty(&mut wb, &[]);
+
+        // Find R1 subtotal row (col 6 = "R1", col 7 = Total/Tổng) and C1 subtotal col (row 0 = "C1", row 1 = Total/Tổng)
+        let mut found_r1_sub = false;
+        for r in 2..12 {
+            if val_at(&wb, s0, r, 6) != CellValue::Empty
+                && str_at(&wb, s0, r, 6) == "R1"
+                && val_at(&wb, s0, r, 7) != CellValue::Empty
+                && matches!(str_at(&wb, s0, r, 7).as_str(), "Total" | "Tổng")
+            {
+                found_r1_sub = true;
+            }
+        }
+        let mut found_c1_sub = false;
+        for c in 8..16 {
+            if val_at(&wb, s0, 0, c) != CellValue::Empty
+                && str_at(&wb, s0, 0, c) == "C1"
+                && val_at(&wb, s0, 1, c) != CellValue::Empty
+                && matches!(str_at(&wb, s0, 1, c).as_str(), "Total" | "Tổng")
+            {
+                found_c1_sub = true;
+            }
+        }
+        assert!(found_r1_sub, "PIVOTBY row subtotal missing");
+        assert!(found_c1_sub, "PIVOTBY col subtotal missing");
+    }
+
+    // (b) Sort by value column (-2) & out-of-range sort (999 -> #VALUE!)
+    {
+        let mut wb = Workbook::new();
+        let s0 = wb.active_sheet;
+        set_text(&mut wb, s0, 1, 0, "Alpha");
+        set_text(&mut wb, s0, 1, 1, "Q1");
+        set_num(&mut wb, s0, 1, 2, 10.0);
+        set_text(&mut wb, s0, 2, 0, "Beta");
+        set_text(&mut wb, s0, 2, 1, "Q1");
+        set_num(&mut wb, s0, 2, 2, 50.0);
+        set_text(&mut wb, s0, 3, 0, "Gamma");
+        set_text(&mut wb, s0, 3, 1, "Q1");
+        set_num(&mut wb, s0, 3, 2, 30.0);
+
+        let mut calc = CalcGraph::new();
+        set_formula(&mut wb, &mut calc, s0, 0, 5, "=PIVOTBY(A2:A4,B2:B4,C2:C4,SUM,0,1,-2)");
+        set_formula(&mut wb, &mut calc, s0, 0, 10, "=PIVOTBY(A2:A4,B2:B4,C2:C4,SUM,0,1,999)");
+        calc.recalculate_dirty(&mut wb, &[]);
+
+        assert_eq!(str_at(&wb, s0, 1, 5), "Beta");
+        assert_eq!(num_at(&wb, s0, 1, 6), 50.0);
+        assert_eq!(str_at(&wb, s0, 2, 5), "Gamma");
+        assert_eq!(num_at(&wb, s0, 2, 6), 30.0);
+        assert_eq!(str_at(&wb, s0, 3, 5), "Alpha");
+        assert_eq!(num_at(&wb, s0, 3, 6), 10.0);
+        assert_eq!(val_at(&wb, s0, 0, 10), CellValue::Error(CellError::Value));
+    }
+
+    // (c) PERCENTOF default relative_to = 0 (column totals) & explicit relative_to = 1 (row) / 2 (grand)
+    {
+        let mut wb = Workbook::new();
+        let s0 = wb.active_sheet;
+        set_text(&mut wb, s0, 1, 0, "A");
+        set_text(&mut wb, s0, 1, 1, "X");
+        set_num(&mut wb, s0, 1, 2, 10.0);
+        set_text(&mut wb, s0, 2, 0, "B");
+        set_text(&mut wb, s0, 2, 1, "X");
+        set_num(&mut wb, s0, 2, 2, 30.0);
+        set_text(&mut wb, s0, 3, 0, "A");
+        set_text(&mut wb, s0, 3, 1, "Y");
+        set_num(&mut wb, s0, 3, 2, 60.0);
+
+        let mut calc = CalcGraph::new();
+        // Default relative_to = 0 (column totals): A,X = 10/40 = 0.25; B,X = 30/40 = 0.75; A,Y = 60/60 = 1.0
+        set_formula(&mut wb, &mut calc, s0, 0, 5, "=PIVOTBY(A2:A4,B2:B4,C2:C4,PERCENTOF)");
+        // Explicit relative_to = 2 (grand total = 100): A,X = 0.1, B,X = 0.3, A,Y = 0.6
+        set_formula(
+            &mut wb,
+            &mut calc,
+            s0,
+            6,
+            5,
+            "=PIVOTBY(A2:A4,B2:B4,C2:C4,PERCENTOF,0,1,,1,,,2)",
+        );
+        // Explicit relative_to = 1 (row total: A=70, B=30): A,X = 10/70, A,Y = 60/70, B,X = 1.0
+        set_formula(
+            &mut wb,
+            &mut calc,
+            s0,
+            12,
+            5,
+            "=PIVOTBY(A2:A4,B2:B4,C2:C4,PERCENTOF,0,1,,1,,,1)",
+        );
+        calc.recalculate_dirty(&mut wb, &[]);
+
+        assert!((num_at(&wb, s0, 1, 6) - 0.25).abs() < 1e-9);
+        assert!((num_at(&wb, s0, 2, 6) - 0.75).abs() < 1e-9);
+        assert!((num_at(&wb, s0, 1, 7) - 1.0).abs() < 1e-9);
+
+        assert!((num_at(&wb, s0, 7, 6) - 0.1).abs() < 1e-9);
+        assert!((num_at(&wb, s0, 8, 6) - 0.3).abs() < 1e-9);
+        assert!((num_at(&wb, s0, 7, 7) - 0.6).abs() < 1e-9);
+
+        assert!((num_at(&wb, s0, 13, 6) - (10.0 / 70.0)).abs() < 1e-9);
+        assert!((num_at(&wb, s0, 13, 7) - (60.0 / 70.0)).abs() < 1e-9);
+        assert!((num_at(&wb, s0, 14, 6) - 1.0).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn regression_r1_subtotal_excludes_rows_hidden_both_by_hand_and_by_filter_and_overlay_dependents() {
+    // #31 #7: SUBTOTAL(9, B2:B4) excludes a row hidden by BOTH hand AND filter
+    {
+        let mut wb = Workbook::new();
+        let s0 = wb.active_sheet;
+        set_num(&mut wb, s0, 1, 1, 10.0);
+        set_num(&mut wb, s0, 2, 1, 20.0);
+        set_num(&mut wb, s0, 3, 1, 30.0);
+        let af_range = wb
+            .sheet(s0)
+            .unwrap()
+            .stable_range(rspreadsheet_model::VisualRect::normalized(0, 0, 3, 1))
+            .unwrap();
+        let col0 = wb.sheet(s0).unwrap().cols.id_at(0).unwrap();
+        wb.sheet_mut(s0).unwrap().auto_filter = Some(rspreadsheet_model::AutoFilterState {
+            range: af_range,
+            column_filters: vec![rspreadsheet_model::ColumnFilter {
+                col: col0,
+                kind: rspreadsheet_model::ColumnFilterKind::Values {
+                    allowed: std::collections::HashSet::from(["a".to_string()]),
+                    include_blanks: false,
+                    dates: Vec::new(),
+                },
+            }],
+            sort_specs: Vec::new(),
+        });
+        let r2 = wb.sheet(s0).unwrap().rows.id_at(2).unwrap();
+        let mut m = wb.sheet(s0).unwrap().rows.metric_of(r2);
+        m.hidden = true;
+        m.hidden_by_hand = true;
+        m.hidden_by_filter = true;
+        wb.sheet_mut(s0).unwrap().rows.set_metric(r2, m);
+
+        let mut calc = CalcGraph::new();
+        set_formula(&mut wb, &mut calc, s0, 0, 1, "=SUBTOTAL(9,B2:B4)");
+        calc.recalculate_dirty(&mut wb, &[]);
+        assert_eq!(num_at(&wb, s0, 0, 1), 40.0);
+    }
+
+    // #31 #16: eval_overlay_dependents recomputes B1 (=A1*2) when A1 is overlaid with 30
+    {
+        let mut wb = Workbook::new();
+        let s0 = wb.active_sheet;
+        let (_, r0, c0) = set_num(&mut wb, s0, 0, 0, 10.0);
+        let mut calc = CalcGraph::new();
+        let (_, (_, r_b1, c_b1)) = set_formula(&mut wb, &mut calc, s0, 0, 1, "=A1*2");
+        calc.recalculate_dirty(&mut wb, &[]);
+        assert_eq!(num_at(&wb, s0, 0, 1), 20.0);
+
+        let overlay = calc.eval_overlay_dependents(
+            &wb,
+            CellCoord::new(s0, r0, c0),
+            rspreadsheet_calc::EvalScalar::Number(30.0),
+        );
+        assert_eq!(
+            overlay.get(&CellCoord::new(s0, r_b1, c_b1)),
+            Some(&rspreadsheet_calc::EvalScalar::Number(60.0))
+        );
+    }
+}
