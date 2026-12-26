@@ -30,7 +30,10 @@ function createFakeBinary(filePath) {
 
 function httpGet(url, headers = {}) {
   return new Promise((resolvePromise, rejectPromise) => {
-    const req = httpRequest(url, { method: 'GET', headers, timeout: 3000 }, (res) => {
+    const req = httpRequest(
+      url,
+      { method: 'GET', headers: { connection: 'close', ...headers }, timeout: 3000 },
+      (res) => {
       res.setEncoding('utf8');
       let body = '';
       res.on('data', (chunk) => {
