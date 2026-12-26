@@ -1,6 +1,6 @@
 # Hướng dẫn Tự Triển khai Máy chủ Cộng tác LAN / On-Premise (`rspreadsheet-server`)
 
-`rspreadsheet-server` là máy chủ cộng tác bảng tính thời gian thực (`RSWS v1`) viết bằng Rust (`2.56 MiB`, `#![forbid(unsafe_code)]`, `0` phụ thuộc cơ sở dữ liệu ngoài), lưu bền vững bằng Write-Ahead Log `.rswal` có kiểm tổng CRC-32 và ghi tệp `.xlsx` nguyên tử kèm bản sao lưu `.xlsx.bak`.
+`rspreadsheet-server` là máy chủ cộng tác bảng tính thời gian thực (`RSWS v1`) viết bằng Rust (`#![forbid(unsafe_code)]`, `0` phụ thuộc cơ sở dữ liệu ngoài), lưu bền vững bằng Write-Ahead Log `.rswal` có kiểm tổng CRC-32 và ghi tệp `.xlsx` nguyên tử kèm bản sao lưu `.xlsx.bak`.
 
 ---
 

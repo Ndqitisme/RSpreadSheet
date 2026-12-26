@@ -67,6 +67,17 @@ for pkg in theme plugin-sdk collab core react wasm wasm-xls server; do
 done
 ```
 
+### Kiểm thử đầu cuối (`e2e/`)
+
+Chạy trên gói đã build, bằng Chrome hoặc Edge có sẵn trong máy.
+
+```bash
+cargo build -p rspreadsheet-server
+pnpm --filter rspreadsheet-e2e run e2e        # giao diện và cộng tác nhiều người
+pnpm --filter rspreadsheet-e2e run consumer   # cài vào dự án trống: Vite, webpack, SSR (cần mạng)
+pnpm --filter rspreadsheet-e2e run windows    # điều khiển WinForms và ứng dụng desktop (chỉ Windows)
+```
+
 ### .NET WinForms & Ví dụ
 
 ```bash

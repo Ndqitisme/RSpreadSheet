@@ -59,6 +59,8 @@ flowchart TD
     XLSX --> XLSWASM
 
     MODEL --> SERVER
+    LOCALE --> SERVER
+    CALC --> SERVER
     COLLAB --> SERVER
     XLSX --> SERVER
 
@@ -100,13 +102,13 @@ Toàn bộ 10 crate dưới `crates/` bật `#![forbid(unsafe_code)]`. Profile r
 | `rspreadsheet-locale` | `1.75` | *(thuần `std`)* | `NumberCulture` (`vi-VN`, `en-US`), định dạng mã số SSF, hệ lịch 1900/1904, làm tròn chuẩn 15 chữ số có nghĩa, bảo vệ số `0` đầu chuỗi. |
 | `rspreadsheet-calc` | `1.75` | `model`, `locale` | Lexer/Parser, AST neo theo `StableAxisRef`, máy trạng thái heap-stack cho `LAMBDA`/`MAP`/`REDUCE`/`SCAN` (chống tràn stack), Incremental Dirty-Subgraph DAG, `SpillRegion`, **303 hàm Excel & Excel 365** (`XLOOKUP`, `FILTER`, `GROUPBY`, `PIVOTBY`, `REGEX*` dùng `regex-lite`). |
 | `rspreadsheet-layout` | `1.75` | `model`, `locale` | Fenwick tree pixel spatial index (`O(log N)` hit-test/scroll), chia 4 khung đóng băng, `CellInkMap` WCAG Dark Mode, `CellLookProvider` (view-only), phân trang in toàn ô, bộ mã hóa nhị phân `RSF1`. |
-| `rspreadsheet-collab` | `1.75` | `model` | 2D CRDT thuần `std`: `Hlc`, `FracKey` cơ số 256 kèm `rebalance_window`, `LwwReg`, Tombstones, `RSOP v1` / `RSSV` / `RSSN v1` snapshot compaction, `PeerUndoManager`, `checkout(hlc)`, codec `RSWS v1`. |
+| `rspreadsheet-collab` | `1.75` | `model` | 2D CRDT thuần `std`: `Hlc`, `FracKey` cơ số 256 kèm `rebalance_window`, `LwwReg`, Tombstones, `RSOP v1` / `RSSV` / `RSSN v2` snapshot compaction, `PeerUndoManager`, `checkout(hlc)`, codec `RSWS v1`. |
 | `rspreadsheet-xlsx` | `1.89` | `model`, `locale` | Container OPC ZIP thuần Rust (`miniz_oxide` + `crc32fast`, chặn ZIP-Slip & giới hạn giải nén) + `quick-xml`, bảo toàn *Unknown Parts* & `extLst`, `_xlfn.`/`_xlpm.`/`_xlws.`, `XLDAPR`, cùng tầng `.csv`/`.tsv` SIMD `memchr`. |
 | `rspreadsheet-io-xls` | `1.89` | `model` | Đọc tệp `.xls` BIFF8/BIFF5 cổ điển qua `calamine::Xls` (`default-features = false`), giải mã codepage di sản (gồm Windows-1258 tiếng Việt), ngày 1900/1904, công thức và vùng trộn ô. |
-| `rspreadsheet-wasm` | `1.89` | `model`, `locale`, `calc`, `layout`, `xlsx`, `collab` (optional) | Xuất `#[wasm_bindgen] WorkbookEngine` (`501.37 KiB` brotli / `657.19 KiB` gzip-9), quản lý bộ đệm `RSF1` trên WASM linear memory, hoàn toàn không chứa `calamine`/`encoding_rs`. |
-| `rspreadsheet-xls-wasm` | `1.89` | `model`, `io-xls`, `xlsx` | Chunk WASM tách rời (`311.55 KiB` brotli / `377.18 KiB` gzip-9) chuyển đổi `.xls` OLE2 sang `.xlsx` hoặc TSV theo từng sheet. |
-| `rspreadsheet-server` | `1.89` | `model`, `locale`, `calc`, `collab`, `xlsx` | Máy chủ Axum/Tungstenite `RSWS v1` vừa nhúng in-process trong Desktop vừa chạy độc lập (`2.63 MiB`), xác thực PIN/Bearer/HMAC-SHA256, WAL `.rswal` CRC-32 và lưu `.xlsx` nguyên tử (tự chiếu & tính công thức CRDT `\x1fRSF1:`). |
-| `rspreadsheet-desktop` (`apps/desktop`) | `1.89` | `model`, `xlsx`, `io-xls`, `server` | Ứng dụng Desktop gốc `wry 0.58` + `tao 0.38` + WebView2 COM (`3.42 MiB`, `SharedBuffer`, `PrintToPdf`, multi-tab, crash recovery, 1-click LAN Share + QR). |
+| `rspreadsheet-wasm` | `1.89` | `model`, `locale`, `calc`, `layout`, `xlsx`, `collab` (optional) | Xuất `#[wasm_bindgen] WorkbookEngine`, quản lý bộ đệm `RSF1` trên WASM linear memory, hoàn toàn không chứa `calamine`/`encoding_rs`. |
+| `rspreadsheet-xls-wasm` | `1.89` | `model`, `io-xls`, `xlsx` | Chunk WASM tách rời chuyển đổi `.xls` OLE2 sang `.xlsx` hoặc TSV theo từng sheet. |
+| `rspreadsheet-server` | `1.89` | `model`, `locale`, `calc`, `collab`, `xlsx` | Máy chủ Axum/Tungstenite `RSWS v1` vừa nhúng in-process trong Desktop vừa chạy độc lập, xác thực PIN/Bearer/HMAC-SHA256, WAL `.rswal` CRC-32 và lưu `.xlsx` nguyên tử (tự chiếu & tính công thức CRDT `\x1fRSF1:`). |
+| `rspreadsheet-desktop` (`apps/desktop`) | `1.89` | `model`, `xlsx`, `io-xls`, `server` | Ứng dụng Desktop gốc `wry 0.58` + `tao 0.38` + WebView2 COM (`SharedBuffer`, `PrintToPdf`, multi-tab, crash recovery, 1-click LAN Share + QR). |
 
 ---
 
@@ -122,6 +124,10 @@ Toàn bộ 10 crate dưới `crates/` bật `#![forbid(unsafe_code)]`. Profile r
 | `@rspreadsheet/wasm` | Wrapper TypeScript (`initWasm`, `loadWasmModule`, `WorkbookEngine`, `getWasmMemory`, `WasmEngineError`) chạy trên cả Browser (`fetch`) lẫn Node.js (`node:fs/promises`), đính kèm `dist/pkg/rspreadsheet_wasm_bg.wasm`. |
 | `@rspreadsheet/wasm-xls` | Loader tải lười (`isOle2XlsBytes`, `initXlsWasm`, `convertXlsToXlsx`, `decodeXlsSheetsTsv`, `XlsWasmError`) chỉ tải `dist/pkg/rspreadsheet_xls_bg.wasm` khi thực sự gặp tệp `.xls`. |
 | `@rspreadsheet/server` | CLI `rspreadsheet-server` & API Node.js (`startRSpreadsheetServer`, `buildServerArgs`, `buildServerEnv`), luôn đẩy bí mật sang biến môi trường `RSPREADSHEET_*` kèm `Dockerfile` & `docker-compose.yml`. |
+
+### Lệnh trong menu (`packages/core/src/features/`)
+
+Mỗi lệnh (Tách cột, Xóa trùng, Dán đặc biệt…) là một tệp xuất ra một `Feature`: nhãn hai ngôn ngữ, vị trí trong menu, phím tắt, điều kiện hỗ trợ và hàm `run(host)`. Lệnh được liệt kê trong `features/index.ts`; phím tắt khai báo trong `COMMAND_KEYS` của `input-controller.ts`. `FeatureHost` cung cấp vùng chọn, hộp thoại và `edit()` để gộp mọi thay đổi vào một bước hoàn tác. Các phương thức backend mà lệnh cần là phần tùy chọn của `SheetBackend`: backend không có thì lệnh tự ẩn.
 
 ---
 
@@ -158,7 +164,7 @@ Thay vì dùng CRDT văn bản tổng quát nặng bộ nhớ, `rspreadsheet-col
 - **Định danh bất biến:** Hàng và cột dùng `RowId(u64)` / `ColId(u64)` kết hợp khóa thứ tự **Fractional Indexing cơ số 256 (`FracKey`)** có tự động tái cân bằng cửa sổ (`rebalance_window`) khi độ dài khóa vượt ngưỡng, đi kèm Tombstone gắn `Hlc`. Công thức giữ `StableAxisRef` trong AST nên chèn/xóa dòng đồng thời từ nhiều máy không bao giờ làm lệch tham chiếu `=SUM(A1:A10)`.
 - **Thanh ghi ô LWW bằng HLC:** Mỗi ô `(SheetId, RowId, ColId)` giải quyết xung đột tất định theo **Hybrid Logical Clock (`Hlc`)** kết hợp `(wall_ms, logical, peer_id)`.
 - **Hoàn tác theo từng người dùng (`PeerUndoManager`):** Mỗi giao dịch cục bộ lưu `applied_hlc`; khi Peer A bấm `Ctrl+Z`, hệ thống chỉ phát sinh op đảo cho các ô chưa bị Peer B ghi đè bằng `Hlc` mới hơn.
-- **Đóng gói lịch sử (`RSOP v1`, `RSSV`, `RSSN v1`):** `StateVector` (`RSSV`) tóm tắt chuỗi `PeerId -> max_seq`, chỉ trao đổi phần chênh lệch `export_delta(remote_sv)` dạng `RSOP v1` và hỗ trợ nén trạng thái (`CompactedState` / `RSSN v1`) cùng xem lại quá khứ (`checkout(target_hlc)`).
+- **Đóng gói lịch sử (`RSOP v1`, `RSSV`, `RSSN v2`):** `StateVector` (`RSSV`) tóm tắt chuỗi `PeerId -> max_seq`, chỉ trao đổi phần chênh lệch `export_delta(remote_sv)` dạng `RSOP v1` và hỗ trợ nén trạng thái (`CompactedState` / `RSSN v2`) cùng xem lại quá khứ (`checkout(target_hlc)`).
 
 ### 6 khung nhị phân `RSWS v1` (Little-Endian, giới hạn tối đa `16 MiB/khung`)
 
@@ -196,7 +202,7 @@ Thay vì dùng CRDT văn bản tổng quát nặng bộ nhớ, `rspreadsheet-col
 Hỗ trợ tệp Excel 97–2003 (`.xls`) đòi hỏi bộ giải mã OLE2 CFB và toàn bộ bảng mã ký tự di sản (`encoding_rs` — gồm Windows-1258 tiếng Việt và CJK). Để không làm phình gói lõi cho người dùng chỉ dùng `.xlsx`/`.csv`:
 
 - `crates/rspreadsheet-wasm` **không** phụ thuộc `rspreadsheet-io-xls` hay `calamine` (đã xác minh `0` ký hiệu `calamine`/`encoding_rs` trong `rspreadsheet_wasm_bg.wasm`).
-- `crates/rspreadsheet-xls-wasm` biên dịch thành gói độc lập `@rspreadsheet/wasm-xls` (`311.55 KiB` brotli).
+- `crates/rspreadsheet-xls-wasm` biên dịch thành gói độc lập `@rspreadsheet/wasm-xls`.
 - Khi gọi `loadBytes(bytes)`, `@rspreadsheet/core` kiểm tra 8 byte đầu đồng bộ bằng `detectSpreadsheetFormat(bytes)` (`isOle2XlsBytes`):
   - `50 4B 03 04` (`PK\x03\x04`) → đi thẳng vào `@rspreadsheet/wasm`.
   - `D0 CF 11 E0 A1 B1 1A E1` (OLE2) → mới kích hoạt `dynamic import('@rspreadsheet/wasm-xls')`, gọi `convertXlsToXlsx(bytes)` rồi nạp vào `WorkbookEngine`.
