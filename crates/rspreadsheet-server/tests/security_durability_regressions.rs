@@ -342,20 +342,20 @@ async fn test_reg_01_cross_room_hmac_bypass_and_delayed_hello_expiry_blocked()
         let _ = ws.close(None).await;
     }
 
-    // Attack 1C: Short-lived HMAC token valid during HTTP upgrade (`+80 ms`) that expires BEFORE
-    // `CLIENT_HELLO` arrives (`+140 ms`) -> MUST fail with `AUTH_EXPIRED (2002)`!
+    // Attack 1C: Short-lived HMAC token valid during HTTP upgrade (`+250 ms`) that expires BEFORE
+    // `CLIENT_HELLO` arrives (`+350 ms`) -> MUST fail with `AUTH_EXPIRED (2002)`!
     {
         let short_hmac = issue_hmac_token(
             &secret,
             &HmacClaims {
                 room: "vault_alpha".to_string(),
                 role: RoomRole::ReadWrite,
-                exp_unix_ms: unix_now_ms() + 80,
+                exp_unix_ms: unix_now_ms() + 250,
             },
         )?;
         let mut ws =
             connect_ws(addr, &format!("/ws/vault_alpha?token={short_hmac}")).await?;
-        tokio::time::sleep(Duration::from_millis(140)).await;
+        tokio::time::sleep(Duration::from_millis(350)).await;
         send_rsws(
             &mut ws,
             &RswsFrame::ClientHello(ClientHelloFrame {

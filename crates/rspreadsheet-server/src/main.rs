@@ -430,6 +430,10 @@ async fn main() -> ExitCode {
         }
     };
 
+    // Install shutdown signal handlers BEFORE printing the readiness banner so callers that send
+    // SIGINT/SIGTERM immediately upon observing stdout never race ahead of signal registration.
+    let shutdown_wait = install_shutdown_signal();
+
     // Interactive console banner (never written to persistent log files).
     let _ = writeln!(
         io::stdout(),
@@ -449,7 +453,7 @@ async fn main() -> ExitCode {
     let _ = writeln!(io::stdout(), "Press Ctrl+C to flush WAL, save .xlsx atomically, and exit.");
     let _ = io::stdout().flush();
 
-    wait_for_shutdown_signal().await;
+    shutdown_wait.wait().await;
     let _ = writeln!(
         io::stdout(),
         "\nShutting down gracefully (flushing WAL & saving .xlsx)..."
@@ -471,25 +475,57 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn wait_for_shutdown_signal() {
+struct ShutdownSignal {
+    #[cfg(unix)]
+    sigint: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    sigterm: Option<tokio::signal::unix::Signal>,
+}
+
+fn install_shutdown_signal() -> ShutdownSignal {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
-        match signal(SignalKind::terminate()) {
-            Ok(mut sigterm) => {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {}
-                    _ = sigterm.recv() => {}
-                }
-            }
-            Err(_) => {
-                let _ = tokio::signal::ctrl_c().await;
-            }
+        ShutdownSignal {
+            sigint: signal(SignalKind::interrupt()).ok(),
+            sigterm: signal(SignalKind::terminate()).ok(),
         }
     }
     #[cfg(not(unix))]
     {
-        let _ = tokio::signal::ctrl_c().await;
+        ShutdownSignal {}
+    }
+}
+
+impl ShutdownSignal {
+    async fn wait(self) {
+        #[cfg(unix)]
+        {
+            match (self.sigint, self.sigterm) {
+                (Some(mut sigint), Some(mut sigterm)) => {
+                    tokio::select! {
+                        _ = sigint.recv() => {}
+                        _ = sigterm.recv() => {}
+                    }
+                }
+                (Some(mut sigint), None) => {
+                    let _ = sigint.recv().await;
+                }
+                (None, Some(mut sigterm)) => {
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {}
+                        _ = sigterm.recv() => {}
+                    }
+                }
+                (None, None) => {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
     }
 }
 

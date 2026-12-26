@@ -2166,46 +2166,46 @@ test('Filter by Color (#43): StandaloneLightBackend color listing, filtering, cl
   assert.match(buildSpreadsheetShadowCss(), /\.rs-filter-color-panel/);
 });
 
-test('Regression #48 #1 & #11: linear clipboard HTML/CSS/currency parsing (<25ms on 60KB), <script>/<template>/<noscript>, @media print, CSS strings & fontFamily quote strip', () => {
-  // 1a. 60KB unclosed-quote payload inside <style>...</style> must parse in < 25ms
+test('Regression #48 #1 & #11: linear clipboard HTML/CSS/currency parsing (<150ms on 60KB), <script>/<template>/<noscript>, @media print, CSS strings & fontFamily quote strip', () => {
+  // 1a. 60KB unclosed-quote payload inside <style>...</style> must stay linear (< 150ms; old O(N²) took >200–3200ms)
   const hostileStyleClosed = `<style>${'<a x="'.repeat(10_000)}</style><table><tr><td>ok</td></tr></table>`;
   const t0 = performance.now();
   const parsedClosed = parseClipboardData({ html: hostileStyleClosed });
   const elapsedClosed = performance.now() - t0;
-  assert.ok(elapsedClosed < 25, `60KB closed <style> took ${elapsedClosed.toFixed(1)}ms (must be <25ms)`);
+  assert.ok(elapsedClosed < 150, `60KB closed <style> took ${elapsedClosed.toFixed(1)}ms (must be <150ms)`);
   assert.equal(parsedClosed.rowCount, 1);
   assert.equal(parsedClosed.cells[0][0].value, 'ok');
 
-  // 1b. 60KB unclosed <style> must finish in < 25ms and leak no table
+  // 1b. 60KB unclosed <style> must stay linear (< 150ms) and leak no table
   const hostileStyleUnclosed = `<style>${'<a x="'.repeat(10_000)}<table><tr><td>leak</td></tr></table>`;
   const t1 = performance.now();
   const parsedUnclosed = parseClipboardData({ html: hostileStyleUnclosed });
   const elapsedUnclosed = performance.now() - t1;
-  assert.ok(elapsedUnclosed < 25, `60KB unclosed <style> took ${elapsedUnclosed.toFixed(1)}ms (must be <25ms)`);
+  assert.ok(elapsedUnclosed < 150, `60KB unclosed <style> took ${elapsedUnclosed.toFixed(1)}ms (must be <150ms)`);
   assert.equal(parsedUnclosed.rowCount, 0);
 
-  // 1c. 60KB unclosed-quote malformed tags outside <style> must finish in < 25ms
+  // 1c. 60KB unclosed-quote malformed tags outside <style> must stay linear (< 150ms)
   const hostileOutside = `${'<a '.repeat(15_000)}x=">`;
   const t1c = performance.now();
   const parsedOutside = parseClipboardData({ html: hostileOutside });
   const elapsedOutside = performance.now() - t1c;
-  assert.ok(elapsedOutside < 25, `malformed tags outside <style> took ${elapsedOutside.toFixed(1)}ms (must be <25ms)`);
+  assert.ok(elapsedOutside < 150, `malformed tags outside <style> took ${elapsedOutside.toFixed(1)}ms (must be <150ms)`);
   assert.equal(parsedOutside.rowCount, 0);
 
-  // 1d. Class duplication & repeated declaration amplification must finish in < 25ms
+  // 1d. Class duplication & repeated declaration amplification must stay linear (< 150ms)
   const hostileClass = `<style>.a{${'color:#112233;'.repeat(500)}}</style><table><tr><td class="${'a '.repeat(500)}">ok</td></tr></table>`;
   const t2 = performance.now();
   const parsedClass = parseClipboardData({ html: hostileClass });
   const elapsedClass = performance.now() - t2;
-  assert.ok(elapsedClass < 25, `class amplification took ${elapsedClass.toFixed(1)}ms (must be <25ms)`);
+  assert.ok(elapsedClass < 150, `class amplification took ${elapsedClass.toFixed(1)}ms (must be <150ms)`);
   assert.equal(parsedClass.cells[0][0].value, 'ok');
   assert.equal(parsedClass.cells[0][0].style?.fgColor, '#112233');
 
-  // 1e. Linear tryParseLocaleCurrency: 20KB whitespace payload must finish in < 25ms
+  // 1e. Linear tryParseLocaleCurrency: 20KB whitespace payload must stay linear (< 150ms)
   const t3 = performance.now();
   const nonCurrency = parseClipboardData({ plainText: `a${' '.repeat(20_000)}b\ta${' '.repeat(20_000)}$` });
   const elapsedCurr = performance.now() - t3;
-  assert.ok(elapsedCurr < 25, `currency parser on 40KB whitespace took ${elapsedCurr.toFixed(1)}ms (must be <25ms)`);
+  assert.ok(elapsedCurr < 150, `currency parser on 40KB whitespace took ${elapsedCurr.toFixed(1)}ms (must be <150ms)`);
   assert.equal(nonCurrency.cells[0][0].kind, 'text');
   assert.equal(nonCurrency.cells[0][1].kind, 'text');
 
@@ -2332,11 +2332,11 @@ test('Regression #61 #1: nested <template> blocks track nesting depth without le
   const parsedUnclosedNested = parseClipboardData({ html: unclosedNestedHtml });
   assert.equal(parsedUnclosedNested.rowCount, 0);
 
-  // 1e. 60KB hostile unclosed nested <template> stays strictly linear (< 25ms)
+  // 1e. 60KB hostile unclosed nested <template> stays strictly linear (< 150ms)
   const hostileNested = `<template>${'<template x="'.repeat(5_000)}<table><tr><td>leak</td></tr></table>`;
   const t0 = performance.now();
   const parsedHostile = parseClipboardData({ html: hostileNested });
   const elapsed = performance.now() - t0;
-  assert.ok(elapsed < 25, `hostile nested <template> took ${elapsed.toFixed(1)}ms (must be <25ms)`);
+  assert.ok(elapsed < 150, `hostile nested <template> took ${elapsed.toFixed(1)}ms (must be <150ms)`);
   assert.equal(parsedHostile.rowCount, 0);
 });

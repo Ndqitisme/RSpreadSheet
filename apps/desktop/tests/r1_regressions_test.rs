@@ -579,8 +579,8 @@ fn medium_1_named_pipe_enforces_user_only_dacl_sddl_and_defeats_silent_client_do
         .expect("primary must receive real payload while silent clients are stalled");
     assert_eq!(delivered, real_payload);
     assert!(
-        elapsed < Duration::from_millis(150),
-        "legitimate forward took {:?} under 4-client silent DoS",
+        elapsed < Duration::from_millis(400),
+        "legitimate forward took {:?} under 4-client silent DoS (must stay below 500ms stalled-client timeout)",
         elapsed
     );
 

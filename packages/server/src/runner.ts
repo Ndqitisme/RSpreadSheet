@@ -455,9 +455,10 @@ export async function startRSpreadsheetServer(
           // Process may have exited between check and kill.
         }
       } else {
-        // On POSIX, Rust main.rs listens to `tokio::signal::ctrl_c()` (SIGINT) for graceful WAL flush + atomic .xlsx save.
+        // On POSIX, Rust main.rs handles SIGTERM (and SIGINT) for graceful WAL flush + atomic .xlsx save;
+        // SIGTERM is never inherited as SIG_IGN by non-interactive shells or CI runners.
         try {
-          child.kill('SIGINT');
+          child.kill('SIGTERM');
         } catch {
           // Process may have exited already.
         }
