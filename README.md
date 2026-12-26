@@ -73,7 +73,7 @@ The packages are not published to npm, NuGet or crates.io yet. Build them from t
 | [`@rspreadsheet/core`](packages/core) | `<r-spreadsheet>` Web Component, Canvas renderer and input handling |
 | [`@rspreadsheet/react`](packages/react) | React 18 and 19 component and hooks |
 | [`@rspreadsheet/wasm`](packages/wasm) | WebAssembly engine (2.4 MB, 890 kB gzipped) |
-| [`@rspreadsheet/wasm-xls`](packages/wasm-xls) | Optional `.xls` reader, loaded on demand (750 kB, 385 kB gzipped) |
+| [`@rspreadsheet/wasm-xls`](packages/wasm-xls) | Optional `.xls` reader, loaded on demand (790 kB, 400 kB gzipped) |
 | [`@rspreadsheet/theme`](packages/theme) | Design tokens and icons |
 | [`@rspreadsheet/plugin-sdk`](packages/plugin-sdk) | Plugin interfaces and registry |
 | [`@rspreadsheet/collab`](packages/collab) | Collaboration client |
