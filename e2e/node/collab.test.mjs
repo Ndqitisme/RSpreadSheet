@@ -70,12 +70,12 @@ async function room(t, { xlsx } = {}) {
 }
 
 /** Waits until both screens are identical and `check` accepts them. */
-async function converge(a, b, check) {
+async function converge(a, b, check, size) {
   let left;
   let right;
   let failure;
   for (const end = Date.now() + 8000; Date.now() < end; await new Promise((r) => setTimeout(r, 50))) {
-    [left, right] = await Promise.all([a.send('view'), b.send('view')]);
+    [left, right] = await Promise.all([a.send('view', size), b.send('view', size)]);
     try {
       assert.deepEqual(left, right);
       check(left);
@@ -297,3 +297,168 @@ test('a change larger than one network frame does not hold up the next ones', as
   await c.waitFor(0, 1, 'sau đó');
   assert.match((await c.call('getCellSnapshot', 0, 599, 0)).displayText, /^599 x/);
 });
+
+const rg = (startRow, startCol, endRow, endCol) => ({ startRow, startCol, endRow, endCol });
+const SPLIT = { delimiters: ',', mergeDelimiters: false, quote: '"', breaks: null, formats: ['general', 'general'] };
+const SUBTOTAL = { groupCol: 13, function: 9, cols: [14], replace: true, groupLabel: '{} C?ng', grandLabel: 'T?ng c?ng' };
+const WIDE = { rows: 9, cols: 16 };
+/** One edit of the page, announced to the room. */
+const act = async (u, method, ...args) => {
+  const out = await u.call(method, ...args);
+  await u.send('sendAll');
+  return out;
+};
+const lines = (s) => s.cells.map((row) => row.join('|'));
+/** A 16-column row from `{ column: text }`. */
+const row = (cells = {}) => Array.from({ length: 16 }, (_, c) => cells[c] ?? '').join('|');
+const grid = (...rows) => [...rows, ...Array(9 - rows.length).fill(row())];
+/** Both screens identical and showing exactly `expected` (nine rows of sixteen columns). */
+const settle = (a, b, expected) => converge(a, b, ([s]) => assert.deepEqual(lines(s), expected), WIDE);
+const undo = async (u) => {
+  assert.equal(await u.call('undo'), true, `${u.name} has something to undo`);
+  await u.send('sendAll');
+};
+
+test('split, remove duplicates, sort and subtotals by two people at once; undo only takes back one�s own', async (t) => {
+  const r = await room(t);
+  const [a, b] = await Promise.all([user(t, 'An'), user(t, 'B�nh')]);
+  await r.join(a);
+  await r.join(b);
+  await a.type([0, 0, 'a,1'], [1, 0, 'b,2'], [2, 0, 'c,3'], [0, 3, 'x'], [1, 3, 'y'], [2, 3, 'x'], [3, 3, 'z']);
+  await b.type([0, 6, 'c'], [1, 6, 'a'], [2, 6, 'b']);
+  await b.type([0, 13, 'g1'], [1, 13, 'g1'], [2, 13, 'g2'], [0, 14, '1'], [1, 14, '2'], [2, 14, '5']);
+  const start = grid(
+    row({ 0: 'a,1', 3: 'x', 6: 'c', 13: 'g1', 14: '1' }),
+    row({ 0: 'b,2', 3: 'y', 6: 'a', 13: 'g1', 14: '2' }),
+    row({ 0: 'c,3', 3: 'x', 6: 'b', 13: 'g2', 14: '5' }),
+    row({ 3: 'z' }),
+  );
+  await settle(a, b, start);
+
+  // 1. Same moment: An splits text to columns, B�nh sorts.
+  await Promise.all([
+    act(a, 'splitText', 0, rg(0, 0, 2, 0), SPLIT, { row: 0, col: 0 }),
+    act(b, 'sortRange', 0, rg(0, 6, 2, 6), [{ col: 6, by: 'value', descending: false }]),
+  ]);
+  const split = grid(
+    row({ 0: 'a', 1: '1', 3: 'x', 6: 'a', 13: 'g1', 14: '1' }),
+    row({ 0: 'b', 1: '2', 3: 'y', 6: 'b', 13: 'g1', 14: '2' }),
+    row({ 0: 'c', 1: '3', 3: 'x', 6: 'c', 13: 'g2', 14: '5' }),
+    row({ 3: 'z' }),
+  );
+  await settle(a, b, split);
+
+  // 2. Same moment: An removes duplicates, B�nh adds subtotals (which inserts rows).
+  const [removed] = await Promise.all([
+    act(a, 'removeDuplicates', 0, rg(0, 3, 3, 3), [3]),
+    act(b, 'addSubtotals', 0, rg(0, 13, 2, 14), SUBTOTAL),
+  ]);
+  assert.equal(removed, 1);
+  const both = grid(
+    row({ 0: 'a', 1: '1', 3: 'x', 6: 'a', 13: 'g1', 14: '1' }),
+    row({ 0: 'b', 1: '2', 3: 'y', 6: 'b', 13: 'g1', 14: '2' }),
+    row({ 13: 'g1 C?ng', 14: '3' }),
+    row({ 0: 'c', 1: '3', 3: 'z', 6: 'c', 13: 'g2', 14: '5' }),
+    row({ 13: 'g2 C?ng', 14: '5' }),
+    row({ 13: 'T?ng c?ng', 14: '8' }),
+  );
+  await settle(a, b, both);
+
+  // An undoes: first the duplicates come back (B�nh's subtotals stay), then the split goes
+  // (B�nh's sort and subtotals stay).
+  await undo(a);
+  await settle(a, b, grid(
+    row({ 0: 'a', 1: '1', 3: 'x', 6: 'a', 13: 'g1', 14: '1' }),
+    row({ 0: 'b', 1: '2', 3: 'y', 6: 'b', 13: 'g1', 14: '2' }),
+    row({ 13: 'g1 C?ng', 14: '3' }),
+    row({ 0: 'c', 1: '3', 3: 'x', 6: 'c', 13: 'g2', 14: '5' }),
+    row({ 13: 'g2 C?ng', 14: '5' }),
+    row({ 13: 'T?ng c?ng', 14: '8' }),
+    row({ 3: 'z' }),
+  ));
+  await undo(a);
+  await settle(a, b, grid(
+    row({ 0: 'a,1', 3: 'x', 6: 'a', 13: 'g1', 14: '1' }),
+    row({ 0: 'b,2', 3: 'y', 6: 'b', 13: 'g1', 14: '2' }),
+    row({ 13: 'g1 C?ng', 14: '3' }),
+    row({ 0: 'c,3', 3: 'x', 6: 'c', 13: 'g2', 14: '5' }),
+    row({ 13: 'g2 C?ng', 14: '5' }),
+    row({ 13: 'T?ng c?ng', 14: '8' }),
+    row({ 3: 'z' }),
+  ));
+  // B�nh undoes: the subtotals go (An's work was already taken back), then the sort.
+  await undo(b);
+  await settle(a, b, grid(
+    row({ 0: 'a,1', 3: 'x', 6: 'a', 13: 'g1', 14: '1' }),
+    row({ 0: 'b,2', 3: 'y', 6: 'b', 13: 'g1', 14: '2' }),
+    row({ 0: 'c,3', 3: 'x', 6: 'c', 13: 'g2', 14: '5' }),
+    row({ 3: 'z' }),
+  ));
+  await undo(b);
+  await settle(a, b, start);
+});
+
+test('split, remove duplicates, sort and subtotals by two people at once; the one who undoes second still only takes back their own', async (t) => {
+  const r = await room(t);
+  const [a, b] = await Promise.all([user(t, 'An'), user(t, 'B�nh')]);
+  await r.join(a);
+  await r.join(b);
+  await a.type([0, 0, 'a,1'], [1, 0, 'b,2'], [2, 0, 'c,3'], [0, 3, 'x'], [1, 3, 'y'], [2, 3, 'x'], [3, 3, 'z']);
+  await b.type([0, 6, 'c'], [1, 6, 'a'], [2, 6, 'b']);
+  await b.type([0, 13, 'g1'], [1, 13, 'g1'], [2, 13, 'g2'], [0, 14, '1'], [1, 14, '2'], [2, 14, '5']);
+  const start = grid(
+    row({ 0: 'a,1', 3: 'x', 6: 'c', 13: 'g1', 14: '1' }),
+    row({ 0: 'b,2', 3: 'y', 6: 'a', 13: 'g1', 14: '2' }),
+    row({ 0: 'c,3', 3: 'x', 6: 'b', 13: 'g2', 14: '5' }),
+    row({ 3: 'z' }),
+  );
+  await settle(a, b, start);
+
+  // 1. Same moment: An splits text to columns, B�nh sorts.
+  await Promise.all([
+    act(a, 'splitText', 0, rg(0, 0, 2, 0), SPLIT, { row: 0, col: 0 }),
+    act(b, 'sortRange', 0, rg(0, 6, 2, 6), [{ col: 6, by: 'value', descending: false }]),
+  ]);
+  const split = grid(
+    row({ 0: 'a', 1: '1', 3: 'x', 6: 'a', 13: 'g1', 14: '1' }),
+    row({ 0: 'b', 1: '2', 3: 'y', 6: 'b', 13: 'g1', 14: '2' }),
+    row({ 0: 'c', 1: '3', 3: 'x', 6: 'c', 13: 'g2', 14: '5' }),
+    row({ 3: 'z' }),
+  );
+  await settle(a, b, split);
+
+  // 2. Same moment: An removes duplicates, B�nh adds subtotals (which inserts rows).
+  const [removed] = await Promise.all([
+    act(a, 'removeDuplicates', 0, rg(0, 3, 3, 3), [3]),
+    act(b, 'addSubtotals', 0, rg(0, 13, 2, 14), SUBTOTAL),
+  ]);
+  assert.equal(removed, 1);
+  const both = grid(
+    row({ 0: 'a', 1: '1', 3: 'x', 6: 'a', 13: 'g1', 14: '1' }),
+    row({ 0: 'b', 1: '2', 3: 'y', 6: 'b', 13: 'g1', 14: '2' }),
+    row({ 13: 'g1 C?ng', 14: '3' }),
+    row({ 0: 'c', 1: '3', 3: 'z', 6: 'c', 13: 'g2', 14: '5' }),
+    row({ 13: 'g2 C?ng', 14: '5' }),
+    row({ 13: 'T?ng c?ng', 14: '8' }),
+  );
+  await settle(a, b, both);
+
+  // B�nh undoes first: the subtotals go and the sort goes, An's split and duplicates stay.
+  await undo(b);
+  await settle(a, b, grid(
+    row({ 0: 'a', 1: '1', 3: 'x', 6: 'a', 13: 'g1', 14: '1' }),
+    row({ 0: 'b', 1: '2', 3: 'y', 6: 'b', 13: 'g1', 14: '2' }),
+    row({ 0: 'c', 1: '3', 3: 'z', 6: 'c', 13: 'g2', 14: '5' }),
+  ));
+  await undo(b);
+  await settle(a, b, grid(
+    row({ 0: 'a', 1: '1', 3: 'x', 6: 'c', 13: 'g1', 14: '1' }),
+    row({ 0: 'b', 1: '2', 3: 'y', 6: 'a', 13: 'g1', 14: '2' }),
+    row({ 0: 'c', 1: '3', 3: 'z', 6: 'b', 13: 'g2', 14: '5' }),
+  ));
+  // Then An: duplicates come back, the split goes.
+  await undo(a);
+  await undo(a);
+  await settle(a, b, start);
+});
+
