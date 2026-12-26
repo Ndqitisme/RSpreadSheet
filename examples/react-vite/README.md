@@ -4,7 +4,7 @@
 
 ## Tính năng minh họa
 
-- Khởi tạo `WasmBackendAdapter` với `loadWasmModule()` (`@rspreadsheet/wasm`) và `xlsLazyLoader` gọi `import('@rspreadsheet/wasm-xls')` chỉ khi người dùng mở `.xls`.
+- Khởi tạo `new WasmBackendAdapter({ localeId })` (tự nạp `@rspreadsheet/wasm`, không cần truyền `wasmModule`) và `xlsLazyLoader` gọi `import('@rspreadsheet/wasm-xls')` chỉ khi người dùng mở `.xls`.
 - Dùng `useRSpreadsheet()` để gọi `loadBytes`, `saveXlsx`, `saveCsv`, `undo`, `redo`, `openPrintPreview` an toàn với React StrictMode.
 - Dùng `useSheetSelection(ref)` để hiển thị ô/vùng chọn trực tiếp trên thanh tiêu đề React mà không tạo vòng lặp render dư.
 - Chuyển đổi trực tiếp `theme` (`light` / `dark` / `auto`) và `locale` (`vi-VN` / `en-US`).

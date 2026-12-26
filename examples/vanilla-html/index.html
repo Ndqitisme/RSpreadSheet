@@ -200,7 +200,6 @@
     } from '@rspreadsheet/core';
     import {
       WorkbookEngine,
-      loadWasmModule,
     } from '@rspreadsheet/wasm';
 
     defineSpreadsheetElement('r-spreadsheet');
@@ -287,8 +286,6 @@
     }
 
     async function bootstrap() {
-      const wasmBinding = await loadWasmModule();
-      const fnCount = WorkbookEngine.supported_function_count();
 
       // Lazy loader for legacy `.xls` (OLE2 BIFF8/BIFF5) — loaded ONLY when user imports a `.xls` file.
       const xlsLazyLoader = async (ole2Bytes) => {
@@ -301,10 +298,10 @@
 
       const backend = new WasmBackendAdapter({
         localeId: 'vi-VN',
-        wasmModule: wasmBinding,
         xlsLazyLoader,
       });
       await backend.init();
+      const fnCount = WorkbookEngine.supported_function_count();
 
       seedSampleWorkbook(backend);
       sheetEl.backend = backend;
@@ -366,8 +363,7 @@
       document.getElementById('btn-sample').addEventListener('click', async () => {
         const fresh = new WasmBackendAdapter({
           localeId: 'vi-VN',
-          wasmModule: wasmBinding,
-          xlsLazyLoader,
+            xlsLazyLoader,
         });
         await fresh.init();
         seedSampleWorkbook(fresh);

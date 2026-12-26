@@ -18,7 +18,7 @@ import {
   type RSpreadsheetLocale,
   type ThemePreference,
 } from '@rspreadsheet/react';
-import { WorkbookEngine, loadWasmModule } from '@rspreadsheet/wasm';
+import { WorkbookEngine } from '@rspreadsheet/wasm';
 
 const SAMPLE_ROWS: readonly (readonly string[])[] = [
   ['Mã vật tư', 'Hạng mục', 'Nhóm', 'Khối lượng', 'Đơn giá', 'Thành tiền'],
@@ -120,7 +120,6 @@ export function App() {
     async function initEngine(): Promise<void> {
       const adapter = new WasmBackendAdapter({
         localeId: 'vi-VN',
-        wasmModule: () => loadWasmModule(),
         xlsLazyLoader: async (ole2Bytes: Uint8Array) => {
           const xlsMod = await import('@rspreadsheet/wasm-xls');
           const bytes = await xlsMod.convertXlsToXlsx(ole2Bytes);

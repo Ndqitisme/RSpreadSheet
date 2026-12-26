@@ -206,7 +206,7 @@
       </label>
       <label class="field">
         <span>Phòng</span>
-        <input id="room-id" class="input input-room" type="text" value="demo-lan" pattern="[a-zA-Z0-9_-]{1,64}" required />
+        <input id="room-id" class="input input-room" type="text" value="demo-lan" pattern="[a-zA-Z0-9_\-]{1,64}" required />
       </label>
       <label class="field">
         <span>PIN 6 số</span>
@@ -249,7 +249,6 @@
       WasmBackendAdapter,
       defineSpreadsheetElement,
     } from '@rspreadsheet/core';
-    import { loadWasmModule } from '@rspreadsheet/wasm';
     import {
       LanCollabClient,
       createOfflineOpStore,
@@ -444,10 +443,8 @@
     });
 
     async function bootstrap() {
-      const wasmBinding = await loadWasmModule();
       const backend = new WasmBackendAdapter({
         localeId: 'vi-VN',
-        wasmModule: wasmBinding,
         xlsLazyLoader: async (ole2Bytes) => {
           const xlsMod = await import('@rspreadsheet/wasm-xls');
           return { kind: 'xlsx-bytes', bytes: await xlsMod.convertXlsToXlsx(ole2Bytes) };
