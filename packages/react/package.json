@@ -3,6 +3,15 @@
   "version": "0.1.0",
   "description": "React 18/19 SSR-safe wrapper component (<RSpreadsheet />) and hooks for the <r-spreadsheet> Web Component.",
   "license": "MIT OR Apache-2.0",
+  "homepage": "https://github.com/Ndqitisme/RSpreadSheet#readme",
+  "bugs": {
+    "url": "https://github.com/Ndqitisme/RSpreadSheet/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Ndqitisme/RSpreadSheet.git",
+    "directory": "packages/react"
+  },
   "type": "module",
   "sideEffects": false,
   "main": "./dist/index.js",
@@ -19,6 +28,7 @@
   },
   "files": [
     "dist",
+    "README.md",
     "LICENSE-MIT",
     "LICENSE-APACHE"
   ],

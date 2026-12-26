@@ -3,6 +3,15 @@
   "version": "0.1.0",
   "description": "Local-First LAN WebSocket collaboration client, RSWS v1 binary protocol codec, and IndexedDB/Memory offline op store for RSpreadsheet.",
   "license": "MIT OR Apache-2.0",
+  "homepage": "https://github.com/Ndqitisme/RSpreadSheet#readme",
+  "bugs": {
+    "url": "https://github.com/Ndqitisme/RSpreadSheet/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Ndqitisme/RSpreadSheet.git",
+    "directory": "packages/collab"
+  },
   "type": "module",
   "sideEffects": false,
   "main": "./dist/index.js",
@@ -31,6 +40,7 @@
   },
   "files": [
     "dist",
+    "README.md",
     "LICENSE-MIT",
     "LICENSE-APACHE"
   ],

@@ -12,7 +12,16 @@
 
 ## Biên dịch & chạy
 
-Từ thư mục gốc repo `RSpreadsheet` (đảm bảo đã chạy `pnpm build` trước đó để có asset web trong `packages/*/dist`):
+Từ thư mục gốc repo `RSpreadsheet`, trước tiên cài phụ thuộc và build các gói WASM + web asset vào `packages/*/dist` (yêu cầu `rustup target add wasm32-unknown-unknown` và `wasm-pack`):
+
+```bash
+pnpm install
+pnpm --filter @rspreadsheet/wasm run build:wasm
+pnpm --filter @rspreadsheet/wasm-xls run build:wasm
+pnpm build
+```
+
+Sau đó biên dịch và chạy ứng dụng WinForms:
 
 ```bash
 # Biên dịch kiểm chứng Release (net10.0-windows)
@@ -22,7 +31,13 @@ dotnet build examples/winforms-net10/RSpreadsheetSample.csproj -c Release
 dotnet run --project examples/winforms-net10/RSpreadsheetSample.csproj
 ```
 
-Khi dùng ngoài monorepo, thay `<ProjectReference>` trong `RSpreadsheetSample.csproj` bằng gói NuGet:
+> **Lưu ý khi dùng ngoài monorepo:** Gói NuGet `RSpreadsheet.WinForms` hiện **chưa được phát hành lên NuGet.org**. Hãy đóng gói cục bộ từ thư mục gốc bằng:
+>
+> ```bash
+> dotnet pack dotnet/RSpreadsheet.WinForms/RSpreadsheet.WinForms.csproj -c Release -o artifacts/nuget
+> ```
+>
+> rồi thêm thư mục `artifacts/nuget` làm nguồn NuGet cục bộ (ví dụ `dotnet nuget add source <đường-dẫn>/artifacts/nuget`) trước khi thay `<ProjectReference>` trong `RSpreadsheetSample.csproj` bằng:
 
 ```xml
 <PackageReference Include="RSpreadsheet.WinForms" Version="0.1.0" />

@@ -175,7 +175,10 @@ jobs:
         run: pnpm install
 
       - name: Build the collaboration server
-        run: cargo build -p rspreadsheet-server
+        run: cargo build --release -p rspreadsheet-server
+
+      - name: Run @rspreadsheet/server integration tests against the built binary
+        run: pnpm --filter @rspreadsheet/server run test
 
       - name: Test the grid in Chrome and against the collaboration server
         run: pnpm --filter rspreadsheet-e2e run e2e

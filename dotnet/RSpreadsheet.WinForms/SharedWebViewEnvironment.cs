@@ -174,7 +174,7 @@ public static class SharedWebViewEnvironment
     }
 
     /// <summary>
-    /// Expands Windows 8.3 short path segments (e.g. <c>BDT-PB~1</c>) to canonical long paths,
+    /// Expands Windows 8.3 short path segments (e.g. <c>USERNA~1</c>) to canonical long paths,
     /// walking up to the deepest existing ancestor when the target leaf directory does not yet exist.
     /// </summary>
     internal static string NormalizeLongFullPath(string path)

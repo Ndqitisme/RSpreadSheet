@@ -10,6 +10,11 @@ ENV CARGO_TARGET_DIR=/app/target
 
 COPY Cargo.toml Cargo.lock* ./
 COPY crates ./crates
+COPY apps/desktop/Cargo.toml ./apps/desktop/Cargo.toml
+RUN mkdir -p apps/desktop/src \
+    && printf '' > apps/desktop/src/lib.rs \
+    && printf 'fn main() {}\n' > apps/desktop/src/main.rs \
+    && printf 'fn main() {}\n' > apps/desktop/build.rs
 
 RUN cargo build --release --manifest-path crates/rspreadsheet-server/Cargo.toml --bin rspreadsheet-server \
     && strip /app/target/release/rspreadsheet-server

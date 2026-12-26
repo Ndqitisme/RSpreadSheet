@@ -11,9 +11,14 @@ Ví dụ nhúng trực tiếp Web Component `<r-spreadsheet>` (`@rspreadsheet/co
 
 ## Cách chạy
 
-1. Đảm bảo các gói JS/TS đã được biên dịch từ thư mục gốc monorepo:
+> **Lưu ý:** Các gói `@rspreadsheet/*` hiện **chưa được phát hành lên npm**; ví dụ này nạp trực tiếp bản build cục bộ từ `../../packages/*/dist/`.
+
+1. Cài phụ thuộc và biên dịch các gói WASM + JS/TS từ thư mục gốc monorepo (yêu cầu `rustup target add wasm32-unknown-unknown` và `wasm-pack`):
 
 ```bash
+pnpm install
+pnpm --filter @rspreadsheet/wasm run build:wasm
+pnpm --filter @rspreadsheet/wasm-xls run build:wasm
 pnpm build
 ```
 

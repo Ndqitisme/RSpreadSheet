@@ -14,10 +14,14 @@
 
 ### Trong monorepo RSpreadsheet
 
+Yêu cầu đã cài `rustup target add wasm32-unknown-unknown` và `wasm-pack` (xem mục *Building from source* ở [`README.md`](../../README.md)).
+
 ```bash
 # Từ thư mục gốc RSpreadsheet:
-pnpm build
 pnpm install
+pnpm --filter @rspreadsheet/wasm run build:wasm
+pnpm --filter @rspreadsheet/wasm-xls run build:wasm
+pnpm build
 pnpm --filter rspreadsheet-example-react-vite dev
 ```
 
@@ -29,7 +33,7 @@ pnpm --filter rspreadsheet-example-react-vite run bundle
 
 ### Dùng độc lập ngoài monorepo
 
-Thay các giá trị `"workspace:*"` trong `package.json` bằng phiên bản đã phát hành (ví dụ `"^0.1.0"`), sau đó chạy:
+> **Lưu ý:** Các gói `@rspreadsheet/*` hiện **chưa được phát hành lên npm**. Để dùng ở dự án ngoài monorepo, hãy build tại thư mục gốc theo các bước trên, tạo gói `.tgz` bằng `pnpm pack` trong từng thư mục `packages/*`, rồi thay các mục `"workspace:*"` trong `package.json` bằng đường dẫn tới các tệp `.tgz` cục bộ đó (khi gói được phát hành lên npm sẽ dùng phiên bản `"^0.1.0"`). Sau đó chạy:
 
 ```bash
 npm install

@@ -109,7 +109,8 @@ Khi cùng đặt cả hai, **cờ CLI ghi đè biến môi trường**. Luôn ư
 Mọi điểm cuối HTTP và bắt tay WebSocket `CLIENT_HELLO` đều đi qua một cổng kiểm soát thống nhất (`AuthManager::verify_room_access`):
 
 1. **Mã PIN 6 số (`RSPREADSHEET_PIN` / `--pin`):**
-   - Nếu không cấu hình cơ chế xác thực nào khác, máy chủ tự sinh mã PIN 6 chữ số bằng CSPRNG khi khởi động và chỉ in ra console tương tác (không bao giờ ghi vào tệp log).
+   - Nếu không cấu hình cơ chế xác thực nào khác, máy chủ tự sinh mã PIN 6 chữ số bằng CSPRNG khi khởi động và chỉ in ra console tương tác (`IsTerminal`), tự ẩn khi stdout bị chuyển hướng sang tệp log hoặc pipe.
+   - Mã PIN đã cấu hình sẵn qua `RSPREADSHEET_PIN` / `--pin` không bao giờ được in ra stdout hay log. Khi chạy nền / Docker / chuyển hướng log, hãy luôn cấu hình rõ `RSPREADSHEET_PIN`, `RSPREADSHEET_TOKEN` hoặc `RSPREADSHEET_HMAC_SECRET`.
    - So sánh hằng thời gian (SHA-256 + `subtle::ConstantTimeEq`).
 2. **Bearer Token tĩnh (`RSPREADSHEET_TOKEN` & `RSPREADSHEET_READ_ONLY_TOKEN`):**
    - Tách rõ 2 vai trò: `ReadWrite` (được gửi `OP_DELTA`) và `ReadOnly` (xem dữ liệu, xuất `.xlsx`, trao đổi con trỏ `PRESENCE_UPDATE`, nhưng mọi `OP_DELTA` bị từ chối và không tạo phòng rác trên đĩa).

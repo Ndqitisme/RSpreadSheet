@@ -19,7 +19,7 @@
     <Company>RSpreadsheet</Company>
     <Product>RSpreadsheet.WinForms</Product>
     <Description>Lightweight, high-performance WinForms spreadsheet control powered by RSpreadsheet (&lt;r-spreadsheet&gt; HTML5 Canvas + WebView2 SharedBuffer + vector Light-paper PDF export + optional LAN collaboration).</Description>
-    <PackageTags>spreadsheet;excel;xlsx;xls;csv;winforms;webview2;reogrid;rspreadsheet</PackageTags>
+    <PackageTags>spreadsheet;excel;xlsx;xls;csv;winforms;webview2;rspreadsheet</PackageTags>
     <PackageLicenseExpression>MIT OR Apache-2.0</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <RepositoryType>git</RepositoryType>

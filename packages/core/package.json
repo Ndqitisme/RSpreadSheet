@@ -3,6 +3,15 @@
   "version": "0.1.0",
   "description": "Zero-copy RSF1 binary decoder, 4-viewport 60 FPS Canvas renderer, Excel-grade IME input controller, two-way HTML/TSV clipboard, vector print preview, and soft-UI <r-spreadsheet> Web Component.",
   "license": "MIT OR Apache-2.0",
+  "homepage": "https://github.com/Ndqitisme/RSpreadSheet#readme",
+  "bugs": {
+    "url": "https://github.com/Ndqitisme/RSpreadSheet/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Ndqitisme/RSpreadSheet.git",
+    "directory": "packages/core"
+  },
   "type": "module",
   "sideEffects": [
     "./dist/index.js",
@@ -50,6 +59,7 @@
   },
   "files": [
     "dist",
+    "README.md",
     "LICENSE-MIT",
     "LICENSE-APACHE"
   ],

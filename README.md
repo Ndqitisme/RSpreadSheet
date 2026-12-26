@@ -240,9 +240,11 @@ dotnet test dotnet/RSpreadsheet.sln -c Release
 End-to-end tests drive the built packages. Run them after `pnpm build`; they require Chrome or Edge.
 
 ```bash
-cargo build --release -p rspreadsheet-server  # rebuild after any change to crates/: the tests run target/release
+cargo build --release -p rspreadsheet-server  # rebuild after any change to crates/: collab tests run target/release
 pnpm --filter rspreadsheet-e2e run e2e        # user interface and collaboration
 pnpm --filter rspreadsheet-e2e run consumer   # installation into an empty project (Vite, webpack, SSR)
+
+cargo build -p rspreadsheet-desktop           # rebuild after any change to apps/desktop: desktop test runs target/debug
 pnpm --filter rspreadsheet-e2e run windows    # WinForms control and desktop application (Windows only)
 ```
 

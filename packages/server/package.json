@@ -3,6 +3,15 @@
   "version": "0.1.0",
   "description": "On-Premise / LAN CLI wrapper, Node.js lifecycle API, and Docker deployment bundle for the RSpreadsheet RSWS v1 collaboration server.",
   "license": "MIT OR Apache-2.0",
+  "homepage": "https://github.com/Ndqitisme/RSpreadSheet#readme",
+  "bugs": {
+    "url": "https://github.com/Ndqitisme/RSpreadSheet/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Ndqitisme/RSpreadSheet.git",
+    "directory": "packages/server"
+  },
   "type": "module",
   "sideEffects": false,
   "engines": {

@@ -4,23 +4,25 @@ On-Premise & LAN CLI wrapper, zero-dependency Node.js lifecycle API, and Docker 
 
 ## Quick Start (CLI)
 
+> **Package availability:** `@rspreadsheet/server` is not published to npm yet. Build it from the monorepo root (or install a local tarball created with `pnpm pack`), and always invoke it with the scoped name `@rspreadsheet/server` — never unscoped `rspreadsheet-server`.
+
 Build the native server binary once from the monorepo root (or set `RSPREADSHEET_SERVER_BIN`):
 
 ```bash
-cargo build --release --manifest-path crates/rspreadsheet-server/Cargo.toml
+cargo build --release -p rspreadsheet-server
 ```
 
 Start a LAN collaboration server sharing a workbook directory or a single `.xlsx` file:
 
 ```bash
 # Multi-room LAN server with a 6-digit PIN passed via environment variable
-RSPREADSHEET_PIN=482910 npx rspreadsheet-server --bind 0.0.0.0 --port 8787 --data-dir ./data
+RSPREADSHEET_PIN=482910 npx @rspreadsheet/server --bind 0.0.0.0 --port 8787 --data-dir ./data
 
 # Share a single .xlsx workbook with periodic atomic saves (every 30s + on Ctrl+C)
-RSPREADSHEET_PIN=482910 npx rspreadsheet-server --xlsx ./budget.xlsx --save-interval-secs 30
+RSPREADSHEET_PIN=482910 npx @rspreadsheet/server --xlsx ./budget.xlsx --save-interval-secs 30
 ```
 
-> **Security:** Pass `RSPREADSHEET_PIN`, `RSPREADSHEET_TOKEN`, `RSPREADSHEET_READ_ONLY_TOKEN`, and `RSPREADSHEET_HMAC_SECRET` via environment variables rather than CLI flags so credentials never appear in shell history or OS process listings.
+> **Security:** Pass `RSPREADSHEET_PIN`, `RSPREADSHEET_TOKEN`, `RSPREADSHEET_READ_ONLY_TOKEN`, and `RSPREADSHEET_HMAC_SECRET` via environment variables rather than CLI flags so credentials never appear in shell history or OS process listings. Configured PINs are never printed to stdout or logs, and auto-generated PINs are only printed when stdout is an interactive terminal — for headless, piped, or Docker deployments, always configure an explicit PIN, Bearer token, or HMAC secret.
 
 ## Programmatic Node.js API
 
@@ -46,11 +48,15 @@ await server.stop();
 
 ### Binary Auto-Resolution Order (`resolveServerBinaryPath`)
 
-1. Explicit `explicitPath` / `options.binaryPath`
-2. `RSPREADSHEET_SERVER_BIN` environment variable
-3. Bundled platform binary: `packages/server/bin/<platform>-<arch>/rspreadsheet-server[.exe]`
-4. Local monorepo build outputs: `target/release/` then `target/w2b-server/release/`
+The `@rspreadsheet/server` npm package tarball does **not** ship prebuilt native `rspreadsheet-server` binaries (`bin/<platform>-<arch>/` is not included in `package.json` `files`). To run the CLI or `startRSpreadsheetServer()`, provide the native binary in one of the locations probed in strict priority order:
+
+1. Explicit `explicitPath` / `options.binaryPath` (fails immediately if missing or not executable)
+2. `RSPREADSHEET_SERVER_BIN` environment variable (fails immediately if set to a missing/non-executable path)
+3. Bundled platform binary directory if populated locally: `packages/server/bin/<platform>-<arch>/rspreadsheet-server[.exe]`
+4. Local monorepo release build outputs (walking up to 4 ancestor directories from the package root and `cwd`): `target/release/` then `target/w2b-server/release/` (built via `cargo build --release -p rspreadsheet-server`; debug `target/debug/` outputs are not used)
 5. System `PATH`
+
+If none of these exist, `ServerBinaryNotFoundError` is thrown with the searched locations and build/Docker instructions.
 
 ## Docker / On-Premise Deployment
 
