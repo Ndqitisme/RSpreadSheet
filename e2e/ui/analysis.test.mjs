@@ -93,7 +93,7 @@ test('a pivot table with two levels of rows shows a total for each group', async
   await s.click(0, 0);
   await command(s, 'Chèn', 'Bảng tổng hợp…');
   const dialog = s.host.getByRole('dialog');
-  await dialog.getByLabel('Hàng, cấp thứ hai').selectOption('Hàng');
+  await dialog.getByLabel('Dòng, cấp thứ hai').selectOption('Hàng');
   await dialog.getByLabel('Cách tính').selectOption('Đếm');
   await s.keys.press('Enter');
   await dialog.waitFor({ state: 'detached' });

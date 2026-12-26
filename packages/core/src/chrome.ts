@@ -447,7 +447,7 @@ const BUILTIN_EXCEL_FUNCTIONS: readonly BuiltinFnDoc[] = Object.freeze([
   { name: 'IF', category: 'Logical', syntax: 'IF(logical_test, value_if_true, [value_if_false])', summaryVi: 'Kiểm tra điều kiện và trả về giá trị tương ứng', summaryEn: 'Checks a condition and returns one value if TRUE and another if FALSE' },
   { name: 'IFS', category: 'Logical', syntax: 'IFS(test1, value1, [test2, value2], ...)', summaryVi: 'Kiểm tra tuần tự nhiều điều kiện', summaryEn: 'Checks multiple conditions and returns the first matching value' },
   { name: 'IFERROR', category: 'Logical', syntax: 'IFERROR(value, value_if_error)', summaryVi: 'Trả về giá trị dự phòng khi biểu thức báo lỗi', summaryEn: 'Returns fallback value if expression evaluates to an error' },
-  { name: 'XLOOKUP', category: 'Lookup', syntax: 'XLOOKUP(lookup_value, lookup_array, return_array, [if_not_found])', summaryVi: 'Tra cứu hiện đại theo hàng hoặc cột', summaryEn: 'Searches a range or array and returns corresponding item' },
+  { name: 'XLOOKUP', category: 'Lookup', syntax: 'XLOOKUP(lookup_value, lookup_array, return_array, [if_not_found])', summaryVi: 'Tra cứu hiện đại theo dòng hoặc cột', summaryEn: 'Searches a range or array and returns corresponding item' },
   { name: 'XMATCH', category: 'Lookup', syntax: 'XMATCH(lookup_value, lookup_array, [match_mode])', summaryVi: 'Trả về vị trí tương đối của mục trong mảng', summaryEn: 'Returns the relative position of an item in an array' },
   { name: 'VLOOKUP', category: 'Lookup', syntax: 'VLOOKUP(lookup_value, table_array, col_index_num, [range_lookup])', summaryVi: 'Dò tìm theo cột đầu tiên của bảng', summaryEn: 'Looks for a value in the leftmost column of a table' },
   { name: 'INDEX', category: 'Lookup', syntax: 'INDEX(array, row_num, [column_num])', summaryVi: 'Lấy giá trị tại giao điểm dòng và cột', summaryEn: 'Returns a value at the intersection of row and column' },
@@ -457,7 +457,7 @@ const BUILTIN_EXCEL_FUNCTIONS: readonly BuiltinFnDoc[] = Object.freeze([
   { name: 'UNIQUE', category: 'Dynamic Array', syntax: 'UNIQUE(array, [by_col], [exactly_once])', summaryVi: 'Trích danh sách các giá trị duy nhất', summaryEn: 'Returns a list of unique values in a list or range' },
   { name: 'SEQUENCE', category: 'Dynamic Array', syntax: 'SEQUENCE(rows, [columns], [start], [step])', summaryVi: 'Sinh mảng số tuần tự hai chiều', summaryEn: 'Generates a list of sequential numbers in an array' },
   { name: 'GROUPBY', category: 'Dynamic Array', syntax: 'GROUPBY(row_fields, values, function, ...)', summaryVi: 'Nhóm và tổng hợp dữ liệu bằng một công thức', summaryEn: 'Groups and aggregates rows using a summary function' },
-  { name: 'PIVOTBY', category: 'Dynamic Array', syntax: 'PIVOTBY(row_fields, col_fields, values, function, ...)', summaryVi: 'Tổng hợp chéo hai chiều theo hàng và cột', summaryEn: 'Groups and aggregates data across row and column axes' },
+  { name: 'PIVOTBY', category: 'Dynamic Array', syntax: 'PIVOTBY(row_fields, col_fields, values, function, ...)', summaryVi: 'Tổng hợp chéo hai chiều theo dòng và cột', summaryEn: 'Groups and aggregates data across row and column axes' },
   { name: 'LET', category: 'Lambda', syntax: 'LET(name1, name_value1, calculation_or_name2, ...)', summaryVi: 'Đặt tên biến trung gian trong công thức', summaryEn: 'Assigns names to calculation results inside a formula' },
   { name: 'LAMBDA', category: 'Lambda', syntax: 'LAMBDA([parameter1, ...], calculation)', summaryVi: 'Tạo hàm tùy chỉnh tái sử dụng', summaryEn: 'Creates a custom, reusable function value' },
   { name: 'TEXTSPLIT', category: 'Text', syntax: 'TEXTSPLIT(text, col_delimiter, [row_delimiter])', summaryVi: 'Tách chuỗi thành mảng ô theo dấu phân cách', summaryEn: 'Splits text strings by using column and row delimiters' },
@@ -1859,6 +1859,14 @@ export function buildSpreadsheetShadowCss(): string {
   overflow: hidden;
   text-overflow: ellipsis;
   overflow-wrap: anywhere;
+}
+
+/* A long rule keeps its row short: two lines, and the full text is in the tooltip. */
+.rs-rule-text > strong {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
 }
 
 .rs-rule-text > span {

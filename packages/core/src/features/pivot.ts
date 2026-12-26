@@ -49,8 +49,8 @@ function openPivot(host: FeatureHost): void {
       form.note(`${host.say({ vi: 'Dữ liệu', en: 'Data' })}: ${formatRangeAddress(range)}`);
       const isText = columns.findIndex((c) => c.kind === 'text');
       form.row((row) => {
-        rows = row.select(host.say({ vi: 'Hàng', en: 'Rows' }), fields, String(Math.max(0, isText)));
-        subRows = row.select(host.say({ vi: 'Hàng, cấp thứ hai', en: 'Rows, second level' }), [none, ...fields]);
+        rows = row.select(host.say({ vi: 'Dòng', en: 'Rows' }), fields, String(Math.max(0, isText)));
+        subRows = row.select(host.say({ vi: 'Dòng, cấp thứ hai', en: 'Rows, second level' }), [none, ...fields]);
       });
       across = form.select(host.say({ vi: 'Cột', en: 'Columns' }), [none, ...fields]);
       const lastNumber = columns.map((c) => c.kind).lastIndexOf('number');
@@ -70,7 +70,7 @@ function openPivot(host: FeatureHost): void {
     submit() {
       const keys = [rows.value, subRows.value, across.value].filter((key) => key !== NONE);
       if (new Set(keys).size < keys.length) {
-        return host.say({ vi: 'Chọn mỗi cột dữ liệu một lần cho Hàng và Cột.', en: 'Use each data column once in Rows and Columns.' });
+        return host.say({ vi: 'Chọn mỗi cột dữ liệu một lần cho Dòng và Cột.', en: 'Use each data column once in Rows and Columns.' });
       }
       const source = quoteSheet(backend.listSheets()[sheet]!.name);
       const column = (field: string): CellRange => {

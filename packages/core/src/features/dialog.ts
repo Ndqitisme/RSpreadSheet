@@ -230,12 +230,14 @@ export function showDialog(
   dialog.style.width = `min(${spec.widthPx ?? 420}px, 100%)`;
   dialog.setAttribute('role', 'dialog');
   dialog.setAttribute('aria-modal', 'true');
-  dialog.setAttribute('aria-label', spec.title);
+  // A menu label ends in … because it opens a dialog; the dialog's own title does not.
+  const heading = spec.title.replace(/…$/, '');
+  dialog.setAttribute('aria-label', heading);
 
   const head = document.createElement('div');
   head.className = 'rs-dialog-head';
   const title = document.createElement('span');
-  title.textContent = spec.title;
+  title.textContent = heading;
   const closeX = button('', '', cancel);
   closeX.title = buttons.close;
   closeX.setAttribute('aria-label', buttons.close);

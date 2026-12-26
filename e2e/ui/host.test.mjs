@@ -245,3 +245,21 @@ test('the page hears about each change of the selection once', async (t) => {
   await s.settle();
   assert.deepEqual(await s.page.evaluate(() => window.selections), [`${name}!B2`, `${name}!B2:B3`]);
 });
+
+test('a backend given after the grid is on the page still gets every menu', async (t) => {
+  const s = await open(t, { grid: null });
+  await s.page.evaluate(async () => {
+    window.rs.core.defineSpreadsheetElement();
+    const el = document.createElement('r-spreadsheet');
+    el.setAttribute('locale', 'en-US');
+    el.style.cssText = 'display:block;width:1000px;height:560px';
+    document.body.append(el);
+    const backend = new window.rs.core.WasmBackendAdapter({ localeId: 'en-US' });
+    await backend.init();
+    el.backend = backend;
+  });
+  const grid = s.page.locator('r-spreadsheet').last();
+  for (const name of ['Insert', 'Format', 'Data']) {
+    assert.equal(await grid.getByRole('button', { name, exact: true }).count(), 1, `the ${name} menu is there`);
+  }
+});

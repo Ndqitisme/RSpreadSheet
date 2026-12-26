@@ -18,7 +18,7 @@ function openRuleManager(host: FeatureHost): void {
   host.openDialog({
     title: host.say(manageRules.label),
     okLabel: host.messages.close,
-    widthPx: 640,
+    widthPx: 760,
     build: (form) => {
       const redraw = form.section((part) => {
         const rules = backend.listConditionalFormats!(sheet, host.activeCell);

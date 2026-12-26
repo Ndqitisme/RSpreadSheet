@@ -847,6 +847,10 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     this.controller.backend = next;
     this.renderer?.setBackend(next);
     this.inputController?.setBackend(next);
+    // The menus offer what the backend supports, so a backend given after the grid is on the page
+    // (plain HTML) needs them built again.
+    this.rebuildToolbarDom();
+    this.syncToolbarActiveStates();
     this.syncDomChrome();
   }
 
