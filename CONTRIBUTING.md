@@ -74,7 +74,7 @@ done
 Chạy trên gói đã build, bằng Chrome hoặc Edge có sẵn trong máy.
 
 ```bash
-cargo build -p rspreadsheet-server
+cargo build --release -p rspreadsheet-server  # build lại sau mỗi lần sửa crates/: test chạy target/release
 pnpm --filter rspreadsheet-e2e run e2e        # giao diện và cộng tác nhiều người
 pnpm --filter rspreadsheet-e2e run consumer   # cài vào dự án trống: Vite, webpack, SSR (cần mạng)
 pnpm --filter rspreadsheet-e2e run windows    # điều khiển WinForms và ứng dụng desktop (chỉ Windows)
