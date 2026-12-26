@@ -43,4 +43,18 @@ test('the control from C# and from the keyboard', async (t) => {
   await s.keys.press('Control+c');
   await s.click(0, 2);
   assert.equal(log().filter((e) => e.name === 'changed').length, 6);
+  await s.select(1, 2, 2, 3);
+  await s.settle();
+  assert.deepEqual(
+    log().filter((e) => e.name === 'selected').slice(-3).map((e) => e.value),
+    ['C1', 'C2', 'C2:D3'],
+  );
+
+  await s.call('setHyperlink', 0, 0, 2, { target: 'https://example.com/' });
+  await s.keys.down('Control');
+  await s.click(0, 2);
+  await s.keys.up('Control');
+  await s.page.waitForTimeout(300);
+  assert.deepEqual(log().filter((e) => e.name === 'link').map((e) => e.value), ['https://example.com/']);
+  assert.equal(log().find((e) => e.name === 'error'), undefined);
 });

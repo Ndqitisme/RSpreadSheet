@@ -1,14 +1,18 @@
 //! Render-only cell look overrides (`CellLook` & `CellLookProvider`, port of ReoGrid `ICellLookProvider.cs`)
 //! and fast zero-mutation evaluator for worksheet `ConditionalFormatRule`s (`ColorScale`, `DataBar`,
-//! `IconSet`, and `CellValue` highlights).
+//! `IconSet`, and highlights by value, rank or formula).
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
-use rspreadsheet_locale::{NumberCulture, excel_float_cmp, excel_float_eq};
+use rspreadsheet_locale::{excel_float_cmp, excel_float_eq, NumberCulture};
 use rspreadsheet_model::{
-    CellBorders, CellValue, CfValueObject, ComparisonOperator, ConditionalFormatKind,
-    ConditionalFormatRule, DxfStyle, IconSetKind, SheetStore, VisualRect, Workbook,
-    excel_names_eq_ignore_case, parse_a1_cell, resolve_stable_range, unquote_sheet_name,
+    excel_names_eq_ignore_case, format_a1, parse_a1_cell, resolve_stable_range, rule_base_cell,
+    unquote_sheet_name, CellBorders, CellValue, CfValueObject, ComparisonOperator,
+    ConditionalFormatKind, ConditionalFormatRule, DxfStyle, IconSetKind, SheetId, SheetStore,
+    VisualRect, Workbook,
 };
 
 use crate::ink_map::{pack_argb, unpack_argb};
@@ -190,21 +194,108 @@ pub trait CellLookProvider {
     fn try_get_look(&self, visual_row: u32, visual_col: u32) -> Option<CellLook>;
 }
 
+/// Value a rule compares a cell with, or that its formula gives.
 #[derive(Clone, Debug)]
-enum PreparedOperand {
+pub enum RuleValue {
     Empty,
     Number(f64),
     Bool(bool),
     Text(String),
+    /// An error, which no rule matches.
     Invalid,
+}
+
+impl RuleValue {
+    fn is_true(&self) -> bool {
+        match *self {
+            Self::Bool(b) => b,
+            Self::Number(n) => n != 0.0,
+            _ => false,
+        }
+    }
+}
+
+/// Evaluates the formulas of rules. Implemented where the formula engine is available.
+pub trait RuleFormulas {
+    /// Value of `formula`, written for the cell `base` of `sheet`, at the cell `at`.
+    fn evaluate(
+        &self,
+        sheet: SheetId,
+        formula: &str,
+        base: (u32, u32),
+        at: (u32, u32),
+    ) -> RuleValue;
+}
+
+/// Sheet, position of the rule, nth formula of the rule, and cell.
+type FormulaAt = (SheetId, usize, u8, u32, u32);
+
+/// Formula results kept between frames: far more than a screen shows.
+const MAX_CACHED_VALUES: usize = 100_000;
+
+/// What the rules of a workbook worked out about its cells. Replace it when a cell or rule changes.
+#[derive(Default)]
+pub struct RuleCache {
+    prepared: RefCell<HashMap<SheetId, Rc<Vec<PreparedCfRule>>>>,
+    values: RefCell<HashMap<FormulaAt, RuleValue>>,
+}
+
+/// Lets rules use formulas and keep their results between frames.
+#[derive(Clone, Copy)]
+pub struct RuleContext<'a> {
+    pub formulas: &'a dyn RuleFormulas,
+    pub cache: &'a RuleCache,
+}
+
+/// A value that is the same for every cell of a rule, or a formula to evaluate at each.
+#[derive(Clone, Debug)]
+enum Operand {
+    Fixed(RuleValue),
+    Formula(String),
+}
+
+/// Cell value as compared by the duplicate rule.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+enum ValueKey {
+    Number(u64),
+    Bool(bool),
+    Text(String),
+}
+
+impl ValueKey {
+    fn new(wb: &Workbook, value: &CellValue) -> Option<Self> {
+        match *value {
+            // Adding zero makes one key of 0 and -0.
+            CellValue::Number(n) => Some(Self::Number((n + 0.0).to_bits())),
+            CellValue::Bool(b) => Some(Self::Bool(b)),
+            CellValue::Text(id) => Some(Self::Text(wb.strings.get(id).to_lowercase())),
+            CellValue::Empty | CellValue::Error(_) => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
 enum PreparedRuleKind {
     CellValue {
         operator: ComparisonOperator,
-        op1: PreparedOperand,
-        op2: Option<PreparedOperand>,
+        op1: Operand,
+        op2: Option<Operand>,
+        dxf: DxfStyle,
+    },
+    Formula {
+        formula: String,
+        dxf: DxfStyle,
+    },
+    Duplicates {
+        repeated: HashSet<ValueKey>,
+        unique: bool,
+        dxf: DxfStyle,
+    },
+    /// Numbers on one side of `limit`: the top or bottom ranks, above or below the average.
+    Limit {
+        limit: f64,
+        below: bool,
+        or_equal: bool,
         dxf: DxfStyle,
     },
     ColorScale2 {
@@ -242,6 +333,8 @@ enum PreparedRuleKind {
 #[derive(Clone, Debug)]
 struct PreparedCfRule {
     rects: Vec<VisualRect>,
+    /// Cell the formulas of the rule are written for.
+    base: (u32, u32),
     stop_if_true: bool,
     kind: PreparedRuleKind,
 }
@@ -253,56 +346,146 @@ struct PreparedCfRule {
 pub struct SheetConditionalLookEvaluator<'a> {
     wb: &'a Workbook,
     sheet: &'a SheetStore,
-    rules: Vec<PreparedCfRule>,
+    rules: Rc<Vec<PreparedCfRule>>,
+    context: Option<RuleContext<'a>>,
 }
 
 impl<'a> SheetConditionalLookEvaluator<'a> {
     /// Builds a frame-scoped conditional formatting evaluator without mutating `wb` or `sheet`.
-    pub fn new(wb: &'a Workbook, sheet: &'a SheetStore) -> Self {
-        if sheet.conditional_formats.is_empty() {
-            return Self {
-                wb,
-                sheet,
-                rules: Vec::new(),
-            };
-        }
-
-        // Order rules by ascending OpenXML priority (`priority = 1` wins first), preserving slice order on ties.
-        let mut ordered: Vec<(usize, &ConditionalFormatRule)> =
-            sheet.conditional_formats.iter().enumerate().collect();
-        ordered.sort_by_key(|&(idx, r)| (r.priority, idx));
-
-        let mut prepared = Vec::with_capacity(ordered.len());
-        for (_, rule) in ordered {
-            let rects: Vec<VisualRect> = rule
-                .ranges
-                .iter()
-                .filter_map(|sr| resolve_stable_range(sr, &sheet.rows, &sheet.cols))
-                .collect();
-            if rects.is_empty() {
-                continue;
-            }
-
-            if let Some(kind) = prepare_rule_kind(wb, sheet, &rects, &rule.kind) {
-                prepared.push(PreparedCfRule {
-                    rects,
-                    stop_if_true: rule.stop_if_true,
-                    kind,
-                });
-            }
-        }
-
+    /// Rules that need a formula evaluated apply only when there is a `context`.
+    pub fn new(wb: &'a Workbook, sheet: &'a SheetStore, context: Option<RuleContext<'a>>) -> Self {
+        let rules = match context {
+            _ if sheet.conditional_formats.is_empty() => Rc::default(),
+            Some(context) => context
+                .cache
+                .prepared
+                .borrow_mut()
+                .entry(sheet.id)
+                .or_insert_with(|| Rc::new(prepare_rules(wb, sheet, Some(context.formulas))))
+                .clone(),
+            None => Rc::new(prepare_rules(wb, sheet, None)),
+        };
         Self {
             wb,
             sheet,
-            rules: prepared,
+            rules,
+            context,
         }
+    }
+
+    /// Value of the `nth` formula of rule `index` at a cell.
+    fn formula_value(&self, index: usize, nth: u8, formula: &str, at: (u32, u32)) -> RuleValue {
+        let Some(context) = self.context else {
+            return RuleValue::Invalid;
+        };
+        let key = (self.sheet.id, index, nth, at.0, at.1);
+        if let Some(value) = context.cache.values.borrow().get(&key) {
+            return value.clone();
+        }
+        let base = self.rules[index].base;
+        let value = context.formulas.evaluate(self.sheet.id, formula, base, at);
+        let mut values = context.cache.values.borrow_mut();
+        if values.len() >= MAX_CACHED_VALUES {
+            values.clear();
+        }
+        values.insert(key, value.clone());
+        value
+    }
+
+    fn highlights(&self, index: usize, at: (u32, u32), cell: &CellValue) -> Option<&DxfStyle> {
+        let (matches, dxf) = match &self.rules[index].kind {
+            PreparedRuleKind::CellValue {
+                operator,
+                op1,
+                op2,
+                dxf,
+            } => {
+                let value = |nth, operand: &Operand| match operand {
+                    Operand::Fixed(value) => value.clone(),
+                    Operand::Formula(formula) => self.formula_value(index, nth, formula, at),
+                };
+                let (op1, op2) = (value(0, op1), op2.as_ref().map(|op2| value(1, op2)));
+                let matches = matches_comparison(self.wb, cell, *operator, &op1, op2.as_ref());
+                (matches, dxf)
+            }
+            PreparedRuleKind::Formula { formula, dxf } => {
+                (self.formula_value(index, 0, formula, at).is_true(), dxf)
+            }
+            PreparedRuleKind::Duplicates {
+                repeated,
+                unique,
+                dxf,
+            } => {
+                let key = ValueKey::new(self.wb, cell);
+                (
+                    key.is_some_and(|key| repeated.contains(&key) != *unique),
+                    dxf,
+                )
+            }
+            PreparedRuleKind::Limit {
+                limit,
+                below,
+                or_equal,
+                dxf,
+            } => {
+                let side = if *below {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                };
+                let matches = match cell {
+                    CellValue::Number(n) => match excel_float_cmp(*n, *limit) {
+                        Ordering::Equal => *or_equal,
+                        found => found == side,
+                    },
+                    _ => false,
+                };
+                (matches, dxf)
+            }
+            _ => return None,
+        };
+        matches.then_some(dxf)
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.rules.is_empty()
     }
+}
+
+fn prepare_rules(
+    wb: &Workbook,
+    sheet: &SheetStore,
+    formulas: Option<&dyn RuleFormulas>,
+) -> Vec<PreparedCfRule> {
+    // The lowest OpenXML priority wins, and the order of the list on ties.
+    let mut ordered: Vec<&ConditionalFormatRule> = sheet.conditional_formats.iter().collect();
+    ordered.sort_by_key(|rule| rule.priority);
+    ordered
+        .into_iter()
+        .filter_map(|rule| {
+            let rects: Vec<VisualRect> = rule
+                .ranges
+                .iter()
+                .filter_map(|sr| resolve_stable_range(sr, &sheet.rows, &sheet.cols))
+                .collect();
+            let base = rule_base_cell(&rule.ranges, sheet)?;
+            let source = RuleSource {
+                wb,
+                sheet,
+                rects: &rects,
+                base,
+                formulas,
+            };
+            let kind = prepare_rule_kind(&source, &rule.kind)?;
+            Some(PreparedCfRule {
+                rects,
+                base,
+                stop_if_true: rule.stop_if_true,
+                kind,
+            })
+        })
+        .collect()
 }
 
 impl CellLookProvider for SheetConditionalLookEvaluator<'_> {
@@ -313,11 +496,19 @@ impl CellLookProvider for SheetConditionalLookEvaluator<'_> {
         let cell_val = self.sheet.get_value_at(visual_row, visual_col);
         let mut acc: Option<CellLook> = None;
 
-        for rule in &self.rules {
-            if !rule.rects.iter().any(|r| r.contains(visual_row, visual_col)) {
+        for (index, rule) in self.rules.iter().enumerate() {
+            if !rule
+                .rects
+                .iter()
+                .any(|r| r.contains(visual_row, visual_col))
+            {
                 continue;
             }
-            let Some(step_look) = evaluate_prepared_kind(self.wb, &cell_val, &rule.kind) else {
+            let highlight = self.highlights(index, (visual_row, visual_col), &cell_val);
+            let Some(step_look) = highlight
+                .map(dxf_to_cell_look)
+                .or_else(|| evaluate_scale(&cell_val, &rule.kind))
+            else {
                 continue;
             };
             match &mut acc {
@@ -333,6 +524,48 @@ impl CellLookProvider for SheetConditionalLookEvaluator<'_> {
     }
 }
 
+/// What a rule is prepared from.
+struct RuleSource<'a> {
+    wb: &'a Workbook,
+    sheet: &'a SheetStore,
+    rects: &'a [VisualRect],
+    base: (u32, u32),
+    formulas: Option<&'a dyn RuleFormulas>,
+}
+
+impl RuleSource<'_> {
+    /// Calls `f` with every cell value, once even where the ranges overlap.
+    fn for_each_value(&self, mut f: impl FnMut(&CellValue)) {
+        for (nth, &rect) in self.rects.iter().enumerate() {
+            self.sheet
+                .for_each_cell_in_visual_rect(rect, |row, col, _, _, view| {
+                    if !self.rects[..nth].iter().any(|r| r.contains(row, col)) {
+                        f(&view.value);
+                    }
+                });
+        }
+    }
+
+    fn operand(&self, formula: &str) -> Operand {
+        match literal_operand(formula) {
+            Some(value) => Operand::Fixed(value),
+            None if self.formulas.is_some() => Operand::Formula(formula.to_string()),
+            None => Operand::Fixed(reference_operand(self.wb, self.sheet, formula)),
+        }
+    }
+
+    /// Value of a formula that is the same for the whole rule.
+    fn value(&self, formula: &str) -> RuleValue {
+        match (self.operand(formula), self.formulas) {
+            (Operand::Fixed(value), _) => value,
+            (Operand::Formula(formula), Some(formulas)) => {
+                formulas.evaluate(self.sheet.id, &formula, self.base, self.base)
+            }
+            _ => RuleValue::Invalid,
+        }
+    }
+}
+
 struct RangeNumericStats {
     min: f64,
     max: f64,
@@ -340,34 +573,24 @@ struct RangeNumericStats {
 }
 
 impl RangeNumericStats {
-    fn collect(sheet: &SheetStore, rects: &[VisualRect], need_sorted: bool) -> Option<Self> {
+    fn collect(source: &RuleSource<'_>, need_sorted: bool) -> Option<Self> {
         let mut min = f64::INFINITY;
         let mut max = f64::NEG_INFINITY;
         let mut count = 0usize;
         let mut sorted = Vec::new();
 
-        for (r_idx, &rect) in rects.iter().enumerate() {
-            sheet.for_each_cell_in_visual_rect(rect, |vr, vc, _, _, view| {
-                // Avoid double-counting if a rule has overlapping target ranges.
-                if rects[..r_idx].iter().any(|prev| prev.contains(vr, vc)) {
-                    return;
-                }
-                if let CellValue::Number(n) = view.value {
-                    if n.is_finite() {
-                        if n < min {
-                            min = n;
-                        }
-                        if n > max {
-                            max = n;
-                        }
-                        count += 1;
-                        if need_sorted {
-                            sorted.push(n);
-                        }
+        source.for_each_value(|value| {
+            if let CellValue::Number(n) = *value {
+                if n.is_finite() {
+                    min = min.min(n);
+                    max = max.max(n);
+                    count += 1;
+                    if need_sorted {
+                        sorted.push(n);
                     }
                 }
-            });
-        }
+            }
+        });
 
         if count == 0 {
             return None;
@@ -403,8 +626,7 @@ impl RangeNumericStats {
 
     fn resolve_cfvo(
         &self,
-        wb: &Workbook,
-        sheet: &SheetStore,
+        source: &RuleSource<'_>,
         cfvo: &CfValueObject,
         default_bound: f64,
     ) -> f64 {
@@ -427,12 +649,10 @@ impl RangeNumericStats {
                 }
             }
             CfValueObject::Percentile(p) => self.percentile_inc(*p).unwrap_or(default_bound),
-            CfValueObject::Formula(expr) => {
-                match parse_formula_or_literal_operand(wb, sheet, expr) {
-                    PreparedOperand::Number(n) if n.is_finite() => n,
-                    _ => default_bound,
-                }
-            }
+            CfValueObject::Formula(expr) => match source.value(expr) {
+                RuleValue::Number(n) if n.is_finite() => n,
+                _ => default_bound,
+            },
         };
         if resolved.is_finite() {
             resolved
@@ -458,9 +678,7 @@ fn icon_set_count(kind: IconSetKind) -> u8 {
 }
 
 fn prepare_rule_kind(
-    wb: &Workbook,
-    sheet: &SheetStore,
-    rects: &[VisualRect],
+    source: &RuleSource<'_>,
     kind: &ConditionalFormatKind,
 ) -> Option<PreparedRuleKind> {
     match kind {
@@ -469,33 +687,95 @@ fn prepare_rule_kind(
             formula1,
             formula2,
             style,
-        } => {
-            let op1 = parse_formula_or_literal_operand(wb, sheet, formula1);
-            let op2 = formula2
-                .as_deref()
-                .map(|f2| parse_formula_or_literal_operand(wb, sheet, f2));
-            Some(PreparedRuleKind::CellValue {
-                operator: *operator,
-                op1,
-                op2,
+        } => Some(PreparedRuleKind::CellValue {
+            operator: *operator,
+            op1: source.operand(formula1),
+            op2: formula2.as_deref().map(|f2| source.operand(f2)),
+            dxf: style.clone(),
+        }),
+        ConditionalFormatKind::Formula { style, .. }
+        | ConditionalFormatKind::Text { style, .. }
+        | ConditionalFormatKind::Blanks { style, .. }
+        | ConditionalFormatKind::Errors { style, .. }
+        | ConditionalFormatKind::TimePeriod { style, .. } => {
+            source.formulas?;
+            let (row, col) = source.base;
+            Some(PreparedRuleKind::Formula {
+                formula: kind.cell_formula(&format_a1(row, col, false, false))?,
                 dxf: style.clone(),
             })
         }
-        ConditionalFormatKind::Formula { .. } => {
-            // Arbitrary expression rules require the formula engine (`rspreadsheet-calc`);
-            // handled seamlessly via external `CellLookProvider` hooks if needed.
-            None
+        ConditionalFormatKind::Duplicates { unique, style } => {
+            let (mut seen, mut repeated) = (HashSet::new(), HashSet::new());
+            source.for_each_value(|value| {
+                if let Some(key) = ValueKey::new(source.wb, value) {
+                    if let Some(key) = seen.replace(key) {
+                        repeated.insert(key);
+                    }
+                }
+            });
+            Some(PreparedRuleKind::Duplicates {
+                repeated,
+                unique: *unique,
+                dxf: style.clone(),
+            })
+        }
+        ConditionalFormatKind::Top {
+            rank,
+            percent,
+            bottom,
+            style,
+        } => {
+            let sorted = RangeNumericStats::collect(source, true)?.sorted;
+            let count = if *percent {
+                (sorted.len() as u64 * u64::from(*rank) / 100) as usize
+            } else {
+                *rank as usize
+            };
+            let count = count.clamp(1, sorted.len());
+            Some(PreparedRuleKind::Limit {
+                limit: sorted[if *bottom {
+                    count - 1
+                } else {
+                    sorted.len() - count
+                }],
+                below: *bottom,
+                or_equal: true,
+                dxf: style.clone(),
+            })
+        }
+        ConditionalFormatKind::Average {
+            below,
+            or_equal,
+            std_dev,
+            style,
+        } => {
+            let numbers = RangeNumericStats::collect(source, true)?.sorted;
+            let count = numbers.len() as f64;
+            let mean = numbers.iter().sum::<f64>() / count;
+            let variance = numbers.iter().map(|n| (n - mean).powi(2)).sum::<f64>() / count;
+            let distance = f64::from(*std_dev) * variance.sqrt();
+            Some(PreparedRuleKind::Limit {
+                limit: if *below {
+                    mean - distance
+                } else {
+                    mean + distance
+                },
+                below: *below,
+                or_equal: *or_equal,
+                dxf: style.clone(),
+            })
         }
         ConditionalFormatKind::ColorScale { min, mid, max } => {
             let need_sorted = cfvo_needs_percentile(&min.0)
                 || mid.as_ref().is_some_and(|m| cfvo_needs_percentile(&m.0))
                 || cfvo_needs_percentile(&max.0);
-            let stats = RangeNumericStats::collect(sheet, rects, need_sorted)?;
-            let min_val = stats.resolve_cfvo(wb, sheet, &min.0, stats.min);
-            let max_val = stats.resolve_cfvo(wb, sheet, &max.0, stats.max);
+            let stats = RangeNumericStats::collect(source, need_sorted)?;
+            let min_val = stats.resolve_cfvo(source, &min.0, stats.min);
+            let max_val = stats.resolve_cfvo(source, &max.0, stats.max);
             if let Some((ref mid_vo, mid_argb)) = *mid {
                 let default_mid = stats.min + 0.5 * (stats.max - stats.min);
-                let mid_val = stats.resolve_cfvo(wb, sheet, mid_vo, default_mid);
+                let mid_val = stats.resolve_cfvo(source, mid_vo, default_mid);
                 Some(PreparedRuleKind::ColorScale3 {
                     min_val,
                     min_argb: opaque_if_alpha_zero(min.1),
@@ -522,9 +802,9 @@ fn prepare_rule_kind(
             show_value,
         } => {
             let need_sorted = cfvo_needs_percentile(min) || cfvo_needs_percentile(max);
-            let stats = RangeNumericStats::collect(sheet, rects, need_sorted)?;
-            let min_val = stats.resolve_cfvo(wb, sheet, min, stats.min);
-            let max_val = stats.resolve_cfvo(wb, sheet, max, stats.max);
+            let stats = RangeNumericStats::collect(source, need_sorted)?;
+            let min_val = stats.resolve_cfvo(source, min, stats.min);
+            let max_val = stats.resolve_cfvo(source, max, stats.max);
             Some(PreparedRuleKind::DataBar {
                 min_val,
                 max_val,
@@ -541,7 +821,7 @@ fn prepare_rule_kind(
             show_value,
         } => {
             let need_sorted = thresholds.iter().any(|(vo, _)| cfvo_needs_percentile(vo));
-            let stats = RangeNumericStats::collect(sheet, rects, need_sorted)?;
+            let stats = RangeNumericStats::collect(source, need_sorted)?;
             let count = icon_set_count(*icon_kind);
             let resolved_thresholds: Vec<(f64, bool)> = if thresholds.is_empty() {
                 // Default Excel equal-percent splits (`33%/67%`, `25%/50%/75%`, `20%/40%/60%/80%`).
@@ -550,7 +830,7 @@ fn prepare_rule_kind(
                         let pct = ((step as f64) * 100.0) / (count as f64);
                         let fallback = stats.min + (pct / 100.0) * (stats.max - stats.min);
                         (
-                            stats.resolve_cfvo(wb, sheet, &CfValueObject::Percent(pct), fallback),
+                            stats.resolve_cfvo(source, &CfValueObject::Percent(pct), fallback),
                             true,
                         )
                     })
@@ -569,7 +849,7 @@ fn prepare_rule_kind(
                     .map(|(step_idx, (vo, gte))| {
                         let frac = ((step_idx + 1) as f64) / (count.max(1) as f64);
                         let fallback = stats.min + frac * (stats.max - stats.min);
-                        (stats.resolve_cfvo(wb, sheet, vo, fallback), *gte)
+                        (stats.resolve_cfvo(source, vo, fallback), *gte)
                     })
                     .collect()
             };
@@ -608,88 +888,92 @@ fn is_excel_error_literal(token: &str) -> bool {
         || t.eq_ignore_ascii_case("#GETTING_DATA")
 }
 
-fn cell_value_to_operand(wb: &Workbook, val: CellValue) -> PreparedOperand {
+fn cell_value_to_operand(wb: &Workbook, val: CellValue) -> RuleValue {
     match val {
-        CellValue::Empty => PreparedOperand::Empty,
+        CellValue::Empty => RuleValue::Empty,
         CellValue::Number(n) => {
             if n.is_finite() {
-                PreparedOperand::Number(n)
+                RuleValue::Number(n)
             } else {
-                PreparedOperand::Invalid
+                RuleValue::Invalid
             }
         }
-        CellValue::Bool(b) => PreparedOperand::Bool(b),
-        CellValue::Text(sid) => PreparedOperand::Text(wb.strings.get(sid).to_string()),
-        CellValue::Error(_) => PreparedOperand::Invalid,
+        CellValue::Bool(b) => RuleValue::Bool(b),
+        CellValue::Text(sid) => RuleValue::Text(wb.strings.get(sid).to_string()),
+        CellValue::Error(_) => RuleValue::Invalid,
     }
 }
 
-fn parse_formula_or_literal_operand(
-    wb: &Workbook,
-    sheet: &SheetStore,
-    raw: &str,
-) -> PreparedOperand {
+/// Value of an operand that is a constant; `None` when it depends on cells.
+fn literal_operand(raw: &str) -> Option<RuleValue> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return PreparedOperand::Empty;
+        return Some(RuleValue::Empty);
     }
 
-    let has_leading_eq = trimmed.starts_with('=');
     let expr = trimmed.strip_prefix('=').map(str::trim).unwrap_or(trimmed);
     if expr.is_empty() {
-        return PreparedOperand::Invalid;
+        return Some(RuleValue::Invalid);
     }
 
     // Quoted string literal: `"Hoàn thành"` -> `Hoàn thành`
     if expr.len() >= 2 && expr.starts_with('"') && expr.ends_with('"') {
         let inner = &expr[1..expr.len() - 1];
-        return PreparedOperand::Text(inner.replace("\"\"", "\""));
+        return Some(RuleValue::Text(inner.replace("\"\"", "\"")));
     }
 
     if expr.eq_ignore_ascii_case("TRUE") {
-        return PreparedOperand::Bool(true);
+        return Some(RuleValue::Bool(true));
     }
     if expr.eq_ignore_ascii_case("FALSE") {
-        return PreparedOperand::Bool(false);
+        return Some(RuleValue::Bool(false));
     }
 
     if is_excel_error_literal(expr) {
-        return PreparedOperand::Invalid;
+        return Some(RuleValue::Invalid);
     }
 
     // Standard invariant float (`1234.5`, `-10`) or pinned `vi-VN` number (`1.234,5`).
     // Guard against Rust `f64::from_str` accepting `"NaN"` / `"inf"` / `"infinity"`.
     if let Ok(n) = expr.parse::<f64>() {
-        return if n.is_finite() {
-            PreparedOperand::Number(n)
+        return Some(if n.is_finite() {
+            RuleValue::Number(n)
         } else {
-            PreparedOperand::Invalid
-        };
+            RuleValue::Invalid
+        });
     }
     if let Some((n, is_pct)) = NumberCulture::try_parse_pinned_input(expr) {
         let v = if is_pct { n / 100.0 } else { n };
-        return if v.is_finite() {
-            PreparedOperand::Number(v)
+        return Some(if v.is_finite() {
+            RuleValue::Number(v)
         } else {
-            PreparedOperand::Invalid
-        };
+            RuleValue::Invalid
+        });
     }
+    None
+}
+
+/// Value of an operand that is a cell reference, for callers without a formula engine.
+fn reference_operand(wb: &Workbook, sheet: &SheetStore, raw: &str) -> RuleValue {
+    let trimmed = raw.trim();
+    let has_leading_eq = trimmed.starts_with('=');
+    let expr = trimmed.strip_prefix('=').map(str::trim).unwrap_or(trimmed);
 
     // Sheet-qualified cell/error reference (`'Kho hàng'!C3`, `Sheet2!A1`, `MissingSheet!A1`, `Sheet2!#REF!`).
     if let Some((raw_sheet, cell_part)) = split_sheet_bang(expr) {
         let rhs = cell_part.trim();
         if is_excel_error_literal(rhs) {
-            return PreparedOperand::Invalid;
+            return RuleValue::Invalid;
         }
         if has_leading_eq || parse_a1_cell(rhs).is_some() {
             let Some(clean_name) = unquote_sheet_name(raw_sheet) else {
-                return PreparedOperand::Invalid;
+                return RuleValue::Invalid;
             };
             let Some(target_sheet) = wb.sheet_by_name(&clean_name) else {
-                return PreparedOperand::Invalid;
+                return RuleValue::Invalid;
             };
             let Some((vr, vc, _, _)) = parse_a1_cell(rhs) else {
-                return PreparedOperand::Invalid;
+                return RuleValue::Invalid;
             };
             return cell_value_to_operand(wb, target_sheet.get_value_at(vr, vc));
         }
@@ -703,10 +987,10 @@ fn parse_formula_or_literal_operand(
     // Any remaining `=...` formula expression that is not a literal or resolvable cell reference
     // must not degrade into a plain text string (which would falsely match `NotEqual`).
     if has_leading_eq {
-        return PreparedOperand::Invalid;
+        return RuleValue::Invalid;
     }
 
-    PreparedOperand::Text(expr.to_string())
+    RuleValue::Text(expr.to_string())
 }
 
 fn split_sheet_bang(token: &str) -> Option<(&str, &str)> {
@@ -721,24 +1005,9 @@ fn split_sheet_bang(token: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn evaluate_prepared_kind(
-    wb: &Workbook,
-    cell_val: &CellValue,
-    kind: &PreparedRuleKind,
-) -> Option<CellLook> {
+/// Look given by a colour scale, data bar or icon set.
+fn evaluate_scale(cell_val: &CellValue, kind: &PreparedRuleKind) -> Option<CellLook> {
     match kind {
-        PreparedRuleKind::CellValue {
-            operator,
-            op1,
-            op2,
-            dxf,
-        } => {
-            if matches_comparison(wb, cell_val, *operator, op1, op2.as_ref()) {
-                Some(dxf_to_cell_look(dxf))
-            } else {
-                None
-            }
-        }
         PreparedRuleKind::ColorScale2 {
             min_val,
             min_argb,
@@ -895,6 +1164,7 @@ fn evaluate_prepared_kind(
                 ..CellLook::default()
             })
         }
+        _ => None,
     }
 }
 
@@ -919,7 +1189,11 @@ fn normalize_ratio(v: f64, lo: f64, hi: f64) -> f64 {
         return 0.0;
     }
     if hi <= lo + f64::EPSILON {
-        if v >= hi { 1.0 } else { 0.0 }
+        if v >= hi {
+            1.0
+        } else {
+            0.0
+        }
     } else {
         ((v - lo) / (hi - lo)).clamp(0.0, 1.0)
     }
@@ -948,97 +1222,70 @@ pub fn lerp_argb(c0: u32, c1: u32, t: f64) -> u32 {
     )
 }
 
+/// Order of a cell and an operand in Excel: numbers, then text, then booleans; a blank counts as 0,
+/// as empty text or as FALSE. `None` when either is an error.
 fn compare_cell_to_operand(
     wb: &Workbook,
     cell: &CellValue,
-    operand: &PreparedOperand,
+    operand: &RuleValue,
 ) -> Option<Ordering> {
-    match (cell, operand) {
-        (CellValue::Number(a), PreparedOperand::Number(b)) => Some(excel_float_cmp(*a, *b)),
-        (CellValue::Bool(a), PreparedOperand::Bool(b)) => Some(a.cmp(b)),
-        (CellValue::Text(sid), PreparedOperand::Text(b)) => {
-            let a = wb.strings.get(*sid);
-            if excel_names_eq_ignore_case(a, b) {
-                Some(Ordering::Equal)
-            } else {
-                Some(
-                    a.chars()
-                        .flat_map(char::to_lowercase)
-                        .cmp(b.chars().flat_map(char::to_lowercase)),
-                )
-            }
+    let text_order = |a: &str, b: &str| {
+        if excel_names_eq_ignore_case(a, b) {
+            return Ordering::Equal;
         }
-        (CellValue::Empty, PreparedOperand::Empty) => Some(Ordering::Equal),
-        (CellValue::Empty, PreparedOperand::Text(s)) if s.is_empty() => Some(Ordering::Equal),
-        _ => None,
-    }
+        let lower = |text: &str| {
+            text.chars()
+                .flat_map(char::to_lowercase)
+                .collect::<Vec<_>>()
+        };
+        lower(a).cmp(&lower(b))
+    };
+    let text = |sid| wb.strings.get(sid);
+    Some(match (cell, operand) {
+        (CellValue::Error(_), _) | (_, RuleValue::Invalid) => return None,
+        (CellValue::Empty, RuleValue::Empty) => Ordering::Equal,
+
+        (CellValue::Number(a), RuleValue::Number(b)) => excel_float_cmp(*a, *b),
+        (CellValue::Empty, RuleValue::Number(b)) => excel_float_cmp(0.0, *b),
+        (CellValue::Number(a), RuleValue::Empty) => excel_float_cmp(*a, 0.0),
+
+        (CellValue::Text(a), RuleValue::Text(b)) => text_order(text(*a), b),
+        (CellValue::Empty, RuleValue::Text(b)) => text_order("", b),
+        (CellValue::Text(a), RuleValue::Empty) => text_order(text(*a), ""),
+
+        (CellValue::Bool(a), RuleValue::Bool(b)) => a.cmp(b),
+        (CellValue::Empty, RuleValue::Bool(b)) => false.cmp(b),
+        (CellValue::Bool(a), RuleValue::Empty) => a.cmp(&false),
+
+        (CellValue::Number(_), _) | (CellValue::Text(_), RuleValue::Bool(_)) => Ordering::Less,
+        (CellValue::Text(_) | CellValue::Bool(_), _) => Ordering::Greater,
+    })
 }
 
 fn matches_comparison(
     wb: &Workbook,
     cell: &CellValue,
     operator: ComparisonOperator,
-    op1: &PreparedOperand,
-    op2: Option<&PreparedOperand>,
+    op1: &RuleValue,
+    op2: Option<&RuleValue>,
 ) -> bool {
-    // Error cells and rules with invalid/error operands (`#REF!`, `=MissingSheet!A1`, etc.) never match.
-    if matches!(cell, CellValue::Error(_)) || matches!(op1, PreparedOperand::Invalid) {
+    let Some(first) = compare_cell_to_operand(wb, cell, op1) else {
         return false;
-    }
-
-    // Blank cells never match numeric/non-blank conditional highlight rules unless explicitly testing empty.
-    if matches!(cell, CellValue::Empty)
-        && !matches!(op1, PreparedOperand::Empty)
-        && !matches!(op1, PreparedOperand::Text(s) if s.is_empty())
-    {
-        return false;
-    }
-
+    };
     match operator {
-        ComparisonOperator::Equal => {
-            compare_cell_to_operand(wb, cell, op1) == Some(Ordering::Equal)
-        }
-        ComparisonOperator::NotEqual => match compare_cell_to_operand(wb, cell, op1) {
-            Some(ord) => ord != Ordering::Equal,
-            None => !matches!(cell, CellValue::Empty | CellValue::Error(_)),
-        },
-        ComparisonOperator::GreaterThan => {
-            compare_cell_to_operand(wb, cell, op1) == Some(Ordering::Greater)
-        }
-        ComparisonOperator::LessThan => {
-            compare_cell_to_operand(wb, cell, op1) == Some(Ordering::Less)
-        }
-        ComparisonOperator::GreaterOrEqual => matches!(
-            compare_cell_to_operand(wb, cell, op1),
-            Some(Ordering::Greater | Ordering::Equal)
-        ),
-        ComparisonOperator::LessOrEqual => matches!(
-            compare_cell_to_operand(wb, cell, op1),
-            Some(Ordering::Less | Ordering::Equal)
-        ),
+        ComparisonOperator::Equal => first.is_eq(),
+        ComparisonOperator::NotEqual => first.is_ne(),
+        ComparisonOperator::GreaterThan => first.is_gt(),
+        ComparisonOperator::LessThan => first.is_lt(),
+        ComparisonOperator::GreaterOrEqual => first.is_ge(),
+        ComparisonOperator::LessOrEqual => first.is_le(),
         ComparisonOperator::Between | ComparisonOperator::NotBetween => {
-            let Some(second) = op2 else {
+            let Some(second) = op2.and_then(|op2| compare_cell_to_operand(wb, cell, op2)) else {
                 return false;
             };
-            if matches!(second, PreparedOperand::Invalid) {
-                return false;
-            }
-            let Some(c1) = compare_cell_to_operand(wb, cell, op1) else {
-                return false;
-            };
-            let Some(c2) = compare_cell_to_operand(wb, cell, second) else {
-                return false;
-            };
-            // Excel `Between` automatically normalizes `(op1, op2)` even if `op1 > op2`!
-            let in_bounds = (matches!(c1, Ordering::Greater | Ordering::Equal)
-                && matches!(c2, Ordering::Less | Ordering::Equal))
-                || (matches!(c2, Ordering::Greater | Ordering::Equal)
-                    && matches!(c1, Ordering::Less | Ordering::Equal));
-            if matches!(operator, ComparisonOperator::Between) {
-                in_bounds
-            } else {
-                !in_bounds
-            }
+            // Excel accepts the limits in either order.
+            let inside = (first.is_ge() && second.is_le()) || (second.is_ge() && first.is_le());
+            inside == matches!(operator, ComparisonOperator::Between)
         }
     }
 }

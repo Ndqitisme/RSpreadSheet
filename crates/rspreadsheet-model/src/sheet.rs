@@ -11,7 +11,8 @@ use crate::features::{
     MergedRegion, PageSetup, TableDef,
 };
 use crate::ids::{
-    ColId, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, FormulaId, RowId, SheetId, StyleId, VisualRect,
+    ColId, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, FormulaId, RowId, SheetId, StableRange, StyleId,
+    VisualRect,
 };
 use crate::style::RichTextRun;
 use crate::value::CellValue;
@@ -1298,6 +1299,13 @@ impl SheetStore {
         removed
     }
 
+    /// Whether the filter of the sheet has a condition.
+    pub fn is_filtering(&self) -> bool {
+        self.auto_filter
+            .as_ref()
+            .is_some_and(|af| !af.column_filters.is_empty())
+    }
+
     /// Returns all currently valid, non-overlapping merged regions with their visual rectangles.
     pub fn active_merges(&self) -> Vec<(MergedRegion, VisualRect)> {
         let mut out: Vec<(MergedRegion, VisualRect)> = Vec::with_capacity(self.merges.len());
@@ -1637,6 +1645,25 @@ impl SheetStore {
             }
         }
         count
+    }
+
+    /// Anchors `rect` on the rows and columns that are there now. A rectangle that reaches the last
+    /// row or column Excel allows stays open-ended.
+    pub fn stable_range(&self, rect: VisualRect) -> Option<StableRange> {
+        let whole_cols = rect.bottom_row == EXCEL_MAX_ROWS - 1;
+        let whole_rows = rect.right_col == EXCEL_MAX_COLS - 1;
+        Some(StableRange {
+            start_row: match rect.top_row {
+                0 if whole_cols => RowId::FIRST,
+                top => self.rows.id_at(top)?,
+            },
+            start_col: match rect.left_col {
+                0 if whole_rows => ColId::FIRST,
+                left => self.cols.id_at(left)?,
+            },
+            end_row: if whole_cols { RowId::LAST } else { self.rows.id_at(rect.bottom_row)? },
+            end_col: if whole_rows { ColId::LAST } else { self.cols.id_at(rect.right_col)? },
+        })
     }
 
     /// Visits every populated cell inside `rect` in ascending visual `(visual_row, visual_col)` order

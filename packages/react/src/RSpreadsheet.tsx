@@ -45,6 +45,7 @@ import {
 } from './bridge.js';
 import type {
   CellChangeEvent,
+  HyperlinkOpenEvent,
   LanCollabOptions,
   RSpreadsheetErrorEvent,
   RSpreadsheetHandle,
@@ -205,6 +206,7 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
       onCellChange,
       onSelectionChange,
       onSheetChange,
+      onHyperlinkOpen,
       onCollabStateChange,
       onPresenceChange,
       onError,
@@ -223,6 +225,7 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
       onCellChange,
       onSelectionChange,
       onSheetChange,
+      onHyperlinkOpen,
       onCollabStateChange,
       onPresenceChange,
       onError,
@@ -232,6 +235,7 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
       onCellChange,
       onSelectionChange,
       onSheetChange,
+      onHyperlinkOpen,
       onCollabStateChange,
       onPresenceChange,
       onError,
@@ -415,6 +419,11 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
         }
       };
 
+      const handleHyperlinkEvent = (ev: Event): void => {
+        const { detail } = ev as CustomEvent<Omit<HyperlinkOpenEvent, 'preventDefault'>>;
+        callbacksRef.current.onHyperlinkOpen?.({ ...detail, preventDefault: () => ev.preventDefault() });
+      };
+
       const handleErrorEvent = (ev: Event): void => {
         const detail = (ev as CustomEvent<unknown>).detail;
         emitError(normalizeErrorEventDetail(detail, ev));
@@ -425,6 +434,7 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
       el.addEventListener('rs-sheet-change', handleSheetEvent);
       el.addEventListener('rs-collab-state-change', handleCollabStateEvent);
       el.addEventListener('rs-presence-change', handlePresenceEvent);
+      el.addEventListener('rs-hyperlink-open', handleHyperlinkEvent);
       el.addEventListener('rs-error', handleErrorEvent);
 
       const seenPluginErrors = new WeakSet<object>();
@@ -445,6 +455,7 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
         el.removeEventListener('rs-sheet-change', handleSheetEvent);
         el.removeEventListener('rs-collab-state-change', handleCollabStateEvent);
         el.removeEventListener('rs-presence-change', handlePresenceEvent);
+        el.removeEventListener('rs-hyperlink-open', handleHyperlinkEvent);
         el.removeEventListener('rs-error', handleErrorEvent);
         unsubPluginErrors?.();
       };

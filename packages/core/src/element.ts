@@ -37,10 +37,10 @@ import {
 } from '@rspreadsheet/plugin-sdk';
 import {
   formatNumberForLocale,
-  parseRangeAddress,
   type SupportedLocaleId,
 } from './clipboard.js';
 import {
+  PASTE_ALL,
   StandaloneLightBackend,
   type BackendSheetChangeNotification,
   type CellStylePatch,
@@ -49,12 +49,28 @@ import {
   type SheetEdit,
 } from './backend.js';
 import { CanvasViewportRenderer } from './canvas-renderer.js';
+import { CellPrompt } from './cell-prompt.js';
+import { filterRange } from './features/data-range.js';
 import { showDialog, type DialogSpec } from './features/dialog.js';
-import { featuresFor, type Feature, type FeatureHost, type FeatureMenu } from './features/index.js';
+import { conditionEntry, openCondition } from './features/filter.js';
+import { FILL_OPTIONS } from './features/fill.js';
+import { canFollow, findPlace, type Place } from './features/links.js';
+import { quickSort } from './features/sort.js';
+import { validationAlertDialog } from './features/validation-alert.js';
+import {
+  featureById,
+  featuresFor,
+  type Feature,
+  type FeatureHost,
+  type FeatureMenu,
+} from './features/index.js';
+import type { HyperlinkTarget } from './rules.js';
 import {
   SpreadsheetInputController,
   neighbourSheet,
   toggleFormulaReferenceLock,
+  type FillAction,
+  type SelectionInfo,
 } from './input-controller.js';
 import {
   DEFAULT_PRINT_PAGE_SETUP,
@@ -268,6 +284,11 @@ export class RSpreadsheetController {
 
   get activePeers(): readonly SyncPeerPresence[] {
     return this._activePeers;
+  }
+
+  /** Name of the user in the shared workbook, blank outside of one. */
+  get localDisplayName(): string {
+    return this.collabSession ? this._localDisplayName : '';
   }
 
   registerPlugin(plugin: RSpreadsheetPlugin) {
@@ -674,6 +695,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   readonly controller: RSpreadsheetController;
   private renderer: CanvasViewportRenderer | null = null;
   private inputController: SpreadsheetInputController | null = null;
+  private reportedSelection = '';
 
   private rootEl: HTMLDivElement | null = null;
   private toolbarEl: HTMLDivElement | null = null;
@@ -685,6 +707,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   private findBarEl: HTMLDivElement | null = null;
   private workspaceEl: HTMLDivElement | null = null;
   private canvasStageEl: HTMLDivElement | null = null;
+  private cellPrompt: CellPrompt | null = null;
   private canvasEl: HTMLCanvasElement | null = null;
   private mirrorEl: HTMLTextAreaElement | null = null;
   private ariaLiveEl: HTMLDivElement | null = null;
@@ -707,6 +730,10 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   private findIndex = -1;
   private lastPopupTrigger: HTMLElement | null = null;
   private noticeEl: HTMLElement | null = null;
+  private fillOptionsEl: HTMLElement | null = null;
+  private noteEl: HTMLElement | null = null;
+  private hoveredCell: CellCoord | null = null;
+  private hoveredLink: HyperlinkTarget | null = null;
   private resizeRafId: number | null = null;
   private activeTabRename: {
     readonly sheetId: number;
@@ -752,6 +779,17 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     });
   }
 
+  private reportSelection({ activeCell, primaryRange, extraRanges, addressLabel }: SelectionInfo): void {
+    if (typeof CustomEvent === 'undefined') return;
+    const sheetIndex = this.backend.getActiveSheetIndex();
+    const sheetName = this.backend.listSheets()[sheetIndex]?.name ?? '';
+    const detail = { activeCell, primaryRange, extraRanges, addressLabel, sheetIndex, sheetName };
+    const key = JSON.stringify(detail);
+    if (key === this.reportedSelection) return;
+    this.reportedSelection = key;
+    this.dispatchEvent(new CustomEvent('rs-selection-change', { detail: structuredClone(detail), bubbles: true }));
+  }
+
   private handleEdit(edit: SheetEdit): void {
     if (typeof CustomEvent !== 'undefined') {
       const { kind, sheetIndex, row, col } = edit;
@@ -764,6 +802,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       );
     }
     this.renderer?.invalidate();
+    this.fillOptionsEl?.remove();
     if (this.chromeSyncQueued) return;
     this.chromeSyncQueued = true;
     queueMicrotask(() => {
@@ -772,6 +811,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       this.syncDomChrome();
       this.refreshFormulaBar();
       this.inputController.repositionTextareaMirror();
+      this.syncNote();
     });
   }
 
@@ -987,9 +1027,9 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     nameBox.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
         e.preventDefault();
-        const parsed = parseRangeAddress(nameBox.value);
-        if (parsed) {
-          this.inputController?.selectRange(parsed);
+        const place = findPlace(this.backend, nameBox.value);
+        if (place) {
+          this.goTo(place);
           this.mirrorEl?.focus({ preventScroll: true });
         }
       } else if (e.key === 'Escape') {
@@ -1157,6 +1197,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
 
     shadow.appendChild(root);
 
+    this.cellPrompt = this.createCellPrompt(stage);
     this.rebindRuntimeControllers();
     this.bindCanvasPointerAndWheel(canvas, stage);
     this.rebuildToolbarDom();
@@ -1200,6 +1241,9 @@ export class RSpreadsheetElement extends SafeHTMLElement {
           this.controller.broadcastLocalPresence(info.activeCell, info.primaryRange);
           this.updateStatusBar();
           this.syncToolbarActiveStates();
+          this.fillOptionsEl?.remove();
+          this.syncNote();
+          this.reportSelection(info);
         },
         onEditDraftChange: (draftText, isEditing) => {
           if (!this.formulaInputEl) return;
@@ -1245,11 +1289,162 @@ export class RSpreadsheetElement extends SafeHTMLElement {
           const pos = this.stageToRootCoords(info.clientX, info.clientY);
           this.showContextMenu(info.target, pos.x, pos.y, info.row, info.col);
         },
+        onRequestCommand: (id) => {
+          const feature = featureById(id);
+          const host = this.featureHost();
+          if (feature?.isSupported?.(this.backend) === false || feature?.isEnabled?.(host) === false) return;
+          feature?.run(host);
+        },
+        onFilled: (fill) => this.showFillOptions(fill),
+        onFormatPainterChange: () => this.syncToolbarActiveStates(),
         onSheetSwitched: () => {
           this.syncDomChrome();
         },
+        onInvalidInput: (alert, answers) => {
+          this.openDialog(
+            validationAlertDialog(this.featureHost(), alert, { ...answers, retry: () => mirror.select() }),
+          );
+        },
+        onActiveCellPlaced: () => this.cellPrompt?.update(),
+        onRequestCellList: () => this.cellPrompt?.openList() ?? false,
       },
     });
+  }
+
+  /** Commits an open edit, then continues, unless its entry breaks a rule and the user takes it back. */
+  private afterEdit(then: () => void): void {
+    if (this.inputController?.leaveEdit(then) ?? true) then();
+  }
+
+  private createCellPrompt(stage: HTMLElement): CellPrompt {
+    const element = this;
+    return new CellPrompt(stage, {
+      get backend() {
+        return element.backend;
+      },
+      get viewport() {
+        return element.renderer!.viewport;
+      },
+      get activeCell() {
+        return element.readOnly ? null : (element.inputController?.currentActiveCell ?? null);
+      },
+      get texts() {
+        const { openCellList, emptyCellList } = element.controller.messages;
+        return { openList: openCellList, emptyList: emptyCellList };
+      },
+      openPopup: (popup) => {
+        element.closeFloatingMenus();
+        element.overlayLayerEl?.append(popup);
+      },
+      closePopup: () => element.closeFloatingMenus(true),
+      enter: ({ row, col }, input) => {
+        element.inputController?.cancelEdit();
+        element.edit((b) => b.setCellInput(b.getActiveSheetIndex(), row, col, input, Date.now()));
+      },
+    });
+  }
+
+  /** Where cells are drawn, in pixels of the canvas. */
+  private stageRect(range: CellRange): { left: number; top: number; right: number; bottom: number } {
+    const b = this.backend;
+    const sheet = b.getActiveSheetIndex();
+    const m = b.getSheetMetrics(sheet);
+    const { scrollX, scrollY, zoom = 1 } = this.renderer!.viewport;
+    const x = (col: number): number =>
+      zoom * (m.rowHeaderWidthPx + b.getColOffsetPx(sheet, col) - (col < m.frozenCols ? 0 : scrollX));
+    const y = (row: number): number =>
+      zoom * (m.colHeaderHeightPx + b.getRowOffsetPx(sheet, row) - (row < m.frozenRows ? 0 : scrollY));
+    return {
+      left: x(range.startCol),
+      top: y(range.startRow),
+      right: x(range.endCol) + zoom * b.getColWidthPx(sheet, range.endCol),
+      bottom: y(range.endRow) + zoom * b.getRowHeightPx(sheet, range.endRow),
+    };
+  }
+
+  /** Offers other ways to do the fill just made. Any later edit or selection takes the offer away. */
+  private showFillOptions(fill: FillAction): void {
+    if (!this.canvasStageEl) return;
+    const label = this.isVietnamese ? 'Tùy chọn điền' : 'Fill options';
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'rs-btn rs-fill-options';
+    button.title = label;
+    button.setAttribute('aria-label', label);
+    button.setAttribute('aria-haspopup', 'menu');
+    button.innerHTML = renderIconSvg('settings', { size: 16 });
+    button.addEventListener('click', () =>
+      this.openMenu(
+        FILL_OPTIONS.map(([mode, text]) => ({
+          label: this.isVietnamese ? text.vi : text.en,
+          run: () => {
+            this.edit((b) => b.undo(Date.now()));
+            this.edit((b) => b.fillRange(fill.sheet, fill.source, fill.target, Date.now(), mode));
+            this.showFillOptions(fill);
+          },
+        })),
+        button,
+      ),
+    );
+    const { right, bottom } = this.stageRect(fill.target);
+    const { clientWidth, clientHeight } = this.canvasStageEl;
+    button.style.left = `${Math.min(clientWidth - 36, right + 6)}px`;
+    button.style.top = `${Math.min(clientHeight - 36, bottom + 6)}px`;
+    this.fillOptionsEl?.remove();
+    this.fillOptionsEl = button;
+    this.canvasStageEl.append(button);
+  }
+
+  /** Shows the note of the cell under the pointer, otherwise that of the active cell. */
+  private syncNote(): void {
+    this.noteEl?.remove();
+    if (!this.canvasStageEl || !this.renderer || this.inputController?.isEditing) return;
+    const sheet = this.backend.getActiveSheetIndex();
+    for (const cell of [this.hoveredCell, this.inputController?.currentActiveCell]) {
+      if (!cell) continue;
+      const at = this.backend.getMergedRegionAt(sheet, cell.row, cell.col) ?? {
+        startRow: cell.row,
+        startCol: cell.col,
+        endRow: cell.row,
+        endCol: cell.col,
+      };
+      const { comment, commentAuthor } = this.backend.getCellSnapshot(sheet, at.startRow, at.startCol);
+      const link = cell === this.hoveredCell ? this.hoveredLink : null;
+      if (!comment && !link) continue;
+      const note = document.createElement('div');
+      note.className = 'rs-note';
+      note.setAttribute('role', 'note');
+      if (commentAuthor) {
+        const author = document.createElement('strong');
+        author.textContent = commentAuthor;
+        note.append(author);
+      }
+      if (comment) note.append(comment);
+      if (link) {
+        const address = document.createElement('div');
+        address.className = 'rs-note-link';
+        address.textContent = link.tooltip || link.target || link.location || '';
+        const hint = document.createElement('div');
+        hint.className = 'rs-note-hint';
+        hint.textContent = this.linkHint();
+        note.append(address, hint);
+      }
+      this.canvasStageEl.append(note);
+      this.noteEl = note;
+      const { left, top, right, bottom } = this.stageRect(at);
+      const { clientWidth, clientHeight } = this.canvasStageEl;
+      const fitsRight = right + 8 + note.offsetWidth <= clientWidth;
+      note.style.left = `${fitsRight ? right + 8 : Math.max(8, left - 8 - note.offsetWidth)}px`;
+      note.style.top = `${Math.max(8, Math.min(clientHeight - note.offsetHeight - 8, top))}px`;
+      // Scrolled out of sight.
+      note.hidden = bottom <= 0 || top >= clientHeight || right <= 0 || left >= clientWidth;
+      return;
+    }
+  }
+
+  private linkHint(): string {
+    if (this.readOnly) return this.isVietnamese ? 'Bấm để mở liên kết' : 'Click to open the link';
+    return this.isVietnamese ? 'Ctrl + bấm để mở liên kết' : 'Ctrl + click to open the link';
   }
 
   private stageToRootCoords(
@@ -1349,6 +1544,16 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         e.preventDefault();
       }
     });
+    const sameCell = (a: CellCoord | null, b: CellCoord | null): boolean => a?.row === b?.row && a?.col === b?.col;
+    const linkAt = (cell: CellCoord | null): HyperlinkTarget | null => {
+      if (!cell) return null;
+      const sheet = this.backend.getActiveSheetIndex();
+      const merged = this.backend.getMergedRegionAt(sheet, cell.row, cell.col);
+      return this.backend.getHyperlink?.(sheet, merged?.startRow ?? cell.row, merged?.startCol ?? cell.col) ?? null;
+    };
+    // While editing, a plain click has to be free to select the cell.
+    const opensLink = (e: MouseEvent): boolean => this.readOnly || e.ctrlKey || e.metaKey;
+    let pressed: CellCoord | null = null;
     canvas.addEventListener('pointerdown', (e) => {
       this.closeFloatingMenus();
       if (e.button === 0) {
@@ -1359,10 +1564,30 @@ export class RSpreadsheetElement extends SafeHTMLElement {
           // Synthetic events may not carry active pointerId
         }
       }
+      pressed = this.inputController?.cellAt(e) ?? null;
+      // Ctrl on a link opens it instead of adding the cell to the selection.
+      if (e.button === 0 && (e.ctrlKey || e.metaKey) && linkAt(pressed)) return;
       this.inputController?.handlePointerDown(e);
+    });
+    canvas.addEventListener('click', (e) => {
+      const cell = this.inputController?.cellAt(e) ?? null;
+      const link = opensLink(e) && sameCell(cell, pressed) ? linkAt(cell) : null;
+      if (cell && link) this.openLink(link, cell);
     });
     canvas.addEventListener('pointermove', (e) => {
       this.inputController?.handlePointerMove(e);
+      const cell = this.inputController?.cellAt(e) ?? null;
+      if (!sameCell(cell, this.hoveredCell)) {
+        this.hoveredCell = cell;
+        this.hoveredLink = linkAt(cell);
+        this.syncNote();
+      }
+      const cursor = this.inputController?.cursorAt(e) ?? '';
+      canvas.style.cursor = cursor || (this.hoveredLink && opensLink(e) ? 'pointer' : '');
+    });
+    canvas.addEventListener('pointerleave', () => {
+      this.hoveredCell = null;
+      this.syncNote();
     });
     canvas.addEventListener('pointerup', (e) => {
       try {
@@ -1372,7 +1597,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       } catch {
         // Ignore
       }
-      this.inputController?.handlePointerUp();
+      this.inputController?.handlePointerUp(e);
     });
 
     stage.addEventListener(
@@ -1398,6 +1623,9 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         e.preventDefault();
         this.renderer.setViewport({ scrollX, scrollY });
         this.inputController?.repositionTextareaMirror();
+        this.fillOptionsEl?.remove();
+        this.hoveredCell = null;
+        this.syncNote();
       },
       { passive: false },
     );
@@ -1446,14 +1674,14 @@ export class RSpreadsheetElement extends SafeHTMLElement {
           return;
         }
         e.preventDefault();
-        this.inputController?.commitEdit();
         const next = neighbourSheet(this.backend, e.key === 'PageDown' ? 1 : -1);
-        if (next !== null) {
+        if (next === null) return;
+        this.afterEdit(() => {
           this.backend.setActiveSheetIndex(next);
           this.syncDomChrome();
           this.inputController?.repositionTextareaMirror();
           this.renderer?.renderNow();
-        }
+        });
       }
     });
 
@@ -1481,7 +1709,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       const plainText = dt.getData('text/plain');
       if (html || plainText) {
         e.preventDefault();
-        this.inputController?.pasteClipboardData({ html, plainText });
+        this.inputController?.pasteFromKeys({ html, plainText });
       }
     });
   }
@@ -1609,7 +1837,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     const makeIconBtn = (
       icon: IconName,
       title: string,
-      onClick: (btn: HTMLButtonElement) => void,
+      onClick: (btn: HTMLButtonElement, event: MouseEvent) => void,
       dataId?: string,
     ): HTMLButtonElement => {
       const btn = document.createElement('button');
@@ -1619,7 +1847,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       btn.setAttribute('aria-label', title);
       if (dataId) btn.dataset['cmd'] = dataId;
       btn.innerHTML = renderIconSvg(icon, { size: 16, strokeWidth: 1.5 });
-      btn.addEventListener('click', () => onClick(btn));
+      btn.addEventListener('click', (event) => onClick(btn, event));
       return btn;
     };
 
@@ -1637,6 +1865,15 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       edits(makeIconBtn('undo', msg.undo, () => this.edit((b) => b.undo(Date.now())))),
       edits(makeIconBtn('redo', msg.redo, () => this.edit((b) => b.redo(Date.now())))),
     );
+    if (this.backend.paintFormat) {
+      const paint = (_btn: HTMLButtonElement, event: MouseEvent): void => {
+        const input = this.inputController;
+        // The first click of a double-click has started it.
+        if (input?.isPaintingFormat && event.detail < 2) input.stopFormatPainter();
+        else input?.startFormatPainter(event.detail >= 2);
+      };
+      gHistory.append(edits(makeIconBtn('format-painter', msg.formatPainter, paint, 'format-painter')));
+    }
     tb.appendChild(gHistory);
     addSep();
 
@@ -1785,19 +2022,25 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     gData.append(
       edits(makeIconBtn('freeze', msg.freezePanes, (btn) => this.showFreezeMenu(btn))),
       edits(makeIconBtn('filter', msg.filter, () => this.toggleAutoFilter(), 'filter')),
-      edits(makeIconBtn('sort-asc', msg.sortAsc, () => this.sortActiveColumn('asc'))),
-      edits(makeIconBtn('sort-desc', msg.sortDesc, () => this.sortActiveColumn('desc'))),
+      edits(makeIconBtn('sort-asc', msg.sortAsc, () => quickSort(this.featureHost(), false))),
+      edits(makeIconBtn('sort-desc', msg.sortDesc, () => quickSort(this.featureHost(), true))),
       edits(makeIconBtn('sum', msg.quickSum, () => this.insertQuickSum())),
       makeIconBtn('search', msg.findReplace, () => this.showFindReplaceBar(false)),
     );
-    for (const [menu, icon, title] of [
-      ['data', 'table', msg.dataMenu],
-      ['insert', 'plus', msg.insertMenu],
-      ['format', 'settings', msg.formatMenu],
+    for (const [menu, title] of [
+      ['insert', msg.insertMenu],
+      ['format', msg.formatMenu],
+      ['data', msg.dataMenu],
     ] as const) {
       if (featuresFor({ menu }, this.backend, false).length === 0) continue;
-      const btn = makeIconBtn(icon, title, (b) => this.showFeatureMenu(b, menu), `${menu}-menu`);
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'rs-btn rs-menu-btn';
+      btn.dataset['cmd'] = `${menu}-menu`;
       btn.setAttribute('aria-haspopup', 'menu');
+      btn.innerHTML = renderIconSvg('chevron-down', { size: 12, strokeWidth: 1.5 });
+      btn.prepend(title);
+      btn.addEventListener('click', () => this.showFeatureMenu(btn, menu));
       gData.append(featuresFor({ menu }, this.backend, true).length === 0 ? edits(btn) : btn);
     }
     tb.appendChild(gData);
@@ -1886,6 +2129,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     setPressed('align-center', snap.style.hAlign === 'center');
     setPressed('align-right', snap.style.hAlign === 'right');
     setPressed('merge', this.backend.getMergedRegionAt(sheetIdx, ac.row, ac.col) !== null);
+    setPressed('format-painter', this.inputController?.isPaintingFormat ?? false);
     setPressed('filter', this.backend.getAutoFilterRange(sheetIdx) !== null);
 
     const show = (cmd: string, value: string): void => {
@@ -1954,6 +2198,13 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       tab.dataset['sheetIdx'] = String(s.index);
       tab.setAttribute('role', 'tab');
       tab.setAttribute('aria-selected', s.index === activeIdx ? 'true' : 'false');
+      if (s.tabColor) {
+        tab.classList.add('rs-tab-colored');
+        tab.style.setProperty('--rs-tab-color', s.tabColor);
+      }
+      if (!this.readOnly && this.backend.moveSheet) {
+        tab.addEventListener('pointerdown', (e) => this.beginTabDrag(e, s.index));
+      }
 
       const labelSpan = document.createElement('span');
       labelSpan.className = 'rs-tab-label';
@@ -1969,12 +2220,12 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       tab.appendChild(peerWrap);
 
       tab.addEventListener('click', () => {
-        if (s.index !== this.backend.getActiveSheetIndex()) {
-          this.inputController?.commitEdit();
+        if (s.index === this.backend.getActiveSheetIndex()) return;
+        this.afterEdit(() => {
           this.backend.setActiveSheetIndex(s.index);
           this.syncDomChrome();
           this.renderer?.renderNow();
-        }
+        });
       });
 
       tab.addEventListener('keydown', (e) => {
@@ -2018,6 +2269,44 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       this.renderer?.renderNow();
     });
     if (!this.readOnly) strip.appendChild(addBtn);
+  }
+
+  private beginTabDrag(down: PointerEvent, sheet: number): void {
+    const strip = this.tabsStripEl;
+    // A finger scrolls the tabs.
+    if (!strip || down.button !== 0 || down.pointerType === 'touch') return;
+    const marker = document.createElement('span');
+    marker.className = 'rs-tab-drop';
+    const move = (e: PointerEvent): void => {
+      if (!marker.isConnected && Math.abs(e.clientX - down.clientX) < 6) return;
+      const tabs = Array.from(strip.querySelectorAll<HTMLElement>('.rs-sheet-tab'));
+      const next = tabs.find((tab) => {
+        const { left, width } = tab.getBoundingClientRect();
+        return e.clientX < left + width / 2;
+      });
+      if (next) next.before(marker);
+      else tabs.at(-1)?.after(marker);
+    };
+    const drop = (e: PointerEvent): void => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', drop);
+      window.removeEventListener('pointercancel', drop);
+      if (!marker.isConnected) return;
+      const next = (marker.nextElementSibling as HTMLElement | null)?.dataset['sheetIdx'];
+      const previous = (marker.previousElementSibling as HTMLElement | null)?.dataset['sheetIdx'];
+      marker.remove();
+      const before = next === undefined ? Number(previous) + 1 : Number(next);
+      const to = before > sheet ? before - 1 : before;
+      if (e.type !== 'pointerup' || to === sheet) return;
+      this.edit((b) => {
+        b.setActiveSheetIndex(sheet);
+        b.moveSheet!(sheet, to);
+      });
+      this.mirrorEl?.focus({ preventScroll: true });
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', drop);
+    window.addEventListener('pointercancel', drop);
   }
 
   private populateSheetTabPeerDots(
@@ -2312,8 +2601,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       e.preventDefault();
       this.hideAutocomplete();
       this.inputController?.setDraftFromFormulaBar(this.formulaInputEl.value);
-      this.inputController?.commitEdit();
-      this.mirrorEl?.focus({ preventScroll: true });
+      this.afterEdit(() => this.mirrorEl?.focus({ preventScroll: true }));
       return;
     }
 
@@ -2388,27 +2676,30 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     const msg = this.controller.messages;
     const sheetIdx = this.backend.getActiveSheetIndex();
     const allValues = this.backend.getColumnDistinctValues(sheetIdx, col);
-    const selectedSet = new Set(
-      allValues.filter((v) => v.selected).map((v) => v.displayText),
-    );
+    const shownBefore = allValues.filter((v) => v.selected).map((v) => v.displayText);
+    const selectedSet = new Set(shownBefore);
 
     const popup = document.createElement('div');
     popup.className = 'rs-filter-popup';
     popup.setAttribute('role', 'dialog');
     const maxLeft = Math.max(8, this.rootEl.clientWidth - 304);
-    const maxTop = Math.max(8, this.rootEl.clientHeight - 360);
     popup.style.left = `${Math.max(8, Math.min(maxLeft, rootXPx))}px`;
-    popup.style.top = `${Math.max(8, Math.min(maxTop, rootYPx))}px`;
 
     // Top Sort & Clear Actions (32px items)
     const top = document.createElement('div');
     top.className = 'rs-filter-top';
 
-    const addAction = (icon: IconName, label: string, fn: () => void): void => {
+    const addAction = (icon: IconName, label: string, fn: () => void, current = ''): void => {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'rs-menu-item';
       btn.innerHTML = `<span class="rs-menu-item-left">${renderIconSvg(icon, { size: 16 })}<span>${escapeText(label)}</span></span>`;
+      if (current) {
+        const state = document.createElement('span');
+        state.className = 'rs-menu-shortcut rs-filter-current';
+        state.textContent = state.title = current;
+        btn.append(state);
+      }
       btn.addEventListener('click', fn);
       top.appendChild(btn);
     };
@@ -2428,6 +2719,9 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       this.closeFloatingMenus(true);
       this.renderer?.invalidate();
     });
+    const host = this.featureHost();
+    const condition = conditionEntry(host, col);
+    if (condition) addAction('filter', condition.label, () => openCondition(host, col), condition.current);
     popup.appendChild(top);
 
     // Search input (32px rounded 6px + 20x20 clear button)
@@ -2542,8 +2836,12 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     cancelBtn.addEventListener('click', () => this.closeFloatingMenus(true));
 
     const applyFilterSelection = (): void => {
-      const nextFilter = selectedSet.size === allValues.length ? null : selectedSet;
-      this.edit((b) => b.applyColumnFilter(sheetIdx, col, nextFilter));
+      // An untouched list keeps the condition that ticked it.
+      const changed = selectedSet.size !== shownBefore.length || shownBefore.some((v) => !selectedSet.has(v));
+      if (changed) {
+        const nextFilter = selectedSet.size === allValues.length ? null : selectedSet;
+        this.edit((b) => b.applyColumnFilter(sheetIdx, col, nextFilter));
+      }
       this.closeFloatingMenus(true);
       this.renderer?.invalidate();
     };
@@ -2598,6 +2896,8 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     });
 
     this.overlayLayerEl.appendChild(popup);
+    const maxTop = this.rootEl.clientHeight - popup.offsetHeight - 8;
+    popup.style.top = `${Math.max(8, Math.min(maxTop, rootYPx))}px`;
     searchInput.focus();
   }
 
@@ -2616,7 +2916,10 @@ export class RSpreadsheetElement extends SafeHTMLElement {
 
     const host = this.featureHost();
     const features = featuresFor({ context: target }, this.backend, this.readOnly);
-    if (features.length > 0) items.push('separator', ...features.map((f) => this.featureItem(f, host)));
+    for (const group of features) {
+      const usable = group.map((f) => this.featureItem(f, host)).filter((item) => !item.disabled);
+      if (usable.length > 0) items.push('separator', ...usable);
+    }
 
     const ctx = this.buildUiSlotContext();
     const pluginItems = this.plugins
@@ -2730,7 +3033,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   }
 
   /** The system clipboard where the page may read it, otherwise what this grid copied last. */
-  private async pasteFromMenu(): Promise<void> {
+  private async pasteFromMenu(options = PASTE_ALL): Promise<boolean> {
     const own = this.inputController?.lastInternalClipboard;
     let content: { html?: string; plainText?: string } | null = own ?? null;
     try {
@@ -2741,7 +3044,9 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     } catch {
       // Not a secure page, or the user declined.
     }
-    if (content?.html || content?.plainText) this.inputController?.pasteClipboardData(content);
+    if (!content?.html && !content?.plainText) return false;
+    this.inputController?.pasteClipboardData(content, undefined, options);
+    return true;
   }
 
   private showSheetTabContextMenu(sheetIdx: number, tab: HTMLElement): void {
@@ -2751,7 +3056,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     const sheet = sheets[sheetIdx];
     if (!sheet) return;
     const host = this.featureHost();
-    const features = featuresFor({ context: 'sheet-tab' }, this.backend, false);
+    const features = featuresFor({ context: 'sheet-tab' }, this.backend, false).flat();
     this.openMenu(
       [
         {
@@ -3153,6 +3458,9 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       get readOnly() {
         return element.readOnly;
       },
+      get userName() {
+        return element.controller.localDisplayName;
+      },
       say: (text) => (element.isVietnamese ? text.vi : text.en),
       edit: (change) => {
         const done = element.edit((b) => {
@@ -3168,7 +3476,9 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         return done as ReturnType<typeof change> | undefined;
       },
       select: (range) => element.inputController?.selectRange(range),
+      paste: (options) => element.pasteFromMenu(options),
       openDialog: (spec) => element.openDialog(spec),
+      openLink: (link, at) => element.openLink(link, at),
       notify: (text) => element.showNotice(text),
     };
   }
@@ -3176,7 +3486,10 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   private showFeatureMenu(anchorBtn: HTMLButtonElement, menu: FeatureMenu): void {
     const host = this.featureHost();
     this.openMenu(
-      featuresFor({ menu }, this.backend, this.readOnly).map((feature) => this.featureItem(feature, host)),
+      featuresFor({ menu }, this.backend, this.readOnly).flatMap((group, i) => [
+        ...(i > 0 ? (['separator'] as const) : []),
+        ...group.map((feature) => this.featureItem(feature, host)),
+      ]),
       anchorBtn,
     );
   }
@@ -3186,9 +3499,35 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       icon: feature.icon,
       label: host.say(feature.label),
       shortcut: feature.shortcut,
-      disabled: !(feature.isEnabled?.(host) ?? true),
+      disabled: !(feature.isEnabled?.(host, sheetTab) ?? true),
       run: () => feature.run(host, sheetTab),
     };
+  }
+
+  private goTo({ sheet, range }: Place): void {
+    if (sheet !== this.backend.getActiveSheetIndex()) this.backend.setActiveSheetIndex(sheet);
+    this.inputController?.selectRange(range);
+  }
+
+  /** The page can handle a link itself by cancelling `rs-hyperlink-open`. */
+  private openLink(link: HyperlinkTarget, { row, col }: CellCoord): void {
+    const detail = { ...link, sheetIndex: this.backend.getActiveSheetIndex(), row, col };
+    const event = new CustomEvent('rs-hyperlink-open', { detail, bubbles: true, composed: true, cancelable: true });
+    if (!this.dispatchEvent(event)) return;
+    if (canFollow(link.target)) {
+      const address = link.location ? `${link.target}#${link.location}` : link.target;
+      window.open(address, '_blank', 'noopener,noreferrer');
+      return;
+    }
+    const place = link.target ? null : findPlace(this.backend, link.location ?? '');
+    if (place) {
+      this.goTo(place);
+      return;
+    }
+    const shown = link.target || link.location || '';
+    this.showNotice(
+      this.isVietnamese ? `Không mở được liên kết "${shown}".` : `The link "${shown}" cannot be opened.`,
+    );
   }
 
   private showNotice(text: string): void {
@@ -3450,22 +3789,11 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     if (this.backend.getAutoFilterRange(sheetIdx)) {
       this.edit((b) => b.setAutoFilterRange(sheetIdx, null));
     } else {
-      const pr = this.inputController?.currentPrimaryRange ?? {
-        startRow: 0,
-        startCol: 0,
-        endRow: 50,
-        endCol: 10,
-      };
-      this.edit((b) => b.setAutoFilterRange(sheetIdx, pr));
+      const host = this.featureHost();
+      const range = this.backend.getCurrentRegion ? filterRange(host) : host.selection;
+      this.edit((b) => b.setAutoFilterRange(sheetIdx, range));
     }
     this.syncToolbarActiveStates();
-    this.renderer?.invalidate();
-  }
-
-  private sortActiveColumn(dir: 'asc' | 'desc'): void {
-    const ac = this.inputController?.currentActiveCell;
-    if (!ac) return;
-    this.edit((b) => b.sortColumn(b.getActiveSheetIndex(), ac.col, dir));
     this.renderer?.invalidate();
   }
 

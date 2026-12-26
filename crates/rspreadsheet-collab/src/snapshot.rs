@@ -5,12 +5,12 @@ use std::collections::{BTreeMap, HashSet};
 
 use rspreadsheet_model::{
     AutoFilterState, AxisMetric, BorderEdge, BorderStyle, CellBorders, CellComment, CellCoord,
-    CellExtra, CellStyle, CfValueObject, ColId, ColumnFilter, ColumnFilterKind,
+    CellExtra, CellStyle, CfValueObject, ColId, ColumnFilter, ColumnFilterKind, FilterCondition,
     ComparisonOperator, ConditionalFormatKind, ConditionalFormatRule, DataValidationKind,
     DataValidationRule, DefinedName, DxfStyle, HeaderFooterSetup, Hyperlink, IconSetKind,
-    PageMargins, PageOrder, PageOrientation, PageSetup, PaperSize, RichTextRun, RowId, SheetId,
-    SheetVisibility, SortOrder, SortSpec, StableRange, TableColumnDef, TableDef, TableStyleInfo,
-    TotalsRowFunction, UnderlineStyle, UnknownPartsStore, ValidationErrorStyle,
+    PageMargins, PageOrder, PageOrientation, PageSetup, PaperSize, RichTextRun, RowId, RuleId,
+    SheetId, SheetVisibility, SortOrder, SortSpec, StableRange, TableColumnDef, TableDef,
+    TableStyleInfo, TextOperator, TimePeriod, TotalsRowFunction, UnderlineStyle, UnknownPartsStore, ValidationErrorStyle,
 };
 
 use crate::error::CollabError;
@@ -23,8 +23,12 @@ use crate::oplog::{
     encode_coord, encode_frackey, encode_freeze, encode_opt_comment, encode_hlc, encode_merged_region, encode_op_id,
     encode_visibility,
 };
+use crate::records::{
+    Record, RecordKey, Records, UsedAxes, anchor_record, decode_opt_record, decode_record_key, encode_opt_record, encode_record_key,
+};
 use crate::replica::{
-    AxisEntry, BOOTSTRAP_PEER_ID, CellRegister, LwwReg, MergeKey, SheetBaselineMeta, SheetCrdt, WorkbookBaseline,
+    AxisEntry, BOOTSTRAP_PEER_ID, CellRegister, LwwReg, MergeKey, SheetBaselineMeta, SheetCrdt,
+    WorkbookBaseline, materialize,
 };
 
 /// 5-byte magic header for `RSSN v2` compacted snapshots.
@@ -42,6 +46,7 @@ pub struct CompactedState {
     pub wb_baseline: WorkbookBaseline,
     pub sheets: BTreeMap<SheetId, SheetCrdt>,
     pub cells: BTreeMap<CellCoord, CellRegister>,
+    pub records: Records,
 }
 
 impl Default for CompactedState {
@@ -52,6 +57,7 @@ impl Default for CompactedState {
             wb_baseline: WorkbookBaseline::default(),
             sheets: BTreeMap::new(),
             cells: BTreeMap::new(),
+            records: Records::new(),
         }
     }
 }
@@ -76,6 +82,12 @@ pub fn encode_compacted_state(snap: &CompactedState) -> Vec<u8> {
         encode_lww(&mut w, &reg.style, encode_cell_style);
     }
 
+    w.write_var_u32(snap.records.len() as u32);
+    for (key, reg) in &snap.records {
+        encode_record_key(&mut w, key);
+        encode_lww(&mut w, reg, |w, record| encode_opt_record(w, record.as_ref()));
+    }
+
     w.into_bytes()
 }
 
@@ -86,7 +98,8 @@ pub fn decode_compacted_state(bytes: &[u8]) -> Result<CompactedState, CollabErro
     r.expect_magic(if v1 { &RSSN_V1_MAGIC } else { &RSSN_MAGIC }, "RSSN v2")?;
     let max_hlc = decode_hlc(&mut r)?;
     let mut state_vector = StateVector::decode_body(&mut r)?;
-    let wb_baseline = decode_workbook_baseline(&mut r)?;
+    let mut old_records = Vec::new();
+    let wb_baseline = decode_workbook_baseline(&mut r, v1.then_some(&mut old_records))?;
 
     let sheet_count = r.read_var_u32("CompactedState.sheet_count")? as usize;
     if sheet_count.saturating_mul(16) > r.remaining() {
@@ -97,7 +110,7 @@ pub fn decode_compacted_state(bytes: &[u8]) -> Result<CompactedState, CollabErro
     let mut sheets = BTreeMap::new();
     for _ in 0..sheet_count {
         let s = if v1 {
-            decode_sheet_crdt_v1(&mut r, &mut state_vector)?
+            decode_sheet_crdt_v1(&mut r, &mut state_vector, &mut old_records)?
         } else {
             decode_sheet_crdt(&mut r, None)?
         };
@@ -127,14 +140,45 @@ pub fn decode_compacted_state(bytes: &[u8]) -> Result<CompactedState, CollabErro
         }
     }
 
+    let record_count = match v1 {
+        true => 0,
+        false => r.read_var_u32("CompactedState.record_count")? as usize,
+    };
+    if record_count.saturating_mul(14) > r.remaining() {
+        return Err(CollabError::TruncatedBuffer {
+            context: "CompactedState.records",
+        });
+    }
+    let mut records = Records::new();
+    for _ in 0..record_count {
+        let key = decode_record_key(&mut r)?;
+        let reg = decode_lww(&mut r, |r| decode_opt_record(r, &key))?;
+        if records.insert(key, reg).is_some() {
+            return Err(CollabError::CorruptedPayload {
+                context: "duplicate record in RSSN snapshot",
+            });
+        }
+    }
+
     r.expect_eof()?;
-    Ok(CompactedState {
+    let mut snap = CompactedState {
         max_hlc,
         state_vector,
         wb_baseline,
         sheets,
         cells,
-    })
+        records,
+    };
+    if !old_records.is_empty() {
+        let wb = materialize(&snap);
+        for (key, record) in old_records {
+            let record = anchor_record(&wb, &key, record, &mut UsedAxes::new());
+            let op = next_bootstrap_op(&mut snap.state_vector);
+            snap.records
+                .insert(key, LwwReg::new(Some(record), Hlc::BOOTSTRAP, op));
+        }
+    }
+    Ok(snap)
 }
 
 /* ============================================================================
@@ -167,21 +211,6 @@ where
 fn encode_workbook_baseline(w: &mut VarWriter, base: &WorkbookBaseline) {
     w.write_u16_le(base.active_sheet.0);
     w.write_bool(base.date_system_1904);
-    w.write_var_u32(base.defined_names.len() as u32);
-    for dn in &base.defined_names {
-        w.write_str(&dn.name);
-        match dn.scope {
-            Some(sid) => {
-                w.write_u8(1);
-                w.write_u16_le(sid.0);
-            }
-            None => w.write_u8(0),
-        }
-        w.write_str(&dn.formula);
-        w.write_opt_str(dn.comment.as_deref());
-        w.write_bool(dn.hidden);
-    }
-
     // Preserved OpenXML UnknownPartsStore
     w.write_var_u32(base.unknown_parts.raw_zip_entries.len() as u32);
     for (path, data) in &base.unknown_parts.raw_zip_entries {
@@ -199,20 +228,24 @@ fn encode_workbook_baseline(w: &mut VarWriter, base: &WorkbookBaseline) {
     w.write_bytes(&base.unknown_parts.preserved_workbook_rels);
 }
 
-fn decode_workbook_baseline(r: &mut VarReader<'_>) -> Result<WorkbookBaseline, CollabError> {
-    let active_sheet = SheetId(r.read_u16_le("WorkbookBaseline.active_sheet")?);
-    let date_system_1904 = r.read_bool("WorkbookBaseline.date_system_1904")?;
-
-    let dn_count = r.read_var_u32("WorkbookBaseline.defined_names")? as usize;
-    if dn_count.saturating_mul(5) > r.remaining() {
-        return Err(CollabError::TruncatedBuffer {
-            context: "WorkbookBaseline.defined_names",
-        });
+pub(crate) fn encode_defined_name(w: &mut VarWriter, dn: &DefinedName) {
+    w.write_str(&dn.name);
+    match dn.scope {
+        Some(sid) => {
+            w.write_u8(1);
+            w.write_u16_le(sid.0);
+        }
+        None => w.write_u8(0),
     }
-    let mut defined_names = Vec::with_capacity(dn_count);
-    for _ in 0..dn_count {
-        let name = r.read_str("DefinedName.name")?;
-        let scope = match r.read_u8("DefinedName.scope_flag")? {
+    w.write_str(&dn.formula);
+    w.write_opt_str(dn.comment.as_deref());
+    w.write_bool(dn.hidden);
+}
+
+pub(crate) fn decode_defined_name(r: &mut VarReader<'_>) -> Result<DefinedName, CollabError> {
+    Ok(DefinedName {
+        name: r.read_str("DefinedName.name")?,
+        scope: match r.read_u8("DefinedName.scope_flag")? {
             0 => None,
             1 => Some(SheetId(r.read_u16_le("DefinedName.scope")?)),
             _ => {
@@ -220,17 +253,26 @@ fn decode_workbook_baseline(r: &mut VarReader<'_>) -> Result<WorkbookBaseline, C
                     context: "DefinedName.scope_flag",
                 });
             }
-        };
-        let formula = r.read_str("DefinedName.formula")?;
-        let comment = r.read_opt_str("DefinedName.comment")?;
-        let hidden = r.read_bool("DefinedName.hidden")?;
-        defined_names.push(DefinedName {
-            name,
-            scope,
-            formula,
-            comment,
-            hidden,
-        });
+        },
+        formula: r.read_str("DefinedName.formula")?,
+        comment: r.read_opt_str("DefinedName.comment")?,
+        hidden: r.read_bool("DefinedName.hidden")?,
+    })
+}
+
+/// `names` receives the defined names, which `v1` stored here.
+fn decode_workbook_baseline(
+    r: &mut VarReader<'_>,
+    names: Option<&mut Vec<(RecordKey, Record)>>,
+) -> Result<WorkbookBaseline, CollabError> {
+    let active_sheet = SheetId(r.read_u16_le("WorkbookBaseline.active_sheet")?);
+    let date_system_1904 = r.read_bool("WorkbookBaseline.date_system_1904")?;
+    if let Some(names) = names {
+        for _ in 0..r.read_var_u32("WorkbookBaseline.defined_names")? {
+            let name = decode_defined_name(r)?;
+            let key = RecordKey::defined_name(name.scope, &name.name);
+            names.push((key, Record::DefinedName(name)));
+        }
     }
 
     let zip_count = r.read_var_u32("UnknownPartsStore.raw_zip_entries")? as usize;
@@ -260,7 +302,6 @@ fn decode_workbook_baseline(r: &mut VarReader<'_>) -> Result<WorkbookBaseline, C
     Ok(WorkbookBaseline {
         active_sheet,
         date_system_1904,
-        defined_names,
         unknown_parts: UnknownPartsStore {
             raw_zip_entries,
             workbook_ext_lst,
@@ -290,8 +331,6 @@ fn encode_sheet_crdt(w: &mut VarWriter, sheet: &SheetCrdt) {
     }
     encode_page_setup(w, &sheet.baseline.page_setup);
     encode_cell_extras(w, &sheet.baseline.extras);
-    encode_conditional_formats(w, &sheet.baseline.conditional_formats);
-    encode_data_validations(w, &sheet.baseline.data_validations);
     encode_tables(w, &sheet.baseline.tables);
 
     w.write_var_u32(sheet.rows.len() as u32);
@@ -332,14 +371,12 @@ fn encode_sheet_crdt(w: &mut VarWriter, sheet: &SheetCrdt) {
 fn decode_sheet_crdt_v1(
     r: &mut VarReader<'_>,
     seen: &mut StateVector,
+    records: &mut Vec<(RecordKey, Record)>,
 ) -> Result<SheetCrdt, CollabError> {
     let mut settings = V1Settings::default();
     let mut sheet = decode_sheet_crdt(r, Some(&mut settings))?;
-    let mut origin = || {
-        let op = OpId::new(BOOTSTRAP_PEER_ID, seen.max_seq_for_peer(BOOTSTRAP_PEER_ID) + 1);
-        seen.mark_seen(op);
-        op
-    };
+    records.append(&mut settings.records);
+    let mut origin = || next_bootstrap_op(seen);
     if settings.freeze != FreezePanes::default() {
         sheet.freeze = LwwReg::new(settings.freeze, Hlc::BOOTSTRAP, origin());
     }
@@ -351,6 +388,10 @@ fn decode_sheet_crdt_v1(
             let reg = LwwReg::new(Some(comment), Hlc::BOOTSTRAP, origin());
             sheet.comments.insert(at, reg);
         }
+        if let Some(link) = extra.hyperlink.take() {
+            let at = CellCoord::new(sheet.id, at.0, at.1);
+            records.push((RecordKey::Hyperlink(at), Record::Hyperlink(link)));
+        }
     }
     Ok(sheet)
 }
@@ -359,6 +400,13 @@ fn decode_sheet_crdt_v1(
 struct V1Settings {
     freeze: FreezePanes,
     auto_filter: Option<AutoFilterState>,
+    records: Vec<(RecordKey, Record)>,
+}
+
+fn next_bootstrap_op(seen: &mut StateVector) -> OpId {
+    let op = OpId::new(BOOTSTRAP_PEER_ID, seen.max_seq_for_peer(BOOTSTRAP_PEER_ID) + 1);
+    seen.mark_seen(op);
+    op
 }
 
 /// `v1` receives the settings that version stored with the sheet; it has none of the registers.
@@ -390,9 +438,17 @@ fn decode_sheet_crdt(
     };
     let page_setup = decode_page_setup(r)?;
     let extras = decode_cell_extras(r)?;
-    let conditional_formats = decode_conditional_formats(r)?;
-    let data_validations = decode_data_validations(r)?;
     if let Some(v1) = &mut v1 {
+        for nth in 1..=r.read_var_u32("ConditionalFormats.count")? {
+            let rule = decode_conditional_format(r, RuleId(nth.into()))?;
+            let key = RecordKey::ConditionalFormat(id, rule.id);
+            v1.records.push((key, Record::ConditionalFormat(rule)));
+        }
+        for nth in 1..=r.read_var_u32("DataValidations.count")? {
+            let rule = decode_data_validation(r, RuleId(nth.into()))?;
+            let key = RecordKey::DataValidation(id, rule.id);
+            v1.records.push((key, Record::DataValidation(rule)));
+        }
         v1.auto_filter = decode_opt_auto_filter(r)?;
     }
     let tables = decode_tables(r)?;
@@ -516,8 +572,6 @@ fn decode_sheet_crdt(
         baseline: SheetBaselineMeta {
             default_row_px,
             default_col_px,
-            conditional_formats,
-            data_validations,
             tables,
             page_setup,
             raw_ext_lst,
@@ -796,10 +850,7 @@ fn encode_cell_extras(w: &mut VarWriter, extras: &BTreeMap<(RowId, ColId), CellE
         match &extra.hyperlink {
             Some(h) => {
                 w.write_u8(1);
-                w.write_str(&h.target);
-                w.write_opt_str(h.location.as_deref());
-                w.write_opt_str(h.tooltip.as_deref());
-                w.write_opt_str(h.display.as_deref());
+                encode_hyperlink(w, h);
             }
             None => w.write_u8(0),
         }
@@ -859,12 +910,7 @@ fn decode_cell_extras(
         };
         let hyperlink = match r.read_u8("CellExtra.hyperlink_flag")? {
             0 => None,
-            1 => Some(Hyperlink {
-                target: r.read_str("Hyperlink.target")?,
-                location: r.read_opt_str("Hyperlink.location")?,
-                tooltip: r.read_opt_str("Hyperlink.tooltip")?,
-                display: r.read_opt_str("Hyperlink.display")?,
-            }),
+            1 => Some(decode_hyperlink(r)?),
             _ => {
                 return Err(CollabError::CorruptedPayload {
                     context: "CellExtra.hyperlink_flag",
@@ -942,6 +988,22 @@ fn decode_cell_extras(
         );
     }
     Ok(out)
+}
+
+pub(crate) fn encode_hyperlink(w: &mut VarWriter, h: &Hyperlink) {
+    w.write_str(&h.target);
+    w.write_opt_str(h.location.as_deref());
+    w.write_opt_str(h.tooltip.as_deref());
+    w.write_opt_str(h.display.as_deref());
+}
+
+pub(crate) fn decode_hyperlink(r: &mut VarReader<'_>) -> Result<Hyperlink, CollabError> {
+    Ok(Hyperlink {
+        target: r.read_str("Hyperlink.target")?,
+        location: r.read_opt_str("Hyperlink.location")?,
+        tooltip: r.read_opt_str("Hyperlink.tooltip")?,
+        display: r.read_opt_str("Hyperlink.display")?,
+    })
 }
 
 /* ============================================================================
@@ -1171,349 +1233,469 @@ fn decode_cfvo(r: &mut VarReader<'_>) -> Result<CfValueObject, CollabError> {
     }
 }
 
-fn encode_conditional_formats(w: &mut VarWriter, rules: &[ConditionalFormatRule]) {
-    w.write_var_u32(rules.len() as u32);
-    for rule in rules {
-        w.write_var_u32(rule.ranges.len() as u32);
-        for &sr in &rule.ranges {
-            encode_stable_range(w, sr);
+pub(crate) fn encode_conditional_format(w: &mut VarWriter, rule: &ConditionalFormatRule) {
+    w.write_var_u32(rule.ranges.len() as u32);
+    for &sr in &rule.ranges {
+        encode_stable_range(w, sr);
+    }
+    w.write_u32_le(rule.priority as u32);
+    w.write_bool(rule.stop_if_true);
+    match &rule.kind {
+        ConditionalFormatKind::CellValue {
+            operator,
+            formula1,
+            formula2,
+            style,
+        } => {
+            w.write_u8(0);
+            encode_cmp_op(w, *operator);
+            w.write_str(formula1);
+            w.write_opt_str(formula2.as_deref());
+            encode_dxf_style(w, style);
         }
-        w.write_u32_le(rule.priority);
-        w.write_bool(rule.stop_if_true);
-        match &rule.kind {
-            ConditionalFormatKind::CellValue {
-                operator,
-                formula1,
-                formula2,
-                style,
-            } => {
-                w.write_u8(0);
-                encode_cmp_op(w, *operator);
-                w.write_str(formula1);
-                w.write_opt_str(formula2.as_deref());
-                encode_dxf_style(w, style);
-            }
-            ConditionalFormatKind::Formula { formula, style } => {
-                w.write_u8(1);
-                w.write_str(formula);
-                encode_dxf_style(w, style);
-            }
-            ConditionalFormatKind::ColorScale { min, mid, max } => {
-                w.write_u8(2);
-                encode_cfvo(w, &min.0);
-                w.write_u32_le(min.1);
-                match mid {
-                    Some((m_vo, m_c)) => {
-                        w.write_u8(1);
-                        encode_cfvo(w, m_vo);
-                        w.write_u32_le(*m_c);
-                    }
-                    None => w.write_u8(0),
+        ConditionalFormatKind::Formula { formula, style } => {
+            w.write_u8(1);
+            w.write_str(formula);
+            encode_dxf_style(w, style);
+        }
+        ConditionalFormatKind::ColorScale { min, mid, max } => {
+            w.write_u8(2);
+            encode_cfvo(w, &min.0);
+            w.write_u32_le(min.1);
+            match mid {
+                Some((m_vo, m_c)) => {
+                    w.write_u8(1);
+                    encode_cfvo(w, m_vo);
+                    w.write_u32_le(*m_c);
                 }
-                encode_cfvo(w, &max.0);
-                w.write_u32_le(max.1);
+                None => w.write_u8(0),
             }
-            ConditionalFormatKind::DataBar {
-                min,
-                max,
-                fill_argb,
-                border_argb,
-                negative_fill_argb,
-                show_value,
-            } => {
-                w.write_u8(3);
-                encode_cfvo(w, min);
-                encode_cfvo(w, max);
-                w.write_u32_le(*fill_argb);
-                w.write_opt_u32_le(*border_argb);
-                w.write_opt_u32_le(*negative_fill_argb);
-                w.write_bool(*show_value);
+            encode_cfvo(w, &max.0);
+            w.write_u32_le(max.1);
+        }
+        ConditionalFormatKind::DataBar {
+            min,
+            max,
+            fill_argb,
+            border_argb,
+            negative_fill_argb,
+            show_value,
+        } => {
+            w.write_u8(3);
+            encode_cfvo(w, min);
+            encode_cfvo(w, max);
+            w.write_u32_le(*fill_argb);
+            w.write_opt_u32_le(*border_argb);
+            w.write_opt_u32_le(*negative_fill_argb);
+            w.write_bool(*show_value);
+        }
+        ConditionalFormatKind::IconSet {
+            kind,
+            thresholds,
+            reverse,
+            show_value,
+        } => {
+            w.write_u8(4);
+            w.write_u8(match kind {
+                IconSetKind::Arrows3 => 0,
+                IconSetKind::TrafficLights3 => 1,
+                IconSetKind::Flags3 => 2,
+                IconSetKind::Symbols3 => 3,
+                IconSetKind::Arrows4 => 4,
+                IconSetKind::Ratings4 => 5,
+                IconSetKind::TrafficLights4 => 6,
+                IconSetKind::Arrows5 => 7,
+                IconSetKind::Quarters5 => 8,
+                IconSetKind::Ratings5 => 9,
+            });
+            w.write_var_u32(thresholds.len() as u32);
+            for (vo, gte) in thresholds {
+                encode_cfvo(w, vo);
+                w.write_bool(*gte);
             }
+            w.write_bool(*reverse);
+            w.write_bool(*show_value);
+        }
+        ConditionalFormatKind::Text {
+            operator,
+            text,
+            style,
+        } => {
+            w.write_u8(5);
+            w.write_u8(match operator {
+                TextOperator::Contains => 0,
+                TextOperator::NotContains => 1,
+                TextOperator::BeginsWith => 2,
+                TextOperator::EndsWith => 3,
+            });
+            w.write_str(text);
+            encode_dxf_style(w, style);
+        }
+        ConditionalFormatKind::Blanks { blank, style } => {
+            w.write_u8(6);
+            w.write_bool(*blank);
+            encode_dxf_style(w, style);
+        }
+        ConditionalFormatKind::Errors { error, style } => {
+            w.write_u8(7);
+            w.write_bool(*error);
+            encode_dxf_style(w, style);
+        }
+        ConditionalFormatKind::Duplicates { unique, style } => {
+            w.write_u8(8);
+            w.write_bool(*unique);
+            encode_dxf_style(w, style);
+        }
+        ConditionalFormatKind::Top {
+            rank,
+            percent,
+            bottom,
+            style,
+        } => {
+            w.write_u8(9);
+            w.write_var_u32(*rank);
+            w.write_bool(*percent);
+            w.write_bool(*bottom);
+            encode_dxf_style(w, style);
+        }
+        ConditionalFormatKind::Average {
+            below,
+            or_equal,
+            std_dev,
+            style,
+        } => {
+            w.write_u8(10);
+            w.write_bool(*below);
+            w.write_bool(*or_equal);
+            w.write_var_u32(*std_dev);
+            encode_dxf_style(w, style);
+        }
+        ConditionalFormatKind::TimePeriod { period, style } => {
+            w.write_u8(11);
+            w.write_str(period.name());
+            encode_dxf_style(w, style);
+        }
+    }
+}
+
+/// Reads a rule body; its `id` is not part of it.
+pub(crate) fn decode_conditional_format(
+    r: &mut VarReader<'_>,
+    id: RuleId,
+) -> Result<ConditionalFormatRule, CollabError> {
+    let rc = r.read_var_u32("ConditionalFormat.ranges")? as usize;
+    if rc.saturating_mul(32) > r.remaining() {
+        return Err(CollabError::TruncatedBuffer {
+            context: "ConditionalFormat.ranges",
+        });
+    }
+    let mut ranges = Vec::with_capacity(rc);
+    for _ in 0..rc {
+        ranges.push(decode_stable_range(r)?);
+    }
+    let priority = r.read_u32_le("ConditionalFormat.priority")? as i32;
+    let stop_if_true = r.read_bool("ConditionalFormat.stop_if_true")?;
+    let kind = match r.read_u8("ConditionalFormat.kind")? {
+        0 => ConditionalFormatKind::CellValue {
+            operator: decode_cmp_op(r)?,
+            formula1: r.read_str("CF.formula1")?,
+            formula2: r.read_opt_str("CF.formula2")?,
+            style: decode_dxf_style(r)?,
+        },
+        1 => ConditionalFormatKind::Formula {
+            formula: r.read_str("CF.formula")?,
+            style: decode_dxf_style(r)?,
+        },
+        2 => {
+            let min = (decode_cfvo(r)?, r.read_u32_le("CF.min_color")?);
+            let mid = match r.read_u8("CF.mid_flag")? {
+                0 => None,
+                1 => Some((decode_cfvo(r)?, r.read_u32_le("CF.mid_color")?)),
+                _ => {
+                    return Err(CollabError::CorruptedPayload {
+                        context: "CF.mid_flag",
+                    });
+                }
+            };
+            let max = (decode_cfvo(r)?, r.read_u32_le("CF.max_color")?);
+            ConditionalFormatKind::ColorScale { min, mid, max }
+        }
+        3 => ConditionalFormatKind::DataBar {
+            min: decode_cfvo(r)?,
+            max: decode_cfvo(r)?,
+            fill_argb: r.read_u32_le("CF.fill_argb")?,
+            border_argb: r.read_opt_u32_le("CF.border_argb")?,
+            negative_fill_argb: r.read_opt_u32_le("CF.negative_fill_argb")?,
+            show_value: r.read_bool("CF.show_value")?,
+        },
+        4 => {
+            let icon_kind = match r.read_u8("CF.IconSetKind")? {
+                0 => IconSetKind::Arrows3,
+                1 => IconSetKind::TrafficLights3,
+                2 => IconSetKind::Flags3,
+                3 => IconSetKind::Symbols3,
+                4 => IconSetKind::Arrows4,
+                5 => IconSetKind::Ratings4,
+                6 => IconSetKind::TrafficLights4,
+                7 => IconSetKind::Arrows5,
+                8 => IconSetKind::Quarters5,
+                9 => IconSetKind::Ratings5,
+                _ => {
+                    return Err(CollabError::CorruptedPayload {
+                        context: "CF.IconSetKind",
+                    });
+                }
+            };
+            let tc = r.read_var_u32("CF.thresholds")? as usize;
+            if tc.saturating_mul(2) > r.remaining() {
+                return Err(CollabError::TruncatedBuffer {
+                    context: "CF.thresholds",
+                });
+            }
+            let mut thresholds = Vec::with_capacity(tc);
+            for _ in 0..tc {
+                thresholds.push((decode_cfvo(r)?, r.read_bool("CF.threshold_gte")?));
+            }
+            let reverse = r.read_bool("CF.reverse")?;
+            let show_value = r.read_bool("CF.show_value")?;
             ConditionalFormatKind::IconSet {
-                kind,
+                kind: icon_kind,
                 thresholds,
                 reverse,
                 show_value,
-            } => {
-                w.write_u8(4);
-                w.write_u8(match kind {
-                    IconSetKind::Arrows3 => 0,
-                    IconSetKind::TrafficLights3 => 1,
-                    IconSetKind::Flags3 => 2,
-                    IconSetKind::Symbols3 => 3,
-                    IconSetKind::Arrows4 => 4,
-                    IconSetKind::Ratings4 => 5,
-                    IconSetKind::TrafficLights4 => 6,
-                    IconSetKind::Arrows5 => 7,
-                    IconSetKind::Quarters5 => 8,
-                    IconSetKind::Ratings5 => 9,
-                });
-                w.write_var_u32(thresholds.len() as u32);
-                for (vo, gte) in thresholds {
-                    encode_cfvo(w, vo);
-                    w.write_bool(*gte);
-                }
-                w.write_bool(*reverse);
-                w.write_bool(*show_value);
             }
         }
-    }
-}
-
-fn decode_conditional_formats(
-    r: &mut VarReader<'_>,
-) -> Result<Vec<ConditionalFormatRule>, CollabError> {
-    let count = r.read_var_u32("ConditionalFormats.count")? as usize;
-    if count.saturating_mul(7) > r.remaining() {
-        return Err(CollabError::TruncatedBuffer {
-            context: "ConditionalFormats",
-        });
-    }
-    let mut out = Vec::with_capacity(count);
-    for _ in 0..count {
-        let rc = r.read_var_u32("ConditionalFormat.ranges")? as usize;
-        if rc.saturating_mul(32) > r.remaining() {
-            return Err(CollabError::TruncatedBuffer {
-                context: "ConditionalFormat.ranges",
-            });
-        }
-        let mut ranges = Vec::with_capacity(rc);
-        for _ in 0..rc {
-            ranges.push(decode_stable_range(r)?);
-        }
-        let priority = r.read_u32_le("ConditionalFormat.priority")?;
-        let stop_if_true = r.read_bool("ConditionalFormat.stop_if_true")?;
-        let kind = match r.read_u8("ConditionalFormat.kind")? {
-            0 => ConditionalFormatKind::CellValue {
-                operator: decode_cmp_op(r)?,
-                formula1: r.read_str("CF.formula1")?,
-                formula2: r.read_opt_str("CF.formula2")?,
-                style: decode_dxf_style(r)?,
-            },
-            1 => ConditionalFormatKind::Formula {
-                formula: r.read_str("CF.formula")?,
-                style: decode_dxf_style(r)?,
-            },
-            2 => {
-                let min = (decode_cfvo(r)?, r.read_u32_le("CF.min_color")?);
-                let mid = match r.read_u8("CF.mid_flag")? {
-                    0 => None,
-                    1 => Some((decode_cfvo(r)?, r.read_u32_le("CF.mid_color")?)),
-                    _ => {
-                        return Err(CollabError::CorruptedPayload {
-                            context: "CF.mid_flag",
-                        });
-                    }
-                };
-                let max = (decode_cfvo(r)?, r.read_u32_le("CF.max_color")?);
-                ConditionalFormatKind::ColorScale { min, mid, max }
-            }
-            3 => ConditionalFormatKind::DataBar {
-                min: decode_cfvo(r)?,
-                max: decode_cfvo(r)?,
-                fill_argb: r.read_u32_le("CF.fill_argb")?,
-                border_argb: r.read_opt_u32_le("CF.border_argb")?,
-                negative_fill_argb: r.read_opt_u32_le("CF.negative_fill_argb")?,
-                show_value: r.read_bool("CF.show_value")?,
-            },
-            4 => {
-                let icon_kind = match r.read_u8("CF.IconSetKind")? {
-                    0 => IconSetKind::Arrows3,
-                    1 => IconSetKind::TrafficLights3,
-                    2 => IconSetKind::Flags3,
-                    3 => IconSetKind::Symbols3,
-                    4 => IconSetKind::Arrows4,
-                    5 => IconSetKind::Ratings4,
-                    6 => IconSetKind::TrafficLights4,
-                    7 => IconSetKind::Arrows5,
-                    8 => IconSetKind::Quarters5,
-                    9 => IconSetKind::Ratings5,
-                    _ => {
-                        return Err(CollabError::CorruptedPayload {
-                            context: "CF.IconSetKind",
-                        });
-                    }
-                };
-                let tc = r.read_var_u32("CF.thresholds")? as usize;
-                if tc.saturating_mul(2) > r.remaining() {
-                    return Err(CollabError::TruncatedBuffer {
-                        context: "CF.thresholds",
+        5 => ConditionalFormatKind::Text {
+            operator: match r.read_u8("CF.text_operator")? {
+                0 => TextOperator::Contains,
+                1 => TextOperator::NotContains,
+                2 => TextOperator::BeginsWith,
+                3 => TextOperator::EndsWith,
+                _ => {
+                    return Err(CollabError::CorruptedPayload {
+                        context: "CF.text_operator",
                     });
                 }
-                let mut thresholds = Vec::with_capacity(tc);
-                for _ in 0..tc {
-                    thresholds.push((decode_cfvo(r)?, r.read_bool("CF.threshold_gte")?));
-                }
-                let reverse = r.read_bool("CF.reverse")?;
-                let show_value = r.read_bool("CF.show_value")?;
-                ConditionalFormatKind::IconSet {
-                    kind: icon_kind,
-                    thresholds,
-                    reverse,
-                    show_value,
-                }
-            }
-            _ => {
-                return Err(CollabError::CorruptedPayload {
-                    context: "ConditionalFormat.kind",
-                });
-            }
-        };
-        out.push(ConditionalFormatRule {
-            ranges,
-            priority,
-            stop_if_true,
-            kind,
-        });
-    }
-    Ok(out)
-}
-
-fn encode_data_validations(w: &mut VarWriter, rules: &[DataValidationRule]) {
-    w.write_var_u32(rules.len() as u32);
-    for rule in rules {
-        w.write_var_u32(rule.ranges.len() as u32);
-        for &sr in &rule.ranges {
-            encode_stable_range(w, sr);
-        }
-        match &rule.kind {
-            DataValidationKind::List {
-                source,
-                show_dropdown,
-            } => {
-                w.write_u8(0);
-                w.write_str(source);
-                w.write_bool(*show_dropdown);
-            }
-            DataValidationKind::Whole {
-                operator,
-                formula1,
-                formula2,
-            } => {
-                w.write_u8(1);
-                encode_cmp_op(w, *operator);
-                w.write_str(formula1);
-                w.write_opt_str(formula2.as_deref());
-            }
-            DataValidationKind::Decimal {
-                operator,
-                formula1,
-                formula2,
-            } => {
-                w.write_u8(2);
-                encode_cmp_op(w, *operator);
-                w.write_str(formula1);
-                w.write_opt_str(formula2.as_deref());
-            }
-            DataValidationKind::Date {
-                operator,
-                formula1,
-                formula2,
-            } => {
-                w.write_u8(3);
-                encode_cmp_op(w, *operator);
-                w.write_str(formula1);
-                w.write_opt_str(formula2.as_deref());
-            }
-            DataValidationKind::Custom { formula } => {
-                w.write_u8(4);
-                w.write_str(formula);
-            }
-        }
-        w.write_bool(rule.allow_blank);
-        w.write_bool(rule.show_input_message);
-        w.write_opt_str(rule.prompt_title.as_deref());
-        w.write_opt_str(rule.prompt_message.as_deref());
-        w.write_bool(rule.show_error_message);
-        w.write_u8(match rule.error_style {
-            ValidationErrorStyle::Stop => 0,
-            ValidationErrorStyle::Warning => 1,
-            ValidationErrorStyle::Information => 2,
-        });
-        w.write_opt_str(rule.error_title.as_deref());
-        w.write_opt_str(rule.error_message.as_deref());
-    }
-}
-
-fn decode_data_validations(r: &mut VarReader<'_>) -> Result<Vec<DataValidationRule>, CollabError> {
-    let count = r.read_var_u32("DataValidations.count")? as usize;
-    if count.saturating_mul(10) > r.remaining() {
-        return Err(CollabError::TruncatedBuffer {
-            context: "DataValidations",
-        });
-    }
-    let mut out = Vec::with_capacity(count);
-    for _ in 0..count {
-        let rc = r.read_var_u32("DataValidation.ranges")? as usize;
-        if rc.saturating_mul(32) > r.remaining() {
-            return Err(CollabError::TruncatedBuffer {
-                context: "DataValidation.ranges",
+            },
+            text: r.read_str("CF.text")?,
+            style: decode_dxf_style(r)?,
+        },
+        6 => ConditionalFormatKind::Blanks {
+            blank: r.read_bool("CF.blank")?,
+            style: decode_dxf_style(r)?,
+        },
+        7 => ConditionalFormatKind::Errors {
+            error: r.read_bool("CF.error")?,
+            style: decode_dxf_style(r)?,
+        },
+        8 => ConditionalFormatKind::Duplicates {
+            unique: r.read_bool("CF.unique")?,
+            style: decode_dxf_style(r)?,
+        },
+        9 => ConditionalFormatKind::Top {
+            rank: r.read_var_u32("CF.rank")?,
+            percent: r.read_bool("CF.percent")?,
+            bottom: r.read_bool("CF.bottom")?,
+            style: decode_dxf_style(r)?,
+        },
+        10 => ConditionalFormatKind::Average {
+            below: r.read_bool("CF.below")?,
+            or_equal: r.read_bool("CF.or_equal")?,
+            std_dev: r.read_var_u32("CF.std_dev")?,
+            style: decode_dxf_style(r)?,
+        },
+        11 => ConditionalFormatKind::TimePeriod {
+            period: TimePeriod::from_name(&r.read_str("CF.period")?).ok_or(
+                CollabError::CorruptedPayload {
+                    context: "CF.period",
+                },
+            )?,
+            style: decode_dxf_style(r)?,
+        },
+        _ => {
+            return Err(CollabError::CorruptedPayload {
+                context: "ConditionalFormat.kind",
             });
         }
-        let mut ranges = Vec::with_capacity(rc);
-        for _ in 0..rc {
-            ranges.push(decode_stable_range(r)?);
+    };
+    Ok(ConditionalFormatRule {
+        id,
+        ranges,
+        priority,
+        stop_if_true,
+        kind,
+    })
+}
+
+pub(crate) fn encode_data_validation(w: &mut VarWriter, rule: &DataValidationRule) {
+    w.write_var_u32(rule.ranges.len() as u32);
+    for &sr in &rule.ranges {
+        encode_stable_range(w, sr);
+    }
+    match &rule.kind {
+        DataValidationKind::List {
+            source,
+            show_dropdown,
+        } => {
+            w.write_u8(0);
+            w.write_str(source);
+            w.write_bool(*show_dropdown);
         }
-        let kind = match r.read_u8("DataValidation.kind")? {
-            0 => DataValidationKind::List {
-                source: r.read_str("DV.source")?,
-                show_dropdown: r.read_bool("DV.show_dropdown")?,
-            },
-            1 => DataValidationKind::Whole {
-                operator: decode_cmp_op(r)?,
-                formula1: r.read_str("DV.formula1")?,
-                formula2: r.read_opt_str("DV.formula2")?,
-            },
-            2 => DataValidationKind::Decimal {
-                operator: decode_cmp_op(r)?,
-                formula1: r.read_str("DV.formula1")?,
-                formula2: r.read_opt_str("DV.formula2")?,
-            },
-            3 => DataValidationKind::Date {
-                operator: decode_cmp_op(r)?,
-                formula1: r.read_str("DV.formula1")?,
-                formula2: r.read_opt_str("DV.formula2")?,
-            },
-            4 => DataValidationKind::Custom {
-                formula: r.read_str("DV.formula")?,
-            },
-            _ => {
-                return Err(CollabError::CorruptedPayload {
-                    context: "DataValidation.kind",
-                });
-            }
-        };
-        let allow_blank = r.read_bool("DV.allow_blank")?;
-        let show_input_message = r.read_bool("DV.show_input_message")?;
-        let prompt_title = r.read_opt_str("DV.prompt_title")?;
-        let prompt_message = r.read_opt_str("DV.prompt_message")?;
-        let show_error_message = r.read_bool("DV.show_error_message")?;
-        let error_style = match r.read_u8("DV.error_style")? {
-            0 => ValidationErrorStyle::Stop,
-            1 => ValidationErrorStyle::Warning,
-            2 => ValidationErrorStyle::Information,
-            _ => {
-                return Err(CollabError::CorruptedPayload {
-                    context: "DV.error_style",
-                });
-            }
-        };
-        let error_title = r.read_opt_str("DV.error_title")?;
-        let error_message = r.read_opt_str("DV.error_message")?;
-        out.push(DataValidationRule {
-            ranges,
-            kind,
-            allow_blank,
-            show_input_message,
-            prompt_title,
-            prompt_message,
-            show_error_message,
-            error_style,
-            error_title,
-            error_message,
+        DataValidationKind::Whole {
+            operator,
+            formula1,
+            formula2,
+        } => {
+            w.write_u8(1);
+            encode_cmp_op(w, *operator);
+            w.write_str(formula1);
+            w.write_opt_str(formula2.as_deref());
+        }
+        DataValidationKind::Decimal {
+            operator,
+            formula1,
+            formula2,
+        } => {
+            w.write_u8(2);
+            encode_cmp_op(w, *operator);
+            w.write_str(formula1);
+            w.write_opt_str(formula2.as_deref());
+        }
+        DataValidationKind::Date {
+            operator,
+            formula1,
+            formula2,
+        } => {
+            w.write_u8(3);
+            encode_cmp_op(w, *operator);
+            w.write_str(formula1);
+            w.write_opt_str(formula2.as_deref());
+        }
+        DataValidationKind::Time {
+            operator,
+            formula1,
+            formula2,
+        } => {
+            w.write_u8(5);
+            encode_cmp_op(w, *operator);
+            w.write_str(formula1);
+            w.write_opt_str(formula2.as_deref());
+        }
+        DataValidationKind::TextLength {
+            operator,
+            formula1,
+            formula2,
+        } => {
+            w.write_u8(6);
+            encode_cmp_op(w, *operator);
+            w.write_str(formula1);
+            w.write_opt_str(formula2.as_deref());
+        }
+        DataValidationKind::Any => w.write_u8(7),
+        DataValidationKind::Custom { formula } => {
+            w.write_u8(4);
+            w.write_str(formula);
+        }
+    }
+    w.write_bool(rule.allow_blank);
+    w.write_bool(rule.show_input_message);
+    w.write_opt_str(rule.prompt_title.as_deref());
+    w.write_opt_str(rule.prompt_message.as_deref());
+    w.write_bool(rule.show_error_message);
+    w.write_u8(match rule.error_style {
+        ValidationErrorStyle::Stop => 0,
+        ValidationErrorStyle::Warning => 1,
+        ValidationErrorStyle::Information => 2,
+    });
+    w.write_opt_str(rule.error_title.as_deref());
+    w.write_opt_str(rule.error_message.as_deref());
+}
+
+/// Reads a rule body; its `id` is not part of it.
+pub(crate) fn decode_data_validation(
+    r: &mut VarReader<'_>,
+    id: RuleId,
+) -> Result<DataValidationRule, CollabError> {
+    let rc = r.read_var_u32("DataValidation.ranges")? as usize;
+    if rc.saturating_mul(32) > r.remaining() {
+        return Err(CollabError::TruncatedBuffer {
+            context: "DataValidation.ranges",
         });
     }
-    Ok(out)
+    let mut ranges = Vec::with_capacity(rc);
+    for _ in 0..rc {
+        ranges.push(decode_stable_range(r)?);
+    }
+    let kind = match r.read_u8("DataValidation.kind")? {
+        0 => DataValidationKind::List {
+            source: r.read_str("DV.source")?,
+            show_dropdown: r.read_bool("DV.show_dropdown")?,
+        },
+        1 => DataValidationKind::Whole {
+            operator: decode_cmp_op(r)?,
+            formula1: r.read_str("DV.formula1")?,
+            formula2: r.read_opt_str("DV.formula2")?,
+        },
+        2 => DataValidationKind::Decimal {
+            operator: decode_cmp_op(r)?,
+            formula1: r.read_str("DV.formula1")?,
+            formula2: r.read_opt_str("DV.formula2")?,
+        },
+        3 => DataValidationKind::Date {
+            operator: decode_cmp_op(r)?,
+            formula1: r.read_str("DV.formula1")?,
+            formula2: r.read_opt_str("DV.formula2")?,
+        },
+        4 => DataValidationKind::Custom {
+            formula: r.read_str("DV.formula")?,
+        },
+        5 => DataValidationKind::Time {
+            operator: decode_cmp_op(r)?,
+            formula1: r.read_str("DV.formula1")?,
+            formula2: r.read_opt_str("DV.formula2")?,
+        },
+        6 => DataValidationKind::TextLength {
+            operator: decode_cmp_op(r)?,
+            formula1: r.read_str("DV.formula1")?,
+            formula2: r.read_opt_str("DV.formula2")?,
+        },
+        7 => DataValidationKind::Any,
+        _ => {
+            return Err(CollabError::CorruptedPayload {
+                context: "DataValidation.kind",
+            });
+        }
+    };
+    let allow_blank = r.read_bool("DV.allow_blank")?;
+    let show_input_message = r.read_bool("DV.show_input_message")?;
+    let prompt_title = r.read_opt_str("DV.prompt_title")?;
+    let prompt_message = r.read_opt_str("DV.prompt_message")?;
+    let show_error_message = r.read_bool("DV.show_error_message")?;
+    let error_style = match r.read_u8("DV.error_style")? {
+        0 => ValidationErrorStyle::Stop,
+        1 => ValidationErrorStyle::Warning,
+        2 => ValidationErrorStyle::Information,
+        _ => {
+            return Err(CollabError::CorruptedPayload {
+                context: "DV.error_style",
+            });
+        }
+    };
+    let error_title = r.read_opt_str("DV.error_title")?;
+    let error_message = r.read_opt_str("DV.error_message")?;
+    Ok(DataValidationRule {
+        id,
+        ranges,
+        kind,
+        allow_blank,
+        show_input_message,
+        prompt_title,
+        prompt_message,
+        show_error_message,
+        error_style,
+        error_title,
+        error_message,
+    })
 }
 
 pub(crate) fn encode_opt_auto_filter(w: &mut VarWriter, opt: Option<&AutoFilterState>) {
@@ -1529,8 +1711,9 @@ pub(crate) fn encode_opt_auto_filter(w: &mut VarWriter, opt: Option<&AutoFilterS
                     ColumnFilterKind::Values {
                         allowed,
                         include_blanks,
+                        dates,
                     } => {
-                        w.write_u8(0);
+                        w.write_u8(if dates.is_empty() { 0 } else { 3 });
                         let mut sorted: Vec<&str> = allowed.iter().map(String::as_str).collect();
                         sorted.sort_unstable();
                         w.write_var_u32(sorted.len() as u32);
@@ -1538,30 +1721,38 @@ pub(crate) fn encode_opt_auto_filter(w: &mut VarWriter, opt: Option<&AutoFilterS
                             w.write_str(s);
                         }
                         w.write_bool(*include_blanks);
-                    }
-                    ColumnFilterKind::ContainsText {
-                        query,
-                        case_sensitive,
-                    } => {
-                        w.write_u8(1);
-                        w.write_str(query);
-                        w.write_bool(*case_sensitive);
-                    }
-                    ColumnFilterKind::Numeric {
-                        operator,
-                        value1,
-                        value2,
-                    } => {
-                        w.write_u8(2);
-                        encode_cmp_op(w, *operator);
-                        w.write_u64_le(value1.to_bits());
-                        match value2 {
-                            Some(v2) => {
-                                w.write_u8(1);
-                                w.write_u64_le(v2.to_bits());
+                        if !dates.is_empty() {
+                            w.write_var_u32(dates.len() as u32);
+                            for parts in dates {
+                                w.write_var_u32(parts.len() as u32);
+                                for part in parts {
+                                    w.write_u16_le(*part);
+                                }
                             }
-                            None => w.write_u8(0),
                         }
+                    }
+                    ColumnFilterKind::Custom { conditions, any } => {
+                        w.write_u8(4);
+                        w.write_bool(*any);
+                        w.write_var_u32(conditions.len() as u32);
+                        for condition in conditions {
+                            encode_cmp_op(w, condition.operator);
+                            w.write_str(&condition.value);
+                        }
+                    }
+                    ColumnFilterKind::Top {
+                        count,
+                        percent,
+                        bottom,
+                    } => {
+                        w.write_u8(5);
+                        w.write_u64_le(count.to_bits());
+                        w.write_bool(*percent);
+                        w.write_bool(*bottom);
+                    }
+                    ColumnFilterKind::Average { above } => {
+                        w.write_u8(6);
+                        w.write_bool(*above);
                     }
                 }
             }
@@ -1592,7 +1783,7 @@ pub(crate) fn decode_opt_auto_filter(r: &mut VarReader<'_>) -> Result<Option<Aut
             for _ in 0..fc {
                 let col = ColId(r.read_u64_le("ColumnFilter.col")?);
                 let kind = match r.read_u8("ColumnFilter.kind")? {
-                    0 => {
+                    tag @ (0 | 3) => {
                         let vc = r.read_var_u32("ColumnFilter.allowed_count")? as usize;
                         if vc > r.remaining() {
                             return Err(CollabError::TruncatedBuffer {
@@ -1604,33 +1795,68 @@ pub(crate) fn decode_opt_auto_filter(r: &mut VarReader<'_>) -> Result<Option<Aut
                             allowed.insert(r.read_str("ColumnFilter.val")?);
                         }
                         let include_blanks = r.read_bool("ColumnFilter.include_blanks")?;
+                        let mut dates = Vec::new();
+                        if tag == 3 {
+                            for _ in 0..r.read_var_u32("ColumnFilter.dates")? {
+                                let mut parts = Vec::new();
+                                for _ in 0..r.read_var_u32("ColumnFilter.date_parts")? {
+                                    parts.push(r.read_u16_le("ColumnFilter.date_part")?);
+                                }
+                                dates.push(parts);
+                            }
+                        }
                         ColumnFilterKind::Values {
                             allowed,
                             include_blanks,
+                            dates,
                         }
                     }
-                    1 => ColumnFilterKind::ContainsText {
-                        query: r.read_str("ColumnFilter.query")?,
-                        case_sensitive: r.read_bool("ColumnFilter.case_sensitive")?,
-                    },
+                    // 0.1.0 stored "contains" and a single comparison in kinds of their own.
+                    1 => {
+                        let query = r.read_str("ColumnFilter.query")?;
+                        let _case_sensitive = r.read_bool("ColumnFilter.case_sensitive")?;
+                        ColumnFilterKind::Custom {
+                            conditions: vec![FilterCondition {
+                                operator: ComparisonOperator::Equal,
+                                value: format!("*{query}*"),
+                            }],
+                            any: false,
+                        }
+                    }
                     2 => {
-                        let operator = decode_cmp_op(r)?;
-                        let value1 = f64::from_bits(r.read_u64_le("ColumnFilter.value1")?);
-                        let value2 = match r.read_u8("ColumnFilter.value2_flag")? {
-                            0 => None,
-                            1 => Some(f64::from_bits(r.read_u64_le("ColumnFilter.value2")?)),
-                            _ => {
-                                return Err(CollabError::CorruptedPayload {
-                                    context: "ColumnFilter.value2_flag",
-                                });
-                            }
+                        use ComparisonOperator as Op;
+                        let (operator, any, upper) = match decode_cmp_op(r)? {
+                            Op::Between => (Op::GreaterOrEqual, false, Op::LessOrEqual),
+                            Op::NotBetween => (Op::LessThan, true, Op::GreaterThan),
+                            op => (op, false, op),
                         };
-                        ColumnFilterKind::Numeric {
-                            operator,
-                            value1,
-                            value2,
+                        let value = f64::from_bits(r.read_u64_le("ColumnFilter.value1")?).to_string();
+                        let mut conditions = vec![FilterCondition { operator, value }];
+                        if r.read_bool("ColumnFilter.value2_flag")? {
+                            let value = f64::from_bits(r.read_u64_le("ColumnFilter.value2")?).to_string();
+                            conditions.push(FilterCondition { operator: upper, value });
                         }
+                        ColumnFilterKind::Custom { conditions, any }
                     }
+                    4 => {
+                        let any = r.read_bool("ColumnFilter.any")?;
+                        let mut conditions = Vec::new();
+                        for _ in 0..r.read_var_u32("ColumnFilter.conditions")? {
+                            conditions.push(FilterCondition {
+                                operator: decode_cmp_op(r)?,
+                                value: r.read_str("ColumnFilter.value")?,
+                            });
+                        }
+                        ColumnFilterKind::Custom { conditions, any }
+                    }
+                    5 => ColumnFilterKind::Top {
+                        count: f64::from_bits(r.read_u64_le("ColumnFilter.count")?),
+                        percent: r.read_bool("ColumnFilter.percent")?,
+                        bottom: r.read_bool("ColumnFilter.bottom")?,
+                    },
+                    6 => ColumnFilterKind::Average {
+                        above: r.read_bool("ColumnFilter.above")?,
+                    },
                     _ => {
                         return Err(CollabError::CorruptedPayload {
                             context: "ColumnFilter.kind",

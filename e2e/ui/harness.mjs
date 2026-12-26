@@ -61,6 +61,7 @@ export async function open(t, { url = origin, path = '/', grid = {}, context = {
     permissions: ['clipboard-read', 'clipboard-write'],
     ...context,
   });
+  ctx.setDefaultTimeout(10_000);
   const page = await ctx.newPage();
   const problems = [];
   page.on('pageerror', (e) => problems.push(String(e.stack ?? e)));

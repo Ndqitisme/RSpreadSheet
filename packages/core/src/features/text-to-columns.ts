@@ -1,0 +1,212 @@
+/** Splits the texts of one column into several columns. Licensed under MIT OR Apache-2.0. */
+
+import type { SplitFormat, TextSplit } from '../backend.js';
+import { formatRangeAddress, parseRangeAddress } from '../clipboard.js';
+import { editFromDialog, selectedTable } from './data-range.js';
+import type { DialogForm } from './dialog.js';
+import type { Feature, FeatureHost, Localized } from './feature.js';
+
+const PREVIEW_ROWS = 8;
+
+const DELIMITERS: readonly (readonly [char: string, name: Localized])[] = [
+  ['\t', { vi: 'Tab', en: 'Tab' }],
+  [';', { vi: 'Dấu chấm phẩy', en: 'Semicolon' }],
+  [',', { vi: 'Dấu phẩy', en: 'Comma' }],
+  [' ', { vi: 'Khoảng trắng', en: 'Space' }],
+];
+
+const FORMATS: readonly (readonly [SplitFormat, Localized])[] = [
+  ['general', { vi: 'Chung', en: 'General' }],
+  ['text', { vi: 'Văn bản', en: 'Text' }],
+  ['dmy', { vi: 'Ngày: ngày/tháng/năm', en: 'Date: DMY' }],
+  ['mdy', { vi: 'Ngày: tháng/ngày/năm', en: 'Date: MDY' }],
+  ['ymd', { vi: 'Ngày: năm/tháng/ngày', en: 'Date: YMD' }],
+  ['skip', { vi: 'Bỏ qua cột', en: 'Skip column' }],
+];
+
+/**
+ * The first rows in a fixed-pitch font. A click between two characters adds a column break there or
+ * removes it.
+ */
+function drawRuler(form: DialogForm, lines: readonly string[], breaks: readonly number[], toggle: (at: number) => void): void {
+  const ruler = document.createElement('div');
+  ruler.className = 'rs-split-ruler';
+  const text = document.createElement('pre');
+  text.textContent = lines.join('\n');
+  ruler.append(text);
+  for (const at of breaks) {
+    const line = document.createElement('i');
+    line.style.left = `${at}ch`;
+    text.append(line);
+  }
+  text.addEventListener('click', (event) => {
+    const probe = document.createElement('span');
+    probe.textContent = '0'.repeat(20);
+    text.append(probe);
+    const width = probe.getBoundingClientRect().width / 20;
+    probe.remove();
+    const at = Math.round((event.clientX - text.getBoundingClientRect().left) / width);
+    if (at > 0) toggle(at);
+  });
+  form.body.append(ruler);
+}
+
+function openTextToColumns(host: FeatureHost): void {
+  const { backend, sheet, selection, activeCell } = host;
+  const { range } = selectedTable(host);
+  const merged = backend
+    .listMergedRegions(sheet)
+    .some((m) => m.startRow === selection.startRow && m.startCol === selection.startCol && m.endCol === selection.endCol);
+  if (selection.startCol !== selection.endCol && !merged) {
+    host.notify(
+      host.say({
+        vi: 'Chỉ tách được một cột mỗi lần. Chọn các ô trong một cột, sau đó chạy lại lệnh.',
+        en: 'Only one column can be split at a time. Select cells in one column, then run the command again.',
+      }),
+    );
+    return;
+  }
+  const source = { ...range, startCol: activeCell.col, endCol: activeCell.col };
+  const preview = (split: TextSplit, target = { row: source.startRow, col: source.startCol }) =>
+    backend.previewTextSplit!(sheet, source, split, target, PREVIEW_ROWS);
+  const whole: TextSplit = { delimiters: '', mergeDelimiters: false, quote: '', breaks: [], formats: [] };
+  const lines = preview(whole).rows.map((row) => row[0] ?? '');
+  if (lines.every((line) => line === '')) {
+    host.notify(host.say({ vi: 'Chọn các ô có nội dung cần tách, sau đó chạy lại lệnh.', en: 'Select the cells to split, then run the command again.' }));
+    return;
+  }
+
+  const guess = DELIMITERS.find(([char]) => lines.some((line) => line.includes(char)))?.[0];
+  let formats: SplitFormat[] = [];
+  let breaks: number[] = [];
+  let read!: () => { readonly split: TextSplit; readonly target: ReturnType<typeof parseRangeAddress> };
+
+  host.openDialog({
+    title: host.say({ vi: 'Tách văn bản thành cột', en: 'Text to Columns' }),
+    widthPx: 640,
+    build(form) {
+      const kind = form.choice(
+        `${host.say({ vi: 'Cách tách', en: 'Split' })} ${formatRangeAddress(source)}`,
+        [
+          ['delimited', host.say({ vi: 'Theo ký tự phân tách', en: 'Delimited' })],
+          ['fixed', host.say({ vi: 'Theo độ rộng cố định', en: 'Fixed width' })],
+        ],
+        'delimited',
+      );
+      const delimited = form.group();
+      let checks!: HTMLInputElement[];
+      let other!: HTMLInputElement;
+      delimited.form.row((row) => {
+        checks = DELIMITERS.map(([char, name]) => row.check(host.say(name), char === guess));
+      }).classList.add('rs-field-wrap');
+      let quote!: HTMLSelectElement;
+      delimited.form.row((row) => {
+        other = row.text(host.say({ vi: 'Ký tự khác', en: 'Other' }), '', 1);
+        quote = row.select(host.say({ vi: 'Dấu bao văn bản', en: 'Text qualifier' }), [
+          ['"', '"'],
+          ["'", "'"],
+          ['', host.say({ vi: '(không có)', en: '{none}' })],
+        ]);
+      });
+      const merge = delimited.form.check(
+        host.say({ vi: 'Coi các dấu phân tách liền nhau là một', en: 'Treat consecutive delimiters as one' }),
+        guess === ' ',
+      );
+
+      const fixed = form.group();
+      const positions = fixed.form.text(
+        host.say({
+          vi: 'Vị trí cắt, tính theo số ký tự (ví dụ: 4, 10). Bấm vào dữ liệu bên dưới để thêm hoặc xóa vị trí',
+          en: 'Break positions in characters (for example 4, 10). Click in the data below to add or remove a position',
+        }),
+      );
+      const ruler = fixed.form.group();
+      const drawRulerAgain = (): void => {
+        ruler.clear();
+        drawRuler(ruler.form, lines, breaks, (at) => {
+          breaks = breaks.includes(at) ? breaks.filter((b) => b !== at) : [...breaks, at].sort((a, b) => a - b);
+          positions.value = breaks.join(', ');
+          redraw();
+        });
+      };
+
+      const target = form.text(host.say({ vi: 'Ô đích', en: 'Destination' }), formatRangeAddress({ ...source, endRow: source.startRow }));
+      const warning = form.note('');
+      warning.classList.add('rs-dialog-warning');
+      warning.setAttribute('role', 'status');
+      const table = form.group();
+
+      read = () => ({
+        split: {
+          delimiters: DELIMITERS.map(([char], i) => (checks[i]!.checked ? char : '')).join('') + other.value,
+          mergeDelimiters: merge.checked,
+          quote: quote.value,
+          breaks: kind.value === 'fixed' ? breaks : null,
+          formats,
+        },
+        target: parseRangeAddress(target.value),
+      });
+
+      const warn = (replaced: number): void => {
+        warning.hidden = replaced === 0;
+        warning.textContent = host.say({
+          vi: `${replaced} ô đang có dữ liệu sẽ bị ghi đè. Đổi ô đích để giữ lại dữ liệu này.`,
+          en: `${replaced} cells that hold data will be replaced. Change the destination to keep them.`,
+        });
+      };
+      const count = (): ReturnType<typeof preview> => {
+        const { split, target: to } = read();
+        const result = preview(split, to ? { row: to.startRow, col: to.startCol } : undefined);
+        warn(result.replaced);
+        return result;
+      };
+      const redraw = (): void => {
+        delimited.element.hidden = kind.value === 'fixed';
+        fixed.element.hidden = !delimited.element.hidden;
+        if (!fixed.element.hidden) drawRulerAgain();
+        const { rows, columns } = count();
+        formats = Array.from({ length: columns }, (_, i) => formats[i] ?? 'general');
+        const heads = formats.map((format, i) => {
+          const select = document.createElement('select');
+          select.className = 'rs-select';
+          select.setAttribute('aria-label', host.say({ vi: `Định dạng cột ${i + 1}`, en: `Format of column ${i + 1}` }));
+          for (const [id, name] of FORMATS) select.append(new Option(host.say(name), id, false, id === format));
+          select.addEventListener('change', () => {
+            formats[i] = select.value as SplitFormat;
+            count();
+          });
+          return select;
+        });
+        table.clear();
+        table.form.table(heads, rows);
+      };
+      kind.onChange(redraw);
+      for (const input of [...checks, merge, quote]) input.addEventListener('change', redraw);
+      other.addEventListener('input', redraw);
+      positions.addEventListener('input', () => {
+        breaks = (positions.value.match(/\d+/g) ?? []).map(Number).filter((at) => at > 0);
+        redraw();
+      });
+      target.addEventListener('input', () => count());
+      redraw();
+    },
+    submit() {
+      const { split, target } = read();
+      if (!target) return host.say({ vi: 'Nhập địa chỉ ô đích, ví dụ: C2.', en: 'Enter the destination cell, for example C2.' });
+      if (split.formats.every((format) => format === 'skip')) {
+        return host.say({ vi: 'Giữ lại ít nhất một cột.', en: 'Keep at least one column.' });
+      }
+      editFromDialog(host, (b) => b.splitText!(sheet, source, split, { row: target.startRow, col: target.startCol }));
+    },
+  });
+}
+
+export const textToColumns: Feature = {
+  id: 'text-to-columns',
+  label: { vi: 'Tách văn bản thành cột…', en: 'Text to Columns…' },
+  icon: 'table',
+  menu: 'data',
+  edits: true,
+  isSupported: (backend) => Boolean(backend.splitText && backend.previewTextSplit),
+  run: openTextToColumns,
+};

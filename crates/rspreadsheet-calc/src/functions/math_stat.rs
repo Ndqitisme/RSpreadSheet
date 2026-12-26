@@ -480,7 +480,7 @@ where
             }
             EvalValue::Reference(rref) => {
                 for area in &rref.areas {
-                    visit_area_numbers(session, area, include_a_types, false, false, false, &mut visit)?;
+                    visit_area_numbers(session, area, include_a_types, SkippedRows::None, false, false, &mut visit)?;
                 }
             }
         }
@@ -488,11 +488,35 @@ where
     Ok(())
 }
 
+/// Rows `SUBTOTAL` and `AGGREGATE` leave out.
+#[derive(Clone, Copy)]
+enum SkippedRows {
+    None,
+    /// Those the filter of the sheet hides.
+    Filtered,
+    Hidden,
+}
+
+impl SkippedRows {
+    fn skips(self, sheet: &rspreadsheet_model::SheetStore, row: rspreadsheet_model::RowId) -> bool {
+        match self {
+            Self::None => false,
+            Self::Hidden => sheet.rows.metric_of(row).hidden,
+            Self::Filtered => {
+                sheet.is_filtering() && {
+                    let metric = sheet.rows.metric_of(row);
+                    metric.hidden && !metric.hidden_by_hand
+                }
+            }
+        }
+    }
+}
+
 fn visit_area_numbers<F>(
     session: &mut EvalSession<'_>,
     area: &ResolvedArea,
     include_a_types: bool,
-    skip_hidden_rows: bool,
+    skipped_rows: SkippedRows,
     skip_nested_subtotals: bool,
     ignore_errors: bool,
     visit: &mut F,
@@ -511,7 +535,7 @@ where
         if err_hit.is_some() {
             return;
         }
-        if skip_hidden_rows && sheet.rows.metric_of(rid).hidden {
+        if skipped_rows.skips(sheet, rid) {
             return;
         }
         if skip_nested_subtotals {
@@ -586,7 +610,7 @@ where
                         (sheet.rows.index_of(ac.row), sheet.cols.index_of(ac.col))
                     {
                         if area.rect.contains(vr, vc) {
-                            if skip_hidden_rows && sheet.rows.metric_of(ac.row).hidden {
+                            if skipped_rows.skips(sheet, ac.row) {
                                 continue;
                             }
                             cycle_hit = Some(ac);
@@ -619,7 +643,7 @@ where
                             (sheet.rows.index_of(coord.row), sheet.cols.index_of(coord.col))
                         {
                             if area.rect.contains(vr, vc) {
-                                if skip_hidden_rows && sheet.rows.metric_of(coord.row).hidden {
+                                if skipped_rows.skips(sheet, coord.row) {
                                     continue;
                                 }
                                 if skip_nested_subtotals {
@@ -661,7 +685,7 @@ fn formula_contains_subtotal_or_aggregate(sess: &EvalSession<'_>, fid: FormulaId
     ast_calls_subtotal_or_aggregate(ast)
 }
 
-fn ast_calls_subtotal_or_aggregate(root: &ExprAst) -> bool {
+pub(crate) fn ast_calls_subtotal_or_aggregate(root: &ExprAst) -> bool {
     let mut stack = vec![root];
     while let Some(ast) = stack.pop() {
         match ast {
@@ -1538,14 +1562,14 @@ fn fn_subtotal(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         Ok(n) => n,
         Err(e) => return EvalValue::error(e),
     };
-    let (base_fn, skip_hidden) = if (1..=11).contains(&fn_num) {
-        (fn_num, false)
+    let (base_fn, skipped_rows) = if (1..=11).contains(&fn_num) {
+        (fn_num, SkippedRows::Filtered)
     } else if (101..=111).contains(&fn_num) {
-        (fn_num - 100, true)
+        (fn_num - 100, SkippedRows::Hidden)
     } else {
         return EvalValue::error(CellError::Value);
     };
-    eval_subtotal_core(session, base_fn, skip_hidden, true, false, &args[1..], None)
+    eval_subtotal_core(session, base_fn, skipped_rows, true, false, &args[1..], None)
 }
 
 fn fn_aggregate(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
@@ -1565,7 +1589,11 @@ fn fn_aggregate(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
     };
 
     let skip_nested = matches!(options, 0..=3);
-    let skip_hidden = matches!(options, 1 | 3 | 5 | 7);
+    let skipped_rows = if matches!(options, 1 | 3 | 5 | 7) {
+        SkippedRows::Hidden
+    } else {
+        SkippedRows::None
+    };
     let ignore_errors = matches!(options, 2 | 3 | 6 | 7);
 
     if fn_num >= 14 {
@@ -1580,7 +1608,7 @@ fn fn_aggregate(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
         eval_subtotal_core(
             session,
             fn_num,
-            skip_hidden,
+            skipped_rows,
             skip_nested,
             ignore_errors,
             &args[2..3],
@@ -1590,7 +1618,7 @@ fn fn_aggregate(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
         eval_subtotal_core(
             session,
             fn_num,
-            skip_hidden,
+            skipped_rows,
             skip_nested,
             ignore_errors,
             &args[2..],
@@ -1602,7 +1630,7 @@ fn fn_aggregate(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
 fn eval_subtotal_core(
     session: &mut EvalSession<'_>,
     base_fn: i64,
-    skip_hidden: bool,
+    skipped_rows: SkippedRows,
     skip_nested: bool,
     ignore_errors: bool,
     refs: &[EvalValue],
@@ -1632,7 +1660,7 @@ fn eval_subtotal_core(
                                 if err_hit.is_some() {
                                     return;
                                 }
-                                if skip_hidden && sheet.rows.metric_of(rid).hidden {
+                                if skipped_rows.skips(sheet, rid) {
                                     return;
                                 }
                                 if skip_nested {
@@ -1686,9 +1714,7 @@ fn eval_subtotal_core(
                                                 sheet.cols.index_of(coord.col),
                                             ) {
                                                 if area.rect.contains(vr, vc) {
-                                                    if skip_hidden
-                                                        && sheet.rows.metric_of(coord.row).hidden
-                                                    {
+                                                    if skipped_rows.skips(sheet, coord.row) {
                                                         continue;
                                                     }
                                                     if skip_nested {
@@ -1760,7 +1786,7 @@ fn eval_subtotal_core(
                         session,
                         area,
                         false,
-                        skip_hidden,
+                        skipped_rows,
                         skip_nested,
                         eff_ignore_errors,
                         &mut |n| nums.push(n),

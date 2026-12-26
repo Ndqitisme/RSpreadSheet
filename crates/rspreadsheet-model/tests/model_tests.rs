@@ -8,7 +8,7 @@ use rspreadsheet_model::{
     ConditionalFormatRule, DEFAULT_COL_WIDTH_PX, DEFAULT_ROW_HEIGHT_PX, DataValidationKind,
     DataValidationRule, DefinedName, DxfStyle, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, FormulaId,
     GridBoundsError, HorizontalAlign, Hyperlink, IconSetKind, MAX_PEER_ID, MAX_SEQ, MergeError,
-    MergedRegion, PageOrientation, PaperSize, RichTextRun, RowId, SheetId, SheetStore,
+    MergedRegion, PageOrientation, PaperSize, RichTextRun, RowId, RuleId, SheetId, SheetStore,
     SheetVisibility, SortOrder, SortSpec, StableRange, StringId, StringInterner, StyleId,
     StyleTable, StyleTableError, TableColumnDef, TableDef, TableStyleInfo, TotalsRowFunction,
     UnderlineStyle, ValidationErrorStyle, VerticalAlign, VisualRect, Workbook, WorkbookError,
@@ -210,6 +210,7 @@ fn axis_index_operations_crdt_watermark_and_dpi_metrics() {
             size_px: 30,
             explicitly_sized: false,
             hidden: false,
+            hidden_by_hand: false,
             outline_level: 2,
         },
     );
@@ -229,6 +230,7 @@ fn axis_index_operations_crdt_watermark_and_dpi_metrics() {
             size_px: 30,
             explicitly_sized: false,
             hidden: false,
+            hidden_by_hand: false,
             outline_level: 0,
         },
     );
@@ -413,6 +415,7 @@ fn merged_regions_overlap_validation_and_sheet_features() {
     sheet.frozen_rows = 2;
     sheet.frozen_cols = 1;
     sheet.conditional_formats.push(ConditionalFormatRule {
+        id: RuleId(1),
         ranges: vec![range],
         priority: 1,
         stop_if_true: false,
@@ -426,6 +429,7 @@ fn merged_regions_overlap_validation_and_sheet_features() {
         },
     });
     sheet.conditional_formats.push(ConditionalFormatRule {
+        id: RuleId(1),
         ranges: vec![range],
         priority: 2,
         stop_if_true: true,
@@ -440,6 +444,7 @@ fn merged_regions_overlap_validation_and_sheet_features() {
         },
     });
     sheet.conditional_formats.push(ConditionalFormatRule {
+        id: RuleId(1),
         ranges: vec![range],
         priority: 3,
         stop_if_true: false,
@@ -454,6 +459,7 @@ fn merged_regions_overlap_validation_and_sheet_features() {
         },
     });
     sheet.data_validations.push(DataValidationRule {
+        id: RuleId(1),
         ranges: vec![range],
         kind: DataValidationKind::List {
             source: "\"Đạt,Chưa đạt\"".to_string(),
@@ -475,6 +481,7 @@ fn merged_regions_overlap_validation_and_sheet_features() {
             kind: ColumnFilterKind::Values {
                 allowed: HashSet::from(["Đạt".to_string()]),
                 include_blanks: false,
+                dates: Vec::new(),
             },
         }],
         sort_specs: vec![SortSpec {

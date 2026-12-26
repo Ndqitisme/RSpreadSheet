@@ -1,0 +1,583 @@
+//! Rows, columns and sheets as the user arranges them: hiding, sizes, order, tab colours, copies.
+//!
+//! Rows and columns are given as flat `[first, last]` pairs.
+
+use super::*;
+
+/// Average width of a character at the default font size, and the text padding inside a cell.
+const CHAR_WIDTH_PX: f64 = 7.5;
+const CELL_PADDING_PX: f64 = 20.0;
+
+#[wasm_bindgen]
+impl WorkbookEngine {
+    /// Hides or shows rows (`cols` false) or columns. Rows a filter leaves out stay hidden. Showing
+    /// lines of which none is hidden shows the hidden ones next to them.
+    pub fn set_hidden(
+        &mut self,
+        sheet: u16,
+        cols: bool,
+        spans: &[u32],
+        hidden: bool,
+        now_ms: f64,
+    ) -> Result<(), JsValue> {
+        self.set_hidden_native(sheet, cols, spans, hidden, now_ms)
+            .map_err(js_err)
+    }
+
+    /// Gives rows or columns the same size.
+    pub fn set_axis_size(
+        &mut self,
+        sheet: u16,
+        cols: bool,
+        spans: &[u32],
+        px: f64,
+        now_ms: f64,
+    ) -> Result<(), JsValue> {
+        self.set_axis_size_native(sheet, cols, spans, px, now_ms)
+            .map_err(js_err)
+    }
+
+    /// Sizes rows or columns to their contents.
+    pub fn auto_fit(
+        &mut self,
+        sheet: u16,
+        cols: bool,
+        spans: &[u32],
+        now_ms: f64,
+    ) -> Result<(), JsValue> {
+        self.auto_fit_native(sheet, cols, spans, now_ms)
+            .map_err(js_err)
+    }
+
+    /// Moves a sheet to position `to` among all sheets, hidden ones included.
+    pub fn move_sheet(&mut self, sheet: u16, to: u16, now_ms: f64) -> Result<(), JsValue> {
+        self.move_sheet_native(sheet, to, now_ms).map_err(js_err)
+    }
+
+    /// Hides or shows a sheet. The last visible sheet cannot be hidden.
+    pub fn set_sheet_hidden(
+        &mut self,
+        sheet: u16,
+        hidden: bool,
+        now_ms: f64,
+    ) -> Result<(), JsValue> {
+        self.set_sheet_hidden_native(sheet, hidden, now_ms)
+            .map_err(js_err)
+    }
+
+    /// Sets the tab colour (`0xAARRGGBB`); `None` removes it.
+    pub fn set_sheet_tab_color(
+        &mut self,
+        sheet: u16,
+        argb: Option<u32>,
+        now_ms: f64,
+    ) -> Result<(), JsValue> {
+        self.set_sheet_tab_color_native(sheet, argb, now_ms)
+            .map_err(js_err)
+    }
+
+    /// Copies a sheet with everything on it, puts the copy after it and returns its index.
+    pub fn duplicate_sheet(&mut self, sheet: u16, now_ms: f64) -> Result<u16, JsValue> {
+        self.duplicate_sheet_native(sheet, now_ms).map_err(js_err)
+    }
+}
+
+fn indices(spans: &[u32], len: u32) -> impl Iterator<Item = u32> + '_ {
+    spans
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .flat_map(move |s| s[0]..=s[1].min(len.saturating_sub(1)))
+}
+
+impl WorkbookEngine {
+    pub(super) fn axis_metric(&self, sheet: u16, cols: bool, index: u32) -> AxisMetric {
+        let store = &self.wb.sheets[sheet as usize];
+        if cols {
+            let id = store.cols.id_at(index);
+            id.map_or_else(AxisMetric::default, |id| store.cols.metric_of(id))
+        } else {
+            let id = store.rows.id_at(index);
+            id.map_or_else(AxisMetric::default, |id| store.rows.metric_of(id))
+        }
+    }
+
+    /// Applies `change` to the metric of every row or column in `spans`.
+    fn edit_axis(
+        &mut self,
+        sheet: u16,
+        cols: bool,
+        spans: &[u32],
+        now_ms: f64,
+        change: impl Fn(&Self, u32, &mut AxisMetric),
+    ) -> Result<(), WasmEngineError> {
+        let sheet_id = self.require_sheet_id(sheet)?;
+        let store = &self.wb.sheets[sheet as usize];
+        let len = if cols {
+            store.cols.len()
+        } else {
+            store.rows.len()
+        };
+        // Whole rows and columns end with the grid, which grows as the user scrolls.
+        if let Some(last) = indices(spans, len).max() {
+            let (row, col) = if cols { (0, last) } else { (last, 0) };
+            self.coord_at(sheet, row, col)?;
+        }
+        let mut edits = Vec::new();
+        for index in indices(spans, len) {
+            let current = self.axis_metric(sheet, cols, index);
+            let mut metric = current;
+            change(self, index, &mut metric);
+            if metric == current {
+                continue;
+            }
+            let store = &self.wb.sheets[sheet as usize];
+            edits.extend(if cols {
+                let id = store.cols.id_at(index);
+                id.map(|id| SheetEdit::Col(sheet_id, id, metric))
+            } else {
+                let id = store.rows.id_at(index);
+                id.map(|id| SheetEdit::Row(sheet_id, id, metric))
+            });
+        }
+        self.apply_edits(edits, now_ms)
+    }
+
+    pub fn set_hidden_native(
+        &mut self,
+        sheet: u16,
+        cols: bool,
+        spans: &[u32],
+        hidden: bool,
+        now_ms: f64,
+    ) -> Result<(), WasmEngineError> {
+        self.require_sheet_id(sheet)?;
+        let filter = (!cols && self.is_filtering(sheet))
+            .then(|| self.filter_rect(sheet))
+            .flatten();
+        let beside = self.hidden_beside(sheet, cols, spans);
+        let spans = if hidden { spans } else { &beside };
+        // Rows shown again that the filter leaves out stay hidden.
+        let mut filtered_out = HashSet::new();
+        if let (false, Some(r)) = (hidden, filter) {
+            let store = &self.wb.sheets[sheet as usize];
+            if let Some(state) = &store.auto_filter {
+                let rows = r.top_row + 1..=r.bottom_row;
+                let tests = column_tests(store, state, &rows);
+                filtered_out.extend(
+                    indices(spans, store.rows.len())
+                        .filter(|row| rows.contains(row))
+                        .filter(|row| !row_passes(&self.wb, &self.culture, store, &tests, *row)),
+                );
+            }
+        }
+        self.edit_axis(sheet, cols, spans, now_ms, |_, index, metric| {
+            metric.hidden_by_hand = hidden;
+            metric.hidden = hidden || filtered_out.contains(&index);
+        })
+    }
+
+    /// `spans`, or the hidden lines touching them when they hold none.
+    fn hidden_beside(&self, sheet: u16, cols: bool, spans: &[u32]) -> Vec<u32> {
+        let store = &self.wb.sheets[sheet as usize];
+        let len = if cols {
+            store.cols.len()
+        } else {
+            store.rows.len()
+        };
+        let is_hidden = |index: &u32| self.axis_metric(sheet, cols, *index).hidden;
+        if indices(spans, len).any(|i| is_hidden(&i)) {
+            return spans.to_vec();
+        }
+        let mut beside = Vec::new();
+        for [first, last] in spans.as_chunks::<2>().0 {
+            let before = (0..*first).rev().take_while(is_hidden).last();
+            let after = (last + 1..len).take_while(is_hidden).last();
+            beside.extend(before.into_iter().flat_map(|i| [i, first - 1]));
+            beside.extend(after.into_iter().flat_map(|i| [last + 1, i]));
+        }
+        beside
+    }
+
+    pub fn set_axis_size_native(
+        &mut self,
+        sheet: u16,
+        cols: bool,
+        spans: &[u32],
+        px: f64,
+        now_ms: f64,
+    ) -> Result<(), WasmEngineError> {
+        let min = if cols {
+            MIN_COL_WIDTH_PX
+        } else {
+            MIN_ROW_HEIGHT_PX
+        };
+        self.edit_axis(sheet, cols, spans, now_ms, |_, _, metric| {
+            metric.size_px = clamp_axis_px(px, min);
+            metric.explicitly_sized = true;
+        })
+    }
+
+    pub fn auto_fit_native(
+        &mut self,
+        sheet: u16,
+        cols: bool,
+        spans: &[u32],
+        now_ms: f64,
+    ) -> Result<(), WasmEngineError> {
+        self.require_sheet_id(sheet)?;
+        let needed = if cols {
+            self.text_widths(sheet, spans)
+        } else {
+            self.text_heights(sheet, spans)
+        };
+        let default_px = if cols {
+            f64::from(self.wb.sheets[sheet as usize].cols.default_size_px())
+        } else {
+            f64::from(self.wb.sheets[sheet as usize].rows.default_size_px())
+        };
+        self.edit_axis(sheet, cols, spans, now_ms, |_, index, metric| {
+            match needed.get(&index) {
+                Some(&px) if cols || px > default_px => {
+                    metric.size_px = px.round() as u16;
+                    metric.explicitly_sized = true;
+                }
+                // Excel leaves a column without contents alone, and gives such a row its usual height.
+                _ if cols => {}
+                _ => {
+                    metric.size_px = default_px as u16;
+                    metric.explicitly_sized = false;
+                }
+            }
+        })
+    }
+
+    /// Width of the widest text of each column that has any.
+    fn text_widths(&self, sheet: u16, spans: &[u32]) -> HashMap<u32, f64> {
+        let store = &self.wb.sheets[sheet as usize];
+        let mut widths = HashMap::new();
+        let Some(used) = store.used_visual_bounds() else {
+            return widths;
+        };
+        let merged: Vec<VisualRect> = store
+            .active_merges()
+            .into_iter()
+            .map(|(_, m)| m)
+            .filter(|m| m.col_span() > 1)
+            .collect();
+        let filter = self.filter_rect(sheet);
+        for col in indices(spans, store.cols.len()) {
+            let column = VisualRect::normalized(used.top_row, col, used.bottom_row, col);
+            store.for_each_cell_in_visual_rect(column, |row, _, rid, cid, view| {
+                let text = self.display_text(&view, store.get_extra(rid, cid));
+                if text.is_empty() || merged.iter().any(|m| m.contains(row, col)) {
+                    return;
+                }
+                let chars = text.lines().map(|l| l.chars().count()).max().unwrap_or(0);
+                let mut px = chars as f64 * self.char_width_px(&view) + CELL_PADDING_PX;
+                if filter.is_some_and(|f| (f.left_col..=f.right_col).contains(&col)) {
+                    px += 24.0;
+                }
+                let px = px.clamp(MIN_COL_WIDTH_PX, MAX_AUTO_FIT_PX);
+                let widest = widths.entry(col).or_insert(px);
+                *widest = widest.max(px);
+            });
+        }
+        widths
+    }
+
+    fn char_width_px(&self, view: &CellView) -> f64 {
+        let style = self.wb.styles.get(view.style);
+        let bold = if style.bold { 1.08 } else { 1.0 };
+        CHAR_WIDTH_PX * f64::from(style.font_size_pt / DEFAULT_FONT_SIZE_PT) * bold
+    }
+
+    /// Height of the tallest text of each row that has any, wrapped at the width of its column.
+    fn text_heights(&self, sheet: u16, spans: &[u32]) -> HashMap<u32, f64> {
+        let store = &self.wb.sheets[sheet as usize];
+        let mut heights = HashMap::new();
+        let Some(used) = store.used_visual_bounds() else {
+            return heights;
+        };
+        let merged = store.active_merges();
+        for row in indices(spans, store.rows.len().min(used.bottom_row + 1)) {
+            let line = VisualRect::normalized(row, used.left_col, row, used.right_col);
+            store.for_each_cell_in_visual_rect(line, |_, col, rid, cid, view| {
+                let text = self.display_text(&view, store.get_extra(rid, cid));
+                if text.is_empty() || merged.iter().any(|(_, m)| m.contains(row, col)) {
+                    return;
+                }
+                let style = self.wb.styles.get(view.style);
+                let width = f64::from(store.cols.metric_of(cid).size_px) - CELL_PADDING_PX;
+                let lines = if style.wrap_text {
+                    let per_line = (width / self.char_width_px(&view)).max(1.0) as usize;
+                    text.lines().map(|l| wrapped_lines(l, per_line)).sum()
+                } else {
+                    1
+                };
+                let first = f64::from(line_height_px(style.font_size_pt));
+                let more = f64::from(style.font_size_pt) * 12.0 / 11.0 * 1.5;
+                let px = (first + more * lines.saturating_sub(1) as f64).min(MAX_ROW_FIT_PX);
+                let tallest = heights.entry(row).or_insert(px);
+                *tallest = tallest.max(px);
+            });
+        }
+        heights
+    }
+
+    /* ---------------------------------------------------------------- sheets */
+
+    /// Applies a change to the list of sheets and brings formulas and layout in line with it.
+    #[cfg(feature = "collab")]
+    fn edit_sheets(&mut self, mutation: LocalMutation, now_ms: f64) -> Result<(), WasmEngineError> {
+        self.collab
+            .try_apply_local_mutation(&mut self.wb, mutation, sanitize_now_ms(now_ms))?;
+        // The caller goes by the new order and visibility, also within a group of edits.
+        self.collab.project_if_stale(&mut self.wb);
+        self.reconcile_formulas_from_collab(&[]);
+        self.ensure_min_grid();
+        self.rebuild_all_spatials();
+        Ok(())
+    }
+
+    /// Saves the workbook for Undo, changes its sheets and recalculates.
+    #[cfg(not(feature = "collab"))]
+    fn edit_sheets(&mut self, change: impl FnOnce(&mut Workbook)) {
+        let snap = self.capture_fallback_snapshot();
+        change(&mut self.wb);
+        self.fallback_undo.record(snap);
+        self.resync_formulas_and_recalc(&[]);
+        self.rebuild_all_spatials();
+    }
+
+    pub fn move_sheet_native(
+        &mut self,
+        sheet: u16,
+        to: u16,
+        now_ms: f64,
+    ) -> Result<(), WasmEngineError> {
+        let sheet_id = self.require_sheet_id(sheet)?;
+        #[cfg(feature = "collab")]
+        return self.edit_sheets(
+            LocalMutation::MoveSheet {
+                sheet: sheet_id,
+                target_idx: to as usize,
+            },
+            now_ms,
+        );
+        #[cfg(not(feature = "collab"))]
+        {
+            let _ = (sheet_id, now_ms);
+            self.edit_sheets(|wb| {
+                let moved = wb.sheets.remove(sheet as usize);
+                wb.sheets.insert((to as usize).min(wb.sheets.len()), moved);
+            });
+            Ok(())
+        }
+    }
+
+    pub fn set_sheet_hidden_native(
+        &mut self,
+        sheet: u16,
+        hidden: bool,
+        now_ms: f64,
+    ) -> Result<(), WasmEngineError> {
+        let sheet_id = self.require_sheet_id(sheet)?;
+        let others_visible = self
+            .wb
+            .sheets
+            .iter()
+            .any(|s| s.id != sheet_id && s.visible == SheetVisibility::Visible);
+        if hidden && !others_visible {
+            return Err(WasmEngineError::LastVisibleSheet);
+        }
+        let visible = if hidden {
+            SheetVisibility::Hidden
+        } else {
+            SheetVisibility::Visible
+        };
+        #[cfg(feature = "collab")]
+        return self.edit_sheets(
+            LocalMutation::SetSheetVisible {
+                sheet: sheet_id,
+                visible,
+            },
+            now_ms,
+        );
+        #[cfg(not(feature = "collab"))]
+        {
+            let _ = now_ms;
+            self.edit_sheets(|wb| wb.sheets[sheet as usize].visible = visible);
+            Ok(())
+        }
+    }
+
+    pub fn set_sheet_tab_color_native(
+        &mut self,
+        sheet: u16,
+        argb: Option<u32>,
+        now_ms: f64,
+    ) -> Result<(), WasmEngineError> {
+        let sheet_id = self.require_sheet_id(sheet)?;
+        #[cfg(feature = "collab")]
+        return self.edit_sheets(
+            LocalMutation::SetSheetTabColor {
+                sheet: sheet_id,
+                argb,
+            },
+            now_ms,
+        );
+        #[cfg(not(feature = "collab"))]
+        {
+            let _ = (sheet_id, now_ms);
+            self.edit_sheets(|wb| wb.sheets[sheet as usize].tab_color_argb = argb);
+            Ok(())
+        }
+    }
+
+    /// "Kho (2)", the way Excel names a copy, cut to the length a sheet name may have.
+    fn copy_name(&self, name: &str) -> String {
+        let base = match name.rsplit_once(" (") {
+            Some((base, n))
+                if n.strip_suffix(')')
+                    .is_some_and(|n| n.parse::<u32>().is_ok()) =>
+            {
+                base
+            }
+            _ => name,
+        };
+        (2..)
+            .map(|n| {
+                let suffix = format!(" ({n})");
+                let mut kept = base.to_string();
+                while kept.encode_utf16().count() + suffix.len() > 31 {
+                    kept.pop();
+                }
+                kept + &suffix
+            })
+            .find(|name| self.wb.sheet_by_name(name).is_none())
+            .expect("fewer sheets than numbers")
+    }
+
+    pub fn duplicate_sheet_native(
+        &mut self,
+        sheet: u16,
+        now_ms: f64,
+    ) -> Result<u16, WasmEngineError> {
+        let from = self.require_sheet_id(sheet)?;
+        let name = self.copy_name(&self.wb.sheets[sheet as usize].name);
+        self.update_calc_clock(now_ms);
+        let now = sanitize_now_ms(now_ms);
+        #[cfg(feature = "collab")]
+        {
+            self.collab.begin_transaction();
+            let result = self.copy_sheet(from, sheet, name.clone(), now);
+            self.collab.commit_transaction();
+            result?;
+        }
+        #[cfg(not(feature = "collab"))]
+        {
+            let _ = now;
+            let snap = self.capture_fallback_snapshot();
+            let formulas: Vec<_> = snap
+                .formulas
+                .iter()
+                .filter(|(at, _)| at.sheet == from)
+                .cloned()
+                .collect();
+            let id = self.wb.add_sheet(name.clone())?;
+            let mut copy = self.wb.sheets[sheet as usize].clone();
+            (copy.id, copy.name) = (id, name.clone());
+            copy.visible = SheetVisibility::Visible;
+            copy.tables.clear();
+            copy.raw_ext_lst = None;
+            self.wb.sheets.pop();
+            self.wb.sheets.insert(sheet as usize + 1, copy);
+            self.fallback_undo.record(snap);
+            for (at, text) in formulas {
+                let coord = CellCoord::new(id, at.row, at.col);
+                if let Ok(rec) = self.bind_formula_with_locale_fallback(coord, &text, true) {
+                    self.bound_formulas.insert(coord, rec);
+                }
+            }
+            self.resync_formulas_and_recalc(&[]);
+        }
+        self.ensure_min_grid();
+        self.rebuild_all_spatials();
+        let at = self.wb.sheets.iter().position(|s| s.name == name);
+        Ok(at.unwrap_or(sheet as usize) as u16)
+    }
+
+    #[cfg(feature = "collab")]
+    fn copy_sheet(
+        &mut self,
+        from: SheetId,
+        index: u16,
+        name: String,
+        now: u64,
+    ) -> Result<(), WasmEngineError> {
+        self.collab.try_apply_local_mutation(
+            &mut self.wb,
+            LocalMutation::AddSheet { name: name.clone() },
+            now,
+        )?;
+        self.collab.project_if_stale(&mut self.wb);
+        let Some(to) = self.wb.sheet_id_by_name(&name) else {
+            return Ok(());
+        };
+        self.collab.try_apply_local_mutation(
+            &mut self.wb,
+            LocalMutation::CopySheetContents { from, to },
+            now,
+        )?;
+        self.collab.try_apply_local_mutation(
+            &mut self.wb,
+            LocalMutation::MoveSheet {
+                sheet: to,
+                target_idx: index as usize + 1,
+            },
+            now,
+        )?;
+        self.collab.project_if_stale(&mut self.wb);
+        let copied: Vec<CellCoord> = self
+            .bound_formulas
+            .keys()
+            .filter(|at| at.sheet == from)
+            .map(|at| CellCoord::new(to, at.row, at.col))
+            .collect();
+        self.reconcile_formulas_from_collab(&copied);
+        self.follow_sheet_copy(from, to, now)
+    }
+}
+
+/// Lines one paragraph takes at `per_line` characters, breaking between words.
+fn wrapped_lines(paragraph: &str, per_line: usize) -> usize {
+    let mut lines = 1;
+    let mut used = 0;
+    for word in paragraph.split(' ') {
+        let len = word.chars().count();
+        let needed = if used == 0 { len } else { used + 1 + len };
+        if needed <= per_line {
+            used = needed;
+            continue;
+        }
+        // A word longer than the line is broken across lines.
+        lines += usize::from(used > 0) + len.saturating_sub(1) / per_line;
+        used = (len.max(1) - 1) % per_line + 1;
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wrapped_lines;
+
+    #[test]
+    fn text_wraps_between_words_and_breaks_long_ones() {
+        assert_eq!(wrapped_lines("", 10), 1);
+        assert_eq!(wrapped_lines("một hai ba", 10), 1);
+        assert_eq!(wrapped_lines("một hai ba bốn", 10), 2);
+        assert_eq!(wrapped_lines("abcdefghijkl", 5), 3);
+        assert_eq!(wrapped_lines("ab abcdefghij c", 5), 4);
+    }
+}

@@ -5,7 +5,8 @@ use std::collections::HashSet;
 use std::fmt;
 
 use crate::axis::AxisIndex;
-use crate::ids::{ColId, RowId, StableRange, VisualRect};
+use crate::ids::{ColId, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, RowId, StableRange, VisualRect};
+use crate::sheet::SheetStore;
 use crate::style::{CellBorders, UnderlineStyle};
 
 /// Cell merge region anchored by stable [`RowId`] and [`ColId`] endpoints so remote row/column
@@ -99,16 +100,34 @@ impl fmt::Display for MergeError {
 
 impl std::error::Error for MergeError {}
 
+/// Cell the relative references of a rule are written for: the top-left corner of the area that
+/// encloses all its ranges.
+pub fn rule_base_cell(ranges: &[StableRange], sheet: &SheetStore) -> Option<(u32, u32)> {
+    ranges
+        .iter()
+        .filter_map(|r| resolve_stable_range(r, &sheet.rows, &sheet.cols))
+        .map(|r| (r.top_row, r.left_col))
+        .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1)))
+}
+
 /// Resolves a [`StableRange`] to a normalized [`VisualRect`] on the given axes.
 pub fn resolve_stable_range(
     range: &StableRange,
     rows: &AxisIndex<RowId>,
     cols: &AxisIndex<ColId>,
 ) -> Option<VisualRect> {
-    let r1 = rows.index_of(range.start_row)?;
-    let r2 = rows.index_of(range.end_row)?;
-    let c1 = cols.index_of(range.start_col)?;
-    let c2 = cols.index_of(range.end_col)?;
+    let row = |id| match id {
+        RowId::FIRST => Some(0),
+        RowId::LAST => Some(EXCEL_MAX_ROWS - 1),
+        id => rows.index_of(id),
+    };
+    let col = |id| match id {
+        ColId::FIRST => Some(0),
+        ColId::LAST => Some(EXCEL_MAX_COLS - 1),
+        id => cols.index_of(id),
+    };
+    let (r1, r2) = (row(range.start_row)?, row(range.end_row)?);
+    let (c1, c2) = (col(range.start_col)?, col(range.end_col)?);
     Some(VisualRect::normalized(r1, c1, r2, c2))
 }
 
@@ -181,6 +200,54 @@ pub enum IconSetKind {
     Ratings5,
 }
 
+/// How the text of a cell is compared by [`ConditionalFormatKind::Text`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum TextOperator {
+    Contains,
+    NotContains,
+    BeginsWith,
+    EndsWith,
+}
+
+/// Date window of [`ConditionalFormatKind::TimePeriod`], relative to today.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum TimePeriod {
+    Yesterday,
+    Today,
+    Tomorrow,
+    Last7Days,
+    LastWeek,
+    ThisWeek,
+    NextWeek,
+    LastMonth,
+    ThisMonth,
+    NextMonth,
+}
+
+impl TimePeriod {
+    const NAMES: [(Self, &'static str); 10] = [
+        (Self::Yesterday, "yesterday"),
+        (Self::Today, "today"),
+        (Self::Tomorrow, "tomorrow"),
+        (Self::Last7Days, "last7Days"),
+        (Self::LastWeek, "lastWeek"),
+        (Self::ThisWeek, "thisWeek"),
+        (Self::NextWeek, "nextWeek"),
+        (Self::LastMonth, "lastMonth"),
+        (Self::ThisMonth, "thisMonth"),
+        (Self::NextMonth, "nextMonth"),
+    ];
+
+    /// OpenXML `ST_TimePeriod` name.
+    pub fn name(self) -> &'static str {
+        Self::NAMES[self as usize].1
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::NAMES.iter().find(|(_, n)| *n == name).map(|(p, _)| *p)
+    }
+}
+
 /// Rule body for one [`ConditionalFormatRule`].
 #[derive(Clone, PartialEq, Debug)]
 pub enum ConditionalFormatKind {
@@ -192,6 +259,44 @@ pub enum ConditionalFormatKind {
     },
     Formula {
         formula: String,
+        style: DxfStyle,
+    },
+    Text {
+        operator: TextOperator,
+        text: String,
+        style: DxfStyle,
+    },
+    /// Cells that are blank, or that are not.
+    Blanks {
+        blank: bool,
+        style: DxfStyle,
+    },
+    /// Cells that hold an error, or that do not.
+    Errors {
+        error: bool,
+        style: DxfStyle,
+    },
+    /// Values that occur more than once, or exactly once.
+    Duplicates {
+        unique: bool,
+        style: DxfStyle,
+    },
+    /// The `rank` highest or lowest numbers, or that percentage of them.
+    Top {
+        rank: u32,
+        percent: bool,
+        bottom: bool,
+        style: DxfStyle,
+    },
+    Average {
+        below: bool,
+        or_equal: bool,
+        /// Distance from the average in standard deviations, `0` for the average itself.
+        std_dev: u32,
+        style: DxfStyle,
+    },
+    TimePeriod {
+        period: TimePeriod,
         style: DxfStyle,
     },
     ColorScale {
@@ -215,11 +320,112 @@ pub enum ConditionalFormatKind {
     },
 }
 
+impl ConditionalFormatKind {
+    /// Format given to the matching cells; colour scales, data bars and icon sets have none.
+    pub fn style(&self) -> Option<&DxfStyle> {
+        match self {
+            Self::CellValue { style, .. }
+            | Self::Formula { style, .. }
+            | Self::Text { style, .. }
+            | Self::Blanks { style, .. }
+            | Self::Errors { style, .. }
+            | Self::Duplicates { style, .. }
+            | Self::Top { style, .. }
+            | Self::Average { style, .. }
+            | Self::TimePeriod { style, .. } => Some(style),
+            Self::ColorScale { .. } | Self::DataBar { .. } | Self::IconSet { .. } => None,
+        }
+    }
+
+    /// The condition as Excel spells it out in the file for the cell `cell`; `None` for rules that
+    /// compare the cell with the rest of the range.
+    pub fn cell_formula(&self, cell: &str) -> Option<String> {
+        let quoted = |text: &str| format!("\"{}\"", text.replace('"', "\"\""));
+        Some(match self {
+            Self::Formula { formula, .. } => formula.clone(),
+            Self::Text { operator, text, .. } => {
+                let text = quoted(text);
+                match operator {
+                    TextOperator::Contains => format!("NOT(ISERROR(SEARCH({text},{cell})))"),
+                    TextOperator::NotContains => format!("ISERROR(SEARCH({text},{cell}))"),
+                    TextOperator::BeginsWith => format!("LEFT({cell},LEN({text}))={text}"),
+                    TextOperator::EndsWith => format!("RIGHT({cell},LEN({text}))={text}"),
+                }
+            }
+            Self::Blanks { blank: true, .. } => format!("LEN(TRIM({cell}))=0"),
+            Self::Blanks { .. } => format!("LEN(TRIM({cell}))>0"),
+            Self::Errors { error: true, .. } => format!("ISERROR({cell})"),
+            Self::Errors { .. } => format!("NOT(ISERROR({cell}))"),
+            Self::TimePeriod { period, .. } => {
+                let day = format!("ROUNDDOWN({cell},0)");
+                let month = |shift: &str| {
+                    let there = format!("EDATE(TODAY(),{shift})");
+                    format!("AND(MONTH({cell})=MONTH({there}),YEAR({cell})=YEAR({there}))")
+                };
+                match period {
+                    TimePeriod::Yesterday => format!("FLOOR({cell},1)=TODAY()-1"),
+                    TimePeriod::Today => format!("FLOOR({cell},1)=TODAY()"),
+                    TimePeriod::Tomorrow => format!("FLOOR({cell},1)=TODAY()+1"),
+                    TimePeriod::Last7Days => {
+                        format!("AND(TODAY()-FLOOR({cell},1)<=6,FLOOR({cell},1)<=TODAY())")
+                    }
+                    TimePeriod::LastWeek => format!(
+                        "AND(TODAY()-{day}>=(WEEKDAY(TODAY())),TODAY()-{day}<(WEEKDAY(TODAY())+7))"
+                    ),
+                    TimePeriod::ThisWeek => format!(
+                        "AND(TODAY()-{day}<=WEEKDAY(TODAY())-1,{day}-TODAY()<=7-WEEKDAY(TODAY()))"
+                    ),
+                    TimePeriod::NextWeek => format!(
+                        "AND({day}-TODAY()>(7-WEEKDAY(TODAY())),{day}-TODAY()<=(14-WEEKDAY(TODAY())))"
+                    ),
+                    TimePeriod::LastMonth => month("0-1"),
+                    TimePeriod::ThisMonth => {
+                        format!("AND(MONTH({cell})=MONTH(TODAY()),YEAR({cell})=YEAR(TODAY()))")
+                    }
+                    TimePeriod::NextMonth => month("0+1"),
+                }
+            }
+            _ => return None,
+        })
+    }
+
+    /// Formulas of the rule, written for its base cell (see [`rule_base_cell`]).
+    pub fn formulas_mut(&mut self) -> Vec<&mut String> {
+        let bound = |vo| match vo {
+            &mut CfValueObject::Formula(ref mut f) => Some(f),
+            _ => None,
+        };
+        match self {
+            Self::CellValue {
+                formula1, formula2, ..
+            } => std::iter::once(formula1).chain(formula2).collect(),
+            Self::Formula { formula, .. } => vec![formula],
+            Self::ColorScale { min, mid, max } => [Some(min), mid.as_mut(), Some(max)]
+                .into_iter()
+                .flatten()
+                .filter_map(|(vo, _)| bound(vo))
+                .collect(),
+            Self::DataBar { min, max, .. } => [min, max].into_iter().filter_map(bound).collect(),
+            Self::IconSet { thresholds, .. } => {
+                thresholds.iter_mut().filter_map(|(vo, _)| bound(vo)).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// Identifies a conditional formatting or data validation rule on its worksheet. Rules read from a
+/// file are numbered from 1; rules added later carry the peer that made them, like [`RowId`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Default)]
+pub struct RuleId(pub u64);
+
 /// Worksheet conditional formatting rule anchored to one or more [`StableRange`]s.
 #[derive(Clone, PartialEq, Debug)]
 pub struct ConditionalFormatRule {
+    pub id: RuleId,
     pub ranges: Vec<StableRange>,
-    pub priority: u32,
+    /// The lowest number is applied first. A new rule goes below the lowest one, so it may be negative.
+    pub priority: i32,
     pub stop_if_true: bool,
     pub kind: ConditionalFormatKind,
 }
@@ -236,6 +442,8 @@ pub enum ValidationErrorStyle {
 /// Data validation constraint variants matching Excel Data Validation.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum DataValidationKind {
+    /// No constraint; carries an input message only.
+    Any,
     /// Explicit comma/list items or range formula (`=A1:A10`).
     List {
         source: String,
@@ -256,14 +464,51 @@ pub enum DataValidationKind {
         formula1: String,
         formula2: Option<String>,
     },
+    Time {
+        operator: ComparisonOperator,
+        formula1: String,
+        formula2: Option<String>,
+    },
+    TextLength {
+        operator: ComparisonOperator,
+        formula1: String,
+        formula2: Option<String>,
+    },
     Custom {
         formula: String,
     },
 }
 
+impl DataValidationKind {
+    /// Formulas of the rule, written for its base cell (see [`rule_base_cell`]).
+    pub fn formulas_mut(&mut self) -> Vec<&mut String> {
+        match self {
+            Self::Any => Vec::new(),
+            Self::List { source, .. } => vec![source],
+            Self::Custom { formula } => vec![formula],
+            Self::Whole {
+                formula1, formula2, ..
+            }
+            | Self::Decimal {
+                formula1, formula2, ..
+            }
+            | Self::Date {
+                formula1, formula2, ..
+            }
+            | Self::Time {
+                formula1, formula2, ..
+            }
+            | Self::TextLength {
+                formula1, formula2, ..
+            } => std::iter::once(formula1).chain(formula2).collect(),
+        }
+    }
+}
+
 /// Worksheet data validation rule anchored to one or more [`StableRange`]s.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct DataValidationRule {
+    pub id: RuleId,
     pub ranges: Vec<StableRange>,
     pub kind: DataValidationKind,
     pub allow_blank: bool,
@@ -290,6 +535,14 @@ pub struct SortSpec {
     pub order: SortOrder,
 }
 
+/// One comparison of a custom filter. `value` is kept as `<customFilter val>` stores it: numbers with
+/// a decimal point, dates as serials, `*` and `?` as wildcards in text, empty for blank cells.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct FilterCondition {
+    pub operator: ComparisonOperator,
+    pub value: String,
+}
+
 /// Filter criterion on one column.
 #[derive(Clone, PartialEq, Debug)]
 pub enum ColumnFilterKind {
@@ -297,17 +550,22 @@ pub enum ColumnFilterKind {
     Values {
         allowed: HashSet<String>,
         include_blanks: bool,
+        /// Whole years, months, days... that pass, from the year down: `[2026, 12]` is December 2026.
+        dates: Vec<Vec<u16>>,
     },
-    /// Substring / prefix / custom text or numeric predicate.
-    ContainsText {
-        query: String,
-        case_sensitive: bool,
+    /// One or two comparisons; `any` joins them with "or" instead of "and".
+    Custom {
+        conditions: Vec<FilterCondition>,
+        any: bool,
     },
-    Numeric {
-        operator: ComparisonOperator,
-        value1: f64,
-        value2: Option<f64>,
+    /// The largest or smallest `count` numbers, or percent of the numbers.
+    Top {
+        count: f64,
+        percent: bool,
+        bottom: bool,
     },
+    /// Numbers above or below the average of the column.
+    Average { above: bool },
 }
 
 /// Active filter attached to a specific [`ColId`].

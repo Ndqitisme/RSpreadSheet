@@ -232,3 +232,16 @@ test('edits made by script are drawn and reported', async (t) => {
   assert.deepEqual(await s.page.evaluate(() => window.changes), ['cell-input']);
 });
 
+
+test('the page hears about each change of the selection once', async (t) => {
+  const s = await open(t);
+  await s.host.evaluate((el) => {
+    window.selections = [];
+    el.addEventListener('rs-selection-change', (e) => window.selections.push(`${e.detail.sheetName}!${e.detail.addressLabel}`));
+  });
+  const name = await s.host.evaluate((el) => el.backend.listSheets()[0].name);
+  await s.click(1, 1);
+  await s.keys.press('Shift+ArrowDown');
+  await s.settle();
+  assert.deepEqual(await s.page.evaluate(() => window.selections), [`${name}!B2`, `${name}!B2:B3`]);
+});

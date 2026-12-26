@@ -41,6 +41,10 @@ pub struct RowId(pub u64);
 
 impl RowId {
     pub const INVALID: Self = Self(0);
+    /// In a [`StableRange`]: the first row of the sheet, whichever it is.
+    pub const FIRST: Self = Self(0);
+    /// In a [`StableRange`]: the last row Excel allows, so the range covers every row added later.
+    pub const LAST: Self = Self(u64::MAX);
 
     /// Encodes `(peer_id & 0xFF_FFFF) << 40 | (seq & 0xFF_FFFF_FFFF)`.
     #[inline]
@@ -89,6 +93,10 @@ pub struct ColId(pub u64);
 
 impl ColId {
     pub const INVALID: Self = Self(0);
+    /// In a [`StableRange`]: the first column of the sheet, whichever it is.
+    pub const FIRST: Self = Self(0);
+    /// In a [`StableRange`]: the last column Excel allows, so the range covers every column added later.
+    pub const LAST: Self = Self(u64::MAX);
 
     /// Encodes `(peer_id & 0xFF_FFFF) << 40 | (seq & 0xFF_FFFF_FFFF)`.
     #[inline]
@@ -136,6 +144,7 @@ pub trait StableAxisId: Copy + Eq + std::hash::Hash + Ord + fmt::Debug {
     fn peer_id(self) -> u32;
     fn seq(self) -> u64;
     fn raw(self) -> u64;
+    fn from_raw(raw: u64) -> Self;
 }
 
 impl StableAxisId for RowId {
@@ -163,6 +172,11 @@ impl StableAxisId for RowId {
     fn raw(self) -> u64 {
         Self::raw(self)
     }
+
+    #[inline]
+    fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
 }
 
 impl StableAxisId for ColId {
@@ -189,6 +203,11 @@ impl StableAxisId for ColId {
     #[inline]
     fn raw(self) -> u64 {
         Self::raw(self)
+    }
+
+    #[inline]
+    fn from_raw(raw: u64) -> Self {
+        Self(raw)
     }
 }
 
@@ -303,6 +322,28 @@ impl VisualRect {
             && visual_row <= self.bottom_row
             && visual_col >= self.left_col
             && visual_col <= self.right_col
+    }
+
+    /// The parts of `self` outside `cut`, as up to four rectangles.
+    pub fn minus(self, cut: Self) -> Vec<Self> {
+        if !self.intersects(cut) {
+            return vec![self];
+        }
+        let mut out = Vec::new();
+        let (top, bottom) = (self.top_row.max(cut.top_row), self.bottom_row.min(cut.bottom_row));
+        if self.top_row < top {
+            out.push(Self { bottom_row: top - 1, ..self });
+        }
+        if self.left_col < cut.left_col {
+            out.push(Self { top_row: top, bottom_row: bottom, right_col: cut.left_col - 1, ..self });
+        }
+        if self.right_col > cut.right_col {
+            out.push(Self { top_row: top, bottom_row: bottom, left_col: cut.right_col + 1, ..self });
+        }
+        if self.bottom_row > bottom {
+            out.push(Self { top_row: bottom + 1, ..self });
+        }
+        out
     }
 
     #[inline]

@@ -738,4 +738,39 @@ public sealed class RSpreadsheetControlTests
             Assert.Equal(1, cellChangedCount);
         });
     }
+
+    [Fact]
+    public async Task HyperlinkOpening_LetsTheApplicationOpenLinks_AndNeverStartsFiles()
+    {
+        await RunOnWinFormsStaAsync(async form =>
+        {
+            var runtime = new FakeBridgeRuntime();
+            using var control = new RSpreadsheetControl(runtime);
+            form.Controls.Add(control);
+            await control.EnsureInitializedAsync();
+
+            RSpreadsheetHyperlinkOpeningEventArgs? asked = null;
+            var errors = new List<RSpreadsheetErrorEventArgs>();
+            control.ErrorOccurred += (_, e) => errors.Add(e);
+            void TakeOver(object? sender, RSpreadsheetHyperlinkOpeningEventArgs e)
+            {
+                asked = e;
+                e.Cancel = true;
+            }
+
+            control.HyperlinkOpening += TakeOver;
+            runtime.EmitEvent("rs-hyperlink-open", new { target = "https://example.com/", location = "top", sheetIndex = 1, row = 2, col = 3 });
+            Assert.Equal(("https://example.com/", "top", 1, 2, 3), (asked!.Target, asked.Location, asked.SheetIndex, asked.Row, asked.Col));
+            Assert.Empty(errors);
+
+            control.HyperlinkOpening -= TakeOver;
+            foreach (string file in new[] { @"C:\Windows\System32\calc.exe", "file:///C:/Windows/System32/calc.exe", "bao-cao.xlsx" })
+            {
+                runtime.EmitEvent("rs-hyperlink-open", new { target = file, sheetIndex = 0, row = 0, col = 0 });
+            }
+
+            Assert.Equal(3, errors.Count);
+            Assert.All(errors, e => Assert.Equal("HYPERLINK_NOT_OPENED", e.Code));
+        });
+    }
 }

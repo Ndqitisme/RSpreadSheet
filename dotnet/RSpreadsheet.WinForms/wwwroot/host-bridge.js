@@ -10,8 +10,6 @@
 import {
   WasmBackendAdapter,
   defineSpreadsheetElement,
-  formatCellAddress,
-  formatRangeAddress,
 } from '@rspreadsheet/core';
 import { LanCollabClient } from '@rspreadsheet/collab';
 
@@ -122,16 +120,6 @@ function serializeSnapshot(snap) {
     comment: snap.comment ?? null,
     style: snap.style ?? null,
   };
-}
-
-function resolveAddressLabel(activeCell, primaryRange) {
-  if (primaryRange) {
-    return formatRangeAddress(primaryRange);
-  }
-  if (activeCell) {
-    return formatCellAddress(activeCell.row, activeCell.col);
-  }
-  return '';
 }
 
 /**
@@ -268,25 +256,6 @@ function installBackendObserver(el, nativeSeqByKind, isBridgeReady) {
             emitSheetIfNotNative('load', seqBefore);
           };
 
-        case 'setSelectionState':
-          return (state) => {
-            target.setSelectionState(state);
-            if (!isBridgeReady()) return;
-            const sheetIndex = target.getActiveSheetIndex();
-            const sheets = target.listSheets();
-            const sheetName = sheets[sheetIndex]?.name ?? '';
-            postEvent('rs-selection-change', {
-              activeCell: state.activeCell ? { row: state.activeCell.row, col: state.activeCell.col } : null,
-              primaryRange: state.primaryRange ? { ...state.primaryRange } : null,
-              extraRanges: Array.isArray(state.extraRanges)
-                ? state.extraRanges.map((r) => ({ ...r }))
-                : [],
-              addressLabel: resolveAddressLabel(state.activeCell, state.primaryRange),
-              sheetIndex,
-              sheetName,
-            });
-          };
-
         case 'setActiveSheetIndex':
           return (index) => {
             const prev = target.getActiveSheetIndex();
@@ -388,6 +357,13 @@ async function bootstrap() {
         });
       }
     }
+  });
+
+  // Places in the workbook are followed here. Addresses and files are up to the application.
+  el.addEventListener('rs-hyperlink-open', (ev) => {
+    if (!ev.detail?.target) return;
+    ev.preventDefault();
+    postEvent('rs-hyperlink-open', ev.detail);
   });
 
   el.addEventListener('rs-error', (ev) => {

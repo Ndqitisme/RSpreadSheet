@@ -5,9 +5,10 @@
 
 import type { IconName } from '@rspreadsheet/theme';
 import type { CellCoord, CellRange } from '@rspreadsheet/plugin-sdk';
-import type { SheetBackend } from '../backend.js';
+import type { PasteOptions, SheetBackend } from '../backend.js';
 import type { ChromeMessages } from '../chrome.js';
 import type { SupportedLocaleId } from '../clipboard.js';
+import type { HyperlinkTarget } from '../rules.js';
 import type { DialogSpec } from './dialog.js';
 
 export interface Localized {
@@ -31,13 +32,19 @@ export interface FeatureHost {
   readonly locale: SupportedLocaleId;
   readonly messages: ChromeMessages;
   readonly readOnly: boolean;
+  /** Name of the user in a shared workbook, otherwise blank. */
+  readonly userName: string;
 
   /** The text for the language of the grid. */
   say(text: Localized): string;
   /** Runs a change as one Undo step. Does nothing while read-only; an engine error is shown to the user. */
   edit<T>(change: (backend: SheetBackend) => T): T | undefined;
   select(range: CellRange): void;
+  /** Pastes what was copied last, here or in another program. False when there is nothing to paste. */
+  paste(options: PasteOptions): Promise<boolean>;
   openDialog(spec: DialogSpec): void;
+  /** Follows a link of the cell `at`. */
+  openLink(link: HyperlinkTarget, at: CellCoord): void;
   /** Tells the user the outcome of a command that leaves nothing to see. */
   notify(text: string): void;
 }
@@ -54,7 +61,22 @@ export interface Feature {
   readonly edits: boolean;
   /** Whether the backend can do this. A command it cannot do is not listed. */
   isSupported?(backend: SheetBackend): boolean;
-  isEnabled?(host: FeatureHost): boolean;
+  isEnabled?(host: FeatureHost, sheetTab?: number): boolean;
   /** `sheetTab` is the tab that was right-clicked. */
   run(host: FeatureHost, sheetTab?: number): void;
+}
+
+/** `host.edit` for a dialog: throws the reason of a refused edit, which the dialog shows. */
+export function editOrThrow<T>(host: FeatureHost, change: (backend: SheetBackend) => T): T | undefined {
+  let refusal: { readonly reason: unknown } | undefined;
+  const result = host.edit((backend) => {
+    try {
+      return change(backend);
+    } catch (reason) {
+      refusal = { reason };
+      return undefined;
+    }
+  });
+  if (refusal) throw refusal.reason;
+  return result;
 }

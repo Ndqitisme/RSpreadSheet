@@ -7,6 +7,7 @@ import type { CSSProperties, RefObject } from 'react';
 import type {
   CellSnapshot,
   GridDisplayMode,
+  HyperlinkTarget,
   RSpreadsheetElement,
   SheetBackend,
   SheetEdit,
@@ -47,6 +48,15 @@ export type {
 
 /** Supported locale tag with autocomplete for built-in locales while accepting any BCP-47 string. */
 export type RSpreadsheetLocale = 'vi-VN' | 'en-US' | (string & {});
+
+/** A link the user follows, passed to `onHyperlinkOpen`. */
+export interface HyperlinkOpenEvent extends HyperlinkTarget {
+  readonly sheetIndex: number;
+  readonly row: number;
+  readonly col: number;
+  /** Keeps the grid from opening the link, for a page that opens it itself. */
+  preventDefault(): void;
+}
 
 /** Cell or workbook mutation event emitted via `onCellChange`. */
 export interface CellChangeEvent extends SheetEdit {
@@ -162,6 +172,7 @@ export interface RSpreadsheetProps {
   readonly onCellChange?: (event: CellChangeEvent) => void;
   readonly onSelectionChange?: (event: SelectionChangeEvent) => void;
   readonly onSheetChange?: (event: SheetChangeEvent) => void;
+  readonly onHyperlinkOpen?: (event: HyperlinkOpenEvent) => void;
   readonly onCollabStateChange?: (state: SyncConnectionState) => void;
   readonly onPresenceChange?: (peers: readonly SyncPeerPresence[]) => void;
   readonly onError?: (error: RSpreadsheetErrorEvent) => void;

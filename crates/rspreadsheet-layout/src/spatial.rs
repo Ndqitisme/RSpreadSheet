@@ -3,7 +3,7 @@
 //! coordinate hit-testing.
 
 use rspreadsheet_model::{
-    AxisIndex, SHEET_COL_HEADER_HEIGHT_PX, SHEET_ROW_HEADER_WIDTH_PX, SheetStore, StableAxisId,
+    AxisIndex, SheetStore, StableAxisId, SHEET_COL_HEADER_HEIGHT_PX, SHEET_ROW_HEADER_WIDTH_PX,
     TABLE_COL_HEADER_HEIGHT_PX, TABLE_ROW_HEADER_WIDTH_PX,
 };
 
@@ -627,13 +627,15 @@ impl ViewportSpatialIndex {
     /// Total pixel height of `start_row..=end_row_inclusive` in `O(log R)`.
     #[inline]
     pub fn range_height_px(&self, start_row: u32, end_row_inclusive: u32) -> u64 {
-        self.row_bit.range_sum_inclusive(start_row, end_row_inclusive)
+        self.row_bit
+            .range_sum_inclusive(start_row, end_row_inclusive)
     }
 
     /// Total pixel width of `start_col..=end_col_inclusive` in `O(log C)`.
     #[inline]
     pub fn range_width_px(&self, start_col: u32, end_col_inclusive: u32) -> u64 {
-        self.col_bit.range_sum_inclusive(start_col, end_col_inclusive)
+        self.col_bit
+            .range_sum_inclusive(start_col, end_col_inclusive)
     }
 
     /// Maps content Y coordinate `scroll_y` to `(visual_row, offset_within_row_px)` in `O(log R)`,
@@ -761,16 +763,8 @@ impl ViewportSpatialIndex {
             None
         };
 
-        let scroll_row_start = if has_frozen_rows {
-            self.frozen_rows
-        } else {
-            0
-        };
-        let scroll_col_start = if has_frozen_cols {
-            self.frozen_cols
-        } else {
-            0
-        };
+        let scroll_row_start = if has_frozen_rows { self.frozen_rows } else { 0 };
+        let scroll_col_start = if has_frozen_cols { self.frozen_cols } else { 0 };
 
         let scroll_rows = if self.row_count() > scroll_row_start {
             self.row_bit.visible_window(
@@ -801,7 +795,12 @@ impl ViewportSpatialIndex {
                 cols: frozen_col_range,
                 scroll_off_x: 0.0,
                 scroll_off_y: 0.0,
-                clip_rect: (ox, oy, f_w.min((vw - ox).max(0.0)), f_h.min((vh - oy).max(0.0))),
+                clip_rect: (
+                    ox,
+                    oy,
+                    f_w.min((vw - ox).max(0.0)),
+                    f_h.min((vh - oy).max(0.0)),
+                ),
             });
         }
         if has_frozen_rows {

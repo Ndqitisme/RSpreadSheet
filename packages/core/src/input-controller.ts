@@ -29,8 +29,9 @@ import {
   type ClipboardSerializedPayload,
   type SupportedLocaleId,
 } from './clipboard.js';
-import type { SheetBackend } from './backend.js';
+import { PASTE_ALL, type Axis, type AxisSpan, type FillMode, type PasteOptions, type SheetBackend } from './backend.js';
 import type { CanvasViewportRenderer } from './canvas-renderer.js';
+import type { ValidationAlert } from './rules.js';
 
 /* ============================================================================
  * 1. F4 Formula Reference Lock Toggle (`A1` -> `$A$1` -> `A$1` -> `$A1` -> `A1`)
@@ -217,10 +218,14 @@ export function toggleFormulaReferenceLock(
  * 2. Structural DOM / Event Contracts (100% Testable in Browser & Headless Node)
  * ============================================================================ */
 
-/** The closest visible worksheet before (`-1`) or after (`1`) the active one. */
-export function neighbourSheet(backend: SheetBackend, step: 1 | -1): number | null {
+/** The closest visible worksheet before (`-1`) or after (`1`) one, by default the active one. */
+export function neighbourSheet(
+  backend: SheetBackend,
+  step: 1 | -1,
+  from = backend.getActiveSheetIndex(),
+): number | null {
   const sheets = backend.listSheets();
-  let index = backend.getActiveSheetIndex() + step;
+  let index = from + step;
   while (sheets[index]?.hidden) index += step;
   return sheets[index] ? index : null;
 }
@@ -282,16 +287,45 @@ export interface GridPointerEventLike {
   preventDefault?(): void;
 }
 
+/** A finished fill, as needed to do it again in another way. */
+export interface FillAction {
+  readonly sheet: number;
+  readonly source: CellRange;
+  readonly target: CellRange;
+}
+
+/** Keys that run a command from `features/`. */
+const COMMAND_KEYS: Readonly<Record<string, string>> = {
+  'Ctrl+D': 'fill-down',
+  'Ctrl+R': 'fill-right',
+  'Ctrl+9': 'hide-rows',
+  'Ctrl+Shift+9': 'unhide-rows',
+  'Ctrl+0': 'hide-cols',
+  'Ctrl+Shift+0': 'unhide-cols',
+  'Ctrl+Alt+V': 'paste-special',
+  'Shift+F2': 'edit-note',
+  'Ctrl+K': 'edit-link',
+  'Ctrl+F3': 'names',
+};
+
+/** Part of the grid that is dragged by itself. */
+type Handle =
+  | { readonly kind: 'col-edge'; readonly col: number }
+  | { readonly kind: 'row-edge'; readonly row: number }
+  | { readonly kind: 'fill'; readonly range: CellRange };
+
 export type SelectionAxisScope = 'cells' | 'whole-rows' | 'whole-cols' | 'all';
 
+export interface SelectionInfo {
+  readonly activeCell: CellCoord | null;
+  readonly primaryRange: CellRange | null;
+  readonly extraRanges: readonly CellRange[];
+  readonly scope: SelectionAxisScope;
+  readonly addressLabel: string;
+}
+
 export interface InputControllerCallbacks {
-  onSelectionChange?(info: {
-    readonly activeCell: CellCoord | null;
-    readonly primaryRange: CellRange | null;
-    readonly extraRanges: readonly CellRange[];
-    readonly scope: SelectionAxisScope;
-    readonly addressLabel: string;
-  }): void;
+  onSelectionChange?(info: SelectionInfo): void;
   onEditDraftChange?(draftText: string, isEditing: boolean): void;
   onCommitCell?(coord: CellCoord, committedText: string): void;
   onClipboardWrite?(payload: ClipboardSerializedPayload): void;
@@ -305,10 +339,25 @@ export interface InputControllerCallbacks {
     readonly row: number;
     readonly col: number;
   }): void;
+  onRequestCommand?(featureId: string): void;
+  onFilled?(fill: FillAction): void;
+  onFormatPainterChange?(active: boolean): void;
   onSheetSwitched?(sheetIndex: number): void;
   onDataMutated?(): void;
   /** The workbook refused an edit. Without this callback the error is thrown. */
   onEditError?(err: unknown): void;
+  /**
+   * An entry breaks the validation rule of its cell. The editor stays open until one of `answers`
+   * is called. Without this callback the entry is accepted.
+   */
+  onInvalidInput?(
+    alert: ValidationAlert,
+    answers: { readonly accept: () => void; readonly cancel: () => void },
+  ): void;
+  /** The active cell, its place or its contents changed. */
+  onActiveCellPlaced?(): void;
+  /** Alt+Down. Returns whether the active cell had a list to open. */
+  onRequestCellList?(): boolean;
 }
 
 export interface InputControllerOptions {
@@ -348,6 +397,10 @@ export class SpreadsheetInputController {
   private isCutMode = false;
   private internalClipboard: ClipboardSerializedPayload | null = null;
   private copySheetId = 0;
+  /** Ctrl+Shift+V was pressed: the paste event that follows takes values only. */
+  private pastesValues = false;
+  private formatPainter: { readonly sheetId: number; readonly range: CellRange; readonly keep: boolean } | null =
+    null;
 
   // Editing & Vietnamese/CJK IME state machine
   private editing = false;
@@ -392,6 +445,10 @@ export class SpreadsheetInputController {
 
   get isEditing(): boolean {
     return this.editing;
+  }
+
+  get isPaintingFormat(): boolean {
+    return this.formatPainter !== null;
   }
 
   get isComposing(): boolean {
@@ -441,6 +498,7 @@ export class SpreadsheetInputController {
     if (ro && this.editing) {
       this.cancelEdit();
     }
+    if (ro) this.stopFormatPainter();
   }
 
   setRenderer(renderer: CanvasViewportRenderer | null): void {
@@ -474,9 +532,7 @@ export class SpreadsheetInputController {
   }
 
   selectCell(row: number, col: number, appendMultiRange = false): void {
-    if (this.editing) {
-      this.commitEdit();
-    }
+    if (!this.leaveEdit(() => this.selectCell(row, col, appendMultiRange))) return;
     const sheetIdx = this.backend.getActiveSheetIndex();
     const metrics = this.backend.getSheetMetrics(sheetIdx);
     const r = clamp(row, 0, metrics.rowCount - 1);
@@ -506,9 +562,7 @@ export class SpreadsheetInputController {
   }
 
   selectRange(range: CellRange, focusCell?: CellCoord, appendMultiRange = false): void {
-    if (this.editing) {
-      this.commitEdit();
-    }
+    if (!this.leaveEdit(() => this.selectRange(range, focusCell, appendMultiRange))) return;
     const sheetIdx = this.backend.getActiveSheetIndex();
     const metrics = this.backend.getSheetMetrics(sheetIdx);
     const norm = normalizeRange(range);
@@ -539,9 +593,7 @@ export class SpreadsheetInputController {
    * `activeCell` (`ArrowOrigin`) at `(startRow, focusedCol)` per ReoGrid `NOTICE.md` (2026-10-30).
    */
   selectWholeRows(startRow: number, endRow = startRow, appendMultiRange = false): void {
-    if (this.editing) {
-      this.commitEdit();
-    }
+    if (!this.leaveEdit(() => this.selectWholeRows(startRow, endRow, appendMultiRange))) return;
     const sheetIdx = this.backend.getActiveSheetIndex();
     const metrics = this.backend.getSheetMetrics(sheetIdx);
     const r1 = clamp(startRow, 0, metrics.rowCount - 1);
@@ -568,9 +620,7 @@ export class SpreadsheetInputController {
    * `activeCell` (`ArrowOrigin`) at `(focusedRow, startCol)` per ReoGrid `NOTICE.md` (2026-10-30).
    */
   selectWholeCols(startCol: number, endCol = startCol, appendMultiRange = false): void {
-    if (this.editing) {
-      this.commitEdit();
-    }
+    if (!this.leaveEdit(() => this.selectWholeCols(startCol, endCol, appendMultiRange))) return;
     const sheetIdx = this.backend.getActiveSheetIndex();
     const metrics = this.backend.getSheetMetrics(sheetIdx);
     const c1 = clamp(startCol, 0, metrics.colCount - 1);
@@ -593,9 +643,7 @@ export class SpreadsheetInputController {
   }
 
   selectAll(): void {
-    if (this.editing) {
-      this.commitEdit();
-    }
+    if (!this.leaveEdit(() => this.selectAll())) return;
     const sheetIdx = this.backend.getActiveSheetIndex();
     const metrics = this.backend.getSheetMetrics(sheetIdx);
     const origin = this.activeCell ?? this.getTopLeftVisibleCell();
@@ -700,8 +748,42 @@ export class SpreadsheetInputController {
    * Commits the current `<textarea>` value into the worksheet.
    * Respects ReoGrid `NOTICE.md` (B64 review 2026-10-18): opening an edit with `F2`/double-click
    * and committing with the opening text untouched writes nothing!
+   *
+   * An entry that breaks a validation rule keeps the editor open while the user is asked; `then`
+   * runs once they accept it.
    */
-  commitEdit(): boolean {
+  commitEdit(then?: () => void): boolean {
+    if (!this.editing || !this.editCoord) return false;
+    const { onInvalidInput } = this.callbacks;
+    if (onInvalidInput && this.hasDraft) {
+      const { row, col } = this.editCoord;
+      const alert = this.backend.validateInput?.(this.editSheetIdx, row, col, this.textarea.value);
+      if (alert) {
+        onInvalidInput(alert, {
+          accept: () => {
+            this.closeEdit();
+            then?.();
+          },
+          cancel: () => this.cancelEdit(),
+        });
+        return false;
+      }
+    }
+    return this.closeEdit();
+  }
+
+  /** Commits an open edit. `false` while the user is asked about it; `then` runs if they accept. */
+  leaveEdit(then: () => void): boolean {
+    this.commitEdit(then);
+    return !this.editing;
+  }
+
+  /** Whether the open edit has something to write. */
+  private get hasDraft(): boolean {
+    return this.editOpenedByTyping || this.editDirty || this.textarea.value !== this.editOpeningText;
+  }
+
+  private closeEdit(): boolean {
     if (!this.editing || !this.editCoord) return false;
     if (this.composing) {
       this.composing = false;
@@ -710,8 +792,7 @@ export class SpreadsheetInputController {
     const finalValue = this.textarea.value;
     const coord = this.editCoord;
     const sheetIdx = this.editSheetIdx;
-    const shouldWrite =
-      this.editOpenedByTyping || this.editDirty || finalValue !== this.editOpeningText;
+    const shouldWrite = this.hasDraft;
 
     this.editing = false;
     this.editCoord = null;
@@ -818,6 +899,7 @@ export class SpreadsheetInputController {
       st['height'] = '30px';
       st['opacity'] = '0';
       st['pointerEvents'] = 'none';
+      this.callbacks.onActiveCellPlaced?.();
       return;
     }
 
@@ -887,6 +969,7 @@ export class SpreadsheetInputController {
       st['pointerEvents'] = 'none';
       st['zIndex'] = '1';
     }
+    this.callbacks.onActiveCellPlaced?.();
   }
 
   /* --------------------------------------------------------------------------
@@ -956,14 +1039,14 @@ export class SpreadsheetInputController {
       }
       if (key === 'Enter' && !ctrl && !alt) {
         ev.preventDefault?.();
-        this.commitEdit();
-        this.moveByTabOrEnter(shift ? -1 : 1, 0);
+        const move = (): void => this.moveByTabOrEnter(shift ? -1 : 1, 0);
+        if (this.leaveEdit(move)) move();
         return true;
       }
       if (key === 'Tab' && !ctrl && !alt) {
         ev.preventDefault?.();
-        this.commitEdit();
-        this.moveByTabOrEnter(0, shift ? -1 : 1);
+        const move = (): void => this.moveByTabOrEnter(0, shift ? -1 : 1);
+        if (this.leaveEdit(move)) move();
         return true;
       }
       return false;
@@ -986,6 +1069,17 @@ export class SpreadsheetInputController {
       return true;
     }
 
+    const digit = /^Digit(\d)$/.exec(ev.code ?? '')?.[1];
+    const command =
+      COMMAND_KEYS[
+        `${ctrl ? 'Ctrl+' : ''}${alt ? 'Alt+' : ''}${shift ? 'Shift+' : ''}${digit ?? key.toUpperCase()}`
+      ];
+    if (command && !this.readOnly) {
+      ev.preventDefault?.();
+      this.callbacks.onRequestCommand?.(command);
+      return true;
+    }
+
     // 4. Global Grid Shortcuts (Ctrl+Z/Y, Ctrl+C/X/V, Ctrl+B/I/U, Ctrl+F, Ctrl+P, Ctrl+A)
     if (ctrl && !alt) {
       const lower = key.toLowerCase();
@@ -1001,7 +1095,10 @@ export class SpreadsheetInputController {
       }
       // The browser answers Ctrl+C, Ctrl+X and Ctrl+V with clipboard events, which can reach the
       // system clipboard on pages without HTTPS too.
-      if (lower === 'c' || lower === 'x' || lower === 'v') return false;
+      if (lower === 'c' || lower === 'x' || lower === 'v') {
+        this.pastesValues = shift;
+        return false;
+      }
       if (lower === 'b' && !this.readOnly) {
         ev.preventDefault?.();
         this.toggleSelectionStyleFlag('bold');
@@ -1027,6 +1124,13 @@ export class SpreadsheetInputController {
         this.callbacks.onRequestPrint?.();
         return true;
       }
+      // Shift+8 on most keyboards, `*` on others and on the number pad.
+      if ((key === '*' || (shift && ev.code === 'Digit8')) && this.backend.getCurrentRegion && this.activeCell) {
+        ev.preventDefault?.();
+        const { row, col } = this.activeCell;
+        this.selectRange(this.backend.getCurrentRegion(this.backend.getActiveSheetIndex(), row, col));
+        return true;
+      }
       if (lower === 'a') {
         ev.preventDefault?.();
         this.selectAll();
@@ -1047,6 +1151,11 @@ export class SpreadsheetInputController {
         this.callbacks.onSheetSwitched?.(next);
         this.renderer?.renderNow();
       }
+      return true;
+    }
+
+    if (alt && !ctrl && key === 'ArrowDown' && this.callbacks.onRequestCellList?.()) {
+      ev.preventDefault?.();
       return true;
     }
 
@@ -1126,6 +1235,11 @@ export class SpreadsheetInputController {
     }
 
     if (key === 'Escape') {
+      if (this.formatPainter) {
+        ev.preventDefault?.();
+        this.stopFormatPainter();
+        return true;
+      }
       if (this.copyRange) {
         ev.preventDefault?.();
         this.copyRange = null;
@@ -1136,7 +1250,7 @@ export class SpreadsheetInputController {
       return false;
     }
 
-    if (key === 'F2' && !ctrl && !alt) {
+    if (key === 'F2' && !ctrl && !alt && !shift) {
       ev.preventDefault?.();
       this.startEdit({ byTyping: false });
       return true;
@@ -1409,7 +1523,80 @@ export class SpreadsheetInputController {
    * Pointer Hit-Testing (Cells, Headers, Resize Handles, Checkboxes, Filter, Fill Handle)
    * -------------------------------------------------------------------------- */
 
+  /** The column edge, row edge or fill handle at a point, in unzoomed pixels. */
+  private handleAt(x: number, y: number): Handle | null {
+    if (this.readOnly) return null;
+    const sheetIdx = this.backend.getActiveSheetIndex();
+    const m = this.backend.getSheetMetrics(sheetIdx);
+    const { scrollX, scrollY } = this.renderer?.viewport ?? { scrollX: 0, scrollY: 0 };
+    const headerW = m.rowHeaderWidthPx;
+    const headerH = m.colHeaderHeightPx;
+    if (y < headerH && x >= headerW) {
+      const contentX = x - headerW + (x < headerW + m.frozenWidthPx ? 0 : scrollX);
+      const { col, offsetPx } = this.backend.colAtContentX(sheetIdx, contentX);
+      if (this.backend.getColWidthPx(sheetIdx, col) - offsetPx <= 4) return { kind: 'col-edge', col };
+      return offsetPx <= 4 && col > 0 ? { kind: 'col-edge', col: col - 1 } : null;
+    }
+    if (x < headerW && y >= headerH) {
+      const contentY = y - headerH + (y < headerH + m.frozenHeightPx ? 0 : scrollY);
+      const { row, offsetPx } = this.backend.rowAtContentY(sheetIdx, contentY);
+      return this.backend.getRowHeightPx(sheetIdx, row) - offsetPx <= 4 ? { kind: 'row-edge', row } : null;
+    }
+    const range = this.currentPrimaryRange;
+    if (!range || x < headerW) return null;
+    const right =
+      headerW +
+      this.backend.getColOffsetPx(sheetIdx, range.endCol) +
+      this.backend.getColWidthPx(sheetIdx, range.endCol) -
+      (range.endCol < m.frozenCols ? 0 : scrollX);
+    const bottom =
+      headerH +
+      this.backend.getRowOffsetPx(sheetIdx, range.endRow) +
+      this.backend.getRowHeightPx(sheetIdx, range.endRow) -
+      (range.endRow < m.frozenRows ? 0 : scrollY);
+    return Math.abs(x - right) <= 6 && Math.abs(y - bottom) <= 6 ? { kind: 'fill', range } : null;
+  }
+
+  /** CSS cursor for the pointer over the grid. */
+  cursorAt(ev: GridPointerEventLike): string {
+    if (this.dragMode) return '';
+    if (this.formatPainter) return 'copy';
+    const zoom = this.renderer?.viewport.zoom ?? 1;
+    const handle = this.handleAt(ev.offsetX / zoom, ev.offsetY / zoom);
+    return handle ? { 'col-edge': 'col-resize', 'row-edge': 'row-resize', fill: 'crosshair' }[handle.kind] : '';
+  }
+
+  /** The cell under the pointer, `null` over the headers. */
+  cellAt(ev: GridPointerEventLike): CellCoord | null {
+    const sheetIdx = this.backend.getActiveSheetIndex();
+    const metrics = this.backend.getSheetMetrics(sheetIdx);
+    const { scrollX, scrollY, zoom = 1 } = this.renderer?.viewport ?? { scrollX: 0, scrollY: 0 };
+    const [x, y] = [ev.offsetX / zoom, ev.offsetY / zoom];
+    if (x < metrics.rowHeaderWidthPx || y < metrics.colHeaderHeightPx) return null;
+    return this.hitTestGridCoord(sheetIdx, metrics, x, y, scrollX, scrollY);
+  }
+
+  /** All selected rows or columns when `index` is one of them: they are sized together. */
+  private spansAround(axis: Axis, index: number): readonly AxisSpan[] {
+    const { rowCount, colCount } = this.backend.getSheetMetrics(this.backend.getActiveSheetIndex());
+    const spans = this.allSelectedRanges
+      .filter((r) =>
+        axis === 'col'
+          ? r.startRow === 0 && r.endRow === rowCount - 1
+          : r.startCol === 0 && r.endCol === colCount - 1,
+      )
+      .map((r): AxisSpan => (axis === 'col' ? [r.startCol, r.endCol] : [r.startRow, r.endRow]));
+    return spans.some(([first, last]) => index >= first && index <= last) ? spans : [[index, index]];
+  }
+
   handlePointerDown(ev: GridPointerEventLike): void {
+    // Read now: the offsets of an event change once it has been handled.
+    const { offsetX, offsetY, button, ctrlKey, metaKey, shiftKey, detail } = ev;
+    const pressAgain = (): void => {
+      this.handlePointerDown({ offsetX, offsetY, button, ctrlKey, metaKey, shiftKey, detail });
+      this.handlePointerUp();
+    };
+    if (!this.leaveEdit(pressAgain)) return;
     const sheetIdx = this.backend.getActiveSheetIndex();
     const metrics = this.backend.getSheetMetrics(sheetIdx);
     const vp = this.renderer?.viewport ?? {
@@ -1480,8 +1667,7 @@ export class SpreadsheetInputController {
 
     // Primary button click on Canvas MUST call preventDefault() so the browser's default
     // mousedown focus-reset does not blur the inline `<textarea>` mirror back to `document.body`!
-    const button = ev.button ?? 0;
-    if (button !== 0) {
+    if ((button ?? 0) !== 0) {
       return;
     }
     ev.preventDefault?.();
@@ -1503,19 +1689,21 @@ export class SpreadsheetInputController {
       return;
     }
 
+    const handle = this.handleAt(x, y);
+
     // 2. Column Header (Resize ±4px, Double-Click AutoFit, or Whole-Column Selection)
     if (y < headerH && x >= headerW) {
       const scrollOffX = x < frozenX ? 0 : vp.scrollX;
       const contentX = x - headerW + scrollOffX;
       const colHit = this.backend.colAtContentX(sheetIdx, contentX);
-      const colW = this.backend.getColWidthPx(sheetIdx, colHit.col);
-      const nearRightEdge = !this.readOnly && colW - colHit.offsetPx <= 4;
-      const nearLeftEdge = !this.readOnly && colHit.offsetPx <= 4 && colHit.col > 0;
 
-      if (nearRightEdge || nearLeftEdge) {
-        const resizeCol = nearRightEdge ? colHit.col : colHit.col - 1;
+      if (handle?.kind === 'col-edge') {
+        const resizeCol = handle.col;
         if (isSyntheticDouble) {
-          this.edit((b) => b.autoFitColumn(sheetIdx, resizeCol));
+          const spans = this.spansAround('col', resizeCol);
+          this.edit((b) =>
+            b.autoFit ? b.autoFit(sheetIdx, 'col', spans) : b.autoFitColumn(sheetIdx, resizeCol),
+          );
           this.textarea.focus({ preventScroll: true });
           return;
         }
@@ -1539,20 +1727,24 @@ export class SpreadsheetInputController {
       return;
     }
 
-    // 3. Row Header (Resize ±4px or Whole-Row Selection)
+    // 3. Row Header (Resize ±4px, Double-Click AutoFit, or Whole-Row Selection)
     if (x < headerW && y >= headerH) {
       const scrollOffY = y < frozenY ? 0 : vp.scrollY;
       const contentY = y - headerH + scrollOffY;
       const rowHit = this.backend.rowAtContentY(sheetIdx, contentY);
-      const rowH = this.backend.getRowHeightPx(sheetIdx, rowHit.row);
-      const nearBottomEdge = !this.readOnly && rowH - rowHit.offsetPx <= 4;
 
-      if (nearBottomEdge) {
+      if (handle?.kind === 'row-edge') {
+        if (isSyntheticDouble) {
+          const spans = this.spansAround('row', handle.row);
+          this.edit((b) => b.autoFit?.(sheetIdx, 'row', spans));
+          this.textarea.focus({ preventScroll: true });
+          return;
+        }
         this.dragMode = {
           kind: 'resize-row',
-          row: rowHit.row,
+          row: handle.row,
           startY: y,
-          startH: rowH,
+          startH: this.backend.getRowHeightPx(sheetIdx, handle.row),
         };
         this.textarea.focus({ preventScroll: true });
         return;
@@ -1568,26 +1760,19 @@ export class SpreadsheetInputController {
       return;
     }
 
-    // 4. Fill Handle check (8x8px corner of primary selection)
-    const pr = this.currentPrimaryRange;
-    if (pr && !this.readOnly) {
-      const offX = pr.endCol < metrics.frozenCols ? 0 : vp.scrollX;
-      const offY = pr.endRow < metrics.frozenRows ? 0 : vp.scrollY;
-      const hx =
-        headerW +
-        this.backend.getColOffsetPx(sheetIdx, pr.endCol) +
-        this.backend.getColWidthPx(sheetIdx, pr.endCol) -
-        offX;
-      const hy =
-        headerH +
-        this.backend.getRowOffsetPx(sheetIdx, pr.endRow) +
-        this.backend.getRowHeightPx(sheetIdx, pr.endRow) -
-        offY;
-      if (Math.abs(x - hx) <= 6 && Math.abs(y - hy) <= 6) {
-        this.dragMode = { kind: 'fill-handle', sourceRange: pr };
-        this.textarea.focus({ preventScroll: true });
+    // 4. Fill Handle (8x8px corner of primary selection); a double-click fills down beside the data
+    if (handle?.kind === 'fill') {
+      this.textarea.focus({ preventScroll: true });
+      if (isSyntheticDouble) {
+        const endRow = this.backend.fillDownEnd?.(sheetIdx, handle.range) ?? handle.range.endRow;
+        if (endRow <= handle.range.endRow) return;
+        const target = { ...handle.range, endRow };
+        this.selectRange(target, this.activeCell ?? undefined);
+        this.fill(handle.range, target, 'auto');
         return;
       }
+      this.dragMode = { kind: 'fill-handle', sourceRange: handle.range };
+      return;
     }
 
     // 5. Cell Body (Filter Button, Checkbox, Double-Click Edit, or Selection)
@@ -1700,16 +1885,18 @@ export class SpreadsheetInputController {
       this.syncSelectionToBackend();
     } else if (this.dragMode.kind === 'fill-handle') {
       const src = this.dragMode.sourceRange;
-      this.selectionAnchor = { row: src.startRow, col: src.startCol };
-      this.selectionEnd = {
-        row: Math.max(src.endRow, hit.row),
-        col: Math.max(src.endCol, hit.col),
-      };
+      // One direction at a time: the one the pointer has gone further in.
+      const down = Math.max(hit.row - src.endRow, src.startRow - hit.row, 0);
+      const across = Math.max(hit.col - src.endCol, src.startCol - hit.col, 0);
+      const vertical = down * metrics.defaultRowHeightPx >= across * metrics.defaultColWidthPx;
+      const { row, col } = vertical ? { row: hit.row, col: src.startCol } : { row: src.startRow, col: hit.col };
+      this.selectionAnchor = { row: Math.min(src.startRow, row), col: Math.min(src.startCol, col) };
+      this.selectionEnd = { row: Math.max(src.endRow, row), col: Math.max(src.endCol, col) };
       this.syncSelectionToBackend();
     }
   }
 
-  handlePointerUp(): void {
+  handlePointerUp(ev?: { readonly ctrlKey?: boolean }): void {
     if (!this.dragMode) return;
     const drag = this.dragMode;
     const size = this.resizedTo;
@@ -1717,16 +1904,59 @@ export class SpreadsheetInputController {
     this.resizedTo = null;
     const sheetIdx = this.backend.getActiveSheetIndex();
     if (drag.kind === 'resize-col' && size !== null) {
-      this.edit((b) => b.setColWidth(sheetIdx, drag.col, size));
+      const spans = this.spansAround('col', drag.col);
+      this.edit((b) =>
+        b.setAxisSize ? b.setAxisSize(sheetIdx, 'col', spans, size) : b.setColWidth(sheetIdx, drag.col, size),
+      );
     } else if (drag.kind === 'resize-row' && size !== null) {
-      this.edit((b) => b.setRowHeight(sheetIdx, drag.row, size));
+      const spans = this.spansAround('row', drag.row);
+      this.edit((b) =>
+        b.setAxisSize ? b.setAxisSize(sheetIdx, 'row', spans, size) : b.setRowHeight(sheetIdx, drag.row, size),
+      );
     } else if (drag.kind === 'fill-handle') {
       const src = drag.sourceRange;
       const dest = this.currentPrimaryRange;
-      if (dest && (dest.endRow > src.endRow || dest.endCol > src.endCol)) {
-        this.edit((b) => b.fillRange(sheetIdx, src, dest, Date.now()));
-      }
+      const grown = dest && (['startRow', 'startCol', 'endRow', 'endCol'] as const).some((k) => dest[k] !== src[k]);
+      if (grown) this.fill(src, dest, ev?.ctrlKey ? 'inverted' : 'auto');
+    } else if (this.formatPainter) {
+      this.paintFormat(this.formatPainter);
     }
+  }
+
+  private fill(source: CellRange, target: CellRange, mode: FillMode): void {
+    const sheet = this.backend.getActiveSheetIndex();
+    const done = this.edit((b) => {
+      b.fillRange(sheet, source, target, Date.now(), mode);
+      return true;
+    });
+    if (done) this.callbacks.onFilled?.({ sheet, source, target });
+  }
+
+  /** Gives the formatting of the selection to the cells selected next; with `keep` until it is stopped. */
+  startFormatPainter(keep: boolean): void {
+    const range = this.currentPrimaryRange;
+    if (!range || this.readOnly) return;
+    const sheetIdx = this.backend.getActiveSheetIndex();
+    this.formatPainter = { sheetId: this.backend.listSheets()[sheetIdx]?.id ?? sheetIdx, range, keep };
+    this.callbacks.onFormatPainterChange?.(true);
+    this.syncSelectionToBackend();
+  }
+
+  stopFormatPainter(): void {
+    if (!this.formatPainter) return;
+    this.formatPainter = null;
+    this.callbacks.onFormatPainterChange?.(false);
+    this.syncSelectionToBackend();
+  }
+
+  private paintFormat({ sheetId, range, keep }: NonNullable<typeof this.formatPainter>): void {
+    const from = this.backend.listSheets().findIndex((s) => s.id === sheetId);
+    const target = this.currentPrimaryRange;
+    if (from >= 0 && target) {
+      const sheet = this.backend.getActiveSheetIndex();
+      this.edit((b) => b.paintFormat?.(from, range, sheet, target));
+    }
+    if (!keep || from < 0) this.stopFormatPainter();
   }
 
   /** Runs an edit unless read-only. A refused edit is reported and changes nothing. */
@@ -1764,6 +1994,7 @@ export class SpreadsheetInputController {
       machineLocale: machineLocale ?? sheetLocale,
     });
 
+    this.backend.copyRange?.(sheetIdx, range, isCut);
     this.copyRange = range;
     this.copySheetId = this.backend.listSheets()[sheetIdx]?.id ?? sheetIdx;
     this.isCutMode = isCut;
@@ -1773,9 +2004,17 @@ export class SpreadsheetInputController {
     return payload;
   }
 
+  /** Answers the paste event of Ctrl+V or Ctrl+Shift+V. */
+  pasteFromKeys(input: { readonly html?: string; readonly plainText?: string }): void {
+    const what = this.pastesValues ? 'values' : 'all';
+    this.pastesValues = false;
+    this.pasteClipboardData(input, undefined, { ...PASTE_ALL, what });
+  }
+
   pasteClipboardData(
     input: { readonly html?: string; readonly plainText?: string },
     sourceLocale?: SupportedLocaleId,
+    options: PasteOptions = PASTE_ALL,
   ): CellRange | null {
     if (this.readOnly) return null;
     const ac = this.activeCell ?? this.getTopLeftVisibleCell();
@@ -1793,6 +2032,10 @@ export class SpreadsheetInputController {
     const cut = this.isCutMode && isOwn ? this.copyRange : null;
     const cutSheetIdx = this.backend.listSheets().findIndex((s) => s.id === this.copySheetId);
     const pastedRange = this.edit((b) => {
+      if (b.paste) {
+        const target = this.pasteTarget(ac);
+        return (isOwn && b.paste(sheetIdx, target, null, options)) || b.paste(sheetIdx, target, parsed, options);
+      }
       let range: CellRange | null = null;
       b.batch(() => {
         if (cut && cutSheetIdx >= 0) b.clearRangeContents(cutSheetIdx, cut, Date.now());
@@ -1809,6 +2052,16 @@ export class SpreadsheetInputController {
     }
     this.selectRange(pastedRange, ac, false);
     return pastedRange;
+  }
+
+  /** The selection; a merged cell counts as one. */
+  private pasteTarget({ row, col }: CellCoord): CellRange {
+    const cell = { startRow: row, startCol: col, endRow: row, endCol: col };
+    const selected = this.currentPrimaryRange ?? cell;
+    const merge = this.backend.getMergedRegionAt(this.backend.getActiveSheetIndex(), row, col);
+    return merge?.endRow === selected.endRow && merge.endCol === selected.endCol && merge.startRow === selected.startRow
+      ? cell
+      : selected;
   }
 
   /**
@@ -1928,12 +2181,16 @@ export class SpreadsheetInputController {
 
   private syncSelectionToBackend(): void {
     const primary = this.currentPrimaryRange;
+    const sheetIdx = this.backend.getActiveSheetIndex();
+    const sheetId = this.backend.listSheets()[sheetIdx]?.id ?? sheetIdx;
+    const marked =
+      this.formatPainter ?? (this.copyRange && { sheetId: this.copySheetId, range: this.copyRange });
     this.backend.setSelectionState({
       activeCell: this.activeCell,
       primaryRange: primary,
       extraRanges: this.extraRanges,
-      copyRange: this.copyRange,
-      isCut: this.isCutMode,
+      copyRange: marked?.sheetId === sheetId ? marked.range : null,
+      isCut: this.isCutMode && !this.formatPainter,
     });
     this.renderer?.invalidate();
 

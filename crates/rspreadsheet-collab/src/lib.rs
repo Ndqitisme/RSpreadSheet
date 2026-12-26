@@ -9,6 +9,7 @@ pub mod error;
 pub mod frackey;
 pub mod hlc;
 pub mod oplog;
+pub mod records;
 pub mod replica;
 pub mod rsws;
 pub mod snapshot;
@@ -26,6 +27,7 @@ pub use oplog::{
     CellContent, CrdtOp, CrdtValue, FreezePanes, OpId, OpPayload, PeerProgress, RSOP_MAGIC, RSSV_MAGIC,
     StateVector, decode_rsop_delta, encode_rsop_delta, encode_rsop_deltas,
 };
+pub use records::{Record, RecordKey, Records};
 pub use replica::{
     AxisEntry, BOOTSTRAP_PEER_ID, CellRegister, CollabReplica, LocalMutation, LwwReg, MergeKey,
     PeerPresence, SheetBaselineMeta, SheetCrdt, WorkbookBaseline,

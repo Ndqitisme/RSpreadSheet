@@ -69,18 +69,18 @@ use std::collections::HashSet;
 use std::fmt;
 
 use rspreadsheet_locale::{
-    NumberCulture, builtin_num_fmt_code, format_excel_text, format_excel_value,
+    builtin_num_fmt_code, format_excel_text, format_excel_value, NumberCulture,
 };
 use rspreadsheet_model::{
-    BorderEdge, BorderStyle, CellBorders, CellStyle, CellValue, ColId, HorizontalAlign, SheetId,
-    SheetStore, SortOrder, VerticalAlign, VisualRect, Workbook, resolve_stable_range,
+    resolve_stable_range, BorderEdge, BorderStyle, CellBorders, CellStyle, CellValue, ColId,
+    HorizontalAlign, SheetId, SheetStore, SortOrder, VerticalAlign, VisualRect, Workbook,
 };
 
-use crate::ink_map::{CellInkMap, ThemePalette, peer_presence_color};
-use crate::look::{CellLook, CellLookProvider, SheetConditionalLookEvaluator};
-use crate::print::{PageSlice, paginate_for_print};
+use crate::ink_map::{peer_presence_color, CellInkMap, ThemePalette};
+use crate::look::{CellLook, CellLookProvider, RuleContext, SheetConditionalLookEvaluator};
+use crate::print::{paginate_for_print, PageSlice};
 use crate::spatial::{
-    PaneId, ViewportSpatialIndex, default_col_header_height_px, default_row_header_width_px,
+    default_col_header_height_px, default_row_header_width_px, PaneId, ViewportSpatialIndex,
 };
 
 /// Little-Endian ASCII magic `"RSF1"` (`[0x52, 0x53, 0x46, 0x31]`).
@@ -275,7 +275,7 @@ impl Rsf1BorderLineStyle {
     }
 }
 
-/// Overlay command discriminant (`1..=14`, synchronized 1:1 with `Rsf1OverlayKind` in `@rspreadsheet/core`).
+/// Overlay command discriminant (`1..=15`, synchronized 1:1 with `Rsf1OverlayKind` in `@rspreadsheet/core`).
 ///
 /// For [`Self::DataBar`] (`13`), the 32-byte [`OverlayCmd`] layout is:
 /// - `[0]` `kind = 13`
@@ -290,6 +290,10 @@ impl Rsf1BorderLineStyle {
 /// [`Self::CellFont`] (`14`) is emitted for cells whose font differs from the UI font: `color_argb`
 /// is the size in hundredths of a point, the string is the family name (empty for the UI font) and
 /// `aux` is the index of the cell in the cell section.
+///
+/// [`Self::CellIcon`] (`15`) is an icon of a conditional format: the rectangle is the icon itself, the
+/// high byte of `aux` is the place of its [`IconSetKind`] in the enum and the low byte the level,
+/// 0 for the lowest values.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[repr(u8)]
 pub enum OverlayKind {
@@ -307,6 +311,7 @@ pub enum OverlayKind {
     CellCoordTag = 12,
     DataBar = 13,
     CellFont = 14,
+    CellIcon = 15,
 }
 
 impl OverlayKind {
@@ -327,6 +332,7 @@ impl OverlayKind {
             12 => Some(Self::CellCoordTag),
             13 => Some(Self::DataBar),
             14 => Some(Self::CellFont),
+            15 => Some(Self::CellIcon),
             _ => None,
         }
     }
@@ -497,8 +503,7 @@ impl BorderSegCmd {
         pane: u8,
         width_q8: u16,
     ) -> Self {
-        let packed =
-            (line_style as u32) | ((pane as u32) << 8) | ((width_q8 as u32) << 16);
+        let packed = (line_style as u32) | ((pane as u32) << 8) | ((width_q8 as u32) << 16);
         Self {
             x1_px,
             y1_px,
@@ -534,6 +539,8 @@ impl BorderSegCmd {
         (self.width_q8() as f32) / 256.0
     }
 }
+
+const ICON_SIZE_PX: f32 = 16.0;
 
 /// 32-byte overlay command record inside an `RSF1` frame.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -619,6 +626,8 @@ pub struct RenderFrameInput<'a> {
     pub emit_cell_coord_tags: bool,
     pub emit_data_bar_overlays: bool,
     pub look_provider: Option<&'a dyn CellLookProvider>,
+    /// Lets conditional formats use formulas; without it those rules are not drawn.
+    pub rules: Option<RuleContext<'a>>,
     pub active_cell: Option<(u32, u32)>,
     pub primary_selection: Option<VisualRect>,
     pub extra_selections: &'a [VisualRect],
@@ -661,6 +670,7 @@ impl<'a> RenderFrameInput<'a> {
             emit_cell_coord_tags: false,
             emit_data_bar_overlays: true,
             look_provider: None,
+            rules: None,
             active_cell: None,
             primary_selection: None,
             extra_selections: &[],
@@ -785,10 +795,8 @@ impl FrameStringPool {
     fn grow_slots(&mut self) {
         let new_cap = (self.slots.len() * 2).max(64);
         let old_gen = self.generation;
-        let old_slots = std::mem::replace(
-            &mut self.slots,
-            vec![StringInternSlot::default(); new_cap],
-        );
+        let old_slots =
+            std::mem::replace(&mut self.slots, vec![StringInternSlot::default(); new_cap]);
         let mask = new_cap - 1;
         for slot in old_slots {
             if slot.generation == old_gen {
@@ -904,7 +912,8 @@ impl FrameEncoder {
 
     /// Updates the active [`ThemePalette`] and rebuilds the internal [`CellInkMap`] only if colors changed.
     pub fn set_theme_palette(&mut self, palette: ThemePalette) {
-        let colors_changed = self.ink_map.cell_back() != (0xFF00_0000 | (palette.cell_back & 0x00FF_FFFF))
+        let colors_changed = self.ink_map.cell_back()
+            != (0xFF00_0000 | (palette.cell_back & 0x00FF_FFFF))
             || self.ink_map.cell_text() != palette.cell_text
             || self.ink_map.dark_ink() != palette.ink_on_light_fill
             || self.ink_map.light_ink() != palette.ink_on_dark_fill
@@ -1094,7 +1103,7 @@ impl FrameEncoder {
         let frozen_y_px = origin_y + layout.frozen_height_px;
 
         let all_merges = sheet.active_merges();
-        let cf_eval = SheetConditionalLookEvaluator::new(ctx.wb, sheet);
+        let cf_eval = SheetConditionalLookEvaluator::new(ctx.wb, sheet, ctx.rules);
         let auto_filters = collect_auto_filters(sheet);
 
         // Precompute non-anchor spill ghost coordinates from `ctx.spills` (live spills only).
@@ -1150,10 +1159,8 @@ impl FrameEncoder {
                             continue;
                         }
 
-                        let covering_merge = pane_merges
-                            .iter()
-                            .copied()
-                            .find(|rect| rect.contains(r, c));
+                        let covering_merge =
+                            pane_merges.iter().copied().find(|rect| rect.contains(r, c));
 
                         let (target_r, target_c, x_px, y_px, w_px, h_px) =
                             if let Some(m_rect) = covering_merge {
@@ -1227,8 +1234,7 @@ impl FrameEncoder {
                             (None, None) => None,
                         };
 
-                        let is_checkbox =
-                            style.checkbox || extra.is_some_and(|ex| ex.checkbox);
+                        let is_checkbox = style.checkbox || extra.is_some_and(|ex| ex.checkbox);
                         let has_comment_dot = extra.is_some_and(|ex| ex.comment.is_some());
 
                         // Format cell display text and extract optional SSF section color (`[Red]`, etc.).
@@ -1421,6 +1427,35 @@ impl FrameEncoder {
                                     aux: permille,
                                 });
                             }
+                        }
+
+                        if let Some((icon, size)) = combined_look
+                            .as_ref()
+                            .and_then(|look| look.icon)
+                            .map(|icon| (icon, ICON_SIZE_PX.min(h_px - 2.0).min(w_px - 4.0)))
+                            .filter(|&(_, size)| size > 0.0)
+                        {
+                            let free = w_px - size;
+                            let inset = 3.0_f32.min(free / 2.0);
+                            let left = match style.h_align {
+                                // An icon without its value takes the place of the value.
+                                HorizontalAlign::Center if formatted_str.is_empty() => free / 2.0,
+                                HorizontalAlign::Right if formatted_str.is_empty() => free - inset,
+                                _ => inset,
+                            };
+                            self.overlays_scratch.push(OverlayCmd {
+                                kind: OverlayKind::CellIcon,
+                                pane: pane_u8,
+                                flags: 0,
+                                x_px: x_px + left,
+                                y_px: y_px + (h_px - size) / 2.0,
+                                w_px: size,
+                                h_px: size,
+                                color_argb: 0,
+                                str_offset: 0,
+                                str_byte_len: 0,
+                                aux: ((icon.kind as u16) << 8) | u16::from(icon.icon_index),
+                            });
                         }
 
                         if is_checkbox {
@@ -1891,14 +1926,7 @@ impl FrameEncoder {
             }
             let raw_color = edge.color_argb.unwrap_or(ThemePalette::LIGHT.cell_text);
             borders.push(BorderSegCmd::new(
-                x1,
-                y1,
-                x2,
-                y2,
-                raw_color,
-                line_style,
-                pane,
-                width_q8,
+                x1, y1, x2, y2, raw_color, line_style, pane, width_q8,
             ));
         };
 
@@ -2062,9 +2090,7 @@ pub(crate) fn format_cell_for_display<'a>(
             let raw = wb.strings.get(sid);
             if let Some(code) = fmt_opt {
                 let trimmed = code.trim();
-                if !trimmed.is_empty()
-                    && !trimmed.eq_ignore_ascii_case("General")
-                    && trimmed != "@"
+                if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("General") && trimmed != "@"
                 {
                     let formatted = format_excel_text(raw, code);
                     return (Cow::Owned(formatted.text), formatted.color_argb);
@@ -2310,8 +2336,13 @@ fn push_f32(buf: &mut Vec<u8>, v: f32) {
 /// Error produced when decoding or validating a raw `RSF1` binary frame.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Rsf1DecodeError {
-    BufferTooShort { len: usize },
-    BufferTooLarge { len: usize, max: usize },
+    BufferTooShort {
+        len: usize,
+    },
+    BufferTooLarge {
+        len: usize,
+        max: usize,
+    },
     InvalidMagic(u32),
     ReservedViewportFlags(u16),
     InvalidPaneCount(u16),
@@ -2587,11 +2618,7 @@ pub fn decode_rsf1_frame(bytes: &[u8]) -> Result<DecodedRsf1Frame, Rsf1DecodeErr
         let y1_px = read_f32_le(bytes, base + 4);
         let x2_px = read_f32_le(bytes, base + 8);
         let y2_px = read_f32_le(bytes, base + 12);
-        if !x1_px.is_finite()
-            || !y1_px.is_finite()
-            || !x2_px.is_finite()
-            || !y2_px.is_finite()
-        {
+        if !x1_px.is_finite() || !y1_px.is_finite() || !x2_px.is_finite() || !y2_px.is_finite() {
             return Err(Rsf1DecodeError::InvalidGeometry {
                 section: "BorderSegCmd",
                 index: i,
@@ -2629,10 +2656,7 @@ pub fn decode_rsf1_frame(bytes: &[u8]) -> Result<DecodedRsf1Frame, Rsf1DecodeErr
         let base = overlays_base + i * RSF1_OVERLAY_STRIDE;
         let raw_kind = bytes[base];
         let Some(kind) = OverlayKind::from_u8(raw_kind) else {
-            return Err(Rsf1DecodeError::InvalidOverlayKind {
-                raw_kind,
-                index: i,
-            });
+            return Err(Rsf1DecodeError::InvalidOverlayKind { raw_kind, index: i });
         };
         let pane = bytes[base + 1];
         if pane > PaneId::Main.as_u8() && pane != PaneId::GLOBAL_RAW {
@@ -2718,11 +2742,7 @@ pub fn decode_rsf1_frame(bytes: &[u8]) -> Result<DecodedRsf1Frame, Rsf1DecodeErr
     })
 }
 
-fn decode_pool_str(
-    pool: &[u8],
-    offset: u32,
-    byte_len: u16,
-) -> Result<&str, Rsf1DecodeError> {
+fn decode_pool_str(pool: &[u8], offset: u32, byte_len: u16) -> Result<&str, Rsf1DecodeError> {
     if byte_len == 0 {
         if (offset as usize) > pool.len() {
             return Err(Rsf1DecodeError::StringOutOfBounds {

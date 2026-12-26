@@ -10,12 +10,12 @@ use quick_xml::events::{BytesStart, Event};
 use rspreadsheet_locale::parse_date_input;
 use rspreadsheet_model::{
     AutoFilterState, AxisMetric, CellCoord, CellError, CellValue, CfValueObject, ColId,
-    ColumnFilter, ColumnFilterKind, ComparisonOperator, ConditionalFormatKind,
+    ColumnFilter, ColumnFilterKind, ComparisonOperator, FilterCondition, ConditionalFormatKind,
     ConditionalFormatRule, DEFAULT_COL_WIDTH_PX, DEFAULT_ROW_HEIGHT_PX, DataValidationKind,
     DataValidationRule, DefinedName, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, FormulaId,
     Hyperlink, IconSetKind, MergedRegion, PageOrder, PageOrientation, PaperSize, RichTextRun,
-    RowId, SheetId, SheetStore, SheetVisibility, SortOrder, SortSpec, StableRange, StyleId,
-    ValidationErrorStyle, VisualRect, Workbook, col_letters_to_index, parse_a1_cell,
+    RowId, RuleId, SheetId, SheetStore, SheetVisibility, SortOrder, SortSpec, StableRange,
+    StyleId, TextOperator, TimePeriod, ValidationErrorStyle, VisualRect, Workbook, col_letters_to_index, parse_a1_cell,
     unquote_sheet_name, validate_sheet_name,
 };
 
@@ -919,7 +919,8 @@ fn parse_worksheet_xml(
                 "colBreaks" => parse_breaks_section(&mut reader, "colBreaks", &mut raw_col_breaks)?,
                 "extLst" => {
                     let raw = capture_raw_element_with_ns(&mut reader, &e, false, &root_xmlns)?;
-                    sheet_mut_or_err(wb, sheet_id)?.raw_ext_lst = Some(raw);
+                    let raw = take_ext_data_validations(raw, wb, sheet_id)?;
+                    sheet_mut_or_err(wb, sheet_id)?.raw_ext_lst = raw;
                 }
                 _ => skip_element(&mut reader, &e)?,
             },
@@ -1260,6 +1261,7 @@ fn apply_col_tag(e: &BytesStart<'_>, wb: &mut Workbook, sheet_id: SheetId) -> Re
         size_px,
         explicitly_sized,
         hidden,
+        hidden_by_hand: false,
         outline_level,
     };
     for c in start_col..=end_col {
@@ -1406,6 +1408,7 @@ fn apply_row_metric_attrs(
                 size_px,
                 explicitly_sized,
                 hidden,
+                hidden_by_hand: false,
                 outline_level,
             },
         );
@@ -1999,7 +2002,12 @@ fn parse_sqref_ranges(sh: &mut SheetStore, sqref: &str) -> Result<Vec<StableRang
     let mut out = Vec::new();
     for tok in sqref.split_whitespace() {
         if let Some(rect) = parse_a1_range_or_cell(tok) {
-            out.push(ensure_stable_range(sh, rect)?);
+            // Rules on whole columns are common; they must not create a million rows.
+            let bottom = if rect.bottom_row == EXCEL_MAX_ROWS - 1 { rect.top_row } else { rect.bottom_row };
+            let right = if rect.right_col == EXCEL_MAX_COLS - 1 { rect.left_col } else { rect.right_col };
+            sh.ensure_grid_size(bottom + 1, right + 1)
+                .map_err(|e| IoError::Model(e.to_string()))?;
+            out.extend(sh.stable_range(rect));
         }
     }
     Ok(out)
@@ -2126,7 +2134,11 @@ fn parse_filter_column_inner(
 ) -> Result<Option<ColumnFilterKind>, IoError> {
     let mut allowed = HashSet::new();
     let mut include_blanks = false;
+    let mut dates = Vec::new();
     let mut saw_filters = false;
+    let mut kind = None;
+    let mut conditions = Vec::new();
+    let mut any = true;
     let mut buf = Vec::new();
 
     loop {
@@ -2149,9 +2161,46 @@ fn parse_filter_column_inner(
                     }
                     skip_element(reader, &e)?;
                 }
+                "customFilters" => {
+                    any = !attr_local(&e, "and")?.is_some_and(|v| parse_xml_bool(&v));
+                }
                 _ => skip_element(reader, &e)?,
             },
             Event::Empty(e) => match e.local_name().as_ref() {
+                "dateGroupItem" => {
+                    let mut parts = Vec::new();
+                    for name in ["year", "month", "day", "hour", "minute", "second"] {
+                        match attr_local(&e, name)?.and_then(|v| v.trim().parse().ok()) {
+                            Some(part) => parts.push(part),
+                            None => break,
+                        }
+                    }
+                    if !parts.is_empty() {
+                        dates.push(parts);
+                    }
+                }
+                "customFilter" => conditions.push(FilterCondition {
+                    operator: match attr_local(&e, "operator")? {
+                        None => ComparisonOperator::Equal,
+                        Some(op) => parse_comparison_operator(Some(&op)),
+                    },
+                    value: attr_local(&e, "val")?.unwrap_or_default().trim().to_string(),
+                }),
+                "top10" => {
+                    let flag = |name, default| {
+                        attr_local(&e, name).map(|v| v.map_or(default, |v| parse_xml_bool(&v)))
+                    };
+                    kind = Some(ColumnFilterKind::Top {
+                        count: attr_local(&e, "val")?.and_then(|v| v.parse().ok()).unwrap_or(10.0),
+                        percent: flag("percent", false)?,
+                        bottom: !flag("top", true)?,
+                    });
+                }
+                "dynamicFilter" => match attr_local(&e, "type")?.as_deref() {
+                    Some("aboveAverage") => kind = Some(ColumnFilterKind::Average { above: true }),
+                    Some("belowAverage") => kind = Some(ColumnFilterKind::Average { above: false }),
+                    _ => {}
+                },
                 "filters" => {
                     saw_filters = true;
                     if let Some(bl) = attr_local(&e, "blank")? {
@@ -2172,14 +2221,17 @@ fn parse_filter_column_inner(
         }
     }
 
-    if saw_filters {
-        Ok(Some(ColumnFilterKind::Values {
+    Ok(if saw_filters {
+        Some(ColumnFilterKind::Values {
             allowed,
             include_blanks,
-        }))
+            dates,
+        })
+    } else if conditions.is_empty() {
+        kind
     } else {
-        Ok(None)
-    }
+        Some(ColumnFilterKind::Custom { conditions, any })
+    })
 }
 
 fn parse_sort_state_inner(
@@ -2252,14 +2304,10 @@ fn parse_data_validations_section(
             .map_err(|e| IoError::Xml(e.to_string()))?
         {
             Event::Start(e) if e.local_name().as_ref() == "dataValidation" => {
-                if let Some(rule) = parse_single_data_validation(reader, &e, false, wb, sheet_id)? {
-                    sheet_mut_or_err(wb, sheet_id)?.data_validations.push(rule);
-                }
+                parse_single_data_validation(reader, &e, false, wb, sheet_id)?;
             }
             Event::Empty(e) if e.local_name().as_ref() == "dataValidation" => {
-                if let Some(rule) = parse_single_data_validation(reader, &e, true, wb, sheet_id)? {
-                    sheet_mut_or_err(wb, sheet_id)?.data_validations.push(rule);
-                }
+                parse_single_data_validation(reader, &e, true, wb, sheet_id)?;
             }
             Event::End(e) if e.local_name().as_ref() == "dataValidations" => break,
             Event::Eof => break,
@@ -2269,14 +2317,57 @@ fn parse_data_validations_section(
     Ok(())
 }
 
+/// Excel keeps the rules that refer to another worksheet in the sheet's `<extLst>`. Reads them like
+/// the others and returns the list without them, `None` when nothing else was in it.
+fn take_ext_data_validations(
+    raw: Vec<u8>,
+    wb: &mut Workbook,
+    sheet_id: SheetId,
+) -> Result<Option<Vec<u8>>, IoError> {
+    let mut rest = Vec::with_capacity(raw.len());
+    let mut kept_from = 0usize;
+    let mut has_other = false;
+    let mut reader = Reader::from_reader(raw.as_slice());
+    let mut ext_start = 0usize;
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let start = reader.buffer_position() as usize;
+        match reader
+            .read_event_into(&mut buf)
+            .map_err(|e| IoError::Xml(e.to_string()))?
+        {
+            Event::Start(e) if e.local_name().as_ref() == "ext" => ext_start = start,
+            Event::Start(e) if e.local_name().as_ref() == "dataValidations" => {
+                parse_data_validations_section(&mut reader, wb, sheet_id)?;
+                rest.extend_from_slice(&raw[kept_from..ext_start]);
+                // The rest of this `<ext>` holds nothing but its end tag.
+                while !matches!(
+                    reader.read_event().map_err(|e| IoError::Xml(e.to_string()))?,
+                    Event::End(_) | Event::Eof
+                ) {}
+                kept_from = reader.buffer_position() as usize;
+            }
+            Event::Start(e) if e.local_name().as_ref() != "extLst" => {
+                has_other = true;
+                skip_element(&mut reader, &e)?;
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    rest.extend_from_slice(&raw[kept_from..]);
+    Ok((has_other || kept_from == 0).then_some(rest))
+}
+
 fn parse_single_data_validation(
     reader: &mut Reader<&[u8]>,
     e: &BytesStart<'_>,
     is_empty: bool,
     wb: &mut Workbook,
     sheet_id: SheetId,
-) -> Result<Option<DataValidationRule>, IoError> {
-    let sqref = attr_local(e, "sqref")?.unwrap_or_default();
+) -> Result<(), IoError> {
+    let mut sqref = attr_local(e, "sqref")?.unwrap_or_default();
     let v_type = attr_local(e, "type")?;
     let operator = parse_comparison_operator(attr_local(e, "operator")?.as_deref());
     let allow_blank = attr_local(e, "allowBlank")?
@@ -2327,6 +2418,7 @@ fn parse_single_data_validation(
                             formula2 = Some(f2);
                         }
                     }
+                    "sqref" => sqref = read_element_text(reader, &inner)?,
                     _ => skip_element(reader, &inner)?,
                 },
                 Event::End(end) if end.local_name().as_ref() == "dataValidation" => break,
@@ -2336,15 +2428,14 @@ fn parse_single_data_validation(
         }
     }
 
-    let ranges = {
-        let sh = sheet_mut_or_err(wb, sheet_id)?;
-        parse_sqref_ranges(sh, &sqref)?
-    };
+    let sh = sheet_mut_or_err(wb, sheet_id)?;
+    let ranges = parse_sqref_ranges(sh, &sqref)?;
     if ranges.is_empty() {
-        return Ok(None);
+        return Ok(());
     }
 
     let kind = match v_type.as_deref() {
+        None | Some("none") => DataValidationKind::Any,
         Some("list") => DataValidationKind::List {
             source: formula1,
             show_dropdown: !hide_dropdown,
@@ -2359,16 +2450,28 @@ fn parse_single_data_validation(
             formula1,
             formula2,
         },
-        Some("date" | "time") => DataValidationKind::Date {
+        Some("date") => DataValidationKind::Date {
+            operator,
+            formula1,
+            formula2,
+        },
+        Some("time") => DataValidationKind::Time {
+            operator,
+            formula1,
+            formula2,
+        },
+        Some("textLength") => DataValidationKind::TextLength {
             operator,
             formula1,
             formula2,
         },
         Some("custom") => DataValidationKind::Custom { formula: formula1 },
-        _ => return Ok(None),
+        Some(_) => return Ok(()),
     };
 
-    Ok(Some(DataValidationRule {
+    let id = RuleId(sh.data_validations.len() as u64 + 1);
+    sh.data_validations.push(DataValidationRule {
+        id,
         ranges,
         kind,
         allow_blank,
@@ -2379,7 +2482,8 @@ fn parse_single_data_validation(
         error_style,
         error_title,
         error_message,
-    }))
+    });
+    Ok(())
 }
 
 pub(crate) fn parse_comparison_operator(op: Option<&str>) -> ComparisonOperator {
@@ -2417,18 +2521,12 @@ fn parse_conditional_formatting_section(
             .map_err(|e| IoError::Xml(e.to_string()))?
         {
             Event::Start(e) if e.local_name().as_ref() == "cfRule" => {
-                if let Some(rule) = parse_cf_rule(reader, &e, false, &ranges, stylesheet)? {
-                    sheet_mut_or_err(wb, sheet_id)?
-                        .conditional_formats
-                        .push(rule);
-                }
+                let sh = sheet_mut_or_err(wb, sheet_id)?;
+                parse_cf_rule(reader, &e, false, &ranges, stylesheet, sh)?;
             }
             Event::Empty(e) if e.local_name().as_ref() == "cfRule" => {
-                if let Some(rule) = parse_cf_rule(reader, &e, true, &ranges, stylesheet)? {
-                    sheet_mut_or_err(wb, sheet_id)?
-                        .conditional_formats
-                        .push(rule);
-                }
+                let sh = sheet_mut_or_err(wb, sheet_id)?;
+                parse_cf_rule(reader, &e, true, &ranges, stylesheet, sh)?;
             }
             Event::End(e) if e.local_name().as_ref() == "conditionalFormatting" => break,
             Event::Eof => break,
@@ -2444,16 +2542,23 @@ fn parse_cf_rule(
     is_empty: bool,
     ranges: &[StableRange],
     stylesheet: &ParsedStylesheet,
-) -> Result<Option<ConditionalFormatRule>, IoError> {
+    sh: &mut SheetStore,
+) -> Result<(), IoError> {
     let rule_type = attr_local(e, "type")?.unwrap_or_default();
     let priority = attr_local(e, "priority")?
-        .and_then(|s| s.trim().parse::<u32>().ok())
+        .and_then(|s| s.trim().parse::<i32>().ok())
         .unwrap_or(1);
     let stop_if_true = attr_local(e, "stopIfTrue")?
         .as_deref()
         .map(parse_xml_bool)
         .unwrap_or(false);
     let operator = parse_comparison_operator(attr_local(e, "operator")?.as_deref());
+    let flag = |name: &str, default: bool| -> Result<bool, IoError> {
+        Ok(attr_local(e, name)?.as_deref().map_or(default, parse_xml_bool))
+    };
+    let number = |name: &str, default: u32| -> Result<u32, IoError> {
+        Ok(attr_local(e, name)?.and_then(|s| s.trim().parse().ok()).unwrap_or(default))
+    };
     let dxf_style = attr_local(e, "dxfId")?
         .and_then(|s| s.trim().parse::<usize>().ok())
         .and_then(|id| stylesheet.dxfs.get(id).cloned())
@@ -2496,9 +2601,16 @@ fn parse_cf_rule(
     }
 
     if ranges.is_empty() {
-        return Ok(None);
+        return Ok(());
     }
 
+    let text_operator = match rule_type.as_str() {
+        "containsText" => Some(TextOperator::Contains),
+        "notContainsText" => Some(TextOperator::NotContains),
+        "beginsWith" => Some(TextOperator::BeginsWith),
+        "endsWith" => Some(TextOperator::EndsWith),
+        _ => None,
+    };
     let kind = match rule_type.as_str() {
         "cellIs" => ConditionalFormatKind::CellValue {
             operator,
@@ -2506,31 +2618,73 @@ fn parse_cf_rule(
             formula2: formulas.get(1).cloned(),
             style: dxf_style,
         },
-        "expression" => ConditionalFormatKind::Formula {
-            formula: formulas.first().cloned().unwrap_or_default(),
+        "containsBlanks" | "notContainsBlanks" => ConditionalFormatKind::Blanks {
+            blank: rule_type == "containsBlanks",
             style: dxf_style,
+        },
+        "containsErrors" | "notContainsErrors" => ConditionalFormatKind::Errors {
+            error: rule_type == "containsErrors",
+            style: dxf_style,
+        },
+        "duplicateValues" | "uniqueValues" => ConditionalFormatKind::Duplicates {
+            unique: rule_type == "uniqueValues",
+            style: dxf_style,
+        },
+        "top10" => ConditionalFormatKind::Top {
+            rank: number("rank", 10)?,
+            percent: flag("percent", false)?,
+            bottom: flag("bottom", false)?,
+            style: dxf_style,
+        },
+        "aboveAverage" => ConditionalFormatKind::Average {
+            below: !flag("aboveAverage", true)?,
+            or_equal: flag("equalAverage", false)?,
+            std_dev: number("stdDev", 0)?,
+            style: dxf_style,
+        },
+        "timePeriod" => match attr_local(e, "timePeriod")?.as_deref().and_then(TimePeriod::from_name) {
+            Some(period) => ConditionalFormatKind::TimePeriod {
+                period,
+                style: dxf_style,
+            },
+            None => return Ok(()),
         },
         "colorScale" => match color_scale {
             Some(k) => k,
-            None => return Ok(None),
+            None => return Ok(()),
         },
         "dataBar" => match data_bar {
             Some(k) => k,
-            None => return Ok(None),
+            None => return Ok(()),
         },
         "iconSet" => match icon_set {
             Some(k) => k,
-            None => return Ok(None),
+            None => return Ok(()),
         },
-        _ => return Ok(None),
+        _ => match (text_operator, attr_local(e, "text")?, formulas.into_iter().next()) {
+            (Some(operator), Some(text), _) => ConditionalFormatKind::Text {
+                operator,
+                text,
+                style: dxf_style,
+            },
+            // `expression`, or a text rule that takes its text from a cell.
+            (_, _, Some(formula)) => ConditionalFormatKind::Formula {
+                formula,
+                style: dxf_style,
+            },
+            _ => return Ok(()),
+        },
     };
 
-    Ok(Some(ConditionalFormatRule {
+    let id = RuleId(sh.conditional_formats.len() as u64 + 1);
+    sh.conditional_formats.push(ConditionalFormatRule {
+        id,
         ranges: ranges.to_vec(),
         priority,
         stop_if_true,
         kind,
-    }))
+    });
+    Ok(())
 }
 
 fn parse_cfvo_tag(e: &BytesStart<'_>) -> Result<(CfValueObject, bool), IoError> {

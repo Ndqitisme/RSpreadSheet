@@ -1513,7 +1513,7 @@ test('Regression #2 & #11: RSF1 OverlayKind.DataBar = 13 wire parity + Canvas re
   // The first unassigned kind must still throw INVALID_OVERLAY
   const invalidKindBuf = frameBuf.slice();
   const overlaysBase = 32 + 3 * 32;
-  invalidKindBuf[overlaysBase] = 15;
+  invalidKindBuf[overlaysBase] = Math.max(...Object.values(Rsf1OverlayKind)) + 1;
   assert.throws(
     () => decodeRsf1Frame(invalidKindBuf, { eagerValidate: true }),
     (err) => err instanceof Rsf1DecodeError && err.code === 'INVALID_OVERLAY',
@@ -1581,7 +1581,7 @@ test('Regression #4: WasmBackendAdapter loads the module once, keeps edits made 
   const multilineText = 'Dòng 1\nDòng 2\tCó tab "VIP"';
   const parsed = parseClipboardData({ plainText: `${escapeTsvField(multilineText)}\t1500` });
   adapter.applyParsedClipboard(0, 2, 1, parsed, 12345);
-  const sent = parseTsvRows(calls('apply_batch_tsv').at(-1)[4]);
+  const sent = parseTsvRows(calls('paste_cells').at(-1)[4]);
   assert.deepEqual(sent, [[multilineText, '1500']], 'newline, tab and quotes must survive');
 
   await adapter.loadBytes(new Uint8Array([...ZIP_XLSX_MAGIC, 0x10]));

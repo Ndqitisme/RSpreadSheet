@@ -378,7 +378,8 @@ impl CellInkMap {
         grid_line: u32,
     ) -> Self {
         let opaque_back = opaque_argb(cell_back);
-        let dark_background = Self::luminance(opaque_back) < Self::luminance(opaque_argb(cell_text));
+        let dark_background =
+            Self::luminance(opaque_back) < Self::luminance(opaque_argb(cell_text));
         Self {
             cell_back: opaque_back,
             cell_text,
@@ -589,9 +590,7 @@ impl CellInkMap {
     pub fn resolve_border_argb(&mut self, border_argb: u32) -> u32 {
         let alpha = (border_argb >> 24) & 0xFF;
         let grid_alpha = (self.grid_line >> 24) & 0xFF;
-        if !self.dark_background
-            || alpha == 0
-            || (grid_alpha > 0 && border_argb == self.grid_line)
+        if !self.dark_background || alpha == 0 || (grid_alpha > 0 && border_argb == self.grid_line)
         {
             return border_argb;
         }
@@ -668,7 +667,12 @@ impl CellInkMap {
         }
         let (_, ur, ug, ub) = unpack_argb(under_argb);
         let a = (ta as f64) / 255.0;
-        pack_argb(255, mix_channel(tr, ur, a), mix_channel(tg, ug, a), mix_channel(tb, ub, a))
+        pack_argb(
+            255,
+            mix_channel(tr, ur, a),
+            mix_channel(tg, ug, a),
+            mix_channel(tb, ub, a),
+        )
     }
 
     #[inline]

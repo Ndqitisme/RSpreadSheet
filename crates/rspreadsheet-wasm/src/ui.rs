@@ -6,6 +6,13 @@
 //! shape matches the TypeScript types in `packages/core/src/backend.ts`; ranges are passed as flat
 //! `[top, left, bottom, right]` arrays.
 
+mod clip;
+mod clip_rules;
+mod series;
+mod structure;
+
+pub(crate) use clip::Clip;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 
@@ -16,14 +23,16 @@ use rspreadsheet_layout::{
 use rspreadsheet_locale::{is_date_num_fmt, serial_to_ymdhms};
 use rspreadsheet_model::{
     AutoFilterState, AxisMetric, BorderEdge, BorderStyle, CellComment, CellExtra, CellView,
-    ColumnFilter, ColumnFilterKind, ComparisonOperator, HorizontalAlign, MergedRegion, SortOrder,
-    SortSpec, StableRange, UnderlineStyle, VerticalAlign, resolve_stable_range,
+    ColumnFilter, ColumnFilterKind, ConditionalFormatRule, DataValidationRule, DefinedName,
+    HorizontalAlign, Hyperlink, MergedRegion, RuleId, SortOrder, StableRange, StyleId,
+    UnderlineStyle, VerticalAlign, resolve_stable_range,
 };
 use rspreadsheet_xlsx::xlsx::translate_shared_formula;
 
 #[cfg(feature = "collab")]
-use rspreadsheet_collab::FreezePanes;
+use rspreadsheet_collab::{FreezePanes, Record, RecordKey};
 
+use super::filter::{column_tests, row_passes};
 use super::*;
 
 /// Smallest row height and column width a user can set.
@@ -31,6 +40,8 @@ const MIN_ROW_HEIGHT_PX: f64 = 20.0;
 const MIN_COL_WIDTH_PX: f64 = 36.0;
 const MAX_AXIS_SIZE_PX: f64 = 2_000.0;
 const MAX_AUTO_FIT_PX: f64 = 420.0;
+/// Excel's highest row, 409 points.
+const MAX_ROW_FIT_PX: f64 = 545.0;
 /// Formatting more cells than this is limited to the used area of the sheet.
 const MAX_STYLED_BLANK_CELLS: u64 = 200_000;
 const DEFAULT_FONT_SIZE_PT: f32 = 11.0;
@@ -91,7 +102,7 @@ impl ViewState {
 }
 
 /// A sheet change other than cell contents.
-enum SheetEdit {
+pub(crate) enum SheetEdit {
     Style(CellCoord, CellStyle),
     Row(SheetId, RowId, AxisMetric),
     Col(SheetId, ColId, AxisMetric),
@@ -100,16 +111,21 @@ enum SheetEdit {
     Comment(CellCoord, Option<CellComment>),
     Merge(SheetId, MergedRegion),
     Unmerge(SheetId, MergedRegion),
+    ConditionalFormat(SheetId, RuleId, Option<ConditionalFormatRule>),
+    Validation(SheetId, RuleId, Option<DataValidationRule>),
+    Hyperlink(CellCoord, Option<Hyperlink>),
+    Name(Option<SheetId>, String, Option<DefinedName>),
 }
 
 /// Contents and formatting of one cell, detached from its position.
 #[derive(Clone)]
-struct CellRecord {
+pub(crate) struct CellRecord {
     value: CellValue,
     /// Localized formula text with the leading `=`.
     formula: Option<String>,
-    style: CellStyle,
-    comment: Option<CellComment>,
+    pub(crate) style: CellStyle,
+    pub(crate) comment: Option<CellComment>,
+    pub(crate) link: Option<Hyperlink>,
 }
 
 impl Default for CellRecord {
@@ -119,11 +135,12 @@ impl Default for CellRecord {
             formula: None,
             style: CellStyle::default(),
             comment: None,
+            link: None,
         }
     }
 }
 
-fn rect_from(flat: &[u32]) -> Option<VisualRect> {
+pub(crate) fn rect_from(flat: &[u32]) -> Option<VisualRect> {
     match *flat {
         [r1, c1, r2, c2] => Some(VisualRect::normalized(
             r1.min(EXCEL_MAX_ROWS - 1),
@@ -135,15 +152,15 @@ fn rect_from(flat: &[u32]) -> Option<VisualRect> {
     }
 }
 
-fn rects_from(flat: &[u32]) -> Vec<VisualRect> {
+pub(crate) fn rects_from(flat: &[u32]) -> Vec<VisualRect> {
     flat.as_chunks::<4>().0.iter().filter_map(|r| rect_from(r)).collect()
 }
 
-fn flat_rect(r: VisualRect) -> [u32; 4] {
+pub(crate) fn flat_rect(r: VisualRect) -> [u32; 4] {
     [r.top_row, r.left_col, r.bottom_row, r.right_col]
 }
 
-fn push_json_str(out: &mut String, s: &str) {
+pub(crate) fn push_json_str(out: &mut String, s: &str) {
     out.push('"');
     for ch in s.chars() {
         match ch {
@@ -161,7 +178,7 @@ fn push_json_str(out: &mut String, s: &str) {
     out.push('"');
 }
 
-fn push_css_color(out: &mut String, argb: u32) {
+pub(crate) fn push_css_color(out: &mut String, argb: u32) {
     let _ = write!(out, "\"#{:06X}\"", argb & 0x00FF_FFFF);
 }
 
@@ -213,18 +230,18 @@ const fn border_style_name(style: BorderStyle) -> &'static str {
 }
 
 /// Comma-separating writer for the members of one JSON object.
-struct JsonFields<'a> {
+pub(crate) struct JsonFields<'a> {
     out: &'a mut String,
     first: bool,
 }
 
 impl<'a> JsonFields<'a> {
-    fn open(out: &'a mut String) -> Self {
+    pub(crate) fn open(out: &'a mut String) -> Self {
         out.push('{');
         Self { out, first: true }
     }
 
-    fn key(&mut self, name: &str) -> &mut String {
+    pub(crate) fn key(&mut self, name: &str) -> &mut String {
         if !self.first {
             self.out.push(',');
         }
@@ -233,7 +250,12 @@ impl<'a> JsonFields<'a> {
         self.out
     }
 
-    fn close(self) {
+    /// The text written so far, to continue the value of the last key.
+    pub(crate) fn out(&mut self) -> &mut String {
+        self.out
+    }
+
+    pub(crate) fn close(self) {
         self.out.push('}');
     }
 }
@@ -448,17 +470,80 @@ fn replace_occurrences(hay: &str, needle: &str, with: &str, match_case: bool) ->
     Some(out)
 }
 
-fn numeric_filter_passes(n: f64, op: ComparisonOperator, v1: f64, v2: Option<f64>) -> bool {
-    let hi = v2.unwrap_or(v1);
-    match op {
-        ComparisonOperator::Equal => n == v1,
-        ComparisonOperator::NotEqual => n != v1,
-        ComparisonOperator::GreaterThan => n > v1,
-        ComparisonOperator::GreaterOrEqual => n >= v1,
-        ComparisonOperator::LessThan => n < v1,
-        ComparisonOperator::LessOrEqual => n <= v1,
-        ComparisonOperator::Between => n >= v1 && n <= hi,
-        ComparisonOperator::NotBetween => n < v1 || n > hi,
+/// Text a cell shows.
+fn shown_text(
+    wb: &Workbook,
+    culture: &NumberCulture,
+    view: &CellView,
+    extra: Option<&CellExtra>,
+) -> String {
+    let style = wb.styles.get(view.style);
+    match &view.value {
+        CellValue::Empty => extra
+            .and_then(|e| e.rich_text.as_deref())
+            .map_or_else(String::new, |runs| {
+                runs.iter().map(|run| run.text.as_str()).collect()
+            }),
+        CellValue::Bool(b) => (if *b { "TRUE" } else { "FALSE" }).to_string(),
+        CellValue::Error(err) => err.as_str().to_string(),
+        CellValue::Text(sid) => {
+            let raw = wb.strings.get(*sid);
+            match effective_num_fmt_code(style).map(str::trim) {
+                Some(code) if !code.eq_ignore_ascii_case("General") && code != "@" => {
+                    format_excel_text(raw, code).text
+                }
+                _ => raw.to_string(),
+            }
+        }
+        CellValue::Number(n) => {
+            let code = effective_num_fmt_code(style).unwrap_or("General");
+            format_excel_value(*n, code, culture, wb.date_system_1904).text
+        }
+    }
+}
+
+pub(crate) fn shown_text_at(
+    wb: &Workbook,
+    culture: &NumberCulture,
+    store: &SheetStore,
+    row: u32,
+    col: u32,
+) -> String {
+    store
+        .cell_ids_at(row, col)
+        .map_or_else(String::new, |(rid, cid)| {
+            shown_text(wb, culture, &store.get_cell(rid, cid), store.get_extra(rid, cid))
+        })
+}
+
+/// Tells the rows a file keeps hidden by hand from those its filter hides: the format does not.
+pub(crate) fn mark_rows_hidden_by_hand(wb: &mut Workbook, culture: &NumberCulture) {
+    let mut found = Vec::new();
+    for (i, store) in wb.sheets.iter().enumerate() {
+        let Some(af) = store.auto_filter.as_ref().filter(|af| !af.column_filters.is_empty()) else {
+            continue;
+        };
+        let Some(rect) = resolve_stable_range(&af.range, &store.rows, &store.cols) else {
+            continue;
+        };
+        let rows = rect.top_row + 1..=rect.bottom_row;
+        let tests = column_tests(store, af, &rows);
+        for row in rows {
+            let Some(rid) = store.rows.id_at(row) else {
+                break;
+            };
+            if store.rows.metric_of(rid).hidden
+                && row_passes(wb, culture, store, &tests, row)
+            {
+                found.push((i, rid));
+            }
+        }
+    }
+    for (i, rid) in found {
+        let rows = &mut wb.sheets[i].rows;
+        let mut metric = rows.metric_of(rid);
+        metric.hidden_by_hand = true;
+        rows.set_metric(rid, metric);
     }
 }
 
@@ -691,7 +776,7 @@ impl WorkbookEngine {
         px: f64,
         now_ms: f64,
     ) -> Result<(), JsValue> {
-        self.set_row_height_native(sheet, row, px, now_ms)
+        self.set_axis_size_native(sheet, false, &[row, row], px, now_ms)
             .map_err(js_err)
     }
 
@@ -702,14 +787,15 @@ impl WorkbookEngine {
         px: f64,
         now_ms: f64,
     ) -> Result<(), JsValue> {
-        self.set_col_width_native(sheet, col, px, now_ms)
+        self.set_axis_size_native(sheet, true, &[col, col], px, now_ms)
             .map_err(js_err)
     }
 
     /// Sizes column `col` to its widest text and returns the new width.
     pub fn auto_fit_col(&mut self, sheet: u16, col: u32, now_ms: f64) -> Result<f64, JsValue> {
-        self.auto_fit_col_native(sheet, col, now_ms)
-            .map_err(js_err)
+        self.auto_fit_native(sheet, true, &[col, col], now_ms)
+            .map_err(js_err)?;
+        Ok(self.col_width_px(sheet, col))
     }
 
     pub fn set_freeze(
@@ -724,6 +810,19 @@ impl WorkbookEngine {
     }
 
     /* ---------------------------------------------------------------- sheets & cells */
+
+    /// The sheet that was open when the workbook was saved.
+    pub fn active_sheet(&self) -> u16 {
+        let open = self.wb.active_sheet;
+        self.wb.sheets.iter().position(|s| s.id == open).unwrap_or(0) as u16
+    }
+
+    /// Sets the sheet that is open when the saved file is opened.
+    pub fn set_active_sheet(&mut self, sheet: u16) {
+        if let Some(store) = self.wb.sheets.get(sheet as usize) {
+            self.wb.active_sheet = store.id;
+        }
+    }
 
     /// Stable worksheet identifiers in tab order. Unlike the index, they are the same for every
     /// user editing the workbook together.
@@ -845,36 +944,33 @@ impl WorkbookEngine {
             .map_err(js_err)
     }
 
-    /// Copies `source` over `target`, repeating it as needed and shifting relative references.
+    /// Fills `target` from `source`: `copy` repeats the cells, `auto` continues their series as a drag
+    /// of the fill handle does, `inverted` as one with Ctrl held, `series` continues every value,
+    /// `formats` and `values` repeat only that part. Relative references shift.
     pub fn fill_range(
         &mut self,
         sheet: u16,
         source: &[u32],
         target: &[u32],
+        mode: &str,
         now_ms: f64,
     ) -> Result<(), JsValue> {
-        self.fill_range_native(sheet, source, target, now_ms)
+        self.fill_range_native(sheet, source, target, mode, now_ms)
             .map_err(js_err)
     }
 
-    /// Moves the relative references of `formula` by the given number of rows and columns.
-    #[must_use]
-    pub fn shift_formula(formula: &str, rows: i32, cols: i32) -> String {
-        let from = (rows.min(0).unsigned_abs(), cols.min(0).unsigned_abs());
-        let to = (rows.max(0).unsigned_abs(), cols.max(0).unsigned_abs());
-        translate_shared_formula(formula, from, to)
-    }
-
-    /// Sets the note on a cell; `None` or blank text removes it.
+    /// Sets the note on a cell; `None` or blank text removes it. `author` signs a new note, a changed
+    /// one keeps its author.
     pub fn set_comment(
         &mut self,
         sheet: u16,
         row: u32,
         col: u32,
         text: Option<String>,
+        author: Option<String>,
         now_ms: f64,
     ) -> Result<(), JsValue> {
-        self.set_comment_native(sheet, row, col, text, now_ms)
+        self.set_comment_native(sheet, row, col, text, author, now_ms)
             .map_err(js_err)
     }
 
@@ -925,34 +1021,32 @@ impl WorkbookEngine {
     /// Distinct displayed values of a filter column as JSON `FilterValueEntry[]`, unsorted.
     #[must_use]
     pub fn column_values(&self, sheet: u16, col: u32) -> String {
-        let mut counts: BTreeMap<String, u32> = BTreeMap::new();
+        // Number of rows with the value, and whether the filter lets it through.
+        let mut values: BTreeMap<String, (u32, bool)> = BTreeMap::new();
         if let (Some(rows), Some(store)) = (
             self.data_rows(sheet),
             self.wb.sheets.get(sheet as usize),
         ) {
+            let tests = store
+                .auto_filter
+                .as_ref()
+                .map_or_else(Vec::new, |af| column_tests(store, af, &rows));
+            let test = tests.iter().find(|(c, _)| *c == col).map(|(_, test)| test);
             for r in rows {
-                *counts.entry(self.display_at(store, r, col)).or_default() += 1;
+                let text = self.display_at(store, r, col);
+                let passes = test.is_none_or(|test| {
+                    test.passes(&store.get_value_at(r, col), &text, self.wb.date_system_1904)
+                });
+                let entry = values.entry(text).or_default();
+                entry.0 += 1;
+                entry.1 |= passes;
             }
         }
-        let filter = self.column_filter(sheet, col);
         let mut out = String::from("[");
-        for (i, (text, count)) in counts.iter().enumerate() {
+        for (i, (text, (count, selected))) in values.iter().enumerate() {
             if i > 0 {
                 out.push(',');
             }
-            let selected = match filter {
-                Some(ColumnFilterKind::Values {
-                    allowed,
-                    include_blanks,
-                }) => {
-                    if text.is_empty() {
-                        *include_blanks
-                    } else {
-                        allowed.contains(text)
-                    }
-                }
-                _ => true,
-            };
             let mut json = JsonFields::open(&mut out);
             push_json_str(json.key("displayText"), text);
             let _ = write!(json.key("count"), "{count}");
@@ -995,28 +1089,6 @@ impl WorkbookEngine {
                 SortOrder::Ascending => 1,
                 SortOrder::Descending => -1,
             })
-    }
-
-    /// `[first_row, last_row]` that [`Self::reorder_rows`] acts on, or `[]` when there is no data.
-    #[must_use]
-    pub fn data_row_span(&self, sheet: u16) -> Vec<u32> {
-        self.data_rows(sheet)
-            .map_or_else(Vec::new, |r| vec![*r.start(), *r.end()])
-    }
-
-    /// Rearranges the data rows so that the `i`-th row of the block receives the cells of row
-    /// `order[i]`, then marks `sort_col` as the sorted column. The caller computes `order` because
-    /// only the host has locale-aware text collation.
-    pub fn reorder_rows(
-        &mut self,
-        sheet: u16,
-        order: &[u32],
-        sort_col: u32,
-        ascending: bool,
-        now_ms: f64,
-    ) -> Result<(), JsValue> {
-        self.reorder_rows_native(sheet, order, sort_col, ascending, now_ms)
-            .map_err(js_err)
     }
 
     /// Cells whose displayed text contains `query`, as `[row, col, ...]`. Hidden rows and columns
@@ -1095,7 +1167,7 @@ impl WorkbookEngine {
     }
 
     /// Applies `edits` as one Undo step.
-    fn apply_edits(&mut self, edits: Vec<SheetEdit>, now_ms: f64) -> Result<(), WasmEngineError> {
+    pub(crate) fn apply_edits(&mut self, edits: Vec<SheetEdit>, now_ms: f64) -> Result<(), WasmEngineError> {
         if edits.is_empty() {
             return Ok(());
         }
@@ -1109,7 +1181,7 @@ impl WorkbookEngine {
     }
 
     #[cfg(feature = "collab")]
-    fn apply_edit(&mut self, edit: SheetEdit, now: u64) -> Result<(), WasmEngineError> {
+    pub(crate) fn apply_edit(&mut self, edit: SheetEdit, now: u64) -> Result<(), WasmEngineError> {
         let mutation = match edit {
             SheetEdit::Style(at, style) => LocalMutation::SetStyle {
                 sheet: at.sheet,
@@ -1132,6 +1204,22 @@ impl WorkbookEngine {
             },
             SheetEdit::Merge(sheet, region) => LocalMutation::AddMerge { sheet, region },
             SheetEdit::Unmerge(sheet, region) => LocalMutation::RemoveMerge { sheet, region },
+            SheetEdit::ConditionalFormat(sheet, id, rule) => LocalMutation::SetRecord {
+                key: RecordKey::ConditionalFormat(sheet, id),
+                record: rule.map(Record::ConditionalFormat),
+            },
+            SheetEdit::Validation(sheet, id, rule) => LocalMutation::SetRecord {
+                key: RecordKey::DataValidation(sheet, id),
+                record: rule.map(Record::DataValidation),
+            },
+            SheetEdit::Hyperlink(at, link) => LocalMutation::SetRecord {
+                key: RecordKey::Hyperlink(at),
+                record: link.map(Record::Hyperlink),
+            },
+            SheetEdit::Name(scope, name, defined) => LocalMutation::SetRecord {
+                key: RecordKey::defined_name(scope, &name),
+                record: defined.map(Record::DefinedName),
+            },
         };
         self.collab
             .try_apply_local_mutation(&mut self.wb, mutation, now)?;
@@ -1139,16 +1227,27 @@ impl WorkbookEngine {
     }
 
     #[cfg(not(feature = "collab"))]
-    fn apply_edit(&mut self, edit: SheetEdit, _now: u64) -> Result<(), WasmEngineError> {
+    pub(crate) fn apply_edit(&mut self, edit: SheetEdit, _now: u64) -> Result<(), WasmEngineError> {
         self.record_fallback_step();
         let sheet_id = match &edit {
-            SheetEdit::Style(at, _) | SheetEdit::Comment(at, _) => at.sheet,
+            SheetEdit::Style(at, _) | SheetEdit::Comment(at, _) | SheetEdit::Hyperlink(at, _) => {
+                at.sheet
+            }
+            SheetEdit::Name(scope, name, defined) => {
+                self.wb
+                    .defined_names
+                    .retain(|n| n.scope != *scope || n.name.to_lowercase() != name.to_lowercase());
+                self.wb.defined_names.extend(defined.clone());
+                return Ok(());
+            }
             SheetEdit::Row(s, ..)
             | SheetEdit::Col(s, ..)
             | SheetEdit::Freeze(s, ..)
             | SheetEdit::AutoFilter(s, _)
             | SheetEdit::Merge(s, _)
-            | SheetEdit::Unmerge(s, _) => *s,
+            | SheetEdit::Unmerge(s, _)
+            | SheetEdit::ConditionalFormat(s, ..)
+            | SheetEdit::Validation(s, ..) => *s,
         };
         let style_id = match &edit {
             SheetEdit::Style(_, style) => self.wb.styles.intern(style.clone()),
@@ -1171,6 +1270,16 @@ impl WorkbookEngine {
             }
             SheetEdit::AutoFilter(_, filter) => store.auto_filter = filter,
             SheetEdit::Comment(at, comment) => store.set_comment(at.row, at.col, comment),
+            SheetEdit::Hyperlink(at, link) => store.set_hyperlink(at.row, at.col, link),
+            SheetEdit::ConditionalFormat(_, id, rule) => {
+                store.conditional_formats.retain(|r| r.id != id);
+                store.conditional_formats.extend(rule);
+            }
+            SheetEdit::Validation(_, id, rule) => {
+                store.data_validations.retain(|r| r.id != id);
+                store.data_validations.extend(rule);
+            }
+            SheetEdit::Name(..) => {}
             SheetEdit::Merge(_, region) => {
                 let _ = store.add_merge(region);
             }
@@ -1195,7 +1304,7 @@ impl WorkbookEngine {
 
     /// Stable coordinate of a cell, extending the grid when needed. Extending can rebuild the
     /// workbook, so bulk edits ask for their bottom-right cell before reading anything.
-    fn coord_at(&mut self, sheet: u16, row: u32, col: u32) -> Result<CellCoord, WasmEngineError> {
+    pub(crate) fn coord_at(&mut self, sheet: u16, row: u32, col: u32) -> Result<CellCoord, WasmEngineError> {
         let sheet_id = self.require_sheet_id(sheet)?;
         if row >= EXCEL_MAX_ROWS || col >= EXCEL_MAX_COLS {
             return Err(WasmEngineError::CellOutOfBounds { row, col });
@@ -1204,60 +1313,42 @@ impl WorkbookEngine {
         Ok(CellCoord::new(sheet_id, rid, cid))
     }
 
+    /// Extends the sheet to hold `area` before many cells are written to it.
+    pub(crate) fn make_room(
+        &mut self,
+        sheet: u16,
+        area: VisualRect,
+        now_ms: f64,
+    ) -> Result<(), WasmEngineError> {
+        let corner = self.coord_at(sheet, area.bottom_row, area.right_col)?;
+        #[cfg(feature = "collab")]
+        self.collab
+            .register_axes(&self.wb, corner, sanitize_now_ms(now_ms))?;
+        #[cfg(not(feature = "collab"))]
+        let _ = (corner, now_ms);
+        Ok(())
+    }
+
     /* ---------------------------------------------------------------- reading */
 
     pub(crate) fn display_text(&self, view: &CellView, extra: Option<&CellExtra>) -> String {
-        let style = self.wb.styles.get(view.style);
-        match &view.value {
-            CellValue::Empty => extra
-                .and_then(|e| e.rich_text.as_deref())
-                .map_or_else(String::new, |runs| {
-                    runs.iter().map(|run| run.text.as_str()).collect()
-                }),
-            CellValue::Bool(b) => (if *b { "TRUE" } else { "FALSE" }).to_string(),
-            CellValue::Error(err) => err.as_str().to_string(),
-            CellValue::Text(sid) => {
-                let raw = self.wb.strings.get(*sid);
-                match effective_num_fmt_code(style).map(str::trim) {
-                    Some(code) if !code.eq_ignore_ascii_case("General") && code != "@" => {
-                        format_excel_text(raw, code).text
-                    }
-                    _ => raw.to_string(),
-                }
-            }
-            CellValue::Number(n) => {
-                let code = effective_num_fmt_code(style).unwrap_or("General");
-                format_excel_value(*n, code, &self.culture, self.wb.date_system_1904).text
-            }
-        }
+        shown_text(&self.wb, &self.culture, view, extra)
     }
 
-    fn display_at(&self, store: &SheetStore, row: u32, col: u32) -> String {
-        store
-            .cell_ids_at(row, col)
-            .map_or_else(String::new, |(rid, cid)| {
-                self.display_text(&store.get_cell(rid, cid), store.get_extra(rid, cid))
-            })
+    pub(crate) fn display_at(&self, store: &SheetStore, row: u32, col: u32) -> String {
+        shown_text_at(&self.wb, &self.culture, store, row, col)
     }
 
     /// Text that recreates the cell's value when typed back into it.
-    fn edit_text(&self, value: &CellValue, style: &CellStyle) -> String {
-        let decimal = |n: f64| {
-            let s = NumberCulture::format_edit_text(n);
-            if self.culture.decimal_sep == ',' {
-                s
-            } else {
-                s.replace(',', ".")
-            }
-        };
+    pub(crate) fn edit_text(&self, value: &CellValue, style: &CellStyle) -> String {
         match value {
             CellValue::Empty => String::new(),
             CellValue::Bool(b) => (if *b { "TRUE" } else { "FALSE" }).to_string(),
             CellValue::Error(err) => err.as_str().to_string(),
             CellValue::Number(n) => match number_format_category(style) {
-                "percent" => format!("{}%", decimal(round_15_significant(*n * 100.0))),
-                "date" => self.date_edit_text(*n).unwrap_or_else(|| decimal(*n)),
-                _ => decimal(*n),
+                "percent" => format!("{}%", self.number_edit_text(round_15_significant(*n * 100.0))),
+                "date" => self.date_edit_text(*n).unwrap_or_else(|| self.number_edit_text(*n)),
+                _ => self.number_edit_text(*n),
             },
             CellValue::Text(sid) => {
                 let raw = self.wb.strings.get(*sid);
@@ -1276,7 +1367,16 @@ impl WorkbookEngine {
         }
     }
 
-    fn date_edit_text(&self, serial: f64) -> Option<String> {
+    pub(crate) fn number_edit_text(&self, n: f64) -> String {
+        let s = NumberCulture::format_edit_text(n);
+        if self.culture.decimal_sep == ',' {
+            s
+        } else {
+            s.replace(',', ".")
+        }
+    }
+
+    pub(crate) fn date_edit_text(&self, serial: f64) -> Option<String> {
         if serial < 1.0 {
             return None;
         }
@@ -1335,12 +1435,15 @@ impl WorkbookEngine {
         }
         if let Some(comment) = extra.and_then(|e| e.comment.as_ref()) {
             push_json_str(json.key("comment"), &comment.text);
+            if !comment.author.is_empty() {
+                push_json_str(json.key("commentAuthor"), &comment.author);
+            }
         }
         push_style_json(json.key("style"), style);
         json.close();
     }
 
-    fn read_record(&self, sheet: u16, row: u32, col: u32) -> CellRecord {
+    pub(crate) fn read_record(&self, sheet: u16, row: u32, col: u32) -> CellRecord {
         let Some(store) = self.wb.sheets.get(sheet as usize) else {
             return CellRecord::default();
         };
@@ -1362,13 +1465,14 @@ impl WorkbookEngine {
             formula,
             style: self.wb.styles.get(view.style).clone(),
             comment: store.get_comment(rid, cid).cloned(),
+            link: store.get_hyperlink(rid, cid).cloned(),
         }
     }
 
     /* ---------------------------------------------------------------- writing */
 
     /// Runs `write` as one Undo step and recalculates the cells it returns.
-    fn edit_cells(
+    pub(crate) fn edit_cells(
         &mut self,
         now_ms: f64,
         write: impl FnOnce(&mut Self, u64) -> Result<Vec<CellCoord>, WasmEngineError>,
@@ -1391,7 +1495,7 @@ impl WorkbookEngine {
     }
 
     /// Writes `rec`, read at `from`, to `to`, shifting its formula by the distance it moved.
-    fn write_record(
+    pub(crate) fn write_record(
         &mut self,
         sheet: u16,
         to: (u32, u32),
@@ -1412,65 +1516,6 @@ impl WorkbookEngine {
             self.apply_edit(SheetEdit::Style(coord, rec.style.clone()), now)?;
         }
         Ok(coord)
-    }
-
-    pub fn set_row_height_native(
-        &mut self,
-        sheet: u16,
-        row: u32,
-        px: f64,
-        now_ms: f64,
-    ) -> Result<(), WasmEngineError> {
-        let at = self.coord_at(sheet, row, 0)?;
-        let mut metric = self.wb.sheets[sheet as usize].rows.metric_of(at.row);
-        metric.size_px = clamp_axis_px(px, MIN_ROW_HEIGHT_PX);
-        metric.explicitly_sized = true;
-        self.apply_edits(vec![SheetEdit::Row(at.sheet, at.row, metric)], now_ms)
-    }
-
-    pub fn set_col_width_native(
-        &mut self,
-        sheet: u16,
-        col: u32,
-        px: f64,
-        now_ms: f64,
-    ) -> Result<(), WasmEngineError> {
-        let at = self.coord_at(sheet, 0, col)?;
-        let mut metric = self.wb.sheets[sheet as usize].cols.metric_of(at.col);
-        metric.size_px = clamp_axis_px(px, MIN_COL_WIDTH_PX);
-        metric.explicitly_sized = true;
-        self.apply_edits(vec![SheetEdit::Col(at.sheet, at.col, metric)], now_ms)
-    }
-
-    pub fn auto_fit_col_native(
-        &mut self,
-        sheet: u16,
-        col: u32,
-        now_ms: f64,
-    ) -> Result<f64, WasmEngineError> {
-        self.require_sheet_id(sheet)?;
-        let store = &self.wb.sheets[sheet as usize];
-        let mut width = MIN_COL_WIDTH_PX;
-        if let Some(used) = store.used_visual_bounds() {
-            let column = VisualRect::normalized(used.top_row, col, used.bottom_row, col);
-            store.for_each_cell_in_visual_rect(column, |_, _, rid, cid, view| {
-                let text = self.display_text(&view, store.get_extra(rid, cid));
-                let style = self.wb.styles.get(view.style);
-                let scale = f64::from(style.font_size_pt / DEFAULT_FONT_SIZE_PT)
-                    * if style.bold { 1.08 } else { 1.0 };
-                let chars = text.lines().map(|l| l.chars().count()).max().unwrap_or(0);
-                width = width.max(chars as f64 * 7.5 * scale + 20.0);
-            });
-        }
-        let filtered = self
-            .filter_rect(sheet)
-            .is_some_and(|r| (r.left_col..=r.right_col).contains(&col));
-        if filtered {
-            width += 24.0;
-        }
-        let width = width.min(MAX_AUTO_FIT_PX).round();
-        self.set_col_width_native(sheet, col, width, now_ms)?;
-        Ok(width)
     }
 
     pub fn set_freeze_native(
@@ -1498,18 +1543,26 @@ impl WorkbookEngine {
             return Ok(());
         };
         let mut cells = Vec::new();
-        self.wb.sheets[sheet as usize].for_each_cell_in_visual_rect(rect, |_, _, r, c, view| {
+        let mut linked = Vec::new();
+        let store = &self.wb.sheets[sheet as usize];
+        store.for_each_cell_in_visual_rect(rect, |_, _, r, c, view| {
             if !view.value.is_empty() || view.formula.is_some() {
                 cells.push(CellCoord::new(sheet_id, r, c));
             }
+            if store.get_hyperlink(r, c).is_some() {
+                linked.push(CellCoord::new(sheet_id, r, c));
+            }
         });
-        if cells.is_empty() {
+        if cells.is_empty() && linked.is_empty() {
             return Ok(());
         }
         self.edit_cells(now_ms, |engine, now| {
             for &coord in &cells {
                 engine.retire_formula_if_present(coord);
                 engine.write_plain_cell_value(coord, CellValue::Empty, None, now)?;
+            }
+            for coord in linked {
+                engine.apply_edit(SheetEdit::Hyperlink(coord, None), now)?;
             }
             Ok(cells)
         })
@@ -1521,7 +1574,7 @@ impl WorkbookEngine {
         patches: &str,
         now_ms: f64,
     ) -> Result<(), WasmEngineError> {
-        let sheet_id = self.require_sheet_id(sheet)?;
+        self.require_sheet_id(sheet)?;
         let vi = is_vi_locale_id(&self.locale_id);
         let used = self.wb.sheets[sheet as usize].used_visual_bounds();
         let mut styles: BTreeMap<(u32, u32), CellStyle> = BTreeMap::new();
@@ -1582,17 +1635,7 @@ impl WorkbookEngine {
             }
             edits.push(SheetEdit::Style(coord, style));
         }
-        // Rows grow when the new font does not fit.
-        for (row, pt) in tallest {
-            let at = self.coord_at(sheet, row, 0)?;
-            let mut metric = self.wb.sheets[sheet as usize].rows.metric_of(at.row);
-            let needed = line_height_px(pt);
-            if metric.size_px < needed {
-                metric.size_px = needed;
-                metric.explicitly_sized = true;
-                edits.push(SheetEdit::Row(sheet_id, at.row, metric));
-            }
-        }
+        self.push_taller_rows(sheet, tallest, &mut edits)?;
         if new_checkboxes.is_empty() {
             return self.apply_edits(edits, now_ms);
         }
@@ -1610,52 +1653,13 @@ impl WorkbookEngine {
         })
     }
 
-    pub fn fill_range_native(
-        &mut self,
-        sheet: u16,
-        source: &[u32],
-        target: &[u32],
-        now_ms: f64,
-    ) -> Result<(), WasmEngineError> {
-        self.require_sheet_id(sheet)?;
-        let (Some(src), Some(dst)) = (rect_from(source), rect_from(target)) else {
-            return Ok(());
-        };
-        self.coord_at(sheet, dst.bottom_row, dst.right_col)?;
-        let mut records = HashMap::new();
-        for r in src.top_row..=src.bottom_row {
-            for c in src.left_col..=src.right_col {
-                records.insert((r, c), self.read_record(sheet, r, c));
-            }
-        }
-        let wrap = |at: u32, start: u32, span: u32| {
-            start + (i64::from(at) - i64::from(start)).rem_euclid(i64::from(span)) as u32
-        };
-        self.edit_cells(now_ms, |engine, now| {
-            let mut touched = Vec::new();
-            for row in dst.top_row..=dst.bottom_row {
-                for col in dst.left_col..=dst.right_col {
-                    if src.contains(row, col) {
-                        continue;
-                    }
-                    let from = (
-                        wrap(row, src.top_row, src.row_span()),
-                        wrap(col, src.left_col, src.col_span()),
-                    );
-                    let rec = &records[&from];
-                    touched.push(engine.write_record(sheet, (row, col), rec, from, now)?);
-                }
-            }
-            Ok(touched)
-        })
-    }
-
     pub fn set_comment_native(
         &mut self,
         sheet: u16,
         row: u32,
         col: u32,
         text: Option<String>,
+        author: Option<String>,
         now_ms: f64,
     ) -> Result<(), WasmEngineError> {
         let coord = self.coord_at(sheet, row, col)?;
@@ -1667,7 +1671,10 @@ impl WorkbookEngine {
             .filter(|t| !t.is_empty())
             .map(|text| CellComment {
                 text,
-                ..current.unwrap_or_default()
+                ..current.unwrap_or_else(|| CellComment {
+                    author: author.unwrap_or_default(),
+                    ..CellComment::default()
+                })
             });
         self.apply_edits(vec![SheetEdit::Comment(coord, next)], now_ms)
     }
@@ -1719,13 +1726,13 @@ impl WorkbookEngine {
 
     /* ---------------------------------------------------------------- filter, sort, find */
 
-    fn filter_rect(&self, sheet: u16) -> Option<VisualRect> {
+    pub(crate) fn filter_rect(&self, sheet: u16) -> Option<VisualRect> {
         let store = self.wb.sheets.get(sheet as usize)?;
         let af = store.auto_filter.as_ref()?;
         resolve_stable_range(&af.range, &store.rows, &store.cols)
     }
 
-    fn column_filter(&self, sheet: u16, col: u32) -> Option<&ColumnFilterKind> {
+    pub(crate) fn column_filter(&self, sheet: u16, col: u32) -> Option<&ColumnFilterKind> {
         let store = self.wb.sheets.get(sheet as usize)?;
         store
             .auto_filter
@@ -1737,7 +1744,7 @@ impl WorkbookEngine {
     }
 
     /// Rows that filter and sort act on: the filter range, or the used area, without its header row.
-    fn data_rows(&self, sheet: u16) -> Option<std::ops::RangeInclusive<u32>> {
+    pub(crate) fn data_rows(&self, sheet: u16) -> Option<std::ops::RangeInclusive<u32>> {
         let (header, last) = match self.filter_rect(sheet) {
             Some(r) => (r.top_row, r.bottom_row),
             None => {
@@ -1746,6 +1753,26 @@ impl WorkbookEngine {
             }
         };
         (last > header).then(|| header + 1..=last)
+    }
+
+    /// Queues more height for the rows whose new font size, given in points, does not fit.
+    fn push_taller_rows(
+        &mut self,
+        sheet: u16,
+        tallest: BTreeMap<u32, f32>,
+        edits: &mut Vec<SheetEdit>,
+    ) -> Result<(), WasmEngineError> {
+        for (row, pt) in tallest {
+            let at = self.coord_at(sheet, row, 0)?;
+            let mut metric = self.wb.sheets[sheet as usize].rows.metric_of(at.row);
+            let needed = line_height_px(pt);
+            if metric.size_px < needed {
+                metric.size_px = needed;
+                metric.explicitly_sized = true;
+                edits.push(SheetEdit::Row(at.sheet, at.row, metric));
+            }
+        }
+        Ok(())
     }
 
     fn stable_range(&mut self, sheet: u16, r: VisualRect) -> Result<StableRange, WasmEngineError> {
@@ -1767,11 +1794,7 @@ impl WorkbookEngine {
             return Ok(());
         }
         let mut edits = Vec::new();
-        let filtering = self.wb.sheets[sheet as usize]
-            .auto_filter
-            .as_ref()
-            .is_some_and(|af| !af.column_filters.is_empty());
-        if let Some(old) = current.filter(|_| filtering) {
+        if let Some(old) = current.filter(|_| self.is_filtering(sheet)) {
             self.push_row_visibility(&mut edits, sheet, old.top_row + 1..=old.bottom_row, |_| {
                 false
             });
@@ -1795,7 +1818,25 @@ impl WorkbookEngine {
         allowed: Option<Vec<String>>,
         now_ms: f64,
     ) -> Result<(), WasmEngineError> {
-        let sheet_id = self.require_sheet_id(sheet)?;
+        let kind = allowed.map(|values| {
+            let mut allowed: HashSet<String> = values.into_iter().collect();
+            ColumnFilterKind::Values {
+                include_blanks: allowed.remove(""),
+                allowed,
+                dates: Vec::new(),
+            }
+        });
+        self.set_column_filter(sheet, col, kind, now_ms)
+    }
+
+    pub(crate) fn set_column_filter(
+        &mut self,
+        sheet: u16,
+        col: u32,
+        kind: Option<ColumnFilterKind>,
+        now_ms: f64,
+    ) -> Result<(), WasmEngineError> {
+        self.require_sheet_id(sheet)?;
         let mut state = match self.wb.sheets[sheet as usize].auto_filter.clone() {
             Some(af) => af,
             None => {
@@ -1814,70 +1855,26 @@ impl WorkbookEngine {
         };
         let col_id = self.coord_at(sheet, 0, col)?.col;
         state.column_filters.retain(|f| f.col != col_id);
-        if let Some(values) = allowed {
-            let mut allowed: HashSet<String> = values.into_iter().collect();
-            let include_blanks = allowed.remove("");
-            state.column_filters.push(ColumnFilter {
-                col: col_id,
-                kind: ColumnFilterKind::Values {
-                    allowed,
-                    include_blanks,
-                },
-            });
+        if let Some(kind) = kind {
+            state.column_filters.push(ColumnFilter { col: col_id, kind });
         }
-
-        let store = &self.wb.sheets[sheet as usize];
-        let mut edits = Vec::new();
-        if let Some(rect) = resolve_stable_range(&state.range, &store.rows, &store.cols) {
-            self.push_row_visibility(
-                &mut edits,
-                sheet,
-                rect.top_row + 1..=rect.bottom_row,
-                |row| !self.row_passes(store, &state.column_filters, row),
-            );
-        }
-        edits.push(SheetEdit::AutoFilter(sheet_id, Some(state)));
-        self.apply_edits(edits, now_ms)
+        self.apply_filter_state(sheet, state, now_ms)
     }
 
-    fn row_passes(&self, store: &SheetStore, filters: &[ColumnFilter], row: u32) -> bool {
-        filters.iter().all(|f| {
-            let Some(col) = store.cols.index_of(f.col) else {
-                return true;
-            };
-            match &f.kind {
-                ColumnFilterKind::Values {
-                    allowed,
-                    include_blanks,
-                } => {
-                    let text = self.display_at(store, row, col);
-                    if text.is_empty() {
-                        *include_blanks
-                    } else {
-                        allowed.contains(&text)
-                    }
-                }
-                ColumnFilterKind::ContainsText {
-                    query,
-                    case_sensitive,
-                } => {
-                    let text = self.display_at(store, row, col);
-                    query.is_empty() || !find_occurrences(&text, query, *case_sensitive).is_empty()
-                }
-                ColumnFilterKind::Numeric {
-                    operator,
-                    value1,
-                    value2,
-                } => match store.get_value_at(row, col) {
-                    CellValue::Number(n) => numeric_filter_passes(n, *operator, *value1, *value2),
-                    _ => false,
-                },
-            }
-        })
+    pub(crate) fn is_date_style(&self, style: StyleId) -> bool {
+        number_format_category(self.wb.styles.get(style)) == "date"
     }
 
-    /// Queues row metric changes so that exactly the rows for which `hide` returns true are hidden.
-    fn push_row_visibility(
+    /// Whether the sheet's filter has a condition, so that hidden rows are left out of copying and
+    /// filling.
+    pub(crate) fn is_filtering(&self, sheet: u16) -> bool {
+        let store = self.wb.sheets.get(sheet as usize);
+        store.is_some_and(SheetStore::is_filtering)
+    }
+
+    /// Queues row metric changes so that the filter hides the rows for which `hide` returns true.
+    /// Rows hidden by hand stay hidden whatever the filter says.
+    pub(crate) fn push_row_visibility(
         &self,
         edits: &mut Vec<SheetEdit>,
         sheet: u16,
@@ -1885,99 +1882,19 @@ impl WorkbookEngine {
         hide: impl Fn(u32) -> bool,
     ) {
         let store = &self.wb.sheets[sheet as usize];
+        let filtering = self.is_filtering(sheet);
         for row in rows {
             let Some(rid) = store.rows.id_at(row) else {
                 break;
             };
-            let mut metric = store.rows.metric_of(rid);
-            let hidden = hide(row);
-            if metric.hidden != hidden {
-                metric.hidden = hidden;
+            let current = store.rows.metric_of(rid);
+            let mut metric = current;
+            metric.hidden_by_hand = current.hidden && (current.hidden_by_hand || !filtering);
+            metric.hidden = metric.hidden_by_hand || hide(row);
+            if metric != current {
                 edits.push(SheetEdit::Row(store.id, rid, metric));
             }
         }
-    }
-
-    pub fn reorder_rows_native(
-        &mut self,
-        sheet: u16,
-        order: &[u32],
-        sort_col: u32,
-        ascending: bool,
-        now_ms: f64,
-    ) -> Result<(), WasmEngineError> {
-        let sheet_id = self.require_sheet_id(sheet)?;
-        let Some(rows) = self.data_rows(sheet) else {
-            return Ok(());
-        };
-        let (first, last) = (*rows.start(), *rows.end());
-        let mut check = order.to_vec();
-        check.sort_unstable();
-        if !check.iter().copied().eq(first..=last) {
-            return Err(WasmEngineError::InvalidRowOrder);
-        }
-        let store = &self.wb.sheets[sheet as usize];
-        let (left, right) = match self.filter_rect(sheet) {
-            Some(r) => (r.left_col, r.right_col),
-            None => (0, store.used_visual_bounds().map_or(0, |u| u.right_col)),
-        };
-        let block = VisualRect::normalized(first, left, last, right);
-        if store
-            .active_merges()
-            .iter()
-            .any(|&(_, m)| m.intersects(block))
-        {
-            return Err(WasmEngineError::SortAcrossMergedCells);
-        }
-
-        let mut moves = Vec::new();
-        for (row, &from) in (first..=last).zip(order) {
-            if row != from {
-                for col in left..=right {
-                    moves.push((row, from, col, self.read_record(sheet, from, col)));
-                }
-            }
-        }
-        let filter = store.auto_filter.clone().map(|mut af| {
-            af.sort_specs.clear();
-            af.sort_specs
-                .extend(store.cols.id_at(sort_col).map(|col| SortSpec {
-                    col,
-                    order: if ascending {
-                        SortOrder::Ascending
-                    } else {
-                        SortOrder::Descending
-                    },
-                }));
-            af
-        });
-
-        self.begin_edit_group();
-        let result = self.edit_cells(now_ms, |engine, now| {
-            let mut touched = Vec::with_capacity(moves.len());
-            for (row, from, col, rec) in moves {
-                let coord = engine.write_record(sheet, (row, col), &rec, (from, col), now)?;
-                engine.apply_edit(SheetEdit::Comment(coord, rec.comment), now)?;
-                touched.push(coord);
-            }
-            if filter.is_some() {
-                engine.apply_edit(SheetEdit::AutoFilter(sheet_id, filter), now)?;
-            }
-            Ok(touched)
-        });
-        // Rows moved under the filter, so which of them it hides has to be worked out again.
-        let mut edits = Vec::new();
-        let store = &self.wb.sheets[sheet as usize];
-        if let Some(af) = store.auto_filter.as_ref() {
-            if !af.column_filters.is_empty() {
-                self.push_row_visibility(&mut edits, sheet, first..=last, |row| {
-                    !self.row_passes(store, &af.column_filters, row)
-                });
-            }
-        }
-        let result = result.and_then(|()| self.apply_edits(edits, now_ms));
-        self.end_edit_group();
-        result
     }
 
     pub fn replace_native(

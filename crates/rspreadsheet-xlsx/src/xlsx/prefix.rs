@@ -12,6 +12,8 @@
 
 use std::collections::HashSet;
 
+use rspreadsheet_model::formula_refs::skip_structured_ref_brackets;
+
 #[inline]
 fn is_ident_start(ch: char) -> bool {
     ch.is_alphabetic() || ch == '_' || ch == '\\'
@@ -41,35 +43,6 @@ fn scan_formula_ident(src: &str, start: usize) -> usize {
             i += c2.len_utf8();
         } else {
             break;
-        }
-    }
-    i
-}
-
-/// Advances past a structured reference `[...]` starting at `open_idx` (`bytes[open_idx] == b'['`),
-/// respecting nested brackets `[[#Data],[Col]]` and Excel single-quote escapes (`']`, `'[`, `')`, `''`).
-pub(crate) fn skip_structured_ref_brackets(src: &str, open_idx: usize) -> usize {
-    let bytes = src.as_bytes();
-    let mut i = open_idx + 1;
-    let mut depth = 1usize;
-    while i < bytes.len() && depth > 0 {
-        if bytes[i] == b'\'' && i + 1 < bytes.len() {
-            i += 1;
-            i += src[i..].chars().next().map_or(1, char::len_utf8);
-            continue;
-        }
-        match bytes[i] {
-            b'[' => {
-                depth += 1;
-                i += 1;
-            }
-            b']' => {
-                depth -= 1;
-                i += 1;
-            }
-            _ => {
-                i += src[i..].chars().next().map_or(1, char::len_utf8);
-            }
         }
     }
     i

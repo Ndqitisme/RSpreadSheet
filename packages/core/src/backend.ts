@@ -53,6 +53,18 @@ import {
   type SupportedLocaleId,
 } from './clipboard.js';
 import {
+  encodeFields,
+  type CellHyperlink,
+  type ConditionalFormat,
+  type ConditionalFormatRule,
+  type DataValidation,
+  type DataValidationRule,
+  type DefinedName,
+  type HyperlinkTarget,
+  type ValidationAlert,
+  type ValidationListItem,
+} from './rules.js';
+import {
   Rsf1BorderLineStyle,
   Rsf1CheckboxOverlayFlags,
   Rsf1Encoder,
@@ -401,6 +413,8 @@ export interface CellStylePatch {
   readonly wrap?: boolean;
   readonly indent?: number;
   readonly numberFormat?: 'general' | 'number' | 'percent' | 'currency' | 'date' | 'text';
+  /** An Excel format code such as `#,##0.00`, used instead of `numberFormat`. */
+  readonly numberFormatCode?: string;
   readonly checkbox?: boolean;
   readonly borders?: {
     readonly top?: ClipboardBorderEdge | null;
@@ -420,8 +434,51 @@ export interface CellSnapshot {
   readonly valueKind: 'empty' | 'number' | 'text' | 'boolean' | 'error';
   readonly rawValue: string | number | boolean | null;
   readonly comment?: string;
+  readonly commentAuthor?: string;
   readonly style: ClipboardCellStyle & { readonly checkbox?: boolean; readonly indent?: number };
 }
+
+export interface PasteOptions {
+  readonly what:
+    | 'all'
+    | 'formulas'
+    | 'values'
+    | 'formats'
+    | 'comments'
+    | 'widths'
+    | 'values-number-formats'
+    | 'all-but-borders';
+  /** Combines the pasted value with the one already in the cell. */
+  readonly operation: 'none' | 'add' | 'subtract' | 'multiply' | 'divide';
+  readonly skipBlanks: boolean;
+  readonly transpose: boolean;
+}
+
+export const PASTE_ALL: PasteOptions = Object.freeze({
+  what: 'all',
+  operation: 'none',
+  skipBlanks: false,
+  transpose: false,
+});
+
+/**
+ * How filling continues from the source. `auto` continues dates, weekdays and two or more numbers and
+ * copies the rest; `inverted` does the opposite, as Ctrl does while dragging; `values` is `auto`
+ * without formatting.
+ */
+export type FillMode = 'copy' | 'auto' | 'inverted' | 'series' | 'formats' | 'values';
+
+export interface FillSteps {
+  readonly alongRows: boolean;
+  readonly kind: 'linear' | 'growth' | 'day' | 'weekday' | 'month' | 'year';
+  /** As typed by the user. `stop` may be blank. */
+  readonly step: string;
+  readonly stop: string;
+}
+
+export type Axis = 'row' | 'col';
+/** First and last row or column. */
+export type AxisSpan = readonly [first: number, last: number];
 
 export interface SelectionAggregates {
   readonly count: number;
@@ -436,6 +493,91 @@ export interface FilterValueEntry {
   readonly displayText: string;
   readonly count: number;
   readonly selected: boolean;
+}
+
+export type FilterOperator =
+  | 'equal'
+  | 'notEqual'
+  | 'greaterThan'
+  | 'greaterThanOrEqual'
+  | 'lessThan'
+  | 'lessThanOrEqual'
+  | 'top'
+  | 'bottom'
+  | 'topPercent'
+  | 'bottomPercent'
+  | 'aboveAverage'
+  | 'belowAverage';
+
+/**
+ * `value` is written as typed into a cell. In text, `*` and `?` are wildcards and `~` makes the next
+ * one literal; `equal` and `notEqual` with an empty value test for blank cells.
+ */
+export interface FilterRule {
+  readonly op: FilterOperator;
+  readonly value: string;
+}
+
+/** One rule, or two comparisons joined by "and" (`any: false`) or "or" (`any: true`). */
+export interface FilterCondition {
+  readonly any: boolean;
+  readonly rules: readonly FilterRule[];
+}
+
+export type ColumnKind = 'text' | 'number' | 'date';
+
+export interface DataColumn {
+  /** What the first row of the range shows. */
+  readonly title: string;
+  readonly kind: ColumnKind;
+  /** Cell and font colors in use. */
+  readonly fills: readonly string[];
+  readonly fonts: readonly string[];
+}
+
+export interface DataDescription {
+  readonly hasHeader: boolean;
+  readonly columns: readonly DataColumn[];
+}
+
+export interface SortLevel {
+  readonly col: number;
+  /** A level by color puts the cells with `color` first, or last when descending. */
+  readonly by: 'value' | 'fill' | 'font';
+  readonly descending: boolean;
+  readonly color?: string;
+}
+
+/** Column format of Text to Columns; the dates name the order of day, month and year. */
+export type SplitFormat = 'general' | 'text' | 'dmy' | 'mdy' | 'ymd' | 'skip';
+
+export interface TextSplit {
+  /** Every character separates columns. */
+  readonly delimiters: string;
+  readonly mergeDelimiters: boolean;
+  readonly quote: string;
+  /** Character positions where a column starts. Fixed width when not `null`. */
+  readonly breaks: readonly number[] | null;
+  readonly formats: readonly SplitFormat[];
+}
+
+export interface SplitPreview {
+  readonly rows: readonly (readonly string[])[];
+  readonly columns: number;
+  /** Number of filled cells the result would replace. */
+  readonly replaced: number;
+}
+
+export interface SubtotalOptions {
+  readonly groupCol: number;
+  /** First argument of `SUBTOTAL`. */
+  readonly function: number;
+  /** Without columns, existing subtotals are only removed. */
+  readonly cols: readonly number[];
+  readonly replace: boolean;
+  /** `{}` stands for the value of the group. */
+  readonly groupLabel: string;
+  readonly grandLabel: string;
 }
 
 export interface SelectionRenderState {
@@ -531,6 +673,14 @@ export interface SheetBackend {
     dpr: number,
   ): Uint8Array;
 
+  /** Reads a number typed in the language of the grid. */
+  parseNumber?(text: string): number | null;
+  /**
+   * Changes `input` so that the formula in `formula` gives `goal`. Returns the new input, or `null`
+   * when there is none; then nothing changes.
+   */
+  goalSeek?(sheet: number, formula: CellCoord, goal: number, input: CellCoord): number | null;
+
   undo(nowMs?: number): boolean;
   redo(nowMs?: number): boolean;
 
@@ -552,8 +702,27 @@ export interface SheetBackend {
 
   /** Runs several edits as one Undo step. */
   batch(edits: () => void): void;
-  /** Copies `source` over `target`, repeating it and shifting relative references. */
-  fillRange(sheet: number, source: CellRange, target: CellRange, nowMs?: number): void;
+  /** Continues `source` over the rest of `target`; formulas shift. Without `mode` it is repeated. */
+  fillRange(sheet: number, source: CellRange, target: CellRange, nowMs?: number, mode?: FillMode): void;
+  /** Fills by a fixed step. A single cell grows until `stop`. Returns the range filled. */
+  fillSteps?(sheet: number, range: CellRange, steps: FillSteps): CellRange;
+  /** Row a double-click on the fill handle of `range` fills to. */
+  fillDownEnd?(sheet: number, range: CellRange): number;
+
+  /** Keeps a copy of the cells for `paste`. Cut cells are moved by it. */
+  copyRange?(sheet: number, range: CellRange, isCut: boolean): void;
+  /**
+   * Pastes `cells`, or what `copyRange` kept when it is `null`, into the selection `target`. The block
+   * repeats when the selection is a multiple of it. Returns the range filled, `null` when nothing was
+   * kept.
+   */
+  paste?(
+    sheet: number,
+    target: CellRange,
+    cells: ParsedClipboardGrid | null,
+    options: PasteOptions,
+  ): CellRange | null;
+  paintFormat?(sourceSheet: number, source: CellRange, sheet: number, target: CellRange): void;
 
   // --- UI & Viewport Layout Contract ---
   setDisplayMode(mode: GridDisplayMode): void;
@@ -569,6 +738,12 @@ export interface SheetBackend {
   renameSheet(sheet: number, newName: string): void;
   deleteSheet(sheet: number): boolean;
   removeSheet?(sheet: number): boolean;
+  /** Copies a sheet and shows the copy. */
+  duplicateSheet?(sheet: number): void;
+  /** `to` counts hidden sheets too. */
+  moveSheet?(sheet: number, to: number): void;
+  setSheetHidden?(sheet: number, hidden: boolean): void;
+  setSheetTabColor?(sheet: number, color: string | null): void;
   subscribeSheetChanges?(listener: (event: BackendSheetChangeNotification) => void): () => void;
 
   getSheetMetrics(sheet: number): SheetLayoutMetrics;
@@ -590,11 +765,16 @@ export interface SheetBackend {
   previewColWidth(sheet: number, col: number, widthPx: number): void;
   autoFitColumn(sheet: number, col: number): number;
   setFreezePanes(sheet: number, frozenRows: number, frozenCols: number): void;
+  /** Rows a filter leaves out stay hidden. */
+  setHidden?(sheet: number, axis: Axis, spans: readonly AxisSpan[], hidden: boolean): void;
+  setAxisSize?(sheet: number, axis: Axis, spans: readonly AxisSpan[], px: number): void;
+  autoFit?(sheet: number, axis: Axis, spans: readonly AxisSpan[]): void;
 
   getCellSnapshot(sheet: number, row: number, col: number): CellSnapshot;
   clearRangeContents(sheet: number, range: CellRange, nowMs?: number): void;
   setRangeStyle(sheet: number, range: CellRange, patch: CellStylePatch, nowMs?: number): void;
-  setCellComment(sheet: number, row: number, col: number, comment: string | null): void;
+  /** `author` signs a new note; a changed one keeps its author. */
+  setCellComment(sheet: number, row: number, col: number, comment: string | null, author?: string): void;
   mergeRange(sheet: number, range: CellRange): boolean;
   unmergeRange(sheet: number, range: CellRange): boolean;
   getMergedRegionAt(sheet: number, row: number, col: number): CellRange | null;
@@ -618,6 +798,30 @@ export interface SheetBackend {
   getColumnSortOrder(sheet: number, col: number): 'asc' | 'desc' | null;
   sortColumn(sheet: number, col: number, direction: 'asc' | 'desc'): void;
 
+  // --- Data commands. Ranges to sort, total or remove rows from exclude the header row. ---
+  getFilterColumnKind?(sheet: number, col: number): ColumnKind;
+  getFilterCondition?(sheet: number, col: number): FilterCondition | null;
+  setFilterCondition?(sheet: number, col: number, condition: FilterCondition): void;
+  /** Shows every row and keeps the filter buttons. */
+  clearFilters?(sheet: number): void;
+  /** Tests the rows again after their cells have changed. */
+  reapplyFilters?(sheet: number): void;
+  /** The filled block around a cell. */
+  getCurrentRegion?(sheet: number, row: number, col: number): CellRange;
+  describeData?(sheet: number, range: CellRange): DataDescription;
+  sortRange?(sheet: number, range: CellRange, levels: readonly SortLevel[], matchCase?: boolean): void;
+  /** Removes rows that repeat an earlier one in `cols` and returns how many. */
+  removeDuplicates?(sheet: number, range: CellRange, cols: readonly number[]): number;
+  previewTextSplit?(
+    sheet: number,
+    source: CellRange,
+    split: TextSplit,
+    target: CellCoord,
+    rows: number,
+  ): SplitPreview;
+  splitText?(sheet: number, source: CellRange, split: TextSplit, target: CellCoord): void;
+  addSubtotals?(sheet: number, range: CellRange, options: SubtotalOptions): void;
+
   findMatches(sheet: number, query: string, matchCase?: boolean): readonly CellCoord[];
   replaceMatches(
     sheet: number,
@@ -633,6 +837,49 @@ export interface SheetBackend {
   setFindHighlights(state: FindMatchState): void;
 
   getPrintSheetSnapshot(sheet: number, workbookTitle?: string): PrintSheetSnapshot;
+
+  // --- Rules and links of a sheet. A range that ends at Excel's last row or column stays open-ended ---
+  /** Rules with their formulas written for `at`, or for their first cell when `at` is outside them. */
+  listDataValidations?(sheet: number, at: CellCoord): readonly DataValidation[];
+  getDataValidationAt?(sheet: number, row: number, col: number): DataValidation | null;
+  /**
+   * Gives `ranges` a rule in place of the ones they had; `null` leaves them without. The formulas are
+   * written for the cell `at`.
+   */
+  setDataValidation?(
+    sheet: number,
+    ranges: readonly CellRange[],
+    rule: DataValidationRule | null,
+    at: CellCoord,
+  ): void;
+  /** What to tell the user when `input` breaks the rule of the cell, otherwise `null`. */
+  validateInput?(sheet: number, row: number, col: number, input: string): ValidationAlert | null;
+  /** Entries of the dropdown of a cell, `null` when it has none. */
+  getValidationList?(sheet: number, row: number, col: number): readonly ValidationListItem[] | null;
+
+  /** The conditional format applied first comes first. */
+  listConditionalFormats?(sheet: number, at: CellCoord): readonly ConditionalFormat[];
+  /** Replaces the conditional format `id`, or adds one above the others for `null`. Returns its id. */
+  setConditionalFormat?(
+    sheet: number,
+    id: string | null,
+    ranges: readonly CellRange[],
+    rule: ConditionalFormatRule,
+    at: CellCoord,
+  ): string;
+  removeConditionalFormat?(sheet: number, id: string): void;
+  orderConditionalFormats?(sheet: number, ids: readonly string[]): void;
+  clearConditionalFormats?(sheet: number, ranges: readonly CellRange[]): void;
+
+  listHyperlinks?(sheet: number): readonly CellHyperlink[];
+  /** The link of a cell: its own one, or that of a `HYPERLINK` formula. */
+  getHyperlink?(sheet: number, row: number, col: number): HyperlinkTarget | null;
+  /** `null` removes the link of the cell. */
+  setHyperlink?(sheet: number, row: number, col: number, link: HyperlinkTarget | null): void;
+
+  listDefinedNames?(): readonly DefinedName[];
+  /** `sheet` limits the name to one sheet. An empty formula removes the name. */
+  setDefinedName?(sheet: number | null, name: string, formula: string, comment?: string): void;
 }
 
 /* ============================================================================
@@ -654,6 +901,9 @@ export interface SheetEdit {
     | 'size'
     | 'sort'
     | 'filter'
+    | 'rule'
+    | 'hyperlink'
+    | 'name'
     | 'sheet'
     | 'undo'
     | 'redo'
@@ -713,8 +963,12 @@ const EDIT_METHODS: EditMethods = {
     col,
     range,
   }),
+  paste: ([sheetIndex], range) =>
+    range && { kind: 'paste', sheetIndex, row: range.startRow, col: range.startCol, range },
+  paintFormat: ([, , sheetIndex, range]) => ({ kind: 'style', sheetIndex, range }),
   setCellComment: ([sheetIndex, row, col]) => ({ kind: 'comment', sheetIndex, row, col }),
   fillRange: ([sheetIndex, , range]) => ({ kind: 'fill', sheetIndex, range }),
+  fillSteps: ([sheetIndex], range) => ({ kind: 'fill', sheetIndex, range }),
   clearRangeContents: editOfRange('clear'),
   setRangeStyle: editOfRange('style'),
   replaceMatches: ([sheetIndex, , , , target], count) =>
@@ -729,11 +983,38 @@ const EDIT_METHODS: EditMethods = {
   setRowHeight: editOf('size'),
   setColWidth: editOf('size'),
   autoFitColumn: editOf('size'),
+  goalSeek: ([sheetIndex, , , input], found) =>
+    found === null ? null : { kind: 'cell-input', sheetIndex, ...input },
+  setHidden: editOf('size'),
+  setAxisSize: editOf('size'),
+  autoFit: editOf('size'),
   sortColumn: editOf('sort'),
   setAutoFilterRange: editOf('filter'),
   applyColumnFilter: editOf('filter'),
+  setFilterCondition: editOf('filter'),
+  clearFilters: editOf('filter'),
+  reapplyFilters: editOf('filter'),
+  sortRange: editOfRange('sort'),
+  removeDuplicates: ([sheetIndex, range], removed) =>
+    removed > 0 ? { kind: 'structure', sheetIndex, range } : null,
+  splitText: editOfRange('paste'),
+  addSubtotals: editOfRange('structure'),
+  setDataValidation: editOf('rule'),
+  setConditionalFormat: editOf('rule'),
+  removeConditionalFormat: editOf('rule'),
+  orderConditionalFormats: editOf('rule'),
+  clearConditionalFormats: editOf('rule'),
+  setHyperlink: ([sheetIndex, row, col]) => ({ kind: 'hyperlink', sheetIndex, row, col }),
+  setDefinedName: ([sheet], _result, b) => ({
+    kind: 'name',
+    sheetIndex: sheet ?? b.getActiveSheetIndex(),
+  }),
   addSheet: (_args, sheetIndex) => ({ kind: 'sheet', sheetIndex }),
   renameSheet: editOf('sheet'),
+  duplicateSheet: editOf('sheet'),
+  moveSheet: editOf('sheet'),
+  setSheetHidden: editOf('sheet'),
+  setSheetTabColor: editOf('sheet'),
   deleteSheet: (_args, done, b) => editOfWorkbook('sheet')(_args, done, b),
   undo: editOfWorkbook('undo'),
   redo: editOfWorkbook('redo'),
@@ -862,15 +1143,24 @@ export interface WasmWorkbookEngineInstance {
   set_row_height(sheet: number, row: number, px: number, nowMs: number): void;
   set_col_width(sheet: number, col: number, px: number, nowMs: number): void;
   auto_fit_col(sheet: number, col: number, nowMs: number): number;
+  set_hidden(sheet: number, cols: boolean, spans: FlatCells, hidden: boolean, nowMs: number): void;
+  set_axis_size(sheet: number, cols: boolean, spans: FlatCells, px: number, nowMs: number): void;
+  auto_fit(sheet: number, cols: boolean, spans: FlatCells, nowMs: number): void;
   set_freeze(sheet: number, rows: number, cols: number, nowMs: number): void;
 
   sheet_ids(): Uint16Array;
+  active_sheet(): number;
+  set_active_sheet(sheet: number): void;
   sheet_names(): string[];
   sheet_tab_colors(): Uint32Array;
   sheet_hidden_flags(): Uint8Array;
   add_sheet(name?: string): number;
   rename_sheet(sheet: number, newName: string): void;
   delete_sheet(sheet: number): boolean;
+  duplicate_sheet(sheet: number, nowMs: number): number;
+  move_sheet(sheet: number, to: number, nowMs: number): void;
+  set_sheet_hidden(sheet: number, hidden: boolean, nowMs: number): void;
+  set_sheet_tab_color(sheet: number, argb: number | null | undefined, nowMs: number): void;
 
   used_bounds(sheet: number): Uint32Array;
   cell_snapshot(sheet: number, row: number, col: number): string;
@@ -893,12 +1183,59 @@ export interface WasmWorkbookEngineInstance {
   delete_cols(sheet: number, atCol: number, count: number, nowMs: number): void;
   clear_range(sheet: number, range: FlatCells, nowMs: number): void;
   apply_styles(sheet: number, patches: string, nowMs: number): void;
-  fill_range(sheet: number, source: FlatCells, target: FlatCells, nowMs: number): void;
+  fill_range(
+    sheet: number,
+    source: FlatCells,
+    target: FlatCells,
+    mode: string,
+    nowMs: number,
+  ): void;
+  fill_steps(
+    sheet: number,
+    range: FlatCells,
+    alongRows: boolean,
+    kind: string,
+    step: string,
+    stop: string,
+    nowMs: number,
+  ): Uint32Array;
+  fill_down_end(sheet: number, range: FlatCells): number;
+  copy_range(sheet: number, range: FlatCells, isCut: boolean): void;
+  paste(
+    sheet: number,
+    target: FlatCells,
+    what: string,
+    operation: string,
+    skipBlanks: boolean,
+    transpose: boolean,
+    nowMs: number,
+  ): Uint32Array;
+  paste_cells(
+    sheet: number,
+    target: FlatCells,
+    origin: FlatCells,
+    tsv: string,
+    styles: string,
+    merges: FlatCells,
+    what: string,
+    operation: string,
+    skipBlanks: boolean,
+    transpose: boolean,
+    nowMs: number,
+  ): Uint32Array;
+  paint_format(
+    sourceSheet: number,
+    source: FlatCells,
+    sheet: number,
+    target: FlatCells,
+    nowMs: number,
+  ): void;
   set_comment(
     sheet: number,
     row: number,
     col: number,
     text: string | null | undefined,
+    author: string | undefined,
     nowMs: number,
   ): void;
   merge(sheet: number, range: FlatCells, nowMs: number): boolean;
@@ -916,15 +1253,57 @@ export interface WasmWorkbookEngineInstance {
   ): void;
   is_column_filtered(sheet: number, col: number): boolean;
   column_sort_order(sheet: number, col: number): number;
-  data_row_span(sheet: number): Uint32Array;
-  reorder_rows(
+  filter_column_kind(sheet: number, col: number): string;
+  filter_condition(sheet: number, col: number): string;
+  set_filter_condition(sheet: number, col: number, rules: string[], any: boolean, nowMs: number): void;
+  clear_filters(sheet: number, nowMs: number): void;
+  reapply_filter(sheet: number, nowMs: number): void;
+  current_region(sheet: number, row: number, col: number): Uint32Array;
+  describe_data(sheet: number, range: FlatCells): string;
+  sort_texts(sheet: number, range: FlatCells, cols: FlatCells): string[];
+  sort_range(
     sheet: number,
-    order: FlatCells,
-    sortCol: number,
-    ascending: boolean,
+    range: FlatCells,
+    levels: FlatCells,
+    ranks: FlatCells,
+    nowMs: number,
+  ): void;
+  remove_duplicates(sheet: number, range: FlatCells, cols: FlatCells, nowMs: number): number;
+  split_preview(
+    sheet: number,
+    source: FlatCells,
+    delimiters: string,
+    merge: boolean,
+    quote: string | null | undefined,
+    breaks: FlatCells | null | undefined,
+    formats: readonly string[],
+    target: FlatCells,
+    limit: number,
+  ): string;
+  split_text(
+    sheet: number,
+    source: FlatCells,
+    delimiters: string,
+    merge: boolean,
+    quote: string | null | undefined,
+    breaks: FlatCells | null | undefined,
+    formats: readonly string[],
+    target: FlatCells,
+    nowMs: number,
+  ): void;
+  add_subtotals(
+    sheet: number,
+    range: FlatCells,
+    groupCol: number,
+    fn: number,
+    cols: FlatCells,
+    replace: boolean,
+    labels: string[],
     nowMs: number,
   ): void;
   find(sheet: number, query: string, matchCase: boolean): Uint32Array;
+  parse_number(text: string): number | undefined;
+  goal_seek(sheet: number, formula: FlatCells, goal: number, input: FlatCells, nowMs: number): number | undefined;
   replace(
     sheet: number,
     cells: FlatCells,
@@ -933,6 +1312,42 @@ export interface WasmWorkbookEngineInstance {
     matchCase: boolean,
     nowMs: number,
   ): number;
+
+  data_validations(sheet: number, row: number, col: number): string;
+  set_data_validation(
+    sheet: number,
+    ranges: FlatCells,
+    fields: string[],
+    row: number,
+    col: number,
+    nowMs: number,
+  ): void;
+  validate_input(sheet: number, row: number, col: number, input: string): string | undefined;
+  validation_list(sheet: number, row: number, col: number): string | undefined;
+  conditional_formats(sheet: number, row: number, col: number): string;
+  set_conditional_format(
+    sheet: number,
+    id: string,
+    ranges: FlatCells,
+    fields: string[],
+    row: number,
+    col: number,
+    nowMs: number,
+  ): string;
+  remove_conditional_format(sheet: number, id: string, nowMs: number): void;
+  order_conditional_formats(sheet: number, ids: string[], nowMs: number): void;
+  clear_conditional_formats(sheet: number, ranges: FlatCells, nowMs: number): void;
+  hyperlinks(sheet: number): string;
+  hyperlink_at(sheet: number, row: number, col: number): string;
+  set_hyperlink(sheet: number, row: number, col: number, fields: string[], nowMs: number): void;
+  defined_names(): string;
+  set_defined_name(
+    sheet: number | null | undefined,
+    name: string,
+    formula: string,
+    comment: string,
+    nowMs: number,
+  ): void;
 
   undo(nowMs: number): boolean;
   redo(nowMs: number): boolean;
@@ -953,7 +1368,6 @@ export interface WasmWorkbookEngineStatic {
     delta: Uint8Array,
     nowMs: number,
   ): WasmWorkbookEngineInstance;
-  shift_formula(formula: string, rows: number, cols: number): string;
 }
 
 export interface WasmModuleBinding {
@@ -1064,7 +1478,7 @@ function encodeStylePatch(range: CellRange, patch: EncodableStyle): string {
   put('va', patch.vAlign);
   put('wrap', patch.wrap);
   put('indent', patch.indent);
-  put('fmt', patch.numberFormat);
+  put('fmt', patch.numberFormatCode ?? patch.numberFormat);
   put('check', patch.checkbox);
   putEdge('bt', patch.borders?.top);
   putEdge('br', patch.borders?.right);
@@ -1073,8 +1487,10 @@ function encodeStylePatch(range: CellRange, patch: EncodableStyle): string {
   return fields.join('\t');
 }
 
-/** Excel's ascending order: numbers, text, FALSE/TRUE, errors. Blanks stay last either way. */
-const SORT_RANK = { number: 0, text: 1, boolean: 2, error: 3, empty: 4 } as const;
+const SORT_BY = { value: 0, fill: 1, font: 2 } as const;
+
+const splitArguments = (split: TextSplit) =>
+  [split.delimiters, split.mergeDelimiters, split.quote || null, split.breaks && [...split.breaks], [...split.formats]] as const;
 
 /**
  * Production backend on top of `@rspreadsheet/wasm`. The Rust engine holds the only copy of the
@@ -1193,10 +1609,9 @@ export class WasmBackendAdapter implements SheetBackend {
     this.syncPlugins(next);
     this.readTabs(next);
     for (const tab of this.tabs) this.fitGrid(next, tab.index);
-    this.activeIndex = Math.max(
-      0,
-      this.tabs.findIndex((t) => !t.hidden),
-    );
+    const lastOpen = this.tabs[next.active_sheet()];
+    const shown = lastOpen && !lastOpen.hidden ? lastOpen : this.tabs.find((t) => !t.hidden);
+    this.activeIndex = shown?.index ?? 0;
     this.pushSelection(next);
     this.pushPeers(next);
     this.emitSheetChange('load');
@@ -1280,6 +1695,7 @@ export class WasmBackendAdapter implements SheetBackend {
 
   async saveXlsx(): Promise<Uint8Array> {
     await this.init();
+    this.engine!.set_active_sheet(this.activeIndex);
     return this.engine!.save_xlsx();
   }
 
@@ -1343,12 +1759,103 @@ export class WasmBackendAdapter implements SheetBackend {
     }
   }
 
-  fillRange(sheet: number, source: CellRange, target: CellRange, nowMs = Date.now()): void {
+  fillRange(
+    sheet: number,
+    source: CellRange,
+    target: CellRange,
+    nowMs = Date.now(),
+    mode: FillMode = 'copy',
+  ): void {
     this.edit((e) => {
-      e.fill_range(sheet, flattenRange(source), flattenRange(target), nowMs);
+      e.fill_range(sheet, flattenRange(source), flattenRange(target), mode, nowMs);
       const r = normalizeRange(target);
       this.growGrid(e, sheet, r.endRow, r.endCol);
     }, undefined);
+  }
+
+  fillSteps(sheet: number, range: CellRange, { alongRows, kind, step, stop }: FillSteps): CellRange {
+    return this.edit(
+      (e) =>
+        this.filled(
+          e,
+          sheet,
+          e.fill_steps(sheet, flattenRange(range), alongRows, kind, step, stop, Date.now()),
+        ) ?? range,
+      range,
+    );
+  }
+
+  fillDownEnd(sheet: number, range: CellRange): number {
+    return this.engine?.fill_down_end(sheet, flattenRange(range)) ?? range.endRow;
+  }
+
+  /** The range an edit reports to have filled, with blank cells kept available past it. */
+  private filled(
+    engine: WasmWorkbookEngineInstance,
+    sheet: number,
+    flat: Uint32Array,
+  ): CellRange | null {
+    const range = rangesFromFlat(flat)[0];
+    if (range) this.growGrid(engine, sheet, range.endRow, range.endCol);
+    return range ?? null;
+  }
+
+  copyRange(sheet: number, range: CellRange, isCut: boolean): void {
+    this.engine?.copy_range(sheet, flattenRange(range), isCut);
+  }
+
+  paste(
+    sheet: number,
+    target: CellRange,
+    cells: ParsedClipboardGrid | null,
+    { what, operation, skipBlanks, transpose }: PasteOptions,
+    nowMs = Date.now(),
+  ): CellRange | null {
+    const at = flattenRange(target);
+    const how = [what, operation, skipBlanks, transpose, nowMs] as const;
+    return this.edit((e) => {
+      if (!cells) return this.filled(e, sheet, e.paste(sheet, at, ...how));
+      const pastesFormulas = what === 'all' || what === 'formulas' || what === 'all-but-borders';
+      const lines: string[] = [];
+      const styles: string[] = [];
+      cells.cells.forEach((row, r) => {
+        const fields = row.map((cell, c) => {
+          if (cell.style) {
+            const place = { startRow: r, startCol: c, endRow: r, endCol: c };
+            styles.push(encodeStylePatch(place, cell.style));
+          }
+          return escapeTsvField(pastesFormulas ? cell.inputText : (cell.shownInput ?? cell.inputText));
+        });
+        lines.push(fields.join('\t'));
+      });
+      const merges = cells.merges.flatMap((m) => [
+        m.rowOffset,
+        m.colOffset,
+        m.rowOffset + m.rowSpan - 1,
+        m.colOffset + m.colSpan - 1,
+      ]);
+      const origin = cells.sourceOrigin ?? { row: at[0]!, col: at[1]! };
+      return this.filled(
+        e,
+        sheet,
+        e.paste_cells(
+          sheet,
+          at,
+          [origin.row, origin.col],
+          lines.join('\r\n'),
+          styles.join('\n'),
+          merges,
+          ...how,
+        ),
+      );
+    }, target);
+  }
+
+  paintFormat(sourceSheet: number, source: CellRange, sheet: number, target: CellRange): void {
+    this.edit(
+      (e) => e.paint_format(sourceSheet, flattenRange(source), sheet, flattenRange(target), Date.now()),
+      undefined,
+    );
   }
 
   clearRangeContents(sheet: number, range: CellRange, nowMs = Date.now()): void {
@@ -1364,8 +1871,140 @@ export class WasmBackendAdapter implements SheetBackend {
     this.edit((e) => e.apply_styles(sheet, encodeStylePatch(range, patch), nowMs), undefined);
   }
 
-  setCellComment(sheet: number, row: number, col: number, comment: string | null): void {
-    this.edit((e) => e.set_comment(sheet, row, col, comment, Date.now()), undefined);
+  parseNumber(text: string): number | null {
+    return this.requireEngine().parse_number(text) ?? null;
+  }
+
+  goalSeek(sheet: number, formula: CellCoord, goal: number, input: CellCoord): number | null {
+    return this.edit(
+      (e) => e.goal_seek(sheet, [formula.row, formula.col], goal, [input.row, input.col], Date.now()) ?? null,
+      null,
+    );
+  }
+
+  setCellComment(
+    sheet: number,
+    row: number,
+    col: number,
+    comment: string | null,
+    author?: string,
+  ): void {
+    this.edit((e) => e.set_comment(sheet, row, col, comment, author, Date.now()), undefined);
+  }
+
+  /* ------------------------------------------------------------------------
+   * Rules and links
+   * ------------------------------------------------------------------------ */
+
+  /** Reads JSON from the engine, `none` until it is there. Kept until the next edit. */
+  private readJson<T>(
+    key: string,
+    read: (engine: WasmWorkbookEngineInstance) => string | undefined,
+    none: T,
+  ): T {
+    const engine = this.engine;
+    if (!engine) return none;
+    return this.cached(key, () => {
+      const json = read(engine);
+      return json === undefined ? none : (JSON.parse(json) as T);
+    });
+  }
+
+  listDataValidations(sheet: number, at: CellCoord): readonly DataValidation[] {
+    return this.readJson(
+      `validations:${sheet}:${at.row}:${at.col}`,
+      (e) => e.data_validations(sheet, at.row, at.col),
+      [],
+    );
+  }
+
+  getDataValidationAt(sheet: number, row: number, col: number): DataValidation | null {
+    const rules = this.listDataValidations(sheet, { row: 0, col: 0 });
+    return rules.find((rule) => rule.ranges.some((r) => cellInRange(row, col, r))) ?? null;
+  }
+
+  setDataValidation(
+    sheet: number,
+    ranges: readonly CellRange[],
+    rule: DataValidationRule | null,
+    at: CellCoord,
+  ): void {
+    const flat = ranges.flatMap(flattenRange);
+    this.edit(
+      (e) => e.set_data_validation(sheet, flat, encodeFields(rule), at.row, at.col, Date.now()),
+      undefined,
+    );
+  }
+
+  validateInput(sheet: number, row: number, col: number, input: string): ValidationAlert | null {
+    const alert = this.engine?.validate_input(sheet, row, col, input);
+    return alert === undefined ? null : (JSON.parse(alert) as ValidationAlert);
+  }
+
+  getValidationList(sheet: number, row: number, col: number): readonly ValidationListItem[] | null {
+    return this.readJson(
+      `validation-list:${sheet}:${row}:${col}`,
+      (e) => e.validation_list(sheet, row, col),
+      null,
+    );
+  }
+
+  listConditionalFormats(sheet: number, at: CellCoord): readonly ConditionalFormat[] {
+    return this.readJson(
+      `formats:${sheet}:${at.row}:${at.col}`,
+      (e) => e.conditional_formats(sheet, at.row, at.col),
+      [],
+    );
+  }
+
+  setConditionalFormat(
+    sheet: number,
+    id: string | null,
+    ranges: readonly CellRange[],
+    rule: ConditionalFormatRule,
+    at: CellCoord,
+  ): string {
+    const flat = ranges.flatMap(flattenRange);
+    return this.edit(
+      (e) => e.set_conditional_format(sheet, id ?? '', flat, encodeFields(rule), at.row, at.col, Date.now()),
+      '',
+    );
+  }
+
+  removeConditionalFormat(sheet: number, id: string): void {
+    this.edit((e) => e.remove_conditional_format(sheet, id, Date.now()), undefined);
+  }
+
+  orderConditionalFormats(sheet: number, ids: readonly string[]): void {
+    this.edit((e) => e.order_conditional_formats(sheet, [...ids], Date.now()), undefined);
+  }
+
+  clearConditionalFormats(sheet: number, ranges: readonly CellRange[]): void {
+    this.edit(
+      (e) => e.clear_conditional_formats(sheet, ranges.flatMap(flattenRange), Date.now()),
+      undefined,
+    );
+  }
+
+  listHyperlinks(sheet: number): readonly CellHyperlink[] {
+    return this.readJson(`hyperlinks:${sheet}`, (e) => e.hyperlinks(sheet), []);
+  }
+
+  getHyperlink(sheet: number, row: number, col: number): HyperlinkTarget | null {
+    const json = this.engine?.hyperlink_at(sheet, row, col);
+    return json ? (JSON.parse(json) as HyperlinkTarget) : null;
+  }
+
+  setHyperlink(sheet: number, row: number, col: number, link: HyperlinkTarget | null): void {
+    this.edit((e) => e.set_hyperlink(sheet, row, col, encodeFields(link), Date.now()), undefined);
+  }
+
+  listDefinedNames(): readonly DefinedName[] {
+    return this.readJson('names', (e) => e.defined_names(), []);
+  }
+
+  setDefinedName(sheet: number | null, name: string, formula: string, comment = ''): void {
+    this.edit((e) => e.set_defined_name(sheet, name, formula, comment, Date.now()), undefined);
   }
 
   mergeRange(sheet: number, range: CellRange): boolean {
@@ -1383,63 +2022,8 @@ export class WasmBackendAdapter implements SheetBackend {
     parsed: ParsedClipboardGrid,
     nowMs = Date.now(),
   ): CellRange {
-    const rowCount = Math.min(parsed.rowCount, EXCEL_MAX_ROWS - startRow);
-    const colCount = Math.min(parsed.colCount, EXCEL_MAX_COLS - startCol);
-    const target: CellRange = {
-      startRow,
-      startCol,
-      endRow: startRow + Math.max(1, rowCount) - 1,
-      endCol: startCol + Math.max(1, colCount) - 1,
-    };
-    if (rowCount <= 0 || colCount <= 0) return target;
-
-    this.edit((e) => {
-      const origin = parsed.sourceOrigin;
-      const lines: string[] = [];
-      const styles: string[] = [];
-      for (let r = 0; r < rowCount; r++) {
-        const fields: string[] = [];
-        for (let c = 0; c < colCount; c++) {
-          const cell = parsed.cells[r]?.[c];
-          const input = cell?.inputText ?? '';
-          fields.push(
-            escapeTsvField(
-              origin && input.startsWith('=')
-                ? this.binding!.WorkbookEngine.shift_formula(
-                    input,
-                    startRow - origin.row,
-                    startCol - origin.col,
-                  )
-                : input,
-            ),
-          );
-          if (cell?.style) {
-            const [row, col] = [startRow + r, startCol + c];
-            const at = { startRow: row, startCol: col, endRow: row, endCol: col };
-            styles.push(encodeStylePatch(at, cell.style));
-          }
-        }
-        lines.push(fields.join('\t'));
-      }
-
-      e.begin_edit_group();
-      try {
-        e.unmerge(sheet, flattenRange(target), nowMs);
-        e.apply_batch_tsv(sheet, startRow, startCol, lines.join('\r\n'), nowMs);
-        if (styles.length > 0) e.apply_styles(sheet, styles.join('\n'), nowMs);
-        for (const m of parsed.merges) {
-          const top = startRow + m.rowOffset;
-          const left = startCol + m.colOffset;
-          const bottom = Math.min(target.endRow, top + m.rowSpan - 1);
-          const right = Math.min(target.endCol, left + m.colSpan - 1);
-          if (top <= bottom && left <= right) e.merge(sheet, [top, left, bottom, right], nowMs);
-        }
-      } finally {
-        e.end_edit_group();
-      }
-      this.growGrid(e, sheet, target.endRow, target.endCol);
-    }, undefined);
-    return target;
+    const at = { startRow, startCol, endRow: startRow, endCol: startCol };
+    return this.paste(sheet, at, parsed, PASTE_ALL, nowMs) ?? at;
   }
 
   undo(nowMs = Date.now()): boolean {
@@ -1696,6 +2280,35 @@ export class WasmBackendAdapter implements SheetBackend {
     return this.deleteSheet(sheet);
   }
 
+  duplicateSheet(sheet: number): void {
+    this.editSheets((e) => {
+      const copy = e.duplicate_sheet(sheet, Date.now());
+      this.readTabs(e);
+      this.activeIndex = copy;
+    });
+  }
+
+  moveSheet(sheet: number, to: number): void {
+    this.editSheets((e) => e.move_sheet(sheet, to, Date.now()));
+  }
+
+  setSheetHidden(sheet: number, hidden: boolean): void {
+    this.editSheets((e) => e.set_sheet_hidden(sheet, hidden, Date.now()));
+  }
+
+  setSheetTabColor(sheet: number, color: string | null): void {
+    const argb = color === null ? undefined : cssColorToArgb(color);
+    this.editSheets((e) => e.set_sheet_tab_color(sheet, argb, Date.now()));
+  }
+
+  private editSheets(run: (engine: WasmWorkbookEngineInstance) => void): void {
+    this.edit((e) => {
+      const before = JSON.stringify(this.tabs);
+      run(e);
+      this.refreshTabs(e, before);
+    }, undefined);
+  }
+
   subscribeSheetChanges(listener: (event: BackendSheetChangeNotification) => void): () => void {
     this.sheetListeners.add(listener);
     return () => {
@@ -1723,18 +2336,19 @@ export class WasmBackendAdapter implements SheetBackend {
     this.cache.clear();
   }
 
-  /** Stays on the same worksheet after others were added or removed around it. */
+  /** Stays on the same worksheet, or the closest visible one once it is hidden or gone. */
   private keepActive(id: number | undefined): void {
     const same = this.tabs.findIndex((t) => t.id === id);
-    const usable = (i: number): boolean => this.tabs[i] !== undefined && !this.tabs[i]!.hidden;
-    let next = same >= 0 ? same : Math.min(this.activeIndex, this.tabs.length - 1);
-    if (same < 0 && !usable(next)) next = this.tabs.findIndex((t) => !t.hidden);
-    this.activeIndex = Math.max(0, next);
+    const near = same >= 0 ? same : Math.min(this.activeIndex, this.tabs.length - 1);
+    const after = this.tabs.findIndex((t, i) => i >= near && !t.hidden);
+    this.activeIndex = Math.max(0, after >= 0 ? after : this.tabs.map((t) => !t.hidden).lastIndexOf(true));
   }
 
   /** Picks up worksheets added, renamed or removed by Undo or by another user. */
-  private refreshTabs(engine: WasmWorkbookEngineInstance): void {
-    const before = JSON.stringify(this.tabs);
+  private refreshTabs(
+    engine: WasmWorkbookEngineInstance,
+    before = JSON.stringify(this.tabs),
+  ): void {
     const activeId = this.tabs[this.activeIndex]?.id;
     this.readTabs(engine);
     this.keepActive(activeId);
@@ -1844,6 +2458,18 @@ export class WasmBackendAdapter implements SheetBackend {
     this.cache.clear();
   }
 
+  setHidden(sheet: number, axis: Axis, spans: readonly AxisSpan[], hidden: boolean): void {
+    this.edit((e) => e.set_hidden(sheet, axis === 'col', spans.flat(), hidden, Date.now()), undefined);
+  }
+
+  setAxisSize(sheet: number, axis: Axis, spans: readonly AxisSpan[], px: number): void {
+    this.edit((e) => e.set_axis_size(sheet, axis === 'col', spans.flat(), px, Date.now()), undefined);
+  }
+
+  autoFit(sheet: number, axis: Axis, spans: readonly AxisSpan[]): void {
+    this.edit((e) => e.auto_fit(sheet, axis === 'col', spans.flat(), Date.now()), undefined);
+  }
+
   autoFitColumn(sheet: number, col: number): number {
     return this.edit(
       (e) => e.auto_fit_col(sheet, col, Date.now()),
@@ -1895,13 +2521,16 @@ export class WasmBackendAdapter implements SheetBackend {
 
   getClipboardBlock(sheet: number, range: CellRange): ClipboardGridBlock {
     const r = this.clipToData(sheet, normalizeRange(range));
-    const rowCount = r.endRow - r.startRow + 1;
+    const lineOf = this.copiedLines(sheet, r);
+    const rowCount = lineOf.size;
     const colCount = r.endCol - r.startCol + 1;
     const cells: ClipboardCellData[][] = Array.from({ length: rowCount }, () =>
       new Array<ClipboardCellData>(colCount).fill(BLANK_CLIPBOARD_CELL),
     );
     for (const snap of this.snapshotRange(sheet, r)) {
-      cells[snap.row - r.startRow]![snap.col - r.startCol] = {
+      const line = lineOf.get(snap.row);
+      if (line === undefined) continue;
+      cells[line]![snap.col - r.startCol] = {
         kind: snap.valueKind,
         rawValue: snap.rawValue,
         displayText: snap.displayText,
@@ -1911,13 +2540,28 @@ export class WasmBackendAdapter implements SheetBackend {
     }
     const merges = this.listMergedRegions(sheet)
       .filter((m) => cellInRange(m.startRow, m.startCol, r) && cellInRange(m.endRow, m.endCol, r))
+      .filter((m) => lineOf.has(m.startRow) && lineOf.has(m.endRow))
       .map((m) => ({
-        rowOffset: m.startRow - r.startRow,
+        rowOffset: lineOf.get(m.startRow)!,
         colOffset: m.startCol - r.startCol,
-        rowSpan: m.endRow - m.startRow + 1,
+        rowSpan: lineOf.get(m.endRow)! - lineOf.get(m.startRow)! + 1,
         colSpan: m.endCol - m.startCol + 1,
       }));
     return { rowCount, colCount, cells, merges, origin: { row: r.startRow, col: r.startCol } };
+  }
+
+  /** Line of the copied block for every row in it. Rows left out by a filter are not copied. */
+  private copiedLines(sheet: number, r: CellRange): Map<number, number> {
+    const filter = this.getAutoFilterRange(sheet);
+    let filtering = false;
+    for (let col = filter?.startCol ?? 1; col <= (filter?.endCol ?? 0); col++) {
+      filtering ||= this.isColumnFiltered(sheet, col);
+    }
+    const lines = new Map<number, number>();
+    for (let row = r.startRow; row <= r.endRow; row++) {
+      if (!filtering || !this.isRowHidden(sheet, row)) lines.set(row, lines.size);
+    }
+    return lines;
   }
 
   /** Whole rows and columns are copied up to the last cell in use instead of the grid's end. */
@@ -1977,32 +2621,112 @@ export class WasmBackendAdapter implements SheetBackend {
     return order === 0 ? null : order > 0 ? 'asc' : 'desc';
   }
 
+  /** Sorts the filter range, or the cells in use, below its first row. */
   sortColumn(sheet: number, col: number, direction: 'asc' | 'desc'): void {
+    const { row: endRow, col: endCol } = this.getLastUsedCell(sheet);
+    const table = this.getAutoFilterRange(sheet) ?? { startRow: 0, startCol: 0, endRow, endCol };
+    if (table.endRow === table.startRow) return;
+    this.sortRange(sheet, { ...table, startRow: table.startRow + 1 }, [
+      { col, by: 'value', descending: direction === 'desc' },
+    ]);
+  }
+
+  getFilterColumnKind(sheet: number, col: number): ColumnKind {
+    return (this.engine?.filter_column_kind(sheet, col) ?? 'text') as ColumnKind;
+  }
+
+  getFilterCondition(sheet: number, col: number): FilterCondition | null {
+    const json = this.engine?.filter_condition(sheet, col);
+    return json ? (JSON.parse(json) as FilterCondition) : null;
+  }
+
+  setFilterCondition(sheet: number, col: number, { any, rules }: FilterCondition): void {
+    const lines = rules.map(({ op, value }) => `${op}\t${value}`);
+    this.edit((e) => e.set_filter_condition(sheet, col, lines, any, Date.now()), undefined);
+  }
+
+  clearFilters(sheet: number): void {
+    this.edit((e) => e.clear_filters(sheet, Date.now()), undefined);
+  }
+
+  reapplyFilters(sheet: number): void {
+    this.edit((e) => e.reapply_filter(sheet, Date.now()), undefined);
+  }
+
+  getCurrentRegion(sheet: number, row: number, col: number): CellRange {
+    const flat = this.engine?.current_region(sheet, row, col) ?? [row, col, row, col];
+    return rangesFromFlat(flat)[0]!;
+  }
+
+  describeData(sheet: number, range: CellRange): DataDescription {
+    if (!this.engine) return { hasHeader: false, columns: [] };
+    return JSON.parse(this.engine.describe_data(sheet, flattenRange(range))) as DataDescription;
+  }
+
+  sortRange(sheet: number, range: CellRange, levels: readonly SortLevel[], matchCase = false): void {
     this.edit((e) => {
-      const [first, last] = e.data_row_span(sheet);
-      if (first === undefined || last === undefined) return;
-      const keys = new Map(
-        this.snapshotRange(sheet, { startRow: first, startCol: col, endRow: last, endCol: col })
-          .filter((s) => s.valueKind !== 'empty')
-          .map((s) => [s.row, s]),
-      );
-      const { compare } = new Intl.Collator(this.localeId);
-      const sign = direction === 'asc' ? 1 : -1;
-      const order = Array.from({ length: last - first + 1 }, (_, i) => first + i);
-      order.sort((ra, rb) => {
-        const [a, b] = [keys.get(ra), keys.get(rb)];
-        if (!a || !b) return Number(!a) - Number(!b);
-        const byKind = SORT_RANK[a.valueKind] - SORT_RANK[b.valueKind];
-        if (byKind !== 0) return byKind * sign;
-        return (
-          sign *
-          (a.valueKind === 'text'
-            ? compare(a.displayText, b.displayText)
-            : Number(a.rawValue) - Number(b.rawValue) || 0)
-        );
+      const flat = flattenRange(range);
+      const texts = e.sort_texts(sheet, flat, levels.filter((l) => l.by === 'value').map((l) => l.col));
+      // Only the host knows the alphabet of the user's language.
+      const { compare } = new Intl.Collator(this.localeId, { sensitivity: matchCase ? 'variant' : 'accent' });
+      const order = texts.map((_, i) => i).sort((a, b) => compare(texts[a]!, texts[b]!));
+      const ranks = new Uint32Array(texts.length);
+      order.forEach((id, i) => {
+        const previous = order[i - 1];
+        if (previous === undefined) return;
+        ranks[id] = ranks[previous]! + Number(compare(texts[previous]!, texts[id]!) !== 0);
       });
-      e.reorder_rows(sheet, order, col, direction === 'asc', Date.now());
+      const flatLevels = levels.flatMap(({ col, by, descending, color }) => [
+        col,
+        SORT_BY[by],
+        Number(descending),
+        color ? (cssColorToArgb(color) & 0xffffff) + 1 : 0,
+      ]);
+      e.sort_range(sheet, flat, flatLevels, ranks, Date.now());
     }, undefined);
+  }
+
+  removeDuplicates(sheet: number, range: CellRange, cols: readonly number[]): number {
+    return this.edit((e) => e.remove_duplicates(sheet, flattenRange(range), [...cols], Date.now()), 0);
+  }
+
+  previewTextSplit(
+    sheet: number,
+    source: CellRange,
+    split: TextSplit,
+    target: CellCoord,
+    rows: number,
+  ): SplitPreview {
+    if (!this.engine) return { rows: [], columns: 0, replaced: 0 };
+    return JSON.parse(
+      this.engine.split_preview(sheet, flattenRange(source), ...splitArguments(split), [target.row, target.col], rows),
+    ) as SplitPreview;
+  }
+
+  splitText(sheet: number, source: CellRange, split: TextSplit, target: CellCoord): void {
+    this.edit(
+      (e) =>
+        e.split_text(sheet, flattenRange(source), ...splitArguments(split), [target.row, target.col], Date.now()),
+      undefined,
+    );
+  }
+
+  addSubtotals(sheet: number, range: CellRange, options: SubtotalOptions): void {
+    const { groupCol, cols, replace, groupLabel, grandLabel } = options;
+    this.edit(
+      (e) =>
+        e.add_subtotals(
+          sheet,
+          flattenRange(range),
+          groupCol,
+          options.function,
+          [...cols],
+          replace,
+          [groupLabel, grandLabel],
+          Date.now(),
+        ),
+      undefined,
+    );
   }
 
   findMatches(sheet: number, query: string, matchCase = false): readonly CellCoord[] {

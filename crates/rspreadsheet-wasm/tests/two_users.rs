@@ -57,7 +57,7 @@ fn undoing_an_inserted_row_keeps_a_colleagues_note() {
     let (mut a, mut b) = room();
     a.insert_rows(0, 0, 1, T + 1.0);
     sync(&mut a, &mut b, T + 2.0);
-    b.set_comment_native(0, 0, 3, Some("note".into()), T + 3.0).unwrap();
+    b.set_comment_native(0, 0, 3, Some("note".into()), None, T + 3.0).unwrap();
     sync(&mut a, &mut b, T + 4.0);
     a.undo(T + 5.0);
     sync(&mut a, &mut b, T + 6.0);

@@ -58,6 +58,8 @@ const actions = {
     return backend.listSheets().map(({ name, index }) => ({
       name,
       merges: backend.listMergedRegions(index),
+      formats: backend.listConditionalFormats(index, { row: 0, col: 0 }),
+      validations: backend.listDataValidations(index, { row: 0, col: 0 }),
       cells: Array.from({ length: rows }, (_, r) =>
         Array.from({ length: cols }, (_, c) => backend.getCellSnapshot(index, r, c).displayText),
       ),

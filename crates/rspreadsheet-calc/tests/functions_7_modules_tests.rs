@@ -422,6 +422,7 @@ fn module6_math_stat_wildcards_subtotal_aggregate_and_mmult() {
             size_px: 30,
             explicitly_sized: false,
             hidden: true,
+            hidden_by_hand: false,
             outline_level: 0,
         },
     );

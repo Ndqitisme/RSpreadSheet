@@ -290,7 +290,7 @@ test('dist/tokens.css mirrors LIGHT/DARK tokens, Vietnamese font stack, tabular-
   }
 });
 
-test('All 42 required Lucide SVG icons exist with valid path syntax and safe SVG rendering', () => {
+test('All 52 required Lucide SVG icons exist with valid path syntax and safe SVG rendering', () => {
   const requiredIcons = [
     'bold',
     'italic',
@@ -331,13 +331,23 @@ test('All 42 required Lucide SVG icons exist with valid path syntax and safe SVG
     'check',
     'lock',
     'comment',
+    'eye',
+    'eye-off',
+    'arrow-left',
+    'arrow-right',
     'chart',
+    'list-check',
+    'rule-format',
     'table',
     'settings',
+    'link',
+    'unlink',
+    'external-link',
+    'tag',
   ];
 
-  assert.equal(requiredIcons.length, 42);
-  assert.equal(ICON_NAMES.length, 42);
+  assert.equal(requiredIcons.length, 52);
+  assert.equal(ICON_NAMES.length, 52);
 
   for (const name of requiredIcons) {
     assert.equal(hasIcon(name), true, `Missing required icon "${name}"`);

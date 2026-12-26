@@ -21,6 +21,8 @@ export interface DialogSpec {
    * exception; otherwise the dialog closes.
    */
   submit(): string | void | Promise<string | void>;
+  /** Runs when the user leaves without OK. `false` leaves out the Cancel button. */
+  readonly cancel?: false | (() => void);
   /** A second action, shown on the left. The dialog closes after it. */
   readonly secondary?: { readonly label: string; run(): void };
 }
@@ -118,6 +120,73 @@ export class DialogForm {
     return row;
   }
 
+  /** Fields that `clear` removes, to be added again when the answers above them change. */
+  group(): { readonly form: DialogForm; readonly element: HTMLElement; clear(): void } {
+    const element = document.createElement('div');
+    element.className = 'rs-dialog-form rs-dialog-section';
+    this.body.append(element);
+    return { form: new DialogForm(element), element, clear: () => element.replaceChildren() };
+  }
+
+  /** A button among the fields. */
+  button(label: string, run: () => void): HTMLButtonElement {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'rs-btn rs-btn-secondary';
+    button.textContent = label;
+    button.addEventListener('click', run);
+    this.body.append(button);
+    return button;
+  }
+
+  /** A small table. `head` may hold controls. */
+  table(head: readonly (string | HTMLElement)[], rows: readonly (readonly string[])[]): HTMLTableElement {
+    const wrap = document.createElement('div');
+    wrap.className = 'rs-dialog-table';
+    const table = document.createElement('table');
+    const titles = table.createTHead().insertRow();
+    for (const title of head) {
+      const cell = document.createElement('th');
+      cell.append(title);
+      titles.append(cell);
+    }
+    const body = table.createTBody();
+    for (const row of rows) {
+      const line = body.insertRow();
+      for (const i of head.keys()) line.insertCell().textContent = row[i] ?? '';
+    }
+    wrap.append(table);
+    this.body.append(wrap);
+    return table;
+  }
+
+  /** Fields that depend on others: `build` runs again each time the returned function is called. */
+  section(build: (form: DialogForm) => void): () => void {
+    const part = document.createElement('div');
+    part.className = 'rs-dialog-section';
+    this.body.append(part);
+    const redraw = (): void => {
+      part.replaceChildren();
+      build(new DialogForm(part));
+    };
+    redraw();
+    return redraw;
+  }
+
+  /** Fields the user opens when needed. */
+  fold(label: string, open: boolean, build: (form: DialogForm) => void): void {
+    const fold = document.createElement('details');
+    fold.className = 'rs-dialog-fold';
+    fold.open = open;
+    const caption = document.createElement('summary');
+    caption.textContent = label;
+    const part = document.createElement('div');
+    part.className = 'rs-dialog-section';
+    fold.append(caption, part);
+    this.body.append(fold);
+    build(new DialogForm(part));
+  }
+
   private toggle(type: 'checkbox' | 'radio', label: string, checked: boolean): HTMLInputElement {
     const wrap = document.createElement('label');
     wrap.className = 'rs-check';
@@ -149,6 +218,11 @@ export function showDialog(
     return el;
   };
 
+  const cancel = (): void => {
+    close(true);
+    if (spec.cancel) spec.cancel();
+  };
+
   const scrim = document.createElement('div');
   scrim.className = 'rs-modal-scrim';
   const dialog = document.createElement('div');
@@ -162,7 +236,7 @@ export function showDialog(
   head.className = 'rs-dialog-head';
   const title = document.createElement('span');
   title.textContent = spec.title;
-  const closeX = button('', '', () => close(true));
+  const closeX = button('', '', cancel);
   closeX.title = buttons.close;
   closeX.setAttribute('aria-label', buttons.close);
   closeX.innerHTML = renderIconSvg('x', { size: 16 });
@@ -209,18 +283,19 @@ export function showDialog(
     });
     foot.append(second);
   }
-  foot.append(button('rs-btn-secondary', buttons.cancel, () => close(true)), ok);
+  if (spec.cancel !== false) foot.append(button('rs-btn-secondary', buttons.cancel, cancel));
+  foot.append(ok);
 
   dialog.addEventListener('keydown', (event) => {
     event.stopPropagation();
     if (event.key === 'Escape') {
       event.preventDefault();
-      close(true);
+      cancel();
     } else if (event.key === 'Enter' && !event.isComposing && (event.target as Element).matches('input, select')) {
       event.preventDefault();
       void submit();
     } else if (event.key === 'Tab') {
-      const stops = Array.from(dialog.querySelectorAll<HTMLElement>('button, input, select, textarea')).filter(
+      const stops = Array.from(dialog.querySelectorAll<HTMLElement>('button, input, select, textarea, summary')).filter(
         (el) => !(el as HTMLButtonElement).disabled && el.offsetParent !== null,
       );
       const edge = event.shiftKey ? stops[0] : stops.at(-1);

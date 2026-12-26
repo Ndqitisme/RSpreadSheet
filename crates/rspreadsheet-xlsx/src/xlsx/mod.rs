@@ -17,7 +17,7 @@ pub use metadata::{
 };
 pub use prefix::{ensure_openxml_formula_prefixes, strip_openxml_formula_prefixes};
 pub use reader::read_xlsx_bytes;
-pub use shared_formula::translate_shared_formula;
+pub use shared_formula::{translate_shared_formula, transpose_formula};
 pub use styles::{
     ColorPalette, DEFAULT_OFFICE_THEME_COLORS, ParsedStylesheet, STANDARD_INDEXED_COLORS,
     apply_openxml_tint, parse_styles_xml, write_styles_xml,

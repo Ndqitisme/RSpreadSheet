@@ -28,7 +28,7 @@
  *   [21]     u8  pane (0=TopLeft..3=BottomRight, 0xFF=Global)
  *   [22..24] u16 width_q8 (px * 256)
  * - OverlayCmd (32 bytes stride):
- *   [0]      u8  kind (1=Selection..14=CellFont)
+ *   [0]      u8  kind (1=Selection..15=CellIcon)
  *   [1]      u8  pane (0..3, 0xFF=Global)
  *   [2..4]   u16 flags
  *   [4..20]  f32 x_px, y_px, w_px, h_px
@@ -149,6 +149,8 @@ export const Rsf1OverlayKind = Object.freeze({
   DataBar: 13,
   /** Font of one cell: `colorArgb` = size in 1/100 pt, `label` = family (`''` = UI font), `aux` = cell index. */
   CellFont: 14,
+  /** Icon of a conditional format: `aux` = icon set (high byte) and level from the lowest (low byte). */
+  CellIcon: 15,
 } as const);
 
 export type Rsf1OverlayKindValue = (typeof Rsf1OverlayKind)[keyof typeof Rsf1OverlayKind];
@@ -651,7 +653,7 @@ export class Rsf1FrameView {
     }
     const base = this.overlaysOffset + index * RSF1_OVERLAY_STRIDE;
     const rawKind = this.view.getUint8(base);
-    if (rawKind < Rsf1OverlayKind.Selection || rawKind > Rsf1OverlayKind.CellFont) {
+    if (rawKind < Rsf1OverlayKind.Selection || rawKind > Rsf1OverlayKind.CellIcon) {
       throw new Rsf1DecodeError(
         'INVALID_OVERLAY',
         `Unknown OverlayCmd kind ${rawKind} at index ${index}.`,

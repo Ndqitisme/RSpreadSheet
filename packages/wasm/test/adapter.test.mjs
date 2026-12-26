@@ -304,7 +304,7 @@ test('loading replaces everything, keeps the theme, and cannot be undone', async
   await book.loadBytes(bytes);
   assert.deepEqual(book.listSheets().map((s) => s.name), ['Báo cáo', 'Phụ lục']);
   assert.equal(show(book, 1, 1, 1), '50');
-  assert.equal(book.getActiveSheetIndex(), 0);
+  assert.equal(book.getActiveSheetIndex(), source.getActiveSheetIndex(), 'opens on the sheet the file was saved on');
   assert.equal(draw(book).cells[0].bgArgb >>> 0, 0xff2b2724, 'still dark');
   assert.equal(book.undo(), false);
   await assert.rejects(book.loadBytes(new Uint8Array([0x50, 0x4b, 3, 4, 1, 2, 3])));

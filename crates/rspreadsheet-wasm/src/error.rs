@@ -28,10 +28,37 @@ pub enum WasmEngineError {
     SheetOutOfRange { sheet: u16, count: usize },
     /// Cell coordinates exceed Excel grid bounds (`1,048,576 × 16,384`).
     CellOutOfBounds { row: u32, col: u32 },
-    /// The row order passed to a sort is not a permutation of the data rows.
-    InvalidRowOrder,
     /// A sort would tear merged cells apart.
     SortAcrossMergedCells,
+    /// The command cannot work on merged cells.
+    MergedCellsInRange,
+    /// "Top 10" needs a number of items from 1 up.
+    InvalidFilterCount,
+    /// Subtotals for a column whose equal values are not next to each other.
+    TooManyGroups,
+    /// A column of numbers or dates was compared with something else.
+    InvalidFilterValue,
+    /// The text of a rule value is not a number, date or formula.
+    InvalidRuleValue(String),
+    /// An entry of a validation list contains the separator used in the file.
+    ListItemWithComma(String),
+    /// A validation list is longer than Excel can open.
+    ListTooLong,
+    InvalidName(String),
+    /// A rule is missing a part, or has one this version does not know.
+    InvalidRule(String),
+    /// The only visible sheet cannot be hidden.
+    LastVisibleSheet,
+    /// A pasted block would reach past the last row or column.
+    PasteDoesNotFit,
+    /// Cut cells were deleted before they were pasted.
+    CutCellsGone,
+    /// A series of that kind cannot start from the first cell.
+    SeriesNeedsStart,
+    /// A series over a single cell has no end.
+    SeriesNeedsStop,
+    /// The step or stop value of a series is not a number or a date.
+    SeriesNeedsNumber,
     /// Formula syntax error reported by `rspreadsheet-calc`.
     FormulaParse(ParseError),
     /// OpenXML `.xlsx` or `.csv` I/O failure.
@@ -56,8 +83,22 @@ impl WasmEngineError {
             Self::EncryptedWorkbook => "WASM_ENCRYPTED",
             Self::SheetOutOfRange { .. } => "WASM_SHEET_OUT_OF_RANGE",
             Self::CellOutOfBounds { .. } | Self::GridBounds(_) => "WASM_CELL_OUT_OF_BOUNDS",
-            Self::InvalidRowOrder => "WASM_INVALID_ROW_ORDER",
             Self::SortAcrossMergedCells => "WASM_SORT_MERGED_CELLS",
+            Self::MergedCellsInRange => "WASM_MERGED_CELLS",
+            Self::InvalidFilterCount => "WASM_FILTER_COUNT",
+            Self::TooManyGroups => "WASM_TOO_MANY_GROUPS",
+            Self::InvalidFilterValue => "WASM_FILTER_VALUE",
+            Self::InvalidRuleValue(_) => "WASM_INVALID_RULE_VALUE",
+            Self::ListItemWithComma(_) => "WASM_LIST_ITEM_COMMA",
+            Self::ListTooLong => "WASM_LIST_TOO_LONG",
+            Self::InvalidName(_) => "WASM_INVALID_NAME",
+            Self::InvalidRule(_) => "WASM_INVALID_RULE",
+            Self::LastVisibleSheet => "WASM_LAST_VISIBLE_SHEET",
+            Self::PasteDoesNotFit => "WASM_PASTE_DOES_NOT_FIT",
+            Self::CutCellsGone => "WASM_CUT_CELLS_GONE",
+            Self::SeriesNeedsStart => "WASM_SERIES_START",
+            Self::SeriesNeedsStop => "WASM_SERIES_STOP",
+            Self::SeriesNeedsNumber => "WASM_SERIES_NUMBER",
             Self::FormulaParse(_) => "WASM_FORMULA_ERROR",
             Self::Io(_) => "WASM_IO_ERROR",
             Self::Workbook(_) => "WASM_WORKBOOK_ERROR",
@@ -95,13 +136,69 @@ impl fmt::Display for WasmEngineError {
                 f,
                 "[{code}] Tọa độ ô ({row}, {col}) vượt giới hạn lưới Excel ({EXCEL_MAX_ROWS} hàng × {EXCEL_MAX_COLS} cột) / Cell ({row}, {col}) exceeds Excel grid bounds."
             ),
-            Self::InvalidRowOrder => write!(
-                f,
-                "[{code}] Thứ tự hàng cần sắp xếp không khớp vùng dữ liệu / Row order does not match the data rows."
-            ),
             Self::SortAcrossMergedCells => write!(
                 f,
-                "[{code}] Vùng sắp xếp có ô gộp; hãy bỏ gộp ô, sau đó sắp xếp lại / The range contains merged cells; unmerge them, then sort again."
+                "[{code}] Các ô gộp trong vùng sắp xếp có kích thước khác nhau; hãy tách ô, sau đó sắp xếp lại / The merged cells in the range differ in size; unmerge them, then sort again."
+            ),
+            Self::MergedCellsInRange => write!(
+                f,
+                "[{code}] Vùng dữ liệu có ô gộp; hãy tách ô, sau đó thực hiện lại / The range contains merged cells; unmerge them, then try again."
+            ),
+            Self::InvalidFilterCount => write!(
+                f,
+                "[{code}] Nhập số lượng từ 1 trở lên / Enter a number from 1 up."
+            ),
+            Self::TooManyGroups => write!(
+                f,
+                "[{code}] Cột nhóm tạo ra quá nhiều tổng phụ. Sắp xếp dữ liệu theo cột này, sau đó chạy lại lệnh / The grouping column gives too many subtotals. Sort the data by this column, then run the command again."
+            ),
+            Self::InvalidFilterValue => write!(
+                f,
+                "[{code}] Nhập số hoặc ngày hợp lệ để lọc cột này / Enter a valid number or date to filter this column."
+            ),
+            Self::InvalidRuleValue(text) => write!(
+                f,
+                "[{code}] Giá trị “{text}” không hợp lệ; nhập số, ngày hoặc công thức bắt đầu bằng dấu = / “{text}” is not a valid value; enter a number, a date or a formula starting with =."
+            ),
+            Self::ListItemWithComma(item) => write!(
+                f,
+                "[{code}] Mục “{item}” chứa dấu phẩy; nhập danh sách vào các ô, sau đó chọn vùng ô đó làm nguồn / “{item}” contains a comma; put the list in cells, then use that range as the source."
+            ),
+            Self::ListTooLong => write!(
+                f,
+                "[{code}] Danh sách dài quá 255 ký tự; nhập danh sách vào các ô, sau đó chọn vùng ô đó làm nguồn / The list is longer than 255 characters; put it in cells, then use that range as the source."
+            ),
+            Self::InvalidName(name) => write!(
+                f,
+                "[{code}] Tên “{name}” không hợp lệ; dùng chữ, số, dấu _ và dấu chấm, bắt đầu bằng chữ và không trùng địa chỉ ô / “{name}” is not a valid name; use letters, digits, _ and periods, starting with a letter and not looking like a cell reference."
+            ),
+            Self::InvalidRule(part) => write!(
+                f,
+                "[{code}] Quy tắc không hợp lệ ({part}) / Invalid rule ({part})."
+            ),
+            Self::LastVisibleSheet => write!(
+                f,
+                "[{code}] Sổ tính phải có ít nhất một trang tính hiển thị; hãy hiện một trang tính khác, sau đó ẩn trang tính này / A workbook must contain at least one visible sheet; unhide another sheet, then hide this one."
+            ),
+            Self::PasteDoesNotFit => write!(
+                f,
+                "[{code}] Vùng dán vượt quá hàng hoặc cột cuối cùng; hãy chọn ô bắt đầu khác, sau đó dán lại / The pasted area reaches past the last row or column; select another starting cell, then paste again."
+            ),
+            Self::CutCellsGone => write!(
+                f,
+                "[{code}] Các ô đã cắt không còn trong sổ tính; hãy cắt lại, sau đó dán / The cut cells are no longer in the workbook; cut again, then paste."
+            ),
+            Self::SeriesNeedsStart => write!(
+                f,
+                "[{code}] Ô đầu tiên của vùng chọn cần chứa số hoặc ngày; hãy nhập giá trị bắt đầu, sau đó điền chuỗi / The first selected cell must contain a number or a date; enter the starting value, then fill the series."
+            ),
+            Self::SeriesNeedsStop => write!(
+                f,
+                "[{code}] Vùng chọn không có điểm kết thúc; hãy nhập giá trị dừng nằm trên chiều của bước nhảy, sau đó điền chuỗi / The selection has no end; enter a stop value that the step leads to, then fill the series."
+            ),
+            Self::SeriesNeedsNumber => write!(
+                f,
+                "[{code}] Bước nhảy và giá trị dừng phải là số hoặc ngày; hãy sửa giá trị, sau đó điền chuỗi / The step and stop values must be numbers or dates; correct them, then fill the series."
             ),
             Self::FormulaParse(err) => write!(
                 f,

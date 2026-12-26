@@ -16,7 +16,7 @@ use tao::event::{Event, StartCause, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::window::{Icon, Window, WindowBuilder};
 use wry::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use wry::{DragDropEvent, WebContext, WebView, WebViewBuilder};
+use wry::{DragDropEvent, NewWindowResponse, WebContext, WebView, WebViewBuilder};
 
 use crate::document_manager::resolve_default_app_data_dir;
 use crate::ipc_router::{HostSideEffect, IpcDispatchOutcome, IpcResponse, IpcRouter};
@@ -26,7 +26,7 @@ use crate::single_instance::{
 };
 use crate::win_webview2::{
     DEFAULT_SHARED_BUFFER_TTL, SHARED_BUFFER_REAP_INTERVAL, SharedBufferRegistry,
-    pick_open_spreadsheet_files, pick_save_file, post_json_to_webview, restore_and_focus_window,
+    open_address, pick_open_spreadsheet_files, pick_save_file, post_json_to_webview, restore_and_focus_window,
     show_system_print_dialog,
 };
 
@@ -454,6 +454,11 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
         )
         .with_ipc_handler(move |req| {
             let _ = ipc_proxy.send_event(DesktopUserEvent::IpcMessage(req.into_body()));
+        })
+        // Links open in the user's browser, not in a second window of this application.
+        .with_new_window_req_handler(|url, _| {
+            open_address(&url);
+            NewWindowResponse::Deny
         })
         .with_drag_drop_handler(move |ev| {
             if let DragDropEvent::Drop { paths, .. } = ev {

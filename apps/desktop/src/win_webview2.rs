@@ -467,6 +467,31 @@ pub fn show_system_print_dialog(webview: &wry::WebView) -> Result<(), WinWebView
     })
 }
 
+/// Opens a web or mail address in the default program. Anything else is ignored: a workbook must not
+/// be able to start a program.
+pub fn open_address(address: &str) {
+    let scheme = address.split(':').next().unwrap_or("").to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "http" | "https" | "mailto" | "tel") {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        use windows_core::{HSTRING, w};
+
+        // SAFETY: the strings are NUL-terminated and outlive the call.
+        unsafe {
+            ShellExecuteW(None, w!("open"), &HSTRING::from(address), None, None, SW_SHOWNORMAL);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+        let _ = std::process::Command::new(opener).arg(address).spawn();
+    }
+}
+
 /// Native Windows Open File Dialog (`GetOpenFileNameW`) supporting multi-select for `.xlsx; .xls; .csv`.
 pub fn pick_open_spreadsheet_files(owner_hwnd: Option<isize>) -> Vec<PathBuf> {
     #[cfg(windows)]

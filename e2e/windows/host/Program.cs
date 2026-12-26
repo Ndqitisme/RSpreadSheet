@@ -22,6 +22,12 @@ static class Program
         var sheet = new RSpreadsheetControl { Dock = DockStyle.Fill, Culture = "vi-VN" };
         form.Controls.Add(sheet);
         sheet.CellChanged += (_, e) => Log("changed", e.Kind);
+        sheet.SelectionChanged += (_, e) => Log("selected", e.AddressLabel);
+        sheet.HyperlinkOpening += (_, e) =>
+        {
+            Log("link", e.Target);
+            e.Cancel = true;
+        };
         sheet.ErrorOccurred += (_, e) => Log("error", e.Message);
 
         form.Shown += async (_, _) =>

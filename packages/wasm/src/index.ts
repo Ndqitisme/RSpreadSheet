@@ -28,7 +28,6 @@ export interface WasmWorkbookEngineStatic {
   new (localeId: string): WorkbookEngine;
   load_bytes(bytes: Uint8Array, recalculate: boolean): WorkbookEngine;
   join_room(localeId: string, peerId: number, delta: Uint8Array, nowMs: number): WorkbookEngine;
-  shift_formula(formula: string, rows: number, cols: number): string;
   supported_function_count(): number;
 }
 
@@ -68,7 +67,6 @@ interface RawWasmPkgModule {
       delta: Uint8Array,
       nowMs: number,
     ): RawWorkbookEngine;
-    shift_formula(formula: string, rows: number, cols: number): string;
     supported_function_count(): number;
     readonly prototype: RawWorkbookEngine;
   };
@@ -226,11 +224,6 @@ export class WorkbookEngine {
     } finally {
       pendingRawInstance = null;
     }
-  }
-
-  /** Moves the relative references of `formula` by the given number of rows and columns. */
-  static shift_formula(formula: string, rows: number, cols: number): string {
-    return requireInitializedPkg().WorkbookEngine.shift_formula(formula, rows, cols);
   }
 
   /** Total number of built-in Excel & Excel 365 functions supported by the engine (`303`). */

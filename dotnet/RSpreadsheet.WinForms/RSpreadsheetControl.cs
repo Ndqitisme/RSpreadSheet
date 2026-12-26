@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -365,6 +366,13 @@ public class RSpreadsheetControl : UserControl
 
     /// <summary>Raised on the UI thread when cell contents, styles, or workbook data change.</summary>
     public event EventHandler<RSpreadsheetCellChangedEventArgs>? CellChanged;
+
+    /// <summary>
+    /// Raised on the UI thread before a link is opened. Set <see cref="System.ComponentModel.CancelEventArgs.Cancel"/>
+    /// to open it yourself; otherwise web and mail addresses open in the default program. Links to files are never
+    /// opened by the control.
+    /// </summary>
+    public event EventHandler<RSpreadsheetHyperlinkOpeningEventArgs>? HyperlinkOpening;
 
     /// <summary>Raised on the UI thread when the active cell or selected range changes.</summary>
     public event EventHandler<RSpreadsheetSelectionChangedEventArgs>? SelectionChanged;
@@ -1472,6 +1480,10 @@ public class RSpreadsheetControl : UserControl
                 HandleSheetChangeEvent(payload);
                 break;
 
+            case "rs-hyperlink-open":
+                HandleHyperlinkEvent(payload);
+                break;
+
             case "rs-collab-state-change":
                 HandleCollabStateEvent(payload);
                 break;
@@ -1527,6 +1539,33 @@ public class RSpreadsheetControl : UserControl
             data.Snapshot);
 
         RaiseOnUiThread(() => CellChanged?.Invoke(this, args));
+    }
+
+    private void HandleHyperlinkEvent(JsonElement? payload)
+    {
+        HyperlinkPayload? data = payload?.Deserialize<HyperlinkPayload>(RSpreadsheetBridgeProtocol.JsonOptions);
+        if (string.IsNullOrEmpty(data?.Target)) return;
+
+        var args = new RSpreadsheetHyperlinkOpeningEventArgs(data.Target, data.Location, data.SheetIndex, data.Row, data.Col);
+        RaiseOnUiThread(() =>
+        {
+            HyperlinkOpening?.Invoke(this, args);
+            if (args.Cancel) return;
+
+            // Only addresses: starting a file named by a workbook could run a program.
+            bool isAddress = Uri.TryCreate(args.Target, UriKind.Absolute, out Uri? address)
+                && address.Scheme is ("http" or "https" or "mailto" or "tel");
+            try
+            {
+                if (!isAddress) throw new NotSupportedException($"Links to '{args.Target}' are left to the HyperlinkOpening event.");
+                string place = string.IsNullOrEmpty(args.Location) ? string.Empty : "#" + args.Location;
+                using Process? _ = Process.Start(new ProcessStartInfo(address!.AbsoluteUri + place) { UseShellExecute = true });
+            }
+            catch (Exception ex) when (ex is NotSupportedException or Win32Exception or InvalidOperationException)
+            {
+                ErrorOccurred?.Invoke(this, new RSpreadsheetErrorEventArgs("hyperlink", "HYPERLINK_NOT_OPENED", ex.Message, exception: ex));
+            }
+        });
     }
 
     private void HandleSelectionChangeEvent(JsonElement? payload)
@@ -1835,6 +1874,15 @@ public class RSpreadsheetControl : UserControl
 
         [JsonPropertyName("sheets")]
         public RSpreadsheetSheetInfo[]? Sheets { get; init; }
+    }
+
+    private sealed class HyperlinkPayload
+    {
+        public string? Target { get; set; }
+        public string? Location { get; set; }
+        public int SheetIndex { get; set; }
+        public int Row { get; set; }
+        public int Col { get; set; }
     }
 
     private sealed class CellChangePayload

@@ -1446,7 +1446,7 @@ fn extract_all_named_sheet_initial_axes_from_snap(
     let mut map = HashMap::new();
 
     for (&sid, sc) in &snap.sheets {
-        let creator_peer32 = sc.visible.origin_op.peer_id;
+        let creator_peer32 = sc.created_by().0.peer_id;
         if creator_peer32 == BOOTSTRAP_PEER_ID {
             map.insert(sid, (Vec::new(), Vec::new()));
             continue;

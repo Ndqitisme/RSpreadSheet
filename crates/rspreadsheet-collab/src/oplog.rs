@@ -13,6 +13,9 @@ use crate::error::CollabError;
 use crate::snapshot::{decode_opt_auto_filter, encode_opt_auto_filter};
 use crate::frackey::FracKey;
 use crate::hlc::Hlc;
+use crate::records::{
+    Record, RecordKey, decode_opt_record, decode_record_key, encode_opt_record, encode_record_key,
+};
 
 /// 5-byte magic header for `RSOP v1` delta streams.
 pub const RSOP_MAGIC: [u8; 5] = *b"RSOP\x01";
@@ -503,6 +506,14 @@ pub enum OpPayload {
         sheet: SheetId,
         pos: FracKey,
     },
+    SetSheetVisible {
+        sheet: SheetId,
+        visible: SheetVisibility,
+    },
+    SetSheetTabColor {
+        sheet: SheetId,
+        argb: Option<u32>,
+    },
     SetSheetFreeze {
         sheet: SheetId,
         freeze: FreezePanes,
@@ -569,6 +580,11 @@ pub enum OpPayload {
         sheet: SheetId,
         region: MergedRegion,
         alive: bool,
+    },
+    /// Sets a conditional format, data validation, hyperlink or defined name; `None` removes it.
+    SetRecord {
+        key: RecordKey,
+        record: Option<Record>,
     },
     /// Causal compaction watermark advancing receiver [`StateVector`] across superseded
     /// operations that were garbage-collected into a [`crate::CompactedState`].
@@ -691,6 +707,16 @@ pub(crate) fn encode_crdt_op(w: &mut VarWriter, op: &CrdtOp) {
             w.write_u16_le(sheet.0);
             encode_opt_auto_filter(w, filter.as_ref());
         }
+        OpPayload::SetSheetVisible { sheet, visible } => {
+            w.write_u8(0x07);
+            w.write_u16_le(sheet.0);
+            encode_visibility(w, *visible);
+        }
+        OpPayload::SetSheetTabColor { sheet, argb } => {
+            w.write_u8(0x08);
+            w.write_u16_le(sheet.0);
+            w.write_opt_u32_le(*argb);
+        }
         OpPayload::UpsertRow {
             sheet,
             row,
@@ -776,6 +802,11 @@ pub(crate) fn encode_crdt_op(w: &mut VarWriter, op: &CrdtOp) {
             encode_merged_region(w, *region);
             w.write_bool(*alive);
         }
+        OpPayload::SetRecord { key, record } => {
+            w.write_u8(0x50);
+            encode_record_key(w, key);
+            encode_opt_record(w, record.as_ref());
+        }
         OpPayload::CompactedWatermark { state_vector } => {
             w.write_u8(0x7F);
             state_vector.encode_body(w);
@@ -827,6 +858,14 @@ pub(crate) fn decode_crdt_op(r: &mut VarReader<'_>) -> Result<CrdtOp, CollabErro
         0x06 => OpPayload::SetAutoFilter {
             sheet: SheetId(r.read_u16_le("SetAutoFilter.sheet")?),
             filter: decode_opt_auto_filter(r)?,
+        },
+        0x07 => OpPayload::SetSheetVisible {
+            sheet: SheetId(r.read_u16_le("SetSheetVisible.sheet")?),
+            visible: decode_visibility(r)?,
+        },
+        0x08 => OpPayload::SetSheetTabColor {
+            sheet: SheetId(r.read_u16_le("SetSheetTabColor.sheet")?),
+            argb: r.read_opt_u32_le("SetSheetTabColor.argb")?,
         },
         0x10 => OpPayload::UpsertRow {
             sheet: SheetId(r.read_u16_le("UpsertRow.sheet")?),
@@ -887,6 +926,11 @@ pub(crate) fn decode_crdt_op(r: &mut VarReader<'_>) -> Result<CrdtOp, CollabErro
             region: decode_merged_region(r)?,
             alive: r.read_bool("SetMergeAlive.alive")?,
         },
+        0x50 => {
+            let key = decode_record_key(r)?;
+            let record = decode_opt_record(r, &key)?;
+            OpPayload::SetRecord { key, record }
+        }
         0x7F => OpPayload::CompactedWatermark {
             state_vector: StateVector::decode_body(r)?,
         },
@@ -1039,7 +1083,8 @@ pub(crate) fn decode_visibility(r: &mut VarReader<'_>) -> Result<SheetVisibility
 pub(crate) fn encode_axis_metric(w: &mut VarWriter, metric: AxisMetric) {
     w.write_u16_le(metric.size_px);
     let flags = (if metric.explicitly_sized { 0x01 } else { 0 })
-        | (if metric.hidden { 0x02 } else { 0 });
+        | (if metric.hidden { 0x02 } else { 0 })
+        | (if metric.hidden_by_hand { 0x04 } else { 0 });
     w.write_u8(flags);
     w.write_u8(metric.outline_level);
 }
@@ -1048,7 +1093,7 @@ pub(crate) fn encode_axis_metric(w: &mut VarWriter, metric: AxisMetric) {
 pub(crate) fn decode_axis_metric(r: &mut VarReader<'_>) -> Result<AxisMetric, CollabError> {
     let size_px = r.read_u16_le("AxisMetric.size_px")?;
     let flags = r.read_u8("AxisMetric.flags")?;
-    if (flags & !0x03) != 0 {
+    if (flags & !0x07) != 0 {
         return Err(CollabError::CorruptedPayload {
             context: "AxisMetric reserved flag bits",
         });
@@ -1058,6 +1103,7 @@ pub(crate) fn decode_axis_metric(r: &mut VarReader<'_>) -> Result<AxisMetric, Co
         size_px,
         explicitly_sized: (flags & 0x01) != 0,
         hidden: (flags & 0x02) != 0,
+        hidden_by_hand: (flags & 0x04) != 0,
         outline_level,
     })
 }

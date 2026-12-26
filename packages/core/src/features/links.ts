@@ -1,0 +1,187 @@
+/** Links on cells, and the places inside a workbook they lead to. Licensed under MIT OR Apache-2.0. */
+
+import type { CellRange } from '@rspreadsheet/plugin-sdk';
+import type { SheetBackend } from '../backend.js';
+import { parseRangeAddress } from '../clipboard.js';
+import type { HyperlinkTarget } from '../rules.js';
+import { editOrThrow, type Feature, type FeatureHost } from './feature.js';
+
+const LINK_COLOR = '#0563C1';
+
+export interface Place {
+  readonly sheet: number;
+  readonly range: CellRange;
+}
+
+export const quoteSheet = (name: string): string => `'${name.replaceAll("'", "''")}'`;
+
+/** Finds `A1:B2`, `'Sheet 2'!A1` or a defined name. */
+export function findPlace(backend: SheetBackend, text: string): Place | null {
+  const active = backend.getActiveSheetIndex();
+  const [, quoted, plain, address] = /^=?(?:(?:'((?:[^']|'')+)'|([^'!]+))!)?(.+)$/.exec(text.trim()) ?? [];
+  if (!address) return null;
+  const range = parseRangeAddress(address.replaceAll('$', ''));
+  const sheetName = (quoted?.replaceAll("''", "'") ?? plain)?.toLowerCase();
+  if (range) {
+    const sheet =
+      sheetName === undefined ? active : backend.listSheets().findIndex((s) => s.name.toLowerCase() === sheetName);
+    return sheet < 0 ? null : { sheet, range };
+  }
+  if (sheetName !== undefined) return null;
+  const named = (backend.listDefinedNames?.() ?? []).filter((n) => n.name.toLowerCase() === address.toLowerCase());
+  const name = named.find((n) => n.sheet === active) ?? named.find((n) => n.sheet === null);
+  // A name can also stand for a value or a calculation, which is no place.
+  return name && /!\$?[A-Z]+\$?\d+(:\$?[A-Z]+\$?\d+)?$/i.test(name.formula) ? findPlace(backend, name.formula) : null;
+}
+
+/** The address with the scheme people leave out. */
+function completeAddress(text: string): string {
+  const address = text.trim();
+  if (/^[a-z][a-z\d+.-]*:/i.test(address)) return address;
+  if (/^[^\s@/]+@[^\s@/]+\.[^\s@/]+$/.test(address)) return `mailto:${address}`;
+  return /^(www\.|[\w-]+(\.[\w-]+)*\.[a-z]{2,}(\/|$))/i.test(address) && !/\.(xlsx?|docx?|pdf|csv)$/i.test(address)
+    ? `https://${address}`
+    : address;
+}
+
+const linkAt = ({ backend, sheet, activeCell }: FeatureHost): HyperlinkTarget | null =>
+  backend.getHyperlink?.(sheet, activeCell.row, activeCell.col) ?? null;
+
+const isSupported = (backend: SheetBackend): boolean => Boolean(backend.getHyperlink && backend.setHyperlink);
+
+const isFormula = ({ backend, sheet, activeCell }: FeatureHost): boolean =>
+  backend.getCellSnapshot(sheet, activeCell.row, activeCell.col).formula !== undefined;
+
+function removeLink(host: FeatureHost): void {
+  const { sheet, activeCell: at } = host;
+  host.edit((b) => {
+    b.setHyperlink!(sheet, at.row, at.col, null);
+    b.setRangeStyle(
+      sheet,
+      { startRow: at.row, startCol: at.col, endRow: at.row, endCol: at.col },
+      { fgColor: null, underline: false },
+    );
+  });
+}
+
+function openEditor(host: FeatureHost): void {
+  const { backend, sheet, activeCell: at } = host;
+  const link = linkAt(host);
+  const cell = backend.getCellSnapshot(sheet, at.row, at.col);
+  let kind!: { readonly value: string; onChange(run: () => void): void };
+  let shown: HTMLInputElement | undefined;
+  let target!: HTMLInputElement;
+  let place!: HTMLInputElement;
+  let tooltip!: HTMLInputElement;
+
+  host.openDialog({
+    title: link ? host.say({ vi: 'Sửa liên kết', en: 'Edit Link' }) : host.say({ vi: 'Chèn liên kết', en: 'Insert Link' }),
+    build(form) {
+      kind = form.choice(
+        host.say({ vi: 'Liên kết tới', en: 'Link to' }),
+        [
+          ['web', host.say({ vi: 'Trang web, email hoặc tệp', en: 'Web page, email address or file' })],
+          ['place', host.say({ vi: 'Vị trí trong bảng tính này', en: 'Place in this workbook' })],
+        ],
+        link && !link.target ? 'place' : 'web',
+      );
+      if (cell.formula === undefined) {
+        shown = form.text(host.say({ vi: 'Nội dung hiển thị', en: 'Text to display' }), cell.displayText);
+      }
+      target = form.text(host.say({ vi: 'Địa chỉ', en: 'Address' }), link?.target ?? '');
+      target.placeholder = 'https://example.com';
+      target.inputMode = 'url';
+      const elsewhere = backend.listSheets().find((s) => s.index !== sheet && !s.hidden) ?? backend.listSheets()[sheet]!;
+      place = form.text(host.say({ vi: 'Ô, vùng hoặc tên', en: 'Cell, range or name' }), link?.location ?? '');
+      place.placeholder = `${quoteSheet(elsewhere.name)}!A1`;
+      tooltip = form.text(host.say({ vi: 'Chú thích khi trỏ chuột', en: 'ScreenTip' }), link?.tooltip ?? '', 255);
+      const sync = (): void => {
+        target.parentElement!.hidden = kind.value !== 'web';
+        place.parentElement!.hidden = kind.value !== 'place';
+      };
+      kind.onChange(sync);
+      sync();
+      queueMicrotask(() => (kind.value === 'web' ? target : place).focus());
+    },
+    submit() {
+      const inside = kind.value === 'place';
+      const address = completeAddress(target.value);
+      if (inside && !findPlace(backend, place.value)) {
+        return host.say({
+          vi: "Nhập địa chỉ ô, vùng hoặc tên có trong bảng tính này, ví dụ 'Trang tính 2'!A1.",
+          en: "Enter a cell, range or name in this workbook, such as 'Sheet 2'!A1.",
+        });
+      }
+      if (!inside && !address) {
+        return host.say({ vi: 'Nhập địa chỉ trang web, email hoặc tệp.', en: 'Enter a web page, email address or file.' });
+      }
+      if (!inside && !canFollow(address) && /^[a-z][a-z\d+.-]*:/i.test(address) && !/^(file|ftp):/i.test(address)) {
+        return host.say({
+          vi: 'Địa chỉ này không mở được. Dùng địa chỉ bắt đầu bằng https://, http:// hoặc mailto:.',
+          en: 'This address cannot be opened. Use one that starts with https://, http:// or mailto:.',
+        });
+      }
+      const text = shown?.value.trim() || (inside ? place.value.trim() : target.value.trim());
+      editOrThrow(host, (b) => {
+        if (shown && text !== cell.displayText) b.setCellInput(sheet, at.row, at.col, text);
+        b.setHyperlink!(sheet, at.row, at.col, {
+          target: inside ? '' : address,
+          ...(inside ? { location: place.value.trim().replace(/^=/, '') } : {}),
+          ...(tooltip.value.trim() ? { tooltip: tooltip.value.trim() } : {}),
+        });
+        b.setRangeStyle(
+          sheet,
+          { startRow: at.row, startCol: at.col, endRow: at.row, endCol: at.col },
+          { fgColor: LINK_COLOR, underline: true },
+        );
+      });
+    },
+    ...(link
+      ? { secondary: { label: host.say({ vi: 'Gỡ liên kết', en: 'Remove Link' }), run: () => removeLink(host) } }
+      : {}),
+  });
+}
+
+/** Whether a link may be opened in a new tab: scripts and local files may not. */
+export function canFollow(address: string): boolean {
+  return /^(https?|mailto|tel):/i.test(address);
+}
+
+export const linkFeatures: readonly Feature[] = [
+  {
+    id: 'edit-link',
+    label: { vi: 'Chèn hoặc sửa liên kết…', en: 'Insert or Edit Link…' },
+    icon: 'link',
+    menu: 'insert',
+    contexts: ['cell'],
+    shortcut: 'Ctrl+K',
+    edits: true,
+    isSupported,
+    // The address of a HYPERLINK formula is changed in the formula.
+    isEnabled: (host) => !isFormula(host) || !linkAt(host),
+    run: openEditor,
+  },
+  {
+    id: 'open-link',
+    label: { vi: 'Mở liên kết', en: 'Open Link' },
+    icon: 'external-link',
+    contexts: ['cell'],
+    edits: false,
+    isSupported,
+    isEnabled: (host) => linkAt(host) !== null,
+    run(host) {
+      const link = linkAt(host);
+      if (link) host.openLink(link, host.activeCell);
+    },
+  },
+  {
+    id: 'remove-link',
+    label: { vi: 'Gỡ liên kết', en: 'Remove Link' },
+    icon: 'unlink',
+    contexts: ['cell'],
+    edits: true,
+    isSupported,
+    isEnabled: (host) => linkAt(host) !== null && !isFormula(host),
+    run: removeLink,
+  },
+];

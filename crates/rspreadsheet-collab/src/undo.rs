@@ -5,26 +5,29 @@
 //! or re-apply registers that still carry `applied_hlc` emitted by this exact peer's transaction.
 //! Any cell or axis modified more recently by a collaborator is preserved 100% untouched.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use rspreadsheet_model::{
     AutoFilterState, AxisMetric, CellComment, CellCoord, CellStyle, ColId, MergedRegion, RowId,
-    SheetId,
+    SheetId, SheetVisibility,
 };
 
 use crate::frackey::FracKey;
 use crate::hlc::Hlc;
 use crate::oplog::CellContent;
+use crate::records::{Record, RecordKey};
 
 /// Default upper limit on retained undo transactions per peer (`256`).
 pub const DEFAULT_MAX_UNDO_HISTORY: usize = 256;
 
 /// Identifies an individual LWW register tracked inside an undo/redo transaction.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum UndoTarget {
     SheetAlive(SheetId),
     SheetName(SheetId),
     SheetPos(SheetId),
+    SheetVisible(SheetId),
+    SheetTabColor(SheetId),
     RowAlive(SheetId, RowId),
     RowPos(SheetId, RowId),
     RowMetric(SheetId, RowId),
@@ -36,6 +39,7 @@ pub enum UndoTarget {
     CellComment(CellCoord),
     AutoFilter(SheetId),
     MergeAlive(SheetId, MergedRegion),
+    Record(RecordKey),
 }
 
 /// Captured pre-mutation and post-mutation values for one LWW register.
@@ -55,6 +59,16 @@ pub enum UndoTransition {
         sheet: SheetId,
         prev: FracKey,
         next: FracKey,
+    },
+    SheetVisible {
+        sheet: SheetId,
+        prev: SheetVisibility,
+        next: SheetVisibility,
+    },
+    SheetTabColor {
+        sheet: SheetId,
+        prev: Option<u32>,
+        next: Option<u32>,
     },
     RowAlive {
         sheet: SheetId,
@@ -118,15 +132,22 @@ pub enum UndoTransition {
         prev: bool,
         next: bool,
     },
+    Record {
+        key: RecordKey,
+        prev: Option<Record>,
+        next: Option<Record>,
+    },
 }
 
 impl UndoTransition {
     #[inline]
-    pub const fn target(&self) -> UndoTarget {
+    pub fn target(&self) -> UndoTarget {
         match *self {
             Self::SheetAlive { sheet, .. } => UndoTarget::SheetAlive(sheet),
             Self::SheetName { sheet, .. } => UndoTarget::SheetName(sheet),
             Self::SheetPos { sheet, .. } => UndoTarget::SheetPos(sheet),
+            Self::SheetVisible { sheet, .. } => UndoTarget::SheetVisible(sheet),
+            Self::SheetTabColor { sheet, .. } => UndoTarget::SheetTabColor(sheet),
             Self::RowAlive { sheet, row, .. } => UndoTarget::RowAlive(sheet, row),
             Self::RowPos { sheet, row, .. } => UndoTarget::RowPos(sheet, row),
             Self::RowMetric { sheet, row, .. } => UndoTarget::RowMetric(sheet, row),
@@ -138,6 +159,7 @@ impl UndoTransition {
             Self::CellComment { coord, .. } => UndoTarget::CellComment(coord),
             Self::AutoFilter { sheet, .. } => UndoTarget::AutoFilter(sheet),
             Self::MergeAlive { sheet, region, .. } => UndoTarget::MergeAlive(sheet, region),
+            Self::Record { ref key, .. } => UndoTarget::Record(key.clone()),
         }
     }
 
@@ -147,6 +169,8 @@ impl UndoTransition {
             Self::SheetAlive { prev, next, .. } => prev == next,
             Self::SheetName { prev, next, .. } => prev == next,
             Self::SheetPos { prev, next, .. } => prev == next,
+            Self::SheetVisible { prev, next, .. } => prev == next,
+            Self::SheetTabColor { prev, next, .. } => prev == next,
             Self::RowAlive { prev, next, .. } => prev == next,
             Self::RowPos { prev, next, .. } => prev == next,
             Self::RowMetric { prev, next, .. } => prev == next,
@@ -158,6 +182,7 @@ impl UndoTransition {
             Self::CellComment { prev, next, .. } => prev == next,
             Self::AutoFilter { prev, next, .. } => prev == next,
             Self::MergeAlive { prev, next, .. } => prev == next,
+            Self::Record { prev, next, .. } => prev == next,
         }
     }
 
@@ -178,6 +203,18 @@ impl UndoTransition {
             (
                 Self::SheetPos { next, .. },
                 Self::SheetPos {
+                    next: newer_next, ..
+                },
+            ) => *next = newer_next,
+            (
+                Self::SheetVisible { next, .. },
+                Self::SheetVisible {
+                    next: newer_next, ..
+                },
+            ) => *next = newer_next,
+            (
+                Self::SheetTabColor { next, .. },
+                Self::SheetTabColor {
                     next: newer_next, ..
                 },
             ) => *next = newer_next,
@@ -244,6 +281,12 @@ impl UndoTransition {
             (
                 Self::MergeAlive { next, .. },
                 Self::MergeAlive {
+                    next: newer_next, ..
+                },
+            ) => *next = newer_next,
+            (
+                Self::Record { next, .. },
+                Self::Record {
                     next: newer_next, ..
                 },
             ) => *next = newer_next,
@@ -423,7 +466,7 @@ impl PeerUndoManager {
             self.active_tx
                 .push_or_coalesce(prev_reg_hlc, applied_hlc, transition)
         {
-            self.relink_undo_target_hlc(target, orig_prev_hlc, new_hlc);
+            self.relink_undo_targets(Relinks::from([(target, (orig_prev_hlc, new_hlc))]));
         }
         if self.tx_depth == 0 {
             self.flush_active_tx();
@@ -433,47 +476,15 @@ impl PeerUndoManager {
     /// When `undo()` reverts a register from `expected_hlc -> new_hlc` (restoring the value that
     /// originally had `restored_prev_hlc`), updates the most recent record for `target` in
     /// `undo_stack` if and only if its `applied_hlc == Some(restored_prev_hlc)`.
-    pub(crate) fn relink_undo_target_hlc(
-        &mut self,
-        target: UndoTarget,
-        restored_prev_hlc: Hlc,
-        new_hlc: Hlc,
-    ) {
-        for tx in self.undo_stack.iter_mut().rev() {
-            if let Some(rec) = tx
-                .records
-                .iter_mut()
-                .find(|r| r.transition.target() == target)
-            {
-                if rec.applied_hlc == Some(restored_prev_hlc) {
-                    rec.applied_hlc = Some(new_hlc);
-                }
-                return;
-            }
-        }
+    pub(crate) fn relink_undo_targets(&mut self, relinks: Relinks) {
+        relink(&mut self.undo_stack, relinks);
     }
 
     /// Symmetric relinking on `redo_stack` when `redo()` re-applies a register transition from
     /// `expected_hlc -> new_hlc`, updating the next waiting transaction on `target` in `redo_stack`
     /// if and only if its `applied_hlc == Some(restored_prev_hlc)`.
-    pub(crate) fn relink_redo_target_hlc(
-        &mut self,
-        target: UndoTarget,
-        restored_prev_hlc: Hlc,
-        new_hlc: Hlc,
-    ) {
-        for tx in self.redo_stack.iter_mut().rev() {
-            if let Some(rec) = tx
-                .records
-                .iter_mut()
-                .find(|r| r.transition.target() == target)
-            {
-                if rec.applied_hlc == Some(restored_prev_hlc) {
-                    rec.applied_hlc = Some(new_hlc);
-                }
-                return;
-            }
-        }
+    pub(crate) fn relink_redo_targets(&mut self, relinks: Relinks) {
+        relink(&mut self.redo_stack, relinks);
     }
 
     /// Updates `applied_hlc` (and compressed `next` key) on an already-recorded explicit user
@@ -567,5 +578,23 @@ impl PeerUndoManager {
             self.undo_stack.drain(0..drop_count);
         }
         self.undo_stack.push(tx);
+    }
+}
+
+/// The timestamp each register had before a transaction and the one it has now, both restoring the
+/// same value.
+pub(crate) type Relinks = HashMap<UndoTarget, (Hlc, Hlc)>;
+
+/// Updates the latest record of every target. One pass, as transactions hold up to 100 000 cells.
+fn relink(stack: &mut [PeerUndoTransaction], mut relinks: Relinks) {
+    for rec in stack.iter_mut().rev().flat_map(|tx| &mut tx.records) {
+        if relinks.is_empty() {
+            return;
+        }
+        if let Some((restored, new)) = relinks.remove(&rec.transition.target()) {
+            if rec.applied_hlc == Some(restored) {
+                rec.applied_hlc = Some(new);
+            }
+        }
     }
 }

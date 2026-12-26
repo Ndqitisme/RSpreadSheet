@@ -564,6 +564,8 @@ export interface ParsedClipboardCell {
   readonly value: string | number | boolean | null;
   /** Input string safe to pass into `SheetBackend.setCellInput`. */
   readonly inputText: string;
+  /** The input for its value when `inputText` is a formula. */
+  readonly shownInput?: string;
   /** True when cell carries leading zeros or explicit text format (`@`). */
   readonly forceText: boolean;
   readonly style?: ClipboardCellStyle;
@@ -1077,6 +1079,7 @@ function classifyParsedCell(
       kind: 'text',
       value: options.explicitFormula,
       inputText: options.explicitFormula,
+      shownInput: classifyParsedCell(rawText, { ...options, explicitFormula: undefined }).inputText,
       forceText: false,
     });
   }

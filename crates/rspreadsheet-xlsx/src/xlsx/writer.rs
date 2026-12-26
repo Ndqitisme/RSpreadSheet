@@ -23,9 +23,9 @@ use rspreadsheet_model::{
     CellCoord, CellError, CellValue, CellView, CfValueObject, ColId, ColumnFilterKind,
     ComparisonOperator, ConditionalFormatKind, DataValidationKind, DxfStyle, Hyperlink,
     IconSetKind, PageOrder, PageOrientation, RichTextRun, RowId, SheetId, SheetStore,
-    SheetVisibility, SortOrder, StableRange, StyleId, ValidationErrorStyle, VisualRect, Workbook,
-    col_index_to_letters, excel_names_eq_ignore_case, format_a1, quote_sheet_name,
-    resolve_stable_range,
+    SheetVisibility, SortOrder, StableRange, StyleId, TextOperator, ValidationErrorStyle,
+    VisualRect, Workbook, col_index_to_letters, excel_names_eq_ignore_case, format_a1,
+    quote_sheet_name, resolve_stable_range, rule_base_cell,
 };
 
 use crate::opc::OpcWriter;
@@ -959,12 +959,7 @@ fn collect_workbook_dxfs(wb: &Workbook) -> (Vec<DxfStyle>, HashMap<usize, u32>) 
 
     for (s_idx, sh) in wb.sheets.iter().enumerate() {
         for (r_idx, rule) in sh.conditional_formats.iter().enumerate() {
-            let style_opt = match &rule.kind {
-                ConditionalFormatKind::CellValue { style, .. } => Some(style),
-                ConditionalFormatKind::Formula { style, .. } => Some(style),
-                _ => None,
-            };
-            if let Some(st) = style_opt {
+            if let Some(st) = rule.kind.style() {
                 let dxf_id = match dxfs.iter().position(|existing| existing == st) {
                     Some(pos) => pos as u32,
                     None => {
@@ -1478,11 +1473,16 @@ fn write_worksheet_xml(
             .map_err(|e| IoError::Xml(e.to_string()))?;
     }
 
-    // 9. `<conditionalFormatting>`
+    // 9. `<conditionalFormatting>`, with priorities counted from 1 as Excel requires.
+    let lowest = sh.conditional_formats.iter().map(|r| r.priority).min();
+    let raise = lowest.map_or(0, |p| 1i32.saturating_sub(p).max(0));
     for (r_idx, rule) in sh.conditional_formats.iter().enumerate() {
         if let Some(sqref) = format_sqref(&rule.ranges, sh) {
             let dxf_id = dxf_index_map.get(&((sheet_idx << 20) | r_idx)).copied();
-            write_conditional_format_rule(&mut writer, rule, &sqref, dxf_id)?;
+            let priority = rule.priority.saturating_add(raise);
+            let (row, col) = rule_base_cell(&rule.ranges, sh).unwrap_or_default();
+            let first_cell = format_a1(row, col, false, false);
+            write_conditional_format_rule(&mut writer, rule, priority, &sqref, &first_cell, dxf_id)?;
         }
     }
 
@@ -2116,40 +2116,15 @@ fn write_auto_filter_section(
             continue;
         }
         let rel_col = (vcol - rect.left_col).to_string();
-        if let ColumnFilterKind::Values {
-            allowed,
-            include_blanks,
-        } = &cf.kind
-        {
-            let mut fc = BytesStart::new("filterColumn");
-            fc.push_attribute(("colId", rel_col.as_str()));
-            writer
-                .write_event(Event::Start(fc))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
-
-            let mut fs = BytesStart::new("filters");
-            if *include_blanks {
-                fs.push_attribute(("blank", "1"));
-            }
-            writer
-                .write_event(Event::Start(fs))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
-            let mut sorted_vals: Vec<&str> = allowed.iter().map(String::as_str).collect();
-            sorted_vals.sort_unstable();
-            for val in sorted_vals {
-                let mut f_item = BytesStart::new("filter");
-                f_item.push_attribute(("val", val));
-                writer
-                    .write_event(Event::Empty(f_item))
-                    .map_err(|e| IoError::Xml(e.to_string()))?;
-            }
-            writer
-                .write_event(Event::End(BytesEnd::new("filters")))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
-            writer
-                .write_event(Event::End(BytesEnd::new("filterColumn")))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
-        }
+        let mut fc = BytesStart::new("filterColumn");
+        fc.push_attribute(("colId", rel_col.as_str()));
+        writer
+            .write_event(Event::Start(fc))
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+        write_column_filter(writer, &cf.kind)?;
+        writer
+            .write_event(Event::End(BytesEnd::new("filterColumn")))
+            .map_err(|e| IoError::Xml(e.to_string()))?;
     }
 
     if !af.sort_specs.is_empty() {
@@ -2183,6 +2158,93 @@ fn write_auto_filter_section(
     Ok(())
 }
 
+fn write_column_filter(
+    writer: &mut Writer<Vec<u8>>,
+    kind: &ColumnFilterKind,
+) -> Result<(), IoError> {
+    let flag = |on: bool| if on { "1" } else { "0" };
+    let (list, items) = match kind {
+        ColumnFilterKind::Values {
+            allowed,
+            include_blanks,
+            dates,
+        } => {
+            let mut list = BytesStart::new("filters");
+            if *include_blanks {
+                list.push_attribute(("blank", "1"));
+            }
+            let mut sorted_vals: Vec<&str> = allowed.iter().map(String::as_str).collect();
+            sorted_vals.sort_unstable();
+            let mut items = Vec::new();
+            for val in sorted_vals {
+                let mut item = BytesStart::new("filter");
+                item.push_attribute(("val", val));
+                items.push(item);
+            }
+            for parts in dates {
+                const NAMES: [&str; 6] = ["year", "month", "day", "hour", "minute", "second"];
+                let mut item = BytesStart::new("dateGroupItem");
+                for (name, part) in NAMES.iter().zip(parts) {
+                    item.push_attribute((*name, part.to_string().as_str()));
+                }
+                let grouping = NAMES[parts.len().clamp(1, NAMES.len()) - 1];
+                item.push_attribute(("dateTimeGrouping", grouping));
+                items.push(item);
+            }
+            (list, items)
+        }
+        ColumnFilterKind::Custom { conditions, any } => {
+            let mut list = BytesStart::new("customFilters");
+            if !any {
+                list.push_attribute(("and", "1"));
+            }
+            let mut items = Vec::new();
+            for condition in conditions {
+                let mut item = BytesStart::new("customFilter");
+                if condition.operator != ComparisonOperator::Equal {
+                    let operator = format_comparison_operator(condition.operator);
+                    item.push_attribute(("operator", operator));
+                }
+                // Excel stores "is blank" as a comparison with one space.
+                let blank = condition.value.is_empty();
+                item.push_attribute(("val", if blank { " " } else { condition.value.as_str() }));
+                items.push(item);
+            }
+            (list, items)
+        }
+        ColumnFilterKind::Top {
+            count,
+            percent,
+            bottom,
+        } => {
+            let mut item = BytesStart::new("top10");
+            item.push_attribute(("top", flag(!bottom)));
+            item.push_attribute(("percent", flag(*percent)));
+            item.push_attribute(("val", count.to_string().as_str()));
+            return writer
+                .write_event(Event::Empty(item))
+                .map_err(|e| IoError::Xml(e.to_string()));
+        }
+        ColumnFilterKind::Average { above } => {
+            let mut item = BytesStart::new("dynamicFilter");
+            item.push_attribute(("type", if *above { "aboveAverage" } else { "belowAverage" }));
+            return writer
+                .write_event(Event::Empty(item))
+                .map_err(|e| IoError::Xml(e.to_string()));
+        }
+    };
+    let end = list.to_end().into_owned();
+    let events = std::iter::once(Event::Start(list.clone()))
+        .chain(items.into_iter().map(Event::Empty))
+        .chain(std::iter::once(Event::End(end)));
+    for event in events {
+        writer
+            .write_event(event)
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+    }
+    Ok(())
+}
+
 fn format_comparison_operator(op: ComparisonOperator) -> &'static str {
     match op {
         ComparisonOperator::Between => "between",
@@ -2203,6 +2265,7 @@ fn write_data_validation_rule(
 ) -> Result<(), IoError> {
     let mut elem = BytesStart::new("dataValidation");
     let (v_type, op_opt, f1, f2, hide_dropdown) = match &dv.kind {
+        DataValidationKind::Any => ("none", None, "", None, false),
         DataValidationKind::List {
             source,
             show_dropdown,
@@ -2235,6 +2298,28 @@ fn write_data_validation_rule(
             formula2,
         } => (
             "date",
+            Some(*operator),
+            formula1.as_str(),
+            formula2.as_deref(),
+            false,
+        ),
+        DataValidationKind::Time {
+            operator,
+            formula1,
+            formula2,
+        } => (
+            "time",
+            Some(*operator),
+            formula1.as_str(),
+            formula2.as_deref(),
+            false,
+        ),
+        DataValidationKind::TextLength {
+            operator,
+            formula1,
+            formula2,
+        } => (
+            "textLength",
             Some(*operator),
             formula1.as_str(),
             formula2.as_deref(),
@@ -2278,6 +2363,12 @@ fn write_data_validation_rule(
     }
     elem.push_attribute(("sqref", sqref));
 
+    if matches!(dv.kind, DataValidationKind::Any) {
+        return writer
+            .write_event(Event::Empty(elem))
+            .map_err(|e| IoError::Xml(e.to_string()));
+    }
+
     writer
         .write_event(Event::Start(elem))
         .map_err(|e| IoError::Xml(e.to_string()))?;
@@ -2315,7 +2406,9 @@ fn write_data_validation_rule(
 fn write_conditional_format_rule(
     writer: &mut Writer<Vec<u8>>,
     rule: &rspreadsheet_model::ConditionalFormatRule,
+    priority: i32,
     sqref: &str,
+    first_cell: &str,
     dxf_id: Option<u32>,
 ) -> Result<(), IoError> {
     let mut cf_root = BytesStart::new("conditionalFormatting");
@@ -2325,51 +2418,48 @@ fn write_conditional_format_rule(
         .map_err(|e| IoError::Xml(e.to_string()))?;
 
     let mut r_elem = BytesStart::new("cfRule");
-    let prio_s = rule.priority.max(1).to_string();
-    let dxf_s = dxf_id.map(|id| id.to_string());
+    let prio_s = priority.to_string();
 
     match &rule.kind {
-        ConditionalFormatKind::CellValue {
-            operator,
-            formula1,
-            formula2,
-            ..
-        } => {
-            r_elem.push_attribute(("type", "cellIs"));
-            if let Some(ref ds) = dxf_s {
-                r_elem.push_attribute(("dxfId", ds.as_str()));
-            }
-            r_elem.extend_attributes([
-                ("priority", prio_s.as_str()),
-                ("operator", format_comparison_operator(*operator)),
-            ]);
-            if rule.stop_if_true {
-                r_elem.push_attribute(("stopIfTrue", "1"));
-            }
-            writer
-                .write_event(Event::Start(r_elem))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
-            write_cf_formula_child(writer, formula1)?;
-            if let Some(f2) = formula2 {
-                write_cf_formula_child(writer, f2)?;
-            }
-            writer
-                .write_event(Event::End(BytesEnd::new("cfRule")))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
-        }
-        ConditionalFormatKind::Formula { formula, .. } => {
-            r_elem.push_attribute(("type", "expression"));
-            if let Some(ref ds) = dxf_s {
-                r_elem.push_attribute(("dxfId", ds.as_str()));
+        ConditionalFormatKind::CellValue { .. }
+        | ConditionalFormatKind::Formula { .. }
+        | ConditionalFormatKind::Text { .. }
+        | ConditionalFormatKind::Blanks { .. }
+        | ConditionalFormatKind::Errors { .. }
+        | ConditionalFormatKind::Duplicates { .. }
+        | ConditionalFormatKind::Top { .. }
+        | ConditionalFormatKind::Average { .. }
+        | ConditionalFormatKind::TimePeriod { .. } => {
+            let (rule_type, attributes) = highlight_rule_attributes(&rule.kind);
+            r_elem.push_attribute(("type", rule_type));
+            if let Some(id) = dxf_id {
+                r_elem.push_attribute(("dxfId", id.to_string().as_str()));
             }
             r_elem.push_attribute(("priority", prio_s.as_str()));
             if rule.stop_if_true {
                 r_elem.push_attribute(("stopIfTrue", "1"));
             }
+            for (name, value) in &attributes {
+                r_elem.push_attribute((*name, value.as_str()));
+            }
             writer
                 .write_event(Event::Start(r_elem))
                 .map_err(|e| IoError::Xml(e.to_string()))?;
-            write_cf_formula_child(writer, formula)?;
+            match &rule.kind {
+                ConditionalFormatKind::CellValue {
+                    formula1, formula2, ..
+                } => {
+                    write_cf_formula_child(writer, formula1)?;
+                    if let Some(f2) = formula2 {
+                        write_cf_formula_child(writer, f2)?;
+                    }
+                }
+                kind => {
+                    if let Some(formula) = kind.cell_formula(first_cell) {
+                        write_cf_formula_child(writer, &formula)?;
+                    }
+                }
+            }
             writer
                 .write_event(Event::End(BytesEnd::new("cfRule")))
                 .map_err(|e| IoError::Xml(e.to_string()))?;
@@ -2488,6 +2578,74 @@ fn write_conditional_format_rule(
         .write_event(Event::End(BytesEnd::new("conditionalFormatting")))
         .map_err(|e| IoError::Xml(e.to_string()))?;
     Ok(())
+}
+
+/// `type` of a rule that gives its cells a format, and the attributes only that type has.
+fn highlight_rule_attributes(
+    kind: &ConditionalFormatKind,
+) -> (&'static str, Vec<(&'static str, String)>) {
+    match kind {
+        ConditionalFormatKind::CellValue { operator, .. } => (
+            "cellIs",
+            vec![("operator", format_comparison_operator(*operator).to_string())],
+        ),
+        ConditionalFormatKind::Text { operator, text, .. } => {
+            let (rule_type, operator) = match operator {
+                TextOperator::Contains => ("containsText", "containsText"),
+                TextOperator::NotContains => ("notContainsText", "notContains"),
+                TextOperator::BeginsWith => ("beginsWith", "beginsWith"),
+                TextOperator::EndsWith => ("endsWith", "endsWith"),
+            };
+            (
+                rule_type,
+                vec![("operator", operator.to_string()), ("text", text.clone())],
+            )
+        }
+        ConditionalFormatKind::Blanks { blank: true, .. } => ("containsBlanks", vec![]),
+        ConditionalFormatKind::Blanks { .. } => ("notContainsBlanks", vec![]),
+        ConditionalFormatKind::Errors { error: true, .. } => ("containsErrors", vec![]),
+        ConditionalFormatKind::Errors { .. } => ("notContainsErrors", vec![]),
+        ConditionalFormatKind::Duplicates { unique: true, .. } => ("uniqueValues", vec![]),
+        ConditionalFormatKind::Duplicates { .. } => ("duplicateValues", vec![]),
+        ConditionalFormatKind::Top {
+            rank,
+            percent,
+            bottom,
+            ..
+        } => {
+            let mut attributes = Vec::new();
+            if *percent {
+                attributes.push(("percent", "1".to_string()));
+            }
+            if *bottom {
+                attributes.push(("bottom", "1".to_string()));
+            }
+            attributes.push(("rank", rank.to_string()));
+            ("top10", attributes)
+        }
+        ConditionalFormatKind::Average {
+            below,
+            or_equal,
+            std_dev,
+            ..
+        } => {
+            let mut attributes = Vec::new();
+            if *below {
+                attributes.push(("aboveAverage", "0".to_string()));
+            }
+            if *or_equal {
+                attributes.push(("equalAverage", "1".to_string()));
+            }
+            if *std_dev > 0 {
+                attributes.push(("stdDev", std_dev.to_string()));
+            }
+            ("aboveAverage", attributes)
+        }
+        ConditionalFormatKind::TimePeriod { period, .. } => {
+            ("timePeriod", vec![("timePeriod", period.name().to_string())])
+        }
+        _ => ("expression", vec![]),
+    }
 }
 
 fn write_cf_formula_child(writer: &mut Writer<Vec<u8>>, f: &str) -> Result<(), IoError> {

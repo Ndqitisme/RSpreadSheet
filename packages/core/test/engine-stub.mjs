@@ -22,6 +22,15 @@ export class EngineStub {
     return engine;
   }
 
+  active_sheet() {
+    return 0;
+  }
+  set_active_sheet() {}
+  paste_cells(...args) {
+    this.calls.push(['paste_cells', ...args]);
+    return new Uint32Array(4);
+  }
+
   sheet_ids() {
     return new Uint16Array([0]);
   }

@@ -4,7 +4,7 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use rspreadsheet_locale::excel_float_eq;
+use rspreadsheet_locale::{NumberCulture, excel_float_eq};
 use rspreadsheet_model::{CellError, SheetId};
 
 use crate::ast::ExprAst;
@@ -597,7 +597,7 @@ fn fn_groupby(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     let grand_row_opt: Option<Vec<EvalScalar>> = if total_depth != 0 {
         // Secondary label columns on `Total` row use `""` (not `EvalScalar::Empty` which spills as `0`)!
         let mut gr = vec![EvalScalar::text(""); out_cols];
-        gr[0] = EvalScalar::text("Total");
+        gr[0] = EvalScalar::text(total_label(session));
         for vc in 0..values.cols {
             gr[row_fields.cols + vc] =
                 aggregate_values(session, &callable, &grand_val_cols[vc], &grand_val_cols[vc]);
@@ -635,7 +635,7 @@ fn fn_groupby(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
             }
             let mut sub_row = vec![EvalScalar::text(""); out_cols];
             sub_row[0] = render_group_key_scalar(&outer_key);
-            sub_row[1] = EvalScalar::text("Total");
+            sub_row[1] = EvalScalar::text(total_label(session));
             for vc in 0..values.cols {
                 sub_row[row_fields.cols + vc] =
                     aggregate_values(session, &callable, &sub_cols[vc], &grand_val_cols[vc]);
@@ -670,6 +670,15 @@ fn fn_groupby(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         }
     }
     EvalValue::Array(Array2D::new(final_r, out_cols, flat))
+}
+
+/// Excel labels the totals in the language it runs in.
+fn total_label(session: &EvalSession<'_>) -> &'static str {
+    if *session.culture == NumberCulture::VI_VN_PINNED {
+        "Tổng"
+    } else {
+        "Total"
+    }
 }
 
 /// Excel 365 `PIVOTBY(row_fields, col_fields, values, function, [field_headers], [row_total_depth], [row_sort_order], [col_total_depth], [col_sort_order], [filter_array], [relative_to])`.
@@ -882,7 +891,7 @@ fn fn_pivotby(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         let mut write_col_slot = row_fields.cols;
         if has_col_grand && col_grand_left {
             if lvl == 0 {
-                hrow[write_col_slot] = EvalScalar::text("Total");
+                hrow[write_col_slot] = EvalScalar::text(total_label(session));
             }
             write_col_slot += values.cols;
         }
@@ -893,7 +902,7 @@ fn fn_pivotby(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
             write_col_slot += values.cols;
         }
         if has_col_grand && !col_grand_left && lvl == 0 {
-            hrow[write_col_slot] = EvalScalar::text("Total");
+            hrow[write_col_slot] = EvalScalar::text(total_label(session));
         }
         out_matrix.push(hrow);
     }
@@ -919,7 +928,7 @@ fn fn_pivotby(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
 
     let build_grand_row = |sess: &mut EvalSession<'_>| -> Vec<EvalScalar> {
         let mut grow = vec![EvalScalar::text(""); total_out_cols];
-        grow[0] = EvalScalar::text("Total");
+        grow[0] = EvalScalar::text(total_label(sess));
 
         let mut write_slot = row_fields.cols;
         if has_col_grand && col_grand_left {

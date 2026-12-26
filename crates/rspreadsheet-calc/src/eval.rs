@@ -357,22 +357,25 @@ impl<'a> EvalSession<'a> {
                 }
             }
         }
-        let mut check_overlay = false;
-        if !self.overlay_values.is_empty() {
-            for &coord in self.overlay_values.keys() {
-                if coord.sheet == sid {
-                    if let (Some(vr), Some(vc)) = (
-                        sheet.rows.index_of(coord.row),
-                        sheet.cols.index_of(coord.col),
-                    ) {
-                        if rect.contains(vr, vc) {
-                            check_overlay = true;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
+        let cells = (rect.row_span() as usize).saturating_mul(rect.col_span() as usize);
+        let check_overlay = if cells < self.overlay_values.len() {
+            (rect.top_row..=rect.bottom_row).any(|vr| {
+                (rect.left_col..=rect.right_col).any(|vc| {
+                    sheet.cell_ids_at(vr, vc).is_some_and(|(row, col)| {
+                        self.overlay_values.contains_key(&CellCoord::new(sid, row, col))
+                    })
+                })
+            })
+        } else {
+            self.overlay_values.keys().any(|coord| {
+                coord.sheet == sid
+                    && sheet
+                        .rows
+                        .index_of(coord.row)
+                        .zip(sheet.cols.index_of(coord.col))
+                        .is_some_and(|(vr, vc)| rect.contains(vr, vc))
+            })
+        };
         AreaScanFlags {
             local_sheet: Some(sid),
             check_active,

@@ -8,10 +8,21 @@ export class WorkbookEngine {
     free(): void;
     [Symbol.dispose](): void;
     /**
+     * The sheet that was open when the workbook was saved.
+     */
+    active_sheet(): number;
+    /**
      * Appends a new worksheet (auto-generating a unique localized name when `name` is `None` or empty)
      * and returns its 0-based sheet index.
      */
     add_sheet(name?: string | null): number;
+    /**
+     * Adds a subtotal row below each run of equal values in `group_col` and a grand total below
+     * `range`, which has no header row. `function` is the first argument of `SUBTOTAL`; `labels` are
+     * the group label, with `{}` for the value, and the grand total label. Without `cols` the
+     * existing subtotals are only removed.
+     */
+    add_subtotals(sheet: number, range: Uint32Array | number[], group_col: number, _function: number, cols: Uint32Array | number[], replace: boolean, labels: string[], now_ms: number): void;
     /**
      * `[filled, numeric, sum, min, max]` over the union of `ranges`.
      */
@@ -31,6 +42,10 @@ export class WorkbookEngine {
      */
     auto_filter_range(sheet: number): Uint32Array;
     /**
+     * Sizes rows or columns to their contents.
+     */
+    auto_fit(sheet: number, cols: boolean, spans: Uint32Array | number[], now_ms: number): void;
+    /**
      * Sizes column `col` to its widest text and returns the new width.
      */
     auto_fit_col(sheet: number, col: number, now_ms: number): number;
@@ -42,6 +57,14 @@ export class WorkbookEngine {
      * One cell as a JSON `CellSnapshot`.
      */
     cell_snapshot(sheet: number, row: number, col: number): string;
+    /**
+     * Takes `ranges` out of every conditional format of the sheet.
+     */
+    clear_conditional_formats(sheet: number, ranges: Uint32Array | number[], now_ms: number): void;
+    /**
+     * Shows every row again and keeps the filter buttons.
+     */
+    clear_filters(sheet: number, now_ms: number): void;
     /**
      * Clears values and formulas in `range`, keeping formatting.
      */
@@ -83,9 +106,27 @@ export class WorkbookEngine {
      */
     column_values(sheet: number, col: number): string;
     /**
-     * `[first_row, last_row]` that [`Self::reorder_rows`] acts on, or `[]` when there is no data.
+     * Conditional formats of a sheet as JSON `ConditionalFormat[]`, the one applied first at the
+     * start. Formulas are written as in [`Self::data_validations`].
      */
-    data_row_span(sheet: number): Uint32Array;
+    conditional_formats(sheet: number, row: number, col: number): string;
+    /**
+     * Keeps a copy of `range` for [`Self::paste`]. Pasting cut cells moves them.
+     */
+    copy_range(sheet: number, range: Uint32Array | number[], cut: boolean): void;
+    /**
+     * `[top, left, bottom, right]` of the filled block around a cell, as Ctrl+Shift+* selects it.
+     */
+    current_region(sheet: number, row: number, col: number): Uint32Array;
+    /**
+     * Validation rules of a sheet as JSON `DataValidation[]`. Their formulas are written for the
+     * active cell `(row, col)` where it belongs to the rule, else for the first cell of the rule.
+     */
+    data_validations(sheet: number, row: number, col: number): string;
+    /**
+     * Defined names of the workbook as JSON `DefinedName[]`.
+     */
+    defined_names(): string;
     /**
      * Deletes `count` columns starting at visual index `at_col` on `sheet`.
      */
@@ -99,6 +140,15 @@ export class WorkbookEngine {
      * Deletes worksheet at 0-based `sheet` index (refusing to delete the last visible worksheet).
      */
     delete_sheet(sheet: number): boolean;
+    /**
+     * JSON `DataDescription` of a range: whether its first row reads as a header, and the title,
+     * kind and colours of each column.
+     */
+    describe_data(sheet: number, range: Uint32Array | number[]): string;
+    /**
+     * Copies a sheet with everything on it, puts the copy after it and returns its index.
+     */
+    duplicate_sheet(sheet: number, now_ms: number): number;
     end_edit_group(): void;
     /**
      * Makes at least `rows` × `cols` cells available for scrolling and editing. Blank rows and
@@ -106,13 +156,36 @@ export class WorkbookEngine {
      */
     ensure_grid(sheet: number, rows: number, cols: number): void;
     /**
-     * Copies `source` over `target`, repeating it as needed and shifting relative references.
+     * Last row a double-click on the fill handle of `range` fills: as far as the neighbouring
+     * column, left before right, has data without a gap.
      */
-    fill_range(sheet: number, source: Uint32Array | number[], target: Uint32Array | number[], now_ms: number): void;
+    fill_down_end(sheet: number, range: Uint32Array | number[]): number;
+    /**
+     * Fills `target` from `source`: `copy` repeats the cells, `auto` continues their series as a drag
+     * of the fill handle does, `inverted` as one with Ctrl held, `series` continues every value,
+     * `formats` and `values` repeat only that part. Relative references shift.
+     */
+    fill_range(sheet: number, source: Uint32Array | number[], target: Uint32Array | number[], mode: string, now_ms: number): void;
+    /**
+     * Continues from the first cell of every column of `range` (of every row when `along_rows`) by
+     * `step` until `stop`, both given as typed. `kind`: `linear`, `growth`, `day`, `weekday`,
+     * `month` or `year`. A single cell grows into as many cells as `stop` needs. Returns the range
+     * filled.
+     */
+    fill_steps(sheet: number, range: Uint32Array | number[], along_rows: boolean, kind: string, step: string, stop: string, now_ms: number): Uint32Array;
     /**
      * Shows only the rows whose text in `col` is one of `allowed`; `None` removes the condition.
      */
     filter_column(sheet: number, col: number, allowed: string[] | null | undefined, now_ms: number): void;
+    /**
+     * Kind of value most cells of a filter column hold: `text`, `number` or `date`.
+     */
+    filter_column_kind(sheet: number, col: number): string;
+    /**
+     * Filter condition of a column as JSON `FilterCondition`, or `""` when it has none. Numbers and
+     * dates are written as the user would type them.
+     */
+    filter_condition(sheet: number, col: number): string;
     /**
      * Cells whose displayed text contains `query`, as `[row, col, ...]`. Hidden rows and columns
      * are skipped.
@@ -132,6 +205,19 @@ export class WorkbookEngine {
      * Returns the active locale identifier (`"vi-VN"`, `"en-US"`, etc.).
      */
     get_locale(): string;
+    /**
+     * Changes the input cell so that the formula cell shows `goal` and returns the new input.
+     * Without a solution nothing changes. Cells are `[row, col]`.
+     */
+    goal_seek(sheet: number, formula: Uint32Array | number[], goal: number, input: Uint32Array | number[], now_ms: number): number | undefined;
+    /**
+     * Link of a cell as JSON `HyperlinkTarget`, or `""`: its own one, or that of `=HYPERLINK(…)`.
+     */
+    hyperlink_at(sheet: number, row: number, col: number): string;
+    /**
+     * Hyperlinks of a sheet as JSON `CellHyperlink[]`.
+     */
+    hyperlinks(sheet: number): string;
     /**
      * Inserts `count` columns before visual index `at_col` on `sheet`.
      */
@@ -166,9 +252,39 @@ export class WorkbookEngine {
      */
     merges(sheet: number): Uint32Array;
     /**
+     * Moves a sheet to position `to` among all sheets, hidden ones included.
+     */
+    move_sheet(sheet: number, to: number, now_ms: number): void;
+    /**
      * Creates a new blank `WorkbookEngine` configured for `locale_id` (`"vi-VN"` or `"en-US"`).
      */
     constructor(locale_id: string);
+    /**
+     * Applies the conditional formats in the order of `ids`.
+     */
+    order_conditional_formats(sheet: number, ids: string[], now_ms: number): void;
+    /**
+     * Gives `target` the formatting of `source`, repeated as pasting would.
+     */
+    paint_format(source_sheet: number, source: Uint32Array | number[], sheet: number, target: Uint32Array | number[], now_ms: number): void;
+    /**
+     * Reads a number typed in the language of the workbook view.
+     */
+    parse_number(text: string): number | undefined;
+    /**
+     * Pastes the copied cells into the selection `target` and returns the range they fill, which is
+     * empty when there are none. The block repeats when the selection is a multiple of it.
+     *
+     * `what`: `all`, `formulas`, `values`, `formats`, `comments`, `validation`, `widths`, `values-number-formats`
+     * or `all-but-borders`. `operation`: `none`, `add`, `subtract`, `multiply` or `divide`.
+     */
+    paste(sheet: number, target: Uint32Array | number[], what: string, operation: string, skip_blanks: boolean, transpose: boolean, now_ms: number): Uint32Array;
+    /**
+     * Pastes cells that come from another program or workbook. `tsv` holds what would be typed into
+     * them, `styles` one line per formatted cell as in [`Self::apply_styles`] and `merges` ranges,
+     * both relative to the block. `origin` is the cell its formulas were written in.
+     */
+    paste_cells(sheet: number, target: Uint32Array | number[], origin: Uint32Array | number[], tsv: string, styles: string, merges: Uint32Array | number[], what: string, operation: string, skip_blanks: boolean, transpose: boolean, now_ms: number): Uint32Array;
     /**
      * Shows a new column width while the user is still dragging, without recording an edit.
      */
@@ -181,6 +297,10 @@ export class WorkbookEngine {
      * JSON array of `CellSnapshot`s for the cells of a range that hold data or formatting.
      */
     range_snapshot(sheet: number, range: Uint32Array | number[]): string;
+    /**
+     * Tests the rows again after their cells have changed.
+     */
+    reapply_filter(sheet: number, now_ms: number): void;
     /**
      * Forces a full recalculation of all registered formulas in the workbook and returns the
      * number of evaluated formula cells.
@@ -195,6 +315,12 @@ export class WorkbookEngine {
      * argument as a scalar or a 2D array and returns a scalar, a 2D array or `{ error: "#N/A" }`.
      */
     register_function(name: string, callback: Function): void;
+    remove_conditional_format(sheet: number, id: string, now_ms: number): void;
+    /**
+     * Removes the rows of `range` whose displayed values in `cols` repeat an earlier row, moves the
+     * rest up and returns how many were removed.
+     */
+    remove_duplicates(sheet: number, range: Uint32Array | number[], cols: Uint32Array | number[], now_ms: number): number;
     /**
      * Renames worksheet at 0-based `sheet` index after validating Excel's 31-char & uniqueness rules.
      */
@@ -208,12 +334,6 @@ export class WorkbookEngine {
      * and returns the encoded byte length (read via `render_buffer_ptr()` in WASM linear memory).
      */
     render_viewport(sheet: number, scroll_x: number, scroll_y: number, vw: number, vh: number, dpr: number): number;
-    /**
-     * Rearranges the data rows so that the `i`-th row of the block receives the cells of row
-     * `order[i]`, then marks `sort_col` as the sorted column. The caller computes `order` because
-     * only the host has locale-aware text collation.
-     */
-    reorder_rows(sheet: number, order: Uint32Array | number[], sort_col: number, ascending: boolean, now_ms: number): void;
     /**
      * Replaces `query` in the given `[row, col, ...]` cells and returns how many changed. Formula
      * cells are left alone.
@@ -235,9 +355,17 @@ export class WorkbookEngine {
      */
     save_xlsx(): Uint8Array;
     /**
+     * Sets the sheet that is open when the saved file is opened.
+     */
+    set_active_sheet(sheet: number): void;
+    /**
      * Turns the filter on for `range` (first row is the header), or off when `range` is empty.
      */
     set_auto_filter(sheet: number, range: Uint32Array | number[], now_ms: number): void;
+    /**
+     * Gives rows or columns the same size.
+     */
+    set_axis_size(sheet: number, cols: boolean, spans: Uint32Array | number[], px: number, now_ms: number): void;
     /**
      * Tags every drawn cell with its row and column, needed by cell decorator plugins.
      */
@@ -255,14 +383,44 @@ export class WorkbookEngine {
      */
     set_collab_peer_id(peer_id: number): void;
     /**
-     * Sets the note on a cell; `None` or blank text removes it.
+     * Sets the note on a cell; `None` or blank text removes it. `author` signs a new note, a changed
+     * one keeps its author.
      */
-    set_comment(sheet: number, row: number, col: number, text: string | null | undefined, now_ms: number): void;
+    set_comment(sheet: number, row: number, col: number, text: string | null | undefined, author: string | null | undefined, now_ms: number): void;
+    /**
+     * Replaces the conditional format `id`, or adds one above the others when `id` is empty, and
+     * returns its id. Formulas are written for the cell `(row, col)`.
+     */
+    set_conditional_format(sheet: number, id: string, ranges: Uint32Array | number[], fields: string[], row: number, col: number, now_ms: number): string;
+    /**
+     * Gives `ranges` the validation rule in `fields`, in place of what they had; no fields removes
+     * theirs. Formulas are written for the cell `(row, col)`.
+     */
+    set_data_validation(sheet: number, ranges: Uint32Array | number[], fields: string[], row: number, col: number, now_ms: number): void;
+    /**
+     * Gives `name` the formula `formula` in the whole workbook, or only on `sheet`. An empty
+     * formula removes the name.
+     */
+    set_defined_name(sheet: number | null | undefined, name: string, formula: string, comment: string, now_ms: number): void;
+    /**
+     * Shows only the rows that meet `rules`, each written as `operator<TAB>value`; `any` joins two
+     * comparisons with "or".
+     */
+    set_filter_condition(sheet: number, col: number, rules: string[], any: boolean, now_ms: number): void;
     /**
      * Highlights search results given as `[row, col, ...]`; `current` is the index of the active one.
      */
     set_find_matches(cells: Uint32Array | number[], current: number): void;
     set_freeze(sheet: number, rows: number, cols: number, now_ms: number): void;
+    /**
+     * Hides or shows rows (`cols` false) or columns. Rows a filter leaves out stay hidden. Showing
+     * lines of which none is hidden shows the hidden ones next to them.
+     */
+    set_hidden(sheet: number, cols: boolean, spans: Uint32Array | number[], hidden: boolean, now_ms: number): void;
+    /**
+     * Links a cell to `target`, `location` or both; no fields removes its link.
+     */
+    set_hyperlink(sheet: number, row: number, col: number, fields: string[], now_ms: number): void;
     /**
      * Switches the active `NumberCulture` (`"vi-VN"` or `"en-US"`) for number input, SSF display,
      * and formula formatting.
@@ -279,6 +437,14 @@ export class WorkbookEngine {
      * are `[]` or one range, `extras` holds any number of ranges.
      */
     set_selection(active: Uint32Array | number[], primary: Uint32Array | number[], extras: Uint32Array | number[], copy: Uint32Array | number[], is_cut: boolean): void;
+    /**
+     * Hides or shows a sheet. The last visible sheet cannot be hidden.
+     */
+    set_sheet_hidden(sheet: number, hidden: boolean, now_ms: number): void;
+    /**
+     * Sets the tab colour (`0xAARRGGBB`); `None` removes it.
+     */
+    set_sheet_tab_color(sheet: number, argb: number | null | undefined, now_ms: number): void;
     /**
      * Switches between the spreadsheet (`false`) and table (`true`) look.
      */
@@ -318,9 +484,28 @@ export class WorkbookEngine {
      */
     sheet_tab_colors(): Uint32Array;
     /**
-     * Moves the relative references of `formula` by the given number of rows and columns.
+     * Sorts the rows of `range`, which has no header row. `levels` holds `column, by, descending,
+     * colour` per level, where `by` is 0 for values, 1 for the cell colour and 2 for the font colour,
+     * and colour is `RRGGBB` plus one, or 0 for cells without one. `ranks` is the position of each
+     * text of [`Self::sort_texts`] for the columns compared by value.
      */
-    static shift_formula(formula: string, rows: number, cols: number): string;
+    sort_range(sheet: number, range: Uint32Array | number[], levels: Uint32Array | number[], ranks: Uint32Array | number[], now_ms: number): void;
+    /**
+     * Distinct texts in the given columns of `range`. The host puts them in the order of the user's
+     * language and passes their positions to [`Self::sort_range`].
+     */
+    sort_texts(sheet: number, range: Uint32Array | number[], cols: Uint32Array | number[]): string[];
+    /**
+     * JSON `SplitPreview` of splitting the column `source`: its first `limit` rows, the number of
+     * columns, and how many filled cells the result would replace.
+     */
+    split_preview(sheet: number, source: Uint32Array | number[], delimiters: string, merge: boolean, quote: string | null | undefined, breaks: Uint32Array | number[] | null | undefined, formats: string[], target: Uint32Array | number[], limit: number): string;
+    /**
+     * Splits the texts of the column `source` into columns starting at `target` (`[row, col]`).
+     * `breaks` selects fixed width. `formats` holds `general`, `text`, `dmy`, `mdy`, `ymd` or `skip`
+     * per column.
+     */
+    split_text(sheet: number, source: Uint32Array | number[], delimiters: string, merge: boolean, quote: string | null | undefined, breaks: Uint32Array | number[] | null | undefined, formats: string[], target: Uint32Array | number[], now_ms: number): void;
     /**
      * Total number of built-in Excel & Excel 365 functions supported by `rspreadsheet-calc` (`303`).
      */
@@ -338,6 +523,14 @@ export class WorkbookEngine {
      * `[top, left, bottom, right]` of the cells holding data or formatting, `[]` on a blank sheet.
      */
     used_bounds(sheet: number): Uint32Array;
+    /**
+     * JSON `ValidationAlert` of the rule that `input`, typed into a cell, would break.
+     */
+    validate_input(sheet: number, row: number, col: number, input: string): string | undefined;
+    /**
+     * Entries of the dropdown of a cell as JSON `ValidationListItem[]`, `None` when it has none.
+     */
+    validation_list(sheet: number, row: number, col: number): string | undefined;
 }
 
 export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
@@ -345,14 +538,19 @@ export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembl
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
     readonly __wbg_workbookengine_free: (a: number, b: number) => void;
+    readonly workbookengine_active_sheet: (a: number) => number;
     readonly workbookengine_add_sheet: (a: number, b: number, c: number) => number;
+    readonly workbookengine_add_subtotals: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number) => [number, number];
     readonly workbookengine_aggregates: (a: number, b: number, c: number, d: number) => [number, number];
     readonly workbookengine_apply_batch_tsv: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
     readonly workbookengine_apply_styles: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly workbookengine_auto_filter_range: (a: number, b: number) => [number, number];
+    readonly workbookengine_auto_fit: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
     readonly workbookengine_auto_fit_col: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly workbookengine_begin_edit_group: (a: number) => void;
     readonly workbookengine_cell_snapshot: (a: number, b: number, c: number, d: number) => [number, number];
+    readonly workbookengine_clear_conditional_formats: (a: number, b: number, c: number, d: number, e: number) => [number, number];
+    readonly workbookengine_clear_filters: (a: number, b: number, c: number) => [number, number];
     readonly workbookengine_clear_range: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly workbookengine_col_at: (a: number, b: number, c: number) => number;
     readonly workbookengine_col_offset_px: (a: number, b: number, c: number) => number;
@@ -364,18 +562,31 @@ export interface InitOutput {
     readonly workbookengine_collab_state_vector: (a: number) => [number, number];
     readonly workbookengine_column_sort_order: (a: number, b: number, c: number) => number;
     readonly workbookengine_column_values: (a: number, b: number, c: number) => [number, number];
-    readonly workbookengine_data_row_span: (a: number, b: number) => [number, number];
+    readonly workbookengine_conditional_formats: (a: number, b: number, c: number, d: number) => [number, number];
+    readonly workbookengine_copy_range: (a: number, b: number, c: number, d: number, e: number) => void;
+    readonly workbookengine_current_region: (a: number, b: number, c: number, d: number) => [number, number];
+    readonly workbookengine_data_validations: (a: number, b: number, c: number, d: number) => [number, number];
+    readonly workbookengine_defined_names: (a: number) => [number, number];
     readonly workbookengine_delete_cols: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly workbookengine_delete_rows: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly workbookengine_delete_sheet: (a: number, b: number) => number;
+    readonly workbookengine_describe_data: (a: number, b: number, c: number, d: number) => [number, number];
+    readonly workbookengine_duplicate_sheet: (a: number, b: number, c: number) => [number, number, number];
     readonly workbookengine_end_edit_group: (a: number) => void;
     readonly workbookengine_ensure_grid: (a: number, b: number, c: number, d: number) => void;
-    readonly workbookengine_fill_range: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
+    readonly workbookengine_fill_down_end: (a: number, b: number, c: number, d: number) => number;
+    readonly workbookengine_fill_range: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number];
+    readonly workbookengine_fill_steps: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number) => [number, number, number, number];
     readonly workbookengine_filter_column: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
+    readonly workbookengine_filter_column_kind: (a: number, b: number, c: number) => [number, number];
+    readonly workbookengine_filter_condition: (a: number, b: number, c: number) => [number, number];
     readonly workbookengine_find: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly workbookengine_get_cell_display: (a: number, b: number, c: number, d: number) => [number, number];
     readonly workbookengine_get_cell_formula: (a: number, b: number, c: number, d: number) => [number, number];
     readonly workbookengine_get_locale: (a: number) => [number, number];
+    readonly workbookengine_goal_seek: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
+    readonly workbookengine_hyperlink_at: (a: number, b: number, c: number, d: number) => [number, number];
+    readonly workbookengine_hyperlinks: (a: number, b: number) => [number, number];
     readonly workbookengine_insert_cols: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly workbookengine_insert_rows: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly workbookengine_is_col_hidden: (a: number, b: number, c: number) => number;
@@ -385,35 +596,53 @@ export interface InitOutput {
     readonly workbookengine_load_bytes: (a: number, b: number, c: number) => [number, number, number];
     readonly workbookengine_merge: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
     readonly workbookengine_merges: (a: number, b: number) => [number, number];
+    readonly workbookengine_move_sheet: (a: number, b: number, c: number, d: number) => [number, number];
     readonly workbookengine_new: (a: number, b: number) => number;
+    readonly workbookengine_order_conditional_formats: (a: number, b: number, c: number, d: number, e: number) => [number, number];
+    readonly workbookengine_paint_format: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number];
+    readonly workbookengine_parse_number: (a: number, b: number, c: number) => [number, number];
+    readonly workbookengine_paste: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => [number, number, number, number];
+    readonly workbookengine_paste_cells: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number, q: number, r: number, s: number) => [number, number, number, number];
     readonly workbookengine_preview_col_width: (a: number, b: number, c: number, d: number) => void;
     readonly workbookengine_preview_row_height: (a: number, b: number, c: number, d: number) => void;
     readonly workbookengine_range_snapshot: (a: number, b: number, c: number, d: number) => [number, number];
+    readonly workbookengine_reapply_filter: (a: number, b: number, c: number) => [number, number];
     readonly workbookengine_recalculate: (a: number) => number;
     readonly workbookengine_redo: (a: number, b: number) => number;
     readonly workbookengine_register_function: (a: number, b: number, c: number, d: any) => void;
+    readonly workbookengine_remove_conditional_format: (a: number, b: number, c: number, d: number, e: number) => [number, number];
+    readonly workbookengine_remove_duplicates: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
     readonly workbookengine_rename_sheet: (a: number, b: number, c: number, d: number) => [number, number];
     readonly workbookengine_render_buffer_ptr: (a: number) => number;
     readonly workbookengine_render_viewport: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => number;
-    readonly workbookengine_reorder_rows: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
     readonly workbookengine_replace: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number];
     readonly workbookengine_row_at: (a: number, b: number, c: number) => number;
     readonly workbookengine_row_height_px: (a: number, b: number, c: number) => number;
     readonly workbookengine_row_offset_px: (a: number, b: number, c: number) => number;
     readonly workbookengine_save_csv: (a: number, b: number, c: number, d: number) => [number, number];
     readonly workbookengine_save_xlsx: (a: number) => [number, number, number, number];
+    readonly workbookengine_set_active_sheet: (a: number, b: number) => void;
     readonly workbookengine_set_auto_filter: (a: number, b: number, c: number, d: number, e: number) => [number, number];
+    readonly workbookengine_set_axis_size: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
     readonly workbookengine_set_cell_coord_tags: (a: number, b: number) => void;
     readonly workbookengine_set_cell_input: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
     readonly workbookengine_set_col_width: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly workbookengine_set_collab_peer_id: (a: number, b: number) => void;
-    readonly workbookengine_set_comment: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
+    readonly workbookengine_set_comment: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number];
+    readonly workbookengine_set_conditional_format: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => [number, number, number, number];
+    readonly workbookengine_set_data_validation: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number];
+    readonly workbookengine_set_defined_name: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number];
+    readonly workbookengine_set_filter_condition: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
     readonly workbookengine_set_find_matches: (a: number, b: number, c: number, d: number) => void;
     readonly workbookengine_set_freeze: (a: number, b: number, c: number, d: number, e: number) => [number, number];
+    readonly workbookengine_set_hidden: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
+    readonly workbookengine_set_hyperlink: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
     readonly workbookengine_set_locale: (a: number, b: number, c: number) => void;
     readonly workbookengine_set_peers: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly workbookengine_set_row_height: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly workbookengine_set_selection: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => void;
+    readonly workbookengine_set_sheet_hidden: (a: number, b: number, c: number, d: number) => [number, number];
+    readonly workbookengine_set_sheet_tab_color: (a: number, b: number, c: number, d: number) => [number, number];
     readonly workbookengine_set_table_mode: (a: number, b: number) => void;
     readonly workbookengine_set_theme_tokens: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly workbookengine_sheet_count: (a: number) => number;
@@ -423,19 +652,24 @@ export interface InitOutput {
     readonly workbookengine_sheet_name: (a: number, b: number) => [number, number];
     readonly workbookengine_sheet_names: (a: number) => [number, number];
     readonly workbookengine_sheet_tab_colors: (a: number) => [number, number];
-    readonly workbookengine_shift_formula: (a: number, b: number, c: number, d: number) => [number, number];
+    readonly workbookengine_sort_range: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number];
+    readonly workbookengine_sort_texts: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
+    readonly workbookengine_split_preview: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number) => [number, number];
+    readonly workbookengine_split_text: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number) => [number, number];
     readonly workbookengine_supported_function_count: () => number;
     readonly workbookengine_undo: (a: number, b: number) => number;
     readonly workbookengine_unmerge: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
     readonly workbookengine_used_bounds: (a: number, b: number) => [number, number];
+    readonly workbookengine_validate_input: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
+    readonly workbookengine_validation_list: (a: number, b: number, c: number, d: number) => [number, number];
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_free: (a: number, b: number, c: number) => void;
     readonly __wbindgen_exn_store: (a: number) => void;
     readonly __externref_table_alloc: () => number;
     readonly __wbindgen_externrefs: WebAssembly.Table;
-    readonly __externref_table_dealloc: (a: number) => void;
     readonly __externref_drop_slice: (a: number, b: number) => void;
+    readonly __externref_table_dealloc: (a: number) => void;
     readonly __wbindgen_start: () => void;
 }
 

@@ -21,7 +21,7 @@ use rspreadsheet_collab::{
 };
 use rspreadsheet_model::{
     AxisMetric, BorderEdge, BorderStyle, CellBorders, CellCoord, CellError, CellStyle, CellValue,
-    ColId, HorizontalAlign, MergedRegion, RowId, SheetId, SheetStore, UnderlineStyle, Workbook,
+    ColId, HorizontalAlign, MergedRegion, RowId, RuleId, SheetId, SheetStore, UnderlineStyle, Workbook,
 };
 
 fn decode_hex(hex: &str) -> Vec<u8> {
@@ -1522,6 +1522,7 @@ fn snapshot_preserves_comments_hyperlinks_page_setup_defined_names_and_unknown_p
     let full_range = StableRange::new(r0, c0, r2, c2);
 
     sheet.conditional_formats.push(ConditionalFormatRule {
+        id: RuleId(1),
         ranges: vec![full_range],
         priority: 1,
         stop_if_true: true,
@@ -1537,6 +1538,7 @@ fn snapshot_preserves_comments_hyperlinks_page_setup_defined_names_and_unknown_p
         },
     });
     sheet.data_validations.push(DataValidationRule {
+        id: RuleId(1),
         ranges: vec![full_range],
         kind: DataValidationKind::List {
             source: "\"Nhập,Xuất,Tồn\"".to_owned(),
@@ -1555,10 +1557,13 @@ fn snapshot_preserves_comments_hyperlinks_page_setup_defined_names_and_unknown_p
         range: full_range,
         column_filters: vec![ColumnFilter {
             col: c0,
-            kind: ColumnFilterKind::ContainsText {
-                query: "SP-".to_owned(),
-                case_sensitive: false,
-            },
+            kind: ColumnFilterKind::Custom {
+                    conditions: vec![rspreadsheet_model::FilterCondition {
+                        operator: rspreadsheet_model::ComparisonOperator::Equal,
+                        value: "*SP-*".to_owned(),
+                    }],
+                    any: false,
+                },
         }],
         sort_specs: vec![SortSpec {
             col: c0,

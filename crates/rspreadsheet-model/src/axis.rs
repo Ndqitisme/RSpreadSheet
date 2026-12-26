@@ -72,6 +72,8 @@ pub struct AxisMetric {
     pub size_px: u16,
     pub explicitly_sized: bool,
     pub hidden: bool,
+    /// Set on a hidden row that stays hidden when the filter lets it through again.
+    pub hidden_by_hand: bool,
     pub outline_level: u8,
 }
 
@@ -82,6 +84,7 @@ impl AxisMetric {
             size_px: default_size_px,
             explicitly_sized: false,
             hidden: false,
+            hidden_by_hand: false,
             outline_level: 0,
         }
     }
@@ -92,6 +95,7 @@ impl AxisMetric {
             size_px,
             explicitly_sized: true,
             hidden: false,
+            hidden_by_hand: false,
             outline_level: 0,
         }
     }
@@ -279,6 +283,14 @@ impl<Id: Copy + Eq + Hash> AxisIndex<Id> {
         }
         self.layout_epoch = self.layout_epoch.wrapping_add(1);
         true
+    }
+
+    /// Hidden rows or columns, in no particular order.
+    pub fn hidden(&self) -> impl Iterator<Item = (Id, AxisMetric)> + '_ {
+        self.metrics
+            .iter()
+            .filter(|(id, metric)| metric.hidden && self.pos_of.contains_key(id))
+            .map(|(&id, &metric)| (id, metric))
     }
 
     /// Returns the metric of `id`. Unsized entries automatically reflect [`Self::default_size_px`].

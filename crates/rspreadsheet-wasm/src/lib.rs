@@ -14,8 +14,12 @@
 #![cfg_attr(target_arch = "wasm32", allow(clippy::incompatible_msrv))]
 
 mod custom_functions;
+mod data_tools;
 pub mod error;
+mod filter;
 pub mod formula_codec;
+mod goal_seek;
+mod rules;
 pub mod tsv;
 mod ui;
 
@@ -33,7 +37,7 @@ use rspreadsheet_collab::{
 };
 use rspreadsheet_layout::{
     CellInkMap, FrameEncoder, RenderFrameInput, SpillOverlayInput, ThemePalette,
-    ViewportSpatialIndex,
+    RuleCache, RuleContext, ViewportSpatialIndex,
 };
 use rspreadsheet_locale::{
     NumberCulture, builtin_num_fmt_code, format_excel_text, format_excel_value,
@@ -436,9 +440,13 @@ pub struct WorkbookEngine {
     spatials: Vec<ViewportSpatialIndex>,
     ink_map: CellInkMap,
     theme: ThemeState,
+    /// Conditional formatting results, dropped by every change to the workbook.
+    rule_cache: RuleCache,
     culture: NumberCulture,
     locale_id: String,
     view: ui::ViewState,
+    /// Cells copied last, see `copy_range`.
+    clip: Option<ui::Clip>,
     js_callbacks: custom_functions::CallbackHandles,
     /// Tracks active `StableId`-anchored formula bindings per live formula cell so
     /// ASTs survive row/column insertions & deletions across CRDT peers and `undo`/`redo`.
@@ -500,10 +508,12 @@ impl WorkbookEngine {
             encoder,
             spatials,
             ink_map,
+            rule_cache: RuleCache::default(),
             theme,
             culture,
             locale_id: normalized_locale,
             view: ui::ViewState::default(),
+            clip: None,
             js_callbacks: custom_functions::CallbackHandles::default(),
             bound_formulas: HashMap::new(),
             retired_formula_remap: HashMap::new(),
@@ -1033,6 +1043,14 @@ impl WorkbookEngine {
         input.dark_mode_override = Some(self.theme.dark_mode);
         input.spills = &spill_overlays;
         self.view.fill_overlays(&mut input, &peers);
+        let formulas = rules::CalcRuleFormulas {
+            wb: &self.wb,
+            calc: &self.calc,
+        };
+        input.rules = Some(RuleContext {
+            formulas: &formulas,
+            cache: &self.rule_cache,
+        });
 
         self.encoder.encode_viewport_frame(&input).len()
     }
@@ -1380,6 +1398,7 @@ impl WorkbookEngine {
     /// Forces a full recalculation of all registered formulas in the workbook and returns the
     /// number of evaluated formula cells.
     pub fn recalculate(&mut self) -> u32 {
+        self.rule_cache = RuleCache::default();
         self.flush_pending_loaded_spill_ghosts(None);
         let report = self.calc.recalculate_all(&mut self.wb);
         #[cfg(not(feature = "collab"))]
@@ -1520,6 +1539,8 @@ impl WorkbookEngine {
             }
         }
 
+        ui::mark_rows_hidden_by_hand(&mut wb, &culture);
+
         // Temporarily extract cached non-anchor spill values from `wb` so CRDT bootstrap never
         // treats Excel's cached `<v>` spill ghosts as user-entered constants (0 `Workbook::clone`!).
         let mut saved_ghost_values: Vec<(CellCoord, CellValue)> =
@@ -1570,6 +1591,8 @@ impl WorkbookEngine {
         let palette = theme.to_palette();
         let ink_map = CellInkMap::from_palette(&palette);
         let encoder = FrameEncoder::with_palette(palette);
+        // Saved results stay until a row is hidden or shown.
+        let _ = calc.take_hidden_row_readers(&wb);
         let spatials = wb.sheets.iter().map(ViewportSpatialIndex::from_sheet).collect();
 
         Ok(Self {
@@ -1578,10 +1601,12 @@ impl WorkbookEngine {
             encoder,
             spatials,
             ink_map,
+            rule_cache: RuleCache::default(),
             theme,
             culture,
             locale_id,
             view: ui::ViewState::default(),
+            clip: None,
             js_callbacks: custom_functions::CallbackHandles::default(),
             bound_formulas,
             retired_formula_remap: HashMap::new(),
@@ -1626,10 +1651,12 @@ impl WorkbookEngine {
             encoder,
             spatials,
             ink_map,
+            rule_cache: RuleCache::default(),
             theme,
             culture,
             locale_id,
             view: ui::ViewState::default(),
+            clip: None,
             js_callbacks: custom_functions::CallbackHandles::default(),
             bound_formulas: HashMap::new(),
             retired_formula_remap: HashMap::new(),
@@ -1777,6 +1804,14 @@ impl WorkbookEngine {
         let now_u64 = sanitize_now_ms(now_ms);
 
         let mut dirty_seeds: Vec<(SheetId, RowId, ColId)> = Vec::new();
+        let width = rows.iter().map(Vec::len).max().unwrap_or(1).max(1) as u32;
+        let area = VisualRect::normalized(
+            start_row,
+            start_col,
+            (start_row + rows.len() as u32 - 1).min(EXCEL_MAX_ROWS - 1),
+            (start_col + width - 1).min(EXCEL_MAX_COLS - 1),
+        );
+        self.make_room(sheet, area, now_ms)?;
 
         self.begin_edit_group();
         #[cfg(not(feature = "collab"))]
@@ -2437,6 +2472,21 @@ impl WorkbookEngine {
 
         // 3. Reconcile formula bindings on dirty cells purely from CRDT `collab_src` (decoding
         //    `\x1fRSF1:...` StableId ASTs or falling back to A1 parsing for external peers).
+        let mut restored = HashMap::new();
+        let mut proj_ctx = CollabProjectionCtx::new(&self.wb, Some(&self.collab));
+        for &coord in dirty {
+            let Some(source) = self.collab.cell_formula(coord) else {
+                continue;
+            };
+            let known = self.bound_formulas.get(&coord).is_some_and(|rec| rec.collab_src == source);
+            if known || !is_encoded_crdt_formula(source) {
+                continue;
+            }
+            if let Some(anchored_ast) = decode_anchored_formula(source) {
+                let projected_a1 = proj_ctx.project(coord.sheet, &anchored_ast);
+                restored.insert(coord, (anchored_ast, projected_a1));
+            }
+        }
         for &coord in dirty {
             let is_live = self.wb.sheet(coord.sheet).is_some_and(|s| {
                 s.rows.contains(coord.row) && s.cols.contains(coord.col)
@@ -2458,12 +2508,7 @@ impl WorkbookEngine {
                     if !unchanged {
                         self.retire_formula_if_present(coord);
                         if is_encoded_crdt_formula(&collab_owned) {
-                            if let Some(anchored_ast) = decode_anchored_formula(&collab_owned) {
-                                let projected_a1 = CollabProjectionCtx::new(
-                                    &self.wb,
-                                    Some(&self.collab),
-                                )
-                                .project(coord.sheet, &anchored_ast);
+                            if let Some((anchored_ast, projected_a1)) = restored.remove(&coord) {
                                 let tuple = (coord.sheet, coord.row, coord.col);
                                 if let Ok(fid) =
                                     self.calc.parse_and_bind(&self.wb, tuple, &projected_a1)
@@ -2642,6 +2687,7 @@ impl WorkbookEngine {
 
     #[inline]
     fn update_calc_clock(&mut self, now_ms: f64) {
+        self.rule_cache = RuleCache::default();
         if now_ms.is_finite() && now_ms > 0.0 {
             self.calc.set_clock_unix_ms(now_ms);
         }
@@ -2677,6 +2723,11 @@ impl WorkbookEngine {
     }
 
     fn rebuild_all_spatials(&mut self) {
+        let subtotals = self.calc.take_hidden_row_readers(&self.wb);
+        if !subtotals.is_empty() {
+            self.resync_formulas_and_recalc(&subtotals);
+        }
+        self.rule_cache = RuleCache::default();
         self.spatials.clear();
         self.spatials.reserve(self.wb.sheets.len());
         for sheet in &self.wb.sheets {

@@ -818,7 +818,7 @@ async fn test_two_clients_concurrent_edits_row_inserts_ack_and_idempotent_reconn
                 a_got_ack = true;
             }
             RswsFrame::OpDelta(rem) => {
-                // Server must overwrite spoofed `origin_peer_id = 888` with actual peer 2!
+                // Server must overwrite spoofed `origin_peer_id = 888` with the actual peer!
                 assert_eq!(rem.origin_peer_id, Some(welcome_b.assigned_peer_id));
                 rep_a.import_remote_delta(&mut wb_a, &rem.delta, t0 + 200)?;
                 a_got_remote = true;

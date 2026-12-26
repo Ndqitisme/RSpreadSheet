@@ -51,6 +51,7 @@ import {
   type Rsf1CellCmd,
   type Rsf1OverlayCmd,
 } from './rsf1.js';
+import { RULE_ICON_SETS, paintRuleIcon } from './rule-icons.js';
 
 export const UI_FONT_STACK =
   "'Inter', 'Be Vietnam Pro', 'Segoe UI', system-ui, -apple-system, 'Microsoft YaHei UI', 'PingFang SC', 'Noto Sans SC', sans-serif";
@@ -716,6 +717,8 @@ export class CanvasViewportRenderer {
     for (const ov of paneOverlays) {
       if (ov.kind === Rsf1OverlayKind.DataBar) {
         this.paintDataBarOverlay(ov, dpr);
+      } else if (ov.kind === Rsf1OverlayKind.CellIcon) {
+        paintRuleIcon(ctx, RULE_ICON_SETS[ov.aux >> 8]!, ov.aux & 0xff, ov.xPx, ov.yPx, ov.wPx);
       }
     }
 

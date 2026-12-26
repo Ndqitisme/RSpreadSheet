@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Text.Json.Serialization;
 
 namespace RSpreadsheet.WinForms;
@@ -510,6 +511,35 @@ public sealed class RSpreadsheetCellChangedEventArgs : EventArgs
 
     /// <summary>Gets the optional updated cell snapshot.</summary>
     public RSpreadsheetCellSnapshot? Snapshot { get; }
+}
+
+/// <summary>Event arguments raised when the user follows a link to a web page, mail address or file (<c>rs-hyperlink-open</c>).</summary>
+public sealed class RSpreadsheetHyperlinkOpeningEventArgs : CancelEventArgs
+{
+    /// <summary>Initializes a new instance of <see cref="RSpreadsheetHyperlinkOpeningEventArgs"/>.</summary>
+    public RSpreadsheetHyperlinkOpeningEventArgs(string target, string? location, int sheetIndex, int row, int col)
+    {
+        Target = target;
+        Location = location;
+        SheetIndex = sheetIndex;
+        Row = row;
+        Col = col;
+    }
+
+    /// <summary>Gets the web address, mail address or file of the link.</summary>
+    public string Target { get; }
+
+    /// <summary>Gets the optional place inside <see cref="Target"/>.</summary>
+    public string? Location { get; }
+
+    /// <summary>Gets the zero-based index of the sheet that holds the link.</summary>
+    public int SheetIndex { get; }
+
+    /// <summary>Gets the zero-based row of the linked cell.</summary>
+    public int Row { get; }
+
+    /// <summary>Gets the zero-based column of the linked cell.</summary>
+    public int Col { get; }
 }
 
 /// <summary>Event arguments raised when the active cell or selection range changes (<c>rs-selection-change</c>).</summary>

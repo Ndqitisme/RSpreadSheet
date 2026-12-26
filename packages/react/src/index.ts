@@ -13,6 +13,7 @@ export {
 
 export type {
   CellChangeEvent,
+  HyperlinkOpenEvent,
   CellCoord,
   CellRange,
   CellSnapshot,

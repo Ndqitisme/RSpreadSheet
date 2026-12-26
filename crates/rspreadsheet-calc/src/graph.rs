@@ -4,6 +4,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use rspreadsheet_locale::NumberCulture;
@@ -17,6 +18,7 @@ use crate::ast::{
     FormulaExport, SheetReferenceResolver, format_expr_ast, resolve_range_axis_pair,
 };
 use crate::eval::{DynamicDep, EvalSession, ReadFormulaTracker};
+use crate::functions::math_stat::ast_calls_subtotal_or_aggregate;
 use crate::parser::{ParseError, parse_formula, parse_formula_with_culture};
 use crate::value::{Array2D, CustomFunction, EvalScalar, EvalValue};
 
@@ -174,6 +176,15 @@ struct CachedPopulatedRows {
     rows: Vec<(u32, RowId)>,
 }
 
+/// Where the watched ranges of a sheet lie, in the order of `range_watchers`. A recalculation asks
+/// this for every changed cell, so with many range formulas resolving them each time is quadratic.
+#[derive(Debug)]
+struct WatchedRects {
+    /// Layout epoch and length of the rows and the columns the ranges were resolved on.
+    axes: [(u64, u32); 2],
+    rects: Vec<(CellCoord, Option<VisualRect>)>,
+}
+
 pub struct CalcGraph {
     formulas: HashMap<FormulaId, FormulaEntry>,
     cell_to_fid: HashMap<CellCoord, FormulaId>,
@@ -189,6 +200,10 @@ pub struct CalcGraph {
     spill_dependents: HashMap<CellCoord, HashSet<CellCoord>>,
     /// Formulas invoking volatile functions (`NOW`, `TODAY`, `RAND`, `RANDBETWEEN`, `RANDARRAY`, `INDIRECT`, `OFFSET`).
     volatiles: HashSet<CellCoord>,
+    /// Cells whose result depends on which rows are hidden.
+    hidden_row_readers: HashSet<CellCoord>,
+    /// Hidden rows of each sheet, as a checksum, when those cells were last calculated.
+    last_hidden_rows: HashMap<SheetId, u64>,
     /// Formula cells currently locked in an unresolved circular reference (`#CALC!`).
     active_circulars: HashSet<CellCoord>,
 
@@ -209,6 +224,8 @@ pub struct CalcGraph {
     last_sheet_epochs: HashMap<SheetId, (u64, u64)>,
     /// Verified sparse populated-row index per local sheet (`O(populated_rows)` full-column scans).
     sheet_row_caches: std::sync::RwLock<HashMap<SheetId, CachedPopulatedRows>>,
+    /// Valid within one recalculation, until a watcher is added or removed.
+    watched_rects: std::sync::RwLock<HashMap<SheetId, Arc<WatchedRects>>>,
 
     custom_fns: HashMap<String, Box<dyn CustomFunction>>,
     resolver: Option<Arc<dyn SheetReferenceResolver>>,
@@ -241,6 +258,8 @@ impl CalcGraph {
             dynamic_watchers: HashMap::new(),
             spill_dependents: HashMap::new(),
             volatiles: HashSet::new(),
+            hidden_row_readers: HashSet::new(),
+            last_hidden_rows: HashMap::new(),
             active_circulars: HashSet::new(),
             spills: HashMap::new(),
             spill_owners: HashMap::new(),
@@ -249,6 +268,7 @@ impl CalcGraph {
             pending_wake_coords: HashSet::new(),
             last_sheet_epochs: HashMap::new(),
             sheet_row_caches: std::sync::RwLock::new(HashMap::new()),
+            watched_rects: std::sync::RwLock::new(HashMap::new()),
             custom_fns: HashMap::new(),
             resolver: None,
             culture,
@@ -796,6 +816,7 @@ impl CalcGraph {
             }
         }
         self.volatiles.remove(&coord);
+        self.hidden_row_readers.remove(&coord);
         if let Some(sheet) = wb.sheet_mut(cell.0) {
             if sheet.get_formula(cell.1, cell.2).is_some() {
                 sheet.set_formula(cell.1, cell.2, None);
@@ -824,6 +845,7 @@ impl CalcGraph {
         let former_circ = self.clear_circular_spill_of_anchor(owner);
         self.pending_wake_coords.extend(former_circ);
         let is_volatile = ast.contains_volatile();
+        let reads_hidden_rows = ast_calls_subtotal_or_aggregate(&ast);
         let is_layout_sensitive = ast.is_layout_sensitive();
         let last_was_dynamic_array = ast.is_static_dynamic_array();
 
@@ -858,11 +880,68 @@ impl CalcGraph {
         } else {
             self.volatiles.remove(&owner);
         }
+        if reads_hidden_rows {
+            self.hidden_row_readers.insert(owner);
+        } else {
+            self.hidden_row_readers.remove(&owner);
+        }
         self.formulas.insert(fid, entry);
         fid
     }
 
+    /// Cells to calculate again because rows were hidden or shown since the last call.
+    pub fn take_hidden_row_readers(&mut self, wb: &Workbook) -> Vec<(SheetId, RowId, ColId)> {
+        if self.hidden_row_readers.is_empty() {
+            return Vec::new();
+        }
+        let now: HashMap<SheetId, u64> = wb
+            .sheets
+            .iter()
+            .map(|sheet| {
+                let sum = sheet.rows.hidden().fold(0u64, |sum, (row, metric)| {
+                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                    (row, metric.hidden_by_hand, sheet.is_filtering()).hash(&mut hasher);
+                    sum.wrapping_add(hasher.finish())
+                });
+                (sheet.id, sum)
+            })
+            .collect();
+        if now == self.last_hidden_rows {
+            return Vec::new();
+        }
+        self.last_hidden_rows = now;
+        self.hidden_row_readers.iter().map(|c| (c.sheet, c.row, c.col)).collect()
+    }
+
+    fn forget_watched_rects(&mut self) {
+        self.watched_rects
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    fn watched_rects_on(&self, sheet: &rspreadsheet_model::SheetStore) -> Arc<WatchedRects> {
+        let axes = [
+            (sheet.rows.layout_epoch(), sheet.rows.len()),
+            (sheet.cols.layout_epoch(), sheet.cols.len()),
+        ];
+        let known = self.watched_rects.read().ok().and_then(|all| all.get(&sheet.id).cloned());
+        if let Some(known) = known.filter(|k| k.axes == axes) {
+            return known;
+        }
+        let watchers = self.range_watchers.get(&sheet.id).map_or(&[][..], Vec::as_slice);
+        let resolved = Arc::new(WatchedRects {
+            axes,
+            rects: watchers.iter().map(|(dep, wr)| (*dep, wr.resolve(sheet))).collect(),
+        });
+        if let Ok(mut all) = self.watched_rects.write() {
+            all.insert(sheet.id, Arc::clone(&resolved));
+        }
+        resolved
+    }
+
     fn attach_static_edges(&mut self, entry: &FormulaEntry) {
+        self.forget_watched_rects();
         for &pt in &entry.static_point_precedents {
             self.point_dependents
                 .entry(pt)
@@ -884,6 +963,7 @@ impl CalcGraph {
     }
 
     fn detach_static_edges(&mut self, entry: &FormulaEntry) {
+        self.forget_watched_rects();
         for pt in &entry.static_point_precedents {
             if let Some(set) = self.point_dependents.get_mut(pt) {
                 set.remove(&entry.owner);
@@ -1026,6 +1106,7 @@ impl CalcGraph {
         wb: &mut Workbook,
         dirty_seeds: &[(SheetId, RowId, ColId)],
     ) -> RecalcReport {
+        self.forget_watched_rects();
         let mut report = RecalcReport::default();
         let seed_set: HashSet<CellCoord> = dirty_seeds
             .iter()
@@ -1878,6 +1959,36 @@ impl CalcGraph {
         (reached, path_set.into_iter().collect())
     }
 
+    /// A session that evaluates formulas as if they stood in the cell `at`, for formulas that belong
+    /// to a rule and not to a cell. `values` replaces the contents of cells.
+    pub fn session_at<'a>(
+        &'a self,
+        wb: &'a Workbook,
+        at: CellCoord,
+        values: &'a HashMap<CellCoord, EvalScalar>,
+    ) -> EvalSession<'a> {
+        EvalSession {
+            wb,
+            graph: self,
+            caller: at,
+            culture: &self.culture,
+            resolver: self.resolver.as_deref(),
+            depth: 0,
+            rng_state: self.rng_state,
+            now_unix_ms: self.now_unix_ms,
+            tz_offset_minutes: self.tz_offset_minutes,
+            dynamic_deps: Vec::new(),
+            spill_deps: Vec::new(),
+            cycle_targets: RefCell::new(Vec::new()),
+            overlay_values: values,
+            active_cells: &[],
+            active_set: None,
+            evaluated_cells: None,
+            include_evaluated_reads: false,
+            read_formulas: RefCell::new(ReadFormulaTracker::default()),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run_single_eval(
         &self,
@@ -2662,8 +2773,8 @@ impl CalcGraph {
         if let Some(watchers) = self.range_watchers.get(&cell.sheet) {
             match pos_opt {
                 Some((sheet, vr, vc)) => {
-                    for (dep, wr) in watchers {
-                        match wr.resolve(sheet) {
+                    for (dep, rect) in &self.watched_rects_on(sheet).rects {
+                        match rect {
                             Some(rect) if rect.contains(vr, vc) => push(*dep),
                             None => push(*dep),
                             _ => {}
@@ -2779,13 +2890,11 @@ impl CalcGraph {
         }
 
         if let (Some(st), Some(ghost_rect)) = (sheet_opt, bbox) {
-            if let Some(watchers) = self.range_watchers.get(&cell.sheet) {
-                for (dep, wr) in watchers {
-                    match wr.resolve(st) {
-                        Some(rect) if rect.intersects(ghost_rect) => push(*dep),
-                        None => push(*dep),
-                        _ => {}
-                    }
+            for (dep, rect) in &self.watched_rects_on(st).rects {
+                match rect {
+                    Some(rect) if rect.intersects(ghost_rect) => push(*dep),
+                    None => push(*dep),
+                    _ => {}
                 }
             }
             if let Some(dyn_ws) = self.dynamic_watchers.get(&cell.sheet) {
@@ -2870,6 +2979,36 @@ impl CalcGraph {
         }
 
         if !entry.static_range_precedents.is_empty() || !entry.dynamic_precedents.is_empty() {
+            let ranges: Vec<(SheetId, VisualRect)> = entry
+                .static_range_precedents
+                .iter()
+                .filter_map(|(sid, wr)| Some((*sid, wr.resolve(wb.sheet(*sid)?)?)))
+                .collect();
+            let cells: usize = ranges
+                .iter()
+                .map(|(_, r)| r.row_span() as usize * r.col_span() as usize)
+                .fold(0, usize::saturating_add);
+            // Looking up the few cells of the ranges is cheaper than testing the whole queue. Only a
+            // spill can reach into a range from a cell outside it.
+            if cells < queued.len()
+                && entry.dynamic_precedents.is_empty()
+                && self.spills.is_empty()
+                && self.circular_spill_ghosts.is_empty()
+            {
+                for (sid, rect) in &ranges {
+                    let Some(sheet) = wb.sheet(*sid) else {
+                        continue;
+                    };
+                    for vr in rect.top_row..=rect.bottom_row {
+                        for vc in rect.left_col..=rect.right_col {
+                            if let Some((row, col)) = sheet.cell_ids_at(vr, vc) {
+                                add(CellCoord::new(*sid, row, col));
+                            }
+                        }
+                    }
+                }
+                return out;
+            }
             for &q in queued {
                 if q == entry.owner || evaluated.contains(&q) {
                     continue;
@@ -2891,13 +3030,9 @@ impl CalcGraph {
                     right_col: q_vc,
                 });
 
-                for (sid, wr) in &entry.static_range_precedents {
-                    if *sid == q.sheet {
-                        if let Some(rect) = wr.resolve(q_sheet) {
-                            if rect.intersects(q_rect) {
-                                add(q);
-                            }
-                        }
+                for (sid, rect) in &ranges {
+                    if *sid == q.sheet && rect.intersects(q_rect) {
+                        add(q);
                     }
                 }
                 for d in &entry.dynamic_precedents {

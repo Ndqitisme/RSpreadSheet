@@ -74,8 +74,8 @@ fn merge_freeze_and_sizes_survive_export_and_undo() {
     );
     assert!(!e.merge_native(0, &[9, 9, 9, 9], NOW).unwrap());
     e.set_freeze_native(0, 1, 2, NOW).unwrap();
-    e.set_col_width_native(0, 1, 200.0, NOW).unwrap();
-    e.set_row_height_native(0, 2, 50.0, NOW).unwrap();
+    e.set_axis_size_native(0, true, &[1, 1], 200.0, NOW).unwrap();
+    e.set_axis_size_native(0, false, &[2, 2], 50.0, NOW).unwrap();
 
     for wb in [&e, &reload(&e)] {
         assert_eq!(wb.merges(0), [1, 1, 2, 3]);
@@ -100,7 +100,7 @@ fn merge_freeze_and_sizes_survive_export_and_undo() {
 #[test]
 fn hit_testing_uses_the_sizes_that_are_drawn() {
     let mut e = engine();
-    e.set_col_width_native(0, 0, 150.0, NOW).unwrap();
+    e.set_axis_size_native(0, true, &[0, 0], 150.0, NOW).unwrap();
     let loaded = reload(&e);
     let b = loaded.col_offset_px(0, 1);
     assert_eq!(b, loaded.col_width_px(0, 0));
@@ -127,13 +127,17 @@ fn sort_moves_formats_notes_and_formulas_together() {
     e.apply_batch_tsv_native(0, 0, 0, "Tên\tSL\tNhân đôi\nC\t3\t=B2*2\nA\t1\t=B3*2\nB\t2\t=B4*2", NOW)
         .unwrap();
     style(&mut e, "1 0 1 0\tb=1");
-    e.set_comment_native(0, 1, 0, Some("ghi chú".into()), NOW)
+    e.set_comment_native(0, 1, 0, Some("ghi chú".into()), None, NOW)
         .unwrap();
     e.set_auto_filter_native(0, &[0, 0, 3, 2], NOW).unwrap();
-    assert_eq!(e.data_row_span(0), [1, 3]);
-    assert!(e.reorder_rows_native(0, &[1, 1, 2], 0, true, NOW).is_err());
+    let sort = |e: &mut WorkbookEngine, levels: &[u32]| {
+        // Single ASCII letters: their code is their place in the alphabet.
+        let ranks: Vec<u32> =
+            e.sort_texts(0, &[1, 0, 3, 2], &[0]).iter().map(|t| u32::from(t.as_bytes()[0])).collect();
+        e.sort_range_native(0, &[1, 0, 3, 2], levels, &ranks, NOW)
+    };
 
-    e.reorder_rows_native(0, &[2, 3, 1], 0, true, NOW).unwrap();
+    sort(&mut e, &[0, 0, 0, 0]).unwrap();
     for wb in [&e, &reload(&e)] {
         assert_eq!(column(wb, 0, 0..4), ["Tên", "A", "B", "C"]);
         assert_eq!(column(wb, 2, 1..4), ["2", "4", "6"]);
@@ -150,7 +154,84 @@ fn sort_moves_formats_notes_and_formulas_together() {
     assert!(has(&e.cell_snapshot(0, 1, 0), "ghi chú"));
 
     e.merge_native(0, &[1, 0, 2, 0], NOW).unwrap();
-    assert!(e.reorder_rows_native(0, &[3, 1, 2], 0, true, NOW).is_err());
+    assert!(sort(&mut e, &[0, 0, 0, 0]).is_err());
+}
+
+#[test]
+fn equally_merged_cells_sort_as_blocks() {
+    let mut e = engine();
+    e.apply_batch_tsv_native(0, 0, 0, "3\ta\n\tb\n1\tc\n\td", NOW).unwrap();
+    e.merge_native(0, &[0, 0, 1, 0], NOW).unwrap();
+    assert!(e.sort_range_native(0, &[0, 0, 3, 1], &[0, 0, 0, 0], &[], NOW).is_err());
+    e.merge_native(0, &[2, 0, 3, 0], NOW).unwrap();
+    e.sort_range_native(0, &[0, 0, 3, 1], &[0, 0, 0, 0], &[], NOW).unwrap();
+    assert_eq!(column(&e, 0, 0..4), ["1", "", "3", ""]);
+    assert_eq!(column(&e, 1, 0..4), ["c", "d", "a", "b"]);
+}
+
+#[test]
+fn filter_conditions_survive_the_file() {
+    let mut e = engine();
+    e.apply_batch_tsv_native(0, 0, 0, "Ngày\tSố\n05/01/2026\t1\n20/02/2026\t2\n01/03/2026\t3", NOW)
+        .unwrap();
+    e.set_auto_filter_native(0, &[0, 0, 3, 1], NOW).unwrap();
+    let hidden = |e: &WorkbookEngine| (1..4).map(|r| e.is_row_hidden(0, r)).collect::<Vec<_>>();
+    let rule = |r: &str| vec![r.to_string()];
+    let two = ["greaterThanOrEqual\t01/02/2026".to_string(), "lessThan\t01/03/2026".to_string()];
+    e.set_filter_condition_native(0, 0, &two, false, NOW).unwrap();
+    for (rules, col, expected) in [
+        (two.to_vec(), 0, [true, false, true]),
+        (rule("bottom\t2"), 1, [false, false, true]),
+        (rule("aboveAverage"), 1, [true, true, false]),
+    ] {
+        e.refresh_filter_native(0, true, NOW).unwrap();
+        e.set_filter_condition_native(0, col, &rules, false, NOW).unwrap();
+        assert_eq!(hidden(&e), expected, "{rules:?}");
+        let mut again = reload(&e);
+        assert_eq!(again.filter_condition(0, col), e.filter_condition(0, col));
+        again.refresh_filter_native(0, false, NOW).unwrap();
+        assert_eq!(hidden(&again), expected, "{rules:?} after reopening");
+    }
+    assert!(e.set_filter_condition_native(0, 1, &rule("top\t0"), false, NOW).is_err());
+}
+
+#[test]
+fn removing_duplicates_moves_formulas_and_formats_up() {
+    let mut e = engine();
+    e.apply_batch_tsv_native(0, 0, 0, "A\t1\t=B1*2\na\t1\t=B2*2\nB\t5\t=B3*2\n\t\t\ndưới", NOW).unwrap();
+    style(&mut e, "2 0 2 0\tb=1");
+    assert_eq!(e.remove_duplicates_native(0, &[0, 0, 2, 2], &[0, 1], NOW).unwrap(), 1);
+    assert_eq!(column(&e, 0, 0..5), ["A", "B", "", "", "dưới"]);
+    assert_eq!(e.get_cell_formula(0, 1, 2).as_deref(), Some("=B2*2"));
+    assert_eq!(column(&e, 2, 0..3), ["2", "10", ""]);
+    assert!(has(&e.cell_snapshot(0, 1, 0), "\"bold\":true") && !has(&e.cell_snapshot(0, 2, 0), "bold"));
+    assert!(e.undo(NOW));
+    assert_eq!(column(&e, 0, 0..5), ["A", "a", "B", "", "dưới"]);
+}
+
+#[test]
+fn subtotals_push_rows_down_are_replaced_and_undone_in_one_step() {
+    let mut e = engine();
+    e.apply_batch_tsv_native(0, 0, 0, "Kho\tSL\nA\t1\nA\t2\nB\t5\n\n=SUM(B2:B4)", NOW).unwrap();
+    let labels = ["Tổng {}".to_string(), "Tổng cộng".to_string()];
+    let run = |e: &mut WorkbookEngine, bottom, function, replace| {
+        e.add_subtotals_native(0, &[1, 0, bottom, 1], 0, function, &[1], replace, &labels, NOW).unwrap();
+    };
+    run(&mut e, 3, 9, true);
+    let first = ["Kho", "A", "A", "Tổng A", "B", "Tổng B", "Tổng cộng", "", "11"];
+    assert_eq!(column(&e, 0, 0..9), first, "the sum below still ends at the last data row");
+    assert_eq!(column(&e, 1, 1..7), ["1", "2", "3", "5", "5", "8"]);
+    assert_eq!(e.get_cell_formula(0, 6, 1).as_deref(), Some("=SUBTOTAL(9;B2:B6)"));
+
+    run(&mut e, 6, 4, true);
+    assert_eq!(column(&e, 1, 1..7), ["1", "2", "2", "5", "5", "5"]);
+    assert_eq!(column(&e, 0, 0..8), first[..8]);
+    assert!(e.undo(NOW));
+    assert_eq!(column(&e, 1, 1..7), ["1", "2", "3", "5", "5", "8"]);
+    assert!(e.undo(NOW));
+    assert_eq!(column(&e, 0, 0..6), ["Kho", "A", "A", "B", "", "8"]);
+    assert!(e.redo(NOW));
+    assert_eq!(column(&e, 1, 1..7), ["1", "2", "3", "5", "5", "8"]);
 }
 
 #[test]
@@ -204,15 +285,13 @@ fn fill_shifts_relative_references_only() {
     let mut e = engine();
     put(&mut e, &[(0, 0, "10"), (1, 0, "20"), (2, 0, "30"), (0, 1, "=A1*$A$1")]);
     style(&mut e, "0 1 0 1\tb=1");
-    e.fill_range_native(0, &[0, 1, 0, 1], &[0, 1, 2, 1], NOW)
+    e.fill_range_native(0, &[0, 1, 0, 1], &[0, 1, 2, 1], "copy", NOW)
         .unwrap();
     assert_eq!(column(&e, 1, 0..3), ["100", "200", "300"]);
     assert_eq!(e.get_cell_formula(0, 2, 1).as_deref(), Some("=A3*$A$1"));
     assert!(has(&e.cell_snapshot(0, 2, 1), "\"bold\":true"));
     assert!(e.undo(NOW));
     assert_eq!(column(&e, 1, 0..3), ["100", "", ""]);
-    assert_eq!(WorkbookEngine::shift_formula("=A2+$B$1", -1, 2), "=C1+$B$1");
-    assert_eq!(WorkbookEngine::shift_formula("=A1", -1, 0), "=#REF!");
 }
 
 /// Typing back exactly what the editor shows must not change the cell.
@@ -360,7 +439,7 @@ fn collaborators_see_formats_merges_filters_and_notes() {
     style(&mut a, "0 0 0 0\tb=1");
     a.merge_native(0, &[5, 0, 5, 2], NOW).unwrap();
     a.set_freeze_native(0, 1, 0, NOW).unwrap();
-    a.set_comment_native(0, 0, 0, Some("n".into()), NOW).unwrap();
+    a.set_comment_native(0, 0, 0, Some("n".into()), None, NOW).unwrap();
     a.set_auto_filter_native(0, &[0, 0, 2, 0], NOW).unwrap();
     a.filter_column_native(0, 0, Some(vec!["2".into()]), NOW).unwrap();
     sync(&a, &mut b);
@@ -380,4 +459,31 @@ fn collaborators_see_formats_merges_filters_and_notes() {
     assert_eq!(a.get_cell_display(0, 1, 0), "40");
     sync(&a, &mut b);
     assert!(!b.is_row_hidden(0, 1));
+}
+
+#[test]
+fn subtotals_leave_out_filtered_rows_and_follow_the_filter() {
+    let mut e = WorkbookEngine::new("vi-VN");
+    for (row, (kind, n)) in [("Loại", "Số"), ("a", "1"), ("b", "2"), ("a", "4"), ("a", "8")].iter().enumerate() {
+        e.set_cell_input_native(0, row as u32, 0, kind, NOW).unwrap();
+        e.set_cell_input_native(0, row as u32, 1, n, NOW).unwrap();
+    }
+    for (row, f) in ["=SUBTOTAL(9;B2:B5)", "=SUBTOTAL(109;B2:B5)", "=SUBTOTAL(3;B2:B5)"].iter().enumerate() {
+        e.set_cell_input_native(0, row as u32, 3, f, NOW).unwrap();
+    }
+    let shown = |e: &WorkbookEngine| [0, 1, 2].map(|row| e.get_cell_display(0, row, 3));
+    assert_eq!(shown(&e), ["15", "15", "4"]);
+    // Hidden by hand: only the 100 series leaves the row out.
+    e.set_hidden_native(0, false, &[3, 3], true, NOW).unwrap();
+    assert_eq!(shown(&e), ["15", "11", "4"]);
+    e.set_auto_filter_native(0, &[0, 0, 4, 1], NOW).unwrap();
+    e.set_filter_condition_native(0, 0, &["equal\ta".to_string()], false, NOW).unwrap();
+    assert_eq!(shown(&e), ["13", "9", "3"]);
+    assert!(e.undo(NOW));
+    assert_eq!(shown(&e), ["15", "11", "4"]);
+    assert!(e.redo(NOW));
+    let reloaded = WorkbookEngine::load_bytes_native(&e.save_xlsx_native().unwrap(), true).unwrap();
+    assert_eq!(shown(&reloaded), ["13", "9", "3"]);
+    e.set_hidden_native(0, false, &[3, 3], false, NOW).unwrap();
+    assert_eq!(shown(&e), ["13", "13", "3"]);
 }

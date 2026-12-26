@@ -13,15 +13,15 @@ use std::collections::HashSet;
 
 use rspreadsheet_locale::NumberCulture;
 use rspreadsheet_model::{
-    CellBorders, CellValue, PageOrder, PageOrientation, PageSetup, SheetId, SheetStore,
-    VisualRect, Workbook, resolve_stable_range,
+    resolve_stable_range, CellBorders, CellValue, PageOrder, PageOrientation, PageSetup, SheetId,
+    SheetStore, VisualRect, Workbook,
 };
 
 use crate::encoder::{
     format_cell_for_display, pack_style_flags, resolve_cell_borders, resolve_h_align,
     resolve_v_align,
 };
-use crate::ink_map::{CellInkMap, ThemePalette, unpack_argb};
+use crate::ink_map::{unpack_argb, CellInkMap, ThemePalette};
 use crate::look::{CellLookProvider, SheetConditionalLookEvaluator};
 
 /// Logical pixels per millimeter at the CSS/Excel 96 DPI baseline (`96.0 / 25.4`).
@@ -258,8 +258,7 @@ pub fn paginate_for_print_with_culture(
     );
 
     // Order `(row_band_idx, col_band_idx)` pairs according to `PageOrder`.
-    let mut band_pairs: Vec<(usize, usize)> =
-        Vec::with_capacity(row_bands.len() * col_bands.len());
+    let mut band_pairs: Vec<(usize, usize)> = Vec::with_capacity(row_bands.len() * col_bands.len());
     match setup.page_order {
         PageOrder::DownThenOver => {
             for c_band in 0..col_bands.len() {
@@ -278,7 +277,7 @@ pub fn paginate_for_print_with_culture(
     }
 
     let total_pages = band_pairs.len() as u32;
-    let cf_eval = SheetConditionalLookEvaluator::new(wb, sheet);
+    let cf_eval = SheetConditionalLookEvaluator::new(wb, sheet, None);
     // Light-only ink map for auto-ink on colored fills without explicit ink (NEVER Dark Mode!).
     let mut light_ink_map = CellInkMap::light_default();
 
@@ -308,8 +307,10 @@ pub fn paginate_for_print_with_culture(
         );
 
         let (raw_hdr, raw_ftr) = select_header_footer_templates(setup, page_number);
-        let header_text = expand_print_tokens(raw_hdr.unwrap_or(""), page_number, total_pages, &sheet.name);
-        let footer_text = expand_print_tokens(raw_ftr.unwrap_or(""), page_number, total_pages, &sheet.name);
+        let header_text =
+            expand_print_tokens(raw_hdr.unwrap_or(""), page_number, total_pages, &sheet.name);
+        let footer_text =
+            expand_print_tokens(raw_ftr.unwrap_or(""), page_number, total_pages, &sheet.name);
 
         slices.push(PageSlice {
             page_number,
@@ -485,10 +486,7 @@ fn resolve_safe_manual_breaks<I: Iterator<Item = u32>>(
         }
         // If a manual break lands strictly inside a merge cluster `(s < brk <= e)`, snap it to `s`
         // (start of the merge) so manual breaks never tear a merged region!
-        if let Some(&(s, _)) = merge_clusters
-            .iter()
-            .find(|&&(s, e)| brk > s && brk <= e)
-        {
+        if let Some(&(s, _)) = merge_clusters.iter().find(|&&(s, e)| brk > s && brk <= e) {
             if s > 0 {
                 set.insert(s);
             }
@@ -533,9 +531,7 @@ where
         }
 
         // Check if `idx` belongs to a transitive merge cluster `(s..=e)`.
-        if let Some(&(_, cluster_end)) = merge_clusters
-            .iter()
-            .find(|&&(s, e)| idx >= s && idx <= e)
+        if let Some(&(_, cluster_end)) = merge_clusters.iter().find(|&&(s, e)| idx >= s && idx <= e)
         {
             let mut group_end = i;
             let mut group_px = 0.0_f32;
@@ -627,10 +623,7 @@ where
 enum AxisTitleMode {
     /// No repeating header needed (none configured, or 0 body items exist after `t1` — e.g. 100% of
     /// `print_area` lies inside `print_title_rows`, which must paginate normally across pages).
-    None {
-        items: Vec<u32>,
-        total_px: f32,
-    },
+    None { items: Vec<u32>, total_px: f32 },
     /// `area` has no preamble items before `t0` (`first >= t0`) and has continuation items `> t1`:
     /// `titles` repeats at the start of every band (`0..N`), followed by sliced `post_body` (`> t1`).
     RepeatAllBands {
@@ -699,13 +692,10 @@ impl AxisTitleMode {
                 if has_post_title_body {
                     let titles_px: f32 = title_visible.iter().map(|&idx| size_of(idx)).sum();
                     if area_visible[0] >= t0 {
-                        let post_body: Vec<u32> = area_visible
-                            .into_iter()
-                            .filter(|&idx| idx > t1)
-                            .collect();
+                        let post_body: Vec<u32> =
+                            area_visible.into_iter().filter(|&idx| idx > t1).collect();
                         let post_body_px: f32 = post_body.iter().map(|&idx| size_of(idx)).sum();
-                        let mut printed_set: HashSet<u32> =
-                            title_visible.iter().copied().collect();
+                        let mut printed_set: HashSet<u32> = title_visible.iter().copied().collect();
                         printed_set.extend(post_body.iter().copied());
                         return Some((
                             Self::RepeatAllBands {
@@ -717,8 +707,7 @@ impl AxisTitleMode {
                             printed_set,
                         ));
                     } else {
-                        let all_items_px: f32 =
-                            area_visible.iter().map(|&idx| size_of(idx)).sum();
+                        let all_items_px: f32 = area_visible.iter().map(|&idx| size_of(idx)).sum();
                         let printed_set: HashSet<u32> = area_visible.iter().copied().collect();
                         return Some((
                             Self::PreambleThenRepeat {
@@ -1272,9 +1261,8 @@ fn layout_page_cells_light_only(
             } else {
                 match raw_ink_opt {
                     Some(ink) => light_ink_map.resolve_text_argb(raw_fill, true, ink),
-                    None if matches!(cell_view.value, CellValue::Error(_)) => {
-                        light_ink_map.resolve_error_ink_argb(raw_fill, ThemePalette::LIGHT.error_ink)
-                    }
+                    None if matches!(cell_view.value, CellValue::Error(_)) => light_ink_map
+                        .resolve_error_ink_argb(raw_fill, ThemePalette::LIGHT.error_ink),
                     None => ThemePalette::LIGHT.cell_text, // 0xFF22_252A crisp dark ink
                 }
             };
@@ -1360,7 +1348,12 @@ fn select_header_footer_templates(
     (hf.odd_header.as_deref(), hf.odd_footer.as_deref())
 }
 
-fn expand_print_tokens(template: &str, page_number: u32, total_pages: u32, sheet_name: &str) -> String {
+fn expand_print_tokens(
+    template: &str,
+    page_number: u32,
+    total_pages: u32,
+    sheet_name: &str,
+) -> String {
     if template.is_empty() {
         return String::new();
     }

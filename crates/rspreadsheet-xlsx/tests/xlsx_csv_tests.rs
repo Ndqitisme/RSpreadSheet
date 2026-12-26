@@ -28,7 +28,7 @@ use rspreadsheet_model::{
     AutoFilterState, BorderEdge, BorderStyle, CellBorders, CellCoord, CellError, CellStyle,
     CellValue, ColumnFilter, ColumnFilterKind, ComparisonOperator, ConditionalFormatKind,
     ConditionalFormatRule, DataValidationKind, DataValidationRule, DefinedName, DxfStyle,
-    FormulaId, HorizontalAlign, MergedRegion, PageOrientation, PaperSize, SheetVisibility,
+    FormulaId, HorizontalAlign, MergedRegion, PageOrientation, PaperSize, RuleId, SheetVisibility,
     StableRange, StyleId, UnderlineStyle, ValidationErrorStyle, VerticalAlign, VisualRect,
     Workbook,
 };
@@ -718,6 +718,7 @@ fn xlsx_full_features_styles_freeze_merges_pagesetup_autofilter_dv_cf_and_dense_
                 kind: ColumnFilterKind::Values {
                     allowed,
                     include_blanks: true,
+                    dates: Vec::new(),
                 },
             }],
             sort_specs: Vec::new(),
@@ -725,6 +726,7 @@ fn xlsx_full_features_styles_freeze_merges_pagesetup_autofilter_dv_cf_and_dense_
 
         // Data Validation
         sh.data_validations.push(DataValidationRule {
+            id: RuleId(1),
             ranges: vec![StableRange::new(r1, c0, r6, c0)],
             kind: DataValidationKind::List {
                 source: "\"Kho A,Kho B,Kho C\"".to_string(),
@@ -742,6 +744,7 @@ fn xlsx_full_features_styles_freeze_merges_pagesetup_autofilter_dv_cf_and_dense_
 
         // Conditional Formatting (`cellIs` with `DxfStyle`)
         sh.conditional_formats.push(ConditionalFormatRule {
+            id: RuleId(1),
             ranges: vec![StableRange::new(r1, c3, r6, c3)],
             priority: 1,
             stop_if_true: true,
@@ -2537,4 +2540,61 @@ fn csv_numbers_follow_the_separators_the_file_uses() {
     );
     assert_eq!(numbers("1,234.5\t7\t8\n"), [Some(1234.5), Some(7.0), Some(8.0)]);
     assert_eq!(numbers("1234567890123456,5;0123;12.34,5;x\n"), [None, None, None, None]);
+}
+
+/// Rules as Excel writes them, which must come out of the writer unchanged.
+const EXCEL_FORMAT_RULES: [&str; 14] = [
+    r#"<cfRule type="cellIs" dxfId="0" priority="1" stopIfTrue="1" operator="between"><formula>10</formula><formula>$B$1</formula></cfRule>"#,
+    r#"<cfRule type="containsText" dxfId="0" priority="2" operator="containsText" text="lỗi"><formula>NOT(ISERROR(SEARCH("lỗi",A1)))</formula></cfRule>"#,
+    r#"<cfRule type="notContainsText" dxfId="0" priority="3" operator="notContains" text="lỗi"><formula>ISERROR(SEARCH("lỗi",A1))</formula></cfRule>"#,
+    r#"<cfRule type="beginsWith" dxfId="0" priority="4" operator="beginsWith" text="VN"><formula>LEFT(A1,LEN("VN"))="VN"</formula></cfRule>"#,
+    r#"<cfRule type="endsWith" dxfId="0" priority="5" operator="endsWith" text="VN"><formula>RIGHT(A1,LEN("VN"))="VN"</formula></cfRule>"#,
+    r#"<cfRule type="containsBlanks" dxfId="0" priority="6"><formula>LEN(TRIM(A1))=0</formula></cfRule>"#,
+    r#"<cfRule type="notContainsErrors" dxfId="0" priority="7"><formula>NOT(ISERROR(A1))</formula></cfRule>"#,
+    r#"<cfRule type="duplicateValues" dxfId="0" priority="8"/>"#,
+    r#"<cfRule type="uniqueValues" dxfId="0" priority="9"/>"#,
+    r#"<cfRule type="top10" dxfId="0" priority="10" percent="1" bottom="1" rank="5"/>"#,
+    r#"<cfRule type="aboveAverage" dxfId="0" priority="11" aboveAverage="0" equalAverage="1"/>"#,
+    r#"<cfRule type="timePeriod" dxfId="0" priority="12" timePeriod="today"><formula>FLOOR(A1,1)=TODAY()</formula></cfRule>"#,
+    r#"<cfRule type="expression" dxfId="0" priority="13"><formula>MOD(ROW(),2)=0</formula></cfRule>"#,
+    r##"<cfRule type="colorScale" priority="14"><colorScale><cfvo type="min"/><cfvo type="percentile" val="50"/><cfvo type="max"/><color rgb="FFF8696B"/><color rgb="FFFFEB84"/><color rgb="FF63BE7B"/></colorScale></cfRule>"##,
+];
+
+#[test]
+fn rules_come_back_as_excel_wrote_them() {
+    let formats: String = EXCEL_FORMAT_RULES
+        .iter()
+        .map(|rule| format!(r#"<conditionalFormatting sqref="A1:A1048576 C3">{rule}</conditionalFormatting>"#))
+        .collect();
+    let sheet = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><sheetData><row r="1"><c r="A1"><v>5</v></c></row></sheetData>{formats}<dataValidations count="2"><dataValidation type="textLength" operator="lessThanOrEqual" allowBlank="1" showInputMessage="1" showErrorMessage="1" errorTitle="Sai" error="Tối đa 3 ký tự" promptTitle="Mã" prompt="Nhập mã" sqref="B1:B1048576"><formula1>3</formula1></dataValidation><dataValidation type="list" errorStyle="warning" allowBlank="1" showDropDown="1" showErrorMessage="1" sqref="D1"><formula1>"Có,Không"</formula1></dataValidation></dataValidations><extLst><ext uri="{{CCE6A557-97BC-4b89-ADB6-D9C93CAAB3DF}}"><x14:dataValidations count="1"><x14:dataValidation type="list" allowBlank="1" showInputMessage="1" showErrorMessage="1"><x14:formula1><xm:f>'Danh mục'!$A$1:$A$9</xm:f></x14:formula1><xm:sqref>E1:E5</xm:sqref></x14:dataValidation></x14:dataValidations></ext></extLst></worksheet>"#
+    );
+    let styles = r##"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf/></cellStyleXfs><cellXfs count="1"><xf/></cellXfs><dxfs count="1"><dxf><font><color rgb="FF9C0006"/></font><fill><patternFill><bgColor rgb="FFFFC7CE"/></patternFill></fill></dxf></dxfs></styleSheet>"##;
+    let bytes = wrap_minimal_xlsx_archive(sheet.as_bytes(), None, Some(styles.as_bytes()));
+    let (wb, _) = read_xlsx_bytes(&bytes, &LoadOptions::default()).unwrap();
+    assert!(wb.sheets[0].rows.len() < 10_000, "a whole column must not fill the grid");
+    let written = write_xlsx_bytes(&wb, &EmptyFormulaSource).unwrap();
+    let written = OpcArchive::read(&written).unwrap();
+    let written = std::str::from_utf8(written.get("xl/worksheets/sheet1.xml").unwrap()).unwrap();
+    let written = written.replace("&quot;", "\"").replace("&apos;", "'");
+    for rule in EXCEL_FORMAT_RULES {
+        // An element without content may be written either way.
+        let rule = match rule.strip_suffix("/>") {
+            Some(open) => format!("{open}></cfRule>"),
+            None => rule.to_string(),
+        };
+        assert!(written.contains(&rule), "missing {rule}");
+    }
+    assert!(written.contains(r#"sqref="A1:A1048576 C3""#));
+    for validation in [
+        r#"<dataValidation type="textLength" operator="lessThanOrEqual" allowBlank="1" showInputMessage="1" showErrorMessage="1" promptTitle="Mã" prompt="Nhập mã" errorTitle="Sai" error="Tối đa 3 ký tự" sqref="B1:B1048576"><formula1>3</formula1></dataValidation>"#,
+        r#"<dataValidation type="list" errorStyle="warning" allowBlank="1" showDropDown="1" showErrorMessage="1" sqref="D1"><formula1>"Có,Không"</formula1></dataValidation>"#,
+        // A list on another sheet moves out of the extension Excel 2010 wrote it in.
+        r#"<dataValidation type="list" allowBlank="1" showInputMessage="1" showErrorMessage="1" sqref="E1:E5"><formula1>'Danh mục'!$A$1:$A$9</formula1></dataValidation>"#,
+    ] {
+        assert!(written.contains(validation), "missing {validation}");
+    }
+    assert!(!written.contains("x14:dataValidation"));
 }

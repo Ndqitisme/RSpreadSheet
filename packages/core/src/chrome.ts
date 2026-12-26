@@ -136,6 +136,8 @@ export interface ChromeMessages {
   readonly lanAdapterMissing: string;
   readonly pluginActionError: string;
   readonly editError: string;
+  readonly openCellList: string;
+  readonly emptyCellList: string;
   readonly syncRejected: string;
   readonly syncFailed: string;
   readonly lanReplaceNotice: string;
@@ -144,7 +146,7 @@ export interface ChromeMessages {
 export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
   undo: 'Hoàn tác (Ctrl+Z)',
   redo: 'Thực hiện lại (Ctrl+Y)',
-  formatPainter: 'Sao chép định dạng',
+  formatPainter: 'Sao chép định dạng (bấm đúp để áp dụng nhiều lần)',
   fontFamily: 'Phông chữ',
   fontSize: 'Cỡ chữ',
   bold: 'In đậm (Ctrl+B)',
@@ -172,7 +174,7 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
   fmtDate: 'Ngày (dd/mm/yyyy)',
   fmtText: 'Văn bản thuần (@)',
   fmtCheckbox: 'Hộp kiểm',
-  freezePanes: 'Cố định hàng và cột',
+  freezePanes: 'Cố định dòng và cột',
   freezeNone: 'Bỏ cố định',
   freezeTopRow: 'Cố định dòng đầu',
   freezeFirstCol: 'Cố định cột đầu',
@@ -203,7 +205,7 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
   allSheets: 'Danh sách trang tính',
   renameSheet: 'Đổi tên trang tính',
   deleteSheet: 'Xóa trang tính',
-  confirmDeleteSheet: 'Xóa vĩnh viễn trang tính này? Thao tác xóa trang tính không thể hoàn tác.',
+  confirmDeleteSheet: 'Xóa trang tính này và toàn bộ dữ liệu trên đó?',
   copy: 'Sao chép',
   cut: 'Cắt',
   paste: 'Dán',
@@ -223,7 +225,7 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
   cancel: 'Hủy',
   dataMenu: 'Dữ liệu',
   insertMenu: 'Chèn',
-  formatMenu: 'Định dạng nâng cao',
+  formatMenu: 'Định dạng',
   applyOk: 'OK',
   close: 'Đóng',
   printTitle: 'Thiết lập trang và xem trước bản in',
@@ -257,6 +259,8 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
   pluginActionError:
     'Tác vụ tiện ích gặp lỗi. Kiểm tra cấu hình tiện ích và thực hiện lại thao tác.',
   editError: 'Không thực hiện được thao tác.',
+  openCellList: 'Mở danh sách giá trị',
+  emptyCellList: 'Danh sách nguồn không có giá trị',
   syncRejected: 'Máy chủ từ chối thay đổi. Kiểm tra quyền chỉnh sửa, sau đó kết nối lại phiên.',
   syncFailed: 'Không đồng bộ được với phòng. Kiểm tra ngày giờ của máy, sau đó kết nối lại phiên.',
   lanReplaceNotice:
@@ -266,7 +270,7 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
 export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
   undo: 'Undo (Ctrl+Z)',
   redo: 'Redo (Ctrl+Y)',
-  formatPainter: 'Format Painter',
+  formatPainter: 'Format Painter (double-click to apply several times)',
   fontFamily: 'Font Family',
   fontSize: 'Font Size',
   bold: 'Bold (Ctrl+B)',
@@ -325,7 +329,7 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
   allSheets: 'All Sheets',
   renameSheet: 'Rename Sheet',
   deleteSheet: 'Delete Sheet',
-  confirmDeleteSheet: 'Permanently delete this sheet? Sheet deletion cannot be undone.',
+  confirmDeleteSheet: 'Delete this sheet and all of its data?',
   copy: 'Copy',
   cut: 'Cut',
   paste: 'Paste',
@@ -345,7 +349,7 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
   cancel: 'Cancel',
   dataMenu: 'Data',
   insertMenu: 'Insert',
-  formatMenu: 'More formatting',
+  formatMenu: 'Format',
   applyOk: 'OK',
   close: 'Close',
   printTitle: 'Page Setup & Print Preview',
@@ -379,6 +383,8 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
   pluginActionError:
     'Plugin command failed. Check the plugin configuration and repeat the action.',
   editError: 'The action could not be completed.',
+  openCellList: 'Open the list of values',
+  emptyCellList: 'The source of the list has no values',
   syncRejected: 'The server rejected the change. Check your edit permission, then connect again.',
   syncFailed: 'Changes cannot be synchronized with the room. Check the date and time of this computer, then connect again.',
   lanReplaceNotice:
@@ -734,6 +740,11 @@ export function buildSpreadsheetShadowCss(): string {
               color var(--rs-duration-hover) var(--rs-ease-out);
 }
 
+.rs-menu-btn {
+  gap: 2px;
+  padding: 0 4px 0 8px;
+}
+
 .rs-btn:hover:not(:disabled) {
   background: var(--rs-bg-hover);
   color: var(--rs-text-primary);
@@ -744,6 +755,7 @@ export function buildSpreadsheetShadowCss(): string {
 }
 
 .rs-btn[aria-pressed="true"],
+.rs-btn[aria-pressed="true"]:hover:not(:disabled),
 .rs-btn.rs-active {
   background: var(--rs-accent-soft);
   color: var(--rs-accent-text);
@@ -1128,6 +1140,58 @@ export function buildSpreadsheetShadowCss(): string {
   border-bottom-color: var(--rs-accent);
 }
 
+.rs-tab-colored {
+  box-shadow: inset 0 -4px 0 var(--rs-tab-color);
+}
+
+/* Where a dragged tab lands. */
+.rs-tab-drop {
+  flex: none;
+  width: 2px;
+  height: 22px;
+  margin: 0 -3px;
+  background: var(--rs-accent);
+}
+
+.rs-fill-options {
+  position: absolute;
+  z-index: 20;
+  background: var(--rs-bg-surface);
+  border-color: var(--rs-border);
+  box-shadow: var(--rs-shadow-e2);
+}
+
+.rs-note {
+  position: absolute;
+  z-index: 20;
+  max-width: 260px;
+  max-height: 200px;
+  overflow: hidden;
+  padding: 8px 10px;
+  border: 1px solid var(--rs-border);
+  border-radius: var(--rs-radius-md);
+  background: var(--rs-bg-surface);
+  color: var(--rs-text-primary);
+  box-shadow: var(--rs-shadow-e2);
+  font-family: var(--rs-font-ui);
+  font-size: 12px;
+  line-height: 18px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  pointer-events: none;
+}
+
+.rs-note-link {
+  color: var(--rs-accent-text, inherit);
+  overflow-wrap: anywhere;
+}
+.rs-note-hint {
+  opacity: 0.75;
+}
+.rs-note > strong {
+  display: block;
+}
+
 .rs-peer-dot {
   width: 6px;
   height: 6px;
@@ -1226,6 +1290,12 @@ export function buildSpreadsheetShadowCss(): string {
   background: var(--rs-bg-hover);
 }
 
+.rs-menu-item:disabled {
+  color: var(--rs-text-muted);
+  opacity: 0.55;
+  cursor: default;
+}
+
 .rs-menu-item[data-danger="true"] {
   color: var(--rs-error);
 }
@@ -1250,6 +1320,9 @@ export function buildSpreadsheetShadowCss(): string {
 /* Filter Popup (exact 296px wide, rounded 8px, shadow E2 — docs/DESIGN.md §4.2) */
 .rs-filter-popup {
   position: absolute;
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100% - 16px);
   z-index: 65;
   width: 296px;
   background: var(--rs-bg-surface);
@@ -1287,6 +1360,8 @@ export function buildSpreadsheetShadowCss(): string {
 }
 
 .rs-filter-list {
+  flex: 0 1 auto;
+  min-height: 60px;
   max-height: 224px;
   overflow-y: auto;
   padding: 0 8px 4px 8px;
@@ -1350,6 +1425,94 @@ export function buildSpreadsheetShadowCss(): string {
   border: 1px solid var(--rs-border-strong);
   border-radius: 4px;
   cursor: pointer;
+}
+
+/* Data validation at the active cell */
+.rs-list-arrow {
+  position: absolute;
+  z-index: 21;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  min-height: 16px;
+  padding: 0;
+  border: 1px solid var(--rs-border-control);
+  border-radius: var(--rs-radius-sm);
+  background: var(--rs-bg-surface);
+  color: var(--rs-text-primary);
+  cursor: pointer;
+}
+
+.rs-list-arrow:hover {
+  background: var(--rs-bg-hover);
+}
+
+.rs-cell-message {
+  position: absolute;
+  z-index: 19;
+  max-width: 260px;
+  padding: 6px 10px;
+  border: 1px solid var(--rs-border);
+  border-radius: var(--rs-radius-sm);
+  background: var(--rs-bg-surface);
+  color: var(--rs-text-primary);
+  box-shadow: var(--rs-shadow-e2);
+  font-size: 12px;
+  line-height: 18px;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  pointer-events: none;
+}
+
+.rs-cell-message > strong {
+  display: block;
+}
+
+.rs-list-arrow[hidden],
+.rs-cell-message[hidden] {
+  display: none;
+}
+
+.rs-list-popup {
+  position: absolute;
+  z-index: 65;
+  max-width: min(360px, calc(100% - 8px));
+  padding: 4px;
+  border: 1px solid var(--rs-border);
+  border-radius: var(--rs-radius-md);
+  background: var(--rs-bg-surface);
+  color: var(--rs-text-primary);
+  box-shadow: var(--rs-shadow-e2);
+  font-family: var(--rs-font-ui);
+  font-size: 13px;
+}
+
+.rs-root .rs-list-popup:focus-visible {
+  outline: none;
+}
+
+.rs-root:has(.rs-list-popup) .rs-cell-message {
+  visibility: hidden;
+}
+
+.rs-list-popup > option {
+  min-height: 20px;
+  padding: 4px 8px;
+  border-radius: var(--rs-radius-sm);
+  line-height: 20px;
+  cursor: pointer;
+}
+
+.rs-list-popup > option:hover:enabled {
+  background: var(--rs-bg-hover);
+}
+
+.rs-list-popup > option:checked {
+  background: var(--rs-accent-soft) linear-gradient(0deg, var(--rs-accent-soft), var(--rs-accent-soft));
+  color: var(--rs-text-primary);
+  /* Browsers give the chosen option their own text color. */
+  -webkit-text-fill-color: var(--rs-text-primary);
 }
 
 /* Modal Scrim & Dialog (Print Preview / LAN Share) */
@@ -1480,6 +1643,231 @@ export function buildSpreadsheetShadowCss(): string {
 .rs-check > input {
   margin: 0;
   accent-color: var(--rs-accent);
+}
+
+.rs-dialog-section {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.rs-dialog-form [hidden] {
+  display: none;
+}
+
+.rs-field-row > .rs-btn {
+  flex: 0 0 auto;
+  align-self: flex-end;
+}
+
+.rs-field-row > .rs-check {
+  flex: 0 0 auto;
+}
+
+.rs-field-wrap {
+  flex-wrap: wrap;
+  gap: 6px 16px;
+}
+
+.rs-dialog-section > .rs-btn {
+  align-self: flex-start;
+}
+
+.rs-row-remove {
+  width: 30px;
+  padding: 0;
+}
+
+.rs-check-list {
+  max-height: 180px;
+  gap: 2px;
+  padding: 6px 8px;
+  overflow-y: auto;
+  border: 1px solid var(--rs-border);
+  border-radius: var(--rs-radius-sm);
+}
+
+.rs-check-list > .rs-check {
+  flex: none;
+}
+
+.rs-dialog-table {
+  max-height: 260px;
+  overflow: auto;
+  border: 1px solid var(--rs-border);
+  border-radius: var(--rs-radius-sm);
+}
+
+.rs-dialog-table table {
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.rs-dialog-table th,
+.rs-dialog-table td {
+  height: 26px;
+  min-width: 110px;
+  padding: 2px 8px;
+  border-right: 1px solid var(--rs-separator);
+  border-bottom: 1px solid var(--rs-separator);
+  text-align: left;
+  white-space: pre;
+}
+
+.rs-dialog-table th {
+  position: sticky;
+  top: 0;
+  padding: 4px;
+  background: var(--rs-bg-surface);
+}
+
+.rs-dialog-table .rs-select {
+  width: 100%;
+}
+
+.rs-dialog-warning {
+  color: var(--rs-error);
+}
+
+.rs-split-ruler {
+  max-height: 180px;
+  padding: 8px;
+  overflow: auto;
+  border: 1px solid var(--rs-border);
+  border-radius: var(--rs-radius-sm);
+}
+
+.rs-split-ruler > pre {
+  position: relative;
+  width: max-content;
+  min-width: 100%;
+  margin: 0;
+  font-family: var(--rs-font-mono, monospace);
+  font-size: 13px;
+  line-height: 20px;
+  cursor: col-resize;
+}
+
+.rs-split-ruler i {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border-left: 2px solid var(--rs-accent);
+  pointer-events: none;
+}
+
+.rs-filter-current {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rs-dialog-section:empty {
+  display: none;
+}
+
+.rs-dialog-fold > summary {
+  font-weight: 600;
+  line-height: 24px;
+  cursor: pointer;
+}
+
+.rs-dialog-fold > .rs-dialog-section {
+  padding-top: 8px;
+}
+
+.rs-field :disabled {
+  opacity: 0.45;
+}
+
+.rs-rule-icons {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--rs-text-label);
+}
+
+.rs-rule-icons > canvas,
+.rs-rule-sample > canvas {
+  box-sizing: content-box;
+  padding: 2px 4px;
+  border-radius: var(--rs-radius-sm);
+  background: #FFFFFF;
+  vertical-align: middle;
+}
+
+.rs-rule-row > .rs-rule-sample {
+  flex: 0 0 116px;
+  padding: 0;
+}
+
+.rs-rule-sample {
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--rs-border);
+  border-radius: var(--rs-radius-sm);
+  background: #FFFFFF;
+  color: #22252A;
+  font-size: 13px;
+  line-height: 26px;
+  text-align: center;
+}
+
+.rs-rule-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.rs-rule-list:empty {
+  display: none;
+}
+
+.rs-rule-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--rs-separator);
+}
+
+.rs-rule-row > .rs-check {
+  flex: 0 0 116px;
+}
+
+.rs-rule-row > [data-command] {
+  flex: none;
+  width: 28px;
+  min-width: 28px;
+  padding: 0;
+}
+
+.rs-rule-row [data-command="up"] svg {
+  transform: rotate(180deg);
+}
+
+.rs-rule-text {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.rs-rule-text > * {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
+}
+
+.rs-rule-text > span {
+  white-space: nowrap;
+}
+
+.rs-rule-text > span {
+  color: var(--rs-text-muted);
+  font-size: 12px;
 }
 
 .rs-textarea {
@@ -1643,6 +2031,9 @@ export function buildSpreadsheetShadowCss(): string {
   .rs-input {
     min-height: 44px;
     height: 44px;
+  }
+  .rs-textarea {
+    height: auto;
   }
   .rs-menu-item,
   .rs-filter-row {

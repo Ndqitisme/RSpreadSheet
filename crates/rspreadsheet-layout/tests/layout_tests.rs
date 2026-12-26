@@ -11,25 +11,25 @@ use rspreadsheet_locale::NumberCulture;
 use rspreadsheet_model::{
     AutoFilterState, AxisMetric, BorderEdge, BorderStyle, CellBorders, CellComment, CellError,
     CellStyle, CellValue, CfValueObject, ColumnFilter, ColumnFilterKind, ComparisonOperator,
-    ConditionalFormatKind, ConditionalFormatRule, DxfStyle, EXCEL_MAX_COLS, EXCEL_MAX_ROWS,
-    HeaderFooterSetup, HorizontalAlign, IconSetKind, MergedRegion, PageOrientation, PaperSize,
-    SheetId, SheetStore, SortOrder, SortSpec, StableRange, UnderlineStyle, VerticalAlign,
-    VisualRect, Workbook,
+    ConditionalFormatKind, ConditionalFormatRule, DxfStyle, HeaderFooterSetup, HorizontalAlign,
+    IconSetKind, MergedRegion, PageOrientation, PaperSize, RuleId, SheetId, SheetStore, SortOrder,
+    SortSpec, StableRange, UnderlineStyle, VerticalAlign, VisualRect, Workbook, EXCEL_MAX_COLS,
+    EXCEL_MAX_ROWS,
 };
 
 use rspreadsheet_layout::{
-    AddedFontStyles, BorderSegCmd, CanvasHit, CellInkMap, CellLook, CellLookProvider,
-    FindMatchInput, FrameEncoder, OVERLAY_CHECKBOX_CHECKED, OVERLAY_DATABAR_HAS_BORDER,
+    decode_rsf1_frame, lerp_argb, paginate_for_print, paginate_for_print_with_culture,
+    peer_presence_color, to_hsl, unpack_argb, AddedFontStyles, BorderSegCmd, CanvasHit, CellInkMap,
+    CellLook, CellLookProvider, FindMatchInput, FrameEncoder, OverlayKind, PaneHit, PaneId,
+    PeerOverlayInput, RenderFrameInput, Rsf1BorderLineStyle, Rsf1DecodeError, Rsf1HAlign,
+    Rsf1VAlign, SheetConditionalLookEvaluator, SpillOverlayInput, ThemePalette,
+    ViewportSpatialIndex, OVERLAY_CHECKBOX_CHECKED, OVERLAY_DATABAR_HAS_BORDER,
     OVERLAY_DATABAR_IS_NEGATIVE, OVERLAY_FILTER_ACTIVE, OVERLAY_FILTER_SORT_ASC,
     OVERLAY_FIND_CURRENT_MATCH, OVERLAY_MARCHING_ANTS_DARK_GAP, OVERLAY_MARCHING_ANTS_IS_CUT,
     OVERLAY_PEER_HAS_MULTI_CELL_FILL, OVERLAY_PEER_SHOW_NAME_TAG,
-    OVERLAY_SELECTION_HAS_FILL_HANDLE, OverlayKind, PEER_PRESENCE_PALETTE, PaneHit, PaneId,
-    PeerOverlayInput, RSF1_BORDER_STRIDE, RSF1_CELL_STRIDE, RSF1_HEADER_BYTES, RSF1_MAGIC,
-    RSF1_OVERLAY_STRIDE, RenderFrameInput, Rsf1BorderLineStyle, Rsf1DecodeError, Rsf1HAlign,
-    Rsf1VAlign, SheetConditionalLookEvaluator, SpillOverlayInput, ThemePalette,
-    VIEWPORT_FLAG_DARK_MODE, VIEWPORT_FLAG_SHOW_FROZEN_COL_SHADOW,
-    VIEWPORT_FLAG_SHOW_FROZEN_ROW_SHADOW, ViewportSpatialIndex, decode_rsf1_frame, lerp_argb,
-    paginate_for_print, paginate_for_print_with_culture, peer_presence_color, to_hsl, unpack_argb,
+    OVERLAY_SELECTION_HAS_FILL_HANDLE, PEER_PRESENCE_PALETTE, RSF1_BORDER_STRIDE, RSF1_CELL_STRIDE,
+    RSF1_HEADER_BYTES, RSF1_MAGIC, RSF1_OVERLAY_STRIDE, VIEWPORT_FLAG_DARK_MODE,
+    VIEWPORT_FLAG_SHOW_FROZEN_COL_SHADOW, VIEWPORT_FLAG_SHOW_FROZEN_ROW_SHADOW,
 };
 
 /* ============================================================================
@@ -163,7 +163,8 @@ fn cell_ink_map_dark_theme_lifts_text_and_borders_to_wcag_and_skips_gridline() {
 fn peer_presence_12_colors_all_satisfy_wcag_thresholds() {
     for (idx, p) in PEER_PRESENCE_PALETTE.iter().enumerate() {
         assert_eq!(p.slot as usize, idx);
-        let light_border_c = CellInkMap::contrast(p.border_light_argb, ThemePalette::LIGHT.cell_back);
+        let light_border_c =
+            CellInkMap::contrast(p.border_light_argb, ThemePalette::LIGHT.cell_back);
         let dark_border_c = CellInkMap::contrast(p.border_dark_argb, ThemePalette::DARK.cell_back);
         let tag_c = CellInkMap::contrast(p.tag_text_argb, p.tag_fill_argb);
 
@@ -191,7 +192,8 @@ fn peer_presence_12_colors_all_satisfy_wcag_thresholds() {
  * ============================================================================ */
 
 #[test]
-fn conditional_look_evaluator_supports_color_scale_databar_iconset_and_cell_value_without_mutating_workbook() {
+fn conditional_look_evaluator_supports_color_scale_databar_iconset_and_cell_value_without_mutating_workbook(
+) {
     let mut wb = Workbook::new();
     let sid = wb.active_sheet;
     {
@@ -219,6 +221,7 @@ fn conditional_look_evaluator_supports_color_scale_databar_iconset_and_cell_valu
 
         // Rule A on Col 0: 2-stop ColorScale (#FF0000 -> #00FF00) + DataBar + 3-Arrows IconSet (hide text = false)
         sheet.conditional_formats.push(ConditionalFormatRule {
+            id: RuleId(1),
             ranges: vec![col0_range],
             priority: 2,
             stop_if_true: false,
@@ -229,6 +232,7 @@ fn conditional_look_evaluator_supports_color_scale_databar_iconset_and_cell_valu
             },
         });
         sheet.conditional_formats.push(ConditionalFormatRule {
+            id: RuleId(1),
             ranges: vec![col0_range],
             priority: 3,
             stop_if_true: false,
@@ -242,6 +246,7 @@ fn conditional_look_evaluator_supports_color_scale_databar_iconset_and_cell_valu
             },
         });
         sheet.conditional_formats.push(ConditionalFormatRule {
+            id: RuleId(1),
             ranges: vec![col0_range],
             priority: 4,
             stop_if_true: false,
@@ -255,6 +260,7 @@ fn conditional_look_evaluator_supports_color_scale_databar_iconset_and_cell_valu
 
         // Rule B1 (priority 1, stop_if_true = true): > 100 -> bold + green fill
         sheet.conditional_formats.push(ConditionalFormatRule {
+            id: RuleId(1),
             ranges: vec![col1_range],
             priority: 1,
             stop_if_true: true,
@@ -272,6 +278,7 @@ fn conditional_look_evaluator_supports_color_scale_databar_iconset_and_cell_valu
         });
         // Rule B2 (priority 5): < 200 -> italic + yellow fill (skipped on row 0 because B1 had stop_if_true!)
         sheet.conditional_formats.push(ConditionalFormatRule {
+            id: RuleId(1),
             ranges: vec![col1_range],
             priority: 5,
             stop_if_true: false,
@@ -290,14 +297,17 @@ fn conditional_look_evaluator_supports_color_scale_databar_iconset_and_cell_valu
 
     let snapshot_before = wb.clone();
     let sheet_ref = wb.sheet(sid).unwrap();
-    let eval = SheetConditionalLookEvaluator::new(&wb, sheet_ref);
+    let eval = SheetConditionalLookEvaluator::new(&wb, sheet_ref, None);
 
     // Col 0 midpoint (50.0 -> 50% between red & green, DataBar ratio 0.5, IconSet middle arrow = 1, hide_text = true)
     let mid_look = eval.try_get_look(2, 0).expect("row 2 col 0 must have look");
     assert_eq!(mid_look.back_argb, 0xFF80_8000);
     assert!(mid_look.has_decoration);
     assert!(mid_look.hide_text);
-    assert_eq!(mid_look.text_indent_left_px, CellLook::DEFAULT_ICON_INDENT_PX);
+    assert_eq!(
+        mid_look.text_indent_left_px,
+        CellLook::DEFAULT_ICON_INDENT_PX
+    );
     let bar = mid_look.data_bar.unwrap();
     assert!((bar.ratio - 0.5).abs() < 1e-5);
     assert_eq!(bar.fill_argb, 0xFF42_95F5);
@@ -320,8 +330,8 @@ fn conditional_look_evaluator_supports_color_scale_databar_iconset_and_cell_valu
     assert_eq!(mid_b.back_argb, 0xFFF9_F0DB);
     assert!(mid_b.add_styles.italic());
 
-    // Col 1 Row 4 (Empty cell): must NOT match `< 200` numeric highlight!
-    assert!(eval.try_get_look(4, 1).is_none());
+    // Col 1 Row 4 (Empty cell): counts as 0 in Excel, so it matches `< 200` as well.
+    assert!(eval.try_get_look(4, 1).unwrap().add_styles.italic());
 
     // Workbook strictly untouched
     assert_eq!(wb, snapshot_before);
@@ -333,8 +343,7 @@ fn conditional_look_evaluator_supports_color_scale_databar_iconset_and_cell_valu
 
 #[test]
 fn fenwick_spatial_index_1_048_576_rows_hidden_chasm_u64_overflow_and_4_pane_hit_test() {
-    let mut sheet =
-        SheetStore::with_dimensions(SheetId(0), "Mega", EXCEL_MAX_ROWS, EXCEL_MAX_COLS);
+    let mut sheet = SheetStore::with_dimensions(SheetId(0), "Mega", EXCEL_MAX_ROWS, EXCEL_MAX_COLS);
     sheet.frozen_rows = 2;
     sheet.frozen_cols = 2;
 
@@ -347,6 +356,7 @@ fn fenwick_spatial_index_1_048_576_rows_hidden_chasm_u64_overflow_and_4_pane_hit
                 size_px: 45,
                 explicitly_sized: true,
                 hidden: false,
+                hidden_by_hand: false,
                 outline_level: 0,
             },
         );
@@ -364,10 +374,7 @@ fn fenwick_spatial_index_1_048_576_rows_hidden_chasm_u64_overflow_and_4_pane_hit
     for r in 10_000..11_000 {
         spatial.set_row_hidden(r, true);
     }
-    assert_eq!(
-        spatial.total_height_px(),
-        expected_initial_h - 1_000 * 30
-    );
+    assert_eq!(spatial.total_height_px(), expected_initial_h - 1_000 * 30);
 
     // Exact boundary at top of row 10_000 must skip all 1,000 hidden rows and land on row 11_000!
     let chasm_y = spatial.row_offset_px(10_000) as f64;
@@ -544,9 +551,7 @@ fn rsf1_encoder_exact_byte_offsets_merges_frozen_shadows_dark_mode_immutability_
         ..CellStyle::default()
     });
 
-    let s_vi = wb
-        .strings
-        .intern("Nguyễn Đức Quý — Kế hoạch mẫu ệộữẳ");
+    let s_vi = wb.strings.intern("Nguyễn Đức Quý — Kế hoạch mẫu ệộữẳ");
     let s_cjk = wb.strings.intern("东莞ALDO 9×12 塑胶袋");
     {
         let sheet = wb.sheet_mut(sid).unwrap();
@@ -564,10 +569,14 @@ fn rsf1_encoder_exact_byte_offsets_merges_frozen_shadows_dark_mode_immutability_
         let r3 = sheet.rows.id_at(3).unwrap();
         let c1 = sheet.cols.id_at(1).unwrap();
         let c3 = sheet.cols.id_at(3).unwrap();
-        sheet
-            .add_merge(MergedRegion::new(r1, c1, r3, c3))
-            .unwrap();
-        sheet.set_cell(r1, c1, CellValue::Number(1_234_567.89), None, dark_navy_border_style);
+        sheet.add_merge(MergedRegion::new(r1, c1, r3, c3)).unwrap();
+        sheet.set_cell(
+            r1,
+            c1,
+            CellValue::Number(1_234_567.89),
+            None,
+            dark_navy_border_style,
+        );
         sheet.set_comment(
             r1,
             c1,
@@ -596,9 +605,12 @@ fn rsf1_encoder_exact_byte_offsets_merges_frozen_shadows_dark_mode_immutability_
             range: StableRange::new(r0, c0, r9, c5),
             column_filters: vec![ColumnFilter {
                 col: c1,
-                kind: ColumnFilterKind::ContainsText {
-                    query: "Kế hoạch".to_string(),
-                    case_sensitive: false,
+                kind: ColumnFilterKind::Custom {
+                    conditions: vec![rspreadsheet_model::FilterCondition {
+                        operator: rspreadsheet_model::ComparisonOperator::Equal,
+                        value: "*Kế hoạch*".to_owned(),
+                    }],
+                    any: false,
                 },
             }],
             sort_specs: vec![SortSpec {
@@ -687,7 +699,11 @@ fn rsf1_encoder_exact_byte_offsets_merges_frozen_shadows_dark_mode_immutability_
         .iter()
         .filter(|c| c.text == "1.234.567,89")
         .collect();
-    assert_eq!(merged_hits.len(), 1, "MergedRegion must be drawn exactly once");
+    assert_eq!(
+        merged_hits.len(),
+        1,
+        "MergedRegion must be drawn exactly once"
+    );
     let mc = &merged_hits[0].cmd;
     assert_eq!((mc.w_px, mc.h_px), (360.0, 90.0));
     assert_eq!(mc.fg_argb, 0xFF00_2060); // Unchanged in Light Mode!
@@ -779,7 +795,11 @@ fn rsf1_encoder_exact_byte_offsets_merges_frozen_shadows_dark_mode_immutability_
     let warmed_cap = encoder.buffer_capacity();
     for _ in 0..50 {
         let _ = encoder.encode_viewport_frame(&ctx_dark);
-        assert_eq!(encoder.buffer_ptr(), warmed_ptr, "0 reallocations per frame");
+        assert_eq!(
+            encoder.buffer_ptr(),
+            warmed_ptr,
+            "0 reallocations per frame"
+        );
         assert_eq!(encoder.buffer_capacity(), warmed_cap);
     }
 
@@ -950,7 +970,8 @@ fn border_seg_cmd_wire_layout_matches_js_rsf1_codec_byte_for_byte() {
  * ============================================================================ */
 
 #[test]
-fn paginate_15x120_fit_to_width_1_repeat_rows_0_1_never_splits_cells_or_staggered_merges_and_ignores_dark_mode() {
+fn paginate_15x120_fit_to_width_1_repeat_rows_0_1_never_splits_cells_or_staggered_merges_and_ignores_dark_mode(
+) {
     let mut wb = Workbook::new();
     let sid = wb.active_sheet;
 
@@ -992,6 +1013,7 @@ fn paginate_15x120_fit_to_width_1_repeat_rows_0_1_never_splits_cells_or_staggere
                 size_px: 30,
                 explicitly_sized: false,
                 hidden: true,
+                hidden_by_hand: false,
                 outline_level: 0,
             },
         );
@@ -1002,6 +1024,7 @@ fn paginate_15x120_fit_to_width_1_repeat_rows_0_1_never_splits_cells_or_staggere
                 size_px: 120,
                 explicitly_sized: false,
                 hidden: true,
+                hidden_by_hand: false,
                 outline_level: 0,
             },
         );
@@ -1083,11 +1106,11 @@ fn paginate_15x120_fit_to_width_1_repeat_rows_0_1_never_splits_cells_or_staggere
         // Repeat header rows `0..=1` present at top of EVERY page!
         assert_eq!(page.repeated_rows, vec![0, 1]);
         assert!(!page.body_rows.contains(&0) && !page.body_rows.contains(&1));
-        assert!(!page.body_rows.contains(&15), "hidden row 15 must be skipped");
         assert!(
-            !page.body_cols.contains(&7),
-            "hidden col 7 must be skipped"
+            !page.body_rows.contains(&15),
+            "hidden row 15 must be skipped"
         );
+        assert!(!page.body_cols.contains(&7), "hidden col 7 must be skipped");
         assert_eq!(page.body_cols.len(), 14); // 15 cols minus 1 hidden col
 
         assert_eq!(
@@ -1097,7 +1120,10 @@ fn paginate_15x120_fit_to_width_1_repeat_rows_0_1_never_splits_cells_or_staggere
 
         // Verify Light-Mode colors on every printed cell (NEVER Dark Mode `#2B2724` or lifted ink!)
         for cell in &page.cells {
-            assert_eq!(cell.bg_argb, 0xFFFF_FFFF, "print paper background must be #FFFFFF");
+            assert_eq!(
+                cell.bg_argb, 0xFFFF_FFFF,
+                "print paper background must be #FFFFFF"
+            );
             if cell.visual_row <= 1 {
                 assert_eq!(
                     cell.fg_argb, 0xFF00_2060,
@@ -1195,7 +1221,9 @@ fn paginate_fit_sheet_on_one_page_manual_breaks_inside_merge_and_oversized_singl
     {
         let sheet = wb.sheet_mut(sid).unwrap();
         sheet.ensure_grid_size(60, 12).unwrap();
-        sheet.set_value_at(59, 11, CellValue::Number(999.0)).unwrap();
+        sheet
+            .set_value_at(59, 11, CellValue::Number(999.0))
+            .unwrap();
         sheet.page_setup.use_fit_to_page = true;
         sheet.page_setup.fit_to_width = Some(1);
         sheet.page_setup.fit_to_height = Some(1);
@@ -1211,9 +1239,7 @@ fn paginate_fit_sheet_on_one_page_manual_breaks_inside_merge_and_oversized_singl
         sheet.page_setup.use_fit_to_page = false;
         sheet.page_setup.manual_row_breaks.clear();
         let tall_id = sheet.rows.id_at(5).unwrap();
-        sheet
-            .rows
-            .set_metric(tall_id, AxisMetric::explicit(3_000));
+        sheet.rows.set_metric(tall_id, AxisMetric::explicit(3_000));
     }
     let oversized_pages = paginate_for_print_with_culture(&wb, sid, &NumberCulture::EN_US);
     assert!(oversized_pages.iter().any(|p| p.body_rows == vec![5]));
@@ -1250,6 +1276,7 @@ fn custom_cell_look_provider_and_databar_overlay_round_trip_through_rsf1() {
         let r1 = sheet.rows.id_at(1).unwrap();
         let c0 = sheet.cols.id_at(0).unwrap();
         sheet.conditional_formats.push(ConditionalFormatRule {
+            id: RuleId(1),
             ranges: vec![StableRange::new(r0, c0, r1, c0)],
             priority: 1,
             stop_if_true: false,
@@ -1290,13 +1317,73 @@ fn custom_cell_look_provider_and_databar_overlay_round_trip_through_rsf1() {
 }
 
 #[test]
+fn icon_sets_are_drawn_at_the_left_of_their_cells() {
+    let mut wb = Workbook::new();
+    let sid = wb.active_sheet;
+    let sheet = wb.sheet_mut(sid).unwrap();
+    for (row, value) in [1.0, 5.0, 9.0].into_iter().enumerate() {
+        sheet
+            .set_value_at(row as u32, 0, CellValue::Number(value))
+            .unwrap();
+    }
+    let ranges = vec![sheet
+        .stable_range(VisualRect {
+            top_row: 0,
+            left_col: 0,
+            bottom_row: 2,
+            right_col: 0,
+        })
+        .unwrap()];
+    let threshold = |percent| (CfValueObject::Percent(percent), true);
+    sheet.conditional_formats.push(ConditionalFormatRule {
+        id: RuleId(1),
+        ranges,
+        priority: 1,
+        stop_if_true: false,
+        kind: ConditionalFormatKind::IconSet {
+            kind: IconSetKind::Flags3,
+            thresholds: vec![threshold(0.0), threshold(33.0), threshold(67.0)],
+            reverse: false,
+            show_value: true,
+        },
+    });
+
+    let spatial = ViewportSpatialIndex::from_sheet(wb.sheet(sid).unwrap());
+    let ctx = RenderFrameInput::new(&wb, sid, &spatial, 0.0, 0.0, 400.0, 200.0).without_headers();
+    let mut enc = FrameEncoder::new();
+    let decoded = decode_rsf1_frame(enc.encode_viewport_frame(&ctx)).unwrap();
+    let icons: Vec<_> = decoded
+        .overlays
+        .iter()
+        .filter(|o| o.cmd.kind == OverlayKind::CellIcon)
+        .map(|o| (o.cmd.aux >> 8, o.cmd.aux & 0xFF, o.cmd.x_px, o.cmd.w_px))
+        .collect();
+    let flags = IconSetKind::Flags3 as u16;
+    assert_eq!(
+        icons,
+        [
+            (flags, 0, 3.0, 16.0),
+            (flags, 1, 3.0, 16.0),
+            (flags, 2, 3.0, 16.0)
+        ]
+    );
+}
+
+#[test]
 fn round2_adversarial_empty_sheets_all_hidden_axes_hidden_freeze_panes_and_js_wire_dump() {
     // 1. Missing SheetId & completely empty Workbook -> 0 panic, valid empty RSF1 & empty print pages
     let empty_wb = Workbook::empty();
     let empty_spatial = ViewportSpatialIndex::new();
     let mut enc = FrameEncoder::new();
-    let empty_ctx =
-        RenderFrameInput::new(&empty_wb, SheetId(99), &empty_spatial, 0.0, 0.0, 800.0, 600.0);
+    let empty_ctx = RenderFrameInput::new(
+        &empty_wb,
+        SheetId(99),
+        &empty_spatial,
+        0.0,
+        0.0,
+        800.0,
+        600.0,
+    );
     let empty_dec = decode_rsf1_frame(enc.encode_viewport_frame(&empty_ctx)).unwrap();
     assert_eq!(empty_dec.header.cell_count, 0);
     assert_eq!(empty_dec.header.pane_count, 1);
@@ -1317,6 +1404,7 @@ fn round2_adversarial_empty_sheets_all_hidden_axes_hidden_freeze_panes_and_js_wi
                     size_px: 30,
                     explicitly_sized: false,
                     hidden: true,
+                    hidden_by_hand: false,
                     outline_level: 0,
                 },
             );
@@ -1333,8 +1421,7 @@ fn round2_adversarial_empty_sheets_all_hidden_axes_hidden_freeze_panes_and_js_wi
         all_hidden_spatial.hit_test(50.0, 50.0, 0.0, 0.0, 500.0, 300.0),
         None
     );
-    let hidden_ctx =
-        RenderFrameInput::new(&wb, sid, &all_hidden_spatial, 0.0, 0.0, 500.0, 300.0);
+    let hidden_ctx = RenderFrameInput::new(&wb, sid, &all_hidden_spatial, 0.0, 0.0, 500.0, 300.0);
     let hidden_dec = decode_rsf1_frame(enc.encode_viewport_frame(&hidden_ctx)).unwrap();
     assert_eq!(hidden_dec.header.cell_count, 0);
     assert!(paginate_for_print(&wb, sid).is_empty());
@@ -1420,6 +1507,7 @@ fn round2_three_stop_color_scale_negative_databar_cross_sheet_cf_and_multipage_f
 
         // 3-stop ColorScale + Negative DataBar + Reversed Quarters5 + Cross-sheet CellValue `='Kho hàng'!B2`
         sheet.conditional_formats.push(ConditionalFormatRule {
+            id: RuleId(1),
             ranges: vec![rng],
             priority: 1,
             stop_if_true: false,
@@ -1434,6 +1522,7 @@ fn round2_three_stop_color_scale_negative_databar_cross_sheet_cf_and_multipage_f
             },
         });
         sheet.conditional_formats.push(ConditionalFormatRule {
+            id: RuleId(1),
             ranges: vec![rng],
             priority: 2,
             stop_if_true: false,
@@ -1444,6 +1533,7 @@ fn round2_three_stop_color_scale_negative_databar_cross_sheet_cf_and_multipage_f
             },
         });
         sheet.conditional_formats.push(ConditionalFormatRule {
+            id: RuleId(1),
             ranges: vec![rng],
             priority: 3,
             stop_if_true: false,
@@ -1457,6 +1547,7 @@ fn round2_three_stop_color_scale_negative_databar_cross_sheet_cf_and_multipage_f
             },
         });
         sheet.conditional_formats.push(ConditionalFormatRule {
+            id: RuleId(1),
             ranges: vec![rng],
             priority: 4,
             stop_if_true: false,
@@ -1486,7 +1577,7 @@ fn round2_three_stop_color_scale_negative_databar_cross_sheet_cf_and_multipage_f
         sheet.page_setup.header_footer.odd_header = Some("Trang lẻ &P".to_string());
     }
 
-    let eval = SheetConditionalLookEvaluator::new(&wb, wb.sheet(sid1).unwrap());
+    let eval = SheetConditionalLookEvaluator::new(&wb, wb.sheet(sid1).unwrap(), None);
     // Row 1 (-25.0): negative DataBar in #E53935!
     let neg_look = eval.try_get_look(1, 0).unwrap();
     let neg_bar = neg_look.data_bar.unwrap();
@@ -1530,6 +1621,7 @@ fn regression_n1_databar_overlay_kind_13_exact_32b_wire_layout() {
         let r1 = sheet.rows.id_at(1).unwrap();
         let c0 = sheet.cols.id_at(0).unwrap();
         sheet.conditional_formats.push(ConditionalFormatRule {
+            id: RuleId(1),
             ranges: vec![StableRange::new(r0, c0, r1, c0)],
             priority: 1,
             stop_if_true: false,
@@ -1602,7 +1694,8 @@ fn regression_n2_f64_coordinate_projection_prevents_f32_cancellation_at_1m_rows_
     let sid = SheetId(1);
     let mut mega = SheetStore::with_dimensions(sid, "Mega1M", EXCEL_MAX_ROWS, 4);
     for r in 1_000_000..1_000_005u32 {
-        mega.set_value_at(r, 0, CellValue::Number(r as f64)).unwrap();
+        mega.set_value_at(r, 0, CellValue::Number(r as f64))
+            .unwrap();
     }
     wb.sheets.push(mega);
     wb.active_sheet = sid;
@@ -1647,8 +1740,8 @@ fn regression_n2_f64_coordinate_projection_prevents_f32_cancellation_at_1m_rows_
     let base_y = spatial.row_offset_px(80_010);
     assert_eq!(base_y, 4_800_000_300);
 
-    let mut ctx_u64 =
-        RenderFrameInput::new(&wb, sid, &spatial, 0.0, base_y as f64, 300.0, 180.0).without_headers();
+    let mut ctx_u64 = RenderFrameInput::new(&wb, sid, &spatial, 0.0, base_y as f64, 300.0, 180.0)
+        .without_headers();
     ctx_u64.active_cell = Some((80_012, 0));
     ctx_u64.page_break_rows = &[80_013];
 
@@ -1681,13 +1774,17 @@ fn regression_n2_f64_coordinate_projection_prevents_f32_cancellation_at_1m_rows_
 }
 
 #[test]
-fn regression_n3_empty_sheet_prints_zero_pages_and_fit_to_width_1_clamped_scale_never_overflows_paper() {
+fn regression_n3_empty_sheet_prints_zero_pages_and_fit_to_width_1_clamped_scale_never_overflows_paper(
+) {
     // (a) Empty initialized 1000×26 grid & cleared grid must produce 0 blank pages (not 192!)
     let mut wb_empty = Workbook::empty();
     let sid_empty = SheetId(1);
-    wb_empty
-        .sheets
-        .push(SheetStore::with_dimensions(sid_empty, "Blank1000x26", 1000, 26));
+    wb_empty.sheets.push(SheetStore::with_dimensions(
+        sid_empty,
+        "Blank1000x26",
+        1000,
+        26,
+    ));
     wb_empty.active_sheet = sid_empty;
     assert!(
         paginate_for_print(&wb_empty, sid_empty).is_empty(),
@@ -1749,7 +1846,8 @@ fn regression_n3_empty_sheet_prints_zero_pages_and_fit_to_width_1_clamped_scale_
 }
 
 #[test]
-fn regression_n4_print_titles_preserve_page1_preamble_order_paginate_all_title_sheets_and_keep_detached_title_merges() {
+fn regression_n4_print_titles_preserve_page1_preamble_order_paginate_all_title_sheets_and_keep_detached_title_merges(
+) {
     // (a1) Preamble rows 0..=2 above `print_title_rows = (3, 4)` + preamble cols 0..=1 left of `print_title_cols = (2, 3)`
     let mut wb = Workbook::new();
     let sid = wb.active_sheet;
@@ -1833,7 +1931,9 @@ fn regression_n4_print_titles_preserve_page1_preamble_order_paginate_all_title_s
         let title_sid = wb_det.strings.intern("BẢNG KÊ CHI TIẾT HÀNG HÓA");
         let sheet = wb_det.sheet_mut(sid_det).unwrap();
         sheet.ensure_grid_size(30, 4).unwrap();
-        sheet.set_value_at(0, 0, CellValue::Text(title_sid)).unwrap();
+        sheet
+            .set_value_at(0, 0, CellValue::Text(title_sid))
+            .unwrap();
         for r in 10..25u32 {
             for c in 0..4u32 {
                 sheet
@@ -1858,7 +1958,10 @@ fn regression_n4_print_titles_preserve_page1_preamble_order_paginate_all_title_s
         .iter()
         .find(|c| c.visual_row == 0 && c.visual_col == 0)
         .expect("merged title banner A1:D1 must be laid out");
-    assert_eq!(banner.col_span, 4, "A1:D1 merge must keep col_span=4 even when print_area is A11:D25");
+    assert_eq!(
+        banner.col_span, 4,
+        "A1:D1 merge must keep col_span=4 even when print_area is A11:D25"
+    );
     assert!((banner.w_px - 480.0 * det_pages[0].scale).abs() < 0.01);
 }
 
@@ -1878,6 +1981,7 @@ fn regression_v1_databar_mixed_negative_positive_grows_both_directions_from_zero
         let r4 = sheet.rows.id_at(4).unwrap();
         let c0 = sheet.cols.id_at(0).unwrap();
         sheet.conditional_formats.push(ConditionalFormatRule {
+            id: RuleId(1),
             ranges: vec![StableRange::new(r0, c0, r4, c0)],
             priority: 1,
             stop_if_true: false,
@@ -1981,7 +2085,9 @@ fn regression_v2_print_merged_perimeter_borders_partial_cf_borders_and_encode_pr
         let r11 = sheet.rows.id_at(11).unwrap();
         let c0 = sheet.cols.id_at(0).unwrap();
         let c1 = sheet.cols.id_at(1).unwrap();
-        sheet.add_merge(MergedRegion::new(r10, c0, r11, c1)).unwrap();
+        sheet
+            .add_merge(MergedRegion::new(r10, c0, r11, c1))
+            .unwrap();
 
         sheet.set_cell(r10, c0, CellValue::Number(500.0), None, tl_style);
         sheet.set_cell(r10, c1, CellValue::Empty, None, tr_style);
@@ -1994,6 +2100,7 @@ fn regression_v2_print_merged_perimeter_borders_partial_cf_borders_and_encode_pr
             ..CellBorders::default()
         };
         sheet.conditional_formats.push(ConditionalFormatRule {
+            id: RuleId(1),
             ranges: vec![StableRange::new(r10, c0, r10, c0)],
             priority: 1,
             stop_if_true: false,
@@ -2028,7 +2135,10 @@ fn regression_v2_print_merged_perimeter_borders_partial_cf_borders_and_encode_pr
     let print_rsf1 = decode_rsf1_frame(dark_enc.encode_print_page_frame(&pages[0])).unwrap();
     assert!(!print_rsf1.header.dark_mode());
     assert_eq!(print_rsf1.borders.len(), 4);
-    assert!(print_rsf1.borders.iter().any(|b| b.color_argb == 0xFFE5_3935));
+    assert!(print_rsf1
+        .borders
+        .iter()
+        .any(|b| b.color_argb == 0xFFE5_3935));
     assert_eq!(
         print_rsf1
             .borders
@@ -2070,8 +2180,9 @@ fn regression_v3_cf_error_formulas_never_false_match_not_equal_and_nan_cfvo_stay
         .enumerate()
         {
             sheet.conditional_formats.push(ConditionalFormatRule {
+                id: RuleId(1),
                 ranges: vec![target],
-                priority: (prio as u32) + 1,
+                priority: (prio as i32) + 1,
                 stop_if_true: false,
                 kind: ConditionalFormatKind::CellValue {
                     operator: ComparisonOperator::NotEqual,
@@ -2091,6 +2202,7 @@ fn regression_v3_cf_error_formulas_never_false_match_not_equal_and_nan_cfvo_stay
         let c2 = sheet.cols.id_at(2).unwrap();
         let nan_range = StableRange::new(r0, c2, r1, c2);
         sheet.conditional_formats.push(ConditionalFormatRule {
+            id: RuleId(1),
             ranges: vec![nan_range],
             priority: 10,
             stop_if_true: false,
@@ -2101,6 +2213,7 @@ fn regression_v3_cf_error_formulas_never_false_match_not_equal_and_nan_cfvo_stay
             },
         });
         sheet.conditional_formats.push(ConditionalFormatRule {
+            id: RuleId(1),
             ranges: vec![nan_range],
             priority: 11,
             stop_if_true: false,
@@ -2115,14 +2228,18 @@ fn regression_v3_cf_error_formulas_never_false_match_not_equal_and_nan_cfvo_stay
         });
     }
 
-    let eval = SheetConditionalLookEvaluator::new(&wb, wb.sheet(sid).unwrap());
+    let eval = SheetConditionalLookEvaluator::new(&wb, wb.sheet(sid).unwrap(), None);
     assert!(
         eval.try_get_look(0, 0).is_none(),
         "NotEqual against #REF! / missing sheet / error cell must NEVER match Number(100.0)"
     );
 
-    let look_lo = eval.try_get_look(0, 2).expect("NaN cfvo must fall back to finite bounds");
-    let look_hi = eval.try_get_look(1, 2).expect("NaN cfvo must fall back to finite bounds");
+    let look_lo = eval
+        .try_get_look(0, 2)
+        .expect("NaN cfvo must fall back to finite bounds");
+    let look_hi = eval
+        .try_get_look(1, 2)
+        .expect("NaN cfvo must fall back to finite bounds");
     assert_eq!(look_lo.back_argb >> 24, 0xFF);
     assert_eq!(look_hi.back_argb >> 24, 0xFF);
     assert!(look_lo.data_bar.unwrap().ratio.is_finite());
@@ -2144,7 +2261,10 @@ fn regression_v4_all_frozen_axes_emit_no_phantom_panes_and_no_false_scroll_shado
 
     let spatial = ViewportSpatialIndex::from_sheet(wb.sheet(sid).unwrap());
     let layout = spatial.visible_panes(200.0, 150.0, 800.0, 600.0, 44.0, 28.0);
-    assert_eq!(layout.pane_count, 1, "100% frozen grid must not emit 3 phantom None panes");
+    assert_eq!(
+        layout.pane_count, 1,
+        "100% frozen grid must not emit 3 phantom None panes"
+    );
     assert_eq!(layout.panes.len(), 1);
     assert_eq!(layout.panes[0].pane, PaneId::Main);
     assert_eq!(layout.panes[0].rows, Some((0, 4)));
@@ -2241,8 +2361,20 @@ fn regression_l1_error_cell_maintains_wcag_contrast_on_red_background_fill() {
         sheet.ensure_grid_size(2, 1).unwrap();
         let (r0, c0) = sheet.cell_ids_at(0, 0).unwrap();
         let (r1, _) = sheet.cell_ids_at(1, 0).unwrap();
-        sheet.set_cell(r0, c0, CellValue::Error(CellError::Ref), None, light_red_fill);
-        sheet.set_cell(r1, c0, CellValue::Error(CellError::Ref), None, dark_red_fill);
+        sheet.set_cell(
+            r0,
+            c0,
+            CellValue::Error(CellError::Ref),
+            None,
+            light_red_fill,
+        );
+        sheet.set_cell(
+            r1,
+            c0,
+            CellValue::Error(CellError::Ref),
+            None,
+            dark_red_fill,
+        );
     }
 
     let spatial = ViewportSpatialIndex::from_sheet(wb.sheet(sid).unwrap());
@@ -2267,7 +2399,10 @@ fn regression_l1_error_cell_maintains_wcag_contrast_on_red_background_fill() {
     let pages = paginate_for_print(&wb, sid);
     for c in &pages[0].cells {
         let ratio = CellInkMap::contrast(c.fg_argb, c.bg_argb);
-        assert!(ratio >= 4.5, "printed error cell contrast {ratio:.2}:1 < 4.5:1");
+        assert!(
+            ratio >= 4.5,
+            "printed error cell contrast {ratio:.2}:1 < 4.5:1"
+        );
     }
 }
 
@@ -2350,6 +2485,7 @@ fn regression_l3_merge_lower_priority_per_edge_borders_and_all_zero_databar_zero
         let c1 = sheet.cols.id_at(1).unwrap();
 
         sheet.conditional_formats.push(ConditionalFormatRule {
+            id: RuleId(1),
             ranges: vec![StableRange::new(r0, c0, r2, c0)],
             priority: 1,
             stop_if_true: false,
@@ -2365,6 +2501,7 @@ fn regression_l3_merge_lower_priority_per_edge_borders_and_all_zero_databar_zero
 
         // Priority 1 sets `top` (Thin Red); Priority 2 sets `top` (Thick Green, ignored) + `bottom` (Medium Blue, kept!)
         sheet.conditional_formats.push(ConditionalFormatRule {
+            id: RuleId(1),
             ranges: vec![StableRange::new(r0, c1, r0, c1)],
             priority: 1,
             stop_if_true: false,
@@ -2382,6 +2519,7 @@ fn regression_l3_merge_lower_priority_per_edge_borders_and_all_zero_databar_zero
             },
         });
         sheet.conditional_formats.push(ConditionalFormatRule {
+            id: RuleId(1),
             ranges: vec![StableRange::new(r0, c1, r0, c1)],
             priority: 2,
             stop_if_true: false,
@@ -2401,7 +2539,7 @@ fn regression_l3_merge_lower_priority_per_edge_borders_and_all_zero_databar_zero
         });
     }
 
-    let eval = SheetConditionalLookEvaluator::new(&wb, wb.sheet(sid).unwrap());
+    let eval = SheetConditionalLookEvaluator::new(&wb, wb.sheet(sid).unwrap(), None);
     for r in 0..3u32 {
         let zero_look = eval.try_get_look(r, 0).unwrap();
         assert_eq!(
@@ -2440,6 +2578,7 @@ fn regression_r2_l1_print_skips_zero_size_unhidden_rows_and_cols() {
             size_px: 0,
             explicitly_sized: true,
             hidden: false,
+            hidden_by_hand: false,
             outline_level: 0,
         };
         let r1 = sheet.rows.id_at(1).unwrap();
@@ -2480,6 +2619,7 @@ fn regression_r2_l1_print_skips_zero_size_unhidden_rows_and_cols() {
             size_px: 0,
             explicitly_sized: true,
             hidden: false,
+            hidden_by_hand: false,
             outline_level: 0,
         };
         for r in [0u32, 2u32] {
@@ -2490,4 +2630,85 @@ fn regression_r2_l1_print_skips_zero_size_unhidden_rows_and_cols() {
     assert!(paginate_for_print(&wb, sid).is_empty());
 }
 
+#[test]
+fn rules_that_compare_cells_with_the_whole_range() {
+    let mut wb = Workbook::empty();
+    let sid = SheetId(0);
+    wb.sheets
+        .push(SheetStore::with_dimensions(sid, "Bảng", 10, 1));
+    let texts = [wb.strings.intern("Hà Nội"), wb.strings.intern("HÀ NỘI")];
+    let sheet = &mut wb.sheets[0];
+    // 10, 10, 30, 40, "Hà Nội", "HÀ NỘI", blank, #N/A, -0, 0
+    let values = [
+        CellValue::Number(10.0),
+        CellValue::Number(10.0),
+        CellValue::Number(30.0),
+        CellValue::Number(40.0),
+        CellValue::Text(texts[0]),
+        CellValue::Text(texts[1]),
+        CellValue::Empty,
+        CellValue::Error(CellError::NA),
+        CellValue::Number(-0.0),
+        CellValue::Number(0.0),
+    ];
+    let col = sheet.cols.id_at(0).unwrap();
+    for (row, value) in values.into_iter().enumerate() {
+        let row = sheet.rows.id_at(row as u32).unwrap();
+        sheet.set_value(row, col, value);
+    }
+    let range = sheet
+        .stable_range(VisualRect::normalized(0, 0, 9, 0))
+        .unwrap();
 
+    let mut highlighted = |kind| {
+        wb.sheets[0].conditional_formats = vec![ConditionalFormatRule {
+            id: RuleId(1),
+            // The second range overlaps the first: its cells count once.
+            ranges: vec![range, range],
+            priority: 1,
+            stop_if_true: false,
+            kind,
+        }];
+        let eval = SheetConditionalLookEvaluator::new(&wb, &wb.sheets[0], None);
+        (0..10)
+            .filter(|&row| eval.try_get_look(row, 0).is_some())
+            .collect::<Vec<u32>>()
+    };
+    let style = DxfStyle {
+        bg_argb: Some(0xFFFF_C7CE),
+        ..DxfStyle::default()
+    };
+
+    let duplicates = |unique| ConditionalFormatKind::Duplicates {
+        unique,
+        style: style.clone(),
+    };
+    assert_eq!(highlighted(duplicates(false)), [0, 1, 4, 5, 8, 9]);
+    assert_eq!(highlighted(duplicates(true)), [2, 3]);
+
+    let top = |rank, percent, bottom| ConditionalFormatKind::Top {
+        rank,
+        percent,
+        bottom,
+        style: style.clone(),
+    };
+    assert_eq!(highlighted(top(2, false, false)), [2, 3]);
+    // The third largest is 10, and so is the fourth: both are shown.
+    assert_eq!(highlighted(top(3, false, false)), [0, 1, 2, 3]);
+    assert_eq!(highlighted(top(1, false, true)), [8, 9]);
+    // Ten percent of six numbers is less than one cell.
+    assert_eq!(highlighted(top(10, true, false)), [3]);
+    assert_eq!(highlighted(top(50, true, true)), [0, 1, 8, 9]);
+    assert_eq!(highlighted(top(100, false, false)), [0, 1, 2, 3, 8, 9]);
+
+    // The mean of the six numbers is 15.
+    let average = |below, or_equal, std_dev| ConditionalFormatKind::Average {
+        below,
+        or_equal,
+        std_dev,
+        style: style.clone(),
+    };
+    assert_eq!(highlighted(average(false, false, 0)), [2, 3]);
+    assert_eq!(highlighted(average(true, false, 0)), [0, 1, 8, 9]);
+    assert_eq!(highlighted(average(false, false, 1)), [3]);
+}
