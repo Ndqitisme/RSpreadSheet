@@ -2,7 +2,7 @@
  * Two people on the real server: the native `rspreadsheet-server` binary, the published client,
  * and one WebAssembly engine each.
  *
- * Needs `cargo build -p rspreadsheet-server`. Licensed under MIT OR Apache-2.0.
+ * Needs `cargo build --release -p rspreadsheet-server`. Licensed under MIT OR Apache-2.0.
  */
 import assert from 'node:assert/strict';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -65,8 +65,9 @@ async function room(t, { xlsx } = {}) {
     await server.stop();
     await rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
-  const join_ = (u) => u.send('join', { url: server.wsUrls.at(-1), room: 'so-cai', pin: PIN, name: u.name });
-  return { join: join_ };
+  const join_ = (u, extra = {}) =>
+    u.send('join', { url: server.wsUrls.at(-1), room: 'so-cai', pin: PIN, name: u.name, ...extra });
+  return { join: join_, url: server.wsUrls.at(-1) };
 }
 
 /** Waits until both screens are identical and `check` accepts them. */
@@ -460,5 +461,65 @@ test('split, remove duplicates, sort and subtotals by two people at once; the on
   await undo(a);
   await undo(a);
   await settle(a, b, start);
+});
+
+test('Regression #30 #4: oversized edit rejected with FRAME_TOO_LARGE does not wedge subsequent edits on real server', async (t) => {
+  const r = await room(t);
+  const [a, b] = await Promise.all([user(t, 'An'), user(t, 'Bình')]);
+  await r.join(a, { maxFrameBytes: 4096 });
+  await r.join(b);
+
+  await a.type([0, 0, 'before']);
+  await b.waitFor(0, 0, 'before');
+
+  // 6,000-char string exceeds client A's 4096-byte frame limit and must be dropped from outbox
+  await a.type([1, 0, 'X'.repeat(6000)]);
+
+  // Subsequent small edit MUST reach B cleanly
+  await a.type([2, 0, 'after']);
+  await b.waitFor(2, 0, 'after');
+  assert.equal(await a.send('state'), 'connected');
+});
+
+test('Regression #30 #16: LanCollabClient aborts handshake immediately when SERVER_WELCOME exceeds maxFrameBytes', async (t) => {
+  const book = new WasmBackendAdapter({ wasmModule: loadWasmModule });
+  await book.init();
+  book.setCellInput(0, 0, 0, 'A'.repeat(2000));
+  const r = await room(t, { xlsx: await book.saveXlsx() });
+  const a = await user(t, 'An');
+  const start = Date.now();
+  await assert.rejects(
+    () => r.join(a, { maxFrameBytes: 256, handshakeTimeoutMs: 5000 }),
+    /FRAME_TOO_LARGE|exceeds|limit/i,
+  );
+  assert.ok(Date.now() - start < 3000, 'handshake must abort immediately without waiting for timeout or reconnect loop');
+});
+
+test('Regression #43: Filter by Color syncs across collaborators and undoes cleanly', async (t) => {
+  const r = await room(t);
+  const [a, b] = await Promise.all([user(t, 'An'), user(t, 'Bình')]);
+  await r.join(a);
+  await r.join(b);
+  await a.type([0, 0, 'Mục'], [1, 0, 'Vàng'], [2, 0, 'Thường']);
+  await a.call('setRangeStyle', 0, { startRow: 1, startCol: 0, endRow: 1, endCol: 0 }, { bgColor: '#FEF3C7' });
+  await a.call('setAutoFilterRange', 0, { startRow: 0, startCol: 0, endRow: 2, endCol: 0 });
+  await a.call('setFilterColor', 0, 0, true, '#FEF3C7');
+  await a.send('sendAll');
+
+  for (const end = Date.now() + 8000; Date.now() < end; await new Promise((done) => setTimeout(done, 50))) {
+    const hidden2 = await b.call('isRowHidden', 0, 2);
+    const active = (await b.call('getColumnColors', 0, 0)).active;
+    if (hidden2 && active?.cellColor === true && active.color?.toUpperCase() === '#FEF3C7') break;
+  }
+  assert.equal(await b.call('isRowHidden', 0, 1), false);
+  assert.equal(await b.call('isRowHidden', 0, 2), true);
+  assert.deepEqual((await b.call('getColumnColors', 0, 0)).active, { cellColor: true, color: '#FEF3C7' });
+
+  assert.equal(await a.call('undo'), true);
+  await a.send('sendAll');
+  for (const end = Date.now() + 8000; Date.now() < end; await new Promise((done) => setTimeout(done, 50))) {
+    if (!(await b.call('isRowHidden', 0, 2))) break;
+  }
+  assert.equal(await b.call('isRowHidden', 0, 2), false);
 });
 

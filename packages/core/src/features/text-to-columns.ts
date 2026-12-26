@@ -77,6 +77,22 @@ function openTextToColumns(host: FeatureHost): void {
   }
 
   const guess = DELIMITERS.find(([char]) => lines.some((line) => line.includes(char)))?.[0];
+  let maxDataLen = Math.max(1, ...lines.map((line) => Array.from(line).length));
+  const scanEnd = Math.min(source.endRow, source.startRow + 200);
+  for (let r = source.startRow; r <= scanEnd; r++) {
+    const len = Array.from(backend.getCellSnapshot(sheet, r, source.startCol).displayText).length;
+    if (len > maxDataLen) maxDataLen = len;
+  }
+  const maxBreak = Math.min(1024, Math.max(1, maxDataLen));
+  const normalizeBreaks = (raw: readonly number[]): number[] => {
+    const unique = new Set<number>();
+    for (const at of raw) {
+      if (Number.isFinite(at) && at > 0) {
+        unique.add(Math.min(maxBreak, Math.trunc(at)));
+      }
+    }
+    return Array.from(unique).sort((a, b) => a - b);
+  };
   let formats: SplitFormat[] = [];
   let breaks: number[] = [];
   let read!: () => { readonly split: TextSplit; readonly target: ReturnType<typeof parseRangeAddress> };
@@ -124,7 +140,10 @@ function openTextToColumns(host: FeatureHost): void {
       const drawRulerAgain = (): void => {
         ruler.clear();
         drawRuler(ruler.form, lines, breaks, (at) => {
-          breaks = breaks.includes(at) ? breaks.filter((b) => b !== at) : [...breaks, at].sort((a, b) => a - b);
+          const clamped = Math.min(maxBreak, Math.max(1, Math.trunc(at)));
+          breaks = breaks.includes(clamped)
+            ? breaks.filter((b) => b !== clamped)
+            : normalizeBreaks([...breaks, clamped]);
           positions.value = breaks.join(', ');
           redraw();
         });
@@ -184,7 +203,7 @@ function openTextToColumns(host: FeatureHost): void {
       for (const input of [...checks, merge, quote]) input.addEventListener('change', redraw);
       other.addEventListener('input', redraw);
       positions.addEventListener('input', () => {
-        breaks = (positions.value.match(/\d+/g) ?? []).map(Number).filter((at) => at > 0);
+        breaks = normalizeBreaks((positions.value.match(/\d+/g) ?? []).map(Number));
         redraw();
       });
       target.addEventListener('input', () => count());

@@ -96,4 +96,62 @@ test.describe('clipboard', { concurrency: false }, () => {
     await s.keys.press('Control+c');
     assert.equal(await s.page.evaluate(() => navigator.clipboard.readText()), 'toàn');
   });
+
+  test('real Excel Desktop CF_HTML keeps <style> classes, clean multiline text, and currency numbers', async (t) => {
+    const s = await open(t, { grid: { locale: 'en-US' } });
+    const cfHtml = [
+      'Version:0.9',
+      'StartHTML:0000000105',
+      'EndHTML:0000002000',
+      '<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel">',
+      '<head><style>',
+      '<!--table {mso-displayed-decimal-separator:"\\."; mso-displayed-thousand-separator:"\\,";}',
+      '.xl65 {color:white; font-weight:700; background:#4472C4; mso-pattern:black none;}',
+      '.xl66 {mso-number-format:"\\@";}',
+      '.xl67 {mso-number-format:"\\0022$\\0022\\#\\,\\#\\#0\\.00";}',
+      '.xl68 {white-space:normal;}',
+      '.xl69 {mso-number-format:Percent;}',
+      '.xl70 {font-style:italic; text-decoration:underline; text-underline-style:single;}',
+      '.xl71 {text-align:center;}',
+      '-->',
+      '</style></head>',
+      '<body><table><!--StartFragment-->',
+      '<tr><td class=xl65>Header</td><td class=xl66>00123</td><td class=xl67 align=right>$1,250.50</td><td class=xl68>Dòng 1<br>\r\n    Dòng 2</td></tr>',
+      '<tr><td class=xl69 align=right>12.5%</td><td class=xl70>Styled</td><td colspan=2 class=xl71>Merged</td></tr>',
+      '<!--EndFragment--></table></body></html>',
+    ].join('\r\n');
+    const tsv = 'Header\t00123\t$1,250.50\t"Dòng 1\nDòng 2"\r\n12.5%\tStyled\tMerged\t\r\n';
+    await s.click(0, 0);
+    await put(s, tsv, cfHtml);
+    await s.keys.press('Control+v');
+    await s.settle();
+
+    const header = await s.cell(0, 0);
+    assert.equal(header.displayText, 'Header');
+    assert.equal(header.style.bold, true);
+    assert.equal(header.style.fgColor?.toUpperCase(), '#FFFFFF');
+    assert.equal(header.style.bgColor?.toUpperCase(), '#4472C4');
+
+    const code = await s.cell(0, 1);
+    assert.equal(code.displayText, '00123');
+    assert.equal(code.valueKind, 'text');
+
+    const money = await s.cell(0, 2);
+    assert.equal(money.valueKind, 'number');
+    assert.equal(money.rawValue, 1250.5);
+    await s.call('setCellInput', 0, 3, 2, '=C1*2');
+    assert.equal(await s.show(3, 2), '2501');
+
+    const multi = await s.cell(0, 3);
+    assert.equal(multi.displayText, 'Dòng 1\nDòng 2');
+    assert.equal(multi.style.wrap, true);
+
+    const styled = await s.cell(1, 1);
+    assert.equal(styled.style.italic, true);
+    assert.equal(styled.style.underline, true);
+
+    const merged = await s.cell(1, 2);
+    assert.equal(merged.style.hAlign, 'center');
+    assert.deepEqual(await s.call('listMergedRegions', 0), [{ startRow: 1, startCol: 2, endRow: 1, endCol: 3 }]);
+  });
 });

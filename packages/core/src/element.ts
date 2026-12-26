@@ -13,6 +13,7 @@
 
 import {
   getPeerPresenceColor,
+  relativeLuminance,
   renderIconSvg,
   resolveThemeTokens,
   toRustThemeArgs,
@@ -425,11 +426,38 @@ export class RSpreadsheetController {
       outbox.push(...(deltas ?? [this._backend.collabExportDelta(sentSv)]));
       sentSv = now;
     };
+    const isNonRetryableSendError = (err: unknown): boolean => {
+      if (!err || typeof err !== 'object') return false;
+      const e = err as { code?: unknown; retryable?: unknown; name?: unknown };
+      if (e.retryable === false) return true;
+      return (
+        e.code === 'FRAME_TOO_LARGE' ||
+        e.code === 1003 ||
+        e.code === 'MALFORMED_FRAME' ||
+        e.code === 1002 ||
+        e.code === 'PAYLOAD_TOO_LARGE' ||
+        e.code === 'INVALID_ROOM_ID' ||
+        e.name === 'RswsProtocolError'
+      );
+    };
     const sendOutbox = async (): Promise<void> => {
       try {
         while (outbox.length > 0 && this.collabSession === session) {
-          await session.sendDelta(outbox[0]!);
-          outbox.shift();
+          try {
+            await session.sendDelta(outbox[0]!);
+            outbox.shift();
+            if (this._syncState !== session.state) {
+              this._syncState = session.state;
+              this.onUiInvalidate?.();
+            }
+          } catch (err) {
+            if (isNonRetryableSendError(err)) {
+              outbox.shift();
+              this.onUiInvalidate?.();
+              continue;
+            }
+            throw err;
+          }
         }
       } catch {
         this._syncState = 'error';
@@ -701,7 +729,10 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   private toolbarEl: HTMLDivElement | null = null;
   private errorBannerEl: HTMLDivElement | null = null;
   private errorBannerTextEl: HTMLSpanElement | null = null;
+  private errorBannerSource: 'data' | 'plugin' | 'collab' | 'element' | null = null;
+  private errorBannerRecord: { readonly err: unknown; readonly fallbackKey: keyof ChromeMessages } | null = null;
   private nameBoxEl: HTMLInputElement | null = null;
+  private lastAddressLabel = 'A1';
   private formulaInputEl: HTMLTextAreaElement | null = null;
   private autocompleteEl: HTMLDivElement | null = null;
   private findBarEl: HTMLDivElement | null = null;
@@ -713,6 +744,8 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   private ariaLiveEl: HTMLDivElement | null = null;
   private ariaCellEl: HTMLDivElement | null = null;
   private tabsStripEl: HTMLDivElement | null = null;
+  private allSheetsBtnEl: HTMLButtonElement | null = null;
+  private addSheetBtnEl: HTMLButtonElement | null = null;
   private statusRightEl: HTMLDivElement | null = null;
   private overlayLayerEl: HTMLDivElement | null = null;
   private fileInputEl: HTMLInputElement | null = null;
@@ -757,13 +790,15 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       onUiInvalidate: () => this.syncDomChrome(),
       onEdit: (edit) => this.handleEdit(edit),
       onEditError: (err) => {
-        this.reportUiError('data', err, this.controller.messages.editError);
+        this.reportUiError('data', err, 'editError');
       },
       onCollabError: (err) => {
-        const { syncRejected, syncFailed } = this.controller.messages;
-        this.reportUiError('collab', err, err.code === FORBIDDEN_WRITE ? syncRejected : syncFailed);
+        this.reportUiError('collab', err, err.code === FORBIDDEN_WRITE ? 'syncRejected' : 'syncFailed');
       },
       onSheetChange: (ev) => {
+        if (this.errorBannerSource === 'data') {
+          this.dismissErrorBanner();
+        }
         this.syncDomChrome();
         this.inputController?.repositionTextareaMirror();
         this.renderer?.invalidate();
@@ -791,6 +826,9 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   }
 
   private handleEdit(edit: SheetEdit): void {
+    if (edit.kind !== 'remote-delta' && this.errorBannerSource === 'data') {
+      this.dismissErrorBanner();
+    }
     if (typeof CustomEvent !== 'undefined') {
       const { kind, sheetIndex, row, col } = edit;
       const snapshot =
@@ -836,6 +874,20 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     this.inputController?.setReadOnly(this.readOnly);
     if (this.formulaInputEl) this.formulaInputEl.readOnly = this.readOnly;
     for (const control of this.editControls) control.disabled = this.readOnly;
+    if (this.readOnly) {
+      this.closeFloatingMenus(false);
+      if (this.activeTabRename) {
+        this.activeTabRename = null;
+        this.pendingTabRefreshAfterRename = false;
+      }
+      if (this.findBarEl?.querySelector('[data-replace-only]')) {
+        this.backend.setFindHighlights({ matches: [], currentIndex: -1 });
+        this.findBarEl.remove();
+        this.findBarEl = null;
+        this.renderer?.invalidate();
+      }
+      this.cellPrompt?.update();
+    }
     this.renderSheetTabs();
   }
 
@@ -930,7 +982,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       case 'locale': {
         const loc: SupportedLocaleId = newValue && newValue.trim().length > 0 ? newValue.trim() : 'vi-VN';
         this.controller.setLocale(loc);
-        this.labelFormulaBar();
+        this.syncLocaleLabels();
         this.rebuildToolbarDom();
         this.syncToolbarActiveStates();
         this.syncDomChrome();
@@ -1038,7 +1090,13 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         }
       } else if (e.key === 'Escape') {
         e.preventDefault();
+        nameBox.value = this.lastAddressLabel;
         this.mirrorEl?.focus({ preventScroll: true });
+      }
+    });
+    nameBox.addEventListener('blur', () => {
+      if (nameBox.value !== this.lastAddressLabel) {
+        nameBox.value = this.lastAddressLabel;
       }
     });
     this.nameBoxEl = nameBox;
@@ -1138,7 +1196,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     mirror.setAttribute('autocorrect', 'off');
     mirror.setAttribute('autocapitalize', 'off');
     mirror.setAttribute('spellcheck', 'false');
-    mirror.setAttribute('aria-label', 'Spreadsheet Cell Editor');
+    mirror.setAttribute('aria-label', this.controller.messages.cellEditorLabel);
     this.mirrorEl = mirror;
 
     const ariaCell = document.createElement('div');
@@ -1193,7 +1251,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         await this.loadBytes(buf, false);
         this.dismissErrorBanner();
       } catch (err) {
-        this.reportUiError('data', err, this.controller.messages.importError);
+        this.reportUiError('data', err, 'importError');
       }
     });
     this.fileInputEl = fileInput;
@@ -1238,6 +1296,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       readOnly: this.hasAttribute('readonly'),
       callbacks: {
         onSelectionChange: (info) => {
+          this.lastAddressLabel = info.addressLabel;
           if (this.nameBoxEl) {
             this.nameBoxEl.value = info.addressLabel;
           }
@@ -1263,7 +1322,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         },
         onDataMutated: () => this.updateStatusBar(),
         onEditError: (err) => {
-          this.reportUiError('data', err, this.controller.messages.editError);
+          this.reportUiError('data', err, 'editError');
         },
         onClipboardWrite: (payload) => {
           if (typeof navigator !== 'undefined' && navigator.clipboard) {
@@ -1467,6 +1526,8 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   }
 
   private dismissErrorBanner(): void {
+    this.errorBannerSource = null;
+    this.errorBannerRecord = null;
     if (this.errorBannerEl) {
       this.errorBannerEl.hidden = true;
     }
@@ -1484,11 +1545,37 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     return detail === fallbackGuidance ? detail : `${fallbackGuidance} (${detail})`;
   }
 
-  /** Engine messages read `[CODE] Vietnamese / English`. */
+  /** Engine messages read `[CODE] Vietnamese / English`, and WorkbookError details may be English. */
   private localizeEngineMessage(message: string): string {
     const parts = /^\[[A-Z_]+\] (.+?) \/ (.+)$/s.exec(message);
-    if (!parts) return message;
-    return this.isVietnamese ? parts[1]! : parts[2]!;
+    let chosen = parts ? (this.isVietnamese ? parts[1]! : parts[2]!) : message;
+    if (this.isVietnamese) {
+      chosen = chosen
+        .replace(
+          /worksheet name contains forbidden character ('[^']*'|"[^"]*"|\S+)/gi,
+          'tên trang tính chứa ký tự không hợp lệ $1',
+        )
+        .replace(/worksheet name cannot be empty/gi, 'tên trang tính không được để trống')
+        .replace(
+          /worksheet name length \((\d+) UTF-16 units\) exceeds maximum of (\d+)/gi,
+          'tên trang tính dài $1 ký tự, vượt tối đa $2 ký tự',
+        )
+        .replace(
+          /worksheet name cannot start or end with an apostrophe/gi,
+          "tên trang tính không được bắt đầu hoặc kết thúc bằng dấu nháy đơn (')",
+        )
+        .replace(/duplicate worksheet name:\s*("[^"]*"|'[^']*'|\S+)/gi, 'trùng tên trang tính $1')
+        .replace(
+          /cannot remove the last visible worksheet/gi,
+          'không thể xóa trang tính hiển thị cuối cùng',
+        )
+        .replace(
+          /workbook exceeded maximum capacity of 65,536 worksheets/gi,
+          'bảng tính đã vượt giới hạn tối đa 65.536 trang tính',
+        )
+        .replace(/worksheet SheetId\((\d+)\) not found/gi, 'không tìm thấy trang tính #$1');
+    }
+    return chosen;
   }
 
   private get isVietnamese(): boolean {
@@ -1498,9 +1585,10 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   private reportUiError(
     source: 'data' | 'plugin' | 'collab' | 'element',
     err: unknown,
-    fallbackGuidance: string,
+    fallbackKey: keyof ChromeMessages,
     showBanner = true,
   ): string {
+    const fallbackGuidance = this.controller.messages[fallbackKey];
     const message = this.formatUiErrorMessage(err, fallbackGuidance);
     const code =
       err && typeof err === 'object' && 'code' in err
@@ -1515,6 +1603,8 @@ export class RSpreadsheetElement extends SafeHTMLElement {
           btn.setAttribute('aria-label', this.controller.messages.close);
         }
       }
+      this.errorBannerSource = source;
+      this.errorBannerRecord = { err, fallbackKey };
       this.errorBannerTextEl.textContent = message;
       this.errorBannerEl.hidden = false;
     }
@@ -1794,6 +1884,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     if (locAttr) {
       this.controller.setLocale(locAttr);
     }
+    this.syncLocaleLabels();
     this.applyThemeLive();
   }
 
@@ -1803,6 +1894,31 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     const label = this.controller.messages.formulaPlaceholder;
     this.formulaInputEl.placeholder = label;
     this.formulaInputEl.setAttribute('aria-label', label);
+  }
+
+  private syncLocaleLabels(): void {
+    const msg = this.controller.messages;
+    this.labelFormulaBar();
+    this.nameBoxEl?.setAttribute('aria-label', msg.nameBoxLabel);
+    this.mirrorEl?.setAttribute('aria-label', msg.cellEditorLabel);
+    const bannerBtn = this.errorBannerEl?.querySelector<HTMLButtonElement>('button');
+    if (bannerBtn) {
+      bannerBtn.title = msg.close;
+      bannerBtn.setAttribute('aria-label', msg.close);
+    }
+    if (
+      this.errorBannerRecord &&
+      this.errorBannerEl &&
+      !this.errorBannerEl.hidden &&
+      this.errorBannerTextEl
+    ) {
+      this.errorBannerTextEl.textContent = this.formatUiErrorMessage(
+        this.errorBannerRecord.err,
+        msg[this.errorBannerRecord.fallbackKey],
+      );
+    }
+    this.inputController?.refreshLocale();
+    this.cellPrompt?.update();
   }
 
   private applyThemeLive(): void {
@@ -2101,7 +2217,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
           void Promise.resolve(
             this.plugins.executeToolbarItem(item.id, this.buildUiSlotContext()),
           ).catch((err) => {
-            this.reportUiError('plugin', err, this.controller.messages.pluginActionError);
+            this.reportUiError('plugin', err, 'pluginActionError');
           });
         });
         gPlugins.appendChild(btn);
@@ -2181,27 +2297,64 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     const activeIdx = this.backend.getActiveSheetIndex();
     const peers = this.controller.activePeers;
 
-    strip.innerHTML = '';
-
-    // All-sheets dropdown button (28x28px desktop / 44x44px mobile — docs/DESIGN.md §4.2)
-    const listBtn = document.createElement('button');
-    listBtn.type = 'button';
-    listBtn.className = 'rs-btn';
+    // Keep persistent all-sheets and `+` buttons so repeated rapid clicks never hit a detached node.
+    if (!this.allSheetsBtnEl) {
+      const listBtn = document.createElement('button');
+      listBtn.type = 'button';
+      listBtn.className = 'rs-btn';
+      listBtn.innerHTML = renderIconSvg('table', { size: 15 });
+      listBtn.addEventListener('click', () => this.showAllSheetsMenu(listBtn));
+      this.allSheetsBtnEl = listBtn;
+    }
+    const listBtn = this.allSheetsBtnEl;
     listBtn.title = msg.allSheets;
     listBtn.setAttribute('aria-label', msg.allSheets);
-    listBtn.innerHTML = renderIconSvg('table', { size: 15 });
-    listBtn.addEventListener('click', () => this.showAllSheetsMenu(listBtn));
-    strip.appendChild(listBtn);
+    if (listBtn.parentElement !== strip) {
+      strip.prepend(listBtn);
+    }
 
-    for (const s of sheets) {
-      if (s.hidden) continue;
+    if (!this.addSheetBtnEl) {
+      const addBtn = document.createElement('button');
+      addBtn.type = 'button';
+      addBtn.className = 'rs-btn';
+      addBtn.innerHTML = renderIconSvg('plus', { size: 15 });
+      addBtn.addEventListener('click', () => {
+        this.edit((b) => b.addSheet());
+        this.syncDomChrome();
+        this.renderer?.renderNow();
+      });
+      this.addSheetBtnEl = addBtn;
+    }
+    const addBtn = this.addSheetBtnEl;
+    addBtn.title = msg.addSheet;
+    addBtn.setAttribute('aria-label', msg.addSheet);
+
+    for (const child of Array.from(strip.children)) {
+      if (child !== listBtn && child !== addBtn) {
+        child.remove();
+      }
+    }
+
+    if (this.readOnly) {
+      addBtn.remove();
+    } else if (addBtn.parentElement !== strip) {
+      strip.appendChild(addBtn);
+    }
+
+    const visibleSheets = sheets.filter((s) => !s.hidden);
+    const hasSelectedVisible = visibleSheets.some((s) => s.index === activeIdx);
+    const insertBeforeNode = addBtn.parentElement === strip ? addBtn : null;
+
+    visibleSheets.forEach((s, visiblePos) => {
       const tab = document.createElement('button');
       tab.type = 'button';
       tab.className = 'rs-sheet-tab';
       tab.dataset['sheetId'] = String(s.id);
       tab.dataset['sheetIdx'] = String(s.index);
+      const isSelected = s.index === activeIdx;
       tab.setAttribute('role', 'tab');
-      tab.setAttribute('aria-selected', s.index === activeIdx ? 'true' : 'false');
+      tab.setAttribute('aria-selected', isSelected ? 'true' : 'false');
+      tab.tabIndex = isSelected || (!hasSelectedVisible && visiblePos === 0) ? 0 : -1;
       if (s.tabColor) {
         tab.classList.add('rs-tab-colored');
         tab.style.setProperty('--rs-tab-color', s.tabColor);
@@ -2233,14 +2386,22 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       });
 
       tab.addEventListener('keydown', (e) => {
-        if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+        if (e.key === 'ArrowRight' || e.key === 'ArrowLeft' || e.key === 'Home' || e.key === 'End') {
           e.preventDefault();
           const tabBtns = Array.from(strip.querySelectorAll<HTMLButtonElement>('.rs-sheet-tab'));
           const curPos = tabBtns.indexOf(tab);
           if (curPos >= 0 && tabBtns.length > 0) {
-            const delta = e.key === 'ArrowRight' ? 1 : -1;
-            const nextBtn = tabBtns[(curPos + delta + tabBtns.length) % tabBtns.length];
-            nextBtn?.focus();
+            const nextPos =
+              e.key === 'Home'
+                ? 0
+                : e.key === 'End'
+                  ? tabBtns.length - 1
+                  : (curPos + (e.key === 'ArrowRight' ? 1 : -1) + tabBtns.length) % tabBtns.length;
+            const nextBtn = tabBtns[nextPos];
+            if (nextBtn) {
+              for (const b of tabBtns) b.tabIndex = b === nextBtn ? 0 : -1;
+              nextBtn.focus();
+            }
           }
         } else if (e.key === 'F2') {
           e.preventDefault();
@@ -2257,22 +2418,12 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         this.showSheetTabContextMenu(s.index, tab);
       });
 
-      strip.appendChild(tab);
-    }
-
-    // `+` Add Sheet button (28x28px desktop / 44x44px mobile)
-    const addBtn = document.createElement('button');
-    addBtn.type = 'button';
-    addBtn.className = 'rs-btn';
-    addBtn.title = msg.addSheet;
-    addBtn.setAttribute('aria-label', msg.addSheet);
-    addBtn.innerHTML = renderIconSvg('plus', { size: 15 });
-    addBtn.addEventListener('click', () => {
-      this.edit((b) => b.addSheet());
-      this.syncDomChrome();
-      this.renderer?.renderNow();
+      if (insertBeforeNode) {
+        strip.insertBefore(tab, insertBeforeNode);
+      } else {
+        strip.appendChild(tab);
+      }
     });
-    if (!this.readOnly) strip.appendChild(addBtn);
   }
 
   private beginTabDrag(down: PointerEvent, sheet: number): void {
@@ -2485,7 +2636,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
 
     const zoomSel = document.createElement('select');
     zoomSel.className = 'rs-select rs-zoom-select rs-tabular-nums';
-    zoomSel.setAttribute('aria-label', 'Zoom');
+    zoomSel.setAttribute('aria-label', msg.zoomLabel);
     const curZoomPct = Math.round((this.renderer?.viewport.zoom ?? 1) * 100);
     for (const pct of [50, 75, 100, 125, 150, 200]) {
       const opt = document.createElement('option');
@@ -2674,6 +2825,33 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     });
   }
 
+  private trapFocusOnTab(container: HTMLElement, e: KeyboardEvent): void {
+    if (e.key !== 'Tab') return;
+    const stops = Array.from(
+      container.querySelectorAll<HTMLElement>(
+        'button, input, select, textarea, summary, [tabindex]:not([tabindex="-1"])',
+      ),
+    ).filter(
+      (el) =>
+        !(el as HTMLButtonElement).disabled &&
+        !el.hidden &&
+        el.offsetParent !== null,
+    );
+    if (stops.length === 0) return;
+    const active = (this.shadowRoot?.activeElement ?? e.target) as HTMLElement | null;
+    const first = stops[0]!;
+    const last = stops[stops.length - 1]!;
+    if (e.shiftKey) {
+      if (active === first || !active || !container.contains(active)) {
+        e.preventDefault();
+        last.focus({ preventScroll: true });
+      }
+    } else if (active === last || !active || !container.contains(active)) {
+      e.preventDefault();
+      first.focus({ preventScroll: true });
+    }
+  }
+
   private showFilterPopup(col: number, rootXPx: number, rootYPx: number): void {
     if (!this.overlayLayerEl || !this.rootEl) return;
     this.closeFloatingMenus();
@@ -2682,10 +2860,14 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     const allValues = this.backend.getColumnDistinctValues(sheetIdx, col);
     const shownBefore = allValues.filter((v) => v.selected).map((v) => v.displayText);
     const selectedSet = new Set(shownBefore);
+    const FILTER_LIST_LIMIT = 250;
+    let currentFiltered = allValues;
 
     const popup = document.createElement('div');
     popup.className = 'rs-filter-popup';
     popup.setAttribute('role', 'dialog');
+    popup.setAttribute('aria-modal', 'true');
+    popup.setAttribute('aria-label', msg.filterDialogLabel);
     const maxLeft = Math.max(8, this.rootEl.clientWidth - 304);
     popup.style.left = `${Math.max(8, Math.min(maxLeft, rootXPx))}px`;
 
@@ -2725,7 +2907,208 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     });
     const host = this.featureHost();
     const condition = conditionEntry(host, col);
-    if (condition) addAction('filter', condition.label, () => openCondition(host, col), condition.current);
+    if (condition) {
+      addAction(
+        'filter',
+        condition.label,
+        () => {
+          this.closeFloatingMenus();
+          openCondition(host, col);
+        },
+        condition.current,
+      );
+    }
+
+    const colorOptions = this.backend.getColumnColors?.(sheetIdx, col) ?? null;
+    const hasColorFilterUi =
+      Boolean(this.backend.setFilterColor) &&
+      colorOptions !== null &&
+      (colorOptions.fills.length > 0 || colorOptions.fonts.length > 0 || colorOptions.active !== null);
+    let colorPanel: HTMLDivElement | null = null;
+    const clampPopupTop = (): void => {
+      if (!this.rootEl) return;
+      const maxTop = this.rootEl.clientHeight - popup.offsetHeight - 8;
+      popup.style.top = `${Math.max(8, Math.min(maxTop, rootYPx))}px`;
+    };
+
+    if (hasColorFilterUi && colorOptions) {
+      const activeColor = colorOptions.active;
+      const isColorActive = (cellColor: boolean, color: string | null): boolean =>
+        activeColor !== null &&
+        activeColor.cellColor === cellColor &&
+        (activeColor.color?.toUpperCase() ?? null) === (color?.toUpperCase() ?? null);
+
+      const toggleBtn = document.createElement('button');
+      toggleBtn.type = 'button';
+      toggleBtn.className = 'rs-menu-item rs-filter-color-toggle';
+      toggleBtn.setAttribute('aria-expanded', activeColor ? 'true' : 'false');
+
+      const leftSpan = document.createElement('span');
+      leftSpan.className = 'rs-menu-item-left';
+      leftSpan.innerHTML = `${renderIconSvg('fill-color', { size: 16 })}<span>${escapeText(msg.filterByColor)}</span>`;
+
+      const rightSpan = document.createElement('span');
+      rightSpan.className = 'rs-filter-color-right';
+      if (activeColor) {
+        const dot = document.createElement('span');
+        dot.className = 'rs-filter-color-dot';
+        if (activeColor.cellColor) {
+          if (activeColor.color) {
+            dot.style.background = activeColor.color;
+          } else {
+            dot.className = 'rs-filter-color-none-icon';
+          }
+        } else {
+          dot.textContent = 'A';
+          if (activeColor.color) {
+            dot.style.color = activeColor.color;
+            dot.style.background =
+              relativeLuminance(activeColor.color) > 0.5 ? '#2B2724' : '#FFFFFF';
+          }
+        }
+        rightSpan.appendChild(dot);
+      }
+      const chevron = document.createElement('span');
+      chevron.innerHTML = renderIconSvg('chevron-down', { size: 14 });
+      rightSpan.appendChild(chevron);
+      toggleBtn.append(leftSpan, rightSpan);
+
+      colorPanel = document.createElement('div');
+      colorPanel.className = 'rs-filter-color-panel';
+      colorPanel.hidden = activeColor === null;
+
+      const applyColor = (cellColor: boolean, color: string | null): void => {
+        this.edit((b) => b.setFilterColor?.(sheetIdx, col, cellColor, color));
+        this.closeFloatingMenus(true);
+        this.renderer?.invalidate();
+      };
+
+      const fillColors = [...colorOptions.fills];
+      if (
+        activeColor?.cellColor &&
+        activeColor.color &&
+        !fillColors.some((c) => c.toUpperCase() === activeColor.color!.toUpperCase())
+      ) {
+        fillColors.unshift(activeColor.color);
+      }
+      const showFillSection = fillColors.length > 0 || activeColor?.cellColor === true;
+      if (showFillSection) {
+        const sec = document.createElement('div');
+        sec.className = 'rs-filter-color-section';
+        const heading = document.createElement('div');
+        heading.className = 'rs-filter-color-heading';
+        heading.textContent = msg.filterByFillColor;
+        sec.appendChild(heading);
+
+        if (fillColors.length > 0) {
+          const chips = document.createElement('div');
+          chips.className = 'rs-filter-color-chips';
+          for (const hex of fillColors) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'rs-filter-color-chip';
+            btn.dataset['filterColorKind'] = 'fill';
+            btn.dataset['filterColor'] = hex.toUpperCase();
+            btn.style.background = hex;
+            const selected = isColorActive(true, hex);
+            btn.setAttribute('aria-pressed', selected ? 'true' : 'false');
+            btn.title = `${msg.filterByFillColor}: ${hex}`;
+            btn.setAttribute('aria-label', `${msg.filterByFillColor}: ${hex}`);
+            if (selected) {
+              btn.style.color = relativeLuminance(hex) > 0.45 ? '#22252A' : '#FFFFFF';
+              btn.innerHTML = renderIconSvg('check', { size: 14, strokeWidth: 2.2 });
+            }
+            btn.addEventListener('click', () => applyColor(true, hex));
+            chips.appendChild(btn);
+          }
+          sec.appendChild(chips);
+        }
+
+        if (colorOptions.hasNoFill || isColorActive(true, null)) {
+          const noFillBtn = document.createElement('button');
+          noFillBtn.type = 'button';
+          noFillBtn.className = 'rs-filter-color-text-btn';
+          noFillBtn.dataset['filterColorKind'] = 'fill';
+          noFillBtn.dataset['filterColor'] = 'none';
+          const selected = isColorActive(true, null);
+          noFillBtn.setAttribute('aria-pressed', selected ? 'true' : 'false');
+          noFillBtn.innerHTML =
+            `<span class="rs-menu-item-left"><span class="rs-filter-color-none-icon" aria-hidden="true"></span><span>${escapeText(msg.filterNoFill)}</span></span>` +
+            (selected ? renderIconSvg('check', { size: 14, strokeWidth: 2 }) : '');
+          noFillBtn.addEventListener('click', () => applyColor(true, null));
+          sec.appendChild(noFillBtn);
+        }
+        colorPanel.appendChild(sec);
+      }
+
+      const fontColors = [...colorOptions.fonts];
+      if (
+        activeColor &&
+        !activeColor.cellColor &&
+        activeColor.color &&
+        !fontColors.some((c) => c.toUpperCase() === activeColor.color!.toUpperCase())
+      ) {
+        fontColors.unshift(activeColor.color);
+      }
+      const showFontSection = fontColors.length > 0 || activeColor?.cellColor === false;
+      if (showFontSection) {
+        const sec = document.createElement('div');
+        sec.className = 'rs-filter-color-section';
+        const heading = document.createElement('div');
+        heading.className = 'rs-filter-color-heading';
+        heading.textContent = msg.filterByFontColor;
+        sec.appendChild(heading);
+
+        if (fontColors.length > 0) {
+          const chips = document.createElement('div');
+          chips.className = 'rs-filter-color-chips';
+          for (const hex of fontColors) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'rs-filter-color-chip';
+            btn.dataset['filterColorKind'] = 'font';
+            btn.dataset['filterColor'] = hex.toUpperCase();
+            btn.style.color = hex;
+            btn.style.background = relativeLuminance(hex) > 0.5 ? '#2B2724' : '#FFFFFF';
+            const selected = isColorActive(false, hex);
+            btn.setAttribute('aria-pressed', selected ? 'true' : 'false');
+            btn.title = `${msg.filterByFontColor}: ${hex}`;
+            btn.setAttribute('aria-label', `${msg.filterByFontColor}: ${hex}`);
+            btn.innerHTML = selected
+              ? `<span>A</span>${renderIconSvg('check', { size: 11, strokeWidth: 2.2 })}`
+              : 'A';
+            btn.addEventListener('click', () => applyColor(false, hex));
+            chips.appendChild(btn);
+          }
+          sec.appendChild(chips);
+        }
+
+        if (colorOptions.hasAutoFont || isColorActive(false, null)) {
+          const autoFontBtn = document.createElement('button');
+          autoFontBtn.type = 'button';
+          autoFontBtn.className = 'rs-filter-color-text-btn';
+          autoFontBtn.dataset['filterColorKind'] = 'font';
+          autoFontBtn.dataset['filterColor'] = 'auto';
+          const selected = isColorActive(false, null);
+          autoFontBtn.setAttribute('aria-pressed', selected ? 'true' : 'false');
+          autoFontBtn.innerHTML =
+            `<span class="rs-menu-item-left"><span class="rs-filter-color-dot" aria-hidden="true">A</span><span>${escapeText(msg.filterAutoFont)}</span></span>` +
+            (selected ? renderIconSvg('check', { size: 14, strokeWidth: 2 }) : '');
+          autoFontBtn.addEventListener('click', () => applyColor(false, null));
+          sec.appendChild(autoFontBtn);
+        }
+        colorPanel.appendChild(sec);
+      }
+
+      toggleBtn.addEventListener('click', () => {
+        if (!colorPanel) return;
+        colorPanel.hidden = !colorPanel.hidden;
+        toggleBtn.setAttribute('aria-expanded', colorPanel.hidden ? 'false' : 'true');
+        clampPopupTop();
+      });
+
+      top.append(toggleBtn, colorPanel);
+    }
     popup.appendChild(top);
 
     // Search input (32px rounded 6px + 20x20 clear button)
@@ -2735,10 +3118,13 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     searchInput.type = 'text';
     searchInput.className = 'rs-input rs-filter-search';
     searchInput.placeholder = msg.filterSearchPlaceholder;
+    searchInput.setAttribute('aria-label', msg.filterSearchPlaceholder);
 
     const clearBtn = document.createElement('button');
     clearBtn.type = 'button';
     clearBtn.className = 'rs-btn rs-filter-clear-btn';
+    clearBtn.title = msg.clearFilterSearch;
+    clearBtn.setAttribute('aria-label', msg.clearFilterSearch);
     clearBtn.innerHTML = renderIconSvg('x', { size: 13 });
     clearBtn.hidden = true;
     clearBtn.addEventListener('click', () => {
@@ -2750,9 +3136,20 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     searchWrap.append(searchInput, clearBtn);
     popup.appendChild(searchWrap);
 
+    const truncatedNote = document.createElement('div');
+    truncatedNote.className = 'rs-filter-truncated';
+    truncatedNote.setAttribute('role', 'status');
+    truncatedNote.hidden = true;
+    popup.appendChild(truncatedNote);
+
     // Checklist (28px rows, 16x16 checkboxes, right-aligned tabular-nums counts)
     const listEl = document.createElement('div');
     listEl.className = 'rs-filter-list';
+
+    const okBtn = document.createElement('button');
+    okBtn.type = 'button';
+    okBtn.className = 'rs-btn rs-btn-primary';
+    okBtn.textContent = msg.applyOk;
 
     const renderChecklist = (filterQuery: string): void => {
       listEl.innerHTML = '';
@@ -2761,8 +3158,21 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         const label = entry.displayText || msg.blankValue;
         return q.length === 0 || label.toLowerCase().includes(q);
       });
+      currentFiltered = filtered;
+      okBtn.disabled = q.length > 0 && filtered.length === 0;
+
+      if (filtered.length > FILTER_LIST_LIMIT) {
+        truncatedNote.textContent = msg.filterTruncated
+          .replace('{0}', String(FILTER_LIST_LIMIT))
+          .replace('{1}', String(filtered.length));
+        truncatedNote.hidden = false;
+      } else {
+        truncatedNote.hidden = true;
+        truncatedNote.textContent = '';
+      }
 
       if (filtered.length === 0) {
+        okBtn.disabled = true;
         const empty = document.createElement('div');
         empty.style.padding = '12px 4px';
         empty.style.color = 'var(--rs-text-muted)';
@@ -2777,13 +3187,27 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       const allCb = document.createElement('input');
       allCb.type = 'checkbox';
       allCb.className = 'rs-filter-checkbox';
-      allCb.checked = filtered.every((f) => selectedSet.has(f.displayText));
+      const itemCheckboxes: HTMLInputElement[] = [];
+
+      const syncSelectionControls = (): void => {
+        let checkedCount = 0;
+        for (const f of filtered) {
+          if (selectedSet.has(f.displayText)) checkedCount += 1;
+        }
+        allCb.checked = filtered.length > 0 && checkedCount === filtered.length;
+        allCb.indeterminate = checkedCount > 0 && checkedCount < filtered.length;
+        okBtn.disabled = checkedCount === 0;
+      };
+
       allCb.addEventListener('change', () => {
         for (const f of filtered) {
           if (allCb.checked) selectedSet.add(f.displayText);
           else selectedSet.delete(f.displayText);
         }
-        renderChecklist(searchInput.value);
+        for (const itemCb of itemCheckboxes) {
+          itemCb.checked = allCb.checked;
+        }
+        syncSelectionControls();
       });
       const allLeft = document.createElement('span');
       allLeft.className = 'rs-filter-row-left';
@@ -2794,7 +3218,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       allRow.appendChild(allLeft);
       listEl.appendChild(allRow);
 
-      for (const entry of filtered.slice(0, 250)) {
+      for (const entry of filtered.slice(0, FILTER_LIST_LIMIT)) {
         const row = document.createElement('label');
         row.className = 'rs-filter-row';
         const cb = document.createElement('input');
@@ -2804,7 +3228,9 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         cb.addEventListener('change', () => {
           if (cb.checked) selectedSet.add(entry.displayText);
           else selectedSet.delete(entry.displayText);
+          syncSelectionControls();
         });
+        itemCheckboxes.push(cb);
 
         const left = document.createElement('span');
         left.className = 'rs-filter-row-left';
@@ -2820,6 +3246,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         row.append(left, countSpan);
         listEl.appendChild(row);
       }
+      syncSelectionControls();
     };
 
     searchInput.addEventListener('input', () => {
@@ -2840,30 +3267,42 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     cancelBtn.addEventListener('click', () => this.closeFloatingMenus(true));
 
     const applyFilterSelection = (): void => {
+      if (okBtn.disabled) return;
+      const q = searchInput.value.trim();
+      const effective =
+        q.length > 0
+          ? new Set(
+              currentFiltered
+                .filter((entry) => selectedSet.has(entry.displayText))
+                .map((entry) => entry.displayText),
+            )
+          : selectedSet;
       // An untouched list keeps the condition that ticked it.
-      const changed = selectedSet.size !== shownBefore.length || shownBefore.some((v) => !selectedSet.has(v));
+      const changed =
+        effective.size !== shownBefore.length ||
+        shownBefore.some((v) => !effective.has(v));
       if (changed) {
-        const nextFilter = selectedSet.size === allValues.length ? null : selectedSet;
+        const nextFilter = effective.size === allValues.length ? null : effective;
         this.edit((b) => b.applyColumnFilter(sheetIdx, col, nextFilter));
       }
       this.closeFloatingMenus(true);
       this.renderer?.invalidate();
     };
 
-    const okBtn = document.createElement('button');
-    okBtn.type = 'button';
-    okBtn.className = 'rs-btn rs-btn-primary';
-    okBtn.textContent = msg.applyOk;
     okBtn.addEventListener('click', applyFilterSelection);
 
     foot.append(cancelBtn, okBtn);
     popup.appendChild(foot);
 
     popup.addEventListener('keydown', (e) => {
+      e.stopPropagation();
       if (e.key === 'Escape') {
         e.preventDefault();
-        e.stopPropagation();
         this.closeFloatingMenus(true);
+        return;
+      }
+      if (e.key === 'Tab') {
+        this.trapFocusOnTab(popup, e);
         return;
       }
       if (e.key === 'Enter') {
@@ -2882,7 +3321,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
           popup.querySelectorAll<HTMLElement>(
             '.rs-filter-top button:not(:disabled), .rs-filter-search, .rs-filter-checkbox:not(:disabled), .rs-filter-foot button:not(:disabled)',
           ),
-        );
+        ).filter((el) => !el.hidden && el.offsetParent !== null);
         if (focusables.length === 0) return;
         e.preventDefault();
         const active = this.shadowRoot?.activeElement as HTMLElement | null;
@@ -2940,7 +3379,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         run: () => {
           void Promise.resolve(
             this.plugins.executeContextMenuItem(item.id, this.buildUiSlotContext()),
-          ).catch((err) => this.reportUiError('plugin', err, msg.pluginActionError));
+          ).catch((err) => this.reportUiError('plugin', err, 'pluginActionError'));
         },
       });
     }
@@ -2983,15 +3422,22 @@ export class RSpreadsheetElement extends SafeHTMLElement {
 
     const root = this.rootEl.getBoundingClientRect();
     let point: { readonly x: number; readonly y: number };
+    let flipAboveTop: number | null = null;
     if (!('x' in at)) {
       this.lastPopupTrigger = at;
       const anchor = at.getBoundingClientRect();
       point = { x: anchor.left - root.left, y: anchor.bottom - root.top + 4 };
+      flipAboveTop = anchor.top - root.top - menu.offsetHeight - 4;
     } else {
       point = at;
     }
+    const maxTop = this.rootEl.clientHeight - menu.offsetHeight - 8;
+    const top =
+      flipAboveTop !== null && point.y > maxTop && flipAboveTop >= 8
+        ? flipAboveTop
+        : Math.max(8, Math.min(maxTop, point.y));
     menu.style.left = `${Math.max(8, Math.min(this.rootEl.clientWidth - menu.offsetWidth - 8, point.x))}px`;
-    menu.style.top = `${Math.max(8, Math.min(this.rootEl.clientHeight - menu.offsetHeight - 8, point.y))}px`;
+    menu.style.top = `${top}px`;
     menu.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus({ preventScroll: true });
   }
 
@@ -3080,10 +3526,22 @@ export class RSpreadsheetElement extends SafeHTMLElement {
           danger: true,
           disabled: sheets.filter((s) => !s.hidden).length <= 1,
           run: () => {
-            if (!window.confirm(msg.confirmDeleteSheet)) return;
-            this.edit((b) => b.deleteSheet(sheetIdx));
-            this.syncDomChrome();
-            this.renderer?.renderNow();
+            this.openDialog({
+              title: msg.deleteSheet,
+              okLabel: msg.deleteSheet,
+              widthPx: 380,
+              build: (form) => {
+                form.note(msg.confirmDeleteSheet).style.color = 'inherit';
+              },
+              submit: () => {
+                const idx = this.backend.listSheets().findIndex((s) => s.id === sheet.id);
+                if (idx >= 0) {
+                  this.edit((b) => b.deleteSheet(idx));
+                  this.syncDomChrome();
+                  this.renderer?.renderNow();
+                }
+              },
+            });
           },
         },
       ],
@@ -3122,6 +3580,22 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       this.renderer?.invalidate();
     };
 
+    const closeFindBar = (): void => {
+      this.backend.setFindHighlights({ matches: [], currentIndex: -1 });
+      bar.remove();
+      this.findBarEl = null;
+      this.renderer?.invalidate();
+      this.mirrorEl?.focus({ preventScroll: true });
+    };
+
+    bar.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        closeFindBar();
+      }
+    });
+
     findInput.addEventListener('input', runFind);
     findInput.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && this.findMatches.length > 0) {
@@ -3132,13 +3606,6 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         this.backend.setFindHighlights({ matches: this.findMatches, currentIndex: this.findIndex });
         this.inputController?.selectCell(m.row, m.col);
         this.renderer?.invalidate();
-      } else if (e.key === 'Escape') {
-        e.preventDefault();
-        this.backend.setFindHighlights({ matches: [], currentIndex: -1 });
-        bar.remove();
-        this.findBarEl = null;
-        this.renderer?.invalidate();
-        this.mirrorEl?.focus({ preventScroll: true });
       }
     });
 
@@ -3148,13 +3615,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     closeBtn.title = msg.close;
     closeBtn.setAttribute('aria-label', msg.close);
     closeBtn.innerHTML = renderIconSvg('x', { size: 15 });
-    closeBtn.addEventListener('click', () => {
-      this.backend.setFindHighlights({ matches: [], currentIndex: -1 });
-      bar.remove();
-      this.findBarEl = null;
-      this.renderer?.invalidate();
-      this.mirrorEl?.focus({ preventScroll: true });
-    });
+    closeBtn.addEventListener('click', closeFindBar);
 
     bar.append(findInput, countBadge);
 
@@ -3162,12 +3623,14 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       const repInput = document.createElement('input');
       repInput.type = 'text';
       repInput.className = 'rs-input';
+      repInput.dataset['replaceOnly'] = 'true';
       repInput.placeholder = msg.replacePlaceholder;
       repInput.setAttribute('aria-label', msg.replacePlaceholder);
 
       const repAllBtn = document.createElement('button');
       repAllBtn.type = 'button';
       repAllBtn.className = 'rs-btn rs-btn-secondary';
+      repAllBtn.dataset['replaceOnly'] = 'true';
       repAllBtn.textContent = msg.replaceAll;
       repAllBtn.addEventListener('click', () => {
         this.edit((b) =>
@@ -3198,6 +3661,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     dialog.className = 'rs-dialog';
     dialog.setAttribute('role', 'dialog');
     dialog.setAttribute('aria-modal', 'true');
+    dialog.setAttribute('aria-label', msg.printTitle);
 
     const head = document.createElement('div');
     head.className = 'rs-dialog-head';
@@ -3251,6 +3715,8 @@ export class RSpreadsheetElement extends SafeHTMLElement {
 
     const previewFrame = document.createElement('iframe');
     previewFrame.className = 'rs-print-preview-frame';
+    previewFrame.title = msg.printTitle;
+    previewFrame.tabIndex = -1;
     previewFrame.setAttribute('sandbox', 'allow-same-origin');
     previewPane.append(pageMeta, previewFrame);
 
@@ -3361,9 +3827,12 @@ export class RSpreadsheetElement extends SafeHTMLElement {
 
     dialog.append(head, body, foot);
     dialog.addEventListener('keydown', (e) => {
+      e.stopPropagation();
       if (e.key === 'Escape') {
         e.preventDefault();
         this.closeFloatingMenus(true);
+      } else if (e.key === 'Tab') {
+        this.trapFocusOnTab(dialog, e);
       }
     });
     scrim.appendChild(dialog);
@@ -3408,7 +3877,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
           this.dismissErrorBanner();
           return undefined;
         } catch (err) {
-          return this.reportUiError('collab', err, msg.lanConnectError, false);
+          return this.reportUiError('collab', err, 'lanConnectError', false);
         }
       },
       secondary: { label: msg.lanDisconnect, run: () => this.controller.detachCollabSession() },
@@ -3704,7 +4173,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
               new CustomEvent('rs-export', { detail: { format: 'xlsx', bytes }, bubbles: true }),
             );
           } catch (err) {
-            this.reportUiError('data', err, msg.exportError);
+            this.reportUiError('data', err, 'exportError');
           }
         },
       ],
@@ -3717,7 +4186,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
               new CustomEvent('rs-export', { detail: { format: 'csv', bytes }, bubbles: true }),
             );
           } catch (err) {
-            this.reportUiError('data', err, msg.exportError);
+            this.reportUiError('data', err, 'exportError');
           }
         },
       ],
@@ -3746,7 +4215,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         label,
         run: () => {
           void Promise.resolve(run()).catch((err) =>
-            this.reportUiError('element', err, this.controller.messages.exportError),
+            this.reportUiError('element', err, 'exportError'),
           );
         },
       })),

@@ -62,6 +62,14 @@ export interface ChromeMessages {
   readonly freezeFirstCol: string;
   readonly freezeAtCell: string;
   readonly filter: string;
+  readonly filterDialogLabel: string;
+  readonly filterByColor: string;
+  readonly filterByFillColor: string;
+  readonly filterByFontColor: string;
+  readonly filterNoFill: string;
+  readonly filterAutoFont: string;
+  readonly clearFilterSearch: string;
+  readonly filterTruncated: string;
   readonly sortAsc: string;
   readonly sortDesc: string;
   readonly clearFilter: string;
@@ -82,6 +90,9 @@ export interface ChromeMessages {
   readonly shareLan: string;
   readonly toggleTheme: string;
   readonly nameBoxLabel: string;
+  readonly cellEditorLabel: string;
+  readonly zoomLabel: string;
+  readonly emptySelection: string;
   readonly formulaPlaceholder: string;
   readonly addSheet: string;
   readonly allSheets: string;
@@ -180,6 +191,14 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
   freezeFirstCol: 'Cố định cột đầu',
   freezeAtCell: 'Cố định tại ô đang chọn',
   filter: 'Bật hoặc tắt lọc cột',
+  filterDialogLabel: 'Bộ lọc cột',
+  filterByColor: 'Lọc theo màu',
+  filterByFillColor: 'Lọc theo màu nền',
+  filterByFontColor: 'Lọc theo màu chữ',
+  filterNoFill: 'Không có màu nền',
+  filterAutoFont: 'Màu chữ tự động',
+  clearFilterSearch: 'Xóa từ khóa tìm kiếm',
+  filterTruncated: 'Đang hiển thị {0} / {1} giá trị. Nhập từ khóa để thu hẹp danh sách.',
   sortAsc: 'Sắp xếp A → Z',
   sortDesc: 'Sắp xếp Z → A',
   clearFilter: 'Xóa điều kiện lọc',
@@ -200,6 +219,9 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
   shareLan: 'Chia sẻ mạng LAN',
   toggleTheme: 'Chuyển giao diện Sáng / Tối',
   nameBoxLabel: 'Địa chỉ vùng chọn',
+  cellEditorLabel: 'Trình chỉnh sửa ô bảng tính',
+  zoomLabel: 'Thu phóng',
+  emptySelection: 'Trống',
   formulaPlaceholder: 'Nhập giá trị hoặc công thức bắt đầu bằng =',
   addSheet: 'Thêm trang tính',
   allSheets: 'Danh sách trang tính',
@@ -304,6 +326,14 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
   freezeFirstCol: 'Freeze First Column',
   freezeAtCell: 'Freeze at Active Cell',
   filter: 'Toggle Column Filter',
+  filterDialogLabel: 'Column Filter',
+  filterByColor: 'Filter by Color',
+  filterByFillColor: 'Filter by Cell Color',
+  filterByFontColor: 'Filter by Font Color',
+  filterNoFill: 'No Fill',
+  filterAutoFont: 'Automatic Font Color',
+  clearFilterSearch: 'Clear search',
+  filterTruncated: 'Showing {0} of {1} values. Type to narrow the list.',
   sortAsc: 'Sort A → Z',
   sortDesc: 'Sort Z → A',
   clearFilter: 'Clear Column Filter',
@@ -324,6 +354,9 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
   shareLan: 'LAN Collaboration',
   toggleTheme: 'Switch Light / Dark Theme',
   nameBoxLabel: 'Selection Address',
+  cellEditorLabel: 'Spreadsheet Cell Editor',
+  zoomLabel: 'Zoom',
+  emptySelection: 'Empty',
   formulaPlaceholder: 'Enter value or formula starting with =',
   addSheet: 'Add Sheet',
   allSheets: 'All Sheets',
@@ -1323,6 +1356,7 @@ export function buildSpreadsheetShadowCss(): string {
   display: flex;
   flex-direction: column;
   max-height: calc(100% - 16px);
+  overflow: hidden;
   z-index: 65;
   width: 296px;
   background: var(--rs-bg-surface);
@@ -1334,11 +1368,15 @@ export function buildSpreadsheetShadowCss(): string {
 }
 
 .rs-filter-top {
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
   padding: 4px;
   border-bottom: 1px solid var(--rs-separator);
 }
 
 .rs-filter-search-wrap {
+  flex: 0 0 auto;
   position: relative;
   padding: 8px 12px;
 }
@@ -1359,9 +1397,151 @@ export function buildSpreadsheetShadowCss(): string {
   padding: 0;
 }
 
+.rs-filter-clear-btn[hidden] {
+  display: none;
+}
+
+.rs-filter-truncated {
+  flex: 0 0 auto;
+  padding: 4px 12px 6px 12px;
+  font-size: 11px;
+  color: var(--rs-text-muted);
+}
+
+.rs-filter-truncated[hidden] {
+  display: none;
+}
+
+.rs-filter-color-toggle {
+  justify-content: space-between;
+}
+
+.rs-filter-color-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--rs-text-muted);
+}
+
+.rs-filter-color-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  border: 1px solid var(--rs-border-strong);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.rs-filter-color-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 140px;
+  overflow-y: auto;
+  padding: 8px 10px;
+  margin: 4px 4px 2px 4px;
+  background: var(--rs-bg-hover);
+  border: 1px solid var(--rs-separator);
+  border-radius: var(--rs-radius-sm);
+}
+
+.rs-filter-color-panel[hidden] {
+  display: none;
+}
+
+.rs-filter-color-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.rs-filter-color-heading {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--rs-text-muted);
+}
+
+.rs-filter-color-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.rs-filter-color-chip {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid var(--rs-border-strong);
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.rs-filter-color-chip:hover {
+  border-color: var(--rs-accent-strong);
+}
+
+.rs-filter-color-chip[aria-pressed='true'] {
+  outline: 2px solid var(--rs-accent-strong);
+  outline-offset: 1px;
+}
+
+.rs-filter-color-text-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--rs-border);
+  border-radius: 4px;
+  background: var(--rs-bg-surface);
+  color: var(--rs-text-primary);
+  font-size: 12px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.rs-filter-color-text-btn:hover {
+  background: var(--rs-bg-pressed);
+}
+
+.rs-filter-color-text-btn[aria-pressed='true'] {
+  border-color: var(--rs-accent-strong);
+  background: var(--rs-selected-header-bg);
+  color: var(--rs-text-primary);
+}
+
+.rs-filter-color-none-icon {
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  border: 1px solid var(--rs-border-strong);
+  background: linear-gradient(
+    to top right,
+    transparent calc(50% - 1px),
+    var(--rs-error) calc(50% - 0.5px),
+    var(--rs-error) calc(50% + 0.5px),
+    transparent calc(50% + 1px)
+  );
+  flex: 0 0 auto;
+}
+
 .rs-filter-list {
-  flex: 0 1 auto;
-  min-height: 60px;
+  flex: 0 1000 auto;
+  min-height: 84px;
   max-height: 224px;
   overflow-y: auto;
   padding: 0 8px 4px 8px;
@@ -1397,6 +1577,7 @@ export function buildSpreadsheetShadowCss(): string {
 }
 
 .rs-filter-foot {
+  flex: 0 0 auto;
   display: flex;
   justify-content: flex-end;
   gap: 8px;

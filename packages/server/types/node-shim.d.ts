@@ -140,6 +140,10 @@ declare module 'node:os' {
   export function networkInterfaces(): Record<string, NetworkInterfaceInfo[] | undefined>;
 }
 
+declare module 'node:crypto' {
+  export function randomInt(min: number, max: number): number;
+}
+
 declare module 'node:http' {
   export interface IncomingMessage {
     readonly statusCode?: number;

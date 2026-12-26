@@ -1865,3 +1865,478 @@ test('a room this computer cannot open ends the session and says so', async () =
   assert.deepEqual([controller.syncState, disconnected], ['error', 1]);
   await controller.broadcastLocalChanges();
 });
+
+test('Regression #32-7: real Excel Desktop CF_HTML preserves <style> classes, multiline <br>\\r\\n, and currency numbers', () => {
+  const excelDesktopHtml = [
+    'Version:0.9',
+    'StartHTML:0000000105',
+    'EndHTML:0000002000',
+    '<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel">',
+    '<head><style>',
+    '<!--table',
+    '  {mso-displayed-decimal-separator:"\\.";',
+    '   mso-displayed-thousand-separator:"\\,";}',
+    'td {color:black;font-weight:400;white-space:nowrap;}',
+    '.xl65 {color:white;font-weight:700;background:#4472C4;mso-pattern:black none;}',
+    '.xl66 {mso-number-format:"\\@";}',
+    '.xl67 {mso-number-format:"\\0022$\\0022\\#\\,\\#\\#0\\.00";}',
+    '.xl68 {white-space:normal;}',
+    '.xl69 {mso-number-format:Percent;}',
+    '.xl70 {font-style:italic;text-decoration:underline;text-underline-style:single;}',
+    '.xl71 {text-align:center;}',
+    '-->',
+    '</style></head>',
+    '<body><table><!--StartFragment-->',
+    '<tr><td class=xl65>Tiêu đề</td><td class=xl66>00123</td><td class=xl67 align=right>$1,250.50</td><td class=xl68>Dòng 1<br>\r\n    Dòng 2</td></tr>',
+    '<tr><td class=xl69 align=right>12.5%</td><td class=xl70>Nghiêng gạch chân</td><td colspan=2 class=xl71>Gộp giữa</td></tr>',
+    '<!--EndFragment--></table></body></html>',
+  ].join('\r\n');
+
+  const parsed = parseClipboardData(
+    { html: excelDesktopHtml },
+    { sourceLocale: 'vi-VN', targetLocale: 'vi-VN' },
+  );
+  assert.equal(parsed.sourceFormat, 'html');
+  assert.equal(parsed.rowCount, 2);
+  assert.equal(parsed.colCount, 4);
+
+  // (a) Header class .xl65: bold, white text, #4472C4 background
+  const header = parsed.cells[0][0];
+  assert.equal(header.value, 'Tiêu đề');
+  assert.equal(header.style?.bold, true);
+  assert.equal(header.style?.fgColor, '#FFFFFF');
+  assert.equal(header.style?.bgColor, '#4472C4');
+
+  // (a) Leading zero via .xl66 mso-number-format:"\@"
+  const code = parsed.cells[0][1];
+  assert.equal(code.kind, 'text');
+  assert.equal(code.value, '00123');
+  assert.equal(code.forceText, true);
+  assert.equal(code.style?.numberFormat, '@');
+
+  // (c) Currency "$1,250.50" parsed as number 1250.5 with currency format
+  const money = parsed.cells[0][2];
+  assert.equal(money.kind, 'number');
+  assert.equal(money.value, 1250.5);
+  assert.equal(money.inputText, '1250,5');
+  assert.equal(money.style?.numberFormat, 'currency');
+  assert.equal(money.style?.numberFormatCode, '"$"#,##0.00');
+
+  // (b) Multiline <br>\r\n    collapses to single \n without extra newline or spaces
+  const multi = parsed.cells[0][3];
+  assert.equal(multi.value, 'Dòng 1\nDòng 2');
+  assert.equal(multi.style?.wrap, true);
+
+  // Percent, italic+underline, centered merge
+  assert.equal(parsed.cells[1][0].kind, 'number');
+  assert.equal(parsed.cells[1][0].value, 0.125);
+  assert.equal(parsed.cells[1][0].style?.numberFormat, 'percent');
+  assert.equal(parsed.cells[1][1].style?.italic, true);
+  assert.equal(parsed.cells[1][1].style?.underline, true);
+  assert.equal(parsed.cells[1][2].style?.hAlign, 'center');
+  assert.deepEqual(parsed.merges, [{ rowOffset: 1, colOffset: 2, rowSpan: 1, colSpan: 2 }]);
+
+  // Plain TSV currency without <style> also parses as numeric + currency format
+  const plainMoney = parseClipboardData(
+    { plainText: '$1,250.50\t($42.25)\t1.500.000 ₫\r\n' },
+    { sourceLocale: 'en-US', targetLocale: 'en-US' },
+  );
+  assert.equal(plainMoney.cells[0][0].kind, 'number');
+  assert.equal(plainMoney.cells[0][0].value, 1250.5);
+  assert.equal(plainMoney.cells[0][0].style?.numberFormat, 'currency');
+  assert.equal(plainMoney.cells[0][1].kind, 'number');
+  assert.equal(plainMoney.cells[0][1].value, -42.25);
+  assert.equal(plainMoney.cells[0][1].style?.numberFormat, 'currency');
+  assert.equal(plainMoney.cells[0][2].kind, 'number');
+  assert.equal(plainMoney.cells[0][2].value, 1500000);
+  assert.equal(plainMoney.cells[0][2].style?.numberFormat, 'currency');
+});
+
+test('Regression #30 #2,#3,#5,#9,#10,#11,#12,#15,#18: zoom, range keys, Ctrl+Arrow >5000, filter clip, wrap cancel & locale', async () => {
+  const backend = new StandaloneLightBackend({ localeId: 'vi-VN' });
+  backend.setAutoFilterRange(0, { startRow: 0, startCol: 0, endRow: 5, endCol: 3 });
+  const { canvas, ops } = createRecordingCanvas();
+  const renderer = new CanvasViewportRenderer({ canvas, backend });
+  renderer.setViewport({ zoom: 1.5, viewportWidth: 900, viewportHeight: 600 }, false);
+
+  const textarea = createMockTextarea();
+  const ariaLive = { textContent: '' };
+  let filterReq = null;
+  let ctxMenuReq = null;
+  let lastSelInfo = null;
+
+  const input = new SpreadsheetInputController({
+    backend,
+    renderer,
+    textarea,
+    ariaLiveRegion: ariaLive,
+    callbacks: {
+      onRequestFilterPopup(col, rect) {
+        filterReq = { col, rect };
+      },
+      onRequestContextMenu(info) {
+        ctxMenuReq = info;
+      },
+      onSelectionChange(info) {
+        lastSelInfo = info;
+      },
+    },
+  });
+
+  // #2: Zoom 150% scales mirror, Shift+F10, and Alt+ArrowDown coordinates
+  input.selectCell(2, 2); // C3: unzoomed x=44+240=284, y=28+60=88, w=120, h=30
+  input.handleKeyDown({ key: 'F2' });
+  assert.equal(textarea.style.left, `${Math.round(284 * 1.5)}px`);
+  assert.equal(textarea.style.top, `${Math.round(88 * 1.5)}px`);
+  assert.equal(textarea.style.width, `${Math.round(120 * 1.5)}px`);
+  assert.equal(textarea.style.height, `${Math.round(30 * 1.5)}px`);
+  input.handleKeyDown({ key: 'Escape' });
+
+  input.handleKeyDown({ key: 'F10', shiftKey: true });
+  assert.ok(ctxMenuReq);
+  assert.equal(ctxMenuReq.clientX, Math.max(8, 284 * 1.5 + 20 * 1.5));
+
+  input.handleKeyDown({ key: 'ArrowDown', altKey: true });
+  assert.ok(filterReq);
+  assert.equal(filterReq.col, 2);
+  assert.equal(filterReq.rect.x, 284 * 1.5);
+  assert.equal(filterReq.rect.y, (28 + 30) * 1.5);
+
+  // #12: Alt+Enter grows textarea height, Escape does NOT leak wrap:true
+  renderer.setViewport({ zoom: 1 }, false);
+  input.selectCell(3, 3); // D4
+  input.handleKeyDown({ key: 'F2' });
+  textarea.value = 'line1';
+  textarea.selectionStart = 5;
+  textarea.selectionEnd = 5;
+  input.handleKeyDown({ key: 'Enter', altKey: true });
+  assert.ok(parseInt(textarea.style.height, 10) > 30, `expected height > 30px, got ${textarea.style.height}`);
+  input.handleKeyDown({ key: 'Escape' });
+  assert.equal(backend.getCellSnapshot(0, 3, 3).style.wrap ?? false, false);
+  assert.equal(backend.getCellSnapshot(0, 3, 3).valueKind, 'empty');
+
+  // #3 & #11: Shift+PageDown, Ctrl+Shift+End, Shift+Home, Ctrl+Shift+Home extend continuous primary range
+  backend.setCellInput(0, 20, 3, 'end');
+  input.selectCell(0, 0);
+  input.handleKeyDown({ key: 'PageDown', shiftKey: true });
+  assert.equal(input.currentExtraRanges.length, 0);
+  assert.equal(input.currentPrimaryRange.startRow, 0);
+  assert.ok(input.currentPrimaryRange.endRow > 0);
+
+  input.selectCell(0, 0);
+  input.handleKeyDown({ key: 'End', ctrlKey: true, shiftKey: true });
+  assert.equal(input.currentExtraRanges.length, 0);
+  assert.deepEqual(input.currentPrimaryRange, { startRow: 0, startCol: 0, endRow: 20, endCol: 3 });
+
+  input.selectCell(2, 2);
+  input.handleKeyDown({ key: 'Home', shiftKey: true });
+  assert.equal(input.currentExtraRanges.length, 0);
+  assert.deepEqual(input.currentPrimaryRange, { startRow: 2, startCol: 0, endRow: 2, endCol: 2 });
+
+  input.selectCell(2, 2);
+  input.handleKeyDown({ key: 'Home', ctrlKey: true, shiftKey: true });
+  assert.equal(input.currentExtraRanges.length, 0);
+  assert.deepEqual(input.currentPrimaryRange, { startRow: 0, startCol: 0, endRow: 2, endCol: 2 });
+
+  // #5: computeCtrlArrowTarget handles >5000 consecutive rows & >5000 empty gaps accurately
+  const bigBackend = new StandaloneLightBackend({ localeId: 'vi-VN' });
+  bigBackend.setCellInput(0, 0, 0, 'start');
+  bigBackend.setCellInput(0, 6000, 0, 'far');
+  for (let r = 0; r < 6000; r++) {
+    bigBackend.setCellInput(0, r, 1, String(r + 1));
+  }
+  const bigInput = new SpreadsheetInputController({
+    backend: bigBackend,
+    textarea: createMockTextarea(),
+  });
+  bigInput.selectCell(0, 1); // B1
+  bigInput.handleKeyDown({ key: 'ArrowDown', ctrlKey: true });
+  assert.deepEqual(bigInput.currentActiveCell, { row: 5999, col: 1 });
+
+  bigInput.selectCell(0, 0); // A1 -> A6001
+  bigInput.handleKeyDown({ key: 'ArrowDown', ctrlKey: true });
+  assert.deepEqual(bigInput.currentActiveCell, { row: 6000, col: 0 });
+  bigInput.dispose();
+
+  // #9: CanvasRenderer clips header text width away from 22px filter funnel button
+  backend.setCellInput(0, 0, 0, 'Tiêu đề rất dài không được đè lên biểu tượng phễu lọc');
+  ops.length = 0;
+  renderer.renderNow();
+  const filterHeaderClips = ops.filter(
+    (o) => o.op === 'rect' && o.x === 45 && o.y === 29 && o.w === 120 - 2 - 22,
+  );
+  assert.ok(filterHeaderClips.length > 0, 'filter header cell text clip rect must reserve 22px for filter icon');
+
+  // #10: CSS hides .rs-filter-clear-btn[hidden]
+  assert.match(buildSpreadsheetShadowCss(), /\.rs-filter-clear-btn\[hidden\]\s*\{[^}]*display:\s*none/);
+
+  // #18: clearSelection addressLabel & dynamic locale refresh
+  input.clearSelection();
+  assert.equal(lastSelInfo.addressLabel, 'Trống');
+  assert.equal(ariaLive.textContent, 'Chưa chọn ô');
+  backend.setLocale('en-US');
+  input.refreshLocale();
+  assert.equal(lastSelInfo.addressLabel, 'Empty');
+  assert.equal(ariaLive.textContent, 'No cell selected');
+
+  // #15: backend error strings respect en-US locale (no Vietnamese leak)
+  const enStandalone = new StandaloneLightBackend({ localeId: 'en-US' });
+  await assert.rejects(
+    () => enStandalone.loadBytes(ZIP_XLSX_MAGIC),
+    (err) => err.code === 'UNSUPPORTED_BINARY_FORMAT' && !/[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]/i.test(err.message),
+  );
+  const enWasm = new WasmBackendAdapter({ localeId: 'en-US' });
+  assert.throws(
+    () => enWasm.collabJoin(1, null),
+    (err) => err.code === 'WASM_NOT_READY' && !/[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]/i.test(err.message),
+  );
+
+  input.dispose();
+  renderer.dispose();
+});
+
+test('Regression #30 #4: sendOutbox drops non-retryable FRAME_TOO_LARGE delta so subsequent edits keep syncing', async () => {
+  const backend = new StandaloneLightBackend();
+  const controller = new RSpreadsheetController({ backend });
+  let callbacks;
+  const delivered = [];
+  let seq = 0;
+  controller.attachCollabSession({
+    state: 'connected',
+    subscribe: (cb) => ((callbacks = cb), () => {}),
+    connect: async () => {},
+    disconnect: async () => {},
+    async sendDelta(delta) {
+      seq += 1;
+      if (seq === 1) {
+        const err = new Error('Frame exceeds limit');
+        err.code = 'FRAME_TOO_LARGE';
+        throw err;
+      }
+      delivered.push(delta);
+    },
+    sendPresence() {},
+  });
+
+  callbacks.onWelcome({ assignedPeerId: 1, colorSlot: 0, missingDelta: new Uint8Array(0), activePeers: [] });
+  backend.setCellInput(0, 0, 0, 'oversized');
+  await controller.broadcastLocalChanges();
+  assert.equal(delivered.length, 0);
+
+  backend.setCellInput(0, 1, 0, 'after');
+  await controller.broadcastLocalChanges();
+  assert.equal(delivered.length, 1, 'subsequent edit must not be blocked by dropped FRAME_TOO_LARGE delta');
+  assert.equal(controller.syncState, 'connected');
+});
+
+test('Filter by Color (#43): StandaloneLightBackend color listing, filtering, clearing, and bilingual chrome copy', () => {
+  const backend = new StandaloneLightBackend({ localeId: 'vi-VN' });
+  backend.setCellInput(0, 0, 0, 'Mục');
+  backend.setCellInput(0, 1, 0, 'A');
+  backend.setCellInput(0, 2, 0, 'B');
+  backend.setCellInput(0, 3, 0, 'C');
+  backend.setRangeStyle(0, { startRow: 1, startCol: 0, endRow: 1, endCol: 0 }, { bgColor: '#FEF3C7' });
+  backend.setRangeStyle(0, { startRow: 2, startCol: 0, endRow: 2, endCol: 0 }, { fgColor: '#BE3B3B' });
+  backend.setAutoFilterRange(0, { startRow: 0, startCol: 0, endRow: 3, endCol: 0 });
+
+  const opts = backend.getColumnColors(0, 0);
+  assert.deepEqual(opts.fills, ['#FEF3C7']);
+  assert.deepEqual(opts.fonts, ['#BE3B3B']);
+  assert.equal(opts.hasNoFill, true);
+  assert.equal(opts.hasAutoFont, true);
+  assert.equal(opts.active, null);
+
+  backend.setFilterColor(0, 0, true, '#FEF3C7');
+  assert.equal(backend.isColumnFiltered(0, 0), true);
+  assert.deepEqual(backend.getColumnColors(0, 0).active, { cellColor: true, color: '#FEF3C7' });
+  assert.deepEqual([backend.isRowHidden(0, 1), backend.isRowHidden(0, 2), backend.isRowHidden(0, 3)], [false, true, true]);
+
+  backend.setFilterColor(0, 0, true, null);
+  assert.deepEqual([backend.isRowHidden(0, 1), backend.isRowHidden(0, 2), backend.isRowHidden(0, 3)], [true, false, false]);
+
+  backend.setFilterColor(0, 0, false, '#BE3B3B');
+  assert.deepEqual([backend.isRowHidden(0, 1), backend.isRowHidden(0, 2), backend.isRowHidden(0, 3)], [true, false, true]);
+
+  backend.applyColumnFilter(0, 0, null);
+  assert.equal(backend.isColumnFiltered(0, 0), false);
+  assert.deepEqual([backend.isRowHidden(0, 1), backend.isRowHidden(0, 2), backend.isRowHidden(0, 3)], [false, false, false]);
+
+  assert.equal(VI_VN_MESSAGES.filterByColor, 'Lọc theo màu');
+  assert.equal(EN_US_MESSAGES.filterByColor, 'Filter by Color');
+  assert.match(buildSpreadsheetShadowCss(), /\.rs-filter-color-panel/);
+});
+
+test('Regression #48 #1 & #11: linear clipboard HTML/CSS/currency parsing (<25ms on 60KB), <script>/<template>/<noscript>, @media print, CSS strings & fontFamily quote strip', () => {
+  // 1a. 60KB unclosed-quote payload inside <style>...</style> must parse in < 25ms
+  const hostileStyleClosed = `<style>${'<a x="'.repeat(10_000)}</style><table><tr><td>ok</td></tr></table>`;
+  const t0 = performance.now();
+  const parsedClosed = parseClipboardData({ html: hostileStyleClosed });
+  const elapsedClosed = performance.now() - t0;
+  assert.ok(elapsedClosed < 25, `60KB closed <style> took ${elapsedClosed.toFixed(1)}ms (must be <25ms)`);
+  assert.equal(parsedClosed.rowCount, 1);
+  assert.equal(parsedClosed.cells[0][0].value, 'ok');
+
+  // 1b. 60KB unclosed <style> must finish in < 25ms and leak no table
+  const hostileStyleUnclosed = `<style>${'<a x="'.repeat(10_000)}<table><tr><td>leak</td></tr></table>`;
+  const t1 = performance.now();
+  const parsedUnclosed = parseClipboardData({ html: hostileStyleUnclosed });
+  const elapsedUnclosed = performance.now() - t1;
+  assert.ok(elapsedUnclosed < 25, `60KB unclosed <style> took ${elapsedUnclosed.toFixed(1)}ms (must be <25ms)`);
+  assert.equal(parsedUnclosed.rowCount, 0);
+
+  // 1c. 60KB unclosed-quote malformed tags outside <style> must finish in < 25ms
+  const hostileOutside = `${'<a '.repeat(15_000)}x=">`;
+  const t1c = performance.now();
+  const parsedOutside = parseClipboardData({ html: hostileOutside });
+  const elapsedOutside = performance.now() - t1c;
+  assert.ok(elapsedOutside < 25, `malformed tags outside <style> took ${elapsedOutside.toFixed(1)}ms (must be <25ms)`);
+  assert.equal(parsedOutside.rowCount, 0);
+
+  // 1d. Class duplication & repeated declaration amplification must finish in < 25ms
+  const hostileClass = `<style>.a{${'color:#112233;'.repeat(500)}}</style><table><tr><td class="${'a '.repeat(500)}">ok</td></tr></table>`;
+  const t2 = performance.now();
+  const parsedClass = parseClipboardData({ html: hostileClass });
+  const elapsedClass = performance.now() - t2;
+  assert.ok(elapsedClass < 25, `class amplification took ${elapsedClass.toFixed(1)}ms (must be <25ms)`);
+  assert.equal(parsedClass.cells[0][0].value, 'ok');
+  assert.equal(parsedClass.cells[0][0].style?.fgColor, '#112233');
+
+  // 1e. Linear tryParseLocaleCurrency: 20KB whitespace payload must finish in < 25ms
+  const t3 = performance.now();
+  const nonCurrency = parseClipboardData({ plainText: `a${' '.repeat(20_000)}b\ta${' '.repeat(20_000)}$` });
+  const elapsedCurr = performance.now() - t3;
+  assert.ok(elapsedCurr < 25, `currency parser on 40KB whitespace took ${elapsedCurr.toFixed(1)}ms (must be <25ms)`);
+  assert.equal(nonCurrency.cells[0][0].kind, 'text');
+  assert.equal(nonCurrency.cells[0][1].kind, 'text');
+
+  // 11a. <script>, <template>, <noscript> containing <style> MUST be skipped before extracting classes
+  const inertStyleHtml = [
+    '<script>var s = "<style>.a{color:#ff0000}</style>";</script>',
+    '<template><style>.t{color:#ff0000}</style></template>',
+    '<noscript><style>.n{color:#ff0000}</style></noscript>',
+    '<style>.ok{color:#008000}</style>',
+    '<table><tr><td class="a">A</td><td class="t">T</td><td class="n">N</td><td class="ok">OK</td></tr></table>',
+  ].join('');
+  const parsedInert = parseClipboardData({ html: inertStyleHtml });
+  assert.equal(parsedInert.cells[0][0].style?.fgColor, undefined);
+  assert.equal(parsedInert.cells[0][1].style?.fgColor, undefined);
+  assert.equal(parsedInert.cells[0][2].style?.fgColor, undefined);
+  assert.equal(parsedInert.cells[0][3].style?.fgColor, '#008000');
+
+  // 11b. @media print & nested at-rules ignored; CSS quoted strings containing "} .b { ... }" do not inject rules
+  const cssEdgeHtml = [
+    '<style>',
+    '@media print { .p { color: #ff0000; } }',
+    '@supports (display: grid) { .g { color: #ff0000; } }',
+    '.a { content: "} .b { color: #ff0000; }"; color: #0000ff; }',
+    ".c { content: '\\' } .d { color: #ff0000; }'; color: #008000; }",
+    '</style>',
+    '<table><tr><td class="p">P</td><td class="g">G</td><td class="a">A</td><td class="b">B</td><td class="c">C</td><td class="d">D</td></tr></table>',
+  ].join('');
+  const parsedCssEdge = parseClipboardData({ html: cssEdgeHtml });
+  assert.equal(parsedCssEdge.cells[0][0].style?.fgColor, undefined, '@media print rule must be ignored');
+  assert.equal(parsedCssEdge.cells[0][1].style?.fgColor, undefined, '@supports rule must be ignored');
+  assert.equal(parsedCssEdge.cells[0][2].style?.fgColor, '#0000FF', '.a rule after quoted string must apply');
+  assert.equal(parsedCssEdge.cells[0][3].style?.fgColor, undefined, '.b inside quoted string must not be extracted');
+  assert.equal(parsedCssEdge.cells[0][4].style?.fgColor, '#008000', '.c rule after single-quoted string must apply');
+  assert.equal(parsedCssEdge.cells[0][5].style?.fgColor, undefined, '.d inside single-quoted string must not be extracted');
+
+  // 11c. Single quotes stripped from fontFamily in both clipboard HTML & print HTML
+  const dirtyFont = "Inter', 'Comic Sans',\\;<>\"";
+  const clipPayload = serializeClipboardData({
+    rowCount: 1,
+    colCount: 1,
+    cells: [[{ kind: 'text', rawValue: 'hi', displayText: 'hi', style: { fontFamily: dirtyFont } }]],
+  });
+  const clipFontMatch = /font-family:'([^']*)'/.exec(clipPayload.html);
+  assert.ok(clipFontMatch, 'expected serialized font-family rule');
+  assert.equal(clipFontMatch[1], 'Inter, Comic Sans,');
+  assert.equal(clipPayload.html.includes("Inter'"), false);
+
+  const printBackend = new StandaloneLightBackend({ localeId: 'vi-VN' });
+  printBackend.setCellInput(0, 0, 0, 'hi');
+  printBackend.setRangeStyle(0, { startRow: 0, startCol: 0, endRow: 0, endCol: 0 }, { fontFamily: dirtyFont });
+  const printHtml = generatePrintDocumentHtml(printBackend.getPrintSheetSnapshot(0));
+  assert.equal(printHtml.includes("font-family:&#39;Inter, Comic Sans,&#39;,var(--rs-print-font)"), true);
+});
+
+test('Regression #48 #7: sendOutbox drops OfflineStoreError(PAYLOAD_TOO_LARGE) so subsequent small edits keep syncing', async () => {
+  const backend = new StandaloneLightBackend();
+  const controller = new RSpreadsheetController({ backend });
+  let callbacks;
+  const delivered = [];
+  let seq = 0;
+  controller.attachCollabSession({
+    state: 'connected',
+    subscribe: (cb) => ((callbacks = cb), () => {}),
+    connect: async () => {},
+    disconnect: async () => {},
+    async sendDelta(delta) {
+      seq += 1;
+      if (seq === 1) {
+        const err = new Error('Delta exceeds maxDeltaBytes limit');
+        err.name = 'OfflineStoreError';
+        err.code = 'PAYLOAD_TOO_LARGE';
+        throw err;
+      }
+      delivered.push(delta);
+    },
+    sendPresence() {},
+  });
+
+  callbacks.onWelcome({ assignedPeerId: 1, colorSlot: 0, missingDelta: new Uint8Array(0), activePeers: [] });
+  backend.setCellInput(0, 0, 0, 'x'.repeat(200));
+  await controller.broadcastLocalChanges();
+  assert.equal(delivered.length, 0);
+
+  backend.setCellInput(0, 1, 0, 'a');
+  await controller.broadcastLocalChanges();
+  assert.equal(delivered.length, 1, 'subsequent small edit must not be blocked by PAYLOAD_TOO_LARGE outbox head');
+  assert.equal(controller.syncState, 'connected');
+});
+
+test('Regression #61 #1: nested <template> blocks track nesting depth without leaking styles or tables in linear time', () => {
+  // 1a. Nested <template> containing <style> after inner </template> must NOT leak `.a` rule
+  const nestedStyleHtml =
+    '<template><template></template><style>.a{color:#ff0000}</style></template>' +
+    '<table><tr><td class="a">x</td></tr></table>';
+  const parsedNestedStyle = parseClipboardData({ html: nestedStyleHtml });
+  assert.equal(parsedNestedStyle.rowCount, 1);
+  assert.equal(parsedNestedStyle.cells[0][0].value, 'x');
+  assert.equal(parsedNestedStyle.cells[0][0].style?.fgColor, undefined);
+
+  // 1b. Nested <template> containing an injected <table> after inner </template> must NOT leak
+  const nestedTableHtml =
+    '<template><template></template><table><tr><td>injected</td></tr></table></template>' +
+    '<table><tr><td>real</td></tr></table>';
+  const parsedNestedTable = parseClipboardData({ html: nestedTableHtml });
+  assert.equal(parsedNestedTable.rowCount, 1);
+  assert.equal(parsedNestedTable.cells[0][0].value, 'real');
+
+  // 1c. 3-level nesting, uppercase/attrs with `>` inside quotes, comments & rawtext <script> containing `</template>`
+  const deepNestedHtml =
+    '<TEMPLATE id="outer">' +
+    '<!-- </template> -->' +
+    '<template data-x=">"><script>var s = "</template>";</script><template></template></template>' +
+    '<style>.leak{color:#ff0000}</style><table><tr><td>bad</td></tr></table>' +
+    '</TEMPLATE >' +
+    '<table><tr><td class="leak">clean</td></tr></table>';
+  const parsedDeep = parseClipboardData({ html: deepNestedHtml });
+  assert.equal(parsedDeep.rowCount, 1);
+  assert.equal(parsedDeep.cells[0][0].value, 'clean');
+  assert.equal(parsedDeep.cells[0][0].style?.fgColor, undefined);
+
+  // 1d. Unclosed nested <template> drops remainder to EOF without leaking tables
+  const unclosedNestedHtml =
+    '<template><template></template><table><tr><td>leak</td></tr></table>';
+  const parsedUnclosedNested = parseClipboardData({ html: unclosedNestedHtml });
+  assert.equal(parsedUnclosedNested.rowCount, 0);
+
+  // 1e. 60KB hostile unclosed nested <template> stays strictly linear (< 25ms)
+  const hostileNested = `<template>${'<template x="'.repeat(5_000)}<table><tr><td>leak</td></tr></table>`;
+  const t0 = performance.now();
+  const parsedHostile = parseClipboardData({ html: hostileNested });
+  const elapsed = performance.now() - t0;
+  assert.ok(elapsed < 25, `hostile nested <template> took ${elapsed.toFixed(1)}ms (must be <25ms)`);
+  assert.equal(parsedHostile.rowCount, 0);
+});

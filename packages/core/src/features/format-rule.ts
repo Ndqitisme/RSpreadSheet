@@ -10,7 +10,7 @@ import type {
 } from '../rules.js';
 import { ruleIconsPicture } from '../rule-icons.js';
 import type { DialogForm } from './dialog.js';
-import type { FeatureHost, Localized } from './feature.js';
+import { editOrThrow, type FeatureHost, type Localized } from './feature.js';
 import { OPERATORS, takesTwoValues } from './operators.js';
 import { formatRanges, parseRanges } from './ranges.js';
 
@@ -471,7 +471,7 @@ export function openRuleDialog(
   target: ConditionalFormat | { readonly ranges: readonly CellRange[]; readonly at: CellCoord },
   done?: () => void,
 ): void {
-  const { sheet, backend } = host;
+  const { sheet } = host;
   const old = 'id' in target ? target : null;
   const rule = old ?? NEW_RULE;
   let kind: HTMLSelectElement;
@@ -521,7 +521,7 @@ export function openRuleDialog(
           en: 'Fill in every value of the condition, then click OK.',
         });
       }
-      backend.setConditionalFormat!(sheet, old?.id ?? null, ranges, next, target.at);
+      editOrThrow(host, (b) => b.setConditionalFormat!(sheet, old?.id ?? null, ranges, next, target.at));
       done?.();
       return undefined;
     },

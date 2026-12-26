@@ -21,10 +21,14 @@ class Socket extends WebSocket {
 }
 
 const actions = {
-  async join({ url, room, pin, name }) {
+  async join({ url, room, pin, name, maxFrameBytes, handshakeTimeoutMs }) {
     const client = new LanCollabClient(
       { endpointUrl: url, roomId: room, displayName: name, auth: { kind: 'pin', token: pin } },
-      { WebSocket: Socket },
+      {
+        WebSocket: Socket,
+        ...(maxFrameBytes !== undefined ? { maxFrameBytes } : {}),
+        ...(handshakeTimeoutMs !== undefined ? { handshakeTimeoutMs } : {}),
+      },
     );
     controller.attachCollabSession(client, { displayName: name });
     await client.connect(backend.collabStateVector());

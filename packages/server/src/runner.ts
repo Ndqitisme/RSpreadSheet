@@ -1,8 +1,10 @@
 import { execFile, spawn } from 'node:child_process';
+import { randomInt } from 'node:crypto';
 import { request as httpRequest } from 'node:http';
 import { networkInterfaces } from 'node:os';
 import { resolveServerBinaryPath } from './binary.js';
 import {
+  SERVER_ENV_VARS,
   buildServerArgs,
   buildServerEnv,
   validateServerOptions,
@@ -60,6 +62,10 @@ const LISTENING_REGEX = /listening on (?:\[([^\]]+)\]|([^:\s]+)):(\d+)\b/;
 const BROWSER_URL_REGEX = /Browser URL\s*:\s*(https?:\/\/\S+)/;
 const WS_URL_REGEX = /RSWS Endpoint\s*:\s*(wss?:\/\/\S+)/;
 const PIN_REGEX = /6-Digit PIN\s*:\s*(\d{6})\b/;
+
+function generateCsprngPin(): string {
+  return String(randomInt(0, 1_000_000)).padStart(6, '0');
+}
 
 function formatHostForUrl(host: string): string {
   return host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
@@ -222,6 +228,26 @@ export async function startRSpreadsheetServer(
   const args = buildServerArgs(options);
   const env = buildServerEnv(options, process.env);
 
+  const envPin = env[SERVER_ENV_VARS.PIN]?.trim() ?? '';
+  const envToken = env[SERVER_ENV_VARS.TOKEN]?.trim() ?? '';
+  const envReadOnlyToken = env[SERVER_ENV_VARS.READ_ONLY_TOKEN]?.trim() ?? '';
+  const envHmacSecret = env[SERVER_ENV_VARS.HMAC_SECRET]?.trim() ?? '';
+  const hasConfiguredAuth =
+    envPin.length > 0 ||
+    envToken.length > 0 ||
+    envReadOnlyToken.length > 0 ||
+    envHmacSecret.length > 0;
+
+  let detectedPin: string | null = envPin.length > 0 ? envPin : null;
+  if (!hasConfiguredAuth) {
+    // Native `rspreadsheet-server` never prints PINs on non-interactive/piped stdout.
+    // Generate a 6-digit CSPRNG PIN here and pass it via RSPREADSHEET_PIN env (never argv)
+    // so server logs stay secret-free while the Node API still exposes `handle.pin`.
+    const generatedPin = generateCsprngPin();
+    env[SERVER_ENV_VARS.PIN] = generatedPin;
+    detectedPin = generatedPin;
+  }
+
   const startupTimeoutMs = options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
   const pollIntervalMs = options.healthPollIntervalMs ?? DEFAULT_HEALTH_POLL_INTERVAL_MS;
 
@@ -236,7 +262,6 @@ export async function startRSpreadsheetServer(
   let actualHost: string | null = null;
   let actualPort: number | null = null;
   let childListening = false;
-  let detectedPin: string | null = options.pin ?? null;
   const bannerLanUrls: string[] = [];
   const bannerWsUrls: string[] = [];
   const stderrLines: string[] = [];
@@ -375,7 +400,7 @@ export async function startRSpreadsheetServer(
       bannerWsUrls.push(wsMatch[1]);
     }
     const pinMatch = PIN_REGEX.exec(line);
-    if (pinMatch?.[1]) {
+    if (detectedPin === null && pinMatch?.[1]) {
       detectedPin = pinMatch[1];
     }
     if (line.includes('Press Ctrl+C')) {

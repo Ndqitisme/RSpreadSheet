@@ -12,6 +12,8 @@ export interface DialogButtons {
 
 export interface DialogSpec {
   readonly title: string;
+  /** Keep a trailing `…` verbatim (for user-supplied titles rather than menu labels). */
+  readonly literalTitle?: boolean;
   readonly okLabel?: string;
   readonly widthPx?: number;
   /** Adds the fields. Called once, before the dialog is shown. */
@@ -23,8 +25,8 @@ export interface DialogSpec {
   submit(): string | void | Promise<string | void>;
   /** Runs when the user leaves without OK. `false` leaves out the Cancel button. */
   readonly cancel?: false | (() => void);
-  /** A second action, shown on the left. The dialog closes after it. */
-  readonly secondary?: { readonly label: string; run(): void };
+  /** A second action, shown on the left. The dialog closes after it succeeds. */
+  readonly secondary?: { readonly label: string; run(): void | Promise<void> };
 }
 
 type Choice = readonly [value: string, label: string];
@@ -231,7 +233,7 @@ export function showDialog(
   dialog.setAttribute('role', 'dialog');
   dialog.setAttribute('aria-modal', 'true');
   // A menu label ends in … because it opens a dialog; the dialog's own title does not.
-  const heading = spec.title.replace(/…$/, '');
+  const heading = spec.literalTitle ? spec.title : spec.title.replace(/…$/, '');
   dialog.setAttribute('aria-label', heading);
 
   const head = document.createElement('div');
@@ -280,8 +282,20 @@ export function showDialog(
   if (spec.secondary) {
     const { label, run } = spec.secondary;
     const second = button('rs-btn-secondary rs-dialog-secondary', label, () => {
-      close(true);
-      run();
+      void (async () => {
+        if (second.disabled) return;
+        second.disabled = true;
+        problem.hidden = true;
+        try {
+          await run();
+          if (scrim.isConnected) close(true);
+        } catch (error) {
+          second.disabled = false;
+          problem.textContent = describeError(error);
+          problem.hidden = false;
+          problem.scrollIntoView({ block: 'nearest' });
+        }
+      })();
     });
     foot.append(second);
   }

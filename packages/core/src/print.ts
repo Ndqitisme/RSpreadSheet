@@ -487,7 +487,7 @@ function buildPrintCellStyle(
   ];
 
   if (cell.style.fontFamily) {
-    const cleanFont = cell.style.fontFamily.replace(/[";<>]/g, '').trim();
+    const cleanFont = cell.style.fontFamily.replace(/['";<>\\]/g, '').trim();
     if (cleanFont) rules.push(`font-family:'${cleanFont}',var(--rs-print-font)`);
   }
   if (cell.style.bold) rules.push('font-weight:700');

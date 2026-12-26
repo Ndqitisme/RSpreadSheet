@@ -1070,7 +1070,12 @@ export class CanvasViewportRenderer {
 
     ctx.save();
     ctx.beginPath();
-    ctx.rect(cell.xPx + 1, cell.yPx + 1, Math.max(0, cell.wPx - 2), Math.max(0, cell.hPx - 2));
+    ctx.rect(
+      cell.xPx + 1,
+      cell.yPx + 1,
+      Math.max(0, cell.wPx - 2 - filterRightPad),
+      Math.max(0, cell.hPx - 2),
+    );
     ctx.clip();
 
     ctx.fillStyle = fgColor;

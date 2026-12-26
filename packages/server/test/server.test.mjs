@@ -165,7 +165,14 @@ test('buildServerArgs and buildServerEnv enforce strict boundary validation', ()
     () => buildServerEnv({ token: 'same-secret', readOnlyToken: 'same-secret' }, {}),
     RangeError,
   );
+  assert.throws(() => buildServerEnv({ hmacSecret: '' }, {}), RangeError);
+  assert.throws(() => buildServerEnv({ hmacSecret: '   ' }, {}), RangeError);
+  assert.throws(() => buildServerEnv({ hmacSecret: '\t  ' }, {}), RangeError);
   assert.throws(() => buildServerEnv({ hmacSecret: 'bad\nsecret' }, {}), RangeError);
+  assert.equal(
+    buildServerEnv({ hmacSecret: '  my passphrase with spaces  ' }, {})[SERVER_ENV_VARS.HMAC_SECRET],
+    'my passphrase with spaces',
+  );
 });
 
 test('resolveServerBinaryPath follows exact priority order and gives actionable errors when missing', () => {
@@ -278,6 +285,7 @@ test('integration: startRSpreadsheetServer boots real Rust binary, answers /heal
   }
 
   const dataDir = mkdtempSync(join(tmpdir(), 'rspreadsheet-server-live-'));
+  const stdoutLines = [];
   let handle = null;
 
   try {
@@ -290,12 +298,18 @@ test('integration: startRSpreadsheetServer boots real Rust binary, answers /heal
       pin: '482910',
       saveIntervalSecs: 0,
       startupTimeoutMs: 10_000,
+      onStdout: (line) => stdoutLines.push(line),
     });
 
     assert.ok(handle.pid > 0, 'Expected valid OS PID');
     assert.ok(handle.port > 0 && handle.port <= 65535, 'Expected ephemeral bound port');
     assert.equal(handle.host, '127.0.0.1');
     assert.equal(handle.pin, '482910');
+    assert.equal(
+      stdoutLines.join('\n').includes('482910'),
+      false,
+      'Configured PIN MUST NOT appear in server stdout/logs',
+    );
     assert.equal(handle.isRunning(), true);
     assert.ok(handle.lanUrls.some((u) => u.includes(`:${handle.port}/s/live-smoke`)));
     assert.ok(handle.wsUrls.some((u) => u.includes(`:${handle.port}/ws/live-smoke`)));
@@ -353,8 +367,9 @@ test('integration: auto-generated CSPRNG PIN, Bearer/RO tokens via env (hidden f
     return;
   }
 
-  // 1. Auto-generated CSPRNG PIN capture when no auth option is provided
+  // 1. Auto-generated CSPRNG PIN when no auth option is provided (injected via env, never printed to piped stdout)
   const dataDirPin = mkdtempSync(join(tmpdir(), 'rspreadsheet-server-autopin-'));
+  const pinStdoutLines = [];
   let pinHandle = null;
   try {
     pinHandle = await startRSpreadsheetServer({
@@ -365,9 +380,15 @@ test('integration: auto-generated CSPRNG PIN, Bearer/RO tokens via env (hidden f
       dataDir: dataDirPin,
       saveIntervalSecs: 0,
       startupTimeoutMs: 10_000,
+      onStdout: (line) => pinStdoutLines.push(line),
     });
 
-    assert.match(pinHandle.pin ?? '', /^[0-9]{6}$/, 'Expected captured 6-digit CSPRNG PIN');
+    assert.match(pinHandle.pin ?? '', /^[0-9]{6}$/, 'Expected generated 6-digit CSPRNG PIN');
+    assert.equal(
+      pinStdoutLines.join('\n').includes(pinHandle.pin),
+      false,
+      'Auto-generated PIN MUST NOT be leaked to piped stdout/logs',
+    );
     const roomRes = await httpGet(`${pinHandle.url}/api/rooms/auto-pin-room/info`, {
       'x-room-pin': pinHandle.pin,
     });
@@ -583,5 +604,51 @@ test('regression #2: occupied port rejects with AddrInUse instead of returning a
     if (server1 !== null) await server1.stop(3_000);
     rmSync(dataDir1, { recursive: true, force: true });
     rmSync(dataDir2, { recursive: true, force: true });
+  }
+});
+
+test('regression #48 #4: whitespace hmacSecret option is rejected and whitespace RSPREADSHEET_HMAC_SECRET env falls back cleanly to auto PIN', async (t) => {
+  await assert.rejects(
+    () => startRSpreadsheetServer({ hmacSecret: '   ', port: 0 }),
+    RangeError,
+  );
+
+  let binaryPath;
+  try {
+    binaryPath = resolveServerBinaryPath();
+  } catch {
+    t.skip('Native rspreadsheet-server binary not present in workspace target/');
+    return;
+  }
+
+  const dataDir = mkdtempSync(join(tmpdir(), 'rspreadsheet-hmac-ws-'));
+  let handle = null;
+  try {
+    handle = await startRSpreadsheetServer({
+      binaryPath,
+      bind: '127.0.0.1',
+      port: 0,
+      room: 'hmac-ws-room',
+      dataDir,
+      saveIntervalSecs: 0,
+      startupTimeoutMs: 10_000,
+      env: { [SERVER_ENV_VARS.HMAC_SECRET]: '   ' },
+    });
+
+    assert.match(
+      handle.pin ?? '',
+      /^[0-9]{6}$/,
+      'Whitespace RSPREADSHEET_HMAC_SECRET must fall back to auto-generated 6-digit PIN',
+    );
+    const res = await httpGet(`${handle.url}/api/rooms/hmac-ws-room/info`, {
+      'x-room-pin': handle.pin,
+    });
+    assert.equal(res.statusCode, 200);
+    await handle.stop(5_000);
+    assert.equal(isPidAlive(handle.pid), false);
+    handle = null;
+  } finally {
+    if (handle !== null) await handle.stop(3_000);
+    rmSync(dataDir, { recursive: true, force: true });
   }
 });

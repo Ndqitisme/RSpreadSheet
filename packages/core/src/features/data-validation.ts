@@ -3,7 +3,7 @@
 import type { CellRange } from '@rspreadsheet/plugin-sdk';
 import { getNumberCulture, rangesIntersect } from '../clipboard.js';
 import type { DataValidationRule, RuleOperator } from '../rules.js';
-import type { Feature, FeatureHost, Localized } from './feature.js';
+import { editOrThrow, type Feature, type FeatureHost, type Localized } from './feature.js';
 import { OPERATORS, takesTwoValues } from './operators.js';
 import { selectedRanges } from './ranges.js';
 
@@ -191,7 +191,7 @@ function openValidationDialog(host: FeatureHost): void {
         errorMessage: errorMessage.value,
       };
       const restrictsNothing = next.kind === 'any' && !next.inputTitle && !next.inputMessage;
-      backend.setDataValidation!(sheet, targets(), restrictsNothing ? null : next, at);
+      editOrThrow(host, (b) => b.setDataValidation!(sheet, targets(), restrictsNothing ? null : next, at));
       return undefined;
     },
     ...(rules.length > 0 && {

@@ -54,9 +54,10 @@ export function formatCellAddress(
   col: number,
   absRow = false,
   absCol = false,
+  locale?: SupportedLocaleId,
 ): string {
   if (row < 0 || col < 0) {
-    return 'Empty';
+    return locale && locale.toLowerCase().startsWith('vi') ? 'Trống' : 'Empty';
   }
   return `${absCol ? '$' : ''}${colIndexToLetters(col)}${absRow ? '$' : ''}${row + 1}`;
 }
@@ -124,15 +125,15 @@ export function normalizeRange(range: CellRange): CellRange {
   };
 }
 
-export function formatRangeAddress(range: CellRange): string {
+export function formatRangeAddress(range: CellRange, locale?: SupportedLocaleId): string {
   const norm = normalizeRange(range);
   if (norm.startRow < 0 || norm.startCol < 0) {
-    return 'Empty';
+    return locale && locale.toLowerCase().startsWith('vi') ? 'Trống' : 'Empty';
   }
   if (norm.startRow === norm.endRow && norm.startCol === norm.endCol) {
-    return formatCellAddress(norm.startRow, norm.startCol);
+    return formatCellAddress(norm.startRow, norm.startCol, false, false, locale);
   }
-  return `${formatCellAddress(norm.startRow, norm.startCol)}:${formatCellAddress(norm.endRow, norm.endCol)}`;
+  return `${formatCellAddress(norm.startRow, norm.startCol, false, false, locale)}:${formatCellAddress(norm.endRow, norm.endCol, false, false, locale)}`;
 }
 
 export function parseRangeAddress(text: string): CellRange | null {
@@ -610,10 +611,63 @@ export function escapeTsvField(field: string): string {
   return field;
 }
 
+const CSS_NAMED_COLORS: Readonly<Record<string, string>> = Object.freeze({
+  black: '#000000',
+  white: '#FFFFFF',
+  red: '#FF0000',
+  green: '#008000',
+  blue: '#0000FF',
+  yellow: '#FFFF00',
+  cyan: '#00FFFF',
+  aqua: '#00FFFF',
+  magenta: '#FF00FF',
+  fuchsia: '#FF00FF',
+  gray: '#808080',
+  grey: '#808080',
+  silver: '#C0C0C0',
+  maroon: '#800000',
+  olive: '#808000',
+  lime: '#00FF00',
+  teal: '#008080',
+  navy: '#000080',
+  purple: '#800080',
+  orange: '#FFA500',
+  brown: '#A52A2A',
+  pink: '#FFC0CB',
+  gold: '#FFD700',
+  coral: '#FF7F50',
+  indigo: '#4B0082',
+  violet: '#EE82EE',
+  darkred: '#8B0000',
+  darkgreen: '#006400',
+  darkblue: '#00008B',
+  darkgray: '#A9A9A9',
+  darkgrey: '#A9A9A9',
+  lightgray: '#D3D3D3',
+  lightgrey: '#D3D3D3',
+});
+
 function normalizeColorHex(color: string | undefined): string | undefined {
   if (!color) return undefined;
+  const trimmed = color.trim();
+  if (!trimmed) return undefined;
+  const lower = trimmed.toLowerCase();
+  if (
+    lower === 'transparent' ||
+    lower === 'none' ||
+    lower === 'auto' ||
+    lower === 'inherit' ||
+    lower === 'initial' ||
+    lower === 'window' ||
+    lower === 'windowtext'
+  ) {
+    return undefined;
+  }
+  if (Object.hasOwn(CSS_NAMED_COLORS, lower)) {
+    return CSS_NAMED_COLORS[lower];
+  }
   try {
-    const argb = cssColorToArgb(color);
+    const argb = cssColorToArgb(trimmed);
     if (((argb >>> 24) & 0xff) === 0) return undefined;
     return argbToHex(argb, false);
   } catch {
@@ -650,7 +704,7 @@ function buildInlineCellCss(cell: ClipboardCellData, isTextWithLeadingZero: bool
   }
   if (s) {
     if (s.fontFamily) {
-      const safeFamily = s.fontFamily.replace(/[";<>]/g, '').trim();
+      const safeFamily = s.fontFamily.replace(/['";<>\\]/g, '').trim();
       if (safeFamily) parts.push(`font-family:'${safeFamily}'`);
     }
     if (typeof s.fontSizePt === 'number' && Number.isFinite(s.fontSizePt) && s.fontSizePt > 0) {
@@ -888,6 +942,100 @@ function parseCssBorderShorthand(val: string): ClipboardBorderEdge | undefined {
   return color ? { style, color } : { style };
 }
 
+function unescapeCssString(raw: string): string {
+  const trimmed = raw.trim();
+  const unquoted =
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+      ? trimmed.slice(1, -1)
+      : trimmed;
+  return unquoted
+    .replace(/\\([0-9a-fA-F]{1,6})[ \t\r\n]?/g, (_full, hex: string) => {
+      const cp = parseInt(hex, 16);
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+    })
+    .replace(/\\(.)/g, '$1');
+}
+
+function classifyMsoNumberFormat(rawVal: string): {
+  readonly numberFormat?: string;
+  readonly numberFormatCode?: string;
+  readonly forceMsoText: boolean;
+} {
+  const unescaped = unescapeCssString(rawVal).trim();
+  if (!unescaped) return { forceMsoText: false };
+  const lower = unescaped.toLowerCase();
+  if (unescaped === '@' || unescaped === '\\@') {
+    return { numberFormat: '@', forceMsoText: true };
+  }
+  if (lower === 'general') return { numberFormat: 'general', forceMsoText: false };
+  if (lower === 'percent') return { numberFormat: 'percent', forceMsoText: false };
+  if (lower === 'fixed' || lower === 'standard' || lower === 'scientific') {
+    return { numberFormat: 'number', forceMsoText: false };
+  }
+  if (lower === 'short date' || lower === 'medium date' || lower === 'long date') {
+    return { numberFormat: 'date', forceMsoText: false };
+  }
+  if (lower === 'currency') return { numberFormat: 'currency', forceMsoText: false };
+
+  const outsideQuotes = unescaped.replace(/"[^"]*"/g, '');
+  if (outsideQuotes.includes('%')) {
+    return { numberFormat: 'percent', numberFormatCode: unescaped, forceMsoText: false };
+  }
+  if (/[$₫€£¥₩₹]|\[\$/.test(unescaped)) {
+    return { numberFormat: 'currency', numberFormatCode: unescaped, forceMsoText: false };
+  }
+  if (/[dmy]/i.test(outsideQuotes) && !/[#0]/.test(outsideQuotes)) {
+    return { numberFormat: 'date', numberFormatCode: unescaped, forceMsoText: false };
+  }
+  if (/[#0]/.test(outsideQuotes)) {
+    return { numberFormat: 'number', numberFormatCode: unescaped, forceMsoText: false };
+  }
+  return { numberFormatCode: unescaped, forceMsoText: false };
+}
+
+function splitCssDeclarations(cssText: string): string[] {
+  const out: string[] = [];
+  let start = 0;
+  let quote: '"' | "'" | null = null;
+  let escaped = false;
+  for (let i = 0; i < cssText.length; i++) {
+    const ch = cssText[i]!;
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\') {
+      escaped = true;
+      continue;
+    }
+    if (quote !== null) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === ';') {
+      out.push(cssText.slice(start, i));
+      start = i + 1;
+    }
+  }
+  if (start < cssText.length) {
+    out.push(cssText.slice(start));
+  }
+  return out;
+}
+
+function extractBackgroundColor(val: string): string | undefined {
+  const colorMatch = /(#[0-9a-f]{3,8}|rgba?\([^)]+\))/i.exec(val);
+  if (colorMatch) return normalizeColorHex(colorMatch[1]);
+  for (const token of val.split(/\s+/)) {
+    const hex = normalizeColorHex(token);
+    if (hex) return hex;
+  }
+  return undefined;
+}
+
 function parseInlineStyle(
   cssText: string | undefined,
 ): { readonly style?: ClipboardCellStyle; readonly forceMsoText: boolean } {
@@ -906,6 +1054,7 @@ function parseInlineStyle(
   let vAlign: ClipboardCellStyle['vAlign'];
   let wrap: boolean | undefined;
   let numberFormat: string | undefined;
+  let numberFormatCode: string | undefined;
   let forceMsoText = false;
 
   let bTop: ClipboardBorderEdge | undefined;
@@ -913,7 +1062,7 @@ function parseInlineStyle(
   let bBottom: ClipboardBorderEdge | undefined;
   let bLeft: ClipboardBorderEdge | undefined;
 
-  for (const decl of cssText.split(';')) {
+  for (const decl of splitCssDeclarations(cssText)) {
     const colon = decl.indexOf(':');
     if (colon <= 0) continue;
     const prop = decl.slice(0, colon).trim().toLowerCase();
@@ -922,11 +1071,11 @@ function parseInlineStyle(
 
     switch (prop) {
       case 'mso-number-format': {
-        const unquoted = val.replace(/^['"]|['"]$/g, '');
-        if (unquoted === '\\@' || unquoted === '@') {
-          forceMsoText = true;
-          numberFormat = '@';
-        }
+        const info = classifyMsoNumberFormat(val);
+        forceMsoText = info.forceMsoText;
+        if (info.numberFormat !== undefined) numberFormat = info.numberFormat;
+        if (info.numberFormatCode !== undefined) numberFormatCode = info.numberFormatCode;
+        else if (info.numberFormat !== undefined) numberFormatCode = undefined;
         break;
       }
       case 'font-family': {
@@ -944,11 +1093,17 @@ function parseInlineStyle(
       case 'font-weight': {
         const lw = val.toLowerCase();
         if (lw === 'bold' || lw === 'bolder' || Number(lw) >= 600) bold = true;
+        else if (lw === 'normal' || (Number.isFinite(Number(lw)) && Number(lw) > 0 && Number(lw) < 600)) {
+          if (bold !== undefined) bold = false;
+        }
         break;
       }
       case 'font-style': {
-        if (val.toLowerCase().includes('italic') || val.toLowerCase().includes('oblique')) {
+        const lw = val.toLowerCase();
+        if (lw.includes('italic') || lw.includes('oblique')) {
           italic = true;
+        } else if (lw === 'normal' && italic !== undefined) {
+          italic = false;
         }
         break;
       }
@@ -957,12 +1112,24 @@ function parseInlineStyle(
         const lw = val.toLowerCase();
         if (lw.includes('underline')) underline = true;
         if (lw.includes('line-through')) strike = true;
+        if (lw === 'none') {
+          if (underline !== undefined) underline = false;
+          if (strike !== undefined) strike = false;
+        }
+        break;
+      }
+      case 'text-underline-style': {
+        const lw = val.toLowerCase();
+        if (lw === 'none') {
+          if (underline !== undefined) underline = false;
+        } else if (lw.includes('single') || lw.includes('double')) {
+          underline = true;
+        }
         break;
       }
       case 'background':
       case 'background-color': {
-        const colorMatch = /(#[0-9a-f]{3,8}|rgba?\([^)]+\))/i.exec(val);
-        const hex = normalizeColorHex(colorMatch ? colorMatch[1] : val);
+        const hex = extractBackgroundColor(val);
         if (hex) bgColor = hex;
         break;
       }
@@ -974,6 +1141,7 @@ function parseInlineStyle(
       case 'text-align': {
         const lw = val.toLowerCase();
         if (lw === 'left' || lw === 'center' || lw === 'right') hAlign = lw;
+        else if (lw === 'general') hAlign = 'general';
         break;
       }
       case 'vertical-align': {
@@ -984,6 +1152,7 @@ function parseInlineStyle(
       case 'white-space': {
         const lw = val.toLowerCase();
         if (lw === 'normal' || lw === 'pre-wrap' || lw === 'pre-line') wrap = true;
+        else if (lw === 'nowrap' && wrap !== undefined) wrap = false;
         break;
       }
       case 'border': {
@@ -1025,6 +1194,7 @@ function parseInlineStyle(
     vAlign !== undefined ||
     wrap !== undefined ||
     numberFormat !== undefined ||
+    numberFormatCode !== undefined ||
     hasBorders;
 
   if (!hasAny) {
@@ -1044,6 +1214,7 @@ function parseInlineStyle(
     ...(vAlign !== undefined ? { vAlign } : {}),
     ...(wrap !== undefined ? { wrap } : {}),
     ...(numberFormat !== undefined ? { numberFormat } : {}),
+    ...(numberFormatCode !== undefined ? { numberFormatCode } : {}),
     ...(hasBorders
       ? {
           borders: {
@@ -1057,6 +1228,120 @@ function parseInlineStyle(
   };
 
   return { style, forceMsoText };
+}
+
+interface ParsedCurrencyValue {
+  readonly value: number;
+  readonly symbol: string;
+  readonly hasDecimals: boolean;
+}
+
+const CURRENCY_SYMBOLS = new Set(['$', '€', '£', '¥', '₫', '₩', '₹']);
+
+function isWhitespaceChar(ch: string): boolean {
+  return (
+    ch === ' ' ||
+    ch === '\t' ||
+    ch === '\u00a0' ||
+    ch === '\r' ||
+    ch === '\n' ||
+    ch.trim().length === 0
+  );
+}
+
+function tryParseLocaleCurrency(
+  text: string,
+  locale: SupportedLocaleId,
+): ParsedCurrencyValue | null {
+  const trimmed = text.trim();
+  if (trimmed.length < 2) return null;
+
+  let negative = false;
+  let body = trimmed;
+  if (body.startsWith('(') && body.endsWith(')')) {
+    negative = true;
+    body = body.slice(1, -1).trim();
+    if (body.length < 2) return null;
+  }
+
+  let symbol = '';
+  let numPart = '';
+
+  // Linear scan without backtracking regexes:
+  // 1. Prefix currency symbol: `[+-]? <ws>* <symbol> <ws>* [+-]? <ws>* <numPart>`
+  let idx = 0;
+  let s1 = '';
+  if (body[idx] === '+' || body[idx] === '-') {
+    s1 = body[idx]!;
+    idx++;
+    while (idx < body.length && isWhitespaceChar(body[idx]!)) idx++;
+  }
+  if (idx < body.length && CURRENCY_SYMBOLS.has(body[idx]!)) {
+    symbol = body[idx]!;
+    idx++;
+    while (idx < body.length && isWhitespaceChar(body[idx]!)) idx++;
+    let s2 = '';
+    if (idx < body.length && (body[idx] === '+' || body[idx] === '-')) {
+      s2 = body[idx]!;
+      idx++;
+      while (idx < body.length && isWhitespaceChar(body[idx]!)) idx++;
+    }
+    if (s1 && s2) return null;
+    if (s1 === '-' || s2 === '-') negative = !negative;
+    numPart = body.slice(idx).trim();
+  } else {
+    // 2. Suffix currency symbol: `[+-]? <ws>* <numPart> <ws>* <symbol>`
+    const lastCh = body[body.length - 1]!;
+    if (!CURRENCY_SYMBOLS.has(lastCh)) return null;
+    symbol = lastCh;
+    let start = 0;
+    if (body[0] === '-') {
+      negative = !negative;
+      start = 1;
+    } else if (body[0] === '+') {
+      start = 1;
+    }
+    numPart = body.slice(start, body.length - 1).trim();
+  }
+
+  if (
+    numPart.length === 0 ||
+    numPart.endsWith('%') ||
+    numPart.startsWith('+') ||
+    numPart.startsWith('-') ||
+    hasSignificantLeadingZero(numPart)
+  ) {
+    return null;
+  }
+
+  // Try the active source locale first; for `$`/`£`, fall back to en-US if source locale fails
+  // (e.g. pasting "$1,250.50" or "$1,250" from US Excel into a vi-VN sheet).
+  let parsed = tryParseLocaleNumber(numPart, locale, false);
+  let effectiveLocale = locale;
+  if (parsed === null && (symbol === '$' || symbol === '£' || symbol === '¥')) {
+    parsed = tryParseLocaleNumber(numPart, 'en-US', false);
+    effectiveLocale = 'en-US';
+  }
+  if (parsed === null && symbol === '₫') {
+    parsed = tryParseLocaleNumber(numPart, 'vi-VN', false);
+    effectiveLocale = 'vi-VN';
+  }
+  if (parsed === null || parsed.isPercent) return null;
+
+  const decSep = getNumberCulture(effectiveLocale).decimalSep;
+  const hasDecimals = numPart.includes(decSep);
+  const signed = negative ? -Math.abs(parsed.value) : parsed.value;
+  return {
+    value: signed === 0 ? 0 : round15Significant(signed),
+    symbol,
+    hasDecimals,
+  };
+}
+
+function defaultCurrencyFormatCode(symbol: string, hasDecimals: boolean): string {
+  const numPattern = hasDecimals ? '#,##0.00' : '#,##0';
+  if (symbol === '₫') return `${numPattern} "₫"`;
+  return `"${symbol}"${numPattern}`;
 }
 
 function classifyParsedCell(
@@ -1154,6 +1439,31 @@ function classifyParsedCell(
     });
   }
 
+  const parsedCurrency = tryParseLocaleCurrency(rawText, options.sourceLocale);
+  if (parsedCurrency !== null) {
+    const mergedStyle: ClipboardCellStyle = {
+      ...options.style,
+      ...(!options.style?.numberFormat || options.style.numberFormat === 'general'
+        ? { numberFormat: 'currency' }
+        : {}),
+      ...(!options.style?.numberFormatCode
+        ? {
+            numberFormatCode: defaultCurrencyFormatCode(
+              parsedCurrency.symbol,
+              parsedCurrency.hasDecimals,
+            ),
+          }
+        : {}),
+    };
+    return {
+      kind: 'number',
+      value: parsedCurrency.value,
+      inputText: formatNumberForLocale(parsedCurrency.value, options.targetLocale),
+      forceText: false,
+      style: mergedStyle,
+    };
+  }
+
   return withStyle({
     kind: 'text',
     value: rawText,
@@ -1171,30 +1481,67 @@ interface ScannedHtmlTag {
   readonly endIndex: number;
 }
 
+interface HtmlCloseAngleCache {
+  deadStates: Uint8Array | null;
+}
+
 /**
  * Finds the closing `>` of an HTML tag starting at `ltIndex`, ignoring `>` characters
  * inside single-quoted (`'...'`) or double-quoted (`"..."`) attribute values (e.g.
  * `style="mso-number-format:'[>1000]#,##0'"`). Returns `-1` if unclosed at EOF.
+ * Memoizes failed `(index, quoteState)` pairs lazily so adversarial unclosed quotes
+ * always remain O(N) total across the entire document.
  */
-function findHtmlTagCloseAngle(src: string, ltIndex: number): number {
-  let quote: '"' | "'" | null = null;
-  for (let i = ltIndex + 1; i < src.length; i++) {
-    const ch = src[i]!;
-    if (quote !== null) {
-      if (ch === quote) {
-        quote = null;
+function findHtmlTagCloseAngle(
+  src: string,
+  ltIndex: number,
+  cache?: HtmlCloseAngleCache,
+): number {
+  const len = src.length;
+  const dead = cache?.deadStates ?? null;
+  let state = 0; // 0 = none, 1 = '"', 2 = "'"
+  let stopIdx = len;
+  for (let i = ltIndex + 1; i < len; i++) {
+    if (dead !== null && (dead[i]! & (1 << state)) !== 0) {
+      stopIdx = i;
+      break;
+    }
+    const ch = src.charCodeAt(i);
+    if (state === 0) {
+      if (ch === 34) state = 1;
+      else if (ch === 39) state = 2;
+      else if (ch === 62) return i;
+    } else if ((state === 1 && ch === 34) || (state === 2 && ch === 39)) {
+      state = 0;
+    }
+  }
+  if (cache) {
+    let table = cache.deadStates;
+    if (table === null) {
+      table = new Uint8Array(len);
+      cache.deadStates = table;
+    }
+    let markState = 0;
+    for (let i = ltIndex + 1; i < stopIdx; i++) {
+      table[i] = table[i]! | (1 << markState);
+      const ch = src.charCodeAt(i);
+      if (markState === 0) {
+        if (ch === 34) markState = 1;
+        else if (ch === 39) markState = 2;
+      } else if ((markState === 1 && ch === 34) || (markState === 2 && ch === 39)) {
+        markState = 0;
       }
-    } else if (ch === '"' || ch === "'") {
-      quote = ch;
-    } else if (ch === '>') {
-      return i;
     }
   }
   return -1;
 }
 
 /** Parses one HTML tag token at `ltIndex` (`<tag ...>`, `<tag .../>`, or `</tag >`) if valid. */
-function readHtmlTagAt(src: string, ltIndex: number): ScannedHtmlTag | null {
+function readHtmlTagAt(
+  src: string,
+  ltIndex: number,
+  cache?: HtmlCloseAngleCache,
+): ScannedHtmlTag | null {
   const len = src.length;
   if (ltIndex + 1 >= len || src[ltIndex] !== '<') return null;
 
@@ -1234,7 +1581,7 @@ function readHtmlTagAt(src: string, ltIndex: number): ScannedHtmlTag | null {
     return null;
   }
 
-  const gtIndex = findHtmlTagCloseAngle(src, cursor - 1);
+  const gtIndex = findHtmlTagCloseAngle(src, cursor - 1, cache);
   if (gtIndex < 0) return null;
 
   const rawTail = src.slice(cursor, gtIndex);
@@ -1258,6 +1605,132 @@ function readHtmlTagAt(src: string, ltIndex: number): ScannedHtmlTag | null {
   };
 }
 
+function isAsciiTagBoundary(ch: string | undefined): boolean {
+  return (
+    ch === '>' ||
+    ch === '/' ||
+    ch === ' ' ||
+    ch === '\t' ||
+    ch === '\r' ||
+    ch === '\n' ||
+    ch === '\f'
+  );
+}
+
+function matchesTagNameAt(src: string, start: number, tagName: string): boolean {
+  const tagLen = tagName.length;
+  const end = start + tagLen;
+  if (end > src.length) return false;
+  for (let k = 0; k < tagLen; k++) {
+    let c = src.charCodeAt(start + k);
+    if (c >= 65 && c <= 90) c += 32;
+    if (c !== tagName.charCodeAt(k)) return false;
+  }
+  return isAsciiTagBoundary(src[end]);
+}
+
+/**
+ * Linearly locates the matching closing tag `</tagName...>` inside raw/inert block content
+ * (e.g. `<style>`, `<script>`, `<noscript>`) without invoking quote-aware tag scanning on
+ * arbitrary `<` characters inside the raw text.
+ */
+function findRawBlockCloseTag(
+  src: string,
+  fromIndex: number,
+  tagName: string,
+): { readonly startIndex: number; readonly endIndex: number } | null {
+  const len = src.length;
+  const tagLen = tagName.length;
+  let pos = fromIndex;
+  while (pos < len) {
+    const lt = src.indexOf('</', pos);
+    if (lt < 0) return null;
+    const nameStart = lt + 2;
+    if (matchesTagNameAt(src, nameStart, tagName)) {
+      const gt = src.indexOf('>', nameStart + tagLen);
+      if (gt < 0) return null;
+      return { startIndex: lt, endIndex: gt + 1 };
+    }
+    pos = lt + 2;
+  }
+  return null;
+}
+
+/**
+ * Linearly locates the matching closing tag for an inert block. Unlike rawtext elements
+ * (`<script>`, `<style>`, `<noscript>`), HTML `<template>` blocks can nest, so we track nesting
+ * depth while skipping comments and rawtext `<script>`/`<style>` blocks inside `<template>`.
+ */
+function findInertBlockCloseTag(
+  src: string,
+  fromIndex: number,
+  tagName: string,
+  cache: HtmlCloseAngleCache,
+): { readonly startIndex: number; readonly endIndex: number } | null {
+  if (tagName !== 'template') {
+    return findRawBlockCloseTag(src, fromIndex, tagName);
+  }
+  const len = src.length;
+  const tagLen = tagName.length;
+  let pos = fromIndex;
+  let depth = 1;
+
+  while (pos < len) {
+    const lt = src.indexOf('<', pos);
+    if (lt < 0) return null;
+
+    if (src.startsWith('<!--', lt)) {
+      const closeComment = src.indexOf('-->', lt + 4);
+      if (closeComment < 0) return null;
+      pos = closeComment + 3;
+      continue;
+    }
+
+    if (src[lt + 1] === '/') {
+      const nameStart = lt + 2;
+      if (matchesTagNameAt(src, nameStart, tagName)) {
+        const gt = src.indexOf('>', nameStart + tagLen);
+        if (gt < 0) return null;
+        depth--;
+        if (depth === 0) {
+          return { startIndex: lt, endIndex: gt + 1 };
+        }
+        pos = gt + 1;
+        continue;
+      }
+      pos = lt + 2;
+      continue;
+    }
+
+    if (matchesTagNameAt(src, lt + 1, tagName)) {
+      const openTag = readHtmlTagAt(src, lt, cache);
+      if (openTag) {
+        if (!openTag.isClosing && !openTag.isSelfClosing) {
+          depth++;
+        }
+        pos = openTag.endIndex;
+        continue;
+      }
+      pos = lt + 1;
+      continue;
+    }
+
+    if (matchesTagNameAt(src, lt + 1, 'script') || matchesTagNameAt(src, lt + 1, 'style')) {
+      const rawTag = readHtmlTagAt(src, lt, cache);
+      if (rawTag && !rawTag.isClosing && !rawTag.isSelfClosing) {
+        const closeRaw = findRawBlockCloseTag(src, rawTag.endIndex, rawTag.tagName);
+        if (!closeRaw) return null;
+        pos = closeRaw.endIndex;
+        continue;
+      }
+    }
+
+    pos = lt + 1;
+  }
+
+  return null;
+}
+
 const INERT_BLOCK_TAGS = new Set([
   'script',
   'style',
@@ -1270,16 +1743,55 @@ const INERT_BLOCK_TAGS = new Set([
   'svg',
 ]);
 
+const NON_STYLE_INERT_TAGS = new Set([
+  'script',
+  'template',
+  'noscript',
+  'xml',
+  'iframe',
+  'object',
+  'svg',
+  'textarea',
+  'title',
+]);
+
 const INERT_VOID_TAGS = new Set(['meta', 'link', 'base']);
+
+const SUPPORTED_STYLE_PROPS = new Set([
+  'mso-number-format',
+  'font-family',
+  'font-size',
+  'font-weight',
+  'font-style',
+  'text-decoration',
+  'text-decoration-line',
+  'text-underline-style',
+  'background',
+  'background-color',
+  'color',
+  'text-align',
+  'vertical-align',
+  'white-space',
+  'border',
+  'border-top',
+  'border-right',
+  'border-bottom',
+  'border-left',
+]);
+
+const MAX_STYLESHEET_CLASSES = 4_096;
+const MAX_CLASSES_PER_CELL = 32;
+const MAX_STYLE_PROP_VALUE_LEN = 512;
 
 /**
  * Strips comments and dangerous/metadata HTML blocks (`<script>...</script >`, `<style>...</style >`,
- * `<head>`, `<xml>`, `<meta>`, `<link>`) using quote-aware tag scanning (TD3).
+ * `<head>`, `<xml>`, `<meta>`, `<link>`) using quote-aware tag scanning (TD3) in linear time.
  */
 function sanitizeClipboardHtml(html: string): string {
   let out = '';
   let i = 0;
   const len = html.length;
+  const cache: HtmlCloseAngleCache = { deadStates: null };
 
   while (i < len) {
     const lt = html.indexOf('<', i);
@@ -1298,7 +1810,7 @@ function sanitizeClipboardHtml(html: string): string {
       continue;
     }
 
-    const tag = readHtmlTagAt(html, lt);
+    const tag = readHtmlTagAt(html, lt, cache);
     if (!tag) {
       out += '<';
       i = lt + 1;
@@ -1315,22 +1827,10 @@ function sanitizeClipboardHtml(html: string): string {
         i = tag.endIndex;
         continue;
       }
-      // Scan forward for matching closing tag `</tagName` (even with trailing spaces like `</script >`)
-      let searchPos = tag.endIndex;
-      let closedAt = -1;
-      while (searchPos < len) {
-        const nextLt = html.indexOf('<', searchPos);
-        if (nextLt < 0) break;
-        const cand = readHtmlTagAt(html, nextLt);
-        if (cand && cand.isClosing && cand.tagName === tag.tagName) {
-          closedAt = cand.endIndex;
-          break;
-        }
-        searchPos = nextLt + 1;
-      }
+      const closeTag = findInertBlockCloseTag(html, tag.endIndex, tag.tagName, cache);
       // If unclosed `<script>`/`<style>`, drop remainder to EOF so injected `<table>` never leaks!
-      if (closedAt < 0) break;
-      i = closedAt;
+      if (!closeTag) break;
+      i = closeTag.endIndex;
       continue;
     }
 
@@ -1341,10 +1841,323 @@ function sanitizeClipboardHtml(html: string): string {
   return out;
 }
 
+function advanceCssString(css: string, start: number): number {
+  const quote = css[start]!;
+  const len = css.length;
+  let i = start + 1;
+  while (i < len) {
+    const ch = css[i]!;
+    if (ch === '\\') {
+      i += 2;
+      continue;
+    }
+    if (ch === quote || ch === '\n' || ch === '\r') {
+      return i + 1;
+    }
+    i++;
+  }
+  return len;
+}
+
+function advanceCssComment(css: string, start: number): number {
+  const end = css.indexOf('*/', start + 2);
+  return end < 0 ? css.length : end + 2;
+}
+
+function skipCssAtRule(css: string, start: number): number {
+  const len = css.length;
+  let i = start + 1;
+  let braceDepth = 0;
+  while (i < len) {
+    const ch = css[i]!;
+    if (ch === '"' || ch === "'") {
+      i = advanceCssString(css, i);
+      continue;
+    }
+    if (ch === '/' && css[i + 1] === '*') {
+      i = advanceCssComment(css, i);
+      continue;
+    }
+    if (ch === '{') {
+      braceDepth++;
+      i++;
+      continue;
+    }
+    if (ch === '}') {
+      if (braceDepth > 0) {
+        braceDepth--;
+        i++;
+        if (braceDepth === 0) return i;
+        continue;
+      }
+      return i + 1;
+    }
+    if (ch === ';' && braceDepth === 0) {
+      return i + 1;
+    }
+    i++;
+  }
+  return len;
+}
+
+/**
+ * Linear CSS top-level qualified rule scanner. Respects quoted strings (`"..."`/`'...'`),
+ * CSS comments, HTML CDO/CDC markers (`<!--`/`-->`), and skips `@media print` and all
+ * nested/statement at-rules cleanly.
+ */
+function scanCssTopLevelRules(
+  css: string,
+  onRule: (selectors: string, body: string) => void,
+): void {
+  const len = css.length;
+  let i = 0;
+
+  while (i < len) {
+    const ch = css[i]!;
+    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n' || ch === '\f') {
+      i++;
+      continue;
+    }
+    if (ch === '/' && css[i + 1] === '*') {
+      i = advanceCssComment(css, i);
+      continue;
+    }
+    if (ch === '<' && css.startsWith('<!--', i)) {
+      i += 4;
+      continue;
+    }
+    if (ch === '-' && css.startsWith('-->', i)) {
+      i += 3;
+      continue;
+    }
+    if (ch === '@') {
+      i = skipCssAtRule(css, i);
+      continue;
+    }
+    if (ch === '}' || ch === ';') {
+      i++;
+      continue;
+    }
+
+    const selParts: string[] = [];
+    let chunkStart = i;
+    let foundOpenBrace = false;
+    while (i < len) {
+      const c = css[i]!;
+      if (c === '"' || c === "'") {
+        i = advanceCssString(css, i);
+        continue;
+      }
+      if (c === '/' && css[i + 1] === '*') {
+        if (i > chunkStart) selParts.push(css.slice(chunkStart, i));
+        i = advanceCssComment(css, i);
+        chunkStart = i;
+        continue;
+      }
+      if (c === '<' && css.startsWith('<!--', i)) {
+        if (i > chunkStart) selParts.push(css.slice(chunkStart, i));
+        i += 4;
+        chunkStart = i;
+        continue;
+      }
+      if (c === '-' && css.startsWith('-->', i)) {
+        if (i > chunkStart) selParts.push(css.slice(chunkStart, i));
+        i += 3;
+        chunkStart = i;
+        continue;
+      }
+      if (c === '{') {
+        if (i > chunkStart) selParts.push(css.slice(chunkStart, i));
+        foundOpenBrace = true;
+        i++;
+        break;
+      }
+      if (c === ';' || c === '}') {
+        i++;
+        break;
+      }
+      i++;
+    }
+    if (!foundOpenBrace) {
+      continue;
+    }
+
+    const bodyParts: string[] = [];
+    let bodyChunkStart = i;
+    let depth = 1;
+    while (i < len && depth > 0) {
+      const c = css[i]!;
+      if (c === '"' || c === "'") {
+        i = advanceCssString(css, i);
+        continue;
+      }
+      if (c === '/' && css[i + 1] === '*') {
+        if (i > bodyChunkStart) bodyParts.push(css.slice(bodyChunkStart, i));
+        bodyParts.push(' ');
+        i = advanceCssComment(css, i);
+        bodyChunkStart = i;
+        continue;
+      }
+      if (c === '{') {
+        depth++;
+        i++;
+        continue;
+      }
+      if (c === '}') {
+        depth--;
+        if (depth === 0) {
+          if (i > bodyChunkStart) bodyParts.push(css.slice(bodyChunkStart, i));
+          i++;
+          break;
+        }
+        i++;
+        continue;
+      }
+      i++;
+    }
+    if (depth > 0) {
+      continue;
+    }
+
+    const selectors = selParts.join('').trim();
+    const body = bodyParts.join('').trim();
+    if (selectors && body) {
+      onRule(selectors, body);
+    }
+  }
+}
+
+interface ExtractedStylesheetInfo {
+  readonly classRules: Map<string, string>;
+  readonly detectedLocale?: SupportedLocaleId;
+}
+
+/**
+ * Extracts CSS class declarations (e.g. `.xl65 { ... }` inside `<style><!-- ... --></style>`)
+ * and Excel decimal/thousand separator hints BEFORE `sanitizeClipboardHtml` removes `<style>`.
+ * Pure linear string parsing; skips `<script>`/`<template>`/`<noscript>` and never evaluates markup.
+ */
+function extractStyleSheetClasses(html: string): ExtractedStylesheetInfo {
+  const classPropMaps = new Map<string, Map<string, string>>();
+  let detectedLocale: SupportedLocaleId | undefined;
+  let i = 0;
+  const len = html.length;
+  const cache: HtmlCloseAngleCache = { deadStates: null };
+
+  while (i < len) {
+    const lt = html.indexOf('<', i);
+    if (lt < 0) break;
+
+    if (html.startsWith('<!--', lt)) {
+      const closeComment = html.indexOf('-->', lt + 4);
+      if (closeComment < 0) break;
+      i = closeComment + 3;
+      continue;
+    }
+
+    const tag = readHtmlTagAt(html, lt, cache);
+    if (!tag) {
+      i = lt + 1;
+      continue;
+    }
+
+    if (!tag.isClosing && !tag.isSelfClosing && NON_STYLE_INERT_TAGS.has(tag.tagName)) {
+      const closeTag = findInertBlockCloseTag(html, tag.endIndex, tag.tagName, cache);
+      if (!closeTag) break;
+      i = closeTag.endIndex;
+      continue;
+    }
+
+    if (!tag.isClosing && tag.tagName === 'style' && !tag.isSelfClosing) {
+      const closeTag = findRawBlockCloseTag(html, tag.endIndex, 'style');
+      if (!closeTag) break;
+
+      const rawCss = html.slice(tag.endIndex, closeTag.startIndex);
+
+      scanCssTopLevelRules(rawCss, (selectors, body) => {
+        const declarations = splitCssDeclarations(body);
+
+        if (detectedLocale === undefined) {
+          let dec: string | undefined;
+          let grp: string | undefined;
+          for (const decl of declarations) {
+            const colon = decl.indexOf(':');
+            if (colon <= 0) continue;
+            const prop = decl.slice(0, colon).trim().toLowerCase();
+            if (prop === 'mso-displayed-decimal-separator') {
+              dec = unescapeCssString(decl.slice(colon + 1));
+            } else if (prop === 'mso-displayed-thousand-separator') {
+              grp = unescapeCssString(decl.slice(colon + 1));
+            }
+          }
+          if (dec !== undefined) {
+            const g = grp ?? '';
+            if (dec === '.' && (g === ',' || g === '')) detectedLocale = 'en-US';
+            else if (dec === ',' && (g === '.' || g === '')) detectedLocale = 'vi-VN';
+          }
+        }
+
+        const matchedClasses: string[] = [];
+        for (const rawSel of selectors.split(',')) {
+          const sel = rawSel.trim();
+          const clsMatch = /^(?:(?:td|th)\s*)?\.([a-zA-Z_-][a-zA-Z0-9_-]*)$/.exec(sel);
+          if (!clsMatch) continue;
+          matchedClasses.push(clsMatch[1]!.toLowerCase());
+        }
+        if (matchedClasses.length === 0) return;
+
+        // Compact & deduplicate only supported cell-style declarations once per rule
+        const ruleProps = new Map<string, string>();
+        for (const decl of declarations) {
+          const colon = decl.indexOf(':');
+          if (colon <= 0) continue;
+          const prop = decl.slice(0, colon).trim().toLowerCase();
+          if (!SUPPORTED_STYLE_PROPS.has(prop)) continue;
+          const val = decl.slice(colon + 1).trim();
+          if (!val || val.length > MAX_STYLE_PROP_VALUE_LEN) continue;
+          ruleProps.delete(prop);
+          ruleProps.set(prop, val);
+        }
+        if (ruleProps.size === 0) return;
+
+        for (const clsName of matchedClasses) {
+          let existing = classPropMaps.get(clsName);
+          if (!existing) {
+            if (classPropMaps.size >= MAX_STYLESHEET_CLASSES) continue;
+            existing = new Map<string, string>();
+            classPropMaps.set(clsName, existing);
+          }
+          for (const [prop, val] of ruleProps) {
+            existing.delete(prop);
+            existing.set(prop, val);
+          }
+        }
+      });
+
+      i = closeTag.endIndex;
+      continue;
+    }
+
+    i = tag.endIndex;
+  }
+
+  const classRules = new Map<string, string>();
+  for (const [clsName, props] of classPropMaps) {
+    if (props.size === 0) continue;
+    classRules.set(
+      clsName,
+      Array.from(props, ([prop, val]) => `${prop}:${val}`).join(';'),
+    );
+  }
+
+  return detectedLocale ? { classRules, detectedLocale } : { classRules };
+}
+
 function stripCellHtmlToText(inner: string): string {
   let out = '';
   let i = 0;
   const len = inner.length;
+  const cache: HtmlCloseAngleCache = { deadStates: null };
 
   while (i < len) {
     const lt = inner.indexOf('<', i);
@@ -1355,7 +2168,7 @@ function stripCellHtmlToText(inner: string): string {
     if (lt > i) {
       out += inner.slice(i, lt);
     }
-    const tag = readHtmlTagAt(inner, lt);
+    const tag = readHtmlTagAt(inner, lt, cache);
     if (!tag) {
       out += '<';
       i = lt + 1;
@@ -1363,6 +2176,18 @@ function stripCellHtmlToText(inner: string): string {
     }
     if (!tag.isClosing && tag.tagName === 'br') {
       out += '\n';
+      // Excel Desktop pretty-prints multiline HTML as `Line 1<br>\r\n    Line 2`.
+      // Consume the source line break and indentation immediately following `<br>`.
+      let next = tag.endIndex;
+      if (inner[next] === '\r' && inner[next + 1] === '\n') next += 2;
+      else if (inner[next] === '\n' || inner[next] === '\r') next += 1;
+      if (next > tag.endIndex) {
+        while (next < len && (inner[next] === ' ' || inner[next] === '\t')) {
+          next++;
+        }
+      }
+      i = next;
+      continue;
     }
     i = tag.endIndex;
   }
@@ -1388,11 +2213,12 @@ function extractFirstHtmlTable(cleanedHtml: string): ExtractedHtmlTable | null {
   let tableContentEnd = -1;
   let tableDepth = 0;
   let tableAttrs = '';
+  const outerCache: HtmlCloseAngleCache = { deadStates: null };
 
   while (i < len) {
     const lt = cleanedHtml.indexOf('<', i);
     if (lt < 0) break;
-    const tag = readHtmlTagAt(cleanedHtml, lt);
+    const tag = readHtmlTagAt(cleanedHtml, lt, outerCache);
     if (!tag) {
       i = lt + 1;
       continue;
@@ -1428,6 +2254,7 @@ function extractFirstHtmlTable(cleanedHtml: string): ExtractedHtmlTable | null {
   let openCell: { tagName: 'td' | 'th'; attrText: string; innerStart: number } | null = null;
   let nestedTableDepth = 0;
   let pos = 0;
+  const bodyCache: HtmlCloseAngleCache = { deadStates: null };
 
   const flushOpenCell = (endIdx: number): void => {
     if (openCell && curRow) {
@@ -1443,7 +2270,7 @@ function extractFirstHtmlTable(cleanedHtml: string): ExtractedHtmlTable | null {
   while (pos < tableBody.length) {
     const lt = tableBody.indexOf('<', pos);
     if (lt < 0) break;
-    const tag = readHtmlTagAt(tableBody, lt);
+    const tag = readHtmlTagAt(tableBody, lt, bodyCache);
     if (!tag) {
       pos = lt + 1;
       continue;
@@ -1512,7 +2339,8 @@ export function parseHtmlClipboard(
   html: string,
   options: ClipboardParseOptions = {},
 ): ParsedClipboardGrid | null {
-  const sourceLocale = options.sourceLocale ?? 'vi-VN';
+  const styleSheet = extractStyleSheetClasses(html);
+  const sourceLocale = styleSheet.detectedLocale ?? options.sourceLocale ?? 'vi-VN';
   const targetLocale = options.targetLocale ?? 'vi-VN';
 
   const cleaned = sanitizeClipboardHtml(html);
@@ -1546,7 +2374,25 @@ export function parseHtmlClipboard(
       const rowSpan = Math.min(10_000, Math.max(1, parseInt(attrs['rowspan'] ?? '1', 10) || 1));
       const colSpan = Math.min(1_000, Math.max(1, parseInt(attrs['colspan'] ?? '1', 10) || 1));
 
-      const parsedStyleInfo = parseInlineStyle(attrs['style']);
+      const cssParts: string[] = [];
+      if (attrs['class']) {
+        const seenClasses = new Set<string>();
+        for (const rawCls of attrs['class'].trim().split(/\s+/)) {
+          const cls = rawCls.toLowerCase();
+          if (!cls || seenClasses.has(cls)) continue;
+          seenClasses.add(cls);
+          const decl = styleSheet.classRules.get(cls);
+          if (decl) {
+            cssParts.push(decl);
+            if (cssParts.length >= MAX_CLASSES_PER_CELL) break;
+          }
+        }
+      }
+      if (attrs['style']) {
+        cssParts.push(attrs['style']);
+      }
+      const combinedCss = cssParts.length > 0 ? cssParts.join(';') : undefined;
+      const parsedStyleInfo = parseInlineStyle(combinedCss);
       const numberFormat = attrs['data-rs-fmt'];
       const extraStyle: ClipboardCellStyle = {
         ...(tagName === 'th' && parsedStyleInfo.style?.bold === undefined ? { bold: true } : {}),

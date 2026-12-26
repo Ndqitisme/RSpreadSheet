@@ -1,4 +1,10 @@
-/** The desktop application: unsaved changes and crash recovery. Licensed under MIT OR Apache-2.0. */
+/**
+ * The desktop application: unsaved changes and crash recovery.
+ *
+ * Runs the debug binary (`target/debug/rspreadsheet.exe`); build with
+ * `cargo build -p rspreadsheet-desktop` before running.
+ * Licensed under MIT OR Apache-2.0.
+ */
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import test from 'node:test';
@@ -8,7 +14,7 @@ import { dataDir, startApp } from './app.mjs';
 const exe = fileURLToPath(new URL('../../target/debug/rspreadsheet.exe', import.meta.url));
 
 test('an edit marks the workbook as unsaved and survives a crash', async (t) => {
-  assert.ok(existsSync(exe), 'run `cargo build -p rspreadsheet-desktop` first');
+  assert.ok(existsSync(exe), 'run `cargo build -p rspreadsheet-desktop` first (expects target/debug/rspreadsheet.exe)');
   const data = dataDir('desktop');
   const s = await startApp(t, `"${exe}"`, data);
   await s.page.waitForTimeout(500);

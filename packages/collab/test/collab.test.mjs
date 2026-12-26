@@ -2938,3 +2938,200 @@ test('[V2-R2] IndexedDbOpStore closes orphaned IDBDatabase handle when onsuccess
   assert.equal(activeDb.closeCalls, 1);
 });
 
+test('Regression #30 #16: LanCollabClient immediately rejects connect() on FRAME_TOO_LARGE during handshake without reconnecting', async (t) => {
+  const sockets = [];
+  const wsFactory = (url) => {
+    const ws = {
+      url,
+      readyState: 0,
+      binaryType: 'arraybuffer',
+      onopen: null,
+      onmessage: null,
+      onerror: null,
+      onclose: null,
+      send() {},
+      close() {
+        if (this.readyState === 3) return;
+        this.readyState = 3;
+        this.onclose?.({ code: 1000, reason: '', wasClean: true });
+      },
+      emitOpen() {
+        this.readyState = 1;
+        this.onopen?.({ type: 'open' });
+      },
+      emitMessage(bytes) {
+        this.onmessage?.({ data: bytes.slice().buffer });
+      },
+    };
+    sockets.push(ws);
+    return ws;
+  };
+  const errors = [];
+  const states = [];
+  const client = new LanCollabClient(
+    {
+      endpointUrl: 'ws://127.0.0.1:7878/ws',
+      roomId: 'room-oversized-welcome',
+      displayName: 'Peer',
+      auth: { kind: 'pin', token: '123456' },
+      reconnect: { enabled: true, initialDelayMs: 10, maxDelayMs: 20, maxAttempts: 5 },
+    },
+    {
+      webSocketFactory: wsFactory,
+      maxFrameBytes: 64,
+      handshakeTimeoutMs: 5_000,
+    },
+  );
+  t.after(async () => {
+    await client.dispose();
+  });
+
+  client.subscribe({
+    onStateChange: (st) => states.push(st),
+    onError: (err) => errors.push(err),
+  });
+
+  const connectPromise = client.connect(new Uint8Array(0));
+  const ws = sockets[0];
+  assert.ok(ws, 'first socket should open');
+  ws.emitOpen();
+
+  // Send a valid SERVER_WELCOME frame that is larger than the client's 64-byte maxFrameBytes.
+  const bigWelcome = encodeRswsFrame({
+    type: RswsFrameType.ServerWelcome,
+    assignedPeerId: 1,
+    colorSlot: 0,
+    missingDelta: new Uint8Array(128).fill(7),
+    activePeers: [],
+  });
+  ws.emitMessage(bigWelcome);
+
+  await assert.rejects(
+    () => connectPromise,
+    (err) => err instanceof RswsProtocolError && err.code === 'FRAME_TOO_LARGE',
+  );
+  assert.equal(client.state, 'error');
+  assert.equal(sockets.length, 1, 'must NOT open reconnect sockets after non-retryable handshake FRAME_TOO_LARGE');
+  assert.ok(errors.some((e) => e.code === RswsErrorCode.FrameTooLarge && e.retryable === false));
+  assert.ok(!states.includes('reconnecting'), `unexpected reconnecting state: ${states.join(',')}`);
+});
+
+test('Regression #48 #6: non-binary text frame or CLIENT_HELLO before SERVER_WELCOME aborts handshake immediately without reconnect loop', async (t) => {
+  const createRawSocketFactory = (sockets) => (url) => {
+    const ws = {
+      url,
+      readyState: 0,
+      binaryType: 'arraybuffer',
+      onopen: null,
+      onmessage: null,
+      onerror: null,
+      onclose: null,
+      send() {},
+      close() {
+        if (this.readyState === 3) return;
+        this.readyState = 3;
+        this.onclose?.({ code: 1000, reason: '', wasClean: true });
+      },
+      emitOpen() {
+        this.readyState = 1;
+        this.onopen?.({ type: 'open' });
+      },
+      emitRaw(data) {
+        this.onmessage?.({ data });
+      },
+    };
+    sockets.push(ws);
+    return ws;
+  };
+
+  // Case A: proxy / server sends a non-binary text message before SERVER_WELCOME
+  const textSockets = [];
+  const textErrors = [];
+  const textStates = [];
+  const textClient = new LanCollabClient(
+    {
+      endpointUrl: 'ws://127.0.0.1:7878/ws',
+      roomId: 'room-text-frame',
+      displayName: 'Peer',
+      auth: { kind: 'pin', token: '123456' },
+      reconnect: { enabled: true, initialDelayMs: 10, maxDelayMs: 20, maxAttempts: 3 },
+    },
+    {
+      webSocketFactory: createRawSocketFactory(textSockets),
+      handshakeTimeoutMs: 5_000,
+    },
+  );
+  t.after(async () => {
+    await textClient.dispose();
+  });
+  textClient.subscribe({
+    onStateChange: (st) => textStates.push(st),
+    onError: (err) => textErrors.push(err),
+  });
+
+  const t0 = performance.now();
+  const textConnect = textClient.connect(new Uint8Array(0));
+  textSockets[0].emitOpen();
+  textSockets[0].emitRaw('HTTP 403 proxy text error');
+
+  await assert.rejects(() => textConnect, /binary|string/i);
+  const textElapsed = performance.now() - t0;
+  assert.ok(textElapsed < 1_000, `Expected immediate rejection, took ${textElapsed.toFixed(1)}ms`);
+  assert.equal(textClient.state, 'error');
+  await waitMs(60);
+  assert.equal(textSockets.length, 1, 'Must NOT reconnect after non-binary handshake message');
+  assert.equal(textErrors.length, 1);
+  assert.equal(textErrors[0].code, RswsErrorCode.MalformedFrame);
+  assert.equal(textErrors[0].retryable, false);
+  assert.ok(!textStates.includes('reconnecting'));
+
+  // Case B: server echoes CLIENT_HELLO before SERVER_WELCOME
+  const helloSockets = [];
+  const helloErrors = [];
+  const helloStates = [];
+  const helloClient = new LanCollabClient(
+    {
+      endpointUrl: 'ws://127.0.0.1:7878/ws',
+      roomId: 'room-client-hello-echo',
+      displayName: 'Peer',
+      auth: { kind: 'pin', token: '123456' },
+      reconnect: { enabled: true, initialDelayMs: 10, maxDelayMs: 20, maxAttempts: 3 },
+    },
+    {
+      webSocketFactory: createRawSocketFactory(helloSockets),
+      handshakeTimeoutMs: 5_000,
+    },
+  );
+  t.after(async () => {
+    await helloClient.dispose();
+  });
+  helloClient.subscribe({
+    onStateChange: (st) => helloStates.push(st),
+    onError: (err) => helloErrors.push(err),
+  });
+
+  const helloConnect = helloClient.connect(new Uint8Array(0));
+  helloSockets[0].emitOpen();
+  const bogusHello = encodeRswsFrame({
+    type: RswsFrameType.ClientHello,
+    protocolVersion: RSWS_PROTOCOL_VERSION,
+    roomId: 'room-client-hello-echo',
+    authTokenOrPin: '',
+    stateVector: new Uint8Array(0),
+    displayName: 'Rogue',
+  });
+  helloSockets[0].emitRaw(bogusHello.slice().buffer);
+
+  await assert.rejects(
+    () => helloConnect,
+    (err) => err instanceof RswsProtocolError && /CLIENT_HELLO/.test(err.message),
+  );
+  assert.equal(helloClient.state, 'error');
+  await waitMs(60);
+  assert.equal(helloSockets.length, 1, 'Must NOT reconnect after unexpected CLIENT_HELLO before SERVER_WELCOME');
+  assert.equal(helloErrors.length, 1);
+  assert.equal(helloErrors[0].code, RswsErrorCode.MalformedFrame);
+  assert.equal(helloErrors[0].retryable, false);
+  assert.ok(!helloStates.includes('reconnecting'));
+});
+

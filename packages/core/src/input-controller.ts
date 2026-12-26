@@ -409,6 +409,7 @@ export class SpreadsheetInputController {
   private editOpeningText = '';
   private editOpenedByTyping = false;
   private editDirty = false;
+  private editNeedsWrap = false;
   private composing = false;
   private compositionJustEnded = false;
 
@@ -510,6 +511,12 @@ export class SpreadsheetInputController {
     this.backend = backend;
     this.syncSelectionToBackend();
     this.repositionTextareaMirror();
+  }
+
+  /** Refreshes locale-sensitive ARIA announcements and empty selection labels after a dynamic locale change. */
+  refreshLocale(): void {
+    this.syncSelectionToBackend();
+    this.updateAriaAnnouncement();
   }
 
   /* --------------------------------------------------------------------------
@@ -704,6 +711,7 @@ export class SpreadsheetInputController {
     this.editOpenedByTyping = Boolean(options.byTyping);
     this.editOpeningText = snap.editText;
     this.editDirty = Boolean(options.byTyping);
+    this.editNeedsWrap = false;
 
     if (options.initialText !== undefined) {
       this.textarea.value = options.initialText;
@@ -740,6 +748,7 @@ export class SpreadsheetInputController {
     } else {
       this.textarea.value = nextText;
       this.editDirty = true;
+      this.repositionTextareaMirror();
       this.callbacks.onEditDraftChange?.(this.textarea.value, true);
     }
   }
@@ -793,19 +802,28 @@ export class SpreadsheetInputController {
     const coord = this.editCoord;
     const sheetIdx = this.editSheetIdx;
     const shouldWrite = this.hasDraft;
+    const needsWrap = this.editNeedsWrap;
 
     this.editing = false;
     this.editCoord = null;
     this.editDirty = false;
     this.editOpenedByTyping = false;
+    this.editNeedsWrap = false;
     this.textarea.value = '';
     this.repositionTextareaMirror();
 
     if (shouldWrite) {
-      this.edit((b) => {
-        b.setCellInput(sheetIdx, coord.row, coord.col, finalValue, Date.now());
-        this.callbacks.onCommitCell?.(coord, finalValue);
-      });
+      const enableWrap = needsWrap || finalValue.includes('\n');
+      this.edit((b) =>
+        b.batch(() => {
+          b.setCellInput(sheetIdx, coord.row, coord.col, finalValue, Date.now());
+          if (enableWrap) {
+            const cell = { startRow: coord.row, startCol: coord.col, endRow: coord.row, endCol: coord.col };
+            b.setRangeStyle(sheetIdx, cell, { wrap: true }, Date.now());
+          }
+          this.callbacks.onCommitCell?.(coord, finalValue);
+        }),
+      );
     }
     this.callbacks.onEditDraftChange?.('', false);
     this.updateAriaAnnouncement();
@@ -820,6 +838,7 @@ export class SpreadsheetInputController {
     this.editCoord = null;
     this.editDirty = false;
     this.editOpenedByTyping = false;
+    this.editNeedsWrap = false;
     this.textarea.value = '';
     this.repositionTextareaMirror();
     this.callbacks.onEditDraftChange?.('', false);
@@ -882,6 +901,7 @@ export class SpreadsheetInputController {
     }
     if (this.editing) {
       this.editDirty = true;
+      this.repositionTextareaMirror();
       this.callbacks.onEditDraftChange?.(this.textarea.value, true);
     }
   }
@@ -913,6 +933,7 @@ export class SpreadsheetInputController {
       dpr: 1,
       zoom: 1,
     };
+    const zoom = vp.zoom ?? 1;
 
     const ac = this.activeCell;
     const merge = this.backend.getMergedRegionAt(sheetIdx, ac.row, ac.col);
@@ -927,9 +948,11 @@ export class SpreadsheetInputController {
     const offY = targetRange.startRow < metrics.frozenRows ? 0 : vp.scrollY;
 
     const rawX =
-      metrics.rowHeaderWidthPx + this.backend.getColOffsetPx(sheetIdx, targetRange.startCol) - offX;
+      (metrics.rowHeaderWidthPx + this.backend.getColOffsetPx(sheetIdx, targetRange.startCol) - offX) *
+      zoom;
     const rawY =
-      metrics.colHeaderHeightPx + this.backend.getRowOffsetPx(sheetIdx, targetRange.startRow) - offY;
+      (metrics.colHeaderHeightPx + this.backend.getRowOffsetPx(sheetIdx, targetRange.startRow) - offY) *
+      zoom;
 
     let cellW = 0;
     for (let c = targetRange.startCol; c <= targetRange.endCol; c++) {
@@ -939,20 +962,28 @@ export class SpreadsheetInputController {
     for (let r = targetRange.startRow; r <= targetRange.endRow; r++) {
       cellH += this.backend.getRowHeightPx(sheetIdx, r);
     }
+    cellW *= zoom;
+    cellH *= zoom;
 
     // Clamp mirror inside visible viewport bounds so OS IME candidate popup stays on-screen
-    const clampedX = clamp(rawX, metrics.rowHeaderWidthPx, Math.max(metrics.rowHeaderWidthPx, vp.viewportWidth - 24));
-    const clampedY = clamp(rawY, metrics.colHeaderHeightPx, Math.max(metrics.colHeaderHeightPx, vp.viewportHeight - 20));
+    const minX = metrics.rowHeaderWidthPx * zoom;
+    const minY = metrics.colHeaderHeightPx * zoom;
+    const clampedX = clamp(rawX, minX, Math.max(minX, vp.viewportWidth - 24));
+    const clampedY = clamp(rawY, minY, Math.max(minY, vp.viewportHeight - 20));
+    const baseHeight = Math.max(22, Math.round(cellH));
 
     st['position'] = 'absolute';
     st['left'] = `${Math.round(clampedX)}px`;
     st['top'] = `${Math.round(clampedY)}px`;
     st['width'] = `${Math.max(48, Math.round(cellW))}px`;
-    st['height'] = `${Math.max(22, Math.round(cellH))}px`;
+    st['height'] = `${baseHeight}px`;
     st['boxSizing'] = 'border-box';
 
     if (this.editing) {
       const tokens = this.renderer?.themeTokens;
+      const lineHeightPx = Math.max(16, Math.round(18 * zoom));
+      const padV = Math.max(2, Math.round(3 * zoom));
+      const padH = Math.max(4, Math.round(6 * zoom));
       st['opacity'] = '1';
       st['pointerEvents'] = 'auto';
       st['zIndex'] = '20';
@@ -960,14 +991,34 @@ export class SpreadsheetInputController {
       st['color'] = tokens ? tokens.cellText : 'var(--rs-text-primary, #22252A)';
       st['border'] = `2px solid ${tokens ? tokens.accent : 'var(--rs-accent, #4295F5)'}`;
       st['outline'] = 'none';
-      st['padding'] = '3px 6px';
+      st['fontSize'] = `${Math.round(12 * zoom * 10) / 10}px`;
+      st['lineHeight'] = `${lineHeightPx}px`;
+      st['padding'] = `${padV}px ${padH}px`;
       st['resize'] = 'none';
-      st['overflow'] = 'hidden';
+
+      const lineCount = this.textarea.value.split('\n').length;
+      const minLinesH =
+        lineCount > 1 ? lineCount * lineHeightPx + padV * 2 + 4 : baseHeight;
+      const scrollH = (this.textarea as { readonly scrollHeight?: number }).scrollHeight;
+      const desiredH = Math.max(
+        baseHeight,
+        minLinesH,
+        typeof scrollH === 'number' && scrollH > 0 ? scrollH + 4 : 0,
+      );
+      const maxAvailableH = Math.max(baseHeight, Math.floor(vp.viewportHeight - clampedY - 4));
+      if (desiredH > maxAvailableH) {
+        st['height'] = `${maxAvailableH}px`;
+        st['overflow'] = 'auto';
+      } else {
+        st['height'] = `${Math.ceil(desiredH)}px`;
+        st['overflow'] = 'hidden';
+      }
     } else {
       // Idle invisible mirror at exact cell coordinates: ready for instant Vietnamese/CJK IME first keystroke!
       st['opacity'] = '0';
       st['pointerEvents'] = 'none';
       st['zIndex'] = '1';
+      st['overflow'] = 'hidden';
     }
     this.callbacks.onActiveCellPlaced?.();
   }
@@ -1019,7 +1070,7 @@ export class SpreadsheetInputController {
         return true;
       }
       if (key === 'Enter' && alt) {
-        // Alt+Enter inserts line break inside cell and enables wrap
+        // Alt+Enter inserts line break inside cell; wrap is applied on commit so Escape leaves the cell untouched
         ev.preventDefault?.();
         const pos = this.textarea.selectionStart;
         const end = this.textarea.selectionEnd;
@@ -1029,11 +1080,8 @@ export class SpreadsheetInputController {
         this.textarea.selectionEnd = pos + 1;
         this.textarea.setSelectionRange?.(pos + 1, pos + 1);
         this.editDirty = true;
-        if (this.editCoord) {
-          const { row, col } = this.editCoord;
-          const cell = { startRow: row, startCol: col, endRow: row, endCol: col };
-          this.edit((b) => b.setRangeStyle(this.editSheetIdx, cell, { wrap: true }));
-        }
+        this.editNeedsWrap = true;
+        this.repositionTextareaMirror();
         this.callbacks.onEditDraftChange?.(this.textarea.value, true);
         return true;
       }
@@ -1177,14 +1225,16 @@ export class SpreadsheetInputController {
           viewportWidth: 800,
           viewportHeight: 500,
           dpr: 1,
+          zoom: 1,
         };
+        const zoom = vp.zoom ?? 1;
         const anchorRow = filterRange.startRow;
         const offX = targetCol < metrics.frozenCols ? 0 : vp.scrollX;
         const offY = anchorRow < metrics.frozenRows ? 0 : vp.scrollY;
-        const cellX = metrics.rowHeaderWidthPx + this.backend.getColOffsetPx(sheetIdx, targetCol) - offX;
-        const cellY = metrics.colHeaderHeightPx + this.backend.getRowOffsetPx(sheetIdx, anchorRow) - offY;
-        const cellW = this.backend.getColWidthPx(sheetIdx, targetCol);
-        const cellH = this.backend.getRowHeightPx(sheetIdx, anchorRow);
+        const cellX = (metrics.rowHeaderWidthPx + this.backend.getColOffsetPx(sheetIdx, targetCol) - offX) * zoom;
+        const cellY = (metrics.colHeaderHeightPx + this.backend.getRowOffsetPx(sheetIdx, anchorRow) - offY) * zoom;
+        const cellW = this.backend.getColWidthPx(sheetIdx, targetCol) * zoom;
+        const cellH = this.backend.getRowHeightPx(sheetIdx, anchorRow) * zoom;
         this.callbacks.onRequestFilterPopup?.(targetCol, {
           x: cellX,
           y: cellY + cellH,
@@ -1224,7 +1274,11 @@ export class SpreadsheetInputController {
     if (key === 'End' && ctrl && !alt) {
       ev.preventDefault?.();
       const last = this.backend.getLastUsedCell(this.backend.getActiveSheetIndex());
-      this.selectCell(last.row, last.col, shift);
+      if (shift) {
+        this.extendSelectionTo(last.row, last.col);
+      } else {
+        this.selectCell(last.row, last.col, false);
+      }
       return true;
     }
 
@@ -1266,17 +1320,19 @@ export class SpreadsheetInputController {
         viewportWidth: 800,
         viewportHeight: 500,
         dpr: 1,
+        zoom: 1,
       };
+      const zoom = vp.zoom ?? 1;
       const offX = this.activeCell.col < metrics.frozenCols ? 0 : vp.scrollX;
       const offY = this.activeCell.row < metrics.frozenRows ? 0 : vp.scrollY;
       const x =
-        metrics.rowHeaderWidthPx + this.backend.getColOffsetPx(sheetIdx, this.activeCell.col) - offX;
+        (metrics.rowHeaderWidthPx + this.backend.getColOffsetPx(sheetIdx, this.activeCell.col) - offX) * zoom;
       const y =
-        metrics.colHeaderHeightPx + this.backend.getRowOffsetPx(sheetIdx, this.activeCell.row) - offY;
+        (metrics.colHeaderHeightPx + this.backend.getRowOffsetPx(sheetIdx, this.activeCell.row) - offY) * zoom;
       this.callbacks.onRequestContextMenu?.({
         target: 'cell',
-        clientX: Math.max(8, x + 20),
-        clientY: Math.max(8, y + 15),
+        clientX: Math.max(8, x + 20 * zoom),
+        clientY: Math.max(8, y + 15 * zoom),
         row: this.activeCell.row,
         col: this.activeCell.col,
       });
@@ -1309,15 +1365,36 @@ export class SpreadsheetInputController {
 
     if (key === 'Home' && this.activeCell) {
       ev.preventDefault?.();
-      if (ctrl) {
-        this.selectCell(0, 0, false);
+      const targetRow = ctrl
+        ? 0
+        : shift
+          ? (this.selectionEnd?.row ?? this.activeCell.row)
+          : this.activeCell.row;
+      if (shift) {
+        this.extendSelectionTo(targetRow, 0);
       } else {
-        this.selectCell(this.activeCell.row, 0, false);
+        this.selectCell(targetRow, 0, false);
       }
       return true;
     }
 
     return false;
+  }
+
+  private extendSelectionTo(row: number, col: number): void {
+    const sheetIdx = this.backend.getActiveSheetIndex();
+    const metrics = this.backend.getSheetMetrics(sheetIdx);
+    const r = clamp(row, 0, metrics.rowCount - 1);
+    const c = clamp(col, 0, metrics.colCount - 1);
+    const ac = this.activeCell ?? this.getTopLeftVisibleCell();
+    const anchor = this.selectionAnchor ?? ac;
+
+    this.selectionScope = 'cells';
+    this.selectionAnchor = anchor;
+    this.selectionEnd = { row: r, col: c };
+    this.ensureCellVisible(r, c);
+    this.syncSelectionToBackend();
+    this.updateAriaAnnouncement();
   }
 
   private navigateByArrow(dr: number, dc: number, extendSelection: boolean, jumpEdge: boolean): void {
@@ -1418,34 +1495,60 @@ export class SpreadsheetInputController {
       return { row, col };
     }
 
+    const last = this.backend.getLastUsedCell(sheetIdx);
+    const maxDataRow = Math.min(rowCount - 1, Math.max(0, last.row));
+    const maxDataCol = Math.min(colCount - 1, Math.max(0, last.col));
+
+    // O(1) jump to sheet boundary when moving away from all used cells
+    if (dr > 0 && nextR > maxDataRow) return { row: rowCount - 1, col };
+    if (dc > 0 && nextC > maxDataCol) return { row, col: colCount - 1 };
+
     const curHas = isOccupied(row, col);
     const nextHas = isOccupied(nextR, nextC);
-    // Limit scan window to reasonable jump horizon so 1M empty rows complete in < 0.5ms
-    const maxSteps = 5_000;
     let r = nextR;
     let c = nextC;
-    let steps = 0;
 
     if (curHas && nextHas) {
-      // Walk to the last consecutive non-empty cell
-      while (inBounds(r + dr, c + dc) && isOccupied(r + dr, c + dc) && steps < maxSteps) {
+      // Walk to the last consecutive non-empty cell within the true used bounds
+      while (
+        inBounds(r + dr, c + dc) &&
+        (dr <= 0 || r + dr <= maxDataRow) &&
+        (dc <= 0 || c + dc <= maxDataCol) &&
+        isOccupied(r + dr, c + dc)
+      ) {
         r += dr;
         c += dc;
-        steps++;
       }
       return { row: r, col: c };
     }
 
-    // Walk across empty gap until the first non-empty cell (or sheet boundary)
-    while (inBounds(r, c) && !isOccupied(r, c) && steps < maxSteps) {
-      if (!inBounds(r + dr, c + dc)) {
-        return { row: r, col: c };
+    // Skip any empty tail past the last used row/col in O(1) when moving back toward origin
+    if (dr < 0 && r > maxDataRow) r = maxDataRow;
+    if (dc < 0 && c > maxDataCol) c = maxDataCol;
+
+    // Walk across empty gap until the first non-empty cell or true data boundary
+    while (
+      inBounds(r, c) &&
+      (dr <= 0 || r <= maxDataRow) &&
+      (dc <= 0 || c <= maxDataCol) &&
+      !isOccupied(r, c)
+    ) {
+      const nr = r + dr;
+      const nc = c + dc;
+      if (
+        !inBounds(nr, nc) ||
+        (dr > 0 && nr > maxDataRow) ||
+        (dc > 0 && nc > maxDataCol)
+      ) {
+        return {
+          row: dr > 0 ? rowCount - 1 : dr < 0 ? 0 : row,
+          col: dc > 0 ? colCount - 1 : dc < 0 ? 0 : col,
+        };
       }
-      r += dr;
-      c += dc;
-      steps++;
+      r = nr;
+      c = nc;
     }
-    if (!isOccupied(r, c)) {
+    if (!inBounds(r, c) || !isOccupied(r, c)) {
       return {
         row: dr > 0 ? rowCount - 1 : dr < 0 ? 0 : row,
         col: dc > 0 ? colCount - 1 : dc < 0 ? 0 : col,
@@ -1516,7 +1619,12 @@ export class SpreadsheetInputController {
     const page = (vp ? vp.viewportHeight / (vp.zoom ?? 1) : 500) - colHeaderHeightPx - frozenHeightPx;
     const target = this.backend.getRowOffsetPx(sheetIdx, from.row) + direction * Math.max(0, page);
     const { row } = this.backend.rowAtContentY(sheetIdx, Math.max(0, target));
-    this.selectCell(clamp(row === from.row ? row + direction : row, 0, rowCount - 1), from.col, extend);
+    const targetRow = clamp(row === from.row ? row + direction : row, 0, rowCount - 1);
+    if (extend) {
+      this.extendSelectionTo(targetRow, from.col);
+    } else {
+      this.selectCell(targetRow, from.col, false);
+    }
   }
 
   /* --------------------------------------------------------------------------
@@ -1793,11 +1901,12 @@ export class SpreadsheetInputController {
       hit.col <= filterRange.endCol &&
       x >= cellX + cellW - 24
     ) {
+      const zoom = vp.zoom ?? 1;
       this.callbacks.onRequestFilterPopup?.(hit.col, {
-        x: cellX,
-        y: cellY + cellH,
-        w: cellW,
-        h: cellH,
+        x: cellX * zoom,
+        y: (cellY + cellH) * zoom,
+        w: cellW * zoom,
+        h: cellH * zoom,
       });
       return;
     }
@@ -2194,14 +2303,15 @@ export class SpreadsheetInputController {
     });
     this.renderer?.invalidate();
 
-    let addressLabel = 'Empty';
+    const locale = this.backend.getLocale();
+    let addressLabel = locale.toLowerCase().startsWith('vi') ? 'Trống' : 'Empty';
     if (primary) {
       addressLabel =
         this.activeCell &&
         primary.startRow === primary.endRow &&
         primary.startCol === primary.endCol
-          ? formatCellAddress(this.activeCell.row, this.activeCell.col)
-          : formatRangeAddress(primary);
+          ? formatCellAddress(this.activeCell.row, this.activeCell.col, false, false, locale)
+          : formatRangeAddress(primary, locale);
     }
 
     this.callbacks.onSelectionChange?.({

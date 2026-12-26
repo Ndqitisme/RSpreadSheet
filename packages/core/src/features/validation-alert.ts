@@ -16,6 +16,7 @@ export function validationAlertDialog(
 ): DialogSpec {
   return {
     title: alert.title || host.say({ vi: 'Xác thực dữ liệu', en: 'Data validation' }),
+    literalTitle: true,
     widthPx: 380,
     build: (form) => {
       form.note(alert.message || host.say(NO_MATCH)).style.color = 'inherit';

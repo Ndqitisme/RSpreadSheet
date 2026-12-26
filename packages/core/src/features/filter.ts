@@ -126,6 +126,7 @@ const nameOf = (host: FeatureHost, kind: ColumnKind, test: Test): string => {
 export function conditionEntry(host: FeatureHost, col: number): { readonly label: string; readonly current: string } | null {
   const { backend, sheet } = host;
   if (!backend.setFilterCondition || !backend.getFilterColumnKind || !backend.getFilterCondition) return null;
+  if (!backend.getAutoFilterRange(sheet)) return null;
   const kind = backend.getFilterColumnKind(sheet, col);
   const condition = backend.getFilterCondition(sheet, col);
   const join = host.say(condition?.any ? { vi: ' hoặc ', en: ' or ' } : { vi: ' và ', en: ' and ' });
@@ -140,9 +141,19 @@ export function conditionEntry(host: FeatureHost, col: number): { readonly label
 
 export function openCondition(host: FeatureHost, col: number): void {
   const { backend, sheet } = host;
+  const range = backend.getAutoFilterRange(sheet);
+  if (!range) {
+    host.notify(
+      host.say({
+        vi: 'Bộ lọc tự động không còn bật trên trang tính này.',
+        en: 'AutoFilter is no longer enabled on this sheet.',
+      }),
+    );
+    return;
+  }
   const kind = backend.getFilterColumnKind!(sheet, col);
   const condition = backend.getFilterCondition!(sheet, col);
-  const { startRow } = backend.getAutoFilterRange(sheet)!;
+  const { startRow } = range;
   const between = condition !== null && isBetween(condition) && kind !== 'text';
   const [first = [kind === 'text' ? 'contains' : 'equal', ''] as const, second] = condition?.rules.map(fromRule) ?? [];
 
@@ -157,6 +168,7 @@ export function openCondition(host: FeatureHost, col: number): void {
 
   host.openDialog({
     title: `${host.say(TITLES[kind])}: ${backend.getCellSnapshot(sheet, startRow, col).displayText || host.say({ vi: 'cột đang chọn', en: 'this column' })}`,
+    literalTitle: true,
     widthPx: 480,
     build(form) {
       let test!: HTMLSelectElement;
@@ -222,6 +234,15 @@ export function openCondition(host: FeatureHost, col: number): void {
       };
     },
     submit() {
+      if (!backend.getAutoFilterRange(sheet)) {
+        host.notify(
+          host.say({
+            vi: 'Bộ lọc tự động không còn bật trên trang tính này.',
+            en: 'AutoFilter is no longer enabled on this sheet.',
+          }),
+        );
+        return undefined;
+      }
       const next = read();
       if (typeof next === 'string') return next;
       editFromDialog(host, (b) => b.setFilterCondition!(sheet, col, next));

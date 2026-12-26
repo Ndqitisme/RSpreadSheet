@@ -158,11 +158,11 @@ function assertNonEmptyPath(value: string, fieldName: string): string {
   return trimmed;
 }
 
-function assertValidSecret(value: string, fieldName: string, allowSpaces: boolean): string {
+function assertValidSecret(value: string, fieldName: string): string {
   if (value.includes('\0') || value.includes('\r') || value.includes('\n')) {
     throw new RangeError(`Invalid ${fieldName}: cannot contain NUL or newline characters.`);
   }
-  const trimmed = allowSpaces ? value : value.trim();
+  const trimmed = value.trim();
   if (trimmed.length === 0) {
     throw new RangeError(`Invalid ${fieldName}: secret value cannot be empty or whitespace.`);
   }
@@ -239,10 +239,10 @@ export function validateServerOptions(options: RSpreadsheetServerOptions): void 
   let normalizedReadOnlyToken: string | undefined;
 
   if (options.token !== undefined) {
-    normalizedToken = assertValidSecret(options.token, 'token', false);
+    normalizedToken = assertValidSecret(options.token, 'token');
   }
   if (options.readOnlyToken !== undefined) {
-    normalizedReadOnlyToken = assertValidSecret(options.readOnlyToken, 'readOnlyToken', false);
+    normalizedReadOnlyToken = assertValidSecret(options.readOnlyToken, 'readOnlyToken');
   }
   if (
     normalizedToken !== undefined &&
@@ -253,7 +253,7 @@ export function validateServerOptions(options: RSpreadsheetServerOptions): void 
   }
 
   if (options.hmacSecret !== undefined) {
-    assertValidSecret(options.hmacSecret, 'hmacSecret', true);
+    assertValidSecret(options.hmacSecret, 'hmacSecret');
   }
 
   if (options.startupTimeoutMs !== undefined) {
@@ -358,7 +358,7 @@ export function buildServerEnv(
     env[SERVER_ENV_VARS.READ_ONLY_TOKEN] = options.readOnlyToken.trim();
   }
   if (options.hmacSecret !== undefined) {
-    env[SERVER_ENV_VARS.HMAC_SECRET] = options.hmacSecret;
+    env[SERVER_ENV_VARS.HMAC_SECRET] = options.hmacSecret.trim();
   }
 
   return env;

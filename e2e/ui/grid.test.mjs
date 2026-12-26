@@ -259,9 +259,12 @@ test('sheet tabs: add, rename, switch, refer to and delete', async (t) => {
   await s.click(0, 0);
   assert.match(await s.formula, /Số liệu/);
   assert.equal(await s.show(0, 0), '10');
-  s.page.once('dialog', (d) => d.accept());
   await tabs.nth(1).click({ button: 'right' });
   await s.menu('Xóa').click();
+  const confirmDialog = s.host.getByRole('dialog');
+  await confirmDialog.waitFor();
+  await confirmDialog.locator('.rs-btn-primary').click();
+  await confirmDialog.waitFor({ state: 'detached' });
   assert.equal(await tabs.count(), 1);
 });
 
@@ -269,7 +272,7 @@ test('zoom keeps clicks, headers and cells aligned', async (t) => {
   const s = await open(t);
   await s.fill(TABLE);
   for (const zoom of ['150', '75', '200']) {
-    const select = s.host.getByLabel('Zoom');
+    const select = s.host.getByLabel('Thu phóng');
     const value = await select.evaluate((el, z) => [...el.options].find((o) => o.text.startsWith(z)).value, zoom);
     await select.selectOption(value);
     await s.settle();

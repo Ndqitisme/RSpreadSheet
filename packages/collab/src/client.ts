@@ -620,6 +620,21 @@ export class LanCollabClient implements SyncAdapterSession {
     }
   }
 
+  private failHandshakeProtocolError(payload: SyncErrorPayload, rejectionError: Error): void {
+    const deferred = this.connectDeferred;
+    this.connectDeferred = null;
+    this.suppressReconnect = true;
+    this.connectionGen += 1;
+    const fatalGen = this.connectionGen;
+    this.clearAllTimers();
+    this.teardownSocket(true);
+    this.resetInFlightTracking();
+    if (this.transitionAndClearPeers('error', fatalGen)) {
+      this.emitError(payload);
+    }
+    deferred?.reject(rejectionError);
+  }
+
   private async handleRawMessage(gen: number, rawData: unknown): Promise<void> {
     if (gen !== this.connectionGen || this.disposed || this.manualDisconnect) {
       return;
@@ -630,11 +645,17 @@ export class LanCollabClient implements SyncAdapterSession {
       bytes = await toUint8Array(rawData);
     } catch (err) {
       if (gen !== this.connectionGen || this.disposed || this.manualDisconnect) return;
-      this.emitError({
+      const message = err instanceof Error ? err.message : 'Received non-binary WebSocket message.';
+      const payload: SyncErrorPayload = {
         code: RswsErrorCode.MalformedFrame,
-        message: err instanceof Error ? err.message : 'Received non-binary WebSocket message.',
+        message,
         retryable: false,
-      });
+      };
+      if (!this.welcomed) {
+        this.failHandshakeProtocolError(payload, err instanceof Error ? err : new Error(message));
+        return;
+      }
+      this.emitError(payload);
       return;
     }
 
@@ -647,11 +668,18 @@ export class LanCollabClient implements SyncAdapterSession {
       frame = decodeRswsFrame(bytes, { maxFrameBytes: this.maxFrameBytes });
     } catch (err) {
       const isTooLarge = err instanceof RswsProtocolError && err.code === 'FRAME_TOO_LARGE';
-      this.emitError({
-        code: isTooLarge ? RswsErrorCode.FrameTooLarge : RswsErrorCode.MalformedFrame,
-        message: err instanceof Error ? err.message : String(err),
+      const code = isTooLarge ? RswsErrorCode.FrameTooLarge : RswsErrorCode.MalformedFrame;
+      const message = err instanceof Error ? err.message : String(err);
+      const payload: SyncErrorPayload = {
+        code,
+        message,
         retryable: false,
-      });
+      };
+      if (!this.welcomed) {
+        this.failHandshakeProtocolError(payload, err instanceof Error ? err : new Error(message));
+        return;
+      }
+      this.emitError(payload);
       return;
     }
 
@@ -675,13 +703,23 @@ export class LanCollabClient implements SyncAdapterSession {
       case RswsFrameType.ErrorFrame:
         this.handleServerErrorFrame(gen, frame);
         break;
-      case RswsFrameType.ClientHello:
-        this.emitError({
+      case RswsFrameType.ClientHello: {
+        const message = 'Client unexpectedly received CLIENT_HELLO frame from server.';
+        const payload: SyncErrorPayload = {
           code: RswsErrorCode.MalformedFrame,
-          message: 'Client unexpectedly received CLIENT_HELLO frame from server.',
+          message,
           retryable: false,
-        });
+        };
+        if (!this.welcomed) {
+          this.failHandshakeProtocolError(
+            payload,
+            new RswsProtocolError('INVALID_FIELD', message),
+          );
+          return;
+        }
+        this.emitError(payload);
         break;
+      }
     }
   }
 

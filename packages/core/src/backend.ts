@@ -524,6 +524,21 @@ export interface FilterCondition {
   readonly rules: readonly FilterRule[];
 }
 
+export interface ActiveColorFilter {
+  /** `true` = cell fill color, `false` = font color. */
+  readonly cellColor: boolean;
+  /** `#RRGGBB` color string, or `null` for No Fill / Automatic Font Color. */
+  readonly color: string | null;
+}
+
+export interface ColumnColorOptions {
+  readonly fills: readonly string[];
+  readonly fonts: readonly string[];
+  readonly hasNoFill: boolean;
+  readonly hasAutoFont: boolean;
+  readonly active: ActiveColorFilter | null;
+}
+
 export type ColumnKind = 'text' | 'number' | 'date';
 
 export interface DataColumn {
@@ -793,7 +808,14 @@ export interface SheetBackend {
   setAutoFilterRange(sheet: number, range: CellRange | null): void;
   getAutoFilterRange(sheet: number): CellRange | null;
   getColumnDistinctValues(sheet: number, col: number): readonly FilterValueEntry[];
+  getColumnColors?(sheet: number, col: number): ColumnColorOptions;
   applyColumnFilter(sheet: number, col: number, allowedValues: ReadonlySet<string> | null): void;
+  setFilterColor?(
+    sheet: number,
+    col: number,
+    cellColor: boolean,
+    color: string | null,
+  ): void;
   isColumnFiltered(sheet: number, col: number): boolean;
   getColumnSortOrder(sheet: number, col: number): 'asc' | 'desc' | null;
   sortColumn(sheet: number, col: number, direction: 'asc' | 'desc'): void;
@@ -991,6 +1013,7 @@ const EDIT_METHODS: EditMethods = {
   sortColumn: editOf('sort'),
   setAutoFilterRange: editOf('filter'),
   applyColumnFilter: editOf('filter'),
+  setFilterColor: editOf('filter'),
   setFilterCondition: editOf('filter'),
   clearFilters: editOf('filter'),
   reapplyFilters: editOf('filter'),
@@ -1245,10 +1268,18 @@ export interface WasmWorkbookEngineInstance {
   set_auto_filter(sheet: number, range: FlatCells, nowMs: number): void;
   auto_filter_range(sheet: number): Uint32Array;
   column_values(sheet: number, col: number): string;
+  column_colors?(sheet: number, col: number): string;
   filter_column(
     sheet: number,
     col: number,
     allowed: string[] | null | undefined,
+    nowMs: number,
+  ): void;
+  set_filter_color?(
+    sheet: number,
+    col: number,
+    cellColor: boolean,
+    color: string | null | undefined,
     nowMs: number,
   ): void;
   is_column_filtered(sheet: number, col: number): boolean;
@@ -1397,14 +1428,21 @@ export interface WasmBackendAdapterOptions {
   readonly xlsLazyLoader?: XlsLazyLoaderFn;
 }
 
-async function defaultLoadXlsChunk(ole2Bytes: Uint8Array): Promise<XlsLazyLoadResult> {
+async function defaultLoadXlsChunk(
+  ole2Bytes: Uint8Array,
+  localeId: SupportedLocaleId = 'vi-VN',
+): Promise<XlsLazyLoadResult> {
   let mod: typeof import('@rspreadsheet/wasm-xls');
   try {
     mod = await import('@rspreadsheet/wasm-xls');
   } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    const isVi = localeId.toLowerCase().startsWith('vi');
     throw new SheetBackendError(
       'XLS_LOADER_UNAVAILABLE',
-      `Không tải được mô-đun đọc file .xls cổ điển (@rspreadsheet/wasm-xls). Hãy lưu file sang .xlsx để mở. (${err instanceof Error ? err.message : String(err)})`,
+      isVi
+        ? `Không tải được mô-đun đọc file .xls cổ điển (@rspreadsheet/wasm-xls). Hãy lưu file sang .xlsx để mở. (${detail})`
+        : `Could not load the legacy .xls reader module (@rspreadsheet/wasm-xls). Save the file as .xlsx to open it. (${detail})`,
     );
   }
   return { kind: 'xlsx-bytes', bytes: await mod.convertXlsToXlsx(ole2Bytes) };
@@ -1536,7 +1574,7 @@ export class WasmBackendAdapter implements SheetBackend {
   constructor(options: WasmBackendAdapterOptions = {}) {
     this.localeId = options.localeId ?? 'vi-VN';
     this.moduleSource = options.wasmModule;
-    this.xlsLoader = options.xlsLazyLoader ?? defaultLoadXlsChunk;
+    this.xlsLoader = options.xlsLazyLoader ?? ((bytes) => defaultLoadXlsChunk(bytes, this.localeId));
     this.blank = new StandaloneLightBackend({ localeId: this.localeId });
 
     if (options.wasmModule && typeof options.wasmModule === 'object') {
@@ -1583,9 +1621,13 @@ export class WasmBackendAdapter implements SheetBackend {
       const { loadWasmModule } = await import('@rspreadsheet/wasm');
       return await loadWasmModule();
     } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      const isVi = this.localeId.toLowerCase().startsWith('vi');
       throw new SheetBackendError(
         'WASM_LOAD_FAILED',
-        `Không nạp được lõi WASM. Kiểm tra máy chủ có trả về tệp .wasm, hoặc truyền tùy chọn wasmModule. (${err instanceof Error ? err.message : String(err)})`,
+        isVi
+          ? `Không nạp được lõi WASM. Kiểm tra máy chủ có trả về tệp .wasm, hoặc truyền tùy chọn wasmModule. (${detail})`
+          : `Could not load the WASM engine. Check that the server serves the .wasm file, or pass the wasmModule option. (${detail})`,
       );
     }
   }
@@ -2049,9 +2091,12 @@ export class WasmBackendAdapter implements SheetBackend {
 
   private requireEngine(): WasmWorkbookEngineInstance {
     if (!this.engine) {
+      const isVi = this.localeId.toLowerCase().startsWith('vi');
       throw new SheetBackendError(
         'WASM_NOT_READY',
-        'Lõi WASM chưa sẵn sàng. Chờ whenReady() hoàn tất, sau đó kết nối cộng tác.',
+        isVi
+          ? 'Lõi WASM chưa sẵn sàng. Chờ whenReady() hoàn tất, sau đó kết nối cộng tác.'
+          : 'The WASM engine is not ready yet. Wait for whenReady() to complete before connecting collaboration.',
       );
     }
     return this.engine;
@@ -2605,9 +2650,24 @@ export class WasmBackendAdapter implements SheetBackend {
     );
   }
 
+  getColumnColors(sheet: number, col: number): ColumnColorOptions {
+    const json = this.engine?.column_colors?.(sheet, col);
+    if (!json) {
+      return { fills: [], fonts: [], hasNoFill: false, hasAutoFont: false, active: null };
+    }
+    return JSON.parse(json) as ColumnColorOptions;
+  }
+
   applyColumnFilter(sheet: number, col: number, allowedValues: ReadonlySet<string> | null): void {
     this.edit(
       (e) => e.filter_column(sheet, col, allowedValues && [...allowedValues], Date.now()),
+      undefined,
+    );
+  }
+
+  setFilterColor(sheet: number, col: number, cellColor: boolean, color: string | null): void {
+    this.edit(
+      (e) => e.set_filter_color?.(sheet, col, cellColor, color ?? undefined, Date.now()),
       undefined,
     );
   }
@@ -3164,12 +3224,22 @@ export class RemoteHostBackendAdapter implements SheetBackend {
   getColumnDistinctValues(sheet: number, col: number): readonly FilterValueEntry[] {
     return this.fallback.getColumnDistinctValues(sheet, col);
   }
+  getColumnColors(sheet: number, col: number): ColumnColorOptions {
+    return this.fallback.getColumnColors(sheet, col);
+  }
   applyColumnFilter(sheet: number, col: number, allowedValues: ReadonlySet<string> | null): void {
     this.transport.postCommand({
       cmd: 'filter_column',
       payload: { sheet, col, allowedValues: allowedValues && [...allowedValues] },
     });
     this.fallback.applyColumnFilter(sheet, col, allowedValues);
+  }
+  setFilterColor(sheet: number, col: number, cellColor: boolean, color: string | null): void {
+    this.transport.postCommand({
+      cmd: 'set_filter_color',
+      payload: { sheet, col, cellColor, color },
+    });
+    this.fallback.setFilterColor(sheet, col, cellColor, color);
   }
   isColumnFiltered(sheet: number, col: number): boolean {
     return this.fallback.isColumnFiltered(sheet, col);
@@ -3266,6 +3336,7 @@ interface LightSheetData {
   maxUsedCol: number;
   autoFilterRange: CellRange | null;
   columnFilters: Map<number, Set<string>>;
+  columnColorFilters: Map<number, ActiveColorFilter>;
   columnSort: { col: number; direction: 'asc' | 'desc' } | null;
 }
 
@@ -3363,6 +3434,7 @@ export class StandaloneLightBackend implements SheetBackend {
       maxUsedCol: 0,
       autoFilterRange: null,
       columnFilters: new Map(),
+      columnColorFilters: new Map(),
       columnSort: null,
     };
   }
@@ -3506,6 +3578,7 @@ export class StandaloneLightBackend implements SheetBackend {
       maxUsedCol: s.maxUsedCol,
       autoFilterRange: null,
       columnFilters: new Map(),
+      columnColorFilters: new Map(),
       columnSort: null,
     }));
     this.recalculateAll();
@@ -3551,11 +3624,16 @@ export class StandaloneLightBackend implements SheetBackend {
   async loadBytes(bytes: Uint8Array, _recalculate = false): Promise<void> {
     const format = detectSpreadsheetFormat(bytes);
     if (format === 'xls' || format === 'xlsx') {
+      const isVi = this.localeId.toLowerCase().startsWith('vi');
       throw new SheetBackendError(
         'UNSUPPORTED_BINARY_FORMAT',
         format === 'xls'
-          ? 'StandaloneLightBackend không giải mã trực tiếp nhị phân .xls; hãy gắn WasmBackendAdapter hoặc RemoteHostBackendAdapter.'
-          : 'StandaloneLightBackend chỉ dùng cho CSV/TSV/fallback; hãy gắn WasmBackendAdapter để đọc/ghi .xlsx đầy đủ.',
+          ? isVi
+            ? 'StandaloneLightBackend không giải mã trực tiếp nhị phân .xls; hãy gắn WasmBackendAdapter hoặc RemoteHostBackendAdapter.'
+            : 'StandaloneLightBackend cannot decode binary .xls files directly; attach WasmBackendAdapter or RemoteHostBackendAdapter.'
+          : isVi
+            ? 'StandaloneLightBackend chỉ dùng cho CSV/TSV/fallback; hãy gắn WasmBackendAdapter để đọc/ghi .xlsx đầy đủ.'
+            : 'StandaloneLightBackend supports CSV/TSV/fallback only; attach WasmBackendAdapter for full .xlsx read/write support.',
       );
     }
 
@@ -4646,7 +4724,7 @@ export class StandaloneLightBackend implements SheetBackend {
 
           if (hasFilterOnCell) {
             let filterFlags = 0;
-            if (sheet.columnFilters.has(targetCol)) {
+            if (sheet.columnFilters.has(targetCol) || sheet.columnColorFilters.has(targetCol)) {
               filterFlags |= Rsf1FilterOverlayFlags.ActiveFilter;
             }
             if (sheet.columnSort?.col === targetCol) {
@@ -5674,6 +5752,7 @@ export class StandaloneLightBackend implements SheetBackend {
     sheet.autoFilterRange = range ? normalizeRange(range) : null;
     if (!range) {
       sheet.columnFilters.clear();
+      sheet.columnColorFilters.clear();
       sheet.hiddenRows.clear();
       sheet.columnSort = null;
     }
@@ -5683,26 +5762,111 @@ export class StandaloneLightBackend implements SheetBackend {
     return this.getSheet(sheetIdx).autoFilterRange;
   }
 
+  private normalizeFilterColorHex(color: string | undefined | null): string | null {
+    if (!color) return null;
+    try {
+      const argb = cssColorToArgb(color);
+      if (((argb >>> 24) & 0xff) === 0) return null;
+      return argbToHex(argb, false).toUpperCase();
+    } catch {
+      return null;
+    }
+  }
+
+  private rowPassesOtherFilters(sheetIdx: number, row: number, excludeCol: number): boolean {
+    const sheet = this.getSheet(sheetIdx);
+    for (const [filterCol, allowed] of sheet.columnFilters.entries()) {
+      if (filterCol === excludeCol) continue;
+      const val = this.getCellSnapshot(sheetIdx, row, filterCol).displayText;
+      if (!allowed.has(val)) return false;
+    }
+    for (const [filterCol, colorFilter] of sheet.columnColorFilters.entries()) {
+      if (filterCol === excludeCol) continue;
+      if (!this.rowMatchesColorFilter(sheetIdx, row, filterCol, colorFilter)) return false;
+    }
+    return true;
+  }
+
+  private rowMatchesColorFilter(
+    sheetIdx: number,
+    row: number,
+    col: number,
+    filter: ActiveColorFilter,
+  ): boolean {
+    const style = this.getCellSnapshot(sheetIdx, row, col).style;
+    const actual = this.normalizeFilterColorHex(filter.cellColor ? style.bgColor : style.fgColor);
+    const wanted = this.normalizeFilterColorHex(filter.color);
+    return actual === wanted;
+  }
+
   getColumnDistinctValues(sheetIdx: number, col: number): readonly FilterValueEntry[] {
     const sheet = this.getSheet(sheetIdx);
     const startRow = sheet.autoFilterRange ? sheet.autoFilterRange.startRow + 1 : 1;
     const endRow = sheet.autoFilterRange ? sheet.autoFilterRange.endRow : sheet.maxUsedRow;
     const counts = new Map<string, number>();
+    const activeSet = sheet.columnFilters.get(col);
+    const activeColor = sheet.columnColorFilters.get(col);
+    const colorMatchedValues = activeColor ? new Set<string>() : null;
 
     for (let r = startRow; r <= endRow; r++) {
+      if (!this.rowPassesOtherFilters(sheetIdx, r, col)) continue;
       const snap = this.getCellSnapshot(sheetIdx, r, col);
       const label = snap.displayText;
       counts.set(label, (counts.get(label) ?? 0) + 1);
+      if (activeColor && this.rowMatchesColorFilter(sheetIdx, r, col, activeColor)) {
+        colorMatchedValues!.add(label);
+      }
     }
 
-    const activeSet = sheet.columnFilters.get(col);
     return Array.from(counts.entries())
       .sort(([a], [b]) => a.localeCompare(b, this.localeId))
       .map(([displayText, count]) => ({
         displayText,
         count,
-        selected: activeSet ? activeSet.has(displayText) : true,
+        selected: activeSet
+          ? activeSet.has(displayText)
+          : colorMatchedValues
+            ? colorMatchedValues.has(displayText)
+            : true,
       }));
+  }
+
+  getColumnColors(sheetIdx: number, col: number): ColumnColorOptions {
+    const sheet = this.getSheet(sheetIdx);
+    const startRow = sheet.autoFilterRange ? sheet.autoFilterRange.startRow + 1 : 1;
+    const endRow = sheet.autoFilterRange ? sheet.autoFilterRange.endRow : sheet.maxUsedRow;
+    const fills: string[] = [];
+    const fonts: string[] = [];
+    const seenFills = new Set<string>();
+    const seenFonts = new Set<string>();
+    let hasNoFill = false;
+    let hasAutoFont = false;
+
+    for (let r = startRow; r <= endRow; r++) {
+      if (!this.rowPassesOtherFilters(sheetIdx, r, col)) continue;
+      const style = this.getCellSnapshot(sheetIdx, r, col).style;
+      const bg = this.normalizeFilterColorHex(style.bgColor);
+      if (bg) {
+        if (!seenFills.has(bg)) {
+          seenFills.add(bg);
+          fills.push(bg);
+        }
+      } else {
+        hasNoFill = true;
+      }
+      const fg = this.normalizeFilterColorHex(style.fgColor);
+      if (fg) {
+        if (!seenFonts.has(fg)) {
+          seenFonts.add(fg);
+          fonts.push(fg);
+        }
+      } else {
+        hasAutoFont = true;
+      }
+    }
+
+    const active = sheet.columnColorFilters.get(col) ?? null;
+    return { fills, fonts, hasNoFill, hasAutoFont, active };
   }
 
   applyColumnFilter(
@@ -5711,6 +5875,7 @@ export class StandaloneLightBackend implements SheetBackend {
     allowedValues: ReadonlySet<string> | null,
   ): void {
     const sheet = this.getSheet(sheetIdx);
+    sheet.columnColorFilters.delete(col);
     if (allowedValues === null) {
       sheet.columnFilters.delete(col);
     } else {
@@ -5719,8 +5884,24 @@ export class StandaloneLightBackend implements SheetBackend {
     this.recomputeFilteredHiddenRows(sheetIdx);
   }
 
+  setFilterColor(
+    sheetIdx: number,
+    col: number,
+    cellColor: boolean,
+    color: string | null,
+  ): void {
+    const sheet = this.getSheet(sheetIdx);
+    sheet.columnFilters.delete(col);
+    sheet.columnColorFilters.set(col, {
+      cellColor,
+      color: this.normalizeFilterColorHex(color),
+    });
+    this.recomputeFilteredHiddenRows(sheetIdx);
+  }
+
   isColumnFiltered(sheetIdx: number, col: number): boolean {
-    return this.getSheet(sheetIdx).columnFilters.has(col);
+    const sheet = this.getSheet(sheetIdx);
+    return sheet.columnFilters.has(col) || sheet.columnColorFilters.has(col);
   }
 
   getColumnSortOrder(sheetIdx: number, col: number): 'asc' | 'desc' | null {
@@ -5731,18 +5912,30 @@ export class StandaloneLightBackend implements SheetBackend {
   private recomputeFilteredHiddenRows(sheetIdx: number): void {
     const sheet = this.getSheet(sheetIdx);
     sheet.hiddenRows.clear();
-    if (sheet.columnFilters.size === 0) return;
+    if (sheet.columnFilters.size === 0 && sheet.columnColorFilters.size === 0) return;
 
     const startRow = sheet.autoFilterRange ? sheet.autoFilterRange.startRow + 1 : 1;
     const endRow = sheet.autoFilterRange ? sheet.autoFilterRange.endRow : sheet.maxUsedRow;
 
     for (let r = startRow; r <= endRow; r++) {
+      let hidden = false;
       for (const [filterCol, allowed] of sheet.columnFilters.entries()) {
         const val = this.getCellSnapshot(sheetIdx, r, filterCol).displayText;
         if (!allowed.has(val)) {
-          sheet.hiddenRows.add(r);
+          hidden = true;
           break;
         }
+      }
+      if (!hidden) {
+        for (const [filterCol, colorFilter] of sheet.columnColorFilters.entries()) {
+          if (!this.rowMatchesColorFilter(sheetIdx, r, filterCol, colorFilter)) {
+            hidden = true;
+            break;
+          }
+        }
+      }
+      if (hidden) {
+        sheet.hiddenRows.add(r);
       }
     }
   }
