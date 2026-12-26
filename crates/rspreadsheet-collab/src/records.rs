@@ -4,7 +4,7 @@
 //!
 //! Records follow the grid through stable row and column ids. Their ranges already use them; the
 //! references inside their formulas are stored as *anchors*, `\x1f`-delimited tokens in the formula
-//! text, and written back as A1 references by [`project_rules`]. A deleted row or column at the end
+//! text, and written back as A1 references by `project_rules`. A deleted row or column at the end
 //! of a range therefore shrinks the range, and restoring it restores the range, without any
 //! operation on the record itself.
 

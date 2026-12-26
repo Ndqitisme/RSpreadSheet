@@ -292,7 +292,7 @@ impl Rsf1BorderLineStyle {
 /// `aux` is the index of the cell in the cell section.
 ///
 /// [`Self::CellIcon`] (`15`) is an icon of a conditional format: the rectangle is the icon itself, the
-/// high byte of `aux` is the place of its [`IconSetKind`] in the enum and the low byte the level,
+/// high byte of `aux` is the place of its `IconSetKind` in the enum and the low byte the level,
 /// 0 for the lowest values.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[repr(u8)]
