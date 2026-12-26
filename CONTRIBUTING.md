@@ -8,7 +8,9 @@ Cảm ơn bạn đã quan tâm và đóng góp cho RSpreadsheet. Tài liệu nà
 
 - **Rust** với target `wasm32-unknown-unknown`:
   - MSRV **`1.75`** cho 5 crate lõi thuần `std`: `rspreadsheet-model`, `rspreadsheet-locale`, `rspreadsheet-calc`, `rspreadsheet-layout`, `rspreadsheet-collab`.
-  - MSRV **`1.89`** cho 6 crate I/O, máy chủ, WASM và Desktop: `rspreadsheet-xlsx`, `rspreadsheet-io-xls`, `rspreadsheet-server`, `rspreadsheet-wasm`, `rspreadsheet-xls-wasm`, `rspreadsheet-desktop`.
+  - MSRV **`1.89`** cho 5 crate I/O, máy chủ và WASM: `rspreadsheet-xlsx`, `rspreadsheet-io-xls`, `rspreadsheet-server`, `rspreadsheet-wasm`, `rspreadsheet-xls-wasm`.
+  - MSRV **`1.92`** cho ứng dụng Desktop `rspreadsheet-desktop` (do `wry 0.58` và `tao 0.38` yêu cầu).
+  - Đã đo bằng `cargo +<phiên bản> check`: 5 crate lõi đạt trên 1.75; 5 crate I/O đạt trên 1.89; Desktop đạt trên 1.92. Dưới 1.85 Cargo không đọc được phụ thuộc (`edition2024`) nên không thể hạ thêm cho nhóm I/O.
   - Cài target WebAssembly:
     ```bash
     rustup target add wasm32-unknown-unknown

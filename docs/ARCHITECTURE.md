@@ -108,7 +108,7 @@ Toàn bộ 10 crate dưới `crates/` bật `#![forbid(unsafe_code)]`. Profile r
 | `rspreadsheet-wasm` | `1.89` | `model`, `locale`, `calc`, `layout`, `xlsx`, `collab` (optional) | Xuất `#[wasm_bindgen] WorkbookEngine`, quản lý bộ đệm `RSF1` trên WASM linear memory, hoàn toàn không chứa `calamine`/`encoding_rs`. |
 | `rspreadsheet-xls-wasm` | `1.89` | `model`, `io-xls`, `xlsx` | Chunk WASM tách rời chuyển đổi `.xls` OLE2 sang `.xlsx` hoặc TSV theo từng sheet. |
 | `rspreadsheet-server` | `1.89` | `model`, `locale`, `calc`, `collab`, `xlsx` | Máy chủ Axum/Tungstenite `RSWS v1` vừa nhúng in-process trong Desktop vừa chạy độc lập, xác thực PIN/Bearer/HMAC-SHA256, WAL `.rswal` CRC-32 và lưu `.xlsx` nguyên tử (tự chiếu & tính công thức CRDT `\x1fRSF1:`). |
-| `rspreadsheet-desktop` (`apps/desktop`) | `1.89` | `model`, `xlsx`, `io-xls`, `server` | Ứng dụng Desktop gốc `wry 0.58` + `tao 0.38` + WebView2 COM (`SharedBuffer`, `PrintToPdf`, multi-tab, crash recovery, 1-click LAN Share + QR). |
+| `rspreadsheet-desktop` (`apps/desktop`) | `1.92` | `model`, `xlsx`, `io-xls`, `server` | Ứng dụng Desktop gốc `wry 0.58` + `tao 0.38` + WebView2 COM (`SharedBuffer`, `PrintToPdf`, multi-tab, crash recovery, 1-click LAN Share + QR). |
 
 ---
 

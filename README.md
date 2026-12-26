@@ -87,7 +87,7 @@ The Rust crates are located in [`crates/`](crates). See [`docs/ARCHITECTURE.md`]
 
 ### Prerequisites
 
-- Rust 1.89 or later with the `wasm32-unknown-unknown` target
+- Rust 1.92 or later (desktop app; the library, server and WASM crates build with 1.89) with the `wasm32-unknown-unknown` target
 - [wasm-pack](https://github.com/rustwasm/wasm-pack) 0.13 or later
 - Node.js 20 or later and [pnpm](https://pnpm.io)
 - .NET SDK 10.0 (WinForms control only)
