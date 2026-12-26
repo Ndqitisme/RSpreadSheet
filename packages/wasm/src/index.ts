@@ -1,3 +1,5 @@
+// The generated engine types use `Symbol.dispose`.
+/// <reference lib="esnext.disposable" preserve="true" />
 /**
  * `@rspreadsheet/wasm` — Core WebAssembly spreadsheet engine (`WorkbookEngine`) loader & bindings
  * for Browser (`fetch` / WebView2 virtual host) and Node.js (`node:fs/promises`), zero-copy `RSF1`
@@ -16,52 +18,8 @@ export const SUPPORTED_EXCEL_FUNCTION_COUNT = 303;
 
 export type WasmInitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
 
-/**
- * 1:1 `WorkbookEngine` WASM instance contract matching `@rspreadsheet/core` (`WasmWorkbookEngineInstance`).
- */
-export interface WasmWorkbookEngineInstance {
-  save_xlsx(): Uint8Array;
-  save_csv(sheetIdx: number, delimiter: number, utf8Bom: boolean): Uint8Array;
-  set_cell_input(sheet: number, row: number, col: number, input: string, nowMs: number): void;
-  apply_batch_tsv(
-    sheet: number,
-    startRow: number,
-    startCol: number,
-    tsv: string,
-    nowMs: number,
-  ): void;
-  insert_rows(sheet: number, atRow: number, count: number, nowMs: number): void;
-  delete_rows(sheet: number, atRow: number, count: number, nowMs: number): void;
-  insert_cols(sheet: number, atCol: number, count: number, nowMs: number): void;
-  delete_cols(sheet: number, atCol: number, count: number, nowMs: number): void;
-  set_theme_tokens(
-    darkMode: boolean,
-    cellBack: number,
-    cellText: number,
-    gridLine: number,
-  ): void;
-  render_viewport(
-    sheet: number,
-    scrollX: number,
-    scrollY: number,
-    vw: number,
-    vh: number,
-    dpr: number,
-  ): number;
-  render_buffer_ptr(): number;
-  undo(nowMs: number): boolean;
-  redo(nowMs: number): boolean;
-  collab_state_vector(): Uint8Array;
-  collab_export_delta(remoteSv: Uint8Array): Uint8Array;
-  collab_import_delta(delta: Uint8Array, nowMs: number): number;
-  sheet_names(): readonly string[];
-  sheet_count(): number;
-  sheet_name(sheet: number): string;
-  add_sheet(name?: string): number;
-  rename_sheet(sheet: number, newName: string): void;
-  delete_sheet(sheet: number): boolean;
-  free(): void;
-}
+/** Instance created by {@link WasmModuleBinding}, as consumed by `@rspreadsheet/core`. */
+export type WasmWorkbookEngineInstance = WorkbookEngine;
 
 /**
  * 1:1 `WorkbookEngine` constructor & static factory contract matching `@rspreadsheet/core` (`WasmWorkbookEngineStatic`).
@@ -69,6 +27,8 @@ export interface WasmWorkbookEngineInstance {
 export interface WasmWorkbookEngineStatic {
   new (localeId: string): WorkbookEngine;
   load_bytes(bytes: Uint8Array, recalculate: boolean): WorkbookEngine;
+  join_room(localeId: string, peerId: number, delta: Uint8Array, nowMs: number): WorkbookEngine;
+  shift_formula(formula: string, rows: number, cols: number): string;
   supported_function_count(): number;
 }
 
@@ -102,7 +62,15 @@ interface RawWasmPkgModule {
   readonly WorkbookEngine: {
     new (locale_id: string): RawWorkbookEngine;
     load_bytes(bytes: Uint8Array, recalculate: boolean): RawWorkbookEngine;
+    join_room(
+      localeId: string,
+      peerId: number,
+      delta: Uint8Array,
+      nowMs: number,
+    ): RawWorkbookEngine;
+    shift_formula(formula: string, rows: number, cols: number): string;
     supported_function_count(): number;
+    readonly prototype: RawWorkbookEngine;
   };
 }
 
@@ -155,12 +123,48 @@ function assertValidWasmBytes(bytes: Uint8Array, label: string): void {
   }
 }
 
+let forwardEngineMethods: (engine: RawWorkbookEngine) => void;
+
+/** Methods forwarded unchanged to the Rust engine. */
+export interface WorkbookEngine
+  extends Pick<RawWorkbookEngine, Extract<keyof RawWorkbookEngine, string>> {}
+
 /**
  * Safe TypeScript facade over the Rust `#[wasm_bindgen] WorkbookEngine` instance providing
  * initialization guards, structured `WasmEngineError` diagnostics, and idempotent `free()`.
  */
-export class WorkbookEngine implements WasmWorkbookEngineInstance {
+export class WorkbookEngine {
   #inner: RawWorkbookEngine | null;
+
+  /**
+   * Adds every engine method that is not declared below, with the same checks. Runs once, when the
+   * module has loaded.
+   */
+  static #forwardEngineMethods(engine: RawWorkbookEngine): void {
+    for (const name of Object.getOwnPropertyNames(engine)) {
+      if (name === 'constructor' || name.startsWith('__') || name in WorkbookEngine.prototype) {
+        continue;
+      }
+      Object.defineProperty(WorkbookEngine.prototype, name, {
+        configurable: true,
+        value(this: WorkbookEngine, ...args: unknown[]): unknown {
+          const live = this.#requireLive() as unknown as Record<
+            string,
+            (...callArgs: unknown[]) => unknown
+          >;
+          try {
+            return live[name]!(...args);
+          } catch (err) {
+            throw toWasmEngineError(err);
+          }
+        },
+      });
+    }
+  }
+
+  static {
+    forwardEngineMethods = (engine) => WorkbookEngine.#forwardEngineMethods(engine);
+  }
 
   constructor(localeId: string = 'vi-VN') {
     if (pendingRawInstance !== null) {
@@ -192,10 +196,27 @@ export class WorkbookEngine implements WasmWorkbookEngineInstance {
    */
   static load_bytes(bytes: Uint8Array, recalculate = false): WorkbookEngine {
     assertValidWasmBytes(bytes, 'load_bytes');
+    return WorkbookEngine.#wrap((pkg) => pkg.WorkbookEngine.load_bytes(bytes, recalculate));
+  }
+
+  /** Opens the workbook of a collaboration room from its answer to an empty state vector. */
+  static join_room(
+    localeId: string,
+    peerId: number,
+    delta: Uint8Array,
+    nowMs = Date.now(),
+  ): WorkbookEngine {
+    assertValidWasmBytes(delta, 'join_room');
+    return WorkbookEngine.#wrap((pkg) =>
+      pkg.WorkbookEngine.join_room(localeId, peerId, delta, nowMs),
+    );
+  }
+
+  static #wrap(create: (pkg: ReturnType<typeof requireInitializedPkg>) => RawWorkbookEngine): WorkbookEngine {
     const pkg = requireInitializedPkg();
     let raw: RawWorkbookEngine;
     try {
-      raw = pkg.WorkbookEngine.load_bytes(bytes, recalculate);
+      raw = create(pkg);
     } catch (err) {
       throw toWasmEngineError(err);
     }
@@ -205,6 +226,11 @@ export class WorkbookEngine implements WasmWorkbookEngineInstance {
     } finally {
       pendingRawInstance = null;
     }
+  }
+
+  /** Moves the relative references of `formula` by the given number of rows and columns. */
+  static shift_formula(formula: string, rows: number, cols: number): string {
+    return requireInitializedPkg().WorkbookEngine.shift_formula(formula, rows, cols);
   }
 
   /** Total number of built-in Excel & Excel 365 functions supported by the engine (`303`). */
@@ -343,6 +369,16 @@ export class WorkbookEngine implements WasmWorkbookEngineInstance {
     }
   }
 
+  collab_export_deltas(remoteSv: Uint8Array, maxBytes: number): Uint8Array[] {
+    const live = this.#requireLive();
+    assertValidWasmBytes(remoteSv, 'collab_export_deltas');
+    try {
+      return live.collab_export_deltas(remoteSv, maxBytes);
+    } catch (err) {
+      throw toWasmEngineError(err);
+    }
+  }
+
   collab_import_delta(delta: Uint8Array, nowMs = Date.now()): number {
     const live = this.#requireLive();
     assertValidWasmBytes(delta, 'collab_import_delta');
@@ -410,6 +446,11 @@ async function resolveWasmInput(input?: WasmInitInput): Promise<WasmInitInput> {
   }
 
   const defaultWasmUrl = new URL('./pkg/rspreadsheet_wasm_bg.wasm', import.meta.url);
+  // Vite's development server moves this module out of the package, away from the binary.
+  defaultWasmUrl.pathname = defaultWasmUrl.pathname.replace(
+    '/node_modules/.vite/deps/pkg/',
+    '/node_modules/@rspreadsheet/wasm/dist/pkg/',
+  );
   if (defaultWasmUrl.protocol === 'file:') {
     return readLocalFileUrl(defaultWasmUrl);
   }
@@ -449,6 +490,7 @@ export function initWasm(input?: WasmInitInput): Promise<WasmModuleBinding> {
     const pkg = (await import('./pkg/rspreadsheet_wasm.js')) as RawWasmPkgModule;
     const resolvedInput = await resolveWasmInput(input);
     const out = await pkg.default({ module_or_path: resolvedInput });
+    forwardEngineMethods(pkg.WorkbookEngine.prototype);
     loadedPkg = pkg;
     loadedMemory = out.memory;
     memory = out.memory;

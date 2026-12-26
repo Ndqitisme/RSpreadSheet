@@ -9,6 +9,7 @@ import type {
   GridDisplayMode,
   RSpreadsheetElement,
   SheetBackend,
+  SheetEdit,
   SheetTabInfo,
   ThemePreference,
 } from '@rspreadsheet/core';
@@ -48,24 +49,8 @@ export type {
 export type RSpreadsheetLocale = 'vi-VN' | 'en-US' | (string & {});
 
 /** Cell or workbook mutation event emitted via `onCellChange`. */
-export interface CellChangeEvent {
-  readonly kind:
-    | 'cell-input'
-    | 'batch-tsv'
-    | 'paste'
-    | 'clear'
-    | 'style'
-    | 'replace'
-    | 'undo'
-    | 'redo'
-    | 'remote-delta'
-    | 'load'
-    | 'custom';
-  readonly sheetIndex: number;
-  readonly row?: number;
-  readonly col?: number;
-  readonly range?: CellRange;
-  readonly input?: string;
+export interface CellChangeEvent extends SheetEdit {
+  /** The cell after the edit, for `cell-input`. */
   readonly snapshot?: CellSnapshot;
 }
 

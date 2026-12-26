@@ -56,6 +56,7 @@ const DEFAULT_MAX_RECONNECT_MS = 30_000;
 const DEFAULT_RECONNECT_MULTIPLIER = 2;
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;
 const DEFAULT_PRESENCE_STALE_MS = 30_000;
+const RESEND_DELAY_MS = 1_000;
 
 export const LAN_COLLAB_PROTOCOL_ID = 'rsws-lan';
 export const LAN_COLLAB_PLUGIN_ID = 'rspreadsheet.collab-lan';
@@ -149,6 +150,7 @@ export class LanCollabClient implements SyncAdapterSession {
   private handshakeTimer: ReturnType<typeof setTimeout> | null = null;
   private presenceTimer: ReturnType<typeof setTimeout> | null = null;
   private stalePeerTimer: ReturnType<typeof setInterval> | null = null;
+  private resendTimer: ReturnType<typeof setTimeout> | null = null;
 
   private lastPresenceSentAtMs = Number.NEGATIVE_INFINITY;
   private queuedPresence: SyncPeerPresence | null = null;
@@ -921,6 +923,7 @@ export class LanCollabClient implements SyncAdapterSession {
 
     // Non-fatal server error (e.g., FORBIDDEN_WRITE, FRAME_TOO_LARGE, RATE_LIMITED):
     // surface clearly to UI without killing a healthy authenticated connection.
+    if (retryable) this.scheduleResend(gen);
     this.emitError(payload);
   }
 
@@ -949,6 +952,19 @@ export class LanCollabClient implements SyncAdapterSession {
     for (const seq of seqs) {
       this.inFlightSeqSet.delete(seq);
     }
+  }
+
+  /**
+   * Sends every unacknowledged delta again after a pause: the server does not say which one it
+   * turned down, and one that did arrive has no effect the second time.
+   */
+  private scheduleResend(gen: number): void {
+    this.resendTimer ??= setTimeout(() => {
+      this.resendTimer = null;
+      if (gen !== this.connectionGen) return;
+      this.resetInFlightTracking();
+      void this.flushPendingDeltas(gen);
+    }, RESEND_DELAY_MS);
   }
 
   private async flushPendingDeltas(gen: number): Promise<void> {
@@ -1218,6 +1234,8 @@ export class LanCollabClient implements SyncAdapterSession {
     this.clearHandshakeTimer();
     this.clearPresenceTimer();
     this.clearStalePeerTimer();
+    if (this.resendTimer !== null) clearTimeout(this.resendTimer);
+    this.resendTimer = null;
   }
 
   private clearReconnectTimer(): void {

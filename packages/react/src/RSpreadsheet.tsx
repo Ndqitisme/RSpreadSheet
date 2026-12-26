@@ -63,18 +63,6 @@ const BACKEND_LOAD_QUEUES = new WeakMap<SheetBackend, Promise<unknown>>();
 /** Tracks in-flight async `disconnect()` promises per `SyncAdapterSession` so StrictMode remount waits cleanly before reconnecting. */
 const PENDING_SESSION_DISCONNECTS = new WeakMap<SyncAdapterSession, Promise<void>>();
 
-interface RepaintableSpreadsheetElement {
-  setCellInput?: (sheet: number, row: number, col: number, input: string, nowMs?: number) => void;
-  undo?: (nowMs?: number) => boolean;
-  redo?: (nowMs?: number) => boolean;
-  refresh?: () => void;
-  invalidate?: () => void;
-  renderNow?: () => void;
-  syncDomChrome?: () => void;
-  renderer?: { invalidate?: () => void; renderNow?: () => void } | null;
-  inputController?: { notifyRemoteDeltaApplied?: () => void } | null;
-}
-
 function enqueueBackendLoad<T>(
   rawBackend: SheetBackend | null,
   task: () => Promise<T>,
@@ -117,13 +105,6 @@ function canonicalizeForKey(value: unknown, seen = new WeakSet<object>()): unkno
   }
   seen.delete(value);
   return sorted;
-}
-
-interface DynamicCollabModule {
-  readonly LanCollabClient?: new (
-    config: SyncSessionConfig,
-    options?: Record<string, unknown>,
-  ) => SyncAdapterSession;
 }
 
 function serializeCollabPrimitiveKey(collab: LanCollabOptions | SyncAdapterPlugin | undefined): string {
@@ -264,9 +245,6 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
 
     // Tracks native `rs-sheet-change` events per kind so proxy never double-fires alongside `@rspreadsheet/core`.
     const nativeSheetEventSeqByKindRef = useRef<Record<string, number>>({});
-    // Prevents internal UI sync (Formula Bar / Canvas repaint) from emitting spurious `onSelectionChange`.
-    const suppressSelectionCallbackRef = useRef(false);
-
     // Tracks only plugins registered by this component's `plugins` prop.
     const managedPluginsRef = useRef<Map<string, RSpreadsheetPlugin>>(new Map());
     // Deduplicates `PluginErrorEvent`s already reported via `registry.on('error')`.
@@ -290,37 +268,6 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
         store.setCollabError(error);
       }
       callbacksRef.current.onError?.(error);
-    };
-
-    const syncElementUiAfterMutation = (el: RSpreadsheetElement): void => {
-      const repaintable = el as unknown as RepaintableSpreadsheetElement;
-      if (typeof repaintable.refresh === 'function') {
-        repaintable.refresh();
-        return;
-      }
-
-      if (typeof repaintable.inputController?.notifyRemoteDeltaApplied === 'function') {
-        suppressSelectionCallbackRef.current = true;
-        try {
-          repaintable.inputController.notifyRemoteDeltaApplied();
-        } finally {
-          suppressSelectionCallbackRef.current = false;
-        }
-      }
-
-      if (typeof repaintable.syncDomChrome === 'function') {
-        repaintable.syncDomChrome();
-      }
-
-      if (typeof repaintable.invalidate === 'function') {
-        repaintable.invalidate();
-      } else if (typeof repaintable.renderer?.invalidate === 'function') {
-        repaintable.renderer.invalidate();
-      } else if (typeof repaintable.renderNow === 'function') {
-        repaintable.renderNow();
-      } else if (typeof repaintable.renderer?.renderNow === 'function') {
-        repaintable.renderer.renderNow();
-      }
     };
 
     const handle = useMemo<RSpreadsheetHandle>(() => {
@@ -354,53 +301,16 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
           return el.saveCsv(sheetIdx, delimiter, utf8Bom);
         },
 
-        setCellInput(sheet: number, row: number, col: number, input: string, nowMs?: number): void {
-          const el = elementRef.current;
-          if (!el) return;
-          const ts = nowMs ?? Date.now();
-          const direct = el as unknown as RepaintableSpreadsheetElement;
-          if (typeof direct.setCellInput === 'function') {
-            direct.setCellInput(sheet, row, col, input, ts);
-            return;
-          }
-          if (!el.backend) return;
-          el.backend.setCellInput(sheet, row, col, input, ts);
-          syncElementUiAfterMutation(el);
-          void el.controller?.broadcastLocalChanges?.();
+        setCellInput(sheet: number, row: number, col: number, input: string, nowMs = Date.now()): void {
+          elementRef.current?.backend?.setCellInput(sheet, row, col, input, nowMs);
         },
 
-        undo(nowMs?: number): boolean {
-          const el = elementRef.current;
-          if (!el) return false;
-          const ts = nowMs ?? Date.now();
-          const direct = el as unknown as RepaintableSpreadsheetElement;
-          if (typeof direct.undo === 'function') {
-            return direct.undo(ts);
-          }
-          if (!el.backend) return false;
-          const changed = el.backend.undo(ts);
-          if (changed) {
-            syncElementUiAfterMutation(el);
-            void el.controller?.broadcastLocalChanges?.();
-          }
-          return changed;
+        undo(nowMs = Date.now()): boolean {
+          return elementRef.current?.backend?.undo(nowMs) ?? false;
         },
 
-        redo(nowMs?: number): boolean {
-          const el = elementRef.current;
-          if (!el) return false;
-          const ts = nowMs ?? Date.now();
-          const direct = el as unknown as RepaintableSpreadsheetElement;
-          if (typeof direct.redo === 'function') {
-            return direct.redo(ts);
-          }
-          if (!el.backend) return false;
-          const changed = el.backend.redo(ts);
-          if (changed) {
-            syncElementUiAfterMutation(el);
-            void el.controller?.broadcastLocalChanges?.();
-          }
-          return changed;
+        redo(nowMs = Date.now()): boolean {
+          return elementRef.current?.backend?.redo(nowMs) ?? false;
         },
 
         openPrintPreview(): void {
@@ -548,11 +458,8 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
       const targetRawBackend = unwrapObservedBackend(backend ?? el.backend);
 
       const observedProxy = createObservedBackendProxy(targetRawBackend, {
-        onCellChange: (ev) => {
-          callbacksRef.current.onCellChange?.(ev);
-        },
         onSelectionChange: (sel) => {
-          if (store.setSelection(sel) && !suppressSelectionCallbackRef.current) {
+          if (store.setSelection(sel)) {
             callbacksRef.current.onSelectionChange?.(sel);
           }
         },
@@ -838,39 +745,8 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
             session = fromRegistry;
             ownsSession = true;
           } else {
-            let mod: DynamicCollabModule;
-            try {
-              const pkgName = '@rspreadsheet/collab';
-              mod = (await import(pkgName)) as DynamicCollabModule;
-            } catch (err) {
-              if (!cancelled) {
-                const normalized = normalizeError(
-                  'collab',
-                  new Error(
-                    `Optional package "@rspreadsheet/collab" is required for LAN collaboration: ${err instanceof Error ? err.message : String(err)}`,
-                  ),
-                  'COLLAB_MODULE_UNAVAILABLE',
-                  false,
-                );
-                if (store.setCollabState('error')) {
-                  callbacksRef.current.onCollabStateChange?.('error');
-                }
-                emitError(normalized);
-              }
-              return;
-            }
+            const { LanCollabClient } = await import('@rspreadsheet/collab');
             if (cancelled) return;
-            if (typeof mod.LanCollabClient !== 'function') {
-              emitError(
-                normalizeError(
-                  'collab',
-                  new Error('"@rspreadsheet/collab" does not export LanCollabClient.'),
-                  'COLLAB_MODULE_INVALID',
-                  false,
-                ),
-              );
-              return;
-            }
 
             const clientOptions: Record<string, unknown> = {};
             if (activeCollab.presenceIntervalMs !== undefined) {
@@ -892,7 +768,7 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
               clientOptions['webSocketFactory'] = activeCollab.webSocketFactory;
             }
 
-            session = new mod.LanCollabClient(sessionConfig, clientOptions);
+            session = new LanCollabClient(sessionConfig, clientOptions);
             ownsSession = true;
           }
         }

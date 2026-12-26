@@ -4,7 +4,7 @@
 //! - 3-peer concurrent 2D CRDT convergence across all 6 delivery permutations, duplicate delivery,
 //!   out-of-order op reversal, and gap-aware `StateVector` synchronization
 //! - Per-Peer transaction-scoped Undo/Redo preserving collaborators' concurrent edits
-//! - Time-Travel (`checkout_at`) & `RSSN v1` snapshot compaction / catch-up
+//! - Time-Travel (`checkout_at`) & `RSSN v2` snapshot compaction / catch-up
 //! - `RSWS v1` byte-for-byte wire compatibility against `@rspreadsheet/collab` golden vectors,
 //!   exhaustive truncation fuzzing, reserved flag checks, and `16 MiB` hard frame ceiling
 
@@ -786,7 +786,7 @@ fn per_peer_undo_and_redo_preserve_collaborator_edits_while_reverting_own_cells(
 }
 
 /* ============================================================================
- * 5. Time-Travel (`checkout_at`) & Snapshot Compaction (`RSSN v1`)
+ * 5. Time-Travel (`checkout_at`) & Snapshot Compaction (`RSSN v2`)
  * ============================================================================ */
 
 #[test]
@@ -1342,7 +1342,7 @@ fn rsws_v1_enforces_16_mib_hard_ceiling_and_rejects_reserved_flags_and_corrupted
 }
 
 /* ============================================================================
- * 7. Binary Fuzzing of `RSOP v1`, `RSSV v1`, and `RSSN v1` Decoders (Zero Panics!)
+ * 7. Binary Fuzzing of `RSOP v1`, `RSSV v1`, and `RSSN v2` Decoders (Zero Panics!)
  * ============================================================================ */
 
 #[test]
@@ -1632,6 +1632,19 @@ fn snapshot_preserves_comments_hyperlinks_page_setup_defined_names_and_unknown_p
         .unwrap();
 
     assert_eq!(restored_wb, wb);
+
+    // The same workbook as 0.1.0 stored it.
+    let old_snap = include_bytes!("data/snapshot-0.1.0.rssn");
+    let mut old_rep = CollabReplica::new(3);
+    old_rep.import_compacted_snapshot(&mut restored_wb, old_snap).unwrap();
+    assert_eq!(restored_wb, wb);
+    old_rep.apply_local_mutation(
+        &mut restored_wb,
+        LocalMutation::SetComment { sheet: s0, row: r0, col: c0, comment: None },
+        600,
+    );
+    let extra = restored_wb.sheet(s0).unwrap().get_extra(r0, c0);
+    assert!(extra.is_some_and(|e| e.comment.is_none() && e.hyperlink.is_some()));
 }
 
 #[test]
@@ -2902,4 +2915,49 @@ fn regression_l2_and_l3_full_32bit_peer_id_axis_minting_without_collision_and_tr
     assert_eq!(wbs[0].sheet(s0).unwrap().cols.len(), 7);
 }
 
+/// Blank cells allocated together must all accept edits, and an ID dropped by a rebuild must be
+/// refused instead of losing the edit.
+#[test]
+fn cells_allocated_before_the_first_edit_keep_later_edits() {
+    let mut wb = Workbook::new();
+    let s0 = wb.sheets[0].id;
+    let mut rep = CollabReplica::new(7);
+    rep.bootstrap_from_workbook(&wb, 1_000);
+    let mut ids: Vec<_> = (0..4)
+        .map(|c| wb.sheet_mut(s0).unwrap().ensure_cell_ids(c, c).unwrap())
+        .collect();
+    let (last_row, last_col) = ids.pop().unwrap();
+    for (i, (row, col)) in ids.into_iter().enumerate() {
+        rep.try_apply_local_mutation(
+            &mut wb,
+            LocalMutation::set_cell_value(s0, row, col, format!("ô {i}").as_str()),
+            1_100 + i as u64,
+        )
+        .unwrap();
+    }
 
+    let mut remote_wb = Workbook::empty();
+    let mut remote = CollabReplica::new(8);
+    let delta = rep.export_delta_since(&remote.encode_state_vector()).unwrap();
+    remote.import_remote_delta(&mut remote_wb, &delta, 2_000).unwrap();
+    for (who, w) in [("local", &wb), ("remote", &remote_wb)] {
+        for i in 0..3u32 {
+            let value = w.sheet(s0).unwrap().get_value_at(i, i);
+            let text = value.as_text().map(|id| w.strings.get(id).to_string());
+            assert_eq!(text, Some(format!("ô {i}")), "{who} cell {i}");
+        }
+    }
+
+    rep.try_apply_local_mutation(
+        &mut wb,
+        LocalMutation::RenameSheet { sheet: s0, new_name: "Kho".into() },
+        2_100,
+    )
+    .unwrap();
+    let late = rep.try_apply_local_mutation(
+        &mut wb,
+        LocalMutation::set_cell_value(s0, last_row, last_col, "mất"),
+        2_101,
+    );
+    assert_eq!(late, Err(CollabError::UnknownAxisId));
+}

@@ -318,7 +318,6 @@ class MockHTMLElement extends MockNode {
 export class MockRSpreadsheetElement extends MockHTMLElement {
   constructor(ownerDocument) {
     super('r-spreadsheet', ownerDocument);
-    this.hasExternalBackendObserverProxy = false;
     this.printPreviewCalls = 0;
     this.loadBytesCalls = 0;
     this.connectedCalls = 0;
@@ -380,14 +379,26 @@ export class MockRSpreadsheetElement extends MockHTMLElement {
 
     this.controller = new RSpreadsheetController({
       onUiInvalidate: () => this.syncDomChrome(),
+      onEdit: (edit) => {
+        const { kind, sheetIndex, row, col } = edit;
+        const snapshot =
+          kind === 'cell-input'
+            ? { snapshot: this.backend.getCellSnapshot(sheetIndex, row, col) }
+            : {};
+        this.dispatchEvent(
+          new globalThis.CustomEvent('rs-cell-change', { detail: { ...edit, ...snapshot } }),
+        );
+        this.renderer?.invalidate();
+        this.syncDomChrome();
+        const { row: r, col: c } = this.inputController.currentActiveCell;
+        const active = this.backend.getCellSnapshot(this.backend.getActiveSheetIndex(), r, c);
+        this.formulaInputEl.value = active.formula ?? active.editText;
+      },
       onSheetChange: (ev) => {
         this.syncDomChrome();
         this.inputController?.repositionTextareaMirror();
         this.renderer?.invalidate();
-        if (
-          !this.hasExternalBackendObserverProxy &&
-          typeof globalThis.CustomEvent !== 'undefined'
-        ) {
+        if (typeof globalThis.CustomEvent !== 'undefined') {
           this.dispatchEvent(
             new globalThis.CustomEvent('rs-sheet-change', {
               detail: ev,
@@ -404,11 +415,6 @@ export class MockRSpreadsheetElement extends MockHTMLElement {
   }
 
   set backend(next) {
-    const prev = this.controller.backend;
-    this.hasExternalBackendObserverProxy =
-      next !== prev &&
-      next.instanceId !== undefined &&
-      next.instanceId === prev.instanceId;
     this.controller.backend = next;
     this.renderer?.setBackend(next);
     this.inputController?.setBackend(next);
@@ -617,12 +623,14 @@ export function installMockDom() {
     ShadowRoot: MockShadowRoot,
     CustomEvent: MockCustomEvent,
     customElements: customElementsMock,
-    navigator: globalThis.navigator,
+    navigator: globalThis.navigator ?? { userAgent: 'node', platform: 'node' },
     addEventListener() {},
     removeEventListener() {},
   };
   doc.defaultView = win;
 
+  // Node 20 has no global `navigator`, which React DOM reads when it loads.
+  globalThis.navigator ??= win.navigator;
   globalThis.window = win;
   globalThis.document = doc;
   globalThis.Node = MockNode;

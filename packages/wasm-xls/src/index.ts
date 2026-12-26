@@ -86,6 +86,11 @@ async function resolveWasmInput(input?: XlsWasmInitInput): Promise<XlsWasmInitIn
   }
 
   const defaultWasmUrl = new URL('./pkg/rspreadsheet_xls_bg.wasm', import.meta.url);
+  // Vite's development server moves this module out of the package, away from the binary.
+  defaultWasmUrl.pathname = defaultWasmUrl.pathname.replace(
+    '/node_modules/.vite/deps/pkg/',
+    '/node_modules/@rspreadsheet/wasm-xls/dist/pkg/',
+  );
   if (defaultWasmUrl.protocol === 'file:') {
     return readLocalFileUrl(defaultWasmUrl);
   }

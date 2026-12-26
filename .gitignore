@@ -22,6 +22,7 @@ build/
 coverage/
 playwright-report/
 test-results/
+e2e/.data/
 *.tsbuildinfo
 *.tgz
 npm-debug.log*

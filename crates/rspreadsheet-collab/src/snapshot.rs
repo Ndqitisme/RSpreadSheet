@@ -1,4 +1,4 @@
-//! Time-Travel (`checkout_at`) & Compacted Snapshot Binary Serialization (`RSSN v1`)
+//! Time-Travel (`checkout_at`) & Compacted Snapshot Binary Serialization (`RSSN v2`)
 //! preventing unbounded RAM op-log growth in long-running collaborative sessions.
 
 use std::collections::{BTreeMap, HashSet};
@@ -17,18 +17,20 @@ use crate::error::CollabError;
 use crate::frackey::FracKey;
 use crate::hlc::Hlc;
 use crate::oplog::{
-    CellContent, StateVector, VarReader, VarWriter, decode_axis_metric, decode_cell_content,
-    decode_cell_style, decode_coord, decode_frackey, decode_hlc, decode_merged_region,
+    CellContent, FreezePanes, OpId, StateVector, VarReader, VarWriter, decode_axis_metric, decode_cell_content,
+    decode_cell_style, decode_coord, decode_frackey, decode_freeze, decode_opt_comment, decode_hlc, decode_merged_region,
     decode_op_id, decode_visibility, encode_axis_metric, encode_cell_content, encode_cell_style,
-    encode_coord, encode_frackey, encode_hlc, encode_merged_region, encode_op_id,
+    encode_coord, encode_frackey, encode_freeze, encode_opt_comment, encode_hlc, encode_merged_region, encode_op_id,
     encode_visibility,
 };
 use crate::replica::{
-    AxisEntry, CellRegister, LwwReg, MergeKey, SheetBaselineMeta, SheetCrdt, WorkbookBaseline,
+    AxisEntry, BOOTSTRAP_PEER_ID, CellRegister, LwwReg, MergeKey, SheetBaselineMeta, SheetCrdt, WorkbookBaseline,
 };
 
-/// 5-byte magic header for `RSSN v1` compacted snapshots.
-pub const RSSN_MAGIC: [u8; 5] = *b"RSSN\x01";
+/// 5-byte magic header for `RSSN v2` compacted snapshots.
+pub const RSSN_MAGIC: [u8; 5] = *b"RSSN\x02";
+/// Written by 0.1.0, which kept frozen panes, the filter and notes outside the shared registers.
+const RSSN_V1_MAGIC: [u8; 5] = *b"RSSN\x01";
 
 /// Compacted CRDT snapshot capturing the exact winning LWW register states, tombstones,
 /// [`StateVector`], maximum [`Hlc`], and baseline workbook metadata in $O(\text{cells + axes})$
@@ -54,7 +56,7 @@ impl Default for CompactedState {
     }
 }
 
-/// Encodes a [`CompactedState`] into `RSSN v1` binary format.
+/// Encodes a [`CompactedState`] into `RSSN v2` binary format.
 pub fn encode_compacted_state(snap: &CompactedState) -> Vec<u8> {
     let mut w = VarWriter::with_capacity(64 + snap.cells.len() * 32);
     w.write_raw(&RSSN_MAGIC);
@@ -77,12 +79,13 @@ pub fn encode_compacted_state(snap: &CompactedState) -> Vec<u8> {
     w.into_bytes()
 }
 
-/// Decodes a [`CompactedState`] from `RSSN v1` binary format with strict bounds checking.
+/// Decodes a [`CompactedState`] from `RSSN v2` (or the older `v1`) binary format with strict bounds checking.
 pub fn decode_compacted_state(bytes: &[u8]) -> Result<CompactedState, CollabError> {
     let mut r = VarReader::new(bytes);
-    r.expect_magic(&RSSN_MAGIC, "RSSN v1")?;
+    let v1 = bytes.starts_with(&RSSN_V1_MAGIC);
+    r.expect_magic(if v1 { &RSSN_V1_MAGIC } else { &RSSN_MAGIC }, "RSSN v2")?;
     let max_hlc = decode_hlc(&mut r)?;
-    let state_vector = StateVector::decode_body(&mut r)?;
+    let mut state_vector = StateVector::decode_body(&mut r)?;
     let wb_baseline = decode_workbook_baseline(&mut r)?;
 
     let sheet_count = r.read_var_u32("CompactedState.sheet_count")? as usize;
@@ -93,7 +96,11 @@ pub fn decode_compacted_state(bytes: &[u8]) -> Result<CompactedState, CollabErro
     }
     let mut sheets = BTreeMap::new();
     for _ in 0..sheet_count {
-        let s = decode_sheet_crdt(&mut r)?;
+        let s = if v1 {
+            decode_sheet_crdt_v1(&mut r, &mut state_vector)?
+        } else {
+            decode_sheet_crdt(&mut r, None)?
+        };
         if sheets.insert(s.id, s).is_some() {
             return Err(CollabError::CorruptedPayload {
                 context: "duplicate SheetId in RSSN snapshot",
@@ -274,8 +281,6 @@ fn encode_sheet_crdt(w: &mut VarWriter, sheet: &SheetCrdt) {
     // Baseline sheet settings
     w.write_u16_le(sheet.baseline.default_row_px);
     w.write_u16_le(sheet.baseline.default_col_px);
-    w.write_var_u32(sheet.baseline.frozen_rows);
-    w.write_var_u32(sheet.baseline.frozen_cols);
     match &sheet.baseline.raw_ext_lst {
         Some(ext) => {
             w.write_u8(1);
@@ -287,7 +292,6 @@ fn encode_sheet_crdt(w: &mut VarWriter, sheet: &SheetCrdt) {
     encode_cell_extras(w, &sheet.baseline.extras);
     encode_conditional_formats(w, &sheet.baseline.conditional_formats);
     encode_data_validations(w, &sheet.baseline.data_validations);
-    encode_opt_auto_filter(w, sheet.baseline.auto_filter.as_ref());
     encode_tables(w, &sheet.baseline.tables);
 
     w.write_var_u32(sheet.rows.len() as u32);
@@ -311,9 +315,57 @@ fn encode_sheet_crdt(w: &mut VarWriter, sheet: &SheetCrdt) {
         encode_merged_region(w, mkey.into());
         encode_lww(w, reg, |w, &b| w.write_bool(b));
     }
+
+    encode_lww(w, &sheet.freeze, |w, &f| encode_freeze(w, f));
+    encode_lww(w, &sheet.auto_filter, |w, f| {
+        encode_opt_auto_filter(w, f.as_ref())
+    });
+    w.write_var_u32(sheet.comments.len() as u32);
+    for (&(rid, cid), reg) in &sheet.comments {
+        w.write_u64_le(rid.0);
+        w.write_u64_le(cid.0);
+        encode_lww(w, reg, |w, c| encode_opt_comment(w, c.as_ref()));
+    }
 }
 
-fn decode_sheet_crdt(r: &mut VarReader<'_>) -> Result<SheetCrdt, CollabError> {
+/// Turns what `v1` kept as plain settings into registers, as if the bootstrap peer had set them.
+fn decode_sheet_crdt_v1(
+    r: &mut VarReader<'_>,
+    seen: &mut StateVector,
+) -> Result<SheetCrdt, CollabError> {
+    let mut settings = V1Settings::default();
+    let mut sheet = decode_sheet_crdt(r, Some(&mut settings))?;
+    let mut origin = || {
+        let op = OpId::new(BOOTSTRAP_PEER_ID, seen.max_seq_for_peer(BOOTSTRAP_PEER_ID) + 1);
+        seen.mark_seen(op);
+        op
+    };
+    if settings.freeze != FreezePanes::default() {
+        sheet.freeze = LwwReg::new(settings.freeze, Hlc::BOOTSTRAP, origin());
+    }
+    if settings.auto_filter.is_some() {
+        sheet.auto_filter = LwwReg::new(settings.auto_filter, Hlc::BOOTSTRAP, origin());
+    }
+    for (&at, extra) in &mut sheet.baseline.extras {
+        if let Some(comment) = extra.comment.take() {
+            let reg = LwwReg::new(Some(comment), Hlc::BOOTSTRAP, origin());
+            sheet.comments.insert(at, reg);
+        }
+    }
+    Ok(sheet)
+}
+
+#[derive(Default)]
+struct V1Settings {
+    freeze: FreezePanes,
+    auto_filter: Option<AutoFilterState>,
+}
+
+/// `v1` receives the settings that version stored with the sheet; it has none of the registers.
+fn decode_sheet_crdt(
+    r: &mut VarReader<'_>,
+    mut v1: Option<&mut V1Settings>,
+) -> Result<SheetCrdt, CollabError> {
     let id = SheetId(r.read_u16_le("SheetCrdt.id")?);
     let pos: LwwReg<FracKey> = decode_lww(r, decode_frackey)?;
     let alive: LwwReg<bool> = decode_lww(r, |r| r.read_bool("SheetCrdt.alive"))?;
@@ -324,8 +376,9 @@ fn decode_sheet_crdt(r: &mut VarReader<'_>) -> Result<SheetCrdt, CollabError> {
 
     let default_row_px = r.read_u16_le("SheetBaseline.default_row_px")?;
     let default_col_px = r.read_u16_le("SheetBaseline.default_col_px")?;
-    let frozen_rows = r.read_var_u32("SheetBaseline.frozen_rows")?;
-    let frozen_cols = r.read_var_u32("SheetBaseline.frozen_cols")?;
+    if let Some(v1) = &mut v1 {
+        v1.freeze = decode_freeze(r)?;
+    }
     let raw_ext_lst = match r.read_u8("SheetBaseline.raw_ext_lst_flag")? {
         0 => None,
         1 => Some(r.read_bytes("SheetBaseline.raw_ext_lst")?),
@@ -339,7 +392,9 @@ fn decode_sheet_crdt(r: &mut VarReader<'_>) -> Result<SheetCrdt, CollabError> {
     let extras = decode_cell_extras(r)?;
     let conditional_formats = decode_conditional_formats(r)?;
     let data_validations = decode_data_validations(r)?;
-    let auto_filter = decode_opt_auto_filter(r)?;
+    if let Some(v1) = &mut v1 {
+        v1.auto_filter = decode_opt_auto_filter(r)?;
+    }
     let tables = decode_tables(r)?;
 
     let row_count = r.read_var_u32("SheetCrdt.row_count")? as usize;
@@ -419,6 +474,32 @@ fn decode_sheet_crdt(r: &mut VarReader<'_>) -> Result<SheetCrdt, CollabError> {
         }
     }
 
+    let (freeze, auto_filter, comment_count) = if v1.is_some() {
+        (LwwReg::zero(FreezePanes::default()), LwwReg::zero(None), 0)
+    } else {
+        (
+            decode_lww(r, decode_freeze)?,
+            decode_lww(r, decode_opt_auto_filter)?,
+            r.read_var_u32("SheetCrdt.comment_count")? as usize,
+        )
+    };
+    if comment_count.saturating_mul(17) > r.remaining() {
+        return Err(CollabError::TruncatedBuffer {
+            context: "SheetCrdt.comments",
+        });
+    }
+    let mut comments = BTreeMap::new();
+    for _ in 0..comment_count {
+        let rid = RowId(r.read_u64_le("Comment.row")?);
+        let cid = ColId(r.read_u64_le("Comment.col")?);
+        let reg = decode_lww(r, decode_opt_comment)?;
+        if comments.insert((rid, cid), reg).is_some() {
+            return Err(CollabError::CorruptedPayload {
+                context: "duplicate cell comment in RSSN snapshot",
+            });
+        }
+    }
+
     Ok(SheetCrdt {
         id,
         pos,
@@ -429,14 +510,14 @@ fn decode_sheet_crdt(r: &mut VarReader<'_>) -> Result<SheetCrdt, CollabError> {
         rows,
         cols,
         merges,
+        freeze,
+        auto_filter,
+        comments,
         baseline: SheetBaselineMeta {
             default_row_px,
             default_col_px,
-            frozen_rows,
-            frozen_cols,
             conditional_formats,
             data_validations,
-            auto_filter,
             tables,
             page_setup,
             raw_ext_lst,
@@ -1435,7 +1516,7 @@ fn decode_data_validations(r: &mut VarReader<'_>) -> Result<Vec<DataValidationRu
     Ok(out)
 }
 
-fn encode_opt_auto_filter(w: &mut VarWriter, opt: Option<&AutoFilterState>) {
+pub(crate) fn encode_opt_auto_filter(w: &mut VarWriter, opt: Option<&AutoFilterState>) {
     match opt {
         None => w.write_u8(0),
         Some(af) => {
@@ -1496,7 +1577,7 @@ fn encode_opt_auto_filter(w: &mut VarWriter, opt: Option<&AutoFilterState>) {
     }
 }
 
-fn decode_opt_auto_filter(r: &mut VarReader<'_>) -> Result<Option<AutoFilterState>, CollabError> {
+pub(crate) fn decode_opt_auto_filter(r: &mut VarReader<'_>) -> Result<Option<AutoFilterState>, CollabError> {
     match r.read_u8("AutoFilter.flag")? {
         0 => Ok(None),
         1 => {

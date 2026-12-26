@@ -2201,6 +2201,7 @@ dependencies = [
 name = "rspreadsheet-wasm"
 version = "0.1.0"
 dependencies = [
+ "js-sys",
  "rspreadsheet-calc",
  "rspreadsheet-collab",
  "rspreadsheet-layout",

@@ -4,12 +4,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rspreadsheet_model::{
-    AxisMetric, BorderEdge, BorderStyle, CellBorders, CellCoord, CellError, CellStyle, CellValue,
-    ColId, HorizontalAlign, MergedRegion, RowId, SheetId, SheetVisibility, UnderlineStyle,
+    AutoFilterState, AxisMetric, BorderEdge, BorderStyle, CellBorders, CellComment, CellCoord,
+    CellError, CellStyle, CellValue, ColId, HorizontalAlign, MergedRegion, RowId, SheetId, SheetVisibility, UnderlineStyle,
     VerticalAlign, Workbook,
 };
 
 use crate::error::CollabError;
+use crate::snapshot::{decode_opt_auto_filter, encode_opt_auto_filter};
 use crate::frackey::FracKey;
 use crate::hlc::Hlc;
 
@@ -473,8 +474,15 @@ impl CellContent {
     }
 }
 
+/// Number of leading rows and columns pinned by Freeze Panes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct FreezePanes {
+    pub rows: u32,
+    pub cols: u32,
+}
+
 /// Commutative atomic CRDT register operation payload encoded inside `RSOP v1`.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub enum OpPayload {
     UpsertSheet {
         sheet: SheetId,
@@ -494,6 +502,14 @@ pub enum OpPayload {
     SetSheetPos {
         sheet: SheetId,
         pos: FracKey,
+    },
+    SetSheetFreeze {
+        sheet: SheetId,
+        freeze: FreezePanes,
+    },
+    SetAutoFilter {
+        sheet: SheetId,
+        filter: Option<AutoFilterState>,
     },
     UpsertRow {
         sheet: SheetId,
@@ -545,6 +561,10 @@ pub enum OpPayload {
         coord: CellCoord,
         style: CellStyle,
     },
+    SetCellComment {
+        coord: CellCoord,
+        comment: Option<CellComment>,
+    },
     SetMergeAlive {
         sheet: SheetId,
         region: MergedRegion,
@@ -558,7 +578,7 @@ pub enum OpPayload {
 }
 
 /// One uniquely identified, HLC-stamped CRDT operation in the `RSOP v1` op-log.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub struct CrdtOp {
     pub id: OpId,
     pub hlc: Hlc,
@@ -574,6 +594,34 @@ pub fn encode_rsop_delta(ops: &[CrdtOp]) -> Vec<u8> {
         encode_crdt_op(&mut w, op);
     }
     w.into_bytes()
+}
+
+/// Like [`encode_rsop_delta`], split so that each delta stays below `max_bytes`. Only a single
+/// operation larger than that makes one that does not.
+pub fn encode_rsop_deltas(ops: &[CrdtOp], max_bytes: usize) -> Vec<Vec<u8>> {
+    let mut deltas = Vec::new();
+    let mut body = VarWriter::with_capacity(ops.len() * 24);
+    let (mut count, mut start) = (0u32, 0usize);
+    let mut finish = |count: u32, body: &[u8]| {
+        let mut w = VarWriter::with_capacity(body.len() + 10);
+        w.write_raw(&RSOP_MAGIC);
+        w.write_var_u32(count);
+        w.write_raw(body);
+        deltas.push(w.into_bytes());
+    };
+    for op in ops {
+        let before = body.buf.len();
+        encode_crdt_op(&mut body, op);
+        if count > 0 && body.buf.len() - start + 10 > max_bytes {
+            finish(count, &body.buf[start..before]);
+            (count, start) = (0, before);
+        }
+        count += 1;
+    }
+    if count > 0 {
+        finish(count, &body.buf[start..]);
+    }
+    deltas
 }
 
 /// Decodes and validates a complete `RSOP v1` binary delta payload without mutating any state.
@@ -632,6 +680,16 @@ pub(crate) fn encode_crdt_op(w: &mut VarWriter, op: &CrdtOp) {
             w.write_u8(0x04);
             w.write_u16_le(sheet.0);
             encode_frackey(w, pos);
+        }
+        OpPayload::SetSheetFreeze { sheet, freeze } => {
+            w.write_u8(0x05);
+            w.write_u16_le(sheet.0);
+            encode_freeze(w, *freeze);
+        }
+        OpPayload::SetAutoFilter { sheet, filter } => {
+            w.write_u8(0x06);
+            w.write_u16_le(sheet.0);
+            encode_opt_auto_filter(w, filter.as_ref());
         }
         OpPayload::UpsertRow {
             sheet,
@@ -703,6 +761,11 @@ pub(crate) fn encode_crdt_op(w: &mut VarWriter, op: &CrdtOp) {
             encode_coord(w, *coord);
             encode_cell_style(w, style);
         }
+        OpPayload::SetCellComment { coord, comment } => {
+            w.write_u8(0x32);
+            encode_coord(w, *coord);
+            encode_opt_comment(w, comment.as_ref());
+        }
         OpPayload::SetMergeAlive {
             sheet,
             region,
@@ -757,6 +820,14 @@ pub(crate) fn decode_crdt_op(r: &mut VarReader<'_>) -> Result<CrdtOp, CollabErro
             sheet: SheetId(r.read_u16_le("SetSheetPos.sheet")?),
             pos: decode_frackey(r)?,
         },
+        0x05 => OpPayload::SetSheetFreeze {
+            sheet: SheetId(r.read_u16_le("SetSheetFreeze.sheet")?),
+            freeze: decode_freeze(r)?,
+        },
+        0x06 => OpPayload::SetAutoFilter {
+            sheet: SheetId(r.read_u16_le("SetAutoFilter.sheet")?),
+            filter: decode_opt_auto_filter(r)?,
+        },
         0x10 => OpPayload::UpsertRow {
             sheet: SheetId(r.read_u16_le("UpsertRow.sheet")?),
             row: RowId(r.read_u64_le("UpsertRow.row")?),
@@ -807,6 +878,10 @@ pub(crate) fn decode_crdt_op(r: &mut VarReader<'_>) -> Result<CrdtOp, CollabErro
             coord: decode_coord(r)?,
             style: decode_cell_style(r)?,
         },
+        0x32 => OpPayload::SetCellComment {
+            coord: decode_coord(r)?,
+            comment: decode_opt_comment(r)?,
+        },
         0x40 => OpPayload::SetMergeAlive {
             sheet: SheetId(r.read_u16_le("SetMergeAlive.sheet")?),
             region: decode_merged_region(r)?,
@@ -827,6 +902,46 @@ pub(crate) fn decode_crdt_op(r: &mut VarReader<'_>) -> Result<CrdtOp, CollabErro
         hlc,
         payload,
     })
+}
+
+pub(crate) fn encode_freeze(w: &mut VarWriter, freeze: FreezePanes) {
+    w.write_var_u32(freeze.rows);
+    w.write_var_u32(freeze.cols);
+}
+
+pub(crate) fn decode_freeze(r: &mut VarReader<'_>) -> Result<FreezePanes, CollabError> {
+    Ok(FreezePanes {
+        rows: r.read_var_u32("FreezePanes.rows")?,
+        cols: r.read_var_u32("FreezePanes.cols")?,
+    })
+}
+
+pub(crate) fn encode_opt_comment(w: &mut VarWriter, comment: Option<&CellComment>) {
+    match comment {
+        None => w.write_u8(0),
+        Some(c) => {
+            w.write_u8(1);
+            w.write_str(&c.author);
+            w.write_str(&c.text);
+            w.write_bool(c.resolved);
+        }
+    }
+}
+
+pub(crate) fn decode_opt_comment(
+    r: &mut VarReader<'_>,
+) -> Result<Option<CellComment>, CollabError> {
+    match r.read_u8("CellComment.flag")? {
+        0 => Ok(None),
+        1 => Ok(Some(CellComment {
+            author: r.read_str("CellComment.author")?,
+            text: r.read_str("CellComment.text")?,
+            resolved: r.read_bool("CellComment.resolved")?,
+        })),
+        _ => Err(CollabError::CorruptedPayload {
+            context: "CellComment.flag",
+        }),
+    }
 }
 
 #[inline]

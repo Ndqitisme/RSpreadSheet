@@ -49,6 +49,9 @@ pub enum CollabError {
     CorruptedPayload {
         context: &'static str,
     },
+    /// The edited row or column is neither in the workbook nor in the shared state. A blank row or
+    /// column allocated on the workbook is discarded when it is rebuilt; look its ID up again.
+    UnknownAxisId,
     /// Underlying worksheet / workbook model constraint error.
     Workbook(WorkbookError),
     /// Underlying grid dimension or axis ID error.
@@ -78,6 +81,7 @@ impl fmt::Display for CollabError {
                 f,
                 "requested checkout HLC ({requested_hlc:?}) precedes compacted history horizon ({min_available_hlc:?})"
             ),
+            Self::UnknownAxisId => f.write_str("edited row or column does not exist on the sheet"),
             Self::InvalidFracKey => {
                 f.write_str("invalid FracKey: key must be non-empty and must not end with 0x00")
             }

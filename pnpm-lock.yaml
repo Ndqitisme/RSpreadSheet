@@ -185,6 +185,46 @@ importers:
 
   .: {}
 
+  e2e:
+    dependencies:
+      '@rspreadsheet/collab':
+        specifier: workspace:*
+        version: link:../packages/collab
+      '@rspreadsheet/core':
+        specifier: workspace:*
+        version: link:../packages/core
+      '@rspreadsheet/plugin-sdk':
+        specifier: workspace:*
+        version: link:../packages/plugin-sdk
+      '@rspreadsheet/react':
+        specifier: workspace:*
+        version: link:../packages/react
+      '@rspreadsheet/server':
+        specifier: workspace:*
+        version: link:../packages/server
+      '@rspreadsheet/theme':
+        specifier: workspace:*
+        version: link:../packages/theme
+      '@rspreadsheet/wasm':
+        specifier: workspace:*
+        version: link:../packages/wasm
+      '@rspreadsheet/wasm-xls':
+        specifier: workspace:*
+        version: link:../packages/wasm-xls
+      react:
+        specifier: ^18.3.1
+        version: 18.3.1
+      react-dom:
+        specifier: ^18.3.1
+        version: 18.3.1(react@18.3.1)
+    devDependencies:
+      playwright-core:
+        specifier: ^1.56.0
+        version: 1.66.1
+      vite:
+        specifier: ^6.2.0
+        version: 6.4.6
+
   examples/react-vite:
     dependencies:
       '@rspreadsheet/core':
@@ -233,16 +273,22 @@ importers:
 
   packages/core:
     dependencies:
+      '@rspreadsheet/collab':
+        specifier: workspace:*
+        version: link:../collab
       '@rspreadsheet/plugin-sdk':
         specifier: workspace:*
         version: link:../plugin-sdk
       '@rspreadsheet/theme':
         specifier: workspace:*
         version: link:../theme
-    devDependencies:
-      '@rspreadsheet/collab':
+      '@rspreadsheet/wasm':
         specifier: workspace:*
-        version: link:../collab
+        version: link:../wasm
+      '@rspreadsheet/wasm-xls':
+        specifier: workspace:*
+        version: link:../wasm-xls
+    devDependencies:
       typescript:
         specifier: ^5.8.3
         version: 5.9.3
@@ -255,6 +301,9 @@ importers:
 
   packages/react:
     dependencies:
+      '@rspreadsheet/collab':
+        specifier: workspace:*
+        version: link:../collab
       '@rspreadsheet/core':
         specifier: workspace:*
         version: link:../core
@@ -265,9 +314,6 @@ importers:
         specifier: workspace:*
         version: link:../theme
     devDependencies:
-      '@rspreadsheet/collab':
-        specifier: workspace:*
-        version: link:../collab
       '@types/react':
         specifier: ^18.3.12
         version: 18.3.33
@@ -840,6 +886,11 @@ packages:
     resolution: {integrity: sha512-qcJu88Q2IWqJsDD529JKMdwGm/dvInW4HvQnRwiH9JtihJvzGOscDtHE3x1pBKeUOTysQ8kVmLnJ2kJu7yhcGA==}
     engines: {node: '>=12'}
 
+  playwright-core@1.66.1:
+    resolution: {integrity: sha512-lP5efAl+gYWinAxY57w9Nmrx84KG5xTxwNkMp+wygEFVXHLLjSIoVqRqW0DgJlLcTdr4qOKjyiyMb3tLHxJBAg==}
+    engines: {node: '>=20'}
+    hasBin: true
+
   postcss@8.5.35:
     resolution: {integrity: sha512-BcO2AITrmcLMT9E6ePMePF2b8zIO3bDQrwcojnCZFncJ0V5cdITS09TOST7mj1wm/lCCMPmwkYUX3kY5zdLifA==}
     engines: {node: ^10 || ^12 || >=14}
@@ -1353,6 +1404,8 @@ snapshots:
   picocolors@1.1.1: {}
 
   picomatch@4.0.7: {}
+
+  playwright-core@1.66.1: {}
 
   postcss@8.5.35:
     dependencies:

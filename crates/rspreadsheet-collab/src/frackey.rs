@@ -12,6 +12,9 @@ use crate::error::CollabError;
 /// above which `rebalance_window()` is triggered automatically.
 pub const MAX_FRACKEY_LEN: usize = 24;
 
+/// Evenly spaced positions of a whole sheet (at most 2^20 rows) all stay below this prefix.
+const TAIL_START: [u8; 4] = [0xFF; 4];
+
 /// Target upper key length (`12` bytes) selected by exponential window expansion during
 /// rebalancing so subsequent adversarial insertions at the same position have ample headroom.
 pub const REBALANCE_TARGET_LEN: usize = 12;
@@ -101,6 +104,42 @@ impl FracKey {
         })
     }
 
+    /// Position of a row or column that extends the sheet: past `last`, and otherwise decided by the
+    /// id alone, so that people who extend a sheet at the same time agree where each row goes
+    /// however far each of them went.
+    pub fn for_tail(id: impl StableAxisId, last: Option<&Self>) -> Self {
+        let mut key = TAIL_START.to_vec();
+        key.extend_from_slice(&id.seq().to_be_bytes()[3..]);
+        let by_id = Self::trimmed(key);
+        match last {
+            Some(last) if *last >= by_id => last.next_tail(),
+            _ => by_id,
+        }
+    }
+
+    /// The next position at the granularity of [`Self::for_tail`], or finer where that is used up.
+    fn next_tail(&self) -> Self {
+        let mut width = TAIL_START.len() + 5;
+        loop {
+            let mut key = self.0.clone();
+            key.resize(width, 0);
+            for digit in key.iter_mut().rev() {
+                *digit = digit.wrapping_add(1);
+                if *digit != 0 {
+                    return Self::trimmed(key);
+                }
+            }
+            width += 4;
+        }
+    }
+
+    fn trimmed(mut key: Vec<u8>) -> Self {
+        while key.last() == Some(&0) {
+            key.pop();
+        }
+        Self(key)
+    }
+
     /// Generates a canonical [`FracKey`] strictly between `left` and `right` (`left < result < right`).
     ///
     /// # Panics
@@ -135,6 +174,10 @@ impl FracKey {
         if count == 0 {
             return Ok(Vec::new());
         }
+        // Appending must leave the positions of the rows that come after it free.
+        let next_tail = left.filter(|l| right.is_none() && l.0.starts_with(&TAIL_START));
+        let next_tail = next_tail.map(Self::next_tail);
+        let right = right.or(next_tail.as_ref());
 
         let base_len = left
             .map_or(0, |k| k.0.len())

@@ -1,0 +1,5 @@
+/* Rules a host page is likely to have; none may reach into the grid. */
+* { box-sizing: content-box; }
+body { margin: 0; font: 20px/2 serif; color: red; }
+button, input, select { text-transform: uppercase; letter-spacing: 4px; padding: 20px; }
+canvas { border: 9px solid lime; }

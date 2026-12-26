@@ -1,0 +1,77 @@
+/** Serves the built app and drives it in a real browser. Licensed under MIT OR Apache-2.0. */
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { extname } from 'node:path';
+import { after } from 'node:test';
+import { chromium } from 'playwright-core';
+import { Sheet } from './sheet.mjs';
+
+const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.wasm': 'application/wasm' };
+const DIST = new URL('../dist/', import.meta.url);
+
+export async function serve(root = DIST, headers = {}) {
+  const server = createServer(async (req, res) => {
+    const path = new URL(req.url, 'http://x').pathname;
+    if (path === '/favicon.ico') return res.writeHead(204).end();
+    try {
+      const body = await readFile(new URL(`.${path === '/' ? '/index.html' : path}`, root));
+      res.writeHead(200, { 'content-type': TYPES[extname(path)] ?? 'text/html', ...headers });
+      res.end(body);
+    } catch {
+      res.writeHead(404).end();
+    }
+  });
+  await new Promise((listening) => server.listen(0, '127.0.0.1', listening));
+  after(() => server.close());
+  return `http://127.0.0.1:${server.address().port}`;
+}
+
+/** Set `E2E_BROWSER` to a Playwright channel, or to `chromium` for the downloaded build. */
+const channel = process.env.E2E_BROWSER ?? (process.platform === 'win32' ? 'msedge' : 'chrome');
+export const browser = await chromium.launch(channel === 'chromium' ? {} : { channel });
+after(() => browser.close());
+const origin = await serve();
+
+/** Records what is drawn on canvases: the grid has no text in the DOM to look at. */
+function recordDrawing() {
+  const proto = CanvasRenderingContext2D.prototype;
+  const { fillText, clearRect, fillRect } = proto;
+  const wipe = (ctx, w, h) => {
+    if (w * h > 0.8 * (ctx.canvas.clientWidth || 1) * (ctx.canvas.clientHeight || 1)) ctx.canvas.drawn = [];
+  };
+  proto.clearRect = function (x, y, w, h) {
+    wipe(this, w, h);
+    return clearRect.call(this, x, y, w, h);
+  };
+  proto.fillRect = function (x, y, w, h) {
+    wipe(this, w, h);
+    return fillRect.call(this, x, y, w, h);
+  };
+  proto.fillText = function (text, x, y, ...rest) {
+    (this.canvas.drawn ??= []).push({ text, x, y, font: this.font, color: this.fillStyle });
+    return fillText.call(this, text, x, y, ...rest);
+  };
+}
+
+/** Opens a page with one grid. The test fails on any uncaught error or console error. */
+export async function open(t, { url = origin, path = '/', grid = {}, context = {}, allow = /$^/ } = {}) {
+  const ctx = await browser.newContext({
+    viewport: { width: 1100, height: 720 },
+    permissions: ['clipboard-read', 'clipboard-write'],
+    ...context,
+  });
+  const page = await ctx.newPage();
+  const problems = [];
+  page.on('pageerror', (e) => problems.push(String(e.stack ?? e)));
+  page.on('console', (m) => m.type() === 'error' && problems.push(m.text()));
+  t.after(async () => {
+    await ctx.close();
+    assert.deepEqual(problems.filter((p) => !allow.test(p)), [], 'the page reported errors');
+  });
+  await page.addInitScript(recordDrawing);
+  await page.goto(url + path);
+  await page.waitForFunction(() => window.ready);
+  if (grid) await page.evaluate((g) => window.rs.add(g).then(() => {}), grid);
+  return new Sheet(page, page.locator('r-spreadsheet').first());
+}

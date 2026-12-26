@@ -144,6 +144,8 @@ export interface SyncAdapterSession {
   sendDelta(delta: Uint8Array): Promise<void>;
   sendPresence(presence: SyncPeerPresence): void;
   subscribe(callbacks: SyncAdapterCallbacks): () => void;
+  /** Tells the session what the workbook holds, so that a reconnect only asks for what is missing. */
+  updateLocalStateVector?(stateVector: Uint8Array): void;
   dispose?(): void | Promise<void>;
 }
 

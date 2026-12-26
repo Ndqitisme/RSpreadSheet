@@ -78,6 +78,7 @@ export {
   type SelectionAggregates,
   type SelectionRenderState,
   type SheetBackend,
+  type SheetEdit,
   type SheetLayoutMetrics,
   type SheetTabInfo,
   type StandaloneLightBackendOptions,
@@ -145,6 +146,7 @@ export {
   rangesIntersect,
   round15Significant,
   serializeClipboardData,
+  shiftFormula,
   tryParseLocaleNumber,
   tryReadStrictNumber,
   type ClipboardBorderEdge,
@@ -193,6 +195,16 @@ export {
   type PrintPaginationResult,
   type PrintPaperSize,
 } from './print.js';
+
+export type {
+  DialogForm,
+  DialogSpec,
+  Feature,
+  FeatureContext,
+  FeatureHost,
+  FeatureMenu,
+  Localized,
+} from './features/index.js';
 
 export {
   RSpreadsheetController,

@@ -1217,6 +1217,13 @@ impl SheetStore {
         self.extras.get(&(row, col))?.comment.as_ref()
     }
 
+    /// Cells carrying a [`CellComment`], in no particular order.
+    pub fn iter_comments(&self) -> impl Iterator<Item = (RowId, ColId, &CellComment)> {
+        self.extras
+            .iter()
+            .filter_map(|(&(row, col), extra)| Some((row, col, extra.comment.as_ref()?)))
+    }
+
     /// Attaches or clears a [`Hyperlink`] on `(row, col)`.
     pub fn set_hyperlink(&mut self, row: RowId, col: ColId, hyperlink: Option<Hyperlink>) {
         self.update_extra_entry(row, col, |entry| {

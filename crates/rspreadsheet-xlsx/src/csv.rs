@@ -235,6 +235,7 @@ fn classify_csv_field<'a>(
     field: Cow<'a, str>,
     was_quoted: bool,
     preserve_leading_zeros: bool,
+    decimal_comma: bool,
 ) -> ParsedCsvField<'a> {
     if field.is_empty() {
         return if was_quoted {
@@ -279,6 +280,7 @@ fn classify_csv_field<'a>(
     // (such as `"12345678901234567890"` or `1234567890123456`) into lossy `f64`!
     if !trimmed.is_empty()
         && !(was_quoted && preserve_leading_zeros && field.starts_with('0') && field.len() > 1)
+        && !(decimal_comma && trimmed.contains('.'))
         && looks_like_ascii_float(trimmed.as_bytes())
         && !exceeds_f64_15_digit_precision(trimmed.as_bytes())
     {
@@ -289,7 +291,63 @@ fn classify_csv_field<'a>(
         }
     }
 
+    if let Some(plain) = plain_number(trimmed.as_bytes(), decimal_comma) {
+        if !exceeds_f64_15_digit_precision(plain.as_bytes()) {
+            if let Ok(val) = plain.parse::<f64>() {
+                return ParsedCsvField::Number(val);
+            }
+        }
+    }
+
     ParsedCsvField::Text(field)
+}
+
+/// Rewrites a number that has group separators or a decimal comma (`1,234.5`, `1.234,5`, `12,5`)
+/// as `1234.5`. Returns `None` for anything else, including digits grouped irregularly.
+fn plain_number(field: &[u8], decimal_comma: bool) -> Option<String> {
+    let (group, decimal) = if decimal_comma { (b'.', b',') } else { (b',', b'.') };
+    let (sign, digits) = match field.split_first() {
+        Some((b'-', rest)) => ("-", rest),
+        Some((b'+', rest)) => ("", rest),
+        _ => ("", field),
+    };
+    let (whole, fraction) = match digits.iter().position(|&c| c == decimal) {
+        Some(at) => (&digits[..at], Some(&digits[at + 1..])),
+        None => (digits, None),
+    };
+    let all_digits = |part: &[u8]| !part.is_empty() && part.iter().all(u8::is_ascii_digit);
+    let groups: Vec<&[u8]> = whole.split(|&c| c == group).collect();
+    let grouped = groups.len() == 1
+        || (groups[0].len() <= 3 && groups[1..].iter().all(|part| part.len() == 3));
+    if !grouped || !groups.iter().all(|part| all_digits(part)) || !fraction.is_none_or(all_digits) {
+        return None;
+    }
+    let mut out = String::from(sign);
+    out.extend(groups.concat().iter().map(|&c| c as char));
+    if let Some(fraction) = fraction {
+        out.push('.');
+        out.extend(fraction.iter().map(|&c| c as char));
+    }
+    Some(out)
+}
+
+/// Whether numbers in the file use a decimal comma. Programs that write one separate the fields with
+/// semicolons or tabs, and a single such number settles how the whole file writes `1.234`.
+fn uses_decimal_comma(raw: &[u8], delimiter: u8) -> bool {
+    if delimiter == b',' {
+        return false;
+    }
+    let ends_field = |c: &u8| *c == delimiter || matches!(c, b'\n' | b'\r' | b'"');
+    memchr::memchr_iter(b',', raw).any(|at| {
+        // No number is longer than this; the bound keeps long prose cheap.
+        let from = at.saturating_sub(40);
+        let to = raw.len().min(at + 40);
+        let start = raw[from..at].iter().rposition(ends_field).map_or(from, |i| from + i + 1);
+        let end = raw[at..to].iter().position(ends_field).map_or(to, |i| at + i);
+        let field = raw[start..end].trim_ascii();
+        plain_number(field, true).is_some()
+            && (delimiter == b';' || plain_number(field, false).is_none())
+    })
 }
 
 /// Returns `true` when the decimal mantissa (before any `e`/`E` exponent) contains more than `15`
@@ -494,6 +552,7 @@ pub fn read_csv_streaming(bytes: &[u8], opts: &LoadOptions) -> Result<Workbook, 
     let delimiter = opts
         .csv_delimiter_override
         .unwrap_or_else(|| detect_csv_delimiter_utf8(raw));
+    let decimal_comma = uses_decimal_comma(raw, delimiter);
 
     let mut pos = 0usize;
     let mut fields: Vec<ParsedCsvField<'_>> = Vec::with_capacity(32);
@@ -525,6 +584,7 @@ pub fn read_csv_streaming(bytes: &[u8], opts: &LoadOptions) -> Result<Workbook, 
                     Cow::Borrowed(field_str),
                     false,
                     opts.preserve_leading_zeros_in_csv,
+                    decimal_comma,
                 ));
                 if next_sep.is_some() {
                     f_start = f_end + 1;
@@ -612,6 +672,7 @@ pub fn read_csv_streaming(bytes: &[u8], opts: &LoadOptions) -> Result<Workbook, 
                                     final_cow,
                                     true,
                                     opts.preserve_leading_zeros_in_csv,
+                                    decimal_comma,
                                 ));
                                 break;
                             }
@@ -629,6 +690,7 @@ pub fn read_csv_streaming(bytes: &[u8], opts: &LoadOptions) -> Result<Workbook, 
                                 field_cow,
                                 true,
                                 opts.preserve_leading_zeros_in_csv,
+                                decimal_comma,
                             ));
                             break;
                         }
@@ -643,6 +705,7 @@ pub fn read_csv_streaming(bytes: &[u8], opts: &LoadOptions) -> Result<Workbook, 
                     Cow::Borrowed(field_str),
                     false,
                     opts.preserve_leading_zeros_in_csv,
+                    decimal_comma,
                 ));
                 pos = f_end;
             }

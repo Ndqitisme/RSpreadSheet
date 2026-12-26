@@ -17,10 +17,22 @@ env:
 jobs:
   rust-workspace:
     name: Rust Workspace (11 Crates)
+    needs: [wasm-and-npm] # some tests load the built JavaScript client and UI
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Download built NPM packages
+        uses: actions/download-artifact@v4
+        with:
+          name: npm-dist
+          path: packages
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
 
       - name: Install Linux GTK / WebKitGTK headers for apps/desktop
         run: |
@@ -122,6 +134,54 @@ jobs:
             packages/wasm/dist/pkg/*
             packages/wasm-xls/dist/pkg/*
           if-no-files-found: error
+
+      - name: Upload built NPM packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-dist
+          path: packages/*/dist/**
+          if-no-files-found: error
+
+  end-to-end:
+    name: End-to-end (Browser, Collaboration Server & Clean Install)
+    needs: [wasm-and-npm]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built NPM packages
+        uses: actions/download-artifact@v4
+        with:
+          name: npm-dist
+          path: packages
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "pnpm"
+
+      - name: Install workspace dependencies
+        run: pnpm install
+
+      - name: Build the collaboration server
+        run: cargo build -p rspreadsheet-server
+
+      - name: Test the grid in Chrome and against the collaboration server
+        run: pnpm --filter rspreadsheet-e2e run e2e
+
+      - name: Install the packed packages into an empty project
+        run: pnpm --filter rspreadsheet-e2e run consumer
 
   dotnet-winforms:
     name: .NET WinForms Control, Tests, NuGet & Sample
@@ -225,6 +285,16 @@ jobs:
 
       - name: Run Desktop & Server unit/integration tests
         run: cargo test -p rspreadsheet-desktop -p rspreadsheet-server
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Drive the desktop application and a WinForms host
+        run: |
+          cargo build -p rspreadsheet-desktop
+          pnpm --filter rspreadsheet-e2e run windows
 
       - name: Build Release Desktop & Server binaries (path-remapped)
         run: node scripts/build-wasm.mjs --cargo-release -p rspreadsheet-server -p rspreadsheet-desktop

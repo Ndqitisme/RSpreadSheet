@@ -5,7 +5,12 @@
 //! or re-apply registers that still carry `applied_hlc` emitted by this exact peer's transaction.
 //! Any cell or axis modified more recently by a collaborator is preserved 100% untouched.
 
-use rspreadsheet_model::{AxisMetric, CellCoord, CellStyle, ColId, MergedRegion, RowId, SheetId};
+use std::collections::HashSet;
+
+use rspreadsheet_model::{
+    AutoFilterState, AxisMetric, CellComment, CellCoord, CellStyle, ColId, MergedRegion, RowId,
+    SheetId,
+};
 
 use crate::frackey::FracKey;
 use crate::hlc::Hlc;
@@ -28,11 +33,13 @@ pub enum UndoTarget {
     ColMetric(SheetId, ColId),
     CellContent(CellCoord),
     CellStyle(CellCoord),
+    CellComment(CellCoord),
+    AutoFilter(SheetId),
     MergeAlive(SheetId, MergedRegion),
 }
 
 /// Captured pre-mutation and post-mutation values for one LWW register.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub enum UndoTransition {
     SheetAlive {
         sheet: SheetId,
@@ -95,6 +102,16 @@ pub enum UndoTransition {
         prev: CellStyle,
         next: CellStyle,
     },
+    CellComment {
+        coord: CellCoord,
+        prev: Option<CellComment>,
+        next: Option<CellComment>,
+    },
+    AutoFilter {
+        sheet: SheetId,
+        prev: Option<AutoFilterState>,
+        next: Option<AutoFilterState>,
+    },
     MergeAlive {
         sheet: SheetId,
         region: MergedRegion,
@@ -118,6 +135,8 @@ impl UndoTransition {
             Self::ColMetric { sheet, col, .. } => UndoTarget::ColMetric(sheet, col),
             Self::CellContent { coord, .. } => UndoTarget::CellContent(coord),
             Self::CellStyle { coord, .. } => UndoTarget::CellStyle(coord),
+            Self::CellComment { coord, .. } => UndoTarget::CellComment(coord),
+            Self::AutoFilter { sheet, .. } => UndoTarget::AutoFilter(sheet),
             Self::MergeAlive { sheet, region, .. } => UndoTarget::MergeAlive(sheet, region),
         }
     }
@@ -136,6 +155,8 @@ impl UndoTransition {
             Self::ColMetric { prev, next, .. } => prev == next,
             Self::CellContent { prev, next, .. } => prev == next,
             Self::CellStyle { prev, next, .. } => prev == next,
+            Self::CellComment { prev, next, .. } => prev == next,
+            Self::AutoFilter { prev, next, .. } => prev == next,
             Self::MergeAlive { prev, next, .. } => prev == next,
         }
     }
@@ -209,6 +230,18 @@ impl UndoTransition {
                 },
             ) => *next = newer_next,
             (
+                Self::CellComment { next, .. },
+                Self::CellComment {
+                    next: newer_next, ..
+                },
+            ) => *next = newer_next,
+            (
+                Self::AutoFilter { next, .. },
+                Self::AutoFilter {
+                    next: newer_next, ..
+                },
+            ) => *next = newer_next,
+            (
                 Self::MergeAlive { next, .. },
                 Self::MergeAlive {
                     next: newer_next, ..
@@ -220,7 +253,7 @@ impl UndoTransition {
 }
 
 /// One register record inside a [`PeerUndoTransaction`], guarded by `applied_hlc`.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub struct UndoRecord {
     pub transition: UndoTransition,
     /// [`Hlc`] held by this register immediately prior to this step, allowing multi-step
@@ -234,7 +267,7 @@ pub struct UndoRecord {
 }
 
 /// Atomic local transaction containing one or more register [`UndoRecord`]s.
-#[derive(Clone, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, PartialEq, Debug, Default)]
 pub struct PeerUndoTransaction {
     pub records: Vec<UndoRecord>,
 }
@@ -291,6 +324,8 @@ pub struct PeerUndoManager {
     max_history: usize,
     tx_depth: u32,
     active_tx: PeerUndoTransaction,
+    /// Registers touched by `active_tx`, so a bulk edit does not rescan its records for each cell.
+    active_targets: HashSet<UndoTarget>,
     undo_stack: Vec<PeerUndoTransaction>,
     redo_stack: Vec<PeerUndoTransaction>,
 }
@@ -302,6 +337,7 @@ impl PeerUndoManager {
             max_history: DEFAULT_MAX_UNDO_HISTORY,
             tx_depth: 0,
             active_tx: PeerUndoTransaction::default(),
+            active_targets: HashSet::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }
@@ -346,6 +382,7 @@ impl PeerUndoManager {
     pub fn clear(&mut self) {
         self.tx_depth = 0;
         self.active_tx.records.clear();
+        self.active_targets.clear();
         self.undo_stack.clear();
         self.redo_stack.clear();
     }
@@ -374,7 +411,15 @@ impl PeerUndoManager {
     ) {
         debug_assert_eq!(applied_hlc.peer_id, self.peer_id);
         self.redo_stack.clear();
-        if let Some((target, orig_prev_hlc, new_hlc)) =
+        if self.active_targets.insert(transition.target()) {
+            if !transition.is_noop() {
+                self.active_tx.records.push(UndoRecord {
+                    transition,
+                    prev_hlc: prev_reg_hlc,
+                    applied_hlc: Some(applied_hlc),
+                });
+            }
+        } else if let Some((target, orig_prev_hlc, new_hlc)) =
             self.active_tx
                 .push_or_coalesce(prev_reg_hlc, applied_hlc, transition)
         {
@@ -509,6 +554,7 @@ impl PeerUndoManager {
     }
 
     fn flush_active_tx(&mut self) {
+        self.active_targets.clear();
         if !self.active_tx.is_empty() {
             let tx = std::mem::take(&mut self.active_tx);
             self.push_undo_bounded(tx);

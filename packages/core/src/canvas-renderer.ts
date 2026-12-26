@@ -170,6 +170,16 @@ interface CellCoordMeta {
   readonly col: number;
 }
 
+interface CellFont {
+  readonly sizePx: number;
+  /** Family name, or `''` for the UI font. */
+  readonly family: string;
+}
+
+/** The UI draws 11pt text at 12px so it lines up with the surrounding controls. */
+const PX_PER_PT = 12 / 11;
+const DEFAULT_FONT: CellFont = { sizePx: 12, family: '' };
+
 interface ContentOcclusionBox {
   readonly x1: number;
   readonly y1: number;
@@ -416,6 +426,7 @@ export class CanvasViewportRenderer {
     const paneSlices: { readonly pane: number; readonly start: number; readonly count: number }[] =
       [];
     const cellCoords = new Map<number, CellCoordMeta>();
+    const cellFonts = new Map<number, CellFont>();
     const overlaysByPane = new Map<number, Rsf1OverlayCmd[]>();
     let sawMarchingAnts = false;
     const selectedRows = new Set<number>();
@@ -434,6 +445,13 @@ export class CanvasViewportRenderer {
       }
       if (ov.kind === Rsf1OverlayKind.CellCoordTag) {
         cellCoords.set(ov.aux, { row: ov.colorArgb, col: ov.strOffset });
+        continue;
+      }
+      if (ov.kind === Rsf1OverlayKind.CellFont) {
+        cellFonts.set(ov.aux, {
+          sizePx: (ov.colorArgb / 100) * PX_PER_PT,
+          family: ov.label.replace(/["\\]/g, ''),
+        });
         continue;
       }
       if (ov.kind === Rsf1OverlayKind.MarchingAnts) {
@@ -531,6 +549,7 @@ export class CanvasViewportRenderer {
         slice.count,
         paneOverlays,
         cellCoords,
+        cellFonts,
         clipRect,
         activeCellRectByPane.get(slice.pane) ?? null,
         dpr,
@@ -556,6 +575,7 @@ export class CanvasViewportRenderer {
         0,
         paneOverlays,
         cellCoords,
+        cellFonts,
         clipRect,
         activeCellRectByPane.get(paneId) ?? null,
         dpr,
@@ -620,6 +640,7 @@ export class CanvasViewportRenderer {
     cellCount: number,
     paneOverlays: readonly Rsf1OverlayCmd[],
     cellCoords: ReadonlyMap<number, CellCoordMeta>,
+    cellFonts: ReadonlyMap<number, CellFont>,
     clipRect: PaneClipRect,
     activeCellRect: { x: number; y: number; w: number; h: number } | null,
     dpr: number,
@@ -809,7 +830,7 @@ export class CanvasViewportRenderer {
         continue;
       }
 
-      this.paintClippedCellText(cell, decorated, padX, occupiedContentBoxes);
+      this.paintClippedCellText(cell, decorated, padX, cellFonts.get(i) ?? DEFAULT_FONT, occupiedContentBoxes);
     }
 
     // Pass F: Interactive Cell Widgets (Checkboxes & Filter Buttons)
@@ -1012,6 +1033,7 @@ export class CanvasViewportRenderer {
       | NonNullable<ReturnType<PluginRegistry['resolveCellLook']>>
       | undefined,
     basePadX: number,
+    font: CellFont,
     occupiedContentBoxes?: ContentOcclusionBox[],
   ): void {
     const ctx = this.ctx;
@@ -1036,8 +1058,10 @@ export class CanvasViewportRenderer {
     const isUnderline = cell.underline || Boolean(look?.addFontStyles?.underline);
     const isStrike = cell.strike || Boolean(look?.addFontStyles?.strikethrough);
 
-    const fontSizePx = 12;
-    const lineHeightPx = 18; // 18/12 = 1.50 >= 1.45 so Vietnamese stacked diacritics (Ấ, Ể, Ỡ, ệ) never clip!
+    const fontSizePx = font.sizePx;
+    const lineHeightPx = fontSizePx * 1.5; // >= 1.45 so Vietnamese stacked diacritics (Ấ, Ể, Ỡ, ệ) never clip!
+    const scale = fontSizePx / DEFAULT_FONT.sizePx;
+    const family = font.family ? `"${font.family}", ` : '';
     const weight = isBold ? '600' : '400';
     const italicPrefix = isItalic ? 'italic ' : '';
 
@@ -1051,7 +1075,7 @@ export class CanvasViewportRenderer {
     ctx.textBaseline = 'middle';
     ctx.textAlign = 'left';
 
-    const lines = cell.wrap ? this.wrapTextToLines(cell.text, boxW, italicPrefix, weight, fontSizePx) : [cell.text];
+    const lines = cell.wrap ? this.wrapTextToLines(cell.text, boxW, `${italicPrefix}${weight} ${fontSizePx}px ${family}${UI_FONT_STACK}`) : [cell.text];
     const totalTextH = lines.length * lineHeightPx;
 
     let startCenterY: number;
@@ -1070,7 +1094,7 @@ export class CanvasViewportRenderer {
       const runWidths: number[] = [];
 
       for (const run of runs) {
-        ctx.font = `${italicPrefix}${weight} ${fontSizePx}px ${run.isCjk ? CJK_FONT_STACK : UI_FONT_STACK}`;
+        ctx.font = `${italicPrefix}${weight} ${fontSizePx}px ${family}${run.isCjk ? CJK_FONT_STACK : UI_FONT_STACK}`;
         const w = ctx.measureText(run.text).width;
         runWidths.push(w);
         lineWidth += w;
@@ -1087,7 +1111,7 @@ export class CanvasViewportRenderer {
       let cursorX = drawX;
       for (let rIdx = 0; rIdx < runs.length; rIdx++) {
         const run = runs[rIdx]!;
-        ctx.font = `${italicPrefix}${weight} ${fontSizePx}px ${run.isCjk ? CJK_FONT_STACK : UI_FONT_STACK}`;
+        ctx.font = `${italicPrefix}${weight} ${fontSizePx}px ${family}${run.isCjk ? CJK_FONT_STACK : UI_FONT_STACK}`;
         ctx.fillText(run.text, cursorX, centerY);
         cursorX += runWidths[rIdx]!;
       }
@@ -1095,8 +1119,8 @@ export class CanvasViewportRenderer {
       if (occupiedContentBoxes && lineWidth > 0) {
         const glyphLeft = Math.max(cell.xPx, drawX - 1);
         const glyphRight = Math.min(cell.xPx + cell.wPx, drawX + Math.min(boxW, lineWidth) + 1);
-        const glyphTop = Math.max(cell.yPx, centerY - 7);
-        const glyphBottom = Math.min(cell.yPx + cell.hPx, centerY + 7);
+        const glyphTop = Math.max(cell.yPx, centerY - 7 * scale);
+        const glyphBottom = Math.min(cell.yPx + cell.hPx, centerY + 7 * scale);
         if (glyphRight > glyphLeft && glyphBottom > glyphTop) {
           occupiedContentBoxes.push({
             x1: glyphLeft,
@@ -1110,8 +1134,8 @@ export class CanvasViewportRenderer {
       if (isUnderline && lineWidth > 0) {
         ctx.lineWidth = 1;
         ctx.beginPath();
-        ctx.moveTo(drawX, centerY + 6);
-        ctx.lineTo(drawX + Math.min(boxW, lineWidth), centerY + 6);
+        ctx.moveTo(drawX, centerY + 6 * scale);
+        ctx.lineTo(drawX + Math.min(boxW, lineWidth), centerY + 6 * scale);
         ctx.stroke();
       }
       if (isStrike && lineWidth > 0) {
@@ -1129,12 +1153,10 @@ export class CanvasViewportRenderer {
   private wrapTextToLines(
     raw: string,
     maxWidth: number,
-    italicPrefix: string,
-    weight: string,
-    fontSizePx: number,
+    font: string,
   ): string[] {
     const ctx = this.ctx;
-    ctx.font = `${italicPrefix}${weight} ${fontSizePx}px ${UI_FONT_STACK}`;
+    ctx.font = font;
     const paragraphs = raw.split(/\r?\n/);
     const lines: string[] = [];
 

@@ -939,8 +939,7 @@ fn build_cell_style_from_xf_attrs(
             && f.size_pt.is_none_or(|sz| (sz - 11.0).abs() < 1e-4);
 
         if !is_plain_default_font {
-            let same_family_as_default = font_id == 0
-                && f.family == default_font_0.and_then(|d| d.family.clone())
+            let same_family_as_default = f.family == default_font_0.and_then(|d| d.family.clone())
                 && is_standard_excel_default_font(f.family.as_deref());
             if !same_family_as_default {
                 cs.font_family = f.family.clone();

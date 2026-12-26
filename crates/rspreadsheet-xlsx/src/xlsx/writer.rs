@@ -29,6 +29,9 @@ use rspreadsheet_model::{
 };
 
 use crate::opc::OpcWriter;
+use crate::xlsx::comments::{
+    CT_COMMENTS, CT_VML_DRAWING, REL_TYPE_VML_DRAWING, plan_sheet_comments,
+};
 use crate::xlsx::metadata::{
     CONTENT_TYPE_SHEET_METADATA, INTERNAL_ROUNDTRIP_SIDECAR_PATH, OpcRelationship,
     PreservedCellMeta, PreservedWorkbookTab, REL_TYPE_SHEET_METADATA, RoundtripSidecar,
@@ -64,8 +67,6 @@ const REL_TYPE_HYPERLINK: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink";
 const REL_TYPE_DRAWING: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing";
-const REL_TYPE_VML_DRAWING: &str =
-    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/vmlDrawing";
 const REL_TYPE_TABLE: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/table";
 
@@ -592,6 +593,13 @@ pub fn write_xlsx_bytes(
     let mut sst_builder = SharedStringsBuilder::default();
     let mut written_worksheets: Vec<(String, Vec<u8>)> = Vec::with_capacity(wb.sheets.len());
     let mut updated_sheet_rels: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut comment_parts: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut taken_paths: HashSet<String> = wb
+        .unknown_parts
+        .raw_zip_entries
+        .keys()
+        .map(|p| p.to_ascii_lowercase())
+        .collect();
 
     for (idx, sh) in wb.sheets.iter().enumerate() {
         let plan = &planned_sheets[idx];
@@ -601,6 +609,20 @@ pub fn write_xlsx_bytes(
                 Some(raw) => parse_rels_xml(raw)?,
                 None => Vec::new(),
             };
+        let sheet_dir = plan.zip_path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let comments = plan_sheet_comments(
+            sh,
+            sheet_dir,
+            &existing_sh_rels,
+            |path| find_raw_entry_ci(&wb.unknown_parts.raw_zip_entries, path),
+            &mut taken_paths,
+        )?;
+        comment_parts.extend(comments.written);
+        for path in comments.removed {
+            deleted_part_paths_lower.insert(path.to_ascii_lowercase());
+        }
+        let comment_rels_changed = comments.rels.is_some();
+        let existing_sh_rels = comments.rels.unwrap_or(existing_sh_rels);
         let sh_cell_meta = cell_meta_by_sheet.get(&sh.id);
 
         let (sheet_xml, rels_update) = write_worksheet_xml(
@@ -616,7 +638,13 @@ pub fn write_xlsx_bytes(
         )?;
         written_worksheets.push((plan.zip_path.clone(), sheet_xml));
         match rels_update {
-            SheetRelsUpdate::Unchanged => {}
+            SheetRelsUpdate::Unchanged if !comment_rels_changed => {}
+            SheetRelsUpdate::Unchanged if existing_sh_rels.is_empty() => {
+                deleted_part_paths_lower.insert(sh_rels_path.to_ascii_lowercase());
+            }
+            SheetRelsUpdate::Unchanged => {
+                updated_sheet_rels.insert(sh_rels_path, write_rels_xml(&existing_sh_rels)?);
+            }
             SheetRelsUpdate::Updated(sh_rels_bytes) => {
                 updated_sheet_rels.insert(sh_rels_path, sh_rels_bytes);
             }
@@ -720,6 +748,7 @@ pub fn write_xlsx_bytes(
         preserved_ct,
         &live_ws_zip_paths,
         &deleted_part_paths_lower,
+        comment_parts.keys(),
         sidecar.orig_wb_path.as_deref(),
         has_metadata_part,
         has_vba_project,
@@ -784,6 +813,9 @@ pub fn write_xlsx_bytes(
 
     for (ws_path, ws_bytes) in &written_worksheets {
         write_opc_part(&mut opc, &mut written_paths_lower, ws_path, ws_bytes)?;
+    }
+    for (path, bytes) in &comment_parts {
+        write_opc_part(&mut opc, &mut written_paths_lower, path, bytes)?;
     }
     for (rels_path, rels_bytes) in &updated_sheet_rels {
         write_opc_part(&mut opc, &mut written_paths_lower, rels_path, rels_bytes)?;
@@ -2543,10 +2575,11 @@ fn write_breaks_section(
 /// Non-destructively merges required SpreadsheetML content types into `[Content_Types].xml`,
 /// keeping 100% of existing `<Default>` and `<Override>` entries for Charts, Chartsheets, Pivots,
 /// Drawings, Slicers, CustomXML, and VBA Macro `vbaProject.bin`!
-fn build_or_merge_content_types_xml(
+fn build_or_merge_content_types_xml<'a>(
     preserved_ct: Option<&[u8]>,
     live_ws_zip_paths: &[&str],
     deleted_part_paths_lower: &HashSet<String>,
+    comment_part_paths: impl Iterator<Item = &'a String>,
     orig_wb_path: Option<&str>,
     has_metadata_part: bool,
     has_vba_project: bool,
@@ -2619,6 +2652,14 @@ fn build_or_merge_content_types_xml(
     for ws_zip in live_ws_zip_paths {
         let part_name = format!("/{}", ws_zip.trim_start_matches('/'));
         upsert_ct_override(&mut overrides, &part_name, CT_WORKSHEET);
+    }
+    for path in comment_part_paths {
+        let content_type = if path.ends_with(".vml") {
+            CT_VML_DRAWING
+        } else {
+            CT_COMMENTS
+        };
+        upsert_ct_override(&mut overrides, &format!("/{path}"), content_type);
     }
     upsert_ct_override(&mut overrides, "/xl/styles.xml", CT_STYLES);
     upsert_ct_override(&mut overrides, "/xl/sharedStrings.xml", CT_SHARED_STRINGS);

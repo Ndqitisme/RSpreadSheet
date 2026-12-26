@@ -28,6 +28,10 @@ pub enum WasmEngineError {
     SheetOutOfRange { sheet: u16, count: usize },
     /// Cell coordinates exceed Excel grid bounds (`1,048,576 × 16,384`).
     CellOutOfBounds { row: u32, col: u32 },
+    /// The row order passed to a sort is not a permutation of the data rows.
+    InvalidRowOrder,
+    /// A sort would tear merged cells apart.
+    SortAcrossMergedCells,
     /// Formula syntax error reported by `rspreadsheet-calc`.
     FormulaParse(ParseError),
     /// OpenXML `.xlsx` or `.csv` I/O failure.
@@ -52,6 +56,8 @@ impl WasmEngineError {
             Self::EncryptedWorkbook => "WASM_ENCRYPTED",
             Self::SheetOutOfRange { .. } => "WASM_SHEET_OUT_OF_RANGE",
             Self::CellOutOfBounds { .. } | Self::GridBounds(_) => "WASM_CELL_OUT_OF_BOUNDS",
+            Self::InvalidRowOrder => "WASM_INVALID_ROW_ORDER",
+            Self::SortAcrossMergedCells => "WASM_SORT_MERGED_CELLS",
             Self::FormulaParse(_) => "WASM_FORMULA_ERROR",
             Self::Io(_) => "WASM_IO_ERROR",
             Self::Workbook(_) => "WASM_WORKBOOK_ERROR",
@@ -88,6 +94,14 @@ impl fmt::Display for WasmEngineError {
             Self::CellOutOfBounds { row, col } => write!(
                 f,
                 "[{code}] Tọa độ ô ({row}, {col}) vượt giới hạn lưới Excel ({EXCEL_MAX_ROWS} hàng × {EXCEL_MAX_COLS} cột) / Cell ({row}, {col}) exceeds Excel grid bounds."
+            ),
+            Self::InvalidRowOrder => write!(
+                f,
+                "[{code}] Thứ tự hàng cần sắp xếp không khớp vùng dữ liệu / Row order does not match the data rows."
+            ),
+            Self::SortAcrossMergedCells => write!(
+                f,
+                "[{code}] Vùng sắp xếp có ô gộp; hãy bỏ gộp ô, sau đó sắp xếp lại / The range contains merged cells; unmerge them, then sort again."
             ),
             Self::FormulaParse(err) => write!(
                 f,

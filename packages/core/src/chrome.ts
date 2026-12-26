@@ -105,6 +105,9 @@ export interface ChromeMessages {
   readonly syncConnected: string;
   readonly syncError: string;
   readonly cancel: string;
+  readonly dataMenu: string;
+  readonly insertMenu: string;
+  readonly formatMenu: string;
   readonly applyOk: string;
   readonly close: string;
   readonly printTitle: string;
@@ -132,6 +135,10 @@ export interface ChromeMessages {
   readonly lanConnectError: string;
   readonly lanAdapterMissing: string;
   readonly pluginActionError: string;
+  readonly editError: string;
+  readonly syncRejected: string;
+  readonly syncFailed: string;
+  readonly lanReplaceNotice: string;
 }
 
 export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
@@ -214,6 +221,9 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
   syncConnected: 'Đã đồng bộ LAN',
   syncError: 'Lỗi kết nối LAN',
   cancel: 'Hủy',
+  dataMenu: 'Dữ liệu',
+  insertMenu: 'Chèn',
+  formatMenu: 'Định dạng nâng cao',
   applyOk: 'OK',
   close: 'Đóng',
   printTitle: 'Thiết lập trang và xem trước bản in',
@@ -246,6 +256,11 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
     'Chưa nạp mô-đun đồng bộ mạng LAN (@rspreadsheet/collab). Đăng ký bộ đồng bộ trước khi bấm "Kết nối phiên".',
   pluginActionError:
     'Tác vụ tiện ích gặp lỗi. Kiểm tra cấu hình tiện ích và thực hiện lại thao tác.',
+  editError: 'Không thực hiện được thao tác.',
+  syncRejected: 'Máy chủ từ chối thay đổi. Kiểm tra quyền chỉnh sửa, sau đó kết nối lại phiên.',
+  syncFailed: 'Không đồng bộ được với phòng. Kiểm tra ngày giờ của máy, sau đó kết nối lại phiên.',
+  lanReplaceNotice:
+    'Bảng tính của phòng thay thế bảng tính đang mở. Lưu tệp trước khi bấm "Kết nối phiên".',
 });
 
 export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
@@ -315,9 +330,9 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
   cut: 'Cut',
   paste: 'Paste',
   insertRowAbove: 'Insert Row Above',
-  deleteRow: 'Delete Selected Row',
+  deleteRow: 'Delete Selected Rows',
   insertColLeft: 'Insert Column Left',
-  deleteCol: 'Delete Selected Column',
+  deleteCol: 'Delete Selected Columns',
   clearContents: 'Clear Cell Contents',
   toggleCheckbox: 'Toggle Checkbox',
   statusCount: 'Count',
@@ -328,6 +343,9 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
   syncConnected: 'LAN Synced',
   syncError: 'LAN Sync Error',
   cancel: 'Cancel',
+  dataMenu: 'Data',
+  insertMenu: 'Insert',
+  formatMenu: 'More formatting',
   applyOk: 'OK',
   close: 'Close',
   printTitle: 'Page Setup & Print Preview',
@@ -360,6 +378,11 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
     'LAN sync module (@rspreadsheet/collab) is not available. Register a sync adapter before clicking "Connect Session".',
   pluginActionError:
     'Plugin command failed. Check the plugin configuration and repeat the action.',
+  editError: 'The action could not be completed.',
+  syncRejected: 'The server rejected the change. Check your edit permission, then connect again.',
+  syncFailed: 'Changes cannot be synchronized with the room. Check the date and time of this computer, then connect again.',
+  lanReplaceNotice:
+    'The workbook of the room replaces the open workbook. Save the file before clicking "Connect Session".',
 });
 
 export function getChromeMessages(localeId: SupportedLocaleId): ChromeMessages {
@@ -803,6 +826,10 @@ export function buildSpreadsheetShadowCss(): string {
   user-select: text;
 }
 
+.rs-dialog-note {
+  margin: 0;
+  color: var(--rs-text-muted);
+}
 .rs-dialog-error {
   padding: 8px 10px;
   border-radius: var(--rs-radius-sm);
@@ -1405,8 +1432,91 @@ export function buildSpreadsheetShadowCss(): string {
   background: #FFFFFF;
 }
 
+.rs-dialog-form {
+  flex-direction: column;
+  flex-wrap: nowrap;
+  gap: 12px;
+}
+
+.rs-dialog > .rs-dialog-error {
+  flex: none;
+  margin: 0 16px 12px;
+}
+
+.rs-field-row {
+  display: flex;
+  gap: 12px;
+}
+
+.rs-field-row > * {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.rs-choice {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.rs-choice > legend {
+  padding: 0 0 4px;
+  font-size: 12px;
+  color: var(--rs-text-label);
+}
+
+.rs-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 24px;
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.rs-check > input {
+  margin: 0;
+  accent-color: var(--rs-accent);
+}
+
+.rs-textarea {
+  height: auto;
+  padding: 6px 8px;
+  resize: vertical;
+}
+
+.rs-input-color {
+  width: 56px;
+  padding: 2px;
+}
+
+.rs-notice {
+  position: absolute;
+  left: 50%;
+  bottom: 44px;
+  z-index: 70;
+  max-width: calc(100% - 32px);
+  padding: 8px 14px;
+  transform: translateX(-50%);
+  border: 1px solid var(--rs-border);
+  border-radius: var(--rs-radius-md);
+  background: var(--rs-bg-surface);
+  color: var(--rs-text-primary);
+  box-shadow: var(--rs-shadow-e2);
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.rs-dialog-secondary {
+  margin-right: auto;
+}
+
 .rs-dialog-foot {
   display: flex;
+  flex: none;
   justify-content: flex-end;
   gap: 8px;
   padding: 12px 16px;

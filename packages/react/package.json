@@ -23,21 +23,15 @@
     "LICENSE-APACHE"
   ],
   "dependencies": {
+    "@rspreadsheet/collab": "workspace:*",
     "@rspreadsheet/core": "workspace:*",
     "@rspreadsheet/plugin-sdk": "workspace:*",
     "@rspreadsheet/theme": "workspace:*"
   },
   "peerDependencies": {
-    "react": ">=18.0.0",
-    "@rspreadsheet/collab": "^0.1.0"
-  },
-  "peerDependenciesMeta": {
-    "@rspreadsheet/collab": {
-      "optional": true
-    }
+    "react": ">=18.0.0"
   },
   "devDependencies": {
-    "@rspreadsheet/collab": "workspace:*",
     "@types/react": "^18.3.12",
     "@types/react-dom": "^18.3.1",
     "react": "^18.3.1",

@@ -21,7 +21,7 @@
     "LICENSE-APACHE"
   ],
   "scripts": {
-    "build:wasm": "node ../../scripts/build-wasm.mjs --crate crates/rspreadsheet-wasm --out-dir packages/wasm/dist/pkg --out-name rspreadsheet_wasm --forbid-xls-deps",
+    "build:wasm": "node ../../scripts/build-wasm.mjs --crate crates/rspreadsheet-wasm --out-dir packages/wasm/dist/pkg --out-name rspreadsheet_wasm --forbid-xls-deps && node -e \"require('node:fs').copyFileSync('dist/pkg/rspreadsheet_wasm.d.ts', 'src/pkg/rspreadsheet_wasm.d.ts')\"",
     "build:ts": "tsc -p tsconfig.json",
     "build": "tsc -p tsconfig.json && node -e \"const fs = require('node:fs'); for (const req of ['dist/pkg/rspreadsheet_wasm_bg.wasm', 'dist/pkg/rspreadsheet_wasm.js', 'dist/pkg/rspreadsheet_wasm.d.ts']) { if (!fs.existsSync(req)) { console.error('Missing ' + req + ' (run build:wasm first)'); process.exit(1); } } const maps = fs.readdirSync('dist', { recursive: true }).filter((p) => String(p).endsWith('.map')); if (maps.length > 0) { console.error('Unexpected .map files in dist:', maps); process.exit(1); }\"",
     "typecheck": "tsc -p tsconfig.json --noEmit",

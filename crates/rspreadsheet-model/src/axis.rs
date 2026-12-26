@@ -357,6 +357,11 @@ impl<Id: StableAxisId> AxisIndex<Id> {
         }
     }
 
+    /// Keeps `id`, which belongs to a deleted row or column, from being given to a new one.
+    pub fn reserve_id(&mut self, id: Id) {
+        self.observe_id(id);
+    }
+
     fn observe_id(&mut self, id: Id) {
         let p24 = id.peer_id() & MAX_PEER_ID;
         let next = id.seq().saturating_add(1);

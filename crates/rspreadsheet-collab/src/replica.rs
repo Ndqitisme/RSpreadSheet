@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use rspreadsheet_model::{
-    AutoFilterState, AxisMetric, CellCoord, CellExtra, CellStyle, ColId, ConditionalFormatRule,
+    AutoFilterState, AxisMetric, CellComment, CellCoord, CellExtra, CellStyle, ColId, ConditionalFormatRule,
     DEFAULT_COL_WIDTH_PX, DEFAULT_ROW_HEIGHT_PX, DataValidationRule, DefinedName, EXCEL_MAX_COLS,
     EXCEL_MAX_ROWS, MAX_PEER_ID, MAX_SHEET_NAME_CHARS, MergeError, MergedRegion, PageSetup, RowId,
     SheetId, SheetStore, SheetVisibility, StableAxisId, StyleId, TableDef, UnknownPartsStore,
@@ -18,8 +18,8 @@ use crate::error::CollabError;
 use crate::frackey::{FracKey, REBALANCE_TARGET_LEN, rebalance_around_index};
 use crate::hlc::{Hlc, HlcClock};
 use crate::oplog::{
-    CellContent, CrdtOp, CrdtValue, OpId, OpPayload, StateVector, decode_rsop_delta,
-    encode_rsop_delta,
+    CellContent, CrdtOp, CrdtValue, FreezePanes, OpId, OpPayload, StateVector, decode_rsop_delta,
+    encode_rsop_delta, encode_rsop_deltas,
 };
 use crate::rsws::{RswsPeerPresence, StableCellCoord, StableCellRange};
 use crate::snapshot::{CompactedState, decode_compacted_state, encode_compacted_state};
@@ -110,6 +110,20 @@ pub enum LocalMutation {
         sheet: SheetId,
         col: ColId,
         metric: AxisMetric,
+    },
+    SetFreeze {
+        sheet: SheetId,
+        freeze: FreezePanes,
+    },
+    SetAutoFilter {
+        sheet: SheetId,
+        filter: Option<AutoFilterState>,
+    },
+    SetComment {
+        sheet: SheetId,
+        row: RowId,
+        col: ColId,
+        comment: Option<CellComment>,
     },
     AddMerge {
         sheet: SheetId,
@@ -248,11 +262,8 @@ impl Default for CellRegister {
 pub struct SheetBaselineMeta {
     pub default_row_px: u16,
     pub default_col_px: u16,
-    pub frozen_rows: u32,
-    pub frozen_cols: u32,
     pub conditional_formats: Vec<ConditionalFormatRule>,
     pub data_validations: Vec<DataValidationRule>,
-    pub auto_filter: Option<AutoFilterState>,
     pub tables: Vec<TableDef>,
     pub page_setup: PageSetup,
     pub raw_ext_lst: Option<Vec<u8>>,
@@ -264,11 +275,8 @@ impl Default for SheetBaselineMeta {
         Self {
             default_row_px: DEFAULT_ROW_HEIGHT_PX,
             default_col_px: DEFAULT_COL_WIDTH_PX,
-            frozen_rows: 0,
-            frozen_cols: 0,
             conditional_formats: Vec::new(),
             data_validations: Vec::new(),
-            auto_filter: None,
             tables: Vec::new(),
             page_setup: PageSetup::default(),
             raw_ext_lst: None,
@@ -332,6 +340,9 @@ pub struct SheetCrdt {
     pub rows: BTreeMap<RowId, AxisEntry<RowId>>,
     pub cols: BTreeMap<ColId, AxisEntry<ColId>>,
     pub merges: BTreeMap<MergeKey, LwwReg<bool>>,
+    pub freeze: LwwReg<FreezePanes>,
+    pub auto_filter: LwwReg<Option<AutoFilterState>>,
+    pub comments: BTreeMap<(RowId, ColId), LwwReg<Option<CellComment>>>,
     pub baseline: SheetBaselineMeta,
 }
 
@@ -347,6 +358,9 @@ impl SheetCrdt {
             rows: BTreeMap::new(),
             cols: BTreeMap::new(),
             merges: BTreeMap::new(),
+            freeze: LwwReg::zero(FreezePanes::default()),
+            auto_filter: LwwReg::zero(None),
+            comments: BTreeMap::new(),
             baseline: SheetBaselineMeta::default(),
         }
     }
@@ -415,6 +429,26 @@ impl CrdtCoreState {
                     .or_insert_with(|| SheetCrdt::placeholder(*sheet));
                 entry.pos.apply(pos.clone(), hlc, oid)
             }
+            OpPayload::SetSheetFreeze { sheet, freeze } => self
+                .sheets
+                .entry(*sheet)
+                .or_insert_with(|| SheetCrdt::placeholder(*sheet))
+                .freeze
+                .apply(*freeze, hlc, oid),
+            OpPayload::SetAutoFilter { sheet, filter } => self
+                .sheets
+                .entry(*sheet)
+                .or_insert_with(|| SheetCrdt::placeholder(*sheet))
+                .auto_filter
+                .apply(filter.clone(), hlc, oid),
+            OpPayload::SetCellComment { coord, comment } => self
+                .sheets
+                .entry(coord.sheet)
+                .or_insert_with(|| SheetCrdt::placeholder(coord.sheet))
+                .comments
+                .entry((coord.row, coord.col))
+                .or_insert_with(|| LwwReg::zero(None))
+                .apply(comment.clone(), hlc, oid),
             OpPayload::UpsertRow {
                 sheet,
                 row,
@@ -696,11 +730,11 @@ impl CrdtCoreState {
             store.tab_color_argb = sc.tab_color_argb.value;
             store.rows.set_default_size_px(sc.baseline.default_row_px);
             store.cols.set_default_size_px(sc.baseline.default_col_px);
-            store.frozen_rows = sc.baseline.frozen_rows;
-            store.frozen_cols = sc.baseline.frozen_cols;
+            store.frozen_rows = sc.freeze.value.rows;
+            store.frozen_cols = sc.freeze.value.cols;
             store.conditional_formats = sc.baseline.conditional_formats.clone();
             store.data_validations = sc.baseline.data_validations.clone();
-            store.auto_filter = sc.baseline.auto_filter.clone();
+            store.auto_filter = sc.auto_filter.value.clone();
             store.tables = sc.baseline.tables.clone();
             store.page_setup = sc.baseline.page_setup.clone();
             store.raw_ext_lst = sc.baseline.raw_ext_lst.clone();
@@ -713,6 +747,9 @@ impl CrdtCoreState {
                 store.rows.insert_with_id(idx as u32, r_entry.id);
                 store.rows.set_metric(r_entry.id, r_entry.metric.value);
             }
+            for r in sc.rows.values().filter(|r| !r.alive.value) {
+                store.rows.reserve_id(r.id);
+            }
 
             // Live columns sorted by `(FracKey, ColId)`.
             let mut live_cols: Vec<&AxisEntry<ColId>> =
@@ -721,6 +758,9 @@ impl CrdtCoreState {
             for (idx, c_entry) in live_cols.iter().enumerate() {
                 store.cols.insert_with_id(idx as u32, c_entry.id);
                 store.cols.set_metric(c_entry.id, c_entry.metric.value);
+            }
+            for c in sc.cols.values().filter(|c| !c.alive.value) {
+                store.cols.reserve_id(c.id);
             }
 
             // Populate live cells in canonical visual `(row_idx, col_idx)` order so
@@ -758,15 +798,18 @@ impl CrdtCoreState {
                     if let Some(runs) = &extra.rich_text {
                         store.set_rich_text(rid, cid, Some(runs.clone()));
                     }
-                    if let Some(comment) = &extra.comment {
-                        store.set_comment(rid, cid, Some(comment.clone()));
-                    }
                     if let Some(link) = &extra.hyperlink {
                         store.set_hyperlink(rid, cid, Some(link.clone()));
                     }
                     if extra.checkbox {
                         store.set_checkbox(rid, cid, true);
                     }
+                }
+            }
+
+            for (&(rid, cid), reg) in &sc.comments {
+                if reg.value.is_some() && store.rows.contains(rid) && store.cols.contains(cid) {
+                    store.set_comment(rid, cid, reg.value.clone());
                 }
             }
 
@@ -921,6 +964,9 @@ pub struct CollabReplica {
     undo_mgr: PeerUndoManager,
     bootstrapped: bool,
     wb_canonicalized: bool,
+    projection_deferrals: u32,
+    projection_stale: bool,
+    projection_epoch: u64,
 }
 
 impl CollabReplica {
@@ -939,7 +985,17 @@ impl CollabReplica {
             undo_mgr: PeerUndoManager::new(peer_id),
             bootstrapped: false,
             wb_canonicalized: false,
+            projection_deferrals: 0,
+            projection_stale: false,
+            projection_epoch: 0,
         }
+    }
+
+    /// Accepts changes however far ahead of the local clock they are.
+    #[must_use]
+    pub fn without_drift_limit(mut self) -> Self {
+        self.clock.set_max_drift_ms(u64::MAX);
+        self
     }
 
     #[inline]
@@ -1010,7 +1066,7 @@ impl CollabReplica {
         self.state_vector = StateVector::new();
         self.undo_mgr.clear();
         self.bootstrapped = true;
-        self.wb_canonicalized = false;
+        self.wb_canonicalized = true;
 
         self.state.wb_baseline = WorkbookBaseline {
             active_sheet: wb.active_sheet,
@@ -1043,11 +1099,8 @@ impl CollabReplica {
                 sc.baseline = SheetBaselineMeta {
                     default_row_px: sheet_store.rows.default_size_px(),
                     default_col_px: sheet_store.cols.default_size_px(),
-                    frozen_rows: sheet_store.frozen_rows,
-                    frozen_cols: sheet_store.frozen_cols,
                     conditional_formats: sheet_store.conditional_formats.clone(),
                     data_validations: sheet_store.data_validations.clone(),
-                    auto_filter: sheet_store.auto_filter.clone(),
                     tables: sheet_store.tables.clone(),
                     page_setup: sheet_store.page_setup.clone(),
                     raw_ext_lst: sheet_store.raw_ext_lst.clone(),
@@ -1104,6 +1157,32 @@ impl CollabReplica {
                 });
             }
 
+            let freeze = FreezePanes {
+                rows: sheet_store.frozen_rows,
+                cols: sheet_store.frozen_cols,
+            };
+            let mut view_payloads = Vec::new();
+            if freeze != FreezePanes::default() {
+                view_payloads.push(OpPayload::SetSheetFreeze {
+                    sheet: sheet_store.id,
+                    freeze,
+                });
+            }
+            if sheet_store.auto_filter.is_some() {
+                view_payloads.push(OpPayload::SetAutoFilter {
+                    sheet: sheet_store.id,
+                    filter: sheet_store.auto_filter.clone(),
+                });
+            }
+            for payload in view_payloads {
+                boot_seq += 1;
+                self.record_and_apply_bootstrap_op(CrdtOp {
+                    id: OpId::new(BOOTSTRAP_PEER_ID, boot_seq),
+                    hlc: boot_hlc,
+                    payload,
+                });
+            }
+
             for (_, _, rid, cid, cell_view) in sheet_store.iter_populated_cells() {
                 let coord = CellCoord::new(sheet_store.id, rid, cid);
                 if !cell_view.value.is_empty() {
@@ -1131,11 +1210,24 @@ impl CollabReplica {
                     });
                 }
                 if cell_view.has_extra {
-                    if let (Some(extra), Some(sc)) = (
-                        sheet_store.get_extra(rid, cid),
-                        self.state.sheets.get_mut(&sheet_store.id),
-                    ) {
-                        sc.baseline.extras.insert((rid, cid), extra.clone());
+                    if let Some(extra) = sheet_store.get_extra(rid, cid) {
+                        let mut extra = extra.clone();
+                        if let Some(comment) = extra.comment.take() {
+                            boot_seq += 1;
+                            self.record_and_apply_bootstrap_op(CrdtOp {
+                                id: OpId::new(BOOTSTRAP_PEER_ID, boot_seq),
+                                hlc: boot_hlc,
+                                payload: OpPayload::SetCellComment {
+                                    coord,
+                                    comment: Some(comment),
+                                },
+                            });
+                        }
+                        if !extra.is_empty() {
+                            if let Some(sc) = self.state.sheets.get_mut(&sheet_store.id) {
+                                sc.baseline.extras.insert((rid, cid), extra);
+                            }
+                        }
                     }
                 }
             }
@@ -1190,8 +1282,7 @@ impl CollabReplica {
             self.bootstrap_from_workbook(wb, now_ms);
         }
 
-        // Check whether this local mutation can update `wb` in-place in O(1)/O(rows) while
-        // remaining 100% identical to `materialize_workbook()` (no string/style table reordering).
+        // Check whether this local mutation can update `wb` in-place in O(1)/O(rows).
         let fast_patch = self.plan_fast_wb_patch(wb, &mut_cmd);
 
         let mut dirty = BTreeSet::new();
@@ -1203,11 +1294,55 @@ impl CollabReplica {
         self.undo_mgr.commit_transaction();
         res?;
 
-        if !self.try_apply_fast_wb_patch(wb, fast_patch, &self.oplog[ops_before..]) {
-            *wb = self.state.materialize_workbook();
-            self.wb_canonicalized = true;
+        if self.projection_stale
+            || !self.try_apply_fast_wb_patch(wb, fast_patch, &self.oplog[ops_before..])
+        {
+            self.projection_stale = true;
+            if self.projection_deferrals == 0 {
+                self.project_if_stale(wb);
+            }
         }
         Ok(dirty.into_iter().collect())
+    }
+
+    /// Starts postponing full projections of the CRDT state into `wb`, so a bulk edit rebuilds the
+    /// workbook once in [`Self::flush_projection`] instead of once per cell. Until then `wb` keeps
+    /// its row/column IDs but may hold stale cell contents. Calls nest.
+    pub fn defer_projection(&mut self) {
+        self.projection_deferrals += 1;
+    }
+
+    /// Ends the innermost [`Self::defer_projection`] and brings `wb` in line with the CRDT state.
+    pub fn flush_projection(&mut self, wb: &mut Workbook) {
+        self.projection_deferrals = self.projection_deferrals.saturating_sub(1);
+        self.project_if_stale(wb);
+    }
+
+    /// Shows in `wb` what was changed since [`Self::defer_projection`].
+    pub fn project_if_stale(&mut self, wb: &mut Workbook) {
+        if std::mem::take(&mut self.projection_stale) {
+            *wb = self.state.materialize_workbook();
+            self.wb_canonicalized = true;
+            self.projection_epoch += 1;
+        }
+    }
+
+    /// Changes whenever a local edit rebuilt the whole workbook, which drops formula handles and
+    /// blank rows that are not part of the shared state.
+    #[must_use]
+    pub const fn projection_epoch(&self) -> u64 {
+        self.projection_epoch
+    }
+
+    /// Highest row and column positions on `sheet`, counting deleted ones.
+    #[must_use]
+    pub fn last_axis_keys(&self, sheet: SheetId) -> (Option<&FracKey>, Option<&FracKey>) {
+        self.state.sheets.get(&sheet).map_or((None, None), |s| {
+            (
+                s.rows.values().map(|e| &e.pos.value).max(),
+                s.cols.values().map(|e| &e.pos.value).max(),
+            )
+        })
     }
 
     fn execute_local_mutation(
@@ -1722,6 +1857,84 @@ impl CollabReplica {
                     );
                 }
             }
+            // Freeze Panes is a view setting: like Excel, it is shared but never enters Undo history.
+            LocalMutation::SetFreeze { sheet, freeze } => {
+                self.ensure_sheet_exists(sheet)?;
+                self.heal_survivor_sheet_if_needed(now_ms, dirty)?;
+                if self.state.sheets.get(&sheet).map(|s| s.freeze.value) != Some(freeze) {
+                    self.emit_local_op(
+                        now_ms,
+                        OpPayload::SetSheetFreeze { sheet, freeze },
+                        dirty,
+                    )?;
+                }
+            }
+            LocalMutation::SetAutoFilter { sheet, filter } => {
+                self.ensure_sheet_exists(sheet)?;
+                self.heal_survivor_sheet_if_needed(now_ms, dirty)?;
+                let (prev, prev_hlc) = self
+                    .state
+                    .sheets
+                    .get(&sheet)
+                    .map(|s| (s.auto_filter.value.clone(), s.auto_filter.hlc))
+                    .unwrap_or((None, Hlc::ZERO));
+                if prev != filter {
+                    let hlc = self.emit_local_op(
+                        now_ms,
+                        OpPayload::SetAutoFilter {
+                            sheet,
+                            filter: filter.clone(),
+                        },
+                        dirty,
+                    )?;
+                    self.undo_mgr.record_local_change(
+                        prev_hlc,
+                        hlc,
+                        UndoTransition::AutoFilter {
+                            sheet,
+                            prev,
+                            next: filter,
+                        },
+                    );
+                }
+            }
+            LocalMutation::SetComment {
+                sheet,
+                row,
+                col,
+                comment,
+            } => {
+                self.ensure_sheet_exists(sheet)?;
+                self.heal_survivor_sheet_if_needed(now_ms, dirty)?;
+                self.ensure_local_axes_registered(wb, sheet, Some(row), Some(col), now_ms, dirty)?;
+                let coord = CellCoord::new(sheet, row, col);
+                let (prev, prev_hlc) = self
+                    .state
+                    .sheets
+                    .get(&sheet)
+                    .and_then(|s| s.comments.get(&(row, col)))
+                    .map(|r| (r.value.clone(), r.hlc))
+                    .unwrap_or((None, Hlc::ZERO));
+                if prev != comment {
+                    let hlc = self.emit_local_op(
+                        now_ms,
+                        OpPayload::SetCellComment {
+                            coord,
+                            comment: comment.clone(),
+                        },
+                        dirty,
+                    )?;
+                    self.undo_mgr.record_local_change(
+                        prev_hlc,
+                        hlc,
+                        UndoTransition::CellComment {
+                            coord,
+                            prev,
+                            next: comment,
+                        },
+                    );
+                }
+            }
             LocalMutation::AddMerge { sheet, region } => {
                 self.ensure_sheet_exists(sheet)?;
                 self.ensure_local_axes_registered(
@@ -1979,8 +2192,10 @@ impl CollabReplica {
         }
 
         self.undo_mgr.push_to_redo(tx);
-        *wb = self.state.materialize_workbook();
-        self.wb_canonicalized = true;
+        if any_emitted {
+            *wb = self.state.materialize_workbook();
+            self.wb_canonicalized = true;
+        }
         dirty.into_iter().collect()
     }
 
@@ -2074,8 +2289,10 @@ impl CollabReplica {
         }
 
         self.undo_mgr.push_restored_undo(tx);
-        *wb = self.state.materialize_workbook();
-        self.wb_canonicalized = true;
+        if any_emitted {
+            *wb = self.state.materialize_workbook();
+            self.wb_canonicalized = true;
+        }
         dirty.into_iter().collect()
     }
 
@@ -2091,6 +2308,20 @@ impl CollabReplica {
     /// alongside a causal compaction watermark so the receiver's [`StateVector`] never retains
     /// permanent `out_of_order` gaps for garbage-collected superseded operations.
     pub fn export_delta_since(&self, remote_state_vector: &[u8]) -> Result<Vec<u8>, CollabError> {
+        Ok(encode_rsop_delta(&self.ops_since(remote_state_vector)?))
+    }
+
+    /// Exports the same operations as [`Self::export_delta_since`] in deltas of up to `max_bytes`,
+    /// to be imported in this order; none when the remote side has seen everything.
+    pub fn export_deltas_since(
+        &self,
+        remote_state_vector: &[u8],
+        max_bytes: usize,
+    ) -> Result<Vec<Vec<u8>>, CollabError> {
+        Ok(encode_rsop_deltas(&self.ops_since(remote_state_vector)?, max_bytes))
+    }
+
+    fn ops_since(&self, remote_state_vector: &[u8]) -> Result<Vec<CrdtOp>, CollabError> {
         let remote_sv = StateVector::decode(remote_state_vector)?;
         let mut out_ops = Vec::new();
 
@@ -2120,7 +2351,7 @@ impl CollabReplica {
             });
         }
 
-        Ok(encode_rsop_delta(&out_ops))
+        Ok(out_ops)
     }
 
     /// Atomically decodes, validates, deduplicates by `(origin_peer, op_seq)`, and applies a
@@ -2251,14 +2482,14 @@ impl CollabReplica {
         temp.materialize_workbook()
     }
 
-    /// Exports a compacted binary snapshot (`RSSN v1`) of the current winning CRDT state
+    /// Exports a compacted binary snapshot (`RSSN v2`) of the current winning CRDT state
     /// without historical op-log overhead.
     pub fn export_compacted_snapshot(&self, _wb: &Workbook) -> Vec<u8> {
         let snap = self.build_compacted_state();
         encode_compacted_state(&snap)
     }
 
-    /// Loads a compacted binary snapshot (`RSSN v1`) into this replica and synchronizes `wb`,
+    /// Loads a compacted binary snapshot (`RSSN v2`) into this replica and synchronizes `wb`,
     /// resetting the in-memory op-log so RAM remains strictly bounded.
     pub fn import_compacted_snapshot(
         &mut self,
@@ -2337,6 +2568,8 @@ impl CollabReplica {
                 sc.name.hlc,
                 sc.visible.hlc,
                 sc.tab_color_argb.hlc,
+                sc.freeze.hlc,
+                sc.auto_filter.hlc,
             ] {
                 if h > max_hlc {
                     max_hlc = h;
@@ -2357,6 +2590,11 @@ impl CollabReplica {
                 }
             }
             for reg in sc.merges.values() {
+                if reg.hlc > max_hlc {
+                    max_hlc = reg.hlc;
+                }
+            }
+            for reg in sc.comments.values() {
                 if reg.hlc > max_hlc {
                     max_hlc = reg.hlc;
                 }
@@ -2432,7 +2670,9 @@ impl CollabReplica {
             | OpPayload::SetColAlive { col, .. }
             | OpPayload::SetColPos { col, .. }
             | OpPayload::SetColMetric { col, .. } => self.observe_axis_id(*col),
-            OpPayload::SetCellContent { coord, .. } | OpPayload::SetCellStyle { coord, .. } => {
+            OpPayload::SetCellContent { coord, .. }
+            | OpPayload::SetCellStyle { coord, .. }
+            | OpPayload::SetCellComment { coord, .. } => {
                 self.observe_axis_id(coord.row);
                 self.observe_axis_id(coord.col);
             }
@@ -2572,7 +2812,7 @@ impl CollabReplica {
                 .is_some_and(|s| s.rows.contains_key(&rid));
             if !known {
                 if let Some(wb_sheet) = wb.sheet(sheet) {
-                    self.sync_missing_wb_rows(wb_sheet, sheet, now_ms, dirty)?;
+                    self.sync_missing_wb_rows(wb_sheet, rid, now_ms, dirty)?;
                 }
             }
         }
@@ -2585,73 +2825,95 @@ impl CollabReplica {
                 .is_some_and(|s| s.cols.contains_key(&cid));
             if !known {
                 if let Some(wb_sheet) = wb.sheet(sheet) {
-                    self.sync_missing_wb_cols(wb_sheet, sheet, now_ms, dirty)?;
+                    self.sync_missing_wb_cols(wb_sheet, cid, now_ms, dirty)?;
                 }
             }
         }
         Ok(())
     }
 
+    /// Registers the unregistered tail of `wb_sheet` up to and including `target`.
     fn sync_missing_wb_rows(
         &mut self,
         wb_sheet: &SheetStore,
-        sheet: SheetId,
+        target: RowId,
         now_ms: u64,
         dirty: &mut BTreeSet<CellCoord>,
     ) -> Result<(), CollabError> {
-        for (_, rid) in wb_sheet.rows.iter() {
-            let known = self
-                .state
-                .sheets
-                .get(&sheet)
-                .is_some_and(|s| s.rows.contains_key(&rid));
-            if !known {
-                let last_key = self.live_rows(sheet).last().map(|(_, k)| k.clone());
-                let pos = FracKey::try_between(last_key.as_ref(), None)?;
-                let metric = wb_sheet.rows.metric_of(rid);
-                let _ = self.emit_local_op(
-                    now_ms,
-                    OpPayload::UpsertRow {
-                        sheet,
-                        row: rid,
-                        pos,
-                        metric,
-                    },
-                    dirty,
-                )?;
-            }
+        let sheet = wb_sheet.id;
+        let Some(end) = wb_sheet.rows.index_of(target) else {
+            return Err(CollabError::UnknownAxisId);
+        };
+        let missing: Vec<RowId> = wb_sheet.rows.as_slice()[..=end as usize]
+            .iter()
+            .copied()
+            .filter(|id| {
+                !self
+                    .state
+                    .sheets
+                    .get(&sheet)
+                    .is_some_and(|s| s.rows.contains_key(id))
+            })
+            .collect();
+        // Deleted ones count, so that Undo brings them back where they were.
+        let mut last_key = self.last_axis_keys(sheet).0.cloned();
+        for row in missing {
+            let pos = FracKey::for_tail(row, last_key.as_ref());
+            last_key = Some(pos.clone());
+            let metric = wb_sheet.rows.metric_of(row);
+            let _ = self.emit_local_op(
+                now_ms,
+                OpPayload::UpsertRow {
+                    sheet,
+                    row,
+                    pos,
+                    metric,
+                },
+                dirty,
+            )?;
         }
         Ok(())
     }
 
+    /// Registers the unregistered tail of `wb_sheet` up to and including `target`.
     fn sync_missing_wb_cols(
         &mut self,
         wb_sheet: &SheetStore,
-        sheet: SheetId,
+        target: ColId,
         now_ms: u64,
         dirty: &mut BTreeSet<CellCoord>,
     ) -> Result<(), CollabError> {
-        for (_, cid) in wb_sheet.cols.iter() {
-            let known = self
-                .state
-                .sheets
-                .get(&sheet)
-                .is_some_and(|s| s.cols.contains_key(&cid));
-            if !known {
-                let last_key = self.live_cols(sheet).last().map(|(_, k)| k.clone());
-                let pos = FracKey::try_between(last_key.as_ref(), None)?;
-                let metric = wb_sheet.cols.metric_of(cid);
-                let _ = self.emit_local_op(
-                    now_ms,
-                    OpPayload::UpsertCol {
-                        sheet,
-                        col: cid,
-                        pos,
-                        metric,
-                    },
-                    dirty,
-                )?;
-            }
+        let sheet = wb_sheet.id;
+        let Some(end) = wb_sheet.cols.index_of(target) else {
+            return Err(CollabError::UnknownAxisId);
+        };
+        let missing: Vec<ColId> = wb_sheet.cols.as_slice()[..=end as usize]
+            .iter()
+            .copied()
+            .filter(|id| {
+                !self
+                    .state
+                    .sheets
+                    .get(&sheet)
+                    .is_some_and(|s| s.cols.contains_key(id))
+            })
+            .collect();
+        // Deleted ones count, so that Undo brings them back where they were.
+        let mut last_key = self.last_axis_keys(sheet).1.cloned();
+        for col in missing {
+            let pos = FracKey::for_tail(col, last_key.as_ref());
+            last_key = Some(pos.clone());
+            let metric = wb_sheet.cols.metric_of(col);
+            let _ = self.emit_local_op(
+                now_ms,
+                OpPayload::UpsertCol {
+                    sheet,
+                    col,
+                    pos,
+                    metric,
+                },
+                dirty,
+            )?;
         }
         Ok(())
     }
@@ -2770,34 +3032,24 @@ impl CollabReplica {
             .map_or(DEFAULT_COL_WIDTH_PX, |s| s.baseline.default_col_px)
     }
 
-    /// Checks whether a local mutation can safely update `wb` in-place in `O(1)`/`O(rows)`
-    /// without altering `StringInterner` or `StyleTable` ordering relative to `materialize_workbook()`.
+    /// Checks whether a local mutation can safely update `wb` in-place in `O(1)`/`O(rows)`.
+    /// The patched workbook reads the same as `materialize_workbook()`; only the internal order of
+    /// interned strings and styles may differ.
     fn plan_fast_wb_patch(&self, wb: &Workbook, cmd: &LocalMutation) -> FastWbPatch {
         if !self.wb_canonicalized || self.state.survivor_sheet_id().is_some() {
             return FastWbPatch::FullRebuild;
         }
         match cmd {
             LocalMutation::SetCell {
-                sheet,
-                row,
-                col,
-                value,
-                ..
+                sheet, row, col, ..
             } => {
-                // Non-text scalar write replacing a non-text scalar cell touches neither StringInterner nor StyleTable!
-                if matches!(value, CrdtValue::Text(_)) {
-                    return FastWbPatch::FullRebuild;
-                }
                 let Some(s) = wb.sheet(*sheet) else {
                     return FastWbPatch::FullRebuild;
                 };
                 if !s.rows.contains(*row) || !s.cols.contains(*col) {
                     return FastWbPatch::FullRebuild;
                 }
-                if matches!(s.get_value(*row, *col), rspreadsheet_model::CellValue::Text(_)) {
-                    return FastWbPatch::FullRebuild;
-                }
-                FastWbPatch::SetScalarCell {
+                FastWbPatch::SetCell {
                     sheet: *sheet,
                     row: *row,
                     col: *col,
@@ -2853,8 +3105,61 @@ impl CollabReplica {
                     FastWbPatch::FullRebuild
                 }
             }
+            LocalMutation::SetStyle {
+                sheet, row, col, ..
+            } => {
+                if wb
+                    .sheet(*sheet)
+                    .is_some_and(|s| s.rows.contains(*row) && s.cols.contains(*col))
+                {
+                    FastWbPatch::SetStyle(CellCoord::new(*sheet, *row, *col))
+                } else {
+                    FastWbPatch::FullRebuild
+                }
+            }
+            LocalMutation::SetComment {
+                sheet, row, col, ..
+            } => {
+                if wb
+                    .sheet(*sheet)
+                    .is_some_and(|s| s.rows.contains(*row) && s.cols.contains(*col))
+                {
+                    FastWbPatch::SetComment(CellCoord::new(*sheet, *row, *col))
+                } else {
+                    FastWbPatch::FullRebuild
+                }
+            }
+            LocalMutation::SetFreeze { sheet, .. } | LocalMutation::SetAutoFilter { sheet, .. } => {
+                FastWbPatch::SetView(*sheet)
+            }
             _ => FastWbPatch::FullRebuild,
         }
+    }
+
+    /// Whether `ops` are all `is_edit`, apart from registering rows and columns that `wb` already
+    /// shows in the same place.
+    fn only_registers_axes_of(
+        &self,
+        wb: &Workbook,
+        ops: &[CrdtOp],
+        is_edit: impl Fn(&OpPayload) -> bool,
+    ) -> bool {
+        let (mut last_row, mut last_col) = (None, None);
+        for op in ops {
+            match &op.payload {
+                OpPayload::UpsertRow { sheet, row, .. } => last_row = Some((*sheet, *row)),
+                OpPayload::UpsertCol { sheet, col, .. } => last_col = Some((*sheet, *col)),
+                other if is_edit(other) => {}
+                _ => return false,
+            }
+        }
+        last_row.map_or(true, |(sheet, row)| {
+            let shown = wb.sheet(sheet).and_then(|s| s.rows.index_of(row));
+            shown.is_some_and(|i| i as usize + 1 == self.live_rows(sheet).len())
+        }) && last_col.map_or(true, |(sheet, col)| {
+            let shown = wb.sheet(sheet).and_then(|s| s.cols.index_of(col));
+            shown.is_some_and(|i| i as usize + 1 == self.live_cols(sheet).len())
+        })
     }
 
     fn try_apply_fast_wb_patch(
@@ -2865,11 +3170,10 @@ impl CollabReplica {
     ) -> bool {
         match plan {
             FastWbPatch::FullRebuild => false,
-            FastWbPatch::SetScalarCell { sheet, row, col } => {
-                if !emitted_ops
-                    .iter()
-                    .all(|op| matches!(op.payload, OpPayload::SetCellContent { .. }))
-                {
+            FastWbPatch::SetCell { sheet, row, col } => {
+                if !self.only_registers_axes_of(wb, emitted_ops, |op| {
+                    matches!(op, OpPayload::SetCellContent { .. })
+                }) {
                     return false;
                 }
                 let coord = CellCoord::new(sheet, row, col);
@@ -2884,6 +3188,49 @@ impl CollabReplica {
                 };
                 let cur_style = store.get_style(row, col);
                 store.set_cell(row, col, val, None, cur_style);
+                true
+            }
+            FastWbPatch::SetStyle(coord) => {
+                if !self.only_registers_axes_of(wb, emitted_ops, |op| {
+                    matches!(op, OpPayload::SetCellStyle { .. })
+                }) {
+                    return false;
+                }
+                let Some(style) = self.state.cells.get(&coord).map(|r| r.style.value.clone())
+                else {
+                    return true;
+                };
+                let style_id = wb.styles.intern(style);
+                if let Some(store) = wb.sheet_mut(coord.sheet) {
+                    store.set_style(coord.row, coord.col, style_id);
+                }
+                true
+            }
+            FastWbPatch::SetComment(coord) => {
+                if !self.only_registers_axes_of(wb, emitted_ops, |op| {
+                    matches!(op, OpPayload::SetCellComment { .. })
+                }) {
+                    return false;
+                }
+                let comment = self
+                    .state
+                    .sheets
+                    .get(&coord.sheet)
+                    .and_then(|sc| sc.comments.get(&(coord.row, coord.col)))
+                    .and_then(|reg| reg.value.clone());
+                if let Some(store) = wb.sheet_mut(coord.sheet) {
+                    store.set_comment(coord.row, coord.col, comment);
+                }
+                true
+            }
+            FastWbPatch::SetView(sheet) => {
+                let (Some(sc), Some(store)) = (self.state.sheets.get(&sheet), wb.sheet_mut(sheet))
+                else {
+                    return false;
+                };
+                store.frozen_rows = sc.freeze.value.rows;
+                store.frozen_cols = sc.freeze.value.cols;
+                store.auto_filter = sc.auto_filter.value.clone();
                 true
             }
             FastWbPatch::InsertRows {
@@ -3587,6 +3934,24 @@ impl CollabReplica {
         revert_to_prev: bool,
         expected_hlc: Hlc,
     ) -> bool {
+        let by_others = |hlc: Hlc, op: OpId| hlc > expected_hlc && op.peer_id != self.peer_id;
+        // Another person's newer content in a cell of the container about to be hidden.
+        let holds_newer = |lo: CellCoord, hi: CellCoord, col: Option<ColId>| {
+            let inside = |c: ColId| col.map_or(true, |only| only == c);
+            self.state.cells.range(lo..=hi).any(|(at, reg)| {
+                inside(at.col)
+                    && ((!reg.content.value.is_empty()
+                        && by_others(reg.content.hlc, reg.content.origin_op))
+                        || (reg.style.value != CellStyle::default()
+                            && by_others(reg.style.hlc, reg.style.origin_op)))
+            }) || self.state.sheets.get(&lo.sheet).is_some_and(|s| {
+                s.comments
+                    .range((lo.row, ColId(0))..=(hi.row, ColId(u64::MAX)))
+                    .any(|(&(_, c), reg)| {
+                        inside(c) && reg.value.is_some() && by_others(reg.hlc, reg.origin_op)
+                    })
+            })
+        };
         match *trans {
             UndoTransition::RowAlive {
                 sheet,
@@ -3600,16 +3965,7 @@ impl CollabReplica {
                 }
                 let lo = CellCoord::new(sheet, row, ColId(0));
                 let hi = CellCoord::new(sheet, row, ColId(u64::MAX));
-                for (_, reg) in self.state.cells.range(lo..=hi) {
-                    let has_newer_content =
-                        !reg.content.value.is_empty() && reg.content.hlc > expected_hlc;
-                    let has_newer_style =
-                        reg.style.value != CellStyle::default() && reg.style.hlc > expected_hlc;
-                    if has_newer_content || has_newer_style {
-                        return false;
-                    }
-                }
-                true
+                !holds_newer(lo, hi, None)
             }
             UndoTransition::ColAlive {
                 sheet,
@@ -3623,19 +3979,7 @@ impl CollabReplica {
                 }
                 let lo = CellCoord::new(sheet, RowId(0), ColId(0));
                 let hi = CellCoord::new(sheet, RowId(u64::MAX), ColId(u64::MAX));
-                for (&coord, reg) in self.state.cells.range(lo..=hi) {
-                    if coord.col != col {
-                        continue;
-                    }
-                    let has_newer_content =
-                        !reg.content.value.is_empty() && reg.content.hlc > expected_hlc;
-                    let has_newer_style =
-                        reg.style.value != CellStyle::default() && reg.style.hlc > expected_hlc;
-                    if has_newer_content || has_newer_style {
-                        return false;
-                    }
-                }
-                true
+                !holds_newer(lo, hi, Some(col))
             }
             UndoTransition::SheetAlive {
                 sheet,
@@ -3651,29 +3995,23 @@ impl CollabReplica {
                 }
                 let lo = CellCoord::new(sheet, RowId(0), ColId(0));
                 let hi = CellCoord::new(sheet, RowId(u64::MAX), ColId(u64::MAX));
-                for (_, reg) in self.state.cells.range(lo..=hi) {
-                    let has_newer_content =
-                        !reg.content.value.is_empty() && reg.content.hlc > expected_hlc;
-                    let has_newer_style =
-                        reg.style.value != CellStyle::default() && reg.style.hlc > expected_hlc;
-                    if has_newer_content || has_newer_style {
-                        return false;
-                    }
+                if holds_newer(lo, hi, None) {
+                    return false;
                 }
                 if let Some(sc) = self.state.sheets.get(&sheet) {
-                    if sc.name.hlc > expected_hlc
+                    if by_others(sc.name.hlc, sc.name.origin_op)
                         || sc
                             .rows
                             .values()
-                            .any(|r| r.alive.value && r.alive.hlc > expected_hlc)
+                            .any(|r| r.alive.value && by_others(r.alive.hlc, r.alive.origin_op))
                         || sc
                             .cols
                             .values()
-                            .any(|c| c.alive.value && c.alive.hlc > expected_hlc)
+                            .any(|c| c.alive.value && by_others(c.alive.hlc, c.alive.origin_op))
                         || sc
                             .merges
                             .values()
-                            .any(|m| m.value && m.hlc > expected_hlc)
+                            .any(|m| m.value && by_others(m.hlc, m.origin_op))
                     {
                         return false;
                     }
@@ -3865,6 +4203,17 @@ impl CollabReplica {
                 .cells
                 .get(&coord)
                 .map_or(Hlc::ZERO, |reg| reg.style.hlc),
+            UndoTarget::CellComment(coord) => self
+                .state
+                .sheets
+                .get(&coord.sheet)
+                .and_then(|sc| sc.comments.get(&(coord.row, coord.col)))
+                .map_or(Hlc::ZERO, |reg| reg.hlc),
+            UndoTarget::AutoFilter(s) => self
+                .state
+                .sheets
+                .get(&s)
+                .map_or(Hlc::ZERO, |sc| sc.auto_filter.hlc),
             UndoTarget::MergeAlive(s, m) => self
                 .state
                 .sheets
@@ -3980,6 +4329,22 @@ impl CollabReplica {
                     next.clone()
                 },
             },
+            UndoTransition::CellComment { coord, prev, next } => OpPayload::SetCellComment {
+                coord: *coord,
+                comment: if revert_to_prev {
+                    prev.clone()
+                } else {
+                    next.clone()
+                },
+            },
+            UndoTransition::AutoFilter { sheet, prev, next } => OpPayload::SetAutoFilter {
+                sheet: *sheet,
+                filter: if revert_to_prev {
+                    prev.clone()
+                } else {
+                    next.clone()
+                },
+            },
             UndoTransition::MergeAlive {
                 sheet,
                 region,
@@ -3997,11 +4362,15 @@ impl CollabReplica {
 #[derive(Clone, Copy)]
 enum FastWbPatch {
     FullRebuild,
-    SetScalarCell {
+    SetCell {
         sheet: SheetId,
         row: RowId,
         col: ColId,
     },
+    SetStyle(CellCoord),
+    SetComment(CellCoord),
+    /// Freeze Panes and AutoFilter of one sheet.
+    SetView(SheetId),
     InsertRows {
         sheet: SheetId,
         at_visual_idx: u32,
@@ -4388,6 +4757,38 @@ fn synthesize_ops_from_compacted(base: &CompactedState) -> Vec<CrdtOp> {
                     );
                 }
             }
+        }
+
+        let mut push = |id: OpId, hlc: Hlc, payload: OpPayload| {
+            if id.seq > 0 {
+                by_id.insert(id, CrdtOp { id, hlc, payload });
+            }
+        };
+        push(
+            sc.freeze.origin_op,
+            sc.freeze.hlc,
+            OpPayload::SetSheetFreeze {
+                sheet: sc.id,
+                freeze: sc.freeze.value,
+            },
+        );
+        push(
+            sc.auto_filter.origin_op,
+            sc.auto_filter.hlc,
+            OpPayload::SetAutoFilter {
+                sheet: sc.id,
+                filter: sc.auto_filter.value.clone(),
+            },
+        );
+        for (&(row, col), reg) in &sc.comments {
+            push(
+                reg.origin_op,
+                reg.hlc,
+                OpPayload::SetCellComment {
+                    coord: CellCoord::new(sc.id, row, col),
+                    comment: reg.value.clone(),
+                },
+            );
         }
 
         for (&mkey, reg) in &sc.merges {

@@ -1,0 +1,60 @@
+/**
+ * What a spreadsheet command needs to appear in the menus and to work on the open sheet.
+ * Licensed under MIT OR Apache-2.0.
+ */
+
+import type { IconName } from '@rspreadsheet/theme';
+import type { CellCoord, CellRange } from '@rspreadsheet/plugin-sdk';
+import type { SheetBackend } from '../backend.js';
+import type { ChromeMessages } from '../chrome.js';
+import type { SupportedLocaleId } from '../clipboard.js';
+import type { DialogSpec } from './dialog.js';
+
+export interface Localized {
+  readonly vi: string;
+  readonly en: string;
+}
+
+/** Toolbar menus, in the order they are shown. */
+export type FeatureMenu = 'data' | 'insert' | 'format';
+/** Right-click menus. */
+export type FeatureContext = 'cell' | 'row-header' | 'col-header' | 'sheet-tab';
+
+/** The open sheet as a command sees it. */
+export interface FeatureHost {
+  readonly backend: SheetBackend;
+  readonly sheet: number;
+  readonly activeCell: CellCoord;
+  /** The range selected last. */
+  readonly selection: CellRange;
+  readonly selections: readonly CellRange[];
+  readonly locale: SupportedLocaleId;
+  readonly messages: ChromeMessages;
+  readonly readOnly: boolean;
+
+  /** The text for the language of the grid. */
+  say(text: Localized): string;
+  /** Runs a change as one Undo step. Does nothing while read-only; an engine error is shown to the user. */
+  edit<T>(change: (backend: SheetBackend) => T): T | undefined;
+  select(range: CellRange): void;
+  openDialog(spec: DialogSpec): void;
+  /** Tells the user the outcome of a command that leaves nothing to see. */
+  notify(text: string): void;
+}
+
+export interface Feature {
+  readonly id: string;
+  readonly label: Localized;
+  readonly icon: IconName;
+  readonly menu?: FeatureMenu;
+  readonly contexts?: readonly FeatureContext[];
+  /** Shown beside the label; the key itself is handled by the input controller. */
+  readonly shortcut?: string;
+  /** Changes the workbook, so it is not offered while read-only. */
+  readonly edits: boolean;
+  /** Whether the backend can do this. A command it cannot do is not listed. */
+  isSupported?(backend: SheetBackend): boolean;
+  isEnabled?(host: FeatureHost): boolean;
+  /** `sheetTab` is the tab that was right-clicked. */
+  run(host: FeatureHost, sheetTab?: number): void;
+}

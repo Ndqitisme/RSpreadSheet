@@ -66,6 +66,35 @@ export interface ParsedCellAddress extends CellCoord {
   readonly absCol: boolean;
 }
 
+/**
+ * Text in quotes and quoted sheet names are matched first so references inside them stay as they
+ * are. The last alternative covers whole columns (`A:C`) and rows (`1:3`).
+ */
+const FORMULA_REF_RE =
+  /"(?:[^"]|"")*"|'(?:[^']|'')*'|(?<![\p{L}\p{N}_.$])(?:(\$?)([A-Za-z]{1,3})(\$?)([1-9]\d{0,6})(?![\p{L}\p{N}_.(!])|(\$?)([A-Za-z]{1,3}):(\$?)([A-Za-z]{1,3})(?![\p{L}\p{N}_.(!:])|(\$?)([1-9]\d{0,6}):(\$?)([1-9]\d{0,6})(?![\p{L}\p{N}_.:]))/gu;
+
+/** Moves the relative references of a formula; one that leaves the sheet becomes `#REF!`. */
+export function shiftFormula(formula: string, rows: number, cols: number): string {
+  const row = (abs: string, digits: string): string | null => {
+    if (abs) return abs + digits;
+    const next = Number(digits) + rows;
+    return next >= 1 && next <= EXCEL_MAX_ROWS ? String(next) : null;
+  };
+  const col = (abs: string, letters: string): string | null => {
+    if (abs) return abs + letters;
+    const next = (lettersToColIndex(letters) ?? 0) + cols;
+    return next >= 0 && next < EXCEL_MAX_COLS ? colIndexToLetters(next) : null;
+  };
+  return formula.replace(FORMULA_REF_RE, (text: string, ...g: (string | undefined)[]) => {
+    let parts: (string | null)[];
+    if (g[1]) parts = [col(g[0]!, g[1]), row(g[2]!, g[3]!)];
+    else if (g[5]) parts = [col(g[4]!, g[5]), ':', col(g[6]!, g[7]!)];
+    else if (g[9]) parts = [row(g[8]!, g[9]), ':', row(g[10]!, g[11]!)];
+    else return text;
+    return parts.includes(null) ? '#REF!' : parts.join('');
+  });
+}
+
 const CELL_REF_RE = /^(\$?)([A-Za-z]{1,3})(\$?)([1-9]\d{0,6})$/;
 
 export function parseCellAddress(addr: string): ParsedCellAddress | null {
@@ -468,6 +497,8 @@ export interface ClipboardCellStyle {
   readonly vAlign?: 'top' | 'middle' | 'bottom';
   readonly wrap?: boolean;
   readonly numberFormat?: string;
+  /** Exact Excel format code behind `numberFormat`, such as `#,##0.00`. */
+  readonly numberFormatCode?: string;
   readonly borders?: {
     readonly top?: ClipboardBorderEdge;
     readonly right?: ClipboardBorderEdge;
@@ -503,6 +534,8 @@ export interface ClipboardGridBlock {
   readonly colCount: number;
   readonly cells: readonly (readonly ClipboardCellData[])[];
   readonly merges?: readonly ClipboardMergeSpan[];
+  /** Cell the block was copied from. Lets a paste shift relative formula references. */
+  readonly origin?: CellCoord;
 }
 
 export interface ClipboardSerializeOptions {
@@ -542,6 +575,8 @@ export interface ParsedClipboardGrid {
   readonly cells: readonly (readonly ParsedClipboardCell[])[];
   readonly merges: readonly ClipboardMergeSpan[];
   readonly sourceFormat: 'html' | 'tsv' | 'empty';
+  /** Cell the block was copied from, when it comes from RSpreadsheet. */
+  readonly sourceOrigin?: CellCoord;
 }
 
 /* ============================================================================
@@ -767,11 +802,14 @@ export function serializeClipboardData(
       const formulaAttr = cell.formula
         ? ` data-rs-formula="${escapeDoubleQuotedAttr(cell.formula)}"`
         : '';
+      const format = cell.style?.numberFormatCode ?? cell.style?.numberFormat;
+      const formatAttr =
+        format && format !== 'general' ? ` data-rs-fmt="${escapeDoubleQuotedAttr(format)}"` : '';
       const css = buildInlineCellCss(cell, isLeadingZeroText);
       const styleAttr = css.length > 0 ? ` style="${escapeDoubleQuotedAttr(css)}"` : '';
 
       const innerHtml = escapeHtml(rawText).replace(/\r\n|\n/g, '<br>');
-      htmlCols.push(`<td${spanAttrs}${typeAttr}${formulaAttr}${styleAttr}>${innerHtml}</td>`);
+      htmlCols.push(`<td${spanAttrs}${typeAttr}${formulaAttr}${formatAttr}${styleAttr}>${innerHtml}</td>`);
     }
 
     tsvRows.push(tsvCols.join('\t'));
@@ -779,10 +817,13 @@ export function serializeClipboardData(
   }
 
   const plainText = tsvRows.join(eol);
+  const originAttr = block.origin
+    ? ` data-rs-origin="${block.origin.row},${block.origin.col}"`
+    : '';
   const html =
     '<!DOCTYPE html><html><head><meta charset="utf-8"></head><body>' +
     '<!--StartFragment-->' +
-    `<table data-rs-clipboard="1" style="border-collapse:collapse;">${htmlRows.join('')}</table>` +
+    `<table data-rs-clipboard="1"${originAttr} style="border-collapse:collapse;">${htmlRows.join('')}</table>` +
     '<!--EndFragment-->' +
     '</body></html>';
 
@@ -1052,7 +1093,9 @@ function classifyParsedCell(
   if (
     options.forceMsoText ||
     options.explicitType === 'text' ||
-    hasSignificantLeadingZero(rawText)
+    hasSignificantLeadingZero(rawText) ||
+    // A number keeps 15 digits, so longer codes would be rounded.
+    /^\d{16,}$/.test(rawText.trim())
   ) {
     return withStyle({
       kind: 'text',
@@ -1330,12 +1373,18 @@ interface ExtractedHtmlCell {
   readonly innerHtml: string;
 }
 
-function extractFirstHtmlTableRows(cleanedHtml: string): ExtractedHtmlCell[][] | null {
+interface ExtractedHtmlTable {
+  readonly attrText: string;
+  readonly rows: ExtractedHtmlCell[][];
+}
+
+function extractFirstHtmlTable(cleanedHtml: string): ExtractedHtmlTable | null {
   const len = cleanedHtml.length;
   let i = 0;
   let tableContentStart = -1;
   let tableContentEnd = -1;
   let tableDepth = 0;
+  let tableAttrs = '';
 
   while (i < len) {
     const lt = cleanedHtml.indexOf('<', i);
@@ -1350,6 +1399,7 @@ function extractFirstHtmlTableRows(cleanedHtml: string): ExtractedHtmlCell[][] |
         tableDepth++;
         if (tableDepth === 1) {
           tableContentStart = tag.endIndex;
+          tableAttrs = tag.attrText;
         }
       } else if (tag.isClosing && tableDepth > 0) {
         tableDepth--;
@@ -1451,7 +1501,7 @@ function extractFirstHtmlTableRows(cleanedHtml: string): ExtractedHtmlCell[][] |
     rows.push(curRow);
   }
 
-  return rows;
+  return { attrText: tableAttrs, rows };
 }
 
 /** Parses an HTML `<table>` fragment safely without executing scripts or requiring browser DOMParser. */
@@ -1463,10 +1513,11 @@ export function parseHtmlClipboard(
   const targetLocale = options.targetLocale ?? 'vi-VN';
 
   const cleaned = sanitizeClipboardHtml(html);
-  const extractedRows = extractFirstHtmlTableRows(cleaned);
-  if (!extractedRows) {
+  const table = extractFirstHtmlTable(cleaned);
+  if (!table) {
     return null;
   }
+  const originMatch = /^(\d+),(\d+)$/.exec(parseAttributes(table.attrText)['data-rs-origin'] ?? '');
 
   const grid: (ParsedClipboardCell | undefined)[][] = [];
   const occupied: boolean[][] = [];
@@ -1475,7 +1526,7 @@ export function parseHtmlClipboard(
   let rowIdx = 0;
   let maxCols = 0;
 
-  for (const extractedCells of extractedRows) {
+  for (const extractedCells of table.rows) {
     if (!grid[rowIdx]) grid[rowIdx] = [];
     if (!occupied[rowIdx]) occupied[rowIdx] = [];
 
@@ -1493,9 +1544,14 @@ export function parseHtmlClipboard(
       const colSpan = Math.min(1_000, Math.max(1, parseInt(attrs['colspan'] ?? '1', 10) || 1));
 
       const parsedStyleInfo = parseInlineStyle(attrs['style']);
+      const numberFormat = attrs['data-rs-fmt'];
+      const extraStyle: ClipboardCellStyle = {
+        ...(tagName === 'th' && parsedStyleInfo.style?.bold === undefined ? { bold: true } : {}),
+        ...(numberFormat ? { numberFormat } : {}),
+      };
       const style =
-        tagName === 'th' && parsedStyleInfo.style?.bold === undefined
-          ? { ...(parsedStyleInfo.style ?? {}), bold: true }
+        Object.keys(extraStyle).length > 0
+          ? { ...parsedStyleInfo.style, ...extraStyle }
           : parsedStyleInfo.style;
       const forceMsoText = parsedStyleInfo.forceMsoText;
       const text = stripCellHtmlToText(innerRaw);
@@ -1589,6 +1645,9 @@ export function parseHtmlClipboard(
     cells: normalizedRows,
     merges,
     sourceFormat: 'html',
+    ...(originMatch
+      ? { sourceOrigin: { row: Number(originMatch[1]), col: Number(originMatch[2]) } }
+      : {}),
   };
 }
 

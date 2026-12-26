@@ -23,8 +23,8 @@ pub use hlc::{
     HlcClock,
 };
 pub use oplog::{
-    CellContent, CrdtOp, CrdtValue, OpId, OpPayload, PeerProgress, RSOP_MAGIC, RSSV_MAGIC,
-    StateVector, decode_rsop_delta, encode_rsop_delta,
+    CellContent, CrdtOp, CrdtValue, FreezePanes, OpId, OpPayload, PeerProgress, RSOP_MAGIC, RSSV_MAGIC,
+    StateVector, decode_rsop_delta, encode_rsop_delta, encode_rsop_deltas,
 };
 pub use replica::{
     AxisEntry, BOOTSTRAP_PEER_ID, CellRegister, CollabReplica, LocalMutation, LwwReg, MergeKey,

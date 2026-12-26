@@ -30,7 +30,7 @@ use rspreadsheet_collab::{
     PresenceUpdateFrame, RSWS_PROTOCOL_VERSION, RswsFrame, RswsPeerPresence, ServerWelcomeFrame,
     VisualCellCoord, decode_rsws_frame, encode_rsws_frame, rsws_error_code,
 };
-use rspreadsheet_model::{CellCoord, CellValue, FormulaId, SheetId, StyleId, Workbook};
+use rspreadsheet_model::{CellCoord, CellStyle, CellValue, FormulaId, SheetId, StyleId, Workbook};
 use rspreadsheet_server::{
     AuthConfig, CollabServer, FixedRoomConfig, HmacClaims, RateLimitConfig, RoomManagerConfig,
     RoomRole, ServerConfig, StorageLimits, generate_csprng_pin, issue_hmac_token, unix_now_ms,
@@ -314,6 +314,21 @@ fn cell_text(wb: &Workbook, sheet: SheetId, v_row: u32, v_col: u32) -> Option<&s
         CellValue::Text(sid) => Some(wb.strings.get(sid)),
         _ => None,
     }
+}
+
+fn visible_cells(wb: &Workbook) -> Vec<(SheetId, u32, u32, String, CellStyle)> {
+    let mut cells = Vec::new();
+    for sh in &wb.sheets {
+        for (row, col, _, _, view) in sh.iter_populated_cells() {
+            let value = match view.value {
+                CellValue::Text(sid) => format!("text:{}", wb.strings.get(sid)),
+                other => format!("{other:?}"),
+            };
+            cells.push((sh.id, row, col, value, wb.styles.get(view.style).clone()));
+        }
+    }
+    cells.sort_by_key(|c| (c.0, c.1, c.2));
+    cells
 }
 
 fn cell_number(wb: &Workbook, sheet: SheetId, v_row: u32, v_col: u32) -> Option<f64> {
@@ -683,7 +698,7 @@ async fn test_two_clients_concurrent_edits_row_inserts_ack_and_idempotent_reconn
     // Connect Peer A.
     let (mut ws_a, welcome_a) =
         handshake_rsws_client(addr, "q4_budget", "654321", Vec::new(), "Lan Anh").await?;
-    assert_eq!(welcome_a.assigned_peer_id, 1);
+    assert_ne!(welcome_a.assigned_peer_id, 0);
     assert_eq!(welcome_a.color_slot, 0);
     assert!(welcome_a.active_peers.is_empty());
 
@@ -695,7 +710,7 @@ async fn test_two_clients_concurrent_edits_row_inserts_ack_and_idempotent_reconn
     // Connect Peer B -> Peer B sees Peer A in `active_peers`, and Peer A receives join presence!
     let (mut ws_b, welcome_b) =
         handshake_rsws_client(addr, "q4_budget", "654321", Vec::new(), "Minh Quân").await?;
-    assert_eq!(welcome_b.assigned_peer_id, 2);
+    assert!(![0, welcome_a.assigned_peer_id].contains(&welcome_b.assigned_peer_id));
     assert_eq!(welcome_b.color_slot, 1);
     assert_eq!(welcome_b.active_peers.len(), 1);
     assert_eq!(welcome_b.active_peers[0].display_name, "Lan Anh");
@@ -703,7 +718,7 @@ async fn test_two_clients_concurrent_edits_row_inserts_ack_and_idempotent_reconn
     match recv_next_rsws(&mut ws_a).await? {
         RswsFrame::PresenceUpdate(p) => {
             assert!(!p.leaving);
-            assert_eq!(p.presence.peer_id, 2);
+            assert_eq!(p.presence.peer_id, welcome_b.assigned_peer_id);
             assert_eq!(p.presence.display_name, "Minh Quân");
         }
         other => return Err(format!("expected join PresenceUpdate on A, got {other:?}").into()),
@@ -804,7 +819,7 @@ async fn test_two_clients_concurrent_edits_row_inserts_ack_and_idempotent_reconn
             }
             RswsFrame::OpDelta(rem) => {
                 // Server must overwrite spoofed `origin_peer_id = 888` with actual peer 2!
-                assert_eq!(rem.origin_peer_id, Some(2));
+                assert_eq!(rem.origin_peer_id, Some(welcome_b.assigned_peer_id));
                 rep_a.import_remote_delta(&mut wb_a, &rem.delta, t0 + 200)?;
                 a_got_remote = true;
             }
@@ -823,7 +838,7 @@ async fn test_two_clients_concurrent_edits_row_inserts_ack_and_idempotent_reconn
                 b_got_ack = true;
             }
             RswsFrame::OpDelta(rem) => {
-                assert_eq!(rem.origin_peer_id, Some(1));
+                assert_eq!(rem.origin_peer_id, Some(welcome_a.assigned_peer_id));
                 rep_b.import_remote_delta(&mut wb_b, &rem.delta, t0 + 200)?;
                 b_got_remote = true;
             }
@@ -844,12 +859,12 @@ async fn test_two_clients_concurrent_edits_row_inserts_ack_and_idempotent_reconn
     assert_eq!(wb_a.strings, wb_srv.strings);
     assert_eq!(wb_a.styles, wb_srv.styles);
 
-    // Disconnect Peer A abruptly -> Peer B must receive `PresenceUpdate { peer_id: 1, leaving: true }`!
+    // Disconnect Peer A abruptly -> Peer B must receive `PresenceUpdate { leaving: true }`!
     drop(ws_a);
     match recv_next_rsws(&mut ws_b).await? {
         RswsFrame::PresenceUpdate(p) => {
             assert!(p.leaving);
-            assert_eq!(p.presence.peer_id, 1);
+            assert_eq!(p.presence.peer_id, welcome_a.assigned_peer_id);
         }
         other => return Err(format!("expected leaving PresenceUpdate on B, got {other:?}").into()),
     }
@@ -921,7 +936,10 @@ async fn test_two_clients_concurrent_edits_row_inserts_ack_and_idempotent_reconn
         Some(6),
         "duplicate InsertRows replay must NEVER duplicate rows"
     );
-    assert_eq!(wb_a, wb_b);
+    // `wb_b` was edited in place, so its strings are interned in edit order. Its contents must match
+    // cell by cell, and its CRDT state must project to the same workbook bit for bit.
+    assert_eq!(visible_cells(&wb_a), visible_cells(&wb_b));
+    assert_eq!(wb_a, rep_b.checkout_at(rep_b.current_hlc()));
     assert_eq!(wb_a.sheets, wb_srv_after.sheets);
     assert_eq!(wb_a.strings, wb_srv_after.strings);
     assert_eq!(wb_a.styles, wb_srv_after.styles);

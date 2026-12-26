@@ -879,7 +879,6 @@ describe('Client-side <RSpreadsheet /> & hooks', () => {
     );
 
     const elCustom = customRef.current.getElement();
-    assert.equal(elCustom.hasExternalBackendObserverProxy, false);
 
     elCustom.backend.addSheet('Doanh thu');
     elCustom.backend.renameSheet(1, 'Báo cáo Q1');
@@ -895,7 +894,6 @@ describe('Client-side <RSpreadsheet /> & hooks', () => {
     assert.equal(customEvents.filter((e) => e.kind === 'switch').length, 1);
     await treeCustom.unmount();
 
-    // 1B. Default backend (where element sets `hasExternalBackendObserverProxy = true` and suppresses `rs-sheet-change`)
     const defaultEvents = [];
     const defaultRef = { current: null };
     const treeDefault = await mount(
@@ -906,7 +904,6 @@ describe('Client-side <RSpreadsheet /> & hooks', () => {
     );
 
     const elDefault = defaultRef.current.getElement();
-    assert.equal(elDefault.hasExternalBackendObserverProxy, true);
 
     elDefault.backend.addSheet('Trang 2');
     elDefault.backend.renameSheet(1, 'Trang đổi tên');

@@ -54,19 +54,13 @@
     "LICENSE-APACHE"
   ],
   "dependencies": {
+    "@rspreadsheet/collab": "workspace:*",
     "@rspreadsheet/plugin-sdk": "workspace:*",
-    "@rspreadsheet/theme": "workspace:*"
-  },
-  "peerDependencies": {
-    "@rspreadsheet/collab": "^0.1.0"
-  },
-  "peerDependenciesMeta": {
-    "@rspreadsheet/collab": {
-      "optional": true
-    }
+    "@rspreadsheet/theme": "workspace:*",
+    "@rspreadsheet/wasm": "workspace:*",
+    "@rspreadsheet/wasm-xls": "workspace:*"
   },
   "devDependencies": {
-    "@rspreadsheet/collab": "workspace:*",
     "typescript": "^5.8.3"
   },
   "scripts": {

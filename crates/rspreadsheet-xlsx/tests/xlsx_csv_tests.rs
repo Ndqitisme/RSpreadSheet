@@ -2511,3 +2511,30 @@ fn build_raw_two_entry_zip(e1: (&str, &[u8]), e2: (&str, &[u8])) -> Vec<u8> {
     buf.extend_from_slice(&0u16.to_le_bytes());
     buf
 }
+
+#[test]
+fn csv_numbers_follow_the_separators_the_file_uses() {
+    let numbers = |text: &str| -> Vec<Option<f64>> {
+        let wb = read_csv_streaming(text.as_bytes(), &LoadOptions::default()).unwrap();
+        let sheet = &wb.sheets[0];
+        (0..sheet.rows.len() as u32)
+            .flat_map(|r| (0..sheet.cols.len() as u32).map(move |c| (r, c)))
+            .map(|(r, c)| match sheet.get_value_at(r, c) {
+                CellValue::Number(n) => Some(n),
+                _ => None,
+            })
+            .collect()
+    };
+    // One decimal comma settles how the whole file is read.
+    assert_eq!(
+        numbers("1.234,5;1.234;-0,25\n12;1.234.567;1.5\n"),
+        [Some(1234.5), Some(1234.0), Some(-0.25), Some(12.0), Some(1_234_567.0), None]
+    );
+    assert_eq!(numbers("1.5;2.25\n"), [Some(1.5), Some(2.25)]);
+    assert_eq!(
+        numbers("\"1,234.5\",\"1,234\",\"12,34\"\n"),
+        [Some(1234.5), Some(1234.0), None]
+    );
+    assert_eq!(numbers("1,234.5\t7\t8\n"), [Some(1234.5), Some(7.0), Some(8.0)]);
+    assert_eq!(numbers("1234567890123456,5;0123;12.34,5;x\n"), [None, None, None, None]);
+}

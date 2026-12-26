@@ -45,11 +45,11 @@
 //! |                                    width_q8: u16 (px * 256)]          |
 //! +-----------------------------------------------------------------------+
 //! | 4. OverlayCmd[overlay_count] (32 bytes fixed stride each)             |
-//! |   0      u8   kind            1..=13 (Selection, ActiveCell,          |
+//! |   0      u8   kind            1..=14 (Selection, ActiveCell,          |
 //! |                               MarchingAnts, PeerPresence, SpillBorder,|
 //! |                               SpillBlocked, Checkbox, FilterButton,   |
 //! |                               FindMatch, PageBreak, PaneSlice,        |
-//! |                               CellCoordTag, DataBar)                  |
+//! |                               CellCoordTag, DataBar, CellFont)        |
 //! |   1      u8   pane            0..=3 or 0xFF (Global)                  |
 //! |   2..4   u16  flags           kind-specific bitflags                  |
 //! |   4..8   f32  x_px                                                    |
@@ -93,6 +93,8 @@ pub const RSF1_CELL_STRIDE: usize = 32;
 pub const RSF1_BORDER_STRIDE: usize = 24;
 /// Fixed byte stride of one [`OverlayCmd`] (`32` bytes).
 pub const RSF1_OVERLAY_STRIDE: usize = 32;
+/// Font size of the UI, which cells without an explicit size use.
+const DEFAULT_FONT_SIZE_PT: f32 = 11.0;
 /// Safety upper bound accepted by [`decode_rsf1_frame`] (`128 MiB`).
 pub const MAX_RSF1_BUFFER_BYTES: usize = 128 * 1024 * 1024;
 
@@ -273,7 +275,7 @@ impl Rsf1BorderLineStyle {
     }
 }
 
-/// Overlay command discriminant (`1..=13`, synchronized 1:1 with `Rsf1OverlayKind` in `@rspreadsheet/core`).
+/// Overlay command discriminant (`1..=14`, synchronized 1:1 with `Rsf1OverlayKind` in `@rspreadsheet/core`).
 ///
 /// For [`Self::DataBar`] (`13`), the 32-byte [`OverlayCmd`] layout is:
 /// - `[0]` `kind = 13`
@@ -284,6 +286,10 @@ impl Rsf1BorderLineStyle {
 /// - `[24..28]` `str_offset = 0`
 /// - `[28..30]` `str_byte_len = 0`
 /// - `[30..32]` `aux`: normalized width ratio in permille (`0..=1000`)
+///
+/// [`Self::CellFont`] (`14`) is emitted for cells whose font differs from the UI font: `color_argb`
+/// is the size in hundredths of a point, the string is the family name (empty for the UI font) and
+/// `aux` is the index of the cell in the cell section.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[repr(u8)]
 pub enum OverlayKind {
@@ -300,6 +306,7 @@ pub enum OverlayKind {
     PaneSlice = 11,
     CellCoordTag = 12,
     DataBar = 13,
+    CellFont = 14,
 }
 
 impl OverlayKind {
@@ -319,6 +326,7 @@ impl OverlayKind {
             11 => Some(Self::PaneSlice),
             12 => Some(Self::CellCoordTag),
             13 => Some(Self::DataBar),
+            14 => Some(Self::CellFont),
             _ => None,
         }
     }
@@ -1324,6 +1332,28 @@ impl FrameEncoder {
                             str_byte_len,
                             style_flags,
                         });
+
+                        let font_family = style.font_family.as_deref().unwrap_or("");
+                        if str_byte_len > 0
+                            && cell_index <= u16::MAX as usize
+                            && (style.font_size_pt != DEFAULT_FONT_SIZE_PT
+                                || !font_family.is_empty())
+                        {
+                            let (font_offset, font_len) = self.string_pool.intern(font_family);
+                            self.overlays_scratch.push(OverlayCmd {
+                                kind: OverlayKind::CellFont,
+                                pane: pane_u8,
+                                flags: 0,
+                                x_px,
+                                y_px,
+                                w_px,
+                                h_px,
+                                color_argb: (style.font_size_pt * 100.0).round() as u32,
+                                str_offset: font_offset,
+                                str_byte_len: font_len,
+                                aux: cell_index as u16,
+                            });
+                        }
 
                         if ctx.emit_cell_coord_tags && cell_index <= u16::MAX as usize {
                             self.overlays_scratch.push(OverlayCmd {

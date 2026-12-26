@@ -57,6 +57,13 @@ pub const DEFAULT_MAX_PEERS_PER_ROOM: usize = 64;
 /// Bounded outbound frame queue depth per connected WebSocket peer.
 pub const PEER_OUTBOUND_QUEUE_CAPACITY: usize = 256;
 
+/// Size of the deltas a joining peer receives the workbook in.
+const MAX_CATCH_UP_DELTA_BYTES: usize = 4 * 1024 * 1024;
+
+/// How far a client's clock may run ahead. A day covers a computer set to the wrong time zone;
+/// a change dated later than that would win over everybody's edits until the date is reached.
+const MAX_CLIENT_CLOCK_LEAD_MS: u64 = 24 * 3_600_000;
+
 /// Maximum UTF-8 byte length permitted for a collaborator `display_name` (control characters stripped).
 pub const MAX_DISPLAY_NAME_BYTES: usize = 128;
 
@@ -99,12 +106,12 @@ const ROUNDTRIP_META_SIDECAR_PATH: &str = "__rspreadsheet_internal__/roundtrip_m
 /// Server-internal sidecar storing the exact `CellStyle` of the imported workbook's `cellXfs[0]`
 /// (`Normal` style) so `CollabReplica::materialize_workbook()` style-table re-indexing never
 /// swaps a styled cell (such as header `A1`) into `fonts[0]` / `cellXfs[0]`.
-/// Automatically carried inside `CompactedSnapshot` (`RSSN v1`) and stripped by `rspreadsheet-xlsx`.
+/// Automatically carried inside `CompactedSnapshot` (`RSSN v2`) and stripped by `rspreadsheet-xlsx`.
 const SERVER_XF0_STYLE_SIDECAR_PATH: &str = "__rspreadsheet_internal__/server_xf0_style.bin";
 
 /// Server-internal sidecar storing sorted 64-bit `(SheetId, RowId, ColId)` coordinates of Excel 365
 /// Dynamic Array (`XLDAPR` / `cm="1"` / `<f t="array">`) formula cells across compaction/restart.
-/// Automatically carried inside `CompactedSnapshot` (`RSSN v1`) and stripped by `rspreadsheet-xlsx`.
+/// Automatically carried inside `CompactedSnapshot` (`RSSN v2`) and stripped by `rspreadsheet-xlsx`.
 const SERVER_DYN_ARRAYS_SIDECAR_PATH: &str = "__rspreadsheet_internal__/server_dyn_arrays.bin";
 
 const SERVER_XF0_STYLE_MAGIC: &[u8; 5] = b"RSXF\x01";
@@ -230,7 +237,6 @@ struct RoomState {
     dynamic_array_coords: HashSet<CellCoord>,
     wal_is_clean_snapshot: bool,
     used_peer_ids: HashSet<u32>,
-    next_peer_id: u32,
     max_peers: usize,
     max_frame_bytes: usize,
     auto_compact_oplog_threshold: usize,
@@ -292,7 +298,7 @@ impl RoomState {
         fs::create_dir_all(&data_dir)?;
 
         // 1. Open `.rswal` WAL FIRST to enforce Single Source of Truth (`MC4`):
-        //    - If `.rswal` already holds a `CompactedSnapshot` checkpoint (`RSSN v1`), restore the
+        //    - If `.rswal` already holds a `CompactedSnapshot` checkpoint (`RSSN v2`), restore the
         //      entire grid, exact 64-bit `RowId`/`ColId`s, `StateVector`, `UnknownPartsStore`, and
         //      cell formulas directly from that checkpoint without ever re-numbering rows/cols to
         //      `RowId(0, 1..=N)` via `read_xlsx_bytes`.
@@ -310,6 +316,7 @@ impl RoomState {
 
         let mut wb: Workbook;
         let mut replica = CollabReplica::new(BOOTSTRAP_PEER_ID);
+        replica.set_max_clock_drift_ms(MAX_CLIENT_CLOCK_LEAD_MS);
         let mut formula_coords = HashSet::new();
         let mut dynamic_array_coords = HashSet::new();
 
@@ -382,25 +389,11 @@ impl RoomState {
         let wal_is_clean_snapshot =
             last_snapshot_idx.is_some_and(|snap_idx| snap_idx + 1 == recovery.entries.len());
 
-        // 3. Record all historical 24-bit peer IDs from the recovered `StateVector` so fresh
-        //    connections never collide with historical `(peer_id, seq)` pairs even if an isolated
-        //    high `peer_id` (such as `MAX_PEER_ID`) appeared in the WAL.
-        let recovered_sv = StateVector::decode(&replica.encode_state_vector())?;
-        let mut used_peer_ids = HashSet::new();
-        let mut max_seen_peer: u32 = 0;
-        for &pid in recovered_sv.peers.keys() {
-            if (1..=MAX_PEER_ID).contains(&pid) {
-                used_peer_ids.insert(pid);
-                if pid > max_seen_peer {
-                    max_seen_peer = pid;
-                }
-            }
-        }
-        let next_peer_id = if max_seen_peer == 0 || max_seen_peer >= MAX_PEER_ID {
-            1
-        } else {
-            max_seen_peer + 1
-        };
+        // 3. Peer ids with recorded changes stay taken: their `(peer_id, seq)` pairs are in use.
+        let used_peer_ids = StateVector::decode(&replica.encode_state_vector())?
+            .peers
+            .into_keys()
+            .collect();
 
         let dirty_since_save =
             recovered_wal_records > 0 || (fixed_target_xlsx && !xlsx_path.exists());
@@ -416,7 +409,6 @@ impl RoomState {
             dynamic_array_coords,
             wal_is_clean_snapshot,
             used_peer_ids,
-            next_peer_id,
             max_peers,
             max_frame_bytes,
             auto_compact_oplog_threshold,
@@ -474,24 +466,23 @@ impl RoomState {
             )));
         }
 
-        let start = self.next_peer_id.clamp(1, MAX_PEER_ID);
-        let candidate = (start..=MAX_PEER_ID)
-            .chain(1..start)
-            .find(|pid| !self.live_peers.contains_key(pid) && !self.used_peer_ids.contains(pid))
-            .ok_or_else(|| {
-                ServerError::CapacityExceeded(
-                    "exhausted 24-bit CRDT peer_id space for room".to_string(),
-                )
+        // Drawn at random: someone who joined and was cut off before sending a change is not on
+        // record after a restart, and must not find their id in the hands of another person.
+        let peer_id = loop {
+            let mut bytes = [0u8; 4];
+            getrandom::fill(&mut bytes).map_err(|e| {
+                ServerError::Crypto(format!("OS CSPRNG failed while assigning a peer id: {e}"))
             })?;
-
-        self.used_peer_ids.insert(candidate);
-        self.next_peer_id = if candidate >= MAX_PEER_ID {
-            1
-        } else {
-            candidate + 1
+            let id = u32::from_le_bytes(bytes) & MAX_PEER_ID;
+            if id != BOOTSTRAP_PEER_ID && self.used_peer_ids.insert(id) {
+                break id;
+            }
         };
-        let color_slot = ((candidate - 1) % (u32::from(MAX_COLOR_SLOT) + 1)) as u8;
-        Ok((candidate, color_slot))
+        let taken: Vec<u8> = self.live_peers.values().map(|p| p.color_slot).collect();
+        let color_slot = (0..=MAX_COLOR_SLOT)
+            .find(|slot| !taken.contains(slot))
+            .unwrap_or((taken.len() % (usize::from(MAX_COLOR_SLOT) + 1)) as u8);
+        Ok((peer_id, color_slot))
     }
 
     fn codec_options(&self) -> RswsCodecOptions {
@@ -694,7 +685,7 @@ impl RoomState {
 
 /// Bootstraps `replica` from `wb` and embeds 100% of initial `DeferredFormula`s directly into CRDT
 /// `CellContent.formula` registers (`Hlc::BOOTSTRAP`) keyed by exact 64-bit `(SheetId, RowId, ColId)`,
-/// so `CompactedSnapshot` (`RSSN v1`) and peer `missing_delta` transfers automatically preserve
+/// so `CompactedSnapshot` (`RSSN v2`) and peer `missing_delta` transfers automatically preserve
 /// all baseline formulas across row/col insertions, deletions, evictions, and server restarts.
 fn bootstrap_replica_with_formulas(
     replica: &mut CollabReplica,
@@ -1783,7 +1774,7 @@ fn validate_client_delta_ops(
         }
 
         sim_hlc
-            .observe(op.hlc, now_ms)
+            .observe_with_max_drift(op.hlc, now_ms, MAX_CLIENT_CLOCK_LEAD_MS)
             .map_err(|e| e.to_string())?;
     }
 
@@ -1917,15 +1908,11 @@ impl RoomHandle {
         guard.last_activity_ms = unix_now_ms();
         let codec_opts = guard.codec_options();
 
-        let raw_delta = guard.replica.export_delta_since(client_state_vector)?;
-        let has_missing_ops = decode_rsop_delta(&raw_delta)
-            .map(|ops| !ops.is_empty())
-            .unwrap_or(false);
-        let missing_delta = if has_missing_ops {
-            raw_delta
-        } else {
-            Vec::new()
-        };
+        // A large workbook follows the welcome in further deltas.
+        let max_delta = MAX_CATCH_UP_DELTA_BYTES.min(guard.max_frame_bytes / 2);
+        let deltas = guard.replica.export_deltas_since(client_state_vector, max_delta)?;
+        let mut deltas = deltas.into_iter();
+        let missing_delta = deltas.next().unwrap_or_default();
 
         let (peer_id, color_slot) = guard.allocate_peer_slot()?;
         let active_peers: Vec<RswsPeerPresence> = guard
@@ -1951,7 +1938,13 @@ impl RoomHandle {
             codec_opts,
         )?;
 
-        let (tx, rx) = mpsc::channel(PEER_OUTBOUND_QUEUE_CAPACITY);
+        let (tx, rx) = mpsc::channel(PEER_OUTBOUND_QUEUE_CAPACITY + deltas.len());
+        for delta in deltas {
+            let frame = OpDeltaFrame { delta, origin_peer_id: None, client_seq: None };
+            let bytes = encode_rsws_frame_with_options(&RswsFrame::OpDelta(frame), codec_opts)?;
+            // The queue was made large enough for them.
+            let _ = tx.try_send(bytes);
+        }
         guard.live_peers.insert(
             peer_id,
             LivePeerEntry {
@@ -2195,7 +2188,7 @@ impl RoomHandle {
         }
     }
 
-    /// Checkpoints the room's `.rswal` WAL as a self-contained `CompactedSnapshot` (`RSSN v1`
+    /// Checkpoints the room's `.rswal` WAL as a self-contained `CompactedSnapshot` (`RSSN v2`
     /// preserving exact 64-bit `RowId`/`ColId`s, formulas, and `StateVector`) and atomically saves
     /// the converged workbook to `.xlsx` inside `tokio::task::spawn_blocking` (with `.xlsx.tmp` ->
     /// `OpcArchive::read` verification -> `.xlsx.bak` -> atomic rename) without holding the room
@@ -2232,7 +2225,7 @@ impl RoomHandle {
             } else {
                 // Single Source of Truth (`MC4`): BEFORE writing a new `.xlsx` to disk (which
                 // re-numbers live rows/cols to `RowId(0, 1..=N)` if parsed back via `read_xlsx_bytes`),
-                // always checkpoint `.rswal` into a self-contained `CompactedSnapshot` (`RSSN v1`).
+                // always checkpoint `.rswal` into a self-contained `CompactedSnapshot` (`RSSN v2`).
                 // If compaction fails (e.g. disk quota), abort BEFORE overwriting `.xlsx`!
                 if !guard.wal_is_clean_snapshot {
                     compact_room_state_locked(&mut guard, unix_now_ms()).await?;
@@ -2284,7 +2277,7 @@ impl RoomHandle {
     }
 
     /// Compacts the room's in-memory CRDT op-log and atomically rewrites `.rswal` as a single
-    /// compacted `RSSN v1` snapshot record on Tokio's blocking thread pool.
+    /// compacted `RSSN v2` snapshot record on Tokio's blocking thread pool.
     pub async fn compact_wal(&self, now_ms: u64) -> Result<(), ServerError> {
         let mut guard = self.inner.lock().await;
         if guard.evicted {
@@ -2647,7 +2640,7 @@ impl RoomManager {
                 continue;
             }
 
-            // 1. Checkpoint `.rswal` into a self-contained `CompactedSnapshot` (`RSSN v1`) BEFORE
+            // 1. Checkpoint `.rswal` into a self-contained `CompactedSnapshot` (`RSSN v2`) BEFORE
             //    overwriting `.xlsx` or closing the room (`MC4`/`MC5`). Never swallow compaction
             //    failures (such as `max_wal_file_bytes` / `max_data_dir_bytes` quota rejection):
             //    if compaction fails, refuse to evict so disk state is never left half-written!

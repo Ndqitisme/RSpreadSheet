@@ -20,6 +20,7 @@ use rspreadsheet_model::{
 };
 
 use crate::opc::{OpcArchive, OpcError};
+use crate::xlsx::comments::read_sheet_comments;
 use crate::xlsx::metadata::{
     INTERNAL_ROUNDTRIP_SIDECAR_PATH, OpcRelationship, ParsedMetadataInfo, PreservedCellMeta,
     PreservedWorkbookTab, RoundtripSidecar, encode_roundtrip_sidecar, parse_metadata_xml,
@@ -70,8 +71,8 @@ const REL_TYPE_HYPERLINK: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink";
 
 #[derive(Clone, Debug)]
-struct SharedStringEntry {
-    plain: String,
+pub(super) struct SharedStringEntry {
+    pub(super) plain: String,
     runs: Option<Vec<RichTextRun>>,
 }
 
@@ -325,6 +326,17 @@ pub fn read_xlsx_bytes(
             &mut all_formulas,
             &mut sidecar.cell_meta,
         )?;
+        let comments = read_sheet_comments(&parent_dir(&target_path), &sheet_rels, |path| {
+            archive.get(path)
+        })?;
+        if let Some(sheet) = wb.sheet_mut(sid) {
+            for ((row, col), comment) in comments {
+                let (rid, cid) = sheet
+                    .ensure_cell_ids(row, col)
+                    .map_err(|e| IoError::Model(e.to_string()))?;
+                sheet.set_comment(rid, cid, Some(comment));
+            }
+        }
 
         wb_decl_idx_to_sheet_id.push(Some(sid));
     }
@@ -685,7 +697,7 @@ fn parse_shared_strings_xml(
     Ok(items)
 }
 
-fn parse_string_item(
+pub(super) fn parse_string_item(
     reader: &mut Reader<&[u8]>,
     palette: &ColorPalette,
     end_tag: &str,

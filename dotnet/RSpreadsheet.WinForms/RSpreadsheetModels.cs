@@ -490,7 +490,7 @@ public sealed class RSpreadsheetCellChangedEventArgs : EventArgs
         Snapshot = snapshot;
     }
 
-    /// <summary>Gets the change kind (<c>cell-input</c>, <c>batch-tsv</c>, <c>paste</c>, <c>clear</c>, <c>style</c>, <c>replace</c>, <c>undo</c>, <c>redo</c>, <c>remote-delta</c>, <c>load</c>).</summary>
+    /// <summary>Gets the change kind (<c>cell-input</c>, <c>batch-tsv</c>, <c>paste</c>, <c>fill</c>, <c>clear</c>, <c>style</c>, <c>comment</c>, <c>replace</c>, <c>structure</c>, <c>size</c>, <c>sort</c>, <c>filter</c>, <c>sheet</c>, <c>undo</c>, <c>redo</c>, <c>remote-delta</c>, <c>load</c>).</summary>
     public string Kind { get; }
 
     /// <summary>Gets the zero-based sheet index where the change occurred.</summary>

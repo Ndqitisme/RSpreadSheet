@@ -17,7 +17,6 @@ import type {
   SyncPeerPresence,
 } from '@rspreadsheet/plugin-sdk';
 import type {
-  CellChangeEvent,
   LanCollabOptions,
   RSpreadsheetErrorEvent,
   RSpreadsheetHandle,
@@ -228,7 +227,6 @@ export function unwrapObservedBackend(backend: SheetBackend): SheetBackend {
 }
 
 export interface BackendObserverCallbacks {
-  onCellChange(event: CellChangeEvent): void;
   onSelectionChange(selection: SheetSelectionState): void;
   onSheetChange(event: SheetChangeEvent): void;
   onPresenceChange(peers: readonly SyncPeerPresence[]): void;
@@ -282,157 +280,6 @@ export function createObservedBackendProxy(
       }
 
       switch (prop) {
-        case 'setCellInput':
-          return (
-            sheet: number,
-            row: number,
-            col: number,
-            input: string,
-            nowMs?: number,
-          ): void => {
-            target.setCellInput(sheet, row, col, input, nowMs);
-            const snapshot = target.getCellSnapshot(sheet, row, col);
-            observer.onCellChange({
-              kind: 'cell-input',
-              sheetIndex: sheet,
-              row,
-              col,
-              input,
-              snapshot,
-            });
-          };
-
-        case 'applyBatchTsv':
-          return (
-            sheet: number,
-            startRow: number,
-            startCol: number,
-            tsv: string,
-            nowMs?: number,
-          ): void => {
-            target.applyBatchTsv(sheet, startRow, startCol, tsv, nowMs);
-            observer.onCellChange({
-              kind: 'batch-tsv',
-              sheetIndex: sheet,
-              row: startRow,
-              col: startCol,
-              input: tsv,
-            });
-          };
-
-        case 'clearRangeContents':
-          return (sheet: number, range: CellRange, nowMs?: number): void => {
-            target.clearRangeContents(sheet, range, nowMs);
-            observer.onCellChange({
-              kind: 'clear',
-              sheetIndex: sheet,
-              range,
-            });
-          };
-
-        case 'setRangeStyle':
-          return (
-            sheet: number,
-            range: CellRange,
-            patch: Parameters<SheetBackend['setRangeStyle']>[2],
-            nowMs?: number,
-          ): void => {
-            target.setRangeStyle(sheet, range, patch, nowMs);
-            observer.onCellChange({
-              kind: 'style',
-              sheetIndex: sheet,
-              range,
-            });
-          };
-
-        case 'applyParsedClipboard':
-          return (
-            sheet: number,
-            startRow: number,
-            startCol: number,
-            parsed: Parameters<SheetBackend['applyParsedClipboard']>[3],
-            nowMs?: number,
-          ): CellRange => {
-            const pastedRange = target.applyParsedClipboard(
-              sheet,
-              startRow,
-              startCol,
-              parsed,
-              nowMs,
-            );
-            observer.onCellChange({
-              kind: 'paste',
-              sheetIndex: sheet,
-              row: startRow,
-              col: startCol,
-              range: pastedRange,
-            });
-            return pastedRange;
-          };
-
-        case 'replaceMatches':
-          return (
-            sheet: number,
-            query: string,
-            replacement: string,
-            all: boolean,
-            cellTarget?: CellCoord,
-            matchCase?: boolean,
-          ): number => {
-            const count = target.replaceMatches(
-              sheet,
-              query,
-              replacement,
-              all,
-              cellTarget,
-              matchCase,
-            );
-            if (count > 0) {
-              observer.onCellChange({
-                kind: 'replace',
-                sheetIndex: sheet,
-                ...(cellTarget ? { row: cellTarget.row, col: cellTarget.col } : {}),
-              });
-            }
-            return count;
-          };
-
-        case 'undo':
-          return (nowMs?: number): boolean => {
-            const changed = target.undo(nowMs);
-            if (changed) {
-              observer.onCellChange({
-                kind: 'undo',
-                sheetIndex: target.getActiveSheetIndex(),
-              });
-            }
-            return changed;
-          };
-
-        case 'redo':
-          return (nowMs?: number): boolean => {
-            const changed = target.redo(nowMs);
-            if (changed) {
-              observer.onCellChange({
-                kind: 'redo',
-                sheetIndex: target.getActiveSheetIndex(),
-              });
-            }
-            return changed;
-          };
-
-        case 'collabImportDelta':
-          return (delta: Uint8Array, nowMs?: number): number => {
-            const applied = target.collabImportDelta(delta, nowMs);
-            if (applied > 0) {
-              observer.onCellChange({
-                kind: 'remote-delta',
-                sheetIndex: target.getActiveSheetIndex(),
-              });
-            }
-            return applied;
-          };
-
         case 'loadBytes':
           return async (bytes: Uint8Array, recalculate?: boolean): Promise<void> => {
             const seqBefore = observer.getNativeSheetEventSeq?.('load') ?? 0;
@@ -446,10 +293,6 @@ export function createObservedBackendProxy(
                 sheets: target.listSheets(),
               });
             }
-            observer.onCellChange({
-              kind: 'load',
-              sheetIndex: activeSheetIndex,
-            });
           };
 
         case 'setSelectionState':

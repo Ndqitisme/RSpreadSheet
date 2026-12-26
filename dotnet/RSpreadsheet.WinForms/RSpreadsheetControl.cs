@@ -520,9 +520,20 @@ public class RSpreadsheetControl : UserControl
     /// Uses <see cref="CoreWebView2SharedBuffer"/> for non-empty payloads to avoid Base64 memory duplication,
     /// with deterministic <c>Close()</c>/<c>Dispose()</c> cleanup on ACK, timeout, or error.
     /// </summary>
-    public async Task LoadBytesAsync(
+    public Task LoadBytesAsync(
         ReadOnlyMemory<byte> bytes,
         string fileName = "workbook.xlsx",
+        CancellationToken cancellationToken = default) =>
+        LoadBytesAsync(bytes, fileName, recalculate: false, cancellationToken);
+
+    /// <summary>
+    /// Imports raw bytes, calculating every formula again instead of using the results stored in the
+    /// file when <paramref name="recalculate"/> is <see langword="true"/>.
+    /// </summary>
+    public async Task LoadBytesAsync(
+        ReadOnlyMemory<byte> bytes,
+        string fileName,
+        bool recalculate,
         CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
@@ -536,7 +547,7 @@ public class RSpreadsheetControl : UserControl
             JsonElement? ack = await _sharedBufferTransfer.TransferAndAwaitAckAsync(
                 bytes,
                 fileName,
-                recalculate: false,
+                recalculate: recalculate,
                 timeout: _bridgeTimeout,
                 cancellationToken: cancellationToken);
             SyncActiveSheetIndexFromResult(ack);
@@ -547,7 +558,7 @@ public class RSpreadsheetControl : UserControl
         string base64 = bytes.Length == 0 ? string.Empty : Convert.ToBase64String(bytes.Span);
         JsonElement? result = await RequireChannel().SendRequestRawAsync(
             "loadBytesBase64",
-            new { base64, fileName, recalculate = false },
+            new { base64, fileName, recalculate },
             _bridgeTimeout,
             cancellationToken);
         SyncActiveSheetIndexFromResult(result);

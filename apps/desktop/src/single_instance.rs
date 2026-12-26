@@ -182,6 +182,9 @@ impl SingleInstanceServer {
 
         #[cfg(windows)]
         self.shutdown_event.signal();
+        // The listener waits in `accept`; a connection wakes it so it can see the flag.
+        #[cfg(not(windows))]
+        let _ = std::os::unix::net::UnixStream::connect(&self.pipe_name);
 
         if let Some(handle) = self.listener_thread.take() {
             let _ = handle.join();
@@ -1360,7 +1363,6 @@ mod fallback_imp {
 
         let listener = UnixListener::bind(pipe_name)
             .map_err(|e| SingleInstanceError::Io(format!("UnixListener::bind failed: {e}")))?;
-        let _ = listener.set_nonblocking(true);
 
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let thread_shutdown = Arc::clone(&shutdown_flag);
@@ -1368,8 +1370,9 @@ mod fallback_imp {
         let cleanup_path = owned_path.clone();
 
         let handle = thread::spawn(move || {
-            while !thread_shutdown.load(Ordering::Acquire) {
+            loop {
                 match listener.accept() {
+                    Ok(_) if thread_shutdown.load(Ordering::Acquire) => break,
                     Ok((mut stream, _)) => {
                         let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
                         let mut buf = Vec::new();
@@ -1383,9 +1386,7 @@ mod fallback_imp {
                             on_payload(payload);
                         }
                     }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(10));
-                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                     Err(_) => break,
                 }
             }

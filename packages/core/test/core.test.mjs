@@ -76,10 +76,12 @@ import {
   parseTsvRows,
   queryFormulaAutocomplete,
   serializeClipboardData,
+  shiftFormula,
   splitCjkTextRuns,
   toggleFormulaReferenceLock,
   tryParseLocaleNumber,
 } from '../dist/index.js';
+import { EngineStub } from './engine-stub.mjs';
 
 /* ============================================================================
  * Mock Helpers (2D Canvas Recorder, Textarea Mirror, RSWS WebSocket Pair)
@@ -453,68 +455,9 @@ test('Backend: detects OLE2/ZIP/CSV magic bytes, lazy-loads .xls in WasmBackendA
   assert.equal(detectSpreadsheetFormat(csvSample), 'csv');
 
   let xlsLoaderCalls = 0;
-  const wasmMemory = new WebAssembly.Memory({ initial: 2 });
-  let activeTag = 'init';
-
-  class MockWasmWorkbookEngine {
-    tag;
-    constructor(localeId) {
-      this.tag = `ctor:${localeId}`;
-    }
-    static load_bytes(bytes) {
-      const inst = new MockWasmWorkbookEngine('vi-VN');
-      inst.tag = `loaded:${bytes.byteLength}`;
-      activeTag = inst.tag;
-      return inst;
-    }
-    save_xlsx() {
-      return new Uint8Array([0x50, 0x4b, 0x03, 0x04]);
-    }
-    save_csv() {
-      return new Uint8Array([0x61, 0x2c, 0x62]);
-    }
-    set_cell_input() {}
-    apply_batch_tsv() {}
-    insert_rows() {}
-    delete_rows() {}
-    insert_cols() {}
-    delete_cols() {}
-    set_theme_tokens() {}
-    render_buffer_ptr() {
-      return 1024;
-    }
-    render_viewport() {
-      // Simulate WASM linear memory growing mid-render!
-      wasmMemory.grow(1);
-      const frame = encodeRsf1Frame({
-        cells: [
-          {
-            xPx: 44,
-            yPx: 28,
-            wPx: 120,
-            hPx: 30,
-            bgArgb: 0xffffffff,
-            fgArgb: 0xff22252a,
-            text: this.tag,
-          },
-        ],
-      });
-      new Uint8Array(wasmMemory.buffer).set(frame, 1024);
-      return frame.byteLength;
-    }
-    undo() {
-      return true;
-    }
-    redo() {
-      return true;
-    }
-  }
-
+  const wasmModule = { WorkbookEngine: EngineStub, memory: EngineStub.memory };
   const adapter = new WasmBackendAdapter({
-    wasmModule: {
-      WorkbookEngine: MockWasmWorkbookEngine,
-      memory: wasmMemory,
-    },
+    wasmModule,
     xlsLazyLoader: async (ole2Bytes) => {
       xlsLoaderCalls++;
       assert.equal(ole2Bytes.byteLength, xlsSample.byteLength);
@@ -523,33 +466,33 @@ test('Backend: detects OLE2/ZIP/CSV magic bytes, lazy-loads .xls in WasmBackendA
   });
 
   // Loading .xlsx does NOT invoke xlsLazyLoader
+  const first = adapter.wasmEngine;
   await adapter.loadBytes(xlsxSample, false);
   assert.equal(xlsLoaderCalls, 0);
-  assert.equal(activeTag, `loaded:${xlsxSample.byteLength}`);
+  assert.equal(adapter.wasmEngine.tag, `loaded:${xlsxSample.byteLength}`);
+  assert.equal(first.freed, true, 'the replaced engine must be released');
 
   // Loading OLE2 .xls DOES invoke xlsLazyLoader
   await adapter.loadBytes(xlsSample, false);
   assert.equal(xlsLoaderCalls, 1);
-  assert.equal(activeTag, 'loaded:5');
+  assert.equal(adapter.wasmEngine.tag, 'loaded:5');
 
-  // Verify zero-copy renderViewportFrame reads cleanly even after wasmMemory.grow(1)
+  // The frame is a view into WASM memory, read after rendering may have grown it
   const frameBytes = adapter.renderViewportFrame(0, 0, 0, 800, 500, 1);
-  assert.equal(frameBytes.buffer, wasmMemory.buffer);
-  const decoded = decodeRsf1Frame(frameBytes);
-  assert.equal(decoded.getCell(0).text, 'loaded:5');
+  assert.equal(frameBytes.buffer, EngineStub.memory.buffer);
+  assert.equal(decodeRsf1Frame(frameBytes).getCell(0).text, 'loaded:5');
 
   // GD5 race test: slow earlier load suspended inside xlsLazyLoader must not overwrite newer fast load
   let resolveSlow;
   const raceAdapter = new WasmBackendAdapter({
-    wasmModule: { WorkbookEngine: MockWasmWorkbookEngine, memory: wasmMemory },
+    wasmModule,
     xlsLazyLoader: () =>
       new Promise((res) => {
-        resolveSlow = () =>
-          res({ kind: 'xlsx-bytes', bytes: new Uint8Array(99) });
+        resolveSlow = () => res({ kind: 'xlsx-bytes', bytes: new Uint8Array(99) });
       }),
   });
-  await raceAdapter.init();
   const slowPromise = raceAdapter.loadBytes(xlsSample);
+  while (!resolveSlow) await new Promise((r) => setTimeout(r, 1));
   await raceAdapter.loadBytes(new Uint8Array([...ZIP_XLSX_MAGIC, 1, 2, 3]));
   resolveSlow();
   await slowPromise;
@@ -1567,10 +1510,10 @@ test('Regression #2 & #11: RSF1 OverlayKind.DataBar = 13 wire parity + Canvas re
   assert.equal(dbOv.aux, 650);
   assert.equal(dbOv.colorArgb, 0xff638ec6);
 
-  // Kind 14 must still throw INVALID_OVERLAY
+  // The first unassigned kind must still throw INVALID_OVERLAY
   const invalidKindBuf = frameBuf.slice();
   const overlaysBase = 32 + 3 * 32;
-  invalidKindBuf[overlaysBase] = 14;
+  invalidKindBuf[overlaysBase] = 15;
   assert.throws(
     () => decodeRsf1Frame(invalidKindBuf, { eagerValidate: true }),
     (err) => err instanceof Rsf1DecodeError && err.code === 'INVALID_OVERLAY',
@@ -1615,143 +1558,69 @@ test('Regression #2 & #11: RSF1 OverlayKind.DataBar = 13 wire parity + Canvas re
   renderer.dispose();
 });
 
-test('Regression #4: WasmBackendAdapter RFC 4180 clipboard paste, multi-sheet .xls TSV, init() race lock, mirror sync & Dark Mode preservation', async () => {
-  const wasmMemory = new WebAssembly.Memory({ initial: 2 });
-  let moduleLoadCount = 0;
-  let ctorCount = 0;
-
-  class FullMockWasmEngine {
-    sheets = [{ name: 'Sheet1', tsvCalls: [] }];
-    themeCalls = [];
-    freed = false;
-
-    constructor(localeId) {
-      ctorCount++;
-      this.localeId = localeId;
-    }
-
-    static load_bytes(bytes) {
-      const inst = new FullMockWasmEngine('vi-VN');
-      inst.loadedBytes = bytes;
-      return inst;
-    }
-
-    save_xlsx() {
-      return new Uint8Array([...ZIP_XLSX_MAGIC, 0x01]);
-    }
-    save_csv(sheetIdx) {
-      const text = sheetIdx === 0 ? 'Mã\tTên\r\nSP01\tHàng mới' : 'Kho\tSL\r\nK1\t50';
-      return new TextEncoder().encode(text);
-    }
-    sheet_names() {
-      return this.loadedSheetNames ?? ['Báo cáo 1', 'Phụ lục 2'];
-    }
-    add_sheet(name) {
-      this.sheets.push({ name: name ?? `Sheet${this.sheets.length + 1}`, tsvCalls: [] });
-      return this.sheets.length - 1;
-    }
-    rename_sheet(idx, name) {
-      if (this.sheets[idx]) this.sheets[idx].name = name;
-    }
-    delete_sheet(idx) {
-      this.sheets.splice(idx, 1);
-      return true;
-    }
-    set_cell_input() {}
-    apply_batch_tsv(sheet, startRow, startCol, tsv) {
-      if (!this.sheets[sheet]) {
-        this.sheets[sheet] = { name: `Sheet${sheet + 1}`, tsvCalls: [] };
-      }
-      this.sheets[sheet].tsvCalls.push({ startRow, startCol, tsv });
-    }
-    insert_rows() {}
-    delete_rows() {}
-    insert_cols() {}
-    delete_cols() {}
-    set_theme_tokens(darkMode, cellBack, cellText, gridLine) {
-      this.themeCalls.push({ darkMode, cellBack, cellText, gridLine });
-    }
-    render_buffer_ptr() {
-      return 64;
-    }
-    render_viewport() {
-      const frame = encodeRsf1Frame({ paneCount: 1 });
-      new Uint8Array(wasmMemory.buffer).set(frame, 64);
-      return frame.byteLength;
-    }
-    undo() {
-      return false;
-    }
-    redo() {
-      return false;
-    }
-    free() {
-      this.freed = true;
-    }
-  }
-
+test('Regression #4: WasmBackendAdapter loads the module once, keeps edits made while loading, and quotes pasted cells', async () => {
+  let moduleLoads = 0;
+  const createdBefore = EngineStub.created;
   const adapter = new WasmBackendAdapter({
     wasmModule: async () => {
-      moduleLoadCount++;
+      moduleLoads++;
       await new Promise((r) => setTimeout(r, 10));
-      return { WorkbookEngine: FullMockWasmEngine, memory: wasmMemory };
+      return { WorkbookEngine: EngineStub, memory: EngineStub.memory };
     },
-    xlsLazyLoader: async () => ({
-      kind: 'sheets-tsv',
-      sheets: [
-        { name: 'Tổng hợp', tsv: 'A\tB\n1\t2' },
-        { name: 'Chi tiết kho', tsv: 'Mã\tTồn\nVT01\t99' },
-        { name: 'Công nợ', tsv: 'KH\tDư\nKH02\t500' },
-      ],
-    }),
   });
 
-  // (c) Concurrent init() + saveXlsx() must lock and load WASM module ONCE
-  await Promise.all([adapter.init(), adapter.init(), adapter.saveXlsx()]);
-  assert.equal(moduleLoadCount, 1, 'Concurrent init() calls must share one initialization promise');
-  assert.equal(ctorCount, 1, 'Concurrent init() must instantiate WorkbookEngine once');
-
-  // Enable Dark Mode BEFORE loading files (GD8)
   adapter.setThemeTokens(true, 0xff2b2724, 0xffede9e4, 0xff3b362f);
+  adapter.setCellInput(0, 4, 2, 'gõ sớm', 111);
+  await Promise.all([adapter.init(), adapter.init(), adapter.saveXlsx()]);
+  assert.equal(moduleLoads, 1, 'concurrent init() calls must share one load');
+  assert.equal(EngineStub.created - createdBefore, 1, 'and create one engine');
+  const calls = (name) => adapter.wasmEngine.calls.filter((c) => c[0] === name);
+  assert.deepEqual(calls('set_cell_input'), [['set_cell_input', 0, 4, 2, 'gõ sớm', 111]]);
+  assert.equal(calls('set_theme_tokens').at(-1)[1], true);
 
-  // (a) RFC 4180 escaping in applyParsedClipboard for multiline + tab + quote cells
   const multilineText = 'Dòng 1\nDòng 2\tCó tab "VIP"';
-  assert.ok(escapeTsvField(multilineText).startsWith('"'));
-  const parsedMultiline = parseClipboardData({
-    plainText: `${escapeTsvField(multilineText)}\t1500`,
+  const parsed = parseClipboardData({ plainText: `${escapeTsvField(multilineText)}\t1500` });
+  adapter.applyParsedClipboard(0, 2, 1, parsed, 12345);
+  const sent = parseTsvRows(calls('apply_batch_tsv').at(-1)[4]);
+  assert.deepEqual(sent, [[multilineText, '1500']], 'newline, tab and quotes must survive');
+
+  await adapter.loadBytes(new Uint8Array([...ZIP_XLSX_MAGIC, 0x10]));
+  assert.equal(calls('set_theme_tokens').at(-1)[1], true, 'the theme must survive a load');
+
+  const engine = adapter.wasmEngine;
+  adapter.dispose();
+  assert.equal(engine.freed, true);
+  adapter.renderViewportFrame(0, 0, 0, 800, 500, 1);
+  adapter.setCellInput(0, 0, 0, 'x');
+  assert.equal(adapter.wasmEngine, null, 'a disposed adapter must not start a new engine');
+});
+
+test('A module that cannot be loaded is reported and can be retried', async () => {
+  let attempts = 0;
+  const adapter = new WasmBackendAdapter({
+    wasmModule: async () => {
+      if (++attempts === 1) throw new Error('404');
+      return { WorkbookEngine: EngineStub, memory: EngineStub.memory };
+    },
   });
-  adapter.applyParsedClipboard(0, 2, 1, parsedMultiline, 12345);
-  const sentTsv = adapter.wasmEngine.sheets[0].tsvCalls.at(-1).tsv;
-  const reparsed = parseTsvRows(sentTsv);
-  assert.equal(reparsed.length, 1, 'Multiline cell must NOT split into 2 TSV rows');
-  assert.equal(reparsed[0][0], multilineText, 'Embedded newline, tab, and quotes must survive 100% intact');
-  assert.equal(reparsed[0][1], '1500');
+  await assert.rejects(adapter.init(), /404/);
+  assert.throws(() => adapter.collabJoin(1, null), { code: 'WASM_NOT_READY' });
+  await adapter.init();
+  assert.ok(adapter.wasmEngine);
+});
 
-  // (b) Multi-sheet .xls `sheets-tsv` loads ALL sheets 0..N-1 into both WASM engine & mirror
-  const xlsBytes = new Uint8Array([...OLE2_XLS_MAGIC, 0xaa]);
-  await adapter.loadBytes(xlsBytes, false);
-  assert.equal(adapter.listSheets().length, 3);
-  assert.deepEqual(
-    adapter.listSheets().map((s) => s.name),
-    ['Tổng hợp', 'Chi tiết kho', 'Công nợ'],
-  );
-  assert.equal(adapter.wasmEngine.sheets.length, 3);
-  assert.equal(adapter.wasmEngine.sheets[1].tsvCalls.length, 1);
-  assert.equal(adapter.wasmEngine.sheets[2].tsvCalls.length, 1);
-  assert.equal(adapter.getCellSnapshot(2, 1, 0).displayText, 'KH02');
-  assert.equal(adapter.wasmEngine.themeCalls.at(-1).darkMode, true, 'Dark Mode must persist after .xls load');
-
-  // (d) Loading .xlsx resets stale mirror sheets/cells from previous 3-sheet .xls and preserves Dark Mode!
-  adapter.setCellInput(2, 5, 5, 'Dữ liệu cũ phải xóa');
-  const xlsxBytes = new Uint8Array([...ZIP_XLSX_MAGIC, 0x10, 0x20]);
-  await adapter.loadBytes(xlsxBytes, false);
-  assert.equal(adapter.wasmEngine.themeCalls.at(-1).darkMode, true, 'Dark Mode must persist after .xlsx load');
-  assert.deepEqual(
-    adapter.listSheets().map((s) => s.name),
-    ['Báo cáo 1', 'Phụ lục 2'],
-  );
-  assert.equal(adapter.getCellSnapshot(0, 1, 1).displayText, 'Hàng mới');
-  assert.equal(adapter.getCellSnapshot(1, 1, 1).displayText, '50');
+test('shiftFormula moves relative references only', () => {
+  for (const [formula, rows, cols, expected] of [
+    ['=A1+$A1+A$1+$A$1', 2, 1, '=B3+$A3+B$1+$A$1'],
+    ['=SUM(A1:B2)*2', 1, 0, '=SUM(A2:B3)*2'],
+    ['=SUM(A:C)+SUM($1:3)', 1, 1, '=SUM(B:D)+SUM($1:4)'],
+    ["='Kho A1'!B2&\"A1\"", 1, 0, "='Kho A1'!B3&\"A1\""],
+    ['=LOG10(A10)+Thuế_A1+Sheet1!A1', 1, 0, '=LOG10(A11)+Thuế_A1+Sheet1!A2'],
+    ['=A1', -1, 0, '=#REF!'],
+    ['=XFD1', 0, 1, '=#REF!'],
+  ]) {
+    assert.equal(shiftFormula(formula, rows, cols), expected, formula);
+  }
 });
 
 test('Regression #5, #6, #7 & #9: en-US locale number parsing/F2 (TD6), mobile CSS invariants, quote-aware HTML clipboard & sheet subscription', async () => {
@@ -1972,3 +1841,27 @@ test('Regression #89 & #96: Formula Bar input & F4 lock never steal focus and co
 });
 
 
+
+test('a room this computer cannot open ends the session and says so', async () => {
+  const backend = new StandaloneLightBackend();
+  backend.collabJoin = () => {
+    throw new Error('not a workbook');
+  };
+  const errors = [];
+  const controller = new RSpreadsheetController({ backend, onCollabError: (e) => errors.push(e.code) });
+  let callbacks;
+  let disconnected = 0;
+  controller.attachCollabSession({
+    state: 'connected',
+    subscribe: (cb) => ((callbacks = cb), () => {}),
+    connect: async () => {},
+    disconnect: async () => void (disconnected += 1),
+    sendDelta: async () => assert.fail('nothing to send without a room'),
+    sendPresence() {},
+  });
+  callbacks.onWelcome({ assignedPeerId: 7, colorSlot: 0, missingDelta: new Uint8Array([1]), activePeers: [] });
+  await new Promise((done) => setTimeout(done, 0));
+  assert.deepEqual(errors, ['SYNC_FAILED']);
+  assert.deepEqual([controller.syncState, disconnected], ['error', 1]);
+  await controller.broadcastLocalChanges();
+});

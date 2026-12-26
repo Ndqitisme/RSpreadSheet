@@ -1,0 +1,254 @@
+/**
+ * Two people on the real server: the native `rspreadsheet-server` binary, the published client,
+ * and one WebAssembly engine each.
+ *
+ * Needs `cargo build -p rspreadsheet-server`. Licensed under MIT OR Apache-2.0.
+ */
+import assert from 'node:assert/strict';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { Worker } from 'node:worker_threads';
+import { WasmBackendAdapter } from '../../packages/core/dist/index.js';
+import { startRSpreadsheetServer } from '../../packages/server/dist/index.js';
+import { loadWasmModule } from '../../packages/wasm/dist/index.js';
+
+const PIN = '482913';
+
+async function user(t, name) {
+  const worker = new Worker(new URL('./user.mjs', import.meta.url), { workerData: name });
+  t.after(() => worker.terminate());
+  const waiting = new Map();
+  let nextId = 0;
+  await new Promise((ready, fail) => {
+    worker.once('error', fail);
+    worker.on('message', (m) => {
+      if (m.ready) return ready();
+      const { resolve, reject } = waiting.get(m.id);
+      waiting.delete(m.id);
+      if (m.error) reject(new Error(m.error));
+      else resolve(m.value);
+    });
+  });
+  const send = (action, args) =>
+    new Promise((resolve, reject) => {
+      waiting.set(++nextId, { resolve, reject });
+      worker.postMessage({ id: nextId, action, args });
+    });
+  const call = (method, ...args) => send('call', { method, args });
+  return {
+    name,
+    send,
+    call,
+    type: (...cells) => send('type', { cells }),
+    async waitFor(row, col, text) {
+      let shown;
+      for (const end = Date.now() + 20_000; Date.now() < end; await new Promise((r) => setTimeout(r, 100))) {
+        shown = (await call('getCellSnapshot', 0, row, col)).displayText;
+        if (shown === text) return;
+      }
+      assert.equal(shown, text);
+    },
+  };
+}
+
+async function room(t, { xlsx } = {}) {
+  const dataDir = await mkdtemp(join(tmpdir(), 'rs-collab-'));
+  const options = { bind: '127.0.0.1', port: 0, room: 'so-cai', pin: PIN, dataDir };
+  if (xlsx) {
+    options.xlsx = join(dataDir, 'so.xlsx');
+    await writeFile(options.xlsx, xlsx);
+  }
+  const server = await startRSpreadsheetServer(options);
+  t.after(async () => {
+    await server.stop();
+    await rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
+  const join_ = (u) => u.send('join', { url: server.wsUrls.at(-1), room: 'so-cai', pin: PIN, name: u.name });
+  return { join: join_ };
+}
+
+/** Waits until both screens are identical and `check` accepts them. */
+async function converge(a, b, check) {
+  let left;
+  let right;
+  let failure;
+  for (const end = Date.now() + 8000; Date.now() < end; await new Promise((r) => setTimeout(r, 50))) {
+    [left, right] = await Promise.all([a.send('view'), b.send('view')]);
+    try {
+      assert.deepEqual(left, right);
+      check(left);
+      return;
+    } catch (err) {
+      failure = err;
+    }
+  }
+  throw failure;
+}
+
+test('two people type at the same time and both see everything', async (t) => {
+  const r = await room(t);
+  const [a, b] = await Promise.all([user(t, 'An'), user(t, 'Bình')]);
+  await r.join(a);
+  await r.join(b);
+  await Promise.all([a.type([0, 0, 'của An'], [1, 0, '5']), b.type([0, 1, 'của Bình'], [1, 1, '=A2*2'])]);
+  await converge(a, b, ([s]) => {
+    assert.deepEqual(s.cells[0].slice(0, 2), ['của An', 'của Bình']);
+    assert.deepEqual(s.cells[1].slice(0, 2), ['5', '10']);
+  });
+});
+
+test('a joiner gets the workbook of the room, whatever they had open', async (t) => {
+  const book = new WasmBackendAdapter({ wasmModule: loadWasmModule });
+  await book.init();
+  book.renameSheet(0, 'Tồn kho');
+  book.setCellInput(0, 0, 0, 'Mã');
+  book.setCellInput(0, 1, 0, 'K01');
+  book.setCellInput(0, 1, 1, '7');
+  book.setCellInput(0, 1, 2, '=B2*10');
+  book.addSheet('Phụ lục');
+  const r = await room(t, { xlsx: await book.saveXlsx() });
+  const [a, b] = await Promise.all([user(t, 'An'), user(t, 'Bình')]);
+  await b.type([0, 0, 'việc riêng'], [3, 3, 'nháp']);
+  await r.join(a);
+  await r.join(b);
+  await b.type([2, 0, 'K02']);
+  await converge(a, b, (sheets) => {
+    assert.deepEqual(sheets.map((s) => s.name), ['Tồn kho', 'Phụ lục']);
+    assert.deepEqual(sheets[0].cells.slice(0, 4).map((row) => row.slice(0, 4)), [
+      ['Mã', '', '', ''],
+      ['K01', '7', '70', ''],
+      ['K02', '', '', ''],
+      ['', '', '', ''],
+    ]);
+  });
+});
+
+test('edits made while offline reach the others after reconnecting', async (t) => {
+  const r = await room(t);
+  const [a, b] = await Promise.all([user(t, 'An'), user(t, 'Bình')]);
+  await r.join(a);
+  await r.join(b);
+  await a.type([0, 0, 'trước']);
+  await converge(a, b, ([s]) => assert.equal(s.cells[0][0], 'trước'));
+  await a.send('offline');
+  await a.type([1, 0, 'An mất mạng']);
+  await b.type([2, 0, 'Bình vẫn gõ']);
+  await a.type([3, 0, 'An gõ tiếp']);
+  await a.send('online');
+  await converge(a, b, ([s]) =>
+    assert.deepEqual(s.cells.slice(0, 4).map((row) => row[0]), ['trước', 'An mất mạng', 'Bình vẫn gõ', 'An gõ tiếp']),
+  );
+});
+
+test('an edit is not lost when a colleague’s change arrives before it is sent', async (t) => {
+  const r = await room(t);
+  const [a, b] = await Promise.all([user(t, 'An'), user(t, 'Bình')]);
+  await r.join(a);
+  await r.join(b);
+  await a.call('mergeRange', 0, { startRow: 4, startCol: 0, endRow: 4, endCol: 1 });
+  await b.type([0, 0, 'xen ngang']);
+  await new Promise((done) => setTimeout(done, 300));
+  await a.type([1, 0, 'sau']);
+  await converge(a, b, ([s]) => {
+    assert.equal(s.merges.length, 1);
+    assert.deepEqual([s.cells[0][0], s.cells[1][0]], ['xen ngang', 'sau']);
+  });
+});
+
+test('edits far down the sheet, undo and leaving behave as each user expects', async (t) => {
+  const r = await room(t);
+  const [a, b] = await Promise.all([user(t, 'An'), user(t, 'Bình')]);
+  await r.join(a);
+  await r.join(b);
+  await Promise.all([a.type([499, 30, 'xa A']), b.type([499, 31, 'xa B'], [700, 0, '1'])]);
+  await a.type([0, 0, 'giữ'], [1, 0, 'bỏ']);
+  await converge(a, b, ([s]) => assert.equal(s.cells[1][0], 'bỏ'));
+  for (const u of [a, b]) {
+    assert.equal((await u.call('getCellSnapshot', 0, 499, 30)).displayText, 'xa A');
+    assert.equal((await u.call('getCellSnapshot', 0, 499, 31)).displayText, 'xa B');
+  }
+  await b.type([2, 0, 'của Bình']);
+  await converge(a, b, ([s]) => assert.equal(s.cells[2][0], 'của Bình'));
+  assert.equal(await a.call('undo'), true);
+  await converge(a, b, ([s]) =>
+    assert.deepEqual(s.cells.slice(0, 3).map((row) => row[0]), ['giữ', '', 'của Bình']),
+  );
+});
+
+const SEEDS = (process.env.COLLAB_SEEDS ?? '1,2,3,4').split(',').map(Number);
+for (const seed of SEEDS) {
+  test(`random concurrent editing converges (seed ${seed})`, async (t) => {
+    let state = seed * 7919;
+    const random = (n) => {
+      state = (state * 1103515245 + 12345) % 2147483648;
+      return Math.floor((state / 2147483648) * n);
+    };
+    const at = () => {
+      const [startRow, startCol] = [random(8), random(4)];
+      return { startRow, startCol, endRow: startRow + random(2), endCol: startCol + random(2) };
+    };
+    const edits = [
+      () => ['setCellInput', 0, random(9), random(5), String(random(100))],
+      () => ['setCellInput', 0, random(9), random(5), `=SUM(A1:B${1 + random(9)})+${random(9)}`],
+      () => ['setCellInput', 0, random(9), random(5), `chữ ${random(100)}`],
+      () => ['insertRows', 0, random(8), 1 + random(2)],
+      () => ['deleteRows', 0, random(8), 1],
+      () => ['insertCols', 0, random(4), 1],
+      () => ['deleteCols', 0, random(4), 1],
+      () => ['setRangeStyle', 0, at(), { bold: random(2) === 1, bgColor: '#FFEE00' }],
+      () => ['clearRangeContents', 0, at()],
+      () => ['fillRange', 0, { startRow: 0, startCol: 0, endRow: 0, endCol: 1 }, { startRow: 0, startCol: 0, endRow: 3, endCol: 1 }],
+      () => ['undo'],
+      () => ['redo'],
+    ];
+    const r = await room(t);
+    const users = await Promise.all([user(t, 'An'), user(t, 'Bình')]);
+    await Promise.all(users.map(r.join));
+    const [a, b] = users;
+    for (let step = 0; step < 120; step++) {
+      if (step === 40) await a.send('offline');
+      if (step === 70) await a.send('online');
+      await Promise.all(users.map((u) => u.call(...edits[random(edits.length)]())));
+    }
+    const full = (u) => u.send('view', { rows: 24, cols: 14 });
+    await converge(a, b, () => {});
+    await new Promise((done) => setTimeout(done, 500));
+    assert.deepEqual(await full(a), await full(b));
+    // A third person who joins now must see the same workbook.
+    const c = await user(t, 'Chi');
+    await r.join(c);
+    await converge(a, c, () => {});
+    assert.deepEqual(await full(c), await full(a));
+  });
+}
+
+test('a long time offline: more edits than the server takes at once', async (t) => {
+  const r = await room(t);
+  const [a, b] = await Promise.all([user(t, 'An'), user(t, 'Bình')]);
+  await r.join(a);
+  await r.join(b);
+  await a.send('offline');
+  for (let row = 0; row < 600; row += 1) await a.type([row, 0, `dòng ${row}`]);
+  await a.send('online');
+  await converge(a, b, ([s]) => assert.equal(s.cells[5][0], 'dòng 5'));
+  await b.waitFor(599, 0, 'dòng 599');
+  for (let row = 0; row < 600; row += 1) {
+    assert.equal((await b.call('getCellSnapshot', 0, row, 0)).displayText, `dòng ${row}`);
+  }
+});
+
+test('a change larger than one network frame does not hold up the next ones', async (t) => {
+  const r = await room(t);
+  const [a, b, c] = await Promise.all([user(t, 'An'), user(t, 'Bình'), user(t, 'Chi')]);
+  await r.join(a);
+  await r.join(b);
+  await a.type(...Array.from({ length: 600 }, (_, row) => [row, 0, `${row} `.padEnd(30_000, 'x')]));
+  await a.type([0, 1, 'sau đó']);
+  await b.waitFor(0, 1, 'sau đó');
+  assert.match((await b.call('getCellSnapshot', 0, 599, 0)).displayText, /^599 x/);
+  await r.join(c);
+  await c.waitFor(0, 1, 'sau đó');
+  assert.match((await c.call('getCellSnapshot', 0, 599, 0)).displayText, /^599 x/);
+});
