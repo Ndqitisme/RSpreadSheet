@@ -503,9 +503,14 @@ fn medium_1_named_pipe_enforces_user_only_dacl_sddl_and_defeats_silent_client_do
         sddl.contains(";;;BA)"),
         "SDDL must include Administrators (BA): {sddl}"
     );
+    // Win32 `ConvertSecurityDescriptorToStringSecurityDescriptorW` canonicalizes the built-in
+    // local Administrator RID `-500` (e.g. `runneradmin` on GitHub Actions `windows-latest`) to
+    // the well-known SDDL alias `LA` (`SDDL_LOCAL_ADMIN`), while standard accounts keep `S-1-5-...`.
+    let has_user_ace = sddl.contains(&format!(";;;{user_sid})"))
+        || (user_sid.ends_with("-500") && sddl.contains(";;;LA)"));
     assert!(
-        sddl.contains(&format!(";;;{user_sid})")),
-        "SDDL must include current user SID ({user_sid}): {sddl}"
+        has_user_ace,
+        "SDDL must include current user SID ({user_sid}, or LA for local Administrator -500): {sddl}"
     );
     for forbidden in [";;;WD)", ";;;AN)", ";;;AU)", ";;;BU)"] {
         assert!(
