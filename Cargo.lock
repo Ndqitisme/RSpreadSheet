@@ -2198,6 +2198,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rspreadsheet-viewer-wasm"
+version = "0.1.0"
+dependencies = [
+ "rspreadsheet-layout",
+ "rspreadsheet-locale",
+ "rspreadsheet-model",
+ "rspreadsheet-xlsx",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "rspreadsheet-wasm"
 version = "0.1.0"
 dependencies = [

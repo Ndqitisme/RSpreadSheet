@@ -1,0 +1,29 @@
+[package]
+name = "rspreadsheet-viewer-wasm"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.89"
+license.workspace = true
+repository.workspace = true
+description = "Ultra-light read-only WebAssembly spreadsheet viewer engine (zero calc, zero collab, zero editor/writer overhead) for @rspreadsheet/viewer."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rspreadsheet-layout = { path = "../rspreadsheet-layout" }
+rspreadsheet-locale = { path = "../rspreadsheet-locale" }
+rspreadsheet-model = { path = "../rspreadsheet-model" }
+rspreadsheet-xlsx = { path = "../rspreadsheet-xlsx" }
+wasm-bindgen = "0.2.131"
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = [
+    "-Oz",
+    "--enable-bulk-memory",
+    "--enable-nontrapping-float-to-int",
+    "--enable-sign-ext",
+    "--enable-mutable-globals",
+    "--enable-reference-types",
+    "--converge",
+]
