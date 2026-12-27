@@ -16,7 +16,7 @@ env:
 
 jobs:
   rust-workspace:
-    name: Rust Workspace (11 Crates)
+    name: Rust Workspace (12 Crates)
     needs: [wasm-and-npm] # some tests load the built JavaScript client and UI
     runs-on: ubuntu-latest
     steps:
@@ -52,7 +52,7 @@ jobs:
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Run Clippy across all 11 workspace crates
+      - name: Run Clippy across all 12 workspace crates
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run Rust workspace test suite
@@ -64,10 +64,10 @@ jobs:
         run: cargo doc --workspace --no-deps
 
       - name: Verify wasm32-unknown-unknown compilation
-        run: cargo check -p rspreadsheet-wasm -p rspreadsheet-xls-wasm --target wasm32-unknown-unknown
+        run: cargo check -p rspreadsheet-wasm -p rspreadsheet-xls-wasm -p rspreadsheet-viewer-wasm --target wasm32-unknown-unknown
 
   wasm-and-npm:
-    name: WASM & NPM Packages (8 Packages)
+    name: WASM & NPM Packages (9 Packages)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -86,6 +86,13 @@ jobs:
         with:
           tool: wasm-pack
 
+      - name: Install Binaryen wasm-opt (version_130)
+        run: |
+          set -euo pipefail
+          curl -fsSL https://github.com/WebAssembly/binaryen/releases/download/version_130/binaryen-version_130-x86_64-linux.tar.gz | tar -xz -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/binaryen-version_130/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/binaryen-version_130/bin/wasm-opt" --version
+
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
 
@@ -98,10 +105,12 @@ jobs:
       - name: Install workspace dependencies
         run: pnpm install
 
-      - name: Build path-remapped WASM bundles (@rspreadsheet/wasm & @rspreadsheet/wasm-xls)
+      - name: Build path-remapped WASM bundles (@rspreadsheet/wasm, @rspreadsheet/wasm-xls & @rspreadsheet/viewer)
         run: |
+          wasm-opt --version
           pnpm --filter @rspreadsheet/wasm run build:wasm
           pnpm --filter @rspreadsheet/wasm-xls run build:wasm
+          pnpm --filter @rspreadsheet/viewer run build:wasm
 
       - name: Build all NPM packages and verify WASM assets
         run: pnpm -r run build
@@ -112,13 +121,14 @@ jobs:
       - name: Test all NPM packages
         run: pnpm -r run test
 
-      - name: Verify zero .map files, zero dev paths in WASM, and dry-run npm pack for all 8 packages
+      - name: Verify zero .map files, zero dev paths in WASM, and dry-run npm pack for all 9 packages
         run: |
           set -euo pipefail
           node scripts/build-wasm.mjs --verify-binaries \
             packages/wasm/dist/pkg/rspreadsheet_wasm_bg.wasm \
-            packages/wasm-xls/dist/pkg/rspreadsheet_xls_bg.wasm
-          for pkg in theme plugin-sdk collab core react wasm wasm-xls server; do
+            packages/wasm-xls/dist/pkg/rspreadsheet_xls_bg.wasm \
+            packages/viewer/dist/rspreadsheet_viewer_bg.wasm
+          for pkg in theme plugin-sdk collab core react wasm wasm-xls server viewer; do
             if find "packages/$pkg/dist" -name '*.map' | grep -q .; then
               echo "Unexpected .map files found in packages/$pkg/dist"
               exit 1
