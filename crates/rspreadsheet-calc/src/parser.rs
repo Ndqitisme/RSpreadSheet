@@ -13,7 +13,7 @@ use rspreadsheet_model::{
 
 use crate::ast::{
     ArrayLiteralItem, AxisSpanWitness, BinaryOp, BoundAxis, BoundSheet, BuiltinOrLambda, ExprAst,
-    UnaryOp,
+    UnaryOp, is_external_workbook_sheet_ref,
 };
 use crate::xlfn::strip_openxml_prefix;
 
@@ -58,6 +58,8 @@ enum TokenKind {
     Error(CellError),
     /// Quoted sheet prefix immediately followed by `'!'` (`'Kho hàng'!` -> `"Kho hàng"`).
     QuotedSheetPrefix(String),
+    /// Unquoted external workbook prefix immediately followed by `'!'` (`[1]Sheet1!` -> `"[1]Sheet1"`, `[1]!` -> `"[1]"`).
+    ExternalSheetPrefix(String),
     /// Unquoted identifier, A1 coordinate (`$A$1`, `C2`, `$D`, `$5`), or function name (`_xlfn.XLOOKUP`).
     Ident(String),
     Plus,
@@ -223,6 +225,36 @@ impl<'a> Lexer<'a> {
                     offset: start,
                     had_leading_space,
                 })
+            }
+            b'[' => {
+                // Recognize unquoted OpenXML external workbook prefix `[n]Sheet!` or `[n]!`
+                // (e.g. `[1]Sheet1!A1`, `[1]Price!$A:$B`, `[1]!GlobalRate`).
+                let mut i = start + 1;
+                let digits_start = i;
+                while i < self.bytes.len() && self.bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i > digits_start && i < self.bytes.len() && self.bytes[i] == b']' {
+                    i += 1;
+                    while i < self.src.len() {
+                        let ch = self.src[i..].chars().next().unwrap_or('\0');
+                        if ch == '!' {
+                            let raw = self.src[start..i].to_string();
+                            self.pos = i + 1;
+                            return Ok(Token {
+                                kind: TokenKind::ExternalSheetPrefix(raw),
+                                offset: start,
+                                had_leading_space,
+                            });
+                        }
+                        if ch == '_' || ch == '.' || ch == '\\' || ch.is_alphanumeric() {
+                            i += ch.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                Err(ParseError::new(start, "unexpected character '['"))
             }
             b'#' => {
                 if let Some((err, consumed)) = try_lex_error_literal(&self.src[start..]) {
@@ -1436,7 +1468,10 @@ impl<'a> Parser<'a> {
     fn can_start_ref_atom(&self) -> bool {
         matches!(
             self.peek().kind,
-            TokenKind::Ident(_) | TokenKind::QuotedSheetPrefix(_) | TokenKind::LParen
+            TokenKind::Ident(_)
+                | TokenKind::QuotedSheetPrefix(_)
+                | TokenKind::ExternalSheetPrefix(_)
+                | TokenKind::LParen
         )
     }
 
@@ -1457,7 +1492,10 @@ impl<'a> Parser<'a> {
             }
             TokenKind::LBrace => self.parse_array_literal(),
             TokenKind::QuotedSheetPrefix(sheet_name) => {
-                if sheet_name.contains(':') && self.wb.sheet_by_name(&sheet_name).is_none() {
+                if !is_external_workbook_sheet_ref(&sheet_name)
+                    && sheet_name.contains(':')
+                    && self.wb.sheet_by_name(&sheet_name).is_none()
+                {
                     return Err(ParseError::new(
                         tok.offset,
                         "3D multi-sheet references are not supported",
@@ -1466,6 +1504,11 @@ impl<'a> Parser<'a> {
                 self.bump();
                 let bound_sheet = self.bind_sheet_name(&sheet_name);
                 self.parse_after_sheet_prefix(bound_sheet, &sheet_name, tok.offset)
+            }
+            TokenKind::ExternalSheetPrefix(raw) => {
+                self.bump();
+                let bound_sheet = BoundSheet::External(raw.clone().into_boxed_str());
+                self.parse_after_sheet_prefix(bound_sheet, &raw, tok.offset)
             }
             TokenKind::Ident(raw_ident) => {
                 if self.peek_n(1).kind == TokenKind::Bang && !self.peek_n(1).had_leading_space {
@@ -1614,6 +1657,16 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Ident(ident) => {
                 self.bump();
+                // Workbook-scoped external defined name `[1]!GlobalRate` / `'[Book.xlsx]'!TaxRate`:
+                // prefix ends with `]` (no worksheet name after the workbook bracket).
+                if matches!(&bound_sheet, BoundSheet::External(raw) if raw.ends_with(']'))
+                    && !ident.contains('$')
+                {
+                    return Ok(ExprAst::ExternalName {
+                        sheet: bound_sheet,
+                        name: ident.into_boxed_str(),
+                    });
+                }
                 if matches!(
                     self.peek().kind,
                     TokenKind::Colon | TokenKind::TrimColon { .. }
@@ -1654,6 +1707,13 @@ impl<'a> Parser<'a> {
                         row,
                         col,
                         spill_range,
+                    });
+                }
+                // Sheet-scoped external defined name (`[1]Sheet1!ExtPrice`, `'[2]Sheet 1'!RateTable`).
+                if matches!(bound_sheet, BoundSheet::External(_)) && !ident.contains('$') {
+                    return Ok(ExprAst::ExternalName {
+                        sheet: bound_sheet,
+                        name: ident.into_boxed_str(),
                     });
                 }
                 Err(ParseError::new(
@@ -1708,7 +1768,7 @@ impl<'a> Parser<'a> {
     fn try_peek_second_endpoint_at(&self, base_offset: usize) -> Option<SecondEndpointPeek> {
         let t0 = &self.tokens[(self.idx + base_offset).min(self.tokens.len() - 1)];
         match &t0.kind {
-            TokenKind::QuotedSheetPrefix(s) => {
+            TokenKind::QuotedSheetPrefix(s) | TokenKind::ExternalSheetPrefix(s) => {
                 let t1 = &self.tokens[(self.idx + base_offset + 1).min(self.tokens.len() - 1)];
                 let ep = token_as_endpoint(t1)?;
                 Some(SecondEndpointPeek {
@@ -1897,21 +1957,28 @@ impl<'a> Parser<'a> {
         if s1 == s2 || *s2 == BoundSheet::Current {
             return true;
         }
+        if let (BoundSheet::External(a), BoundSheet::External(b)) = (s1, s2) {
+            return excel_names_eq_ignore_case(a, b);
+        }
         let id1 = match s1 {
             BoundSheet::Current => Some(self.owner_sheet),
             BoundSheet::Local(sid) => Some(*sid),
             BoundSheet::Named(n) => self.wb.sheet_id_by_name(n),
+            BoundSheet::External(_) => None,
         };
         let id2 = match s2 {
             BoundSheet::Current => Some(self.owner_sheet),
             BoundSheet::Local(sid) => Some(*sid),
             BoundSheet::Named(n) => self.wb.sheet_id_by_name(n),
+            BoundSheet::External(_) => None,
         };
         matches!((id1, id2), (Some(a), Some(b)) if a == b)
     }
 
     fn bind_sheet_name(&self, raw_unquoted: &str) -> BoundSheet {
-        if let Some(sid) = self.wb.sheet_id_by_name(raw_unquoted) {
+        if is_external_workbook_sheet_ref(raw_unquoted) {
+            BoundSheet::External(raw_unquoted.into())
+        } else if let Some(sid) = self.wb.sheet_id_by_name(raw_unquoted) {
             BoundSheet::Local(sid)
         } else {
             BoundSheet::Named(raw_unquoted.into())
@@ -1923,6 +1990,7 @@ impl<'a> Parser<'a> {
             BoundSheet::Current => self.wb.sheet(self.owner_sheet),
             BoundSheet::Local(sid) => self.wb.sheet(*sid),
             BoundSheet::Named(name) => self.wb.sheet_by_name(name),
+            BoundSheet::External(_) => None,
         }
     }
 
@@ -2122,6 +2190,7 @@ fn is_ref_expr(expr: &ExprAst) -> bool {
         ExprAst::CellRef { .. }
             | ExprAst::RangeRef { .. }
             | ExprAst::NameRef(_)
+            | ExprAst::ExternalName { .. }
             | ExprAst::FuncCall { .. }
             | ExprAst::BinaryOp {
                 op: BinaryOp::Range | BinaryOp::Intersect | BinaryOp::Union,

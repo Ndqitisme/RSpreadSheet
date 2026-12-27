@@ -1056,9 +1056,71 @@ pub enum BoundSheet {
     Current,
     /// Qualified reference bound to an existing worksheet in the same [`Workbook`] (`Sheet2!A1`).
     Local(SheetId),
-    /// Sheet name not yet present in [`Workbook`] or belonging to an external workbook
+    /// Sheet name not yet present in [`Workbook`] or belonging to an external worksheet
     /// resolved dynamically via [`SheetReferenceResolver`] (`'Kho hàng'!A1`).
     Named(Box<str>),
+    /// External workbook reference (`[1]Sheet1`, `[2]Sheet 1`, `C:\Data\[Book.xlsx]Sheet1`, `[1]`).
+    /// Never attaches to local `SheetStore` axes, never shifts on local row/col/sheet mutations,
+    /// and preserves its exact external prefix across round-trips.
+    External(Box<str>),
+}
+
+/// Returns `true` when `raw` (unquoted sheet prefix before `!`) references an external workbook
+/// via `[n]Sheet`, `[n]`, or `'C:\...\[Book.xlsx]Sheet'` syntax.
+#[inline]
+pub fn is_external_workbook_sheet_ref(raw: &str) -> bool {
+    if let Some(open) = raw.find('[') {
+        if let Some(rel_close) = raw[open + 1..].find(']') {
+            return rel_close > 0;
+        }
+    }
+    false
+}
+
+/// Formats an external workbook sheet prefix (`[1]Sheet1` -> `[1]Sheet1!`, `[1]` -> `[1]!`,
+/// `[2]Sheet 1` -> `'[2]Sheet 1'!`, `C:\Data\[Book.xlsx]Sheet1` -> `'C:\Data\[Book.xlsx]Sheet1'!`).
+pub fn format_external_sheet_prefix(raw: &str) -> String {
+    let is_simple_unquoted = if let Some(rest) = raw.strip_prefix('[') {
+        if let Some(close) = rest.find(']') {
+            let idx_part = &rest[..close];
+            let sheet_part = &rest[close + 1..];
+            !idx_part.is_empty()
+                && idx_part.bytes().all(|b| b.is_ascii_digit())
+                && (sheet_part.is_empty()
+                    || (sheet_part
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                        && sheet_part
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '_')))
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    if is_simple_unquoted {
+        let mut out = String::with_capacity(raw.len() + 1);
+        out.push_str(raw);
+        out.push('!');
+        return out;
+    }
+
+    let mut out = String::with_capacity(raw.len() + 4);
+    out.push('\'');
+    for ch in raw.chars() {
+        if ch == '\'' {
+            out.push('\'');
+            out.push('\'');
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out.push('!');
+    out
 }
 
 /// Unary formula operators.
@@ -1206,6 +1268,11 @@ pub enum ExprAst {
     },
     /// Defined name, `LET`/`LAMBDA` lexical variable, or eta-reduced function identifier (`SUM`).
     NameRef(Box<str>),
+    /// External workbook or sheet-qualified defined name (`[1]!GlobalRate`, `[1]Sheet1!ExtPrice`).
+    ExternalName {
+        sheet: BoundSheet,
+        name: Box<str>,
+    },
     /// Prefix/postfix unary operation (`+`, `-`, `%`, `@`).
     UnaryOp {
         op: UnaryOp,
@@ -1337,6 +1404,10 @@ impl Clone for ExprAst {
                         col_witness: col_witness.clone(),
                     }),
                     Self::NameRef(s) => vals.push(Self::NameRef(s.clone())),
+                    Self::ExternalName { sheet, name } => vals.push(Self::ExternalName {
+                        sheet: sheet.clone(),
+                        name: name.clone(),
+                    }),
                     Self::UnaryOp { op, expr } => {
                         tasks.push(CloneTask::BuildUnary(*op));
                         tasks.push(CloneTask::Visit(expr));
@@ -1467,6 +1538,20 @@ impl PartialEq for ExprAst {
                     }
                 }
                 (
+                    Self::ExternalName {
+                        sheet: s1,
+                        name: n1,
+                    },
+                    Self::ExternalName {
+                        sheet: s2,
+                        name: n2,
+                    },
+                ) => {
+                    if s1 != s2 || n1 != n2 {
+                        return false;
+                    }
+                }
+                (
                     Self::UnaryOp { op: op1, expr: e1 },
                     Self::UnaryOp { op: op2, expr: e2 },
                 ) => {
@@ -1554,6 +1639,46 @@ pub struct FormulaExport {
 }
 
 impl ExprAst {
+    /// Returns `true` if any node in this AST references an external workbook (`[n]Sheet!A1`,
+    /// `'[n]Sheet 1'!A1:B10`, `[1]!GlobalName`, `'C:\...\[Book.xlsx]Sheet1'!A1`).
+    pub fn contains_external_workbook_ref(&self) -> bool {
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            match node {
+                Self::CellRef {
+                    sheet: BoundSheet::External(_),
+                    ..
+                }
+                | Self::RangeRef {
+                    sheet: BoundSheet::External(_),
+                    ..
+                }
+                | Self::ExternalName { .. } => return true,
+                Self::Literal(_)
+                | Self::TextLiteral(_)
+                | Self::OmittedArg
+                | Self::ArrayLiteral(_)
+                | Self::CellRef { .. }
+                | Self::RangeRef { .. }
+                | Self::NameRef(_) => {}
+                Self::UnaryOp { expr, .. } => stack.push(expr),
+                Self::BinaryOp { lhs, rhs, .. } => {
+                    stack.push(rhs);
+                    stack.push(lhs);
+                }
+                Self::FuncCall { func, args } => {
+                    if let BuiltinOrLambda::Callee(c) = func {
+                        stack.push(c);
+                    }
+                    for arg in args {
+                        stack.push(arg);
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// Returns `true` if any node in this AST invokes a volatile function (`NOW`, `TODAY`, `RAND`, `RANDBETWEEN`, `RANDARRAY`, `INDIRECT`, `OFFSET`).
     pub fn contains_volatile(&self) -> bool {
         let mut stack = vec![self];
@@ -1565,7 +1690,8 @@ impl ExprAst {
                 | Self::ArrayLiteral(_)
                 | Self::CellRef { .. }
                 | Self::RangeRef { .. }
-                | Self::NameRef(_) => {}
+                | Self::NameRef(_)
+                | Self::ExternalName { .. } => {}
                 Self::UnaryOp { expr, .. } => stack.push(expr),
                 Self::BinaryOp { lhs, rhs, .. } => {
                     stack.push(rhs);
@@ -1596,13 +1722,19 @@ impl ExprAst {
                 Self::Literal(_)
                 | Self::TextLiteral(_)
                 | Self::OmittedArg
-                | Self::ArrayLiteral(_) => {}
+                | Self::ArrayLiteral(_)
+                | Self::ExternalName { .. } => {}
                 Self::CellRef { spill_range, .. } => {
                     if *spill_range {
                         return true;
                     }
                 }
-                Self::RangeRef { .. } | Self::NameRef(_) => return true,
+                Self::RangeRef { sheet, .. } => {
+                    if !matches!(sheet, BoundSheet::External(_)) {
+                        return true;
+                    }
+                }
+                Self::NameRef(_) => return true,
                 Self::UnaryOp { expr, .. } => stack.push(expr),
                 Self::BinaryOp { lhs, rhs, .. } => {
                     stack.push(rhs);
@@ -1664,7 +1796,8 @@ impl ExprAst {
                 | Self::TextLiteral(_)
                 | Self::OmittedArg
                 | Self::RangeRef { .. }
-                | Self::NameRef(_) => {}
+                | Self::NameRef(_)
+                | Self::ExternalName { .. } => {}
                 Self::UnaryOp { op, expr } => {
                     if *op != UnaryOp::ImplicitIntersection {
                         stack.push(expr);
@@ -1863,6 +1996,12 @@ fn fmt_step<'a>(
             } else {
                 out.push_str(name);
             }
+        }
+        ExprAst::ExternalName { sheet, name } => {
+            if let Ok((Some(prefix), _)) = resolve_sheet_for_format(wb, owner_sheet, sheet) {
+                out.push_str(&prefix);
+            }
+            out.push_str(name);
         }
         ExprAst::UnaryOp { op, expr } => match op {
             UnaryOp::ImplicitIntersection => {
@@ -2177,6 +2316,7 @@ fn resolve_sheet_for_format<'a>(
             let prefix = format!("{}!", quote_sheet_name(name));
             Ok((Some(prefix), wb.sheet_by_name(name)))
         }
+        BoundSheet::External(raw) => Ok((Some(format_external_sheet_prefix(raw)), None)),
     }
 }
 
@@ -2194,10 +2334,13 @@ fn fmt_cell_ref_core(
         return;
     };
 
-    // Preserve explicit `Kho!#REF!` when both axes were explicitly parsed as `Deleted` on a qualified sheet.
+    // Preserve explicit `Kho!#REF!` / `[1]Sheet1!#REF!` when both axes were explicitly parsed as `Deleted` on a qualified sheet.
     if row.is_deleted() && col.is_deleted() {
         if let Some(prefix) = prefix_opt {
-            if matches!(sheet, BoundSheet::Named(_) | BoundSheet::Local(_)) {
+            if matches!(
+                sheet,
+                BoundSheet::Named(_) | BoundSheet::Local(_) | BoundSheet::External(_)
+            ) {
                 out.push_str(&prefix);
             }
         }

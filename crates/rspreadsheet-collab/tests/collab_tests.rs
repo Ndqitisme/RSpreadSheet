@@ -3699,3 +3699,142 @@ fn round3_lww_losing_set_cell_content_preserves_live_formula_and_spill_ghost() {
     assert_eq!(wb_a.sheets[0].get_value(r1, c0), CellValue::Number(2.0));
     assert_eq!(wb_a.sheets[0].get_value(r0, c1), CellValue::Number(42.0));
 }
+
+#[test]
+fn b1_cell_protection_rsop_and_rssn_v2_roundtrip_and_backwards_compat() {
+    use rspreadsheet_collab::{CrdtOp, OpId, OpPayload};
+    use rspreadsheet_model::CellProtection;
+
+    let mut wb = Workbook::empty();
+    let s0 = SheetId(0);
+    wb.push_sheet(SheetStore::with_dimensions(s0, "Sheet1", 4, 4))
+        .unwrap();
+    let r0 = wb.sheets[0].rows.id_at(0).unwrap();
+    let c0 = wb.sheets[0].cols.id_at(0).unwrap();
+    let c1 = wb.sheets[0].cols.id_at(1).unwrap();
+    let c2 = wb.sheets[0].cols.id_at(2).unwrap();
+    let c3 = wb.sheets[0].cols.id_at(3).unwrap();
+
+    let unlocked = CellStyle {
+        bold: true,
+        protection: Some(CellProtection {
+            locked: false,
+            hidden: false,
+        }),
+        ..CellStyle::default()
+    };
+    let hidden = CellStyle {
+        protection: Some(CellProtection {
+            locked: true,
+            hidden: true,
+        }),
+        ..CellStyle::default()
+    };
+    let unlocked_hidden = CellStyle {
+        protection: Some(CellProtection {
+            locked: false,
+            hidden: true,
+        }),
+        ..CellStyle::default()
+    };
+    let explicit_locked = CellStyle {
+        protection: Some(CellProtection {
+            locked: true,
+            hidden: false,
+        }),
+        ..CellStyle::default()
+    };
+
+    let mut rep = CollabReplica::new(1);
+    rep.bootstrap_from_workbook(&wb, 100);
+    let sv0 = rep.encode_state_vector();
+
+    for (col, style, ts) in [
+        (c0, unlocked.clone(), 101u64),
+        (c1, hidden.clone(), 102u64),
+        (c2, unlocked_hidden.clone(), 103u64),
+        (c3, explicit_locked.clone(), 104u64),
+    ] {
+        rep.try_apply_local_mutation(
+            &mut wb,
+            LocalMutation::SetStyle {
+                sheet: s0,
+                row: r0,
+                col,
+                style,
+            },
+            ts,
+        )
+        .unwrap();
+    }
+
+    // 1. RSOP v1 delta sync preserves all 4 CellProtection states.
+    let delta = rep.export_delta_since(&sv0).unwrap();
+    let mut wb2 = Workbook::empty();
+    wb2.push_sheet(SheetStore::with_dimensions(s0, "Sheet1", 4, 4))
+        .unwrap();
+    let mut rep2 = CollabReplica::new(2);
+    rep2.bootstrap_from_workbook(&wb2, 100);
+    rep2.import_remote_delta(&mut wb2, &delta, 200).unwrap();
+
+    let st2 = |col| wb2.styles.get(wb2.sheets[0].get_style(r0, col)).clone();
+    assert_eq!(st2(c0), unlocked);
+    assert_eq!(st2(c1), hidden);
+    assert_eq!(st2(c2), unlocked_hidden);
+    assert_eq!(st2(c3), explicit_locked);
+
+    // 2. RSSN v2 compacted snapshot preserves all 4 CellProtection states.
+    let snap = rep.export_compacted_snapshot(&wb);
+    let mut wb3 = Workbook::empty();
+    let mut rep3 = CollabReplica::new(3);
+    rep3.import_compacted_snapshot(&mut wb3, &snap).unwrap();
+    let st3 = |col| wb3.styles.get(wb3.sheets[0].get_style(r0, col)).clone();
+    assert_eq!(st3(c0), unlocked);
+    assert_eq!(st3(c1), hidden);
+    assert_eq!(st3(c2), unlocked_hidden);
+    assert_eq!(st3(c3), explicit_locked);
+
+    // 3. Backwards compatibility: style with protection == None encodes identical bool_flags (<= 0x1F)
+    //    and invalid reserved combinations (0x40 or 0x80 without 0x20) are rejected as CorruptedPayload.
+    let plain_bold = CellStyle {
+        bold: true,
+        protection: None,
+        ..CellStyle::default()
+    };
+    let op = CrdtOp {
+        id: OpId::new(9, 1),
+        hlc: Hlc::new(500, 0, 9),
+        payload: OpPayload::SetCellStyle {
+            coord: CellCoord::new(s0, r0, c0),
+            style: plain_bold.clone(),
+        },
+    };
+    let mut raw_delta = encode_rsop_delta(&[op]);
+    let decoded = decode_rsop_delta(&raw_delta).unwrap();
+    assert_eq!(decoded.len(), 1);
+    match &decoded[0].payload {
+        OpPayload::SetCellStyle { style, .. } => {
+            assert_eq!(style, &plain_bold);
+            assert_eq!(style.protection, None);
+        }
+        other => panic!("unexpected op {other:?}"),
+    }
+
+    // Locate the single bool_flags byte (0x01 after font_size_pt=11.0f32 LE [0x00, 0x00, 0x30, 0x41])
+    // and corrupt it to 0x41 (unlocked bit set WITHOUT present bit 0x20) -> must fail decode!
+    let f11 = 11.0f32.to_bits().to_le_bytes();
+    let pos = raw_delta
+        .windows(5)
+        .position(|w| w[0..4] == f11 && w[4] == 0x01)
+        .expect("locate bool_flags byte");
+    raw_delta[pos + 4] = 0x41;
+    assert!(matches!(
+        decode_rsop_delta(&raw_delta),
+        Err(CollabError::CorruptedPayload { .. })
+    ));
+    raw_delta[pos + 4] = 0x81;
+    assert!(matches!(
+        decode_rsop_delta(&raw_delta),
+        Err(CollabError::CorruptedPayload { .. })
+    ));
+}

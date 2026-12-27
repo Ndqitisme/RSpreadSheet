@@ -5,15 +5,15 @@
 use std::collections::HashSet;
 
 use quick_xml::Reader;
-use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, Event};
+use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::writer::Writer;
 use rspreadsheet_model::{
-    BorderEdge, BorderStyle, CellBorders, CellStyle, ColId, HorizontalAlign, RowId, SheetId,
-    StyleId, UnderlineStyle, VerticalAlign,
+    BorderEdge, BorderStyle, CellBorders, CellProtection, CellStyle, ColId, HorizontalAlign, RowId,
+    SheetId, StyleId, UnderlineStyle, VerticalAlign,
 };
 
 use crate::IoError;
-use crate::xlsx::xml_util::{attr_local, parse_xml_bool, skip_element};
+use crate::xlsx::xml_util::{attr_local, parse_xml_bool, read_element_text, skip_element};
 
 pub const XLDAPR_METADATA_NAME: &str = "XLDAPR";
 pub const XLDAPR_EXT_URI: &str = "{BDBB8CDC-FA1E-496E-A857-3C3F30C029C3}";
@@ -750,14 +750,17 @@ pub(crate) struct PreservedCellMeta {
 
 /// Summary of `.xlsx` worksheet features detected on open that are not preserved when saving
 /// back to `.xlsx`, used to warn the user before overwriting an existing workbook.
+///
+/// `<sheetProtection>` and external workbook formulas (`[n]Sheet!A1`) are now preserved losslessly
+/// on save; `protected_sheets`, `external_formula_count`, and `external_formula_sheets` remain
+/// empty/`0` for backwards-compatible struct and JSON schema layout.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UnsupportedContentReport {
-    /// Worksheet names containing `<sheetProtection>` (protection lock is dropped on save).
+    /// Kept empty for schema compatibility (`<sheetProtection>` is preserved losslessly on save).
     pub protected_sheets: Vec<String>,
-    /// Total number of formulas referencing external workbooks (`[1]Sheet1!A:A`, `'[2]Sheet 1'!B2`,
-    /// etc., after shared-formula expansion; converted to static cached values on save).
+    /// Kept `0` for schema compatibility (external workbook formulas are preserved losslessly on save).
     pub external_formula_count: u32,
-    /// Distinct worksheet names containing at least one external workbook formula.
+    /// Kept empty for schema compatibility.
     pub external_formula_sheets: Vec<String>,
     /// Total number of `<control>` elements inside `<controls>` (direct or inside `<mc:Choice>`).
     pub control_count: u32,
@@ -770,22 +773,11 @@ pub struct UnsupportedContentReport {
 }
 
 impl UnsupportedContentReport {
-    /// Returns `true` when at least one unsupported feature will be lost on `.xlsx` save.
+    /// Returns `true` when at least one unsupported feature (`<controls>` or `<oleObjects>`) will
+    /// be lost on `.xlsx` save.
     #[inline]
     pub fn has_unsupported(&self) -> bool {
-        !self.protected_sheets.is_empty()
-            || self.external_formula_count > 0
-            || self.control_count > 0
-            || self.ole_object_count > 0
-    }
-
-    pub(crate) fn record_protected_sheet(&mut self, sheet_name: &str) {
-        push_unique_sheet_name(&mut self.protected_sheets, sheet_name);
-    }
-
-    pub(crate) fn record_external_formula(&mut self, sheet_name: &str) {
-        self.external_formula_count = self.external_formula_count.saturating_add(1);
-        push_unique_sheet_name(&mut self.external_formula_sheets, sheet_name);
+        self.control_count > 0 || self.ole_object_count > 0
     }
 
     pub(crate) fn record_controls(&mut self, sheet_name: &str, count: u32) {
@@ -816,6 +808,8 @@ pub(crate) struct RoundtripSidecar {
     pub xf0_style: Option<CellStyle>,
     pub tabs: Vec<PreservedWorkbookTab>,
     pub cell_meta: Vec<PreservedCellMeta>,
+    pub sheet_protections: Vec<(SheetId, String)>,
+    pub external_ref_rids: Vec<String>,
     pub unsupported: UnsupportedContentReport,
 }
 
@@ -915,6 +909,29 @@ pub(crate) fn encode_roundtrip_sidecar(sidecar: &RoundtripSidecar) -> Result<Vec
             .map_err(|err| IoError::Xml(err.to_string()))?;
     }
 
+    for (sheet_id, raw_xml) in &sidecar.sheet_protections {
+        let mut pe = BytesStart::new("sheetProt");
+        let s_id = sheet_id.0.to_string();
+        pe.push_attribute(("modelId", s_id.as_str()));
+        writer
+            .write_event(Event::Start(pe))
+            .map_err(|err| IoError::Xml(err.to_string()))?;
+        writer
+            .write_event(Event::Text(BytesText::new(raw_xml)))
+            .map_err(|err| IoError::Xml(err.to_string()))?;
+        writer
+            .write_event(Event::End(BytesEnd::new("sheetProt")))
+            .map_err(|err| IoError::Xml(err.to_string()))?;
+    }
+
+    for rid in &sidecar.external_ref_rids {
+        let mut ee = BytesStart::new("extRef");
+        ee.push_attribute(("rId", rid.as_str()));
+        writer
+            .write_event(Event::Empty(ee))
+            .map_err(|err| IoError::Xml(err.to_string()))?;
+    }
+
     if sidecar.unsupported.has_unsupported() {
         let u = &sidecar.unsupported;
         let mut ue = BytesStart::new("unsupported");
@@ -956,7 +973,7 @@ pub(crate) fn encode_roundtrip_sidecar(sidecar: &RoundtripSidecar) -> Result<Vec
 
 pub(crate) fn decode_roundtrip_sidecar(bytes: &[u8]) -> Result<RoundtripSidecar, IoError> {
     let mut reader = Reader::from_reader(bytes);
-    reader.config_mut().trim_text(true);
+    reader.config_mut().trim_text(false);
     let mut out = RoundtripSidecar::default();
     let mut buf = Vec::new();
 
@@ -966,6 +983,16 @@ pub(crate) fn decode_roundtrip_sidecar(bytes: &[u8]) -> Result<RoundtripSidecar,
             .read_event_into(&mut buf)
             .map_err(|e| IoError::Xml(e.to_string()))?
         {
+            Event::Start(e) if e.local_name().as_ref() == "sheetProt" => {
+                let model_id =
+                    attr_local(&e, "modelId")?.and_then(|s| s.trim().parse::<u16>().ok());
+                let raw_xml = read_element_text(&mut reader, &e)?;
+                if let Some(m_id) = model_id {
+                    if !raw_xml.is_empty() {
+                        out.sheet_protections.push((SheetId(m_id), raw_xml));
+                    }
+                }
+            }
             Event::Start(e) | Event::Empty(e) => match e.local_name().as_ref() {
                 "roundtripMeta" => {
                     out.orig_wb_path = attr_local(&e, "origWbPath")?;
@@ -1029,6 +1056,13 @@ pub(crate) fn decode_roundtrip_sidecar(bytes: &[u8]) -> Result<RoundtripSidecar,
                                 vm,
                                 was_empty_on_import,
                             });
+                        }
+                    }
+                }
+                "extRef" => {
+                    if let Some(rid) = attr_local(&e, "rId")? {
+                        if !rid.is_empty() {
+                            out.external_ref_rids.push(rid);
                         }
                     }
                 }
@@ -1200,6 +1234,10 @@ fn write_xf0_style_element(
     if style.checkbox {
         e.push_attribute(("cb", "1"));
     }
+    if let Some(prot) = style.protection {
+        e.push_attribute(("pl", if prot.locked { "1" } else { "0" }));
+        e.push_attribute(("ph", if prot.hidden { "1" } else { "0" }));
+    }
     writer
         .write_event(Event::Empty(e))
         .map_err(|err| IoError::Xml(err.to_string()))?;
@@ -1279,6 +1317,14 @@ fn decode_xf0_style_element(e: &BytesStart<'_>) -> Result<CellStyle, IoError> {
     style.num_fmt_code = attr_local(e, "nfc")?;
     if let Some(cb) = attr_local(e, "cb")? {
         style.checkbox = parse_xml_bool(&cb);
+    }
+    let pl = attr_local(e, "pl")?;
+    let ph = attr_local(e, "ph")?;
+    if pl.is_some() || ph.is_some() {
+        style.protection = Some(CellProtection {
+            locked: pl.as_deref().map(parse_xml_bool).unwrap_or(true),
+            hidden: ph.as_deref().map(parse_xml_bool).unwrap_or(false),
+        });
     }
     Ok(style)
 }

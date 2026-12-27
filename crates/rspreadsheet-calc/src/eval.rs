@@ -1375,6 +1375,17 @@ impl<'a> EvalSession<'a> {
                     None
                 }
             }
+            BoundSheet::External(name) => {
+                if let Some(res) = self.resolver {
+                    if res.resolve_sheet(name).is_some() {
+                        Some(SheetTarget::External(name.clone()))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
         }
     }
 
@@ -1828,6 +1839,9 @@ impl<'a> EvalSession<'a> {
                     row_witness,
                     col_witness,
                 );
+            }
+            ExprAst::ExternalName { .. } => {
+                return EvalValue::error(CellError::Ref);
             }
             _ => {}
         }
@@ -2504,6 +2518,9 @@ impl<'a> EvalSession<'a> {
                             col_witness,
                         );
                         vm.vals.push(v);
+                    }
+                    ExprAst::ExternalName { .. } => {
+                        vm.vals.push(EvalValue::error(CellError::Ref));
                     }
                     ExprAst::NameRef(name) => {
                         if !env.is_empty() {

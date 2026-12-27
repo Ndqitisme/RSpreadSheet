@@ -666,6 +666,7 @@ fn xlsx_full_features_styles_freeze_merges_pagesetup_autofilter_dv_cf_and_dense_
         num_fmt_id: 165,
         num_fmt_code: Some("#,##0 \"₫\"".to_string()),
         checkbox: false,
+        protection: None,
     });
 
     let title_str = wb.strings.intern("BẢNG KÊ NHẬP XUẤT TỒN");

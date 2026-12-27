@@ -1245,17 +1245,23 @@ fn encode_cell_style_sidecar(style: &CellStyle) -> Vec<u8> {
         num_fmt_id,
         num_fmt_code,
         checkbox,
+        protection,
     } = style;
 
     let mut out = Vec::with_capacity(96);
     out.extend_from_slice(SERVER_XF0_STYLE_MAGIC);
     write_opt_str(&mut out, font_family);
     out.extend_from_slice(&font_size_pt.to_bits().to_le_bytes());
+    let prot_flags = match protection {
+        None => 0u8,
+        Some(p) => 0x20 | (if !p.locked { 0x40 } else { 0 }) | (if p.hidden { 0x80 } else { 0 }),
+    };
     let flags = u8::from(*bold)
         | (u8::from(*italic) << 1)
         | (u8::from(*strike) << 2)
         | (u8::from(*wrap_text) << 3)
-        | (u8::from(*checkbox) << 4);
+        | (u8::from(*checkbox) << 4)
+        | prot_flags;
     out.push(flags);
     out.push(*underline as u8);
     write_opt_u32(&mut out, *fg_argb);
@@ -1375,9 +1381,17 @@ fn decode_cell_style_sidecar(bytes: &[u8]) -> Option<CellStyle> {
         return None;
     }
     let flags = r.read_u8()?;
-    if (flags & !0b0001_1111) != 0 {
+    if (flags & 0x20) == 0 && (flags & 0xC0) != 0 {
         return None;
     }
+    let protection = if (flags & 0x20) != 0 {
+        Some(rspreadsheet_model::CellProtection {
+            locked: (flags & 0x40) == 0,
+            hidden: (flags & 0x80) != 0,
+        })
+    } else {
+        None
+    };
     let underline = match r.read_u8()? {
         0 => UnderlineStyle::None,
         1 => UnderlineStyle::Single,
@@ -1436,6 +1450,7 @@ fn decode_cell_style_sidecar(bytes: &[u8]) -> Option<CellStyle> {
         num_fmt_id,
         num_fmt_code,
         checkbox: (flags & (1 << 4)) != 0,
+        protection,
     })
 }
 
@@ -3282,6 +3297,10 @@ mod tests {
             num_fmt_id: 164,
             num_fmt_code: Some("#,##0.00 \"₫\"".to_string()),
             checkbox: true,
+            protection: Some(rspreadsheet_model::CellProtection {
+                locked: false,
+                hidden: true,
+            }),
         };
         let encoded = encode_cell_style_sidecar(&custom);
         assert_eq!(decode_cell_style_sidecar(&encoded), Some(custom));

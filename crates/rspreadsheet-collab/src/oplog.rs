@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rspreadsheet_model::{
     AutoFilterState, AxisMetric, BorderEdge, BorderStyle, CellBorders, CellComment, CellCoord,
-    CellError, CellStyle, CellValue, ColId, HorizontalAlign, MergedRegion, RowId, SheetId, SheetVisibility, UnderlineStyle,
-    VerticalAlign, Workbook,
+    CellError, CellProtection, CellStyle, CellValue, ColId, HorizontalAlign, MergedRegion, RowId,
+    SheetId, SheetVisibility, UnderlineStyle, VerticalAlign, Workbook,
 };
 
 use crate::error::CollabError;
@@ -1231,11 +1231,16 @@ pub(crate) fn encode_cell_style(w: &mut VarWriter, style: &CellStyle) {
     w.write_u8(0x01);
     w.write_opt_str(style.font_family.as_deref());
     w.write_u32_le(style.font_size_pt.to_bits());
+    let prot_flags = match style.protection {
+        None => 0u8,
+        Some(p) => 0x20 | (if !p.locked { 0x40 } else { 0 }) | (if p.hidden { 0x80 } else { 0 }),
+    };
     let bool_flags = (if style.bold { 0x01 } else { 0 })
         | (if style.italic { 0x02 } else { 0 })
         | (if style.strike { 0x04 } else { 0 })
         | (if style.wrap_text { 0x08 } else { 0 })
-        | (if style.checkbox { 0x10 } else { 0 });
+        | (if style.checkbox { 0x10 } else { 0 })
+        | prot_flags;
     w.write_u8(bool_flags);
     w.write_u8(style.underline as u8);
     w.write_opt_u32_le(style.fg_argb);
@@ -1258,11 +1263,19 @@ pub(crate) fn decode_cell_style(r: &mut VarReader<'_>) -> Result<CellStyle, Coll
             let font_family = r.read_opt_str("CellStyle.font_family")?;
             let font_size_pt = f32::from_bits(r.read_u32_le("CellStyle.font_size_pt")?);
             let bool_flags = r.read_u8("CellStyle.bool_flags")?;
-            if (bool_flags & !0x1F) != 0 {
+            if (bool_flags & 0x20) == 0 && (bool_flags & 0xC0) != 0 {
                 return Err(CollabError::CorruptedPayload {
                     context: "CellStyle reserved bool_flags bits",
                 });
             }
+            let protection = if (bool_flags & 0x20) != 0 {
+                Some(CellProtection {
+                    locked: (bool_flags & 0x40) == 0,
+                    hidden: (bool_flags & 0x80) != 0,
+                })
+            } else {
+                None
+            };
             let underline = match r.read_u8("CellStyle.underline")? {
                 0 => UnderlineStyle::None,
                 1 => UnderlineStyle::Single,
@@ -1330,6 +1343,7 @@ pub(crate) fn decode_cell_style(r: &mut VarReader<'_>) -> Result<CellStyle, Coll
                 num_fmt_id,
                 num_fmt_code,
                 checkbox: (bool_flags & 0x10) != 0,
+                protection,
             })
         }
         _ => Err(CollabError::CorruptedPayload {

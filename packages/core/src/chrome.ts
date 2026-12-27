@@ -195,6 +195,7 @@ export interface ChromeMessages {
   readonly saveWarningControls: string;
   readonly saveWarningOleObjects: string;
   readonly saveWarningHint: string;
+  readonly saveWarningHintOverwriteOnly: string;
   readonly saveWarningSaveAs: string;
   readonly saveWarningContinue: string;
 }
@@ -370,6 +371,8 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
     'Đối tượng nhúng OLE ({0} đối tượng trên {1}) — sẽ bị xóa',
   saveWarningHint:
     'Chọn "Lưu bản khác" để giữ nguyên tệp gốc, hoặc "Tiếp tục" để ghi đè.',
+  saveWarningHintOverwriteOnly:
+    'Chọn "Tiếp tục" để lưu đè và chấp nhận mất các mục trên, hoặc "Hủy" để giữ nguyên tệp hiện tại.',
   saveWarningSaveAs: 'Lưu bản khác',
   saveWarningContinue: 'Tiếp tục',
 });
@@ -545,6 +548,8 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
     'Embedded OLE objects ({0} object(s) on {1}) — will be removed',
   saveWarningHint:
     'Choose "Save As" to keep the original file intact, or "Continue" to overwrite.',
+  saveWarningHintOverwriteOnly:
+    'Choose "Continue" to save and discard the items above, or "Cancel" to abort.',
   saveWarningSaveAs: 'Save As',
   saveWarningContinue: 'Continue',
 });
@@ -720,6 +725,8 @@ export const ZH_CN_MESSAGES: ChromeMessages = Object.freeze({
     '嵌入的 OLE 对象（{0} 个对象，位于 {1}）——将被移除',
   saveWarningHint:
     '选择“另存为”以保留原文件，或选择“继续”以覆盖原文件。',
+  saveWarningHintOverwriteOnly:
+    '选择“继续”以保存并舍弃上述内容，或选择“取消”以中止保存。',
   saveWarningSaveAs: '另存为',
   saveWarningContinue: '继续',
 });

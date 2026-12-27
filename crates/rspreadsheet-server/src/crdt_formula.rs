@@ -191,6 +191,11 @@ impl<'a> Decoder<'a> {
                 consume_budget(remaining_str_bytes, name.len())?;
                 Some(BoundSheet::Named(name.into()))
             }
+            b'e' => {
+                let raw = self.read_len_prefixed_str()?;
+                consume_budget(remaining_str_bytes, raw.len())?;
+                Some(BoundSheet::External(raw.into()))
+            }
             _ => None,
         }
     }
@@ -362,6 +367,15 @@ pub fn decode_anchored_formula(encoded: &str) -> Option<ExprAst> {
                         let name = dec.read_len_prefixed_str()?;
                         consume_budget(&mut remaining_str_bytes, name.len())?;
                         vals.push(ExprAst::NameRef(name.into()));
+                    }
+                    b'Q' => {
+                        let sheet = dec.read_bound_sheet(&mut remaining_str_bytes)?;
+                        let name = dec.read_len_prefixed_str()?;
+                        consume_budget(&mut remaining_str_bytes, name.len())?;
+                        vals.push(ExprAst::ExternalName {
+                            sheet,
+                            name: name.into(),
+                        });
                     }
                     b'U' => {
                         let op = decode_unary_op(dec.next_byte()?)?;
@@ -591,6 +605,7 @@ fn resolve_target_sheet_id(
         BoundSheet::Current => Some(owner_sheet),
         BoundSheet::Local(sid) => wb.sheet(*sid).map(|s| s.id),
         BoundSheet::Named(name) => wb.sheet_id_by_name(name),
+        BoundSheet::External(_) => None,
     }
 }
 
@@ -1390,6 +1405,10 @@ impl<'a> ServerFormulaProjector<'a> {
                         });
                     }
                     ExprAst::NameRef(s) => vals.push(ExprAst::NameRef(s.clone())),
+                    ExprAst::ExternalName { sheet, name } => vals.push(ExprAst::ExternalName {
+                        sheet: sheet.clone(),
+                        name: name.clone(),
+                    }),
                     ExprAst::UnaryOp { op, expr } => {
                         tasks.push(MapTask::BuildUnary(*op));
                         tasks.push(MapTask::Visit(expr));
@@ -1500,5 +1519,32 @@ mod utf8_tests {
         // Standard dynamic array function still detected
         let filter_encoded = format!("{CRDT_FORMULA_PREFIX}F18:_xlfn._xlws.FILTER0;");
         assert!(is_encoded_crdt_dynamic_array_formula(&filter_encoded));
+    }
+
+    #[test]
+    fn crdt_formula_decodes_and_projects_external_workbook_refs_and_names() {
+        let mut wb = Workbook::empty();
+        let s0 = SheetId(0);
+        assert!(
+            wb.push_sheet(rspreadsheet_model::SheetStore::with_dimensions(
+                s0, "Main", 8, 8,
+            ))
+            .is_ok()
+        );
+        let mut rep = CollabReplica::new(1);
+        rep.bootstrap_from_workbook(&wb, 100);
+
+        // `=[1]Sheet1!B2+[1]!GlobalRate` encoded in RSF1:
+        // K+ C e9:[1]Sheet1 p01;00;1;0;0; p01;00;1;0;0; 0 Q e3:[1]10:GlobalRate
+        let encoded = format!(
+            "{CRDT_FORMULA_PREFIX}K+Ce9:[1]Sheet1p01;00;1;0;0;p01;00;1;0;0;0Qe3:[1]10:GlobalRate"
+        );
+        let Some(ast) = decode_anchored_formula(&encoded) else {
+            panic!("failed to decode external ref + name");
+        };
+        assert!(ast.contains_external_workbook_ref());
+        let mut ctx = ServerFormulaProjector::new(&wb, &rep);
+        let projected = ctx.project(s0, &ast);
+        assert_eq!(projected, "=[1]Sheet1!B2+[1]!GlobalRate");
     }
 }

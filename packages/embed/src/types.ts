@@ -35,6 +35,7 @@ export type EditorErrorCode =
   | 'WASM_TRAPPED'
   | 'FETCH_FAILED'
   | 'XLS_CONVERSION_FAILED'
+  | 'SAVE_CANCELLED'
   | 'SAVE_FAILED'
   | 'INVALID_SOURCE'
   | 'EDITOR_ERROR';
@@ -52,10 +53,30 @@ export interface EditorChangeEvent {
   readonly detail?: unknown;
 }
 
+export type EditorSaveWarningDecision = boolean | 'continue' | 'cancel' | 'save-as';
+
+export interface EditorSaveOptions {
+  /** Skip the unsupported-content warning prompt (e.g. after host already confirmed). */
+  readonly skipWarning?: boolean;
+}
+
 export interface EditorSaveWarningEvent {
   readonly report: UnsupportedContentReport;
   readonly format: 'xlsx';
+  /** Localized bullet descriptions of each unsupported feature that will be lost. */
+  readonly items: readonly string[];
+  /** Suppresses the built-in modal dialog; cancels the save unless `proceed()` or `respondWith()` is called. */
   preventDefault(): void;
+  /** Suppresses the built-in modal dialog and cancels the save (`SaveCancelledError`). */
+  cancel(): void;
+  /** Suppresses the built-in modal dialog and proceeds with saving immediately. */
+  proceed(): void;
+  /**
+   * Suppresses the built-in modal dialog and awaits an async host decision (`true` / `'continue'`
+   * to save; `false` / `'cancel'` to reject with `SaveCancelledError`; `'save-as'` to invoke
+   * `onSaveAs` when configured and cancel overwrite).
+   */
+  respondWith(decision: PromiseLike<EditorSaveWarningDecision>): void;
 }
 
 export interface EditorEventMap {
@@ -82,6 +103,12 @@ export interface EditorOptions {
   readonly onChange?: (event: EditorChangeEvent) => void;
   readonly onError?: (error: EditorError) => void;
   readonly onSaveWarning?: (event: EditorSaveWarningEvent) => void;
+  /**
+   * Optional Save-As handler. When omitted, the built-in save-warning modal hides the Save As
+   * button (showing only Continue / Cancel). When provided, choosing Save As exports the `.xlsx`
+   * `Blob` to this callback and still cancels the original overwrite save (`SaveCancelledError`).
+   */
+  readonly onSaveAs?: (blob: Blob, report: UnsupportedContentReport) => void | Promise<void>;
   /** Unknown legacy options (e.g. from x-data-spreadsheet) are safely ignored. */
   readonly [legacyOption: string]: unknown;
 }
@@ -89,10 +116,16 @@ export interface EditorOptions {
 export interface EditorInstance {
   /** Loads an `.xlsx`, `.xls`, or `.csv` workbook from binary data, `Blob`, `File`, or URL. */
   load(source: EditorSource): Promise<void>;
-  /** Exports the current workbook as a lossless `.xlsx` `Blob` preserving formatting & formulas. */
-  saveBlob(): Promise<Blob>;
-  /** Exports the current workbook as lossless `.xlsx` bytes (`Uint8Array`). */
-  saveBytes(): Promise<Uint8Array>;
+  /**
+   * Exports the current workbook as an `.xlsx` `Blob`. Warns before losing unsupported content;
+   * rejects with `SaveCancelledError` (`RSpreadsheetEditor.isSaveCancelled(err) === true`) if cancelled.
+   */
+  saveBlob(options?: EditorSaveOptions): Promise<Blob>;
+  /**
+   * Exports the current workbook as `.xlsx` bytes (`Uint8Array`). Warns before losing unsupported
+   * content; rejects with `SaveCancelledError` (`isSaveCancelled(err) === true`) if cancelled.
+   */
+  saveBytes(options?: EditorSaveOptions): Promise<Uint8Array>;
   /** Returns `true` when unsaved local edits exist since the last `load()` or `markSaved()`. */
   isDirty(): boolean;
   /** Marks the workbook clean (e.g. after uploading `saveBlob()` to the server). */

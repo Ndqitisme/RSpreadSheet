@@ -26,7 +26,7 @@ import {
   setDefaultEditorAssetBaseUrl,
   type EditorPkgGlue,
 } from './editor-wasm-loader.js';
-import { init } from './editor.js';
+import { SaveCancelledError, init, isSaveCancelled } from './editor.js';
 
 // Capture script base URL synchronously before any async callbacks run!
 (() => {
@@ -58,6 +58,8 @@ const api = {
   initWasm: initEditorWasm,
   resetWasmRuntime: resetEditorWasmRuntime,
   isWasmTrapError,
+  isSaveCancelled,
+  SaveCancelledError,
 };
 
 (globalThis as unknown as Record<string, unknown>)['RSpreadsheetEditor'] = api;

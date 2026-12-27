@@ -7469,7 +7469,22 @@ test('Bug 6: overwrite save warning emits cancelable rs-save-warning and renders
       assert.equal(await pending, 'save-as');
     }
 
-    // 2c. Clicking Continue resolves 'continue' and clearUnsupportedContent clears future warnings
+    // 2c. showSaveAs: false hides Save As button and uses overwrite-only hint across locales
+    el.setAttribute('locale', 'zh-CN');
+    const pendingNoSaveAs = el.confirmOverwriteSave({ showSaveAs: false });
+    const noSaveAsDialog = el.shadowRoot.querySelector('.rs-save-warning-dialog');
+    const noSaveAsButtons = collectByTag(noSaveAsDialog, 'BUTTON');
+    assert.equal(
+      noSaveAsButtons.find((b) => b.dataset?.saveWarningChoice === 'save-as'),
+      undefined,
+      'showSaveAs: false must hide Save As button',
+    );
+    const noSaveAsCancel = noSaveAsButtons.find((b) => b.dataset?.saveWarningChoice === 'cancel');
+    assert.ok(noSaveAsCancel);
+    noSaveAsCancel.dispatchEvent(new globalThis.CustomEvent('click'));
+    assert.equal(await pendingNoSaveAs, 'cancel');
+
+    // 2d. Clicking Continue resolves 'continue' and clearUnsupportedContent clears future warnings
     const pendingCont = el.confirmOverwriteSave();
     const contDialog = el.shadowRoot.querySelector('.rs-save-warning-dialog');
     const contBtn = collectByTag(contDialog, 'BUTTON')

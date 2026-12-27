@@ -16,8 +16,8 @@ use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, Event};
 use quick_xml::writer::Writer;
 use rspreadsheet_locale::builtin_num_fmt_code;
 use rspreadsheet_model::{
-    BorderEdge, BorderStyle, CellBorders, CellStyle, DxfStyle, HorizontalAlign, RichTextRun,
-    StyleId, StyleTable, UnderlineStyle, VerticalAlign,
+    BorderEdge, BorderStyle, CellBorders, CellProtection, CellStyle, DxfStyle, HorizontalAlign,
+    RichTextRun, StyleId, StyleTable, UnderlineStyle, VerticalAlign,
 };
 
 use crate::IoError;
@@ -926,6 +926,7 @@ fn parse_cell_xfs_section(
 ) -> Result<(), IoError> {
     let mut buf = Vec::new();
     let default_font_0 = fonts.first();
+    let mut xf0_has_custom_protection = false;
 
     loop {
         buf.clear();
@@ -934,15 +935,20 @@ fn parse_cell_xfs_section(
             .map_err(|e| IoError::Xml(e.to_string()))?
         {
             Event::Start(e) if e.local_name().as_ref() == "xf" => {
+                let is_xf_zero = xf_to_style_id.is_empty();
+                let apply_prot = attr_local(&e, "applyProtection")?
+                    .as_deref()
+                    .map(parse_xml_bool);
                 let mut cs = build_cell_style_from_xf_attrs(
                     &e,
-                    xf_to_style_id.is_empty(),
+                    is_xf_zero,
                     default_font_0,
                     num_fmts,
                     fonts,
                     fills,
                     borders,
                 )?;
+                let mut parsed_prot: Option<CellProtection> = None;
                 let mut inner_buf = Vec::new();
                 loop {
                     inner_buf.clear();
@@ -957,9 +963,29 @@ fn parse_cell_xfs_section(
                         Event::Empty(a) if a.local_name().as_ref() == "alignment" => {
                             apply_alignment_attrs(&a, &mut cs)?;
                         }
+                        Event::Start(p) if p.local_name().as_ref() == "protection" => {
+                            parsed_prot = Some(parse_protection_attrs(&p)?);
+                            skip_element(reader, &p)?;
+                        }
+                        Event::Empty(p) if p.local_name().as_ref() == "protection" => {
+                            parsed_prot = Some(parse_protection_attrs(&p)?);
+                        }
                         Event::End(end) if end.local_name().as_ref() == "xf" => break,
                         Event::Eof => break,
                         _ => {}
+                    }
+                }
+                if apply_prot != Some(false) {
+                    if let Some(prot) = parsed_prot {
+                        let is_default_prot = prot.locked && !prot.hidden;
+                        if is_xf_zero {
+                            if !is_default_prot {
+                                cs.protection = Some(prot);
+                                xf0_has_custom_protection = true;
+                            }
+                        } else if !is_default_prot || xf0_has_custom_protection {
+                            cs.protection = Some(prot);
+                        }
                     }
                 }
                 let sid = style_table
@@ -1066,6 +1092,18 @@ fn is_standard_excel_default_font(name: Option<&str>) -> bool {
         None => true,
         Some(n) => n.eq_ignore_ascii_case("Calibri"),
     }
+}
+
+fn parse_protection_attrs(e: &BytesStart<'_>) -> Result<CellProtection, IoError> {
+    let locked = attr_local(e, "locked")?
+        .as_deref()
+        .map(parse_xml_bool)
+        .unwrap_or(true);
+    let hidden = attr_local(e, "hidden")?
+        .as_deref()
+        .map(parse_xml_bool)
+        .unwrap_or(false);
+    Ok(CellProtection { locked, hidden })
 }
 
 fn apply_alignment_attrs(e: &BytesStart<'_>, cs: &mut CellStyle) -> Result<(), IoError> {
@@ -1315,6 +1353,7 @@ pub(crate) fn write_styles_xml_with_export_dxfs(
         v_align: VerticalAlign,
         wrap_text: bool,
         indent: u8,
+        protection: Option<CellProtection>,
     }
 
     let mut xfs: Vec<XfEntry> = Vec::with_capacity(style_table.len());
@@ -1372,6 +1411,7 @@ pub(crate) fn write_styles_xml_with_export_dxfs(
             v_align: cs.v_align,
             wrap_text: cs.wrap_text,
             indent: cs.indent,
+            protection: cs.protection,
         }
     };
 
@@ -1381,6 +1421,7 @@ pub(crate) fn write_styles_xml_with_export_dxfs(
         style_to_xf[sid.0 as usize] = 0;
     }
 
+    let xf0_has_custom_protection = base_xf0_style.protection.is_some();
     let xf0_is_plain_font_default = !base_xf0_style.bold
         && !base_xf0_style.italic
         && !base_xf0_style.strike
@@ -1393,7 +1434,8 @@ pub(crate) fn write_styles_xml_with_export_dxfs(
         && base_xf0_style.h_align == HorizontalAlign::General
         && base_xf0_style.v_align == VerticalAlign::Middle
         && !base_xf0_style.wrap_text
-        && base_xf0_style.indent == 0;
+        && base_xf0_style.indent == 0
+        && base_xf0_style.protection.is_none();
 
     for (sid, cs) in style_table.iter() {
         if Some(sid) == effective_xf0_sid {
@@ -1575,7 +1617,7 @@ pub(crate) fn write_styles_xml_with_export_dxfs(
         .write_event(Event::Start(cx_root))
         .map_err(|e| IoError::Xml(e.to_string()))?;
 
-    for xf in &xfs {
+    for (xf_idx, xf) in xfs.iter().enumerate() {
         let mut elem = BytesStart::new("xf");
         let nf_s = xf.num_fmt_id.to_string();
         let fn_s = xf.font_id.to_string();
@@ -1605,27 +1647,54 @@ pub(crate) fn write_styles_xml_with_export_dxfs(
             || xf.v_align != VerticalAlign::Middle
             || xf.wrap_text
             || xf.indent > 0;
+        let effective_prot = match xf.protection {
+            Some(p) => Some(p),
+            None if xf_idx > 0 && xf0_has_custom_protection => Some(CellProtection::default()),
+            None => None,
+        };
 
         if has_custom_align {
             elem.push_attribute(("applyAlignment", "1"));
+        }
+        if effective_prot.is_some() {
+            elem.push_attribute(("applyProtection", "1"));
+        }
+
+        if has_custom_align || effective_prot.is_some() {
             writer
                 .write_event(Event::Start(elem))
                 .map_err(|e| IoError::Xml(e.to_string()))?;
-            let mut al = BytesStart::new("alignment");
-            if xf.h_align != HorizontalAlign::General {
-                al.push_attribute(("horizontal", format_h_align(xf.h_align)));
+            if has_custom_align {
+                let mut al = BytesStart::new("alignment");
+                if xf.h_align != HorizontalAlign::General {
+                    al.push_attribute(("horizontal", format_h_align(xf.h_align)));
+                }
+                al.push_attribute(("vertical", format_v_align(xf.v_align)));
+                if xf.wrap_text {
+                    al.push_attribute(("wrapText", "1"));
+                }
+                if xf.indent > 0 {
+                    let ind_s = xf.indent.to_string();
+                    al.push_attribute(("indent", ind_s.as_str()));
+                }
+                writer
+                    .write_event(Event::Empty(al))
+                    .map_err(|e| IoError::Xml(e.to_string()))?;
             }
-            al.push_attribute(("vertical", format_v_align(xf.v_align)));
-            if xf.wrap_text {
-                al.push_attribute(("wrapText", "1"));
+            if let Some(prot) = effective_prot {
+                let mut pr = BytesStart::new("protection");
+                if !prot.locked {
+                    pr.push_attribute(("locked", "0"));
+                } else if !prot.hidden {
+                    pr.push_attribute(("locked", "1"));
+                }
+                if prot.hidden {
+                    pr.push_attribute(("hidden", "1"));
+                }
+                writer
+                    .write_event(Event::Empty(pr))
+                    .map_err(|e| IoError::Xml(e.to_string()))?;
             }
-            if xf.indent > 0 {
-                let ind_s = xf.indent.to_string();
-                al.push_attribute(("indent", ind_s.as_str()));
-            }
-            writer
-                .write_event(Event::Empty(al))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
             writer
                 .write_event(Event::End(BytesEnd::new("xf")))
                 .map_err(|e| IoError::Xml(e.to_string()))?;

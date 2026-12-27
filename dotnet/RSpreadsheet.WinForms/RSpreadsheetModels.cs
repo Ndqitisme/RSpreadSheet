@@ -558,15 +558,15 @@ public sealed class RSpreadsheetUnsupportedContentReport
     [JsonPropertyName("hasUnsupported")]
     public bool HasUnsupported { get; init; }
 
-    /// <summary>Gets the worksheet names containing <c>&lt;sheetProtection&gt;</c> locks that will be removed.</summary>
+    /// <summary>Gets legacy worksheet names with <c>&lt;sheetProtection&gt;</c> (retained for schema compatibility; preserved on save and empty in current versions).</summary>
     [JsonPropertyName("protectedSheets")]
     public IReadOnlyList<string> ProtectedSheets { get; init; } = Array.Empty<string>();
 
-    /// <summary>Gets the number of formulas referencing external workbooks that will become static values.</summary>
+    /// <summary>Gets legacy count of external workbook formulas (retained for schema compatibility; preserved on save and 0 in current versions).</summary>
     [JsonPropertyName("externalFormulaCount")]
     public int ExternalFormulaCount { get; init; }
 
-    /// <summary>Gets the worksheet names containing external workbook formulas.</summary>
+    /// <summary>Gets legacy worksheet names with external workbook formulas (retained for schema compatibility; preserved on save and empty in current versions).</summary>
     [JsonPropertyName("externalFormulaSheets")]
     public IReadOnlyList<string> ExternalFormulaSheets { get; init; } = Array.Empty<string>();
 

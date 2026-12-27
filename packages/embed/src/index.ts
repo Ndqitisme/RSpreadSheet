@@ -3,7 +3,7 @@
  * Licensed under MIT OR Apache-2.0.
  */
 
-export { init } from './editor.js';
+export { SaveCancelledError, init, isSaveCancelled } from './editor.js';
 export {
   CodedEditorError,
   MAX_EDITOR_INPUT_BYTES,
@@ -29,6 +29,8 @@ export type {
   EditorInstance,
   EditorLocale,
   EditorOptions,
+  EditorSaveOptions,
+  EditorSaveWarningDecision,
   EditorSaveWarningEvent,
   EditorSource,
   EditorTheme,

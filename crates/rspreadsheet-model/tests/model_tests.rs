@@ -137,6 +137,7 @@ fn string_interner_and_style_table_dedup() {
         num_fmt_id: 164,
         num_fmt_code: Some("#,##0 ₫".to_string()),
         checkbox: false,
+        protection: None,
     };
     let id1 = styles.intern(custom.clone());
     let id2 = styles.intern(custom);

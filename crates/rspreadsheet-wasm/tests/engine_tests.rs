@@ -3895,7 +3895,7 @@ fn bug6_wasm_engine_exposes_unsupported_content_json_and_clear_across_eager_and_
     let eager_json = eager.unsupported_content_json();
     assert_eq!(
         eager_json,
-        r#"{"hasUnsupported":true,"protectedSheets":["LockedSheet"],"externalFormulaCount":1,"externalFormulaSheets":["LockedSheet"],"controlCount":1,"controlSheets":["LockedSheet"],"oleObjectCount":1,"oleObjectSheets":["LockedSheet"]}"#
+        r#"{"hasUnsupported":true,"protectedSheets":[],"externalFormulaCount":0,"externalFormulaSheets":[],"controlCount":1,"controlSheets":["LockedSheet"],"oleObjectCount":1,"oleObjectSheets":["LockedSheet"]}"#
     );
 
     let mut session =

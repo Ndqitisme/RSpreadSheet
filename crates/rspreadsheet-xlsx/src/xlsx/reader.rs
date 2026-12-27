@@ -447,6 +447,8 @@ pub fn read_xlsx_bytes(
         xf0_style,
         tabs: Vec::with_capacity(parsed_wb.sheets.len()),
         cell_meta: Vec::new(),
+        sheet_protections: Vec::new(),
+        external_ref_rids: parsed_wb.external_ref_rids.clone(),
         unsupported: UnsupportedContentReport::default(),
     };
 
@@ -548,6 +550,7 @@ pub fn read_xlsx_bytes(
             &mut next_formula_id,
             &mut all_formulas,
             &mut sidecar.cell_meta,
+            &mut sidecar.sheet_protections,
             &mut sidecar.unsupported,
         );
         let mut sheet_stream = sheet_buf_reader.into_inner();
@@ -904,15 +907,7 @@ fn finalize_workbook_after_sheets<B: AsRef<[u8]>>(
             .raw_zip_entries
             .insert(path, Arc::from(data));
     }
-    for f in all_formulas {
-        if formula_references_external_workbook(&f.raw_xml_formula) {
-            let sheet_name = wb
-                .sheet(f.coord.sheet)
-                .map(|s| s.name.as_str())
-                .unwrap_or("");
-            sidecar.unsupported.record_external_formula(sheet_name);
-        }
-    }
+    let _ = all_formulas;
     let sidecar_bytes = encode_roundtrip_sidecar(sidecar)?;
     wb.unknown_parts.raw_zip_entries.insert(
         INTERNAL_ROUNDTRIP_SIDECAR_PATH.to_string(),
@@ -1182,6 +1177,8 @@ impl XlsxStreamLoader {
             xf0_style,
             tabs: Vec::with_capacity(parsed_wb.sheets.len()),
             cell_meta: Vec::new(),
+            sheet_protections: Vec::new(),
+            external_ref_rids: parsed_wb.external_ref_rids.clone(),
             unsupported: UnsupportedContentReport::default(),
         };
         let used_xml_sheet_ids: HashSet<u32> = parsed_wb
@@ -1637,28 +1634,40 @@ impl XlsxStreamLoader {
                                         &mut st.raw_col_breaks,
                                     )?,
                                     "sheetProtection" => {
-                                        if let Some(sh) = wb.sheet(st.sheet_id) {
-                                            self.sidecar.unsupported.record_protected_sheet(&sh.name);
+                                        let raw = capture_raw_element_with_ns(
+                                            &mut st.reader,
+                                            &e,
+                                            false,
+                                            &st.root_xmlns,
+                                        )?;
+                                        if let Ok(xml_str) = String::from_utf8(raw) {
+                                            record_sheet_protection(
+                                                &mut self.sidecar.sheet_protections,
+                                                st.sheet_id,
+                                                xml_str,
+                                            );
                                         }
-                                        skip_element(&mut st.reader, &e)?;
                                     }
                                     "controls" | "oleObjects" | "AlternateContent" => {
-                                        let mut has_prot = false;
+                                        let mut prot_xml: Option<String> = None;
                                         let mut controls = 0u32;
                                         let mut ole_objects = 0u32;
                                         scan_unsupported_worksheet_section(
                                             &mut st.reader,
                                             e.local_name().as_ref(),
-                                            &mut has_prot,
+                                            &st.root_xmlns,
+                                            &mut prot_xml,
                                             &mut controls,
                                             &mut ole_objects,
                                         )?;
+                                        if let Some(xml_str) = prot_xml {
+                                            record_sheet_protection(
+                                                &mut self.sidecar.sheet_protections,
+                                                st.sheet_id,
+                                                xml_str,
+                                            );
+                                        }
                                         if let Some(sh) = wb.sheet(st.sheet_id) {
-                                            if has_prot {
-                                                self.sidecar
-                                                    .unsupported
-                                                    .record_protected_sheet(&sh.name);
-                                            }
                                             self.sidecar
                                                 .unsupported
                                                 .record_controls(&sh.name, controls);
@@ -1683,8 +1692,18 @@ impl XlsxStreamLoader {
                                     "dimension" => {}
                                     "sheetFormatPr" => apply_sheet_format_pr(&e, wb, st.sheet_id)?,
                                     "sheetProtection" => {
-                                        if let Some(sh) = wb.sheet(st.sheet_id) {
-                                            self.sidecar.unsupported.record_protected_sheet(&sh.name);
+                                        let raw = capture_raw_element_with_ns(
+                                            &mut st.reader,
+                                            &e,
+                                            true,
+                                            &st.root_xmlns,
+                                        )?;
+                                        if let Ok(xml_str) = String::from_utf8(raw) {
+                                            record_sheet_protection(
+                                                &mut self.sidecar.sheet_protections,
+                                                st.sheet_id,
+                                                xml_str,
+                                            );
                                         }
                                     }
                                     "autoFilter" => apply_empty_auto_filter(&e, wb, st.sheet_id)?,
@@ -1872,12 +1891,16 @@ struct ParsedWorkbookXml {
     date1904: bool,
     active_tab: Option<usize>,
     sheets: Vec<WorkbookSheetDecl>,
+    external_ref_rids: Vec<String>,
     defined_names: Vec<RawDefinedName>,
     ext_lst: Option<Vec<u8>>,
 }
 
-pub(crate) fn parse_workbook_sheet_decls(bytes: &[u8]) -> Result<Vec<WorkbookSheetDecl>, IoError> {
-    Ok(parse_workbook_xml(bytes)?.sheets)
+pub(crate) fn parse_workbook_sheet_decls_and_ext_refs(
+    bytes: &[u8],
+) -> Result<(Vec<WorkbookSheetDecl>, Vec<String>), IoError> {
+    let parsed = parse_workbook_xml(bytes)?;
+    Ok((parsed.sheets, parsed.external_ref_rids))
 }
 
 fn parse_workbook_xml(bytes: &[u8]) -> Result<ParsedWorkbookXml, IoError> {
@@ -1887,6 +1910,7 @@ fn parse_workbook_xml(bytes: &[u8]) -> Result<ParsedWorkbookXml, IoError> {
     let mut date1904 = false;
     let mut active_tab = None;
     let mut sheets = Vec::new();
+    let mut external_ref_rids = Vec::new();
     let mut defined_names = Vec::new();
     let mut ext_lst = None;
     let mut root_xmlns: Vec<(String, String)> = Vec::new();
@@ -1917,6 +1941,14 @@ fn parse_workbook_xml(bytes: &[u8]) -> Result<ParsedWorkbookXml, IoError> {
                 "sheet" => {
                     if let Some(decl) = extract_sheet_decl(&e)? {
                         sheets.push(decl);
+                    }
+                    skip_element(&mut reader, &e)?;
+                }
+                "externalReference" => {
+                    if let Some(rid) = attr_exact(&e, "r:id")?.or(attr_local(&e, "id")?) {
+                        if !rid.is_empty() {
+                            external_ref_rids.push(rid);
+                        }
                     }
                     skip_element(&mut reader, &e)?;
                 }
@@ -1967,6 +1999,13 @@ fn parse_workbook_xml(bytes: &[u8]) -> Result<ParsedWorkbookXml, IoError> {
                         sheets.push(decl);
                     }
                 }
+                "externalReference" => {
+                    if let Some(rid) = attr_exact(&e, "r:id")?.or(attr_local(&e, "id")?) {
+                        if !rid.is_empty() {
+                            external_ref_rids.push(rid);
+                        }
+                    }
+                }
                 "extLst" => {
                     ext_lst = Some(capture_raw_element_with_ns(
                         &mut reader,
@@ -1986,6 +2025,7 @@ fn parse_workbook_xml(bytes: &[u8]) -> Result<ParsedWorkbookXml, IoError> {
         date1904,
         active_tab,
         sheets,
+        external_ref_rids,
         defined_names,
         ext_lst,
     })
@@ -2290,6 +2330,7 @@ fn parse_worksheet_xml_reader<R: BufRead>(
     next_formula_id: &mut u32,
     all_formulas: &mut Vec<DeferredFormula>,
     preserved_cell_meta: &mut Vec<PreservedCellMeta>,
+    sheet_protections: &mut Vec<(SheetId, String)>,
     unsupported: &mut UnsupportedContentReport,
 ) -> Result<(), IoError> {
     let mut reader = Reader::from_reader(src);
@@ -2375,26 +2416,27 @@ fn parse_worksheet_xml_reader<R: BufRead>(
                 "rowBreaks" => parse_breaks_section(&mut reader, "rowBreaks", &mut raw_row_breaks)?,
                 "colBreaks" => parse_breaks_section(&mut reader, "colBreaks", &mut raw_col_breaks)?,
                 "sheetProtection" => {
-                    if let Some(sh) = wb.sheet(sheet_id) {
-                        unsupported.record_protected_sheet(&sh.name);
+                    let raw = capture_raw_element_with_ns(&mut reader, &e, false, &root_xmlns)?;
+                    if let Ok(xml_str) = String::from_utf8(raw) {
+                        record_sheet_protection(sheet_protections, sheet_id, xml_str);
                     }
-                    skip_element(&mut reader, &e)?;
                 }
                 "controls" | "oleObjects" | "AlternateContent" => {
-                    let mut has_prot = false;
+                    let mut prot_xml: Option<String> = None;
                     let mut controls = 0u32;
                     let mut ole_objects = 0u32;
                     scan_unsupported_worksheet_section(
                         &mut reader,
                         e.local_name().as_ref(),
-                        &mut has_prot,
+                        &root_xmlns,
+                        &mut prot_xml,
                         &mut controls,
                         &mut ole_objects,
                     )?;
+                    if let Some(xml_str) = prot_xml {
+                        record_sheet_protection(sheet_protections, sheet_id, xml_str);
+                    }
                     if let Some(sh) = wb.sheet(sheet_id) {
-                        if has_prot {
-                            unsupported.record_protected_sheet(&sh.name);
-                        }
                         unsupported.record_controls(&sh.name, controls);
                         unsupported.record_ole_objects(&sh.name, ole_objects);
                     }
@@ -2410,8 +2452,9 @@ fn parse_worksheet_xml_reader<R: BufRead>(
                 "dimension" => {}
                 "sheetFormatPr" => apply_sheet_format_pr(&e, wb, sheet_id)?,
                 "sheetProtection" => {
-                    if let Some(sh) = wb.sheet(sheet_id) {
-                        unsupported.record_protected_sheet(&sh.name);
+                    let raw = capture_raw_element_with_ns(&mut reader, &e, true, &root_xmlns)?;
+                    if let Ok(xml_str) = String::from_utf8(raw) {
+                        record_sheet_protection(sheet_protections, sheet_id, xml_str);
                     }
                 }
                 "autoFilter" => apply_empty_auto_filter(&e, wb, sheet_id)?,
@@ -2535,13 +2578,27 @@ fn finalize_worksheet_post_xml(
     }
 }
 
+fn record_sheet_protection(
+    list: &mut Vec<(SheetId, String)>,
+    sheet_id: SheetId,
+    raw_xml: String,
+) {
+    if let Some(slot) = list.iter_mut().find(|(sid, _)| *sid == sheet_id) {
+        slot.1 = raw_xml;
+    } else {
+        list.push((sheet_id, raw_xml));
+    }
+}
+
 /// Scans `<controls>`, `<oleObjects>`, or top-level `<mc:AlternateContent>` sections in a
 /// worksheet stream, counting `<control>` / `<oleObject>` items while honoring `<mc:Choice>` vs
-/// `<mc:Fallback>` so alternate branches are never double-counted.
+/// `<mc:Fallback>` so alternate branches are never double-counted, and capturing any wrapped
+/// `<sheetProtection>` element verbatim.
 fn scan_unsupported_worksheet_section<R: BufRead>(
     reader: &mut Reader<R>,
     root_tag: &str,
-    out_sheet_protection: &mut bool,
+    ancestor_ns: &[(String, String)],
+    out_sheet_protection_xml: &mut Option<String>,
     out_controls: &mut u32,
     out_ole_objects: &mut u32,
 ) -> Result<(), IoError> {
@@ -2570,9 +2627,19 @@ fn scan_unsupported_worksheet_section<R: BufRead>(
             .map_err(|e| IoError::Xml(e.to_string()))?
         {
             Event::Start(e) => {
-                depth += 1;
                 let name = e.local_name();
                 let tag = name.as_ref();
+                let branch_active = alt_stack.iter().all(|f| f.active);
+                if branch_active && tag == "sheetProtection" {
+                    let raw = capture_raw_element_with_ns(reader, &e, false, ancestor_ns)?;
+                    if out_sheet_protection_xml.is_none() {
+                        if let Ok(xml_str) = String::from_utf8(raw) {
+                            *out_sheet_protection_xml = Some(xml_str);
+                        }
+                    }
+                    continue;
+                }
+                depth += 1;
                 match tag {
                     "AlternateContent" => alt_stack.push(AltFrame {
                         saw_choice: false,
@@ -2594,7 +2661,6 @@ fn scan_unsupported_worksheet_section<R: BufRead>(
                         }
                     }
                     _ => {
-                        let branch_active = alt_stack.iter().all(|f| f.active);
                         if branch_active {
                             match tag {
                                 "controls" => controls_depth += 1,
@@ -2605,7 +2671,6 @@ fn scan_unsupported_worksheet_section<R: BufRead>(
                                 "oleObject" if ole_depth > 0 => {
                                     *out_ole_objects = out_ole_objects.saturating_add(1);
                                 }
-                                "sheetProtection" => *out_sheet_protection = true,
                                 _ => {}
                             }
                         }
@@ -2622,7 +2687,13 @@ fn scan_unsupported_worksheet_section<R: BufRead>(
                         "oleObject" if ole_depth > 0 => {
                             *out_ole_objects = out_ole_objects.saturating_add(1);
                         }
-                        "sheetProtection" => *out_sheet_protection = true,
+                        "sheetProtection" if out_sheet_protection_xml.is_none() => {
+                            let raw =
+                                capture_raw_element_with_ns(reader, &e, true, ancestor_ns)?;
+                            if let Ok(xml_str) = String::from_utf8(raw) {
+                                *out_sheet_protection_xml = Some(xml_str);
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -2655,102 +2726,6 @@ fn scan_unsupported_worksheet_section<R: BufRead>(
     }
 
     Ok(())
-}
-
-/// Returns `true` when an OpenXML formula expression references an external workbook (`[1]Sheet1!A:A`,
-/// `'[2]Sheet 1'!B2`, `[1]!GlobalName`) outside double-quoted string literals, while rejecting
-/// structured table references such as `Table1[1]`.
-pub(crate) fn formula_references_external_workbook(formula: &str) -> bool {
-    let bytes = formula.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-
-    while i < len {
-        match bytes[i] {
-            b'"' => {
-                // Skip double-quoted string literal (`""` is an escaped quote inside Excel strings).
-                i += 1;
-                while i < len {
-                    if bytes[i] == b'"' {
-                        if i + 1 < len && bytes[i + 1] == b'"' {
-                            i += 2;
-                        } else {
-                            i += 1;
-                            break;
-                        }
-                    } else {
-                        i += 1;
-                    }
-                }
-            }
-            b'\'' => {
-                // Quoted sheet/workbook reference: `'[12]Sheet Name'!A1`
-                let quote_start = i;
-                i += 1;
-                let mut is_ext_quoted = false;
-                if i < len && bytes[i] == b'[' {
-                    let mut d = i + 1;
-                    while d < len && bytes[d].is_ascii_digit() {
-                        d += 1;
-                    }
-                    if d > i + 1 && d < len && bytes[d] == b']' {
-                        is_ext_quoted = true;
-                    }
-                }
-                while i < len {
-                    if bytes[i] == b'\'' {
-                        if i + 1 < len && bytes[i + 1] == b'\'' {
-                            i += 2;
-                        } else {
-                            i += 1;
-                            break;
-                        }
-                    } else {
-                        i += 1;
-                    }
-                }
-                if is_ext_quoted && i < len && bytes[i] == b'!' && i > quote_start + 3 {
-                    return true;
-                }
-            }
-            b'[' => {
-                // Unquoted external workbook reference: `[1]Sheet1!A1` or `[1]!Name`.
-                // Reject if immediately preceded by an identifier byte (e.g. `Table1[1]`).
-                let preceded_by_ident = i > 0 && is_formula_ident_byte(bytes[i - 1]);
-                if !preceded_by_ident {
-                    let mut d = i + 1;
-                    while d < len && bytes[d].is_ascii_digit() {
-                        d += 1;
-                    }
-                    if d > i + 1 && d < len && bytes[d] == b']' {
-                        let mut k = d + 1;
-                        while k < len && is_unquoted_sheet_byte(bytes[k]) {
-                            k += 1;
-                        }
-                        if k < len && bytes[k] == b'!' {
-                            return true;
-                        }
-                    }
-                }
-                i += 1;
-            }
-            _ => {
-                i += 1;
-            }
-        }
-    }
-
-    false
-}
-
-#[inline]
-fn is_formula_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b >= 0x80
-}
-
-#[inline]
-fn is_unquoted_sheet_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'\\' || b >= 0x80
 }
 
 /// Converts OpenXML row height in points (`72 pt/in`) to pixels at 96 DPI.

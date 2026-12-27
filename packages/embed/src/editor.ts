@@ -13,6 +13,8 @@ import {
   RSpreadsheetElement,
   WasmBackendAdapter,
   defineSpreadsheetElement,
+  formatUnsupportedContentItems,
+  getChromeMessages,
   normalizeUnsupportedContentReport,
   type SupportedLocaleId,
   type UnsupportedContentReport,
@@ -32,12 +34,45 @@ import type {
   EditorInstance,
   EditorLocale,
   EditorOptions,
+  EditorSaveOptions,
+  EditorSaveWarningDecision,
+  EditorSaveWarningEvent,
   EditorSource,
   EditorTheme,
 } from './types.js';
 
 const XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 const OLE2_MAGIC = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1] as const;
+
+/**
+ * Thrown by `saveBlob()` / `saveBytes()` when the user (or host `saveWarning` handler) cancels
+ * an overwrite save after being warned about unsupported `.xlsx` content.
+ * Hosts should distinguish this from save errors via `RSpreadsheetEditor.isSaveCancelled(err)`.
+ */
+export class SaveCancelledError extends CodedEditorError {
+  readonly cancelled = true as const;
+  readonly report: UnsupportedContentReport;
+  readonly reason: 'cancel' | 'save-as';
+
+  constructor(
+    message: string,
+    report: UnsupportedContentReport = EMPTY_UNSUPPORTED_CONTENT_REPORT,
+    reason: 'cancel' | 'save-as' = 'cancel',
+  ) {
+    super('SAVE_CANCELLED', message);
+    this.name = 'SaveCancelledError';
+    this.report = report;
+    this.reason = reason;
+  }
+}
+
+/** Returns `true` when `err` represents a user-cancelled save warning (not an operational error). */
+export function isSaveCancelled(err: unknown): err is SaveCancelledError {
+  if (err instanceof SaveCancelledError) return true;
+  if (!err || typeof err !== 'object') return false;
+  const rec = err as { code?: unknown; cancelled?: unknown };
+  return rec.code === 'SAVE_CANCELLED' || rec.cancelled === true;
+}
 
 function normalizeLocaleId(raw?: EditorLocale): SupportedLocaleId {
   const s = String(raw || 'vi-VN').trim().toLowerCase();
@@ -211,6 +246,8 @@ function localizedErrorMessage(code: EditorErrorCode, locale: SupportedLocaleId,
         : isVi
           ? 'Không tải được tệp bảng tính. Kiểm tra kết nối mạng hoặc đường dẫn tệp.'
           : 'Failed to download the workbook file. Check network connectivity or URL.';
+    case 'SAVE_CANCELLED':
+      return isZh ? '已取消保存。' : isVi ? 'Đã hủy lưu tệp.' : 'Save cancelled.';
     default:
       return rawMsg && rawMsg.trim().length > 0
         ? rawMsg
@@ -318,6 +355,7 @@ export function init(
   let dirty = false;
   let destroyed = false;
   let loadGeneration = 0;
+  let internalSavePromptActive = false;
 
   const listeners: { [K in keyof EditorEventMap]: Set<(payload: EditorEventMap[K]) => void> } = {
     change: new Set(),
@@ -412,14 +450,20 @@ export function init(
   };
 
   const onSaveWarning = (ev: Event): void => {
-    if (destroyed) return;
+    if (destroyed || internalSavePromptActive) return;
     const detail = (
       ev as CustomEvent<{ report?: UnsupportedContentReport; format?: 'xlsx' } | undefined>
     ).detail;
+    const report = normalizeUnsupportedContentReport(detail?.report);
+    const items = formatUnsupportedContentItems(report, getChromeMessages(locale));
     emit('saveWarning', {
-      report: normalizeUnsupportedContentReport(detail?.report),
+      report,
       format: detail?.format ?? 'xlsx',
+      items,
       preventDefault: () => ev.preventDefault(),
+      cancel: () => ev.preventDefault(),
+      proceed: () => {},
+      respondWith: () => ev.preventDefault(),
     });
   };
 
@@ -483,10 +527,79 @@ export function init(
     }
   };
 
-  const saveBytes = async (): Promise<Uint8Array> => {
-    if (destroyed) {
-      throw new CodedEditorError('SAVE_FAILED', 'Editor instance has been destroyed.');
+  const normalizeWarningDecision = (
+    raw: EditorSaveWarningDecision,
+  ): 'continue' | 'save-as' | 'cancel' => {
+    if (raw === true || raw === 'continue') return 'continue';
+    if (raw === 'save-as') return 'save-as';
+    return 'cancel';
+  };
+
+  const confirmSaveWithWarning = async (
+    report: UnsupportedContentReport,
+  ): Promise<'continue' | 'save-as' | 'cancel'> => {
+    const items = formatUnsupportedContentItems(report, getChromeMessages(locale));
+    let handled = false;
+    let syncChoice: 'continue' | 'save-as' | 'cancel' | null = null;
+    let asyncDecision: PromiseLike<EditorSaveWarningDecision> | null = null;
+
+    const warningEvent: EditorSaveWarningEvent = {
+      report,
+      format: 'xlsx',
+      items,
+      preventDefault: () => {
+        handled = true;
+      },
+      cancel: () => {
+        handled = true;
+        syncChoice = 'cancel';
+        asyncDecision = null;
+      },
+      proceed: () => {
+        handled = true;
+        syncChoice = 'continue';
+        asyncDecision = null;
+      },
+      respondWith: (decision) => {
+        handled = true;
+        asyncDecision = decision;
+      },
+    };
+
+    if (listeners.saveWarning.size > 0) {
+      for (const fn of [...listeners.saveWarning]) {
+        try {
+          fn(warningEvent);
+        } catch {
+          // Isolate host listener exceptions from editor runtime
+        }
+      }
     }
+
+    if (handled) {
+      if (asyncDecision) {
+        const resolved = await asyncDecision;
+        return normalizeWarningDecision(resolved);
+      }
+      return syncChoice ?? 'cancel';
+    }
+
+    if (typeof el.confirmOverwriteSave === 'function') {
+      internalSavePromptActive = true;
+      try {
+        return await el.confirmOverwriteSave({
+          format: 'xlsx',
+          showSaveAs: typeof options.onSaveAs === 'function',
+        });
+      } finally {
+        internalSavePromptActive = false;
+      }
+    }
+
+    return 'cancel';
+  };
+
+  const exportXlsxBytesRaw = async (): Promise<Uint8Array> => {
     try {
       return await el.saveXlsx();
     } catch (err) {
@@ -499,11 +612,46 @@ export function init(
     }
   };
 
-  const saveBlob = async (): Promise<Blob> => {
-    const bytes = await saveBytes();
+  const toXlsxBlob = (bytes: Uint8Array): Blob => {
     const copy = new Uint8Array(bytes.byteLength);
     copy.set(bytes);
     return new Blob([copy], { type: XLSX_MIME });
+  };
+
+  const saveBytes = async (saveOptions?: EditorSaveOptions): Promise<Uint8Array> => {
+    if (destroyed) {
+      throw new CodedEditorError('SAVE_FAILED', 'Editor instance has been destroyed.');
+    }
+    if (!saveOptions?.skipWarning) {
+      const report = el.getUnsupportedContent?.() ?? EMPTY_UNSUPPORTED_CONTENT_REPORT;
+      if (report.hasUnsupported) {
+        const choice = await confirmSaveWithWarning(report);
+        if (choice === 'save-as') {
+          if (typeof options.onSaveAs === 'function') {
+            const bytes = await exportXlsxBytesRaw();
+            await options.onSaveAs(toXlsxBlob(bytes), report);
+          }
+          throw new SaveCancelledError(
+            localizedErrorMessage('SAVE_CANCELLED', locale),
+            report,
+            'save-as',
+          );
+        }
+        if (choice !== 'continue') {
+          throw new SaveCancelledError(
+            localizedErrorMessage('SAVE_CANCELLED', locale),
+            report,
+            'cancel',
+          );
+        }
+      }
+    }
+    return exportXlsxBytesRaw();
+  };
+
+  const saveBlob = async (saveOptions?: EditorSaveOptions): Promise<Blob> => {
+    const bytes = await saveBytes(saveOptions);
+    return toXlsxBlob(bytes);
   };
 
   return {

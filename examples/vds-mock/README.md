@@ -1,24 +1,17 @@
 # VDS Mock Environment (`examples/vds-mock`)
 
-Self-contained plain-HTTP mock environment mirroring the VDS stack (**jQuery 2.1.4 + Bootstrap 3.3.7 + Vue 2.7.14** on ASP.NET Core Kestrel without HTTP compression or `Cache-Control`) for testing the single-`<script>` RSpreadsheet embed bundle (`artifacts/embed/rspreadsheet/`).
+Self-contained plain-HTTP mock environment mirroring the real VDS stack (**jQuery 2.1.4 + Bootstrap 3.3.7 + Vue 2.7.14** on ASP.NET Core Kestrel without HTTP compression or `Cache-Control`) for verifying the single-`<script>` RSpreadsheet embed bundle (`artifacts/embed/rspreadsheet/`).
 
 ## Pages
 
-- `/show-file-form.html` — mirrors VDS `ShowFileForm`: `createPreviewer` (`RSpreadsheetViewer.init` with legacy options like `showContextmenu`), `preview(blob).then(...)`, `resize`, `destroy`, and plain-HTTP clipboard verification.
-- `/xlsx-file-edit-form.html` — mirrors VDS `XlsxFileEditForm`: Bootstrap `.nav-tabs` multi-tab editing (inactive tabs `display: none`), `initSpreadsheet`, async `getExcelBlob()` wired to `saveToLocal`, `saveToVds`, and `saveCurrentFileToVds`, `hasUnsavedChanges`, and `retryLoad`.
+- `/show-file-form.html` — mirrors VDS `ShowFileForm`: `activePreviewers` (`Map`), `createPreviewer(container, filePath, index)` with `switch (ext)` (`xlsx`/`xls` -> `RSpreadsheetViewer.init(container, previewOptions['excel'])`, `docx` -> untouched `jsPreviewDocx`), `preview(blob).then(...)`, `resize`, `destroy`, and plain-HTTP clipboard verification.
+- `/xlsx-file-edit-form.html` — mirrors VDS `XlsxFileEditForm`: `activeEditors` (`Map`), `#editor-container-${index}`, Bootstrap `.nav-tabs` multi-tab editing (`display: none` when inactive), `initSpreadsheet(index, arrayBuffer)`, async `getExcelBlob(index)` (distinguishing `null` empty vs `SaveCancelledError` via `RSpreadsheetEditor.isSaveCancelled`), and all 7 VDS functions (`saveToLocal` saving to VDS first then downloading, `saveToVds`, `saveCurrentFileToVds(callback)`, `hasUnsavedChanges`, `retryLoad`, `onReplaceFileSelect`, `beforeDestroy`), plus mock `ys.msgWarning`/`ys.msgError`/`ys.msgSuccess`.
 
 ## Run Locally (LAN Plain HTTP)
-
-1. Install workspace dependencies (provides local `jquery@2.1.4`, `bootstrap@3.3.7`, and `vue@2.7.14` in `e2e/node_modules`) and build the embed bundle:
 
 ```bash
 pnpm install
 pnpm build:embed
-```
-
-2. Start the mock server (auto-binds to your machine's non-localhost LAN IPv4 address so `window.isSecureContext === false`):
-
-```bash
 node examples/vds-mock/server.mjs
 ```
 

@@ -46,8 +46,8 @@ use crate::xlsx::metadata::{
 };
 use crate::xlsx::prefix::ensure_openxml_formula_prefixes;
 use crate::xlsx::reader::{
-    parse_a1_range_or_cell, parse_workbook_sheet_decls, px_to_excel_col_width, px_to_points,
-    rels_path_for,
+    parse_a1_range_or_cell, parse_workbook_sheet_decls_and_ext_refs, px_to_excel_col_width,
+    px_to_points, rels_path_for,
 };
 use crate::xlsx::styles::{ExportDxf, write_styles_xml_with_export_dxfs, write_underline_tag};
 use crate::xlsx::xml_util::{
@@ -365,7 +365,7 @@ fn load_or_fallback_roundtrip_sidecar(
         return Ok(RoundtripSidecar::default());
     };
 
-    let decls = parse_workbook_sheet_decls(raw_wb_xml)?;
+    let (decls, external_ref_rids) = parse_workbook_sheet_decls_and_ext_refs(raw_wb_xml)?;
     let rel_by_id: HashMap<&str, &OpcRelationship> = preserved_wb_rels
         .iter()
         .map(|r| (r.id.as_str(), r))
@@ -420,6 +420,8 @@ fn load_or_fallback_roundtrip_sidecar(
         xf0_style: None,
         tabs,
         cell_meta: Vec::new(),
+        sheet_protections: Vec::new(),
+        external_ref_rids,
         unsupported: UnsupportedContentReport::default(),
     })
 }
@@ -705,6 +707,11 @@ pub fn write_xlsx_bytes_with_xf0(
             .insert((cm.row_id, cm.col_id), *cm);
     }
 
+    let mut sheet_protections_by_sheet: HashMap<SheetId, &str> = HashMap::new();
+    for (sid, raw_xml) in &sidecar.sheet_protections {
+        sheet_protections_by_sheet.insert(*sid, raw_xml.as_str());
+    }
+
     // 5. Plan comments & worksheet `.rels` ahead of time so `[Content_Types].xml` can be built
     //    before streaming multi-megabyte worksheet XML directly into the ZIP DEFLATE writer.
     let mut comment_parts: BTreeMap<String, Vec<u8>> = BTreeMap::new();
@@ -822,7 +829,14 @@ pub fn write_xlsx_bytes_with_xf0(
     // 7. Interleave surviving/added worksheets with any preserved non-worksheet tabs (Chartsheets,
     //    Dialogsheets, Macrosheets) and build `xl/workbook.xml`.
     let final_tabs = build_final_workbook_tabs(wb, &planned_sheets, &sidecar.tabs, &orig_ws_by_sheet_id);
-    let workbook_xml = write_workbook_xml(wb, &final_tabs)?;
+    let live_wb_rel_ids: HashSet<&str> = final_wb_rels.iter().map(|r| r.id.as_str()).collect();
+    let live_ext_ref_rids: Vec<&str> = sidecar
+        .external_ref_rids
+        .iter()
+        .map(String::as_str)
+        .filter(|rid| live_wb_rel_ids.contains(rid))
+        .collect();
+    let workbook_xml = write_workbook_xml(wb, &final_tabs, &live_ext_ref_rids)?;
 
     // 8. Build or merge `[Content_Types].xml` preserving 100% of unknown `<Default>` and `<Override>` entries!
     let has_vba_project =
@@ -906,6 +920,7 @@ pub fn write_xlsx_bytes_with_xf0(
         let (ref sh_rels_path, ref existing_sh_rels, comment_rels_changed) =
             planned_sheet_rels[idx];
         let sh_cell_meta = cell_meta_by_sheet.get(&sh.id);
+        let sh_protection = sheet_protections_by_sheet.get(&sh.id).copied();
 
         let entry_writer = opc.begin_stream_entry(&plan.zip_path, ZipCompression::Deflate)?;
         let mut buf_writer = BufWriter::with_capacity(64 * 1024, entry_writer);
@@ -920,6 +935,7 @@ pub fn write_xlsx_bytes_with_xf0(
             &resolved_formulas,
             xldapr_cm_idx,
             sh_cell_meta,
+            sh_protection,
             &mut sst_builder,
         )?;
         let entry_writer = buf_writer
@@ -1199,7 +1215,11 @@ fn collect_workbook_dxfs(wb: &Workbook) -> CollectedWorkbookDxfs {
     (dxfs, rule_to_dxf, filter_to_dxf)
 }
 
-fn write_workbook_xml(wb: &Workbook, final_tabs: &[FinalWorkbookTab]) -> Result<Vec<u8>, IoError> {
+fn write_workbook_xml(
+    wb: &Workbook,
+    final_tabs: &[FinalWorkbookTab],
+    external_ref_rids: &[&str],
+) -> Result<Vec<u8>, IoError> {
     let mut sheet_id_to_tab_idx: HashMap<SheetId, usize> = HashMap::with_capacity(wb.sheets.len());
     for (tab_idx, tab) in final_tabs.iter().enumerate() {
         if let FinalWorkbookTab::Worksheet { sheet_idx, .. } = tab {
@@ -1309,6 +1329,23 @@ fn write_workbook_xml(wb: &Workbook, final_tabs: &[FinalWorkbookTab]) -> Result<
     writer
         .write_event(Event::End(BytesEnd::new("sheets")))
         .map_err(|e| IoError::Xml(e.to_string()))?;
+
+    // `<externalReferences>` (strict ECMA-376 position: immediately after `</sheets>`, before `<definedNames>`!)
+    if !external_ref_rids.is_empty() {
+        writer
+            .write_event(Event::Start(BytesStart::new("externalReferences")))
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+        for rid in external_ref_rids {
+            let mut ext_ref = BytesStart::new("externalReference");
+            ext_ref.push_attribute(("r:id", *rid));
+            writer
+                .write_event(Event::Empty(ext_ref))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+        }
+        writer
+            .write_event(Event::End(BytesEnd::new("externalReferences")))
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+    }
 
     // `<definedNames>`
     let all_dns = collect_export_defined_names(wb, &sheet_id_to_tab_idx);
@@ -1496,6 +1533,7 @@ fn write_worksheet_xml_to<W: Write>(
     resolved_formulas: &HashMap<CellCoord, FormulaExport>,
     xldapr_cm_idx: Option<u32>,
     sh_cell_meta: Option<&HashMap<(RowId, ColId), PreservedCellMeta>>,
+    sheet_protection_xml: Option<&str>,
     sst_builder: &mut SharedStringsBuilder,
 ) -> Result<SheetRelsUpdate, IoError> {
     let sheet_idx = wb
@@ -1675,6 +1713,14 @@ fn write_worksheet_xml_to<W: Write>(
         sst_builder,
         &mut hyperlinks_to_write,
     )?;
+
+    // 6b. `<sheetProtection>` (strict ECMA-376 position: immediately after `</sheetData>`, before `<autoFilter>`!)
+    if let Some(raw_prot) = sheet_protection_xml {
+        writer
+            .get_mut()
+            .write_all(raw_prot.as_bytes())
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+    }
 
     // 7. `<autoFilter>`
     if let Some(ref af) = sh.auto_filter {

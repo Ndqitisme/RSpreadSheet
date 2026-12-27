@@ -133,6 +133,10 @@ fn detach_ast_strings_inner(wb: &Workbook, root: &ExprAst, clear_witnesses: bool
                     },
                 }),
                 ExprAst::NameRef(s) => vals.push(ExprAst::NameRef(s.clone())),
+                ExprAst::ExternalName { sheet, name } => vals.push(ExprAst::ExternalName {
+                    sheet: sheet.clone(),
+                    name: name.clone(),
+                }),
                 ExprAst::UnaryOp { op, expr } => {
                     tasks.push(MapTask::BuildUnary(*op));
                     tasks.push(MapTask::Visit(expr));
@@ -290,6 +294,13 @@ pub fn encode_anchored_formula(wb: &Workbook, root: &ExprAst) -> String {
                 encode_bound_axis(&mut out, c2);
             }
             ExprAst::NameRef(name) => push_len_prefixed_str(&mut out, 'M', name),
+            ExprAst::ExternalName { sheet, name } => {
+                out.push('Q');
+                encode_bound_sheet(&mut out, sheet);
+                push_dec_usize(&mut out, name.len());
+                out.push(':');
+                out.push_str(name);
+            }
             ExprAst::UnaryOp { op, expr } => {
                 out.push('U');
                 out.push(encode_unary_op(*op));
@@ -350,6 +361,7 @@ fn encode_bound_sheet(out: &mut String, sheet: &BoundSheet) {
             out.push(';');
         }
         BoundSheet::Named(name) => push_len_prefixed_str(out, 'n', name),
+        BoundSheet::External(raw) => push_len_prefixed_str(out, 'e', raw),
     }
 }
 
@@ -585,6 +597,11 @@ impl<'a> Decoder<'a> {
                 consume_budget(remaining_str_bytes, name.len())?;
                 Some(BoundSheet::Named(name.into()))
             }
+            b'e' => {
+                let raw = self.read_len_prefixed_str()?;
+                consume_budget(remaining_str_bytes, raw.len())?;
+                Some(BoundSheet::External(raw.into()))
+            }
             _ => None,
         }
     }
@@ -761,6 +778,15 @@ pub fn decode_anchored_formula(encoded: &str) -> Option<ExprAst> {
                         consume_budget(&mut remaining_str_bytes, name.len())?;
                         vals.push(ExprAst::NameRef(name.into()));
                     }
+                    b'Q' => {
+                        let sheet = dec.read_bound_sheet(&mut remaining_str_bytes)?;
+                        let name = dec.read_len_prefixed_str()?;
+                        consume_budget(&mut remaining_str_bytes, name.len())?;
+                        vals.push(ExprAst::ExternalName {
+                            sheet,
+                            name: name.into(),
+                        });
+                    }
                     b'U' => {
                         let op = decode_unary_op(dec.next_byte()?)?;
                         let next_pending = pending_parse_nodes.checked_add(1)?;
@@ -876,6 +902,7 @@ fn resolve_target_sheet_id(wb: &Workbook, owner_sheet: SheetId, sheet: &BoundShe
         BoundSheet::Current => Some(owner_sheet),
         BoundSheet::Local(sid) => wb.sheet(*sid).map(|s| s.id),
         BoundSheet::Named(name) => wb.sheet_id_by_name(name),
+        BoundSheet::External(_) => None,
     }
 }
 
@@ -2173,6 +2200,10 @@ impl<'a> CollabProjectionCtx<'a> {
                         });
                     }
                     ExprAst::NameRef(s) => vals.push(ExprAst::NameRef(s.clone())),
+                    ExprAst::ExternalName { sheet, name } => vals.push(ExprAst::ExternalName {
+                        sheet: sheet.clone(),
+                        name: name.clone(),
+                    }),
                     ExprAst::UnaryOp { op, expr } => {
                         tasks.push(MapTask::BuildUnary(*op));
                         tasks.push(MapTask::Visit(expr));
@@ -2306,6 +2337,10 @@ pub fn project_anchored_ast(
                         });
                     }
                     ExprAst::NameRef(s) => vals.push(ExprAst::NameRef(s.clone())),
+                    ExprAst::ExternalName { sheet, name } => vals.push(ExprAst::ExternalName {
+                        sheet: sheet.clone(),
+                        name: name.clone(),
+                    }),
                     ExprAst::UnaryOp { op, expr } => {
                         tasks.push(MapTask::BuildUnary(*op));
                         tasks.push(MapTask::Visit(expr));

@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { describe, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -7,12 +9,15 @@ import vm from 'node:vm';
 import zlib from 'node:zlib';
 
 import {
+  SaveCancelledError,
   init,
   initEditorWasm,
+  isSaveCancelled,
   isWasmTrapError,
   registerEditorPkgLoader,
   resetEditorWasmRuntime,
 } from '../dist/index.js';
+import { readGitVersionInfo } from '../../../scripts/build-embed.mjs';
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(THIS_DIR, '..', '..', '..');
@@ -68,8 +73,54 @@ function buildStoredZip(entries) {
   return new Uint8Array(Buffer.concat([...localChunks, ...centralChunks, eocd]));
 }
 
-function makeSampleXlsx(label = 'Hello', amount = 42, withProtection = false) {
-  const prot = withProtection ? '<sheetProtection sheet="1"/>' : '';
+function extractZipEntryText(zipBytes, targetName) {
+  const buf = Buffer.from(zipBytes);
+  // Locate End of Central Directory (0x06054b50)
+  let eocdOffset = -1;
+  for (let i = buf.length - 22; i >= Math.max(0, buf.length - 65557); i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset < 0) return null;
+  const cdSize = buf.readUInt32LE(eocdOffset + 12);
+  const cdOffset = buf.readUInt32LE(eocdOffset + 16);
+  let pos = cdOffset;
+  const end = cdOffset + cdSize;
+  while (pos + 46 <= end) {
+    if (buf.readUInt32LE(pos) !== 0x02014b50) break;
+    const method = buf.readUInt16LE(pos + 10);
+    const compSize = buf.readUInt32LE(pos + 20);
+    const nameLen = buf.readUInt16LE(pos + 28);
+    const extraLen = buf.readUInt16LE(pos + 30);
+    const commentLen = buf.readUInt16LE(pos + 32);
+    const localHeaderOffset = buf.readUInt32LE(pos + 42);
+    const name = buf.toString('utf8', pos + 46, pos + 46 + nameLen);
+    if (name === targetName) {
+      const localNameLen = buf.readUInt16LE(localHeaderOffset + 26);
+      const localExtraLen = buf.readUInt16LE(localHeaderOffset + 28);
+      const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
+      const compData = buf.subarray(dataStart, dataStart + compSize);
+      const raw = method === 0 ? compData : zlib.inflateRawSync(compData);
+      return raw.toString('utf8');
+    }
+    pos += 46 + nameLen + extraLen + commentLen;
+  }
+  return null;
+}
+
+function makeSampleXlsx(label = 'Hello', amount = 42, withProtection = false, extra = {}) {
+  const prot = withProtection || extra.sheetProtection ? '<sheetProtection sheet="1"/>' : '';
+  const extFormula = extra.externalFormula
+    ? '<c r="D1"><f>[1]Sheet1!A1</f><v>99</v></c>'
+    : '';
+  const controls = extra.controls
+    ? '<controls><control shapeId="1025" r:id="rId2" name="Button 1"/></controls>'
+    : '';
+  const oleObjects = extra.oleObjects
+    ? '<oleObjects><oleObject progId="Package" shapeId="1026" r:id="rId3"/></oleObjects>'
+    : '';
   return buildStoredZip([
     [
       '[Content_Types].xml',
@@ -105,15 +156,18 @@ function makeSampleXlsx(label = 'Hello', amount = 42, withProtection = false) {
     [
       'xl/worksheets/sheet1.xml',
       `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
   <sheetData>
     <row r="1">
       <c r="A1" t="inlineStr"><is><t>${label}</t></is></c>
       <c r="B1"><v>${amount}</v></c>
       <c r="C1"><f>B1*2</f><v>${amount * 2}</v></c>
+      ${extFormula}
     </row>
   </sheetData>
   ${prot}
+  ${controls}
+  ${oleObjects}
 </worksheet>`,
     ],
   ]);
@@ -138,6 +192,8 @@ function installMinimalEditorDom() {
       this.listeners = new Map();
       this.ownerDocument = doc;
       this._backend = null;
+      this.confirmCalls = [];
+      this.nextConfirmChoice = 'cancel';
     }
     setAttribute(k, v) {
       this.attrs.set(k, String(v));
@@ -191,6 +247,10 @@ function installMinimalEditorDom() {
     }
     clearUnsupportedContent() {
       this._backend.clearUnsupportedContent();
+    }
+    async confirmOverwriteSave(opts) {
+      this.confirmCalls.push(opts);
+      return this.nextConfirmChoice;
     }
     clearErrorMessage() {}
     showErrorMessage() {}
@@ -265,7 +325,7 @@ describe('@rspreadsheet/embed — RSpreadsheetEditor API, multi-instance, lazy .
       const gzWasm = new Uint8Array(zlib.gzipSync(rawWasm, { level: 9 }));
 
       let xlsCalls = 0;
-      const sample1 = makeSampleXlsx('Alpha', 10, true);
+      const sample1 = makeSampleXlsx('Alpha', 10, false, { controls: true });
       const sample2 = makeSampleXlsx('Beta', 25, false);
       const sample3 = makeSampleXlsx('Gamma', 50, false);
 
@@ -284,6 +344,7 @@ describe('@rspreadsheet/embed — RSpreadsheetEditor API, multi-instance, lazy .
           return sample1;
         },
         onChange: (ev) => changes1.push(ev),
+        onSaveWarning: (ev) => ev.proceed(),
       });
       const ed2 = init(h2, { locale: 'vi-VN', wasmUrl: gzWasm });
       const ed3 = init(h3, { locale: 'en-US', wasmUrl: gzWasm });
@@ -301,7 +362,7 @@ describe('@rspreadsheet/embed — RSpreadsheetEditor API, multi-instance, lazy .
       assert.equal(ed1.isDirty(), false);
       assert.equal(ed2.isDirty(), false);
       assert.equal(ed1.getUnsupportedContent().hasUnsupported, true);
-      assert.deepEqual(ed1.getUnsupportedContent().protectedSheets, ['Sheet1']);
+      assert.equal(ed1.getUnsupportedContent().controlCount, 1);
 
       // Edit ed1 & ed3 independently
       const el1 = ed1.getElement();
@@ -347,6 +408,196 @@ describe('@rspreadsheet/embed — RSpreadsheetEditor API, multi-instance, lazy .
       ed1.destroy(); // idempotent
     } finally {
       dom.cleanup();
+    }
+  });
+
+  test('A1 + B3: sheetProtection & external formulas preserve with 0 warnings; controls & oleObjects warn cleanly', async () => {
+    const dom = installMinimalEditorDom();
+    try {
+      resetEditorWasmRuntime();
+      registerEditorPkgLoader(loadRawGlueWithReset);
+      const rawWasm = new Uint8Array(fs.readFileSync(path.join(WASM_PKG_DIR, 'rspreadsheet_wasm_bg.wasm')));
+
+      // Case 1 (B3): sheetProtection + [1]Sheet1!A1 ONLY -> preserved on save with hasUnsupported === false & 0 warnings!
+      const warnings1 = [];
+      const errors1 = [];
+      const h1 = dom.createHost();
+      const ed1 = init(h1, {
+        locale: 'zh-CN',
+        wasmUrl: rawWasm,
+        onSaveWarning: (ev) => {
+          warnings1.push(ev);
+          ev.cancel();
+        },
+        onError: (err) => errors1.push(err),
+      });
+      await ed1.load(makeSampleXlsx('ProtExt', 10, true, { externalFormula: true }));
+      const rep1 = ed1.getUnsupportedContent();
+      assert.equal(rep1.hasUnsupported, false, 'sheetProtection + external formula must NOT flag unsupported');
+      assert.deepEqual(rep1.protectedSheets, []);
+      assert.equal(rep1.externalFormulaCount, 0);
+
+      const savedBytes1 = await ed1.saveBytes();
+      const savedBlob1 = await ed1.saveBlob();
+      assert.ok(savedBytes1.byteLength > 200);
+      assert.ok(savedBlob1.size > 200);
+      assert.equal(warnings1.length, 0, 'saveBytes/saveBlob must fire 0 warnings when only preserved features exist');
+      assert.equal(ed1.getElement().confirmCalls.length, 0);
+      assert.equal(errors1.length, 0);
+
+      // Verify both <sheetProtection .../> AND [1]Sheet1!A1 formula are genuinely preserved in saved XML!
+      const savedSheetXml = extractZipEntryText(savedBytes1, 'xl/worksheets/sheet1.xml');
+      assert.ok(savedSheetXml && savedSheetXml.includes('<sheetProtection'), 'saved XML must preserve <sheetProtection>');
+      assert.ok(savedSheetXml && savedSheetXml.includes('[1]Sheet1!A1'), 'saved XML must preserve [1]Sheet1!A1');
+      ed1.destroy();
+
+      // Case 2 (A1 + B3): <controls> + <oleObjects> MUST still flag hasUnsupported === true and run full warning/cancel flow!
+      const warnings2 = [];
+      const errors2 = [];
+      const h2 = dom.createHost();
+      const ed2 = init(h2, {
+        locale: 'vi-VN',
+        wasmUrl: rawWasm,
+        onError: (err) => errors2.push(err),
+      });
+      await ed2.load(makeSampleXlsx('CtrlOle', 20, false, { controls: true, oleObjects: true }));
+      const rep2 = ed2.getUnsupportedContent();
+      assert.equal(rep2.hasUnsupported, true);
+      assert.deepEqual(rep2.protectedSheets, []);
+      assert.equal(rep2.externalFormulaCount, 0);
+      assert.equal(rep2.controlCount, 1);
+      assert.equal(rep2.oleObjectCount, 1);
+
+      // 2a. Sync host cancel via ev.cancel() -> SaveCancelledError, 0 built-in dialogs, 0 onError!
+      const syncWarnings = [];
+      const unsubSync = ed2.on('saveWarning', (ev) => {
+        syncWarnings.push(ev);
+        ev.cancel();
+      });
+      await assert.rejects(
+        () => ed2.saveBytes(),
+        (err) =>
+          err instanceof SaveCancelledError &&
+          isSaveCancelled(err) === true &&
+          err.code === 'SAVE_CANCELLED' &&
+          err.cancelled === true &&
+          err.reason === 'cancel' &&
+          err.report.hasUnsupported === true,
+      );
+      assert.equal(syncWarnings.length, 1);
+      assert.equal(syncWarnings[0].items.length, 2, 'only controls + oleObjects bullets should appear');
+      assert.equal(ed2.getElement().confirmCalls.length, 0, 'host cancel must suppress built-in dialog');
+      assert.equal(errors2.length, 0, 'Cancelling save warning must NOT emit onError');
+      assert.equal(isSaveCancelled(new Error('network down')), false);
+      unsubSync();
+
+      // 2b. Built-in dialog (no onSaveWarning, no onSaveAs) -> showSaveAs MUST be false!
+      ed2.getElement().nextConfirmChoice = 'cancel';
+      await assert.rejects(
+        () => ed2.saveBlob(),
+        (err) => isSaveCancelled(err) && err.reason === 'cancel',
+      );
+      assert.equal(ed2.getElement().confirmCalls.length, 1);
+      assert.equal(ed2.getElement().confirmCalls[0].showSaveAs, false);
+      assert.equal(errors2.length, 0);
+
+      // 2c. Built-in dialog Continue -> exports valid Blob!
+      ed2.getElement().nextConfirmChoice = 'continue';
+      const continuedBlob = await ed2.saveBlob();
+      assert.ok(continuedBlob.size > 200);
+      assert.equal(ed2.getElement().confirmCalls.length, 2);
+
+      // 2d. Async host confirmation via ev.respondWith(Promise.resolve(false)) -> cancels without built-in dialog
+      const unsubAsyncCancel = ed2.on('saveWarning', (ev) => {
+        warnings2.push(ev);
+        ev.respondWith(Promise.resolve(false));
+      });
+      await assert.rejects(() => ed2.saveBlob(), (err) => isSaveCancelled(err));
+      assert.equal(warnings2.length, 1);
+      assert.equal(ed2.getElement().confirmCalls.length, 2, 'respondWith must suppress built-in dialog');
+      unsubAsyncCancel();
+
+      // 2e. Async host confirmation via ev.respondWith(Promise.resolve(true)) -> saves cleanly!
+      const unsubAsyncProceed = ed2.on('saveWarning', (ev) => {
+        ev.respondWith(Promise.resolve(true));
+      });
+      const asyncBlob = await ed2.saveBlob();
+      assert.ok(asyncBlob.size > 200);
+      unsubAsyncProceed();
+
+      // 2f. skipWarning: true bypasses prompt
+      const skippedBytes = await ed2.saveBytes({ skipWarning: true });
+      assert.ok(skippedBytes.byteLength > 200);
+      assert.equal(ed2.getElement().confirmCalls.length, 2);
+      ed2.destroy();
+
+      // Case 3: Host provides onSaveAs -> built-in dialog receives showSaveAs: true, invokes onSaveAs(blob), and cancels overwrite!
+      let saveAsReceived = null;
+      const h3 = dom.createHost();
+      const ed3 = init(h3, {
+        locale: 'en-US',
+        wasmUrl: rawWasm,
+        onSaveAs: async (blob, report) => {
+          saveAsReceived = { size: blob.size, controls: report.controlCount };
+        },
+      });
+      await ed3.load(makeSampleXlsx('SaveAsCase', 30, false, { controls: true }));
+      ed3.getElement().nextConfirmChoice = 'save-as';
+      await assert.rejects(
+        () => ed3.saveBlob(),
+        (err) => isSaveCancelled(err) && err.reason === 'save-as',
+      );
+      assert.equal(ed3.getElement().confirmCalls[0].showSaveAs, true);
+      assert.ok(saveAsReceived && saveAsReceived.size > 200 && saveAsReceived.controls === 1);
+      ed3.destroy();
+
+      // Case 4: Clean workbook (no unsupported content) -> zero warnings, saves immediately
+      const h4 = dom.createHost();
+      let cleanWarnCount = 0;
+      const ed4 = init(h4, {
+        locale: 'en-US',
+        wasmUrl: rawWasm,
+        onSaveWarning: () => {
+          cleanWarnCount += 1;
+        },
+      });
+      await ed4.load(makeSampleXlsx('Clean', 40, false));
+      const cleanBlob = await ed4.saveBlob();
+      assert.ok(cleanBlob.size > 200);
+      assert.equal(cleanWarnCount, 0);
+      assert.equal(ed4.getElement().confirmCalls.length, 0);
+      ed4.destroy();
+    } finally {
+      dom.cleanup();
+    }
+  });
+
+  test('A4: readGitVersionInfo distinguishes clean vs dirty git worktrees', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rs-embed-git-'));
+    try {
+      const git = (...args) => {
+        const res = spawnSync('git', args, { cwd: tmpDir, encoding: 'utf8' });
+        assert.equal(res.status, 0, `git ${args.join(' ')} failed: ${res.stderr}`);
+      };
+      git('init');
+      git('config', 'user.email', 'test@example.com');
+      git('config', 'user.name', 'Test User');
+      fs.writeFileSync(path.join(tmpDir, 'file.txt'), 'initial\n', 'utf8');
+      git('add', 'file.txt');
+      git('commit', '-m', 'init');
+
+      const cleanInfo = readGitVersionInfo(tmpDir);
+      assert.equal(cleanInfo.gitDirty, false);
+      assert.match(cleanInfo.gitCommit, /^[0-9a-f]{7,}$/);
+      assert.ok(!cleanInfo.gitCommit.endsWith('-dirty'));
+
+      // Make tree dirty via modification
+      fs.writeFileSync(path.join(tmpDir, 'file.txt'), 'modified\n', 'utf8');
+      const dirtyInfo = readGitVersionInfo(tmpDir);
+      assert.equal(dirtyInfo.gitDirty, true);
+      assert.equal(dirtyInfo.gitCommit, `${cleanInfo.gitCommit}-dirty`);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 
@@ -477,11 +728,32 @@ describe('@rspreadsheet/embed — RSpreadsheetEditor API, multi-instance, lazy .
     }
   });
 
-  test('packages/embed/dist/rspreadsheet-editor.iife.js executes cleanly in isolated VM sandbox', () => {
-    const distIife = path.join(REPO_ROOT, 'packages', 'embed', 'dist', 'rspreadsheet-editor.iife.js');
+  test('A3: packages/embed/dist is 100% self-contained and executes cleanly in isolated VM sandbox', () => {
+    const embedPkgDir = path.join(REPO_ROOT, 'packages', 'embed');
+    const distDir = path.join(embedPkgDir, 'dist');
+    const distVersionFile = path.join(distDir, 'VERSION.json');
+    assert.ok(fs.existsSync(distVersionFile), 'packages/embed/dist/VERSION.json must exist');
+    assert.ok(fs.existsSync(path.join(embedPkgDir, 'LICENSE-MIT')), 'packages/embed/LICENSE-MIT must exist');
+    assert.ok(fs.existsSync(path.join(embedPkgDir, 'LICENSE-APACHE')), 'packages/embed/LICENSE-APACHE must exist');
+    const distManifest = JSON.parse(fs.readFileSync(distVersionFile, 'utf8'));
+    assert.equal(typeof distManifest.gitDirty, 'boolean');
+    assert.equal(distManifest.entries.viewer, 'rspreadsheet-viewer.iife.js');
+    assert.equal(distManifest.entries.editor, 'rspreadsheet-editor.iife.js');
+    for (const sidecar of Object.values(distManifest.sidecars)) {
+      assert.ok(fs.existsSync(path.join(distDir, sidecar)), `Missing dist sidecar ${sidecar}`);
+      assert.match(sidecar, /\.[0-9a-f]{8}\./);
+    }
+    const distMaps = fs
+      .readdirSync(distDir, { recursive: true })
+      .map((p) => String(p))
+      .filter((p) => p.endsWith('.map'));
+    assert.equal(distMaps.length, 0, 'Zero .map files allowed in packages/embed/dist');
+
+    const distIife = path.join(distDir, 'rspreadsheet-editor.iife.js');
     assert.ok(fs.existsSync(distIife), 'packages/embed/dist/rspreadsheet-editor.iife.js must exist');
     const code = fs.readFileSync(distIife, 'utf8');
     assert.ok(!code.includes('import.meta.url'), 'Editor IIFE must not contain import.meta.url');
+    assert.ok(code.includes(distManifest.sidecars.editorWasmGz), 'Dist Editor IIFE must reference hashed .wasm.gz');
     const sandbox = {
       document: {
         currentScript: { src: 'http://192.168.1.10/lib/rspreadsheet/rspreadsheet-editor.iife.js' },
@@ -527,6 +799,10 @@ describe('@rspreadsheet/embed — RSpreadsheetEditor API, multi-instance, lazy .
     vm.runInNewContext(code, sandbox, { filename: 'rspreadsheet-editor.iife.js' });
     assert.equal(typeof sandbox.RSpreadsheetEditor?.init, 'function');
     assert.equal(typeof sandbox.RSpreadsheetEditor?.resetWasmRuntime, 'function');
+    assert.equal(typeof sandbox.RSpreadsheetEditor?.isSaveCancelled, 'function');
+    assert.equal(typeof sandbox.RSpreadsheetEditor?.SaveCancelledError, 'function');
+    const cancelled = new sandbox.RSpreadsheetEditor.SaveCancelledError('cancelled');
+    assert.equal(sandbox.RSpreadsheetEditor.isSaveCancelled(cancelled), true);
   });
 
   test('artifacts/embed/rspreadsheet/ bundle exposes RSpreadsheetViewer & RSpreadsheetEditor with 0 .map files', (t) => {

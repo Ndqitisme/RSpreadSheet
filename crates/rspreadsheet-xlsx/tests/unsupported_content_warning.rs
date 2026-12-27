@@ -1,6 +1,7 @@
-//! RED-FIRST regression tests for Bug 6: detecting unsupported `.xlsx` content on open
-//! (`sheetProtection`, external workbook formulas `[n]...`, `<controls>`, `<oleObjects>`)
-//! so overwrite save can warn the user before dropping them.
+//! Regression tests for unsupported `.xlsx` content detection on open:
+//! `<controls>` and `<oleObjects>` trigger `UnsupportedContentReport::has_unsupported() == true`,
+//! while `<sheetProtection>` and external workbook formulas (`[n]...`) are now preserved losslessly
+//! on `.xlsx` save and no longer trigger save warnings.
 
 use rspreadsheet_xlsx::{
     EmptyFormulaSource, LoadOptions, OpcArchive, OpcWriter, UnsupportedContentReport,
@@ -105,11 +106,8 @@ fn bug6_detects_sheet_protection_start_and_empty_tags() {
     let rep_stream = extract_unsupported_content(&wb_stream);
 
     assert_eq!(rep_eager, rep_stream);
-    assert!(rep_eager.has_unsupported());
-    assert_eq!(
-        rep_eager.protected_sheets,
-        vec!["Orders".to_string(), "Summary".to_string()]
-    );
+    assert!(!rep_eager.has_unsupported());
+    assert!(rep_eager.protected_sheets.is_empty());
     assert_eq!(rep_eager.external_formula_count, 0);
     assert_eq!(rep_eager.control_count, 0);
     assert_eq!(rep_eager.ole_object_count, 0);
@@ -164,12 +162,9 @@ fn bug6_detects_external_formulas_including_shared_and_ignores_string_literals()
     let rep_stream = extract_unsupported_content(&wb_stream);
 
     assert_eq!(rep_eager, rep_stream);
-    assert!(rep_eager.has_unsupported());
-    assert_eq!(rep_eager.external_formula_count, 6);
-    assert_eq!(
-        rep_eager.external_formula_sheets,
-        vec!["ExternalData".to_string()]
-    );
+    assert!(!rep_eager.has_unsupported());
+    assert_eq!(rep_eager.external_formula_count, 0);
+    assert!(rep_eager.external_formula_sheets.is_empty());
     assert!(rep_eager.protected_sheets.is_empty());
     assert_eq!(rep_eager.control_count, 0);
     assert_eq!(rep_eager.ole_object_count, 0);
@@ -258,14 +253,19 @@ fn bug6_clean_xlsx_has_no_warning_and_export_strips_sidecar_and_clear_works() {
     assert!(!rep_clean.has_unsupported());
 
     // Now verify round-trip export strips internal sidecar and clear_unsupported_content works
-    let protected = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+    let with_ctrl = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
   <sheetData><row r="1"><c r="A1"><f>[1]Other!A1</f><v>9</v></c></row></sheetData>
   <sheetProtection sheet="1"/>
+  <controls><control shapeId="1" r:id="rId1" name="Check1"/></controls>
 </worksheet>"#;
-    let prot_bytes = build_multi_sheet_xlsx(&[("Locked", protected)]);
-    let (mut wb, _) = read_xlsx_bytes(&prot_bytes, &LoadOptions::default()).unwrap();
-    assert!(extract_unsupported_content(&wb).has_unsupported());
+    let ctrl_bytes = build_multi_sheet_xlsx(&[("Locked", with_ctrl)]);
+    let (mut wb, _) = read_xlsx_bytes(&ctrl_bytes, &LoadOptions::default()).unwrap();
+    let rep = extract_unsupported_content(&wb);
+    assert!(rep.has_unsupported());
+    assert_eq!(rep.control_count, 1);
+    assert!(rep.protected_sheets.is_empty());
+    assert_eq!(rep.external_formula_count, 0);
     let xf0_before = extract_xf0_style(&wb);
 
     let saved = write_xlsx_bytes(&wb, &EmptyFormulaSource).unwrap();

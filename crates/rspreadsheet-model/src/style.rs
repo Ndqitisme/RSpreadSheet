@@ -125,6 +125,26 @@ pub struct CellBorders {
     pub left: BorderEdge,
 }
 
+/// Cell protection flags matching OpenXML `<xf><protection locked="..." hidden="..."/></xf>`.
+///
+/// Per ECMA-376 Part 1 §18.8.33, Excel defaults every cell to `locked = true, hidden = false`
+/// when worksheet protection is active.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct CellProtection {
+    pub locked: bool,
+    pub hidden: bool,
+}
+
+impl Default for CellProtection {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            locked: true,
+            hidden: false,
+        }
+    }
+}
+
 impl CellBorders {
     #[inline]
     pub const fn all(edge: BorderEdge) -> Self {
@@ -180,6 +200,9 @@ pub struct CellStyle {
     pub num_fmt_code: Option<String>,
     /// Renders cell boolean state as an interactive checkbox widget.
     pub checkbox: bool,
+    /// Optional explicit OpenXML cell `<protection locked="..." hidden="..."/>` override.
+    /// `None` represents Excel's default (`locked = true, hidden = false`).
+    pub protection: Option<CellProtection>,
 }
 
 impl Default for CellStyle {
@@ -201,6 +224,7 @@ impl Default for CellStyle {
             num_fmt_id: 0,
             num_fmt_code: None,
             checkbox: false,
+            protection: None,
         }
     }
 }
@@ -223,6 +247,7 @@ impl PartialEq for CellStyle {
             && self.num_fmt_id == other.num_fmt_id
             && self.num_fmt_code == other.num_fmt_code
             && self.checkbox == other.checkbox
+            && self.protection == other.protection
     }
 }
 
@@ -246,6 +271,7 @@ impl Hash for CellStyle {
         self.num_fmt_id.hash(state);
         self.num_fmt_code.hash(state);
         self.checkbox.hash(state);
+        self.protection.hash(state);
     }
 }
 

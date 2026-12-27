@@ -2493,6 +2493,8 @@ impl WorkbookEngine {
                         self.bound_formulas.insert(coord, rec);
                         if let Some(store) = self.wb.sheet_mut(sheet_id) {
                             store.set_formula(rid, cid, Some(fid));
+                            #[cfg(not(feature = "collab"))]
+                            store.set_value(rid, cid, CellValue::Empty);
                         }
                         #[cfg(feature = "collab")]
                         {
@@ -3492,7 +3494,12 @@ impl WorkbookEngine {
                     || self.pending_loaded_spill_ghosts.contains(&coord);
                 let has_formula =
                     view.formula.is_some() || self.bound_formulas.contains_key(&coord);
-                if is_ghost || has_formula {
+                let is_external_formula = self
+                    .bound_formulas
+                    .get(&coord)
+                    .and_then(|rec| self.calc.ast_of(rec.fid))
+                    .is_some_and(ExprAst::contains_external_workbook_ref);
+                if is_ghost || (has_formula && !is_external_formula) {
                     to_clear_val.push((rid, cid));
                 }
                 if view.formula.is_some() {

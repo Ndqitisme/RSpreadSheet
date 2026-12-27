@@ -47,8 +47,8 @@ pub use sheet::{
     SheetStore, SheetVisibility,
 };
 pub use style::{
-    BorderEdge, BorderStyle, CellBorders, CellStyle, HorizontalAlign, RichTextRun, StyleTable,
-    StyleTableError, UnderlineStyle, VerticalAlign,
+    BorderEdge, BorderStyle, CellBorders, CellProtection, CellStyle, HorizontalAlign, RichTextRun,
+    StyleTable, StyleTableError, UnderlineStyle, VerticalAlign,
 };
 pub use value::{CellError, CellValue};
 pub use workbook::{

@@ -9,7 +9,7 @@
   <script src="/vendor/jquery.min.js"></script>
   <script src="/vendor/bootstrap/js/bootstrap.min.js"></script>
   <script src="/vendor/vue.min.js"></script>
-  <!-- 单一脚本嵌入：样式已内嵌于 Shadow DOM，无需额外 CSS -->
+  <!-- 单一脚本嵌入替换旧版 /lib/x-spreadsheet/* 与 /lib/xlsx/xlsx.full.min.js -->
   <script src="/lib/rspreadsheet/rspreadsheet-editor.iife.js"></script>
   <style>
     html, body { height: 100%; margin: 0; background: #f2f4f7; }
@@ -82,6 +82,7 @@
         <strong style="margin-right: 12px; font-size: 15px;">VDS · XlsxFileEditForm 编辑</strong>
         <div class="btn-group btn-group-sm" style="margin-right: 8px;">
           <button id="btn-add-rich" type="button" class="btn btn-default" @click="openTab('/api/files/rich-edit.xlsx', '订单明细.xlsx', { fileId: 'rich-edit' })">+ 订单明细.xlsx</button>
+          <button id="btn-add-lossy" type="button" class="btn btn-default" @click="openTab('/api/files/lossy-warning.xlsx', '受保护报价单.xlsx', { fileId: 'lossy-warning' })">+ 受保护/控件.xlsx</button>
           <button id="btn-add-a" type="button" class="btn btn-default" @click="openTab('/api/files/tab-a.xlsx', '订单A.xlsx', { fileId: 'tab-a' })">+ 订单A</button>
           <button id="btn-add-b" type="button" class="btn btn-default" @click="openTab('/api/files/tab-b.xlsx', '采购B.xlsx', { fileId: 'tab-b' })">+ 采购B</button>
           <button id="btn-add-c" type="button" class="btn btn-default" @click="openTab('/api/files/tab-c.xlsx', '库存C.xlsx', { fileId: 'tab-c' })">+ 库存C</button>
@@ -89,10 +90,12 @@
           <button id="btn-add-bench" type="button" class="btn btn-info" @click="openTab('/api/files/bench-20k.xlsx', '大表20k.xlsx', { fileId: 'bench-20k' })">+ 2万行表</button>
         </div>
         <div class="btn-group btn-group-sm">
-          <button id="btn-save-vds" type="button" class="btn btn-primary" :disabled="!currentTab || saving" @click="saveCurrentFileToVds">保存到 VDS</button>
-          <button id="btn-save-local" type="button" class="btn btn-default" :disabled="!currentTab || saving" @click="saveToLocal(currentTab)">下载到本地</button>
-          <button id="btn-retry-load" type="button" class="btn btn-warning" :disabled="!currentTab" @click="retryLoad(currentTab)">重新加载</button>
+          <button id="btn-save-vds" type="button" class="btn btn-primary" :disabled="!currentTab || saving" @click="saveCurrentFileToVds()">保存到 VDS</button>
+          <button id="btn-save-local" type="button" class="btn btn-default" :disabled="!currentTab || saving" @click="saveToLocal(activeIndex)">保存到本地</button>
+          <button id="btn-replace-file" type="button" class="btn btn-default" :disabled="!currentTab" @click="triggerReplaceFile">替换文件</button>
+          <button id="btn-retry-load" type="button" class="btn btn-warning" :disabled="!currentTab" @click="retryLoad(activeIndex)">重新加载</button>
         </div>
+        <input id="replace-file-input" ref="replaceFileInput" type="file" accept=".xlsx,.xls" style="display: none;" @change="onReplaceFileSelect" />
       </div>
       <div class="pull-right" style="line-height: 30px; font-size: 12px; color: #666;">
         <span>Bootstrap 3.3.7 · jQuery {{ jqVersion }} · Vue {{ vueVersion }}</span>
@@ -102,11 +105,11 @@
 
     <div class="vds-tabs-bar">
       <ul class="nav nav-tabs" role="tablist">
-        <li v-for="tab in tabs" :key="tab.id" :class="{ active: tab.id === activeTabId }" :data-tab-id="tab.id">
-          <a href="javascript:void(0)" @click="activateTab(tab.id)">
+        <li v-for="tab in tabs" :key="tab.index" :class="{ active: tab.index === activeIndex }" :data-tab-index="tab.index">
+          <a href="javascript:void(0)" @click="activateTab(tab.index)">
             <span>{{ tab.title }}</span>
             <span v-if="tab.hasUnsavedChanges" class="vds-dirty-dot" title="有未保存更改">*</span>
-            <span class="vds-tab-close" :data-close-tab="tab.id" title="关闭标签页" @click.stop="closeTab(tab.id)">&times;</span>
+            <span class="vds-tab-close" :data-close-tab="tab.index" title="关闭标签页" @click.stop="closeTab(tab.index)">&times;</span>
           </a>
         </li>
       </ul>
@@ -116,19 +119,23 @@
       <div v-if="tabs.length === 0" class="text-center text-muted" style="padding-top: 80px;">
         请点击上方按钮打开一个或多个 Excel 标签页。
       </div>
-      <!-- 使用 v-show 对应真实 Bootstrap/Vue 的 display: none 切换 -->
+      <!-- 使用 v-show 对应真实 Bootstrap/Vue 的 display: none 切换；容器 ID 镜像 editor-container-${index} -->
       <div
         v-for="tab in tabs"
-        :key="tab.id"
-        v-show="tab.id === activeTabId"
+        :key="tab.index"
+        v-show="tab.index === activeIndex"
         class="vds-tab-pane"
-        :data-pane-id="tab.id"
+        :data-pane-index="tab.index"
       >
         <div v-if="tab.loadError" class="alert alert-danger" style="margin: 10px 14px;">
           <strong>加载失败：</strong><span>{{ tab.loadError }}</span>
-          <button type="button" class="btn btn-xs btn-default" style="margin-left: 10px;" @click="retryLoad(tab)">重试加载</button>
+          <button type="button" class="btn btn-xs btn-default" style="margin-left: 10px;" @click="retryLoad(tab.index)">重试加载</button>
         </div>
-        <div class="vds-editor-mount" :ref="'mount-' + tab.id" :data-mount-id="tab.id"></div>
+        <div
+          class="vds-editor-mount"
+          :id="'editor-container-' + tab.index"
+          :data-mount-index="tab.index"
+        ></div>
       </div>
     </div>
 
@@ -150,15 +157,23 @@
     (function () {
       'use strict';
 
-      // 关键规范：编辑器实例保存在 Vue 响应式之外的 Map 中
-      var editorInstances = new Map();
-      var nextTabSeq = 1;
+      // 镜像 VDS 轻提示工具 ys.msgWarning / ys.msgError / ys.msgSuccess（便于自动化断言）
+      var ysMessages = [];
+      window.ys = {
+        messages: ysMessages,
+        clearMessages: function () { ysMessages.length = 0; },
+        msgWarning: function (text) { ysMessages.push({ level: 'warning', text: String(text) }); },
+        msgError: function (text) { ysMessages.push({ level: 'error', text: String(text) }); },
+        msgSuccess: function (text) { ysMessages.push({ level: 'success', text: String(text) }); }
+      };
+
+      var nextTabIndex = 0;
 
       var vm = new Vue({
         el: '#edit-form-app',
         data: {
           tabs: [],
-          activeTabId: null,
+          activeIndex: -1,
           saving: false,
           statusText: '就绪',
           lastLocalBlobSize: 0,
@@ -171,12 +186,15 @@
         computed: {
           currentTab: function () {
             var self = this;
-            return this.tabs.find(function (t) { return t.id === self.activeTabId; }) || null;
+            return this.tabs.find(function (t) { return t.index === self.activeIndex; }) || null;
           }
+        },
+        created: function () {
+          // 镜像 VDS XlsxFileEditForm.activeEditors (Map，非响应式实例属性)
+          this.activeEditors = new Map();
         },
         mounted: function () {
           var self = this;
-          // 模拟宿主页 jQuery 文档级键盘监听（用于验证不劫持表格按键）
           this._onHostKeydown = function () {
             self.hostKeydownCount += 1;
           };
@@ -190,60 +208,76 @@
             });
           }
         },
+        // 真实 VDS 7 函数清单 #7：beforeDestroy()
         beforeDestroy: function () {
           $(document).off('keydown.vdsEditForm', this._onHostKeydown);
-          editorInstances.forEach(function (ed) { ed.destroy(); });
-          editorInstances.clear();
+          this.activeEditors.forEach(function (ed) { ed.destroy(); });
+          this.activeEditors.clear();
         },
         methods: {
+          findTab: function (index) {
+            return this.tabs.find(function (t) { return t.index === index; }) || null;
+          },
+
           openTab: async function (url, title, opts) {
             opts = opts || {};
+            var idx = nextTabIndex++;
             var tab = {
-              id: 'tab-' + (nextTabSeq++),
-              fileId: opts.fileId || ('file-' + nextTabSeq),
+              index: idx,
+              id: 'tab-' + idx,
+              fileId: opts.fileId || ('file-' + idx),
               url: url,
               title: title || url.split('/').pop(),
               hasUnsavedChanges: false,
               loadError: '',
               ready: false,
-              loadMs: 0
+              loadMs: 0,
+              editorOptions: opts.editorOptions || null
             };
             this.tabs.push(tab);
-            if (!opts.background || !this.activeTabId) {
-              this.activeTabId = tab.id;
+            if (!opts.background || this.activeIndex < 0) {
+              this.activeIndex = idx;
             }
             await this.$nextTick();
-            await this.initSpreadsheet(tab);
+
+            var resp = await fetch(tab.url);
+            if (!resp.ok) {
+              tab.loadError = 'HTTP ' + resp.status;
+              throw new Error('HTTP ' + resp.status);
+            }
+            var arrayBuffer = await resp.arrayBuffer();
+            await this.initSpreadsheet(idx, arrayBuffer, tab.editorOptions);
             return tab;
           },
 
-          activateTab: function (tabId) {
-            this.activeTabId = tabId;
-            var ed = editorInstances.get(tabId);
+          activateTab: function (index) {
+            this.activeIndex = index;
+            var ed = this.activeEditors.get(index);
             this.$nextTick(function () {
               if (ed && typeof ed.resize === 'function') ed.resize();
             });
           },
 
-          // 镜像 VDS XlsxFileEditForm.initSpreadsheet
-          initSpreadsheet: async function (tab) {
+          // 镜像真实 VDS initSpreadsheet(index, arrayBuffer) -> 容器 editor-container-${index}
+          initSpreadsheet: async function (index, arrayBuffer, extraOpts) {
+            var tab = this.findTab(index);
+            if (!tab) throw new Error('未知标签页索引: ' + index);
             var t0 = performance.now();
-            var mountEl = this.$refs['mount-' + tab.id];
-            if (Array.isArray(mountEl)) mountEl = mountEl[0];
-            if (!mountEl) throw new Error('未找到标签页挂载节点: ' + tab.id);
 
-            var existing = editorInstances.get(tab.id);
+            await this.$nextTick();
+            var container = document.getElementById('editor-container-' + index);
+            if (!container) throw new Error('未找到容器 editor-container-' + index);
+
+            var existing = this.activeEditors.get(index);
             if (existing) {
               existing.destroy();
-              editorInstances.delete(tab.id);
+              this.activeEditors.delete(index);
             }
-            mountEl.innerHTML = '';
+            container.innerHTML = '';
 
-            var editor = window.RSpreadsheetEditor.init(mountEl, {
-              locale: 'zh-CN',
-              theme: 'light'
-            });
-            editorInstances.set(tab.id, editor);
+            var initOpts = Object.assign({ locale: 'zh-CN', theme: 'light' }, extraOpts || {});
+            var editor = window.RSpreadsheetEditor.init(container, initOpts);
+            this.activeEditors.set(index, editor);
 
             editor.on('change', function () {
               tab.hasUnsavedChanges = editor.isDirty();
@@ -255,10 +289,7 @@
             try {
               tab.loadError = '';
               this.statusText = '正在加载 ' + tab.title + '...';
-              var resp = await fetch(tab.url);
-              if (!resp.ok) throw new Error('HTTP ' + resp.status);
-              var blob = await resp.blob();
-              await editor.load(blob);
+              await editor.load(arrayBuffer);
               tab.hasUnsavedChanges = editor.isDirty();
               tab.ready = true;
               tab.loadMs = Math.round(performance.now() - t0);
@@ -270,52 +301,43 @@
             }
           },
 
-          retryLoad: async function (tab) {
-            if (!tab) return;
-            await this.initSpreadsheet(tab);
+          // 同步 -> 异步 getExcelBlob(index)：
+          // - 仅当无编辑器/未加载时返回 null（保留 ys.msgWarning('表格数据为空')）
+          // - 用户在保存警告框点取消时抛出 SaveCancelledError，绝不返回 null
+          getExcelBlob: async function (index, saveOpts) {
+            var targetIdx = index !== undefined ? index : this.activeIndex;
+            var editor = this.activeEditors.get(targetIdx);
+            var tab = this.findTab(targetIdx);
+            if (!editor || !tab || !tab.ready) return null;
+            return await editor.saveBlob(saveOpts);
           },
 
-          // 同步 -> 异步 getExcelBlob
-          getExcelBlob: async function (tab) {
-            var target = tab || this.currentTab;
-            if (!target) throw new Error('当前无活动标签页');
-            var editor = editorInstances.get(target.id);
-            if (!editor) throw new Error('编辑器未就绪');
-            return await editor.saveBlob();
-          },
-
-          // 调用方 1：saveToLocal（必须 await）
-          saveToLocal: async function (tab, opts) {
-            var target = tab || this.currentTab;
-            if (!target) return null;
+          // 真实 VDS 7 函数清单 #2：saveToVds(index)
+          saveToVds: async function (index) {
+            var targetIdx = index !== undefined ? index : this.activeIndex;
+            var target = this.findTab(targetIdx);
             this.saving = true;
             try {
-              var blob = await this.getExcelBlob(target);
-              this.lastLocalBlobSize = blob.size;
-              this.statusText = '已生成本地文件 ' + target.title + '（' + blob.size + ' 字节）';
-              if (!opts || !opts.skipDownload) {
-                var dlUrl = URL.createObjectURL(blob);
-                var a = document.createElement('a');
-                a.href = dlUrl;
-                a.download = target.title.replace(/\.xls$/i, '.xlsx');
-                document.body.appendChild(a);
-                a.click();
-                a.remove();
-                setTimeout(function () { URL.revokeObjectURL(dlUrl); }, 1000);
+              var blob;
+              try {
+                blob = await this.getExcelBlob(targetIdx);
+              } catch (err) {
+                if (window.RSpreadsheetEditor.isSaveCancelled(err)) {
+                  this.statusText = '用户已取消保存';
+                  return { ok: false, cancelled: true, reason: err.reason || 'cancel' };
+                }
+                var msg = (err && err.message) ? err.message : '导出表格失败';
+                window.ys.msgError(msg);
+                this.statusText = '保存失败：' + msg;
+                return { ok: false, cancelled: false, error: msg };
               }
-              return blob;
-            } finally {
-              this.saving = false;
-            }
-          },
 
-          // 调用方 2：saveToVds（必须 await）
-          saveToVds: async function (tab) {
-            var target = tab || this.currentTab;
-            if (!target) return null;
-            this.saving = true;
-            try {
-              var blob = await this.getExcelBlob(target);
+              if (!blob) {
+                window.ys.msgWarning('表格数据为空');
+                this.statusText = '表格数据为空';
+                return { ok: false, cancelled: false, empty: true };
+              }
+
               var resp = await fetch('/api/vds/save?id=' + encodeURIComponent(target.fileId), {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' },
@@ -323,54 +345,138 @@
               });
               if (!resp.ok) throw new Error('VDS 保存失败: HTTP ' + resp.status);
               var result = await resp.json();
-              var editor = editorInstances.get(target.id);
+              var editor = this.activeEditors.get(targetIdx);
               if (editor) editor.markSaved();
               target.hasUnsavedChanges = editor ? editor.isDirty() : false;
               this.lastVdsSaveResult = result;
+              window.ys.msgSuccess('保存成功');
               this.statusText = '已保存到 VDS（' + target.fileId + '，' + result.bytes + ' 字节）';
-              return result;
+              return { ok: true, cancelled: false, blob: blob, result: result };
             } finally {
               this.saving = false;
             }
           },
 
-          // 调用方 3：saveCurrentFileToVds（必须 await）
-          saveCurrentFileToVds: async function () {
-            if (!this.currentTab) return null;
-            return await this.saveToVds(this.currentTab);
+          // 真实 VDS 7 函数清单 #1：saveToLocal(index) — 先保存到 VDS，再下载到本地！
+          saveToLocal: async function (index, opts) {
+            var targetIdx = index !== undefined ? index : this.activeIndex;
+            var target = this.findTab(targetIdx);
+            if (!target) return { ok: false, cancelled: false };
+
+            var res = await this.saveToVds(targetIdx);
+            if (!res || !res.ok || !res.blob) {
+              return res;
+            }
+
+            this.lastLocalBlobSize = res.blob.size;
+            this.statusText = '已保存 VDS 并导出本地文件 ' + target.title + '（' + res.blob.size + ' 字节）';
+            if (!opts || !opts.skipDownload) {
+              var dlUrl = URL.createObjectURL(res.blob);
+              var a = document.createElement('a');
+              a.href = dlUrl;
+              a.download = target.title.replace(/\.xls$/i, '.xlsx');
+              document.body.appendChild(a);
+              a.click();
+              a.remove();
+              setTimeout(function () { URL.revokeObjectURL(dlUrl); }, 1000);
+            }
+            return res;
           },
 
-          closeTab: function (tabId) {
-            var idx = this.tabs.findIndex(function (t) { return t.id === tabId; });
-            if (idx === -1) return;
-            var editor = editorInstances.get(tabId);
+          // 真实 VDS 7 函数清单 #3：saveCurrentFileToVds(callback) — 保留 callback 参数！
+          saveCurrentFileToVds: async function (callback) {
+            if (this.activeIndex < 0) {
+              if (typeof callback === 'function') callback(false, { ok: false, empty: true });
+              return null;
+            }
+            var res = await this.saveToVds(this.activeIndex);
+            if (typeof callback === 'function') {
+              callback(Boolean(res && res.ok), res);
+            }
+            return res;
+          },
+
+          // 真实 VDS 7 函数清单 #4：hasUnsavedChanges()
+          hasUnsavedChanges: function () {
+            var dirty = false;
+            this.activeEditors.forEach(function (ed) {
+              if (ed && typeof ed.isDirty === 'function' && ed.isDirty()) dirty = true;
+            });
+            return dirty;
+          },
+
+          // 真实 VDS 7 函数清单 #5：retryLoad(index)
+          retryLoad: async function (index) {
+            var targetIdx = index !== undefined ? index : this.activeIndex;
+            var tab = this.findTab(targetIdx);
+            if (!tab) return;
+            var resp = await fetch(tab.url);
+            if (!resp.ok) throw new Error('HTTP ' + resp.status);
+            var ab = await resp.arrayBuffer();
+            await this.initSpreadsheet(targetIdx, ab, tab.editorOptions);
+          },
+
+          triggerReplaceFile: function () {
+            if (this.$refs.replaceFileInput) this.$refs.replaceFileInput.click();
+          },
+
+          // 真实 VDS 7 函数清单 #6：onReplaceFileSelect(e)
+          onReplaceFileSelect: async function (e) {
+            var input = e && e.target;
+            var file = input && input.files && input.files[0];
+            if (!file) return;
+            var tab = this.currentTab;
+            if (!tab) return;
+            var editor = this.activeEditors.get(tab.index);
+            if (!editor) return;
+            try {
+              tab.loadError = '';
+              await editor.load(file);
+              tab.title = file.name || tab.title;
+              tab.hasUnsavedChanges = true;
+              this.statusText = '已使用本地文件替换：' + tab.title;
+            } catch (err) {
+              var msg = (err && err.message) ? err.message : '替换文件失败';
+              tab.loadError = msg;
+              window.ys.msgError(msg);
+            } finally {
+              if (input) input.value = '';
+            }
+          },
+
+          closeTab: function (index) {
+            var pos = this.tabs.findIndex(function (t) { return t.index === index; });
+            if (pos === -1) return;
+            var editor = this.activeEditors.get(index);
             if (editor) {
               editor.destroy();
-              editorInstances.delete(tabId);
+              this.activeEditors.delete(index);
             }
-            this.tabs.splice(idx, 1);
-            if (this.activeTabId === tabId) {
-              var next = this.tabs[idx] || this.tabs[idx - 1] || null;
-              this.activeTabId = next ? next.id : null;
-              if (next) this.activateTab(next.id);
+            this.tabs.splice(pos, 1);
+            if (this.activeIndex === index) {
+              var next = this.tabs[pos] || this.tabs[pos - 1] || null;
+              this.activeIndex = next ? next.index : -1;
+              if (next) this.activateTab(next.index);
             }
-            this.statusText = '已关闭标签页 ' + tabId;
+            this.statusText = '已关闭标签页 #' + index;
           }
         }
       });
 
       window.__vdsEditForm = {
         vm: vm,
-        getEditor: function (tabId) { return editorInstances.get(tabId); },
-        getEditorCount: function () { return editorInstances.size; },
+        getEditor: function (index) { return vm.activeEditors.get(index); },
+        getEditorCount: function () { return vm.activeEditors.size; },
         openTab: function (url, title, opts) { return vm.openTab(url, title, opts); },
-        activateTab: function (tabId) { return vm.activateTab(tabId); },
-        closeTab: function (tabId) { return vm.closeTab(tabId); },
-        getExcelBlob: function (tab) { return vm.getExcelBlob(tab); },
-        saveToLocal: function (tab, opts) { return vm.saveToLocal(tab, opts); },
-        saveToVds: function (tab) { return vm.saveToVds(tab); },
-        saveCurrentFileToVds: function () { return vm.saveCurrentFileToVds(); },
-        retryLoad: function (tab) { return vm.retryLoad(tab); }
+        activateTab: function (index) { return vm.activateTab(index); },
+        closeTab: function (index) { return vm.closeTab(index); },
+        getExcelBlob: function (index, saveOpts) { return vm.getExcelBlob(index, saveOpts); },
+        saveToLocal: function (index, opts) { return vm.saveToLocal(index, opts); },
+        saveToVds: function (index) { return vm.saveToVds(index); },
+        saveCurrentFileToVds: function (cb) { return vm.saveCurrentFileToVds(cb); },
+        hasUnsavedChanges: function () { return vm.hasUnsavedChanges(); },
+        retryLoad: function (index) { return vm.retryLoad(index); },
+        destroyVm: function () { return vm.$destroy(); }
       };
     })();
   </script>

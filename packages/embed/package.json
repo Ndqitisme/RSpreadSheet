@@ -21,11 +21,15 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
-    "./iife": "./dist/rspreadsheet-editor.iife.js"
+    "./iife": "./dist/rspreadsheet-editor.iife.js",
+    "./viewer": "./dist/rspreadsheet-viewer.iife.js",
+    "./version": "./dist/VERSION.json"
   },
   "files": [
     "dist",
-    "README.zh-CN.md"
+    "README.zh-CN.md",
+    "LICENSE-MIT",
+    "LICENSE-APACHE"
   ],
   "dependencies": {
     "@rspreadsheet/core": "workspace:*",

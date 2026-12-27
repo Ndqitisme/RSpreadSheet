@@ -9,7 +9,7 @@
   <script src="/vendor/jquery.min.js"></script>
   <script src="/vendor/bootstrap/js/bootstrap.min.js"></script>
   <script src="/vendor/vue.min.js"></script>
-  <!-- 单一脚本嵌入：无需单独引入 CSS -->
+  <!-- 单一脚本嵌入替换旧版 /lib/vue-office/excel.umd.js + excel.css；原有 docx 预览库保持不变 -->
   <script src="/lib/rspreadsheet/rspreadsheet-viewer.iife.js"></script>
   <style>
     html, body { height: 100%; margin: 0; background: #f2f4f7; }
@@ -73,6 +73,7 @@
         <div class="btn-group btn-group-sm" role="group" aria-label="示例文件">
           <button id="btn-open-xlsx" type="button" class="btn btn-primary" @click="openFile('/api/files/rich-edit.xlsx', '订单明细.xlsx')">订单明细.xlsx</button>
           <button id="btn-open-xls" type="button" class="btn btn-default" @click="openFile('/api/files/legacy-biff8.xls', '旧版订单.xls')">旧版订单.xls</button>
+          <button id="btn-open-docx" type="button" class="btn btn-default" @click="openFile('/api/files/sample-notice.docx', '通知单.docx')">通知单.docx</button>
           <button id="btn-open-corrupt" type="button" class="btn btn-warning" @click="openFile('/api/files/corrupt.xlsx', '损坏文件.xlsx')">损坏文件</button>
           <button id="btn-open-encrypted" type="button" class="btn btn-danger" @click="openFile('/api/files/encrypted.xlsx', '加密文件.xlsx')">密码保护.xlsx</button>
           <button id="btn-open-encrypted-xls" type="button" class="btn btn-default" @click="openFile('/api/files/encrypted.xls', '加密文件.xls')">密码保护.xls</button>
@@ -113,8 +114,28 @@
     (function () {
       'use strict';
 
-      // 非响应式引用，避免 Vue 2.7 代理 WASM/DOM 预览器句柄
-      var activePreviewer = null;
+      // 模拟 VDS 保留不变的 jsPreviewDocx（验证 docx 分支不受表格预览替换影响）
+      window.jsPreviewDocx = {
+        init: function (container) {
+          return {
+            kind: 'docx',
+            preview: function (blob) {
+              return blob.text().then(function (txt) {
+                var box = document.createElement('div');
+                box.className = 'vds-docx-stub';
+                box.style.padding = '20px';
+                box.textContent = 'jsPreviewDocx (untouched): ' + txt;
+                container.innerHTML = '';
+                container.appendChild(box);
+                return { kind: 'docx', bytes: blob.size };
+              });
+            },
+            destroy: function () {
+              container.innerHTML = '';
+            }
+          };
+        }
+      };
 
       var vm = new Vue({
         el: '#show-file-app',
@@ -127,9 +148,23 @@
           lastReadyPayload: null,
           lastErrorObj: null,
           resizeEventsSeen: 0,
+          // 镜像 VDS ShowFileForm.previewOptions['excel']（包含旧版参数验证自动忽略）
+          previewOptions: {
+            excel: {
+              locale: 'zh-CN',
+              theme: 'light',
+              showContextmenu: false,
+              minColLength: 0,
+              widthOffset: 0
+            }
+          },
           jqVersion: window.jQuery && window.jQuery.fn ? window.jQuery.fn.jquery : '',
           vueVersion: window.Vue ? window.Vue.version : '',
           isSecureContext: String(window.isSecureContext)
+        },
+        created: function () {
+          // 镜像 VDS ShowFileForm.activePreviewers (Map，挂载在非响应式实例属性上)
+          this.activePreviewers = new Map();
         },
         mounted: function () {
           var self = this;
@@ -146,33 +181,67 @@
         },
         beforeDestroy: function () {
           $(window).off('resize.vdsShowFile', this._onWindowResize);
-          this.closePreview();
+          this.destroyAllPreviewers();
         },
         methods: {
-          // 镜像 VDS ShowFileForm.createPreviewer（透传旧选项 showContextmenu 等，验证自动忽略）
-          createPreviewer: function (container) {
-            return window.RSpreadsheetViewer.init(container, {
-              locale: 'zh-CN',
-              theme: 'light',
-              showContextmenu: false,
-              minColLength: 0,
-              widthOffset: 0
-            });
-          },
-          closePreview: function () {
-            if (activePreviewer) {
-              activePreviewer.destroy();
-              activePreviewer = null;
+          // 镜像 VDS ShowFileForm.createPreviewer(container, filePath, index) 的 switch (ext)
+          createPreviewer: function (container, filePath, index) {
+            var cleanPath = String(filePath || '').split('?')[0];
+            var dot = cleanPath.lastIndexOf('.');
+            var ext = dot >= 0 ? cleanPath.slice(dot + 1).toLowerCase() : '';
+            var previewer = null;
+
+            switch (ext) {
+              case 'xlsx':
+              case 'xls':
+                previewer = window.RSpreadsheetViewer.init(
+                  container,
+                  Object.assign({ locale: 'zh-CN' }, this.previewOptions['excel'])
+                );
+                break;
+              case 'docx':
+                // docx 仍走原有 jsPreviewDocx，保持完全不动
+                previewer = window.jsPreviewDocx.init(container);
+                break;
+              default:
+                throw new Error('不支持的文件类型: .' + ext);
             }
+
+            if (previewer && index !== undefined) {
+              this.activePreviewers.set(index, previewer);
+            }
+            return previewer;
+          },
+
+          destroyPreviewer: function (index) {
+            var p = this.activePreviewers.get(index);
+            if (p && typeof p.destroy === 'function') {
+              p.destroy();
+            }
+            this.activePreviewers.delete(index);
+          },
+
+          destroyAllPreviewers: function () {
+            this.activePreviewers.forEach(function (p) {
+              if (p && typeof p.destroy === 'function') p.destroy();
+            });
+            this.activePreviewers.clear();
             if (this.$refs.previewContainer) {
               this.$refs.previewContainer.innerHTML = '';
             }
+          },
+
+          closePreview: function () {
+            this.destroyAllPreviewers();
             this.statusText = '已关闭预览';
           },
-          openFile: function (url, displayName) {
+
+          openFile: function (url, displayName, index) {
             var self = this;
+            var slot = index !== undefined ? index : 0;
+            var filePath = displayName || url;
             var t0 = performance.now();
-            self.currentFileName = displayName || url;
+            self.currentFileName = filePath;
             self.errorText = '';
             self.lastErrorObj = null;
             self.statusText = '正在下载并渲染...';
@@ -183,16 +252,21 @@
                 return resp.blob();
               })
               .then(function (blob) {
-                self.closePreview();
+                self.destroyPreviewer(slot);
                 var container = self.$refs.previewContainer;
-                activePreviewer = self.createPreviewer(container);
-                return activePreviewer.preview(blob);
+                container.innerHTML = '';
+                var previewer = self.createPreviewer(container, filePath, slot);
+                return previewer.preview(blob);
               })
               .then(function (payload) {
                 self.lastElapsedMs = Math.round(performance.now() - t0);
                 self.previewCount += 1;
                 self.lastReadyPayload = payload;
-                self.statusText = '预览就绪（可见工作表 ' + payload.visibleSheetCount + '/' + payload.sheetCount + '）';
+                if (payload && payload.kind === 'docx') {
+                  self.statusText = 'DOCX 预览就绪（沿用 jsPreviewDocx）';
+                } else {
+                  self.statusText = '预览就绪（可见工作表 ' + payload.visibleSheetCount + '/' + payload.sheetCount + '）';
+                }
                 $(window).trigger('resize');
                 return payload;
               })
@@ -206,20 +280,23 @@
                 return Promise.reject(err);
               });
           },
+
           triggerWindowResize: function () {
             $(window).trigger('resize');
           },
+
           runOpenCloseCycles: async function (count, url) {
             var resp = await fetch(url || '/api/files/rich-edit.xlsx');
             var blob = await resp.blob();
             var container = this.$refs.previewContainer;
             for (var i = 0; i < count; i += 1) {
-              this.closePreview();
-              activePreviewer = this.createPreviewer(container);
-              await activePreviewer.preview(blob);
+              this.destroyPreviewer(0);
+              container.innerHTML = '';
+              var previewer = this.createPreviewer(container, 'rich-edit.xlsx', 0);
+              await previewer.preview(blob);
               this.previewCount += 1;
             }
-            this.closePreview();
+            this.destroyAllPreviewers();
             this.statusText = '已完成 ' + count + ' 次开关压力测试';
             return count;
           }
@@ -228,8 +305,9 @@
 
       window.__vdsShowFile = {
         vm: vm,
-        getPreviewer: function () { return activePreviewer; },
-        openFile: function (url, name) { return vm.openFile(url, name); },
+        getPreviewer: function (index) { return vm.activePreviewers.get(index !== undefined ? index : 0) || null; },
+        getPreviewerCount: function () { return vm.activePreviewers.size; },
+        openFile: function (url, name, index) { return vm.openFile(url, name, index); },
         closePreview: function () { return vm.closePreview(); },
         runOpenCloseCycles: function (n, url) { return vm.runOpenCloseCycles(n, url); }
       };

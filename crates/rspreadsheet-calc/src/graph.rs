@@ -135,6 +135,7 @@ pub struct RecalcReport {
 #[derive(Clone, Debug)]
 enum EvaluatedOutcome {
     Scalar(EvalScalar),
+    PreserveCached(EvalScalar),
     DynamicArray(Array2D),
     Circular,
 }
@@ -2164,6 +2165,42 @@ impl CalcGraph {
                         continue 'frames;
                     }
 
+                    // Preserve cached `<v>` for external workbook formulas when no external
+                    // `SheetReferenceResolver` is attached (never auto-open external files and
+                    // never clobber Excel's cached value with `#REF!`).
+                    if self.resolver.is_none() && ast.contains_external_workbook_ref() {
+                        let cached = wb
+                            .sheet(cell.sheet)
+                            .map_or(CellValue::Empty, |s| s.get_value(cell.row, cell.col));
+                        if !cached.is_empty() {
+                            let scalar = EvalScalar::from_cell_value(&cached, &wb.strings);
+                            self.update_dynamic_edges(fid, Vec::new(), Vec::new());
+                            let popped = active_stack.pop();
+                            debug_assert_eq!(popped, Some(cell));
+                            active_set.remove(&cell);
+                            evaluated_this_pass.insert(cell);
+                            queued_index.mark_evaluated(cell);
+                            report.evaluated_count += 1;
+                            self.commit_cell_outcome(
+                                wb,
+                                cell,
+                                fid,
+                                EvaluatedOutcome::PreserveCached(scalar),
+                                seed_set,
+                                worklist,
+                                queued,
+                                queued_index,
+                                evaluated_this_pass,
+                                requeue_counts,
+                                circular_set,
+                                overlay_values,
+                                overlay_index,
+                                changed_set,
+                            );
+                            continue 'frames;
+                        }
+                    }
+
                     let include_evaluated_reads = requeue_counts.get(&cell).copied().unwrap_or(0)
                         > 0
                         || self.is_volatile_coord(cell);
@@ -2792,6 +2829,19 @@ impl CalcGraph {
                 let Some(entry) = self.formulas.get(&fid) else {
                     continue;
                 };
+                if self.resolver.is_none() && entry.ast.contains_external_workbook_ref() {
+                    let cached = wb
+                        .sheet(dep.sheet)
+                        .map_or(CellValue::Empty, |s| s.get_value(dep.row, dep.col));
+                    if !cached.is_empty() {
+                        let sc = EvalScalar::from_cell_value(&cached, &wb.strings);
+                        if overlay.get(&dep) != Some(&sc) {
+                            overlay.insert(dep, sc);
+                            changed = true;
+                        }
+                        continue;
+                    }
+                }
                 let mut sess =
                     self.session_at_with_spills(wb, dep, &overlay, Some(&overlay_spills));
                 let val = sess.eval_expr(dep.sheet, &entry.ast, &self.empty_env);
@@ -3268,6 +3318,27 @@ impl CalcGraph {
                     self.spills.remove(&anchor);
                 }
                 if old_anchor_val != new_cv {
+                    modified_coords.push(anchor);
+                }
+                for (gc, old_gv) in cleared_ghost_coords {
+                    overlay_values.insert(gc, EvalScalar::Empty);
+                    overlay_index.record_write(wb, gc);
+                    if !old_gv.is_empty() {
+                        modified_coords.push(gc);
+                    }
+                }
+            }
+            EvaluatedOutcome::PreserveCached(scalar) => {
+                released_circular_ghosts = self.clear_circular_spill_of_anchor(anchor);
+                let new_cv = scalar.clone().into_cell_value(wb);
+                if let Some(sheet) = wb.sheet_mut(anchor.sheet) {
+                    sheet.set_formula(anchor.row, anchor.col, Some(fid));
+                    sheet.set_value(anchor.row, anchor.col, new_cv.clone());
+                }
+                overlay_values.insert(anchor, scalar);
+                overlay_index.record_write(wb, anchor);
+                self.spills.remove(&anchor);
+                if old_anchor_val != new_cv || was_initial {
                     modified_coords.push(anchor);
                 }
                 for (gc, old_gv) in cleared_ghost_coords {
@@ -4163,6 +4234,9 @@ fn ast_has_pending_tail_or_named_sheet(root_ast: &ExprAst) -> bool {
             ExprAst::CellRef {
                 sheet, row, col, ..
             } => {
+                if matches!(sheet, BoundSheet::External(_)) {
+                    continue;
+                }
                 if matches!(sheet, BoundSheet::Named(_))
                     || matches!(row, BoundAxis::PendingTail { .. })
                     || matches!(col, BoundAxis::PendingTail { .. })
@@ -4178,6 +4252,9 @@ fn ast_has_pending_tail_or_named_sheet(root_ast: &ExprAst) -> bool {
                 c2,
                 ..
             } => {
+                if matches!(sheet, BoundSheet::External(_)) {
+                    continue;
+                }
                 if matches!(sheet, BoundSheet::Named(_))
                     || matches!(r1, BoundAxis::PendingTail { .. })
                     || matches!(c1, BoundAxis::PendingTail { .. })
@@ -4248,6 +4325,7 @@ fn resolve_local_sheet_id(
         BoundSheet::Current => Some(owner_sheet),
         BoundSheet::Local(sid) => wb.sheet(*sid).map(|_| *sid),
         BoundSheet::Named(name) => wb.sheet_id_by_name(name),
+        BoundSheet::External(_) => None,
     }
 }
 
@@ -4278,7 +4356,8 @@ fn collect_static_precedents(
                 ExprAst::Literal(_)
                 | ExprAst::TextLiteral(_)
                 | ExprAst::OmittedArg
-                | ExprAst::ArrayLiteral(_) => {}
+                | ExprAst::ArrayLiteral(_)
+                | ExprAst::ExternalName { .. } => {}
                 ExprAst::NameRef(name) => {
                     if let Some(def) = wb.defined_name(name, Some(owner_sheet)) {
                         let scope_sheet = def.scope.unwrap_or(owner_sheet);
@@ -4927,6 +5006,12 @@ fn ast_has_broken_ref(wb: &Workbook, owner_sheet: SheetId, root_ast: &ExprAst) -
             ExprAst::CellRef {
                 sheet, row, col, ..
             } => {
+                if matches!(sheet, BoundSheet::External(_)) {
+                    if row.is_deleted() || col.is_deleted() {
+                        return true;
+                    }
+                    continue;
+                }
                 let Some(sid) = resolve_local_sheet_id(wb, owner_sheet, sheet) else {
                     return true;
                 };
@@ -4948,6 +5033,12 @@ fn ast_has_broken_ref(wb: &Workbook, owner_sheet: SheetId, root_ast: &ExprAst) -
                 row_witness,
                 col_witness,
             } => {
+                if matches!(sheet, BoundSheet::External(_)) {
+                    if r1.is_deleted() || c1.is_deleted() || r2.is_deleted() || c2.is_deleted() {
+                        return true;
+                    }
+                    continue;
+                }
                 let Some(sid) = resolve_local_sheet_id(wb, owner_sheet, sheet) else {
                     return true;
                 };

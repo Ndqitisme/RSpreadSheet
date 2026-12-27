@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 /**
- * Builds the single-`<script>` `@rspreadsheet/embed` package and the complete drop-in
- * deployment folder `artifacts/embed/rspreadsheet/` (Viewer + Editor + content-hashed WASM
- * & lazy `.xls` sidecars + licenses + VERSION.json + README.zh-CN.md).
+ * Builds the self-contained `@rspreadsheet/embed` package (`packages/embed/dist/`) and the
+ * drop-in static deployment folder `artifacts/embed/rspreadsheet/` (Viewer + Editor IIFEs,
+ * content-hashed `.wasm`/`.wasm.gz` & lazy `.xls`/full loaders, licenses, README.zh-CN.md,
+ * and VERSION.json with clean/dirty git commit stamping).
  *
  * Usage:
- *   node scripts/build-embed.mjs                  # Full deployment bundle -> artifacts/embed/rspreadsheet/
- *   node scripts/build-embed.mjs --package-only   # Build packages/embed/dist/ only (used by `pnpm build`)
+ *   node scripts/build-embed.mjs                  # Build packages/embed/dist/ AND artifacts/embed/rspreadsheet/
+ *   node scripts/build-embed.mjs --package-only   # Build self-contained packages/embed/dist/ only (used by `pnpm build`)
  *   node scripts/build-embed.mjs --require-readme # Fail if packages/embed/README.zh-CN.md is missing
  *
  * Licensed under MIT OR Apache-2.0.
@@ -45,6 +46,15 @@ function shortHash(buf) {
 
 function sha256Hex(buf) {
   return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+function safeRealpath(candidate) {
+  if (!candidate) return null;
+  try {
+    return fs.realpathSync(candidate);
+  } catch {
+    return path.resolve(candidate);
+  }
 }
 
 function loadEsbuild() {
@@ -93,13 +103,26 @@ function runChecked(cmd, args, options = {}) {
   if (res.status !== 0) process.exit(res.status ?? 1);
 }
 
-function readGitShortCommit() {
-  const res = spawnSync('git', ['rev-parse', '--short', 'HEAD'], {
-    cwd: REPO_ROOT,
+/**
+ * Reads short HEAD commit SHA and working-tree cleanliness via `git status --porcelain`.
+ * When uncommitted or untracked changes exist, appends `-dirty` to `gitCommit` and sets `gitDirty: true`.
+ */
+export function readGitVersionInfo(cwd = REPO_ROOT) {
+  const headRes = spawnSync('git', ['rev-parse', '--short', 'HEAD'], {
+    cwd,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'ignore'],
   });
-  return res.status === 0 ? res.stdout.trim() : 'unknown';
+  const sha = headRes.status === 0 ? headRes.stdout.trim() : 'unknown';
+
+  const statusRes = spawnSync('git', ['status', '--porcelain'], {
+    cwd,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  const gitDirty = statusRes.status === 0 && statusRes.stdout.trim().length > 0;
+  const gitCommit = gitDirty && sha !== 'unknown' ? `${sha}-dirty` : sha;
+  return { gitCommit, gitDirty };
 }
 
 /**
@@ -122,10 +145,13 @@ function createBrowserIifePlugin() {
   return {
     name: 'rspreadsheet-browser-iife',
     setup(build) {
-      build.onResolve({ filter: /^(@rspreadsheet\/(wasm|wasm-xls|collab)|node:(fs\/promises|zlib))$/ }, (args) => {
-        if (!stubbedSpecifiers.has(args.path)) return null;
-        return { path: args.path, namespace: 'rs-iife-stub' };
-      });
+      build.onResolve(
+        { filter: /^(@rspreadsheet\/(wasm|wasm-xls|collab)|node:(fs\/promises|zlib))$/ },
+        (args) => {
+          if (!stubbedSpecifiers.has(args.path)) return null;
+          return { path: args.path, namespace: 'rs-iife-stub' };
+        },
+      );
       build.onLoad({ filter: /.*/, namespace: 'rs-iife-stub' }, (args) => ({
         contents: `export default function(){throw new Error(${JSON.stringify(
           `${args.path} is not bundled in browser IIFE`,
@@ -156,72 +182,6 @@ function assertNoMapFiles(dir) {
   }
 }
 
-async function buildEmbedPackage(esbuild) {
-  fs.rmSync(EMBED_DIST_DIR, { recursive: true, force: true });
-  fs.mkdirSync(EMBED_DIST_DIR, { recursive: true });
-
-  const common = {
-    bundle: true,
-    minify: true,
-    sourcemap: false,
-    target: ['es2020'],
-    charset: 'utf8',
-    legalComments: 'none',
-    logLevel: 'info',
-  };
-
-  // 1. ESM entry (`@rspreadsheet/embed`) — keeps `@rspreadsheet/core` external for workspace consumers
-  await esbuild.build({
-    ...common,
-    entryPoints: [path.join(EMBED_PKG_DIR, 'src', 'index.ts')],
-    outfile: path.join(EMBED_DIST_DIR, 'index.js'),
-    format: 'esm',
-    platform: 'neutral',
-    external: ['@rspreadsheet/core', '@rspreadsheet/wasm', '@rspreadsheet/wasm-xls', 'node:fs/promises', 'node:zlib'],
-  });
-
-  // 2. Standalone IIFE entry (`packages/embed/dist/rspreadsheet-editor.iife.js`) when wasm glue exists
-  const fullGlue = path.join(REPO_ROOT, 'packages', 'wasm', 'dist', 'pkg', 'rspreadsheet_wasm.js');
-  if (fs.existsSync(fullGlue)) {
-    await esbuild.build({
-      ...common,
-      entryPoints: [path.join(EMBED_PKG_DIR, 'src', 'editor-iife.ts')],
-      outfile: path.join(EMBED_DIST_DIR, 'rspreadsheet-editor.iife.js'),
-      format: 'iife',
-      platform: 'browser',
-      define: { 'import.meta.url': '""', __RS_BROWSER_IIFE__: 'true' },
-      plugins: [createBrowserIifePlugin()],
-    });
-  }
-
-  // 3. Emit clean `.d.ts` files via tsc
-  const typesOutDir = path.join(EMBED_DIST_DIR, 'types');
-  fs.rmSync(typesOutDir, { recursive: true, force: true });
-  const tscJs = resolveTscJsPath();
-  if (tscJs) {
-    runChecked(
-      process.execPath,
-      [tscJs, '-p', path.join(EMBED_PKG_DIR, 'tsconfig.json'), '--emitDeclarationOnly'],
-      { cwd: EMBED_PKG_DIR },
-    );
-  } else {
-    runChecked(
-      process.platform === 'win32' ? 'tsc.cmd' : 'tsc',
-      ['-p', path.join(EMBED_PKG_DIR, 'tsconfig.json'), '--emitDeclarationOnly'],
-      { cwd: EMBED_PKG_DIR },
-    );
-  }
-  if (fs.existsSync(typesOutDir)) {
-    for (const entry of fs.readdirSync(typesOutDir)) {
-      if (!entry.endsWith('.d.ts')) continue;
-      fs.copyFileSync(path.join(typesOutDir, entry), path.join(EMBED_DIST_DIR, entry));
-    }
-    fs.rmSync(typesOutDir, { recursive: true, force: true });
-  }
-
-  assertNoMapFiles(EMBED_DIST_DIR);
-}
-
 function prepareOptimizedWasm(srcPath, outDir, baseStem, wasmOpt, alreadyOpt = false) {
   if (!fs.existsSync(srcPath)) {
     throw new Error(
@@ -246,10 +206,68 @@ function prepareOptimizedWasm(srcPath, outDir, baseStem, wasmOpt, alreadyOpt = f
   return { hash, rawName, gzName, rawDest, gzDest, rawBytes: rawBuf.length, gzBytes: gzBuf.length };
 }
 
-async function buildDeploymentArtifact(esbuild, { requireReadme }) {
-  fs.rmSync(ARTIFACT_OUT_DIR, { recursive: true, force: true });
-  fs.mkdirSync(ARTIFACT_OUT_DIR, { recursive: true });
+/**
+ * Builds the complete self-contained `@rspreadsheet/embed` runtime into `packages/embed/dist/`
+ * (ESM + `.d.ts` + Viewer/Editor IIFEs + content-hashed `.wasm`/`.wasm.gz`/lazy loaders +
+ * licenses + `README.zh-CN.md` + `VERSION.json`), so both npm consumers and CDN/static hosts
+ * loading from `packages/embed/dist/` have every required runtime sidecar.
+ */
+async function buildSelfContainedEmbedDist(esbuild, { requireReadme }) {
+  fs.rmSync(EMBED_DIST_DIR, { recursive: true, force: true });
+  fs.mkdirSync(EMBED_DIST_DIR, { recursive: true });
 
+  const common = {
+    bundle: true,
+    minify: true,
+    sourcemap: false,
+    target: ['es2020'],
+    charset: 'utf8',
+    legalComments: 'none',
+    logLevel: 'info',
+  };
+
+  // 1. ESM entry (`@rspreadsheet/embed`) — keeps `@rspreadsheet/core` external for workspace consumers
+  await esbuild.build({
+    ...common,
+    entryPoints: [path.join(EMBED_PKG_DIR, 'src', 'index.ts')],
+    outfile: path.join(EMBED_DIST_DIR, 'index.js'),
+    format: 'esm',
+    platform: 'neutral',
+    external: [
+      '@rspreadsheet/core',
+      '@rspreadsheet/wasm',
+      '@rspreadsheet/wasm-xls',
+      'node:fs/promises',
+      'node:zlib',
+    ],
+  });
+
+  // 2. Emit clean `.d.ts` files via tsc
+  const typesOutDir = path.join(EMBED_DIST_DIR, 'types');
+  fs.rmSync(typesOutDir, { recursive: true, force: true });
+  const tscJs = resolveTscJsPath();
+  if (tscJs) {
+    runChecked(
+      process.execPath,
+      [tscJs, '-p', path.join(EMBED_PKG_DIR, 'tsconfig.json'), '--emitDeclarationOnly'],
+      { cwd: EMBED_PKG_DIR },
+    );
+  } else {
+    runChecked(
+      process.platform === 'win32' ? 'tsc.cmd' : 'tsc',
+      ['-p', path.join(EMBED_PKG_DIR, 'tsconfig.json'), '--emitDeclarationOnly'],
+      { cwd: EMBED_PKG_DIR },
+    );
+  }
+  if (fs.existsSync(typesOutDir)) {
+    for (const entry of fs.readdirSync(typesOutDir)) {
+      if (!entry.endsWith('.d.ts')) continue;
+      fs.copyFileSync(path.join(typesOutDir, entry), path.join(EMBED_DIST_DIR, entry));
+    }
+    fs.rmSync(typesOutDir, { recursive: true, force: true });
+  }
+
+  // 3. Require all 3 WASM binaries + glue packages so `packages/embed/dist/` is always 100% self-contained
   const viewerGlue = path.join(VIEWER_PKG_DIR, 'src', 'pkg', 'rspreadsheet_viewer.js');
   const fullGlue = path.join(REPO_ROOT, 'packages', 'wasm', 'dist', 'pkg', 'rspreadsheet_wasm.js');
   const xlsGlue = path.join(REPO_ROOT, 'packages', 'wasm-xls', 'dist', 'pkg', 'rspreadsheet_xls.js');
@@ -265,30 +283,30 @@ async function buildDeploymentArtifact(esbuild, { requireReadme }) {
 
   const wasmOpt = findWasmOpt();
 
-  // 1. Optimize & emit content-hashed `.wasm` + `.wasm.gz` binaries (shared between Viewer & Editor!)
+  // 4. Optimize & emit content-hashed `.wasm` + `.wasm.gz` binaries directly into `packages/embed/dist/`
   const viewerWasm = prepareOptimizedWasm(
     path.join(VIEWER_PKG_DIR, 'dist', 'rspreadsheet_viewer_bg.wasm'),
-    ARTIFACT_OUT_DIR,
+    EMBED_DIST_DIR,
     'rspreadsheet_viewer_bg',
     wasmOpt,
     true,
   );
   const editorWasm = prepareOptimizedWasm(
     path.join(REPO_ROOT, 'packages', 'wasm', 'dist', 'pkg', 'rspreadsheet_wasm_bg.wasm'),
-    ARTIFACT_OUT_DIR,
+    EMBED_DIST_DIR,
     'rspreadsheet_wasm_bg',
     wasmOpt,
     false,
   );
   const xlsWasm = prepareOptimizedWasm(
     path.join(REPO_ROOT, 'packages', 'wasm-xls', 'dist', 'pkg', 'rspreadsheet_xls_bg.wasm'),
-    ARTIFACT_OUT_DIR,
+    EMBED_DIST_DIR,
     'rspreadsheet_xls_bg',
     wasmOpt,
     false,
   );
 
-  // 2. Verify all 3 emitted `.wasm` binaries (0 leaked dev paths, 0 banned .xls deps in core/viewer!)
+  // 5. Verify all 3 emitted `.wasm` binaries (0 leaked dev paths, 0 banned .xls deps in core/viewer)
   runChecked(
     process.execPath,
     [
@@ -301,17 +319,7 @@ async function buildDeploymentArtifact(esbuild, { requireReadme }) {
     { cwd: REPO_ROOT },
   );
 
-  const common = {
-    bundle: true,
-    minify: true,
-    sourcemap: false,
-    target: ['es2020'],
-    charset: 'utf8',
-    legalComments: 'none',
-    logLevel: 'info',
-  };
-
-  // 3. Bundle hashed lazy `.xls` and full-engine recalculator ESM chunks (resolved relative to script URL)
+  // 6. Bundle hashed lazy `.xls` and full-engine recalculator ESM chunks (resolved relative to script URL)
   const xlsBuilt = await esbuild.build({
     ...common,
     entryPoints: [path.join(VIEWER_PKG_DIR, 'src', 'xls-loader.ts')],
@@ -327,7 +335,7 @@ async function buildDeploymentArtifact(esbuild, { requireReadme }) {
   });
   const xlsLoaderBuf = Buffer.from(xlsBuilt.outputFiles[0].contents);
   const xlsLoaderName = `rspreadsheet-xls-loader.${shortHash(xlsLoaderBuf)}.js`;
-  fs.writeFileSync(path.join(ARTIFACT_OUT_DIR, xlsLoaderName), xlsLoaderBuf);
+  fs.writeFileSync(path.join(EMBED_DIST_DIR, xlsLoaderName), xlsLoaderBuf);
 
   const fullBuilt = await esbuild.build({
     ...common,
@@ -344,10 +352,10 @@ async function buildDeploymentArtifact(esbuild, { requireReadme }) {
   });
   const fullLoaderBuf = Buffer.from(fullBuilt.outputFiles[0].contents);
   const fullLoaderName = `rspreadsheet-full-loader.${shortHash(fullLoaderBuf)}.js`;
-  fs.writeFileSync(path.join(ARTIFACT_OUT_DIR, fullLoaderName), fullLoaderBuf);
+  fs.writeFileSync(path.join(EMBED_DIST_DIR, fullLoaderName), fullLoaderBuf);
 
-  // 4. Bundle stable-filename Viewer IIFE (`rspreadsheet-viewer.iife.js`) with hashed sidecar defines
-  const viewerIifePath = path.join(ARTIFACT_OUT_DIR, 'rspreadsheet-viewer.iife.js');
+  // 7. Bundle stable-filename Viewer IIFE (`rspreadsheet-viewer.iife.js`) with hashed sidecar defines
+  const viewerIifePath = path.join(EMBED_DIST_DIR, 'rspreadsheet-viewer.iife.js');
   await esbuild.build({
     ...common,
     entryPoints: [path.join(VIEWER_PKG_DIR, 'src', 'iife.ts')],
@@ -365,8 +373,8 @@ async function buildDeploymentArtifact(esbuild, { requireReadme }) {
     plugins: [createBrowserIifePlugin()],
   });
 
-  // 5. Bundle stable-filename Editor IIFE (`rspreadsheet-editor.iife.js`) with hashed sidecar defines
-  const editorIifePath = path.join(ARTIFACT_OUT_DIR, 'rspreadsheet-editor.iife.js');
+  // 8. Bundle stable-filename Editor IIFE (`rspreadsheet-editor.iife.js`) with hashed sidecar defines
+  const editorIifePath = path.join(EMBED_DIST_DIR, 'rspreadsheet-editor.iife.js');
   await esbuild.build({
     ...common,
     entryPoints: [path.join(EMBED_PKG_DIR, 'src', 'editor-iife.ts')],
@@ -383,7 +391,7 @@ async function buildDeploymentArtifact(esbuild, { requireReadme }) {
     plugins: [createBrowserIifePlugin()],
   });
 
-  // 6. Verify emitted IIFE scripts contain zero unresolved `import.meta.url` or bare `@rspreadsheet/` imports
+  // 9. Verify emitted IIFE scripts contain zero unresolved `import.meta.url` or bare `@rspreadsheet/` imports
   for (const entryPath of [viewerIifePath, editorIifePath]) {
     const code = fs.readFileSync(entryPath, 'utf8');
     if (code.includes('import.meta.url')) {
@@ -394,18 +402,33 @@ async function buildDeploymentArtifact(esbuild, { requireReadme }) {
     }
   }
 
-  // 7. Copy LICENSE-MIT, LICENSE-APACHE, and README.zh-CN.md
+  // 10. Copy LICENSE-MIT, LICENSE-APACHE, and README.zh-CN.md into both package root (licenses) & dist
+  const runtimeFiles = [
+    'rspreadsheet-viewer.iife.js',
+    'rspreadsheet-editor.iife.js',
+    viewerWasm.rawName,
+    viewerWasm.gzName,
+    editorWasm.rawName,
+    editorWasm.gzName,
+    xlsWasm.rawName,
+    xlsWasm.gzName,
+    xlsLoaderName,
+    fullLoaderName,
+  ];
+
   for (const lic of ['LICENSE-MIT', 'LICENSE-APACHE']) {
     const src = path.join(REPO_ROOT, lic);
     if (!fs.existsSync(src)) {
       throw new Error(`Missing required license file at repo root: ${lic}`);
     }
-    fs.copyFileSync(src, path.join(ARTIFACT_OUT_DIR, lic));
+    fs.copyFileSync(src, path.join(EMBED_DIST_DIR, lic));
+    runtimeFiles.push(lic);
   }
 
   const readmeSrc = path.join(EMBED_PKG_DIR, 'README.zh-CN.md');
   if (fs.existsSync(readmeSrc)) {
-    fs.copyFileSync(readmeSrc, path.join(ARTIFACT_OUT_DIR, 'README.zh-CN.md'));
+    fs.copyFileSync(readmeSrc, path.join(EMBED_DIST_DIR, 'README.zh-CN.md'));
+    runtimeFiles.push('README.zh-CN.md');
   } else if (requireReadme) {
     throw new Error(`Missing required guide: ${path.relative(REPO_ROOT, readmeSrc)}`);
   } else {
@@ -414,12 +437,12 @@ async function buildDeploymentArtifact(esbuild, { requireReadme }) {
     );
   }
 
-  // 8. Emit VERSION.json manifest with exact version, commit, sidecar map, sizes & SHA-256 checksums
+  // 11. Emit VERSION.json manifest with clean/dirty git commit, sidecar map, sizes & SHA-256 checksums
   const embedPkg = JSON.parse(fs.readFileSync(path.join(EMBED_PKG_DIR, 'package.json'), 'utf8'));
+  const { gitCommit, gitDirty } = readGitVersionInfo(REPO_ROOT);
   const fileInventory = {};
-  for (const name of fs.readdirSync(ARTIFACT_OUT_DIR).sort()) {
-    const full = path.join(ARTIFACT_OUT_DIR, name);
-    if (!fs.statSync(full).isFile()) continue;
+  for (const name of [...runtimeFiles].sort()) {
+    const full = path.join(EMBED_DIST_DIR, name);
     const buf = fs.readFileSync(full);
     fileInventory[name] = {
       bytes: buf.length,
@@ -429,7 +452,8 @@ async function buildDeploymentArtifact(esbuild, { requireReadme }) {
   const versionManifest = {
     name: '@rspreadsheet/embed',
     version: embedPkg.version,
-    gitCommit: readGitShortCommit(),
+    gitCommit,
+    gitDirty,
     builtAt: new Date().toISOString(),
     entries: {
       viewer: 'rspreadsheet-viewer.iife.js',
@@ -448,15 +472,35 @@ async function buildDeploymentArtifact(esbuild, { requireReadme }) {
     files: fileInventory,
   };
   fs.writeFileSync(
-    path.join(ARTIFACT_OUT_DIR, 'VERSION.json'),
+    path.join(EMBED_DIST_DIR, 'VERSION.json'),
     `${JSON.stringify(versionManifest, null, 2)}\n`,
     'utf8',
   );
+  runtimeFiles.push('VERSION.json');
 
-  // 9. Final 0 `.map` check
+  assertNoMapFiles(EMBED_DIST_DIR);
+
+  return {
+    runtimeFiles,
+    viewerWasm,
+    editorWasm,
+    xlsWasm,
+    xlsLoaderBuf,
+    viewerIifePath,
+    editorIifePath,
+  };
+}
+
+function mirrorDeploymentArtifact(buildResult) {
+  fs.rmSync(ARTIFACT_OUT_DIR, { recursive: true, force: true });
+  fs.mkdirSync(ARTIFACT_OUT_DIR, { recursive: true });
+  for (const name of buildResult.runtimeFiles) {
+    fs.copyFileSync(path.join(EMBED_DIST_DIR, name), path.join(ARTIFACT_OUT_DIR, name));
+  }
   assertNoMapFiles(ARTIFACT_OUT_DIR);
 
-  // 10. Print exact startup wire size table
+  const { viewerWasm, editorWasm, xlsWasm, xlsLoaderBuf, viewerIifePath, editorIifePath } =
+    buildResult;
   const viewerJsBuf = fs.readFileSync(viewerIifePath);
   const viewerJsGz = zlib.gzipSync(viewerJsBuf, { level: 9 }).length;
   const editorJsBuf = fs.readFileSync(editorIifePath);
@@ -492,13 +536,17 @@ async function main() {
   const requireReadme = argv.includes('--require-readme');
   const esbuild = loadEsbuild();
 
-  await buildEmbedPackage(esbuild);
+  const buildResult = await buildSelfContainedEmbedDist(esbuild, { requireReadme });
   if (!packageOnly) {
-    await buildDeploymentArtifact(esbuild, { requireReadme });
+    mirrorDeploymentArtifact(buildResult);
   }
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+const isDirectEntry =
+  process.argv[1] && safeRealpath(process.argv[1]) === safeRealpath(fileURLToPath(import.meta.url));
+if (isDirectEntry) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

@@ -382,7 +382,8 @@ fn for_each_reference(ast: &mut ExprAst, mut visit: impl FnMut(&mut ExprAst)) {
             | ExprAst::TextLiteral(_)
             | ExprAst::OmittedArg
             | ExprAst::ArrayLiteral(_)
-            | ExprAst::NameRef(_) => {}
+            | ExprAst::NameRef(_)
+            | ExprAst::ExternalName { .. } => {}
         }
     }
 }
@@ -1099,6 +1100,7 @@ impl WorkbookEngine {
                     BoundSheet::Current => Some(coord.sheet),
                     BoundSheet::Local(id) => Some(*id),
                     BoundSheet::Named(name) => self.wb.sheet_id_by_name(name),
+                    BoundSheet::External(_) => None,
                 };
                 let name_for = |id: SheetId| {
                     if id == owner {
@@ -1161,6 +1163,7 @@ impl WorkbookEngine {
                     BoundSheet::Current => Some(home),
                     BoundSheet::Local(id) => Some(*id),
                     BoundSheet::Named(name) => self.wb.sheet_id_by_name(name),
+                    BoundSheet::External(_) => None,
                 };
                 if refers_to == Some(moved.from) && move_reference(node, moved, source, target) {
                     changed = true;

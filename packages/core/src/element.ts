@@ -1340,37 +1340,44 @@ export class RSpreadsheetElement extends SafeHTMLElement {
    */
   async confirmOverwriteSave(options?: {
     readonly format?: 'xlsx';
+    readonly showSaveAs?: boolean;
+    readonly skipEvent?: boolean;
   }): Promise<'continue' | 'save-as' | 'cancel'> {
     const report = this.getUnsupportedContent();
     if (!report.hasUnsupported) {
       return 'continue';
     }
     const format = options?.format ?? 'xlsx';
-    let prevented = false;
-    try {
-      const ev = new CustomEvent('rs-save-warning', {
-        detail: { report, format },
-        bubbles: true,
-        composed: true,
-        cancelable: true,
-      });
-      const notCanceled = this.dispatchEvent(ev);
-      prevented = !notCanceled || ev.defaultPrevented;
-    } catch {
-      prevented = false;
+    const showSaveAs = options?.showSaveAs ?? true;
+    if (!options?.skipEvent) {
+      let prevented = false;
+      try {
+        const ev = new CustomEvent('rs-save-warning', {
+          detail: { report, format },
+          bubbles: true,
+          composed: true,
+          cancelable: true,
+        });
+        const notCanceled = this.dispatchEvent(ev);
+        prevented = !notCanceled || ev.defaultPrevented;
+      } catch {
+        prevented = false;
+      }
+      if (prevented) {
+        return 'cancel';
+      }
     }
-    if (prevented) {
-      return 'cancel';
-    }
-    return this.showSaveWarningDialog(report);
+    return this.showSaveWarningDialog(report, { showSaveAs });
   }
 
   private showSaveWarningDialog(
     report: UnsupportedContentReport,
+    options: { readonly showSaveAs?: boolean } = {},
   ): Promise<'continue' | 'save-as' | 'cancel'> {
     if (!this.overlayLayerEl) {
       return Promise.resolve('cancel');
     }
+    const showSaveAs = options.showSaveAs ?? true;
     this.closeFloatingMenus();
     const msg = this.controller.messages;
     const items = formatUnsupportedContentItems(report, msg);
@@ -1424,7 +1431,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       }
       const hint = document.createElement('p');
       hint.className = 'rs-save-warning-hint';
-      hint.textContent = msg.saveWarningHint;
+      hint.textContent = showSaveAs ? msg.saveWarningHint : msg.saveWarningHintOverwriteOnly;
       body.append(lead, list, hint);
 
       const foot = document.createElement('div');
@@ -1439,33 +1446,51 @@ export class RSpreadsheetElement extends SafeHTMLElement {
 
       const continueBtn = document.createElement('button');
       continueBtn.type = 'button';
-      continueBtn.className = 'rs-btn rs-btn-secondary';
+      continueBtn.className = showSaveAs ? 'rs-btn rs-btn-secondary' : 'rs-btn rs-btn-primary';
       continueBtn.dataset.saveWarningChoice = 'continue';
       continueBtn.textContent = msg.saveWarningContinue;
       continueBtn.addEventListener('click', () => finish('continue'));
 
-      const saveAsBtn = document.createElement('button');
-      saveAsBtn.type = 'button';
-      saveAsBtn.className = 'rs-btn rs-btn-primary';
-      saveAsBtn.dataset.saveWarningChoice = 'save-as';
-      saveAsBtn.textContent = msg.saveWarningSaveAs;
-      saveAsBtn.addEventListener('click', () => finish('save-as'));
+      if (showSaveAs) {
+        const saveAsBtn = document.createElement('button');
+        saveAsBtn.type = 'button';
+        saveAsBtn.className = 'rs-btn rs-btn-primary';
+        saveAsBtn.dataset.saveWarningChoice = 'save-as';
+        saveAsBtn.textContent = msg.saveWarningSaveAs;
+        saveAsBtn.addEventListener('click', () => finish('save-as'));
 
-      foot.append(cancelBtn, continueBtn, saveAsBtn);
-      dialog.append(head, body, foot);
-      dialog.addEventListener('keydown', (e) => {
-        e.stopPropagation();
-        if (e.key === 'Escape') {
-          e.preventDefault();
-          finish('cancel');
-        } else if (e.key === 'Tab') {
-          this.trapFocusOnTab(dialog, e);
-        }
-      });
+        foot.append(cancelBtn, continueBtn, saveAsBtn);
+        dialog.append(head, body, foot);
+        dialog.addEventListener('keydown', (e) => {
+          e.stopPropagation();
+          if (e.key === 'Escape') {
+            e.preventDefault();
+            finish('cancel');
+          } else if (e.key === 'Tab') {
+            this.trapFocusOnTab(dialog, e);
+          }
+        });
 
-      scrim.appendChild(dialog);
-      this.overlayLayerEl!.appendChild(scrim);
-      saveAsBtn.focus();
+        scrim.appendChild(dialog);
+        this.overlayLayerEl!.appendChild(scrim);
+        saveAsBtn.focus();
+      } else {
+        foot.append(cancelBtn, continueBtn);
+        dialog.append(head, body, foot);
+        dialog.addEventListener('keydown', (e) => {
+          e.stopPropagation();
+          if (e.key === 'Escape') {
+            e.preventDefault();
+            finish('cancel');
+          } else if (e.key === 'Tab') {
+            this.trapFocusOnTab(dialog, e);
+          }
+        });
+
+        scrim.appendChild(dialog);
+        this.overlayLayerEl!.appendChild(scrim);
+        cancelBtn.focus();
+      }
     });
   }
 

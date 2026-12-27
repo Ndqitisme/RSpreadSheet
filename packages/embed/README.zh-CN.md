@@ -2,9 +2,11 @@
 
 本目录为 RSpreadsheet 独立静态部署包，适用于无前端打包器（无 npm / Vite / Webpack）的内网页面（jQuery 2.1.4 + Bootstrap 3.3.7 + Vue 2.7.14，普通 HTTP 环境即可使用）。
 
-- **预览页（`ShowFileForm`）**：仅需引入 1 个 `<script>`（`rspreadsheet-viewer.iife.js`），无需额外 CSS。
-- **编辑页（`XlsxFileEditForm`）**：仅需引入 1 个 `<script>`（`rspreadsheet-editor.iife.js`），样式内嵌于 Shadow DOM，不与 Bootstrap / jQuery / Vue 样式或快捷键冲突，默认隐藏打开、保存、局域网共享按钮。
+- **预览页（`ShowFileForm`）**：引入 1 个 `<script>`（`rspreadsheet-viewer.iife.js`），无需额外 CSS；原有 `docx` 预览库保持不动。
+- **编辑页（`XlsxFileEditForm`）**：引入 1 个 `<script>`（`rspreadsheet-editor.iife.js`），样式内嵌于 Shadow DOM，不与 Bootstrap 3.3.7 / jQuery 2.1.4 / Vue 2.7.14 样式或快捷键冲突，默认隐藏“打开 / 保存 / 局域网共享”按钮。
 - **内网 HTTP 剪贴板**：即使页面通过 `http://192.168.x.x` 访问（`window.isSecureContext === false`），`Ctrl+C` / `Ctrl+V` 与右键复制仍可正常工作。
+
+> **说明**：本文档不包含 VDS 项目视图文件的完整原始源码；下方改造步骤按真实函数名与目录结构定位，请对照 VDS 仓库中的对应函数逐项修改，切勿直接整段覆盖原有业务逻辑（如鉴权头、弹窗封装、错误上报等）。
 
 ---
 
@@ -16,269 +18,244 @@
 wwwroot/lib/rspreadsheet/
 ```
 
-目录包含以下文件（不含任何 `.map` 调试文件）：
+目录内容（不含任何 `.map` 调试文件）：
 
 | 文件 | 用途 | 加载时机 |
 |---|---|---|
 | `rspreadsheet-viewer.iife.js` | 预览器入口，暴露 `window.RSpreadsheetViewer` | 预览页首次加载 |
 | `rspreadsheet-editor.iife.js` | 编辑器入口，暴露 `window.RSpreadsheetEditor` | 编辑页首次加载 |
-| `rspreadsheet_viewer_bg.<hash>.wasm.gz` / `.wasm` | 预览器 WebAssembly 内核（浏览器自动解压 `.wasm.gz`，旧浏览器自动降级 `.wasm`） | 预览页首次加载 |
-| `rspreadsheet_wasm_bg.<hash>.wasm.gz` / `.wasm` | 编辑器 WebAssembly 内核（与完整计算内核共用） | 编辑页首次加载 |
-| `rspreadsheet-xls-loader.<hash>.js` + `rspreadsheet_xls_bg.<hash>.wasm.gz` | 旧版 `.xls`（BIFF8/BIFF5）转换模块 | **仅在打开 `.xls` 文件时按需加载** |
-| `rspreadsheet-full-loader.<hash>.js` | 预览页遇到缺失缓存值的公式时按需重算 | **仅在需要时按需加载** |
-| `VERSION.json` | 版本号、构建提交号与文件哈希清单 | 仅供运维核对 |
+| `rspreadsheet_viewer_bg.<hash>.wasm.gz` / `.wasm` | 预览器 WebAssembly 内核（优先用 `DecompressionStream` 解压 `.wasm.gz`，旧浏览器自动降级 `.wasm`） | 预览页首次加载 |
+| `rspreadsheet_wasm_bg.<hash>.wasm.gz` / `.wasm` | 编辑器 WebAssembly 内核 | 编辑页首次加载 |
+| `rspreadsheet-xls-loader.<hash>.js` + `rspreadsheet_xls_bg.<hash>.wasm.gz` | 旧版 `.xls`（BIFF8/BIFF5）转换模块 | **仅打开 `.xls` 时按需加载** |
+| `rspreadsheet-full-loader.<hash>.js` | 预览页遇到缺少缓存值的公式时按需重算 | **仅在需要时按需加载** |
+| `VERSION.json` | 版本号、构建提交号（含是否 dirty 标记）与文件 SHA-256 清单 | 运维核对 |
 | `LICENSE-MIT`、`LICENSE-APACHE` | 开源许可声明 | 保留在部署目录 |
 
-> **升级覆盖提醒**：所有 `.wasm` / `.wasm.gz` / 懒加载 `.js` 均带内容哈希文件名。后续升级请**完整覆盖整个 `wwwroot/lib/rspreadsheet/` 目录**（可顺手清理旧哈希文件），浏览器即使缓存了旧资源，也绝不会把新版入口 JS 与旧版 WASM 混用。
+> **升级覆盖提醒**：所有 `.wasm` / `.wasm.gz` / 懒加载 `.js` 均带内容哈希文件名。升级时请**整目录覆盖 `wwwroot/lib/rspreadsheet/`**（并可清理旧哈希文件），即使浏览器存在缓存，也不会把新版入口 JS 与旧版 WASM 混用。
 
 ---
 
-## 2. 预览页改造：`ShowFileForm`（约 3–4 行改动）
+## 2. 预览页改造：`ShowFileForm`
 
-### 改造前（`jsPreviewExcel`）
+### 2.1 脚本与样式替换
 
-```html
-<link rel="stylesheet" href="/lib/js-preview-excel/lib/index.css" />
-<script src="/lib/js-preview-excel/lib/index.umd.js"></script>
-```
-
-```js
-createPreviewer: function (container) {
-  return jsPreviewExcel.init(container, {
-    showContextmenu: false
-  });
-}
-
-// 调用方式：
-this.previewer = this.createPreviewer(container);
-this.previewer.preview(blob).then(function () {
-  // 预览完成
-}).catch(function (err) {
-  // 错误处理
-});
-```
-
-### 改造后（`RSpreadsheetViewer`）
-
-1. 删除旧 CSS `<link>`，把 `<script>` 改为单个文件：
+1. 移除旧版 Excel 预览资源引用：
+   - `/lib/vue-office/excel.umd.js`
+   - `/lib/vue-office/excel.css`（或对应位置的 `excel.css`）
+2. **保持 `docx` 预览库（`jsPreviewDocx` 及其 `.js` / `.css`）完全不动**，不要删除。
+3. 引入单个 RSpreadsheet 预览器脚本（无需单独 CSS `<link>`）：
 
 ```html
 <script src="/lib/rspreadsheet/rspreadsheet-viewer.iife.js"></script>
 ```
 
-2. 将 `jsPreviewExcel.init` 替换为 `RSpreadsheetViewer.init`（`showContextmenu` 等旧配置项会自动安全忽略，无需删改调用链）：
+### 2.2 按函数名定位改造
 
-```js
-createPreviewer: function (container) {
-  return RSpreadsheetViewer.init(container, {
-    locale: 'zh-CN',
-    showContextmenu: false
-  });
-}
+在 `ShowFileForm` 中找到以下位置（原始实现细节以 VDS 仓库代码为准）：
 
-// 原有调用保持不变：
-this.previewer = this.createPreviewer(container);
-this.previewer.preview(blob).then(function () {
-  // 预览完成（自动支持 .xlsx / .xls，损坏或加密文件进入 catch）
-}).catch(function (err) {
-  // err.code: CORRUPT_ZIP / ENCRYPTED_FILE / EMPTY_FILE / ...
-  // err.message: 已本地化的中文提示
-});
+1. **`createPreviewer(container, filePath, index)` 中的 `switch (ext)`**：
+   - **原有结构**：`xlsx` / `xls` / `csv` 分支返回 `jsPreviewExcel.init(container, this.previewOptions['excel'])`；`docx` 分支调用 `jsPreviewDocx`；实例保存在 `this.activePreviewers`（`Map`）。
+   - **改造方式**：
+     - 在 `xlsx` 与 `xls` 分支改为调用 `RSpreadsheetViewer.init`：
+       ```js
+       case 'xlsx':
+       case 'xls':
+         previewer = RSpreadsheetViewer.init(
+           container,
+           Object.assign({ locale: 'zh-CN' }, this.previewOptions['excel'])
+         );
+         break;
+       ```
+       `this.previewOptions['excel']` 中原有的旧参数（如 `showContextmenu`、`minColLength`、`widthOffset` 等）会被自动忽略，无需逐项清理。
+     - **关于 `csv` 分支的特别说明**：`RSpreadsheetViewer` 按文件头魔数识别 `.xlsx`（ZIP）与 `.xls`（OLE2），**不支持直接解析纯文本 `.csv`**（会返回 `UNSUPPORTED_FORMAT`）。如果 `ShowFileForm` 当前把 `case 'csv':` 与 `xlsx`/`xls` 合并在一起，请将 `case 'csv':` 单独拆出（保留原有 CSV 预览方案，或改用 `RSpreadsheetEditor` 加载 `.csv`）。
+     - **`case 'docx':` 分支保持原样不动**，继续使用 `jsPreviewDocx`。
+2. **`preview(blob).then(...)`、`this.activePreviewers` 与销毁逻辑**：
+   - `RSpreadsheetViewer.init(...)` 返回的实例保留 `.preview(blob)`（返回 `Promise`）与 `.destroy()`，原有 `this.activePreviewers.set(index, previewer)`、`.preview(blob).then(...)`、`resize` 处理与销毁流程可继续沿用。
+   - **Vue 2.7 提示**：如果 `this.activePreviewers` 目前定义在 `data()` 中，建议改为在 `created()` 挂到非响应式属性（`this.activePreviewers = new Map()`），避免 Vue 遍历内部句柄。
 
-// 弹窗关闭或切换文件销毁时保持原有写法：
-// this.previewer.destroy();
-```
-
-**改动统计**：HTML 删除 1 行 + 修改 1 行；JS 修改 1–2 行，**共约 3–4 行**。`ResizeObserver` 已内置，窗口或模态框缩放时会自动重绘。
+**改动范围**：HTML 约 2–3 行；`createPreviewer` 约 2–4 行（另视是否需拆分 `case 'csv':` 增加 2–3 行）。
 
 ---
 
-## 3. 编辑页改造：`XlsxFileEditForm`（约 15–20 行改动）
+## 3. 编辑页改造：`XlsxFileEditForm`
 
-### 3.1 引入脚本
+### 3.1 脚本与样式替换
 
-删除原有 `x-data-spreadsheet` 与 SheetJS（`xlsx.full.min.js`）的 CSS / JS 标签，替换为单个 `<script>`：
+1. 移除旧版编辑资源引用：
+   - `/lib/x-spreadsheet/xspreadsheet.js`
+   - `/lib/x-spreadsheet/xspreadsheet.css`
+   - `/lib/x-spreadsheet/locale/zh-cn.js`
+   - `/lib/xlsx/xlsx.full.min.js`（若页面其他功能不再依赖 SheetJS，可一并移除；同时可删除旧的 `wsToSheetData` 双向转换函数）
+2. 引入单个 RSpreadsheet 编辑器脚本（无需额外 CSS `<link>`）：
 
 ```html
 <script src="/lib/rspreadsheet/rspreadsheet-editor.iife.js"></script>
 ```
 
-### 3.2 `initSpreadsheet` 改造（支持多标签页与隐藏容器）
+### 3.2 保存保真范围与“不兼容内容覆盖警告”
 
-> **Vue 2.7 重要提醒**：请**不要**把编辑器实例直接放进 Vue 的响应式 `data` 字段（避免 Vue 递归劫持内部属性）。请使用外部 `Map`（例如 `var editorMap = new Map()`）或组件实例上的非响应式字段保存。
+> 请如实知悉当前 `.xlsx` 保存能力边界：
+> - **保存时保留的内容**：单元格值、数字/日期/字体/填充/边框/对齐样式、单元格保护属性（`<protection>` 锁定/隐藏公式）、工作表保护（`<sheetProtection>` 原样透传保留，含密码哈希与标志；注：当前编辑界面暂不拦截对锁定单元格的直接输入）、合并单元格、标准与 Excel 365 公式、跨工作簿外部引用公式（`[n]Sheet!A1`、`externalLinks` 及缓存值；行列增删或本地工作表重命名时仅平移本地引用、外部引用原样保留，且不会自动打开外部文件）、嵌入图片与图形、冻结窗格、条件格式、数据验证、超链接、自定义名称、多工作表与隐藏工作表。
+> - **保存时尚未保留的内容**：表单/ActiveX 控件（`<controls>`）以及嵌入 OLE 对象（`<oleObjects>`）。
+> - 当打开的文件包含上述尚未保留的内容时，调用 `editor.saveBlob()` 会在导出前自动弹出**覆盖保存警告弹窗**，明确列出将被丢弃的项目，仅提供 **继续 / 取消** 两个操作（默认不显示无意义的“另存为”按钮，除非宿主显式传入 `onSaveAs` 回调）。
+> - 若用户点击**取消**，`saveBlob()` **不会返回 `null`**，而是抛出 `SaveCancelledError`（可通过 `RSpreadsheetEditor.isSaveCancelled(err)` 识别，且不会触发 `'error'` 事件）。这样可以与“表格为空返回 `null`”及“真正的保存报错”严格区分，避免误弹 `ys.msgWarning('表格数据为空')`。
 
-**改造前：**
+### 3.3 `initSpreadsheet(index, arrayBuffer)` 与 `getExcelBlob(index)` 改造
 
-```js
-initSpreadsheet: function (tab, arrayBuffer) {
-  var wb = XLSX.read(arrayBuffer, { type: 'array' });
-  var data = convertWorkbookToXData(wb);
-  tab.xs = new x_spreadsheet(container, options).loadData(data);
-  tab.xs.change(function () {
-    tab.hasUnsavedChanges = true;
-  });
-}
-```
+> 原 VDS 流程：`initSpreadsheet(index, arrayBuffer)` 先 `XLSX.read` → `wsToSheetData` → `$nextTick` + `setTimeout` 找到 `editor-container-${index}` 创建 `x_spreadsheet` 并存入 `this.activeEditors`；`getExcelBlob(index)` 同步读取 `this.activeEditors.get(index)`，数据为空时返回 `null`，调用方提示 `ys.msgWarning('表格数据为空')`。
 
-**改造后：**
+改造要点（请按 VDS 实际上下文合并原有 loading / 提示逻辑）：
 
 ```js
-// 放在 Vue 实例外部（非响应式），按 tab.id 存储编辑器实例
-var editorInstances = new Map();
+// 建议在 created() 中挂载非响应式 Map：this.activeEditors = new Map();
 
-// Vue methods 中：
-initSpreadsheet: async function (tab, blobOrBuffer) {
+initSpreadsheet: async function (index, arrayBuffer) {
   var self = this;
-  var container = self.$refs['sheet-' + tab.id];
-  if (Array.isArray(container)) container = container[0];
+  await self.$nextTick();
 
-  // 先销毁该标签页可能存在的旧实例
-  var oldEditor = editorInstances.get(tab.id);
+  var container = document.getElementById('editor-container-' + index);
+  if (!container) throw new Error('未找到容器 editor-container-' + index);
+
+  var oldEditor = self.activeEditors.get(index);
   if (oldEditor) {
     oldEditor.destroy();
-    editorInstances.delete(tab.id);
+    self.activeEditors.delete(index);
   }
+  container.innerHTML = '';
 
   var editor = RSpreadsheetEditor.init(container, {
     locale: 'zh-CN',
     theme: 'light'
+    // 可选：默认使用内置警告弹窗；若要改用自定义异步弹窗（如 layer.confirm），
+    // 注意：确认、取消、右上角关闭等所有退出分支都必须调用 resolve，否则 saveBlob() 会一直挂起！
+    // onSaveWarning: function (ev) {
+    //   ev.respondWith(new Promise(function (resolve) {
+    //     var settled = false;
+    //     var done = function (ok) { if (!settled) { settled = true; resolve(ok); } };
+    //     layer.confirm(
+    //       '继续保存将丢失：' + ev.items.join('；'),
+    //       { btn: ['继续', '取消'], end: function () { done(false); } },
+    //       function (idx) { layer.close(idx); done(true); },
+    //       function () { done(false); }
+    //     );
+    //   }));
+    // }
   });
-  editorInstances.set(tab.id, editor);
+  self.activeEditors.set(index, editor);
 
   editor.on('change', function () {
-    tab.hasUnsavedChanges = editor.isDirty();
+    // 同步当前标签页的脏标记（具体字段名以 VDS 源码为准）
+    if (self.tabs[index]) self.tabs[index].dirty = editor.isDirty();
   });
   editor.on('error', function (err) {
-    tab.loadError = (err && err.message) ? err.message : '加载表格失败';
+    ys.msgError(err && err.message ? err.message : '表格加载失败');
   });
 
+  await editor.load(arrayBuffer); // 支持 ArrayBuffer / Uint8Array / Blob / File / URL
+},
+
+// 关键变更：由同步改为 async（返回 Promise<Blob | null>）
+// - 无编辑器/未加载数据时返回 null（保留 ys.msgWarning('表格数据为空') 语义）
+// - 用户在警告弹窗点“取消”时向外抛出 SaveCancelledError，不返回 null
+getExcelBlob: async function (index, saveOpts) {
+  var editor = this.activeEditors.get(index);
+  if (!editor) return null;
+  return await editor.saveBlob(saveOpts);
+}
+```
+
+说明：即使 `#editor-container-${index}` 在初始化时处于 `display: none`（非当前标签页），切换到该标签页显示后也会通过内置 `ResizeObserver` 自动测量尺寸并重绘。
+
+### 3.4 VDS 全部 7 个关联函数改造清单（务必逐一核对）
+
+由于我们没有 VDS `XlsxFileEditForm` 的完整源码，以下按**真实函数名**列出全部 7 处必须核对/修改的位置，请逐个搜索定位：
+
+| # | 函数名 | 改造要求与注意事项 |
+|---|---|---|
+| 1 | `saveToVds(index)` | 改为 `async`；`const blob = await this.getExcelBlob(index)`；在 `catch (err)` 中先判断 `if (RSpreadsheetEditor.isSaveCancelled(err)) return false;`（静默中止，**不要**弹 `ys.msgWarning('表格数据为空')` 或报错）；若 `!blob` 维持原有 `ys.msgWarning('表格数据为空')`；上传 VDS 成功后调用 `editor.markSaved()` 并清除该页脏标记。建议返回 `{ ok: true, blob }` 供 `saveToLocal` 复用。 |
+| 2 | `saveToLocal(index)` | **注意 VDS 真实行为：先保存到 VDS，再触发本地下载。** 改为 `async`：先 `const res = await this.saveToVds(index)`；若用户取消（`!res || !res.ok`）则**同时中止本地下载**；成功后直接用 `res.blob` 触发浏览器下载（不要再调一次 `saveBlob()`，避免重复导出或二次弹窗）。 |
+| 3 | `saveCurrentFileToVds(callback)` | 改为 `async`，**务必保留 `callback` 参数**！等待 `await this.saveToVds(currentIndex)` 结束后，按 VDS 原有约定在对应时机执行 `if (typeof callback === 'function') callback(...)`，不要删掉 `callback` 导致关闭前自动保存等调用方失效。 |
+| 4 | `hasUnsavedChanges()` | 遍历 `this.activeEditors`（或标签页状态），通过 `editor.isDirty()` 判断是否存在未保存修改；替换原 x-data-spreadsheet 的脏状态判断。 |
+| 5 | `retryLoad(index)` | 重新拉取文件字节后，调用改造后的 `await this.initSpreadsheet(index, arrayBuffer)`（其内部会先 `destroy()` 旧实例，避免泄漏），并清理错误状态。 |
+| 6 | `onReplaceFileSelect(e)` | 用户选择本地替换文件时，直接取出 `file = e.target.files[0]`，调用 `await editor.load(file)`（支持 `.xlsx` 与 `.xls`，无需再经 `XLSX.read` / `wsToSheetData`），加载后按需更新脏状态并清空 `e.target.value`。 |
+| 7 | `beforeDestroy()` | 遍历销毁所有实例：`this.activeEditors.forEach(function (ed) { ed.destroy(); }); this.activeEditors.clear();`，释放 DOM 事件监听与 WebAssembly 内存。 |
+
+**`saveToVds` / `saveToLocal` / `saveCurrentFileToVds` 参考骨架（按 VDS 原上传接口调整）：**
+
+```js
+saveToVds: async function (index) {
+  var blob;
   try {
-    tab.loadError = '';
-    await editor.load(blobOrBuffer); // 支持 Blob / File / ArrayBuffer / Uint8Array / URL
-    tab.hasUnsavedChanges = editor.isDirty();
+    blob = await this.getExcelBlob(index);
   } catch (err) {
-    tab.loadError = (err && err.message) ? err.message : '加载表格失败';
-    throw err;
+    if (RSpreadsheetEditor.isSaveCancelled(err)) return { ok: false, cancelled: true };
+    ys.msgError(err && err.message ? err.message : '导出表格失败');
+    return { ok: false, cancelled: false };
   }
-},
-
-closeTab: function (tabId) {
-  var editor = editorInstances.get(tabId);
-  if (editor) {
-    editor.destroy();
-    editorInstances.delete(tabId);
+  if (!blob) {
+    ys.msgWarning('表格数据为空');
+    return { ok: false, cancelled: false };
   }
-  // 原有移除标签页逻辑...
-}
-```
 
-说明：即使容器在初始化时处于 `display: none`（非激活标签页），切换到该标签页显示后也会自动测量尺寸并重绘。
+  // TODO: 此处沿用 VDS 原有的上传接口（FormData / AJAX）
+  await uploadBlobToVds(index, blob);
 
-### 3.3 `getExcelBlob` 改造（同步 → 异步 `async`）及全部调用方
-
-> **关键变更**：旧版 `getExcelBlob()` 是同步函数；新版 `editor.saveBlob()` 返回 `Promise<Blob>`（生成标准 `.xlsx`，完整保留原有格式、公式、合并单元格、图片与多工作表）。因此 `getExcelBlob` **必须改为 `async`**，并且**所有调用方都必须改为 `async` 并加 `await`**。
-
-**改造前：**
-
-```js
-getExcelBlob: function (tab) {
-  var wb = convertXDataToWorkbook(tab.xs.getData());
-  var out = XLSX.write(wb, { bookType: 'xlsx', type: 'array' });
-  return new Blob([out], {
-    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
-  });
-},
-
-saveToLocal: function (tab) {
-  var blob = this.getExcelBlob(tab);
-  downloadBlob(blob, tab.fileName);
-},
-
-saveToVds: function (tab) {
-  var blob = this.getExcelBlob(tab);
-  return uploadToVds(tab.fileId, blob).then(function () {
-    tab.hasUnsavedChanges = false;
-  });
-},
-
-saveCurrentFileToVds: function () {
-  var tab = this.currentTab;
-  if (!tab) return;
-  var blob = this.getExcelBlob(tab);
-  return uploadToVds(tab.fileId, blob).then(function () {
-    tab.hasUnsavedChanges = false;
-  });
-}
-```
-
-**改造后（注意全部 3 个调用方均已加 `async` / `await`）：**
-
-```js
-getExcelBlob: async function (tab) {
-  var editor = editorInstances.get(tab.id);
-  if (!editor) throw new Error('编辑器尚未初始化');
-  return await editor.saveBlob();
-},
-
-saveToLocal: async function (tab) {
-  var blob = await this.getExcelBlob(tab);
-  downloadBlob(blob, tab.fileName);
-},
-
-saveToVds: async function (tab) {
-  var blob = await this.getExcelBlob(tab);
-  await uploadToVds(tab.fileId, blob);
-  var editor = editorInstances.get(tab.id);
+  var editor = this.activeEditors.get(index);
   if (editor) editor.markSaved();
-  tab.hasUnsavedChanges = false;
+  return { ok: true, blob: blob };
 },
 
-saveCurrentFileToVds: async function () {
-  var tab = this.currentTab;
-  if (!tab) return;
-  await this.saveToVds(tab);
+saveToLocal: async function (index) {
+  // 先保存到 VDS，成功后再下载到本地（复用同一次导出的 blob，不二次弹窗）
+  var res = await this.saveToVds(index);
+  if (!res || !res.ok || !res.blob) return;
+  downloadBlob(res.blob, getDownloadFileName(index));
+},
+
+saveCurrentFileToVds: async function (callback) {
+  var res = await this.saveToVds(this.activeIndex);
+  if (typeof callback === 'function') {
+    callback(Boolean(res && res.ok), res);
+  }
 }
 ```
 
-**改动统计**：HTML 替换脚本标签（约 2–4 行）；JS 改造 `initSpreadsheet`、`closeTab`、`getExcelBlob` 及 3 处调用方（`saveToLocal` / `saveToVds` / `saveCurrentFileToVds`），**净改动约 15–20 行**（可整体删除旧的 SheetJS ↔ x-data-spreadsheet 双向转换函数）。
+**改动范围**：HTML 替换脚本/样式约 4–5 行；JS 改造 `initSpreadsheet`、`getExcelBlob` 及上述 7 个函数净改动约 25–35 行（并可删去旧版 `wsToSheetData` 等转换代码）。
 
 ---
 
 ## 4. Kestrel（ASP.NET Core）静态文件 MIME 检查与配置
 
-ASP.NET Core Kestrel 的 `UseStaticFiles()` 默认只放行内置 MIME 映射表中的扩展名，**某些环境下 `.wasm` 或 `.gz` 会直接返回 `404 Not Found`**。
+### 4.1 默认行为说明
 
-### 4.1 浏览器自检步骤（部署后必做）
+ASP.NET Core 内置的默认 `FileExtensionContentTypeProvider` **已经自带 `.wasm`（`application/wasm`）与 `.gz`（`application/x-gzip`）映射**（已在 .NET Core 3.1 / .NET 5 / 6 / 8 与 .NET 10 实测确认，默认直接返回 `200` 及 `application/x-gzip`）。
 
-1. 用 Chrome 或 Edge 打开 VDS 的预览页与编辑页，按 **F12** 打开开发者工具 → **Network（网络）**。
-2. 勾选 **Disable cache（禁用缓存）** 后刷新页面，筛选 `rspreadsheet`。
-3. 核对以下请求状态码均为 **`200`**（而非 `404`）：
+因此，**绝大多数标准 Kestrel 站点无需修改任何后端 MIME 配置**。
+
+### 4.2 部署后浏览器核对步骤
+
+1. 用 Chrome 或 Edge 打开 `ShowFileForm` 和 `XlsxFileEditForm`，按 **F12** 打开 **Network（网络）**，勾选 **Disable cache** 后刷新，筛选 `rspreadsheet`。
+2. 确认以下请求均返回 **`200`**（而不是 `404`）：
    - `/lib/rspreadsheet/rspreadsheet-viewer.iife.js` → `200`
    - `/lib/rspreadsheet/rspreadsheet_viewer_bg.<hash>.wasm.gz` → `200`
    - `/lib/rspreadsheet/rspreadsheet-editor.iife.js` → `200`
    - `/lib/rspreadsheet/rspreadsheet_wasm_bg.<hash>.wasm.gz` → `200`
-4. 再打开一个 `.xls` 文件，确认 `rspreadsheet-xls-loader.<hash>.js` 与 `rspreadsheet_xls_bg.<hash>.wasm.gz` 返回 **`200`**（未打开 `.xls` 时不应触发这两个请求）。
+3. 再打开一个 `.xls` 文件，确认 `rspreadsheet-xls-loader.<hash>.js` 与 `rspreadsheet_xls_bg.<hash>.wasm.gz` 返回 **`200`**（未打开 `.xls` 时不应发起这两个请求）。
 
-### 4.2 若 `.wasm` 或 `.wasm.gz` 返回 404 的修复配置
+### 4.3 仅当 `.wasm` 或 `.gz` 返回 404 时才需要修改配置
 
-在 `Startup.cs`（`Configure` 方法）或 `Program.cs` 中为 `UseStaticFiles` 补充 MIME 映射：
+只有当 VDS 站点**自定义/替换了 `ContentTypeProvider`**（或前置代理屏蔽了扩展名）并实际观察到 `404` 时，才需要补充映射。此时请**在站点原有的 `FileExtensionContentTypeProvider` 实例上追加**，切勿新建空映射表覆盖掉站点原本已注册的 MIME 类型：
 
 ```csharp
-using Microsoft.AspNetCore.StaticFiles;
-
-var contentTypeProvider = new FileExtensionContentTypeProvider();
-contentTypeProvider.Mappings[".wasm"] = "application/wasm";
-contentTypeProvider.Mappings[".gz"] = "application/octet-stream";
-
-app.UseStaticFiles(new StaticFileOptions
-{
-    ContentTypeProvider = contentTypeProvider
-});
+// 假设 VDS 原有 Startup.cs / Program.cs 已持有 provider 实例：
+// 请直接向原有 provider 追加，不要 new 一个新的去替换掉原有自定义映射
+provider.Mappings[".wasm"] = "application/wasm";
+provider.Mappings[".gz"] = "application/octet-stream"; // 或保持默认的 "application/x-gzip"
 ```
 
-注意事项：
-- `.gz` 请映射为 `application/octet-stream`，**不要**再手动附加 `Content-Encoding: gzip` 响应头（由前端 `DecompressionStream` 负责解压；如果站点前置 Nginx/IIS 自动加了 `Content-Encoding: gzip`，RSpreadsheet 也会根据文件头魔数自动识别并兼容）。
-- 若站点启用了严格的 `Content-Security-Policy` 响应头，请在 `script-src` 中允许 WebAssembly 编译：
+补充说明：
+- 无论服务端对 `.wasm.gz` 返回 `application/x-gzip` 还是 `application/octet-stream`，或者前置 Nginx/IIS 额外加了 `Content-Encoding: gzip`，RSpreadsheet 都会按魔数（`\0asm` 与 `1f 8b`）自动识别，正常加载。
+- 若站点启用了严格的 `Content-Security-Policy` 响应头，请在 `script-src` 中加入 `'wasm-unsafe-eval'`：
 
 ```http
 Content-Security-Policy: script-src 'self' 'wasm-unsafe-eval';
@@ -288,7 +265,7 @@ Content-Security-Policy: script-src 'self' 'wasm-unsafe-eval';
 
 ## 5. 回退到旧引擎
 
-RSpreadsheet 导出的文件为标准 `.xlsx`（OOXML），不引入任何专有格式或服务端数据变更。
+RSpreadsheet 保存的文件为标准 `.xlsx`（OOXML），不引入专有格式或服务端数据变更。
 
-1. 灰度上线期间，**保留原有目录**（例如 `wwwroot/lib/js-preview-excel/`、`wwwroot/lib/x-data-spreadsheet/`）不要删除。
-2. 若遇到突发兼容问题需要回退，只需将 `ShowFileForm` 与 `XlsxFileEditForm` 两个视图文件回滚至改造前版本（恢复旧 `<script>` / `<link>` 标签与同步 `getExcelBlob`），刷新页面即可立刻恢复旧引擎，**无需回滚数据库或已保存的 `.xlsx` 文件**。
+1. 上线初期**保留原有静态目录**（`/lib/vue-office/`、`/lib/x-spreadsheet/`、`/lib/xlsx/`）不删除。
+2. 如需回退，只需将 `ShowFileForm` 与 `XlsxFileEditForm` 两个视图文件回滚至改造前版本并刷新页面，即可立即切回旧引擎，无需回滚数据库或已保存的 `.xlsx` 文件。

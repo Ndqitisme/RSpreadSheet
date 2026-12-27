@@ -421,6 +421,170 @@ export function buildRichOrderXlsx() {
   ]);
 }
 
+export function buildProtectedAndExternalPreservedXlsx() {
+  return buildZip([
+    [
+      '[Content_Types].xml',
+      `<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/externalLinks/externalLink1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.externalLink+xml"/>
+</Types>`,
+    ],
+    [
+      '_rels/.rels',
+      `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>`,
+    ],
+    [
+      'xl/workbook.xml',
+      `<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="受保护报价单" sheetId="1" r:id="rId1"/></sheets>
+  <externalReferences><externalReference r:id="rId3"/></externalReferences>
+</workbook>`,
+    ],
+    [
+      'xl/_rels/workbook.xml.rels',
+      `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLink" Target="externalLinks/externalLink1.xml"/>
+</Relationships>`,
+    ],
+    [
+      'xl/externalLinks/externalLink1.xml',
+      `<?xml version="1.0" encoding="UTF-8"?>
+<externalLink xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <externalBook r:id="rId1">
+    <sheetNames><sheetName val="PriceList"/></sheetNames>
+  </externalBook>
+</externalLink>`,
+    ],
+    [
+      'xl/externalLinks/_rels/externalLink1.xml.rels',
+      `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLinkPath" Target="PriceList.xlsx" TargetMode="External"/>
+</Relationships>`,
+    ],
+    [
+      'xl/styles.xml',
+      `<?xml version="1.0" encoding="UTF-8"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <fonts count="1"><font><sz val="11"/><name val="Microsoft YaHei UI"/></font></fonts>
+  <fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>
+  <borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
+  <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+  <cellXfs count="2">
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyProtection="1"><protection locked="0" hidden="1"/></xf>
+  </cellXfs>
+</styleSheet>`,
+    ],
+    [
+      'xl/worksheets/sheet1.xml',
+      `<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+           xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheetData>
+    <row r="1">
+      <c r="A1" t="inlineStr"><is><t>货号</t></is></c>
+      <c r="B1" t="inlineStr"><is><t>数量</t></is></c>
+      <c r="C1" t="inlineStr"><is><t>外部引用价</t></is></c>
+    </row>
+    <row r="2">
+      <c r="A2" t="inlineStr"><is><t>P-9001</t></is></c>
+      <c r="B2" s="1"><v>50</v></c>
+      <c r="C2"><f>[1]PriceList!B2</f><v>128.5</v></c>
+    </row>
+  </sheetData>
+  <sheetProtection sheet="1" objects="1" scenarios="1"/>
+</worksheet>`,
+    ],
+  ]);
+}
+
+export function buildLossyWarningXlsx() {
+  return buildZip([
+    [
+      '[Content_Types].xml',
+      `<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>`,
+    ],
+    [
+      '_rels/.rels',
+      `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>`,
+    ],
+    [
+      'xl/workbook.xml',
+      `<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="受保护报价单" sheetId="1" r:id="rId1"/></sheets>
+</workbook>`,
+    ],
+    [
+      'xl/_rels/workbook.xml.rels',
+      `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>`,
+    ],
+    [
+      'xl/worksheets/sheet1.xml',
+      `<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+           xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+           xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+           xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1" t="inlineStr"><is><t>货号</t></is></c>
+      <c r="B1" t="inlineStr"><is><t>数量</t></is></c>
+      <c r="C1" t="inlineStr"><is><t>外部引用价</t></is></c>
+    </row>
+    <row r="2">
+      <c r="A2" t="inlineStr"><is><t>P-9001</t></is></c>
+      <c r="B2"><v>50</v></c>
+      <c r="C2"><f>[1]PriceList!B2</f><v>128.5</v></c>
+    </row>
+  </sheetData>
+  <sheetProtection sheet="1" objects="1" scenarios="1"/>
+  <mc:AlternateContent>
+    <mc:Choice Requires="x14">
+      <controls>
+        <control shapeId="1025" r:id="rIdCtrl1" name="CheckBox1"/>
+      </controls>
+    </mc:Choice>
+    <mc:Fallback>
+      <controls>
+        <control shapeId="1025" r:id="rIdCtrl1" name="CheckBox1"/>
+      </controls>
+    </mc:Fallback>
+  </mc:AlternateContent>
+  <oleObjects>
+    <oleObject progId="Package" shapeId="1026" r:id="rIdOle1"/>
+  </oleObjects>
+</worksheet>`,
+    ],
+  ]);
+}
+
 function buildSimpleTabXlsx(sheetName, tag, baseVal) {
   return buildZip([
     [
@@ -769,6 +933,8 @@ export async function startVdsMockServer({
 } = {}) {
   const fixtures = {
     'rich-edit.xlsx': buildRichOrderXlsx(),
+    'protected-ext-preserved.xlsx': buildProtectedAndExternalPreservedXlsx(),
+    'lossy-warning.xlsx': buildLossyWarningXlsx(),
     'tab-a.xlsx': buildSimpleTabXlsx('订单A', 'TAB-A', 100),
     'tab-b.xlsx': buildSimpleTabXlsx('采购B', 'TAB-B', 200),
     'tab-c.xlsx': buildSimpleTabXlsx('库存C', 'TAB-C', 300),
@@ -776,6 +942,7 @@ export async function startVdsMockServer({
     'corrupt.xlsx': Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0xff, 0xde, 0xad]),
     'encrypted.xlsx': buildEncryptedXlsx(),
     'encrypted.xls': buildEncryptedXls(),
+    'sample-notice.docx': Buffer.from('VDS-MOCK-DOCX-PAYLOAD', 'utf8'),
   };
   let cachedBench20k = null;
   const savedStore = new Map();
