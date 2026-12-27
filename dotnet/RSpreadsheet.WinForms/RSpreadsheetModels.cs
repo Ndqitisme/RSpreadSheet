@@ -28,6 +28,9 @@ public enum RSpreadsheetDisplayMode
 
     /// <summary>Structured table display mode (left-aligned headers, 32px header height).</summary>
     Table = 1,
+
+    /// <summary>Viewer-only read-only mode (hides toolbar and formula bar; keeps selection, Copy, Find, Zoom, and sheet tabs).</summary>
+    Viewer = 2,
 }
 
 /// <summary>

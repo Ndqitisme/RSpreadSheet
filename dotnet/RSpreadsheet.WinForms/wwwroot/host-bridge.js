@@ -549,7 +549,9 @@ async function bootstrap() {
       syncDocumentThemeFromElement();
     }
     if (typeof params.culture === 'string' && params.culture.trim().length > 0) {
-      el.setAttribute('locale', params.culture.trim());
+      const nextCulture = params.culture.trim();
+      el.setAttribute('locale', nextCulture);
+      document.documentElement.lang = nextCulture;
     }
     if (typeof params.displayMode === 'string') {
       el.setAttribute('mode', params.displayMode);

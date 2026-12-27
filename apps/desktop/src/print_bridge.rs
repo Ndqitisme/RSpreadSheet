@@ -429,7 +429,7 @@ pub fn generate_vector_print_document(
     let date_text = setup
         .print_date_text
         .clone()
-        .unwrap_or_else(|| "2026-12-25".to_string());
+        .unwrap_or_else(current_local_date_iso);
 
     let mut pages_html = String::with_capacity(total_pages * 1024);
 
@@ -955,4 +955,35 @@ where
     }
 
     pages
+}
+
+/// Returns the current local calendar date formatted as `YYYY-MM-DD` (fixed locale-independent ISO format, `TD6`).
+fn current_local_date_iso() -> String {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::SystemInformation::GetLocalTime;
+        // SAFETY: `GetLocalTime` writes the current local system time into a stack-allocated `SYSTEMTIME`.
+        let st = unsafe { GetLocalTime() };
+        format!("{:04}-{:02}-{:02}", st.wYear, st.wMonth, st.wDay)
+    }
+    #[cfg(not(windows))]
+    {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        // Howard Hinnant's civil-from-days algorithm (UTC fallback on non-Windows).
+        let z = secs.div_euclid(86_400) + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z.rem_euclid(146_097) as u64;
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+        let y = yoe as i64 + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = y + i64::from(m <= 2);
+        format!("{year:04}-{m:02}-{d:02}")
+    }
 }

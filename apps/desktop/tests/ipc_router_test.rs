@@ -12,7 +12,9 @@ use rspreadsheet_desktop::file_assoc::InMemoryRegistryBackend;
 use rspreadsheet_desktop::ipc_router::{
     HostSideEffect, IpcResponse, IpcRouter, decode_base64, encode_base64,
 };
-use rspreadsheet_desktop::webview_host::{UiAssetRoots, resolve_custom_protocol_asset};
+use rspreadsheet_desktop::webview_host::{
+    UiAssetRoots, decode_ico_dib_rgba, resolve_custom_protocol_asset,
+};
 use rspreadsheet_desktop::win_webview2::SharedBufferRegistry;
 use rspreadsheet_xlsx::{LoadOptions, read_xlsx_bytes};
 use serde_json::{Value, json};
@@ -256,12 +258,62 @@ fn custom_protocol_serves_ui_and_wasm_assets_and_blocks_path_traversal() {
 
     let html_resp = resolve_custom_protocol_asset(&roots, "rspreadsheet://localhost/index.html");
     assert_eq!(html_resp.status(), StatusCode::OK);
+    assert_eq!(
+        html_resp.headers().get("cache-control").unwrap(),
+        "no-cache",
+        "HTML entry document must stay no-cache"
+    );
     let html_body = String::from_utf8_lossy(html_resp.body());
     assert!(html_body.contains("<r-spreadsheet"));
     assert!(!html_body.contains("file://"));
+    assert!(html_body.contains("href=\"/favicon.svg\""));
+    assert!(html_body.contains("href=\"/favicon.ico\""));
+    assert!(html_body.contains("In tiêu đề dòng/cột"));
+    assert!(!html_body.contains("In tiêu đề hàng/cột"));
 
     let js_resp = resolve_custom_protocol_asset(&roots, "rspreadsheet://localhost/desktop-bridge.js");
     assert_eq!(js_resp.status(), StatusCode::OK);
+    assert_eq!(
+        js_resp.headers().get("cache-control").unwrap(),
+        "public, max-age=86400, immutable"
+    );
+
+    let fav_svg_resp = resolve_custom_protocol_asset(&roots, "rspreadsheet://localhost/favicon.svg");
+    assert_eq!(fav_svg_resp.status(), StatusCode::OK);
+    assert_eq!(
+        fav_svg_resp.headers().get("content-type").unwrap(),
+        "image/svg+xml"
+    );
+    assert_eq!(
+        fav_svg_resp.headers().get("cache-control").unwrap(),
+        "public, max-age=86400, immutable"
+    );
+    assert!(String::from_utf8_lossy(fav_svg_resp.body()).contains("#C2410C"));
+
+    let fav_ico_resp = resolve_custom_protocol_asset(&roots, "rspreadsheet://localhost/favicon.ico");
+    assert_eq!(fav_ico_resp.status(), StatusCode::OK);
+    assert_eq!(
+        fav_ico_resp.headers().get("content-type").unwrap(),
+        "image/x-icon"
+    );
+    assert_eq!(
+        fav_ico_resp.headers().get("cache-control").unwrap(),
+        "public, max-age=86400, immutable"
+    );
+
+    // Multi-resolution ICO decoder must parse every DIB size cleanly from rspreadsheet.ico
+    for expected_sz in [16u32, 24, 32, 48] {
+        let (rgba, w, h) = decode_ico_dib_rgba(fav_ico_resp.body(), expected_sz)
+            .expect("decode embedded ICO DIB entry");
+        assert_eq!((w, h), (expected_sz, expected_sz));
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+        let has_rust_pixel = rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|p| p[3] == 255 && p[0] > 150 && p[1] < 110 && p[2] < 60);
+        assert!(has_rust_pixel, "ICO {expected_sz}x{expected_sz} must contain Warm Rust pixels");
+    }
 
     let core_resp =
         resolve_custom_protocol_asset(&roots, "rspreadsheet://localhost/assets/core/index.js");
@@ -275,6 +327,10 @@ fn custom_protocol_serves_ui_and_wasm_assets_and_blocks_path_traversal() {
     assert_eq!(
         wasm_resp.headers().get("content-type").unwrap(),
         "application/wasm"
+    );
+    assert_eq!(
+        wasm_resp.headers().get("cache-control").unwrap(),
+        "public, max-age=86400, immutable"
     );
     assert!(wasm_resp.body().starts_with(b"\0asm"));
 

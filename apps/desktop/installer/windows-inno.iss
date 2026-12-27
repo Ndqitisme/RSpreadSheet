@@ -10,7 +10,7 @@
 #define MyAppExeName "rspreadsheet.exe"
 
 #ifndef StageDir
-  #define StageDir "..\..\target\release\dist-portable\RSpreadsheet-Portable"
+  #define StageDir "..\..\..\target\release\dist-portable\RSpreadsheet-Portable"
 #endif
 
 [Setup]

@@ -71,7 +71,12 @@ public static class RSpreadsheetBridgeProtocol
 
     /// <summary>Maps a <see cref="RSpreadsheetDisplayMode"/> enum to the HTML <c>mode</c> attribute string.</summary>
     public static string ToProtocolDisplayMode(RSpreadsheetDisplayMode mode) =>
-        mode == RSpreadsheetDisplayMode.Table ? "table" : "sheet";
+        mode switch
+        {
+            RSpreadsheetDisplayMode.Table => "table",
+            RSpreadsheetDisplayMode.Viewer => "viewer",
+            _ => "sheet",
+        };
 
     /// <summary>Maps a <see cref="RSpreadsheetPrintFitMode"/> enum to the JS <c>PrintFitMode</c> literal.</summary>
     public static string ToProtocolFitMode(RSpreadsheetPrintFitMode fitMode) =>

@@ -1,6 +1,6 @@
 //! Safe Rust wrapper around Windows WebView2 COM (`ICoreWebView2`, `ICoreWebView2Environment12`,
-//! `ICoreWebView2_17`, `ICoreWebView2_16`, `ICoreWebView2_7`, `ICoreWebView2_3`) and native Win32
-//! Common File Dialogs (`GetOpenFileNameW` / `GetSaveFileNameW`) & console attachment.
+//! `ICoreWebView2_17`, `ICoreWebView2_16`, `ICoreWebView2_7`) and modern COM Common Item File
+//! Dialogs (`IFileOpenDialog` / `IFileSaveDialog`) & console attachment.
 //!
 //! Handle lifecycle guarantees (`D3`):
 //! - Every `ICoreWebView2SharedBuffer` created via `CreateSharedBuffer` is tracked in
@@ -289,41 +289,6 @@ pub fn detect_webview2_runtime_version() -> Option<String> {
     wry::webview_version().ok()
 }
 
-/// Maps `https://<host_name>/` to `folder_path` via `ICoreWebView2_3::SetVirtualHostNameToFolderMapping`
-/// (`0 file://` policy).
-#[cfg(windows)]
-pub fn map_virtual_host_to_folder(
-    webview: &wry::WebView,
-    host_name: &str,
-    folder_path: &Path,
-) -> Result<(), WinWebViewError> {
-    use webview2_com::Microsoft::Web::WebView2::Win32::{
-        COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW, ICoreWebView2_3,
-    };
-    use windows_core::{HSTRING, Interface, PCWSTR};
-    use wry::WebViewExtWindows;
-
-    let wv3: ICoreWebView2_3 = webview.webview().cast().map_err(|e| WinWebViewError::Com {
-        operation: "cast ICoreWebView2_3",
-        detail: e.to_string(),
-    })?;
-    let host_h = HSTRING::from(host_name);
-    let folder_h = HSTRING::from(folder_path.as_os_str());
-
-    // SAFETY: `host_h` and `folder_h` are valid NUL-terminated UTF-16 `HSTRING`s alive for the call.
-    unsafe {
-        wv3.SetVirtualHostNameToFolderMapping(
-            PCWSTR::from_raw(host_h.as_ptr()),
-            PCWSTR::from_raw(folder_h.as_ptr()),
-            COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW,
-        )
-        .map_err(|e| WinWebViewError::Com {
-            operation: "SetVirtualHostNameToFolderMapping",
-            detail: e.to_string(),
-        })
-    }
-}
-
 /// Posts a JSON string message from Rust host to JavaScript (`window.chrome.webview` `message` event on Windows,
 /// or `window.__RS_DESKTOP_ON_HOST_MESSAGE__` fallback on macOS/Linux).
 pub fn post_json_to_webview(webview: &wry::WebView, json_str: &str) -> Result<(), WinWebViewError> {
@@ -540,7 +505,8 @@ pub fn open_address(address: &str) {
     }
 }
 
-/// Native Windows Open File Dialog (`GetOpenFileNameW`) supporting multi-select for `.xlsx; .xls; .csv`.
+/// Modern Windows COM Open File Dialog (`IFileOpenDialog`) supporting unbounded multi-select for `.xlsx; .xls; .csv`.
+/// Intended to be invoked on a dedicated STA worker thread so `tao`'s event loop stays at `0.0%` CPU.
 pub fn pick_open_spreadsheet_files(owner_hwnd: Option<isize>) -> Vec<PathBuf> {
     #[cfg(windows)]
     {
@@ -553,7 +519,8 @@ pub fn pick_open_spreadsheet_files(owner_hwnd: Option<isize>) -> Vec<PathBuf> {
     }
 }
 
-/// Native Windows Save File Dialog (`GetSaveFileNameW`) for `.xlsx` / `.csv` or `.pdf`.
+/// Modern Windows COM Save File Dialog (`IFileSaveDialog`) for `.xlsx` / `.csv` or `.pdf`.
+/// Intended to be invoked on a dedicated STA worker thread so `tao`'s event loop stays at `0.0%` CPU.
 pub fn pick_save_file(
     owner_hwnd: Option<isize>,
     suggested_file_name: &str,
@@ -596,6 +563,34 @@ pub fn restore_and_focus_window(hwnd_raw: isize) {
     }
 }
 
+/// Brings `hwnd_raw` — or its currently active owned modal dialog (via `GetLastActivePopup`) —
+/// to the foreground without stealing focus from an active COM `IFileOpenDialog`/`IFileSaveDialog`.
+pub fn focus_window_or_active_popup(hwnd_raw: isize) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetLastActivePopup, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
+        };
+        if hwnd_raw != 0 {
+            let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+            // SAFETY: `hwnd` is our own active `tao` main window handle on the UI thread.
+            unsafe {
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                let popup = GetLastActivePopup(hwnd);
+                let target = if !popup.0.is_null() { popup } else { hwnd };
+                let _ = SetForegroundWindow(target);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd_raw;
+    }
+}
+
 /// When compiled with `#![windows_subsystem = "windows"]`, attaches to the parent interactive
 /// console ONLY when `stdout` is not already redirected to a pipe (so `Command::output()` in tests
 /// AND interactive `cmd.exe` / PowerShell `--version` / `--help` / `--check-env` both receive output,
@@ -619,48 +614,143 @@ pub fn attach_parent_console_for_cli() {
 
 #[cfg(windows)]
 mod win32_dialogs {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
     use std::path::PathBuf;
 
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::Controls::Dialogs::{
-        GetOpenFileNameW, GetSaveFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER,
-        OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
-        OPENFILENAMEW,
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
+        CoInitializeEx, CoTaskMemFree, CoUninitialize,
     };
-    use windows_core::{PCWSTR, PWSTR};
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{
+        FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR,
+        FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, FileOpenDialog, FileSaveDialog, IFileOpenDialog,
+        IFileSaveDialog, IShellItem, SIGDN_FILESYSPATH,
+    };
+    use windows_core::{HSTRING, PCWSTR};
+
+    /// RAII COM STA apartment guard: ensures every successful `CoInitializeEx` (`S_OK` / `S_FALSE`)
+    /// is paired with `CoUninitialize` AFTER all COM interface pointers have been dropped.
+    struct ComStaGuard {
+        should_uninit: bool,
+    }
+
+    impl ComStaGuard {
+        fn enter() -> Option<Self> {
+            // SAFETY: initializes single-threaded COM apartment on the calling dialog worker thread.
+            let hr = unsafe {
+                CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+            };
+            if hr.is_ok() {
+                Some(Self {
+                    should_uninit: true,
+                })
+            } else {
+                None
+            }
+        }
+    }
+
+    impl Drop for ComStaGuard {
+        fn drop(&mut self) {
+            if self.should_uninit {
+                // SAFETY: matches the successful `CoInitializeEx` call on this thread.
+                unsafe {
+                    CoUninitialize();
+                }
+            }
+        }
+    }
+
+    fn owner_hwnd_opt(owner_hwnd: Option<isize>) -> Option<HWND> {
+        owner_hwnd
+            .filter(|&h| h != 0)
+            .map(|h| HWND(h as *mut core::ffi::c_void))
+    }
+
+    fn extract_shell_item_path(item: &IShellItem) -> Option<PathBuf> {
+        // SAFETY: `GetDisplayName(SIGDN_FILESYSPATH)` returns a `CoTaskMemAlloc`-allocated UTF-16 string.
+        let pwstr = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH).ok()? };
+        if pwstr.is_null() {
+            return None;
+        }
+        // SAFETY: `pwstr` is NUL-terminated UTF-16; free unconditionally via `CoTaskMemFree`.
+        let path = unsafe {
+            let wide = pwstr.as_wide();
+            let p = PathBuf::from(OsString::from_wide(wide));
+            CoTaskMemFree(Some(pwstr.0 as *const core::ffi::c_void));
+            p
+        };
+        if path.as_os_str().is_empty() {
+            None
+        } else {
+            Some(path)
+        }
+    }
 
     pub(super) fn open_files_dialog(owner_hwnd: Option<isize>) -> Vec<PathBuf> {
-        // Double-NUL terminated Win32 filter string
-        let filter_raw = "Bảng tính (*.xlsx;*.xls;*.csv)\0*.xlsx;*.xls;*.csv\0Excel OpenXML (*.xlsx)\0*.xlsx\0Excel 97-2003 (*.xls)\0*.xls\0CSV UTF-8 (*.csv)\0*.csv\0Tất cả tệp (*.*)\0*.*\0\0";
-        let filter_utf16: Vec<u16> = filter_raw.encode_utf16().collect();
-        let title_utf16: Vec<u16> = "Mở bảng tính — RSpreadsheet\0".encode_utf16().collect();
-
-        let mut file_buf = vec![0u16; 32_768];
-        let hwnd = HWND(owner_hwnd.unwrap_or(0) as *mut core::ffi::c_void);
-
-        let mut ofn = OPENFILENAMEW {
-            lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
-            hwndOwner: hwnd,
-            lpstrFilter: PCWSTR::from_raw(filter_utf16.as_ptr()),
-            nFilterIndex: 1,
-            lpstrFile: PWSTR::from_raw(file_buf.as_mut_ptr()),
-            nMaxFile: file_buf.len() as u32,
-            lpstrTitle: PCWSTR::from_raw(title_utf16.as_ptr()),
-            Flags: OFN_EXPLORER
-                | OFN_ALLOWMULTISELECT
-                | OFN_FILEMUSTEXIST
-                | OFN_PATHMUSTEXIST
-                | OFN_NOCHANGEDIR,
-            ..Default::default()
+        let Some(_com_guard) = ComStaGuard::enter() else {
+            return Vec::new();
         };
 
-        // SAFETY: `ofn` buffers outlive `GetOpenFileNameW` and `nMaxFile` matches `file_buf.len()`.
-        let ok = unsafe { GetOpenFileNameW(&mut ofn).as_bool() };
-        if !ok {
-            return Vec::new();
-        }
+        // Inner scope guarantees all COM objects are released BEFORE `ComStaGuard` calls `CoUninitialize`.
+        let result = (|| -> windows_core::Result<Vec<PathBuf>> {
+            // SAFETY: COM STA initialized by `_com_guard`.
+            let dialog: IFileOpenDialog =
+                unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)? };
 
-        parse_multiselect_utf16_buffer(&file_buf)
+            let filters_owned: Vec<(HSTRING, HSTRING)> = vec![
+                (
+                    HSTRING::from("Bảng tính (*.xlsx;*.xls;*.csv)"),
+                    HSTRING::from("*.xlsx;*.xls;*.csv"),
+                ),
+                (HSTRING::from("Excel OpenXML (*.xlsx)"), HSTRING::from("*.xlsx")),
+                (HSTRING::from("Excel 97-2003 (*.xls)"), HSTRING::from("*.xls")),
+                (HSTRING::from("CSV UTF-8 (*.csv)"), HSTRING::from("*.csv")),
+                (HSTRING::from("Tất cả tệp (*.*)"), HSTRING::from("*.*")),
+            ];
+            let specs: Vec<COMDLG_FILTERSPEC> = filters_owned
+                .iter()
+                .map(|(name, spec)| COMDLG_FILTERSPEC {
+                    pszName: PCWSTR::from_raw(name.as_ptr()),
+                    pszSpec: PCWSTR::from_raw(spec.as_ptr()),
+                })
+                .collect();
+
+            let title = HSTRING::from("Mở bảng tính — RSpreadsheet");
+
+            // SAFETY: `specs` and `title` remain alive for the duration of these synchronous COM calls.
+            unsafe {
+                dialog.SetFileTypes(&specs)?;
+                dialog.SetFileTypeIndex(1)?;
+                dialog.SetTitle(PCWSTR::from_raw(title.as_ptr()))?;
+                let opts = dialog.GetOptions()?;
+                dialog.SetOptions(
+                    opts | FOS_ALLOWMULTISELECT
+                        | FOS_FILEMUSTEXIST
+                        | FOS_PATHMUSTEXIST
+                        | FOS_FORCEFILESYSTEM
+                        | FOS_NOCHANGEDIR,
+                )?;
+                dialog.Show(owner_hwnd_opt(owner_hwnd))?;
+
+                let results = dialog.GetResults()?;
+                let count = results.GetCount()?;
+                let mut paths = Vec::with_capacity(count as usize);
+                for idx in 0..count {
+                    if let Ok(item) = results.GetItemAt(idx) {
+                        if let Some(p) = extract_shell_item_path(&item) {
+                            paths.push(p);
+                        }
+                    }
+                }
+                Ok(paths)
+            }
+        })();
+
+        result.unwrap_or_default()
     }
 
     pub(super) fn save_file_dialog(
@@ -668,82 +758,77 @@ mod win32_dialogs {
         suggested_file_name: &str,
         pdf_mode: bool,
     ) -> Option<PathBuf> {
-        let (filter_raw, title_raw, def_ext_raw) = if pdf_mode {
-            (
-                "Tài liệu PDF Vector (*.pdf)\0*.pdf\0\0",
-                "Xuất PDF Vector — RSpreadsheet\0",
-                "pdf\0",
-            )
-        } else {
-            (
-                "Excel OpenXML (*.xlsx)\0*.xlsx\0CSV UTF-8 (*.csv)\0*.csv\0\0",
-                "Lưu bảng tính — RSpreadsheet\0",
-                "xlsx\0",
-            )
-        };
+        let _com_guard = ComStaGuard::enter()?;
 
-        let filter_utf16: Vec<u16> = filter_raw.encode_utf16().collect();
-        let title_utf16: Vec<u16> = title_raw.encode_utf16().collect();
-        let def_ext_utf16: Vec<u16> = def_ext_raw.encode_utf16().collect();
+        let result = (|| -> windows_core::Result<Option<PathBuf>> {
+            // SAFETY: COM STA initialized by `_com_guard`.
+            let dialog: IFileSaveDialog =
+                unsafe { CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)? };
 
-        let mut file_buf = vec![0u16; 4_096];
-        for (idx, u) in suggested_file_name.encode_utf16().enumerate() {
-            if idx + 1 >= file_buf.len() {
-                break;
-            }
-            file_buf[idx] = u;
-        }
+            let (filters_owned, title_str, filter_index, def_ext_str): (
+                Vec<(HSTRING, HSTRING)>,
+                &str,
+                u32,
+                &str,
+            ) = if pdf_mode {
+                (
+                    vec![(
+                        HSTRING::from("Tài liệu PDF Vector (*.pdf)"),
+                        HSTRING::from("*.pdf"),
+                    )],
+                    "Xuất PDF Vector — RSpreadsheet",
+                    1,
+                    "pdf",
+                )
+            } else {
+                let is_csv_suggested = suggested_file_name.to_ascii_lowercase().ends_with(".csv");
+                (
+                    vec![
+                        (HSTRING::from("Excel OpenXML (*.xlsx)"), HSTRING::from("*.xlsx")),
+                        (HSTRING::from("CSV UTF-8 (*.csv)"), HSTRING::from("*.csv")),
+                    ],
+                    "Lưu bảng tính — RSpreadsheet",
+                    if is_csv_suggested { 2 } else { 1 },
+                    if is_csv_suggested { "csv" } else { "xlsx" },
+                )
+            };
 
-        let hwnd = HWND(owner_hwnd.unwrap_or(0) as *mut core::ffi::c_void);
-        let mut ofn = OPENFILENAMEW {
-            lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
-            hwndOwner: hwnd,
-            lpstrFilter: PCWSTR::from_raw(filter_utf16.as_ptr()),
-            nFilterIndex: 1,
-            lpstrFile: PWSTR::from_raw(file_buf.as_mut_ptr()),
-            nMaxFile: file_buf.len() as u32,
-            lpstrTitle: PCWSTR::from_raw(title_utf16.as_ptr()),
-            lpstrDefExt: PCWSTR::from_raw(def_ext_utf16.as_ptr()),
-            Flags: OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
-            ..Default::default()
-        };
+            let specs: Vec<COMDLG_FILTERSPEC> = filters_owned
+                .iter()
+                .map(|(name, spec)| COMDLG_FILTERSPEC {
+                    pszName: PCWSTR::from_raw(name.as_ptr()),
+                    pszSpec: PCWSTR::from_raw(spec.as_ptr()),
+                })
+                .collect();
 
-        // SAFETY: `ofn` pointers and buffer capacities remain valid for the modal call.
-        let ok = unsafe { GetSaveFileNameW(&mut ofn).as_bool() };
-        if !ok {
-            return None;
-        }
+            let title = HSTRING::from(title_str);
+            let file_name = HSTRING::from(suggested_file_name);
+            let def_ext = HSTRING::from(def_ext_str);
 
-        let nul_pos = file_buf
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(file_buf.len());
-        if nul_pos == 0 {
-            return None;
-        }
-        Some(PathBuf::from(String::from_utf16_lossy(&file_buf[..nul_pos])))
-    }
-
-    fn parse_multiselect_utf16_buffer(buf: &[u16]) -> Vec<PathBuf> {
-        let mut parts: Vec<String> = Vec::new();
-        let mut start = 0usize;
-        for i in 0..buf.len() {
-            if buf[i] == 0 {
-                if i == start {
-                    break; // Double-NUL end
+            // SAFETY: all HSTRINGs and specs remain alive for the duration of these synchronous COM calls.
+            unsafe {
+                dialog.SetFileTypes(&specs)?;
+                dialog.SetFileTypeIndex(filter_index)?;
+                dialog.SetTitle(PCWSTR::from_raw(title.as_ptr()))?;
+                if !suggested_file_name.is_empty() {
+                    dialog.SetFileName(PCWSTR::from_raw(file_name.as_ptr()))?;
                 }
-                parts.push(String::from_utf16_lossy(&buf[start..i]));
-                start = i + 1;
+                dialog.SetDefaultExtension(PCWSTR::from_raw(def_ext.as_ptr()))?;
+                let opts = dialog.GetOptions()?;
+                dialog.SetOptions(
+                    opts | FOS_OVERWRITEPROMPT
+                        | FOS_PATHMUSTEXIST
+                        | FOS_FORCEFILESYSTEM
+                        | FOS_NOCHANGEDIR,
+                )?;
+                dialog.Show(owner_hwnd_opt(owner_hwnd))?;
+
+                let item = dialog.GetResult()?;
+                Ok(extract_shell_item_path(&item))
             }
-        }
-        if parts.is_empty() {
-            Vec::new()
-        } else if parts.len() == 1 {
-            vec![PathBuf::from(&parts[0])]
-        } else {
-            let dir = PathBuf::from(&parts[0]);
-            parts[1..].iter().map(|name| dir.join(name)).collect()
-        }
+        })();
+
+        result.ok().flatten()
     }
 }
 

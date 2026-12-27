@@ -3,32 +3,43 @@
 //! Drag-and-Drop, and Single-Instance Named Pipe wakeup integration.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::env;
+use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use http::{Response, StatusCode, header};
+use http::{HeaderMap, Method, Response, StatusCode, header};
 use serde_json::json;
 use tao::dpi::{LogicalSize, Size};
 use tao::event::{Event, StartCause, WindowEvent};
-use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
-use tao::window::{Icon, Window, WindowBuilder};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopClosed, EventLoopProxy};
+use tao::window::{Icon, Theme as TaoTheme, Window, WindowBuilder};
 use wry::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use wry::{DragDropEvent, NewWindowResponse, WebContext, WebView, WebViewBuilder};
+use wry::{
+    DragDropEvent, NewWindowResponse, RequestAsyncResponder, WebContext, WebView, WebViewBuilder,
+};
 
-use crate::document_manager::resolve_default_app_data_dir;
-use crate::ipc_router::{HostSideEffect, IpcDispatchOutcome, IpcResponse, IpcRouter};
-use crate::print_bridge::ActiveUiTheme;
+use crate::document_manager::{DocumentError, TabId, resolve_default_app_data_dir};
+use crate::ipc_router::{
+    BinaryRecoveryOutcome, HostSideEffect, IpcDispatchOutcome, IpcResponse, IpcRouter,
+};
+use crate::print_bridge::{ActiveUiTheme, DesktopPrintSetup};
 use crate::single_instance::{
     SingleInstanceOutcome, SingleInstancePayload, default_pipe_name, try_acquire_or_forward,
 };
 use crate::win_webview2::{
-    DEFAULT_SHARED_BUFFER_TTL, SHARED_BUFFER_REAP_INTERVAL, SharedBufferRegistry,
-    open_address, pick_open_spreadsheet_files, pick_save_file, post_json_to_webview, restore_and_focus_window,
-    show_system_print_dialog,
+    DEFAULT_SHARED_BUFFER_TTL, MAX_SHARED_BUFFER_BYTES, SHARED_BUFFER_REAP_INTERVAL,
+    SharedBufferRegistry, focus_window_or_active_popup, open_address, pick_open_spreadsheet_files,
+    pick_save_file, post_json_to_webview, restore_and_focus_window, show_system_print_dialog,
 };
+
+/// Embedded multi-resolution brand icon (`16/24/32/48` DIB + `256` PNG) kept in strict single-source sync
+/// with PE resource `1 ICON` (`build.rs`) and `@rspreadsheet/theme`'s `BRAND_LOGO_SVG`.
+const EMBEDDED_APP_ICON_ICO: &[u8] = include_bytes!("../assets/rspreadsheet.ico");
 
 /// Maximum wait time for the WebView UI to acknowledge `WindowEvent::CloseRequested` before
 /// fallback native recovery flush & exit kicks in (preventing stuck windows if WebView crashes).
@@ -40,8 +51,19 @@ pub const CUSTOM_PROTOCOL_NAME: &str = "rspreadsheet";
 /// Entry URL loaded into the single `WebView` (`wry` maps this to `http://rspreadsheet.localhost/index.html` on Windows).
 pub const CUSTOM_PROTOCOL_ENTRY_URL: &str = "rspreadsheet://localhost/index.html";
 
-/// Optional WebView2 VirtualHost domain mapped when running from a self-contained packaged `ui/` folder.
-pub const VIRTUAL_HOST_DOMAIN: &str = "app.rspreadsheet.local";
+/// Binary custom-protocol IPC endpoint for zero-Base64 crash-recovery uploads (`POST ?tabId=<id>`).
+pub const BINARY_RECOVERY_SAVE_PATH: &str = "/__ipc/recovery-save";
+
+/// Per-launch random bearer token HTTP header gating [`BINARY_RECOVERY_SAVE_PATH`].
+pub const IPC_TOKEN_HEADER: &str = "x-rs-ipc-token";
+
+/// Maximum individual asset size held in Rust RAM by [`ProtocolAssetCache`] (`512 KiB`).
+/// Multi-MB `.wasm` binaries are intentionally skipped here because WebView2 already caches them
+/// via `Cache-Control: public, max-age=86400, immutable` without duplicating 3–4 MB in Rust heap.
+pub const MAX_CACHEABLE_ASSET_BYTES: usize = 512 * 1024;
+
+/// Hard upper bound on total bytes stored across all entries in [`ProtocolAssetCache`] (`4 MiB`).
+pub const MAX_TOTAL_PROTOCOL_CACHE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Resolved filesystem roots for serving `/index.html`, `/desktop.css`, `/desktop-bridge.js`,
 /// and `/assets/{theme,plugin-sdk,collab,core,wasm,wasm-xls}/...` in both Portable/Installed and Dev layouts.
@@ -144,13 +166,8 @@ fn find_repo_packages_ancestor(start: &Path) -> Option<PathBuf> {
     })
 }
 
-/// Pure, headless-testable HTTP responder for `rspreadsheet://localhost/<path>` requests.
-/// Enforces strict path-traversal protection (`..`, `%2e%2e`, `\`, NUL, drive prefixes) and exact MIME types.
-pub fn resolve_custom_protocol_asset(
-    roots: &UiAssetRoots,
-    raw_uri: &str,
-) -> Response<Vec<u8>> {
-    // Strip scheme + authority + query string
+/// Strips scheme, authority, `?query`, and `#hash` from a custom-protocol URI to obtain a normalized path.
+pub fn normalize_protocol_path(raw_uri: &str) -> &str {
     let path_with_query = if let Some((_, after_scheme)) = raw_uri.split_once("://") {
         match after_scheme.find('/') {
             Some(slash_idx) => &after_scheme[slash_idx..],
@@ -159,13 +176,201 @@ pub fn resolve_custom_protocol_asset(
     } else {
         raw_uri
     };
-    let raw_path = path_with_query
-        .split('?')
-        .next()
-        .unwrap_or("/")
+    let no_frag = path_with_query.split('#').next().unwrap_or("/");
+    let no_query = no_frag.split('?').next().unwrap_or("/");
+    if no_query.is_empty() { "/" } else { no_query }
+}
+
+/// Returns `true` when `raw_uri` targets the binary recovery upload endpoint (`/__ipc/recovery-save`).
+#[inline]
+pub fn is_binary_recovery_save_uri(raw_uri: &str) -> bool {
+    normalize_protocol_path(raw_uri) == BINARY_RECOVERY_SAVE_PATH
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Validates an incoming binary custom-protocol recovery upload request
+/// (`POST /__ipc/recovery-save?tabId=<id>[&seq=<n>]`) against method, per-launch `X-RS-IPC-Token`,
+/// `tabId` and optional monotonic `seq` query parameters, and safe payload size bounds.
+pub fn validate_binary_recovery_request_with_seq(
+    method: &Method,
+    raw_uri: &str,
+    headers: &HeaderMap,
+    expected_token: &str,
+    body_len: usize,
+) -> Result<(TabId, Option<u64>), (StatusCode, &'static str)> {
+    if *method != Method::POST {
+        return Err((
+            StatusCode::METHOD_NOT_ALLOWED,
+            "Phương thức không hợp lệ; chỉ chấp nhận POST.",
+        ));
+    }
+    if expected_token.is_empty() {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "Thiếu mã xác thực phiên X-RS-IPC-Token.",
+        ));
+    }
+    let provided_token = headers
+        .get(IPC_TOKEN_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !constant_time_eq(provided_token.as_bytes(), expected_token.as_bytes()) {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "Sai hoặc thiếu mã xác thực X-RS-IPC-Token.",
+        ));
+    }
+
+    let query = raw_uri
         .split('#')
         .next()
-        .unwrap_or("/");
+        .unwrap_or("")
+        .split_once('?')
+        .map(|(_, q)| q)
+        .unwrap_or("");
+    let mut tab_id_val: Option<u64> = None;
+    let mut seq_val: Option<u64> = None;
+    for pair in query.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        if k == "tabId" {
+            tab_id_val = v.parse::<u64>().ok();
+        } else if k == "seq" {
+            match v.parse::<u64>() {
+                Ok(n) if n > 0 => seq_val = Some(n),
+                _ => {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        "Tham số truy vấn 'seq' không hợp lệ.",
+                    ));
+                }
+            }
+        }
+    }
+    let Some(tab_id) = tab_id_val else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Thiếu hoặc sai tham số truy vấn 'tabId'.",
+        ));
+    };
+
+    if body_len == 0 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Nội dung bản sao phục hồi rỗng (0 byte).",
+        ));
+    }
+    if body_len > MAX_SHARED_BUFFER_BYTES {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Bản sao phục hồi vượt quá giới hạn kích thước an toàn.",
+        ));
+    }
+
+    Ok((TabId(tab_id), seq_val))
+}
+
+/// Validates an incoming binary custom-protocol recovery upload request (`POST /__ipc/recovery-save?tabId=<id>`)
+/// and returns its validated [`TabId`].
+pub fn validate_binary_recovery_request(
+    method: &Method,
+    raw_uri: &str,
+    headers: &HeaderMap,
+    expected_token: &str,
+    body_len: usize,
+) -> Result<TabId, (StatusCode, &'static str)> {
+    validate_binary_recovery_request_with_seq(method, raw_uri, headers, expected_token, body_len)
+        .map(|(tab_id, _)| tab_id)
+}
+
+/// Processes a validated binary recovery upload through [`IpcRouter`] and builds its HTTP JSON response:
+/// - `200 OK` `{ ok: true, staleIgnored: false, recovery, previousWriteError }` when accepted
+/// - `200 OK` `{ ok: true, staleIgnored: true, receivedSeq, latestSeq }` when superseded (`#44-4`)
+/// - `410 GONE` `{ ok: false, error: { code: "TAB_NOT_FOUND", message } }` when tab was closed (`#44-8`)
+/// - `400`/`500` with structured `error.code` for format / I/O failures.
+pub fn build_binary_recovery_http_response(
+    router: &mut IpcRouter,
+    tab_id: TabId,
+    seq: Option<u64>,
+    xlsx_bytes: &[u8],
+) -> Response<Vec<u8>> {
+    let prev_err = router.last_recovery_write_error(tab_id);
+    match router.handle_binary_recovery_save_with_seq(tab_id, xlsx_bytes, seq) {
+        Ok(BinaryRecoveryOutcome::Accepted(manifest)) => build_http_response(
+            StatusCode::OK,
+            "application/json; charset=utf-8",
+            json!({
+                "ok": true,
+                "staleIgnored": false,
+                "recovery": manifest,
+                "previousWriteError": prev_err,
+            })
+            .to_string()
+            .into_bytes(),
+        ),
+        Ok(BinaryRecoveryOutcome::StaleIgnored {
+            received_seq,
+            latest_seq,
+        }) => build_http_response(
+            StatusCode::OK,
+            "application/json; charset=utf-8",
+            json!({
+                "ok": true,
+                "staleIgnored": true,
+                "receivedSeq": received_seq,
+                "latestSeq": latest_seq,
+                "previousWriteError": prev_err,
+            })
+            .to_string()
+            .into_bytes(),
+        ),
+        Err(err) => {
+            let (status, code) = match err {
+                DocumentError::TabNotFound(_) => (StatusCode::GONE, "TAB_NOT_FOUND"),
+                DocumentError::Format { .. } => {
+                    (StatusCode::BAD_REQUEST, "SPREADSHEET_FORMAT_ERROR")
+                }
+                DocumentError::CorruptRecovery { .. } => {
+                    (StatusCode::BAD_REQUEST, "CORRUPT_RECOVERY")
+                }
+                DocumentError::Io { .. } => (StatusCode::INTERNAL_SERVER_ERROR, "FILE_IO_ERROR"),
+                _ => (StatusCode::INTERNAL_SERVER_ERROR, "RECOVERY_SAVE_FAILED"),
+            };
+            build_http_response(
+                status,
+                "application/json; charset=utf-8",
+                json!({
+                    "ok": false,
+                    "error": {
+                        "code": code,
+                        "message": err.to_string(),
+                    }
+                })
+                .to_string()
+                .into_bytes(),
+            )
+        }
+    }
+}
+
+/// Pure, headless-testable HTTP responder for `rspreadsheet://localhost/<path>` requests.
+/// Enforces strict path-traversal protection (`..`, `%2e%2e`, `\`, NUL, drive prefixes) and exact MIME types.
+pub fn resolve_custom_protocol_asset(
+    roots: &UiAssetRoots,
+    raw_uri: &str,
+) -> Response<Vec<u8>> {
+    let raw_path = normalize_protocol_path(raw_uri);
 
     if raw_path.contains('\\') || raw_path.contains('\0') {
         return build_http_response(
@@ -227,13 +432,457 @@ pub fn resolve_custom_protocol_asset(
     match fs::read(&file_path) {
         Ok(bytes) => {
             let mime = mime_for_path(&file_path);
-            build_http_response(StatusCode::OK, mime, bytes)
+            let cache_ctrl = cache_control_for_path(&file_path);
+            build_http_response_with_cache(StatusCode::OK, mime, cache_ctrl, bytes)
         }
         Err(_) => build_http_response(
             StatusCode::NOT_FOUND,
             "text/plain; charset=utf-8",
             b"Asset unreadable.".to_vec(),
         ),
+    }
+}
+
+/// Shared immutable asset entry stored in [`ProtocolAssetCache`] using `Arc<[u8]>` so cache
+/// hits avoid copying multi-kilobyte buffers under the read lock.
+#[derive(Clone, Debug)]
+pub struct CachedProtocolAsset {
+    pub mime: &'static str,
+    pub cache_control: &'static str,
+    body: Arc<[u8]>,
+}
+
+impl CachedProtocolAsset {
+    /// Returns a zero-copy clone of the underlying shared byte slice.
+    #[inline]
+    pub fn body_arc(&self) -> Arc<[u8]> {
+        Arc::clone(&self.body)
+    }
+
+    /// Builds an HTTP 200 response from this cached asset.
+    pub fn into_http_response(self) -> Response<Vec<u8>> {
+        build_http_response_with_cache(
+            StatusCode::OK,
+            self.mime,
+            self.cache_control,
+            self.body.to_vec(),
+        )
+    }
+}
+
+#[derive(Default)]
+struct ProtocolAssetCacheInner {
+    entries: HashMap<String, CachedProtocolAsset>,
+    total_bytes: usize,
+}
+
+/// Bounded in-memory cache for small immutable static assets (`.js`, `.css`, `.svg`, `.ico`, `.png`, `.woff2`)
+/// served over `rspreadsheet://localhost/`:
+/// - Keyed by normalized path stripped of `?query` / `#hash` (preventing query-string cache-busting leaks).
+/// - Stores `Arc<[u8]>` with a hard per-asset & total-bytes cap (skipping multi-MB `.wasm` already cached by WebView2 HTTP cache).
+/// - Disabled automatically in dev workspace mode (`roots.repo_packages_dir.is_some()`) so rebuilds never serve stale assets.
+#[derive(Clone)]
+pub struct ProtocolAssetCache {
+    enabled: bool,
+    max_asset_bytes: usize,
+    max_total_bytes: usize,
+    inner: Arc<RwLock<ProtocolAssetCacheInner>>,
+}
+
+impl ProtocolAssetCache {
+    /// Creates a cache configured from discovered [`UiAssetRoots`] (bypassed automatically in dev mode).
+    pub fn for_roots(roots: &UiAssetRoots) -> Self {
+        Self::with_limits(
+            roots.repo_packages_dir.is_none(),
+            MAX_CACHEABLE_ASSET_BYTES,
+            MAX_TOTAL_PROTOCOL_CACHE_BYTES,
+        )
+    }
+
+    /// Creates a cache with explicit enable flag and byte limits (also used by unit tests).
+    pub fn with_limits(enabled: bool, max_asset_bytes: usize, max_total_bytes: usize) -> Self {
+        Self {
+            enabled,
+            max_asset_bytes,
+            max_total_bytes,
+            inner: Arc::new(RwLock::new(ProtocolAssetCacheInner::default())),
+        }
+    }
+
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn entry_count(&self) -> usize {
+        self.inner
+            .read()
+            .map(|g| g.entries.len())
+            .unwrap_or(0)
+    }
+
+    pub fn total_cached_bytes(&self) -> usize {
+        self.inner
+            .read()
+            .map(|g| g.total_bytes)
+            .unwrap_or(0)
+    }
+
+    /// Looks up a cached entry by normalized path (stripped of `?query`/`#hash`), returning a
+    /// zero-copy [`CachedProtocolAsset`] (`Arc<[u8]>`).
+    pub fn get(&self, raw_uri: &str) -> Option<CachedProtocolAsset> {
+        if !self.enabled {
+            return None;
+        }
+        let key = normalize_protocol_path(raw_uri);
+        let guard = self.inner.read().ok()?;
+        guard.entries.get(key).cloned()
+    }
+
+    /// Inserts a small, immutable, non-WASM HTTP 200 asset under its normalized path key if within byte caps.
+    /// Returns `true` when stored in cache, `false` when skipped/bypassed.
+    pub fn insert_if_cacheable(&self, raw_uri: &str, resp: &Response<Vec<u8>>) -> bool {
+        if !self.enabled || resp.status() != StatusCode::OK {
+            return false;
+        }
+        let cache_hdr = resp
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("no-cache");
+        if cache_hdr == "no-cache" {
+            return false;
+        }
+        // Skip multi-MB `application/wasm` binaries here so Rust RAM never permanently pins 3–4 MB
+        // copies that WebView2's HTTP cache already serves directly via `Cache-Control: immutable`.
+        let mime = match resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/octet-stream")
+        {
+            "text/css; charset=utf-8" => "text/css; charset=utf-8",
+            "text/javascript; charset=utf-8" => "text/javascript; charset=utf-8",
+            "image/svg+xml" => "image/svg+xml",
+            "image/x-icon" => "image/x-icon",
+            "image/png" => "image/png",
+            "font/woff2" => "font/woff2",
+            _ => return false,
+        };
+        let body_len = resp.body().len();
+        if body_len == 0 || body_len > self.max_asset_bytes {
+            return false;
+        }
+        let static_cache = if cache_hdr.contains("immutable") {
+            "public, max-age=86400, immutable"
+        } else {
+            "public, max-age=3600"
+        };
+        let key = normalize_protocol_path(raw_uri).to_string();
+        if let Ok(mut guard) = self.inner.write() {
+            let prev_len = guard.entries.get(&key).map_or(0, |e| e.body.len());
+            let next_total = guard.total_bytes.saturating_sub(prev_len).saturating_add(body_len);
+            if next_total > self.max_total_bytes {
+                return false;
+            }
+            guard.total_bytes = next_total;
+            guard.entries.insert(
+                key,
+                CachedProtocolAsset {
+                    mime,
+                    cache_control: static_cache,
+                    body: Arc::<[u8]>::from(resp.body().as_slice()),
+                },
+            );
+            return true;
+        }
+        false
+    }
+}
+
+/// Coordinates cross-thread COM file dialogs (`IFileOpenDialog` / `IFileSaveDialog`) and async
+/// `PrintToPdf` exports with `CloseRequested`, `SingleInstanceWake`, and file-drop events (`#24-5`, `#44-3`, `#44-9a`):
+/// - Blocks window destruction while `rs-file-dialog` holds `owner_hwnd` inside `dialog.Show(owner_hwnd)`.
+/// - Tracks overlapping async PDF exports with a reference count (`usize`) so one completion never clears another.
+/// - Queues incoming `SingleInstanceWake` & dropped files until the modal dialog (and any Light-Paper
+///   PDF export DOM mode) completes, preventing mid-dialog tab/DOM corruption.
+#[derive(Default, Debug)]
+pub struct DialogLifecycleGuard {
+    dialog_in_flight: bool,
+    pdf_export_in_flight: usize,
+    queued_files: Vec<PathBuf>,
+    queued_wakes: Vec<SingleInstancePayload>,
+}
+
+impl DialogLifecycleGuard {
+    #[inline]
+    pub fn is_dialog_in_flight(&self) -> bool {
+        self.dialog_in_flight
+    }
+
+    #[inline]
+    pub fn is_pdf_export_in_flight(&self) -> bool {
+        self.pdf_export_in_flight > 0
+    }
+
+    #[inline]
+    pub fn pdf_export_in_flight_count(&self) -> usize {
+        self.pdf_export_in_flight
+    }
+
+    /// Returns `true` when opening new tabs or switching `active_tab_id` must be deferred.
+    #[inline]
+    pub fn is_busy_for_tab_mutation(&self) -> bool {
+        self.dialog_in_flight || self.pdf_export_in_flight > 0
+    }
+
+    /// Returns `false` while a Win32 COM modal dialog holds `owner_hwnd`, preventing use-after-free HWND teardown.
+    #[inline]
+    pub fn can_accept_close_request(&self) -> bool {
+        !self.dialog_in_flight
+    }
+
+    /// Attempts to enter modal dialog state; returns `false` if a dialog is already active.
+    pub fn begin_file_dialog(&mut self) -> bool {
+        if self.dialog_in_flight {
+            return false;
+        }
+        self.dialog_in_flight = true;
+        true
+    }
+
+    pub fn end_file_dialog(&mut self) {
+        self.dialog_in_flight = false;
+    }
+
+    pub fn begin_pdf_export(&mut self) {
+        self.pdf_export_in_flight = self.pdf_export_in_flight.saturating_add(1);
+    }
+
+    pub fn end_pdf_export(&mut self) {
+        self.pdf_export_in_flight = self.pdf_export_in_flight.saturating_sub(1);
+    }
+
+    /// Returns `Some(paths)` when safe to open immediately; otherwise queues them FIFO until idle.
+    pub fn queue_or_pass_files(
+        &mut self,
+        ui_ready: bool,
+        paths: Vec<PathBuf>,
+    ) -> Option<Vec<PathBuf>> {
+        if paths.is_empty() {
+            return None;
+        }
+        if ui_ready && !self.is_busy_for_tab_mutation() {
+            Some(paths)
+        } else {
+            self.queued_files.extend(paths);
+            None
+        }
+    }
+
+    /// Returns `Some(wake)` when safe to process immediately; otherwise queues it FIFO until idle.
+    pub fn queue_or_pass_wake(
+        &mut self,
+        ui_ready: bool,
+        wake: SingleInstancePayload,
+    ) -> Option<SingleInstancePayload> {
+        if ui_ready && !self.is_busy_for_tab_mutation() {
+            Some(wake)
+        } else {
+            self.queued_wakes.push(wake);
+            None
+        }
+    }
+
+    /// Drains all deferred file drops and single-instance wakes once UI is ready and no dialog/PDF export is active.
+    pub fn drain_ready(&mut self, ui_ready: bool) -> (Vec<PathBuf>, Vec<SingleInstancePayload>) {
+        if !ui_ready || self.is_busy_for_tab_mutation() {
+            return (Vec::new(), Vec::new());
+        }
+        (
+            std::mem::take(&mut self.queued_files),
+            std::mem::take(&mut self.queued_wakes),
+        )
+    }
+
+    #[inline]
+    pub fn pending_file_count(&self) -> usize {
+        self.queued_files.len()
+    }
+
+    #[inline]
+    pub fn pending_wake_count(&self) -> usize {
+        self.queued_wakes.len()
+    }
+}
+
+/// Decision produced when evaluating the `CloseRequested` watchdog timer at `now` (`#44-3`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CloseWatchdogDecision {
+    /// No close handshake active, or watchdog deadline is still in the future.
+    Pending,
+    /// A modal COM dialog is holding `owner_hwnd`; close handshake state was cleared so the event loop
+    /// never spins at 100% CPU on a past deadline and never surprise-exits when the dialog closes.
+    DeferredAndCleared,
+    /// Watchdog expired with no blocking dialog; host must flush recovery and exit cleanly.
+    ForceExit,
+}
+
+/// Evaluates the `CloseRequested` watchdog state at `now` (`#44-3`):
+/// - Clears `*close_state = None` whenever a COM dialog is in flight (`!can_accept_close_request()`).
+/// - Clears `*close_state = None` and returns [`CloseWatchdogDecision::ForceExit`] when `now >= dl`.
+pub fn evaluate_close_watchdog(
+    lifecycle: &DialogLifecycleGuard,
+    close_state: &mut Option<Option<Instant>>,
+    now: Instant,
+) -> CloseWatchdogDecision {
+    match *close_state {
+        None => CloseWatchdogDecision::Pending,
+        Some(_) if !lifecycle.can_accept_close_request() => {
+            *close_state = None;
+            CloseWatchdogDecision::DeferredAndCleared
+        }
+        Some(Some(dl)) if now >= dl => {
+            *close_state = None;
+            CloseWatchdogDecision::ForceExit
+        }
+        Some(_) => CloseWatchdogDecision::Pending,
+    }
+}
+
+/// Computes the next `ControlFlow::WaitUntil` deadline for an active close watchdog (`#44-3`).
+/// Never returns a past deadline (`dl <= now`) or a dialog-blocked deadline (clearing `close_state`
+/// when a dialog is in flight so the event loop parks in `ControlFlow::Wait` at 0% CPU).
+pub fn next_close_watchdog_deadline(
+    lifecycle: &DialogLifecycleGuard,
+    close_state: &mut Option<Option<Instant>>,
+    now: Instant,
+) -> Option<Instant> {
+    if !lifecycle.can_accept_close_request() {
+        *close_state = None;
+        return None;
+    }
+    match *close_state {
+        Some(Some(dl)) if dl > now => Some(dl),
+        _ => None,
+    }
+}
+
+/// Resolves `HostSideEffect::ExitApplication` against `lifecycle` and `close_state` (`#44-3`).
+/// Always resets `*close_state = None` (even when deferred due to `dialog_in_flight`) so subsequent
+/// `CloseRequested` / `Alt+F4` events are never permanently ignored after the dialog closes.
+pub fn evaluate_exit_application(
+    lifecycle: &DialogLifecycleGuard,
+    close_state: &mut Option<Option<Instant>>,
+) -> bool {
+    *close_state = None;
+    lifecycle.can_accept_close_request()
+}
+
+/// Resolves `HostSideEffect::CloseHandshakeInProgress` (`app.prepareClose`): disarms the watchdog
+/// while user confirmation is displayed, or clears `close_state` if a modal COM dialog is active.
+pub fn apply_close_handshake_in_progress(
+    lifecycle: &DialogLifecycleGuard,
+    close_state: &mut Option<Option<Instant>>,
+) {
+    if !lifecycle.can_accept_close_request() {
+        *close_state = None;
+        return;
+    }
+    if close_state.is_some() {
+        *close_state = Some(None);
+    }
+}
+
+/// Gates entering a Win32 COM file dialog against both an already-active close handshake (`#44-3`)
+/// and an already-open modal dialog (`#24-5`).
+pub fn try_begin_file_dialog_guarded(
+    lifecycle: &mut DialogLifecycleGuard,
+    close_state: Option<Option<Instant>>,
+) -> Result<(), (&'static str, &'static str)> {
+    if close_state.is_some() {
+        return Err((
+            "CLOSE_IN_PROGRESS",
+            "Ứng dụng đang trong quá trình đóng cửa sổ. Hủy đóng trước khi mở hộp thoại tệp.",
+        ));
+    }
+    if !lifecycle.begin_file_dialog() {
+        return Err((
+            "DIALOG_BUSY",
+            "Một hộp thoại chọn tệp khác đang mở. Hoàn tất hoặc đóng hộp thoại hiện tại trước.",
+        ));
+    }
+    Ok(())
+}
+
+/// Gates starting an explicit-`outputPath` `ExportPdf` request against active close handshakes,
+/// open COM dialogs, and in-flight PDF exports (`#44-9a`).
+pub fn check_explicit_pdf_export_allowed(
+    lifecycle: &DialogLifecycleGuard,
+    close_state: Option<Option<Instant>>,
+) -> Result<(), (&'static str, &'static str)> {
+    if close_state.is_some() {
+        return Err((
+            "CLOSE_IN_PROGRESS",
+            "Ứng dụng đang trong quá trình đóng cửa sổ. Hủy đóng trước khi xuất PDF.",
+        ));
+    }
+    if lifecycle.is_busy_for_tab_mutation() {
+        return Err((
+            "EXPORT_BUSY",
+            "Một hộp thoại tệp hoặc tiến trình xuất PDF khác đang chạy. Đợi hoàn tất trước khi xuất lại.",
+        ));
+    }
+    Ok(())
+}
+
+/// RAII unwind drop guard for dedicated COM file-dialog worker threads (`rs-file-dialog`, `#44-9a`).
+/// Guarantees a cancelled [`FileDialogOutcome`] is always delivered to the UI event loop even if the
+/// COM dialog call panics/unwinds, preventing permanent `dialog_in_flight` deadlock.
+pub struct FileDialogCompletionGuard<F: FnOnce(FileDialogOutcome)> {
+    sender: Option<F>,
+    cancelled_outcome: Option<FileDialogOutcome>,
+}
+
+impl<F: FnOnce(FileDialogOutcome)> FileDialogCompletionGuard<F> {
+    pub fn new(cancelled_outcome: FileDialogOutcome, sender: F) -> Self {
+        Self {
+            sender: Some(sender),
+            cancelled_outcome: Some(cancelled_outcome),
+        }
+    }
+
+    /// Sends the normal dialog outcome and disarms the panic-unwind fallback.
+    pub fn complete(mut self, outcome: FileDialogOutcome) {
+        self.cancelled_outcome = None;
+        if let Some(sender) = self.sender.take() {
+            sender(outcome);
+        }
+    }
+}
+
+impl<F: FnOnce(FileDialogOutcome)> Drop for FileDialogCompletionGuard<F> {
+    fn drop(&mut self) {
+        if let (Some(sender), Some(cancelled)) =
+            (self.sender.take(), self.cancelled_outcome.take())
+        {
+            sender(cancelled);
+        }
+    }
+}
+
+fn cache_control_for_path(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "wasm" | "js" | "mjs" | "css" | "svg" | "ico" | "png" | "woff2" => {
+            "public, max-age=86400, immutable"
+        }
+        _ => "no-cache",
     }
 }
 
@@ -342,31 +991,105 @@ fn build_http_response(
     content_type: &'static str,
     body: Vec<u8>,
 ) -> Response<Vec<u8>> {
+    build_http_response_with_cache(status, content_type, "no-cache", body)
+}
+
+fn build_http_response_with_cache(
+    status: StatusCode,
+    content_type: &'static str,
+    cache_control: &'static str,
+    body: Vec<u8>,
+) -> Response<Vec<u8>> {
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, content_type)
         .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-        .header(header::CACHE_CONTROL, "no-cache")
+        .header(header::CACHE_CONTROL, cache_control)
         .header("X-Content-Type-Options", "nosniff")
         .body(body)
         .unwrap_or_else(|_| Response::new(Vec::new()))
 }
 
-/// Custom user events pumped into the `tao` UI event loop.
+/// Completed result from a native COM file dialog executed on a dedicated STA worker thread.
 #[derive(Debug)]
+pub enum FileDialogOutcome {
+    OpenFiles {
+        request_id: String,
+        paths: Vec<PathBuf>,
+    },
+    SaveFile {
+        request_id: String,
+        tab_id: u64,
+        xlsx_bytes: Option<Vec<u8>>,
+        snapshot_seq: Option<u64>,
+        chosen_path: Option<PathBuf>,
+    },
+    ExportPdf {
+        request_id: String,
+        setup: DesktopPrintSetup,
+        chosen_path: Option<PathBuf>,
+    },
+}
+
+/// Custom user events pumped into the `tao` UI event loop.
 pub enum DesktopUserEvent {
     /// Raw JSON-RPC request string posted from JavaScript `window.ipc.postMessage(...)`.
     IpcMessage(String),
+    /// Raw binary `.xlsx` recovery upload via `POST rspreadsheet://localhost/__ipc/recovery-save?tabId=<id>[&seq=<n>]`.
+    BinaryRecoverySave {
+        tab_id: TabId,
+        seq: Option<u64>,
+        xlsx_bytes: Vec<u8>,
+        responder: RequestAsyncResponder,
+    },
     /// Files dropped onto the window from Windows Explorer.
     FilesDropped(Vec<PathBuf>),
     /// Secondary process forwarded file paths over the Single-Instance Named Pipe.
     SingleInstanceWake(SingleInstancePayload),
+    /// Async completion callback from dedicated STA worker thread hosting `IFileOpenDialog` / `IFileSaveDialog`.
+    FileDialogCompleted(FileDialogOutcome),
     /// Async completion callback from WebView2 `PrintToPdf`.
     PdfExportCompleted {
         request_id: String,
         output_path: PathBuf,
         result: Result<(), String>,
     },
+}
+
+impl fmt::Debug for DesktopUserEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::IpcMessage(s) => f.debug_tuple("IpcMessage").field(&s.len()).finish(),
+            Self::BinaryRecoverySave {
+                tab_id,
+                seq,
+                xlsx_bytes,
+                ..
+            } => f
+                .debug_struct("BinaryRecoverySave")
+                .field("tab_id", tab_id)
+                .field("seq", seq)
+                .field("byte_len", &xlsx_bytes.len())
+                .finish(),
+            Self::FilesDropped(paths) => f.debug_tuple("FilesDropped").field(paths).finish(),
+            Self::SingleInstanceWake(wake) => {
+                f.debug_tuple("SingleInstanceWake").field(wake).finish()
+            }
+            Self::FileDialogCompleted(out) => {
+                f.debug_tuple("FileDialogCompleted").field(out).finish()
+            }
+            Self::PdfExportCompleted {
+                request_id,
+                output_path,
+                result,
+            } => f
+                .debug_struct("PdfExportCompleted")
+                .field("request_id", request_id)
+                .field("output_path", output_path)
+                .field("result", result)
+                .finish(),
+        }
+    }
 }
 
 /// Launches the standalone Desktop GUI (or forwards CLI files to an already-running primary window
@@ -396,7 +1119,7 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
             Err(err) => {
                 // Never silently open a second window sharing the same WebView2 UserDataFolder & `recovery/` (`D3`).
                 return Err(format!(
-                    "Một phiên RSpreadsheet khác đang chạy nhưng chưa phản hồi kịp ({err}). Vui lòng thử lại sau giây lát."
+                    "Một phiên RSpreadsheet khác đang chạy nhưng chưa phản hồi kịp ({err}). Đóng phiên cũ hoặc mở lại sau vài giây."
                 ));
             }
         };
@@ -423,11 +1146,20 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
     }
 
-    let window = WindowBuilder::new()
+    let window_builder = WindowBuilder::new()
         .with_title("RSpreadsheet")
         .with_inner_size(Size::Logical(LogicalSize::new(1360.0, 860.0)))
         .with_min_inner_size(Size::Logical(LogicalSize::new(680.0, 460.0)))
-        .with_window_icon(build_runtime_window_icon())
+        .with_theme(Some(TaoTheme::Light))
+        .with_window_icon(build_runtime_window_icon());
+
+    #[cfg(windows)]
+    let window_builder = {
+        use tao::platform::windows::WindowBuilderExtWindows;
+        window_builder.with_taskbar_icon(build_runtime_taskbar_icon())
+    };
+
+    let window = window_builder
         .build(&event_loop)
         .map_err(|e| format!("Không tạo được cửa sổ ứng dụng: {e}"))?;
 
@@ -438,7 +1170,11 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
 
     let ipc_proxy = proxy.clone();
     let drop_proxy = proxy.clone();
+    let protocol_proxy = proxy.clone();
     let protocol_roots = asset_roots.clone();
+    let protocol_cache = ProtocolAssetCache::for_roots(&asset_roots);
+    let protocol_ipc_token = router.ipc_token().to_string();
+    let protocol_rt = router.tokio_handle();
 
     // Warm Stone Light page background `(250, 248, 245, 255)` = `#FAF8F5` prevents white flash (`GD9`).
     let builder = WebViewBuilder::new_with_web_context(&mut web_context)
@@ -448,8 +1184,80 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
             CUSTOM_PROTOCOL_NAME.to_string(),
             move |_webview_id, request, responder| {
                 let uri_str = request.uri().to_string();
-                let resp = resolve_custom_protocol_asset(&protocol_roots, &uri_str);
-                responder.respond(resp);
+
+                if is_binary_recovery_save_uri(&uri_str) {
+                    match validate_binary_recovery_request_with_seq(
+                        request.method(),
+                        &uri_str,
+                        request.headers(),
+                        &protocol_ipc_token,
+                        request.body().len(),
+                    ) {
+                        Ok((tab_id, seq)) => {
+                            let send_res = protocol_proxy.send_event(
+                                DesktopUserEvent::BinaryRecoverySave {
+                                    tab_id,
+                                    seq,
+                                    xlsx_bytes: request.into_body(),
+                                    responder,
+                                },
+                            );
+                            if let Err(EventLoopClosed(DesktopUserEvent::BinaryRecoverySave {
+                                responder,
+                                ..
+                            })) = send_res
+                            {
+                                responder.respond(build_http_response(
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    "application/json; charset=utf-8",
+                                    json!({
+                                        "ok": false,
+                                        "error": {
+                                            "code": "APP_SHUTTING_DOWN",
+                                            "message": "Ứng dụng đang đóng."
+                                        }
+                                    })
+                                    .to_string()
+                                    .into_bytes(),
+                                ));
+                            }
+                        }
+                        Err((status, msg)) => {
+                            let code = match status {
+                                StatusCode::METHOD_NOT_ALLOWED => "METHOD_NOT_ALLOWED",
+                                StatusCode::UNAUTHORIZED => "UNAUTHORIZED",
+                                StatusCode::PAYLOAD_TOO_LARGE => "PAYLOAD_TOO_LARGE",
+                                _ => "INVALID_REQUEST",
+                            };
+                            responder.respond(build_http_response(
+                                status,
+                                "application/json; charset=utf-8",
+                                json!({
+                                    "ok": false,
+                                    "error": {
+                                        "code": code,
+                                        "message": msg
+                                    }
+                                })
+                                .to_string()
+                                .into_bytes(),
+                            ));
+                        }
+                    }
+                    return;
+                }
+
+                if let Some(cached) = protocol_cache.get(&uri_str) {
+                    responder.respond(cached.into_http_response());
+                    return;
+                }
+                let roots = protocol_roots.clone();
+                let cache = protocol_cache.clone();
+                protocol_rt.spawn_blocking(move || {
+                    let resp = resolve_custom_protocol_asset(&roots, &uri_str);
+                    cache.insert_if_cacheable(&uri_str, &resp);
+                    responder.respond(resp);
+                });
             },
         )
         .with_ipc_handler(move |req| {
@@ -482,19 +1290,14 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
         .build(&window)
         .map_err(|e| format!("Không khởi tạo được nhân hiển thị WebView2: {e}"))?;
 
-    #[cfg(windows)]
-    if let Some(ref packaged_dir) = asset_roots.packaged_static_dir() {
-        let _ = crate::win_webview2::map_virtual_host_to_folder(
-            &webview,
-            VIRTUAL_HOST_DOMAIN,
-            packaged_dir,
-        );
-    }
-
     let router_rc = Rc::new(RefCell::new(router));
     let shared_buffers_rc = Rc::new(RefCell::new(SharedBufferRegistry::new()));
+    let shared_buffer_next_reap_rc: Rc<RefCell<Option<Instant>>> = Rc::new(RefCell::new(None));
+    let lifecycle_rc = Rc::new(RefCell::new(DialogLifecycleGuard::default()));
+    #[cfg(windows)]
+    let webview_low_memory_rc = Rc::new(RefCell::new(false));
     let ui_ready_rc = Rc::new(RefCell::new(false));
-    let pending_external_files_rc: Rc<RefCell<Vec<PathBuf>>> = Rc::new(RefCell::new(Vec::new()));
+    let host_window_focused_rc = Rc::new(RefCell::new(true));
     // Tracks pending `CloseRequested` state: `Some(Some(deadline))` while waiting for JS handshake,
     // `Some(None)` while JS is displaying a dirty-tab confirmation dialog, `None` during normal work.
     let close_state_rc: Rc<RefCell<Option<Option<Instant>>>> = Rc::new(RefCell::new(None));
@@ -504,22 +1307,115 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
         match event {
             Event::NewEvents(StartCause::Init) => {}
 
-            Event::NewEvents(StartCause::ResumeTimeReached { .. }) => {
+            Event::NewEvents(
+                StartCause::ResumeTimeReached { .. } | StartCause::WaitCancelled { .. },
+            ) => {
                 // Periodic `SharedBuffer` TTL sweep so unacknowledged handles never leak while idle
-                shared_buffers_rc
-                    .borrow_mut()
-                    .reap_expired(DEFAULT_SHARED_BUFFER_TTL);
+                let now = Instant::now();
+                let mut sb = shared_buffers_rc.borrow_mut();
+                if sb.active_count() > 0 {
+                    sb.reap_expired(DEFAULT_SHARED_BUFFER_TTL);
+                }
+                if sb.active_count() > 0 {
+                    *shared_buffer_next_reap_rc.borrow_mut() =
+                        Some(now + SHARED_BUFFER_REAP_INTERVAL);
+                } else {
+                    *shared_buffer_next_reap_rc.borrow_mut() = None;
+                }
+                drop(sb);
 
-                // Watchdog fallback if WebView failed to respond to `CloseRequested`
-                let timed_out = matches!(
-                    *close_state_rc.borrow(),
-                    Some(Some(dl)) if Instant::now() >= dl
-                );
-                if timed_out {
+                // Watchdog fallback if WebView failed to respond to `CloseRequested`:
+                // clears `close_state` immediately when a dialog is in flight so the event loop never
+                // spins on a past deadline or surprise-kills the app on dialog close (`#44-3`).
+                if evaluate_close_watchdog(
+                    &lifecycle_rc.borrow(),
+                    &mut close_state_rc.borrow_mut(),
+                    now,
+                ) == CloseWatchdogDecision::ForceExit
+                {
+                    router_rc.borrow_mut().drain_pending_recovery_writes();
                     let _ = router_rc.borrow().docs.flush_dirty_tabs_recovery();
                     shared_buffers_rc.borrow_mut().close_all();
+                    *shared_buffer_next_reap_rc.borrow_mut() = None;
                     router_rc.borrow_mut().shutdown();
                     *should_exit_rc.borrow_mut() = true;
+                }
+            }
+
+            #[cfg(windows)]
+            Event::WindowEvent {
+                event: WindowEvent::Resized(size),
+                ..
+            } => {
+                use wry::{MemoryUsageLevel, WebViewExtWindows};
+                let minimized = (size.width == 0 && size.height == 0) || window.is_minimized();
+                let mut is_low = webview_low_memory_rc.borrow_mut();
+                if minimized && !*is_low {
+                    if webview
+                        .set_memory_usage_level(MemoryUsageLevel::Low)
+                        .is_ok()
+                    {
+                        *is_low = true;
+                    }
+                } else if !minimized
+                    && *is_low
+                    && webview
+                        .set_memory_usage_level(MemoryUsageLevel::Normal)
+                        .is_ok()
+                {
+                    *is_low = false;
+                }
+            }
+
+            Event::WindowEvent {
+                event: WindowEvent::Focused(focused),
+                ..
+            } => {
+                *host_window_focused_rc.borrow_mut() = focused;
+                #[cfg(windows)]
+                if focused {
+                    use wry::{MemoryUsageLevel, WebViewExtWindows};
+                    let mut is_low = webview_low_memory_rc.borrow_mut();
+                    if *is_low
+                        && webview
+                            .set_memory_usage_level(MemoryUsageLevel::Normal)
+                            .is_ok()
+                    {
+                        *is_low = false;
+                    }
+                }
+                if *ui_ready_rc.borrow() {
+                    let script = if focused {
+                        "window.__rsHostSetFocused?.(true);"
+                    } else {
+                        "window.__rsHostSetFocused?.(false);"
+                    };
+                    let _ = webview.evaluate_script(script);
+                }
+            }
+
+            Event::WindowEvent {
+                event: WindowEvent::HoveredFile(_),
+                ..
+            } => {}
+
+            Event::WindowEvent {
+                event: WindowEvent::DroppedFile(path),
+                ..
+            } => {
+                let ui_ready = *ui_ready_rc.borrow();
+                if let Some(paths) = lifecycle_rc
+                    .borrow_mut()
+                    .queue_or_pass_files(ui_ready, vec![path])
+                {
+                    open_external_files_into_tabs(
+                        &window,
+                        &webview,
+                        &router_rc,
+                        &shared_buffers_rc,
+                        &shared_buffer_next_reap_rc,
+                        &paths,
+                    );
                 }
             }
 
@@ -527,9 +1423,19 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                if !*ui_ready_rc.borrow() {
+                // Never destroy `owner_hwnd` or exit the event loop while `rs-file-dialog` holds
+                // `owner_hwnd` inside COM `dialog.Show(owner_hwnd)` (`#24-5`).
+                if !lifecycle_rc.borrow().can_accept_close_request() {
+                    *close_state_rc.borrow_mut() = None;
+                    if let Some(h) = owner_hwnd {
+                        focus_window_or_active_popup(h);
+                    }
+                } else if !*ui_ready_rc.borrow() {
+                    *close_state_rc.borrow_mut() = None;
+                    router_rc.borrow_mut().drain_pending_recovery_writes();
                     let _ = router_rc.borrow().docs.flush_dirty_tabs_recovery();
                     shared_buffers_rc.borrow_mut().close_all();
+                    *shared_buffer_next_reap_rc.borrow_mut() = None;
                     router_rc.borrow_mut().shutdown();
                     *should_exit_rc.borrow_mut() = true;
                 } else {
@@ -543,8 +1449,11 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
                             "payload": {}
                         });
                         if post_json_to_webview(&webview, &close_ev.to_string()).is_err() {
+                            *close_state_rc.borrow_mut() = None;
+                            router_rc.borrow_mut().drain_pending_recovery_writes();
                             let _ = router_rc.borrow().docs.flush_dirty_tabs_recovery();
                             shared_buffers_rc.borrow_mut().close_all();
+                            *shared_buffer_next_reap_rc.borrow_mut() = None;
                             router_rc.borrow_mut().shutdown();
                             *should_exit_rc.borrow_mut() = true;
                         }
@@ -554,9 +1463,15 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
 
             Event::UserEvent(user_ev) => match user_ev {
                 DesktopUserEvent::IpcMessage(raw_json) => {
-                    shared_buffers_rc
-                        .borrow_mut()
-                        .reap_expired(DEFAULT_SHARED_BUFFER_TTL);
+                    {
+                        let mut sb = shared_buffers_rc.borrow_mut();
+                        if sb.active_count() > 0 {
+                            sb.reap_expired(DEFAULT_SHARED_BUFFER_TTL);
+                        }
+                        if sb.active_count() == 0 {
+                            *shared_buffer_next_reap_rc.borrow_mut() = None;
+                        }
+                    }
 
                     let is_get_env = raw_json.contains("\"app.getEnv\"");
                     let outcome = router_rc.borrow_mut().handle_raw_json(&raw_json);
@@ -567,6 +1482,8 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
                         &proxy,
                         &router_rc,
                         &shared_buffers_rc,
+                        &shared_buffer_next_reap_rc,
+                        &lifecycle_rc,
                         &close_state_rc,
                         &should_exit_rc,
                         outcome,
@@ -574,6 +1491,9 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
 
                     if is_get_env && !*ui_ready_rc.borrow() {
                         *ui_ready_rc.borrow_mut() = true;
+                        if !*host_window_focused_rc.borrow() {
+                            let _ = webview.evaluate_script("window.__rsHostSetFocused?.(false);");
+                        }
                         // Push active initial tab bytes right after UI bootstraps
                         let active_opt = {
                             let mut r = router_rc.borrow_mut();
@@ -587,76 +1507,107 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
                                 &webview,
                                 &router_rc,
                                 &shared_buffers_rc,
+                                &shared_buffer_next_reap_rc,
                                 &opened,
                             );
                         }
 
                         // Drain any files dropped or piped before UI finished loading
-                        let queued: Vec<PathBuf> =
-                            pending_external_files_rc.borrow_mut().drain(..).collect();
-                        if !queued.is_empty() {
-                            open_external_files_into_tabs(
-                                &window,
-                                &webview,
-                                &router_rc,
-                                &shared_buffers_rc,
-                                &queued,
-                            );
-                        }
+                        drain_deferred_external_events(
+                            &window,
+                            &webview,
+                            owner_hwnd,
+                            &router_rc,
+                            &shared_buffers_rc,
+                            &shared_buffer_next_reap_rc,
+                            &lifecycle_rc,
+                            true,
+                            #[cfg(windows)]
+                            &webview_low_memory_rc,
+                        );
                     }
                 }
 
+                DesktopUserEvent::BinaryRecoverySave {
+                    tab_id,
+                    seq,
+                    xlsx_bytes,
+                    responder,
+                } => {
+                    let resp = build_binary_recovery_http_response(
+                        &mut router_rc.borrow_mut(),
+                        tab_id,
+                        seq,
+                        &xlsx_bytes,
+                    );
+                    responder.respond(resp);
+                }
+
                 DesktopUserEvent::FilesDropped(paths) => {
-                    if *ui_ready_rc.borrow() {
+                    let ui_ready = *ui_ready_rc.borrow();
+                    if let Some(ready_paths) =
+                        lifecycle_rc.borrow_mut().queue_or_pass_files(ui_ready, paths)
+                    {
                         open_external_files_into_tabs(
                             &window,
                             &webview,
                             &router_rc,
                             &shared_buffers_rc,
-                            &paths,
+                            &shared_buffer_next_reap_rc,
+                            &ready_paths,
                         );
-                    } else {
-                        pending_external_files_rc.borrow_mut().extend(paths);
                     }
                 }
 
                 DesktopUserEvent::SingleInstanceWake(wake) => {
-                    if wake.activate {
+                    if lifecycle_rc.borrow().is_dialog_in_flight() && wake.activate {
                         if let Some(h) = owner_hwnd {
-                            restore_and_focus_window(h);
+                            focus_window_or_active_popup(h);
                         }
-                        window.set_focus();
                     }
-                    let base_dir = wake.cwd.as_deref().map(PathBuf::from);
-                    let resolved_paths: Vec<PathBuf> = wake
-                        .files
-                        .into_iter()
-                        .map(|f| {
-                            let p = PathBuf::from(&f);
-                            if p.is_relative() {
-                                if let Some(ref b) = base_dir {
-                                    return b.join(p);
-                                }
-                            }
-                            p
-                        })
-                        .collect();
+                    let ui_ready = *ui_ready_rc.borrow();
+                    if let Some(ready_wake) =
+                        lifecycle_rc.borrow_mut().queue_or_pass_wake(ui_ready, wake)
+                    {
+                        process_single_instance_wake(
+                            &window,
+                            &webview,
+                            owner_hwnd,
+                            &router_rc,
+                            &shared_buffers_rc,
+                            &shared_buffer_next_reap_rc,
+                            ready_wake,
+                            #[cfg(windows)]
+                            &webview_low_memory_rc,
+                        );
+                    }
+                }
 
-                    if !resolved_paths.is_empty() {
-                        if *ui_ready_rc.borrow() {
-                            open_external_files_into_tabs(
-                                &window,
-                                &webview,
-                                &router_rc,
-                                &shared_buffers_rc,
-                                &resolved_paths,
-                            );
-                        } else {
-                            pending_external_files_rc
-                                .borrow_mut()
-                                .extend(resolved_paths);
-                        }
-                    }
+                DesktopUserEvent::FileDialogCompleted(dialog_outcome) => {
+                    lifecycle_rc.borrow_mut().end_file_dialog();
+                    window.set_focus();
+                    handle_completed_file_dialog(
+                        &window,
+                        &webview,
+                        &proxy,
+                        &router_rc,
+                        &shared_buffers_rc,
+                        &shared_buffer_next_reap_rc,
+                        &lifecycle_rc,
+                        dialog_outcome,
+                    );
+                    drain_deferred_external_events(
+                        &window,
+                        &webview,
+                        owner_hwnd,
+                        &router_rc,
+                        &shared_buffers_rc,
+                        &shared_buffer_next_reap_rc,
+                        &lifecycle_rc,
+                        *ui_ready_rc.borrow(),
+                        #[cfg(windows)]
+                        &webview_low_memory_rc,
+                    );
                 }
 
                 DesktopUserEvent::PdfExportCompleted {
@@ -664,6 +1615,7 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
                     output_path,
                     result,
                 } => {
+                    lifecycle_rc.borrow_mut().end_pdf_export();
                     let resp = match result {
                         Ok(()) => IpcResponse::ok(
                             request_id,
@@ -679,25 +1631,71 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
                     if let Ok(s) = serde_json::to_string(&resp) {
                         let _ = post_json_to_webview(&webview, &s);
                     }
+                    drain_deferred_external_events(
+                        &window,
+                        &webview,
+                        owner_hwnd,
+                        &router_rc,
+                        &shared_buffers_rc,
+                        &shared_buffer_next_reap_rc,
+                        &lifecycle_rc,
+                        *ui_ready_rc.borrow(),
+                        #[cfg(windows)]
+                        &webview_low_memory_rc,
+                    );
                 }
             },
 
             Event::LoopDestroyed => {
                 shared_buffers_rc.borrow_mut().close_all();
+                *shared_buffer_next_reap_rc.borrow_mut() = None;
                 router_rc.borrow_mut().shutdown();
             }
 
             _ => {}
         }
 
+        if !*should_exit_rc.borrow() {
+            let now = Instant::now();
+            if evaluate_close_watchdog(
+                &lifecycle_rc.borrow(),
+                &mut close_state_rc.borrow_mut(),
+                now,
+            ) == CloseWatchdogDecision::ForceExit
+            {
+                router_rc.borrow_mut().drain_pending_recovery_writes();
+                let _ = router_rc.borrow().docs.flush_dirty_tabs_recovery();
+                shared_buffers_rc.borrow_mut().close_all();
+                *shared_buffer_next_reap_rc.borrow_mut() = None;
+                router_rc.borrow_mut().shutdown();
+                *should_exit_rc.borrow_mut() = true;
+            }
+        }
+
         if *should_exit_rc.borrow() {
             *control_flow = ControlFlow::Exit;
         } else {
+            let now = Instant::now();
             let mut next_wake: Option<Instant> = None;
             if shared_buffers_rc.borrow().active_count() > 0 {
-                next_wake = Some(Instant::now() + SHARED_BUFFER_REAP_INTERVAL);
+                let mut next_reap = shared_buffer_next_reap_rc.borrow_mut();
+                let dl = match *next_reap {
+                    Some(existing) if existing > now => existing,
+                    _ => {
+                        let fresh = now + SHARED_BUFFER_REAP_INTERVAL;
+                        *next_reap = Some(fresh);
+                        fresh
+                    }
+                };
+                next_wake = Some(dl);
+            } else {
+                *shared_buffer_next_reap_rc.borrow_mut() = None;
             }
-            if let Some(Some(dl)) = *close_state_rc.borrow() {
+            if let Some(dl) = next_close_watchdog_deadline(
+                &lifecycle_rc.borrow(),
+                &mut close_state_rc.borrow_mut(),
+                now,
+            ) {
                 next_wake = Some(match next_wake {
                     Some(cur) => cur.min(dl),
                     None => dl,
@@ -712,6 +1710,100 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn drain_deferred_external_events(
+    window: &Window,
+    webview: &WebView,
+    owner_hwnd: Option<isize>,
+    router_rc: &Rc<RefCell<IpcRouter>>,
+    shared_buffers_rc: &Rc<RefCell<SharedBufferRegistry>>,
+    shared_buffer_next_reap_rc: &Rc<RefCell<Option<Instant>>>,
+    lifecycle_rc: &Rc<RefCell<DialogLifecycleGuard>>,
+    ui_ready: bool,
+    #[cfg(windows)] webview_low_memory_rc: &Rc<RefCell<bool>>,
+) {
+    let (queued_files, queued_wakes) = lifecycle_rc.borrow_mut().drain_ready(ui_ready);
+    if !queued_files.is_empty() {
+        open_external_files_into_tabs(
+            window,
+            webview,
+            router_rc,
+            shared_buffers_rc,
+            shared_buffer_next_reap_rc,
+            &queued_files,
+        );
+    }
+    for wake in queued_wakes {
+        process_single_instance_wake(
+            window,
+            webview,
+            owner_hwnd,
+            router_rc,
+            shared_buffers_rc,
+            shared_buffer_next_reap_rc,
+            wake,
+            #[cfg(windows)]
+            webview_low_memory_rc,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_single_instance_wake(
+    window: &Window,
+    webview: &WebView,
+    owner_hwnd: Option<isize>,
+    router_rc: &Rc<RefCell<IpcRouter>>,
+    shared_buffers_rc: &Rc<RefCell<SharedBufferRegistry>>,
+    shared_buffer_next_reap_rc: &Rc<RefCell<Option<Instant>>>,
+    wake: SingleInstancePayload,
+    #[cfg(windows)] webview_low_memory_rc: &Rc<RefCell<bool>>,
+) {
+    if wake.activate {
+        #[cfg(windows)]
+        {
+            use wry::{MemoryUsageLevel, WebViewExtWindows};
+            let mut is_low = webview_low_memory_rc.borrow_mut();
+            if *is_low
+                && webview
+                    .set_memory_usage_level(MemoryUsageLevel::Normal)
+                    .is_ok()
+            {
+                *is_low = false;
+            }
+        }
+        if let Some(h) = owner_hwnd {
+            restore_and_focus_window(h);
+        }
+        window.set_focus();
+    }
+    let base_dir = wake.cwd.as_deref().map(PathBuf::from);
+    let resolved_paths: Vec<PathBuf> = wake
+        .files
+        .into_iter()
+        .map(|f| {
+            let p = PathBuf::from(&f);
+            if p.is_relative() {
+                if let Some(ref b) = base_dir {
+                    return b.join(p);
+                }
+            }
+            p
+        })
+        .collect();
+
+    if !resolved_paths.is_empty() {
+        open_external_files_into_tabs(
+            window,
+            webview,
+            router_rc,
+            shared_buffers_rc,
+            shared_buffer_next_reap_rc,
+            &resolved_paths,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn apply_dispatch_outcome(
     window: &Window,
     webview: &WebView,
@@ -719,6 +1811,8 @@ fn apply_dispatch_outcome(
     proxy: &EventLoopProxy<DesktopUserEvent>,
     router_rc: &Rc<RefCell<IpcRouter>>,
     shared_buffers_rc: &Rc<RefCell<SharedBufferRegistry>>,
+    shared_buffer_next_reap_rc: &Rc<RefCell<Option<Instant>>>,
+    lifecycle_rc: &Rc<RefCell<DialogLifecycleGuard>>,
     close_state_rc: &Rc<RefCell<Option<Option<Instant>>>>,
     should_exit_rc: &Rc<RefCell<bool>>,
     outcome: IpcDispatchOutcome,
@@ -744,6 +1838,7 @@ fn apply_dispatch_outcome(
             deliver_bytes_via_shared_buffer_or_fallback(
                 webview,
                 shared_buffers_rc,
+                shared_buffer_next_reap_rc,
                 tab_id,
                 &title,
                 &format_badge,
@@ -752,41 +1847,57 @@ fn apply_dispatch_outcome(
         }
 
         HostSideEffect::CloseSharedBuffer { transfer_id } => {
-            shared_buffers_rc.borrow_mut().close_transfer(&transfer_id);
+            let mut sb = shared_buffers_rc.borrow_mut();
+            sb.close_transfer(&transfer_id);
+            if sb.active_count() == 0 {
+                *shared_buffer_next_reap_rc.borrow_mut() = None;
+            }
         }
 
         HostSideEffect::OpenFileDialog { request_id } => {
-            let picked = pick_open_spreadsheet_files(owner_hwnd);
-            if picked.is_empty() {
-                let resp = IpcResponse::ok(
-                    request_id,
-                    json!({ "cancelled": true, "openedCount": 0 }),
-                );
+            if let Err((code, msg)) = try_begin_file_dialog_guarded(
+                &mut lifecycle_rc.borrow_mut(),
+                *close_state_rc.borrow(),
+            ) {
+                let resp = IpcResponse::err(request_id, code, msg, true);
                 if let Ok(s) = serde_json::to_string(&resp) {
                     let _ = post_json_to_webview(webview, &s);
                 }
                 return;
             }
-            let opened_count = open_external_files_into_tabs(
-                window,
-                webview,
-                router_rc,
-                shared_buffers_rc,
-                &picked,
-            );
-            let tabs = router_rc.borrow().docs.list_tabs();
-            let active_id = router_rc.borrow().docs.active_tab_id().map(|t| t.0);
-            let resp = IpcResponse::ok(
-                request_id,
-                json!({
-                    "cancelled": false,
-                    "openedCount": opened_count,
-                    "tabs": tabs,
-                    "activeTabId": active_id,
-                }),
-            );
-            if let Ok(s) = serde_json::to_string(&resp) {
-                let _ = post_json_to_webview(webview, &s);
+            let cb_proxy = proxy.clone();
+            let req_id_thread = request_id.clone();
+            let spawn_res = std::thread::Builder::new()
+                .name("rs-file-dialog".to_string())
+                .spawn(move || {
+                    let guard = FileDialogCompletionGuard::new(
+                        FileDialogOutcome::OpenFiles {
+                            request_id: req_id_thread.clone(),
+                            paths: Vec::new(),
+                        },
+                        move |outcome| {
+                            let _ = cb_proxy.send_event(DesktopUserEvent::FileDialogCompleted(
+                                outcome,
+                            ));
+                        },
+                    );
+                    let paths = pick_open_spreadsheet_files(owner_hwnd);
+                    guard.complete(FileDialogOutcome::OpenFiles {
+                        request_id: req_id_thread,
+                        paths,
+                    });
+                });
+            if let Err(err) = spawn_res {
+                lifecycle_rc.borrow_mut().end_file_dialog();
+                let resp = IpcResponse::err(
+                    request_id,
+                    "DIALOG_SPAWN_FAILED",
+                    format!("Không khởi chạy được hộp thoại mở tệp: {err}"),
+                    true,
+                );
+                if let Ok(s) = serde_json::to_string(&resp) {
+                    let _ = post_json_to_webview(webview, &s);
+                }
             }
         }
 
@@ -795,36 +1906,57 @@ fn apply_dispatch_outcome(
             tab_id,
             suggested_name,
             xlsx_bytes,
+            snapshot_seq,
         } => {
-            let Some(chosen_path) = pick_save_file(owner_hwnd, &suggested_name, false) else {
-                let resp = IpcResponse::ok(request_id, json!({ "cancelled": true, "saved": false }));
+            if let Err((code, msg)) = try_begin_file_dialog_guarded(
+                &mut lifecycle_rc.borrow_mut(),
+                *close_state_rc.borrow(),
+            ) {
+                let resp = IpcResponse::err(request_id, code, msg, true);
                 if let Ok(s) = serde_json::to_string(&resp) {
                     let _ = post_json_to_webview(webview, &s);
                 }
                 return;
-            };
-            let save_res = router_rc.borrow_mut().docs.save_tab_as(
-                crate::document_manager::TabId(tab_id),
-                &chosen_path,
-                xlsx_bytes.as_deref(),
-            );
-            let resp = match save_res {
-                Ok(info) => {
-                    window.set_title(&format!("{} — RSpreadsheet", info.title));
-                    IpcResponse::ok(
-                        request_id,
-                        json!({
-                            "cancelled": false,
-                            "saved": true,
-                            "tab": info,
-                            "tabs": router_rc.borrow().docs.list_tabs(),
-                        }),
-                    )
+            }
+            let cb_proxy = proxy.clone();
+            let req_id_thread = request_id.clone();
+            let spawn_res = std::thread::Builder::new()
+                .name("rs-file-dialog".to_string())
+                .spawn(move || {
+                    let guard = FileDialogCompletionGuard::new(
+                        FileDialogOutcome::SaveFile {
+                            request_id: req_id_thread.clone(),
+                            tab_id,
+                            xlsx_bytes: None,
+                            snapshot_seq,
+                            chosen_path: None,
+                        },
+                        move |outcome| {
+                            let _ = cb_proxy.send_event(DesktopUserEvent::FileDialogCompleted(
+                                outcome,
+                            ));
+                        },
+                    );
+                    let chosen_path = pick_save_file(owner_hwnd, &suggested_name, false);
+                    guard.complete(FileDialogOutcome::SaveFile {
+                        request_id: req_id_thread,
+                        tab_id,
+                        xlsx_bytes,
+                        snapshot_seq,
+                        chosen_path,
+                    });
+                });
+            if let Err(err) = spawn_res {
+                lifecycle_rc.borrow_mut().end_file_dialog();
+                let resp = IpcResponse::err(
+                    request_id,
+                    "DIALOG_SPAWN_FAILED",
+                    format!("Không khởi chạy được hộp thoại lưu tệp: {err}"),
+                    true,
+                );
+                if let Ok(s) = serde_json::to_string(&resp) {
+                    let _ = post_json_to_webview(webview, &s);
                 }
-                Err(err) => IpcResponse::err(request_id, "SAVE_FAILED", err.to_string(), true),
-            };
-            if let Ok(s) = serde_json::to_string(&resp) {
-                let _ = post_json_to_webview(webview, &s);
             }
         }
 
@@ -835,53 +1967,76 @@ fn apply_dispatch_outcome(
             target_path,
             ..
         } => {
-            let dest = target_path.or_else(|| pick_save_file(owner_hwnd, &suggested_name, true));
-            let Some(pdf_path) = dest else {
-                let resp =
-                    IpcResponse::ok(request_id, json!({ "cancelled": true, "exported": false }));
+            if let Some(pdf_path) = target_path {
+                if let Err((code, msg)) = check_explicit_pdf_export_allowed(
+                    &lifecycle_rc.borrow(),
+                    *close_state_rc.borrow(),
+                ) {
+                    let resp = IpcResponse::err(request_id, code, msg, true);
+                    if let Ok(s) = serde_json::to_string(&resp) {
+                        let _ = post_json_to_webview(webview, &s);
+                    }
+                    return;
+                }
+                if start_pdf_export_to_path(webview, proxy, request_id, pdf_path, &setup) {
+                    lifecycle_rc.borrow_mut().begin_pdf_export();
+                }
+                return;
+            }
+            if lifecycle_rc.borrow().is_pdf_export_in_flight() {
+                let resp = IpcResponse::err(
+                    request_id,
+                    "EXPORT_BUSY",
+                    "Một tiến trình xuất PDF khác đang chạy. Đợi hoàn tất trước khi xuất lại.",
+                    true,
+                );
                 if let Ok(s) = serde_json::to_string(&resp) {
                     let _ = post_json_to_webview(webview, &s);
                 }
                 return;
-            };
-
-            #[cfg(windows)]
-            {
-                let cb_proxy = proxy.clone();
-                let req_copy = request_id.clone();
-                let path_copy = pdf_path.clone();
-                let call_res = crate::win_webview2::export_webview_to_pdf(
-                    webview,
-                    &pdf_path,
-                    &setup,
-                    move |res| {
-                        let _ = cb_proxy.send_event(DesktopUserEvent::PdfExportCompleted {
-                            request_id: req_copy,
-                            output_path: path_copy,
-                            result: res,
-                        });
-                    },
-                );
-                if let Err(err) = call_res {
-                    let resp =
-                        IpcResponse::err(request_id, "PDF_EXPORT_FAILED", err.to_string(), true);
-                    if let Ok(s) = serde_json::to_string(&resp) {
-                        let _ = post_json_to_webview(webview, &s);
-                    }
-                }
             }
-            #[cfg(not(windows))]
-            {
-                let _ = proxy;
-                let _ = setup;
+            if let Err((code, msg)) = try_begin_file_dialog_guarded(
+                &mut lifecycle_rc.borrow_mut(),
+                *close_state_rc.borrow(),
+            ) {
+                let resp = IpcResponse::err(request_id, code, msg, true);
+                if let Ok(s) = serde_json::to_string(&resp) {
+                    let _ = post_json_to_webview(webview, &s);
+                }
+                return;
+            }
+            let cb_proxy = proxy.clone();
+            let req_id_thread = request_id.clone();
+            let fallback_setup = setup.clone();
+            let spawn_res = std::thread::Builder::new()
+                .name("rs-file-dialog".to_string())
+                .spawn(move || {
+                    let guard = FileDialogCompletionGuard::new(
+                        FileDialogOutcome::ExportPdf {
+                            request_id: req_id_thread.clone(),
+                            setup: fallback_setup,
+                            chosen_path: None,
+                        },
+                        move |outcome| {
+                            let _ = cb_proxy.send_event(DesktopUserEvent::FileDialogCompleted(
+                                outcome,
+                            ));
+                        },
+                    );
+                    let chosen_path = pick_save_file(owner_hwnd, &suggested_name, true);
+                    guard.complete(FileDialogOutcome::ExportPdf {
+                        request_id: req_id_thread,
+                        setup,
+                        chosen_path,
+                    });
+                });
+            if let Err(err) = spawn_res {
+                lifecycle_rc.borrow_mut().end_file_dialog();
                 let resp = IpcResponse::err(
                     request_id,
-                    "UNSUPPORTED_PLATFORM",
-                    format!(
-                        "Xuất trực tiếp tệp PDF {:?} chỉ khả dụng qua WebView2 trên Windows; sử dụng hộp thoại In hệ thống để lưu PDF.",
-                        pdf_path
-                    ),
-                    false,
+                    "DIALOG_SPAWN_FAILED",
+                    format!("Không khởi chạy được hộp thoại xuất PDF: {err}"),
+                    true,
                 );
                 if let Ok(s) = serde_json::to_string(&resp) {
                     let _ = post_json_to_webview(webview, &s);
@@ -900,10 +2055,11 @@ fn apply_dispatch_outcome(
         }
 
         HostSideEffect::SetWindowTheme { theme } => {
-            let bg = match theme {
-                ActiveUiTheme::Light => (250, 248, 245, 255), // #FAF8F5
-                ActiveUiTheme::Dark => (34, 31, 28, 255),     // #221F1C
+            let (bg, tao_theme) = match theme {
+                ActiveUiTheme::Light => ((250, 248, 245, 255), TaoTheme::Light), // #FAF8F5
+                ActiveUiTheme::Dark => ((34, 31, 28, 255), TaoTheme::Dark),      // #221F1C
             };
+            window.set_theme(Some(tao_theme));
             let _ = webview.set_background_color(bg);
             #[cfg(windows)]
             {
@@ -917,10 +2073,10 @@ fn apply_dispatch_outcome(
         }
 
         HostSideEffect::CloseHandshakeInProgress => {
-            if close_state_rc.borrow().is_some() {
-                // Disarm watchdog while user inspects the dirty-tabs confirmation dialog
-                *close_state_rc.borrow_mut() = Some(None);
-            }
+            apply_close_handshake_in_progress(
+                &lifecycle_rc.borrow(),
+                &mut close_state_rc.borrow_mut(),
+            );
         }
 
         HostSideEffect::CancelCloseRequest => {
@@ -928,11 +2084,185 @@ fn apply_dispatch_outcome(
         }
 
         HostSideEffect::ExitApplication => {
-            *close_state_rc.borrow_mut() = None;
+            if !evaluate_exit_application(
+                &lifecycle_rc.borrow(),
+                &mut close_state_rc.borrow_mut(),
+            ) {
+                if let Some(h) = owner_hwnd {
+                    focus_window_or_active_popup(h);
+                }
+                return;
+            }
             shared_buffers_rc.borrow_mut().close_all();
+            *shared_buffer_next_reap_rc.borrow_mut() = None;
             router_rc.borrow_mut().shutdown();
             *should_exit_rc.borrow_mut() = true;
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_completed_file_dialog(
+    window: &Window,
+    webview: &WebView,
+    proxy: &EventLoopProxy<DesktopUserEvent>,
+    router_rc: &Rc<RefCell<IpcRouter>>,
+    shared_buffers_rc: &Rc<RefCell<SharedBufferRegistry>>,
+    shared_buffer_next_reap_rc: &Rc<RefCell<Option<Instant>>>,
+    lifecycle_rc: &Rc<RefCell<DialogLifecycleGuard>>,
+    dialog_outcome: FileDialogOutcome,
+) {
+    match dialog_outcome {
+        FileDialogOutcome::OpenFiles { request_id, paths } => {
+            if paths.is_empty() {
+                let resp = IpcResponse::ok(
+                    request_id,
+                    json!({ "cancelled": true, "openedCount": 0 }),
+                );
+                if let Ok(s) = serde_json::to_string(&resp) {
+                    let _ = post_json_to_webview(webview, &s);
+                }
+                return;
+            }
+            let opened_count = open_external_files_into_tabs(
+                window,
+                webview,
+                router_rc,
+                shared_buffers_rc,
+                shared_buffer_next_reap_rc,
+                &paths,
+            );
+            let tabs = router_rc.borrow().docs.list_tabs();
+            let active_id = router_rc.borrow().docs.active_tab_id().map(|t| t.0);
+            let resp = IpcResponse::ok(
+                request_id,
+                json!({
+                    "cancelled": false,
+                    "openedCount": opened_count,
+                    "tabs": tabs,
+                    "activeTabId": active_id,
+                }),
+            );
+            if let Ok(s) = serde_json::to_string(&resp) {
+                let _ = post_json_to_webview(webview, &s);
+            }
+        }
+
+        FileDialogOutcome::SaveFile {
+            request_id,
+            tab_id,
+            xlsx_bytes,
+            snapshot_seq,
+            chosen_path,
+        } => {
+            let Some(dest_path) = chosen_path else {
+                let resp = IpcResponse::ok(request_id, json!({ "cancelled": true, "saved": false }));
+                if let Ok(s) = serde_json::to_string(&resp) {
+                    let _ = post_json_to_webview(webview, &s);
+                }
+                return;
+            };
+            router_rc.borrow_mut().drain_pending_recovery_writes();
+            let save_res = router_rc.borrow_mut().docs.save_tab_as(
+                TabId(tab_id),
+                &dest_path,
+                xlsx_bytes.as_deref(),
+            );
+            let resp = match save_res {
+                Ok(info) => {
+                    {
+                        let mut r = router_rc.borrow_mut();
+                        r.clear_recovery_write_error(TabId(tab_id));
+                        r.record_tab_snapshot_commit(TabId(tab_id), snapshot_seq);
+                    }
+                    window.set_title(&format!("{} — RSpreadsheet", info.title));
+                    IpcResponse::ok(
+                        request_id,
+                        json!({
+                            "cancelled": false,
+                            "saved": true,
+                            "tab": info,
+                            "tabs": router_rc.borrow().docs.list_tabs(),
+                        }),
+                    )
+                }
+                Err(err) => IpcResponse::err(request_id, "SAVE_FAILED", err.to_string(), true),
+            };
+            if let Ok(s) = serde_json::to_string(&resp) {
+                let _ = post_json_to_webview(webview, &s);
+            }
+        }
+
+        FileDialogOutcome::ExportPdf {
+            request_id,
+            setup,
+            chosen_path,
+        } => {
+            let Some(pdf_path) = chosen_path else {
+                let resp =
+                    IpcResponse::ok(request_id, json!({ "cancelled": true, "exported": false }));
+                if let Ok(s) = serde_json::to_string(&resp) {
+                    let _ = post_json_to_webview(webview, &s);
+                }
+                return;
+            };
+            if start_pdf_export_to_path(webview, proxy, request_id, pdf_path, &setup) {
+                lifecycle_rc.borrow_mut().begin_pdf_export();
+            }
+        }
+    }
+}
+
+fn start_pdf_export_to_path(
+    webview: &WebView,
+    proxy: &EventLoopProxy<DesktopUserEvent>,
+    request_id: String,
+    pdf_path: PathBuf,
+    setup: &DesktopPrintSetup,
+) -> bool {
+    #[cfg(windows)]
+    {
+        let cb_proxy = proxy.clone();
+        let req_copy = request_id.clone();
+        let path_copy = pdf_path.clone();
+        let call_res = crate::win_webview2::export_webview_to_pdf(
+            webview,
+            &pdf_path,
+            setup,
+            move |res| {
+                let _ = cb_proxy.send_event(DesktopUserEvent::PdfExportCompleted {
+                    request_id: req_copy,
+                    output_path: path_copy,
+                    result: res,
+                });
+            },
+        );
+        if let Err(err) = call_res {
+            let resp = IpcResponse::err(request_id, "PDF_EXPORT_FAILED", err.to_string(), true);
+            if let Ok(s) = serde_json::to_string(&resp) {
+                let _ = post_json_to_webview(webview, &s);
+            }
+            false
+        } else {
+            true
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (proxy, setup);
+        let resp = IpcResponse::err(
+            request_id,
+            "UNSUPPORTED_PLATFORM",
+            format!(
+                "Xuất trực tiếp tệp PDF {:?} chỉ khả dụng qua WebView2 trên Windows; sử dụng hộp thoại In hệ thống để lưu PDF.",
+                pdf_path
+            ),
+            false,
+        );
+        if let Ok(s) = serde_json::to_string(&resp) {
+            let _ = post_json_to_webview(webview, &s);
+        }
+        false
     }
 }
 
@@ -941,6 +2271,7 @@ fn open_external_files_into_tabs(
     webview: &WebView,
     router_rc: &Rc<RefCell<IpcRouter>>,
     shared_buffers_rc: &Rc<RefCell<SharedBufferRegistry>>,
+    shared_buffer_next_reap_rc: &Rc<RefCell<Option<Instant>>>,
     paths: &[PathBuf],
 ) -> usize {
     let mut last_opened = None;
@@ -973,6 +2304,7 @@ fn open_external_files_into_tabs(
             webview,
             router_rc,
             shared_buffers_rc,
+            shared_buffer_next_reap_rc,
             opened,
         );
     }
@@ -985,7 +2317,8 @@ fn deliver_opened_tab_to_ui(
     webview: &WebView,
     router_rc: &Rc<RefCell<IpcRouter>>,
     shared_buffers_rc: &Rc<RefCell<SharedBufferRegistry>>,
-    opened: & crate::document_manager::OpenedTabPayload,
+    shared_buffer_next_reap_rc: &Rc<RefCell<Option<Instant>>>,
+    opened: &crate::document_manager::OpenedTabPayload,
 ) {
     let tab_id = opened.info.tab_id;
     let title = &opened.info.title;
@@ -1010,6 +2343,7 @@ fn deliver_opened_tab_to_ui(
     deliver_bytes_via_shared_buffer_or_fallback(
         webview,
         shared_buffers_rc,
+        shared_buffer_next_reap_rc,
         tab_id,
         title,
         format_badge,
@@ -1020,6 +2354,7 @@ fn deliver_opened_tab_to_ui(
 fn deliver_bytes_via_shared_buffer_or_fallback(
     webview: &WebView,
     shared_buffers_rc: &Rc<RefCell<SharedBufferRegistry>>,
+    shared_buffer_next_reap_rc: &Rc<RefCell<Option<Instant>>>,
     tab_id: u64,
     title: &str,
     format_badge: &str,
@@ -1032,11 +2367,15 @@ fn deliver_bytes_via_shared_buffer_or_fallback(
             .post_bytes_to_webview(webview, tab_id, title, format_badge, bytes)
             .is_ok()
         {
+            let mut next_reap = shared_buffer_next_reap_rc.borrow_mut();
+            if next_reap.is_none() {
+                *next_reap = Some(Instant::now() + SHARED_BUFFER_REAP_INTERVAL);
+            }
             return;
         }
     }
     #[cfg(not(windows))]
-    let _ = shared_buffers_rc;
+    let _ = (shared_buffers_rc, shared_buffer_next_reap_rc);
 
     // Safe inline Base64 fallback if SharedBuffer is unavailable
     let fallback_ev = json!({
@@ -1060,40 +2399,132 @@ fn extract_win32_hwnd(window: &Window) -> Option<isize> {
     }
 }
 
-/// Renders a crisp 32x32 RGBA Warm Stone + `#1D6AD0` spreadsheet icon in memory for `tao::WindowBuilder`.
-fn build_runtime_window_icon() -> Option<Icon> {
-    let size = 32usize;
-    let mut rgba = vec![0u8; size * size * 4];
-    for y in 0..size {
-        for x in 0..size {
-            let idx = (y * size + x) * 4;
-            if x < 2 || x >= size - 2 || y < 2 || y >= size - 2 {
-                continue;
-            }
-            // Corner rounding
-            let corner_dx = if x < 5 { 5 - x } else if x >= size - 5 { x - (size - 6) } else { 0 };
-            let corner_dy = if y < 5 { 5 - y } else if y >= size - 5 { y - (size - 6) } else { 0 };
-            if corner_dx * corner_dx + corner_dy * corner_dy > 10 {
-                continue;
-            }
+/// Decodes a 32bpp uncompressed RGBA DIB entry from a multi-resolution `.ico` file, choosing
+/// `preferred_size` when present (or the closest DIB entry otherwise). Zero external crate deps.
+pub fn decode_ico_dib_rgba(ico_bytes: &[u8], preferred_size: u32) -> Option<(Vec<u8>, u32, u32)> {
+    if ico_bytes.len() < 6 {
+        return None;
+    }
+    let reserved = u16::from_le_bytes([ico_bytes[0], ico_bytes[1]]);
+    let icon_type = u16::from_le_bytes([ico_bytes[2], ico_bytes[3]]);
+    let count = u16::from_le_bytes([ico_bytes[4], ico_bytes[5]]) as usize;
+    if reserved != 0 || icon_type != 1 || count == 0 || ico_bytes.len() < 6 + count * 16 {
+        return None;
+    }
 
-            let (r, g, b) = if y < 10 {
-                (29, 106, 208) // #1D6AD0 header
-            } else if x == 2 || x == size - 3 || y == size - 3 {
-                (216, 210, 201) // #D8D2C9 border
-            } else if x == 12 || x == 21 || y == 17 || y == 23 {
-                (224, 219, 211) // gridline
-            } else if (13..21).contains(&x) && (18..23).contains(&y) {
-                (234, 243, 254) // #EAF3FE active cell
-            } else {
-                (255, 255, 255) // #FFFFFF cell surface
-            };
-
-            rgba[idx] = r;
-            rgba[idx + 1] = g;
-            rgba[idx + 2] = b;
-            rgba[idx + 3] = 255;
+    let mut best: Option<(u32, usize, usize, u32, u32)> = None;
+    for i in 0..count {
+        let dir = 6 + i * 16;
+        let w = match ico_bytes[dir] {
+            0 => 256u32,
+            n => u32::from(n),
+        };
+        let h = match ico_bytes[dir + 1] {
+            0 => 256u32,
+            n => u32::from(n),
+        };
+        let payload_len = u32::from_le_bytes([
+            ico_bytes[dir + 8],
+            ico_bytes[dir + 9],
+            ico_bytes[dir + 10],
+            ico_bytes[dir + 11],
+        ]) as usize;
+        let payload_off = u32::from_le_bytes([
+            ico_bytes[dir + 12],
+            ico_bytes[dir + 13],
+            ico_bytes[dir + 14],
+            ico_bytes[dir + 15],
+        ]) as usize;
+        let Some(end) = payload_off.checked_add(payload_len) else {
+            continue;
+        };
+        if end > ico_bytes.len() || payload_len < 40 {
+            continue;
+        }
+        let chunk = &ico_bytes[payload_off..end];
+        // Skip PNG-compressed entries (e.g. 256x256); select uncompressed 32bpp BITMAPINFOHEADER DIBs.
+        if chunk.starts_with(b"\x89PNG") {
+            continue;
+        }
+        let dib_hdr_size = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as usize;
+        let dib_bpp = u16::from_le_bytes([chunk[14], chunk[15]]);
+        let pixel_bytes = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+        if dib_hdr_size < 40 || dib_bpp != 32 || dib_hdr_size + pixel_bytes > chunk.len() {
+            continue;
+        }
+        let dist = w.abs_diff(preferred_size);
+        let replace = match best {
+            None => true,
+            Some((best_dist, _, _, best_w, _)) => dist < best_dist || (dist == best_dist && w > best_w),
+        };
+        if replace {
+            best = Some((dist, payload_off + dib_hdr_size, pixel_bytes, w, h));
         }
     }
-    Icon::from_rgba(rgba, size as u32, size as u32).ok()
+
+    let (_, px_start, px_len, w, h) = best?;
+    let bgra = &ico_bytes[px_start..px_start + px_len];
+    let mut rgba = vec![0u8; px_len];
+    let row_bytes = (w as usize) * 4;
+    // Windows DIB rows are stored bottom-up in BGRA order -> flip vertically into top-down RGBA.
+    for y in 0..(h as usize) {
+        let src_row = &bgra[(h as usize - 1 - y) * row_bytes..][..row_bytes];
+        let dst_row = &mut rgba[y * row_bytes..][..row_bytes];
+        for (src_px, dst_px) in src_row
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+        {
+            dst_px[0] = src_px[2]; // R
+            dst_px[1] = src_px[1]; // G
+            dst_px[2] = src_px[0]; // B
+            dst_px[3] = src_px[3]; // A
+        }
+    }
+    Some((rgba, w, h))
+}
+
+/// Loads the crisp small titlebar window icon directly from PE resource `1 ICON` (`assets/rspreadsheet.ico`)
+/// at the system's DPI-scaled `SM_CXSMICON` size, falling back to decoding embedded `rspreadsheet.ico`.
+fn build_runtime_window_icon() -> Option<Icon> {
+    #[cfg(windows)]
+    {
+        use tao::dpi::PhysicalSize;
+        use tao::platform::windows::IconExtWindows;
+        use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON, SM_CYSMICON};
+
+        // SAFETY: `GetSystemMetrics` is a read-only Win32 query for the DPI-scaled small icon size.
+        let (sm_w, sm_h) = unsafe {
+            let w = GetSystemMetrics(SM_CXSMICON);
+            let h = GetSystemMetrics(SM_CYSMICON);
+            (u32::try_from(w).unwrap_or(16), u32::try_from(h).unwrap_or(16))
+        };
+        if let Ok(icon) = Icon::from_resource(1, Some(PhysicalSize::new(sm_w, sm_h))) {
+            return Some(icon);
+        }
+    }
+    let (rgba, w, h) = decode_ico_dib_rgba(EMBEDDED_APP_ICON_ICO, 32)?;
+    Icon::from_rgba(rgba, w, h).ok()
+}
+
+/// Loads the crisp large taskbar & Alt+Tab icon directly from PE resource `1 ICON` (`assets/rspreadsheet.ico`)
+/// at the system's DPI-scaled `SM_CXICON` size, falling back to decoding embedded `rspreadsheet.ico`.
+#[cfg(windows)]
+fn build_runtime_taskbar_icon() -> Option<Icon> {
+    use tao::dpi::PhysicalSize;
+    use tao::platform::windows::IconExtWindows;
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXICON, SM_CYICON};
+
+    // SAFETY: `GetSystemMetrics` queries the DPI-scaled large taskbar/Alt+Tab icon size.
+    let (big_w, big_h) = unsafe {
+        let w = GetSystemMetrics(SM_CXICON);
+        let h = GetSystemMetrics(SM_CYICON);
+        (u32::try_from(w).unwrap_or(32), u32::try_from(h).unwrap_or(32))
+    };
+    if let Ok(icon) = Icon::from_resource(1, Some(PhysicalSize::new(big_w, big_h))) {
+        return Some(icon);
+    }
+    let (rgba, w, h) = decode_ico_dib_rgba(EMBEDDED_APP_ICON_ICO, 48)?;
+    Icon::from_rgba(rgba, w, h).ok()
 }

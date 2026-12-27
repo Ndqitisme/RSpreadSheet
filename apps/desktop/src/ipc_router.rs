@@ -1,14 +1,18 @@
 //! Headless-testable JSON-RPC router bridging JavaScript (`desktop-bridge.js`) and native Rust
 //! subsystems (`DocumentManager`, `DesktopLanShare`, `print_bridge`, `file_assoc`, `SharedBuffer`).
 
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::JoinHandle;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::document_manager::{
-    DocumentError, DocumentManager, OpenedTabPayload, TabId, convert_xls_to_xlsx_bytes,
+    DocumentError, DocumentManager, OpenedTabPayload, PendingRecoveryWrite, RecoveryManifest,
+    TabId, convert_xls_to_xlsx_bytes,
 };
 use crate::file_assoc::{
     RegistryBackend, register_current_user_file_associations,
@@ -106,6 +110,7 @@ pub enum HostSideEffect {
         tab_id: u64,
         suggested_name: String,
         xlsx_bytes: Option<Vec<u8>>,
+        snapshot_seq: Option<u64>,
     },
     /// Trigger WebView2 `PrintToPdf` (optionally prompting for destination `.pdf` path if `target_path` is `None`).
     ExportPdf {
@@ -159,6 +164,254 @@ impl IpcDispatchOutcome {
     }
 }
 
+enum RecoveryWorkerCmd {
+    Write {
+        seq: u64,
+        pending: PendingRecoveryWrite,
+    },
+    Flush {
+        ack: mpsc::SyncSender<()>,
+    },
+    Shutdown,
+}
+
+/// Dedicated single-thread strictly FIFO recovery writer.
+/// Guarantees newer snapshots are NEVER overwritten by older queued writes, coalesces obsolete
+/// intermediate snapshots for the same tab when a newer one is already queued, and records per-tab
+/// disk write failures instead of silently swallowing errors (`#24-4`).
+struct RecoveryWriteQueue {
+    tx: Option<mpsc::Sender<RecoveryWorkerCmd>>,
+    worker: Option<JoinHandle<()>>,
+    next_seq: u64,
+    latest_seq_by_tab: Arc<Mutex<HashMap<TabId, u64>>>,
+    last_errors: Arc<Mutex<BTreeMap<TabId, String>>>,
+}
+
+impl RecoveryWriteQueue {
+    fn new() -> Self {
+        let (tx, rx) = mpsc::channel::<RecoveryWorkerCmd>();
+        let latest_seq_by_tab = Arc::new(Mutex::new(HashMap::<TabId, u64>::new()));
+        let last_errors = Arc::new(Mutex::new(BTreeMap::<TabId, String>::new()));
+
+        let latest_bg = Arc::clone(&latest_seq_by_tab);
+        let errors_bg = Arc::clone(&last_errors);
+
+        let spawn_res = std::thread::Builder::new()
+            .name("rs-recovery-fifo".to_string())
+            .spawn(move || {
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        RecoveryWorkerCmd::Write { seq, pending } => {
+                            let obsolete = {
+                                let latest = latest_bg.lock().unwrap_or_else(|e| e.into_inner());
+                                latest.get(&pending.tab_id).is_some_and(|&hi| seq < hi)
+                            };
+                            if obsolete {
+                                continue;
+                            }
+                            match pending.commit_to_disk() {
+                                Ok(()) => {
+                                    errors_bg
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .remove(&pending.tab_id);
+                                }
+                                Err(err) => {
+                                    let msg = err.to_string();
+                                    eprintln!(
+                                        "[rspreadsheet-desktop] recovery write failed for {}: {msg}",
+                                        pending.tab_id
+                                    );
+                                    errors_bg
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .insert(pending.tab_id, msg);
+                                }
+                            }
+                        }
+                        RecoveryWorkerCmd::Flush { ack } => {
+                            let _ = ack.send(());
+                        }
+                        RecoveryWorkerCmd::Shutdown => break,
+                    }
+                }
+            });
+
+        match spawn_res {
+            Ok(worker) => Self {
+                tx: Some(tx),
+                worker: Some(worker),
+                next_seq: 0,
+                latest_seq_by_tab,
+                last_errors,
+            },
+            Err(err) => {
+                eprintln!(
+                    "[rspreadsheet-desktop] failed to spawn FIFO recovery worker, using sync fallback: {err}"
+                );
+                Self {
+                    tx: None,
+                    worker: None,
+                    next_seq: 0,
+                    latest_seq_by_tab,
+                    last_errors,
+                }
+            }
+        }
+    }
+
+    fn enqueue(&mut self, pending: PendingRecoveryWrite) -> Result<(), DocumentError> {
+        self.next_seq = self.next_seq.saturating_add(1);
+        let seq = self.next_seq;
+        let tab_id = pending.tab_id;
+        {
+            let mut latest = self
+                .latest_seq_by_tab
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            latest.insert(tab_id, seq);
+        }
+
+        if let Some(ref tx) = self.tx {
+            match tx.send(RecoveryWorkerCmd::Write { seq, pending }) {
+                Ok(()) => return Ok(()),
+                Err(mpsc::SendError(RecoveryWorkerCmd::Write { pending, .. })) => {
+                    // Worker died unexpectedly — fall back synchronously so writes are never lost.
+                    self.tx = None;
+                    return self.commit_sync(pending);
+                }
+                Err(_) => return Ok(()),
+            }
+        }
+
+        self.commit_sync(pending)
+    }
+
+    fn commit_sync(&self, pending: PendingRecoveryWrite) -> Result<(), DocumentError> {
+        let tab_id = pending.tab_id;
+        match pending.commit_to_disk() {
+            Ok(()) => {
+                self.last_errors
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&tab_id);
+                Ok(())
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                eprintln!("[rspreadsheet-desktop] recovery write failed for {tab_id}: {msg}");
+                self.last_errors
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(tab_id, msg);
+                Err(err)
+            }
+        }
+    }
+
+    fn drain(&self) {
+        if let Some(ref tx) = self.tx {
+            let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+            if tx.send(RecoveryWorkerCmd::Flush { ack: ack_tx }).is_ok() {
+                let _ = ack_rx.recv();
+            }
+        }
+    }
+
+    fn last_error_for_tab(&self, tab_id: TabId) -> Option<String> {
+        self.last_errors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&tab_id)
+            .cloned()
+    }
+
+    fn all_errors(&self) -> BTreeMap<u64, String> {
+        self.last_errors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(k, v)| (k.0, v.clone()))
+            .collect()
+    }
+
+    fn clear_error_for_tab(&self, tab_id: TabId) {
+        self.last_errors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&tab_id);
+    }
+
+    /// Advances the internal FIFO queue high-water mark for `tab_id` after a synchronous UI-thread
+    /// commit/save/print snapshot so any hypothetical earlier queued work for `tab_id` is skipped.
+    fn advance_seq_for_tab(&mut self, tab_id: TabId) {
+        self.next_seq = self.next_seq.saturating_add(1);
+        let seq = self.next_seq;
+        self.latest_seq_by_tab
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(tab_id, seq);
+    }
+
+    fn clear_tab(&mut self, tab_id: TabId) {
+        self.latest_seq_by_tab
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&tab_id);
+        self.last_errors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&tab_id);
+    }
+
+    fn shutdown(&mut self) {
+        self.drain();
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(RecoveryWorkerCmd::Shutdown);
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for RecoveryWriteQueue {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn generate_random_ipc_token() -> String {
+    let mut raw = [0u8; 32];
+    if getrandom::fill(&mut raw).is_err() {
+        // Extremely unlikely OS CSPRNG fallback mixed with PID & timestamp
+        let pid = std::process::id().to_le_bytes();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos().to_le_bytes())
+            .unwrap_or([0u8; 16]);
+        raw[0..4].copy_from_slice(&pid);
+        raw[4..20].copy_from_slice(&now);
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for b in raw {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+/// Result of handling a sequenced binary recovery upload (`#44-4`).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum BinaryRecoveryOutcome {
+    /// Snapshot was accepted, staged into `DocumentManager`, and enqueued onto the FIFO writer.
+    Accepted(RecoveryManifest),
+    /// Upload carried a monotonic `seq` older than (or equal to) the latest committed snapshot for
+    /// this tab and was safely discarded without mutating tab state or writing stale disk recovery.
+    StaleIgnored { received_seq: u64, latest_seq: u64 },
+}
+
 /// Central Desktop application state & IPC command dispatcher.
 pub struct IpcRouter {
     pub docs: DocumentManager,
@@ -169,6 +422,13 @@ pub struct IpcRouter {
     /// when `false` (headless tests / non-Windows fallback), inline Base64 is also included.
     pub use_shared_buffer_transport: bool,
     tokio_rt: tokio::runtime::Runtime,
+    /// Per-launch cryptographically random bearer token guarding binary custom-protocol IPC (`X-RS-IPC-Token`).
+    ipc_token: String,
+    /// Dedicated single-thread strictly FIFO recovery writer (`#24-4`).
+    recovery_queue: RecoveryWriteQueue,
+    /// Highest committed client snapshot sequence number per tab (`#44-4`) to reject stale
+    /// cross-channel recovery uploads arriving after newer `file.save`/`app.prepareClose`/`tab.switch`.
+    latest_snapshot_seq_by_tab: HashMap<TabId, u64>,
 }
 
 impl IpcRouter {
@@ -196,12 +456,138 @@ impl IpcRouter {
             static_ui_dir,
             use_shared_buffer_transport,
             tokio_rt,
+            ipc_token: generate_random_ipc_token(),
+            recovery_queue: RecoveryWriteQueue::new(),
+            latest_snapshot_seq_by_tab: HashMap::new(),
         })
     }
 
+    /// Returns the per-launch random `X-RS-IPC-Token` guarding binary protocol IPC endpoints.
+    #[inline]
+    pub fn ipc_token(&self) -> &str {
+        &self.ipc_token
+    }
+
+    /// Returns a cloneable Tokio runtime handle for offloading blocking I/O (such as protocol asset reads)
+    /// off the `tao` / WebView2 UI thread.
+    #[inline]
+    pub fn tokio_handle(&self) -> tokio::runtime::Handle {
+        self.tokio_rt.handle().clone()
+    }
+
+    /// Enqueues a staged atomic recovery checkpoint onto the strictly FIFO recovery worker thread
+    /// so the UI thread never stalls on `File::sync_all()` and older writes can never overwrite newer ones.
+    fn enqueue_async_recovery_write(
+        &mut self,
+        pending: PendingRecoveryWrite,
+    ) -> Result<(), DocumentError> {
+        self.recovery_queue.enqueue(pending)
+    }
+
+    /// Waits for all in-flight FIFO recovery disk writes to finish cleanly before reading,
+    /// restoring, discarding, saving, or shutting down.
+    pub fn drain_pending_recovery_writes(&mut self) {
+        self.recovery_queue.drain();
+    }
+
+    /// Drains all in-flight FIFO recovery writes and returns any recorded per-tab disk write errors
+    /// (`Ok(())` only when every drained write succeeded on disk).
+    pub fn drain_and_check_recovery_writes(&mut self) -> Result<(), BTreeMap<u64, String>> {
+        self.recovery_queue.drain();
+        let errs = self.recovery_queue.all_errors();
+        if errs.is_empty() { Ok(()) } else { Err(errs) }
+    }
+
+    /// Returns the most recent background recovery disk write error for `tab_id`, if any.
+    pub fn last_recovery_write_error(&self, tab_id: TabId) -> Option<String> {
+        self.recovery_queue.last_error_for_tab(tab_id)
+    }
+
+    /// Returns all currently recorded per-tab background recovery disk write errors.
+    pub fn recovery_write_errors(&self) -> BTreeMap<u64, String> {
+        self.recovery_queue.all_errors()
+    }
+
+    /// Clears any previously recorded background recovery write error for `tab_id` (e.g. after save).
+    pub fn clear_recovery_write_error(&self, tab_id: TabId) {
+        self.recovery_queue.clear_error_for_tab(tab_id);
+    }
+
+    /// Returns the highest committed client snapshot sequence number for `tab_id`, if any (`#44-4`).
+    #[inline]
+    pub fn latest_snapshot_seq(&self, tab_id: TabId) -> Option<u64> {
+        self.latest_snapshot_seq_by_tab.get(&tab_id).copied()
+    }
+
+    fn stale_snapshot_seq(&self, tab_id: TabId, seq: u64) -> Option<u64> {
+        self.latest_snapshot_seq_by_tab
+            .get(&tab_id)
+            .copied()
+            .filter(|&latest| seq <= latest)
+    }
+
+    fn bump_client_snapshot_seq(&mut self, tab_id: TabId, snapshot_seq: Option<u64>) {
+        if let Some(seq) = snapshot_seq.filter(|&s| s > 0) {
+            let entry = self.latest_snapshot_seq_by_tab.entry(tab_id).or_insert(0);
+            if seq > *entry {
+                *entry = seq;
+            }
+        }
+    }
+
+    /// Records a committed snapshot for `tab_id` (e.g. after `file.save`, `SaveFileDialog`,
+    /// `app.prepareClose`, `lan.start`, or `print.generateHtml`), syncing both the internal FIFO
+    /// queue sequence and the per-tab client monotonic sequence high-water mark (`#44-4`, `#44-5`).
+    pub fn record_tab_snapshot_commit(&mut self, tab_id: TabId, snapshot_seq: Option<u64>) {
+        self.recovery_queue.advance_seq_for_tab(tab_id);
+        self.bump_client_snapshot_seq(tab_id, snapshot_seq);
+    }
+
+    /// Handles a raw binary `.xlsx` recovery upload (`POST rspreadsheet://localhost/__ipc/recovery-save?tabId=<id>`),
+    /// bypassing Base64 & JSON overhead while sharing the exact same strictly FIFO recovery writer.
+    pub fn handle_binary_recovery_save(
+        &mut self,
+        tab_id: TabId,
+        xlsx_bytes: &[u8],
+    ) -> Result<RecoveryManifest, DocumentError> {
+        match self.handle_binary_recovery_save_with_seq(tab_id, xlsx_bytes, None)? {
+            BinaryRecoveryOutcome::Accepted(manifest) => Ok(manifest),
+            BinaryRecoveryOutcome::StaleIgnored { .. } => {
+                unreachable!("unsequenced binary recovery save is never rejected as stale")
+            }
+        }
+    }
+
+    /// Handles a sequenced raw binary `.xlsx` recovery upload (`POST /__ipc/recovery-save?tabId=<id>&seq=<seq>`).
+    /// Checks tab existence first (returning `DocumentError::TabNotFound` for closed tabs — `#44-8`),
+    /// then rejects stale arrivals whose `seq` is behind the latest committed sequence for `tab_id` (`#44-4`).
+    pub fn handle_binary_recovery_save_with_seq(
+        &mut self,
+        tab_id: TabId,
+        xlsx_bytes: &[u8],
+        client_seq: Option<u64>,
+    ) -> Result<BinaryRecoveryOutcome, DocumentError> {
+        let _ = self.docs.tab_info(tab_id)?;
+        if let Some((seq, latest)) =
+            client_seq.and_then(|s| self.stale_snapshot_seq(tab_id, s).map(|l| (s, l)))
+        {
+            return Ok(BinaryRecoveryOutcome::StaleIgnored {
+                received_seq: seq,
+                latest_seq: latest,
+            });
+        }
+
+        let pending = self.docs.stage_tab_snapshot_and_recovery(tab_id, xlsx_bytes)?;
+        let manifest = pending.manifest.clone();
+        self.enqueue_async_recovery_write(pending)?;
+        self.bump_client_snapshot_seq(tab_id, client_seq);
+        Ok(BinaryRecoveryOutcome::Accepted(manifest))
+    }
+
     /// Gracefully stops any active LAN collaboration server (flushing WAL, saving `.xlsx` atomically,
-    /// and reloading merged colleague edits back into `DocumentManager`).
+    /// and reloading merged colleague edits back into `DocumentManager`) and shuts down the FIFO worker.
     pub fn shutdown(&mut self) {
+        self.recovery_queue.shutdown();
         if self.lan.is_running() {
             let prev_target = self.lan.active_session_target();
             if self.tokio_rt.block_on(self.lan.stop()).is_ok() {
@@ -233,6 +619,7 @@ impl IpcRouter {
         let rid = req.request_id.clone();
         match req.method.as_str() {
             "app.getEnv" => {
+                self.drain_pending_recovery_writes();
                 let recoverable = self
                     .docs
                     .list_recoverable_sessions()
@@ -248,9 +635,11 @@ impl IpcRouter {
                         "recoveryDir": self.docs.recovery_dir().to_string_lossy(),
                         "theme": self.ui_theme,
                         "sharedBufferEnabled": self.use_shared_buffer_transport,
+                        "ipcToken": self.ipc_token,
                         "tabs": self.docs.list_tabs(),
                         "activeTabId": self.docs.active_tab_id().map(|t| t.0),
                         "recoverableSessions": recoverable,
+                        "recoveryWriteErrors": self.recovery_queue.all_errors(),
                         "lanStatus": self.tokio_rt.block_on(self.lan.status()),
                     }),
                 ))
@@ -314,6 +703,7 @@ impl IpcRouter {
             },
 
             "app.prepareClose" => {
+                self.drain_pending_recovery_writes();
                 let target_tab =
                     extract_tab_id(&req.params).or_else(|| self.docs.active_tab_id());
                 let mark_dirty = req
@@ -321,6 +711,7 @@ impl IpcRouter {
                     .get("dirty")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                let snapshot_seq = extract_snapshot_seq(&req.params);
 
                 if let Some(tid) = target_tab {
                     match extract_optional_base64(&req.params, "xlsxBase64") {
@@ -336,11 +727,15 @@ impl IpcRouter {
                                 {
                                     return self.map_doc_error(rid, err);
                                 }
+                                self.recovery_queue.clear_error_for_tab(tid);
                             } else {
                                 let _ = self.docs.refresh_clean_tab_snapshot(tid, &bytes);
                             }
+                            self.record_tab_snapshot_commit(tid, snapshot_seq);
                         }
-                        Ok(_) => {}
+                        Ok(_) => {
+                            self.record_tab_snapshot_commit(tid, snapshot_seq);
+                        }
                         Err(msg) => {
                             return IpcDispatchOutcome::respond(IpcResponse::err(
                                 rid,
@@ -369,6 +764,7 @@ impl IpcRouter {
             }
 
             "app.confirmClose" => {
+                self.drain_pending_recovery_writes();
                 let confirm = req
                     .params
                     .get("confirm")
@@ -418,17 +814,40 @@ impl IpcRouter {
                 let Some(tab_id) = extract_tab_id(&req.params) else {
                     return missing_param_outcome(rid, "tabId");
                 };
+                let prev_tab_id = req
+                    .params
+                    .get("previousTabId")
+                    .and_then(Value::as_u64)
+                    .map(TabId);
+                let prev_seq = req
+                    .params
+                    .get("previousSnapshotSeq")
+                    .and_then(Value::as_u64)
+                    .filter(|&s| s > 0);
                 if let (Some(prev_id), Some(prev_b64)) = (
-                    req.params.get("previousTabId").and_then(Value::as_u64),
+                    prev_tab_id,
                     req.params.get("previousXlsxBase64").and_then(Value::as_str),
                 ) {
-                    if let Ok(prev_bytes) = decode_base64(prev_b64) {
-                        if !prev_bytes.is_empty() {
-                            let _ = self
-                                .docs
-                                .sync_tab_snapshot_and_autosave(TabId(prev_id), &prev_bytes);
+                    let is_stale = prev_seq
+                        .and_then(|s| self.stale_snapshot_seq(prev_id, s))
+                        .is_some();
+                    if !is_stale {
+                        let staged = decode_base64(prev_b64)
+                            .ok()
+                            .filter(|b| !b.is_empty())
+                            .and_then(|prev_bytes| {
+                                self.docs
+                                    .stage_tab_snapshot_and_recovery(prev_id, &prev_bytes)
+                                    .ok()
+                            });
+                        if let Some(pending) = staged {
+                            if self.enqueue_async_recovery_write(pending).is_ok() {
+                                self.bump_client_snapshot_seq(prev_id, prev_seq);
+                            }
                         }
                     }
+                } else if let (Some(prev_id), Some(s)) = (prev_tab_id, prev_seq) {
+                    self.bump_client_snapshot_seq(prev_id, Some(s));
                 }
                 match self.docs.switch_tab(tab_id) {
                     Ok(opened) => self.build_opened_tab_outcome(rid, opened),
@@ -437,6 +856,7 @@ impl IpcRouter {
             }
 
             "tab.close" => {
+                self.drain_pending_recovery_writes();
                 let Some(tab_id) = extract_tab_id(&req.params) else {
                     return missing_param_outcome(rid, "tabId");
                 };
@@ -453,11 +873,19 @@ impl IpcRouter {
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
                 match self.docs.close_tab(tab_id, discard) {
-                    Ok(Some(next_active)) => self.build_opened_tab_outcome(rid, next_active),
-                    Ok(None) => match self.docs.create_blank_tab(None) {
-                        Ok(blank) => self.build_opened_tab_outcome(rid, blank),
-                        Err(err) => self.map_doc_error(rid, err),
-                    },
+                    Ok(Some(next_active)) => {
+                        self.recovery_queue.clear_tab(tab_id);
+                        self.latest_snapshot_seq_by_tab.remove(&tab_id);
+                        self.build_opened_tab_outcome(rid, next_active)
+                    }
+                    Ok(None) => {
+                        self.recovery_queue.clear_tab(tab_id);
+                        self.latest_snapshot_seq_by_tab.remove(&tab_id);
+                        match self.docs.create_blank_tab(None) {
+                            Ok(blank) => self.build_opened_tab_outcome(rid, blank),
+                            Err(err) => self.map_doc_error(rid, err),
+                        }
+                    }
                     Err(err) => self.map_doc_error(rid, err),
                 }
             }
@@ -552,10 +980,12 @@ impl IpcRouter {
             }
 
             "file.save" => {
+                self.drain_pending_recovery_writes();
                 let Some(tab_id) = extract_tab_id(&req.params).or_else(|| self.docs.active_tab_id())
                 else {
                     return missing_param_outcome(rid, "tabId");
                 };
+                let snapshot_seq = extract_snapshot_seq(&req.params);
                 let latest_bytes = match extract_optional_base64(&req.params, "xlsxBase64") {
                     Ok(opt) => opt,
                     Err(msg) => {
@@ -569,14 +999,18 @@ impl IpcRouter {
                 };
 
                 match self.docs.save_tab(tab_id, latest_bytes.as_deref()) {
-                    Ok(info) => IpcDispatchOutcome::respond(IpcResponse::ok(
-                        rid,
-                        json!({
-                            "saved": true,
-                            "tab": info,
-                            "tabs": self.docs.list_tabs(),
-                        }),
-                    )),
+                    Ok(info) => {
+                        self.recovery_queue.clear_error_for_tab(tab_id);
+                        self.record_tab_snapshot_commit(tab_id, snapshot_seq);
+                        IpcDispatchOutcome::respond(IpcResponse::ok(
+                            rid,
+                            json!({
+                                "saved": true,
+                                "tab": info,
+                                "tabs": self.docs.list_tabs(),
+                            }),
+                        ))
+                    }
                     Err(DocumentError::SaveAsRequired { reason, .. }) => {
                         let prompt_dialog = req
                             .params
@@ -599,6 +1033,7 @@ impl IpcRouter {
                                 tab_id: tab_id.0,
                                 suggested_name: suggested,
                                 xlsx_bytes: latest_bytes,
+                                snapshot_seq,
                             })
                         } else {
                             IpcDispatchOutcome::respond(IpcResponse::err(
@@ -614,10 +1049,12 @@ impl IpcRouter {
             }
 
             "file.saveAs" => {
+                self.drain_pending_recovery_writes();
                 let Some(tab_id) = extract_tab_id(&req.params).or_else(|| self.docs.active_tab_id())
                 else {
                     return missing_param_outcome(rid, "tabId");
                 };
+                let snapshot_seq = extract_snapshot_seq(&req.params);
                 let latest_bytes = match extract_optional_base64(&req.params, "xlsxBase64") {
                     Ok(opt) => opt,
                     Err(msg) => {
@@ -636,14 +1073,18 @@ impl IpcRouter {
                         Path::new(dest_str),
                         latest_bytes.as_deref(),
                     ) {
-                        Ok(info) => IpcDispatchOutcome::respond(IpcResponse::ok(
-                            rid,
-                            json!({
-                                "saved": true,
-                                "tab": info,
-                                "tabs": self.docs.list_tabs(),
-                            }),
-                        )),
+                        Ok(info) => {
+                            self.recovery_queue.clear_error_for_tab(tab_id);
+                            self.record_tab_snapshot_commit(tab_id, snapshot_seq);
+                            IpcDispatchOutcome::respond(IpcResponse::ok(
+                                rid,
+                                json!({
+                                    "saved": true,
+                                    "tab": info,
+                                    "tabs": self.docs.list_tabs(),
+                                }),
+                            ))
+                        }
                         Err(err) => self.map_doc_error(rid, err),
                     }
                 } else {
@@ -662,6 +1103,7 @@ impl IpcRouter {
                         tab_id: tab_id.0,
                         suggested_name: suggested,
                         xlsx_bytes: latest_bytes,
+                        snapshot_seq,
                     })
                 }
             }
@@ -671,9 +1113,27 @@ impl IpcRouter {
                 else {
                     return missing_param_outcome(rid, "tabId");
                 };
-                let res = match extract_optional_base64(&req.params, "xlsxBase64") {
-                    Ok(Some(bytes)) => self.docs.sync_tab_snapshot_and_autosave(tab_id, &bytes),
-                    Ok(None) => self.docs.write_recovery_for_tab(tab_id),
+                let snapshot_seq = extract_snapshot_seq(&req.params);
+                let prev_write_error = self.recovery_queue.last_error_for_tab(tab_id);
+                if let Err(err) = self.docs.tab_info(tab_id) {
+                    return self.map_doc_error(rid, err);
+                }
+                if let Some((seq, latest)) =
+                    snapshot_seq.and_then(|s| self.stale_snapshot_seq(tab_id, s).map(|l| (s, l)))
+                {
+                    return IpcDispatchOutcome::respond(IpcResponse::ok(
+                        rid,
+                        json!({
+                            "staleIgnored": true,
+                            "receivedSeq": seq,
+                            "latestSeq": latest,
+                            "previousWriteError": prev_write_error,
+                        }),
+                    ));
+                }
+                let staged = match extract_optional_base64(&req.params, "xlsxBase64") {
+                    Ok(Some(bytes)) => self.docs.stage_tab_snapshot_and_recovery(tab_id, &bytes),
+                    Ok(None) => self.docs.stage_recovery_write(tab_id),
                     Err(msg) => {
                         return IpcDispatchOutcome::respond(IpcResponse::err(
                             rid,
@@ -683,24 +1143,45 @@ impl IpcRouter {
                         ));
                     }
                 };
-                match res {
-                    Ok(manifest) => IpcDispatchOutcome::respond(IpcResponse::ok(
+                match staged {
+                    Ok(pending) => {
+                        let manifest = pending.manifest.clone();
+                        match self.enqueue_async_recovery_write(pending) {
+                            Ok(()) => {
+                                self.bump_client_snapshot_seq(tab_id, snapshot_seq);
+                                IpcDispatchOutcome::respond(IpcResponse::ok(
+                                    rid,
+                                    json!({
+                                        "staleIgnored": false,
+                                        "recovery": manifest,
+                                        "previousWriteError": prev_write_error,
+                                    }),
+                                ))
+                            }
+                            Err(err) => self.map_doc_error(rid, err),
+                        }
+                    }
+                    Err(err) => self.map_doc_error(rid, err),
+                }
+            }
+
+            "recovery.list" => {
+                self.drain_pending_recovery_writes();
+                let write_errors = self.recovery_queue.all_errors();
+                match self.docs.list_recoverable_sessions() {
+                    Ok(list) => IpcDispatchOutcome::respond(IpcResponse::ok(
                         rid,
-                        json!({ "recovery": manifest }),
+                        json!({
+                            "sessions": list,
+                            "writeErrors": write_errors,
+                        }),
                     )),
                     Err(err) => self.map_doc_error(rid, err),
                 }
             }
 
-            "recovery.list" => match self.docs.list_recoverable_sessions() {
-                Ok(list) => IpcDispatchOutcome::respond(IpcResponse::ok(
-                    rid,
-                    json!({ "sessions": list }),
-                )),
-                Err(err) => self.map_doc_error(rid, err),
-            },
-
             "recovery.restore" => {
+                self.drain_pending_recovery_writes();
                 let Some(tab_id) = extract_tab_id(&req.params) else {
                     return missing_param_outcome(rid, "tabId");
                 };
@@ -711,14 +1192,18 @@ impl IpcRouter {
             }
 
             "recovery.discard" => {
+                self.drain_pending_recovery_writes();
                 let Some(tab_id) = extract_tab_id(&req.params) else {
                     return missing_param_outcome(rid, "tabId");
                 };
                 match self.docs.discard_recovery_session(tab_id) {
-                    Ok(()) => IpcDispatchOutcome::respond(IpcResponse::ok(
-                        rid,
-                        json!({ "discarded": true, "tabId": tab_id.0 }),
-                    )),
+                    Ok(()) => {
+                        self.recovery_queue.clear_error_for_tab(tab_id);
+                        IpcDispatchOutcome::respond(IpcResponse::ok(
+                            rid,
+                            json!({ "discarded": true, "tabId": tab_id.0 }),
+                        ))
+                    }
                     Err(err) => self.map_doc_error(rid, err),
                 }
             }
@@ -729,6 +1214,7 @@ impl IpcRouter {
             }
 
             "lan.start" => {
+                self.drain_pending_recovery_writes();
                 let Some(tab_id) = extract_tab_id(&req.params).or_else(|| self.docs.active_tab_id())
                 else {
                     return missing_param_outcome(rid, "tabId");
@@ -743,21 +1229,31 @@ impl IpcRouter {
                     }
                 }
 
+                let snapshot_seq = extract_snapshot_seq(&req.params);
                 let was_dirty = self
                     .docs
                     .tab_info(tab_id)
                     .map(|t| t.dirty)
                     .unwrap_or(false);
-                if let Ok(Some(latest_bytes)) = extract_optional_base64(&req.params, "xlsxBase64") {
-                    if !latest_bytes.is_empty() {
-                        if was_dirty {
-                            let _ = self
-                                .docs
-                                .sync_tab_snapshot_and_autosave(tab_id, &latest_bytes);
-                        } else {
-                            let _ = self.docs.refresh_clean_tab_snapshot(tab_id, &latest_bytes);
+                let latest_bytes = extract_optional_base64(&req.params, "xlsxBase64")
+                    .ok()
+                    .flatten()
+                    .filter(|b| !b.is_empty());
+                if let Some(latest_bytes) = latest_bytes {
+                    if was_dirty {
+                        if self
+                            .docs
+                            .sync_tab_snapshot_and_autosave(tab_id, &latest_bytes)
+                            .is_ok()
+                        {
+                            self.recovery_queue.clear_error_for_tab(tab_id);
                         }
+                    } else {
+                        let _ = self.docs.refresh_clean_tab_snapshot(tab_id, &latest_bytes);
                     }
+                    self.record_tab_snapshot_commit(tab_id, snapshot_seq);
+                } else {
+                    self.record_tab_snapshot_commit(tab_id, snapshot_seq);
                 }
 
                 let (wb, formulas, _, title) = match self.docs.tab_workbook_snapshot(tab_id) {
@@ -824,6 +1320,7 @@ impl IpcRouter {
             }
 
             "lan.stop" => {
+                self.drain_pending_recovery_writes();
                 let prev_target = self.lan.active_session_target();
                 match self.tokio_rt.block_on(self.lan.stop()) {
                     Ok(reports) => {
@@ -895,16 +1392,26 @@ impl IpcRouter {
             }
 
             "print.generateHtml" => {
+                // Drain in-flight FIFO recovery disk writes before any synchronous snapshot write
+                // so concurrent writes can never interleave `.recovery.xlsx` / `.recovery.json` CRC-32 (`#44-5`).
+                self.drain_pending_recovery_writes();
                 let Some(tab_id) = extract_tab_id(&req.params).or_else(|| self.docs.active_tab_id())
                 else {
                     return missing_param_outcome(rid, "tabId");
                 };
+                let snapshot_seq = extract_snapshot_seq(&req.params);
                 if let Ok(Some(latest_bytes)) = extract_optional_base64(&req.params, "xlsxBase64") {
-                    if !latest_bytes.is_empty() {
-                        let _ = self
+                    if !latest_bytes.is_empty()
+                        && self
                             .docs
-                            .sync_tab_snapshot_and_autosave(tab_id, &latest_bytes);
+                            .sync_tab_snapshot_and_autosave(tab_id, &latest_bytes)
+                            .is_ok()
+                    {
+                        self.recovery_queue.clear_error_for_tab(tab_id);
+                        self.record_tab_snapshot_commit(tab_id, snapshot_seq);
                     }
+                } else if snapshot_seq.is_some() {
+                    self.record_tab_snapshot_commit(tab_id, snapshot_seq);
                 }
                 let setup: DesktopPrintSetup = req
                     .params
@@ -1061,6 +1568,13 @@ impl Drop for IpcRouter {
 
 fn extract_tab_id(params: &Value) -> Option<TabId> {
     params.get("tabId").and_then(Value::as_u64).map(TabId)
+}
+
+fn extract_snapshot_seq(params: &Value) -> Option<u64> {
+    params
+        .get("snapshotSeq")
+        .and_then(Value::as_u64)
+        .filter(|&s| s > 0)
 }
 
 fn missing_param_outcome(request_id: String, param: &str) -> IpcDispatchOutcome {

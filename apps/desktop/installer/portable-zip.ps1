@@ -46,6 +46,8 @@ $MandatoryFiles = @(
     (Join-Path $UiSrcDir "index.html"),
     (Join-Path $UiSrcDir "desktop.css"),
     (Join-Path $UiSrcDir "desktop-bridge.js"),
+    (Join-Path $UiSrcDir "favicon.svg"),
+    (Join-Path $UiSrcDir "favicon.ico"),
     (Join-Path $PackagesDir "theme\dist\index.js"),
     (Join-Path $PackagesDir "theme\dist\tokens.css"),
     (Join-Path $PackagesDir "plugin-sdk\dist\index.js"),
@@ -86,7 +88,7 @@ Copy-Item -LiteralPath $LicenseMit -Destination (Join-Path $StageRoot "LICENSE-M
 Copy-Item -LiteralPath $LicenseApache -Destination (Join-Path $StageRoot "LICENSE-APACHE") -Force
 
 # 2. Copy Desktop UI shell files
-foreach ($ShellFile in @("index.html", "desktop.css", "desktop-bridge.js")) {
+foreach ($ShellFile in @("index.html", "desktop.css", "desktop-bridge.js", "favicon.svg", "favicon.ico")) {
     Copy-Item -LiteralPath (Join-Path $UiSrcDir $ShellFile) -Destination (Join-Path $StageUiDir $ShellFile) -Force
 }
 

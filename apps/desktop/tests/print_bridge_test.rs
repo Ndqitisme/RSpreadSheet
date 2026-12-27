@@ -159,3 +159,49 @@ fn print_bridge_blocks_xss_in_sheet_names_cells_headers_and_fonts() {
     );
     assert!(doc.html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
 }
+
+#[test]
+fn print_bridge_default_date_uses_real_current_local_date_not_hardcoded() {
+    let mut wb = Workbook::empty();
+    let sid = wb.add_sheet("Sheet1").unwrap();
+    {
+        let sh = wb.sheet_mut(sid).unwrap();
+        let (r0, c0) = sh.ensure_cell_ids(0, 0).unwrap();
+        sh.set_cell(r0, c0, CellValue::Number(1.0), None, StyleId::DEFAULT);
+    }
+
+    let setup = DesktopPrintSetup {
+        header_template: Some("DATE=&D".to_string()),
+        print_date_text: None,
+        ..DesktopPrintSetup::default()
+    };
+
+    let doc = generate_vector_print_document(&wb, "Test.xlsx", &setup, ActiveUiTheme::Light)
+        .expect("print generation with default date must succeed");
+
+    let marker = "DATE=";
+    let start = doc
+        .html
+        .find(marker)
+        .expect("header template &D must expand into HTML")
+        + marker.len();
+    let date_slice = &doc.html[start..start + 10];
+    assert_eq!(date_slice.len(), 10);
+    assert_eq!(&date_slice[4..5], "-");
+    assert_eq!(&date_slice[7..8], "-");
+    let year: u32 = date_slice[0..4].parse().expect("valid YYYY");
+    let month: u32 = date_slice[5..7].parse().expect("valid MM");
+    let day: u32 = date_slice[8..10].parse().expect("valid DD");
+    assert!(year >= 2024 && (1..=12).contains(&month) && (1..=31).contains(&day));
+
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::SystemInformation::GetLocalTime;
+        let st = unsafe { GetLocalTime() };
+        let expected = format!("{:04}-{:02}-{:02}", st.wYear, st.wMonth, st.wDay);
+        assert_eq!(
+            date_slice, expected,
+            "default print date must match OS local date, not a hardcoded constant"
+        );
+    }
+}

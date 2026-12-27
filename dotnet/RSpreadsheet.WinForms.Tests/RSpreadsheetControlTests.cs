@@ -773,4 +773,41 @@ public sealed class RSpreadsheetControlTests
             Assert.All(errors, e => Assert.Equal("HYPERLINK_NOT_OPENED", e.Code));
         });
     }
+
+    [Fact]
+    public async Task Phase4_CultureZhCnAndViewerDisplayMode_KeepDefaultViVnAndSyncCleanlyToBridge()
+    {
+        await RunOnWinFormsStaAsync(async form =>
+        {
+            var runtime = new FakeBridgeRuntime();
+            var applyConfigPayloads = new List<JsonElement>();
+            runtime.OnRequestAsync = (reqId, method, parameters) =>
+            {
+                if (method == "applyConfig")
+                {
+                    applyConfigPayloads.Add(parameters.Clone());
+                }
+
+                runtime.RespondOk(reqId, new { activeSheetIndex = 0 });
+                return Task.CompletedTask;
+            };
+
+            using var control = new RSpreadsheetControl(runtime);
+            Assert.Equal("vi-VN", control.Culture);
+            Assert.Equal(RSpreadsheetDisplayMode.Sheet, control.DisplayMode);
+
+            control.Culture = "zh-CN";
+            control.DisplayMode = RSpreadsheetDisplayMode.Viewer;
+            Assert.Equal("zh-CN", control.Culture);
+            Assert.Equal(RSpreadsheetDisplayMode.Viewer, control.DisplayMode);
+            Assert.Equal("viewer", RSpreadsheetBridgeProtocol.ToProtocolDisplayMode(RSpreadsheetDisplayMode.Viewer));
+
+            form.Controls.Add(control);
+            await control.EnsureInitializedAsync();
+
+            Assert.Single(applyConfigPayloads);
+            Assert.Equal("zh-CN", applyConfigPayloads[0].GetProperty("culture").GetString());
+            Assert.Equal("viewer", applyConfigPayloads[0].GetProperty("displayMode").GetString());
+        });
+    }
 }

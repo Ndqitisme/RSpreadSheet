@@ -15,8 +15,8 @@ use rspreadsheet_io_xls::{DeferredXlsFormula, XlsLoadOptions, read_xls_bytes_wit
 use rspreadsheet_model::{Workbook, format_a1};
 use rspreadsheet_xlsx::{
     DeferredFormula, EmptyFormulaSource, FormulaExport, LoadOptions, MapFormulaSource,
-    SpreadsheetFileFormat, detect_format_magic, read_csv_streaming, read_xlsx_bytes,
-    write_csv_bytes, write_xlsx_bytes,
+    SpreadsheetFileFormat, detect_format_magic, inspect_xlsx_metadata, read_csv_streaming,
+    read_xlsx_bytes, write_csv_bytes, write_xlsx_bytes,
 };
 use serde::{Deserialize, Serialize};
 
@@ -499,6 +499,32 @@ pub fn atomic_write_file(target_path: &Path, bytes: &[u8]) -> Result<(), Documen
     Ok(())
 }
 
+struct ParsedWorkbookCache {
+    workbook: Workbook,
+    formulas: Vec<DeferredFormula>,
+}
+
+/// Staged crash-recovery payload ready to be written atomically on a background worker thread
+/// without blocking the `tao` UI event loop.
+#[derive(Clone, Debug)]
+pub struct PendingRecoveryWrite {
+    pub tab_id: TabId,
+    pub manifest: RecoveryManifest,
+    pub xlsx_path: PathBuf,
+    pub json_path: PathBuf,
+    pub xlsx_bytes: Vec<u8>,
+    pub json_bytes: Vec<u8>,
+}
+
+impl PendingRecoveryWrite {
+    /// Atomically persists both `.recovery.xlsx` and `.recovery.json` to disk (`sync_all` + `rename`).
+    pub fn commit_to_disk(&self) -> Result<(), DocumentError> {
+        atomic_write_file(&self.xlsx_path, &self.xlsx_bytes)?;
+        atomic_write_file(&self.json_path, &self.json_bytes)?;
+        Ok(())
+    }
+}
+
 struct OpenTabEntry {
     tab_id: TabId,
     title: String,
@@ -506,21 +532,58 @@ struct OpenTabEntry {
     format: DocumentFormat,
     dirty: bool,
     requires_save_as: bool,
-    workbook: Workbook,
-    formulas: Vec<DeferredFormula>,
+    /// Lazily populated native `Workbook` + `DeferredFormula` cache (`None` until CSV export,
+    /// LAN collaboration, or native print bridge needs it).
+    parsed: Mutex<Option<ParsedWorkbookCache>>,
+    cached_sheet_names: Vec<String>,
     cached_xlsx_bytes: Vec<u8>,
     active_sheet_index: usize,
     csv_delimiter: u8,
 }
 
 impl OpenTabEntry {
+    fn ensure_parsed_snapshot(&self) -> Result<(Workbook, Vec<DeferredFormula>), DocumentError> {
+        let mut guard = self.parsed.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref cached) = *guard {
+            return Ok((cached.workbook.clone(), cached.formulas.clone()));
+        }
+        let (wb, formulas) =
+            read_xlsx_bytes(&self.cached_xlsx_bytes, &LoadOptions::default()).map_err(|e| {
+                DocumentError::Format {
+                    detail: e.to_string(),
+                }
+            })?;
+        let out = (wb.clone(), formulas.clone());
+        *guard = Some(ParsedWorkbookCache {
+            workbook: wb,
+            formulas,
+        });
+        Ok(out)
+    }
+
+    fn set_parsed(&self, wb: Workbook, formulas: Vec<DeferredFormula>) {
+        let mut guard = self.parsed.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(ParsedWorkbookCache {
+            workbook: wb,
+            formulas,
+        });
+    }
+
+    fn invalidate_parsed(&self) {
+        let mut guard = self.parsed.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+    }
+
     fn to_info(&self) -> TabDocumentInfo {
-        let sheet_names: Vec<String> = self
-            .workbook
-            .sheets
-            .iter()
-            .map(|s| s.name.clone())
-            .collect();
+        let sheet_names = if !self.cached_sheet_names.is_empty() {
+            self.cached_sheet_names.clone()
+        } else {
+            let guard = self.parsed.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .as_ref()
+                .map(|c| c.workbook.sheets.iter().map(|s| s.name.clone()).collect())
+                .unwrap_or_default()
+        };
         TabDocumentInfo {
             tab_id: self.tab_id.0,
             title: self.title.clone(),
@@ -660,6 +723,7 @@ impl DocumentManager {
     }
 
     /// Returns the in-memory [`Workbook`], formulas, and file path of `tab_id` (used by Print Bridge & LAN Share).
+    /// Lazily parses the tab's `.xlsx` bytes on first demand if not already cached in native memory.
     pub fn tab_workbook_snapshot(
         &self,
         tab_id: TabId,
@@ -668,12 +732,8 @@ impl DocumentManager {
             .tabs
             .get(&tab_id)
             .ok_or(DocumentError::TabNotFound(tab_id.0))?;
-        Ok((
-            entry.workbook.clone(),
-            entry.formulas.clone(),
-            entry.file_path.clone(),
-            entry.title.clone(),
-        ))
+        let (wb, formulas) = entry.ensure_parsed_snapshot()?;
+        Ok((wb, formulas, entry.file_path.clone(), entry.title.clone()))
     }
 
     /// Creates a blank untitled workbook tab and makes it active.
@@ -696,6 +756,7 @@ impl DocumentManager {
                 detail: e.to_string(),
             })?;
 
+        let sheet_names: Vec<String> = wb.sheets.iter().map(|s| s.name.clone()).collect();
         let tab_id = self.alloc_tab_id();
         let entry = OpenTabEntry {
             tab_id,
@@ -704,8 +765,11 @@ impl DocumentManager {
             format: DocumentFormat::Xlsx,
             dirty: false,
             requires_save_as: true,
-            workbook: wb,
-            formulas: Vec::new(),
+            parsed: Mutex::new(Some(ParsedWorkbookCache {
+                workbook: wb,
+                formulas: Vec::new(),
+            })),
+            cached_sheet_names: sheet_names,
             cached_xlsx_bytes: xlsx_bytes.clone(),
             active_sheet_index: 0,
             csv_delimiter: b',',
@@ -780,33 +844,46 @@ impl DocumentManager {
         let detected = detect_format_magic(raw_bytes);
         let load_opts = LoadOptions::default();
 
-        let (format, requires_save_as, wb, formulas, transfer_xlsx_bytes, csv_delim) =
+        let (format, requires_save_as, parsed_opt, sheet_names, active_sheet_index, transfer_xlsx_bytes, csv_delim) =
             match detected {
                 SpreadsheetFileFormat::Xlsx => {
-                    let (wb, formulas) =
-                        read_xlsx_bytes(raw_bytes, &load_opts).map_err(|e| {
-                            DocumentError::Format {
-                                detail: e.to_string(),
-                            }
-                        })?;
+                    // Fast ZIP central-directory + `DecompressionBudget` + `xl/workbook.xml` scan
+                    // (< 1 ms, zero worksheet cell XML parsing) to reject corrupt/non-OpenXML ZIPs
+                    // & zip bombs immediately while preserving real `sheet_names` & `activeTab`!
+                    let meta = inspect_xlsx_metadata(raw_bytes).map_err(|e| {
+                        DocumentError::Format {
+                            detail: e.to_string(),
+                        }
+                    })?;
                     (
                         DocumentFormat::Xlsx,
                         file_path.is_none(),
-                        wb,
-                        formulas,
+                        None,
+                        meta.sheet_names,
+                        meta.active_sheet_index,
                         raw_bytes.to_vec(),
                         b',',
                     )
                 }
                 SpreadsheetFileFormat::Xls => {
                     let (wb, formulas, converted_xlsx) = convert_xls_to_xlsx_bytes(raw_bytes)?;
+                    let active_idx = wb
+                        .sheets
+                        .iter()
+                        .position(|s| s.id == wb.active_sheet)
+                        .unwrap_or(0);
+                    let names = wb.sheets.iter().map(|s| s.name.clone()).collect();
                     // Never overwrite legacy BIFF8 `.xls` in-place;
                     // prompt upgrading to `.xlsx` on Save.
                     (
                         DocumentFormat::Xls,
                         true,
-                        wb,
-                        formulas,
+                        Some(ParsedWorkbookCache {
+                            workbook: wb,
+                            formulas,
+                        }),
+                        names,
+                        active_idx,
                         converted_xlsx,
                         b',',
                     )
@@ -835,22 +912,26 @@ impl DocumentManager {
                                 detail: e.to_string(),
                             }
                         })?;
+                    let active_idx = wb
+                        .sheets
+                        .iter()
+                        .position(|s| s.id == wb.active_sheet)
+                        .unwrap_or(0);
+                    let names = wb.sheets.iter().map(|s| s.name.clone()).collect();
                     (
                         DocumentFormat::Csv,
                         file_path.is_none(),
-                        wb,
-                        Vec::new(),
+                        Some(ParsedWorkbookCache {
+                            workbook: wb,
+                            formulas: Vec::new(),
+                        }),
+                        names,
+                        active_idx,
                         xlsx_bytes,
                         delimiter,
                     )
                 }
             };
-
-        let active_sheet_index = wb
-            .sheets
-            .iter()
-            .position(|s| s.id == wb.active_sheet)
-            .unwrap_or(0);
 
         let tab_id = self.alloc_tab_id();
         let entry = OpenTabEntry {
@@ -860,8 +941,8 @@ impl DocumentManager {
             format,
             dirty: false,
             requires_save_as,
-            workbook: wb,
-            formulas,
+            parsed: Mutex::new(parsed_opt),
+            cached_sheet_names: sheet_names,
             cached_xlsx_bytes: transfer_xlsx_bytes.clone(),
             active_sheet_index,
             csv_delimiter: csv_delim,
@@ -903,7 +984,7 @@ impl DocumentManager {
             .ok_or(DocumentError::TabNotFound(tab_id.0))?;
         entry.dirty = dirty;
         if let Some(idx) = active_sheet_index {
-            if idx < entry.workbook.sheets.len() {
+            if entry.cached_sheet_names.is_empty() || idx < entry.cached_sheet_names.len() {
                 entry.active_sheet_index = idx;
             }
         }
@@ -941,76 +1022,56 @@ impl DocumentManager {
 
     /// Refreshes the in-memory `.xlsx` snapshot of a clean tab (e.g. right before starting LAN Share
     /// or Print generation) without marking it `dirty` or creating a spurious crash-recovery entry.
+    /// Stores raw bytes directly without eager full `read_xlsx_bytes` re-parsing.
     pub fn refresh_clean_tab_snapshot(
         &mut self,
         tab_id: TabId,
         xlsx_bytes: &[u8],
     ) -> Result<TabDocumentInfo, DocumentError> {
-        if xlsx_bytes.is_empty() || detect_format_magic(xlsx_bytes) != SpreadsheetFileFormat::Xlsx {
-            return Err(DocumentError::Format {
-                detail: "Gói dữ liệu đồng bộ không phải định dạng .xlsx hợp lệ.".to_string(),
-            });
-        }
-        let (wb, formulas) =
-            read_xlsx_bytes(xlsx_bytes, &LoadOptions::default()).map_err(|e| {
-                DocumentError::Format {
-                    detail: e.to_string(),
-                }
-            })?;
+        let meta = inspect_xlsx_metadata(xlsx_bytes).map_err(|e| DocumentError::Format {
+            detail: format!("Gói dữ liệu đồng bộ không phải định dạng .xlsx hợp lệ: {e}"),
+        })?;
         let entry = self
             .tabs
             .get_mut(&tab_id)
             .ok_or(DocumentError::TabNotFound(tab_id.0))?;
-        entry.workbook = wb;
-        entry.formulas = formulas;
+        entry.invalidate_parsed();
+        entry.cached_sheet_names = meta.sheet_names;
+        entry.active_sheet_index = meta.active_sheet_index;
         entry.cached_xlsx_bytes = xlsx_bytes.to_vec();
-        if entry.active_sheet_index >= entry.workbook.sheets.len() {
-            entry.active_sheet_index = 0;
-        }
         Ok(entry.to_info())
     }
 
-    /// Synchronizes the latest `.xlsx` snapshot exported from `<r-spreadsheet>` into `tab_id`
-    /// and writes a verified crash-recovery checkpoint to `%LOCALAPPDATA%\RSpreadsheet\recovery\` (`TD7`).
-    pub fn sync_tab_snapshot_and_autosave(
+    /// Updates `tab_id`'s raw `.xlsx` snapshot in memory (without redundant `read_xlsx_bytes` parsing),
+    /// marks it dirty, and builds a [`PendingRecoveryWrite`] whose disk flush can run off the UI thread.
+    pub fn stage_tab_snapshot_and_recovery(
         &mut self,
         tab_id: TabId,
         xlsx_bytes: &[u8],
-    ) -> Result<RecoveryManifest, DocumentError> {
-        if xlsx_bytes.is_empty() || detect_format_magic(xlsx_bytes) != SpreadsheetFileFormat::Xlsx {
-            return Err(DocumentError::Format {
-                detail: "Gói dữ liệu đồng bộ không phải định dạng .xlsx hợp lệ.".to_string(),
-            });
-        }
-
-        let (wb, formulas) =
-            read_xlsx_bytes(xlsx_bytes, &LoadOptions::default()).map_err(|e| {
-                DocumentError::Format {
-                    detail: e.to_string(),
-                }
-            })?;
+    ) -> Result<PendingRecoveryWrite, DocumentError> {
+        let meta = inspect_xlsx_metadata(xlsx_bytes).map_err(|e| DocumentError::Format {
+            detail: format!("Gói dữ liệu đồng bộ không phải định dạng .xlsx hợp lệ: {e}"),
+        })?;
 
         let entry = self
             .tabs
             .get_mut(&tab_id)
             .ok_or(DocumentError::TabNotFound(tab_id.0))?;
-        entry.workbook = wb;
-        entry.formulas = formulas;
+        entry.invalidate_parsed();
+        entry.cached_sheet_names = meta.sheet_names;
+        entry.active_sheet_index = meta.active_sheet_index;
         entry.cached_xlsx_bytes = xlsx_bytes.to_vec();
-        if entry.active_sheet_index >= entry.workbook.sheets.len() {
-            entry.active_sheet_index = 0;
-        }
         entry.dirty = true;
 
-        self.write_recovery_for_tab(tab_id)
+        self.stage_recovery_write(tab_id)
     }
 
-    /// Writes a crash-recovery snapshot (`.recovery.xlsx` + `.recovery.json` with CRC-32) for `tab_id`.
-    /// Strictly refuses overwriting an un-restored recovery file inherited from an earlier session (`D3`, `MC4`).
-    pub fn write_recovery_for_tab(
+    /// Prepares a verified crash-recovery payload for `tab_id` (checking `inherited_recovery_ids`
+    /// and reserving ownership) so callers can persist it either synchronously or via `spawn_blocking`.
+    pub fn stage_recovery_write(
         &self,
         tab_id: TabId,
-    ) -> Result<RecoveryManifest, DocumentError> {
+    ) -> Result<PendingRecoveryWrite, DocumentError> {
         if self
             .inherited_recovery_ids
             .lock()
@@ -1054,19 +1115,47 @@ impl DocumentManager {
         };
 
         let (xlsx_path, json_path) = self.recovery_paths(tab_id);
-        atomic_write_file(&xlsx_path, &entry.cached_xlsx_bytes)?;
         let json_bytes =
             serde_json::to_vec_pretty(&manifest).map_err(|e| DocumentError::Format {
                 detail: e.to_string(),
             })?;
-        atomic_write_file(&json_path, &json_bytes)?;
 
         self.owned_recovery_ids
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(tab_id);
 
-        Ok(manifest)
+        Ok(PendingRecoveryWrite {
+            tab_id,
+            manifest,
+            xlsx_path,
+            json_path,
+            xlsx_bytes: entry.cached_xlsx_bytes.clone(),
+            json_bytes,
+        })
+    }
+
+    /// Synchronizes the latest `.xlsx` snapshot exported from `<r-spreadsheet>` into `tab_id`
+    /// and writes a verified crash-recovery checkpoint to `%LOCALAPPDATA%\RSpreadsheet\recovery\` (`TD7`).
+    pub fn sync_tab_snapshot_and_autosave(
+        &mut self,
+        tab_id: TabId,
+        xlsx_bytes: &[u8],
+    ) -> Result<RecoveryManifest, DocumentError> {
+        let pending = self.stage_tab_snapshot_and_recovery(tab_id, xlsx_bytes)?;
+        pending.commit_to_disk()?;
+        Ok(pending.manifest)
+    }
+
+    /// Writes a crash-recovery snapshot (`.recovery.xlsx` + `.recovery.json` with CRC-32) for `tab_id`.
+    /// Strictly refuses overwriting an un-restored recovery file inherited from an earlier session (`D3`, `MC4`).
+    pub fn write_recovery_for_tab(
+        &self,
+        tab_id: TabId,
+    ) -> Result<RecoveryManifest, DocumentError> {
+        let pending = self.stage_recovery_write(tab_id)?;
+        pending.commit_to_disk()?;
+        Ok(pending.manifest)
     }
 
     /// Saves `tab_id` in place (`Ctrl+S`) using `latest_xlsx_bytes` (or the tab's current snapshot if `None`).
@@ -1141,18 +1230,16 @@ impl DocumentManager {
         }
 
         if let Some(new_xlsx) = latest_xlsx_bytes {
-            let (wb, formulas) =
-                read_xlsx_bytes(new_xlsx, &LoadOptions::default()).map_err(|e| {
-                    DocumentError::Format {
-                        detail: e.to_string(),
-                    }
-                })?;
+            let meta = inspect_xlsx_metadata(new_xlsx).map_err(|e| DocumentError::Format {
+                detail: format!("Gói dữ liệu lưu không phải định dạng .xlsx hợp lệ: {e}"),
+            })?;
             let entry = self
                 .tabs
                 .get_mut(&tab_id)
                 .ok_or(DocumentError::TabNotFound(tab_id.0))?;
-            entry.workbook = wb;
-            entry.formulas = formulas;
+            entry.invalidate_parsed();
+            entry.cached_sheet_names = meta.sheet_names;
+            entry.active_sheet_index = meta.active_sheet_index;
             entry.cached_xlsx_bytes = new_xlsx.to_vec();
         }
 
@@ -1173,22 +1260,21 @@ impl DocumentManager {
                     atomic_write_file(&abs_dest, &entry.cached_xlsx_bytes)?;
                 }
                 DocumentFormat::Csv => {
+                    let (wb, _) = entry.ensure_parsed_snapshot()?;
                     let delim = if ext == "tsv" {
                         b'\t'
                     } else {
                         entry.csv_delimiter
                     };
-                    let active_sheet = entry
-                        .workbook
+                    let active_sheet = wb
                         .sheets
                         .get(entry.active_sheet_index)
-                        .or_else(|| entry.workbook.sheets.first())
+                        .or_else(|| wb.sheets.first())
                         .ok_or_else(|| DocumentError::Format {
                             detail: "Sổ tính không có trang tính nào để xuất CSV.".to_string(),
                         })?;
                     // Include UTF-8 BOM (`true`) so Excel on Windows opens Vietnamese diacritics cleanly.
-                    let csv_bytes =
-                        write_csv_bytes(&entry.workbook, active_sheet.id, delim, true);
+                    let csv_bytes = write_csv_bytes(&wb, active_sheet.id, delim, true);
                     atomic_write_file(&abs_dest, &csv_bytes)?;
                 }
                 DocumentFormat::Xls => unreachable!(),
@@ -1288,7 +1374,7 @@ impl DocumentManager {
             if crc32fast::hash(&xlsx_bytes) != manifest.xlsx_crc32 {
                 continue;
             }
-            if read_xlsx_bytes(&xlsx_bytes, &LoadOptions::default()).is_err() {
+            if inspect_xlsx_metadata(&xlsx_bytes).is_err() {
                 continue;
             }
             sessions.push(manifest);
@@ -1354,6 +1440,7 @@ impl DocumentManager {
             .iter()
             .position(|s| s.id == wb.active_sheet)
             .unwrap_or(0);
+        let sheet_names: Vec<String> = wb.sheets.iter().map(|s| s.name.clone()).collect();
 
         let new_tab_id = self.alloc_tab_id();
         let entry = OpenTabEntry {
@@ -1363,8 +1450,11 @@ impl DocumentManager {
             format: manifest.original_format,
             dirty: true,
             requires_save_as,
-            workbook: wb,
-            formulas,
+            parsed: Mutex::new(Some(ParsedWorkbookCache {
+                workbook: wb,
+                formulas,
+            })),
+            cached_sheet_names: sheet_names,
             cached_xlsx_bytes: xlsx_bytes.clone(),
             active_sheet_index,
             csv_delimiter: b',',
@@ -1480,10 +1570,11 @@ impl DocumentManager {
                 .tabs
                 .get_mut(&tab_id)
                 .ok_or(DocumentError::TabNotFound(tab_id.0))?;
-            entry.workbook = wb;
-            entry.formulas = formulas;
+            let sheet_count = wb.sheets.len();
+            entry.cached_sheet_names = wb.sheets.iter().map(|s| s.name.clone()).collect();
+            entry.set_parsed(wb, formulas);
             entry.cached_xlsx_bytes = xlsx_bytes.clone();
-            if entry.active_sheet_index >= entry.workbook.sheets.len() {
+            if entry.active_sheet_index >= sheet_count {
                 entry.active_sheet_index = 0;
             }
             if is_in_place_xlsx {

@@ -149,7 +149,7 @@ public class RSpreadsheetControl : UserControl
         }
     }
 
-    /// <summary>Gets or sets the display mode (<see cref="RSpreadsheetDisplayMode.Sheet"/> or <see cref="RSpreadsheetDisplayMode.Table"/>).</summary>
+    /// <summary>Gets or sets the display mode (<see cref="RSpreadsheetDisplayMode.Sheet"/>, <see cref="RSpreadsheetDisplayMode.Table"/>, or <see cref="RSpreadsheetDisplayMode.Viewer"/>).</summary>
     [Category("RSpreadsheet")]
     [DefaultValue(RSpreadsheetDisplayMode.Sheet)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
@@ -164,7 +164,7 @@ public class RSpreadsheetControl : UserControl
         }
     }
 
-    /// <summary>Gets or sets the BCP-47 UI and number formatting culture (e.g. <c>"vi-VN"</c>, <c>"en-US"</c>).</summary>
+    /// <summary>Gets or sets the BCP-47 UI and number formatting culture (e.g. <c>"vi-VN"</c>, <c>"en-US"</c>, <c>"zh-CN"</c>). Default: <c>"vi-VN"</c>.</summary>
     [Category("RSpreadsheet")]
     [DefaultValue("vi-VN")]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]

@@ -91,7 +91,7 @@ fn multi_tab_open_csv_xls_biff8_xlsx_crash_recovery_and_atomic_save() {
     }
     orig_wb.unknown_parts.raw_zip_entries.insert(
         "xl/customProperty1.bin".to_string(),
-        b"PRESERVED_UNKNOWN_PART_PAYLOAD".to_vec(),
+        b"PRESERVED_UNKNOWN_PART_PAYLOAD".to_vec().into(),
     );
     let orig_xlsx_bytes = write_xlsx_bytes(&orig_wb, &EmptyFormulaSource).unwrap();
     fs::write(&xlsx_path, &orig_xlsx_bytes).unwrap();
@@ -212,7 +212,7 @@ fn multi_tab_open_csv_xls_biff8_xlsx_crash_recovery_and_atomic_save() {
             .unknown_parts
             .raw_zip_entries
             .get("xl/customProperty1.bin")
-            .map(Vec::as_slice),
+            .map(AsRef::as_ref),
         Some(b"PRESERVED_UNKNOWN_PART_PAYLOAD".as_slice()),
         "Unknown Parts MUST be preserved byte-for-byte after Desktop atomic save"
     );
@@ -223,4 +223,18 @@ fn multi_tab_open_csv_xls_biff8_xlsx_crash_recovery_and_atomic_save() {
         .flatten()
         .any(|e| e.file_name().to_string_lossy().contains(".rs_tmp"));
     assert!(!leftover_tmp, "0 .rs_tmp files may remain after atomic save");
+
+    // Verify lazy-parsed XLSX still exports CSV on demand and rejects truncated ZIP bytes
+    let csv_out_path = files_dir.join("ExportedFromLazyXlsx.csv");
+    mgr_after_crash
+        .save_tab_as(TabId(restored.info.tab_id), &csv_out_path, None)
+        .expect("lazy XLSX -> CSV export on demand");
+    let exported_csv = fs::read_to_string(&csv_out_path).unwrap();
+    assert!(exported_csv.contains("99999"));
+
+    let truncated_zip = b"PK\x03\x04truncated-without-eocd";
+    assert!(matches!(
+        mgr_after_crash.open_from_bytes("corrupt.xlsx", truncated_zip),
+        Err(DocumentError::Format { .. })
+    ));
 }
