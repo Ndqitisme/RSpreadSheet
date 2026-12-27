@@ -25,6 +25,7 @@ import {
   initViewerWasm,
   resetViewerWasmRuntime,
   isWasmTrapError,
+  init,
   mount,
   preview,
   createVue2Component,
@@ -1210,6 +1211,42 @@ describe('Criterion #4 drawings parity: horizontal/vertical connectors & arrow/p
       assert.equal(leftTips.length, 1, 'leftArrow must have a single left tip vertex');
 
       viewer.destroy();
+    } finally {
+      dom.cleanup();
+    }
+  });
+
+  test('init(container, options) exposes .preview(source) alias and ignores unknown legacy options', async () => {
+    const dom = installMinimalMockDom();
+    try {
+      resetViewerWasmRuntime();
+      const gzBytes = new Uint8Array(fs.readFileSync(path.join(DIST_DIR, 'rspreadsheet_viewer_bg.wasm.gz')));
+      const validXlsx = makeSyntheticXlsx({ uncachedFormula: false });
+
+      const host = dom.createHost();
+      const previewer = init(host, {
+        wasmUrl: gzBytes,
+        locale: 'zh-CN',
+        showContextmenu: false,
+        minColLength: 10,
+        widthOffset: 20,
+      });
+
+      assert.equal(typeof previewer.preview, 'function');
+      assert.equal(typeof previewer.load, 'function');
+      assert.equal(typeof previewer.destroy, 'function');
+
+      const info = await previewer.preview(new Blob([validXlsx]));
+      assert.equal(info.visibleSheetCount, 1);
+      assert.equal(info.sheetCount, 2);
+
+      // Static preview(container, source, options) remains unchanged
+      const host2 = dom.createHost();
+      const v2 = await preview(host2, validXlsx, { wasmUrl: gzBytes, locale: 'vi-VN' });
+      assert.equal(v2.getSheets().length, 2);
+
+      previewer.destroy();
+      v2.destroy();
     } finally {
       dom.cleanup();
     }

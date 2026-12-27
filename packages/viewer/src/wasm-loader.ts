@@ -7,6 +7,29 @@
 import type { WasmBinaryInput } from './types.js';
 import { CodedViewerError } from './sniff.js';
 
+declare const __RS_BROWSER_IIFE__: boolean | undefined;
+declare const __RS_VIEWER_WASM_GZ__: string | undefined;
+declare const __RS_VIEWER_WASM_RAW__: string | undefined;
+declare const __RS_XLS_LOADER_JS__: string | undefined;
+declare const __RS_FULL_LOADER_JS__: string | undefined;
+
+const VIEWER_WASM_GZ_NAME =
+  typeof __RS_VIEWER_WASM_GZ__ === 'string' && __RS_VIEWER_WASM_GZ__.length > 0
+    ? __RS_VIEWER_WASM_GZ__
+    : 'rspreadsheet_viewer_bg.wasm.gz';
+const VIEWER_WASM_RAW_NAME =
+  typeof __RS_VIEWER_WASM_RAW__ === 'string' && __RS_VIEWER_WASM_RAW__.length > 0
+    ? __RS_VIEWER_WASM_RAW__
+    : 'rspreadsheet_viewer_bg.wasm';
+const XLS_LOADER_JS_NAME =
+  typeof __RS_XLS_LOADER_JS__ === 'string' && __RS_XLS_LOADER_JS__.length > 0
+    ? __RS_XLS_LOADER_JS__
+    : 'rspreadsheet-xls-loader.js';
+const FULL_LOADER_JS_NAME =
+  typeof __RS_FULL_LOADER_JS__ === 'string' && __RS_FULL_LOADER_JS__.length > 0
+    ? __RS_FULL_LOADER_JS__
+    : 'rspreadsheet-full-loader.js';
+
 export interface RawViewerEngine {
   load_xlsx(bytes: Uint8Array): void;
   has_uncached_formulas(): boolean;
@@ -162,22 +185,31 @@ export async function inflateGzipBytes(gzBytes: Uint8Array): Promise<Uint8Array>
     return new Uint8Array(ab);
   }
   // Node.js test/SSR fallback when DecompressionStream is unavailable
-  try {
-    const zlibName = 'node:zlib';
-    const zlib = (await import(/* @vite-ignore */ zlibName)) as {
-      gunzipSync(buf: Uint8Array): Uint8Array;
-    };
-    return new Uint8Array(zlib.gunzipSync(gzBytes));
-  } catch (err) {
-    throw new CodedViewerError(
-      'WASM_LOAD_FAILED',
-      'DecompressionStream("gzip") is unavailable in this environment.',
-      err,
-    );
+  if (typeof __RS_BROWSER_IIFE__ === 'undefined') {
+    try {
+      const zlibName = 'node:zlib';
+      const zlib = (await import(/* @vite-ignore */ zlibName)) as {
+        gunzipSync(buf: Uint8Array): Uint8Array;
+      };
+      return new Uint8Array(zlib.gunzipSync(gzBytes));
+    } catch (err) {
+      throw new CodedViewerError(
+        'WASM_LOAD_FAILED',
+        'DecompressionStream("gzip") is unavailable in this environment.',
+        err,
+      );
+    }
   }
+  throw new CodedViewerError(
+    'WASM_LOAD_FAILED',
+    'DecompressionStream("gzip") is unavailable in this browser.',
+  );
 }
 
 async function readLocalFileUrl(url: URL): Promise<Uint8Array> {
+  if (typeof __RS_BROWSER_IIFE__ !== 'undefined') {
+    throw new CodedViewerError('WASM_LOAD_FAILED', 'file:// WASM URLs are unsupported in browser IIFE.');
+  }
   const fsName = 'node:fs/promises';
   const fsMod = (await import(/* @vite-ignore */ fsName)) as {
     readFile(p: URL): Promise<Uint8Array>;
@@ -275,8 +307,8 @@ async function resolveWasmModuleSource(
   }
 
   const base = resolveAssetBaseUrl(options.baseUrl);
-  const gzUrl = `${base}rspreadsheet_viewer_bg.wasm.gz`;
-  const rawUrl = `${base}rspreadsheet_viewer_bg.wasm`;
+  const gzUrl = `${base}${VIEWER_WASM_GZ_NAME}`;
+  const rawUrl = `${base}${VIEWER_WASM_RAW_NAME}`;
   return fetchWasmBinary(gzUrl, rawUrl, options.fetch);
 }
 
@@ -382,7 +414,7 @@ export async function lazyConvertXlsToXlsx(
   }
   if (!cachedXlsConverter) {
     const base = resolveAssetBaseUrl(options.baseUrl);
-    const loaderUrl = options.xlsLoaderUrl ?? `${base}rspreadsheet-xls-loader.js`;
+    const loaderUrl = options.xlsLoaderUrl ?? `${base}${XLS_LOADER_JS_NAME}`;
     try {
       const mod = (await import(/* @vite-ignore */ loaderUrl)) as {
         convertXlsToXlsx?: (bytes: Uint8Array) => Promise<Uint8Array>;
@@ -390,7 +422,14 @@ export async function lazyConvertXlsToXlsx(
       if (typeof mod.convertXlsToXlsx === 'function') {
         cachedXlsConverter = mod.convertXlsToXlsx;
       }
-    } catch {
+    } catch (loadErr) {
+      if (typeof __RS_BROWSER_IIFE__ !== 'undefined') {
+        throw new CodedViewerError(
+          'XLS_CONVERSION_FAILED',
+          `Failed to lazy-load .xls converter from ${loaderUrl}`,
+          loadErr,
+        );
+      }
       // Fallback for ESM/Node environments with workspace package `@rspreadsheet/wasm-xls`
       try {
         const pkgName = '@rspreadsheet/wasm-xls';
@@ -447,7 +486,7 @@ export async function lazyRecalculateUncachedXlsx(
   }
   if (!cachedFullRecalculator) {
     const base = resolveAssetBaseUrl(options.baseUrl);
-    const loaderUrl = options.fullLoaderUrl ?? `${base}rspreadsheet-full-loader.js`;
+    const loaderUrl = options.fullLoaderUrl ?? `${base}${FULL_LOADER_JS_NAME}`;
     try {
       const mod = (await import(/* @vite-ignore */ loaderUrl)) as {
         recalculateXlsx?: (bytes: Uint8Array) => Promise<Uint8Array>;
@@ -456,6 +495,10 @@ export async function lazyRecalculateUncachedXlsx(
         cachedFullRecalculator = mod.recalculateXlsx;
       }
     } catch {
+      if (typeof __RS_BROWSER_IIFE__ !== 'undefined') {
+        // Non-fatal: if full engine isn't deployed alongside viewer, keep rendering cached values.
+        return xlsxBytes;
+      }
       // Fallback for ESM/Node environments with workspace package `@rspreadsheet/wasm`
       try {
         const pkgName = '@rspreadsheet/wasm';

@@ -98,6 +98,7 @@ Khi cùng đặt cả hai, **cờ CLI ghi đè biến môi trường**. Luôn ư
 | `--hmac-secret <SECRET>` | `RSPREADSHEET_HMAC_SECRET` | *(không)* | Khóa bí mật xác thực token có chữ ký `HMAC-SHA256` (`rsws1.*`). |
 | `--static-dir <DIR>` | `RSPREADSHEET_STATIC_DIR` | *(không)* | Phục vụ thư mục giao diện web tĩnh (từ chối nếu trùng/bao trùm `--data-dir` hoặc `--xlsx`). |
 | `--save-interval-secs <SECS>` | `RSPREADSHEET_SAVE_INTERVAL_SECS` | `30` | Chu kỳ tự động lưu `.xlsx` nguyên tử (`0` = chỉ lưu khi tắt máy chủ). |
+| `--allowed-origin <ORIGIN>` | `RSPREADSHEET_ALLOWED_ORIGINS` | *(chỉ mặc định nội bộ)* | Cho phép thêm `Origin` trình duyệt WebSocket (lặp được nhiều lần trên CLI hoặc phân tách dấu phẩy qua env; khớp chính xác `scheme://host[:port]`, không hỗ trợ `*`). |
 | *(chỉ wrapper Node)* | `RSPREADSHEET_SERVER_BIN` | *(tự dò)* | Đường dẫn tường minh tới tệp thực thi `rspreadsheet-server`. |
 | `-h`, `--help` | — | — | In hướng dẫn sử dụng. |
 | `-V`, `--version` | — | — | In phiên bản máy chủ. |
@@ -118,6 +119,21 @@ Mọi điểm cuối HTTP và bắt tay WebSocket `CLIENT_HELLO` đều đi qua 
 3. **Token năng lực có chữ ký `HMAC-SHA256` (`RSPREADSHEET_HMAC_SECRET`):**
    - Định dạng: `rsws1.<hex_claims>.<hex_sig>` chứa `room` (ID phòng cụ thể hoặc `"*"`), vai trò (`ReadOnly`/`ReadWrite`) và thời điểm hết hạn `exp_unix_ms`.
    - Khi nhận `CLIENT_HELLO`, máy chủ luôn đối chiếu lại đúng `room_id` đích và `exp_unix_ms` để chặn tái sử dụng token chéo phòng hoặc quá hạn.
+
+### Kiểm soát `Origin` WebSocket (chống CSWSH)
+
+Khi trình duyệt hoặc WebView mở kết nối WebSocket tới `/ws` hoặc `/ws/{room}`, máy chủ luôn kiểm tra header `Origin` trước bước xác thực:
+
+- **Cho phép sẵn:** kết nối không có header `Origin` (client Node/Rust/CLI), loopback (`localhost`, `127.0.0.1`, `[::1]`), WebView của ứng dụng Desktop (`rspreadsheet://localhost`, `http(s)://rspreadsheet.localhost`), control WinForms (`https://rspreadsheet.local`, đúng `https` và không có cổng), và cùng nguồn khớp với header `Host`.
+- **Chặn mặc định (`403 Forbidden`):** `Origin: null`, trang web ngoài không tin cậy, giao diện web chạy khác cổng trên tên máy nội bộ (ví dụ `http://maychu:3000` gọi tới `Host: maychu:8787`), hoặc chạy trên máy LAN khác (`http://192.168.1.10:3000` gọi tới `192.168.1.20:8787`). Khi chặn, máy chủ ghi rõ giá trị `Origin` bị từ chối và cách mở khóa ra `stderr`.
+- **Mở thêm nguồn tin cậy:** dùng cờ lặp `--allowed-origin <ORIGIN>`, biến môi trường `RSPREADSHEET_ALLOWED_ORIGINS` (phân tách bằng dấu phẩy), hoặc `allowedOrigins` trong `startRSpreadsheetServer(...)`. Máy chủ so khớp chính xác `scheme + host + port` và **không hỗ trợ ký tự đại diện `*`**.
+
+```bash
+rspreadsheet-server \
+  --bind 0.0.0.0 --port 8787 \
+  --allowed-origin http://maychu:3000 \
+  --allowed-origin http://192.168.1.10:3000
+```
 
 ### Giới hạn mặc định bảo vệ tài nguyên
 
@@ -143,8 +159,9 @@ Mọi điểm cuối HTTP và bắt tay WebSocket `CLIENT_HELLO` đều đi qua 
 
 ### Hạn mức lưu trữ mặc định (`StorageLimits`)
 
-- 1 bản ghi WAL / khung `RSWS`: tối đa **`16 MiB`**
-- 1 tệp `.rswal`: tối đa **`256 MiB`**
+- 1 bản ghi delta `RSOP` / khung `RSWS`: tối đa **`16 MiB`**
+- 1 bản chụp nén `CompactedSnapshot` (`RSSN v2`): tối đa **`512 MiB`** (tách riêng khỏi giới hạn khung WebSocket; nếu nén thất bại vẫn ưu tiên lưu `.xlsx` và giãn chu kỳ thử lại)
+- 1 tệp `.rswal`: tối đa **`512 MiB`**
 - 1 tệp `.xlsx`: tối đa **`128 MiB`**
 - Tổng dung lượng `--data-dir`: tối đa **`2 GiB`**
 

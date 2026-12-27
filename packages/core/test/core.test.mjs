@@ -3,20 +3,20 @@
  *
  * Covers:
  * 1. RSF1 Zero-Copy Codec (round-trip, non-zero byteOffset, SharedArrayBuffer, truncated/corrupt/bad-magic/bad-UTF8)
- * 2. Backend Contract (WasmBackendAdapter zero-copy + memory.grow + OLE2 .xls lazy-load + GD5 race guard,
+ * 2. Backend Contract (WasmBackendAdapter zero-copy + memory.grow + OLE2 .xls lazy-load + async load race guard,
  *    RemoteHostBackendAdapter SharedBuffer, CellInkMap WCAG 2.1 Dark Mode, formulas & #SPILL!)
  * 3. Canvas 4-Viewport 60 FPS Renderer (HiDPI crispLine, 4-pane clips, 6px FrozenEdgeShadow,
  *    SelectionFillUnderContent 4-strip active cutout, 4px MarchingAnts gap underlay, 12-color Peer Presence,
  *    #SPILL! dashed border, Checkbox, Filter, Comment dot, CJK run split, CellDecoratorPlugin isolation)
  * 4. Two-Way Excel Clipboard (HTML + TSV round-trip, merges, styles, leading zeros `0518431563`,
- *    `vi-VN` <-> `en-US` decimal/group conversion, TD3 XSS script/handler stripping)
+ *    `vi-VN` <-> `en-US` decimal/group conversion, XSS script/handler stripping)
  * 5. InputController & Vietnamese/CJK IME (inline `<textarea>` mirror coordinates != -9999px,
  *    Telex/VNI compositionstart/update/end 0 lost diacritics / 0 duplicate chars, ReoGrid `ArrowOrigin`
  *    after whole-row/col selection, `ClearSelection`, `F4` `$A$1` lock cycle, multi-range Ctrl+Click, ARIA live)
  * 6. Print Pagination & Vector HTML Generator (Dark Mode bypass -> white paper `#FFFFFF`, `@page`,
  *    `Fit All Columns on One Page`, repeat header rows, whole-cell & merge non-splitting pagination)
  * 7. Full Integration (`RSpreadsheetController` + `PluginRegistry` + `@rspreadsheet/collab` `LanCollabClient`
- *    RSWS v1 sync + GD6 active edit preservation + GD8 live Light/Dark/Light theme switch)
+ *    RSWS v1 sync + active edit preservation + live Light/Dark/Light theme switch)
  */
 
 import test from 'node:test';
@@ -470,7 +470,7 @@ test('RSF1: strictly rejects truncated, bad magic, overflowed, out-of-bounds, an
  * 2. Backend Contract, OLE2 `.xls` Lazy Loader, `CellInkMap` & `#SPILL!`
  * ============================================================================ */
 
-test('Backend: detects OLE2/ZIP/CSV magic bytes, lazy-loads .xls in WasmBackendAdapter, handles memory.grow & GD5 race', async () => {
+test('Backend: detects OLE2/ZIP/CSV magic bytes, lazy-loads .xls in WasmBackendAdapter, handles memory.grow & async load race', async () => {
   const xlsSample = new Uint8Array([...OLE2_XLS_MAGIC, 0x01, 0x02, 0x03]);
   const xlsxSample = new Uint8Array([...ZIP_XLSX_MAGIC, 0x14, 0x00]);
   const csvSample = new TextEncoder().encode('Mã,Tên\n001,Bút bi');
@@ -507,7 +507,7 @@ test('Backend: detects OLE2/ZIP/CSV magic bytes, lazy-loads .xls in WasmBackendA
   assert.equal(frameBytes.buffer, EngineStub.memory.buffer);
   assert.equal(decodeRsf1Frame(frameBytes).getCell(0).text, 'loaded:5');
 
-  // GD5 race test: slow earlier load suspended inside xlsLazyLoader must not overwrite newer fast load
+  // Async race test: slow earlier load suspended inside xlsLazyLoader must not overwrite newer fast load
   let resolveSlow;
   const raceAdapter = new WasmBackendAdapter({
     wasmModule,
@@ -722,7 +722,7 @@ test('CanvasViewportRenderer: crispLine HiDPI, 4-pane clips, 6px FrozenEdgeShado
 });
 
 /* ============================================================================
- * 4. Two-Way Excel Clipboard (HTML + TSV, Merges, Styles, Leading Zeros, Locales, TD3)
+ * 4. Two-Way Excel Clipboard (HTML + TSV, Merges, Styles, Leading Zeros, Locales, XSS Sanitization)
  * ============================================================================ */
 
 test('Clipboard: round-trips HTML + TSV with merges, styles, leading zeros (0518431563), vi-VN <-> en-US numbers & strips scripts', () => {
@@ -790,7 +790,7 @@ test('Clipboard: round-trips HTML + TSV with merges, styles, leading zeros (0518
   assert.ok(payload.plainText.includes('0518431563'));
   assert.ok(payload.plainText.includes('1,234.56'));
 
-  // Parse HTML back into a `vi-VN` target sheet (injecting malicious <script> & onclick to verify TD3 stripping!)
+  // Parse HTML back into a `vi-VN` target sheet (injecting malicious <script> & onclick to verify XSS stripping!)
   const untrustedHtml = payload.html.replace(
     '<body>',
     '<body><script>throw new Error("XSS")</script>',
@@ -1027,10 +1027,10 @@ test('Print: always bypasses Dark Mode (#FFFFFF paper, #22252A ink), emits @page
 });
 
 /* ============================================================================
- * 7. Full Integration: PluginRegistry + `@rspreadsheet/collab` + GD6 & GD8
+ * 7. Full Integration: PluginRegistry + `@rspreadsheet/collab` + Active Edit Protection & Live Theme Switch
  * ============================================================================ */
 
-test('Integration: RSpreadsheetController + PluginRegistry + LanCollabClient (RSWS v1) + GD6 edit protection + GD8 live theme switch', async () => {
+test('Integration: RSpreadsheetController + PluginRegistry + LanCollabClient (RSWS v1) + active edit protection + live theme switch', async () => {
   const peerA = new RSpreadsheetController({ locale: 'vi-VN', theme: 'light' });
   const peerB = new RSpreadsheetController({ locale: 'vi-VN', theme: 'dark' });
 
@@ -1150,7 +1150,7 @@ test('Integration: RSpreadsheetController + PluginRegistry + LanCollabClient (RS
     { webSocketFactory: () => createRelaySocket('B', 102, 7) },
   );
 
-  // Attach InputController on Peer B to verify GD6 (remote delta must NEVER clobber active IME/text edit!)
+  // Attach InputController on Peer B to verify remote delta NEVER clobbers active IME/text edit!
   const textareaB = createMockTextarea();
   const inputB = new SpreadsheetInputController({
     backend: peerB.backend,
@@ -1171,7 +1171,7 @@ test('Integration: RSpreadsheetController + PluginRegistry + LanCollabClient (RS
   assert.equal(peerA.syncState, 'connected');
   assert.equal(peerB.syncState, 'connected');
 
-  // Peer B selects C4 and begins typing Vietnamese text mid-composition (GD6 scenario!)
+  // Peer B selects C4 and begins typing Vietnamese text mid-composition (concurrent remote edit scenario!)
   inputB.selectCell(3, 2);
   textareaB.dispatch('compositionstart', { data: 'Đ' });
   textareaB.value = 'Đang gõ dở không được mất dấu ệộữẳ';
@@ -1185,7 +1185,7 @@ test('Integration: RSpreadsheetController + PluginRegistry + LanCollabClient (RS
   await new Promise((r) => setTimeout(r, 25));
 
   // Verify Peer B received Peer A's cell B2 AND Peer A's presence (slot 2 Green),
-  // WHILE Peer B's active edit buffer & selection on C4 remained 100% untouched (GD6)!
+  // WHILE Peer B's active edit buffer & selection on C4 remained 100% untouched!
   assert.equal(peerB.backend.getCellSnapshot(0, 1, 1).displayText, 'Đồng bộ từ máy A: 2.500.000');
   assert.equal(peerB.activePeers.length, 1);
   assert.equal(peerB.activePeers[0].displayName, 'Nguyễn Minh');
@@ -1194,7 +1194,7 @@ test('Integration: RSpreadsheetController + PluginRegistry + LanCollabClient (RS
   assert.equal(textareaB.value, 'Đang gõ dở không được mất dấu ệộữẳ');
   assert.deepEqual(inputB.currentActiveCell, { row: 3, col: 2 });
 
-  // GD8 verification: live theme switching Light -> Dark -> Light updates all layers & tokens with 0 stale values
+  // Live theme switch verification: Light -> Dark -> Light updates all layers & tokens with 0 stale values
   const shadowCss = buildSpreadsheetShadowCss();
   assert.ok(shadowCss.includes(LIGHT_CANVAS_TOKENS.cellBg));
   assert.ok(shadowCss.includes(DARK_CANVAS_TOKENS.cellBg));
@@ -1295,7 +1295,7 @@ test('Adversarial Edge Cases: F4 ignores LOG10(A1) / "A1" strings / XFE1, HTML <
     (err) => err instanceof Rsf1DecodeError && err.code === 'OUT_OF_BOUNDS',
   );
 
-  // 4. Industrial Bilingual Copy & Zero-Emoji / Zero-Forbidden-Font Check (quy-chuan.md §4 & GD1/GD2)
+  // 4. Industrial Bilingual Copy & Zero-Emoji / Zero-Forbidden-Font Check
   const forbiddenVi = /\b(thì mới|rồi|nhé|cứ|nhờ|đợi chút|làm lại|bị thừa)\b/i;
   const forbiddenEn = /\b(just|yet|someone else|this did not work)\b/i;
   const emojiRe = /\p{Extended_Pictographic}/u;
@@ -1312,7 +1312,7 @@ test('Adversarial Edge Cases: F4 ignores LOG10(A1) / "A1" strings / XFE1, HTML <
 
   const css = buildSpreadsheetShadowCss();
   for (const badFont of ['Poppins', 'Outfit', 'Sora', 'DM Sans', 'Figtree']) {
-    assert.equal(css.includes(badFont), false, `Shadow CSS must never reference ${badFont} (GD1)`);
+    assert.equal(css.includes(badFont), false, `Shadow CSS must never reference ${badFont} (Vietnamese diacritic safety)`);
   }
 });
 
@@ -1648,7 +1648,7 @@ test('shiftFormula moves relative references only', () => {
   }
 });
 
-test('Regression #5, #6, #7 & #9: en-US locale number parsing/F2 (TD6), mobile CSS invariants, quote-aware HTML clipboard & sheet subscription', async () => {
+test('Regression #5, #6, #7 & #9: en-US locale number parsing/F2, mobile CSS invariants, quote-aware HTML clipboard & sheet subscription', async () => {
   // #5: en-US locale must parse "1,234" as 1234 (not 1.234!) and F2 on 12.5 must edit as "12.5"
   assert.equal(tryParseLocaleNumber('1,234', 'en-US')?.value, 1234);
   assert.equal(tryParseLocaleNumber('12.5', 'en-US')?.value, 12.5);
@@ -7224,6 +7224,262 @@ test('Phase 4 Part D2: Complete zh-CN locale audit across chrome, status aggrega
     assert.ok(aggText.includes('求和'), `zh-CN status bar must show 求和: "${aggText}"`);
     assert.ok(aggText.includes('平均值'), `zh-CN status bar must show 平均值: "${aggText}"`);
     assert.ok(aggText.includes('计数'), `zh-CN status bar must show 计数: "${aggText}"`);
+    el.disconnectedCallback();
+  } finally {
+    dom.restore();
+  }
+});
+
+test('Bug 3: server SAVE_FAILED (4001) notification displays localized vi/en/zh-CN banner and keeps session connected', async () => {
+  const cases = [
+    { locale: 'vi-VN', expected: 'Máy chủ không lưu được tệp .xlsx' },
+    { locale: 'en-US', expected: 'The server failed to save the .xlsx file' },
+    { locale: 'zh-CN', expected: '服务器无法保存 .xlsx 文件' },
+  ];
+
+  for (const { locale, expected } of cases) {
+    const dom = installPhase2DomMock();
+    try {
+      const el = dom.mountElement((elem) => {
+        elem.setAttribute('locale', locale);
+      });
+      const rsErrors = [];
+      el.addEventListener('rs-error', (ev) => rsErrors.push(ev.detail));
+
+      let callbacks;
+      let disconnected = 0;
+      const detach = el.attachCollabSession({
+        state: 'connected',
+        subscribe: (cb) => ((callbacks = cb), () => {}),
+        connect: async () => {},
+        disconnect: async () => void (disconnected += 1),
+        sendDelta: async () => {},
+        sendPresence() {},
+      });
+
+      callbacks.onWelcome({
+        assignedPeerId: 3,
+        colorSlot: 0,
+        missingDelta: new Uint8Array(0),
+        activePeers: [],
+      });
+      await new Promise((done) => setTimeout(done, 0));
+
+      callbacks.onError({
+        code: 4001,
+        message: 'Failed to save workbook .xlsx for room "budget": disk full',
+        retryable: false,
+      });
+
+      const banner = el.shadowRoot.querySelector('.rs-error-banner');
+      const bannerText = el.shadowRoot.querySelector('.rs-error-banner-text')?.textContent ?? '';
+      assert.equal(banner?.hidden, false, `${locale}: save failure banner must be visible`);
+      assert.ok(
+        bannerText.includes(expected),
+        `${locale}: banner must include localized save-failure notice "${expected}", got "${bannerText}"`,
+      );
+      assert.equal(rsErrors.length, 1);
+      assert.equal(rsErrors[0].source, 'collab');
+      assert.equal(rsErrors[0].code, 4001);
+      assert.equal(disconnected, 0, `${locale}: save failure must not disconnect session`);
+
+      detach();
+      el.disconnectedCallback();
+    } finally {
+      dom.restore();
+    }
+  }
+});
+
+test('Bug 5: loading progress overlay only appears after >300ms and oversized errors localize across vi/en/zh-CN', async () => {
+  const dom = installPhase2DomMock();
+  const prevDelay = RSpreadsheetElement.LOADING_OVERLAY_DELAY_MS;
+  try {
+    // Use real 300ms threshold for fast-file test (<=300ms MUST NEVER show overlay).
+    RSpreadsheetElement.LOADING_OVERLAY_DELAY_MS = 300;
+    const el = dom.mountElement((elem) => {
+      elem.setAttribute('locale', 'vi-VN');
+    });
+    const overlay = el.shadowRoot.querySelector('.rs-loading-overlay');
+    const pctEl = el.shadowRoot.querySelector('.rs-loading-pct');
+    assert.ok(overlay, 'loading overlay must exist in Shadow DOM');
+    assert.equal(overlay.hidden, true, 'overlay starts hidden');
+
+    // 1. Fast load (20ms <= 300ms): overlay MUST stay hidden throughout and after load!
+    let sawOverlayDuringFast = false;
+    el.backend.loadBytes = async (_bytes, _recalc, opts) => {
+      opts?.onProgress?.({ progress: 0.5, processedBytes: 50, totalBytes: 100, phase: 'worksheets' });
+      await new Promise((r) => setTimeout(r, 20));
+      if (!overlay.hidden) sawOverlayDuringFast = true;
+    };
+    await el.loadBytes(new Uint8Array([1, 2, 3]), false);
+    assert.equal(sawOverlayDuringFast, false, 'fast load (<=300ms) must never show progress box');
+    assert.equal(overlay.hidden, true, 'overlay must remain hidden after fast load');
+
+    // 2. Slow load (>300ms): overlay MUST appear after 300ms with live progress %, then hide on finish!
+    let sawOverlayDuringSlow = false;
+    let pctDuringSlow = '';
+    el.backend.loadBytes = async (_bytes, _recalc, opts) => {
+      opts?.onProgress?.({ progress: 0.42, processedBytes: 42, totalBytes: 100, phase: 'worksheets' });
+      await new Promise((r) => setTimeout(r, 360));
+      sawOverlayDuringSlow = overlay.hidden === false;
+      pctDuringSlow = pctEl?.textContent?.trim() ?? '';
+      opts?.onProgress?.({ progress: 0.88, processedBytes: 88, totalBytes: 100, phase: 'finalizing' });
+    };
+    await el.loadBytes(new Uint8Array([1, 2, 3]), false);
+    assert.equal(sawOverlayDuringSlow, true, 'slow load (>300ms) must display progress overlay');
+    assert.equal(pctDuringSlow, '42%', 'progress overlay must display real percentage');
+    assert.equal(overlay.hidden, true, 'overlay must hide cleanly after load finishes');
+
+    // 3. Localized oversized & decompression-limit error messages across vi-VN, en-US, zh-CN (0 raw English).
+    const locales = [
+      { locale: 'vi-VN', sizeToken: '361.5 MiB', limitToken: '128 MiB', decompToken: '1536 MiB', forbid: /ZIP decompression limit|File is too large/i },
+      { locale: 'en-US', sizeToken: '361.5 MiB', limitToken: '128 MiB', decompToken: '1536 MiB', forbid: /ZIP decompression limit/i },
+      { locale: 'zh-CN', sizeToken: '361.5 MiB', limitToken: '128 MiB', decompToken: '1536 MiB', forbid: /ZIP decompression limit|File is too large/i },
+    ];
+    for (const cfg of locales) {
+      el.setAttribute('locale', cfg.locale);
+      const sizeErr = Object.assign(new Error('[WASM_INPUT_TOO_LARGE] raw english'), {
+        code: 'WASM_INPUT_TOO_LARGE',
+        actualBytes: Math.round(361.5 * 1024 * 1024),
+        maxBytes: 128 * 1024 * 1024,
+      });
+      el.backend.loadBytes = async () => {
+        throw sizeErr;
+      };
+      let caught = null;
+      try {
+        await el.loadBytes(new Uint8Array([1]), false);
+      } catch (e) {
+        caught = e;
+      }
+      assert.ok(caught);
+      // Verify core's formatUiErrorMessage via reportUiError path (fileInput / error banner).
+      el.showErrorMessage(
+        el['formatUiErrorMessage'](sizeErr, el.controller.messages.importError),
+      );
+      const text1 = el.shadowRoot.querySelector('.rs-error-banner-text')?.textContent ?? '';
+      assert.ok(text1.includes(cfg.sizeToken) && text1.includes(cfg.limitToken), `${cfg.locale} size error: ${text1}`);
+      assert.equal(cfg.forbid.test(text1), false, `${cfg.locale} leaked raw English: ${text1}`);
+
+      const decompErr = Object.assign(
+        new Error('[WASM_DECOMPRESSION_LIMIT] ZIP decompression limit (1610612736 bytes) exceeded'),
+        { code: 'WASM_DECOMPRESSION_LIMIT', maxBytes: 1536 * 1024 * 1024 },
+      );
+      const text2 = el['formatUiErrorMessage'](decompErr, el.controller.messages.importError);
+      assert.ok(text2.includes(cfg.decompToken), `${cfg.locale} decomp error: ${text2}`);
+      assert.equal(cfg.forbid.test(text2), false, `${cfg.locale} decomp leaked raw English: ${text2}`);
+    }
+
+    el.disconnectedCallback();
+  } finally {
+    RSpreadsheetElement.LOADING_OVERLAY_DELAY_MS = prevDelay;
+    dom.restore();
+  }
+});
+
+test('Bug 6: overwrite save warning emits cancelable rs-save-warning and renders 3-locale dialog with Save As / Continue / Cancel', async () => {
+  const dom = installPhase2DomMock();
+  try {
+    const el = dom.mountElement((elem) => {
+      elem.setAttribute('locale', 'vi-VN');
+    });
+
+    // 1. Clean workbook -> immediate 'continue', no event, no dialog
+    let eventCount = 0;
+    el.addEventListener('rs-save-warning', () => {
+      eventCount += 1;
+    });
+    assert.equal(el.getUnsupportedContent().hasUnsupported, false);
+    assert.equal(await el.confirmOverwriteSave(), 'continue');
+    assert.equal(eventCount, 0);
+
+    // 2. Workbook with all 4 unsupported features
+    let activeReport = {
+      hasUnsupported: true,
+      protectedSheets: ['DonHang', 'TongHop'],
+      externalFormulaCount: 14,
+      externalFormulaSheets: ['DonHang'],
+      controlCount: 2,
+      controlSheets: ['BieuMau'],
+      oleObjectCount: 1,
+      oleObjectSheets: ['DinhKem'],
+    };
+    el.backend.getUnsupportedContent = () => activeReport;
+    el.backend.clearUnsupportedContent = () => {
+      activeReport = {
+        hasUnsupported: false,
+        protectedSheets: [],
+        externalFormulaCount: 0,
+        externalFormulaSheets: [],
+        controlCount: 0,
+        controlSheets: [],
+        oleObjectCount: 0,
+        oleObjectSheets: [],
+      };
+    };
+
+    // 2a. Cancelable event intercepted by host -> returns 'cancel' without opening built-in dialog
+    let capturedDetail = null;
+    const intercept = (ev) => {
+      capturedDetail = ev.detail;
+      ev.preventDefault();
+    };
+    el.addEventListener('rs-save-warning', intercept);
+    assert.equal(await el.confirmOverwriteSave(), 'cancel');
+    assert.equal(capturedDetail?.format, 'xlsx');
+    assert.equal(capturedDetail?.report?.externalFormulaCount, 14);
+    assert.equal(el.shadowRoot.querySelector('.rs-save-warning-dialog'), null);
+    el.removeEventListener('rs-save-warning', intercept);
+
+    const collectByTag = (root, tagUpper) => {
+      const out = [];
+      const walk = (n) => {
+        if (!n) return;
+        if (n.tagName === tagUpper) out.push(n);
+        for (const c of n.children ?? []) walk(c);
+      };
+      walk(root);
+      return out;
+    };
+
+    // 2b. Built-in localized dialog across vi-VN, en-US, zh-CN
+    const localeChecks = [
+      { locale: 'vi-VN', saveAs: 'Lưu bản khác', cont: 'Tiếp tục', expect: ['Bảo vệ trang tính', '14 công thức', '2 điều khiển', '1 đối tượng', 'xóa'] },
+      { locale: 'en-US', saveAs: 'Save As', cont: 'Continue', expect: ['Sheet protection', '14 formula(s)', '2 control(s)', '1 object(s)'] },
+      { locale: 'zh-CN', saveAs: '另存为', cont: '继续', expect: ['工作表保护', '14 个公式', '2 个控件', '1 个对象'] },
+    ];
+    for (const cfg of localeChecks) {
+      el.setAttribute('locale', cfg.locale);
+      const pending = el.confirmOverwriteSave();
+      const dialog = el.shadowRoot.querySelector('.rs-save-warning-dialog');
+      assert.ok(dialog, `${cfg.locale}: save-warning dialog must mount`);
+      const listItems = collectByTag(dialog, 'LI').map((li) => li.textContent ?? '');
+      assert.equal(listItems.length, 4, `${cfg.locale}: expected 4 bullet items`);
+      const joined = listItems.join(' | ');
+      for (const token of cfg.expect) {
+        assert.ok(joined.includes(token), `${cfg.locale}: missing "${token}" in "${joined}"`);
+      }
+      const buttons = collectByTag(dialog, 'BUTTON');
+      const saveAsBtn = buttons.find((b) => b.dataset?.saveWarningChoice === 'save-as');
+      const continueBtn = buttons.find((b) => b.dataset?.saveWarningChoice === 'continue');
+      assert.equal(saveAsBtn?.textContent, cfg.saveAs);
+      assert.equal(continueBtn?.textContent, cfg.cont);
+      saveAsBtn.dispatchEvent(new globalThis.CustomEvent('click'));
+      assert.equal(await pending, 'save-as');
+    }
+
+    // 2c. Clicking Continue resolves 'continue' and clearUnsupportedContent clears future warnings
+    const pendingCont = el.confirmOverwriteSave();
+    const contDialog = el.shadowRoot.querySelector('.rs-save-warning-dialog');
+    const contBtn = collectByTag(contDialog, 'BUTTON')
+      .find((b) => b.dataset?.saveWarningChoice === 'continue');
+    contBtn.dispatchEvent(new globalThis.CustomEvent('click'));
+    assert.equal(await pendingCont, 'continue');
+    el.clearUnsupportedContent();
+    assert.equal(el.getUnsupportedContent().hasUnsupported, false);
+    assert.equal(await el.confirmOverwriteSave(), 'continue');
+
     el.disconnectedCallback();
   } finally {
     dom.restore();

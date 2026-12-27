@@ -1149,6 +1149,7 @@ impl WorkbookEngine {
     fn insert_rows_at(&mut self, sheet: u16, at: &[u32], now_ms: f64) -> Result<(), WasmEngineError> {
         #[cfg(feature = "collab")]
         {
+            self.ensure_collab_bootstrapped();
             let now = sanitize_now_ms(now_ms);
             let sheet_id = self.require_sheet_id(sheet)?;
             self.register_row(sheet, at.last().map_or(0, |r| r.saturating_sub(1)), now)?;
@@ -1172,6 +1173,7 @@ impl WorkbookEngine {
     fn delete_row_set(&mut self, sheet: u16, rows: &[u32], now_ms: f64) -> Result<(), WasmEngineError> {
         #[cfg(feature = "collab")]
         {
+            self.ensure_collab_bootstrapped();
             let now = sanitize_now_ms(now_ms);
             let sheet_id = self.require_sheet_id(sheet)?;
             self.register_row(sheet, rows.last().copied().unwrap_or(0), now)?;
@@ -1197,6 +1199,7 @@ impl WorkbookEngine {
     /// Blank rows shown for scrolling are not in the shared state until an edit reaches them.
     #[cfg(feature = "collab")]
     fn register_row(&mut self, sheet: u16, row: u32, now: u64) -> Result<(), WasmEngineError> {
+        self.ensure_collab_bootstrapped();
         let at = self.coord_at(sheet, row, 0)?;
         if self.collab.row_frackey(at.sheet, at.row).is_none() {
             let metric = self.wb.sheets[sheet as usize].rows.metric_of(at.row);
@@ -1209,8 +1212,10 @@ impl WorkbookEngine {
     /// which otherwise waits until the group ends.
     #[cfg(feature = "collab")]
     fn show_moved_rows(&mut self) {
-        self.collab.project_if_stale(&mut self.wb);
-        self.reconcile_formulas_from_collab(&[]);
+        if self.collab_bootstrapped {
+            self.collab.project_if_stale(&mut self.wb);
+            self.reconcile_formulas_from_collab(&[]);
+        }
     }
 }
 

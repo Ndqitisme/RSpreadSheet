@@ -47,7 +47,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-/// RAII temporary directory guard that deletes ONLY the directory created by this test (`D3`, `D7`).
+/// RAII temporary directory guard that deletes ONLY the directory created by this test.
 struct TempDirGuard {
     path: PathBuf,
 }
@@ -372,6 +372,7 @@ async fn test_auth_pin_token_hmac_readonly_and_bruteforce() -> Result<(), Box<dy
         static_dir: None,
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: 0,
+        allowed_origins: Vec::new(),
     };
 
     // Verify Debug redaction never leaks secrets (`may-chu-du-lieu.md` §3).
@@ -689,6 +690,7 @@ async fn test_two_clients_concurrent_edits_row_inserts_ack_and_idempotent_reconn
         static_dir: None,
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: 0,
+        allowed_origins: Vec::new(),
     };
 
     let server = CollabServer::start(cfg).await?;
@@ -989,6 +991,7 @@ async fn test_16mib_oversized_frame_and_rate_limits_keep_server_alive()
             ..RateLimitConfig::default()
         },
         save_interval_secs: 0,
+        allowed_origins: Vec::new(),
     };
 
     let server = CollabServer::start(cfg).await?;
@@ -1185,6 +1188,7 @@ async fn test_wal_crash_recovery_and_atomic_xlsx_backup_persistence()
         static_dir: None,
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: 0,
+        allowed_origins: Vec::new(),
     };
 
     let t0 = unix_now_ms();
@@ -1402,6 +1406,7 @@ async fn test_path_traversal_blocked_100_percent() -> Result<(), Box<dyn std::er
         static_dir: Some(nested_root),
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: 0,
+        allowed_origins: Vec::new(),
     };
 
     let server = CollabServer::start(cfg).await?;
@@ -1595,6 +1600,7 @@ async fn test_real_js_lan_collab_client_interop_with_rust_server()
         static_dir: None,
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: 0,
+        allowed_origins: Vec::new(),
     };
 
     let server = CollabServer::start(cfg).await?;
@@ -1833,11 +1839,11 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
 }
 
 // ============================================================================
-// 7. WAL Compaction, Quota Atomicity (`MC5`) & Corrupt `.xlsx` Backup Guard (`MC4`)
+// 7. WAL Compaction, Quota Atomicity & Corrupt `.xlsx` Backup Guard
 // ============================================================================
 
 #[tokio::test]
-async fn test_wal_compaction_quota_atomicity_and_mc4_backup_guard()
+async fn test_wal_compaction_quota_atomicity_and_backup_guard()
 -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDirGuard::new("compact-quota")?;
     let data_dir = tmp.path().join("wal_data");
@@ -1871,6 +1877,7 @@ async fn test_wal_compaction_quota_atomicity_and_mc4_backup_guard()
             static_dir: None,
             rate_limits: RateLimitConfig::default(),
             save_interval_secs: 0,
+            allowed_origins: Vec::new(),
         };
         let srv = CollabServer::start(cfg).await?;
         let (mut ws, welcome) =
@@ -1918,7 +1925,7 @@ async fn test_wal_compaction_quota_atomicity_and_mc4_backup_guard()
     }
 
     // Restart with tight WAL quota (`max_wal_file_bytes = current_wal_len + 10`) to test both
-    // compacted WAL recovery AND `MC5` atomic rejection when WAL quota is full!
+    // compacted WAL recovery AND atomic rejection when WAL quota is full!
     let compacted_wal_len = fs::metadata(data_dir.join("ledger.rswal"))?.len();
     {
         let cfg = ServerConfig {
@@ -1945,6 +1952,7 @@ async fn test_wal_compaction_quota_atomicity_and_mc4_backup_guard()
             static_dir: None,
             rate_limits: RateLimitConfig::default(),
             save_interval_secs: 0,
+            allowed_origins: Vec::new(),
         };
         let srv2 = CollabServer::start(cfg).await?;
         let room2 = srv2.room_manager().get_or_open_room("ledger")?;
@@ -1961,7 +1969,7 @@ async fn test_wal_compaction_quota_atomicity_and_mc4_backup_guard()
         assert_eq!(cell_number(&wb_late, SheetId(0), 0, 0), Some(5000.0));
 
         // Attempt an edit that exceeds `max_wal_file_bytes` -> MUST fail with `SERVER_BUSY (3002)`
-        // AND leave server's in-memory `Workbook` untouched at `5000.0` (`MC5` atomicity)!
+        // AND leave server's in-memory `Workbook` untouched at `5000.0` (atomic rejection)!
         let r0 = wb_late
             .sheet(SheetId(0))
             .and_then(|s| s.rows.id_at(0))
@@ -2006,7 +2014,7 @@ async fn test_wal_compaction_quota_atomicity_and_mc4_backup_guard()
     let (good_bak_wb, _) = read_xlsx_bytes(&good_bak_bytes, &LoadOptions::default())?;
     assert_eq!(cell_number(&good_bak_wb, SheetId(0), 0, 0), Some(100.0));
 
-    // Part B (`MC4`): Corrupt `ledger.xlsx` on disk to 0 bytes, then run `atomic_save_xlsx`.
+    // Part B: Corrupt `ledger.xlsx` on disk to 0 bytes, then run `atomic_save_xlsx`.
     // Verify `ledger.xlsx.bak` is NOT overwritten by the 0-byte broken file!
     fs::write(&xlsx_path, b"")?;
     let mut fresh_wb = create_seed_workbook_with_formula_and_unknown_part();
@@ -2029,7 +2037,7 @@ async fn test_wal_compaction_quota_atomicity_and_mc4_backup_guard()
     assert_eq!(
         cell_number(&preserved_bak_wb, SheetId(0), 0, 0),
         Some(100.0),
-        "MC4 invariant: atomic_save_xlsx must NEVER clobber a valid .xlsx.bak with a 0-byte .xlsx"
+        "atomic_save_xlsx must NEVER clobber a valid .xlsx.bak with a 0-byte .xlsx"
     );
 
     Ok(())
@@ -2313,7 +2321,7 @@ async fn test_cli_binary_spawn_and_negative_rsws_protocol_inputs()
         }
     }
 
-    // Terminate ONLY our spawned child process cleanly (`D2` — also guaranteed on panic via Drop).
+    // Terminate ONLY our spawned child process cleanly (also guaranteed on panic via Drop).
     drop(child);
     Ok(())
 }
@@ -2347,6 +2355,7 @@ async fn test_new_room_web_wasm_a1_z100_export_and_atomic_save_xlsx_roundtrip()
         static_dir: None,
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: 0,
+        allowed_origins: Vec::new(),
     };
 
     let server = CollabServer::start(cfg.clone()).await?;

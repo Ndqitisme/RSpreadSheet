@@ -333,6 +333,7 @@ impl WorkbookEngine {
     /// Applies a change to the list of sheets and brings formulas and layout in line with it.
     #[cfg(feature = "collab")]
     fn edit_sheets(&mut self, mutation: LocalMutation, now_ms: f64) -> Result<(), WasmEngineError> {
+        self.ensure_collab_bootstrapped();
         self.collab
             .try_apply_local_mutation(&mut self.wb, mutation, sanitize_now_ms(now_ms))?;
         // The caller goes by the new order and visibility, also within a group of edits.
@@ -473,6 +474,7 @@ impl WorkbookEngine {
         let now = sanitize_now_ms(now_ms);
         #[cfg(feature = "collab")]
         {
+            self.ensure_collab_bootstrapped();
             self.collab.begin_transaction();
             let result = self.copy_sheet(from, sheet, name.clone(), now);
             self.collab.commit_transaction();

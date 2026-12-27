@@ -1,4 +1,4 @@
-//! HTTP REST routes and `RSWS v1` Binary WebSocket Handler (`MC1`, `MC5`, `MC6`).
+//! HTTP REST routes and `RSWS v1` Binary WebSocket Handler.
 //!
 //! Enforces:
 //! - Unified [`AuthManager::verify_room_access`] across all HTTP routes, WebSocket upgrades (blocking
@@ -140,6 +140,7 @@ pub(crate) struct AppState {
     pub rooms: Arc<RoomManager>,
     pub static_server: Option<Arc<StaticDirServer>>,
     pub rate_limits: RateLimitConfig,
+    pub allowed_origins: Arc<Vec<AllowedOrigin>>,
     pub ws_conn_semaphore: Arc<Semaphore>,
     pub ws_handshake_semaphore: Arc<Semaphore>,
     pub ws_tasks: TaskTracker,
@@ -659,7 +660,106 @@ fn effective_http_port(scheme: &str, explicit: Option<u16>) -> u16 {
     explicit.unwrap_or_else(|| if scheme.eq_ignore_ascii_case("https") { 443 } else { 80 })
 }
 
-fn is_ws_origin_allowed(headers: &HeaderMap, allow_anonymous: bool) -> bool {
+fn is_valid_origin_host(host: &str) -> bool {
+    if host.is_empty() {
+        return false;
+    }
+    if host.starts_with('[') {
+        return host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .is_some_and(|inner| inner.parse::<Ipv6Addr>().is_ok());
+    }
+    if host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return false;
+    }
+    host.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+}
+
+/// Validated exact WebSocket browser origin (`scheme://host[:port]`, no wildcards).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct AllowedOrigin {
+    scheme: String,
+    host: String,
+    port: u16,
+}
+
+impl AllowedOrigin {
+    fn parse(raw: &str) -> Result<Self, ServerError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(ServerError::InvalidConfig(
+                "allowed origin cannot be empty; expected exact http://host[:port] or https://host[:port]".to_string(),
+            ));
+        }
+        if trimmed.contains('*') {
+            return Err(ServerError::InvalidConfig(format!(
+                "wildcard '*' is not supported in allowed origin {trimmed:?}; specify an exact http://host[:port] or https://host[:port] origin"
+            )));
+        }
+        let Some((scheme, authority)) = trimmed.split_once("://") else {
+            return Err(ServerError::InvalidConfig(format!(
+                "invalid allowed origin {trimmed:?}: expected exact http://host[:port] or https://host[:port]"
+            )));
+        };
+        if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
+            return Err(ServerError::InvalidConfig(format!(
+                "invalid allowed origin {trimmed:?}: only http:// and https:// schemes are supported"
+            )));
+        }
+        let Some((host, explicit_port)) = parse_authority_host_port(authority) else {
+            return Err(ServerError::InvalidConfig(format!(
+                "invalid allowed origin {trimmed:?}: expected exact scheme://host[:port] without path, query, or userinfo"
+            )));
+        };
+        if !is_valid_origin_host(host) {
+            return Err(ServerError::InvalidConfig(format!(
+                "invalid allowed origin {trimmed:?}: invalid host {host:?}"
+            )));
+        }
+        let scheme_lower = scheme.to_ascii_lowercase();
+        let host_lower = host.to_ascii_lowercase();
+        let port = effective_http_port(&scheme_lower, explicit_port);
+        Ok(Self {
+            scheme: scheme_lower,
+            host: host_lower,
+            port,
+        })
+    }
+
+    fn matches(&self, scheme: &str, host: &str, effective_port: u16) -> bool {
+        self.scheme.eq_ignore_ascii_case(scheme)
+            && self.host.eq_ignore_ascii_case(host)
+            && self.port == effective_port
+    }
+}
+
+/// Validates a single `--allowed-origin` / `RSPREADSHEET_ALLOWED_ORIGINS` entry.
+///
+/// Requires an exact `http://host[:port]` or `https://host[:port]` origin with no path, query,
+/// userinfo, or `*` wildcard.
+pub fn validate_allowed_origin(raw: &str) -> Result<String, ServerError> {
+    let _parsed = AllowedOrigin::parse(raw)?;
+    Ok(raw.trim().to_owned())
+}
+
+pub(crate) fn parse_allowed_origins(raw_list: &[String]) -> Result<Vec<AllowedOrigin>, ServerError> {
+    let mut parsed = Vec::with_capacity(raw_list.len());
+    for raw in raw_list {
+        let origin = AllowedOrigin::parse(raw)?;
+        if !parsed.contains(&origin) {
+            parsed.push(origin);
+        }
+    }
+    Ok(parsed)
+}
+
+fn is_ws_origin_allowed(
+    headers: &HeaderMap,
+    allow_anonymous: bool,
+    allowed_origins: &[AllowedOrigin],
+) -> bool {
     let mut origins = headers.get_all(header::ORIGIN).iter();
     let Some(first_origin) = origins.next() else {
         // Non-browser WebSocket clients (Rust `tokio-tungstenite`, Node `ws`/`e2e/node`, CLI)
@@ -686,7 +786,8 @@ fn is_ws_origin_allowed(headers: &HeaderMap, allow_anonymous: bool) -> bool {
     };
 
     // 1. Embedded Desktop WebView custom protocol origins (`rspreadsheet://localhost` on
-    //    macOS/Linux and `http(s)://rspreadsheet.localhost` mapped by Windows WebView2).
+    //    macOS/Linux and `http(s)://rspreadsheet.localhost` mapped by Windows WebView2) and
+    //    embedded WinForms WebView2 virtual host (`https://rspreadsheet.local`, exact https, no port).
     if scheme.eq_ignore_ascii_case("rspreadsheet") {
         return origin_host.eq_ignore_ascii_case("localhost") && origin_port.is_none();
     }
@@ -696,13 +797,28 @@ fn is_ws_origin_allowed(headers: &HeaderMap, allow_anonymous: bool) -> bool {
     if origin_host.eq_ignore_ascii_case("rspreadsheet.localhost") && origin_port.is_none() {
         return true;
     }
+    if scheme.eq_ignore_ascii_case("https")
+        && origin_host.eq_ignore_ascii_case("rspreadsheet.local")
+        && origin_port.is_none()
+    {
+        return true;
+    }
 
     // 2. Local loopback origins (`http(s)://127.0.0.1[:port]`, `localhost`, `[::1]`).
     if is_loopback_origin_host(origin_host) {
         return true;
     }
 
-    // 3. Same-host origin matching the HTTP `Host` header (colleague LAN browser or reverse proxy).
+    // 3. Operator-configured `--allowed-origin` / `RSPREADSHEET_ALLOWED_ORIGINS` exact allowlist.
+    let origin_eff_port = effective_http_port(scheme, origin_port);
+    if allowed_origins
+        .iter()
+        .any(|allowed| allowed.matches(scheme, origin_host, origin_eff_port))
+    {
+        return true;
+    }
+
+    // 4. Same-host origin matching the HTTP `Host` header (colleague LAN browser or reverse proxy).
     let Some((req_host, req_port)) = headers
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
@@ -716,7 +832,6 @@ fn is_ws_origin_allowed(headers: &HeaderMap, allow_anonymous: bool) -> bool {
         return false;
     }
 
-    let origin_eff_port = effective_http_port(scheme, origin_port);
     let exact_port_match = match req_port {
         Some(rp) => rp == origin_eff_port,
         None => origin_port.is_none() || origin_eff_port == 80 || origin_eff_port == 443,
@@ -730,10 +845,53 @@ fn is_ws_origin_allowed(headers: &HeaderMap, allow_anonymous: bool) -> bool {
     !allow_anonymous && is_ip_literal_host(req_host)
 }
 
-fn validate_ws_origin(headers: &HeaderMap, allow_anonymous: bool) -> Result<(), Response> {
-    if is_ws_origin_allowed(headers, allow_anonymous) {
+fn sanitize_origin_for_log(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(256));
+    for ch in raw.trim().chars() {
+        let replacement = if ch.is_control() { ' ' } else { ch };
+        if out.len().saturating_add(replacement.len_utf8()) > 256 {
+            break;
+        }
+        out.push(replacement);
+    }
+    out
+}
+
+fn format_rejected_ws_origin_log(headers: &HeaderMap) -> String {
+    let mut values = Vec::new();
+    for val in headers.get_all(header::ORIGIN) {
+        match val.to_str() {
+            Ok(s) => values.push(sanitize_origin_for_log(s)),
+            Err(_) => values.push("<non-utf8>".to_string()),
+        }
+    }
+    if values.len() > 1 {
+        return format!(
+            "[rspreadsheet-server] Rejected WebSocket upgrade: duplicate Origin headers ({}) are not allowed. Configure trusted http(s)://host[:port] origins with --allowed-origin <origin> or RSPREADSHEET_ALLOWED_ORIGINS.",
+            values.join(", ")
+        );
+    }
+    let origin = values.first().map_or("<missing>", String::as_str);
+    if AllowedOrigin::parse(origin).is_ok() {
+        format!(
+            "[rspreadsheet-server] Rejected WebSocket upgrade from Origin {origin:?}. To allow it, restart with `--allowed-origin {origin}` or set `RSPREADSHEET_ALLOWED_ORIGINS`."
+        )
+    } else {
+        format!(
+            "[rspreadsheet-server] Rejected WebSocket upgrade from untrusted Origin {origin:?}. Configure trusted http(s)://host[:port] origins with `--allowed-origin <origin>` or `RSPREADSHEET_ALLOWED_ORIGINS`."
+        )
+    }
+}
+
+fn validate_ws_origin(
+    headers: &HeaderMap,
+    allow_anonymous: bool,
+    allowed_origins: &[AllowedOrigin],
+) -> Result<(), Response> {
+    if is_ws_origin_allowed(headers, allow_anonymous, allowed_origins) {
         Ok(())
     } else {
+        eprintln!("{}", format_rejected_ws_origin_log(headers));
         Err(json_error_response(
             StatusCode::FORBIDDEN,
             "ORIGIN_NOT_ALLOWED",
@@ -763,7 +921,11 @@ fn upgrade_rsws_websocket(
     // 1. Validate browser `Origin` header BEFORE auth/brute-force accounting so untrusted
     //    cross-origin web tabs can neither hijack `allow_anonymous` servers (CSWSH) nor lock out
     //    `127.0.0.1` via cross-origin credential probes.
-    if let Err(resp) = validate_ws_origin(request.headers(), state.auth.config().allow_anonymous) {
+    if let Err(resp) = validate_ws_origin(
+        request.headers(),
+        state.auth.config().allow_anonymous,
+        &state.allowed_origins,
+    ) {
         return resp;
     }
 
@@ -1013,7 +1175,7 @@ async fn run_rsws_connection<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
 
-    // CRITICAL (`MC1` / `MC6` / #1): ALWAYS evaluate `verify_room_access` at `CLIENT_HELLO` time
+    // CRITICAL (#1): ALWAYS evaluate `verify_room_access` at `CLIENT_HELLO` time
     // against `EndpointScope::RoomClientHello { room_id: &hello_frame.room_id }` and current
     // `now_ms`, using `CLIENT_HELLO.auth_token_or_pin` if non-empty or falling back to the raw
     // `http_upgrade_cred`. NEVER bypass target-room or expiration checks via a pre-verified grant!
@@ -1645,21 +1807,36 @@ mod tests {
     #[test]
     fn ws_origin_policy_allows_non_browser_desktop_loopback_and_same_host_lan() {
         // Non-browser client (no Origin header)
-        assert!(is_ws_origin_allowed(&headers_with(Some("127.0.0.1:8787"), &[]), true));
-        assert!(is_ws_origin_allowed(&headers_with(Some("127.0.0.1:8787"), &[]), false));
+        assert!(is_ws_origin_allowed(&headers_with(Some("127.0.0.1:8787"), &[]), true, &[]));
+        assert!(is_ws_origin_allowed(&headers_with(Some("127.0.0.1:8787"), &[]), false, &[]));
 
         // Desktop WebView custom protocol origins (macOS/Linux + Windows WebView2)
         assert!(is_ws_origin_allowed(
             &headers_with(Some("127.0.0.1:54321"), &["rspreadsheet://localhost"]),
-            true
+            true,
+            &[]
         ));
         assert!(is_ws_origin_allowed(
             &headers_with(Some("127.0.0.1:54321"), &["http://rspreadsheet.localhost"]),
-            true
+            true,
+            &[]
         ));
         assert!(is_ws_origin_allowed(
             &headers_with(Some("127.0.0.1:54321"), &["https://rspreadsheet.localhost"]),
-            false
+            false,
+            &[]
+        ));
+
+        // WinForms WebView2 virtual host (exact https, no port)
+        assert!(is_ws_origin_allowed(
+            &headers_with(Some("192.168.1.20:8787"), &["https://rspreadsheet.local"]),
+            false,
+            &[]
+        ));
+        assert!(is_ws_origin_allowed(
+            &headers_with(Some("192.168.1.20:8787"), &["https://rspreadsheet.local"]),
+            true,
+            &[]
         ));
 
         // Loopback browser origins
@@ -1672,7 +1849,7 @@ mod tests {
             "http://[::1]:8787",
         ] {
             assert!(
-                is_ws_origin_allowed(&headers_with(Some("192.168.1.50:8787"), &[orig]), true),
+                is_ws_origin_allowed(&headers_with(Some("192.168.1.50:8787"), &[orig]), true, &[]),
                 "expected loopback origin {orig} to be allowed"
             );
         }
@@ -1680,25 +1857,30 @@ mod tests {
         // Exact same-origin LAN & reverse-proxied origins
         assert!(is_ws_origin_allowed(
             &headers_with(Some("192.168.1.50:8787"), &["http://192.168.1.50:8787"]),
-            true
+            true,
+            &[]
         ));
         assert!(is_ws_origin_allowed(
             &headers_with(Some("sheets.corp.local"), &["https://sheets.corp.local"]),
-            true
+            true,
+            &[]
         ));
         assert!(is_ws_origin_allowed(
             &headers_with(Some("sheets.corp.local:443"), &["https://sheets.corp.local"]),
-            true
+            true,
+            &[]
         ));
 
         // Same-host LAN IP on companion port allowed when authenticated, rejected when anonymous
         assert!(is_ws_origin_allowed(
             &headers_with(Some("192.168.1.50:8787"), &["http://192.168.1.50:4173"]),
-            false
+            false,
+            &[]
         ));
         assert!(!is_ws_origin_allowed(
             &headers_with(Some("192.168.1.50:8787"), &["http://192.168.1.50:4173"]),
-            true
+            true,
+            &[]
         ));
     }
 
@@ -1714,6 +1896,12 @@ mod tests {
             "http://localhost@evil.com",
             "http://localhost:8787/path",
             "http://localhost:0",
+            "http://rspreadsheet.local",
+            "https://rspreadsheet.local:8443",
+            "https://rspreadsheet.local:443",
+            "https://evil-rspreadsheet.local",
+            "https://sub.rspreadsheet.local",
+            "https://rspreadsheet.local.evil.com",
             "rspreadsheet://evil.com",
             "rspreadsheet://localhost:8080",
             "null",
@@ -1722,11 +1910,11 @@ mod tests {
             "",
         ] {
             assert!(
-                !is_ws_origin_allowed(&headers_with(Some("127.0.0.1:8787"), &[bad]), false),
+                !is_ws_origin_allowed(&headers_with(Some("127.0.0.1:8787"), &[bad]), false, &[]),
                 "expected bad origin {bad:?} to be rejected (auth)"
             );
             assert!(
-                !is_ws_origin_allowed(&headers_with(Some("127.0.0.1:8787"), &[bad]), true),
+                !is_ws_origin_allowed(&headers_with(Some("127.0.0.1:8787"), &[bad]), true, &[]),
                 "expected bad origin {bad:?} to be rejected (anon)"
             );
         }
@@ -1737,13 +1925,92 @@ mod tests {
                 Some("127.0.0.1:8787"),
                 &["http://localhost", "https://evil.example"]
             ),
-            false
+            false,
+            &[]
         ));
 
         // Cross-port DNS rebinding on non-IP domain
         assert!(!is_ws_origin_allowed(
             &headers_with(Some("evil.example:8787"), &["http://evil.example"]),
-            false
+            false,
+            &[]
         ));
+    }
+
+    #[test]
+    fn allowed_origin_allowlist_enforces_exact_match_and_rejects_wildcards() {
+        for invalid in [
+            "",
+            "   ",
+            "*",
+            "http://*",
+            "https://*.example.com",
+            "http://maychu:*",
+            "maychu:3000",
+            "ws://maychu:3000",
+            "http://maychu:3000/app",
+            "http://maychu:3000?x=1",
+            "http://user@maychu:3000",
+            "http://maychu:0",
+            "http://[not-ipv6]:3000",
+        ] {
+            assert!(
+                validate_allowed_origin(invalid).is_err(),
+                "expected invalid allowed origin {invalid:?} to fail validation"
+            );
+        }
+
+        let configured = parse_allowed_origins(&[
+            "http://maychu:3000".to_string(),
+            "http://192.168.1.10:3000".to_string(),
+        ])
+        .ok()
+        .unwrap_or_default();
+        assert_eq!(configured.len(), 2);
+
+        // Exact matches allowed
+        assert!(is_ws_origin_allowed(
+            &headers_with(Some("maychu:8787"), &["http://maychu:3000"]),
+            false,
+            &configured
+        ));
+        assert!(is_ws_origin_allowed(
+            &headers_with(Some("192.168.1.20:8787"), &["http://192.168.1.10:3000"]),
+            false,
+            &configured
+        ));
+
+        // Scheme/port/host mismatches remain rejected
+        for mismatched in [
+            "https://maychu:3000",
+            "http://maychu:3001",
+            "http://maychu",
+            "http://maychu.local:3000",
+            "https://192.168.1.10:3000",
+            "http://192.168.1.10:4000",
+            "https://evil.example",
+            "null",
+        ] {
+            assert!(
+                !is_ws_origin_allowed(
+                    &headers_with(Some("maychu:8787"), &[mismatched]),
+                    false,
+                    &configured
+                ),
+                "expected mismatched origin {mismatched:?} to remain rejected"
+            );
+        }
+
+        // Rejection log names the blocked origin and configuration hint
+        let log_line =
+            format_rejected_ws_origin_log(&headers_with(Some("maychu:8787"), &["http://maychu:3000"]));
+        assert!(log_line.contains("http://maychu:3000"));
+        assert!(log_line.contains("--allowed-origin http://maychu:3000"));
+        assert!(log_line.contains("RSPREADSHEET_ALLOWED_ORIGINS"));
+
+        let null_log =
+            format_rejected_ws_origin_log(&headers_with(Some("maychu:8787"), &["null"]));
+        assert!(null_log.contains("null"));
+        assert!(null_log.contains("--allowed-origin"));
     }
 }

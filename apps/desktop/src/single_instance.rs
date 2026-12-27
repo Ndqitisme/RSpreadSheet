@@ -171,7 +171,7 @@ impl SingleInstanceServer {
     }
 
     /// Signals the listener thread and any active client workers to cancel pending Overlapped I/O,
-    /// disconnect cleanly, and joins all threads so zero OS handles or threads leak (`D3`).
+    /// disconnect cleanly, and joins all threads so zero OS handles or threads leak.
     pub fn shutdown(&mut self) {
         if self.shutdown_flag.swap(true, Ordering::AcqRel) {
             if let Some(handle) = self.listener_thread.take() {
@@ -336,7 +336,7 @@ mod win32_imp {
     const LISTENER_SLOT_COUNT: usize = 6;
     const ACCESS_READ_CONTROL: u32 = 0x0002_0000;
 
-    /// RAII wrapper guaranteeing `CloseHandle` on all paths (zero Win32 handle leaks — `D3`).
+    /// RAII wrapper guaranteeing `CloseHandle` on all paths (zero Win32 handle leaks).
     struct OwnedPipeHandle(HANDLE);
 
     // SAFETY: Win32 Named Pipe / Token `HANDLE` is an opaque process handle table index transferable across threads.

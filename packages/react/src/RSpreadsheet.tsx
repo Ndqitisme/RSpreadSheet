@@ -19,10 +19,13 @@ import {
   type ForwardedRef,
 } from 'react';
 import {
+  EMPTY_UNSUPPORTED_CONTENT_REPORT,
   RSpreadsheetElement,
   defineSpreadsheetElement,
+  normalizeUnsupportedContentReport,
   type SheetBackend,
   type ThemePreference,
+  type UnsupportedContentReport,
 } from '@rspreadsheet/core';
 import type {
   PluginRegistry,
@@ -59,7 +62,7 @@ const RSpreadsheetTag = 'r-spreadsheet' as unknown as ElementType;
 
 const DEFAULT_LAN_PROTOCOL_ID = 'rsws-lan';
 
-/** Serializes async `loadBytes` calls per raw `SheetBackend` so stale slow resolves never overwrite newer loads (GD5). */
+/** Serializes async `loadBytes` calls per raw `SheetBackend` so stale slow resolves never overwrite newer loads. */
 const BACKEND_LOAD_QUEUES = new WeakMap<SheetBackend, Promise<unknown>>();
 
 /** Tracks in-flight async `disconnect()` promises per `SyncAdapterSession` so StrictMode remount waits cleanly before reconnecting. */
@@ -212,6 +215,7 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
       onSheetChange,
       onHyperlinkOpen,
       onPrintRequest,
+      onSaveWarning,
       onCollabStateChange,
       onPresenceChange,
       onError,
@@ -232,6 +236,7 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
       onSheetChange,
       onHyperlinkOpen,
       onPrintRequest,
+      onSaveWarning,
       onCollabStateChange,
       onPresenceChange,
       onError,
@@ -243,13 +248,14 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
       onSheetChange,
       onHyperlinkOpen,
       onPrintRequest,
+      onSaveWarning,
       onCollabStateChange,
       onPresenceChange,
       onError,
       onReady,
     };
 
-    // Data loading deduplication + GD5 async race guard.
+    // Data loading deduplication + async load race guard.
     const lastLoadedDataRef = useRef<Uint8Array | ArrayBuffer | null>(null);
     const lastLoadedBackendRef = useRef<SheetBackend | null>(null);
     const loadGenerationRef = useRef(0);
@@ -313,6 +319,12 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
             throw new Error('RSpreadsheet element is not mounted.');
           }
           return el.saveCsv(sheetIdx, delimiter, utf8Bom);
+        },
+
+        getUnsupportedContent(): UnsupportedContentReport {
+          return (
+            elementRef.current?.getUnsupportedContent?.() ?? EMPTY_UNSUPPORTED_CONTENT_REPORT
+          );
         },
 
         setCellInput(sheet: number, row: number, col: number, input: string, nowMs = Date.now()): void {
@@ -447,6 +459,18 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
         });
       };
 
+      const handleSaveWarningEvent = (ev: Event): void => {
+        const detail = (
+          ev as CustomEvent<{ report?: UnsupportedContentReport; format?: 'xlsx' } | undefined>
+        ).detail;
+        const report = normalizeUnsupportedContentReport(detail?.report);
+        callbacksRef.current.onSaveWarning?.({
+          report,
+          format: detail?.format ?? 'xlsx',
+          preventDefault: () => ev.preventDefault(),
+        });
+      };
+
       const handleErrorEvent = (ev: Event): void => {
         const detail = (ev as CustomEvent<unknown>).detail;
         emitError(normalizeErrorEventDetail(detail, ev));
@@ -459,6 +483,7 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
       el.addEventListener('rs-presence-change', handlePresenceEvent);
       el.addEventListener('rs-hyperlink-open', handleHyperlinkEvent);
       el.addEventListener('rs-print-request', handlePrintRequestEvent);
+      el.addEventListener('rs-save-warning', handleSaveWarningEvent);
       el.addEventListener('rs-error', handleErrorEvent);
 
       const seenPluginErrors = new WeakSet<object>();
@@ -481,6 +506,7 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
         el.removeEventListener('rs-presence-change', handlePresenceEvent);
         el.removeEventListener('rs-hyperlink-open', handleHyperlinkEvent);
         el.removeEventListener('rs-print-request', handlePrintRequestEvent);
+        el.removeEventListener('rs-save-warning', handleSaveWarningEvent);
         el.removeEventListener('rs-error', handleErrorEvent);
         unsubPluginErrors?.();
       };
@@ -586,7 +612,7 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
     }, []);
 
     // 4. Data loading effect: skips redundant loads when `data` + `backend` references are unchanged,
-    //    and guards against async race conditions (GD5) and StrictMode double-mount cancellation.
+    //    and guards against async race conditions and StrictMode double-mount cancellation.
     useEffect(() => {
       const el = elementRef.current;
       if (!el) return;
@@ -604,7 +630,7 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
 
       // Invalidate the completed-load cache immediately before queuing/starting the new load so
       // flipping back to an earlier `data` reference while this load is in-flight (or after it
-      // fails) never hits a stale early-return (GD5 flip-back race).
+      // fails) never hits a stale early-return (flip-back async race).
       lastLoadedDataRef.current = null;
       lastLoadedBackendRef.current = null;
 

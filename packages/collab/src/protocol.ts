@@ -25,7 +25,7 @@
  * - 0x7F ERROR_FRAME:
  *     [tag: u8][errorCode: u16][reason: u16str]
  *
- * Hard invariant (MC5): Any frame exceeding `MAX_RSWS_FRAME_BYTES` (16 MiB) is
+ * Hard invariant: Any frame exceeding `MAX_RSWS_FRAME_BYTES` (16 MiB) is
  * rejected as a whole with `RswsProtocolError('FRAME_TOO_LARGE')` — never
  * silently truncated.
  *
@@ -109,6 +109,7 @@ export const RswsErrorCode = {
   ForbiddenWrite: 2004,
   RateLimited: 3001,
   ServerBusy: 3002,
+  SaveFailed: 4001,
   InternalError: 5000,
 } as const;
 

@@ -1746,7 +1746,7 @@ fn regression_n3_extlst_root_and_custom_namespaces_w3c_strict_validation() {
 
 #[test]
 fn regression_n4_calc_xlfn_100_percent_sync_and_let_lambda_complex_scoping() {
-    // 1. Mechanical 1-to-1 verification against `crates/rspreadsheet-calc/src/xlfn.rs` (`B9` lock)!
+    // 1. Mechanical 1-to-1 verification against `crates/rspreadsheet-calc/src/xlfn.rs`!
     let calc_xlfn_src = include_str!("../../rspreadsheet-calc/src/xlfn.rs");
     let prefix_src = include_str!("../src/xlsx/prefix.rs");
 

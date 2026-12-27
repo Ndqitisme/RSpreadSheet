@@ -73,22 +73,23 @@ pub fn push_general_ref(r: &BytesRef<'_>, out: &mut String) -> Result<(), IoErro
     Err(IoError::Xml(format!("unrecognized XML entity &{name};")))
 }
 
-/// Reads the full text content of an already-opened element `<tag>...</tag>` (handling
-/// `Event::Text`, `Event::CData`, and `Event::GeneralRef` in `quick-xml 0.43`) up to its matching
-/// closing tag.
-pub fn read_element_text<R: BufRead>(
+/// Reads the full text content of an already-opened element `<tag>...</tag>` into a reusable
+/// caller-owned `out` buffer (clearing `out` first) using a reusable `buf` scratch vector,
+/// avoiding per-cell heap allocations on hot `<v>` and `<t>` tags.
+pub fn read_element_text_into<R: BufRead>(
     reader: &mut Reader<R>,
     start: &BytesStart<'_>,
-) -> Result<String, IoError> {
+    buf: &mut Vec<u8>,
+    out: &mut String,
+) -> Result<(), IoError> {
     let end_name = start.name();
     let mut depth = 1usize;
-    let mut out = String::new();
-    let mut buf = Vec::new();
+    out.clear();
 
     loop {
         buf.clear();
         match reader
-            .read_event_into(&mut buf)
+            .read_event_into(buf)
             .map_err(|e| IoError::Xml(e.to_string()))?
         {
             Event::Start(e) => {
@@ -111,7 +112,7 @@ pub fn read_element_text<R: BufRead>(
                 out.push_str(&c.xml10_content());
             }
             Event::GeneralRef(r) => {
-                push_general_ref(&r, &mut out)?;
+                push_general_ref(&r, out)?;
             }
             Event::Eof => {
                 return Err(IoError::Xml(format!(
@@ -122,6 +123,19 @@ pub fn read_element_text<R: BufRead>(
             _ => {}
         }
     }
+    Ok(())
+}
+
+/// Reads the full text content of an already-opened element `<tag>...</tag>` (handling
+/// `Event::Text`, `Event::CData`, and `Event::GeneralRef` in `quick-xml 0.43`) up to its matching
+/// closing tag.
+pub fn read_element_text<R: BufRead>(
+    reader: &mut Reader<R>,
+    start: &BytesStart<'_>,
+) -> Result<String, IoError> {
+    let mut buf = Vec::new();
+    let mut out = String::new();
+    read_element_text_into(reader, start, &mut buf, &mut out)?;
     Ok(out)
 }
 
@@ -443,16 +457,26 @@ fn known_openxml_ext_namespace_uri(prefix: &str) -> String {
     std_uri.to_string()
 }
 
+/// Skips the remainder of an opened element `<tag>...</tag>` using a caller-owned scratch buffer.
+pub fn skip_element_with_buf<R: BufRead>(
+    reader: &mut Reader<R>,
+    start: &BytesStart<'_>,
+    buf: &mut Vec<u8>,
+) -> Result<(), IoError> {
+    buf.clear();
+    reader
+        .read_to_end_into(start.name(), buf)
+        .map_err(|e| IoError::Xml(e.to_string()))?;
+    Ok(())
+}
+
 /// Skips the remainder of an opened element `<tag>...</tag>`.
 pub fn skip_element<R: BufRead>(
     reader: &mut Reader<R>,
     start: &BytesStart<'_>,
 ) -> Result<(), IoError> {
     let mut buf = Vec::new();
-    reader
-        .read_to_end_into(start.name(), &mut buf)
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-    Ok(())
+    skip_element_with_buf(reader, start, &mut buf)
 }
 
 /// Unescapes OpenXML `ST_Xstring` `_xHHHH_` hexadecimal escapes (ECMA-376 Part 1 §22.9.2.19),

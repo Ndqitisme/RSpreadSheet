@@ -760,6 +760,14 @@ fn line_height_px(font_pt: f32) -> u16 {
 /// Gives rows without a saved height enough room for their largest font, as Excel does on opening.
 pub(crate) fn fit_rows_to_fonts(wb: &mut Workbook) {
     let Workbook { sheets, styles, .. } = wb;
+    let has_tall_font = (0..styles.len()).any(|idx| {
+        u16::try_from(idx)
+            .ok()
+            .is_some_and(|id| styles.get(StyleId(id)).font_size_pt > DEFAULT_FONT_SIZE_PT)
+    });
+    if !has_tall_font {
+        return;
+    }
     for sheet in sheets {
         let mut tallest: HashMap<RowId, f32> = HashMap::new();
         sheet.for_each_populated_cell(|_, _, rid, _, view| {
@@ -1782,6 +1790,7 @@ impl WorkbookEngine {
     pub fn begin_edit_group(&mut self) {
         #[cfg(feature = "collab")]
         {
+            self.ensure_collab_bootstrapped();
             self.collab.begin_transaction();
             self.collab.defer_projection();
         }
@@ -2083,6 +2092,7 @@ impl WorkbookEngine {
 
     #[cfg(feature = "collab")]
     pub(crate) fn apply_edit(&mut self, edit: SheetEdit, now: u64) -> Result<(), WasmEngineError> {
+        self.ensure_collab_bootstrapped();
         let touched_sheet = match &edit {
             SheetEdit::Style(at, _) | SheetEdit::Comment(at, _) | SheetEdit::Hyperlink(at, _) => {
                 Some(at.sheet)
@@ -2246,8 +2256,11 @@ impl WorkbookEngine {
     ) -> Result<(), WasmEngineError> {
         let corner = self.coord_at(sheet, area.bottom_row, area.right_col)?;
         #[cfg(feature = "collab")]
-        self.collab
-            .register_axes(&self.wb, corner, sanitize_now_ms(now_ms))?;
+        {
+            self.ensure_collab_bootstrapped();
+            self.collab
+                .register_axes(&self.wb, corner, sanitize_now_ms(now_ms))?;
+        }
         #[cfg(not(feature = "collab"))]
         let _ = (corner, now_ms);
         Ok(())

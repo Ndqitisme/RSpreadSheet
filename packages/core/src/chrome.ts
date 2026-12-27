@@ -3,7 +3,7 @@
  *
  * - Consumes `@rspreadsheet/theme` (`LIGHT_CANVAS_TOKENS`, `DARK_CANVAS_TOKENS`, `PEER_PRESENCE_PALETTE`,
  *   `renderIconSvg`, `hasIcon`) directly as the single source of truth — 0 duplicated hex tokens or SVGs.
- * - Industrial bilingual copy (`vi-VN` & `en-US`) free of colloquial filler words (quy-chuan.md §4).
+ * - Industrial bilingual copy (`vi-VN` & `en-US`) free of colloquial filler words.
  * - Built-in Excel 365 function catalog merged dynamically with `PluginRegistry.listFunctionAutocomplete`.
  *
  * Licensed under MIT OR Apache-2.0.
@@ -180,7 +180,23 @@ export interface ChromeMessages {
   readonly exitFilterView: string;
   readonly syncRejected: string;
   readonly syncFailed: string;
+  readonly syncSaveFailed: string;
   readonly lanReplaceNotice: string;
+  readonly loadingWorkbook: string;
+  readonly loadingSharedStrings: string;
+  readonly loadingWorksheets: string;
+  readonly loadingFinalizing: string;
+  readonly fileTooLargeError: string;
+  readonly decompressionLimitError: string;
+  readonly saveWarningTitle: string;
+  readonly saveWarningLead: string;
+  readonly saveWarningSheetProtection: string;
+  readonly saveWarningExternalFormulas: string;
+  readonly saveWarningControls: string;
+  readonly saveWarningOleObjects: string;
+  readonly saveWarningHint: string;
+  readonly saveWarningSaveAs: string;
+  readonly saveWarningContinue: string;
 }
 
 export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
@@ -329,8 +345,33 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
   exitFilterView: 'Thoát chế độ xem',
   syncRejected: 'Máy chủ từ chối thay đổi. Kiểm tra quyền chỉnh sửa, sau đó kết nối lại phiên.',
   syncFailed: 'Không đồng bộ được với phòng. Kiểm tra ngày giờ của máy, sau đó kết nối lại phiên.',
+  syncSaveFailed:
+    'Máy chủ không lưu được tệp .xlsx. Kiểm tra dung lượng ổ đĩa hoặc quyền ghi trên máy chủ, hoặc xuất bản sao cục bộ.',
   lanReplaceNotice:
     'Bảng tính của phòng thay thế bảng tính đang mở. Lưu tệp trước khi bấm "Kết nối phiên".',
+  loadingWorkbook: 'Đang mở bảng tính...',
+  loadingSharedStrings: 'Đang đọc chuỗi dùng chung...',
+  loadingWorksheets: 'Đang tải dữ liệu trang tính...',
+  loadingFinalizing: 'Đang hoàn tất bảng tính...',
+  fileTooLargeError:
+    'Tệp quá lớn ({0} MiB), vượt giới hạn tối đa {1} MiB. Tách bảng tính thành các tệp nhỏ hơn hoặc xóa bớt trang tính/dòng không dùng, sau đó mở lại.',
+  decompressionLimitError:
+    'Dữ liệu giải nén của tệp vượt quá giới hạn tối đa {0} MiB. Tách bảng tính thành các tệp nhỏ hơn hoặc xóa bớt trang tính/dòng trống, sau đó mở lại.',
+  saveWarningTitle: 'Cảnh báo mất dữ liệu khi lưu .xlsx',
+  saveWarningLead:
+    'Tệp này có thành phần mà RSpreadsheet chưa lưu lại được. Ghi đè lên tệp gốc sẽ làm mất các mục sau:',
+  saveWarningSheetProtection:
+    'Bảo vệ trang tính ({0} trang tính: {1}) — khóa bảo vệ sẽ bị gỡ bỏ',
+  saveWarningExternalFormulas:
+    'Công thức tham chiếu tệp ngoài ({0} công thức trên {1}) — sẽ chuyển thành giá trị tĩnh',
+  saveWarningControls:
+    'Điều khiển biểu mẫu / ActiveX ({0} điều khiển trên {1}) — sẽ bị xóa',
+  saveWarningOleObjects:
+    'Đối tượng nhúng OLE ({0} đối tượng trên {1}) — sẽ bị xóa',
+  saveWarningHint:
+    'Chọn "Lưu bản khác" để giữ nguyên tệp gốc, hoặc "Tiếp tục" để ghi đè.',
+  saveWarningSaveAs: 'Lưu bản khác',
+  saveWarningContinue: 'Tiếp tục',
 });
 
 export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
@@ -479,8 +520,33 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
   exitFilterView: 'Exit view',
   syncRejected: 'The server rejected the change. Check your edit permission, then connect again.',
   syncFailed: 'Changes cannot be synchronized with the room. Check the date and time of this computer, then connect again.',
+  syncSaveFailed:
+    'The server failed to save the .xlsx file. Check server disk space or write permissions, or export a local copy.',
   lanReplaceNotice:
     'The workbook of the room replaces the open workbook. Save the file before clicking "Connect Session".',
+  loadingWorkbook: 'Opening workbook...',
+  loadingSharedStrings: 'Reading shared strings...',
+  loadingWorksheets: 'Loading worksheet data...',
+  loadingFinalizing: 'Finalizing workbook...',
+  fileTooLargeError:
+    'File is too large ({0} MiB), exceeding the {1} MiB maximum limit. Split the workbook into smaller files or remove unused sheets/rows and reopen.',
+  decompressionLimitError:
+    'Unpacked workbook data exceeds the {0} MiB maximum limit. Split the workbook into smaller files or remove unused sheets/rows and reopen.',
+  saveWarningTitle: 'Unsupported content will be lost on save',
+  saveWarningLead:
+    'This workbook contains features that RSpreadsheet does not preserve when saving. Overwriting the original file will lose:',
+  saveWarningSheetProtection:
+    'Sheet protection ({0} sheet(s): {1}) — protection locks will be removed',
+  saveWarningExternalFormulas:
+    'External workbook formulas ({0} formula(s) on {1}) — will be converted to static values',
+  saveWarningControls:
+    'Form / ActiveX controls ({0} control(s) on {1}) — will be removed',
+  saveWarningOleObjects:
+    'Embedded OLE objects ({0} object(s) on {1}) — will be removed',
+  saveWarningHint:
+    'Choose "Save As" to keep the original file intact, or "Continue" to overwrite.',
+  saveWarningSaveAs: 'Save As',
+  saveWarningContinue: 'Continue',
 });
 
 export const ZH_CN_MESSAGES: ChromeMessages = Object.freeze({
@@ -629,9 +695,86 @@ export const ZH_CN_MESSAGES: ChromeMessages = Object.freeze({
   exitFilterView: '退出视图',
   syncRejected: '服务器拒绝更改。请检查编辑权限后重新连接。',
   syncFailed: '无法与房间同步更改。请检查本机日期时间后重新连接。',
+  syncSaveFailed:
+    '服务器无法保存 .xlsx 文件。请检查服务器磁盘空间或写入权限，或导出本地副本。',
   lanReplaceNotice:
     '房间内的工作簿将替换当前打开的工作簿。点击“连接会话”前请先保存文件。',
+  loadingWorkbook: '正在打开工作簿...',
+  loadingSharedStrings: '正在读取共享字符串...',
+  loadingWorksheets: '正在加载工作表数据...',
+  loadingFinalizing: '正在完成工作簿加载...',
+  fileTooLargeError:
+    '文件过大（{0} MiB），超出最大限制 {1} MiB。请将工作簿拆分为较小的文件，或删除未使用的工作表/行后重新打开。',
+  decompressionLimitError:
+    '文件解压后的数据超出最大限制 {0} MiB。请将工作簿拆分为较小的文件，或删除未使用的工作表/空行后重新打开。',
+  saveWarningTitle: '保存为 .xlsx 时将丢失不受支持的内容',
+  saveWarningLead:
+    '此工作簿包含 RSpreadsheet 保存时无法保留的内容。覆盖原文件将丢失以下内容：',
+  saveWarningSheetProtection:
+    '工作表保护（{0} 个工作表：{1}）——保护锁定将被移除',
+  saveWarningExternalFormulas:
+    '外部工作簿公式（{0} 个公式，位于 {1}）——将转为静态值',
+  saveWarningControls:
+    '表单 / ActiveX 控件（{0} 个控件，位于 {1}）——将被移除',
+  saveWarningOleObjects:
+    '嵌入的 OLE 对象（{0} 个对象，位于 {1}）——将被移除',
+  saveWarningHint:
+    '选择“另存为”以保留原文件，或选择“继续”以覆盖原文件。',
+  saveWarningSaveAs: '另存为',
+  saveWarningContinue: '继续',
 });
+
+/** Formats a list of sheet names compactly for warning dialogs. */
+export function formatSheetNameList(sheets: readonly string[], maxShown = 4): string {
+  if (sheets.length === 0) return '—';
+  if (sheets.length <= maxShown) return sheets.join(', ');
+  return `${sheets.slice(0, maxShown).join(', ')} (+${sheets.length - maxShown})`;
+}
+
+/** Builds localized bullet descriptions for every unsupported feature in a report. */
+export function formatUnsupportedContentItems(
+  report: {
+    readonly protectedSheets: readonly string[];
+    readonly externalFormulaCount: number;
+    readonly externalFormulaSheets: readonly string[];
+    readonly controlCount: number;
+    readonly controlSheets: readonly string[];
+    readonly oleObjectCount: number;
+    readonly oleObjectSheets: readonly string[];
+  },
+  msg: ChromeMessages,
+): string[] {
+  const items: string[] = [];
+  if (report.protectedSheets.length > 0) {
+    items.push(
+      msg.saveWarningSheetProtection
+        .replace('{0}', String(report.protectedSheets.length))
+        .replace('{1}', formatSheetNameList(report.protectedSheets)),
+    );
+  }
+  if (report.externalFormulaCount > 0) {
+    items.push(
+      msg.saveWarningExternalFormulas
+        .replace('{0}', String(report.externalFormulaCount))
+        .replace('{1}', formatSheetNameList(report.externalFormulaSheets)),
+    );
+  }
+  if (report.controlCount > 0) {
+    items.push(
+      msg.saveWarningControls
+        .replace('{0}', String(report.controlCount))
+        .replace('{1}', formatSheetNameList(report.controlSheets)),
+    );
+  }
+  if (report.oleObjectCount > 0) {
+    items.push(
+      msg.saveWarningOleObjects
+        .replace('{0}', String(report.oleObjectCount))
+        .replace('{1}', formatSheetNameList(report.oleObjectSheets)),
+    );
+  }
+  return items;
+}
 
 export function getChromeMessages(localeId: SupportedLocaleId): ChromeMessages {
   const low = localeId.toLowerCase();
@@ -746,7 +889,7 @@ function emitThemeTokenVars(tokens: CanvasThemeTokens, isDark: boolean): string 
 /**
  * Generates the complete self-contained Shadow DOM stylesheet for `<r-spreadsheet>`,
  * pulling every color directly from `@rspreadsheet/theme` and adhering strictly to
- * `docs/DESIGN.md` geometry, motion (`0ms` grid / `160ms` GPU popups), mobile `>= 16px` inputs (GD3),
+ * `docs/DESIGN.md` geometry, motion (`0ms` grid / `160ms` GPU popups), mobile `>= 16px` inputs,
  * and `prefers-reduced-motion`.
  */
 export function buildSpreadsheetShadowCss(): string {
@@ -969,7 +1112,7 @@ export function buildSpreadsheetShadowCss(): string {
   height: 24px;
 }
 
-/* Inline Alert Banner & Dialog Error Notice (B8 compliance) */
+/* Inline Alert Banner & Dialog Error Notice */
 .rs-error-banner {
   display: flex;
   align-items: center;
@@ -992,6 +1135,84 @@ export function buildSpreadsheetShadowCss(): string {
   flex: 1 1 auto;
   min-width: 0;
   user-select: text;
+}
+
+/* Delayed (> 300ms) Non-Blocking Workbook Loading Overlay */
+.rs-loading-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: color-mix(in srgb, var(--rs-bg-canvas) 78%, transparent);
+  backdrop-filter: blur(2px);
+}
+.rs-loading-overlay[hidden] {
+  display: none;
+}
+.rs-loading-card {
+  width: min(360px, 100%);
+  padding: 16px 18px;
+  border-radius: var(--rs-radius-md, 8px);
+  border: 1px solid var(--rs-border-strong);
+  background: var(--rs-bg-surface);
+  color: var(--rs-text-primary);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.14);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.rs-loading-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.rs-loading-title {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 18px;
+  color: var(--rs-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rs-loading-pct {
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--rs-text-muted);
+  flex: 0 0 auto;
+}
+.rs-loading-track {
+  position: relative;
+  height: 6px;
+  width: 100%;
+  border-radius: 999px;
+  background: var(--rs-bg-subtle, rgba(128, 120, 110, 0.18));
+  overflow: hidden;
+}
+.rs-loading-bar {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: var(--rs-accent-strong, #2e7de0);
+  transition: width 80ms linear;
+}
+.rs-loading-bar[data-indeterminate="true"] {
+  width: 36%;
+  animation: rs-loading-slide 1.1s ease-in-out infinite;
+}
+@keyframes rs-loading-slide {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(310%); }
+}
+.rs-loading-phase {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--rs-text-muted);
 }
 
 .rs-dialog-note {
@@ -2744,7 +2965,7 @@ export function buildSpreadsheetShadowCss(): string {
   }
 }
 
-/* Touch targets & iOS Safari zoom prevention (GD3 & Mobile 44x44px hit targets) */
+/* Touch targets & iOS Safari zoom prevention (Mobile 44x44px hit targets) */
 @media (pointer: coarse) {
   .rs-btn,
   .rs-select,
@@ -2884,6 +3105,35 @@ export function buildSpreadsheetShadowCss(): string {
   .rs-status-right .rs-sync-chip[data-state="disconnected"] ~ .rs-status-divider {
     display: none;
   }
+}
+
+.rs-save-warning-dialog {
+  width: min(500px, calc(100vw - 32px));
+}
+.rs-save-warning-lead {
+  margin: 0 0 12px;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--rs-text-primary);
+}
+.rs-save-warning-list {
+  margin: 0 0 12px;
+  padding: 10px 14px 10px 28px;
+  border-radius: 8px;
+  border: 1px solid rgba(180, 83, 9, 0.28);
+  background: rgba(245, 158, 11, 0.08);
+  color: var(--rs-text-primary);
+  font-size: 13px;
+  line-height: 20px;
+}
+.rs-save-warning-list li + li {
+  margin-top: 6px;
+}
+.rs-save-warning-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--rs-text-secondary);
 }
 
 /* Reduced motion compliance (docs/DESIGN.md §5) */

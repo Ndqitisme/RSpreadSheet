@@ -223,6 +223,39 @@ test('edits far down the sheet, undo and leaving behave as each user expects', a
   );
 });
 
+/**
+ * Asserts full-grid equality without extending the test's wait window.
+ * On mismatch, polls up to 10 s to distinguish slow convergence from permanent divergence,
+ * logs the outcome, and always rethrows the original assertion error.
+ */
+async function assertFullEqualWithDiag(leftFn, rightFn, label, { extraWaitMs = 10_000, pollMs = 100 } = {}) {
+  try {
+    assert.deepEqual(await leftFn(), await rightFn());
+  } catch (err) {
+    if (err?.code !== 'ERR_ASSERTION') throw err;
+    const started = Date.now();
+    const deadline = started + extraWaitMs;
+    let matchedAfterMs = null;
+    while (Date.now() < deadline) {
+      const waitMs = Math.min(pollMs, Math.max(0, deadline - Date.now()));
+      if (waitMs > 0) await new Promise((done) => setTimeout(done, waitMs));
+      try {
+        assert.deepEqual(await leftFn(), await rightFn());
+        matchedAfterMs = Date.now() - started;
+        break;
+      } catch (pollErr) {
+        if (pollErr?.code !== 'ERR_ASSERTION') break;
+      }
+    }
+    const msg =
+      matchedAfterMs !== null
+        ? `[collab-diag] ${label}: khớp lại sau ${matchedAfterMs} ms`
+        : `[collab-diag] ${label}: vẫn khác sau ${extraWaitMs} ms`;
+    console.error(msg);
+    throw err;
+  }
+}
+
 const SEEDS = (process.env.COLLAB_SEEDS ?? '1,2,3,4').split(',').map(Number);
 for (const seed of SEEDS) {
   test(`random concurrent editing converges (seed ${seed})`, async (t) => {
@@ -261,12 +294,12 @@ for (const seed of SEEDS) {
     const full = (u) => u.send('view', { rows: 24, cols: 14 });
     await converge(a, b, () => {});
     await new Promise((done) => setTimeout(done, 500));
-    assert.deepEqual(await full(a), await full(b));
+    await assertFullEqualWithDiag(() => full(a), () => full(b), `seed=${seed} a-vs-b`);
     // A third person who joins now must see the same workbook.
     const c = await user(t, 'Chi');
     await r.join(c);
     await converge(a, c, () => {});
-    assert.deepEqual(await full(c), await full(a));
+    await assertFullEqualWithDiag(() => full(c), () => full(a), `seed=${seed} c-vs-a`);
   });
 }
 

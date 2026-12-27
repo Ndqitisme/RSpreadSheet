@@ -15,12 +15,15 @@ pub mod xlsx;
 
 pub use csv::{detect_csv_delimiter, read_csv_streaming, write_csv_bytes};
 pub use opc::{
-    DEFAULT_MAX_UNCOMPRESSED_BYTES, LAZY_MEDIA_DEFLATE_THRESHOLD, MAX_ZIP_ENTRIES, OpcArchive,
-    OpcError, OpcWriter, ZipCompression, sanitize_opc_path,
+    DEFAULT_MAX_STREAMED_UNCOMPRESSED_BYTES, DEFAULT_MAX_UNCOMPRESSED_BYTES,
+    LAZY_MEDIA_DEFLATE_THRESHOLD, MAX_ZIP_ENTRIES, OpcArchive, OpcError, OpcWriter,
+    ZipCompression, sanitize_opc_path,
 };
 pub use xlsx::{
-    XlsxMetadata, ensure_openxml_formula_prefixes, extract_xf0_style, inflate_media_asset,
-    inflate_media_payload, inspect_xlsx_metadata, read_xlsx_bytes, strip_openxml_formula_prefixes,
+    UnsupportedContentReport, XlsxLoadPhase, XlsxMetadata, XlsxStreamLoader,
+    clear_unsupported_content, ensure_openxml_formula_prefixes, extract_unsupported_content,
+    extract_xf0_style, inflate_media_asset, inflate_media_payload, inspect_xlsx_metadata,
+    inspect_xlsx_metadata_with_options, read_xlsx_bytes, strip_openxml_formula_prefixes,
     translate_shared_formula, write_xlsx_bytes, write_xlsx_bytes_with_xf0,
 };
 
@@ -73,9 +76,49 @@ pub struct LoadOptions {
     /// Preserves strings with significant leading zeros (such as `"0518431563"`, `00123`) as
     /// `CellValue::Text` in CSV imports (`true` by default).
     pub preserve_leading_zeros_in_csv: bool,
-    /// Maximum total uncompressed bytes unpacked across an `.xlsx` OPC ZIP archive
+    /// Maximum total uncompressed bytes unpacked into RAM for buffered (non-streamed) OPC entries
     /// (`256 MiB` by default to prevent Zip Bombs / WASM OOM).
+    ///
+    /// When set to a custom value without an explicit `max_streamed_uncompressed_bytes`, this
+    /// ceiling also caps streamed XML entries and the combined archive total.
     pub max_uncompressed_bytes: usize,
+    /// Optional separate cumulative ceiling for streamed XML entries (`xl/worksheets/*.xml` and
+    /// `xl/sharedStrings.xml`).
+    /// - `None` (default): uses [`DEFAULT_MAX_STREAMED_UNCOMPRESSED_BYTES`] (`1.5 GiB`) when
+    ///   `max_uncompressed_bytes == DEFAULT_MAX_UNCOMPRESSED_BYTES`, or falls back to
+    ///   `max_uncompressed_bytes` when the caller explicitly configured a custom ceiling.
+    /// - `Some(bytes)`: enforces `bytes` as the streamed XML ceiling (e.g. `256 MiB` on server).
+    pub max_streamed_uncompressed_bytes: Option<u64>,
+}
+
+impl LoadOptions {
+    /// Resolves `(max_buffered_bytes, max_streamed_bytes, max_combined_bytes)` for
+    /// `DecompressionBudget`.
+    #[inline]
+    pub(crate) fn effective_budget_limits(&self) -> (usize, u64, Option<u64>) {
+        match self.max_streamed_uncompressed_bytes {
+            Some(streamed) => {
+                let buffered_u64 = self.max_uncompressed_bytes as u64;
+                if streamed <= buffered_u64 {
+                    (self.max_uncompressed_bytes, streamed, Some(buffered_u64))
+                } else {
+                    (self.max_uncompressed_bytes, streamed, None)
+                }
+            }
+            None => {
+                if self.max_uncompressed_bytes == DEFAULT_MAX_UNCOMPRESSED_BYTES {
+                    (
+                        DEFAULT_MAX_UNCOMPRESSED_BYTES,
+                        DEFAULT_MAX_STREAMED_UNCOMPRESSED_BYTES as u64,
+                        None,
+                    )
+                } else {
+                    let custom = self.max_uncompressed_bytes as u64;
+                    (self.max_uncompressed_bytes, custom, Some(custom))
+                }
+            }
+        }
+    }
 }
 
 impl Default for LoadOptions {
@@ -85,6 +128,7 @@ impl Default for LoadOptions {
             csv_delimiter_override: None,
             preserve_leading_zeros_in_csv: true,
             max_uncompressed_bytes: DEFAULT_MAX_UNCOMPRESSED_BYTES,
+            max_streamed_uncompressed_bytes: None,
         }
     }
 }
@@ -205,7 +249,7 @@ impl FormulaExportSource for MapFormulaSource {
 /// Convenience alias for [`IoError`] used by OpenXML `.xlsx` inspection and I/O helpers.
 pub type XlsxError = IoError;
 
-/// Actionable, user-facing I/O error type for `.xlsx` and `.csv` operations (compliant with rule `B8`).
+/// Actionable, user-facing I/O error type for `.xlsx` and `.csv` operations.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum IoError {
     /// Input buffer is 0 bytes.

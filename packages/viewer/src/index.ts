@@ -20,7 +20,7 @@ try {
 
 registerViewerPkgLoader(() => Promise.resolve(viewerPkg as unknown as ViewerPkgGlue));
 
-export { mount, preview } from './viewer.js';
+export { init, mount, preview } from './viewer.js';
 export { initViewerWasm, resetViewerWasmRuntime, isWasmTrapError } from './wasm-loader.js';
 export {
   OLE2_MAGIC,
@@ -50,6 +50,7 @@ export type {
   SheetChangePayload,
   ViewerEventMap,
   WasmBinaryInput,
+  ViewerInitOptions,
   ViewerOptions,
   ViewerInstance,
 } from './types.js';

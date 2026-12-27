@@ -1,7 +1,7 @@
 //! Unified room access control (`verify_room_access`), constant-time 6-digit PIN & Bearer/HMAC-SHA256
 //! verification, role enforcement (`ReadOnly` vs `ReadWrite`), and per-IP brute-force protection.
 //!
-//! Security invariants (`MC1`, `MC6`):
+//! Security invariants:
 //! - Every HTTP endpoint (`/health`, `/api/rooms/{room}/info`, `/api/rooms/{room}/export.xlsx`,
 //!   `/ws`, `/ws/{room}`) AND the WebSocket `CLIENT_HELLO` handshake routes through the single
 //!   [`AuthManager::verify_room_access`] gate.
@@ -537,7 +537,7 @@ impl AuthManager {
         &self.config
     }
 
-    /// Single unified access verification function (`MC1`, `MC6`) used by every HTTP endpoint
+    /// Single unified access verification function used by every HTTP endpoint
     /// (`/health`, `/api/rooms/{room}/info`, `/api/rooms/{room}/export.xlsx`, `/ws/{room}`)
     /// AND by the WebSocket `CLIENT_HELLO` handshake.
     pub fn verify_room_access(

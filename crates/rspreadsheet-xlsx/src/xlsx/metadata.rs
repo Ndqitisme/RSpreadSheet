@@ -748,6 +748,67 @@ pub(crate) struct PreservedCellMeta {
     pub was_empty_on_import: bool,
 }
 
+/// Summary of `.xlsx` worksheet features detected on open that are not preserved when saving
+/// back to `.xlsx`, used to warn the user before overwriting an existing workbook.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UnsupportedContentReport {
+    /// Worksheet names containing `<sheetProtection>` (protection lock is dropped on save).
+    pub protected_sheets: Vec<String>,
+    /// Total number of formulas referencing external workbooks (`[1]Sheet1!A:A`, `'[2]Sheet 1'!B2`,
+    /// etc., after shared-formula expansion; converted to static cached values on save).
+    pub external_formula_count: u32,
+    /// Distinct worksheet names containing at least one external workbook formula.
+    pub external_formula_sheets: Vec<String>,
+    /// Total number of `<control>` elements inside `<controls>` (direct or inside `<mc:Choice>`).
+    pub control_count: u32,
+    /// Distinct worksheet names containing form/ActiveX `<controls>`.
+    pub control_sheets: Vec<String>,
+    /// Total number of `<oleObject>` elements inside `<oleObjects>` (direct or inside `<mc:Choice>`).
+    pub ole_object_count: u32,
+    /// Distinct worksheet names containing embedded `<oleObjects>`.
+    pub ole_object_sheets: Vec<String>,
+}
+
+impl UnsupportedContentReport {
+    /// Returns `true` when at least one unsupported feature will be lost on `.xlsx` save.
+    #[inline]
+    pub fn has_unsupported(&self) -> bool {
+        !self.protected_sheets.is_empty()
+            || self.external_formula_count > 0
+            || self.control_count > 0
+            || self.ole_object_count > 0
+    }
+
+    pub(crate) fn record_protected_sheet(&mut self, sheet_name: &str) {
+        push_unique_sheet_name(&mut self.protected_sheets, sheet_name);
+    }
+
+    pub(crate) fn record_external_formula(&mut self, sheet_name: &str) {
+        self.external_formula_count = self.external_formula_count.saturating_add(1);
+        push_unique_sheet_name(&mut self.external_formula_sheets, sheet_name);
+    }
+
+    pub(crate) fn record_controls(&mut self, sheet_name: &str, count: u32) {
+        if count > 0 {
+            self.control_count = self.control_count.saturating_add(count);
+            push_unique_sheet_name(&mut self.control_sheets, sheet_name);
+        }
+    }
+
+    pub(crate) fn record_ole_objects(&mut self, sheet_name: &str, count: u32) {
+        if count > 0 {
+            self.ole_object_count = self.ole_object_count.saturating_add(count);
+            push_unique_sheet_name(&mut self.ole_object_sheets, sheet_name);
+        }
+    }
+}
+
+fn push_unique_sheet_name(list: &mut Vec<String>, name: &str) {
+    if !name.is_empty() && !list.iter().any(|existing| existing == name) {
+        list.push(name.to_string());
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RoundtripSidecar {
     pub orig_wb_path: Option<String>,
@@ -755,6 +816,7 @@ pub(crate) struct RoundtripSidecar {
     pub xf0_style: Option<CellStyle>,
     pub tabs: Vec<PreservedWorkbookTab>,
     pub cell_meta: Vec<PreservedCellMeta>,
+    pub unsupported: UnsupportedContentReport,
 }
 
 pub(crate) fn is_internal_sidecar_path(path: &str) -> bool {
@@ -853,6 +915,39 @@ pub(crate) fn encode_roundtrip_sidecar(sidecar: &RoundtripSidecar) -> Result<Vec
             .map_err(|err| IoError::Xml(err.to_string()))?;
     }
 
+    if sidecar.unsupported.has_unsupported() {
+        let u = &sidecar.unsupported;
+        let mut ue = BytesStart::new("unsupported");
+        let ext_s = u.external_formula_count.to_string();
+        let ctrl_s = u.control_count.to_string();
+        let ole_s = u.ole_object_count.to_string();
+        ue.extend_attributes([
+            ("extFormulas", ext_s.as_str()),
+            ("controls", ctrl_s.as_str()),
+            ("oleObjects", ole_s.as_str()),
+        ]);
+        writer
+            .write_event(Event::Start(ue))
+            .map_err(|err| IoError::Xml(err.to_string()))?;
+        for (tag, list) in [
+            ("protSheet", &u.protected_sheets),
+            ("extSheet", &u.external_formula_sheets),
+            ("ctrlSheet", &u.control_sheets),
+            ("oleSheet", &u.ole_object_sheets),
+        ] {
+            for sheet_name in list {
+                let mut se = BytesStart::new(tag);
+                se.push_attribute(("name", sheet_name.as_str()));
+                writer
+                    .write_event(Event::Empty(se))
+                    .map_err(|err| IoError::Xml(err.to_string()))?;
+            }
+        }
+        writer
+            .write_event(Event::End(BytesEnd::new("unsupported")))
+            .map_err(|err| IoError::Xml(err.to_string()))?;
+    }
+
     writer
         .write_event(Event::End(BytesEnd::new("roundtripMeta")))
         .map_err(|e| IoError::Xml(e.to_string()))?;
@@ -935,6 +1030,37 @@ pub(crate) fn decode_roundtrip_sidecar(bytes: &[u8]) -> Result<RoundtripSidecar,
                                 was_empty_on_import,
                             });
                         }
+                    }
+                }
+                "unsupported" => {
+                    out.unsupported.external_formula_count = attr_local(&e, "extFormulas")?
+                        .and_then(|s| s.trim().parse::<u32>().ok())
+                        .unwrap_or(0);
+                    out.unsupported.control_count = attr_local(&e, "controls")?
+                        .and_then(|s| s.trim().parse::<u32>().ok())
+                        .unwrap_or(0);
+                    out.unsupported.ole_object_count = attr_local(&e, "oleObjects")?
+                        .and_then(|s| s.trim().parse::<u32>().ok())
+                        .unwrap_or(0);
+                }
+                "protSheet" => {
+                    if let Some(name) = attr_local(&e, "name")? {
+                        push_unique_sheet_name(&mut out.unsupported.protected_sheets, &name);
+                    }
+                }
+                "extSheet" => {
+                    if let Some(name) = attr_local(&e, "name")? {
+                        push_unique_sheet_name(&mut out.unsupported.external_formula_sheets, &name);
+                    }
+                }
+                "ctrlSheet" => {
+                    if let Some(name) = attr_local(&e, "name")? {
+                        push_unique_sheet_name(&mut out.unsupported.control_sheets, &name);
+                    }
+                }
+                "oleSheet" => {
+                    if let Some(name) = attr_local(&e, "name")? {
+                        push_unique_sheet_name(&mut out.unsupported.ole_object_sheets, &name);
                     }
                 }
                 _ => {}

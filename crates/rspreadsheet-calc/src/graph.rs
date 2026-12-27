@@ -571,7 +571,7 @@ pub struct CalcGraph {
     circular_spill_ghosts: HashMap<CellCoord, Vec<CircularGhostSlot>>,
     /// Reverse lookup from cleared circular ghost cell -> `(circular_spill_anchor, dr, dc)`.
     circular_spill_owners: HashMap<CellCoord, (CellCoord, u32, u32)>,
-    /// Former ghost cells whose circular anchor was replaced/removed prior to `recalculate_dirty`.
+    /// Former ghost cells whose spill or circular anchor was replaced/removed prior to `recalculate_dirty`.
     pending_wake_coords: HashSet<CellCoord>,
 
     /// Observed `(rows.layout_epoch(), cols.layout_epoch())` per sheet to detect raw row/col insertions, deletions, or moves.
@@ -1296,7 +1296,9 @@ impl CalcGraph {
     /// Removes any formula bound to `cell`, clearing its DAG edges and any ghost spill cells it owned on `wb`.
     pub fn remove_formula(&mut self, wb: &mut Workbook, cell: (SheetId, RowId, ColId)) {
         let coord = CellCoord::new(cell.0, cell.1, cell.2);
-        self.clear_spill_of_anchor(wb, coord, &HashSet::new());
+        let cleared = self.clear_spill_of_anchor(wb, coord, &HashSet::new());
+        self.pending_wake_coords
+            .extend(cleared.into_iter().map(|(g, _)| g));
         let former_circ = self.clear_circular_spill_of_anchor(coord);
         self.pending_wake_coords.extend(former_circ);
         self.spills.remove(&coord);
@@ -3583,6 +3585,7 @@ impl CalcGraph {
         );
     }
 
+    #[must_use]
     fn clear_spill_of_anchor(
         &mut self,
         wb: &mut Workbook,

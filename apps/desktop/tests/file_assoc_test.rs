@@ -2,7 +2,7 @@
 //! - Verifies Windows 10/11 per-user (`HKCU`, 0 Admin) key & command generation for `.csv`, `.xls`, `.xlsx`.
 //! - Exercises Vietnamese directory names with spaces (`"C:\Ứng dụng Văn phòng\RSpreadsheet\rspreadsheet.exe" "%1"`).
 //! - Proves zero pollution of the host machine's real Windows Registry by running against [`InMemoryRegistryBackend`].
-//! - Proves clean unregistration removes all RSpreadsheet keys while leaving third-party keys (e.g. `Excel.Sheet.12`) intact (`D3`).
+//! - Proves clean unregistration removes all RSpreadsheet keys while leaving third-party keys (e.g. `Excel.Sheet.12`) intact.
 
 use std::path::Path;
 
@@ -118,7 +118,7 @@ fn hkcu_registration_creates_standard_win10_11_progids_capabilities_and_preserve
         None
     );
 
-    // Verify Excel keys were NOT deleted (`D3`)
+    // Verify Excel keys were NOT deleted
     assert_eq!(
         reg.get_value(r"Software\Classes\.xlsx", None),
         Some("Excel.Sheet.12")

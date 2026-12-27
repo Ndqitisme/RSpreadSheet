@@ -3835,4 +3835,80 @@ fn drawings_wasm_json_spatial_hidden_shift_undo_lazy_media_and_zh_cn() {
     assert!(zh_eng.get_cell_display(0, 0, 0).contains('¥'));
 }
 
+#[test]
+fn bug6_wasm_engine_exposes_unsupported_content_json_and_clear_across_eager_and_session_loads() {
+    let mut opc = rspreadsheet_xlsx::OpcWriter::with_deflate_level(1);
+    opc.add_auto(
+        "[Content_Types].xml",
+        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>"#,
+    )
+    .unwrap();
+    opc.add_auto(
+        "_rels/.rels",
+        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#,
+    )
+    .unwrap();
+    opc.add_auto(
+        "xl/workbook.xml",
+        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="LockedSheet" sheetId="1" r:id="rId1"/></sheets>
+</workbook>"#,
+    )
+    .unwrap();
+    opc.add_auto(
+        "xl/_rels/workbook.xml.rels",
+        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"#,
+    )
+    .unwrap();
+    opc.add_auto(
+        "xl/worksheets/sheet1.xml",
+        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheetData>
+    <row r="1">
+      <c r="A1"><f>[1]Source!A1</f><v>99</v></c>
+      <c r="B1"><f>"[1]Source!A1"</f><v>[1]Source!A1</v></c>
+    </row>
+  </sheetData>
+  <sheetProtection sheet="1"/>
+  <controls><control shapeId="1" r:id="rId1" name="Check1"/></controls>
+  <oleObjects><oleObject progId="Package" shapeId="2" r:id="rId2"/></oleObjects>
+</worksheet>"#,
+    )
+    .unwrap();
+    let bytes = opc.finish();
+
+    let mut eager = WorkbookEngine::load_bytes_native(&bytes, false).unwrap();
+    let eager_json = eager.unsupported_content_json();
+    assert_eq!(
+        eager_json,
+        r#"{"hasUnsupported":true,"protectedSheets":["LockedSheet"],"externalFormulaCount":1,"externalFormulaSheets":["LockedSheet"],"controlCount":1,"controlSheets":["LockedSheet"],"oleObjectCount":1,"oleObjectSheets":["LockedSheet"]}"#
+    );
+
+    let mut session =
+        rspreadsheet_wasm::WorkbookLoadSession::start_native(&bytes, false).unwrap();
+    while !session.step_native(32).unwrap() {}
+    let streamed = session.finish_native().unwrap();
+    assert_eq!(streamed.unsupported_content_json(), eager_json);
+
+    eager.clear_unsupported_content();
+    assert_eq!(
+        eager.unsupported_content_json(),
+        r#"{"hasUnsupported":false,"protectedSheets":[],"externalFormulaCount":0,"externalFormulaSheets":[],"controlCount":0,"controlSheets":[],"oleObjectCount":0,"oleObjectSheets":[]}"#
+    );
+}
+
 

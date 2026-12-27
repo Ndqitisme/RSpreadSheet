@@ -121,7 +121,7 @@ pub enum StorageError {
     },
     /// `.xlsx` serialization error before writing temporary file.
     XlsxSerialize(IoError),
-    /// Post-write verification of `<file>.xlsx.tmp` rejected an empty or corrupt OPC ZIP archive (`MC4`).
+    /// Post-write verification of `<file>.xlsx.tmp` rejected an empty or corrupt OPC ZIP archive.
     VerificationFailed {
         path: String,
         reason: String,

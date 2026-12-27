@@ -1,13 +1,13 @@
 //! Native Rust Vector HTML/CSS/SVG Print & PDF Pagination Bridge.
 //!
-//! Invariants enforced (`TL1`, `GD1`, `docs/DESIGN.md` §3.4(5)):
+//! Invariants enforced (`docs/DESIGN.md` §3.4(5)):
 //! 1. **Always Light Paper:** Regardless of whether the Desktop UI is in `Dark` or `Light` mode,
 //!    the generated print document ALWAYS bypasses Dark Mode (`CellInkMap`), emitting pure white
 //!    paper (`#FFFFFF`) and dark ink (`#22252A`) with `color-scheme: light only !important` while
 //!    preserving explicit cell fill/text colors stored in the workbook.
-//! 2. **Whole-Cell & Merge-Aware Pagination (`TL1`):** Never slices a cell, row, or in-bounds
+//! 2. **Whole-Cell & Merge-Aware Pagination:** Never slices a cell, row, or in-bounds
 //!    merged region across a page boundary; emits explicit `@page` rules and `break-after: page`.
-//! 3. **Vietnamese Diacritic Safety (`GD1`):** Uses `'Inter', 'Be Vietnam Pro', 'Segoe UI', ...`
+//! 3. **Vietnamese Diacritic Safety:** Uses `'Inter', 'Be Vietnam Pro', 'Segoe UI', ...`
 //!    with `line-height: 1.45` and `font-variant-numeric: tabular-nums`.
 //! 4. **Zero XSS:** Strictly HTML-escapes workbook titles, sheet names, cell values, header/footer
 //!    templates, and sanitizes font-family names so untrusted `<script>` / attribute payloads can
@@ -957,7 +957,7 @@ where
     pages
 }
 
-/// Returns the current local calendar date formatted as `YYYY-MM-DD` (fixed locale-independent ISO format, `TD6`).
+/// Returns the current local calendar date formatted as `YYYY-MM-DD` (fixed locale-independent ISO format).
 fn current_local_date_iso() -> String {
     #[cfg(windows)]
     {

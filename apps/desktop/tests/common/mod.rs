@@ -1,8 +1,8 @@
 //! Shared headless test helpers for `apps/desktop/tests/*`.
 //!
 //! Creates isolated per-test directories OUTSIDE `%TEMP%` (under `target/w2b-desktop/test-appdata/`)
-//! so `DocumentManager` and `DesktopLanShare` exercise real `%TEMP%` blocking (`TD7`) without any
-//! test backdoors, and cleans up ONLY the directory created by each test on `Drop` (`D3`, `D7`).
+//! so `DocumentManager` and `DesktopLanShare` exercise real `%TEMP%` blocking without any
+//! test backdoors, and cleans up ONLY the directory created by each test on `Drop`.
 
 #![allow(dead_code)]
 

@@ -356,6 +356,18 @@ function buildWasmPackage({ crateDir, outDir, outName, forbidXlsDeps, runWasmOpt
   }
 
   const wasmFile = path.join(absOutDir, `${outName}_bg.wasm`);
+  // Append deterministic trap-recovery reset hook to generated wasm-bindgen glue so both ESM and
+  // single-<script> IIFE bundles can cleanly re-instantiate a brand-new WebAssembly.Instance & Memory.
+  const glueFile = path.join(absOutDir, `${outName}.js`);
+  if (fs.existsSync(glueFile)) {
+    const glueText = fs.readFileSync(glueFile, 'utf8');
+    if (!glueText.includes('__rspreadsheet_reset')) {
+      const resetMatch = glueText.match(/cached\w+Memory0\s*=\s*null;/g) || [];
+      const resets = [...new Set(resetMatch)].join('\n    ');
+      const hook = `\nexport function __rspreadsheet_reset() {\n    wasm = undefined;\n    wasmInstance = undefined;\n    wasmModule = undefined;\n    __wbg_init_promise = undefined;\n    ${resets}\n}\n`;
+      fs.writeFileSync(glueFile, glueText + hook);
+    }
+  }
   if (runWasmOpt) {
     const wasmOpt = findWasmOpt();
     if (wasmOpt) {

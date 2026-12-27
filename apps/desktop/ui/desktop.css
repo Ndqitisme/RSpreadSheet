@@ -512,6 +512,48 @@ body {
   color: var(--rs-text-secondary);
 }
 
+.rs-dialog-title-warn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: #B45309;
+}
+
+html[data-rs-theme="dark"] .rs-dialog-title-warn {
+  color: #F59E0B;
+}
+
+.rs-dialog-title-warn h2 {
+  color: var(--rs-text-primary);
+}
+
+.rs-save-warning-list {
+  margin: 0 0 14px;
+  padding: 12px 16px 12px 30px;
+  border-radius: var(--rs-radius-md, 8px);
+  border: 1px solid rgba(180, 83, 9, 0.3);
+  background-color: rgba(245, 158, 11, 0.08);
+  color: var(--rs-text-primary);
+  font-size: 13px;
+  line-height: 20px;
+}
+
+html[data-rs-theme="dark"] .rs-save-warning-list {
+  border-color: rgba(245, 158, 11, 0.35);
+  background-color: rgba(245, 158, 11, 0.12);
+}
+
+.rs-save-warning-list li + li {
+  margin-top: 6px;
+}
+
+.rs-save-warning-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--rs-text-secondary);
+}
+
 .rs-dialog-footer {
   padding: 12px 20px 16px;
   border-top: 1px solid var(--rs-border);
@@ -797,7 +839,7 @@ html.rs-print-mode #rs-print-host {
   }
 }
 
-/* --- Mobile / Narrow Viewport Adaptation (GD3: input >= 16px on <= 768px) --- */
+/* --- Mobile / Narrow Viewport Adaptation (input >= 16px on <= 768px) --- */
 
 @media (max-width: 900px) {
   .rs-action-btn span {

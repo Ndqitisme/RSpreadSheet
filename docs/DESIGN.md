@@ -8,7 +8,7 @@
 
 ## 1. Hướng phong cách & Mẫu đối chiếu
 
-- **Hướng đã chọn** (1 hướng duy nhất theo `quy-chuan.md`): **Ứng dụng Mac — Tác nghiệp tinh gọn, mềm mại, hiện đại** (*calm operational precision*). Yên tĩnh, rõ thứ bậc, phản hồi tức thì, mật độ dữ liệu cao nhưng thoáng mắt; không bóng đổ lòe loẹt, không dải màu tím–xanh, không thẻ lồng thẻ, không emoji thay biểu tượng.
+- **Hướng đã chọn** (1 hướng duy nhất): **Ứng dụng Mac — Tác nghiệp tinh gọn, mềm mại, hiện đại** (*calm operational precision*). Yên tĩnh, rõ thứ bậc, phản hồi tức thì, mật độ dữ liệu cao nhưng thoáng mắt; không bóng đổ lòe loẹt, không dải màu tím–xanh, không thẻ lồng thẻ, không emoji thay biểu tượng.
 - **Sản phẩm thật dùng để đối chiếu:**
   1. **Các ứng dụng bảng tính cộng tác hiện đại theo phong cách Warm Stone desktop** (thanh công cụ tinh gọn, bảng lọc ảo hóa, hệ màu tách biệt Light/Dark, bóng đổ nhiều lớp ấm).
   2. **unvell.ReoGrid (MIT)** (`ReoGridLooks` / `GridPalette`, `CellInkMap`, `CellTextFallback`, `NormalViewportController`, `CellsViewport`).
@@ -26,7 +26,7 @@
 
 ### 2.1. Bộ phông chữ & Fallback
 
-> Kiểm soát theo lỗi **GD1** (`loi-theo-mang.md`): tuyệt đối **không dùng** `Poppins`, `Outfit`, `Sora`, `DM Sans`, `Figtree` vì thiếu hoặc lệch nét dấu tiếng Việt.
+> Yêu cầu phông tiếng Việt: tuyệt đối **không dùng** `Poppins`, `Outfit`, `Sora`, `DM Sans`, `Figtree` vì thiếu hoặc lệch nét dấu tiếng Việt.
 
 | Vai trò | Phông chính (tự lưu trữ `.woff2`) | Chuỗi fallback đầy đủ | Ghi chú kỹ thuật |
 |---|---|---|---|
@@ -46,7 +46,7 @@
 | `xl` | `20px` | `28px` | `700` | `-0.015em` | Tiêu đề trang danh sách bảng tính / màn chào mừng. |
 
 - **Quy tắc chống cắt dấu tiếng Việt:** tỉ lệ `line-height / font-size` luôn `>= 1.45` ở chữ nhỏ (`12/18`, `13/20`) để dấu chồng trên (`Ấ`, `Ể`, `Ỡ`) và đuôi dưới (`g`, `y`, `ệ`) không bị xén bởi `clip` của ô hay đường viền nút.
-- **Quy tắc di động (chặn lỗi GD3):** mọi `<input>` / `<textarea>` (ô tìm kiếm, thanh công thức, ô sửa nội dung) trên màn hình cảm ứng `max-width: 768px` đặt cỡ chữ tối thiểu `16px` (`line-height: 24px`) để Safari/iOS không tự động phóng to khung trang khi chạm.
+- **Quy tắc di động:** mọi `<input>` / `<textarea>` (ô tìm kiếm, thanh công thức, ô sửa nội dung) trên màn hình cảm ứng `max-width: 768px` đặt cỡ chữ tối thiểu `16px` (`line-height: 24px`) để Safari/iOS không tự động phóng to khung trang khi chạm.
 
 ---
 
@@ -342,16 +342,16 @@ Mỗi chuyển động phải giải thích rõ phần tử từ đâu ra, đi v
 
 ---
 
-## 6. Nguyên liệu lấy từ `kho-thanh-phan.md`
+## 6. Thư viện và tài sản giao diện
 
-> Tuân thủ giới hạn mục 7 `kho-thanh-phan.md`: tối đa `<= 2` kho thành phần, `1` công cụ chuyển động, `1` bộ biểu tượng chính, **tự lưu trữ** toàn bộ tài sản (không phụ thuộc CDN ngoài lúc chạy).
+> Giới hạn phụ thuộc giao diện: tối đa `<= 2` kho thành phần, `1` công cụ chuyển động, `1` bộ biểu tượng chính, **tự lưu trữ** toàn bộ tài sản (không phụ thuộc CDN ngoài lúc chạy).
 
 | Hạng mục | Đã chọn | Nguồn & Phiên bản | Giấy phép & Nghĩa vụ ghi nguồn | Vì sao chọn |
 |---|---|---|---|---|
 | **Nền móng hành vi** *(popup, menu, dialog cho lớp Web/React)* | **Base UI** *(lớp React)* · **DOM/ARIA thuần** *(lớp Core Vanilla)* | `base-ui.com` (`@base-ui/react` v1.x) | **MIT** — giữ bản quyền trong gói phát hành | Chỉ cung cấp hành vi chuẩn bàn phím/ARIA/focus-trap mà không áp đặt CSS, dễ khoác đúng token `RSpreadsheet` và giữ gói lõi nhẹ. |
 | **Thành phần hiệu ứng** | **Không dùng kho hiệu ứng nặng** | CSS chuẩn + Canvas 2D/WebGL tự vẽ | — | Phần mềm bảng tính tác nghiệp ưu tiên 60fps và dung lượng siêu nhẹ; không cần thẻ 3D hay nền động. |
 | **Bộ biểu tượng chính** | **Lucide Icons** (SVG tự lưu trữ, trích chọn theo cây) | `lucide.dev` (trích đúng ~55 biểu tượng bảng tính sang module SVG inline nội bộ) | **ISC** — tương thích MIT/Apache-2.0, giữ tệp license Lucide trong repo | Nét mảnh đồng nhất (`stroke-width: 1.5` trên `16×16` / `18×18`, `linecap="round"`, `linejoin="round"`), trung tính, sạch, đồng bộ phong cách bảng tính Warm Stone desktop hiện đại. Tuyệt đối không gõ emoji. |
-| **Phông chữ tự lưu trữ** | **Inter** *(hoặc **Be Vietnam Pro**)* + **JetBrains Mono** | `@fontsource-variable/inter` (hoặc subset `.woff2` `latin + vietnamese` tự host) + `jetbrains-mono` | **SIL OFL 1.1** — được phép nhúng và phân phối thương mại kèm tệp OFL | Đã kiểm chứng đủ dấu tiếng Việt trong mục 6 `kho-thanh-phan.md`, hỗ trợ `tabular-nums`, đường nét rõ ở `12px–13px`. |
+| **Phông chữ tự lưu trữ** | **Inter** *(hoặc **Be Vietnam Pro**)* + **JetBrains Mono** | `@fontsource-variable/inter` (hoặc subset `.woff2` `latin + vietnamese` tự host) + `jetbrains-mono` | **SIL OFL 1.1** — được phép nhúng và phân phối thương mại kèm tệp OFL | Đã kiểm chứng đủ dấu tiếng Việt, hỗ trợ `tabular-nums`, đường nét rõ ở `12px–13px`. |
 | **Công cụ chuyển động** | **CSS Transitions + Web Animations API thuần** | Trình duyệt chuẩn (0 KB thư viện ngoài) | — | Hiệu ứng bảng tính chỉ cần fade/scale ngắn `120–200ms` cho popup; không cần kéo thêm gói JS chuyển động làm nặng bundle. |
 
 ---
@@ -361,7 +361,7 @@ Mỗi chuyển động phải giải thích rõ phần tử từ đâu ra, đi v
 ### 7.1. Quy chuẩn trạng thái & Câu chữ
 - **Đủ 7 trạng thái tương tác** cho mọi nút, mục menu, ô nhập: bình thường, rê chuột, nhấn, đang chọn (`active`), trỏ bàn phím (`focus-visible` vòng `2px` `--rs-accent-indicator`), khóa (`disabled`), đang chạy.
 - **Độ trễ chỉ báo chờ:** thao tác dưới `300ms` **không** hiện vòng xoay/skeleton (nhưng vẫn khóa chống bấm lặp); quá `300ms` hiện khung xương đúng hình dạng lưới hoặc thanh tiến trình thật.
-- **Giọng câu chữ công nghiệp** (mục 4 `quy-chuan.md`): ngắn, thẳng, `thao tác + kết quả`, bỏ mọi từ đệm khẩu ngữ (*nhé, cứ, đợi chút, bị thừa, just, yet*). Lỗi nêu rõ chuyện gì và cách xử lý; xóa mục thường ngày ưu tiên **Hoàn tác (`Ctrl+Z`)**, chỉ hỏi xác nhận với thao tác không thể khôi phục (xóa sheet vĩnh viễn).
+- **Giọng câu chữ công nghiệp:** ngắn, thẳng, `thao tác + kết quả`, bỏ mọi từ đệm khẩu ngữ (*nhé, cứ, đợi chút, bị thừa, just, yet*). Lỗi nêu rõ chuyện gì và cách xử lý; xóa mục thường ngày ưu tiên **Hoàn tác (`Ctrl+Z`)**, chỉ hỏi xác nhận với thao tác không thể khôi phục (xóa sheet vĩnh viễn).
 
 ### 7.2. Danh sách soát giao diện — 10 dòng đo được (trượt 1 dòng là chưa xong)
 
@@ -369,11 +369,11 @@ Mỗi chuyển động phải giải thích rõ phần tử từ đâu ra, đi v
 |---:|---|---|---|
 | **1** | **Đa độ rộng khung hình** | Mở ở các bề rộng `360`, `390`, `768`, `1280`, `1440`, `1920px` (cả bản nhúng widget lẫn toàn màn hình). | `0` cuộn ngang ngoài vùng lưới, `0` chữ bị cắt hoặc đè nhau ở header/ribbon/formula bar/sheet tabs; trên `<= 768px` mọi ô nhập có `font-size >= 16px`. |
 | **2** | **Tương phản WCAG Light & Dark + `CellInkMap`** | Đo tự động mọi cặp chữ/nền và viền điều khiển ở cả 2 chế độ; mở file `.xlsx` có chữ đen, chữ xanh đậm, nền đỏ nhạt (`#FFC7CE`) và nền xanh đậm trong Dark Mode. | Chữ thường `>= 4,5:1`, viền điều khiển & chữ lớn & viền con trỏ đồng đội `>= 3,0:1`, thẻ tên đồng đội `>= 4,5:1`; trong Dark Mode `CellInkMap` tự nâng chữ tối lên `>= 4,5:1` mà không thay đổi màu khi xuất `.xlsx` / in. |
-| **3** | **Đổi Sáng ↔ Tối sống (chặn GD8)** | Mở đồng thời lưới, ô đang sửa dở, filter popup, context menu, hộp thoại; chuyển Light → Dark → Light và chụp so với bản mở mới ở chế độ đích. | `0` thành phần (canvas, editor overlay, header, popup, footer, thanh cuộn, marching ants) còn kẹt màu chế độ cũ; chênh lệch thị giác với bản mở mới = `0`. |
+| **3** | **Đổi Sáng ↔ Tối sống** | Mở đồng thời lưới, ô đang sửa dở, filter popup, context menu, hộp thoại; chuyển Light → Dark → Light và chụp so với bản mở mới ở chế độ đích. | `0` thành phần (canvas, editor overlay, header, popup, footer, thanh cuộn, marching ants) còn kẹt màu chế độ cũ; chênh lệch thị giác với bản mở mới = `0`. |
 | **4** | **Vùng chạm & phóng to 200%** | Kiểm kích thước hộp bấm trên mọi nút và kiểm thử trình duyệt ở zoom `200%` + chữ to gấp đôi. | Chuột `>= 24×24px`, màn cảm ứng `>= 44×44px`; ở zoom `200%` vẫn chọn ô, nhập công thức, lọc cột, chuyển sheet bình thường không mất nút. |
 | **5** | **Hiệu năng 60fps & độ trễ 0ms thao tác lặp** | Chạy bài thử cuộn, giữ phím mũi tên, gõ nhanh, kéo vùng chọn và 5 con trỏ đồng đội trên bảng `100.000` dòng (giả lập CPU chậm `4×`). | Khung hình duy trì `>= 55–60fps`, phản hồi phím/gõ `< 16,6ms` (`0ms` animation), CLS `< 0,05`; bấm mở/đóng popup liên tiếp 10 lần không kẹt hay lệch vị trí. |
 | **6** | **Tiếng Việt đủ dấu, CJK & `tabular-nums`** | Nhập chuỗi dấu chồng (`Nguyễn Đức Quý — Kế hoạch mẫu ệộữẳ`), chuỗi CJK (`东莞ALDO 9×12 塑胶袋`), và cột số lớn (`1.234.567,89` / `9.876.543,21`). | Không nhảy sang phông hệ thống lệch nét, không xén dấu trên/dưới ở dòng `30px` hay thẻ tên `18px`, chữ CJK cùng đường cơ sở với chữ Latin, các cột số thẳng hàng tuyệt đối theo `tabular-nums`. |
 | **7** | **Luồng bàn phím đầy đủ** | Rút chuột; đi hết luồng chọn ô → sửa công thức → mở menu ngữ cảnh (`Shift+F10`) → mở lọc cột → chọn giá trị → `Enter` áp dụng → `Esc` hủy → chuyển sheet. | Hoàn thành 100% thao tác không cần chuột; luôn thấy rõ `focus-visible` (`2px` `--rs-accent-indicator`), đóng popup trả focus đúng về ô/nút cũ. |
 | **8** | **Chế độ giảm chuyển động (`prefers-reduced-motion`)** | Bật `prefers-reduced-motion: reduce` trong trình duyệt / hệ điều hành và thao tác mở popup, copy (`Ctrl+C`), cộng tác. | Không có trượt/phóng/nảy, đường Marching Ants đứng yên (vẫn rõ nét), mờ hiện popup `<= 120ms`, mọi chức năng giữ nguyên. |
-| **9** | **Dữ liệu cực trị & trạng thái mạng/lỗi** | Thử bảng `0` dòng (trống), `1` dòng, `100.000` dòng, chuỗi `500` ký tự trong 1 ô, lọc ra `0` kết quả, ngắt mạng lúc đang sửa, và nhận sửa từ máy thứ hai khi đang chọn/gõ (chặn GD6). | Không vỡ khung, không màn trắng; trạng thái trống/không khớp chỉ rõ bước tiếp theo; đang chọn/gõ không bị mất vùng chọn hay ghi đè chữ gõ dở khi có cập nhật từ đồng đội; Console trình duyệt `0` lỗi. |
-| **10** | **Soi từng khung hình trên sản phẩm thật (chặn GD9)** | Quay Chrome Performance / screen capture từng khung hình liền nhau khi mở sổ, cuộn nhanh qua vùng cố định (`Freeze Panes`), đổi tab sheet và đóng/mở filter popup. | `0` khung trắng (white flash), `0` khung vẽ chồng lệch tọa độ, bóng `FrozenEdgeShadow` (`6px`) xuất hiện/biến mất sạch ngay đúng mốc `scroll = 0`, không rò rỉ vùng vẽ đè lên header. |
+| **9** | **Dữ liệu cực trị & trạng thái mạng/lỗi** | Thử bảng `0` dòng (trống), `1` dòng, `100.000` dòng, chuỗi `500` ký tự trong 1 ô, lọc ra `0` kết quả, ngắt mạng lúc đang sửa, và nhận sửa từ máy thứ hai khi đang chọn/gõ. | Không vỡ khung, không màn trắng; trạng thái trống/không khớp chỉ rõ bước tiếp theo; đang chọn/gõ không bị mất vùng chọn hay ghi đè chữ gõ dở khi có cập nhật từ đồng đội; Console trình duyệt `0` lỗi. |
+| **10** | **Soi từng khung hình trên sản phẩm thật** | Quay Chrome Performance / screen capture từng khung hình liền nhau khi mở sổ, cuộn nhanh qua vùng cố định (`Freeze Panes`), đổi tab sheet và đóng/mở filter popup. | `0` khung trắng (white flash), `0` khung vẽ chồng lệch tọa độ, bóng `FrozenEdgeShadow` (`6px`) xuất hiện/biến mất sạch ngay đúng mốc `scroll = 0`, không rò rỉ vùng vẽ đè lên header. |

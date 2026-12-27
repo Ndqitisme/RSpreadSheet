@@ -7,7 +7,7 @@
 //! - All heavy disk/CPU operations (`.xlsx` ZIP read/write, `.rswal` recovery, `fsync`, compaction
 //!   renames) run inside `tokio::task::spawn_blocking` so `/health` and sibling rooms respond
 //!   instantly without ever stalling Tokio async worker threads.
-//! - True Write-Ahead Logging (`MC4`/`MC5`): `handle_op_delta` validates the incoming delta and
+//! - True Write-Ahead Logging: `handle_op_delta` validates the incoming delta and
 //!   appends + `fsync`s `.rswal` BEFORE mutating the in-memory `CollabReplica` / `Workbook`,
 //!   guaranteeing zero state-vector desynchronization on retry after transient disk failures.
 
@@ -21,10 +21,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rspreadsheet_calc::CalcGraph;
 use rspreadsheet_collab::{
     AckCheckpointFrame, BOOTSTRAP_PEER_ID, CellContent, CellRegister, CollabReplica,
-    CompactedState, CrdtOp, CrdtValue, Hlc, LwwReg, MAX_COLOR_SLOT, MAX_RSWS_FRAME_BYTES,
-    OpDeltaFrame, OpId, OpPayload, PresenceUpdateFrame, RswsCodecOptions, RswsFrame,
-    RswsPeerPresence, ServerWelcomeFrame, StateVector, decode_compacted_state, decode_rsop_delta,
-    encode_compacted_state, encode_rsws_frame_with_options,
+    CompactedState, CrdtOp, CrdtValue, ErrorFrame, Hlc, LwwReg, MAX_COLOR_SLOT,
+    MAX_RSWS_FRAME_BYTES, OpDeltaFrame, OpId, OpPayload, PresenceUpdateFrame, RswsCodecOptions,
+    RswsFrame, RswsPeerPresence, ServerWelcomeFrame, StateVector, decode_compacted_state,
+    decode_rsop_delta, encode_compacted_state, encode_rsws_frame_with_options, rsws_error_code,
 };
 use rspreadsheet_locale::NumberCulture;
 use rspreadsheet_model::utf8::{prefix_at_most_bytes, strip_ascii_prefix_ignore_case};
@@ -34,8 +34,8 @@ use rspreadsheet_model::{
     UnknownPartsStore, VerticalAlign, Workbook,
 };
 use rspreadsheet_xlsx::{
-    DeferredFormula, FormulaExport, LoadOptions, MapFormulaSource, extract_xf0_style,
-    read_xlsx_bytes, write_xlsx_bytes_with_xf0,
+    DEFAULT_MAX_UNCOMPRESSED_BYTES, DeferredFormula, FormulaExport, LoadOptions, MapFormulaSource,
+    extract_xf0_style, read_xlsx_bytes, write_xlsx_bytes_with_xf0,
 };
 use tokio::sync::{Mutex, mpsc};
 
@@ -74,6 +74,14 @@ pub const DEFAULT_AUTO_COMPACT_OPLOG_THRESHOLD: usize = 2_000;
 /// Default `.rswal` byte threshold (`16 MiB`) triggering automatic snapshot compaction when
 /// uncompacted operations are present.
 pub const DEFAULT_AUTO_COMPACT_WAL_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Initial retry backoff (`5,000 ms`) after an automatic WAL compaction failure so failing
+/// compactions do not re-run on every edit.
+pub const DEFAULT_COMPACT_FAILURE_INITIAL_BACKOFF_MS: u64 = 5_000;
+
+/// Maximum exponential retry backoff (`300,000 ms` = 5 minutes) after repeated WAL compaction
+/// failures.
+pub const DEFAULT_COMPACT_FAILURE_MAX_BACKOFF_MS: u64 = 300_000;
 
 /// Default initial row count pre-materialized on brand-new collaboration rooms (`100` rows:
 /// `RowId(0, 1..=100)`), matching `WorkbookEngine::new` (`MIN_VIEWPORT_GRID_ROWS = 100`) so
@@ -270,7 +278,7 @@ impl PeerHub {
                 }
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     if !ephemeral {
-                        // Never silently drop a committed OP_DELTA for a stalled peer (`MC5`):
+                        // Never silently drop a committed OP_DELTA for a stalled peer:
                         // evicting closes `outbound_rx` so `ws.rs` signals `SERVER_BUSY` and
                         // forces a clean `StateVector` reconnect catch-up.
                         evicted_peers.push(pid);
@@ -321,6 +329,9 @@ struct RoomState {
     max_frame_bytes: usize,
     auto_compact_oplog_threshold: usize,
     auto_compact_wal_bytes: u64,
+    compaction_consecutive_failures: u32,
+    compaction_retry_after_ms: u64,
+    compaction_attempt_count: u64,
     dirty_since_save: bool,
     mutation_gen: u64,
     initial_activity_ms: u64,
@@ -377,7 +388,7 @@ impl RoomState {
 
         fs::create_dir_all(&data_dir)?;
 
-        // 1. Open `.rswal` WAL FIRST to enforce Single Source of Truth (`MC4`):
+        // 1. Open `.rswal` WAL FIRST to enforce Single Source of Truth:
         //    - If `.rswal` already holds a `CompactedSnapshot` checkpoint (`RSSN v2`), restore the
         //      entire grid, exact 64-bit `RowId`/`ColId`s, `StateVector`, `UnknownPartsStore`, and
         //      cell formulas directly from that checkpoint without ever re-numbering rows/cols to
@@ -417,7 +428,13 @@ impl RoomState {
                 (mem_wb, initial_formulas)
             } else if xlsx_path.exists() {
                 let bytes = fs::read(&xlsx_path)?;
-                read_xlsx_bytes(&bytes, &LoadOptions::default())?
+                // Keep collaboration server pinned to the 256 MiB total decompression cap
+                // (buffered + streamed combined) to bound multi-room server RAM.
+                let server_opts = LoadOptions {
+                    max_streamed_uncompressed_bytes: Some(DEFAULT_MAX_UNCOMPRESSED_BYTES as u64),
+                    ..LoadOptions::default()
+                };
+                read_xlsx_bytes(&bytes, &server_opts)?
             } else {
                 (default_new_room_workbook(), Vec::new())
             };
@@ -496,6 +513,9 @@ impl RoomState {
             max_frame_bytes,
             auto_compact_oplog_threshold,
             auto_compact_wal_bytes,
+            compaction_consecutive_failures: 0,
+            compaction_retry_after_ms: 0,
+            compaction_attempt_count: 0,
             dirty_since_save,
             mutation_gen: 0,
             initial_activity_ms: now_ms,
@@ -612,7 +632,30 @@ impl RoomState {
         self.wal.as_ref().map(WalFile::limits)
     }
 
-    fn should_auto_compact(&self) -> bool {
+    fn can_attempt_compaction(&self, now_ms: u64) -> bool {
+        self.compaction_consecutive_failures == 0 || now_ms >= self.compaction_retry_after_ms
+    }
+
+    fn record_compaction_success(&mut self) {
+        self.compaction_consecutive_failures = 0;
+        self.compaction_retry_after_ms = 0;
+    }
+
+    fn record_compaction_failure(&mut self, now_ms: u64) -> u64 {
+        let shift = self.compaction_consecutive_failures.min(16);
+        let delay = DEFAULT_COMPACT_FAILURE_INITIAL_BACKOFF_MS
+            .saturating_mul(1u64 << shift)
+            .min(DEFAULT_COMPACT_FAILURE_MAX_BACKOFF_MS);
+        self.compaction_consecutive_failures =
+            self.compaction_consecutive_failures.saturating_add(1);
+        self.compaction_retry_after_ms = now_ms.saturating_add(delay);
+        delay
+    }
+
+    fn should_auto_compact(&self, now_ms: u64) -> bool {
+        if !self.can_attempt_compaction(now_ms) {
+            return false;
+        }
         let oplog_len = self.replica.oplog_len();
         if oplog_len == 0 {
             return false;
@@ -1861,7 +1904,7 @@ fn is_excel365_dynamic_array_formula(raw: &str) -> bool {
 }
 
 /// Strictly validates incoming client `RSOP v1` operations BEFORE writing to `.rswal` or mutating
-/// in-memory CRDT state (`MC5`):
+/// in-memory CRDT state:
 /// - Rejects `OpPayload::CompactedWatermark` (only the server may synthesize compaction watermarks).
 /// - Rejects `BOOTSTRAP_PEER_ID` (`0`) and bootstrap/zero HLC timestamps.
 /// - Rejects `u64::MAX` or excessive forward sequence jumps that could poison `StateVector`.
@@ -2012,6 +2055,35 @@ impl RoomHandle {
     pub async fn recovery_stats(&self) -> (usize, u64) {
         let guard = self.inner.lock().await;
         (guard.recovered_wal_records, guard.truncated_wal_tail_bytes)
+    }
+
+    /// Compaction attempt diagnostics: `(total_attempts, consecutive_failures, retry_after_ms)`.
+    pub async fn compaction_stats(&self) -> (u64, u32, u64) {
+        let guard = self.inner.lock().await;
+        (
+            guard.compaction_attempt_count,
+            guard.compaction_consecutive_failures,
+            guard.compaction_retry_after_ms,
+        )
+    }
+
+    fn broadcast_save_failure(&self, reason: &str) {
+        let mut msg = reason.to_owned();
+        if msg.len() > 1024 {
+            let mut cut = 1024;
+            while cut > 0 && !msg.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            msg.truncate(cut);
+        }
+        let mut hub = self.lock_peers();
+        let frame = RswsFrame::Error(ErrorFrame {
+            error_code: rsws_error_code::SAVE_FAILED,
+            reason: msg,
+        });
+        if let Ok(bytes) = encode_rsws_frame_with_options(&frame, hub.codec_opts) {
+            hub.broadcast_encoded(None, &bytes, true, &self.active_peer_count);
+        }
     }
 
     /// Clones the current converged [`Workbook`] projection of this room (useful for in-process
@@ -2167,7 +2239,7 @@ impl RoomHandle {
         })
     }
 
-    /// Processes an incoming `OP_DELTA` frame with strict Write-Ahead Logging (`MC4`/`MC5`):
+    /// Processes an incoming `OP_DELTA` frame with strict Write-Ahead Logging:
     /// 1. Verifies server-side `ReadWrite` role (never trusting client claims).
     /// 2. Validates `RSOP v1` payload, rejects `CompactedWatermark` / `BOOTSTRAP_PEER_ID` /
     ///    poisoned sequence jumps, and pre-verifies HLC drift before touching WAL or RAM.
@@ -2290,7 +2362,9 @@ impl RoomHandle {
                     encode_rsws_frame_with_options(&broadcast_frame, codec_opts).ok();
 
                 // 4. Automatic WAL & op-log compaction when configured thresholds are reached (#10).
-                if guard.should_auto_compact() {
+                //    `compact_room_state_locked` logs failures and applies exponential backoff so
+                //    compaction is not retried on every edit when failing.
+                if guard.should_auto_compact(now_ms) {
                     let _ = compact_room_state_locked(&mut guard, now_ms).await;
                 }
                 encoded
@@ -2315,7 +2389,7 @@ impl RoomHandle {
     }
 
     /// Updates and broadcasts ephemeral cursor/selection awareness for `peer_id`, stamping the
-    /// server-verified `peer_id` and `color_slot` and sanitizing `display_name` (`MC6`).
+    /// server-verified `peer_id` and `color_slot` and sanitizing `display_name`.
     ///
     /// Acquires ONLY the short-lived synchronous `peers` hub lock (never contends with WAL `fsync`
     /// or compaction on `self.inner`).
@@ -2404,16 +2478,30 @@ impl RoomHandle {
                     .await?;
                 None
             } else {
-                // Single Source of Truth (`MC4`): BEFORE writing a new `.xlsx` to disk (which
-                // re-numbers live rows/cols to `RowId(0, 1..=N)` if parsed back via `read_xlsx_bytes`),
-                // always checkpoint `.rswal` into a self-contained `CompactedSnapshot` (`RSSN v2`).
-                // If compaction fails (e.g. disk quota), abort BEFORE overwriting `.xlsx`!
-                if !guard.wal_is_clean_snapshot {
-                    compact_room_state_locked(&mut guard, now_ms).await?;
-                } else {
-                    guard
-                        .run_wal_blocking(now_ms, "blocking WAL flush", WalFile::flush_and_sync)
-                        .await?;
+                // Best-effort WAL checkpoint into a self-contained `CompactedSnapshot` (`RSSN v2`)
+                // when not currently in compaction backoff. Writing `.xlsx` MUST NOT depend on
+                // whether the WAL snapshot fits its limit: if compaction fails, log + back off,
+                // flush the existing `.rswal`, and still proceed with atomic `.xlsx` persistence.
+                if !guard.wal_is_clean_snapshot && guard.can_attempt_compaction(now_ms) {
+                    if let Err(_compact_err) = compact_room_state_locked(&mut guard, now_ms).await {
+                        if let Err(flush_err) = guard
+                            .run_wal_blocking(now_ms, "blocking WAL flush", WalFile::flush_and_sync)
+                            .await
+                        {
+                            eprintln!(
+                                "[rspreadsheet-server] WAL flush failed for room {:?} after compaction error (proceeding with .xlsx save): {flush_err}",
+                                guard.room_id
+                            );
+                        }
+                    }
+                } else if let Err(flush_err) = guard
+                    .run_wal_blocking(now_ms, "blocking WAL flush", WalFile::flush_and_sync)
+                    .await
+                {
+                    eprintln!(
+                        "[rspreadsheet-server] WAL flush failed for room {:?} (proceeding with .xlsx save): {flush_err}",
+                        guard.room_id
+                    );
                 }
 
                 let limits = guard.wal_limits().unwrap_or_default();
@@ -2428,7 +2516,8 @@ impl RoomHandle {
             return Ok(None);
         };
 
-        let report = tokio::task::spawn_blocking(move || {
+        let target_for_log = target.clone();
+        let save_res = tokio::task::spawn_blocking(move || {
             atomic_save_xlsx(&target, &export_wb, &formula_src, &limits)
         })
         .await
@@ -2436,7 +2525,23 @@ impl RoomHandle {
             ServerError::Io(std::io::Error::other(format!(
                 "blocking atomic_save_xlsx task aborted: {e}"
             )))
-        })??;
+        })
+        .and_then(|inner| inner.map_err(ServerError::from));
+
+        let report = match save_res {
+            Ok(rep) => rep,
+            Err(save_err) => {
+                eprintln!(
+                    "[rspreadsheet-server] Failed to save .xlsx for room {:?} to {:?}: {save_err}",
+                    self.room_id, target_for_log
+                );
+                self.broadcast_save_failure(&format!(
+                    "Failed to save workbook .xlsx for room {:?}: {save_err}",
+                    self.room_id
+                ));
+                return Err(save_err);
+            }
+        };
 
         {
             let mut guard = self.inner.lock().await;
@@ -2461,7 +2566,7 @@ impl RoomHandle {
     /// Runs automatic WAL compaction if the room has exceeded configured op-log or byte thresholds.
     pub async fn compact_if_needed(&self, now_ms: u64) -> Result<bool, ServerError> {
         let mut guard = self.inner.lock().await;
-        if guard.evicted || guard.closed || !guard.should_auto_compact() {
+        if guard.evicted || guard.closed || !guard.should_auto_compact(now_ms) {
             return Ok(false);
         }
         compact_room_state_locked(&mut guard, now_ms).await?;
@@ -2487,6 +2592,7 @@ impl RoomHandle {
 }
 
 async fn compact_room_state_locked(guard: &mut RoomState, now_ms: u64) -> Result<(), ServerError> {
+    guard.compaction_attempt_count = guard.compaction_attempt_count.saturating_add(1);
     let data_dir = guard.data_dir.clone();
     // Export compacted snapshot BEFORE clearing `oplog` so if `rewrite_compacted_in_dir` fails
     // (e.g. disk quota), in-memory `oplog` and `wal_is_clean_snapshot` remain completely intact!
@@ -2499,13 +2605,22 @@ async fn compact_room_state_locked(guard: &mut RoomState, now_ms: u64) -> Result
         &guard.formula_coords,
     );
     let snap_bytes = encode_compacted_state(&snap);
-    guard
+    if let Err(err) = guard
         .run_wal_blocking(now_ms, "blocking WAL compaction", move |wal| {
             wal.rewrite_compacted_in_dir(Some(&data_dir), &snap_bytes, now_ms)
         })
-        .await?;
+        .await
+    {
+        let backoff_ms = guard.record_compaction_failure(now_ms);
+        eprintln!(
+            "[rspreadsheet-server] WAL compaction failed for room {:?} (failure #{}, backing off {} ms): {err}",
+            guard.room_id, guard.compaction_consecutive_failures, backoff_ms
+        );
+        return Err(err.into());
+    }
     guard.replica.compact_oplog();
     guard.wal_is_clean_snapshot = true;
+    guard.record_compaction_success();
     Ok(())
 }
 
@@ -2806,7 +2921,7 @@ impl RoomManager {
             }
 
             // 1. Checkpoint `.rswal` into a self-contained `CompactedSnapshot` (`RSSN v2`) BEFORE
-            //    overwriting `.xlsx` or closing the room (`MC4`/`MC5`). Never swallow compaction
+            //    overwriting `.xlsx` or closing the room. Never swallow compaction
             //    failures (such as `max_wal_file_bytes` / `max_data_dir_bytes` quota rejection):
             //    if compaction fails, refuse to evict so disk state is never left half-written!
             let needs_save = state_guard.dirty_since_save;
@@ -2820,7 +2935,7 @@ impl RoomManager {
                 continue;
             }
 
-            // 2. Persist dirty state to `.xlsx` before evicting from memory so zero edits are lost (`MC4`).
+            // 2. Persist dirty state to `.xlsx` before evicting from memory so zero edits are lost.
             if needs_save {
                 let limits = state_guard.wal_limits().unwrap_or_default();
                 let target = state_guard.xlsx_path.clone();
@@ -2834,7 +2949,11 @@ impl RoomManager {
                         "blocking eviction .xlsx save aborted: {e}"
                     )))
                 })?;
-                if save_res.is_err() {
+                if let Err(save_err) = save_res {
+                    eprintln!(
+                        "[rspreadsheet-server] Failed to save .xlsx during idle eviction for room {:?}: {save_err}",
+                        state_guard.room_id
+                    );
                     // Never evict a dirty room whose `.xlsx` save failed!
                     continue;
                 }
@@ -3708,6 +3827,106 @@ mod tests {
         assert!(room_a.is_evicted());
         assert!(!room_b.is_evicted());
         assert_eq!(mgr.room_count(), 1);
+
+        mgr.close_all_wals().await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn collab_server_keeps_256mib_decompression_pin_for_streamed_xlsx() {
+        use rspreadsheet_xlsx::{OpcWriter, ZipCompression};
+        use std::io::Write;
+
+        let dir = std::env::temp_dir().join(format!(
+            "rspreadsheet-server-256mib-pin-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        if let Err(e) = fs::create_dir_all(&dir) {
+            panic!("failed to create temp dir: {e}");
+        }
+
+        // Build an .xlsx with a 264 MiB Stored streamed worksheet (> 256 MiB server pin,
+        // even though desktop/WASM allow up to 1.5 GiB streamed).
+        let mut opc = OpcWriter::new();
+        opc.add_auto(
+            "[Content_Types].xml",
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>"#,
+        )
+        .ok();
+        opc.add_auto(
+            "_rels/.rels",
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#,
+        )
+        .ok();
+        opc.add_auto(
+            "xl/workbook.xml",
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets>
+</workbook>"#,
+        )
+        .ok();
+        opc.add_auto(
+            "xl/_rels/workbook.xml.rels",
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"#,
+        )
+        .ok();
+        let mut sheet_w = match opc.begin_stream_entry("xl/worksheets/sheet1.xml", ZipCompression::Stored) {
+            Ok(w) => w,
+            Err(e) => panic!("begin_stream_entry failed: {e}"),
+        };
+        let _ = sheet_w.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData><!--"#,
+        );
+        let pad = vec![b'X'; 1024 * 1024];
+        for _ in 0..264 {
+            let _ = sheet_w.write_all(&pad);
+        }
+        let _ = sheet_w.write_all(b"--></worksheet>");
+        if let Err(e) = sheet_w.finish() {
+            panic!("sheet_w.finish failed: {e}");
+        }
+        let xlsx_bytes = opc.finish();
+
+        let room_xlsx = dir.join("oversized_stream.xlsx");
+        if let Err(e) = fs::write(&room_xlsx, &xlsx_bytes) {
+            panic!("failed to write test xlsx: {e}");
+        }
+
+        let mgr = match RoomManager::new_async(RoomManagerConfig {
+            data_dir: dir.clone(),
+            auto_create_rooms: false,
+            ..RoomManagerConfig::default()
+        })
+        .await
+        {
+            Ok(m) => m,
+            Err(e) => panic!("RoomManager::new_async failed: {e}"),
+        };
+
+        let open_res = mgr.open_or_create_room("oversized_stream").await;
+        match open_res {
+            Err(ServerError::Xlsx(rspreadsheet_xlsx::IoError::Zip(
+                rspreadsheet_xlsx::OpcError::DecompressionLimitExceeded { limit_bytes, .. },
+            ))) => {
+                assert_eq!(limit_bytes, DEFAULT_MAX_UNCOMPRESSED_BYTES);
+            }
+            Ok(_) => panic!("collab server MUST reject >256 MiB streamed xlsx to bound server RAM"),
+            Err(other) => panic!("expected DecompressionLimitExceeded(256 MiB), got {other:?}"),
+        }
 
         mgr.close_all_wals().await;
         let _ = fs::remove_dir_all(&dir);

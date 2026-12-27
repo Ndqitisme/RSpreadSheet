@@ -14,14 +14,21 @@ pub mod xml_util;
 pub use drawing::{inflate_media_asset, inflate_media_payload};
 pub use metadata::{
     CONTENT_TYPE_SHEET_METADATA, OpcRelationship, ParsedMetadataInfo, REL_TYPE_SHEET_METADATA,
-    XDA_NAMESPACE, XLDAPR_EXT_URI, XLDAPR_METADATA_NAME, build_or_merge_xldapr_metadata,
-    parse_metadata_xml, parse_rels_xml, resolve_opc_target, write_rels_xml,
+    UnsupportedContentReport, XDA_NAMESPACE, XLDAPR_EXT_URI, XLDAPR_METADATA_NAME,
+    build_or_merge_xldapr_metadata, parse_metadata_xml, parse_rels_xml, resolve_opc_target,
+    write_rels_xml,
 };
 pub use prefix::{ensure_openxml_formula_prefixes, strip_openxml_formula_prefixes};
-pub use reader::{XlsxMetadata, inspect_xlsx_metadata, read_xlsx_bytes};
+pub use reader::{
+    XlsxLoadPhase, XlsxMetadata, XlsxStreamLoader, inspect_xlsx_metadata,
+    inspect_xlsx_metadata_with_options, read_xlsx_bytes,
+};
 pub use shared_formula::{translate_shared_formula, transpose_formula};
 pub use styles::{
     ColorPalette, DEFAULT_OFFICE_THEME_COLORS, ParsedStylesheet, STANDARD_INDEXED_COLORS,
     apply_openxml_tint, parse_styles_xml, write_styles_xml,
 };
-pub use writer::{extract_xf0_style, write_xlsx_bytes, write_xlsx_bytes_with_xf0};
+pub use writer::{
+    clear_unsupported_content, extract_unsupported_content, extract_xf0_style, write_xlsx_bytes,
+    write_xlsx_bytes_with_xf0,
+};

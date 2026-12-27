@@ -4,7 +4,7 @@
 //!   0 Dark Mode `#2B2724` / `#221F1C` bleed).
 //! - Verifies `@page`, `break-after:page`, `FitColumns` (*Fit All Columns on One Page*) across
 //!   15 columns × 120 rows + repeated header rows `1:2` (`repeat_header_rows = 2`), whole-cell
-//!   pagination (`TL1`), and full Vietnamese font stack (`Inter`, `Be Vietnam Pro`, `line-height:1.45`).
+//!   pagination, and full Vietnamese font stack (`Inter`, `Be Vietnam Pro`, `line-height:1.45`).
 //! - Verifies 0 XSS when workbook title, sheet name, cell text, header/footer, or font family
 //!   contain `<script>alert(1)</script>` or attribute breakouts.
 
@@ -93,7 +93,7 @@ fn dark_mode_still_generates_light_paper_vector_html_with_page_breaks_fit_column
     assert!(html.contains("break-after:page;page-break-after:always;"));
     assert!(html.contains("break-inside:avoid;page-break-inside:avoid;"));
 
-    // 3. Vietnamese font stack & line-height >= 1.45 (`GD1`)
+    // 3. Vietnamese font stack & line-height >= 1.45
     assert!(html.contains("'Inter','Be Vietnam Pro','Segoe UI'"));
     assert!(html.contains("line-height:1.45"));
     assert!(html.contains("font-variant-numeric:tabular-nums"));

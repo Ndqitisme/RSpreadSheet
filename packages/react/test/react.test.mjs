@@ -4,7 +4,7 @@
  * Covers:
  * 1. Pure Node SSR (`renderToStaticMarkup` with zero DOM globals) for `<RSpreadsheet />` & all 3 hooks
  * 2. Client mount & prop synchronization (`theme`, `mode`, `locale`, `compactToolbar`, `readOnly`, `className`, `style`, `backend`)
- * 3. `data` prop reference deduplication (`Uint8Array` & `ArrayBuffer`), GD5 async race guard & error boundary
+ * 3. `data` prop reference deduplication (`Uint8Array` & `ArrayBuffer`), async race guard & error boundary
  * 4. React `<StrictMode>` double-mount (`mount -> unmount -> remount`) cleanup for plugins, backend proxy, listeners & collab
  * 5. All 10 imperative `RSpreadsheetHandle` methods & `useRSpreadsheet()` `{ ref, api }`
  * 6. Event forwarding (`onCellChange`, `onSelectionChange`, `onSheetChange`, `onCollabStateChange`, `onPresenceChange`, `onError`, `onReady`) + CustomEvent bridge
@@ -330,7 +330,7 @@ describe('Client-side <RSpreadsheet /> & hooks', () => {
     await tree.unmount();
   });
 
-  test('data prop avoids redundant reload on same reference, supports ArrayBuffer, and guards GD5 races', async () => {
+  test('data prop avoids redundant reload on same reference, supports ArrayBuffer, and guards async load races', async () => {
     const handleRef = { current: null };
     const errors = [];
     const csv1 = new TextEncoder().encode('Ten,Gia\nSản phẩm A,150000\n');
@@ -375,7 +375,7 @@ describe('Client-side <RSpreadsheet /> & hooks', () => {
     assert.equal(el.loadBytesCalls, 2);
     assert.equal(el.backend.getCellSnapshot(0, 1, 0).displayText, 'Kế hoạch ệộữẳ');
 
-    // GD5 race test: slow first load rejects AFTER fast second load succeeds -> stale error ignored!
+    // Async race test: slow first load rejects AFTER fast second load succeeds -> stale error ignored!
     const customBackend = new StandaloneLightBackend();
     let rejectSlow;
     let loadCount = 0;
@@ -1005,7 +1005,7 @@ describe('Client-side <RSpreadsheet /> & hooks', () => {
     await tree.unmount();
   });
 
-  test('Regression #3: GD5 slow-resolve loadBytes for stale dataA never overwrites newer dataB or dataC', async () => {
+  test('Regression #3: slow-resolve loadBytes for stale dataA never overwrites newer dataB or dataC', async () => {
     const backend = new StandaloneLightBackend();
     const origLoad = backend.loadBytes.bind(backend);
     let resolveSlowA;
@@ -1357,7 +1357,7 @@ describe('Client-side <RSpreadsheet /> & hooks', () => {
     assert.equal(sockets[1].closeCalls, 1);
   });
 
-  test('Regression #9: GD5 flip-back race (dataA done -> dataB slow resolve/reject -> dataA) restores dataA without redundant reloads', async () => {
+  test('Regression #9: flip-back async race (dataA done -> dataB slow resolve/reject -> dataA) restores dataA without redundant reloads', async () => {
     const dataA = new TextEncoder().encode('ORIG_A\n');
     const dataB = new TextEncoder().encode('SLOW_B\n');
     const dataBFail = new TextEncoder().encode('FAIL_B\n');
@@ -1681,6 +1681,60 @@ describe('Client-side <RSpreadsheet /> & hooks', () => {
     assert.equal(el.isViewerMode, false);
     assert.equal(el.readOnly, false);
     assert.equal(el.controller.locale, 'vi-VN');
+
+    await tree.unmount();
+  });
+
+  test('Bug 6: exposes cancelable onSaveWarning callback and handle.getUnsupportedContent()', async () => {
+    const warnings = [];
+    let latestApi;
+
+    function WarningApp() {
+      const { ref, api } = useRSpreadsheet();
+      latestApi = api;
+      return createElement(RSpreadsheet, {
+        ref,
+        onSaveWarning: (ev) => {
+          warnings.push(ev);
+          ev.preventDefault();
+        },
+      });
+    }
+
+    const tree = await mount(createElement(WarningApp));
+    const el = latestApi.getElement();
+
+    assert.equal(latestApi.getUnsupportedContent().hasUnsupported, false);
+
+    const mockReport = {
+      hasUnsupported: true,
+      protectedSheets: ['Sheet1'],
+      externalFormulaCount: 7,
+      externalFormulaSheets: ['Sheet1'],
+      controlCount: 2,
+      controlSheets: ['Sheet2'],
+      oleObjectCount: 1,
+      oleObjectSheets: ['Sheet2'],
+    };
+    el.backend.getUnsupportedContent = () => mockReport;
+
+    const read = latestApi.getUnsupportedContent();
+    assert.equal(read.hasUnsupported, true);
+    assert.deepEqual(read.protectedSheets, ['Sheet1']);
+    assert.equal(read.externalFormulaCount, 7);
+    assert.equal(read.controlCount, 2);
+    assert.equal(read.oleObjectCount, 1);
+
+    let decision = null;
+    await act(async () => {
+      decision = await el.confirmOverwriteSave({ format: 'xlsx' });
+    });
+
+    assert.equal(decision, 'cancel');
+    assert.equal(warnings.length, 1);
+    assert.equal(warnings[0].format, 'xlsx');
+    assert.equal(warnings[0].report.externalFormulaCount, 7);
+    assert.deepEqual(warnings[0].report.protectedSheets, ['Sheet1']);
 
     await tree.unmount();
   });

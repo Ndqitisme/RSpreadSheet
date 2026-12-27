@@ -810,4 +810,83 @@ public sealed class RSpreadsheetControlTests
             Assert.Equal("viewer", applyConfigPayloads[0].GetProperty("displayMode").GetString());
         });
     }
+
+    [Fact]
+    public async Task Bug6_SaveWarningEventAndGetUnsupportedContentAsync_ExposeStructuredReport()
+    {
+        await RunOnWinFormsStaAsync(async form =>
+        {
+            var runtime = new FakeBridgeRuntime();
+            runtime.OnRequestAsync = (reqId, method, _) =>
+            {
+                if (method == "getUnsupportedContent")
+                {
+                    runtime.RespondOk(reqId, new
+                    {
+                        hasUnsupported = true,
+                        protectedSheets = new[] { "Orders", "Summary" },
+                        externalFormulaCount = 12,
+                        externalFormulaSheets = new[] { "Orders" },
+                        controlCount = 3,
+                        controlSheets = new[] { "FormSheet" },
+                        oleObjectCount = 2,
+                        oleObjectSheets = new[] { "Attachments" },
+                    });
+                    return Task.CompletedTask;
+                }
+
+                runtime.RespondOk(reqId, new { activeSheetIndex = 0 });
+                return Task.CompletedTask;
+            };
+
+            using var control = new RSpreadsheetControl(runtime);
+            form.Controls.Add(control);
+            await control.EnsureInitializedAsync();
+
+            RSpreadsheetUnsupportedContentReport report = await control.GetUnsupportedContentAsync();
+            Assert.True(report.HasUnsupported);
+            Assert.Equal(new[] { "Orders", "Summary" }, report.ProtectedSheets);
+            Assert.Equal(12, report.ExternalFormulaCount);
+            Assert.Equal(new[] { "Orders" }, report.ExternalFormulaSheets);
+            Assert.Equal(3, report.ControlCount);
+            Assert.Equal(new[] { "FormSheet" }, report.ControlSheets);
+            Assert.Equal(2, report.OleObjectCount);
+            Assert.Equal(new[] { "Attachments" }, report.OleObjectSheets);
+
+            RSpreadsheetSaveWarningEventArgs? received = null;
+            control.SaveWarning += (_, e) =>
+            {
+                received = e;
+                e.Cancel = true;
+                e.SaveAsRequested = true;
+            };
+
+            runtime.EmitEvent("rs-save-warning", new
+            {
+                format = "xlsx",
+                report = new
+                {
+                    hasUnsupported = true,
+                    protectedSheets = new[] { "Orders" },
+                    externalFormulaCount = 5,
+                    externalFormulaSheets = new[] { "Orders" },
+                    controlCount = 1,
+                    controlSheets = new[] { "Orders" },
+                    oleObjectCount = 0,
+                    oleObjectSheets = Array.Empty<string>(),
+                },
+            });
+
+            Assert.NotNull(received);
+            Assert.IsAssignableFrom<System.ComponentModel.CancelEventArgs>(received);
+            Assert.True(received!.Cancel);
+            Assert.True(received.SaveAsRequested);
+            Assert.Equal("xlsx", received.Format);
+            Assert.True(received.Report.HasUnsupported);
+            Assert.Equal(new[] { "Orders" }, received.Report.ProtectedSheets);
+            Assert.Equal(5, received.Report.ExternalFormulaCount);
+            Assert.Equal(1, received.Report.ControlCount);
+            Assert.Equal(0, received.Report.OleObjectCount);
+        });
+    }
 }

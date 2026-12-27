@@ -90,3 +90,50 @@ fn redo_deletes_a_row_that_was_edited_before() {
     assert!(e.undo(T + 3.0) && e.undo(T + 4.0) && e.redo(T + 5.0) && e.redo(T + 6.0));
     assert_eq!(e.get_cell_display(0, 4, 0), "below");
 }
+
+#[test]
+fn lazy_crdt_bootstrap_after_xlsx_load_preserves_sync_undo_redo_and_peer_id() {
+    let mut seed = WorkbookEngine::new("en-US");
+    put(&mut seed, 0, 0, "10", T);
+    put(&mut seed, 1, 0, "20", T + 1.0);
+    put(&mut seed, 0, 1, "=SUM(A1:A2)", T + 2.0);
+    let xlsx = seed.save_xlsx_native().unwrap();
+
+    // 1. Read-only collab export BEFORE any local edit must include loaded workbook state.
+    let loaded_ro = WorkbookEngine::load_bytes_native(&xlsx, false).unwrap();
+    let sv = loaded_ro.collab_state_vector();
+    assert!(!sv.is_empty());
+    let delta = loaded_ro
+        .collab_export_delta_native(&StateVector::new().encode())
+        .unwrap();
+    let joined = WorkbookEngine::join_room_native("en-US", 77, &delta, T + 3.0).unwrap();
+    assert_eq!(joined.get_cell_display(0, 0, 0), "10");
+    assert_eq!(joined.get_cell_display(0, 1, 0), "20");
+    assert_eq!(joined.get_cell_display(0, 0, 1), "30");
+    assert_eq!(
+        joined.get_cell_formula(0, 0, 1).as_deref(),
+        Some("=SUM(A1:A2)")
+    );
+
+    // 2. First edit -> undo -> redo on lazily-bootstrapped workbook preserves loaded baseline.
+    let mut loaded_edit = WorkbookEngine::load_bytes_native(&xlsx, false).unwrap();
+    put(&mut loaded_edit, 0, 0, "100", T + 4.0);
+    assert_eq!(loaded_edit.get_cell_display(0, 0, 1), "120");
+    assert!(loaded_edit.undo(T + 5.0));
+    assert_eq!(loaded_edit.get_cell_display(0, 0, 0), "10");
+    assert_eq!(loaded_edit.get_cell_display(0, 0, 1), "30");
+    assert!(loaded_edit.redo(T + 6.0));
+    assert_eq!(loaded_edit.get_cell_display(0, 0, 0), "100");
+    assert_eq!(loaded_edit.get_cell_display(0, 0, 1), "120");
+
+    // 3. Explicit peer id + collab delta exchange after lazy load converges cleanly.
+    let mut p1 = WorkbookEngine::load_bytes_native(&xlsx, false).unwrap();
+    p1.set_collab_peer_id(101);
+    let mut p2 = WorkbookEngine::load_bytes_native(&xlsx, false).unwrap();
+    p2.set_collab_peer_id(202);
+    put(&mut p1, 0, 0, "55", T + 7.0);
+    put(&mut p2, 1, 0, "45", T + 8.0);
+    sync(&mut p1, &mut p2, T + 9.0);
+    assert_eq!(p1.get_cell_display(0, 0, 1), "100");
+    assert_eq!(p2.get_cell_display(0, 0, 1), "100");
+}

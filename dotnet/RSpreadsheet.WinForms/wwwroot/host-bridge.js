@@ -170,6 +170,7 @@ async function tryCreateOptionalWasmBackend(localeId) {
       localeId,
       wasmModule: {
         WorkbookEngine: wasmMod.WorkbookEngine,
+        WorkbookLoadSession: wasmMod.WorkbookLoadSession,
         memory,
       },
       xlsLazyLoader,
@@ -364,6 +365,15 @@ async function bootstrap() {
     if (!ev.detail?.target) return;
     ev.preventDefault();
     postEvent('rs-hyperlink-open', ev.detail);
+  });
+
+  el.addEventListener('rs-save-warning', (ev) => {
+    if (!ev.detail?.report) return;
+    ev.preventDefault();
+    postEvent('rs-save-warning', {
+      report: ev.detail.report,
+      format: ev.detail.format || 'xlsx',
+    });
   });
 
   el.addEventListener('rs-error', (ev) => {
@@ -727,6 +737,21 @@ async function bootstrap() {
             base64: uint8ToBase64(bytes),
             byteLength: bytes.byteLength,
           });
+          return;
+        }
+
+        case 'getUnsupportedContent': {
+          const report = el.getUnsupportedContent?.() ?? {
+            hasUnsupported: false,
+            protectedSheets: [],
+            externalFormulaCount: 0,
+            externalFormulaSheets: [],
+            controlCount: 0,
+            controlSheets: [],
+            oleObjectCount: 0,
+            oleObjectSheets: [],
+          };
+          postResponseOk(requestId, report);
           return;
         }
 

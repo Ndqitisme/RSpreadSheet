@@ -22,7 +22,7 @@ import {
   setDefaultAssetBaseUrl,
   type ViewerPkgGlue,
 } from './wasm-loader.js';
-import { mount, preview } from './viewer.js';
+import { init, mount, preview } from './viewer.js';
 import { createVue2Component, createVue3Component } from './vue-core.js';
 
 // Capture script base URL synchronously before any async callbacks!
@@ -53,6 +53,7 @@ registerViewerPkgLoader(() => Promise.resolve(viewerPkg as unknown as ViewerPkgG
 const Vue2Component = createVue2Component(mount);
 
 const api = {
+  init,
   mount,
   preview,
   initWasm: initViewerWasm,

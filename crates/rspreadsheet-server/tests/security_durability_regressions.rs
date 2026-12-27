@@ -248,6 +248,7 @@ async fn test_reg_01_cross_room_hmac_bypass_and_delayed_hello_expiry_blocked()
         static_dir: None,
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: 0,
+        allowed_origins: Vec::new(),
     };
 
     let server = CollabServer::start(cfg).await?;
@@ -412,6 +413,7 @@ async fn test_reg_02_readonly_credentials_cannot_reset_pin_bruteforce_counter()
         static_dir: None,
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: 0,
+        allowed_origins: Vec::new(),
     };
 
     let server = CollabServer::start(cfg).await?;
@@ -517,6 +519,7 @@ async fn test_reg_03_true_write_ahead_logging_recovers_100_percent_on_retry_afte
         static_dir: None,
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: 0,
+        allowed_origins: Vec::new(),
     };
 
     let server = CollabServer::start(cfg).await?;
@@ -753,6 +756,7 @@ async fn test_reg_04_no_zombie_formula_resurrection_after_compact_wal_and_restar
         static_dir: None,
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: 0,
+        allowed_origins: Vec::new(),
     };
 
     let t0 = unix_now_ms();
@@ -897,6 +901,7 @@ async fn test_reg_05_reject_compacted_watermark_bootstrap_spoofing_and_seq_poiso
         static_dir: None,
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: 0,
+        allowed_origins: Vec::new(),
     };
 
     let t0 = unix_now_ms();
@@ -1126,6 +1131,7 @@ async fn test_reg_06_pre_auth_ws_frame_cap_and_connection_handshake_semaphores()
             ..RateLimitConfig::default()
         },
         save_interval_secs: 0,
+        allowed_origins: Vec::new(),
     };
 
     let server = CollabServer::start(cfg).await?;
@@ -1282,6 +1288,7 @@ async fn test_reg_07_readonly_never_creates_rooms_and_idle_room_lru_eviction_pre
         static_dir: None,
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: 0,
+        allowed_origins: Vec::new(),
     };
 
     let server = CollabServer::start(cfg).await?;
@@ -1463,6 +1470,7 @@ async fn test_reg_08_presence_leaving_true_closes_cleanly_without_error_3002()
         static_dir: None,
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: 0,
+        allowed_origins: Vec::new(),
     };
 
     let server = CollabServer::start(cfg).await?;
@@ -1562,6 +1570,7 @@ async fn test_reg_09_10_wal_lock_nondestructive_limit_autocompact_and_static_iso
         let wal_p = quota_dir.join("qroom.rswal");
         let tight_limits = StorageLimits {
             max_wal_record_bytes: 4096,
+            max_wal_snapshot_bytes: 4096,
             max_wal_file_bytes: 120,
             max_xlsx_file_bytes: 1024 * 1024,
             max_data_dir_bytes: 200,
@@ -1605,6 +1614,7 @@ async fn test_reg_09_10_wal_lock_nondestructive_limit_autocompact_and_static_iso
                 static_dir: None,
                 rate_limits: RateLimitConfig::default(),
                 save_interval_secs: 0,
+                allowed_origins: Vec::new(),
             };
             let s1 = CollabServer::start(cfg1).await?;
             let (mut ws, welcome) =
@@ -1720,6 +1730,7 @@ async fn test_reg_09_10_wal_lock_nondestructive_limit_autocompact_and_static_iso
             static_dir: None,
             rate_limits: RateLimitConfig::default(),
             save_interval_secs: 0,
+            allowed_origins: Vec::new(),
         };
         let lowered_start = CollabServer::start(cfg_lowered).await;
         assert!(
@@ -1757,6 +1768,7 @@ async fn test_reg_09_10_wal_lock_nondestructive_limit_autocompact_and_static_iso
             static_dir: None,
             rate_limits: RateLimitConfig::default(),
             save_interval_secs: 0,
+            allowed_origins: Vec::new(),
         };
         let s3 = CollabServer::start(cfg_restored).await?;
         let wb_rec = s3
@@ -1789,6 +1801,7 @@ async fn test_reg_09_10_wal_lock_nondestructive_limit_autocompact_and_static_iso
             static_dir: None,
             rate_limits: RateLimitConfig::default(),
             save_interval_secs: 0,
+            allowed_origins: Vec::new(),
         };
         let srv = CollabServer::start(cfg_auto).await?;
         let addr = srv.local_addr();
@@ -2064,12 +2077,12 @@ async fn test_reg_11_12_13_minor_hardening_display_name_default_config_and_token
 }
 
 // ============================================================================
-// #14 (Audit #150 Case 1 — MC4): `InsertRows` + `shutdown()` / `autosave` + Restart
+// #14 (Audit #150 Case 1): `InsertRows` + `shutdown()` / `autosave` + Restart
 //     MUST NEVER Duplicate or Shift Live Rows
 // ============================================================================
 
 #[tokio::test]
-async fn test_reg_14_mc4_insert_rows_clean_shutdown_and_autosave_restart_zero_row_duplication()
+async fn test_reg_14_insert_rows_clean_shutdown_and_autosave_restart_zero_row_duplication()
 -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDirGuard::new("reg14-insert-restart")?;
     let t0 = unix_now_ms();
@@ -2100,6 +2113,7 @@ async fn test_reg_14_mc4_insert_rows_clean_shutdown_and_autosave_restart_zero_ro
             static_dir: None,
             rate_limits: RateLimitConfig::default(),
             save_interval_secs: 0,
+            allowed_origins: Vec::new(),
         };
 
         {
@@ -2216,6 +2230,7 @@ async fn test_reg_14_mc4_insert_rows_clean_shutdown_and_autosave_restart_zero_ro
             static_dir: None,
             rate_limits: RateLimitConfig::default(),
             save_interval_secs: save_secs,
+            allowed_origins: Vec::new(),
         };
 
         {
@@ -2360,12 +2375,12 @@ async fn test_reg_14_mc4_insert_rows_clean_shutdown_and_autosave_restart_zero_ro
 }
 
 // ============================================================================
-// #15 (Audit #150 Case 2 — MC4): `DeleteRows` Middle Row + Clean `shutdown()`
+// #15 (Audit #150 Case 2): `DeleteRows` Middle Row + Clean `shutdown()`
 //     + Restart MUST NEVER Delete Surviving Neighbor Rows
 // ============================================================================
 
 #[tokio::test]
-async fn test_reg_15_mc4_delete_middle_row_clean_shutdown_restart_preserves_surviving_rows()
+async fn test_reg_15_delete_middle_row_clean_shutdown_restart_preserves_surviving_rows()
 -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDirGuard::new("reg15-delete-row-survive")?;
     let data_dir = tmp.path().join("wal");
@@ -2409,6 +2424,7 @@ async fn test_reg_15_mc4_delete_middle_row_clean_shutdown_restart_preserves_surv
         static_dir: None,
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: 0,
+        allowed_origins: Vec::new(),
     };
 
     let t0 = unix_now_ms();
@@ -2511,13 +2527,13 @@ async fn test_reg_15_mc4_delete_middle_row_clean_shutdown_restart_preserves_surv
 }
 
 // ============================================================================
-// #16 & #17 (Audit #150 Cases 3a & 3b — MC4/MC5): Baseline Formulas Survive
+// #16 & #17 (Audit #150 Cases 3a & 3b): Baseline Formulas Survive
 //           `InsertRows`, `DeleteRows`, LRU Eviction, `compact_wal` & Restart
 //           Without Loss, Row-Swapping, or Zombie Resurrection
 // ============================================================================
 
 #[tokio::test]
-async fn test_reg_16_mc4_single_baseline_formula_survives_insert_delete_lru_eviction_and_restart()
+async fn test_reg_16_single_baseline_formula_survives_insert_delete_lru_eviction_and_restart()
 -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDirGuard::new("reg16-formula-3a")?;
     let data_dir = tmp.path().join("data");
@@ -2599,6 +2615,7 @@ async fn test_reg_16_mc4_single_baseline_formula_survives_insert_delete_lru_evic
         static_dir: None,
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: 0,
+        allowed_origins: Vec::new(),
     };
 
     let t0 = unix_now_ms();
@@ -2763,7 +2780,7 @@ async fn test_reg_16_mc4_single_baseline_formula_survives_insert_delete_lru_evic
 }
 
 #[tokio::test]
-async fn test_reg_17_mc4_multiple_baseline_formulas_never_swap_or_resurrect_across_eviction_and_restart()
+async fn test_reg_17_multiple_baseline_formulas_never_swap_or_resurrect_across_eviction_and_restart()
 -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDirGuard::new("reg17-formula-3b")?;
     let data_dir = tmp.path().join("data");
@@ -2852,6 +2869,7 @@ async fn test_reg_17_mc4_multiple_baseline_formulas_never_swap_or_resurrect_acro
         static_dir: None,
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: 0,
+        allowed_origins: Vec::new(),
     };
 
     let t0 = unix_now_ms();
@@ -3018,12 +3036,12 @@ async fn test_reg_17_mc4_multiple_baseline_formulas_never_swap_or_resurrect_acro
 }
 
 // ============================================================================
-// #18 (Audit #150 Case 4 — MC5): WAL Compaction Quota Failure in
+// #18 (Audit #150 Case 4): WAL Compaction Quota Failure in
 //     `try_evict_idle_room_for_slot` Refuses Eviction Cleanly Without Corrupting Room
 // ============================================================================
 
 #[tokio::test]
-async fn test_reg_18_mc5_eviction_refuses_cleanly_on_wal_compaction_quota_failure_without_corrupting_room()
+async fn test_reg_18_eviction_refuses_cleanly_on_wal_compaction_quota_failure_without_corrupting_room()
 -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDirGuard::new("reg18-evict-quota")?;
     let data_dir = tmp.path().join("data");
@@ -3072,6 +3090,7 @@ async fn test_reg_18_mc5_eviction_refuses_cleanly_on_wal_compaction_quota_failur
         static_dir: None,
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: 0,
+        allowed_origins: Vec::new(),
     };
 
     let t0 = unix_now_ms();
@@ -3212,6 +3231,7 @@ async fn test_reg_18_mc5_eviction_refuses_cleanly_on_wal_compaction_quota_failur
         static_dir: None,
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: 0,
+        allowed_origins: Vec::new(),
     })
     .await?;
 
@@ -3244,7 +3264,7 @@ async fn test_reg_18_mc5_eviction_refuses_cleanly_on_wal_compaction_quota_failur
 }
 
 // ============================================================================
-// #19 (Audit #161 — MC4): `xf[0]` (`Normal`) Style Preservation + Excel 365
+// #19 (Audit #161): `xf[0]` (`Normal`) Style Preservation + Excel 365
 //     Dynamic Array (`XLDAPR` / `cm="1"` / `<f t="array">`) Preservation Across
 //     PRE-EVICT, POST-EVICT, `compact_wal`, `shutdown()` + Restart, and
 //     Case 5 (`autosave` + trailing op + Crash -> Restart)
@@ -3442,7 +3462,7 @@ fn assert_xlsx_xf0_and_dynamic_arrays(
 }
 
 #[tokio::test]
-async fn test_reg_19_mc4_xf0_normal_style_and_dynamic_array_metadata_survive_eviction_compact_restart_and_crash()
+async fn test_reg_19_xf0_normal_style_and_dynamic_array_metadata_survive_eviction_compact_restart_and_crash()
 -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDirGuard::new("reg19-xf0-dyn-array")?;
     let data_dir = tmp.path().join("data");
@@ -3548,6 +3568,7 @@ async fn test_reg_19_mc4_xf0_normal_style_and_dynamic_array_metadata_survive_evi
         static_dir: None,
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: 0,
+        allowed_origins: Vec::new(),
     };
 
     let t0 = unix_now_ms();
@@ -4027,6 +4048,7 @@ async fn test_reg_104_1_style_table_overflow_65600_ops_no_server_abort_and_wal_r
         static_dir: None,
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: 0,
+        allowed_origins: Vec::new(),
     };
 
     let t0 = unix_now_ms();
@@ -4182,6 +4204,7 @@ async fn test_reg_104_2_concurrent_eviction_and_reopen_no_orphaned_room_or_leake
         static_dir: None,
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: 0,
+        allowed_origins: Vec::new(),
     };
 
     let server = CollabServer::start(cfg).await?;
@@ -4255,6 +4278,7 @@ async fn test_reg_104_3_graceful_shutdown_drains_ws_tasks_and_never_reopens_wal(
         static_dir: None,
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: 0,
+        allowed_origins: Vec::new(),
     };
 
     let server = CollabServer::start(cfg).await?;
@@ -4415,6 +4439,7 @@ async fn test_reg_104_5_ws_origin_check_blocks_cross_origin_cswsh_and_allows_des
             static_dir: None,
             rate_limits: RateLimitConfig::default(),
             save_interval_secs: 0,
+            allowed_origins: Vec::new(),
         };
         let srv = CollabServer::start(cfg).await?;
         let addr = srv.local_addr();
@@ -4504,6 +4529,7 @@ async fn test_reg_104_5_ws_origin_check_blocks_cross_origin_cswsh_and_allows_des
             static_dir: None,
             rate_limits: RateLimitConfig::default(),
             save_interval_secs: 0,
+            allowed_origins: Vec::new(),
         };
         let srv = CollabServer::start(cfg).await?;
         let addr = srv.local_addr();
@@ -4553,5 +4579,276 @@ async fn test_reg_104_5_ws_origin_check_blocks_cross_origin_cswsh_and_allows_des
         srv.shutdown().await?;
     }
 
+    Ok(())
+}
+
+async fn connect_ws_with_host_and_origin(
+    addr: SocketAddr,
+    path: &str,
+    host: &str,
+    origin: Option<&str>,
+) -> Result<WsStream, tokio_tungstenite::tungstenite::Error> {
+    let uri = format!("ws://{addr}{path}");
+    let key = tokio_tungstenite::tungstenite::handshake::client::generate_key();
+    let mut builder = HttpRequest::builder()
+        .method("GET")
+        .uri(&uri)
+        .header("Host", host)
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", key);
+    if let Some(orig) = origin {
+        builder = builder.header("Origin", orig);
+    }
+    let req = match builder.body(()) {
+        Ok(r) => r,
+        Err(e) => return Err(tokio_tungstenite::tungstenite::Error::HttpFormat(e)),
+    };
+    let (ws, _) = tokio_tungstenite::connect_async(req).await?;
+    Ok(ws)
+}
+
+#[tokio::test]
+async fn test_bug2_ws_origin_winforms_and_lan_matrix() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDirGuard::new("bug2-origin-matrix")?;
+    let cfg = ServerConfig {
+        bind_addr: ephemeral_loopback(),
+        auth: AuthConfig {
+            pin: Some("246810".to_string()),
+            ..AuthConfig::default()
+        },
+        rooms: RoomManagerConfig {
+            data_dir: tmp.path().join("wal"),
+            auto_create_rooms: true,
+            ..RoomManagerConfig::default()
+        },
+        static_dir: None,
+        rate_limits: RateLimitConfig::default(),
+        save_interval_secs: 0,
+        allowed_origins: Vec::new(),
+    };
+    let srv = CollabServer::start(cfg).await?;
+    let addr = srv.local_addr();
+
+    // Missing Origin header -> allowed (101)
+    let mut ws_no_origin =
+        connect_ws_with_host_and_origin(addr, "/ws/room1", &addr.to_string(), None).await?;
+    let _ = ws_no_origin.close(None).await;
+
+    // Origin: null -> rejected (403)
+    match connect_ws_with_host_and_origin(addr, "/ws/room1", &addr.to_string(), Some("null")).await
+    {
+        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+            assert_eq!(resp.status().as_u16(), 403, "Origin: null must be 403");
+        }
+        other => return Err(format!("expected 403 for Origin: null, got {other:?}").into()),
+    }
+
+    // Origin: https://evil.example -> rejected (403)
+    match connect_ws_with_host_and_origin(
+        addr,
+        "/ws/room1",
+        &addr.to_string(),
+        Some("https://evil.example"),
+    )
+    .await
+    {
+        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+            assert_eq!(resp.status().as_u16(), 403, "evil.example must be 403");
+        }
+        other => return Err(format!("expected 403 for evil.example, got {other:?}").into()),
+    }
+
+    // Origin: http://maychu:3000 with Host: maychu:8787 -> 403 by default
+    match connect_ws_with_host_and_origin(
+        addr,
+        "/ws/room1",
+        "maychu:8787",
+        Some("http://maychu:3000"),
+    )
+    .await
+    {
+        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+            assert_eq!(
+                resp.status().as_u16(),
+                403,
+                "unconfigured maychu:3000 must be 403"
+            );
+        }
+        other => return Err(format!("expected 403 for unconfigured maychu:3000, got {other:?}").into()),
+    }
+
+    // Origin: http://192.168.1.10:3000 with Host: 192.168.1.20:8787 -> 403 by default
+    match connect_ws_with_host_and_origin(
+        addr,
+        "/ws/room1",
+        "192.168.1.20:8787",
+        Some("http://192.168.1.10:3000"),
+    )
+    .await
+    {
+        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+            assert_eq!(
+                resp.status().as_u16(),
+                403,
+                "unconfigured 192.168.1.10:3000 must be 403"
+            );
+        }
+        other => {
+            return Err(format!(
+                "expected 403 for unconfigured 192.168.1.10:3000, got {other:?}"
+            )
+            .into());
+        }
+    }
+
+    // Origin: https://rspreadsheet.local (WinForms WebView2) -> MUST be allowed (101)
+    let mut ws_winforms = connect_ws_with_host_and_origin(
+        addr,
+        "/ws/room1",
+        &addr.to_string(),
+        Some("https://rspreadsheet.local"),
+    )
+    .await?;
+    send_rsws(
+        &mut ws_winforms,
+        &RswsFrame::ClientHello(ClientHelloFrame {
+            protocol_version: RSWS_PROTOCOL_VERSION,
+            room_id: "room1".to_string(),
+            auth_token_or_pin: "246810".to_string(),
+            state_vector: Vec::new(),
+            display_name: Some("WinFormsClient".to_string()),
+        }),
+    )
+    .await?;
+    match recv_next_rsws(&mut ws_winforms).await? {
+        RswsFrame::ServerWelcome(w) => assert!(w.assigned_peer_id >= 1),
+        other => return Err(format!("expected SERVER_WELCOME for WinForms, got {other:?}").into()),
+    }
+    let _ = ws_winforms.close(None).await;
+
+    // Negative lookalikes of https://rspreadsheet.local MUST stay 403
+    for lookalike in [
+        "http://rspreadsheet.local",
+        "https://rspreadsheet.local:8443",
+        "https://rspreadsheet.local:443",
+        "https://evil-rspreadsheet.local",
+    ] {
+        match connect_ws_with_host_and_origin(addr, "/ws/room1", &addr.to_string(), Some(lookalike))
+            .await
+        {
+            Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+                assert_eq!(
+                    resp.status().as_u16(),
+                    403,
+                    "lookalike origin {lookalike:?} must stay 403"
+                );
+            }
+            other => {
+                return Err(
+                    format!("expected 403 for lookalike {lookalike:?}, got {other:?}").into(),
+                );
+            }
+        }
+    }
+
+    srv.shutdown().await?;
+
+    // Wildcard '*' MUST be rejected at ServerConfig startup
+    let wildcard_err = CollabServer::start(ServerConfig {
+        bind_addr: ephemeral_loopback(),
+        auth: AuthConfig {
+            pin: Some("246810".to_string()),
+            ..AuthConfig::default()
+        },
+        rooms: RoomManagerConfig {
+            data_dir: tmp.path().join("wal-wild"),
+            auto_create_rooms: true,
+            ..RoomManagerConfig::default()
+        },
+        allowed_origins: vec!["*".to_string()],
+        ..ServerConfig::default()
+    })
+    .await;
+    assert!(
+        matches!(wildcard_err, Err(ServerError::InvalidConfig(_))),
+        "wildcard '*' in allowed_origins must fail with InvalidConfig, got {wildcard_err:?}"
+    );
+
+    // Configured --allowed-origin allowlist permits exact scheme+host+port LAN origins
+    let srv_allowed = CollabServer::start(ServerConfig {
+        bind_addr: ephemeral_loopback(),
+        auth: AuthConfig {
+            pin: Some("246810".to_string()),
+            ..AuthConfig::default()
+        },
+        rooms: RoomManagerConfig {
+            data_dir: tmp.path().join("wal-allowed"),
+            auto_create_rooms: true,
+            ..RoomManagerConfig::default()
+        },
+        save_interval_secs: 0,
+        allowed_origins: vec![
+            "http://maychu:3000".to_string(),
+            "http://192.168.1.10:3000".to_string(),
+        ],
+        ..ServerConfig::default()
+    })
+    .await?;
+    let addr2 = srv_allowed.local_addr();
+
+    for (host, origin) in [
+        ("maychu:8787", "http://maychu:3000"),
+        ("192.168.1.20:8787", "http://192.168.1.10:3000"),
+    ] {
+        let mut ws = connect_ws_with_host_and_origin(addr2, "/ws/room1", host, Some(origin)).await?;
+        send_rsws(
+            &mut ws,
+            &RswsFrame::ClientHello(ClientHelloFrame {
+                protocol_version: RSWS_PROTOCOL_VERSION,
+                room_id: "room1".to_string(),
+                auth_token_or_pin: "246810".to_string(),
+                state_vector: Vec::new(),
+                display_name: Some("LanClient".to_string()),
+            }),
+        )
+        .await?;
+        match recv_next_rsws(&mut ws).await? {
+            RswsFrame::ServerWelcome(w) => assert!(w.assigned_peer_id >= 1),
+            other => {
+                return Err(
+                    format!("expected SERVER_WELCOME for allowed {origin:?}, got {other:?}").into(),
+                );
+            }
+        }
+        let _ = ws.close(None).await;
+    }
+
+    // Mismatched scheme/port/host and evil/null origins stay 403 even with allowlist
+    for (host, bad_origin) in [
+        ("maychu:8787", "https://maychu:3000"),
+        ("maychu:8787", "http://maychu:3001"),
+        ("192.168.1.20:8787", "http://192.168.1.10:4000"),
+        ("maychu:8787", "https://evil.example"),
+        ("maychu:8787", "null"),
+    ] {
+        match connect_ws_with_host_and_origin(addr2, "/ws/room1", host, Some(bad_origin)).await {
+            Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+                assert_eq!(
+                    resp.status().as_u16(),
+                    403,
+                    "expected 403 for {bad_origin:?} against {host:?}"
+                );
+            }
+            other => {
+                return Err(
+                    format!("expected 403 for {bad_origin:?}, got {other:?}").into(),
+                );
+            }
+        }
+    }
+
+    srv_allowed.shutdown().await?;
     Ok(())
 }

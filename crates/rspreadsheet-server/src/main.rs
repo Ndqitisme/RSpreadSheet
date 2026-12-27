@@ -17,7 +17,7 @@ use std::process::ExitCode;
 use rspreadsheet_server::{
     AuthConfig, CollabServer, DEFAULT_SAVE_INTERVAL_SECS, FixedRoomConfig, RateLimitConfig,
     RoomManagerConfig, ServerConfig, ServerError, StorageLimits, generate_csprng_pin,
-    validate_room_id,
+    validate_allowed_origin, validate_room_id,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -34,6 +34,7 @@ struct CliOptions {
     hmac_secret: Option<String>,
     static_dir: Option<PathBuf>,
     save_interval_secs: u64,
+    allowed_origins: Vec<String>,
     show_help: bool,
     show_version: bool,
 }
@@ -58,6 +59,7 @@ impl fmt::Debug for CliOptions {
             .field("hmac_secret", &redact_opt(self.hmac_secret.is_some()))
             .field("static_dir", &self.static_dir)
             .field("save_interval_secs", &self.save_interval_secs)
+            .field("allowed_origins", &self.allowed_origins)
             .field("show_help", &self.show_help)
             .field("show_version", &self.show_version)
             .finish()
@@ -78,6 +80,7 @@ impl Default for CliOptions {
             hmac_secret: None,
             static_dir: None,
             save_interval_secs: DEFAULT_SAVE_INTERVAL_SECS,
+            allowed_origins: Vec::new(),
             show_help: false,
             show_version: false,
         }
@@ -104,20 +107,45 @@ fn print_help() {
         "  --hmac-secret <SECRET>        HMAC-SHA256 secret for signed rsws1.* tokens [env: RSPREADSHEET_HMAC_SECRET]\n",
         "  --static-dir <DIR>            Serve static web spreadsheet UI directory [env: RSPREADSHEET_STATIC_DIR]\n",
         "  --save-interval-secs <SECS>   Periodic atomic .xlsx save interval (0 = on exit) [env: RSPREADSHEET_SAVE_INTERVAL_SECS] (default: 30)\n",
+        "  --allowed-origin <ORIGIN>     Allow extra WebSocket browser origin (repeatable, exact scheme://host[:port], no *) [env: RSPREADSHEET_ALLOWED_ORIGINS]\n",
         "  -h, --help                    Print help instructions\n",
         "  -V, --version                 Print version\n"
     );
     let _ = io::stdout().write_all(text.as_bytes());
 }
 
+fn parse_allowed_origins_env(raw: &str) -> Result<Vec<String>, String> {
+    let mut parsed = Vec::new();
+    for entry in raw.split(',') {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let validated = validate_allowed_origin(trimmed)
+            .map_err(|e| format!("invalid RSPREADSHEET_ALLOWED_ORIGINS entry {trimmed:?}: {e}"))?;
+        if !parsed.contains(&validated) {
+            parsed.push(validated);
+        }
+    }
+    Ok(parsed)
+}
+
 fn parse_cli_args<I>(args: I) -> Result<CliOptions, String>
 where
     I: IntoIterator<Item = String>,
 {
+    parse_cli_args_with_env(args, |key| env::var(key).ok())
+}
+
+fn parse_cli_args_with_env<I, F>(args: I, mut get_env: F) -> Result<CliOptions, String>
+where
+    I: IntoIterator<Item = String>,
+    F: FnMut(&str) -> Option<String>,
+{
     let mut opts = CliOptions::default();
 
     // 1. Seed from environment variables first (CLI flags override ENV).
-    if let Ok(v) = env::var("RSPREADSHEET_BIND") {
+    if let Some(v) = get_env("RSPREADSHEET_BIND") {
         let trimmed = v.trim();
         if !trimmed.is_empty() {
             opts.bind = trimmed.parse::<IpAddr>().map_err(|e| {
@@ -125,7 +153,7 @@ where
             })?;
         }
     }
-    if let Ok(v) = env::var("RSPREADSHEET_PORT") {
+    if let Some(v) = get_env("RSPREADSHEET_PORT") {
         let trimmed = v.trim();
         if !trimmed.is_empty() {
             opts.port = trimmed.parse::<u16>().map_err(|e| {
@@ -133,55 +161,55 @@ where
             })?;
         }
     }
-    if let Ok(v) = env::var("RSPREADSHEET_ROOM") {
+    if let Some(v) = get_env("RSPREADSHEET_ROOM") {
         let trimmed = v.trim();
         if !trimmed.is_empty() {
             opts.room = Some(trimmed.to_owned());
         }
     }
-    if let Ok(v) = env::var("RSPREADSHEET_DATA_DIR") {
+    if let Some(v) = get_env("RSPREADSHEET_DATA_DIR") {
         let trimmed = v.trim();
         if !trimmed.is_empty() {
             opts.data_dir = Some(PathBuf::from(trimmed));
         }
     }
-    if let Ok(v) = env::var("RSPREADSHEET_XLSX") {
+    if let Some(v) = get_env("RSPREADSHEET_XLSX") {
         let trimmed = v.trim();
         if !trimmed.is_empty() {
             opts.xlsx = Some(PathBuf::from(trimmed));
         }
     }
-    if let Ok(v) = env::var("RSPREADSHEET_PIN") {
+    if let Some(v) = get_env("RSPREADSHEET_PIN") {
         let trimmed = v.trim();
         if !trimmed.is_empty() {
             opts.pin = Some(trimmed.to_owned());
         }
     }
-    if let Ok(v) = env::var("RSPREADSHEET_TOKEN") {
+    if let Some(v) = get_env("RSPREADSHEET_TOKEN") {
         let trimmed = v.trim();
         if !trimmed.is_empty() {
             opts.token = Some(trimmed.to_owned());
         }
     }
-    if let Ok(v) = env::var("RSPREADSHEET_READ_ONLY_TOKEN") {
+    if let Some(v) = get_env("RSPREADSHEET_READ_ONLY_TOKEN") {
         let trimmed = v.trim();
         if !trimmed.is_empty() {
             opts.read_only_token = Some(trimmed.to_owned());
         }
     }
-    if let Ok(v) = env::var("RSPREADSHEET_HMAC_SECRET") {
+    if let Some(v) = get_env("RSPREADSHEET_HMAC_SECRET") {
         let trimmed = v.trim();
         if !trimmed.is_empty() {
             opts.hmac_secret = Some(trimmed.to_owned());
         }
     }
-    if let Ok(v) = env::var("RSPREADSHEET_STATIC_DIR") {
+    if let Some(v) = get_env("RSPREADSHEET_STATIC_DIR") {
         let trimmed = v.trim();
         if !trimmed.is_empty() {
             opts.static_dir = Some(PathBuf::from(trimmed));
         }
     }
-    if let Ok(v) = env::var("RSPREADSHEET_SAVE_INTERVAL_SECS") {
+    if let Some(v) = get_env("RSPREADSHEET_SAVE_INTERVAL_SECS") {
         let trimmed = v.trim();
         if !trimmed.is_empty() {
             opts.save_interval_secs = trimmed.parse::<u64>().map_err(|e| {
@@ -189,10 +217,27 @@ where
             })?;
         }
     }
+    if let Some(v) = get_env("RSPREADSHEET_ALLOWED_ORIGINS") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            opts.allowed_origins = parse_allowed_origins_env(trimmed)?;
+        }
+    }
 
     // 2. Parse explicit CLI flags.
+    let mut cli_allowed_origins: Vec<String> = Vec::new();
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
+        if let Some(eq_val) = arg.strip_prefix("--allowed-origin=") {
+            let trimmed = eq_val.trim();
+            if trimmed.is_empty() {
+                return Err("missing value after --allowed-origin=".to_string());
+            }
+            let validated = validate_allowed_origin(trimmed)
+                .map_err(|e| format!("invalid --allowed-origin value {trimmed:?}: {e}"))?;
+            cli_allowed_origins.push(validated);
+            continue;
+        }
         match arg.as_str() {
             "-h" | "--help" => {
                 opts.show_help = true;
@@ -244,12 +289,22 @@ where
                     format!("invalid --save-interval-secs value {val:?}: {e}")
                 })?;
             }
+            "--allowed-origin" => {
+                let val = next_value(&mut iter, "--allowed-origin")?;
+                let validated = validate_allowed_origin(&val)
+                    .map_err(|e| format!("invalid --allowed-origin value {val:?}: {e}"))?;
+                cli_allowed_origins.push(validated);
+            }
             unknown => {
                 return Err(format!(
                     "unrecognized argument {unknown:?}; run `rspreadsheet-server --help` for usage"
                 ));
             }
         }
+    }
+
+    if !cli_allowed_origins.is_empty() {
+        opts.allowed_origins = cli_allowed_origins;
     }
 
     Ok(opts)
@@ -298,7 +353,7 @@ fn build_server_config(opts: CliOptions) -> Result<(ServerConfig, String, bool),
         (None, None) => "default".to_string(),
     };
 
-    // Never default persistent storage to %TEMP% (`TD7`).
+    // Never default persistent storage to %TEMP%.
     let data_dir = match (&opts.data_dir, &opts.xlsx) {
         (Some(dir), _) => dir.clone(),
         (None, Some(xlsx_path)) => xlsx_path
@@ -369,6 +424,7 @@ fn build_server_config(opts: CliOptions) -> Result<(ServerConfig, String, bool),
         static_dir: opts.static_dir,
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: opts.save_interval_secs,
+        allowed_origins: opts.allowed_origins,
     };
 
     Ok((cfg, primary_room, auto_generated_pin))
@@ -570,5 +626,50 @@ mod tests {
 
         let token_mode = format_auth_banner_line(None, false, false);
         assert!(token_mode.contains("Bearer / HMAC-SHA256 Token"));
+    }
+
+    #[test]
+    fn cli_allowed_origin_supports_repeat_env_override_and_rejects_wildcard() {
+        let from_env = parse_cli_args_with_env(Vec::<String>::new(), |k| {
+            (k == "RSPREADSHEET_ALLOWED_ORIGINS")
+                .then(|| "http://maychu:3000, http://192.168.1.10:3000".to_string())
+        });
+        assert_eq!(
+            from_env.map(|o| o.allowed_origins),
+            Ok(vec![
+                "http://maychu:3000".to_string(),
+                "http://192.168.1.10:3000".to_string(),
+            ])
+        );
+
+        let from_cli = parse_cli_args_with_env(
+            vec![
+                "--allowed-origin".to_string(),
+                "http://maychu:3000".to_string(),
+                "--allowed-origin=http://192.168.1.10:3000".to_string(),
+            ],
+            |k| {
+                (k == "RSPREADSHEET_ALLOWED_ORIGINS")
+                    .then(|| "https://ignored-by-cli.example".to_string())
+            },
+        );
+        assert_eq!(
+            from_cli.map(|o| o.allowed_origins),
+            Ok(vec![
+                "http://maychu:3000".to_string(),
+                "http://192.168.1.10:3000".to_string(),
+            ])
+        );
+
+        let wildcard_cli = parse_cli_args_with_env(
+            vec!["--allowed-origin".to_string(), "*".to_string()],
+            |_| None,
+        );
+        assert!(wildcard_cli.is_err());
+
+        let wildcard_env = parse_cli_args_with_env(Vec::<String>::new(), |k| {
+            (k == "RSPREADSHEET_ALLOWED_ORIGINS").then(|| "*".to_string())
+        });
+        assert!(wildcard_env.is_err());
     }
 }

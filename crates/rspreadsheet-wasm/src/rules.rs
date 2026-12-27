@@ -759,7 +759,7 @@ impl WorkbookEngine {
 
     #[cfg(feature = "collab")]
     pub(crate) fn next_rule_id(&self, _sheet: &SheetStore) -> RuleId {
-        self.collab.next_rule_id()
+        self.with_collab_readonly(|c| c.next_rule_id())
     }
 
     #[cfg(not(feature = "collab"))]
@@ -772,7 +772,9 @@ impl WorkbookEngine {
     /// Brings `wb` up to date with the edits already made in the current edit group.
     pub(crate) fn sync_edit_group(&mut self) {
         #[cfg(feature = "collab")]
-        self.collab.project_if_stale(&mut self.wb);
+        if self.collab_bootstrapped {
+            self.collab.project_if_stale(&mut self.wb);
+        }
     }
 
     /* ---------------------------------------------------------------- data validation */

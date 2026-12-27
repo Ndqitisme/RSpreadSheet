@@ -627,7 +627,7 @@ export class CanvasViewportRenderer {
     this.defaultBgArgb = cssColorToArgb(this.tokens.cellBg) >>> 0;
     this.themeVersion++;
     this.invalidateGridLayerCache();
-    // Synchronous repaint on theme change guarantees 0 white flash or stale palette frames (GD8, GD9).
+    // Synchronous repaint on theme change guarantees 0 white flash or stale palette frames.
     this.renderNow();
   }
 
@@ -1852,7 +1852,7 @@ export class CanvasViewportRenderer {
     const clearH = Math.max(this.canvas.height, Math.ceil(vh * dpr));
 
     ctx.save();
-    // 1. Base surface clear at identity transform (eliminates HiDPI 1.25x 1px right/bottom seam & Dark Mode white flash — GD9)
+    // 1. Base surface clear at identity transform (eliminates HiDPI 1.25x 1px right/bottom seam & Dark Mode white flash)
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.fillStyle = tokens.cellBg;
     ctx.fillRect(0, 0, clearW, clearH);

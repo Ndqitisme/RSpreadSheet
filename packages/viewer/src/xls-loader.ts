@@ -7,6 +7,18 @@
 import * as xlsPkg from '../../wasm-xls/dist/pkg/rspreadsheet_xls.js';
 import { fetchWasmBinary } from './wasm-loader.js';
 
+declare const __RS_XLS_WASM_GZ__: string | undefined;
+declare const __RS_XLS_WASM_RAW__: string | undefined;
+
+const XLS_WASM_GZ_NAME =
+  typeof __RS_XLS_WASM_GZ__ === 'string' && __RS_XLS_WASM_GZ__.length > 0
+    ? __RS_XLS_WASM_GZ__
+    : 'rspreadsheet_xls_bg.wasm.gz';
+const XLS_WASM_RAW_NAME =
+  typeof __RS_XLS_WASM_RAW__ === 'string' && __RS_XLS_WASM_RAW__.length > 0
+    ? __RS_XLS_WASM_RAW__
+    : 'rspreadsheet_xls_bg.wasm';
+
 let initPromise: Promise<void> | null = null;
 
 async function ensureXlsReady(): Promise<void> {
@@ -14,8 +26,8 @@ async function ensureXlsReady(): Promise<void> {
     initPromise = (async () => {
       const base = new URL('./', import.meta.url).href;
       const bytes = await fetchWasmBinary(
-        `${base}rspreadsheet_xls_bg.wasm.gz`,
-        `${base}rspreadsheet_xls_bg.wasm`,
+        `${base}${XLS_WASM_GZ_NAME}`,
+        `${base}${XLS_WASM_RAW_NAME}`,
       );
       await xlsPkg.default({ module_or_path: bytes });
     })().catch((err) => {

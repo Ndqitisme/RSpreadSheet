@@ -1,6 +1,6 @@
 //! `[MS-XLSX]` OpenXML formula prefix normalizer (`_xlfn.`, `_xlws.`, `_xlpm.`) and stripper.
 //!
-//! Synchronized 100% 1-to-1 with `rspreadsheet-calc::xlfn::openxml_function_prefix` (`B9`):
+//! Synchronized 100% 1-to-1 with `rspreadsheet-calc::xlfn::openxml_function_prefix`:
 //! - On `.xlsx` import, `_xlfn.`, `_xlws.`, and `_xlpm.` prefixes are cleanly removed outside
 //!   string literals (`"..."`), quoted sheet names (`'...'`), and structured table references (`[...]`)
 //!   so users always see clean formulas like `=FILTER(A2:B10, LET(x, B2:B10, x > 5))`.

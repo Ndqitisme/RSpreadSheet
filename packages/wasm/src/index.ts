@@ -8,7 +8,10 @@
  * Licensed under MIT OR Apache-2.0.
  */
 
-import type { WorkbookEngine as RawWorkbookEngine } from './pkg/rspreadsheet_wasm.js';
+import type {
+  WorkbookEngine as RawWorkbookEngine,
+  WorkbookLoadSession as RawWorkbookLoadSession,
+} from './pkg/rspreadsheet_wasm.js';
 
 /** Maximum accepted raw `.xlsx` / `.csv` / CRDT delta buffer size (`128 MiB`). */
 export const MAX_WASM_INPUT_BYTES = 128 * 1024 * 1024;
@@ -31,11 +34,26 @@ export interface WasmWorkbookEngineStatic {
   supported_function_count(): number;
 }
 
+export interface WasmWorkbookLoadSessionInstance {
+  step(maxItems: number): boolean;
+  processed_bytes(): number;
+  total_bytes(): number;
+  progress(): number;
+  phase(): string;
+  finish(): WorkbookEngine;
+  free(): void;
+}
+
+export interface WasmWorkbookLoadSessionStatic {
+  start(bytes: Uint8Array, recalculate?: boolean): WasmWorkbookLoadSessionInstance;
+}
+
 /**
  * Initialized WebAssembly module binding accepted directly by `WasmBackendAdapter` and `host-bridge.js`.
  */
 export interface WasmModuleBinding {
   readonly WorkbookEngine: WasmWorkbookEngineStatic;
+  readonly WorkbookLoadSession?: WasmWorkbookLoadSessionStatic;
   readonly memory: WebAssembly.Memory;
 }
 
@@ -69,6 +87,9 @@ interface RawWasmPkgModule {
     ): RawWorkbookEngine;
     supported_function_count(): number;
     readonly prototype: RawWorkbookEngine;
+  };
+  readonly WorkbookLoadSession?: {
+    start(bytes: Uint8Array, recalculate: boolean): RawWorkbookLoadSession;
   };
 }
 
@@ -302,12 +323,21 @@ export class WorkbookEngine {
     } catch (err) {
       throw handleWasmCallError(err);
     }
+    return WorkbookEngine.#adoptRaw(raw);
+  }
+
+  static #adoptRaw(raw: RawWorkbookEngine): WorkbookEngine {
     pendingRawInstance = raw;
     try {
       return new WorkbookEngine('vi-VN');
     } finally {
       pendingRawInstance = null;
     }
+  }
+
+  /** @internal Wraps a raw `WorkbookEngine` created by `WorkbookLoadSession.finish()`. */
+  static _fromRawForSession(raw: RawWorkbookEngine): WorkbookEngine {
+    return WorkbookEngine.#adoptRaw(raw);
   }
 
   /** Total number of built-in Excel & Excel 365 functions supported by the engine (`313`). */
@@ -324,6 +354,14 @@ export class WorkbookEngine {
 
   save_xlsx(): Uint8Array {
     return this.#call((live) => live.save_xlsx());
+  }
+
+  unsupported_content_json(): string {
+    return this.#call((live) => live.unsupported_content_json());
+  }
+
+  clear_unsupported_content(): void {
+    this.#call((live) => live.clear_unsupported_content());
   }
 
   save_csv(sheetIdx: number, delimiter = 0x2c, utf8Bom = true): Uint8Array {
@@ -604,6 +642,7 @@ export function initWasm(input?: WasmInitInput): Promise<WasmModuleBinding> {
     memory = out.memory;
     const binding: WasmModuleBinding = Object.freeze({
       WorkbookEngine,
+      WorkbookLoadSession,
       get memory(): WebAssembly.Memory {
         return loadedMemory ?? out.memory;
       },
@@ -621,6 +660,123 @@ export function initWasm(input?: WasmInitInput): Promise<WasmModuleBinding> {
 
   initPromise = tracked;
   return tracked;
+}
+
+/**
+ * Incremental, resumable `.xlsx`/`.csv` load session allowing UI loops to step parsing in
+ * bounded slices, emit real byte progress, and stay responsive without freezing the main thread.
+ */
+export class WorkbookLoadSession implements WasmWorkbookLoadSessionInstance {
+  #inner: RawWorkbookLoadSession | null;
+  #generation: number;
+
+  private constructor(raw: RawWorkbookLoadSession, generation: number) {
+    this.#inner = raw;
+    this.#generation = generation;
+  }
+
+  static start(bytes: Uint8Array, recalculate = false): WorkbookLoadSession {
+    assertValidWasmBytes(bytes, 'WorkbookLoadSession.start');
+    const pkg = requireInitializedPkg();
+    if (!pkg.WorkbookLoadSession) {
+      throw new WasmEngineError(
+        'WASM_SESSION_UNSUPPORTED',
+        '[WASM_SESSION_UNSUPPORTED] Phiên bản WASM không hỗ trợ nạp từng phần / WASM build does not expose WorkbookLoadSession.',
+      );
+    }
+    const gen = runtimeGeneration;
+    try {
+      const raw = pkg.WorkbookLoadSession.start(bytes, recalculate);
+      return new WorkbookLoadSession(raw, gen);
+    } catch (err) {
+      throw handleWasmCallError(err);
+    }
+  }
+
+  #requireLive(): RawWorkbookLoadSession {
+    if (this.#inner === null) {
+      throw new WasmEngineError(
+        'WASM_ENGINE_FREED',
+        '[WASM_ENGINE_FREED] Phiên nạp bảng tính đã kết thúc hoặc được giải phóng / WorkbookLoadSession has already been finished or freed.',
+      );
+    }
+    if (this.#generation !== runtimeGeneration) {
+      this.#inner = null;
+      throw new WasmEngineError(
+        'WASM_ENGINE_FREED',
+        '[WASM_ENGINE_FREED] Lõi WebAssembly đã được đặt lại / WebAssembly runtime was reset.',
+      );
+    }
+    return this.#inner;
+  }
+
+  step(maxItems: number): boolean {
+    const live = this.#requireLive();
+    try {
+      return live.step(maxItems);
+    } catch (err) {
+      throw handleWasmCallError(err);
+    }
+  }
+
+  processed_bytes(): number {
+    const live = this.#requireLive();
+    try {
+      return live.processed_bytes();
+    } catch (err) {
+      throw handleWasmCallError(err);
+    }
+  }
+
+  total_bytes(): number {
+    const live = this.#requireLive();
+    try {
+      return live.total_bytes();
+    } catch (err) {
+      throw handleWasmCallError(err);
+    }
+  }
+
+  progress(): number {
+    const live = this.#requireLive();
+    try {
+      return live.progress();
+    } catch (err) {
+      throw handleWasmCallError(err);
+    }
+  }
+
+  phase(): string {
+    const live = this.#requireLive();
+    try {
+      return live.phase();
+    } catch (err) {
+      throw handleWasmCallError(err);
+    }
+  }
+
+  finish(): WorkbookEngine {
+    const live = this.#requireLive();
+    this.#inner = null;
+    try {
+      const rawEngine = live.finish();
+      return WorkbookEngine._fromRawForSession(rawEngine);
+    } catch (err) {
+      throw handleWasmCallError(err);
+    }
+  }
+
+  free(): void {
+    const live = this.#inner;
+    this.#inner = null;
+    if (live !== null && this.#generation === runtimeGeneration) {
+      try {
+        live.free();
+      } catch {
+        // Ignore teardown errors on freed sessions
+      }
+    }
+  }
 }
 
 /**

@@ -276,7 +276,7 @@
   outline-offset: 1px;
 }
 
-/* Mobile touch rule (prevents Safari/iOS auto-zoom on input focus — GD3) */
+/* Mobile touch rule (prevents Safari/iOS auto-zoom on input focus) */
 @media (max-width: 768px) {
   .rs-input,
   [data-rs-root] input,

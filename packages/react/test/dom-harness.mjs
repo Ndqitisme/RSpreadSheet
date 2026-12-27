@@ -502,6 +502,38 @@ export class MockRSpreadsheetElement extends MockHTMLElement {
     return this.backend.saveXlsx();
   }
 
+  getUnsupportedContent() {
+    return (
+      this.backend.getUnsupportedContent?.() ?? {
+        hasUnsupported: false,
+        protectedSheets: [],
+        externalFormulaCount: 0,
+        externalFormulaSheets: [],
+        controlCount: 0,
+        controlSheets: [],
+        oleObjectCount: 0,
+        oleObjectSheets: [],
+      }
+    );
+  }
+
+  clearUnsupportedContent() {
+    this.backend.clearUnsupportedContent?.();
+  }
+
+  async confirmOverwriteSave(options) {
+    const report = this.getUnsupportedContent();
+    if (!report.hasUnsupported) return 'continue';
+    const ev = new globalThis.CustomEvent('rs-save-warning', {
+      detail: { report, format: options?.format ?? 'xlsx' },
+      bubbles: true,
+      composed: true,
+      cancelable: true,
+    });
+    const notCanceled = this.dispatchEvent(ev);
+    return !notCanceled || ev.defaultPrevented ? 'cancel' : 'continue';
+  }
+
   async saveCsv(sheetIdx, delimiter = 0x2c, utf8Bom = true) {
     return this.backend.saveCsv(
       sheetIdx ?? this.backend.getActiveSheetIndex(),

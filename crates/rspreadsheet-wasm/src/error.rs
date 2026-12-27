@@ -6,7 +6,7 @@ use rspreadsheet_calc::ParseError;
 #[cfg(feature = "collab")]
 use rspreadsheet_collab::CollabError;
 use rspreadsheet_model::{EXCEL_MAX_COLS, EXCEL_MAX_ROWS, GridBoundsError, WorkbookError};
-use rspreadsheet_xlsx::{IoError, SpreadsheetFileFormat};
+use rspreadsheet_xlsx::{IoError, OpcError, SpreadsheetFileFormat};
 
 /// Maximum accepted raw input buffer size (`128 MiB`) to protect 32-bit WebAssembly linear memory
 /// against out-of-memory exhaustion from oversized or adversarial payloads.
@@ -19,6 +19,8 @@ pub enum WasmEngineError {
     EmptyInput,
     /// Input payload exceeds [`MAX_WASM_INPUT_BYTES`] (`128 MiB`).
     InputTooLarge { size: usize, max: usize },
+    /// Unpacked XML or buffered archive size exceeds safe decompression budget.
+    DecompressionLimitExceeded { limit_bytes: usize },
     /// Legacy `.xls` (OLE2 Compound File Binary `D0 CF 11 E0 A1 B1 1A E1`) detected;
     /// callers should delegate to lazy-loaded `@rspreadsheet/wasm-xls`.
     LegacyXlsDetected,
@@ -79,6 +81,7 @@ impl WasmEngineError {
         match self {
             Self::EmptyInput => "WASM_EMPTY_INPUT",
             Self::InputTooLarge { .. } => "WASM_INPUT_TOO_LARGE",
+            Self::DecompressionLimitExceeded { .. } => "WASM_DECOMPRESSION_LIMIT",
             Self::LegacyXlsDetected => "WASM_LEGACY_XLS",
             Self::EncryptedWorkbook => "WASM_ENCRYPTED",
             Self::SheetOutOfRange { .. } => "WASM_SHEET_OUT_OF_RANGE",
@@ -120,6 +123,13 @@ impl fmt::Display for WasmEngineError {
                 f,
                 "[{code}] Kích thước tệp ({size} byte) vượt giới hạn bộ nhớ an toàn WASM ({max} byte = 128 MiB) / Input size ({size} bytes) exceeds safe WASM memory limit ({max} bytes)."
             ),
+            Self::DecompressionLimitExceeded { limit_bytes } => {
+                let limit_mib = (*limit_bytes as f64) / (1024.0 * 1024.0);
+                write!(
+                    f,
+                    "[{code}] Dữ liệu giải nén vượt quá giới hạn an toàn ({limit_mib:.0} MiB). Tách bảng tính hoặc xóa các trang tính/dòng trống, sau đó mở lại / Unpacked spreadsheet data exceeds the safe memory limit ({limit_mib:.0} MiB). Split the workbook or remove unused sheets/rows and try again."
+                )
+            }
             Self::LegacyXlsDetected => write!(
                 f,
                 "[{code}] Phát hiện tệp Excel .xls cổ điển (OLE2 BIFF8); hãy chuyển qua mô-đun tải lười @rspreadsheet/wasm-xls / Legacy OLE2 .xls detected; route through @rspreadsheet/wasm-xls."
@@ -255,6 +265,9 @@ impl From<IoError> for WasmEngineError {
                 detected: SpreadsheetFileFormat::Xls,
                 ..
             } => Self::LegacyXlsDetected,
+            IoError::Zip(OpcError::DecompressionLimitExceeded { limit_bytes, .. }) => {
+                Self::DecompressionLimitExceeded { limit_bytes }
+            }
             other => Self::Io(other.to_string()),
         }
     }

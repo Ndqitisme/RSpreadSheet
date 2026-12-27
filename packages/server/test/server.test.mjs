@@ -83,6 +83,7 @@ test('buildServerArgs maps non-secret options to exact Rust CLI flags and keeps 
     xlsx: '/var/lib/rspreadsheet/budget.xlsx',
     staticDir: '/srv/rspreadsheet-ui',
     saveIntervalSecs: 45,
+    allowedOrigins: ['http://maychu:3000', 'http://192.168.1.10:3000'],
     pin: '482910',
     token: 'super-secret-rw-token',
     readOnlyToken: 'super-secret-ro-token',
@@ -105,6 +106,10 @@ test('buildServerArgs maps non-secret options to exact Rust CLI flags and keeps 
     '/srv/rspreadsheet-ui',
     '--save-interval-secs',
     '45',
+    '--allowed-origin',
+    'http://maychu:3000',
+    '--allowed-origin',
+    'http://192.168.1.10:3000',
   ]);
 
   // Verify zero secret flags or secret values leak into argv.
@@ -148,6 +153,33 @@ test('buildServerArgs and buildServerEnv enforce strict boundary validation', ()
   assert.doesNotThrow(() => buildServerArgs({ saveIntervalSecs: 0 }));
   assert.throws(() => buildServerArgs({ saveIntervalSecs: -1 }), RangeError);
   assert.throws(() => buildServerArgs({ saveIntervalSecs: 1.25 }), RangeError);
+
+  // allowedOrigins validation (exact scheme://host[:port], no wildcard *)
+  assert.doesNotThrow(() =>
+    buildServerArgs({
+      allowedOrigins: ['http://maychu:3000', 'https://app.corp.local', 'http://[::1]:3000'],
+    }),
+  );
+  for (const badOrigin of [
+    '',
+    '   ',
+    '*',
+    'http://*',
+    'https://*.corp.local',
+    'maychu:3000',
+    'ws://maychu:3000',
+    'http://maychu:3000/path',
+    'http://maychu:3000?a=1',
+    'http://user@maychu:3000',
+    'http://maychu:0',
+    'http://maychu:70000',
+  ]) {
+    assert.throws(
+      () => buildServerArgs({ allowedOrigins: [badOrigin] }),
+      RangeError,
+      `Expected allowedOrigins=[${JSON.stringify(badOrigin)}] to throw RangeError`,
+    );
+  }
 
   // Bind IP validation (IPv4 & IPv6)
   assert.doesNotThrow(() => buildServerArgs({ bind: '0.0.0.0' }));
@@ -274,6 +306,8 @@ test('CLI handles --help and --version cleanly', async () => {
   assert.equal(helpRes.exitCode, 0);
   assert.match(helpRes.stdout, /--bind <IP>/);
   assert.match(helpRes.stdout, /--save-interval-secs <SECS>/);
+  assert.match(helpRes.stdout, /--allowed-origin <ORIGIN>/);
+  assert.match(helpRes.stdout, /RSPREADSHEET_ALLOWED_ORIGINS/);
   assert.match(helpRes.stdout, /RSPREADSHEET_PIN/);
   assert.match(helpRes.stdout, /RSPREADSHEET_HMAC_SECRET/);
 });
@@ -653,5 +687,167 @@ test('regression #48 #4: whitespace hmacSecret option is rejected and whitespace
   } finally {
     if (handle !== null) await handle.stop(3_000);
     rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+function rawWsUpgrade(port, path, host, origin) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const headers = {
+      Host: host,
+      Connection: 'Upgrade',
+      Upgrade: 'websocket',
+      'Sec-WebSocket-Version': '13',
+      'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==',
+    };
+    if (origin !== undefined) {
+      headers.Origin = origin;
+    }
+    const req = httpRequest(
+      {
+        host: '127.0.0.1',
+        port,
+        path,
+        method: 'GET',
+        headers,
+        timeout: 3_000,
+      },
+      (res) => {
+        res.resume();
+        resolvePromise(res.statusCode ?? 0);
+      },
+    );
+    req.on('upgrade', (res, socket) => {
+      socket.destroy();
+      resolvePromise(res.statusCode ?? 101);
+    });
+    req.on('timeout', () => req.destroy(new Error('WS upgrade timed out')));
+    req.on('error', rejectPromise);
+    req.end();
+  });
+}
+
+test('integration: Bug 2 allowedOrigins, built-in https://rspreadsheet.local, env var, wildcard rejection, and stderr log', async (t) => {
+  let binaryPath;
+  try {
+    binaryPath = resolveServerBinaryPath();
+  } catch {
+    t.skip('Native rspreadsheet-server binary not present in workspace target/');
+    return;
+  }
+
+  // 1. CLI --allowed-origin via startRSpreadsheetServer({ allowedOrigins })
+  const dataDir1 = mkdtempSync(join(tmpdir(), 'rspreadsheet-origin-cli-'));
+  const stderrLines1 = [];
+  let handle1 = null;
+  try {
+    handle1 = await startRSpreadsheetServer({
+      binaryPath,
+      bind: '127.0.0.1',
+      port: 0,
+      room: 'origin-room',
+      dataDir: dataDir1,
+      pin: '246810',
+      saveIntervalSecs: 0,
+      allowedOrigins: ['http://maychu:3000', 'http://192.168.1.10:3000'],
+      startupTimeoutMs: 10_000,
+      onStderr: (line) => stderrLines1.push(line),
+    });
+
+    assert.equal(
+      await rawWsUpgrade(handle1.port, '/ws/origin-room', `127.0.0.1:${handle1.port}`, 'https://rspreadsheet.local'),
+      101,
+    );
+    assert.equal(
+      await rawWsUpgrade(handle1.port, '/ws/origin-room', 'maychu:8787', 'http://maychu:3000'),
+      101,
+    );
+    assert.equal(
+      await rawWsUpgrade(handle1.port, '/ws/origin-room', '192.168.1.20:8787', 'http://192.168.1.10:3000'),
+      101,
+    );
+    assert.equal(
+      await rawWsUpgrade(handle1.port, '/ws/origin-room', `127.0.0.1:${handle1.port}`, undefined),
+      101,
+    );
+    assert.equal(
+      await rawWsUpgrade(handle1.port, '/ws/origin-room', `127.0.0.1:${handle1.port}`, 'null'),
+      403,
+    );
+    assert.equal(
+      await rawWsUpgrade(handle1.port, '/ws/origin-room', `127.0.0.1:${handle1.port}`, 'https://evil.example'),
+      403,
+    );
+
+    // Wait briefly for stderr pipe flush, then confirm server logged blocked Origin & allow hint.
+    await new Promise((r) => setTimeout(r, 100));
+    const joinedStderr = stderrLines1.join('\n');
+    assert.match(joinedStderr, /https:\/\/evil\.example/);
+    assert.match(joinedStderr, /--allowed-origin/);
+
+    await handle1.stop(5_000);
+    handle1 = null;
+  } finally {
+    if (handle1 !== null) await handle1.stop(3_000);
+    rmSync(dataDir1, { recursive: true, force: true });
+  }
+
+  // 2. RSPREADSHEET_ALLOWED_ORIGINS environment variable
+  const dataDir2 = mkdtempSync(join(tmpdir(), 'rspreadsheet-origin-env-'));
+  let handle2 = null;
+  try {
+    handle2 = await startRSpreadsheetServer({
+      binaryPath,
+      bind: '127.0.0.1',
+      port: 0,
+      room: 'origin-env',
+      dataDir: dataDir2,
+      pin: '246810',
+      saveIntervalSecs: 0,
+      env: {
+        [SERVER_ENV_VARS.ALLOWED_ORIGINS]: 'http://maychu:3000, http://192.168.1.10:3000',
+      },
+      startupTimeoutMs: 10_000,
+    });
+
+    assert.equal(
+      await rawWsUpgrade(handle2.port, '/ws/origin-env', 'maychu:8787', 'http://maychu:3000'),
+      101,
+    );
+    assert.equal(
+      await rawWsUpgrade(handle2.port, '/ws/origin-env', '192.168.1.20:8787', 'http://192.168.1.10:3000'),
+      101,
+    );
+    assert.equal(
+      await rawWsUpgrade(handle2.port, '/ws/origin-env', 'maychu:8787', 'https://evil.example'),
+      403,
+    );
+
+    await handle2.stop(5_000);
+    handle2 = null;
+  } finally {
+    if (handle2 !== null) await handle2.stop(3_000);
+    rmSync(dataDir2, { recursive: true, force: true });
+  }
+
+  // 3. Wildcard '*' in RSPREADSHEET_ALLOWED_ORIGINS MUST fail startup cleanly
+  const dataDir3 = mkdtempSync(join(tmpdir(), 'rspreadsheet-origin-wild-'));
+  try {
+    await assert.rejects(
+      () =>
+        startRSpreadsheetServer({
+          binaryPath,
+          bind: '127.0.0.1',
+          port: 0,
+          room: 'origin-wild',
+          dataDir: dataDir3,
+          pin: '246810',
+          saveIntervalSecs: 0,
+          env: { [SERVER_ENV_VARS.ALLOWED_ORIGINS]: '*' },
+          startupTimeoutMs: 5_000,
+        }),
+      /exited prematurely during startup/i,
+    );
+  } finally {
+    rmSync(dataDir3, { recursive: true, force: true });
   }
 });

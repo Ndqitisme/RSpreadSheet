@@ -20,7 +20,7 @@
 //! - `0x7F ERROR_FRAME`:
 //!   `[tag: u8][error_code: u16][reason: u16str]`
 //!
-//! Hard invariant (`MC5`): Any frame exceeding [`MAX_RSWS_FRAME_BYTES`] (`16 MiB`) is rejected as a
+//! Hard invariant: Any frame exceeding [`MAX_RSWS_FRAME_BYTES`] (`16 MiB`) is rejected as a
 //! whole with [`RswsErrorKind::FrameTooLarge`] — never silently truncated.
 
 use std::fmt;
@@ -112,6 +112,8 @@ pub mod rsws_error_code {
     pub const FORBIDDEN_WRITE: u16 = 2004;
     pub const RATE_LIMITED: u16 = 3001;
     pub const SERVER_BUSY: u16 = 3002;
+    /// Server failed to persist the room's `.xlsx` workbook to disk (non-fatal room notice).
+    pub const SAVE_FAILED: u16 = 4001;
     pub const INTERNAL_ERROR: u16 = 5000;
 }
 

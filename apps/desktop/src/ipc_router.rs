@@ -36,13 +36,15 @@ pub struct IpcRequest {
     pub params: Value,
 }
 
-/// Structured, actionable error payload returned to JavaScript (`B8`).
+/// Structured, actionable error payload returned to JavaScript.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IpcErrorPayload {
     pub code: String,
     pub message: String,
     pub retryable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
 }
 
 /// Outgoing JSON-RPC response envelope sent back to JavaScript.
@@ -76,6 +78,16 @@ impl IpcResponse {
         message: impl Into<String>,
         retryable: bool,
     ) -> Self {
+        Self::err_with_details(request_id, code, message, retryable, None)
+    }
+
+    pub fn err_with_details(
+        request_id: impl Into<String>,
+        code: impl Into<String>,
+        message: impl Into<String>,
+        retryable: bool,
+        details: Option<Value>,
+    ) -> Self {
         Self {
             msg_type: "response".to_string(),
             request_id: request_id.into(),
@@ -85,8 +97,41 @@ impl IpcResponse {
                 code: code.into(),
                 message: message.into(),
                 retryable,
+                details,
             }),
         }
+    }
+}
+
+/// Maps a [`DocumentError`] to its stable machine-readable error code and optional structured
+/// numeric metadata (`actualBytes`, `maxBytes`) so the UI formats clean localized diagnostics
+/// across `vi-VN`, `en-US`, and `zh-CN` without ever exposing raw English error strings.
+pub fn document_error_code_and_details(err: &DocumentError) -> (&'static str, Option<Value>) {
+    match err {
+        DocumentError::ForbiddenTempDirectory { .. } => ("FORBIDDEN_TEMP_DIR", None),
+        DocumentError::MissingAppDataEnv => ("MISSING_APPDATA_ENV", None),
+        DocumentError::TabNotFound(_) => ("TAB_NOT_FOUND", None),
+        DocumentError::SaveAsRequired { .. } => ("SAVE_AS_REQUIRED", None),
+        DocumentError::Io { .. } => ("FILE_IO_ERROR", None),
+        DocumentError::FileTooLarge {
+            actual_bytes,
+            max_bytes,
+            ..
+        } => (
+            "FILE_TOO_LARGE",
+            Some(json!({
+                "actualBytes": actual_bytes,
+                "maxBytes": max_bytes,
+            })),
+        ),
+        DocumentError::DecompressionLimitExceeded { limit_bytes, .. } => (
+            "DECOMPRESSION_LIMIT_EXCEEDED",
+            Some(json!({
+                "maxBytes": limit_bytes,
+            })),
+        ),
+        DocumentError::Format { .. } => ("SPREADSHEET_FORMAT_ERROR", None),
+        DocumentError::CorruptRecovery { .. } => ("CORRUPT_RECOVERY", None),
     }
 }
 
@@ -104,6 +149,8 @@ pub enum HostSideEffect {
     CloseSharedBuffer { transfer_id: String },
     /// Show native Win32 multi-file Open dialog on the UI thread.
     OpenFileDialog { request_id: String },
+    /// Prepare and open a single filesystem path off the UI thread (`spawn_blocking`).
+    OpenFilePathAsync { request_id: String, path: PathBuf },
     /// Show native Win32 Save As dialog on the UI thread.
     SaveFileDialog {
         request_id: String,
@@ -142,7 +189,7 @@ pub struct IpcDispatchOutcome {
 }
 
 impl IpcDispatchOutcome {
-    fn respond(resp: IpcResponse) -> Self {
+    pub(crate) fn respond(resp: IpcResponse) -> Self {
         Self {
             immediate_response: Some(resp),
             side_effect: None,
@@ -421,6 +468,10 @@ pub struct IpcRouter {
     /// When `true` (Windows WebView2 runtime), large workbook bytes are delivered via `SharedBuffer`;
     /// when `false` (headless tests / non-Windows fallback), inline Base64 is also included.
     pub use_shared_buffer_transport: bool,
+    /// When `true` (live Desktop GUI host), `"file.openPath"` delegates disk I/O and conversion
+    /// onto `tokio_handle().spawn_blocking` via [`HostSideEffect::OpenFilePathAsync`] so the UI
+    /// thread never stalls; headless tests keep it `false` for synchronous dispatch.
+    pub async_file_open: bool,
     tokio_rt: tokio::runtime::Runtime,
     /// Per-launch cryptographically random bearer token guarding binary custom-protocol IPC (`X-RS-IPC-Token`).
     ipc_token: String,
@@ -432,7 +483,7 @@ pub struct IpcRouter {
 }
 
 impl IpcRouter {
-    /// Creates a new [`IpcRouter`] rooted at `app_data_dir` (validated against `%TEMP%` per `TD7`).
+    /// Creates a new [`IpcRouter`] rooted at `app_data_dir` (validated against `%TEMP%`).
     pub fn new(
         app_data_dir: &Path,
         static_ui_dir: Option<PathBuf>,
@@ -455,6 +506,7 @@ impl IpcRouter {
             ui_theme: ActiveUiTheme::Light,
             static_ui_dir,
             use_shared_buffer_transport,
+            async_file_open: false,
             tokio_rt,
             ipc_token: generate_random_ipc_token(),
             recovery_queue: RecoveryWriteQueue::new(),
@@ -926,6 +978,12 @@ impl IpcRouter {
                 let Some(path_str) = req.params.get("path").and_then(Value::as_str) else {
                     return missing_param_outcome(rid, "path");
                 };
+                if self.async_file_open {
+                    return IpcDispatchOutcome::defer_to_host(HostSideEffect::OpenFilePathAsync {
+                        request_id: rid,
+                        path: PathBuf::from(path_str),
+                    });
+                }
                 match self.docs.open_file(Path::new(path_str)) {
                     Ok(opened) => self.build_opened_tab_outcome(rid, opened),
                     Err(err) => self.map_doc_error(rid, err),
@@ -1546,17 +1604,31 @@ impl IpcRouter {
         }
     }
 
+    pub fn build_opened_tab_outcome_for_host(
+        &self,
+        request_id: String,
+        opened: OpenedTabPayload,
+    ) -> IpcDispatchOutcome {
+        self.build_opened_tab_outcome(request_id, opened)
+    }
+
+    pub fn map_doc_error_for_host(
+        &self,
+        request_id: String,
+        err: DocumentError,
+    ) -> IpcDispatchOutcome {
+        self.map_doc_error(request_id, err)
+    }
+
     fn map_doc_error(&self, request_id: String, err: DocumentError) -> IpcDispatchOutcome {
-        let code = match err {
-            DocumentError::ForbiddenTempDirectory { .. } => "FORBIDDEN_TEMP_DIR",
-            DocumentError::MissingAppDataEnv => "MISSING_APPDATA_ENV",
-            DocumentError::TabNotFound(_) => "TAB_NOT_FOUND",
-            DocumentError::SaveAsRequired { .. } => "SAVE_AS_REQUIRED",
-            DocumentError::Io { .. } => "FILE_IO_ERROR",
-            DocumentError::Format { .. } => "SPREADSHEET_FORMAT_ERROR",
-            DocumentError::CorruptRecovery { .. } => "CORRUPT_RECOVERY",
-        };
-        IpcDispatchOutcome::respond(IpcResponse::err(request_id, code, err.to_string(), false))
+        let (code, details) = document_error_code_and_details(&err);
+        IpcDispatchOutcome::respond(IpcResponse::err_with_details(
+            request_id,
+            code,
+            err.to_string(),
+            false,
+            details,
+        ))
     }
 }
 

@@ -17,6 +17,7 @@ import type {
   ViewerError,
   ViewerErrorCode,
   ViewerEventMap,
+  ViewerInitOptions,
   ViewerInstance,
   ViewerLocale,
   ViewerOptions,
@@ -47,7 +48,7 @@ import { writeClipboardPayload, type ClipboardPayload } from './clipboard-http.j
 
 const STYLE_ID = 'rspreadsheet-viewer-styles';
 const VIEWER_CSS = `
-.rsv-root{position:relative;display:flex;flex-direction:column;width:100%;height:100%;min-height:160px;overflow:hidden;box-sizing:border-box;font-family:'Inter','Be Vietnam Pro','Segoe UI',system-ui,-apple-system,'Microsoft YaHei UI','PingFang SC','Noto Sans SC',sans-serif;font-size:12px;user-select:none;-webkit-user-select:none;outline:none;background:#FAF8F5;color:#22252A}
+.rsv-root{position:relative;display:flex;flex-direction:column;width:100%;height:100%;min-height:160px;overflow:hidden;box-sizing:border-box;font-family:'Inter','Be Vietnam Pro','Segoe UI',system-ui,-apple-system,'Microsoft YaHei UI','PingFang SC','Noto Sans SC',sans-serif;font-size:12px;line-height:1.4;text-align:left;letter-spacing:normal;user-select:none;-webkit-user-select:none;outline:none;background:#FAF8F5;color:#22252A}
 .rsv-root *{box-sizing:border-box}
 .rsv-root[data-theme="dark"]{background:#221F1C;color:#EDE9E4}
 .rsv-stage{position:relative;flex:1 1 auto;min-height:0;overflow:hidden}
@@ -1207,9 +1208,8 @@ export function mount(
   if (typeof ResizeObserver === 'function') {
     resizeObserver = new ResizeObserver(() => scheduleRender());
     resizeObserver.observe(stage);
-  } else {
-    listen(window, 'resize', () => scheduleRender());
   }
+  listen(window, 'resize', () => scheduleRender());
 
   function setLocale(next: ViewerLocale): void {
     locale = resolveViewerLocale(next);
@@ -1242,6 +1242,7 @@ export function mount(
 
   return {
     load,
+    preview: load,
     setLocale,
     setTheme,
     setZoom,
@@ -1288,6 +1289,18 @@ export function mount(
       listeners.sheetChange.clear();
     },
   };
+}
+
+/**
+ * Drop-in `jsPreviewExcel.init(container, options)` compatible factory: mounts the viewer in
+ * `container` (ignoring unknown legacy options such as `showContextmenu`) and returns an instance
+ * exposing `.preview(source)`, `.load(source)`, and `.destroy()`.
+ */
+export function init(
+  container: string | HTMLElement,
+  options: ViewerInitOptions = {},
+): ViewerInstance {
+  return mount(container, options);
 }
 
 /**

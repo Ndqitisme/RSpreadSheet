@@ -700,7 +700,7 @@ test('RSWS v1 round-trips all 6 frame types accurately (little-endian + Unicode)
 });
 
 /* ============================================================================
- * 2. 16 MiB Hard Ceiling (MC5 — Reject Whole Frame, Never Truncate)
+ * 2. 16 MiB Hard Ceiling (Reject Whole Frame, Never Truncate)
  * ============================================================================ */
 
 test('RSWS v1 enforces strict 16 MiB ceiling: accepts exact 16 MiB, rejects 16 MiB + 1 byte without truncation', () => {
@@ -1313,7 +1313,7 @@ test('FORBIDDEN_WRITE, oversized sendDelta (>16 MiB), and Bearer auth formatting
   await client.connect(new Uint8Array(0));
   assert.equal(broker.receivedHelloFrames[0].authTokenOrPin, 'Bearer secret-jwt-token');
 
-  // Oversized delta > 16 MiB rejected BEFORE entering OfflineOpStore (MC5).
+  // Oversized delta > 16 MiB rejected BEFORE entering OfflineOpStore.
   await assert.rejects(
     () => client.sendDelta(new Uint8Array(MAX_RSWS_FRAME_BYTES)),
     (err) => err instanceof RswsProtocolError && err.code === 'FRAME_TOO_LARGE',
@@ -1343,7 +1343,7 @@ test('FORBIDDEN_WRITE, oversized sendDelta (>16 MiB), and Bearer auth formatting
   await store.close();
 });
 
-test('Mid-send WebSocket throw preserves delta in OfflineOpStore (MC5) and replays after reconnect', async () => {
+test('Mid-send WebSocket throw preserves delta in OfflineOpStore and replays after reconnect', async () => {
   const broker = new MockLanBroker();
   let lastSocket = null;
   const baseFactory = broker.createWebSocketFactory();
@@ -1657,7 +1657,7 @@ test('Handshake timeout, disconnect during connect, invalid config, and bad deco
  * 10. Regression Suite for Round 1 Audit Findings (N1..N5, V1..V3, H1..H3)
  * ============================================================================ */
 
-test('[N1 · MC5] ERROR_FRAME + ACK_CHECKPOINT interleaving & unattributed ACKs never delete rejected/unconfirmed ops', async (t) => {
+test('[N1] ERROR_FRAME + ACK_CHECKPOINT interleaving & unattributed ACKs never delete rejected/unconfirmed ops', async (t) => {
   const sockets = [];
   const wsFactory = () => {
     const ws = {
@@ -3134,4 +3134,87 @@ test('Regression #48 #6: non-binary text frame or CLIENT_HELLO before SERVER_WEL
   assert.equal(helloErrors[0].retryable, false);
   assert.ok(!helloStates.includes('reconnecting'));
 });
+
+test('Bug 3: RswsErrorCode.SaveFailed (4001) surfaces non-retryable room error without disconnecting', async (t) => {
+  assert.equal(RswsErrorCode.SaveFailed, 4001);
+  assert.equal(isRetryableRswsErrorCode(RswsErrorCode.SaveFailed), false);
+
+  const wire = encodeRswsFrame({
+    type: RswsFrameType.ErrorFrame,
+    errorCode: RswsErrorCode.SaveFailed,
+    reason: 'Failed to save workbook .xlsx for room "budget": disk full',
+  });
+  const decoded = decodeRswsFrame(wire);
+  assert.equal(decoded.type, RswsFrameType.ErrorFrame);
+  assert.equal(decoded.errorCode, RswsErrorCode.SaveFailed);
+
+  const sockets = [];
+  const client = new LanCollabClient(
+    {
+      endpointUrl: 'ws://127.0.0.1:8787/ws/budget',
+      roomId: 'budget',
+      displayName: 'Analyst',
+      reconnect: { enabled: false },
+    },
+    {
+      webSocketFactory: (url) => {
+        const sock = {
+          url,
+          readyState: 0,
+          binaryType: 'arraybuffer',
+          onopen: null,
+          onmessage: null,
+          onerror: null,
+          onclose: null,
+          sent: [],
+          send(data) {
+            this.sent.push(data);
+          },
+          close() {
+            this.readyState = 3;
+            this.onclose?.({ code: 1000, reason: '', wasClean: true });
+          },
+        };
+        sockets.push(sock);
+        return sock;
+      },
+    },
+  );
+  t.after(async () => {
+    await client.dispose();
+  });
+
+  const errors = [];
+  client.subscribe({
+    onError: (err) => errors.push(err),
+  });
+
+  const connectPromise = client.connect(new Uint8Array(0));
+  const sock = sockets[0];
+  sock.readyState = 1;
+  sock.onopen?.({ type: 'open' });
+  sock.onmessage?.({
+    data: encodeRswsFrame({
+      type: RswsFrameType.ServerWelcome,
+      assignedPeerId: 7,
+      colorSlot: 1,
+      missingDelta: new Uint8Array(0),
+      activePeers: [],
+    }),
+  });
+  await connectPromise;
+  assert.equal(client.state, 'connected');
+
+  const sentBefore = sock.sent.length;
+  sock.onmessage?.({ data: wire });
+  await waitMs(30);
+
+  assert.equal(client.state, 'connected', 'SaveFailed must keep the room session connected');
+  assert.equal(sock.sent.length, sentBefore, 'SaveFailed must not trigger spurious OP_DELTA resend');
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0].code, RswsErrorCode.SaveFailed);
+  assert.equal(errors[0].retryable, false);
+  assert.match(errors[0].message, /disk full/);
+});
+
 

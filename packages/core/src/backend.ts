@@ -798,6 +798,108 @@ export function hasCellDecorators(registry: PluginRegistry | null | undefined): 
   return registry.list().some((plugin) => plugin.kind === 'cell-decorator');
 }
 
+export interface LoadProgressInfo {
+  readonly progress: number;
+  readonly processedBytes: number;
+  readonly totalBytes: number;
+  readonly phase: string;
+}
+
+export interface LoadBytesOptions {
+  readonly onProgress?: (info: LoadProgressInfo) => void;
+}
+
+/**
+ * Summary of `.xlsx` worksheet features detected on open that are not preserved when saving back
+ * to `.xlsx` (`sheetProtection`, external workbook formulas, `<controls>`, `<oleObjects>`).
+ */
+export interface UnsupportedContentReport {
+  readonly hasUnsupported: boolean;
+  readonly protectedSheets: readonly string[];
+  readonly externalFormulaCount: number;
+  readonly externalFormulaSheets: readonly string[];
+  readonly controlCount: number;
+  readonly controlSheets: readonly string[];
+  readonly oleObjectCount: number;
+  readonly oleObjectSheets: readonly string[];
+}
+
+export const EMPTY_UNSUPPORTED_CONTENT_REPORT: UnsupportedContentReport = Object.freeze({
+  hasUnsupported: false,
+  protectedSheets: Object.freeze([]),
+  externalFormulaCount: 0,
+  externalFormulaSheets: Object.freeze([]),
+  controlCount: 0,
+  controlSheets: Object.freeze([]),
+  oleObjectCount: 0,
+  oleObjectSheets: Object.freeze([]),
+});
+
+export function normalizeUnsupportedContentReport(raw: unknown): UnsupportedContentReport {
+  if (!raw || typeof raw !== 'object') {
+    return EMPTY_UNSUPPORTED_CONTENT_REPORT;
+  }
+  const obj = raw as Record<string, unknown>;
+  const toSheetList = (v: unknown): readonly string[] =>
+    Array.isArray(v) ? v.filter((s): s is string => typeof s === 'string' && s.length > 0) : [];
+  const toCount = (v: unknown): number =>
+    typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.trunc(v) : 0;
+
+  const protectedSheets = toSheetList(obj.protectedSheets);
+  const externalFormulaCount = toCount(obj.externalFormulaCount);
+  const externalFormulaSheets = toSheetList(obj.externalFormulaSheets);
+  const controlCount = toCount(obj.controlCount);
+  const controlSheets = toSheetList(obj.controlSheets);
+  const oleObjectCount = toCount(obj.oleObjectCount);
+  const oleObjectSheets = toSheetList(obj.oleObjectSheets);
+  const hasUnsupported =
+    Boolean(obj.hasUnsupported) ||
+    protectedSheets.length > 0 ||
+    externalFormulaCount > 0 ||
+    controlCount > 0 ||
+    oleObjectCount > 0;
+  if (!hasUnsupported) {
+    return EMPTY_UNSUPPORTED_CONTENT_REPORT;
+  }
+  return {
+    hasUnsupported,
+    protectedSheets,
+    externalFormulaCount,
+    externalFormulaSheets,
+    controlCount,
+    controlSheets,
+    oleObjectCount,
+    oleObjectSheets,
+  };
+}
+
+function yieldToUiFrame(): Promise<void> {
+  if (
+    typeof requestAnimationFrame === 'function' &&
+    (typeof document === 'undefined' || !document.hidden)
+  ) {
+    return new Promise((resolve) => {
+      let settled = false;
+      let rafId = 0;
+      const done = (): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (typeof cancelAnimationFrame === 'function' && rafId) {
+          cancelAnimationFrame(rafId);
+        }
+        resolve();
+      };
+      // Race rAF against a 24 ms fallback so occluded/minimized windows still make full progress.
+      const timer = setTimeout(done, 24);
+      rafId = requestAnimationFrame(done);
+    });
+  }
+  return new Promise((resolve) => {
+    setTimeout(resolve, 0);
+  });
+}
+
 export interface SheetBackend {
   readonly kind: 'wasm' | 'remote-host' | 'standalone-light';
 
@@ -805,7 +907,7 @@ export interface SheetBackend {
   whenReady?(): Promise<void>;
 
   // --- 1:1 WorkbookEngine §4.3(8) methods ---
-  loadBytes(bytes: Uint8Array, recalculate?: boolean): Promise<void>;
+  loadBytes(bytes: Uint8Array, recalculate?: boolean, options?: LoadBytesOptions): Promise<void>;
   saveXlsx(): Promise<Uint8Array>;
   saveCsv(sheetIdx: number, delimiter?: number, utf8Bom?: boolean): Promise<Uint8Array>;
 
@@ -1036,10 +1138,14 @@ export interface SheetBackend {
 
   getPrintSheetSnapshot(sheet: number, workbookTitle?: string): PrintSheetSnapshot;
 
-  // --- Drawings, embedded media & formula cache status ---
+  // --- Drawings, embedded media, formula cache & save-warning metadata ---
   getSheetDrawings?(sheet: number): readonly SheetDrawingItem[];
   getMediaAsset?(mediaId: number): MediaAsset | null;
   hasUncachedFormulas?(): boolean;
+  /** Reports unsupported `.xlsx` content that would be dropped when saving back to `.xlsx`. */
+  getUnsupportedContent?(): UnsupportedContentReport;
+  /** Clears the unsupported-content warning after an overwrite save completes. */
+  clearUnsupportedContent?(): void;
 
   // --- Rules and links of a sheet. A range that ends at Excel's last row or column stays open-ended ---
   /** Rules with their formulas written for `at`, or for their first cell when `at` is outside them. */
@@ -1339,6 +1445,8 @@ type FlatCells = Uint32Array | number[];
  */
 export interface WasmWorkbookEngineInstance {
   save_xlsx(): Uint8Array;
+  unsupported_content_json?(): string;
+  clear_unsupported_content?(): void;
   save_csv(sheetIdx: number, delimiter: number, utf8Bom: boolean): Uint8Array;
   set_locale(localeId: string): void;
   recalculate(): number;
@@ -1671,8 +1779,23 @@ export interface WasmWorkbookEngineStatic {
   ): WasmWorkbookEngineInstance;
 }
 
+export interface WasmWorkbookLoadSessionInstance {
+  step(maxItems: number): boolean;
+  processed_bytes(): number;
+  total_bytes(): number;
+  progress(): number;
+  phase(): string;
+  finish(): WasmWorkbookEngineInstance;
+  free(): void;
+}
+
+export interface WasmWorkbookLoadSessionStatic {
+  start(bytes: Uint8Array, recalculate?: boolean): WasmWorkbookLoadSessionInstance;
+}
+
 export interface WasmModuleBinding {
   readonly WorkbookEngine: WasmWorkbookEngineStatic;
+  readonly WorkbookLoadSession?: WasmWorkbookLoadSessionStatic;
   readonly memory: WebAssembly.Memory;
 }
 
@@ -1980,7 +2103,27 @@ export class WasmBackendAdapter implements SheetBackend {
     }
     try {
       return run(this.engine);
+    } catch (err) {
+      this.resetIfWasmTrapped(err);
+      throw err;
     } finally {
+      this.invalidateCache();
+    }
+  }
+
+  private resetIfWasmTrapped(err: unknown): void {
+    const code = (err as { code?: unknown } | null)?.code;
+    if (
+      err instanceof WebAssembly.RuntimeError ||
+      code === 'WASM_RUNTIME_TRAP' ||
+      code === 'WASM_TRAPPED' ||
+      code === 'WASM_NOT_INITIALIZED'
+    ) {
+      // Poisoned WASM instance: drop cached binding/engine so the next init/load re-instantiates cleanly.
+      this.binding = null;
+      this.engine = null;
+      this.initPromise = null;
+      this.autoInitStarted = false;
       this.invalidateCache();
     }
   }
@@ -2000,12 +2143,16 @@ export class WasmBackendAdapter implements SheetBackend {
    * Files
    * ------------------------------------------------------------------------ */
 
-  async loadBytes(bytes: Uint8Array, recalculate = false): Promise<void> {
+  async loadBytes(
+    bytes: Uint8Array,
+    recalculate = false,
+    options?: LoadBytesOptions,
+  ): Promise<void> {
     // A slow earlier load must not replace the workbook opened by a later one.
     const generation = ++this.loadGeneration;
     await this.init();
     if (generation !== this.loadGeneration) return;
-    const { WorkbookEngine } = this.binding!;
+    const { WorkbookEngine, WorkbookLoadSession } = this.binding!;
 
     let source = bytes;
     if (detectSpreadsheetFormat(bytes) === 'xls') {
@@ -2015,24 +2162,73 @@ export class WasmBackendAdapter implements SheetBackend {
         converted.kind === 'xlsx-bytes' ? converted.bytes : this.xlsxFromTsvSheets(converted.sheets);
     }
     try {
-      const next = WorkbookEngine.load_bytes(source, recalculate);
+      let next: WasmWorkbookEngineInstance;
+      if (WorkbookLoadSession && typeof WorkbookLoadSession.start === 'function') {
+        const session = WorkbookLoadSession.start(source, recalculate);
+        try {
+          const now =
+            typeof performance !== 'undefined' && typeof performance.now === 'function'
+              ? () => performance.now()
+              : () => Date.now();
+          let sliceItems = 4000;
+          let lastPhase = session.phase();
+          let done = false;
+          while (!done) {
+            if (generation !== this.loadGeneration) {
+              try {
+                session.free();
+              } catch {
+                // Ignore cleanup failure after superseding load
+              }
+              return;
+            }
+            const t0 = now();
+            done = session.step(sliceItems);
+            const dt = now() - t0;
+            const curPhase = session.phase();
+            if (curPhase !== lastPhase) {
+              lastPhase = curPhase;
+              sliceItems = curPhase === 'sharedStrings' ? 4000 : 1200;
+            } else if (dt > 0) {
+              // Adapt slice budget to ~18 ms so UI animations & interactions stay fluid at 60 FPS.
+              const scaled = Math.round((sliceItems * 18) / Math.max(dt, 1));
+              sliceItems = Math.max(150, Math.min(8000, scaled));
+            }
+            options?.onProgress?.({
+              progress: session.progress(),
+              processedBytes: session.processed_bytes(),
+              totalBytes: session.total_bytes(),
+              phase: curPhase,
+            });
+            if (!done) {
+              await yieldToUiFrame();
+            }
+          }
+          if (generation !== this.loadGeneration) {
+            try {
+              session.free();
+            } catch {
+              // Ignore cleanup failure after superseding load
+            }
+            return;
+          }
+          next = session.finish();
+        } catch (sessionErr) {
+          try {
+            session.free();
+          } catch {
+            // Ignore cleanup failure after error
+          }
+          throw sessionErr;
+        }
+      } else {
+        next = WorkbookEngine.load_bytes(source, recalculate);
+      }
       next.set_locale(this.localeId);
       if (recalculate) next.recalculate();
       this.adoptEngine(next);
     } catch (err) {
-      const code = (err as { code?: unknown } | null)?.code;
-      if (
-        err instanceof WebAssembly.RuntimeError ||
-        code === 'WASM_RUNTIME_TRAP' ||
-        code === 'WASM_NOT_INITIALIZED'
-      ) {
-        // Poisoned WASM instance: drop cached binding/engine so the next `loadBytes` re-instantiates cleanly.
-        this.binding = null;
-        this.engine = null;
-        this.initPromise = null;
-        this.autoInitStarted = false;
-        this.invalidateCache();
-      }
+      this.resetIfWasmTrapped(err);
       throw err;
     }
   }
@@ -2054,8 +2250,31 @@ export class WasmBackendAdapter implements SheetBackend {
 
   async saveXlsx(): Promise<Uint8Array> {
     await this.init();
-    this.engine!.set_active_sheet(this.activeIndex);
-    return this.engine!.save_xlsx();
+    try {
+      this.engine!.set_active_sheet(this.activeIndex);
+      return this.engine!.save_xlsx();
+    } catch (err) {
+      this.resetIfWasmTrapped(err);
+      throw err;
+    }
+  }
+
+  getUnsupportedContent(): UnsupportedContentReport {
+    if (!this.engine || typeof this.engine.unsupported_content_json !== 'function') {
+      return EMPTY_UNSUPPORTED_CONTENT_REPORT;
+    }
+    try {
+      const raw = JSON.parse(this.engine.unsupported_content_json());
+      return normalizeUnsupportedContentReport(raw);
+    } catch {
+      return EMPTY_UNSUPPORTED_CONTENT_REPORT;
+    }
+  }
+
+  clearUnsupportedContent(): void {
+    if (this.engine && typeof this.engine.clear_unsupported_content === 'function') {
+      this.engine.clear_unsupported_content();
+    }
   }
 
   async saveCsv(sheetIdx: number, delimiter = 0x2c, utf8Bom = true): Promise<Uint8Array> {
@@ -4711,7 +4930,7 @@ export class StandaloneLightBackend implements SheetBackend {
       return;
     }
 
-    // Locale-aware number parsing (pinned vi-VN fallback ONLY when locale is vi-*; en-US parses "1,234" = 1234 — TD6)
+    // Locale-aware number parsing (pinned vi-VN fallback only when locale is vi-*; en-US parses "1,234" = 1234)
     const isViLocale = this.localeId.toLowerCase().startsWith('vi');
     const parsedNum = tryParseLocaleNumber(input, this.localeId, isViLocale);
     if (parsedNum !== null) {
@@ -6254,7 +6473,7 @@ export class StandaloneLightBackend implements SheetBackend {
     }
 
     const displayText = this.formatCellDisplay(rec);
-    // Format editText using active locale decimal separator without grouping (vi-VN: "12,5", en-US: "12.5" — TD6)
+    // Format editText using active locale decimal separator without grouping (vi-VN: "12,5", en-US: "12.5")
     let editText = rec.rawInput;
     if (rec.formula) {
       editText = rec.formula;

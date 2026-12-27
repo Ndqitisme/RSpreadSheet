@@ -269,7 +269,7 @@ fn parse_time_part(s: &str) -> Option<f64> {
 
 /// Parses a user-entered date (with optional `HH:MM` or `HH:MM:SS` time) into an Excel serial number.
 ///
-/// Supported formats (pinned independent of OS locale to prevent `TD6` ambiguity):
+/// Supported formats (pinned independent of OS locale to prevent parsing ambiguity):
 /// 1. Vietnamese `dd/mm/yyyy` (also `d/m/yyyy`, e.g. `"25/12/2026"`, `"5/3/2026"`, `"29/02/1900"`, `"25/12/2026 14:30:00"`).
 /// 2. ISO-8601 `yyyy-mm-dd` (and `yyyy/mm/dd`, e.g. `"2026-12-25"`, `"2026-12-25T08:15:30"`, `"1900-02-29"`).
 /// 3. Chinese `yyyy年m月d日` (e.g. `"2026年12月25日"`, `"2026年5月3日 14:30:00"`).

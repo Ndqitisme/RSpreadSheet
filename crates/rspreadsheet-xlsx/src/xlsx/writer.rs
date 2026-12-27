@@ -40,8 +40,9 @@ use crate::xlsx::drawing::{
 use crate::xlsx::metadata::{
     CONTENT_TYPE_SHEET_METADATA, INTERNAL_ROUNDTRIP_SIDECAR_PATH, OpcRelationship,
     PreservedCellMeta, PreservedWorkbookTab, REL_TYPE_SHEET_METADATA, RoundtripSidecar,
-    build_or_merge_xldapr_metadata, decode_roundtrip_sidecar, is_internal_sidecar_path,
-    parse_rels_xml, resolve_opc_target, write_rels_xml,
+    UnsupportedContentReport, build_or_merge_xldapr_metadata, decode_roundtrip_sidecar,
+    encode_roundtrip_sidecar, is_internal_sidecar_path, parse_rels_xml, resolve_opc_target,
+    write_rels_xml,
 };
 use crate::xlsx::prefix::ensure_openxml_formula_prefixes;
 use crate::xlsx::reader::{
@@ -419,6 +420,7 @@ fn load_or_fallback_roundtrip_sidecar(
         xf0_style: None,
         tabs,
         cell_meta: Vec::new(),
+        unsupported: UnsupportedContentReport::default(),
     })
 }
 
@@ -436,6 +438,50 @@ pub fn extract_xf0_style(wb: &Workbook) -> Option<CellStyle> {
     match sidecar.xf0_style_id {
         Some(sid) if sid != StyleId::DEFAULT => wb.styles.resolve(sid).cloned(),
         _ => Some(CellStyle::default()),
+    }
+}
+
+/// Extracts the [`UnsupportedContentReport`] recorded during `.xlsx` import from the internal
+/// round-trip sidecar, returning an empty report for new or clean workbooks.
+pub fn extract_unsupported_content(wb: &Workbook) -> UnsupportedContentReport {
+    let Some(raw_sidecar) = find_raw_entry_ci(
+        &wb.unknown_parts.raw_zip_entries,
+        INTERNAL_ROUNDTRIP_SIDECAR_PATH,
+    ) else {
+        return UnsupportedContentReport::default();
+    };
+    decode_roundtrip_sidecar(raw_sidecar)
+        .map(|s| s.unsupported)
+        .unwrap_or_default()
+}
+
+/// Clears the recorded [`UnsupportedContentReport`] on an in-memory workbook (for example after
+/// the user confirms overwriting the original `.xlsx`), while preserving all other round-trip
+/// sidecar metadata (`xf0Style`, sheet tab mappings, non-XLDAPR cell metadata).
+pub fn clear_unsupported_content(wb: &mut Workbook) {
+    let existing_key = wb
+        .unknown_parts
+        .raw_zip_entries
+        .keys()
+        .find(|k| k.eq_ignore_ascii_case(INTERNAL_ROUNDTRIP_SIDECAR_PATH))
+        .cloned();
+    let Some(key) = existing_key else {
+        return;
+    };
+    let Some(raw) = wb.unknown_parts.raw_zip_entries.get(&key) else {
+        return;
+    };
+    let Ok(mut sidecar) = decode_roundtrip_sidecar(raw) else {
+        return;
+    };
+    if !sidecar.unsupported.has_unsupported() {
+        return;
+    }
+    sidecar.unsupported = UnsupportedContentReport::default();
+    if let Ok(encoded) = encode_roundtrip_sidecar(&sidecar) {
+        wb.unknown_parts
+            .raw_zip_entries
+            .insert(key, Arc::from(encoded));
     }
 }
 

@@ -545,6 +545,74 @@ public sealed class RSpreadsheetHyperlinkOpeningEventArgs : CancelEventArgs
     public int Col { get; }
 }
 
+/// <summary>
+/// Summary of unsupported <c>.xlsx</c> worksheet features detected when the workbook was opened
+/// that would be dropped or converted to values when saving back to <c>.xlsx</c>.
+/// </summary>
+public sealed class RSpreadsheetUnsupportedContentReport
+{
+    /// <summary>Shared empty report representing a clean workbook with no unsupported features.</summary>
+    public static RSpreadsheetUnsupportedContentReport Empty { get; } = new();
+
+    /// <summary>Gets a value indicating whether at least one unsupported feature will be lost on save.</summary>
+    [JsonPropertyName("hasUnsupported")]
+    public bool HasUnsupported { get; init; }
+
+    /// <summary>Gets the worksheet names containing <c>&lt;sheetProtection&gt;</c> locks that will be removed.</summary>
+    [JsonPropertyName("protectedSheets")]
+    public IReadOnlyList<string> ProtectedSheets { get; init; } = Array.Empty<string>();
+
+    /// <summary>Gets the number of formulas referencing external workbooks that will become static values.</summary>
+    [JsonPropertyName("externalFormulaCount")]
+    public int ExternalFormulaCount { get; init; }
+
+    /// <summary>Gets the worksheet names containing external workbook formulas.</summary>
+    [JsonPropertyName("externalFormulaSheets")]
+    public IReadOnlyList<string> ExternalFormulaSheets { get; init; } = Array.Empty<string>();
+
+    /// <summary>Gets the number of form/ActiveX <c>&lt;controls&gt;</c> that will be removed.</summary>
+    [JsonPropertyName("controlCount")]
+    public int ControlCount { get; init; }
+
+    /// <summary>Gets the worksheet names containing form/ActiveX controls.</summary>
+    [JsonPropertyName("controlSheets")]
+    public IReadOnlyList<string> ControlSheets { get; init; } = Array.Empty<string>();
+
+    /// <summary>Gets the number of embedded <c>&lt;oleObjects&gt;</c> that will be removed.</summary>
+    [JsonPropertyName("oleObjectCount")]
+    public int OleObjectCount { get; init; }
+
+    /// <summary>Gets the worksheet names containing embedded OLE objects.</summary>
+    [JsonPropertyName("oleObjectSheets")]
+    public IReadOnlyList<string> OleObjectSheets { get; init; } = Array.Empty<string>();
+}
+
+/// <summary>
+/// Event arguments raised before saving an <c>.xlsx</c> workbook that contains unsupported features
+/// (<c>rs-save-warning</c>). Set <see cref="CancelEventArgs.Cancel"/> to abort saving or set
+/// <see cref="SaveAsRequested"/> to route the save to a new file path instead of overwriting.
+/// </summary>
+public sealed class RSpreadsheetSaveWarningEventArgs : CancelEventArgs
+{
+    /// <summary>Initializes a new instance of <see cref="RSpreadsheetSaveWarningEventArgs"/>.</summary>
+    public RSpreadsheetSaveWarningEventArgs(
+        RSpreadsheetUnsupportedContentReport report,
+        string format = "xlsx")
+    {
+        Report = report ?? RSpreadsheetUnsupportedContentReport.Empty;
+        Format = string.IsNullOrWhiteSpace(format) ? "xlsx" : format;
+    }
+
+    /// <summary>Gets the structured report of features that will be dropped or converted on save.</summary>
+    public RSpreadsheetUnsupportedContentReport Report { get; }
+
+    /// <summary>Gets the target save format (currently <c>"xlsx"</c>).</summary>
+    public string Format { get; }
+
+    /// <summary>Gets or sets a value indicating whether the host should prompt for Save As instead of overwriting.</summary>
+    public bool SaveAsRequested { get; set; }
+}
+
 /// <summary>Event arguments raised when the active cell or selection range changes (<c>rs-selection-change</c>).</summary>
 public sealed class RSpreadsheetSelectionChangedEventArgs : EventArgs
 {

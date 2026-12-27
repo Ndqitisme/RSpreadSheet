@@ -234,7 +234,7 @@ impl DesktopLanShare {
         tab_id: Option<u64>,
         opts: LanShareStartOptions,
     ) -> Result<LanShareStatus, LanShareError> {
-        // Validate `data_dir` strictly against `%TEMP%` (`TD7`) BEFORE stopping any running session
+        // Validate `data_dir` strictly against `%TEMP%` BEFORE stopping any running session
         // or opening sockets.
         let validated_data_dir = validate_persistent_app_dir(&opts.data_dir)
             .map_err(|e| LanShareError::ForbiddenTempDir(e.to_string()))?;

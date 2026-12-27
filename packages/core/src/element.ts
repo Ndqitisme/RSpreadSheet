@@ -42,13 +42,16 @@ import {
   type SupportedLocaleId,
 } from './clipboard.js';
 import {
+  EMPTY_UNSUPPORTED_CONTENT_REPORT,
   PASTE_ALL,
   StandaloneLightBackend,
+  normalizeUnsupportedContentReport,
   type BackendSheetChangeNotification,
   type CellStylePatch,
   type GridDisplayMode,
   type SheetBackend,
   type SheetEdit,
+  type UnsupportedContentReport,
 } from './backend.js';
 import { CanvasViewportRenderer } from './canvas-renderer.js';
 import { CellPrompt } from './cell-prompt.js';
@@ -90,6 +93,7 @@ import {
   SWATCH_COLORS_TEXT,
   buildSpreadsheetShadowCss,
   extractFormulaFunctionPrefix,
+  formatUnsupportedContentItems,
   getChromeMessages,
   getFormulaParameterHint,
   queryFormulaAutocomplete,
@@ -108,6 +112,8 @@ import {
 const MAX_DELTA_BYTES = 4 * 1024 * 1024;
 /** Error code of the RSWS protocol for a change by someone who may only read. */
 const FORBIDDEN_WRITE = 2004;
+/** Error code of the RSWS protocol when the server fails to persist the room's `.xlsx` file. */
+const SAVE_FAILED = 4001;
 
 export type ThemePreference = 'light' | 'dark' | 'auto';
 export type ElementDisplayMode = GridDisplayMode | 'viewer';
@@ -401,7 +407,7 @@ export class RSpreadsheetController {
     return getFormulaParameterHint(formulaText, caretPos, this._locale, this.plugins);
   }
 
-  /** Generation-guarded search (blocks stale async/rapid search overwrites — GD5). */
+  /** Generation-guarded search (blocks stale async/rapid search overwrites). */
   runSearch(query: string, matchCase = false): {
     readonly generation: number;
     readonly matches: readonly CellCoord[];
@@ -649,7 +655,7 @@ export class RSpreadsheetController {
     });
 
     // Fail fast if the initial handshake drops into 'reconnecting' / 'error' before ever reaching 'connected'
-    // (prevents infinite background retry hang when user enters an unreachable LAN endpoint — B8).
+    // (prevents infinite background retry hang when user enters an unreachable LAN endpoint).
     let reachedConnected = false;
     let initialFailure: Error | null = null;
     let rejectHandshake: ((err: Error) => void) | null = null;
@@ -794,6 +800,14 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   private lastStatusAggText = '';
   private lastStatusPluginsKey = '';
   private overlayLayerEl: HTMLDivElement | null = null;
+  private loadingOverlayEl: HTMLDivElement | null = null;
+  private loadingTitleEl: HTMLDivElement | null = null;
+  private loadingPhaseEl: HTMLDivElement | null = null;
+  private loadingBarEl: HTMLDivElement | null = null;
+  private loadingPctEl: HTMLSpanElement | null = null;
+  private loadingShowTimer: ReturnType<typeof setTimeout> | null = null;
+  private loadingDepth = 0;
+  private loadingCustomLabel = '';
   private fileInputEl: HTMLInputElement | null = null;
 
   private resizeObserver: ResizeObserver | null = null;
@@ -859,7 +873,13 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         this.reportUiError('data', err, 'editError');
       },
       onCollabError: (err) => {
-        this.reportUiError('collab', err, err.code === FORBIDDEN_WRITE ? 'syncRejected' : 'syncFailed');
+        const fallbackKey: keyof ChromeMessages =
+          err.code === FORBIDDEN_WRITE
+            ? 'syncRejected'
+            : err.code === SAVE_FAILED
+              ? 'syncSaveFailed'
+              : 'syncFailed';
+        this.reportUiError('collab', err, fallbackKey);
       },
       onSheetChange: (ev) => {
         if (this.errorBannerSource === 'data') {
@@ -1077,6 +1097,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       clearTimeout(this.noticeTimer);
       this.noticeTimer = null;
     }
+    this.endLoadingIndicator(true);
     this.noticeEl?.remove();
     this.noticeEl = null;
     for (const fn of this.cleanupFns) {
@@ -1171,11 +1192,116 @@ export class RSpreadsheetElement extends SafeHTMLElement {
    * Public Web Component Methods
    * -------------------------------------------------------------------------- */
 
+  /** Delay before showing the loading progress card so fast files (<= 300 ms) never flash. */
+  static LOADING_OVERLAY_DELAY_MS = 300;
+  /** Maximum raw input buffer size (`128 MiB`), matching WASM & Desktop SharedBuffer caps. */
+  static readonly MAX_IMPORT_FILE_BYTES = 128 * 1024 * 1024;
+
+  /**
+   * Starts a delayed (`> 300 ms`) non-blocking loading indicator (used internally by `loadBytes`
+   * and optionally by host shells like Desktop during off-thread disk reads).
+   */
+  beginLoadingIndicator(fileName?: string): number {
+    this.loadingDepth += 1;
+    if (fileName && fileName.trim().length > 0) {
+      this.loadingCustomLabel = fileName.trim();
+    }
+    this.updateLoadingOverlayLabels(null);
+    if (this.loadingDepth === 1 && this.loadingShowTimer === null) {
+      const delay = RSpreadsheetElement.LOADING_OVERLAY_DELAY_MS;
+      this.loadingShowTimer = setTimeout(() => {
+        this.loadingShowTimer = null;
+        if (this.loadingDepth > 0 && this.loadingOverlayEl) {
+          this.loadingOverlayEl.hidden = false;
+        }
+      }, delay);
+    }
+    return this.loadingDepth;
+  }
+
+  /** Updates the loading card progress (`0..1`) and localized phase text. */
+  updateLoadingProgress(progress: number, phase?: string): void {
+    const pct = Math.max(0, Math.min(100, Math.round(progress * 100)));
+    this.updateLoadingOverlayLabels({ pct, phase: phase ?? 'worksheets' });
+  }
+
+  /** Decrements active loading depth and hides the progress card once all loads settle. */
+  endLoadingIndicator(force = false): void {
+    this.loadingDepth = force ? 0 : Math.max(0, this.loadingDepth - 1);
+    if (this.loadingDepth === 0) {
+      if (this.loadingShowTimer !== null) {
+        clearTimeout(this.loadingShowTimer);
+        this.loadingShowTimer = null;
+      }
+      this.loadingCustomLabel = '';
+      if (this.loadingOverlayEl) {
+        this.loadingOverlayEl.hidden = true;
+      }
+      if (this.loadingBarEl) {
+        this.loadingBarEl.style.width = '0%';
+        this.loadingBarEl.dataset.indeterminate = 'true';
+      }
+      if (this.loadingPctEl) {
+        this.loadingPctEl.textContent = '';
+      }
+    }
+  }
+
+  /** Displays a localized error message in the accessible inline alert banner. */
+  showErrorMessage(message: string): void {
+    if (!this.errorBannerEl || !this.errorBannerTextEl) return;
+    this.errorBannerSource = 'element';
+    this.errorBannerRecord = null;
+    this.errorBannerTextEl.textContent = message;
+    this.errorBannerEl.hidden = false;
+  }
+
+  /** Hides any visible inline error banner. */
+  clearErrorMessage(): void {
+    this.dismissErrorBanner();
+  }
+
+  private updateLoadingOverlayLabels(
+    progressState: { readonly pct: number; readonly phase: string } | null,
+  ): void {
+    const msg = this.controller.messages;
+    if (this.loadingTitleEl) {
+      this.loadingTitleEl.textContent = this.loadingCustomLabel
+        ? `${msg.loadingWorkbook} ${this.loadingCustomLabel}`
+        : msg.loadingWorkbook;
+    }
+    if (this.loadingPhaseEl) {
+      if (!progressState) {
+        this.loadingPhaseEl.textContent = msg.loadingWorkbook;
+      } else if (progressState.phase === 'sharedStrings') {
+        this.loadingPhaseEl.textContent = msg.loadingSharedStrings;
+      } else if (progressState.phase === 'finalizing' || progressState.phase === 'done') {
+        this.loadingPhaseEl.textContent = msg.loadingFinalizing;
+      } else {
+        this.loadingPhaseEl.textContent = msg.loadingWorksheets;
+      }
+    }
+    if (progressState && this.loadingBarEl && this.loadingPctEl) {
+      this.loadingBarEl.dataset.indeterminate = 'false';
+      this.loadingBarEl.style.width = `${progressState.pct}%`;
+      this.loadingPctEl.textContent = `${progressState.pct}%`;
+    }
+  }
+
   async loadBytes(bytes: Uint8Array, recalculate = false): Promise<void> {
     if (this.inputController?.isEditing) {
       this.inputController.cancelEdit();
     }
-    await this.backend.loadBytes(bytes, recalculate);
+    this.beginLoadingIndicator();
+    try {
+      await this.backend.loadBytes(bytes, recalculate, {
+        onProgress: (info) => {
+          this.updateLoadingProgress(info.progress, info.phase);
+        },
+      });
+    } finally {
+      this.endLoadingIndicator();
+    }
     this.hoveredCell = null;
     this.hoveredLink = null;
     this.syncNote();
@@ -1191,6 +1317,156 @@ export class RSpreadsheetElement extends SafeHTMLElement {
 
   async saveXlsx(): Promise<Uint8Array> {
     return this.backend.saveXlsx();
+  }
+
+  /** Returns unsupported `.xlsx` content detected when this workbook was opened. */
+  getUnsupportedContent(): UnsupportedContentReport {
+    const raw = this.backend.getUnsupportedContent?.();
+    return raw ? normalizeUnsupportedContentReport(raw) : EMPTY_UNSUPPORTED_CONTENT_REPORT;
+  }
+
+  /** Clears the recorded unsupported-content warning after an overwrite save completes. */
+  clearUnsupportedContent(): void {
+    this.backend.clearUnsupportedContent?.();
+  }
+
+  /**
+   * Checks for unsupported `.xlsx` features before overwriting/saving:
+   * - Returns `'continue'` immediately when the workbook has no unsupported features.
+   * - Dispatches cancelable `rs-save-warning` (`bubbles`, `composed`, `cancelable`) so outer
+   *   hosts (React, WinForms, Desktop) can intercept and present their own UX.
+   * - When not prevented, displays the built-in localized modal offering **Save As**,
+   *   **Continue**, or **Cancel**.
+   */
+  async confirmOverwriteSave(options?: {
+    readonly format?: 'xlsx';
+  }): Promise<'continue' | 'save-as' | 'cancel'> {
+    const report = this.getUnsupportedContent();
+    if (!report.hasUnsupported) {
+      return 'continue';
+    }
+    const format = options?.format ?? 'xlsx';
+    let prevented = false;
+    try {
+      const ev = new CustomEvent('rs-save-warning', {
+        detail: { report, format },
+        bubbles: true,
+        composed: true,
+        cancelable: true,
+      });
+      const notCanceled = this.dispatchEvent(ev);
+      prevented = !notCanceled || ev.defaultPrevented;
+    } catch {
+      prevented = false;
+    }
+    if (prevented) {
+      return 'cancel';
+    }
+    return this.showSaveWarningDialog(report);
+  }
+
+  private showSaveWarningDialog(
+    report: UnsupportedContentReport,
+  ): Promise<'continue' | 'save-as' | 'cancel'> {
+    if (!this.overlayLayerEl) {
+      return Promise.resolve('cancel');
+    }
+    this.closeFloatingMenus();
+    const msg = this.controller.messages;
+    const items = formatUnsupportedContentItems(report, msg);
+
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (choice: 'continue' | 'save-as' | 'cancel'): void => {
+        if (settled) return;
+        settled = true;
+        scrim.remove();
+        this.mirrorEl?.focus({ preventScroll: true });
+        resolve(choice);
+      };
+
+      const scrim = document.createElement('div');
+      scrim.className = 'rs-modal-scrim';
+      scrim.addEventListener('click', (e) => {
+        if (e.target === scrim) finish('cancel');
+      });
+
+      const dialog = document.createElement('div');
+      dialog.className = 'rs-dialog rs-save-warning-dialog';
+      dialog.setAttribute('role', 'alertdialog');
+      dialog.setAttribute('aria-modal', 'true');
+      dialog.setAttribute('aria-label', msg.saveWarningTitle);
+
+      const head = document.createElement('div');
+      head.className = 'rs-dialog-head';
+      const titleSpan = document.createElement('span');
+      titleSpan.textContent = msg.saveWarningTitle;
+      const xBtn = document.createElement('button');
+      xBtn.type = 'button';
+      xBtn.className = 'rs-btn';
+      xBtn.title = msg.close;
+      xBtn.setAttribute('aria-label', msg.close);
+      xBtn.innerHTML = renderIconSvg('x', { size: 15 });
+      xBtn.addEventListener('click', () => finish('cancel'));
+      head.append(titleSpan, xBtn);
+
+      const body = document.createElement('div');
+      body.className = 'rs-dialog-body';
+      const lead = document.createElement('p');
+      lead.className = 'rs-save-warning-lead';
+      lead.textContent = msg.saveWarningLead;
+      const list = document.createElement('ul');
+      list.className = 'rs-save-warning-list';
+      for (const text of items) {
+        const li = document.createElement('li');
+        li.textContent = text;
+        list.appendChild(li);
+      }
+      const hint = document.createElement('p');
+      hint.className = 'rs-save-warning-hint';
+      hint.textContent = msg.saveWarningHint;
+      body.append(lead, list, hint);
+
+      const foot = document.createElement('div');
+      foot.className = 'rs-dialog-foot';
+
+      const cancelBtn = document.createElement('button');
+      cancelBtn.type = 'button';
+      cancelBtn.className = 'rs-btn rs-btn-secondary';
+      cancelBtn.dataset.saveWarningChoice = 'cancel';
+      cancelBtn.textContent = msg.cancel;
+      cancelBtn.addEventListener('click', () => finish('cancel'));
+
+      const continueBtn = document.createElement('button');
+      continueBtn.type = 'button';
+      continueBtn.className = 'rs-btn rs-btn-secondary';
+      continueBtn.dataset.saveWarningChoice = 'continue';
+      continueBtn.textContent = msg.saveWarningContinue;
+      continueBtn.addEventListener('click', () => finish('continue'));
+
+      const saveAsBtn = document.createElement('button');
+      saveAsBtn.type = 'button';
+      saveAsBtn.className = 'rs-btn rs-btn-primary';
+      saveAsBtn.dataset.saveWarningChoice = 'save-as';
+      saveAsBtn.textContent = msg.saveWarningSaveAs;
+      saveAsBtn.addEventListener('click', () => finish('save-as'));
+
+      foot.append(cancelBtn, continueBtn, saveAsBtn);
+      dialog.append(head, body, foot);
+      dialog.addEventListener('keydown', (e) => {
+        e.stopPropagation();
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          finish('cancel');
+        } else if (e.key === 'Tab') {
+          this.trapFocusOnTab(dialog, e);
+        }
+      });
+
+      scrim.appendChild(dialog);
+      this.overlayLayerEl!.appendChild(scrim);
+      saveAsBtn.focus();
+    });
   }
 
   async saveCsv(sheetIdx?: number, delimiter = 0x2c, utf8Bom = true): Promise<Uint8Array> {
@@ -1448,7 +1724,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     this.filterViewBarEl = filterViewBar;
     root.appendChild(filterViewBar);
 
-    // 2c. Accessible Inline Alert Banner for File I/O, Plugin, and LAN Sync Errors (B8)
+    // 2c. Accessible Inline Alert Banner for File I/O, Plugin, and LAN Sync Errors
     const errorBanner = document.createElement('div');
     errorBanner.className = 'rs-error-banner';
     errorBanner.setAttribute('role', 'alert');
@@ -1547,6 +1823,48 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     this.overlayLayerEl = overlayLayer;
     root.appendChild(overlayLayer);
 
+    // 5b. Delayed (> 300 ms) Non-Blocking Loading Progress Overlay
+    const loadingOverlay = document.createElement('div');
+    loadingOverlay.className = 'rs-loading-overlay';
+    loadingOverlay.setAttribute('role', 'status');
+    loadingOverlay.setAttribute('aria-live', 'polite');
+    loadingOverlay.hidden = true;
+
+    const loadingCard = document.createElement('div');
+    loadingCard.className = 'rs-loading-card';
+
+    const loadingHead = document.createElement('div');
+    loadingHead.className = 'rs-loading-head';
+
+    const loadingTitle = document.createElement('div');
+    loadingTitle.className = 'rs-loading-title';
+    loadingTitle.textContent = this.controller.messages.loadingWorkbook;
+
+    const loadingPct = document.createElement('span');
+    loadingPct.className = 'rs-loading-pct';
+
+    loadingHead.append(loadingTitle, loadingPct);
+
+    const loadingTrack = document.createElement('div');
+    loadingTrack.className = 'rs-loading-track';
+    const loadingBar = document.createElement('div');
+    loadingBar.className = 'rs-loading-bar';
+    loadingBar.dataset.indeterminate = 'true';
+    loadingTrack.appendChild(loadingBar);
+
+    const loadingPhase = document.createElement('div');
+    loadingPhase.className = 'rs-loading-phase';
+    loadingPhase.textContent = this.controller.messages.loadingWorkbook;
+
+    loadingCard.append(loadingHead, loadingTrack, loadingPhase);
+    loadingOverlay.appendChild(loadingCard);
+    this.loadingOverlayEl = loadingOverlay;
+    this.loadingTitleEl = loadingTitle;
+    this.loadingPhaseEl = loadingPhase;
+    this.loadingBarEl = loadingBar;
+    this.loadingPctEl = loadingPct;
+    root.appendChild(loadingOverlay);
+
     // Hidden file input for CSV / XLS / XLSX import
     const fileInput = document.createElement('input');
     fileInput.type = 'file';
@@ -1556,9 +1874,23 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       const file = fileInput.files?.[0];
       fileInput.value = '';
       if (!file) return;
+      if (file.size > RSpreadsheetElement.MAX_IMPORT_FILE_BYTES) {
+        const err = Object.assign(new Error('FILE_TOO_LARGE'), {
+          code: 'WASM_INPUT_TOO_LARGE',
+          actualBytes: file.size,
+          maxBytes: RSpreadsheetElement.MAX_IMPORT_FILE_BYTES,
+        });
+        this.reportUiError('data', err, 'importError');
+        return;
+      }
       try {
-        const buf = new Uint8Array(await file.arrayBuffer());
-        await this.loadBytes(buf, false);
+        this.beginLoadingIndicator(file.name);
+        try {
+          const buf = new Uint8Array(await file.arrayBuffer());
+          await this.loadBytes(buf, false);
+        } finally {
+          this.endLoadingIndicator();
+        }
         this.dismissErrorBanner();
       } catch (err) {
         this.reportUiError('data', err, 'importError');
@@ -1934,8 +2266,62 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   }
 
   private formatUiErrorMessage(err: unknown, fallbackGuidance: string): string {
-    const text = (err as { message?: unknown } | null)?.message ?? err;
-    const detail = typeof text === 'string' ? this.localizeEngineMessage(text.trim()) : '';
+    const obj = err && typeof err === 'object' ? (err as Record<string, unknown>) : null;
+    const rawText = typeof obj?.message === 'string' ? obj.message.trim() : typeof err === 'string' ? err.trim() : '';
+    const codeStr =
+      typeof obj?.code === 'string'
+        ? obj.code
+        : /^\[([A-Z0-9_]+)\]/.exec(rawText)?.[1] ?? '';
+
+    if (codeStr === 'WASM_INPUT_TOO_LARGE' || codeStr === 'FILE_TOO_LARGE') {
+      const details = obj?.details && typeof obj.details === 'object' ? (obj.details as Record<string, unknown>) : null;
+      const actualBytes =
+        typeof obj?.actualBytes === 'number'
+          ? obj.actualBytes
+          : typeof details?.actualBytes === 'number'
+            ? details.actualBytes
+            : (() => {
+                const m = /\((\d+)\s+byte/i.exec(rawText);
+                return m ? Number(m[1]) : NaN;
+              })();
+      const maxBytes =
+        typeof obj?.maxBytes === 'number'
+          ? obj.maxBytes
+          : typeof details?.maxBytes === 'number'
+            ? details.maxBytes
+            : RSpreadsheetElement.MAX_IMPORT_FILE_BYTES;
+      const actualMib = Number.isFinite(actualBytes)
+        ? (actualBytes / (1024 * 1024)).toFixed(1)
+        : '>128';
+      const maxMib = Math.round(maxBytes / (1024 * 1024)).toString();
+      return this.controller.messages.fileTooLargeError
+        .replace('{0}', actualMib)
+        .replace('{1}', maxMib);
+    }
+
+    if (
+      codeStr === 'WASM_DECOMPRESSION_LIMIT' ||
+      codeStr === 'DECOMPRESSION_LIMIT_EXCEEDED' ||
+      codeStr === 'BUDGET_EXCEEDED' ||
+      /ZIP decompression limit/i.test(rawText)
+    ) {
+      const details = obj?.details && typeof obj.details === 'object' ? (obj.details as Record<string, unknown>) : null;
+      const maxBytes =
+        typeof obj?.maxBytes === 'number'
+          ? obj.maxBytes
+          : typeof details?.maxBytes === 'number'
+            ? details.maxBytes
+            : (() => {
+                const m = /\((\d+)\s*(?:bytes?|MiB)\)/i.exec(rawText);
+                if (!m) return 1536 * 1024 * 1024;
+                const val = Number(m[1]);
+                return /MiB/i.test(m[0]) ? val * 1024 * 1024 : val;
+              })();
+      const maxMib = Math.max(1, Math.round(maxBytes / (1024 * 1024))).toString();
+      return this.controller.messages.decompressionLimitError.replace('{0}', maxMib);
+    }
+
+    const detail = rawText ? this.localizeEngineMessage(rawText) : '';
     if (!detail) {
       return fallbackGuidance;
     }
@@ -2254,13 +2640,14 @@ export class RSpreadsheetElement extends SafeHTMLElement {
           this.cachedStageHeight = 0;
           return;
         }
+        const wasHidden = this.cachedStageWidth <= 0 || this.cachedStageHeight <= 0;
         const w = Math.max(100, Math.round(entry.contentRect.width));
         const h = Math.max(100, Math.round(entry.contentRect.height));
         const dpr = window.devicePixelRatio || 1;
         this.cachedStageWidth = w;
         this.cachedStageHeight = h;
         const cur = this.renderer.viewport;
-        if (cur.viewportWidth === w && cur.viewportHeight === h && cur.dpr === dpr) {
+        if (!wasHidden && cur.viewportWidth === w && cur.viewportHeight === h && cur.dpr === dpr) {
           return;
         }
         // Defer DOM/canvas resize out of ResizeObserver delivery step to prevent ResizeObserver loop warnings.
@@ -2365,7 +2752,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     this.applyThemeLive();
   }
 
-  /** Updates Shadow DOM theme, active cell editor, open popups, and Canvas synchronously without destroying focus (GD8). */
+  /** Updates Shadow DOM theme, active cell editor, open popups, and Canvas synchronously without destroying focus. */
   private labelFormulaBar(): void {
     if (!this.formulaInputEl) return;
     const label = this.controller.messages.formulaPlaceholder;
@@ -2810,7 +3197,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     if (!this.tabsStripEl) return;
     const strip = this.tabsStripEl;
 
-    // GD6 protection: NEVER blow away `strip.innerHTML` while the user is actively typing
+    // Never blow away `strip.innerHTML` while the user is actively typing
     // an inline sheet tab rename when remote Presence or OpDelta arrives!
     if (
       this.activeTabRename &&
@@ -5326,9 +5713,27 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         msg.exportXlsx,
         async () => {
           try {
+            const report = this.getUnsupportedContent();
+            let saveAs = false;
+            if (report.hasUnsupported) {
+              const decision = await this.confirmOverwriteSave({ format: 'xlsx' });
+              if (decision === 'cancel') return;
+              saveAs = decision === 'save-as';
+            }
             const bytes = await this.saveXlsx();
+            if (report.hasUnsupported && !saveAs) {
+              this.clearUnsupportedContent();
+            }
             this.dispatchEvent(
-              new CustomEvent('rs-export', { detail: { format: 'xlsx', bytes }, bubbles: true }),
+              new CustomEvent('rs-export', {
+                detail: {
+                  format: 'xlsx',
+                  bytes,
+                  saveAs,
+                  unsupportedContent: report,
+                },
+                bubbles: true,
+              }),
             );
           } catch (err) {
             this.reportUiError('data', err, 'exportError');

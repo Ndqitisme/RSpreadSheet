@@ -3,7 +3,7 @@
     Packages RSpreadsheet Standalone Desktop into a self-contained Portable folder and .zip archive.
 .DESCRIPTION
     Bundles `rspreadsheet.exe`, `WebView2Loader.dll`, `ui/` (shell + built `@rspreadsheet/{theme,plugin-sdk,collab,core,wasm,wasm-xls}` runtime ES/WASM modules), `LICENSE-MIT`, and `LICENSE-APACHE`.
-    Verifies every required component before packaging (rules TD4 / TD5).
+    Verifies every required component before packaging.
 #>
 [CmdletBinding()]
 param(
@@ -39,7 +39,7 @@ $PackagesDir = Join-Path $RepoRoot "packages"
 $LicenseMit = Join-Path $RepoRoot "LICENSE-MIT"
 $LicenseApache = Join-Path $RepoRoot "LICENSE-APACHE"
 
-# Gate check (TD4 / TD5): refuse packaging if any mandatory runtime artifact is missing
+# Gate check: refuse packaging if any mandatory runtime artifact is missing
 $MandatoryFiles = @(
     $ExePath,
     $LoaderDllPath,

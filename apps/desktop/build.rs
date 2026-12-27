@@ -236,7 +236,7 @@ fn main() {
 /// language `0x0409`) in `*endfile:`, which collides with our custom `1 RT_MANIFEST` (`app.manifest`).
 /// Generating a filtered GCC `.specs` file in `OUT_DIR` suppresses `default-manifest.o` cleanly so
 /// `app.manifest` + `rspreadsheet.ico` + `VERSIONINFO` link with zero `.rsrc` warnings, and attaches
-/// `.rdata` build-machine path redaction in `--release` builds (`TD4`).
+/// `.rdata` build-machine path redaction in `--release` builds.
 fn emit_gnu_no_default_manifest_spec(manifest_dir: &Path, out_dir: &Path) {
     let needle = "%{!shared:%:if-exists(default-manifest.o%s)}";
     let sanitizer = build_release_pe_rdata_sanitizer(manifest_dir, out_dir);

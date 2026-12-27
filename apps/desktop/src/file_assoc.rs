@@ -8,7 +8,7 @@
 //!   defaults unless chosen by the user.
 //! - Uses a pluggable [`RegistryBackend`] trait so unit and integration tests verify every ProgID,
 //!   `OpenWithProgids`, `Capabilities\FileAssociations`, `RegisteredApplications`, command quoting,
-//!   and clean unregistration in memory without polluting the host machine's real Windows Registry (`D3`).
+//!   and clean unregistration in memory without polluting the host machine's real Windows Registry.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -110,7 +110,7 @@ pub trait RegistryBackend {
 }
 
 /// Formats the `shell\open\command` value `"<exe_path>" "%1"` safely for paths containing spaces
-/// or Vietnamese Unicode characters (`TD6`).
+/// or Vietnamese Unicode characters.
 pub fn format_open_command(exe_path: &Path) -> Result<String, FileAssocError> {
     let raw = exe_path.to_string_lossy();
     let trimmed = raw.trim();
@@ -197,7 +197,7 @@ pub fn register_file_associations_with_backend<B: RegistryBackend>(
 }
 
 /// Cleanly removes all RSpreadsheet ProgIDs, `OpenWithProgids` entries, `Capabilities`, and
-/// `RegisteredApplications` without touching any third-party (e.g. Microsoft Excel) keys (`D3`).
+/// `RegisteredApplications` without touching any third-party (e.g. Microsoft Excel) keys.
 pub fn unregister_file_associations_with_backend<B: RegistryBackend>(
     backend: &mut B,
 ) -> Result<(), FileAssocError> {

@@ -512,3 +512,61 @@ fn shared_buffer_registry_tracks_and_closes_ids_deterministically() {
     drop(reg);
     assert_eq!(drop_closes.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn bug5_desktop_prechecks_oversized_file_before_read_and_emits_structured_error() {
+    use rspreadsheet_desktop::document_manager::{
+        DocumentError, MAX_DESKTOP_OPEN_FILE_BYTES, prepare_file_for_open,
+    };
+
+    let workspace = PersistentTestDir::new("bug5-oversized-precheck");
+    let big_path = workspace.path().join("oversized_361mib.xlsx");
+    // Create a 130 MiB file via `set_len` (instant, zero RAM allocation) to verify metadata pre-check!
+    let target_len = MAX_DESKTOP_OPEN_FILE_BYTES + 2 * 1024 * 1024;
+    let f = fs::File::create(&big_path).expect("create big test file");
+    f.set_len(target_len).expect("set_len 130 MiB");
+    drop(f);
+
+    let prep_err = prepare_file_for_open(&big_path).unwrap_err();
+    match prep_err {
+        DocumentError::FileTooLarge {
+            actual_bytes,
+            max_bytes,
+            ..
+        } => {
+            assert_eq!(actual_bytes, target_len);
+            assert_eq!(max_bytes, MAX_DESKTOP_OPEN_FILE_BYTES);
+        }
+        other => panic!("expected DocumentError::FileTooLarge, got {other:?}"),
+    }
+
+    let mut router = IpcRouter::new(&workspace.path().join("AppData").join("RSpreadsheet"), None, false).expect("router");
+    let resp = call_json(
+        &mut router,
+        "bug5-big",
+        "file.openPath",
+        json!({ "path": big_path.to_string_lossy() }),
+    );
+    assert!(!resp.ok);
+    let err = resp.error.expect("structured error payload");
+    assert_eq!(err.code, "FILE_TOO_LARGE");
+    assert_eq!(
+        err.details
+            .as_ref()
+            .and_then(|d| d.get("actualBytes"))
+            .and_then(|v| v.as_u64()),
+        Some(target_len)
+    );
+    assert_eq!(
+        err.details
+            .as_ref()
+            .and_then(|d| d.get("maxBytes"))
+            .and_then(|v| v.as_u64()),
+        Some(MAX_DESKTOP_OPEN_FILE_BYTES)
+    );
+    assert!(
+        !err.message.contains("ZIP decompression limit"),
+        "must not leak raw English error: {}",
+        err.message
+    );
+}

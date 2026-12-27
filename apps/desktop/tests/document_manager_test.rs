@@ -1,9 +1,9 @@
 //! Headless integration tests for `document_manager`:
-//! 1. Strictly rejects `%TEMP%`, `%TMP%`, `std::env::temp_dir()`, and `\AppData\Local\Temp` (`TD7`).
+//! 1. Strictly rejects `%TEMP%`, `%TMP%`, `std::env::temp_dir()`, and `\AppData\Local\Temp`.
 //! 2. Multi-tab opening of native `.csv` (UTF-8 BOM, `;` delimiter, escaped `""`, leading-zero `"0518431563"`),
 //!    native `.xls` (real OLE2 CFB v3 + BIFF8 with Vietnamese UTF-16LE, formula, merge -> `< 50 ms` `.xlsx` conversion),
 //!    and native `.xlsx` (preserving Unknown Parts & formulas), plus duplicate-path tab reuse.
-//! 3. Crash Recovery auto-save (`%LOCALAPPDATA%\RSpreadsheet\recovery` layout), CRC-32 corruption detection (`TD7`),
+//! 3. Crash Recovery auto-save (`%LOCALAPPDATA%\RSpreadsheet\recovery` layout), CRC-32 corruption detection,
 //!    crash restoration into a fresh `DocumentManager`, and atomic `.xlsx` / `.csv` save (`0` `.rs_tmp` litter).
 
 mod common;
@@ -19,7 +19,7 @@ use rspreadsheet_model::{CellValue, StyleId, Workbook};
 use rspreadsheet_xlsx::{EmptyFormulaSource, LoadOptions, read_xlsx_bytes, write_xlsx_bytes};
 
 #[test]
-fn strictly_blocks_temp_directories_for_persistent_appdata_and_recovery_td7() {
+fn strictly_blocks_temp_directories_for_persistent_appdata_and_recovery() {
     let sys_temp = env::temp_dir();
     let nested_temp = sys_temp.join("RSpreadsheet").join("recovery");
 
@@ -109,7 +109,7 @@ fn multi_tab_open_csv_xls_biff8_xlsx_crash_recovery_and_atomic_save() {
     assert_eq!(
         csv_wb.strings.get(csv_wb.sheets[0].get_value_at(1, 0).as_text().unwrap()),
         "00123",
-        "leading zeros in CSV codes MUST be preserved (TD6)"
+        "leading zeros in CSV codes MUST be preserved"
     );
     assert_eq!(
         csv_wb.strings.get(csv_wb.sheets[0].get_value_at(1, 2).as_text().unwrap()),
@@ -177,7 +177,7 @@ fn multi_tab_open_csv_xls_biff8_xlsx_crash_recovery_and_atomic_save() {
         .expect("restore crash recovery session");
     assert!(restored.info.dirty);
 
-    // Verify CRC-32 corruption rejection (`TD7` component integrity verification)
+    // Verify CRC-32 corruption rejection (component integrity verification)
     let corrupt_xlsx_file = mgr_after_crash
         .recovery_dir()
         .join(format!("tab-{}.recovery.xlsx", restored.info.tab_id));

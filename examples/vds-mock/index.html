@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="X-UA-Compatible" content="IE=edge" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>VDS 模拟环境 · RSpreadsheet 单脚本嵌入验证</title>
+  <link rel="stylesheet" href="/vendor/bootstrap/css/bootstrap.min.css" />
+  <script src="/vendor/jquery.min.js"></script>
+  <script src="/vendor/bootstrap/js/bootstrap.min.js"></script>
+  <script src="/vendor/vue.min.js"></script>
+  <style>
+    body { padding-top: 24px; background: #f5f5f5; }
+    .vds-card { background: #fff; border: 1px solid #ddd; border-radius: 4px; padding: 20px; margin-bottom: 20px; }
+  </style>
+</head>
+<body>
+  <div id="app" class="container">
+    <div class="vds-card">
+      <h3 style="margin-top: 0;">VDS 模拟环境（jQuery 2.1.4 + Bootstrap 3.3.7 + Vue 2.7.14）</h3>
+      <p class="text-muted">
+        当前地址：<code>{{ origin }}</code> ·
+        <code>window.isSecureContext = {{ isSecureContext }}</code> ·
+        jQuery <code>{{ jqVersion }}</code> ·
+        Vue <code>{{ vueVersion }}</code>
+      </p>
+      <div class="row" style="margin-top: 16px;">
+        <div class="col-sm-6">
+          <div class="panel panel-default">
+            <div class="panel-heading"><strong>ShowFileForm（文件预览页）</strong></div>
+            <div class="panel-body">
+              <p>模拟 <code>createPreviewer</code> + <code>preview(blob).then</code> + <code>resize</code> + <code>destroy</code>，仅加载 <code>rspreadsheet-viewer.iife.js</code>。</p>
+              <a class="btn btn-primary" href="/show-file-form.html">打开 ShowFileForm</a>
+            </div>
+          </div>
+        </div>
+        <div class="col-sm-6">
+          <div class="panel panel-default">
+            <div class="panel-heading"><strong>XlsxFileEditForm（多标签编辑页）</strong></div>
+            <div class="panel-body">
+              <p>模拟多标签页、隐藏容器（<code>display: none</code>）、异步 <code>getExcelBlob()</code>、<code>hasUnsavedChanges</code>、<code>retryLoad</code>，仅加载 <code>rspreadsheet-editor.iife.js</code>。</p>
+              <a class="btn btn-success" href="/xlsx-file-edit-form.html">打开 XlsxFileEditForm</a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <script>
+    new Vue({
+      el: '#app',
+      data: {
+        origin: window.location.origin,
+        isSecureContext: String(window.isSecureContext),
+        jqVersion: window.jQuery && window.jQuery.fn ? window.jQuery.fn.jquery : 'missing',
+        vueVersion: window.Vue ? window.Vue.version : 'missing'
+      }
+    });
+  </script>
+</body>
+</html>

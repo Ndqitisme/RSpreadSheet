@@ -14,6 +14,7 @@ import type {
   SheetEdit,
   SheetTabInfo,
   ThemePreference,
+  UnsupportedContentReport,
 } from '@rspreadsheet/core';
 import type {
   CellCoord,
@@ -46,6 +47,7 @@ export type {
   SyncPeerPresence,
   SyncSessionConfig,
   ThemePreference,
+  UnsupportedContentReport,
 };
 
 /** Supported locale tag with autocomplete for built-in locales while accepting any BCP-47 string. */
@@ -65,6 +67,14 @@ export interface PrintRequestEvent {
   readonly sheetIndex: number;
   readonly sheetName: string;
   /** Suppresses `<r-spreadsheet>`'s built-in Print Preview modal when the host handles printing. */
+  preventDefault(): void;
+}
+
+/** Warning event emitted before overwriting/exporting an `.xlsx` that contains unsupported features. */
+export interface SaveWarningEvent {
+  readonly report: UnsupportedContentReport;
+  readonly format: 'xlsx';
+  /** Suppresses `<r-spreadsheet>`'s built-in overwrite warning modal when the host handles it. */
   preventDefault(): void;
 }
 
@@ -148,6 +158,8 @@ export interface RSpreadsheetHandle {
   loadBytes(bytes: Uint8Array | ArrayBuffer, recalculate?: boolean): Promise<void>;
   saveXlsx(): Promise<Uint8Array>;
   saveCsv(sheetIdx?: number, delimiter?: number, utf8Bom?: boolean): Promise<Uint8Array>;
+  /** Reports unsupported `.xlsx` content detected when the current workbook was opened. */
+  getUnsupportedContent(): UnsupportedContentReport;
   setCellInput(sheet: number, row: number, col: number, input: string, nowMs?: number): void;
   undo(nowMs?: number): boolean;
   redo(nowMs?: number): boolean;
@@ -192,6 +204,7 @@ export interface RSpreadsheetProps {
   readonly onSheetChange?: (event: SheetChangeEvent) => void;
   readonly onHyperlinkOpen?: (event: HyperlinkOpenEvent) => void;
   readonly onPrintRequest?: (event: PrintRequestEvent) => void;
+  readonly onSaveWarning?: (event: SaveWarningEvent) => void;
   readonly onCollabStateChange?: (state: SyncConnectionState) => void;
   readonly onPresenceChange?: (peers: readonly SyncPeerPresence[]) => void;
   readonly onError?: (error: RSpreadsheetErrorEvent) => void;

@@ -98,7 +98,26 @@ const DESKTOP_MESSAGES = {
     errCloseTab: 'Không đóng được thẻ tài liệu.',
     errNewTab: 'Không tạo được bảng tính mới.',
     errOpenFile: 'Không mở được tệp.',
+    errFileTooLarge: (actualMib, maxMib) =>
+      `Tệp quá lớn (${actualMib} MiB), vượt giới hạn tối đa ${maxMib} MiB. Tách bảng tính thành các tệp nhỏ hơn hoặc xóa bớt trang tính/dòng không dùng, sau đó mở lại.`,
+    errDecompressionLimit: (maxMib) =>
+      `Dữ liệu giải nén của tệp vượt quá giới hạn tối đa ${maxMib} MiB. Tách bảng tính thành các tệp nhỏ hơn hoặc xóa bớt trang tính/dòng trống, sau đó mở lại.`,
     errSaveFile: 'Không lưu được tệp bảng tính.',
+    saveWarningTitle: 'Cảnh báo mất dữ liệu khi lưu .xlsx',
+    saveWarningLead:
+      'Tệp này có thành phần mà RSpreadsheet chưa lưu lại được. Ghi đè lên tệp gốc sẽ làm mất các mục sau:',
+    saveWarningSheetProtection: (count, sheets) =>
+      `Bảo vệ trang tính (${count} trang tính: ${sheets}) — khóa bảo vệ sẽ bị gỡ bỏ`,
+    saveWarningExternalFormulas: (count, sheets) =>
+      `Công thức tham chiếu tệp ngoài (${count} công thức trên ${sheets}) — sẽ chuyển thành giá trị tĩnh`,
+    saveWarningControls: (count, sheets) =>
+      `Điều khiển biểu mẫu / ActiveX (${count} điều khiển trên ${sheets}) — sẽ bị xóa`,
+    saveWarningOleObjects: (count, sheets) =>
+      `Đối tượng nhúng OLE (${count} đối tượng trên ${sheets}) — sẽ bị xóa`,
+    saveWarningHint:
+      'Chọn "Lưu bản khác" để giữ nguyên tệp gốc, hoặc "Tiếp tục" để ghi đè.',
+    saveWarningSaveAs: 'Lưu bản khác',
+    saveWarningContinue: 'Tiếp tục',
     printEscapeRegion: 'Điều khiển chế độ in',
     printEscapeText:
       'Chế độ trang in giấy trắng đang hiển thị. Sau khi hoàn tất hoặc hủy hộp thoại in, nhấn Esc hoặc bấm nút bên phải để quay lại bảng tính.',
@@ -196,7 +215,26 @@ const DESKTOP_MESSAGES = {
     errCloseTab: 'Could not close document tab.',
     errNewTab: 'Could not create a new workbook.',
     errOpenFile: 'Could not open file.',
+    errFileTooLarge: (actualMib, maxMib) =>
+      `File is too large (${actualMib} MiB), exceeding the ${maxMib} MiB maximum limit. Split the workbook into smaller files or remove unused sheets/rows and reopen.`,
+    errDecompressionLimit: (maxMib) =>
+      `Unpacked workbook data exceeds the ${maxMib} MiB maximum limit. Split the workbook into smaller files or remove unused sheets/rows and reopen.`,
     errSaveFile: 'Could not save workbook.',
+    saveWarningTitle: 'Unsupported content will be lost on save',
+    saveWarningLead:
+      'This workbook contains features that RSpreadsheet does not preserve when saving. Overwriting the original file will lose:',
+    saveWarningSheetProtection: (count, sheets) =>
+      `Sheet protection (${count} sheet(s): ${sheets}) — protection locks will be removed`,
+    saveWarningExternalFormulas: (count, sheets) =>
+      `External workbook formulas (${count} formula(s) on ${sheets}) — will be converted to static values`,
+    saveWarningControls: (count, sheets) =>
+      `Form / ActiveX controls (${count} control(s) on ${sheets}) — will be removed`,
+    saveWarningOleObjects: (count, sheets) =>
+      `Embedded OLE objects (${count} object(s) on ${sheets}) — will be removed`,
+    saveWarningHint:
+      'Choose "Save As" to keep the original file intact, or "Continue" to overwrite.',
+    saveWarningSaveAs: 'Save As',
+    saveWarningContinue: 'Continue',
     printEscapeRegion: 'Print mode controls',
     printEscapeText:
       'Light-paper print preview is active. After printing or canceling, press Esc or click the button to return to the grid.',
@@ -294,7 +332,26 @@ const DESKTOP_MESSAGES = {
     errCloseTab: '无法关闭文档标签页。',
     errNewTab: '无法新建工作簿。',
     errOpenFile: '无法打开文件。',
+    errFileTooLarge: (actualMib, maxMib) =>
+      `文件过大（${actualMib} MiB），超出最大限制 ${maxMib} MiB。请将工作簿拆分为较小的文件，或删除未使用的工作表/行后重新打开。`,
+    errDecompressionLimit: (maxMib) =>
+      `文件解压后的数据超出最大限制 ${maxMib} MiB。请将工作簿拆分为较小的文件，或删除未使用的工作表/空行后重新打开。`,
     errSaveFile: '无法保存工作簿文件。',
+    saveWarningTitle: '保存为 .xlsx 时将丢失不受支持的内容',
+    saveWarningLead:
+      '此工作簿包含 RSpreadsheet 保存时无法保留的内容。覆盖原文件将丢失以下内容：',
+    saveWarningSheetProtection: (count, sheets) =>
+      `工作表保护（${count} 个工作表：${sheets}）——保护锁定将被移除`,
+    saveWarningExternalFormulas: (count, sheets) =>
+      `外部工作簿公式（${count} 个公式，位于 ${sheets}）——将转为静态值`,
+    saveWarningControls: (count, sheets) =>
+      `表单 / ActiveX 控件（${count} 个控件，位于 ${sheets}）——将被移除`,
+    saveWarningOleObjects: (count, sheets) =>
+      `嵌入的 OLE 对象（${count} 个对象，位于 ${sheets}）——将被移除`,
+    saveWarningHint:
+      '选择“另存为”以保留原文件，或选择“继续”以覆盖原文件。',
+    saveWarningSaveAs: '另存为',
+    saveWarningContinue: '继续',
     printEscapeRegion: '打印模式控制栏',
     printEscapeText:
       '当前处于白纸打印预览模式。完成或取消打印后，按 Esc 或点击右侧按钮返回表格。',
@@ -438,6 +495,7 @@ async function createDesktopWasmBackend(localeId) {
       localeId,
       wasmModule: {
         WorkbookEngine: wasmMod.WorkbookEngine,
+        WorkbookLoadSession: wasmMod.WorkbookLoadSession,
         memory,
       },
       xlsLazyLoader,
@@ -473,6 +531,8 @@ async function bootstrap() {
 
   const printDialog = document.getElementById('rs-print-dialog');
   const printPreviewFrame = document.getElementById('rs-print-preview-frame');
+  const saveWarningDialog = document.getElementById('rs-save-warning-dialog');
+  const saveWarningList = document.getElementById('save-warning-list');
   const localeSelectEl = document.getElementById('rs-locale-select');
 
   let currentLocale = detectInitialDesktopLocale(el);
@@ -487,6 +547,8 @@ async function bootstrap() {
   let autosaveTimer = null;
   let autosaveIdleId = null;
   let toastTimer = null;
+  let lastPersistentErrorPayload = null;
+  let hostLoadingDepth = 0;
   let lanPollTimer = null;
   let lanPollInFlight = false;
   let dialogInFlight = false;
@@ -501,6 +563,8 @@ async function bootstrap() {
   let lastExportMs = 0;
   const tabSavedContentVersion = new Map();
   const tabSnapshotSeq = new Map();
+  const tabUnsupportedReports = new Map();
+  let activeSaveWarningReport = null;
   let inFlightRecoveryUpload = null; // { tabId, seq, versionAtExport, controller, promise }
 
   function syncAnimationsPaused() {
@@ -678,9 +742,31 @@ async function bootstrap() {
     setForLabel('join-pin-input', m.joinPinLabel);
     setElementText('btn-join-lan-submit', m.joinSubmit);
 
+    setElementText('save-warning-title', m.saveWarningTitle);
+    setElementText('save-warning-lead', m.saveWarningLead);
+    setElementText('save-warning-hint', m.saveWarningHint);
+    setElementText('btn-save-warning-cancel', m.cancel);
+    setElementText('btn-save-warning-continue', m.saveWarningContinue);
+    setElementText('btn-save-warning-save-as', m.saveWarningSaveAs);
+    if (activeSaveWarningReport && saveWarningDialog?.open) {
+      populateSaveWarningItems(activeSaveWarningReport);
+    }
+
     renderTabBar();
     updateRecoveryBanner();
     updateLanUi(lastLanStatus || { active: false });
+    hideToast();
+    if (lastPersistentErrorPayload) {
+      const bannerVisible = el?.shadowRoot?.querySelector?.('.rs-error-banner')?.hidden === false;
+      if (bannerVisible) {
+        const formatted = formatDesktopError(lastPersistentErrorPayload, l10n().errGenericApp);
+        if (formatted.persistent) {
+          el.showErrorMessage?.(formatted.text);
+        }
+      } else {
+        lastPersistentErrorPayload = null;
+      }
+    }
   }
 
   // Initialize @rspreadsheet/wasm engine (303 Excel 365 functions + 60 FPS RSF1)
@@ -694,6 +780,150 @@ async function bootstrap() {
   applyLocale(currentLocale, false);
   syncAnimationsPaused();
 
+  function formatDesktopError(payloadOrErr, fallback) {
+    const code = payloadOrErr?.code || '';
+    const details = payloadOrErr?.details || null;
+    const rawMsg = typeof payloadOrErr?.message === 'string' ? payloadOrErr.message : '';
+    const m = l10n();
+    if (code === 'FILE_TOO_LARGE' || code === 'WASM_INPUT_TOO_LARGE') {
+      const actualBytes =
+        typeof details?.actualBytes === 'number' ? details.actualBytes : NaN;
+      const maxBytes =
+        typeof details?.maxBytes === 'number' ? details.maxBytes : 128 * 1024 * 1024;
+      const actualMib = Number.isFinite(actualBytes)
+        ? (actualBytes / (1024 * 1024)).toFixed(1)
+        : '>128';
+      const maxMib = String(Math.round(maxBytes / (1024 * 1024)));
+      return { text: m.errFileTooLarge(actualMib, maxMib), persistent: true };
+    }
+    if (
+      code === 'DECOMPRESSION_LIMIT_EXCEEDED' ||
+      code === 'WASM_DECOMPRESSION_LIMIT' ||
+      /ZIP decompression limit/i.test(rawMsg)
+    ) {
+      const maxBytes =
+        typeof details?.maxBytes === 'number' ? details.maxBytes : 1536 * 1024 * 1024;
+      const maxMib = String(Math.max(1, Math.round(maxBytes / (1024 * 1024))));
+      return { text: m.errDecompressionLimit(maxMib), persistent: true };
+    }
+    return { text: rawMsg || fallback, persistent: false };
+  }
+
+  function hideToast() {
+    if (toastTimer) {
+      clearTimeout(toastTimer);
+      toastTimer = null;
+    }
+    if (toastEl) {
+      toastEl.hidden = true;
+    }
+  }
+
+  function formatDesktopSheetList(sheets, maxShown = 4) {
+    if (!Array.isArray(sheets) || sheets.length === 0) return '—';
+    if (sheets.length <= maxShown) return sheets.join(', ');
+    return `${sheets.slice(0, maxShown).join(', ')} (+${sheets.length - maxShown})`;
+  }
+
+  function populateSaveWarningItems(report) {
+    if (!saveWarningList) return;
+    const m = l10n();
+    saveWarningList.innerHTML = '';
+    const items = [];
+    if (Array.isArray(report?.protectedSheets) && report.protectedSheets.length > 0) {
+      items.push(
+        m.saveWarningSheetProtection(
+          report.protectedSheets.length,
+          formatDesktopSheetList(report.protectedSheets),
+        ),
+      );
+    }
+    if (report?.externalFormulaCount > 0) {
+      items.push(
+        m.saveWarningExternalFormulas(
+          report.externalFormulaCount,
+          formatDesktopSheetList(report.externalFormulaSheets),
+        ),
+      );
+    }
+    if (report?.controlCount > 0) {
+      items.push(
+        m.saveWarningControls(
+          report.controlCount,
+          formatDesktopSheetList(report.controlSheets),
+        ),
+      );
+    }
+    if (report?.oleObjectCount > 0) {
+      items.push(
+        m.saveWarningOleObjects(
+          report.oleObjectCount,
+          formatDesktopSheetList(report.oleObjectSheets),
+        ),
+      );
+    }
+    for (const line of items) {
+      const li = document.createElement('li');
+      li.textContent = line;
+      saveWarningList.appendChild(li);
+    }
+  }
+
+  function promptDesktopSaveWarning(report) {
+    if (!saveWarningDialog || typeof saveWarningDialog.showModal !== 'function') {
+      return Promise.resolve('cancel');
+    }
+    const m = l10n();
+    setElementText('save-warning-title', m.saveWarningTitle);
+    setElementText('save-warning-lead', m.saveWarningLead);
+    setElementText('save-warning-hint', m.saveWarningHint);
+    setElementText('btn-save-warning-cancel', m.cancel);
+    setElementText('btn-save-warning-continue', m.saveWarningContinue);
+    setElementText('btn-save-warning-save-as', m.saveWarningSaveAs);
+    activeSaveWarningReport = report;
+    populateSaveWarningItems(report);
+
+    return new Promise((resolve) => {
+      let settled = false;
+      const closeBtn = document.getElementById('btn-save-warning-close');
+      const cancelBtn = document.getElementById('btn-save-warning-cancel');
+      const continueBtn = document.getElementById('btn-save-warning-continue');
+      const saveAsBtn = document.getElementById('btn-save-warning-save-as');
+
+      const finish = (choice) => {
+        if (settled) return;
+        settled = true;
+        activeSaveWarningReport = null;
+        closeBtn?.removeEventListener('click', onCancel);
+        cancelBtn?.removeEventListener('click', onCancel);
+        continueBtn?.removeEventListener('click', onContinue);
+        saveAsBtn?.removeEventListener('click', onSaveAs);
+        saveWarningDialog.removeEventListener('cancel', onDialogCancel);
+        if (saveWarningDialog.open) {
+          saveWarningDialog.close();
+        }
+        resolve(choice);
+      };
+
+      const onCancel = () => finish('cancel');
+      const onContinue = () => finish('continue');
+      const onSaveAs = () => finish('save-as');
+      const onDialogCancel = (ev) => {
+        ev.preventDefault();
+        finish('cancel');
+      };
+
+      closeBtn?.addEventListener('click', onCancel);
+      cancelBtn?.addEventListener('click', onCancel);
+      continueBtn?.addEventListener('click', onContinue);
+      saveAsBtn?.addEventListener('click', onSaveAs);
+      saveWarningDialog.addEventListener('cancel', onDialogCancel);
+
+      saveWarningDialog.showModal();
+      saveAsBtn?.focus();
+    });
+  }
+
   function showToast(message, tone = 'info', durationMs = 3800) {
     if (!toastEl) return;
     if (toastTimer) clearTimeout(toastTimer);
@@ -703,6 +933,40 @@ async function bootstrap() {
     toastTimer = setTimeout(() => {
       toastEl.hidden = true;
     }, durationMs);
+  }
+
+  function beginHostLoadingIndicator(fileName) {
+    hostLoadingDepth += 1;
+    el.beginLoadingIndicator?.(fileName);
+  }
+
+  function releaseHostLoadingIndicator(all = false) {
+    if (all) {
+      while (hostLoadingDepth > 0) {
+        hostLoadingDepth -= 1;
+        el.endLoadingIndicator?.(false);
+      }
+      return;
+    }
+    if (hostLoadingDepth > 0) {
+      hostLoadingDepth -= 1;
+      el.endLoadingIndicator?.(false);
+    }
+  }
+
+  function presentDesktopError(payloadOrErr, fallback) {
+    const formatted = formatDesktopError(payloadOrErr, fallback);
+    if (formatted.persistent) {
+      lastPersistentErrorPayload = {
+        code: payloadOrErr?.code,
+        details: payloadOrErr?.details,
+        message: payloadOrErr?.message,
+      };
+      hideToast();
+      el.showErrorMessage?.(formatted.text);
+    } else {
+      showToast(formatted.text, 'error');
+    }
   }
 
   function applyTheme(nextTheme, notifyHost = true) {
@@ -917,7 +1181,7 @@ async function bootstrap() {
   }
 
   async function loadWorkbookBytesIntoGrid(bytes, tabId) {
-    // Preserve unsaved edits of the previously loaded tab before swapping workbook bytes (GD6)
+    // Preserve unsaved edits of the previously loaded tab before swapping workbook bytes
     const prevLoadedId = loadedTabId !== null ? loadedTabId : activeTabId;
     if (
       isNativeDesktopHost &&
@@ -947,12 +1211,17 @@ async function bootstrap() {
     suppressDirtyMark = true;
     try {
       await el.loadBytes(bytes, false);
+      lastPersistentErrorPayload = null;
       if (typeof tabId === 'number') {
         activeTabId = tabId;
         loadedTabId = tabId;
         const ver = currentContentVersion();
         if (ver !== null) {
           tabSavedContentVersion.set(tabId, ver);
+        }
+        const unsupported = el.getUnsupportedContent?.();
+        if (unsupported?.hasUnsupported) {
+          tabUnsupportedReports.set(tabId, unsupported);
         }
       }
       renderTabBar();
@@ -1035,6 +1304,7 @@ async function bootstrap() {
       });
       tabSavedContentVersion.delete(targetTabId);
       tabSnapshotSeq.delete(targetTabId);
+      tabUnsupportedReports.delete(targetTabId);
       if (closingLanSharedTab) {
         updateLanUi({ active: false });
       }
@@ -1214,7 +1484,7 @@ async function bootstrap() {
         syncTabStateFromResult(res);
       }
     } catch (err) {
-      showToast(err.message || l10n().errOpenFile, 'error');
+      presentDesktopError(err, l10n().errOpenFile);
     } finally {
       dialogInFlight = false;
       syncAnimationsPaused();
@@ -1223,10 +1493,36 @@ async function bootstrap() {
 
   async function handleSave(forceSaveAs = false) {
     if (!isNativeDesktopHost || activeTabId === null || dialogInFlight) return;
+    const savingTabId = activeTabId;
+    const currentTab = tabs.find((t) => t.tabId === savingTabId);
+    const liveReport = el.getUnsupportedContent?.();
+    const unsupportedReport = liveReport?.hasUnsupported
+      ? liveReport
+      : tabUnsupportedReports.get(savingTabId) || null;
+    const isOverwriteXlsx =
+      !forceSaveAs &&
+      Boolean(currentTab?.filePath) &&
+      (currentTab?.formatBadge === 'XLSX' || /\.xls[xm]$/i.test(String(currentTab?.filePath || '')));
+
+    if (isOverwriteXlsx && unsupportedReport?.hasUnsupported) {
+      dialogInFlight = true;
+      syncAnimationsPaused();
+      let decision = 'cancel';
+      try {
+        decision = await promptDesktopSaveWarning(unsupportedReport);
+      } finally {
+        dialogInFlight = false;
+        syncAnimationsPaused();
+      }
+      if (decision === 'cancel') return;
+      if (decision === 'save-as') {
+        return handleSave(true);
+      }
+    }
+
     dialogInFlight = true;
     syncAnimationsPaused();
     try {
-      const savingTabId = activeTabId;
       cancelScheduledAutosave();
       await settleInFlightRecoveryUpload({ tabId: savingTabId, abort: true });
       const versionAtExport = currentContentVersion();
@@ -1238,6 +1534,8 @@ async function bootstrap() {
         : { tabId: savingTabId, xlsxBase64, snapshotSeq, promptIfSaveAsRequired: true };
       const res = await callHostRpc(method, params, 0);
       if (res && res.saved) {
+        el.clearUnsupportedContent?.();
+        tabUnsupportedReports.delete(savingTabId);
         if (versionAtExport !== null) {
           advanceTabSavedContentVersion(savingTabId, versionAtExport);
         }
@@ -1651,6 +1949,7 @@ async function bootstrap() {
         } else {
           const err = new Error(msg.error?.message || 'Lỗi xử lý lệnh IPC từ Host.');
           err.code = msg.error?.code;
+          err.details = msg.error?.details;
           entry.reject(err);
         }
       }
@@ -1659,6 +1958,12 @@ async function bootstrap() {
 
     if (msg.type === 'event') {
       switch (msg.event) {
+        case 'desktop-load-start':
+          beginHostLoadingIndicator(msg.payload?.fileName);
+          break;
+        case 'desktop-load-end':
+          releaseHostLoadingIndicator(false);
+          break;
         case 'desktop-tabs-changed':
           syncTabStateFromResult(msg.payload);
           break;
@@ -1667,12 +1972,22 @@ async function bootstrap() {
             void loadWorkbookBytesIntoGrid(
               base64ToUint8(msg.payload.xlsxBase64),
               msg.payload.tabId,
-            );
+            )
+              .catch((err) => {
+                presentDesktopError(err, l10n().errOpenFile);
+              })
+              .finally(() => {
+                releaseHostLoadingIndicator(false);
+              });
+          } else {
+            releaseHostLoadingIndicator(false);
           }
           break;
-        case 'desktop-error':
-          showToast(msg.payload?.message || l10n().errGenericApp, 'error');
+        case 'desktop-error': {
+          releaseHostLoadingIndicator(true);
+          presentDesktopError(msg.payload, l10n().errGenericApp);
           break;
+        }
         case 'desktop-window-close-requested':
           void handleHostCloseRequested();
           break;
@@ -1729,8 +2044,12 @@ async function bootstrap() {
         try {
           await loadWorkbookBytesIntoGrid(copied, tabId);
         } catch (err) {
-          showToast(err.message || l10n().errSharedBuf, 'error');
+          presentDesktopError(err, l10n().errSharedBuf);
+        } finally {
+          releaseHostLoadingIndicator(false);
         }
+      } else {
+        releaseHostLoadingIndicator(false);
       }
     });
   }

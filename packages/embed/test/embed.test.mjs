@@ -1,0 +1,626 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { describe, test } from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import vm from 'node:vm';
+import zlib from 'node:zlib';
+
+import {
+  init,
+  initEditorWasm,
+  isWasmTrapError,
+  registerEditorPkgLoader,
+  resetEditorWasmRuntime,
+} from '../dist/index.js';
+
+const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(THIS_DIR, '..', '..', '..');
+const WASM_PKG_DIR = path.join(REPO_ROOT, 'packages', 'wasm', 'dist', 'pkg');
+const ARTIFACT_DIR = path.join(REPO_ROOT, 'artifacts', 'embed', 'rspreadsheet');
+
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c ^= buf[i];
+    for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (0xedb88320 & -(c & 1));
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function buildStoredZip(entries) {
+  const localChunks = [];
+  const centralChunks = [];
+  let offset = 0;
+  for (const [name, content] of entries) {
+    const nameBuf = Buffer.from(name, 'utf8');
+    const dataBuf = Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8');
+    const crc = crc32(dataBuf);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(dataBuf.length, 18);
+    local.writeUInt32LE(dataBuf.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    localChunks.push(local, nameBuf, dataBuf);
+
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(dataBuf.length, 20);
+    central.writeUInt32LE(dataBuf.length, 24);
+    central.writeUInt16LE(nameBuf.length, 28);
+    central.writeUInt32LE(offset, 42);
+    centralChunks.push(central, nameBuf);
+
+    offset += local.length + nameBuf.length + dataBuf.length;
+  }
+  const cdSize = centralChunks.reduce((a, b) => a + b.length, 0);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(cdSize, 12);
+  eocd.writeUInt32LE(offset, 16);
+  return new Uint8Array(Buffer.concat([...localChunks, ...centralChunks, eocd]));
+}
+
+function makeSampleXlsx(label = 'Hello', amount = 42, withProtection = false) {
+  const prot = withProtection ? '<sheetProtection sheet="1"/>' : '';
+  return buildStoredZip([
+    [
+      '[Content_Types].xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>`,
+    ],
+    [
+      '_rels/.rels',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>`,
+    ],
+    [
+      'xl/workbook.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets>
+</workbook>`,
+    ],
+    [
+      'xl/_rels/workbook.xml.rels',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>`,
+    ],
+    [
+      'xl/worksheets/sheet1.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1" t="inlineStr"><is><t>${label}</t></is></c>
+      <c r="B1"><v>${amount}</v></c>
+      <c r="C1"><f>B1*2</f><v>${amount * 2}</v></c>
+    </row>
+  </sheetData>
+  ${prot}
+</worksheet>`,
+    ],
+  ]);
+}
+
+function installMinimalEditorDom() {
+  const prev = {
+    document: globalThis.document,
+    window: globalThis.window,
+    HTMLElement: globalThis.HTMLElement,
+    CustomEvent: globalThis.CustomEvent,
+    customElements: globalThis.customElements,
+  };
+
+  class MiniNode {
+    constructor(tag) {
+      this.tagName = tag.toUpperCase();
+      this.attrs = new Map();
+      this.style = {};
+      this.children = [];
+      this.parentElement = null;
+      this.listeners = new Map();
+      this.ownerDocument = doc;
+      this._backend = null;
+    }
+    setAttribute(k, v) {
+      this.attrs.set(k, String(v));
+    }
+    getAttribute(k) {
+      return this.attrs.get(k) ?? null;
+    }
+    hasAttribute(k) {
+      return this.attrs.has(k);
+    }
+    appendChild(child) {
+      child.parentElement = this;
+      this.children.push(child);
+      return child;
+    }
+    remove() {
+      if (!this.parentElement) return;
+      const idx = this.parentElement.children.indexOf(this);
+      if (idx >= 0) this.parentElement.children.splice(idx, 1);
+      this.parentElement = null;
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+      this.listeners.get(type).add(fn);
+    }
+    removeEventListener(type, fn) {
+      this.listeners.get(type)?.delete(fn);
+    }
+    dispatchEvent(ev) {
+      for (const fn of [...(this.listeners.get(ev.type) ?? [])]) fn(ev);
+      return !ev.defaultPrevented;
+    }
+    getBoundingClientRect() {
+      return { width: 800, height: 600, left: 0, top: 0, right: 800, bottom: 600 };
+    }
+    get backend() {
+      return this._backend;
+    }
+    set backend(b) {
+      this._backend = b;
+    }
+    async loadBytes(bytes, recalc = false) {
+      await this._backend.loadBytes(bytes, recalc);
+      this.dispatchEvent(new globalThis.CustomEvent('rs-cell-change', { detail: { kind: 'load', sheetIndex: 0 } }));
+    }
+    async saveXlsx() {
+      return this._backend.saveXlsx();
+    }
+    getUnsupportedContent() {
+      return this._backend.getUnsupportedContent();
+    }
+    clearUnsupportedContent() {
+      this._backend.clearUnsupportedContent();
+    }
+    clearErrorMessage() {}
+    showErrorMessage() {}
+  }
+
+  const registry = new Map();
+  const doc = {
+    createElement(tag) {
+      return new MiniNode(tag);
+    },
+    querySelector() {
+      return null;
+    },
+    scripts: [],
+    currentScript: null,
+  };
+
+  class MockCustomEvent {
+    constructor(type, init = {}) {
+      this.type = type;
+      this.detail = init.detail;
+      this.cancelable = Boolean(init.cancelable);
+      this.defaultPrevented = false;
+    }
+    preventDefault() {
+      if (this.cancelable) this.defaultPrevented = true;
+    }
+  }
+
+  globalThis.document = doc;
+  globalThis.window = { devicePixelRatio: 1 };
+  globalThis.HTMLElement = MiniNode;
+  globalThis.CustomEvent = MockCustomEvent;
+  globalThis.customElements = {
+    define(name, ctor) {
+      registry.set(name, ctor);
+    },
+    get(name) {
+      return registry.get(name);
+    },
+  };
+
+  return {
+    createHost: () => new MiniNode('div'),
+    cleanup() {
+      for (const [k, v] of Object.entries(prev)) {
+        if (v === undefined) delete globalThis[k];
+        else globalThis[k] = v;
+      }
+    },
+  };
+}
+
+let cachedGlue = null;
+async function loadRawGlueWithReset() {
+  if (!cachedGlue) {
+    const gluePath = path.join(WASM_PKG_DIR, 'rspreadsheet_wasm.js');
+    // Import raw glue directly; wrap with synthetic reset fallback if file predates rebuild
+    const raw = await import(pathToFileURL(gluePath).href);
+    cachedGlue = raw;
+  }
+  return cachedGlue;
+}
+
+describe('@rspreadsheet/embed — RSpreadsheetEditor API, multi-instance, lazy .xls & trap recovery', () => {
+  test('init/load/edit/isDirty/markSaved/saveBlob/destroy + multiple independent instances + lazy .xls', async () => {
+    const dom = installMinimalEditorDom();
+    try {
+      resetEditorWasmRuntime();
+      registerEditorPkgLoader(loadRawGlueWithReset);
+      const rawWasm = fs.readFileSync(path.join(WASM_PKG_DIR, 'rspreadsheet_wasm_bg.wasm'));
+      const gzWasm = new Uint8Array(zlib.gzipSync(rawWasm, { level: 9 }));
+
+      let xlsCalls = 0;
+      const sample1 = makeSampleXlsx('Alpha', 10, true);
+      const sample2 = makeSampleXlsx('Beta', 25, false);
+      const sample3 = makeSampleXlsx('Gamma', 50, false);
+
+      const h1 = dom.createHost();
+      const h2 = dom.createHost();
+      const h3 = dom.createHost();
+
+      const changes1 = [];
+      const ed1 = init(h1, {
+        locale: 'zh-CN',
+        theme: 'light',
+        wasmUrl: gzWasm,
+        showContextmenu: false, // legacy unknown option ignored cleanly
+        xlsConverter: async () => {
+          xlsCalls += 1;
+          return sample1;
+        },
+        onChange: (ev) => changes1.push(ev),
+      });
+      const ed2 = init(h2, { locale: 'vi-VN', wasmUrl: gzWasm });
+      const ed3 = init(h3, { locale: 'en-US', wasmUrl: gzWasm });
+
+      // Host-app actions hidden + flat styling applied
+      assert.equal(ed1.getElement().hasAttribute('hide-app-actions'), true);
+      assert.equal(ed1.getElement().hasAttribute('flat'), true);
+      assert.equal(ed1.getElement().getAttribute('locale'), 'zh-CN');
+
+      await ed1.load(new Blob([sample1]));
+      await ed2.load(sample2.buffer);
+      await ed3.load(sample3);
+
+      assert.equal(xlsCalls, 0, '.xls converter must NOT run for .xlsx');
+      assert.equal(ed1.isDirty(), false);
+      assert.equal(ed2.isDirty(), false);
+      assert.equal(ed1.getUnsupportedContent().hasUnsupported, true);
+      assert.deepEqual(ed1.getUnsupportedContent().protectedSheets, ['Sheet1']);
+
+      // Edit ed1 & ed3 independently
+      const el1 = ed1.getElement();
+      el1.backend.setCellInput(0, 0, 1, '100', Date.now());
+      el1.dispatchEvent(new globalThis.CustomEvent('rs-cell-change', { detail: { kind: 'cell-input', sheetIndex: 0 } }));
+      assert.equal(ed1.isDirty(), true);
+      assert.equal(ed2.isDirty(), false);
+      assert.equal(changes1.length, 1);
+
+      // Destroy middle instance (ed2) — ed1 and ed3 MUST remain unaffected!
+      ed2.destroy();
+      assert.equal(ed2.getElement(), null);
+      assert.equal(h2.children.length, 0);
+
+      // Save ed1 as Blob -> reload into fresh instance -> verify formula C1 = B1*2 = 200 preserved!
+      const blob1 = await ed1.saveBlob();
+      assert.equal(
+        blob1.type,
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      );
+      const savedBytes1 = new Uint8Array(await blob1.arrayBuffer());
+      assert.ok(savedBytes1.byteLength > 200);
+
+      ed1.markSaved();
+      assert.equal(ed1.isDirty(), false);
+      assert.equal(ed1.getUnsupportedContent().hasUnsupported, false);
+
+      // Reload saved blob into ed3 and verify B1=100, C1=200 & formula =B1*2 preserved!
+      await ed3.load(savedBytes1);
+      const el3 = ed3.getElement();
+      assert.equal(el3.backend.getCellSnapshot(0, 0, 1).displayText, '100');
+      assert.equal(el3.backend.getCellSnapshot(0, 0, 2).displayText, '200');
+      assert.equal(el3.backend.getCellSnapshot(0, 0, 2).formula, '=B1*2');
+
+      // Lazy `.xls` triggers ONLY when OLE2 magic bytes are passed
+      const fakeOle2 = new Uint8Array(64);
+      fakeOle2.set([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1], 0);
+      await ed1.load(fakeOle2);
+      assert.equal(xlsCalls, 1);
+
+      ed1.destroy();
+      ed3.destroy();
+      ed1.destroy(); // idempotent
+    } finally {
+      dom.cleanup();
+    }
+  });
+
+  test('WASM crash recovery resets cleanly in IIFE mode via __rspreadsheet_reset and recovers editor', async () => {
+    assert.equal(isWasmTrapError(new WebAssembly.RuntimeError('unreachable')), true);
+    assert.equal(isWasmTrapError(new Error('normal')), false);
+
+    resetEditorWasmRuntime();
+    const rawWasm = new Uint8Array(fs.readFileSync(path.join(WASM_PKG_DIR, 'rspreadsheet_wasm_bg.wasm')));
+    const glue = await loadRawGlueWithReset();
+
+    // Must NOT be skipped: build-wasm.mjs emits __rspreadsheet_reset() directly into rspreadsheet_wasm.js
+    assert.equal(
+      typeof glue.__rspreadsheet_reset,
+      'function',
+      'rspreadsheet_wasm.js must export __rspreadsheet_reset()',
+    );
+
+    registerEditorPkgLoader(async () => glue);
+    const b1 = await initEditorWasm({ wasmUrl: rawWasm });
+    const e1 = new b1.WorkbookEngine('en-US');
+    e1.set_cell_input(0, 0, 0, '42', Date.now());
+    e1.free();
+
+    resetEditorWasmRuntime();
+    const b2 = await initEditorWasm({ wasmUrl: rawWasm });
+    assert.notEqual(b1, b2, 'resetEditorWasmRuntime must produce fresh binding');
+    assert.notEqual(b1.memory, b2.memory, 'resetEditorWasmRuntime must allocate fresh Memory');
+    const e2 = new b2.WorkbookEngine('en-US');
+    e2.set_cell_input(0, 0, 0, '99', Date.now());
+    assert.equal(e2.get_cell_display(0, 0, 0), '99');
+    e2.free();
+
+    // End-to-end editor recovery: a WebAssembly.RuntimeError during load resets WASM and the very next load succeeds!
+    const dom = installMinimalEditorDom();
+    try {
+      let injectTrapOnce = true;
+      resetEditorWasmRuntime();
+      registerEditorPkgLoader(async () => ({
+        ...glue,
+        WorkbookLoadSession: {
+          start(bytes, recalc) {
+            if (injectTrapOnce) {
+              injectTrapOnce = false;
+              throw new WebAssembly.RuntimeError('unreachable');
+            }
+            return glue.WorkbookLoadSession.start(bytes, recalc);
+          },
+        },
+      }));
+
+      const errors = [];
+      const host = dom.createHost();
+      const ed = init(host, {
+        locale: 'zh-CN',
+        wasmUrl: rawWasm,
+        onError: (e) => errors.push(e),
+      });
+
+      const validXlsx = makeSampleXlsx('Recovered', 77, false);
+      await assert.rejects(() => ed.load(validXlsx), (err) => err?.code === 'WASM_TRAPPED');
+      assert.equal(errors.length, 1);
+      assert.equal(errors[0].code, 'WASM_TRAPPED');
+      assert.match(errors[0].message, /重置/);
+
+      // Very next load MUST succeed on the first retry with fresh WASM Memory!
+      await ed.load(validXlsx);
+      assert.equal(ed.getElement().backend.getCellSnapshot(0, 0, 0).displayText, 'Recovered');
+      assert.equal(ed.getElement().backend.getCellSnapshot(0, 0, 2).displayText, '154');
+      const outBlob = await ed.saveBlob();
+      assert.ok(outBlob.size > 200);
+      ed.destroy();
+    } finally {
+      resetEditorWasmRuntime();
+      registerEditorPkgLoader(loadRawGlueWithReset);
+      dom.cleanup();
+    }
+  });
+
+  test('error handling: empty, corrupt ZIP, encrypted OLE2, unsupported binary (PDF/PNG), CSV & runtime locale/theme', async () => {
+    const dom = installMinimalEditorDom();
+    try {
+      resetEditorWasmRuntime();
+      registerEditorPkgLoader(loadRawGlueWithReset);
+      const rawWasm = new Uint8Array(fs.readFileSync(path.join(WASM_PKG_DIR, 'rspreadsheet_wasm_bg.wasm')));
+
+      const host = dom.createHost();
+      const errors = [];
+      const ed = init(host, { locale: 'zh-CN', theme: 'light', wasmUrl: rawWasm });
+      const unsub = ed.on('error', (e) => errors.push(e));
+
+      await assert.rejects(() => ed.load(new Uint8Array(0)), (e) => e?.code === 'EMPTY_FILE');
+      await assert.rejects(
+        () => ed.load(new Uint8Array([0x50, 0x4b, 0x03, 0x04, 1, 2, 3, 4, 5, 6])),
+        (e) => e?.code === 'CORRUPT_ZIP',
+      );
+      const encryptedOle2 = new Uint8Array(128);
+      encryptedOle2.set([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1], 0);
+      const encMarker = 'EncryptedPackage';
+      for (let i = 0; i < encMarker.length; i++) encryptedOle2[32 + i * 2] = encMarker.charCodeAt(i);
+      await assert.rejects(() => ed.load(encryptedOle2), (e) => e?.code === 'ENCRYPTED_FILE');
+      await assert.rejects(
+        () => ed.load(new TextEncoder().encode('%PDF-1.7\n1 0 obj\n<<>>\nendobj\n')),
+        (e) => e?.code === 'UNSUPPORTED_FORMAT',
+      );
+      await assert.rejects(
+        () => ed.load(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13])),
+        (e) => e?.code === 'UNSUPPORTED_FORMAT',
+      );
+      assert.equal(errors.length, 5);
+      for (const err of errors) {
+        assert.ok(err.message.length > 0 && /[\u4e00-\u9fff]/.test(err.message), `Expected zh-CN message: ${err.message}`);
+      }
+
+      // Valid UTF-8 CSV still loads cleanly
+      await ed.load(new TextEncoder().encode('Item,Qty\nA,12\n'));
+      assert.equal(ed.getElement().backend.getCellSnapshot(0, 1, 1).displayText, '12');
+
+      // Runtime locale & theme switching + unsubscribe
+      ed.setLocale('vi-VN');
+      ed.setTheme('dark');
+      assert.equal(ed.getElement().getAttribute('locale'), 'vi-VN');
+      assert.equal(ed.getElement().getAttribute('theme'), 'dark');
+      unsub();
+      ed.destroy();
+    } finally {
+      dom.cleanup();
+    }
+  });
+
+  test('packages/embed/dist/rspreadsheet-editor.iife.js executes cleanly in isolated VM sandbox', () => {
+    const distIife = path.join(REPO_ROOT, 'packages', 'embed', 'dist', 'rspreadsheet-editor.iife.js');
+    assert.ok(fs.existsSync(distIife), 'packages/embed/dist/rspreadsheet-editor.iife.js must exist');
+    const code = fs.readFileSync(distIife, 'utf8');
+    assert.ok(!code.includes('import.meta.url'), 'Editor IIFE must not contain import.meta.url');
+    const sandbox = {
+      document: {
+        currentScript: { src: 'http://192.168.1.10/lib/rspreadsheet/rspreadsheet-editor.iife.js' },
+        scripts: [],
+      },
+      location: { href: 'http://192.168.1.10/edit.html' },
+      URL,
+      console,
+      TextEncoder,
+      TextDecoder,
+      Uint8Array,
+      Int32Array,
+      Float64Array,
+      DataView,
+      ArrayBuffer,
+      WebAssembly,
+      Map,
+      Set,
+      WeakMap,
+      WeakSet,
+      Promise,
+      Symbol,
+      Proxy,
+      Reflect,
+      Object,
+      Array,
+      Number,
+      String,
+      Boolean,
+      Error,
+      TypeError,
+      RangeError,
+      Math,
+      Date,
+      JSON,
+      RegExp,
+      setTimeout,
+      clearTimeout,
+    };
+    sandbox.globalThis = sandbox;
+    sandbox.window = sandbox;
+    sandbox.self = sandbox;
+    vm.runInNewContext(code, sandbox, { filename: 'rspreadsheet-editor.iife.js' });
+    assert.equal(typeof sandbox.RSpreadsheetEditor?.init, 'function');
+    assert.equal(typeof sandbox.RSpreadsheetEditor?.resetWasmRuntime, 'function');
+  });
+
+  test('artifacts/embed/rspreadsheet/ bundle exposes RSpreadsheetViewer & RSpreadsheetEditor with 0 .map files', (t) => {
+    const versionFile = path.join(ARTIFACT_DIR, 'VERSION.json');
+    if (!fs.existsSync(versionFile) && process.env.RS_REQUIRE_EMBED_ARTIFACT !== '1') {
+      t.skip('Run `pnpm build:embed` to generate artifacts/embed/rspreadsheet/');
+      return;
+    }
+    assert.ok(fs.existsSync(versionFile), 'artifacts/embed/rspreadsheet/VERSION.json must exist');
+    const manifest = JSON.parse(fs.readFileSync(versionFile, 'utf8'));
+    assert.equal(manifest.entries.viewer, 'rspreadsheet-viewer.iife.js');
+    assert.equal(manifest.entries.editor, 'rspreadsheet-editor.iife.js');
+    assert.ok(fs.existsSync(path.join(ARTIFACT_DIR, 'LICENSE-MIT')));
+    assert.ok(fs.existsSync(path.join(ARTIFACT_DIR, 'LICENSE-APACHE')));
+    assert.ok(fs.existsSync(path.join(ARTIFACT_DIR, 'README.zh-CN.md')));
+    for (const sidecar of Object.values(manifest.sidecars)) {
+      assert.ok(fs.existsSync(path.join(ARTIFACT_DIR, sidecar)), `Missing sidecar ${sidecar}`);
+      assert.match(sidecar, /\.[0-9a-f]{8}\./, `Sidecar must be content-hashed: ${sidecar}`);
+    }
+    const maps = fs
+      .readdirSync(ARTIFACT_DIR, { recursive: true })
+      .map((p) => String(p))
+      .filter((p) => p.endsWith('.map'));
+    assert.equal(maps.length, 0, 'Zero .map files allowed in deployment artifact');
+
+    // Verify IIFEs wire exact content-hashed sidecar filenames from VERSION.json
+    const viewerCode = fs.readFileSync(path.join(ARTIFACT_DIR, 'rspreadsheet-viewer.iife.js'), 'utf8');
+    const editorCode = fs.readFileSync(path.join(ARTIFACT_DIR, 'rspreadsheet-editor.iife.js'), 'utf8');
+    assert.ok(viewerCode.includes(manifest.sidecars.viewerWasmGz), 'Viewer IIFE must reference hashed viewer .wasm.gz');
+    assert.ok(viewerCode.includes(manifest.sidecars.xlsLoader), 'Viewer IIFE must reference hashed lazy .xls loader');
+    assert.ok(editorCode.includes(manifest.sidecars.editorWasmGz), 'Editor IIFE must reference hashed editor .wasm.gz');
+    assert.ok(editorCode.includes(manifest.sidecars.xlsLoader), 'Editor IIFE must reference hashed lazy .xls loader');
+    assert.ok(!editorCode.includes('import.meta.url'), 'Editor IIFE must not contain import.meta.url');
+    assert.ok(!viewerCode.includes('import.meta.url'), 'Viewer IIFE must not contain import.meta.url');
+
+    // Verify Editor startup wire size <= 2.2 MiB on uncompressed HTTP
+    const editorStartupBytes =
+      manifest.files['rspreadsheet-editor.iife.js'].bytes +
+      manifest.files[manifest.sidecars.editorWasmGz].bytes;
+    assert.ok(
+      editorStartupBytes <= 2.2 * 1024 * 1024,
+      `Editor startup wire bytes ${editorStartupBytes} must be <= 2.2 MiB`,
+    );
+
+    // Execute both IIFE bundles in clean VM sandboxes and verify globals exist!
+    for (const [file, globalName] of [
+      ['rspreadsheet-viewer.iife.js', 'RSpreadsheetViewer'],
+      ['rspreadsheet-editor.iife.js', 'RSpreadsheetEditor'],
+    ]) {
+      const code = fs.readFileSync(path.join(ARTIFACT_DIR, file), 'utf8');
+      const sandbox = {
+        document: {
+          currentScript: { src: `http://192.168.1.10/lib/rspreadsheet/${file}` },
+          scripts: [],
+        },
+        location: { href: 'http://192.168.1.10/edit.html' },
+        URL,
+        console,
+        TextEncoder,
+        TextDecoder,
+        Uint8Array,
+        Int32Array,
+        Float64Array,
+        DataView,
+        ArrayBuffer,
+        WebAssembly,
+        Map,
+        Set,
+        WeakMap,
+        WeakSet,
+        Promise,
+        Symbol,
+        Proxy,
+        Reflect,
+        Object,
+        Array,
+        Number,
+        String,
+        Boolean,
+        Error,
+        TypeError,
+        RangeError,
+        Math,
+        Date,
+        JSON,
+        RegExp,
+        setTimeout,
+        clearTimeout,
+      };
+      sandbox.globalThis = sandbox;
+      sandbox.window = sandbox;
+      sandbox.self = sandbox;
+      vm.runInNewContext(code, sandbox, { filename: file });
+      assert.equal(typeof sandbox[globalName]?.init, 'function', `${globalName}.init must exist`);
+    }
+  });
+});

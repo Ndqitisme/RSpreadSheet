@@ -12,7 +12,7 @@
  * - `F4` reference lock cycling (`A1` -> `$A$1` -> `A$1` -> `$A1` -> `A1`) for cells & ranges.
  * - Multi-range selection (`Ctrl+Click`), `Ctrl+Arrow` data-edge jump, `Tab`/`Enter`/`Esc`, `F2`,
  *   `Ctrl+Z/Y`, `Ctrl+C/V/X`, `Ctrl+B/I/U`, `Ctrl+F`, `Ctrl+P`, `Delete`/`Backspace`, and ARIA live announcements.
- * - Remote collab edit protection (GD6): remote deltas never clobber selection or an active IME/text edit.
+ * - Remote collab edit protection: remote deltas never clobber selection or an active IME/text edit.
  *
  * Licensed under MIT OR Apache-2.0.
  */
@@ -640,6 +640,7 @@ export class SpreadsheetInputController {
       ? { row: clamp(focusCell.row, r1, r2), col: clamp(focusCell.col, c1, c2) }
       : { row: r1, col: c1 };
     this.selectionScope = 'cells';
+    this.ensureCellVisible(this.activeCell.row, this.activeCell.col);
     this.syncSelectionToBackend();
     this.repositionTextareaMirror();
     this.updateAriaAnnouncement();
@@ -1038,7 +1039,7 @@ export class SpreadsheetInputController {
 
   /**
    * Repositions the DOM `<textarea>` mirror directly over the active cell's exact CSS coordinates
-   * (NEVER `-9999px`!), following theme colors live (ReoGrid `NOTICE.md` 2026-10-19 & GD8).
+   * (NEVER `-9999px`!), following theme colors live (ReoGrid `NOTICE.md` 2026-10-19).
    */
   repositionTextareaMirror(): void {
     const st = this.textarea.style;
@@ -2495,7 +2496,7 @@ export class SpreadsheetInputController {
   }
 
   /* --------------------------------------------------------------------------
-   * Clipboard Integration (`Ctrl+C`, `Ctrl+X`, `Ctrl+V`) & Remote Collab Safety (GD6)
+   * Clipboard Integration (`Ctrl+C`, `Ctrl+X`, `Ctrl+V`) & Remote Collab Safety
    * -------------------------------------------------------------------------- */
 
   /** `write` sends the copy to `onClipboardWrite`; clipboard events carry it themselves. */
@@ -2585,7 +2586,7 @@ export class SpreadsheetInputController {
   }
 
   /**
-   * Invoked when a remote collaboration delta arrives (GD6):
+   * Invoked when a remote collaboration delta arrives:
    * - Preserves the user's current selection and scroll offset.
    * - NEVER overwrites or cancels an in-progress `<textarea>` edit or IME composition!
    */

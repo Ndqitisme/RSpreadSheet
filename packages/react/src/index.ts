@@ -27,6 +27,7 @@ export type {
   RSpreadsheetLocale,
   RSpreadsheetPlugin,
   RSpreadsheetProps,
+  SaveWarningEvent,
   SelectionChangeEvent,
   SheetBackend,
   SheetChangeEvent,
@@ -40,5 +41,6 @@ export type {
   SyncPeerPresence,
   SyncSessionConfig,
   ThemePreference,
+  UnsupportedContentReport,
   UseRSpreadsheetResult,
 } from './types.js';

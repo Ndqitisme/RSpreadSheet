@@ -26,8 +26,7 @@ use rspreadsheet_model::{
     EXCEL_MAX_COLS, EXCEL_MAX_ROWS, RowId, SheetId, SheetVisibility, VisualRect, Workbook,
 };
 use rspreadsheet_xlsx::{
-    DEFAULT_MAX_UNCOMPRESSED_BYTES, LoadOptions, OLE2_MAGIC, ZIP_EMPTY_MAGIC, ZIP_LOCAL_MAGIC,
-    ZIP_SPANNED_MAGIC, read_xlsx_bytes,
+    LoadOptions, OLE2_MAGIC, ZIP_EMPTY_MAGIC, ZIP_LOCAL_MAGIC, ZIP_SPANNED_MAGIC, read_xlsx_bytes,
 };
 use wasm_bindgen::prelude::*;
 
@@ -64,6 +63,14 @@ fn line_height_px(font_pt: f32) -> u16 {
 /// Gives rows without an explicit saved height enough room for their largest font.
 fn fit_rows_to_fonts(wb: &mut Workbook) {
     let Workbook { sheets, styles, .. } = wb;
+    let has_tall_font = (0..styles.len()).any(|idx| {
+        u16::try_from(idx)
+            .ok()
+            .is_some_and(|id| styles.get(rspreadsheet_model::StyleId(id)).font_size_pt > DEFAULT_FONT_SIZE_PT)
+    });
+    if !has_tall_font {
+        return;
+    }
     for sheet in sheets {
         let mut tallest: HashMap<RowId, f32> = HashMap::new();
         sheet.for_each_populated_cell(|_, _, rid, _, view| {
@@ -760,12 +767,7 @@ impl ViewerEngine {
             });
         }
 
-        let opts = LoadOptions {
-            recalculate_on_load: false,
-            csv_delimiter_override: None,
-            preserve_leading_zeros_in_csv: true,
-            max_uncompressed_bytes: DEFAULT_MAX_UNCOMPRESSED_BYTES,
-        };
+        let opts = LoadOptions::default();
         let (mut wb, deferred_formulas) = read_xlsx_bytes(bytes, &opts)?;
         let uncached = deferred_formulas.iter().any(|f| f.needs_recalc);
         fit_rows_to_fonts(&mut wb);

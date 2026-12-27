@@ -40,6 +40,7 @@ pub use auth::{
 pub use error::{ServerError, StorageError};
 pub use room::{
     DEFAULT_AUTO_COMPACT_OPLOG_THRESHOLD, DEFAULT_AUTO_COMPACT_WAL_BYTES,
+    DEFAULT_COMPACT_FAILURE_INITIAL_BACKOFF_MS, DEFAULT_COMPACT_FAILURE_MAX_BACKOFF_MS,
     DEFAULT_MAX_PEERS_PER_ROOM, DEFAULT_MAX_ROOMS, DEFAULT_NEW_ROOM_COLS, DEFAULT_NEW_ROOM_ROWS,
     FixedRoomConfig, JoinedPeerSession, MAX_DISPLAY_NAME_BYTES, OpDeltaReject, RoomHandle,
     RoomInfoSnapshot, RoomManager, RoomManagerConfig, sanitize_display_name, unix_now_ms,
@@ -47,14 +48,14 @@ pub use room::{
 pub use static_files::StaticDirServer;
 pub use storage::{
     AtomicSaveReport, DEFAULT_MAX_DATA_DIR_BYTES, DEFAULT_MAX_WAL_FILE_BYTES,
-    DEFAULT_MAX_XLSX_FILE_BYTES, MAX_ROOM_ID_LEN, RSWAL_MAGIC, StorageLimits, WAL_HEADER_BYTES,
-    WAL_RECORD_HEADER_BYTES, WalEntry, WalFile, WalRecordKind, WalRecovery, atomic_save_xlsx,
-    room_storage_paths, validate_room_id,
+    DEFAULT_MAX_WAL_SNAPSHOT_BYTES, DEFAULT_MAX_XLSX_FILE_BYTES, MAX_ROOM_ID_LEN, RSWAL_MAGIC,
+    StorageLimits, WAL_HEADER_BYTES, WAL_RECORD_HEADER_BYTES, WalEntry, WalFile, WalRecordKind,
+    WalRecovery, atomic_save_xlsx, room_storage_paths, validate_room_id,
 };
 pub use ws::{
     DEFAULT_HANDSHAKE_TIMEOUT_MS, DEFAULT_MAX_PENDING_HANDSHAKES, DEFAULT_MAX_PRE_AUTH_FRAME_BYTES,
     DEFAULT_MAX_WS_CONNECTIONS, DEFAULT_OP_DELTA_BURST, DEFAULT_OP_DELTA_RATE_PER_SEC,
-    MIN_SERVER_PRESENCE_INTERVAL_MS, RateLimitConfig,
+    MIN_SERVER_PRESENCE_INTERVAL_MS, RateLimitConfig, validate_allowed_origin,
 };
 
 /// Default periodic `.xlsx` auto-save interval (`30` seconds; `0` disables background timer while
@@ -76,6 +77,8 @@ pub struct ServerConfig {
     pub rate_limits: RateLimitConfig,
     /// Periodic background `.xlsx` atomic save interval in seconds (`0` = save on shutdown/manual only).
     pub save_interval_secs: u64,
+    /// Additional trusted browser WebSocket `Origin` values (exact `http(s)://host[:port]`, no `*`).
+    pub allowed_origins: Vec<String>,
 }
 
 impl Default for ServerConfig {
@@ -89,6 +92,7 @@ impl Default for ServerConfig {
             static_dir: None,
             rate_limits: RateLimitConfig::default(),
             save_interval_secs: DEFAULT_SAVE_INTERVAL_SECS,
+            allowed_origins: Vec::new(),
         }
     }
 }
@@ -122,6 +126,7 @@ impl CollabServer {
         config: ServerConfig,
         shutdown_token: CancellationToken,
     ) -> Result<RunningServer, ServerError> {
+        let allowed_origins = Arc::new(ws::parse_allowed_origins(&config.allowed_origins)?);
         let auth = Arc::new(AuthManager::new(config.auth)?);
         let static_server = match config.static_dir {
             Some(ref dir) => {
@@ -165,6 +170,7 @@ impl CollabServer {
             rooms: Arc::clone(&rooms),
             static_server,
             rate_limits: sanitized_limits,
+            allowed_origins,
             ws_conn_semaphore: Arc::new(Semaphore::new(sanitized_limits.max_ws_connections)),
             ws_handshake_semaphore: Arc::new(Semaphore::new(
                 sanitized_limits.max_pending_handshakes,
@@ -201,8 +207,12 @@ impl CollabServer {
                         biased;
                         () = save_token.cancelled() => break,
                         _ = ticker.tick() => {
-                            let _ = save_rooms.flush_and_save_all(false).await;
-                            let _ = save_rooms.auto_compact_all_if_needed(unix_now_ms()).await;
+                            if let Err(err) = save_rooms.flush_and_save_all(false).await {
+                                eprintln!(
+                                    "[rspreadsheet-server] Periodic autosave failed: {err}"
+                                );
+                            }
+                            let _compacted = save_rooms.auto_compact_all_if_needed(unix_now_ms()).await;
                         }
                     }
                 }

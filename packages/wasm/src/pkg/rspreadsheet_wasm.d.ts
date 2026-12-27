@@ -82,6 +82,11 @@ export class WorkbookEngine {
      */
     clear_range(sheet: number, range: Uint32Array | number[], now_ms: number): void;
     /**
+     * Clears the recorded unsupported-content warning after the user confirms overwriting
+     * the original `.xlsx` file so subsequent saves do not warn repeatedly.
+     */
+    clear_unsupported_content(): void;
+    /**
      * Column under the content coordinate `x`.
      */
     col_at(sheet: number, x: number): number;
@@ -669,6 +674,11 @@ export class WorkbookEngine {
      */
     unmerge(sheet: number, range: Uint32Array | number[], now_ms: number): boolean;
     /**
+     * Returns a JSON summary of unsupported `.xlsx` content detected when this workbook was
+     * opened (`sheetProtection`, external workbook formulas, `<controls>`, `<oleObjects>`).
+     */
+    unsupported_content_json(): string;
+    /**
      * `[top, left, bottom, right]` of the cells holding data or formatting, `[]` on a blank sheet.
      */
     used_bounds(sheet: number): Uint32Array;
@@ -692,11 +702,52 @@ export class WorkbookEngine {
     visible_axis_layout(sheet: number, scroll_x: number, scroll_y: number, viewport_w: number, viewport_h: number): Float64Array;
 }
 
+/**
+ * Incremental, resumable `.xlsx`/`.csv` load session exported to WebAssembly so browser and
+ * Desktop UI threads can step parsing in ~16–24 ms slices, report exact byte progress, and
+ * remain 100% interactive without freezing or duplicating WASM linear memory.
+ */
+export class WorkbookLoadSession {
+    private constructor();
+    free(): void;
+    [Symbol.dispose](): void;
+    /**
+     * Consumes the completed session and returns the ready [`WorkbookEngine`].
+     */
+    finish(): WorkbookEngine;
+    /**
+     * Current loading phase (`"sharedStrings"`, `"worksheets"`, `"finalizing"`, or `"done"`).
+     */
+    phase(): string;
+    /**
+     * Streamed uncompressed bytes processed so far.
+     */
+    processed_bytes(): number;
+    /**
+     * Normalized progress ratio in `[0.0, 1.0]`.
+     */
+    progress(): number;
+    /**
+     * Validates headers and initializes an incremental load session for `bytes`.
+     */
+    static start(bytes: Uint8Array | number[], recalculate: boolean): WorkbookLoadSession;
+    /**
+     * Processes up to `max_items` shared strings or worksheet rows, returning `true` when ready
+     * for [`Self::finish`].
+     */
+    step(max_items: number): boolean;
+    /**
+     * Total streamed uncompressed bytes declared in the archive.
+     */
+    total_bytes(): number;
+}
+
 export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
 
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
     readonly __wbg_workbookengine_free: (a: number, b: number) => void;
+    readonly __wbg_workbookloadsession_free: (a: number, b: number) => void;
     readonly workbookengine_active_sheet: (a: number) => number;
     readonly workbookengine_add_sheet: (a: number, b: number, c: number) => number;
     readonly workbookengine_add_subtotals: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number) => [number, number];
@@ -713,6 +764,7 @@ export interface InitOutput {
     readonly workbookengine_clear_conditional_formats: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly workbookengine_clear_filters: (a: number, b: number, c: number) => [number, number];
     readonly workbookengine_clear_range: (a: number, b: number, c: number, d: number, e: number) => [number, number];
+    readonly workbookengine_clear_unsupported_content: (a: number) => void;
     readonly workbookengine_col_at: (a: number, b: number, c: number) => number;
     readonly workbookengine_col_offset_px: (a: number, b: number, c: number) => number;
     readonly workbookengine_col_width_px: (a: number, b: number, c: number) => number;
@@ -842,10 +894,18 @@ export interface InitOutput {
     readonly workbookengine_trim_whitespace: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
     readonly workbookengine_undo: (a: number, b: number) => number;
     readonly workbookengine_unmerge: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
+    readonly workbookengine_unsupported_content_json: (a: number) => [number, number];
     readonly workbookengine_used_bounds: (a: number, b: number) => [number, number];
     readonly workbookengine_validate_input: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
     readonly workbookengine_validation_list: (a: number, b: number, c: number, d: number) => [number, number];
     readonly workbookengine_visible_axis_layout: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
+    readonly workbookloadsession_finish: (a: number) => [number, number, number];
+    readonly workbookloadsession_phase: (a: number) => [number, number];
+    readonly workbookloadsession_processed_bytes: (a: number) => number;
+    readonly workbookloadsession_progress: (a: number) => number;
+    readonly workbookloadsession_start: (a: number, b: number, c: number) => [number, number, number];
+    readonly workbookloadsession_step: (a: number, b: number) => [number, number, number];
+    readonly workbookloadsession_total_bytes: (a: number) => number;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_free: (a: number, b: number, c: number) => void;

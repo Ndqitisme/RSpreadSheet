@@ -64,7 +64,7 @@ pub struct DeferredXlsFormula {
     pub needs_recalc: bool,
 }
 
-/// Actionable, user-facing error enum for `.xls` BIFF8/BIFF5 reading (compliant with rule `B8`).
+/// Actionable, user-facing error enum for `.xls` BIFF8/BIFF5 reading.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum XlsError {
     /// Input byte slice is empty (0 bytes).

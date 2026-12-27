@@ -4,7 +4,7 @@
  * Implements docs/DESIGN.md §3.4(5):
  * - Page Setup (`A4` / `Letter` / `A3` / `Legal`, `Portrait` / `Landscape`,
  *   `Fit All Columns on One Page`, `Fit Sheet on One Page`, Repeat Header Rows/Cols, Gridlines, Headings)
- * - Strict Whole-Cell & Merge-Aware Pagination (NEVER slices a cell or fitable merged region across pages — TL1)
+ * - Strict Whole-Cell & Merge-Aware Pagination (NEVER slices a cell or fitable merged region across pages)
  * - Vector HTML/SVG Print Document Generator that ALWAYS bypasses Dark Mode (`CellInkMap`),
  *   forcing crisp white paper (`#FFFFFF`) and dark ink (`#22252A`) with `@page` rules and
  *   Vietnamese-safe self-hosted font stack (`Inter`, `Be Vietnam Pro`, `JetBrains Mono`, `line-height >= 1.45`).

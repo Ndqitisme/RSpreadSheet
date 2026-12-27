@@ -1,6 +1,6 @@
 //! Headless integration tests for `lan_server`:
 //! 1. Verifies `DesktopLanShare` is OFF by default (`is_running() == false`, 0 ports open).
-//! 2. Verifies `%TEMP%` rejection on `data_dir` (`TD7`).
+//! 2. Verifies `%TEMP%` rejection on `data_dir`.
 //! 3. Starts a real `DesktopLanShare` on `127.0.0.1:0` -> verifies 6-digit CSPRNG PIN, HTTP/WS URLs,
 //!    and standards-compliant ISO/IEC 18004 SVG QR Code matrix & finder patterns.
 //! 4. Connects over real TCP HTTP & `RSWS v1` WebSocket:
@@ -67,7 +67,7 @@ async fn lan_share_default_off_pin_auth_ws_collab_and_clean_atomic_shutdown() {
     assert!(lan.local_addr().is_none());
     assert!(!lan.status().await.active);
 
-    // 2. Reject `%TEMP%` as `data_dir` (`TD7`)
+    // 2. Reject `%TEMP%` as `data_dir`
     let xlsx_path = docs_dir.join("KeHoachLAN.xlsx");
     let mut wb = Workbook::empty();
     let sid = wb.add_sheet("Sheet1").unwrap();

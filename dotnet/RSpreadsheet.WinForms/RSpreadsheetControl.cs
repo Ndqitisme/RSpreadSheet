@@ -374,6 +374,12 @@ public class RSpreadsheetControl : UserControl
     /// </summary>
     public event EventHandler<RSpreadsheetHyperlinkOpeningEventArgs>? HyperlinkOpening;
 
+    /// <summary>
+    /// Raised on the UI thread before saving/exporting an <c>.xlsx</c> workbook that contains unsupported
+    /// features (<c>sheetProtection</c>, external workbook formulas, <c>&lt;controls&gt;</c>, or <c>&lt;oleObjects&gt;</c>).
+    /// </summary>
+    public event EventHandler<RSpreadsheetSaveWarningEventArgs>? SaveWarning;
+
     /// <summary>Raised on the UI thread when the active cell or selected range changes.</summary>
     public event EventHandler<RSpreadsheetSelectionChangedEventArgs>? SelectionChanged;
 
@@ -590,6 +596,26 @@ public class RSpreadsheetControl : UserControl
             : Convert.FromBase64String(response.Base64);
         RSpreadsheetBridgeProtocol.ValidateBufferSize(decoded.Length, _maxTransferBytes);
         return decoded;
+    }
+
+    /// <summary>
+    /// Queries unsupported <c>.xlsx</c> features detected when the current workbook was opened
+    /// (<c>sheetProtection</c>, external workbook formulas, <c>&lt;controls&gt;</c>, <c>&lt;oleObjects&gt;</c>).
+    /// </summary>
+    public async Task<RSpreadsheetUnsupportedContentReport> GetUnsupportedContentAsync(
+        CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        await EnsureInitializedAsync(cancellationToken);
+
+        RSpreadsheetUnsupportedContentReport? response =
+            await RequireChannel().SendRequestAsync<RSpreadsheetUnsupportedContentReport>(
+                "getUnsupportedContent",
+                parameters: null,
+                timeout: _bridgeTimeout,
+                cancellationToken: cancellationToken);
+
+        return response ?? RSpreadsheetUnsupportedContentReport.Empty;
     }
 
     /// <summary>Exports a worksheet as a UTF-8 CSV string.</summary>
@@ -1484,6 +1510,10 @@ public class RSpreadsheetControl : UserControl
                 HandleHyperlinkEvent(payload);
                 break;
 
+            case "rs-save-warning":
+                HandleSaveWarningEvent(payload);
+                break;
+
             case "rs-collab-state-change":
                 HandleCollabStateEvent(payload);
                 break;
@@ -1566,6 +1596,14 @@ public class RSpreadsheetControl : UserControl
                 ErrorOccurred?.Invoke(this, new RSpreadsheetErrorEventArgs("hyperlink", "HYPERLINK_NOT_OPENED", ex.Message, exception: ex));
             }
         });
+    }
+
+    private void HandleSaveWarningEvent(JsonElement? payload)
+    {
+        SaveWarningPayload? data = payload?.Deserialize<SaveWarningPayload>(RSpreadsheetBridgeProtocol.JsonOptions);
+        RSpreadsheetUnsupportedContentReport report = data?.Report ?? RSpreadsheetUnsupportedContentReport.Empty;
+        var args = new RSpreadsheetSaveWarningEventArgs(report, data?.Format ?? "xlsx");
+        RaiseOnUiThread(() => SaveWarning?.Invoke(this, args));
     }
 
     private void HandleSelectionChangeEvent(JsonElement? payload)
@@ -1883,6 +1921,15 @@ public class RSpreadsheetControl : UserControl
         public int SheetIndex { get; set; }
         public int Row { get; set; }
         public int Col { get; set; }
+    }
+
+    private sealed class SaveWarningPayload
+    {
+        [JsonPropertyName("report")]
+        public RSpreadsheetUnsupportedContentReport? Report { get; init; }
+
+        [JsonPropertyName("format")]
+        public string? Format { get; init; }
     }
 
     private sealed class CellChangePayload

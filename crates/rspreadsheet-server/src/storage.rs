@@ -1,5 +1,5 @@
 //! Durable Write-Ahead Log (`.rswal`) with magic header + CRC-32 crash recovery, strict room ID
-//! path-traversal prevention, storage quota enforcement, and atomic `.xlsx` saving (`MC4`).
+//! path-traversal prevention, storage quota enforcement, and atomic `.xlsx` saving.
 //!
 //! ### `.rswal` Binary Wire Layout (Little-Endian)
 //! - **20-byte File Header:**
@@ -11,7 +11,7 @@
 //!   or abnormal shutdown (truncated tail or tail CRC-32 mismatch), the WAL safely truncates back
 //!   to the last committed record boundary and `fsync`s before accepting new mutations.
 //!
-//! ### Atomic `.xlsx` Persistence (`MC4`)
+//! ### Atomic `.xlsx` Persistence
 //! 1. Serialize `Workbook` to bytes and reject empty (`0 B`) or over-limit buffers.
 //! 2. Write to `<file>.xlsx.tmp`, flush, and `File::sync_all()` (`fsync`).
 //! 3. Read back `<file>.xlsx.tmp` from disk, verify `len > 0`, and validate full OPC ZIP integrity,
@@ -47,8 +47,13 @@ pub const WAL_RECORD_HEADER_BYTES: usize = 17;
 /// Maximum permitted length of a `room_id` (`[a-zA-Z0-9_-]{1,64}`).
 pub const MAX_ROOM_ID_LEN: usize = 64;
 
-/// Default maximum WAL file size (`256 MiB`).
-pub const DEFAULT_MAX_WAL_FILE_BYTES: u64 = 256 * 1024 * 1024;
+/// Default maximum compacted snapshot (`RSSN v2`) payload size in `.rswal` (`512 MiB`),
+/// decoupled from the `16 MiB` `RSWS v1` WebSocket frame cap so large workbooks accepted by
+/// `rspreadsheet-xlsx` compact cleanly.
+pub const DEFAULT_MAX_WAL_SNAPSHOT_BYTES: usize = 512 * 1024 * 1024;
+
+/// Default maximum WAL file size (`512 MiB`).
+pub const DEFAULT_MAX_WAL_FILE_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Default maximum exported `.xlsx` file size (`128 MiB`).
 pub const DEFAULT_MAX_XLSX_FILE_BYTES: u64 = 128 * 1024 * 1024;
@@ -59,8 +64,11 @@ pub const DEFAULT_MAX_DATA_DIR_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Explicit storage size ceilings protecting disk and memory (`may-chu-du-lieu.md` §2).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct StorageLimits {
-    /// Maximum payload bytes in a single WAL record (default `16 MiB` matching `MAX_RSWS_FRAME_BYTES`).
+    /// Maximum payload bytes in a single incremental `RsopDelta` WAL record (default `16 MiB` matching `MAX_RSWS_FRAME_BYTES`).
     pub max_wal_record_bytes: usize,
+    /// Maximum payload bytes in a single compacted `CompactedSnapshot` (`RSSN v2`) WAL record
+    /// (decoupled from `max_frame_bytes`; default `512 MiB`).
+    pub max_wal_snapshot_bytes: usize,
     /// Maximum size of a single `.rswal` file in bytes.
     pub max_wal_file_bytes: u64,
     /// Maximum size of a saved `.xlsx` file in bytes.
@@ -73,6 +81,7 @@ impl Default for StorageLimits {
     fn default() -> Self {
         Self {
             max_wal_record_bytes: MAX_RSWS_FRAME_BYTES,
+            max_wal_snapshot_bytes: DEFAULT_MAX_WAL_SNAPSHOT_BYTES,
             max_wal_file_bytes: DEFAULT_MAX_WAL_FILE_BYTES,
             max_xlsx_file_bytes: DEFAULT_MAX_XLSX_FILE_BYTES,
             max_data_dir_bytes: DEFAULT_MAX_DATA_DIR_BYTES,
@@ -176,6 +185,8 @@ pub struct WalRecovery {
     pub truncated_tail_bytes: u64,
     /// Byte offset at the end of the recovered WAL file.
     pub valid_end_offset: u64,
+    /// Pre-truncation `.rswal` backup file path created before discarding trailing bytes (`None` if no truncation occurred).
+    pub backup_path: Option<PathBuf>,
 }
 
 /// Append-only, CRC-32-protected Write-Ahead Log handle for a collaboration room.
@@ -245,6 +256,7 @@ impl WalFile {
                 entries: Vec::new(),
                 truncated_tail_bytes: 0,
                 valid_end_offset: WAL_HEADER_BYTES as u64,
+                backup_path: None,
             };
             return Ok((wal, rec));
         }
@@ -260,6 +272,11 @@ impl WalFile {
             let looks_like_torn_init =
                 RSWAL_MAGIC.starts_with(&raw) || raw.iter().all(|&b| b == 0);
             if looks_like_torn_init {
+                let backup_path = backup_wal_before_truncation(path, &raw, now_ms)?;
+                eprintln!(
+                    "{}",
+                    format_wal_truncation_log(path, &backup_path, initial_len, 0)
+                );
                 file.set_len(0)
                     .map_err(|e| StorageError::io("failed to reset torn initial WAL header", e))?;
                 file.seek(SeekFrom::Start(0))
@@ -277,6 +294,7 @@ impl WalFile {
                     entries: Vec::new(),
                     truncated_tail_bytes: initial_len,
                     valid_end_offset: WAL_HEADER_BYTES as u64,
+                    backup_path: Some(backup_path),
                 };
                 return Ok((wal, rec));
             }
@@ -296,68 +314,80 @@ impl WalFile {
         while cursor < raw.len() {
             let rem = raw.len() - cursor;
             if rem < WAL_RECORD_HEADER_BYTES {
-                break;
-            }
-            let kind_tag = raw[cursor];
-            let Some(kind) = WalRecordKind::from_tag(kind_tag) else {
-                break;
-            };
-            let ts_bytes: [u8; 8] = match raw[cursor + 1..cursor + 9].try_into() {
-                Ok(arr) => arr,
-                Err(_) => break,
-            };
-            let len_bytes: [u8; 4] = match raw[cursor + 9..cursor + 13].try_into() {
-                Ok(arr) => arr,
-                Err(_) => break,
-            };
-            let crc_bytes: [u8; 4] = match raw[cursor + 13..cursor + 17].try_into() {
-                Ok(arr) => arr,
-                Err(_) => break,
-            };
-
-            let timestamp_ms = u64::from_le_bytes(ts_bytes);
-            let payload_len_u32 = u32::from_le_bytes(len_bytes);
-            let expected_crc = u32::from_le_bytes(crc_bytes);
-
-            let Ok(payload_len) = usize::try_from(payload_len_u32) else {
-                break;
-            };
-            let Some(record_end) = cursor
-                .checked_add(WAL_RECORD_HEADER_BYTES)
-                .and_then(|o| o.checked_add(payload_len))
-            else {
-                break;
-            };
-            if record_end > raw.len() {
-                // Power loss mid-write: payload was partially written at the tail of the WAL.
+                // Fewer bytes than a single WAL record header remain before EOF; no committed
+                // record can follow this incomplete power-loss tail.
                 break;
             }
 
-            let payload_slice = &raw[cursor + WAL_RECORD_HEADER_BYTES..record_end];
-            let actual_crc =
-                compute_record_crc32(kind_tag, timestamp_ms, payload_len_u32, payload_slice);
-            if actual_crc != expected_crc {
-                if has_valid_committed_record_at(&raw, record_end) {
-                    return Err(StorageError::CorruptedWalHeader {
-                        path: path.display().to_string(),
-                        reason: format!(
-                            "corrupted WAL record CRC-32 at byte offset {cursor} preceding committed history; refusing destructive truncation"
-                        ),
-                    });
-                }
-                // Power loss or torn sector on uncompleted tail record -> stop at last committed boundary.
-                break;
-            }
+            let (kind, timestamp_ms, payload_slice, record_end) =
+                match parse_wal_record_at(&raw, cursor) {
+                    WalRecordParse::Valid {
+                        kind,
+                        timestamp_ms,
+                        payload,
+                        record_end,
+                    } => (kind, timestamp_ms, payload, record_end),
+                    WalRecordParse::Corrupted {
+                        reason,
+                        hint_next_offset,
+                    } => {
+                        // Unified corruption policy across bad record type, bad length, and bad CRC:
+                        // scan for any valid committed trailing record before ever truncating, and
+                        // fail CLOSED if scan budget is ever exhausted.
+                        let is_magic_wal = is_magic_wal_stream(&entries, &raw, cursor);
+                        match scan_for_trailing_committed_record(
+                            &raw,
+                            cursor + 1,
+                            hint_next_offset,
+                            is_magic_wal,
+                            DEFAULT_TRAILING_SCAN_HASH_BUDGET_BYTES,
+                        ) {
+                            TrailingRecordScan::Found(trailing_offset) => {
+                                return Err(StorageError::CorruptedWalHeader {
+                                    path: path.display().to_string(),
+                                    reason: format!(
+                                        "{reason} at byte offset {cursor} with valid committed WAL record(s) still present at byte offset {trailing_offset}; refusing destructive truncation"
+                                    ),
+                                });
+                            }
+                            TrailingRecordScan::BudgetExhausted => {
+                                return Err(StorageError::CorruptedWalHeader {
+                                    path: path.display().to_string(),
+                                    reason: format!(
+                                        "{reason} at byte offset {cursor} and trailing-record scan budget exhausted; refusing potentially destructive truncation"
+                                    ),
+                                });
+                            }
+                            TrailingRecordScan::NoneFound => {
+                                // No valid committed records follow -> genuine torn tail from power loss.
+                                break;
+                            }
+                        }
+                    }
+                };
+            let payload_len = payload_slice.len();
 
-            // CRITICAL (`MC4`): Check `max_wal_record_bytes` AFTER validating CRC-32!
+            // CRITICAL: Check payload size limits AFTER validating CRC-32!
             // If a previously committed record exceeds a newly lowered `max_frame_bytes` /
-            // `max_wal_record_bytes`, NEVER `set_len` and destroy committed history — return a
-            // clear configuration/limit error leaving the `.rswal` file 100% intact on disk.
-            if payload_len > limits.max_wal_record_bytes {
+            // `max_wal_record_bytes` / `max_wal_snapshot_bytes`, NEVER `set_len` and destroy
+            // committed history — return a clear configuration/limit error leaving `.rswal` intact.
+            let max_allowed_payload = match kind {
+                WalRecordKind::RsopDelta => limits.max_wal_record_bytes,
+                WalRecordKind::CompactedSnapshot => limits.max_wal_snapshot_bytes,
+            };
+            if payload_len > max_allowed_payload {
+                let resource = match kind {
+                    WalRecordKind::RsopDelta => {
+                        "committed WAL record (increase max_frame_bytes / max_wal_record_bytes to recover existing WAL history)"
+                    }
+                    WalRecordKind::CompactedSnapshot => {
+                        "committed WAL compacted snapshot (increase max_wal_snapshot_bytes to recover existing WAL history)"
+                    }
+                };
                 return Err(StorageError::LimitExceeded {
-                    resource: "committed WAL record (increase max_frame_bytes / max_wal_record_bytes to recover existing WAL history)",
+                    resource,
                     requested_bytes: payload_len as u64,
-                    max_bytes: limits.max_wal_record_bytes as u64,
+                    max_bytes: max_allowed_payload as u64,
                 });
             }
 
@@ -371,7 +401,12 @@ impl WalFile {
 
         let valid_end_offset = cursor as u64;
         let truncated_tail_bytes = initial_len.saturating_sub(valid_end_offset);
-        if truncated_tail_bytes > 0 {
+        let backup_path = if truncated_tail_bytes > 0 {
+            let bak = backup_wal_before_truncation(path, &raw, now_ms)?;
+            eprintln!(
+                "{}",
+                format_wal_truncation_log(path, &bak, truncated_tail_bytes, valid_end_offset)
+            );
             file.set_len(valid_end_offset).map_err(|e| {
                 StorageError::io(
                     format!("failed to truncate torn WAL tail on {:?}", path),
@@ -381,7 +416,10 @@ impl WalFile {
             file.sync_all().map_err(|e| {
                 StorageError::io(format!("failed to fsync truncated WAL {:?}", path), e)
             })?;
-        }
+            Some(bak)
+        } else {
+            None
+        };
         file.seek(SeekFrom::Start(valid_end_offset))
             .map_err(|e| StorageError::io("failed to seek WAL to append offset", e))?;
 
@@ -397,6 +435,7 @@ impl WalFile {
             entries,
             truncated_tail_bytes,
             valid_end_offset,
+            backup_path,
         };
         Ok((wal, recovery))
     }
@@ -575,19 +614,19 @@ impl WalFile {
         self.rewrite_compacted_in_dir(parent_dir.as_deref(), compacted_snapshot_rssn, now_ms)
     }
 
-    /// Atomically replaces the WAL with a compacted snapshot (`RSSN v1`), checking `data_dir`
-    /// storage quota alongside `max_wal_record_bytes` and `max_wal_file_bytes`.
+    /// Atomically replaces the WAL with a compacted snapshot (`RSSN v2`), checking `data_dir`
+    /// storage quota alongside `max_wal_snapshot_bytes` and `max_wal_file_bytes`.
     pub fn rewrite_compacted_in_dir(
         &mut self,
         data_dir: Option<&Path>,
         compacted_snapshot_rssn: &[u8],
         now_ms: u64,
     ) -> Result<(), StorageError> {
-        if compacted_snapshot_rssn.len() > self.limits.max_wal_record_bytes {
+        if compacted_snapshot_rssn.len() > self.limits.max_wal_snapshot_bytes {
             return Err(StorageError::LimitExceeded {
                 resource: "WAL compacted snapshot",
                 requested_bytes: compacted_snapshot_rssn.len() as u64,
-                max_bytes: self.limits.max_wal_record_bytes as u64,
+                max_bytes: self.limits.max_wal_snapshot_bytes as u64,
             });
         }
         let len_u32 = u32::try_from(compacted_snapshot_rssn.len()).map_err(|_| {
@@ -747,7 +786,7 @@ pub struct AtomicSaveReport {
     pub bytes_written: u64,
 }
 
-/// Atomically persists `wb` to `target_path` following strict `MC4` durability guarantees:
+/// Atomically persists `wb` to `target_path` following strict durability guarantees:
 /// 1. Writes `<file>.xlsx.tmp` + `fsync` (`File::sync_all`).
 /// 2. Reads back `<file>.xlsx.tmp` from disk, verifying `size > 0` and full ZIP/CRC-32 + required
 ///    OpenXML structure via [`OpcArchive::read`].
@@ -838,7 +877,7 @@ pub fn atomic_save_xlsx(
         }
     }
 
-    // Step 2: Re-read `<file>.xlsx.tmp` from disk and verify via `OpcArchive::read` (MC4).
+    // Step 2: Re-read `<file>.xlsx.tmp` from disk and verify via `OpcArchive::read`.
     let disk_bytes = match fs::read(&tmp_path) {
         Ok(b) => b,
         Err(err) => {
@@ -865,7 +904,7 @@ pub fn atomic_save_xlsx(
         return Err(verify_err);
     }
 
-    // Step 3: Preserve existing valid `<file>.xlsx` into `<file>.xlsx.bak` atomically (MC4:
+    // Step 3: Preserve existing valid `<file>.xlsx` into `<file>.xlsx.bak` atomically (
     // never overwrite a good backup with an empty or broken file!).
     let mut backup_created = None;
     if target_path.exists() {
@@ -1011,48 +1050,322 @@ fn open_wal_exclusive_with_retry(path: &Path) -> Result<File, StorageError> {
     }))
 }
 
-fn has_valid_committed_record_at(raw: &[u8], offset: usize) -> bool {
-    let Some(rem) = raw.len().checked_sub(offset) else {
-        return false;
-    };
-    if rem < WAL_RECORD_HEADER_BYTES {
-        return false;
+const RSOP_V1_MAGIC: [u8; 5] = *b"RSOP\x01";
+const RSSN_V1_MAGIC: [u8; 5] = *b"RSSN\x01";
+const RSSN_V2_MAGIC: [u8; 5] = *b"RSSN\x02";
+
+/// Generous CRC-32 byte budget (`64 MiB`) for backward trailing-record scans. If exhausted,
+/// recovery fails CLOSED (`BudgetExhausted`) rather than truncating potentially valid history.
+const DEFAULT_TRAILING_SCAN_HASH_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+
+fn payload_has_known_wal_magic(kind: WalRecordKind, payload: &[u8]) -> bool {
+    match kind {
+        WalRecordKind::RsopDelta => payload.starts_with(&RSOP_V1_MAGIC),
+        WalRecordKind::CompactedSnapshot => {
+            payload.starts_with(&RSSN_V2_MAGIC) || payload.starts_with(&RSSN_V1_MAGIC)
+        }
     }
+}
+
+fn slice_starts_with_any_wal_magic(slice: &[u8]) -> bool {
+    slice.starts_with(&RSOP_V1_MAGIC)
+        || slice.starts_with(&RSSN_V2_MAGIC)
+        || slice.starts_with(&RSSN_V1_MAGIC)
+}
+
+fn is_magic_wal_stream(entries: &[WalEntry], raw: &[u8], cursor: usize) -> bool {
+    if !entries.is_empty() {
+        return entries
+            .iter()
+            .all(|e| payload_has_known_wal_magic(e.kind, &e.payload));
+    }
+    raw.get(cursor.saturating_add(WAL_RECORD_HEADER_BYTES)..)
+        .is_some_and(slice_starts_with_any_wal_magic)
+}
+
+enum WalRecordParse<'a> {
+    Valid {
+        kind: WalRecordKind,
+        timestamp_ms: u64,
+        payload: &'a [u8],
+        record_end: usize,
+    },
+    Corrupted {
+        reason: &'static str,
+        hint_next_offset: Option<usize>,
+    },
+}
+
+fn parse_wal_record_at(raw: &[u8], offset: usize) -> WalRecordParse<'_> {
     let kind_tag = raw[offset];
-    if WalRecordKind::from_tag(kind_tag).is_none() {
-        return false;
-    }
     let Ok(ts_bytes) = raw[offset + 1..offset + 9].try_into() else {
-        return false;
+        return WalRecordParse::Corrupted {
+            reason: "truncated WAL record header",
+            hint_next_offset: None,
+        };
     };
     let Ok(len_bytes) = raw[offset + 9..offset + 13].try_into() else {
-        return false;
+        return WalRecordParse::Corrupted {
+            reason: "truncated WAL record header",
+            hint_next_offset: None,
+        };
     };
     let Ok(crc_bytes) = raw[offset + 13..offset + 17].try_into() else {
-        return false;
+        return WalRecordParse::Corrupted {
+            reason: "truncated WAL record header",
+            hint_next_offset: None,
+        };
+    };
+
+    let timestamp_ms = u64::from_le_bytes(ts_bytes);
+    let payload_len_u32 = u32::from_le_bytes(len_bytes);
+    let expected_crc = u32::from_le_bytes(crc_bytes);
+
+    let hint_end = usize::try_from(payload_len_u32)
+        .ok()
+        .and_then(|plen| {
+            offset
+                .checked_add(WAL_RECORD_HEADER_BYTES)
+                .and_then(|o| o.checked_add(plen))
+        })
+        .filter(|&end| end <= raw.len());
+
+    let Some(kind) = WalRecordKind::from_tag(kind_tag) else {
+        return WalRecordParse::Corrupted {
+            reason: "invalid WAL record type tag",
+            hint_next_offset: hint_end,
+        };
+    };
+
+    let Some(record_end) = hint_end else {
+        return WalRecordParse::Corrupted {
+            reason: "WAL record length exceeds file size",
+            hint_next_offset: None,
+        };
+    };
+
+    let payload = &raw[offset + WAL_RECORD_HEADER_BYTES..record_end];
+    let actual_crc = compute_record_crc32(kind_tag, timestamp_ms, payload_len_u32, payload);
+    if actual_crc != expected_crc {
+        return WalRecordParse::Corrupted {
+            reason: "corrupted WAL record CRC-32",
+            hint_next_offset: Some(record_end),
+        };
+    }
+
+    WalRecordParse::Valid {
+        kind,
+        timestamp_ms,
+        payload,
+        record_end,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CandidateCheck {
+    Match,
+    NoMatch,
+    BudgetExhausted,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TrailingRecordScan {
+    Found(usize),
+    NoneFound,
+    BudgetExhausted,
+}
+
+fn check_candidate_record_at(
+    raw: &[u8],
+    offset: usize,
+    require_magic: bool,
+    require_eof: bool,
+    hash_budget: Option<&mut usize>,
+) -> CandidateCheck {
+    let Some(rem) = raw.len().checked_sub(offset) else {
+        return CandidateCheck::NoMatch;
+    };
+    if rem < WAL_RECORD_HEADER_BYTES {
+        return CandidateCheck::NoMatch;
+    }
+    let kind_tag = raw[offset];
+    let Some(kind) = WalRecordKind::from_tag(kind_tag) else {
+        return CandidateCheck::NoMatch;
+    };
+    let Ok(ts_bytes) = raw[offset + 1..offset + 9].try_into() else {
+        return CandidateCheck::NoMatch;
+    };
+    let Ok(len_bytes) = raw[offset + 9..offset + 13].try_into() else {
+        return CandidateCheck::NoMatch;
+    };
+    let Ok(crc_bytes) = raw[offset + 13..offset + 17].try_into() else {
+        return CandidateCheck::NoMatch;
     };
     let timestamp_ms = u64::from_le_bytes(ts_bytes);
     let payload_len_u32 = u32::from_le_bytes(len_bytes);
     let expected_crc = u32::from_le_bytes(crc_bytes);
     let Ok(payload_len) = usize::try_from(payload_len_u32) else {
-        return false;
+        return CandidateCheck::NoMatch;
     };
     let Some(end) = offset
         .checked_add(WAL_RECORD_HEADER_BYTES)
         .and_then(|o| o.checked_add(payload_len))
     else {
-        return false;
+        return CandidateCheck::NoMatch;
     };
     if end > raw.len() {
-        return false;
+        return CandidateCheck::NoMatch;
     }
-    let actual_crc = compute_record_crc32(
-        kind_tag,
-        timestamp_ms,
-        payload_len_u32,
-        &raw[offset + WAL_RECORD_HEADER_BYTES..end],
-    );
-    actual_crc == expected_crc
+    if require_eof && end != raw.len() {
+        return CandidateCheck::NoMatch;
+    }
+    let payload = &raw[offset + WAL_RECORD_HEADER_BYTES..end];
+    if require_magic && !payload_has_known_wal_magic(kind, payload) {
+        return CandidateCheck::NoMatch;
+    }
+    if let Some(budget) = hash_budget {
+        let cost = WAL_RECORD_HEADER_BYTES.saturating_add(payload_len);
+        let Some(next_budget) = budget.checked_sub(cost) else {
+            return CandidateCheck::BudgetExhausted;
+        };
+        *budget = next_budget;
+    }
+    let actual_crc = compute_record_crc32(kind_tag, timestamp_ms, payload_len_u32, payload);
+    if actual_crc == expected_crc {
+        CandidateCheck::Match
+    } else {
+        CandidateCheck::NoMatch
+    }
+}
+
+/// Searches `raw[start_offset..]` for any valid CRC-32-committed trailing WAL record using 4
+/// fast passes (always failing CLOSED with [`TrailingRecordScan::BudgetExhausted`] if a scan
+/// budget is exceeded):
+/// 1. Exact `hint_next_offset` (`O(1)` for bad-CRC and bad-kind-tag).
+/// 2. Backward `RSOP\x01`/`RSSN\x01`/`RSSN\x02` magic-anchored scan (~0 false hashes on real WALs).
+/// 3. Backward EOF-aligned scan (`end == raw.len()`, ~0 false hashes for arbitrary payloads).
+/// 4. Backward general scan (for non-magic synthetic WALs with trailing torn bytes after valid records).
+fn scan_for_trailing_committed_record(
+    raw: &[u8],
+    start_offset: usize,
+    hint_next_offset: Option<usize>,
+    is_magic_wal: bool,
+    max_hash_budget: usize,
+) -> TrailingRecordScan {
+    let Some(last_possible) = raw.len().checked_sub(WAL_RECORD_HEADER_BYTES) else {
+        return TrailingRecordScan::NoneFound;
+    };
+    if start_offset > last_possible {
+        return TrailingRecordScan::NoneFound;
+    }
+
+    // Pass 1: O(1) direct check at `hint_next_offset` (uncapped; single record check).
+    if let Some(hint) = hint_next_offset {
+        if hint >= start_offset
+            && hint <= last_possible
+            && check_candidate_record_at(raw, hint, false, false, None) == CandidateCheck::Match
+        {
+            return TrailingRecordScan::Found(hint);
+        }
+    }
+
+    let mut hash_budget = max_hash_budget;
+
+    // Pass 2: Backward magic-filtered scan (`RSOP\x01` / `RSSN\x01` / `RSSN\x02`).
+    for offset in (start_offset..=last_possible).rev() {
+        match check_candidate_record_at(raw, offset, true, false, Some(&mut hash_budget)) {
+            CandidateCheck::Match => return TrailingRecordScan::Found(offset),
+            CandidateCheck::BudgetExhausted => return TrailingRecordScan::BudgetExhausted,
+            CandidateCheck::NoMatch => {}
+        }
+    }
+
+    // Pass 3: Backward exact-EOF-aligned scan (arbitrary payloads ending cleanly at EOF).
+    for offset in (start_offset..=last_possible).rev() {
+        match check_candidate_record_at(raw, offset, false, true, Some(&mut hash_budget)) {
+            CandidateCheck::Match => return TrailingRecordScan::Found(offset),
+            CandidateCheck::BudgetExhausted => return TrailingRecordScan::BudgetExhausted,
+            CandidateCheck::NoMatch => {}
+        }
+    }
+
+    // Pass 4: General backward fallback for non-magic synthetic WALs that also have trailing garbage.
+    if !is_magic_wal {
+        for offset in (start_offset..=last_possible).rev() {
+            if Some(offset) == hint_next_offset {
+                continue;
+            }
+            match check_candidate_record_at(raw, offset, false, false, Some(&mut hash_budget)) {
+                CandidateCheck::Match => return TrailingRecordScan::Found(offset),
+                CandidateCheck::BudgetExhausted => return TrailingRecordScan::BudgetExhausted,
+                CandidateCheck::NoMatch => {}
+            }
+        }
+    }
+
+    TrailingRecordScan::NoneFound
+}
+
+fn backup_wal_before_truncation(
+    wal_path: &Path,
+    original_raw: &[u8],
+    now_ms: u64,
+) -> Result<PathBuf, StorageError> {
+    for attempt in 0..1_000u32 {
+        let suffix = if attempt == 0 {
+            format!(".corrupt-{now_ms}.bak")
+        } else {
+            format!(".corrupt-{now_ms}-{attempt}.bak")
+        };
+        let candidate = append_file_suffix(wal_path, &suffix);
+        match OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&candidate)
+        {
+            Ok(mut bak_file) => {
+                if let Err(err) = bak_file
+                    .write_all(original_raw)
+                    .and_then(|()| bak_file.flush())
+                    .and_then(|()| bak_file.sync_all())
+                {
+                    drop(bak_file);
+                    let _ = fs::remove_file(&candidate);
+                    return Err(StorageError::io(
+                        format!("failed writing WAL pre-truncation backup {:?}", candidate),
+                        err,
+                    ));
+                }
+                return Ok(candidate);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(StorageError::io(
+                    format!("failed creating WAL pre-truncation backup {:?}", candidate),
+                    err,
+                ));
+            }
+        }
+    }
+    Err(StorageError::io(
+        format!("exhausted unique backup filenames for WAL {:?}", wal_path),
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "too many pre-truncation WAL backups for the same timestamp",
+        ),
+    ))
+}
+
+fn format_wal_truncation_log(
+    wal_path: &Path,
+    backup_path: &Path,
+    discarded_bytes: u64,
+    valid_end_offset: u64,
+) -> String {
+    format!(
+        "[rspreadsheet-server] Truncating {discarded_bytes} trailing corrupt/incomplete byte(s) from WAL {:?} at offset {valid_end_offset} (pre-truncation backup saved to {:?}).",
+        wal_path, backup_path
+    )
 }
 
 fn write_wal_header(file: &mut File, created_unix_ms: u64, path: &Path) -> Result<(), StorageError> {
@@ -1172,4 +1485,34 @@ fn compute_dir_bytes(dir: &Path) -> Result<u64, StorageError> {
         }
     }
     Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wal_truncation_log_names_discarded_bytes_and_backup_path() {
+        let wal = Path::new("/data/budget.rswal");
+        let bak = Path::new("/data/budget.rswal.corrupt-1750000000000.bak");
+        let line = format_wal_truncation_log(wal, bak, 23, 5520);
+        assert!(line.contains("23"));
+        assert!(line.contains("budget.rswal"));
+        assert!(line.contains("budget.rswal.corrupt-1750000000000.bak"));
+        assert!(line.contains("5520"));
+    }
+
+    #[test]
+    fn trailing_scan_fails_closed_when_hash_budget_exhausted() {
+        // Construct a buffer with a candidate record header (`kind=0x01`, `len=10`, bogus CRC)
+        // at offset 0 and invoke `scan_for_trailing_committed_record` with a tiny `0`-byte budget:
+        // it MUST return `BudgetExhausted` (fail CLOSED), never `NoneFound`!
+        let mut buf = vec![0u8; WAL_RECORD_HEADER_BYTES + 10];
+        buf[0] = WalRecordKind::RsopDelta as u8;
+        buf[9..13].copy_from_slice(&10u32.to_le_bytes());
+        buf[WAL_RECORD_HEADER_BYTES..WAL_RECORD_HEADER_BYTES + 5].copy_from_slice(&RSOP_V1_MAGIC);
+
+        let res = scan_for_trailing_committed_record(&buf, 0, None, true, 0);
+        assert_eq!(res, TrailingRecordScan::BudgetExhausted);
+    }
 }

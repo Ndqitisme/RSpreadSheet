@@ -4,7 +4,11 @@
  */
 
 import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
-import type { ThemePreference } from '@rspreadsheet/core';
+import {
+  EMPTY_UNSUPPORTED_CONTENT_REPORT,
+  type ThemePreference,
+  type UnsupportedContentReport,
+} from '@rspreadsheet/core';
 import {
   EMPTY_COLLAB_STATUS,
   EMPTY_SELECTION_STATE,
@@ -84,6 +88,9 @@ export function useRSpreadsheet(): UseRSpreadsheetResult {
           throw new Error('RSpreadsheet is not mounted yet.');
         }
         return target.saveCsv(sheetIdx, delimiter, utf8Bom);
+      },
+      getUnsupportedContent(): UnsupportedContentReport {
+        return ref.current?.getUnsupportedContent() ?? EMPTY_UNSUPPORTED_CONTENT_REPORT;
       },
       setCellInput(sheet: number, row: number, col: number, input: string, nowMs?: number): void {
         ref.current?.setCellInput(sheet, row, col, input, nowMs);

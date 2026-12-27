@@ -335,7 +335,7 @@ export function tryReadStrictNumber(
  * - When `locale` is `vi-*`: uses `vi-VN` `(, / .)` as primary and falls back to `en-US` `(. / ,)`
  *   when `pinnedViVnFallback` is true (interactive typing per ReoGrid B64) or unambiguous.
  * - When `locale` is non-`vi` (e.g. `en-US`): strictly uses `getNumberCulture(locale)` `(. / ,)`
- *   without forcing `vi-VN` separators, so `"1,234"` parses as `1234` instead of `1.234` (TD6).
+ *   without forcing `vi-VN` separators, so `"1,234"` parses as `1234` instead of `1.234`.
  */
 export function tryParseLocaleNumber(
   text: string,
@@ -940,7 +940,7 @@ function parseAttributes(attrText: string): Record<string, string> {
   let m: RegExpExecArray | null;
   while ((m = attrRe.exec(attrText)) !== null) {
     const name = m[1]!.toLowerCase();
-    // TD3 security: drop any event handler attributes completely
+    // XSS security: drop any event handler attributes completely
     if (name.startsWith('on')) continue;
     const val = m[2] ?? m[3] ?? m[4] ?? '';
     attrs[name] = decodeHtmlEntities(val);
@@ -1806,7 +1806,7 @@ const MAX_STYLE_PROP_VALUE_LEN = 512;
 
 /**
  * Strips comments and dangerous/metadata HTML blocks (`<script>...</script >`, `<style>...</style >`,
- * `<head>`, `<xml>`, `<meta>`, `<link>`) using quote-aware tag scanning (TD3) in linear time.
+ * `<head>`, `<xml>`, `<meta>`, `<link>`) using quote-aware tag scanning in linear time.
  */
 function sanitizeClipboardHtml(html: string): string {
   let out = '';

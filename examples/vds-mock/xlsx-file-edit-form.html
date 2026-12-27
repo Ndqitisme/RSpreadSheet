@@ -1,0 +1,378 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="X-UA-Compatible" content="IE=edge" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>XlsxFileEditForm — VDS 多标签编辑模拟页</title>
+  <link rel="stylesheet" href="/vendor/bootstrap/css/bootstrap.min.css" />
+  <script src="/vendor/jquery.min.js"></script>
+  <script src="/vendor/bootstrap/js/bootstrap.min.js"></script>
+  <script src="/vendor/vue.min.js"></script>
+  <!-- 单一脚本嵌入：样式已内嵌于 Shadow DOM，无需额外 CSS -->
+  <script src="/lib/rspreadsheet/rspreadsheet-editor.iife.js"></script>
+  <style>
+    html, body { height: 100%; margin: 0; background: #f2f4f7; }
+    .vds-edit-shell { display: flex; flex-direction: column; height: 100vh; }
+    .vds-header {
+      background: #fff;
+      border-bottom: 1px solid #ddd;
+      padding: 8px 14px;
+      flex: 0 0 auto;
+    }
+    .vds-tabs-bar {
+      background: #f8f8f8;
+      padding: 6px 14px 0;
+      border-bottom: 1px solid #ddd;
+      flex: 0 0 auto;
+    }
+    .vds-tabs-bar .nav-tabs { border-bottom: none; margin-bottom: -1px; }
+    .vds-tabs-bar .nav-tabs > li > a {
+      padding: 6px 12px;
+      font-size: 13px;
+    }
+    .vds-tab-close {
+      margin-left: 8px;
+      color: #888;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .vds-tab-close:hover { color: #c9302c; }
+    .vds-dirty-dot { color: #d9534f; font-weight: 700; margin-left: 4px; }
+    .vds-editor-area {
+      flex: 1 1 auto;
+      min-height: 0;
+      position: relative;
+      background: #fff;
+    }
+    .vds-tab-pane {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+    }
+    .vds-editor-mount {
+      flex: 1 1 auto;
+      min-height: 0;
+      width: 100%;
+      height: 100%;
+    }
+    .vds-footer {
+      background: #fff;
+      border-top: 1px solid #ddd;
+      padding: 6px 14px;
+      font-size: 12px;
+      flex: 0 0 auto;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    #host-clipboard-box {
+      width: 340px;
+      height: 28px;
+      resize: none;
+    }
+  </style>
+</head>
+<body>
+  <div id="edit-form-app" class="vds-edit-shell">
+    <div class="vds-header clearfix">
+      <div class="pull-left">
+        <strong style="margin-right: 12px; font-size: 15px;">VDS · XlsxFileEditForm 编辑</strong>
+        <div class="btn-group btn-group-sm" style="margin-right: 8px;">
+          <button id="btn-add-rich" type="button" class="btn btn-default" @click="openTab('/api/files/rich-edit.xlsx', '订单明细.xlsx', { fileId: 'rich-edit' })">+ 订单明细.xlsx</button>
+          <button id="btn-add-a" type="button" class="btn btn-default" @click="openTab('/api/files/tab-a.xlsx', '订单A.xlsx', { fileId: 'tab-a' })">+ 订单A</button>
+          <button id="btn-add-b" type="button" class="btn btn-default" @click="openTab('/api/files/tab-b.xlsx', '采购B.xlsx', { fileId: 'tab-b' })">+ 采购B</button>
+          <button id="btn-add-c" type="button" class="btn btn-default" @click="openTab('/api/files/tab-c.xlsx', '库存C.xlsx', { fileId: 'tab-c' })">+ 库存C</button>
+          <button id="btn-add-xls" type="button" class="btn btn-default" @click="openTab('/api/files/legacy-biff8.xls', '旧版订单.xls', { fileId: 'legacy-xls' })">+ 旧版.xls</button>
+          <button id="btn-add-bench" type="button" class="btn btn-info" @click="openTab('/api/files/bench-20k.xlsx', '大表20k.xlsx', { fileId: 'bench-20k' })">+ 2万行表</button>
+        </div>
+        <div class="btn-group btn-group-sm">
+          <button id="btn-save-vds" type="button" class="btn btn-primary" :disabled="!currentTab || saving" @click="saveCurrentFileToVds">保存到 VDS</button>
+          <button id="btn-save-local" type="button" class="btn btn-default" :disabled="!currentTab || saving" @click="saveToLocal(currentTab)">下载到本地</button>
+          <button id="btn-retry-load" type="button" class="btn btn-warning" :disabled="!currentTab" @click="retryLoad(currentTab)">重新加载</button>
+        </div>
+      </div>
+      <div class="pull-right" style="line-height: 30px; font-size: 12px; color: #666;">
+        <span>Bootstrap 3.3.7 · jQuery {{ jqVersion }} · Vue {{ vueVersion }}</span>
+        <span class="label label-default" style="margin-left: 6px;">isSecureContext={{ isSecureContext }}</span>
+      </div>
+    </div>
+
+    <div class="vds-tabs-bar">
+      <ul class="nav nav-tabs" role="tablist">
+        <li v-for="tab in tabs" :key="tab.id" :class="{ active: tab.id === activeTabId }" :data-tab-id="tab.id">
+          <a href="javascript:void(0)" @click="activateTab(tab.id)">
+            <span>{{ tab.title }}</span>
+            <span v-if="tab.hasUnsavedChanges" class="vds-dirty-dot" title="有未保存更改">*</span>
+            <span class="vds-tab-close" :data-close-tab="tab.id" title="关闭标签页" @click.stop="closeTab(tab.id)">&times;</span>
+          </a>
+        </li>
+      </ul>
+    </div>
+
+    <div class="vds-editor-area">
+      <div v-if="tabs.length === 0" class="text-center text-muted" style="padding-top: 80px;">
+        请点击上方按钮打开一个或多个 Excel 标签页。
+      </div>
+      <!-- 使用 v-show 对应真实 Bootstrap/Vue 的 display: none 切换 -->
+      <div
+        v-for="tab in tabs"
+        :key="tab.id"
+        v-show="tab.id === activeTabId"
+        class="vds-tab-pane"
+        :data-pane-id="tab.id"
+      >
+        <div v-if="tab.loadError" class="alert alert-danger" style="margin: 10px 14px;">
+          <strong>加载失败：</strong><span>{{ tab.loadError }}</span>
+          <button type="button" class="btn btn-xs btn-default" style="margin-left: 10px;" @click="retryLoad(tab)">重试加载</button>
+        </div>
+        <div class="vds-editor-mount" :ref="'mount-' + tab.id" :data-mount-id="tab.id"></div>
+      </div>
+    </div>
+
+    <div class="vds-footer">
+      <div>
+        <span id="edit-status-text">{{ statusText }}</span>
+        <span v-if="currentTab" style="margin-left: 14px;" id="active-dirty-flag">
+          当前标签页未保存更改：<strong>{{ currentTab.hasUnsavedChanges ? '是' : '否' }}</strong>
+        </span>
+      </div>
+      <div style="display: flex; align-items: center; gap: 8px;">
+        <label for="host-clipboard-box" style="margin: 0; font-weight: 600;">宿主页粘贴框：</label>
+        <textarea id="host-clipboard-box" class="form-control input-sm" placeholder="验证跨表格/宿主页 Ctrl+C / Ctrl+V"></textarea>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      'use strict';
+
+      // 关键规范：编辑器实例保存在 Vue 响应式之外的 Map 中
+      var editorInstances = new Map();
+      var nextTabSeq = 1;
+
+      var vm = new Vue({
+        el: '#edit-form-app',
+        data: {
+          tabs: [],
+          activeTabId: null,
+          saving: false,
+          statusText: '就绪',
+          lastLocalBlobSize: 0,
+          lastVdsSaveResult: null,
+          hostKeydownCount: 0,
+          jqVersion: window.jQuery && window.jQuery.fn ? window.jQuery.fn.jquery : '',
+          vueVersion: window.Vue ? window.Vue.version : '',
+          isSecureContext: String(window.isSecureContext)
+        },
+        computed: {
+          currentTab: function () {
+            var self = this;
+            return this.tabs.find(function (t) { return t.id === self.activeTabId; }) || null;
+          }
+        },
+        mounted: function () {
+          var self = this;
+          // 模拟宿主页 jQuery 文档级键盘监听（用于验证不劫持表格按键）
+          this._onHostKeydown = function () {
+            self.hostKeydownCount += 1;
+          };
+          $(document).on('keydown.vdsEditForm', this._onHostKeydown);
+
+          var params = new URLSearchParams(window.location.search);
+          var autoFile = params.get('file');
+          if (autoFile) {
+            this.openTab(autoFile, params.get('name') || autoFile.split('/').pop(), {
+              fileId: params.get('fileId') || 'auto'
+            });
+          }
+        },
+        beforeDestroy: function () {
+          $(document).off('keydown.vdsEditForm', this._onHostKeydown);
+          editorInstances.forEach(function (ed) { ed.destroy(); });
+          editorInstances.clear();
+        },
+        methods: {
+          openTab: async function (url, title, opts) {
+            opts = opts || {};
+            var tab = {
+              id: 'tab-' + (nextTabSeq++),
+              fileId: opts.fileId || ('file-' + nextTabSeq),
+              url: url,
+              title: title || url.split('/').pop(),
+              hasUnsavedChanges: false,
+              loadError: '',
+              ready: false,
+              loadMs: 0
+            };
+            this.tabs.push(tab);
+            if (!opts.background || !this.activeTabId) {
+              this.activeTabId = tab.id;
+            }
+            await this.$nextTick();
+            await this.initSpreadsheet(tab);
+            return tab;
+          },
+
+          activateTab: function (tabId) {
+            this.activeTabId = tabId;
+            var ed = editorInstances.get(tabId);
+            this.$nextTick(function () {
+              if (ed && typeof ed.resize === 'function') ed.resize();
+            });
+          },
+
+          // 镜像 VDS XlsxFileEditForm.initSpreadsheet
+          initSpreadsheet: async function (tab) {
+            var t0 = performance.now();
+            var mountEl = this.$refs['mount-' + tab.id];
+            if (Array.isArray(mountEl)) mountEl = mountEl[0];
+            if (!mountEl) throw new Error('未找到标签页挂载节点: ' + tab.id);
+
+            var existing = editorInstances.get(tab.id);
+            if (existing) {
+              existing.destroy();
+              editorInstances.delete(tab.id);
+            }
+            mountEl.innerHTML = '';
+
+            var editor = window.RSpreadsheetEditor.init(mountEl, {
+              locale: 'zh-CN',
+              theme: 'light'
+            });
+            editorInstances.set(tab.id, editor);
+
+            editor.on('change', function () {
+              tab.hasUnsavedChanges = editor.isDirty();
+            });
+            editor.on('error', function (err) {
+              tab.loadError = (err && err.message) ? err.message : String(err);
+            });
+
+            try {
+              tab.loadError = '';
+              this.statusText = '正在加载 ' + tab.title + '...';
+              var resp = await fetch(tab.url);
+              if (!resp.ok) throw new Error('HTTP ' + resp.status);
+              var blob = await resp.blob();
+              await editor.load(blob);
+              tab.hasUnsavedChanges = editor.isDirty();
+              tab.ready = true;
+              tab.loadMs = Math.round(performance.now() - t0);
+              this.statusText = '已打开 ' + tab.title + '（' + tab.loadMs + ' ms）';
+            } catch (err) {
+              tab.loadError = (err && err.message) ? err.message : String(err);
+              this.statusText = '加载失败：' + tab.title;
+              throw err;
+            }
+          },
+
+          retryLoad: async function (tab) {
+            if (!tab) return;
+            await this.initSpreadsheet(tab);
+          },
+
+          // 同步 -> 异步 getExcelBlob
+          getExcelBlob: async function (tab) {
+            var target = tab || this.currentTab;
+            if (!target) throw new Error('当前无活动标签页');
+            var editor = editorInstances.get(target.id);
+            if (!editor) throw new Error('编辑器未就绪');
+            return await editor.saveBlob();
+          },
+
+          // 调用方 1：saveToLocal（必须 await）
+          saveToLocal: async function (tab, opts) {
+            var target = tab || this.currentTab;
+            if (!target) return null;
+            this.saving = true;
+            try {
+              var blob = await this.getExcelBlob(target);
+              this.lastLocalBlobSize = blob.size;
+              this.statusText = '已生成本地文件 ' + target.title + '（' + blob.size + ' 字节）';
+              if (!opts || !opts.skipDownload) {
+                var dlUrl = URL.createObjectURL(blob);
+                var a = document.createElement('a');
+                a.href = dlUrl;
+                a.download = target.title.replace(/\.xls$/i, '.xlsx');
+                document.body.appendChild(a);
+                a.click();
+                a.remove();
+                setTimeout(function () { URL.revokeObjectURL(dlUrl); }, 1000);
+              }
+              return blob;
+            } finally {
+              this.saving = false;
+            }
+          },
+
+          // 调用方 2：saveToVds（必须 await）
+          saveToVds: async function (tab) {
+            var target = tab || this.currentTab;
+            if (!target) return null;
+            this.saving = true;
+            try {
+              var blob = await this.getExcelBlob(target);
+              var resp = await fetch('/api/vds/save?id=' + encodeURIComponent(target.fileId), {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' },
+                body: blob
+              });
+              if (!resp.ok) throw new Error('VDS 保存失败: HTTP ' + resp.status);
+              var result = await resp.json();
+              var editor = editorInstances.get(target.id);
+              if (editor) editor.markSaved();
+              target.hasUnsavedChanges = editor ? editor.isDirty() : false;
+              this.lastVdsSaveResult = result;
+              this.statusText = '已保存到 VDS（' + target.fileId + '，' + result.bytes + ' 字节）';
+              return result;
+            } finally {
+              this.saving = false;
+            }
+          },
+
+          // 调用方 3：saveCurrentFileToVds（必须 await）
+          saveCurrentFileToVds: async function () {
+            if (!this.currentTab) return null;
+            return await this.saveToVds(this.currentTab);
+          },
+
+          closeTab: function (tabId) {
+            var idx = this.tabs.findIndex(function (t) { return t.id === tabId; });
+            if (idx === -1) return;
+            var editor = editorInstances.get(tabId);
+            if (editor) {
+              editor.destroy();
+              editorInstances.delete(tabId);
+            }
+            this.tabs.splice(idx, 1);
+            if (this.activeTabId === tabId) {
+              var next = this.tabs[idx] || this.tabs[idx - 1] || null;
+              this.activeTabId = next ? next.id : null;
+              if (next) this.activateTab(next.id);
+            }
+            this.statusText = '已关闭标签页 ' + tabId;
+          }
+        }
+      });
+
+      window.__vdsEditForm = {
+        vm: vm,
+        getEditor: function (tabId) { return editorInstances.get(tabId); },
+        getEditorCount: function () { return editorInstances.size; },
+        openTab: function (url, title, opts) { return vm.openTab(url, title, opts); },
+        activateTab: function (tabId) { return vm.activateTab(tabId); },
+        closeTab: function (tabId) { return vm.closeTab(tabId); },
+        getExcelBlob: function (tab) { return vm.getExcelBlob(tab); },
+        saveToLocal: function (tab, opts) { return vm.saveToLocal(tab, opts); },
+        saveToVds: function (tab) { return vm.saveToVds(tab); },
+        saveCurrentFileToVds: function () { return vm.saveCurrentFileToVds(); },
+        retryLoad: function (tab) { return vm.retryLoad(tab); }
+      };
+    })();
+  </script>
+</body>
+</html>

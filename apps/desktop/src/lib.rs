@@ -40,7 +40,7 @@ pub enum CliAction {
 }
 
 impl CliAction {
-    /// Returns `true` when this CLI invocation runs headlessly and must NEVER open a GUI window (`D5`).
+    /// Returns `true` when this CLI invocation runs headlessly and must NEVER open a GUI window.
     #[inline]
     pub const fn is_headless(&self) -> bool {
         !matches!(self, Self::RunGui { .. })

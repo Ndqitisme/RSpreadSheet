@@ -10,6 +10,7 @@
 # Node / pnpm / Web
 node_modules/
 **/node_modules/
+artifacts/
 dist/
 **/dist/
 build/

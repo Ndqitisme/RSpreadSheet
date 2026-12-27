@@ -2,7 +2,7 @@
 //! `ICoreWebView2_17`, `ICoreWebView2_16`, `ICoreWebView2_7`) and modern COM Common Item File
 //! Dialogs (`IFileOpenDialog` / `IFileSaveDialog`) & console attachment.
 //!
-//! Handle lifecycle guarantees (`D3`):
+//! Handle lifecycle guarantees:
 //! - Every `ICoreWebView2SharedBuffer` created via `CreateSharedBuffer` is tracked in
 //!   [`SharedBufferRegistry`] and explicitly `.Close()`d as soon as JavaScript posts
 //!   `file.ackSharedBuffer`, or when [`SharedBufferRegistry::reap_expired`] / [`Drop`] runs.

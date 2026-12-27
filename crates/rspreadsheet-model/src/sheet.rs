@@ -1028,6 +1028,118 @@ impl SheetStore {
         let _ = self.try_bulk_load_row_optional_numbers(row, start_visual_col, clamped);
     }
 
+    /// Fallible bulk loader storing mixed-type, styled, or formula cells on `row` in a single
+    /// exact-sized `SparseRow` allocation without per-cell `HashMap` probes, binary searches,
+    /// or repeated `Vec` reallocations.
+    ///
+    /// - Enforces [`EXCEL_MAX_COLS`] for every `(visual_col, ...)` entry.
+    /// - Normalizes `NaN`/`±Inf` to `#NUM!` and `-0.0` to `0.0` matching [`Self::set_cell`].
+    /// - Safely handles non-monotonic or duplicate columns (last write wins, including clearing
+    ///   an earlier column with an empty default-styled entry) and drops empty default-styled cells.
+    pub fn try_bulk_load_row_cells(
+        &mut self,
+        row: RowId,
+        cells: &mut [(u32, CellValue, Option<FormulaId>, StyleId)],
+    ) -> Result<(), GridBoundsError> {
+        let mut max_col_plus_one: u32 = 0;
+        let mut strictly_monotonic_cols = true;
+        let mut prev_vcol: Option<u32> = None;
+        let mut non_empty_count: usize = 0;
+
+        for (v_col, value, formula, style) in cells.iter() {
+            if *v_col >= EXCEL_MAX_COLS {
+                return Err(GridBoundsError::ColOutOfBounds {
+                    requested: u64::from(*v_col) + 1,
+                    max: EXCEL_MAX_COLS,
+                });
+            }
+            if let Some(prev) = prev_vcol {
+                if *v_col <= prev {
+                    strictly_monotonic_cols = false;
+                }
+            }
+            prev_vcol = Some(*v_col);
+            max_col_plus_one = max_col_plus_one.max(*v_col + 1);
+            if !value.is_empty() || formula.is_some() || !style.is_default() {
+                non_empty_count += 1;
+            }
+        }
+
+        let had_formula = matches!(
+            self.row_storage(row),
+            Some(RowStorage::Sparse(sp)) if sp.cells.iter().any(|(_, c)| c.formula().is_some())
+        );
+
+        if cells.is_empty() || (strictly_monotonic_cols && non_empty_count == 0) {
+            self.release_row_slot(row);
+            if had_formula {
+                self.formula_clear_epoch = self.formula_clear_epoch.wrapping_add(1);
+            }
+            return Ok(());
+        }
+
+        self.cols.try_ensure_len(max_col_plus_one)?;
+
+        let mut sparse_cells: Vec<(ColId, CompactCell)> = Vec::with_capacity(if strictly_monotonic_cols {
+            non_empty_count
+        } else {
+            cells.len()
+        });
+        let mut sorted_by_cid = true;
+        let mut prev_cid: Option<ColId> = None;
+
+        for (v_col, value, formula, style) in cells.iter_mut() {
+            let Some(cid) = self.cols.id_at(*v_col) else {
+                continue;
+            };
+            let norm_val = std::mem::take(value).normalized();
+            let cell = CompactCell::new(norm_val, *formula, *style);
+            let cell_empty =
+                cell.value.is_empty() && cell.formula().is_none() && cell.style.is_default();
+            if strictly_monotonic_cols && cell_empty {
+                continue;
+            }
+            if let Some(prev) = prev_cid {
+                if cid <= prev {
+                    sorted_by_cid = false;
+                }
+            }
+            prev_cid = Some(cid);
+            sparse_cells.push((cid, cell));
+        }
+
+        if !sorted_by_cid || !strictly_monotonic_cols {
+            sparse_cells.sort_by_key(|(cid, _)| *cid);
+            let mut write_idx: usize = 0;
+            for read_idx in 0..sparse_cells.len() {
+                if write_idx > 0 && sparse_cells[write_idx - 1].0 == sparse_cells[read_idx].0 {
+                    sparse_cells.swap(write_idx - 1, read_idx);
+                } else {
+                    if write_idx != read_idx {
+                        sparse_cells.swap(write_idx, read_idx);
+                    }
+                    write_idx += 1;
+                }
+            }
+            sparse_cells.truncate(write_idx);
+            sparse_cells.retain(|(_, c)| {
+                !(c.value.is_empty() && c.formula().is_none() && c.style.is_default())
+            });
+            sparse_cells.shrink_to_fit();
+        }
+
+        if had_formula {
+            self.formula_clear_epoch = self.formula_clear_epoch.wrapping_add(1);
+        }
+
+        if sparse_cells.is_empty() {
+            self.release_row_slot(row);
+        } else {
+            self.write_row_storage(row, RowStorage::Sparse(SparseRow { cells: sparse_cells }));
+        }
+        Ok(())
+    }
+
     /// Returns `true` if `row` is currently stored using the [`DenseNumericRow`] representation.
     #[inline]
     pub fn is_row_dense_numeric(&self, row: RowId) -> bool {
@@ -2659,5 +2771,65 @@ const fn map_moved_index(idx: u32, from: u32, to: u32) -> u32 {
         idx + 1
     } else {
         idx
+    }
+}
+
+#[cfg(test)]
+mod bulk_load_cells_tests {
+    use super::*;
+    use crate::{CellError, StringId};
+
+    #[test]
+    fn try_bulk_load_row_cells_monotonic_out_of_order_duplicates_and_bounds() {
+        let mut sheet = SheetStore::new(SheetId(0), "BulkTest");
+        sheet.ensure_grid_size(3, 5).expect("grid size");
+        let r0 = sheet.rows.id_at(0).expect("row 0");
+        let r1 = sheet.rows.id_at(1).expect("row 1");
+
+        let mut row0 = vec![
+            (0, CellValue::Text(StringId(1)), None, StyleId(2)),
+            (1, CellValue::Empty, None, StyleId::DEFAULT),
+            (2, CellValue::Number(f64::NAN), None, StyleId::DEFAULT),
+            (4, CellValue::Bool(true), Some(FormulaId(7)), StyleId(1)),
+        ];
+        sheet.try_bulk_load_row_cells(r0, &mut row0).expect("bulk row0");
+        assert_eq!(sheet.get_value_at(0, 0), CellValue::Text(StringId(1)));
+        assert_eq!(
+            sheet.get_style(r0, sheet.cols.id_at(0).expect("c0")),
+            StyleId(2)
+        );
+        assert_eq!(sheet.get_value_at(0, 1), CellValue::Empty);
+        assert_eq!(sheet.get_value_at(0, 2), CellValue::Error(CellError::Num));
+        assert_eq!(sheet.get_value_at(0, 4), CellValue::Bool(true));
+        assert_eq!(
+            sheet.get_formula(r0, sheet.cols.id_at(4).expect("c4")),
+            Some(FormulaId(7))
+        );
+
+        let mut row1 = vec![
+            (3, CellValue::Number(10.0), None, StyleId::DEFAULT),
+            (1, CellValue::Number(20.0), None, StyleId::DEFAULT),
+            (3, CellValue::Number(99.0), None, StyleId(3)),
+            (1, CellValue::Empty, None, StyleId::DEFAULT),
+        ];
+        sheet.try_bulk_load_row_cells(r1, &mut row1).expect("bulk row1");
+        assert_eq!(sheet.get_value_at(1, 1), CellValue::Empty);
+        assert_eq!(sheet.get_value_at(1, 3), CellValue::Number(99.0));
+        assert_eq!(
+            sheet.get_style(r1, sheet.cols.id_at(3).expect("c3")),
+            StyleId(3)
+        );
+
+        let epoch_before = sheet.formula_clear_epoch();
+        let mut empty_row = Vec::new();
+        sheet
+            .try_bulk_load_row_cells(r0, &mut empty_row)
+            .expect("clear r0");
+        assert!(sheet.formula_clear_epoch() > epoch_before);
+        assert_eq!(sheet.get_value_at(0, 4), CellValue::Empty);
+
+        let mut oob = vec![(EXCEL_MAX_COLS, CellValue::Number(1.0), None, StyleId::DEFAULT)];
+        let err = sheet.try_bulk_load_row_cells(r1, &mut oob).unwrap_err();
+        assert!(matches!(err, GridBoundsError::ColOutOfBounds { .. }));
     }
 }

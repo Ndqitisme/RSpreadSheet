@@ -1,6 +1,6 @@
 //! Comprehensive unit & integration test suite for `rspreadsheet-io-xls` (`.xls` BIFF8):
 //! - Magic-byte OLE2 detection (`D0 CF 11 E0 A1 B1 1A E1`).
-//! - Actionable UI error reporting (`B8`):
+//! - Actionable UI error reporting:
 //!   - `XlsError::EmptyInput` on 0-byte input
 //!   - `XlsError::NotAnXlsFile` on `.xlsx` ZIP (`PK\x03\x04`) or `.csv` text
 //!   - `XlsError::Corrupted` on truncated/damaged OLE2 or BIFF8 streams

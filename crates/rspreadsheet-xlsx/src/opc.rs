@@ -27,6 +27,12 @@ use miniz_oxide::{DataFormat, MZFlush, MZStatus};
 /// for buffered (non-streamed) OPC entries.
 pub const DEFAULT_MAX_UNCOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
 
+/// Default cumulative decompression ceiling (`1.5 GiB` = `1,536 MiB`) for streamed XML entries
+/// (`xl/worksheets/*.xml`, `xl/sharedStrings.xml`). Chosen to accommodate real multi-hundred-MB
+/// worksheets while staying strictly below `i32::MAX` (`2 GiB`) so `usize` conversions never
+/// overflow on `wasm32` targets and oversized multi-GB workbooks are rejected cleanly.
+pub const DEFAULT_MAX_STREAMED_UNCOMPRESSED_BYTES: usize = 1_536 * 1024 * 1024;
+
 /// Uncompressed size threshold above which `DEFLATE`-compressed media entries (`xl/media/*`)
 /// remain stored as raw compressed DEFLATE streams in memory and are inflated on demand (`256 KiB`).
 pub const LAZY_MEDIA_DEFLATE_THRESHOLD: usize = 256 * 1024;
@@ -583,8 +589,8 @@ struct LazyEntryMeta {
 /// `Vec<u8>` under a strict total budget while large XML entries (`xl/worksheets/sheet*.xml`,
 /// `xl/sharedStrings.xml`) are streamed incrementally through [`OpcEntryStream`] without ever
 /// materializing multi-hundred-megabyte XML buffers in RAM.
-pub(crate) struct OpcPackage<'a> {
-    bytes: &'a [u8],
+pub(crate) struct OpcPackage<B: AsRef<[u8]>> {
+    bytes: B,
     entries: BTreeMap<String, LazyEntryMeta>,
 }
 
@@ -601,23 +607,34 @@ pub(crate) enum OpcLazyEntry {
     },
 }
 
-/// Archive-wide cumulative decompression budget enforced across ALL entries (both buffered
-/// metadata/parts and streamed `sharedStrings.xml` / `sheet*.xml`), preventing multi-sheet
-/// zip-bombs and WASM32 out-of-memory hangs.
+/// Archive-wide cumulative decompression budget enforcing separate ceilings for buffered in-RAM
+/// parts (default `256 MiB`) and streamed XML entries (`sharedStrings.xml` / `sheet*.xml`, default
+/// `1.5 GiB`), plus an archive-wide cumulative `200x` expansion-ratio zip-bomb guard and an
+/// optional combined cap when callers specify a strict custom `max_uncompressed_bytes`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DecompressionBudget {
-    pub max_total_bytes: u64,
-    pub total_uncompressed: u64,
+    pub max_buffered_bytes: u64,
+    pub buffered_uncompressed: u64,
+    pub max_streamed_bytes: u64,
+    pub streamed_uncompressed: u64,
+    pub max_combined_bytes: Option<u64>,
     pub total_compressed: u64,
     pub max_ratio: u64,
     pub ratio_floor: u64,
 }
 
 impl DecompressionBudget {
-    pub(crate) fn new(max_total_bytes: usize) -> Self {
+    pub(crate) fn new_split(
+        max_buffered_bytes: usize,
+        max_streamed_bytes: u64,
+        max_combined_bytes: Option<u64>,
+    ) -> Self {
         Self {
-            max_total_bytes: max_total_bytes as u64,
-            total_uncompressed: 0,
+            max_buffered_bytes: max_buffered_bytes as u64,
+            buffered_uncompressed: 0,
+            max_streamed_bytes: max_streamed_bytes.min(MAX_STREAMED_XML_BYTES),
+            streamed_uncompressed: 0,
+            max_combined_bytes,
             total_compressed: 0,
             max_ratio: MAX_XML_EXPANSION_RATIO,
             ratio_floor: XML_RATIO_CHECK_FLOOR_BYTES,
@@ -625,56 +642,121 @@ impl DecompressionBudget {
     }
 
     #[inline]
-    pub(crate) fn limit_usize(&self) -> usize {
-        usize::try_from(self.max_total_bytes).unwrap_or(usize::MAX)
+    pub(crate) fn buffered_limit_usize(&self) -> usize {
+        usize::try_from(self.max_buffered_bytes).unwrap_or(usize::MAX)
     }
 
     #[inline]
-    pub(crate) fn remaining_usize(&self) -> usize {
-        usize::try_from(self.max_total_bytes.saturating_sub(self.total_uncompressed))
-            .unwrap_or(usize::MAX)
+    pub(crate) fn streamed_limit_usize(&self) -> usize {
+        usize::try_from(self.max_streamed_bytes).unwrap_or(usize::MAX)
     }
 
-    /// Checks whether adding `(add_uncomp, add_comp)` bytes would exceed either the cumulative
-    /// uncompressed ceiling or the cumulative zip-bomb expansion ratio once output crosses
-    /// `ratio_floor`.
-    pub(crate) fn check_projected(
+    #[inline]
+    pub(crate) fn remaining_buffered_usize(&self) -> usize {
+        let mut rem = self
+            .max_buffered_bytes
+            .saturating_sub(self.buffered_uncompressed);
+        if let Some(comb) = self.max_combined_bytes {
+            let used = self
+                .buffered_uncompressed
+                .saturating_add(self.streamed_uncompressed);
+            rem = rem.min(comb.saturating_sub(used));
+        }
+        usize::try_from(rem).unwrap_or(usize::MAX)
+    }
+
+    fn check_ratio(
         &self,
         entry: &str,
-        add_uncomp: u64,
+        proj_total_uncomp: u64,
         add_comp: u64,
+        limit_bytes: usize,
     ) -> Result<(), OpcError> {
-        let proj_uncomp = self.total_uncompressed.saturating_add(add_uncomp);
-        if proj_uncomp > self.max_total_bytes {
-            return Err(OpcError::DecompressionLimitExceeded {
-                entry: entry.to_string(),
-                limit_bytes: self.limit_usize(),
-            });
-        }
         let proj_comp = self.total_compressed.saturating_add(add_comp);
-        if proj_uncomp > self.ratio_floor
-            && proj_uncomp > proj_comp.max(1).saturating_mul(self.max_ratio)
+        if proj_total_uncomp > self.ratio_floor
+            && proj_total_uncomp > proj_comp.max(1).saturating_mul(self.max_ratio)
         {
             return Err(OpcError::DecompressionLimitExceeded {
                 entry: entry.to_string(),
-                limit_bytes: self.limit_usize(),
+                limit_bytes,
             });
         }
         Ok(())
     }
 
+    /// Checks whether adding `(add_uncomp, add_comp)` bytes to a buffered (in-RAM) entry would
+    /// exceed the buffered ceiling, optional combined cap, or archive-wide expansion-ratio guard.
+    pub(crate) fn check_projected_buffered(
+        &self,
+        entry: &str,
+        add_uncomp: u64,
+        add_comp: u64,
+    ) -> Result<(), OpcError> {
+        let proj_buf = self.buffered_uncompressed.saturating_add(add_uncomp);
+        if proj_buf > self.max_buffered_bytes {
+            return Err(OpcError::DecompressionLimitExceeded {
+                entry: entry.to_string(),
+                limit_bytes: self.buffered_limit_usize(),
+            });
+        }
+        let proj_total = proj_buf.saturating_add(self.streamed_uncompressed);
+        if let Some(comb) = self.max_combined_bytes {
+            if proj_total > comb {
+                return Err(OpcError::DecompressionLimitExceeded {
+                    entry: entry.to_string(),
+                    limit_bytes: usize::try_from(comb).unwrap_or(usize::MAX),
+                });
+            }
+        }
+        self.check_ratio(entry, proj_total, add_comp, self.buffered_limit_usize())
+    }
+
+    /// Checks whether adding `(add_uncomp, add_comp)` bytes to a streamed XML entry would exceed
+    /// the streamed ceiling, optional combined cap, or archive-wide expansion-ratio guard.
+    pub(crate) fn check_projected_streamed(
+        &self,
+        entry: &str,
+        add_uncomp: u64,
+        add_comp: u64,
+    ) -> Result<(), OpcError> {
+        let proj_stream = self.streamed_uncompressed.saturating_add(add_uncomp);
+        if proj_stream > self.max_streamed_bytes {
+            return Err(OpcError::DecompressionLimitExceeded {
+                entry: entry.to_string(),
+                limit_bytes: self.streamed_limit_usize(),
+            });
+        }
+        let proj_total = self.buffered_uncompressed.saturating_add(proj_stream);
+        if let Some(comb) = self.max_combined_bytes {
+            if proj_total > comb {
+                return Err(OpcError::DecompressionLimitExceeded {
+                    entry: entry.to_string(),
+                    limit_bytes: usize::try_from(comb).unwrap_or(usize::MAX),
+                });
+            }
+        }
+        self.check_ratio(entry, proj_total, add_comp, self.streamed_limit_usize())
+    }
+
     #[inline]
-    pub(crate) fn record(&mut self, uncomp: u64, comp: u64) {
-        self.total_uncompressed = self.total_uncompressed.saturating_add(uncomp);
+    pub(crate) fn record_buffered(&mut self, uncomp: u64, comp: u64) {
+        self.buffered_uncompressed = self.buffered_uncompressed.saturating_add(uncomp);
+        self.total_compressed = self.total_compressed.saturating_add(comp);
+    }
+
+    #[inline]
+    pub(crate) fn record_streamed(&mut self, uncomp: u64, comp: u64) {
+        self.streamed_uncompressed = self.streamed_uncompressed.saturating_add(uncomp);
         self.total_compressed = self.total_compressed.saturating_add(comp);
     }
 }
 
-impl<'a> OpcPackage<'a> {
+impl<B: AsRef<[u8]>> OpcPackage<B> {
     /// Parses and validates the EOCD, ZIP64 EOCD, Central Directory, and every Local File Header
     /// (blocking ZIP-slip paths, encrypted entries, duplicate case-insensitive entries, and
     /// truncated/corrupt headers) without decompressing any payload bytes.
-    pub fn open(bytes: &'a [u8]) -> Result<Self, OpcError> {
+    pub fn open(bytes_owner: B) -> Result<Self, OpcError> {
+        let bytes = bytes_owner.as_ref();
         if bytes.is_empty() {
             return Err(OpcError::EmptyArchive);
         }
@@ -851,7 +933,15 @@ impl<'a> OpcPackage<'a> {
             );
         }
 
-        Ok(Self { bytes, entries })
+        Ok(Self {
+            bytes: bytes_owner,
+            entries,
+        })
+    }
+
+    pub fn declared_uncomp_size(&self, path: &str) -> Option<u64> {
+        let key = self.resolve_key(path)?;
+        self.entries.get(key).map(|m| m.uncomp_size)
     }
 
     pub fn resolve_key(&self, path: &str) -> Option<&str> {
@@ -873,10 +963,21 @@ impl<'a> OpcPackage<'a> {
         self.entries.keys().map(String::as_str)
     }
 
-    /// Validates every entry's compression method and declared uncompressed size against
-    /// `DecompressionBudget` without inflating payload bytes (rejects declared zip bombs in `<0.1 ms`).
-    pub(crate) fn validate_declared_budget(&self, max_total_bytes: usize) -> Result<(), OpcError> {
-        let mut budget = DecompressionBudget::new(max_total_bytes);
+    /// Validates every entry's compression method and declared uncompressed size against split
+    /// buffered (`256 MiB`) vs streamed XML (`streamed_keys_lower`) ceilings and the archive-wide
+    /// `200x` expansion-ratio guard without inflating payload bytes (rejects declared zip bombs in `<0.1 ms`).
+    pub(crate) fn validate_declared_budget_split(
+        &self,
+        max_buffered_bytes: usize,
+        max_streamed_bytes: u64,
+        max_combined_bytes: Option<u64>,
+        streamed_keys_lower: &HashSet<String>,
+    ) -> Result<(), OpcError> {
+        let mut budget = DecompressionBudget::new_split(
+            max_buffered_bytes,
+            max_streamed_bytes,
+            max_combined_bytes,
+        );
         for (key, meta) in &self.entries {
             if meta.method != METHOD_STORED && meta.method != METHOD_DEFLATE {
                 return Err(OpcError::UnsupportedCompressionMethod {
@@ -892,14 +993,25 @@ impl<'a> OpcPackage<'a> {
                     actual: usize::try_from(comp_len).unwrap_or(usize::MAX),
                 });
             }
-            budget.check_projected(key, meta.uncomp_size, comp_len)?;
-            budget.record(meta.uncomp_size, comp_len);
+            if streamed_keys_lower.contains(&key.to_ascii_lowercase()) {
+                if meta.uncomp_size > MAX_STREAMED_XML_BYTES {
+                    return Err(OpcError::DecompressionLimitExceeded {
+                        entry: key.clone(),
+                        limit_bytes: budget.streamed_limit_usize(),
+                    });
+                }
+                budget.check_projected_streamed(key, meta.uncomp_size, comp_len)?;
+                budget.record_streamed(meta.uncomp_size, comp_len);
+            } else {
+                budget.check_projected_buffered(key, meta.uncomp_size, comp_len)?;
+                budget.record_buffered(meta.uncomp_size, comp_len);
+            }
         }
         Ok(())
     }
 
     /// Fully unpacks a single buffered entry into `Vec<u8>`, charging `budget` against the
-    /// archive-wide cumulative byte ceiling and expansion-ratio guard.
+    /// buffered ceiling and archive-wide expansion-ratio guard.
     pub fn read_entry_buffered(
         &self,
         path: &str,
@@ -909,20 +1021,20 @@ impl<'a> OpcPackage<'a> {
             return Ok(None);
         };
         let meta = &self.entries[key];
-        let comp_slice = &self.bytes[meta.data_start..meta.data_end];
+        let comp_slice = &self.bytes.as_ref()[meta.data_start..meta.data_end];
         let comp_len = comp_slice.len() as u64;
-        budget.check_projected(key, meta.uncomp_size, comp_len)?;
-        let remaining_budget = budget.remaining_usize();
+        budget.check_projected_buffered(key, meta.uncomp_size, comp_len)?;
+        let remaining_budget = budget.remaining_buffered_usize();
         let uncomp_size = usize::try_from(meta.uncomp_size).map_err(|_| {
             OpcError::DecompressionLimitExceeded {
                 entry: key.to_string(),
-                limit_bytes: budget.limit_usize(),
+                limit_bytes: budget.buffered_limit_usize(),
             }
         })?;
         if uncomp_size > remaining_budget {
             return Err(OpcError::DecompressionLimitExceeded {
                 entry: key.to_string(),
-                limit_bytes: budget.limit_usize(),
+                limit_bytes: budget.buffered_limit_usize(),
             });
         }
         let max_output = uncomp_size.min(remaining_budget);
@@ -942,7 +1054,7 @@ impl<'a> OpcPackage<'a> {
                 Err(err) if err.status == TINFLStatus::HasMoreOutput => {
                     return Err(OpcError::DecompressionLimitExceeded {
                         entry: key.to_string(),
-                        limit_bytes: budget.limit_usize(),
+                        limit_bytes: budget.buffered_limit_usize(),
                     });
                 }
                 Err(err) => {
@@ -974,8 +1086,8 @@ impl<'a> OpcPackage<'a> {
                 actual: crc_actual,
             });
         }
-        budget.check_projected(key, decompressed.len() as u64, comp_len)?;
-        budget.record(decompressed.len() as u64, comp_len);
+        budget.check_projected_buffered(key, decompressed.len() as u64, comp_len)?;
+        budget.record_buffered(decompressed.len() as u64, comp_len);
         Ok(Some(decompressed))
     }
 
@@ -997,20 +1109,20 @@ impl<'a> OpcPackage<'a> {
                 .read_entry_buffered(key, budget)
                 .map(|opt| opt.map(OpcLazyEntry::Raw));
         }
-        let comp_slice = &self.bytes[meta.data_start..meta.data_end];
+        let comp_slice = &self.bytes.as_ref()[meta.data_start..meta.data_end];
         let comp_len = comp_slice.len() as u64;
-        budget.check_projected(key, meta.uncomp_size, comp_len)?;
-        let remaining_budget = budget.remaining_usize();
+        budget.check_projected_buffered(key, meta.uncomp_size, comp_len)?;
+        let remaining_budget = budget.remaining_buffered_usize();
         let uncomp_size = usize::try_from(meta.uncomp_size).map_err(|_| {
             OpcError::DecompressionLimitExceeded {
                 entry: key.to_string(),
-                limit_bytes: budget.limit_usize(),
+                limit_bytes: budget.buffered_limit_usize(),
             }
         })?;
         if uncomp_size > remaining_budget {
             return Err(OpcError::DecompressionLimitExceeded {
                 entry: key.to_string(),
-                limit_bytes: budget.limit_usize(),
+                limit_bytes: budget.buffered_limit_usize(),
             });
         }
 
@@ -1051,7 +1163,7 @@ impl<'a> OpcPackage<'a> {
             }
         }
 
-        budget.record(meta.uncomp_size, comp_len);
+        budget.record_buffered(meta.uncomp_size, comp_len);
         Ok(Some(OpcLazyEntry::Deflated {
             compressed: comp_slice.to_vec(),
             uncompressed_len: uncomp_size,
@@ -1062,27 +1174,30 @@ impl<'a> OpcPackage<'a> {
     }
 
     /// Opens a streaming reader over an entry (such as a large worksheet XML or `sharedStrings.xml`),
-    /// enforcing the archive-wide cumulative [`DecompressionBudget`] (both byte ceiling and
-    /// cumulative expansion-ratio zip-bomb guard), per-entry declared-size bounds, and streaming
-    /// CRC-32 + exact size verification at EOF.
+    /// enforcing the streamed [`DecompressionBudget`] ceiling, archive-wide cumulative
+    /// expansion-ratio zip-bomb guard, per-entry declared-size bounds, and streaming CRC-32 + exact
+    /// size verification at EOF.
     pub fn stream_entry(
         &self,
         path: &str,
         budget: &DecompressionBudget,
-    ) -> Result<Option<OpcEntryStream<'a>>, OpcError> {
+    ) -> Result<Option<OpcEntryStream<B>>, OpcError>
+    where
+        B: Clone,
+    {
         let Some(key) = self.resolve_key(path) else {
             return Ok(None);
         };
         let meta = &self.entries[key];
-        let comp_slice = &self.bytes[meta.data_start..meta.data_end];
+        let comp_slice = &self.bytes.as_ref()[meta.data_start..meta.data_end];
         let comp_len = comp_slice.len() as u64;
         if meta.uncomp_size > MAX_STREAMED_XML_BYTES {
             return Err(OpcError::DecompressionLimitExceeded {
                 entry: key.to_string(),
-                limit_bytes: budget.limit_usize(),
+                limit_bytes: budget.streamed_limit_usize(),
             });
         }
-        budget.check_projected(key, meta.uncomp_size, comp_len)?;
+        budget.check_projected_streamed(key, meta.uncomp_size, comp_len)?;
         let mode = match meta.method {
             METHOD_STORED => {
                 if comp_len != meta.uncomp_size {
@@ -1107,7 +1222,9 @@ impl<'a> OpcPackage<'a> {
         };
         Ok(Some(OpcEntryStream {
             entry: key.to_string(),
-            comp_slice,
+            bytes: self.bytes.clone(),
+            data_start: meta.data_start,
+            data_end: meta.data_end,
             mode,
             declared_uncomp: meta.uncomp_size,
             crc32_expected: meta.crc32_expected,
@@ -1131,9 +1248,11 @@ enum StreamMode {
 }
 
 /// Streaming `std::io::Read` decompressor for an OPC ZIP entry with cumulative zip-bomb and CRC-32 verification.
-pub(crate) struct OpcEntryStream<'a> {
+pub(crate) struct OpcEntryStream<B: AsRef<[u8]>> {
     entry: String,
-    comp_slice: &'a [u8],
+    bytes: B,
+    data_start: usize,
+    data_end: usize,
     mode: StreamMode,
     declared_uncomp: u64,
     crc32_expected: u32,
@@ -1144,14 +1263,19 @@ pub(crate) struct OpcEntryStream<'a> {
     error: Option<OpcError>,
 }
 
-impl OpcEntryStream<'_> {
+impl<B: AsRef<[u8]>> OpcEntryStream<B> {
+    #[inline]
+    pub fn emitted_bytes(&self) -> u64 {
+        self.emitted
+    }
+
     pub fn take_error(&mut self) -> Option<OpcError> {
         self.error.take()
     }
 
     /// Returns `(emitted_uncompressed_bytes, compressed_bytes)` for charging the archive budget.
     pub fn byte_counts(&self) -> (u64, u64) {
-        (self.emitted, self.comp_slice.len() as u64)
+        (self.emitted, (self.data_end - self.data_start) as u64)
     }
 
     /// Drains any unread trailing bytes and validates exact uncompressed size and CRC-32 checksum.
@@ -1210,7 +1334,7 @@ impl OpcEntryStream<'_> {
     }
 }
 
-impl Read for OpcEntryStream<'_> {
+impl<B: AsRef<[u8]>> Read for OpcEntryStream<B> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if let Some(ref err) = self.error {
             return Err(io::Error::other(err.to_string()));
@@ -1219,13 +1343,14 @@ impl Read for OpcEntryStream<'_> {
             return Ok(0);
         }
 
+        let comp_slice = &self.bytes.as_ref()[self.data_start..self.data_end];
         let (written, reached_end) = match &mut self.mode {
             StreamMode::Stored { pos } => {
-                let avail = &self.comp_slice[*pos..];
+                let avail = &comp_slice[*pos..];
                 let n = avail.len().min(buf.len());
                 buf[..n].copy_from_slice(&avail[..n]);
                 *pos += n;
-                (n, *pos >= self.comp_slice.len())
+                (n, *pos >= comp_slice.len())
             }
             StreamMode::Deflate { state, in_pos } => {
                 let mut total_written = 0usize;
@@ -1233,7 +1358,7 @@ impl Read for OpcEntryStream<'_> {
                 while total_written == 0 {
                     let res = stream_inflate(
                         state,
-                        &self.comp_slice[*in_pos..],
+                        &comp_slice[*in_pos..],
                         buf,
                         MZFlush::None,
                     );
@@ -1273,16 +1398,16 @@ impl Read for OpcEntryStream<'_> {
         if written > 0 {
             self.hasher.update(&buf[..written]);
             self.emitted = self.emitted.saturating_add(written as u64);
-            let comp_len = self.comp_slice.len() as u64;
+            let comp_len = (self.data_end - self.data_start) as u64;
             if self.emitted > self.declared_uncomp {
                 return Err(self.fail(OpcError::DecompressionLimitExceeded {
                     entry: self.entry.clone(),
-                    limit_bytes: self.budget.limit_usize(),
+                    limit_bytes: self.budget.streamed_limit_usize(),
                 }));
             }
             if let Err(err) = self
                 .budget
-                .check_projected(&self.entry, self.emitted, comp_len)
+                .check_projected_streamed(&self.entry, self.emitted, comp_len)
             {
                 return Err(self.fail(err));
             }

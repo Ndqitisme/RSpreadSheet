@@ -1,15 +1,15 @@
 //! Comprehensive Round-1 regression tests covering all 8 findings from `#175`:
-//! 1. [Critical 1] Cross-session `TabId(1)` crash-recovery collision protection (`D3`, `MC4`).
+//! 1. [Critical 1] Cross-session `TabId(1)` crash-recovery collision protection.
 //! 2. [Critical 2] `lan.stop` reloads colleague WebSocket edits back into `DocumentManager` across
-//!    `tab.switch` transitions (for `.xlsx` on disk, `.csv`, `.xls`, and untitled tabs — `GD6`, `MC4`).
+//!    `tab.switch` transitions (for `.xlsx` on disk, `.csv`, `.xls`, and untitled tabs).
 //! 3. [Medium 1] Windows Named Pipe explicit user-only DACL SDDL (`0` `Everyone (WD)`, `0` `Anonymous (AN)`
-//!    verified via `GetSecurityInfo`) + Overlapped I/O timeout defeating silent-client Local DoS (`D3`).
+//!    verified via `GetSecurityInfo`) + Overlapped I/O timeout defeating silent-client Local DoS.
 //! 4. [Medium 2] Browser colleague `/s/<room>` *"In hệ thống..."* populates `#rs-print-host` BEFORE
-//!    `window.print()` (`0` blank print output) + Desktop/Web `Escape` & `#btn-exit-print-mode` escape hatch (`TL1`, `B8`).
+//!    `window.print()` (`0` blank print output) + Desktop/Web `Escape` & `#btn-exit-print-mode` escape hatch.
 //! 5. [Medium 3] `CloseRequested` handshake flushes trailing 1.8s debounce edits via `app.prepareClose`
-//!    and prompts/guards dirty tabs via `app.confirmClose` (`B8`, `MC4`).
-//! 6. [Low 1] `--release` `rspreadsheet.exe` binary embeds `0` occurrences of `CARGO_MANIFEST_DIR` (`TD4`).
-//! 7. [Low 2] `SharedBufferRegistry::reap_expired` closes genuinely expired entries & OS handles (`B3`).
+//!    and prompts/guards dirty tabs via `app.confirmClose`.
+//! 6. [Low 1] `--release` `rspreadsheet.exe` binary embeds `0` occurrences of `CARGO_MANIFEST_DIR`.
+//! 7. [Low 2] `SharedBufferRegistry::reap_expired` closes genuinely expired entries & OS handles.
 //! 8. [Low 3] `sanitize_room_id_from_title` folds all Vietnamese diacritics (NFC + NFD + `đ`/`Đ`),
 //!    e.g. `"Bảng tính 1.xlsx"` -> `"bang-tinh-1"`.
 
@@ -82,7 +82,7 @@ fn rpc_ok(router: &mut IpcRouter, req_id: &str, method: &str, params: Value) -> 
 }
 
 // ============================================================================
-// 1. CRITICAL #1: Cross-Session `TabId(1)` Crash Recovery Isolation (`D3`, `MC4`)
+// 1. CRITICAL #1: Cross-Session `TabId(1)` Crash Recovery Isolation
 // ============================================================================
 
 #[test]
@@ -198,7 +198,7 @@ fn critical_1_multi_session_crash_recovery_never_overwrites_or_deletes_prior_ses
 }
 
 // ============================================================================
-// 2. CRITICAL #2: `lan.stop` Reloads Colleague Edits Across Tab Switches (`GD6`, `MC4`)
+// 2. CRITICAL #2: `lan.stop` Reloads Colleague Edits Across Tab Switches
 // ============================================================================
 
 fn apply_colleague_ws_edit(ws_url: &str, room_id: &str, pin: &str, col1_val: f64, col2_txt: &str) {
@@ -606,7 +606,7 @@ fn medium_1_named_pipe_enforces_user_only_dacl_sddl_and_defeats_silent_client_do
 }
 
 // ============================================================================
-// 4. MEDIUM #2: Browser LAN Print Populates `#rs-print-host` + Escape Hatch (`TL1`, `B8`)
+// 4. MEDIUM #2: Browser LAN Print Populates `#rs-print-host` + Escape Hatch
 // ============================================================================
 
 #[test]
@@ -1100,7 +1100,7 @@ fn medium_3_close_handshake_flushes_trailing_debounce_bytes_and_guards_dirty_tab
 }
 
 // ============================================================================
-// 6. LOW #1: Release Binary Contains `0` `CARGO_MANIFEST_DIR` Dev Paths (`TD4`)
+// 6. LOW #1: Release Binary Contains `0` `CARGO_MANIFEST_DIR` Dev Paths
 // ============================================================================
 
 #[test]
@@ -1132,7 +1132,7 @@ fn low_1_ui_asset_discovery_works_and_release_exe_has_zero_cargo_manifest_dir_st
                 !bin_bytes
                     .windows(ascii_needle.len())
                     .any(|w| w.eq_ignore_ascii_case(ascii_needle)),
-                "TD4 VIOLATION: release rspreadsheet.exe leaked dev machine path ({needle_str:?})"
+                "release rspreadsheet.exe leaked dev machine path ({needle_str:?})"
             );
 
             let utf16_needle: Vec<u8> = needle_str
@@ -1143,7 +1143,7 @@ fn low_1_ui_asset_discovery_works_and_release_exe_has_zero_cargo_manifest_dir_st
                 !bin_bytes
                     .windows(utf16_needle.len())
                     .any(|w| w == utf16_needle.as_slice()),
-                "TD4 VIOLATION: release rspreadsheet.exe leaked UTF-16LE dev machine path ({needle_str:?})"
+                "release rspreadsheet.exe leaked UTF-16LE dev machine path ({needle_str:?})"
             );
         }
     }

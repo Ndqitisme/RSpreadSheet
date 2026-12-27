@@ -80,7 +80,7 @@ export interface LanCollabClientOptions {
    * Optional predicate that determines whether a queued delta is already
    * reflected in an `ACK_CHECKPOINT` `stateVector`.
    *
-   * RSWS v1 ACK contract (MC5 zero-data-loss guarantee):
+   * RSWS v1 ACK contract (zero-data-loss guarantee):
    * - Every outgoing `OP_DELTA` carries `clientSeq` (the monotonic `OfflineOpStore` seq).
    * - When `isDeltaCoveredByStateVector` is provided, pending deltas are pruned
    *   if and only if `isDeltaCoveredByStateVector(delta, serverStateVector)` returns `true`.
@@ -333,7 +333,7 @@ export class LanCollabClient implements SyncAdapterSession {
   async sendDelta(delta: Uint8Array): Promise<void> {
     this.assertNotDisposed();
 
-    // Validate full wire size (including u64 clientSeq header) before persisting or sending (MC5: never truncate).
+    // Validate full wire size (including u64 clientSeq header) before persisting or sending (never truncate).
     try {
       encodeRswsFrame(
         { type: RswsFrameType.OpDelta, delta, clientSeq: 0 },
@@ -878,7 +878,7 @@ export class LanCollabClient implements SyncAdapterSession {
             this.removeFromInFlight([ackedSeq]);
           }
         } else {
-          // MC5 safety: never blindly pop inFlightSeqs.shift() without either
+          // Safety: never blindly pop inFlightSeqs.shift() without either
           // an explicit ackedClientSeq or a state-vector coverage predicate.
           this.log?.(
             'warn',
@@ -1063,7 +1063,7 @@ export class LanCollabClient implements SyncAdapterSession {
       this.consecutiveSendFailures = 0;
       return true;
     } catch (err) {
-      // Remove from in-flight tracking, KEEP intact in OfflineOpStore for retry (MC5).
+      // Remove from in-flight tracking, KEEP intact in OfflineOpStore for retry.
       const idx = this.inFlightSeqs.lastIndexOf(seq);
       if (idx >= 0) {
         this.inFlightSeqs.splice(idx, 1);

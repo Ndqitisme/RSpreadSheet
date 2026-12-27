@@ -161,9 +161,17 @@ export interface ViewerOptions {
   readonly onSheetChange?: (payload: SheetChangePayload) => void;
 }
 
+/**
+ * Options accepted by `RSpreadsheetViewer.init(container, options)`, allowing unknown legacy
+ * options (e.g. `showContextmenu`, `widthOffset`) to be passed and safely ignored.
+ */
+export type ViewerInitOptions = ViewerOptions & Record<string, unknown>;
+
 export interface ViewerInstance {
   /** Loads a workbook from `ArrayBuffer`, `Uint8Array`, `Blob`, `File`, or URL string. */
   load(source: ViewerSource): Promise<ViewerReadyPayload>;
+  /** Alias of `load(source)` for drop-in `jsPreviewExcel.init(el).preview(src)` compatibility. */
+  preview(source: ViewerSource): Promise<ViewerReadyPayload>;
   /** Switches UI and number/date display locale (`'vi-VN'`, `'en-US'`, `'zh-CN'`). */
   setLocale(locale: ViewerLocale): void;
   /** Switches between `'light'` and `'dark'` themes. */

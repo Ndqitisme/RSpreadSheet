@@ -1,6 +1,6 @@
 //! Multi-tab document manager, native `.csv` / `.xls` (BIFF8) / `.xlsx` fast I/O, atomic file
 //! persistence, and crash-recovery storage under `%LOCALAPPDATA%\RSpreadsheet\` (strictly
-//! rejecting `%TEMP%` per rule `TD7`).
+//! rejecting `%TEMP%`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -14,11 +14,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rspreadsheet_io_xls::{DeferredXlsFormula, XlsLoadOptions, read_xls_bytes_with_options};
 use rspreadsheet_model::{Workbook, format_a1};
 use rspreadsheet_xlsx::{
-    DeferredFormula, EmptyFormulaSource, FormulaExport, LoadOptions, MapFormulaSource,
-    SpreadsheetFileFormat, detect_format_magic, inspect_xlsx_metadata, read_csv_streaming,
-    read_xlsx_bytes, write_csv_bytes, write_xlsx_bytes,
+    DeferredFormula, EmptyFormulaSource, FormulaExport, IoError, LoadOptions, MapFormulaSource,
+    OpcError, SpreadsheetFileFormat, detect_format_magic, inspect_xlsx_metadata,
+    read_csv_streaming, read_xlsx_bytes, write_csv_bytes, write_xlsx_bytes,
 };
 use serde::{Deserialize, Serialize};
+
+/// Maximum raw file size (`128 MiB`) accepted by the Desktop host, matching `MAX_WASM_INPUT_BYTES`
+/// and `MAX_SHARED_BUFFER_BYTES` so oversized files are rejected before reading into RAM.
+pub const MAX_DESKTOP_OPEN_FILE_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Unique identifier of an open document tab inside a single Desktop window.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
@@ -108,10 +112,10 @@ pub struct RecoveryManifest {
     pub xlsx_crc32: u32,
 }
 
-/// Actionable user-facing errors returned by [`DocumentManager`] (`B8`, `TD7`).
+/// Actionable user-facing errors returned by [`DocumentManager`].
 #[derive(Debug)]
 pub enum DocumentError {
-    /// Rejects placing persistent user data, WebView2 profiles, or crash recovery inside `%TEMP%` (`TD7`).
+    /// Rejects placing persistent user data, WebView2 profiles, or crash recovery inside `%TEMP%`.
     ForbiddenTempDirectory { path: PathBuf, reason: String },
     /// Missing OS application data environment variable (`LOCALAPPDATA` / `HOME`).
     MissingAppDataEnv,
@@ -121,9 +125,20 @@ pub enum DocumentError {
     SaveAsRequired { tab_id: u64, reason: String },
     /// File system read/write failure.
     Io { path: PathBuf, detail: String },
+    /// File exceeds the safe maximum byte limit (`128 MiB`).
+    FileTooLarge {
+        path: Option<PathBuf>,
+        actual_bytes: u64,
+        max_bytes: u64,
+    },
+    /// Unpacked OpenXML payload exceeds the safe decompression ceiling (`256 MiB` buffered / `1.5 GiB` streamed).
+    DecompressionLimitExceeded {
+        path: Option<PathBuf>,
+        limit_bytes: usize,
+    },
     /// Spreadsheet container parse/serialize error (`.csv`, `.xls`, `.xlsx`).
     Format { detail: String },
-    /// Corrupt or incomplete crash-recovery entry (`TD7` component integrity check failed).
+    /// Corrupt or incomplete crash-recovery entry (component integrity check failed).
     CorruptRecovery { tab_id: u64, detail: String },
 }
 
@@ -145,6 +160,25 @@ impl fmt::Display for DocumentError {
             Self::Io { path, detail } => {
                 write!(f, "Không đọc/ghi được tệp {:?}: {}. Kiểm tra quyền truy cập và thử lại.", path, detail)
             }
+            Self::FileTooLarge {
+                actual_bytes,
+                max_bytes,
+                ..
+            } => {
+                let actual_mib = (*actual_bytes as f64) / (1024.0 * 1024.0);
+                let max_mib = (*max_bytes as f64) / (1024.0 * 1024.0);
+                write!(
+                    f,
+                    "Tệp quá lớn ({actual_mib:.1} MiB), vượt giới hạn tối đa {max_mib:.0} MiB. Tách bảng tính thành các tệp nhỏ hơn hoặc xóa bớt trang tính/dòng không dùng, sau đó mở lại."
+                )
+            }
+            Self::DecompressionLimitExceeded { limit_bytes, .. } => {
+                let max_mib = (*limit_bytes as f64) / (1024.0 * 1024.0);
+                write!(
+                    f,
+                    "Dữ liệu giải nén của tệp vượt quá giới hạn tối đa {max_mib:.0} MiB. Tách bảng tính thành các tệp nhỏ hơn hoặc xóa bớt trang tính/dòng trống, sau đó mở lại."
+                )
+            }
             Self::Format { detail } => {
                 write!(f, "Không đọc được nội dung bảng tính: {detail}")
             }
@@ -158,8 +192,190 @@ impl fmt::Display for DocumentError {
 
 impl std::error::Error for DocumentError {}
 
+/// Prepared document payload produced off the UI thread by [`prepare_file_for_open`], ready to be
+/// installed into [`DocumentManager`] via [`DocumentManager::commit_prepared_file`] in `<0.1 ms`.
+pub struct PreparedFileOpen {
+    file_path: Option<PathBuf>,
+    title: String,
+    format: DocumentFormat,
+    requires_save_as: bool,
+    parsed: Option<ParsedWorkbookCache>,
+    sheet_names: Vec<String>,
+    active_sheet_index: usize,
+    transfer_xlsx_bytes: Vec<u8>,
+    csv_delimiter: u8,
+}
+
+impl fmt::Debug for PreparedFileOpen {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedFileOpen")
+            .field("title", &self.title)
+            .field("format", &self.format)
+            .field("bytes", &self.transfer_xlsx_bytes.len())
+            .finish()
+    }
+}
+
+/// Performs all blocking disk I/O, file-size pre-checks, ZIP metadata verification, and `.xls`/`.csv`
+/// conversion completely off the UI thread (`Send + 'static`).
+pub fn prepare_file_for_open(path: &Path) -> Result<PreparedFileOpen, DocumentError> {
+    let abs_path = make_absolute_best_effort(path)?;
+    let meta = fs::metadata(&abs_path).map_err(|e| DocumentError::Io {
+        path: abs_path.clone(),
+        detail: e.to_string(),
+    })?;
+    if meta.len() > MAX_DESKTOP_OPEN_FILE_BYTES {
+        return Err(DocumentError::FileTooLarge {
+            path: Some(abs_path),
+            actual_bytes: meta.len(),
+            max_bytes: MAX_DESKTOP_OPEN_FILE_BYTES,
+        });
+    }
+
+    let raw_bytes = fs::read(&abs_path).map_err(|e| DocumentError::Io {
+        path: abs_path.clone(),
+        detail: e.to_string(),
+    })?;
+    let title = abs_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Workbook.xlsx".to_string());
+
+    prepare_bytes_for_open(Some(abs_path), title, &raw_bytes)
+}
+
+fn prepare_bytes_for_open(
+    file_path: Option<PathBuf>,
+    title: String,
+    raw_bytes: &[u8],
+) -> Result<PreparedFileOpen, DocumentError> {
+    if raw_bytes.is_empty() {
+        return Err(DocumentError::Format {
+            detail: "Tệp rỗng (0 byte). Chọn một tệp .xlsx, .xls hoặc .csv hợp lệ.".to_string(),
+        });
+    }
+    if (raw_bytes.len() as u64) > MAX_DESKTOP_OPEN_FILE_BYTES {
+        return Err(DocumentError::FileTooLarge {
+            path: file_path,
+            actual_bytes: raw_bytes.len() as u64,
+            max_bytes: MAX_DESKTOP_OPEN_FILE_BYTES,
+        });
+    }
+
+    let detected = detect_format_magic(raw_bytes);
+    let load_opts = LoadOptions::default();
+
+    let (
+        format,
+        requires_save_as,
+        parsed_opt,
+        sheet_names,
+        active_sheet_index,
+        transfer_xlsx_bytes,
+        csv_delim,
+    ) = match detected {
+        SpreadsheetFileFormat::Xlsx => {
+            let meta = inspect_xlsx_metadata(raw_bytes).map_err(|e| match e {
+                IoError::Zip(OpcError::DecompressionLimitExceeded { limit_bytes, .. }) => {
+                    DocumentError::DecompressionLimitExceeded {
+                        path: file_path.clone(),
+                        limit_bytes,
+                    }
+                }
+                other => DocumentError::Format {
+                    detail: other.to_string(),
+                },
+            })?;
+            (
+                DocumentFormat::Xlsx,
+                file_path.is_none(),
+                None,
+                meta.sheet_names,
+                meta.active_sheet_index,
+                raw_bytes.to_vec(),
+                b',',
+            )
+        }
+        SpreadsheetFileFormat::Xls => {
+            let (wb, formulas, converted_xlsx) = convert_xls_to_xlsx_bytes(raw_bytes)?;
+            let active_idx = wb
+                .sheets
+                .iter()
+                .position(|s| s.id == wb.active_sheet)
+                .unwrap_or(0);
+            let names = wb.sheets.iter().map(|s| s.name.clone()).collect();
+            (
+                DocumentFormat::Xls,
+                true,
+                Some(ParsedWorkbookCache {
+                    workbook: wb,
+                    formulas,
+                }),
+                names,
+                active_idx,
+                converted_xlsx,
+                b',',
+            )
+        }
+        SpreadsheetFileFormat::Csv => {
+            let utf8_csv = normalize_csv_encoding_to_utf8(raw_bytes);
+            let delimiter = rspreadsheet_xlsx::detect_csv_delimiter(&utf8_csv);
+            let sheet_name = Path::new(&title)
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Sheet1".to_string());
+            let mut wb = read_csv_streaming(&utf8_csv, &load_opts).map_err(|e| {
+                DocumentError::Format {
+                    detail: e.to_string(),
+                }
+            })?;
+            if rspreadsheet_model::validate_sheet_name(&sheet_name).is_ok() {
+                if let Some(first_sheet) = wb.sheets.first_mut() {
+                    first_sheet.name = sheet_name;
+                }
+            }
+            let xlsx_bytes = write_xlsx_bytes(&wb, &EmptyFormulaSource).map_err(|e| {
+                DocumentError::Format {
+                    detail: e.to_string(),
+                }
+            })?;
+            let active_idx = wb
+                .sheets
+                .iter()
+                .position(|s| s.id == wb.active_sheet)
+                .unwrap_or(0);
+            let names = wb.sheets.iter().map(|s| s.name.clone()).collect();
+            (
+                DocumentFormat::Csv,
+                file_path.is_none(),
+                Some(ParsedWorkbookCache {
+                    workbook: wb,
+                    formulas: Vec::new(),
+                }),
+                names,
+                active_idx,
+                xlsx_bytes,
+                delimiter,
+            )
+        }
+    };
+
+    Ok(PreparedFileOpen {
+        file_path,
+        title,
+        format,
+        requires_save_as,
+        parsed: parsed_opt,
+        sheet_names,
+        active_sheet_index,
+        transfer_xlsx_bytes,
+        csv_delimiter: csv_delim,
+    })
+}
+
 /// Resolves the OS-standard persistent application data root (`%LOCALAPPDATA%\RSpreadsheet` on Windows),
-/// strictly validated against `%TEMP%` (`TD7`).
+/// strictly validated against `%TEMP%`.
 pub fn resolve_default_app_data_dir() -> Result<PathBuf, DocumentError> {
     #[cfg(windows)]
     {
@@ -217,7 +433,7 @@ pub fn resolve_default_app_data_dir() -> Result<PathBuf, DocumentError> {
 }
 
 /// Validates that `path` is NOT equal to or inside `%TEMP%`, `%TMP%`, `std::env::temp_dir()`,
-/// `\AppData\Local\Temp`, `C:\Windows\Temp`, `/tmp`, or `/var/tmp` (enforcing rule `TD7`).
+/// `\AppData\Local\Temp`, `C:\Windows\Temp`, `/tmp`, or `/var/tmp`.
 pub fn validate_persistent_app_dir(path: &Path) -> Result<PathBuf, DocumentError> {
     if path.as_os_str().is_empty() {
         return Err(DocumentError::ForbiddenTempDirectory {
@@ -451,7 +667,7 @@ fn normalize_csv_encoding_to_utf8(raw_bytes: &[u8]) -> Vec<u8> {
 }
 
 /// Atomically writes `bytes` to `target_path` via a sibling temporary file + `sync_all()` + `rename`,
-/// ensuring power loss mid-save never truncates or corrupts an existing user spreadsheet (`MC4`).
+/// ensuring power loss mid-save never truncates or corrupts an existing user spreadsheet.
 pub fn atomic_write_file(target_path: &Path, bytes: &[u8]) -> Result<(), DocumentError> {
     let parent = target_path
         .parent()
@@ -603,7 +819,7 @@ impl OpenTabEntry {
 }
 
 /// Manages all open spreadsheet tabs within the single `rspreadsheet-desktop` process, plus
-/// validated `%LOCALAPPDATA%\RSpreadsheet\{WebView2,recovery,lan-collab}` directories (`TD7`).
+/// validated `%LOCALAPPDATA%\RSpreadsheet\{WebView2,recovery,lan-collab}` directories.
 pub struct DocumentManager {
     app_data_dir: PathBuf,
     webview2_dir: PathBuf,
@@ -614,7 +830,7 @@ pub struct DocumentManager {
     active_tab: Option<TabId>,
     next_tab_seq: u64,
     untitled_counter: u32,
-    /// Recovery `TabId`s inherited from previous unclosed sessions (`D3`, `MC4`).
+    /// Recovery `TabId`s inherited from previous unclosed sessions.
     /// Never overwritten or deleted by new tab creation/saving/closing; only cleared upon
     /// explicit `restore_recovery_session` or `discard_recovery_session`.
     inherited_recovery_ids: Mutex<BTreeSet<TabId>>,
@@ -623,7 +839,7 @@ pub struct DocumentManager {
 }
 
 impl DocumentManager {
-    /// Initializes [`DocumentManager`] inside `app_data_dir`, enforcing `%TEMP%` rejection (`TD7`)
+    /// Initializes [`DocumentManager`] inside `app_data_dir`, enforcing `%TEMP%` rejection
     /// and creating/verifying `WebView2/`, `recovery/`, and `lan-collab/` subdirectories.
     pub fn new(app_data_dir: &Path) -> Result<Self, DocumentError> {
         let validated_root = validate_persistent_app_dir(app_data_dir)?;
@@ -807,17 +1023,73 @@ impl DocumentManager {
             });
         }
 
-        let raw_bytes = fs::read(&abs_path).map_err(|e| DocumentError::Io {
-            path: abs_path.clone(),
-            detail: e.to_string(),
-        })?;
+        let prepared = prepare_file_for_open(&abs_path)?;
+        Ok(self.commit_prepared_file(prepared, false))
+    }
 
-        let title = abs_path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Workbook.xlsx".to_string());
+    /// Commits a [`PreparedFileOpen`] produced off the UI thread into the tab table.
+    /// When `replace_clean_initial_blank` is `true` and the window holds only a single untitled,
+    /// unmodified blank tab (e.g. initial CLI launch), replaces that placeholder cleanly.
+    pub fn commit_prepared_file(
+        &mut self,
+        prepared: PreparedFileOpen,
+        replace_clean_initial_blank: bool,
+    ) -> OpenedTabPayload {
+        if let Some(ref abs_path) = prepared.file_path {
+            let norm_target = normalize_path_for_compare(abs_path);
+            if let Some((&existing_id, _)) = self.tabs.iter().find(|(_, entry)| {
+                entry
+                    .file_path
+                    .as_ref()
+                    .map(|p| normalize_path_for_compare(p) == norm_target)
+                    .unwrap_or(false)
+            }) {
+                self.active_tab = Some(existing_id);
+                let entry = &self.tabs[&existing_id];
+                return OpenedTabPayload {
+                    info: entry.to_info(),
+                    transfer_xlsx_bytes: entry.cached_xlsx_bytes.clone(),
+                };
+            }
+        }
 
-        self.open_bytes_internal(Some(abs_path), title, &raw_bytes)
+        if replace_clean_initial_blank && self.tab_order.len() == 1 {
+            let sole_id = self.tab_order[0];
+            let is_clean_untitled = self
+                .tabs
+                .get(&sole_id)
+                .is_some_and(|e| e.file_path.is_none() && !e.dirty && e.format == DocumentFormat::Xlsx);
+            if is_clean_untitled {
+                self.tabs.remove(&sole_id);
+                self.tab_order.clear();
+                self.active_tab = None;
+            }
+        }
+
+        let tab_id = self.alloc_tab_id();
+        let transfer_xlsx_bytes = prepared.transfer_xlsx_bytes;
+        let entry = OpenTabEntry {
+            tab_id,
+            title: prepared.title,
+            file_path: prepared.file_path,
+            format: prepared.format,
+            dirty: false,
+            requires_save_as: prepared.requires_save_as,
+            parsed: Mutex::new(prepared.parsed),
+            cached_sheet_names: prepared.sheet_names,
+            cached_xlsx_bytes: transfer_xlsx_bytes.clone(),
+            active_sheet_index: prepared.active_sheet_index,
+            csv_delimiter: prepared.csv_delimiter,
+        };
+        let info = entry.to_info();
+        self.tabs.insert(tab_id, entry);
+        self.tab_order.push(tab_id);
+        self.active_tab = Some(tab_id);
+
+        OpenedTabPayload {
+            info,
+            transfer_xlsx_bytes,
+        }
     }
 
     /// Opens a spreadsheet from raw in-memory bytes (detecting `.xlsx` / `.xls` / `.csv` by magic bytes).
@@ -826,136 +1098,8 @@ impl DocumentManager {
         title: impl Into<String>,
         raw_bytes: &[u8],
     ) -> Result<OpenedTabPayload, DocumentError> {
-        self.open_bytes_internal(None, title.into(), raw_bytes)
-    }
-
-    fn open_bytes_internal(
-        &mut self,
-        file_path: Option<PathBuf>,
-        title: String,
-        raw_bytes: &[u8],
-    ) -> Result<OpenedTabPayload, DocumentError> {
-        if raw_bytes.is_empty() {
-            return Err(DocumentError::Format {
-                detail: "Tệp rỗng (0 byte). Chọn một tệp .xlsx, .xls hoặc .csv hợp lệ.".to_string(),
-            });
-        }
-
-        let detected = detect_format_magic(raw_bytes);
-        let load_opts = LoadOptions::default();
-
-        let (format, requires_save_as, parsed_opt, sheet_names, active_sheet_index, transfer_xlsx_bytes, csv_delim) =
-            match detected {
-                SpreadsheetFileFormat::Xlsx => {
-                    // Fast ZIP central-directory + `DecompressionBudget` + `xl/workbook.xml` scan
-                    // (< 1 ms, zero worksheet cell XML parsing) to reject corrupt/non-OpenXML ZIPs
-                    // & zip bombs immediately while preserving real `sheet_names` & `activeTab`!
-                    let meta = inspect_xlsx_metadata(raw_bytes).map_err(|e| {
-                        DocumentError::Format {
-                            detail: e.to_string(),
-                        }
-                    })?;
-                    (
-                        DocumentFormat::Xlsx,
-                        file_path.is_none(),
-                        None,
-                        meta.sheet_names,
-                        meta.active_sheet_index,
-                        raw_bytes.to_vec(),
-                        b',',
-                    )
-                }
-                SpreadsheetFileFormat::Xls => {
-                    let (wb, formulas, converted_xlsx) = convert_xls_to_xlsx_bytes(raw_bytes)?;
-                    let active_idx = wb
-                        .sheets
-                        .iter()
-                        .position(|s| s.id == wb.active_sheet)
-                        .unwrap_or(0);
-                    let names = wb.sheets.iter().map(|s| s.name.clone()).collect();
-                    // Never overwrite legacy BIFF8 `.xls` in-place;
-                    // prompt upgrading to `.xlsx` on Save.
-                    (
-                        DocumentFormat::Xls,
-                        true,
-                        Some(ParsedWorkbookCache {
-                            workbook: wb,
-                            formulas,
-                        }),
-                        names,
-                        active_idx,
-                        converted_xlsx,
-                        b',',
-                    )
-                }
-                SpreadsheetFileFormat::Csv => {
-                    let utf8_csv = normalize_csv_encoding_to_utf8(raw_bytes);
-                    let delimiter = rspreadsheet_xlsx::detect_csv_delimiter(&utf8_csv);
-                    let sheet_name = Path::new(&title)
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| "Sheet1".to_string());
-                    let mut wb = read_csv_streaming(&utf8_csv, &load_opts).map_err(|e| {
-                        DocumentError::Format {
-                            detail: e.to_string(),
-                        }
-                    })?;
-                    if rspreadsheet_model::validate_sheet_name(&sheet_name).is_ok() {
-                        if let Some(first_sheet) = wb.sheets.first_mut() {
-                            first_sheet.name = sheet_name;
-                        }
-                    }
-                    let xlsx_bytes =
-                        write_xlsx_bytes(&wb, &EmptyFormulaSource).map_err(|e| {
-                            DocumentError::Format {
-                                detail: e.to_string(),
-                            }
-                        })?;
-                    let active_idx = wb
-                        .sheets
-                        .iter()
-                        .position(|s| s.id == wb.active_sheet)
-                        .unwrap_or(0);
-                    let names = wb.sheets.iter().map(|s| s.name.clone()).collect();
-                    (
-                        DocumentFormat::Csv,
-                        file_path.is_none(),
-                        Some(ParsedWorkbookCache {
-                            workbook: wb,
-                            formulas: Vec::new(),
-                        }),
-                        names,
-                        active_idx,
-                        xlsx_bytes,
-                        delimiter,
-                    )
-                }
-            };
-
-        let tab_id = self.alloc_tab_id();
-        let entry = OpenTabEntry {
-            tab_id,
-            title,
-            file_path,
-            format,
-            dirty: false,
-            requires_save_as,
-            parsed: Mutex::new(parsed_opt),
-            cached_sheet_names: sheet_names,
-            cached_xlsx_bytes: transfer_xlsx_bytes.clone(),
-            active_sheet_index,
-            csv_delimiter: csv_delim,
-        };
-        let info = entry.to_info();
-        self.tabs.insert(tab_id, entry);
-        self.tab_order.push(tab_id);
-        self.active_tab = Some(tab_id);
-
-        Ok(OpenedTabPayload {
-            info,
-            transfer_xlsx_bytes,
-        })
+        let prepared = prepare_bytes_for_open(None, title.into(), raw_bytes)?;
+        Ok(self.commit_prepared_file(prepared, false))
     }
 
     /// Switches the active tab to `tab_id` and returns its payload.
@@ -1136,7 +1280,7 @@ impl DocumentManager {
     }
 
     /// Synchronizes the latest `.xlsx` snapshot exported from `<r-spreadsheet>` into `tab_id`
-    /// and writes a verified crash-recovery checkpoint to `%LOCALAPPDATA%\RSpreadsheet\recovery\` (`TD7`).
+    /// and writes a verified crash-recovery checkpoint to `%LOCALAPPDATA%\RSpreadsheet\recovery\`.
     pub fn sync_tab_snapshot_and_autosave(
         &mut self,
         tab_id: TabId,
@@ -1148,7 +1292,7 @@ impl DocumentManager {
     }
 
     /// Writes a crash-recovery snapshot (`.recovery.xlsx` + `.recovery.json` with CRC-32) for `tab_id`.
-    /// Strictly refuses overwriting an un-restored recovery file inherited from an earlier session (`D3`, `MC4`).
+    /// Strictly refuses overwriting an un-restored recovery file inherited from an earlier session.
     pub fn write_recovery_for_tab(
         &self,
         tab_id: TabId,
@@ -1303,7 +1447,7 @@ impl DocumentManager {
 
     /// Closes `tab_id` (discarding its current-session recovery file when `discard_recovery == true`),
     /// returning the newly active tab if any tabs remain open. Never deletes un-restored recovery
-    /// files belonging to a previous crashed session (`D3`, `MC4`).
+    /// files belonging to a previous crashed session.
     pub fn close_tab(
         &mut self,
         tab_id: TabId,
@@ -1342,7 +1486,7 @@ impl DocumentManager {
     }
 
     /// Scans `recovery/` and returns all crash-recovery manifests whose companion `.recovery.xlsx`
-    /// file passes full size + CRC-32 + OpenXML structural verification (`TD7`).
+    /// file passes full size + CRC-32 + OpenXML structural verification.
     pub fn list_recoverable_sessions(&self) -> Result<Vec<RecoveryManifest>, DocumentError> {
         let mut sessions = Vec::new();
         let entries = fs::read_dir(&self.recovery_dir).map_err(|e| DocumentError::Io {
@@ -1506,7 +1650,7 @@ impl DocumentManager {
     }
 
     /// Removes a recovery file ONLY if it was created by the current session (never touching
-    /// un-restored recovery checkpoints from earlier crashed sessions — `D3`, `MC4`).
+    /// un-restored recovery checkpoints from earlier crashed sessions).
     pub fn discard_owned_tab_recovery(&self, tab_id: TabId) {
         if self
             .inherited_recovery_ids
@@ -1534,7 +1678,7 @@ impl DocumentManager {
 
     /// Reloads the atomic `.xlsx` saved by `CollabServer::shutdown()` back into `tab_id`'s
     /// in-memory `OpenTabEntry` (`workbook`, `formulas`, `cached_xlsx_bytes`) so subsequent tab switches
-    /// (`tab.switch`) preserve 100% of colleague edits made during a LAN collaboration session (`GD6`, `MC4`).
+    /// (`tab.switch`) preserve 100% of colleague edits made during a LAN collaboration session.
     pub fn reload_tab_after_lan_stop(
         &mut self,
         tab_id: TabId,

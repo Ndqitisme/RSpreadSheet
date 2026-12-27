@@ -31,6 +31,8 @@ export interface RSpreadsheetServerOptions {
   readonly staticDir?: string;
   /** Periodic atomic `.xlsx` save interval in seconds (`--save-interval-secs`, `0` = on exit). */
   readonly saveIntervalSecs?: number;
+  /** Additional trusted browser WebSocket origins (`--allowed-origin`, exact `http(s)://host[:port]`, no `*`). */
+  readonly allowedOrigins?: readonly string[];
   /** Explicit path to the `rspreadsheet-server` executable (overrides auto-resolution). */
   readonly binaryPath?: string;
   /** Working directory for the spawned server process. */
@@ -64,6 +66,7 @@ export const SERVER_ENV_VARS = {
   HMAC_SECRET: 'RSPREADSHEET_HMAC_SECRET',
   STATIC_DIR: 'RSPREADSHEET_STATIC_DIR',
   SAVE_INTERVAL_SECS: 'RSPREADSHEET_SAVE_INTERVAL_SECS',
+  ALLOWED_ORIGINS: 'RSPREADSHEET_ALLOWED_ORIGINS',
 } as const;
 
 const ROOM_ID_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
@@ -169,6 +172,99 @@ function assertValidSecret(value: string, fieldName: string): string {
   return trimmed;
 }
 
+function assertValidAllowedOrigin(value: string): string {
+  if (typeof value !== 'string') {
+    throw new RangeError('Invalid allowedOrigins entry: expected a string.');
+  }
+  if (value.includes('\0') || value.includes('\r') || value.includes('\n')) {
+    throw new RangeError(
+      `Invalid allowedOrigins entry ${JSON.stringify(value)}: cannot contain NUL or newline characters.`,
+    );
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0) {
+    throw new RangeError(
+      'Invalid allowedOrigins entry: origin cannot be empty or whitespace.',
+    );
+  }
+  if (trimmed.includes('*')) {
+    throw new RangeError(
+      `Invalid allowedOrigins entry ${JSON.stringify(trimmed)}: wildcard "*" is not supported; specify an exact http://host[:port] or https://host[:port] origin.`,
+    );
+  }
+  const sep = trimmed.indexOf('://');
+  if (sep <= 0) {
+    throw new RangeError(
+      `Invalid allowedOrigins entry ${JSON.stringify(trimmed)}: expected exact http://host[:port] or https://host[:port].`,
+    );
+  }
+  const scheme = trimmed.slice(0, sep).toLowerCase();
+  if (scheme !== 'http' && scheme !== 'https') {
+    throw new RangeError(
+      `Invalid allowedOrigins entry ${JSON.stringify(trimmed)}: only http:// and https:// schemes are supported.`,
+    );
+  }
+  const authority = trimmed.slice(sep + 3);
+  if (
+    authority.length === 0 ||
+    /[\s/\\@?#]/.test(authority)
+  ) {
+    throw new RangeError(
+      `Invalid allowedOrigins entry ${JSON.stringify(trimmed)}: expected exact scheme://host[:port] without path, query, or userinfo.`,
+    );
+  }
+
+  let host: string;
+  let portStr: string | undefined;
+  if (authority.startsWith('[')) {
+    const closeIdx = authority.indexOf(']');
+    if (closeIdx <= 1) {
+      throw new RangeError(`Invalid allowedOrigins entry ${JSON.stringify(trimmed)}: malformed IPv6 host.`);
+    }
+    const innerIpv6 = authority.slice(1, closeIdx);
+    if (!isValidIpv6(innerIpv6)) {
+      throw new RangeError(`Invalid allowedOrigins entry ${JSON.stringify(trimmed)}: invalid IPv6 host.`);
+    }
+    host = authority.slice(0, closeIdx + 1);
+    const rest = authority.slice(closeIdx + 1);
+    if (rest.length > 0) {
+      if (!rest.startsWith(':')) {
+        throw new RangeError(`Invalid allowedOrigins entry ${JSON.stringify(trimmed)}: malformed IPv6 port.`);
+      }
+      portStr = rest.slice(1);
+    }
+  } else {
+    const colonIdx = authority.indexOf(':');
+    if (colonIdx === -1) {
+      host = authority;
+    } else {
+      host = authority.slice(0, colonIdx);
+      portStr = authority.slice(colonIdx + 1);
+    }
+    if (
+      host.length === 0 ||
+      host.startsWith('.') ||
+      host.endsWith('.') ||
+      host.includes('..') ||
+      !/^[a-zA-Z0-9._-]+$/.test(host)
+    ) {
+      throw new RangeError(`Invalid allowedOrigins entry ${JSON.stringify(trimmed)}: invalid host ${JSON.stringify(host)}.`);
+    }
+  }
+
+  if (portStr !== undefined) {
+    if (!/^[0-9]+$/.test(portStr)) {
+      throw new RangeError(`Invalid allowedOrigins entry ${JSON.stringify(trimmed)}: invalid port.`);
+    }
+    const port = Number(portStr);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new RangeError(`Invalid allowedOrigins entry ${JSON.stringify(trimmed)}: port must be in 1..65535.`);
+    }
+  }
+
+  return trimmed;
+}
+
 /**
  * Validates all fields of {@link RSpreadsheetServerOptions} against the exact constraints
  * enforced by `crates/rspreadsheet-server`.
@@ -205,6 +301,15 @@ export function validateServerOptions(options: RSpreadsheetServerOptions): void 
       throw new RangeError(
         `Invalid saveIntervalSecs ${String(options.saveIntervalSecs)}: expected a non-negative safe integer.`,
       );
+    }
+  }
+
+  if (options.allowedOrigins !== undefined) {
+    if (!Array.isArray(options.allowedOrigins)) {
+      throw new RangeError('Invalid allowedOrigins: expected an array of origin strings.');
+    }
+    for (const origin of options.allowedOrigins) {
+      assertValidAllowedOrigin(origin);
     }
   }
 
@@ -315,6 +420,11 @@ export function buildServerArgs(options: RSpreadsheetServerOptions = {}): string
   }
   if (options.saveIntervalSecs !== undefined) {
     args.push('--save-interval-secs', String(options.saveIntervalSecs));
+  }
+  if (options.allowedOrigins !== undefined) {
+    for (const origin of options.allowedOrigins) {
+      args.push('--allowed-origin', origin.trim());
+    }
   }
 
   return args;

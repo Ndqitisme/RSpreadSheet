@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="X-UA-Compatible" content="IE=edge" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ShowFileForm — VDS 文件预览模拟页</title>
+  <link rel="stylesheet" href="/vendor/bootstrap/css/bootstrap.min.css" />
+  <script src="/vendor/jquery.min.js"></script>
+  <script src="/vendor/bootstrap/js/bootstrap.min.js"></script>
+  <script src="/vendor/vue.min.js"></script>
+  <!-- 单一脚本嵌入：无需单独引入 CSS -->
+  <script src="/lib/rspreadsheet/rspreadsheet-viewer.iife.js"></script>
+  <style>
+    html, body { height: 100%; margin: 0; background: #f2f4f7; }
+    .vds-shell { display: flex; flex-direction: column; height: 100vh; }
+    .vds-topbar {
+      background: #fff;
+      border-bottom: 1px solid #ddd;
+      padding: 8px 14px;
+      flex: 0 0 auto;
+    }
+    .vds-topbar .btn-group { margin-right: 8px; }
+    .vds-status-strip {
+      background: #fafafa;
+      border-bottom: 1px solid #e5e5e5;
+      padding: 6px 14px;
+      font-size: 12px;
+      color: #555;
+      flex: 0 0 auto;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .vds-preview-wrap {
+      flex: 1 1 auto;
+      min-height: 0;
+      padding: 10px 14px;
+      display: flex;
+      flex-direction: column;
+    }
+    .vds-preview-stage {
+      flex: 1 1 auto;
+      min-height: 0;
+      background: #fff;
+      border: 1px solid #ccc;
+      border-radius: 3px;
+      overflow: hidden;
+      position: relative;
+    }
+    .vds-footer-bar {
+      background: #fff;
+      border-top: 1px solid #ddd;
+      padding: 8px 14px;
+      flex: 0 0 auto;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    #paste-check {
+      flex: 1 1 auto;
+      height: 34px;
+      resize: none;
+    }
+  </style>
+</head>
+<body>
+  <div id="show-file-app" class="vds-shell">
+    <div class="vds-topbar clearfix">
+      <div class="pull-left">
+        <strong style="margin-right: 12px; font-size: 15px;">VDS · ShowFileForm 预览</strong>
+        <div class="btn-group btn-group-sm" role="group" aria-label="示例文件">
+          <button id="btn-open-xlsx" type="button" class="btn btn-primary" @click="openFile('/api/files/rich-edit.xlsx', '订单明细.xlsx')">订单明细.xlsx</button>
+          <button id="btn-open-xls" type="button" class="btn btn-default" @click="openFile('/api/files/legacy-biff8.xls', '旧版订单.xls')">旧版订单.xls</button>
+          <button id="btn-open-corrupt" type="button" class="btn btn-warning" @click="openFile('/api/files/corrupt.xlsx', '损坏文件.xlsx')">损坏文件</button>
+          <button id="btn-open-encrypted" type="button" class="btn btn-danger" @click="openFile('/api/files/encrypted.xlsx', '加密文件.xlsx')">密码保护.xlsx</button>
+          <button id="btn-open-encrypted-xls" type="button" class="btn btn-default" @click="openFile('/api/files/encrypted.xls', '加密文件.xls')">密码保护.xls</button>
+          <button id="btn-open-bench" type="button" class="btn btn-info" @click="openFile('/api/files/bench-20k.xlsx', '大表20k.xlsx')">2万行测试表</button>
+        </div>
+        <button id="btn-trigger-resize" type="button" class="btn btn-default btn-sm" @click="triggerWindowResize">触发 resize</button>
+        <button id="btn-destroy" type="button" class="btn btn-default btn-sm" @click="closePreview">关闭预览</button>
+      </div>
+      <div class="pull-right" style="line-height: 30px; font-size: 12px; color: #666;">
+        <span>Bootstrap 3.3.7 · jQuery {{ jqVersion }} · Vue {{ vueVersion }}</span>
+        <span class="label label-default" style="margin-left: 6px;">isSecureContext={{ isSecureContext }}</span>
+      </div>
+    </div>
+
+    <div class="vds-status-strip">
+      <div>
+        <span>当前文件：<strong id="current-file-name">{{ currentFileName || '未打开' }}</strong></span>
+        <span style="margin-left: 14px;" id="preview-status" :class="errorText ? 'text-danger' : 'text-success'">{{ statusText }}</span>
+      </div>
+      <div id="preview-meta">打开次数：{{ previewCount }} · 耗时：{{ lastElapsedMs }} ms</div>
+    </div>
+
+    <div v-if="errorText" id="vds-error-alert" class="alert alert-danger" style="margin: 8px 14px 0; padding: 8px 12px;">
+      <strong>预览失败：</strong><span id="vds-error-message">{{ errorText }}</span>
+    </div>
+
+    <div class="vds-preview-wrap">
+      <div id="excel-preview-container" ref="previewContainer" class="vds-preview-stage"></div>
+    </div>
+
+    <div class="vds-footer-bar">
+      <label for="paste-check" style="margin: 0; font-weight: 600; white-space: nowrap;">HTTP 剪贴板粘贴验证：</label>
+      <textarea id="paste-check" class="form-control input-sm" placeholder="在上方预览表格中选中单元格按 Ctrl+C 后，在此按 Ctrl+V 验证明文 HTTP 复制结果"></textarea>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      'use strict';
+
+      // 非响应式引用，避免 Vue 2.7 代理 WASM/DOM 预览器句柄
+      var activePreviewer = null;
+
+      var vm = new Vue({
+        el: '#show-file-app',
+        data: {
+          currentFileName: '',
+          statusText: '就绪',
+          errorText: '',
+          previewCount: 0,
+          lastElapsedMs: 0,
+          lastReadyPayload: null,
+          lastErrorObj: null,
+          resizeEventsSeen: 0,
+          jqVersion: window.jQuery && window.jQuery.fn ? window.jQuery.fn.jquery : '',
+          vueVersion: window.Vue ? window.Vue.version : '',
+          isSecureContext: String(window.isSecureContext)
+        },
+        mounted: function () {
+          var self = this;
+          this._onWindowResize = function () {
+            self.resizeEventsSeen += 1;
+          };
+          $(window).on('resize.vdsShowFile', this._onWindowResize);
+
+          var params = new URLSearchParams(window.location.search);
+          var autoFile = params.get('file');
+          if (autoFile) {
+            this.openFile(autoFile, params.get('name') || autoFile.split('/').pop());
+          }
+        },
+        beforeDestroy: function () {
+          $(window).off('resize.vdsShowFile', this._onWindowResize);
+          this.closePreview();
+        },
+        methods: {
+          // 镜像 VDS ShowFileForm.createPreviewer（透传旧选项 showContextmenu 等，验证自动忽略）
+          createPreviewer: function (container) {
+            return window.RSpreadsheetViewer.init(container, {
+              locale: 'zh-CN',
+              theme: 'light',
+              showContextmenu: false,
+              minColLength: 0,
+              widthOffset: 0
+            });
+          },
+          closePreview: function () {
+            if (activePreviewer) {
+              activePreviewer.destroy();
+              activePreviewer = null;
+            }
+            if (this.$refs.previewContainer) {
+              this.$refs.previewContainer.innerHTML = '';
+            }
+            this.statusText = '已关闭预览';
+          },
+          openFile: function (url, displayName) {
+            var self = this;
+            var t0 = performance.now();
+            self.currentFileName = displayName || url;
+            self.errorText = '';
+            self.lastErrorObj = null;
+            self.statusText = '正在下载并渲染...';
+
+            return fetch(url)
+              .then(function (resp) {
+                if (!resp.ok) throw new Error('HTTP ' + resp.status);
+                return resp.blob();
+              })
+              .then(function (blob) {
+                self.closePreview();
+                var container = self.$refs.previewContainer;
+                activePreviewer = self.createPreviewer(container);
+                return activePreviewer.preview(blob);
+              })
+              .then(function (payload) {
+                self.lastElapsedMs = Math.round(performance.now() - t0);
+                self.previewCount += 1;
+                self.lastReadyPayload = payload;
+                self.statusText = '预览就绪（可见工作表 ' + payload.visibleSheetCount + '/' + payload.sheetCount + '）';
+                $(window).trigger('resize');
+                return payload;
+              })
+              .catch(function (err) {
+                self.lastElapsedMs = Math.round(performance.now() - t0);
+                var code = err && err.code ? err.code : 'PREVIEW_ERROR';
+                var msg = err && err.message ? err.message : String(err);
+                self.lastErrorObj = { code: code, message: msg };
+                self.errorText = '[' + code + '] ' + msg;
+                self.statusText = '预览失败';
+                return Promise.reject(err);
+              });
+          },
+          triggerWindowResize: function () {
+            $(window).trigger('resize');
+          },
+          runOpenCloseCycles: async function (count, url) {
+            var resp = await fetch(url || '/api/files/rich-edit.xlsx');
+            var blob = await resp.blob();
+            var container = this.$refs.previewContainer;
+            for (var i = 0; i < count; i += 1) {
+              this.closePreview();
+              activePreviewer = this.createPreviewer(container);
+              await activePreviewer.preview(blob);
+              this.previewCount += 1;
+            }
+            this.closePreview();
+            this.statusText = '已完成 ' + count + ' 次开关压力测试';
+            return count;
+          }
+        }
+      });
+
+      window.__vdsShowFile = {
+        vm: vm,
+        getPreviewer: function () { return activePreviewer; },
+        openFile: function (url, name) { return vm.openFile(url, name); },
+        closePreview: function () { return vm.closePreview(); },
+        runOpenCloseCycles: function (n, url) { return vm.runOpenCloseCycles(n, url); }
+      };
+    })();
+  </script>
+</body>
+</html>
