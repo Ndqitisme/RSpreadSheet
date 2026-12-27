@@ -1,27 +1,32 @@
 # `@rspreadsheet/wasm`
 
-Core WebAssembly spreadsheet engine (`WorkbookEngine`) for **RSpreadsheet**.
+Core WebAssembly spreadsheet engine (`WorkbookEngine`) for **RSpreadsheet** (`~2.84 MB` raw / `~1.08 MB` gzip-9).
 
 Provides a single compact `.wasm` binary uniting:
 
-- **Sparse 2D Grid Model** (`rspreadsheet-model`): `StableId` row/column axes, 64-row sparse chunks with `DenseNumericRow` numeric fast-paths, and lossless OpenXML `UnknownPartsStore`.
-- **Locale & SSF Formatting** (`rspreadsheet-locale`): Pinned `vi-VN` (`1.234,5`) and `en-US` `NumberCulture`, 1900/1904 serial dates, and IEEE 754 15-digit Excel arithmetic.
-- **Incremental DAG & 303 Excel 365 Functions** (`rspreadsheet-calc`): `XLOOKUP`, `FILTER`, `SORT`, `UNIQUE`, `LET`, `LAMBDA`, `GROUPBY`, `PIVOTBY`, `REGEX*`, dynamic array spill (`#SPILL!`, `A1#`).
-- **60 FPS Zero-Copy `RSF1` Layout** (`rspreadsheet-layout`): `O(log N)` Fenwick pixel spatial index, 4-pane Freeze Panes, WCAG 4.5:1 Dark Mode `CellInkMap`, and Little-Endian `RSF1` v1 binary command frames read directly from `WebAssembly.Memory`.
-- **Lossless OpenXML `.xlsx` & Fast CSV I/O** (`rspreadsheet-xlsx`): Preserves Charts, PivotTables, VBA `vbaProject.bin`, Drawings, `_xlfn.`/`_xlws.`/`_xlpm.` prefixes, and `xl/metadata.xml` (`XLDAPR`). Legacy `.xls` (OLE2 BIFF8) is kept out of this core bundle (`0 KB` overhead) and delegated on demand to `@rspreadsheet/wasm-xls`.
-- **2D Spreadsheet CRDT** (`rspreadsheet-collab`): Hybrid Logical Clocks, fractional indexing, per-peer transaction Undo/Redo, and `RSOP v1` delta synchronization.
+- **Sparse 2D Grid Model & Media** (`rspreadsheet-model`): `StableId` row/column axes, 64-row sparse chunks with `DenseNumericRow` numeric fast-paths, UTF-8-safe prefix/suffix slicing (`rspreadsheet_model::utf8`), lossless OpenXML `UnknownPartsStore` (`Arc<[u8]>`), and lazy-DEFLATE `MediaStore` + CRDT-anchored `SheetDrawing`.
+- **Locale & SSF Formatting** (`rspreadsheet-locale`): `vi-VN` (`1.234,5`, default), `en-US`, and `zh-CN` (`[$-804]`, `yyyy"年"m"月"d"日"`, `¥`) `NumberCulture`, 1900/1904 serial dates, and IEEE 754 15-digit Excel arithmetic.
+- **Incremental DAG & 313 Excel/Sheets Functions** (`rspreadsheet-calc`): `XLOOKUP`/`XMATCH` (including regex `match_mode=3`), `FILTER`, `SORT`, `SORTN`, `UNIQUE`, `LET`, `LAMBDA`, `GROUPBY`, `PIVOTBY`, `REGEXMATCH`/`REGEXTEST`/`REGEXEXTRACT`/`REGEXREPLACE`, `SPLIT`, `JOIN`, `FLATTEN`, `COUNTUNIQUE`/`COUNTUNIQUEIFS`, `MODE.MULT`, `FREQUENCY`, `ARRAYFORMULA`, and dynamic array spill (`#SPILL!`, `A1#`).
+- **Smart Data Engine & Local Filter Views** (`smart_data.rs`): pure-Rust Flash Fill (`Ctrl+E`), Smart Data Cleanup (`trim_whitespace`, `change_case`, `convert_text_to_numbers`, `remove_blank_rows`, `inspect_cleanup_suggestions`), `column_stats`, Fisher-Yates `randomize_range`, Fill Down/Right, and strictly local per-viewer Filter Views.
+- **60 FPS Zero-Copy `RSF1` Layout** (`rspreadsheet-layout`): `O(log N)` Fenwick pixel spatial index, 4-pane Freeze Panes, persistent `showGridlines`/`showFormulas` view flags, WCAG 4.5:1 Dark Mode `CellInkMap`, and Little-Endian `RSF1` v1 binary command frames read directly from `WebAssembly.Memory`.
+- **Lossless OpenXML `.xlsx` & Fast CSV I/O** (`rspreadsheet-xlsx`): parses SpreadsheetDrawing (`xl/drawings/drawing*.xml` + `.rels` + `xl/media/*`) with lazy-DEFLATE media (`>= 256 KiB`), exposes `get_sheet_drawings_json` / `get_media_bytes` / `get_media_mime` / `has_uncached_formulas`, shifts anchors automatically on row/column insert/delete, and preserves Charts, PivotTables, VBA `vbaProject.bin`, `_xlfn.`/`_xlws.`/`_xlpm.` prefixes, and `xl/metadata.xml` (`XLDAPR`). Legacy `.xls` (OLE2 BIFF8) is kept out of this core bundle (`0 KB` overhead) and delegated on demand to `@rspreadsheet/wasm-xls`.
+- **2D Spreadsheet CRDT** (`rspreadsheet-collab`): Hybrid Logical Clocks, fractional indexing, per-peer transaction Undo/Redo, and `RSOP v1` / `RSSN v2` delta synchronization.
+- **Automatic WASM Trap Recovery**: wraps `WorkbookEngine` calls with `isWasmTrapError` / `resetWasmRuntime` so any `WebAssembly.RuntimeError` resets linear memory and instantiates a fresh `WebAssembly.Instance` on the next call.
 
 ## Usage
 
 ```ts
-import initWasm, { WorkbookEngine, getWasmMemory, loadWasmModule } from '@rspreadsheet/wasm';
+import initWasm, {
+  WorkbookEngine,
+  getWasmMemory,
+  isWasmTrapError,
+  resetWasmRuntime,
+  SUPPORTED_EXCEL_FUNCTION_COUNT,
+} from '@rspreadsheet/wasm';
 import { WasmBackendAdapter, decodeRsf1Frame } from '@rspreadsheet/core';
 
-// Option 1: Plug directly into WasmBackendAdapter
-const backend = new WasmBackendAdapter({
-  localeId: 'vi-VN',
-  wasmModule: loadWasmModule,
-});
+// Option 1: Plug directly into WasmBackendAdapter (auto-loads @rspreadsheet/wasm)
+const backend = new WasmBackendAdapter({ localeId: 'vi-VN' });
 await backend.init();
 
 // Option 2: Low-level direct WorkbookEngine + zero-copy RSF1 access

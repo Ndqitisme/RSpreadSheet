@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RSpreadsheet Viewer — iframe Preview Frame (Vue 2.7)</title>
+  <style>
+    html, body, #app, .rspreadsheet-viewer-vue-host {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #FAF8F5;
+    }
+  </style>
+  <!-- Replace with your application's existing Vue 2.7 script in production -->
+  <script src="/vendor/vue2-compat.js"></script>
+  <!-- ONE script tag: registers window.RSpreadsheetViewer + window.RSpreadsheetViewerVue2
+       and auto-resolves sibling /lib/rspreadsheet_viewer_bg.wasm.gz via DecompressionStream -->
+  <script src="/lib/rspreadsheet-viewer.iife.js"></script>
+</head>
+<body>
+  <div id="app"></div>
+
+  <script>
+    (function () {
+      'use strict';
+
+      // Standard Vue 2.7 plugin registration (registers <r-spreadsheet-viewer>)
+      Vue.use(window.RSpreadsheetViewerVue2);
+
+      var params = new URLSearchParams(window.location.search);
+      var initialLocale = params.get('locale') || 'zh-CN';
+      var initialSrc = params.get('src') || null;
+
+      function postToHost(msg) {
+        if (window.parent && window.parent !== window) {
+          window.parent.postMessage(msg, window.location.origin);
+        }
+      }
+
+      var app = new Vue({
+        el: '#app',
+        data: function () {
+          return {
+            fileSource: initialSrc,
+            locale: initialLocale,
+            theme: 'light',
+            zoom: 1
+          };
+        },
+        methods: {
+          handleReady: function (payload) {
+            window.__rsvLastReady = payload;
+            postToHost({ type: 'rsv-ready', payload: payload });
+          },
+          handleError: function (err) {
+            window.__rsvLastError = err;
+            postToHost({
+              type: 'rsv-error',
+              error: { code: err && err.code, message: err && err.message }
+            });
+          },
+          handleSheetChange: function (payload) {
+            postToHost({ type: 'rsv-sheet-change', payload: payload });
+          }
+        },
+        mounted: function () {
+          postToHost({ type: 'rsv-frame-mounted' });
+        },
+        render: function (h) {
+          return h('r-spreadsheet-viewer', {
+            ref: 'viewer',
+            props: {
+              src: this.fileSource,
+              locale: this.locale,
+              theme: this.theme,
+              zoom: this.zoom
+            },
+            on: {
+              ready: this.handleReady,
+              error: this.handleError,
+              'sheet-change': this.handleSheetChange
+            }
+          });
+        }
+      });
+
+      // Expose vm for debugging and integration tests
+      window.__rsvPreviewApp = app;
+
+      window.addEventListener('message', function (ev) {
+        if (ev.origin !== window.location.origin || !ev.data || typeof ev.data.type !== 'string') {
+          return;
+        }
+        var msg = ev.data;
+        if (msg.type === 'rsv-load') {
+          if (msg.locale) app.locale = msg.locale;
+          if (msg.theme) app.theme = msg.theme;
+          app.fileSource = msg.source;
+        } else if (msg.type === 'rsv-locale' && msg.locale) {
+          app.locale = msg.locale;
+        } else if (msg.type === 'rsv-theme' && msg.theme) {
+          app.theme = msg.theme;
+        }
+      });
+
+      window.addEventListener('pagehide', function () {
+        app.$destroy();
+      });
+    })();
+  </script>
+</body>
+</html>

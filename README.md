@@ -3,7 +3,7 @@
 [![CI](https://github.com/Ndqitisme/RSpreadSheet/actions/workflows/ci.yml/badge.svg)](https://github.com/Ndqitisme/RSpreadSheet/actions/workflows/ci.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 
-RSpreadsheet is an embeddable spreadsheet engine and grid component written in Rust and compiled to WebAssembly. It is available as a Web Component, a React component, a WinForms control and a standalone desktop application.
+RSpreadsheet is an embeddable spreadsheet engine and grid component written in Rust and compiled to WebAssembly. It is available as a Web Component, a React component, an ultra-light single-`<script>` + Vue 2.7/Vue 3 read-only viewer, a WinForms control, and a standalone desktop application.
 
 ![RSpreadsheet running in the browser](docs/images/screenshot.png)
 
@@ -26,68 +26,73 @@ RSpreadsheet is an embeddable spreadsheet engine and grid component written in R
 
 **Calculation and files**
 
-- **Formula engine**: 303 Excel functions, including dynamic arrays (`FILTER`, `SORT`, `UNIQUE`, `GROUPBY`), `XLOOKUP`, `LET` and `LAMBDA`, with incremental recalculation. Host applications can register their own functions.
-- **File formats**: reads and writes `.xlsx` and `.csv`, reads legacy `.xls`. Parts of an `.xlsx` package that the engine does not interpret, such as charts, pivot tables and VBA projects, are kept when the file is saved. Macros are never executed.
-- **Printing**: print preview, and PDF export from the WinForms control.
+- **Formula engine**: 313 built-in Excel and Google Sheets functions, including dynamic arrays (`FILTER`, `SORT`, `SORTN`, `UNIQUE`, `GROUPBY`, `PIVOTBY`, `SPLIT`, `JOIN`, `FLATTEN`, `FREQUENCY`, `ARRAYFORMULA`), `XLOOKUP` and `XMATCH` (with regex `match_mode=3`), `REGEXMATCH`/`REGEXTEST`/`REGEXEXTRACT`/`REGEXREPLACE`, `COUNTUNIQUE`/`COUNTUNIQUEIFS`, `MODE.MULT`, `LET`, and `LAMBDA`, with incremental recalculation. Host applications can register their own functions.
+- **File formats**: reads and writes `.xlsx` and `.csv`, and reads legacy `.xls` (auto-detected by magic bytes and lazy-loaded on demand). Parts of an `.xlsx` package that the engine does not modify, such as charts, pivot tables, and VBA projects, are preserved byte-for-byte when the file is saved. Macros are never executed.
+- **Embedded drawings and media**: renders `.xlsx` embedded images (PNG, JPEG, BMP, GIF, WebP — detected by magic bytes even when extensionless), preset shapes, textboxes, connectors, and grouped drawings with crop (`srcRect`), rotation, horizontal/vertical flip, zoom, freeze-pane clipping, and viewport-bounded LRU decoding. Charts and non-browser vector formats (EMF, WMF) render as labeled placeholders. Drawings remain intact when saving `.xlsx` and shift anchors automatically when rows or columns are inserted or deleted.
+- **Printing**: vector print preview (including embedded drawings and placeholders on light paper regardless of Dark Mode), and PDF export from the desktop application and WinForms control.
 
-**Editing**
+**Editing and formula UX**
 
-- Formatting, merged cells, frozen panes, row and column sizing, fill handle with number and date series, notes, hyperlinks and defined names.
-- Paste Special: values, formulas, formats, notes, validation, column widths, arithmetic operations and transpose.
-- Undo and redo for every operation, including sheet and structure changes. The clipboard exchanges tables with Excel and other applications.
+- Formatting, merged cells, frozen panes, row and column sizing, fill handle with number and date series, notes, hyperlinks, defined names, and checkboxes.
+- **313-function autocomplete and Point Mode**: localized signature and parameter hints for all 313 built-in functions, color-coded formula reference highlights, and click-or-drag Point Mode range insertion while editing formulas.
+- **Focus Crosshair and view flags**: optional row/column Focus Crosshair highlight, plus persistent `showGridlines` and `showFormulas` (`Ctrl+\``) view flags round-tripped with `.xlsx`.
+- **Paste Special and HTTP clipboard**: Paste Special (values, formulas, formats, notes, validation, column widths, arithmetic operations, and transpose), per-operation Undo/Redo, and two-way HTML/TSV clipboard with a non-secure HTTP fallback so `Ctrl+C` and context-menu Copy work over plain HTTP LAN hosts, iframes, and Shadow DOM.
 
 **Data tools**
 
-- **Text to Columns**, by delimiter or fixed width, with a preview.
-- **Remove Duplicates** over the columns you choose.
-- **Filters** by value, condition, top or bottom items and color, and **multi-level sorting** by value or color.
-- **Data validation** with drop-down lists, input messages and error alerts.
-- **Conditional formatting**: rules, color scales, data bars and icon sets.
-- **Subtotal**, **Goal Seek** and **pivot summaries** based on `GROUPBY` and `PIVOTBY`.
+- **Flash Fill (`Ctrl+E`)**: pure-Rust multi-tier pattern synthesis from user examples.
+- **Smart Data Cleanup**: Trim Whitespace, Cleanup Suggestions, Convert Text to Numbers, Change Case (Unicode and Vietnamese-aware), and Remove Blank Rows.
+- **Column Stats and Randomize Range**: summary metrics and top values per column, plus Fisher-Yates range shuffling.
+- **Local Filter Views**: per-viewer local filtering applied directly to the viewport spatial index without mutating shared sheet filters or emitting collaboration operations.
+- **Data validation**: searchable dropdown lists (diacritic-insensitive matching), colored chips, input messages, and error alerts.
+- **Text to Columns** (by delimiter or fixed width with preview), **Remove Duplicates**, **Filters** (by value, condition, top/bottom items, and color), **multi-level sorting** (by value or color), **Conditional formatting** (rules, color scales, data bars, and icon sets), **Subtotal**, **Goal Seek**, and **pivot summaries** based on `GROUPBY` and `PIVOTBY`.
 
 **Integration**
 
-- **Hosts**: Web Component, React, WinForms and desktop, with the same commands, events and read-only mode.
-- **Localization**: `vi-VN` and `en-US` number formats, argument separators and user interface.
-- **Themes**: light and dark, with adjustable design tokens.
-- **Collaboration**: CRDT-based synchronization through a self-hosted server, with PIN, bearer token or HMAC authentication. Undo affects only the user's own changes.
-- **Plugins**: typed plugin SDK for custom functions, cell decorators, toolbar and menu items, locales, themes and synchronization adapters.
+- **Hosts**: `<r-spreadsheet>` Web Component (including `viewer`-only mode, `hide-app-actions`, and `flat`), React 18/19 (`<RSpreadsheet />`), ultra-light standalone `@rspreadsheet/viewer` (single `<script>` tag plus Vue 2.7 and Vue 3 components), WinForms (.NET 8/10 WebView2), and standalone Desktop application (native Windows COM STA file dialogs with 0% idle/dialog CPU, custom Rust-"R" brand icon, binary crash-recovery IPC, and 1-click LAN Share).
+- **Localization**: `vi-VN` (default), `en-US`, and `zh-CN` (Simplified Chinese, including `[$-804]` and `yyyy"年"m"月"d"日"` date formatting) across UI chrome, dialogs, number/date formatting, argument separators, and formula autocomplete.
+- **Themes**: Warm Stone light and dark themes with WCAG 2.1 contrast-lifting `CellInkMap`, adjustable design tokens, and shared Rust-"R" brand icon.
+- **Collaboration**: 2D CRDT synchronization through a self-hosted server (`RSWS v1`), with PIN, bearer token, or HMAC authentication. Per-peer Undo affects only the user's own changes.
+- **Plugins**: typed plugin SDK for custom functions, cell decorators, toolbar and menu items, locales, themes, and synchronization adapters.
 
 ## Differences from Excel
 
-- Charts, images and shapes are kept in the file but are not drawn.
-- Row and column grouping is kept in the file but has no outline controls.
-- Pivot summaries are formulas. PivotTables already in a file are kept but cannot be refreshed.
-- Dynamic date filters (such as "this month") and icon filters are dropped when a file is opened.
-- Pasting over cells that another formula refers to keeps the reference instead of turning it into `#REF!`.
-- Conflicting edits of the same cell by two collaborators are resolved in favor of the later one.
+- **Drawings and media**: embedded images (PNG, JPEG, BMP, GIF, WebP), preset shapes, textboxes, connectors, crop/rotation/flip, and print/PDF rendering are supported. Charts and EMF/WMF media render as labeled placeholders and are preserved intact when saving `.xlsx`. Interactive image/shape insertion and editing are not included.
+- **Drawings in LAN collaboration**: drawings and embedded media remain local to the host workbook (preserved across local edits, row/column shifts, undo/redo, and `.xlsx` export); they are not replicated over `RSSN v2` / `RSOP v1` LAN join payloads.
+- **Row and column grouping**: outline levels are preserved in `.xlsx`, but interactive outline collapse buttons are not rendered yet.
+- **PivotTables**: pivot summaries are formula-based (`GROUPBY`/`PIVOTBY`). Existing PivotTables in a file are preserved on save but cannot be refreshed.
+- **Filters**: dynamic date filters (such as "this month") and icon filters are dropped when a file is opened.
+- **Overwriting referenced cells**: pasting over cells that another formula refers to keeps the reference instead of turning it into `#REF!`.
+- **Conflict resolution**: conflicting edits of the same cell by two collaborators are resolved deterministically by Hybrid Logical Clock (later edit wins).
+- **WebAssembly & CSP**: browser hosts require WebAssembly support. If the host page sets a Content Security Policy, include `'wasm-unsafe-eval'` in `script-src`.
 
-Not planned: VBA execution, Power Query, Power Pivot (DAX) and Python in Excel.
+Not planned: VBA execution, Power Query, Power Pivot (DAX), and Python in Excel.
 
 ## Packages
 
-The packages are not published to npm, NuGet or crates.io yet. Build them from this repository.
+The packages are not published to npm, NuGet, or crates.io yet. Build them from this repository.
 
 | Package | Description |
 |---|---|
-| [`@rspreadsheet/core`](packages/core) | `<r-spreadsheet>` Web Component, Canvas renderer and input handling |
+| [`@rspreadsheet/viewer`](packages/viewer) | Ultra-light read-only single-`<script>` + Vue 2.7 / Vue 3 embeddable viewer (`~370 KB` startup transfer over uncompressed HTTP via `DecompressionStream`, `~325 KB` gzip-9) |
+| [`@rspreadsheet/core`](packages/core) | `<r-spreadsheet>` Web Component (`viewer`, `hide-app-actions`, `flat`), Canvas + Drawing renderer, and HTTP-safe clipboard |
 | [`@rspreadsheet/react`](packages/react) | React 18 and 19 component and hooks |
-| [`@rspreadsheet/wasm`](packages/wasm) | WebAssembly engine (2.4 MB, 890 kB gzipped) |
-| [`@rspreadsheet/wasm-xls`](packages/wasm-xls) | Optional `.xls` reader, loaded on demand (790 kB, 400 kB gzipped) |
-| [`@rspreadsheet/theme`](packages/theme) | Design tokens and icons |
-| [`@rspreadsheet/plugin-sdk`](packages/plugin-sdk) | Plugin interfaces and registry |
-| [`@rspreadsheet/collab`](packages/collab) | Collaboration client |
-| [`@rspreadsheet/server`](packages/server) | Node.js wrapper for the collaboration server |
+| [`@rspreadsheet/wasm`](packages/wasm) | Full WebAssembly engine (`~2.84 MB` raw, `~1.08 MB` gzip-9) |
+| [`@rspreadsheet/wasm-xls`](packages/wasm-xls) | Optional `.xls` reader, loaded on demand (`~868 KB` raw, `~430 KB` gzip-9) |
+| [`@rspreadsheet/theme`](packages/theme) | Design tokens, WCAG 2.1 palettes, Lucide SVG icons, and `BRAND_LOGO_SVG` |
+| [`@rspreadsheet/plugin-sdk`](packages/plugin-sdk) | Plugin interfaces and error-isolated `PluginRegistry` |
+| [`@rspreadsheet/collab`](packages/collab) | Collaboration client (`RSWS v1` + IndexedDB offline store) |
+| [`@rspreadsheet/server`](packages/server) | Node.js wrapper and Docker bundle for the collaboration server |
 | [`RSpreadsheet.WinForms`](dotnet/RSpreadsheet.WinForms) | WinForms control for .NET 8 and .NET 10, based on WebView2 |
-| [`apps/desktop`](apps/desktop) | Standalone desktop application |
+| [`apps/desktop`](apps/desktop) | Standalone native desktop application |
 
-The Rust crates are located in [`crates/`](crates). See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for their responsibilities.
+The Rust crates (12 workspace members) are located in [`crates/`](crates) and [`apps/desktop`](apps/desktop). See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for their responsibilities.
 
 ## Building from source
 
 ### Prerequisites
 
-- Rust 1.92 or later (desktop app; the library, server and WASM crates build with 1.89) with the `wasm32-unknown-unknown` target
+- **Rust MSRV**: `1.75` for the core pure-Rust library crates (`rspreadsheet-model`, `rspreadsheet-locale`, `rspreadsheet-calc`, `rspreadsheet-layout`, `rspreadsheet-collab`), `1.89` for the I/O, server, and WASM crates (`rspreadsheet-xlsx`, `rspreadsheet-io-xls`, `rspreadsheet-server`, `rspreadsheet-wasm`, `rspreadsheet-xls-wasm`, `rspreadsheet-viewer-wasm`), and `1.92` for the desktop application (`apps/desktop`), with the `wasm32-unknown-unknown` target installed
 - [wasm-pack](https://github.com/rustwasm/wasm-pack) 0.13 or later
 - Node.js 20 or later and [pnpm](https://pnpm.io)
 - .NET SDK 10.0 (WinForms control only)
@@ -103,6 +108,7 @@ rustup target add wasm32-unknown-unknown
 pnpm install
 pnpm --filter @rspreadsheet/wasm run build:wasm
 pnpm --filter @rspreadsheet/wasm-xls run build:wasm
+node scripts/build-viewer.mjs
 pnpm build
 ```
 
@@ -152,21 +158,44 @@ Formulas in a file show the results saved with it. For files written by a librar
 
 | Attribute | Values |
 |---|---|
-| `locale` | `vi-VN` (default), `en-US` |
+| `locale` | `vi-VN` (default), `en-US`, `zh-CN` |
 | `theme` | `light` (default), `dark`, `auto` |
+| `mode` | `sheet` (default), `table`, `viewer` |
+| `viewer` | Present or absent. Enables chromeless read-only viewer mode (hides toolbar and formula bar; keeps selection, Copy, Find, Zoom, and sheet tabs). |
 | `readonly` | Present or absent. Blocks every edit made through the interface; scripts can still edit. |
 | `compact-toolbar` | Present or absent |
+| `hide-app-actions` | Present or absent. Hides host-level actions (Open, Save, Print, LAN Share, Theme) for embedded or desktop shells. |
+| `flat` | Present or absent. Removes outer border, border-radius, and shadow for full-bleed containers. |
 
 | Event | Raised when |
 |---|---|
-| `rs-cell-change` | The workbook is edited, by the user, a script or a collaborator |
+| `rs-cell-change` | The workbook is edited, by the user, a script, or a collaborator |
 | `rs-selection-change` | The selection changes |
-| `rs-sheet-change` | A sheet is added, renamed, deleted or activated, or a file is opened |
+| `rs-sheet-change` | A sheet is added, renamed, deleted, or activated, or a file is opened |
 | `rs-hyperlink-open` | The user follows a link. Call `preventDefault()` to handle it yourself. |
+| `rs-print-request` | The user triggers Print (`Ctrl+P` or toolbar). Call `preventDefault()` to handle printing in the host shell. |
 | `rs-export` | The user exports a file from the toolbar |
 | `rs-error` | An operation fails |
 
-With a content security policy, allow WebAssembly: `script-src 'self' 'wasm-unsafe-eval'`. Neither `unsafe-eval` nor inline styles are required.
+With a content security policy, allow WebAssembly: `script-src 'self' 'wasm-unsafe-eval'`. Neither `unsafe-eval` nor inline styles are required for `<r-spreadsheet>`.
+
+### Single-`<script>` Embeddable Viewer (`@rspreadsheet/viewer`)
+
+For static pages, legacy jQuery/Vue 2.7 apps, or iframe preview dialogs without a bundler:
+
+```html
+<div id="preview" style="width: 100%; height: 600px;"></div>
+<script src="/lib/rspreadsheet-viewer.iife.js"></script>
+<script>
+  RSpreadsheetViewer.preview('#preview', '/reports/sample.xlsx', {
+    locale: 'zh-CN',
+    onReady: (info) => console.log('Visible sheets:', info.visibleSheetCount),
+    onError: (err) => console.error(err.code, err.message),
+  });
+</script>
+```
+
+`RSpreadsheetViewer.preview` and `RSpreadsheetViewer.mount` accept `ArrayBuffer`, `Uint8Array`, `Blob`, `File`, and URL strings, auto-detect `.xls` files by content, support `Ctrl+C` and right-click Copy over plain HTTP, and include Vue 2.7 (`window.RSpreadsheetViewerVue2` / `@rspreadsheet/viewer/vue2`) and Vue 3 (`@rspreadsheet/viewer/vue3`) wrappers. See [`packages/viewer/README.md`](packages/viewer/README.md), [`docs/MIGRATION-VIEWER.md`](docs/MIGRATION-VIEWER.md), and the runnable jQuery + Vue 2.7 + iframe sample in [`examples/iframe-vue2-preview/`](examples/iframe-vue2-preview/).
 
 ### React
 
@@ -195,7 +224,7 @@ export function Sheet() {
 }
 ```
 
-The component accepts `readOnly`, `theme`, `collab` and `plugins`, and reports changes through `onCellChange`, `onSelectionChange`, `onSheetChange`, `onHyperlinkOpen` and `onError`. A complete project is available in [`examples/react-vite`](examples/react-vite).
+The component accepts `readOnly`, `viewer`, `mode` (`'sheet' | 'table' | 'viewer'`), `compactToolbar`, `hideAppActions`, `flat`, `locale` (`'vi-VN' | 'en-US' | 'zh-CN'`), `theme`, `collab`, and `plugins`, and reports changes through `onCellChange`, `onSelectionChange`, `onSheetChange`, `onHyperlinkOpen`, `onPrintRequest`, and `onError`. A complete project is available in [`examples/react-vite`](examples/react-vite).
 
 ### WinForms
 
@@ -213,7 +242,7 @@ byte[] bytes = await sheet.ExportXlsxBytesAsync();
 await sheet.PrintToPdfAsync("report.pdf");
 ```
 
-Call these methods on the UI thread, for example from the form's `Load` event. Set `ReadOnly` to block edits, and handle `CellChanged`, `SelectionChanged`, `HyperlinkOpening` and `ErrorOccurred` to follow the user.
+Call these methods on the UI thread, for example from the form's `Load` event. Set `ReadOnly` (or `DisplayMode = RSpreadsheetDisplayMode.Viewer`) to restrict edits, `Culture` (`"vi-VN"`, `"en-US"`, `"zh-CN"`) for localization, and handle `CellChanged`, `SelectionChanged`, `HyperlinkOpening`, and `ErrorOccurred` to follow the user.
 
 The package copies a `wwwroot` directory to the build output. Deploy it next to the executable, including when publishing as a single file. If the application already uses WebView2, call `SharedWebViewEnvironment.Configure(userDataFolder: ...)` before creating the first control to set the user data folder.
 
@@ -225,7 +254,7 @@ A complete project is available in [`examples/winforms-net10`](examples/winforms
 RSPREADSHEET_PIN=482910 ./target/release/rspreadsheet-server --bind 127.0.0.1 --port 8787 --room demo
 ```
 
-See [`docs/SELF_HOSTING.md`](docs/SELF_HOSTING.md) for authentication, persistence and Docker, and [`examples/collab-lan`](examples/collab-lan) for a client.
+See [`docs/SELF_HOSTING.md`](docs/SELF_HOSTING.md) for authentication, persistence, and Docker, and [`examples/collab-lan`](examples/collab-lan) for a client.
 
 ## Development
 
@@ -250,11 +279,11 @@ pnpm --filter rspreadsheet-e2e run windows    # WinForms control and desktop app
 
 ## Documentation
 
-The following documents are written in Vietnamese.
-
-- [Architecture](docs/ARCHITECTURE.md)
-- [Plugin guide](docs/PLUGIN_GUIDE.md)
-- [Self-hosting](docs/SELF_HOSTING.md)
+- [Viewer migration guide](docs/MIGRATION-VIEWER.md) (migrating from `jsPreviewExcel` / `@vue-office/excel` to `@rspreadsheet/viewer`)
+- [Iframe + Vue 2.7 preview sample](examples/iframe-vue2-preview/)
+- [Architecture](docs/ARCHITECTURE.md) *(Vietnamese)*
+- [Plugin guide](docs/PLUGIN_GUIDE.md) *(Vietnamese)*
+- [Self-hosting](docs/SELF_HOSTING.md) *(Vietnamese)*
 
 ## Contributing
 

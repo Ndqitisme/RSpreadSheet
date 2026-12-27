@@ -1,0 +1,475 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RSpreadsheet Viewer — jQuery + Vue 2.7 + iframe Modal Preview</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='0.16' y2='1'%3E%3Cstop offset='0%25' stop-color='%23E25D2E'/%3E%3Cstop offset='52%25' stop-color='%23C2410C'/%3E%3Cstop offset='100%25' stop-color='%239A3412'/%3E%3C/linearGradient%3E%3CclipPath id='c'%3E%3Crect x='3' y='3' width='58' height='58' rx='13'/%3E%3C/clipPath%3E%3C/defs%3E%3Crect x='3' y='3' width='58' height='58' rx='13' fill='url(%23g)'/%3E%3Cg clip-path='url(%23c)'%3E%3Crect x='3' y='3' width='58' height='13' fill='%237C2D12' fill-opacity='0.46'/%3E%3Crect x='3' y='16' width='12' height='45' fill='%237C2D12' fill-opacity='0.22'/%3E%3Cpath d='M3 16H61M3 31H61M3 46H61M15 3V61M38 3V61' stroke='%23FFF7ED' stroke-opacity='0.28' stroke-width='1.8'/%3E%3C/g%3E%3Cpath d='M19.8 22.8H34.2C40.5 22.8 44.7 26.5 44.7 32.1C44.7 36.5 42 39.7 37.7 40.9L45.4 53.8H37.8L30.9 41.7H26.6V53.8H19.8V22.8ZM26.6 28.4V36.2H33.6C36.5 36.2 38.2 34.7 38.2 32.3C38.2 29.9 36.5 28.4 33.6 28.4H26.6Z' fill='%23FFFDFB'/%3E%3C/svg%3E" />
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      min-height: 100%;
+      font-family: 'Inter', 'Be Vietnam Pro', 'Segoe UI', system-ui, -apple-system, 'Microsoft YaHei UI', 'PingFang SC', 'Noto Sans SC', sans-serif;
+      background: #FAF8F5;
+      color: #22252A;
+      font-size: 13px;
+      line-height: 1.5;
+    }
+    .page {
+      max-width: 1040px;
+      margin: 0 auto;
+      padding: 28px 20px 40px;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+      margin-bottom: 20px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+    .brand p {
+      margin: 2px 0 0;
+      font-size: 12.5px;
+      color: #565B62;
+    }
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .field-label {
+      font-size: 12px;
+      color: #565B62;
+      font-weight: 600;
+    }
+    select, .btn {
+      height: 32px;
+      padding: 0 11px;
+      border: 1px solid #D8D2C9;
+      border-radius: 6px;
+      background: #FFFFFF;
+      color: #22252A;
+      font: 500 12.5px/1 inherit;
+      cursor: pointer;
+    }
+    select:focus, .btn:focus-visible {
+      outline: 2px solid #4295F5;
+      outline-offset: 1px;
+    }
+    .btn:hover { background: #F4F1EC; }
+    .btn-primary {
+      background: #1D6AD0;
+      border-color: #1D6AD0;
+      color: #FFFFFF;
+      font-weight: 600;
+    }
+    .btn-primary:hover { background: #1757B0; }
+    .card {
+      background: #FFFFFF;
+      border: 1px solid #E8E4DE;
+      border-radius: 10px;
+      overflow: hidden;
+      margin-bottom: 16px;
+    }
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 16px;
+      border-bottom: 1px solid #E8E4DE;
+      background: #FBFAF8;
+    }
+    .card-title {
+      font-size: 13.5px;
+      font-weight: 600;
+    }
+    .context-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-weight: 600;
+      border: 1px solid #D8D2C9;
+      background: #FAF8F5;
+      color: #4A4F56;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+    }
+    th, td {
+      padding: 10px 16px;
+      text-align: left;
+      border-bottom: 1px solid #EFECE7;
+    }
+    th {
+      background: #F6F3EF;
+      color: #565B62;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    tr:last-child td { border-bottom: none; }
+    .mono {
+      font-family: 'JetBrains Mono', 'Cascadia Mono', 'Consolas', monospace;
+      font-size: 12px;
+    }
+    .log-box {
+      padding: 12px 16px;
+      font-family: 'JetBrains Mono', 'Cascadia Mono', 'Consolas', monospace;
+      font-size: 12px;
+      color: #4A4F56;
+      background: #FBFAF8;
+      max-height: 150px;
+      overflow: auto;
+      white-space: pre-wrap;
+    }
+    .paste-area {
+      width: 100%;
+      min-height: 68px;
+      padding: 10px 12px;
+      border: 1px solid #8F8980;
+      border-radius: 6px;
+      font: 400 12.5px/1.45 inherit;
+      color: #22252A;
+      resize: vertical;
+    }
+    /* Modal dialog mimicking jQuery / layer iframe preview dialog */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 1000;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      background: rgba(34, 30, 26, 0.46);
+    }
+    .modal-backdrop.is-open { display: flex; }
+    .modal-dialog {
+      display: flex;
+      flex-direction: column;
+      width: min(1160px, 96vw);
+      height: min(760px, 92vh);
+      background: #FFFFFF;
+      border: 1px solid #D8D2C9;
+      border-radius: 10px;
+      box-shadow: 0 18px 48px rgba(34, 30, 26, 0.24);
+      overflow: hidden;
+    }
+    .modal-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 14px;
+      background: #F6F3EF;
+      border-bottom: 1px solid #E8E4DE;
+      flex: 0 0 auto;
+    }
+    .modal-title {
+      font-size: 13.5px;
+      font-weight: 600;
+      color: #22252A;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .modal-status {
+      font-size: 12px;
+      color: #1F7A48;
+      font-weight: 500;
+    }
+    .modal-status[data-tone="error"] { color: #BE3B3B; }
+    .modal-body {
+      flex: 1 1 auto;
+      min-height: 0;
+      position: relative;
+      background: #FAF8F5;
+    }
+    .modal-iframe {
+      display: block;
+      width: 100%;
+      height: 100%;
+      border: none;
+    }
+  </style>
+  <!-- Replace with your application's existing jQuery script in production -->
+  <script src="/vendor/jquery-compat.js"></script>
+</head>
+<body>
+  <div class="page">
+    <header class="header">
+      <div class="brand">
+        <svg width="34" height="34" viewBox="0 0 64 64" aria-hidden="true">
+          <defs>
+            <linearGradient id="rs-g" x1="0" y1="0" x2="0.16" y2="1">
+              <stop offset="0%" stop-color="#E25D2E"/>
+              <stop offset="52%" stop-color="#C2410C"/>
+              <stop offset="100%" stop-color="#9A3412"/>
+            </linearGradient>
+          </defs>
+          <rect x="3" y="3" width="58" height="58" rx="13" fill="url(#rs-g)"/>
+          <path d="M19.8 22.8H34.2C40.5 22.8 44.7 26.5 44.7 32.1C44.7 36.5 42 39.7 37.7 40.9L45.4 53.8H37.8L30.9 41.7H26.6V53.8H19.8V22.8ZM26.6 28.4V36.2H33.6C36.5 36.2 38.2 34.7 38.2 32.3C38.2 29.9 36.5 28.4 33.6 28.4H26.6Z" fill="#FFFDFB"/>
+        </svg>
+        <div>
+          <h1>RSpreadsheet Viewer · jQuery + Vue 2.7 + iframe</h1>
+          <p>Host page fetches an Excel file as a Blob / ArrayBuffer over plain HTTP and previews it inside a modal iframe.</p>
+        </div>
+      </div>
+      <div class="controls">
+        <label class="field-label" for="sel-locale">Locale</label>
+        <select id="sel-locale">
+          <option value="zh-CN" selected>zh-CN (简体中文)</option>
+          <option value="vi-VN">vi-VN (Tiếng Việt)</option>
+          <option value="en-US">en-US (English)</option>
+        </select>
+
+        <label class="field-label" for="sel-transfer">Payload</label>
+        <select id="sel-transfer">
+          <option value="blob" selected>Blob</option>
+          <option value="arraybuffer">ArrayBuffer</option>
+        </select>
+
+        <input id="input-local-file" type="file" accept=".xlsx,.xls" hidden />
+        <button id="btn-upload-local" type="button" class="btn">Open Local .xlsx / .xls</button>
+      </div>
+    </header>
+
+    <section class="card">
+      <div class="card-head">
+        <span class="card-title">Order Attachments · 订单附件 · Tệp đính kèm</span>
+        <span id="http-context-pill" class="context-pill">Checking origin...</span>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>File</th>
+            <th>Contents</th>
+            <th>Action</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td class="mono">sample-order.xlsx</td>
+            <td>Synthetic order sheet: Vietnamese + Chinese text, <span class="mono">[$-804]</span> dates, PNG image, shape, connector, chart placeholder, hidden sheet</td>
+            <td><button id="btn-preview-sample" type="button" class="btn btn-primary" data-url="/api/files/sample-order.xlsx" data-name="sample-order.xlsx">Preview</button></td>
+          </tr>
+          <tr>
+            <td class="mono">corrupt.xlsx</td>
+            <td>Truncated ZIP stream (verifies error callback and non-hanging recovery)</td>
+            <td><button id="btn-preview-corrupt" type="button" class="btn" data-url="/api/files/corrupt.xlsx" data-name="corrupt.xlsx">Test Error</button></td>
+          </tr>
+          <tr>
+            <td class="mono">empty.xlsx</td>
+            <td>0-byte file (verifies <span class="mono">EMPTY_FILE</span> error code)</td>
+            <td><button id="btn-preview-empty" type="button" class="btn" data-url="/api/files/empty.xlsx" data-name="empty.xlsx">Test Empty</button></td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <span class="card-title">Clipboard Paste Verification (Host Page)</span>
+      </div>
+      <div style="padding: 12px 16px;">
+        <textarea id="paste-target" class="paste-area" placeholder="Copy cells inside the iframe modal (Ctrl+C or Right-Click -> Copy), then press Ctrl+V here to verify tabular TSV output..."></textarea>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <span class="card-title">Host &lt;-&gt; iframe Event Log</span>
+        <button id="btn-clear-log" type="button" class="btn" style="height:26px;font-size:11.5px;">Clear</button>
+      </div>
+      <div id="event-log" class="log-box">Ready. Click Preview to fetch sample-order.xlsx as a Blob and open the iframe modal.</div>
+    </section>
+  </div>
+
+  <!-- Modal Dialog hosting preview-frame.html -->
+  <div id="preview-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modal-filename">
+    <div class="modal-dialog">
+      <div class="modal-bar">
+        <div style="display:flex;align-items:center;gap:12px;min-width:0;">
+          <span id="modal-filename" class="modal-title">File Preview</span>
+          <span id="modal-status" class="modal-status"></span>
+        </div>
+        <div class="controls">
+          <select id="modal-locale" aria-label="Preview locale">
+            <option value="zh-CN">zh-CN</option>
+            <option value="vi-VN">vi-VN</option>
+            <option value="en-US">en-US</option>
+          </select>
+          <button id="btn-modal-theme" type="button" class="btn">Dark</button>
+          <button id="btn-modal-close" type="button" class="btn">Close</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <iframe id="preview-iframe" class="modal-iframe" title="Spreadsheet Preview"></iframe>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    $(function () {
+      var $modal = $('#preview-modal');
+      var $iframe = $('#preview-iframe');
+      var $modalFilename = $('#modal-filename');
+      var $modalStatus = $('#modal-status');
+      var $modalLocale = $('#modal-locale');
+      var $btnTheme = $('#btn-modal-theme');
+      var $eventLog = $('#event-log');
+
+      var activeTheme = 'light';
+      var pendingPayload = null;
+      var frameReady = false;
+      var openedAtMs = 0;
+
+      $('#http-context-pill').text(
+        location.protocol + '//' + location.host + ' · isSecureContext=' + String(window.isSecureContext)
+      );
+
+      function appendLog(line) {
+        var ts = new Date().toLocaleTimeString('en-GB', { hour12: false });
+        var prev = $eventLog.text();
+        $eventLog.text('[' + ts + '] ' + line + '\n' + prev);
+      }
+
+      function sendToFrame(msg) {
+        var win = $iframe[0] && $iframe[0].contentWindow;
+        if (win) win.postMessage(msg, location.origin);
+      }
+
+      function openModalWithPayload(fileName, sourcePayload, payloadKind) {
+        var locale = $('#sel-locale').val();
+        $modalLocale.val(locale);
+        $modalFilename.text(fileName + ' (' + payloadKind + ')');
+        $modalStatus.attr('data-tone', 'info').text('Loading...');
+        openedAtMs = performance.now();
+
+        pendingPayload = {
+          type: 'rsv-load',
+          fileName: fileName,
+          source: sourcePayload,
+          locale: locale,
+          theme: activeTheme
+        };
+
+        $modal.addClass('is-open');
+
+        if (!frameReady) {
+          $iframe.attr('src', '/preview-frame.html?locale=' + encodeURIComponent(locale));
+        } else {
+          sendToFrame(pendingPayload);
+          pendingPayload = null;
+        }
+      }
+
+      function closeModal() {
+        $modal.removeClass('is-open');
+        // Unload iframe to verify clean beforeDestroy() teardown of WASM & ImageBitmaps
+        frameReady = false;
+        pendingPayload = null;
+        $iframe.attr('src', 'about:blank');
+        appendLog('Modal closed (iframe torn down).');
+      }
+
+      async function fetchAndPreview(url, fileName) {
+        var mode = $('#sel-transfer').val();
+        appendLog('Fetching ' + url + ' as ' + mode + '...');
+        try {
+          var resp = await fetch(url);
+          if (!resp.ok) throw new Error('HTTP ' + resp.status);
+          var payload = mode === 'arraybuffer' ? await resp.arrayBuffer() : await resp.blob();
+          openModalWithPayload(fileName, payload, mode);
+        } catch (err) {
+          appendLog('Host fetch failed: ' + (err && err.message ? err.message : String(err)));
+        }
+      }
+
+      window.addEventListener('message', function (ev) {
+        if (ev.origin !== location.origin || !ev.data || typeof ev.data.type !== 'string') return;
+        var msg = ev.data;
+        if (msg.type === 'rsv-frame-mounted') {
+          frameReady = true;
+          if (pendingPayload) {
+            sendToFrame(pendingPayload);
+            pendingPayload = null;
+          }
+        } else if (msg.type === 'rsv-ready') {
+          var elapsed = Math.round(performance.now() - openedAtMs);
+          var p = msg.payload || {};
+          var summary = 'Ready in ' + elapsed + ' ms · ' + p.visibleSheetCount + '/' + p.sheetCount + ' visible sheets';
+          $modalStatus.attr('data-tone', 'info').text(summary);
+          appendLog('iframe -> host [ready]: ' + JSON.stringify({
+            sheetCount: p.sheetCount,
+            visibleSheetCount: p.visibleSheetCount,
+            activeSheetIndex: p.activeSheetIndex,
+            convertedFromXls: p.convertedFromXls,
+            elapsedMs: elapsed
+          }));
+        } else if (msg.type === 'rsv-error') {
+          var err = msg.error || {};
+          $modalStatus.attr('data-tone', 'error').text('[' + (err.code || 'ERROR') + '] ' + (err.message || 'Load failed'));
+          appendLog('iframe -> host [error]: ' + JSON.stringify(err));
+        } else if (msg.type === 'rsv-sheet-change') {
+          appendLog('iframe -> host [sheet-change]: ' + JSON.stringify(msg.payload));
+        }
+      });
+
+      $('#btn-preview-sample, #btn-preview-corrupt, #btn-preview-empty').on('click', function () {
+        var url = this.getAttribute('data-url');
+        var name = this.getAttribute('data-name');
+        fetchAndPreview(url, name);
+      });
+
+      $('#btn-upload-local').on('click', function () {
+        $('#input-local-file').click();
+      });
+
+      $('#input-local-file').on('change', function () {
+        var file = this.files && this.files[0];
+        this.value = '';
+        if (!file) return;
+        appendLog('Selected local File: ' + file.name + ' (' + file.size + ' B)');
+        openModalWithPayload(file.name, file, 'File');
+      });
+
+      $('#modal-locale').on('change', function () {
+        var nextLocale = this.value;
+        $('#sel-locale').val(nextLocale);
+        sendToFrame({ type: 'rsv-locale', locale: nextLocale });
+        appendLog('host -> iframe [locale]: ' + nextLocale);
+      });
+
+      $btnTheme.on('click', function () {
+        activeTheme = activeTheme === 'light' ? 'dark' : 'light';
+        $btnTheme.text(activeTheme === 'dark' ? 'Light' : 'Dark');
+        sendToFrame({ type: 'rsv-theme', theme: activeTheme });
+        appendLog('host -> iframe [theme]: ' + activeTheme);
+      });
+
+      $('#btn-modal-close').on('click', closeModal);
+      $('#btn-clear-log').on('click', function () { $eventLog.text(''); });
+    });
+  </script>
+</body>
+</html>

@@ -39,8 +39,12 @@ export function Sheet() {
 
 ## API
 
-- **`<RSpreadsheet />`** — Props: `data`, `backend`, `locale`, `theme`, `mode`, `compactToolbar`, `readOnly`, `plugins`, `collab`, `className`, `style`, plus event handlers `onCellChange`, `onSelectionChange`, `onSheetChange`, `onHyperlinkOpen`, `onCollabStateChange`, `onPresenceChange`, `onError`, `onReady`.
-- **`useRSpreadsheet()`** — Returns `{ ref, api }` with imperative methods `loadBytes`, `saveXlsx`, `saveCsv`, `setCellInput`, `undo`, `redo`, `openPrintPreview`, `setTheme`, `getElement`, `getRegistry`.
+- **`<RSpreadsheet />`** — Props:
+  - `data`, `backend`, `locale` (`'vi-VN' | 'en-US' | 'zh-CN'`, default `'vi-VN'`), `theme` (`'light' | 'dark' | 'auto'`)
+  - `mode` (`'sheet' | 'table' | 'viewer'`), `viewer` (chromeless read-only viewer mode), `readOnly`, `compactToolbar`, `hideAppActions`, `flat`
+  - `plugins`, `collab`, `className`, `style`
+  - Event handlers: `onCellChange`, `onSelectionChange`, `onSheetChange`, `onHyperlinkOpen`, `onPrintRequest`, `onCollabStateChange`, `onPresenceChange`, `onError`, `onReady`
+- **`useRSpreadsheet()`** — Returns `{ ref, api }` with imperative methods `loadBytes`, `saveXlsx`, `saveCsv`, `setCellInput`, `undo`, `redo`, `openPrintPreview`, `setTheme`, `setAnimationsPaused`, `getElement`, `getRegistry`.
 - **`useSheetSelection(ref)`** — Subscribes reactively to `{ activeCell, primaryRange, extraRanges, addressLabel, sheetIndex, sheetName }`.
 - **`useSheetCollabStatus(ref)`** — Subscribes reactively to `{ state, peers, isConnected, error }`.
 

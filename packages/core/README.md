@@ -2,7 +2,7 @@
 
 Core browser runtime and `<r-spreadsheet>` Web Component for **RSpreadsheet**.
 
-Provides the zero-copy `RSF1` binary viewport decoder, 4-viewport HTML5 Canvas renderer, Excel-grade IME input controller, two-way HTML/TSV clipboard, print preview and pagination, and backend adapters (`WasmBackendAdapter`, `RemoteHostBackendAdapter`, `StandaloneLightBackend`).
+Provides the zero-copy `RSF1` binary viewport decoder, 4-viewport HTML5 Canvas renderer, viewport-bounded LRU `DrawingLayer` (embedded images, preset shapes, textboxes, connectors, and EMF/WMF/chart placeholders), Excel-grade IME input controller, 313-function Formula Autocomplete & Point Mode, searchable Data Validation dropdowns with colored chips, Focus Crosshair, Flash Fill (`Ctrl+E`), Smart Data Cleanup, Column Stats, Randomize Range, Local Filter Views, two-way HTML/TSV clipboard with non-secure HTTP fallback, vector print preview and pagination, `vi-VN`/`en-US`/`zh-CN` localization, and backend adapters (`WasmBackendAdapter`, `RemoteHostBackendAdapter`, `StandaloneLightBackend`).
 
 > **Note:** `@rspreadsheet/core` is at version `0.1.0` and is not published to npm yet. Build from the [RSpreadsheet monorepo](https://github.com/Ndqitisme/RSpreadSheet) and pack locally with `pnpm pack`.
 
@@ -34,22 +34,30 @@ const xlsxBytes = await backend.saveXlsx();
 
 ## Element Attributes & Events
 
-- **Attributes:** `locale` (`vi-VN` default, `en-US`), `theme` (`light` default, `dark`, `auto`), `mode` (`sheet`, `table`), `readonly`, `compact-toolbar`.
-- **Events:** `rs-cell-change`, `rs-selection-change`, `rs-sheet-change`, `rs-hyperlink-open`, `rs-export`, `rs-error`.
+- **Attributes:**
+  - `locale`: `vi-VN` (default), `en-US`, `zh-CN`
+  - `theme`: `light` (default), `dark`, `auto`
+  - `mode`: `sheet` (default), `table`, `viewer`
+  - `viewer`: present or absent (chromeless read-only viewer mode hiding toolbar and formula bar while keeping selection, Copy, Find, Zoom, and sheet tabs)
+  - `readonly`: present or absent (blocks interactive edits; keeps selection, Copy, Filter Views, and Column Stats)
+  - `compact-toolbar`: present or absent
+  - `hide-app-actions`: present or absent (hides Open, Save, Print, LAN Share, and Theme toolbar actions for host shells)
+  - `flat`: present or absent (removes outer border, border-radius, and shadow for full-bleed embeds)
+- **Events:** `rs-cell-change`, `rs-selection-change`, `rs-sheet-change`, `rs-hyperlink-open`, `rs-print-request`, `rs-export`, `rs-error`.
 
 ## Subpath Exports
 
 | Subpath | Contents |
 | --- | --- |
-| `@rspreadsheet/core` | Full public API (`RSpreadsheetElement`, `defineSpreadsheetElement`, `RSpreadsheetController`, backends, renderer, clipboard, print) |
-| `@rspreadsheet/core/element` | `RSpreadsheetElement`, `RSpreadsheetController`, `defineSpreadsheetElement` |
-| `@rspreadsheet/core/backend` | `WasmBackendAdapter`, `RemoteHostBackendAdapter`, `StandaloneLightBackend`, `detectSpreadsheetFormat` |
+| `@rspreadsheet/core` | Full public API (`RSpreadsheetElement`, `defineSpreadsheetElement`, `RSpreadsheetController`, backends, renderer, formula refs/Point Mode, DV chips, clipboard, print, `SheetDrawingItem`, `MediaAsset`, `LocalFilterView`) |
+| `@rspreadsheet/core/element` | `RSpreadsheetElement`, `RSpreadsheetController`, `defineSpreadsheetElement`, `ElementDisplayMode` |
+| `@rspreadsheet/core/backend` | `WasmBackendAdapter`, `RemoteHostBackendAdapter`, `StandaloneLightBackend`, `detectSpreadsheetFormat`, `SheetDrawingItem`, `MediaAsset` |
 | `@rspreadsheet/core/rsf1` | `decodeRsf1Frame`, `encodeRsf1Frame`, `Rsf1FrameView`, `Rsf1DecodeError` |
 | `@rspreadsheet/core/canvas-renderer` | `CanvasViewportRenderer`, `crispLine`, `splitCjkTextRuns` |
 | `@rspreadsheet/core/input-controller` | `SpreadsheetInputController`, `toggleFormulaReferenceLock` |
-| `@rspreadsheet/core/clipboard` | `parseClipboardData`, `serializeClipboardData`, `parseCellAddress`, `formatRangeAddress` |
-| `@rspreadsheet/core/chrome` | `getChromeMessages`, `queryFormulaAutocomplete`, `buildSpreadsheetShadowCss` |
-| `@rspreadsheet/core/print` | `generatePrintDocumentHtml`, `paginateSheetForPrint`, `printVectorHtmlInIframe` |
+| `@rspreadsheet/core/clipboard` | `parseClipboardData`, `serializeClipboardData`, `VI_VN_NUMBER_CULTURE`, `EN_US_NUMBER_CULTURE`, `ZH_CN_NUMBER_CULTURE`, `parseCellAddress`, `formatRangeAddress` |
+| `@rspreadsheet/core/chrome` | `getChromeMessages`, `VI_VN_MESSAGES`, `EN_US_MESSAGES`, `ZH_CN_MESSAGES`, `BUILTIN_FORMULA_CATALOG` (313 functions), `queryFormulaAutocomplete`, `getFormulaParameterHint`, `buildSpreadsheetShadowCss` |
+| `@rspreadsheet/core/print` | `generatePrintDocumentHtml` (including embedded drawings & placeholders), `paginateSheetForPrint`, `printVectorHtmlInIframe` |
 
 ## License
 
