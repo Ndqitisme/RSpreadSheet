@@ -296,7 +296,7 @@ fn decode_workbook_baseline(
     for _ in 0..zip_count {
         let path = r.read_str("UnknownPartsStore.path")?;
         let data = r.read_bytes("UnknownPartsStore.data")?;
-        raw_zip_entries.insert(path, data);
+        raw_zip_entries.insert(path, std::sync::Arc::from(data));
     }
     let workbook_ext_lst = match r.read_u8("UnknownPartsStore.workbook_ext_lst_flag")? {
         0 => None,
@@ -319,6 +319,7 @@ fn decode_workbook_baseline(
             preserved_content_types,
             preserved_workbook_rels,
         },
+        media: rspreadsheet_model::MediaStore::default(),
     })
 }
 
@@ -584,6 +585,7 @@ fn decode_sheet_crdt(
             default_row_px,
             default_col_px,
             tables,
+            drawings: Vec::new(),
             page_setup,
             raw_ext_lst,
             extras,

@@ -3464,7 +3464,7 @@ async fn test_reg_19_mc4_xf0_normal_style_and_dynamic_array_metadata_survive_evi
         });
         seed_wb.unknown_parts.raw_zip_entries.insert(
             "__rspreadsheet_internal__/roundtrip_meta.xml".to_string(),
-            format!("<roundtripMeta xf0StyleId=\"{}\"/>", normal_tnr_sid.0).into_bytes(),
+            std::sync::Arc::from(format!("<roundtripMeta xf0StyleId=\"{}\"/>", normal_tnr_sid.0).into_bytes()),
         );
 
         let header_sid = seed_wb.styles.intern(CellStyle {
@@ -3874,6 +3874,684 @@ async fn test_reg_19_mc4_xf0_normal_style_and_dynamic_array_metadata_survive_evi
         ],
         &["C5", "D5", "F5"],
     )?;
+
+    Ok(())
+}
+
+// ============================================================================
+// UTF-8 Credential DoS Regression (auth.rs:777-780)
+// ============================================================================
+
+#[tokio::test]
+async fn test_utf8_multibyte_credentials_never_panic_or_dos_server() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDirGuard::new("utf8-auth-dos")?;
+    let cfg = ServerConfig {
+        bind_addr: ephemeral_loopback(),
+        rooms: RoomManagerConfig {
+            data_dir: tmp.path().to_path_buf(),
+            ..RoomManagerConfig::default()
+        },
+        auth: AuthConfig {
+            pin: Some("654321".to_string()),
+            bearer_token: Some("valid-lan-token".to_string()),
+            max_failed_attempts: 500,
+            ..AuthConfig::default()
+        },
+        ..ServerConfig::default()
+    };
+
+    let server = CollabServer::start(cfg).await?;
+    let addr = server.local_addr();
+
+    // Percent-encoded UTF-8 credentials landing mid-char on byte offsets 4 (`pin `) and 7 (`bearer `)
+    let encoded_query_creds = [
+        "%E4%B8%AD%E6%96%87%E5%90%8D%E7%A7%B0",         // "中文名称" (12 B; byte 4 & 7 mid-char!)
+        "a%E4%B8%AD%E6%96%87",                           // "a中文" (7 B)
+        "%C4%90%C6%A1n%20h%C3%A0ng",                     // "Đơn hàng"
+        "a%C4%90%C6%A1n",                                // "aĐơn" (byte 4 mid-char!)
+        "a%F0%9F%93%8A%F0%9F%9A%80",                     // "a📊🚀" (byte 4 & 7 mid-char!)
+        "%F0%9F%93%8A%F0%9F%9A%80",                      // "📊🚀" (8 B; byte 7 mid-char!)
+    ];
+
+    for enc in encoded_query_creds {
+        let (code_health, _) = raw_http_get(addr, &format!("/health?token={enc}"), &[]).await?;
+        assert_eq!(code_health, 401, "/health with adversarial UTF-8 token must return 401, not abort");
+
+        let (code_room, _) = raw_http_get(addr, &format!("/api/rooms/r1/info?pin={enc}"), &[]).await?;
+        assert_eq!(code_room, 401, "/api/rooms/r1/info with adversarial UTF-8 pin must return 401");
+    }
+
+    // WebSocket CLIENT_HELLO carrying raw multi-byte UTF-8 auth_token across lengths 1..20
+    let ws_creds = [
+        "中文名称测试",
+        "表格区域",
+        "Đơn hàng nhãn mác",
+        "aĐơn hàng",
+        "a📊🚀🎯",
+        "📊🚀",
+    ];
+    for cred in ws_creds {
+        let mut ws = connect_ws(addr, "/ws/r1").await?;
+        send_rsws(
+            &mut ws,
+            &RswsFrame::ClientHello(ClientHelloFrame {
+                protocol_version: RSWS_PROTOCOL_VERSION,
+                room_id: "r1".to_string(),
+                auth_token_or_pin: cred.to_string(),
+                state_vector: StateVector::default().encode(),
+                display_name: Some("Tester".to_string()),
+            }),
+        )
+        .await?;
+        let resp = timeout(Duration::from_secs(3), ws.next()).await?;
+        match resp {
+            Some(Ok(WsMessage::Binary(bytes))) => match decode_rsws_frame(&bytes)? {
+                RswsFrame::Error(e) => {
+                    assert_eq!(e.error_code, rsws_error_code::AUTH_FAILED);
+                }
+                other => return Err(format!("expected AUTH_FAILED error frame, got {other:?}").into()),
+            },
+            other => return Err(format!("expected binary error frame for {cred:?}, got {other:?}").into()),
+        }
+        let _ = ws.close(None).await;
+    }
+
+    // Prove the server stayed 100% alive and accepts a legitimate authenticated client right after
+    let (code_ok, _) = raw_http_get(
+        addr,
+        "/health",
+        &[("Authorization", "Bearer valid-lan-token")],
+    )
+    .await?;
+    assert_eq!(code_ok, 200);
+
+    server.shutdown().await?;
+    Ok(())
+}
+
+// ============================================================================
+// #104-1: StyleTable Overflow (65,600 Distinct SetCellStyle Ops) — No Abort / WAL Poison Pill
+// ============================================================================
+
+#[tokio::test]
+async fn test_reg_104_1_style_table_overflow_65600_ops_no_server_abort_and_wal_replay_clean()
+-> Result<(), Box<dyn std::error::Error>> {
+    const TOTAL_STYLES: u32 = 65_600;
+    const COLS_PER_ROW: u32 = 100;
+    const ROWS_NEEDED: u32 = TOTAL_STYLES.div_ceil(COLS_PER_ROW);
+
+    let tmp = TempDirGuard::new("reg104-1-style-cap")?;
+    let data_dir = tmp.path().join("wal");
+    let xlsx_path = tmp.path().join("styles.xlsx");
+
+    let mut seed_wb = Workbook::empty();
+    let mut sheet = rspreadsheet_model::SheetStore::with_dimensions(
+        SheetId(0),
+        "Sheet1",
+        ROWS_NEEDED,
+        COLS_PER_ROW,
+    );
+    let anchor_str = seed_wb.strings.intern("anchor");
+    let last_r = sheet.rows.id_at(ROWS_NEEDED - 1).ok_or("last_r")?;
+    let last_c = sheet.cols.id_at(COLS_PER_ROW - 1).ok_or("last_c")?;
+    sheet.set_cell(
+        last_r,
+        last_c,
+        CellValue::Text(anchor_str),
+        None,
+        StyleId::DEFAULT,
+    );
+    seed_wb.push_sheet(sheet)?;
+    fs::write(
+        &xlsx_path,
+        write_xlsx_bytes(&seed_wb, &MapFormulaSource::new())?,
+    )?;
+
+    let make_cfg = || ServerConfig {
+        bind_addr: ephemeral_loopback(),
+        auth: AuthConfig {
+            pin: Some("104104".to_string()),
+            ..AuthConfig::default()
+        },
+        rooms: RoomManagerConfig {
+            data_dir: data_dir.clone(),
+            fixed_room: Some(FixedRoomConfig {
+                room_id: "styles".to_string(),
+                xlsx_path: xlsx_path.clone(),
+                initial_workbook: None,
+                initial_formulas: Vec::new(),
+            }),
+            auto_create_rooms: false,
+            ..RoomManagerConfig::default()
+        },
+        static_dir: None,
+        rate_limits: RateLimitConfig::default(),
+        save_interval_secs: 0,
+    };
+
+    let t0 = unix_now_ms();
+
+    // Run #1: Authenticated client sends 65,600 distinct `SetCellStyle` ops in a single RSWS frame
+    // (< 16 MiB) exceeding `StyleTable::MAX_CAPACITY` (65,536). Server MUST NOT panic/abort!
+    {
+        let srv1 = CollabServer::start(make_cfg()).await?;
+        let (mut ws, welcome) =
+            handshake_client(srv1.local_addr(), "styles", "104104", "StyleFuzzer").await?;
+
+        let mut wb_c = Workbook::empty();
+        let mut rep_c = CollabReplica::new(welcome.assigned_peer_id);
+        rep_c.import_remote_delta(&mut wb_c, &welcome.missing_delta, t0)?;
+
+        let row_ids: Vec<RowId> = wb_c
+            .sheet(SheetId(0))
+            .ok_or("missing sheet 0")?
+            .rows
+            .iter()
+            .map(|(_, id)| id)
+            .collect();
+        let col_ids: Vec<ColId> = wb_c
+            .sheet(SheetId(0))
+            .ok_or("missing sheet 0")?
+            .cols
+            .iter()
+            .map(|(_, id)| id)
+            .collect();
+        assert!(row_ids.len() >= ROWS_NEEDED as usize);
+        assert!(col_ids.len() >= COLS_PER_ROW as usize);
+
+        let mut ops = Vec::with_capacity(TOTAL_STYLES as usize);
+        let peer_id = welcome.assigned_peer_id;
+        for i in 0..TOTAL_STYLES {
+            let r = row_ids[(i / COLS_PER_ROW) as usize];
+            let c = col_ids[(i % COLS_PER_ROW) as usize];
+            ops.push(CrdtOp {
+                id: OpId::new(peer_id, u64::from(i) + 1),
+                hlc: Hlc::new(t0 + 10 + u64::from(i / 65_536), (i % 65_536) as u16, peer_id),
+                payload: OpPayload::SetCellStyle {
+                    coord: CellCoord::new(SheetId(0), r, c),
+                    style: CellStyle {
+                        fg_argb: Some(0xFF00_0000 | (i + 1)),
+                        ..CellStyle::default()
+                    },
+                },
+            });
+        }
+        let encoded_delta = encode_rsop_delta(&ops);
+        assert!(
+            encoded_delta.len() < rspreadsheet_collab::MAX_RSWS_FRAME_BYTES,
+            "65,600 style ops must fit inside a single RSWS frame"
+        );
+
+        send_rsws(
+            &mut ws,
+            &RswsFrame::OpDelta(OpDeltaFrame {
+                delta: encoded_delta,
+                origin_peer_id: None,
+                client_seq: Some(1),
+            }),
+        )
+        .await?;
+
+        match recv_next_rsws(&mut ws).await? {
+            RswsFrame::AckCheckpoint(ack) => assert_eq!(ack.acked_client_seq, Some(1)),
+            other => {
+                return Err(format!("expected ACK_CHECKPOINT for 65,600 styles, got {other:?}").into());
+            }
+        }
+
+        let room1 = srv1.room_manager().open_existing_room("styles").await?;
+        assert_eq!(
+            room1.snapshot_workbook().await.styles.len(),
+            rspreadsheet_model::StyleTable::MAX_CAPACITY
+        );
+
+        // Drop WS and shut down WITHOUT saving `.xlsx` first? No, test raw WAL replay by closing
+        // WAL directly (simulating crash after WAL commit before `.xlsx` save) so Run #2 replays
+        // the exact 65,600-op `RsopDelta` directly from `.rswal`!
+        let _ = ws.close(None).await;
+        room1.close_wal().await?;
+        drop(srv1);
+    }
+
+    // Run #2: Restart server against the exact `.rswal` containing all 65,600 style ops!
+    // Must replay cleanly with ZERO panic / poison-pill crash loop and allow normal edits!
+    {
+        let srv2 = CollabServer::start(make_cfg()).await?;
+        let room2 = srv2.room_manager().open_existing_room("styles").await?;
+        assert_eq!(
+            room2.snapshot_workbook().await.styles.len(),
+            rspreadsheet_model::StyleTable::MAX_CAPACITY
+        );
+
+        let (mut ws2, welcome2) =
+            handshake_client(srv2.local_addr(), "styles", "104104", "Survivor").await?;
+        let mut wb2 = Workbook::empty();
+        let mut rep2 = CollabReplica::new(welcome2.assigned_peer_id);
+        rep2.import_remote_delta(&mut wb2, &welcome2.missing_delta, t0 + 100)?;
+        let r0 = wb2.sheet(SheetId(0)).and_then(|s| s.rows.id_at(0)).ok_or("r0")?;
+        let c0 = wb2.sheet(SheetId(0)).and_then(|s| s.cols.id_at(0)).ok_or("c0")?;
+        let sv0 = rep2.encode_state_vector();
+        rep2.try_apply_local_mutation(
+            &mut wb2,
+            LocalMutation::set_cell_value(SheetId(0), r0, c0, "Server survived 65,600 styles"),
+            t0 + 200,
+        )?;
+        let delta2 = rep2.export_delta_since(&sv0)?;
+        send_rsws(
+            &mut ws2,
+            &RswsFrame::OpDelta(OpDeltaFrame {
+                delta: delta2,
+                origin_peer_id: None,
+                client_seq: Some(2),
+            }),
+        )
+        .await?;
+        match recv_next_rsws(&mut ws2).await? {
+            RswsFrame::AckCheckpoint(ack) => assert_eq!(ack.acked_client_seq, Some(2)),
+            other => return Err(format!("expected ACK_CHECKPOINT on Run #2, got {other:?}").into()),
+        }
+        let _ = ws2.close(None).await;
+        srv2.shutdown().await?;
+    }
+
+    Ok(())
+}
+
+// ============================================================================
+// #104-2: Concurrent Room Eviction vs Re-Open — Zero Orphaned Handles or Leaked Locks
+// ============================================================================
+
+#[tokio::test]
+async fn test_reg_104_2_concurrent_eviction_and_reopen_no_orphaned_room_or_leaked_wal_lock()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDirGuard::new("reg104-2-evict-race")?;
+    let data_dir = tmp.path().join("wal");
+
+    let cfg = ServerConfig {
+        bind_addr: ephemeral_loopback(),
+        auth: AuthConfig {
+            pin: Some("104202".to_string()),
+            ..AuthConfig::default()
+        },
+        rooms: RoomManagerConfig {
+            data_dir: data_dir.clone(),
+            auto_create_rooms: true,
+            max_rooms: 2,
+            ..RoomManagerConfig::default()
+        },
+        static_dir: None,
+        rate_limits: RateLimitConfig::default(),
+        save_interval_secs: 0,
+    };
+
+    let server = CollabServer::start(cfg).await?;
+    let mgr = server.room_manager().clone();
+
+    let room_names = ["alpha", "beta", "gamma", "delta"];
+    let mut join_set = tokio::task::JoinSet::new();
+    for worker in 0..6usize {
+        let mgr_c = mgr.clone();
+        join_set.spawn(async move {
+            for round in 0..20usize {
+                let target = room_names[(worker + round) % room_names.len()];
+                if let Ok(handle) = mgr_c.open_or_create_room(target).await {
+                    let _ = handle.info_snapshot().await;
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+    }
+    while let Some(res) = join_set.join_next().await {
+        res?;
+    }
+
+    // Never exceed `max_rooms` in registry.
+    assert!(mgr.room_count() <= 2);
+
+    server.shutdown().await?;
+
+    // Every single `.rswal` file created under `data_dir` MUST have its OS exclusive lock released
+    // cleanly — zero orphaned live rooms skipped by `close_all_wals()`!
+    for name in room_names {
+        let wal_path = data_dir.join(format!("{name}.rswal"));
+        if wal_path.exists() {
+            let (mut wal, _) =
+                WalFile::open_or_recover(&wal_path, StorageLimits::default(), unix_now_ms())?;
+            wal.close()?;
+        }
+    }
+
+    Ok(())
+}
+
+// ============================================================================
+// #104-3: Graceful Shutdown Drains Active WS Tasks & Never Reopens WAL
+// ============================================================================
+
+#[tokio::test]
+async fn test_reg_104_3_graceful_shutdown_drains_ws_tasks_and_never_reopens_wal()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDirGuard::new("reg104-3-shutdown-drain")?;
+    let data_dir = tmp.path().join("wal");
+    let xlsx_path = tmp.path().join("drain.xlsx");
+
+    let cfg = ServerConfig {
+        bind_addr: ephemeral_loopback(),
+        auth: AuthConfig {
+            pin: Some("104303".to_string()),
+            ..AuthConfig::default()
+        },
+        rooms: RoomManagerConfig {
+            data_dir: data_dir.clone(),
+            fixed_room: Some(FixedRoomConfig {
+                room_id: "drain".to_string(),
+                xlsx_path: xlsx_path.clone(),
+                initial_workbook: None,
+                initial_formulas: Vec::new(),
+            }),
+            auto_create_rooms: false,
+            ..RoomManagerConfig::default()
+        },
+        static_dir: None,
+        rate_limits: RateLimitConfig::default(),
+        save_interval_secs: 0,
+    };
+
+    let server = CollabServer::start(cfg).await?;
+    let addr = server.local_addr();
+    let room_handle_clone = server.room_manager().open_existing_room("drain").await?;
+    let t0 = unix_now_ms();
+
+    // Open 3 live WebSocket clients and perform an edit right before shutdown WITHOUT closing them.
+    let (mut ws1, w1) = handshake_client(addr, "drain", "104303", "Client1").await?;
+    let (mut ws2, _w2) = handshake_client(addr, "drain", "104303", "Client2").await?;
+    let (mut ws3, _w3) = handshake_client(addr, "drain", "104303", "Client3").await?;
+
+    let mut wb1 = Workbook::empty();
+    let mut rep1 = CollabReplica::new(w1.assigned_peer_id);
+    rep1.import_remote_delta(&mut wb1, &w1.missing_delta, t0)?;
+    let r0 = wb1.sheet(SheetId(0)).and_then(|s| s.rows.id_at(0)).ok_or("r0")?;
+    let c0 = wb1.sheet(SheetId(0)).and_then(|s| s.cols.id_at(0)).ok_or("c0")?;
+    let sv0 = rep1.encode_state_vector();
+    rep1.try_apply_local_mutation(
+        &mut wb1,
+        LocalMutation::set_cell_value(SheetId(0), r0, c0, "Persisted before WS drain"),
+        t0 + 10,
+    )?;
+    let delta = rep1.export_delta_since(&sv0)?;
+    send_rsws(
+        &mut ws1,
+        &RswsFrame::OpDelta(OpDeltaFrame {
+            delta: delta.clone(),
+            origin_peer_id: None,
+            client_seq: Some(1),
+        }),
+    )
+    .await?;
+    // Wait until ACK_CHECKPOINT arrives (skipping join presence notifications).
+    loop {
+        match recv_next_rsws(&mut ws1).await? {
+            RswsFrame::AckCheckpoint(ack) if ack.acked_client_seq == Some(1) => break,
+            RswsFrame::PresenceUpdate(_) => continue,
+            other => return Err(format!("unexpected frame before shutdown: {other:?}").into()),
+        }
+    }
+
+    // Call `shutdown()` while all 3 WS connections are still open!
+    let reports = server.shutdown().await?;
+    assert_eq!(reports.len(), 1);
+
+    // Verify all 3 active WS clients received a clean shutdown Close (1001) or stream end.
+    for (idx, ws) in [&mut ws1, &mut ws2, &mut ws3].into_iter().enumerate() {
+        let mut saw_close = false;
+        for _ in 0..8 {
+            match timeout(Duration::from_secs(2), ws.next()).await? {
+                Some(Ok(WsMessage::Close(Some(cf)))) => {
+                    assert_eq!(
+                        u16::from(cf.code),
+                        1001,
+                        "client {idx} expected Close 1001 on server shutdown"
+                    );
+                    saw_close = true;
+                    break;
+                }
+                Some(Ok(WsMessage::Close(None))) | None => {
+                    saw_close = true;
+                    break;
+                }
+                Some(Ok(WsMessage::Binary(_)))
+                | Some(Ok(WsMessage::Ping(_)))
+                | Some(Ok(WsMessage::Pong(_))) => continue,
+                Some(Err(_)) => {
+                    saw_close = true;
+                    break;
+                }
+                _ => continue,
+            }
+        }
+        assert!(saw_close, "client {idx} did not observe clean WS shutdown");
+    }
+
+    // Active peer count MUST be drained to 0 before `shutdown()` returned!
+    assert_eq!(room_handle_clone.info_snapshot().await.active_peers, 0);
+
+    // Even if a stale caller attempts `handle_op_delta` on a cloned `RoomHandle` post-shutdown,
+    // it MUST NOT reopen `.rswal`!
+    let post_shutdown = room_handle_clone
+        .handle_op_delta(
+            w1.assigned_peer_id,
+            OpDeltaFrame {
+                delta,
+                origin_peer_id: None,
+                client_seq: Some(2),
+            },
+            t0 + 100,
+        )
+        .await;
+    assert!(post_shutdown.is_err());
+
+    // Immediately opening `<room>.rswal` exclusively MUST succeed (0 leaked locks!).
+    let wal_path = data_dir.join("drain.rswal");
+    let (mut wal, _) = WalFile::open_or_recover(&wal_path, StorageLimits::default(), t0 + 200)?;
+    wal.close()?;
+
+    let (disk_wb, _) = read_xlsx_bytes(&fs::read(&xlsx_path)?, &LoadOptions::default())?;
+    assert_eq!(
+        cell_text(&disk_wb, SheetId(0), 0, 0),
+        Some("Persisted before WS drain")
+    );
+
+    Ok(())
+}
+
+// ============================================================================
+// #104-5: WebSocket `Origin` Check Hardening (CSWSH + Cross-Origin Lockout Defense)
+// ============================================================================
+
+async fn connect_ws_with_origin(
+    addr: SocketAddr,
+    path: &str,
+    origin: Option<&str>,
+) -> Result<WsStream, tokio_tungstenite::tungstenite::Error> {
+    let uri = format!("ws://{addr}{path}");
+    let key = tokio_tungstenite::tungstenite::handshake::client::generate_key();
+    let mut builder = HttpRequest::builder()
+        .method("GET")
+        .uri(&uri)
+        .header("Host", addr.to_string())
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", key);
+    if let Some(orig) = origin {
+        builder = builder.header("Origin", orig);
+    }
+    let req = match builder.body(()) {
+        Ok(r) => r,
+        Err(e) => return Err(tokio_tungstenite::tungstenite::Error::HttpFormat(e)),
+    };
+    let (ws, _) = tokio_tungstenite::connect_async(req).await?;
+    Ok(ws)
+}
+
+#[tokio::test]
+async fn test_reg_104_5_ws_origin_check_blocks_cross_origin_cswsh_and_allows_desktop_loopback_lan()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Part A: `allow_anonymous = true` server blocks cross-origin CSWSH while permitting
+    // Desktop WebView, loopback, same-origin, and non-browser clients.
+    {
+        let tmp = TempDirGuard::new("reg104-5-origin-anon")?;
+        let cfg = ServerConfig {
+            bind_addr: ephemeral_loopback(),
+            auth: AuthConfig {
+                allow_anonymous: true,
+                ..AuthConfig::default()
+            },
+            rooms: RoomManagerConfig {
+                data_dir: tmp.path().join("wal"),
+                auto_create_rooms: true,
+                ..RoomManagerConfig::default()
+            },
+            static_dir: None,
+            rate_limits: RateLimitConfig::default(),
+            save_interval_secs: 0,
+        };
+        let srv = CollabServer::start(cfg).await?;
+        let addr = srv.local_addr();
+
+        for bad_origin in [
+            "https://evil.example",
+            "http://attacker.com:8787",
+            "http://localhost.evil.com",
+            "http://127.0.0.1.evil.com",
+            "http://evil.localhost",
+            "null",
+        ] {
+            let err = connect_ws_with_origin(addr, "/ws/public", Some(bad_origin))
+                .await
+                .err()
+                .ok_or_else(|| format!("expected 403 rejection for bad origin {bad_origin:?}"))?;
+            match err {
+                tokio_tungstenite::tungstenite::Error::Http(resp) => {
+                    assert_eq!(
+                        resp.status().as_u16(),
+                        403,
+                        "expected 403 Forbidden for bad origin {bad_origin:?}"
+                    );
+                }
+                other => {
+                    return Err(format!(
+                        "expected HTTP 403 error for bad origin {bad_origin:?}, got {other:?}"
+                    )
+                    .into());
+                }
+            }
+        }
+
+        let same_origin = format!("http://{addr}");
+        for good_origin in [
+            None,
+            Some("rspreadsheet://localhost"),
+            Some("http://rspreadsheet.localhost"),
+            Some("http://127.0.0.1:4173"),
+            Some("http://localhost:5173"),
+            Some(same_origin.as_str()),
+        ] {
+            let mut ws = connect_ws_with_origin(addr, "/ws/public", good_origin).await?;
+            send_rsws(
+                &mut ws,
+                &RswsFrame::ClientHello(ClientHelloFrame {
+                    protocol_version: RSWS_PROTOCOL_VERSION,
+                    room_id: "public".to_string(),
+                    auth_token_or_pin: String::new(),
+                    state_vector: Vec::new(),
+                    display_name: Some("AllowedClient".to_string()),
+                }),
+            )
+            .await?;
+            match recv_next_rsws(&mut ws).await? {
+                RswsFrame::ServerWelcome(w) => assert!(w.assigned_peer_id >= 1),
+                other => {
+                    return Err(format!(
+                        "expected SERVER_WELCOME for allowed origin {good_origin:?}, got {other:?}"
+                    )
+                    .into());
+                }
+            }
+            let _ = ws.close(None).await;
+        }
+
+        srv.shutdown().await?;
+    }
+
+    // Part B: PIN-authenticated server rejects cross-origin `/ws?pin=000000` with 403 BEFORE
+    // brute-force accounting so untrusted web tabs CANNOT lock out `127.0.0.1`!
+    {
+        let tmp = TempDirGuard::new("reg104-5-origin-pin")?;
+        let cfg = ServerConfig {
+            bind_addr: ephemeral_loopback(),
+            auth: AuthConfig {
+                pin: Some("104505".to_string()),
+                max_failed_attempts: 3,
+                brute_force_lockout_ms: 30_000,
+                ..AuthConfig::default()
+            },
+            rooms: RoomManagerConfig {
+                data_dir: tmp.path().join("wal"),
+                auto_create_rooms: true,
+                ..RoomManagerConfig::default()
+            },
+            static_dir: None,
+            rate_limits: RateLimitConfig::default(),
+            save_interval_secs: 0,
+        };
+        let srv = CollabServer::start(cfg).await?;
+        let addr = srv.local_addr();
+
+        // 6 cross-origin upgrade attempts carrying wrong PIN query param must ALL return 403
+        // and MUST NOT lock out legitimate `127.0.0.1` clients!
+        for _ in 0..6 {
+            let err = connect_ws_with_origin(
+                addr,
+                "/ws/private?pin=000000",
+                Some("https://evil.example"),
+            )
+            .await
+            .err()
+            .ok_or("expected 403 for cross-origin /ws?pin=000000")?;
+            match err {
+                tokio_tungstenite::tungstenite::Error::Http(resp) => {
+                    assert_eq!(resp.status().as_u16(), 403);
+                }
+                other => return Err(format!("expected HTTP 403, got {other:?}").into()),
+            }
+        }
+
+        // Legitimate local Desktop / browser client with valid PIN still connects cleanly (not 429)!
+        let mut ws = connect_ws_with_origin(
+            addr,
+            "/ws/private",
+            Some("rspreadsheet://localhost"),
+        )
+        .await?;
+        send_rsws(
+            &mut ws,
+            &RswsFrame::ClientHello(ClientHelloFrame {
+                protocol_version: RSWS_PROTOCOL_VERSION,
+                room_id: "private".to_string(),
+                auth_token_or_pin: "104505".to_string(),
+                state_vector: Vec::new(),
+                display_name: Some("DesktopHost".to_string()),
+            }),
+        )
+        .await?;
+        match recv_next_rsws(&mut ws).await? {
+            RswsFrame::ServerWelcome(w) => assert!(w.assigned_peer_id >= 1),
+            other => return Err(format!("expected SERVER_WELCOME after blocked CSWSH, got {other:?}").into()),
+        }
+        let _ = ws.close(None).await;
+        srv.shutdown().await?;
+    }
 
     Ok(())
 }

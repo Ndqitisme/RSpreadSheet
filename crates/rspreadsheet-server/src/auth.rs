@@ -18,6 +18,7 @@ use std::sync::Mutex;
 use axum::http::HeaderMap;
 use hmac::{Hmac, Mac};
 use rspreadsheet_collab::rsws_error_code;
+use rspreadsheet_model::utf8::strip_ascii_prefix_ignore_case;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::{Choice, ConstantTimeEq};
@@ -774,10 +775,10 @@ struct EvaluatedCredential {
 
 fn normalize_raw_credential(raw: &str) -> &str {
     let trimmed = raw.trim();
-    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
-        trimmed[7..].trim()
-    } else if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("pin ") {
-        trimmed[4..].trim()
+    if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "bearer ") {
+        rest.trim()
+    } else if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "pin ") {
+        rest.trim()
     } else {
         trimmed
     }
@@ -860,5 +861,110 @@ const fn hex_nibble(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod utf8_auth_dos_tests {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    use super::*;
+
+    #[test]
+    fn normalize_and_verify_credentials_never_panic_on_multibyte_utf8_dos_inputs() {
+        // Adversarial multi-byte UTF-8 inputs designed to land across byte boundaries 4 (`"pin "`)
+        // and 7 (`"bearer "`) — previously panicked and aborted release server (`panic = "abort"`)!
+        let samples = [
+            "中文名称测试",
+            "表格区域",
+            "Đơn hàng nhãn mác",
+            "📊🚀🎯🔥✅",
+            "a中文名称测试",
+            "ab中文名称测试",
+            "abc中文名称测试",
+            "aĐơn hàng",
+            "abĐơn hàng",
+            "a📊🚀🎯",
+            "ab📊🚀🎯",
+            "abc📊🚀🎯",
+        ];
+
+        let cfg = AuthConfig {
+            pin: Some("123456".to_string()),
+            bearer_token: Some("valid-secret-token".to_string()),
+            max_failed_attempts: 1000,
+            ..AuthConfig::default()
+        };
+        let auth = match AuthManager::new(cfg) {
+            Ok(a) => a,
+            Err(e) => panic!("valid auth config: {e}"),
+        };
+        let ip = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
+
+        for sample in samples {
+            let bounds: Vec<usize> = sample
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain(std::iter::once(sample.len()))
+                .filter(|&len| len > 0)
+                .collect();
+
+            for &end in &bounds {
+                let raw = &sample[..end];
+                assert_eq!(normalize_raw_credential(raw), raw.trim());
+
+                // Verify all endpoint scopes reject cleanly with InvalidCredentials (never panic!)
+                assert_eq!(
+                    auth.verify_room_access(EndpointScope::Health, Some(raw), ip, 1000),
+                    Err(AuthDenial::InvalidCredentials)
+                );
+                assert_eq!(
+                    auth.verify_room_access(
+                        EndpointScope::RoomRead { room_id: "r1" },
+                        Some(raw),
+                        ip,
+                        1001,
+                    ),
+                    Err(AuthDenial::InvalidCredentials)
+                );
+                assert_eq!(
+                    auth.verify_room_access(
+                        EndpointScope::RoomClientHello { room_id: "r1" },
+                        Some(raw),
+                        ip,
+                        1002,
+                    ),
+                    Err(AuthDenial::InvalidCredentials)
+                );
+                assert_eq!(
+                    auth.verify_room_access(
+                        EndpointScope::RoomWebSocketUpgrade {
+                            room_id: Some("r1"),
+                        },
+                        Some(raw),
+                        ip,
+                        1003,
+                    ),
+                    Err(AuthDenial::InvalidCredentials)
+                );
+
+                // Prefixed non-ASCII credentials strip the ASCII scheme safely and fail auth cleanly
+                let bearer_raw = format!("BeArEr {raw}");
+                assert_eq!(normalize_raw_credential(&bearer_raw), raw.trim());
+                let pin_raw = format!("PiN {raw}");
+                assert_eq!(normalize_raw_credential(&pin_raw), raw.trim());
+            }
+        }
+
+        // Valid ASCII credentials still authenticate properly after adversarial attempts
+        assert_eq!(normalize_raw_credential("  BeArEr  valid-secret-token "), "valid-secret-token");
+        assert_eq!(normalize_raw_credential("  PiN 123456 "), "123456");
+        let ok = auth.verify_room_access(
+            EndpointScope::RoomClientHello { room_id: "r1" },
+            Some("Bearer valid-secret-token"),
+            ip,
+            2000,
+        );
+        assert!(ok.is_ok(), "valid Bearer token must still succeed: {ok:?}");
     }
 }

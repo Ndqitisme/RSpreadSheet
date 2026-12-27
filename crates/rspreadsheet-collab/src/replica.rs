@@ -306,6 +306,7 @@ pub struct SheetBaselineMeta {
     pub default_row_px: u16,
     pub default_col_px: u16,
     pub tables: Vec<TableDef>,
+    pub drawings: Vec<rspreadsheet_model::SheetDrawing>,
     pub page_setup: PageSetup,
     pub raw_ext_lst: Option<Vec<u8>>,
     pub extras: BTreeMap<(RowId, ColId), CellExtra>,
@@ -317,6 +318,7 @@ impl Default for SheetBaselineMeta {
             default_row_px: DEFAULT_ROW_HEIGHT_PX,
             default_col_px: DEFAULT_COL_WIDTH_PX,
             tables: Vec::new(),
+            drawings: Vec::new(),
             page_setup: PageSetup::default(),
             raw_ext_lst: None,
             extras: BTreeMap::new(),
@@ -324,12 +326,13 @@ impl Default for SheetBaselineMeta {
     }
 }
 
-/// Preserved workbook-level metadata (`date_system_1904`, `unknown_parts`).
+/// Preserved workbook-level metadata (`date_system_1904`, `unknown_parts`, `media`).
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct WorkbookBaseline {
     pub active_sheet: SheetId,
     pub date_system_1904: bool,
     pub unknown_parts: UnknownPartsStore,
+    pub media: rspreadsheet_model::MediaStore,
 }
 
 /// Total-ordered key wrapper around [`MergedRegion`] (`(top_row, left_col, bottom_row, right_col)`)
@@ -1570,6 +1573,7 @@ impl CrdtCoreState {
         let mut wb = Workbook::empty();
         wb.date_system_1904 = self.wb_baseline.date_system_1904;
         wb.unknown_parts = self.wb_baseline.unknown_parts.clone();
+        wb.media = self.wb_baseline.media.clone();
 
         // Collect live sheets (with deterministic survivor fallback) sorted by `(FracKey, SheetId)`.
         let live_sheets = self.effective_live_sheets();
@@ -1588,6 +1592,7 @@ impl CrdtCoreState {
             store.frozen_cols = sc.freeze.value.cols;
             store.auto_filter = sc.auto_filter.value.clone();
             store.tables = sc.baseline.tables.clone();
+            store.drawings = sc.baseline.drawings.clone();
             store.page_setup = sc.baseline.page_setup.clone();
             store.raw_ext_lst = sc.baseline.raw_ext_lst.clone();
 
@@ -1641,7 +1646,10 @@ impl CrdtCoreState {
                     let style_id = if let Some(cached) = style_cache[sid_idx] {
                         cached
                     } else {
-                        let interned = wb.styles.intern(self.pools.style_of(reg.style_id()).clone());
+                        let interned = wb
+                            .styles
+                            .try_intern(self.pools.style_of(reg.style_id()).clone())
+                            .unwrap_or(StyleId::DEFAULT);
                         style_cache[sid_idx] = Some(interned);
                         interned
                     };
@@ -1836,6 +1844,7 @@ pub struct CollabReplica {
     projection_deferrals: u32,
     projection_stale: bool,
     projection_epoch: u64,
+    incremental_rule_epoch: u64,
 }
 
 impl CollabReplica {
@@ -1859,6 +1868,7 @@ impl CollabReplica {
             projection_deferrals: 0,
             projection_stale: false,
             projection_epoch: 0,
+            incremental_rule_epoch: 0,
         }
     }
 
@@ -1897,6 +1907,20 @@ impl CollabReplica {
         &self.undo_mgr
     }
 
+    /// Returns `true` when `coord` holds a non-empty winning value or formula in CRDT state.
+    pub fn cell_has_content(&self, coord: CellCoord) -> bool {
+        self.state
+            .get_cell(coord)
+            .is_some_and(|reg| !reg.is_content_empty())
+    }
+
+    /// Monotonic counter incremented whenever a winning non-cell rule or filter operation
+    /// (`SetRecord` / `SetAutoFilter`) is applied incrementally without full rematerialization.
+    #[inline]
+    pub const fn incremental_rule_epoch(&self) -> u64 {
+        self.incremental_rule_epoch
+    }
+
     /// Returns the winning formula source string (e.g. `"=SUM(A1:A5)"`) stored on `coord`, if any.
     pub fn cell_formula(&self, coord: CellCoord) -> Option<&str> {
         let reg = self.state.get_cell(coord)?;
@@ -1914,6 +1938,27 @@ impl CollabReplica {
     /// Returns the replicated workbook-wide default cell style (`cellXfs[0]` / Normal font), if set.
     pub fn default_style(&self) -> Option<&CellStyle> {
         self.state.default_style.value.as_ref()
+    }
+
+    /// Re-attaches local workbook media and per-sheet drawings onto this replica's baseline after
+    /// an RSSN v2 snapshot round-trip (e.g. `set_collab_peer_id`), preserving them across edits.
+    pub fn restore_local_media_and_drawings(
+        &mut self,
+        wb: &mut Workbook,
+        media: rspreadsheet_model::MediaStore,
+        drawings: &[(SheetId, Vec<rspreadsheet_model::SheetDrawing>)],
+    ) {
+        let state = Arc::make_mut(&mut self.state);
+        state.wb_baseline.media = media.clone();
+        wb.media = media;
+        for (sid, list) in drawings {
+            if let Some(sc) = state.sheets.get_mut(sid) {
+                sc.baseline.drawings = list.clone();
+            }
+            if let Some(sh) = wb.sheet_mut(*sid) {
+                sh.drawings = list.clone();
+            }
+        }
     }
 
     /// Returns the current fractional position key of a live or tombstoned row on `sheet`.
@@ -1956,6 +2001,7 @@ impl CollabReplica {
                 active_sheet: wb.active_sheet,
                 date_system_1904: wb.date_system_1904,
                 unknown_parts: wb.unknown_parts.clone(),
+                media: wb.media.clone(),
             },
             ..Default::default()
         };
@@ -1993,6 +2039,7 @@ impl CollabReplica {
                     default_row_px: sheet_store.rows.default_size_px(),
                     default_col_px: sheet_store.cols.default_size_px(),
                     tables: sheet_store.tables.clone(),
+                    drawings: sheet_store.drawings.clone(),
                     page_setup: sheet_store.page_setup.clone(),
                     raw_ext_lst: sheet_store.raw_ext_lst.clone(),
                     extras: BTreeMap::new(),
@@ -3609,6 +3656,7 @@ impl CollabReplica {
         };
 
         let pre_survivor = self.state.survivor_sheet_id();
+        let oplog_start = self.oplog.len();
         let mut dirty = BTreeSet::new();
         let mut any_emitted = false;
         let mut relinks = Relinks::new();
@@ -3660,8 +3708,12 @@ impl CollabReplica {
         self.undo_mgr.relink_undo_targets(relinks);
         self.undo_mgr.push_to_redo(tx);
         if any_emitted {
-            *wb = self.state.materialize_workbook();
-            self.wb_canonicalized = true;
+            let applied_indices: Vec<usize> = (oplog_start..self.oplog.len()).collect();
+            if !self.try_apply_ops_incrementally(wb, &applied_indices) {
+                *wb = self.state.materialize_workbook();
+                self.wb_canonicalized = true;
+                self.projection_epoch += 1;
+            }
         }
         dirty.into_iter().collect()
     }
@@ -3702,6 +3754,7 @@ impl CollabReplica {
             }
         }
 
+        let oplog_start = self.oplog.len();
         let mut dirty = BTreeSet::new();
         let mut any_emitted = false;
         let mut relinks = Relinks::new();
@@ -3758,8 +3811,12 @@ impl CollabReplica {
         self.undo_mgr.relink_redo_targets(relinks);
         self.undo_mgr.push_restored_undo(tx);
         if any_emitted {
-            *wb = self.state.materialize_workbook();
-            self.wb_canonicalized = true;
+            let applied_indices: Vec<usize> = (oplog_start..self.oplog.len()).collect();
+            if !self.try_apply_ops_incrementally(wb, &applied_indices) {
+                *wb = self.state.materialize_workbook();
+                self.wb_canonicalized = true;
+                self.projection_epoch += 1;
+            }
         }
         dirty.into_iter().collect()
     }
@@ -3862,6 +3919,7 @@ impl CollabReplica {
         // 2. Apply unseen register ops idempotently, deferring compaction watermarks until all
         //    accompanying ops in the batch have been applied regardless of op permutation order.
         let mut dirty = BTreeSet::new();
+        let mut winning_ops: Vec<usize> = Vec::new();
         let mut any_applied = false;
         let mut deferred_watermarks: Vec<StateVector> = Vec::new();
         let has_boot = !self.bootstrap_watermark.is_empty();
@@ -3877,8 +3935,13 @@ impl CollabReplica {
             }
             self.observe_op_ids(&op);
             let cow = has_boot.then_some(&mut self.bootstrap_overwritten);
-            Arc::make_mut(&mut self.state).apply_op_with_boot_cow(&op, &mut dirty, cow);
+            let changed =
+                Arc::make_mut(&mut self.state).apply_op_with_boot_cow(&op, &mut dirty, cow);
+            let op_idx = self.oplog.len();
             self.oplog.push(op);
+            if changed {
+                winning_ops.push(op_idx);
+            }
             any_applied = true;
         }
 
@@ -3897,8 +3960,15 @@ impl CollabReplica {
 
         if any_applied || wb.sheets.is_empty() {
             self.bootstrapped = true;
-            *wb = self.state.materialize_workbook();
-            self.wb_canonicalized = true;
+            if wb.sheets.is_empty()
+                || !self.wb_canonicalized
+                || (!winning_ops.is_empty()
+                    && !self.try_apply_ops_incrementally(wb, &winning_ops))
+            {
+                *wb = self.state.materialize_workbook();
+                self.wb_canonicalized = true;
+                self.projection_epoch += 1;
+            }
         }
         Ok(dirty.into_iter().collect())
     }
@@ -4023,6 +4093,7 @@ impl CollabReplica {
 
         *wb = self.state.materialize_workbook();
         self.wb_canonicalized = true;
+        self.projection_epoch += 1;
         Ok(())
     }
 
@@ -4689,6 +4760,254 @@ impl CollabReplica {
         })
     }
 
+    /// Attempts to patch `wb` in place from the current winning CRDT registers in `self.state`
+    /// for a batch of purely non-structural winning ops (`op_indices` into `self.oplog`, used by
+    /// `undo`, `redo`, and `import_remote_delta`) without bumping `projection_epoch`.
+    ///
+    /// Only ops that actually won LWW (matching the current register's `(hlc, origin_op)`) are
+    /// patched so out-of-order LWW-losing ops never overwrite live formula handles, computed
+    /// values, or dynamic-array spill ghosts.
+    ///
+    /// Returns `false` (leaving `wb` completely untouched) if `wb` is uncanonicalized/empty, a
+    /// survivor sheet fallback is active, or any winning op touches structure (`Upsert*`,
+    /// `Set*Alive`, `Set*Pos`, `SetSheetName/Visible/TabColor`, `SetDefaultStyle`,
+    /// `SetMergeAlive`, `DefinedName`), or references a sheet/row/col not live in `wb`.
+    fn try_apply_ops_incrementally(&mut self, wb: &mut Workbook, op_indices: &[usize]) -> bool {
+        if !self.wb_canonicalized
+            || self.state.survivor_sheet_id().is_some()
+            || wb.sheets.is_empty()
+        {
+            return false;
+        }
+
+        // Phase 1: Validate ALL winning ops before mutating `wb` so fallback leaves `wb` untouched.
+        for &idx in op_indices {
+            let op = &self.oplog[idx];
+            match &op.payload {
+                OpPayload::SetCellContent { coord, .. }
+                | OpPayload::SetCellStyle { coord, .. }
+                | OpPayload::SetCellComment { coord, .. } => {
+                    let Some(store) = wb.sheet(coord.sheet) else {
+                        return false;
+                    };
+                    if !store.rows.contains(coord.row) || !store.cols.contains(coord.col) {
+                        return false;
+                    }
+                }
+                OpPayload::SetRowMetric { sheet, row, .. } => {
+                    let Some(store) = wb.sheet(*sheet) else {
+                        return false;
+                    };
+                    if !store.rows.contains(*row) {
+                        return false;
+                    }
+                    if !self
+                        .state
+                        .sheets
+                        .get(sheet)
+                        .and_then(|sc| sc.rows.get(row))
+                        .is_some_and(|e| e.alive.value)
+                    {
+                        return false;
+                    }
+                }
+                OpPayload::SetColMetric { sheet, col, .. } => {
+                    let Some(store) = wb.sheet(*sheet) else {
+                        return false;
+                    };
+                    if !store.cols.contains(*col) {
+                        return false;
+                    }
+                    if !self
+                        .state
+                        .sheets
+                        .get(sheet)
+                        .and_then(|sc| sc.cols.get(col))
+                        .is_some_and(|e| e.alive.value)
+                    {
+                        return false;
+                    }
+                }
+                OpPayload::SetSheetFreeze { sheet, .. }
+                | OpPayload::SetAutoFilter { sheet, .. } => {
+                    if wb.sheet(*sheet).is_none()
+                        || !self
+                            .state
+                            .sheets
+                            .get(sheet)
+                            .is_some_and(|sc| sc.alive.value)
+                    {
+                        return false;
+                    }
+                }
+                OpPayload::SetRecord { key, .. } => match key {
+                    RecordKey::Hyperlink(coord) => {
+                        let Some(store) = wb.sheet(coord.sheet) else {
+                            return false;
+                        };
+                        if !store.rows.contains(coord.row) || !store.cols.contains(coord.col) {
+                            return false;
+                        }
+                    }
+                    // DefinedName changes may invalidate arbitrary formula evaluations across the
+                    // workbook without populating `dirty` coords -> fall back to full recalc!
+                    RecordKey::DefinedName(..) => return false,
+                    _ => {}
+                },
+                OpPayload::CompactedWatermark { .. } => {}
+                _ => return false,
+            }
+        }
+
+        // Phase 2: Apply ONLY currently-winning LWW register values from `self.state` into `wb`.
+        let mut needs_project_rules = false;
+        let mut touched_non_cell_rules = false;
+        for &idx in op_indices {
+            let op = &self.oplog[idx];
+            match &op.payload {
+                OpPayload::SetCellContent { coord, .. } => {
+                    let Some(reg) = self.state.get_cell(*coord) else {
+                        continue;
+                    };
+                    if reg.content_hlc() != op.hlc || reg.content_op() != op.id {
+                        continue;
+                    }
+                    let val = self.state.pools.value_to_model(reg.content_value(), wb);
+                    if let Some(store) = wb.sheet_mut(coord.sheet) {
+                        let cur_style = store.get_style(coord.row, coord.col);
+                        store.set_cell(coord.row, coord.col, val, None, cur_style);
+                    }
+                }
+                OpPayload::SetCellStyle { coord, .. } => {
+                    let Some(reg) = self.state.get_cell(*coord) else {
+                        continue;
+                    };
+                    if reg.style_hlc() != op.hlc || reg.style_op() != op.id {
+                        continue;
+                    }
+                    let style = self.state.pools.style_of(reg.style_id()).clone();
+                    let style_id = wb.styles.try_intern(style).unwrap_or(StyleId::DEFAULT);
+                    if let Some(store) = wb.sheet_mut(coord.sheet) {
+                        store.set_style(coord.row, coord.col, style_id);
+                    }
+                }
+                OpPayload::SetCellComment { coord, .. } => {
+                    let Some(reg) = self
+                        .state
+                        .sheets
+                        .get(&coord.sheet)
+                        .and_then(|sc| sc.comments.get(&(coord.row, coord.col)))
+                    else {
+                        continue;
+                    };
+                    if reg.hlc != op.hlc || reg.origin_op != op.id {
+                        continue;
+                    }
+                    if let Some(store) = wb.sheet_mut(coord.sheet) {
+                        store.set_comment(coord.row, coord.col, reg.value.clone());
+                    }
+                }
+                OpPayload::SetRowMetric { sheet, row, .. } => {
+                    let Some(metric) = self
+                        .state
+                        .sheets
+                        .get(sheet)
+                        .and_then(|sc| sc.rows.get(row))
+                        .filter(|e| e.metric.hlc == op.hlc && e.metric.origin_op == op.id)
+                        .map(|e| e.metric.value)
+                    else {
+                        continue;
+                    };
+                    if let Some(store) = wb.sheet_mut(*sheet) {
+                        store.rows.set_metric(*row, metric);
+                    }
+                }
+                OpPayload::SetColMetric { sheet, col, .. } => {
+                    let Some(metric) = self
+                        .state
+                        .sheets
+                        .get(sheet)
+                        .and_then(|sc| sc.cols.get(col))
+                        .filter(|e| e.metric.hlc == op.hlc && e.metric.origin_op == op.id)
+                        .map(|e| e.metric.value)
+                    else {
+                        continue;
+                    };
+                    if let Some(store) = wb.sheet_mut(*sheet) {
+                        store.cols.set_metric(*col, metric);
+                    }
+                }
+                OpPayload::SetSheetFreeze { sheet, .. } => {
+                    let Some(freeze) = self
+                        .state
+                        .sheets
+                        .get(sheet)
+                        .filter(|sc| sc.freeze.hlc == op.hlc && sc.freeze.origin_op == op.id)
+                        .map(|sc| sc.freeze.value)
+                    else {
+                        continue;
+                    };
+                    if let Some(store) = wb.sheet_mut(*sheet) {
+                        store.frozen_rows = freeze.rows;
+                        store.frozen_cols = freeze.cols;
+                    }
+                }
+                OpPayload::SetAutoFilter { sheet, .. } => {
+                    let Some(filter) = self
+                        .state
+                        .sheets
+                        .get(sheet)
+                        .filter(|sc| {
+                            sc.auto_filter.hlc == op.hlc && sc.auto_filter.origin_op == op.id
+                        })
+                        .map(|sc| sc.auto_filter.value.clone())
+                    else {
+                        continue;
+                    };
+                    if let Some(store) = wb.sheet_mut(*sheet) {
+                        store.auto_filter = filter;
+                    }
+                    touched_non_cell_rules = true;
+                }
+                OpPayload::SetRecord { key, .. } => {
+                    if !self
+                        .state
+                        .records
+                        .get(key)
+                        .is_some_and(|reg| reg.hlc == op.hlc && reg.origin_op == op.id)
+                    {
+                        continue;
+                    }
+                    match key {
+                        RecordKey::Hyperlink(coord) => {
+                            if let Some(store) = wb.sheet_mut(coord.sheet) {
+                                store.set_hyperlink(
+                                    coord.row,
+                                    coord.col,
+                                    self.state.hyperlink(*coord),
+                                );
+                            }
+                        }
+                        _ => {
+                            needs_project_rules = true;
+                        }
+                    }
+                    touched_non_cell_rules = true;
+                }
+                OpPayload::CompactedWatermark { .. } => {}
+                _ => unreachable!("validated in phase 1"),
+            }
+        }
+
+        if needs_project_rules {
+            project_rules(&self.state.records, &self.state.sheets, wb);
+        }
+        if touched_non_cell_rules {
+            self.incremental_rule_epoch = self.incremental_rule_epoch.wrapping_add(1);
+        }
+        true
+    }
+
     fn try_apply_fast_wb_patch(
         &self,
         wb: &mut Workbook,
@@ -4729,7 +5048,7 @@ impl CollabReplica {
                 else {
                     return true;
                 };
-                let style_id = wb.styles.intern(style);
+                let style_id = wb.styles.try_intern(style).unwrap_or(StyleId::DEFAULT);
                 if let Some(store) = wb.sheet_mut(coord.sheet) {
                     store.set_style(coord.row, coord.col, style_id);
                 }
@@ -6539,4 +6858,179 @@ fn synthesize_ops_from_core(base: &CrdtCoreState, only_bootstrap: bool) -> Vec<C
     let mut ops: Vec<CrdtOp> = by_id.into_values().collect();
     ops.sort_by_key(|op| (op.hlc, op.id));
     ops
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::oplog::encode_rsop_delta;
+    use rspreadsheet_model::{CellStyle, SheetStore, StyleTable};
+
+    #[test]
+    fn style_table_overflow_never_panics_across_import_materialize_snapshot_and_local_patch() {
+        const TOTAL_STYLES: u32 = 65_600;
+        const COLS_PER_ROW: u32 = 100;
+        const ROWS_NEEDED: u32 = TOTAL_STYLES.div_ceil(COLS_PER_ROW);
+
+        let mut wb = Workbook::empty();
+        let sheet = SheetStore::with_dimensions(SheetId(0), "Sheet1", ROWS_NEEDED, COLS_PER_ROW);
+        assert!(wb.push_sheet(sheet).is_ok());
+
+        let mut replica = CollabReplica::new(1);
+        replica.bootstrap_from_workbook(&wb, 1_700_000_000_000);
+
+        let row_ids: Vec<RowId> = wb
+            .sheet(SheetId(0))
+            .expect("sheet 0")
+            .rows
+            .iter()
+            .map(|(_, id)| id)
+            .collect();
+        let col_ids: Vec<ColId> = wb
+            .sheet(SheetId(0))
+            .expect("sheet 0")
+            .cols
+            .iter()
+            .map(|(_, id)| id)
+            .collect();
+
+        // Build 65,600 distinct `SetCellStyle` ops (> StyleTable::MAX_CAPACITY = 65,536)
+        // in a single remote RSOP delta targeting 65,600 distinct cells.
+        let mut ops = Vec::with_capacity(TOTAL_STYLES as usize);
+        let remote_peer = 2u32;
+        for i in 0..TOTAL_STYLES {
+            let r = row_ids[(i / COLS_PER_ROW) as usize];
+            let c = col_ids[(i % COLS_PER_ROW) as usize];
+            let seq = u64::from(i) + 1;
+            let style = CellStyle {
+                fg_argb: Some(0xFF00_0000 | (i + 1)),
+                ..CellStyle::default()
+            };
+            ops.push(CrdtOp {
+                id: OpId::new(remote_peer, seq),
+                hlc: Hlc::new(
+                    1_700_000_001_000 + u64::from(i / 65_536),
+                    (i % 65_536) as u16,
+                    remote_peer,
+                ),
+                payload: OpPayload::SetCellStyle {
+                    coord: CellCoord::new(SheetId(0), r, c),
+                    style,
+                },
+            });
+        }
+        let encoded_delta = encode_rsop_delta(&ops);
+
+        // 1. `import_remote_delta` -> hits `try_apply_ops_incrementally` (`wb.styles.try_intern`).
+        let import_res = replica.import_remote_delta(&mut wb, &encoded_delta, 1_700_000_002_000);
+        assert!(
+            import_res.is_ok(),
+            "import_remote_delta must not panic or fail on >65,536 styles: {import_res:?}"
+        );
+        assert_eq!(wb.styles.len(), StyleTable::MAX_CAPACITY);
+
+        // Overflow cell falls back cleanly to `StyleId::DEFAULT`.
+        let last_r = row_ids[((TOTAL_STYLES - 1) / COLS_PER_ROW) as usize];
+        let last_c = col_ids[((TOTAL_STYLES - 1) % COLS_PER_ROW) as usize];
+        assert_eq!(
+            wb.sheet(SheetId(0)).expect("sheet 0").get_style(last_r, last_c),
+            StyleId::DEFAULT
+        );
+
+        // 2. `materialize_workbook` -> hits full materialization path (`wb.styles.try_intern`).
+        let mat_wb = replica.state.materialize_workbook();
+        assert_eq!(mat_wb.styles.len(), StyleTable::MAX_CAPACITY);
+        assert_eq!(
+            mat_wb
+                .sheet(SheetId(0))
+                .expect("sheet 0")
+                .get_style(last_r, last_c),
+            StyleId::DEFAULT
+        );
+
+        // 3. `export_compacted_snapshot` + `import_compacted_snapshot` -> full snapshot roundtrip.
+        let snap_bytes = replica.export_compacted_snapshot(&wb);
+        let mut wb_replayed = Workbook::empty();
+        let mut rep_replayed = CollabReplica::new(3);
+        let snap_res = rep_replayed.import_compacted_snapshot(&mut wb_replayed, &snap_bytes);
+        assert!(snap_res.is_ok(), "import_compacted_snapshot must succeed: {snap_res:?}");
+        assert_eq!(wb_replayed.styles.len(), StyleTable::MAX_CAPACITY);
+
+        // 4. `try_apply_local_mutation(SetStyle)` when `wb.styles` is already at MAX_CAPACITY
+        //    -> hits `FastWbPatch::SetStyle` (`wb.styles.try_intern`).
+        let overflow_local_style = CellStyle {
+            fg_argb: Some(0xFFEE_DDCC),
+            bold: true,
+            ..CellStyle::default()
+        };
+        let local_res = replica.try_apply_local_mutation(
+            &mut wb,
+            LocalMutation::SetStyle {
+                sheet: SheetId(0),
+                row: row_ids[0],
+                col: col_ids[0],
+                style: overflow_local_style,
+            },
+            1_700_000_003_000,
+        );
+        assert!(
+            local_res.is_ok(),
+            "local SetCellStyle at StyleTable::MAX_CAPACITY must not panic: {local_res:?}"
+        );
+        assert_eq!(wb.styles.len(), StyleTable::MAX_CAPACITY);
+        assert_eq!(
+            wb.sheet(SheetId(0))
+                .expect("sheet 0")
+                .get_style(row_ids[0], col_ids[0]),
+            StyleId::DEFAULT
+        );
+
+        // 5. Also verify 65,600 sequential distinct `SetCellStyle` ops targeting the SAME cell A1
+        //    across deltas (matching single-cell poisoning vector) never panics!
+        let mut wb_a1 = Workbook::empty();
+        assert!(
+            wb_a1
+                .push_sheet(SheetStore::with_dimensions(SheetId(0), "Sheet1", 4, 4))
+                .is_ok()
+        );
+        let mut rep_a1 = CollabReplica::new(1);
+        rep_a1.bootstrap_from_workbook(&wb_a1, 1_700_000_000_000);
+        let a1_r = wb_a1.sheet(SheetId(0)).expect("sheet 0").rows.id_at(0).expect("r0");
+        let a1_c = wb_a1.sheet(SheetId(0)).expect("sheet 0").cols.id_at(0).expect("c0");
+        let a1_coord = CellCoord::new(SheetId(0), a1_r, a1_c);
+
+        // Apply 1 op per delta in batches? Even sending 1-op deltas 65,600 times hits
+        // `try_apply_ops_incrementally` 65,600 times on A1! Keep it super fast with pre-allocated vec.
+        for i in 0..TOTAL_STYLES {
+            let seq = u64::from(i) + 1;
+            let op = CrdtOp {
+                id: OpId::new(remote_peer, seq),
+                hlc: Hlc::new(
+                    1_700_000_010_000 + u64::from(i / 65_536),
+                    (i % 65_536) as u16,
+                    remote_peer,
+                ),
+                payload: OpPayload::SetCellStyle {
+                    coord: a1_coord,
+                    style: CellStyle {
+                        bg_argb: Some(0xFF00_0000 | (i + 1)),
+                        ..CellStyle::default()
+                    },
+                },
+            };
+            let delta = encode_rsop_delta(&[op]);
+            assert!(
+                rep_a1
+                    .import_remote_delta(&mut wb_a1, &delta, 1_700_000_011_000)
+                    .is_ok()
+            );
+        }
+        assert_eq!(wb_a1.styles.len(), StyleTable::MAX_CAPACITY);
+        assert_eq!(
+            wb_a1.sheet(SheetId(0)).expect("sheet 0").get_style(a1_r, a1_c),
+            StyleId::DEFAULT
+        );
+        let mat_a1 = rep_a1.state.materialize_workbook();
+        assert!(mat_a1.styles.len() <= StyleTable::MAX_CAPACITY);
+    }
 }

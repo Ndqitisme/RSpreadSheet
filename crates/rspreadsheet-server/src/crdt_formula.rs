@@ -15,6 +15,7 @@ use rspreadsheet_collab::{
     AxisEntry, BOOTSTRAP_PEER_ID, CollabReplica, CompactedState, decode_compacted_state,
 };
 use rspreadsheet_locale::NumberCulture;
+use rspreadsheet_model::utf8::strip_ascii_prefix_ignore_case;
 use rspreadsheet_model::{
     CellError, CellValue, ColId, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, RowId, SheetId, SheetStore,
     StableAxisId, Workbook,
@@ -478,12 +479,12 @@ impl DecNodeOrCallee {
 
 fn strip_xlfn_xlws(mut s: &str) -> &str {
     loop {
-        if s.len() >= 6 && s[..6].eq_ignore_ascii_case("_xlfn.") {
-            s = &s[6..];
+        if let Some(rest) = strip_ascii_prefix_ignore_case(s, "_xlfn.") {
+            s = rest;
             continue;
         }
-        if s.len() >= 6 && s[..6].eq_ignore_ascii_case("_xlws.") {
-            s = &s[6..];
+        if let Some(rest) = strip_ascii_prefix_ignore_case(s, "_xlws.") {
+            s = rest;
             continue;
         }
         break;
@@ -1458,5 +1459,46 @@ impl<'a> ServerFormulaProjector<'a> {
             FormulaDialect::DisplayWithCulture(NumberCulture::EN_US),
             &NumberCulture::EN_US,
         )
+    }
+}
+
+#[cfg(test)]
+mod utf8_tests {
+    use super::*;
+
+    #[test]
+    fn crdt_formula_strip_xlfn_and_dynamic_array_check_never_panic_on_utf8() {
+        let samples = [
+            "中文名称测试",
+            "表格区域",
+            "Đơn_hàng_nhãn_mác",
+            "📊🚀🎯🔥",
+            "a中文名称测试",
+            "aĐơn_hàng",
+            "a📊🚀🎯",
+        ];
+
+        for sample in samples {
+            let bounds: Vec<usize> = sample
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain(std::iter::once(sample.len()))
+                .filter(|&len| len > 0)
+                .collect();
+            for &end in &bounds {
+                let name = &sample[..end];
+                assert_eq!(strip_xlfn_xlws(name), name);
+                assert_eq!(strip_xlfn_xlws(&format!("_XlFn._XlWs.{name}")), name);
+
+                // Encoded `\x1fRSF1:F<len>:<name>0;` reaching `ast_is_dynamic_array` -> `strip_xlfn_xlws`
+                // Previously panicked/aborted the release server when `name` was multi-byte UTF-8 >= 6 bytes!
+                let encoded = format!("{CRDT_FORMULA_PREFIX}F{}:{name}0;", name.len());
+                assert!(!is_encoded_crdt_dynamic_array_formula(&encoded));
+            }
+        }
+
+        // Standard dynamic array function still detected
+        let filter_encoded = format!("{CRDT_FORMULA_PREFIX}F18:_xlfn._xlws.FILTER0;");
+        assert!(is_encoded_crdt_dynamic_array_formula(&filter_encoded));
     }
 }

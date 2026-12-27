@@ -21,6 +21,7 @@ use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 pub mod auth;
 pub mod crdt_formula;
@@ -158,6 +159,7 @@ impl CollabServer {
         let local_addr = listener.local_addr()?;
 
         let sanitized_limits = config.rate_limits.sanitized();
+        let ws_tasks = TaskTracker::new();
         let app_state = ws::AppState {
             auth: Arc::clone(&auth),
             rooms: Arc::clone(&rooms),
@@ -167,6 +169,7 @@ impl CollabServer {
             ws_handshake_semaphore: Arc::new(Semaphore::new(
                 sanitized_limits.max_pending_handshakes,
             )),
+            ws_tasks: ws_tasks.clone(),
             shutdown_token: shutdown_token.clone(),
         };
 
@@ -212,6 +215,7 @@ impl CollabServer {
             local_addr,
             auth,
             rooms,
+            ws_tasks,
             shutdown_token,
             http_task: Some(http_task),
             autosave_task,
@@ -224,6 +228,7 @@ pub struct RunningServer {
     local_addr: SocketAddr,
     auth: Arc<AuthManager>,
     rooms: Arc<RoomManager>,
+    ws_tasks: TaskTracker,
     shutdown_token: CancellationToken,
     http_task: Option<JoinHandle<Result<(), ServerError>>>,
     autosave_task: Option<JoinHandle<()>>,
@@ -311,15 +316,26 @@ impl RunningServer {
         if let Some(autosave) = self.autosave_task.take() {
             let _ = autosave.await;
         }
+        let mut serve_err_opt: Option<ServerError> = None;
         if let Some(http) = self.http_task.take() {
             if let Ok(Ok(Err(serve_err))) =
                 tokio::time::timeout(Duration::from_secs(5), http).await
             {
-                // Still flush WAL + atomic save + release OS file locks before returning error!
-                let _ = self.rooms.flush_and_save_all(true).await;
-                self.rooms.close_all_wals().await;
-                return Err(serve_err);
+                serve_err_opt = Some(serve_err);
             }
+        }
+
+        // Stop tracking new WebSocket sessions and wait (with a bounded grace timeout) for all
+        // active WS tasks to finish sending `Close 1001`, complete any in-flight `handle_op_delta`,
+        // and clean up peers BEFORE final durability save & `close_all_wals()`.
+        self.ws_tasks.close();
+        let _ = tokio::time::timeout(Duration::from_secs(5), self.ws_tasks.wait()).await;
+
+        if let Some(serve_err) = serve_err_opt {
+            // Still flush WAL + atomic save + release OS file locks before returning error!
+            let _ = self.rooms.flush_and_save_all(true).await;
+            self.rooms.close_all_wals().await;
+            return Err(serve_err);
         }
 
         // Final guaranteed durability checkpoint: flush WALs + atomic save dirty/fixed `.xlsx` rooms,

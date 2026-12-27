@@ -407,6 +407,12 @@ impl WalFile {
         &self.path
     }
 
+    /// Returns `true` iff the underlying OS `.rswal` file handle is currently open.
+    #[inline]
+    pub const fn is_open(&self) -> bool {
+        self.file.is_some()
+    }
+
     /// Current byte size of the `.rswal` file on disk.
     #[inline]
     pub const fn current_len(&self) -> u64 {
@@ -528,16 +534,26 @@ impl WalFile {
 
     /// Explicitly flushes and syncs all WAL metadata and data to stable storage.
     pub fn flush_and_sync(&mut self) -> Result<(), StorageError> {
-        if let Some(ref mut file) = self.file {
-            file.flush()
-                .and_then(|()| file.sync_all())
-                .map_err(|e| StorageError::io(format!("failed to sync WAL {:?}", self.path), e))?;
-        }
+        let file = self.file.as_mut().ok_or_else(|| {
+            StorageError::io(
+                format!("WAL {:?} handle is closed", self.path),
+                std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "WAL file handle unavailable",
+                ),
+            )
+        })?;
+        file.flush()
+            .and_then(|()| file.sync_all())
+            .map_err(|e| StorageError::io(format!("failed to sync WAL {:?}", self.path), e))?;
         Ok(())
     }
 
     /// Flushes and closes the underlying OS file handle, releasing the exclusive `.rswal` lock.
     pub fn close(&mut self) -> Result<(), StorageError> {
+        if self.file.is_none() {
+            return Ok(());
+        }
         self.flush_and_sync()?;
         self.file = None;
         Ok(())

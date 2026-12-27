@@ -1624,7 +1624,7 @@ fn snapshot_preserves_comments_hyperlinks_page_setup_defined_names_and_unknown_p
     wb.set_defined_name(DefinedName::new("VungDuLieu", None, "'Kho hàng'!$A$1:$C$3"));
     wb.unknown_parts
         .raw_zip_entries
-        .insert("xl/charts/chart1.xml".to_owned(), b"<c:chartSpace/>".to_vec());
+        .insert("xl/charts/chart1.xml".to_owned(), b"<c:chartSpace/>".to_vec().into());
 
     let mut rep = CollabReplica::new(1);
     rep.bootstrap_from_workbook(&wb, 500);
@@ -3316,4 +3316,386 @@ fn regression_r2_deterministic_extras_bootstrap_cse_flag_and_default_style() {
         .unwrap();
     assert!(snap_peer.cell_is_cse_array(coord));
     assert_eq!(snap_peer.default_style(), Some(&arial));
+}
+
+#[test]
+fn round2_incremental_undo_redo_and_remote_delta_match_full_materialization() {
+    use rspreadsheet_collab::{
+        CollabReplica, FreezePanes, LocalMutation, Record, RecordKey,
+    };
+    use rspreadsheet_model::{
+        AutoFilterState, AxisMetric, CellComment, CellCoord, CellStyle, ColumnFilter,
+        ColumnFilterKind, ComparisonOperator, ConditionalFormatKind, ConditionalFormatRule,
+        DefinedName, DxfStyle, Hyperlink, MergedRegion, RuleId, StableRange,
+    };
+
+    let mut wb_a = Workbook::new();
+    let s0 = wb_a.sheets[0].id;
+    wb_a.sheets[0].ensure_grid_size(10, 6).unwrap();
+    let (r0, c0) = wb_a.sheets[0].cell_ids_at(0, 0).unwrap();
+    let (r1, c1) = wb_a.sheets[0].cell_ids_at(1, 1).unwrap();
+
+    let mut rep_a = CollabReplica::new(1);
+    rep_a.bootstrap_from_workbook(&wb_a, 100);
+    let mut wb_b = wb_a.clone();
+    let mut rep_b = CollabReplica::new(2);
+    rep_b.bootstrap_from_workbook(&wb_b, 100);
+
+    let epoch_a0 = rep_a.projection_epoch();
+    let epoch_b0 = rep_b.projection_epoch();
+
+    // Non-structural mutations across every supported op type.
+    let style = CellStyle {
+        bold: true,
+        bg_argb: Some(0xFFFF_EE00),
+        ..CellStyle::default()
+    };
+
+    let af = AutoFilterState {
+        range: StableRange::new(r0, c0, r1, c1),
+        column_filters: vec![ColumnFilter {
+            col: c0,
+            kind: ColumnFilterKind::Values {
+                allowed: std::collections::HashSet::from(["100".to_string()]),
+                dates: Vec::new(),
+                include_blanks: false,
+            },
+        }],
+        sort_specs: Vec::new(),
+    };
+    let cf = ConditionalFormatRule {
+        id: RuleId(7),
+        ranges: vec![StableRange::new(r0, c0, r1, c1)],
+        priority: 1,
+        stop_if_true: false,
+        kind: ConditionalFormatKind::CellValue {
+            operator: ComparisonOperator::GreaterThan,
+            formula1: "10".to_string(),
+            formula2: None,
+            style: DxfStyle {
+                bold: Some(true),
+                ..DxfStyle::default()
+            },
+        },
+    };
+    let link = Hyperlink {
+        target: "https://example.com".to_string(),
+        location: None,
+        tooltip: Some("Docs".to_string()),
+        display: None,
+    };
+
+    let sv_b0 = rep_b.encode_state_vector();
+    rep_a
+        .try_apply_local_mutation(&mut wb_a, LocalMutation::set_cell_value(s0, r0, c0, 123.0), 200)
+        .unwrap();
+    rep_a
+        .try_apply_local_mutation(
+            &mut wb_a,
+            LocalMutation::SetStyle {
+                sheet: s0,
+                row: r0,
+                col: c0,
+                style: style.clone(),
+            },
+            201,
+        )
+        .unwrap();
+    rep_a
+        .try_apply_local_mutation(
+            &mut wb_a,
+            LocalMutation::SetComment {
+                sheet: s0,
+                row: r0,
+                col: c0,
+                comment: Some(CellComment {
+                    author: "Alice".to_string(),
+                    text: "Check".to_string(),
+                    resolved: false,
+                }),
+            },
+            202,
+        )
+        .unwrap();
+    rep_a
+        .try_apply_local_mutation(
+            &mut wb_a,
+            LocalMutation::SetRowMetric {
+                sheet: s0,
+                row: r1,
+                metric: AxisMetric::explicit(45),
+            },
+            203,
+        )
+        .unwrap();
+    rep_a
+        .try_apply_local_mutation(
+            &mut wb_a,
+            LocalMutation::SetColMetric {
+                sheet: s0,
+                col: c1,
+                metric: AxisMetric::explicit(160),
+            },
+            204,
+        )
+        .unwrap();
+    rep_a
+        .try_apply_local_mutation(
+            &mut wb_a,
+            LocalMutation::SetFreeze {
+                sheet: s0,
+                freeze: FreezePanes { rows: 1, cols: 1 },
+            },
+            205,
+        )
+        .unwrap();
+    rep_a
+        .try_apply_local_mutation(
+            &mut wb_a,
+            LocalMutation::SetAutoFilter {
+                sheet: s0,
+                filter: Some(af),
+            },
+            206,
+        )
+        .unwrap();
+    rep_a
+        .try_apply_local_mutation(
+            &mut wb_a,
+            LocalMutation::SetRecord {
+                key: RecordKey::Hyperlink(CellCoord::new(s0, r0, c0)),
+                record: Some(Record::Hyperlink(link)),
+            },
+            207,
+        )
+        .unwrap();
+    rep_a
+        .try_apply_local_mutation(
+            &mut wb_a,
+            LocalMutation::SetRecord {
+                key: RecordKey::ConditionalFormat(s0, RuleId(7)),
+                record: Some(Record::ConditionalFormat(cf)),
+            },
+            208,
+        )
+        .unwrap();
+
+    // Remote delta import on peer B must stay incremental (ZERO projection_epoch bump)
+    // AND match full `materialize_workbook()`!
+    let delta = rep_a.export_delta_since(&sv_b0).unwrap();
+    rep_b.import_remote_delta(&mut wb_b, &delta, 210).unwrap();
+    assert_eq!(
+        rep_b.projection_epoch(),
+        epoch_b0,
+        "non-structural import_remote_delta must not bump projection_epoch"
+    );
+    let mat_b = rep_b.checkout_at(rep_b.current_hlc());
+    assert_eq!(wb_b.sheets[0].get_value(r0, c0), mat_b.sheets[0].get_value(r0, c0));
+    assert_eq!(
+        wb_b.styles.get(wb_b.sheets[0].get_style(r0, c0)),
+        mat_b.styles.get(mat_b.sheets[0].get_style(r0, c0))
+    );
+    assert_eq!(wb_b.sheets[0].get_comment(r0, c0), mat_b.sheets[0].get_comment(r0, c0));
+    assert_eq!(wb_b.sheets[0].rows.metric_of(r1), mat_b.sheets[0].rows.metric_of(r1));
+    assert_eq!(wb_b.sheets[0].cols.metric_of(c1), mat_b.sheets[0].cols.metric_of(c1));
+    assert_eq!(wb_b.sheets[0].frozen_rows, mat_b.sheets[0].frozen_rows);
+    assert_eq!(wb_b.sheets[0].frozen_cols, mat_b.sheets[0].frozen_cols);
+    assert_eq!(wb_b.sheets[0].auto_filter, mat_b.sheets[0].auto_filter);
+    assert_eq!(
+        wb_b.sheets[0].get_hyperlink(r0, c0),
+        mat_b.sheets[0].get_hyperlink(r0, c0)
+    );
+    assert_eq!(
+        wb_b.sheets[0].conditional_formats,
+        mat_b.sheets[0].conditional_formats
+    );
+
+    // Undo ALL 9 non-structural mutations on peer A -> projection_epoch stays unchanged and
+    // matches full materialization at every step!
+    for step in 0..9u64 {
+        rep_a.undo(&mut wb_a, 300 + step);
+        assert_eq!(
+            rep_a.projection_epoch(),
+            epoch_a0,
+            "non-structural undo #{step} must not bump projection_epoch"
+        );
+        let mat_a = rep_a.checkout_at(rep_a.current_hlc());
+        assert_eq!(wb_a.sheets[0].get_value(r0, c0), mat_a.sheets[0].get_value(r0, c0));
+        assert_eq!(wb_a.sheets[0].get_comment(r0, c0), mat_a.sheets[0].get_comment(r0, c0));
+        assert_eq!(wb_a.sheets[0].rows.metric_of(r1), mat_a.sheets[0].rows.metric_of(r1));
+        assert_eq!(wb_a.sheets[0].cols.metric_of(c1), mat_a.sheets[0].cols.metric_of(c1));
+        assert_eq!(wb_a.sheets[0].frozen_rows, mat_a.sheets[0].frozen_rows);
+        assert_eq!(wb_a.sheets[0].auto_filter, mat_a.sheets[0].auto_filter);
+        assert_eq!(
+            wb_a.sheets[0].conditional_formats,
+            mat_a.sheets[0].conditional_formats
+        );
+    }
+
+    // Redo ALL 9 non-structural mutations on peer A -> projection_epoch still unchanged!
+    for step in 0..9u64 {
+        rep_a.redo(&mut wb_a, 400 + step);
+        assert_eq!(
+            rep_a.projection_epoch(),
+            epoch_a0,
+            "non-structural redo #{step} must not bump projection_epoch"
+        );
+    }
+    let mat_a_redone = rep_a.checkout_at(rep_a.current_hlc());
+    assert_eq!(wb_a.sheets[0].get_value(r0, c0), mat_a_redone.sheets[0].get_value(r0, c0));
+    assert_eq!(
+        wb_a.sheets[0].conditional_formats,
+        mat_a_redone.sheets[0].conditional_formats
+    );
+
+    // Structural ops (`MergeCells`, `SetRecord(DefinedName)`, `InsertRows`) MUST fall back cleanly
+    // and bump `projection_epoch`.
+    let sv_b1 = rep_b.encode_state_vector();
+    rep_a
+        .try_apply_local_mutation(
+            &mut wb_a,
+            LocalMutation::AddMerge {
+                sheet: s0,
+                region: MergedRegion::new(r0, c0, r1, c1),
+            },
+            500,
+        )
+        .unwrap();
+    let d_merge = rep_a.export_delta_since(&sv_b1).unwrap();
+    rep_b.import_remote_delta(&mut wb_b, &d_merge, 505).unwrap();
+    assert!(
+        rep_b.projection_epoch() > epoch_b0,
+        "structural MergeCells delta must bump projection_epoch"
+    );
+
+    let ep_before_dn = rep_b.projection_epoch();
+    let sv_b2 = rep_b.encode_state_vector();
+    rep_a
+        .try_apply_local_mutation(
+            &mut wb_a,
+            LocalMutation::SetRecord {
+                key: RecordKey::DefinedName(None, "Tax".to_string()),
+                record: Some(Record::DefinedName(DefinedName::new("Tax", None, "0.1"))),
+            },
+            510,
+        )
+        .unwrap();
+    let d_dn = rep_a.export_delta_since(&sv_b2).unwrap();
+    rep_b.import_remote_delta(&mut wb_b, &d_dn, 515).unwrap();
+    assert!(
+        rep_b.projection_epoch() > ep_before_dn,
+        "DefinedName delta must bump projection_epoch for full recalc"
+    );
+}
+
+#[test]
+fn round3_lww_losing_set_cell_content_preserves_live_formula_and_spill_ghost() {
+    use rspreadsheet_model::{CellCoord, CellValue, FormulaId, StyleId};
+
+    let s0 = SheetId(0);
+    let mut wb_a = Workbook::empty();
+    wb_a.push_sheet(SheetStore::with_dimensions(s0, "Sheet1", 4, 4))
+        .unwrap();
+    let mut wb_b = wb_a.clone();
+
+    let mut rep_a = CollabReplica::new(1);
+    let mut rep_b = CollabReplica::new(2);
+    rep_a.bootstrap_from_workbook(&wb_a, 100);
+    rep_b.bootstrap_from_workbook(&wb_b, 100);
+    let sv0 = rep_a.encode_state_vector();
+
+    let r0 = wb_a.sheets[0].rows.id_at(0).unwrap();
+    let r1 = wb_a.sheets[0].rows.id_at(1).unwrap();
+    let c0 = wb_a.sheets[0].cols.id_at(0).unwrap();
+    let c1 = wb_a.sheets[0].cols.id_at(1).unwrap();
+
+    // Peer A sets A1 = formula "=1+2" (empty CRDT value, mirroring WorkbookEngine) at t=200
+    // and writes + clears A2 so A2 has winning CRDT Empty at t=210.
+    rep_a
+        .try_apply_local_mutation(
+            &mut wb_a,
+            LocalMutation::set_cell_formula(s0, r0, c0, "=1+2", CrdtValue::Empty),
+            200,
+        )
+        .unwrap();
+    rep_a
+        .try_apply_local_mutation(
+            &mut wb_a,
+            LocalMutation::set_cell_value(s0, r1, c0, 10.0),
+            205,
+        )
+        .unwrap();
+    rep_a
+        .try_apply_local_mutation(
+            &mut wb_a,
+            LocalMutation::set_cell_value(s0, r1, c0, CrdtValue::Empty),
+            210,
+        )
+        .unwrap();
+
+    // Attach live FormulaId + computed value on A1 and live spill ghost value on A2 in wb_a.
+    let fid = FormulaId(7);
+    wb_a.sheets[0].set_cell(r0, c0, CellValue::Number(3.0), Some(fid), StyleId::DEFAULT);
+    wb_a.sheets[0].set_value(r1, c0, CellValue::Number(2.0));
+    let epoch_before = rep_a.projection_epoch();
+
+    // Peer B (offline at older timestamps t=150..151) writes stale values to A1 and A2.
+    rep_b
+        .try_apply_local_mutation(
+            &mut wb_b,
+            LocalMutation::set_cell_value(s0, r0, c0, 999.0),
+            150,
+        )
+        .unwrap();
+    rep_b
+        .try_apply_local_mutation(
+            &mut wb_b,
+            LocalMutation::set_cell_value(s0, r1, c0, 888.0),
+            151,
+        )
+        .unwrap();
+    let stale_only_delta = rep_b.export_delta_since(&sv0).unwrap();
+
+    // Importing stale-only losing ops must NOT touch wb_a[A1] (formula/value) or wb_a[A2] (ghost).
+    let dirty1 = rep_a
+        .import_remote_delta(&mut wb_a, &stale_only_delta, 250)
+        .unwrap();
+    assert!(dirty1.is_empty());
+    assert_eq!(rep_a.projection_epoch(), epoch_before);
+    assert_eq!(wb_a.sheets[0].get_formula(r0, c0), Some(fid));
+    assert_eq!(wb_a.sheets[0].get_value(r0, c0), CellValue::Number(3.0));
+    assert_eq!(wb_a.sheets[0].get_value(r1, c0), CellValue::Number(2.0));
+
+    // Now test a MIXED delta from Peer C containing BOTH an older losing op on A1 (t=160)
+    // and a newer winning op on B1 (t=260).
+    let mut wb_c = Workbook::empty();
+    wb_c.push_sheet(SheetStore::with_dimensions(s0, "Sheet1", 4, 4))
+        .unwrap();
+    let mut rep_c = CollabReplica::new(3);
+    rep_c.bootstrap_from_workbook(&wb_c, 100);
+    rep_c
+        .try_apply_local_mutation(
+            &mut wb_c,
+            LocalMutation::set_cell_value(s0, r0, c0, 777.0),
+            160,
+        )
+        .unwrap();
+    rep_c
+        .try_apply_local_mutation(
+            &mut wb_c,
+            LocalMutation::set_cell_value(s0, r0, c1, 42.0),
+            260,
+        )
+        .unwrap();
+    let mixed_delta = rep_c.export_delta_since(&sv0).unwrap();
+
+    let dirty2 = rep_a
+        .import_remote_delta(&mut wb_a, &mixed_delta, 270)
+        .unwrap();
+    assert_eq!(dirty2, vec![CellCoord::new(s0, r0, c1)]);
+    assert_eq!(rep_a.projection_epoch(), epoch_before);
+    assert_eq!(wb_a.sheets[0].get_formula(r0, c0), Some(fid));
+    assert_eq!(wb_a.sheets[0].get_value(r0, c0), CellValue::Number(3.0));
+    assert_eq!(wb_a.sheets[0].get_value(r1, c0), CellValue::Number(2.0));
+    assert_eq!(wb_a.sheets[0].get_value(r0, c1), CellValue::Number(42.0));
 }

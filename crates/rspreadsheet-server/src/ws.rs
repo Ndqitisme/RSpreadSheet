@@ -15,7 +15,7 @@
 
 use std::future::poll_fn;
 use std::io::{self, Read, Write};
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
@@ -41,6 +41,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use tungstenite::Error as WsError;
 use tungstenite::handshake::derive_accept_key;
 use tungstenite::protocol::frame::coding::CloseCode;
@@ -141,6 +142,7 @@ pub(crate) struct AppState {
     pub rate_limits: RateLimitConfig,
     pub ws_conn_semaphore: Arc<Semaphore>,
     pub ws_handshake_semaphore: Arc<Semaphore>,
+    pub ws_tasks: TaskTracker,
     pub shutdown_token: CancellationToken,
 }
 
@@ -586,6 +588,161 @@ fn validate_ws_upgrade_headers(method: &Method, headers: &HeaderMap) -> Result<S
     Ok(derive_accept_key(sec_key.as_bytes()))
 }
 
+fn parse_authority_host_port(authority: &str) -> Option<(&str, Option<u16>)> {
+    if authority.is_empty()
+        || authority
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#'))
+    {
+        return None;
+    }
+    if authority.starts_with('[') {
+        let close = authority.find(']')?;
+        if close <= 1 {
+            return None;
+        }
+        let host = &authority[..=close];
+        let rest = &authority[close + 1..];
+        if rest.is_empty() {
+            return Some((host, None));
+        }
+        let port_str = rest.strip_prefix(':')?;
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let port = port_str.parse::<u16>().ok()?;
+        if port == 0 {
+            return None;
+        }
+        return Some((host, Some(port)));
+    }
+
+    match authority.split_once(':') {
+        None => {
+            if authority.contains('[') || authority.contains(']') {
+                return None;
+            }
+            Some((authority, None))
+        }
+        Some((host, port_str)) => {
+            if host.is_empty()
+                || host.contains('[')
+                || host.contains(']')
+                || port_str.is_empty()
+                || !port_str.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            let port = port_str.parse::<u16>().ok()?;
+            if port == 0 {
+                return None;
+            }
+            Some((host, Some(port)))
+        }
+    }
+}
+
+fn is_loopback_origin_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]"
+}
+
+fn is_ip_literal_host(host: &str) -> bool {
+    if host.parse::<Ipv4Addr>().is_ok() {
+        return true;
+    }
+    host.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .is_some_and(|inner| inner.parse::<Ipv6Addr>().is_ok())
+}
+
+fn effective_http_port(scheme: &str, explicit: Option<u16>) -> u16 {
+    explicit.unwrap_or_else(|| if scheme.eq_ignore_ascii_case("https") { 443 } else { 80 })
+}
+
+fn is_ws_origin_allowed(headers: &HeaderMap, allow_anonymous: bool) -> bool {
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let Some(first_origin) = origins.next() else {
+        // Non-browser WebSocket clients (Rust `tokio-tungstenite`, Node `ws`/`e2e/node`, CLI)
+        // omit the `Origin` header per RFC 6455.
+        return true;
+    };
+    if origins.next().is_some() {
+        // Reject duplicate `Origin` headers (header smuggling).
+        return false;
+    }
+    let Ok(raw_origin) = first_origin.to_str() else {
+        return false;
+    };
+    let origin = raw_origin.trim();
+    if origin.is_empty() || origin.eq_ignore_ascii_case("null") {
+        return false;
+    }
+
+    let Some((scheme, authority)) = origin.split_once("://") else {
+        return false;
+    };
+    let Some((origin_host, origin_port)) = parse_authority_host_port(authority) else {
+        return false;
+    };
+
+    // 1. Embedded Desktop WebView custom protocol origins (`rspreadsheet://localhost` on
+    //    macOS/Linux and `http(s)://rspreadsheet.localhost` mapped by Windows WebView2).
+    if scheme.eq_ignore_ascii_case("rspreadsheet") {
+        return origin_host.eq_ignore_ascii_case("localhost") && origin_port.is_none();
+    }
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
+        return false;
+    }
+    if origin_host.eq_ignore_ascii_case("rspreadsheet.localhost") && origin_port.is_none() {
+        return true;
+    }
+
+    // 2. Local loopback origins (`http(s)://127.0.0.1[:port]`, `localhost`, `[::1]`).
+    if is_loopback_origin_host(origin_host) {
+        return true;
+    }
+
+    // 3. Same-host origin matching the HTTP `Host` header (colleague LAN browser or reverse proxy).
+    let Some((req_host, req_port)) = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .and_then(parse_authority_host_port)
+    else {
+        return false;
+    };
+
+    if !origin_host.eq_ignore_ascii_case(req_host) {
+        return false;
+    }
+
+    let origin_eff_port = effective_http_port(scheme, origin_port);
+    let exact_port_match = match req_port {
+        Some(rp) => rp == origin_eff_port,
+        None => origin_port.is_none() || origin_eff_port == 80 || origin_eff_port == 443,
+    };
+    if exact_port_match {
+        return true;
+    }
+
+    // For raw IP literals on the same LAN host (immune to DNS rebinding), allow a companion
+    // local UI port when the server requires authentication (strict port match when anonymous).
+    !allow_anonymous && is_ip_literal_host(req_host)
+}
+
+fn validate_ws_origin(headers: &HeaderMap, allow_anonymous: bool) -> Result<(), Response> {
+    if is_ws_origin_allowed(headers, allow_anonymous) {
+        Ok(())
+    } else {
+        Err(json_error_response(
+            StatusCode::FORBIDDEN,
+            "ORIGIN_NOT_ALLOWED",
+            rsws_error_code::AUTH_FAILED,
+            "Cross-origin WebSocket upgrade rejected: untrusted Origin header.".to_string(),
+        ))
+    }
+}
+
 fn upgrade_rsws_websocket(
     state: AppState,
     peer_addr: SocketAddr,
@@ -593,7 +750,24 @@ fn upgrade_rsws_websocket(
     query: AuthQueryParams,
     mut request: Request<Body>,
 ) -> Response {
-    // 1. Check per-IP brute-force lockout & validate any HTTP header/query credential FIRST (#6).
+    // 0. Reject new upgrades immediately once graceful shutdown has begun.
+    if state.shutdown_token.is_cancelled() || state.ws_tasks.is_closed() {
+        return json_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SERVER_SHUTTING_DOWN",
+            rsws_error_code::SERVER_BUSY,
+            "Collaboration server is shutting down; please reconnect shortly.".to_string(),
+        );
+    }
+
+    // 1. Validate browser `Origin` header BEFORE auth/brute-force accounting so untrusted
+    //    cross-origin web tabs can neither hijack `allow_anonymous` servers (CSWSH) nor lock out
+    //    `127.0.0.1` via cross-origin credential probes.
+    if let Err(resp) = validate_ws_origin(request.headers(), state.auth.config().allow_anonymous) {
+        return resp;
+    }
+
+    // 2. Check per-IP brute-force lockout & validate any HTTP header/query credential FIRST (#6).
     let now_ms = unix_now_ms();
     let http_cred = extract_http_credential(request.headers(), query.credential());
     if let Err(denial) = state.auth.verify_room_access(
@@ -607,7 +781,7 @@ fn upgrade_rsws_websocket(
         return auth_denial_http_response(&denial);
     }
 
-    // 2. Validate RFC 6455 HTTP/1.1 upgrade headers.
+    // 3. Validate RFC 6455 HTTP/1.1 upgrade headers.
     let accept_key = match validate_ws_upgrade_headers(request.method(), request.headers()) {
         Ok(k) => k,
         Err(resp) => return resp,
@@ -621,7 +795,7 @@ fn upgrade_rsws_websocket(
         );
     };
 
-    // 3. Enforce global connection & pre-auth handshake Semaphores (#6 DoS protection).
+    // 4. Enforce global connection & pre-auth handshake Semaphores (#6 DoS protection).
     let Ok(conn_permit) = Arc::clone(&state.ws_conn_semaphore).try_acquire_owned() else {
         return json_error_response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -651,10 +825,16 @@ fn upgrade_rsws_websocket(
         .min(MAX_RSWS_FRAME_BYTES.saturating_add(TRANSPORT_OOM_GUARD_HEADROOM_BYTES));
 
     let on_upgrade = hyper::upgrade::on(&mut request);
-    tokio::spawn(async move {
+    let ws_tasks = state.ws_tasks.clone();
+    ws_tasks.spawn(async move {
         let _conn_guard: OwnedSemaphorePermit = conn_permit;
-        let Ok(upgraded) = on_upgrade.await else {
-            return;
+        let upgraded = tokio::select! {
+            biased;
+            () = state.shutdown_token.cancelled() => return,
+            res = on_upgrade => match res {
+                Ok(io) => io,
+                Err(_) => return,
+            },
         };
         let socket =
             ServerWsSocket::from_raw_pre_auth(TokioIo::new(upgraded), pre_auth_transport_cap);
@@ -775,7 +955,11 @@ async fn run_rsws_connection<S: AsyncRead + AsyncWrite + Unpin>(
     let hello_frame = tokio::select! {
         biased;
         () = state.shutdown_token.cancelled() => {
-            let _ = send_close_frame(&mut socket, 1001, "Server shutting down").await;
+            let _ = timeout(
+                Duration::from_millis(500),
+                send_close_frame(&mut socket, 1001, "Server shutting down"),
+            )
+            .await;
             return;
         }
         res = timeout(
@@ -867,6 +1051,15 @@ async fn run_rsws_connection<S: AsyncRead + AsyncWrite + Unpin>(
     // to the full post-auth `max_frame_bytes` ceiling (`<= 16 MiB`).
     let _ = handshake_permit.take();
     socket.promote_post_auth_limits(post_auth_transport_cap);
+
+    if state.shutdown_token.is_cancelled() {
+        let _ = timeout(
+            Duration::from_millis(500),
+            send_close_frame(&mut socket, 1001, "Server shutting down"),
+        )
+        .await;
+        return;
+    }
 
     // Open or join target room (`#7`: `ReadOnly` viewers can join existing rooms on RAM/disk,
     // NEVER auto-create empty rooms). Retry once if the room handle raced with idle eviction.
@@ -992,7 +1185,11 @@ async fn run_rsws_connection<S: AsyncRead + AsyncWrite + Unpin>(
             biased;
 
             () = state.shutdown_token.cancelled() => {
-                let _ = send_close_frame(&mut socket, 1001, "Server shutting down").await;
+                let _ = timeout(
+                    Duration::from_millis(500),
+                    send_close_frame(&mut socket, 1001, "Server shutting down"),
+                )
+                .await;
                 break;
             }
 
@@ -1424,4 +1621,129 @@ fn json_error_response(
         message,
     };
     (status, security_headers(), Json(body)).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers_with(host: Option<&str>, origins: &[&str]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        if let Some(h) = host {
+            if let Ok(v) = HeaderValue::from_str(h) {
+                map.insert(header::HOST, v);
+            }
+        }
+        for o in origins {
+            if let Ok(v) = HeaderValue::from_str(o) {
+                map.append(header::ORIGIN, v);
+            }
+        }
+        map
+    }
+
+    #[test]
+    fn ws_origin_policy_allows_non_browser_desktop_loopback_and_same_host_lan() {
+        // Non-browser client (no Origin header)
+        assert!(is_ws_origin_allowed(&headers_with(Some("127.0.0.1:8787"), &[]), true));
+        assert!(is_ws_origin_allowed(&headers_with(Some("127.0.0.1:8787"), &[]), false));
+
+        // Desktop WebView custom protocol origins (macOS/Linux + Windows WebView2)
+        assert!(is_ws_origin_allowed(
+            &headers_with(Some("127.0.0.1:54321"), &["rspreadsheet://localhost"]),
+            true
+        ));
+        assert!(is_ws_origin_allowed(
+            &headers_with(Some("127.0.0.1:54321"), &["http://rspreadsheet.localhost"]),
+            true
+        ));
+        assert!(is_ws_origin_allowed(
+            &headers_with(Some("127.0.0.1:54321"), &["https://rspreadsheet.localhost"]),
+            false
+        ));
+
+        // Loopback browser origins
+        for orig in [
+            "http://127.0.0.1",
+            "http://127.0.0.1:4173",
+            "https://127.0.0.1:8443",
+            "http://localhost",
+            "http://localhost:5173",
+            "http://[::1]:8787",
+        ] {
+            assert!(
+                is_ws_origin_allowed(&headers_with(Some("192.168.1.50:8787"), &[orig]), true),
+                "expected loopback origin {orig} to be allowed"
+            );
+        }
+
+        // Exact same-origin LAN & reverse-proxied origins
+        assert!(is_ws_origin_allowed(
+            &headers_with(Some("192.168.1.50:8787"), &["http://192.168.1.50:8787"]),
+            true
+        ));
+        assert!(is_ws_origin_allowed(
+            &headers_with(Some("sheets.corp.local"), &["https://sheets.corp.local"]),
+            true
+        ));
+        assert!(is_ws_origin_allowed(
+            &headers_with(Some("sheets.corp.local:443"), &["https://sheets.corp.local"]),
+            true
+        ));
+
+        // Same-host LAN IP on companion port allowed when authenticated, rejected when anonymous
+        assert!(is_ws_origin_allowed(
+            &headers_with(Some("192.168.1.50:8787"), &["http://192.168.1.50:4173"]),
+            false
+        ));
+        assert!(!is_ws_origin_allowed(
+            &headers_with(Some("192.168.1.50:8787"), &["http://192.168.1.50:4173"]),
+            true
+        ));
+    }
+
+    #[test]
+    fn ws_origin_policy_rejects_untrusted_spoofed_null_and_smuggled_origins() {
+        for bad in [
+            "https://evil.example",
+            "http://attacker.com:8787",
+            "http://192.168.1.99:8787",
+            "http://localhost.evil.com",
+            "http://127.0.0.1.evil.com",
+            "http://evil.localhost",
+            "http://localhost@evil.com",
+            "http://localhost:8787/path",
+            "http://localhost:0",
+            "rspreadsheet://evil.com",
+            "rspreadsheet://localhost:8080",
+            "null",
+            "file://",
+            "javascript:alert(1)",
+            "",
+        ] {
+            assert!(
+                !is_ws_origin_allowed(&headers_with(Some("127.0.0.1:8787"), &[bad]), false),
+                "expected bad origin {bad:?} to be rejected (auth)"
+            );
+            assert!(
+                !is_ws_origin_allowed(&headers_with(Some("127.0.0.1:8787"), &[bad]), true),
+                "expected bad origin {bad:?} to be rejected (anon)"
+            );
+        }
+
+        // Duplicate Origin header smuggling
+        assert!(!is_ws_origin_allowed(
+            &headers_with(
+                Some("127.0.0.1:8787"),
+                &["http://localhost", "https://evil.example"]
+            ),
+            false
+        ));
+
+        // Cross-port DNS rebinding on non-IP domain
+        assert!(!is_ws_origin_allowed(
+            &headers_with(Some("evil.example:8787"), &["http://evil.example"]),
+            false
+        ));
+    }
 }

@@ -301,7 +301,7 @@ fn create_seed_workbook_with_formula_and_unknown_part() -> Workbook {
     }
     wb.unknown_parts.raw_zip_entries.insert(
         "customXml/item1.xml".to_string(),
-        b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><enterpriseMeta dept=\"finance\"/>".to_vec(),
+        std::sync::Arc::from(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><enterpriseMeta dept=\"finance\"/>".as_slice()),
     );
     wb
 }
@@ -936,10 +936,15 @@ async fn test_two_clients_concurrent_edits_row_inserts_ack_and_idempotent_reconn
         Some(6),
         "duplicate InsertRows replay must NEVER duplicate rows"
     );
-    // `wb_b` was edited in place, so its strings are interned in edit order. Its contents must match
-    // cell by cell, and its CRDT state must project to the same workbook bit for bit.
+    // Both `wb_a` (incremental `import_remote_delta`) and `wb_b` (in-place local edits) intern
+    // strings in edit order. Their contents must match cell by cell across A, B, and the server,
+    // and their CRDT states must project to the exact same canonical workbook bit for bit.
     assert_eq!(visible_cells(&wb_a), visible_cells(&wb_b));
-    assert_eq!(wb_a, rep_b.checkout_at(rep_b.current_hlc()));
+    assert_eq!(visible_cells(&wb_a), visible_cells(&wb_srv_after));
+    assert_eq!(
+        rep_a.checkout_at(rep_a.current_hlc()),
+        rep_b.checkout_at(rep_b.current_hlc())
+    );
     assert_eq!(wb_a.sheets, wb_srv_after.sheets);
     assert_eq!(wb_a.strings, wb_srv_after.strings);
     assert_eq!(wb_a.styles, wb_srv_after.styles);

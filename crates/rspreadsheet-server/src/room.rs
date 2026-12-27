@@ -3,7 +3,7 @@
 //! Concurrency & lock-order invariant (`may-chu-du-lieu.md` §2 — zero deadlocks):
 //! - Lock order is a strict one-way DAG:
 //!   `per_room_loading_mutex` -> `RoomHandle::save_mutex` -> `RoomHandle::inner` ->
-//!   `RoomManager::registry` (short-lived synchronous leaf lock, NEVER held across I/O or `.await`).
+//!   `RoomHandle::peers` / `RoomManager::registry` (short-lived synchronous leaf locks, NEVER held across I/O or `.await`).
 //! - All heavy disk/CPU operations (`.xlsx` ZIP read/write, `.rswal` recovery, `fsync`, compaction
 //!   renames) run inside `tokio::task::spawn_blocking` so `/health` and sibling rooms respond
 //!   instantly without ever stalling Tokio async worker threads.
@@ -14,7 +14,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -27,6 +27,7 @@ use rspreadsheet_collab::{
     encode_compacted_state, encode_rsws_frame_with_options,
 };
 use rspreadsheet_locale::NumberCulture;
+use rspreadsheet_model::utf8::{prefix_at_most_bytes, strip_ascii_prefix_ignore_case};
 use rspreadsheet_model::{
     BorderEdge, BorderStyle, CellBorders, CellCoord, CellStyle, CellValue, ColId, FormulaId,
     HorizontalAlign, MAX_PEER_ID, RowId, SheetId, SheetStore, StyleId, UnderlineStyle,
@@ -226,6 +227,84 @@ struct LivePeerEntry {
     tx: mpsc::Sender<Vec<u8>>,
 }
 
+/// Ephemeral connected-peer registry & presence broadcast hub decoupled from [`RoomState`] so
+/// cursor/presence broadcasts and disconnects NEVER block behind WAL `fsync` or compaction!
+struct PeerHub {
+    live_peers: BTreeMap<u32, LivePeerEntry>,
+    max_peers: usize,
+    codec_opts: RswsCodecOptions,
+}
+
+impl PeerHub {
+    fn new(max_peers: usize, codec_opts: RswsCodecOptions) -> Self {
+        Self {
+            live_peers: BTreeMap::new(),
+            max_peers,
+            codec_opts,
+        }
+    }
+
+    fn next_color_slot(&self) -> u8 {
+        let taken: Vec<u8> = self.live_peers.values().map(|p| p.color_slot).collect();
+        (0..=MAX_COLOR_SLOT)
+            .find(|slot| !taken.contains(slot))
+            .unwrap_or((taken.len() % (usize::from(MAX_COLOR_SLOT) + 1)) as u8)
+    }
+
+    fn broadcast_encoded(
+        &mut self,
+        except_peer: Option<u32>,
+        frame_bytes: &[u8],
+        ephemeral: bool,
+        active_peer_count: &AtomicUsize,
+    ) {
+        let mut evicted_peers = Vec::new();
+        for (&pid, entry) in &self.live_peers {
+            if Some(pid) == except_peer {
+                continue;
+            }
+            match entry.tx.try_send(frame_bytes.to_vec()) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    evicted_peers.push(pid);
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    if !ephemeral {
+                        // Never silently drop a committed OP_DELTA for a stalled peer (`MC5`):
+                        // evicting closes `outbound_rx` so `ws.rs` signals `SERVER_BUSY` and
+                        // forces a clean `StateVector` reconnect catch-up.
+                        evicted_peers.push(pid);
+                    }
+                }
+            }
+        }
+        if !evicted_peers.is_empty() {
+            let mut leave_frames = Vec::new();
+            for stale_pid in evicted_peers {
+                if let Some(removed) = self.live_peers.remove(&stale_pid) {
+                    if let Ok(leave_bytes) = encode_rsws_frame_with_options(
+                        &RswsFrame::PresenceUpdate(PresenceUpdateFrame {
+                            presence: removed.presence,
+                            leaving: true,
+                        }),
+                        self.codec_opts,
+                    ) {
+                        leave_frames.push((stale_pid, leave_bytes));
+                    }
+                }
+            }
+            active_peer_count.store(self.live_peers.len(), Ordering::Release);
+            for (stale_pid, leave_bytes) in leave_frames {
+                for (&pid, entry) in &self.live_peers {
+                    if pid != stale_pid {
+                        let _ = entry.tx.try_send(leave_bytes.clone());
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct RoomState {
     room_id: String,
     data_dir: PathBuf,
@@ -233,6 +312,7 @@ struct RoomState {
     wb: Workbook,
     replica: CollabReplica,
     wal: Option<WalFile>,
+    storage_limits: StorageLimits,
     formula_coords: HashSet<CellCoord>,
     dynamic_array_coords: HashSet<CellCoord>,
     wal_is_clean_snapshot: bool,
@@ -241,11 +321,11 @@ struct RoomState {
     max_frame_bytes: usize,
     auto_compact_oplog_threshold: usize,
     auto_compact_wal_bytes: u64,
-    live_peers: BTreeMap<u32, LivePeerEntry>,
     dirty_since_save: bool,
     mutation_gen: u64,
-    last_activity_ms: u64,
+    initial_activity_ms: u64,
     evicted: bool,
+    closed: bool,
     recovered_wal_records: usize,
     truncated_wal_tail_bytes: u64,
 }
@@ -407,6 +487,7 @@ impl RoomState {
             wb,
             replica,
             wal: Some(wal),
+            storage_limits,
             formula_coords,
             dynamic_array_coords,
             wal_is_clean_snapshot,
@@ -415,11 +496,11 @@ impl RoomState {
             max_frame_bytes,
             auto_compact_oplog_threshold,
             auto_compact_wal_bytes,
-            live_peers: BTreeMap::new(),
             dirty_since_save,
             mutation_gen: 0,
-            last_activity_ms: now_ms,
+            initial_activity_ms: now_ms,
             evicted: false,
+            closed: false,
             recovered_wal_records,
             truncated_wal_tail_bytes,
         })
@@ -435,6 +516,92 @@ impl RoomState {
                 ),
             )
         })
+    }
+
+    fn wal_path(&self) -> PathBuf {
+        self.data_dir.join(format!("{}.rswal", self.room_id))
+    }
+
+    /// Runs a blocking WAL operation on Tokio's blocking pool while ensuring `self.wal` is NEVER
+    /// silently lost or left dirty after a task panic or `JoinError`:
+    /// - Panics inside `op` are caught with `catch_unwind`, dropping the potentially half-written
+    ///   `WalFile` immediately and reopening via `WalFile::open_or_recover` so any partial tail
+    ///   bytes are truncated cleanly before the next write.
+    /// - If `spawn_blocking` itself fails with `JoinError` (e.g. task aborted), attempts to reopen
+    ///   the `.rswal` file unless the room is evicted, restoring `self.wal` before returning the error.
+    async fn run_wal_blocking<F>(
+        &mut self,
+        now_ms: u64,
+        op_label: &'static str,
+        op: F,
+    ) -> Result<(), StorageError>
+    where
+        F: FnOnce(&mut WalFile) -> Result<(), StorageError> + Send + 'static,
+    {
+        if self.evicted || self.closed {
+            return Err(StorageError::io(
+                "WAL handle is unavailable",
+                std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "room WAL handle is closed",
+                ),
+            ));
+        }
+        if self.wal.as_ref().is_none_or(|w| !w.is_open()) {
+            self.try_reopen_wal(now_ms).await;
+        }
+        let mut wal = self.take_wal()?;
+        let join = tokio::task::spawn_blocking(move || {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| op(&mut wal))) {
+                Ok(inner) => (Some(wal), inner),
+                Err(_) => {
+                    // Drop the potentially half-written handle so OS buffers/locks close before
+                    // `try_reopen_wal` runs `WalFile::open_or_recover` to truncate partial tails.
+                    drop(wal);
+                    (
+                        None,
+                        Err(StorageError::io(
+                            format!("{op_label} panicked inside blocking task"),
+                            std::io::Error::other("WAL blocking operation panicked"),
+                        )),
+                    )
+                }
+            }
+        })
+        .await;
+
+        match join {
+            Ok((Some(returned_wal), res)) => {
+                self.wal = Some(returned_wal);
+                res
+            }
+            Ok((None, res)) => {
+                if !self.evicted && !self.closed {
+                    self.try_reopen_wal(now_ms).await;
+                }
+                res
+            }
+            Err(join_err) => {
+                if !self.evicted && !self.closed {
+                    self.try_reopen_wal(now_ms).await;
+                }
+                Err(StorageError::io(
+                    format!("{op_label} task aborted"),
+                    std::io::Error::other(join_err.to_string()),
+                ))
+            }
+        }
+    }
+
+    async fn try_reopen_wal(&mut self, now_ms: u64) {
+        let wal_path = self.wal_path();
+        let limits = self.storage_limits;
+        if let Ok(Ok((reopened, _))) =
+            tokio::task::spawn_blocking(move || WalFile::open_or_recover(&wal_path, limits, now_ms))
+                .await
+        {
+            self.wal = Some(reopened);
+        }
     }
 
     fn wal_current_len(&self) -> u64 {
@@ -460,88 +627,38 @@ impl RoomState {
         false
     }
 
-    fn allocate_peer_slot(&mut self) -> Result<(u32, u8), ServerError> {
-        if self.live_peers.len() >= self.max_peers {
-            return Err(ServerError::CapacityExceeded(format!(
-                "room {:?} has reached maximum capacity of {} peers",
-                self.room_id, self.max_peers
-            )));
-        }
+    fn allocate_peer_id(&mut self) -> Result<u32, ServerError> {
+        self.allocate_peer_id_with_rng(|buf| {
+            getrandom::fill(buf).map_err(|e| {
+                ServerError::Crypto(format!("OS CSPRNG failed while assigning a peer id: {e}"))
+            })
+        })
+    }
 
+    fn allocate_peer_id_with_rng<F>(&mut self, mut fill_random: F) -> Result<u32, ServerError>
+    where
+        F: FnMut(&mut [u8; 4]) -> Result<(), ServerError>,
+    {
         // Drawn at random: someone who joined and was cut off before sending a change is not on
         // record after a restart, and must not find their id in the hands of another person.
-        let peer_id = loop {
+        const MAX_RANDOM_ATTEMPTS: usize = 1024;
+        for _ in 0..MAX_RANDOM_ATTEMPTS {
             let mut bytes = [0u8; 4];
-            getrandom::fill(&mut bytes).map_err(|e| {
-                ServerError::Crypto(format!("OS CSPRNG failed while assigning a peer id: {e}"))
-            })?;
+            fill_random(&mut bytes)?;
             let id = u32::from_le_bytes(bytes) & MAX_PEER_ID;
             if id != BOOTSTRAP_PEER_ID && self.used_peer_ids.insert(id) {
-                break id;
+                return Ok(id);
             }
-        };
-        let taken: Vec<u8> = self.live_peers.values().map(|p| p.color_slot).collect();
-        let color_slot = (0..=MAX_COLOR_SLOT)
-            .find(|slot| !taken.contains(slot))
-            .unwrap_or((taken.len() % (usize::from(MAX_COLOR_SLOT) + 1)) as u8);
-        Ok((peer_id, color_slot))
+        }
+        Err(ServerError::CapacityExceeded(format!(
+            "room {:?} failed to allocate an unused peer id after {MAX_RANDOM_ATTEMPTS} attempts",
+            self.room_id
+        )))
     }
 
     fn codec_options(&self) -> RswsCodecOptions {
         RswsCodecOptions {
             max_frame_bytes: Some(self.max_frame_bytes),
-        }
-    }
-
-    fn broadcast_encoded(
-        &mut self,
-        except_peer: Option<u32>,
-        frame_bytes: &[u8],
-        ephemeral: bool,
-    ) {
-        let mut evicted_peers = Vec::new();
-        for (&pid, entry) in &self.live_peers {
-            if Some(pid) == except_peer {
-                continue;
-            }
-            match entry.tx.try_send(frame_bytes.to_vec()) {
-                Ok(()) => {}
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    evicted_peers.push(pid);
-                }
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    if !ephemeral {
-                        // Never silently drop a committed OP_DELTA for a stalled peer (`MC5`):
-                        // evicting closes `outbound_rx` so `ws.rs` signals `SERVER_BUSY` and
-                        // forces a clean `StateVector` reconnect catch-up.
-                        evicted_peers.push(pid);
-                    }
-                }
-            }
-        }
-        if !evicted_peers.is_empty() {
-            let codec_opts = self.codec_options();
-            let mut leave_frames = Vec::new();
-            for stale_pid in evicted_peers {
-                if let Some(removed) = self.live_peers.remove(&stale_pid) {
-                    if let Ok(leave_bytes) = encode_rsws_frame_with_options(
-                        &RswsFrame::PresenceUpdate(PresenceUpdateFrame {
-                            presence: removed.presence,
-                            leaving: true,
-                        }),
-                        codec_opts,
-                    ) {
-                        leave_frames.push((stale_pid, leave_bytes));
-                    }
-                }
-            }
-            for (stale_pid, leave_bytes) in leave_frames {
-                for (&pid, entry) in &self.live_peers {
-                    if pid != stale_pid {
-                        let _ = entry.tx.try_send(leave_bytes.clone());
-                    }
-                }
-            }
         }
     }
 
@@ -870,7 +987,7 @@ fn sync_formula_coords_from_compacted_state(
 }
 
 fn find_raw_entry_key_ci(
-    entries: &BTreeMap<String, Vec<u8>>,
+    entries: &BTreeMap<String, Arc<[u8]>>,
     target: &str,
 ) -> Option<String> {
     if entries.contains_key(target) {
@@ -1026,7 +1143,7 @@ fn update_roundtrip_meta_xf0_style_id(
                     };
                     unknown_parts
                         .raw_zip_entries
-                        .insert(key, updated.into_bytes());
+                        .insert(key, Arc::from(updated.into_bytes()));
                     return;
                 }
             }
@@ -1036,7 +1153,7 @@ fn update_roundtrip_meta_xf0_style_id(
     let fallback_xml = format!("<roundtripMeta xf0StyleId=\"{sid_str}\"/>");
     unknown_parts.raw_zip_entries.insert(
         ROUNDTRIP_META_SIDECAR_PATH.to_owned(),
-        fallback_xml.into_bytes(),
+        Arc::from(fallback_xml.into_bytes()),
     );
 }
 
@@ -1045,14 +1162,9 @@ fn write_opt_str(out: &mut Vec<u8>, s: &Option<String>) {
         None => out.push(0),
         Some(val) => {
             out.push(1);
-            let bytes = val.as_bytes();
-            let capped = bytes.len().min(MAX_SIDECAR_STR_BYTES);
-            let valid_len = match std::str::from_utf8(&bytes[..capped]) {
-                Ok(_) => capped,
-                Err(e) => e.valid_up_to(),
-            };
-            out.extend_from_slice(&(valid_len as u32).to_le_bytes());
-            out.extend_from_slice(&bytes[..valid_len]);
+            let truncated = prefix_at_most_bytes(val, MAX_SIDECAR_STR_BYTES);
+            out.extend_from_slice(&(truncated.len() as u32).to_le_bytes());
+            out.extend_from_slice(truncated.as_bytes());
         }
     }
 }
@@ -1313,7 +1425,7 @@ fn capture_xf0_style_sidecar(wb: &mut Workbook) {
     let encoded = encode_cell_style_sidecar(&real_xf0_style);
     wb.unknown_parts
         .raw_zip_entries
-        .insert(SERVER_XF0_STYLE_SIDECAR_PATH.to_owned(), encoded);
+        .insert(SERVER_XF0_STYLE_SIDECAR_PATH.to_owned(), Arc::from(encoded));
 }
 
 /// Re-interns the preserved `cellXfs[0]` [`CellStyle`] into `export_wb.styles` and updates
@@ -1424,7 +1536,7 @@ fn sync_dynamic_array_coords_to_sidecar(
         }
         unknown_parts.raw_zip_entries.insert(
             existing_key,
-            encode_dyn_array_coords_sidecar(&live_coords),
+            Arc::from(encode_dyn_array_coords_sidecar(&live_coords)),
         );
         return;
     }
@@ -1432,7 +1544,7 @@ fn sync_dynamic_array_coords_to_sidecar(
     if !live_coords.is_empty() {
         unknown_parts.raw_zip_entries.insert(
             SERVER_DYN_ARRAYS_SIDECAR_PATH.to_owned(),
-            encode_dyn_array_coords_sidecar(&live_coords),
+            Arc::from(encode_dyn_array_coords_sidecar(&live_coords)),
         );
     }
 }
@@ -1576,15 +1688,14 @@ fn strip_balanced_outer_parens(mut s: &str) -> &str {
     }
 }
 
-fn strip_xlfn_xlws_prefixes(ident: &str) -> &str {
-    let mut s = ident;
+fn strip_xlfn_xlws_prefixes(mut s: &str) -> &str {
     loop {
-        if s.len() >= 6 && s[..6].eq_ignore_ascii_case("_xlfn.") {
-            s = &s[6..];
+        if let Some(rest) = strip_ascii_prefix_ignore_case(s, "_xlfn.") {
+            s = rest;
             continue;
         }
-        if s.len() >= 6 && s[..6].eq_ignore_ascii_case("_xlws.") {
-            s = &s[6..];
+        if let Some(rest) = strip_ascii_prefix_ignore_case(s, "_xlws.") {
+            s = rest;
             continue;
         }
         break;
@@ -1823,7 +1934,9 @@ pub struct RoomHandle {
     room_id: String,
     save_mutex: Arc<Mutex<()>>,
     inner: Arc<Mutex<RoomState>>,
+    peers: Arc<StdMutex<PeerHub>>,
     active_peer_count: Arc<AtomicUsize>,
+    last_activity_ms: Arc<AtomicU64>,
     evicted_flag: Arc<AtomicBool>,
 }
 
@@ -1838,14 +1951,31 @@ impl std::fmt::Debug for RoomHandle {
 impl RoomHandle {
     fn from_state(state: RoomState) -> Self {
         let room_id = state.room_id.clone();
-        let peers = state.live_peers.len();
+        let max_peers = state.max_peers;
+        let codec_opts = state.codec_options();
+        let initial_activity_ms = state.initial_activity_ms;
         Self {
             room_id,
             save_mutex: Arc::new(Mutex::new(())),
             inner: Arc::new(Mutex::new(state)),
-            active_peer_count: Arc::new(AtomicUsize::new(peers)),
+            peers: Arc::new(StdMutex::new(PeerHub::new(max_peers, codec_opts))),
+            active_peer_count: Arc::new(AtomicUsize::new(0)),
+            last_activity_ms: Arc::new(AtomicU64::new(initial_activity_ms)),
             evicted_flag: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    #[inline]
+    fn lock_peers(&self) -> std::sync::MutexGuard<'_, PeerHub> {
+        match self.peers.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        }
+    }
+
+    #[inline]
+    fn touch_activity(&self, ts_ms: u64) {
+        self.last_activity_ms.store(ts_ms, Ordering::Release);
     }
 
     /// Room identifier (`[a-zA-Z0-9_-]{1,64}`).
@@ -1867,9 +1997,10 @@ impl RoomHandle {
     /// Returns a diagnostic snapshot of room metrics (`active_peers`, `sheet_count`, `wal_bytes`).
     pub async fn info_snapshot(&self) -> RoomInfoSnapshot {
         let guard = self.inner.lock().await;
+        let active_peers = self.lock_peers().live_peers.len();
         RoomInfoSnapshot {
             room_id: guard.room_id.clone(),
-            active_peers: guard.live_peers.len(),
+            active_peers,
             sheet_count: guard.wb.sheets.len(),
             oplog_len: guard.replica.oplog_len(),
             wal_bytes: guard.wal_current_len(),
@@ -1903,8 +2034,8 @@ impl RoomHandle {
     /// blocking pool without holding the room mutex across ZIP compression.
     pub async fn export_xlsx_bytes(&self) -> Result<Vec<u8>, ServerError> {
         let (export_wb, formula_src, xf0_override) = {
-            let mut guard = self.inner.lock().await;
-            guard.last_activity_ms = unix_now_ms();
+            let guard = self.inner.lock().await;
+            self.touch_activity(unix_now_ms());
             let (wb, src) = guard.build_export_workbook();
             let xf0 = guard.replica.default_style().cloned();
             (wb, src, xf0)
@@ -1931,11 +2062,22 @@ impl RoomHandle {
         display_name: Option<String>,
     ) -> Result<JoinedPeerSession, ServerError> {
         let mut guard = self.inner.lock().await;
-        if guard.evicted {
+        if guard.evicted || guard.closed {
             return Err(ServerError::RoomNotFound(guard.room_id.clone()));
         }
-        guard.last_activity_ms = unix_now_ms();
+        self.touch_activity(unix_now_ms());
         let codec_opts = guard.codec_options();
+
+        // Check peer capacity early under the short-lived `peers` leaf lock before exporting deltas.
+        {
+            let hub = self.lock_peers();
+            if hub.live_peers.len() >= hub.max_peers {
+                return Err(ServerError::CapacityExceeded(format!(
+                    "room {:?} has reached maximum capacity of {} peers",
+                    guard.room_id, hub.max_peers
+                )));
+            }
+        }
 
         // A large workbook follows the welcome in further deltas.
         let max_delta = MAX_CATCH_UP_DELTA_BYTES.min(guard.max_frame_bytes / 2);
@@ -1943,30 +2085,8 @@ impl RoomHandle {
         let mut deltas = deltas.into_iter();
         let missing_delta = deltas.next().unwrap_or_default();
 
-        let (peer_id, color_slot) = guard.allocate_peer_slot()?;
-        let active_peers: Vec<RswsPeerPresence> = guard
-            .live_peers
-            .values()
-            .map(|p| p.presence.clone())
-            .collect();
-
-        let default_name = format!("Peer {peer_id}");
-        let clean_name = sanitize_display_name(display_name.as_deref(), &default_name);
+        let peer_id = guard.allocate_peer_id()?;
         let active_sheet: SheetId = guard.wb.active_sheet;
-        let initial_presence =
-            RswsPeerPresence::new(peer_id, clean_name, color_slot, active_sheet);
-
-        let welcome_frame = ServerWelcomeFrame {
-            assigned_peer_id: peer_id,
-            color_slot,
-            missing_delta,
-            active_peers,
-        };
-        let welcome_bytes = encode_rsws_frame_with_options(
-            &RswsFrame::ServerWelcome(welcome_frame.clone()),
-            codec_opts,
-        )?;
-
         let (tx, rx) = mpsc::channel(PEER_OUTBOUND_QUEUE_CAPACITY + deltas.len());
         for delta in deltas {
             let frame = OpDeltaFrame { delta, origin_peer_id: None, client_seq: None };
@@ -1974,29 +2094,68 @@ impl RoomHandle {
             // The queue was made large enough for them.
             let _ = tx.try_send(bytes);
         }
-        guard.live_peers.insert(
-            peer_id,
-            LivePeerEntry {
-                peer_id,
-                color_slot,
-                role,
-                presence: initial_presence.clone(),
-                tx,
-            },
-        );
-        self.active_peer_count
-            .store(guard.live_peers.len(), Ordering::Release);
 
-        // Notify existing colleagues that this peer joined the room.
-        if let Ok(join_presence_bytes) = encode_rsws_frame_with_options(
-            &RswsFrame::PresenceUpdate(PresenceUpdateFrame {
-                presence: initial_presence,
-                leaving: false,
-            }),
-            codec_opts,
-        ) {
-            guard.broadcast_encoded(Some(peer_id), &join_presence_bytes, true);
-        }
+        let (color_slot, welcome_frame, welcome_bytes) = {
+            let mut hub = self.lock_peers();
+            if hub.live_peers.len() >= hub.max_peers {
+                return Err(ServerError::CapacityExceeded(format!(
+                    "room {:?} has reached maximum capacity of {} peers",
+                    guard.room_id, hub.max_peers
+                )));
+            }
+            let color_slot = hub.next_color_slot();
+            let active_peers: Vec<RswsPeerPresence> = hub
+                .live_peers
+                .values()
+                .map(|p| p.presence.clone())
+                .collect();
+
+            let default_name = format!("Peer {peer_id}");
+            let clean_name = sanitize_display_name(display_name.as_deref(), &default_name);
+            let initial_presence =
+                RswsPeerPresence::new(peer_id, clean_name, color_slot, active_sheet);
+
+            let welcome_frame = ServerWelcomeFrame {
+                assigned_peer_id: peer_id,
+                color_slot,
+                missing_delta,
+                active_peers,
+            };
+            let welcome_bytes = encode_rsws_frame_with_options(
+                &RswsFrame::ServerWelcome(welcome_frame.clone()),
+                codec_opts,
+            )?;
+
+            hub.live_peers.insert(
+                peer_id,
+                LivePeerEntry {
+                    peer_id,
+                    color_slot,
+                    role,
+                    presence: initial_presence.clone(),
+                    tx,
+                },
+            );
+            self.active_peer_count
+                .store(hub.live_peers.len(), Ordering::Release);
+
+            // Notify existing colleagues that this peer joined the room.
+            if let Ok(join_presence_bytes) = encode_rsws_frame_with_options(
+                &RswsFrame::PresenceUpdate(PresenceUpdateFrame {
+                    presence: initial_presence,
+                    leaving: false,
+                }),
+                codec_opts,
+            ) {
+                hub.broadcast_encoded(
+                    Some(peer_id),
+                    &join_presence_bytes,
+                    true,
+                    &self.active_peer_count,
+                );
+            }
+            (color_slot, welcome_frame, welcome_bytes)
+        };
 
         Ok(JoinedPeerSession {
             peer_id,
@@ -2015,141 +2174,141 @@ impl RoomHandle {
     /// 3. Appends & `fsync`s `.rswal` on Tokio's blocking pool **BEFORE** applying the delta to
     ///    the in-memory CRDT replica / `Workbook` (if WAL I/O fails, RAM stays completely clean
     ///    so a subsequent client retry applies, persists, and broadcasts 100%).
-    /// 4. Broadcasts newly applied deltas to live peers and triggers background WAL compaction
-    ///    when configured thresholds are reached.
+    /// 4. Broadcasts newly applied deltas to live peers via the decoupled peer hub and triggers
+    ///    background WAL compaction when configured thresholds are reached.
     pub async fn handle_op_delta(
         &self,
         peer_id: u32,
         frame: OpDeltaFrame,
         now_ms: u64,
     ) -> Result<Vec<u8>, OpDeltaReject> {
-        let mut guard = self.inner.lock().await;
-
-        let Some(peer_entry) = guard.live_peers.get(&peer_id) else {
-            return Err(OpDeltaReject::SessionGone);
-        };
-        if !peer_entry.role.can_write() {
-            return Err(OpDeltaReject::ForbiddenWrite);
+        {
+            let hub = self.lock_peers();
+            let Some(peer_entry) = hub.live_peers.get(&peer_id) else {
+                return Err(OpDeltaReject::SessionGone);
+            };
+            if !peer_entry.role.can_write() {
+                return Err(OpDeltaReject::ForbiddenWrite);
+            }
         }
 
-        let codec_opts = guard.codec_options();
+        let (ack_bytes, bcast_bytes_opt) = {
+            let mut guard = self.inner.lock().await;
+            if guard.evicted || guard.closed {
+                return Err(OpDeltaReject::SessionGone);
+            }
+            let codec_opts = guard.codec_options();
 
-        // 1. Decode and strictly validate all incoming CRDT ops before touching WAL or RAM.
-        let incoming_ops = decode_rsop_delta(&frame.delta)
-            .map_err(|e| OpDeltaReject::MalformedDelta(e.to_string()))?;
+            // 1. Decode and strictly validate all incoming CRDT ops before touching WAL or RAM.
+            let incoming_ops = decode_rsop_delta(&frame.delta)
+                .map_err(|e| OpDeltaReject::MalformedDelta(e.to_string()))?;
 
-        let sv_before = StateVector::decode(&guard.replica.encode_state_vector())
-            .map_err(|e| OpDeltaReject::MalformedDelta(e.to_string()))?;
+            let sv_before = StateVector::decode(&guard.replica.encode_state_vector())
+                .map_err(|e| OpDeltaReject::MalformedDelta(e.to_string()))?;
 
-        validate_client_delta_ops(
-            &incoming_ops,
-            &sv_before,
-            guard.replica.current_hlc(),
-            now_ms,
-        )
-        .map_err(OpDeltaReject::MalformedDelta)?;
+            validate_client_delta_ops(
+                &incoming_ops,
+                &sv_before,
+                guard.replica.current_hlc(),
+                now_ms,
+            )
+            .map_err(OpDeltaReject::MalformedDelta)?;
 
-        let has_unseen_ops = incoming_ops.iter().any(|op| !sv_before.has_seen(op.id));
+            let has_unseen_ops = incoming_ops.iter().any(|op| !sv_before.has_seen(op.id));
 
-        if has_unseen_ops {
-            // 2. WRITE-AHEAD LOG FIRST: persist and `fsync` to `.rswal` BEFORE mutating RAM!
-            let data_dir = guard.data_dir.clone();
-            let delta_for_wal = frame.delta.clone();
-            let mut wal = guard.take_wal().map_err(OpDeltaReject::Storage)?;
-            let (returned_wal, wal_res) = tokio::task::spawn_blocking(move || {
-                let res = wal
-                    .check_can_append(Some(&data_dir), delta_for_wal.len())
-                    .and_then(|()| {
-                        wal.append_and_sync(WalRecordKind::RsopDelta, &delta_for_wal, now_ms)
-                    });
-                (wal, res)
-            })
-            .await
-            .map_err(|e| {
-                OpDeltaReject::Storage(StorageError::io(
-                    "blocking WAL write task aborted",
-                    std::io::Error::other(e.to_string()),
-                ))
-            })?;
-            guard.wal = Some(returned_wal);
-            wal_res.map_err(OpDeltaReject::Storage)?;
+            if has_unseen_ops {
+                // 2. WRITE-AHEAD LOG FIRST: persist and `fsync` to `.rswal` BEFORE mutating RAM!
+                let data_dir = guard.data_dir.clone();
+                let delta_for_wal = frame.delta.clone();
+                guard
+                    .run_wal_blocking(now_ms, "blocking WAL write", move |wal| {
+                        wal.check_can_append(Some(&data_dir), delta_for_wal.len())?;
+                        wal.append_and_sync(WalRecordKind::RsopDelta, &delta_for_wal, now_ms)?;
+                        Ok(())
+                    })
+                    .await
+                    .map_err(OpDeltaReject::Storage)?;
 
-            // 3. Apply validated delta to in-memory CRDT replica & `Workbook` only AFTER WAL fsync.
-            {
-                let RoomState {
-                    ref mut replica,
-                    ref mut wb,
-                    ref mut formula_coords,
-                    ref mut dynamic_array_coords,
-                    ref mut wal_is_clean_snapshot,
-                    ref mut used_peer_ids,
-                    ref mut dirty_since_save,
-                    ref mut mutation_gen,
-                    ref mut last_activity_ms,
-                    ..
-                } = *guard;
+                // 3. Apply validated delta to in-memory CRDT replica & `Workbook` only AFTER WAL fsync.
+                {
+                    let RoomState {
+                        ref mut replica,
+                        ref mut wb,
+                        ref mut formula_coords,
+                        ref mut dynamic_array_coords,
+                        ref mut wal_is_clean_snapshot,
+                        ref mut used_peer_ids,
+                        ref mut dirty_since_save,
+                        ref mut mutation_gen,
+                        ..
+                    } = *guard;
 
-                replica
-                    .import_remote_delta(wb, &frame.delta, now_ms)
-                    .map_err(|e| OpDeltaReject::MalformedDelta(e.to_string()))?;
+                    replica
+                        .import_remote_delta(wb, &frame.delta, now_ms)
+                        .map_err(|e| OpDeltaReject::MalformedDelta(e.to_string()))?;
 
-                for op in &incoming_ops {
-                    if (1..=MAX_PEER_ID).contains(&op.id.peer_id) {
-                        used_peer_ids.insert(op.id.peer_id);
+                    for op in &incoming_ops {
+                        if (1..=MAX_PEER_ID).contains(&op.id.peer_id) {
+                            used_peer_ids.insert(op.id.peer_id);
+                        }
                     }
+                    sync_formula_coords_after_delta(
+                        replica,
+                        &incoming_ops,
+                        formula_coords,
+                        dynamic_array_coords,
+                    );
+                    *wal_is_clean_snapshot = false;
+                    *dirty_since_save = true;
+                    *mutation_gen = mutation_gen.wrapping_add(1);
                 }
-                sync_formula_coords_after_delta(
-                    replica,
-                    &incoming_ops,
-                    formula_coords,
-                    dynamic_array_coords,
-                );
-                *wal_is_clean_snapshot = false;
-                *dirty_since_save = true;
-                *mutation_gen = mutation_gen.wrapping_add(1);
-                *last_activity_ms = now_ms;
+                self.touch_activity(now_ms);
+            } else {
+                // 100% duplicate replay of an already-committed delta: ensure WAL is synced before ACK.
+                guard
+                    .run_wal_blocking(now_ms, "blocking WAL sync", WalFile::flush_and_sync)
+                    .await
+                    .map_err(OpDeltaReject::Storage)?;
+                self.touch_activity(now_ms);
             }
-        } else {
-            // 100% duplicate replay of an already-committed delta: ensure WAL is synced before ACK.
-            let mut wal = guard.take_wal().map_err(OpDeltaReject::Storage)?;
-            let (returned_wal, sync_res) = tokio::task::spawn_blocking(move || {
-                let res = wal.flush_and_sync();
-                (wal, res)
-            })
-            .await
-            .map_err(|e| {
-                OpDeltaReject::Storage(StorageError::io(
-                    "blocking WAL sync task aborted",
-                    std::io::Error::other(e.to_string()),
-                ))
-            })?;
-            guard.wal = Some(returned_wal);
-            sync_res.map_err(OpDeltaReject::Storage)?;
-            guard.last_activity_ms = now_ms;
-        }
 
-        let ack_frame = RswsFrame::AckCheckpoint(AckCheckpointFrame {
-            state_vector: guard.replica.encode_state_vector(),
-            server_timestamp_ms: Some(now_ms),
-            acked_client_seq: frame.client_seq,
-        });
-        let ack_bytes = encode_rsws_frame_with_options(&ack_frame, codec_opts)
-            .map_err(|e| OpDeltaReject::FrameTooLarge(e.to_string()))?;
-
-        if has_unseen_ops {
-            let broadcast_frame = RswsFrame::OpDelta(OpDeltaFrame {
-                delta: frame.delta,
-                origin_peer_id: Some(peer_id),
-                client_seq: None,
+            let ack_frame = RswsFrame::AckCheckpoint(AckCheckpointFrame {
+                state_vector: guard.replica.encode_state_vector(),
+                server_timestamp_ms: Some(now_ms),
+                acked_client_seq: frame.client_seq,
             });
-            if let Ok(bcast_bytes) = encode_rsws_frame_with_options(&broadcast_frame, codec_opts) {
-                guard.broadcast_encoded(Some(peer_id), &bcast_bytes, false);
-            }
+            let ack_bytes = encode_rsws_frame_with_options(&ack_frame, codec_opts)
+                .map_err(|e| OpDeltaReject::FrameTooLarge(e.to_string()))?;
 
-            // 4. Automatic WAL & op-log compaction when configured thresholds are reached (#10).
-            if guard.should_auto_compact() {
-                let _ = compact_room_state_locked(&mut guard, now_ms).await;
-            }
+            let bcast_bytes_opt = if has_unseen_ops {
+                let broadcast_frame = RswsFrame::OpDelta(OpDeltaFrame {
+                    delta: frame.delta,
+                    origin_peer_id: Some(peer_id),
+                    client_seq: None,
+                });
+                let encoded =
+                    encode_rsws_frame_with_options(&broadcast_frame, codec_opts).ok();
+
+                // 4. Automatic WAL & op-log compaction when configured thresholds are reached (#10).
+                if guard.should_auto_compact() {
+                    let _ = compact_room_state_locked(&mut guard, now_ms).await;
+                }
+                encoded
+            } else {
+                None
+            };
+
+            (ack_bytes, bcast_bytes_opt)
+        };
+
+        if let Some(bcast_bytes) = bcast_bytes_opt {
+            let mut hub = self.lock_peers();
+            hub.broadcast_encoded(
+                Some(peer_id),
+                &bcast_bytes,
+                false,
+                &self.active_peer_count,
+            );
         }
 
         Ok(ack_bytes)
@@ -2157,12 +2316,15 @@ impl RoomHandle {
 
     /// Updates and broadcasts ephemeral cursor/selection awareness for `peer_id`, stamping the
     /// server-verified `peer_id` and `color_slot` and sanitizing `display_name` (`MC6`).
+    ///
+    /// Acquires ONLY the short-lived synchronous `peers` hub lock (never contends with WAL `fsync`
+    /// or compaction on `self.inner`).
     pub async fn handle_presence_update(&self, peer_id: u32, mut frame: PresenceUpdateFrame) {
-        let mut guard = self.inner.lock().await;
-        guard.last_activity_ms = unix_now_ms();
-        let codec_opts = guard.codec_options();
+        self.touch_activity(unix_now_ms());
+        let mut hub = self.lock_peers();
+        let codec_opts = hub.codec_opts;
 
-        let Some(entry) = guard.live_peers.get_mut(&peer_id) else {
+        let Some(entry) = hub.live_peers.get_mut(&peer_id) else {
             return;
         };
         frame.presence.peer_id = entry.peer_id;
@@ -2173,9 +2335,9 @@ impl RoomHandle {
 
         if frame.leaving {
             let final_presence = frame.presence.clone();
-            guard.live_peers.remove(&peer_id);
+            hub.live_peers.remove(&peer_id);
             self.active_peer_count
-                .store(guard.live_peers.len(), Ordering::Release);
+                .store(hub.live_peers.len(), Ordering::Release);
             if let Ok(bytes) = encode_rsws_frame_with_options(
                 &RswsFrame::PresenceUpdate(PresenceUpdateFrame {
                     presence: final_presence,
@@ -2183,7 +2345,7 @@ impl RoomHandle {
                 }),
                 codec_opts,
             ) {
-                guard.broadcast_encoded(Some(peer_id), &bytes, true);
+                hub.broadcast_encoded(Some(peer_id), &bytes, true, &self.active_peer_count);
             }
             return;
         }
@@ -2192,19 +2354,19 @@ impl RoomHandle {
         if let Ok(bytes) =
             encode_rsws_frame_with_options(&RswsFrame::PresenceUpdate(frame), codec_opts)
         {
-            guard.broadcast_encoded(Some(peer_id), &bytes, true);
+            hub.broadcast_encoded(Some(peer_id), &bytes, true, &self.active_peer_count);
         }
     }
 
     /// Removes `peer_id` upon WebSocket disconnect and broadcasts `PRESENCE_UPDATE (leaving=true)`
     /// to all remaining peers in the room.
     pub async fn remove_peer(&self, peer_id: u32) {
-        let mut guard = self.inner.lock().await;
-        guard.last_activity_ms = unix_now_ms();
-        let codec_opts = guard.codec_options();
-        if let Some(removed) = guard.live_peers.remove(&peer_id) {
+        self.touch_activity(unix_now_ms());
+        let mut hub = self.lock_peers();
+        let codec_opts = hub.codec_opts;
+        if let Some(removed) = hub.live_peers.remove(&peer_id) {
             self.active_peer_count
-                .store(guard.live_peers.len(), Ordering::Release);
+                .store(hub.live_peers.len(), Ordering::Release);
             if let Ok(bytes) = encode_rsws_frame_with_options(
                 &RswsFrame::PresenceUpdate(PresenceUpdateFrame {
                     presence: removed.presence,
@@ -2212,7 +2374,7 @@ impl RoomHandle {
                 }),
                 codec_opts,
             ) {
-                guard.broadcast_encoded(Some(peer_id), &bytes, true);
+                hub.broadcast_encoded(Some(peer_id), &bytes, true, &self.active_peer_count);
             }
         }
     }
@@ -2232,24 +2394,14 @@ impl RoomHandle {
 
         let snapshot_opt = {
             let mut guard = self.inner.lock().await;
-            if guard.evicted {
+            if guard.evicted || guard.closed {
                 return Ok(None);
             }
+            let now_ms = unix_now_ms();
             if !force && !guard.dirty_since_save {
-                if let Ok(mut wal) = guard.take_wal() {
-                    let (returned_wal, sync_res) = tokio::task::spawn_blocking(move || {
-                        let res = wal.flush_and_sync();
-                        (wal, res)
-                    })
-                    .await
-                    .map_err(|e| {
-                        ServerError::Io(std::io::Error::other(format!(
-                            "blocking WAL flush task aborted: {e}"
-                        )))
-                    })?;
-                    guard.wal = Some(returned_wal);
-                    sync_res?;
-                }
+                guard
+                    .run_wal_blocking(now_ms, "blocking WAL flush", WalFile::flush_and_sync)
+                    .await?;
                 None
             } else {
                 // Single Source of Truth (`MC4`): BEFORE writing a new `.xlsx` to disk (which
@@ -2257,20 +2409,11 @@ impl RoomHandle {
                 // always checkpoint `.rswal` into a self-contained `CompactedSnapshot` (`RSSN v2`).
                 // If compaction fails (e.g. disk quota), abort BEFORE overwriting `.xlsx`!
                 if !guard.wal_is_clean_snapshot {
-                    compact_room_state_locked(&mut guard, unix_now_ms()).await?;
-                } else if let Ok(mut wal) = guard.take_wal() {
-                    let (returned_wal, sync_res) = tokio::task::spawn_blocking(move || {
-                        let res = wal.flush_and_sync();
-                        (wal, res)
-                    })
-                    .await
-                    .map_err(|e| {
-                        ServerError::Io(std::io::Error::other(format!(
-                            "blocking WAL flush task aborted: {e}"
-                        )))
-                    })?;
-                    guard.wal = Some(returned_wal);
-                    sync_res?;
+                    compact_room_state_locked(&mut guard, now_ms).await?;
+                } else {
+                    guard
+                        .run_wal_blocking(now_ms, "blocking WAL flush", WalFile::flush_and_sync)
+                        .await?;
                 }
 
                 let limits = guard.wal_limits().unwrap_or_default();
@@ -2309,7 +2452,7 @@ impl RoomHandle {
     /// compacted `RSSN v2` snapshot record on Tokio's blocking thread pool.
     pub async fn compact_wal(&self, now_ms: u64) -> Result<(), ServerError> {
         let mut guard = self.inner.lock().await;
-        if guard.evicted {
+        if guard.evicted || guard.closed {
             return Ok(());
         }
         compact_room_state_locked(&mut guard, now_ms).await
@@ -2318,7 +2461,7 @@ impl RoomHandle {
     /// Runs automatic WAL compaction if the room has exceeded configured op-log or byte thresholds.
     pub async fn compact_if_needed(&self, now_ms: u64) -> Result<bool, ServerError> {
         let mut guard = self.inner.lock().await;
-        if guard.evicted || !guard.should_auto_compact() {
+        if guard.evicted || guard.closed || !guard.should_auto_compact() {
             return Ok(false);
         }
         compact_room_state_locked(&mut guard, now_ms).await?;
@@ -2329,6 +2472,7 @@ impl RoomHandle {
     /// shutdown so OS file locks on Windows/Unix are released before `shutdown()` returns.
     pub async fn close_wal(&self) -> Result<(), ServerError> {
         let mut guard = self.inner.lock().await;
+        guard.closed = true;
         if let Some(mut wal) = guard.wal.take() {
             tokio::task::spawn_blocking(move || wal.close())
                 .await
@@ -2355,19 +2499,11 @@ async fn compact_room_state_locked(guard: &mut RoomState, now_ms: u64) -> Result
         &guard.formula_coords,
     );
     let snap_bytes = encode_compacted_state(&snap);
-    let mut wal = guard.take_wal()?;
-    let (returned_wal, compact_res) = tokio::task::spawn_blocking(move || {
-        let res = wal.rewrite_compacted_in_dir(Some(&data_dir), &snap_bytes, now_ms);
-        (wal, res)
-    })
-    .await
-    .map_err(|e| {
-        ServerError::Io(std::io::Error::other(format!(
-            "blocking WAL compaction task aborted: {e}"
-        )))
-    })?;
-    guard.wal = Some(returned_wal);
-    compact_res?;
+    guard
+        .run_wal_blocking(now_ms, "blocking WAL compaction", move |wal| {
+            wal.rewrite_compacted_in_dir(Some(&data_dir), &snap_bytes, now_ms)
+        })
+        .await?;
     guard.replica.compact_oplog();
     guard.wal_is_clean_snapshot = true;
     Ok(())
@@ -2655,8 +2791,8 @@ impl RoomManager {
         let mut timed_candidates: Vec<(u64, RoomHandle)> = Vec::with_capacity(candidates.len());
         for cand in candidates {
             if let Ok(g) = cand.inner.try_lock() {
-                if g.live_peers.is_empty() && !g.evicted {
-                    timed_candidates.push((g.last_activity_ms, cand.clone()));
+                if cand.lock_peers().live_peers.is_empty() && !g.evicted {
+                    timed_candidates.push((cand.last_activity_ms.load(Ordering::Acquire), cand.clone()));
                 }
             }
         }
@@ -2665,7 +2801,7 @@ impl RoomManager {
         for (_, cand) in timed_candidates {
             let _save_guard = cand.save_mutex.lock().await;
             let mut state_guard = cand.inner.lock().await;
-            if !state_guard.live_peers.is_empty() || state_guard.evicted {
+            if !cand.lock_peers().live_peers.is_empty() || state_guard.evicted {
                 continue;
             }
 
@@ -2724,14 +2860,20 @@ impl RoomManager {
             }
 
             state_guard.evicted = true;
-            cand.evicted_flag.store(true, Ordering::Release);
 
-            // Atomically remove evicted room from registry and claim its freed slot.
+            // Atomically mark `evicted_flag`, verify the registry still holds THIS exact
+            // `RoomHandle` (`Arc::ptr_eq`), remove it, and claim its freed slot under one lock.
             let mut reg = match self.registry.lock() {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
-            if reg.rooms.remove(cand.room_id()).is_some() {
+            cand.evicted_flag.store(true, Ordering::Release);
+            let is_same_handle = reg
+                .rooms
+                .get(cand.room_id())
+                .is_some_and(|existing| Arc::ptr_eq(&existing.inner, &cand.inner));
+            if is_same_handle {
+                reg.rooms.remove(cand.room_id());
                 reg.reserved_openings += 1;
                 return Ok(Some(OpeningSlotReservation {
                     registry: &self.registry,
@@ -3049,7 +3191,7 @@ mod tests {
         let mut store = UnknownPartsStore::default();
         store
             .raw_zip_entries
-            .insert(ROUNDTRIP_META_SIDECAR_PATH.to_owned(), raw.to_vec());
+            .insert(ROUNDTRIP_META_SIDECAR_PATH.to_owned(), Arc::from(raw.as_slice()));
         update_roundtrip_meta_xf0_style_id(&mut store, StyleId(42));
         let updated = store
             .raw_zip_entries
@@ -3074,10 +3216,10 @@ mod tests {
         corrupt_wb
             .unknown_parts
             .raw_zip_entries
-            .insert(ROUNDTRIP_META_SIDECAR_PATH.to_owned(), stale_meta.to_vec());
+            .insert(ROUNDTRIP_META_SIDECAR_PATH.to_owned(), Arc::from(stale_meta.as_slice()));
         corrupt_wb.unknown_parts.raw_zip_entries.insert(
             SERVER_XF0_STYLE_SIDECAR_PATH.to_owned(),
-            b"RSXF\x01corrupt".to_vec(),
+            Arc::from(b"RSXF\x01corrupt".as_slice()),
         );
         restore_xf0_style_in_export_workbook(&mut corrupt_wb);
 
@@ -3118,10 +3260,10 @@ mod tests {
         capped_wb
             .unknown_parts
             .raw_zip_entries
-            .insert(ROUNDTRIP_META_SIDECAR_PATH.to_owned(), stale_meta.to_vec());
+            .insert(ROUNDTRIP_META_SIDECAR_PATH.to_owned(), Arc::from(stale_meta.as_slice()));
         capped_wb.unknown_parts.raw_zip_entries.insert(
             SERVER_XF0_STYLE_SIDECAR_PATH.to_owned(),
-            encode_cell_style_sidecar(&uninterned_xf0),
+            Arc::from(encode_cell_style_sidecar(&uninterned_xf0)),
         );
         restore_xf0_style_in_export_workbook(&mut capped_wb);
 
@@ -3209,5 +3351,365 @@ mod tests {
                 "expected non-dynamic-array formula: {non_da}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn run_wal_blocking_recovers_wal_after_panic_and_missing_handle() {
+        let dir = std::env::temp_dir().join(format!(
+            "rspreadsheet-wal-recover-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        if let Err(e) = fs::create_dir_all(&dir) {
+            panic!("failed to create temp WAL test dir: {e}");
+        }
+
+        let mut state = match RoomState::open_or_recover(RoomOpenParams {
+            room_id: "wal-recover".to_owned(),
+            data_dir: dir.clone(),
+            xlsx_path: dir.join("wal-recover.xlsx"),
+            initial_wb: None,
+            initial_formulas: Vec::new(),
+            max_peers: 8,
+            max_frame_bytes: 16 * 1024 * 1024,
+            storage_limits: StorageLimits::default(),
+            auto_compact_oplog_threshold: 10_000,
+            auto_compact_wal_bytes: 64 * 1024 * 1024,
+            fixed_target_xlsx: false,
+            create_if_missing: true,
+            now_ms: 1_700_000_000_000,
+        }) {
+            Ok(s) => s,
+            Err(e) => panic!("open_or_recover failed: {e}"),
+        };
+
+        // 1. A panic inside the blocking WAL closure must drop the dirty `WalFile` handle and
+        //    reopen via `WalFile::open_or_recover` so any partial torn tail bytes are truncated!
+        let wal_path = state.wal_path();
+        let before_len = state.wal_current_len();
+        let panic_res = state
+            .run_wal_blocking(1_700_000_000_100, "test panic", move |_wal| {
+                // Simulate partial torn bytes written to the WAL file right before panicking.
+                let mut f = match fs::OpenOptions::new().append(true).open(&wal_path) {
+                    Ok(f) => f,
+                    Err(e) => panic!("failed to open WAL for torn tail test: {e}"),
+                };
+                if let Err(e) =
+                    std::io::Write::write_all(&mut f, &[0xDE, 0xAD, 0xBE, 0xEF, 0x01])
+                {
+                    panic!("failed to write torn tail bytes: {e}");
+                }
+                panic!("simulated blocking WAL panic");
+            })
+            .await;
+        assert!(panic_res.is_err());
+        assert!(
+            state.wal.is_some(),
+            "state.wal must be reopened cleanly after a blocking task panic"
+        );
+        assert_eq!(
+            state.wal_current_len(),
+            before_len,
+            "reopening WAL after panic must truncate torn tail bytes cleanly"
+        );
+
+        // 2. Even if `state.wal` were somehow dropped (simulating a JoinError abort), the next
+        //    `run_wal_blocking` reopens `.rswal` cleanly and succeeds!
+        state.wal = None;
+        let ok_res = state
+            .run_wal_blocking(1_700_000_000_200, "test reopen", |wal| {
+                wal.append_and_sync(WalRecordKind::RsopDelta, b"ping", 1_700_000_000_200)?;
+                Ok(())
+            })
+            .await;
+        assert!(ok_res.is_ok(), "reopened WAL should succeed: {ok_res:?}");
+        assert!(state.wal.is_some());
+
+        // 3. `PeerHub` allows presence updates to complete immediately even while `RoomHandle::inner` is locked.
+        let handle = RoomHandle::from_state(state);
+        let p1 = match handle
+            .join_peer(RoomRole::ReadWrite, &[], Some("Alice".to_owned()))
+            .await
+        {
+            Ok(p) => p,
+            Err(e) => panic!("p1 join failed: {e}"),
+        };
+        let mut p2 = match handle
+            .join_peer(RoomRole::ReadWrite, &[], Some("Bob".to_owned()))
+            .await
+        {
+            Ok(p) => p,
+            Err(e) => panic!("p2 join failed: {e}"),
+        };
+        let _inner_hold = handle.inner.lock().await;
+        let mut pres = RswsPeerPresence::new(p1.peer_id, "Alice".to_owned(), p1.color_slot, SheetId(0));
+        pres.cursor = Some(rspreadsheet_collab::VisualCellCoord { row: 7, col: 3 });
+        handle
+            .handle_presence_update(
+                p1.peer_id,
+                PresenceUpdateFrame {
+                    presence: pres,
+                    leaving: false,
+                },
+            )
+            .await;
+        let got_frame = p2.outbound_rx.try_recv();
+        assert!(
+            got_frame.is_ok(),
+            "presence broadcast must succeed without blocking on RoomHandle::inner"
+        );
+        drop(_inner_hold);
+
+        // 4. `flush_and_save_xlsx(false)` uses `run_wal_blocking` cleanly even after recovery.
+        if let Err(e) = handle.flush_and_save_xlsx(false).await {
+            panic!("flush_and_save_xlsx failed: {e}");
+        }
+        if let Err(e) = handle.close_wal().await {
+            panic!("close_wal failed: {e}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dynamic_array_formula_detector_never_panics_on_multibyte_utf8_names() {
+        let samples = [
+            "中文名称测试",
+            "表格区域",
+            "Đơn_hàng_nhãn_mác",
+            "📊🚀🎯🔥",
+            "a中文名称测试",
+            "aĐơn_hàng",
+            "a📊🚀🎯",
+        ];
+
+        for sample in samples {
+            let bounds: Vec<usize> = sample
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain(std::iter::once(sample.len()))
+                .filter(|&len| len > 0)
+                .collect();
+            for &end in &bounds {
+                let name = &sample[..end];
+                assert_eq!(strip_xlfn_xlws_prefixes(name), name);
+                assert_eq!(
+                    strip_xlfn_xlws_prefixes(&format!("_XlFn._XlWs.{name}")),
+                    name
+                );
+                // Plain-text formula with multi-byte function name -> `is_excel365_dynamic_array_formula`
+                // Previously panicked/aborted release server at `s[..6]`!
+                assert!(!is_excel365_dynamic_array_formula(&format!("={name}(A1)")));
+                assert!(is_excel365_dynamic_array_formula(&format!(
+                    "=_xlfn._xlws.FILTER({name}, A1:A5>0)"
+                )));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn wal_closed_state_returns_broken_pipe_recovers_failed_reopen_and_stays_closed_after_shutdown() {
+        let dir = std::env::temp_dir().join(format!(
+            "rspreadsheet-wal-closed-reopen-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        if let Err(e) = fs::create_dir_all(&dir) {
+            panic!("failed to create temp WAL test dir: {e}");
+        }
+
+        let mut state = match RoomState::open_or_recover(RoomOpenParams {
+            room_id: "wal-reopen".to_owned(),
+            data_dir: dir.clone(),
+            xlsx_path: dir.join("wal-reopen.xlsx"),
+            initial_wb: None,
+            initial_formulas: Vec::new(),
+            max_peers: 8,
+            max_frame_bytes: 16 * 1024 * 1024,
+            storage_limits: StorageLimits::default(),
+            auto_compact_oplog_threshold: 10_000,
+            auto_compact_wal_bytes: 64 * 1024 * 1024,
+            fixed_target_xlsx: false,
+            create_if_missing: true,
+            now_ms: 1_700_000_000_000,
+        }) {
+            Ok(s) => s,
+            Err(e) => panic!("open_or_recover failed: {e}"),
+        };
+
+        // 1. Reproduce Windows compaction reopen failure: `state.wal` is `Some(WalFile { file: None })`.
+        let wal_ref = match state.wal.as_mut() {
+            Some(w) => w,
+            None => panic!("expected open WAL"),
+        };
+        assert!(wal_ref.is_open());
+        if let Err(e) = wal_ref.close() {
+            panic!("wal.close failed: {e}");
+        }
+        assert!(!wal_ref.is_open());
+
+        // `flush_and_sync()` MUST return `Err(BrokenPipe)` instead of silent `Ok(())`.
+        match wal_ref.flush_and_sync() {
+            Err(StorageError::Io { source, .. }) => {
+                assert_eq!(source.kind(), std::io::ErrorKind::BrokenPipe);
+            }
+            other => panic!("expected BrokenPipe on closed WalFile::flush_and_sync, got {other:?}"),
+        }
+
+        // 2. `run_wal_blocking` sees `!wal.is_open()`, calls `try_reopen_wal`, and un-wedges the room!
+        let healed = state
+            .run_wal_blocking(1_700_000_000_100, "test heal", |wal| {
+                wal.append_and_sync(WalRecordKind::RsopDelta, b"healed", 1_700_000_000_100)?;
+                wal.flush_and_sync()
+            })
+            .await;
+        assert!(healed.is_ok(), "expected room WAL to heal cleanly: {healed:?}");
+        assert!(state.wal.as_ref().is_some_and(WalFile::is_open));
+
+        // 3. Verify `allocate_peer_id` retry cap returns `CapacityExceeded` instead of looping forever.
+        state.used_peer_ids.insert(42);
+        let cap_err = state.allocate_peer_id_with_rng(|buf| {
+            *buf = 42u32.to_le_bytes();
+            Ok(())
+        });
+        assert!(
+            matches!(cap_err, Err(ServerError::CapacityExceeded(_))),
+            "expected CapacityExceeded when RNG collides past retry cap, got {cap_err:?}"
+        );
+
+        // 4. After `close_wal()`, `closed == true`: `run_wal_blocking` and `handle_op_delta` MUST
+        //    reject and NEVER reopen `.rswal`!
+        let wal_path = state.wal_path();
+        let handle = RoomHandle::from_state(state);
+        let peer = match handle
+            .join_peer(RoomRole::ReadWrite, &[], Some("Tester".to_owned()))
+            .await
+        {
+            Ok(p) => p,
+            Err(e) => panic!("join_peer failed: {e}"),
+        };
+        if let Err(e) = handle.close_wal().await {
+            panic!("close_wal failed: {e}");
+        }
+
+        let op_res = handle
+            .handle_op_delta(
+                peer.peer_id,
+                OpDeltaFrame {
+                    delta: Vec::new(),
+                    origin_peer_id: None,
+                    client_seq: Some(1),
+                },
+                1_700_000_000_200,
+            )
+            .await;
+        assert!(
+            matches!(op_res, Err(OpDeltaReject::SessionGone)),
+            "expected SessionGone on closed room handle_op_delta, got {op_res:?}"
+        );
+
+        {
+            let mut guard = handle.inner.lock().await;
+            assert!(guard.closed);
+            assert!(guard.wal.is_none());
+            let wal_res = guard
+                .run_wal_blocking(1_700_000_000_300, "post-close", WalFile::flush_and_sync)
+                .await;
+            assert!(
+                matches!(
+                    wal_res,
+                    Err(StorageError::Io { ref source, .. })
+                        if source.kind() == std::io::ErrorKind::BrokenPipe
+                ),
+                "expected BrokenPipe on closed room run_wal_blocking, got {wal_res:?}"
+            );
+            assert!(
+                guard.wal.is_none(),
+                "closed room must NEVER reopen .rswal"
+            );
+        }
+
+        // Confirm OS exclusive lock on `.rswal` is actually released!
+        let reopen_check =
+            WalFile::open_or_recover(&wal_path, StorageLimits::default(), 1_700_000_000_400);
+        assert!(
+            reopen_check.is_ok(),
+            "expected .rswal lock to be released after close_wal: {reopen_check:?}"
+        );
+        drop(reopen_check);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn handle_op_delta_rejects_evicted_room_and_eviction_ptr_eq_protects_replaced_handle() {
+        let dir = std::env::temp_dir().join(format!(
+            "rspreadsheet-evict-ptr-eq-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        if let Err(e) = fs::create_dir_all(&dir) {
+            panic!("failed to create temp dir: {e}");
+        }
+
+        let mgr = match RoomManager::new_async(RoomManagerConfig {
+            data_dir: dir.clone(),
+            auto_create_rooms: true,
+            max_rooms: 1,
+            ..RoomManagerConfig::default()
+        })
+        .await
+        {
+            Ok(m) => m,
+            Err(e) => panic!("RoomManager::new_async failed: {e}"),
+        };
+
+        let room_a = match mgr.open_or_create_room("room_a").await {
+            Ok(r) => r,
+            Err(e) => panic!("open room_a failed: {e}"),
+        };
+        let peer_a = match room_a
+            .join_peer(RoomRole::ReadWrite, &[], Some("Alice".to_owned()))
+            .await
+        {
+            Ok(p) => p,
+            Err(e) => panic!("join_peer failed: {e}"),
+        };
+        // Mark evicted without removing peer entry to directly test `handle_op_delta`'s guard.
+        {
+            let mut g = room_a.inner.lock().await;
+            g.evicted = true;
+        }
+        let op_res = room_a
+            .handle_op_delta(
+                peer_a.peer_id,
+                OpDeltaFrame {
+                    delta: Vec::new(),
+                    origin_peer_id: None,
+                    client_seq: Some(1),
+                },
+                unix_now_ms(),
+            )
+            .await;
+        assert!(
+            matches!(op_res, Err(OpDeltaReject::SessionGone)),
+            "handle_op_delta must reject evicted room immediately: {op_res:?}"
+        );
+
+        // Restore evicted=false, leave room_a idle, and verify opening room_b evicts room_a cleanly
+        // with `evicted_flag` set atomically under registry lock.
+        {
+            let mut g = room_a.inner.lock().await;
+            g.evicted = false;
+        }
+        room_a.remove_peer(peer_a.peer_id).await;
+        let room_b = match mgr.open_or_create_room("room_b").await {
+            Ok(r) => r,
+            Err(e) => panic!("open room_b failed: {e}"),
+        };
+        assert!(room_a.is_evicted());
+        assert!(!room_b.is_evicted());
+        assert_eq!(mgr.room_count(), 1);
+
+        mgr.close_all_wals().await;
+        let _ = fs::remove_dir_all(&dir);
     }
 }

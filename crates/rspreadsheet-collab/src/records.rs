@@ -230,9 +230,7 @@ fn retarget_anchored_formula(formula: &str, from: SheetId, to: SheetId) -> Strin
         out.push_str(plain);
         if let Some(anchor) = parts.next() {
             out.push(MARK);
-            if anchor.len() >= 3 {
-                let prefix = &anchor[..2];
-                let rest = &anchor[2..];
+            if let (Some(prefix), Some(rest)) = (anchor.get(..2), anchor.get(2..)) {
                 if let Some((sheet_part, tail)) = rest.split_once(',') {
                     if sheet_part == from_str {
                         out.push_str(prefix);
@@ -640,4 +638,45 @@ fn cut_ranges<'a>(
         .into_iter()
         .filter_map(|rect| sheet.stable_range(rect))
         .collect()
+}
+
+#[cfg(test)]
+mod utf8_tests {
+    use super::*;
+
+    #[test]
+    fn retarget_anchored_formula_never_panics_on_multibyte_utf8_anchor_payloads() {
+        let samples = [
+            "中文名称测试",
+            "表格区域",
+            "Đơn hàng nhãn mác",
+            "📊🚀🎯🔥",
+            "a中文,0,1",
+            "aĐơn,0,1",
+            "a📊,0,1",
+        ];
+
+        for sample in samples {
+            let bounds: Vec<usize> = sample
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain(std::iter::once(sample.len()))
+                .filter(|&len| len > 0)
+                .collect();
+            for &end in &bounds {
+                let payload = &sample[..end];
+                let crafted = format!("SUM({MARK}{payload}{MARK})");
+                // Previously panicked at `&anchor[..2]` when byte 2 split a multi-byte char!
+                let out = retarget_anchored_formula(&crafted, SheetId(0), SheetId(1));
+                assert_eq!(out, crafted);
+            }
+        }
+
+        // Valid ASCII anchor still retargets properly
+        let valid = format!("SUM({MARK}C!0,r1,c1,{MARK})");
+        assert_eq!(
+            retarget_anchored_formula(&valid, SheetId(0), SheetId(7)),
+            format!("SUM({MARK}C!7,r1,c1,{MARK})")
+        );
+    }
 }
