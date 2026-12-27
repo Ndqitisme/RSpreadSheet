@@ -1248,3 +1248,86 @@ test('Regression #7: @rspreadsheet/plugin-sdk includes LICENSE files and exclude
   );
 });
 
+test('Phase 4 Part D2: zh-CN i18n autocomplete lookup (exact, case-insensitive, base-lang fallback) & locale registry', () => {
+  const registry = new PluginRegistry({ getLocaleId: () => 'zh-CN' });
+  registry.register({
+    id: 'acme.zh-fn',
+    name: 'Chinese Custom Functions',
+    version: '1.0.0',
+    apiVersion: '^1.0.0',
+    kind: 'custom-function',
+    functions: [
+      {
+        name: 'CN_TAX',
+        category: 'Finance',
+        summary: 'Calculates tax',
+        syntax: 'CN_TAX(amount)',
+        parameters: [{ name: 'amount', description: 'Taxable amount', type: 'number' }],
+        i18n: {
+          'vi-VN': { summary: 'Tính thuế', paramDescriptions: ['Số tiền tính thuế'] },
+          'zh-CN': { summary: '计算税额', paramDescriptions: ['应税金额'] },
+        },
+        evaluate: (args) => Number(args[0] ?? 0) * 0.13,
+      },
+      {
+        name: 'CN_DISC',
+        summary: 'Discount rate',
+        syntax: 'CN_DISC(v)',
+        parameters: [{ name: 'v', description: 'Value', type: 'number' }],
+        i18n: {
+          zh: { summary: '按中文回退计算折扣' },
+        },
+        evaluate: (args) => Number(args[0] ?? 0) * 0.9,
+      },
+    ],
+  });
+  registry.register({
+    id: 'locale.zh-cn',
+    name: 'Simplified Chinese Pack',
+    version: '1.0.0',
+    apiVersion: '^1.0.0',
+    kind: 'locale-theme',
+    locales: [
+      {
+        id: 'zh-CN',
+        displayName: '简体中文',
+        decimalSeparator: '.',
+        groupSeparator: ',',
+        listSeparator: ',',
+        currencySymbol: '¥',
+        currencyPosition: 'prefix',
+        dateOrder: 'ymd',
+        dateSeparator: '/',
+      },
+    ],
+  });
+
+  const exact = registry.listFunctionAutocomplete('CN_TAX', 'zh-CN');
+  assert.equal(exact[0].summary, '计算税额');
+  assert.equal(exact[0].parameters[0].description, '应税金额');
+
+  const ci = registry.listFunctionAutocomplete('CN_TAX', 'zh-cn');
+  assert.equal(ci[0].summary, '计算税额');
+
+  const baseFallback = registry.listFunctionAutocomplete('CN_DISC', 'zh-CN');
+  assert.equal(baseFallback[0].summary, '按中文回退计算折扣');
+
+  assert.equal(registry.getLocale('zh-CN')?.currencySymbol, '¥');
+  assert.equal(registry.getLocale('zh-cn')?.currencySymbol, '¥');
+
+  // Default host context locale without explicit getLocaleId stays vi-VN
+  let defaultHostLocale = '';
+  const defaultReg = new PluginRegistry();
+  defaultReg.register({
+    id: 'acme.default-loc',
+    name: 'Default Locale Probe',
+    version: '1.0.0',
+    apiVersion: '^1.0.0',
+    kind: 'ui-slot',
+    activate(ctx) {
+      defaultHostLocale = ctx.getLocaleId();
+    },
+  });
+  assert.equal(defaultHostLocale, 'vi-VN');
+});
+

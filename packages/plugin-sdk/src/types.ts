@@ -14,6 +14,9 @@ export type PluginLogLevel = 'debug' | 'info' | 'warn' | 'error';
 
 export type ThemeMode = 'light' | 'dark';
 
+/** Built-in BCP-47 locale identifiers supported by RSpreadsheet (`'vi-VN'` default, `'en-US'`, `'zh-CN'`). */
+export type BuiltinLocaleId = 'vi-VN' | 'en-US' | 'zh-CN';
+
 export interface PluginManifest {
   /** Unique reverse-domain or kebab-case identifier (e.g. "acme.erp-functions"). */
   readonly id: string;
@@ -115,7 +118,7 @@ export interface CustomFunctionSpec {
   readonly volatile?: boolean;
   /** True when `evaluate` returns a Promise (host shows non-blocking loading state). */
   readonly isAsync?: boolean;
-  /** Optional localized autocomplete documentation keyed by BCP-47 locale ID. */
+  /** Optional localized autocomplete documentation keyed by BCP-47 locale ID (e.g. "vi-VN", "en-US", "zh-CN"). */
   readonly i18n?: Readonly<Record<string, CustomFunctionLocaleDoc>>;
   evaluate(
     args: readonly CustomFunctionValue[],
@@ -339,7 +342,7 @@ export interface CustomNumberFormatRule {
 }
 
 export interface LocaleSpec {
-  /** BCP-47 locale tag (e.g. "vi-VN", "en-US", "ja-JP"). */
+  /** BCP-47 locale tag (e.g. "vi-VN", "en-US", "zh-CN", "ja-JP"). */
   readonly id: string;
   readonly displayName: string;
   readonly decimalSeparator: '.' | ',';

@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
+  BRAND_LOGO_SVG,
   DARK_CANVAS_TOKENS,
   ICONS,
   ICON_NAMES,
@@ -20,6 +21,7 @@ import {
   meetsWcagAA,
   packArgb,
   relativeLuminance,
+  renderBrandLogoSvg,
   renderIconSvg,
   resolveThemeTokens,
   toRustThemeArgs,
@@ -467,4 +469,39 @@ test('Regression #7 & #10: @rspreadsheet/theme package metadata, licenses, sideE
     0,
     'Published dist/ must not contain broken .map files',
   );
+});
+
+test('BRAND_LOGO_SVG and renderBrandLogoSvg export self-contained Rust-R spreadsheet emblem', () => {
+  assert.ok(BRAND_LOGO_SVG.startsWith('<svg ') && BRAND_LOGO_SVG.endsWith('</svg>'));
+  assert.ok(BRAND_LOGO_SVG.includes('viewBox="0 0 64 64"'));
+  assert.ok(BRAND_LOGO_SVG.includes('#C2410C'), 'Brand emblem must use Warm Rust primary accent');
+  assert.ok(BRAND_LOGO_SVG.includes('#FFFDFB'), 'Brand emblem must render high-contrast geometric R');
+  assert.ok(
+    wcagContrastRatio('#FFFDFB', '#C2410C') >= 4.5,
+    'Brand emblem R ink contrast on Warm Rust primary must be >= 4.5:1',
+  );
+  assert.ok(
+    wcagContrastRatio('#C2410C', LIGHT_CANVAS_TOKENS.headerBg) >= 3.0,
+    'Brand emblem must maintain >= 3:1 contrast on Light header',
+  );
+  assert.ok(
+    wcagContrastRatio('#E25D2E', DARK_CANVAS_TOKENS.headerBg) >= 3.0,
+    'Brand emblem must maintain >= 3:1 contrast on Dark header',
+  );
+
+  const defaultSvg = renderBrandLogoSvg();
+  assert.ok(defaultSvg.includes('width="28" height="28"'));
+  assert.ok(defaultSvg.includes('aria-hidden="true"'));
+
+  const sizedSvg = renderBrandLogoSvg(32, {
+    className: 'rs-logo "brand"',
+    ariaLabel: 'RSpreadsheet <Rust>',
+  });
+  assert.ok(sizedSvg.includes('width="32" height="32"'));
+  assert.ok(sizedSvg.includes('class="rs-logo &quot;brand&quot;"'));
+  assert.ok(sizedSvg.includes('role="img" aria-label="RSpreadsheet &lt;Rust&gt;"'));
+
+  // Invalid sizes fall back safely to 28px
+  assert.ok(renderBrandLogoSvg(0).includes('width="28" height="28"'));
+  assert.ok(renderBrandLogoSvg(-5).includes('width="28" height="28"'));
 });

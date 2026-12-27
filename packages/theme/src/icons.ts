@@ -71,6 +71,60 @@ export const ICON_NAMES: readonly IconName[] = Object.freeze(
 export const DEFAULT_ICON_SIZE = 16;
 export const DEFAULT_ICON_STROKE_WIDTH = 1.5;
 
+/**
+ * Single-source-of-truth RSpreadsheet brand mark (`viewBox="0 0 64 64"`):
+ * Forged Warm Rust / Copper-Terracotta spreadsheet grid frame with a bold centered geometric "R".
+ * High-contrast on Light (`#F6F3EF`), Dark (`#322E29`), white browser tabs, and Windows taskbars,
+ * remaining legible down to `16×16`.
+ */
+export const BRAND_LOGO_SVG =
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">' +
+  '<defs>' +
+  '<linearGradient id="rs-brand-bg" x1="0" y1="0" x2="0.16" y2="1">' +
+  '<stop offset="0%" stop-color="#E25D2E"/>' +
+  '<stop offset="52%" stop-color="#C2410C"/>' +
+  '<stop offset="100%" stop-color="#9A3412"/>' +
+  '</linearGradient>' +
+  '<clipPath id="rs-brand-clip"><rect x="3" y="3" width="58" height="58" rx="13"/></clipPath>' +
+  '</defs>' +
+  '<rect x="3" y="3" width="58" height="58" rx="13" fill="url(#rs-brand-bg)"/>' +
+  '<g clip-path="url(#rs-brand-clip)">' +
+  '<rect x="3" y="3" width="58" height="13" fill="#7C2D12" fill-opacity="0.46"/>' +
+  '<rect x="3" y="16" width="12" height="45" fill="#7C2D12" fill-opacity="0.22"/>' +
+  '<rect x="3" y="3" width="12" height="13" fill="#FFF7ED" fill-opacity="0.14"/>' +
+  '<path d="M3 16H61M3 31H61M3 46H61M15 3V61M38 3V61" stroke="#FFF7ED" stroke-opacity="0.28" stroke-width="1.8"/>' +
+  '</g>' +
+  '<rect x="3.75" y="3.75" width="56.5" height="56.5" rx="12.25" fill="none" stroke="#FFF7ED" stroke-opacity="0.26" stroke-width="1.5"/>' +
+  '<path d="M19.8 22.8H34.2C40.5 22.8 44.7 26.5 44.7 32.1C44.7 36.5 42 39.7 37.7 40.9L45.4 53.8H37.8L30.9 41.7H26.6V53.8H19.8V22.8ZM26.6 28.4V36.2H33.6C36.5 36.2 38.2 34.7 38.2 32.3C38.2 29.9 36.5 28.4 33.6 28.4H26.6Z" fill="#5A1A06" fill-opacity="0.38" transform="translate(0,1.6)"/>' +
+  '<path d="M19.8 22.8H34.2C40.5 22.8 44.7 26.5 44.7 32.1C44.7 36.5 42 39.7 37.7 40.9L45.4 53.8H37.8L30.9 41.7H26.6V53.8H19.8V22.8ZM26.6 28.4V36.2H33.6C36.5 36.2 38.2 34.7 38.2 32.3C38.2 29.9 36.5 28.4 33.6 28.4H26.6Z" fill="#FFFDFB"/>' +
+  '</svg>';
+
+export interface RenderBrandLogoOptions {
+  /** Optional CSS class attribute. */
+  readonly className?: string;
+  /** Accessible label; when omitted, `aria-hidden="true"` is emitted. */
+  readonly ariaLabel?: string;
+}
+
+/**
+ * Renders the self-contained RSpreadsheet "Spreadsheet Grid + R" brand emblem at the requested pixel size.
+ */
+export function renderBrandLogoSvg(
+  size: number = 28,
+  options: RenderBrandLogoOptions = {},
+): string {
+  const safeSize = Number.isFinite(size) && size > 0 ? Math.round(size) : 28;
+  const classAttr = options.className ? ` class="${escapeAttr(options.className)}"` : '';
+  const ariaAttr = options.ariaLabel
+    ? ` role="img" aria-label="${escapeAttr(options.ariaLabel)}"`
+    : ' aria-hidden="true"';
+
+  return BRAND_LOGO_SVG.replace(
+    'width="64" height="64">',
+    `width="${safeSize}" height="${safeSize}"${classAttr}${ariaAttr}>`,
+  );
+}
+
 export interface RenderIconSvgOptions {
   /** Pixel width and height of the SVG element (default: 16). */
   readonly size?: number;

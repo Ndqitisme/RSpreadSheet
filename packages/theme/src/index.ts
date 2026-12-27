@@ -29,13 +29,16 @@ export {
 } from './palette.js';
 
 export {
+  BRAND_LOGO_SVG,
   DEFAULT_ICON_SIZE,
   DEFAULT_ICON_STROKE_WIDTH,
   ICONS,
   ICON_NAMES,
   getIconPath,
   hasIcon,
+  renderBrandLogoSvg,
   renderIconSvg,
   type IconName,
+  type RenderBrandLogoOptions,
   type RenderIconSvgOptions,
 } from './icons.js';

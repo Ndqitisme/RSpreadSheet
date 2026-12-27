@@ -266,8 +266,7 @@ export class PluginRegistry {
         continue;
       }
       const { spec, pluginId } = stored;
-      const localized =
-        spec.i18n && Object.hasOwn(spec.i18n, activeLocale) ? spec.i18n[activeLocale] : undefined;
+      const localized = lookupLocalizedFunctionDoc(spec.i18n, activeLocale);
       const parameters = localized?.paramDescriptions
         ? spec.parameters.map((param, idx) => ({
             ...param,
@@ -585,7 +584,14 @@ export class PluginRegistry {
    * -------------------------------------------------------------------------- */
 
   getLocale(localeId: string): LocaleSpec | undefined {
-    return this.locales.get(localeId.trim())?.item;
+    const trimmed = localeId.trim();
+    const direct = this.locales.get(trimmed);
+    if (direct) return direct.item;
+    const lower = trimmed.toLowerCase();
+    for (const [key, stored] of this.locales) {
+      if (key.toLowerCase() === lower) return stored.item;
+    }
+    return undefined;
   }
 
   listLocales(): readonly LocaleSpec[] {
@@ -1046,6 +1052,31 @@ export class PluginRegistry {
 
 function normalizeFnName(name: string): string {
   return name.trim().toUpperCase();
+}
+
+function lookupLocalizedFunctionDoc(
+  i18n: CustomFunctionSpec['i18n'],
+  localeId: string,
+): import('./types.js').CustomFunctionLocaleDoc | undefined {
+  if (!i18n) return undefined;
+  const trimmed = localeId.trim();
+  if (!trimmed) return undefined;
+  if (Object.hasOwn(i18n, trimmed)) {
+    return i18n[trimmed];
+  }
+  const lower = trimmed.toLowerCase();
+  const baseLang = lower.split(/[-_]/)[0] ?? lower;
+  let langFallback: import('./types.js').CustomFunctionLocaleDoc | undefined;
+  for (const key of Object.keys(i18n)) {
+    const keyLower = key.toLowerCase();
+    if (keyLower === lower) {
+      return i18n[key];
+    }
+    if (!langFallback && (keyLower === baseLang || keyLower.split(/[-_]/)[0] === baseLang)) {
+      langFallback = i18n[key];
+    }
+  }
+  return langFallback;
 }
 
 function toSummary(plugin: RSpreadsheetPlugin): PluginSummary {

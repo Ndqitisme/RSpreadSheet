@@ -20,6 +20,7 @@ export {
 
 export type {
   BasePlugin,
+  BuiltinLocaleId,
   CellCoord,
   CellDecoratorPlugin,
   CellErrorCode,
