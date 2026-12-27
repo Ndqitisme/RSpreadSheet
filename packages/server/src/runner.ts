@@ -191,13 +191,6 @@ function probeHealthOnce(
   });
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolvePromise) => {
-    const timer = setTimeout(resolvePromise, ms) as unknown as NodeTimer;
-    timer.unref?.();
-  });
-}
-
 function forceKillWindowsTree(pid: number): Promise<void> {
   return new Promise((resolvePromise) => {
     execFile(
@@ -282,29 +275,30 @@ export async function startRSpreadsheetServer(
     bannerComplete: false,
   };
 
-  let resolveExit!: (info: { exitCode: number | null; signal: string | null }) => void;
-  const exitPromise = new Promise<{ exitCode: number | null; signal: string | null }>((r) => {
-    resolveExit = r;
-  });
-
-  let resolveClose!: () => void;
-  const closePromise = new Promise<void>((r) => {
-    resolveClose = r;
-  });
+  const exitListeners = new Set<() => void>();
+  const closeListeners = new Set<() => void>();
 
   const markExited = (code: number | null, signal: string | null): void => {
     if (!procState.exited) {
       procState.exited = true;
       procState.exitCode = code;
       procState.exitSignal = signal;
-      resolveExit({ exitCode: code, signal });
+      const listeners = [...exitListeners];
+      exitListeners.clear();
+      for (const listener of listeners) {
+        listener();
+      }
     }
   };
 
   const markClosed = (): void => {
     if (!procState.closed) {
       procState.closed = true;
-      resolveClose();
+      const listeners = [...closeListeners];
+      closeListeners.clear();
+      for (const listener of listeners) {
+        listener();
+      }
     }
   };
 
@@ -334,21 +328,47 @@ export async function startRSpreadsheetServer(
     }
     return new Promise<void>((resolveWait) => {
       let done = false;
+      const onClose = (): void => {
+        if (!done) {
+          done = true;
+          clearTimeout(timer);
+          closeListeners.delete(onClose);
+          resolveWait();
+        }
+      };
       const timer = setTimeout(() => {
         if (!done) {
           done = true;
+          closeListeners.delete(onClose);
           resolveWait();
         }
-      }, ms) as unknown as NodeTimer;
-      timer.unref?.();
+      }, ms);
+      closeListeners.add(onClose);
+    });
+  };
 
-      void closePromise.then(() => {
+  const waitWithTimeout = (ms: number): Promise<boolean> => {
+    if (procState.exited) {
+      return Promise.resolve(true);
+    }
+    return new Promise<boolean>((resolveWait) => {
+      let done = false;
+      const onExit = (): void => {
         if (!done) {
           done = true;
-          clearTimeout(timer as unknown as ReturnType<typeof setTimeout>);
-          resolveWait();
+          clearTimeout(timer);
+          exitListeners.delete(onExit);
+          resolveWait(true);
         }
-      });
+      };
+      const timer = setTimeout(() => {
+        if (!done) {
+          done = true;
+          exitListeners.delete(onExit);
+          resolveWait(false);
+        }
+      }, ms);
+      exitListeners.add(onExit);
     });
   };
 
@@ -418,7 +438,7 @@ export async function startRSpreadsheetServer(
 
   if (child.pid === undefined) {
     // Allow Node's asynchronous 'error' event (e.g. ENOENT) to arrive cleanly before rejecting.
-    await Promise.race([exitPromise, sleep(500)]);
+    await waitWithTimeout(500);
     destroyStreams();
     if (procState.spawnError !== null) {
       throw new Error(
@@ -463,30 +483,6 @@ export async function startRSpreadsheetServer(
           // Process may have exited already.
         }
       }
-
-      const waitWithTimeout = (ms: number): Promise<boolean> =>
-        new Promise((resolveWait) => {
-          if (procState.exited) {
-            resolveWait(true);
-            return;
-          }
-          let done = false;
-          const timer = setTimeout(() => {
-            if (!done) {
-              done = true;
-              resolveWait(false);
-            }
-          }, ms) as unknown as NodeTimer;
-          timer.unref?.();
-
-          void exitPromise.then(() => {
-            if (!done) {
-              done = true;
-              clearTimeout(timer as unknown as ReturnType<typeof setTimeout>);
-              resolveWait(true);
-            }
-          });
-        });
 
       const exitedGracefully = await waitWithTimeout(effectiveTimeout);
       if (!exitedGracefully && !procState.exited) {
@@ -548,7 +544,9 @@ export async function startRSpreadsheetServer(
         // Allow stdout startup banner (LAN URLs & auto-generated PIN) a brief window to flush.
         const bannerDeadline = Math.min(deadline, Date.now() + 250);
         while (!procState.bannerComplete && !procState.exited && Date.now() < bannerDeadline) {
-          await sleep(10);
+          const bannerRemaining = bannerDeadline - Date.now();
+          if (bannerRemaining <= 0) break;
+          await waitWithTimeout(Math.min(10, bannerRemaining));
         }
         break;
       } catch (err) {
@@ -556,7 +554,11 @@ export async function startRSpreadsheetServer(
       }
     }
 
-    await sleep(pollIntervalMs);
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) {
+      break;
+    }
+    await waitWithTimeout(Math.min(pollIntervalMs, remainingMs));
   }
 
   // Re-verify child liveness before returning a handle (prevents returning a dead child if it exited during health/banner wait).
