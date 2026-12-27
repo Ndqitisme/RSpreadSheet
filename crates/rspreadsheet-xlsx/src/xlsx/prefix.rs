@@ -13,6 +13,7 @@
 use std::collections::HashSet;
 
 use rspreadsheet_model::formula_refs::skip_structured_ref_brackets;
+use rspreadsheet_model::utf8::strip_ascii_prefix_ignore_case;
 
 #[inline]
 fn is_ident_start(ch: char) -> bool {
@@ -234,14 +235,16 @@ pub fn strip_openxml_formula_prefixes(raw_xml_formula: &str) -> String {
 
 fn strip_ident_prefixes(mut ident: &str) -> &str {
     loop {
-        if ident.len() > 7 && ident[..7].eq_ignore_ascii_case("_xleta.") {
-            ident = &ident[7..];
-        } else if ident.len() > 6
-            && (ident[..6].eq_ignore_ascii_case("_xlfn.")
-                || ident[..6].eq_ignore_ascii_case("_xlws.")
-                || ident[..6].eq_ignore_ascii_case("_xlpm."))
+        if let Some(rest) =
+            strip_ascii_prefix_ignore_case(ident, "_xleta.").filter(|r| !r.is_empty())
         {
-            ident = &ident[6..];
+            ident = rest;
+        } else if let Some(rest) = strip_ascii_prefix_ignore_case(ident, "_xlfn.")
+            .or_else(|| strip_ascii_prefix_ignore_case(ident, "_xlws."))
+            .or_else(|| strip_ascii_prefix_ignore_case(ident, "_xlpm."))
+            .filter(|r| !r.is_empty())
+        {
+            ident = rest;
         } else {
             break;
         }
@@ -351,8 +354,10 @@ fn rewrite_eta_callable_arg(raw_arg: &str, scope_params: &HashSet<String>) -> St
 
 fn strip_xlpm_prefixes(mut ident: &str) -> (&str, bool) {
     let mut stripped = false;
-    while ident.len() > 6 && ident[..6].eq_ignore_ascii_case("_xlpm.") {
-        ident = &ident[6..];
+    while let Some(rest) =
+        strip_ascii_prefix_ignore_case(ident, "_xlpm.").filter(|r| !r.is_empty())
+    {
+        ident = rest;
         stripped = true;
     }
     (ident, stripped)
@@ -476,7 +481,8 @@ fn rewrite_expr_with_scope(src: &str, scope_params: &HashSet<String>) -> String 
 
                 // Scoped `LET`/`LAMBDA` callable variable invocation (e.g. `LET(fn, LAMBDA(v, v*2), fn(5))`).
                 if scope_params.contains(&bare_upper)
-                    || (ident.len() > 6 && ident[..6].eq_ignore_ascii_case("_xlpm."))
+                    || strip_ascii_prefix_ignore_case(ident, "_xlpm.")
+                        .is_some_and(|r| !r.is_empty())
                 {
                     out.push_str("_xlpm.");
                     out.push_str(bare);
@@ -550,13 +556,17 @@ fn prefix_function_ident(raw_ident: &str, bare: &str, bare_upper: &str) -> Strin
         let mut cur = raw_ident;
         let mut saw_xlfn = false;
         let mut saw_xlws = false;
-        while cur.len() > 6 {
-            if cur[..6].eq_ignore_ascii_case("_xlfn.") {
+        loop {
+            if let Some(rest) =
+                strip_ascii_prefix_ignore_case(cur, "_xlfn.").filter(|r| !r.is_empty())
+            {
                 saw_xlfn = true;
-                cur = &cur[6..];
-            } else if cur[..6].eq_ignore_ascii_case("_xlws.") {
+                cur = rest;
+            } else if let Some(rest) =
+                strip_ascii_prefix_ignore_case(cur, "_xlws.").filter(|r| !r.is_empty())
+            {
                 saw_xlws = true;
-                cur = &cur[6..];
+                cur = rest;
             } else {
                 break;
             }
@@ -782,4 +792,117 @@ fn rewrite_let_or_lambda(
         rewritten_args.push(rewrite_expr_with_scope(arg, &local_scope));
     }
     format!("_xlfn.{func_upper}({})", rewritten_args.join(","))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_and_ensure_prefixes_never_panic_on_multibyte_utf8_identifiers() {
+        // Synthetic CJK, Vietnamese, and 4-byte emoji identifiers spanning byte lengths 1..20
+        // around the 6-byte (`_xlfn.`) and 7-byte (`_xleta.`) prefix boundaries.
+        let samples = [
+            "中文名称测试",
+            "表格区域",
+            "Đơn_hàng_nhãn_mác",
+            "a中文名称测试",
+            "ab表格区域",
+            "abcĐơn_hàng",
+            "📊🚀🎯🔥✅",
+            "a📊🚀🎯🔥",
+            "ab📊🚀🎯",
+        ];
+
+        for sample in samples {
+            let bounds: Vec<usize> = sample
+                .char_indices()
+                .map(|(idx, _)| idx)
+                .chain(std::iter::once(sample.len()))
+                .filter(|&len| len > 0)
+                .collect();
+
+            for &end in &bounds {
+                let ident = &sample[..end];
+                // Direct `strip_ident_prefixes` / `strip_xlpm_prefixes` (panicked on old `&ident[..7]`)
+                assert_eq!(strip_ident_prefixes(ident), ident);
+                assert_eq!(strip_xlpm_prefixes(ident), (ident, false));
+
+                // Prefixed variants must strip cleanly
+                let xlfn = format!("_XlFn.{ident}");
+                assert_eq!(strip_ident_prefixes(&xlfn), ident);
+                let xleta = format!("_XlEtA.{ident}");
+                assert_eq!(strip_ident_prefixes(&xleta), ident);
+                let xlpm = format!("_XlPm.{ident}");
+                assert_eq!(strip_xlpm_prefixes(&xlpm), (ident, true));
+
+                // Full formula import & export round-trip with CJK/Vietnamese/emoji definedName & call
+                let dn_formula = format!("=SUM({ident}, 表格区域!$A$1:$B$10)");
+                assert_eq!(
+                    strip_openxml_formula_prefixes(&dn_formula),
+                    format!("SUM({ident}, 表格区域!$A$1:$B$10)")
+                );
+                assert_eq!(
+                    ensure_openxml_formula_prefixes(&dn_formula),
+                    format!("SUM({ident}, 表格区域!$A$1:$B$10)")
+                );
+
+                // Custom non-ASCII function call goes through `rewrite_expr_with_scope` + `prefix_function_ident`
+                let call_formula = format!("={ident}(A1)");
+                assert_eq!(strip_openxml_formula_prefixes(&call_formula), format!("{ident}(A1)"));
+                assert_eq!(ensure_openxml_formula_prefixes(&call_formula), format!("{ident}(A1)"));
+            }
+        }
+
+        // Bare prefixes without trailing identifier characters stay intact
+        assert_eq!(strip_ident_prefixes("_xlfn."), "_xlfn.");
+        assert_eq!(strip_ident_prefixes("_xleta."), "_xleta.");
+        assert_eq!(strip_xlpm_prefixes("_xlpm."), ("_xlpm.", false));
+    }
+
+    #[test]
+    fn xlsx_roundtrip_with_multibyte_utf8_defined_names_never_panics() {
+        use rspreadsheet_model::{CellCoord, CellValue, DefinedName, FormulaId, SheetId, StyleId, Workbook};
+
+        let mut wb = Workbook::new();
+        let (r0, c0) = {
+            let sh = wb.sheet_mut(SheetId(0)).expect("sheet 0");
+            sh.name = "表格区域".to_string();
+            let (r0, c0) = sh.ensure_cell_ids(0, 0).expect("cell (0, 0)");
+            sh.set_cell(r0, c0, CellValue::Number(42.0), Some(FormulaId(1)), StyleId::DEFAULT);
+            (r0, c0)
+        };
+
+        // Defined names whose formulas reference multi-byte CJK, Vietnamese, and emoji identifiers
+        // spanning lengths 1..20 around the 6/7-byte prefix boundaries (exact real-world crash trigger!).
+        let dn_specs = [
+            ("中文名称测试", "中文名称测试+1"),
+            ("表格区域", "'表格区域'!$A$1:$B$10"),
+            ("Đơn_hàng_nhãn_mác", "SUM(Đơn_hàng_nhãn_mác, 表格区域)"),
+            ("Nhãn_📊🚀", "_xlfn.XLOOKUP(中文名称测试, 表格区域, Đơn_hàng_nhãn_mác)"),
+        ];
+        for (name, formula) in dn_specs {
+            wb.defined_names.push(DefinedName::new(name, None, formula));
+        }
+
+        let mut formulas = crate::MapFormulaSource::default();
+        formulas.insert_coord(
+            CellCoord::new(SheetId(0), r0, c0),
+            crate::FormulaExport {
+                xml_formula: "=SUM(中文名称测试, Đơn_hàng_nhãn_mác)".to_string(),
+                is_dynamic_array: false,
+                spill_ref: None,
+            },
+        );
+
+        let xlsx_bytes = crate::write_xlsx_bytes(&wb, &formulas).expect("write synthetic xlsx");
+        let (reloaded, deferred) =
+            crate::read_xlsx_bytes(&xlsx_bytes, &crate::LoadOptions::default())
+                .expect("read synthetic xlsx with CJK/Vietnamese/emoji definedNames");
+
+        assert_eq!(reloaded.defined_names.len(), dn_specs.len());
+        assert!(reloaded.defined_names.iter().any(|d| d.name == "中文名称测试" && d.formula == "中文名称测试+1"));
+        assert!(reloaded.defined_names.iter().any(|d| d.name == "Nhãn_📊🚀" && d.formula == "XLOOKUP(中文名称测试, 表格区域, Đơn_hàng_nhãn_mác)"));
+        assert!(deferred.iter().any(|f| f.formula == "SUM(中文名称测试, Đơn_hàng_nhãn_mác)"));
+    }
 }

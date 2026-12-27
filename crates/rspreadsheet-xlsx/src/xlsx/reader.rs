@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
+use std::sync::Arc;
 
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
@@ -20,8 +21,13 @@ use rspreadsheet_model::{
     col_letters_to_index, parse_a1_cell, unquote_sheet_name, validate_sheet_name,
 };
 
-use crate::opc::{DecompressionBudget, OpcError, OpcPackage};
+use crate::opc::{
+    DecompressionBudget, LAZY_MEDIA_DEFLATE_THRESHOLD, OpcError, OpcLazyEntry, OpcPackage,
+};
 use crate::xlsx::comments::read_sheet_comments;
+use crate::xlsx::drawing::{
+    DrawingPartLoader, REL_TYPE_DRAWING, REL_TYPE_DRAWING_STRICT, arc_bytes, parse_drawing_xml,
+};
 use crate::xlsx::metadata::{
     INTERNAL_ROUNDTRIP_SIDECAR_PATH, OpcRelationship, ParsedMetadataInfo, PreservedCellMeta,
     PreservedWorkbookTab, RoundtripSidecar, encode_roundtrip_sidecar, parse_metadata_xml,
@@ -102,6 +108,128 @@ pub(crate) fn contains_ole2_encrypted_package(bytes: &[u8]) -> bool {
     bytes
         .windows(NEEDLE_UTF16LE.len())
         .any(|w| w == NEEDLE_UTF16LE)
+}
+
+/// Lightweight OpenXML workbook metadata returned by [`inspect_xlsx_metadata`] without parsing
+/// worksheet XML payloads.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct XlsxMetadata {
+    /// Ordered worksheet tab names matching [`read_xlsx_bytes`].
+    pub sheet_names: Vec<String>,
+    /// Zero-based active worksheet index (`workbookView@activeTab` mapped to worksheet tabs).
+    pub active_sheet_index: usize,
+}
+
+/// Performs a fast (`<1 ms`) OpenXML header scan over `bytes` without parsing any worksheet XML:
+/// - Verifies ZIP magic, Central Directory, every Local File Header, path safety, encryption, and
+///   archive-wide decompression budget (`256 MiB` + expansion-ratio guard).
+/// - Inflates and parses ONLY `_rels/.rels`, `xl/workbook.xml`, and `xl/_rels/workbook.xml.rels`.
+/// - Verifies that every referenced worksheet part exists in the ZIP archive and returns the
+///   real worksheet tab names and active tab index.
+pub fn inspect_xlsx_metadata(bytes: &[u8]) -> Result<XlsxMetadata, IoError> {
+    if bytes.is_empty() {
+        return Err(IoError::EmptyInput);
+    }
+
+    match detect_format_magic(bytes) {
+        SpreadsheetFileFormat::Xlsx => {}
+        SpreadsheetFileFormat::Xls => {
+            if contains_ole2_encrypted_package(bytes) {
+                return Err(IoError::Encrypted);
+            }
+            return Err(IoError::FormatMismatch {
+                expected: "XLSX (OPC ZIP)",
+                detected: SpreadsheetFileFormat::Xls,
+            });
+        }
+        SpreadsheetFileFormat::Csv => {
+            return Err(IoError::FormatMismatch {
+                expected: "XLSX (OPC ZIP)",
+                detected: SpreadsheetFileFormat::Csv,
+            });
+        }
+    }
+
+    let pkg = match OpcPackage::open(bytes) {
+        Ok(p) => p,
+        Err(OpcError::EncryptedEntry(_)) => return Err(IoError::Encrypted),
+        Err(other) => return Err(IoError::Zip(other)),
+    };
+
+    let limit = crate::DEFAULT_MAX_UNCOMPRESSED_BYTES;
+    pkg.validate_declared_budget(limit).map_err(|err| match err {
+        OpcError::EncryptedEntry(_) => IoError::Encrypted,
+        other => IoError::Zip(other),
+    })?;
+
+    let mut budget = DecompressionBudget::new(limit);
+    let mut buffered_cache: HashMap<String, Vec<u8>> = HashMap::new();
+    let map_opc_err = |err: OpcError| match err {
+        OpcError::EncryptedEntry(_) => IoError::Encrypted,
+        other => IoError::Zip(other),
+    };
+
+    let workbook_path = find_workbook_part_path_lazy(&pkg, &mut buffered_cache, &mut budget)?;
+    let wb_dir = parent_dir(&workbook_path);
+    let wb_rels_path = rels_path_for(&workbook_path);
+
+    let workbook_xml = pkg
+        .read_entry_buffered(&workbook_path, &mut budget)
+        .map_err(map_opc_err)?
+        .ok_or_else(|| IoError::MissingRequiredPart(workbook_path.clone()))?;
+
+    let wb_rels: Vec<OpcRelationship> = match pkg
+        .read_entry_buffered(&wb_rels_path, &mut budget)
+        .map_err(map_opc_err)?
+    {
+        Some(raw) => parse_rels_xml(&raw)?,
+        None => Vec::new(),
+    };
+    let rel_by_id: HashMap<&str, &OpcRelationship> =
+        wb_rels.iter().map(|r| (r.id.as_str(), r)).collect();
+
+    let parsed_wb = parse_workbook_xml(&workbook_xml)?;
+    let mut dummy_wb = Workbook::empty();
+    let mut sheet_names = Vec::with_capacity(parsed_wb.sheets.len());
+    let mut decl_idx_to_sheet_idx: Vec<Option<usize>> = Vec::with_capacity(parsed_wb.sheets.len());
+
+    for decl in &parsed_wb.sheets {
+        let Some(rel) = rel_by_id.get(decl.rel_id.as_str()).copied() else {
+            decl_idx_to_sheet_idx.push(None);
+            continue;
+        };
+        if rel.rel_type != REL_TYPE_WORKSHEET && rel.rel_type != REL_TYPE_WORKSHEET_STRICT {
+            decl_idx_to_sheet_idx.push(None);
+            continue;
+        }
+        let target_path = resolve_opc_target(&wb_dir, &rel.target);
+        if pkg.resolve_key(&target_path).is_none() {
+            return Err(IoError::MissingRequiredPart(target_path));
+        }
+        let safe_name = make_unique_valid_sheet_name(&decl.name, &dummy_wb);
+        dummy_wb
+            .add_sheet(safe_name.clone())
+            .map_err(|e| IoError::Model(e.to_string()))?;
+        let idx = sheet_names.len();
+        sheet_names.push(safe_name);
+        decl_idx_to_sheet_idx.push(Some(idx));
+    }
+
+    if sheet_names.is_empty() {
+        return Err(IoError::InvalidSpreadsheetStructure(
+            "workbook contains no valid worksheets".to_string(),
+        ));
+    }
+
+    let active_sheet_index = parsed_wb
+        .active_tab
+        .and_then(|tab| decl_idx_to_sheet_idx.get(tab).copied().flatten())
+        .unwrap_or(0);
+
+    Ok(XlsxMetadata {
+        sheet_names,
+        active_sheet_index,
+    })
 }
 
 /// Reads an OpenXML `.xlsx` / `.xlsm` byte buffer into a [`Workbook`] and a list of
@@ -286,6 +414,7 @@ pub fn read_xlsx_bytes(
 
     let mut all_formulas: Vec<DeferredFormula> = Vec::new();
     let mut next_formula_id: u32 = 0;
+    let mut next_drawing_id: u32 = 1;
     let mut wb_decl_idx_to_sheet_id: Vec<Option<SheetId>> =
         Vec::with_capacity(parsed_wb.sheets.len());
 
@@ -411,6 +540,143 @@ pub fn read_xlsx_bytes(
             }
         }
 
+        // Parse worksheet drawings (`xl/drawings/drawing*.xml` + `.rels` + `xl/media/*`),
+        // loading large DEFLATE media entries lazily without inflating multi-MB bitmaps!
+        let mut next_z_order: u32 = 0;
+        for r in &sheet_rels {
+            if r.rel_type != REL_TYPE_DRAWING && r.rel_type != REL_TYPE_DRAWING_STRICT {
+                continue;
+            }
+            if r.target_mode
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case("External"))
+            {
+                continue;
+            }
+            let dpath = resolve_opc_target(&sheet_dir, &r.target);
+            let Some(canon_dpath) = pkg.resolve_key(&dpath).map(str::to_string) else {
+                continue;
+            };
+            let Some(dxml) = read_part(&canon_dpath, &mut buffered_cache, &mut budget)? else {
+                continue;
+            };
+            let drels_path = rels_path_for(&canon_dpath);
+            let drels = match read_part(&drels_path, &mut buffered_cache, &mut budget)? {
+                Some(raw) => parse_rels_xml(&raw)?,
+                None => Vec::new(),
+            };
+            struct OpcDrawingLoader<'p, 'b> {
+                pkg: &'p OpcPackage<'b>,
+                buffered_cache: &'p mut HashMap<String, Vec<u8>>,
+                budget: &'p mut DecompressionBudget,
+                regenerated_keys_lower: &'p mut HashSet<String>,
+            }
+            impl DrawingPartLoader for OpcDrawingLoader<'_, '_> {
+                fn load_media(
+                    &mut self,
+                    media_path: &str,
+                ) -> Result<
+                    Option<(rspreadsheet_model::MediaMime, rspreadsheet_model::MediaPayload)>,
+                    IoError,
+                > {
+                    let Some(canon_mpath) = self.pkg.resolve_key(media_path).map(str::to_string)
+                    else {
+                        return Ok(None);
+                    };
+                    self.regenerated_keys_lower
+                        .insert(canon_mpath.to_ascii_lowercase());
+                    if let Some(cached) = self.buffered_cache.remove(&canon_mpath) {
+                        let mime = rspreadsheet_model::MediaMime::detect(&cached, &canon_mpath);
+                        return Ok(Some((
+                            mime,
+                            rspreadsheet_model::MediaPayload::Raw(arc_bytes(cached)),
+                        )));
+                    }
+                    let Some(entry) = self
+                        .pkg
+                        .read_entry_lazy_if_large(
+                            &canon_mpath,
+                            LAZY_MEDIA_DEFLATE_THRESHOLD,
+                            self.budget,
+                        )
+                        .map_err(|err| match err {
+                            OpcError::EncryptedEntry(_) => IoError::Encrypted,
+                            other => IoError::Zip(other),
+                        })?
+                    else {
+                        return Ok(None);
+                    };
+                    match entry {
+                        OpcLazyEntry::Raw(data) => {
+                            let mime = rspreadsheet_model::MediaMime::detect(&data, &canon_mpath);
+                            Ok(Some((
+                                mime,
+                                rspreadsheet_model::MediaPayload::Raw(arc_bytes(data)),
+                            )))
+                        }
+                        OpcLazyEntry::Deflated {
+                            compressed,
+                            uncompressed_len,
+                            crc32,
+                            header_preview,
+                            header_preview_len,
+                        } => {
+                            let mime = rspreadsheet_model::MediaMime::detect(
+                                &header_preview[..header_preview_len],
+                                &canon_mpath,
+                            );
+                            Ok(Some((
+                                mime,
+                                rspreadsheet_model::MediaPayload::Deflated {
+                                    compressed: arc_bytes(compressed),
+                                    uncompressed_len,
+                                    crc32,
+                                },
+                            )))
+                        }
+                    }
+                }
+
+                fn read_part(&mut self, part_path: &str) -> Result<Option<Vec<u8>>, IoError> {
+                    let Some(canon) = self.pkg.resolve_key(part_path) else {
+                        return Ok(None);
+                    };
+                    if let Some(existing) = self.buffered_cache.get(canon) {
+                        return Ok(Some(existing.clone()));
+                    }
+                    let Some(data) = self
+                        .pkg
+                        .read_entry_buffered(canon, self.budget)
+                        .map_err(|err| match err {
+                            OpcError::EncryptedEntry(_) => IoError::Encrypted,
+                            other => IoError::Zip(other),
+                        })?
+                    else {
+                        return Ok(None);
+                    };
+                    self.buffered_cache.insert(canon.to_string(), data.clone());
+                    Ok(Some(data))
+                }
+            }
+            let mut loader = OpcDrawingLoader {
+                pkg: &pkg,
+                buffered_cache: &mut buffered_cache,
+                budget: &mut budget,
+                regenerated_keys_lower: &mut regenerated_keys_lower,
+            };
+            parse_drawing_xml(
+                &canon_dpath,
+                &dxml,
+                &drels,
+                &stylesheet.palette,
+                &mut wb,
+                sid,
+                &mut next_drawing_id,
+                &mut next_z_order,
+                &mut loader,
+            )?;
+        }
+
         wb_decl_idx_to_sheet_id.push(Some(sid));
     }
 
@@ -458,10 +724,49 @@ pub fn read_xlsx_bytes(
     }
 
     // 8. Populate `wb.unknown_parts.raw_zip_entries` with 100% of untouched ZIP entries byte-for-byte
-    //    plus our internal round-trip binding sidecar.
+    //    (as shared `Arc<[u8]>` so CRDT bootstrap does zero deep clones!) and keep any unreferenced
+    //    `xl/media/*` entries in `wb.media` with lazy DEFLATE storage, plus our internal round-trip sidecar.
     let all_keys: Vec<String> = pkg.keys().map(str::to_string).collect();
     for path in all_keys {
-        if regenerated_keys_lower.contains(&path.to_ascii_lowercase()) {
+        let lower = path.to_ascii_lowercase();
+        if regenerated_keys_lower.contains(&lower) {
+            continue;
+        }
+        if lower.starts_with("xl/media/") {
+            let entry = if let Some(cached) = buffered_cache.remove(&path) {
+                OpcLazyEntry::Raw(cached)
+            } else if let Some(lazy) = pkg
+                .read_entry_lazy_if_large(&path, LAZY_MEDIA_DEFLATE_THRESHOLD, &mut budget)
+                .map_err(map_opc_err)?
+            {
+                lazy
+            } else {
+                continue;
+            };
+            match entry {
+                OpcLazyEntry::Raw(data) => {
+                    wb.media.insert_raw(path, arc_bytes(data));
+                }
+                OpcLazyEntry::Deflated {
+                    compressed,
+                    uncompressed_len,
+                    crc32,
+                    header_preview,
+                    header_preview_len,
+                } => {
+                    let mime = rspreadsheet_model::MediaMime::detect(
+                        &header_preview[..header_preview_len],
+                        &path,
+                    );
+                    wb.media.insert_deflated(
+                        path,
+                        mime,
+                        arc_bytes(compressed),
+                        uncompressed_len,
+                        crc32,
+                    );
+                }
+            }
             continue;
         }
         let data = if let Some(cached) = buffered_cache.remove(&path) {
@@ -474,12 +779,12 @@ pub fn read_xlsx_bytes(
         } else {
             continue;
         };
-        wb.unknown_parts.raw_zip_entries.insert(path, data);
+        wb.unknown_parts.raw_zip_entries.insert(path, Arc::from(data));
     }
     let sidecar_bytes = encode_roundtrip_sidecar(&sidecar)?;
     wb.unknown_parts
         .raw_zip_entries
-        .insert(INTERNAL_ROUNDTRIP_SIDECAR_PATH.to_string(), sidecar_bytes);
+        .insert(INTERNAL_ROUNDTRIP_SIDECAR_PATH.to_string(), Arc::from(sidecar_bytes));
 
     Ok((wb, all_formulas))
 }
@@ -1217,12 +1522,23 @@ fn parse_sheet_views<R: BufRead>(
     sheet_id: SheetId,
 ) -> Result<(), IoError> {
     let mut buf = Vec::new();
+    let mut primary_view_applied = false;
     loop {
         buf.clear();
         match reader
             .read_event_into(&mut buf)
             .map_err(|e| IoError::Xml(e.to_string()))?
         {
+            Event::Start(e) if e.local_name().as_ref() == "sheetView" => {
+                if !primary_view_applied {
+                    primary_view_applied = apply_sheet_view_attrs(&e, wb, sheet_id)?;
+                }
+            }
+            Event::Empty(e) if e.local_name().as_ref() == "sheetView" => {
+                if !primary_view_applied {
+                    primary_view_applied = apply_sheet_view_attrs(&e, wb, sheet_id)?;
+                }
+            }
             Event::Start(e) if e.local_name().as_ref() == "pane" => {
                 apply_pane_freeze(&e, wb, sheet_id)?;
                 skip_element(reader, &e)?;
@@ -1236,6 +1552,30 @@ fn parse_sheet_views<R: BufRead>(
         }
     }
     Ok(())
+}
+
+fn apply_sheet_view_attrs(
+    e: &BytesStart<'_>,
+    wb: &mut Workbook,
+    sheet_id: SheetId,
+) -> Result<bool, IoError> {
+    if let Some(vid) = attr_local(e, "workbookViewId")? {
+        if vid.trim() != "0" {
+            return Ok(false);
+        }
+    }
+    let show_gridlines = attr_local(e, "showGridLines")?.map(|v| parse_xml_bool(&v));
+    let show_formulas = attr_local(e, "showFormulas")?.map(|v| parse_xml_bool(&v));
+    if show_gridlines.is_some() || show_formulas.is_some() {
+        let sh = sheet_mut_or_err(wb, sheet_id)?;
+        if let Some(g) = show_gridlines {
+            sh.show_gridlines = g;
+        }
+        if let Some(f) = show_formulas {
+            sh.show_formulas = f;
+        }
+    }
+    Ok(true)
 }
 
 fn apply_pane_freeze(

@@ -15,13 +15,13 @@ pub mod xlsx;
 
 pub use csv::{detect_csv_delimiter, read_csv_streaming, write_csv_bytes};
 pub use opc::{
-    DEFAULT_MAX_UNCOMPRESSED_BYTES, MAX_ZIP_ENTRIES, OpcArchive, OpcError, OpcWriter,
-    ZipCompression, sanitize_opc_path,
+    DEFAULT_MAX_UNCOMPRESSED_BYTES, LAZY_MEDIA_DEFLATE_THRESHOLD, MAX_ZIP_ENTRIES, OpcArchive,
+    OpcError, OpcWriter, ZipCompression, sanitize_opc_path,
 };
 pub use xlsx::{
-    ensure_openxml_formula_prefixes, extract_xf0_style, read_xlsx_bytes,
-    strip_openxml_formula_prefixes, translate_shared_formula, write_xlsx_bytes,
-    write_xlsx_bytes_with_xf0,
+    XlsxMetadata, ensure_openxml_formula_prefixes, extract_xf0_style, inflate_media_asset,
+    inflate_media_payload, inspect_xlsx_metadata, read_xlsx_bytes, strip_openxml_formula_prefixes,
+    translate_shared_formula, write_xlsx_bytes, write_xlsx_bytes_with_xf0,
 };
 
 /// Magic bytes of a standard ZIP Local File Header (`PK\x03\x04`).
@@ -201,6 +201,9 @@ impl FormulaExportSource for MapFormulaSource {
             .or_else(|| self.by_id.get(&formula_id).cloned())
     }
 }
+
+/// Convenience alias for [`IoError`] used by OpenXML `.xlsx` inspection and I/O helpers.
+pub type XlsxError = IoError;
 
 /// Actionable, user-facing I/O error type for `.xlsx` and `.csv` operations (compliant with rule `B8`).
 #[derive(Clone, PartialEq, Eq, Debug)]

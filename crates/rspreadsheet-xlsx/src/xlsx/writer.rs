@@ -15,6 +15,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufWriter, Write};
+use std::sync::Arc;
 
 use quick_xml::Reader;
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
@@ -32,6 +33,9 @@ use rspreadsheet_model::{
 use crate::opc::{OpcWriter, ZipCompression};
 use crate::xlsx::comments::{
     CT_COMMENTS, CT_VML_DRAWING, REL_TYPE_VML_DRAWING, plan_sheet_comments,
+};
+use crate::xlsx::drawing::{
+    REL_TYPE_DRAWING_STRICT, collect_shifted_drawing_parts, rewrite_drawing_xml_anchors,
 };
 use crate::xlsx::metadata::{
     CONTENT_TYPE_SHEET_METADATA, INTERNAL_ROUNDTRIP_SIDECAR_PATH, OpcRelationship,
@@ -914,6 +918,54 @@ pub fn write_xlsx_bytes_with_xf0(
         write_opc_part(&mut opc, &mut written_paths_lower, rels_path, rels_bytes)?;
     }
 
+    // Patch any preserved `xl/drawings/drawing*.xml` whose anchored rows/columns shifted due to
+    // insert/delete rows or columns (unshifted drawings stay 100% untouched byte-for-byte!).
+    for sh in &wb.sheets {
+        if sh.drawings.is_empty() {
+            continue;
+        }
+        let shifted_parts = collect_shifted_drawing_parts(sh);
+        for (part_path, updates) in shifted_parts {
+            let lower = part_path.to_ascii_lowercase();
+            if written_paths_lower.contains(&lower) || deleted_part_paths_lower.contains(&lower) {
+                continue;
+            }
+            if let Some(orig_xml) =
+                find_raw_entry_ci(&wb.unknown_parts.raw_zip_entries, &part_path)
+            {
+                let patched = rewrite_drawing_xml_anchors(orig_xml, &updates)?;
+                write_opc_part(&mut opc, &mut written_paths_lower, &part_path, &patched)?;
+            }
+        }
+    }
+
+    // Write back all embedded media parts from `wb.media`, passing pre-compressed DEFLATE streams
+    // directly through to the ZIP archive without decompression or recompression!
+    for (_, asset) in wb.media.iter() {
+        let lower = asset.path.to_ascii_lowercase();
+        if written_paths_lower.contains(&lower) || deleted_part_paths_lower.contains(&lower) {
+            continue;
+        }
+        match &asset.payload {
+            rspreadsheet_model::MediaPayload::Raw(bytes) => {
+                write_opc_part(&mut opc, &mut written_paths_lower, &asset.path, bytes)?;
+            }
+            rspreadsheet_model::MediaPayload::Deflated {
+                compressed,
+                uncompressed_len,
+                crc32,
+            } => {
+                opc.add_precompressed_deflate(
+                    &asset.path,
+                    compressed,
+                    *uncompressed_len as u64,
+                    *crc32,
+                )?;
+                written_paths_lower.insert(lower);
+            }
+        }
+    }
+
     // Write back 100% of untouched unknown parts (`xl/charts/*`, `xl/chartsheets/*`, `xl/pivotTables/*`,
     // `xl/vbaProject.bin`, `xl/drawings/*`, `xl/media/*`, `xl/slicers/*`, `docProps/*`, `customXml/*`,
     // untouched `.rels`, etc.), skipping internal round-trip sidecars and deleted parts!
@@ -1013,13 +1065,16 @@ fn write_opc_part(
     Ok(())
 }
 
-fn find_raw_entry_ci<'a>(map: &'a BTreeMap<String, Vec<u8>>, target: &str) -> Option<&'a [u8]> {
+fn find_raw_entry_ci<'a>(
+    map: &'a BTreeMap<String, Arc<[u8]>>,
+    target: &str,
+) -> Option<&'a [u8]> {
     if let Some(v) = map.get(target) {
-        return Some(v.as_slice());
+        return Some(v.as_ref());
     }
     map.iter()
         .find(|(k, _)| k.eq_ignore_ascii_case(target))
-        .map(|(_, v)| v.as_slice())
+        .map(|(_, v)| v.as_ref())
 }
 
 fn alloc_next_rel_id(used: &mut HashSet<String>) -> String {
@@ -1464,6 +1519,12 @@ fn write_worksheet_xml_to<W: Write>(
         .write_event(Event::Start(BytesStart::new("sheetViews")))
         .map_err(|e| IoError::Xml(e.to_string()))?;
     let mut sv = BytesStart::new("sheetView");
+    if !sh.show_gridlines {
+        sv.push_attribute(("showGridLines", "0"));
+    }
+    if sh.show_formulas {
+        sv.push_attribute(("showFormulas", "1"));
+    }
     sv.push_attribute(("workbookViewId", "0"));
     if sh.id == wb.active_sheet {
         sv.push_attribute(("tabSelected", "1"));
@@ -1577,7 +1638,7 @@ fn write_worksheet_xml_to<W: Write>(
     }
 
     // 8. `<mergeCells>`
-    let active_merges = sh.active_merges();
+    let active_merges = sh.active_merges_shared();
     if !active_merges.is_empty() {
         let mut mc_root = BytesStart::new("mergeCells");
         let cnt_s = active_merges.len().to_string();
@@ -1585,7 +1646,7 @@ fn write_worksheet_xml_to<W: Write>(
         writer
             .write_event(Event::Start(mc_root))
             .map_err(|e| IoError::Xml(e.to_string()))?;
-        for (_, rect) in &active_merges {
+        for (_, rect) in active_merges.iter() {
             let mut mc = BytesStart::new("mergeCell");
             let r_str = format_visual_rect_a1(*rect);
             mc.push_attribute(("ref", r_str.as_str()));
@@ -1854,7 +1915,7 @@ fn write_worksheet_xml_to<W: Write>(
     // 18–20. Preserved worksheet relationship references (`<drawing>`, `<legacyDrawing>`, `<tableParts>`)
     // in exact ECMA-376 `CT_Worksheet` order so Charts, Drawings, Comments/VML, and Tables remain 100% linked!
     for r in existing_sh_rels {
-        if r.rel_type == REL_TYPE_DRAWING {
+        if r.rel_type == REL_TYPE_DRAWING || r.rel_type == REL_TYPE_DRAWING_STRICT {
             let mut d = BytesStart::new("drawing");
             d.push_attribute(("r:id", r.id.as_str()));
             writer
@@ -1942,6 +2003,25 @@ fn collect_custom_col_runs(sh: &SheetStore) -> Vec<(u32, u32, rspreadsheet_model
     runs
 }
 
+#[inline]
+fn format_a1_into(buf: &mut String, row_0: u32, col_0: u32) {
+    use std::fmt::Write as _;
+    buf.clear();
+    let mut c = col_0 + 1;
+    let mut letters = [0u8; 4];
+    let mut len = 0usize;
+    while c > 0 {
+        let rem = ((c - 1) % 26) as u8;
+        letters[len] = b'A' + rem;
+        len += 1;
+        c = (c - 1) / 26;
+    }
+    for i in (0..len).rev() {
+        buf.push(letters[i] as char);
+    }
+    let _ = write!(buf, "{}", row_0 + 1);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_sheet_data_section<W: Write>(
     writer: &mut Writer<W>,
@@ -1954,6 +2034,8 @@ fn write_sheet_data_section<W: Write>(
     sst_builder: &mut SharedStringsBuilder,
     hyperlinks_out: &mut Vec<(u32, u32, Hyperlink)>,
 ) -> Result<(), IoError> {
+    use std::fmt::Write as _;
+
     // Index rare extras-only cells and empty-on-import preserved metadata cells by `RowId`
     // so we stream row-by-row with O(cols_in_row) temporary RAM instead of materializing all
     // populated cells across the entire worksheet into a single giant `Vec`.
@@ -1993,9 +2075,36 @@ fn write_sheet_data_section<W: Write>(
         .write_event(Event::Start(BytesStart::new("sheetData")))
         .map_err(|e| IoError::Xml(e.to_string()))?;
 
-    let mut row_cells: Vec<(u32, ColId, CellView)> = Vec::new();
+    // Visit ONLY populated / custom-metric / preserved-metadata rows (`O(pop log pop)` instead of
+    // iterating `1,048,576` empty rows on sparse workbooks!).
+    let mut rows_to_visit = sh.populated_or_custom_metric_rows();
+    if !empty_meta_by_row.is_empty() {
+        let mut seen: HashSet<RowId> = rows_to_visit.iter().map(|&(_, rid)| rid).collect();
+        let mut added = false;
+        for &rid in empty_meta_by_row.keys() {
+            if seen.insert(rid) {
+                if let Some(vr) = sh.rows.index_of(rid) {
+                    rows_to_visit.push((vr, rid));
+                    added = true;
+                }
+            }
+        }
+        if added {
+            rows_to_visit.sort_unstable_by_key(|&(vr, _)| vr);
+        }
+    }
 
-    for (v_row, rid) in sh.rows.iter() {
+    let mut row_cells: Vec<(u32, ColId, CellView)> = Vec::new();
+    let mut r_buf = String::with_capacity(16);
+    let mut ht_buf = String::with_capacity(24);
+    let mut ol_buf = String::with_capacity(8);
+    let mut a1_buf = String::with_capacity(16);
+    let mut attr_buf = String::with_capacity(16);
+    let mut cm_buf = String::with_capacity(16);
+    let mut vm_buf = String::with_capacity(16);
+    let mut v_buf = String::with_capacity(32);
+
+    for (v_row, rid) in rows_to_visit {
         let row_metric = sh.rows.metric_of(rid);
         let has_custom_metric =
             row_metric.explicitly_sized || row_metric.hidden || row_metric.outline_level > 0;
@@ -2035,18 +2144,21 @@ fn write_sheet_data_section<W: Write>(
         }
 
         let mut r_elem = BytesStart::new("row");
-        let r_1b = (v_row + 1).to_string();
-        r_elem.push_attribute(("r", r_1b.as_str()));
+        r_buf.clear();
+        let _ = write!(r_buf, "{}", v_row + 1);
+        r_elem.push_attribute(("r", r_buf.as_str()));
         if row_metric.explicitly_sized {
-            let ht_s = format!("{}", px_to_points(row_metric.size_px));
-            r_elem.extend_attributes([("ht", ht_s.as_str()), ("customHeight", "1")]);
+            ht_buf.clear();
+            let _ = write!(ht_buf, "{}", px_to_points(row_metric.size_px));
+            r_elem.extend_attributes([("ht", ht_buf.as_str()), ("customHeight", "1")]);
         }
         if row_metric.hidden {
             r_elem.push_attribute(("hidden", "1"));
         }
         if row_metric.outline_level > 0 {
-            let ol_s = row_metric.outline_level.to_string();
-            r_elem.push_attribute(("outlineLevel", ol_s.as_str()));
+            ol_buf.clear();
+            let _ = write!(ol_buf, "{}", row_metric.outline_level);
+            r_elem.push_attribute(("outlineLevel", ol_buf.as_str()));
         }
 
         if row_cells.is_empty() {
@@ -2076,68 +2188,175 @@ fn write_sheet_data_section<W: Write>(
                 .copied()
                 .unwrap_or(0);
 
-            let a1 = format_a1(vr, vc, false, false);
-            let mut c_elem = BytesStart::new("c");
-            c_elem.push_attribute(("r", a1.as_str()));
-            if xf_idx > 0 {
-                let s_str = xf_idx.to_string();
-                c_elem.push_attribute(("s", s_str.as_str()));
-            }
+            format_a1_into(&mut a1_buf, vr, vc);
 
             let preserved_cm_vm = sh_cell_meta.and_then(|m| m.get(&(crid, ccid))).filter(|m| {
                 !matches!(cell_view.value, CellValue::Empty)
                     || f_export.is_some()
                     || m.was_empty_on_import
             });
-            let mut has_cm_or_vm = false;
-
             let is_dyn = f_export.is_some_and(|fe| fe.is_dynamic_array);
-            if is_dyn {
-                if let Some(cm) = xldapr_cm_idx {
-                    let cm_s = cm.to_string();
-                    c_elem.push_attribute(("cm", cm_s.as_str()));
-                    has_cm_or_vm = true;
+            let cm_val = if is_dyn {
+                xldapr_cm_idx
+            } else {
+                preserved_cm_vm.and_then(|m| m.non_xldapr_cm)
+            };
+            let vm_val = preserved_cm_vm.and_then(|m| m.vm);
+            let has_cm_or_vm = cm_val.is_some() || vm_val.is_some();
+
+            // Zero-allocation fast XML path for plain non-formula cells without `cm`/`vm` metadata
+            // (covers >95% of cells in large workbooks with byte-for-byte identical OpenXML!).
+            if f_export.is_none() && !has_cm_or_vm {
+                let in_spill_rect = !spill_rects.is_empty()
+                    && matches!(cell_view.value, CellValue::Text(_))
+                    && spill_rects.iter().any(|r| r.contains(vr, vc));
+                if !in_spill_rect {
+                    let out_w = writer.get_mut();
+                    match &cell_view.value {
+                        CellValue::Empty => {
+                            if xf_idx > 0 {
+                                write!(out_w, "<c r=\"{}\" s=\"{}\"/>", a1_buf, xf_idx)
+                                    .map_err(|e| IoError::Xml(e.to_string()))?;
+                            }
+                            continue;
+                        }
+                        CellValue::Number(n) => {
+                            if n.is_finite() {
+                                let clean = round_15_significant(*n);
+                                if xf_idx > 0 {
+                                    if clean == 0.0 {
+                                        write!(out_w, "<c r=\"{}\" s=\"{}\"><v>0</v></c>", a1_buf, xf_idx)
+                                    } else {
+                                        write!(out_w, "<c r=\"{}\" s=\"{}\"><v>{}</v></c>", a1_buf, xf_idx, clean)
+                                    }
+                                } else if clean == 0.0 {
+                                    write!(out_w, "<c r=\"{}\"><v>0</v></c>", a1_buf)
+                                } else {
+                                    write!(out_w, "<c r=\"{}\"><v>{}</v></c>", a1_buf, clean)
+                                }
+                                .map_err(|e| IoError::Xml(e.to_string()))?;
+                            } else if xf_idx > 0 {
+                                write!(
+                                    out_w,
+                                    "<c r=\"{}\" s=\"{}\" t=\"e\"><v>{}</v></c>",
+                                    a1_buf,
+                                    xf_idx,
+                                    CellError::Num.as_str()
+                                )
+                                .map_err(|e| IoError::Xml(e.to_string()))?;
+                            } else {
+                                write!(
+                                    out_w,
+                                    "<c r=\"{}\" t=\"e\"><v>{}</v></c>",
+                                    a1_buf,
+                                    CellError::Num.as_str()
+                                )
+                                .map_err(|e| IoError::Xml(e.to_string()))?;
+                            }
+                            continue;
+                        }
+                        CellValue::Bool(b) => {
+                            let bv = if *b { "1" } else { "0" };
+                            if xf_idx > 0 {
+                                write!(out_w, "<c r=\"{}\" s=\"{}\" t=\"b\"><v>{}</v></c>", a1_buf, xf_idx, bv)
+                            } else {
+                                write!(out_w, "<c r=\"{}\" t=\"b\"><v>{}</v></c>", a1_buf, bv)
+                            }
+                            .map_err(|e| IoError::Xml(e.to_string()))?;
+                            continue;
+                        }
+                        CellValue::Error(err) => {
+                            if xf_idx > 0 {
+                                write!(
+                                    out_w,
+                                    "<c r=\"{}\" s=\"{}\" t=\"e\"><v>{}</v></c>",
+                                    a1_buf,
+                                    xf_idx,
+                                    err.as_str()
+                                )
+                            } else {
+                                write!(out_w, "<c r=\"{}\" t=\"e\"><v>{}</v></c>", a1_buf, err.as_str())
+                            }
+                            .map_err(|e| IoError::Xml(e.to_string()))?;
+                            continue;
+                        }
+                        CellValue::Text(sid) => {
+                            let sst_idx = if cell_view.has_extra {
+                                if let Some(runs) = sh.get_rich_text(crid, ccid) {
+                                    sst_builder.intern_rich(runs)
+                                } else {
+                                    sst_builder.intern_plain_id(*sid)
+                                }
+                            } else {
+                                sst_builder.intern_plain_id(*sid)
+                            };
+                            if xf_idx > 0 {
+                                write!(
+                                    out_w,
+                                    "<c r=\"{}\" s=\"{}\" t=\"s\"><v>{}</v></c>",
+                                    a1_buf, xf_idx, sst_idx
+                                )
+                            } else {
+                                write!(out_w, "<c r=\"{}\" t=\"s\"><v>{}</v></c>", a1_buf, sst_idx)
+                            }
+                            .map_err(|e| IoError::Xml(e.to_string()))?;
+                            continue;
+                        }
+                    }
                 }
-            } else if let Some(orig_cm) = preserved_cm_vm.and_then(|m| m.non_xldapr_cm) {
-                let cm_s = orig_cm.to_string();
-                c_elem.push_attribute(("cm", cm_s.as_str()));
-                has_cm_or_vm = true;
             }
 
-            if let Some(orig_vm) = preserved_cm_vm.and_then(|m| m.vm) {
-                let vm_s = orig_vm.to_string();
-                c_elem.push_attribute(("vm", vm_s.as_str()));
-                has_cm_or_vm = true;
+            let mut c_elem = BytesStart::new("c");
+            c_elem.push_attribute(("r", a1_buf.as_str()));
+            if xf_idx > 0 {
+                attr_buf.clear();
+                let _ = write!(attr_buf, "{xf_idx}");
+                c_elem.push_attribute(("s", attr_buf.as_str()));
+            }
+            if let Some(cm) = cm_val {
+                cm_buf.clear();
+                let _ = write!(cm_buf, "{cm}");
+                c_elem.push_attribute(("cm", cm_buf.as_str()));
+            }
+            if let Some(vm) = vm_val {
+                vm_buf.clear();
+                let _ = write!(vm_buf, "{vm}");
+                c_elem.push_attribute(("vm", vm_buf.as_str()));
             }
 
-            // Determine `t` attribute and `<v>` string representation.
+            // Determine `t` attribute and `<v>` string representation using reusable `v_buf`.
             let has_formula = f_export.is_some();
-            let mut v_text_opt: Option<String> = None;
+            let mut has_v = false;
+            v_buf.clear();
 
             match &cell_view.value {
                 CellValue::Empty => {}
                 CellValue::Number(n) => {
+                    has_v = true;
                     if n.is_finite() {
                         let clean = round_15_significant(*n);
-                        v_text_opt = Some(if clean == 0.0 {
-                            "0".to_string()
+                        if clean == 0.0 {
+                            v_buf.push('0');
                         } else {
-                            clean.to_string()
-                        });
+                            let _ = write!(v_buf, "{clean}");
+                        }
                     } else {
                         c_elem.push_attribute(("t", "e"));
-                        v_text_opt = Some(CellError::Num.as_str().to_string());
+                        v_buf.push_str(CellError::Num.as_str());
                     }
                 }
                 CellValue::Bool(b) => {
+                    has_v = true;
                     c_elem.push_attribute(("t", "b"));
-                    v_text_opt = Some(if *b { "1" } else { "0" }.to_string());
+                    v_buf.push(if *b { '1' } else { '0' });
                 }
                 CellValue::Error(err) => {
+                    has_v = true;
                     c_elem.push_attribute(("t", "e"));
-                    v_text_opt = Some(err.as_str().to_string());
+                    v_buf.push_str(err.as_str());
                 }
                 CellValue::Text(sid) => {
+                    has_v = true;
                     let in_spill_rect = !spill_rects.is_empty()
                         && spill_rects.iter().any(|r| r.contains(vr, vc));
                     if has_formula || in_spill_rect {
@@ -2146,7 +2365,7 @@ fn write_sheet_data_section<W: Write>(
                         // preventing `#VALUE!` in Excel!).
                         let plain_str = wb.strings.get(*sid);
                         c_elem.push_attribute(("t", "str"));
-                        v_text_opt = Some(escape_openxml_xstring(plain_str).into_owned());
+                        v_buf.push_str(&escape_openxml_xstring(plain_str));
                     } else {
                         c_elem.push_attribute(("t", "s"));
                         let sst_idx = if cell_view.has_extra {
@@ -2158,12 +2377,12 @@ fn write_sheet_data_section<W: Write>(
                         } else {
                             sst_builder.intern_plain_id(*sid)
                         };
-                        v_text_opt = Some(sst_idx.to_string());
+                        let _ = write!(v_buf, "{sst_idx}");
                     }
                 }
             }
 
-            if f_export.is_none() && v_text_opt.is_none() {
+            if f_export.is_none() && !has_v {
                 // Styled or metadata-carrying empty cell
                 if xf_idx > 0 || has_cm_or_vm {
                     writer
@@ -2181,7 +2400,7 @@ fn write_sheet_data_section<W: Write>(
                 let mut f_elem = BytesStart::new("f");
                 if fe.is_dynamic_array || fe.spill_ref.is_some() {
                     f_elem.push_attribute(("t", "array"));
-                    let ref_val = fe.spill_ref.as_deref().unwrap_or(a1.as_str());
+                    let ref_val = fe.spill_ref.as_deref().unwrap_or(a1_buf.as_str());
                     f_elem.push_attribute(("ref", ref_val));
                 }
                 writer
@@ -2195,12 +2414,12 @@ fn write_sheet_data_section<W: Write>(
                     .map_err(|e| IoError::Xml(e.to_string()))?;
             }
 
-            if let Some(v_txt) = v_text_opt {
+            if has_v {
                 writer
                     .write_event(Event::Start(BytesStart::new("v")))
                     .map_err(|e| IoError::Xml(e.to_string()))?;
                 writer
-                    .write_event(Event::Text(BytesText::new(&v_txt)))
+                    .write_event(Event::Text(BytesText::new(&v_buf)))
                     .map_err(|e| IoError::Xml(e.to_string()))?;
                 writer
                     .write_event(Event::End(BytesEnd::new("v")))

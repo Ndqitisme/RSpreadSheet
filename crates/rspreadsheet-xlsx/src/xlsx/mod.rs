@@ -2,6 +2,7 @@
 //! stylesheet codec, and `xl/metadata.xml` (`XLDAPR`) merger.
 
 mod comments;
+pub mod drawing;
 pub mod metadata;
 pub mod prefix;
 pub mod reader;
@@ -10,13 +11,14 @@ pub mod styles;
 pub mod writer;
 pub mod xml_util;
 
+pub use drawing::{inflate_media_asset, inflate_media_payload};
 pub use metadata::{
     CONTENT_TYPE_SHEET_METADATA, OpcRelationship, ParsedMetadataInfo, REL_TYPE_SHEET_METADATA,
     XDA_NAMESPACE, XLDAPR_EXT_URI, XLDAPR_METADATA_NAME, build_or_merge_xldapr_metadata,
     parse_metadata_xml, parse_rels_xml, resolve_opc_target, write_rels_xml,
 };
 pub use prefix::{ensure_openxml_formula_prefixes, strip_openxml_formula_prefixes};
-pub use reader::read_xlsx_bytes;
+pub use reader::{XlsxMetadata, inspect_xlsx_metadata, read_xlsx_bytes};
 pub use shared_formula::{translate_shared_formula, transpose_formula};
 pub use styles::{
     ColorPalette, DEFAULT_OFFICE_THEME_COLORS, ParsedStylesheet, STANDARD_INDEXED_COLORS,

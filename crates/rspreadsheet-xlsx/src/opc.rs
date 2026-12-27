@@ -27,6 +27,10 @@ use miniz_oxide::{DataFormat, MZFlush, MZStatus};
 /// for buffered (non-streamed) OPC entries.
 pub const DEFAULT_MAX_UNCOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
 
+/// Uncompressed size threshold above which `DEFLATE`-compressed media entries (`xl/media/*`)
+/// remain stored as raw compressed DEFLATE streams in memory and are inflated on demand (`256 KiB`).
+pub const LAZY_MEDIA_DEFLATE_THRESHOLD: usize = 256 * 1024;
+
 /// Maximum uncompressed size allowed for a single streamed XML entry (`4 GiB`).
 pub const MAX_STREAMED_XML_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
@@ -584,6 +588,19 @@ pub(crate) struct OpcPackage<'a> {
     entries: BTreeMap<String, LazyEntryMeta>,
 }
 
+/// Result of [`OpcPackage::read_entry_lazy_if_large`]: either eagerly unpacked bytes or raw
+/// compressed DEFLATE bytes paired with a 64-byte inflated header preview for magic-byte sniffing.
+pub(crate) enum OpcLazyEntry {
+    Raw(Vec<u8>),
+    Deflated {
+        compressed: Vec<u8>,
+        uncompressed_len: usize,
+        crc32: u32,
+        header_preview: [u8; 64],
+        header_preview_len: usize,
+    },
+}
+
 /// Archive-wide cumulative decompression budget enforced across ALL entries (both buffered
 /// metadata/parts and streamed `sharedStrings.xml` / `sheet*.xml`), preventing multi-sheet
 /// zip-bombs and WASM32 out-of-memory hangs.
@@ -856,6 +873,31 @@ impl<'a> OpcPackage<'a> {
         self.entries.keys().map(String::as_str)
     }
 
+    /// Validates every entry's compression method and declared uncompressed size against
+    /// `DecompressionBudget` without inflating payload bytes (rejects declared zip bombs in `<0.1 ms`).
+    pub(crate) fn validate_declared_budget(&self, max_total_bytes: usize) -> Result<(), OpcError> {
+        let mut budget = DecompressionBudget::new(max_total_bytes);
+        for (key, meta) in &self.entries {
+            if meta.method != METHOD_STORED && meta.method != METHOD_DEFLATE {
+                return Err(OpcError::UnsupportedCompressionMethod {
+                    entry: key.clone(),
+                    method: meta.method,
+                });
+            }
+            let comp_len = (meta.data_end - meta.data_start) as u64;
+            if meta.method == METHOD_STORED && comp_len != meta.uncomp_size {
+                return Err(OpcError::SizeMismatch {
+                    entry: key.clone(),
+                    expected: usize::try_from(meta.uncomp_size).unwrap_or(usize::MAX),
+                    actual: usize::try_from(comp_len).unwrap_or(usize::MAX),
+                });
+            }
+            budget.check_projected(key, meta.uncomp_size, comp_len)?;
+            budget.record(meta.uncomp_size, comp_len);
+        }
+        Ok(())
+    }
+
     /// Fully unpacks a single buffered entry into `Vec<u8>`, charging `budget` against the
     /// archive-wide cumulative byte ceiling and expansion-ratio guard.
     pub fn read_entry_buffered(
@@ -935,6 +977,88 @@ impl<'a> OpcPackage<'a> {
         budget.check_projected(key, decompressed.len() as u64, comp_len)?;
         budget.record(decompressed.len() as u64, comp_len);
         Ok(Some(decompressed))
+    }
+
+    /// Reads an entry either eagerly (`OpcLazyEntry::Raw`) when `STORED` or `<= threshold`, or
+    /// keeps its raw `DEFLATE` bytes intact (`OpcLazyEntry::Deflated`) when larger than `threshold`
+    /// while inflating only the first 64 bytes for magic-byte sniffing and charging `budget`.
+    pub fn read_entry_lazy_if_large(
+        &self,
+        path: &str,
+        threshold: usize,
+        budget: &mut DecompressionBudget,
+    ) -> Result<Option<OpcLazyEntry>, OpcError> {
+        let Some(key) = self.resolve_key(path) else {
+            return Ok(None);
+        };
+        let meta = &self.entries[key];
+        if meta.method != METHOD_DEFLATE || meta.uncomp_size <= threshold as u64 {
+            return self
+                .read_entry_buffered(key, budget)
+                .map(|opt| opt.map(OpcLazyEntry::Raw));
+        }
+        let comp_slice = &self.bytes[meta.data_start..meta.data_end];
+        let comp_len = comp_slice.len() as u64;
+        budget.check_projected(key, meta.uncomp_size, comp_len)?;
+        let remaining_budget = budget.remaining_usize();
+        let uncomp_size = usize::try_from(meta.uncomp_size).map_err(|_| {
+            OpcError::DecompressionLimitExceeded {
+                entry: key.to_string(),
+                limit_bytes: budget.limit_usize(),
+            }
+        })?;
+        if uncomp_size > remaining_budget {
+            return Err(OpcError::DecompressionLimitExceeded {
+                entry: key.to_string(),
+                limit_bytes: budget.limit_usize(),
+            });
+        }
+
+        // Inflate ONLY the leading 64 bytes to sniff magic headers (PNG/JPEG/BMP/GIF/WebP/EMF/WMF)
+        // without materializing multi-megabyte uncompressed bitmaps during open!
+        let mut state = InflateState::new_boxed(DataFormat::Raw);
+        let mut header_preview = [0u8; 64];
+        let mut out_pos = 0usize;
+        let mut in_pos = 0usize;
+        while out_pos < header_preview.len() && in_pos <= comp_slice.len() {
+            let res = stream_inflate(
+                &mut state,
+                &comp_slice[in_pos..],
+                &mut header_preview[out_pos..],
+                MZFlush::None,
+            );
+            in_pos += res.bytes_consumed;
+            out_pos += res.bytes_written;
+            match res.status {
+                Ok(MZStatus::StreamEnd) => break,
+                Ok(MZStatus::Ok) => {
+                    if res.bytes_consumed == 0 && res.bytes_written == 0 {
+                        break;
+                    }
+                }
+                Ok(MZStatus::NeedDict) => {
+                    return Err(OpcError::DecompressionFailed {
+                        entry: key.to_string(),
+                        detail: "unexpected preset dictionary in raw DEFLATE".to_string(),
+                    });
+                }
+                Err(err) => {
+                    return Err(OpcError::DecompressionFailed {
+                        entry: key.to_string(),
+                        detail: format!("{err:?}"),
+                    });
+                }
+            }
+        }
+
+        budget.record(meta.uncomp_size, comp_len);
+        Ok(Some(OpcLazyEntry::Deflated {
+            compressed: comp_slice.to_vec(),
+            uncompressed_len: uncomp_size,
+            crc32: meta.crc32_expected,
+            header_preview,
+            header_preview_len: out_pos,
+        }))
     }
 
     /// Opens a streaming reader over an entry (such as a large worksheet XML or `sharedStrings.xml`),
@@ -1446,6 +1570,86 @@ impl OpcWriter {
         self.buf.extend_from_slice(clean_name.as_bytes());
         self.buf.extend_from_slice(&local_extra);
         self.buf.extend_from_slice(payload);
+
+        self.cd_entries.push(WrittenEntryMeta {
+            name: clean_name,
+            flags,
+            method,
+            crc32,
+            comp_size,
+            uncomp_size,
+            local_offset,
+        });
+        Ok(())
+    }
+
+    /// Writes an already-`DEFLATE`-compressed entry verbatim with known `uncompressed_len` and
+    /// `crc32`, avoiding decompression and recompression on round-trip of large media entries.
+    pub fn add_precompressed_deflate(
+        &mut self,
+        path: &str,
+        compressed: &[u8],
+        uncompressed_len: u64,
+        crc32: u32,
+    ) -> Result<(), OpcError> {
+        let Some(clean_name) = sanitize_opc_path(path)? else {
+            return Err(OpcError::PathTraversal(path.to_string()));
+        };
+        if !self
+            .written_names_lower
+            .insert(clean_name.to_ascii_lowercase())
+        {
+            return Err(OpcError::DuplicateEntry(clean_name));
+        }
+
+        let method = METHOD_DEFLATE;
+        let comp_size = compressed.len() as u64;
+        let uncomp_size = uncompressed_len;
+        let local_offset = self.buf.len() as u64;
+        let flags = if clean_name.is_ascii() {
+            0
+        } else {
+            FLAG_UTF8_NAME
+        };
+
+        let needs_local_z64 = uncomp_size >= u32::MAX as u64 || comp_size >= u32::MAX as u64;
+        let version_needed: u16 = if needs_local_z64 { 45 } else { 20 };
+
+        let mut local_extra = Vec::new();
+        if needs_local_z64 {
+            local_extra.extend_from_slice(&EXTRA_ID_ZIP64.to_le_bytes());
+            local_extra.extend_from_slice(&16u16.to_le_bytes());
+            local_extra.extend_from_slice(&uncomp_size.to_le_bytes());
+            local_extra.extend_from_slice(&comp_size.to_le_bytes());
+        }
+
+        self.buf
+            .extend_from_slice(&SIG_LOCAL_FILE_HEADER.to_le_bytes());
+        self.buf.extend_from_slice(&version_needed.to_le_bytes());
+        self.buf.extend_from_slice(&flags.to_le_bytes());
+        self.buf.extend_from_slice(&method.to_le_bytes());
+        self.buf.extend_from_slice(&DOS_DEFAULT_TIME.to_le_bytes());
+        self.buf.extend_from_slice(&DOS_DEFAULT_DATE.to_le_bytes());
+        self.buf.extend_from_slice(&crc32.to_le_bytes());
+        let local_comp_32 = if needs_local_z64 {
+            u32::MAX
+        } else {
+            comp_size as u32
+        };
+        let local_uncomp_32 = if needs_local_z64 {
+            u32::MAX
+        } else {
+            uncomp_size as u32
+        };
+        self.buf.extend_from_slice(&local_comp_32.to_le_bytes());
+        self.buf.extend_from_slice(&local_uncomp_32.to_le_bytes());
+        self.buf
+            .extend_from_slice(&(clean_name.len() as u16).to_le_bytes());
+        self.buf
+            .extend_from_slice(&(local_extra.len() as u16).to_le_bytes());
+        self.buf.extend_from_slice(clean_name.as_bytes());
+        self.buf.extend_from_slice(&local_extra);
+        self.buf.extend_from_slice(compressed);
 
         self.cd_entries.push(WrittenEntryMeta {
             name: clean_name,

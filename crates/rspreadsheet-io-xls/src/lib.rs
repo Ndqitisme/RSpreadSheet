@@ -13,6 +13,7 @@ use calamine::{
     open_workbook_from_rs,
 };
 use rspreadsheet_locale::parse_date_input;
+use rspreadsheet_model::utf8::strip_ascii_prefix_ignore_case;
 use rspreadsheet_model::{
     CellCoord, CellError, CellValue, DefinedName, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, FormulaId,
     MergedRegion, SheetId, SheetVisibility, StyleId, Workbook, validate_sheet_name,
@@ -539,7 +540,11 @@ fn map_cell_error(err: &CellErrorType) -> CellError {
 
 fn strip_xlfn_prefixes(raw: &str) -> String {
     let s = raw.strip_prefix('=').unwrap_or(raw);
-    if !s.contains("_xl") && !s.contains("_XL") {
+    if !s
+        .as_bytes()
+        .windows(3)
+        .any(|w| w.eq_ignore_ascii_case(b"_xl"))
+    {
         return s.to_string();
     }
     let mut out = String::with_capacity(s.len());
@@ -621,12 +626,13 @@ fn strip_xlfn_prefixes(raw: &str) -> String {
                 }
             }
             let mut ident = &s[start..i];
-            while ident.len() > 6
-                && (ident[..6].eq_ignore_ascii_case("_xlfn.")
-                    || ident[..6].eq_ignore_ascii_case("_xlws.")
-                    || ident[..6].eq_ignore_ascii_case("_xlpm."))
+            while let Some(rest) = strip_ascii_prefix_ignore_case(ident, "_xleta.")
+                .or_else(|| strip_ascii_prefix_ignore_case(ident, "_xlfn."))
+                .or_else(|| strip_ascii_prefix_ignore_case(ident, "_xlws."))
+                .or_else(|| strip_ascii_prefix_ignore_case(ident, "_xlpm."))
+                .filter(|r| !r.is_empty())
             {
-                ident = &ident[6..];
+                ident = rest;
             }
             out.push_str(ident);
             continue;
@@ -686,4 +692,49 @@ fn truncate_utf16(s: &str, max_units: usize) -> String {
         out.push(ch);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_xlfn_prefixes_never_panics_on_multibyte_utf8_identifiers() {
+        let samples = [
+            "中文名称测试",
+            "表格区域",
+            "Đơn_hàng_nhãn_mác",
+            "a中文名称测试",
+            "ab表格区域",
+            "📊🚀🎯🔥✅",
+            "a📊🚀🎯",
+        ];
+
+        for sample in samples {
+            let bounds: Vec<usize> = sample
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain(std::iter::once(sample.len()))
+                .filter(|&len| len > 0)
+                .collect();
+            for &end in &bounds {
+                let ident = &sample[..end];
+                // Contains `_xlfn.` so it enters the identifier-stripping loop, then scans `ident`!
+                // Previously panicked on `&ident[..6]` when `ident` was multi-byte UTF-8 > 6 bytes.
+                let formula = format!("=_xlfn.XLOOKUP({ident}, 表格区域, Đơn_hàng)");
+                assert_eq!(
+                    strip_xlfn_prefixes(&formula),
+                    format!("XLOOKUP({ident}, 表格区域, Đơn_hàng)")
+                );
+                let mixed = format!("=_XlFn.{ident}(A1)");
+                let stripped = strip_xlfn_prefixes(&mixed);
+                if ident.chars().next().is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                    assert_eq!(stripped, format!("{ident}(A1)"));
+                } else {
+                    // Non-alphanumeric emoji stops the identifier scan at `_XlFn.` without panicking.
+                    assert_eq!(stripped, format!("_XlFn.{ident}(A1)"));
+                }
+            }
+        }
+    }
 }

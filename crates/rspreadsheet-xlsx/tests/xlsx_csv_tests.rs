@@ -496,7 +496,7 @@ fn xlsx_dynamic_array_xldapr_metadata_and_xlfn_xlws_xlpm_prefixes() {
 </metadata>"#;
     wb.unknown_parts
         .raw_zip_entries
-        .insert("xl/metadata.xml".to_string(), existing_rich_meta.to_vec());
+        .insert("xl/metadata.xml".to_string(), existing_rich_meta.to_vec().into());
 
     let merged_xlsx = write_xlsx_bytes(&wb, &f_src).unwrap();
     let merged_zip = OpcArchive::read(&merged_xlsx).unwrap();
@@ -3357,7 +3357,7 @@ fn regression_62_5_read_entry_buffered_clamps_lying_declared_uncomp_size() {
             .unknown_parts
             .raw_zip_entries
             .get("xl/empty_valid.bin")
-            .map(Vec::as_slice),
+            .map(AsRef::as_ref),
         Some(&[][..])
     );
 
@@ -3416,4 +3416,122 @@ fn regression_62_5_read_entry_buffered_clamps_lying_declared_uncomp_size() {
         ),
         "OpcArchive::read_with_limit must clamp at declared_uncomp, got {err_arch:?}"
     );
+}
+
+#[test]
+fn round2_inspect_xlsx_metadata_valid_corrupt_non_xlsx_and_zip_bomb() {
+    use rspreadsheet_xlsx::{XlsxError, XlsxMetadata, inspect_xlsx_metadata};
+
+    // 1. Valid multi-sheet workbook with activeTab = 2 ("Gamma")
+    let mut wb = Workbook::new();
+    let s0 = wb.sheets[0].id;
+    wb.rename_sheet(s0, "Alpha").unwrap();
+    let _s1 = wb.add_sheet("Beta").unwrap();
+    let s2 = wb.add_sheet("Gamma").unwrap();
+    wb.active_sheet = s2;
+    let valid_bytes = write_xlsx_bytes(&wb, &EmptyFormulaSource).unwrap();
+
+    let meta: XlsxMetadata = inspect_xlsx_metadata(&valid_bytes).unwrap();
+    assert_eq!(
+        meta.sheet_names,
+        vec!["Alpha".to_string(), "Beta".to_string(), "Gamma".to_string()]
+    );
+    assert_eq!(meta.active_sheet_index, 2);
+
+    // 2. Empty & corrupt ZIP inputs rejected cleanly
+    assert!(matches!(inspect_xlsx_metadata(&[]), Err(XlsxError::EmptyInput)));
+    assert!(inspect_xlsx_metadata(b"not a zip file").is_err());
+    let mut truncated = valid_bytes.clone();
+    truncated.truncate(truncated.len() / 2);
+    assert!(inspect_xlsx_metadata(&truncated).is_err());
+
+    // Corrupt CRC on workbook.xml must be rejected
+    let mut bad_crc = valid_bytes.clone();
+    if let Some(pos) = bad_crc
+        .windows(b"xl/workbook.xml".len())
+        .rposition(|w| w == b"xl/workbook.xml")
+    {
+        // Central directory CRC-32 sits 30 bytes before the filename (offset +16 vs +46)
+        if pos >= 30 {
+            bad_crc[pos - 30] ^= 0xFF;
+        }
+    }
+    assert!(inspect_xlsx_metadata(&bad_crc).is_err());
+
+    // 3. Valid ZIP that is NOT an OpenXML workbook (missing xl/workbook.xml) rejected cleanly
+    let mut non_xlsx_opc = OpcWriter::new();
+    non_xlsx_opc
+        .add_entry("hello.txt", b"just a normal zip", ZipCompression::Deflate)
+        .unwrap();
+    let non_xlsx_zip = non_xlsx_opc.finish();
+    let non_xlsx_err = inspect_xlsx_metadata(&non_xlsx_zip).unwrap_err();
+    assert!(
+        matches!(non_xlsx_err, XlsxError::MissingRequiredPart(_)),
+        "expected MissingRequiredPart for non-xlsx ZIP, got {non_xlsx_err:?}"
+    );
+
+    // 4. Zip bomb (20 MiB whitespace in sheet1.xml -> >200x ratio after 16 MiB floor) rejected
+    //    without even inflating sheet1.xml!
+    let bomb_payload = vec![b' '; 20 * 1024 * 1024];
+    let bomb_xlsx = wrap_minimal_xlsx_archive(&bomb_payload, None, None);
+    let bomb_err = inspect_xlsx_metadata(&bomb_xlsx).unwrap_err();
+    assert!(
+        matches!(bomb_err, XlsxError::Zip(OpcError::DecompressionLimitExceeded { .. })),
+        "zip bomb must be rejected with DecompressionLimitExceeded, got {bomb_err:?}"
+    );
+}
+
+#[test]
+fn sheet_view_flags_xlsx_round_trip_and_default_omission() {
+    // 1. Default view flags (show_gridlines = true, show_formulas = false) omit XML attributes.
+    let mut wb_def = Workbook::new();
+    let sid_def = wb_def.active_sheet;
+    wb_def
+        .sheet_mut(sid_def)
+        .unwrap()
+        .set_value_at(0, 0, CellValue::Number(42.0))
+        .unwrap();
+    let bytes_def = write_xlsx_bytes(&wb_def, &EmptyFormulaSource).unwrap();
+    let arc_def = OpcArchive::read(&bytes_def).unwrap();
+    let xml_def = std::str::from_utf8(arc_def.get("xl/worksheets/sheet1.xml").unwrap()).unwrap();
+    assert!(!xml_def.contains("showGridLines"), "default must omit showGridLines: {xml_def}");
+    assert!(!xml_def.contains("showFormulas"), "default must omit showFormulas: {xml_def}");
+
+    // 2. Non-default flags (`showGridLines="0"`, `showFormulas="1"`, with and without Freeze Panes)
+    //    round-trip losslessly.
+    let mut wb = Workbook::new();
+    let s0 = wb.active_sheet;
+    let s1 = wb.add_sheet("FrozenFlags").unwrap();
+    {
+        let sh0 = wb.sheet_mut(s0).unwrap();
+        sh0.show_gridlines = false;
+        sh0.show_formulas = true;
+        sh0.set_value_at(0, 0, CellValue::Number(10.0)).unwrap();
+    }
+    {
+        let sh1 = wb.sheet_mut(s1).unwrap();
+        sh1.show_gridlines = false;
+        sh1.show_formulas = false;
+        sh1.frozen_rows = 1;
+        sh1.frozen_cols = 2;
+        sh1.set_value_at(0, 0, CellValue::Number(20.0)).unwrap();
+    }
+
+    let bytes = write_xlsx_bytes(&wb, &EmptyFormulaSource).unwrap();
+    let arc = OpcArchive::read(&bytes).unwrap();
+    let xml0 = std::str::from_utf8(arc.get("xl/worksheets/sheet1.xml").unwrap()).unwrap();
+    assert!(xml0.contains("showGridLines=\"0\""), "{xml0}");
+    assert!(xml0.contains("showFormulas=\"1\""), "{xml0}");
+    let xml1 = std::str::from_utf8(arc.get("xl/worksheets/sheet2.xml").unwrap()).unwrap();
+    assert!(xml1.contains("showGridLines=\"0\""), "{xml1}");
+    assert!(!xml1.contains("showFormulas"), "{xml1}");
+
+    let (reloaded, _) = read_xlsx_bytes(&bytes, &LoadOptions::default()).unwrap();
+    let r0 = &reloaded.sheets[0];
+    assert!(!r0.show_gridlines);
+    assert!(r0.show_formulas);
+    let r1 = &reloaded.sheets[1];
+    assert!(!r1.show_gridlines);
+    assert!(!r1.show_formulas);
+    assert_eq!((r1.frozen_rows, r1.frozen_cols), (1, 2));
 }
