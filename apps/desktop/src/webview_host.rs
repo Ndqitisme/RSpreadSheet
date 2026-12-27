@@ -54,6 +54,39 @@ pub const CUSTOM_PROTOCOL_ENTRY_URL: &str = "rspreadsheet://localhost/index.html
 /// Binary custom-protocol IPC endpoint for zero-Base64 crash-recovery uploads (`POST ?tabId=<id>`).
 pub const BINARY_RECOVERY_SAVE_PATH: &str = "/__ipc/recovery-save";
 
+/// Default WebView2 browser arguments used by `wry 0.58` when `autoplay` is enabled (the default)
+/// and no proxy is configured. Preserved when appending debug-only CDP flags via
+/// `with_additional_browser_args` so mini-menu / PDF OOUI / SmartScreen suppression stays intact.
+#[cfg(debug_assertions)]
+pub const WRY_DEFAULT_WEBVIEW2_ARGS: &str =
+    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required";
+
+/// Strictly validates a debug-only `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` value of the exact form
+/// `--remote-debugging-port=<1..=65535>` (whitespace-trimmed, rejecting port `0`, leading zeros,
+/// overflow, non-digit characters, or any extra/injected flags) and returns the full WebView2
+/// `AdditionalBrowserArguments` string preserving [`WRY_DEFAULT_WEBVIEW2_ARGS`].
+///
+/// Compiled out of release builds (`#[cfg(debug_assertions)]`) so production binaries never enable
+/// remote debugging via environment variables.
+#[cfg(debug_assertions)]
+pub fn parse_debug_cdp_browser_args(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let port_str = trimmed.strip_prefix("--remote-debugging-port=")?;
+    if port_str.is_empty()
+        || port_str.starts_with('0')
+        || !port_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let port: u16 = port_str.parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    Some(format!(
+        "{WRY_DEFAULT_WEBVIEW2_ARGS} --remote-debugging-port={port}"
+    ))
+}
+
 /// Per-launch random bearer token HTTP header gating [`BINARY_RECOVERY_SAVE_PATH`].
 pub const IPC_TOKEN_HEADER: &str = "x-rs-ipc-token";
 
@@ -1284,6 +1317,22 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
         builder
             .with_theme(Theme::Light)
             .with_browser_extensions_enabled(false)
+    };
+
+    // WebView2 Runtime ignores `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` under elevated tokens
+    // (e.g. GitHub Actions `windows-latest` `runneradmin`), so forward a strictly validated CDP
+    // port flag programmatically in debug builds only (compiled completely out of Release builds).
+    #[cfg(all(windows, debug_assertions))]
+    let builder = {
+        use wry::WebViewBuilderExtWindows;
+        if let Some(args) = env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")
+            .ok()
+            .and_then(|raw| parse_debug_cdp_browser_args(&raw))
+        {
+            builder.with_additional_browser_args(args)
+        } else {
+            builder
+        }
     };
 
     let webview = builder
@@ -2527,4 +2576,70 @@ fn build_runtime_taskbar_icon() -> Option<Icon> {
     }
     let (rgba, w, h) = decode_ico_dib_rgba(EMBEDDED_APP_ICON_ICO, 48)?;
     Icon::from_rgba(rgba, w, h).ok()
+}
+
+#[cfg(all(test, debug_assertions))]
+mod tests {
+    use super::{WRY_DEFAULT_WEBVIEW2_ARGS, parse_debug_cdp_browser_args};
+
+    #[test]
+    fn parse_debug_cdp_browser_args_accepts_valid_ports_and_preserves_wry_defaults() {
+        assert_eq!(
+            parse_debug_cdp_browser_args("--remote-debugging-port=9222").as_deref(),
+            Some(
+                format!("{WRY_DEFAULT_WEBVIEW2_ARGS} --remote-debugging-port=9222").as_str()
+            )
+        );
+        assert_eq!(
+            parse_debug_cdp_browser_args("  \t--remote-debugging-port=1\r\n").as_deref(),
+            Some(format!("{WRY_DEFAULT_WEBVIEW2_ARGS} --remote-debugging-port=1").as_str())
+        );
+        assert_eq!(
+            parse_debug_cdp_browser_args(" --remote-debugging-port=65535 ").as_deref(),
+            Some(
+                format!("{WRY_DEFAULT_WEBVIEW2_ARGS} --remote-debugging-port=65535").as_str()
+            )
+        );
+    }
+
+    #[test]
+    fn parse_debug_cdp_browser_args_rejects_invalid_ports() {
+        for invalid in [
+            "--remote-debugging-port=0",
+            "--remote-debugging-port=0000",
+            "--remote-debugging-port=09222",
+            "--remote-debugging-port=65536",
+            "--remote-debugging-port=99999",
+            "--remote-debugging-port=abc",
+            "--remote-debugging-port=-1",
+            "--remote-debugging-port=+9222",
+            "--remote-debugging-port=",
+        ] {
+            assert_eq!(
+                parse_debug_cdp_browser_args(invalid),
+                None,
+                "expected invalid port input {invalid:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_debug_cdp_browser_args_rejects_injected_flags_and_empty_input() {
+        for rejected in [
+            "",
+            "   \t\n",
+            "--remote-debugging-port=9222 --no-sandbox",
+            "--no-sandbox --remote-debugging-port=9222",
+            "--remote-debugging-port=9222\n--disable-web-security",
+            "--remote-debugging-port=9222;calc",
+            "--REMOTE-DEBUGGING-PORT=9222",
+            "--remote-debugging-pipe",
+        ] {
+            assert_eq!(
+                parse_debug_cdp_browser_args(rejected),
+                None,
+                "expected input {rejected:?} to be rejected"
+            );
+        }
+    }
 }

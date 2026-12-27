@@ -1,12 +1,33 @@
 // A WinForms application that uses every part of the control. Usage: host <folder>
 // Results go to <folder>/log.jsonl. Licensed under MIT OR Apache-2.0.
+using System.Globalization;
 using System.Text.Json;
+using Microsoft.Web.WebView2.Core;
 using RSpreadsheet.WinForms;
 
 namespace Host;
 
 static class Program
 {
+    static string? ParseDebugCdpBrowserArgs(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        string trimmed = raw.Trim();
+        const string prefix = "--remote-debugging-port=";
+        if (!trimmed.StartsWith(prefix, StringComparison.Ordinal)) return null;
+        string portText = trimmed[prefix.Length..];
+        if (portText.Length == 0 || portText[0] == '0') return null;
+        foreach (char c in portText)
+        {
+            if (c < '0' || c > '9') return null;
+        }
+        if (!ushort.TryParse(portText, NumberStyles.None, CultureInfo.InvariantCulture, out ushort port) || port == 0)
+        {
+            return null;
+        }
+        return $"{prefix}{port.ToString(CultureInfo.InvariantCulture)}";
+    }
+
     [STAThread]
     static void Main(string[] args)
     {
@@ -16,6 +37,17 @@ static class Program
         {
             lock (gate) File.AppendAllText(Path.Combine(dir, "log.jsonl"), JsonSerializer.Serialize(new { name, value }) + "\n");
         }
+
+        // WebView2 Runtime ignores WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS when running elevated
+        // (e.g. GitHub Actions windows-latest runneradmin), and SpecialFolder.LocalApplicationData
+        // ignores the LOCALAPPDATA env override, so configure both programmatically here.
+        string? cdpArgs = ParseDebugCdpBrowserArgs(Environment.GetEnvironmentVariable("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"));
+        CoreWebView2EnvironmentOptions? options = cdpArgs is null
+            ? null
+            : new CoreWebView2EnvironmentOptions { AdditionalBrowserArguments = cdpArgs };
+        SharedWebViewEnvironment.Configure(
+            userDataFolder: Path.Combine(dir, "WebView2"),
+            options: options);
 
         ApplicationConfiguration.Initialize();
         var form = new Form { Width = 1100, Height = 700 };

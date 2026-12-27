@@ -38,11 +38,14 @@ public static class Hidden {
   struct Startup { public int cb; public string r, desktop, title; public int x, y, w, h, cx, cy, fill, flags; public short show, r2; public IntPtr r3, i, o, e; }
   [StructLayout(LayoutKind.Sequential)] public struct Info { public IntPtr process, thread; public int pid, tid; }
   [StructLayout(LayoutKind.Sequential)] struct Limits { public long a, b; public uint flags; public UIntPtr c, d; public uint e; public UIntPtr f; public uint g, h; public ulong i1, i2, i3, i4, i5, i6; public UIntPtr j, k, l, m; }
+  [StructLayout(LayoutKind.Sequential)] struct BasicAccounting { public long totalUser, totalKernel, periodUser, periodKernel; public uint pageFaults, totalProcs, activeProcs, terminatedProcs; }
   [DllImport("user32", SetLastError = true, CharSet = CharSet.Unicode)] static extern IntPtr CreateDesktop(string name, IntPtr d, IntPtr m, int f, uint access, IntPtr s);
   [DllImport("user32", SetLastError = true)] static extern bool CloseDesktop(IntPtr hDesktop);
   [DllImport("kernel32", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool CreateProcess(string app, string cmd, IntPtr p, IntPtr t, bool inherit, int flags, IntPtr env, string dir, ref Startup s, out Info i);
   [DllImport("kernel32", SetLastError = true)] static extern IntPtr CreateJobObject(IntPtr s, string n);
   [DllImport("kernel32", SetLastError = true)] static extern bool SetInformationJobObject(IntPtr job, int kind, ref Limits l, int size);
+  [DllImport("kernel32", SetLastError = true)] static extern bool QueryInformationJobObject(IntPtr job, int kind, out BasicAccounting info, int size, out uint returned);
+  [DllImport("kernel32", SetLastError = true)] static extern bool TerminateJobObject(IntPtr job, uint exitCode);
   [DllImport("kernel32", SetLastError = true)] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
   [DllImport("kernel32", SetLastError = true)] static extern int ResumeThread(IntPtr t);
   [DllImport("kernel32", SetLastError = true)] static extern uint WaitForSingleObject(IntPtr handle, uint ms);
@@ -121,7 +124,20 @@ public static class Hidden {
       }
       return 0;
     } finally {
-      if (job != IntPtr.Zero) CloseHandle(job);
+      if (job != IntPtr.Zero) {
+        TerminateJobObject(job, 1);
+        if (i.process != IntPtr.Zero) WaitForSingleObject(i.process, 5000);
+        var sw = Stopwatch.StartNew();
+        BasicAccounting acct;
+        uint ret;
+        int acctSize = Marshal.SizeOf(typeof(BasicAccounting));
+        while (sw.ElapsedMilliseconds < 5000 &&
+               QueryInformationJobObject(job, 1, out acct, acctSize, out ret) &&
+               acct.activeProcs > 0) {
+          Thread.Sleep(25);
+        }
+        CloseHandle(job);
+      }
       if (i.thread != IntPtr.Zero) CloseHandle(i.thread);
       if (i.process != IntPtr.Zero) CloseHandle(i.process);
       if (desktop != IntPtr.Zero) CloseDesktop(desktop);
