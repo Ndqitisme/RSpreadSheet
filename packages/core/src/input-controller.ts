@@ -31,6 +31,10 @@ import {
 } from './clipboard.js';
 import { PASTE_ALL, type Axis, type AxisSpan, type FillMode, type PasteOptions, type SheetBackend } from './backend.js';
 import type { CanvasViewportRenderer } from './canvas-renderer.js';
+import {
+  canInsertFormulaReferenceAt,
+  insertOrReplaceFormulaReference,
+} from './formula-refs.js';
 import type { ValidationAlert } from './rules.js';
 
 /* ============================================================================
@@ -259,6 +263,7 @@ export interface GridKeyEventLike {
   readonly shiftKey?: boolean;
   readonly altKey?: boolean;
   readonly isComposing?: boolean;
+  readonly defaultPrevented?: boolean;
   preventDefault?(): void;
   stopPropagation?(): void;
 }
@@ -297,7 +302,9 @@ export interface FillAction {
 /** Keys that run a command from `features/`. */
 const COMMAND_KEYS: Readonly<Record<string, string>> = {
   'Ctrl+D': 'fill-down',
+  'Ctrl+E': 'flash-fill',
   'Ctrl+R': 'fill-right',
+  'Ctrl+`': 'toggle-show-formulas',
   'Ctrl+9': 'hide-rows',
   'Ctrl+Shift+9': 'unhide-rows',
   'Ctrl+0': 'hide-cols',
@@ -307,6 +314,9 @@ const COMMAND_KEYS: Readonly<Record<string, string>> = {
   'Ctrl+K': 'edit-link',
   'Ctrl+F3': 'names',
 };
+
+/** View-only command shortcuts that stay available in `readOnly` mode. */
+const READONLY_SAFE_COMMANDS = new Set<string>(['toggle-show-formulas']);
 
 /** Part of the grid that is dragged by itself. */
 type Handle =
@@ -326,11 +336,27 @@ export interface SelectionInfo {
 
 export interface InputControllerCallbacks {
   onSelectionChange?(info: SelectionInfo): void;
-  onEditDraftChange?(draftText: string, isEditing: boolean): void;
+  onEditDraftChange?(draftText: string, isEditing: boolean, caretPos?: number): void;
+  /** Allows host inline autocomplete to intercept `ArrowUp`/`ArrowDown`/`Tab` while inline editing. */
+  onEditKeyDown?(ev: GridKeyEventLike): boolean;
+  /** Supplies active Formula Bar state when the user edits a formula from the Formula Bar in Point Mode. */
+  getFormulaBarState?(): {
+    readonly focused: boolean;
+    readonly value: string;
+    readonly selectionStart: number;
+    readonly selectionEnd: number;
+  } | null;
+  /** Called when Point Mode inserts or extends a cell/range reference into the active formula draft. */
+  onPointModeDraftUpdate?(
+    nextText: string,
+    caretPos: number,
+    source: 'mirror' | 'formula-bar',
+  ): void;
   onCommitCell?(coord: CellCoord, committedText: string): void;
   onClipboardWrite?(payload: ClipboardSerializedPayload): void;
   onRequestFind?(replaceMode: boolean): void;
-  onRequestPrint?(): void;
+  /** Returns `false` when the host suppresses core print handling so the shortcut can bubble. */
+  onRequestPrint?(): boolean | void;
   onRequestFilterPopup?(col: number, anchorRect: { x: number; y: number; w: number; h: number }): void;
   onRequestContextMenu?(info: {
     readonly target: 'cell' | 'row-header' | 'col-header';
@@ -406,12 +432,28 @@ export class SpreadsheetInputController {
   private editing = false;
   private editCoord: CellCoord | null = null;
   private editSheetIdx = 0;
+  private lastEditSource: 'mirror' | 'formula-bar' = 'mirror';
   private editOpeningText = '';
   private editOpenedByTyping = false;
   private editDirty = false;
   private editNeedsWrap = false;
   private composing = false;
   private compositionJustEnded = false;
+  private pointModeSpan: {
+    readonly start: number;
+    readonly end: number;
+    readonly sheetIdx: number;
+    readonly source: 'mirror' | 'formula-bar';
+  } | null = null;
+  private pendingCheckboxClick: {
+    readonly sheetIdx: number;
+    readonly row: number;
+    readonly col: number;
+    readonly startX: number;
+    readonly startY: number;
+    readonly nextVal: boolean;
+    cancelled: boolean;
+  } | null = null;
 
   // Pointer drag tracking
   private dragMode:
@@ -421,7 +463,15 @@ export class SpreadsheetInputController {
     | { readonly kind: 'cols'; readonly anchorCol: number }
     | { readonly kind: 'resize-col'; readonly col: number; readonly startX: number; readonly startW: number }
     | { readonly kind: 'resize-row'; readonly row: number; readonly startY: number; readonly startH: number }
-    | { readonly kind: 'fill-handle'; readonly sourceRange: CellRange } = null;
+    | { readonly kind: 'fill-handle'; readonly sourceRange: CellRange }
+    | {
+        readonly kind: 'point-mode';
+        readonly anchor: CellCoord;
+        replaceStart: number;
+        replaceEnd: number;
+        readonly sheetIdx: number;
+        readonly source: 'mirror' | 'formula-bar';
+      } = null;
 
   private readonly boundHandlers: { readonly type: string; readonly fn: (e: unknown) => void }[] =
     [];
@@ -613,7 +663,13 @@ export class SpreadsheetInputController {
     }
 
     const originCol = this.activeCell ? this.activeCell.col : this.getTopLeftVisibleCell().col;
-    this.activeCell = { row: r1, col: clamp(originCol, 0, metrics.colCount - 1) };
+    const loRow = Math.min(r1, r2);
+    const hiRow = Math.max(r1, r2);
+    const acRow =
+      this.activeCell && this.activeCell.row >= loRow && this.activeCell.row <= hiRow
+        ? this.activeCell.row
+        : r1;
+    this.activeCell = { row: acRow, col: clamp(originCol, 0, metrics.colCount - 1) };
     this.selectionAnchor = { row: r1, col: 0 };
     this.selectionEnd = { row: r2, col: metrics.colCount - 1 };
     this.selectionScope = 'whole-rows';
@@ -640,7 +696,13 @@ export class SpreadsheetInputController {
     }
 
     const originRow = this.activeCell ? this.activeCell.row : this.getTopLeftVisibleCell().row;
-    this.activeCell = { row: clamp(originRow, 0, metrics.rowCount - 1), col: c1 };
+    const loCol = Math.min(c1, c2);
+    const hiCol = Math.max(c1, c2);
+    const acCol =
+      this.activeCell && this.activeCell.col >= loCol && this.activeCell.col <= hiCol
+        ? this.activeCell.col
+        : c1;
+    this.activeCell = { row: clamp(originRow, 0, metrics.rowCount - 1), col: acCol };
     this.selectionAnchor = { row: 0, col: c1 };
     this.selectionEnd = { row: metrics.rowCount - 1, col: c2 };
     this.selectionScope = 'whole-cols';
@@ -697,6 +759,7 @@ export class SpreadsheetInputController {
       this.activeCell = this.getTopLeftVisibleCell();
       this.selectionAnchor = { ...this.activeCell };
       this.selectionEnd = { ...this.activeCell };
+      this.syncSelectionToBackend();
     }
     if (this.editing) return true;
 
@@ -708,6 +771,7 @@ export class SpreadsheetInputController {
     this.editing = true;
     this.editCoord = coord;
     this.editSheetIdx = sheetIdx;
+    this.lastEditSource = shouldFocusMirror ? 'mirror' : 'formula-bar';
     this.editOpenedByTyping = Boolean(options.byTyping);
     this.editOpeningText = snap.editText;
     this.editDirty = Boolean(options.byTyping);
@@ -716,17 +780,17 @@ export class SpreadsheetInputController {
     if (options.initialText !== undefined) {
       this.textarea.value = options.initialText;
       const end = options.initialText.length;
+      this.textarea.selectionStart = end;
+      this.textarea.selectionEnd = end;
       if (shouldFocusMirror) {
-        this.textarea.selectionStart = end;
-        this.textarea.selectionEnd = end;
         this.textarea.setSelectionRange?.(end, end);
       }
     } else if (!options.byTyping) {
       this.textarea.value = snap.editText;
       const end = snap.editText.length;
+      this.textarea.selectionStart = end;
+      this.textarea.selectionEnd = end;
       if (shouldFocusMirror) {
-        this.textarea.selectionStart = end;
-        this.textarea.selectionEnd = end;
         this.textarea.setSelectionRange?.(end, end);
       }
     }
@@ -735,21 +799,69 @@ export class SpreadsheetInputController {
     if (shouldFocusMirror) {
       this.textarea.focus({ preventScroll: true });
     }
-    this.callbacks.onEditDraftChange?.(this.textarea.value, true);
+    this.pointModeSpan = null;
+    this.callbacks.onEditDraftChange?.(this.textarea.value, true, this.textarea.selectionStart);
     return true;
   }
 
-  /** Syncs Formula Bar text directly into the active edit buffer. */
-  setDraftFromFormulaBar(nextText: string): void {
+  /** Sheet index owning the active cell edit (stays pinned while viewing another sheet in Point Mode). */
+  get currentEditSheetIndex(): number {
+    return this.editing ? this.editSheetIdx : this.backend.getActiveSheetIndex();
+  }
+
+  /** Whether Point Mode can insert or replace a cell/range reference at the current edit caret. */
+  canPointModeAcceptReference(): boolean {
+    if (!this.editing) return false;
+    const fbState = this.callbacks.getFormulaBarState?.() ?? null;
+    const source: 'mirror' | 'formula-bar' = fbState?.focused ? 'formula-bar' : 'mirror';
+    const draft = source === 'formula-bar' ? fbState!.value : this.textarea.value;
+    const selStart = source === 'formula-bar' ? fbState!.selectionStart : this.textarea.selectionStart;
+    const selEnd = source === 'formula-bar' ? fbState!.selectionEnd : this.textarea.selectionEnd;
+    const continuingSpan =
+      this.pointModeSpan !== null &&
+      selStart === this.pointModeSpan.end &&
+      selEnd === this.pointModeSpan.end &&
+      this.pointModeSpan.end <= draft.length;
+    return canInsertFormulaReferenceAt(draft, selStart) || continuingSpan;
+  }
+
+  /** Replaces inline mirror text & caret position (used by inline formula autocomplete). */
+  applyInlineEditText(nextText: string, caretPos: number): void {
     if (this.readOnly) return;
+    this.pointModeSpan = null;
+    this.lastEditSource = 'mirror';
+    if (!this.editing) {
+      this.startEdit({ initialText: nextText, byTyping: false, focusMirror: true });
+    }
+    this.textarea.value = nextText;
+    const clamped = clamp(caretPos, 0, nextText.length);
+    this.textarea.selectionStart = clamped;
+    this.textarea.selectionEnd = clamped;
+    this.textarea.setSelectionRange?.(clamped, clamped);
+    this.editDirty = true;
+    this.repositionTextareaMirror();
+    this.textarea.focus({ preventScroll: true });
+    this.callbacks.onEditDraftChange?.(nextText, true, clamped);
+  }
+
+  /** Syncs Formula Bar text directly into the active edit buffer. */
+  setDraftFromFormulaBar(nextText: string, caretPos?: number): void {
+    if (this.readOnly) return;
+    this.pointModeSpan = null;
+    this.lastEditSource = 'formula-bar';
+    const clamped = clamp(caretPos ?? nextText.length, 0, nextText.length);
     if (!this.editing) {
       this.startEdit({ initialText: nextText, byTyping: false, focusMirror: false });
+      this.textarea.selectionStart = clamped;
+      this.textarea.selectionEnd = clamped;
       this.editDirty = true;
     } else {
       this.textarea.value = nextText;
+      this.textarea.selectionStart = clamped;
+      this.textarea.selectionEnd = clamped;
       this.editDirty = true;
       this.repositionTextareaMirror();
-      this.callbacks.onEditDraftChange?.(this.textarea.value, true);
+      this.callbacks.onEditDraftChange?.(this.textarea.value, true, clamped);
     }
   }
 
@@ -809,8 +921,8 @@ export class SpreadsheetInputController {
     this.editDirty = false;
     this.editOpenedByTyping = false;
     this.editNeedsWrap = false;
+    this.pointModeSpan = null;
     this.textarea.value = '';
-    this.repositionTextareaMirror();
 
     if (shouldWrite) {
       const enableWrap = needsWrap || finalValue.includes('\n');
@@ -825,6 +937,14 @@ export class SpreadsheetInputController {
         }),
       );
     }
+    // Cross-sheet Point Mode: return to the origin sheet owning the edited cell.
+    if (this.backend.getActiveSheetIndex() !== sheetIdx) {
+      this.backend.setActiveSheetIndex(sheetIdx);
+      this.syncSelectionToBackend();
+      this.callbacks.onSheetSwitched?.(sheetIdx);
+      this.renderer?.renderNow();
+    }
+    this.repositionTextareaMirror();
     this.callbacks.onEditDraftChange?.('', false);
     this.updateAriaAnnouncement();
     return shouldWrite;
@@ -832,6 +952,7 @@ export class SpreadsheetInputController {
 
   cancelEdit(): void {
     if (!this.editing) return;
+    const returnSheetIdx = this.editSheetIdx;
     this.editing = false;
     this.composing = false;
     this.compositionJustEnded = false;
@@ -839,7 +960,14 @@ export class SpreadsheetInputController {
     this.editDirty = false;
     this.editOpenedByTyping = false;
     this.editNeedsWrap = false;
+    this.pointModeSpan = null;
     this.textarea.value = '';
+    if (this.backend.getActiveSheetIndex() !== returnSheetIdx) {
+      this.backend.setActiveSheetIndex(returnSheetIdx);
+      this.syncSelectionToBackend();
+      this.callbacks.onSheetSwitched?.(returnSheetIdx);
+      this.renderer?.renderNow();
+    }
     this.repositionTextareaMirror();
     this.callbacks.onEditDraftChange?.('', false);
     this.textarea.focus({ preventScroll: true });
@@ -900,9 +1028,11 @@ export class SpreadsheetInputController {
       this.startEdit({ byTyping: true });
     }
     if (this.editing) {
+      this.lastEditSource = 'mirror';
       this.editDirty = true;
+      this.pointModeSpan = null;
       this.repositionTextareaMirror();
-      this.callbacks.onEditDraftChange?.(this.textarea.value, true);
+      this.callbacks.onEditDraftChange?.(this.textarea.value, true, this.textarea.selectionStart);
     }
   }
 
@@ -919,6 +1049,7 @@ export class SpreadsheetInputController {
       st['height'] = '30px';
       st['opacity'] = '0';
       st['pointerEvents'] = 'none';
+      st['caretColor'] = 'transparent';
       this.callbacks.onActiveCellPlaced?.();
       return;
     }
@@ -979,7 +1110,7 @@ export class SpreadsheetInputController {
     st['height'] = `${baseHeight}px`;
     st['boxSizing'] = 'border-box';
 
-    if (this.editing) {
+    if (this.editing && sheetIdx === this.editSheetIdx) {
       const tokens = this.renderer?.themeTokens;
       const lineHeightPx = Math.max(16, Math.round(18 * zoom));
       const padV = Math.max(2, Math.round(3 * zoom));
@@ -989,6 +1120,7 @@ export class SpreadsheetInputController {
       st['zIndex'] = '20';
       st['background'] = tokens ? tokens.cellBg : 'var(--rs-bg-surface, #FFFFFF)';
       st['color'] = tokens ? tokens.cellText : 'var(--rs-text-primary, #22252A)';
+      st['caretColor'] = tokens ? tokens.cellText : 'auto';
       st['border'] = `2px solid ${tokens ? tokens.accent : 'var(--rs-accent, #4295F5)'}`;
       st['outline'] = 'none';
       st['fontSize'] = `${Math.round(12 * zoom * 10) / 10}px`;
@@ -1017,6 +1149,7 @@ export class SpreadsheetInputController {
       // Idle invisible mirror at exact cell coordinates: ready for instant Vietnamese/CJK IME first keystroke!
       st['opacity'] = '0';
       st['pointerEvents'] = 'none';
+      st['caretColor'] = 'transparent';
       st['zIndex'] = '1';
       st['overflow'] = 'hidden';
     }
@@ -1047,9 +1180,29 @@ export class SpreadsheetInputController {
 
     // 2. Keys while cell editor is open
     if (this.editing) {
+      if (this.callbacks.onEditKeyDown?.(ev)) {
+        return true;
+      }
       if (key === 'Escape') {
         ev.preventDefault?.();
         this.cancelEdit();
+        return true;
+      }
+      if (
+        (ctrl !== alt) &&
+        !shift &&
+        (key === 'PageUp' || key === 'PageDown') &&
+        this.canPointModeAcceptReference()
+      ) {
+        ev.preventDefault?.();
+        ev.stopPropagation?.();
+        const next = neighbourSheet(this.backend, key === 'PageDown' ? 1 : -1);
+        if (next !== null) {
+          this.backend.setActiveSheetIndex(next);
+          this.repositionTextareaMirror();
+          this.callbacks.onSheetSwitched?.(next);
+          this.renderer?.renderNow();
+        }
         return true;
       }
       if (key === 'F4' && !ctrl && !alt) {
@@ -1065,7 +1218,8 @@ export class SpreadsheetInputController {
           this.textarea.selectionEnd = toggled.selectionEnd;
           this.textarea.setSelectionRange?.(toggled.selectionStart, toggled.selectionEnd);
           this.editDirty = true;
-          this.callbacks.onEditDraftChange?.(toggled.text, true);
+          this.pointModeSpan = null;
+          this.callbacks.onEditDraftChange?.(toggled.text, true, toggled.selectionEnd);
         }
         return true;
       }
@@ -1118,11 +1272,13 @@ export class SpreadsheetInputController {
     }
 
     const digit = /^Digit(\d)$/.exec(ev.code ?? '')?.[1];
+    const normalizedKey =
+      ev.code === 'Backquote' || key === '`' ? '`' : (digit ?? key.toUpperCase());
     const command =
       COMMAND_KEYS[
-        `${ctrl ? 'Ctrl+' : ''}${alt ? 'Alt+' : ''}${shift ? 'Shift+' : ''}${digit ?? key.toUpperCase()}`
+        `${ctrl ? 'Ctrl+' : ''}${alt ? 'Alt+' : ''}${shift ? 'Shift+' : ''}${normalizedKey}`
       ];
-    if (command && !this.readOnly) {
+    if (command && (!this.readOnly || READONLY_SAFE_COMMANDS.has(command))) {
       ev.preventDefault?.();
       this.callbacks.onRequestCommand?.(command);
       return true;
@@ -1168,9 +1324,13 @@ export class SpreadsheetInputController {
         return true;
       }
       if (lower === 'p') {
-        ev.preventDefault?.();
-        this.callbacks.onRequestPrint?.();
-        return true;
+        if (ev.defaultPrevented) return false;
+        const handled = this.callbacks.onRequestPrint?.() !== false;
+        if (handled) {
+          ev.preventDefault?.();
+          ev.stopPropagation?.();
+        }
+        return handled;
       }
       // Shift+8 on most keyboards, `*` on others and on the number pad.
       if ((key === '*' || (shift && ev.code === 'Digit8')) && this.backend.getCurrentRegion && this.activeCell) {
@@ -1339,16 +1499,104 @@ export class SpreadsheetInputController {
       return true;
     }
 
-    if (key === ' ' && !ctrl && !alt && !this.readOnly && this.activeCell) {
-      const sheetIdx = this.backend.getActiveSheetIndex();
-      const snap = this.backend.getCellSnapshot(sheetIdx, this.activeCell.row, this.activeCell.col);
-      if (snap.style.checkbox) {
+    if ((key === ' ' || ev.code === 'Space') && !alt) {
+      if (ctrl && shift) {
         ev.preventDefault?.();
-        const nextVal = !(snap.rawValue === true || snap.displayText.toUpperCase() === 'TRUE');
-        const { row, col } = this.activeCell;
-        this.edit((b) => b.setCellInput(sheetIdx, row, col, nextVal ? 'TRUE' : 'FALSE', Date.now()));
-        this.updateAriaAnnouncement();
+        this.selectAll();
         return true;
+      }
+      if (ctrl) {
+        ev.preventDefault?.();
+        const sheetIdx = this.backend.getActiveSheetIndex();
+        const metrics = this.backend.getSheetMetrics(sheetIdx);
+        const range = this.currentPrimaryRange;
+        if (
+          this.selectionScope === 'all' ||
+          this.selectionScope === 'whole-rows' ||
+          (range && range.startCol === 0 && range.endCol >= metrics.colCount - 1)
+        ) {
+          this.selectAll();
+        } else {
+          const fallback = this.activeCell ?? this.getTopLeftVisibleCell();
+          this.selectWholeCols(
+            range ? range.startCol : fallback.col,
+            range ? range.endCol : fallback.col,
+            false,
+          );
+        }
+        return true;
+      }
+      if (shift) {
+        ev.preventDefault?.();
+        const sheetIdx = this.backend.getActiveSheetIndex();
+        const metrics = this.backend.getSheetMetrics(sheetIdx);
+        const range = this.currentPrimaryRange;
+        if (
+          this.selectionScope === 'all' ||
+          this.selectionScope === 'whole-cols' ||
+          (range && range.startRow === 0 && range.endRow >= metrics.rowCount - 1)
+        ) {
+          this.selectAll();
+        } else {
+          const fallback = this.activeCell ?? this.getTopLeftVisibleCell();
+          this.selectWholeRows(
+            range ? range.startRow : fallback.row,
+            range ? range.endRow : fallback.row,
+            false,
+          );
+        }
+        return true;
+      }
+      if (!this.readOnly && this.activeCell) {
+        const sheetIdx = this.backend.getActiveSheetIndex();
+        const lastUsed = this.backend.getLastUsedCell(sheetIdx);
+        const ranges = this.allSelectedRanges;
+        const seen = new Set<string>();
+        const checkboxes: { readonly row: number; readonly col: number; readonly checked: boolean }[] = [];
+
+        const scanCell = (row: number, col: number): void => {
+          const key = `${row}:${col}`;
+          if (seen.has(key)) return;
+          seen.add(key);
+          const snap = this.backend.getCellSnapshot(sheetIdx, row, col);
+          if (snap.style.checkbox) {
+            const checked = snap.rawValue === true || snap.displayText.toUpperCase() === 'TRUE';
+            checkboxes.push({ row, col, checked });
+          }
+        };
+
+        scanCell(this.activeCell.row, this.activeCell.col);
+        const MAX_SCAN_CELLS = 50_000;
+        let scanned = 1;
+        for (const rawRange of ranges) {
+          const norm = normalizeRange(rawRange);
+          // Clamp huge whole-row/col selections to used bounds so Space stays instant
+          const rEnd = Math.min(norm.endRow, Math.max(norm.startRow, lastUsed.row));
+          const cEnd = Math.min(norm.endCol, Math.max(norm.startCol, lastUsed.col));
+          for (let r = norm.startRow; r <= rEnd && scanned < MAX_SCAN_CELLS; r++) {
+            for (let c = norm.startCol; c <= cEnd && scanned < MAX_SCAN_CELLS; c++) {
+              scanned++;
+              scanCell(r, c);
+            }
+          }
+        }
+
+        if (checkboxes.length > 0) {
+          ev.preventDefault?.();
+          // Atomic multi-checkbox rule: if ANY unchecked -> check all, else uncheck all
+          const nextChecked = checkboxes.some((cb) => !cb.checked);
+          const val = nextChecked ? 'TRUE' : 'FALSE';
+          const now = Date.now();
+          this.edit((b) =>
+            b.batch(() => {
+              for (const cb of checkboxes) {
+                b.setCellInput(sheetIdx, cb.row, cb.col, val, now);
+              }
+            }),
+          );
+          this.updateAriaAnnouncement();
+          return true;
+        }
       }
     }
 
@@ -1700,6 +1948,69 @@ export class SpreadsheetInputController {
   handlePointerDown(ev: GridPointerEventLike): void {
     // Read now: the offsets of an event change once it has been handled.
     const { offsetX, offsetY, button, ctrlKey, metaKey, shiftKey, detail } = ev;
+
+    // Point Mode: clicking/dragging grid cells while editing a formula after an operator/delimiter
+    // inserts or replaces a cell/range reference at the caret instead of committing the edit!
+    if (this.editing && (button ?? 0) === 0) {
+      const fbState = this.callbacks.getFormulaBarState?.() ?? null;
+      const source: 'mirror' | 'formula-bar' =
+        fbState?.focused || (this.lastEditSource === 'formula-bar' && fbState !== null)
+          ? 'formula-bar'
+          : 'mirror';
+      const draft = source === 'formula-bar' && fbState ? fbState.value : this.textarea.value;
+      const selStart =
+        source === 'formula-bar' && fbState ? fbState.selectionStart : this.textarea.selectionStart;
+      const selEnd =
+        source === 'formula-bar' && fbState ? fbState.selectionEnd : this.textarea.selectionEnd;
+
+      const sheetIdx = this.backend.getActiveSheetIndex();
+      const metrics = this.backend.getSheetMetrics(sheetIdx);
+      const vp = this.renderer?.viewport ?? {
+        scrollX: 0,
+        scrollY: 0,
+        viewportWidth: 800,
+        viewportHeight: 500,
+        dpr: 1,
+        zoom: 1,
+      };
+      const x = offsetX / (vp.zoom ?? 1);
+      const y = offsetY / (vp.zoom ?? 1);
+      const inCellBody = x >= metrics.rowHeaderWidthPx && y >= metrics.colHeaderHeightPx;
+
+      const continuingSpan =
+        this.pointModeSpan !== null &&
+        selStart === this.pointModeSpan.end &&
+        selEnd === this.pointModeSpan.end &&
+        this.pointModeSpan.end <= draft.length;
+
+      if (inCellBody && (canInsertFormulaReferenceAt(draft, selStart) || continuingSpan)) {
+        ev.preventDefault?.();
+        const hit = this.hitTestGridCoord(sheetIdx, metrics, x, y, vp.scrollX, vp.scrollY);
+        const replaceStart = continuingSpan ? this.pointModeSpan!.start : selStart;
+        const replaceEnd = continuingSpan ? this.pointModeSpan!.end : selEnd;
+        const targetSheetName =
+          sheetIdx !== this.editSheetIdx ? (this.backend.listSheets()[sheetIdx]?.name ?? null) : null;
+        const inserted = insertOrReplaceFormulaReference(
+          draft,
+          replaceStart,
+          replaceEnd,
+          { startRow: hit.row, startCol: hit.col, endRow: hit.row, endCol: hit.col },
+          this.backend.getLocale(),
+          targetSheetName,
+        );
+        this.applyPointModeInsert(inserted.text, inserted.tokenStart, inserted.tokenEnd, sheetIdx, source);
+        this.dragMode = {
+          kind: 'point-mode',
+          anchor: hit,
+          replaceStart: inserted.tokenStart,
+          replaceEnd: inserted.tokenEnd,
+          sheetIdx,
+          source,
+        };
+        return;
+      }
+    }
+
     const pressAgain = (): void => {
       this.handlePointerDown({ offsetX, offsetY, button, ctrlKey, metaKey, shiftKey, detail });
       this.handlePointerUp();
@@ -1911,21 +2222,28 @@ export class SpreadsheetInputController {
       return;
     }
 
-    // Interactive checkbox toggle inside cell
+    // Interactive checkbox toggle: defer to pointerup (<4px travel) so click-dragging across
+    // checkbox columns (e.g. E2:E6) starts a range selection instead of toggling immediately!
+    this.pendingCheckboxClick = null;
     const snap = this.backend.getCellSnapshot(sheetIdx, hit.row, hit.col);
     if (
       snap.style.checkbox &&
       !this.readOnly &&
+      !ev.shiftKey &&
+      !ctrl &&
+      !isSyntheticDouble &&
       Math.abs(x - (cellX + cellW / 2)) <= 10 &&
       Math.abs(y - (cellY + cellH / 2)) <= 10
     ) {
-      this.selectCell(hit.row, hit.col, false);
-      const nextVal = !(snap.rawValue === true || snap.displayText.toUpperCase() === 'TRUE');
-      this.edit((b) =>
-        b.setCellInput(sheetIdx, hit.row, hit.col, nextVal ? 'TRUE' : 'FALSE', Date.now()),
-      );
-      this.textarea.focus({ preventScroll: true });
-      return;
+      this.pendingCheckboxClick = {
+        sheetIdx,
+        row: hit.row,
+        col: hit.col,
+        startX: x,
+        startY: y,
+        nextVal: !(snap.rawValue === true || snap.displayText.toUpperCase() === 'TRUE'),
+        cancelled: false,
+      };
     }
 
     if (isSyntheticDouble && !this.readOnly) {
@@ -1964,6 +2282,13 @@ export class SpreadsheetInputController {
     if (Math.abs(x - this.lastPrimaryDownX) > 6 || Math.abs(y - this.lastPrimaryDownY) > 6) {
       this.lastPrimaryDownMs = 0;
     }
+    if (
+      this.pendingCheckboxClick &&
+      !this.pendingCheckboxClick.cancelled &&
+      Math.hypot(x - this.pendingCheckboxClick.startX, y - this.pendingCheckboxClick.startY) >= 4
+    ) {
+      this.pendingCheckboxClick.cancelled = true;
+    }
 
     if (this.dragMode.kind === 'resize-col') {
       const nextW = Math.max(36, this.dragMode.startW + (x - this.dragMode.startX));
@@ -1983,6 +2308,37 @@ export class SpreadsheetInputController {
     }
 
     const hit = this.hitTestGridCoord(sheetIdx, metrics, x, y, vp.scrollX, vp.scrollY);
+    if (this.dragMode.kind === 'point-mode') {
+      const fbState = this.callbacks.getFormulaBarState?.() ?? null;
+      const draft =
+        this.dragMode.source === 'formula-bar' && fbState ? fbState.value : this.textarea.value;
+      const targetSheetName =
+        this.dragMode.sheetIdx !== this.editSheetIdx
+          ? (this.backend.listSheets()[this.dragMode.sheetIdx]?.name ?? null)
+          : null;
+      const inserted = insertOrReplaceFormulaReference(
+        draft,
+        this.dragMode.replaceStart,
+        this.dragMode.replaceEnd,
+        {
+          startRow: this.dragMode.anchor.row,
+          startCol: this.dragMode.anchor.col,
+          endRow: hit.row,
+          endCol: hit.col,
+        },
+        this.backend.getLocale(),
+        targetSheetName,
+      );
+      this.dragMode.replaceEnd = inserted.tokenEnd;
+      this.applyPointModeInsert(
+        inserted.text,
+        inserted.tokenStart,
+        inserted.tokenEnd,
+        this.dragMode.sheetIdx,
+        this.dragMode.source,
+      );
+      return;
+    }
     if (this.dragMode.kind === 'rows') {
       this.selectionEnd = { row: hit.row, col: metrics.colCount - 1 };
       this.syncSelectionToBackend();
@@ -1990,6 +2346,13 @@ export class SpreadsheetInputController {
       this.selectionEnd = { row: metrics.rowCount - 1, col: hit.col };
       this.syncSelectionToBackend();
     } else if (this.dragMode.kind === 'cells') {
+      if (
+        this.pendingCheckboxClick &&
+        !this.pendingCheckboxClick.cancelled &&
+        (hit.row !== this.pendingCheckboxClick.row || hit.col !== this.pendingCheckboxClick.col)
+      ) {
+        this.pendingCheckboxClick.cancelled = true;
+      }
       this.selectionEnd = { row: hit.row, col: hit.col };
       this.syncSelectionToBackend();
     } else if (this.dragMode.kind === 'fill-handle') {
@@ -2006,12 +2369,39 @@ export class SpreadsheetInputController {
   }
 
   handlePointerUp(ev?: { readonly ctrlKey?: boolean }): void {
+    const pendingCb = this.pendingCheckboxClick;
+    this.pendingCheckboxClick = null;
     if (!this.dragMode) return;
     const drag = this.dragMode;
     const size = this.resizedTo;
     this.dragMode = null;
     this.resizedTo = null;
     const sheetIdx = this.backend.getActiveSheetIndex();
+    if (drag.kind === 'point-mode') {
+      return;
+    }
+    if (
+      drag.kind === 'cells' &&
+      pendingCb &&
+      !pendingCb.cancelled &&
+      !this.formatPainter &&
+      this.activeCell?.row === pendingCb.row &&
+      this.activeCell?.col === pendingCb.col &&
+      this.selectionEnd?.row === pendingCb.row &&
+      this.selectionEnd?.col === pendingCb.col
+    ) {
+      this.edit((b) =>
+        b.setCellInput(
+          pendingCb.sheetIdx,
+          pendingCb.row,
+          pendingCb.col,
+          pendingCb.nextVal ? 'TRUE' : 'FALSE',
+          Date.now(),
+        ),
+      );
+      this.textarea.focus({ preventScroll: true });
+      return;
+    }
     if (drag.kind === 'resize-col' && size !== null) {
       const spans = this.spansAround('col', drag.col);
       this.edit((b) =>
@@ -2081,6 +2471,27 @@ export class SpreadsheetInputController {
     this.callbacks.onDataMutated?.();
     this.renderer?.invalidate();
     return result;
+  }
+
+  private applyPointModeInsert(
+    nextText: string,
+    tokenStart: number,
+    tokenEnd: number,
+    sheetIdx: number,
+    source: 'mirror' | 'formula-bar',
+  ): void {
+    this.textarea.value = nextText;
+    this.textarea.selectionStart = tokenEnd;
+    this.textarea.selectionEnd = tokenEnd;
+    this.textarea.setSelectionRange?.(tokenEnd, tokenEnd);
+    this.editDirty = true;
+    this.pointModeSpan = { start: tokenStart, end: tokenEnd, sheetIdx, source };
+    this.repositionTextareaMirror();
+    this.callbacks.onPointModeDraftUpdate?.(nextText, tokenEnd, source);
+    this.callbacks.onEditDraftChange?.(nextText, true, tokenEnd);
+    if (source === 'mirror') {
+      this.textarea.focus({ preventScroll: true });
+    }
   }
 
   /* --------------------------------------------------------------------------
@@ -2301,10 +2712,11 @@ export class SpreadsheetInputController {
       copyRange: marked?.sheetId === sheetId ? marked.range : null,
       isCut: this.isCutMode && !this.formatPainter,
     });
-    this.renderer?.invalidate();
+    this.renderer?.invalidateOverlay();
 
     const locale = this.backend.getLocale();
-    let addressLabel = locale.toLowerCase().startsWith('vi') ? 'Trống' : 'Empty';
+    const lowLocale = locale.toLowerCase();
+    let addressLabel = lowLocale.startsWith('vi') ? 'Trống' : lowLocale.startsWith('zh') ? '空' : 'Empty';
     if (primary) {
       addressLabel =
         this.activeCell &&
@@ -2324,10 +2736,16 @@ export class SpreadsheetInputController {
   }
 
   private updateAriaAnnouncement(): void {
-    const isVi = this.backend.getLocale().toLowerCase().startsWith('vi');
+    const lowLocale = this.backend.getLocale().toLowerCase();
+    const isVi = lowLocale.startsWith('vi');
+    const isZh = lowLocale.startsWith('zh');
     if (!this.activeCell) {
       if (this.ariaLive) {
-        this.ariaLive.textContent = isVi ? 'Chưa chọn ô' : 'No cell selected';
+        this.ariaLive.textContent = isVi
+          ? 'Chưa chọn ô'
+          : isZh
+            ? '未选择单元格'
+            : 'No cell selected';
       }
       return;
     }
@@ -2347,15 +2765,21 @@ export class SpreadsheetInputController {
         ? snap.displayText
         : isVi
           ? 'trống'
-          : 'blank';
+          : isZh
+            ? '空白'
+            : 'blank';
     const formulaSuffix = snap.formula
       ? isVi
         ? ', chứa công thức'
-        : ', has formula'
+        : isZh
+          ? '，含公式'
+          : ', has formula'
       : '';
     this.ariaLive.textContent = isVi
       ? `Ô ${addr}, ${valPart}${formulaSuffix}`
-      : `Cell ${addr}, ${valPart}${formulaSuffix}`;
+      : isZh
+        ? `单元格 ${addr}，${valPart}${formulaSuffix}`
+        : `Cell ${addr}, ${valPart}${formulaSuffix}`;
   }
 
   dispose(): void {

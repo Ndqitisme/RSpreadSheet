@@ -253,11 +253,14 @@ export interface CellStyleFlagFields {
   readonly indentLevel: number;
 }
 
-export interface Rsf1CellCmd extends CellStyleFlagFields {
+export interface Rsf1CellGeom {
   xPx: number;
   yPx: number;
   wPx: number;
   hPx: number;
+}
+
+export interface Rsf1CellCmd extends Rsf1CellGeom, CellStyleFlagFields {
   bgArgb: number;
   fgArgb: number;
   strOffset: number;
@@ -507,8 +510,50 @@ export class Rsf1FrameView {
     }
   }
 
-  /** Reads `CellDrawCmd` at `index` into a caller-supplied mutable target (0 object allocation in 60 FPS render loops). */
-  readCellInto(index: number, target: Rsf1CellCmd): Rsf1CellCmd {
+  /**
+   * Reads only the 16-byte geometry `(xPx, yPx, wPx, hPx)` of `CellDrawCmd[index]` without
+   * unpacking style flags or decoding UTF-8 text (zero-allocation fast path for Pass C gridlines).
+   */
+  readCellGeomInto(index: number, target: Rsf1CellGeom): Rsf1CellGeom {
+    if (!Number.isInteger(index) || index < 0 || index >= this.header.cellCount) {
+      throw new Rsf1DecodeError(
+        'OUT_OF_BOUNDS',
+        `Cell index ${index} out of range [0, ${this.header.cellCount}).`,
+      );
+    }
+    const base = this.cellsOffset + index * RSF1_CELL_STRIDE;
+    const xPx = this.view.getFloat32(base, true);
+    const yPx = this.view.getFloat32(base + 4, true);
+    const wPx = this.view.getFloat32(base + 8, true);
+    const hPx = this.view.getFloat32(base + 12, true);
+
+    if (
+      !Number.isFinite(xPx) ||
+      !Number.isFinite(yPx) ||
+      !Number.isFinite(wPx) ||
+      !Number.isFinite(hPx) ||
+      wPx < 0 ||
+      hPx < 0
+    ) {
+      throw new Rsf1DecodeError(
+        'INVALID_GEOMETRY',
+        `Invalid geometry in CellDrawCmd[${index}]: (${xPx}, ${yPx}, ${wPx}, ${hPx}).`,
+      );
+    }
+
+    target.xPx = xPx;
+    target.yPx = yPx;
+    target.wPx = wPx;
+    target.hPx = hPx;
+    return target;
+  }
+
+  /**
+   * Reads geometry, colors, string pool slice coordinates, and style flags of `CellDrawCmd[index]`
+   * WITHOUT decoding the UTF-8 string (`target.text` is reset to `''`). Callers that need text
+   * can lazily call `decodeString(target.strOffset, target.strByteLen)` only when `strByteLen > 0`.
+   */
+  readCellStyleInto(index: number, target: Rsf1CellCmd): Rsf1CellCmd {
     if (!Number.isInteger(index) || index < 0 || index >= this.header.cellCount) {
       throw new Rsf1DecodeError(
         'OUT_OF_BOUNDS',
@@ -540,7 +585,6 @@ export class Rsf1FrameView {
     const strOffset = this.view.getUint32(base + 24, true);
     const strByteLen = this.view.getUint16(base + 28, true);
     const styleFlags = this.view.getUint16(base + 30, true);
-    const text = this.decodeString(strOffset, strByteLen);
 
     target.xPx = xPx;
     target.yPx = yPx;
@@ -551,7 +595,7 @@ export class Rsf1FrameView {
     target.strOffset = strOffset;
     target.strByteLen = strByteLen;
     target.styleFlags = styleFlags;
-    target.text = text;
+    target.text = '';
 
     const mutableFlags = target as {
       -readonly [K in keyof CellStyleFlagFields]: CellStyleFlagFields[K];
@@ -570,6 +614,13 @@ export class Rsf1FrameView {
     mutableFlags.indentLevel =
       (styleFlags & Rsf1StyleFlags.IndentMask) >>> Rsf1StyleFlags.IndentShift;
 
+    return target;
+  }
+
+  /** Reads `CellDrawCmd` at `index` into a caller-supplied mutable target (0 object allocation in 60 FPS render loops). */
+  readCellInto(index: number, target: Rsf1CellCmd): Rsf1CellCmd {
+    this.readCellStyleInto(index, target);
+    target.text = this.decodeString(target.strOffset, target.strByteLen);
     return target;
   }
 
@@ -756,6 +807,10 @@ export class Rsf1FrameView {
       this.readOverlayInto(i, overlay);
     }
   }
+}
+
+export function createEmptyCellGeom(): Rsf1CellGeom {
+  return { xPx: 0, yPx: 0, wPx: 0, hPx: 0 };
 }
 
 export function createEmptyCellCmd(): Rsf1CellCmd {

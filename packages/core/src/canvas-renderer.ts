@@ -1,16 +1,20 @@
 /**
  * @rspreadsheet/core — 4-Viewport 60 FPS HiDPI Canvas Renderer
  *
- * Implements docs/DESIGN.md:
- * - Scales by `devicePixelRatio` with crisp 1px lines at `Math.floor(x) + 0.5 / dpr`
+ * Implements docs/DESIGN.md with Skia GPU batching & overlay-only repaint caching:
+ * - Scales by `devicePixelRatio` with crisp physical-pixel 1px lines at `(Math.round(x * dpr) + 0.5) / dpr`
+ *   (razor-sharp on 100%, 125%, 150%, 175%, and 200% displays)
+ * - Two-layer Offscreen Grid Cache (`baseLayer` + transparent `fgLayer`) for 0-FFI / 0-cell-redraw
+ *   overlay-only repaints during 10fps Marching Ants, scrollbar hover, and pure selection moves
  * - 4-Viewport Freeze Panes clipping (`Top-Left`, `Top-Right`, `Bottom-Left`, `Bottom-Right`)
  * - 6px soft `FrozenEdgeShadow` (linear gradient, shown ONLY when scrolled past freeze line)
  * - `SelectionFillUnderContent = true`, 2px inner Active Cell ring, 8x8 Fill Handle
- * - `MarchingAnts` copy/cut outline with 4px `marchingAntsGap` solid underlay (paused on reduced-motion)
+ * - `MarchingAnts` copy/cut outline with 4px `marchingAntsGap` solid underlay (paused on reduced-motion,
+ *   `document.hidden` / `visibilitychange`, and window `blur`)
  * - 12-color WCAG Peer Presence borders & 18px `4-4-4-0` rounded name tags clamped inside viewport
- * - `#SPILL!` dashed blocked range outline, interactive cell checkboxes, filter buttons, comment dots
- * - `CellDecoratorPlugin` (`PluginRegistry.resolveCellLook` + `paintCellDecorations`) with `textIndentLeft` & `hideText`
- * - CJK run-by-run baseline-aligned font fallback (`splitCjkTextRuns`, inheriting ReoGrid `CellTextFallback.cs`)
+ * - `#SPILL!` dashed blocked range outline, interactive cell checkboxes, hoisted Path2D filter buttons, comment dots
+ * - `CellDecoratorPlugin` (`PluginRegistry.resolveCellLook` + `paintCellDecorations`) strictly gated on `hasCellDecorators`
+ * - CJK run-by-run baseline-aligned font fallback (`splitCjkTextRuns`) + bounded LRU text measurement/wrap caches
  *
  * Licensed under MIT OR Apache-2.0.
  */
@@ -18,6 +22,7 @@
 import {
   ICONS,
   argbToRgba,
+  cssColorToArgb,
   getPeerPresenceColor,
   resolveThemeTokens,
   unpackArgb,
@@ -32,7 +37,37 @@ import type {
   PluginRegistry,
 } from '@rspreadsheet/plugin-sdk';
 import { colIndexToLetters, normalizeRange } from './clipboard.js';
-import type { SheetBackend, SheetLayoutMetrics } from './backend.js';
+import {
+  hasCellDecorators,
+  type BackendOverlayState,
+  type MediaAsset,
+  type SheetBackend,
+  type SheetDrawingItem,
+  type SheetLayoutMetrics,
+  type SheetViewFlags,
+} from './backend.js';
+import { resolveDvChipColors } from './dv-chips.js';
+import {
+  DrawingLayer,
+  sortDrawingsByZOrder,
+  type DrawingFrameContext,
+  type DrawingLayerOptions,
+  type DrawingPaneSpec,
+} from './drawing-layer.js';
+import { getFormulaRefColor, type FormulaRefHighlight } from './formula-refs.js';
+import type { DataValidation } from './rules.js';
+
+const FORMULA_ERROR_TEXTS = new Set([
+  '#N/A',
+  '#DIV/0!',
+  '#VALUE!',
+  '#REF!',
+  '#NAME?',
+  '#NUM!',
+  '#CALC!',
+  '#SPILL!',
+  '#NULL!',
+]);
 import {
   Rsf1BorderLineStyle,
   Rsf1CheckboxOverlayFlags,
@@ -47,8 +82,10 @@ import {
   Rsf1SelectionOverlayFlags,
   Rsf1VAlign,
   createEmptyCellCmd,
+  createEmptyCellGeom,
   type Rsf1BorderSegCmd,
   type Rsf1CellCmd,
+  type Rsf1CellGeom,
   type Rsf1OverlayCmd,
 } from './rsf1.js';
 import { RULE_ICON_SETS, paintRuleIcon } from './rule-icons.js';
@@ -64,11 +101,66 @@ export const MONO_FONT_STACK =
 
 /**
  * Snaps a logical CSS pixel coordinate to the exact center of a physical device pixel
- * (`Math.floor(x) + 0.5 / dpr`) so 1px strokes render razor-sharp on 100%/125%/150%/200% displays.
+ * (`(Math.round(coordPx * dpr) + 0.5) / dpr`) so 1px hairline strokes render razor-sharp
+ * on 100%, 125%, 150%, 175%, and 200% displays without multi-pixel smear.
  */
 export function crispLine(coordPx: number, dpr: number): number {
   const safeDpr = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
-  return Math.floor(coordPx) + 0.5 / safeDpr;
+  return (Math.round(coordPx * safeDpr) + 0.5) / safeDpr;
+}
+
+/** Returns the logical lineWidth of an exact 1-physical-pixel hairline at `dpr`. */
+function crispHairlineWidth(dpr: number): number {
+  const safeDpr = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+  return 1 / safeDpr;
+}
+
+/** Snaps a coordinate to either a physical pixel center (odd physical width) or edge (even physical width). */
+function crispBorderCoord(coordPx: number, isOddPhysical: boolean, dpr: number): number {
+  const safeDpr = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+  return isOddPhysical
+    ? (Math.round(coordPx * safeDpr) + 0.5) / safeDpr
+    : Math.round(coordPx * safeDpr) / safeDpr;
+}
+
+function resolvePhysicalStroke(
+  logicalWidthPx: number,
+  dpr: number,
+): { readonly strokeWidth: number; readonly isOddPhysical: boolean } {
+  const safeDpr = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+  const physW = logicalWidthPx <= 1 ? 1 : Math.max(1, Math.round(logicalWidthPx * safeDpr));
+  return {
+    strokeWidth: physW / safeDpr,
+    isOddPhysical: (physW & 1) === 1,
+  };
+}
+
+/* ============================================================================
+ * Module-Level Caches (u32 ARGB -> CSS rgba, hoisted SVG Path2D)
+ * ============================================================================ */
+
+const ARGB_RGBA_CACHE_MAX = 512;
+const argbRgbaCache = new Map<number, string>();
+
+/** Bounded u32 ARGB -> CSS `rgba(...)` cache avoiding repeated `toFixed(4)` formatting per cell. */
+export function cachedArgbToRgba(argb: number): string {
+  const key = argb >>> 0;
+  const hit = argbRgbaCache.get(key);
+  if (hit !== undefined) return hit;
+  const formatted = argbToRgba(key);
+  if (argbRgbaCache.size >= ARGB_RGBA_CACHE_MAX) {
+    const oldest = argbRgbaCache.keys().next().value;
+    if (oldest !== undefined) argbRgbaCache.delete(oldest);
+  }
+  argbRgbaCache.set(key, formatted);
+  return formatted;
+}
+
+let cachedFilterIconPath: Path2D | null | undefined;
+function getFilterIconPath(): Path2D | null {
+  if (cachedFilterIconPath !== undefined) return cachedFilterIconPath;
+  cachedFilterIconPath = typeof Path2D !== 'undefined' ? new Path2D(ICONS.filter) : null;
+  return cachedFilterIconPath;
 }
 
 export interface TextRunSegment {
@@ -119,6 +211,7 @@ export interface Canvas2DContextLike extends DecoratorCanvasContext {
   clearRect(x: number, y: number, w: number, h: number): void;
   setTransform(a: number, b: number, c: number, d: number, e: number, f: number): void;
   translate(x: number, y: number): void;
+  rotate?(angle: number): void;
   scale(x: number, y: number): void;
   setLineDash(segments: number[]): void;
   fillText(text: string, x: number, y: number, maxWidth?: number): void;
@@ -130,6 +223,29 @@ export interface Canvas2DContextLike extends DecoratorCanvasContext {
     y1: number,
   ): CanvasGradient;
   quadraticCurveTo?(cpx: number, cpy: number, x: number, y: number): void;
+  ellipse?(
+    x: number,
+    y: number,
+    radiusX: number,
+    radiusY: number,
+    rotation: number,
+    startAngle: number,
+    endAngle: number,
+    counterclockwise?: boolean,
+  ): void;
+  drawImage?(image: unknown, dx: number, dy: number): void;
+  drawImage?(image: unknown, dx: number, dy: number, dw: number, dh: number): void;
+  drawImage?(
+    image: unknown,
+    sx: number,
+    sy: number,
+    sw: number,
+    sh: number,
+    dx: number,
+    dy: number,
+    dw: number,
+    dh: number,
+  ): void;
 }
 
 export interface CanvasElementLike {
@@ -137,6 +253,21 @@ export interface CanvasElementLike {
   height: number;
   style?: { width: string; height: string };
   getContext(contextId: '2d', options?: unknown): Canvas2DContextLike | null;
+}
+
+export interface VisibilityDocumentLike {
+  readonly hidden?: boolean;
+  addEventListener?(type: string, listener: () => void): void;
+  removeEventListener?(type: string, listener: () => void): void;
+  readonly fonts?: {
+    addEventListener?(type: string, listener: () => void): void;
+    removeEventListener?(type: string, listener: () => void): void;
+  };
+}
+
+export interface FocusWindowLike {
+  addEventListener?(type: string, listener: () => void): void;
+  removeEventListener?(type: string, listener: () => void): void;
 }
 
 export interface ViewportScrollState {
@@ -156,7 +287,17 @@ export interface CanvasRendererOptions {
   readonly reducedMotion?: boolean;
   readonly requestFrame?: (cb: (timestampMs: number) => void) => number;
   readonly cancelFrame?: (id: number) => void;
+  /** Optional offscreen canvas factory for grid-layer caching (auto-detected in browsers). */
+  readonly createOffscreenCanvas?: (width: number, height: number) => CanvasElementLike | null;
+  /** Optional document handle for `visibilitychange` pause (defaults to global `document`). */
+  readonly doc?: VisibilityDocumentLike | null;
+  /** Optional window handle for `blur`/`focus` pause (defaults to global `window`). */
+  readonly win?: FocusWindowLike | null;
+  /** Optional drawing/image decode cache overrides (LRU cap, byte budget, custom decoder). */
+  readonly drawingLayerOptions?: Partial<Omit<DrawingLayerOptions, 'onImageDecoded'>>;
 }
+
+const EMPTY_DRAWINGS: readonly SheetDrawingItem[] = Object.freeze([]);
 
 interface PaneClipRect {
   readonly pane: number;
@@ -181,6 +322,9 @@ interface CellFont {
 const PX_PER_PT = 12 / 11;
 const DEFAULT_FONT: CellFont = { sizePx: 12, family: '' };
 
+const TEXT_WIDTH_CACHE_MAX = 4096;
+const WRAPPED_LINES_CACHE_MAX = 1024;
+
 interface ContentOcclusionBox {
   readonly x1: number;
   readonly y1: number;
@@ -188,15 +332,104 @@ interface ContentOcclusionBox {
   readonly y2: number;
 }
 
+interface TextPaintState {
+  lastFont: string;
+  lastFillStyle: string;
+}
+
+interface VisibleAxisEntry {
+  readonly index: number;
+  readonly offsetPx: number;
+  readonly sizePx: number;
+  readonly label: string;
+}
+
+interface VisibleAxisCache {
+  readonly key: string;
+  readonly frozen: readonly VisibleAxisEntry[];
+  readonly scrollable: readonly VisibleAxisEntry[];
+}
+
+interface BorderBatch {
+  readonly colorArgb: number;
+  readonly widthPx: number;
+  readonly lineStyle: number;
+  readonly coords: number[];
+}
+
+interface GridLayerCacheState {
+  readonly key: string;
+  readonly backingW: number;
+  readonly backingH: number;
+  readonly sheetIdx: number;
+  readonly metrics: SheetLayoutMetrics;
+  readonly frozenX: number;
+  readonly frozenY: number;
+  readonly tableMode: boolean;
+  readonly showFrozenRowShadow: boolean;
+  readonly showFrozenColShadow: boolean;
+  readonly hasOccupiedBoxes: boolean;
+  readonly staticOverlaysByPane: Map<number, Rsf1OverlayCmd[]>;
+  dynamicOverlaysByPane: Map<number, Rsf1OverlayCmd[]>;
+  dynamicOverlayVersion: number;
+  readonly occupiedBoxesByPane: Map<number, ContentOcclusionBox[]>;
+}
+
+const SINGLE_PANE_IDS: readonly number[] = [
+  Rsf1PaneId.TopLeft,
+  Rsf1PaneId.TopRight,
+  Rsf1PaneId.BottomLeft,
+  Rsf1PaneId.BottomRight,
+];
+
+function isDynamicOverlayKind(kind: number): boolean {
+  return (
+    kind === Rsf1OverlayKind.Selection ||
+    kind === Rsf1OverlayKind.ActiveCell ||
+    kind === Rsf1OverlayKind.MarchingAnts ||
+    kind === Rsf1OverlayKind.FindMatch ||
+    kind === Rsf1OverlayKind.PeerPresence
+  );
+}
+
+function isStaticTopOverlayKind(kind: number): boolean {
+  return (
+    kind === Rsf1OverlayKind.SpillBorder ||
+    kind === Rsf1OverlayKind.SpillBlocked ||
+    kind === Rsf1OverlayKind.PageBreak
+  );
+}
+
+function createBrowserOffscreenCanvas(width: number, height: number): CanvasElementLike | null {
+  if (typeof document !== 'undefined' && typeof document.createElement === 'function') {
+    const c = document.createElement('canvas');
+    c.width = width;
+    c.height = height;
+    return c as unknown as CanvasElementLike;
+  }
+  if (typeof OffscreenCanvas !== 'undefined') {
+    return new OffscreenCanvas(width, height) as unknown as CanvasElementLike;
+  }
+  return null;
+}
+
 export class CanvasViewportRenderer {
   private readonly canvas: CanvasElementLike;
   private readonly ctx: Canvas2DContextLike;
   private backend: SheetBackend;
   private tokens: CanvasThemeTokens;
+  private defaultBgArgb: number;
+  private themeVersion = 0;
   private pluginRegistry: PluginRegistry | null;
+  private pluginVersion = 0;
+  private pluginUnsubs: (() => void)[] = [];
   private reducedMotion: boolean;
   private readonly reqFrame: (cb: (ts: number) => void) => number;
   private readonly canFrame: (id: number) => void;
+  private readonly offscreenFactory: ((width: number, height: number) => CanvasElementLike | null) | null;
+  private readonly doc: VisibilityDocumentLike | null;
+  private readonly win: FocusWindowLike | null;
+  private readonly hostCleanups: (() => void)[] = [];
 
   private scrollX = 0;
   private scrollY = 0;
@@ -209,11 +442,42 @@ export class CanvasViewportRenderer {
   private antsTimer: ReturnType<typeof setInterval> | null = null;
   private marchingAntsOffset = 0;
   private hasActiveMarchingAnts = false;
+  private pageVisible = true;
+  private windowFocused = true;
+  private externalPaused = false;
   private hoverScrollAxis: 'x' | 'y' | null = null;
+  private focusCrosshairEnabled = false;
+  private formulaRefHighlights: readonly FormulaRefHighlight[] = [];
+  private listDvCache: { readonly key: string; readonly rules: readonly DataValidation[] } | null = null;
+  private readonly drawingLayer: DrawingLayer;
+  private lastDrawingSheetIdx = -1;
+  private sheetDrawingsCache: { readonly key: string; readonly items: readonly SheetDrawingItem[] } | null = null;
+  private sheetChangeUnsub: (() => void) | null = null;
+  private readonly fetchMediaAsset = (mediaId: number): MediaAsset | null => {
+    return this.backend.getMediaAsset?.(mediaId) ?? null;
+  };
   private disposed = false;
+
+  // Bounded LRU text measurement & wrapping caches
+  private readonly textWidthCache = new Map<string, number>();
+  private readonly wrappedLinesCache = new Map<string, readonly string[]>();
+
+  // Visible axis layout caches (eliminates 150-250 WASM FFI calls/frame on unchanged scroll/layout)
+  private colAxisCache: VisibleAxisCache | null = null;
+  private rowAxisCache: VisibleAxisCache | null = null;
+
+  // Two-layer Offscreen Static Grid Cache (baseLayer = Pass A+A2, fgLayer = Pass C+D+E+F)
+  private baseLayerCanvas: CanvasElementLike | null = null;
+  private baseLayerCtx: Canvas2DContextLike | null = null;
+  private fgLayerCanvas: CanvasElementLike | null = null;
+  private fgLayerCtx: Canvas2DContextLike | null = null;
+  private gridCache: GridLayerCacheState | null = null;
+  private pendingOverlayOnly = false;
+  private _lastRenderUsedGridCache = false;
 
   // Reusable scratch objects (0 per-cell GC allocations during 60 FPS scrolling)
   private readonly cellScratch = createEmptyCellCmd();
+  private readonly geomScratch: Rsf1CellGeom = createEmptyCellGeom();
   private readonly borderScratch: Rsf1BorderSegCmd = {
     x1Px: 0,
     y1Px: 0,
@@ -234,6 +498,7 @@ export class CanvasViewportRenderer {
     this.ctx = context;
     this.backend = options.backend;
     this.tokens = resolveThemeTokens(options.themeMode ?? 'light');
+    this.defaultBgArgb = cssColorToArgb(this.tokens.cellBg) >>> 0;
     this.pluginRegistry = options.pluginRegistry ?? null;
     this.reducedMotion = Boolean(options.reducedMotion);
     this.reqFrame =
@@ -246,6 +511,37 @@ export class CanvasViewportRenderer {
       (typeof cancelAnimationFrame === 'function'
         ? (id) => cancelAnimationFrame(id)
         : (id) => clearTimeout(id));
+    this.offscreenFactory =
+      typeof context.drawImage === 'function'
+        ? (options.createOffscreenCanvas ?? createBrowserOffscreenCanvas)
+        : null;
+    this.doc =
+      options.doc !== undefined
+        ? options.doc
+        : typeof document !== 'undefined'
+          ? (document as unknown as VisibilityDocumentLike)
+          : null;
+    this.win =
+      options.win !== undefined
+        ? options.win
+        : typeof window !== 'undefined'
+          ? (window as unknown as FocusWindowLike)
+          : null;
+
+    if (this.doc && typeof this.doc.hidden === 'boolean') {
+      this.pageVisible = !this.doc.hidden;
+    }
+
+    this.drawingLayer = new DrawingLayer({
+      ...options.drawingLayerOptions,
+      onImageDecoded: () => {
+        this.invalidateOverlay();
+      },
+    });
+
+    this.bindPluginListeners();
+    this.bindSheetChangeListener();
+    this.bindHostLifecycleListeners();
   }
 
   get themeTokens(): CanvasThemeTokens {
@@ -263,19 +559,74 @@ export class CanvasViewportRenderer {
     };
   }
 
+  /** Whether the most recent rendered frame hit the offscreen static grid layer cache. */
+  get lastRenderUsedGridCache(): boolean {
+    return this._lastRenderUsedGridCache;
+  }
+
+  /** Number of decoded sheet drawing bitmaps currently resident in the bounded LRU cache. */
+  get drawingCacheCount(): number {
+    return this.drawingLayer.cachedBitmapCount;
+  }
+
+  /** Estimated decoded RGBA pixel memory currently held by the sheet drawing cache. */
+  get drawingCacheBytes(): number {
+    return this.drawingLayer.cachedDecodedBytes;
+  }
+
+  /** Immediately releases all decoded sheet drawing bitmaps (`bitmap.close()`). */
+  clearDrawingCache(): void {
+    this.drawingLayer.clear();
+    this.sheetDrawingsCache = null;
+  }
+
+  /** Whether the 10fps Marching Ants timer is currently running (useful for diagnostics & tests). */
+  get isMarchingAntsTimerActive(): boolean {
+    return this.antsTimer !== null;
+  }
+
+  /** Whether host-driven animation pause (e.g. native modal dialog or native window focus loss) is active. */
+  get isExternalPaused(): boolean {
+    return this.externalPaused;
+  }
+
+  /** Pauses or resumes Marching Ants animations from an outer host (native Win32/macOS modal dialogs, focus loss). */
+  setExternalPaused(paused: boolean): void {
+    const next = Boolean(paused);
+    if (this.externalPaused === next) return;
+    this.externalPaused = next;
+    if (next) {
+      this.stopMarchingAntsTimer();
+    } else if (this.canRunMarchingAnts()) {
+      this.ensureMarchingAntsTimer();
+    }
+  }
+
   setBackend(backend: SheetBackend): void {
     this.backend = backend;
+    this.listDvCache = null;
+    this.lastDrawingSheetIdx = -1;
+    this.sheetDrawingsCache = null;
+    this.drawingLayer.clear();
+    this.bindSheetChangeListener();
+    this.invalidateGridLayerCache();
     this.invalidate();
   }
 
   setPluginRegistry(registry: PluginRegistry | null): void {
     this.pluginRegistry = registry;
+    this.pluginVersion++;
+    this.bindPluginListeners();
+    this.invalidateGridLayerCache();
     this.invalidate();
   }
 
   setTheme(modeOrTokens: ThemeMode | CanvasThemeTokens): void {
     this.tokens =
       typeof modeOrTokens === 'string' ? resolveThemeTokens(modeOrTokens) : modeOrTokens;
+    this.defaultBgArgb = cssColorToArgb(this.tokens.cellBg) >>> 0;
+    this.themeVersion++;
+    this.invalidateGridLayerCache();
     // Synchronous repaint on theme change guarantees 0 white flash or stale palette frames (GD8, GD9).
     this.renderNow();
   }
@@ -285,63 +636,373 @@ export class CanvasViewportRenderer {
     if (reduced) {
       this.stopMarchingAntsTimer();
       this.marchingAntsOffset = 0;
-    } else if (this.hasActiveMarchingAnts) {
+    } else if (this.canRunMarchingAnts()) {
       this.ensureMarchingAntsTimer();
     }
-    this.invalidate();
+    this.invalidateOverlay();
   }
 
   setHoveredScrollbar(axis: 'x' | 'y' | null): void {
     if (this.hoverScrollAxis !== axis) {
       this.hoverScrollAxis = axis;
-      this.invalidate();
+      this.invalidateOverlay();
     }
   }
 
+  /** Whether the soft row + column Focus Crosshair highlight is enabled. */
+  get focusCrosshair(): boolean {
+    return this.focusCrosshairEnabled;
+  }
+
+  /** Toggles the Focus Cell Crosshair highlight in the overlay pass (0 grid cache bust!). */
+  setFocusCrosshair(enabled: boolean): void {
+    const next = Boolean(enabled);
+    if (this.focusCrosshairEnabled !== next) {
+      this.focusCrosshairEnabled = next;
+      this.invalidateOverlay();
+    }
+  }
+
+  /** Sets colored formula reference highlights rendered in the overlay pass (0 grid cache bust!). */
+  setFormulaRefHighlights(refs: readonly FormulaRefHighlight[]): void {
+    if (this.formulaRefHighlights.length === 0 && refs.length === 0) return;
+    this.formulaRefHighlights = refs;
+    this.invalidateOverlay();
+  }
+
   setViewport(next: Partial<ViewportScrollState>, renderSync = false): void {
+    let changed = false;
     if (next.scrollX !== undefined && Number.isFinite(next.scrollX)) {
-      this.scrollX = Math.max(0, next.scrollX);
+      const sx = Math.max(0, next.scrollX);
+      if (sx !== this.scrollX) {
+        this.scrollX = sx;
+        changed = true;
+      }
     }
     if (next.scrollY !== undefined && Number.isFinite(next.scrollY)) {
-      this.scrollY = Math.max(0, next.scrollY);
+      const sy = Math.max(0, next.scrollY);
+      if (sy !== this.scrollY) {
+        this.scrollY = sy;
+        changed = true;
+      }
     }
     if (next.viewportWidth !== undefined && Number.isFinite(next.viewportWidth)) {
-      this.viewportWidth = Math.max(1, next.viewportWidth);
+      const vw = Math.max(1, next.viewportWidth);
+      if (vw !== this.viewportWidth) {
+        this.viewportWidth = vw;
+        changed = true;
+      }
     }
     if (next.viewportHeight !== undefined && Number.isFinite(next.viewportHeight)) {
-      this.viewportHeight = Math.max(1, next.viewportHeight);
+      const vh = Math.max(1, next.viewportHeight);
+      if (vh !== this.viewportHeight) {
+        this.viewportHeight = vh;
+        changed = true;
+      }
     }
     if (next.dpr !== undefined && Number.isFinite(next.dpr) && next.dpr > 0) {
-      this.dpr = next.dpr;
+      if (next.dpr !== this.dpr) {
+        this.dpr = next.dpr;
+        changed = true;
+      }
     }
     if (next.zoom !== undefined && Number.isFinite(next.zoom) && next.zoom > 0) {
-      this.zoom = Math.min(4, Math.max(0.25, next.zoom));
+      const z = Math.min(4, Math.max(0.25, next.zoom));
+      if (z !== this.zoom) {
+        this.zoom = z;
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      this.invalidateGridLayerCache();
     }
 
     if (renderSync) {
       this.renderNow();
-    } else {
+    } else if (changed || this.gridCache === null) {
       this.invalidate();
+    } else {
+      this.invalidateOverlay();
     }
   }
 
-  /** Coalesces multiple mutations in the same tick into a single 60 FPS animation frame. */
+  /** Invalidates offscreen grid layer & visible axis caches so the next frame rebuilds from scratch. */
+  invalidateGridLayerCache(): void {
+    this.gridCache = null;
+    this.colAxisCache = null;
+    this.rowAxisCache = null;
+    this.sheetDrawingsCache = null;
+  }
+
+  /**
+   * Coalesces full grid invalidations in the same tick into a single 60 FPS animation frame.
+   * Always busts the offscreen grid layer cache so external state changes (CellDecoratorPlugin,
+   * volatile recalcs, remote shared frames) never serve stale pixels.
+   */
   invalidate(): void {
+    this.pendingOverlayOnly = false;
+    this.invalidateGridLayerCache();
+    this.scheduleFrame();
+  }
+
+  /**
+   * Schedules an overlay-only repaint (selection move, peer presence, find highlight,
+   * Marching Ants tick, scrollbar hover, reduced-motion toggle) preserving the static grid cache.
+   */
+  invalidateOverlay(): void {
+    if (this.rafId === null) {
+      this.pendingOverlayOnly = true;
+    }
+    this.scheduleFrame();
+  }
+
+  private scheduleFrame(): void {
     if (this.disposed || this.rafId !== null) return;
     this.rafId = this.reqFrame(() => {
       this.rafId = null;
       if (!this.disposed) {
-        this.renderNow();
+        this.renderFrameInternal(false);
       }
     });
   }
 
-  /** Immediately encodes/decodes the RSF1 frame and paints all 4 viewports + headers. */
+  /** Immediately encodes/decodes a fresh RSF1 frame and paints all 4 viewports + headers. */
   renderNow(): Rsf1FrameView {
     if (this.rafId !== null) {
       this.canFrame(this.rafId);
       this.rafId = null;
     }
+    this.pendingOverlayOnly = false;
+    return this.renderFrameInternal(true)!;
+  }
+
+  /** Renders an externally supplied `Rsf1FrameView` directly (useful for replay & unit tests). */
+  paintDecodedFrame(
+    frame: Rsf1FrameView,
+    metrics: SheetLayoutMetrics,
+    sheetIdx = 0,
+  ): void {
+    const effScale = this.dpr * this.zoom;
+    const logicalW = this.viewportWidth / this.zoom;
+    const logicalH = this.viewportHeight / this.zoom;
+    const drawings = this.getSortedSheetDrawings(sheetIdx, -1);
+    this.invalidateGridLayerCache();
+    this._lastRenderUsedGridCache = false;
+    this.paintFrameDirect(frame, metrics, sheetIdx, logicalW, logicalH, effScale, -1, null, undefined, drawings);
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    if (this.rafId !== null) {
+      this.canFrame(this.rafId);
+      this.rafId = null;
+    }
+    this.stopMarchingAntsTimer();
+    this.sheetChangeUnsub?.();
+    this.sheetChangeUnsub = null;
+    this.drawingLayer.dispose();
+    this.sheetDrawingsCache = null;
+    for (const unsub of this.pluginUnsubs) unsub();
+    this.pluginUnsubs.length = 0;
+    for (const cleanup of this.hostCleanups) cleanup();
+    this.hostCleanups.length = 0;
+    this.textWidthCache.clear();
+    this.wrappedLinesCache.clear();
+    this.gridCache = null;
+    this.colAxisCache = null;
+    this.rowAxisCache = null;
+    this.listDvCache = null;
+    this.formulaRefHighlights = [];
+    this.baseLayerCanvas = null;
+    this.baseLayerCtx = null;
+    this.fgLayerCanvas = null;
+    this.fgLayerCtx = null;
+  }
+
+  private bindSheetChangeListener(): void {
+    this.sheetChangeUnsub?.();
+    this.sheetChangeUnsub = null;
+    if (typeof this.backend.subscribeSheetChanges !== 'function') return;
+    this.sheetChangeUnsub = this.backend.subscribeSheetChanges((ev) => {
+      if (ev.kind === 'load' || ev.kind === 'switch' || ev.kind === 'delete') {
+        this.drawingLayer.clear();
+        this.sheetDrawingsCache = null;
+      }
+    });
+  }
+
+  private getSortedSheetDrawings(
+    sheetIdx: number,
+    contentVersion: number,
+  ): readonly SheetDrawingItem[] {
+    if (this.lastDrawingSheetIdx !== sheetIdx) {
+      if (this.lastDrawingSheetIdx !== -1) {
+        this.drawingLayer.clear();
+      }
+      this.lastDrawingSheetIdx = sheetIdx;
+      this.sheetDrawingsCache = null;
+    }
+    if (typeof this.backend.getSheetDrawings !== 'function') {
+      return EMPTY_DRAWINGS;
+    }
+    const key = `${contentVersion}|${sheetIdx}`;
+    if (contentVersion >= 0 && this.sheetDrawingsCache && this.sheetDrawingsCache.key === key) {
+      return this.sheetDrawingsCache.items;
+    }
+    const raw = this.backend.getSheetDrawings(sheetIdx);
+    const sorted = !raw || raw.length === 0 ? EMPTY_DRAWINGS : sortDrawingsByZOrder(raw);
+    if (contentVersion >= 0) {
+      this.sheetDrawingsCache = { key, items: sorted };
+    }
+    return sorted;
+  }
+
+  private buildDrawingFrameContext(
+    drawings: readonly SheetDrawingItem[],
+    metrics: SheetLayoutMetrics,
+    paneClipMap: ReadonlyMap<number, PaneClipRect>,
+  ): DrawingFrameContext {
+    const panes: DrawingPaneSpec[] = [];
+    for (const paneId of SINGLE_PANE_IDS) {
+      const clip = paneClipMap.get(paneId);
+      if (!clip || clip.w <= 0 || clip.h <= 0) continue;
+      const isScrollX = paneId === Rsf1PaneId.TopRight || paneId === Rsf1PaneId.BottomRight;
+      const isScrollY = paneId === Rsf1PaneId.BottomLeft || paneId === Rsf1PaneId.BottomRight;
+      panes.push({
+        pane: paneId,
+        clipX: clip.x,
+        clipY: clip.y,
+        clipW: clip.w,
+        clipH: clip.h,
+        offX: isScrollX ? this.scrollX : 0,
+        offY: isScrollY ? this.scrollY : 0,
+        isFrozenX: !isScrollX,
+        isFrozenY: !isScrollY,
+      });
+    }
+    return {
+      drawings,
+      panes,
+      headerW: metrics.rowHeaderWidthPx,
+      headerH: metrics.colHeaderHeightPx,
+      frozenWidthPx: metrics.frozenWidthPx,
+      frozenHeightPx: metrics.frozenHeightPx,
+      frozenRows: metrics.frozenRows,
+      frozenCols: metrics.frozenCols,
+    };
+  }
+
+  /* ============================================================================
+   * Host Visibility / Focus / Font / Plugin Lifecycle Listeners
+   * ============================================================================ */
+
+  private bindPluginListeners(): void {
+    for (const unsub of this.pluginUnsubs) unsub();
+    this.pluginUnsubs.length = 0;
+    if (!this.pluginRegistry) return;
+    const onPluginChange = (): void => {
+      this.pluginVersion++;
+      this.invalidateGridLayerCache();
+    };
+    this.pluginUnsubs.push(
+      this.pluginRegistry.on('registered', onPluginChange),
+      this.pluginRegistry.on('unregistered', onPluginChange),
+    );
+  }
+
+  private bindHostLifecycleListeners(): void {
+    const doc = this.doc;
+    if (doc?.addEventListener && doc.removeEventListener) {
+      const onVisibilityChange = (): void => {
+        this.pageVisible = !doc.hidden;
+        if (!this.pageVisible) {
+          this.stopMarchingAntsTimer();
+        } else if (this.canRunMarchingAnts()) {
+          this.ensureMarchingAntsTimer();
+        }
+      };
+      doc.addEventListener('visibilitychange', onVisibilityChange);
+      this.hostCleanups.push(() => doc.removeEventListener?.('visibilitychange', onVisibilityChange));
+
+      const fonts = doc.fonts;
+      if (fonts?.addEventListener && fonts.removeEventListener) {
+        const onFontsLoaded = (): void => {
+          this.textWidthCache.clear();
+          this.wrappedLinesCache.clear();
+          this.invalidateGridLayerCache();
+          this.invalidate();
+        };
+        fonts.addEventListener('loadingdone', onFontsLoaded);
+        this.hostCleanups.push(() => fonts.removeEventListener?.('loadingdone', onFontsLoaded));
+      }
+    }
+
+    const win = this.win;
+    if (win?.addEventListener && win.removeEventListener) {
+      const onBlur = (): void => {
+        this.windowFocused = false;
+        this.stopMarchingAntsTimer();
+      };
+      const onFocus = (): void => {
+        this.windowFocused = true;
+        if (this.canRunMarchingAnts()) {
+          this.ensureMarchingAntsTimer();
+        }
+      };
+      win.addEventListener('blur', onBlur);
+      win.addEventListener('focus', onFocus);
+      this.hostCleanups.push(() => {
+        win.removeEventListener?.('blur', onBlur);
+        win.removeEventListener?.('focus', onFocus);
+      });
+    }
+  }
+
+  /* ============================================================================
+   * Top-Level Frame Entry & Grid Layer Cache Dispatch
+   * ============================================================================ */
+
+  private buildGridCacheKey(
+    contentVersion: number,
+    sheetIdx: number,
+    logicalW: number,
+    logicalH: number,
+    effScale: number,
+  ): string {
+    return `${contentVersion}|${this.pluginVersion}|${sheetIdx}|${this.scrollX}|${this.scrollY}|${logicalW}|${logicalH}|${effScale}|${this.themeVersion}`;
+  }
+
+  private ensureOffscreenLayers(backingW: number, backingH: number): boolean {
+    if (!this.offscreenFactory) return false;
+    if (!this.baseLayerCanvas || !this.baseLayerCtx) {
+      const base = this.offscreenFactory(backingW, backingH);
+      const baseCtx = base?.getContext('2d', { alpha: false }) ?? null;
+      if (!base || !baseCtx) return false;
+      this.baseLayerCanvas = base;
+      this.baseLayerCtx = baseCtx;
+    }
+    if (!this.fgLayerCanvas || !this.fgLayerCtx) {
+      const fg = this.offscreenFactory(backingW, backingH);
+      const fgCtx = fg?.getContext('2d', { alpha: true }) ?? null;
+      if (!fg || !fgCtx) return false;
+      this.fgLayerCanvas = fg;
+      this.fgLayerCtx = fgCtx;
+    }
+    if (this.baseLayerCanvas.width !== backingW || this.baseLayerCanvas.height !== backingH) {
+      this.baseLayerCanvas.width = backingW;
+      this.baseLayerCanvas.height = backingH;
+    }
+    if (this.fgLayerCanvas.width !== backingW || this.fgLayerCanvas.height !== backingH) {
+      this.fgLayerCanvas.width = backingW;
+      this.fgLayerCanvas.height = backingH;
+    }
+    return true;
+  }
+
+  private renderFrameInternal(forceFull: boolean): Rsf1FrameView | null {
+    const overlayOnlyHint = this.pendingOverlayOnly;
+    this.pendingOverlayOnly = false;
 
     const dpr = this.dpr;
     const zoom = this.zoom;
@@ -358,9 +1019,85 @@ export class CanvasViewportRenderer {
         this.canvas.style.width = `${this.viewportWidth}px`;
         this.canvas.style.height = `${this.viewportHeight}px`;
       }
+      this.invalidateGridLayerCache();
     }
 
     const sheetIdx = this.backend.getActiveSheetIndex();
+    const hasContentVerFn = typeof this.backend.getContentVersion === 'function';
+    const rawContentVer = hasContentVerFn ? this.backend.getContentVersion!() : undefined;
+    const cacheDisabledByBackend = hasContentVerFn && rawContentVer === undefined;
+    const hasContentVer = typeof rawContentVer === 'number' && Number.isFinite(rawContentVer);
+    const contentVersion = hasContentVer ? rawContentVer : -1;
+    const overlayState = this.backend.getOverlayState?.() ?? null;
+    const cacheKey = this.buildGridCacheKey(contentVersion, sheetIdx, logicalW, logicalH, effScale);
+
+    // Fast path: Overlay-only repaint using cached offscreen static grid layers
+    // (0 WASM render_viewport calls, 0 RSF1 decodes, 0 cell text/border/gridline redraws!)
+    const canTryCacheHit =
+      !forceFull &&
+      !cacheDisabledByBackend &&
+      this.gridCache !== null &&
+      this.baseLayerCanvas !== null &&
+      this.fgLayerCanvas !== null &&
+      this.gridCache.backingW === backingW &&
+      this.gridCache.backingH === backingH &&
+      this.gridCache.key === cacheKey &&
+      (hasContentVer || overlayOnlyHint);
+
+    if (canTryCacheHit && this.gridCache) {
+      const activeSheetId = this.backend.listSheets()[sheetIdx]?.id ?? sheetIdx;
+      const peersNeedBoxes =
+        overlayState !== null &&
+        overlayState.peers.some((p) => p.activeSheetId === activeSheetId) &&
+        !this.gridCache.hasOccupiedBoxes;
+      const canProjectOverlay =
+        overlayState === null ||
+        overlayState.overlayVersion === this.gridCache.dynamicOverlayVersion ||
+        typeof this.backend.getOverlayState === 'function';
+
+      if (!peersNeedBoxes && canProjectOverlay) {
+        if (overlayState && overlayState.overlayVersion !== this.gridCache.dynamicOverlayVersion) {
+          this.gridCache.dynamicOverlaysByPane = this.projectDynamicOverlaysFromBackend(
+            sheetIdx,
+            this.gridCache.metrics,
+            overlayState,
+            logicalW,
+            logicalH,
+          );
+          this.gridCache.dynamicOverlayVersion = overlayState.overlayVersion;
+        }
+        this._lastRenderUsedGridCache = true;
+        const cachedDrawings = this.getSortedSheetDrawings(sheetIdx, contentVersion);
+        this.compositeCachedGridAndOverlays(
+          this.gridCache,
+          overlayState,
+          contentVersion,
+          logicalW,
+          logicalH,
+          effScale,
+          cachedDrawings,
+        );
+        return null;
+      }
+    }
+
+    // Full path: prefetch metrics, view flags, list DV rules, visible axes & sheet drawings BEFORE acquiring
+    // the zero-copy RSF1 linear-memory view so NO WASM FFI call can trigger `memory.grow()` mid-paint!
+    this._lastRenderUsedGridCache = false;
+    const metrics = this.backend.getSheetMetrics(sheetIdx);
+    const viewFlags = this.backend.getSheetViewFlags?.(sheetIdx);
+    const listDvRules = viewFlags?.showFormulas
+      ? []
+      : this.getListDataValidations(sheetIdx, contentVersion);
+    const drawings = this.getSortedSheetDrawings(sheetIdx, contentVersion);
+    const frozenXPre = Math.max(metrics.rowHeaderWidthPx, metrics.rowHeaderWidthPx + metrics.frozenWidthPx);
+    const frozenYPre = Math.max(metrics.colHeaderHeightPx, metrics.colHeaderHeightPx + metrics.frozenHeightPx);
+    const dvAxes =
+      listDvRules.length > 0
+        ? this.getVisibleAxes(sheetIdx, contentVersion, metrics, frozenXPre, frozenYPre, logicalW, logicalH)
+        : null;
+    const prefetchedFg = { viewFlags, listDvRules, dvAxes };
+
     const rawBuffer = this.backend.renderViewportFrame(
       sheetIdx,
       this.scrollX,
@@ -369,70 +1106,63 @@ export class CanvasViewportRenderer {
       logicalH,
       effScale,
     );
-    const frame = new Rsf1FrameView(rawBuffer);
-    const metrics = this.backend.getSheetMetrics(sheetIdx);
+    const safeBuffer = hasCellDecorators(this.pluginRegistry) ? rawBuffer.slice() : rawBuffer;
+    const frame = new Rsf1FrameView(safeBuffer);
 
-    this.paintFrame(frame, metrics, sheetIdx, logicalW, logicalH, effScale);
+    if (this.ensureOffscreenLayers(backingW, backingH)) {
+      this.paintFrameWithLayerCache(
+        frame,
+        metrics,
+        sheetIdx,
+        contentVersion,
+        overlayState,
+        cacheKey,
+        backingW,
+        backingH,
+        logicalW,
+        logicalH,
+        effScale,
+        prefetchedFg,
+        drawings,
+      );
+    } else {
+      this.paintFrameDirect(
+        frame,
+        metrics,
+        sheetIdx,
+        logicalW,
+        logicalH,
+        effScale,
+        contentVersion,
+        overlayState,
+        prefetchedFg,
+        drawings,
+      );
+    }
     return frame;
   }
 
-  /** Renders an externally supplied `Rsf1FrameView` directly (useful for replay & unit tests). */
-  paintDecodedFrame(
-    frame: Rsf1FrameView,
-    metrics: SheetLayoutMetrics,
-    sheetIdx = 0,
-  ): void {
-    const effScale = this.dpr * this.zoom;
-    const logicalW = this.viewportWidth / this.zoom;
-    const logicalH = this.viewportHeight / this.zoom;
-    this.paintFrame(frame, metrics, sheetIdx, logicalW, logicalH, effScale);
-  }
-
-  dispose(): void {
-    this.disposed = true;
-    if (this.rafId !== null) {
-      this.canFrame(this.rafId);
-      this.rafId = null;
-    }
-    this.stopMarchingAntsTimer();
-  }
-
   /* ============================================================================
-   * Core 4-Viewport Painting Pipeline
+   * Overlay Parsing, Pane Geometry & Border Partitioning
    * ============================================================================ */
 
-  private paintFrame(
-    frame: Rsf1FrameView,
-    metrics: SheetLayoutMetrics,
-    sheetIdx: number,
-    vw: number,
-    vh: number,
-    dpr: number,
-  ): void {
-    const ctx = this.ctx;
-    const tokens = this.tokens;
-    const headerW = metrics.rowHeaderWidthPx;
-    const headerH = metrics.colHeaderHeightPx;
-    const frozenX = Math.max(headerW, frame.header.frozenXPx);
-    const frozenY = Math.max(headerH, frame.header.frozenYPx);
-
-    ctx.save();
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-    // 1. Base surface clear (zero white flash in Dark Mode — GD9)
-    ctx.fillStyle = tokens.cellBg;
-    ctx.fillRect(0, 0, vw, vh);
-
-    // Collect overlays by kind & pane in a single pass
-    const paneSlices: { readonly pane: number; readonly start: number; readonly count: number }[] =
-      [];
+  private collectFrameMeta(frame: Rsf1FrameView): {
+    readonly paneSlices: { readonly pane: number; readonly start: number; readonly count: number }[];
+    readonly cellCoords: Map<number, CellCoordMeta>;
+    readonly cellFonts: Map<number, CellFont>;
+    readonly staticOverlaysByPane: Map<number, Rsf1OverlayCmd[]>;
+    readonly dynamicOverlaysByPane: Map<number, Rsf1OverlayCmd[]>;
+    readonly paneContentOverlays: Map<number, Rsf1OverlayCmd[]>;
+    readonly bordersByPane: Map<number, number[]> | null;
+    readonly hasPeerNameTags: boolean;
+  } {
+    const paneSlices: { readonly pane: number; readonly start: number; readonly count: number }[] = [];
     const cellCoords = new Map<number, CellCoordMeta>();
     const cellFonts = new Map<number, CellFont>();
-    const overlaysByPane = new Map<number, Rsf1OverlayCmd[]>();
-    let sawMarchingAnts = false;
-    const selectedRows = new Set<number>();
-    const selectedCols = new Set<number>();
-    const activeCellRectByPane = new Map<number, { x: number; y: number; w: number; h: number }>();
+    const staticOverlaysByPane = new Map<number, Rsf1OverlayCmd[]>();
+    const dynamicOverlaysByPane = new Map<number, Rsf1OverlayCmd[]>();
+    const paneContentOverlays = new Map<number, Rsf1OverlayCmd[]>();
+    let hasPeerNameTags = false;
 
     for (let i = 0; i < frame.header.overlayCount; i++) {
       const ov = frame.getOverlay(i);
@@ -455,20 +1185,28 @@ export class CanvasViewportRenderer {
         });
         continue;
       }
-      if (ov.kind === Rsf1OverlayKind.MarchingAnts) {
-        sawMarchingAnts = true;
+      if (
+        ov.kind === Rsf1OverlayKind.PeerPresence &&
+        (ov.flags & Rsf1PeerOverlayFlags.ShowNameTag) !== 0 &&
+        ov.label.length > 0
+      ) {
+        hasPeerNameTags = true;
       }
-      if (ov.kind === Rsf1OverlayKind.ActiveCell && !activeCellRectByPane.has(ov.pane)) {
-        activeCellRectByPane.set(ov.pane, {
-          x: ov.xPx,
-          y: ov.yPx,
-          w: ov.wPx,
-          h: ov.hPx,
-        });
+
+      if (isDynamicOverlayKind(ov.kind)) {
+        const list = dynamicOverlaysByPane.get(ov.pane);
+        if (list) list.push(ov);
+        else dynamicOverlaysByPane.set(ov.pane, [ov]);
+      } else if (isStaticTopOverlayKind(ov.kind)) {
+        const list = staticOverlaysByPane.get(ov.pane);
+        if (list) list.push(ov);
+        else staticOverlaysByPane.set(ov.pane, [ov]);
+      } else {
+        // Static content overlays baked into grid layers (DataBar, CellIcon, Checkbox, FilterButton)
+        const list = paneContentOverlays.get(ov.pane);
+        if (list) list.push(ov);
+        else paneContentOverlays.set(ov.pane, [ov]);
       }
-      const list = overlaysByPane.get(ov.pane);
-      if (list) list.push(ov);
-      else overlaysByPane.set(ov.pane, [ov]);
     }
 
     if (paneSlices.length === 0 && frame.header.cellCount > 0) {
@@ -479,15 +1217,40 @@ export class CanvasViewportRenderer {
       });
     }
 
-    this.hasActiveMarchingAnts = sawMarchingAnts;
-    if (sawMarchingAnts && !this.reducedMotion) {
-      this.ensureMarchingAntsTimer();
-    } else {
-      this.stopMarchingAntsTimer();
+    // Partition custom borders by pane ONCE per frame instead of scanning all borders up to 4x!
+    let bordersByPane: Map<number, number[]> | null = null;
+    if (frame.header.borderCount > 0 && paneSlices.length > 1) {
+      bordersByPane = new Map<number, number[]>();
+      for (let i = 0; i < frame.header.borderCount; i++) {
+        const b = frame.readBorderInto(i, this.borderScratch);
+        if (b.lineStyle === Rsf1BorderLineStyle.None) continue;
+        const list = bordersByPane.get(b.pane);
+        if (list) list.push(i);
+        else bordersByPane.set(b.pane, [i]);
+      }
     }
 
-    // Define the 4 viewport clipping rectangles
-    const paneClipMap = new Map<number, PaneClipRect>([
+    return {
+      paneSlices,
+      cellCoords,
+      cellFonts,
+      staticOverlaysByPane,
+      dynamicOverlaysByPane,
+      paneContentOverlays,
+      bordersByPane,
+      hasPeerNameTags,
+    };
+  }
+
+  private buildPaneClipMap(
+    headerW: number,
+    headerH: number,
+    frozenX: number,
+    frozenY: number,
+    vw: number,
+    vh: number,
+  ): Map<number, PaneClipRect> {
+    return new Map<number, PaneClipRect>([
       [
         Rsf1PaneId.TopLeft,
         {
@@ -529,178 +1292,869 @@ export class CanvasViewportRenderer {
         },
       ],
     ]);
+  }
 
-    // 2. Render each of the 4 panes inside its own strict clip region
-    for (const slice of paneSlices) {
+  /** Projects dynamic selection/marching-ants/find/peer overlays in JS for zero-WASM overlay repaints. */
+  private projectDynamicOverlaysFromBackend(
+    sheetIdx: number,
+    metrics: SheetLayoutMetrics,
+    overlayState: BackendOverlayState,
+    vw: number,
+    vh: number,
+  ): Map<number, Rsf1OverlayCmd[]> {
+    const out = new Map<number, Rsf1OverlayCmd[]>();
+    const headerW = metrics.rowHeaderWidthPx;
+    const headerH = metrics.colHeaderHeightPx;
+    const frozenRows = metrics.frozenRows;
+    const frozenCols = metrics.frozenCols;
+    const activeSheetId = this.backend.listSheets()[sheetIdx]?.id ?? sheetIdx;
+
+    const paneOfCoord = (row: number, col: number): number => {
+      const top = row < frozenRows;
+      const left = col < frozenCols;
+      if (top && left) return Rsf1PaneId.TopLeft;
+      if (top) return Rsf1PaneId.TopRight;
+      if (left) return Rsf1PaneId.BottomLeft;
+      return Rsf1PaneId.BottomRight;
+    };
+
+    const rangeIntersectsPane = (range: CellRange, pane: number): boolean => {
+      const top = range.startRow < frozenRows;
+      const bottom = range.endRow >= frozenRows;
+      const left = range.startCol < frozenCols;
+      const right = range.endCol >= frozenCols;
+      switch (pane) {
+        case Rsf1PaneId.TopLeft:
+          return top && left;
+        case Rsf1PaneId.TopRight:
+          return top && right;
+        case Rsf1PaneId.BottomLeft:
+          return bottom && left;
+        default:
+          return bottom && right;
+      }
+    };
+
+    const pushOv = (pane: number, ov: Rsf1OverlayCmd): void => {
+      const list = out.get(pane);
+      if (list) list.push(ov);
+      else out.set(pane, [ov]);
+    };
+
+    const rangeRect = (
+      range: CellRange,
+      scrollOffX: number,
+      scrollOffY: number,
+    ): { readonly xPx: number; readonly yPx: number; readonly wPx: number; readonly hPx: number } => {
+      const startX = headerW + this.backend.getColOffsetPx(sheetIdx, range.startCol) - scrollOffX;
+      const startY = headerH + this.backend.getRowOffsetPx(sheetIdx, range.startRow) - scrollOffY;
+      const endX =
+        headerW +
+        this.backend.getColOffsetPx(sheetIdx, range.endCol) +
+        this.backend.getColWidthPx(sheetIdx, range.endCol) -
+        scrollOffX;
+      const endY =
+        headerH +
+        this.backend.getRowOffsetPx(sheetIdx, range.endRow) +
+        this.backend.getRowHeightPx(sheetIdx, range.endRow) -
+        scrollOffY;
+      return {
+        xPx: startX,
+        yPx: startY,
+        wPx: Math.max(0, endX - startX),
+        hPx: Math.max(0, endY - startY),
+      };
+    };
+
+    const activePanes: { readonly pane: number; readonly offX: number; readonly offY: number }[] = [];
+    if (frozenRows > 0 && frozenCols > 0) {
+      activePanes.push({ pane: Rsf1PaneId.TopLeft, offX: 0, offY: 0 });
+    }
+    if (frozenRows > 0) {
+      activePanes.push({ pane: Rsf1PaneId.TopRight, offX: this.scrollX, offY: 0 });
+    }
+    if (frozenCols > 0) {
+      activePanes.push({ pane: Rsf1PaneId.BottomLeft, offX: 0, offY: this.scrollY });
+    }
+    activePanes.push({ pane: Rsf1PaneId.BottomRight, offX: this.scrollX, offY: this.scrollY });
+
+    const sel = overlayState.selection;
+    const allSelections: { readonly range: CellRange; readonly isPrimary: boolean }[] = [];
+    if (sel) {
+      for (const ex of sel.extraRanges) {
+        allSelections.push({ range: normalizeRange(ex), isPrimary: false });
+      }
+      if (sel.primaryRange) {
+        allSelections.push({ range: normalizeRange(sel.primaryRange), isPrimary: true });
+      }
+    }
+
+    let activeRange: CellRange | null = null;
+    if (sel?.activeCell) {
+      const ac = sel.activeCell;
+      activeRange = this.backend.getMergedRegionAt(sheetIdx, ac.row, ac.col) ?? {
+        startRow: ac.row,
+        startCol: ac.col,
+        endRow: ac.row,
+        endCol: ac.col,
+      };
+    }
+
+    const copyNorm = sel?.copyRange ? normalizeRange(sel.copyRange) : null;
+
+    for (const p of activePanes) {
+      // Find matches
+      for (let mIdx = 0; mIdx < overlayState.find.matches.length; mIdx++) {
+        const match = overlayState.find.matches[mIdx]!;
+        if (paneOfCoord(match.row, match.col) !== p.pane) continue;
+        const rect = rangeRect(
+          { startRow: match.row, startCol: match.col, endRow: match.row, endCol: match.col },
+          p.offX,
+          p.offY,
+        );
+        if (rect.xPx + rect.wPx < headerW || rect.xPx > vw || rect.yPx + rect.hPx < headerH || rect.yPx > vh) {
+          continue;
+        }
+        pushOv(p.pane, {
+          kind: Rsf1OverlayKind.FindMatch,
+          pane: p.pane,
+          flags: mIdx === overlayState.find.currentIndex ? Rsf1FindOverlayFlags.IsCurrentMatch : 0,
+          ...rect,
+          colorArgb: 0,
+          strOffset: 0,
+          strByteLen: 0,
+          aux: 0,
+          label: '',
+        });
+      }
+
+      // Selections
+      for (const s of allSelections) {
+        if (!rangeIntersectsPane(s.range, p.pane)) continue;
+        const rect = rangeRect(s.range, p.offX, p.offY);
+        const isSingleActive =
+          s.isPrimary &&
+          s.range.startRow === s.range.endRow &&
+          s.range.startCol === s.range.endCol;
+        const endPane = paneOfCoord(s.range.endRow, s.range.endCol);
+        let flags = s.isPrimary && endPane === p.pane ? Rsf1SelectionOverlayFlags.HasFillHandle : 0;
+        if (isSingleActive) flags |= Rsf1SelectionOverlayFlags.SuppressFill;
+        pushOv(p.pane, {
+          kind: Rsf1OverlayKind.Selection,
+          pane: p.pane,
+          flags,
+          ...rect,
+          colorArgb: 0,
+          strOffset: 0,
+          strByteLen: 0,
+          aux: 0,
+          label: '',
+        });
+      }
+
+      // Active Cell
+      if (activeRange && rangeIntersectsPane(activeRange, p.pane)) {
+        const rect = rangeRect(activeRange, p.offX, p.offY);
+        pushOv(p.pane, {
+          kind: Rsf1OverlayKind.ActiveCell,
+          pane: p.pane,
+          flags: 0,
+          ...rect,
+          colorArgb: 0,
+          strOffset: 0,
+          strByteLen: 0,
+          aux: 0,
+          label: '',
+        });
+      }
+
+      // Marching Ants
+      if (copyNorm && rangeIntersectsPane(copyNorm, p.pane)) {
+        const rect = rangeRect(copyNorm, p.offX, p.offY);
+        pushOv(p.pane, {
+          kind: Rsf1OverlayKind.MarchingAnts,
+          pane: p.pane,
+          flags: sel?.isCut ? 1 : 0,
+          ...rect,
+          colorArgb: 0,
+          strOffset: 0,
+          strByteLen: 0,
+          aux: 0,
+          label: '',
+        });
+      }
+
+      // Peers
+      for (const peer of overlayState.peers) {
+        if (peer.activeSheetId !== activeSheetId) continue;
+        const peerRange = peer.selection
+          ? normalizeRange(peer.selection)
+          : peer.cursor
+            ? {
+                startRow: peer.cursor.row,
+                startCol: peer.cursor.col,
+                endRow: peer.cursor.row,
+                endCol: peer.cursor.col,
+              }
+            : null;
+        if (!peerRange || !rangeIntersectsPane(peerRange, p.pane)) continue;
+        const rect = rangeRect(peerRange, p.offX, p.offY);
+        const isMulti =
+          peerRange.endRow > peerRange.startRow || peerRange.endCol > peerRange.startCol;
+        const anchorPane = paneOfCoord(peerRange.startRow, peerRange.startCol);
+        let pFlags = peer.colorSlot & 0x0f;
+        if (anchorPane === p.pane) pFlags |= Rsf1PeerOverlayFlags.ShowNameTag;
+        if (isMulti) pFlags |= Rsf1PeerOverlayFlags.HasMultiCellFill;
+        pushOv(p.pane, {
+          kind: Rsf1OverlayKind.PeerPresence,
+          pane: p.pane,
+          flags: pFlags,
+          ...rect,
+          colorArgb: 0,
+          strOffset: 0,
+          strByteLen: 0,
+          aux: peer.peerId & 0xffff,
+          label: peer.displayName,
+        });
+      }
+    }
+
+    return out;
+  }
+
+  /* ============================================================================
+   * Cached Two-Layer Grid Painting & Compositing
+   * ============================================================================ */
+
+  private paintFrameWithLayerCache(
+    frame: Rsf1FrameView,
+    metrics: SheetLayoutMetrics,
+    sheetIdx: number,
+    contentVersion: number,
+    overlayState: BackendOverlayState | null,
+    cacheKey: string,
+    backingW: number,
+    backingH: number,
+    vw: number,
+    vh: number,
+    dpr: number,
+    prefetchedFg?: {
+      readonly viewFlags: SheetViewFlags | undefined;
+      readonly listDvRules: readonly DataValidation[];
+      readonly dvAxes: { readonly colAxis: VisibleAxisCache; readonly rowAxis: VisibleAxisCache } | null;
+    },
+    drawings: readonly SheetDrawingItem[] = EMPTY_DRAWINGS,
+  ): void {
+    const baseCtx = this.baseLayerCtx!;
+    const fgCtx = this.fgLayerCtx!;
+    const tokens = this.tokens;
+    const headerW = metrics.rowHeaderWidthPx;
+    const headerH = metrics.colHeaderHeightPx;
+    const frozenX = Math.max(headerW, frame.header.frozenXPx);
+    const frozenY = Math.max(headerH, frame.header.frozenYPx);
+
+    const meta = this.collectFrameMeta(frame);
+    const paneClipMap = this.buildPaneClipMap(headerW, headerH, frozenX, frozenY, vw, vh);
+    const hasDecorators = hasCellDecorators(this.pluginRegistry) && meta.cellCoords.size > 0;
+    const padX = frame.header.tableMode ? 10 : 8;
+    const hasDrawings = drawings.length > 0;
+    if (hasDrawings) {
+      this.drawingLayer.prepareFrame(this.buildDrawingFrameContext(drawings, metrics, paneClipMap));
+    }
+    const occupiedBoxesByPane = new Map<number, ContentOcclusionBox[]>();
+
+    // 1. Render static Base Layer (opaque cellBg cleared at identity transform to avoid HiDPI 1.25x 1px seam + Pass A/A2)
+    baseCtx.save();
+    baseCtx.setTransform(1, 0, 0, 1, 0, 0);
+    baseCtx.fillStyle = tokens.cellBg;
+    baseCtx.fillRect(0, 0, backingW, backingH);
+    baseCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    // 2. Render static Foreground Layer (transparent + Pass C gridlines + Pass D borders + Pass E text + Pass F widgets)
+    fgCtx.save();
+    fgCtx.setTransform(1, 0, 0, 1, 0, 0);
+    fgCtx.clearRect(0, 0, backingW, backingH);
+    fgCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    for (const slice of meta.paneSlices) {
       const clipRect = paneClipMap.get(slice.pane);
       if (!clipRect || clipRect.w <= 0 || clipRect.h <= 0) continue;
 
-      const paneOverlays = overlaysByPane.get(slice.pane) ?? [];
+      const contentOvs = meta.paneContentOverlays.get(slice.pane) ?? [];
 
-      ctx.save();
-      ctx.beginPath();
-      ctx.rect(clipRect.x, clipRect.y, clipRect.w, clipRect.h);
-      ctx.clip();
-
-      this.paintPaneContents(
+      // Base layer pane pass (Pass A + Pass A2)
+      baseCtx.save();
+      baseCtx.beginPath();
+      baseCtx.rect(clipRect.x, clipRect.y, clipRect.w, clipRect.h);
+      baseCtx.clip();
+      const resolvedLooks = this.paintPaneStaticBase(
+        baseCtx,
         frame,
         sheetIdx,
+        slice.start,
+        slice.count,
+        contentOvs,
+        meta.cellCoords,
+        hasDecorators,
+        dpr,
+      );
+      baseCtx.restore();
+
+      // Foreground layer pane pass (Pass C + Pass D + Pass E + Pass F)
+      fgCtx.save();
+      fgCtx.beginPath();
+      fgCtx.rect(clipRect.x, clipRect.y, clipRect.w, clipRect.h);
+      fgCtx.clip();
+      const paneBoxes: ContentOcclusionBox[] | undefined = meta.hasPeerNameTags ? [] : undefined;
+      this.paintPaneStaticForeground(
+        fgCtx,
+        frame,
+        sheetIdx,
+        contentVersion,
+        metrics,
+        frozenX,
+        frozenY,
+        vw,
+        vh,
         slice.pane,
         slice.start,
         slice.count,
-        paneOverlays,
-        cellCoords,
-        cellFonts,
-        clipRect,
-        activeCellRectByPane.get(slice.pane) ?? null,
+        contentOvs,
+        resolvedLooks,
+        meta.cellFonts,
+        meta.bordersByPane,
+        padX,
+        paneBoxes,
         dpr,
+        prefetchedFg,
       );
+      fgCtx.restore();
 
-      ctx.restore();
+      if (paneBoxes) {
+        occupiedBoxesByPane.set(slice.pane, paneBoxes);
+      }
     }
 
-    // Also render any overlays on panes that had 0 cells (e.g. empty sheet selection)
-    for (const [paneId, paneOverlays] of overlaysByPane.entries()) {
-      if (paneSlices.some((s) => s.pane === paneId)) continue;
+    // Also bake any content overlays on panes that had 0 cells (e.g. synthetic frames)
+    for (const [paneId, contentOvs] of meta.paneContentOverlays.entries()) {
+      if (meta.paneSlices.some((s) => s.pane === paneId) || contentOvs.length === 0) continue;
       const clipRect = paneClipMap.get(paneId);
       if (!clipRect || clipRect.w <= 0 || clipRect.h <= 0) continue;
+
+      baseCtx.save();
+      baseCtx.beginPath();
+      baseCtx.rect(clipRect.x, clipRect.y, clipRect.w, clipRect.h);
+      baseCtx.clip();
+      for (const ov of contentOvs) {
+        if (ov.kind === Rsf1OverlayKind.DataBar) this.paintDataBarOverlay(baseCtx, ov, dpr);
+        else if (ov.kind === Rsf1OverlayKind.CellIcon) {
+          paintRuleIcon(baseCtx, RULE_ICON_SETS[ov.aux >> 8]!, ov.aux & 0xff, ov.xPx, ov.yPx, ov.wPx);
+        }
+      }
+      baseCtx.restore();
+
+      fgCtx.save();
+      fgCtx.beginPath();
+      fgCtx.rect(clipRect.x, clipRect.y, clipRect.w, clipRect.h);
+      fgCtx.clip();
+      const paneBoxes: ContentOcclusionBox[] | undefined = meta.hasPeerNameTags ? [] : undefined;
+      this.paintPaneInteractiveWidgets(fgCtx, contentOvs, paneBoxes, dpr);
+      fgCtx.restore();
+      if (paneBoxes) occupiedBoxesByPane.set(paneId, paneBoxes);
+    }
+
+    baseCtx.restore();
+    fgCtx.restore();
+
+    const cacheState: GridLayerCacheState = {
+      key: cacheKey,
+      backingW,
+      backingH,
+      sheetIdx,
+      metrics,
+      frozenX,
+      frozenY,
+      tableMode: frame.header.tableMode,
+      showFrozenRowShadow: frame.header.showFrozenRowShadow,
+      showFrozenColShadow: frame.header.showFrozenColShadow,
+      hasOccupiedBoxes: meta.hasPeerNameTags,
+      staticOverlaysByPane: meta.staticOverlaysByPane,
+      dynamicOverlaysByPane: meta.dynamicOverlaysByPane,
+      dynamicOverlayVersion: overlayState?.overlayVersion ?? -1,
+      occupiedBoxesByPane,
+    };
+    this.gridCache = cacheState;
+
+    this.compositeCachedGridAndOverlays(
+      cacheState,
+      overlayState,
+      contentVersion,
+      vw,
+      vh,
+      dpr,
+      drawings,
+    );
+  }
+
+  private compositeCachedGridAndOverlays(
+    cache: GridLayerCacheState,
+    overlayState: BackendOverlayState | null,
+    contentVersion: number,
+    vw: number,
+    vh: number,
+    dpr: number,
+    drawings: readonly SheetDrawingItem[] = EMPTY_DRAWINGS,
+  ): void {
+    const ctx = this.ctx;
+    const { metrics, sheetIdx, frozenX, frozenY } = cache;
+    const headerW = metrics.rowHeaderWidthPx;
+    const headerH = metrics.colHeaderHeightPx;
+    const paneClipMap = this.buildPaneClipMap(headerW, headerH, frozenX, frozenY, vw, vh);
+
+    // Sync Marching Ants timer state from dynamic overlays
+    let sawMarchingAnts = false;
+    const activeCellRectByPane = new Map<number, { x: number; y: number; w: number; h: number }>();
+    for (const [paneId, ovs] of cache.dynamicOverlaysByPane.entries()) {
+      for (const ov of ovs) {
+        if (ov.kind === Rsf1OverlayKind.MarchingAnts) {
+          sawMarchingAnts = true;
+        } else if (ov.kind === Rsf1OverlayKind.ActiveCell && !activeCellRectByPane.has(paneId)) {
+          activeCellRectByPane.set(paneId, { x: ov.xPx, y: ov.yPx, w: ov.wPx, h: ov.hPx });
+        }
+      }
+    }
+    this.updateMarchingAntsState(sawMarchingAnts);
+
+    ctx.save();
+
+    // 1. Blit Base Layer (opaque cellBg + Pass A fills + Pass A2 DataBar/CellIcon) in 1 GPU quad!
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.drawImage!(this.baseLayerCanvas!, 0, 0);
+
+    // 2. Pass B: Dynamic washes + Focus Crosshair UNDER gridlines & cell text (SelectionFillUnderContent = true)
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    for (const paneId of SINGLE_PANE_IDS) {
+      const dynOvs = cache.dynamicOverlaysByPane.get(paneId);
+      const hasDyn = Boolean(dynOvs && dynOvs.length > 0);
+      if (!hasDyn && !this.focusCrosshairEnabled) continue;
+      const clipRect = paneClipMap.get(paneId);
+      if (!clipRect || clipRect.w <= 0 || clipRect.h <= 0) continue;
+
       ctx.save();
       ctx.beginPath();
       ctx.rect(clipRect.x, clipRect.y, clipRect.w, clipRect.h);
       ctx.clip();
-      this.paintPaneContents(
-        frame,
-        sheetIdx,
-        paneId,
-        0,
-        0,
-        paneOverlays,
-        cellCoords,
-        cellFonts,
-        clipRect,
-        activeCellRectByPane.get(paneId) ?? null,
-        dpr,
-      );
+      if (this.focusCrosshairEnabled) {
+        this.paintPaneFocusCrosshair(
+          ctx,
+          sheetIdx,
+          metrics,
+          paneId,
+          clipRect,
+          overlayState,
+          activeCellRectByPane.get(paneId) ?? null,
+          dpr,
+        );
+      }
+      if (dynOvs && dynOvs.length > 0) {
+        this.paintPaneSelectionWashes(ctx, dynOvs, activeCellRectByPane.get(paneId) ?? null);
+      }
       ctx.restore();
     }
 
-    // Derive selected rows & cols for header highlighting
-    this.collectSelectedHeaderAxes(sheetIdx, metrics, overlaysByPane, selectedRows, selectedCols);
+    // 3. Blit Foreground Layer (transparent Pass C gridlines + Pass D borders + Pass E text + Pass F widgets) in 1 GPU quad!
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.drawImage!(this.fgLayerCanvas!, 0, 0);
 
-    // 3. Column Headers, Row Headers & Lead Corner
-    this.paintHeadersAndCorner(
+    // 3.5. Pass F2: Sheet Drawings (pictures, shapes, connectors, placeholders) clipped per freeze pane,
+    // strictly AFTER fgLayer and BEFORE Pass G (selection outline, active cell ring, peers & frozen headers)!
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    if (drawings.length > 0) {
+      const drawingFrameCtx = this.buildDrawingFrameContext(drawings, metrics, paneClipMap);
+      this.drawingLayer.paintPanes(ctx, drawingFrameCtx, this.tokens, dpr, this.fetchMediaAsset);
+    }
+
+    // 4. Pass G: Top overlays (Spill, PageBreak, Selection 1px border, ActiveCell 2px inner ring, Fill Handle, MarchingAnts, Formula Refs, Peer Presence)
+    const hasFormulaRefs = this.formulaRefHighlights.length > 0;
+    for (const paneId of SINGLE_PANE_IDS) {
+      const staticOvs = cache.staticOverlaysByPane.get(paneId);
+      const dynOvs = cache.dynamicOverlaysByPane.get(paneId);
+      if ((!staticOvs || staticOvs.length === 0) && (!dynOvs || dynOvs.length === 0) && !hasFormulaRefs) continue;
+      const clipRect = paneClipMap.get(paneId);
+      if (!clipRect || clipRect.w <= 0 || clipRect.h <= 0) continue;
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(clipRect.x, clipRect.y, clipRect.w, clipRect.h);
+      ctx.clip();
+      const baseBoxes = cache.occupiedBoxesByPane.get(paneId);
+      const paneBoxes = baseBoxes ? baseBoxes.slice() : undefined;
+      if (staticOvs && staticOvs.length > 0) {
+        this.paintPaneTopOverlays(ctx, staticOvs, clipRect, paneBoxes, dpr);
+      }
+      if (dynOvs && dynOvs.length > 0) {
+        this.paintPaneTopOverlays(ctx, dynOvs, clipRect, paneBoxes, dpr);
+      }
+      if (hasFormulaRefs) {
+        this.paintPaneFormulaRefHighlights(ctx, sheetIdx, metrics, paneId, dpr);
+      }
+      ctx.restore();
+    }
+
+    // 5. Headers, FrozenEdgeShadow & Floating Scrollbars
+    this.paintChromeOverlays(
       metrics,
       sheetIdx,
+      contentVersion,
+      overlayState,
+      cache.dynamicOverlaysByPane,
+      vw,
+      vh,
+      frozenX,
+      frozenY,
+      cache.tableMode,
+      cache.showFrozenRowShadow,
+      cache.showFrozenColShadow,
+      dpr,
+    );
+
+    ctx.restore();
+  }
+
+  /* ============================================================================
+   * Direct Single-Canvas Painting Path (Fallback when OffscreenCanvas/drawImage unavailable)
+   * ============================================================================ */
+
+  private paintFrameDirect(
+    frame: Rsf1FrameView,
+    metrics: SheetLayoutMetrics,
+    sheetIdx: number,
+    vw: number,
+    vh: number,
+    dpr: number,
+    contentVersion = -1,
+    overlayState: BackendOverlayState | null = null,
+    prefetchedFg?: {
+      readonly viewFlags: SheetViewFlags | undefined;
+      readonly listDvRules: readonly DataValidation[];
+      readonly dvAxes: { readonly colAxis: VisibleAxisCache; readonly rowAxis: VisibleAxisCache } | null;
+    },
+    drawings: readonly SheetDrawingItem[] = EMPTY_DRAWINGS,
+  ): void {
+    const ctx = this.ctx;
+    const tokens = this.tokens;
+    const headerW = metrics.rowHeaderWidthPx;
+    const headerH = metrics.colHeaderHeightPx;
+    const frozenX = Math.max(headerW, frame.header.frozenXPx);
+    const frozenY = Math.max(headerH, frame.header.frozenYPx);
+
+    const clearW = Math.max(this.canvas.width, Math.ceil(vw * dpr));
+    const clearH = Math.max(this.canvas.height, Math.ceil(vh * dpr));
+
+    ctx.save();
+    // 1. Base surface clear at identity transform (eliminates HiDPI 1.25x 1px right/bottom seam & Dark Mode white flash — GD9)
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = tokens.cellBg;
+    ctx.fillRect(0, 0, clearW, clearH);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const meta = this.collectFrameMeta(frame);
+    const paneClipMap = this.buildPaneClipMap(headerW, headerH, frozenX, frozenY, vw, vh);
+    const hasDecorators = hasCellDecorators(this.pluginRegistry) && meta.cellCoords.size > 0;
+    const padX = frame.header.tableMode ? 10 : 8;
+    const hasDrawings = drawings.length > 0;
+    if (hasDrawings) {
+      this.drawingLayer.prepareFrame(this.buildDrawingFrameContext(drawings, metrics, paneClipMap));
+    }
+
+    let sawMarchingAnts = false;
+    const activeCellRectByPane = new Map<number, { x: number; y: number; w: number; h: number }>();
+    for (const [paneId, ovs] of meta.dynamicOverlaysByPane.entries()) {
+      for (const ov of ovs) {
+        if (ov.kind === Rsf1OverlayKind.MarchingAnts) {
+          sawMarchingAnts = true;
+        } else if (ov.kind === Rsf1OverlayKind.ActiveCell && !activeCellRectByPane.has(paneId)) {
+          activeCellRectByPane.set(paneId, { x: ov.xPx, y: ov.yPx, w: ov.wPx, h: ov.hPx });
+        }
+      }
+    }
+    this.updateMarchingAntsState(sawMarchingAnts);
+
+    const paintedPanes = new Set<number>();
+
+    // 2. Render each pane strictly inside its clip region
+    for (const slice of meta.paneSlices) {
+      const clipRect = paneClipMap.get(slice.pane);
+      if (!clipRect || clipRect.w <= 0 || clipRect.h <= 0) continue;
+      paintedPanes.add(slice.pane);
+
+      const contentOvs = meta.paneContentOverlays.get(slice.pane) ?? [];
+      const staticOvs = meta.staticOverlaysByPane.get(slice.pane) ?? [];
+      const dynOvs = meta.dynamicOverlaysByPane.get(slice.pane) ?? [];
+      const paneBoxes: ContentOcclusionBox[] | undefined = meta.hasPeerNameTags ? [] : undefined;
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(clipRect.x, clipRect.y, clipRect.w, clipRect.h);
+      ctx.clip();
+
+      const resolvedLooks = this.paintPaneStaticBase(
+        ctx,
+        frame,
+        sheetIdx,
+        slice.start,
+        slice.count,
+        contentOvs,
+        meta.cellCoords,
+        hasDecorators,
+        dpr,
+      );
+      if (this.focusCrosshairEnabled) {
+        this.paintPaneFocusCrosshair(
+          ctx,
+          sheetIdx,
+          metrics,
+          slice.pane,
+          clipRect,
+          overlayState,
+          activeCellRectByPane.get(slice.pane) ?? null,
+          dpr,
+        );
+      }
+      if (dynOvs.length > 0) {
+        this.paintPaneSelectionWashes(ctx, dynOvs, activeCellRectByPane.get(slice.pane) ?? null);
+      }
+      this.paintPaneStaticForeground(
+        ctx,
+        frame,
+        sheetIdx,
+        contentVersion,
+        metrics,
+        frozenX,
+        frozenY,
+        vw,
+        vh,
+        slice.pane,
+        slice.start,
+        slice.count,
+        contentOvs,
+        resolvedLooks,
+        meta.cellFonts,
+        meta.bordersByPane,
+        padX,
+        paneBoxes,
+        dpr,
+        prefetchedFg,
+      );
+      if (hasDrawings) {
+        this.drawingLayer.paintPane(ctx, slice.pane, tokens, dpr);
+      }
+      if (staticOvs.length > 0) {
+        this.paintPaneTopOverlays(ctx, staticOvs, clipRect, paneBoxes, dpr);
+      }
+      if (dynOvs.length > 0) {
+        this.paintPaneTopOverlays(ctx, dynOvs, clipRect, paneBoxes, dpr);
+      }
+      if (this.formulaRefHighlights.length > 0) {
+        this.paintPaneFormulaRefHighlights(ctx, sheetIdx, metrics, slice.pane, dpr);
+      }
+
+      ctx.restore();
+    }
+
+    // Also render overlays & drawings on panes that had 0 cells (e.g. empty sheet selection or image-only rows)
+    for (const paneId of SINGLE_PANE_IDS) {
+      if (paintedPanes.has(paneId)) continue;
+      const contentOvs = meta.paneContentOverlays.get(paneId);
+      const staticOvs = meta.staticOverlaysByPane.get(paneId);
+      const dynOvs = meta.dynamicOverlaysByPane.get(paneId);
+      const paneHasDrawings = hasDrawings && this.drawingLayer.hasPaneDrawings(paneId);
+      if (
+        (!contentOvs || contentOvs.length === 0) &&
+        (!staticOvs || staticOvs.length === 0) &&
+        (!dynOvs || dynOvs.length === 0) &&
+        !paneHasDrawings
+      ) {
+        continue;
+      }
+      const clipRect = paneClipMap.get(paneId);
+      if (!clipRect || clipRect.w <= 0 || clipRect.h <= 0) continue;
+      const paneBoxes: ContentOcclusionBox[] | undefined = meta.hasPeerNameTags ? [] : undefined;
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(clipRect.x, clipRect.y, clipRect.w, clipRect.h);
+      ctx.clip();
+      if (contentOvs && contentOvs.length > 0) {
+        for (const ov of contentOvs) {
+          if (ov.kind === Rsf1OverlayKind.DataBar) this.paintDataBarOverlay(ctx, ov, dpr);
+          else if (ov.kind === Rsf1OverlayKind.CellIcon) {
+            paintRuleIcon(ctx, RULE_ICON_SETS[ov.aux >> 8]!, ov.aux & 0xff, ov.xPx, ov.yPx, ov.wPx);
+          }
+        }
+      }
+      if (this.focusCrosshairEnabled) {
+        this.paintPaneFocusCrosshair(
+          ctx,
+          sheetIdx,
+          metrics,
+          paneId,
+          clipRect,
+          overlayState,
+          activeCellRectByPane.get(paneId) ?? null,
+          dpr,
+        );
+      }
+      if (dynOvs && dynOvs.length > 0) {
+        this.paintPaneSelectionWashes(ctx, dynOvs, activeCellRectByPane.get(paneId) ?? null);
+      }
+      if (contentOvs && contentOvs.length > 0) {
+        this.paintPaneInteractiveWidgets(ctx, contentOvs, paneBoxes, dpr);
+      }
+      if (paneHasDrawings) {
+        this.drawingLayer.paintPane(ctx, paneId, tokens, dpr);
+      }
+      if (staticOvs && staticOvs.length > 0) {
+        this.paintPaneTopOverlays(ctx, staticOvs, clipRect, paneBoxes, dpr);
+      }
+      if (dynOvs && dynOvs.length > 0) {
+        this.paintPaneTopOverlays(ctx, dynOvs, clipRect, paneBoxes, dpr);
+      }
+      if (this.formulaRefHighlights.length > 0) {
+        this.paintPaneFormulaRefHighlights(ctx, sheetIdx, metrics, paneId, dpr);
+      }
+      ctx.restore();
+    }
+
+    // Flush lazy media decodes AFTER all RSF1 frame reads complete (prevents WASM memory.grow detachment!)
+    if (hasDrawings) {
+      this.drawingLayer.flushScheduledDecodes(this.fetchMediaAsset);
+    }
+
+    // 3-5. Headers, FrozenEdgeShadow & Floating Scrollbars
+    this.paintChromeOverlays(
+      metrics,
+      sheetIdx,
+      contentVersion,
+      overlayState,
+      meta.dynamicOverlaysByPane,
       vw,
       vh,
       frozenX,
       frozenY,
       frame.header.tableMode,
-      selectedRows,
-      selectedCols,
+      frame.header.showFrozenRowShadow,
+      frame.header.showFrozenColShadow,
       dpr,
     );
-
-    // 4. Soft 6px FrozenEdgeShadow (ONLY when scrolled past freeze split — docs/DESIGN.md §3.3)
-    const contentRight = Math.min(
-      vw,
-      headerW + metrics.totalContentWidthPx - this.scrollX,
-    );
-    const contentBottom = Math.min(
-      vh,
-      headerH + metrics.totalContentHeightPx - this.scrollY,
-    );
-
-    if (frame.header.showFrozenColShadow && frozenX > headerW && contentBottom > headerH) {
-      const grad = ctx.createLinearGradient(frozenX, 0, frozenX + 6, 0);
-      grad.addColorStop(0, tokens.frozenShadow);
-      grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
-      ctx.fillStyle = grad;
-      ctx.fillRect(frozenX, headerH, 6, Math.max(0, contentBottom - headerH));
-    }
-
-    if (frame.header.showFrozenRowShadow && frozenY > headerH && contentRight > headerW) {
-      const grad = ctx.createLinearGradient(0, frozenY, 0, frozenY + 6);
-      grad.addColorStop(0, tokens.frozenShadow);
-      grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
-      ctx.fillStyle = grad;
-      ctx.fillRect(headerW, frozenY, Math.max(0, contentRight - headerW), 6);
-    }
-
-    // 5. Floating 6px rounded 3px scrollbars (3px inset from edge — docs/DESIGN.md §3.3)
-    this.paintFloatingScrollbars(metrics, vw, vh, frozenX, frozenY);
 
     ctx.restore();
   }
 
-  private paintPaneContents(
+  /* ============================================================================
+   * Individual Render Passes (Pass A -> Pass G)
+   * ============================================================================ */
+
+  /** Pass A (non-default cell fills + CellDecoratorPlugin) & Pass A2 (DataBar + CellIcon). */
+  private paintPaneStaticBase(
+    ctx: Canvas2DContextLike,
     frame: Rsf1FrameView,
     sheetIdx: number,
-    paneId: number,
     cellStart: number,
     cellCount: number,
-    paneOverlays: readonly Rsf1OverlayCmd[],
+    contentOverlays: readonly Rsf1OverlayCmd[],
     cellCoords: ReadonlyMap<number, CellCoordMeta>,
-    cellFonts: ReadonlyMap<number, CellFont>,
-    clipRect: PaneClipRect,
-    activeCellRect: { x: number; y: number; w: number; h: number } | null,
+    hasDecorators: boolean,
     dpr: number,
-  ): void {
-    const ctx = this.ctx;
+  ): Map<
+    number,
+    {
+      readonly look: NonNullable<ReturnType<PluginRegistry['resolveCellLook']>>;
+      readonly lookCtx: CellLookContext;
+    }
+  > | null {
     const tokens = this.tokens;
+    const defaultBgArgb = this.defaultBgArgb;
     const cellEnd = cellStart + cellCount;
-    const padX = frame.header.tableMode ? 10 : 8;
+    const resolvedLooks = hasDecorators
+      ? new Map<
+          number,
+          {
+            readonly look: NonNullable<ReturnType<PluginRegistry['resolveCellLook']>>;
+            readonly lookCtx: CellLookContext;
+          }
+        >()
+      : null;
 
-    // Cache resolved plugin CellLook per visible cell index in this frame
-    const resolvedLooks = new Map<
-      number,
-      {
-        readonly look: NonNullable<ReturnType<PluginRegistry['resolveCellLook']>>;
-        readonly lookCtx: CellLookContext;
-      }
-    >();
+    let lastFillStyle = '';
 
-    // Pass A: Cell backgrounds & CellDecoratorPlugin.paintDecoration (under selection tint!)
     for (let i = cellStart; i < cellEnd; i++) {
-      const cell = frame.readCellInto(i, this.cellScratch);
-      let bgCss = argbToRgba(cell.bgArgb);
+      // Zero UTF-8 decode in Pass A unless a CellDecoratorPlugin actually inspects this cell!
+      const cell = frame.readCellStyleInto(i, this.cellScratch);
+      let overrideBgCss: string | null = null;
+      let decorated:
+        | {
+            readonly look: NonNullable<ReturnType<PluginRegistry['resolveCellLook']>>;
+            readonly lookCtx: CellLookContext;
+          }
+        | undefined;
 
-      if (this.pluginRegistry) {
+      if (hasDecorators && this.pluginRegistry) {
         const meta = cellCoords.get(i);
         if (meta) {
           const snap = this.backend.getCellSnapshot(sheetIdx, meta.row, meta.col);
+          const formattedText =
+            cell.strByteLen > 0 ? frame.decodeString(cell.strOffset, cell.strByteLen) : '';
           const lookCtx: CellLookContext = {
             sheetId: sheetIdx,
             row: meta.row,
             col: meta.col,
             value:
               snap.valueKind === 'error'
-                ? { error: (String(snap.rawValue) as '#VALUE!') }
+                ? { error: String(snap.rawValue) as '#VALUE!' }
                 : snap.rawValue,
-            formattedText: cell.text,
+            formattedText,
             themeMode: tokens.mode,
             isSelected: false,
             isActive: false,
           };
           const look = this.pluginRegistry.resolveCellLook(lookCtx);
           if (look) {
-            resolvedLooks.set(i, { look, lookCtx });
+            decorated = { look, lookCtx };
+            resolvedLooks!.set(i, decorated);
             if (look.backColor !== undefined) {
-              bgCss =
-                typeof look.backColor === 'number'
-                  ? argbToRgba(look.backColor)
-                  : look.backColor;
+              if (typeof look.backColor === 'number') {
+                const u32 = look.backColor >>> 0;
+                if (u32 !== defaultBgArgb && (u32 >>> 24) !== 0) {
+                  overrideBgCss = cachedArgbToRgba(u32);
+                }
+              } else if (look.backColor !== tokens.cellBg) {
+                overrideBgCss = look.backColor;
+              }
             }
           }
         }
       }
 
-      if (bgCss !== tokens.cellBg) {
-        ctx.fillStyle = bgCss;
+      // Compare packed u32 bgArgb === defaultBgArgb BEFORE formatting CSS string!
+      if (overrideBgCss !== null) {
+        if (overrideBgCss !== lastFillStyle) {
+          ctx.fillStyle = overrideBgCss;
+          lastFillStyle = overrideBgCss;
+        }
         ctx.fillRect(cell.xPx, cell.yPx, cell.wPx, cell.hPx);
+      } else if (decorated?.look.backColor === undefined) {
+        const bgU32 = cell.bgArgb >>> 0;
+        if (bgU32 !== defaultBgArgb && (bgU32 >>> 24) !== 0) {
+          const bgCss = cachedArgbToRgba(bgU32);
+          if (bgCss !== lastFillStyle) {
+            ctx.fillStyle = bgCss;
+            lastFillStyle = bgCss;
+          }
+          ctx.fillRect(cell.xPx, cell.yPx, cell.wPx, cell.hPx);
+        }
       }
 
-      const decorated = resolvedLooks.get(i);
       if (decorated?.look.hasDecoration && this.pluginRegistry) {
         const rect: CellRect = {
           x: cell.xPx,
@@ -710,20 +2164,30 @@ export class CanvasViewportRenderer {
           dpr,
         };
         this.pluginRegistry.paintCellDecorations(ctx, rect, decorated.lookCtx);
+        lastFillStyle = '';
       }
     }
 
-    // Pass A2: Native RSF1 DataBar Overlays (`OverlayKind.DataBar = 13`, painted over cell background & under text!)
-    for (const ov of paneOverlays) {
+    // Pass A2: Native RSF1 DataBar & CellIcon overlays (over cell background, under selection wash & text)
+    for (const ov of contentOverlays) {
       if (ov.kind === Rsf1OverlayKind.DataBar) {
-        this.paintDataBarOverlay(ov, dpr);
+        this.paintDataBarOverlay(ctx, ov, dpr);
       } else if (ov.kind === Rsf1OverlayKind.CellIcon) {
         paintRuleIcon(ctx, RULE_ICON_SETS[ov.aux >> 8]!, ov.aux & 0xff, ov.xPx, ov.yPx, ov.wPx);
       }
     }
 
-    // Pass B: FindMatch washes + SelectionFillUnderContent + Peer multi-cell washes (UNDER gridlines & text!)
-    for (const ov of paneOverlays) {
+    return resolvedLooks;
+  }
+
+  /** Pass B: FindMatch washes + SelectionFillUnderContent + Peer multi-cell washes. */
+  private paintPaneSelectionWashes(
+    ctx: Canvas2DContextLike,
+    dynOverlays: readonly Rsf1OverlayCmd[],
+    activeCellRect: { x: number; y: number; w: number; h: number } | null,
+  ): void {
+    const tokens = this.tokens;
+    for (const ov of dynOverlays) {
       if (ov.kind === Rsf1OverlayKind.FindMatch) {
         const isCurrent = (ov.flags & Rsf1FindOverlayFlags.IsCurrentMatch) !== 0;
         ctx.fillStyle = isCurrent ? tokens.findMatchActiveWash : tokens.findMatchWash;
@@ -738,8 +2202,6 @@ export class CanvasViewportRenderer {
             activeCellRect.y < ov.yPx + ov.hPx &&
             activeCellRect.y + activeCellRect.h > ov.yPx
           ) {
-            // Paint 4 non-overlapping strips around activeCellRect so the active cell stays untinted
-            // while preserving any custom cell fill or CellDecoratorPlugin data bar underneath!
             const sx = ov.xPx;
             const sy = ov.yPx;
             const sr = ov.xPx + ov.wPx;
@@ -766,44 +2228,296 @@ export class CanvasViewportRenderer {
         }
       }
     }
+  }
 
-    // Pass C: Crisp 1px Gridlines at Math.floor(x) + 0.5 / dpr
-    if (!frame.header.hideGridlines && cellCount > 0) {
-      ctx.strokeStyle = tokens.gridLine;
-      ctx.lineWidth = 1;
-      ctx.setLineDash([]);
-      ctx.beginPath();
-      for (let i = cellStart; i < cellEnd; i++) {
-        const cell = frame.readCellInto(i, this.cellScratch);
-        const rx = crispLine(cell.xPx + cell.wPx, dpr);
-        const by = crispLine(cell.yPx + cell.hPx, dpr);
-        ctx.moveTo(rx, cell.yPx);
-        ctx.lineTo(rx, cell.yPx + cell.hPx);
-        ctx.moveTo(cell.xPx, by);
-        ctx.lineTo(cell.xPx + cell.wPx, by);
+  /** Soft row + column Focus Crosshair highlight drawn in overlay pass (0 grid cache bust!). */
+  private paintPaneFocusCrosshair(
+    ctx: Canvas2DContextLike,
+    sheetIdx: number,
+    metrics: SheetLayoutMetrics,
+    paneId: number,
+    clipRect: PaneClipRect,
+    overlayState: BackendOverlayState | null,
+    activeCellRect: { x: number; y: number; w: number; h: number } | null,
+    dpr: number,
+  ): void {
+    const headerW = metrics.rowHeaderWidthPx;
+    const headerH = metrics.colHeaderHeightPx;
+    const isScrollX = paneId === Rsf1PaneId.TopRight || paneId === Rsf1PaneId.BottomRight;
+    const isScrollY = paneId === Rsf1PaneId.BottomLeft || paneId === Rsf1PaneId.BottomRight;
+    const offX = isScrollX ? this.scrollX : 0;
+    const offY = isScrollY ? this.scrollY : 0;
+
+    let rowY: number | null = null;
+    let rowH = 0;
+    let colX: number | null = null;
+    let colW = 0;
+
+    const ac = overlayState?.selection?.activeCell ?? null;
+    if (ac) {
+      const merge = this.backend.getMergedRegionAt(sheetIdx, ac.row, ac.col);
+      const r1 = merge?.startRow ?? ac.row;
+      const r2 = merge?.endRow ?? ac.row;
+      const c1 = merge?.startCol ?? ac.col;
+      const c2 = merge?.endCol ?? ac.col;
+
+      const rowMatchesPane = isScrollY ? r2 >= metrics.frozenRows : r1 < metrics.frozenRows;
+      const colMatchesPane = isScrollX ? c2 >= metrics.frozenCols : c1 < metrics.frozenCols;
+
+      if (rowMatchesPane) {
+        rowY = headerH + this.backend.getRowOffsetPx(sheetIdx, r1) - offY;
+        rowH =
+          this.backend.getRowOffsetPx(sheetIdx, r2) +
+          this.backend.getRowHeightPx(sheetIdx, r2) -
+          this.backend.getRowOffsetPx(sheetIdx, r1);
       }
-      ctx.stroke();
+      if (colMatchesPane) {
+        colX = headerW + this.backend.getColOffsetPx(sheetIdx, c1) - offX;
+        colW =
+          this.backend.getColOffsetPx(sheetIdx, c2) +
+          this.backend.getColWidthPx(sheetIdx, c2) -
+          this.backend.getColOffsetPx(sheetIdx, c1);
+      }
+    } else if (activeCellRect) {
+      rowY = activeCellRect.y;
+      rowH = activeCellRect.h;
+      colX = activeCellRect.x;
+      colW = activeCellRect.w;
     }
 
-    // Pass D: Custom Cell Borders (`BorderSegCmd`)
-    for (let i = 0; i < frame.header.borderCount; i++) {
-      const b = frame.readBorderInto(i, this.borderScratch);
-      if (b.pane !== paneId || b.lineStyle === Rsf1BorderLineStyle.None) continue;
-      this.paintBorderSegment(b, dpr);
+    if ((rowY === null || rowH <= 0) && (colX === null || colW <= 0)) return;
+
+    const bandFill =
+      this.tokens.mode === 'dark' ? 'rgba(110, 176, 248, 0.09)' : 'rgba(66, 149, 245, 0.07)';
+    const guideStroke =
+      this.tokens.mode === 'dark' ? 'rgba(110, 176, 248, 0.24)' : 'rgba(66, 149, 245, 0.22)';
+
+    ctx.save();
+    ctx.fillStyle = bandFill;
+
+    if (rowY !== null && rowH > 0) {
+      if (colX !== null && colW > 0) {
+        const leftW = Math.max(0, colX - clipRect.x);
+        if (leftW > 0) ctx.fillRect(clipRect.x, rowY, leftW, rowH);
+        const rightStart = colX + colW;
+        const rightW = Math.max(0, clipRect.x + clipRect.w - rightStart);
+        if (rightW > 0) ctx.fillRect(rightStart, rowY, rightW, rowH);
+      } else {
+        ctx.fillRect(clipRect.x, rowY, clipRect.w, rowH);
+      }
     }
 
-    // Pass E: Cell Text, Spill Ghost Borders, Comment Dots (clipped strictly per cell!)
-    const occupiedContentBoxes: ContentOcclusionBox[] = [];
+    if (colX !== null && colW > 0) {
+      if (rowY !== null && rowH > 0) {
+        const topH = Math.max(0, rowY - clipRect.y);
+        if (topH > 0) ctx.fillRect(colX, clipRect.y, colW, topH);
+        const botStart = rowY + rowH;
+        const botH = Math.max(0, clipRect.y + clipRect.h - botStart);
+        if (botH > 0) ctx.fillRect(colX, botStart, colW, botH);
+      } else {
+        ctx.fillRect(colX, clipRect.y, colW, clipRect.h);
+      }
+    }
+
+    ctx.strokeStyle = guideStroke;
+    ctx.lineWidth = crispHairlineWidth(dpr);
+    ctx.setLineDash([]);
+    ctx.beginPath();
+    if (rowY !== null && rowH > 0) {
+      const ty = crispLine(rowY, dpr);
+      const by = crispLine(rowY + rowH, dpr);
+      ctx.moveTo(clipRect.x, ty);
+      ctx.lineTo(clipRect.x + clipRect.w, ty);
+      ctx.moveTo(clipRect.x, by);
+      ctx.lineTo(clipRect.x + clipRect.w, by);
+    }
+    if (colX !== null && colW > 0) {
+      const lx = crispLine(colX, dpr);
+      const rx = crispLine(colX + colW, dpr);
+      ctx.moveTo(lx, clipRect.y);
+      ctx.lineTo(lx, clipRect.y + clipRect.h);
+      ctx.moveTo(rx, clipRect.y);
+      ctx.lineTo(rx, clipRect.y + clipRect.h);
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  /** Colored dashed reference highlights for active formula drafts (drawn in overlay pass!). */
+  private paintPaneFormulaRefHighlights(
+    ctx: Canvas2DContextLike,
+    sheetIdx: number,
+    metrics: SheetLayoutMetrics,
+    paneId: number,
+    dpr: number,
+  ): void {
+    const headerW = metrics.rowHeaderWidthPx;
+    const headerH = metrics.colHeaderHeightPx;
+    const isScrollX = paneId === Rsf1PaneId.TopRight || paneId === Rsf1PaneId.BottomRight;
+    const isScrollY = paneId === Rsf1PaneId.BottomLeft || paneId === Rsf1PaneId.BottomRight;
+    const offX = isScrollX ? this.scrollX : 0;
+    const offY = isScrollY ? this.scrollY : 0;
+
+    for (const ref of this.formulaRefHighlights) {
+      if (ref.sheetIdx !== sheetIdx) continue;
+      const r = normalizeRange(ref.range);
+      const top = r.startRow < metrics.frozenRows;
+      const bottom = r.endRow >= metrics.frozenRows;
+      const left = r.startCol < metrics.frozenCols;
+      const right = r.endCol >= metrics.frozenCols;
+      const intersects =
+        paneId === Rsf1PaneId.TopLeft
+          ? top && left
+          : paneId === Rsf1PaneId.TopRight
+            ? top && right
+            : paneId === Rsf1PaneId.BottomLeft
+              ? bottom && left
+              : bottom && right;
+      if (!intersects) continue;
+
+      const x1 = headerW + this.backend.getColOffsetPx(sheetIdx, r.startCol) - offX;
+      const y1 = headerH + this.backend.getRowOffsetPx(sheetIdx, r.startRow) - offY;
+      const x2 =
+        headerW +
+        this.backend.getColOffsetPx(sheetIdx, r.endCol) +
+        this.backend.getColWidthPx(sheetIdx, r.endCol) -
+        offX;
+      const y2 =
+        headerH +
+        this.backend.getRowOffsetPx(sheetIdx, r.endRow) +
+        this.backend.getRowHeightPx(sheetIdx, r.endRow) -
+        offY;
+      const w = Math.max(0, x2 - x1);
+      const h = Math.max(0, y2 - y1);
+      if (w <= 0 || h <= 0) continue;
+
+      const color = getFormulaRefColor(ref.colorIndex, this.tokens.mode);
+      ctx.save();
+      ctx.fillStyle = color.fill;
+      ctx.fillRect(x1, y1, w, h);
+
+      ctx.strokeStyle = color.stroke;
+      ctx.lineWidth = ref.active ? 2 : 1.5;
+      ctx.setLineDash([4, 2]);
+      ctx.strokeRect(
+        crispLine(x1 + 0.5, dpr),
+        crispLine(y1 + 0.5, dpr),
+        Math.max(0, w - 1),
+        Math.max(0, h - 1),
+      );
+
+      ctx.setLineDash([]);
+      ctx.fillStyle = color.stroke;
+      const dot = 4;
+      ctx.fillRect(x1 - 1, y1 - 1, dot, dot);
+      ctx.fillRect(x1 + w - dot + 1, y1 - 1, dot, dot);
+      ctx.fillRect(x1 - 1, y1 + h - dot + 1, dot, dot);
+      ctx.fillRect(x1 + w - dot + 1, y1 + h - dot + 1, dot, dot);
+      ctx.restore();
+    }
+  }
+
+  /** Cached list of `kind === 'list'` Data Validation rules on `sheetIdx` (0 overhead when none). */
+  private getListDataValidations(
+    sheetIdx: number,
+    contentVersion: number,
+  ): readonly DataValidation[] {
+    if (typeof this.backend.listDataValidations !== 'function') return [];
+    const key = `${contentVersion}|${sheetIdx}`;
+    if (contentVersion >= 0 && this.listDvCache && this.listDvCache.key === key) {
+      return this.listDvCache.rules;
+    }
+    const rules = this.backend
+      .listDataValidations(sheetIdx, { row: 0, col: 0 })
+      .filter((r) => r.kind === 'list');
+    if (contentVersion >= 0) {
+      this.listDvCache = { key, rules };
+    }
+    return rules;
+  }
+
+  /** Pass C (coalesced gridlines), Pass D (batched custom borders), Pass E (batched text + DV chips), Pass F (widgets). */
+  private paintPaneStaticForeground(
+    ctx: Canvas2DContextLike,
+    frame: Rsf1FrameView,
+    sheetIdx: number,
+    contentVersion: number,
+    metrics: SheetLayoutMetrics,
+    frozenX: number,
+    frozenY: number,
+    vw: number,
+    vh: number,
+    paneId: number,
+    cellStart: number,
+    cellCount: number,
+    contentOverlays: readonly Rsf1OverlayCmd[],
+    resolvedLooks: Map<
+      number,
+      {
+        readonly look: NonNullable<ReturnType<PluginRegistry['resolveCellLook']>>;
+        readonly lookCtx: CellLookContext;
+      }
+    > | null,
+    cellFonts: ReadonlyMap<number, CellFont>,
+    bordersByPane: ReadonlyMap<number, readonly number[]> | null,
+    padX: number,
+    occupiedContentBoxes: ContentOcclusionBox[] | undefined,
+    dpr: number,
+    prefetchedFg?: {
+      readonly viewFlags: SheetViewFlags | undefined;
+      readonly listDvRules: readonly DataValidation[];
+      readonly dvAxes: { readonly colAxis: VisibleAxisCache; readonly rowAxis: VisibleAxisCache } | null;
+    },
+  ): void {
+    const tokens = this.tokens;
+    const cellEnd = cellStart + cellCount;
+
+    // Pass C: Coalesced Crisp 1px Physical Hairline Gridlines (honors RSF1 flag & backend view flags; keeps explicit borders!)
+    const viewFlags = prefetchedFg ? prefetchedFg.viewFlags : this.backend.getSheetViewFlags?.(sheetIdx);
+    const hideGridlines = frame.header.hideGridlines || viewFlags?.showGridlines === false;
+    if (!hideGridlines && cellCount > 0) {
+      this.paintCoalescedGridlines(ctx, frame, cellStart, cellEnd, dpr);
+    }
+
+    // Pass D: Batched Custom Cell Borders grouped by (colorArgb, widthPx, lineStyle)
+    if (frame.header.borderCount > 0) {
+      const paneIndices = bordersByPane ? bordersByPane.get(paneId) : undefined;
+      if (!bordersByPane || (paneIndices && paneIndices.length > 0)) {
+        this.paintBatchedBorders(ctx, frame, paneId, paneIndices, dpr);
+      }
+    }
+
+    // Optional DV List Chip lookup — strictly gated on sheets that actually have list DV rules (0 perf hit otherwise!)
+    const listDvRules = prefetchedFg
+      ? prefetchedFg.listDvRules
+      : viewFlags?.showFormulas
+        ? []
+        : this.getListDataValidations(sheetIdx, contentVersion);
+    let dvAxes: { readonly colAxis: VisibleAxisCache; readonly rowAxis: VisibleAxisCache } | null = null;
+    const isScrollX = paneId === Rsf1PaneId.TopRight || paneId === Rsf1PaneId.BottomRight;
+    const isScrollY = paneId === Rsf1PaneId.BottomLeft || paneId === Rsf1PaneId.BottomRight;
+    const paneOffX = isScrollX ? this.scrollX : 0;
+    const paneOffY = isScrollY ? this.scrollY : 0;
+    if (listDvRules.length > 0) {
+      dvAxes = prefetchedFg
+        ? prefetchedFg.dvAxes
+        : this.getVisibleAxes(sheetIdx, contentVersion, metrics, frozenX, frozenY, vw, vh);
+    }
+
+    // Pass E: Cell Text, DV List Colored Chips, Spill Ghost Borders, Comment Dots
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'left';
+    const textState: TextPaintState = { lastFont: '', lastFillStyle: '' };
 
     for (let i = cellStart; i < cellEnd; i++) {
-      const cell = frame.readCellInto(i, this.cellScratch);
-      const decorated = resolvedLooks.get(i)?.look;
+      const cell = frame.readCellStyleInto(i, this.cellScratch);
+      const decorated = resolvedLooks?.get(i)?.look;
 
       if (cell.spillGhost) {
         ctx.save();
         ctx.strokeStyle = tokens.accent;
         ctx.globalAlpha = 0.35;
-        ctx.lineWidth = 1;
+        ctx.lineWidth = crispHairlineWidth(dpr);
         ctx.strokeRect(
           crispLine(cell.xPx, dpr),
           crispLine(cell.yPx, dpr),
@@ -814,49 +2528,438 @@ export class CanvasViewportRenderer {
       }
 
       if (cell.hasCommentDot) {
-        ctx.fillStyle = tokens.warning;
+        if (textState.lastFillStyle !== tokens.warning) {
+          ctx.fillStyle = tokens.warning;
+          textState.lastFillStyle = tokens.warning;
+        }
         ctx.beginPath();
         ctx.moveTo(cell.xPx + cell.wPx - 6, cell.yPx);
         ctx.lineTo(cell.xPx + cell.wPx, cell.yPx);
         ctx.lineTo(cell.xPx + cell.wPx, cell.yPx + 6);
         ctx.closePath();
         ctx.fill();
-        occupiedContentBoxes.push({
-          x1: cell.xPx + cell.wPx - 8,
-          y1: cell.yPx,
-          x2: cell.xPx + cell.wPx,
-          y2: cell.yPx + 8,
-        });
+        if (occupiedContentBoxes) {
+          occupiedContentBoxes.push({
+            x1: cell.xPx + cell.wPx - 8,
+            y1: cell.yPx,
+            x2: cell.xPx + cell.wPx,
+            y2: cell.yPx + 8,
+          });
+        }
       }
 
-      if (decorated?.hideText || cell.text.length === 0) {
+      if (decorated?.hideText || cell.strByteLen === 0) {
         continue;
       }
 
-      this.paintClippedCellText(cell, decorated, padX, cellFonts.get(i) ?? DEFAULT_FONT, occupiedContentBoxes);
+      cell.text = frame.decodeString(cell.strOffset, cell.strByteLen);
+      if (cell.text.length === 0) {
+        continue;
+      }
+
+      if (
+        dvAxes &&
+        !cell.wrap &&
+        !cell.text.startsWith('=') &&
+        !FORMULA_ERROR_TEXTS.has(cell.text) &&
+        this.isCellInListDv(
+          cell,
+          metrics,
+          dvAxes.colAxis,
+          dvAxes.rowAxis,
+          isScrollX,
+          isScrollY,
+          paneOffX,
+          paneOffY,
+          listDvRules,
+        ) &&
+        this.paintDvColoredChip(
+          ctx,
+          cell,
+          padX,
+          cellFonts.get(i) ?? DEFAULT_FONT,
+          textState,
+          occupiedContentBoxes,
+          dpr,
+        )
+      ) {
+        continue;
+      }
+
+      this.paintClippedCellText(
+        ctx,
+        cell,
+        decorated,
+        padX,
+        cellFonts.get(i) ?? DEFAULT_FONT,
+        textState,
+        occupiedContentBoxes,
+      );
     }
 
     // Pass F: Interactive Cell Widgets (Checkboxes & Filter Buttons)
-    for (const ov of paneOverlays) {
-      if (ov.kind === Rsf1OverlayKind.Checkbox) {
-        this.paintCellCheckbox(ov, dpr);
-        const bx = Math.round(ov.xPx + (ov.wPx - 16) / 2);
-        const by = Math.round(ov.yPx + (ov.hPx - 16) / 2);
-        occupiedContentBoxes.push({ x1: bx - 2, y1: by - 2, x2: bx + 18, y2: by + 18 });
-      } else if (ov.kind === Rsf1OverlayKind.FilterButton) {
-        this.paintFilterButton(ov, dpr);
-        occupiedContentBoxes.push({
-          x1: ov.xPx - 2,
-          y1: ov.yPx - 2,
-          x2: ov.xPx + ov.wPx + 2,
-          y2: ov.yPx + ov.hPx + 2,
-        });
+    if (contentOverlays.length > 0) {
+      this.paintPaneInteractiveWidgets(ctx, contentOverlays, occupiedContentBoxes, dpr);
+    }
+  }
+
+  private isCellInListDv(
+    cell: Rsf1CellCmd,
+    metrics: SheetLayoutMetrics,
+    colAxis: VisibleAxisCache,
+    rowAxis: VisibleAxisCache,
+    isScrollX: boolean,
+    isScrollY: boolean,
+    offX: number,
+    offY: number,
+    rules: readonly DataValidation[],
+  ): boolean {
+    const contentX = cell.xPx - metrics.rowHeaderWidthPx + offX + 1;
+    const contentY = cell.yPx - metrics.colHeaderHeightPx + offY + 1;
+    const col = this.lookupAxisIndex(colAxis, contentX, !isScrollX);
+    const row = this.lookupAxisIndex(rowAxis, contentY, !isScrollY);
+    if (col === null || row === null) return false;
+    for (const rule of rules) {
+      for (const r of rule.ranges) {
+        if (row >= r.startRow && row <= r.endRow && col >= r.startCol && col <= r.endCol) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Paints a refined WCAG >= 4.5:1 rounded Colored Chip for Data Validation list cells.
+   * Returns `false` when the cell is too narrow/short or displays a formula error so callers
+   * fall through cleanly to `paintClippedCellText`.
+   */
+  private paintDvColoredChip(
+    ctx: Canvas2DContextLike,
+    cell: Rsf1CellCmd,
+    basePadX: number,
+    font: CellFont,
+    state: TextPaintState,
+    occupiedContentBoxes: ContentOcclusionBox[] | undefined,
+    dpr: number,
+  ): boolean {
+    if (FORMULA_ERROR_TEXTS.has(cell.text)) return false;
+    const filterRightPad = cell.hasFilterBtn ? 22 : 0;
+    const styleIndent = cell.indentLevel * 10;
+    const availX = cell.xPx + basePadX - 2 + styleIndent;
+    const availW = Math.max(0, cell.wPx - (basePadX - 2) * 2 - styleIndent - filterRightPad);
+    if (availW <= 12 || cell.hPx <= 12) return false;
+
+    const colors = resolveDvChipColors(cell.text, this.tokens.mode);
+    const fontSizePx = Math.min(font.sizePx, Math.max(10, cell.hPx - 8));
+    const chipFont = `600 ${fontSizePx}px ${font.family ? `"${font.family}", ` : ''}${UI_FONT_STACK}`;
+    const chipPadX = 8;
+    const maxTextW = Math.max(0, availW - chipPadX * 2);
+
+    let shownText = cell.text.replace(/\r?\n|\r/g, ' ');
+    let textW = this.measureTextCached(ctx, chipFont, shownText, state);
+    if (textW > maxTextW && maxTextW > 12) {
+      const ellipsis = '…';
+      const ellW = this.measureTextCached(ctx, chipFont, ellipsis, state);
+      const chars = Array.from(shownText);
+      let lo = 0;
+      let hi = chars.length;
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >>> 1;
+        const candidate = chars.slice(0, mid).join('');
+        if (this.measureTextCached(ctx, chipFont, candidate, state) + ellW <= maxTextW) {
+          lo = mid;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      shownText = `${chars.slice(0, lo).join('')}${ellipsis}`;
+      textW = this.measureTextCached(ctx, chipFont, shownText, state);
+    }
+
+    const pillW = Math.min(availW, Math.ceil(textW + chipPadX * 2));
+    const pillH = Math.min(cell.hPx - 4, Math.max(18, Math.round(fontSizePx + 8)));
+    const radius = Math.min(pillH / 2, 9);
+
+    let pillX = availX;
+    if (cell.hAlign === Rsf1HAlign.Center) {
+      pillX = availX + Math.max(0, (availW - pillW) / 2);
+    } else if (cell.hAlign === Rsf1HAlign.Right) {
+      pillX = availX + Math.max(0, availW - pillW);
+    }
+    const pillY = cell.yPx + (cell.hPx - pillH) / 2;
+
+    // Fast batched path: ellipsized chips already fit strictly inside cell bounds — skip save/clip/restore
+    // and preserve `state.lastFont` across chips!
+    const needsClip = pillW > availW || maxTextW <= 12 || textW > maxTextW + 0.5;
+    if (needsClip) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(
+        cell.xPx + 1,
+        cell.yPx + 1,
+        Math.max(0, cell.wPx - 2 - filterRightPad),
+        Math.max(0, cell.hPx - 2),
+      );
+      ctx.clip();
+    }
+
+    this.traceRoundedRect(ctx, pillX, pillY, pillW, pillH, radius);
+    if (needsClip || state.lastFillStyle !== colors.bg) {
+      ctx.fillStyle = colors.bg;
+      state.lastFillStyle = colors.bg;
+    }
+    ctx.fill();
+    ctx.strokeStyle = colors.border;
+    ctx.lineWidth = crispHairlineWidth(dpr);
+    ctx.stroke();
+
+    if (needsClip || state.lastFont !== chipFont) {
+      ctx.font = chipFont;
+      state.lastFont = chipFont;
+    }
+    if (needsClip || state.lastFillStyle !== colors.text) {
+      ctx.fillStyle = colors.text;
+      state.lastFillStyle = colors.text;
+    }
+    ctx.fillText(shownText, pillX + chipPadX, pillY + pillH / 2 + 0.5);
+
+    if (needsClip) {
+      ctx.restore();
+      state.lastFont = '';
+      state.lastFillStyle = '';
+    }
+
+    if (occupiedContentBoxes) {
+      occupiedContentBoxes.push({
+        x1: pillX,
+        y1: pillY,
+        x2: pillX + pillW,
+        y2: pillY + pillH,
+      });
+    }
+    return true;
+  }
+
+  /**
+   * Emits coalesced continuous horizontal & vertical gridlines while preserving exact
+   * merged-cell gaps (merged interiors emit no CellDrawCmd, breaking both H and V runs cleanly).
+   */
+  private paintCoalescedGridlines(
+    ctx: Canvas2DContextLike,
+    frame: Rsf1FrameView,
+    cellStart: number,
+    cellEnd: number,
+    dpr: number,
+  ): void {
+    ctx.strokeStyle = this.tokens.gridLine;
+    ctx.lineWidth = crispHairlineWidth(dpr);
+    ctx.setLineDash([]);
+    ctx.beginPath();
+
+    let hasHRun = false;
+    let hBy = 0;
+    let hX1 = 0;
+    let hX2 = 0;
+
+    // Active vertical runs keyed by quantized rx coordinate (~10-20 columns in viewport)
+    const openVRuns = new Map<number, { readonly rx: number; y1: number; y2: number }>();
+
+    for (let i = cellStart; i < cellEnd; i++) {
+      const g = frame.readCellGeomInto(i, this.geomScratch);
+      if (g.wPx <= 0 || g.hPx <= 0) continue;
+
+      const x1 = g.xPx;
+      const y1 = g.yPx;
+      const x2 = x1 + g.wPx;
+      const y2 = y1 + g.hPx;
+      const rx = crispLine(x2, dpr);
+      const by = crispLine(y2, dpr);
+
+      // Coalesce contiguous horizontal bottom edges along each row
+      if (hasHRun && Math.abs(by - hBy) < 0.01 && Math.abs(x1 - hX2) <= 0.5) {
+        hX2 = x2;
+      } else {
+        if (hasHRun) {
+          ctx.moveTo(hX1, hBy);
+          ctx.lineTo(hX2, hBy);
+        }
+        hasHRun = true;
+        hBy = by;
+        hX1 = x1;
+        hX2 = x2;
+      }
+
+      // Coalesce contiguous vertical right edges down each column
+      const rxKey = Math.round(rx * 16);
+      const existing = openVRuns.get(rxKey);
+      if (existing && Math.abs(existing.y2 - y1) <= 0.5) {
+        existing.y2 = y2;
+      } else {
+        if (existing) {
+          ctx.moveTo(existing.rx, existing.y1);
+          ctx.lineTo(existing.rx, existing.y2);
+        }
+        openVRuns.set(rxKey, { rx, y1, y2 });
       }
     }
 
-    // Pass G: Find active border, SpillBorder / #SPILL! dashed error outline, PageBreak, Selection 1px border,
-    //         Active Cell 2px inner ring, Fill Handle, Marching Ants, 12-Color Peer Presence
-    for (const ov of paneOverlays) {
+    if (hasHRun) {
+      ctx.moveTo(hX1, hBy);
+      ctx.lineTo(hX2, hBy);
+    }
+    for (const run of openVRuns.values()) {
+      ctx.moveTo(run.rx, run.y1);
+      ctx.lineTo(run.rx, run.y2);
+    }
+
+    ctx.stroke();
+  }
+
+  /** Batches custom border strokes by `(colorArgb, widthPx, lineStyle)` with a single save/restore. */
+  private paintBatchedBorders(
+    ctx: Canvas2DContextLike,
+    frame: Rsf1FrameView,
+    paneId: number,
+    paneIndices: readonly number[] | undefined,
+    dpr: number,
+  ): void {
+    const batches = new Map<string, BorderBatch>();
+
+    const addBorder = (b: Rsf1BorderSegCmd): void => {
+      if (b.pane !== paneId || b.lineStyle === Rsf1BorderLineStyle.None) return;
+      const colorU32 = b.colorArgb >>> 0;
+      const widthQ8 = Math.round(b.widthPx * 256);
+      const key = `${colorU32}:${widthQ8}:${b.lineStyle}`;
+      let batch = batches.get(key);
+      if (!batch) {
+        batch = {
+          colorArgb: colorU32,
+          widthPx: b.widthPx,
+          lineStyle: b.lineStyle,
+          coords: [],
+        };
+        batches.set(key, batch);
+      }
+      batch.coords.push(b.x1Px, b.y1Px, b.x2Px, b.y2Px);
+    };
+
+    if (paneIndices) {
+      for (let k = 0; k < paneIndices.length; k++) {
+        addBorder(frame.readBorderInto(paneIndices[k]!, this.borderScratch));
+      }
+    } else {
+      for (let i = 0; i < frame.header.borderCount; i++) {
+        addBorder(frame.readBorderInto(i, this.borderScratch));
+      }
+    }
+
+    if (batches.size === 0) return;
+
+    ctx.save();
+    for (const batch of batches.values()) {
+      ctx.strokeStyle = cachedArgbToRgba(batch.colorArgb);
+      if (batch.lineStyle === Rsf1BorderLineStyle.Dashed) {
+        ctx.setLineDash([4, 2]);
+      } else if (
+        batch.lineStyle === Rsf1BorderLineStyle.Dotted ||
+        batch.lineStyle === Rsf1BorderLineStyle.Hair
+      ) {
+        ctx.setLineDash([1.5, 1.5]);
+      } else {
+        ctx.setLineDash([]);
+      }
+
+      const coords = batch.coords;
+      ctx.beginPath();
+
+      if (batch.lineStyle === Rsf1BorderLineStyle.Double) {
+        ctx.lineWidth = crispHairlineWidth(dpr);
+        for (let i = 0; i < coords.length; i += 4) {
+          const x1 = coords[i]!;
+          const y1 = coords[i + 1]!;
+          const x2 = coords[i + 2]!;
+          const y2 = coords[i + 3]!;
+          const isHorizontal = Math.abs(y1 - y2) < 0.5;
+          if (isHorizontal) {
+            const ax1 = crispLine(x1, dpr);
+            const ax2 = crispLine(x2, dpr);
+            ctx.moveTo(ax1, crispLine(y1 - 1, dpr));
+            ctx.lineTo(ax2, crispLine(y2 - 1, dpr));
+            ctx.moveTo(ax1, crispLine(y1 + 1, dpr));
+            ctx.lineTo(ax2, crispLine(y2 + 1, dpr));
+          } else {
+            const ay1 = crispLine(y1, dpr);
+            const ay2 = crispLine(y2, dpr);
+            ctx.moveTo(crispLine(x1 - 1, dpr), ay1);
+            ctx.lineTo(crispLine(x2 - 1, dpr), ay2);
+            ctx.moveTo(crispLine(x1 + 1, dpr), ay1);
+            ctx.lineTo(crispLine(x2 + 1, dpr), ay2);
+          }
+        }
+      } else {
+        const { strokeWidth, isOddPhysical } = resolvePhysicalStroke(
+          Math.max(1, batch.widthPx),
+          dpr,
+        );
+        ctx.lineWidth = strokeWidth;
+        for (let i = 0; i < coords.length; i += 4) {
+          ctx.moveTo(
+            crispBorderCoord(coords[i]!, isOddPhysical, dpr),
+            crispBorderCoord(coords[i + 1]!, isOddPhysical, dpr),
+          );
+          ctx.lineTo(
+            crispBorderCoord(coords[i + 2]!, isOddPhysical, dpr),
+            crispBorderCoord(coords[i + 3]!, isOddPhysical, dpr),
+          );
+        }
+      }
+
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  private paintPaneInteractiveWidgets(
+    ctx: Canvas2DContextLike,
+    contentOverlays: readonly Rsf1OverlayCmd[],
+    occupiedContentBoxes: ContentOcclusionBox[] | undefined,
+    dpr: number,
+  ): void {
+    for (const ov of contentOverlays) {
+      if (ov.kind === Rsf1OverlayKind.Checkbox) {
+        this.paintCellCheckbox(ctx, ov, dpr);
+        if (occupiedContentBoxes) {
+          const bx = Math.round(ov.xPx + (ov.wPx - 16) / 2);
+          const by = Math.round(ov.yPx + (ov.hPx - 16) / 2);
+          occupiedContentBoxes.push({ x1: bx - 2, y1: by - 2, x2: bx + 18, y2: by + 18 });
+        }
+      } else if (ov.kind === Rsf1OverlayKind.FilterButton) {
+        this.paintFilterButton(ctx, ov, dpr);
+        if (occupiedContentBoxes) {
+          occupiedContentBoxes.push({
+            x1: ov.xPx - 2,
+            y1: ov.yPx - 2,
+            x2: ov.xPx + ov.wPx + 2,
+            y2: ov.yPx + ov.hPx + 2,
+          });
+        }
+      }
+    }
+  }
+
+  /** Pass G: Find border, SpillBorder/#SPILL!, PageBreak, Selection border, ActiveCell ring, Fill Handle, MarchingAnts, Peer Presence. */
+  private paintPaneTopOverlays(
+    ctx: Canvas2DContextLike,
+    overlays: readonly Rsf1OverlayCmd[],
+    clipRect: PaneClipRect,
+    occupiedContentBoxes: ContentOcclusionBox[] | undefined,
+    dpr: number,
+  ): void {
+    const tokens = this.tokens;
+    const hairlineW = crispHairlineWidth(dpr);
+
+    for (const ov of overlays) {
       switch (ov.kind) {
         case Rsf1OverlayKind.FindMatch: {
           if ((ov.flags & Rsf1FindOverlayFlags.IsCurrentMatch) !== 0) {
@@ -874,8 +2977,8 @@ export class CanvasViewportRenderer {
         }
         case Rsf1OverlayKind.SpillBorder: {
           ctx.save();
-          ctx.strokeStyle = ov.colorArgb !== 0 ? argbToRgba(ov.colorArgb) : tokens.accent;
-          ctx.lineWidth = 1;
+          ctx.strokeStyle = ov.colorArgb !== 0 ? cachedArgbToRgba(ov.colorArgb) : tokens.accent;
+          ctx.lineWidth = hairlineW;
           ctx.setLineDash([]);
           ctx.strokeRect(
             crispLine(ov.xPx, dpr),
@@ -887,7 +2990,6 @@ export class CanvasViewportRenderer {
           break;
         }
         case Rsf1OverlayKind.SpillBlocked: {
-          // Dashed #SPILL! indicator
           ctx.save();
           ctx.strokeStyle = tokens.error;
           ctx.lineWidth = 1.5;
@@ -903,8 +3005,8 @@ export class CanvasViewportRenderer {
         }
         case Rsf1OverlayKind.PageBreak: {
           ctx.save();
-          ctx.strokeStyle = ov.colorArgb !== 0 ? argbToRgba(ov.colorArgb) : tokens.borderStrong;
-          ctx.lineWidth = 1;
+          ctx.strokeStyle = ov.colorArgb !== 0 ? cachedArgbToRgba(ov.colorArgb) : tokens.borderStrong;
+          ctx.lineWidth = hairlineW;
           ctx.setLineDash([4, 4]);
           ctx.beginPath();
           if ((ov.flags & 1) !== 0) {
@@ -923,7 +3025,7 @@ export class CanvasViewportRenderer {
         case Rsf1OverlayKind.Selection: {
           ctx.save();
           ctx.strokeStyle = tokens.accent;
-          ctx.lineWidth = 1;
+          ctx.lineWidth = hairlineW;
           ctx.setLineDash([]);
           ctx.strokeRect(
             crispLine(ov.xPx, dpr),
@@ -954,8 +3056,8 @@ export class CanvasViewportRenderer {
       }
     }
 
-    // Fill Handle (8x8px with 1px fillHandleBorder — drawn after selection ring so corner is clean)
-    for (const ov of paneOverlays) {
+    // Fill Handle (8x8px with 1px fillHandleBorder)
+    for (const ov of overlays) {
       if (
         ov.kind === Rsf1OverlayKind.Selection &&
         (ov.flags & Rsf1SelectionOverlayFlags.HasFillHandle) !== 0
@@ -970,16 +3072,14 @@ export class CanvasViewportRenderer {
     }
 
     // MarchingAnts Copy/Cut Outline (4px solid gap underlay + 2px [4, 4] dashes — docs/DESIGN.md §3.3)
-    for (const ov of paneOverlays) {
+    for (const ov of overlays) {
       if (ov.kind === Rsf1OverlayKind.MarchingAnts) {
         ctx.save();
-        // 1) 4px solid MarchingAntsGapColor underlay so dashes read cleanly over blue selection & Dark Mode!
         ctx.strokeStyle = tokens.marchingAntsGap;
         ctx.lineWidth = 4;
         ctx.setLineDash([]);
         ctx.strokeRect(ov.xPx + 1, ov.yPx + 1, Math.max(0, ov.wPx - 2), Math.max(0, ov.hPx - 2));
 
-        // 2) 2px dashed stroke
         ctx.strokeStyle = tokens.marchingAnts;
         ctx.lineWidth = 2;
         ctx.setLineDash([4, 4]);
@@ -989,33 +3089,31 @@ export class CanvasViewportRenderer {
       }
     }
 
-    // 12-Color Peer Presence Overlays + Collision-Aware Compact Name Tags
-    for (const ov of paneOverlays) {
+    // 12-Color Peer Presence Overlays + Collision-Aware 18px Name Tags
+    for (const ov of overlays) {
       if (ov.kind === Rsf1OverlayKind.PeerPresence) {
-        this.paintPeerPresence(ov, clipRect, occupiedContentBoxes);
+        this.paintPeerPresence(ctx, ov, clipRect, occupiedContentBoxes);
       }
     }
   }
 
-  private paintDataBarOverlay(ov: Rsf1OverlayCmd, dpr: number): void {
+  private paintDataBarOverlay(ctx: Canvas2DContextLike, ov: Rsf1OverlayCmd, dpr: number): void {
     if (ov.wPx <= 0 || ov.hPx <= 0) return;
-    const ctx = this.ctx;
     const { a, r, g, b } = unpackArgb(ov.colorArgb >>> 0);
     if (a === 0 && ov.colorArgb === 0) return;
 
-    // Keep opaque OpenXML DataBar colors translucent (0.32 alpha) so foreground cell text
-    // maintains >= 4.5:1 WCAG contrast in both Light Mode and Dark Mode.
     const fillAlpha = a >= 255 ? 0.32 : Number((a / 255).toFixed(4));
     const radius = Math.min(2, ov.wPx / 2, ov.hPx / 2);
 
     ctx.save();
-    this.traceRoundedRect(ov.xPx, ov.yPx, ov.wPx, ov.hPx, radius);
+    this.traceRoundedRect(ctx, ov.xPx, ov.yPx, ov.wPx, ov.hPx, radius);
     ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${fillAlpha})`;
     ctx.fill();
 
     if ((ov.flags & Rsf1DataBarOverlayFlags.HasBorder) !== 0 && ov.wPx >= 2 && ov.hPx >= 2) {
       const strokeAlpha = a >= 255 ? 0.85 : Math.min(1, fillAlpha + 0.35);
       this.traceRoundedRect(
+        ctx,
         crispLine(ov.xPx, dpr),
         crispLine(ov.yPx, dpr),
         Math.max(0, ov.wPx - 1),
@@ -1023,23 +3121,97 @@ export class CanvasViewportRenderer {
         radius,
       );
       ctx.strokeStyle = `rgba(${r}, ${g}, ${b}, ${strokeAlpha})`;
-      ctx.lineWidth = 1;
+      ctx.lineWidth = crispHairlineWidth(dpr);
       ctx.setLineDash([]);
       ctx.stroke();
     }
     ctx.restore();
   }
 
+  /* ============================================================================
+   * Pass E: Batched Text Shaping, Bounded LRU Cache & Clip-Skip
+   * ============================================================================ */
+
+  private measureTextCached(
+    ctx: Canvas2DContextLike,
+    font: string,
+    text: string,
+    state: TextPaintState,
+  ): number {
+    if (text.length === 0) return 0;
+    const key = `${font}\0${text}`;
+    const hit = this.textWidthCache.get(key);
+    if (hit !== undefined) {
+      return hit;
+    }
+    if (state.lastFont !== font) {
+      ctx.font = font;
+      state.lastFont = font;
+    }
+    const w = ctx.measureText(text).width;
+    if (this.textWidthCache.size >= TEXT_WIDTH_CACHE_MAX) {
+      const oldest = this.textWidthCache.keys().next().value;
+      if (oldest !== undefined) this.textWidthCache.delete(oldest);
+    }
+    this.textWidthCache.set(key, w);
+    return w;
+  }
+
+  private wrapTextToLinesCached(
+    ctx: Canvas2DContextLike,
+    raw: string,
+    maxWidth: number,
+    font: string,
+    state: TextPaintState,
+  ): readonly string[] {
+    const key = `${font}\0${Math.round(maxWidth * 2)}\0${raw}`;
+    const hit = this.wrappedLinesCache.get(key);
+    if (hit !== undefined) {
+      return hit;
+    }
+
+    const paragraphs = raw.split(/\r?\n/);
+    const lines: string[] = [];
+
+    for (const para of paragraphs) {
+      if (para.length === 0) {
+        lines.push('');
+        continue;
+      }
+      const words = para.split(/(\s+)/);
+      let current = '';
+      for (const token of words) {
+        const candidate = current + token;
+        if (current.length > 0 && this.measureTextCached(ctx, font, candidate, state) > maxWidth) {
+          lines.push(current.trimEnd());
+          current = token.trimStart();
+        } else {
+          current = candidate;
+        }
+      }
+      if (current.length > 0) {
+        lines.push(current);
+      }
+    }
+
+    const result = lines.length > 0 ? lines : [''];
+    if (this.wrappedLinesCache.size >= WRAPPED_LINES_CACHE_MAX) {
+      const oldest = this.wrappedLinesCache.keys().next().value;
+      if (oldest !== undefined) this.wrappedLinesCache.delete(oldest);
+    }
+    this.wrappedLinesCache.set(key, result);
+    return result;
+  }
+
   private paintClippedCellText(
+    ctx: Canvas2DContextLike,
     cell: Rsf1CellCmd,
-    look:
-      | NonNullable<ReturnType<PluginRegistry['resolveCellLook']>>
-      | undefined,
+    look: NonNullable<ReturnType<PluginRegistry['resolveCellLook']>> | undefined,
     basePadX: number,
     font: CellFont,
+    state: TextPaintState,
     occupiedContentBoxes?: ContentOcclusionBox[],
   ): void {
-    const ctx = this.ctx;
     const decoratorIndent = Math.max(0, look?.textIndentLeft ?? 0);
     const styleIndent = cell.indentLevel * 10;
     const filterRightPad = cell.hasFilterBtn ? 22 : 0;
@@ -1052,9 +3224,9 @@ export class CanvasViewportRenderer {
     const fgColor =
       look?.textColor !== undefined
         ? typeof look.textColor === 'number'
-          ? argbToRgba(look.textColor)
+          ? cachedArgbToRgba(look.textColor)
           : look.textColor
-        : argbToRgba(cell.fgArgb);
+        : cachedArgbToRgba(cell.fgArgb);
 
     const isBold = cell.bold || Boolean(look?.addFontStyles?.bold);
     const isItalic = cell.italic || Boolean(look?.addFontStyles?.italic);
@@ -1067,45 +3239,125 @@ export class CanvasViewportRenderer {
     const family = font.family ? `"${font.family}", ` : '';
     const weight = isBold ? '600' : '400';
     const italicPrefix = isItalic ? 'italic ' : '';
+    const uiFont = `${italicPrefix}${weight} ${fontSizePx}px ${family}${UI_FONT_STACK}`;
+    let cjkFont: string | null = null;
 
-    ctx.save();
-    ctx.beginPath();
-    ctx.rect(
-      cell.xPx + 1,
-      cell.yPx + 1,
-      Math.max(0, cell.wPx - 2 - filterRightPad),
-      Math.max(0, cell.hPx - 2),
-    );
-    ctx.clip();
+    // When wrap is disabled, replace embedded newlines with spaces so Canvas never draws tofu/control glyphs.
+    let lines: readonly string[];
+    if (cell.wrap) {
+      lines = this.wrapTextToLinesCached(ctx, cell.text, boxW, uiFont, state);
+    } else {
+      const rawText = cell.text;
+      const single =
+        rawText.includes('\n') || rawText.includes('\r')
+          ? rawText.replace(/\r?\n|\r/g, ' ')
+          : rawText;
+      lines = [single];
+    }
 
-    ctx.fillStyle = fgColor;
-    ctx.strokeStyle = fgColor;
-    ctx.textBaseline = 'middle';
-    ctx.textAlign = 'left';
-
-    const lines = cell.wrap ? this.wrapTextToLines(cell.text, boxW, `${italicPrefix}${weight} ${fontSizePx}px ${family}${UI_FONT_STACK}`) : [cell.text];
     const totalTextH = lines.length * lineHeightPx;
+    // Adaptive vertical padding: keeps 4px on 30px rows, relaxes down to 1px on 20px rows
+    // so Vietnamese bottom dots (`ệ`, `ộ`, `ạ`) and top stacked marks (`Ấ`, `Ể`) never clip!
+    const vPad = Math.min(4, Math.max(1, (cell.hPx - totalTextH) / 2));
 
     let startCenterY: number;
     if (cell.vAlign === Rsf1VAlign.Top) {
-      startCenterY = cell.yPx + 4 + lineHeightPx / 2;
+      startCenterY = cell.yPx + vPad + lineHeightPx / 2;
     } else if (cell.vAlign === Rsf1VAlign.Bottom) {
-      startCenterY = cell.yPx + cell.hPx - 4 - totalTextH + lineHeightPx / 2;
+      startCenterY = cell.yPx + cell.hPx - vPad - totalTextH + lineHeightPx / 2;
     } else {
       startCenterY = cell.yPx + (cell.hPx - totalTextH) / 2 + lineHeightPx / 2;
     }
 
+    // Fast path for single-line non-CJK cells (95%+ of spreadsheet cells)
+    const isSingleLine = lines.length === 1;
+    let firstRuns: readonly TextRunSegment[] | null = null;
+    let firstLineWidth = 0;
+    let firstRunWidths: number[] | null = null;
+
+    if (isSingleLine) {
+      const line = lines[0]!;
+      firstRuns = splitCjkTextRuns(line);
+      if (firstRuns.length === 1 && !firstRuns[0]!.isCjk) {
+        firstLineWidth = this.measureTextCached(ctx, uiFont, line, state);
+      } else {
+        firstRunWidths = [];
+        for (const run of firstRuns) {
+          const rFont = run.isCjk
+            ? (cjkFont ??= `${italicPrefix}${weight} ${fontSizePx}px ${family}${CJK_FONT_STACK}`)
+            : uiFont;
+          const w = this.measureTextCached(ctx, rFont, run.text, state);
+          firstRunWidths.push(w);
+          firstLineWidth += w;
+        }
+      }
+    }
+
+    // Skip expensive ctx.save()/beginPath()/rect()/clip()/restore() whenever single-line text
+    // fits strictly inside boxW and vertical bounds (major Skia GPU batching boost!).
+    const fitsWithoutClip =
+      isSingleLine &&
+      firstLineWidth <= boxW &&
+      lineHeightPx <= cell.hPx - 2 &&
+      startCenterY - lineHeightPx / 2 >= cell.yPx + 1 - 0.01 &&
+      startCenterY + lineHeightPx / 2 <= cell.yPx + cell.hPx - 1 + 0.01;
+
+    if (state.lastFillStyle !== fgColor) {
+      ctx.fillStyle = fgColor;
+      state.lastFillStyle = fgColor;
+    }
+    if (isSingleLine && firstRuns && firstRuns.length === 1 && !firstRuns[0]!.isCjk) {
+      if (state.lastFont !== uiFont) {
+        ctx.font = uiFont;
+        state.lastFont = uiFont;
+      }
+    }
+
+    let savedFont = state.lastFont;
+    let savedFill = state.lastFillStyle;
+    if (!fitsWithoutClip) {
+      savedFont = state.lastFont;
+      savedFill = state.lastFillStyle;
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(
+        cell.xPx + 1,
+        cell.yPx + 1,
+        Math.max(0, cell.wPx - 2 - filterRightPad),
+        Math.max(0, cell.hPx - 2),
+      );
+      ctx.clip();
+    }
+
+    if (isUnderline || isStrike) {
+      ctx.strokeStyle = fgColor;
+    }
+
     for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
       const line = lines[lineIdx]!;
-      const runs = splitCjkTextRuns(line);
+      let runs: readonly TextRunSegment[];
       let lineWidth = 0;
-      const runWidths: number[] = [];
+      let runWidths: number[] | null = null;
 
-      for (const run of runs) {
-        ctx.font = `${italicPrefix}${weight} ${fontSizePx}px ${family}${run.isCjk ? CJK_FONT_STACK : UI_FONT_STACK}`;
-        const w = ctx.measureText(run.text).width;
-        runWidths.push(w);
-        lineWidth += w;
+      if (lineIdx === 0 && firstRuns !== null) {
+        runs = firstRuns;
+        lineWidth = firstLineWidth;
+        runWidths = firstRunWidths;
+      } else {
+        runs = splitCjkTextRuns(line);
+        if (runs.length === 1 && !runs[0]!.isCjk) {
+          lineWidth = this.measureTextCached(ctx, uiFont, line, state);
+        } else {
+          runWidths = [];
+          for (const run of runs) {
+            const rFont = run.isCjk
+              ? (cjkFont ??= `${italicPrefix}${weight} ${fontSizePx}px ${family}${CJK_FONT_STACK}`)
+              : uiFont;
+            const w = this.measureTextCached(ctx, rFont, run.text, state);
+            runWidths.push(w);
+            lineWidth += w;
+          }
+        }
       }
 
       let drawX = boxX;
@@ -1116,12 +3368,26 @@ export class CanvasViewportRenderer {
       }
 
       const centerY = startCenterY + lineIdx * lineHeightPx;
-      let cursorX = drawX;
-      for (let rIdx = 0; rIdx < runs.length; rIdx++) {
-        const run = runs[rIdx]!;
-        ctx.font = `${italicPrefix}${weight} ${fontSizePx}px ${family}${run.isCjk ? CJK_FONT_STACK : UI_FONT_STACK}`;
-        ctx.fillText(run.text, cursorX, centerY);
-        cursorX += runWidths[rIdx]!;
+      if (runs.length === 1 && !runs[0]!.isCjk) {
+        if (state.lastFont !== uiFont) {
+          ctx.font = uiFont;
+          state.lastFont = uiFont;
+        }
+        ctx.fillText(runs[0]!.text, drawX, centerY);
+      } else {
+        let cursorX = drawX;
+        for (let rIdx = 0; rIdx < runs.length; rIdx++) {
+          const run = runs[rIdx]!;
+          const rFont = run.isCjk
+            ? (cjkFont ??= `${italicPrefix}${weight} ${fontSizePx}px ${family}${CJK_FONT_STACK}`)
+            : uiFont;
+          if (state.lastFont !== rFont) {
+            ctx.font = rFont;
+            state.lastFont = rFont;
+          }
+          ctx.fillText(run.text, cursorX, centerY);
+          cursorX += runWidths![rIdx]!;
+        }
       }
 
       if (occupiedContentBoxes && lineWidth > 0) {
@@ -1155,89 +3421,18 @@ export class CanvasViewportRenderer {
       }
     }
 
-    ctx.restore();
+    if (!fitsWithoutClip) {
+      ctx.restore();
+      state.lastFont = savedFont;
+      state.lastFillStyle = savedFill;
+    }
   }
 
-  private wrapTextToLines(
-    raw: string,
-    maxWidth: number,
-    font: string,
-  ): string[] {
-    const ctx = this.ctx;
-    ctx.font = font;
-    const paragraphs = raw.split(/\r?\n/);
-    const lines: string[] = [];
+  /* ============================================================================
+   * Interactive Widgets & Peer Presence
+   * ============================================================================ */
 
-    for (const para of paragraphs) {
-      if (para.length === 0) {
-        lines.push('');
-        continue;
-      }
-      const words = para.split(/(\s+)/);
-      let current = '';
-      for (const token of words) {
-        const candidate = current + token;
-        if (current.length > 0 && ctx.measureText(candidate).width > maxWidth) {
-          lines.push(current.trimEnd());
-          current = token.trimStart();
-        } else {
-          current = candidate;
-        }
-      }
-      if (current.length > 0) {
-        lines.push(current);
-      }
-    }
-    return lines.length > 0 ? lines : [''];
-  }
-
-  private paintBorderSegment(b: Rsf1BorderSegCmd, dpr: number): void {
-    const ctx = this.ctx;
-    ctx.save();
-    ctx.strokeStyle = argbToRgba(b.colorArgb);
-    ctx.lineWidth = Math.max(1, b.widthPx);
-
-    if (b.lineStyle === Rsf1BorderLineStyle.Dashed) {
-      ctx.setLineDash([4, 2]);
-    } else if (b.lineStyle === Rsf1BorderLineStyle.Dotted || b.lineStyle === Rsf1BorderLineStyle.Hair) {
-      ctx.setLineDash([1.5, 1.5]);
-    } else {
-      ctx.setLineDash([]);
-    }
-
-    const isOddWidth = Math.round(b.widthPx) % 2 === 1;
-    const x1 = isOddWidth ? crispLine(b.x1Px, dpr) : Math.round(b.x1Px);
-    const y1 = isOddWidth ? crispLine(b.y1Px, dpr) : Math.round(b.y1Px);
-    const x2 = isOddWidth ? crispLine(b.x2Px, dpr) : Math.round(b.x2Px);
-    const y2 = isOddWidth ? crispLine(b.y2Px, dpr) : Math.round(b.y2Px);
-
-    if (b.lineStyle === Rsf1BorderLineStyle.Double) {
-      ctx.lineWidth = 1;
-      const isHorizontal = Math.abs(b.y1Px - b.y2Px) < 0.5;
-      ctx.beginPath();
-      if (isHorizontal) {
-        ctx.moveTo(x1, crispLine(b.y1Px - 1, dpr));
-        ctx.lineTo(x2, crispLine(b.y2Px - 1, dpr));
-        ctx.moveTo(x1, crispLine(b.y1Px + 1, dpr));
-        ctx.lineTo(x2, crispLine(b.y2Px + 1, dpr));
-      } else {
-        ctx.moveTo(crispLine(b.x1Px - 1, dpr), y1);
-        ctx.lineTo(crispLine(b.x2Px - 1, dpr), y2);
-        ctx.moveTo(crispLine(b.x1Px + 1, dpr), y1);
-        ctx.lineTo(crispLine(b.x2Px + 1, dpr), y2);
-      }
-      ctx.stroke();
-    } else {
-      ctx.beginPath();
-      ctx.moveTo(x1, y1);
-      ctx.lineTo(x2, y2);
-      ctx.stroke();
-    }
-    ctx.restore();
-  }
-
-  private paintCellCheckbox(ov: Rsf1OverlayCmd, dpr: number): void {
-    const ctx = this.ctx;
+  private paintCellCheckbox(ctx: Canvas2DContextLike, ov: Rsf1OverlayCmd, dpr: number): void {
     const tokens = this.tokens;
     const checked = (ov.flags & Rsf1CheckboxOverlayFlags.Checked) !== 0;
     const boxSize = 16;
@@ -1245,7 +3440,7 @@ export class CanvasViewportRenderer {
     const by = Math.round(ov.yPx + (ov.hPx - boxSize) / 2);
 
     ctx.save();
-    this.traceRoundedRect(bx + 0.5 / dpr, by + 0.5 / dpr, boxSize - 1, boxSize - 1, 4);
+    this.traceRoundedRect(ctx, crispLine(bx, dpr), crispLine(by, dpr), boxSize - 1, boxSize - 1, 4);
     if (checked) {
       ctx.fillStyle = tokens.accentStrong;
       ctx.fill();
@@ -1268,8 +3463,7 @@ export class CanvasViewportRenderer {
     ctx.restore();
   }
 
-  private paintFilterButton(ov: Rsf1OverlayCmd, dpr: number): void {
-    const ctx = this.ctx;
+  private paintFilterButton(ctx: Canvas2DContextLike, ov: Rsf1OverlayCmd, dpr: number): void {
     const tokens = this.tokens;
     const isActive = (ov.flags & Rsf1FilterOverlayFlags.ActiveFilter) !== 0;
     const sortAsc = (ov.flags & Rsf1FilterOverlayFlags.SortAsc) !== 0;
@@ -1277,6 +3471,7 @@ export class CanvasViewportRenderer {
 
     ctx.save();
     this.traceRoundedRect(
+      ctx,
       crispLine(ov.xPx, dpr),
       crispLine(ov.yPx, dpr),
       ov.wPx - 1,
@@ -1286,25 +3481,25 @@ export class CanvasViewportRenderer {
     ctx.fillStyle = isActive || sortAsc || sortDesc ? tokens.selectedHeaderBg : tokens.headerBg;
     ctx.fill();
     ctx.strokeStyle = isActive ? tokens.accent : tokens.borderStrong;
-    ctx.lineWidth = 1;
+    ctx.lineWidth = crispHairlineWidth(dpr);
     ctx.stroke();
 
-    // Draw crisp funnel icon scaled from ICONS.filter geometry
+    // Draw crisp funnel icon using hoisted module-level Path2D cache
     const cx = ov.xPx + ov.wPx / 2;
     const cy = ov.yPx + ov.hPx / 2;
     ctx.strokeStyle = isActive || sortAsc || sortDesc ? tokens.accentText : tokens.labelText;
     ctx.lineWidth = 1.4;
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
-    ctx.beginPath();
-    if (typeof Path2D !== 'undefined') {
+    const filterPath = getFilterIconPath();
+    if (filterPath) {
       ctx.save();
       ctx.translate(ov.xPx + 3, ov.yPx + 3);
       ctx.scale(12 / 24, 12 / 24);
-      const p = new Path2D(ICONS.filter);
-      (ctx as unknown as CanvasRenderingContext2D).stroke(p);
+      (ctx as unknown as CanvasRenderingContext2D).stroke(filterPath);
       ctx.restore();
     } else {
+      ctx.beginPath();
       ctx.moveTo(cx - 4.5, cy - 3.5);
       ctx.lineTo(cx + 4.5, cy - 3.5);
       ctx.lineTo(cx + 1.2, cy + 0.5);
@@ -1318,11 +3513,11 @@ export class CanvasViewportRenderer {
   }
 
   private paintPeerPresence(
+    ctx: Canvas2DContextLike,
     ov: Rsf1OverlayCmd,
     clipRect: PaneClipRect,
-    occupiedContentBoxes: readonly ContentOcclusionBox[],
+    occupiedContentBoxes: ContentOcclusionBox[] | undefined,
   ): void {
-    const ctx = this.ctx;
     const tokens = this.tokens;
     const slot = ov.flags & Rsf1PeerOverlayFlags.ColorSlotMask;
     const peerColor = getPeerPresenceColor(slot);
@@ -1339,8 +3534,8 @@ export class CanvasViewportRenderer {
       Math.max(0, ov.hPx - 2),
     );
 
-    // Collision-aware Compact Name Pill: 15px tall, 5px horizontal pad, 11px/600 UI font.
-    // Picks a corner/edge slot that avoids covering text in the cell above or Row 0!
+    // Collision-aware Name Pill: 18px tall, 6px horizontal pad, 11px/600 UI font (docs/DESIGN.md §3.5)
+    // Ensures stacked Vietnamese diacritics (`Ấ`, `Ể`, `Nguyễn Đức Quý`) never clip or crowd.
     const intersectsClip =
       ov.xPx < clipRect.x + clipRect.w &&
       ov.xPx + ov.wPx > clipRect.x &&
@@ -1352,11 +3547,16 @@ export class CanvasViewportRenderer {
       (ov.flags & Rsf1PeerOverlayFlags.ShowNameTag) !== 0 &&
       ov.label.length > 0
     ) {
-      ctx.font = `600 11px ${UI_FONT_STACK}`;
+      const pillFont = `600 11px ${UI_FONT_STACK}`;
+      const pillState: TextPaintState = { lastFont: '', lastFillStyle: '' };
       const labelText = ov.label.length > 24 ? `${ov.label.slice(0, 23)}…` : ov.label;
-      const textW = ctx.measureText(labelText).width;
-      const tagW = Math.min(Math.max(16, clipRect.w - 2), Math.ceil(textW + 10));
-      const tagH = 15;
+      const textW = this.measureTextCached(ctx, pillFont, labelText, pillState);
+      if (pillState.lastFont !== pillFont) {
+        ctx.font = pillFont;
+      }
+      const tagPadX = 6;
+      const tagH = 18;
+      const tagW = Math.min(Math.max(16, clipRect.w - 2), Math.ceil(textW + tagPadX * 2));
 
       const minX = clipRect.x;
       const maxX = Math.max(clipRect.x, clipRect.x + clipRect.w - tagW);
@@ -1371,20 +3571,7 @@ export class CanvasViewportRenderer {
         readonly r: readonly [number, number, number, number];
       }[] = [];
 
-      // 1. Straddle top-right / top-left along the 15px text-free inter-row corridor (`ov.yPx - 8 .. ov.yPx + 7`)
-      if (ov.yPx - 8 >= clipRect.y) {
-        candidates.push({
-          x: clampX(ov.xPx + ov.wPx - tagW - 2),
-          y: clampY(ov.yPx - 8),
-          r: [4, 4, 4, 4],
-        });
-        candidates.push({
-          x: clampX(ov.xPx + 2),
-          y: clampY(ov.yPx - 8),
-          r: [4, 4, 4, 4],
-        });
-      }
-      // 2. Classic docked above-left / above-right when cell above is blank
+      // 1. Classic docked above-left / above-right when cell above is blank (`4-4-4-0` per docs/DESIGN.md §3.5)
       if (ov.yPx - tagH >= clipRect.y) {
         candidates.push({
           x: clampX(ov.xPx),
@@ -1397,29 +3584,42 @@ export class CanvasViewportRenderer {
           r: [4, 4, 0, 4],
         });
       }
+      // 2. Straddle top-right / top-left along inter-row corridor
+      if (ov.yPx - 8 >= clipRect.y) {
+        candidates.push({
+          x: clampX(ov.xPx + ov.wPx - tagW - 2),
+          y: clampY(ov.yPx - 8),
+          r: [4, 4, 4, 4],
+        });
+        candidates.push({
+          x: clampX(ov.xPx + 2),
+          y: clampY(ov.yPx - 8),
+          r: [4, 4, 4, 4],
+        });
+      }
       // 3. Inside top-right / bottom-right (protects Row 0 left-aligned header/data text!)
       candidates.push({
         x: clampX(ov.xPx + ov.wPx - tagW - 2),
         y: clampY(ov.yPx + 2),
         r: [3, 3, 3, 3],
       });
-      if (ov.hPx >= tagH + 6) {
+      if (ov.hPx >= tagH + 4) {
         candidates.push({
           x: clampX(ov.xPx + ov.wPx - tagW - 2),
           y: clampY(ov.yPx + ov.hPx - tagH - 2),
           r: [3, 3, 3, 3],
         });
       }
-      // 4. Straddle bottom-right / bottom-left below peer box
-      if (ov.yPx + ov.hPx + tagH - 7 <= clipRect.y + clipRect.h) {
+      // 4. Below peer box (straddle bottom-right / bottom-left)
+      if (ov.yPx + ov.hPx + tagH - 8 <= clipRect.y + clipRect.h) {
         candidates.push({
           x: clampX(ov.xPx + ov.wPx - tagW - 2),
-          y: clampY(ov.yPx + ov.hPx - 7),
+          y: clampY(ov.yPx + ov.hPx - 8),
           r: [4, 4, 4, 4],
         });
         candidates.push({
           x: clampX(ov.xPx + 2),
-          y: clampY(ov.yPx + ov.hPx - 7),
+          y: clampY(ov.yPx + ov.hPx - 8),
           r: [4, 4, 4, 4],
         });
       }
@@ -1430,11 +3630,12 @@ export class CanvasViewportRenderer {
         r: [3, 3, 3, 3],
       });
 
+      const boxes = occupiedContentBoxes ?? [];
       const scoreOverlap = (tx: number, ty: number): number => {
         const tx2 = tx + tagW;
         const ty2 = ty + tagH;
         let area = 0;
-        for (const box of occupiedContentBoxes) {
+        for (const box of boxes) {
           const ix = Math.min(tx2, box.x2) - Math.max(tx, box.x1);
           if (ix <= 0) continue;
           const iy = Math.min(ty2, box.y2) - Math.max(ty, box.y1);
@@ -1460,74 +3661,449 @@ export class CanvasViewportRenderer {
       }
 
       const [tl, tr, br, bl] = chosen.r;
-      this.traceRoundedRect4(chosen.x, chosen.y, tagW, tagH, tl, tr, br, bl);
+      this.traceRoundedRect4(ctx, chosen.x, chosen.y, tagW, tagH, tl, tr, br, bl);
       ctx.fillStyle = peerColor.tagFill;
       ctx.fill();
 
       ctx.fillStyle = peerColor.tagText;
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
-      ctx.fillText(labelText, chosen.x + 5, chosen.y + tagH / 2 + 0.5);
-      // Record this tag in occupiedContentBoxes so a second peer nearby won't stack directly over it!
-      (occupiedContentBoxes as ContentOcclusionBox[]).push({
-        x1: chosen.x,
-        y1: chosen.y,
-        x2: chosen.x + tagW,
-        y2: chosen.y + tagH,
-      });
+      ctx.fillText(labelText, chosen.x + tagPadX, chosen.y + tagH / 2 + 0.5);
+
+      if (occupiedContentBoxes) {
+        occupiedContentBoxes.push({
+          x1: chosen.x,
+          y1: chosen.y,
+          x2: chosen.x + tagW,
+          y2: chosen.y + tagH,
+        });
+      }
     }
     ctx.restore();
+  }
+
+  /* ============================================================================
+   * Cached Header Axis Layout, Headers, Frozen Shadow & Floating Scrollbars
+   * ============================================================================ */
+
+  private getVisibleAxes(
+    sheetIdx: number,
+    contentVersion: number,
+    metrics: SheetLayoutMetrics,
+    frozenX: number,
+    frozenY: number,
+    vw: number,
+    vh: number,
+  ): { readonly colAxis: VisibleAxisCache; readonly rowAxis: VisibleAxisCache } {
+    const colKey = `${contentVersion}|${sheetIdx}|${this.scrollX}|${vw}|${metrics.frozenCols}|${metrics.frozenWidthPx}|${metrics.colCount}`;
+    const rowKey = `${contentVersion}|${sheetIdx}|${this.scrollY}|${vh}|${metrics.frozenRows}|${metrics.frozenHeightPx}|${metrics.rowCount}`;
+    const colHit = contentVersion >= 0 && this.colAxisCache !== null && this.colAxisCache.key === colKey;
+    const rowHit = contentVersion >= 0 && this.rowAxisCache !== null && this.rowAxisCache.key === rowKey;
+    if (colHit && rowHit) {
+      return { colAxis: this.colAxisCache!, rowAxis: this.rowAxisCache! };
+    }
+
+    // 1-call batched WASM fast path: reduces ~158 per-cell FFI crossings during scrolling down to 1!
+    if (typeof this.backend.getVisibleAxisLayout === 'function') {
+      const flat = this.backend.getVisibleAxisLayout(
+        sheetIdx,
+        this.scrollX,
+        this.scrollY,
+        vw,
+        vh,
+      );
+      if (flat && flat.length >= 4) {
+        const frozenC = Math.trunc(flat[0]!);
+        const scrollC = Math.trunc(flat[1]!);
+        const frozenR = Math.trunc(flat[2]!);
+        const scrollR = Math.trunc(flat[3]!);
+        const countsValid =
+          Number.isFinite(frozenC) &&
+          Number.isFinite(scrollC) &&
+          Number.isFinite(frozenR) &&
+          Number.isFinite(scrollR) &&
+          frozenC >= 0 &&
+          scrollC >= 0 &&
+          frozenR >= 0 &&
+          scrollR >= 0;
+        const expectedLen = 4 + 3 * (frozenC + scrollC + frozenR + scrollR);
+        if (countsValid && flat.length >= expectedLen) {
+          let p = 4;
+          const colFrozen: VisibleAxisEntry[] = new Array(frozenC);
+          for (let i = 0; i < frozenC; i++) {
+            const index = flat[p++]!;
+            const offsetPx = flat[p++]!;
+            const sizePx = flat[p++]!;
+            colFrozen[i] = { index, offsetPx, sizePx, label: colIndexToLetters(index) };
+          }
+          const colScrollable: VisibleAxisEntry[] = new Array(scrollC);
+          for (let i = 0; i < scrollC; i++) {
+            const index = flat[p++]!;
+            const offsetPx = flat[p++]!;
+            const sizePx = flat[p++]!;
+            colScrollable[i] = { index, offsetPx, sizePx, label: colIndexToLetters(index) };
+          }
+          const rowFrozen: VisibleAxisEntry[] = new Array(frozenR);
+          for (let i = 0; i < frozenR; i++) {
+            const index = flat[p++]!;
+            const offsetPx = flat[p++]!;
+            const sizePx = flat[p++]!;
+            rowFrozen[i] = { index, offsetPx, sizePx, label: String(index + 1) };
+          }
+          const rowScrollable: VisibleAxisEntry[] = new Array(scrollR);
+          for (let i = 0; i < scrollR; i++) {
+            const index = flat[p++]!;
+            const offsetPx = flat[p++]!;
+            const sizePx = flat[p++]!;
+            rowScrollable[i] = { index, offsetPx, sizePx, label: String(index + 1) };
+          }
+          const colAxis: VisibleAxisCache = {
+            key: colKey,
+            frozen: colFrozen,
+            scrollable: colScrollable,
+          };
+          const rowAxis: VisibleAxisCache = {
+            key: rowKey,
+            frozen: rowFrozen,
+            scrollable: rowScrollable,
+          };
+          if (contentVersion >= 0) {
+            this.colAxisCache = colAxis;
+            this.rowAxisCache = rowAxis;
+          }
+          return { colAxis, rowAxis };
+        }
+      }
+    }
+
+    const colAxis = colHit
+      ? this.colAxisCache!
+      : this.getVisibleColAxis(sheetIdx, contentVersion, metrics, frozenX, vw);
+    const rowAxis = rowHit
+      ? this.rowAxisCache!
+      : this.getVisibleRowAxis(sheetIdx, contentVersion, metrics, frozenY, vh);
+    return { colAxis, rowAxis };
+  }
+
+  private getVisibleColAxis(
+    sheetIdx: number,
+    contentVersion: number,
+    metrics: SheetLayoutMetrics,
+    frozenX: number,
+    vw: number,
+  ): VisibleAxisCache {
+    const key = `${contentVersion}|${sheetIdx}|${this.scrollX}|${vw}|${metrics.frozenCols}|${metrics.frozenWidthPx}|${metrics.colCount}`;
+    if (contentVersion >= 0 && this.colAxisCache && this.colAxisCache.key === key) {
+      return this.colAxisCache;
+    }
+
+    const frozen: VisibleAxisEntry[] = [];
+    if (metrics.frozenCols > 0) {
+      for (let c = 0; c < metrics.frozenCols; c++) {
+        if (this.backend.isColHidden(sheetIdx, c)) continue;
+        const sizePx = this.backend.getColWidthPx(sheetIdx, c);
+        if (sizePx <= 0) continue;
+        frozen.push({
+          index: c,
+          offsetPx: this.backend.getColOffsetPx(sheetIdx, c),
+          sizePx,
+          label: colIndexToLetters(c),
+        });
+      }
+    }
+
+    const scrollable: VisibleAxisEntry[] = [];
+    if (vw > frozenX && metrics.colCount > metrics.frozenCols) {
+      const firstScrollCol = Math.max(
+        metrics.frozenCols,
+        this.backend.colAtContentX(sheetIdx, metrics.frozenWidthPx + this.scrollX).col,
+      );
+      const lastScrollCol = Math.min(
+        metrics.colCount - 1,
+        this.backend.colAtContentX(sheetIdx, metrics.frozenWidthPx + this.scrollX + (vw - frozenX) + 120).col,
+      );
+      for (let c = firstScrollCol; c <= lastScrollCol; c++) {
+        if (this.backend.isColHidden(sheetIdx, c)) continue;
+        const sizePx = this.backend.getColWidthPx(sheetIdx, c);
+        if (sizePx <= 0) continue;
+        scrollable.push({
+          index: c,
+          offsetPx: this.backend.getColOffsetPx(sheetIdx, c),
+          sizePx,
+          label: colIndexToLetters(c),
+        });
+      }
+    }
+
+    const cache: VisibleAxisCache = { key, frozen, scrollable };
+    if (contentVersion >= 0) {
+      this.colAxisCache = cache;
+    }
+    return cache;
+  }
+
+  private getVisibleRowAxis(
+    sheetIdx: number,
+    contentVersion: number,
+    metrics: SheetLayoutMetrics,
+    frozenY: number,
+    vh: number,
+  ): VisibleAxisCache {
+    const key = `${contentVersion}|${sheetIdx}|${this.scrollY}|${vh}|${metrics.frozenRows}|${metrics.frozenHeightPx}|${metrics.rowCount}`;
+    if (contentVersion >= 0 && this.rowAxisCache && this.rowAxisCache.key === key) {
+      return this.rowAxisCache;
+    }
+
+    const frozen: VisibleAxisEntry[] = [];
+    if (metrics.frozenRows > 0) {
+      for (let r = 0; r < metrics.frozenRows; r++) {
+        if (this.backend.isRowHidden(sheetIdx, r)) continue;
+        const sizePx = this.backend.getRowHeightPx(sheetIdx, r);
+        if (sizePx <= 0) continue;
+        frozen.push({
+          index: r,
+          offsetPx: this.backend.getRowOffsetPx(sheetIdx, r),
+          sizePx,
+          label: String(r + 1),
+        });
+      }
+    }
+
+    const scrollable: VisibleAxisEntry[] = [];
+    if (vh > frozenY && metrics.rowCount > metrics.frozenRows) {
+      const firstScrollRow = Math.max(
+        metrics.frozenRows,
+        this.backend.rowAtContentY(sheetIdx, metrics.frozenHeightPx + this.scrollY).row,
+      );
+      const lastScrollRow = Math.min(
+        metrics.rowCount - 1,
+        this.backend.rowAtContentY(sheetIdx, metrics.frozenHeightPx + this.scrollY + (vh - frozenY) + 30).row,
+      );
+      for (let r = firstScrollRow; r <= lastScrollRow; r++) {
+        if (this.backend.isRowHidden(sheetIdx, r)) continue;
+        const sizePx = this.backend.getRowHeightPx(sheetIdx, r);
+        if (sizePx <= 0) continue;
+        scrollable.push({
+          index: r,
+          offsetPx: this.backend.getRowOffsetPx(sheetIdx, r),
+          sizePx,
+          label: String(r + 1),
+        });
+      }
+    }
+
+    const cache: VisibleAxisCache = { key, frozen, scrollable };
+    if (contentVersion >= 0) {
+      this.rowAxisCache = cache;
+    }
+    return cache;
+  }
+
+  private lookupAxisIndex(
+    axis: VisibleAxisCache,
+    contentCoord: number,
+    isFrozenAxis: boolean,
+  ): number | null {
+    const entries = isFrozenAxis ? axis.frozen : axis.scrollable;
+    if (entries.length === 0) return null;
+    let lo = 0;
+    let hi = entries.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      const e = entries[mid]!;
+      if (contentCoord < e.offsetPx) {
+        hi = mid - 1;
+      } else if (contentCoord >= e.offsetPx + e.sizePx) {
+        lo = mid + 1;
+      } else {
+        return e.index;
+      }
+    }
+    return null;
   }
 
   private collectSelectedHeaderAxes(
     sheetIdx: number,
     metrics: SheetLayoutMetrics,
+    overlayState: BackendOverlayState | null,
     overlaysByPane: ReadonlyMap<number, readonly Rsf1OverlayCmd[]>,
+    colAxis: VisibleAxisCache,
+    rowAxis: VisibleAxisCache,
     selectedRows: Set<number>,
     selectedCols: Set<number>,
   ): void {
+    const addRange = (r: CellRange): void => {
+      const norm = normalizeRange(r);
+      for (const e of rowAxis.frozen) {
+        if (e.index >= norm.startRow && e.index <= norm.endRow) {
+          selectedRows.add(e.index);
+        }
+      }
+      for (const e of rowAxis.scrollable) {
+        if (e.index >= norm.startRow && e.index <= norm.endRow) {
+          selectedRows.add(e.index);
+        }
+      }
+      for (const e of colAxis.frozen) {
+        if (e.index >= norm.startCol && e.index <= norm.endCol) {
+          selectedCols.add(e.index);
+        }
+      }
+      for (const e of colAxis.scrollable) {
+        if (e.index >= norm.startCol && e.index <= norm.endCol) {
+          selectedCols.add(e.index);
+        }
+      }
+    };
+
+    // Fast path: derive selected headers directly from logical selection state (0 WASM FFI calls, O(visible) up to row 1,048,575!)
+    if (overlayState?.selection) {
+      const sel = overlayState.selection;
+      if (sel.primaryRange) addRange(sel.primaryRange);
+      for (const ex of sel.extraRanges) addRange(ex);
+      if (sel.activeCell) {
+        const activeMerge = this.backend.getMergedRegionAt(
+          sheetIdx,
+          sel.activeCell.row,
+          sel.activeCell.col,
+        );
+        if (activeMerge) {
+          addRange(activeMerge);
+        } else {
+          selectedRows.add(sel.activeCell.row);
+          selectedCols.add(sel.activeCell.col);
+        }
+      }
+      return;
+    }
+
     const headerW = metrics.rowHeaderWidthPx;
     const headerH = metrics.colHeaderHeightPx;
 
     for (const [paneId, list] of overlaysByPane.entries()) {
-      const offX =
-        paneId === Rsf1PaneId.TopRight || paneId === Rsf1PaneId.BottomRight ? this.scrollX : 0;
-      const offY =
-        paneId === Rsf1PaneId.BottomLeft || paneId === Rsf1PaneId.BottomRight ? this.scrollY : 0;
+      const isScrollX = paneId === Rsf1PaneId.TopRight || paneId === Rsf1PaneId.BottomRight;
+      const isScrollY = paneId === Rsf1PaneId.BottomLeft || paneId === Rsf1PaneId.BottomRight;
+      const offX = isScrollX ? this.scrollX : 0;
+      const offY = isScrollY ? this.scrollY : 0;
 
       for (const ov of list) {
         if (ov.kind !== Rsf1OverlayKind.Selection && ov.kind !== Rsf1OverlayKind.ActiveCell) {
           continue;
         }
-        const contentX1 = ov.xPx - headerW + offX + 1;
-        const contentX2 = ov.xPx + ov.wPx - headerW + offX - 1;
-        const contentY1 = ov.yPx - headerH + offY + 1;
-        const contentY2 = ov.yPx + ov.hPx - headerH + offY - 1;
+        const contentX1 = Math.max(0, ov.xPx - headerW + offX + 1);
+        const contentX2 = Math.max(0, ov.xPx + ov.wPx - headerW + offX - 1);
+        const contentY1 = Math.max(0, ov.yPx - headerH + offY + 1);
+        const contentY2 = Math.max(0, ov.yPx + ov.hPx - headerH + offY - 1);
 
-        const c1 = this.backend.colAtContentX(sheetIdx, Math.max(0, contentX1)).col;
-        const c2 = this.backend.colAtContentX(sheetIdx, Math.max(0, contentX2)).col;
-        const r1 = this.backend.rowAtContentY(sheetIdx, Math.max(0, contentY1)).row;
-        const r2 = this.backend.rowAtContentY(sheetIdx, Math.max(0, contentY2)).row;
+        const c1 =
+          this.lookupAxisIndex(colAxis, contentX1, !isScrollX) ??
+          this.backend.colAtContentX(sheetIdx, contentX1).col;
+        const c2 =
+          this.lookupAxisIndex(colAxis, contentX2, !isScrollX) ??
+          this.backend.colAtContentX(sheetIdx, contentX2).col;
+        const r1 =
+          this.lookupAxisIndex(rowAxis, contentY1, !isScrollY) ??
+          this.backend.rowAtContentY(sheetIdx, contentY1).row;
+        const r2 =
+          this.lookupAxisIndex(rowAxis, contentY2, !isScrollY) ??
+          this.backend.rowAtContentY(sheetIdx, contentY2).row;
 
-        const range: CellRange = normalizeRange({
+        addRange({
           startRow: r1,
           startCol: c1,
           endRow: r2,
           endCol: c2,
         });
-        for (let r = range.startRow; r <= Math.min(range.endRow, range.startRow + 300); r++) {
-          selectedRows.add(r);
-        }
-        for (let c = range.startCol; c <= Math.min(range.endCol, range.startCol + 150); c++) {
-          selectedCols.add(c);
-        }
       }
     }
   }
 
-  private paintHeadersAndCorner(
+  private paintChromeOverlays(
     metrics: SheetLayoutMetrics,
     sheetIdx: number,
+    contentVersion: number,
+    overlayState: BackendOverlayState | null,
+    dynamicOverlaysByPane: ReadonlyMap<number, readonly Rsf1OverlayCmd[]>,
+    vw: number,
+    vh: number,
+    frozenX: number,
+    frozenY: number,
+    tableMode: boolean,
+    showFrozenRowShadow: boolean,
+    showFrozenColShadow: boolean,
+    dpr: number,
+  ): void {
+    const ctx = this.ctx;
+    const tokens = this.tokens;
+    const headerW = metrics.rowHeaderWidthPx;
+    const headerH = metrics.colHeaderHeightPx;
+
+    const { colAxis, rowAxis } = this.getVisibleAxes(
+      sheetIdx,
+      contentVersion,
+      metrics,
+      frozenX,
+      frozenY,
+      vw,
+      vh,
+    );
+
+    const selectedRows = new Set<number>();
+    const selectedCols = new Set<number>();
+    this.collectSelectedHeaderAxes(
+      sheetIdx,
+      metrics,
+      overlayState,
+      dynamicOverlaysByPane,
+      colAxis,
+      rowAxis,
+      selectedRows,
+      selectedCols,
+    );
+
+    // 3. Column Headers, Row Headers & Lead Corner
+    this.paintHeadersAndCorner(
+      metrics,
+      colAxis,
+      rowAxis,
+      vw,
+      vh,
+      frozenX,
+      frozenY,
+      tableMode,
+      selectedRows,
+      selectedCols,
+      dpr,
+    );
+
+    // 4. Soft 6px FrozenEdgeShadow (ONLY when scrolled past freeze split — docs/DESIGN.md §3.3)
+    const contentRight = Math.min(vw, headerW + metrics.totalContentWidthPx - this.scrollX);
+    const contentBottom = Math.min(vh, headerH + metrics.totalContentHeightPx - this.scrollY);
+
+    if (showFrozenColShadow && frozenX > headerW && contentBottom > headerH) {
+      const grad = ctx.createLinearGradient(frozenX, 0, frozenX + 6, 0);
+      grad.addColorStop(0, tokens.frozenShadow);
+      grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = grad;
+      ctx.fillRect(frozenX, headerH, 6, Math.max(0, contentBottom - headerH));
+    }
+
+    if (showFrozenRowShadow && frozenY > headerH && contentRight > headerW) {
+      const grad = ctx.createLinearGradient(0, frozenY, 0, frozenY + 6);
+      grad.addColorStop(0, tokens.frozenShadow);
+      grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = grad;
+      ctx.fillRect(headerW, frozenY, Math.max(0, contentRight - headerW), 6);
+    }
+
+    // 5. Floating 6px rounded 3px scrollbars (3px inset from edge — docs/DESIGN.md §3.3)
+    this.paintFloatingScrollbars(metrics, vw, vh, frozenX, frozenY);
+  }
+
+  private paintHeadersAndCorner(
+    metrics: SheetLayoutMetrics,
+    colAxis: VisibleAxisCache,
+    rowAxis: VisibleAxisCache,
     vw: number,
     vh: number,
     frozenX: number,
@@ -1541,139 +4117,123 @@ export class CanvasViewportRenderer {
     const tokens = this.tokens;
     const headerW = metrics.rowHeaderWidthPx;
     const headerH = metrics.colHeaderHeightPx;
+    const hairlineW = crispHairlineWidth(dpr);
 
-    // Header surface backgrounds
+    // Header surface backgrounds (+2 logical px pad eliminates HiDPI 1.25x 1px right/bottom seam)
     ctx.fillStyle = tokens.headerBg;
-    ctx.fillRect(0, 0, vw, headerH);
-    ctx.fillRect(0, 0, headerW, vh);
+    ctx.fillRect(0, 0, vw + 2, headerH);
+    ctx.fillRect(0, 0, headerW, vh + 2);
 
-    // 1. Column Headers (Frozen left + Scrollable right)
-    const drawColHeaderRange = (
-      cStart: number,
-      cEnd: number,
+    // 1. Column Headers (Frozen left + Scrollable right) — batched divider stroke!
+    const drawColEntries = (
+      entries: readonly VisibleAxisEntry[],
       scrollOffX: number,
       clipX: number,
       clipW: number,
     ): void => {
-      if (clipW <= 0 || cStart > cEnd) return;
+      if (clipW <= 0 || entries.length === 0) return;
       ctx.save();
       ctx.beginPath();
       ctx.rect(clipX, 0, clipW, headerH);
       ctx.clip();
 
-      ctx.font = `600 12px ${UI_FONT_STACK}`;
-      ctx.textBaseline = 'middle';
-
-      for (let c = cStart; c <= cEnd; c++) {
-        if (this.backend.isColHidden(sheetIdx, c)) continue;
-        const w = this.backend.getColWidthPx(sheetIdx, c);
-        if (w <= 0) continue;
-        const x = headerW + this.backend.getColOffsetPx(sheetIdx, c) - scrollOffX;
-        if (x + w < clipX || x > clipX + clipW) continue;
-
-        const isSel = selectedCols.has(c);
-        if (isSel) {
+      // Pass 1: Selected fills + divider lines batched into one path
+      ctx.strokeStyle = tokens.headBorder;
+      ctx.lineWidth = hairlineW;
+      ctx.setLineDash([]);
+      ctx.beginPath();
+      for (const e of entries) {
+        const x = headerW + e.offsetPx - scrollOffX;
+        if (x + e.sizePx < clipX || x > clipX + clipW) continue;
+        if (selectedCols.has(e.index)) {
           ctx.fillStyle = tokens.selectedHeaderBg;
-          ctx.fillRect(x, 0, w, headerH);
-          // 2px accent bar along bottom inner edge (docs/DESIGN.md §3.3)
+          ctx.fillRect(x, 0, e.sizePx, headerH);
           ctx.fillStyle = tokens.accent;
-          ctx.fillRect(x, headerH - 2, w, 2);
+          ctx.fillRect(x, headerH - 2, e.sizePx, 2);
         }
-
-        ctx.strokeStyle = tokens.headBorder;
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        const rx = crispLine(x + w, dpr);
+        const rx = crispLine(x + e.sizePx, dpr);
         ctx.moveTo(rx, 0);
         ctx.lineTo(rx, headerH);
-        ctx.stroke();
+      }
+      ctx.stroke();
 
-        ctx.fillStyle = isSel ? tokens.accentText : isTableMode ? tokens.cellText : tokens.headerText;
-        const label = colIndexToLetters(c);
-        if (isTableMode) {
-          ctx.textAlign = 'left';
-          ctx.fillText(label, x + 10, headerH / 2 + 0.5);
-        } else {
-          ctx.textAlign = 'center';
-          ctx.fillText(label, x + w / 2, headerH / 2 + 0.5);
+      // Pass 2: Header text (single font assignment, state-tracked fillStyle)
+      ctx.font = `600 12px ${UI_FONT_STACK}`;
+      ctx.textBaseline = 'middle';
+      ctx.textAlign = isTableMode ? 'left' : 'center';
+      const normalColor = isTableMode ? tokens.cellText : tokens.headerText;
+      let lastColor = '';
+      for (const e of entries) {
+        const x = headerW + e.offsetPx - scrollOffX;
+        if (x + e.sizePx < clipX || x > clipX + clipW) continue;
+        const color = selectedCols.has(e.index) ? tokens.accentText : normalColor;
+        if (color !== lastColor) {
+          ctx.fillStyle = color;
+          lastColor = color;
         }
+        ctx.fillText(e.label, isTableMode ? x + 10 : x + e.sizePx / 2, headerH / 2 + 0.5);
       }
       ctx.restore();
     };
 
-    if (metrics.frozenCols > 0) {
-      drawColHeaderRange(0, metrics.frozenCols - 1, 0, headerW, frozenX - headerW);
+    if (colAxis.frozen.length > 0) {
+      drawColEntries(colAxis.frozen, 0, headerW, frozenX - headerW);
     }
-    const firstScrollCol = Math.max(
-      metrics.frozenCols,
-      this.backend.colAtContentX(sheetIdx, metrics.frozenWidthPx + this.scrollX).col,
-    );
-    const lastScrollCol = Math.min(
-      metrics.colCount - 1,
-      this.backend.colAtContentX(sheetIdx, metrics.frozenWidthPx + this.scrollX + (vw - frozenX) + 120).col,
-    );
-    drawColHeaderRange(firstScrollCol, lastScrollCol, this.scrollX, frozenX, vw - frozenX);
+    drawColEntries(colAxis.scrollable, this.scrollX, frozenX, vw - frozenX);
 
-    // 2. Row Headers (Frozen top + Scrollable bottom)
-    const drawRowHeaderRange = (
-      rStart: number,
-      rEnd: number,
+    // 2. Row Headers (Frozen top + Scrollable bottom) — batched divider stroke!
+    const drawRowEntries = (
+      entries: readonly VisibleAxisEntry[],
       scrollOffY: number,
       clipY: number,
       clipH: number,
     ): void => {
-      if (clipH <= 0 || rStart > rEnd) return;
+      if (clipH <= 0 || entries.length === 0) return;
       ctx.save();
       ctx.beginPath();
       ctx.rect(0, clipY, headerW, clipH);
       ctx.clip();
 
+      ctx.strokeStyle = tokens.headBorder;
+      ctx.lineWidth = hairlineW;
+      ctx.setLineDash([]);
+      ctx.beginPath();
+      for (const e of entries) {
+        const y = headerH + e.offsetPx - scrollOffY;
+        if (y + e.sizePx < clipY || y > clipY + clipH) continue;
+        if (selectedRows.has(e.index)) {
+          ctx.fillStyle = tokens.selectedHeaderBg;
+          ctx.fillRect(0, y, headerW, e.sizePx);
+          ctx.fillStyle = tokens.accent;
+          ctx.fillRect(headerW - 2, y, 2, e.sizePx);
+        }
+        const by = crispLine(y + e.sizePx, dpr);
+        ctx.moveTo(0, by);
+        ctx.lineTo(headerW, by);
+      }
+      ctx.stroke();
+
       ctx.font = `600 11px ${UI_FONT_STACK}`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-
-      for (let r = rStart; r <= rEnd; r++) {
-        if (this.backend.isRowHidden(sheetIdx, r)) continue;
-        const h = this.backend.getRowHeightPx(sheetIdx, r);
-        if (h <= 0) continue;
-        const y = headerH + this.backend.getRowOffsetPx(sheetIdx, r) - scrollOffY;
-        if (y + h < clipY || y > clipY + clipH) continue;
-
-        const isSel = selectedRows.has(r);
-        if (isSel) {
-          ctx.fillStyle = tokens.selectedHeaderBg;
-          ctx.fillRect(0, y, headerW, h);
-          // 2px accent bar along right inner edge
-          ctx.fillStyle = tokens.accent;
-          ctx.fillRect(headerW - 2, y, 2, h);
+      let lastColor = '';
+      for (const e of entries) {
+        const y = headerH + e.offsetPx - scrollOffY;
+        if (y + e.sizePx < clipY || y > clipY + clipH) continue;
+        const color = selectedRows.has(e.index) ? tokens.accentText : tokens.headerText;
+        if (color !== lastColor) {
+          ctx.fillStyle = color;
+          lastColor = color;
         }
-
-        ctx.strokeStyle = tokens.headBorder;
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        const by = crispLine(y + h, dpr);
-        ctx.moveTo(0, by);
-        ctx.lineTo(headerW, by);
-        ctx.stroke();
-
-        ctx.fillStyle = isSel ? tokens.accentText : tokens.headerText;
-        ctx.fillText(String(r + 1), headerW / 2, y + h / 2 + 0.5);
+        ctx.fillText(e.label, headerW / 2, y + e.sizePx / 2 + 0.5);
       }
       ctx.restore();
     };
 
-    if (metrics.frozenRows > 0) {
-      drawRowHeaderRange(0, metrics.frozenRows - 1, 0, headerH, frozenY - headerH);
+    if (rowAxis.frozen.length > 0) {
+      drawRowEntries(rowAxis.frozen, 0, headerH, frozenY - headerH);
     }
-    const firstScrollRow = Math.max(
-      metrics.frozenRows,
-      this.backend.rowAtContentY(sheetIdx, metrics.frozenHeightPx + this.scrollY).row,
-    );
-    const lastScrollRow = Math.min(
-      metrics.rowCount - 1,
-      this.backend.rowAtContentY(sheetIdx, metrics.frozenHeightPx + this.scrollY + (vh - frozenY) + 30).row,
-    );
-    drawRowHeaderRange(firstScrollRow, lastScrollRow, this.scrollY, frozenY, vh - frozenY);
+    drawRowEntries(rowAxis.scrollable, this.scrollY, frozenY, vh - frozenY);
 
     // 3. Lead Select-All Corner (8x8px flat right-triangle inset 4px — docs/DESIGN.md §3.3 & §4.2)
     ctx.fillStyle = tokens.headerBg;
@@ -1688,14 +4248,14 @@ export class CanvasViewportRenderer {
 
     // Header outer divider hairlines
     ctx.strokeStyle = tokens.headBorder;
-    ctx.lineWidth = 1;
+    ctx.lineWidth = hairlineW;
     ctx.beginPath();
     const hLineY = crispLine(headerH, dpr);
     const vLineX = crispLine(headerW, dpr);
     ctx.moveTo(0, hLineY);
-    ctx.lineTo(vw, hLineY);
+    ctx.lineTo(vw + 2, hLineY);
     ctx.moveTo(vLineX, 0);
-    ctx.lineTo(vLineX, vh);
+    ctx.lineTo(vLineX, vh + 2);
     ctx.stroke();
   }
 
@@ -1720,7 +4280,7 @@ export class CanvasViewportRenderer {
 
       ctx.fillStyle =
         this.hoverScrollAxis === 'y' ? tokens.scrollThumbHover : tokens.scrollThumb;
-      this.traceRoundedRect(vw - 9, thumbY, 6, thumbH, 3);
+      this.traceRoundedRect(ctx, vw - 9, thumbY, 6, thumbH, 3);
       ctx.fill();
     }
 
@@ -1736,16 +4296,24 @@ export class CanvasViewportRenderer {
 
       ctx.fillStyle =
         this.hoverScrollAxis === 'x' ? tokens.scrollThumbHover : tokens.scrollThumb;
-      this.traceRoundedRect(thumbX, vh - 9, thumbW, 6, 3);
+      this.traceRoundedRect(ctx, thumbX, vh - 9, thumbW, 6, 3);
       ctx.fill();
     }
   }
 
-  private traceRoundedRect(x: number, y: number, w: number, h: number, r: number): void {
-    this.traceRoundedRect4(x, y, w, h, r, r, r, r);
+  private traceRoundedRect(
+    ctx: Canvas2DContextLike,
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    r: number,
+  ): void {
+    this.traceRoundedRect4(ctx, x, y, w, h, r, r, r, r);
   }
 
   private traceRoundedRect4(
+    ctx: Canvas2DContextLike,
     x: number,
     y: number,
     w: number,
@@ -1755,8 +4323,9 @@ export class CanvasViewportRenderer {
     br: number,
     bl: number,
   ): void {
-    const ctx = this.ctx;
-    const q = ctx.quadraticCurveTo ? ctx.quadraticCurveTo.bind(ctx) : ( _cx: number, _cy: number, ex: number, ey: number ) => ctx.lineTo(ex, ey);
+    const q = ctx.quadraticCurveTo
+      ? (cx: number, cy: number, ex: number, ey: number) => ctx.quadraticCurveTo!(cx, cy, ex, ey)
+      : (_cx: number, _cy: number, ex: number, ey: number) => ctx.lineTo(ex, ey);
     ctx.beginPath();
     ctx.moveTo(x + tl, y);
     ctx.lineTo(x + w - tr, y);
@@ -1770,16 +4339,40 @@ export class CanvasViewportRenderer {
     ctx.closePath();
   }
 
+  /* ============================================================================
+   * Marching Ants Visibility- & Focus-Aware Timer
+   * ============================================================================ */
+
+  private canRunMarchingAnts(): boolean {
+    return (
+      !this.disposed &&
+      this.hasActiveMarchingAnts &&
+      !this.reducedMotion &&
+      this.pageVisible &&
+      this.windowFocused &&
+      !this.externalPaused
+    );
+  }
+
+  private updateMarchingAntsState(active: boolean): void {
+    this.hasActiveMarchingAnts = active;
+    if (this.canRunMarchingAnts()) {
+      this.ensureMarchingAntsTimer();
+    } else {
+      this.stopMarchingAntsTimer();
+    }
+  }
+
   private ensureMarchingAntsTimer(): void {
-    if (this.antsTimer !== null || this.reducedMotion || this.disposed) return;
-    // ~10fps phase advance per docs/DESIGN.md §3.3 (low CPU, crisp dash march)
+    if (this.antsTimer !== null || !this.canRunMarchingAnts()) return;
+    // ~10fps phase advance per docs/DESIGN.md §3.3 (paused automatically when hidden/blurred/modal)
     this.antsTimer = setInterval(() => {
-      if (this.disposed || !this.hasActiveMarchingAnts || this.reducedMotion) {
+      if (!this.canRunMarchingAnts()) {
         this.stopMarchingAntsTimer();
         return;
       }
       this.marchingAntsOffset = (this.marchingAntsOffset + 1) % 8;
-      this.invalidate();
+      this.invalidateOverlay();
     }, 100);
   }
 

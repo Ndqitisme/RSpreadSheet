@@ -22,9 +22,15 @@ import type { CellCoord, CellRange } from '@rspreadsheet/plugin-sdk';
 export const EXCEL_MAX_ROWS = 1_048_576;
 export const EXCEL_MAX_COLS = 16_384; // XFD
 
+const COL_LETTERS_CACHE: string[] = [];
+
 export function colIndexToLetters(col: number): string {
   if (!Number.isInteger(col) || col < 0) {
     return `C${col}`;
+  }
+  if (col < EXCEL_MAX_COLS) {
+    const cached = COL_LETTERS_CACHE[col];
+    if (cached !== undefined) return cached;
   }
   let n = col + 1;
   let out = '';
@@ -32,6 +38,9 @@ export function colIndexToLetters(col: number): string {
     const rem = (n - 1) % 26;
     out = String.fromCharCode(65 + rem) + out;
     n = Math.trunc((n - 1) / 26);
+  }
+  if (col < EXCEL_MAX_COLS) {
+    COL_LETTERS_CACHE[col] = out;
   }
   return out;
 }
@@ -57,7 +66,8 @@ export function formatCellAddress(
   locale?: SupportedLocaleId,
 ): string {
   if (row < 0 || col < 0) {
-    return locale && locale.toLowerCase().startsWith('vi') ? 'Trống' : 'Empty';
+    const low = locale?.toLowerCase() ?? '';
+    return low.startsWith('vi') ? 'Trống' : low.startsWith('zh') ? '空' : 'Empty';
   }
   return `${absCol ? '$' : ''}${colIndexToLetters(col)}${absRow ? '$' : ''}${row + 1}`;
 }
@@ -128,7 +138,8 @@ export function normalizeRange(range: CellRange): CellRange {
 export function formatRangeAddress(range: CellRange, locale?: SupportedLocaleId): string {
   const norm = normalizeRange(range);
   if (norm.startRow < 0 || norm.startCol < 0) {
-    return locale && locale.toLowerCase().startsWith('vi') ? 'Trống' : 'Empty';
+    const low = locale?.toLowerCase() ?? '';
+    return low.startsWith('vi') ? 'Trống' : low.startsWith('zh') ? '空' : 'Empty';
   }
   if (norm.startRow === norm.endRow && norm.startCol === norm.endCol) {
     return formatCellAddress(norm.startRow, norm.startCol, false, false, locale);
@@ -177,7 +188,7 @@ export function rangesIntersect(a: CellRange, b: CellRange): boolean {
  * 2. NumberCulture (1:1 Port of ReoGrid NumberCulture.cs & rspreadsheet-locale)
  * ============================================================================ */
 
-export type SupportedLocaleId = 'vi-VN' | 'en-US' | (string & {});
+export type SupportedLocaleId = 'vi-VN' | 'en-US' | 'zh-CN' | (string & {});
 
 export interface NumberCultureSpec {
   readonly localeId: string;
@@ -200,8 +211,18 @@ export const EN_US_NUMBER_CULTURE: NumberCultureSpec = Object.freeze({
   listSep: ',',
 });
 
+export const ZH_CN_NUMBER_CULTURE: NumberCultureSpec = Object.freeze({
+  localeId: 'zh-CN',
+  decimalSep: '.',
+  groupSep: ',',
+  listSep: ',',
+});
+
 export function getNumberCulture(localeId: string): NumberCultureSpec {
-  return localeId.toLowerCase().startsWith('vi') ? VI_VN_NUMBER_CULTURE : EN_US_NUMBER_CULTURE;
+  const low = localeId.toLowerCase();
+  if (low.startsWith('vi')) return VI_VN_NUMBER_CULTURE;
+  if (low.startsWith('zh')) return ZH_CN_NUMBER_CULTURE;
+  return EN_US_NUMBER_CULTURE;
 }
 
 /** Rounds an IEEE 754 float to 15 significant digits matching Excel arithmetic. */
@@ -1236,7 +1257,7 @@ interface ParsedCurrencyValue {
   readonly hasDecimals: boolean;
 }
 
-const CURRENCY_SYMBOLS = new Set(['$', '€', '£', '¥', '₫', '₩', '₹']);
+const CURRENCY_SYMBOLS = new Set(['$', '€', '£', '¥', '￥', '₫', '₩', '₹']);
 
 function isWhitespaceChar(ch: string): boolean {
   return (
@@ -1318,7 +1339,7 @@ function tryParseLocaleCurrency(
   // (e.g. pasting "$1,250.50" or "$1,250" from US Excel into a vi-VN sheet).
   let parsed = tryParseLocaleNumber(numPart, locale, false);
   let effectiveLocale = locale;
-  if (parsed === null && (symbol === '$' || symbol === '£' || symbol === '¥')) {
+  if (parsed === null && (symbol === '$' || symbol === '£' || symbol === '¥' || symbol === '￥')) {
     parsed = tryParseLocaleNumber(numPart, 'en-US', false);
     effectiveLocale = 'en-US';
   }

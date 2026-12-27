@@ -52,6 +52,26 @@ export class EngineStub {
   render_buffer_ptr() {
     return 1024;
   }
+  cell_snapshot(sheet, row, col) {
+    this.calls.push(['cell_snapshot', sheet, row, col]);
+    return JSON.stringify({
+      row,
+      col,
+      displayText: `v:${sheet}:${row}:${col}:${this.calls.length}`,
+      editText: '',
+      valueKind: 'text',
+      rawValue: 'ok',
+      style: {},
+    });
+  }
+  undo(nowMs) {
+    this.calls.push(['undo', nowMs]);
+    return true;
+  }
+  redo(nowMs) {
+    this.calls.push(['redo', nowMs]);
+    return true;
+  }
   /** Grows the memory while drawing, as the real engine may. */
   render_viewport() {
     EngineStub.memory.grow(1);
@@ -70,7 +90,8 @@ export class EngineStub {
 
 for (const name of [
   'set_locale', 'recalculate', 'set_theme_tokens', 'set_table_mode', 'set_cell_coord_tags',
-  'set_selection', 'set_peers', 'ensure_grid', 'begin_edit_group', 'end_edit_group',
+  'set_selection', 'set_peers', 'set_find_matches', 'register_function',
+  'ensure_grid', 'begin_edit_group', 'end_edit_group',
   'set_cell_input', 'apply_batch_tsv', 'apply_styles', 'merge', 'unmerge',
 ]) {
   EngineStub.prototype[name] = function (...args) {

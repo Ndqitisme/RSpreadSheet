@@ -8,7 +8,7 @@ const noteAt = ({ backend, sheet, activeCell }: FeatureHost) =>
 export const noteFeatures: readonly Feature[] = [
   {
     id: 'edit-note',
-    label: { vi: 'Thêm hoặc sửa ghi chú…', en: 'Add or Edit Note…' },
+    label: { vi: 'Thêm hoặc sửa ghi chú…', en: 'Add or Edit Note…', zh: '添加或编辑批注…' },
     icon: 'comment',
     menu: 'insert',
     contexts: ['cell'],
@@ -20,11 +20,13 @@ export const noteFeatures: readonly Feature[] = [
       let text!: HTMLTextAreaElement;
       host.openDialog({
         title: comment
-          ? host.say({ vi: 'Sửa ghi chú', en: 'Edit Note' })
-          : host.say({ vi: 'Thêm ghi chú', en: 'Add Note' }),
+          ? host.say({ vi: 'Sửa ghi chú', en: 'Edit Note', zh: '编辑批注' })
+          : host.say({ vi: 'Thêm ghi chú', en: 'Add Note', zh: '添加批注' }),
         build(form) {
-          text = form.multiline(host.say({ vi: 'Nội dung', en: 'Text' }), comment, 6);
-          if (commentAuthor) form.note(host.say({ vi: `Người viết: ${commentAuthor}`, en: `Author: ${commentAuthor}` }));
+          text = form.multiline(host.say({ vi: 'Nội dung', en: 'Text', zh: '内容' }), comment, 6);
+          if (commentAuthor) {
+            form.note(host.say({ vi: `Người viết: ${commentAuthor}`, en: `Author: ${commentAuthor}`, zh: `作者：${commentAuthor}` }));
+          }
         },
         submit: () =>
           host.edit((b) => b.setCellComment(host.sheet, row, col, text.value.trim() || null, host.userName)),
@@ -33,7 +35,7 @@ export const noteFeatures: readonly Feature[] = [
   },
   {
     id: 'delete-note',
-    label: { vi: 'Xóa ghi chú', en: 'Delete Note' },
+    label: { vi: 'Xóa ghi chú', en: 'Delete Note', zh: '删除批注' },
     icon: 'delete',
     contexts: ['cell'],
     edits: true,

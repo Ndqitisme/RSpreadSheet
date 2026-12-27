@@ -82,6 +82,27 @@ describe('SSR compatibility (pure Node without window/HTMLElement)', () => {
     assert.equal(html, '<r-spreadsheet theme="light"></r-spreadsheet>');
   });
 
+  test('renders viewer boolean attribute, mode="viewer", and locale="zh-CN" cleanly during SSR', () => {
+    const htmlViewerBool = renderToStaticMarkup(
+      createElement(RSpreadsheet, {
+        viewer: true,
+        locale: 'zh-CN',
+      }),
+    );
+    assert.match(htmlViewerBool, /\bviewer=""/);
+    assert.match(htmlViewerBool, /\blocale="zh-CN"/);
+
+    const htmlViewerMode = renderToStaticMarkup(
+      createElement(RSpreadsheet, {
+        mode: 'viewer',
+        locale: 'zh-CN',
+      }),
+    );
+    assert.match(htmlViewerMode, /\bmode="viewer"/);
+    assert.match(htmlViewerMode, /\blocale="zh-CN"/);
+    assert.doesNotMatch(htmlViewerMode, /\bviewer=""/);
+  });
+
   test('hooks (useRSpreadsheet, useSheetSelection, useSheetCollabStatus) are 100% SSR-safe', async () => {
     let captured;
 
@@ -1522,6 +1543,144 @@ describe('Client-side <RSpreadsheet /> & hooks', () => {
     await flushMicrotasks(12);
     assert.equal(backendC.getCellSnapshot(0, 0, 0).displayText, 'ORIG_A');
     assert.deepEqual(loadedPayloadsC, ['ORIG_A', 'FAIL_B', 'ORIG_A', 'FAIL_B', 'ORIG_A']);
+
+    await tree.unmount();
+  });
+
+  test('P2: Backend observer Proxy caches bound methods & intercepted wrappers (zero per-access .bind() closures)', async () => {
+    const rawBackend = new StandaloneLightBackend();
+    const handleRef = { current: null };
+
+    const tree = await mount(
+      createElement(RSpreadsheet, {
+        ref: handleRef,
+        backend: rawBackend,
+      }),
+    );
+
+    const proxy = handleRef.current.getElement().backend;
+    assert.notStrictEqual(proxy, rawBackend, 'element backend should be wrapped in observed Proxy');
+
+    // Repeated property accesses on hot layout/read methods return strictly identical cached bound closures
+    const getColW1 = proxy.getColWidthPx;
+    const getColW2 = proxy.getColWidthPx;
+    const getRowH1 = proxy.getRowHeightPx;
+    const getRowH2 = proxy.getRowHeightPx;
+    const setSel1 = proxy.setSelectionState;
+    const setSel2 = proxy.setSelectionState;
+    const getVer1 = proxy.getContentVersion;
+    const getVer2 = proxy.getContentVersion;
+
+    assert.strictEqual(getColW1, getColW2, 'getColWidthPx bound method must be cached per Proxy');
+    assert.strictEqual(getRowH1, getRowH2, 'getRowHeightPx bound method must be cached per Proxy');
+    assert.strictEqual(setSel1, setSel2, 'intercepted setSelectionState wrapper must be cached per Proxy');
+    assert.strictEqual(getVer1, getVer2, 'getContentVersion bound method must be cached per Proxy');
+
+    // Bound methods still execute with correct `this` binding on rawBackend
+    assert.equal(getColW1(0, 0), rawBackend.getColWidthPx(0, 0));
+    assert.equal(getRowH1(0, 0), rawBackend.getRowHeightPx(0, 0));
+
+    await tree.unmount();
+  });
+
+  test('R2: forwards hideAppActions, flat, onPrintRequest (cancelable) and handle.setAnimationsPaused', async () => {
+    const handleRef = { current: null };
+    const printEvents = [];
+
+    const tree = await mount(
+      createElement(RSpreadsheet, {
+        ref: handleRef,
+        hideAppActions: true,
+        flat: true,
+        onPrintRequest: (ev) => {
+          printEvents.push(ev);
+          ev.preventDefault();
+        },
+      }),
+    );
+
+    const el = handleRef.current.getElement();
+    assert.equal(el.hasAttribute('hide-app-actions'), true, 'hideAppActions prop must set hide-app-actions attribute');
+    assert.equal(el.hasAttribute('flat'), true, 'flat prop must set flat attribute');
+
+    // Forward cancelable rs-print-request to onPrintRequest
+    const printEv = new CustomEvent('rs-print-request', {
+      detail: { sheetIndex: 0, sheetName: 'Sheet1' },
+      cancelable: true,
+    });
+    el.dispatchEvent(printEv);
+    assert.equal(printEvents.length, 1);
+    assert.equal(printEvents[0].sheetName, 'Sheet1');
+    assert.equal(printEv.defaultPrevented, true, 'onPrintRequest.preventDefault() must cancel rs-print-request');
+
+    // Forward setAnimationsPaused on imperative handle
+    let pausedArg = null;
+    el.setAnimationsPaused = (p) => {
+      pausedArg = p;
+    };
+    handleRef.current.setAnimationsPaused(true);
+    assert.equal(pausedArg, true);
+    handleRef.current.setAnimationsPaused(false);
+    assert.equal(pausedArg, false);
+
+    // Toggling props off removes attributes cleanly
+    await tree.rerender(
+      createElement(RSpreadsheet, {
+        ref: handleRef,
+        hideAppActions: false,
+        flat: false,
+      }),
+    );
+    assert.equal(el.hasAttribute('hide-app-actions'), false);
+    assert.equal(el.hasAttribute('flat'), false);
+
+    await tree.unmount();
+  });
+
+  test('Phase 4 Part D: synchronizes viewer boolean prop, mode="viewer", and locale="zh-CN"', async () => {
+    const handleRef = { current: null };
+
+    const tree = await mount(
+      createElement(RSpreadsheet, {
+        ref: handleRef,
+        viewer: true,
+        locale: 'zh-CN',
+      }),
+    );
+
+    const el = handleRef.current.getElement();
+    assert.equal(el.hasAttribute('viewer'), true);
+    assert.equal(el.isViewerMode, true);
+    assert.equal(el.readOnly, true);
+    assert.equal(el.getAttribute('locale'), 'zh-CN');
+    assert.equal(el.controller.locale, 'zh-CN');
+
+    // Toggle viewer off and switch to mode="viewer"
+    await tree.rerender(
+      createElement(RSpreadsheet, {
+        ref: handleRef,
+        viewer: false,
+        mode: 'viewer',
+        locale: 'zh-CN',
+      }),
+    );
+    assert.equal(el.hasAttribute('viewer'), false);
+    assert.equal(el.getAttribute('mode'), 'viewer');
+    assert.equal(el.isViewerMode, true);
+    assert.equal(el.readOnly, true);
+
+    // Switch back to sheet + default vi-VN
+    await tree.rerender(
+      createElement(RSpreadsheet, {
+        ref: handleRef,
+        viewer: false,
+        mode: 'sheet',
+        locale: 'vi-VN',
+      }),
+    );
+    assert.equal(el.isViewerMode, false);
+    assert.equal(el.readOnly, false);
+    assert.equal(el.controller.locale, 'vi-VN');
 
     await tree.unmount();
   });

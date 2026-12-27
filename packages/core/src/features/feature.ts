@@ -14,10 +14,11 @@ import type { DialogSpec } from './dialog.js';
 export interface Localized {
   readonly vi: string;
   readonly en: string;
+  readonly zh?: string;
 }
 
 /** Toolbar menus, in the order they are shown. */
-export type FeatureMenu = 'data' | 'insert' | 'format';
+export type FeatureMenu = 'data' | 'insert' | 'format' | 'view';
 /** Right-click menus. */
 export type FeatureContext = 'cell' | 'row-header' | 'col-header' | 'sheet-tab';
 
@@ -47,6 +48,12 @@ export interface FeatureHost {
   openLink(link: HyperlinkTarget, at: CellCoord): void;
   /** Tells the user the outcome of a command that leaves nothing to see. */
   notify(text: string): void;
+  /** Whether the Focus Cell Crosshair overlay is enabled. */
+  readonly focusCrosshair?: boolean;
+  /** Toggles the Focus Cell Crosshair overlay without mutating workbook data. */
+  setFocusCrosshair?(enabled: boolean): void;
+  /** Refreshes view-only chrome (e.g. active local Filter View banner) after local view mutations. */
+  syncViewState?(): void;
 }
 
 export interface Feature {
@@ -62,6 +69,8 @@ export interface Feature {
   /** Whether the backend can do this. A command it cannot do is not listed. */
   isSupported?(backend: SheetBackend): boolean;
   isEnabled?(host: FeatureHost, sheetTab?: number): boolean;
+  /** Optional checked state rendered beside toggle menu items. */
+  isChecked?(host: FeatureHost): boolean;
   /** `sheetTab` is the tab that was right-clicked. */
   run(host: FeatureHost, sheetTab?: number): void;
 }

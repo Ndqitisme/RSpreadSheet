@@ -13,7 +13,7 @@ function openNames(host: FeatureHost): void {
   const sheets = backend.listSheets();
   const names = backend.listDefinedNames!().filter((name) => !name.hidden);
   const scopeOf = (name: DefinedName): string =>
-    name.sheet === null ? host.say({ vi: 'cả bảng tính', en: 'workbook' }) : (sheets[name.sheet]?.name ?? '');
+    name.sheet === null ? host.say({ vi: 'cả bảng tính', en: 'workbook', zh: '工作簿' }) : (sheets[name.sheet]?.name ?? '');
   const absolute = formatRangeAddress(selection).replace(/([A-Z]+)(\d+)/g, '$$$1$$$2');
   let chosen!: HTMLSelectElement;
   let name!: HTMLInputElement;
@@ -23,24 +23,24 @@ function openNames(host: FeatureHost): void {
   const current = (): DefinedName | undefined => (chosen.value === NEW ? undefined : names[Number(chosen.value)]);
 
   host.openDialog({
-    title: host.say({ vi: 'Quản lý tên', en: 'Name Manager' }),
-    okLabel: host.say({ vi: 'Lưu', en: 'Save' }),
+    title: host.say({ vi: 'Quản lý tên', en: 'Name Manager', zh: '名称管理器' }),
+    okLabel: host.say({ vi: 'Lưu', en: 'Save', zh: '保存' }),
     build(form) {
-      chosen = form.select(host.say({ vi: 'Tên trong bảng tính', en: 'Names in this workbook' }), [
-        [NEW, host.say({ vi: '(Thêm tên mới)', en: '(New name)' })],
+      chosen = form.select(host.say({ vi: 'Tên trong bảng tính', en: 'Names in this workbook', zh: '当前工作簿中的名称' }), [
+        [NEW, host.say({ vi: '(Thêm tên mới)', en: '(New name)', zh: '（新建名称）' })],
         ...names.map((n, i): [string, string] => [String(i), `${n.name}  (${scopeOf(n)})`]),
       ]);
       form.row((row) => {
-        name = row.text(host.say({ vi: 'Tên', en: 'Name' }), '', 255);
-        scope = row.select(host.say({ vi: 'Dùng trong', en: 'Scope' }), [
-          [WORKBOOK, host.say({ vi: 'Cả bảng tính', en: 'Workbook' })],
+        name = row.text(host.say({ vi: 'Tên', en: 'Name', zh: '名称' }), '', 255);
+        scope = row.select(host.say({ vi: 'Dùng trong', en: 'Scope', zh: '范围' }), [
+          [WORKBOOK, host.say({ vi: 'Cả bảng tính', en: 'Workbook', zh: '工作簿' })],
           ...sheets.map((s): [string, string] => [String(s.index), s.name]),
         ]);
       });
-      name.placeholder = host.say({ vi: 'Doanh_thu', en: 'Sales' });
-      formula = form.text(host.say({ vi: 'Tham chiếu tới', en: 'Refers to' }));
-      comment = form.text(host.say({ vi: 'Ghi chú', en: 'Comment' }), '', 255);
-      const remove = form.button(host.say({ vi: 'Xóa tên này', en: 'Delete this name' }), () => {
+      name.placeholder = host.say({ vi: 'Doanh_thu', en: 'Sales', zh: '销售额' });
+      formula = form.text(host.say({ vi: 'Tham chiếu tới', en: 'Refers to', zh: '引用位置' }));
+      comment = form.text(host.say({ vi: 'Ghi chú', en: 'Comment', zh: '备注' }), '', 255);
+      const remove = form.button(host.say({ vi: 'Xóa tên này', en: 'Delete this name', zh: '删除此名称' }), () => {
         const gone = current();
         if (!gone) return;
         host.edit((b) => b.setDefinedName!(gone.sheet, gone.name, ''));
@@ -62,15 +62,20 @@ function openNames(host: FeatureHost): void {
     },
     submit() {
       const word = name.value.trim();
-      if (!word) return host.say({ vi: 'Nhập tên.', en: 'Enter a name.' });
+      if (!word) return host.say({ vi: 'Nhập tên.', en: 'Enter a name.', zh: '请输入名称。' });
       if (!formula.value.trim()) {
-        return host.say({ vi: 'Nhập vùng hoặc công thức cho tên này.', en: 'Enter a range or formula for this name.' });
+        return host.say({
+          vi: 'Nhập vùng hoặc công thức cho tên này.',
+          en: 'Enter a range or formula for this name.',
+          zh: '请为此名称输入区域或公式。',
+        });
       }
       const where = scope.value === WORKBOOK ? null : Number(scope.value);
       if (!current() && names.some((n) => n.sheet === where && n.name.toLowerCase() === word.toLowerCase())) {
         return host.say({
           vi: `Tên "${word}" đã có. Chọn tên này trong danh sách để sửa, hoặc nhập tên khác.`,
           en: `The name "${word}" is taken. Choose it from the list to change it, or enter another name.`,
+          zh: `名称“${word}”已存在。请在列表中选择以修改，或输入其他名称。`,
         });
       }
       const text = formula.value.trim();
@@ -81,7 +86,7 @@ function openNames(host: FeatureHost): void {
 
 export const nameManager: Feature = {
   id: 'names',
-  label: { vi: 'Quản lý tên…', en: 'Name Manager…' },
+  label: { vi: 'Quản lý tên…', en: 'Name Manager…', zh: '名称管理器…' },
   icon: 'tag',
   menu: 'insert',
   shortcut: 'Ctrl+F3',

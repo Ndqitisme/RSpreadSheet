@@ -35,23 +35,48 @@ const origin = await serve();
 
 /** Records what is drawn on canvases: the grid has no text in the DOM to look at. */
 function recordDrawing() {
-  const proto = CanvasRenderingContext2D.prototype;
-  const { fillText, clearRect, fillRect } = proto;
-  const wipe = (ctx, w, h) => {
-    if (w * h > 0.8 * (ctx.canvas.clientWidth || 1) * (ctx.canvas.clientHeight || 1)) ctx.canvas.drawn = [];
+  const protos = [CanvasRenderingContext2D.prototype];
+  if (typeof OffscreenCanvasRenderingContext2D !== 'undefined') {
+    protos.push(OffscreenCanvasRenderingContext2D.prototype);
+  }
+  const coversCanvas = (ctx, w, h) => {
+    const t = typeof ctx.getTransform === 'function' ? ctx.getTransform() : { a: 1, b: 0, c: 0, d: 1 };
+    const area = Math.abs(w * h) * Math.abs(t.a * t.d - t.b * t.c);
+    const total =
+      (ctx.canvas.width || ctx.canvas.clientWidth || 1) * (ctx.canvas.height || ctx.canvas.clientHeight || 1);
+    return area > 0.8 * total;
   };
-  proto.clearRect = function (x, y, w, h) {
-    wipe(this, w, h);
-    return clearRect.call(this, x, y, w, h);
-  };
-  proto.fillRect = function (x, y, w, h) {
-    wipe(this, w, h);
-    return fillRect.call(this, x, y, w, h);
-  };
-  proto.fillText = function (text, x, y, ...rest) {
-    (this.canvas.drawn ??= []).push({ text, x, y, font: this.font, color: this.fillStyle });
-    return fillText.call(this, text, x, y, ...rest);
-  };
+  for (const proto of protos) {
+    const { fillText, clearRect, fillRect, drawImage } = proto;
+    proto.clearRect = function (x, y, w, h) {
+      if (coversCanvas(this, w, h)) this.canvas.drawn = [];
+      return clearRect.call(this, x, y, w, h);
+    };
+    proto.fillRect = function (x, y, w, h) {
+      if (coversCanvas(this, w, h)) this.canvas.drawn = [];
+      return fillRect.call(this, x, y, w, h);
+    };
+    proto.fillText = function (text, x, y, ...rest) {
+      (this.canvas.drawn ??= []).push({ text, x, y, font: this.font, color: this.fillStyle });
+      return fillText.call(this, text, x, y, ...rest);
+    };
+    proto.drawImage = function (image, ...args) {
+      if (image && typeof image === 'object') {
+        const dw = args.length >= 8 ? args[6] : args.length >= 4 ? args[2] : (image.width ?? 0);
+        const dh = args.length >= 8 ? args[7] : args.length >= 4 ? args[3] : (image.height ?? 0);
+        const srcCtx = typeof image.getContext === 'function' ? image.getContext('2d') : null;
+        const opaque =
+          srcCtx && typeof srcCtx.getContextAttributes === 'function' && srcCtx.getContextAttributes()?.alpha === false;
+        if (opaque && coversCanvas(this, dw, dh)) {
+          this.canvas.drawn = [];
+        }
+        if (Array.isArray(image.drawn) && image.drawn.length > 0) {
+          (this.canvas.drawn ??= []).push(...image.drawn);
+        }
+      }
+      return drawImage.call(this, image, ...args);
+    };
+  }
 }
 
 /** Opens a page with one grid. The test fails on any uncaught error or console error. */

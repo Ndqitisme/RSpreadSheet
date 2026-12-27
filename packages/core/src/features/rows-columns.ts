@@ -13,15 +13,15 @@ const UNITS = {
     max: 409,
     fromPx: (px: number) => (px * 72) / 96,
     toPx: (points: number) => (points * 96) / 72,
-    title: { vi: 'Chiều cao dòng', en: 'Row Height' },
-    label: { vi: 'Chiều cao (điểm, 0–409)', en: 'Height (points, 0–409)' },
+    title: { vi: 'Chiều cao dòng', en: 'Row Height', zh: '行高' },
+    label: { vi: 'Chiều cao (điểm, 0–409)', en: 'Height (points, 0–409)', zh: '行高（磅，0–409）' },
   },
   col: {
     max: 255,
     fromPx: (px: number) => Math.max(0, px - 5) / 7,
     toPx: (chars: number) => chars * 7 + 5,
-    title: { vi: 'Độ rộng cột', en: 'Column Width' },
-    label: { vi: 'Độ rộng (số ký tự, 0–255)', en: 'Width (characters, 0–255)' },
+    title: { vi: 'Độ rộng cột', en: 'Column Width', zh: '列宽' },
+    label: { vi: 'Độ rộng (số ký tự, 0–255)', en: 'Width (characters, 0–255)', zh: '列宽（字符数，0–255）' },
   },
 } as const;
 
@@ -44,7 +44,11 @@ function openSizeDialog(host: FeatureHost, axis: Axis): void {
       const text = input.value.trim().replace(comma ? ',' : '', comma ? '.' : '');
       const size = text === '' ? NaN : Number(text);
       if (!(size >= 0 && size <= unit.max)) {
-        return host.say({ vi: `Nhập số từ 0 đến ${unit.max}.`, en: `Enter a number from 0 to ${unit.max}.` });
+        return host.say({
+          vi: `Nhập số từ 0 đến ${unit.max}.`,
+          en: `Enter a number from 0 to ${unit.max}.`,
+          zh: `请输入 0 到 ${unit.max} 之间的数值。`,
+        });
       }
       const spans = spansOf(host, axis);
       host.edit((b) => {
@@ -84,32 +88,32 @@ const autoFit =
     void host.edit((b) => b.autoFit!(host.sheet, axis, spansOf(host, axis)));
 
 export const rowFeatures: readonly Feature[] = [
-  command('row-height', 'row', 'insert-row', { vi: 'Chiều cao dòng…', en: 'Row Height…' }, (host) =>
+  command('row-height', 'row', 'insert-row', { vi: 'Chiều cao dòng…', en: 'Row Height…', zh: '行高…' }, (host) =>
     openSizeDialog(host, 'row'),
   ),
-  command('fit-rows', 'row', 'wrap', { vi: 'Tự khớp chiều cao dòng', en: 'AutoFit Row Height' }, autoFit('row')),
-  command('hide-rows', 'row', 'eye-off', { vi: 'Ẩn dòng', en: 'Hide Rows' }, hide('row', true), 'Ctrl+9'),
+  command('fit-rows', 'row', 'wrap', { vi: 'Tự khớp chiều cao dòng', en: 'AutoFit Row Height', zh: '自动调整行高' }, autoFit('row')),
+  command('hide-rows', 'row', 'eye-off', { vi: 'Ẩn dòng', en: 'Hide Rows', zh: '隐藏行' }, hide('row', true), 'Ctrl+9'),
   command(
     'unhide-rows',
     'row',
     'eye',
-    { vi: 'Hiện dòng ẩn', en: 'Unhide Rows' },
+    { vi: 'Hiện dòng ẩn', en: 'Unhide Rows', zh: '取消隐藏行' },
     hide('row', false),
     'Ctrl+Shift+9',
   ),
 ];
 
 export const columnFeatures: readonly Feature[] = [
-  command('col-width', 'col', 'insert-col', { vi: 'Độ rộng cột…', en: 'Column Width…' }, (host) =>
+  command('col-width', 'col', 'insert-col', { vi: 'Độ rộng cột…', en: 'Column Width…', zh: '列宽…' }, (host) =>
     openSizeDialog(host, 'col'),
   ),
-  command('fit-cols', 'col', 'wrap', { vi: 'Tự khớp độ rộng cột', en: 'AutoFit Column Width' }, autoFit('col')),
-  command('hide-cols', 'col', 'eye-off', { vi: 'Ẩn cột', en: 'Hide Columns' }, hide('col', true), 'Ctrl+0'),
+  command('fit-cols', 'col', 'wrap', { vi: 'Tự khớp độ rộng cột', en: 'AutoFit Column Width', zh: '自动调整列宽' }, autoFit('col')),
+  command('hide-cols', 'col', 'eye-off', { vi: 'Ẩn cột', en: 'Hide Columns', zh: '隐藏列' }, hide('col', true), 'Ctrl+0'),
   command(
     'unhide-cols',
     'col',
     'eye',
-    { vi: 'Hiện cột ẩn', en: 'Unhide Columns' },
+    { vi: 'Hiện cột ẩn', en: 'Unhide Columns', zh: '取消隐藏列' },
     hide('col', false),
     'Ctrl+Shift+0',
   ),

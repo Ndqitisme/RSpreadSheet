@@ -100,6 +100,9 @@ export function useRSpreadsheet(): UseRSpreadsheetResult {
       setTheme(theme: ThemePreference): void {
         ref.current?.setTheme(theme);
       },
+      setAnimationsPaused(paused: boolean): void {
+        ref.current?.setAnimationsPaused(paused);
+      },
       getElement() {
         return ref.current?.getElement() ?? null;
       },

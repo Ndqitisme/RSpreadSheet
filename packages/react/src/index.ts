@@ -14,6 +14,7 @@ export {
 export type {
   CellChangeEvent,
   HyperlinkOpenEvent,
+  PrintRequestEvent,
   CellCoord,
   CellRange,
   CellSnapshot,

@@ -9,19 +9,19 @@ import type { Feature, FeatureHost, Localized } from './feature.js';
 const PREVIEW_ROWS = 8;
 
 const DELIMITERS: readonly (readonly [char: string, name: Localized])[] = [
-  ['\t', { vi: 'Tab', en: 'Tab' }],
-  [';', { vi: 'Dấu chấm phẩy', en: 'Semicolon' }],
-  [',', { vi: 'Dấu phẩy', en: 'Comma' }],
-  [' ', { vi: 'Khoảng trắng', en: 'Space' }],
+  ['\t', { vi: 'Tab', en: 'Tab', zh: '制表符' }],
+  [';', { vi: 'Dấu chấm phẩy', en: 'Semicolon', zh: '分号' }],
+  [',', { vi: 'Dấu phẩy', en: 'Comma', zh: '逗号' }],
+  [' ', { vi: 'Khoảng trắng', en: 'Space', zh: '空格' }],
 ];
 
 const FORMATS: readonly (readonly [SplitFormat, Localized])[] = [
-  ['general', { vi: 'Chung', en: 'General' }],
-  ['text', { vi: 'Văn bản', en: 'Text' }],
-  ['dmy', { vi: 'Ngày: ngày/tháng/năm', en: 'Date: DMY' }],
-  ['mdy', { vi: 'Ngày: tháng/ngày/năm', en: 'Date: MDY' }],
-  ['ymd', { vi: 'Ngày: năm/tháng/ngày', en: 'Date: YMD' }],
-  ['skip', { vi: 'Bỏ qua cột', en: 'Skip column' }],
+  ['general', { vi: 'Chung', en: 'General', zh: '常规' }],
+  ['text', { vi: 'Văn bản', en: 'Text', zh: '文本' }],
+  ['dmy', { vi: 'Ngày: ngày/tháng/năm', en: 'Date: DMY', zh: '日期：日/月/年' }],
+  ['mdy', { vi: 'Ngày: tháng/ngày/năm', en: 'Date: MDY', zh: '日期：月/日/年' }],
+  ['ymd', { vi: 'Ngày: năm/tháng/ngày', en: 'Date: YMD', zh: '日期：年/月/日' }],
+  ['skip', { vi: 'Bỏ qua cột', en: 'Skip column', zh: '忽略此列' }],
 ];
 
 /**
@@ -62,6 +62,7 @@ function openTextToColumns(host: FeatureHost): void {
       host.say({
         vi: 'Chỉ tách được một cột mỗi lần. Chọn các ô trong một cột, sau đó chạy lại lệnh.',
         en: 'Only one column can be split at a time. Select cells in one column, then run the command again.',
+        zh: '每次只能拆分一列。请选择单列中的单元格，然后重新执行该命令。',
       }),
     );
     return;
@@ -72,7 +73,13 @@ function openTextToColumns(host: FeatureHost): void {
   const whole: TextSplit = { delimiters: '', mergeDelimiters: false, quote: '', breaks: [], formats: [] };
   const lines = preview(whole).rows.map((row) => row[0] ?? '');
   if (lines.every((line) => line === '')) {
-    host.notify(host.say({ vi: 'Chọn các ô có nội dung cần tách, sau đó chạy lại lệnh.', en: 'Select the cells to split, then run the command again.' }));
+    host.notify(
+      host.say({
+        vi: 'Chọn các ô có nội dung cần tách, sau đó chạy lại lệnh.',
+        en: 'Select the cells to split, then run the command again.',
+        zh: '请选择包含待拆分内容的单元格，然后重新执行该命令。',
+      }),
+    );
     return;
   }
 
@@ -98,14 +105,14 @@ function openTextToColumns(host: FeatureHost): void {
   let read!: () => { readonly split: TextSplit; readonly target: ReturnType<typeof parseRangeAddress> };
 
   host.openDialog({
-    title: host.say({ vi: 'Tách văn bản thành cột', en: 'Text to Columns' }),
+    title: host.say({ vi: 'Tách văn bản thành cột', en: 'Text to Columns', zh: '分列' }),
     widthPx: 640,
     build(form) {
       const kind = form.choice(
-        `${host.say({ vi: 'Cách tách', en: 'Split' })} ${formatRangeAddress(source)}`,
+        `${host.say({ vi: 'Cách tách', en: 'Split', zh: '拆分方式' })} ${formatRangeAddress(source)}`,
         [
-          ['delimited', host.say({ vi: 'Theo ký tự phân tách', en: 'Delimited' })],
-          ['fixed', host.say({ vi: 'Theo độ rộng cố định', en: 'Fixed width' })],
+          ['delimited', host.say({ vi: 'Theo ký tự phân tách', en: 'Delimited', zh: '分隔符号' })],
+          ['fixed', host.say({ vi: 'Theo độ rộng cố định', en: 'Fixed width', zh: '固定宽度' })],
         ],
         'delimited',
       );
@@ -117,15 +124,15 @@ function openTextToColumns(host: FeatureHost): void {
       }).classList.add('rs-field-wrap');
       let quote!: HTMLSelectElement;
       delimited.form.row((row) => {
-        other = row.text(host.say({ vi: 'Ký tự khác', en: 'Other' }), '', 1);
-        quote = row.select(host.say({ vi: 'Dấu bao văn bản', en: 'Text qualifier' }), [
+        other = row.text(host.say({ vi: 'Ký tự khác', en: 'Other', zh: '其他字符' }), '', 1);
+        quote = row.select(host.say({ vi: 'Dấu bao văn bản', en: 'Text qualifier', zh: '文本识别符号' }), [
           ['"', '"'],
           ["'", "'"],
-          ['', host.say({ vi: '(không có)', en: '{none}' })],
+          ['', host.say({ vi: '(không có)', en: '{none}', zh: '（无）' })],
         ]);
       });
       const merge = delimited.form.check(
-        host.say({ vi: 'Coi các dấu phân tách liền nhau là một', en: 'Treat consecutive delimiters as one' }),
+        host.say({ vi: 'Coi các dấu phân tách liền nhau là một', en: 'Treat consecutive delimiters as one', zh: '连续分隔符号视为单个处理' }),
         guess === ' ',
       );
 
@@ -134,6 +141,7 @@ function openTextToColumns(host: FeatureHost): void {
         host.say({
           vi: 'Vị trí cắt, tính theo số ký tự (ví dụ: 4, 10). Bấm vào dữ liệu bên dưới để thêm hoặc xóa vị trí',
           en: 'Break positions in characters (for example 4, 10). Click in the data below to add or remove a position',
+          zh: '分列位置（按字符数，例如 4, 10）。点击下方数据可添加或删除分列线',
         }),
       );
       const ruler = fixed.form.group();
@@ -149,7 +157,7 @@ function openTextToColumns(host: FeatureHost): void {
         });
       };
 
-      const target = form.text(host.say({ vi: 'Ô đích', en: 'Destination' }), formatRangeAddress({ ...source, endRow: source.startRow }));
+      const target = form.text(host.say({ vi: 'Ô đích', en: 'Destination', zh: '目标区域' }), formatRangeAddress({ ...source, endRow: source.startRow }));
       const warning = form.note('');
       warning.classList.add('rs-dialog-warning');
       warning.setAttribute('role', 'status');
@@ -171,6 +179,7 @@ function openTextToColumns(host: FeatureHost): void {
         warning.textContent = host.say({
           vi: `${replaced} ô đang có dữ liệu sẽ bị ghi đè. Đổi ô đích để giữ lại dữ liệu này.`,
           en: `${replaced} cells that hold data will be replaced. Change the destination to keep them.`,
+          zh: `将覆盖 ${replaced} 个已有数据的单元格。请更改目标区域以保留原数据。`,
         });
       };
       const count = (): ReturnType<typeof preview> => {
@@ -188,7 +197,7 @@ function openTextToColumns(host: FeatureHost): void {
         const heads = formats.map((format, i) => {
           const select = document.createElement('select');
           select.className = 'rs-select';
-          select.setAttribute('aria-label', host.say({ vi: `Định dạng cột ${i + 1}`, en: `Format of column ${i + 1}` }));
+          select.setAttribute('aria-label', host.say({ vi: `Định dạng cột ${i + 1}`, en: `Format of column ${i + 1}`, zh: `第 ${i + 1} 列格式` }));
           for (const [id, name] of FORMATS) select.append(new Option(host.say(name), id, false, id === format));
           select.addEventListener('change', () => {
             formats[i] = select.value as SplitFormat;
@@ -211,9 +220,15 @@ function openTextToColumns(host: FeatureHost): void {
     },
     submit() {
       const { split, target } = read();
-      if (!target) return host.say({ vi: 'Nhập địa chỉ ô đích, ví dụ: C2.', en: 'Enter the destination cell, for example C2.' });
+      if (!target) {
+        return host.say({
+          vi: 'Nhập địa chỉ ô đích, ví dụ: C2.',
+          en: 'Enter the destination cell, for example C2.',
+          zh: '请输入目标单元格地址，例如 C2。',
+        });
+      }
       if (split.formats.every((format) => format === 'skip')) {
-        return host.say({ vi: 'Giữ lại ít nhất một cột.', en: 'Keep at least one column.' });
+        return host.say({ vi: 'Giữ lại ít nhất một cột.', en: 'Keep at least one column.', zh: '请至少保留一列。' });
       }
       editFromDialog(host, (b) => b.splitText!(sheet, source, split, { row: target.startRow, col: target.startCol }));
     },
@@ -222,7 +237,7 @@ function openTextToColumns(host: FeatureHost): void {
 
 export const textToColumns: Feature = {
   id: 'text-to-columns',
-  label: { vi: 'Tách văn bản thành cột…', en: 'Text to Columns…' },
+  label: { vi: 'Tách văn bản thành cột…', en: 'Text to Columns…', zh: '分列…' },
   icon: 'table',
   menu: 'data',
   edits: true,

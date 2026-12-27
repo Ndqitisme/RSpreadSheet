@@ -39,13 +39,17 @@ import {
 } from '@rspreadsheet/collab';
 
 import {
+  BUILTIN_FORMULA_CATALOG,
   CellInkMap,
   CanvasViewportRenderer,
+  DV_CHIP_PALETTE,
   EN_US_MESSAGES,
+  FORMULA_REF_PALETTE,
   OLE2_XLS_MAGIC,
   RSF1_HEADER_BYTES,
   RSF1_MAGIC,
   RSpreadsheetController,
+  RSpreadsheetElement,
   RemoteHostBackendAdapter,
   Rsf1BorderLineStyle,
   Rsf1CheckboxOverlayFlags,
@@ -62,25 +66,46 @@ import {
   StandaloneLightBackend,
   VI_VN_MESSAGES,
   WasmBackendAdapter,
+  ZH_CN_MESSAGES,
+  ZH_CN_NUMBER_CULTURE,
   ZIP_XLSX_MAGIC,
   buildSpreadsheetShadowCss,
+  cachedArgbToRgba,
+  canInsertFormulaReferenceAt,
+  createEmptyCellCmd,
+  createEmptyCellGeom,
   crispLine,
   decodeRsf1Frame,
   detectMachineNumberConflict,
   detectSpreadsheetFormat,
   encodeRsf1Frame,
   escapeTsvField,
+  extractFormulaFunctionPrefix,
+  findDiacriticInsensitiveMatch,
+  formatCellAddress,
+  formatRangeAddress,
+  formatSheetPrefixForFormula,
   generatePrintDocumentHtml,
+  getChromeMessages,
+  getFormulaParameterHint,
+  getNumberCulture,
+  hasCellDecorators,
+  insertOrReplaceFormulaReference,
+  normalizeDiacritics,
   paginateSheetForPrint,
+  parseActiveFormulaCall,
   parseClipboardData,
+  parseFormulaReferences,
   parseTsvRows,
   queryFormulaAutocomplete,
+  resolveDvChipColors,
   serializeClipboardData,
   shiftFormula,
   splitCjkTextRuns,
   toggleFormulaReferenceLock,
   tryParseLocaleNumber,
 } from '../dist/index.js';
+import { CellPrompt } from '../dist/cell-prompt.js';
 import { EngineStub } from './engine-stub.mjs';
 
 /* ============================================================================
@@ -2339,4 +2364,4868 @@ test('Regression #61 #1: nested <template> blocks track nesting depth without le
   const elapsed = performance.now() - t0;
   assert.ok(elapsed < 150, `hostile nested <template> took ${elapsed.toFixed(1)}ms (must be <150ms)`);
   assert.equal(parsedHostile.rowCount, 0);
+});
+
+/* ============================================================================
+ * 8. Round 1 Performance, GPU Batching, Idle Pause, Grid Layer Cache & UI Polish Tests
+ * ============================================================================ */
+
+test('P0: hasCellDecorators gates set_cell_coord_tags & CellCoordTag; WasmBackendAdapter memoizes getCellSnapshot until mutation', () => {
+  const registry = new PluginRegistry();
+  assert.equal(hasCellDecorators(null), false);
+  assert.equal(hasCellDecorators(registry), false);
+
+  // Register non-decorator plugins (toolbar UI slot + custom function)
+  registry.register({
+    id: 'test.toolbar-only',
+    name: 'Toolbar Only',
+    version: '1.0.0',
+    apiVersion: '^1.0.0',
+    kind: 'ui-slot',
+    toolbarItems: [{ id: 'btn-1', label: 'Export', onExecute() {} }],
+  });
+  registry.register({
+    id: 'test.fn-only',
+    name: 'Custom Fn Only',
+    version: '1.0.0',
+    apiVersion: '^1.0.0',
+    kind: 'custom-function',
+    functions: [
+      {
+        name: 'DOUBLE_IT',
+        summary: 'Doubles a number',
+        syntax: 'DOUBLE_IT(x)',
+        parameters: [{ name: 'x', description: 'number' }],
+        evaluate: ([x]) => Number(x ?? 0) * 2,
+      },
+    ],
+  });
+  assert.equal(hasCellDecorators(registry), false);
+
+  // 1. WasmBackendAdapter must pass set_cell_coord_tags(false) for non-decorator plugins
+  const wasmModule = { WorkbookEngine: EngineStub, memory: EngineStub.memory };
+  const wasmAdapter = new WasmBackendAdapter({ wasmModule });
+  wasmAdapter.attachPluginRegistry(registry);
+  const tagCalls = () => wasmAdapter.wasmEngine.calls.filter((c) => c[0] === 'set_cell_coord_tags');
+  assert.equal(tagCalls().at(-1)[1], false, 'non-decorator plugins must NOT enable cell coord tags');
+
+  // 2. StandaloneLightBackend must emit 0 CellCoordTag overlays for non-decorator plugins
+  const light = new StandaloneLightBackend({ localeId: 'vi-VN' });
+  light.attachPluginRegistry(registry);
+  const frameWithoutDeco = decodeRsf1Frame(light.renderViewportFrame(0, 0, 0, 600, 400, 1));
+  let coordTagsWithout = 0;
+  for (let i = 0; i < frameWithoutDeco.header.overlayCount; i++) {
+    if (frameWithoutDeco.getOverlay(i).kind === Rsf1OverlayKind.CellCoordTag) coordTagsWithout++;
+  }
+  assert.equal(coordTagsWithout, 0, 'StandaloneLightBackend must emit 0 CellCoordTag overlays without cell-decorator plugins');
+
+  // 3. Registering a CellDecoratorPlugin enables set_cell_coord_tags(true) & CellCoordTag overlays
+  registry.register({
+    id: 'test.deco',
+    name: 'Cell Deco',
+    version: '1.0.0',
+    apiVersion: '^1.0.0',
+    kind: 'cell-decorator',
+    getLook: () => null,
+  });
+  assert.equal(hasCellDecorators(registry), true);
+  wasmAdapter.attachPluginRegistry(registry);
+  assert.equal(tagCalls().at(-1)[1], true, 'cell-decorator plugin must enable set_cell_coord_tags(true)');
+
+  const frameWithDeco = decodeRsf1Frame(light.renderViewportFrame(0, 0, 0, 600, 400, 1));
+  let coordTagsWith = 0;
+  for (let i = 0; i < frameWithDeco.header.overlayCount; i++) {
+    if (frameWithDeco.getOverlay(i).kind === Rsf1OverlayKind.CellCoordTag) coordTagsWith++;
+  }
+  assert.ok(coordTagsWith > 0, 'cell-decorator plugin must emit CellCoordTag overlays');
+
+  // Unregistering the decorator disables coord tags again
+  registry.unregister('test.deco');
+  assert.equal(hasCellDecorators(registry), false);
+  wasmAdapter.attachPluginRegistry(registry);
+  assert.equal(tagCalls().at(-1)[1], false);
+
+  // 4. Memoized getCellSnapshot in WasmBackendAdapter.cache (cleared on mutations)
+  const snapCalls = () => wasmAdapter.wasmEngine.calls.filter((c) => c[0] === 'cell_snapshot');
+  const s1 = wasmAdapter.getCellSnapshot(0, 2, 3);
+  const s2 = wasmAdapter.getCellSnapshot(0, 2, 3);
+  const s3 = wasmAdapter.getCellSnapshot(0, 2, 3);
+  const s4 = wasmAdapter.getCellSnapshot(0, 2, 3);
+  assert.equal(snapCalls().length, 1, '4 identical getCellSnapshot calls must hit cache after 1 FFI parse');
+  assert.strictEqual(s1, s2);
+  assert.strictEqual(s2, s3);
+  assert.strictEqual(s3, s4);
+
+  // Mutation clears cache -> next getCellSnapshot invokes FFI again
+  wasmAdapter.setCellInput(0, 2, 3, 'updated');
+  const s5 = wasmAdapter.getCellSnapshot(0, 2, 3);
+  assert.equal(snapCalls().length, 2, 'setCellInput must invalidate memoized cell_snapshot');
+  assert.notEqual(s5.displayText, s1.displayText);
+
+  // Style mutation clears cache
+  wasmAdapter.setRangeStyle(0, { startRow: 2, startCol: 3, endRow: 2, endCol: 3 }, { bold: true });
+  wasmAdapter.getCellSnapshot(0, 2, 3);
+  assert.equal(snapCalls().length, 3, 'setRangeStyle must invalidate memoized cell_snapshot');
+
+  // Undo clears cache
+  wasmAdapter.undo();
+  wasmAdapter.getCellSnapshot(0, 2, 3);
+  assert.equal(snapCalls().length, 4, 'undo must invalidate memoized cell_snapshot');
+
+  // Locale change clears cache
+  wasmAdapter.setLocale('en-US');
+  wasmAdapter.getCellSnapshot(0, 2, 3);
+  assert.equal(snapCalls().length, 5, 'setLocale must invalidate memoized cell_snapshot');
+
+  wasmAdapter.dispose();
+});
+
+test('P1: Marching Ants timer pauses on document.hidden / visibilitychange and window blur, resumes on visible + focus, and cleans up on dispose', () => {
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const mockDoc = {
+    hidden: false,
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set());
+      docListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      docListeners.get(type)?.delete(fn);
+    },
+  };
+  const mockWin = {
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      winListeners.get(type)?.delete(fn);
+    },
+  };
+  const fire = (map, type) => {
+    for (const fn of [...(map.get(type) ?? [])]) fn();
+  };
+
+  const backend = new StandaloneLightBackend({ localeId: 'vi-VN' });
+  backend.setSelectionState({
+    activeCell: { row: 0, col: 0 },
+    primaryRange: { startRow: 0, startCol: 0, endRow: 1, endCol: 1 },
+    extraRanges: [],
+    copyRange: { startRow: 0, startCol: 0, endRow: 1, endCol: 1 },
+    isCut: false,
+  });
+
+  const { canvas } = createRecordingCanvas();
+  const renderer = new CanvasViewportRenderer({
+    canvas,
+    backend,
+    reducedMotion: false,
+    doc: mockDoc,
+    win: mockWin,
+  });
+
+  renderer.renderNow();
+  assert.equal(renderer.isMarchingAntsTimerActive, true, 'timer runs while visible & focused with active copy range');
+
+  // Hide document -> pauses timer
+  mockDoc.hidden = true;
+  fire(docListeners, 'visibilitychange');
+  assert.equal(renderer.isMarchingAntsTimerActive, false, 'timer must pause when document.hidden becomes true');
+
+  // Focusing while still hidden must NOT resume timer
+  fire(winListeners, 'focus');
+  assert.equal(renderer.isMarchingAntsTimerActive, false, 'timer must stay paused while document is hidden');
+
+  // Show document -> resumes timer
+  mockDoc.hidden = false;
+  fire(docListeners, 'visibilitychange');
+  assert.equal(renderer.isMarchingAntsTimerActive, true, 'timer must resume when document becomes visible and focused');
+
+  // Blur window (e.g., native File Open modal dialog) -> pauses timer
+  fire(winListeners, 'blur');
+  assert.equal(renderer.isMarchingAntsTimerActive, false, 'timer must pause on window blur / modal dialog');
+
+  // Focus window -> resumes timer
+  fire(winListeners, 'focus');
+  assert.equal(renderer.isMarchingAntsTimerActive, true, 'timer must resume on window focus');
+
+  // Dispose stops timer and removes all host listeners (0 leaks)
+  renderer.dispose();
+  assert.equal(renderer.isMarchingAntsTimerActive, false);
+  assert.equal(docListeners.get('visibilitychange')?.size ?? 0, 0, 'visibilitychange listener must be removed on dispose');
+  assert.equal(winListeners.get('blur')?.size ?? 0, 0, 'blur listener must be removed on dispose');
+  assert.equal(winListeners.get('focus')?.size ?? 0, 0, 'focus listener must be removed on dispose');
+});
+
+test('P1: RSF1 zero-decode geom/style reads, default-bg u32 skip, Pass C coalesced gridlines, Pass D batched borders, and Pass E font/fill/clip batching', () => {
+  // 1. readCellGeomInto & readCellStyleInto skip UTF-8 decode completely
+  const singleFrame = decodeRsf1Frame(
+    encodeRsf1Frame({
+      cells: [
+        { xPx: 44, yPx: 28, wPx: 120, hPx: 30, bgArgb: 0xffffffff, fgArgb: 0xff22252a, text: 'Tiếng Việt ệộ' },
+      ],
+    }),
+  );
+  const geom = createEmptyCellGeom();
+  singleFrame.readCellGeomInto(0, geom);
+  assert.deepEqual(geom, { xPx: 44, yPx: 28, wPx: 120, hPx: 30 });
+
+  const styled = createEmptyCellCmd();
+  styled.text = 'stale';
+  singleFrame.readCellStyleInto(0, styled);
+  assert.equal(styled.text, '', 'readCellStyleInto must NOT decode UTF-8 text');
+  assert.ok(styled.strByteLen > 0, 'strByteLen must still be populated for lazy decode');
+  assert.equal(singleFrame.decodeString(styled.strOffset, styled.strByteLen), 'Tiếng Việt ệộ');
+
+  // 2. Build a 12x8 grid with mostly blank default-bg cells, 2 custom-bg cells, 1 merge (2x2),
+  //    10 custom borders sharing 2 (color, width, style) groups, short cells + 1 long overflowing cell
+  const backend = new StandaloneLightBackend({ localeId: 'vi-VN' });
+  backend.setRangeStyle(0, { startRow: 0, startCol: 0, endRow: 0, endCol: 1 }, { bgColor: '#FEF3C7' });
+  backend.setCellInput(0, 0, 0, 'Short');
+  backend.setCellInput(0, 0, 1, 'Fits');
+  backend.setCellInput(0, 0, 2, 'Một chuỗi tiêu đề rất dài vượt quá chiều rộng 120px của ô bảng tính');
+  backend.setCellInput(0, 1, 0, 'A2');
+  backend.setCellInput(0, 1, 1, 'B2');
+  backend.mergeRange(0, { startRow: 2, startCol: 1, endRow: 3, endCol: 2 }); // B3:C4 merged 2x2
+  backend.setRangeStyle(
+    0,
+    { startRow: 0, startCol: 0, endRow: 1, endCol: 2 },
+    {
+      borders: {
+        top: { style: 'thin', color: '#1D6AD0' },
+        bottom: { style: 'medium', color: '#BE3B3B' },
+      },
+    },
+  );
+
+  let fontSetCount = 0;
+  let measureTextCount = 0;
+  const { canvas, ops } = createRecordingCanvas();
+  const rawCtx = canvas.getContext('2d');
+  let curFont = rawCtx.font;
+  Object.defineProperty(rawCtx, 'font', {
+    get() {
+      return curFont;
+    },
+    set(v) {
+      fontSetCount++;
+      curFont = v;
+    },
+  });
+  const origMeasure = rawCtx.measureText.bind(rawCtx);
+  rawCtx.measureText = (text) => {
+    measureTextCount++;
+    return origMeasure(text);
+  };
+
+  const renderer = new CanvasViewportRenderer({ canvas, backend, reducedMotion: true });
+  renderer.setViewport({ viewportWidth: 800, viewportHeight: 400, dpr: 1 }, true);
+
+  // Verify default-bg u32 skip: for ~70 visible cells, only 2 have custom bg -> total cell fillRects on white bg = 0!
+  // (1 full-canvas clear + 2 yellow cells + header/selection fills, NEVER 70 per-cell white fillRects!)
+  const whiteCellFills = ops.filter(
+    (o) => o.op === 'fillRect' && o.fillStyle === 'rgba(255, 255, 255, 1)',
+  );
+  assert.equal(whiteCellFills.length, 0, 'blank default-bg cells must skip fillRect completely via u32 compare');
+  const yellowFills = ops.filter(
+    (o) => o.op === 'fillRect' && o.fillStyle === cachedArgbToRgba(cssColorToArgb('#FEF3C7')),
+  );
+  assert.equal(yellowFills.length, 2, 'only the 2 custom-bg cells should paint custom fillRects');
+
+  // Verify clip-skip: 5 text cells rendered (4 fit inside boxW, 1 overflows) -> only 1 text clip rect!
+  const textClipRects = ops.filter(
+    (o) => o.op === 'rect' && o.x >= 44 && o.y >= 28 && o.w === 118 && o.h === 28,
+  );
+  assert.equal(textClipRects.length, 1, 'only the single overflowing text cell should push a per-cell clip rect');
+
+  // Verify Pass D border batching: 6 cells * 2 borders = 12 border segments grouped into strictly 2 strokes!
+  const blueBorderStrokes = ops.filter(
+    (o) => o.op === 'stroke' && o.strokeStyle === cachedArgbToRgba(cssColorToArgb('#1D6AD0')),
+  );
+  const redBorderStrokes = ops.filter(
+    (o) => o.op === 'stroke' && o.strokeStyle === cachedArgbToRgba(cssColorToArgb('#BE3B3B')),
+  );
+  assert.equal(blueBorderStrokes.length, 1, 'all thin blue borders must batch into 1 stroke()');
+  assert.equal(redBorderStrokes.length, 1, 'all medium red borders must batch into 1 stroke()');
+
+  // Verify Pass C coalesced gridlines: far fewer moveTo segments than 2 * visibleCellCount,
+  // AND no vertical line cuts through the interior of merged cell B3:C4 (x = 44 + 240 = 284, y in 88..148)!
+  const gridStrokeIdx = ops.findIndex(
+    (o) => o.op === 'stroke' && o.strokeStyle === LIGHT_CANVAS_TOKENS.gridLine,
+  );
+  assert.ok(gridStrokeIdx > 0, 'Pass C gridlines stroke must be emitted');
+  let gridBeginIdx = gridStrokeIdx - 1;
+  while (gridBeginIdx >= 0 && ops[gridBeginIdx].op !== 'beginPath') gridBeginIdx--;
+  const gridMoves = ops.slice(gridBeginIdx, gridStrokeIdx).filter((o) => o.op === 'moveTo');
+  const gridLines = ops.slice(gridBeginIdx, gridStrokeIdx).filter((o) => o.op === 'lineTo');
+  assert.ok(
+    gridMoves.length < 40,
+    `coalesced gridlines should emit <40 continuous lines (got ${gridMoves.length}) instead of ~160 per-cell segments`,
+  );
+  const interiorMergeCut = gridMoves.some((m, idx) => {
+    const l = gridLines[idx];
+    // Interior vertical line between B and C is at x=284.5; inside merge B3:C4 is y=88..148
+    return Math.abs(m.x - 284.5) < 0.2 && Math.abs(l.x - 284.5) < 0.2 && m.y < 118 && l.y > 118;
+  });
+  assert.equal(interiorMergeCut, false, 'coalesced gridlines must NOT cut through merged cell B3:C4');
+
+  // Verify LRU measureText cache + font tracking: rendering a 2nd frame hits measureText cache (0 new measureText calls!)
+  const prevMeasureCount = measureTextCount;
+  fontSetCount = 0;
+  renderer.renderNow();
+  assert.equal(measureTextCount, prevMeasureCount, '2nd frame must hit LRU textWidthCache with 0 measureText calls');
+  assert.ok(fontSetCount <= 5, `font state tracking must minimize ctx.font assignments (got ${fontSetCount})`);
+
+  renderer.dispose();
+});
+
+test('P1: Two-layer Offscreen Grid Cache skips WASM renderViewportFrame & header FFI on Marching Ants, scrollbar hover & selection moves, and invalidates on edits/scroll/zoom/theme/freeze/renderNow', () => {
+  function createBlittableCanvas() {
+    const { canvas, ops } = createRecordingCanvas();
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage = (img, dx, dy) => {
+      ops.push({ op: 'drawImage', img, dx, dy });
+    };
+    return { canvas, ops };
+  }
+
+  const backend = new StandaloneLightBackend({ localeId: 'vi-VN' });
+  backend.setCellInput(0, 0, 0, 'Doanh thu');
+  backend.setCellInput(0, 1, 0, '1500000');
+  backend.setSelectionState({
+    activeCell: { row: 0, col: 0 },
+    primaryRange: { startRow: 0, startCol: 0, endRow: 0, endCol: 0 },
+    extraRanges: [],
+    copyRange: { startRow: 0, startCol: 0, endRow: 1, endCol: 0 },
+    isCut: false,
+  });
+
+  let renderViewportCalls = 0;
+  let colWidthCalls = 0;
+  const origRender = backend.renderViewportFrame.bind(backend);
+  backend.renderViewportFrame = (...args) => {
+    renderViewportCalls++;
+    return origRender(...args);
+  };
+  const origColW = backend.getColWidthPx.bind(backend);
+  backend.getColWidthPx = (...args) => {
+    colWidthCalls++;
+    return origColW(...args);
+  };
+
+  let nextFrameCb = null;
+  const flushRaf = () => {
+    const cb = nextFrameCb;
+    nextFrameCb = null;
+    if (cb) cb(performance.now());
+  };
+
+  const { canvas, ops } = createBlittableCanvas();
+  const renderer = new CanvasViewportRenderer({
+    canvas,
+    backend,
+    reducedMotion: true,
+    requestFrame: (cb) => {
+      nextFrameCb = cb;
+      return 1;
+    },
+    cancelFrame: () => {
+      nextFrameCb = null;
+    },
+    createOffscreenCanvas: (w, h) => {
+      const off = createBlittableCanvas().canvas;
+      off.width = w;
+      off.height = h;
+      return off;
+    },
+  });
+
+  // 1. Initial full frame builds offscreen layers
+  renderer.setViewport({ viewportWidth: 640, viewportHeight: 400, dpr: 1 }, true);
+  assert.equal(renderer.lastRenderUsedGridCache, false);
+  assert.equal(renderViewportCalls, 1);
+  assert.ok(ops.filter((o) => o.op === 'drawImage').length === 2, 'full render composites base + fg offscreen layers');
+
+  // 2. Scrollbar hover -> overlay-only cache HIT (0 renderViewportFrame, 0 header colWidth FFI!)
+  ops.length = 0;
+  const colWBeforeHover = colWidthCalls;
+  renderer.setHoveredScrollbar('y');
+  flushRaf();
+  assert.equal(renderer.lastRenderUsedGridCache, true, 'scrollbar hover must hit grid layer cache');
+  assert.equal(renderViewportCalls, 1, 'scrollbar hover must NOT call renderViewportFrame');
+  assert.equal(colWidthCalls, colWBeforeHover, 'scrollbar hover must reuse cached header axis layout');
+  assert.equal(ops.filter((o) => o.op === 'drawImage').length, 2);
+
+  // 3. Pure selection move -> overlay-only cache HIT via invalidateOverlay() (0 renderViewportFrame!)
+  ops.length = 0;
+  backend.setSelectionState({
+    activeCell: { row: 2, col: 1 },
+    primaryRange: { startRow: 2, startCol: 1, endRow: 3, endCol: 2 },
+    extraRanges: [],
+    copyRange: { startRow: 0, startCol: 0, endRow: 1, endCol: 0 },
+    isCut: false,
+  });
+  renderer.invalidateOverlay();
+  flushRaf();
+  assert.equal(renderer.lastRenderUsedGridCache, true, 'pure selection move via invalidateOverlay() must hit grid layer cache');
+  assert.equal(renderViewportCalls, 1, 'pure selection move must NOT re-run renderViewportFrame');
+  // ActiveCell 2px inner ring must reflect the NEW position (row 2, col 1 -> x=164, y=88)
+  const activeRing = ops.find(
+    (o) => o.op === 'strokeRect' && o.lineWidth === 2 && o.x === 165 && o.y === 89,
+  );
+  assert.ok(activeRing, 'overlay-only selection move must paint updated ActiveCell ring at (2, 1)');
+
+  // 4. Data edit -> cache MISS!
+  backend.setCellInput(0, 1, 0, '2500000');
+  renderer.invalidate();
+  flushRaf();
+  assert.equal(renderer.lastRenderUsedGridCache, false, 'cell edit must invalidate grid layer cache');
+  assert.equal(renderViewportCalls, 2);
+
+  // 5. Style edit -> cache MISS!
+  backend.setRangeStyle(0, { startRow: 0, startCol: 0, endRow: 0, endCol: 0 }, { bold: true });
+  renderer.invalidate();
+  flushRaf();
+  assert.equal(renderer.lastRenderUsedGridCache, false, 'style edit must invalidate grid layer cache');
+  assert.equal(renderViewportCalls, 3);
+
+  // 6. Scroll -> cache MISS!
+  renderer.setViewport({ scrollY: 60 }, false);
+  flushRaf();
+  assert.equal(renderer.lastRenderUsedGridCache, false, 'scroll must invalidate grid layer cache');
+  assert.equal(renderViewportCalls, 4);
+
+  // 7. Zoom -> cache MISS!
+  renderer.setViewport({ zoom: 1.25 }, false);
+  flushRaf();
+  assert.equal(renderer.lastRenderUsedGridCache, false, 'zoom must invalidate grid layer cache');
+  assert.equal(renderViewportCalls, 5);
+
+  // 8. Theme change -> cache MISS!
+  renderer.setTheme('dark');
+  assert.equal(renderer.lastRenderUsedGridCache, false, 'theme change must invalidate grid layer cache');
+  assert.equal(renderViewportCalls, 6);
+
+  // 9. Freeze change -> cache MISS!
+  backend.setFreezePanes(0, 1, 1);
+  renderer.invalidate();
+  flushRaf();
+  assert.equal(renderer.lastRenderUsedGridCache, false, 'freeze panes change must invalidate grid layer cache');
+  assert.equal(renderViewportCalls, 7);
+
+  // 10. Explicit forced renderNow() -> cache MISS!
+  renderer.renderNow();
+  assert.equal(renderer.lastRenderUsedGridCache, false, 'explicit renderNow() must always force fresh rebuild');
+  assert.equal(renderViewportCalls, 8);
+
+  renderer.dispose();
+});
+
+test('P1/P2: HiDPI 125%/150% crispLine, 18px Vietnamese peer pill, 20px top-align padding, unwrapped \\n, CSS tokens & idle mirror caret', () => {
+  // 1. HiDPI 125% & 150% crispLine lands on exact physical pixel center (N + 0.5)
+  assert.equal(crispLine(120, 1), 120.5);
+  assert.equal(crispLine(120, 2), 120.25);
+  assert.ok(Math.abs(crispLine(101, 1.5) * 1.5 - 152.5) < 1e-9, '150% DPR odd coord must center on physical pixel 152.5');
+  assert.ok(Math.abs(crispLine(101, 1.25) * 1.25 - 126.5) < 1e-9, '125% DPR odd coord must center on physical pixel 126.5');
+
+  // 2. CSS tokens fixed (no undefined --rs-bg-pressed or --rs-selected-header-bg) + idle caret-color: transparent
+  const css = buildSpreadsheetShadowCss();
+  assert.equal(css.includes('--rs-bg-pressed'), false, 'undefined --rs-bg-pressed must be replaced with --rs-bg-active');
+  assert.equal(css.includes('--rs-selected-header-bg'), false, 'undefined --rs-selected-header-bg must be replaced with --rs-accent-soft');
+  assert.match(css, /\.rs-filter-color-text-btn:hover\s*\{[^}]*var\(--rs-bg-active\)/);
+  assert.match(css, /\.rs-filter-color-text-btn\[aria-pressed='true'\]\s*\{[^}]*var\(--rs-accent-soft\)/);
+  assert.match(css, /\.rs-cell-mirror\s*\{[^}]*caret-color:\s*transparent/);
+
+  // 3. Vietnamese 20px top-align padding, unwrapped \n sanitization, and 18px Peer Presence pill
+  const frameBuf = encodeRsf1Frame({
+    paneCount: 1,
+    cells: [
+      {
+        xPx: 44,
+        yPx: 28,
+        wPx: 140,
+        hPx: 20, // Minimum 20px row, top-aligned Vietnamese stacked diacritics
+        bgArgb: 0xffffffff,
+        fgArgb: 0xff22252a,
+        text: 'ẤỂệộạ',
+        style: { hAlign: Rsf1HAlign.Left, vAlign: Rsf1VAlign.Top },
+      },
+      {
+        xPx: 44,
+        yPx: 48,
+        wPx: 140,
+        hPx: 30,
+        bgArgb: 0xffffffff,
+        fgArgb: 0xff22252a,
+        text: 'Dòng 1\r\nDòng 2\nDòng 3',
+        style: { hAlign: Rsf1HAlign.Left, vAlign: Rsf1VAlign.Middle, wrap: false },
+      },
+    ],
+    overlays: [
+      {
+        kind: Rsf1OverlayKind.PaneSlice,
+        pane: Rsf1PaneId.BottomRight,
+        xPx: 0,
+        yPx: 0,
+        wPx: 0,
+        hPx: 0,
+        colorArgb: 0,
+        rawStrOffset: 2,
+      },
+      {
+        kind: Rsf1OverlayKind.PeerPresence,
+        pane: Rsf1PaneId.BottomRight,
+        flags: 0 | Rsf1PeerOverlayFlags.ShowNameTag,
+        xPx: 200,
+        yPx: 88,
+        wPx: 120,
+        hPx: 30,
+        label: 'Nguyễn Đức Quý',
+        aux: 9,
+      },
+    ],
+  });
+
+  const backend = new StandaloneLightBackend({ localeId: 'vi-VN' });
+  const { canvas, ops } = createRecordingCanvas();
+  const renderer = new CanvasViewportRenderer({ canvas, backend, reducedMotion: true });
+  renderer.setViewport({ viewportWidth: 640, viewportHeight: 400, dpr: 1 });
+  ops.length = 0;
+  renderer.paintDecodedFrame(decodeRsf1Frame(frameBuf), backend.getSheetMetrics(0), 0);
+
+  // 20px top-aligned row: yPx=28, lineHeightPx=18 -> vPad=1 -> startCenterY = 28 + 1 + 9 = 38 (bottom = 47 <= 28 + 19!)
+  const viTopOp = ops.find((o) => o.op === 'fillText' && o.text === 'ẤỂệộạ');
+  assert.ok(viTopOp, '20px top-aligned Vietnamese cell must render');
+  assert.equal(viTopOp.y, 38, 'top-aligned text on 20px row must relax top padding to 1px so bottom dots never clip');
+
+  // Unwrapped cell with embedded \r\n and \n renders clean space-separated single line
+  const unwrapOp = ops.find((o) => o.op === 'fillText' && o.text === 'Dòng 1 Dòng 2 Dòng 3');
+  assert.ok(unwrapOp, 'unwrapped cell must replace embedded newlines with spaces');
+
+  // Peer pill height must be 18px (docs/DESIGN.md §3.5): cell at yPx=88 with blank cell above -> pill y=70..88
+  const peerFillIdx = ops.findIndex(
+    (o) => o.op === 'fill' && o.fillStyle === PEER_PRESENCE_PALETTE[0].tagFill,
+  );
+  assert.ok(peerFillIdx > 0, 'Peer presence pill fill must be painted');
+  let pillBeginIdx = peerFillIdx - 1;
+  while (pillBeginIdx >= 0 && ops[pillBeginIdx].op !== 'beginPath') pillBeginIdx--;
+  const pillYs = ops
+    .slice(pillBeginIdx, peerFillIdx)
+    .filter((o) => typeof o.y === 'number')
+    .map((o) => o.y);
+  const pillHeight = Math.max(...pillYs) - Math.min(...pillYs);
+  assert.equal(pillHeight, 18, `Peer presence pill height must be 18px (got ${pillHeight}px)`);
+
+  // 4. InputController sets caretColor: 'transparent' when idle and visible color when editing
+  const textarea = createMockTextarea();
+  const input = new SpreadsheetInputController({ backend, renderer, textarea });
+  input.selectCell(0, 0);
+  assert.equal(textarea.style.caretColor, 'transparent', 'idle cell mirror must hide caret');
+  input.handleKeyDown({ key: 'F2' });
+  assert.notEqual(textarea.style.caretColor, 'transparent', 'active cell editor must restore caret');
+  input.handleKeyDown({ key: 'Escape' });
+  assert.equal(textarea.style.caretColor, 'transparent', 'canceling edit must hide caret again');
+
+  input.dispose();
+  renderer.dispose();
+});
+
+test('P1/P2 DOM: updateStatusBar preserves Zoom <select> node, renderSheetTabs diffs without teardown, formulaResizer cleans pointercancel/disconnect, DPI matchMedia updates dpr', () => {
+  // Minimal DOM environment exercising real RSpreadsheetElement lifecycle & DOM diffing
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevHTMLElement = globalThis.HTMLElement;
+  const prevCustomEvent = globalThis.CustomEvent;
+
+  const winListeners = new Map();
+  const dprQueries = [];
+  let mockDpr = 1;
+
+  class MiniEl {
+    constructor(tag) {
+      this.tagName = tag.toUpperCase();
+      this.ownerDocument = globalThis.document;
+      this.className = '';
+      this.dataset = {};
+      this.style = {
+        setProperty(k, v) {
+          this[k] = v;
+        },
+      };
+      this.attrs = new Map();
+      this.children = [];
+      this.parentElement = null;
+      this.listeners = new Map();
+      this.hidden = false;
+      this.disabled = false;
+      this.tabIndex = 0;
+      this.value = '';
+      this.textContent = '';
+      this.title = '';
+      this.readOnly = false;
+      this.offsetHeight = 32;
+      this.offsetWidth = 100;
+      this._clientWidthReads = 0;
+      this._innerHtml = '';
+    }
+    get clientWidth() {
+      this._clientWidthReads++;
+      return 800;
+    }
+    get clientHeight() {
+      this._clientWidthReads++;
+      return 500;
+    }
+    get options() {
+      return this.children.filter((c) => c.tagName === 'OPTION');
+    }
+    get innerHTML() {
+      return this._innerHtml;
+    }
+    set innerHTML(v) {
+      this._innerHtml = String(v);
+      for (const c of this.children) c.parentElement = null;
+      this.children = [];
+      if (this._innerHtml.includes('rs-swatch-bar')) {
+        const bar = new MiniEl('span');
+        bar.className = 'rs-swatch-bar';
+        this.appendChild(bar);
+      }
+    }
+    get childElementCount() {
+      return this.children.length;
+    }
+    get isConnected() {
+      return true;
+    }
+    setAttribute(k, v) {
+      this.attrs.set(k, String(v));
+    }
+    getAttribute(k) {
+      return this.attrs.get(k) ?? null;
+    }
+    hasAttribute(k) {
+      return this.attrs.has(k);
+    }
+    appendChild(child) {
+      if (child && typeof child === 'object') {
+        if (child.parentElement) {
+          const idx = child.parentElement.children.indexOf(child);
+          if (idx >= 0) child.parentElement.children.splice(idx, 1);
+        }
+        child.parentElement = this;
+        this.children.push(child);
+      }
+      return child;
+    }
+    append(...nodes) {
+      for (const n of nodes) this.appendChild(n);
+    }
+    prepend(...nodes) {
+      for (const n of nodes.reverse()) {
+        if (n && typeof n === 'object') {
+          if (n.parentElement) {
+            const idx = n.parentElement.children.indexOf(n);
+            if (idx >= 0) n.parentElement.children.splice(idx, 1);
+          }
+          n.parentElement = this;
+          this.children.unshift(n);
+        }
+      }
+    }
+    insertBefore(node, ref) {
+      if (!ref) return this.appendChild(node);
+      if (node.parentElement) {
+        const old = node.parentElement.children.indexOf(node);
+        if (old >= 0) node.parentElement.children.splice(old, 1);
+      }
+      const idx = this.children.indexOf(ref);
+      node.parentElement = this;
+      if (idx < 0) this.children.push(node);
+      else this.children.splice(idx, 0, node);
+      return node;
+    }
+    remove() {
+      if (!this.parentElement) return;
+      const idx = this.parentElement.children.indexOf(this);
+      if (idx >= 0) this.parentElement.children.splice(idx, 1);
+      this.parentElement = null;
+    }
+    contains(target) {
+      if (target === this) return true;
+      return this.children.some((c) => typeof c.contains === 'function' && c.contains(target));
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+      this.listeners.get(type).add(fn);
+    }
+    removeEventListener(type, fn) {
+      this.listeners.get(type)?.delete(fn);
+    }
+    dispatchEvent(ev) {
+      for (const fn of [...(this.listeners.get(ev.type) ?? [])]) fn(ev);
+      return true;
+    }
+    getBoundingClientRect() {
+      return { left: 0, top: 0, width: 800, height: 500, right: 800, bottom: 500 };
+    }
+    getContext() {
+      return createRecordingCanvas().canvas.getContext('2d');
+    }
+    focus() {}
+    querySelector(sel) {
+      this._querySelectorCalls = (this._querySelectorCalls ?? 0) + 1;
+      const cls = sel.startsWith('.') ? sel.slice(1) : null;
+      const walk = (node) => {
+        for (const c of node.children) {
+          if (cls && c.className.split(/\s+/).includes(cls)) return c;
+          const nested = walk(c);
+          if (nested) return nested;
+        }
+        return null;
+      };
+      return walk(this);
+    }
+    querySelectorAll(sel) {
+      const cls = sel.startsWith('.') ? sel.slice(1) : null;
+      const out = [];
+      const walk = (node) => {
+        for (const c of node.children) {
+          if (cls && c.className.split(/\s+/).includes(cls)) out.push(c);
+          walk(c);
+        }
+      };
+      walk(this);
+      return out;
+    }
+  }
+
+  class MiniHost extends MiniEl {
+    constructor() {
+      super('r-spreadsheet');
+      this.shadowRoot = null;
+    }
+    attachShadow() {
+      this.shadowRoot = new MiniEl('shadow-root');
+      return this.shadowRoot;
+    }
+  }
+
+  globalThis.document = {
+    hidden: false,
+    defaultView: null,
+    createElement: (tag) => new MiniEl(tag),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.window = {
+    get devicePixelRatio() {
+      return mockDpr;
+    },
+    matchMedia(query) {
+      const listeners = new Set();
+      const mq = {
+        media: query,
+        matches: false,
+        addEventListener(type, fn) {
+          if (type === 'change') listeners.add(fn);
+        },
+        removeEventListener(type, fn) {
+          if (type === 'change') listeners.delete(fn);
+        },
+        _fire() {
+          for (const fn of [...listeners]) fn({ matches: false });
+        },
+        _count: () => listeners.size,
+      };
+      if (query.includes('dppx')) dprQueries.push(mq);
+      return mq;
+    },
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      winListeners.get(type)?.delete(fn);
+    },
+  };
+  globalThis.document.defaultView = globalThis.window;
+  globalThis.HTMLElement = MiniHost;
+  globalThis.CustomEvent = class {
+    constructor(type, init = {}) {
+      this.type = type;
+      this.detail = init.detail;
+    }
+  };
+
+  try {
+    // Construct controller + internal fields cleanly via a minimal subclass bound to MiniHost methods
+    const el = new (class TestEl extends RSpreadsheetElement {})();
+    el.ownerDocument = globalThis.document;
+    el.attrs = new Map();
+    el.listeners = new Map();
+    el.shadowRoot = null;
+    el.attachShadow = MiniHost.prototype.attachShadow;
+    el.setAttribute = MiniHost.prototype.setAttribute;
+    el.getAttribute = MiniHost.prototype.getAttribute;
+    el.hasAttribute = MiniHost.prototype.hasAttribute;
+    el.dispatchEvent = MiniHost.prototype.dispatchEvent;
+
+    el.connectedCallback();
+
+    // 1. Zoom <select> DOM node identity preserved & 0 toolbar querySelector calls across arrow keys/edits/presence!
+    const toolbar = el.shadowRoot.querySelector('.rs-toolbar');
+    toolbar._querySelectorCalls = 0;
+    const zoomBefore = el.shadowRoot.querySelector('.rs-zoom-select');
+    assert.ok(zoomBefore, 'Zoom <select> must exist in status bar');
+    const tabsBefore = el.shadowRoot.querySelectorAll('.rs-sheet-tab');
+    assert.equal(tabsBefore.length, 1);
+    const firstTabBefore = tabsBefore[0];
+
+    el.backend.setCellInput(0, 0, 0, 'Xin chào');
+    el.backend.setSelectionState({
+      activeCell: { row: 0, col: 0 },
+      primaryRange: { startRow: 0, startCol: 0, endRow: 1, endCol: 1 },
+      extraRanges: [],
+      copyRange: null,
+      isCut: false,
+    });
+    el.controller.backend.setPeerPresences([
+      { peerId: 2, displayName: 'An', colorSlot: 1, activeSheetId: 1, cursor: { row: 1, col: 1 } },
+    ]);
+    el.syncDomChrome();
+    assert.equal(toolbar._querySelectorCalls, 0, 'syncToolbarActiveStates must use cached button/select maps with 0 querySelector calls');
+
+    const zoomAfter = el.shadowRoot.querySelector('.rs-zoom-select');
+    assert.strictEqual(zoomAfter, zoomBefore, 'updateStatusBar must reuse the exact Zoom <select> DOM node (no innerHTML teardown!)');
+    const tabsAfter = el.shadowRoot.querySelectorAll('.rs-sheet-tab');
+    assert.strictEqual(tabsAfter[0], firstTabBefore, 'renderSheetTabs must reuse unchanged .rs-sheet-tab DOM nodes');
+
+    // Adding a sheet creates a new tab; switching active sheet updates aria-selected in-place without recreating tabs!
+    el.backend.addSheet('Sheet2');
+    el.syncDomChrome();
+    const twoTabs = el.shadowRoot.querySelectorAll('.rs-sheet-tab');
+    assert.equal(twoTabs.length, 2);
+    const tab0Ref = twoTabs[0];
+    const tab1Ref = twoTabs[1];
+    el.backend.setActiveSheetIndex(0);
+    el.syncDomChrome();
+    const twoTabsAfterSwitch = el.shadowRoot.querySelectorAll('.rs-sheet-tab');
+    assert.strictEqual(twoTabsAfterSwitch[0], tab0Ref, 'sheet switch must update aria-selected in-place without recreating tabs');
+    assert.strictEqual(twoTabsAfterSwitch[1], tab1Ref);
+    assert.equal(tab0Ref.getAttribute('aria-selected'), 'true');
+    assert.equal(tab1Ref.getAttribute('aria-selected'), 'false');
+
+    // 2. Wheel event does NOT read stage.clientWidth/clientHeight (zero forced synchronous layout reflow!)
+    const stage = el.shadowRoot.querySelector('.rs-canvas-stage');
+    stage._clientWidthReads = 0;
+    stage.dispatchEvent({
+      type: 'wheel',
+      deltaMode: 0,
+      deltaX: 0,
+      deltaY: 60,
+      shiftKey: false,
+      ctrlKey: false,
+      preventDefault() {},
+    });
+    assert.equal(stage._clientWidthReads, 0, 'wheel handler must NOT force layout reflow via stage.clientWidth/clientHeight');
+
+    // 3. formulaResizer cleans up window listeners on pointercancel AND on disconnectedCallback!
+    const resizer = el.shadowRoot.querySelector('.rs-formula-resizer');
+    assert.ok(resizer);
+    resizer.dispatchEvent({ type: 'pointerdown', clientY: 100, preventDefault() {} });
+    assert.equal(winListeners.get('pointermove')?.size ?? 0, 1);
+    assert.equal(winListeners.get('pointercancel')?.size ?? 0, 1);
+    for (const fn of [...(winListeners.get('pointercancel') ?? [])]) fn({ type: 'pointercancel' });
+    assert.equal(winListeners.get('pointermove')?.size ?? 0, 0, 'pointercancel must clean up formulaResizer pointermove listener');
+    assert.equal(winListeners.get('pointerup')?.size ?? 0, 0);
+    assert.equal(winListeners.get('pointercancel')?.size ?? 0, 0);
+
+    // Mid-drag disconnect also cleans up window listeners!
+    resizer.dispatchEvent({ type: 'pointerdown', clientY: 100, preventDefault() {} });
+    assert.equal(winListeners.get('pointermove')?.size ?? 0, 1);
+
+    // 4. Multi-monitor DPI matchMedia updates renderer.dpr on change and cleans up on disconnect!
+    assert.ok(dprQueries.length >= 1, 'setupMediaAndResizeObservers must subscribe to (resolution: ...dppx)');
+    mockDpr = 1.5;
+    dprQueries.at(-1)._fire();
+    assert.equal(el.renderer.viewport.dpr, 1.5, 'DPI matchMedia change must update renderer dpr to 1.5');
+    assert.equal(dprQueries.at(-1).media, '(resolution: 1.5dppx)', 'DPI listener must re-arm for new DPR');
+
+    el.disconnectedCallback();
+    assert.equal(winListeners.get('pointermove')?.size ?? 0, 0, 'disconnectedCallback must clean up active formulaResizer listeners');
+    assert.equal(dprQueries.at(-1)._count(), 0, 'disconnectedCallback must clean up DPI matchMedia listener');
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.HTMLElement = prevHTMLElement;
+    globalThis.CustomEvent = prevCustomEvent;
+  }
+});
+
+test('R2 P0 #24-3: invalidate() busts grid cache on external decorator/volatile updates, input-controller arrows hit invalidateOverlay(), and RemoteHostBackendAdapter loadBytes/getSharedFrameSlice stay fresh', async () => {
+  function createBlittableCanvas() {
+    const { canvas, ops } = createRecordingCanvas();
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage = (img, dx, dy) => {
+      ops.push({ op: 'drawImage', img, dx, dy });
+    };
+    return { canvas, ops };
+  }
+
+  // 1. CellDecoratorPlugin external state change + renderer.invalidate() MUST bust grid cache!
+  let decoColor = '#FEF3C7';
+  const registry = new PluginRegistry();
+  registry.register({
+    id: 'r2-ext-state-deco',
+    name: 'External State Decorator',
+    version: '1.0.0',
+    apiVersion: '^1.0.0',
+    kind: 'cell-decorator',
+    getLook(ctx) {
+      return ctx.row === 0 && ctx.col === 0 ? { backColor: decoColor } : null;
+    },
+  });
+
+  const backend = new StandaloneLightBackend({ localeId: 'vi-VN' });
+  backend.attachPluginRegistry(registry);
+  backend.setCellInput(0, 0, 0, 'KPI');
+
+  let renderViewportCalls = 0;
+  const origRender = backend.renderViewportFrame.bind(backend);
+  backend.renderViewportFrame = (...args) => {
+    renderViewportCalls++;
+    return origRender(...args);
+  };
+
+  let nextFrameCb = null;
+  const flushRaf = () => {
+    const cb = nextFrameCb;
+    nextFrameCb = null;
+    if (cb) cb(performance.now());
+  };
+
+  const offscreenCanvases = [];
+  const { canvas } = createBlittableCanvas();
+  const renderer = new CanvasViewportRenderer({
+    canvas,
+    backend,
+    pluginRegistry: registry,
+    reducedMotion: true,
+    requestFrame: (cb) => {
+      nextFrameCb = cb;
+      return 1;
+    },
+    cancelFrame: () => {
+      nextFrameCb = null;
+    },
+    createOffscreenCanvas: (w, h) => {
+      const rec = createBlittableCanvas();
+      rec.canvas.width = w;
+      rec.canvas.height = h;
+      offscreenCanvases.push(rec);
+      return rec.canvas;
+    },
+  });
+
+  renderer.setViewport({ viewportWidth: 640, viewportHeight: 400, dpr: 1 }, true);
+  assert.equal(renderViewportCalls, 1);
+  assert.equal(renderer.lastRenderUsedGridCache, false);
+  const baseOps = offscreenCanvases[0].ops;
+  assert.ok(
+    baseOps.some((o) => o.op === 'fillRect' && o.fillStyle === '#FEF3C7'),
+    'initial render must paint decorator color #FEF3C7',
+  );
+
+  // Arrow-key navigation via SpreadsheetInputController MUST call invalidateOverlay() -> cache HIT!
+  const textarea = createMockTextarea();
+  const input = new SpreadsheetInputController({ backend, renderer, textarea });
+  input.selectCell(0, 0);
+  flushRaf();
+  assert.equal(renderer.lastRenderUsedGridCache, true, 'selectCell must hit grid cache via invalidateOverlay()');
+  assert.equal(renderViewportCalls, 1);
+  input.handleKeyDown({ key: 'ArrowRight' });
+  flushRaf();
+  assert.equal(renderer.lastRenderUsedGridCache, true, 'ArrowRight must hit grid cache via invalidateOverlay()');
+  assert.equal(renderViewportCalls, 1, 'arrow navigation must incur 0 extra renderViewportFrame calls');
+
+  // Mutate decorator external state WITHOUT bumping backend contentVersion, then call renderer.invalidate()!
+  baseOps.length = 0;
+  decoColor = '#DCFCE7';
+  renderer.invalidate();
+  flushRaf();
+  assert.equal(renderer.lastRenderUsedGridCache, false, 'explicit invalidate() MUST bust offscreen grid layer cache');
+  assert.equal(renderViewportCalls, 2, 'explicit invalidate() must call renderViewportFrame');
+  assert.ok(
+    baseOps.some((o) => o.op === 'fillRect' && o.fillStyle === '#DCFCE7'),
+    'rebuilt base layer must paint updated decorator color #DCFCE7 (never stale #FEF3C7)',
+  );
+
+  input.dispose();
+  renderer.dispose();
+
+  // 2. RemoteHostBackendAdapter.loadBytes (invokeBinary early return) bumps contentVersion!
+  const remoteBinary = new RemoteHostBackendAdapter({
+    postCommand() {},
+    async invokeBinary() {
+      return new Uint8Array(0);
+    },
+  });
+  const verBefore = remoteBinary.getContentVersion();
+  assert.equal(typeof verBefore, 'number');
+  await remoteBinary.loadBytes(new Uint8Array([0x50, 0x4b, 0x03, 0x04]), false);
+  assert.equal(
+    remoteBinary.getContentVersion(),
+    verBefore + 1,
+    'RemoteHostBackendAdapter.loadBytes with invokeBinary must bump contentVersion',
+  );
+
+  // 3. RemoteHostBackendAdapter with getSharedFrameSlice (without attachSharedBuffer) disables grid cache hits!
+  let sharedSliceCalls = 0;
+  const freshFrame = encodeRsf1Frame({
+    cells: [{ xPx: 44, yPx: 28, wPx: 120, hPx: 30, bgArgb: 0xffffffff, fgArgb: 0xff22252a, text: 'Host' }],
+  });
+  const remoteSlice = new RemoteHostBackendAdapter({
+    postCommand() {},
+    getSharedFrameSlice() {
+      sharedSliceCalls++;
+      return { buffer: freshFrame.buffer, byteOffset: freshFrame.byteOffset, byteLength: freshFrame.byteLength };
+    },
+  });
+  assert.equal(
+    remoteSlice.getContentVersion(),
+    undefined,
+    'RemoteHostBackendAdapter with getSharedFrameSlice & no attachSharedBuffer must return undefined contentVersion',
+  );
+
+  let sliceRaf = null;
+  const sliceCanvas = createBlittableCanvas().canvas;
+  const sliceRenderer = new CanvasViewportRenderer({
+    canvas: sliceCanvas,
+    backend: remoteSlice,
+    reducedMotion: true,
+    requestFrame: (cb) => {
+      sliceRaf = cb;
+      return 1;
+    },
+    cancelFrame: () => {
+      sliceRaf = null;
+    },
+    createOffscreenCanvas: (w, h) => {
+      const c = createBlittableCanvas().canvas;
+      c.width = w;
+      c.height = h;
+      return c;
+    },
+  });
+  sliceRenderer.setViewport({ viewportWidth: 640, viewportHeight: 400, dpr: 1 }, true);
+  assert.equal(sharedSliceCalls, 1);
+  // Even invalidateOverlay() MUST bypass cache when getContentVersion() returns undefined!
+  sliceRenderer.invalidateOverlay();
+  if (sliceRaf) sliceRaf(performance.now());
+  assert.equal(sliceRenderer.lastRenderUsedGridCache, false, 'getSharedFrameSlice without attachSharedBuffer must disable grid cache hits');
+  assert.equal(sharedSliceCalls, 2);
+  sliceRenderer.dispose();
+});
+
+test('R2 P1 #26-2: setExternalPaused & <r-spreadsheet>.setAnimationsPaused(true/false) stop & resume Marching Ants timer cleanly', () => {
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const mockDoc = {
+    hidden: false,
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set());
+      docListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      docListeners.get(type)?.delete(fn);
+    },
+  };
+  const mockWin = {
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      winListeners.get(type)?.delete(fn);
+    },
+  };
+  const fire = (map, type) => {
+    for (const fn of [...(map.get(type) ?? [])]) fn();
+  };
+
+  const backend = new StandaloneLightBackend({ localeId: 'vi-VN' });
+  backend.setSelectionState({
+    activeCell: { row: 0, col: 0 },
+    primaryRange: { startRow: 0, startCol: 0, endRow: 0, endCol: 0 },
+    extraRanges: [],
+    copyRange: { startRow: 0, startCol: 0, endRow: 1, endCol: 1 },
+    isCut: false,
+  });
+
+  const { canvas } = createRecordingCanvas();
+  const renderer = new CanvasViewportRenderer({
+    canvas,
+    backend,
+    reducedMotion: false,
+    doc: mockDoc,
+    win: mockWin,
+  });
+
+  renderer.renderNow();
+  assert.equal(renderer.isMarchingAntsTimerActive, true);
+  assert.equal(renderer.isExternalPaused, false);
+
+  // Pause for native OS modal dialog -> timer stops immediately
+  renderer.setExternalPaused(true);
+  assert.equal(renderer.isExternalPaused, true);
+  assert.equal(renderer.isMarchingAntsTimerActive, false, 'setExternalPaused(true) must immediately stop antsTimer');
+
+  // Window focus, visibilitychange, and renderNow MUST NOT resume timer while externalPaused is true
+  fire(winListeners, 'focus');
+  fire(docListeners, 'visibilitychange');
+  renderer.renderNow();
+  assert.equal(renderer.isMarchingAntsTimerActive, false, 'timer must remain stopped while externalPaused is true');
+
+  // If document is hidden when external pause clears, timer must stay stopped until visible
+  mockDoc.hidden = true;
+  fire(docListeners, 'visibilitychange');
+  renderer.setExternalPaused(false);
+  assert.equal(renderer.isMarchingAntsTimerActive, false, 'must stay paused if document.hidden is still true');
+
+  // All pause conditions clear -> resumes cleanly!
+  mockDoc.hidden = false;
+  fire(docListeners, 'visibilitychange');
+  assert.equal(renderer.isMarchingAntsTimerActive, true, 'must resume once externalPaused=false, visible, and focused');
+
+  renderer.dispose();
+});
+
+test('R2 P1 #26-1, #26-4, #24-8 & #26-2 DOM: hide-app-actions, flat, cancelable rs-print-request, cachedStageWidth=0 fallback, and el.setAnimationsPaused', () => {
+  const css = buildSpreadsheetShadowCss();
+  assert.match(css, /:host\(\[flat\]\)\s+\.rs-root[\s\S]*border:\s*none[\s\S]*border-radius:\s*0[\s\S]*box-shadow:\s*none/);
+
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevHTMLElement = globalThis.HTMLElement;
+  const prevCustomEvent = globalThis.CustomEvent;
+  const prevResizeObserver = globalThis.ResizeObserver;
+
+  let roCallback = null;
+  let stageRectWidth = 0;
+  let stageRectHeight = 0;
+  let stageClientWidth = 420;
+  let stageClientHeight = 300;
+
+  class MiniEl {
+    constructor(tag) {
+      this.tagName = tag.toUpperCase();
+      this.ownerDocument = globalThis.document;
+      this.className = '';
+      this.dataset = {};
+      this.style = {
+        setProperty(k, v) {
+          this[k] = v;
+        },
+      };
+      this.attrs = new Map();
+      this.children = [];
+      this.parentElement = null;
+      this.listeners = new Map();
+      this.hidden = false;
+      this.disabled = false;
+      this.tabIndex = 0;
+      this.value = '';
+      this.textContent = '';
+      this.title = '';
+      this.readOnly = false;
+      this.offsetHeight = 32;
+      this.offsetWidth = 100;
+      this._innerHtml = '';
+    }
+    get clientWidth() {
+      return this.className.includes('rs-canvas-stage') ? stageClientWidth : 420;
+    }
+    get clientHeight() {
+      return this.className.includes('rs-canvas-stage') ? stageClientHeight : 300;
+    }
+    get options() {
+      return this.children.filter((c) => c.tagName === 'OPTION');
+    }
+    get innerHTML() {
+      return this._innerHtml;
+    }
+    set innerHTML(v) {
+      this._innerHtml = String(v);
+      for (const c of this.children) c.parentElement = null;
+      this.children = [];
+      if (this._innerHtml.includes('rs-swatch-bar')) {
+        const bar = new MiniEl('span');
+        bar.className = 'rs-swatch-bar';
+        this.appendChild(bar);
+      }
+    }
+    get childElementCount() {
+      return this.children.length;
+    }
+    get isConnected() {
+      return true;
+    }
+    setAttribute(k, v) {
+      const old = this.attrs.has(k) ? this.attrs.get(k) : null;
+      const next = String(v);
+      this.attrs.set(k, next);
+      this.attributeChangedCallback?.(k, old, next);
+    }
+    removeAttribute(k) {
+      const old = this.attrs.has(k) ? this.attrs.get(k) : null;
+      if (old !== null) {
+        this.attrs.delete(k);
+        this.attributeChangedCallback?.(k, old, null);
+      }
+    }
+    getAttribute(k) {
+      return this.attrs.get(k) ?? null;
+    }
+    hasAttribute(k) {
+      return this.attrs.has(k);
+    }
+    appendChild(child) {
+      if (child && typeof child === 'object') {
+        if (child.parentElement) {
+          const idx = child.parentElement.children.indexOf(child);
+          if (idx >= 0) child.parentElement.children.splice(idx, 1);
+        }
+        child.parentElement = this;
+        this.children.push(child);
+      }
+      return child;
+    }
+    append(...nodes) {
+      for (const n of nodes) this.appendChild(n);
+    }
+    prepend(...nodes) {
+      for (const n of nodes.reverse()) {
+        if (n && typeof n === 'object') {
+          if (n.parentElement) {
+            const idx = n.parentElement.children.indexOf(n);
+            if (idx >= 0) n.parentElement.children.splice(idx, 1);
+          }
+          n.parentElement = this;
+          this.children.unshift(n);
+        }
+      }
+    }
+    insertBefore(node, ref) {
+      if (!ref) return this.appendChild(node);
+      if (node.parentElement) {
+        const old = node.parentElement.children.indexOf(node);
+        if (old >= 0) node.parentElement.children.splice(old, 1);
+      }
+      const idx = this.children.indexOf(ref);
+      node.parentElement = this;
+      if (idx < 0) this.children.push(node);
+      else this.children.splice(idx, 0, node);
+      return node;
+    }
+    remove() {
+      if (!this.parentElement) return;
+      const idx = this.parentElement.children.indexOf(this);
+      if (idx >= 0) this.parentElement.children.splice(idx, 1);
+      this.parentElement = null;
+    }
+    contains(target) {
+      if (target === this) return true;
+      return this.children.some((c) => typeof c.contains === 'function' && c.contains(target));
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+      this.listeners.get(type).add(fn);
+    }
+    removeEventListener(type, fn) {
+      this.listeners.get(type)?.delete(fn);
+    }
+    dispatchEvent(ev) {
+      for (const fn of [...(this.listeners.get(ev.type) ?? [])]) fn(ev);
+      return !ev.defaultPrevented;
+    }
+    getBoundingClientRect() {
+      if (this.className.includes('rs-canvas-stage')) {
+        return { left: 0, top: 0, width: stageRectWidth, height: stageRectHeight, right: stageRectWidth, bottom: stageRectHeight };
+      }
+      return { left: 0, top: 0, width: 420, height: 300, right: 420, bottom: 300 };
+    }
+    getContext() {
+      return createRecordingCanvas().canvas.getContext('2d');
+    }
+    focus() {}
+    querySelector(sel) {
+      return this.querySelectorAll(sel)[0] ?? null;
+    }
+    querySelectorAll(sel) {
+      const cls = sel.startsWith('.') ? sel.slice(1) : null;
+      const cmdMatch = /^\[data-cmd="([^"]+)"\]$/.exec(sel);
+      const out = [];
+      const walk = (node) => {
+        for (const c of node.children) {
+          if (cls && c.className.split(/\s+/).includes(cls)) out.push(c);
+          else if (cmdMatch && c.dataset['cmd'] === cmdMatch[1]) out.push(c);
+          walk(c);
+        }
+      };
+      walk(this);
+      return out;
+    }
+  }
+
+  class MiniHost extends MiniEl {
+    constructor() {
+      super('r-spreadsheet');
+      this.shadowRoot = null;
+    }
+    attachShadow() {
+      this.shadowRoot = new MiniEl('shadow-root');
+      return this.shadowRoot;
+    }
+  }
+
+  globalThis.document = {
+    hidden: false,
+    defaultView: null,
+    createElement: (tag) => new MiniEl(tag),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.window = {
+    devicePixelRatio: 1,
+    matchMedia() {
+      return { matches: false, addEventListener() {}, removeEventListener() {} };
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.document.defaultView = globalThis.window;
+  globalThis.HTMLElement = MiniHost;
+  globalThis.CustomEvent = class {
+    constructor(type, init = {}) {
+      this.type = type;
+      this.detail = init.detail;
+      this.bubbles = Boolean(init.bubbles);
+      this.composed = Boolean(init.composed);
+      this.cancelable = Boolean(init.cancelable);
+      this.defaultPrevented = false;
+    }
+    preventDefault() {
+      if (this.cancelable) this.defaultPrevented = true;
+    }
+  };
+  globalThis.ResizeObserver = class {
+    constructor(cb) {
+      roCallback = cb;
+    }
+    observe() {}
+    disconnect() {}
+  };
+
+  function makeEl() {
+    const el = new (class TestEl extends RSpreadsheetElement {})();
+    el.ownerDocument = globalThis.document;
+    el.attrs = new Map();
+    el.listeners = new Map();
+    el.shadowRoot = null;
+    el.attachShadow = MiniHost.prototype.attachShadow;
+    el.setAttribute = MiniHost.prototype.setAttribute;
+    el.removeAttribute = MiniHost.prototype.removeAttribute;
+    el.getAttribute = MiniHost.prototype.getAttribute;
+    el.hasAttribute = MiniHost.prototype.hasAttribute;
+    el.addEventListener = MiniHost.prototype.addEventListener;
+    el.removeEventListener = MiniHost.prototype.removeEventListener;
+    el.dispatchEvent = MiniHost.prototype.dispatchEvent;
+    return el;
+  }
+
+  try {
+    // 1. Observed attributes include hide-app-actions & flat
+    assert.ok(RSpreadsheetElement.observedAttributes.includes('hide-app-actions'));
+    assert.ok(RSpreadsheetElement.observedAttributes.includes('flat'));
+
+    // 2. Desktop / Embedded host mode: hide-app-actions + flat + pre-mount setAnimationsPaused(true)
+    const el = makeEl();
+    el.setAttribute('hide-app-actions', '');
+    el.setAttribute('flat', '');
+    el.setAnimationsPaused(true);
+    el.connectedCallback();
+
+    assert.equal(el.hideAppActions, true);
+    assert.equal(el.flat, true);
+    const root = el.shadowRoot.querySelector('.rs-root');
+    assert.equal(root.dataset['flat'], 'true');
+    assert.equal(root.dataset['hideAppActions'], 'true');
+    assert.equal(el.renderer.isExternalPaused, true, 'pre-mount setAnimationsPaused(true) must persist onto renderer');
+
+    // Group 7 is absent and toolbar does NOT end with a dangling separator
+    const toolbar = el.shadowRoot.querySelector('.rs-toolbar');
+    assert.equal(toolbar.querySelector('[data-cmd="toggle-theme"]'), null, 'hide-app-actions must hide Group 7 buttons');
+    assert.notEqual(
+      toolbar.children.at(-1)?.className,
+      'rs-tb-sep',
+      'hiding Group 7 must not leave a trailing dangling separator',
+    );
+
+    // Marching Ants stays paused while setAnimationsPaused(true) and resumes on setAnimationsPaused(false)
+    el.backend.setSelectionState({
+      activeCell: { row: 0, col: 0 },
+      primaryRange: { startRow: 0, startCol: 0, endRow: 0, endCol: 0 },
+      extraRanges: [],
+      copyRange: { startRow: 0, startCol: 0, endRow: 0, endCol: 0 },
+      isCut: false,
+    });
+    el.renderer.renderNow();
+    assert.equal(el.renderer.isMarchingAntsTimerActive, false);
+    el.setAnimationsPaused(false);
+    assert.equal(el.renderer.isMarchingAntsTimerActive, true);
+    el.setAnimationsPaused(true);
+    assert.equal(el.renderer.isMarchingAntsTimerActive, false);
+
+    // Ctrl+P with hide-app-actions + desktop rs-print-request listener -> listener handles it, core modal stays CLOSED!
+    const printEvents = [];
+    const onPrint = (e) => {
+      printEvents.push(e);
+      e.preventDefault();
+    };
+    el.addEventListener('rs-print-request', onPrint);
+    let keyPrevented = false;
+    let keyStopped = false;
+    const handledWithListener = el.inputController.handleKeyDown({
+      key: 'p',
+      ctrlKey: true,
+      preventDefault() {
+        keyPrevented = true;
+      },
+      stopPropagation() {
+        keyStopped = true;
+      },
+    });
+    assert.equal(printEvents.length, 1, 'Ctrl+P must emit rs-print-request');
+    assert.equal(printEvents[0].cancelable, true);
+    assert.equal(printEvents[0].bubbles, true);
+    assert.equal(printEvents[0].composed, true);
+    assert.equal(handledWithListener, true);
+    assert.equal(keyPrevented, true);
+    assert.equal(keyStopped, true);
+    assert.equal(el.shadowRoot.querySelector('.rs-dialog'), null, 'core internal print modal must NOT open when rs-print-request is prevented');
+
+    // Ctrl+P with hide-app-actions and NO listener -> core modal STILL suppressed & event allowed to bubble to host window!
+    el.removeEventListener('rs-print-request', onPrint);
+    keyPrevented = false;
+    keyStopped = false;
+    const handledWithoutListener = el.inputController.handleKeyDown({
+      key: 'p',
+      ctrlKey: true,
+      preventDefault() {
+        keyPrevented = true;
+      },
+      stopPropagation() {
+        keyStopped = true;
+      },
+    });
+    assert.equal(handledWithoutListener, false, 'hide-app-actions without listener must let Ctrl+P bubble to host shell');
+    assert.equal(keyPrevented, false);
+    assert.equal(keyStopped, false);
+    assert.equal(el.shadowRoot.querySelector('.rs-dialog'), null, 'hide-app-actions must suppress core internal print modal');
+
+    // 3. Standalone web mode: clearing hide-app-actions & flat restores Group 7 & internal Ctrl+P Print Preview!
+    el.hideAppActions = false;
+    el.flat = false;
+    assert.equal(root.dataset['flat'], 'false');
+    assert.equal(root.dataset['hideAppActions'], 'false');
+    assert.ok(toolbar.querySelector('[data-cmd="toggle-theme"]'), 'clearing hideAppActions must restore Group 7');
+
+    // Standalone web with cancelable rs-print-request listener still cancels core modal
+    el.addEventListener('rs-print-request', onPrint);
+    el.inputController.handleKeyDown({ key: 'p', ctrlKey: true, preventDefault() {}, stopPropagation() {} });
+    assert.equal(el.shadowRoot.querySelector('.rs-dialog'), null, 'cancelable rs-print-request must suppress core modal in standalone web too');
+    el.removeEventListener('rs-print-request', onPrint);
+
+    // Standalone web without listener opens core internal Print Preview modal identically to before!
+    el.inputController.handleKeyDown({ key: 'p', ctrlKey: true, preventDefault() {}, stopPropagation() {} });
+    assert.ok(el.shadowRoot.querySelector('.rs-dialog'), 'standalone Ctrl+P must open core Print Preview dialog');
+
+    // 4. [P1 #24-8] cachedStageWidth / cachedStageHeight start at 0 -> CellPrompt falls back to stage.clientWidth (420px)!
+    assert.equal(el.cachedStageWidth, 0, 'cachedStageWidth must start at 0 when initial getBoundingClientRect is 0x0');
+    assert.equal(el.cachedStageHeight, 0);
+    assert.equal(el.cellPrompt.host.stageSize, undefined, 'CellPromptHost.stageSize must return undefined when cached dims are 0');
+
+    // Place a list validation on column 3 (offset 44 + 3*120 = 404, right = 524 > 420 -> arrow must clamp to 420 - 20 = 400px, NOT 780px!)
+    el.backend.getDataValidationAt = (_s, r, c) =>
+      r === 0 && c === 3 ? { kind: 'list', dropdown: true, showInput: false, inputTitle: '', inputMessage: '' } : null;
+    el.inputController.selectCell(0, 3);
+    el.cellPrompt.update();
+    const arrow = el.shadowRoot.querySelector('.rs-list-arrow');
+    assert.equal(arrow.hidden, false);
+    assert.equal(arrow.style.left, '400px', 'dropdown arrow must clamp using fallback clientWidth=420 (420-20=400px), not stale 800px');
+
+    // ResizeObserver updates cached dims -> then 0x0 hidden container resets them to 0 -> disconnectedCallback resets to 0
+    roCallback?.([{ contentRect: { width: 640, height: 360 } }]);
+    assert.deepEqual(el.cellPrompt.host.stageSize, { width: 640, height: 360 });
+    roCallback?.([{ contentRect: { width: 0, height: 0 } }]);
+    assert.equal(el.cellPrompt.host.stageSize, undefined, '0x0 hidden ResizeObserver must reset cachedStageWidth/Height to 0');
+    roCallback?.([{ contentRect: { width: 700, height: 400 } }]);
+    assert.deepEqual(el.cellPrompt.host.stageSize, { width: 700, height: 400 });
+
+    el.disconnectedCallback();
+    assert.equal(el.cachedStageWidth, 0, 'disconnectedCallback must reset cachedStageWidth to 0');
+    assert.equal(el.cachedStageHeight, 0, 'disconnectedCallback must reset cachedStageHeight to 0');
+    assert.equal(el.cellPrompt.host.stageSize, undefined);
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.HTMLElement = prevHTMLElement;
+    globalThis.CustomEvent = prevCustomEvent;
+    globalThis.ResizeObserver = prevResizeObserver;
+  }
+});
+
+test('R2 P1 #24-7: moveSheet peer presence isolation prevents ghost peer on wrong sheet during grid-cache hits and tab dots', () => {
+  function createBlittableCanvas() {
+    const { canvas, ops } = createRecordingCanvas();
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage = (img, dx, dy) => {
+      ops.push({ op: 'drawImage', img, dx, dy });
+    };
+    return { canvas, ops };
+  }
+
+  // Simulate post-moveSheet(0, 1) exact WASM sheet IDs: tab index 0 has id=1, tab index 1 has id=0!
+  const backend = new StandaloneLightBackend({ localeId: 'vi-VN', sheetNames: ['Sheet2', 'Sheet1'] });
+  backend.sheets[0].id = 1;
+  backend.sheets[1].id = 0;
+
+  let nextFrameCb = null;
+  const flushRaf = () => {
+    const cb = nextFrameCb;
+    nextFrameCb = null;
+    if (cb) cb(performance.now());
+  };
+
+  const { canvas, ops } = createBlittableCanvas();
+  const renderer = new CanvasViewportRenderer({
+    canvas,
+    backend,
+    reducedMotion: true,
+    requestFrame: (cb) => {
+      nextFrameCb = cb;
+      return 1;
+    },
+    cancelFrame: () => {
+      nextFrameCb = null;
+    },
+    createOffscreenCanvas: (w, h) => {
+      const c = createBlittableCanvas().canvas;
+      c.width = w;
+      c.height = h;
+      return c;
+    },
+  });
+
+  // Prime grid cache on sheetIdx=0 (which has id=1!)
+  backend.setActiveSheetIndex(0);
+  renderer.setViewport({ viewportWidth: 640, viewportHeight: 400, dpr: 1 }, true);
+
+  // Add peer on Sheet1 (activeSheetId = 0, which matches sheetIdx=0 numerically but NOT id=1!)
+  ops.length = 0;
+  backend.setPeerPresences([
+    {
+      peerId: 7,
+      displayName: 'GhostPeer',
+      colorSlot: 2,
+      activeSheetId: 0,
+      cursor: { row: 1, col: 1 },
+    },
+  ]);
+  renderer.invalidateOverlay();
+  flushRaf();
+  assert.equal(renderer.lastRenderUsedGridCache, true);
+  assert.equal(
+    ops.some((o) => o.op === 'fillText' && o.text === 'GhostPeer'),
+    false,
+    'peer with activeSheetId=0 must NOT ghost-render on tab index 0 whose sheet id is 1',
+  );
+
+  // Switch to sheetIdx=1 (whose sheet id IS 0) -> seed occupied boxes with a peer on sheet id=0, then verify cache hit renders GhostPeer!
+  backend.setActiveSheetIndex(1);
+  backend.setPeerPresences([
+    {
+      peerId: 7,
+      displayName: 'GhostPeer',
+      colorSlot: 2,
+      activeSheetId: 0,
+      cursor: { row: 1, col: 1 },
+    },
+  ]);
+  renderer.setViewport({ viewportWidth: 640, viewportHeight: 400, dpr: 1 }, true);
+  // Move GhostPeer on sheetIdx=1 -> overlay-only cache HIT must render GhostPeer!
+  ops.length = 0;
+  backend.setPeerPresences([
+    {
+      peerId: 7,
+      displayName: 'GhostPeer',
+      colorSlot: 2,
+      activeSheetId: 0,
+      cursor: { row: 2, col: 1 },
+    },
+  ]);
+  renderer.invalidateOverlay();
+  flushRaf();
+  assert.equal(renderer.lastRenderUsedGridCache, true, 'moving GhostPeer on tab 1 (id=0) must hit grid cache');
+  assert.equal(
+    ops.some((o) => o.op === 'fillText' && o.text === 'GhostPeer'),
+    true,
+    'peer with activeSheetId=0 MUST render on tab index 1 whose sheet id is 0',
+  );
+
+  // Also verify with a real peer on tab 0 (id=1) so hasOccupiedBoxes=true, GhostPeer (activeSheetId=0) STILL never ghosts onto tab 0!
+  backend.setActiveSheetIndex(0);
+  backend.setPeerPresences([
+    { peerId: 8, displayName: 'RealPeer', colorSlot: 1, activeSheetId: 1, cursor: { row: 0, col: 0 } },
+  ]);
+  renderer.setViewport({ viewportWidth: 640, viewportHeight: 400, dpr: 1 }, true);
+  ops.length = 0;
+  backend.setPeerPresences([
+    { peerId: 8, displayName: 'RealPeer', colorSlot: 1, activeSheetId: 1, cursor: { row: 1, col: 0 } },
+    { peerId: 7, displayName: 'GhostPeer', colorSlot: 2, activeSheetId: 0, cursor: { row: 2, col: 1 } },
+  ]);
+  renderer.invalidateOverlay();
+  flushRaf();
+  assert.equal(renderer.lastRenderUsedGridCache, true, 'overlay move with active peer must hit grid cache');
+  assert.equal(ops.some((o) => o.op === 'fillText' && o.text === 'RealPeer'), true, 'RealPeer (id=1) must render on tab 0 (id=1)');
+  assert.equal(ops.some((o) => o.op === 'fillText' && o.text === 'GhostPeer'), false, 'GhostPeer (id=0) must NOT ghost onto tab 0 (id=1)');
+
+  renderer.dispose();
+});
+
+test('R2 P1 #29-2c: WasmBackendAdapter consumes 1-call batched visible_axis_layout (0 per-axis FFI) with graceful fallback', () => {
+  // 1. Engine WITH visible_axis_layout: 1 batched call replaces all per-col/per-row FFI!
+  let batchedCalls = 0;
+  let perAxisCalls = 0;
+  const engine = new EngineStub('vi-VN');
+  engine.sheet_metrics = () =>
+    new Float64Array([1000, 52, 30, 120, 44, 28, 1, 1, 120, 30, 6240, 30000]);
+  engine.render_viewport = () => {
+    const frame = encodeRsf1Frame({
+      frozenXPx: 44 + 120,
+      frozenYPx: 28 + 30,
+      cells: [
+        { xPx: 44, yPx: 28, wPx: 120, hPx: 30, bgArgb: 0xffffffff, fgArgb: 0xff22252a, text: 'Frozen' },
+      ],
+    });
+    new Uint8Array(EngineStub.memory.buffer).set(frame, 1024);
+    return frame.byteLength;
+  };
+  engine.visible_axis_layout = (_sheet, _sx, _sy, _vw, _vh) => {
+    batchedCalls++;
+    // frozenC=1 (col 0), scrollC=2 (col 2, col 3), frozenR=1 (row 0), scrollR=2 (row 10, row 11)
+    return new Float64Array([
+      1, 2, 1, 2,
+      0, 0, 120,
+      2, 240, 120,
+      3, 360, 120,
+      0, 0, 30,
+      10, 300, 30,
+      11, 330, 30,
+    ]);
+  };
+  for (const fn of ['col_at', 'row_at', 'col_offset_px', 'row_offset_px', 'col_width_px', 'row_height_px', 'is_col_hidden', 'is_row_hidden']) {
+    engine[fn] = () => {
+      perAxisCalls++;
+      return 0;
+    };
+  }
+
+  const adapter = new WasmBackendAdapter({
+    localeId: 'vi-VN',
+    wasmModule: {
+      memory: EngineStub.memory,
+      WorkbookEngine: Object.assign(
+        function () {
+          return engine;
+        },
+        { load_bytes: EngineStub.load_bytes },
+      ),
+    },
+  });
+
+  const { canvas, ops } = createRecordingCanvas();
+  const renderer = new CanvasViewportRenderer({ canvas, backend: adapter, reducedMotion: true });
+  renderer.setViewport({ scrollX: 120, scrollY: 270, viewportWidth: 640, viewportHeight: 400, dpr: 1 }, true);
+
+  assert.equal(batchedCalls, 1, 'scroll frame must issue exactly 1 visible_axis_layout FFI call');
+  assert.equal(perAxisCalls, 0, 'batched fast path must issue 0 per-row/per-col FFI calls for headers');
+  assert.ok(ops.some((o) => o.op === 'fillText' && o.text === 'A'), 'frozen col A header must paint');
+  assert.ok(ops.some((o) => o.op === 'fillText' && o.text === 'C'), 'scrolled col C header must paint');
+  assert.ok(ops.some((o) => o.op === 'fillText' && o.text === 'D'), 'scrolled col D header must paint');
+  assert.ok(ops.some((o) => o.op === 'fillText' && o.text === '1'), 'frozen row 1 header must paint');
+  assert.ok(ops.some((o) => o.op === 'fillText' && o.text === '11'), 'scrolled row 11 header must paint');
+  assert.ok(ops.some((o) => o.op === 'fillText' && o.text === '12'), 'scrolled row 12 header must paint');
+
+  renderer.dispose();
+  adapter.dispose();
+
+  // 2. Graceful fallback when engine lacks visible_axis_layout (returns null -> uses per-axis methods)
+  const fallbackEngine = new EngineStub('vi-VN');
+  fallbackEngine.sheet_metrics = () =>
+    new Float64Array([100, 20, 30, 120, 44, 28, 0, 0, 0, 0, 2400, 3000]);
+  let fallbackPerAxisCalls = 0;
+  fallbackEngine.col_at = (_s, x) => {
+    fallbackPerAxisCalls++;
+    return Math.min(19, Math.floor(x / 120));
+  };
+  fallbackEngine.row_at = (_s, y) => {
+    fallbackPerAxisCalls++;
+    return Math.min(99, Math.floor(y / 30));
+  };
+  fallbackEngine.col_offset_px = (_s, c) => c * 120;
+  fallbackEngine.row_offset_px = (_s, r) => r * 30;
+  fallbackEngine.col_width_px = () => 120;
+  fallbackEngine.row_height_px = () => 30;
+  fallbackEngine.is_col_hidden = () => false;
+  fallbackEngine.is_row_hidden = () => false;
+
+  const fallbackAdapter = new WasmBackendAdapter({
+    localeId: 'vi-VN',
+    wasmModule: {
+      memory: EngineStub.memory,
+      WorkbookEngine: Object.assign(
+        function () {
+          return fallbackEngine;
+        },
+        { load_bytes: EngineStub.load_bytes },
+      ),
+    },
+  });
+  assert.equal(fallbackAdapter.getVisibleAxisLayout(0, 0, 0, 640, 400), null);
+  const fbCanvas = createRecordingCanvas();
+  const fbRenderer = new CanvasViewportRenderer({ canvas: fbCanvas.canvas, backend: fallbackAdapter, reducedMotion: true });
+  fbRenderer.setViewport({ viewportWidth: 400, viewportHeight: 200, dpr: 1 }, true);
+  assert.ok(fallbackPerAxisCalls > 0, 'missing visible_axis_layout must gracefully fall back to per-axis queries');
+  assert.ok(fbCanvas.ops.some((o) => o.op === 'fillText' && o.text === 'A'));
+  fbRenderer.dispose();
+  fallbackAdapter.dispose();
+});
+
+test('R2 P2 #26-5, #24-11 & #24-12: HiDPI 1.25x identity clear + header pad, full-col/row highlight at row 500 & col 200, and standalone WasmBackendAdapter plugin registry subscription', () => {
+  // 1. [P2 #26-5] HiDPI 1.25x seam: 998 * 1.25 = 1247.5 -> backingW = 1248; clear at identity (0, 0, 1248, 503) + header fills padded +2!
+  const backend = new StandaloneLightBackend({ localeId: 'vi-VN', initialRowCount: 1000, initialColCount: 260 });
+
+  function createBlittableCanvas() {
+    const { canvas, ops } = createRecordingCanvas();
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage = (img, dx, dy) => {
+      ops.push({ op: 'drawImage', img, dx, dy });
+    };
+    return { canvas, ops };
+  }
+
+  const offscreens = [];
+  const mainCached = createBlittableCanvas();
+  const cachedRenderer = new CanvasViewportRenderer({
+    canvas: mainCached.canvas,
+    backend,
+    reducedMotion: true,
+    createOffscreenCanvas: (w, h) => {
+      const rec = createBlittableCanvas();
+      rec.canvas.width = w;
+      rec.canvas.height = h;
+      offscreens.push(rec);
+      return rec.canvas;
+    },
+  });
+  cachedRenderer.setViewport({ viewportWidth: 998, viewportHeight: 402, dpr: 1.25 }, true);
+  const baseOps = offscreens[0].ops;
+  const clearIdx = baseOps.findIndex(
+    (o) => o.op === 'fillRect' && o.x === 0 && o.y === 0 && o.w === 1248 && o.h === 503,
+  );
+  assert.ok(clearIdx > 0, 'cached baseCtx must clear full physical backingW x backingH (1248 x 503)');
+  const identityTransformBeforeClear = baseOps
+    .slice(0, clearIdx)
+    .reverse()
+    .find((o) => o.op === 'setTransform');
+  assert.deepEqual(
+    identityTransformBeforeClear,
+    { op: 'setTransform', a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 },
+    'baseCtx clear must run at identity transform before setTransform(1.25, ...)',
+  );
+  // Header background fills padded +2 logical px (vw + 2 = 1000, vh + 2 = 404)
+  assert.ok(
+    mainCached.ops.some((o) => o.op === 'fillRect' && o.x === 0 && o.y === 0 && o.w === 1000 && o.h === 28),
+    'column header background fill must be padded to vw + 2 (1000px)',
+  );
+  assert.ok(
+    mainCached.ops.some((o) => o.op === 'fillRect' && o.x === 0 && o.y === 0 && o.w === 44 && o.h === 404),
+    'row header background fill must be padded to vh + 2 (404px)',
+  );
+  cachedRenderer.dispose();
+
+  // Direct paintFrameDirect path also clears at identity transform!
+  const direct = createRecordingCanvas();
+  const directRenderer = new CanvasViewportRenderer({ canvas: direct.canvas, backend, reducedMotion: true });
+  directRenderer.setViewport({ viewportWidth: 998, viewportHeight: 402, dpr: 1.25 }, true);
+  const directClearIdx = direct.ops.findIndex(
+    (o) => o.op === 'fillRect' && o.x === 0 && o.y === 0 && o.w === 1248 && o.h === 503,
+  );
+  assert.ok(directClearIdx > 0, 'direct ctx must clear full physical backing (1248 x 503) at identity transform');
+  directRenderer.dispose();
+
+  // 2. [P2 #24-11] Full-column selection highlights row 500 header & full-row selection highlights col 200 header!
+  const hiCanvas = createRecordingCanvas();
+  const hiRenderer = new CanvasViewportRenderer({ canvas: hiCanvas.canvas, backend, reducedMotion: true });
+  // Select full column A (rows 0..999, col 0) and scroll down to row 500 (500 * 30 = 15000px)
+  backend.setSelectionState({
+    activeCell: { row: 0, col: 0 },
+    primaryRange: { startRow: 0, startCol: 0, endRow: 999, endCol: 0 },
+    extraRanges: [],
+    copyRange: null,
+    isCut: false,
+  });
+  hiRenderer.setViewport({ scrollX: 0, scrollY: 500 * 30, viewportWidth: 640, viewportHeight: 400, dpr: 1 }, true);
+  const row501Text = hiCanvas.ops.find((o) => o.op === 'fillText' && o.text === '501');
+  assert.ok(row501Text, 'row 501 (index 500) header must be painted');
+  assert.equal(
+    row501Text.fillStyle,
+    LIGHT_CANVAS_TOKENS.accentText,
+    'row 500 header must be highlighted past old 300-row cap on full-column selection',
+  );
+
+  // Select full row 1 (row 0, cols 0..259) and scroll right to col 200 (200 * 120 = 24000px, "GS")
+  hiCanvas.ops.length = 0;
+  backend.setSelectionState({
+    activeCell: { row: 0, col: 0 },
+    primaryRange: { startRow: 0, startCol: 0, endRow: 0, endCol: 259 },
+    extraRanges: [],
+    copyRange: null,
+    isCut: false,
+  });
+  hiRenderer.setViewport({ scrollX: 200 * 120, scrollY: 0, viewportWidth: 640, viewportHeight: 400, dpr: 1 }, true);
+  const col200Text = hiCanvas.ops.find((o) => o.op === 'fillText' && o.text === 'GS');
+  assert.ok(col200Text, 'col 200 (GS) header must be painted');
+  assert.equal(
+    col200Text.fillStyle,
+    LIGHT_CANVAS_TOKENS.accentText,
+    'col 200 header must be highlighted past old 150-col cap on full-row selection',
+  );
+  hiRenderer.dispose();
+
+  // 3. [P2 #24-12] Standalone WasmBackendAdapter.attachPluginRegistry subscribes to registered/unregistered!
+  const stub = new EngineStub('vi-VN');
+  const wasmAdapter = new WasmBackendAdapter({
+    localeId: 'vi-VN',
+    wasmModule: {
+      memory: EngineStub.memory,
+      WorkbookEngine: Object.assign(
+        function () {
+          return stub;
+        },
+        { load_bytes: EngineStub.load_bytes },
+      ),
+    },
+  });
+  const standaloneReg = new PluginRegistry();
+  wasmAdapter.attachPluginRegistry(standaloneReg);
+  stub.calls.length = 0;
+
+  // Registering a cell-decorator LATER must dynamically enable set_cell_coord_tags(true) & bump contentVersion!
+  const verBeforeReg = wasmAdapter.getContentVersion();
+  standaloneReg.register({
+    id: 'r2-late-decorator',
+    name: 'Late Decorator',
+    version: '1.0.0',
+    apiVersion: '^1.0.0',
+    kind: 'cell-decorator',
+    getLook() {
+      return null;
+    },
+  });
+  assert.ok(
+    stub.calls.some(([name, enabled]) => name === 'set_cell_coord_tags' && enabled === true),
+    'dynamic cell-decorator registration on standalone WasmBackendAdapter must call set_cell_coord_tags(true)',
+  );
+  assert.ok(wasmAdapter.getContentVersion() > verBeforeReg, 'dynamic plugin registration must bump contentVersion');
+
+  // Unregistering it must dynamically disable set_cell_coord_tags(false)!
+  stub.calls.length = 0;
+  standaloneReg.unregister('r2-late-decorator');
+  assert.ok(
+    stub.calls.some(([name, enabled]) => name === 'set_cell_coord_tags' && enabled === false),
+    'dynamic cell-decorator unregistration must call set_cell_coord_tags(false)',
+  );
+
+  // Detaching / disposing cleans up subscription (no further calls into engine)!
+  stub.calls.length = 0;
+  wasmAdapter.attachPluginRegistry(null);
+  stub.calls.length = 0;
+  standaloneReg.register({
+    id: 'r2-after-detach',
+    name: 'After Detach',
+    version: '1.0.0',
+    apiVersion: '^1.0.0',
+    kind: 'cell-decorator',
+    getLook() {
+      return null;
+    },
+  });
+  assert.equal(stub.calls.length, 0, 'detaching registry must unsubscribe previous listeners');
+  wasmAdapter.dispose();
+});
+
+test('R3 P2 #45-1: buildSpreadsheetShadowCss scopes narrow-viewport 16px/36px touch inflation & aggregate hiding to pointer: coarse', () => {
+  const shadowCss = buildSpreadsheetShadowCss();
+  assert.match(
+    shadowCss,
+    /@media\s*\(max-width:\s*768px\)\s+and\s+\(pointer:\s*coarse\)\s*\{[\s\S]*?font-size:\s*max\(16px,\s*1rem\);[\s\S]*?\.rs-formula-input\s*\{[\s\S]*?min-height:\s*36px;[\s\S]*?\.rs-status-right\s+\.rs-agg-group/,
+    '768px touch inflation & aggregate hiding must be scoped to (pointer: coarse)',
+  );
+  assert.doesNotMatch(
+    shadowCss,
+    /@media\s*\(max-width:\s*768px\)\s*\{/,
+    'unscoped @media (max-width: 768px) must not inflate fine-pointer narrow desktop windows (680-768px)',
+  );
+});
+
+test('R3 P2 #45-3: Ctrl+Space (select col), Shift+Space (select row), Ctrl+Shift+Space (select all) & checkbox Space non-regression', () => {
+  const backend = new StandaloneLightBackend({
+    localeId: 'vi-VN',
+    initialRowCount: 500,
+    initialColCount: 40,
+  });
+  backend.setRangeStyle(0, { startRow: 1, startCol: 2, endRow: 1, endCol: 2 }, { checkbox: true });
+  backend.setCellInput(0, 1, 2, 'FALSE');
+
+  const textarea = {
+    value: '',
+    selectionStart: 0,
+    selectionEnd: 0,
+    style: {},
+    focus() {},
+    setSelectionRange(s, e) {
+      this.selectionStart = s;
+      this.selectionEnd = e;
+    },
+  };
+  const selectionEvents = [];
+  const input = new SpreadsheetInputController({
+    backend,
+    textarea,
+    callbacks: {
+      onSelectionChange: (info) => selectionEvents.push(info),
+    },
+  });
+
+  // 1. Single cell B2 -> Ctrl+Space selects entire column B (rows 0..499, col 1..1), preserving activeCell
+  input.selectCell(1, 1);
+  let prevented = false;
+  assert.equal(
+    input.handleKeyDown({ key: ' ', ctrlKey: true, preventDefault: () => (prevented = true) }),
+    true,
+  );
+  assert.equal(prevented, true);
+  assert.equal(input.currentScope, 'whole-cols');
+  assert.deepEqual(input.currentPrimaryRange, {
+    startRow: 0,
+    startCol: 1,
+    endRow: 499,
+    endCol: 1,
+  });
+  assert.deepEqual(input.currentActiveCell, { row: 1, col: 1 });
+
+  // Plain ArrowRight after Ctrl+Space honors ArrowOrigin (moves to C2, NOT C500)
+  input.handleKeyDown({ key: 'ArrowRight' });
+  assert.deepEqual(input.currentActiveCell, { row: 1, col: 2 });
+  assert.deepEqual(input.currentPrimaryRange, {
+    startRow: 1,
+    startCol: 2,
+    endRow: 1,
+    endCol: 2,
+  });
+
+  // 2. Multi-cell B2:D5 (activeCell C4) -> Ctrl+Space preserves startCol..endCol (1..3) and activeCell C4
+  input.selectRange({ startRow: 1, startCol: 1, endRow: 4, endCol: 3 }, { row: 3, col: 2 });
+  prevented = false;
+  assert.equal(
+    input.handleKeyDown({ key: ' ', ctrlKey: true, preventDefault: () => (prevented = true) }),
+    true,
+  );
+  assert.equal(prevented, true);
+  assert.equal(input.currentScope, 'whole-cols');
+  assert.deepEqual(input.currentPrimaryRange, {
+    startRow: 0,
+    startCol: 1,
+    endRow: 499,
+    endCol: 3,
+  });
+  assert.deepEqual(input.currentActiveCell, { row: 3, col: 2 });
+
+  // Chaining Shift+Space after Ctrl+Space expands to entire sheet
+  assert.equal(input.handleKeyDown({ key: ' ', shiftKey: true }), true);
+  assert.equal(input.currentScope, 'all');
+  assert.deepEqual(input.currentPrimaryRange, {
+    startRow: 0,
+    startCol: 0,
+    endRow: 499,
+    endCol: 39,
+  });
+
+  // 3. Single cell B2 -> Shift+Space selects entire row 2 (row 1..1, cols 0..39), preserving activeCell
+  input.selectCell(1, 1);
+  prevented = false;
+  assert.equal(
+    input.handleKeyDown({ key: ' ', shiftKey: true, preventDefault: () => (prevented = true) }),
+    true,
+  );
+  assert.equal(prevented, true);
+  assert.equal(input.currentScope, 'whole-rows');
+  assert.deepEqual(input.currentPrimaryRange, {
+    startRow: 1,
+    startCol: 0,
+    endRow: 1,
+    endCol: 39,
+  });
+  assert.deepEqual(input.currentActiveCell, { row: 1, col: 1 });
+
+  // 4. Multi-cell B2:D5 (activeCell C4) -> Shift+Space preserves startRow..endRow (1..4) and activeCell C4
+  input.selectRange({ startRow: 1, startCol: 1, endRow: 4, endCol: 3 }, { row: 3, col: 2 });
+  prevented = false;
+  assert.equal(
+    input.handleKeyDown({ key: ' ', shiftKey: true, preventDefault: () => (prevented = true) }),
+    true,
+  );
+  assert.equal(prevented, true);
+  assert.equal(input.currentScope, 'whole-rows');
+  assert.deepEqual(input.currentPrimaryRange, {
+    startRow: 1,
+    startCol: 0,
+    endRow: 4,
+    endCol: 39,
+  });
+  assert.deepEqual(input.currentActiveCell, { row: 3, col: 2 });
+
+  // Chaining Ctrl+Space after Shift+Space expands to entire sheet
+  assert.equal(input.handleKeyDown({ key: ' ', ctrlKey: true }), true);
+  assert.equal(input.currentScope, 'all');
+  assert.deepEqual(input.currentPrimaryRange, {
+    startRow: 0,
+    startCol: 0,
+    endRow: 499,
+    endCol: 39,
+  });
+
+  // 5. Ctrl+Shift+Space selects entire sheet directly (and supports code: 'Space')
+  input.selectCell(2, 3);
+  prevented = false;
+  assert.equal(
+    input.handleKeyDown({
+      key: ' ',
+      code: 'Space',
+      ctrlKey: true,
+      shiftKey: true,
+      preventDefault: () => (prevented = true),
+    }),
+    true,
+  );
+  assert.equal(prevented, true);
+  assert.equal(input.currentScope, 'all');
+  assert.deepEqual(input.currentPrimaryRange, {
+    startRow: 0,
+    startCol: 0,
+    endRow: 499,
+    endCol: 39,
+  });
+  assert.deepEqual(input.currentActiveCell, { row: 2, col: 3 });
+
+  // 6. Checkbox cell C2: plain Space toggles checkbox; Ctrl+Space / Shift+Space select col/row WITHOUT toggling!
+  input.selectCell(1, 2);
+  assert.equal(backend.getCellSnapshot(0, 1, 2).rawValue, false);
+  prevented = false;
+  assert.equal(
+    input.handleKeyDown({ key: ' ', preventDefault: () => (prevented = true) }),
+    true,
+    'plain Space on checkbox must still toggle it',
+  );
+  assert.equal(prevented, true);
+  assert.equal(backend.getCellSnapshot(0, 1, 2).rawValue, true);
+
+  // Shift+Space on checkbox selects row 2 and MUST NOT toggle checkbox
+  assert.equal(input.handleKeyDown({ key: ' ', shiftKey: true }), true);
+  assert.equal(input.currentScope, 'whole-rows');
+  assert.equal(backend.getCellSnapshot(0, 1, 2).rawValue, true);
+
+  // Ctrl+Space on checkbox selects col C and MUST NOT toggle checkbox
+  input.selectCell(1, 2);
+  assert.equal(input.handleKeyDown({ key: ' ', ctrlKey: true }), true);
+  assert.equal(input.currentScope, 'whole-cols');
+  assert.equal(backend.getCellSnapshot(0, 1, 2).rawValue, true);
+
+  // Plain Space toggles back to FALSE
+  input.selectCell(1, 2);
+  assert.equal(input.handleKeyDown({ key: ' ' }), true);
+  assert.equal(backend.getCellSnapshot(0, 1, 2).rawValue, false);
+
+  // 7. While actively editing cell text: Ctrl+Space / Shift+Space / Ctrl+Shift+Space are NOT intercepted
+  input.selectCell(1, 1);
+  input.startEdit({ initialText: 'Đang nhập', byTyping: false });
+  assert.equal(input.isEditing, true);
+  let editPrevented = false;
+  assert.equal(
+    input.handleKeyDown({ key: ' ', ctrlKey: true, preventDefault: () => (editPrevented = true) }),
+    false,
+  );
+  assert.equal(
+    input.handleKeyDown({ key: ' ', shiftKey: true, preventDefault: () => (editPrevented = true) }),
+    false,
+  );
+  assert.equal(
+    input.handleKeyDown({
+      key: ' ',
+      ctrlKey: true,
+      shiftKey: true,
+      preventDefault: () => (editPrevented = true),
+    }),
+    false,
+  );
+  assert.equal(editPrevented, false);
+  assert.equal(input.currentScope, 'cells');
+  input.cancelEdit();
+
+  // 8. ClearSelection recovery: startEdit syncs selection; Ctrl+Space / Shift+Space select top-left col/row cleanly
+  input.clearSelection();
+  selectionEvents.length = 0;
+  input.startEdit({ initialText: 'Khôi phục', byTyping: true });
+  assert.equal(selectionEvents.at(-1)?.addressLabel, 'A1');
+  input.cancelEdit();
+
+  input.clearSelection();
+  assert.equal(input.handleKeyDown({ key: ' ', ctrlKey: true }), true);
+  assert.equal(input.currentScope, 'whole-cols');
+  assert.deepEqual(input.currentPrimaryRange, {
+    startRow: 0,
+    startCol: 0,
+    endRow: 499,
+    endCol: 0,
+  });
+
+  // 9. Read-only mode still allows Ctrl+Space / Shift+Space / Ctrl+Shift+Space selection, while blocking checkbox toggle
+  input.setReadOnly(true);
+  input.selectCell(1, 2);
+  assert.equal(input.handleKeyDown({ key: ' ' }), false, 'readOnly must block checkbox toggle');
+  assert.equal(backend.getCellSnapshot(0, 1, 2).rawValue, false);
+  assert.equal(input.handleKeyDown({ key: ' ', ctrlKey: true }), true);
+  assert.equal(input.currentScope, 'whole-cols');
+
+  input.dispose();
+});
+
+test('R3 P2 #44-9c: RemoteHostBackendAdapter.getContentVersion() returns undefined when getSharedFrameSlice is defined even after attachSharedBuffer()', () => {
+  function createBlittableCanvas() {
+    const { canvas, ops } = createRecordingCanvas();
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage = (img, dx, dy) => {
+      ops.push({ op: 'drawImage', img, dx, dy });
+    };
+    return { canvas, ops };
+  }
+
+  let sliceCalls = 0;
+  let frameText = 'Host v1';
+  const makeFrame = (text) =>
+    encodeRsf1Frame({
+      cells: [{ xPx: 44, yPx: 28, wPx: 120, hPx: 30, bgArgb: 0xffffffff, fgArgb: 0xff22252a, text }],
+    });
+
+  const remoteWithSliceAndBuffer = new RemoteHostBackendAdapter({
+    postCommand() {},
+    getSharedFrameSlice() {
+      sliceCalls++;
+      const f = makeFrame(frameText);
+      return { buffer: f.buffer, byteOffset: f.byteOffset, byteLength: f.byteLength };
+    },
+  });
+
+  // Before attachSharedBuffer: undefined
+  assert.equal(remoteWithSliceAndBuffer.getContentVersion(), undefined);
+
+  // After attachSharedBuffer: STILL undefined because renderViewportFrame prioritizes getSharedFrameSlice!
+  const attachedBuf = makeFrame('Attached stale buffer');
+  remoteWithSliceAndBuffer.attachSharedBuffer(
+    attachedBuf.buffer,
+    attachedBuf.byteOffset,
+    attachedBuf.byteLength,
+  );
+  assert.equal(
+    remoteWithSliceAndBuffer.getContentVersion(),
+    undefined,
+    'RemoteHostBackendAdapter.getContentVersion() must stay undefined whenever getSharedFrameSlice is defined, even after attachSharedBuffer()',
+  );
+
+  // Verify CanvasViewportRenderer bypasses grid cache and picks up fresh host slice frames on overlay invalidation
+  let pendingRaf = null;
+  const { canvas } = createBlittableCanvas();
+  const renderer = new CanvasViewportRenderer({
+    canvas,
+    backend: remoteWithSliceAndBuffer,
+    reducedMotion: true,
+    requestFrame: (cb) => {
+      pendingRaf = cb;
+      return 1;
+    },
+    cancelFrame: () => {
+      pendingRaf = null;
+    },
+    createOffscreenCanvas: (w, h) => {
+      const c = createBlittableCanvas().canvas;
+      c.width = w;
+      c.height = h;
+      return c;
+    },
+  });
+  renderer.setViewport({ viewportWidth: 640, viewportHeight: 400, dpr: 1 }, true);
+  assert.equal(sliceCalls, 1);
+  assert.equal(renderer.lastRenderUsedGridCache, false);
+
+  frameText = 'Host v2';
+  renderer.invalidateOverlay();
+  if (pendingRaf) pendingRaf(performance.now());
+  assert.equal(
+    renderer.lastRenderUsedGridCache,
+    false,
+    'renderer must bypass grid cache when getSharedFrameSlice is present + sharedBuffer attached',
+  );
+  assert.equal(sliceCalls, 2);
+  renderer.dispose();
+
+  // Contrast: RemoteHostBackendAdapter WITHOUT getSharedFrameSlice still returns numeric version & bumps on attachSharedBuffer
+  const remoteBufferOnly = new RemoteHostBackendAdapter({ postCommand() {} });
+  const v0 = remoteBufferOnly.getContentVersion();
+  assert.equal(typeof v0, 'number');
+  remoteBufferOnly.attachSharedBuffer(attachedBuf.buffer, attachedBuf.byteOffset, attachedBuf.byteLength);
+  assert.equal(remoteBufferOnly.getContentVersion(), v0 + 1);
+});
+
+test('R3 #49: <r-spreadsheet> Name Box & Formula Bar sync immediately on pre-populated mount, selectCell, Arrow keys, pointer click, Ctrl/Shift+Space & sheet tab switch', async () => {
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevHTMLElement = globalThis.HTMLElement;
+  const prevCustomEvent = globalThis.CustomEvent;
+  const prevResizeObserver = globalThis.ResizeObserver;
+
+  class MiniEl {
+    constructor(tag = 'div') {
+      this.tagName = tag.toUpperCase();
+      this.ownerDocument = globalThis.document;
+      this.className = '';
+      this.dataset = {};
+      this.style = { setProperty() {} };
+      this.children = [];
+      this.parentElement = null;
+      this.attrs = new Map();
+      this.listeners = new Map();
+      this.hidden = false;
+      this.value = '';
+      this.selectionStart = 0;
+      this.selectionEnd = 0;
+      this.textContent = '';
+      this.clientWidth = 640;
+      this.clientHeight = 400;
+      this.offsetWidth = 100;
+      this.offsetHeight = 30;
+      this.width = 640;
+      this.height = 400;
+      this.options = [];
+      this.isConnected = true;
+      this.classList = {
+        add: (...cls) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          for (const c of cls) set.add(c);
+          this.className = [...set].join(' ');
+        },
+        remove: (...cls) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          for (const c of cls) set.delete(c);
+          this.className = [...set].join(' ');
+        },
+        contains: (c) => this.className.split(/\s+/).includes(c),
+      };
+    }
+    get childElementCount() {
+      return this.children.length;
+    }
+    set innerHTML(v) {
+      const s = String(v);
+      for (const c of this.children) c.parentElement = null;
+      this.children = [];
+      if (s.includes('rs-swatch-bar')) {
+        const bar = new MiniEl('span');
+        bar.className = 'rs-swatch-bar';
+        this.appendChild(bar);
+      }
+    }
+    append(...nodes) {
+      for (const n of nodes) {
+        if (n && typeof n === 'object') {
+          n.parentElement = this;
+          this.children.push(n);
+          if (this.tagName === 'SELECT' && n.tagName === 'OPTION') this.options.push(n);
+        }
+      }
+    }
+    appendChild(n) {
+      this.append(n);
+      return n;
+    }
+    prepend(...nodes) {
+      for (const n of nodes.reverse()) {
+        if (n && typeof n === 'object') {
+          n.parentElement = this;
+          this.children.unshift(n);
+        }
+      }
+    }
+    insertBefore(n, ref) {
+      n.parentElement = this;
+      const idx = ref ? this.children.indexOf(ref) : -1;
+      if (idx >= 0) this.children.splice(idx, 0, n);
+      else this.children.push(n);
+    }
+    remove() {
+      if (this.parentElement) {
+        this.parentElement.children = this.parentElement.children.filter((c) => c !== this);
+        this.parentElement = null;
+      }
+    }
+    contains(n) {
+      if (n === this) return true;
+      return this.children.some((c) => c.contains?.(n));
+    }
+    setAttribute(k, v) {
+      this.attrs.set(k, String(v));
+    }
+    removeAttribute(k) {
+      this.attrs.delete(k);
+    }
+    getAttribute(k) {
+      return this.attrs.has(k) ? this.attrs.get(k) : null;
+    }
+    hasAttribute(k) {
+      return this.attrs.has(k);
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+      this.listeners.get(type).add(fn);
+    }
+    removeEventListener(type, fn) {
+      this.listeners.get(type)?.delete(fn);
+    }
+    dispatchEvent(ev) {
+      for (const fn of [...(this.listeners.get(ev.type) ?? [])]) fn(ev);
+      return !ev.defaultPrevented;
+    }
+    getBoundingClientRect() {
+      return { left: 0, top: 0, width: 640, height: 400, right: 640, bottom: 400 };
+    }
+    getContext() {
+      return createRecordingCanvas().canvas.getContext('2d');
+    }
+    focus() {}
+    setSelectionRange(s, e) {
+      this.selectionStart = s;
+      this.selectionEnd = e;
+    }
+    querySelector(sel) {
+      return this.querySelectorAll(sel)[0] ?? null;
+    }
+    querySelectorAll(sel) {
+      const cls = sel.startsWith('.') ? sel.slice(1) : null;
+      const out = [];
+      const walk = (node) => {
+        for (const c of node.children) {
+          if (cls && c.className.split(/\s+/).includes(cls)) out.push(c);
+          walk(c);
+        }
+      };
+      walk(this);
+      return out;
+    }
+  }
+
+  class MiniHost extends MiniEl {
+    constructor() {
+      super('r-spreadsheet');
+      this.shadowRoot = null;
+    }
+    attachShadow() {
+      this.shadowRoot = new MiniEl('shadow-root');
+      return this.shadowRoot;
+    }
+  }
+
+  globalThis.document = {
+    hidden: false,
+    defaultView: null,
+    createElement: (tag) => new MiniEl(tag),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.window = {
+    devicePixelRatio: 1,
+    matchMedia() {
+      return { matches: false, addEventListener() {}, removeEventListener() {} };
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.document.defaultView = globalThis.window;
+  globalThis.HTMLElement = MiniHost;
+  globalThis.CustomEvent = class {
+    constructor(type, init = {}) {
+      this.type = type;
+      this.detail = init.detail;
+      this.bubbles = Boolean(init.bubbles);
+      this.composed = Boolean(init.composed);
+      this.cancelable = Boolean(init.cancelable);
+      this.defaultPrevented = false;
+    }
+    preventDefault() {
+      if (this.cancelable) this.defaultPrevented = true;
+    }
+  };
+  globalThis.ResizeObserver = class {
+    observe() {}
+    disconnect() {}
+  };
+  globalThis.Option = function Option(text = '', value = text, defaultSelected = false, selected = false) {
+    const opt = new Phase2El('option');
+    opt.textContent = String(text);
+    opt.value = String(value);
+    opt.defaultSelected = Boolean(defaultSelected);
+    opt.selected = Boolean(selected);
+    return opt;
+  };
+
+  try {
+    const el = new (class TestEl extends RSpreadsheetElement {})();
+    el.ownerDocument = globalThis.document;
+    el.attrs = new Map();
+    el.listeners = new Map();
+    el.shadowRoot = null;
+    el.attachShadow = MiniHost.prototype.attachShadow;
+    el.setAttribute = MiniHost.prototype.setAttribute;
+    el.removeAttribute = MiniHost.prototype.removeAttribute;
+    el.getAttribute = MiniHost.prototype.getAttribute;
+    el.hasAttribute = MiniHost.prototype.hasAttribute;
+    el.addEventListener = MiniHost.prototype.addEventListener;
+    el.removeEventListener = MiniHost.prototype.removeEventListener;
+    el.dispatchEvent = MiniHost.prototype.dispatchEvent;
+
+    // Pre-populate backend BEFORE connectedCallback() (tests initial mount Formula Bar sync!)
+    el.backend.setCellInput(0, 0, 0, 'Hạng mục chi phí');
+    el.backend.setCellInput(0, 1, 0, 'Hạ tầng máy chủ Việt');
+    el.backend.setCellInput(0, 2, 0, '=100+250');
+    el.backend.addSheet('Trang tính 2');
+    el.backend.setCellInput(1, 0, 0, 'Dữ liệu trang 2');
+    el.backend.setCellInput(1, 1, 0, 'Ô A2 trang 2');
+    el.backend.setActiveSheetIndex(0);
+
+    el.connectedCallback();
+    const nameBox = el.shadowRoot.querySelector('.rs-name-box');
+    const formulaInput = el.shadowRoot.querySelector('.rs-formula-input');
+
+    // 1. Initial mount immediately reflects A1 in BOTH Name Box and Formula Bar
+    assert.equal(nameBox.value, 'A1');
+    assert.equal(formulaInput.value, 'Hạng mục chi phí');
+
+    // 2. selectCell(1, 0) immediately updates Name Box to A2 and Formula Bar to A2's text
+    el.inputController.selectCell(1, 0);
+    assert.equal(nameBox.value, 'A2');
+    assert.equal(formulaInput.value, 'Hạ tầng máy chủ Việt');
+
+    // 3. ArrowDown moves to A3 and updates Name Box & Formula Bar (showing raw formula)
+    el.inputController.handleKeyDown({ key: 'ArrowDown' });
+    assert.equal(nameBox.value, 'A3');
+    assert.equal(formulaInput.value, '=100+250');
+
+    // 4. Pointer click on A2 (headerW=44, headerH=28, row0=30px -> row1 is y=58..88) updates Name Box & Formula Bar
+    el.inputController.handlePointerDown({ offsetX: 80, offsetY: 70, button: 0 });
+    el.inputController.handlePointerUp();
+    assert.equal(nameBox.value, 'A2');
+    assert.equal(formulaInput.value, 'Hạ tầng máy chủ Việt');
+
+    // 4b. Ctrl+Space & Shift+Space on <r-spreadsheet> update Name Box to full col/row range while keeping Formula Bar synced to activeCell A2
+    el.inputController.handleKeyDown({ key: ' ', ctrlKey: true, preventDefault() {} });
+    assert.equal(nameBox.value, 'A1:A1000');
+    assert.equal(formulaInput.value, 'Hạ tầng máy chủ Việt');
+    el.inputController.selectCell(1, 0);
+    el.inputController.handleKeyDown({ key: ' ', shiftKey: true, preventDefault() {} });
+    assert.equal(nameBox.value, 'A2:AZ2');
+    assert.equal(formulaInput.value, 'Hạ tầng máy chủ Việt');
+    el.inputController.selectCell(1, 0);
+
+    // 5. Clicking Sheet 2 tab immediately refreshes Formula Bar to Sheet 2's A2 value!
+    const sheetTabs = el.shadowRoot.querySelectorAll('.rs-sheet-tab');
+    assert.equal(sheetTabs.length, 2);
+    sheetTabs[1].dispatchEvent({ type: 'click', defaultPrevented: false });
+    assert.equal(el.backend.getActiveSheetIndex(), 1);
+    assert.equal(nameBox.value, 'A2');
+    assert.equal(formulaInput.value, 'Ô A2 trang 2');
+
+    el.disconnectedCallback();
+  } finally {
+    await Promise.resolve();
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.HTMLElement = prevHTMLElement;
+    globalThis.CustomEvent = prevCustomEvent;
+    globalThis.ResizeObserver = prevResizeObserver;
+  }
+});
+
+/* ============================================================================
+ * Phase 2 Smart Excel 365 & Google Sheets UX Tests
+ * ============================================================================ */
+
+function installPhase2DomMock(options = {}) {
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevHTMLElement = globalThis.HTMLElement;
+  const prevCustomEvent = globalThis.CustomEvent;
+  const prevResizeObserver = globalThis.ResizeObserver;
+  const prevOption = globalThis.Option;
+  const prevNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+
+  const execCopyLog = [];
+  const execCopyEvents = [];
+  const docListeners = new Map();
+  let activeFocus = null;
+  let execCommandEnabled = options.execCommandResult !== false;
+
+  class Phase2El {
+    constructor(tag = 'div') {
+      this.tagName = tag.toUpperCase();
+      this.ownerDocument = globalThis.document;
+      this.className = '';
+      this.dataset = {};
+      this.style = { setProperty() {} };
+      this.children = [];
+      this.parentElement = null;
+      this.attrs = new Map();
+      this.listeners = new Map();
+      this.hidden = false;
+      this.disabled = false;
+      this.checked = false;
+      this.selected = false;
+      this.type = '';
+      this.name = '';
+      this.title = '';
+      this.placeholder = '';
+      this.tabIndex = 0;
+      this.value = '';
+      this.selectionStart = 0;
+      this.selectionEnd = 0;
+      this._text = '';
+      this.clientWidth = 800;
+      this.clientHeight = 600;
+      this.offsetWidth = 140;
+      this.offsetHeight = 32;
+      this.width = 800;
+      this.height = 600;
+      this.options = [];
+      this.isConnected = true;
+      this.classList = {
+        add: (...cls) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          for (const c of cls) set.add(c);
+          this.className = [...set].join(' ');
+        },
+        remove: (...cls) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          for (const c of cls) set.delete(c);
+          this.className = [...set].join(' ');
+        },
+        toggle: (c, force) => {
+          const has = this.className.split(/\s+/).includes(c);
+          const next = force === undefined ? !has : Boolean(force);
+          if (next) this.classList.add(c);
+          else this.classList.remove(c);
+          return next;
+        },
+        contains: (c) => this.className.split(/\s+/).includes(c),
+      };
+    }
+    get textContent() {
+      if (this.children.length === 0) return this._text;
+      return this.children.map((c) => (typeof c === 'string' ? c : c.textContent)).join('');
+    }
+    set textContent(v) {
+      for (const c of this.children) {
+        if (c && typeof c === 'object') c.parentElement = null;
+      }
+      this.children = [];
+      this._text = String(v ?? '');
+    }
+    get childElementCount() {
+      return this.children.filter((c) => c && typeof c === 'object').length;
+    }
+    set innerHTML(v) {
+      const s = String(v);
+      for (const c of this.children) {
+        if (c && typeof c === 'object') c.parentElement = null;
+      }
+      this.children = [];
+      this._text = s.replace(/<[^>]+>/g, '').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>');
+      if (s.includes('rs-swatch-bar')) {
+        const bar = new Phase2El('span');
+        bar.className = 'rs-swatch-bar';
+        this.appendChild(bar);
+      }
+    }
+    append(...nodes) {
+      for (const n of nodes) {
+        if (typeof n === 'string' || typeof n === 'number') {
+          this.children.push(String(n));
+        } else if (n && typeof n === 'object') {
+          n.parentElement = this;
+          this.children.push(n);
+          if (this.tagName === 'SELECT' && n.tagName === 'OPTION') {
+            this.options.push(n);
+            if (!this.value) this.value = n.value;
+          }
+        }
+      }
+    }
+    appendChild(n) {
+      this.append(n);
+      return n;
+    }
+    replaceChildren(...nodes) {
+      for (const c of this.children) {
+        if (c && typeof c === 'object') c.parentElement = null;
+      }
+      this.children = [];
+      this._text = '';
+      this.append(...nodes);
+    }
+    prepend(...nodes) {
+      for (const n of [...nodes].reverse()) {
+        if (typeof n === 'string' || typeof n === 'number') {
+          this.children.unshift(String(n));
+        } else if (n && typeof n === 'object') {
+          n.parentElement = this;
+          this.children.unshift(n);
+        }
+      }
+    }
+    insertBefore(n, ref) {
+      if (n && typeof n === 'object') n.parentElement = this;
+      const idx = ref ? this.children.indexOf(ref) : -1;
+      if (idx >= 0) this.children.splice(idx, 0, n);
+      else this.children.push(n);
+    }
+    remove() {
+      if (this.parentElement) {
+        this.parentElement.children = this.parentElement.children.filter((c) => c !== this);
+        this.parentElement = null;
+      }
+    }
+    contains(n) {
+      if (n === this) return true;
+      return this.children.some((c) => c && typeof c === 'object' && c.contains?.(n));
+    }
+    setAttribute(k, v) {
+      this.attrs.set(k, String(v));
+      if (k === 'data-command') this.dataset.command = String(v);
+      if (k === 'data-menu') this.dataset.menu = String(v);
+    }
+    removeAttribute(k) {
+      this.attrs.delete(k);
+    }
+    getAttribute(k) {
+      return this.attrs.has(k) ? this.attrs.get(k) : null;
+    }
+    hasAttribute(k) {
+      return this.attrs.has(k);
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+      this.listeners.get(type).add(fn);
+    }
+    removeEventListener(type, fn) {
+      this.listeners.get(type)?.delete(fn);
+    }
+    dispatchEvent(ev) {
+      const eventObj = {
+        defaultPrevented: false,
+        propagationStopped: false,
+        target: ev.target ?? this,
+        currentTarget: this,
+        preventDefault() {
+          this.defaultPrevented = true;
+        },
+        stopPropagation() {
+          this.propagationStopped = true;
+        },
+        ...ev,
+      };
+      let node = this;
+      while (node) {
+        eventObj.currentTarget = node;
+        for (const fn of [...(node.listeners?.get(eventObj.type) ?? [])]) {
+          fn(eventObj);
+        }
+        if (eventObj.propagationStopped || eventObj.bubbles === false) break;
+        node = node.parentElement;
+      }
+      return !eventObj.defaultPrevented;
+    }
+    click() {
+      if (this.disabled) return;
+      if (this.tagName === 'INPUT' && this.type === 'checkbox') {
+        this.checked = !this.checked;
+        this.dispatchEvent({ type: 'change', bubbles: true });
+      }
+      this.dispatchEvent({ type: 'click', bubbles: true });
+    }
+    getBoundingClientRect() {
+      return { left: 0, top: 0, width: 800, height: 600, right: 800, bottom: 600 };
+    }
+    getContext() {
+      return createRecordingCanvas().canvas.getContext('2d');
+    }
+    focus() {
+      activeFocus = this;
+    }
+    select() {
+      activeFocus = this;
+      this.selectionStart = 0;
+      this.selectionEnd = this.value.length;
+    }
+    setSelectionRange(s, e) {
+      this.selectionStart = s;
+      this.selectionEnd = e;
+    }
+    scrollIntoView() {}
+    matches(sel) {
+      return String(sel)
+        .split(',')
+        .some((part) => part.trim().toUpperCase() === this.tagName);
+    }
+    querySelector(sel) {
+      return this.querySelectorAll(sel)[0] ?? null;
+    }
+    querySelectorAll(sel) {
+      const out = [];
+      const attrMatch = /^\[([a-zA-Z0-9_-]+)=["']?([^"'\]]+)["']?\]$/.exec(sel);
+      const clsMatch = /^\.([a-zA-Z0-9_-]+)$/.exec(sel);
+      const tagMatch = /^[a-zA-Z][a-zA-Z0-9_-]*$/.exec(sel);
+      const matches = (node) => {
+        if (clsMatch) return node.className.split(/\s+/).includes(clsMatch[1]);
+        if (attrMatch) return node.getAttribute(attrMatch[1]) === attrMatch[2];
+        if (tagMatch) return node.tagName === sel.toUpperCase();
+        return false;
+      };
+      const walk = (node) => {
+        for (const c of node.children) {
+          if (!c || typeof c !== 'object') continue;
+          if (matches(c)) out.push(c);
+          walk(c);
+        }
+      };
+      walk(this);
+      return out;
+    }
+  }
+
+  class Phase2Host extends Phase2El {
+    constructor() {
+      super('r-spreadsheet');
+      this.shadowRoot = null;
+    }
+    attachShadow() {
+      const sr = new Phase2El('shadow-root');
+      Object.defineProperty(sr, 'activeElement', {
+        configurable: true,
+        get: () => activeFocus,
+      });
+      this.shadowRoot = sr;
+      return sr;
+    }
+    setAttribute(k, v) {
+      const prev = this.attrs.has(k) ? this.attrs.get(k) : null;
+      const next = String(v);
+      super.setAttribute(k, next);
+      this.attributeChangedCallback?.(k, prev, next);
+    }
+    removeAttribute(k) {
+      const prev = this.attrs.has(k) ? this.attrs.get(k) : null;
+      super.removeAttribute(k);
+      if (prev !== null) this.attributeChangedCallback?.(k, prev, null);
+    }
+  }
+
+  const body = new Phase2El('body');
+  globalThis.document = {
+    hidden: false,
+    body,
+    defaultView: null,
+    createElement: (tag) => new Phase2El(tag),
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set());
+      docListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      docListeners.get(type)?.delete(fn);
+    },
+    execCommand(cmd) {
+      if (cmd === 'copy') {
+        const mountedOnBody = Boolean(activeFocus && body.contains(activeFocus));
+        const selectedText = activeFocus?.value ?? '';
+        execCopyLog.push(selectedText);
+        if (!execCommandEnabled) return false;
+        const mimeData = new Map();
+        const copyEv = {
+          type: 'copy',
+          defaultPrevented: false,
+          preventDefault() {
+            this.defaultPrevented = true;
+          },
+          stopImmediatePropagation() {},
+          clipboardData: {
+            setData(type, val) {
+              mimeData.set(type, String(val));
+            },
+            getData(type) {
+              return mimeData.get(type) ?? '';
+            },
+          },
+        };
+        for (const fn of [...(docListeners.get('copy') ?? [])]) {
+          fn(copyEv);
+        }
+        execCopyEvents.push({
+          mountedOnBody,
+          selectedText,
+          prevented: copyEv.defaultPrevented,
+          html: mimeData.get('text/html') ?? '',
+          plainText: mimeData.get('text/plain') ?? '',
+        });
+        return true;
+      }
+      return false;
+    },
+  };
+  globalThis.window = {
+    isSecureContext: options.isSecureContext ?? true,
+    devicePixelRatio: 1,
+    matchMedia() {
+      return { matches: false, addEventListener() {}, removeEventListener() {} };
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.document.defaultView = globalThis.window;
+  globalThis.HTMLElement = Phase2Host;
+  globalThis.CustomEvent = class {
+    constructor(type, init = {}) {
+      this.type = type;
+      this.detail = init.detail;
+      this.bubbles = Boolean(init.bubbles);
+      this.composed = Boolean(init.composed);
+      this.cancelable = Boolean(init.cancelable);
+      this.defaultPrevented = false;
+    }
+    preventDefault() {
+      if (this.cancelable) this.defaultPrevented = true;
+    }
+  };
+  globalThis.ResizeObserver = class {
+    observe() {}
+    disconnect() {}
+  };
+  globalThis.Option = function Option(text = '', value = text, defaultSelected = false, selected = false) {
+    const opt = new Phase2El('option');
+    opt.textContent = String(text);
+    opt.value = String(value);
+    opt.defaultSelected = Boolean(defaultSelected);
+    opt.selected = Boolean(selected);
+    return opt;
+  };
+
+  if (options.clipboard !== undefined) {
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      writable: true,
+      value: { clipboard: options.clipboard },
+    });
+  }
+
+  const mountedElements = [];
+  const mountElement = (setup) => {
+    const el = new (class TestPhase2El extends RSpreadsheetElement {})();
+    el.ownerDocument = globalThis.document;
+    el.attrs = new Map();
+    el.listeners = new Map();
+    el.shadowRoot = null;
+    el.attachShadow = Phase2Host.prototype.attachShadow;
+    el.setAttribute = Phase2Host.prototype.setAttribute;
+    el.removeAttribute = Phase2Host.prototype.removeAttribute;
+    el.getAttribute = Phase2Host.prototype.getAttribute;
+    el.hasAttribute = Phase2Host.prototype.hasAttribute;
+    el.addEventListener = Phase2Host.prototype.addEventListener;
+    el.removeEventListener = Phase2Host.prototype.removeEventListener;
+    el.dispatchEvent = Phase2Host.prototype.dispatchEvent;
+    setup?.(el);
+    el.connectedCallback();
+    mountedElements.push(el);
+    return el;
+  };
+
+  return {
+    Phase2El,
+    execCopyLog,
+    execCopyEvents,
+    getActiveFocus: () => activeFocus,
+    setExecCommandEnabled: (v) => {
+      execCommandEnabled = Boolean(v);
+    },
+    getBody: () => body,
+    mountElement,
+    restore() {
+      for (const el of mountedElements) {
+        try {
+          el.disconnectedCallback();
+        } catch {
+          // ignore double disconnect
+        }
+      }
+      mountedElements.length = 0;
+      globalThis.document = prevDoc;
+      globalThis.window = prevWin;
+      globalThis.HTMLElement = prevHTMLElement;
+      globalThis.CustomEvent = prevCustomEvent;
+      globalThis.ResizeObserver = prevResizeObserver;
+      globalThis.Option = prevOption;
+      if (prevNavDesc) {
+        Object.defineProperty(globalThis, 'navigator', prevNavDesc);
+      } else {
+        delete globalThis.navigator;
+      }
+    },
+  };
+}
+
+test('Phase 2 G4: 313 Formula Autocomplete catalog parity, bilingual search, plugin merge & live Parameter Hints', () => {
+  // 1. Catalog has exact 313 built-ins (strict 1:1 parity with Rust rspreadsheet-calc), zero duplicates, full vi/en
+  assert.equal(
+    BUILTIN_FORMULA_CATALOG.length,
+    313,
+    `expected exact 313 built-in functions, got ${BUILTIN_FORMULA_CATALOG.length}`,
+  );
+  const byName = new Map();
+  for (const fn of BUILTIN_FORMULA_CATALOG) {
+    assert.equal(byName.has(fn.name), false, `duplicate catalog entry: ${fn.name}`);
+    assert.ok(fn.category.length > 0 && fn.syntax.includes('('), `valid metadata for ${fn.name}`);
+    assert.ok(fn.summaryVi.length > 0 && fn.summaryEn.length > 0, `bilingual summary for ${fn.name}`);
+    byName.set(fn.name, fn);
+  }
+  assert.equal(byName.has('ROMAN'), false, 'unimplemented ROMAN must not be advertised');
+  assert.equal(byName.has('COUNTUNIQUEIF'), false, 'unimplemented COUNTUNIQUEIF must not be advertised');
+
+  // 2. All 11+ Excel 365 & Google Sheets additions + XLOOKUP/XMATCH regex mode present
+  const requiredNew = [
+    'REGEXMATCH',
+    'SPLIT',
+    'JOIN',
+    'FLATTEN',
+    'COUNTUNIQUE',
+    'COUNTUNIQUEIFS',
+    'SORTN',
+    'MODE.MULT',
+    'FREQUENCY',
+    'ARRAYFORMULA',
+  ];
+  for (const name of requiredNew) {
+    assert.ok(byName.has(name), `missing required new function in catalog: ${name}`);
+  }
+  assert.match(byName.get('XLOOKUP').summaryEn, /regex|3/i);
+  assert.match(byName.get('XMATCH').summaryEn, /regex|3/i);
+
+  // 3. Prefix extraction mid-formula + bilingual autocomplete + custom plugin merge
+  assert.deepEqual(extractFormulaFunctionPrefix('=SUM(A1)+REG', 12), {
+    prefix: 'REG',
+    tokenStart: 9,
+  });
+  assert.equal(extractFormulaFunctionPrefix('=SUM("REG', 9), null, 'ignore tokens inside string literals');
+
+  const regVi = queryFormulaAutocomplete('REGEX', 'vi-VN', null, 10);
+  assert.ok(regVi.some((e) => e.name === 'REGEXMATCH'));
+  assert.ok(regVi.some((e) => e.name === 'REGEXEXTRACT'));
+  assert.ok(regVi.some((e) => e.name === 'REGEXREPLACE'));
+
+  const regEn = queryFormulaAutocomplete('SPLIT', 'en-US', null, 10);
+  assert.equal(regEn[0].name, 'SPLIT');
+  assert.match(regEn[0].summary, /divide|split|delimiter/i);
+
+  const plugins = new PluginRegistry();
+  plugins.register({
+    id: 'test.custom-fn',
+    name: 'Custom FN',
+    version: '1.0.0',
+    apiVersion: '^1.0.0',
+    kind: 'custom-function',
+    functions: [
+      {
+        name: 'VNTAX',
+        category: 'Tài chính',
+        summary: 'Tính thuế suất nội bộ',
+        syntax: 'VNTAX(amount, rate)',
+        parameters: [],
+        evaluate: () => 0,
+      },
+    ],
+  });
+  const merged = queryFormulaAutocomplete('VNTAX', 'vi-VN', plugins, 10);
+  assert.equal(merged[0].name, 'VNTAX');
+
+  // 4. Parameter Hints: nested calls, quoted commas, vi decimal comma (0,08), semicolons & variadic clamp
+  const nestedFormula = '=IF(REGEXMATCH(A1, "^VN"), SUM(B1:B5), 0)';
+  const innerHint = getFormulaParameterHint(nestedFormula, nestedFormula.indexOf('"^VN"') + 2, 'en-US');
+  assert.equal(innerHint.name, 'REGEXMATCH');
+  assert.equal(innerHint.activeParamIndex, 1);
+
+  const outerHint = getFormulaParameterHint(nestedFormula, nestedFormula.length - 1, 'en-US');
+  assert.equal(outerHint.name, 'IF');
+  assert.equal(outerHint.activeParamIndex, 2);
+
+  // Comma inside string literal must not increment argument index
+  const strComma = '=SPLIT("a,b,c", ",")';
+  assert.equal(parseActiveFormulaCall(strComma, strComma.indexOf('a,b') + 3, 'en-US').argIndex, 0);
+  assert.equal(parseActiveFormulaCall(strComma, strComma.lastIndexOf('","') + 1, 'en-US').argIndex, 1);
+
+  // Vietnamese decimal comma `0,08` must NOT increment argument index when typing in vi-VN,
+  // while cell refs like `=ROUND(A1,2)` and `=ROUND($A$1,2)` MUST advance to arg 1!
+  const viFormula = '=ROUND(0,08; 1)';
+  assert.equal(parseActiveFormulaCall(viFormula, viFormula.indexOf('0,08') + 4, 'vi-VN').argIndex, 0);
+  assert.equal(parseActiveFormulaCall(viFormula, viFormula.length - 1, 'vi-VN').argIndex, 1);
+  assert.equal(parseActiveFormulaCall('=ROUND(A1,2)', '=ROUND(A1,2)'.length - 1, 'vi-VN').argIndex, 1);
+  assert.equal(parseActiveFormulaCall('=ROUND($A$1,2)', '=ROUND($A$1,2)'.length - 1, 'vi-VN').argIndex, 1);
+  assert.equal(parseActiveFormulaCall('=ROUND(A1:A10,2)', '=ROUND(A1:A10,2)'.length - 1, 'vi-VN').argIndex, 1);
+  assert.equal(getFormulaParameterHint('=ROUND(A1,2)', 11, 'vi-VN')?.activeParamIndex, 1);
+
+  // Variadic parameter clamping on JOIN(delimiter, value_or_array1, [value_or_array2], ...)
+  const variadic = '=JOIN("-", A1, B1, C1, D1, E1)';
+  const joinHint = getFormulaParameterHint(variadic, variadic.length - 1, 'vi-VN');
+  assert.equal(joinHint.name, 'JOIN');
+  assert.equal(joinHint.activeParamIndex, joinHint.params.length - 1);
+});
+
+test('Phase 2 G4: Colored Reference Parser, Canvas Overlay (100% grid cache hit) & Point Mode insertion', () => {
+  // 1. Parser: single, range, locked $A$1, sheet-qualified, quoted sheet, duplicate reuse, ignores strings/funcs
+  const formula = "=SUM(A1:B3) + $C$2 + 'Kho hàng'!D4:E5 + A1:B3 + LOG10(A1) + \"F9:G9\"";
+  const refs = parseFormulaReferences(formula);
+  assert.equal(refs.length, 5, 'must find 5 real references and skip LOG10 + quoted "F9:G9"');
+  assert.equal(refs[0].text, 'A1:B3');
+  assert.deepEqual(refs[0].range, { startRow: 0, startCol: 0, endRow: 2, endCol: 1 });
+  assert.equal(refs[1].text, '$C$2');
+  assert.deepEqual(refs[1].range, { startRow: 1, startCol: 2, endRow: 1, endCol: 2 });
+  assert.equal(refs[2].sheetName, 'Kho hàng');
+  assert.deepEqual(refs[2].range, { startRow: 3, startCol: 3, endRow: 4, endCol: 4 });
+  assert.equal(refs[3].colorIndex, refs[0].colorIndex, 'duplicate A1:B3 must share identical colorIndex');
+  assert.equal(refs[4].text, 'A1');
+  assert.equal(FORMULA_REF_PALETTE.length, 8);
+  assert.equal(formatSheetPrefixForFormula('Kho hàng'), "'Kho hàng'!");
+  assert.equal(formatSheetPrefixForFormula('Sheet2'), 'Sheet2!');
+
+  // 2. Point Mode trigger guard & insert/replace helper
+  for (const ok of ['=', '=SUM(', '=A1+', '=A1-', '=A1*', '=A1/', '=A1&', '=IF(A1>', '=SUM(A1,', '=SUM(A1;']) {
+    assert.equal(canInsertFormulaReferenceAt(ok, ok.length), true, `should allow Point Mode after "${ok}"`);
+  }
+  for (const no of ['plain', '=A1', '=123', '="abc"']) {
+    assert.equal(canInsertFormulaReferenceAt(no, no.length), false, `must not trigger Point Mode after "${no}"`);
+  }
+  const ins1 = insertOrReplaceFormulaReference('=SUM()', 5, 5, { startRow: 0, startCol: 0, endRow: 1, endCol: 1 });
+  assert.equal(ins1.text, '=SUM(A1:B2)');
+  const ins2 = insertOrReplaceFormulaReference(ins1.text, ins1.tokenStart, ins1.tokenEnd, {
+    startRow: 2,
+    startCol: 2,
+    endRow: 3,
+    endCol: 3,
+  });
+  assert.equal(ins2.text, '=SUM(C3:D4)');
+
+  // 3. Live SpreadsheetInputController Point Mode (click + drag + replace + Formula Bar sync + non-operator commit)
+  const backend = new StandaloneLightBackend({ localeId: 'vi-VN' });
+  backend.setCellInput(0, 0, 0, '10'); // A1
+  backend.setCellInput(0, 1, 0, '20'); // A2
+  backend.setCellInput(0, 0, 1, '30'); // B1
+  backend.setCellInput(0, 1, 1, '40'); // B2
+  const { canvas, ops } = createRecordingCanvas();
+  const ctx = canvas.getContext('2d');
+  ctx.drawImage = (img, dx, dy) => ops.push({ op: 'drawImage', img, dx, dy });
+  let pendingRaf = null;
+  const renderer = new CanvasViewportRenderer({
+    canvas,
+    backend,
+    reducedMotion: true,
+    requestFrame: (cb) => ((pendingRaf = cb), 1),
+    cancelFrame: () => (pendingRaf = null),
+    createOffscreenCanvas: (w, h) => {
+      const c = createRecordingCanvas().canvas;
+      c.width = w;
+      c.height = h;
+      return c;
+    },
+  });
+  renderer.setViewport({ viewportWidth: 800, viewportHeight: 500, dpr: 1 }, true);
+
+  const textarea = createMockTextarea();
+  const drafts = [];
+  const input = new SpreadsheetInputController({
+    backend,
+    renderer,
+    textarea,
+    callbacks: {
+      onEditDraftChange: (text, editing, caret) => drafts.push({ text, editing, caret }),
+    },
+  });
+
+  // Start editing C1 (row 0, col 2) with '=SUM('
+  input.selectCell(0, 2);
+  input.startEdit({ initialText: '=SUM(', byTyping: false });
+  assert.equal(input.isEditing, true);
+
+  // Pointer down on A1 (x=60, y=40), drag to B2 (x=200, y=70), release -> inserts A1:B2 without committing!
+  input.handlePointerDown({ offsetX: 60, offsetY: 40, button: 0 });
+  assert.equal(input.isEditing, true);
+  assert.equal(textarea.value, '=SUM(A1');
+  input.handlePointerMove({ offsetX: 200, offsetY: 70, buttons: 1 });
+  assert.equal(textarea.value, '=SUM(A1:B2');
+  input.handlePointerUp();
+  assert.equal(input.isEditing, true, 'Point Mode pointerUp must stay in edit mode');
+
+  // Immediate click on A2 replaces the live Point Mode span A1:B2 -> A2
+  input.handlePointerDown({ offsetX: 60, offsetY: 70, button: 0 });
+  input.handlePointerUp();
+  assert.equal(textarea.value, '=SUM(A2');
+
+  // Typing ',' then clicking B1 appends B1
+  textarea.value = '=SUM(A2,';
+  textarea.selectionStart = textarea.value.length;
+  textarea.selectionEnd = textarea.value.length;
+  textarea.dispatch('input', {});
+  input.handlePointerDown({ offsetX: 200, offsetY: 40, button: 0 });
+  input.handlePointerUp();
+  assert.equal(textarea.value, '=SUM(A2,B1');
+
+  // Closing ')' then Enter commits `=SUM(A2,B1)` -> 50
+  textarea.value = '=SUM(A2,B1)';
+  input.handleKeyDown({ key: 'Enter' });
+  assert.equal(input.isEditing, false);
+  assert.equal(backend.getCellSnapshot(0, 0, 2).rawValue, 50);
+
+  // Clicking a cell when NOT after an operator (`=1+2`) commits normally and selects clicked cell!
+  input.selectCell(0, 3);
+  input.startEdit({ initialText: '=1+2', byTyping: false });
+  input.handlePointerDown({ offsetX: 60, offsetY: 40, button: 0 });
+  input.handlePointerUp();
+  assert.equal(input.isEditing, false, 'click after complete operand must commit edit normally');
+  assert.equal(backend.getCellSnapshot(0, 0, 3).rawValue, 3);
+  assert.deepEqual(input.currentActiveCell, { row: 0, col: 0 });
+
+  // 4. Canvas overlay colored ref highlights render in Pass G with 100% grid cache hit!
+  renderer.renderNow(); // warm offscreen grid cache
+  ops.length = 0;
+  renderer.setFormulaRefHighlights([
+    { sheetIdx: 0, range: { startRow: 0, startCol: 0, endRow: 1, endCol: 1 }, colorIndex: 0 },
+    { sheetIdx: 0, range: { startRow: 0, startCol: 2, endRow: 0, endCol: 2 }, colorIndex: 1 },
+  ]);
+  if (pendingRaf) pendingRaf(performance.now());
+  assert.equal(
+    renderer.lastRenderUsedGridCache,
+    true,
+    'formula reference overlay highlights must NOT bust offscreen grid cache',
+  );
+  assert.ok(
+    ops.some((o) => o.op === 'setLineDash' && o.segments[0] === 4 && o.segments[1] === 2),
+    'formula reference overlay must draw dashed [4, 2] highlight outline',
+  );
+
+  input.dispose();
+  renderer.dispose();
+});
+
+test('Phase 2 G3: Searchable Dropdown (Vietnamese NFD), WCAG >= 4.5:1 Colored Chips & Canvas DV pill rendering', () => {
+  // 1. Vietnamese NFD matching & exact UTF-16 highlight indices
+  assert.equal(normalizeDiacritics('Đà Nẵng'), 'da nang');
+  assert.equal(normalizeDiacritics('Hà Nội'), 'ha noi');
+  const m1 = findDiacriticInsensitiveMatch('Thành phố Đà Nẵng', 'da nang');
+  assert.ok(m1);
+  assert.equal('Thành phố Đà Nẵng'.slice(m1.start, m1.end), 'Đà Nẵng');
+  const m2 = findDiacriticInsensitiveMatch('Hà Nội', 'ha noi');
+  assert.ok(m2);
+  assert.equal('Hà Nội'.slice(m2.start, m2.end), 'Hà Nội');
+  assert.equal(findDiacriticInsensitiveMatch('TP.HCM', 'ha noi'), null);
+
+  // 2. Every single Light & Dark slot in DV_CHIP_PALETTE meets WCAG AA >= 4.5:1
+  assert.equal(DV_CHIP_PALETTE.length, 10);
+  for (let i = 0; i < DV_CHIP_PALETTE.length; i++) {
+    const slot = DV_CHIP_PALETTE[i];
+    for (const mode of ['light', 'dark']) {
+      const pair = slot[mode];
+      const ratio = wcagContrastRatio(cssColorToArgb(pair.text), cssColorToArgb(pair.bg));
+      assert.ok(
+        meetsWcagAA(cssColorToArgb(pair.text), cssColorToArgb(pair.bg), 'normal-text'),
+        `DV chip slot ${i} (${mode}) contrast ${ratio.toFixed(2)} must be >= 4.5:1`,
+      );
+    }
+  }
+  assert.deepEqual(resolveDvChipColors('Đà Nẵng', 'light'), resolveDvChipColors('Đà Nẵng', 'light'));
+  assert.deepEqual(resolveDvChipColors('Đà Nẵng', 'dark'), resolveDvChipColors('Đà Nẵng', 'dark'));
+
+  // 3. CellPrompt searchable dropdown: NFD filtering, <mark> highlight, Arrow/Enter/Esc & .selectedOptions
+  const dom = installPhase2DomMock();
+  try {
+    const backend = new StandaloneLightBackend({ localeId: 'vi-VN' });
+    const dvRule = {
+      ranges: [{ startRow: 0, startCol: 0, endRow: 4, endCol: 0 }],
+      kind: 'list',
+      operator: 'between',
+      formula1: '"Hà Nội,Đà Nẵng,Cần Thơ,Hải Phòng"',
+      formula2: '',
+      allowBlank: true,
+      dropdown: true,
+      alert: 'stop',
+      showInput: false,
+      inputTitle: '',
+      inputMessage: '',
+      showError: true,
+      errorTitle: '',
+      errorMessage: '',
+    };
+    const dvItems = ['Hà Nội', 'Đà Nẵng', 'Cần Thơ', 'Hải Phòng'].map((s) => ({ input: s, label: s }));
+    backend.listDataValidations = () => [dvRule];
+    backend.getDataValidationAt = (_s, r, c) => (c === 0 && r >= 0 && r <= 4 ? dvRule : null);
+    backend.getValidationList = (_s, r, c) => (c === 0 && r >= 0 && r <= 4 ? dvItems : []);
+    backend.setCellInput(0, 0, 0, 'Hà Nội');
+
+    const stage = document.createElement('div');
+    let openedPopup = null;
+    const entered = [];
+    const prompt = new CellPrompt(stage, {
+      backend,
+      viewport: { scrollX: 0, scrollY: 0, zoom: 1, viewportWidth: 800, viewportHeight: 600, dpr: 1 },
+      stageSize: { width: 800, height: 600 },
+      activeCell: { row: 0, col: 0 },
+      themeMode: 'light',
+      texts: {
+        openList: 'Chọn từ danh sách',
+        emptyList: 'Danh sách trống.',
+        searchList: 'Tìm giá trị…',
+        noListMatch: 'Không có giá trị khớp.',
+      },
+      openPopup(p) {
+        openedPopup = p;
+        stage.append(p);
+      },
+      closePopup() {
+        openedPopup?.remove();
+        openedPopup = null;
+      },
+      enter(cell, value) {
+        entered.push({ cell, value });
+      },
+    });
+    prompt.update();
+    assert.equal(prompt.openList(), true);
+    assert.ok(openedPopup);
+    assert.equal(openedPopup.className, 'rs-list-popup');
+    const initialOpts = openedPopup.querySelectorAll('[role="option"]');
+    assert.equal(initialOpts.length, 4);
+    assert.equal(initialOpts[0].tagName, 'DIV', 'must use <div role="option"> so Chromium/Blink never suppresses chip layout');
+    assert.equal(openedPopup.selectedOptions[0].textContent, 'Hà Nội');
+
+    // Type "da nang" -> filters down to 1 option "Đà Nẵng" with <mark>Đà Nẵng</mark>
+    const search = openedPopup.querySelector('.rs-list-search');
+    search.value = 'da nang';
+    search.dispatchEvent({ type: 'input', bubbles: true });
+    const filteredOpts = openedPopup.querySelectorAll('[role="option"]');
+    assert.equal(filteredOpts.length, 1);
+    assert.equal(filteredOpts[0].textContent, 'Đà Nẵng');
+    assert.equal(openedPopup.querySelector('.rs-list-match')?.textContent, 'Đà Nẵng');
+
+    // Press Enter -> commits 'Đà Nẵng' and closes popup
+    search.dispatchEvent({ type: 'keydown', key: 'Enter', bubbles: true });
+    assert.equal(openedPopup, null);
+    assert.deepEqual(entered, [{ cell: { row: 0, col: 0 }, value: 'Đà Nẵng' }]);
+
+    // Re-open, navigate ArrowDown -> ArrowDown -> Enter selects 3rd item ("Cần Thơ")
+    assert.equal(prompt.openList(), true);
+    const search2 = openedPopup.querySelector('.rs-list-search');
+    search2.dispatchEvent({ type: 'keydown', key: 'ArrowDown', bubbles: true });
+    assert.equal(openedPopup.selectedOptions[0].textContent, 'Đà Nẵng');
+    search2.dispatchEvent({ type: 'keydown', key: 'ArrowDown', bubbles: true });
+    assert.equal(openedPopup.selectedOptions[0].textContent, 'Cần Thơ');
+    search2.dispatchEvent({ type: 'keydown', key: 'Enter', bubbles: true });
+    assert.equal(entered.at(-1).value, 'Cần Thơ');
+
+    // Re-open, type unmatched query -> empty state, then Escape closes without entering
+    assert.equal(prompt.openList(), true);
+    const search3 = openedPopup.querySelector('.rs-list-search');
+    search3.value = 'không tồn tại xyz';
+    search3.dispatchEvent({ type: 'input', bubbles: true });
+    assert.equal(openedPopup.querySelectorAll('[role="option"]').length, 0);
+    assert.equal(openedPopup.querySelector('.rs-list-empty')?.textContent, 'Không có giá trị khớp.');
+    search3.dispatchEvent({ type: 'keydown', key: 'Escape', bubbles: true });
+    assert.equal(openedPopup, null);
+    assert.equal(entered.length, 2);
+
+    // 4. Canvas DV Colored Chips rendering: paints rounded pill on DV list cell, skips in Show Formulas mode
+    const { canvas, ops } = createRecordingCanvas();
+    const renderer = new CanvasViewportRenderer({ canvas, backend, themeMode: 'light', reducedMotion: true });
+    renderer.setViewport({ viewportWidth: 640, viewportHeight: 400, dpr: 1 }, true);
+    const chipColor = resolveDvChipColors('Hà Nội', 'light');
+    assert.ok(
+      ops.some((o) => o.op === 'fill' && o.fillStyle === chipColor.bg),
+      'Canvas must paint rounded DV chip pill background for list-validated cell',
+    );
+    assert.ok(
+      ops.some((o) => o.op === 'fillText' && o.text === 'Hà Nội' && o.fillStyle === chipColor.text),
+      'Canvas must paint DV chip label with accessible WCAG chip text ink',
+    );
+
+    // Turning on Show Formulas suppresses DV chips cleanly
+    backend.setSheetShowFormulas(0, true);
+    ops.length = 0;
+    renderer.renderNow();
+    assert.equal(
+      ops.some((o) => o.op === 'fill' && o.fillStyle === chipColor.bg),
+      false,
+      'Show Formulas mode must not wrap cell text in DV chips',
+    );
+    renderer.dispose();
+  } finally {
+    dom.restore();
+  }
+});
+
+test('Phase 2 Productivity: Focus Crosshair (100% grid cache hit), View Flags (Gridlines & Show Formulas), Multi-cell Space checkbox & Shortcuts', () => {
+  const backend = new StandaloneLightBackend({ localeId: 'vi-VN' });
+  backend.setCellInput(0, 0, 0, '10');
+  backend.setCellInput(0, 1, 0, '20');
+  backend.setCellInput(0, 2, 0, '=SUM(A1:A2)');
+  backend.setRangeStyle(
+    0,
+    { startRow: 0, startCol: 0, endRow: 0, endCol: 0 },
+    { borders: { bottom: { style: 'medium', color: '#1D6AD0' } } },
+  );
+
+  // 1. Focus Crosshair overlay renders row+col bands with 100% grid cache hit!
+  const { canvas, ops } = createRecordingCanvas();
+  const ctx = canvas.getContext('2d');
+  ctx.drawImage = (img, dx, dy) => ops.push({ op: 'drawImage', img, dx, dy });
+  let pendingRaf = null;
+  const renderer = new CanvasViewportRenderer({
+    canvas,
+    backend,
+    reducedMotion: true,
+    requestFrame: (cb) => ((pendingRaf = cb), 1),
+    cancelFrame: () => (pendingRaf = null),
+    createOffscreenCanvas: (w, h) => {
+      const c = createRecordingCanvas().canvas;
+      c.width = w;
+      c.height = h;
+      return c;
+    },
+  });
+  backend.setSelectionState({
+    activeCell: { row: 2, col: 2 },
+    primaryRange: { startRow: 2, startCol: 2, endRow: 2, endCol: 2 },
+    extraRanges: [],
+  });
+  renderer.setViewport({ viewportWidth: 640, viewportHeight: 400, dpr: 1 }, true);
+  renderer.renderNow(); // warm offscreen grid cache
+
+  ops.length = 0;
+  renderer.setFocusCrosshair(true);
+  if (pendingRaf) pendingRaf(performance.now());
+  assert.equal(renderer.focusCrosshair, true);
+  assert.equal(
+    renderer.lastRenderUsedGridCache,
+    true,
+    'Focus Crosshair must render in overlay pass with 100% grid layer cache hit',
+  );
+  const crosshairBands = ops.filter(
+    (o) => o.op === 'fillRect' && typeof o.fillStyle === 'string' && o.fillStyle.startsWith('rgba(66, 149, 245,'),
+  );
+  assert.ok(crosshairBands.length >= 2, 'Focus Crosshair must draw both horizontal row band and vertical col band');
+
+  // 2. View Flags: showGridlines === false skips ambient Pass C gridlines while preserving Pass D explicit borders!
+  const countAmbientGridStrokes = (recordOps) =>
+    recordOps.filter(
+      (o) => o.op === 'stroke' && o.strokeStyle === LIGHT_CANVAS_TOKENS.gridLine && o.lineWidth === 1,
+    ).length;
+
+  ops.length = 0;
+  renderer.setFocusCrosshair(false);
+  // Direct paint to inspect grid layer ops
+  const directRec = createRecordingCanvas();
+  const directRenderer = new CanvasViewportRenderer({
+    canvas: directRec.canvas,
+    backend,
+    reducedMotion: true,
+  });
+  directRenderer.setViewport({ viewportWidth: 640, viewportHeight: 400, dpr: 1 }, true);
+  assert.ok(countAmbientGridStrokes(directRec.ops) > 0, 'gridlines visible by default');
+
+  assert.equal(backend.setSheetShowGridlines(0, false), true);
+  assert.deepEqual(backend.getSheetViewFlags(0), { showGridlines: false, showFormulas: false });
+  const encodedHidden = decodeRsf1Frame(backend.renderViewportFrame(0, 0, 0, 640, 400, 1));
+  assert.equal(encodedHidden.header.hideGridlines, true, 'RSF1 HideGridlines bit must be set');
+
+  directRec.ops.length = 0;
+  directRenderer.renderNow();
+  assert.equal(countAmbientGridStrokes(directRec.ops), 0, 'Pass C must skip ambient gridlines when showGridlines=false');
+  const expectedBorderCss = cachedArgbToRgba(cssColorToArgb('#1D6AD0'));
+  assert.ok(
+    directRec.ops.some((o) => o.op === 'stroke' && o.strokeStyle === expectedBorderCss),
+    `Pass D explicit cell border (${expectedBorderCss}) must still render when showGridlines=false`,
+  );
+
+  // 3. View Flags: showFormulas === true displays raw formula string instead of evaluated 30
+  assert.equal(backend.setSheetShowFormulas(0, true), true);
+  directRec.ops.length = 0;
+  directRenderer.renderNow();
+  assert.ok(
+    directRec.ops.some((o) => o.op === 'fillText' && o.text === '=SUM(A1:A2)'),
+    'Show Formulas mode must render raw formula text',
+  );
+  backend.setSheetShowFormulas(0, false);
+  backend.setSheetShowGridlines(0, true);
+
+  // 4. Multi-cell Space atomic checkbox toggle (if any unchecked -> check all; if all checked -> uncheck all; 1 Undo)
+  backend.setRangeStyle(0, { startRow: 0, startCol: 3, endRow: 2, endCol: 3 }, { checkbox: true });
+  backend.setCellInput(0, 0, 3, 'TRUE');
+  backend.setCellInput(0, 1, 3, 'FALSE');
+  backend.setCellInput(0, 2, 3, 'FALSE');
+  backend.setCellInput(0, 0, 4, 'Giữ nguyên'); // non-checkbox neighbor
+
+  const commands = [];
+  const input = new SpreadsheetInputController({
+    backend,
+    renderer: directRenderer,
+    textarea: createMockTextarea(),
+    callbacks: { onRequestCommand: (id) => commands.push(id) },
+  });
+
+  input.selectRange({ startRow: 0, startCol: 3, endRow: 2, endCol: 4 }, { row: 0, col: 3 });
+  assert.equal(input.handleKeyDown({ key: ' ', preventDefault() {} }), true);
+  assert.deepEqual(
+    [0, 1, 2].map((r) => backend.getCellSnapshot(0, r, 3).rawValue),
+    [true, true, true],
+    'Space across mixed checkboxes must check ALL checkboxes atomically',
+  );
+  assert.equal(backend.getCellSnapshot(0, 0, 4).displayText, 'Giữ nguyên', 'non-checkbox cell untouched');
+
+  // Press Space again -> all checked -> uncheck all
+  assert.equal(input.handleKeyDown({ key: ' ', preventDefault() {} }), true);
+  assert.deepEqual(
+    [0, 1, 2].map((r) => backend.getCellSnapshot(0, r, 3).rawValue),
+    [false, false, false],
+    'Space across all-checked checkboxes must uncheck ALL atomically',
+  );
+
+  // Single Undo restores all-checked, second Undo restores original mixed state
+  assert.equal(backend.undo(Date.now()), true);
+  assert.deepEqual(
+    [0, 1, 2].map((r) => backend.getCellSnapshot(0, r, 3).rawValue),
+    [true, true, true],
+  );
+  assert.equal(backend.undo(Date.now()), true);
+  assert.deepEqual(
+    [0, 1, 2].map((r) => backend.getCellSnapshot(0, r, 3).rawValue),
+    [true, false, false],
+  );
+
+  // 5. Keyboard shortcuts: Ctrl+E, Ctrl+D, Ctrl+R, Ctrl+` (both key='`' and code='Backquote') + readOnly block
+  input.selectCell(0, 0);
+  commands.length = 0;
+  assert.equal(input.handleKeyDown({ key: 'e', ctrlKey: true, preventDefault() {} }), true);
+  assert.equal(input.handleKeyDown({ key: 'd', ctrlKey: true, preventDefault() {} }), true);
+  assert.equal(input.handleKeyDown({ key: 'r', ctrlKey: true, preventDefault() {} }), true);
+  assert.equal(input.handleKeyDown({ key: '`', ctrlKey: true, preventDefault() {} }), true);
+  assert.equal(input.handleKeyDown({ key: 'Dead', code: 'Backquote', ctrlKey: true, preventDefault() {} }), true);
+  assert.deepEqual(commands, ['flash-fill', 'fill-down', 'fill-right', 'toggle-show-formulas', 'toggle-show-formulas']);
+
+  input.setReadOnly(true);
+  commands.length = 0;
+  assert.equal(input.handleKeyDown({ key: 'e', ctrlKey: true }), false, 'readOnly must block edit shortcut Ctrl+E');
+  assert.equal(input.handleKeyDown({ key: '`', ctrlKey: true, preventDefault() {} }), true, 'readOnly must allow local view shortcut Ctrl+`');
+  assert.deepEqual(commands, ['toggle-show-formulas']);
+
+  input.dispose();
+  directRenderer.dispose();
+  renderer.dispose();
+});
+
+test('Phase 2 Status Bar: all 6 click-to-copy aggregates (vi-VN & en-US), HTTP copy fallback & Zoom <select> DOM node preservation', async () => {
+  const clipboardWrites = [];
+  const dom = installPhase2DomMock({
+    clipboard: {
+      async writeText(text) {
+        clipboardWrites.push(text);
+      },
+    },
+  });
+
+  try {
+    // 1. vi-VN: 6 stats + persistent Zoom <select> + navigator.clipboard click-to-copy + toast
+    const elVi = dom.mountElement((el) => {
+      el.backend.setCellInput(0, 0, 0, '10');
+      el.backend.setCellInput(0, 1, 0, '20');
+      el.backend.setCellInput(0, 2, 0, '30');
+      el.backend.setCellInput(0, 3, 0, 'Văn bản');
+    });
+
+    const zoomBefore = elVi.shadowRoot.querySelector('.rs-zoom-select');
+    assert.ok(zoomBefore, 'Zoom <select> must exist');
+
+    elVi.inputController.selectRange({ startRow: 0, startCol: 0, endRow: 3, endCol: 0 }, { row: 0, col: 0 });
+    const zoomAfter = elVi.shadowRoot.querySelector('.rs-zoom-select');
+    assert.equal(zoomAfter, zoomBefore, 'Status Bar aggregate update must preserve Zoom <select> DOM node identity');
+
+    const statBtnsVi = elVi.shadowRoot.querySelectorAll('.rs-agg-item');
+    assert.equal(statBtnsVi.length, 6, 'multi-cell selection must show all 6 aggregates');
+    const labelsVi = statBtnsVi.map((b) => b.textContent);
+    assert.ok(labelsVi[0].includes('Đếm: 4'), labelsVi[0]);
+    assert.ok(labelsVi[1].includes('Đếm số: 3'), labelsVi[1]);
+    assert.ok(labelsVi[2].includes('Tổng: 60'), labelsVi[2]);
+    assert.ok(labelsVi[3].includes('TB: 20'), labelsVi[3]);
+    assert.ok(labelsVi[4].includes('Min: 10'), labelsVi[4]);
+    assert.ok(labelsVi[5].includes('Max: 30'), labelsVi[5]);
+
+    // Click Tổng button -> copies "60" via clipboard API & shows notice toast
+    statBtnsVi[2].click();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepEqual(clipboardWrites, ['60']);
+    const noticeVi = elVi.shadowRoot.querySelector('.rs-notice');
+    assert.ok(noticeVi && noticeVi.hidden === false && noticeVi.textContent.includes('60'));
+    elVi.disconnectedCallback();
+
+    // 2. en-US + HTTP fallback (no navigator.clipboard -> falls back to document.execCommand('copy'))
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      writable: true,
+      value: {},
+    });
+    const elEn = dom.mountElement((el) => {
+      el.setAttribute('locale', 'en-US');
+      el.backend.setLocale('en-US');
+      el.backend.setCellInput(0, 0, 0, '100');
+      el.backend.setCellInput(0, 1, 0, '250.5');
+      el.backend.setCellInput(0, 2, 0, 'Label');
+    });
+    elEn.inputController.selectRange({ startRow: 0, startCol: 0, endRow: 2, endCol: 0 }, { row: 0, col: 0 });
+    const statBtnsEn = elEn.shadowRoot.querySelectorAll('.rs-agg-item');
+    assert.equal(statBtnsEn.length, 6);
+    assert.ok(statBtnsEn[0].textContent.includes('Count: 3'));
+    assert.ok(statBtnsEn[1].textContent.includes('Count numbers: 2'));
+    assert.ok(statBtnsEn[2].textContent.includes('Sum: 350.5'));
+    assert.ok(statBtnsEn[3].textContent.includes('Avg: 175.25'));
+    assert.ok(statBtnsEn[4].textContent.includes('Min: 100'));
+    assert.ok(statBtnsEn[5].textContent.includes('Max: 250.5'));
+
+    statBtnsEn[2].click();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(dom.execCopyLog.at(-1), '350.5', 'HTTP fallback must copy formatted stat via execCommand');
+    elEn.disconnectedCallback();
+  } finally {
+    dom.restore();
+  }
+});
+
+test('Phase 2 Backend Wiring: WasmBackendAdapter routes all 18 WASM contracts with clean cache/version invalidation & graceful fallback', () => {
+  class SmartWasmEngineStub extends EngineStub {
+    showGridlines = true;
+    showFormulas = false;
+    views = [];
+    activeViewId = null;
+
+    get_sheet_view_flags(sheet) {
+      this.calls.push(['get_sheet_view_flags', sheet]);
+      return JSON.stringify({ showGridlines: this.showGridlines, showFormulas: this.showFormulas });
+    }
+    set_sheet_show_gridlines(sheet, show) {
+      this.calls.push(['set_sheet_show_gridlines', sheet, show]);
+      this.showGridlines = show;
+      return true;
+    }
+    set_sheet_show_formulas(sheet, show) {
+      this.calls.push(['set_sheet_show_formulas', sheet, show]);
+      this.showFormulas = show;
+      return true;
+    }
+    flash_fill(sheet, r1, c1, r2, c2) {
+      this.calls.push(['flash_fill', sheet, r1, c1, r2, c2]);
+      return JSON.stringify({
+        filled: 3,
+        pattern: 'extract-email-user',
+        appliedRange: { startRow: r1 + 1, startCol: c1, endRow: r2, endCol: c2 },
+      });
+    }
+    trim_whitespace(sheet, r1, c1, r2, c2) {
+      this.calls.push(['trim_whitespace', sheet, r1, c1, r2, c2]);
+      return JSON.stringify({ trimmedCells: 4 });
+    }
+    change_case(sheet, r1, c1, r2, c2, mode) {
+      this.calls.push(['change_case', sheet, r1, c1, r2, c2, mode]);
+      return JSON.stringify({ changedCells: 5 });
+    }
+    convert_text_to_numbers(sheet, r1, c1, r2, c2) {
+      this.calls.push(['convert_text_to_numbers', sheet, r1, c1, r2, c2]);
+      return JSON.stringify({ convertedCells: 2 });
+    }
+    remove_blank_rows(sheet, r1, c1, r2, c2) {
+      this.calls.push(['remove_blank_rows', sheet, r1, c1, r2, c2]);
+      return JSON.stringify({ removedRows: 1 });
+    }
+    randomize_range(sheet, r1, c1, r2, c2, seed) {
+      this.calls.push(['randomize_range', sheet, r1, c1, r2, c2, seed]);
+      return JSON.stringify({ shuffledRows: 6 });
+    }
+    inspect_cleanup_suggestions(sheet, r1, c1, r2, c2) {
+      this.calls.push(['inspect_cleanup_suggestions', sheet, r1, c1, r2, c2]);
+      return JSON.stringify({
+        duplicateRows: 1,
+        whitespaceCells: 2,
+        textNumberCells: 3,
+        blankRows: 1,
+        inconsistentCaseCols: 1,
+        scannedRows: 10,
+        scannedCols: 3,
+      });
+    }
+    column_stats(sheet, col, r1, r2) {
+      this.calls.push(['column_stats', sheet, col, r1, r2]);
+      return JSON.stringify({
+        totalRows: 5,
+        nonEmpty: 4,
+        empty: 1,
+        uniqueCount: 3,
+        numericCount: 4,
+        textCount: 0,
+        boolCount: 0,
+        errorCount: 0,
+        sum: 100,
+        average: 25,
+        median: 20,
+        min: 10,
+        max: 50,
+        topValues: [{ value: '20', count: 2, pct: 50 }],
+      });
+    }
+    fill_down(sheet, r1, c1, r2, c2) {
+      this.calls.push(['fill_down', sheet, r1, c1, r2, c2]);
+      return 3;
+    }
+    fill_right(sheet, r1, c1, r2, c2) {
+      this.calls.push(['fill_right', sheet, r1, c1, r2, c2]);
+      return 2;
+    }
+    list_filter_views(sheet) {
+      this.calls.push(['list_filter_views', sheet]);
+      return JSON.stringify(this.views.map((v) => ({ ...v, active: v.id === this.activeViewId })));
+    }
+    save_local_filter_view(sheet, name, r1, c1, r2, c2, criteriaJson) {
+      this.calls.push(['save_local_filter_view', sheet, name, r1, c1, r2, c2, criteriaJson]);
+      const view = { id: 'fv-1', name, active: false, criteriaCount: 1, hiddenCount: 2 };
+      this.views.push(view);
+      return JSON.stringify(view);
+    }
+    apply_local_filter_view(sheet, viewId) {
+      this.calls.push(['apply_local_filter_view', sheet, viewId]);
+      this.activeViewId = viewId;
+      return true;
+    }
+    exit_local_filter_view(sheet) {
+      this.calls.push(['exit_local_filter_view', sheet]);
+      this.activeViewId = null;
+      return true;
+    }
+    delete_local_filter_view(sheet, viewId) {
+      this.calls.push(['delete_local_filter_view', sheet, viewId]);
+      this.views = this.views.filter((v) => v.id !== viewId);
+      if (this.activeViewId === viewId) this.activeViewId = null;
+      return true;
+    }
+  }
+
+  const stub = new SmartWasmEngineStub('vi-VN');
+  const adapter = new WasmBackendAdapter({
+    wasmModule: {
+      memory: EngineStub.memory,
+      WorkbookEngine: Object.assign(
+        function () {
+          return stub;
+        },
+        { load_bytes: EngineStub.load_bytes },
+      ),
+    },
+  });
+
+  const rect = { startRow: 0, startCol: 0, endRow: 4, endCol: 1 };
+  // Warm snapshot cache to verify mutations invalidate it cleanly
+  const snapBefore = adapter.getCellSnapshot(0, 0, 0).displayText;
+  const v0 = adapter.getContentVersion();
+
+  assert.deepEqual(adapter.getSheetViewFlags(0), { showGridlines: true, showFormulas: false });
+  assert.equal(adapter.setSheetShowGridlines(0, false), true);
+  assert.equal(adapter.setSheetShowFormulas(0, true), true);
+  assert.deepEqual(adapter.getSheetViewFlags(0), { showGridlines: false, showFormulas: true });
+  assert.ok(adapter.getContentVersion() > v0);
+
+  const v1 = adapter.getContentVersion();
+  const ff = adapter.flashFill(0, rect);
+  assert.equal(ff.filled, 3);
+  assert.equal(ff.pattern, 'extract-email-user');
+  assert.ok(adapter.getContentVersion() > v1);
+  assert.notEqual(
+    adapter.getCellSnapshot(0, 0, 0).displayText,
+    snapBefore,
+    'flashFill must clear cellSnapshot cache so fresh values are read',
+  );
+
+  assert.deepEqual(adapter.trimWhitespace(0, rect), { trimmedCells: 4 });
+  assert.deepEqual(adapter.changeCase(0, rect, 'title'), { changedCells: 5 });
+  assert.deepEqual(adapter.convertTextToNumbers(0, rect), { convertedCells: 2 });
+  assert.deepEqual(adapter.removeBlankRows(0, rect), { removedRows: 1 });
+  assert.deepEqual(adapter.randomizeRange(0, rect, 42), { shuffledRows: 6 });
+  assert.equal(adapter.inspectCleanupSuggestions(0, rect).duplicateRows, 1);
+  assert.equal(adapter.columnStats(0, 0, 0, 4).median, 20);
+  assert.equal(adapter.fillDown(0, rect), 3);
+  assert.equal(adapter.fillRight(0, rect), 2);
+
+  // Filter Views lifecycle (never enters EDIT_METHODS collab broadcast; bumps contentVersion locally)
+  const vBeforeFv = adapter.getContentVersion();
+  const saved = adapter.saveLocalFilterView(0, 'Ưu tiên cao', rect, '[{"col":0,"op":"contains","value":"VIP"}]');
+  assert.equal(saved.id, 'fv-1');
+  assert.equal(adapter.applyLocalFilterView(0, 'fv-1'), true);
+  assert.equal(adapter.listFilterViews(0)[0].active, true);
+  assert.equal(adapter.exitLocalFilterView(0), true);
+  assert.equal(adapter.listFilterViews(0)[0].active, false);
+  assert.equal(adapter.deleteLocalFilterView(0, 'fv-1'), true);
+  assert.equal(adapter.listFilterViews(0).length, 0);
+  assert.ok(adapter.getContentVersion() > vBeforeFv);
+
+  // Graceful fallback when running against minimal EngineStub without Phase 2 WASM exports
+  const minimalAdapter = new WasmBackendAdapter({
+    wasmModule: { memory: EngineStub.memory, WorkbookEngine: EngineStub },
+  });
+  assert.deepEqual(minimalAdapter.getSheetViewFlags(0), { showGridlines: true, showFormulas: false });
+  assert.equal(minimalAdapter.setSheetShowGridlines(0, false), true);
+  assert.deepEqual(minimalAdapter.getSheetViewFlags(0), { showGridlines: false, showFormulas: false });
+  assert.equal(minimalAdapter.listFilterViews(0).length, 0);
+
+  adapter.dispose();
+  minimalAdapter.dispose();
+});
+
+test('Phase 2 Smart Data Features & View Menu (vi-VN & en-US): Flash Fill, Cleanup Suggestions, Case, Column Stats, Filter Views & View toggles', () => {
+  const dom = installPhase2DomMock();
+  try {
+    // 1. vi-VN end-to-end Smart Data & View workflow on <r-spreadsheet>
+    const el = dom.mountElement((elem) => {
+      // Table for Flash Fill (col A full emails -> col B first example)
+      elem.backend.setCellInput(0, 0, 0, 'an.nguyen@company.vn');
+      elem.backend.setCellInput(0, 1, 0, 'binh.tran@company.vn');
+      elem.backend.setCellInput(0, 2, 0, 'chi.le@company.vn');
+      elem.backend.setCellInput(0, 0, 1, 'an.nguyen');
+    });
+
+    // 1a. Flash Fill via Ctrl+E shortcut
+    el.inputController.selectCell(1, 1);
+    el.inputController.handleKeyDown({ key: 'e', ctrlKey: true, preventDefault() {} });
+    assert.equal(el.backend.getCellSnapshot(0, 1, 1).displayText, 'binh.tran');
+    assert.equal(el.backend.getCellSnapshot(0, 2, 1).displayText, 'chi.le');
+
+    // 1b. Cleanup Suggestions dialog: live counts + 1-click Clean + live recount
+    el.backend.addSheet('Dọn dữ liệu');
+    el.backend.setActiveSheetIndex(1);
+    el.backend.setCellInput(1, 0, 0, 'Tên');
+    el.backend.setCellInput(1, 0, 1, 'Số tiền');
+    el.backend.setCellInput(1, 1, 0, '  nguyễn văn đệ  ');
+    el.backend.setCellInput(1, 1, 1, "'1250");
+    el.backend.setCellInput(1, 2, 0, 'TRẦN THỊ HOA');
+    el.backend.setCellInput(1, 2, 1, "'2500");
+    el.backend.setCellInput(1, 3, 0, '');
+    el.backend.setCellInput(1, 3, 1, '');
+    el.backend.setCellInput(1, 4, 0, 'TRẦN THỊ HOA');
+    el.backend.setCellInput(1, 4, 1, "'2500");
+    el.inputController.selectRange({ startRow: 0, startCol: 0, endRow: 4, endCol: 1 }, { row: 0, col: 0 });
+
+    const beforeStats = el.backend.inspectCleanupSuggestions(1, { startRow: 0, startCol: 0, endRow: 4, endCol: 1 });
+    assert.equal(beforeStats.whitespaceCells, 1);
+    assert.equal(beforeStats.textNumberCells, 3);
+    assert.equal(beforeStats.blankRows, 1);
+    assert.equal(beforeStats.duplicateRows, 1);
+    assert.ok(beforeStats.inconsistentCaseCols >= 1);
+
+    // Open Cleanup Suggestions dialog through Data menu
+    const dataMenuBtn = el.shadowRoot.querySelectorAll('.rs-menu-btn').find((b) => b.textContent.includes('Dữ liệu'));
+    assert.ok(dataMenuBtn, 'Data menu button must exist');
+    dataMenuBtn.click();
+    const cleanupItem = el.shadowRoot.querySelectorAll('.rs-menu-item').find((b) => b.textContent.includes('Gợi ý dọn dẹp'));
+    assert.ok(cleanupItem, 'Cleanup suggestions menu item must exist in vi-VN');
+    cleanupItem.click();
+
+    const cleanupRows = el.shadowRoot.querySelectorAll('.rs-cleanup-row');
+    assert.equal(cleanupRows.length, 5, 'Cleanup suggestions dialog must display all 5 categories');
+    // Click 1-click Clean for Extra Whitespace (2nd row)
+    cleanupRows[1].querySelector('.rs-btn').click();
+    assert.equal(el.backend.getCellSnapshot(1, 1, 0).displayText, 'nguyễn văn đệ');
+    // Click 1-click Clean for Text as Numbers (3rd row)
+    el.shadowRoot.querySelectorAll('.rs-cleanup-row')[2].querySelector('.rs-btn').click();
+    assert.equal(el.backend.getCellSnapshot(1, 1, 1).valueKind, 'number');
+    assert.equal(el.backend.getCellSnapshot(1, 1, 1).rawValue, 1250);
+    // Click 1-click Clean for Blank Rows (4th row)
+    el.shadowRoot.querySelectorAll('.rs-cleanup-row')[3].querySelector('.rs-btn').click();
+    assert.equal(el.backend.getCellSnapshot(1, 3, 0).displayText, 'TRẦN THỊ HOA');
+    // Close dialog
+    el.shadowRoot.querySelector('.rs-dialog-foot')?.querySelector('.rs-btn')?.click();
+
+    // 1c. Vietnamese Change Case (upper, lower, title, sentence) & Randomize Range (deterministic)
+    const caseRes = el.backend.changeCase(1, { startRow: 1, startCol: 0, endRow: 1, endCol: 0 }, 'title');
+    assert.equal(caseRes.changedCells, 1);
+    assert.equal(el.backend.getCellSnapshot(1, 1, 0).displayText, 'Nguyễn Văn Đệ');
+    el.backend.changeCase(1, { startRow: 1, startCol: 0, endRow: 1, endCol: 0 }, 'upper');
+    assert.equal(el.backend.getCellSnapshot(1, 1, 0).displayText, 'NGUYỄN VĂN ĐỆ');
+    el.backend.changeCase(1, { startRow: 1, startCol: 0, endRow: 1, endCol: 0 }, 'sentence');
+    assert.equal(el.backend.getCellSnapshot(1, 1, 0).displayText, 'Nguyễn văn đệ');
+
+    const randRes = el.backend.randomizeRange(1, { startRow: 1, startCol: 0, endRow: 3, endCol: 1 }, 12345);
+    assert.equal(randRes.shuffledRows, 3);
+
+    // 1d. Column Stats dialog: KPI grid + Top 10 horizontal frequency bar chart
+    el.inputController.selectRange({ startRow: 0, startCol: 1, endRow: 3, endCol: 1 }, { row: 0, col: 1 });
+    dataMenuBtn.click();
+    const colStatsItem = el.shadowRoot.querySelectorAll('.rs-menu-item').find((b) => b.textContent.includes('Thống kê dạng cột'));
+    assert.ok(colStatsItem, 'Column stats menu item must exist in vi-VN');
+    colStatsItem.click();
+    const statCards = el.shadowRoot.querySelectorAll('.rs-stats-card');
+    assert.equal(statCards.length, 9, 'numeric column stats must display all 9 KPI cards (4 count + 5 numeric)');
+    const statBars = el.shadowRoot.querySelectorAll('.rs-stats-bar-row');
+    assert.ok(statBars.length >= 2, 'Column stats must render proportional horizontal frequency bars');
+    el.shadowRoot.querySelector('.rs-dialog-foot')?.querySelector('.rs-btn')?.click();
+
+    // 1e. Filter Views dialog + local active top indicator bar + 1-click Exit view (including Rust-ABI blank/notBlank!)
+    el.inputController.selectRange({ startRow: 0, startCol: 0, endRow: 3, endCol: 1 }, { row: 0, col: 0 });
+    dataMenuBtn.click();
+    const fvItem = el.shadowRoot.querySelectorAll('.rs-menu-item').find((b) => b.textContent.includes('Chế độ xem bộ lọc'));
+    assert.ok(fvItem, 'Filter views menu item must exist in vi-VN');
+    fvItem.click();
+
+    const fvInputs = el.shadowRoot.querySelectorAll('.rs-fv-create-box')[0].querySelectorAll('input');
+    fvInputs[0].value = 'Chỉ Trần Thị Hoa';
+    fvInputs[1].value = 'TRẦN THỊ HOA';
+    const saveApplyBtn = el.shadowRoot.querySelectorAll('.rs-fv-create-box')[0].querySelectorAll('button')[0];
+    saveApplyBtn.click();
+
+    const fvBar = el.shadowRoot.querySelector('.rs-filter-view-bar');
+    assert.equal(fvBar.hidden, false, 'Active local Filter View must show top indicator bar');
+    assert.ok(fvBar.textContent.includes('Chỉ Trần Thị Hoa'));
+    assert.equal(el.backend.listFilterViews(1).length, 1);
+    assert.equal(el.backend.listFilterViews(1)[0].active, true);
+    assert.equal(el.backend.listFilterViews(1)[0].hiddenCount, 1);
+
+    // Close dialog, then click 1-click Exit button on top indicator bar
+    el.shadowRoot.querySelector('.rs-dialog-foot')?.querySelector('.rs-btn')?.click();
+    fvBar.querySelector('.rs-filter-view-exit').click();
+    assert.equal(fvBar.hidden, true, 'Exit view button must deactivate Filter View and hide indicator bar');
+    assert.equal(el.backend.listFilterViews(1)[0].active, false);
+
+    // Verify Rust-ABI blank & notBlank criteria parity on StandaloneLightBackend
+    el.backend.setCellInput(1, 4, 0, '');
+    const blankView = el.backend.saveLocalFilterView(
+      1,
+      'Chỉ dòng trống',
+      { startRow: 0, startCol: 0, endRow: 4, endCol: 1 },
+      JSON.stringify([{ col: 0, values: [], includeBlanks: true }]),
+    );
+    assert.equal(blankView.hiddenCount, 3, 'blank-only filter hides the 3 non-empty rows');
+    const nonBlankView = el.backend.saveLocalFilterView(
+      1,
+      'Không trống',
+      { startRow: 0, startCol: 0, endRow: 4, endCol: 1 },
+      JSON.stringify([{ col: 0, op: 'notEqual', value: '' }]),
+    );
+    assert.equal(nonBlankView.hiddenCount, 1, 'notBlank filter hides only the 1 blank row');
+
+    // 1f. View menu toggles (Focus crosshair, Gridlines, Show formulas) with aria-checked
+    const viewMenuBtn = el.shadowRoot.querySelectorAll('.rs-menu-btn').find((b) => b.textContent.includes('Hiển thị'));
+    assert.ok(viewMenuBtn, 'View menu button must exist in vi-VN');
+    viewMenuBtn.click();
+    const viewItems = el.shadowRoot.querySelectorAll('.rs-menu-item');
+    assert.equal(viewItems.length, 3);
+    assert.equal(viewItems[0].getAttribute('role'), 'menuitemcheckbox');
+    assert.equal(viewItems[0].getAttribute('aria-checked'), 'false');
+    viewItems[0].click();
+    assert.equal(el.focusCrosshair, true, 'clicking Focus crosshair menu item toggles crosshair on');
+
+    viewMenuBtn.click();
+    const viewItems2 = el.shadowRoot.querySelectorAll('.rs-menu-item');
+    assert.equal(viewItems2[0].getAttribute('aria-checked'), 'true');
+    assert.equal(viewItems2[1].getAttribute('aria-checked'), 'true'); // Gridlines default on
+    viewItems2[1].click();
+    assert.equal(el.backend.getSheetViewFlags(1).showGridlines, false);
+
+    el.disconnectedCallback();
+
+    // 2. en-US copy verification for Data & View menus
+    const elEn = dom.mountElement((elem) => {
+      elem.setAttribute('locale', 'en-US');
+      elem.backend.setLocale('en-US');
+    });
+    const enDataBtn = elEn.shadowRoot.querySelectorAll('.rs-menu-btn').find((b) => b.textContent.includes('Data'));
+    const enViewBtn = elEn.shadowRoot.querySelectorAll('.rs-menu-btn').find((b) => b.textContent.includes('View'));
+    assert.ok(enDataBtn && enViewBtn, 'en-US Data and View menu buttons must exist');
+    enDataBtn.click();
+    const enDataLabels = elEn.shadowRoot.querySelectorAll('.rs-menu-item').map((b) => b.textContent);
+    for (const expected of [
+      'Flash Fill',
+      'Cleanup suggestions…',
+      'Trim whitespace',
+      'Convert text to numbers',
+      'Change case…',
+      'Remove blank rows',
+      'Column stats…',
+      'Randomize range',
+      'Filter views…',
+    ]) {
+      assert.ok(
+        enDataLabels.some((lbl) => lbl.includes(expected)),
+        `en-US Data menu missing "${expected}" (got: ${enDataLabels.join(', ')})`,
+      );
+    }
+    enViewBtn.click();
+    const enViewLabels = elEn.shadowRoot.querySelectorAll('.rs-menu-item').map((b) => b.textContent);
+    assert.ok(enViewLabels.some((l) => l.includes('Focus crosshair')));
+    assert.ok(enViewLabels.some((l) => l.includes('Gridlines')));
+    assert.ok(enViewLabels.some((l) => l.includes('Show formulas')));
+    elEn.disconnectedCallback();
+  } finally {
+    dom.restore();
+  }
+});
+
+test('Phase 3 Frontend Fixes: inline autocomplete Tab/Arrow, cross-sheet Point Mode, floating refs overlay, stale assist clear, readOnly unlocks & F4 guard', () => {
+  const dom = installPhase2DomMock();
+  try {
+    const el = dom.mountElement((elem) => {
+      elem.backend.setCellInput(0, 0, 0, '10');
+      elem.backend.setCellInput(0, 1, 0, '20');
+      elem.backend.setCellInput(0, 2, 0, '=SUM(A1:A2)');
+      elem.backend.addSheet('Kho hàng');
+      elem.backend.setCellInput(1, 0, 0, '500');
+      elem.backend.setActiveSheetIndex(0);
+    });
+
+    // 1. Floating `.rs-formula-refs-bar` lives inside `.rs-formula-bar` (never pushes `.rs-workspace`)
+    const formulaBar = el.shadowRoot.querySelector('.rs-formula-bar');
+    const refsBar = el.shadowRoot.querySelector('.rs-formula-refs-bar');
+    assert.equal(refsBar.parentElement, formulaBar, '.rs-formula-refs-bar must be anchored inside .rs-formula-bar as an overlay');
+    const css = buildSpreadsheetShadowCss();
+    assert.match(css, /\.rs-formula-refs-bar\s*\{[^}]*position:\s*absolute/s);
+    assert.match(css, /\.rs-tabs-strip\s*\{[^}]*min-width:\s*160px/s);
+    assert.match(css, /\.rs-status-right\s*\{[^}]*flex:\s*0 1 auto;[^}]*min-width:\s*0/s);
+    assert.match(css, /\.rs-menu-popup\s*\{[^}]*max-height:/s);
+
+    // 2. Inline cell editor intercepts ArrowDown + Tab for formula autocomplete
+    el.inputController.selectCell(0, 1);
+    el.inputController.startEdit({ initialText: '=REG', byTyping: false });
+    const acBox = el.shadowRoot.querySelector('.rs-autocomplete');
+    assert.equal(acBox.hidden, false, 'inline =REG must open autocomplete popup');
+    const acItems = acBox.querySelectorAll('.rs-ac-item');
+    assert.ok(acItems.length >= 2);
+    assert.equal(acItems[0].getAttribute('aria-selected'), 'true');
+    const secondFn = acItems[1].textContent.split('(')[0];
+    assert.ok(/^[A-Z0-9_.]+$/.test(secondFn), `expected function name in autocomplete item: ${acItems[1].textContent}`);
+
+    assert.equal(el.inputController.handleKeyDown({ key: 'ArrowDown', preventDefault() {} }), true);
+    assert.equal(acItems[1].getAttribute('aria-selected'), 'true', 'ArrowDown must advance inline autocomplete selection');
+    assert.equal(el.inputController.handleKeyDown({ key: 'Tab', preventDefault() {} }), true);
+    assert.equal(el.inputController.isEditing, true, 'Tab accepting autocomplete must stay in edit mode');
+    assert.equal(el.cellMirrorElement.value, `=${secondFn}(`, 'Tab must insert chosen function into inline mirror');
+    assert.equal(el.shadowRoot.querySelector('.rs-formula-input').value, `=${secondFn}(`);
+    el.inputController.cancelEdit();
+
+    // 3. Cross-sheet Point Mode via sheet tab click AND Ctrl+PageDown + return to origin sheet on commit/cancel
+    el.inputController.selectCell(0, 2);
+    el.inputController.startEdit({ initialText: '=SUM(', byTyping: false });
+    const tabs = el.shadowRoot.querySelectorAll('.rs-sheet-tab');
+    assert.equal(tabs.length, 2);
+    tabs[1].click();
+    assert.equal(el.backend.getActiveSheetIndex(), 1, 'clicking sheet tab in Point Mode must switch viewed sheet');
+    assert.equal(el.inputController.isEditing, true, 'Point Mode sheet switch must NOT commit/exit edit mode');
+    assert.equal(el.inputController.currentEditSheetIndex, 0, 'origin editSheetIdx must remain pinned to Sheet 0');
+    assert.equal(el.cellMirrorElement.style.pointerEvents, 'none', 'mirror on origin sheet must not block target sheet clicks');
+
+    // Click cell A1 (x=60, y=40) on Sheet 1 -> inserts `'Kho hàng'!A1`
+    el.inputController.handlePointerDown({ offsetX: 60, offsetY: 40, button: 0 });
+    el.inputController.handlePointerUp();
+    assert.equal(el.cellMirrorElement.value, "=SUM('Kho hàng'!A1");
+    // `.rs-param-hint` must offset below visible `.rs-formula-refs-bar`
+    assert.equal(refsBar.hidden, false);
+    const paramHint = el.shadowRoot.querySelector('.rs-param-hint');
+    assert.equal(paramHint.hidden, false);
+    assert.ok(paramHint.style.top.startsWith('calc(100% + '), `param hint must offset below refs bar, got: ${paramHint.style.top}`);
+
+    // Close ')' and commit with Enter -> writes formula onto Sheet 0 and switches back to Sheet 0!
+    el.cellMirrorElement.value = "=SUM('Kho hàng'!A1)";
+    el.inputController.handleKeyDown({ key: 'Enter', preventDefault() {} });
+    assert.equal(el.inputController.isEditing, false);
+    assert.equal(el.backend.getActiveSheetIndex(), 0, 'commit must return to origin editSheetIdx');
+    assert.equal(el.backend.getCellSnapshot(0, 0, 2).formula, "=SUM('Kho hàng'!A1)");
+
+    // Also test Ctrl+PageDown in Point Mode + Escape cancel returns to origin sheet
+    el.inputController.selectCell(1, 2);
+    el.inputController.startEdit({ initialText: '=SUM(', byTyping: false });
+    assert.equal(el.inputController.handleKeyDown({ key: 'PageDown', ctrlKey: true, preventDefault() {}, stopPropagation() {} }), true);
+    assert.equal(el.backend.getActiveSheetIndex(), 1);
+    assert.equal(el.inputController.isEditing, true);
+    el.inputController.handleKeyDown({ key: 'Escape', preventDefault() {} });
+    assert.equal(el.inputController.isEditing, false);
+    assert.equal(el.backend.getActiveSheetIndex(), 0, 'Escape cancel must return to origin editSheetIdx');
+
+    // 4. Stale formula assist clears when moving away from Formula Bar click without editing
+    el.inputController.selectCell(2, 0); // C1 = =SUM(A1:A2)
+    const formulaInput = el.shadowRoot.querySelector('.rs-formula-input');
+    formulaInput.click();
+    assert.equal(refsBar.hidden, false, 'clicking Formula Bar on formula cell shows ref chips');
+    el.inputController.selectCell(4, 4); // move to empty E5
+    assert.equal(refsBar.hidden, true, 'moving selection must clear stale .rs-formula-refs-bar');
+    assert.equal(paramHint.hidden, true, 'moving selection must clear stale .rs-param-hint');
+
+    // 5. Status Bar skips getSelectionAggregates on 1x1 single-cell selections
+    let aggCalls = 0;
+    const origAgg = el.backend.getSelectionAggregates.bind(el.backend);
+    el.backend.getSelectionAggregates = (s, ranges) => {
+      aggCalls++;
+      return origAgg(s, ranges);
+    };
+    el.inputController.selectCell(0, 0);
+    assert.equal(aggCalls, 0, '1x1 single-cell selection must NOT call getSelectionAggregates');
+    el.inputController.selectRange({ startRow: 0, startCol: 0, endRow: 1, endCol: 0 }, { row: 0, col: 0 });
+    assert.equal(aggCalls, 1, 'multi-cell selection calls getSelectionAggregates');
+
+    // 6. Toolbar menu Escape returns focus cleanly to mirrorEl (not toolbar button)
+    const viewMenuBtn = el.shadowRoot.querySelectorAll('.rs-menu-btn').find((b) => b.textContent.includes('Hiển thị'));
+    viewMenuBtn.click();
+    const openMenu = el.shadowRoot.querySelector('.rs-menu-popup');
+    assert.ok(openMenu, 'toolbar dropdown must carry .rs-menu-popup class');
+    assert.ok(openMenu.style.maxHeight.endsWith('px'), 'toolbar dropdown must compute viewport-safe maxHeight');
+    openMenu.dispatchEvent({ type: 'keydown', key: 'Escape', bubbles: true });
+    assert.equal(dom.getActiveFocus(), el.cellMirrorElement, 'Escape on toolbar menu must return focus to mirrorEl');
+
+    // 7. readOnly unlocks Column Stats, Filter Views, View toggles & Ctrl+`, while guarding F4 in Formula Bar
+    // Also verify local view toggles do NOT fire onEdit!
+    let editEvents = 0;
+    const unsubEdit = el.backend.subscribeEdits(() => {
+      editEvents++;
+    });
+    el.backend.setSheetShowGridlines(0, false);
+    el.backend.setSheetShowFormulas(0, true);
+    assert.equal(editEvents, 0, 'local view flags must not fire subscribeEdits / collab broadcast');
+    el.backend.setSheetShowGridlines(0, true);
+    el.backend.setSheetShowFormulas(0, false);
+    unsubEdit();
+
+    el.setAttribute('readonly', '');
+    assert.equal(el.controller.readOnly, true, 'readonly attribute must engage readOnly controller state');
+    const dataMenuBtn = el.shadowRoot.querySelectorAll('.rs-menu-btn').find((b) => b.textContent.includes('Dữ liệu'));
+    assert.equal(dataMenuBtn.disabled, false, 'Data menu must remain enabled in readOnly for local tools');
+    dataMenuBtn.click();
+    const roDataLabels = el.shadowRoot.querySelectorAll('.rs-menu-item').map((b) => b.textContent);
+    assert.ok(roDataLabels.some((l) => l.includes('Thống kê dạng cột')), 'Column stats available in readOnly');
+    assert.ok(roDataLabels.some((l) => l.includes('Chế độ xem bộ lọc')), 'Filter views available in readOnly');
+    assert.equal(roDataLabels.some((l) => l.includes('Xác thực dữ liệu')), false, 'Data validation hidden in readOnly');
+    assert.equal(roDataLabels.some((l) => l.includes('Điền tự động')), false, 'Flash Fill hidden in readOnly');
+    el.shadowRoot.querySelector('.rs-menu-popup').dispatchEvent({ type: 'keydown', key: 'Escape', bubbles: true });
+
+    // Ctrl+` toggles Show Formulas in readOnly mode
+    assert.equal(el.backend.getSheetViewFlags(0).showFormulas, false);
+    el.inputController.handleKeyDown({ key: '`', ctrlKey: true, preventDefault() {} });
+    assert.equal(el.backend.getSheetViewFlags(0).showFormulas, true, 'Ctrl+` must toggle Show Formulas in readOnly');
+
+    // F4 inside Formula Bar must NOT mutate formulaInput.value in readOnly mode
+    el.inputController.selectCell(2, 0);
+    formulaInput.value = '=SUM(A1:A2)';
+    formulaInput.setSelectionRange(5, 10);
+    formulaInput.dispatchEvent({ type: 'keydown', key: 'F4', bubbles: true });
+    assert.equal(formulaInput.value, '=SUM(A1:A2)', 'F4 must be blocked in readOnly mode');
+
+    el.disconnectedCallback();
+  } finally {
+    dom.restore();
+  }
+});
+
+test('Phase 3 Canvas & Smart Data Fixes: DV chip narrow/error fallback & batching, Ctrl+Space clamp, LightBackend parity, checkbox drag-select & UX polish', () => {
+  // 1. DV Colored Chips: narrow fallback, error guard, batched 0-clip fast path & scroll cache preservation
+  const backend = new StandaloneLightBackend({ localeId: 'vi-VN' });
+  const dvRule = {
+    ranges: [{ startRow: 0, startCol: 0, endRow: 5, endCol: 1 }],
+    kind: 'list',
+    operator: 'between',
+    formula1: '"Hoàn thành,Đang làm,#N/A"',
+    formula2: '',
+    allowBlank: true,
+    dropdown: true,
+    alert: 'stop',
+    showInput: false,
+    inputTitle: '',
+    inputMessage: '',
+    showError: true,
+    errorTitle: '',
+    errorMessage: '',
+  };
+  let listDvCalls = 0;
+  backend.listDataValidations = () => {
+    listDvCalls++;
+    return [dvRule];
+  };
+  backend.setCellInput(0, 0, 0, 'Hoàn thành');
+  backend.setCellInput(0, 1, 0, 'Đang làm');
+  backend.setCellInput(0, 2, 0, '=1/0'); // evaluates to #DIV/0!
+  backend.setCellInput(0, 0, 1, 'Hoàn thành');
+  backend.setColWidth(0, 1, 18); // narrow col -> availW <= 12 -> must fall back to text, never blank!
+
+  const { canvas, ops } = createRecordingCanvas();
+  const renderer = new CanvasViewportRenderer({ canvas, backend, themeMode: 'light', reducedMotion: true });
+  renderer.setViewport({ viewportWidth: 640, viewportHeight: 400, dpr: 1 }, true);
+
+  // Error cell #DIV/0! must NOT be wrapped in a DV chip
+  const errChipColor = resolveDvChipColors('#DIV/0!', 'light');
+  assert.equal(
+    ops.some((o) => o.op === 'fill' && o.fillStyle === errChipColor.bg),
+    false,
+    'formula error #DIV/0! must not render as a DV colored chip',
+  );
+  assert.ok(
+    ops.some((o) => o.op === 'fillText' && o.text === '#DIV/0!'),
+    'formula error #DIV/0! must still render plain error text',
+  );
+  // Narrow col 1 (18px) must fall back to clipped text (at least 2 fillText calls for "Hoàn thành" / ellipsized)
+  const col1TextOps = ops.filter((o) => o.op === 'fillText' && o.x >= 44 + 100);
+  assert.ok(col1TextOps.length >= 1, 'narrow DV column must fall through to paintClippedCellText instead of blank');
+
+  // Batched DV chip fast path: 20 normal-width DV chips in col 0 emit 0 per-chip clip() calls!
+  const batchBackend = new StandaloneLightBackend({ localeId: 'vi-VN' });
+  const batchRule = {
+    ...dvRule,
+    ranges: [{ startRow: 0, startCol: 0, endRow: 19, endCol: 0 }],
+  };
+  batchBackend.listDataValidations = () => [batchRule];
+  for (let r = 0; r < 20; r++) {
+    batchBackend.setCellInput(0, r, 0, r % 2 === 0 ? 'Hoàn thành' : 'Đang làm');
+  }
+  const batchRec = createRecordingCanvas();
+  const batchCtx = batchRec.canvas.getContext('2d');
+  let fontSets = 0;
+  let curFont = batchCtx.font;
+  Object.defineProperty(batchCtx, 'font', {
+    configurable: true,
+    get: () => curFont,
+    set: (v) => {
+      fontSets++;
+      curFont = v;
+    },
+  });
+  const batchRenderer = new CanvasViewportRenderer({
+    canvas: batchRec.canvas,
+    backend: batchBackend,
+    themeMode: 'light',
+    reducedMotion: true,
+  });
+  batchRenderer.setViewport({ viewportWidth: 640, viewportHeight: 700, dpr: 1 }, true);
+  const clipCount = batchRec.ops.filter((o) => o.op === 'clip').length;
+  assert.ok(clipCount <= 6, `20 batched DV chips must skip per-chip clip(), got clipCount=${clipCount}`);
+  assert.ok(fontSets <= 6, `20 batched DV chips must preserve state.lastFont, got fontSets=${fontSets}`);
+  batchRenderer.dispose();
+
+  // Scroll must NOT clear listDvCache
+  const dvCallsBeforeScroll = listDvCalls;
+  renderer.setViewport({ scrollY: 30 }, true);
+  renderer.setViewport({ scrollY: 60 }, true);
+  assert.equal(listDvCalls, dvCallsBeforeScroll, 'scrolling must reuse listDvCache keyed by contentVersion|sheetIdx');
+
+  // WASM memory.grow() detachment safety: prefetch listDataValidations/getSheetViewFlags/getSheetMetrics BEFORE renderViewportFrame()
+  const orderBackend = new StandaloneLightBackend({ localeId: 'vi-VN' });
+  orderBackend.setCellInput(0, 0, 0, 'Hoàn thành');
+  const callOrder = [];
+  const origRender = orderBackend.renderViewportFrame.bind(orderBackend);
+  const origFlags = orderBackend.getSheetViewFlags.bind(orderBackend);
+  orderBackend.getSheetViewFlags = (s) => {
+    callOrder.push('getSheetViewFlags');
+    return origFlags(s);
+  };
+  orderBackend.listDataValidations = () => {
+    callOrder.push('listDataValidations');
+    return [dvRule];
+  };
+  orderBackend.renderViewportFrame = (...args) => {
+    callOrder.push('renderViewportFrame');
+    return origRender(...args);
+  };
+  const orderRenderer = new CanvasViewportRenderer({
+    canvas: createRecordingCanvas().canvas,
+    backend: orderBackend,
+    reducedMotion: true,
+  });
+  orderRenderer.setViewport({ viewportWidth: 400, viewportHeight: 300, dpr: 1 }, true);
+  const renderIdx = callOrder.indexOf('renderViewportFrame');
+  assert.ok(renderIdx > 0, 'renderViewportFrame must be preceded by metadata prefetch');
+  assert.ok(
+    callOrder.indexOf('listDataValidations') < renderIdx &&
+      callOrder.indexOf('getSheetViewFlags') < renderIdx,
+    `listDataValidations & getSheetViewFlags must run BEFORE renderViewportFrame to prevent WASM memory.grow() detachment: ${callOrder.join(',')}`,
+  );
+  assert.equal(
+    callOrder.slice(renderIdx + 1).includes('listDataValidations'),
+    false,
+    'no listDataValidations FFI call after renderViewportFrame while zero-copy frame is live',
+  );
+  orderRenderer.dispose();
+
+  // Show Formulas error ink guard in StandaloneLightBackend: #DIV/0! formula shows normal ink (not red) when showFormulas=true
+  backend.setSheetShowFormulas(0, true);
+  const sfFrame = decodeRsf1Frame(backend.renderViewportFrame(0, 0, 0, 640, 400, 1));
+  let formulaCellFg = 0;
+  for (let i = 0; i < sfFrame.header.cellCount; i++) {
+    const c = sfFrame.getCell(i);
+    if (c.text === '=1/0') {
+      formulaCellFg = c.fgArgb >>> 0;
+      break;
+    }
+  }
+  assert.notEqual(
+    formulaCellFg,
+    cssColorToArgb(LIGHT_CANVAS_TOKENS.error) >>> 0,
+    'Show Formulas mode must not paint raw formula text in red error ink',
+  );
+  backend.setSheetShowFormulas(0, false);
+
+  // 2. Checkbox drag-select vs single click (<4px travel)
+  const cbBackend = new StandaloneLightBackend({ localeId: 'vi-VN' });
+  cbBackend.setRangeStyle(0, { startRow: 0, startCol: 0, endRow: 3, endCol: 0 }, { checkbox: true });
+  cbBackend.setCellInput(0, 0, 0, 'FALSE');
+  cbBackend.setCellInput(0, 1, 0, 'FALSE');
+  cbBackend.setCellInput(0, 2, 0, 'FALSE');
+  const cbRenderer = new CanvasViewportRenderer({
+    canvas: createRecordingCanvas().canvas,
+    backend: cbBackend,
+    reducedMotion: true,
+  });
+  cbRenderer.setViewport({ viewportWidth: 640, viewportHeight: 400, dpr: 1 }, true);
+  const cbInput = new SpreadsheetInputController({
+    backend: cbBackend,
+    renderer: cbRenderer,
+    textarea: createMockTextarea(),
+  });
+  // Drag across checkboxes A1 -> A3 (center of A1 is x=44+50=94, y=28+15=43; center of A3 is x=94, y=28+75=103)
+  cbInput.handlePointerDown({ offsetX: 94, offsetY: 43, button: 0 });
+  cbInput.handlePointerMove({ offsetX: 94, offsetY: 103, buttons: 1 });
+  cbInput.handlePointerUp();
+  assert.equal(cbBackend.getCellSnapshot(0, 0, 0).rawValue, false, 'drag-selecting from checkbox center must NOT toggle it');
+  assert.deepEqual(cbInput.currentPrimaryRange, { startRow: 0, startCol: 0, endRow: 2, endCol: 0 });
+  // Plain click (<4px travel) on A1 toggles cleanly on pointerup
+  cbInput.handlePointerDown({ offsetX: 94, offsetY: 43, button: 0 });
+  cbInput.handlePointerMove({ offsetX: 95, offsetY: 44, buttons: 1 });
+  cbInput.handlePointerUp();
+  assert.equal(cbBackend.getCellSnapshot(0, 0, 0).rawValue, true, 'plain click (<4px travel) must toggle checkbox on pointerup');
+
+  // 3. Ctrl+Space unclamped range safety + LightBackend parity (styles, formula shift, sparse aggregates, Flash Fill sparser col, live filter view recompute)
+  const light = new StandaloneLightBackend({ localeId: 'vi-VN' });
+  light.setCellInput(0, 0, 0, '10');
+  light.setCellInput(0, 1, 0, '20');
+  light.setCellInput(0, 2, 0, '');
+  light.setCellInput(0, 3, 0, '30');
+  light.setCellInput(0, 3, 1, '=A4*2');
+  light.setRangeStyle(0, { startRow: 3, startCol: 0, endRow: 3, endCol: 1 }, { bold: true, bgColor: '#FEF3C7' });
+
+  // Remove blank row 2 -> row 3 moves to row 2 with style preserved & formula shifted (=A4*2 -> =A3*2)
+  const rem = light.removeBlankRows(0, { startRow: 0, startCol: 0, endRow: 1048575, endCol: 1 });
+  assert.equal(rem.removedRows, 1);
+  assert.equal(light.getCellSnapshot(0, 2, 0).style.bold, true, 'removeBlankRows must preserve cell style');
+  assert.equal(light.getCellSnapshot(0, 2, 0).style.bgColor, '#FEF3C7');
+  assert.equal(light.getCellSnapshot(0, 2, 1).formula, '=A3*2', 'removeBlankRows must shift relative formulas');
+
+  // Randomize range on full column (Ctrl+Space) clamps to used bounds & preserves styles + shifts formulas
+  const rand = light.randomizeRange(0, { startRow: 0, startCol: 0, endRow: 1048575, endCol: 1 }, 99);
+  assert.equal(rand.shuffledRows, 3, 'randomizeRange on full col must clamp to 3 used rows, never scatter into 1M rows');
+  const boldRows = [0, 1, 2].filter((r) => light.getCellSnapshot(0, r, 0).style.bold);
+  assert.equal(boldRows.length, 1, 'randomizeRange must preserve bold style on the moved row');
+  const movedRow = boldRows[0];
+  assert.equal(light.getCellSnapshot(0, movedRow, 1).formula, `=A${movedRow + 1}*2`, 'randomizeRange must shift formulas to their new row');
+
+  // Fill Down on Ctrl+Space clamps to used rows
+  const filledDown = light.fillDown(0, { startRow: 0, startCol: 0, endRow: 1048575, endCol: 0 });
+  assert.equal(filledDown, 2, 'fillDown on Ctrl+Space must clamp to used rows');
+
+  // Flash Fill multi-column selection (A1:B3) detects sparser column B as target!
+  const ffLight = new StandaloneLightBackend({ localeId: 'vi-VN' });
+  ffLight.setCellInput(0, 0, 0, 'Nguyễn An');
+  ffLight.setCellInput(0, 1, 0, 'Trần Bình');
+  ffLight.setCellInput(0, 2, 0, 'Lê Chi');
+  ffLight.setCellInput(0, 0, 1, 'An');
+  const ffRes = ffLight.flashFill(0, { startRow: 0, startCol: 0, endRow: 1048575, endCol: 1 });
+  assert.equal(ffRes.filled, 2, 'multi-col Flash Fill must detect sparser col B and clamp 1M rows');
+  assert.equal(ffLight.getCellSnapshot(0, 1, 1).displayText, 'Bình');
+  assert.equal(ffLight.getCellSnapshot(0, 2, 1).displayText, 'Chi');
+
+  // Sparse getSelectionAggregates on far-tail 2-cell sheet completes instantaneously
+  const sparseLight = new StandaloneLightBackend({ localeId: 'vi-VN' });
+  sparseLight.setCellInput(0, 0, 0, '10');
+  sparseLight.setCellInput(0, 5000, 50, '90');
+  const t0 = performance.now();
+  const sparseAgg = sparseLight.getSelectionAggregates(0, [
+    { startRow: 0, startCol: 0, endRow: 1048575, endCol: 16383 },
+  ]);
+  const elapsedMs = performance.now() - t0;
+  assert.equal(sparseAgg.count, 2);
+  assert.equal(sparseAgg.sum, 100);
+  assert.ok(elapsedMs < 25, `sparse aggregates must be instant, took ${elapsedMs.toFixed(2)}ms`);
+
+  // StandaloneLightBackend active local filter view recomputes hiddenRows after setCellInput
+  const fvLight = new StandaloneLightBackend({ localeId: 'vi-VN' });
+  fvLight.setCellInput(0, 0, 0, 'Trạng thái');
+  fvLight.setCellInput(0, 1, 0, 'Mở');
+  fvLight.setCellInput(0, 2, 0, 'Đóng');
+  const fv = fvLight.saveLocalFilterView(
+    0,
+    'Chỉ Mở',
+    { startRow: 0, startCol: 0, endRow: 2, endCol: 0 },
+    JSON.stringify([{ col: 0, op: 'equal', value: 'Mở' }]),
+  );
+  fvLight.applyLocalFilterView(0, fv.id);
+  assert.equal(fvLight.isRowHidden(0, 2), true);
+  fvLight.setCellInput(0, 2, 0, 'Mở');
+  assert.equal(fvLight.isRowHidden(0, 2), false, 'editing a cell under an active Filter View must recompute hiddenRows');
+
+  // 4. UX Polish: Cleanup inconsistent case targets ONLY flagged cols & skips styled header; Column Stats 3x3 + formatted numeric bars; Flash Fill toast never leaks raw DSL
+  const dom = installPhase2DomMock();
+  try {
+    const el = dom.mountElement((elem) => {
+      elem.backend.setCellInput(0, 0, 0, 'TÊN SP');
+      elem.backend.setCellInput(0, 0, 1, 'MÃ SKU');
+      elem.backend.setCellInput(0, 0, 2, 'GIÁ');
+      elem.backend.setRangeStyle(0, { startRow: 0, startCol: 0, endRow: 0, endCol: 2 }, { bold: true, bgColor: '#EFECE6' });
+      elem.backend.setCellInput(0, 1, 0, 'áo thun');
+      elem.backend.setCellInput(0, 1, 1, 'SKU-01');
+      elem.backend.setCellInput(0, 1, 2, '1200000');
+      elem.backend.setCellInput(0, 2, 0, 'QUẦN JEAN');
+      elem.backend.setCellInput(0, 2, 1, 'SKU-02');
+      elem.backend.setCellInput(0, 2, 2, '1200000');
+    });
+
+    const cleanRange = { startRow: 0, startCol: 0, endRow: 2, endCol: 2 };
+    const sugg = el.backend.inspectCleanupSuggestions(0, cleanRange);
+    assert.deepEqual(sugg.inconsistentCaseColIndices, [0], 'only col 0 should be flagged (not SKU codes)');
+
+    el.inputController.selectRange(cleanRange, { row: 0, col: 0 });
+    const dataBtn = el.shadowRoot.querySelectorAll('.rs-menu-btn').find((b) => b.textContent.includes('Dữ liệu'));
+    dataBtn.click();
+    el.shadowRoot.querySelectorAll('.rs-menu-item').find((b) => b.textContent.includes('Gợi ý dọn dẹp')).click();
+    const caseRow = el.shadowRoot.querySelectorAll('.rs-cleanup-row')[4];
+    assert.equal(caseRow.querySelector('.rs-cleanup-count').textContent, '1 cột', 'case badge must include unit label');
+    caseRow.querySelector('.rs-btn').click();
+    assert.equal(el.backend.getCellSnapshot(0, 0, 0).displayText, 'TÊN SP', 'styled header must be preserved');
+    assert.equal(el.backend.getCellSnapshot(0, 1, 1).displayText, 'SKU-01', 'clean code column must remain untouched');
+    assert.equal(el.backend.getCellSnapshot(0, 1, 0).displayText, 'Áo Thun');
+    assert.equal(el.backend.getCellSnapshot(0, 2, 0).displayText, 'Quần Jean');
+    el.shadowRoot.querySelector('.rs-dialog-foot')?.querySelector('.rs-btn')?.click();
+
+    // Column Stats balanced 3x3 KPI grid + locale-formatted numeric bar labels
+    el.inputController.selectRange({ startRow: 0, startCol: 2, endRow: 2, endCol: 2 }, { row: 0, col: 2 });
+    dataBtn.click();
+    el.shadowRoot.querySelectorAll('.rs-menu-item').find((b) => b.textContent.includes('Thống kê dạng cột')).click();
+    assert.ok(
+      el.shadowRoot.querySelector('.rs-stats-grid').className.includes('rs-stats-grid-3col'),
+      'numeric Column Stats must use balanced 3x3 grid with zero orphan 9th card',
+    );
+    assert.equal(
+      el.shadowRoot.querySelector('.rs-stats-bar-label').textContent,
+      '1.200.000',
+      'numeric Top-10 bar label must match locale formatting of KPI cards',
+    );
+    el.shadowRoot.querySelector('.rs-dialog-foot')?.querySelector('.rs-btn')?.click();
+
+    // Flash Fill toast never leaks raw Rust DSL
+    el.backend.flashFill = () => ({ filled: 4, pattern: "token(col 1, ' ', -1)", appliedRange: null });
+    el.inputController.handleKeyDown({ key: 'e', ctrlKey: true, preventDefault() {} });
+    const notice = el.shadowRoot.querySelector('.rs-notice').textContent;
+    assert.equal(notice.includes('token('), false, `Flash Fill toast must never leak raw DSL: ${notice}`);
+    assert.ok(notice.includes('tách từ'), `Flash Fill toast should localize pattern cleanly: ${notice}`);
+
+    el.disconnectedCallback();
+  } finally {
+    dom.restore();
+  }
+
+  cbInput.dispose();
+  cbRenderer.dispose();
+  renderer.dispose();
+});
+
+test('Phase 4 Part C: HTTP clipboard execCommand fallback writes HTML+TSV with Vietnamese/CJK, restores mirror focus, surfaces copy failure, and shows Paste Ctrl+V notice', async () => {
+  // 1. Non-secure HTTP (`isSecureContext = false`): context menu Copy runs synchronous execCommand('copy')
+  //    using a temporary textarea on document.body, sets BOTH text/html & text/plain, cleans up node, and restores mirrorEl focus.
+  const dom = installPhase2DomMock({ isSecureContext: false, clipboard: null });
+  try {
+    const el = dom.mountElement((elem) => {
+      elem.backend.setCellInput(0, 0, 0, 'Đơn hàng');
+      elem.backend.setCellInput(0, 0, 1, '订单数量');
+      elem.backend.setCellInput(0, 1, 0, 'Nguyễn Văn Ánh');
+      elem.backend.setCellInput(0, 1, 1, '1250');
+    });
+
+    el.inputController.selectRange({ startRow: 0, startCol: 0, endRow: 1, endCol: 1 }, { row: 0, col: 0 });
+    el.showContextMenu('cell', 80, 80, 0, 0);
+    const copyItem = el.shadowRoot
+      .querySelectorAll('.rs-menu-item')
+      .find((b) => b.textContent.includes(VI_VN_MESSAGES.copy));
+    assert.ok(copyItem, 'context menu must include Copy item');
+    copyItem.click();
+
+    assert.equal(dom.execCopyEvents.length, 1, 'HTTP copy must invoke document.execCommand("copy") synchronously');
+    const ev = dom.execCopyEvents[0];
+    assert.equal(ev.mountedOnBody, true, 'offscreen textarea must be mounted on document.body outside ShadowRoot');
+    assert.equal(ev.prevented, true, 'capture copy listener must call preventDefault()');
+    assert.ok(ev.plainText.includes('Đơn hàng\t订单数量'), `TSV must preserve row/col + Vietnamese & CJK: ${ev.plainText}`);
+    assert.ok(ev.plainText.includes('Nguyễn Văn Ánh\t1250'), `TSV must preserve second row: ${ev.plainText}`);
+    assert.ok(ev.html.includes('<table') && ev.html.includes('Đơn hàng') && ev.html.includes('订单数量'), 'HTML mime must carry full table + Vietnamese/CJK');
+    assert.equal(dom.getBody().children.length, 0, 'temporary offscreen textarea must be removed from document.body');
+    assert.strictEqual(dom.getActiveFocus(), el.cellMirrorElement, 'focus must be restored to mirrorEl after fallback copy');
+
+    // Empty cell selection on HTTP still populates non-empty selection on temp textarea so Chromium fires copy event
+    el.inputController.selectRange({ startRow: 5, startCol: 5, endRow: 5, endCol: 5 }, { row: 5, col: 5 });
+    el.inputController.copySelection(false);
+    assert.equal(dom.execCopyEvents.length, 2);
+    assert.equal(dom.execCopyEvents[1].selectedText.length > 0, true, 'temp textarea must have non-empty selection for Chromium copy event');
+    assert.equal(dom.execCopyEvents[1].plainText, '', 'written clipboard plainText must remain empty string');
+
+    // 2. Native Ctrl+V (`paste` event on .rs-root) pastes Excel HTML + TSV with Vietnamese & CJK cleanly on HTTP!
+    el.inputController.selectCell(3, 0);
+    el.cellMirrorElement.focus();
+    const pasteHtml = '<table><tr><td>Kế hoạch</td><td>生产计划</td></tr><tr><td>Phòng A</td><td>420</td></tr></table>';
+    let pastePrevented = false;
+    el.shadowRoot.querySelector('.rs-root').dispatchEvent({
+      type: 'paste',
+      bubbles: true,
+      preventDefault() {
+        pastePrevented = true;
+      },
+      clipboardData: {
+        getData(type) {
+          return type === 'text/html' ? pasteHtml : 'Kế hoạch\t生产计划\nPhòng A\t420';
+        },
+      },
+    });
+    assert.equal(pastePrevented, true, 'native Ctrl+V paste handler must consume Excel HTML + TSV');
+    assert.equal(el.backend.getCellSnapshot(0, 3, 0).displayText, 'Kế hoạch');
+    assert.equal(el.backend.getCellSnapshot(0, 3, 1).displayText, '生产计划');
+    assert.equal(el.backend.getCellSnapshot(0, 4, 0).displayText, 'Phòng A');
+    assert.equal(el.backend.getCellSnapshot(0, 4, 1).displayText, '420');
+
+    // 3. Menu Paste blocked on HTTP shows clear localized Ctrl+V notice in vi-VN, en-US, zh-CN —
+    //    BOTH on a fresh element AND when `lastInternalClipboard` is already populated from an earlier in-grid Copy!
+    const pasteEl = dom.mountElement();
+    const expectedPasteNotices = [
+      ['vi-VN', VI_VN_MESSAGES.pasteBlockedHttp],
+      ['en-US', EN_US_MESSAGES.pasteBlockedHttp],
+      ['zh-CN', ZH_CN_MESSAGES.pasteBlockedHttp],
+    ];
+    for (const [loc, expectedMsg] of expectedPasteNotices) {
+      pasteEl.setAttribute('locale', loc);
+      const pasted = await pasteEl.pasteFromMenu();
+      assert.equal(pasted, false);
+      const notice = pasteEl.shadowRoot.querySelector('.rs-notice');
+      assert.ok(notice, `paste blocked notice must render for ${loc}`);
+      assert.equal(notice.textContent, expectedMsg);
+      assert.ok(notice.textContent.includes('Ctrl+V'), `paste notice must instruct Ctrl+V (${loc})`);
+    }
+    pasteEl.disconnectedCallback();
+
+    // 3b. Even with non-null stale `lastInternalClipboard` from an earlier in-grid Copy, HTTP menu Paste
+    //     MUST NOT silently paste stale data — it MUST show `pasteBlockedHttp` and leave the target cell empty!
+    el.inputController.selectRange({ startRow: 0, startCol: 0, endRow: 0, endCol: 1 }, { row: 0, col: 0 });
+    el.inputController.copySelection(false);
+    assert.ok(el.inputController.lastInternalClipboard?.plainText, 'precondition: lastInternalClipboard must be populated');
+    el.inputController.selectCell(6, 0);
+    for (const [loc, expectedMsg] of expectedPasteNotices) {
+      el.setAttribute('locale', loc);
+      const pasted = await el.pasteFromMenu();
+      assert.equal(pasted, false, `HTTP menu Paste must reject stale internal clipboard (${loc})`);
+      assert.equal(el.backend.getCellSnapshot(0, 6, 0).displayText, '', `target cell must remain empty on blocked HTTP Paste (${loc})`);
+      const notice = el.shadowRoot.querySelector('.rs-notice');
+      assert.ok(notice, `pasteBlockedHttp notice must render even with stale internal copy (${loc})`);
+      assert.equal(notice.textContent, expectedMsg);
+    }
+
+    // 4. Copy failure (both navigator.clipboard absent AND execCommand fails) NEVER swallows error -> shows localized error toast!
+    dom.setExecCommandEnabled(false);
+    for (const [loc, expectedErr] of [
+      ['vi-VN', VI_VN_MESSAGES.copyFailed],
+      ['en-US', EN_US_MESSAGES.copyFailed],
+      ['zh-CN', ZH_CN_MESSAGES.copyFailed],
+    ]) {
+      el.setAttribute('locale', loc);
+      el.inputController.copySelection(false);
+      const notice = el.shadowRoot.querySelector('.rs-notice');
+      assert.ok(notice, `copyFailed error toast must render for ${loc}`);
+      assert.equal(notice.textContent, expectedErr);
+      assert.equal(notice.dataset['tone'], 'error');
+      assert.equal(notice.getAttribute('role'), 'alert');
+    }
+
+    el.disconnectedCallback();
+  } finally {
+    dom.restore();
+  }
+
+  // 5. Secure context where navigator.clipboard.write rejects -> falls back to execCommand('copy') writing both HTML+TSV!
+  const prevClipboardItem = globalThis.ClipboardItem;
+  const domSec = installPhase2DomMock({
+    isSecureContext: true,
+    clipboard: {
+      write() {
+        return Promise.reject(new Error('NotAllowedError'));
+      },
+      writeText() {
+        return Promise.reject(new Error('NotAllowedError'));
+      },
+    },
+  });
+  globalThis.ClipboardItem = class MockClipboardItem {
+    constructor(items) {
+      this.items = items;
+    }
+  };
+  try {
+    const el = domSec.mountElement((elem) => {
+      elem.backend.setCellInput(0, 0, 0, 'Việt Nam');
+      elem.backend.setCellInput(0, 0, 1, '简体中文');
+    });
+    el.inputController.selectRange({ startRow: 0, startCol: 0, endRow: 0, endCol: 1 }, { row: 0, col: 0 });
+    el.inputController.copySelection(false);
+    await new Promise((r) => setTimeout(r, 10));
+
+    assert.equal(domSec.execCopyEvents.length, 1, 'rejected navigator.clipboard.write must fall back to execCommand("copy")');
+    assert.ok(domSec.execCopyEvents[0].plainText.includes('Việt Nam\t简体中文'));
+    assert.ok(domSec.execCopyEvents[0].html.includes('简体中文'));
+
+    // 6. Secure context where navigator.clipboard.readText rejects (permission denied) with populated
+    //    `lastInternalClipboard` MUST also show `pasteBlockedHttp` and NEVER silently paste stale data!
+    assert.ok(el.inputController.lastInternalClipboard?.plainText);
+    el.inputController.selectCell(4, 0);
+    el.setAttribute('locale', 'en-US');
+    const secBlocked = await el.pasteFromMenu();
+    assert.equal(secBlocked, false);
+    assert.equal(el.backend.getCellSnapshot(0, 4, 0).displayText, '');
+    assert.equal(el.shadowRoot.querySelector('.rs-notice')?.textContent, EN_US_MESSAGES.pasteBlockedHttp);
+
+    el.disconnectedCallback();
+  } finally {
+    globalThis.ClipboardItem = prevClipboardItem;
+    domSec.restore();
+  }
+});
+
+test('Phase 4 Step 3: <r-spreadsheet>.loadBytes() resets viewport scrollX/scrollY, active cell/selection, open edits & formula bar cleanly', async () => {
+  const dom = installPhase2DomMock();
+  try {
+    const el = dom.mountElement();
+    const enc = new TextEncoder();
+
+    // Load large workbook A (200 rows x 10 cols), scroll deep to row ~145 / col ~8, and open an edit
+    const rowsA = ['ID,Name,C3,C4,C5,C6,C7,C8,C9,C10'];
+    for (let r = 1; r <= 200; r++) {
+      rowsA.push(`${r},Row-${r},v3,v4,v5,v6,v7,v8,v9,v10`);
+    }
+    await el.loadBytes(enc.encode(rowsA.join('\n')));
+    el.renderer.setViewport({ scrollX: 420, scrollY: 3600 }, true);
+    el.inputController.selectCell(145, 5);
+    assert.ok(el.renderer.viewport.scrollX > 0, 'precondition: workbook A must be scrolled horizontally');
+    assert.ok(el.renderer.viewport.scrollY > 1000, 'precondition: workbook A must be scrolled vertically');
+    assert.deepEqual(el.inputController.currentActiveCell, { row: 145, col: 5 });
+
+    // Start an uncommitted edit on workbook A to verify loadBytes cancels it cleanly without leaking into workbook B
+    el.inputController.handleKeyDown({ key: 'F2', preventDefault() {} });
+    assert.equal(el.inputController.isEditing, true);
+
+    // Load smaller workbook B on the SAME <r-spreadsheet> element
+    await el.loadBytes(enc.encode('Sản phẩm,Số lượng\nThép cuộn,500\nNhôm tấm,250\n'));
+
+    assert.equal(el.inputController.isEditing, false, 'loadBytes must cancel any active edit from previous workbook');
+    assert.equal(el.renderer.viewport.scrollX, 0, 'loadBytes must reset viewport scrollX to 0');
+    assert.equal(el.renderer.viewport.scrollY, 0, 'loadBytes must reset viewport scrollY to 0');
+    assert.deepEqual(el.inputController.currentActiveCell, { row: 0, col: 0 }, 'loadBytes must reset active cell to A1');
+    assert.deepEqual(
+      el.inputController.currentPrimaryRange,
+      { startRow: 0, startCol: 0, endRow: 0, endCol: 0 },
+      'loadBytes must reset selection range to A1',
+    );
+    assert.equal(el.backend.getCellSnapshot(0, 0, 0).displayText, 'Sản phẩm');
+    assert.equal(el.shadowRoot.querySelector('.rs-formula-input')?.value, 'Sản phẩm');
+
+    // Even when column A is wider than viewportWidth (where ensureCellVisible alone would nudge scrollX > 0),
+    // loadBytes MUST still keep scrollX === 0 and scrollY === 0!
+    el.renderer.setViewport({ scrollX: 300, scrollY: 900, viewportWidth: 400, viewportHeight: 300 }, true);
+    const origGetColW = el.backend.getColWidthPx.bind(el.backend);
+    el.backend.getColWidthPx = (s, c) => (c === 0 ? 600 : origGetColW(s, c));
+    await el.loadBytes(enc.encode('WideColHeader,Next\nAlpha,1\n'));
+    assert.equal(el.renderer.viewport.scrollX, 0, 'loadBytes must keep scrollX === 0 even with wide column A');
+    assert.equal(el.renderer.viewport.scrollY, 0, 'loadBytes must keep scrollY === 0');
+    assert.deepEqual(el.inputController.currentActiveCell, { row: 0, col: 0 });
+
+    el.disconnectedCallback();
+  } finally {
+    dom.restore();
+  }
+});
+
+test('Phase 4 Part D1: Viewer-only mode (<r-spreadsheet viewer> & mode="viewer") hides toolbar/formula bar, blocks edits, keeps Copy/Find/Zoom/Sheet switch & backward compat', () => {
+  const css = buildSpreadsheetShadowCss();
+  assert.match(css, /:host\(\[viewer\]\)\s+\.rs-toolbar/);
+  assert.match(css, /:host\(\[mode="viewer"\]\)\s+\.rs-formula-bar/);
+  assert.match(css, /\.rs-root\[data-viewer="true"\]\s+\.rs-toolbar/);
+
+  const dom = installPhase2DomMock({ isSecureContext: false, clipboard: null });
+  try {
+    // 1. `<r-spreadsheet viewer>` boolean attribute
+    const el = dom.mountElement((elem) => {
+      elem.setAttribute('viewer', '');
+      elem.backend.setCellInput(0, 0, 0, 'Mã lô');
+      elem.backend.setCellInput(0, 0, 1, 'LOT-2026');
+      elem.backend.addSheet('Báo cáo 2');
+      elem.backend.setCellInput(1, 0, 0, 'Trang hai');
+      elem.backend.setActiveSheetIndex(0);
+    });
+
+    assert.ok(RSpreadsheetElement.observedAttributes.includes('viewer'));
+    assert.equal(el.viewer, true);
+    assert.equal(el.controller.readOnly, true, 'viewer mode must imply readOnly = true');
+    assert.equal(el.shadowRoot.querySelector('.rs-root').dataset['viewer'], 'true');
+    assert.equal(el.shadowRoot.querySelector('.rs-toolbar').hidden, true, 'viewer mode must hide toolbar');
+    assert.equal(el.shadowRoot.querySelector('.rs-formula-bar').hidden, true, 'viewer mode must hide formula bar');
+
+    // Editing & deletion MUST be blocked
+    el.inputController.selectCell(0, 0);
+    el.inputController.handleKeyDown({ key: 'Delete', preventDefault() {} });
+    assert.equal(el.backend.getCellSnapshot(0, 0, 0).displayText, 'Mã lô', 'Delete must be blocked in viewer mode');
+    el.inputController.handleKeyDown({ key: 'X', preventDefault() {} });
+    assert.equal(el.inputController.isEditing, false, 'typing must not start cell edit in viewer mode');
+
+    // Right-click context menu shows ONLY viewer-safe items (Copy + Find, zero edit/insert/delete/paste/format items)
+    el.showContextMenu('cell', 60, 60, 0, 0);
+    const menuItems = el.shadowRoot.querySelectorAll('.rs-menu-item');
+    assert.equal(menuItems.length, 2, `viewer context menu must contain strictly 2 items (Copy, Find), got ${menuItems.length}`);
+    assert.ok(menuItems[0].textContent.includes(VI_VN_MESSAGES.copy));
+    assert.ok(menuItems[1].textContent.includes(VI_VN_MESSAGES.findOnly));
+
+    // Copy from viewer context menu works cleanly
+    menuItems[0].click();
+    assert.equal(dom.execCopyEvents.length, 1);
+    assert.equal(dom.execCopyEvents[0].plainText, 'Mã lô');
+
+    // Ctrl+F Find works (find-only bar with NO replace controls)
+    el.inputController.handleKeyDown({ key: 'f', ctrlKey: true, preventDefault() {} });
+    const findBar = el.shadowRoot.querySelector('.rs-find-bar');
+    assert.ok(findBar, 'Ctrl+F must open Find bar in viewer mode');
+    assert.equal(findBar.querySelector('[data-replace-only]'), null, 'Find bar in viewer mode must have no replace controls');
+    const findInput = findBar.querySelector('input');
+    findInput.value = 'LOT-2026';
+    findInput.dispatchEvent({ type: 'input' });
+    assert.deepEqual(el.inputController.currentActiveCell, { row: 0, col: 1 }, 'Find must jump to matching cell');
+
+    // Zoom selector still works in viewer mode
+    const zoomSel = el.shadowRoot.querySelector('.rs-zoom-select');
+    assert.ok(zoomSel, 'Zoom control must remain available in viewer mode');
+    zoomSel.value = '125';
+    zoomSel.dispatchEvent({ type: 'change' });
+    assert.equal(el.renderer.viewport.zoom, 1.25);
+
+    // Sheet switching still works and `+` add-sheet button is absent
+    const sheetTabs = el.shadowRoot.querySelectorAll('.rs-sheet-tab');
+    assert.equal(sheetTabs.length, 2);
+    sheetTabs[1].click();
+    assert.equal(el.backend.getActiveSheetIndex(), 1, 'sheet switching must work in viewer mode');
+    const stripBtns = el.shadowRoot.querySelector('.rs-tabs-strip').querySelectorAll('button');
+    assert.equal(
+      stripBtns.some((b) => b.getAttribute('aria-label') === VI_VN_MESSAGES.addSheet),
+      false,
+      'Add Sheet button must be hidden in viewer mode',
+    );
+
+    // 2. `<r-spreadsheet mode="viewer">` attribute also activates viewer mode, and switching back to `mode="sheet"` restores chrome & editing!
+    el.viewer = false;
+    assert.equal(el.shadowRoot.querySelector('.rs-toolbar').hidden, false, 'clearing viewer restores toolbar');
+    assert.equal(el.shadowRoot.querySelector('.rs-formula-bar').hidden, false, 'clearing viewer restores formula bar');
+    assert.equal(el.controller.readOnly, false);
+
+    el.setAttribute('mode', 'viewer');
+    assert.equal(el.shadowRoot.querySelector('.rs-root').dataset['viewer'], 'true');
+    assert.equal(el.shadowRoot.querySelector('.rs-toolbar').hidden, true, 'mode="viewer" must hide toolbar');
+    assert.equal(el.shadowRoot.querySelector('.rs-formula-bar').hidden, true, 'mode="viewer" must hide formula bar');
+    assert.equal(el.controller.readOnly, true, 'mode="viewer" must imply readOnly');
+
+    // Backward compatibility: switching back to mode="table" + readonly + compact-toolbar + hide-app-actions + flat
+    el.setAttribute('mode', 'table');
+    el.setAttribute('readonly', '');
+    el.setAttribute('compact-toolbar', '');
+    el.setAttribute('hide-app-actions', '');
+    el.setAttribute('flat', '');
+    assert.equal(el.controller.mode, 'table');
+    assert.equal(el.controller.readOnly, true);
+    assert.equal(el.shadowRoot.querySelector('.rs-toolbar').hidden, false);
+    assert.equal(el.shadowRoot.querySelector('.rs-formula-bar').hidden, false);
+    assert.equal(el.shadowRoot.querySelector('.rs-root').dataset['compact'], 'true');
+    assert.equal(el.shadowRoot.querySelector('.rs-root').dataset['hideAppActions'], 'true');
+    assert.equal(el.shadowRoot.querySelector('.rs-root').dataset['flat'], 'true');
+
+    el.disconnectedCallback();
+  } finally {
+    dom.restore();
+  }
+});
+
+test('Phase 4 Part D2: Complete zh-CN locale audit across chrome, status aggregates, 313 formulas, clipboard, ARIA & features (default remains vi-VN)', () => {
+  // 1. Default locale MUST remain vi-VN
+  const defaultCtrl = new RSpreadsheetController();
+  assert.equal(defaultCtrl.locale, 'vi-VN');
+  assert.equal(getChromeMessages('vi-VN'), VI_VN_MESSAGES);
+  assert.equal(getChromeMessages('zh-CN'), ZH_CN_MESSAGES);
+  assert.equal(getChromeMessages('zh-Hans'), ZH_CN_MESSAGES);
+
+  // 2. Every key in VI_VN_MESSAGES & EN_US_MESSAGES exists in ZH_CN_MESSAGES, non-empty, with CJK text (0 leaked vi/en strings)
+  const viKeys = Object.keys(VI_VN_MESSAGES).sort();
+  const enKeys = Object.keys(EN_US_MESSAGES).sort();
+  const zhKeys = Object.keys(ZH_CN_MESSAGES).sort();
+  assert.deepEqual(zhKeys, viKeys, 'ZH_CN_MESSAGES key set must match VI_VN_MESSAGES 1:1');
+  assert.deepEqual(zhKeys, enKeys, 'ZH_CN_MESSAGES key set must match EN_US_MESSAGES 1:1');
+
+  const allowedUniversal = new Set(['PDF', 'CSV', 'XLSX', 'HTML', 'Ctrl+C', 'Ctrl+V']);
+  const cjkRe = /[\u4E00-\u9FFF]/;
+  const vietDiacriticRe = /[ăâđêôơưĂÂĐÊÔƠƯàáảãạằắẳẵặầấẩẫậèéẻẽẹềếểễệìíỉĩịòóỏõọồốổỗộờớởỡợùúủũụừứửữựỳýỷỹỵ]/;
+  for (const key of zhKeys) {
+    const zhVal = ZH_CN_MESSAGES[key];
+    assert.equal(typeof zhVal, 'string', `ZH_CN_MESSAGES.${key} must be a string`);
+    assert.ok(zhVal.trim().length > 0, `ZH_CN_MESSAGES.${key} must not be empty`);
+    assert.equal(vietDiacriticRe.test(zhVal), false, `ZH_CN_MESSAGES.${key} leaked Vietnamese: "${zhVal}"`);
+    if (!allowedUniversal.has(zhVal)) {
+      assert.ok(cjkRe.test(zhVal), `ZH_CN_MESSAGES.${key} must contain Chinese copy (no leaked English): "${zhVal}"`);
+    }
+  }
+
+  // Required Chinese status bar aggregates
+  assert.equal(ZH_CN_MESSAGES.statusCount, '计数');
+  assert.equal(ZH_CN_MESSAGES.statusNumericCount, '数值计数');
+  assert.equal(ZH_CN_MESSAGES.statusSum, '求和');
+  assert.equal(ZH_CN_MESSAGES.statusAvg, '平均值');
+  assert.equal(ZH_CN_MESSAGES.statusMin, '最小值');
+  assert.equal(ZH_CN_MESSAGES.statusMax, '最大值');
+
+  // 3. Number culture & clipboard helpers in zh-CN
+  const zhCulture = getNumberCulture('zh-CN');
+  assert.equal(zhCulture, ZH_CN_NUMBER_CULTURE);
+  assert.equal(zhCulture.decimalSep, '.');
+  assert.equal(zhCulture.groupSep, ',');
+  assert.equal(zhCulture.listSep, ',');
+  assert.deepEqual(tryParseLocaleNumber('1,234.56', 'zh-CN'), { value: 1234.56, isPercent: false });
+  const parsedYen = parseClipboardData({ plainText: '¥1,234.56\t￥88,500.25' }, { targetLocale: 'zh-CN' });
+  assert.equal(parsedYen.cells[0][0].value, 1234.56);
+  assert.equal(parsedYen.cells[0][1].value, 88500.25);
+  assert.equal(formatCellAddress(-1, -1, false, false, 'zh-CN'), '空');
+  assert.equal(formatRangeAddress({ startRow: -1, startCol: -1, endRow: -1, endCol: -1 }, 'zh-CN'), '空');
+
+  // 4. All 313 built-in formulas have Chinese summaries and localized categories
+  assert.equal(BUILTIN_FORMULA_CATALOG.length, 313);
+  for (const fn of BUILTIN_FORMULA_CATALOG) {
+    assert.ok(
+      typeof fn.summaryZh === 'string' && cjkRe.test(fn.summaryZh) && !vietDiacriticRe.test(fn.summaryZh),
+      `Formula ${fn.name} must have valid Chinese summaryZh, got "${fn.summaryZh}"`,
+    );
+  }
+  const acSum = queryFormulaAutocomplete('SUM', 'zh-CN');
+  const sumDoc = acSum.find((e) => e.name === 'SUM');
+  assert.ok(sumDoc && cjkRe.test(sumDoc.summary) && sumDoc.category === '数学与三角');
+  const paramHint = getFormulaParameterHint('=VLOOKUP(A1,B1:C10,', 19, 'zh-CN');
+  assert.ok(paramHint && cjkRe.test(paramHint.summary) && paramHint.category === '查找与引用');
+
+  // 5. InputController ARIA live announcements under zh-CN
+  const backend = new StandaloneLightBackend({ localeId: 'zh-CN' });
+  backend.setCellInput(0, 0, 0, '42');
+  backend.setCellInput(0, 0, 1, '=A1*2');
+  const { canvas } = createRecordingCanvas();
+  const renderer = new CanvasViewportRenderer({ canvas, backend, reducedMotion: true });
+  const textarea = createMockTextarea();
+  const ariaLog = [];
+  const ariaLiveRegion = {
+    set textContent(v) {
+      if (v) ariaLog.push(String(v));
+    },
+    get textContent() {
+      return ariaLog.at(-1) ?? '';
+    },
+  };
+  const input = new SpreadsheetInputController({
+    backend,
+    renderer,
+    textarea,
+    ariaLiveRegion,
+  });
+  input.selectCell(0, 0);
+  input.selectCell(0, 1);
+  input.selectCell(0, 2);
+  assert.ok(ariaLog.at(-3).includes('单元格 A1') && ariaLog.at(-3).includes('42'), `zh-CN ARIA value: ${ariaLog.at(-3)}`);
+  assert.ok(ariaLog.at(-2).includes('单元格 B1') && ariaLog.at(-2).includes('含公式'), `zh-CN ARIA formula: ${ariaLog.at(-2)}`);
+  assert.ok(ariaLog.at(-1).includes('单元格 C1') && ariaLog.at(-1).includes('空白'), `zh-CN ARIA blank: ${ariaLog.at(-1)}`);
+  input.dispose();
+  renderer.dispose();
+
+  // 6. Mounted <r-spreadsheet locale="zh-CN"> emits Chinese toolbar menus, context menu, and status bar aggregates
+  const dom = installPhase2DomMock();
+  try {
+    const el = dom.mountElement((elem) => {
+      elem.setAttribute('locale', 'zh-CN');
+      elem.backend.setCellInput(0, 0, 0, '10');
+      elem.backend.setCellInput(0, 1, 0, '20');
+    });
+    const menuBtns = el.shadowRoot.querySelectorAll('.rs-menu-btn');
+    assert.ok(menuBtns.length >= 3, 'zh-CN toolbar menus must render');
+    for (const btn of menuBtns) {
+      assert.ok(cjkRe.test(btn.textContent), `zh-CN toolbar menu must be Chinese, got "${btn.textContent}"`);
+      assert.equal(vietDiacriticRe.test(btn.textContent), false, `zh-CN toolbar menu leaked Vietnamese: "${btn.textContent}"`);
+      btn.click();
+      const items = el.shadowRoot.querySelectorAll('.rs-menu-item');
+      for (const item of items) {
+        const label = item.textContent.replace(/Ctrl\+[^\s]+|Shift\+[^\s]+|Alt\+[^\s]+|F\d+|Del/g, '').trim();
+        assert.ok(cjkRe.test(label), `zh-CN menu item must be Chinese, got "${label}"`);
+        assert.equal(vietDiacriticRe.test(label), false, `zh-CN menu item leaked Vietnamese: "${label}"`);
+      }
+    }
+
+    el.inputController.selectRange({ startRow: 0, startCol: 0, endRow: 1, endCol: 0 }, { row: 0, col: 0 });
+    el.syncDomChrome();
+    const aggText = el.shadowRoot.querySelector('.rs-agg-text')?.textContent ?? '';
+    assert.ok(aggText.includes('求和'), `zh-CN status bar must show 求和: "${aggText}"`);
+    assert.ok(aggText.includes('平均值'), `zh-CN status bar must show 平均值: "${aggText}"`);
+    assert.ok(aggText.includes('计数'), `zh-CN status bar must show 计数: "${aggText}"`);
+    el.disconnectedCallback();
+  } finally {
+    dom.restore();
+  }
 });

@@ -17,62 +17,62 @@ type Test =
   | 'notBlank'
   | 'between';
 
-const EQUAL: Localized = { vi: 'bằng', en: 'equals' };
-const NOT_EQUAL: Localized = { vi: 'khác', en: 'does not equal' };
+const EQUAL: Localized = { vi: 'bằng', en: 'equals', zh: '等于' };
+const NOT_EQUAL: Localized = { vi: 'khác', en: 'does not equal', zh: '不等于' };
 const BLANK = [
-  ['blank', { vi: 'để trống', en: 'is blank' }],
-  ['notBlank', { vi: 'không để trống', en: 'is not blank' }],
+  ['blank', { vi: 'để trống', en: 'is blank', zh: '为空' }],
+  ['notBlank', { vi: 'không để trống', en: 'is not blank', zh: '非空' }],
 ] as const;
-const BETWEEN = ['between', { vi: 'nằm trong khoảng', en: 'is between' }] as const;
+const BETWEEN = ['between', { vi: 'nằm trong khoảng', en: 'is between', zh: '介于' }] as const;
 
 const TESTS: Record<ColumnKind, readonly (readonly [Test, Localized])[]> = {
   text: [
     ['equal', EQUAL],
     ['notEqual', NOT_EQUAL],
-    ['contains', { vi: 'chứa', en: 'contains' }],
-    ['notContains', { vi: 'không chứa', en: 'does not contain' }],
-    ['begins', { vi: 'bắt đầu bằng', en: 'begins with' }],
-    ['notBegins', { vi: 'không bắt đầu bằng', en: 'does not begin with' }],
-    ['ends', { vi: 'kết thúc bằng', en: 'ends with' }],
-    ['notEnds', { vi: 'không kết thúc bằng', en: 'does not end with' }],
-    ['greaterThan', { vi: 'đứng sau', en: 'is greater than' }],
-    ['greaterThanOrEqual', { vi: 'bằng hoặc đứng sau', en: 'is greater than or equal to' }],
-    ['lessThan', { vi: 'đứng trước', en: 'is less than' }],
-    ['lessThanOrEqual', { vi: 'bằng hoặc đứng trước', en: 'is less than or equal to' }],
+    ['contains', { vi: 'chứa', en: 'contains', zh: '包含' }],
+    ['notContains', { vi: 'không chứa', en: 'does not contain', zh: '不包含' }],
+    ['begins', { vi: 'bắt đầu bằng', en: 'begins with', zh: '开头是' }],
+    ['notBegins', { vi: 'không bắt đầu bằng', en: 'does not begin with', zh: '开头不是' }],
+    ['ends', { vi: 'kết thúc bằng', en: 'ends with', zh: '结尾是' }],
+    ['notEnds', { vi: 'không kết thúc bằng', en: 'does not end with', zh: '结尾不是' }],
+    ['greaterThan', { vi: 'đứng sau', en: 'is greater than', zh: '大于' }],
+    ['greaterThanOrEqual', { vi: 'bằng hoặc đứng sau', en: 'is greater than or equal to', zh: '大于或等于' }],
+    ['lessThan', { vi: 'đứng trước', en: 'is less than', zh: '小于' }],
+    ['lessThanOrEqual', { vi: 'bằng hoặc đứng trước', en: 'is less than or equal to', zh: '小于或等于' }],
     ...BLANK,
   ],
   number: [
     ['equal', EQUAL],
     ['notEqual', NOT_EQUAL],
-    ['greaterThan', { vi: 'lớn hơn', en: 'is greater than' }],
-    ['greaterThanOrEqual', { vi: 'lớn hơn hoặc bằng', en: 'is greater than or equal to' }],
-    ['lessThan', { vi: 'nhỏ hơn', en: 'is less than' }],
-    ['lessThanOrEqual', { vi: 'nhỏ hơn hoặc bằng', en: 'is less than or equal to' }],
+    ['greaterThan', { vi: 'lớn hơn', en: 'is greater than', zh: '大于' }],
+    ['greaterThanOrEqual', { vi: 'lớn hơn hoặc bằng', en: 'is greater than or equal to', zh: '大于或等于' }],
+    ['lessThan', { vi: 'nhỏ hơn', en: 'is less than', zh: '小于' }],
+    ['lessThanOrEqual', { vi: 'nhỏ hơn hoặc bằng', en: 'is less than or equal to', zh: '小于或等于' }],
     BETWEEN,
-    ['top', { vi: 'N giá trị lớn nhất', en: 'Top N items' }],
-    ['bottom', { vi: 'N giá trị nhỏ nhất', en: 'Bottom N items' }],
-    ['topPercent', { vi: 'N phần trăm lớn nhất', en: 'Top N percent' }],
-    ['bottomPercent', { vi: 'N phần trăm nhỏ nhất', en: 'Bottom N percent' }],
-    ['aboveAverage', { vi: 'trên trung bình', en: 'Above average' }],
-    ['belowAverage', { vi: 'dưới trung bình', en: 'Below average' }],
+    ['top', { vi: 'N giá trị lớn nhất', en: 'Top N items', zh: '前 N 项' }],
+    ['bottom', { vi: 'N giá trị nhỏ nhất', en: 'Bottom N items', zh: '后 N 项' }],
+    ['topPercent', { vi: 'N phần trăm lớn nhất', en: 'Top N percent', zh: '前 N%' }],
+    ['bottomPercent', { vi: 'N phần trăm nhỏ nhất', en: 'Bottom N percent', zh: '后 N%' }],
+    ['aboveAverage', { vi: 'trên trung bình', en: 'Above average', zh: '高于平均值' }],
+    ['belowAverage', { vi: 'dưới trung bình', en: 'Below average', zh: '低于平均值' }],
     ...BLANK,
   ],
   date: [
     ['equal', EQUAL],
     ['notEqual', NOT_EQUAL],
-    ['lessThan', { vi: 'trước ngày', en: 'is before' }],
-    ['lessThanOrEqual', { vi: 'đến hết ngày', en: 'is before or equal to' }],
-    ['greaterThan', { vi: 'sau ngày', en: 'is after' }],
-    ['greaterThanOrEqual', { vi: 'từ ngày', en: 'is after or equal to' }],
+    ['lessThan', { vi: 'trước ngày', en: 'is before', zh: '早于' }],
+    ['lessThanOrEqual', { vi: 'đến hết ngày', en: 'is before or equal to', zh: '早于或等于' }],
+    ['greaterThan', { vi: 'sau ngày', en: 'is after', zh: '晚于' }],
+    ['greaterThanOrEqual', { vi: 'từ ngày', en: 'is after or equal to', zh: '晚于或等于' }],
     BETWEEN,
     ...BLANK,
   ],
 };
 
 const TITLES: Record<ColumnKind, Localized> = {
-  text: { vi: 'Bộ lọc văn bản', en: 'Text Filters' },
-  number: { vi: 'Bộ lọc số', en: 'Number Filters' },
-  date: { vi: 'Bộ lọc ngày', en: 'Date Filters' },
+  text: { vi: 'Bộ lọc văn bản', en: 'Text Filters', zh: '文本筛选' },
+  number: { vi: 'Bộ lọc số', en: 'Number Filters', zh: '数字筛选' },
+  date: { vi: 'Bộ lọc ngày', en: 'Date Filters', zh: '日期筛选' },
 };
 
 const isRanking = (test: Test): boolean => /^(top|bottom)/.test(test);
@@ -129,7 +129,11 @@ export function conditionEntry(host: FeatureHost, col: number): { readonly label
   if (!backend.getAutoFilterRange(sheet)) return null;
   const kind = backend.getFilterColumnKind(sheet, col);
   const condition = backend.getFilterCondition(sheet, col);
-  const join = host.say(condition?.any ? { vi: ' hoặc ', en: ' or ' } : { vi: ' và ', en: ' and ' });
+  const join = host.say(
+    condition?.any
+      ? { vi: ' hoặc ', en: ' or ', zh: ' 或 ' }
+      : { vi: ' và ', en: ' and ', zh: ' 且 ' },
+  );
   const current = (condition?.rules ?? [])
     .map((rule) => {
       const [test, value] = fromRule(rule);
@@ -147,6 +151,7 @@ export function openCondition(host: FeatureHost, col: number): void {
       host.say({
         vi: 'Bộ lọc tự động không còn bật trên trang tính này.',
         en: 'AutoFilter is no longer enabled on this sheet.',
+        zh: '此工作表已关闭自动筛选。',
       }),
     );
     return;
@@ -163,29 +168,29 @@ export function openCondition(host: FeatureHost, col: number): void {
     const extra = tests.filter((test) => !listed.includes(test));
     return [...listed, ...extra].map((test) => [test, nameOf(host, kind, test)]);
   };
-  const valueLabel = host.say({ vi: 'Giá trị', en: 'Value' });
+  const valueLabel = host.say({ vi: 'Giá trị', en: 'Value', zh: '值' });
   let read!: () => FilterCondition | string;
 
   host.openDialog({
-    title: `${host.say(TITLES[kind])}: ${backend.getCellSnapshot(sheet, startRow, col).displayText || host.say({ vi: 'cột đang chọn', en: 'this column' })}`,
+    title: `${host.say(TITLES[kind])}: ${backend.getCellSnapshot(sheet, startRow, col).displayText || host.say({ vi: 'cột đang chọn', en: 'this column', zh: '当前列' })}`,
     literalTitle: true,
     widthPx: 480,
     build(form) {
       let test!: HTMLSelectElement;
       let value!: HTMLInputElement;
       form.row((row) => {
-        test = row.select(host.say({ vi: 'Hiện các dòng có giá trị', en: 'Show rows where' }), options([first[0]]), between ? 'between' : first[0]);
+        test = row.select(host.say({ vi: 'Hiện các dòng có giá trị', en: 'Show rows where', zh: '显示满足以下条件的行' }), options([first[0]]), between ? 'between' : first[0]);
         value = row.text(valueLabel, first[1]);
       });
       const upperRow = form.group();
-      const upper = upperRow.form.text(host.say({ vi: 'Đến', en: 'And' }), between ? second![1] : '');
+      const upper = upperRow.form.text(host.say({ vi: 'Đến', en: 'And', zh: '至' }), between ? second![1] : '');
 
       const more = form.group();
       const join = more.form.choice(
-        host.say({ vi: 'Kết hợp với điều kiện thứ hai', en: 'Combine with a second condition' }),
+        host.say({ vi: 'Kết hợp với điều kiện thứ hai', en: 'Combine with a second condition', zh: '与第二个条件组合' }),
         [
-          ['and', host.say({ vi: 'Và', en: 'And' })],
-          ['or', host.say({ vi: 'Hoặc', en: 'Or' })],
+          ['and', host.say({ vi: 'Và', en: 'And', zh: '与' })],
+          ['or', host.say({ vi: 'Hoặc', en: 'Or', zh: '或' })],
         ],
         condition?.any ? 'or' : 'and',
       );
@@ -194,7 +199,7 @@ export function openCondition(host: FeatureHost, col: number): void {
       const another = between ? undefined : second;
       more.form.row((row) => {
         const rest = options(another ? [another[0]] : []).filter(([id]) => !isWhole(id as Test));
-        test2 = row.select(host.say({ vi: 'Điều kiện thứ hai', en: 'Second condition' }), [['', host.say({ vi: '(không có)', en: '(none)' })], ...rest], another?.[0] ?? '');
+        test2 = row.select(host.say({ vi: 'Điều kiện thứ hai', en: 'Second condition', zh: '第二个条件' }), [['', host.say({ vi: '(không có)', en: '(none)', zh: '（无）' })], ...rest], another?.[0] ?? '');
         value2 = row.text(valueLabel, another?.[1] ?? '');
       });
       if (kind === 'text') {
@@ -202,6 +207,7 @@ export function openCondition(host: FeatureHost, col: number): void {
           host.say({
             vi: 'Dùng ? thay cho một ký tự, * thay cho nhiều ký tự.',
             en: 'Use ? to represent any single character, * to represent any series of characters.',
+            zh: '使用 ? 代表任意单个字符，使用 * 代表任意多个字符。',
           }),
         );
       }
@@ -228,7 +234,7 @@ export function openCondition(host: FeatureHost, col: number): void {
         if (test.value === 'between') picked.push(['lessThanOrEqual', upper.value.trim()]);
         else if (!isWhole(test.value as Test) && test2.value) picked.push([test2.value as Test, value2.value.trim()]);
         if (picked.some(([id, text]) => hasValue(id) && !text)) {
-          return host.say({ vi: 'Nhập giá trị để so sánh.', en: 'Enter a value to compare with.' });
+          return host.say({ vi: 'Nhập giá trị để so sánh.', en: 'Enter a value to compare with.', zh: '请输入要比较的值。' });
         }
         return { any: test.value !== 'between' && join.value === 'or', rules: picked.map(([id, text]) => toRule(id, text)) };
       };
@@ -239,6 +245,7 @@ export function openCondition(host: FeatureHost, col: number): void {
           host.say({
             vi: 'Bộ lọc tự động không còn bật trên trang tính này.',
             en: 'AutoFilter is no longer enabled on this sheet.',
+            zh: '此工作表已关闭自动筛选。',
           }),
         );
         return undefined;
@@ -255,7 +262,7 @@ const hasFilter = (host: FeatureHost): boolean => host.backend.getAutoFilterRang
 
 export const clearFilters: Feature = {
   id: 'clear-filters',
-  label: { vi: 'Xóa tất cả bộ lọc', en: 'Clear All Filters' },
+  label: { vi: 'Xóa tất cả bộ lọc', en: 'Clear All Filters', zh: '清除所有筛选' },
   icon: 'x',
   menu: 'data',
   edits: true,
@@ -266,7 +273,7 @@ export const clearFilters: Feature = {
 
 export const reapplyFilters: Feature = {
   id: 'reapply-filters',
-  label: { vi: 'Áp dụng lại bộ lọc', en: 'Reapply Filters' },
+  label: { vi: 'Áp dụng lại bộ lọc', en: 'Reapply Filters', zh: '重新应用筛选' },
   icon: 'filter',
   menu: 'data',
   edits: true,

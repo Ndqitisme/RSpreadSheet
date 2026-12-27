@@ -6,6 +6,7 @@
 import type { CSSProperties, RefObject } from 'react';
 import type {
   CellSnapshot,
+  ElementDisplayMode,
   GridDisplayMode,
   HyperlinkTarget,
   RSpreadsheetElement,
@@ -31,6 +32,7 @@ export type {
   CellCoord,
   CellRange,
   CellSnapshot,
+  ElementDisplayMode,
   GridDisplayMode,
   PluginRegistry,
   RSpreadsheetElement,
@@ -47,7 +49,7 @@ export type {
 };
 
 /** Supported locale tag with autocomplete for built-in locales while accepting any BCP-47 string. */
-export type RSpreadsheetLocale = 'vi-VN' | 'en-US' | (string & {});
+export type RSpreadsheetLocale = 'vi-VN' | 'en-US' | 'zh-CN' | (string & {});
 
 /** A link the user follows, passed to `onHyperlinkOpen`. */
 export interface HyperlinkOpenEvent extends HyperlinkTarget {
@@ -55,6 +57,14 @@ export interface HyperlinkOpenEvent extends HyperlinkTarget {
   readonly row: number;
   readonly col: number;
   /** Keeps the grid from opening the link, for a page that opens it itself. */
+  preventDefault(): void;
+}
+
+/** Print request emitted on Ctrl+P or toolbar Print click, passed to `onPrintRequest`. */
+export interface PrintRequestEvent {
+  readonly sheetIndex: number;
+  readonly sheetName: string;
+  /** Suppresses `<r-spreadsheet>`'s built-in Print Preview modal when the host handles printing. */
   preventDefault(): void;
 }
 
@@ -143,6 +153,8 @@ export interface RSpreadsheetHandle {
   redo(nowMs?: number): boolean;
   openPrintPreview(): void;
   setTheme(theme: ThemePreference): void;
+  /** Pauses or resumes grid animations (e.g. Marching Ants) during host modal dialogs. */
+  setAnimationsPaused(paused: boolean): void;
   getElement(): RSpreadsheetElement | null;
   getRegistry(): PluginRegistry | null;
 }
@@ -153,16 +165,22 @@ export interface RSpreadsheetProps {
   readonly data?: Uint8Array | ArrayBuffer;
   /** Optional custom backend (`WasmBackendAdapter`, `RemoteHostBackendAdapter`, or `StandaloneLightBackend`). */
   readonly backend?: SheetBackend;
-  /** UI and number/date formatting locale (e.g. `'vi-VN'`, `'en-US'`). */
+  /** UI and number/date formatting locale (e.g. `'vi-VN'`, `'en-US'`, `'zh-CN'`). */
   readonly locale?: RSpreadsheetLocale;
   /** Color theme preference (`'light' | 'dark' | 'auto'`). */
   readonly theme?: ThemePreference;
-  /** Grid display mode (`'sheet'` or `'table'`). */
-  readonly mode?: GridDisplayMode;
+  /** Grid display mode (`'sheet'`, `'table'`, or `'viewer'`). */
+  readonly mode?: ElementDisplayMode;
+  /** Enables viewer-only mode (implies `readOnly`, hides toolbar and formula bar, keeps selection, Copy, Find, Zoom, and sheet tabs). */
+  readonly viewer?: boolean;
   /** Renders the compact single-row formatting toolbar (40px). */
   readonly compactToolbar?: boolean;
   /** Prevents interactive cell edits while preserving selection and copying. */
   readonly readOnly?: boolean;
+  /** Hides Group 7 app actions (Open, Save, Print, LAN Share, Theme) and suppresses core Ctrl+P dialog. */
+  readonly hideAppActions?: boolean;
+  /** Removes outer border, border-radius, and shadow for full-bleed embedded/desktop shells. */
+  readonly flat?: boolean;
   /** Plugins registered into the element's `PluginRegistry` and cleaned up automatically. */
   readonly plugins?: readonly RSpreadsheetPlugin[];
   /** Declarative LAN collaboration options or a `SyncAdapterPlugin` to register. */
@@ -173,6 +191,7 @@ export interface RSpreadsheetProps {
   readonly onSelectionChange?: (event: SelectionChangeEvent) => void;
   readonly onSheetChange?: (event: SheetChangeEvent) => void;
   readonly onHyperlinkOpen?: (event: HyperlinkOpenEvent) => void;
+  readonly onPrintRequest?: (event: PrintRequestEvent) => void;
   readonly onCollabStateChange?: (state: SyncConnectionState) => void;
   readonly onPresenceChange?: (peers: readonly SyncPeerPresence[]) => void;
   readonly onError?: (error: RSpreadsheetErrorEvent) => void;

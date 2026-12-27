@@ -75,26 +75,28 @@ function openEditor(host: FeatureHost): void {
   let tooltip!: HTMLInputElement;
 
   host.openDialog({
-    title: link ? host.say({ vi: 'Sửa liên kết', en: 'Edit Link' }) : host.say({ vi: 'Chèn liên kết', en: 'Insert Link' }),
+    title: link
+      ? host.say({ vi: 'Sửa liên kết', en: 'Edit Link', zh: '编辑链接' })
+      : host.say({ vi: 'Chèn liên kết', en: 'Insert Link', zh: '插入链接' }),
     build(form) {
       kind = form.choice(
-        host.say({ vi: 'Liên kết tới', en: 'Link to' }),
+        host.say({ vi: 'Liên kết tới', en: 'Link to', zh: '链接到' }),
         [
-          ['web', host.say({ vi: 'Trang web, email hoặc tệp', en: 'Web page, email address or file' })],
-          ['place', host.say({ vi: 'Vị trí trong bảng tính này', en: 'Place in this workbook' })],
+          ['web', host.say({ vi: 'Trang web, email hoặc tệp', en: 'Web page, email address or file', zh: '网页、电子邮件地址或文件' })],
+          ['place', host.say({ vi: 'Vị trí trong bảng tính này', en: 'Place in this workbook', zh: '本文档中的位置' })],
         ],
         link && !link.target ? 'place' : 'web',
       );
       if (cell.formula === undefined) {
-        shown = form.text(host.say({ vi: 'Nội dung hiển thị', en: 'Text to display' }), cell.displayText);
+        shown = form.text(host.say({ vi: 'Nội dung hiển thị', en: 'Text to display', zh: '要显示的文字' }), cell.displayText);
       }
-      target = form.text(host.say({ vi: 'Địa chỉ', en: 'Address' }), link?.target ?? '');
+      target = form.text(host.say({ vi: 'Địa chỉ', en: 'Address', zh: '地址' }), link?.target ?? '');
       target.placeholder = 'https://example.com';
       target.inputMode = 'url';
       const elsewhere = backend.listSheets().find((s) => s.index !== sheet && !s.hidden) ?? backend.listSheets()[sheet]!;
-      place = form.text(host.say({ vi: 'Ô, vùng hoặc tên', en: 'Cell, range or name' }), link?.location ?? '');
+      place = form.text(host.say({ vi: 'Ô, vùng hoặc tên', en: 'Cell, range or name', zh: '单元格、区域或名称' }), link?.location ?? '');
       place.placeholder = `${quoteSheet(elsewhere.name)}!A1`;
-      tooltip = form.text(host.say({ vi: 'Chú thích khi trỏ chuột', en: 'ScreenTip' }), link?.tooltip ?? '', 255);
+      tooltip = form.text(host.say({ vi: 'Chú thích khi trỏ chuột', en: 'ScreenTip', zh: '屏幕提示' }), link?.tooltip ?? '', 255);
       const sync = (): void => {
         target.parentElement!.hidden = kind.value !== 'web';
         place.parentElement!.hidden = kind.value !== 'place';
@@ -110,15 +112,21 @@ function openEditor(host: FeatureHost): void {
         return host.say({
           vi: "Nhập địa chỉ ô, vùng hoặc tên có trong bảng tính này, ví dụ 'Trang tính 2'!A1.",
           en: "Enter a cell, range or name in this workbook, such as 'Sheet 2'!A1.",
+          zh: "请输入此工作簿中的单元格、区域或名称，例如 '工作表2'!A1。",
         });
       }
       if (!inside && !address) {
-        return host.say({ vi: 'Nhập địa chỉ trang web, email hoặc tệp.', en: 'Enter a web page, email address or file.' });
+        return host.say({
+          vi: 'Nhập địa chỉ trang web, email hoặc tệp.',
+          en: 'Enter a web page, email address or file.',
+          zh: '请输入网页地址、电子邮件地址或文件路径。',
+        });
       }
       if (!inside && !canFollow(address) && /^[a-z][a-z\d+.-]*:/i.test(address) && !/^(file|ftp):/i.test(address)) {
         return host.say({
           vi: 'Địa chỉ này không mở được. Dùng địa chỉ bắt đầu bằng https://, http:// hoặc mailto:.',
           en: 'This address cannot be opened. Use one that starts with https://, http:// or mailto:.',
+          zh: '无法打开此地址。请使用以 https://、http:// 或 mailto: 开头的地址。',
         });
       }
       const text = shown?.value.trim() || (inside ? place.value.trim() : target.value.trim());
@@ -137,7 +145,7 @@ function openEditor(host: FeatureHost): void {
       });
     },
     ...(link
-      ? { secondary: { label: host.say({ vi: 'Gỡ liên kết', en: 'Remove Link' }), run: () => removeLink(host) } }
+      ? { secondary: { label: host.say({ vi: 'Gỡ liên kết', en: 'Remove Link', zh: '取消超链接' }), run: () => removeLink(host) } }
       : {}),
   });
 }
@@ -150,7 +158,7 @@ export function canFollow(address: string): boolean {
 export const linkFeatures: readonly Feature[] = [
   {
     id: 'edit-link',
-    label: { vi: 'Chèn hoặc sửa liên kết…', en: 'Insert or Edit Link…' },
+    label: { vi: 'Chèn hoặc sửa liên kết…', en: 'Insert or Edit Link…', zh: '插入或编辑链接…' },
     icon: 'link',
     menu: 'insert',
     contexts: ['cell'],
@@ -163,7 +171,7 @@ export const linkFeatures: readonly Feature[] = [
   },
   {
     id: 'open-link',
-    label: { vi: 'Mở liên kết', en: 'Open Link' },
+    label: { vi: 'Mở liên kết', en: 'Open Link', zh: '打开链接' },
     icon: 'external-link',
     contexts: ['cell'],
     edits: false,
@@ -176,7 +184,7 @@ export const linkFeatures: readonly Feature[] = [
   },
   {
     id: 'remove-link',
-    label: { vi: 'Gỡ liên kết', en: 'Remove Link' },
+    label: { vi: 'Gỡ liên kết', en: 'Remove Link', zh: '取消超链接' },
     icon: 'unlink',
     contexts: ['cell'],
     edits: true,

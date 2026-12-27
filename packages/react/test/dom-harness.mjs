@@ -181,7 +181,7 @@ class MockNode {
         listener.call(this, event);
       }
     }
-    return true;
+    return !event.defaultPrevented;
   }
 
   getListenerCount(type) {
@@ -461,6 +461,14 @@ export class MockRSpreadsheetElement extends MockHTMLElement {
     this.disconnectedCalls += 1;
   }
 
+  get isViewerMode() {
+    return this.hasAttribute('viewer') || this.getAttribute('mode') === 'viewer';
+  }
+
+  get readOnly() {
+    return this.hasAttribute('readonly') || this.isViewerMode;
+  }
+
   attributeChangedCallback(name, oldValue, newValue) {
     this.attributeChanges.push({ name, oldValue, newValue });
     switch (name) {
@@ -567,6 +575,13 @@ class MockCustomEvent {
     this.detail = init.detail;
     this.bubbles = Boolean(init.bubbles);
     this.cancelable = Boolean(init.cancelable);
+    this.defaultPrevented = false;
+  }
+
+  preventDefault() {
+    if (this.cancelable) {
+      this.defaultPrevented = true;
+    }
   }
 }
 

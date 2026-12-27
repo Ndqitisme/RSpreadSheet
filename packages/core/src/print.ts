@@ -12,10 +12,26 @@
  * Licensed under MIT OR Apache-2.0.
  */
 
-import { LIGHT_CANVAS_TOKENS, argbToHex, cssColorToArgb } from '@rspreadsheet/theme';
+import { LIGHT_CANVAS_TOKENS, argbToHex, cssColorToArgb, relativeLuminance } from '@rspreadsheet/theme';
 import type { CellRange } from '@rspreadsheet/plugin-sdk';
 import { colIndexToLetters, normalizeRange } from './clipboard.js';
-import type { PrintCellSnapshot, PrintSheetSnapshot } from './backend.js';
+import type {
+  MediaAsset,
+  PrintCellSnapshot,
+  PrintSheetSnapshot,
+  SheetDrawingCrop,
+  SheetDrawingItem,
+  SheetDrawingShape,
+} from './backend.js';
+import {
+  computeRotatedAabb,
+  isBrowserSupportedImageMime,
+  isExplicitlyUnsupportedMime,
+  isSupportedShapeGeometry,
+  resolvePlaceholderBadge,
+  sniffImageMime,
+  sortDrawingsByZOrder,
+} from './drawing-layer.js';
 
 export type PrintPaperSize = 'A4' | 'Letter' | 'A3' | 'Legal';
 export type PrintOrientation = 'portrait' | 'landscape';
@@ -226,13 +242,25 @@ export function paginateSheetForPrint(
   const printableWidthPx = printableWidthMm * PX_PER_MM_96DPI;
   const printableHeightPx = printableHeightMm * PX_PER_MM_96DPI;
 
+  let defaultEndRow = Math.max(0, snapshot.usedEndRow);
+  let defaultEndCol = Math.max(0, snapshot.usedEndCol);
+  if (!setup.printArea && snapshot.drawings && snapshot.drawings.length > 0) {
+    for (const d of snapshot.drawings) {
+      if (d.hidden) continue;
+      const dr = d.toRow ?? d.fromRow;
+      const dc = d.toCol ?? d.fromCol;
+      if (Number.isFinite(dr) && dr > defaultEndRow) defaultEndRow = dr;
+      if (Number.isFinite(dc) && dc > defaultEndCol) defaultEndCol = dc;
+    }
+  }
+
   const area = setup.printArea
     ? normalizeRange(setup.printArea)
     : {
         startRow: 0,
         startCol: 0,
-        endRow: Math.max(0, snapshot.usedEndRow),
-        endCol: Math.max(0, snapshot.usedEndCol),
+        endRow: defaultEndRow,
+        endCol: defaultEndCol,
       };
 
   const repeatRowEnd = Math.max(0, Math.trunc(setup.repeatHeaderRows)) - 1;
@@ -410,7 +438,7 @@ function expandHeaderFooterTokens(
     .replace(/&A/g, ctx.sheetName);
 }
 
-function normalizePrintHex(color: string | undefined): string | undefined {
+function normalizePrintHex(color: string | undefined | null): string | undefined {
   if (!color) return undefined;
   try {
     const argb = cssColorToArgb(color);
@@ -419,6 +447,643 @@ function normalizePrintHex(color: string | undefined): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  const globalBuf = (globalThis as { Buffer?: { from(input: Uint8Array): { toString(enc: string): string } } }).Buffer;
+  if (globalBuf && typeof globalBuf.from === 'function') {
+    return globalBuf.from(bytes).toString('base64');
+  }
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.byteLength; i += chunkSize) {
+    const slice = bytes.subarray(i, Math.min(bytes.byteLength, i + chunkSize));
+    let part = '';
+    for (let j = 0; j < slice.length; j++) {
+      part += String.fromCharCode(slice[j]!);
+    }
+    binary += part;
+  }
+  return btoa(binary);
+}
+
+interface PrintDrawingBand {
+  readonly leftPx: number;
+  readonly topPx: number;
+  readonly widthPx: number;
+  readonly heightPx: number;
+  readonly contentX1: number;
+  readonly contentY1: number;
+  readonly contentX2: number;
+  readonly contentY2: number;
+  readonly isRepeatedX: boolean;
+  readonly isRepeatedY: boolean;
+  readonly maxRepeatedCol: number;
+  readonly maxRepeatedRow: number;
+}
+
+function buildAxisContentOffsetLookup(
+  sizes: readonly number[],
+  hidden: ReadonlySet<number>,
+  maxIdx: number,
+  defaultSize: number,
+): { readonly offsets: number[]; readonly sizesOut: number[] } {
+  const len = Math.max(1, maxIdx + 1);
+  const offsets = new Array<number>(len);
+  const sizesOut = new Array<number>(len);
+  let cursor = 0;
+  for (let i = 0; i < len; i++) {
+    offsets[i] = cursor;
+    const sz = hidden.has(i) ? 0 : (sizes[i] ?? defaultSize);
+    sizesOut[i] = sz;
+    cursor += sz;
+  }
+  return { offsets, sizesOut };
+}
+
+function buildPrintTransformCss(
+  rotDeg: number,
+  flipH: boolean,
+  flipV: boolean,
+): string {
+  const parts: string[] = [];
+  if ((rotDeg % 360) !== 0) {
+    parts.push(`rotate(${Number(rotDeg.toFixed(3))}deg)`);
+  }
+  if (flipH) parts.push('scaleX(-1)');
+  if (flipV) parts.push('scaleY(-1)');
+  return parts.length > 0
+    ? `transform:${parts.join(' ')};transform-origin:center center;`
+    : '';
+}
+
+function buildPrintPictureImgStyle(crop: SheetDrawingCrop | null | undefined): string {
+  if (!crop) {
+    return 'position:absolute;left:0;top:0;width:100%;height:100%;display:block;object-fit:fill;';
+  }
+  const left = Number.isFinite(crop.left) ? crop.left : 0;
+  const top = Number.isFinite(crop.top) ? crop.top : 0;
+  const right = Number.isFinite(crop.right) ? crop.right : 0;
+  const bottom = Number.isFinite(crop.bottom) ? crop.bottom : 0;
+  if (left === 0 && top === 0 && right === 0 && bottom === 0) {
+    return 'position:absolute;left:0;top:0;width:100%;height:100%;display:block;object-fit:fill;';
+  }
+  const visW = 1 - left - right;
+  const visH = 1 - top - bottom;
+  if (visW <= 0.001 || visH <= 0.001) {
+    return 'display:none;';
+  }
+  const wPct = (100 / visW).toFixed(4);
+  const hPct = (100 / visH).toFixed(4);
+  const lPct = ((-left / visW) * 100).toFixed(4);
+  const tPct = ((-top / visH) * 100).toFixed(4);
+  return `position:absolute;max-width:none;width:${wPct}%;height:${hPct}%;left:${lPct}%;top:${tPct}%;display:block;`;
+}
+
+function renderPrintPlaceholderHtml(
+  item: SheetDrawingItem,
+  leftPx: number,
+  topPx: number,
+  widthPx: number,
+  heightPx: number,
+  zIndex: number,
+  mime: string | undefined | null,
+  label: string | undefined | null,
+  scale: number,
+): string {
+  const { badge, title } = resolvePlaceholderBadge(mime, label);
+  const rotCss = buildPrintTransformCss(item.rotDeg ?? 0, false, false);
+  const compact = widthPx < 56 || heightPx < 30;
+  const badgeFontPx = Math.max(7, Math.round((compact ? 8 : 10) * scale * 10) / 10);
+  const titleFontPx = Math.max(7, Math.round(9.5 * scale * 10) / 10);
+  const showTitle = Boolean(title && !compact && heightPx >= 42 && widthPx >= 56);
+  return (
+    `<div class="rs-print-drawing rs-print-placeholder" data-drawing-id="${item.id}" data-drawing-kind="${escapeHtml(item.kind)}" ` +
+    `style="position:absolute;left:${leftPx.toFixed(2)}px;top:${topPx.toFixed(2)}px;width:${widthPx.toFixed(2)}px;height:${heightPx.toFixed(2)}px;z-index:${zIndex};` +
+    `background:#F6F3EF;border:1px dashed #8F8980;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;overflow:hidden;padding:2px;${rotCss}">` +
+    `<span class="rs-print-badge" style="display:inline-block;padding:${compact ? '1px 4px' : '2px 7px'};background:#FFFFFF;border:0.75px solid #D8D2C9;border-radius:4px;font-size:${badgeFontPx}px;font-weight:600;color:#4A4F56;line-height:1.2;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(badge)}</span>` +
+    (showTitle && title
+      ? `<span style="font-size:${titleFontPx}px;color:#565B62;line-height:1.25;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(title)}</span>`
+      : '') +
+    `</div>`
+  );
+}
+
+function buildPrintShapeSvgPrimitive(
+  geom: string,
+  w: number,
+  h: number,
+  fill: string,
+  stroke: string,
+  strokeWidth: number,
+): string {
+  const swAttr = stroke !== 'none' && strokeWidth > 0 ? ` stroke="${stroke}" stroke-width="${strokeWidth.toFixed(2)}" stroke-linejoin="round"` : '';
+  const attrs = `fill="${fill}"${swAttr}`;
+  switch (geom) {
+    case 'roundrect':
+    case 'round1rect':
+    case 'round2samerect':
+    case 'round2diagrect':
+    case 'wedgeroundrectcallout': {
+      const r = Math.min(Math.min(w, h) * 0.16, 18);
+      return `<rect x="0" y="0" width="${w.toFixed(2)}" height="${h.toFixed(2)}" rx="${r.toFixed(2)}" ry="${r.toFixed(2)}" ${attrs}/>`;
+    }
+    case 'ellipse':
+    case 'oval':
+    case 'circle':
+      return `<ellipse cx="${(w / 2).toFixed(2)}" cy="${(h / 2).toFixed(2)}" rx="${(w / 2).toFixed(2)}" ry="${(h / 2).toFixed(2)}" ${attrs}/>`;
+    case 'diamond':
+    case 'flowchartdecision':
+      return `<polygon points="${(w / 2).toFixed(2)},0 ${w.toFixed(2)},${(h / 2).toFixed(2)} ${(w / 2).toFixed(2)},${h.toFixed(2)} 0,${(h / 2).toFixed(2)}" ${attrs}/>`;
+    case 'triangle':
+    case 'isoscelestriangle':
+      return `<polygon points="${(w / 2).toFixed(2)},0 ${w.toFixed(2)},${h.toFixed(2)} 0,${h.toFixed(2)}" ${attrs}/>`;
+    case 'rttriangle':
+      return `<polygon points="0,0 ${w.toFixed(2)},${h.toFixed(2)} 0,${h.toFixed(2)}" ${attrs}/>`;
+    case 'parallelogram':
+    case 'flowchartinputoutput': {
+      const sk = Math.min(w * 0.2, h * 0.35);
+      return `<polygon points="${sk.toFixed(2)},0 ${w.toFixed(2)},0 ${(w - sk).toFixed(2)},${h.toFixed(2)} 0,${h.toFixed(2)}" ${attrs}/>`;
+    }
+    case 'trapezoid': {
+      const ins = Math.min(w * 0.2, h * 0.35);
+      return `<polygon points="${ins.toFixed(2)},0 ${(w - ins).toFixed(2)},0 ${w.toFixed(2)},${h.toFixed(2)} 0,${h.toFixed(2)}" ${attrs}/>`;
+    }
+    case 'pentagon':
+    case 'homeplate': {
+      const tip = Math.min(w * 0.25, h * 0.5);
+      return `<polygon points="0,0 ${(w - tip).toFixed(2)},0 ${w.toFixed(2)},${(h / 2).toFixed(2)} ${(w - tip).toFixed(2)},${h.toFixed(2)} 0,${h.toFixed(2)}" ${attrs}/>`;
+    }
+    case 'chevron': {
+      const tip = Math.min(w * 0.25, h * 0.5);
+      return `<polygon points="0,0 ${(w - tip).toFixed(2)},0 ${w.toFixed(2)},${(h / 2).toFixed(2)} ${(w - tip).toFixed(2)},${h.toFixed(2)} 0,${h.toFixed(2)} ${tip.toFixed(2)},${(h / 2).toFixed(2)}" ${attrs}/>`;
+    }
+    case 'hexagon': {
+      const d = w * 0.25;
+      return `<polygon points="${d.toFixed(2)},0 ${(w - d).toFixed(2)},0 ${w.toFixed(2)},${(h / 2).toFixed(2)} ${(w - d).toFixed(2)},${h.toFixed(2)} ${d.toFixed(2)},${h.toFixed(2)} 0,${(h / 2).toFixed(2)}" ${attrs}/>`;
+    }
+    case 'octagon': {
+      const d = Math.min(w, h) * 0.29;
+      return `<polygon points="${d.toFixed(2)},0 ${(w - d).toFixed(2)},0 ${w.toFixed(2)},${d.toFixed(2)} ${w.toFixed(2)},${(h - d).toFixed(2)} ${(w - d).toFixed(2)},${h.toFixed(2)} ${d.toFixed(2)},${h.toFixed(2)} 0,${(h - d).toFixed(2)} 0,${d.toFixed(2)}" ${attrs}/>`;
+    }
+    case 'rightarrow': {
+      const hw = Math.min(w * 0.42, h * 0.65);
+      const si = h * 0.25;
+      return `<polygon points="0,${si.toFixed(2)} ${(w - hw).toFixed(2)},${si.toFixed(2)} ${(w - hw).toFixed(2)},0 ${w.toFixed(2)},${(h / 2).toFixed(2)} ${(w - hw).toFixed(2)},${h.toFixed(2)} ${(w - hw).toFixed(2)},${(h - si).toFixed(2)} 0,${(h - si).toFixed(2)}" ${attrs}/>`;
+    }
+    case 'leftarrow': {
+      const hw = Math.min(w * 0.42, h * 0.65);
+      const si = h * 0.25;
+      return `<polygon points="0,${(h / 2).toFixed(2)} ${hw.toFixed(2)},0 ${hw.toFixed(2)},${si.toFixed(2)} ${w.toFixed(2)},${si.toFixed(2)} ${w.toFixed(2)},${(h - si).toFixed(2)} ${hw.toFixed(2)},${(h - si).toFixed(2)} ${hw.toFixed(2)},${h.toFixed(2)}" ${attrs}/>`;
+    }
+    case 'uparrow': {
+      const hh = Math.min(h * 0.42, w * 0.65);
+      const si = w * 0.25;
+      return `<polygon points="${(w / 2).toFixed(2)},0 ${w.toFixed(2)},${hh.toFixed(2)} ${(w - si).toFixed(2)},${hh.toFixed(2)} ${(w - si).toFixed(2)},${h.toFixed(2)} ${si.toFixed(2)},${h.toFixed(2)} ${si.toFixed(2)},${hh.toFixed(2)} 0,${hh.toFixed(2)}" ${attrs}/>`;
+    }
+    case 'downarrow': {
+      const hh = Math.min(h * 0.42, w * 0.65);
+      const si = w * 0.25;
+      return `<polygon points="${si.toFixed(2)},0 ${(w - si).toFixed(2)},0 ${(w - si).toFixed(2)},${(h - hh).toFixed(2)} ${w.toFixed(2)},${(h - hh).toFixed(2)} ${(w / 2).toFixed(2)},${h.toFixed(2)} 0,${(h - hh).toFixed(2)} ${si.toFixed(2)},${(h - hh).toFixed(2)}" ${attrs}/>`;
+    }
+    case 'leftrightarrow': {
+      const hw = Math.min(w * 0.3, h * 0.55);
+      const si = h * 0.25;
+      return `<polygon points="0,${(h / 2).toFixed(2)} ${hw.toFixed(2)},0 ${hw.toFixed(2)},${si.toFixed(2)} ${(w - hw).toFixed(2)},${si.toFixed(2)} ${(w - hw).toFixed(2)},0 ${w.toFixed(2)},${(h / 2).toFixed(2)} ${(w - hw).toFixed(2)},${h.toFixed(2)} ${(w - hw).toFixed(2)},${(h - si).toFixed(2)} ${hw.toFixed(2)},${(h - si).toFixed(2)} ${hw.toFixed(2)},${h.toFixed(2)}" ${attrs}/>`;
+    }
+    case 'updownarrow': {
+      const hh = Math.min(h * 0.3, w * 0.55);
+      const si = w * 0.25;
+      return `<polygon points="${(w / 2).toFixed(2)},0 ${w.toFixed(2)},${hh.toFixed(2)} ${(w - si).toFixed(2)},${hh.toFixed(2)} ${(w - si).toFixed(2)},${(h - hh).toFixed(2)} ${w.toFixed(2)},${(h - hh).toFixed(2)} ${(w / 2).toFixed(2)},${h.toFixed(2)} 0,${(h - hh).toFixed(2)} ${si.toFixed(2)},${(h - hh).toFixed(2)} ${si.toFixed(2)},${hh.toFixed(2)} 0,${hh.toFixed(2)}" ${attrs}/>`;
+    }
+    default:
+      return `<rect x="0" y="0" width="${w.toFixed(2)}" height="${h.toFixed(2)}" ${attrs}/>`;
+  }
+}
+
+function renderPrintConnectorHtml(
+  item: SheetDrawingItem,
+  leftPx: number,
+  topPx: number,
+  widthPx: number,
+  heightPx: number,
+  zIndex: number,
+  scale: number,
+): string {
+  const geom = (item.shape?.prstGeom || 'straightConnector1').trim().toLowerCase();
+  const strokeHex = normalizePrintHex(item.shape?.strokeCss) ?? '#22252A';
+  const strokeW = Math.max(0.75, (item.shape?.strokeWidthPx ?? 1.5) * scale);
+  const pad = Math.max(4, strokeW * 2);
+  const svgW = Math.max(pad * 2, widthPx + pad * 2);
+  const svgH = Math.max(pad * 2, heightPx + pad * 2);
+  const transformCss = buildPrintTransformCss(
+    item.rotDeg ?? 0,
+    Boolean(item.flipH),
+    Boolean(item.flipV),
+  );
+
+  const x1 = pad;
+  const y1 = pad;
+  const x2 = pad + widthPx;
+  const y2 = pad + heightPx;
+
+  let shapeSvg: string;
+  if (geom === 'bentconnector2') {
+    shapeSvg = `<polyline points="${x1.toFixed(2)},${y1.toFixed(2)} ${x2.toFixed(2)},${y1.toFixed(2)} ${x2.toFixed(2)},${y2.toFixed(2)}" fill="none" stroke="${strokeHex}" stroke-width="${strokeW.toFixed(2)}" stroke-linecap="round" stroke-linejoin="round"/>`;
+  } else if (geom.startsWith('bentconnector')) {
+    if (widthPx >= heightPx) {
+      const mx = (x1 + x2) / 2;
+      shapeSvg = `<polyline points="${x1.toFixed(2)},${y1.toFixed(2)} ${mx.toFixed(2)},${y1.toFixed(2)} ${mx.toFixed(2)},${y2.toFixed(2)} ${x2.toFixed(2)},${y2.toFixed(2)}" fill="none" stroke="${strokeHex}" stroke-width="${strokeW.toFixed(2)}" stroke-linecap="round" stroke-linejoin="round"/>`;
+    } else {
+      const my = (y1 + y2) / 2;
+      shapeSvg = `<polyline points="${x1.toFixed(2)},${y1.toFixed(2)} ${x1.toFixed(2)},${my.toFixed(2)} ${x2.toFixed(2)},${my.toFixed(2)} ${x2.toFixed(2)},${y2.toFixed(2)}" fill="none" stroke="${strokeHex}" stroke-width="${strokeW.toFixed(2)}" stroke-linecap="round" stroke-linejoin="round"/>`;
+    }
+  } else if (geom.startsWith('curvedconnector')) {
+    const mx = (x1 + x2) / 2;
+    const my = (y1 + y2) / 2;
+    shapeSvg = `<path d="M ${x1.toFixed(2)} ${y1.toFixed(2)} Q ${mx.toFixed(2)} ${y1.toFixed(2)} ${mx.toFixed(2)} ${my.toFixed(2)} Q ${mx.toFixed(2)} ${y2.toFixed(2)} ${x2.toFixed(2)} ${y2.toFixed(2)}" fill="none" stroke="${strokeHex}" stroke-width="${strokeW.toFixed(2)}" stroke-linecap="round" stroke-linejoin="round"/>`;
+  } else {
+    shapeSvg = `<line x1="${x1.toFixed(2)}" y1="${y1.toFixed(2)}" x2="${x2.toFixed(2)}" y2="${y2.toFixed(2)}" stroke="${strokeHex}" stroke-width="${strokeW.toFixed(2)}" stroke-linecap="round"/>`;
+  }
+
+  return (
+    `<div class="rs-print-drawing rs-print-connector" data-drawing-id="${item.id}" ` +
+    `style="position:absolute;left:${(leftPx - pad).toFixed(2)}px;top:${(topPx - pad).toFixed(2)}px;width:${svgW.toFixed(2)}px;height:${svgH.toFixed(2)}px;z-index:${zIndex};${transformCss}">` +
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${svgW.toFixed(2)}" height="${svgH.toFixed(2)}" viewBox="0 0 ${svgW.toFixed(2)} ${svgH.toFixed(2)}" style="display:block;overflow:visible;">${shapeSvg}</svg>` +
+    `</div>`
+  );
+}
+
+function renderPrintShapeHtml(
+  item: SheetDrawingItem,
+  shape: SheetDrawingShape,
+  leftPx: number,
+  topPx: number,
+  widthPx: number,
+  heightPx: number,
+  zIndex: number,
+  scale: number,
+): string {
+  const geom = (shape.prstGeom || 'rect').trim().toLowerCase();
+  if (geom === 'line' || geom === 'straightconnector1') {
+    return renderPrintConnectorHtml(item, leftPx, topPx, widthPx, heightPx, zIndex, scale);
+  }
+  const hasText = Boolean(shape.text && shape.text.length > 0);
+  if (!isSupportedShapeGeometry(geom) && !hasText && !shape.fillCss && !shape.strokeCss) {
+    return renderPrintPlaceholderHtml(
+      item,
+      leftPx,
+      topPx,
+      widthPx,
+      heightPx,
+      zIndex,
+      null,
+      item.label ?? shape.prstGeom,
+      scale,
+    );
+  }
+
+  const fillHex = normalizePrintHex(shape.fillCss) ?? 'none';
+  const strokeHex = normalizePrintHex(shape.strokeCss) ?? 'none';
+  const strokeW = strokeHex !== 'none' ? Math.max(0.75, (shape.strokeWidthPx ?? 1) * scale) : 0;
+
+  let textColor = normalizePrintHex(shape.fontCss);
+  if (!textColor) {
+    if (fillHex !== 'none') {
+      try {
+        textColor = relativeLuminance(cssColorToArgb(fillHex)) > 0.36 ? '#22252A' : '#FFFFFF';
+      } catch {
+        textColor = '#22252A';
+      }
+    } else {
+      textColor = '#22252A';
+    }
+  }
+
+  const rotCss = buildPrintTransformCss(item.rotDeg ?? 0, false, false);
+  const flipParts: string[] = [];
+  if (item.flipH || item.flipV) {
+    flipParts.push(
+      `translate(${(widthPx / 2).toFixed(2)} ${(heightPx / 2).toFixed(2)}) scale(${item.flipH ? -1 : 1} ${item.flipV ? -1 : 1}) translate(${(-widthPx / 2).toFixed(2)} ${(-heightPx / 2).toFixed(2)})`,
+    );
+  }
+  const primitive = buildPrintShapeSvgPrimitive(geom, widthPx, heightPx, fillHex, strokeHex, strokeW);
+  const svgBody =
+    flipParts.length > 0 ? `<g transform="${flipParts.join(' ')}">${primitive}</g>` : primitive;
+
+  let textHtml = '';
+  if (hasText) {
+    const isTextBox = geom === 'textbox';
+    const hAlign = shape.hAlign ?? (isTextBox ? 'left' : 'center');
+    const vAlign = shape.vAlign ?? (isTextBox ? 'top' : 'middle');
+    const justify =
+      hAlign === 'center' ? 'center' : hAlign === 'right' ? 'flex-end' : 'flex-start';
+    const alignItems =
+      vAlign === 'top' ? 'flex-start' : vAlign === 'bottom' ? 'flex-end' : 'center';
+    const fontPt = (shape.fontSizePt ?? 11) * scale;
+    const fontPx = Math.max(7, Math.round(((fontPt * 96) / 72) * 100) / 100);
+    const padX = Math.max(2, Math.min(6 * scale, widthPx * 0.08));
+    const padY = Math.max(1, Math.min(4 * scale, heightPx * 0.08));
+    textHtml =
+      `<div class="rs-print-shape-text" style="position:absolute;inset:0;display:flex;justify-content:${justify};align-items:${alignItems};` +
+      `padding:${padY.toFixed(1)}px ${padX.toFixed(1)}px;color:${textColor};font-size:${fontPx}px;font-weight:${shape.bold ? 700 : 400};` +
+      `line-height:1.45;text-align:${hAlign};white-space:pre-wrap;overflow-wrap:break-word;overflow:hidden;">` +
+      `<span>${escapeHtml(shape.text)}</span></div>`;
+  }
+
+  return (
+    `<div class="rs-print-drawing rs-print-shape" data-drawing-id="${item.id}" data-shape-geom="${escapeHtml(geom)}" ` +
+    `style="position:absolute;left:${leftPx.toFixed(2)}px;top:${topPx.toFixed(2)}px;width:${widthPx.toFixed(2)}px;height:${heightPx.toFixed(2)}px;z-index:${zIndex};${rotCss}">` +
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${widthPx.toFixed(2)}" height="${heightPx.toFixed(2)}" viewBox="0 0 ${widthPx.toFixed(2)} ${heightPx.toFixed(2)}" style="position:absolute;inset:0;display:block;overflow:visible;">${svgBody}</svg>` +
+    textHtml +
+    `</div>`
+  );
+}
+
+function renderPrintDrawingItemHtml(
+  item: SheetDrawingItem,
+  band: PrintDrawingBand,
+  scale: number,
+  zIndex: number,
+  getMediaAsset: ((mediaId: number) => MediaAsset | null) | undefined,
+  mediaUriCache: Map<number, { readonly dataUri: string | null; readonly mime: string }>,
+): string {
+  const leftPx = (item.xPx - band.contentX1) * scale;
+  const topPx = (item.yPx - band.contentY1) * scale;
+  const widthPx = item.wPx * scale;
+  const heightPx = item.hPx * scale;
+
+  if (item.kind === 'connector') {
+    return renderPrintConnectorHtml(item, leftPx, topPx, widthPx, heightPx, zIndex, scale);
+  }
+  if (item.kind === 'placeholder') {
+    return renderPrintPlaceholderHtml(
+      item,
+      leftPx,
+      topPx,
+      widthPx,
+      heightPx,
+      zIndex,
+      item.mime,
+      item.label,
+      scale,
+    );
+  }
+  if (item.kind === 'shape') {
+    if (!item.shape) {
+      return renderPrintPlaceholderHtml(
+        item,
+        leftPx,
+        topPx,
+        widthPx,
+        heightPx,
+        zIndex,
+        null,
+        item.label ?? 'Shape',
+        scale,
+      );
+    }
+    return renderPrintShapeHtml(item, item.shape, leftPx, topPx, widthPx, heightPx, zIndex, scale);
+  }
+
+  // kind === 'picture'
+  if (isExplicitlyUnsupportedMime(item.mime) || item.mediaId === undefined) {
+    return renderPrintPlaceholderHtml(
+      item,
+      leftPx,
+      topPx,
+      widthPx,
+      heightPx,
+      zIndex,
+      item.mime,
+      item.label,
+      scale,
+    );
+  }
+
+  let cached = mediaUriCache.get(item.mediaId);
+  if (!cached) {
+    const asset = getMediaAsset?.(item.mediaId) ?? null;
+    if (!asset || asset.bytes.byteLength === 0) {
+      cached = { dataUri: null, mime: item.mime ?? 'image/unknown' };
+    } else {
+      const rawMime = asset.mime?.trim() || item.mime?.trim() || '';
+      const effectiveMime =
+        rawMime && rawMime !== 'application/octet-stream' ? rawMime : sniffImageMime(asset.bytes);
+      if (isBrowserSupportedImageMime(effectiveMime)) {
+        cached = {
+          dataUri: `data:${effectiveMime};base64,${bytesToBase64(asset.bytes)}`,
+          mime: effectiveMime,
+        };
+      } else {
+        cached = { dataUri: null, mime: effectiveMime };
+      }
+    }
+    mediaUriCache.set(item.mediaId, cached);
+  }
+
+  if (!cached.dataUri) {
+    return renderPrintPlaceholderHtml(
+      item,
+      leftPx,
+      topPx,
+      widthPx,
+      heightPx,
+      zIndex,
+      cached.mime,
+      item.label,
+      scale,
+    );
+  }
+
+  const transformCss = buildPrintTransformCss(
+    item.rotDeg ?? 0,
+    Boolean(item.flipH),
+    Boolean(item.flipV),
+  );
+  const imgStyle = buildPrintPictureImgStyle(item.crop);
+  return (
+    `<div class="rs-print-drawing rs-print-picture" data-drawing-id="${item.id}" data-media-id="${item.mediaId}" ` +
+    `style="position:absolute;left:${leftPx.toFixed(2)}px;top:${topPx.toFixed(2)}px;width:${widthPx.toFixed(2)}px;height:${heightPx.toFixed(2)}px;z-index:${zIndex};overflow:hidden;${transformCss}">` +
+    `<img src="${cached.dataUri}" alt="${escapeHtml(item.label ?? '')}" style="${imgStyle}"/>` +
+    `</div>`
+  );
+}
+
+function renderPageDrawingsOverlayHtml(
+  drawings: readonly SheetDrawingItem[],
+  page: PrintPageSlice,
+  showHeadings: boolean,
+  rowOffsets: readonly number[],
+  rowSizes: readonly number[],
+  colOffsets: readonly number[],
+  colSizes: readonly number[],
+  getMediaAsset: ((mediaId: number) => MediaAsset | null) | undefined,
+  mediaUriCache: Map<number, { readonly dataUri: string | null; readonly mime: string }>,
+): string {
+  if (drawings.length === 0) return '';
+
+  const spanOf = (
+    indices: readonly number[],
+    offsets: readonly number[],
+    sizes: readonly number[],
+  ): { readonly start: number; readonly end: number; readonly total: number } | null => {
+    if (indices.length === 0) return null;
+    const first = indices[0]!;
+    const last = indices[indices.length - 1]!;
+    const start = offsets[first] ?? 0;
+    const end = (offsets[last] ?? 0) + (sizes[last] ?? 0);
+    let total = 0;
+    for (const idx of indices) total += sizes[idx] ?? 0;
+    return { start, end, total };
+  };
+
+  const repX = spanOf(page.repeatedCols, colOffsets, colSizes);
+  const bodyX = spanOf(page.bodyCols, colOffsets, colSizes);
+  const repY = spanOf(page.repeatedRows, rowOffsets, rowSizes);
+  const bodyY = spanOf(page.bodyRows, rowOffsets, rowSizes);
+
+  const headW = showHeadings ? PRINT_ROW_HEADING_WIDTH_PX * page.scale : 0;
+  const headH = showHeadings ? PRINT_COL_HEADING_HEIGHT_PX * page.scale : 0;
+  const repW = repX ? repX.total * page.scale : 0;
+  const repH = repY ? repY.total * page.scale : 0;
+
+  const maxRepCol =
+    page.repeatedCols.length > 0 ? page.repeatedCols[page.repeatedCols.length - 1]! : -1;
+  const maxRepRow =
+    page.repeatedRows.length > 0 ? page.repeatedRows[page.repeatedRows.length - 1]! : -1;
+
+  const bands: PrintDrawingBand[] = [];
+  if (repX && repY) {
+    bands.push({
+      leftPx: headW,
+      topPx: headH,
+      widthPx: repW,
+      heightPx: repH,
+      contentX1: repX.start,
+      contentY1: repY.start,
+      contentX2: repX.end,
+      contentY2: repY.end,
+      isRepeatedX: true,
+      isRepeatedY: true,
+      maxRepeatedCol: maxRepCol,
+      maxRepeatedRow: maxRepRow,
+    });
+  }
+  if (bodyX && repY) {
+    bands.push({
+      leftPx: headW + repW,
+      topPx: headH,
+      widthPx: bodyX.total * page.scale,
+      heightPx: repH,
+      contentX1: bodyX.start,
+      contentY1: repY.start,
+      contentX2: bodyX.end,
+      contentY2: repY.end,
+      isRepeatedX: false,
+      isRepeatedY: true,
+      maxRepeatedCol: maxRepCol,
+      maxRepeatedRow: maxRepRow,
+    });
+  }
+  if (repX && bodyY) {
+    bands.push({
+      leftPx: headW,
+      topPx: headH + repH,
+      widthPx: repW,
+      heightPx: bodyY.total * page.scale,
+      contentX1: repX.start,
+      contentY1: bodyY.start,
+      contentX2: repX.end,
+      contentY2: bodyY.end,
+      isRepeatedX: true,
+      isRepeatedY: false,
+      maxRepeatedCol: maxRepCol,
+      maxRepeatedRow: maxRepRow,
+    });
+  }
+  if (bodyX && bodyY) {
+    bands.push({
+      leftPx: headW + repW,
+      topPx: headH + repH,
+      widthPx: bodyX.total * page.scale,
+      heightPx: bodyY.total * page.scale,
+      contentX1: bodyX.start,
+      contentY1: bodyY.start,
+      contentX2: bodyX.end,
+      contentY2: bodyY.end,
+      isRepeatedX: false,
+      isRepeatedY: false,
+      maxRepeatedCol: maxRepCol,
+      maxRepeatedRow: maxRepRow,
+    });
+  }
+
+  const bandBlocks: string[] = [];
+  for (const band of bands) {
+    if (band.widthPx <= 0 || band.heightPx <= 0) continue;
+    const itemBlocks: string[] = [];
+    for (let i = 0; i < drawings.length; i++) {
+      const item = drawings[i]!;
+      if (item.hidden) continue;
+      if (
+        band.isRepeatedY &&
+        item.yPx >= band.contentY2 &&
+        item.fromRow > band.maxRepeatedRow
+      ) {
+        continue;
+      }
+      if (
+        !band.isRepeatedY &&
+        band.maxRepeatedRow >= 0 &&
+        item.yPx + item.hPx <= band.contentY1 &&
+        (item.toRow ?? item.fromRow) <= band.maxRepeatedRow
+      ) {
+        continue;
+      }
+      if (
+        band.isRepeatedX &&
+        item.xPx >= band.contentX2 &&
+        item.fromCol > band.maxRepeatedCol
+      ) {
+        continue;
+      }
+      if (
+        !band.isRepeatedX &&
+        band.maxRepeatedCol >= 0 &&
+        item.xPx + item.wPx <= band.contentX1 &&
+        (item.toCol ?? item.fromCol) <= band.maxRepeatedCol
+      ) {
+        continue;
+      }
+      if (item.kind === 'connector') {
+        if (item.wPx <= 0 && item.hPx <= 0) continue;
+      } else if (item.wPx <= 0 || item.hPx <= 0) {
+        continue;
+      }
+      const pad = item.kind === 'connector' ? Math.max(4, (item.shape?.strokeWidthPx ?? 2) * 2) : 0;
+      const aabb = computeRotatedAabb(item.xPx, item.yPx, item.wPx, item.hPx, item.rotDeg ?? 0);
+      if (
+        aabb.x2 + pad <= band.contentX1 ||
+        aabb.x1 - pad >= band.contentX2 ||
+        aabb.y2 + pad <= band.contentY1 ||
+        aabb.y1 - pad >= band.contentY2
+      ) {
+        continue;
+      }
+      itemBlocks.push(
+        renderPrintDrawingItemHtml(item, band, page.scale, i + 1, getMediaAsset, mediaUriCache),
+      );
+    }
+    if (itemBlocks.length > 0) {
+      bandBlocks.push(
+        `<div class="rs-print-drawings" style="position:absolute;left:${band.leftPx.toFixed(2)}px;top:${band.topPx.toFixed(2)}px;width:${band.widthPx.toFixed(2)}px;height:${band.heightPx.toFixed(2)}px;overflow:hidden;pointer-events:none;">` +
+          itemBlocks.join('') +
+          `</div>`,
+      );
+    }
+  }
+  return bandBlocks.join('');
 }
 
 function renderVectorCheckboxSvg(checked: boolean, scale: number): string {
@@ -541,6 +1206,30 @@ export function generatePrintDocumentHtml(
   const dateText = options.printDateText ?? new Date().toISOString().slice(0, 10);
 
   const normalizedMerges = snapshot.merges.map((m) => normalizeRange(m));
+  const sortedDrawings =
+    snapshot.drawings && snapshot.drawings.length > 0
+      ? sortDrawingsByZOrder(snapshot.drawings)
+      : [];
+  const mediaUriCache = new Map<number, { readonly dataUri: string | null; readonly mime: string }>();
+
+  let maxPageRow = snapshot.usedEndRow;
+  let maxPageCol = snapshot.usedEndCol;
+  if (sortedDrawings.length > 0) {
+    for (const p of pages) {
+      for (const r of p.repeatedRows) if (r > maxPageRow) maxPageRow = r;
+      for (const r of p.bodyRows) if (r > maxPageRow) maxPageRow = r;
+      for (const c of p.repeatedCols) if (c > maxPageCol) maxPageCol = c;
+      for (const c of p.bodyCols) if (c > maxPageCol) maxPageCol = c;
+    }
+  }
+  const rowAxisLookup =
+    sortedDrawings.length > 0
+      ? buildAxisContentOffsetLookup(snapshot.rowHeightsPx, snapshot.hiddenRows, maxPageRow, 30)
+      : null;
+  const colAxisLookup =
+    sortedDrawings.length > 0
+      ? buildAxisContentOffsetLookup(snapshot.colWidthsPx, snapshot.hiddenCols, maxPageCol, 120)
+      : null;
 
   const pageBlocks: string[] = pages.map((page, pageIdx) => {
     const isLastPage = pageIdx === pages.length - 1;
@@ -672,12 +1361,32 @@ export function generatePrintDocumentHtml(
       ? 'break-after:auto;page-break-after:auto;'
       : 'break-after:page;page-break-after:always;';
 
+    const drawingsOverlayHtml =
+      sortedDrawings.length > 0 && rowAxisLookup && colAxisLookup
+        ? renderPageDrawingsOverlayHtml(
+            sortedDrawings,
+            page,
+            setup.showHeadings,
+            rowAxisLookup.offsets,
+            rowAxisLookup.sizesOut,
+            colAxisLookup.offsets,
+            colAxisLookup.sizesOut,
+            snapshot.getMediaAsset,
+            mediaUriCache,
+          )
+        : '';
+
+    const tableHtml = `<table class="rs-print-table"><colgroup>${colGroupTags.join('')}</colgroup><tbody>${trBlocks.join('')}</tbody></table>`;
+    const bodyInnerHtml = drawingsOverlayHtml
+      ? `<div class="rs-print-sheet-wrap" style="position:relative;display:inline-block;width:${page.contentWidthPx.toFixed(2)}px;height:${page.contentHeightPx.toFixed(2)}px;">${tableHtml}${drawingsOverlayHtml}</div>`
+      : tableHtml;
+
     return (
       `<section class="rs-print-page" data-page="${page.pageNumber}" style="width:${paperWidthMm}mm;min-height:${paperHeightMm}mm;padding:${setup.marginsMm.top}mm ${setup.marginsMm.right}mm ${setup.marginsMm.bottom}mm ${setup.marginsMm.left}mm;${breakCss}">` +
       (headerText
         ? `<header class="rs-print-hf rs-print-header">${escapeHtml(headerText)}</header>`
         : '') +
-      `<div class="rs-print-body"><table class="rs-print-table"><colgroup>${colGroupTags.join('')}</colgroup><tbody>${trBlocks.join('')}</tbody></table></div>` +
+      `<div class="rs-print-body">${bodyInnerHtml}</div>` +
       (footerText
         ? `<footer class="rs-print-hf rs-print-footer rs-tabular-nums">${escapeHtml(footerText)}</footer>`
         : '') +

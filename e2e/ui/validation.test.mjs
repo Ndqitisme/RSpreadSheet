@@ -76,7 +76,7 @@ test('a list: pick with the mouse and the keyboard, other entries are refused, s
   await s.reopen();
   await s.click(3, 1);
   await arrow(s).click();
-  assert.deepEqual(await list(s).locator('option').allTextContents(), ['Giỏi', 'Khá', '1,5']);
+  assert.deepEqual(await list(s).locator('[role="option"]').allTextContents(), ['Giỏi', 'Khá', '1,5']);
   await s.keys.press('Escape');
   await s.click(4, 1);
   assert.equal(await arrow(s).isVisible(), false);
@@ -101,7 +101,7 @@ test('a list from a range follows its cells and inserted rows', async (t) => {
   await s.call('setCellInput', 0, 1, 0, 'Sa Pa');
   await s.click(0, 2);
   await s.keys.press('Alt+ArrowDown');
-  assert.deepEqual(await list(s).locator('option').allTextContents(), ['Hà Nội', 'Sa Pa', 'Vinh', 'Đà Nẵng']);
+  assert.deepEqual(await list(s).locator('[role="option"]').allTextContents(), ['Hà Nội', 'Sa Pa', 'Vinh', 'Đà Nẵng']);
   await s.keys.press('Escape');
   await openDialog(s);
   assert.equal(await field(s, 'Nguồn').inputValue(), '=$A$1:$A$4');
@@ -259,5 +259,7 @@ test('read-only: no command, no arrow, no list', async (t) => {
   assert.equal(await arrow(s).isVisible(), false);
   await s.keys.press('Alt+ArrowDown');
   assert.equal(await list(s).count(), 0);
-  assert.equal(await s.host.getByRole('button', { name: 'Dữ liệu', exact: true }).isEnabled(), false);
+  await s.tool('Dữ liệu').click();
+  assert.equal(await s.host.getByRole('menuitem', { name: /Xác thực dữ liệu/ }).count(), 0);
+  await s.keys.press('Escape');
 });

@@ -18,8 +18,22 @@ import {
   type CanvasThemeTokens,
   type IconName,
 } from '@rspreadsheet/theme';
-import type { FunctionAutocompleteEntry, PluginRegistry } from '@rspreadsheet/plugin-sdk';
 import type { SupportedLocaleId } from './clipboard.js';
+import {
+  BUILTIN_FORMULA_CATALOG,
+  extractFormulaFunctionPrefix,
+  getFormulaParameterHint,
+  parseActiveFormulaCall,
+  queryFormulaAutocomplete,
+} from './formula-catalog.js';
+
+export {
+  BUILTIN_FORMULA_CATALOG,
+  extractFormulaFunctionPrefix,
+  getFormulaParameterHint,
+  parseActiveFormulaCall,
+  queryFormulaAutocomplete,
+};
 
 /* ============================================================================
  * 1. Industrial Bilingual UI Copy (`vi-VN` & `en-US`)
@@ -79,6 +93,7 @@ export interface ChromeMessages {
   readonly noFilterMatch: string;
   readonly quickSum: string;
   readonly findReplace: string;
+  readonly findOnly: string;
   readonly findPlaceholder: string;
   readonly replacePlaceholder: string;
   readonly replaceOne: string;
@@ -102,6 +117,8 @@ export interface ChromeMessages {
   readonly copy: string;
   readonly cut: string;
   readonly paste: string;
+  readonly copyFailed: string;
+  readonly pasteBlockedHttp: string;
   readonly insertRowAbove: string;
   readonly deleteRow: string;
   readonly insertColLeft: string;
@@ -109,8 +126,14 @@ export interface ChromeMessages {
   readonly clearContents: string;
   readonly toggleCheckbox: string;
   readonly statusCount: string;
+  readonly statusNumericCount: string;
   readonly statusSum: string;
   readonly statusAvg: string;
+  readonly statusAvgShort: string;
+  readonly statusMin: string;
+  readonly statusMax: string;
+  readonly copiedStat: string;
+  readonly copyStatTooltip: string;
   readonly syncOffline: string;
   readonly syncConnecting: string;
   readonly syncConnected: string;
@@ -119,6 +142,7 @@ export interface ChromeMessages {
   readonly dataMenu: string;
   readonly insertMenu: string;
   readonly formatMenu: string;
+  readonly viewMenu: string;
   readonly applyOk: string;
   readonly close: string;
   readonly printTitle: string;
@@ -149,6 +173,11 @@ export interface ChromeMessages {
   readonly editError: string;
   readonly openCellList: string;
   readonly emptyCellList: string;
+  readonly searchCellList: string;
+  readonly noCellListMatch: string;
+  readonly filterViewBanner: string;
+  readonly filterViewHidden: string;
+  readonly exitFilterView: string;
   readonly syncRejected: string;
   readonly syncFailed: string;
   readonly lanReplaceNotice: string;
@@ -208,6 +237,7 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
   noFilterMatch: 'Không có giá trị khớp. Xóa từ khóa để hiển thị toàn bộ danh sách.',
   quickSum: 'Chèn hàm SUM',
   findReplace: 'Tìm và thay thế (Ctrl+F)',
+  findOnly: 'Tìm kiếm',
   findPlaceholder: 'Nhập nội dung cần tìm',
   replacePlaceholder: 'Nhập nội dung thay thế',
   replaceOne: 'Thay thế',
@@ -231,6 +261,8 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
   copy: 'Sao chép',
   cut: 'Cắt',
   paste: 'Dán',
+  copyFailed: 'Không thể sao chép vào bảng nhớ tạm. Hãy bấm Ctrl+C.',
+  pasteBlockedHttp: 'Trình duyệt chặn dán từ menu trên HTTP — hãy bấm Ctrl+V.',
   insertRowAbove: 'Chèn dòng phía trên',
   deleteRow: 'Xóa dòng đang chọn',
   insertColLeft: 'Chèn cột bên trái',
@@ -238,8 +270,14 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
   clearContents: 'Xóa nội dung ô',
   toggleCheckbox: 'Bật hoặc tắt hộp kiểm',
   statusCount: 'Đếm',
+  statusNumericCount: 'Đếm số',
   statusSum: 'Tổng',
   statusAvg: 'Trung bình',
+  statusAvgShort: 'TB',
+  statusMin: 'Min',
+  statusMax: 'Max',
+  copiedStat: 'Đã sao chép {0}: {1}',
+  copyStatTooltip: 'Bấm để sao chép {0}',
   syncOffline: 'Đơn lẻ',
   syncConnecting: 'Đang kết nối LAN',
   syncConnected: 'Đã đồng bộ LAN',
@@ -248,6 +286,7 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
   dataMenu: 'Dữ liệu',
   insertMenu: 'Chèn',
   formatMenu: 'Định dạng',
+  viewMenu: 'Hiển thị',
   applyOk: 'OK',
   close: 'Đóng',
   printTitle: 'Thiết lập trang và xem trước bản in',
@@ -283,6 +322,11 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
   editError: 'Không thực hiện được thao tác.',
   openCellList: 'Mở danh sách giá trị',
   emptyCellList: 'Danh sách nguồn không có giá trị',
+  searchCellList: 'Tìm giá trị…',
+  noCellListMatch: 'Không có giá trị khớp.',
+  filterViewBanner: 'Chế độ xem bộ lọc: {0}',
+  filterViewHidden: 'ẩn {0} dòng',
+  exitFilterView: 'Thoát chế độ xem',
   syncRejected: 'Máy chủ từ chối thay đổi. Kiểm tra quyền chỉnh sửa, sau đó kết nối lại phiên.',
   syncFailed: 'Không đồng bộ được với phòng. Kiểm tra ngày giờ của máy, sau đó kết nối lại phiên.',
   lanReplaceNotice:
@@ -343,6 +387,7 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
   noFilterMatch: 'No matching values. Clear the search box to show all entries.',
   quickSum: 'Insert SUM',
   findReplace: 'Find and Replace (Ctrl+F)',
+  findOnly: 'Find',
   findPlaceholder: 'Find text',
   replacePlaceholder: 'Replace with',
   replaceOne: 'Replace',
@@ -366,6 +411,8 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
   copy: 'Copy',
   cut: 'Cut',
   paste: 'Paste',
+  copyFailed: 'Could not copy to clipboard — press Ctrl+C.',
+  pasteBlockedHttp: 'Browser blocked menu paste — press Ctrl+V.',
   insertRowAbove: 'Insert Row Above',
   deleteRow: 'Delete Selected Rows',
   insertColLeft: 'Insert Column Left',
@@ -373,8 +420,14 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
   clearContents: 'Clear Cell Contents',
   toggleCheckbox: 'Toggle Checkbox',
   statusCount: 'Count',
+  statusNumericCount: 'Count numbers',
   statusSum: 'Sum',
   statusAvg: 'Average',
+  statusAvgShort: 'Avg',
+  statusMin: 'Min',
+  statusMax: 'Max',
+  copiedStat: 'Copied {0}: {1}',
+  copyStatTooltip: 'Click to copy {0}',
   syncOffline: 'Local',
   syncConnecting: 'Connecting LAN',
   syncConnected: 'LAN Synced',
@@ -383,6 +436,7 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
   dataMenu: 'Data',
   insertMenu: 'Insert',
   formatMenu: 'Format',
+  viewMenu: 'View',
   applyOk: 'OK',
   close: 'Close',
   printTitle: 'Page Setup & Print Preview',
@@ -418,14 +472,172 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
   editError: 'The action could not be completed.',
   openCellList: 'Open the list of values',
   emptyCellList: 'The source of the list has no values',
+  searchCellList: 'Search values…',
+  noCellListMatch: 'No matching values.',
+  filterViewBanner: 'Filter view: {0}',
+  filterViewHidden: '{0} rows hidden',
+  exitFilterView: 'Exit view',
   syncRejected: 'The server rejected the change. Check your edit permission, then connect again.',
   syncFailed: 'Changes cannot be synchronized with the room. Check the date and time of this computer, then connect again.',
   lanReplaceNotice:
     'The workbook of the room replaces the open workbook. Save the file before clicking "Connect Session".',
 });
 
+export const ZH_CN_MESSAGES: ChromeMessages = Object.freeze({
+  undo: '撤销 (Ctrl+Z)',
+  redo: '重做 (Ctrl+Y)',
+  formatPainter: '格式刷（双击可多次应用）',
+  fontFamily: '字体',
+  fontSize: '字号',
+  bold: '加粗 (Ctrl+B)',
+  italic: '倾斜 (Ctrl+I)',
+  underline: '下划线 (Ctrl+U)',
+  strikethrough: '删除线',
+  alignLeft: '左对齐',
+  alignCenter: '居中对齐',
+  alignRight: '右对齐',
+  wrapText: '自动换行',
+  mergeCells: '合并或取消合并单元格',
+  borders: '单元格边框',
+  borderAll: '所有框线',
+  borderOuter: '外侧框线',
+  borderBottom: '下框线',
+  borderNone: '无框线',
+  fillColor: '填充颜色',
+  textColor: '字体颜色',
+  clearColor: '默认',
+  numberFormat: '数字格式',
+  fmtGeneral: '常规',
+  fmtNumber: '数值 (1,234.56)',
+  fmtPercent: '百分比 (0.0%)',
+  fmtCurrency: '货币 (¥1,234)',
+  fmtDate: '日期 (yyyy/m/d)',
+  fmtText: '纯文本 (@)',
+  fmtCheckbox: '复选框',
+  freezePanes: '冻结窗格',
+  freezeNone: '取消冻结窗格',
+  freezeTopRow: '冻结首行',
+  freezeFirstCol: '冻结首列',
+  freezeAtCell: '冻结当前单元格',
+  filter: '开启或关闭筛选',
+  filterDialogLabel: '列筛选',
+  filterByColor: '按颜色筛选',
+  filterByFillColor: '按单元格颜色筛选',
+  filterByFontColor: '按字体颜色筛选',
+  filterNoFill: '无填充',
+  filterAutoFont: '自动字体颜色',
+  clearFilterSearch: '清除搜索',
+  filterTruncated: '当前显示 {0} / {1} 项，输入关键字以缩小范围。',
+  sortAsc: '升序 A → Z',
+  sortDesc: '降序 Z → A',
+  clearFilter: '清除列筛选',
+  filterSearchPlaceholder: '输入筛选内容',
+  selectAll: '全选',
+  blankValue: '（空白）',
+  noFilterMatch: '无匹配项。清除搜索框以显示全部内容。',
+  quickSum: '插入求和公式 SUM',
+  findReplace: '查找和替换 (Ctrl+F)',
+  findOnly: '查找',
+  findPlaceholder: '输入查找内容',
+  replacePlaceholder: '替换为',
+  replaceOne: '替换',
+  replaceAll: '全部替换',
+  importFile: '打开 CSV / XLS / XLSX 文件',
+  exportXlsx: '导出 XLSX',
+  exportCsv: '导出 CSV',
+  printPdf: '打印预览与导出 PDF (Ctrl+P)',
+  shareLan: '局域网协作',
+  toggleTheme: '切换浅色 / 深色主题',
+  nameBoxLabel: '选区地址',
+  cellEditorLabel: '电子表格单元格编辑器',
+  zoomLabel: '缩放',
+  emptySelection: '空',
+  formulaPlaceholder: '输入数值或以 = 开头的公式',
+  addSheet: '新建工作表',
+  allSheets: '全部工作表',
+  renameSheet: '重命名工作表',
+  deleteSheet: '删除工作表',
+  confirmDeleteSheet: '删除此工作表及其全部数据？',
+  copy: '复制',
+  cut: '剪切',
+  paste: '粘贴',
+  copyFailed: '无法复制到剪贴板，请按 Ctrl+C。',
+  pasteBlockedHttp: '浏览器阻止菜单粘贴，请按 Ctrl+V。',
+  insertRowAbove: '在上方插入行',
+  deleteRow: '删除所选行',
+  insertColLeft: '在左侧插入列',
+  deleteCol: '删除所选列',
+  clearContents: '清除单元格内容',
+  toggleCheckbox: '切换复选框',
+  statusCount: '计数',
+  statusNumericCount: '数值计数',
+  statusSum: '求和',
+  statusAvg: '平均值',
+  statusAvgShort: '平均值',
+  statusMin: '最小值',
+  statusMax: '最大值',
+  copiedStat: '已复制{0}：{1}',
+  copyStatTooltip: '点击复制{0}',
+  syncOffline: '本地',
+  syncConnecting: '正在连接局域网',
+  syncConnected: '局域网已同步',
+  syncError: '局域网同步异常',
+  cancel: '取消',
+  dataMenu: '数据',
+  insertMenu: '插入',
+  formatMenu: '格式',
+  viewMenu: '视图',
+  applyOk: '确定',
+  close: '关闭',
+  printTitle: '页面设置与打印预览',
+  paperSize: '纸张大小',
+  orientation: '纸张方向',
+  portrait: '纵向',
+  landscape: '横向',
+  fitMode: '页面缩放',
+  fitColumns: '将所有列调整为一页',
+  fitSheet: '将工作表调整为一页',
+  actualSize: '实际大小 (100%)',
+  repeatRows: '重复标题行',
+  showGridlines: '打印网格线',
+  printNow: '打印 / 另存为 PDF',
+  pageIndicator: '第 {0} 页 / 共 {1} 页',
+  lanTitle: '局域网实时协作会话',
+  lanEndpoint: '局域网 WebSocket 地址',
+  lanRoom: '房间号',
+  lanPin: '6 位 PIN 码',
+  lanDisplayName: '显示名称',
+  lanConnect: '连接会话',
+  lanDisconnect: '断开连接',
+  importError:
+    '无法打开文件。请检查文件格式（.csv、.xls、.xlsx），或另存为 .xlsx 后重新打开。',
+  exportError:
+    '无法导出文件。请检查表格引擎状态后重试。',
+  lanConnectError:
+    '无法连接局域网会话。请检查地址、房间号与 PIN 码，然后点击“连接会话”。',
+  lanAdapterMissing:
+    '局域网同步模块（@rspreadsheet/collab）未加载。请先注册同步适配器再点击“连接会话”。',
+  pluginActionError:
+    '插件命令执行失败。请检查插件配置后重试。',
+  editError: '操作未能完成。',
+  openCellList: '打开值列表',
+  emptyCellList: '列表来源无可用值',
+  searchCellList: '搜索值…',
+  noCellListMatch: '无匹配值。',
+  filterViewBanner: '筛选视图：{0}',
+  filterViewHidden: '已隐藏 {0} 行',
+  exitFilterView: '退出视图',
+  syncRejected: '服务器拒绝更改。请检查编辑权限后重新连接。',
+  syncFailed: '无法与房间同步更改。请检查本机日期时间后重新连接。',
+  lanReplaceNotice:
+    '房间内的工作簿将替换当前打开的工作簿。点击“连接会话”前请先保存文件。',
+});
+
 export function getChromeMessages(localeId: SupportedLocaleId): ChromeMessages {
-  return localeId.toLowerCase().startsWith('vi') ? VI_VN_MESSAGES : EN_US_MESSAGES;
+  const low = localeId.toLowerCase();
+  if (low.startsWith('vi')) return VI_VN_MESSAGES;
+  if (low.startsWith('zh')) return ZH_CN_MESSAGES;
+  return EN_US_MESSAGES;
 }
 
 /** Curated Warm-Stone & Semantic Swatches for Fill / Text Color Split Buttons. */
@@ -454,121 +666,6 @@ export const SWATCH_COLORS_TEXT: readonly string[] = Object.freeze([
   '#3949AB',
   '#D81B60',
 ]);
-
-/* ============================================================================
- * 2. Built-in Excel 365 + PluginRegistry Formula Autocomplete Catalog
- * ============================================================================ */
-
-interface BuiltinFnDoc {
-  readonly name: string;
-  readonly category: string;
-  readonly syntax: string;
-  readonly summaryVi: string;
-  readonly summaryEn: string;
-}
-
-const BUILTIN_EXCEL_FUNCTIONS: readonly BuiltinFnDoc[] = Object.freeze([
-  { name: 'SUM', category: 'Math', syntax: 'SUM(number1, [number2], ...)', summaryVi: 'Tính tổng các giá trị số trong vùng chọn', summaryEn: 'Adds all numbers in a range of cells' },
-  { name: 'SUMIFS', category: 'Math', syntax: 'SUMIFS(sum_range, criteria_range1, criteria1, ...)', summaryVi: 'Tính tổng các ô thỏa mãn nhiều điều kiện', summaryEn: 'Adds cells specified by a given set of conditions' },
-  { name: 'AVERAGE', category: 'Statistical', syntax: 'AVERAGE(number1, [number2], ...)', summaryVi: 'Tính trung bình cộng các giá trị số', summaryEn: 'Returns the arithmetic mean of numeric arguments' },
-  { name: 'AVERAGEIFS', category: 'Statistical', syntax: 'AVERAGEIFS(avg_range, criteria_range1, criteria1, ...)', summaryVi: 'Tính trung bình các ô thỏa mãn nhiều điều kiện', summaryEn: 'Returns the average of cells meeting multiple criteria' },
-  { name: 'COUNT', category: 'Statistical', syntax: 'COUNT(value1, [value2], ...)', summaryVi: 'Đếm số ô chứa giá trị số', summaryEn: 'Counts the number of cells that contain numbers' },
-  { name: 'COUNTA', category: 'Statistical', syntax: 'COUNTA(value1, [value2], ...)', summaryVi: 'Đếm số ô không trống', summaryEn: 'Counts the number of non-empty cells' },
-  { name: 'COUNTIFS', category: 'Statistical', syntax: 'COUNTIFS(criteria_range1, criteria1, ...)', summaryVi: 'Đếm số ô thỏa mãn nhiều điều kiện', summaryEn: 'Counts cells meeting multiple criteria' },
-  { name: 'MIN', category: 'Statistical', syntax: 'MIN(number1, [number2], ...)', summaryVi: 'Trả về giá trị nhỏ nhất', summaryEn: 'Returns the smallest number in a set of values' },
-  { name: 'MAX', category: 'Statistical', syntax: 'MAX(number1, [number2], ...)', summaryVi: 'Trả về giá trị lớn nhất', summaryEn: 'Returns the largest number in a set of values' },
-  { name: 'IF', category: 'Logical', syntax: 'IF(logical_test, value_if_true, [value_if_false])', summaryVi: 'Kiểm tra điều kiện và trả về giá trị tương ứng', summaryEn: 'Checks a condition and returns one value if TRUE and another if FALSE' },
-  { name: 'IFS', category: 'Logical', syntax: 'IFS(test1, value1, [test2, value2], ...)', summaryVi: 'Kiểm tra tuần tự nhiều điều kiện', summaryEn: 'Checks multiple conditions and returns the first matching value' },
-  { name: 'IFERROR', category: 'Logical', syntax: 'IFERROR(value, value_if_error)', summaryVi: 'Trả về giá trị dự phòng khi biểu thức báo lỗi', summaryEn: 'Returns fallback value if expression evaluates to an error' },
-  { name: 'XLOOKUP', category: 'Lookup', syntax: 'XLOOKUP(lookup_value, lookup_array, return_array, [if_not_found])', summaryVi: 'Tra cứu hiện đại theo dòng hoặc cột', summaryEn: 'Searches a range or array and returns corresponding item' },
-  { name: 'XMATCH', category: 'Lookup', syntax: 'XMATCH(lookup_value, lookup_array, [match_mode])', summaryVi: 'Trả về vị trí tương đối của mục trong mảng', summaryEn: 'Returns the relative position of an item in an array' },
-  { name: 'VLOOKUP', category: 'Lookup', syntax: 'VLOOKUP(lookup_value, table_array, col_index_num, [range_lookup])', summaryVi: 'Dò tìm theo cột đầu tiên của bảng', summaryEn: 'Looks for a value in the leftmost column of a table' },
-  { name: 'INDEX', category: 'Lookup', syntax: 'INDEX(array, row_num, [column_num])', summaryVi: 'Lấy giá trị tại giao điểm dòng và cột', summaryEn: 'Returns a value at the intersection of row and column' },
-  { name: 'MATCH', category: 'Lookup', syntax: 'MATCH(lookup_value, lookup_array, [match_type])', summaryVi: 'Tìm vị trí của giá trị trong dải ô', summaryEn: 'Returns the relative position of an item in a range' },
-  { name: 'FILTER', category: 'Dynamic Array', syntax: 'FILTER(array, include, [if_empty])', summaryVi: 'Lọc mảng động theo điều kiện logic', summaryEn: 'Filters a range of data based on criteria you define' },
-  { name: 'SORT', category: 'Dynamic Array', syntax: 'SORT(array, [sort_index], [sort_order])', summaryVi: 'Sắp xếp nội dung vùng hoặc mảng động', summaryEn: 'Sorts the contents of a range or array' },
-  { name: 'UNIQUE', category: 'Dynamic Array', syntax: 'UNIQUE(array, [by_col], [exactly_once])', summaryVi: 'Trích danh sách các giá trị duy nhất', summaryEn: 'Returns a list of unique values in a list or range' },
-  { name: 'SEQUENCE', category: 'Dynamic Array', syntax: 'SEQUENCE(rows, [columns], [start], [step])', summaryVi: 'Sinh mảng số tuần tự hai chiều', summaryEn: 'Generates a list of sequential numbers in an array' },
-  { name: 'GROUPBY', category: 'Dynamic Array', syntax: 'GROUPBY(row_fields, values, function, ...)', summaryVi: 'Nhóm và tổng hợp dữ liệu bằng một công thức', summaryEn: 'Groups and aggregates rows using a summary function' },
-  { name: 'PIVOTBY', category: 'Dynamic Array', syntax: 'PIVOTBY(row_fields, col_fields, values, function, ...)', summaryVi: 'Tổng hợp chéo hai chiều theo dòng và cột', summaryEn: 'Groups and aggregates data across row and column axes' },
-  { name: 'LET', category: 'Lambda', syntax: 'LET(name1, name_value1, calculation_or_name2, ...)', summaryVi: 'Đặt tên biến trung gian trong công thức', summaryEn: 'Assigns names to calculation results inside a formula' },
-  { name: 'LAMBDA', category: 'Lambda', syntax: 'LAMBDA([parameter1, ...], calculation)', summaryVi: 'Tạo hàm tùy chỉnh tái sử dụng', summaryEn: 'Creates a custom, reusable function value' },
-  { name: 'TEXTSPLIT', category: 'Text', syntax: 'TEXTSPLIT(text, col_delimiter, [row_delimiter])', summaryVi: 'Tách chuỗi thành mảng ô theo dấu phân cách', summaryEn: 'Splits text strings by using column and row delimiters' },
-  { name: 'TEXTJOIN', category: 'Text', syntax: 'TEXTJOIN(delimiter, ignore_empty, text1, ...)', summaryVi: 'Nối nhiều vùng văn bản kèm dấu phân cách', summaryEn: 'Combines text from multiple ranges with a delimiter' },
-  { name: 'REGEXTEST', category: 'Text', syntax: 'REGEXTEST(text, pattern, [case_sensitivity])', summaryVi: 'Kiểm tra chuỗi khớp biểu thức chính quy', summaryEn: 'Tests whether any part of text matches a regex pattern' },
-  { name: 'ROUND', category: 'Math', syntax: 'ROUND(number, num_digits)', summaryVi: 'Làm tròn số tới số chữ số thập phân chỉ định', summaryEn: 'Rounds a number to a specified number of digits' },
-  { name: 'CONCAT', category: 'Text', syntax: 'CONCAT(text1, [text2], ...)', summaryVi: 'Ghép nối các chuỗi văn bản', summaryEn: 'Combines the text from multiple ranges or strings' },
-]);
-
-/** Extracts the active function identifier prefix immediately preceding `caretPos` inside a formula. */
-export function extractFormulaFunctionPrefix(
-  formulaText: string,
-  caretPos: number,
-): { readonly prefix: string; readonly tokenStart: number } | null {
-  if (!formulaText.trimStart().startsWith('=')) {
-    return null;
-  }
-  const head = formulaText.slice(0, Math.max(0, Math.min(formulaText.length, caretPos)));
-  // Ensure caret is not inside a quoted string literal
-  let quoteCount = 0;
-  for (let i = 0; i < head.length; i++) {
-    if (head[i] === '"') quoteCount++;
-  }
-  if (quoteCount % 2 === 1) return null;
-
-  const m = /(?:^|[=+\-*/&(,;\s])([A-Za-z_][A-Za-z0-9_.]*)$/.exec(head);
-  if (!m) return null;
-  const prefix = m[1]!;
-  // Do not trigger autocomplete on single letter + digits cell refs like `A1` or `B12`
-  if (/^[A-Za-z]{1,3}\d+$/.test(prefix)) {
-    return null;
-  }
-  return {
-    prefix: prefix.toUpperCase(),
-    tokenStart: head.length - prefix.length,
-  };
-}
-
-/**
- * Merges built-in Excel 365 function suggestions with custom functions registered
- * in `PluginRegistry` (`@rspreadsheet/plugin-sdk`).
- */
-export function queryFormulaAutocomplete(
-  prefix: string,
-  localeId: SupportedLocaleId,
-  pluginRegistry?: PluginRegistry | null,
-  limit = 10,
-): readonly FunctionAutocompleteEntry[] {
-  const needle = prefix.trim().toUpperCase();
-  const isVi = localeId.toLowerCase().startsWith('vi');
-  const byName = new Map<string, FunctionAutocompleteEntry>();
-
-  if (pluginRegistry) {
-    for (const entry of pluginRegistry.listFunctionAutocomplete(needle, localeId)) {
-      byName.set(entry.name, entry);
-    }
-  }
-
-  for (const fn of BUILTIN_EXCEL_FUNCTIONS) {
-    if (needle.length > 0 && !fn.name.startsWith(needle)) continue;
-    if (byName.has(fn.name)) continue;
-    byName.set(fn.name, {
-      pluginId: 'rspreadsheet.builtin',
-      name: fn.name,
-      category: fn.category,
-      summary: isVi ? fn.summaryVi : fn.summaryEn,
-      syntax: fn.syntax,
-      examples: [],
-      parameters: [],
-      isAsync: false,
-      volatile: false,
-    });
-  }
-
-  return Array.from(byName.values())
-    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
-    .slice(0, Math.max(1, limit));
-}
 
 export function safeRenderIcon(iconNameOrText: string | undefined, size = 16): string {
   if (!iconNameOrText) return '';
@@ -703,6 +800,32 @@ export function buildSpreadsheetShadowCss(): string {
   box-shadow: var(--rs-shadow-e1);
   overflow: hidden;
   user-select: none;
+}
+
+:host([flat]) .rs-root,
+.rs-root[data-flat="true"] {
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+:host([hide-app-actions]) .rs-tb-group[data-group="app-actions"],
+.rs-root[data-hide-app-actions="true"] .rs-tb-group[data-group="app-actions"] {
+  display: none;
+}
+
+:host([viewer]) .rs-toolbar,
+:host([viewer]) .rs-formula-bar,
+:host([mode="viewer"]) .rs-toolbar,
+:host([mode="viewer"]) .rs-formula-bar,
+.rs-root[data-viewer="true"] .rs-toolbar,
+.rs-root[data-viewer="true"] .rs-formula-bar {
+  display: none !important;
+}
+
+.rs-root[data-viewer="true"] .rs-sync-chip[data-state="disconnected"],
+.rs-root[data-viewer="true"] .rs-sync-chip[data-state="disconnected"] ~ .rs-status-divider {
+  display: none;
 }
 
 .rs-tabular-nums {
@@ -1035,6 +1158,133 @@ export function buildSpreadsheetShadowCss(): string {
   color: var(--rs-text-secondary);
 }
 
+/* Formula Parameter Hint Tooltip & Colored Reference Chips */
+.rs-param-hint {
+  position: absolute;
+  left: 0;
+  top: calc(100% + 4px);
+  z-index: 59;
+  max-width: min(480px, 92vw);
+  padding: 6px 10px;
+  background: var(--rs-bg-surface);
+  border: 1px solid var(--rs-border);
+  border-radius: var(--rs-radius-md);
+  box-shadow: var(--rs-shadow-e2);
+  pointer-events: none;
+  animation: rs-popup-in var(--rs-duration-popup-in) var(--rs-ease-out);
+}
+
+.rs-param-hint[hidden] {
+  display: none;
+}
+
+.rs-param-sig {
+  font-family: var(--rs-font-mono);
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--rs-text-primary);
+  word-break: break-word;
+}
+
+.rs-param-active {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--rs-accent-soft);
+  color: var(--rs-accent-text);
+  font-weight: 700;
+}
+
+.rs-param-desc {
+  margin-top: 2px;
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--rs-text-secondary);
+}
+
+.rs-formula-refs-bar {
+  position: absolute;
+  left: 132px;
+  top: 100%;
+  z-index: 58;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  width: fit-content;
+  max-width: calc(100% - 148px);
+  padding: 2px 8px 3px;
+  background: var(--rs-bg-surface);
+  border: 1px solid var(--rs-border);
+  border-top: 0;
+  border-radius: 0 0 var(--rs-radius-md) var(--rs-radius-md);
+  box-shadow: var(--rs-shadow-e1);
+}
+
+.rs-formula-refs-bar[hidden] {
+  display: none;
+}
+
+.rs-formula-ref-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 20px;
+  padding: 0 8px;
+  border: 1px solid var(--rs-border);
+  border-radius: 999px;
+  background: var(--rs-bg-subtle);
+  color: var(--rs-text-primary);
+  font-family: var(--rs-font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.rs-formula-ref-chip:hover {
+  background: var(--rs-bg-hover);
+}
+
+.rs-formula-ref-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+}
+
+/* Local Filter View Active Indicator Bar */
+.rs-filter-view-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 32px;
+  padding: 4px 12px;
+  background: var(--rs-accent-soft);
+  color: var(--rs-accent-text);
+  border-bottom: 1px solid var(--rs-border);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.rs-filter-view-bar[hidden] {
+  display: none;
+}
+
+.rs-filter-view-info {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rs-filter-view-meta {
+  font-weight: 400;
+  color: var(--rs-text-secondary);
+}
+
 /* Find & Replace Floating Bar */
 .rs-find-bar {
   position: absolute;
@@ -1099,6 +1349,7 @@ export function buildSpreadsheetShadowCss(): string {
   font-size: 12px;
   line-height: 18px;
   border-radius: 2px;
+  caret-color: transparent;
 }
 
 .rs-sr-only {
@@ -1130,10 +1381,14 @@ export function buildSpreadsheetShadowCss(): string {
   display: flex;
   align-items: center;
   gap: 4px;
-  min-width: 0;
+  min-width: 160px;
   flex: 1 1 auto;
   overflow-x: auto;
   scrollbar-width: none;
+}
+
+.rs-tabs-strip > .rs-btn {
+  flex: 0 0 auto;
 }
 
 .rs-sheet-tab {
@@ -1236,7 +1491,8 @@ export function buildSpreadsheetShadowCss(): string {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  min-width: 0;
   font-size: 12px;
   color: var(--rs-text-secondary);
 }
@@ -1251,18 +1507,68 @@ export function buildSpreadsheetShadowCss(): string {
 .rs-agg-group {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 4px;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.rs-agg-group[hidden] {
+  display: none;
+}
+
+.rs-agg-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.rs-agg-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 22px;
+  padding: 0 6px;
+  border: 1px solid transparent;
+  border-radius: var(--rs-radius-sm);
+  background: transparent;
+  color: var(--rs-text-secondary);
+  font-family: var(--rs-font-ui);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--rs-duration-hover) var(--rs-ease-out),
+              color var(--rs-duration-hover) var(--rs-ease-out);
+}
+
+.rs-agg-item:hover {
+  background: var(--rs-bg-hover);
+  color: var(--rs-text-primary);
+  border-color: var(--rs-border);
+}
+
+.rs-agg-item:active {
+  background: var(--rs-bg-active);
+}
+
+.rs-agg-item strong {
+  color: var(--rs-text-primary);
+  font-weight: 600;
 }
 
 .rs-sync-chip {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  flex: 0 0 auto;
   height: 22px;
   padding: 0 8px;
   border-radius: var(--rs-radius-sm);
   font-size: 11px;
   font-weight: 600;
+  white-space: nowrap;
 }
 
 .rs-sync-chip[data-state="connected"] {
@@ -1286,11 +1592,14 @@ export function buildSpreadsheetShadowCss(): string {
   color: var(--rs-text-muted);
 }
 
-/* Context Menu (min-width 188px, 32px item height, 10px outer / 6px inner radius — docs/DESIGN.md §4.2) */
-.rs-context-menu {
+/* Context Menu & Toolbar Dropdowns (min-width 188px, 32px item height, 10px outer / 6px inner radius — docs/DESIGN.md §4.2) */
+.rs-context-menu,
+.rs-menu-popup {
   position: absolute;
   z-index: 70;
   min-width: 188px;
+  max-height: min(calc(100vh - 80px), calc(100% - 16px));
+  overflow-y: auto;
   padding: 4px;
   background: var(--rs-bg-surface);
   border: 1px solid var(--rs-border);
@@ -1298,6 +1607,16 @@ export function buildSpreadsheetShadowCss(): string {
   box-shadow: var(--rs-shadow-e2);
   transform-origin: top left;
   animation: rs-popup-in var(--rs-duration-popup-in) var(--rs-ease-out);
+}
+
+.rs-menu-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  color: var(--rs-accent-text);
+  flex: 0 0 auto;
 }
 
 .rs-menu-item {
@@ -1514,12 +1833,12 @@ export function buildSpreadsheetShadowCss(): string {
 }
 
 .rs-filter-color-text-btn:hover {
-  background: var(--rs-bg-pressed);
+  background: var(--rs-bg-active);
 }
 
 .rs-filter-color-text-btn[aria-pressed='true'] {
   border-color: var(--rs-accent-strong);
-  background: var(--rs-selected-header-bg);
+  background: var(--rs-accent-soft);
   color: var(--rs-text-primary);
 }
 
@@ -1658,8 +1977,12 @@ export function buildSpreadsheetShadowCss(): string {
 .rs-list-popup {
   position: absolute;
   z-index: 65;
-  max-width: min(360px, calc(100% - 8px));
-  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  max-width: min(320px, calc(100% - 12px));
+  max-height: min(296px, calc(100% - 16px));
+  padding: 6px;
+  gap: 6px;
   border: 1px solid var(--rs-border);
   border-radius: var(--rs-radius-md);
   background: var(--rs-bg-surface);
@@ -1667,6 +1990,7 @@ export function buildSpreadsheetShadowCss(): string {
   box-shadow: var(--rs-shadow-e2);
   font-family: var(--rs-font-ui);
   font-size: 13px;
+  animation: rs-popup-in var(--rs-duration-popup-in) var(--rs-ease-out);
 }
 
 .rs-root .rs-list-popup:focus-visible {
@@ -1677,23 +2001,325 @@ export function buildSpreadsheetShadowCss(): string {
   visibility: hidden;
 }
 
-.rs-list-popup > option {
-  min-height: 20px;
-  padding: 4px 8px;
+.rs-list-search-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
+}
+
+.rs-list-search {
+  width: 100%;
+  height: 28px;
+  padding: 0 26px 0 8px;
+  font-size: 12px;
+}
+
+.rs-list-clear-btn {
+  position: absolute;
+  right: 4px;
+  width: 20px;
+  height: 20px;
+  min-width: 20px;
+  padding: 0;
+}
+
+.rs-list-clear-btn[hidden] {
+  display: none;
+}
+
+.rs-list-items {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  overflow-y: auto;
+  max-height: 224px;
+}
+
+.rs-list-option {
+  display: flex;
+  align-items: center;
+  min-height: 28px;
+  padding: 3px 6px;
   border-radius: var(--rs-radius-sm);
   line-height: 20px;
   cursor: pointer;
+  user-select: none;
 }
 
-.rs-list-popup > option:hover:enabled {
+.rs-list-option:hover,
+.rs-list-option-active {
   background: var(--rs-bg-hover);
 }
 
-.rs-list-popup > option:checked {
-  background: var(--rs-accent-soft) linear-gradient(0deg, var(--rs-accent-soft), var(--rs-accent-soft));
+.rs-list-option[aria-selected="true"] {
+  background: var(--rs-accent-soft);
+}
+
+.rs-dv-chip {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 1px 9px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 18px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rs-list-match {
+  background: transparent;
+  color: inherit;
+  text-decoration: underline;
+  text-decoration-thickness: 2px;
+  text-underline-offset: 2px;
+  font-weight: 700;
+}
+
+.rs-list-empty {
+  padding: 10px 8px;
+  font-size: 12px;
+  color: var(--rs-text-muted);
+  text-align: center;
+}
+
+/* Smart Data Cleanup, Column Stats & Filter Views Modals */
+.rs-cleanup-meta,
+.rs-stats-scope,
+.rs-fv-range-hint {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--rs-text-secondary);
+}
+
+.rs-cleanup-feedback {
+  margin: 0;
+  padding: 6px 10px;
+  border-radius: var(--rs-radius-sm);
+  background: var(--rs-success-soft);
+  color: var(--rs-success);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.rs-cleanup-feedback[hidden] {
+  display: none;
+}
+
+.rs-cleanup-clean {
+  padding: 12px;
+  border: 1px solid var(--rs-border);
+  border-radius: var(--rs-radius-md);
+  background: var(--rs-success-soft);
+  color: var(--rs-success);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.rs-cleanup-list,
+.rs-fv-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.rs-cleanup-row,
+.rs-fv-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--rs-border);
+  border-radius: var(--rs-radius-md);
+  background: var(--rs-bg-subtle);
+}
+
+.rs-fv-row[data-active="true"] {
+  border-color: var(--rs-accent);
+  background: var(--rs-accent-soft);
+}
+
+.rs-cleanup-info,
+.rs-fv-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.rs-cleanup-info strong,
+.rs-fv-title-line strong {
+  font-size: 13px;
+  font-weight: 600;
   color: var(--rs-text-primary);
-  /* Browsers give the chosen option their own text color. */
-  -webkit-text-fill-color: var(--rs-text-primary);
+}
+
+.rs-cleanup-info span,
+.rs-fv-meta {
+  font-size: 12px;
+  color: var(--rs-text-secondary);
+}
+
+.rs-cleanup-actions,
+.rs-fv-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+.rs-cleanup-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: var(--rs-warning-soft);
+  color: var(--rs-warning);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.rs-cleanup-count[data-zero="true"] {
+  background: var(--rs-bg-hover);
+  color: var(--rs-text-muted);
+}
+
+.rs-fv-create-box {
+  padding: 10px 12px;
+  border: 1px solid var(--rs-border);
+  border-radius: var(--rs-radius-md);
+  background: var(--rs-bg-subtle);
+}
+
+.rs-fv-title-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.rs-fv-active-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--rs-accent-strong);
+  color: var(--rs-on-accent);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.rs-stats-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
+  gap: 8px;
+}
+
+.rs-stats-grid-3col {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.rs-stats-grid-4col {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.rs-stats-card {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border: 1px solid var(--rs-border);
+  border-radius: var(--rs-radius-sm);
+  background: var(--rs-bg-subtle);
+}
+
+.rs-stats-label {
+  font-size: 11px;
+  color: var(--rs-text-muted);
+}
+
+.rs-stats-value {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--rs-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rs-stats-types {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.rs-stats-type-pill {
+  padding: 2px 8px;
+  border: 1px solid var(--rs-border);
+  border-radius: 999px;
+  background: var(--rs-bg-surface);
+  color: var(--rs-text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.rs-stats-chart-head {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--rs-text-label);
+}
+
+.rs-stats-bars {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.rs-stats-bar-row {
+  display: grid;
+  grid-template-columns: minmax(80px, 140px) 1fr auto;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.rs-stats-bar-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--rs-text-primary);
+}
+
+.rs-stats-bar-track {
+  height: 10px;
+  border-radius: 999px;
+  background: var(--rs-bg-hover);
+  overflow: hidden;
+}
+
+.rs-stats-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--rs-accent-strong);
+}
+
+.rs-stats-bar-metric {
+  color: var(--rs-text-secondary);
+  font-size: 11px;
+  white-space: nowrap;
 }
 
 /* Modal Scrim & Dialog (Print Preview / LAN Share) */
@@ -2087,6 +2713,13 @@ export function buildSpreadsheetShadowCss(): string {
   line-height: 20px;
 }
 
+.rs-notice[data-tone="error"] {
+  background: var(--rs-error-soft);
+  color: var(--rs-error);
+  border-color: var(--rs-error);
+  font-weight: 600;
+}
+
 .rs-dialog-secondary {
   margin-right: auto;
 }
@@ -2124,7 +2757,7 @@ export function buildSpreadsheetShadowCss(): string {
   }
 }
 
-@media (max-width: 768px) {
+@media (max-width: 768px) and (pointer: coarse) {
   .rs-root input,
   .rs-root textarea,
   .rs-root select {

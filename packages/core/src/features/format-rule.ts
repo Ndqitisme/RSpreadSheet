@@ -21,96 +21,96 @@ type RuleOf<K extends Kind> = Extract<ConditionalFormatRule, { readonly kind: K 
 type Condition = { readonly kind: Kind } & Record<string, unknown>;
 
 const KINDS: Options<Kind> = [
-  ['cellValue', { vi: 'Giá trị ô', en: 'Cell value' }],
-  ['text', { vi: 'Văn bản', en: 'Specific text' }],
-  ['timePeriod', { vi: 'Ngày diễn ra', en: 'Dates occurring' }],
-  ['blanks', { vi: 'Ô trống', en: 'Blanks' }],
-  ['noBlanks', { vi: 'Ô không trống', en: 'No blanks' }],
-  ['errors', { vi: 'Ô có lỗi', en: 'Errors' }],
-  ['noErrors', { vi: 'Ô không có lỗi', en: 'No errors' }],
-  ['duplicates', { vi: 'Giá trị trùng lặp', en: 'Duplicate values' }],
-  ['unique', { vi: 'Giá trị duy nhất', en: 'Unique values' }],
-  ['top', { vi: 'Giá trị cao nhất hoặc thấp nhất', en: 'Top or bottom ranked values' }],
-  ['average', { vi: 'Trên hoặc dưới trung bình', en: 'Above or below average' }],
-  ['dataBar', { vi: 'Thanh dữ liệu', en: 'Data bar' }],
-  ['colorScale', { vi: 'Thang màu', en: 'Color scale' }],
-  ['iconSet', { vi: 'Bộ biểu tượng', en: 'Icon set' }],
-  ['formula', { vi: 'Công thức', en: 'Formula' }],
+  ['cellValue', { vi: 'Giá trị ô', en: 'Cell value', zh: '单元格值' }],
+  ['text', { vi: 'Văn bản', en: 'Specific text', zh: '特定文本' }],
+  ['timePeriod', { vi: 'Ngày diễn ra', en: 'Dates occurring', zh: '发生日期' }],
+  ['blanks', { vi: 'Ô trống', en: 'Blanks', zh: '空值' }],
+  ['noBlanks', { vi: 'Ô không trống', en: 'No blanks', zh: '无空值' }],
+  ['errors', { vi: 'Ô có lỗi', en: 'Errors', zh: '错误' }],
+  ['noErrors', { vi: 'Ô không có lỗi', en: 'No errors', zh: '无错误' }],
+  ['duplicates', { vi: 'Giá trị trùng lặp', en: 'Duplicate values', zh: '重复值' }],
+  ['unique', { vi: 'Giá trị duy nhất', en: 'Unique values', zh: '唯一值' }],
+  ['top', { vi: 'Giá trị cao nhất hoặc thấp nhất', en: 'Top or bottom ranked values', zh: '排名靠前或靠后的数值' }],
+  ['average', { vi: 'Trên hoặc dưới trung bình', en: 'Above or below average', zh: '高于或低于平均值' }],
+  ['dataBar', { vi: 'Thanh dữ liệu', en: 'Data bar', zh: '数据条' }],
+  ['colorScale', { vi: 'Thang màu', en: 'Color scale', zh: '色阶' }],
+  ['iconSet', { vi: 'Bộ biểu tượng', en: 'Icon set', zh: '图标集' }],
+  ['formula', { vi: 'Công thức', en: 'Formula', zh: '公式' }],
 ];
 
 const TEXT_OPERATORS: Options<RuleOf<'text'>['operator']> = [
-  ['contains', { vi: 'chứa', en: 'containing' }],
-  ['notContains', { vi: 'không chứa', en: 'not containing' }],
-  ['beginsWith', { vi: 'bắt đầu bằng', en: 'beginning with' }],
-  ['endsWith', { vi: 'kết thúc bằng', en: 'ending with' }],
+  ['contains', { vi: 'chứa', en: 'containing', zh: '包含' }],
+  ['notContains', { vi: 'không chứa', en: 'not containing', zh: '不包含' }],
+  ['beginsWith', { vi: 'bắt đầu bằng', en: 'beginning with', zh: '开头是' }],
+  ['endsWith', { vi: 'kết thúc bằng', en: 'ending with', zh: '结尾是' }],
 ];
 
 const PERIODS: Options = [
-  ['yesterday', { vi: 'Hôm qua', en: 'Yesterday' }],
-  ['today', { vi: 'Hôm nay', en: 'Today' }],
-  ['tomorrow', { vi: 'Ngày mai', en: 'Tomorrow' }],
-  ['last7Days', { vi: '7 ngày qua', en: 'In the last 7 days' }],
-  ['lastWeek', { vi: 'Tuần trước', en: 'Last week' }],
-  ['thisWeek', { vi: 'Tuần này', en: 'This week' }],
-  ['nextWeek', { vi: 'Tuần sau', en: 'Next week' }],
-  ['lastMonth', { vi: 'Tháng trước', en: 'Last month' }],
-  ['thisMonth', { vi: 'Tháng này', en: 'This month' }],
-  ['nextMonth', { vi: 'Tháng sau', en: 'Next month' }],
+  ['yesterday', { vi: 'Hôm qua', en: 'Yesterday', zh: '昨天' }],
+  ['today', { vi: 'Hôm nay', en: 'Today', zh: '今天' }],
+  ['tomorrow', { vi: 'Ngày mai', en: 'Tomorrow', zh: '明天' }],
+  ['last7Days', { vi: '7 ngày qua', en: 'In the last 7 days', zh: '最近 7 天' }],
+  ['lastWeek', { vi: 'Tuần trước', en: 'Last week', zh: '上周' }],
+  ['thisWeek', { vi: 'Tuần này', en: 'This week', zh: '本周' }],
+  ['nextWeek', { vi: 'Tuần sau', en: 'Next week', zh: '下周' }],
+  ['lastMonth', { vi: 'Tháng trước', en: 'Last month', zh: '上月' }],
+  ['thisMonth', { vi: 'Tháng này', en: 'This month', zh: '本月' }],
+  ['nextMonth', { vi: 'Tháng sau', en: 'Next month', zh: '下月' }],
 ];
 
 /** `below,orEqual,stdDev` */
 const AVERAGES: Options = [
-  ['false,false,0', { vi: 'Trên trung bình', en: 'Above average' }],
-  ['true,false,0', { vi: 'Dưới trung bình', en: 'Below average' }],
-  ['false,true,0', { vi: 'Bằng hoặc trên trung bình', en: 'Equal to or above average' }],
-  ['true,true,0', { vi: 'Bằng hoặc dưới trung bình', en: 'Equal to or below average' }],
+  ['false,false,0', { vi: 'Trên trung bình', en: 'Above average', zh: '高于平均值' }],
+  ['true,false,0', { vi: 'Dưới trung bình', en: 'Below average', zh: '低于平均值' }],
+  ['false,true,0', { vi: 'Bằng hoặc trên trung bình', en: 'Equal to or above average', zh: '大于或等于平均值' }],
+  ['true,true,0', { vi: 'Bằng hoặc dưới trung bình', en: 'Equal to or below average', zh: '小于或等于平均值' }],
   ...[1, 2, 3].flatMap((n): Options => [
-    [`false,false,${n}`, { vi: `Trên trung bình ${n} độ lệch chuẩn`, en: `${n} std dev above average` }],
-    [`true,false,${n}`, { vi: `Dưới trung bình ${n} độ lệch chuẩn`, en: `${n} std dev below average` }],
+    [`false,false,${n}`, { vi: `Trên trung bình ${n} độ lệch chuẩn`, en: `${n} std dev above average`, zh: `高于平均值 ${n} 个标准差` }],
+    [`true,false,${n}`, { vi: `Dưới trung bình ${n} độ lệch chuẩn`, en: `${n} std dev below average`, zh: `低于平均值 ${n} 个标准差` }],
   ]),
 ];
 
 const POINT_TYPES: Options<RulePoint['type']> = [
-  ['min', { vi: 'Giá trị thấp nhất', en: 'Lowest value' }],
-  ['max', { vi: 'Giá trị cao nhất', en: 'Highest value' }],
-  ['number', { vi: 'Số', en: 'Number' }],
-  ['percent', { vi: 'Phần trăm', en: 'Percent' }],
-  ['percentile', { vi: 'Phân vị', en: 'Percentile' }],
-  ['formula', { vi: 'Công thức', en: 'Formula' }],
+  ['min', { vi: 'Giá trị thấp nhất', en: 'Lowest value', zh: '最小值' }],
+  ['max', { vi: 'Giá trị cao nhất', en: 'Highest value', zh: '最大值' }],
+  ['number', { vi: 'Số', en: 'Number', zh: '数字' }],
+  ['percent', { vi: 'Phần trăm', en: 'Percent', zh: '百分比' }],
+  ['percentile', { vi: 'Phân vị', en: 'Percentile', zh: '百分点值' }],
+  ['formula', { vi: 'Công thức', en: 'Formula', zh: '公式' }],
 ];
 
 const ICONS: Options<RuleIcons> = [
-  ['3Arrows', { vi: '3 mũi tên', en: '3 arrows' }],
-  ['3TrafficLights1', { vi: '3 đèn giao thông', en: '3 traffic lights' }],
-  ['3Flags', { vi: '3 cờ', en: '3 flags' }],
-  ['3Symbols', { vi: '3 ký hiệu', en: '3 symbols' }],
-  ['4Arrows', { vi: '4 mũi tên', en: '4 arrows' }],
-  ['4Rating', { vi: '4 mức xếp hạng', en: '4 ratings' }],
-  ['4TrafficLights', { vi: '4 đèn giao thông', en: '4 traffic lights' }],
-  ['5Arrows', { vi: '5 mũi tên', en: '5 arrows' }],
-  ['5Quarters', { vi: '5 phần tư', en: '5 quarters' }],
-  ['5Rating', { vi: '5 mức xếp hạng', en: '5 ratings' }],
+  ['3Arrows', { vi: '3 mũi tên', en: '3 arrows', zh: '三向箭头' }],
+  ['3TrafficLights1', { vi: '3 đèn giao thông', en: '3 traffic lights', zh: '三色交通灯' }],
+  ['3Flags', { vi: '3 cờ', en: '3 flags', zh: '三色旗' }],
+  ['3Symbols', { vi: '3 ký hiệu', en: '3 symbols', zh: '三个符号' }],
+  ['4Arrows', { vi: '4 mũi tên', en: '4 arrows', zh: '四向箭头' }],
+  ['4Rating', { vi: '4 mức xếp hạng', en: '4 ratings', zh: '四等级' }],
+  ['4TrafficLights', { vi: '4 đèn giao thông', en: '4 traffic lights', zh: '四色交通灯' }],
+  ['5Arrows', { vi: '5 mũi tên', en: '5 arrows', zh: '五向箭头' }],
+  ['5Quarters', { vi: '5 phần tư', en: '5 quarters', zh: '五个象限图' }],
+  ['5Rating', { vi: '5 mức xếp hạng', en: '5 ratings', zh: '五等级' }],
 ];
 
 const [RED, YELLOW, GREEN, WHITE] = ['#F8696B', '#FFEB84', '#63BE7B', '#FFFFFF'];
 /** Colors from the lowest value to the highest. */
 const SCALES: readonly (readonly [Localized, readonly string[]])[] = [
-  [{ vi: 'Đỏ – Vàng – Xanh lá', en: 'Red – Yellow – Green' }, [RED, YELLOW, GREEN]],
-  [{ vi: 'Xanh lá – Vàng – Đỏ', en: 'Green – Yellow – Red' }, [GREEN, YELLOW, RED]],
-  [{ vi: 'Đỏ – Trắng – Xanh lá', en: 'Red – White – Green' }, [RED, WHITE, GREEN]],
-  [{ vi: 'Xanh lá – Trắng – Đỏ', en: 'Green – White – Red' }, [GREEN, WHITE, RED]],
-  [{ vi: 'Trắng – Đỏ', en: 'White – Red' }, [WHITE, RED]],
-  [{ vi: 'Trắng – Xanh lá', en: 'White – Green' }, [WHITE, GREEN]],
-  [{ vi: 'Vàng – Xanh lá', en: 'Yellow – Green' }, [YELLOW, GREEN]],
+  [{ vi: 'Đỏ – Vàng – Xanh lá', en: 'Red – Yellow – Green', zh: '红 – 黄 – 绿' }, [RED, YELLOW, GREEN]],
+  [{ vi: 'Xanh lá – Vàng – Đỏ', en: 'Green – Yellow – Red', zh: '绿 – 黄 – 红' }, [GREEN, YELLOW, RED]],
+  [{ vi: 'Đỏ – Trắng – Xanh lá', en: 'Red – White – Green', zh: '红 – 白 – 绿' }, [RED, WHITE, GREEN]],
+  [{ vi: 'Xanh lá – Trắng – Đỏ', en: 'Green – White – Red', zh: '绿 – 白 – 红' }, [GREEN, WHITE, RED]],
+  [{ vi: 'Trắng – Đỏ', en: 'White – Red', zh: '白 – 红' }, [WHITE, RED]],
+  [{ vi: 'Trắng – Xanh lá', en: 'White – Green', zh: '白 – 绿' }, [WHITE, GREEN]],
+  [{ vi: 'Vàng – Xanh lá', en: 'Yellow – Green', zh: '黄 – 绿' }, [YELLOW, GREEN]],
 ];
 
 /** The formats Excel offers first. */
 const STYLES: readonly (readonly [Localized, RuleStyle])[] = [
-  [{ vi: 'Nền đỏ nhạt, chữ đỏ đậm', en: 'Light red fill with dark red text' }, { bgColor: '#FFC7CE', fgColor: '#9C0006' }],
-  [{ vi: 'Nền vàng, chữ vàng đậm', en: 'Yellow fill with dark yellow text' }, { bgColor: '#FFEB9C', fgColor: '#9C5700' }],
-  [{ vi: 'Nền xanh lá, chữ xanh lá đậm', en: 'Green fill with dark green text' }, { bgColor: '#C6EFCE', fgColor: '#006100' }],
-  [{ vi: 'Nền đỏ nhạt', en: 'Light red fill' }, { bgColor: '#FFC7CE' }],
-  [{ vi: 'Chữ đỏ', en: 'Red text' }, { fgColor: '#9C0006' }],
+  [{ vi: 'Nền đỏ nhạt, chữ đỏ đậm', en: 'Light red fill with dark red text', zh: '浅红填充色深红色文本' }, { bgColor: '#FFC7CE', fgColor: '#9C0006' }],
+  [{ vi: 'Nền vàng, chữ vàng đậm', en: 'Yellow fill with dark yellow text', zh: '黄填充色深黄色文本' }, { bgColor: '#FFEB9C', fgColor: '#9C5700' }],
+  [{ vi: 'Nền xanh lá, chữ xanh lá đậm', en: 'Green fill with dark green text', zh: '绿填充色深绿色文本' }, { bgColor: '#C6EFCE', fgColor: '#006100' }],
+  [{ vi: 'Nền đỏ nhạt', en: 'Light red fill', zh: '浅红色填充' }, { bgColor: '#FFC7CE' }],
+  [{ vi: 'Chữ đỏ', en: 'Red text', zh: '红色文本' }, { fgColor: '#9C0006' }],
 ];
 
 function scalePoints(colors: readonly string[]): readonly RulePoint[] {
@@ -134,7 +134,7 @@ function iconPoints(icons: string): readonly RulePoint[] {
 
 const labelOf = (options: Options, id: string): Localized => {
   const option = options.find(([value]) => value === id);
-  return option ? option[1] : { vi: id, en: id };
+  return option ? option[1] : { vi: id, en: id, zh: id };
 };
 
 /* ----------------------------------------------------------------------------
@@ -147,7 +147,7 @@ function conditionFields(host: FeatureHost, form: DialogForm, kind: Kind, rule: 
   const say = (text: Localized): string => host.say(text);
   const pick = <T extends string>(on: DialogForm, label: Localized, options: Options<T>, value?: T) =>
     on.select(say(label), options.map(([id, text]) => [id, say(text)] as const), value);
-  const valueLabel = { vi: 'Giá trị', en: 'Value' };
+  const valueLabel = { vi: 'Giá trị', en: 'Value', zh: '值' };
 
   /** What `value` means: a number, a share of the range or a formula. */
   const pointFields = (on: DialogForm, label: Localized, point: RulePoint, types = POINT_TYPES) => {
@@ -167,15 +167,15 @@ function conditionFields(host: FeatureHost, form: DialogForm, kind: Kind, rule: 
   switch (kind) {
     case 'cellValue': {
       const old = rule.kind === kind ? rule : undefined;
-      const operator = pick(form, { vi: 'Điều kiện', en: 'Condition' }, OPERATORS, old?.operator);
+      const operator = pick(form, { vi: 'Điều kiện', en: 'Condition', zh: '条件' }, OPERATORS, old?.operator);
       let value1: HTMLInputElement | undefined;
       let value2: HTMLInputElement | undefined;
       const redraw = form.section((part) =>
         void part.row((row) => {
           const two = takesTwoValues(operator.value);
-          const label = two ? { vi: 'Tối thiểu', en: 'Minimum' } : valueLabel;
+          const label = two ? { vi: 'Tối thiểu', en: 'Minimum', zh: '最小值' } : valueLabel;
           value1 = row.text(say(label), value1?.value ?? old?.formula1);
-          value2 = two ? row.text(say({ vi: 'Tối đa', en: 'Maximum' }), value2?.value ?? old?.formula2) : undefined;
+          value2 = two ? row.text(say({ vi: 'Tối đa', en: 'Maximum', zh: '最大值' }), value2?.value ?? old?.formula2) : undefined;
         }),
       );
       operator.addEventListener('change', redraw);
@@ -183,13 +183,13 @@ function conditionFields(host: FeatureHost, form: DialogForm, kind: Kind, rule: 
     }
     case 'text': {
       const old = rule.kind === kind ? rule : undefined;
-      const operator = pick(form, { vi: 'Điều kiện', en: 'Condition' }, TEXT_OPERATORS, old?.operator);
-      const text = form.text(say({ vi: 'Văn bản', en: 'Text' }), old?.text);
+      const operator = pick(form, { vi: 'Điều kiện', en: 'Condition', zh: '条件' }, TEXT_OPERATORS, old?.operator);
+      const text = form.text(say({ vi: 'Văn bản', en: 'Text', zh: '文本' }), old?.text);
       return () => ({ kind, operator: operator.value, text: text.value });
     }
     case 'timePeriod': {
       const old = rule.kind === kind ? rule.period : 'today';
-      const period = pick(form, { vi: 'Khoảng thời gian', en: 'Period' }, PERIODS, old);
+      const period = pick(form, { vi: 'Khoảng thời gian', en: 'Period', zh: '时间段' }, PERIODS, old);
       return () => ({ kind, period: period.value });
     }
     case 'top': {
@@ -198,21 +198,21 @@ function conditionFields(host: FeatureHost, form: DialogForm, kind: Kind, rule: 
       let rank: HTMLInputElement;
       form.row((row) => {
         const ends: Options = [
-          ['false', { vi: 'Cao nhất', en: 'Top' }],
-          ['true', { vi: 'Thấp nhất', en: 'Bottom' }],
+          ['false', { vi: 'Cao nhất', en: 'Top', zh: '前' }],
+          ['true', { vi: 'Thấp nhất', en: 'Bottom', zh: '后' }],
         ];
-        bottom = pick(row, { vi: 'Xếp hạng', en: 'Rank' }, ends, String(old.bottom));
-        rank = row.text(say({ vi: 'Số lượng', en: 'Count' }), String(old.rank), 4);
+        bottom = pick(row, { vi: 'Xếp hạng', en: 'Rank', zh: '排名' }, ends, String(old.bottom));
+        rank = row.text(say({ vi: 'Số lượng', en: 'Count', zh: '数量' }), String(old.rank), 4);
         rank.inputMode = 'numeric';
       });
       const percent = form.check(
-        say({ vi: 'Tính theo % của vùng áp dụng', en: '% of the selected range' }), old.percent,
+        say({ vi: 'Tính theo % của vùng áp dụng', en: '% of the selected range', zh: '所选范围的百分比' }), old.percent,
       );
       return () => ({ kind, rank: rank.value, percent: percent.checked, bottom: bottom.value });
     }
     case 'average': {
       const old = rule.kind === kind ? `${rule.below},${rule.orEqual},${rule.stdDev}` : undefined;
-      const which = pick(form, { vi: 'Tô các giá trị', en: 'Format values that are' }, AVERAGES, old);
+      const which = pick(form, { vi: 'Tô các giá trị', en: 'Format values that are', zh: '为满足以下条件的值设置格式' }, AVERAGES, old);
       return () => {
         const [below, orEqual, stdDev] = which.value.split(',');
         return { kind, below, orEqual, stdDev };
@@ -220,26 +220,27 @@ function conditionFields(host: FeatureHost, form: DialogForm, kind: Kind, rule: 
     }
     case 'formula': {
       const formula = form.text(
-        say({ vi: 'Công thức', en: 'Formula' }), rule.kind === kind ? rule.formula1 : '',
+        say({ vi: 'Công thức', en: 'Formula', zh: '公式' }), rule.kind === kind ? rule.formula1 : '',
       );
       form.note(
         say({
           vi: 'Ô được định dạng khi công thức trả về TRUE. Viết công thức cho ô hiện hành, ví dụ =$A1>100.',
           en: 'A cell is formatted when the formula returns TRUE. Write it for the active cell, such as =$A1>100.',
+          zh: '当公式返回 TRUE 时应用格式。请针对当前活动单元格编写，例如 =$A1>100。',
         }),
       );
       return () => ({ kind, formula1: formula.value });
     }
     case 'dataBar': {
       const old = rule.kind === kind ? rule : undefined;
-      const color = form.color(say({ vi: 'Màu thanh', en: 'Bar color' }), old?.color ?? '#638EC6');
+      const color = form.color(say({ vi: 'Màu thanh', en: 'Bar color', zh: '数据条颜色' }), old?.color ?? '#638EC6');
       const ends = [
-        [{ vi: 'Thanh ngắn nhất', en: 'Shortest bar' }, old?.points[0] ?? { type: 'min' }],
-        [{ vi: 'Thanh dài nhất', en: 'Longest bar' }, old?.points[1] ?? { type: 'max' }],
+        [{ vi: 'Thanh ngắn nhất', en: 'Shortest bar', zh: '最短条' }, old?.points[0] ?? { type: 'min' }],
+        [{ vi: 'Thanh dài nhất', en: 'Longest bar', zh: '最长条' }, old?.points[1] ?? { type: 'max' }],
       ] as const;
       const reads: (() => RulePoint)[] = [];
       for (const [label, point] of ends) form.row((row) => void reads.push(pointFields(row, label, point)));
-      const barOnly = form.check(say({ vi: 'Chỉ hiện thanh', en: 'Show bar only' }), old?.showValue === false);
+      const barOnly = form.check(say({ vi: 'Chỉ hiện thanh', en: 'Show bar only', zh: '仅显示数据条' }), old?.showValue === false);
       return () => ({ kind, color: color.value, showValue: !barOnly.checked, points: reads.map((read) => read()) });
     }
     case 'colorScale': {
@@ -247,10 +248,10 @@ function conditionFields(host: FeatureHost, form: DialogForm, kind: Kind, rule: 
       const colorsOf = (list: readonly RulePoint[]): string => list.map((p) => p.color?.toUpperCase()).join();
       const presets: Options = [
         ...SCALES.map(([text, colors]) => [colors.join(), text] as const),
-        ['', { vi: 'Màu tùy chỉnh', en: 'Custom colors' }],
+        ['', { vi: 'Màu tùy chỉnh', en: 'Custom colors', zh: '自定义颜色' }],
       ];
       const known = presets.some(([id]) => id === colorsOf(points)) ? colorsOf(points) : '';
-      const preset = pick(form, { vi: 'Mẫu màu', en: 'Colors' }, presets, known);
+      const preset = pick(form, { vi: 'Mẫu màu', en: 'Colors', zh: '配色方案' }, presets, known);
       let reads: (() => RulePoint)[] = [];
       const redraw = form.section((part) => {
         reads = points.map((point, i) => {
@@ -258,12 +259,12 @@ function conditionFields(host: FeatureHost, form: DialogForm, kind: Kind, rule: 
           part.row((row) => {
             const label =
               i === 0
-                ? { vi: 'Thấp nhất', en: 'Minimum' }
+                ? { vi: 'Thấp nhất', en: 'Minimum', zh: '最小值' }
                 : i === points.length - 1
-                  ? { vi: 'Cao nhất', en: 'Maximum' }
-                  : { vi: 'Ở giữa', en: 'Midpoint' };
+                  ? { vi: 'Cao nhất', en: 'Maximum', zh: '最大值' }
+                  : { vi: 'Ở giữa', en: 'Midpoint', zh: '中间值' };
             const readPoint = pointFields(row, label, point);
-            const color = row.color(say({ vi: 'Màu', en: 'Color' }), point.color ?? WHITE);
+            const color = row.color(say({ vi: 'Màu', en: 'Color', zh: '颜色' }), point.color ?? WHITE);
             color.addEventListener('input', () => (preset.value = ''));
             read = () => ({ ...readPoint(), color: color.value });
           });
@@ -278,12 +279,12 @@ function conditionFields(host: FeatureHost, form: DialogForm, kind: Kind, rule: 
     }
     case 'iconSet': {
       const old = rule.kind === kind ? rule : undefined;
-      const icons = pick(form, { vi: 'Kiểu biểu tượng', en: 'Icon style' }, ICONS, old?.icons);
+      const icons = pick(form, { vi: 'Kiểu biểu tượng', en: 'Icon style', zh: '图标样式' }, ICONS, old?.icons);
       let reads: (() => RulePoint)[] = [];
       const levels = document.createElement('div');
       const showIcons = (): void =>
         levels.replaceChildren(
-          say({ vi: 'Từ mức 1 (thấp nhất): ', en: 'From level 1 (lowest): ' }),
+          say({ vi: 'Từ mức 1 (thấp nhất): ', en: 'From level 1 (lowest): ', zh: '从级别 1（最低）开始：' }),
           ruleIconsPicture(icons.value as RuleIcons, reverse.checked),
         );
       const redraw = form.section((part) => {
@@ -292,13 +293,16 @@ function conditionFields(host: FeatureHost, form: DialogForm, kind: Kind, rule: 
           let read: () => RulePoint;
           part.row((row) => {
             const comparisons: Options = [
-              ['true', { vi: '≥', en: '≥' }],
-              ['false', { vi: '>', en: '>' }],
+              ['true', { vi: '≥', en: '≥', zh: '≥' }],
+              ['false', { vi: '>', en: '>', zh: '>' }],
             ];
             const orEqual = pick(
-              row, { vi: `Mức ${i + 2} khi giá trị`, en: `Level ${i + 2} when value is` }, comparisons, String(point.orEqual),
+              row,
+              { vi: `Mức ${i + 2} khi giá trị`, en: `Level ${i + 2} when value is`, zh: `级别 ${i + 2}（当值）` },
+              comparisons,
+              String(point.orEqual),
             );
-            const readPoint = pointFields(row, { vi: 'So với', en: 'Type' }, point, POINT_TYPES.slice(2));
+            const readPoint = pointFields(row, { vi: 'So với', en: 'Type', zh: '类型' }, point, POINT_TYPES.slice(2));
             read = () => ({ ...readPoint(), orEqual: orEqual.value === 'true' });
           });
           return read!;
@@ -306,12 +310,12 @@ function conditionFields(host: FeatureHost, form: DialogForm, kind: Kind, rule: 
         reads.unshift(() => points[0]!);
       });
       icons.addEventListener('change', redraw);
-      const reverse = form.check(say({ vi: 'Đảo thứ tự biểu tượng', en: 'Reverse icon order' }), old?.reverse);
+      const reverse = form.check(say({ vi: 'Đảo thứ tự biểu tượng', en: 'Reverse icon order', zh: '反转图标次序' }), old?.reverse);
       levels.className = 'rs-rule-icons';
       form.body.insertBefore(levels, form.body.children[1]!);
       for (const field of [icons, reverse]) field.addEventListener('change', showIcons);
       showIcons();
-      const iconOnly = form.check(say({ vi: 'Chỉ hiện biểu tượng', en: 'Show icon only' }), old?.showValue === false);
+      const iconOnly = form.check(say({ vi: 'Chỉ hiện biểu tượng', en: 'Show icon only', zh: '仅显示图标' }), old?.showValue === false);
       return () => ({
         kind,
         icons: icons.value,
@@ -332,10 +336,10 @@ function styleFields(host: FeatureHost, form: DialogForm, style: RuleStyle): () 
     );
   const known = STYLES.findIndex(([, preset]) => same(preset));
   const preset = form.select(
-    host.say({ vi: 'Định dạng', en: 'Format with' }),
+    host.say({ vi: 'Định dạng', en: 'Format with', zh: '格式设置为' }),
     [
       ...STYLES.map(([text], i) => [String(i), host.say(text)] as const),
-      ['-1', host.say({ vi: 'Định dạng tùy chỉnh', en: 'Custom format' })],
+      ['-1', host.say({ vi: 'Định dạng tùy chỉnh', en: 'Custom format', zh: '自定义格式' })],
     ],
     String(known),
   );
@@ -359,15 +363,15 @@ function styleFields(host: FeatureHost, form: DialogForm, style: RuleStyle): () 
       });
       return () => (on.checked ? color.value.toUpperCase() : undefined);
     };
-    const fill = colorField({ vi: 'Màu nền', en: 'Fill color' }, style.bgColor, '#FFEB9C');
-    const text = colorField({ vi: 'Màu chữ', en: 'Text color' }, style.fgColor, '#9C0006');
+    const fill = colorField({ vi: 'Màu nền', en: 'Fill color', zh: '填充颜色' }, style.bgColor, '#FFEB9C');
+    const text = colorField({ vi: 'Màu chữ', en: 'Text color', zh: '字体颜色' }, style.fgColor, '#9C0006');
     const marks: (readonly [keyof RuleStyle, HTMLInputElement])[] = [];
     part.row((row) => {
       const names = [
-        ['bold', { vi: 'Đậm', en: 'Bold' }],
-        ['italic', { vi: 'Nghiêng', en: 'Italic' }],
-        ['underline', { vi: 'Gạch chân', en: 'Underline' }],
-        ['strike', { vi: 'Gạch ngang', en: 'Strikethrough' }],
+        ['bold', { vi: 'Đậm', en: 'Bold', zh: '加粗' }],
+        ['italic', { vi: 'Nghiêng', en: 'Italic', zh: '倾斜' }],
+        ['underline', { vi: 'Gạch chân', en: 'Underline', zh: '下划线' }],
+        ['strike', { vi: 'Gạch ngang', en: 'Strikethrough', zh: '删除线' }],
       ] as const;
       for (const [key, label] of names) marks.push([key, row.check(host.say(label), style[key] === true)]);
     });
@@ -426,7 +430,7 @@ export function describeRule(host: FeatureHost, rule: ConditionalFormatRule): st
   const kind = host.say(labelOf(KINDS, rule.kind));
   switch (rule.kind) {
     case 'cellValue': {
-      const and = host.say({ vi: 'và', en: 'and' });
+      const and = host.say({ vi: 'và', en: 'and', zh: '与' });
       const values = rule.formula2 === undefined ? rule.formula1 : `${rule.formula1} ${and} ${rule.formula2}`;
       return `${kind} ${host.say(labelOf(OPERATORS, rule.operator))} ${values}`;
     }
@@ -438,8 +442,8 @@ export function describeRule(host: FeatureHost, rule: ConditionalFormatRule): st
       const count = `${rule.rank}${rule.percent ? '%' : ''}`;
       return host.say(
         rule.bottom
-          ? { vi: `${count} giá trị thấp nhất`, en: `Bottom ${count}` }
-          : { vi: `${count} giá trị cao nhất`, en: `Top ${count}` },
+          ? { vi: `${count} giá trị thấp nhất`, en: `Bottom ${count}`, zh: `后 ${count} 项` }
+          : { vi: `${count} giá trị cao nhất`, en: `Top ${count}`, zh: `前 ${count} 项` },
       );
     }
     case 'average':
@@ -481,12 +485,14 @@ export function openRuleDialog(
 
   host.openDialog({
     title: host.say(
-      old ? { vi: 'Sửa quy tắc định dạng', en: 'Edit formatting rule' } : { vi: 'Quy tắc định dạng mới', en: 'New formatting rule' },
+      old
+        ? { vi: 'Sửa quy tắc định dạng', en: 'Edit formatting rule', zh: '编辑格式规则' }
+        : { vi: 'Quy tắc định dạng mới', en: 'New formatting rule', zh: '新建格式规则' },
     ),
     widthPx: 460,
     build: (form) => {
       kind = form.select(
-        host.say({ vi: 'Loại quy tắc', en: 'Rule type' }),
+        host.say({ vi: 'Loại quy tắc', en: 'Rule type', zh: '规则类型' }),
         KINDS.map(([id, text]) => [id, host.say(text)] as const),
         rule.kind,
       );
@@ -499,7 +505,7 @@ export function openRuleDialog(
       });
       kind.addEventListener('change', redraw);
       appliesTo = form.text(
-        host.say({ vi: 'Áp dụng cho', en: 'Applies to' }), formatRanges(target.ranges, host.locale),
+        host.say({ vi: 'Áp dụng cho', en: 'Applies to', zh: '应用于' }), formatRanges(target.ranges, host.locale),
       );
     },
     submit: () => {
@@ -508,6 +514,7 @@ export function openRuleDialog(
         return host.say({
           vi: 'Vùng áp dụng không hợp lệ. Nhập địa chỉ vùng ô, ví dụ =$A$1:$B$10.',
           en: 'The range is not valid. Enter a cell range, such as =$A$1:$B$10.',
+          zh: '应用范围无效。请输入单元格区域，例如 =$A$1:$B$10。',
         });
       }
       const next = {
@@ -519,6 +526,7 @@ export function openRuleDialog(
         return host.say({
           vi: 'Nhập đủ giá trị cho điều kiện, sau đó bấm OK.',
           en: 'Fill in every value of the condition, then click OK.',
+          zh: '请填写条件的所有值，然后点击“确定”。',
         });
       }
       editOrThrow(host, (b) => b.setConditionalFormat!(sheet, old?.id ?? null, ranges, next, target.at));

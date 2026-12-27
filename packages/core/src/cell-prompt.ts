@@ -1,24 +1,38 @@
 /**
- * What data validation shows at the active cell: the message, the dropdown arrow and its list.
+ * What data validation shows at the active cell: the message, the dropdown arrow and its
+ * searchable colored-chip list popup.
  * Licensed under MIT OR Apache-2.0.
  */
 
-import { renderIconSvg } from '@rspreadsheet/theme';
+import { renderIconSvg, type ThemeMode } from '@rspreadsheet/theme';
+import type { CellCoord } from '@rspreadsheet/plugin-sdk';
 import type { SheetBackend } from './backend.js';
 import type { ViewportScrollState } from './canvas-renderer.js';
-import type { CellCoord } from '@rspreadsheet/plugin-sdk';
+import {
+  findDiacriticInsensitiveMatch,
+  resolveDvChipColors,
+} from './dv-chips.js';
+import type { ValidationListItem } from './rules.js';
 
 const ARROW_WIDTH_PX = 20;
-const LIST_ROWS = 8;
-const LIST_MIN_WIDTH_PX = 120;
+const LIST_MIN_WIDTH_PX = 160;
 const GAP_PX = 4;
 
 export interface CellPromptHost {
   readonly backend: SheetBackend;
   readonly viewport: ViewportScrollState;
+  /** Cached stage dimensions updated by ResizeObserver so hot wheel ticks avoid forced layout reflow. */
+  readonly stageSize?: { readonly width: number; readonly height: number };
   /** `null` while nothing may be entered. */
   readonly activeCell: CellCoord | null;
-  readonly texts: { readonly openList: string; readonly emptyList: string };
+  readonly themeMode?: ThemeMode;
+  readonly texts: {
+    readonly openList: string;
+    readonly emptyList: string;
+    readonly searchList?: string;
+    readonly noListMatch?: string;
+    readonly clearSearch?: string;
+  };
   /** Shows an element above the grid and closes what was open there. */
   openPopup(popup: HTMLElement): void;
   closePopup(): void;
@@ -35,7 +49,7 @@ interface Box {
 export class CellPrompt {
   private readonly arrow = document.createElement('button');
   private readonly message = document.createElement('div');
-  private list: HTMLSelectElement | null = null;
+  private list: HTMLElement | null = null;
   private box: Box | null = null;
 
   constructor(
@@ -65,17 +79,22 @@ export class CellPrompt {
     const { backend, activeCell: cell } = this.host;
     const sheet = backend.getActiveSheetIndex();
     const rule = cell && backend.getDataValidationAt?.(sheet, cell.row, cell.col);
-    const box = rule ? this.boxOf(sheet, cell) : null;
+    if (!rule && !this.box && this.arrow.hidden && this.message.hidden && !this.list?.isConnected) {
+      return;
+    }
+    const stageSize = this.host.stageSize;
+    const stageW = stageSize && stageSize.width > 0 ? stageSize.width : this.stage.clientWidth;
+    const stageH = stageSize && stageSize.height > 0 ? stageSize.height : this.stage.clientHeight;
+    const box = rule ? this.boxOf(sheet, cell, stageW, stageH) : null;
     if (this.list?.isConnected && !(box && this.box && box.x === this.box.x && box.y === this.box.y)) {
       this.host.closePopup();
     }
     this.box = box;
 
-    const { clientWidth, clientHeight } = this.stage;
     this.arrow.hidden = !(box && rule?.kind === 'list' && rule.dropdown);
     if (box && !this.arrow.hidden) {
       this.arrow.setAttribute('aria-label', this.host.texts.openList);
-      this.arrow.style.left = `${Math.min(box.x + box.width, clientWidth - ARROW_WIDTH_PX)}px`;
+      this.arrow.style.left = `${Math.min(box.x + box.width, stageW - ARROW_WIDTH_PX)}px`;
       this.arrow.style.top = `${box.y}px`;
       this.arrow.style.height = `${box.height}px`;
     }
@@ -87,69 +106,256 @@ export class CellPrompt {
       this.message.replaceChildren(...(rule.inputTitle ? [title] : []), rule.inputMessage);
       const { offsetWidth, offsetHeight } = this.message;
       const below = box.y + box.height + GAP_PX;
-      const fitsBelow = below + offsetHeight <= clientHeight;
-      this.message.style.left = `${Math.max(GAP_PX, Math.min(box.x + GAP_PX, clientWidth - offsetWidth - GAP_PX))}px`;
+      const fitsBelow = below + offsetHeight <= stageH;
+      this.message.style.left = `${Math.max(GAP_PX, Math.min(box.x + GAP_PX, stageW - offsetWidth - GAP_PX))}px`;
       this.message.style.top = `${fitsBelow ? below : Math.max(GAP_PX, box.y - offsetHeight - GAP_PX)}px`;
     }
   }
 
-  /** Opens the list of the active cell. `false` when it has none. */
+  /** Opens the searchable colored-chip list of the active cell. `false` when it has none. */
   openList(): boolean {
     const { backend, activeCell: cell } = this.host;
     if (!cell || !this.box || this.arrow.hidden) return false;
     const sheet = backend.getActiveSheetIndex();
-    const items = backend.getValidationList!(sheet, cell.row, cell.col) ?? [];
+    const items = backend.getValidationList?.(sheet, cell.row, cell.col) ?? [];
     const current = backend.getCellSnapshot(sheet, cell.row, cell.col).displayText;
+    const lowLocale = backend.getLocale().toLowerCase();
+    const isVi = lowLocale.startsWith('vi');
+    const isZh = lowLocale.startsWith('zh');
+    const themeMode: ThemeMode = this.host.themeMode ?? 'light';
 
-    const list = document.createElement('select');
-    list.className = 'rs-list-popup';
-    list.setAttribute('aria-label', this.host.texts.openList);
-    list.size = Math.max(2, Math.min(LIST_ROWS, items.length));
-    list.append(...items.map(({ label }) => new Option(label, '', false, label === current)));
-    if (items.length === 0) {
-      const none = new Option(this.host.texts.emptyList);
-      none.disabled = true;
-      list.append(none);
-    } else if (list.selectedIndex < 0) {
-      list.selectedIndex = 0;
+    const searchPlaceholder =
+      this.host.texts.searchList ?? (isVi ? 'Tìm giá trị…' : isZh ? '搜索值…' : 'Search values…');
+    const noMatchText =
+      this.host.texts.noListMatch ??
+      (isVi ? 'Không có giá trị khớp.' : isZh ? '无匹配值。' : 'No matching values.');
+    const clearSearchText =
+      this.host.texts.clearSearch ?? (isVi ? 'Xóa từ khóa tìm kiếm' : isZh ? '清除搜索' : 'Clear search');
+
+    const popup = document.createElement('div');
+    popup.className = 'rs-list-popup';
+    popup.setAttribute('role', 'dialog');
+    popup.setAttribute('aria-label', this.host.texts.openList);
+
+    // Search header (Vietnamese diacritic-insensitive NFD filter)
+    const searchWrap = document.createElement('div');
+    searchWrap.className = 'rs-list-search-wrap';
+    const searchInput = document.createElement('input');
+    searchInput.type = 'text';
+    searchInput.className = 'rs-input rs-list-search';
+    searchInput.placeholder = searchPlaceholder;
+    searchInput.setAttribute('aria-label', searchPlaceholder);
+
+    const clearBtn = document.createElement('button');
+    clearBtn.type = 'button';
+    clearBtn.className = 'rs-btn rs-list-clear-btn';
+    clearBtn.title = clearSearchText;
+    clearBtn.setAttribute('aria-label', clearSearchText);
+    clearBtn.innerHTML = renderIconSvg('x', { size: 12 });
+    clearBtn.hidden = true;
+    searchWrap.append(searchInput, clearBtn);
+
+    const optionsBox = document.createElement('div');
+    optionsBox.className = 'rs-list-items';
+    optionsBox.setAttribute('role', 'listbox');
+    optionsBox.setAttribute('aria-label', this.host.texts.openList);
+
+    if (items.length > 0) {
+      popup.append(searchWrap, optionsBox);
+    } else {
+      popup.append(optionsBox);
     }
 
-    const choose = (): void => {
-      const item = items[list.selectedIndex];
-      this.host.closePopup();
-      if (item) this.host.enter(cell, item.input);
+    interface RenderedEntry {
+      readonly item: ValidationListItem;
+      readonly optionEl: HTMLDivElement;
+    }
+
+    let rendered: RenderedEntry[] = [];
+    let activeIndex = -1;
+
+    const syncActiveOption = (): void => {
+      rendered.forEach((entry, idx) => {
+        const isActive = idx === activeIndex;
+        entry.optionEl.setAttribute('aria-selected', isActive ? 'true' : 'false');
+        entry.optionEl.classList.toggle('rs-list-option-active', isActive);
+        if (isActive && typeof entry.optionEl.scrollIntoView === 'function') {
+          entry.optionEl.scrollIntoView({ block: 'nearest' });
+        }
+      });
     };
-    list.addEventListener('click', (e) => {
-      if ((e.target as Element).tagName === 'OPTION') choose();
+
+    const chooseActive = (): void => {
+      const chosen = activeIndex >= 0 ? rendered[activeIndex] : undefined;
+      this.host.closePopup();
+      if (chosen) this.host.enter(cell, chosen.item.input);
+    };
+
+    const renderOptions = (query: string): void => {
+      if (typeof optionsBox.replaceChildren === 'function') optionsBox.replaceChildren();
+      else optionsBox.innerHTML = '';
+      rendered = [];
+
+      if (items.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'rs-list-empty';
+        empty.textContent = this.host.texts.emptyList;
+        optionsBox.append(empty);
+        activeIndex = -1;
+        return;
+      }
+
+      const trimmed = query.trim();
+      let preferredIndex = -1;
+
+      for (const item of items) {
+        const match = trimmed.length > 0 ? findDiacriticInsensitiveMatch(item.label, trimmed) : null;
+        if (trimmed.length > 0 && !match) continue;
+
+        const optionEl = document.createElement('div');
+        optionEl.className = 'rs-list-option';
+        optionEl.setAttribute('role', 'option');
+        optionEl.dataset['value'] = item.input;
+
+        const chip = document.createElement('span');
+        chip.className = 'rs-dv-chip';
+        const colors = resolveDvChipColors(item.label, themeMode);
+        chip.style.background = colors.bg;
+        chip.style.color = colors.text;
+        chip.style.borderColor = colors.border;
+
+        if (match) {
+          const before = item.label.slice(0, match.start);
+          const hit = item.label.slice(match.start, match.end);
+          const after = item.label.slice(match.end);
+          if (before) chip.append(before);
+          const mark = document.createElement('mark');
+          mark.className = 'rs-list-match';
+          mark.textContent = hit;
+          chip.append(mark);
+          if (after) chip.append(after);
+        } else {
+          chip.textContent = item.label;
+        }
+
+        optionEl.append(chip);
+        const entryIdx = rendered.length;
+        if (item.label === current && preferredIndex < 0) {
+          preferredIndex = entryIdx;
+        }
+        optionEl.addEventListener('pointerenter', () => {
+          activeIndex = entryIdx;
+          syncActiveOption();
+        });
+        optionEl.addEventListener('click', (e) => {
+          e.stopPropagation();
+          activeIndex = entryIdx;
+          chooseActive();
+        });
+
+        rendered.push({ item, optionEl });
+        optionsBox.append(optionEl);
+      }
+
+      if (rendered.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'rs-list-empty';
+        empty.textContent = noMatchText;
+        optionsBox.append(empty);
+        activeIndex = -1;
+        return;
+      }
+
+      activeIndex = preferredIndex >= 0 ? preferredIndex : 0;
+      syncActiveOption();
+    };
+
+    // Preserve `.selectedOptions` compatibility for E2E & host scripts inspecting active choice
+    Object.defineProperty(popup, 'selectedOptions', {
+      configurable: true,
+      get: () => {
+        const active = activeIndex >= 0 ? rendered[activeIndex]?.optionEl : undefined;
+        return active ? [active] : [];
+      },
     });
-    list.addEventListener('keydown', (e) => {
+
+    searchInput.addEventListener('input', () => {
+      clearBtn.hidden = searchInput.value.length === 0;
+      renderOptions(searchInput.value);
+    });
+
+    clearBtn.addEventListener('click', (e) => {
       e.stopPropagation();
-      if (e.key === 'Enter') {
+      searchInput.value = '';
+      clearBtn.hidden = true;
+      renderOptions('');
+      searchInput.focus({ preventScroll: true });
+    });
+
+    popup.addEventListener('keydown', (e) => {
+      e.stopPropagation();
+      if (e.key === 'ArrowDown') {
         e.preventDefault();
-        choose();
-      } else if (e.key === 'Escape' || e.key === 'Tab' || (e.altKey && e.key === 'ArrowUp')) {
+        if (rendered.length > 0) {
+          activeIndex = (activeIndex + 1) % rendered.length;
+          syncActiveOption();
+        }
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        if (e.altKey) {
+          this.host.closePopup();
+          return;
+        }
+        if (rendered.length > 0) {
+          activeIndex = (activeIndex - 1 + rendered.length) % rendered.length;
+          syncActiveOption();
+        }
+      } else if (e.key === 'Home' && e.target !== searchInput) {
+        e.preventDefault();
+        if (rendered.length > 0) {
+          activeIndex = 0;
+          syncActiveOption();
+        }
+      } else if (e.key === 'End' && e.target !== searchInput) {
+        e.preventDefault();
+        if (rendered.length > 0) {
+          activeIndex = rendered.length - 1;
+          syncActiveOption();
+        }
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        if (rendered.length > 0) chooseActive();
+      } else if (e.key === 'Escape' || e.key === 'Tab') {
         e.preventDefault();
         this.host.closePopup();
       }
     });
 
-    this.host.openPopup(list);
-    this.list = list;
-    const root = (list.offsetParent ?? this.stage).getBoundingClientRect();
+    renderOptions('');
+    this.host.openPopup(popup);
+    this.list = popup;
+
+    const root = (popup.offsetParent ?? this.stage).getBoundingClientRect();
     const stage = this.stage.getBoundingClientRect();
-    list.style.minWidth = `${Math.max(LIST_MIN_WIDTH_PX, this.box.width)}px`;
+    popup.style.minWidth = `${Math.max(LIST_MIN_WIDTH_PX, this.box.width)}px`;
     const x = stage.left - root.left + this.box.x;
     const y = stage.top - root.top + this.box.y;
     const below = y + this.box.height;
-    const fitsBelow = below + list.offsetHeight <= root.height - GAP_PX;
-    list.style.left = `${Math.max(GAP_PX, Math.min(x, root.width - list.offsetWidth - GAP_PX))}px`;
-    list.style.top = `${fitsBelow ? below : Math.max(GAP_PX, y - list.offsetHeight)}px`;
-    list.focus({ preventScroll: true });
+    const fitsBelow = below + popup.offsetHeight <= root.height - GAP_PX;
+    popup.style.left = `${Math.max(GAP_PX, Math.min(x, root.width - popup.offsetWidth - GAP_PX))}px`;
+    popup.style.top = `${fitsBelow ? below : Math.max(GAP_PX, y - popup.offsetHeight)}px`;
+
+    if (items.length > 0) {
+      searchInput.focus({ preventScroll: true });
+    } else {
+      popup.tabIndex = -1;
+      popup.focus({ preventScroll: true });
+    }
     return true;
   }
 
   /** Where the cell is in the stage, or `null` when it is scrolled out of sight. */
-  private boxOf(sheet: number, cell: CellCoord): Box | null {
+  private boxOf(sheet: number, cell: CellCoord, stageW: number, stageH: number): Box | null {
     const { backend, viewport } = this.host;
     const { zoom = 1, scrollX, scrollY } = viewport;
     const metrics = backend.getSheetMetrics(sheet);
@@ -165,7 +371,7 @@ export class CellPrompt {
     const bottom = top + backend.getRowOffsetPx(sheet, endRow) - backend.getRowOffsetPx(sheet, startRow) + backend.getRowHeightPx(sheet, endRow);
     const minX = metrics.rowHeaderWidthPx + (frozenCol ? 0 : metrics.frozenWidthPx);
     const minY = metrics.colHeaderHeightPx + (frozenRow ? 0 : metrics.frozenHeightPx);
-    if (right <= minX || bottom <= minY || left * zoom >= this.stage.clientWidth || top * zoom >= this.stage.clientHeight) {
+    if (right <= minX || bottom <= minY || left * zoom >= stageW || top * zoom >= stageH) {
       return null;
     }
     return { x: left * zoom, y: top * zoom, width: (right - left) * zoom, height: (bottom - top) * zoom };

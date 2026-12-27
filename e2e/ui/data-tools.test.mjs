@@ -273,10 +273,14 @@ test('subtotals total each group, are replaced and removed', async (t) => {
   assert.equal(await s.show(8, 3), '12');
 });
 
-test('a read-only grid offers no data command', async (t) => {
+test('a read-only grid offers only local read-only data tools and no mutating data command', async (t) => {
   const s = await orders(t);
   await s.host.evaluate((el) => el.setAttribute('readonly', ''));
-  assert.equal(await s.tool('Dữ liệu').isEnabled(), false);
+  assert.equal(await s.tool('Dữ liệu').isEnabled(), true);
+  await s.tool('Dữ liệu').click();
+  const items = (await s.host.getByRole('menuitem').allTextContents()).map((x) => x.trim());
+  assert.deepEqual(items, ['Chế độ xem bộ lọc…', 'Thống kê dạng cột…']);
+  await s.keys.press('Escape');
   assert.equal(await s.tool('Sắp xếp A').isEnabled(), false);
   await s.keys.press('Control+Shift+Digit8');
   assert.equal(await s.host.locator('.rs-name-box').inputValue(), 'A1:E6', 'selecting still works');

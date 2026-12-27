@@ -84,6 +84,16 @@ import {
   type Rsf1OverlayInput,
   type Rsf1VAlignValue,
 } from './rsf1.js';
+import {
+  fallbackChangeCase,
+  fallbackColumnStats,
+  fallbackConvertTextToNumbers,
+  fallbackFlashFill,
+  fallbackInspectCleanupSuggestions,
+  fallbackRandomizeRange,
+  fallbackRemoveBlankRows,
+  fallbackTrimWhitespace,
+} from './smart-data-ops.js';
 
 /* ============================================================================
  * 1. Magic Bytes Format Detection (OLE2 .xls / PK .xlsx / Text .csv)
@@ -595,6 +605,81 @@ export interface SubtotalOptions {
   readonly grandLabel: string;
 }
 
+export interface SheetViewFlags {
+  readonly showGridlines: boolean;
+  readonly showFormulas: boolean;
+}
+
+export interface FlashFillResult {
+  readonly filled: number;
+  readonly pattern: string;
+  readonly appliedRange: CellRange | null;
+}
+
+export interface TrimWhitespaceResult {
+  readonly trimmedCells: number;
+}
+
+export type ChangeCaseMode = 'upper' | 'lower' | 'title' | 'sentence';
+
+export interface ChangeCaseResult {
+  readonly changedCells: number;
+}
+
+export interface ConvertTextToNumbersResult {
+  readonly convertedCells: number;
+}
+
+export interface RemoveBlankRowsResult {
+  readonly removedRows: number;
+}
+
+export interface RandomizeRangeResult {
+  readonly shuffledRows: number;
+}
+
+export interface CleanupSuggestions {
+  readonly duplicateRows: number;
+  readonly whitespaceCells: number;
+  readonly textNumberCells: number;
+  readonly blankRows: number;
+  readonly inconsistentCaseCols: number;
+  readonly inconsistentCaseColIndices?: readonly number[];
+  readonly scannedRows: number;
+  readonly scannedCols: number;
+}
+
+export interface ColumnStatsTopValue {
+  readonly value: string;
+  readonly count: number;
+  readonly pct: number;
+}
+
+export interface ColumnStatsResult {
+  readonly totalRows: number;
+  readonly nonEmpty: number;
+  readonly empty: number;
+  readonly uniqueCount: number;
+  readonly numericCount: number;
+  readonly textCount: number;
+  readonly boolCount: number;
+  readonly errorCount: number;
+  readonly sum: number | null;
+  readonly average: number | null;
+  readonly median: number | null;
+  readonly min: number | null;
+  readonly max: number | null;
+  readonly topValues: readonly ColumnStatsTopValue[];
+}
+
+export interface LocalFilterView {
+  readonly id: string;
+  readonly name: string;
+  readonly active: boolean;
+  readonly criteriaCount: number;
+  readonly hiddenCount: number;
+}
+
 export interface SelectionRenderState {
   readonly activeCell: CellCoord | null;
   readonly primaryRange: CellRange | null;
@@ -619,6 +704,54 @@ export interface PrintCellSnapshot {
   readonly style: ClipboardCellStyle & { readonly indent?: number };
 }
 
+export interface SheetDrawingCrop {
+  readonly left: number;
+  readonly top: number;
+  readonly right: number;
+  readonly bottom: number;
+}
+
+export interface SheetDrawingShape {
+  readonly prstGeom: string;
+  readonly text: string;
+  readonly fillCss?: string | null;
+  readonly strokeCss?: string | null;
+  readonly strokeWidthPx?: number;
+  readonly fontCss?: string | null;
+  readonly fontSizePt?: number;
+  readonly bold?: boolean;
+  readonly hAlign?: 'left' | 'center' | 'right';
+  readonly vAlign?: 'top' | 'middle' | 'bottom';
+}
+
+export interface SheetDrawingItem {
+  readonly id: number;
+  readonly zOrder: number;
+  readonly kind: 'picture' | 'shape' | 'connector' | 'placeholder';
+  readonly xPx: number;
+  readonly yPx: number;
+  readonly wPx: number;
+  readonly hPx: number;
+  readonly hidden: boolean;
+  readonly fromRow: number;
+  readonly fromCol: number;
+  readonly toRow?: number;
+  readonly toCol?: number;
+  readonly mediaId?: number;
+  readonly mime?: string;
+  readonly crop?: SheetDrawingCrop | null;
+  readonly rotDeg?: number;
+  readonly flipH?: boolean;
+  readonly flipV?: boolean;
+  readonly shape?: SheetDrawingShape | null;
+  readonly label?: string | null;
+}
+
+export interface MediaAsset {
+  readonly bytes: Uint8Array;
+  readonly mime: string;
+}
+
 export interface PrintSheetSnapshot {
   readonly workbookTitle: string;
   readonly sheetName: string;
@@ -629,6 +762,8 @@ export interface PrintSheetSnapshot {
   readonly hiddenRows: ReadonlySet<number>;
   readonly hiddenCols: ReadonlySet<number>;
   readonly merges: readonly CellRange[];
+  readonly drawings?: readonly SheetDrawingItem[];
+  getMediaAsset?(mediaId: number): MediaAsset | null;
   getCell(row: number, col: number): PrintCellSnapshot;
 }
 
@@ -642,6 +777,27 @@ export interface BackendSheetChangeNotification {
  * Unified backend contract matching `WorkbookEngine` WASM
  * 1-to-1 on all core FFI methods, plus grid layout & UI metadata queries.
  */
+export interface BackendOverlayState {
+  readonly selection: SelectionRenderState | null;
+  readonly peers: readonly SyncPeerPresence[];
+  readonly find: FindMatchState;
+  readonly overlayVersion: number;
+}
+
+/**
+ * Returns `true` only when `registry` has at least one registered `CellDecoratorPlugin`.
+ * Used to gate expensive per-cell `CellCoordTag` overlays and `getCellSnapshot()` calls so
+ * toolbar, custom-function, theme, and sync plugins incur zero per-cell frame overhead.
+ */
+export function hasCellDecorators(registry: PluginRegistry | null | undefined): boolean {
+  if (!registry) return false;
+  const maybe = registry as PluginRegistry & { hasCellDecorators?: () => boolean };
+  if (typeof maybe.hasCellDecorators === 'function') {
+    return maybe.hasCellDecorators();
+  }
+  return registry.list().some((plugin) => plugin.kind === 'cell-decorator');
+}
+
 export interface SheetBackend {
   readonly kind: 'wasm' | 'remote-host' | 'standalone-light';
 
@@ -772,6 +928,18 @@ export interface SheetBackend {
   isColHidden(sheet: number, col: number): boolean;
   rowAtContentY(sheet: number, contentY: number): { readonly row: number; readonly offsetPx: number };
   colAtContentX(sheet: number, contentX: number): { readonly col: number; readonly offsetPx: number };
+  /**
+   * Optional 1-call batched visible header axis layout returning:
+   * `[frozenCols, scrollCols, frozenRows, scrollRows, ...triples(index, offsetPx, sizePx)]`
+   * in order: frozen cols, visible scroll cols, frozen rows, visible scroll rows.
+   */
+  getVisibleAxisLayout?(
+    sheet: number,
+    scrollX: number,
+    scrollY: number,
+    viewportW: number,
+    viewportH: number,
+  ): ArrayLike<number> | null;
 
   setRowHeight(sheet: number, row: number, heightPx: number): void;
   setColWidth(sheet: number, col: number, widthPx: number): void;
@@ -857,8 +1025,21 @@ export interface SheetBackend {
   setSelectionState(state: SelectionRenderState): void;
   setPeerPresences(peers: readonly SyncPeerPresence[]): void;
   setFindHighlights(state: FindMatchState): void;
+  /**
+   * Monotonically increasing revision bumped on any cell, style, layout, filter, freeze,
+   * theme, mode, locale, plugin, or sheet change (NOT selection, peer, or find overlays).
+   * Returning `undefined` signals that the grid layer cache must be bypassed.
+   */
+  getContentVersion?(): number | undefined;
+  /** Current dynamic overlay state (selection, peers, find highlights) for fast overlay-only repaints. */
+  getOverlayState?(): BackendOverlayState;
 
   getPrintSheetSnapshot(sheet: number, workbookTitle?: string): PrintSheetSnapshot;
+
+  // --- Drawings, embedded media & formula cache status ---
+  getSheetDrawings?(sheet: number): readonly SheetDrawingItem[];
+  getMediaAsset?(mediaId: number): MediaAsset | null;
+  hasUncachedFormulas?(): boolean;
 
   // --- Rules and links of a sheet. A range that ends at Excel's last row or column stays open-ended ---
   /** Rules with their formulas written for `at`, or for their first cell when `at` is outside them. */
@@ -902,6 +1083,31 @@ export interface SheetBackend {
   listDefinedNames?(): readonly DefinedName[];
   /** `sheet` limits the name to one sheet. An empty formula removes the name. */
   setDefinedName?(sheet: number | null, name: string, formula: string, comment?: string): void;
+
+  // --- Phase 2: View Flags, Flash Fill, Smart Data Cleanup, Column Stats & Local Filter Views ---
+  getSheetViewFlags?(sheet: number): SheetViewFlags;
+  setSheetShowGridlines?(sheet: number, show: boolean): boolean;
+  setSheetShowFormulas?(sheet: number, show: boolean): boolean;
+  flashFill?(sheet: number, range: CellRange): FlashFillResult;
+  trimWhitespace?(sheet: number, range: CellRange): TrimWhitespaceResult;
+  changeCase?(sheet: number, range: CellRange, mode: ChangeCaseMode): ChangeCaseResult;
+  convertTextToNumbers?(sheet: number, range: CellRange): ConvertTextToNumbersResult;
+  removeBlankRows?(sheet: number, range: CellRange): RemoveBlankRowsResult;
+  randomizeRange?(sheet: number, range: CellRange, seed?: number): RandomizeRangeResult;
+  inspectCleanupSuggestions?(sheet: number, range: CellRange): CleanupSuggestions;
+  columnStats?(sheet: number, col: number, startRow: number, endRow: number): ColumnStatsResult;
+  fillDown?(sheet: number, range: CellRange): number;
+  fillRight?(sheet: number, range: CellRange): number;
+  listFilterViews?(sheet: number): readonly LocalFilterView[];
+  saveLocalFilterView?(
+    sheet: number,
+    name: string,
+    range: CellRange,
+    criteriaJson: string,
+  ): LocalFilterView;
+  applyLocalFilterView?(sheet: number, viewId: string): boolean;
+  exitLocalFilterView?(sheet: number): boolean;
+  deleteLocalFilterView?(sheet: number, viewId: string): boolean;
 }
 
 /* ============================================================================
@@ -1039,6 +1245,22 @@ const EDIT_METHODS: EditMethods = {
   setSheetHidden: editOf('sheet'),
   setSheetTabColor: editOf('sheet'),
   deleteSheet: (_args, done, b) => editOfWorkbook('sheet')(_args, done, b),
+  flashFill: ([sheetIndex, range], res) =>
+    res.filled > 0 ? { kind: 'fill', sheetIndex, range: res.appliedRange ?? range } : null,
+  trimWhitespace: ([sheetIndex, range], res) =>
+    res.trimmedCells > 0 ? { kind: 'replace', sheetIndex, range } : null,
+  changeCase: ([sheetIndex, range], res) =>
+    res.changedCells > 0 ? { kind: 'replace', sheetIndex, range } : null,
+  convertTextToNumbers: ([sheetIndex, range], res) =>
+    res.convertedCells > 0 ? { kind: 'replace', sheetIndex, range } : null,
+  removeBlankRows: ([sheetIndex, range], res) =>
+    res.removedRows > 0 ? { kind: 'structure', sheetIndex, range } : null,
+  randomizeRange: ([sheetIndex, range], res) =>
+    res.shuffledRows > 0 ? { kind: 'sort', sheetIndex, range } : null,
+  fillDown: ([sheetIndex, range], filled) =>
+    filled > 0 ? { kind: 'fill', sheetIndex, range } : null,
+  fillRight: ([sheetIndex, range], filled) =>
+    filled > 0 ? { kind: 'fill', sheetIndex, range } : null,
   undo: editOfWorkbook('undo'),
   redo: editOfWorkbook('redo'),
   collabImportDelta: editOfWorkbook('remote-delta'),
@@ -1049,7 +1271,10 @@ const EDIT_METHODS: EditMethods = {
  * Reports the edits made through `backend`. Edits an operation makes internally are not reported on
  * their own; those inside `batch` are, once it has finished.
  */
-function reportEdits(backend: SheetBackend): (listener: (edit: SheetEdit) => void) => () => void {
+function reportEdits(
+  backend: SheetBackend,
+  onMutate?: () => void,
+): (listener: (edit: SheetEdit) => void) => () => void {
   const listeners = new Set<(edit: SheetEdit) => void>();
   const emit = (edit: SheetEdit | null): void => {
     if (edit) for (const listener of [...listeners]) listener(edit);
@@ -1074,10 +1299,12 @@ function reportEdits(backend: SheetBackend): (listener: (edit: SheetEdit) => voi
       }
       if (result instanceof Promise) {
         return result.then((value) => {
+          onMutate?.();
           emit(toEdit(args, value, backend));
           return value as unknown;
         });
       }
+      onMutate?.();
       if (batched) batched.push(toEdit(args, result, backend));
       else emit(toEdit(args, result, backend));
       return result;
@@ -1092,6 +1319,7 @@ function reportEdits(backend: SheetBackend): (listener: (edit: SheetEdit) => voi
       runBatch(edits);
     } finally {
       batched = null;
+      onMutate?.();
       done.forEach(emit);
     }
   };
@@ -1161,6 +1389,13 @@ export interface WasmWorkbookEngineInstance {
   is_col_hidden(sheet: number, col: number): boolean;
   row_at(sheet: number, y: number): number;
   col_at(sheet: number, x: number): number;
+  visible_axis_layout?(
+    sheet: number,
+    scrollX: number,
+    scrollY: number,
+    viewportW: number,
+    viewportH: number,
+  ): Float64Array | readonly number[];
   preview_row_height(sheet: number, row: number, px: number): void;
   preview_col_width(sheet: number, col: number, px: number): void;
   set_row_height(sheet: number, row: number, px: number, nowMs: number): void;
@@ -1387,6 +1622,41 @@ export interface WasmWorkbookEngineInstance {
   collab_export_deltas(remoteSv: Uint8Array, maxBytes: number): Uint8Array[];
   collab_import_delta(delta: Uint8Array, nowMs: number): number;
   set_collab_peer_id(peerId: number): void;
+
+  // Phase 2 optional WASM contracts (feature-detected in WasmBackendAdapter)
+  get_sheet_view_flags?(sheet: number): string;
+  set_sheet_show_gridlines?(sheet: number, show: boolean): boolean;
+  set_sheet_show_formulas?(sheet: number, show: boolean): boolean;
+  flash_fill?(sheet: number, r1: number, c1: number, r2: number, c2: number): string;
+  trim_whitespace?(sheet: number, r1: number, c1: number, r2: number, c2: number): string;
+  change_case?(sheet: number, r1: number, c1: number, r2: number, c2: number, mode: string): string;
+  convert_text_to_numbers?(sheet: number, r1: number, c1: number, r2: number, c2: number): string;
+  remove_blank_rows?(sheet: number, r1: number, c1: number, r2: number, c2: number): string;
+  randomize_range?(sheet: number, r1: number, c1: number, r2: number, c2: number, seed: number): string;
+  inspect_cleanup_suggestions?(sheet: number, r1: number, c1: number, r2: number, c2: number): string;
+  column_stats?(sheet: number, col: number, r1: number, r2: number): string;
+  fill_down?(sheet: number, r1: number, c1: number, r2: number, c2: number): number;
+  fill_right?(sheet: number, r1: number, c1: number, r2: number, c2: number): number;
+  list_filter_views?(sheet: number): string;
+  save_local_filter_view?(
+    sheet: number,
+    name: string,
+    r1: number,
+    c1: number,
+    r2: number,
+    c2: number,
+    criteriaJson: string,
+  ): string;
+  apply_local_filter_view?(sheet: number, viewId: string): boolean;
+  exit_local_filter_view?(sheet: number): boolean;
+  delete_local_filter_view?(sheet: number, viewId: string): boolean;
+
+  // Phase 4 optional WASM contracts (drawings, lazy media, uncached formula status)
+  get_sheet_drawings_json?(sheet: number): string;
+  get_media_bytes?(mediaId: number): Uint8Array | undefined;
+  get_media_mime?(mediaId: number): string | undefined;
+  has_uncached_formulas?(): boolean;
+
   free(): void;
 }
 
@@ -1437,12 +1707,16 @@ async function defaultLoadXlsChunk(
     mod = await import('@rspreadsheet/wasm-xls');
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
-    const isVi = localeId.toLowerCase().startsWith('vi');
+    const lc = localeId.toLowerCase();
+    const isVi = lc.startsWith('vi');
+    const isZh = lc.startsWith('zh');
     throw new SheetBackendError(
       'XLS_LOADER_UNAVAILABLE',
       isVi
         ? `Không tải được mô-đun đọc file .xls cổ điển (@rspreadsheet/wasm-xls). Hãy lưu file sang .xlsx để mở. (${detail})`
-        : `Could not load the legacy .xls reader module (@rspreadsheet/wasm-xls). Save the file as .xlsx to open it. (${detail})`,
+        : isZh
+          ? `无法加载旧版 .xls 解析模块（@rspreadsheet/wasm-xls），请另存为 .xlsx 后打开。（${detail}）`
+          : `Could not load the legacy .xls reader module (@rspreadsheet/wasm-xls). Save the file as .xlsx to open it. (${detail})`,
     );
   }
   return { kind: 'xlsx-bytes', bytes: await mod.convertXlsToXlsx(ole2Bytes) };
@@ -1559,15 +1833,24 @@ export class WasmBackendAdapter implements SheetBackend {
   private displayMode: GridDisplayMode = 'sheet';
   private themeArgs: readonly [boolean, number, number, number] | null = null;
   private plugins: PluginRegistry | null = null;
+  private readonly pluginUnsubs: (() => void)[] = [];
   private readonly registeredFunctions = new Set<string>();
   private selection: SelectionRenderState | null = null;
   private peers: readonly SyncPeerPresence[] = [];
+  private findState: FindMatchState = { matches: [], currentIndex: -1 };
 
   private tabs: readonly SheetTabInfo[] = [];
   private activeIndex = 0;
   private readonly sheetListeners = new Set<(event: BackendSheetChangeNotification) => void>();
   /** Engine answers asked for many times per frame. Emptied by every change. */
   private readonly cache = new Map<string, unknown>();
+  private readonly fallbackViewFlags = new Map<number, { showGridlines: boolean; showFormulas: boolean }>();
+  private readonly fallbackFilterViews = new Map<
+    number,
+    { activeId: string | null; views: { id: string; name: string; range: CellRange; criteriaJson: string; criteriaCount: number; hiddenCount: number }[] }
+  >();
+  private contentVersion = 0;
+  private overlayVersion = 0;
   private inRoom = false;
   readonly subscribeEdits = reportEdits(this);
 
@@ -1622,12 +1905,16 @@ export class WasmBackendAdapter implements SheetBackend {
       return await loadWasmModule();
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
-      const isVi = this.localeId.toLowerCase().startsWith('vi');
+      const lc = this.localeId.toLowerCase();
+      const isVi = lc.startsWith('vi');
+      const isZh = lc.startsWith('zh');
       throw new SheetBackendError(
         'WASM_LOAD_FAILED',
         isVi
           ? `Không nạp được lõi WASM. Kiểm tra máy chủ có trả về tệp .wasm, hoặc truyền tùy chọn wasmModule. (${detail})`
-          : `Could not load the WASM engine. Check that the server serves the .wasm file, or pass the wasmModule option. (${detail})`,
+          : isZh
+            ? `无法加载 WASM 引擎。请检查服务器是否正确提供 .wasm 文件，或传入 wasmModule 选项。（${detail}）`
+            : `Could not load the WASM engine. Check that the server serves the .wasm file, or pass the wasmModule option. (${detail})`,
       );
     }
   }
@@ -1641,11 +1928,18 @@ export class WasmBackendAdapter implements SheetBackend {
     });
   }
 
+  private invalidateCache(): void {
+    this.cache.clear();
+    this.contentVersion++;
+  }
+
   private adoptEngine(next: WasmWorkbookEngineInstance): void {
     this.engine?.free();
     this.engine = next;
     this.registeredFunctions.clear();
-    this.cache.clear();
+    this.fallbackViewFlags.clear();
+    this.fallbackFilterViews.clear();
+    this.invalidateCache();
     if (this.themeArgs) next.set_theme_tokens(...this.themeArgs);
     next.set_table_mode(this.displayMode === 'table');
     this.syncPlugins(next);
@@ -1668,7 +1962,9 @@ export class WasmBackendAdapter implements SheetBackend {
     this.disposed = true;
     this.loadGeneration++;
     this.queuedEdits.length = 0;
-    this.cache.clear();
+    for (const unsub of this.pluginUnsubs) unsub();
+    this.pluginUnsubs.length = 0;
+    this.invalidateCache();
     this.engine?.free();
     this.engine = null;
   }
@@ -1685,13 +1981,17 @@ export class WasmBackendAdapter implements SheetBackend {
     try {
       return run(this.engine);
     } finally {
-      this.cache.clear();
+      this.invalidateCache();
     }
   }
 
   private cached<T>(key: string, read: () => T): T {
     if (this.cache.has(key)) return this.cache.get(key) as T;
     const value = read();
+    if (this.cache.size >= 2048) {
+      const oldest = this.cache.keys().next().value;
+      if (oldest !== undefined) this.cache.delete(oldest);
+    }
     this.cache.set(key, value);
     return value;
   }
@@ -1714,10 +2014,27 @@ export class WasmBackendAdapter implements SheetBackend {
       source =
         converted.kind === 'xlsx-bytes' ? converted.bytes : this.xlsxFromTsvSheets(converted.sheets);
     }
-    const next = WorkbookEngine.load_bytes(source, recalculate);
-    next.set_locale(this.localeId);
-    if (recalculate) next.recalculate();
-    this.adoptEngine(next);
+    try {
+      const next = WorkbookEngine.load_bytes(source, recalculate);
+      next.set_locale(this.localeId);
+      if (recalculate) next.recalculate();
+      this.adoptEngine(next);
+    } catch (err) {
+      const code = (err as { code?: unknown } | null)?.code;
+      if (
+        err instanceof WebAssembly.RuntimeError ||
+        code === 'WASM_RUNTIME_TRAP' ||
+        code === 'WASM_NOT_INITIALIZED'
+      ) {
+        // Poisoned WASM instance: drop cached binding/engine so the next `loadBytes` re-instantiates cleanly.
+        this.binding = null;
+        this.engine = null;
+        this.initPromise = null;
+        this.autoInitStarted = false;
+        this.invalidateCache();
+      }
+      throw err;
+    }
   }
 
   /** Goes through a file so that Undo cannot take back the import. */
@@ -1797,7 +2114,7 @@ export class WasmBackendAdapter implements SheetBackend {
       edits();
     } finally {
       engine.end_edit_group();
-      this.cache.clear();
+      this.invalidateCache();
     }
   }
 
@@ -1955,7 +2272,7 @@ export class WasmBackendAdapter implements SheetBackend {
   listDataValidations(sheet: number, at: CellCoord): readonly DataValidation[] {
     return this.readJson(
       `validations:${sheet}:${at.row}:${at.col}`,
-      (e) => e.data_validations(sheet, at.row, at.col),
+      (e) => (typeof e.data_validations === 'function' ? e.data_validations(sheet, at.row, at.col) : undefined),
       [],
     );
   }
@@ -2091,12 +2408,16 @@ export class WasmBackendAdapter implements SheetBackend {
 
   private requireEngine(): WasmWorkbookEngineInstance {
     if (!this.engine) {
-      const isVi = this.localeId.toLowerCase().startsWith('vi');
+      const lc = this.localeId.toLowerCase();
+      const isVi = lc.startsWith('vi');
+      const isZh = lc.startsWith('zh');
       throw new SheetBackendError(
         'WASM_NOT_READY',
         isVi
           ? 'Lõi WASM chưa sẵn sàng. Chờ whenReady() hoàn tất, sau đó kết nối cộng tác.'
-          : 'The WASM engine is not ready yet. Wait for whenReady() to complete before connecting collaboration.',
+          : isZh
+            ? 'WASM 引擎尚未就绪。请等待 whenReady() 完成后再连接协作。'
+            : 'The WASM engine is not ready yet. Wait for whenReady() to complete before connecting collaboration.',
       );
     }
     return this.engine;
@@ -2147,13 +2468,14 @@ export class WasmBackendAdapter implements SheetBackend {
     this.themeArgs = [darkMode, cellBack, cellText, gridLine];
     this.engine?.set_theme_tokens(darkMode, cellBack, cellText, gridLine);
     this.blank.setThemeTokens(darkMode, cellBack, cellText, gridLine);
+    this.contentVersion++;
   }
 
   setDisplayMode(mode: GridDisplayMode): void {
     this.displayMode = mode;
     this.engine?.set_table_mode(mode === 'table');
     this.blank.setDisplayMode(mode);
-    this.cache.clear();
+    this.invalidateCache();
   }
 
   getDisplayMode(): GridDisplayMode {
@@ -2164,7 +2486,7 @@ export class WasmBackendAdapter implements SheetBackend {
     this.localeId = localeId;
     this.engine?.set_locale(localeId);
     this.blank.setLocale(localeId);
-    this.cache.clear();
+    this.invalidateCache();
   }
 
   getLocale(): SupportedLocaleId {
@@ -2172,7 +2494,20 @@ export class WasmBackendAdapter implements SheetBackend {
   }
 
   attachPluginRegistry(registry: PluginRegistry | null): void {
+    for (const unsub of this.pluginUnsubs) unsub();
+    this.pluginUnsubs.length = 0;
     this.plugins = registry;
+    this.contentVersion++;
+    if (registry) {
+      const onPluginChange = (): void => {
+        this.contentVersion++;
+        if (this.engine) this.syncPlugins(this.engine);
+      };
+      this.pluginUnsubs.push(
+        registry.on('registered', onPluginChange),
+        registry.on('unregistered', onPluginChange),
+      );
+    }
     if (this.engine) this.syncPlugins(this.engine);
   }
 
@@ -2192,13 +2527,14 @@ export class WasmBackendAdapter implements SheetBackend {
         return result.ok ? result.value : { error: result.error, message: result.message };
       });
     }
-    engine.set_cell_coord_tags((this.plugins?.list().length ?? 0) > 0);
+    engine.set_cell_coord_tags(hasCellDecorators(this.plugins));
     if (this.registeredFunctions.size > 0) engine.recalculate();
-    this.cache.clear();
+    this.invalidateCache();
   }
 
   setSelectionState(state: SelectionRenderState): void {
     this.selection = state;
+    this.overlayVersion++;
     if (this.engine) this.pushSelection(this.engine);
     else this.blank.setSelectionState(state);
   }
@@ -2217,6 +2553,7 @@ export class WasmBackendAdapter implements SheetBackend {
 
   setPeerPresences(peers: readonly SyncPeerPresence[]): void {
     this.peers = peers;
+    this.overlayVersion++;
     if (this.engine) this.pushPeers(this.engine);
   }
 
@@ -2236,10 +2573,25 @@ export class WasmBackendAdapter implements SheetBackend {
   }
 
   setFindHighlights(state: FindMatchState): void {
+    this.findState = state;
+    this.overlayVersion++;
     this.engine?.set_find_matches(
       state.matches.flatMap((m) => [m.row, m.col]),
       state.currentIndex,
     );
+  }
+
+  getContentVersion(): number {
+    return this.contentVersion;
+  }
+
+  getOverlayState(): BackendOverlayState {
+    return {
+      selection: this.selection,
+      peers: this.peers,
+      find: this.findState,
+      overlayVersion: this.overlayVersion,
+    };
   }
 
   /** Returns the drawn frame as a view into WASM memory, valid until the next engine call. */
@@ -2275,6 +2627,7 @@ export class WasmBackendAdapter implements SheetBackend {
   setActiveSheetIndex(index: number): void {
     if (index === this.activeIndex || !this.tabs[index]) return;
     this.activeIndex = index;
+    this.contentVersion++;
     this.emitSheetChange('switch');
   }
 
@@ -2284,7 +2637,8 @@ export class WasmBackendAdapter implements SheetBackend {
 
   addSheet(name?: string): number {
     const taken = new Set(this.listSheets().map((t) => t.name.toLowerCase()));
-    const prefix = this.localeId.toLowerCase().startsWith('vi') ? 'Trang tính ' : 'Sheet';
+    const lc = this.localeId.toLowerCase();
+    const prefix = lc.startsWith('vi') ? 'Trang tính ' : lc.startsWith('zh') ? '工作表' : 'Sheet';
     let n = this.tabs.length + 1;
     while (taken.has(`${prefix}${n}`.toLowerCase())) n++;
     const wanted = name?.trim() || `${prefix}${n}`;
@@ -2378,7 +2732,7 @@ export class WasmBackendAdapter implements SheetBackend {
       ...(colors[index] ? { tabColor: argbToHex(colors[index]!, false) } : {}),
       ...(hidden[index] ? { hidden: true } : {}),
     }));
-    this.cache.clear();
+    this.invalidateCache();
   }
 
   /** Stays on the same worksheet, or the closest visible one once it is hidden or gone. */
@@ -2485,6 +2839,20 @@ export class WasmBackendAdapter implements SheetBackend {
     return { col, offsetPx: Math.max(0, contentX - this.engine.col_offset_px(sheet, col)) };
   }
 
+  getVisibleAxisLayout(
+    sheet: number,
+    scrollX: number,
+    scrollY: number,
+    viewportW: number,
+    viewportH: number,
+  ): ArrayLike<number> | null {
+    const engine = this.engine;
+    if (!engine || typeof engine.visible_axis_layout !== 'function') {
+      return null;
+    }
+    return engine.visible_axis_layout(sheet, scrollX, scrollY, viewportW, viewportH);
+  }
+
   setRowHeight(sheet: number, row: number, heightPx: number): void {
     this.edit((e) => e.set_row_height(sheet, row, heightPx, Date.now()), undefined);
   }
@@ -2495,12 +2863,12 @@ export class WasmBackendAdapter implements SheetBackend {
 
   previewRowHeight(sheet: number, row: number, heightPx: number): void {
     this.engine?.preview_row_height(sheet, row, heightPx);
-    this.cache.clear();
+    this.invalidateCache();
   }
 
   previewColWidth(sheet: number, col: number, widthPx: number): void {
     this.engine?.preview_col_width(sheet, col, widthPx);
-    this.cache.clear();
+    this.invalidateCache();
   }
 
   setHidden(sheet: number, axis: Axis, spans: readonly AxisSpan[], hidden: boolean): void {
@@ -2531,8 +2899,12 @@ export class WasmBackendAdapter implements SheetBackend {
    * ------------------------------------------------------------------------ */
 
   getCellSnapshot(sheet: number, row: number, col: number): CellSnapshot {
-    if (!this.engine) return this.blank.getCellSnapshot(0, row, col);
-    return JSON.parse(this.engine.cell_snapshot(sheet, row, col)) as CellSnapshot;
+    const engine = this.engine;
+    if (!engine) return this.blank.getCellSnapshot(0, row, col);
+    return this.cached(
+      `snap:${sheet}:${row}:${col}`,
+      () => JSON.parse(engine.cell_snapshot(sheet, row, col)) as CellSnapshot,
+    );
   }
 
   private snapshotRange(sheet: number, range: CellRange): CellSnapshot[] {
@@ -2814,14 +3186,382 @@ export class WasmBackendAdapter implements SheetBackend {
   }
 
   /* ------------------------------------------------------------------------
+   * Phase 2: View Flags, Flash Fill, Smart Data Cleanup, Column Stats & Local Filter Views
+   * ------------------------------------------------------------------------ */
+
+  private bumpContentVersion(): void {
+    this.invalidateCache();
+  }
+
+  getSheetViewFlags(sheet: number): SheetViewFlags {
+    const engine = this.engine;
+    if (engine && typeof engine.get_sheet_view_flags === 'function') {
+      return this.cached(`view-flags:${sheet}`, () => {
+        const parsed = JSON.parse(engine.get_sheet_view_flags!(sheet)) as Partial<SheetViewFlags>;
+        return {
+          showGridlines: parsed.showGridlines ?? true,
+          showFormulas: parsed.showFormulas ?? false,
+        };
+      });
+    }
+    const existing = this.fallbackViewFlags.get(sheet);
+    return existing ? { ...existing } : { showGridlines: true, showFormulas: false };
+  }
+
+  setSheetShowGridlines(sheet: number, show: boolean): boolean {
+    const engine = this.engine;
+    if (engine && typeof engine.set_sheet_show_gridlines === 'function') {
+      return this.edit((e) => Boolean(e.set_sheet_show_gridlines!(sheet, show)), false);
+    }
+    const cur = this.fallbackViewFlags.get(sheet) ?? { showGridlines: true, showFormulas: false };
+    const changed = cur.showGridlines !== show;
+    this.fallbackViewFlags.set(sheet, { ...cur, showGridlines: show });
+    if (changed) this.bumpContentVersion();
+    return changed;
+  }
+
+  setSheetShowFormulas(sheet: number, show: boolean): boolean {
+    const engine = this.engine;
+    if (engine && typeof engine.set_sheet_show_formulas === 'function') {
+      return this.edit((e) => Boolean(e.set_sheet_show_formulas!(sheet, show)), false);
+    }
+    const cur = this.fallbackViewFlags.get(sheet) ?? { showGridlines: true, showFormulas: false };
+    const changed = cur.showFormulas !== show;
+    this.fallbackViewFlags.set(sheet, { ...cur, showFormulas: show });
+    if (changed) this.bumpContentVersion();
+    return changed;
+  }
+
+  flashFill(sheet: number, range: CellRange): FlashFillResult {
+    const r = normalizeRange(range);
+    const engine = this.engine;
+    if (engine && typeof engine.flash_fill === 'function') {
+      return this.edit(
+        (e) => {
+          const parsed = JSON.parse(
+            e.flash_fill!(sheet, r.startRow, r.startCol, r.endRow, r.endCol),
+          ) as FlashFillResult;
+          if (parsed.appliedRange) {
+            this.growGrid(e, sheet, parsed.appliedRange.endRow, parsed.appliedRange.endCol);
+          }
+          return parsed;
+        },
+        { filled: 0, pattern: '', appliedRange: null },
+      );
+    }
+    const res = fallbackFlashFill(this, sheet, r);
+    if (res.filled > 0) this.bumpContentVersion();
+    return res;
+  }
+
+  trimWhitespace(sheet: number, range: CellRange): TrimWhitespaceResult {
+    const r = normalizeRange(range);
+    const engine = this.engine;
+    if (engine && typeof engine.trim_whitespace === 'function') {
+      return this.edit(
+        (e) =>
+          JSON.parse(
+            e.trim_whitespace!(sheet, r.startRow, r.startCol, r.endRow, r.endCol),
+          ) as TrimWhitespaceResult,
+        { trimmedCells: 0 },
+      );
+    }
+    const res = fallbackTrimWhitespace(this, sheet, r);
+    if (res.trimmedCells > 0) this.bumpContentVersion();
+    return res;
+  }
+
+  changeCase(sheet: number, range: CellRange, mode: ChangeCaseMode): ChangeCaseResult {
+    const r = normalizeRange(range);
+    const engine = this.engine;
+    if (engine && typeof engine.change_case === 'function') {
+      return this.edit(
+        (e) =>
+          JSON.parse(
+            e.change_case!(sheet, r.startRow, r.startCol, r.endRow, r.endCol, mode),
+          ) as ChangeCaseResult,
+        { changedCells: 0 },
+      );
+    }
+    const res = fallbackChangeCase(this, sheet, r, mode);
+    if (res.changedCells > 0) this.bumpContentVersion();
+    return res;
+  }
+
+  convertTextToNumbers(sheet: number, range: CellRange): ConvertTextToNumbersResult {
+    const r = normalizeRange(range);
+    const engine = this.engine;
+    if (engine && typeof engine.convert_text_to_numbers === 'function') {
+      return this.edit(
+        (e) =>
+          JSON.parse(
+            e.convert_text_to_numbers!(sheet, r.startRow, r.startCol, r.endRow, r.endCol),
+          ) as ConvertTextToNumbersResult,
+        { convertedCells: 0 },
+      );
+    }
+    const res = fallbackConvertTextToNumbers(this, sheet, r);
+    if (res.convertedCells > 0) this.bumpContentVersion();
+    return res;
+  }
+
+  removeBlankRows(sheet: number, range: CellRange): RemoveBlankRowsResult {
+    const r = normalizeRange(range);
+    const engine = this.engine;
+    if (engine && typeof engine.remove_blank_rows === 'function') {
+      return this.edit(
+        (e) =>
+          JSON.parse(
+            e.remove_blank_rows!(sheet, r.startRow, r.startCol, r.endRow, r.endCol),
+          ) as RemoveBlankRowsResult,
+        { removedRows: 0 },
+      );
+    }
+    const res = fallbackRemoveBlankRows(this, sheet, r);
+    if (res.removedRows > 0) this.bumpContentVersion();
+    return res;
+  }
+
+  randomizeRange(sheet: number, range: CellRange, seed?: number): RandomizeRangeResult {
+    const r = normalizeRange(range);
+    const actualSeed = (seed ?? ((Date.now() ^ 0x5f3759df) >>> 0)) >>> 0;
+    const engine = this.engine;
+    if (engine && typeof engine.randomize_range === 'function') {
+      return this.edit(
+        (e) =>
+          JSON.parse(
+            e.randomize_range!(sheet, r.startRow, r.startCol, r.endRow, r.endCol, actualSeed),
+          ) as RandomizeRangeResult,
+        { shuffledRows: 0 },
+      );
+    }
+    const res = fallbackRandomizeRange(this, sheet, r, actualSeed);
+    if (res.shuffledRows > 0) this.bumpContentVersion();
+    return res;
+  }
+
+  inspectCleanupSuggestions(sheet: number, range: CellRange): CleanupSuggestions {
+    const r = normalizeRange(range);
+    const engine = this.engine;
+    if (engine && typeof engine.inspect_cleanup_suggestions === 'function') {
+      return JSON.parse(
+        engine.inspect_cleanup_suggestions(sheet, r.startRow, r.startCol, r.endRow, r.endCol),
+      ) as CleanupSuggestions;
+    }
+    return fallbackInspectCleanupSuggestions(this, sheet, r);
+  }
+
+  columnStats(sheet: number, col: number, startRow: number, endRow: number): ColumnStatsResult {
+    const r1 = Math.min(startRow, endRow);
+    const r2 = Math.max(startRow, endRow);
+    const engine = this.engine;
+    if (engine && typeof engine.column_stats === 'function') {
+      return JSON.parse(engine.column_stats(sheet, col, r1, r2)) as ColumnStatsResult;
+    }
+    return fallbackColumnStats(this, sheet, col, r1, r2);
+  }
+
+  fillDown(sheet: number, range: CellRange): number {
+    const engine = this.engine;
+    const raw = normalizeRange(range);
+    const r =
+      engine && typeof engine.sheet_metrics === 'function' && typeof engine.used_bounds === 'function'
+        ? this.clipToData(sheet, raw)
+        : raw;
+    if (engine && typeof engine.fill_down === 'function') {
+      return this.edit((e) => {
+        const filled = e.fill_down!(sheet, r.startRow, r.startCol, r.endRow, r.endCol);
+        this.growGrid(e, sheet, r.endRow, r.endCol);
+        return filled;
+      }, 0);
+    }
+    const target: CellRange =
+      r.startRow === r.endRow ? { ...r, startRow: Math.max(0, r.startRow - 1) } : r;
+    if (target.endRow <= target.startRow) return 0;
+    this.fillRange(sheet, { ...target, endRow: target.startRow }, target);
+    return (target.endRow - target.startRow) * (target.endCol - target.startCol + 1);
+  }
+
+  fillRight(sheet: number, range: CellRange): number {
+    const engine = this.engine;
+    const raw = normalizeRange(range);
+    const r =
+      engine && typeof engine.sheet_metrics === 'function' && typeof engine.used_bounds === 'function'
+        ? this.clipToData(sheet, raw)
+        : raw;
+    if (engine && typeof engine.fill_right === 'function') {
+      return this.edit((e) => {
+        const filled = e.fill_right!(sheet, r.startRow, r.startCol, r.endRow, r.endCol);
+        this.growGrid(e, sheet, r.endRow, r.endCol);
+        return filled;
+      }, 0);
+    }
+    const target: CellRange =
+      r.startCol === r.endCol ? { ...r, startCol: Math.max(0, r.startCol - 1) } : r;
+    if (target.endCol <= target.startCol) return 0;
+    this.fillRange(sheet, { ...target, endCol: target.startCol }, target);
+    return (target.endRow - target.startRow + 1) * (target.endCol - target.startCol);
+  }
+
+  listFilterViews(sheet: number): readonly LocalFilterView[] {
+    const engine = this.engine;
+    if (engine && typeof engine.list_filter_views === 'function') {
+      return JSON.parse(engine.list_filter_views(sheet)) as LocalFilterView[];
+    }
+    const state = this.fallbackFilterViews.get(sheet);
+    if (!state) return [];
+    return state.views.map((v) => ({
+      id: v.id,
+      name: v.name,
+      active: state.activeId === v.id,
+      criteriaCount: v.criteriaCount,
+      hiddenCount: v.hiddenCount,
+    }));
+  }
+
+  saveLocalFilterView(
+    sheet: number,
+    name: string,
+    range: CellRange,
+    criteriaJson: string,
+  ): LocalFilterView {
+    const r = normalizeRange(range);
+    const engine = this.engine;
+    if (engine && typeof engine.save_local_filter_view === 'function') {
+      const view = JSON.parse(
+        engine.save_local_filter_view(sheet, name, r.startRow, r.startCol, r.endRow, r.endCol, criteriaJson),
+      ) as LocalFilterView;
+      this.bumpContentVersion();
+      return view;
+    }
+    let state = this.fallbackFilterViews.get(sheet);
+    if (!state) {
+      state = { activeId: null, views: [] };
+      this.fallbackFilterViews.set(sheet, state);
+    }
+    const criteria = parseFilterViewCriteria(criteriaJson);
+    const id = `fv-${Date.now()}-${state.views.length + 1}`;
+    const entry = {
+      id,
+      name: name.trim() || `Filter View ${state.views.length + 1}`,
+      range: r,
+      criteriaJson,
+      criteriaCount: criteria.length,
+      hiddenCount: 0,
+    };
+    state.views.push(entry);
+    this.bumpContentVersion();
+    return {
+      id: entry.id,
+      name: entry.name,
+      active: false,
+      criteriaCount: entry.criteriaCount,
+      hiddenCount: entry.hiddenCount,
+    };
+  }
+
+  applyLocalFilterView(sheet: number, viewId: string): boolean {
+    const engine = this.engine;
+    if (engine && typeof engine.apply_local_filter_view === 'function') {
+      const ok = Boolean(engine.apply_local_filter_view(sheet, viewId));
+      if (ok) this.bumpContentVersion();
+      return ok;
+    }
+    const state = this.fallbackFilterViews.get(sheet);
+    if (!state || !state.views.some((v) => v.id === viewId)) return false;
+    state.activeId = viewId;
+    this.bumpContentVersion();
+    return true;
+  }
+
+  exitLocalFilterView(sheet: number): boolean {
+    const engine = this.engine;
+    if (engine && typeof engine.exit_local_filter_view === 'function') {
+      const ok = Boolean(engine.exit_local_filter_view(sheet));
+      if (ok) this.bumpContentVersion();
+      return ok;
+    }
+    const state = this.fallbackFilterViews.get(sheet);
+    if (!state || state.activeId === null) return false;
+    state.activeId = null;
+    this.bumpContentVersion();
+    return true;
+  }
+
+  deleteLocalFilterView(sheet: number, viewId: string): boolean {
+    const engine = this.engine;
+    if (engine && typeof engine.delete_local_filter_view === 'function') {
+      const ok = Boolean(engine.delete_local_filter_view(sheet, viewId));
+      if (ok) this.bumpContentVersion();
+      return ok;
+    }
+    const state = this.fallbackFilterViews.get(sheet);
+    if (!state) return false;
+    const before = state.views.length;
+    state.views = state.views.filter((v) => v.id !== viewId);
+    if (state.activeId === viewId) state.activeId = null;
+    const removed = state.views.length < before;
+    if (removed) this.bumpContentVersion();
+    return removed;
+  }
+
+  /* ------------------------------------------------------------------------
+   * Drawings, Media & Formula Cache Status
+   * ------------------------------------------------------------------------ */
+
+  getSheetDrawings(sheet: number): readonly SheetDrawingItem[] {
+    const engine = this.engine;
+    if (!engine || typeof engine.get_sheet_drawings_json !== 'function') {
+      return [];
+    }
+    return this.cached(`drawings:${sheet}`, () => {
+      try {
+        const raw = engine.get_sheet_drawings_json!(sheet);
+        if (!raw || raw === '[]') return [];
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? (parsed as SheetDrawingItem[]) : [];
+      } catch {
+        return [];
+      }
+    });
+  }
+
+  getMediaAsset(mediaId: number): MediaAsset | null {
+    const engine = this.engine;
+    if (!engine || typeof engine.get_media_bytes !== 'function') {
+      return null;
+    }
+    const bytes = engine.get_media_bytes(mediaId);
+    if (!bytes) {
+      return null;
+    }
+    const mime =
+      (typeof engine.get_media_mime === 'function' ? engine.get_media_mime(mediaId) : undefined) ??
+      'application/octet-stream';
+    return { bytes, mime };
+  }
+
+  hasUncachedFormulas(): boolean {
+    return Boolean(this.engine?.has_uncached_formulas?.());
+  }
+
+  /* ------------------------------------------------------------------------
    * Printing
    * ------------------------------------------------------------------------ */
 
   getPrintSheetSnapshot(sheet: number, workbookTitle = 'RSpreadsheet'): PrintSheetSnapshot {
     const used = this.engine?.used_bounds(sheet) ?? [];
     const merges = this.listMergedRegions(sheet);
-    const endRow = Math.max(used[2] ?? 0, ...merges.map((m) => m.endRow));
-    const endCol = Math.max(used[3] ?? 0, ...merges.map((m) => m.endCol));
+    const drawings = this.getSheetDrawings(sheet);
+    let endRow = Math.max(used[2] ?? 0, ...merges.map((m) => m.endRow));
+    let endCol = Math.max(used[3] ?? 0, ...merges.map((m) => m.endCol));
+    for (const d of drawings) {
+      if (d.hidden) continue;
+      const dRow = d.toRow ?? d.fromRow;
+      const dCol = d.toCol ?? d.fromCol;
+      if (dRow > endRow && dRow < EXCEL_MAX_ROWS) endRow = dRow;
+      if (dCol > endCol && dCol < EXCEL_MAX_COLS) endCol = dCol;
+    }
     const rows = Array.from({ length: endRow + 1 }, (_, r) => r);
     const cols = Array.from({ length: endCol + 1 }, (_, c) => c);
     const cells = new Map(
@@ -2840,6 +3580,8 @@ export class WasmBackendAdapter implements SheetBackend {
       hiddenRows: new Set(rows.filter((r) => this.isRowHidden(sheet, r))),
       hiddenCols: new Set(cols.filter((c) => this.isColHidden(sheet, c))),
       merges,
+      drawings,
+      getMediaAsset: (mediaId) => this.getMediaAsset(mediaId),
       getCell: (row, col) => {
         const snap = cells.get(row * EXCEL_MAX_COLS + col);
         return {
@@ -2891,6 +3633,7 @@ export class RemoteHostBackendAdapter implements SheetBackend {
   private sharedBuffer: ArrayBufferLike | null = null;
   private sharedOffset = 0;
   private sharedByteLength = 0;
+  private sharedBufferVersion = 0;
   private readonly fallback: StandaloneLightBackend;
   readonly subscribeEdits = reportEdits(this);
 
@@ -2910,15 +3653,18 @@ export class RemoteHostBackendAdapter implements SheetBackend {
     this.sharedBuffer = buffer;
     this.sharedOffset = byteOffset;
     this.sharedByteLength = len;
+    this.sharedBufferVersion++;
   }
 
   async loadBytes(bytes: Uint8Array, recalculate = false): Promise<void> {
     if (this.transport.invokeBinary) {
       await this.transport.invokeBinary({ cmd: 'load_bytes', payload: { recalculate } }, bytes);
+      this.sharedBufferVersion++;
       return;
     }
     this.transport.postCommand({ cmd: 'load_bytes', payload: { byteLength: bytes.byteLength, recalculate } });
     await this.fallback.loadBytes(bytes, recalculate);
+    this.sharedBufferVersion++;
   }
 
   async saveXlsx(): Promise<Uint8Array> {
@@ -3277,8 +4023,96 @@ export class RemoteHostBackendAdapter implements SheetBackend {
   setFindHighlights(state: FindMatchState): void {
     this.fallback.setFindHighlights(state);
   }
+  getContentVersion(): number | undefined {
+    if (this.transport.getSharedFrameSlice) {
+      return undefined;
+    }
+    return this.fallback.getContentVersion() + this.sharedBufferVersion;
+  }
+  getOverlayState(): BackendOverlayState {
+    return this.fallback.getOverlayState();
+  }
   getPrintSheetSnapshot(sheet: number, workbookTitle?: string): PrintSheetSnapshot {
     return this.fallback.getPrintSheetSnapshot(sheet, workbookTitle);
+  }
+  getSheetDrawings(sheet: number): readonly SheetDrawingItem[] {
+    return this.fallback.getSheetDrawings(sheet);
+  }
+  getMediaAsset(mediaId: number): MediaAsset | null {
+    return this.fallback.getMediaAsset(mediaId);
+  }
+  hasUncachedFormulas(): boolean {
+    return this.fallback.hasUncachedFormulas();
+  }
+
+  getSheetViewFlags(sheet: number): SheetViewFlags {
+    return this.fallback.getSheetViewFlags(sheet);
+  }
+  setSheetShowGridlines(sheet: number, show: boolean): boolean {
+    this.transport.postCommand({ cmd: 'set_sheet_show_gridlines', payload: { sheet, show } });
+    return this.fallback.setSheetShowGridlines(sheet, show);
+  }
+  setSheetShowFormulas(sheet: number, show: boolean): boolean {
+    this.transport.postCommand({ cmd: 'set_sheet_show_formulas', payload: { sheet, show } });
+    return this.fallback.setSheetShowFormulas(sheet, show);
+  }
+  flashFill(sheet: number, range: CellRange): FlashFillResult {
+    this.transport.postCommand({ cmd: 'flash_fill', payload: { sheet, range } });
+    return this.fallback.flashFill(sheet, range);
+  }
+  trimWhitespace(sheet: number, range: CellRange): TrimWhitespaceResult {
+    this.transport.postCommand({ cmd: 'trim_whitespace', payload: { sheet, range } });
+    return this.fallback.trimWhitespace(sheet, range);
+  }
+  changeCase(sheet: number, range: CellRange, mode: ChangeCaseMode): ChangeCaseResult {
+    this.transport.postCommand({ cmd: 'change_case', payload: { sheet, range, mode } });
+    return this.fallback.changeCase(sheet, range, mode);
+  }
+  convertTextToNumbers(sheet: number, range: CellRange): ConvertTextToNumbersResult {
+    this.transport.postCommand({ cmd: 'convert_text_to_numbers', payload: { sheet, range } });
+    return this.fallback.convertTextToNumbers(sheet, range);
+  }
+  removeBlankRows(sheet: number, range: CellRange): RemoveBlankRowsResult {
+    this.transport.postCommand({ cmd: 'remove_blank_rows', payload: { sheet, range } });
+    return this.fallback.removeBlankRows(sheet, range);
+  }
+  randomizeRange(sheet: number, range: CellRange, seed?: number): RandomizeRangeResult {
+    this.transport.postCommand({ cmd: 'randomize_range', payload: { sheet, range, seed } });
+    return this.fallback.randomizeRange(sheet, range, seed);
+  }
+  inspectCleanupSuggestions(sheet: number, range: CellRange): CleanupSuggestions {
+    return this.fallback.inspectCleanupSuggestions(sheet, range);
+  }
+  columnStats(sheet: number, col: number, startRow: number, endRow: number): ColumnStatsResult {
+    return this.fallback.columnStats(sheet, col, startRow, endRow);
+  }
+  fillDown(sheet: number, range: CellRange): number {
+    this.transport.postCommand({ cmd: 'fill_down', payload: { sheet, range } });
+    return this.fallback.fillDown(sheet, range);
+  }
+  fillRight(sheet: number, range: CellRange): number {
+    this.transport.postCommand({ cmd: 'fill_right', payload: { sheet, range } });
+    return this.fallback.fillRight(sheet, range);
+  }
+  listFilterViews(sheet: number): readonly LocalFilterView[] {
+    return this.fallback.listFilterViews(sheet);
+  }
+  saveLocalFilterView(
+    sheet: number,
+    name: string,
+    range: CellRange,
+    criteriaJson: string,
+  ): LocalFilterView {
+    return this.fallback.saveLocalFilterView(sheet, name, range, criteriaJson);
+  }
+  applyLocalFilterView(sheet: number, viewId: string): boolean {
+    return this.fallback.applyLocalFilterView(sheet, viewId);
+  }
+  exitLocalFilterView(sheet: number): boolean {
+    return this.fallback.exitLocalFilterView(sheet);
+  }
+  deleteLocalFilterView(sheet: number, viewId: string): boolean {
+    return this.fallback.deleteLocalFilterView(sheet, viewId);
   }
 }
 
@@ -3319,6 +4153,15 @@ interface LightCellRecord {
   spillBlockedRange?: CellRange;
 }
 
+interface LightFilterViewRecord {
+  readonly id: string;
+  readonly name: string;
+  readonly range: CellRange;
+  readonly criteriaJson: string;
+  readonly criteria: readonly ParsedFilterViewCriterion[];
+  hiddenRows: Set<number>;
+}
+
 interface LightSheetData {
   id: number;
   name: string;
@@ -3338,6 +4181,10 @@ interface LightSheetData {
   columnFilters: Map<number, Set<string>>;
   columnColorFilters: Map<number, ActiveColorFilter>;
   columnSort: { col: number; direction: 'asc' | 'desc' } | null;
+  showGridlines: boolean;
+  showFormulas: boolean;
+  filterViews: LightFilterViewRecord[];
+  activeFilterViewId: string | null;
 }
 
 interface LightCollabOp {
@@ -3399,17 +4246,22 @@ export class StandaloneLightBackend implements SheetBackend {
   private readonly rsf1Encoder = new Rsf1Encoder();
   private readonly collabOps: LightCollabOp[] = [];
   private collabSeq = 0;
-  readonly subscribeEdits = reportEdits(this);
+  private contentVersion = 0;
+  private overlayVersion = 0;
+  readonly subscribeEdits = reportEdits(this, () => {
+    this.contentVersion++;
+  });
 
   constructor(options: StandaloneLightBackendOptions = {}) {
     this.localeId = options.localeId ?? 'vi-VN';
     this.displayMode = options.mode ?? 'sheet';
     const rowCount = Math.min(EXCEL_MAX_ROWS, Math.max(50, options.initialRowCount ?? 1_000));
     const colCount = Math.min(EXCEL_MAX_COLS, Math.max(10, options.initialColCount ?? 52));
+    const lc = this.localeId.toLowerCase();
     const names =
       options.sheetNames && options.sheetNames.length > 0
         ? options.sheetNames
-        : [this.localeId.startsWith('vi') ? 'Trang tính 1' : 'Sheet1'];
+        : [lc.startsWith('vi') ? 'Trang tính 1' : lc.startsWith('zh') ? '工作表1' : 'Sheet1'];
 
     for (const name of names) {
       this.sheets.push(this.createEmptySheet(name, rowCount, colCount));
@@ -3436,6 +4288,10 @@ export class StandaloneLightBackend implements SheetBackend {
       columnFilters: new Map(),
       columnColorFilters: new Map(),
       columnSort: null,
+      showGridlines: true,
+      showFormulas: false,
+      filterViews: [],
+      activeFilterViewId: null,
     };
   }
 
@@ -3580,6 +4436,10 @@ export class StandaloneLightBackend implements SheetBackend {
       columnFilters: new Map(),
       columnColorFilters: new Map(),
       columnSort: null,
+      showGridlines: true,
+      showFormulas: false,
+      filterViews: [],
+      activeFilterViewId: null,
     }));
     this.recalculateAll();
   }
@@ -3624,16 +4484,22 @@ export class StandaloneLightBackend implements SheetBackend {
   async loadBytes(bytes: Uint8Array, _recalculate = false): Promise<void> {
     const format = detectSpreadsheetFormat(bytes);
     if (format === 'xls' || format === 'xlsx') {
-      const isVi = this.localeId.toLowerCase().startsWith('vi');
+      const lc = this.localeId.toLowerCase();
+      const isVi = lc.startsWith('vi');
+      const isZh = lc.startsWith('zh');
       throw new SheetBackendError(
         'UNSUPPORTED_BINARY_FORMAT',
         format === 'xls'
           ? isVi
             ? 'StandaloneLightBackend không giải mã trực tiếp nhị phân .xls; hãy gắn WasmBackendAdapter hoặc RemoteHostBackendAdapter.'
-            : 'StandaloneLightBackend cannot decode binary .xls files directly; attach WasmBackendAdapter or RemoteHostBackendAdapter.'
+            : isZh
+              ? 'StandaloneLightBackend 无法直接解析 .xls 二进制文件，请使用 WasmBackendAdapter 或 RemoteHostBackendAdapter。'
+              : 'StandaloneLightBackend cannot decode binary .xls files directly; attach WasmBackendAdapter or RemoteHostBackendAdapter.'
           : isVi
             ? 'StandaloneLightBackend chỉ dùng cho CSV/TSV/fallback; hãy gắn WasmBackendAdapter để đọc/ghi .xlsx đầy đủ.'
-            : 'StandaloneLightBackend supports CSV/TSV/fallback only; attach WasmBackendAdapter for full .xlsx read/write support.',
+            : isZh
+              ? 'StandaloneLightBackend 仅支持 CSV/TSV 或回退模式，请使用 WasmBackendAdapter 以完整读写 .xlsx 文件。'
+              : 'StandaloneLightBackend supports CSV/TSV/fallback only; attach WasmBackendAdapter for full .xlsx read/write support.',
       );
     }
 
@@ -3925,6 +4791,10 @@ export class StandaloneLightBackend implements SheetBackend {
           const [rStr, cStr] = key.split(':');
           evalCell(sIdx, Number(rStr), Number(cStr));
         }
+      }
+      const activeFv = this.activeLocalFilterView(sheet);
+      if (activeFv) {
+        activeFv.hiddenRows = this.computeFilterViewHiddenRows(sIdx, activeFv.range, activeFv.criteria);
       }
     }
   }
@@ -4444,6 +5314,7 @@ export class StandaloneLightBackend implements SheetBackend {
     const darkInk = cssColorToArgb(this.themeTokens.inkOnLightFill);
     const lightInk = cssColorToArgb(this.themeTokens.inkOnDarkFill);
     this.inkMap = new CellInkMap(cellBack, cellText, darkInk, lightInk, gridLine);
+    this.contentVersion++;
   }
 
   renderViewportFrame(
@@ -4476,6 +5347,9 @@ export class StandaloneLightBackend implements SheetBackend {
     }
     if (this.displayMode === 'table') {
       viewportFlags |= Rsf1ViewportFlags.TableMode;
+    }
+    if (!sheet.showGridlines) {
+      viewportFlags |= Rsf1ViewportFlags.HideGridlines;
     }
 
     const hasFrozenCols = sheet.frozenCols > 0;
@@ -4602,7 +5476,7 @@ export class StandaloneLightBackend implements SheetBackend {
       const drawnMerges = new Set<string>();
 
       for (let r = p.rStart; r <= p.rEnd; r++) {
-        if (sheet.hiddenRows.has(r)) continue;
+        if (this.isRowHidden(sheetIdx, r)) continue;
         const rowH = this.getRowHeightPx(sheetIdx, r);
         if (rowH <= 0) continue;
 
@@ -4649,14 +5523,17 @@ export class StandaloneLightBackend implements SheetBackend {
               : 0;
           const paintedBgArgb = rawFillArgb !== 0 ? rawFillArgb : defaultBgArgb;
 
+          const showingFormula = sheet.showFormulas && Boolean(rec?.formula);
           const hasExplicitInk = Boolean(rec?.style.fgColor);
           const rawInkArgb = hasExplicitInk ? cssColorToArgb(rec!.style.fgColor!) : 0;
           const resolvedFgArgb =
-            snap.valueKind === 'error' && !hasExplicitInk
+            !showingFormula && snap.valueKind === 'error' && !hasExplicitInk
               ? cssColorToArgb(this.themeTokens.error)
               : this.inkMap.resolveTextArgb(rawFillArgb, hasExplicitInk, rawInkArgb);
 
-          const hAlign = resolveEffectiveHAlign(snap.style.hAlign, snap.valueKind);
+          const hAlign = showingFormula
+            ? Rsf1HAlign.Left
+            : resolveEffectiveHAlign(snap.style.hAlign, snap.valueKind);
           const vAlign = resolveEffectiveVAlign(snap.style.vAlign);
 
           const hasFilterOnCell =
@@ -4665,7 +5542,7 @@ export class StandaloneLightBackend implements SheetBackend {
             targetCol >= sheet.autoFilterRange.startCol &&
             targetCol <= sheet.autoFilterRange.endCol;
 
-          const isCheckbox = Boolean(rec?.style.checkbox);
+          const isCheckbox = Boolean(rec?.style.checkbox) && !showingFormula;
           const cellIndex = cells.length;
 
           cells.push({
@@ -4675,7 +5552,7 @@ export class StandaloneLightBackend implements SheetBackend {
             hPx,
             bgArgb: paintedBgArgb,
             fgArgb: resolvedFgArgb,
-            text: isCheckbox ? '' : snap.displayText,
+            text: isCheckbox ? '' : showingFormula ? rec!.formula! : snap.displayText,
             style: {
               hAlign,
               vAlign,
@@ -4691,8 +5568,8 @@ export class StandaloneLightBackend implements SheetBackend {
             },
           });
 
-          // Tag coordinate whenPluginRegistry has cell-decorator plugins or cell has special decorations
-          if (this.pluginRegistry) {
+          // Tag coordinate ONLY when PluginRegistry has cell-decorator plugins!
+          if (hasCellDecorators(this.pluginRegistry)) {
             overlays.push({
               kind: Rsf1OverlayKind.CellCoordTag,
               pane: p.pane,
@@ -4893,7 +5770,7 @@ export class StandaloneLightBackend implements SheetBackend {
 
       // 12-color Peer Presence overlays (name tag emitted ONLY in the anchor pane containing top-left corner!)
       for (const peer of this.peerPresences) {
-        if (peer.activeSheetId !== sheet.id && peer.activeSheetId !== sheetIdx) {
+        if (peer.activeSheetId !== sheet.id) {
           continue;
         }
         const peerRange = peer.selection
@@ -5041,6 +5918,7 @@ export class StandaloneLightBackend implements SheetBackend {
 
   collabJoin(_peerId: number, workbook: Uint8Array | null, nowMs = Date.now()): void {
     if (workbook) this.collabImportDelta(workbook, nowMs);
+    this.contentVersion++;
   }
 
   collabLeave(): void {}
@@ -5082,18 +5960,21 @@ export class StandaloneLightBackend implements SheetBackend {
 
   setDisplayMode(mode: GridDisplayMode): void {
     this.displayMode = mode;
+    this.contentVersion++;
   }
   getDisplayMode(): GridDisplayMode {
     return this.displayMode;
   }
   setLocale(localeId: SupportedLocaleId): void {
     this.localeId = localeId;
+    this.contentVersion++;
   }
   getLocale(): SupportedLocaleId {
     return this.localeId;
   }
   attachPluginRegistry(registry: PluginRegistry | null): void {
     this.pluginRegistry = registry;
+    this.contentVersion++;
     this.recalculateAll();
   }
 
@@ -5103,6 +5984,7 @@ export class StandaloneLightBackend implements SheetBackend {
   setActiveSheetIndex(index: number): void {
     if (index >= 0 && index < this.sheets.length && index !== this.activeSheetIdx) {
       this.activeSheetIdx = index;
+      this.contentVersion++;
       this.emitSheetChange('switch');
     }
   }
@@ -5114,11 +5996,14 @@ export class StandaloneLightBackend implements SheetBackend {
     }));
   }
   addSheet(name?: string): number {
+    const lc = this.localeId.toLowerCase();
     const baseName =
       name?.trim() ||
-      (this.localeId.startsWith('vi')
+      (lc.startsWith('vi')
         ? `Trang tính ${this.sheets.length + 1}`
-        : `Sheet${this.sheets.length + 1}`);
+        : lc.startsWith('zh')
+          ? `工作表${this.sheets.length + 1}`
+          : `Sheet${this.sheets.length + 1}`);
     let uniqueName = baseName;
     let suffix = 2;
     while (this.sheets.some((s) => s.name.toLowerCase() === uniqueName.toLowerCase())) {
@@ -5191,9 +6076,14 @@ export class StandaloneLightBackend implements SheetBackend {
     };
   }
 
+  private activeLocalFilterView(sheet: LightSheetData): LightFilterViewRecord | null {
+    if (!sheet.activeFilterViewId) return null;
+    return sheet.filterViews.find((v) => v.id === sheet.activeFilterViewId) ?? null;
+  }
+
   getRowHeightPx(sheetIdx: number, row: number): number {
     const sheet = this.getSheet(sheetIdx);
-    if (sheet.hiddenRows.has(row)) return 0;
+    if (this.isRowHidden(sheetIdx, row)) return 0;
     return sheet.rowHeights.get(row) ?? DEFAULT_ROW_HEIGHT_PX;
   }
 
@@ -5204,7 +6094,10 @@ export class StandaloneLightBackend implements SheetBackend {
   }
 
   isRowHidden(sheetIdx: number, row: number): boolean {
-    return this.getSheet(sheetIdx).hiddenRows.has(row);
+    const sheet = this.getSheet(sheetIdx);
+    if (sheet.hiddenRows.has(row)) return true;
+    const fv = this.activeLocalFilterView(sheet);
+    return fv ? fv.hiddenRows.has(row) : false;
   }
 
   isColHidden(sheetIdx: number, col: number): boolean {
@@ -5214,15 +6107,23 @@ export class StandaloneLightBackend implements SheetBackend {
   getRowOffsetPx(sheetIdx: number, row: number): number {
     const sheet = this.getSheet(sheetIdx);
     const clamped = Math.max(0, row);
+    const fvHidden = this.activeLocalFilterView(sheet)?.hiddenRows;
     let offset = clamped * DEFAULT_ROW_HEIGHT_PX;
     for (const [r, h] of sheet.rowHeights.entries()) {
-      if (r < clamped && !sheet.hiddenRows.has(r)) {
+      if (r < clamped && !sheet.hiddenRows.has(r) && !fvHidden?.has(r)) {
         offset += h - DEFAULT_ROW_HEIGHT_PX;
       }
     }
     for (const hiddenRow of sheet.hiddenRows) {
       if (hiddenRow < clamped) {
         offset -= DEFAULT_ROW_HEIGHT_PX;
+      }
+    }
+    if (fvHidden) {
+      for (const hiddenRow of fvHidden) {
+        if (hiddenRow < clamped && !sheet.hiddenRows.has(hiddenRow)) {
+          offset -= DEFAULT_ROW_HEIGHT_PX;
+        }
       }
     }
     return Math.max(0, offset);
@@ -5261,7 +6162,7 @@ export class StandaloneLightBackend implements SheetBackend {
         hi = mid - 1;
       }
     }
-    while (lo < sheet.rowCount - 1 && sheet.hiddenRows.has(lo)) {
+    while (lo < sheet.rowCount - 1 && this.isRowHidden(sheetIdx, lo)) {
       lo++;
     }
     return {
@@ -5307,10 +6208,12 @@ export class StandaloneLightBackend implements SheetBackend {
 
   previewRowHeight(sheetIdx: number, row: number, heightPx: number): void {
     this.setRowHeight(sheetIdx, row, heightPx);
+    this.contentVersion++;
   }
 
   previewColWidth(sheetIdx: number, col: number, widthPx: number): void {
     this.setColWidth(sheetIdx, col, widthPx);
+    this.contentVersion++;
   }
 
   autoFitColumn(sheetIdx: number, col: number): number {
@@ -5400,13 +6303,15 @@ export class StandaloneLightBackend implements SheetBackend {
           minFractionDigits: 1,
           maxFractionDigits: 2,
         });
-      case 'currency':
+      case 'currency': {
+        const lc = this.localeId.toLowerCase();
         return formatNumberForLocale(rec.rawValue, this.localeId, {
           useGrouping: true,
           minFractionDigits: 0,
           maxFractionDigits: 0,
-          currencySymbol: this.localeId.startsWith('vi') ? '₫' : '$',
+          currencySymbol: lc.startsWith('vi') ? '₫' : lc.startsWith('zh') ? '¥' : '$',
         });
+      }
       case 'date': {
         // Excel 1900 serial date preview
         const epochMs = Date.UTC(1899, 11, 30) + Math.round(rec.rawValue) * 86_400_000;
@@ -5414,7 +6319,10 @@ export class StandaloneLightBackend implements SheetBackend {
         const dd = String(dt.getUTCDate()).padStart(2, '0');
         const mm = String(dt.getUTCMonth() + 1).padStart(2, '0');
         const yyyy = dt.getUTCFullYear();
-        return this.localeId.startsWith('vi') ? `${dd}/${mm}/${yyyy}` : `${mm}/${dd}/${yyyy}`;
+        const lc = this.localeId.toLowerCase();
+        if (lc.startsWith('vi')) return `${dd}/${mm}/${yyyy}`;
+        if (lc.startsWith('zh')) return `${yyyy}/${Number(mm)}/${Number(dd)}`;
+        return `${mm}/${dd}/${yyyy}`;
       }
       case 'text':
       case 'general':
@@ -5571,34 +6479,35 @@ export class StandaloneLightBackend implements SheetBackend {
   }
 
   getSelectionAggregates(sheetIdx: number, ranges: readonly CellRange[]): SelectionAggregates {
-    const seen = new Set<string>();
+    const sheet = this.getSheet(sheetIdx);
+    const normRanges = ranges.map(normalizeRange);
     let count = 0;
     let numericCount = 0;
     let sum = 0;
     let min = Number.POSITIVE_INFINITY;
     let max = Number.NEGATIVE_INFINITY;
 
-    for (const rawRange of ranges) {
-      const r = normalizeRange(rawRange);
-      // Clamp aggregation scan to used data bounds so whole-row/column selection finishes in < 1ms!
-      const sheet = this.getSheet(sheetIdx);
-      const maxR = Math.min(r.endRow, sheet.maxUsedRow);
-      const maxC = Math.min(r.endCol, sheet.maxUsedCol);
-      for (let row = r.startRow; row <= maxR; row++) {
-        for (let col = r.startCol; col <= maxC; col++) {
-          const key = `${row}:${col}`;
-          if (seen.has(key)) continue;
-          seen.add(key);
-          const snap = this.getCellSnapshot(sheetIdx, row, col);
-          if (snap.valueKind === 'empty') continue;
-          count++;
-          if (snap.valueKind === 'number' && typeof snap.rawValue === 'number') {
-            numericCount++;
-            sum += snap.rawValue;
-            if (snap.rawValue < min) min = snap.rawValue;
-            if (snap.rawValue > max) max = snap.rawValue;
-          }
+    // Sparse O(populated) iteration over `sheet.cells` avoids dense `maxUsedRow * maxUsedCol` scans.
+    for (const [key, rec] of sheet.cells.entries()) {
+      if (rec.valueKind === 'empty') continue;
+      const sep = key.indexOf(':');
+      const row = Number(key.slice(0, sep));
+      const col = Number(key.slice(sep + 1));
+      let inside = false;
+      for (let i = 0; i < normRanges.length; i++) {
+        const r = normRanges[i]!;
+        if (row >= r.startRow && row <= r.endRow && col >= r.startCol && col <= r.endCol) {
+          inside = true;
+          break;
         }
+      }
+      if (!inside) continue;
+      count++;
+      if (rec.valueKind === 'number' && typeof rec.rawValue === 'number' && Number.isFinite(rec.rawValue)) {
+        numericCount++;
+        sum += rec.rawValue;
+        if (rec.rawValue < min) min = rec.rawValue;
+        if (rec.rawValue > max) max = rec.rawValue;
       }
     }
 
@@ -6056,12 +6965,26 @@ export class StandaloneLightBackend implements SheetBackend {
 
   setSelectionState(state: SelectionRenderState): void {
     this.selectionState = state;
+    this.overlayVersion++;
   }
   setPeerPresences(peers: readonly SyncPeerPresence[]): void {
     this.peerPresences = peers;
+    this.overlayVersion++;
   }
   setFindHighlights(state: FindMatchState): void {
     this.findState = state;
+    this.overlayVersion++;
+  }
+  getContentVersion(): number {
+    return this.contentVersion;
+  }
+  getOverlayState(): BackendOverlayState {
+    return {
+      selection: this.selectionState,
+      peers: this.peerPresences,
+      find: this.findState,
+      overlayVersion: this.overlayVersion,
+    };
   }
 
   /* --------------------------------------------------------------------------
@@ -6102,6 +7025,8 @@ export class StandaloneLightBackend implements SheetBackend {
       hiddenRows: new Set(sheet.hiddenRows),
       hiddenCols: new Set(sheet.hiddenCols),
       merges: sheet.merges.slice(),
+      drawings: [],
+      getMediaAsset: () => null,
       getCell: (row: number, col: number): PrintCellSnapshot => {
         const snap = this.getCellSnapshot(sheetIdx, row, col);
         return {
@@ -6117,6 +7042,335 @@ export class StandaloneLightBackend implements SheetBackend {
       },
     };
   }
+
+  /* --------------------------------------------------------------------------
+   * Drawings, Media & Formula Cache Status (No-op defaults for standalone light)
+   * -------------------------------------------------------------------------- */
+
+  getSheetDrawings(_sheetIdx: number): readonly SheetDrawingItem[] {
+    return [];
+  }
+
+  getMediaAsset(_mediaId: number): MediaAsset | null {
+    return null;
+  }
+
+  hasUncachedFormulas(): boolean {
+    return false;
+  }
+
+  /* --------------------------------------------------------------------------
+   * Phase 2: View Flags, Flash Fill, Smart Data Cleanup, Column Stats & Local Filter Views
+   * -------------------------------------------------------------------------- */
+
+  getSheetViewFlags(sheetIdx: number): SheetViewFlags {
+    const sheet = this.getSheet(sheetIdx);
+    return {
+      showGridlines: sheet.showGridlines,
+      showFormulas: sheet.showFormulas,
+    };
+  }
+
+  setSheetShowGridlines(sheetIdx: number, show: boolean): boolean {
+    const sheet = this.getSheet(sheetIdx);
+    const next = Boolean(show);
+    if (sheet.showGridlines === next) return false;
+    sheet.showGridlines = next;
+    this.contentVersion++;
+    return true;
+  }
+
+  setSheetShowFormulas(sheetIdx: number, show: boolean): boolean {
+    const sheet = this.getSheet(sheetIdx);
+    const next = Boolean(show);
+    if (sheet.showFormulas === next) return false;
+    sheet.showFormulas = next;
+    this.contentVersion++;
+    return true;
+  }
+
+  flashFill(sheetIdx: number, range: CellRange): FlashFillResult {
+    return fallbackFlashFill(this, sheetIdx, range);
+  }
+
+  trimWhitespace(sheetIdx: number, range: CellRange): TrimWhitespaceResult {
+    return fallbackTrimWhitespace(this, sheetIdx, range);
+  }
+
+  changeCase(sheetIdx: number, range: CellRange, mode: ChangeCaseMode): ChangeCaseResult {
+    return fallbackChangeCase(this, sheetIdx, range, mode);
+  }
+
+  convertTextToNumbers(sheetIdx: number, range: CellRange): ConvertTextToNumbersResult {
+    return fallbackConvertTextToNumbers(this, sheetIdx, range);
+  }
+
+  removeBlankRows(sheetIdx: number, range: CellRange): RemoveBlankRowsResult {
+    return fallbackRemoveBlankRows(this, sheetIdx, range);
+  }
+
+  randomizeRange(sheetIdx: number, range: CellRange, seed?: number): RandomizeRangeResult {
+    return fallbackRandomizeRange(this, sheetIdx, range, seed);
+  }
+
+  inspectCleanupSuggestions(sheetIdx: number, range: CellRange): CleanupSuggestions {
+    return fallbackInspectCleanupSuggestions(this, sheetIdx, range);
+  }
+
+  columnStats(sheetIdx: number, col: number, startRow: number, endRow: number): ColumnStatsResult {
+    return fallbackColumnStats(this, sheetIdx, col, startRow, endRow);
+  }
+
+  private populatedBounds(sheet: LightSheetData): { readonly maxRow: number; readonly maxCol: number } {
+    let maxRow = 0;
+    let maxCol = 0;
+    for (const [key, rec] of sheet.cells.entries()) {
+      if (rec.valueKind === 'empty' && !rec.formula) continue;
+      const sep = key.indexOf(':');
+      const r = Number(key.slice(0, sep));
+      const c = Number(key.slice(sep + 1));
+      if (r > maxRow) maxRow = r;
+      if (c > maxCol) maxCol = c;
+    }
+    return { maxRow, maxCol };
+  }
+
+  fillDown(sheetIdx: number, range: CellRange): number {
+    const raw = normalizeRange(range);
+    const sheet = this.getSheet(sheetIdx);
+    const isWholeCol = raw.endRow >= sheet.rowCount - 1;
+    const isWholeRow = raw.endCol >= sheet.colCount - 1;
+    const bounds = isWholeCol || isWholeRow ? this.populatedBounds(sheet) : null;
+    const norm: CellRange = bounds
+      ? {
+          startRow: raw.startRow,
+          startCol: raw.startCol,
+          endRow: isWholeCol ? Math.max(raw.startRow, bounds.maxRow) : raw.endRow,
+          endCol: isWholeRow ? Math.max(raw.startCol, bounds.maxCol) : raw.endCol,
+        }
+      : raw;
+    const target: CellRange =
+      norm.startRow === norm.endRow ? { ...norm, startRow: Math.max(0, norm.startRow - 1) } : norm;
+    if (target.endRow <= target.startRow) return 0;
+    this.fillRange(sheetIdx, { ...target, endRow: target.startRow }, target);
+    return (target.endRow - target.startRow) * (target.endCol - target.startCol + 1);
+  }
+
+  fillRight(sheetIdx: number, range: CellRange): number {
+    const raw = normalizeRange(range);
+    const sheet = this.getSheet(sheetIdx);
+    const isWholeCol = raw.endRow >= sheet.rowCount - 1;
+    const isWholeRow = raw.endCol >= sheet.colCount - 1;
+    const bounds = isWholeCol || isWholeRow ? this.populatedBounds(sheet) : null;
+    const norm: CellRange = bounds
+      ? {
+          startRow: raw.startRow,
+          startCol: raw.startCol,
+          endRow: isWholeCol ? Math.max(raw.startRow, bounds.maxRow) : raw.endRow,
+          endCol: isWholeRow ? Math.max(raw.startCol, bounds.maxCol) : raw.endCol,
+        }
+      : raw;
+    const target: CellRange =
+      norm.startCol === norm.endCol ? { ...norm, startCol: Math.max(0, norm.startCol - 1) } : norm;
+    if (target.endCol <= target.startCol) return 0;
+    this.fillRange(sheetIdx, { ...target, endCol: target.startCol }, target);
+    return (target.endRow - target.startRow + 1) * (target.endCol - target.startCol);
+  }
+
+  private computeFilterViewHiddenRows(
+    sheetIdx: number,
+    range: CellRange,
+    criteria: readonly ParsedFilterViewCriterion[],
+  ): Set<number> {
+    const hidden = new Set<number>();
+    if (criteria.length === 0) return hidden;
+    const sheet = this.getSheet(sheetIdx);
+    const norm = normalizeRange(range);
+    const endRow = Math.min(norm.endRow, sheet.maxUsedRow);
+    for (let r = norm.startRow + 1; r <= endRow; r++) {
+      for (const crit of criteria) {
+        const snap = this.getCellSnapshot(sheetIdx, r, crit.col);
+        if (!matchesFilterViewCriterion(snap, crit)) {
+          hidden.add(r);
+          break;
+        }
+      }
+    }
+    return hidden;
+  }
+
+  listFilterViews(sheetIdx: number): readonly LocalFilterView[] {
+    const sheet = this.getSheet(sheetIdx);
+    return sheet.filterViews.map((v) => ({
+      id: v.id,
+      name: v.name,
+      active: sheet.activeFilterViewId === v.id,
+      criteriaCount: v.criteria.length,
+      hiddenCount: v.hiddenRows.size,
+    }));
+  }
+
+  saveLocalFilterView(
+    sheetIdx: number,
+    name: string,
+    range: CellRange,
+    criteriaJson: string,
+  ): LocalFilterView {
+    const sheet = this.getSheet(sheetIdx);
+    const norm = normalizeRange(range);
+    const criteria = parseFilterViewCriteria(criteriaJson);
+    const hiddenRows = this.computeFilterViewHiddenRows(sheetIdx, norm, criteria);
+    const id = `fv-${sheet.id}-${sheet.filterViews.length + 1}-${Date.now().toString(36)}`;
+    const record: LightFilterViewRecord = {
+      id,
+      name: name.trim() || `Filter ${sheet.filterViews.length + 1}`,
+      range: norm,
+      criteriaJson,
+      criteria,
+      hiddenRows,
+    };
+    sheet.filterViews.push(record);
+    this.contentVersion++;
+    return {
+      id: record.id,
+      name: record.name,
+      active: false,
+      criteriaCount: record.criteria.length,
+      hiddenCount: record.hiddenRows.size,
+    };
+  }
+
+  applyLocalFilterView(sheetIdx: number, viewId: string): boolean {
+    const sheet = this.getSheet(sheetIdx);
+    const found = sheet.filterViews.find((v) => v.id === viewId);
+    if (!found) return false;
+    found.hiddenRows = this.computeFilterViewHiddenRows(sheetIdx, found.range, found.criteria);
+    sheet.activeFilterViewId = found.id;
+    this.contentVersion++;
+    return true;
+  }
+
+  exitLocalFilterView(sheetIdx: number): boolean {
+    const sheet = this.getSheet(sheetIdx);
+    if (!sheet.activeFilterViewId) return false;
+    sheet.activeFilterViewId = null;
+    this.contentVersion++;
+    return true;
+  }
+
+  deleteLocalFilterView(sheetIdx: number, viewId: string): boolean {
+    const sheet = this.getSheet(sheetIdx);
+    const before = sheet.filterViews.length;
+    sheet.filterViews = sheet.filterViews.filter((v) => v.id !== viewId);
+    if (sheet.activeFilterViewId === viewId) {
+      sheet.activeFilterViewId = null;
+    }
+    const removed = sheet.filterViews.length < before;
+    if (removed) this.contentVersion++;
+    return removed;
+  }
+}
+
+interface ParsedFilterViewCriterion {
+  readonly col: number;
+  readonly values?: readonly string[];
+  readonly includeBlanks?: boolean;
+  readonly contains?: string;
+  readonly op?: string;
+  readonly value?: string;
+}
+
+function parseFilterViewCriteria(criteriaJson: string): readonly ParsedFilterViewCriterion[] {
+  if (!criteriaJson || !criteriaJson.trim()) return [];
+  try {
+    const raw = JSON.parse(criteriaJson) as unknown;
+    const list = Array.isArray(raw)
+      ? raw
+      : raw && typeof raw === 'object' && Array.isArray((raw as { criteria?: unknown }).criteria)
+        ? (raw as { criteria: unknown[] }).criteria
+        : raw && typeof raw === 'object'
+          ? [raw]
+          : [];
+    const out: ParsedFilterViewCriterion[] = [];
+    for (const item of list) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const col = typeof rec['col'] === 'number' ? rec['col'] : Number(rec['col']);
+      if (!Number.isFinite(col) || col < 0) continue;
+      const rawValues = Array.isArray(rec['values'])
+        ? rec['values']
+        : Array.isArray(rec['allowed'])
+          ? rec['allowed']
+          : null;
+      out.push({
+        col: Math.trunc(col),
+        ...(rawValues ? { values: rawValues.map(String) } : {}),
+        ...(rec['includeBlanks'] === true ? { includeBlanks: true } : {}),
+        ...(typeof rec['contains'] === 'string' ? { contains: rec['contains'] } : {}),
+        ...(typeof rec['op'] === 'string' ? { op: rec['op'] } : {}),
+        ...(rec['value'] !== undefined ? { value: String(rec['value']) } : {}),
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function matchesFilterViewCriterion(
+  snap: CellSnapshot,
+  crit: ParsedFilterViewCriterion,
+): boolean {
+  const text = snap.displayText;
+  if (crit.values) {
+    if (text === '') {
+      return Boolean(crit.includeBlanks) || crit.values.includes('');
+    }
+    return crit.values.includes(text);
+  }
+  if (crit.contains !== undefined) {
+    return text.toLowerCase().includes(crit.contains.toLowerCase());
+  }
+  if (crit.op) {
+    const target = crit.value ?? '';
+    const numActual = typeof snap.rawValue === 'number' ? snap.rawValue : Number(text);
+    const numTarget = Number(target);
+    const bothNumeric =
+      typeof snap.rawValue === 'number' &&
+      Number.isFinite(numActual) &&
+      Number.isFinite(numTarget) &&
+      target.trim() !== '';
+    switch (crit.op) {
+      case 'equal':
+        return bothNumeric ? numActual === numTarget : text.toLowerCase() === target.toLowerCase();
+      case 'notEqual':
+        return bothNumeric ? numActual !== numTarget : text.toLowerCase() !== target.toLowerCase();
+      case 'contains':
+        return text.toLowerCase().includes(target.toLowerCase());
+      case 'notContains':
+        return !text.toLowerCase().includes(target.toLowerCase());
+      case 'beginsWith':
+      case 'startsWith':
+        return text.toLowerCase().startsWith(target.toLowerCase());
+      case 'endsWith':
+        return text.toLowerCase().endsWith(target.toLowerCase());
+      case 'greaterThan':
+        return bothNumeric && numActual > numTarget;
+      case 'greaterThanOrEqual':
+        return bothNumeric && numActual >= numTarget;
+      case 'lessThan':
+        return bothNumeric && numActual < numTarget;
+      case 'lessThanOrEqual':
+        return bothNumeric && numActual <= numTarget;
+      case 'blank':
+        return text.trim() === '';
+      case 'notBlank':
+        return text.trim() !== '';
+      default:
+        return true;
+    }
+  }
+  return true;
 }
 
 /* ============================================================================

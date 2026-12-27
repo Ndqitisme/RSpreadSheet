@@ -27,16 +27,18 @@ function openRuleManager(host: FeatureHost): void {
             ? host.say({
                 vi: 'Quy tắc ở trên được ưu tiên hơn quy tắc ở dưới. Thay đổi được áp dụng ngay.',
                 en: 'A rule takes precedence over the ones below it. Changes apply immediately.',
+                zh: '上方规则优先于下方规则，更改将立即生效。',
               })
             : host.say({
                 vi: 'Chọn vùng ô, sau đó bấm "Quy tắc mới" để hiển thị quy tắc tại đây.',
                 en: 'Select cells, then click "New rule" to show the rule here.',
+                zh: '选择单元格区域，然后点击“新建规则”在此显示规则。',
               }),
         );
         const list = document.createElement('div');
         list.className = 'rs-rule-list';
         list.append(...rules.map((rule, i) => ruleRow(host, rules, rule, i, update, reopen)));
-        const add = commandButton(host.say({ vi: 'Quy tắc mới', en: 'New rule' }), () => newRule(host, reopen));
+        const add = commandButton(host.say({ vi: 'Quy tắc mới', en: 'New rule', zh: '新建规则' }), () => newRule(host, reopen));
         part.body.append(list, add);
       });
       /** Applies a change, then gives the focus back to the button used. */
@@ -105,8 +107,8 @@ function ruleRow(
   row.className = 'rs-rule-row';
   row.dataset['rule'] = id;
   row.append(
-    move('up', { vi: 'Chuyển lên', en: 'Move up' }, index - 1),
-    move('down', { vi: 'Chuyển xuống', en: 'Move down' }, index + 1),
+    move('up', { vi: 'Chuyển lên', en: 'Move up', zh: '上移' }, index - 1),
+    move('down', { vi: 'Chuyển xuống', en: 'Move down', zh: '下移' }, index + 1),
     text,
     ruleSample(rule),
   );
@@ -126,13 +128,13 @@ function ruleRow(
         'stop',
       ),
     );
-    stop.append(box, host.say({ vi: 'Dừng nếu đúng', en: 'Stop if true' }));
+    stop.append(box, host.say({ vi: 'Dừng nếu đúng', en: 'Stop if true', zh: '如果为真则停止' }));
   }
   row.append(
     stop,
-    commandButton(host.say({ vi: 'Sửa', en: 'Edit' }), () => openRuleDialog(host, rule, reopen)),
+    commandButton(host.say({ vi: 'Sửa', en: 'Edit', zh: '编辑' }), () => openRuleDialog(host, rule, reopen)),
     commandButton(
-      host.say({ vi: 'Xóa', en: 'Delete' }),
+      host.say({ vi: 'Xóa', en: 'Delete', zh: '删除' }),
       () => update(() => backend.removeConditionalFormat!(sheet, id), id, 'delete'),
       { svg: renderIconSvg('delete', { size: 16 }), name: 'delete' },
     ),
@@ -144,7 +146,7 @@ const isSupported: Feature['isSupported'] = (backend) => Boolean(backend.setCond
 
 export const newFormatRule: Feature = {
   id: 'conditional-format',
-  label: { vi: 'Định dạng có điều kiện…', en: 'Conditional Formatting…' },
+  label: { vi: 'Định dạng có điều kiện…', en: 'Conditional Formatting…', zh: '条件格式…' },
   icon: 'rule-format',
   menu: 'format',
   edits: true,
@@ -155,7 +157,7 @@ export const newFormatRule: Feature = {
 
 export const manageRules: Feature = {
   id: 'conditional-format-rules',
-  label: { vi: 'Quản lý quy tắc định dạng…', en: 'Manage Formatting Rules…' },
+  label: { vi: 'Quản lý quy tắc định dạng…', en: 'Manage Formatting Rules…', zh: '管理格式规则…' },
   icon: 'settings',
   menu: 'format',
   edits: true,
@@ -165,7 +167,7 @@ export const manageRules: Feature = {
 
 export const clearFormatRules: Feature = {
   id: 'conditional-format-clear',
-  label: { vi: 'Xóa định dạng có điều kiện', en: 'Clear Conditional Formatting' },
+  label: { vi: 'Xóa định dạng có điều kiện', en: 'Clear Conditional Formatting', zh: '清除条件格式' },
   icon: 'delete',
   menu: 'format',
   edits: true,

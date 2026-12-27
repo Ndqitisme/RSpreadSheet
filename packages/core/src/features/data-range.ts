@@ -24,6 +24,7 @@ export function editFromDialog<T>(host: FeatureHost, change: (backend: SheetBack
 const NO_DATA: Localized = {
   vi: 'Chọn một ô trong bảng dữ liệu, sau đó chạy lại lệnh.',
   en: 'Select a cell in the data, then run the command again.',
+  zh: '请在数据区域内选择一个单元格，然后重新执行该命令。',
 };
 
 const sameRange = (a: CellRange, b: CellRange): boolean =>
@@ -92,7 +93,12 @@ export interface TableFields {
 
 /** Text a user recognises a column by. */
 const columnName = (host: FeatureHost, col: number, title: string): string =>
-  title || host.say({ vi: `Cột ${colIndexToLetters(col)}`, en: `Column ${colIndexToLetters(col)}` });
+  title ||
+  host.say({
+    vi: `Cột ${colIndexToLetters(col)}`,
+    en: `Column ${colIndexToLetters(col)}`,
+    zh: `列 ${colIndexToLetters(col)}`,
+  });
 
 export function isHeaderRow(host: FeatureHost, range: CellRange, guess: boolean): boolean {
   const filter = host.backend.getAutoFilterRange(host.sheet);
@@ -105,14 +111,18 @@ export function tableFields(form: DialogForm, host: FeatureHost, table: DataTabl
   const scope =
     wider &&
     form.choice(
-      host.say({ vi: 'Có dữ liệu bên cạnh vùng đang chọn', en: 'There is data next to the selection' }),
+      host.say({
+        vi: 'Có dữ liệu bên cạnh vùng đang chọn',
+        en: 'There is data next to the selection',
+        zh: '所选区域旁边存在相邻数据',
+      }),
       [
-        ['wider', `${host.say({ vi: 'Mở rộng vùng chọn', en: 'Expand the selection' })} (${formatRangeAddress(wider)})`],
-        ['range', `${host.say({ vi: 'Giữ vùng đang chọn', en: 'Continue with the selection' })} (${formatRangeAddress(table.range)})`],
+        ['wider', `${host.say({ vi: 'Mở rộng vùng chọn', en: 'Expand the selection', zh: '扩展选定区域' })} (${formatRangeAddress(wider)})`],
+        ['range', `${host.say({ vi: 'Giữ vùng đang chọn', en: 'Continue with the selection', zh: '以当前选定区域继续' })} (${formatRangeAddress(table.range)})`],
       ],
       'wider',
     );
-  const header = form.check(host.say({ vi: 'Dữ liệu có dòng tiêu đề', en: 'My data has headers' }));
+  const header = form.check(host.say({ vi: 'Dữ liệu có dòng tiêu đề', en: 'My data has headers', zh: '数据包含标题行' }));
 
   let current!: TableFields;
   const read = (guess: boolean): void => {

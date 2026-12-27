@@ -47,6 +47,7 @@ import type {
   CellChangeEvent,
   HyperlinkOpenEvent,
   LanCollabOptions,
+  PrintRequestEvent,
   RSpreadsheetErrorEvent,
   RSpreadsheetHandle,
   RSpreadsheetProps,
@@ -197,8 +198,11 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
       locale,
       theme,
       mode,
+      viewer,
       compactToolbar,
       readOnly,
+      hideAppActions,
+      flat,
       plugins,
       collab,
       className,
@@ -207,6 +211,7 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
       onSelectionChange,
       onSheetChange,
       onHyperlinkOpen,
+      onPrintRequest,
       onCollabStateChange,
       onPresenceChange,
       onError,
@@ -226,6 +231,7 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
       onSelectionChange,
       onSheetChange,
       onHyperlinkOpen,
+      onPrintRequest,
       onCollabStateChange,
       onPresenceChange,
       onError,
@@ -236,6 +242,7 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
       onSelectionChange,
       onSheetChange,
       onHyperlinkOpen,
+      onPrintRequest,
       onCollabStateChange,
       onPresenceChange,
       onError,
@@ -259,9 +266,12 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
     const prevAttrsRef = useRef<{
       theme: ThemePreference | undefined;
       mode: RSpreadsheetProps['mode'];
+      viewer: boolean | undefined;
       locale: RSpreadsheetProps['locale'];
       compactToolbar: boolean | undefined;
       readOnly: boolean | undefined;
+      hideAppActions: boolean | undefined;
+      flat: boolean | undefined;
     } | null>(null);
     // Tracks latest collab prop object for use inside the key-stabilized collab effect.
     const latestCollabRef = useRef(collab);
@@ -329,6 +339,10 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
           } else {
             el.setAttribute('theme', nextTheme);
           }
+        },
+
+        setAnimationsPaused(paused: boolean): void {
+          elementRef.current?.setAnimationsPaused?.(paused);
         },
 
         getElement(): RSpreadsheetElement | null {
@@ -424,6 +438,15 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
         callbacksRef.current.onHyperlinkOpen?.({ ...detail, preventDefault: () => ev.preventDefault() });
       };
 
+      const handlePrintRequestEvent = (ev: Event): void => {
+        const detail = (ev as CustomEvent<Omit<PrintRequestEvent, 'preventDefault'> | undefined>).detail;
+        callbacksRef.current.onPrintRequest?.({
+          sheetIndex: detail?.sheetIndex ?? 0,
+          sheetName: detail?.sheetName ?? '',
+          preventDefault: () => ev.preventDefault(),
+        });
+      };
+
       const handleErrorEvent = (ev: Event): void => {
         const detail = (ev as CustomEvent<unknown>).detail;
         emitError(normalizeErrorEventDetail(detail, ev));
@@ -435,6 +458,7 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
       el.addEventListener('rs-collab-state-change', handleCollabStateEvent);
       el.addEventListener('rs-presence-change', handlePresenceEvent);
       el.addEventListener('rs-hyperlink-open', handleHyperlinkEvent);
+      el.addEventListener('rs-print-request', handlePrintRequestEvent);
       el.addEventListener('rs-error', handleErrorEvent);
 
       const seenPluginErrors = new WeakSet<object>();
@@ -456,6 +480,7 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
         el.removeEventListener('rs-collab-state-change', handleCollabStateEvent);
         el.removeEventListener('rs-presence-change', handlePresenceEvent);
         el.removeEventListener('rs-hyperlink-open', handleHyperlinkEvent);
+        el.removeEventListener('rs-print-request', handlePrintRequestEvent);
         el.removeEventListener('rs-error', handleErrorEvent);
         unsubPluginErrors?.();
       };
@@ -524,6 +549,9 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
       if (prev === null || prev.mode !== mode) {
         syncStringAttribute(el, 'mode', mode);
       }
+      if (prev === null || prev.viewer !== viewer) {
+        syncBooleanAttribute(el, 'viewer', viewer);
+      }
       if (prev === null || prev.locale !== locale) {
         syncStringAttribute(el, 'locale', locale);
       }
@@ -533,8 +561,23 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
       if (prev === null || prev.readOnly !== readOnly) {
         syncBooleanAttribute(el, 'readonly', readOnly);
       }
-      prevAttrsRef.current = { theme, mode, locale, compactToolbar, readOnly };
-    }, [theme, mode, locale, compactToolbar, readOnly]);
+      if (prev === null || prev.hideAppActions !== hideAppActions) {
+        syncBooleanAttribute(el, 'hide-app-actions', hideAppActions);
+      }
+      if (prev === null || prev.flat !== flat) {
+        syncBooleanAttribute(el, 'flat', flat);
+      }
+      prevAttrsRef.current = {
+        theme,
+        mode,
+        viewer,
+        locale,
+        compactToolbar,
+        readOnly,
+        hideAppActions,
+        flat,
+      };
+    }, [theme, mode, viewer, locale, compactToolbar, readOnly, hideAppActions, flat]);
 
     useEffect(() => {
       return () => {
@@ -926,9 +969,12 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
     if (style !== undefined) hostProps['style'] = style;
     if (theme !== undefined) hostProps['theme'] = theme;
     if (mode !== undefined) hostProps['mode'] = mode;
+    if (viewer) hostProps['viewer'] = '';
     if (locale !== undefined) hostProps['locale'] = locale;
     if (compactToolbar) hostProps['compact-toolbar'] = '';
     if (readOnly) hostProps['readonly'] = '';
+    if (hideAppActions) hostProps['hide-app-actions'] = '';
+    if (flat) hostProps['flat'] = '';
 
     return <RSpreadsheetTag {...hostProps} />;
   },

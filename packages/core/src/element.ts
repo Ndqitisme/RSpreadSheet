@@ -4,8 +4,8 @@
  * - Consumes `@rspreadsheet/theme` (`resolveThemeTokens`, `toRustThemeArgs`, `getPeerPresenceColor`,
  *   `renderIconSvg`), `@rspreadsheet/plugin-sdk` (`PluginRegistry`), and optional `@rspreadsheet/collab`
  *   (`SyncAdapterSession` / `LanCollabClient`).
- * - Supports `theme="light"|"dark"|"auto"`, `mode="sheet"|"table"`, `locale="vi-VN"|"en-US"`,
- *   `compact-toolbar`, and `readonly`.
+ * - Supports `theme="light"|"dark"|"auto"`, `mode="sheet"|"table"|"viewer"`, `locale="vi-VN"|"en-US"|"zh-CN"`,
+ *   `compact-toolbar`, `readonly`, and `viewer`.
  * - Safe to import in headless Node.js (`node --test`, SSR) where `HTMLElement` / `customElements` do not exist.
  *
  * Licensed under MIT OR Apache-2.0.
@@ -38,6 +38,7 @@ import {
 } from '@rspreadsheet/plugin-sdk';
 import {
   formatNumberForLocale,
+  type ClipboardSerializedPayload,
   type SupportedLocaleId,
 } from './clipboard.js';
 import {
@@ -71,6 +72,7 @@ import {
   neighbourSheet,
   toggleFormulaReferenceLock,
   type FillAction,
+  type GridKeyEventLike,
   type SelectionInfo,
 } from './input-controller.js';
 import {
@@ -89,10 +91,18 @@ import {
   buildSpreadsheetShadowCss,
   extractFormulaFunctionPrefix,
   getChromeMessages,
+  getFormulaParameterHint,
   queryFormulaAutocomplete,
   safeRenderIcon,
   type ChromeMessages,
 } from './chrome.js';
+import type { FormulaParameterHint } from './formula-catalog.js';
+import {
+  getFormulaRefColor,
+  parseFormulaReferences,
+  type FormulaRefHighlight,
+  type FormulaRefToken,
+} from './formula-refs.js';
 
 /** Well below the largest frame a collaboration server accepts (16 MiB). */
 const MAX_DELTA_BYTES = 4 * 1024 * 1024;
@@ -100,15 +110,19 @@ const MAX_DELTA_BYTES = 4 * 1024 * 1024;
 const FORBIDDEN_WRITE = 2004;
 
 export type ThemePreference = 'light' | 'dark' | 'auto';
+export type ElementDisplayMode = GridDisplayMode | 'viewer';
 
 export interface RSpreadsheetControllerOptions {
   readonly backend?: SheetBackend;
   readonly plugins?: PluginRegistry;
   readonly theme?: ThemePreference;
-  readonly mode?: GridDisplayMode;
+  readonly mode?: ElementDisplayMode;
+  readonly viewer?: boolean;
   readonly locale?: SupportedLocaleId;
   readonly systemPrefersDark?: boolean;
   readonly onUiInvalidate?: () => void;
+  /** Invoked when dynamic overlays (peer presence) change and only an overlay repaint is needed. */
+  readonly onOverlayInvalidate?: () => void;
   readonly onSheetChange?: (event: BackendSheetChangeNotification) => void;
   /** The workbook changed, through the UI, the API, Undo or another user. */
   readonly onEdit?: (edit: SheetEdit) => void;
@@ -147,6 +161,7 @@ export class RSpreadsheetController {
 
   private searchGeneration = 0;
   private readonly onUiInvalidate?: () => void;
+  private readonly onOverlayInvalidate?: () => void;
   private readonly onSheetChange?: (event: BackendSheetChangeNotification) => void;
   private readonly onEdit?: (edit: SheetEdit) => void;
   private readonly onEditError?: (err: unknown) => void;
@@ -154,9 +169,11 @@ export class RSpreadsheetController {
 
   constructor(options: RSpreadsheetControllerOptions = {}) {
     this._locale = options.locale ?? 'vi-VN';
-    this._mode = options.mode ?? 'sheet';
+    const isViewer = Boolean(options.viewer) || options.mode === 'viewer';
+    this._mode = options.mode === 'table' ? 'table' : 'sheet';
     this._themePref = options.theme ?? 'light';
     this._systemDark = Boolean(options.systemPrefersDark);
+    this.readOnly = isViewer;
 
     this.plugins =
       options.plugins ??
@@ -179,6 +196,9 @@ export class RSpreadsheetController {
     this.pushThemeToBackend();
     if (options.onUiInvalidate) {
       this.onUiInvalidate = options.onUiInvalidate;
+    }
+    if (options.onOverlayInvalidate) {
+      this.onOverlayInvalidate = options.onOverlayInvalidate;
     }
     if (options.onSheetChange) {
       this.onSheetChange = options.onSheetChange;
@@ -374,7 +394,11 @@ export class RSpreadsheetController {
   getFormulaSuggestions(formulaText: string, caretPos: number): readonly FunctionAutocompleteEntry[] {
     const extracted = extractFormulaFunctionPrefix(formulaText, caretPos);
     if (!extracted) return [];
-    return queryFormulaAutocomplete(extracted.prefix, this._locale, this.plugins, 10);
+    return queryFormulaAutocomplete(extracted.prefix, this._locale, this.plugins, 12);
+  }
+
+  getFormulaParameterHint(formulaText: string, caretPos: number): FormulaParameterHint | null {
+    return getFormulaParameterHint(formulaText, caretPos, this._locale, this.plugins);
   }
 
   /** Generation-guarded search (blocks stale async/rapid search overwrites — GD5). */
@@ -519,6 +543,7 @@ export class RSpreadsheetController {
         if (state === 'disconnected') {
           this._activePeers = [];
           this._backend.setPeerPresences([]);
+          this.onOverlayInvalidate?.();
         } else if (state === 'reconnecting' && joined) {
           session.updateLocalStateVector?.(this._backend.collabStateVector());
         }
@@ -539,6 +564,7 @@ export class RSpreadsheetController {
           }
           this._activePeers = info.activePeers;
           this._backend.setPeerPresences(info.activePeers);
+          this.onOverlayInvalidate?.();
           this.onUiInvalidate?.();
           void this.broadcastLocalChanges();
         }),
@@ -551,6 +577,7 @@ export class RSpreadsheetController {
       onPresence: (peers) => {
         this._activePeers = peers;
         this._backend.setPeerPresences(peers);
+        this.onOverlayInvalidate?.();
         this.onUiInvalidate?.();
       },
       onError: (error) => {
@@ -689,6 +716,7 @@ export class RSpreadsheetController {
     this._syncState = 'disconnected';
     this._activePeers = [];
     this._backend.setPeerPresences([]);
+    this.onOverlayInvalidate?.();
     this.onUiInvalidate?.();
   }
 }
@@ -709,6 +737,7 @@ interface MenuItem {
   readonly shortcut?: string | undefined;
   readonly danger?: boolean | undefined;
   readonly disabled?: boolean | undefined;
+  readonly checked?: boolean | undefined;
 }
 type MenuEntry = MenuItem | 'separator';
 
@@ -717,7 +746,7 @@ const NOTICE_MS = 6000;
 
 export class RSpreadsheetElement extends SafeHTMLElement {
   static get observedAttributes(): readonly string[] {
-    return ['theme', 'mode', 'locale', 'compact-toolbar', 'readonly'];
+    return ['theme', 'mode', 'locale', 'compact-toolbar', 'readonly', 'viewer', 'hide-app-actions', 'flat'];
   }
 
   readonly controller: RSpreadsheetController;
@@ -727,6 +756,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
 
   private rootEl: HTMLDivElement | null = null;
   private toolbarEl: HTMLDivElement | null = null;
+  private formulaBarEl: HTMLDivElement | null = null;
   private errorBannerEl: HTMLDivElement | null = null;
   private errorBannerTextEl: HTMLSpanElement | null = null;
   private errorBannerSource: 'data' | 'plugin' | 'collab' | 'element' | null = null;
@@ -735,6 +765,11 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   private lastAddressLabel = 'A1';
   private formulaInputEl: HTMLTextAreaElement | null = null;
   private autocompleteEl: HTMLDivElement | null = null;
+  private paramHintEl: HTMLDivElement | null = null;
+  private formulaRefsBarEl: HTMLDivElement | null = null;
+  private filterViewBarEl: HTMLDivElement | null = null;
+  private filterViewInfoEl: HTMLSpanElement | null = null;
+  private filterViewExitBtnEl: HTMLButtonElement | null = null;
   private findBarEl: HTMLDivElement | null = null;
   private workspaceEl: HTMLDivElement | null = null;
   private canvasStageEl: HTMLDivElement | null = null;
@@ -747,6 +782,17 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   private allSheetsBtnEl: HTMLButtonElement | null = null;
   private addSheetBtnEl: HTMLButtonElement | null = null;
   private statusRightEl: HTMLDivElement | null = null;
+  private statusSyncChipEl: HTMLSpanElement | null = null;
+  private statusPeerPillsEl: HTMLSpanElement | null = null;
+  private statusAggGroupEl: HTMLSpanElement | null = null;
+  private statusAggTextEl: HTMLSpanElement | null = null;
+  private statusPluginWidgetsEl: HTMLSpanElement | null = null;
+  private statusZoomSelectEl: HTMLSelectElement | null = null;
+  private lastStatusSyncState = '';
+  private lastStatusSyncText = '';
+  private lastStatusPeersKey = '';
+  private lastStatusAggText = '';
+  private lastStatusPluginsKey = '';
   private overlayLayerEl: HTMLDivElement | null = null;
   private fileInputEl: HTMLInputElement | null = null;
 
@@ -754,15 +800,33 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   private darkMediaQuery: MediaQueryList | null = null;
   private reducedMotionQuery: MediaQueryList | null = null;
   private readonly cleanupFns: (() => void)[] = [];
+  private activeFormulaResizeCleanup: (() => void) | null = null;
+  private activeTabDragCleanup: (() => void) | null = null;
+  private cachedStageWidth = 0;
+  private cachedStageHeight = 0;
+  private animationsPaused = false;
+  private focusCrosshairEnabled = false;
+  private lastRenderedHideAppActions = false;
+  private lastRenderedToolbarLocale = '';
+  private readonly toolbarCmdButtons = new Map<string, HTMLButtonElement>();
+  private readonly toolbarCmdSelects = new Map<string, HTMLSelectElement>();
+  private lastTabsStructureKey = '';
+  private lastTabsActiveIdx = -1;
+  private lastTabsPeersKey = '';
+  private renderedTabButtons: HTMLButtonElement[] = [];
 
   private fillSwatchColor = '#FEF3C7';
   private textSwatchColor = '#1D6AD0';
   private acEntries: readonly FunctionAutocompleteEntry[] = [];
   private acSelectedIndex = 0;
+  private lastParamHintKey = '';
+  private lastFormulaRefsBarKey = '';
+  private lastFormulaHighlightsKey = '';
   private findMatches: readonly CellCoord[] = [];
   private findIndex = -1;
   private lastPopupTrigger: HTMLElement | null = null;
   private noticeEl: HTMLElement | null = null;
+  private noticeTimer: ReturnType<typeof setTimeout> | null = null;
   private fillOptionsEl: HTMLElement | null = null;
   private noteEl: HTMLElement | null = null;
   private hoveredCell: CellCoord | null = null;
@@ -775,6 +839,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   } | null = null;
   private pendingTabRefreshAfterRename = false;
   private chromeSyncQueued = false;
+  private handlingFallbackCopy = false;
   /** Toolbar controls that change the workbook; disabled while read-only. */
   private readonly editControls: (HTMLButtonElement | HTMLSelectElement)[] = [];
 
@@ -788,6 +853,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     this.controller = new RSpreadsheetController({
       systemPrefersDark: prefersDark,
       onUiInvalidate: () => this.syncDomChrome(),
+      onOverlayInvalidate: () => this.renderer?.invalidateOverlay(),
       onEdit: (edit) => this.handleEdit(edit),
       onEditError: (err) => {
         this.reportUiError('data', err, 'editError');
@@ -847,15 +913,17 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       this.chromeSyncQueued = false;
       if (!this.inputController) return;
       this.syncDomChrome();
-      this.refreshFormulaBar();
       this.inputController.repositionTextareaMirror();
       this.syncNote();
     });
   }
 
-  private refreshFormulaBar(): void {
-    if (!this.formulaInputEl || !this.inputController || this.inputController.isEditing) return;
-    const ac = this.inputController.currentActiveCell;
+  private refreshFormulaBar(activeCell?: CellCoord | null): void {
+    if (!this.formulaInputEl || this.inputController?.isEditing) return;
+    this.clearFormulaAssist();
+    this.hideAutocomplete();
+    const ac =
+      activeCell !== undefined ? activeCell : (this.inputController?.currentActiveCell ?? null);
     if (!ac) {
       this.formulaInputEl.value = '';
       return;
@@ -869,8 +937,31 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     return this.controller.readOnly;
   }
 
+  private get isViewerMode(): boolean {
+    return this.hasAttribute('viewer') || this.getAttribute('mode') === 'viewer';
+  }
+
+  private syncViewerMode(): void {
+    const isViewer = this.isViewerMode;
+    if (this.rootEl) {
+      this.rootEl.dataset['viewer'] = isViewer ? 'true' : 'false';
+    }
+    if (this.toolbarEl) {
+      this.toolbarEl.hidden = isViewer;
+    }
+    if (this.formulaBarEl) {
+      this.formulaBarEl.hidden = isViewer;
+    }
+    if (isViewer) {
+      this.hideAutocomplete();
+      this.clearFormulaAssist();
+    }
+    this.syncReadOnly();
+    this.renderer?.renderNow();
+  }
+
   private syncReadOnly(): void {
-    this.controller.readOnly = this.hasAttribute('readonly');
+    this.controller.readOnly = this.hasAttribute('readonly') || this.isViewerMode;
     this.inputController?.setReadOnly(this.readOnly);
     if (this.formulaInputEl) this.formulaInputEl.readOnly = this.readOnly;
     for (const control of this.editControls) control.disabled = this.readOnly;
@@ -884,7 +975,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         this.backend.setFindHighlights({ matches: [], currentIndex: -1 });
         this.findBarEl.remove();
         this.findBarEl = null;
-        this.renderer?.invalidate();
+        this.renderer?.invalidateOverlay();
       }
       this.cellPrompt?.update();
     }
@@ -926,6 +1017,42 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     return this.ariaCellEl;
   }
 
+  /** Whether `<r-spreadsheet>` is in chromeless viewer-only mode (no toolbar/formula bar, read-only, copy/find/zoom/tabs enabled). */
+  get viewer(): boolean {
+    return this.isViewerMode;
+  }
+
+  set viewer(value: boolean) {
+    if (value) {
+      this.setAttribute('viewer', '');
+    } else {
+      this.removeAttribute('viewer');
+      if (this.getAttribute('mode') === 'viewer') {
+        this.removeAttribute('mode');
+      }
+    }
+  }
+
+  /** Whether Group 7 host-level app actions (Open, Save, Print, LAN Share, Theme) & internal Ctrl+P modal are hidden. */
+  get hideAppActions(): boolean {
+    return this.hasAttribute('hide-app-actions');
+  }
+
+  set hideAppActions(value: boolean) {
+    if (value) this.setAttribute('hide-app-actions', '');
+    else this.removeAttribute('hide-app-actions');
+  }
+
+  /** Whether outer border, rounded corners, and drop shadow are stripped for full-bleed embedded/desktop shells. */
+  get flat(): boolean {
+    return this.hasAttribute('flat');
+  }
+
+  set flat(value: boolean) {
+    if (value) this.setAttribute('flat', '');
+    else this.removeAttribute('flat');
+  }
+
   connectedCallback(): void {
     if (typeof document === 'undefined') return;
     if (!this.shadowRoot) {
@@ -946,12 +1073,28 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       cancelAnimationFrame(this.resizeRafId);
       this.resizeRafId = null;
     }
+    if (this.noticeTimer !== null) {
+      clearTimeout(this.noticeTimer);
+      this.noticeTimer = null;
+    }
+    this.noticeEl?.remove();
+    this.noticeEl = null;
     for (const fn of this.cleanupFns) {
       fn();
     }
     this.cleanupFns.length = 0;
+    this.activeFormulaResizeCleanup?.();
+    this.activeFormulaResizeCleanup = null;
+    this.activeTabDragCleanup?.();
+    this.activeTabDragCleanup = null;
+    this.lastTabsStructureKey = '';
+    this.lastTabsActiveIdx = -1;
+    this.lastTabsPeersKey = '';
+    this.renderedTabButtons.length = 0;
     this.activeTabRename = null;
     this.pendingTabRefreshAfterRename = false;
+    this.cachedStageWidth = 0;
+    this.cachedStageHeight = 0;
     this.closeFloatingMenus(false);
     this.controller.detachCollabSession();
     this.inputController?.dispose();
@@ -975,6 +1118,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       case 'mode': {
         const mode: GridDisplayMode = newValue === 'table' ? 'table' : 'sheet';
         this.controller.setMode(mode);
+        this.syncViewerMode();
         this.inputController?.repositionTextareaMirror();
         this.renderer?.renderNow();
         break;
@@ -999,6 +1143,27 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         this.syncReadOnly();
         break;
       }
+      case 'viewer': {
+        this.syncViewerMode();
+        this.inputController?.repositionTextareaMirror();
+        break;
+      }
+      case 'hide-app-actions': {
+        const hide = this.hasAttribute('hide-app-actions');
+        if (this.rootEl) {
+          this.rootEl.dataset['hideAppActions'] = hide ? 'true' : 'false';
+        }
+        if (this.toolbarEl && hide !== this.lastRenderedHideAppActions) {
+          this.rebuildToolbarDom();
+        }
+        break;
+      }
+      case 'flat': {
+        if (this.rootEl) {
+          this.rootEl.dataset['flat'] = this.hasAttribute('flat') ? 'true' : 'false';
+        }
+        break;
+      }
     }
   }
 
@@ -1007,7 +1172,19 @@ export class RSpreadsheetElement extends SafeHTMLElement {
    * -------------------------------------------------------------------------- */
 
   async loadBytes(bytes: Uint8Array, recalculate = false): Promise<void> {
+    if (this.inputController?.isEditing) {
+      this.inputController.cancelEdit();
+    }
     await this.backend.loadBytes(bytes, recalculate);
+    this.hoveredCell = null;
+    this.hoveredLink = null;
+    this.syncNote();
+    this.fillOptionsEl?.remove();
+    this.closeFloatingMenus(false);
+    this.inputController?.selectCell(0, 0);
+    this.renderer?.setViewport({ scrollX: 0, scrollY: 0 }, false);
+    this.inputController?.repositionTextareaMirror();
+    this.cellPrompt?.update();
     this.syncDomChrome();
     this.renderer?.renderNow();
   }
@@ -1048,6 +1225,53 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     this.setAttribute('theme', pref);
   }
 
+  /** Pauses or resumes grid animations (e.g. Marching Ants) while native OS modal dialogs or focus loss are active. */
+  setAnimationsPaused(paused: boolean): void {
+    const next = Boolean(paused);
+    this.animationsPaused = next;
+    this.renderer?.setExternalPaused(next);
+  }
+
+  /** Whether the soft row + column Focus Crosshair highlight around the active cell is enabled. */
+  get focusCrosshair(): boolean {
+    return this.focusCrosshairEnabled;
+  }
+
+  set focusCrosshair(enabled: boolean) {
+    const next = Boolean(enabled);
+    this.focusCrosshairEnabled = next;
+    this.renderer?.setFocusCrosshair(next);
+  }
+
+  /**
+   * Emits a cancelable `rs-print-request` event for outer hosts (e.g. Desktop shell).
+   * Returns `true` when handled (either by a listener calling `preventDefault()` or by opening core's Print Preview),
+   * or `false` when `hide-app-actions` suppresses core's internal dialog without a listener intercepting.
+   */
+  private requestPrint(triggerBtn?: HTMLElement): boolean {
+    let prevented = false;
+    if (typeof CustomEvent !== 'undefined') {
+      const sheetIndex = this.backend.getActiveSheetIndex();
+      const sheetName = this.backend.listSheets()[sheetIndex]?.name ?? '';
+      const ev = new CustomEvent('rs-print-request', {
+        detail: { sheetIndex, sheetName },
+        bubbles: true,
+        composed: true,
+        cancelable: true,
+      });
+      const notCanceled = this.dispatchEvent(ev);
+      prevented = !notCanceled || Boolean(ev.defaultPrevented);
+    }
+    if (prevented) {
+      return true;
+    }
+    if (this.hideAppActions) {
+      return false;
+    }
+    this.showPrintPreviewDialog(triggerBtn);
+    return true;
+  }
+
   /* --------------------------------------------------------------------------
    * Shadow DOM Construction
    * -------------------------------------------------------------------------- */
@@ -1062,18 +1286,24 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     root.dataset['rsRoot'] = 'true';
     root.dataset['rsTheme'] = this.controller.effectiveThemeMode;
     root.dataset['compact'] = this.hasAttribute('compact-toolbar') ? 'true' : 'false';
+    root.dataset['viewer'] = this.isViewerMode ? 'true' : 'false';
+    root.dataset['hideAppActions'] = this.hideAppActions ? 'true' : 'false';
+    root.dataset['flat'] = this.flat ? 'true' : 'false';
     this.rootEl = root;
 
     // 1. Toolbar
     const toolbar = document.createElement('div');
     toolbar.className = 'rs-toolbar';
     toolbar.setAttribute('role', 'toolbar');
+    toolbar.hidden = this.isViewerMode;
     this.toolbarEl = toolbar;
     root.appendChild(toolbar);
 
     // 2. Formula Bar (Name Box + fx + resizable Formula Input + Autocomplete)
     const formulaBar = document.createElement('div');
     formulaBar.className = 'rs-formula-bar';
+    formulaBar.hidden = this.isViewerMode;
+    this.formulaBarEl = formulaBar;
 
     const nameBox = document.createElement('input');
     nameBox.type = 'text';
@@ -1112,9 +1342,31 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     const formulaInput = document.createElement('textarea');
     formulaInput.className = 'rs-formula-input';
     formulaInput.rows = 1;
+    const syncFormulaAssist = (): void => {
+      const caret = formulaInput.selectionStart ?? formulaInput.value.length;
+      this.refreshAutocomplete(formulaInput.value, caret);
+      this.refreshFormulaAssist(formulaInput.value, caret, true);
+    };
     formulaInput.addEventListener('input', () => {
-      this.inputController?.setDraftFromFormulaBar(formulaInput.value);
-      this.refreshAutocomplete(formulaInput.value, formulaInput.selectionStart ?? formulaInput.value.length);
+      const caret = formulaInput.selectionStart ?? formulaInput.value.length;
+      this.inputController?.setDraftFromFormulaBar(formulaInput.value, caret);
+      syncFormulaAssist();
+    });
+    formulaInput.addEventListener('keyup', (e) => {
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End') {
+        syncFormulaAssist();
+      }
+    });
+    formulaInput.addEventListener('click', () => {
+      if (this.inputController?.isEditing || formulaInput.value.trimStart().startsWith('=')) {
+        syncFormulaAssist();
+      }
+    });
+    formulaInput.addEventListener('blur', () => {
+      if (!this.inputController?.isEditing) {
+        this.clearFormulaAssist();
+        this.hideAutocomplete();
+      }
     });
     formulaInput.addEventListener('keydown', (e) => this.handleFormulaBarKeyDown(e));
     this.formulaInputEl = formulaInput;
@@ -1126,31 +1378,77 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     acBox.hidden = true;
     this.autocompleteEl = acBox;
 
-    formulaWrap.append(formulaInput, acBox);
+    const paramHint = document.createElement('div');
+    paramHint.className = 'rs-param-hint';
+    paramHint.setAttribute('role', 'status');
+    paramHint.hidden = true;
+    this.paramHintEl = paramHint;
+
+    formulaWrap.append(formulaInput, acBox, paramHint);
 
     // 1–3 line drag resizer on bottom edge of formula bar (docs/DESIGN.md §4.2)
     const formulaResizer = document.createElement('div');
     formulaResizer.className = 'rs-formula-resizer';
     formulaResizer.addEventListener('pointerdown', (e) => {
       e.preventDefault();
+      this.activeFormulaResizeCleanup?.();
       const startY = e.clientY;
       const startH = formulaInput.offsetHeight || 32;
       const onMove = (me: PointerEvent): void => {
         const nextH = Math.min(76, Math.max(32, startH + (me.clientY - startY)));
         formulaInput.style.height = `${nextH}px`;
+        this.positionFormulaPopups();
       };
-      const onUp = (): void => {
+      const cleanup = (): void => {
         window.removeEventListener('pointermove', onMove);
-        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointerup', cleanup);
+        window.removeEventListener('pointercancel', cleanup);
+        if (this.activeFormulaResizeCleanup === cleanup) {
+          this.activeFormulaResizeCleanup = null;
+        }
       };
+      this.activeFormulaResizeCleanup = cleanup;
       window.addEventListener('pointermove', onMove);
-      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointerup', cleanup);
+      window.addEventListener('pointercancel', cleanup);
     });
 
-    formulaBar.append(nameBox, fxBadge, formulaWrap, formulaResizer);
+    // 2a. Colored Reference Chips Floating Overlay (anchored below formula bar — zero layout shift & zero cache bust!)
+    const formulaRefsBar = document.createElement('div');
+    formulaRefsBar.className = 'rs-formula-refs-bar';
+    formulaRefsBar.hidden = true;
+    this.formulaRefsBarEl = formulaRefsBar;
+
+    formulaBar.append(nameBox, fxBadge, formulaWrap, formulaResizer, formulaRefsBar);
     root.appendChild(formulaBar);
 
-    // 2b. Accessible Inline Alert Banner for File I/O, Plugin, and LAN Sync Errors (B8)
+    // 2b. Subtle Local Filter View Active Indicator Bar
+    const filterViewBar = document.createElement('div');
+    filterViewBar.className = 'rs-filter-view-bar';
+    filterViewBar.setAttribute('role', 'status');
+    filterViewBar.hidden = true;
+
+    const filterViewInfo = document.createElement('span');
+    filterViewInfo.className = 'rs-filter-view-info';
+    this.filterViewInfoEl = filterViewInfo;
+
+    const filterViewExitBtn = document.createElement('button');
+    filterViewExitBtn.type = 'button';
+    filterViewExitBtn.className = 'rs-btn rs-btn-secondary rs-filter-view-exit';
+    filterViewExitBtn.textContent = this.controller.messages.exitFilterView;
+    filterViewExitBtn.addEventListener('click', () => {
+      this.backend.exitLocalFilterView?.(this.backend.getActiveSheetIndex());
+      this.syncFilterViewBar();
+      this.renderer?.invalidate();
+      this.mirrorEl?.focus({ preventScroll: true });
+    });
+    this.filterViewExitBtnEl = filterViewExitBtn;
+
+    filterViewBar.append(filterViewInfo, filterViewExitBtn);
+    this.filterViewBarEl = filterViewBar;
+    root.appendChild(filterViewBar);
+
+    // 2c. Accessible Inline Alert Banner for File I/O, Plugin, and LAN Sync Errors (B8)
     const errorBanner = document.createElement('div');
     errorBanner.className = 'rs-error-banner';
     errorBanner.setAttribute('role', 'alert');
@@ -1197,6 +1495,18 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     mirror.setAttribute('autocapitalize', 'off');
     mirror.setAttribute('spellcheck', 'false');
     mirror.setAttribute('aria-label', this.controller.messages.cellEditorLabel);
+    const syncInlineAssist = (): void => {
+      if (!this.inputController?.isEditing) return;
+      const caret = mirror.selectionStart ?? mirror.value.length;
+      this.refreshAutocomplete(mirror.value, caret);
+      this.refreshFormulaAssist(mirror.value, caret, true);
+    };
+    mirror.addEventListener('keyup', (e) => {
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End') {
+        syncInlineAssist();
+      }
+    });
+    mirror.addEventListener('click', syncInlineAssist);
     this.mirrorEl = mirror;
 
     const ariaCell = document.createElement('div');
@@ -1283,6 +1593,12 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       pluginRegistry: this.plugins,
       reducedMotion,
     });
+    if (this.animationsPaused) {
+      this.renderer.setExternalPaused(true);
+    }
+    if (this.focusCrosshairEnabled) {
+      this.renderer.setFocusCrosshair(true);
+    }
 
     this.inputController?.dispose();
     this.inputController = new SpreadsheetInputController({
@@ -1293,14 +1609,14 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       >[0]['textarea'],
       ariaLiveRegion: this.ariaLiveEl,
       ariaActiveCellNode: this.ariaCellEl,
-      readOnly: this.hasAttribute('readonly'),
+      readOnly: this.hasAttribute('readonly') || this.isViewerMode,
       callbacks: {
         onSelectionChange: (info) => {
           this.lastAddressLabel = info.addressLabel;
           if (this.nameBoxEl) {
             this.nameBoxEl.value = info.addressLabel;
           }
-          this.refreshFormulaBar();
+          this.refreshFormulaBar(info.activeCell);
           this.controller.broadcastLocalPresence(info.activeCell, info.primaryRange);
           this.updateStatusBar();
           this.syncToolbarActiveStates();
@@ -1308,41 +1624,51 @@ export class RSpreadsheetElement extends SafeHTMLElement {
           this.syncNote();
           this.reportSelection(info);
         },
-        onEditDraftChange: (draftText, isEditing) => {
+        onEditDraftChange: (draftText, isEditing, caretPos) => {
           if (!this.formulaInputEl) return;
           if (isEditing) {
+            const effectiveCaret = caretPos ?? draftText.length;
             if (this.shadowRoot?.activeElement !== this.formulaInputEl) {
               this.formulaInputEl.value = draftText;
-              this.refreshAutocomplete(draftText, draftText.length);
+              this.refreshAutocomplete(draftText, effectiveCaret);
             }
+            this.refreshFormulaAssist(draftText, effectiveCaret, true);
           } else {
             this.hideAutocomplete();
+            this.clearFormulaAssist();
             this.refreshFormulaBar();
           }
+        },
+        onEditKeyDown: (ev) => this.handleInlineEditKeyDown(ev),
+        getFormulaBarState: () => {
+          if (!this.formulaInputEl) return null;
+          return {
+            focused: this.shadowRoot?.activeElement === this.formulaInputEl,
+            value: this.formulaInputEl.value,
+            selectionStart: this.formulaInputEl.selectionStart ?? this.formulaInputEl.value.length,
+            selectionEnd: this.formulaInputEl.selectionEnd ?? this.formulaInputEl.value.length,
+          };
+        },
+        onPointModeDraftUpdate: (nextText, caretPos, source) => {
+          if (this.formulaInputEl) {
+            this.formulaInputEl.value = nextText;
+            if (source === 'formula-bar') {
+              this.formulaInputEl.focus({ preventScroll: true });
+              this.formulaInputEl.setSelectionRange(caretPos, caretPos);
+            }
+          }
+          this.refreshAutocomplete(nextText, caretPos);
+          this.refreshFormulaAssist(nextText, caretPos, true);
         },
         onDataMutated: () => this.updateStatusBar(),
         onEditError: (err) => {
           this.reportUiError('data', err, 'editError');
         },
         onClipboardWrite: (payload) => {
-          if (typeof navigator !== 'undefined' && navigator.clipboard) {
-            try {
-              if (typeof ClipboardItem !== 'undefined' && navigator.clipboard.write) {
-                const item = new ClipboardItem({
-                  'text/html': new Blob([payload.html], { type: 'text/html' }),
-                  'text/plain': new Blob([payload.plainText], { type: 'text/plain' }),
-                });
-                void navigator.clipboard.write([item]).catch(() => {});
-              } else {
-                void navigator.clipboard.writeText(payload.plainText).catch(() => {});
-              }
-            } catch {
-              // Ignore browser clipboard permission denials; internalClipboard still works seamlessly
-            }
-          }
+          this.writeClipboardPayload(payload);
         },
         onRequestFind: (replaceMode) => this.showFindReplaceBar(replaceMode),
-        onRequestPrint: () => this.showPrintPreviewDialog(),
+        onRequestPrint: () => this.requestPrint(),
         onRequestFilterPopup: (col, rect) => {
           if (this.readOnly) return;
           const pos = this.stageToRootCoords(rect.x, rect.y + 4);
@@ -1355,13 +1681,24 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         onRequestCommand: (id) => {
           const feature = featureById(id);
           const host = this.featureHost();
-          if (feature?.isSupported?.(this.backend) === false || feature?.isEnabled?.(host) === false) return;
-          feature?.run(host);
+          if (!feature || (this.readOnly && feature.edits)) return;
+          if (feature.isSupported?.(this.backend) === false || feature.isEnabled?.(host) === false) return;
+          feature.run(host);
         },
         onFilled: (fill) => this.showFillOptions(fill),
         onFormatPainterChange: () => this.syncToolbarActiveStates(),
         onSheetSwitched: () => {
           this.syncDomChrome();
+          if (this.inputController?.isEditing) {
+            const fbFocused = this.shadowRoot?.activeElement === this.formulaInputEl;
+            const draft = fbFocused
+              ? (this.formulaInputEl?.value ?? '')
+              : (this.mirrorEl?.value ?? this.formulaInputEl?.value ?? '');
+            const caret = fbFocused
+              ? (this.formulaInputEl?.selectionStart ?? draft.length)
+              : (this.mirrorEl?.selectionStart ?? draft.length);
+            this.refreshFormulaAssist(draft, caret, true);
+          }
         },
         onInvalidInput: (alert, answers) => {
           this.openDialog(
@@ -1379,6 +1716,34 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     if (this.inputController?.leaveEdit(then) ?? true) then();
   }
 
+  /** Switches sheets directly without committing while cross-sheet Point Mode can accept a reference. */
+  private switchSheetOrPointMode(targetSheetIdx: number): void {
+    if (targetSheetIdx === this.backend.getActiveSheetIndex()) return;
+    if (this.inputController?.canPointModeAcceptReference()) {
+      this.backend.setActiveSheetIndex(targetSheetIdx);
+      this.syncDomChrome();
+      this.inputController.repositionTextareaMirror();
+      this.syncNote();
+      const fbFocused = this.shadowRoot?.activeElement === this.formulaInputEl;
+      const draft = fbFocused
+        ? (this.formulaInputEl?.value ?? '')
+        : (this.mirrorEl?.value ?? this.formulaInputEl?.value ?? '');
+      const caret = fbFocused
+        ? (this.formulaInputEl?.selectionStart ?? draft.length)
+        : (this.mirrorEl?.selectionStart ?? draft.length);
+      this.refreshFormulaAssist(draft, caret, true);
+      this.renderer?.renderNow();
+      return;
+    }
+    this.afterEdit(() => {
+      this.backend.setActiveSheetIndex(targetSheetIdx);
+      this.syncDomChrome();
+      this.inputController?.repositionTextareaMirror();
+      this.syncNote();
+      this.renderer?.renderNow();
+    });
+  }
+
   private createCellPrompt(stage: HTMLElement): CellPrompt {
     const element = this;
     return new CellPrompt(stage, {
@@ -1388,12 +1753,32 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       get viewport() {
         return element.renderer!.viewport;
       },
+      get stageSize() {
+        return element.cachedStageWidth > 0 && element.cachedStageHeight > 0
+          ? { width: element.cachedStageWidth, height: element.cachedStageHeight }
+          : undefined;
+      },
       get activeCell() {
         return element.readOnly ? null : (element.inputController?.currentActiveCell ?? null);
       },
+      get themeMode() {
+        return element.controller.effectiveThemeMode;
+      },
       get texts() {
-        const { openCellList, emptyCellList } = element.controller.messages;
-        return { openList: openCellList, emptyList: emptyCellList };
+        const {
+          openCellList,
+          emptyCellList,
+          searchCellList,
+          noCellListMatch,
+          clearFilterSearch,
+        } = element.controller.messages;
+        return {
+          openList: openCellList,
+          emptyList: emptyCellList,
+          searchList: searchCellList,
+          noListMatch: noCellListMatch,
+          clearSearch: clearFilterSearch,
+        };
       },
       openPopup: (popup) => {
         element.closeFloatingMenus();
@@ -1428,7 +1813,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   /** Offers other ways to do the fill just made. Any later edit or selection takes the offer away. */
   private showFillOptions(fill: FillAction): void {
     if (!this.canvasStageEl) return;
-    const label = this.isVietnamese ? 'Tùy chọn điền' : 'Fill options';
+    const label = this.isVietnamese ? 'Tùy chọn điền' : this.isChinese ? '填充选项' : 'Fill options';
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'rs-btn rs-fill-options';
@@ -1439,7 +1824,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     button.addEventListener('click', () =>
       this.openMenu(
         FILL_OPTIONS.map(([mode, text]) => ({
-          label: this.isVietnamese ? text.vi : text.en,
+          label: this.isVietnamese ? text.vi : this.isChinese ? (text.zh ?? text.en) : text.en,
           run: () => {
             this.edit((b) => b.undo(Date.now()));
             this.edit((b) => b.fillRange(fill.sheet, fill.source, fill.target, Date.now(), mode));
@@ -1450,7 +1835,8 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       ),
     );
     const { right, bottom } = this.stageRect(fill.target);
-    const { clientWidth, clientHeight } = this.canvasStageEl;
+    const clientWidth = this.cachedStageWidth || this.canvasStageEl.clientWidth;
+    const clientHeight = this.cachedStageHeight || this.canvasStageEl.clientHeight;
     button.style.left = `${Math.min(clientWidth - 36, right + 6)}px`;
     button.style.top = `${Math.min(clientHeight - 36, bottom + 6)}px`;
     this.fillOptionsEl?.remove();
@@ -1495,7 +1881,8 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       this.canvasStageEl.append(note);
       this.noteEl = note;
       const { left, top, right, bottom } = this.stageRect(at);
-      const { clientWidth, clientHeight } = this.canvasStageEl;
+      const clientWidth = this.cachedStageWidth || this.canvasStageEl.clientWidth;
+      const clientHeight = this.cachedStageHeight || this.canvasStageEl.clientHeight;
       const fitsRight = right + 8 + note.offsetWidth <= clientWidth;
       note.style.left = `${fitsRight ? right + 8 : Math.max(8, left - 8 - note.offsetWidth)}px`;
       note.style.top = `${Math.max(8, Math.min(clientHeight - note.offsetHeight - 8, top))}px`;
@@ -1506,8 +1893,18 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   }
 
   private linkHint(): string {
-    if (this.readOnly) return this.isVietnamese ? 'Bấm để mở liên kết' : 'Click to open the link';
-    return this.isVietnamese ? 'Ctrl + bấm để mở liên kết' : 'Ctrl + click to open the link';
+    if (this.readOnly) {
+      return this.isVietnamese
+        ? 'Bấm để mở liên kết'
+        : this.isChinese
+          ? '点击打开链接'
+          : 'Click to open the link';
+    }
+    return this.isVietnamese
+      ? 'Ctrl + bấm để mở liên kết'
+      : this.isChinese
+        ? '按住 Ctrl 并点击打开链接'
+        : 'Ctrl + click to open the link';
   }
 
   private stageToRootCoords(
@@ -1574,12 +1971,41 @@ export class RSpreadsheetElement extends SafeHTMLElement {
           'bảng tính đã vượt giới hạn tối đa 65.536 trang tính',
         )
         .replace(/worksheet SheetId\((\d+)\) not found/gi, 'không tìm thấy trang tính #$1');
+    } else if (this.isChinese) {
+      chosen = chosen
+        .replace(
+          /worksheet name contains forbidden character ('[^']*'|"[^"]*"|\S+)/gi,
+          '工作表名称包含非法字符 $1',
+        )
+        .replace(/worksheet name cannot be empty/gi, '工作表名称不能为空')
+        .replace(
+          /worksheet name length \((\d+) UTF-16 units\) exceeds maximum of (\d+)/gi,
+          '工作表名称长度为 $1 个字符，超过最大限制 $2 个字符',
+        )
+        .replace(
+          /worksheet name cannot start or end with an apostrophe/gi,
+          "工作表名称不能以单引号 (') 开头或结尾",
+        )
+        .replace(/duplicate worksheet name:\s*("[^"]*"|'[^']*'|\S+)/gi, '工作表名称重复：$1')
+        .replace(
+          /cannot remove the last visible worksheet/gi,
+          '无法删除最后一个可见工作表',
+        )
+        .replace(
+          /workbook exceeded maximum capacity of 65,536 worksheets/gi,
+          '工作簿已超过 65,536 个工作表的上限',
+        )
+        .replace(/worksheet SheetId\((\d+)\) not found/gi, '未找到工作表 #$1');
     }
     return chosen;
   }
 
   private get isVietnamese(): boolean {
     return this.controller.locale.toLowerCase().startsWith('vi');
+  }
+
+  private get isChinese(): boolean {
+    return this.controller.locale.toLowerCase().startsWith('zh');
   }
 
   private reportUiError(
@@ -1770,16 +2196,12 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         e.preventDefault();
         const next = neighbourSheet(this.backend, e.key === 'PageDown' ? 1 : -1);
         if (next === null) return;
-        this.afterEdit(() => {
-          this.backend.setActiveSheetIndex(next);
-          this.syncDomChrome();
-          this.inputController?.repositionTextareaMirror();
-          this.renderer?.renderNow();
-        });
+        this.switchSheetOrPointMode(next);
       }
     });
 
     const onCopy = (e: ClipboardEvent): void => {
+      if (this.handlingFallbackCopy) return;
       const focused = this.shadowRoot?.activeElement;
       if (!e.clipboardData || this.inputController?.isEditing || focused !== this.mirrorEl) return;
       const isCut = e.type === 'cut' && !this.readOnly;
@@ -1817,6 +2239,8 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         const w = Math.max(100, Math.round(initialRect.width));
         const h = Math.max(100, Math.round(initialRect.height));
         const dpr = window.devicePixelRatio || 1;
+        this.cachedStageWidth = w;
+        this.cachedStageHeight = h;
         this.renderer.setViewport({ viewportWidth: w, viewportHeight: h, dpr }, false);
       }
     }
@@ -1825,9 +2249,16 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       this.resizeObserver = new ResizeObserver((entries) => {
         const entry = entries[0];
         if (!entry || !this.renderer) return;
+        if (entry.contentRect.width <= 0 || entry.contentRect.height <= 0) {
+          this.cachedStageWidth = 0;
+          this.cachedStageHeight = 0;
+          return;
+        }
         const w = Math.max(100, Math.round(entry.contentRect.width));
         const h = Math.max(100, Math.round(entry.contentRect.height));
         const dpr = window.devicePixelRatio || 1;
+        this.cachedStageWidth = w;
+        this.cachedStageHeight = h;
         const cur = this.renderer.viewport;
         if (cur.viewportWidth === w && cur.viewportHeight === h && cur.dpr === dpr) {
           return;
@@ -1868,6 +2299,38 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       this.cleanupFns.push(() =>
         this.reducedMotionQuery?.removeEventListener('change', onMotionChange),
       );
+
+      // Multi-monitor DPI change listener (ResizeObserver does not fire when moving between displays without resize)
+      let dprMediaQuery: MediaQueryList | null = null;
+      let onDprChange: (() => void) | null = null;
+      let dprDisposed = false;
+      const watchDpr = (): void => {
+        if (dprDisposed) return;
+        if (dprMediaQuery && onDprChange) {
+          dprMediaQuery.removeEventListener('change', onDprChange);
+        }
+        const curDpr = window.devicePixelRatio || 1;
+        dprMediaQuery = window.matchMedia(`(resolution: ${curDpr}dppx)`);
+        onDprChange = (): void => {
+          if (dprDisposed) return;
+          const nextDpr = window.devicePixelRatio || 1;
+          if (this.renderer && this.renderer.viewport.dpr !== nextDpr) {
+            this.renderer.setViewport({ dpr: nextDpr }, true);
+            this.inputController?.repositionTextareaMirror();
+          }
+          watchDpr();
+        };
+        dprMediaQuery.addEventListener('change', onDprChange, { once: true });
+      };
+      watchDpr();
+      this.cleanupFns.push(() => {
+        dprDisposed = true;
+        if (dprMediaQuery && onDprChange) {
+          dprMediaQuery.removeEventListener('change', onDprChange);
+        }
+        dprMediaQuery = null;
+        onDprChange = null;
+      });
     }
   }
 
@@ -1877,12 +2340,26 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       this.controller.setThemePreference(themeAttr);
     }
     const modeAttr = this.getAttribute('mode');
-    if (modeAttr === 'table' || modeAttr === 'sheet') {
-      this.controller.setMode(modeAttr);
+    if (modeAttr === 'table' || modeAttr === 'sheet' || modeAttr === 'viewer') {
+      this.controller.setMode(modeAttr === 'table' ? 'table' : 'sheet');
     }
     const locAttr = this.getAttribute('locale');
     if (locAttr) {
       this.controller.setLocale(locAttr);
+    }
+    if (this.rootEl) {
+      this.rootEl.dataset['compact'] = this.hasAttribute('compact-toolbar') ? 'true' : 'false';
+      this.rootEl.dataset['viewer'] = this.isViewerMode ? 'true' : 'false';
+      this.rootEl.dataset['hideAppActions'] = this.hideAppActions ? 'true' : 'false';
+      this.rootEl.dataset['flat'] = this.flat ? 'true' : 'false';
+    }
+    this.syncViewerMode();
+    if (
+      this.toolbarEl &&
+      (this.hideAppActions !== this.lastRenderedHideAppActions ||
+        this.controller.locale !== this.lastRenderedToolbarLocale)
+    ) {
+      this.rebuildToolbarDom();
     }
     this.syncLocaleLabels();
     this.applyThemeLive();
@@ -1931,7 +2408,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   }
 
   private updateThemeToggleButtonDom(): void {
-    const btn = this.toolbarEl?.querySelector<HTMLButtonElement>('[data-cmd="toggle-theme"]');
+    const btn = this.toolbarCmdButtons.get('toggle-theme');
     if (!btn) return;
     const isDark = this.controller.effectiveThemeMode === 'dark';
     btn.innerHTML = renderIconSvg(isDark ? 'sun' : 'moon', { size: 16, strokeWidth: 1.5 });
@@ -1948,6 +2425,8 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     const tb = this.toolbarEl;
     tb.innerHTML = '';
     this.editControls.length = 0;
+    this.toolbarCmdButtons.clear();
+    this.toolbarCmdSelects.clear();
     const edits = <T extends HTMLButtonElement | HTMLSelectElement>(control: T): T => {
       control.disabled = this.readOnly;
       this.editControls.push(control);
@@ -1965,7 +2444,10 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       btn.className = 'rs-btn';
       btn.title = title;
       btn.setAttribute('aria-label', title);
-      if (dataId) btn.dataset['cmd'] = dataId;
+      if (dataId) {
+        btn.dataset['cmd'] = dataId;
+        this.toolbarCmdButtons.set(dataId, btn);
+      }
       btn.innerHTML = renderIconSvg(icon, { size: 16, strokeWidth: 1.5 });
       btn.addEventListener('click', (event) => onClick(btn, event));
       return btn;
@@ -2005,6 +2487,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     fontSel.className = 'rs-select';
     fontSel.title = msg.fontFamily;
     fontSel.dataset['cmd'] = 'font-family';
+    this.toolbarCmdSelects.set('font-family', fontSel);
     fontSel.setAttribute('aria-label', msg.fontFamily);
     for (const f of ['Inter', 'Be Vietnam Pro', 'Arial', 'Calibri', 'Times New Roman', 'Segoe UI', 'JetBrains Mono']) {
       const opt = document.createElement('option');
@@ -2018,6 +2501,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     sizeSel.className = 'rs-select rs-tabular-nums';
     sizeSel.title = msg.fontSize;
     sizeSel.dataset['cmd'] = 'font-size';
+    this.toolbarCmdSelects.set('font-size', sizeSel);
     sizeSel.setAttribute('aria-label', msg.fontSize);
     for (const sz of [10, 11, 12, 13, 14, 16, 18, 20, 24]) {
       const opt = document.createElement('option');
@@ -2107,6 +2591,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     fmtSel.className = 'rs-select';
     fmtSel.title = msg.numberFormat;
     fmtSel.dataset['cmd'] = 'number-format';
+    this.toolbarCmdSelects.set('number-format', fmtSel);
     fmtSel.setAttribute('aria-label', msg.numberFormat);
     const fmtOptions: readonly [string, string][] = [
       ['general', msg.fmtGeneral],
@@ -2151,6 +2636,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       ['insert', msg.insertMenu],
       ['format', msg.formatMenu],
       ['data', msg.dataMenu],
+      ['view', msg.viewMenu],
     ] as const) {
       if (featuresFor({ menu }, this.backend, false).length === 0) continue;
       const btn = document.createElement('button');
@@ -2164,36 +2650,41 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       gData.append(featuresFor({ menu }, this.backend, true).length === 0 ? edits(btn) : btn);
     }
     tb.appendChild(gData);
-    addSep();
 
-    // Group 7: Import, Export, Print/PDF, LAN Share, Theme Toggle
-    const gApp = document.createElement('div');
-    gApp.className = 'rs-tb-group';
-    const isDark = this.controller.effectiveThemeMode === 'dark';
-    const themeBtn = makeIconBtn(
-      isDark ? 'sun' : 'moon',
-      msg.toggleTheme,
-      () => {
-        const next = this.controller.effectiveThemeMode === 'dark' ? 'light' : 'dark';
-        this.setTheme(next);
-      },
-      'toggle-theme',
-    );
-    themeBtn.setAttribute('aria-pressed', isDark ? 'true' : 'false');
-    gApp.append(
-      edits(makeIconBtn('upload', msg.importFile, () => this.fileInputEl?.click())),
-      makeIconBtn('download', msg.exportXlsx, (btn) => this.showExportMenu(btn)),
-      makeIconBtn('print', msg.printPdf, (btn) => {
-        this.lastPopupTrigger = btn;
-        this.showPrintPreviewDialog(btn);
-      }),
-      makeIconBtn('share-lan', msg.shareLan, (btn) => {
-        this.lastPopupTrigger = btn;
-        this.showLanShareDialog(btn);
-      }),
-      themeBtn,
-    );
-    tb.appendChild(gApp);
+    // Group 7: Import, Export, Print/PDF, LAN Share, Theme Toggle (hidden when host shell owns app chrome)
+    this.lastRenderedHideAppActions = this.hideAppActions;
+    this.lastRenderedToolbarLocale = this.controller.locale;
+    if (!this.hideAppActions) {
+      addSep();
+      const gApp = document.createElement('div');
+      gApp.className = 'rs-tb-group';
+      gApp.dataset['group'] = 'app-actions';
+      const isDark = this.controller.effectiveThemeMode === 'dark';
+      const themeBtn = makeIconBtn(
+        isDark ? 'sun' : 'moon',
+        msg.toggleTheme,
+        () => {
+          const next = this.controller.effectiveThemeMode === 'dark' ? 'light' : 'dark';
+          this.setTheme(next);
+        },
+        'toggle-theme',
+      );
+      themeBtn.setAttribute('aria-pressed', isDark ? 'true' : 'false');
+      gApp.append(
+        edits(makeIconBtn('upload', msg.importFile, () => this.fileInputEl?.click())),
+        makeIconBtn('download', msg.exportXlsx, (btn) => this.showExportMenu(btn)),
+        makeIconBtn('print', msg.printPdf, (btn) => {
+          this.lastPopupTrigger = btn;
+          this.requestPrint(btn);
+        }),
+        makeIconBtn('share-lan', msg.shareLan, (btn) => {
+          this.lastPopupTrigger = btn;
+          this.showLanShareDialog(btn);
+        }),
+        themeBtn,
+      );
+      tb.appendChild(gApp);
+    }
 
     // Group 8: Dynamic PluginRegistry ToolbarSlotItems
     const pluginItems = this.plugins.getToolbarItems();
@@ -2236,8 +2727,12 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     const snap = this.backend.getCellSnapshot(sheetIdx, ac.row, ac.col);
 
     const setPressed = (cmd: string, active: boolean): void => {
-      const btn = this.toolbarEl?.querySelector<HTMLButtonElement>(`[data-cmd="${cmd}"]`);
-      if (btn) btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+      const btn = this.toolbarCmdButtons.get(cmd);
+      if (!btn) return;
+      const next = active ? 'true' : 'false';
+      if (btn.getAttribute('aria-pressed') !== next) {
+        btn.setAttribute('aria-pressed', next);
+      }
     };
 
     setPressed('bold', Boolean(snap.style.bold));
@@ -2253,9 +2748,16 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     setPressed('filter', this.backend.getAutoFilterRange(sheetIdx) !== null);
 
     const show = (cmd: string, value: string): void => {
-      const select = this.toolbarEl?.querySelector<HTMLSelectElement>(`select[data-cmd="${cmd}"]`);
-      if (!select) return;
-      if (!Array.from(select.options).some((o) => o.value === value)) {
+      const select = this.toolbarCmdSelects.get(cmd);
+      if (!select || select.value === value) return;
+      let found = false;
+      for (let i = 0; i < select.options.length; i++) {
+        if (select.options[i]!.value === value) {
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
         const option = document.createElement('option');
         option.value = option.textContent = value;
         select.appendChild(option);
@@ -2275,6 +2777,33 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     this.renderSheetTabs();
     this.updateStatusBar();
     this.syncToolbarActiveStates();
+    this.refreshFormulaBar();
+    this.syncFilterViewBar();
+  }
+
+  private syncFilterViewBar(): void {
+    if (!this.filterViewBarEl || !this.filterViewInfoEl || !this.filterViewExitBtnEl) return;
+    const sheetIdx = this.backend.getActiveSheetIndex();
+    const views = this.backend.listFilterViews?.(sheetIdx) ?? [];
+    const active = views.find((v) => v.active) ?? null;
+    if (!active) {
+      this.filterViewBarEl.hidden = true;
+      return;
+    }
+    const msg = this.controller.messages;
+    const title = msg.filterViewBanner.replace('{0}', active.name);
+    const meta = msg.filterViewHidden.replace('{0}', String(active.hiddenCount));
+    setChildren(this.filterViewInfoEl);
+    const iconSpan = document.createElement('span');
+    iconSpan.innerHTML = renderIconSvg('filter', { size: 14 });
+    const textSpan = document.createElement('span');
+    textSpan.textContent = title;
+    const metaSpan = document.createElement('span');
+    metaSpan.className = 'rs-filter-view-meta rs-tabular-nums';
+    metaSpan.textContent = `(${meta})`;
+    this.filterViewInfoEl.append(iconSpan, textSpan, metaSpan);
+    this.filterViewExitBtnEl.textContent = msg.exitFilterView;
+    this.filterViewBarEl.hidden = false;
   }
 
   private renderSheetTabs(): void {
@@ -2296,6 +2825,46 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     const sheets = this.backend.listSheets();
     const activeIdx = this.backend.getActiveSheetIndex();
     const peers = this.controller.activePeers;
+    const visibleSheets = sheets.filter((s) => !s.hidden);
+    const canMove = !this.readOnly && Boolean(this.backend.moveSheet);
+
+    // Structural fingerprint: skip tearing down & recreating .rs-sheet-tab DOM nodes when tabs didn't change
+    let structureKey = `${this.readOnly ? 1 : 0}|${canMove ? 1 : 0}|${msg.allSheets}|${msg.addSheet}`;
+    for (const s of visibleSheets) {
+      structureKey += `|${s.id}:${s.index}:${s.name}:${s.tabColor ?? ''}`;
+    }
+    let peersKey = '';
+    for (const p of peers) {
+      peersKey += `${p.peerId}:${p.colorSlot}:${p.activeSheetId}:${p.displayName}|`;
+    }
+
+    if (
+      structureKey === this.lastTabsStructureKey &&
+      this.renderedTabButtons.length === visibleSheets.length &&
+      this.renderedTabButtons.every((btn) => btn.parentElement === strip)
+    ) {
+      if (activeIdx !== this.lastTabsActiveIdx) {
+        const hasSelectedVisible = visibleSheets.some((s) => s.index === activeIdx);
+        this.renderedTabButtons.forEach((tab, visiblePos) => {
+          const sIdx = Number(tab.dataset['sheetIdx'] ?? -1);
+          const isSelected = sIdx === activeIdx;
+          const selStr = isSelected ? 'true' : 'false';
+          if (tab.getAttribute('aria-selected') !== selStr) {
+            tab.setAttribute('aria-selected', selStr);
+          }
+          const nextTabIdx = isSelected || (!hasSelectedVisible && visiblePos === 0) ? 0 : -1;
+          if (tab.tabIndex !== nextTabIdx) {
+            tab.tabIndex = nextTabIdx;
+          }
+        });
+        this.lastTabsActiveIdx = activeIdx;
+      }
+      if (peersKey !== this.lastTabsPeersKey) {
+        this.updateSheetTabPeersInPlace();
+        this.lastTabsPeersKey = peersKey;
+      }
+      return;
+    }
 
     // Keep persistent all-sheets and `+` buttons so repeated rapid clicks never hit a detached node.
     if (!this.allSheetsBtnEl) {
@@ -2341,9 +2910,9 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       strip.appendChild(addBtn);
     }
 
-    const visibleSheets = sheets.filter((s) => !s.hidden);
     const hasSelectedVisible = visibleSheets.some((s) => s.index === activeIdx);
     const insertBeforeNode = addBtn.parentElement === strip ? addBtn : null;
+    const nextTabButtons: HTMLButtonElement[] = [];
 
     visibleSheets.forEach((s, visiblePos) => {
       const tab = document.createElement('button');
@@ -2359,8 +2928,16 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         tab.classList.add('rs-tab-colored');
         tab.style.setProperty('--rs-tab-color', s.tabColor);
       }
-      if (!this.readOnly && this.backend.moveSheet) {
-        tab.addEventListener('pointerdown', (e) => this.beginTabDrag(e, s.index));
+      tab.addEventListener('mousedown', (e) => {
+        if (this.inputController?.canPointModeAcceptReference()) {
+          e.preventDefault();
+        }
+      });
+      if (canMove) {
+        tab.addEventListener('pointerdown', (e) => {
+          if (this.inputController?.canPointModeAcceptReference()) return;
+          this.beginTabDrag(e, s.index);
+        });
       }
 
       const labelSpan = document.createElement('span');
@@ -2377,12 +2954,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       tab.appendChild(peerWrap);
 
       tab.addEventListener('click', () => {
-        if (s.index === this.backend.getActiveSheetIndex()) return;
-        this.afterEdit(() => {
-          this.backend.setActiveSheetIndex(s.index);
-          this.syncDomChrome();
-          this.renderer?.renderNow();
-        });
+        this.switchSheetOrPointMode(s.index);
       });
 
       tab.addEventListener('keydown', (e) => {
@@ -2423,13 +2995,20 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       } else {
         strip.appendChild(tab);
       }
+      nextTabButtons.push(tab);
     });
+
+    this.renderedTabButtons = nextTabButtons;
+    this.lastTabsStructureKey = structureKey;
+    this.lastTabsActiveIdx = activeIdx;
+    this.lastTabsPeersKey = peersKey;
   }
 
   private beginTabDrag(down: PointerEvent, sheet: number): void {
     const strip = this.tabsStripEl;
     // A finger scrolls the tabs.
     if (!strip || down.button !== 0 || down.pointerType === 'touch') return;
+    this.activeTabDragCleanup?.();
     const marker = document.createElement('span');
     marker.className = 'rs-tab-drop';
     const move = (e: PointerEvent): void => {
@@ -2442,14 +3021,21 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       if (next) next.before(marker);
       else tabs.at(-1)?.after(marker);
     };
-    const drop = (e: PointerEvent): void => {
+    const cleanup = (): void => {
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', drop);
       window.removeEventListener('pointercancel', drop);
-      if (!marker.isConnected) return;
+      marker.remove();
+      if (this.activeTabDragCleanup === cleanup) {
+        this.activeTabDragCleanup = null;
+      }
+    };
+    const drop = (e: PointerEvent): void => {
+      const wasConnected = marker.isConnected;
       const next = (marker.nextElementSibling as HTMLElement | null)?.dataset['sheetIdx'];
       const previous = (marker.previousElementSibling as HTMLElement | null)?.dataset['sheetIdx'];
-      marker.remove();
+      cleanup();
+      if (!wasConnected) return;
       const before = next === undefined ? Number(previous) + 1 : Number(next);
       const to = before > sheet ? before - 1 : before;
       if (e.type !== 'pointerup' || to === sheet) return;
@@ -2459,6 +3045,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       });
       this.mirrorEl?.focus({ preventScroll: true });
     };
+    this.activeTabDragCleanup = cleanup;
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', drop);
     window.addEventListener('pointercancel', drop);
@@ -2471,9 +3058,8 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     peers: readonly SyncPeerPresence[],
   ): void {
     container.innerHTML = '';
-    const sheetPeers = peers.filter(
-      (p) => p.activeSheetId === sheetId || p.activeSheetId === sheetIdx,
-    );
+    const matchId = sheetId >= 0 ? sheetId : sheetIdx;
+    const sheetPeers = peers.filter((p) => p.activeSheetId === matchId);
     for (const peer of sheetPeers.slice(0, 3)) {
       const dot = document.createElement('span');
       dot.className = 'rs-peer-dot';
@@ -2540,6 +3126,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         this.edit((b) => b.renameSheet(targetIdx, input.value.trim()));
       }
       if (hadPending || true) {
+        this.lastTabsStructureKey = '';
         this.renderSheetTabs();
       }
       this.renderer?.invalidate();
@@ -2559,90 +3146,47 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     input.addEventListener('blur', () => finish(true));
   }
 
-  private updateStatusBar(): void {
-    if (!this.statusRightEl) return;
+  private ensureStatusBarDom(): void {
     const box = this.statusRightEl;
-    const msg = this.controller.messages;
-    const locale = this.controller.locale;
+    if (!box) return;
+    if (this.statusZoomSelectEl && box.contains(this.statusZoomSelectEl)) {
+      return;
+    }
+
     box.innerHTML = '';
 
-    // 1. LAN Collaboration Sync Chip + Active Viewer Badges
-    const syncState = this.controller.syncState;
     const syncChip = document.createElement('span');
     syncChip.className = 'rs-sync-chip';
-    syncChip.dataset['state'] = syncState;
-    syncChip.textContent =
-      syncState === 'connected'
-        ? msg.syncConnected
-        : syncState === 'connecting' || syncState === 'reconnecting'
-          ? msg.syncConnecting
-          : syncState === 'error'
-            ? msg.syncError
-            : msg.syncOffline;
-    box.appendChild(syncChip);
+    this.statusSyncChipEl = syncChip;
 
-    for (const peer of this.controller.activePeers.slice(0, 3)) {
-      const pColor = getPeerPresenceColor(peer.colorSlot);
-      const pill = document.createElement('span');
-      pill.className = 'rs-sync-chip';
-      pill.style.background = pColor.tagFill;
-      pill.style.color = pColor.tagText;
-      pill.textContent = peer.displayName;
-      box.appendChild(pill);
-    }
+    const peerPills = document.createElement('span');
+    peerPills.style.display = 'contents';
+    this.statusPeerPillsEl = peerPills;
 
-    // 2. Selection Aggregates (`Đếm | Tổng | Trung bình` in tabular-nums, grouped with its divider)
-    const ranges = this.inputController?.allSelectedRanges ?? [];
-    if (ranges.length > 0) {
-      const agg = this.backend.getSelectionAggregates(this.backend.getActiveSheetIndex(), ranges);
-      if (agg.count > 1) {
-        const aggGroup = document.createElement('span');
-        aggGroup.className = 'rs-agg-group';
+    const aggGroup = document.createElement('span');
+    aggGroup.className = 'rs-agg-group';
+    aggGroup.hidden = true;
+    const aggDiv = document.createElement('span');
+    aggDiv.className = 'rs-status-divider';
+    const aggText = document.createElement('span');
+    aggText.className = 'rs-tabular-nums rs-agg-text';
+    aggGroup.append(aggDiv, aggText);
+    this.statusAggGroupEl = aggGroup;
+    this.statusAggTextEl = aggText;
 
-        const div = document.createElement('span');
-        div.className = 'rs-status-divider';
-        aggGroup.appendChild(div);
+    const pluginWidgets = document.createElement('span');
+    pluginWidgets.style.display = 'contents';
+    this.statusPluginWidgetsEl = pluginWidgets;
 
-        const aggEl = document.createElement('span');
-        aggEl.className = 'rs-tabular-nums rs-agg-text';
-        const parts: string[] = [`${msg.statusCount}: ${agg.count}`];
-        if (agg.sum !== null && agg.average !== null) {
-          parts.push(
-            `${msg.statusSum}: ${formatNumberForLocale(agg.sum, locale, { useGrouping: true, maxFractionDigits: 2 })}`,
-          );
-          parts.push(
-            `${msg.statusAvg}: ${formatNumberForLocale(agg.average, locale, { useGrouping: true, maxFractionDigits: 2 })}`,
-          );
-        }
-        aggEl.textContent = parts.join('  |  ');
-        aggGroup.appendChild(aggEl);
-        box.appendChild(aggGroup);
-      }
-    }
-
-    // 3. PluginRegistry Status Bar Widgets
-    for (const w of this.plugins.renderStatusBarWidgets(this.buildUiSlotContext())) {
-      const wSpan = document.createElement('span');
-      if (w.state.tabularNums) wSpan.className = 'rs-tabular-nums';
-      if (w.state.tooltip) wSpan.title = w.state.tooltip;
-      wSpan.textContent = w.state.text;
-      box.appendChild(wSpan);
-    }
-
-    // 4. Zoom Control (50%..200% in tabular-nums)
     const zDiv = document.createElement('span');
     zDiv.className = 'rs-status-divider';
-    box.appendChild(zDiv);
 
     const zoomSel = document.createElement('select');
     zoomSel.className = 'rs-select rs-zoom-select rs-tabular-nums';
-    zoomSel.setAttribute('aria-label', msg.zoomLabel);
-    const curZoomPct = Math.round((this.renderer?.viewport.zoom ?? 1) * 100);
     for (const pct of [50, 75, 100, 125, 150, 200]) {
       const opt = document.createElement('option');
       opt.value = String(pct);
       opt.textContent = `${pct}%`;
-      if (pct === curZoomPct) opt.selected = true;
       zoomSel.appendChild(opt);
     }
     zoomSel.addEventListener('change', () => {
@@ -2650,7 +3194,166 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       this.renderer?.setViewport({ zoom: z }, true);
       this.inputController?.repositionTextareaMirror();
     });
-    box.appendChild(zoomSel);
+    this.statusZoomSelectEl = zoomSel;
+
+    this.lastStatusSyncState = '';
+    this.lastStatusSyncText = '';
+    this.lastStatusPeersKey = '';
+    this.lastStatusAggText = '';
+    this.lastStatusPluginsKey = '';
+
+    box.append(syncChip, peerPills, aggGroup, pluginWidgets, zDiv, zoomSel);
+  }
+
+  private updateStatusBar(): void {
+    if (!this.statusRightEl) return;
+    this.ensureStatusBarDom();
+    const msg = this.controller.messages;
+    const locale = this.controller.locale;
+
+    // 1. LAN Collaboration Sync Chip + Active Viewer Badges (updated in-place!)
+    const syncState = this.controller.syncState;
+    const syncText =
+      syncState === 'connected'
+        ? msg.syncConnected
+        : syncState === 'connecting' || syncState === 'reconnecting'
+          ? msg.syncConnecting
+          : syncState === 'error'
+            ? msg.syncError
+            : msg.syncOffline;
+    if (this.statusSyncChipEl) {
+      if (this.lastStatusSyncState !== syncState) {
+        this.statusSyncChipEl.dataset['state'] = syncState;
+        this.lastStatusSyncState = syncState;
+      }
+      if (this.lastStatusSyncText !== syncText) {
+        this.statusSyncChipEl.textContent = syncText;
+        this.lastStatusSyncText = syncText;
+      }
+    }
+
+    const visiblePeers = this.controller.activePeers.slice(0, 3);
+    let peersKey = '';
+    for (const peer of visiblePeers) {
+      peersKey += `${peer.peerId}:${peer.colorSlot}:${peer.displayName}|`;
+    }
+    if (this.statusPeerPillsEl && peersKey !== this.lastStatusPeersKey) {
+      this.lastStatusPeersKey = peersKey;
+      this.statusPeerPillsEl.innerHTML = '';
+      for (const peer of visiblePeers) {
+        const pColor = getPeerPresenceColor(peer.colorSlot);
+        const pill = document.createElement('span');
+        pill.className = 'rs-sync-chip';
+        pill.style.background = pColor.tagFill;
+        pill.style.color = pColor.tagText;
+        pill.textContent = peer.displayName;
+        this.statusPeerPillsEl.appendChild(pill);
+      }
+    }
+
+    // 2. Full Selection Aggregates (`Đếm | Đếm số | Tổng | TB | Min | Max`, click-to-copy, in-place!)
+    // Skip WASM/backend aggregate scan on 1x1 single-cell selections since `count > 1` is impossible.
+    const statItems: { readonly id: string; readonly label: string; readonly value: string }[] = [];
+    const ranges = this.inputController?.allSelectedRanges ?? [];
+    const hasMultiCellSelection =
+      ranges.length > 1 ||
+      (ranges.length === 1 &&
+        (ranges[0]!.startRow !== ranges[0]!.endRow || ranges[0]!.startCol !== ranges[0]!.endCol));
+    if (hasMultiCellSelection) {
+      const agg = this.backend.getSelectionAggregates(this.backend.getActiveSheetIndex(), ranges);
+      if (agg.count > 1) {
+        const fmtAgg = (n: number): string =>
+          formatNumberForLocale(n, locale, { useGrouping: true, maxFractionDigits: 2 });
+        statItems.push({ id: 'count', label: msg.statusCount, value: String(agg.count) });
+        if (agg.numericCount > 0) {
+          statItems.push({
+            id: 'numericCount',
+            label: msg.statusNumericCount,
+            value: String(agg.numericCount),
+          });
+        }
+        if (agg.sum !== null) {
+          statItems.push({ id: 'sum', label: msg.statusSum, value: fmtAgg(agg.sum) });
+        }
+        if (agg.average !== null) {
+          statItems.push({ id: 'avg', label: msg.statusAvgShort, value: fmtAgg(agg.average) });
+        }
+        if (agg.min !== null) {
+          statItems.push({ id: 'min', label: msg.statusMin, value: fmtAgg(agg.min) });
+        }
+        if (agg.max !== null) {
+          statItems.push({ id: 'max', label: msg.statusMax, value: fmtAgg(agg.max) });
+        }
+      }
+    }
+    const nextAggKey = statItems.map((s) => `${s.id}:${s.label}:${s.value}`).join('|');
+    if (this.statusAggGroupEl && this.statusAggTextEl) {
+      const shouldHide = statItems.length === 0;
+      if (this.statusAggGroupEl.hidden !== shouldHide) {
+        this.statusAggGroupEl.hidden = shouldHide;
+      }
+      if (!shouldHide && this.lastStatusAggText !== nextAggKey) {
+        setChildren(this.statusAggTextEl);
+        for (const stat of statItems) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'rs-agg-item rs-tabular-nums';
+          btn.dataset['stat'] = stat.id;
+          const tip = msg.copyStatTooltip.replace('{0}', stat.label);
+          btn.title = tip;
+          btn.setAttribute('aria-label', `${stat.label}: ${stat.value} — ${tip}`);
+          const lbl = document.createElement('span');
+          lbl.textContent = `${stat.label}: `;
+          const val = document.createElement('strong');
+          val.textContent = stat.value;
+          btn.append(lbl, val);
+          btn.addEventListener('click', () => {
+            void this.copyTextWithFallback(stat.value).then((ok) => {
+              if (ok) {
+                this.showNotice(
+                  msg.copiedStat.replace('{0}', stat.label).replace('{1}', stat.value),
+                );
+              } else {
+                this.showNotice(msg.copyFailed, 'error');
+              }
+            });
+          });
+          this.statusAggTextEl.append(btn);
+        }
+      }
+      this.lastStatusAggText = nextAggKey;
+    }
+
+    // 3. PluginRegistry Status Bar Widgets (diffed in-place!)
+    if (this.statusPluginWidgetsEl) {
+      const widgets = this.plugins.renderStatusBarWidgets(this.buildUiSlotContext());
+      let pluginsKey = '';
+      for (const w of widgets) {
+        pluginsKey += `${w.pluginId}:${w.widgetId}:${w.state.text}:${w.state.tooltip ?? ''}:${w.state.tabularNums ? 1 : 0}|`;
+      }
+      if (pluginsKey !== this.lastStatusPluginsKey) {
+        this.lastStatusPluginsKey = pluginsKey;
+        this.statusPluginWidgetsEl.innerHTML = '';
+        for (const w of widgets) {
+          const wSpan = document.createElement('span');
+          if (w.state.tabularNums) wSpan.className = 'rs-tabular-nums';
+          if (w.state.tooltip) wSpan.title = w.state.tooltip;
+          wSpan.textContent = w.state.text;
+          this.statusPluginWidgetsEl.appendChild(wSpan);
+        }
+      }
+    }
+
+    // 4. Persistent Zoom Control (never torn down -> preserves focus & open dropdown during edits/collab!)
+    if (this.statusZoomSelectEl) {
+      if (this.statusZoomSelectEl.getAttribute('aria-label') !== msg.zoomLabel) {
+        this.statusZoomSelectEl.setAttribute('aria-label', msg.zoomLabel);
+      }
+      const curZoomStr = String(Math.round((this.renderer?.viewport.zoom ?? 1) * 100));
+      if (this.statusZoomSelectEl.value !== curZoomStr) {
+        this.statusZoomSelectEl.value = curZoomStr;
+      }
+    }
   }
 
   /* --------------------------------------------------------------------------
@@ -2686,32 +3389,394 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       box.appendChild(row);
     });
     box.hidden = false;
+    this.positionFormulaPopups();
   }
 
   private hideAutocomplete(): void {
     if (this.autocompleteEl) {
       this.autocompleteEl.hidden = true;
+      this.autocompleteEl.style.top = '';
       this.autocompleteEl.innerHTML = '';
     }
     this.acEntries = [];
   }
 
+  /** Anchors `.rs-param-hint` & `.rs-autocomplete` cleanly below `.rs-formula-refs-bar` when visible. */
+  private positionFormulaPopups(): void {
+    const refsEl = this.formulaRefsBarEl;
+    let topCss = '';
+    if (refsEl && !refsEl.hidden) {
+      const wrapRect = this.formulaInputEl?.parentElement?.getBoundingClientRect?.();
+      const refsRect = refsEl.getBoundingClientRect?.();
+      const offsetPx =
+        wrapRect && refsRect && refsRect.height > 0 && wrapRect.bottom > 0
+          ? Math.ceil(refsRect.bottom - wrapRect.bottom) + 6
+          : (refsEl.offsetHeight || 28) + 14;
+      topCss = `calc(100% + ${Math.max(12, offsetPx)}px)`;
+    }
+    if (this.paramHintEl && this.paramHintEl.style.top !== topCss) {
+      this.paramHintEl.style.top = topCss;
+    }
+    if (this.autocompleteEl && this.autocompleteEl.style.top !== topCss) {
+      this.autocompleteEl.style.top = topCss;
+    }
+  }
+
+  /** Handles `ArrowUp`/`ArrowDown`/`Tab` in inline cell editor when formula autocomplete is open. */
+  private handleInlineEditKeyDown(ev: GridKeyEventLike): boolean {
+    if (this.autocompleteEl?.hidden || this.acEntries.length === 0) return false;
+    if (ev.ctrlKey || ev.metaKey || ev.altKey) return false;
+    if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+      ev.preventDefault?.();
+      const delta = ev.key === 'ArrowDown' ? 1 : -1;
+      this.acSelectedIndex =
+        (this.acSelectedIndex + delta + this.acEntries.length) % this.acEntries.length;
+      const rows = this.autocompleteEl?.querySelectorAll('.rs-ac-item');
+      rows?.forEach((el, idx) => {
+        const selected = idx === this.acSelectedIndex;
+        el.setAttribute('aria-selected', selected ? 'true' : 'false');
+        if (selected && typeof (el as HTMLElement).scrollIntoView === 'function') {
+          (el as HTMLElement).scrollIntoView({ block: 'nearest' });
+        }
+      });
+      return true;
+    }
+    if (ev.key === 'Tab' && !ev.shiftKey) {
+      ev.preventDefault?.();
+      const chosen = this.acEntries[this.acSelectedIndex];
+      if (chosen) this.acceptAutocompleteEntry(chosen);
+      return true;
+    }
+    return false;
+  }
+
   private acceptAutocompleteEntry(entry: FunctionAutocompleteEntry): void {
-    const input = this.formulaInputEl;
-    if (!input) return;
-    const caret = input.selectionStart ?? input.value.length;
-    const extracted = extractFormulaFunctionPrefix(input.value, caret);
+    const fromFormulaBar = this.shadowRoot?.activeElement === this.formulaInputEl;
+    const activeInput = fromFormulaBar ? this.formulaInputEl : (this.mirrorEl ?? this.formulaInputEl);
+    if (!activeInput) return;
+    const caret = activeInput.selectionStart ?? activeInput.value.length;
+    const extracted = extractFormulaFunctionPrefix(activeInput.value, caret);
     if (!extracted) return;
 
     const inserted = `${entry.name}(`;
     const nextText =
-      input.value.slice(0, extracted.tokenStart) + inserted + input.value.slice(caret);
+      activeInput.value.slice(0, extracted.tokenStart) + inserted + activeInput.value.slice(caret);
     const nextPos = extracted.tokenStart + inserted.length;
 
-    input.value = nextText;
-    input.setSelectionRange(nextPos, nextPos);
-    this.inputController?.setDraftFromFormulaBar(nextText);
+    if (fromFormulaBar && this.formulaInputEl) {
+      this.formulaInputEl.value = nextText;
+      this.formulaInputEl.setSelectionRange(nextPos, nextPos);
+      this.inputController?.setDraftFromFormulaBar(nextText, nextPos);
+    } else {
+      if (this.formulaInputEl) {
+        this.formulaInputEl.value = nextText;
+      }
+      this.inputController?.applyInlineEditText(nextText, nextPos);
+    }
     this.hideAutocomplete();
+    this.refreshFormulaAssist(nextText, nextPos, true);
+  }
+
+  /** Renders live parameter hint tooltip & colored reference highlights/chips with DOM/overlay key diffing. */
+  private refreshFormulaAssist(formulaText: string, caretPos: number, isEditing: boolean): void {
+    if (!isEditing || !formulaText.trimStart().startsWith('=')) {
+      this.clearFormulaAssist();
+      return;
+    }
+
+    // 1. Colored Reference Highlights (Canvas overlay — zero grid cache bust!) + Floating Ref Chips
+    const refs = parseFormulaReferences(formulaText);
+    const originSheetIdx =
+      this.inputController?.currentEditSheetIndex ?? this.backend.getActiveSheetIndex();
+    const viewedSheetIdx = this.backend.getActiveSheetIndex();
+    const sheets = this.backend.listSheets();
+    const themeMode = this.controller.effectiveThemeMode;
+
+    const highlights: FormulaRefHighlight[] = [];
+    for (const tok of refs) {
+      const targetSheetIdx =
+        tok.sheetName === null
+          ? originSheetIdx
+          : sheets.findIndex((s) => s.name.toLowerCase() === tok.sheetName!.toLowerCase());
+      if (targetSheetIdx < 0) continue;
+      const touchesCaret = caretPos >= tok.start && caretPos <= tok.end;
+      highlights.push({
+        sheetIdx: targetSheetIdx,
+        range: tok.range,
+        colorIndex: tok.colorIndex,
+        active: touchesCaret,
+      });
+    }
+    let highlightsKey = `${viewedSheetIdx}|`;
+    for (const h of highlights) {
+      highlightsKey += `${h.sheetIdx}:${h.range.startRow}:${h.range.startCol}:${h.range.endRow}:${h.range.endCol}:${h.colorIndex}:${h.active ? 1 : 0};`;
+    }
+    if (highlightsKey !== this.lastFormulaHighlightsKey) {
+      this.lastFormulaHighlightsKey = highlightsKey;
+      this.renderer?.setFormulaRefHighlights(highlights);
+    }
+
+    let refsBarChanged = false;
+    if (this.formulaRefsBarEl) {
+      if (refs.length === 0) {
+        if (this.lastFormulaRefsBarKey !== '' || !this.formulaRefsBarEl.hidden) {
+          this.lastFormulaRefsBarKey = '';
+          this.formulaRefsBarEl.hidden = true;
+          setChildren(this.formulaRefsBarEl);
+          refsBarChanged = true;
+        }
+      } else {
+        const seenTexts = new Set<string>();
+        const uniqueRefs: FormulaRefToken[] = [];
+        for (const r of refs) {
+          if (seenTexts.has(r.text)) continue;
+          seenTexts.add(r.text);
+          uniqueRefs.push(r);
+        }
+        const visibleRefs = uniqueRefs.slice(0, 12);
+        let refsBarKey = `${themeMode}|`;
+        for (const tok of visibleRefs) {
+          refsBarKey += `${tok.text}:${tok.start}:${tok.end}:${tok.colorIndex}|`;
+        }
+        if (refsBarKey !== this.lastFormulaRefsBarKey || this.formulaRefsBarEl.hidden) {
+          this.lastFormulaRefsBarKey = refsBarKey;
+          setChildren(this.formulaRefsBarEl);
+          for (const tok of visibleRefs) {
+            const color = getFormulaRefColor(tok.colorIndex, themeMode);
+            const chip = document.createElement('button');
+            chip.type = 'button';
+            chip.className = 'rs-formula-ref-chip';
+            chip.style.borderColor = color.stroke;
+            chip.title = tok.text;
+            chip.setAttribute('aria-label', tok.text);
+            const dot = document.createElement('span');
+            dot.className = 'rs-formula-ref-dot';
+            dot.style.background = color.stroke;
+            const label = document.createElement('span');
+            label.textContent = tok.text;
+            chip.append(dot, label);
+            chip.addEventListener('mousedown', (e) => {
+              e.preventDefault();
+              if (this.formulaInputEl) {
+                this.formulaInputEl.focus({ preventScroll: true });
+                this.formulaInputEl.setSelectionRange(tok.start, tok.end);
+                this.refreshFormulaAssist(this.formulaInputEl.value, tok.end, true);
+              }
+            });
+            this.formulaRefsBarEl.append(chip);
+          }
+          this.formulaRefsBarEl.hidden = false;
+          refsBarChanged = true;
+        }
+      }
+    }
+
+    // 2. Live parameter hint tooltip (shown when autocomplete dropdown is hidden, anchored below ref chips)
+    let hintChanged = false;
+    if (this.paramHintEl) {
+      const hint =
+        !this.autocompleteEl || this.autocompleteEl.hidden
+          ? this.controller.getFormulaParameterHint(formulaText, caretPos)
+          : null;
+      const hintKey = hint
+        ? `${hint.name}|${hint.activeParamIndex}|${hint.summary}|${hint.params.join(',')}`
+        : '';
+      if (hintKey !== this.lastParamHintKey) {
+        this.lastParamHintKey = hintKey;
+        hintChanged = true;
+        if (hint) {
+          const sigEl = document.createElement('div');
+          sigEl.className = 'rs-param-sig';
+          sigEl.append(`${hint.name}(`);
+          hint.params.forEach((param, idx) => {
+            if (idx > 0) sigEl.append(', ');
+            if (idx === hint.activeParamIndex) {
+              const active = document.createElement('strong');
+              active.className = 'rs-param-active';
+              active.textContent = param;
+              sigEl.append(active);
+            } else {
+              sigEl.append(param);
+            }
+          });
+          sigEl.append(')');
+
+          const descEl = document.createElement('div');
+          descEl.className = 'rs-param-desc';
+          descEl.textContent = hint.summary;
+
+          setChildren(this.paramHintEl, sigEl, descEl);
+          this.paramHintEl.hidden = false;
+        } else {
+          this.paramHintEl.hidden = true;
+          setChildren(this.paramHintEl);
+        }
+      }
+    }
+
+    if (refsBarChanged || hintChanged) {
+      this.positionFormulaPopups();
+    }
+  }
+
+  private clearFormulaAssist(): void {
+    if (
+      this.lastParamHintKey === '' &&
+      this.lastFormulaRefsBarKey === '' &&
+      this.lastFormulaHighlightsKey === '' &&
+      (this.paramHintEl?.hidden ?? true) &&
+      (this.formulaRefsBarEl?.hidden ?? true)
+    ) {
+      return;
+    }
+    this.lastParamHintKey = '';
+    this.lastFormulaRefsBarKey = '';
+    this.lastFormulaHighlightsKey = '';
+    if (this.paramHintEl) {
+      this.paramHintEl.hidden = true;
+      this.paramHintEl.style.top = '';
+      setChildren(this.paramHintEl);
+    }
+    if (this.autocompleteEl) {
+      this.autocompleteEl.style.top = '';
+    }
+    if (this.formulaRefsBarEl) {
+      this.formulaRefsBarEl.hidden = true;
+      setChildren(this.formulaRefsBarEl);
+    }
+    this.renderer?.setFormulaRefHighlights([]);
+  }
+
+  /**
+   * Writes both `text/html` and `text/plain` to the OS clipboard:
+   * - On non-secure HTTP (`!window.isSecureContext`) or when `navigator.clipboard` is unavailable,
+   *   runs the synchronous `execCommand('copy')` + capture `copy` listener fallback directly inside
+   *   the active user gesture (works reliably inside both `iframe` and `ShadowRoot`).
+   * - On secure origins, tries `navigator.clipboard.write`/`writeText` first and falls back to
+   *   `execCommand('copy')` if rejected.
+   * - Never silently swallows failure: shows a clear localized error toast if both paths fail.
+   */
+  private writeClipboardPayload(payload: ClipboardSerializedPayload): void {
+    const doc = this.ownerDocument ?? (typeof document !== 'undefined' ? document : null);
+    const win = doc?.defaultView ?? (typeof window !== 'undefined' ? window : undefined);
+    const nav = typeof navigator !== 'undefined' ? navigator : undefined;
+    const isSecure = win ? win.isSecureContext !== false : true;
+    const clip = nav?.clipboard;
+    const hasAsyncWrite =
+      isSecure &&
+      Boolean(clip && (typeof clip.write === 'function' || typeof clip.writeText === 'function'));
+
+    if (!hasAsyncWrite) {
+      const ok = this.writeClipboardViaExecCommand(payload);
+      if (!ok) {
+        this.showNotice(this.controller.messages.copyFailed, 'error');
+      }
+      return;
+    }
+
+    const fallbackOrNotify = (): void => {
+      const ok = this.writeClipboardViaExecCommand(payload);
+      if (ok) return;
+      if (isSecure && clip && typeof clip.writeText === 'function') {
+        void Promise.resolve(clip.writeText(payload.plainText)).catch(() => {
+          this.showNotice(this.controller.messages.copyFailed, 'error');
+        });
+        return;
+      }
+      this.showNotice(this.controller.messages.copyFailed, 'error');
+    };
+
+    try {
+      if (typeof ClipboardItem !== 'undefined' && typeof clip!.write === 'function') {
+        const item = new ClipboardItem({
+          'text/html': new Blob([payload.html], { type: 'text/html' }),
+          'text/plain': new Blob([payload.plainText], { type: 'text/plain' }),
+        });
+        void Promise.resolve(clip!.write([item])).catch(() => fallbackOrNotify());
+      } else {
+        // When `ClipboardItem` is unavailable, prefer synchronous `execCommand('copy')` so BOTH
+        // `text/html` and `text/plain` reach the OS clipboard, falling back to `writeText` if needed.
+        fallbackOrNotify();
+      }
+    } catch {
+      fallbackOrNotify();
+    }
+  }
+
+  /**
+   * Synchronous user-gesture fallback for HTTP / iframe / ShadowRoot copy:
+   * temporarily attaches an offscreen `<textarea>` to `document.body` (outside ShadowRoot so
+   * Chromium selection/focus inside Shadow DOM never blocks `execCommand('copy')`), intercepts
+   * the synchronous `copy` event in capture phase to write BOTH `text/html` and `text/plain`,
+   * removes the node, and restores focus to `this.mirrorEl`.
+   */
+  private writeClipboardViaExecCommand(payload: {
+    readonly html?: string;
+    readonly plainText: string;
+  }): boolean {
+    const doc = this.ownerDocument ?? (typeof document !== 'undefined' ? document : null);
+    if (!doc || typeof doc.execCommand !== 'function') return false;
+    const mountTarget = doc.body ?? doc.documentElement;
+    if (!mountTarget) return false;
+
+    const temp = doc.createElement('textarea');
+    // Chromium skips firing the `copy` event when a textarea selection is empty; keep at least
+    // one character selected while `onFallbackCopy` writes the exact `html` and `plainText`.
+    temp.value = payload.plainText.length > 0 ? payload.plainText : ' ';
+    temp.setAttribute('aria-hidden', 'true');
+    temp.tabIndex = -1;
+    temp.style.position = 'fixed';
+    temp.style.left = '-9999px';
+    temp.style.top = '0';
+    temp.style.width = '1px';
+    temp.style.height = '1px';
+    temp.style.opacity = '0';
+    temp.style.pointerEvents = 'none';
+
+    const onFallbackCopy = (ev: ClipboardEvent): void => {
+      if (!ev.clipboardData) return;
+      ev.preventDefault();
+      ev.stopImmediatePropagation?.();
+      if (payload.html !== undefined) {
+        ev.clipboardData.setData('text/html', payload.html);
+      }
+      ev.clipboardData.setData('text/plain', payload.plainText);
+    };
+
+    this.handlingFallbackCopy = true;
+    doc.addEventListener('copy', onFallbackCopy as EventListener, { capture: true });
+    mountTarget.appendChild(temp);
+    let ok = false;
+    try {
+      temp.focus?.({ preventScroll: true });
+      temp.select?.();
+      temp.setSelectionRange?.(0, temp.value.length);
+      ok = Boolean(doc.execCommand('copy'));
+    } catch {
+      ok = false;
+    } finally {
+      doc.removeEventListener('copy', onFallbackCopy as EventListener, { capture: true });
+      temp.remove();
+      this.handlingFallbackCopy = false;
+      this.mirrorEl?.focus?.({ preventScroll: true });
+    }
+    return ok;
+  }
+
+  /** Copies plain text to clipboard with an HTTP/non-secure-context fallback (`execCommand('copy')`). */
+  private async copyTextWithFallback(text: string): Promise<boolean> {
+    const doc = this.ownerDocument ?? (typeof document !== 'undefined' ? document : null);
+    const win = doc?.defaultView ?? (typeof window !== 'undefined' ? window : undefined);
+    const isSecure = win ? win.isSecureContext !== false : true;
+    if (isSecure && typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch {
+        // Fall through to legacy execCommand copy on HTTP or restricted contexts
+      }
+    }
+    return this.writeClipboardViaExecCommand({ plainText: text });
   }
 
   private handleFormulaBarKeyDown(e: KeyboardEvent): void {
@@ -2738,6 +3803,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     }
 
     if (e.key === 'F4' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      if (this.readOnly) return;
       e.preventDefault();
       const res = toggleFormulaReferenceLock(
         this.formulaInputEl.value,
@@ -2747,7 +3813,8 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       if (res.changed) {
         this.formulaInputEl.value = res.text;
         this.formulaInputEl.setSelectionRange(res.selectionStart, res.selectionEnd);
-        this.inputController?.setDraftFromFormulaBar(res.text);
+        this.inputController?.setDraftFromFormulaBar(res.text, res.selectionEnd);
+        this.refreshFormulaAssist(res.text, res.selectionEnd, true);
       }
       return;
     }
@@ -2792,7 +3859,8 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
-        this.closeFloatingMenus(true);
+        this.closeFloatingMenus(false);
+        this.mirrorEl?.focus({ preventScroll: true });
         return;
       }
       if (
@@ -3352,6 +4420,25 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     col: number,
   ): void {
     const msg = this.controller.messages;
+    if (this.isViewerMode) {
+      const viewerItems: MenuEntry[] = [
+        {
+          icon: 'copy',
+          label: msg.copy,
+          shortcut: 'Ctrl+C',
+          run: () => this.inputController?.copySelection(false),
+        },
+        {
+          icon: 'search',
+          label: msg.findOnly,
+          shortcut: 'Ctrl+F',
+          run: () => this.showFindReplaceBar(false),
+        },
+      ];
+      this.openMenu(viewerItems, { x: xPx, y: yPx });
+      return;
+    }
+
     const items: MenuEntry[] = [
       { icon: 'copy', label: msg.copy, shortcut: 'Ctrl+C', run: () => this.inputController?.copySelection(false) },
     ];
@@ -3390,8 +4477,9 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   private openMenu(items: readonly MenuEntry[], at: HTMLElement | { readonly x: number; readonly y: number }): void {
     if (!this.overlayLayerEl || !this.rootEl) return;
     this.closeFloatingMenus();
+    const isAnchoredDropdown = !('x' in at);
     const menu = document.createElement('div');
-    menu.className = 'rs-context-menu';
+    menu.className = isAnchoredDropdown ? 'rs-context-menu rs-menu-popup' : 'rs-context-menu';
     menu.setAttribute('role', 'menu');
     for (const item of items) {
       if (item === 'separator') {
@@ -3403,12 +4491,19 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'rs-menu-item';
-      btn.setAttribute('role', 'menuitem');
+      btn.setAttribute('role', item.checked !== undefined ? 'menuitemcheckbox' : 'menuitem');
+      if (item.checked !== undefined) {
+        btn.setAttribute('aria-checked', item.checked ? 'true' : 'false');
+      }
       btn.disabled = item.disabled ?? false;
       if (item.danger) btn.dataset['danger'] = 'true';
+      const checkMark =
+        item.checked !== undefined
+          ? `<span class="rs-menu-check">${item.checked ? renderIconSvg('check', { size: 14, strokeWidth: 2 }) : ''}</span>`
+          : '';
       btn.innerHTML =
         `<span class="rs-menu-item-left">${safeRenderIcon(item.icon, 16)}<span>${escapeText(item.label)}</span></span>` +
-        (item.shortcut ? `<span class="rs-menu-shortcut">${escapeText(item.shortcut)}</span>` : '');
+        `<span class="rs-menu-item-left">${item.shortcut ? `<span class="rs-menu-shortcut">${escapeText(item.shortcut)}</span>` : ''}${checkMark}</span>`;
       btn.addEventListener('click', () => {
         this.closeFloatingMenus();
         this.mirrorEl?.focus({ preventScroll: true });
@@ -3422,20 +4517,27 @@ export class RSpreadsheetElement extends SafeHTMLElement {
 
     const root = this.rootEl.getBoundingClientRect();
     let point: { readonly x: number; readonly y: number };
-    let flipAboveTop: number | null = null;
+    let top: number;
     if (!('x' in at)) {
       this.lastPopupTrigger = at;
       const anchor = at.getBoundingClientRect();
       point = { x: anchor.left - root.left, y: anchor.bottom - root.top + 4 };
-      flipAboveTop = anchor.top - root.top - menu.offsetHeight - 4;
+      // Keep toolbar dropdowns neatly below their trigger button (scrolling cleanly before covering the footer).
+      const spaceBelow = Math.max(120, this.rootEl.clientHeight - point.y - 40);
+      const spaceAbove = Math.max(0, anchor.top - root.top - 12);
+      if (spaceBelow >= 180 || spaceBelow >= spaceAbove) {
+        menu.style.maxHeight = `${spaceBelow}px`;
+        top = point.y;
+      } else {
+        const cap = Math.max(120, spaceAbove);
+        menu.style.maxHeight = `${cap}px`;
+        top = Math.max(8, anchor.top - root.top - Math.min(menu.offsetHeight, cap) - 4);
+      }
     } else {
       point = at;
+      const maxTop = this.rootEl.clientHeight - menu.offsetHeight - 8;
+      top = Math.max(8, Math.min(maxTop, point.y));
     }
-    const maxTop = this.rootEl.clientHeight - menu.offsetHeight - 8;
-    const top =
-      flipAboveTop !== null && point.y > maxTop && flipAboveTop >= 8
-        ? flipAboveTop
-        : Math.max(8, Math.min(maxTop, point.y));
     menu.style.left = `${Math.max(8, Math.min(this.rootEl.clientWidth - menu.offsetWidth - 8, point.x))}px`;
     menu.style.top = `${top}px`;
     menu.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus({ preventScroll: true });
@@ -3482,19 +4584,50 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     return items;
   }
 
-  /** The system clipboard where the page may read it, otherwise what this grid copied last. */
+  /** The system clipboard where the page may read it, otherwise notifies when HTTP blocks read. */
   private async pasteFromMenu(options = PASTE_ALL): Promise<boolean> {
+    if (this.readOnly) return false;
     const own = this.inputController?.lastInternalClipboard;
-    let content: { html?: string; plainText?: string } | null = own ?? null;
-    try {
-      const [item] = await navigator.clipboard.read();
-      const read = async (type: string): Promise<string> =>
-        item?.types.includes(type) ? (await item.getType(type)).text() : '';
-      content = { html: await read('text/html'), plainText: await read('text/plain') };
-    } catch {
-      // Not a secure page, or the user declined.
+    let content: { html?: string; plainText?: string } | null = null;
+    let clipboardBlocked = false;
+
+    const doc = this.ownerDocument ?? (typeof document !== 'undefined' ? document : null);
+    const win = doc?.defaultView ?? (typeof window !== 'undefined' ? window : undefined);
+    const isSecure = win ? win.isSecureContext !== false : true;
+    const clip = typeof navigator !== 'undefined' ? navigator.clipboard : undefined;
+
+    if (isSecure && clip && typeof clip.read === 'function') {
+      try {
+        const [item] = await clip.read();
+        const read = async (type: string): Promise<string> =>
+          item?.types.includes(type) ? (await item.getType(type)).text() : '';
+        content = { html: await read('text/html'), plainText: await read('text/plain') };
+      } catch {
+        clipboardBlocked = true;
+      }
+    } else if (isSecure && clip && typeof clip.readText === 'function') {
+      try {
+        const plainText = await clip.readText();
+        content = { plainText };
+      } catch {
+        clipboardBlocked = true;
+      }
+    } else {
+      clipboardBlocked = true;
     }
-    if (!content?.html && !content?.plainText) return false;
+
+    if (clipboardBlocked) {
+      this.showNotice(this.controller.messages.pasteBlockedHttp);
+      return false;
+    }
+
+    if (!content?.html && !content?.plainText) {
+      if (own && (own.html || own.plainText)) {
+        content = own;
+      } else {
+        return false;
+      }
+    }
     this.inputController?.pasteClipboardData(content, undefined, options);
     return true;
   }
@@ -3577,14 +4710,14 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       if (matches[0]) {
         this.inputController?.selectCell(matches[0].row, matches[0].col);
       }
-      this.renderer?.invalidate();
+      this.renderer?.invalidateOverlay();
     };
 
     const closeFindBar = (): void => {
       this.backend.setFindHighlights({ matches: [], currentIndex: -1 });
       bar.remove();
       this.findBarEl = null;
-      this.renderer?.invalidate();
+      this.renderer?.invalidateOverlay();
       this.mirrorEl?.focus({ preventScroll: true });
     };
 
@@ -3605,7 +4738,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         countBadge.textContent = `${this.findIndex + 1} / ${this.findMatches.length}`;
         this.backend.setFindHighlights({ matches: this.findMatches, currentIndex: this.findIndex });
         this.inputController?.selectCell(m.row, m.col);
-        this.renderer?.invalidate();
+        this.renderer?.invalidateOverlay();
       }
     });
 
@@ -3934,7 +5067,8 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       get userName() {
         return element.controller.localDisplayName;
       },
-      say: (text) => (element.isVietnamese ? text.vi : text.en),
+      say: (text) =>
+        element.isVietnamese ? text.vi : element.isChinese ? (text.zh ?? text.en) : text.en,
       edit: (change) => {
         const done = element.edit((b) => {
           let result: ReturnType<typeof change> | undefined;
@@ -3953,6 +5087,16 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       openDialog: (spec) => element.openDialog(spec),
       openLink: (link, at) => element.openLink(link, at),
       notify: (text) => element.showNotice(text),
+      get focusCrosshair() {
+        return element.focusCrosshairEnabled;
+      },
+      setFocusCrosshair: (enabled) => {
+        element.focusCrosshair = enabled;
+      },
+      syncViewState: () => {
+        element.syncFilterViewBar();
+        element.renderer?.invalidate();
+      },
     };
   }
 
@@ -3973,6 +5117,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       label: host.say(feature.label),
       shortcut: feature.shortcut,
       disabled: !(feature.isEnabled?.(host, sheetTab) ?? true),
+      ...(feature.isChecked ? { checked: feature.isChecked(host) } : {}),
       run: () => feature.run(host, sheetTab),
     };
   }
@@ -3999,20 +5144,33 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     }
     const shown = link.target || link.location || '';
     this.showNotice(
-      this.isVietnamese ? `Không mở được liên kết "${shown}".` : `The link "${shown}" cannot be opened.`,
+      this.isVietnamese
+        ? `Không mở được liên kết "${shown}".`
+        : this.isChinese
+          ? `无法打开链接“${shown}”。`
+          : `The link "${shown}" cannot be opened.`,
     );
   }
 
-  private showNotice(text: string): void {
-    if (!this.rootEl) return;
+  private showNotice(text: string, tone: 'info' | 'error' = 'info'): void {
+    if (!this.rootEl || typeof document === 'undefined') return;
+    if (this.noticeTimer !== null) {
+      clearTimeout(this.noticeTimer);
+      this.noticeTimer = null;
+    }
     this.noticeEl?.remove();
     const notice = document.createElement('div');
     notice.className = 'rs-notice';
-    notice.setAttribute('role', 'status');
+    notice.dataset['tone'] = tone;
+    notice.setAttribute('role', tone === 'error' ? 'alert' : 'status');
     notice.textContent = text;
     this.rootEl.append(notice);
     this.noticeEl = notice;
-    setTimeout(() => notice.remove(), NOTICE_MS);
+    this.noticeTimer = setTimeout(() => {
+      this.noticeTimer = null;
+      notice.remove();
+      if (this.noticeEl === notice) this.noticeEl = null;
+    }, NOTICE_MS);
   }
 
   /* --------------------------------------------------------------------------
@@ -4197,11 +5355,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     const visible = this.backend.listSheets().filter((s) => !s.hidden);
     const items: [string, () => void][] = visible.map((s) => [
       s.name,
-      () => {
-        this.backend.setActiveSheetIndex(s.index);
-        this.syncDomChrome();
-        this.renderer?.renderNow();
-      },
+      () => this.switchSheetOrPointMode(s.index),
     ]);
     this.showSimpleDropdown(anchorBtn, items);
   }
@@ -4305,7 +5459,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       executeCommand: (cmdId) => {
         if (cmdId === 'undo') this.edit((b) => b.undo(Date.now()));
         else if (cmdId === 'redo') this.edit((b) => b.redo(Date.now()));
-        else if (cmdId === 'print') this.showPrintPreviewDialog();
+        else if (cmdId === 'print') this.requestPrint();
         this.renderer?.invalidate();
       },
     };
@@ -4324,6 +5478,15 @@ function applyShadowCss(shadow: ShadowRoot, css: string): void {
   const style = shadow.ownerDocument.createElement('style');
   style.textContent = css;
   shadow.appendChild(style);
+}
+
+function setChildren(el: HTMLElement, ...nodes: (Node | string)[]): void {
+  if (typeof el.replaceChildren === 'function') {
+    el.replaceChildren(...nodes);
+  } else {
+    el.innerHTML = '';
+    if (nodes.length > 0) el.append(...nodes);
+  }
 }
 
 function sameBytes(a: Uint8Array, b: Uint8Array): boolean {

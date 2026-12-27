@@ -268,6 +268,129 @@ export function createObservedBackendProxy(
   const unwrapped = unwrapObservedBackend(rawBackend);
   let deleteSheetDepth = 0;
 
+  // Cache bound methods & intercepted wrappers per Proxy so hot canvas/layout calls
+  // (`getRowHeightPx`, `getColWidthPx`, etc.) never allocate a new `.bind(target)` closure per access.
+  const boundMethods = new Map<
+    PropertyKey,
+    { readonly raw: unknown; readonly bound: (...args: unknown[]) => unknown }
+  >();
+
+  const loadBytesWrapped = async (bytes: Uint8Array, recalculate?: boolean): Promise<void> => {
+    const seqBefore = observer.getNativeSheetEventSeq?.('load') ?? 0;
+    await unwrapped.loadBytes(bytes, recalculate);
+    const seqAfter = observer.getNativeSheetEventSeq?.('load') ?? 0;
+    const activeSheetIndex = unwrapped.getActiveSheetIndex();
+    if (seqAfter === seqBefore) {
+      observer.onSheetChange({
+        kind: 'load',
+        activeSheetIndex,
+        sheets: unwrapped.listSheets(),
+      });
+    }
+  };
+
+  const setSelectionStateWrapped = (state: SelectionRenderState): void => {
+    unwrapped.setSelectionState(state);
+    const meta = getActiveSheetMeta(unwrapped);
+    observer.onSelectionChange({
+      activeCell: state.activeCell ? { ...state.activeCell } : null,
+      primaryRange: state.primaryRange ? { ...state.primaryRange } : null,
+      extraRanges: state.extraRanges.map((r) => ({ ...r })),
+      addressLabel: resolveAddressLabel(state.activeCell, state.primaryRange),
+      sheetIndex: meta.sheetIndex,
+      sheetName: meta.sheetName,
+    });
+  };
+
+  const setActiveSheetIndexWrapped = (index: number): void => {
+    const prevIndex = unwrapped.getActiveSheetIndex();
+    const seqBefore = observer.getNativeSheetEventSeq?.('switch') ?? 0;
+    unwrapped.setActiveSheetIndex(index);
+    const nextIndex = unwrapped.getActiveSheetIndex();
+    const seqAfter = observer.getNativeSheetEventSeq?.('switch') ?? 0;
+    if (nextIndex !== prevIndex && seqAfter === seqBefore) {
+      observer.onSheetChange({
+        kind: 'switch',
+        activeSheetIndex: nextIndex,
+        sheets: unwrapped.listSheets(),
+      });
+    }
+  };
+
+  const addSheetWrapped = (name?: string): number => {
+    const seqBefore = observer.getNativeSheetEventSeq?.('add') ?? 0;
+    const idx = unwrapped.addSheet(name);
+    const seqAfter = observer.getNativeSheetEventSeq?.('add') ?? 0;
+    if (seqAfter === seqBefore) {
+      observer.onSheetChange({
+        kind: 'add',
+        activeSheetIndex: unwrapped.getActiveSheetIndex(),
+        sheets: unwrapped.listSheets(),
+      });
+    }
+    return idx;
+  };
+
+  const renameSheetWrapped = (sheet: number, newName: string): void => {
+    const prevName = unwrapped.listSheets()[sheet]?.name;
+    const seqBefore = observer.getNativeSheetEventSeq?.('rename') ?? 0;
+    unwrapped.renameSheet(sheet, newName);
+    const nextName = unwrapped.listSheets()[sheet]?.name;
+    const seqAfter = observer.getNativeSheetEventSeq?.('rename') ?? 0;
+    if (nextName !== prevName && seqAfter === seqBefore) {
+      observer.onSheetChange({
+        kind: 'rename',
+        activeSheetIndex: unwrapped.getActiveSheetIndex(),
+        sheets: unwrapped.listSheets(),
+      });
+    }
+  };
+
+  const deleteSheetWrapped = (sheet: number): boolean => {
+    const seqBefore = observer.getNativeSheetEventSeq?.('delete') ?? 0;
+    deleteSheetDepth += 1;
+    let deleted = false;
+    try {
+      deleted = unwrapped.deleteSheet(sheet);
+    } finally {
+      deleteSheetDepth -= 1;
+    }
+    const seqAfter = observer.getNativeSheetEventSeq?.('delete') ?? 0;
+    if (deleted && deleteSheetDepth === 0 && seqAfter === seqBefore) {
+      observer.onSheetChange({
+        kind: 'delete',
+        activeSheetIndex: unwrapped.getActiveSheetIndex(),
+        sheets: unwrapped.listSheets(),
+      });
+    }
+    return deleted;
+  };
+
+  const removeSheetWrapped = (sheet: number): boolean => {
+    const seqBefore = observer.getNativeSheetEventSeq?.('delete') ?? 0;
+    deleteSheetDepth += 1;
+    let deleted = false;
+    try {
+      deleted = unwrapped.removeSheet ? unwrapped.removeSheet(sheet) : unwrapped.deleteSheet(sheet);
+    } finally {
+      deleteSheetDepth -= 1;
+    }
+    const seqAfter = observer.getNativeSheetEventSeq?.('delete') ?? 0;
+    if (deleted && deleteSheetDepth === 0 && seqAfter === seqBefore) {
+      observer.onSheetChange({
+        kind: 'delete',
+        activeSheetIndex: unwrapped.getActiveSheetIndex(),
+        sheets: unwrapped.listSheets(),
+      });
+    }
+    return deleted;
+  };
+
+  const setPeerPresencesWrapped = (peers: readonly SyncPeerPresence[]): void => {
+    unwrapped.setPeerPresences(peers);
+    observer.onPresenceChange(peers);
+  };
+
   return new Proxy(unwrapped, {
     get(target, prop, _receiver) {
       if (prop === RAW_BACKEND_SYM) {
@@ -281,131 +404,30 @@ export function createObservedBackendProxy(
 
       switch (prop) {
         case 'loadBytes':
-          return async (bytes: Uint8Array, recalculate?: boolean): Promise<void> => {
-            const seqBefore = observer.getNativeSheetEventSeq?.('load') ?? 0;
-            await target.loadBytes(bytes, recalculate);
-            const seqAfter = observer.getNativeSheetEventSeq?.('load') ?? 0;
-            const activeSheetIndex = target.getActiveSheetIndex();
-            if (seqAfter === seqBefore) {
-              observer.onSheetChange({
-                kind: 'load',
-                activeSheetIndex,
-                sheets: target.listSheets(),
-              });
-            }
-          };
-
+          return loadBytesWrapped;
         case 'setSelectionState':
-          return (state: SelectionRenderState): void => {
-            target.setSelectionState(state);
-            const meta = getActiveSheetMeta(target);
-            observer.onSelectionChange({
-              activeCell: state.activeCell ? { ...state.activeCell } : null,
-              primaryRange: state.primaryRange ? { ...state.primaryRange } : null,
-              extraRanges: state.extraRanges.map((r) => ({ ...r })),
-              addressLabel: resolveAddressLabel(state.activeCell, state.primaryRange),
-              sheetIndex: meta.sheetIndex,
-              sheetName: meta.sheetName,
-            });
-          };
-
+          return setSelectionStateWrapped;
         case 'setActiveSheetIndex':
-          return (index: number): void => {
-            const prevIndex = target.getActiveSheetIndex();
-            const seqBefore = observer.getNativeSheetEventSeq?.('switch') ?? 0;
-            target.setActiveSheetIndex(index);
-            const nextIndex = target.getActiveSheetIndex();
-            const seqAfter = observer.getNativeSheetEventSeq?.('switch') ?? 0;
-            if (nextIndex !== prevIndex && seqAfter === seqBefore) {
-              observer.onSheetChange({
-                kind: 'switch',
-                activeSheetIndex: nextIndex,
-                sheets: target.listSheets(),
-              });
-            }
-          };
-
+          return setActiveSheetIndexWrapped;
         case 'addSheet':
-          return (name?: string): number => {
-            const seqBefore = observer.getNativeSheetEventSeq?.('add') ?? 0;
-            const idx = target.addSheet(name);
-            const seqAfter = observer.getNativeSheetEventSeq?.('add') ?? 0;
-            if (seqAfter === seqBefore) {
-              observer.onSheetChange({
-                kind: 'add',
-                activeSheetIndex: target.getActiveSheetIndex(),
-                sheets: target.listSheets(),
-              });
-            }
-            return idx;
-          };
-
+          return addSheetWrapped;
         case 'renameSheet':
-          return (sheet: number, newName: string): void => {
-            const prevName = target.listSheets()[sheet]?.name;
-            const seqBefore = observer.getNativeSheetEventSeq?.('rename') ?? 0;
-            target.renameSheet(sheet, newName);
-            const nextName = target.listSheets()[sheet]?.name;
-            const seqAfter = observer.getNativeSheetEventSeq?.('rename') ?? 0;
-            if (nextName !== prevName && seqAfter === seqBefore) {
-              observer.onSheetChange({
-                kind: 'rename',
-                activeSheetIndex: target.getActiveSheetIndex(),
-                sheets: target.listSheets(),
-              });
-            }
-          };
-
+          return renameSheetWrapped;
         case 'deleteSheet':
-          return (sheet: number): boolean => {
-            const seqBefore = observer.getNativeSheetEventSeq?.('delete') ?? 0;
-            deleteSheetDepth += 1;
-            let deleted = false;
-            try {
-              deleted = target.deleteSheet(sheet);
-            } finally {
-              deleteSheetDepth -= 1;
-            }
-            const seqAfter = observer.getNativeSheetEventSeq?.('delete') ?? 0;
-            if (deleted && deleteSheetDepth === 0 && seqAfter === seqBefore) {
-              observer.onSheetChange({
-                kind: 'delete',
-                activeSheetIndex: target.getActiveSheetIndex(),
-                sheets: target.listSheets(),
-              });
-            }
-            return deleted;
-          };
-
+          return deleteSheetWrapped;
         case 'removeSheet':
-          return (sheet: number): boolean => {
-            const seqBefore = observer.getNativeSheetEventSeq?.('delete') ?? 0;
-            deleteSheetDepth += 1;
-            let deleted = false;
-            try {
-              deleted = target.removeSheet ? target.removeSheet(sheet) : target.deleteSheet(sheet);
-            } finally {
-              deleteSheetDepth -= 1;
-            }
-            const seqAfter = observer.getNativeSheetEventSeq?.('delete') ?? 0;
-            if (deleted && deleteSheetDepth === 0 && seqAfter === seqBefore) {
-              observer.onSheetChange({
-                kind: 'delete',
-                activeSheetIndex: target.getActiveSheetIndex(),
-                sheets: target.listSheets(),
-              });
-            }
-            return deleted;
-          };
-
+          return removeSheetWrapped;
         case 'setPeerPresences':
-          return (peers: readonly SyncPeerPresence[]): void => {
-            target.setPeerPresences(peers);
-            observer.onPresenceChange(peers);
-          };
-
-        default:
-          return (value as (...args: unknown[]) => unknown).bind(target);
+          return setPeerPresencesWrapped;
+        default: {
+          const cached = boundMethods.get(prop);
+          if (cached && cached.raw === value) {
+            return cached.bound;
+          }
+          const bound = (value as (...args: unknown[]) => unknown).bind(target);
+          boundMethods.set(prop, { raw: value, bound });
+          return bound;
+        }
       }
     },
   });
