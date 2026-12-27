@@ -824,6 +824,55 @@ fn parse_opt_num(
     }
 }
 
+/// Computes `r - ln(1 + r)` for `r > 0` without catastrophic cancellation for small `r`.
+#[inline]
+fn r_minus_ln1p(r: f64) -> f64 {
+    if r < 0.25 {
+        // Alternating Taylor series: r^2/2 - r^3/3 + r^4/4 - ...
+        let mut sum = 0.0;
+        let mut term = r * r;
+        for k in 2..=32u32 {
+            let add = term / f64::from(k);
+            if k % 2 == 0 {
+                sum += add;
+            } else {
+                sum -= add;
+            }
+            if add <= sum * 1e-17 {
+                break;
+            }
+            term *= r;
+        }
+        sum
+    } else {
+        r - r.ln_1p()
+    }
+}
+
+/// Computes `u + expm1(-u)` for `u > 0` without catastrophic cancellation for small `u`.
+#[inline]
+fn u_plus_expm1_neg(u: f64) -> f64 {
+    if u < 0.25 {
+        // Alternating Taylor series: u^2/2! - u^3/3! + u^4/4! - ...
+        let mut sum = 0.0;
+        let mut term = u * u * 0.5;
+        for k in 2..=24u32 {
+            if k % 2 == 0 {
+                sum += term;
+            } else {
+                sum -= term;
+            }
+            if term <= sum * 1e-17 {
+                break;
+            }
+            term *= u / f64::from(k + 1);
+        }
+        sum
+    } else {
+        u + (-u).exp_m1()
+    }
+}
+
 fn calc_pmt_raw(rate: f64, nper: f64, pv: f64, fv: f64, pay_type: f64) -> Option<f64> {
     if excel_float_eq(nper, 0.0) {
         return None;
@@ -835,6 +884,31 @@ fn calc_pmt_raw(rate: f64, nper: f64, pv: f64, fv: f64, pay_type: f64) -> Option
     };
     if excel_float_eq(rate, 0.0) {
         return Some(-(pv + fv) / nper);
+    }
+    if 1.0 + rate > 0.0 {
+        let x = nper * rate.ln_1p();
+        if x >= 0.0 {
+            // Divide numerator and denominator by `(1 + rate)^nper`:
+            // - Avoids `+Inf` overflow for large `nper * ln(1 + rate)` (smoothly hits perpetuity limit).
+            // - Preserves full 53-bit precision via `expm1` for tiny `rate`.
+            let inv_q_n = (-x).exp();
+            let one_minus_inv = -(-x).exp_m1();
+            let denom = (1.0 + rate * t) * one_minus_inv;
+            if !denom.is_finite() || denom == 0.0 {
+                return None;
+            }
+            let out = -rate * (pv + fv * inv_q_n) / denom;
+            return out.is_finite().then_some(out);
+        } else {
+            let q_n = x.exp();
+            let q_n_m1 = x.exp_m1();
+            let denom = (1.0 + rate * t) * q_n_m1;
+            if !denom.is_finite() || denom == 0.0 {
+                return None;
+            }
+            let out = -rate * (pv * q_n + fv) / denom;
+            return out.is_finite().then_some(out);
+        }
     }
     let factor = (1.0 + rate).powf(nper);
     if !factor.is_finite() {
@@ -856,6 +930,15 @@ fn calc_fv_raw(rate: f64, nper: f64, pmt: f64, pv: f64, pay_type: f64) -> Option
     if excel_float_eq(rate, 0.0) {
         return Some(-(pv + pmt * nper));
     }
+    if 1.0 + rate > 0.0 {
+        let x = nper * rate.ln_1p();
+        let factor = x.exp();
+        let factor_m1 = x.exp_m1();
+        if !factor.is_finite() || !factor_m1.is_finite() {
+            return None;
+        }
+        return Some(-(pv * factor + pmt * (1.0 + rate * t) * factor_m1 / rate));
+    }
     let factor = (1.0 + rate).powf(nper);
     if !factor.is_finite() {
         return None;
@@ -876,8 +959,7 @@ fn calc_ipmt_raw(rate: f64, per: f64, nper: f64, pv: f64, fv: f64, pay_type: f64
         return Some(0.0);
     }
     let pmt = calc_pmt_raw(rate, nper, pv, fv, t)?;
-    let n = if t == 1.0 { per - 2.0 } else { per - 1.0 };
-    let bal = calc_fv_raw(rate, n, pmt, pv, t)?;
+    let bal = calc_fv_raw(rate, per - 1.0, pmt, pv, t)?;
     let ipmt = bal * rate;
     Some(if t == 1.0 { ipmt / (1.0 + rate) } else { ipmt })
 }
@@ -1434,25 +1516,23 @@ fn fn_db(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         let raw_rate = 1.0 - (salvage / cost).powf(1.0 / life);
         let rate = (raw_rate * 1000.0).round() / 1000.0;
 
-        let p_int = period.trunc() as usize;
-        let first_dep = cost * rate * month / 12.0;
-        if p_int == 1 {
-            return Ok(first_dep);
+        // Closed-form O(1) depreciation (100% equivalent to iterative period accumulation, immune to
+        // huge-period DoS such as `=DB(1000, 100, 1e9, 1e9)` and `wasm32` `as usize` overflow).
+        let p_trunc = period.trunc();
+        let first_factor = rate * month / 12.0;
+        if p_trunc <= 1.0 {
+            return Ok(cost * first_factor);
         }
-        let mut total_dep = first_dep;
-        let life_int = life.trunc() as usize;
-        for p in 2..=p_int {
-            let dep = if p == life_int + 1 && !excel_float_eq(month, 12.0) {
-                (cost - total_dep) * rate * (12.0 - month) / 12.0
-            } else {
-                (cost - total_dep) * rate
-            };
-            if p == p_int {
-                return Ok(dep);
-            }
-            total_dep += dep;
+        let life_trunc = life.trunc();
+        let rem_book = cost * (1.0 - first_factor) * (1.0 - rate).powf(p_trunc - 2.0);
+        if !rem_book.is_finite() {
+            return Err(CellError::Num);
         }
-        Ok(0.0)
+        if !excel_float_eq(month, 12.0) && p_trunc == life_trunc + 1.0 {
+            Ok(rem_book * rate * (12.0 - month) / 12.0)
+        } else {
+            Ok(rem_book * rate)
+        }
     })();
     match res {
         Ok(v) => EvalValue::Scalar(EvalScalar::from_f64(v)),
@@ -1473,14 +1553,28 @@ fn fn_ddb(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         if cost < 0.0 || salvage < 0.0 || life <= 0.0 || period <= 0.0 || period > life || factor <= 0.0 {
             return Err(CellError::Num);
         }
-        let p_int = period.trunc() as usize;
-        let mut book = cost;
-        let mut dep = 0.0;
-        for _ in 1..=p_int {
-            dep = (book * (factor / life)).min((book - salvage).max(0.0));
-            book -= dep;
+        let p_trunc = period.trunc();
+        if p_trunc < 1.0 || cost <= salvage {
+            return Ok(0.0);
         }
-        Ok(dep)
+        // Closed-form O(1) double-declining balance (geometric decay until hitting `salvage` floor).
+        let r = factor / life;
+        if r >= 1.0 {
+            return Ok(if p_trunc == 1.0 {
+                (cost - salvage).max(0.0)
+            } else {
+                0.0
+            });
+        }
+        let book_before = cost * (1.0 - r).powf(p_trunc - 1.0);
+        if !book_before.is_finite() {
+            return Err(CellError::Num);
+        }
+        if book_before <= salvage {
+            Ok(0.0)
+        } else {
+            Ok((book_before * r).min(book_before - salvage))
+        }
     })();
     match res {
         Ok(v) => EvalValue::Scalar(EvalScalar::from_f64(v)),
@@ -1564,27 +1658,68 @@ fn fn_cum_ipmt_or_princ(
         let rate = parse_opt_num(session, args, 0, 0.0)?;
         let nper = parse_opt_num(session, args, 1, 0.0)?;
         let pv = parse_opt_num(session, args, 2, 0.0)?;
-        let start_p = parse_opt_num(session, args, 3, 0.0)?.ceil() as i64;
-        let end_p = parse_opt_num(session, args, 4, 0.0)?.trunc() as i64;
+        let start_p = parse_opt_num(session, args, 3, 0.0)?.trunc();
+        let end_p = parse_opt_num(session, args, 4, 0.0)?.trunc();
         let pay_type = parse_opt_num(session, args, 5, 0.0)?;
         if rate <= 0.0
             || nper <= 0.0
             || pv <= 0.0
-            || start_p < 1
+            || !start_p.is_finite()
+            || !end_p.is_finite()
+            || start_p < 1.0
             || end_p < start_p
-            || (end_p as f64) > nper
+            || end_p > nper
             || !(excel_float_eq(pay_type, 0.0) || excel_float_eq(pay_type, 1.0))
         {
             return Err(CellError::Num);
         }
-        let pmt = calc_pmt_raw(rate, nper, pv, 0.0, pay_type).ok_or(CellError::Num)?;
-        let mut sum = 0.0;
-        for per in start_p..=end_p {
-            let ipmt =
-                calc_ipmt_raw(rate, per as f64, nper, pv, 0.0, pay_type).ok_or(CellError::Num)?;
-            sum += if is_ipmt { ipmt } else { pmt - ipmt };
+        let ln_q = rate.ln_1p();
+        let one_minus_inv_qn = -(-nper * ln_q).exp_m1();
+        if !one_minus_inv_qn.is_finite() || one_minus_inv_qn == 0.0 {
+            return Err(CellError::Num);
         }
-        Ok(sum)
+        let is_due = !excel_float_eq(pay_type, 0.0);
+
+        // Overflow-free & cancellation-free O(1) closed-form geometric series sum:
+        // All exponentials have non-positive arguments (`<= 0`), so large `nper * ln(1 + rate)`
+        // converges cleanly to the perpetuity limit instead of overflowing to `#NUM!`, and
+        // `sum_ipmt` factors `m*r - e^{-(N-e)ln q}(1 - e^{-m ln q})` into strictly non-negative
+        // terms using `expm1`, eliminating catastrophic cancellation for tiny `rate` (`1e-8`).
+        let (sum_ipmt, sum_princ) = if !is_due {
+            let m = end_p - start_p + 1.0;
+            let rem = nper - end_p;
+            let one_minus_inv_qm = -(-m * ln_q).exp_m1();
+            let inv_q_rem = (-rem * ln_q).exp();
+            let princ = -pv * inv_q_rem * one_minus_inv_qm / one_minus_inv_qn;
+            let part1 = m * r_minus_ln1p(rate) + u_plus_expm1_neg(m * ln_q);
+            let part2 = (-(-rem * ln_q).exp_m1()) * one_minus_inv_qm;
+            let ipmt = -pv * (part1 + part2) / one_minus_inv_qn;
+            (ipmt, princ)
+        } else {
+            let due_scale = (1.0 + rate) * one_minus_inv_qn;
+            let pmt = -pv * rate / due_scale;
+            let s2 = start_p.max(2.0);
+            let (ipmt, princ_from_2) = if end_p >= s2 {
+                let m2 = end_p - s2 + 1.0;
+                let rem = nper - end_p;
+                let one_minus_inv_qm2 = -(-m2 * ln_q).exp_m1();
+                let inv_q_rem = (-rem * ln_q).exp();
+                let p2 = -pv * inv_q_rem * one_minus_inv_qm2 / due_scale;
+                let part1 = m2 * r_minus_ln1p(rate) + u_plus_expm1_neg(m2 * ln_q);
+                let part2 = (-(-rem * ln_q).exp_m1()) * one_minus_inv_qm2;
+                let i2 = -pv * (part1 + part2) / due_scale;
+                (i2, p2)
+            } else {
+                (0.0, 0.0)
+            };
+            let princ = (if start_p <= 1.0 { pmt } else { 0.0 }) + princ_from_2;
+            (ipmt, princ)
+        };
+        let out = if is_ipmt { sum_ipmt } else { sum_princ };
+        if !out.is_finite() {
+            return Err(CellError::Num);
+        }
+        Ok(out)
     })();
     match res {
         Ok(v) => EvalValue::Scalar(EvalScalar::from_f64(v)),

@@ -1,24 +1,29 @@
 //! `[MS-XLSX]` OpenXML future-function (`_xlfn.`, `_xlfn._xlws.`) and parameter (`_xlpm.`) prefix mapping.
 
+use rspreadsheet_model::utf8::strip_ascii_prefix_ignore_case;
+
 /// Strips OpenXML formula prefixes (`_xlpm.`, `_xlfn._xlws.`, `_xlfn.`, `_xlws.`) case-insensitively.
 ///
 /// Returns `(stripped_name, had_xlpm)`.
 pub fn strip_openxml_prefix(raw: &str) -> (&str, bool) {
-    if raw.len() > 6 && raw[..6].eq_ignore_ascii_case("_xlpm.") {
-        return (&raw[6..], true);
+    if let Some(rest) = strip_ascii_prefix_ignore_case(raw, "_xlpm.").filter(|r| !r.is_empty()) {
+        return (rest, true);
     }
-    if raw.len() > 12 && raw[..12].eq_ignore_ascii_case("_xlfn._xlws.") {
-        return (&raw[12..], false);
+    if let Some(rest) =
+        strip_ascii_prefix_ignore_case(raw, "_xlfn._xlws.").filter(|r| !r.is_empty())
+    {
+        return (rest, false);
     }
-    if raw.len() > 6 && raw[..6].eq_ignore_ascii_case("_xlfn.") {
-        let rest = &raw[6..];
-        if rest.len() > 6 && rest[..6].eq_ignore_ascii_case("_xlws.") {
-            return (&rest[6..], false);
+    if let Some(rest) = strip_ascii_prefix_ignore_case(raw, "_xlfn.").filter(|r| !r.is_empty()) {
+        if let Some(inner) =
+            strip_ascii_prefix_ignore_case(rest, "_xlws.").filter(|r| !r.is_empty())
+        {
+            return (inner, false);
         }
         return (rest, false);
     }
-    if raw.len() > 6 && raw[..6].eq_ignore_ascii_case("_xlws.") {
-        return (&raw[6..], false);
+    if let Some(rest) = strip_ascii_prefix_ignore_case(raw, "_xlws.").filter(|r| !r.is_empty()) {
+        return (rest, false);
     }
     (raw, false)
 }
@@ -153,6 +158,7 @@ pub fn is_dynamic_array_function_name(upper_name: &str) -> bool {
     matches!(
         upper_name,
         "ANCHORARRAY"
+            | "ARRAYFORMULA"
             | "BYCOL"
             | "BYROW"
             | "CHOOSECOLS"
@@ -160,6 +166,8 @@ pub fn is_dynamic_array_function_name(upper_name: &str) -> bool {
             | "DROP"
             | "EXPAND"
             | "FILTER"
+            | "FLATTEN"
+            | "FREQUENCY"
             | "GROUPBY"
             | "HSTACK"
             | "MAKEARRAY"
@@ -174,6 +182,8 @@ pub fn is_dynamic_array_function_name(upper_name: &str) -> bool {
             | "SEQUENCE"
             | "SORT"
             | "SORTBY"
+            | "SORTN"
+            | "SPLIT"
             | "TAKE"
             | "TEXTSPLIT"
             | "TOCOL"
@@ -186,4 +196,44 @@ pub fn is_dynamic_array_function_name(upper_name: &str) -> bool {
             | "WRAPROWS"
             | "XLOOKUP"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_openxml_prefix_utf8_adversarial_never_panics() {
+        let samples = [
+            "中文名称测试表格区域",
+            "Đơn hàng nhãn mác",
+            "📊🚀🎯🔥✅🌟",
+            "a中文名称测试表格",
+            "abĐơn_hàng_nhãn",
+            "abc📊🚀🎯🔥",
+        ];
+
+        for sample in samples {
+            let bounds: Vec<usize> = sample
+                .char_indices()
+                .map(|(idx, _)| idx)
+                .chain(std::iter::once(sample.len()))
+                .filter(|&len| len > 0)
+                .collect();
+            for &end in &bounds {
+                let s = &sample[..end];
+                assert_eq!(strip_openxml_prefix(s), (s, false));
+                assert_eq!(strip_openxml_prefix(&format!("_XlPm.{s}")), (s, true));
+                assert_eq!(strip_openxml_prefix(&format!("_XlFn.{s}")), (s, false));
+                assert_eq!(strip_openxml_prefix(&format!("_XlWs.{s}")), (s, false));
+                assert_eq!(strip_openxml_prefix(&format!("_XlFn._XlWs.{s}")), (s, false));
+            }
+        }
+
+        // Bare prefixes without trailing identifier characters must not strip to empty
+        assert_eq!(strip_openxml_prefix("_xlpm."), ("_xlpm.", false));
+        assert_eq!(strip_openxml_prefix("_xlfn."), ("_xlfn.", false));
+        assert_eq!(strip_openxml_prefix("_xlws."), ("_xlws.", false));
+        assert_eq!(strip_openxml_prefix("_xlfn._xlws."), ("_xlws.", false));
+    }
 }

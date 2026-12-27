@@ -111,14 +111,15 @@ impl EvalScalar {
         Self::Text(s.into())
     }
 
-    /// Converts a stored [`CellValue`] into an [`EvalScalar`] using `strings`.
+    /// Converts a stored [`CellValue`] into an [`EvalScalar`] using `strings` (`O(1)` `Arc::clone`
+    /// for interned text with zero heap copy).
     #[inline]
     pub fn from_cell_value(val: &CellValue, strings: &StringInterner) -> Self {
         match *val {
             CellValue::Empty => Self::Empty,
             CellValue::Number(n) => Self::from_f64(n),
             CellValue::Bool(b) => Self::Bool(b),
-            CellValue::Text(sid) => Self::Text(Arc::from(strings.get(sid))),
+            CellValue::Text(sid) => Self::Text(strings.get_arc(sid)),
             CellValue::Error(e) => Self::Error(e),
         }
     }
@@ -329,6 +330,52 @@ pub fn excel_sort_cmp(a: &EvalScalar, b: &EvalScalar, ascending: bool) -> Orderi
         base
     } else {
         base.reverse()
+    }
+}
+
+#[inline]
+pub(crate) fn fold_unicode_lowercase(s: &str) -> String {
+    if s.is_ascii() {
+        s.to_ascii_lowercase()
+    } else {
+        let mut out = String::with_capacity(s.len());
+        for ch in s.chars() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+        }
+        out
+    }
+}
+
+/// Canonical hashable key for exact Excel scalar equality (`15`-digit IEEE 754 floats,
+/// case-insensitive Unicode text matching [`unicode_eq_ignore_case`], distinct `Empty` vs `0`).
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum ScalarKey {
+    Empty,
+    Number(u64),
+    Bool(bool),
+    Text(String),
+    Error(CellError),
+}
+
+impl ScalarKey {
+    #[inline]
+    pub(crate) fn from_scalar(sc: &EvalScalar) -> Self {
+        match sc {
+            EvalScalar::Empty => Self::Empty,
+            EvalScalar::Number(n) => {
+                let r = round_15_significant(*n);
+                Self::Number(if r == 0.0 {
+                    0.0f64.to_bits()
+                } else {
+                    r.to_bits()
+                })
+            }
+            EvalScalar::Bool(b) => Self::Bool(*b),
+            EvalScalar::Text(s) => Self::Text(fold_unicode_lowercase(s)),
+            EvalScalar::Error(e) => Self::Error(*e),
+        }
     }
 }
 

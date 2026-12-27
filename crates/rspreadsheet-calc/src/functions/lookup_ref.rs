@@ -4,6 +4,7 @@
 
 use std::cmp::Ordering;
 
+use rspreadsheet_locale::{NumberCulture, format_general};
 use rspreadsheet_model::{
     CellCoord, CellError, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, SheetId, VisualRect,
     col_index_to_letters, excel_names_eq_ignore_case, format_a1, quote_sheet_name,
@@ -12,6 +13,7 @@ use rspreadsheet_model::{
 use crate::ast::{ExprAst, FormulaDialect};
 use crate::criteria::WildcardMatcher;
 use crate::eval::{DynamicDep, EvalSession};
+use crate::functions::text_regex::compile_cached_regex;
 use crate::parser::parse_formula;
 use crate::value::{
     Array2D, EvalScalar, EvalValue, ResolvedArea, ResolvedRef, SheetTarget, excel_scalar_cmp,
@@ -95,10 +97,13 @@ fn fn_choose_eager(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalVal
             Ok(i) => i,
             Err(e) => return EvalValue::error(e),
         };
-        if idx < 1 || (idx as usize) >= args.len() {
+        let Ok(slot) = usize::try_from(idx) else {
+            return EvalValue::error(CellError::Value);
+        };
+        if slot < 1 || slot >= args.len() {
             return EvalValue::error(CellError::Value);
         }
-        let chosen = args[idx as usize].clone();
+        let chosen = args[slot].clone();
         if chosen.is_omitted() {
             EvalValue::number(0.0)
         } else {
@@ -117,10 +122,12 @@ fn fn_choose_eager(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalVal
                 Ok(i) => i,
                 Err(e) => return EvalValue::error(e),
             };
-            if idx < 1 || (idx as usize) >= args.len() {
+            let Ok(slot) = usize::try_from(idx) else {
+                return EvalValue::error(CellError::Value);
+            };
+            if slot < 1 || slot >= args.len() {
                 return EvalValue::error(CellError::Value);
             }
-            let slot = idx as usize;
             if cached[slot].is_none() {
                 let raw = if args[slot].is_omitted() {
                     EvalValue::number(0.0)
@@ -141,10 +148,12 @@ fn fn_choose_eager(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalVal
         for r in 0..max_r {
             for c in 0..max_c {
                 match idx_arr.get_broadcast(r, c).to_i64_trunc(date1904) {
-                    Ok(i) if i >= 1 && (i as usize) < args.len() => {
-                        out.push(cached[i as usize].as_ref().unwrap().get_broadcast(r, c));
-                    }
-                    Ok(_) => out.push(EvalScalar::Error(CellError::Value)),
+                    Ok(i) => match usize::try_from(i) {
+                        Ok(slot) if slot >= 1 && slot < args.len() => {
+                            out.push(cached[slot].as_ref().unwrap().get_broadcast(r, c));
+                        }
+                        _ => out.push(EvalScalar::Error(CellError::Value)),
+                    },
                     Err(e) => out.push(EvalScalar::Error(e)),
                 }
             }
@@ -160,6 +169,7 @@ fn fn_choose_eager(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalVal
 ///   - `-1`: exact match or next smaller item
 ///   - `1`: exact match or next larger item
 ///   - `2`: wildcard match (`*`, `?`, `~`)
+///   - `3`: Excel 365 regular expression match (case-sensitive by default; inline `(?i)` supported)
 /// - `search_mode`:
 ///   - `1`: linear first-to-last
 ///   - `-1`: linear last-to-first
@@ -170,17 +180,51 @@ pub(crate) fn search_vector_1d(
     vec: &[EvalScalar],
     match_mode: i64,
     search_mode: i64,
+    culture: &NumberCulture,
 ) -> Result<Option<usize>, CellError> {
     if let Some(e) = needle.as_error() {
         return Err(e);
     }
-    if !matches!(match_mode, -1..=2) || !matches!(search_mode, -2 | -1 | 1 | 2) {
+    if !matches!(match_mode, -1..=3) || !matches!(search_mode, -2 | -1 | 1 | 2) {
         return Err(CellError::Value);
     }
-    if match_mode == 2 && matches!(search_mode, -2 | 2) {
-        // Excel forbids binary search combined with wildcard match_mode = 2 (`#VALUE!`).
+    if matches!(match_mode, 2 | 3) && matches!(search_mode, -2 | 2) {
+        // Excel forbids binary search combined with wildcard (`2`) or regex (`3`) match mode (`#VALUE!`).
         return Err(CellError::Value);
     }
+
+    // Regex match (`match_mode == 3`, Excel 365) — compile regex BEFORE empty check so invalid
+    // regex patterns always report `#VALUE!`.
+    if match_mode == 3 {
+        let pat = needle.to_text(culture)?;
+        let re = compile_cached_regex(&pat, false)?;
+        if vec.is_empty() {
+            return Ok(None);
+        }
+        let item_matches = |item: &EvalScalar| -> bool {
+            match item {
+                EvalScalar::Text(s) => re.is_match(s),
+                EvalScalar::Number(n) => re.is_match(&format_general(*n, culture)),
+                EvalScalar::Bool(b) => re.is_match(if *b { "TRUE" } else { "FALSE" }),
+                EvalScalar::Empty | EvalScalar::Error(_) => false,
+            }
+        };
+        if search_mode == 1 {
+            for (i, item) in vec.iter().enumerate() {
+                if item_matches(item) {
+                    return Ok(Some(i));
+                }
+            }
+        } else {
+            for (i, item) in vec.iter().enumerate().rev() {
+                if item_matches(item) {
+                    return Ok(Some(i));
+                }
+            }
+        }
+        return Ok(None);
+    }
+
     if vec.is_empty() {
         return Ok(None);
     }
@@ -267,22 +311,16 @@ fn linear_search_1d(
     let mut best_idx: Option<usize> = None;
     let mut best_val: Option<&EvalScalar> = None;
 
-    let indices: Box<dyn Iterator<Item = usize>> = if search_mode == -1 {
-        Box::new((0..vec.len()).rev())
-    } else {
-        Box::new(0..vec.len())
-    };
-
-    for idx in indices {
+    let mut visit = |idx: usize| -> Option<usize> {
         let item = &vec[idx];
         if item.as_error().is_some() {
-            continue;
+            return None;
         }
         // Note: in XLOOKUP / MATCH, an exact search for Empty/0 can match Empty if needle is Empty,
         // otherwise different categories don't match!
         if same_comparable_category(needle, item) {
             if excel_scalar_eq(needle, item).unwrap_or(false) {
-                return Ok(Some(idx));
+                return Some(idx);
             }
             if match_mode == -1 && !item.is_empty() {
                 // Largest item < needle
@@ -310,6 +348,21 @@ fn linear_search_1d(
                 }
             }
         }
+        None
+    };
+
+    if search_mode == -1 {
+        for idx in (0..vec.len()).rev() {
+            if let Some(hit) = visit(idx) {
+                return Ok(Some(hit));
+            }
+        }
+    } else {
+        for idx in 0..vec.len() {
+            if let Some(hit) = visit(idx) {
+                return Ok(Some(hit));
+            }
+        }
     }
 
     Ok(best_idx)
@@ -335,11 +388,147 @@ fn extract_1d_vector(arr: &Array2D) -> Result<(Vec<EvalScalar>, bool /* is_verti
     }
 }
 
+#[inline]
+fn has_wildcard_chars(needle: &EvalScalar) -> bool {
+    matches!(needle, EvalScalar::Text(s) if s.contains(['*', '?', '~']))
+}
+
+/// Resolves a single-needle lookup against a 1D `ResolvedArea` (`key_rect`), using the `O(1)`
+/// per-recalc-pass hash index when `match_mode == 0 && matches!(search_mode, 1 | -1)`, or lazily
+/// materializing ONLY the 1D key vector otherwise.
+#[allow(clippy::too_many_arguments)]
+fn search_1d_area(
+    session: &mut EvalSession<'_>,
+    target: &SheetTarget,
+    key_rect: VisualRect,
+    is_vertical: bool,
+    needle: &EvalScalar,
+    match_mode: i64,
+    search_mode: i64,
+    lazy_vec: &mut Option<Vec<EvalScalar>>,
+) -> Result<Option<usize>, CellError> {
+    if let Some(e) = needle.as_error() {
+        return Err(e);
+    }
+    if !matches!(match_mode, -1..=3) || !matches!(search_mode, -2 | -1 | 1 | 2) {
+        return Err(CellError::Value);
+    }
+    if matches!(match_mode, 2 | 3) && matches!(search_mode, -2 | 2) {
+        return Err(CellError::Value);
+    }
+    if match_mode == 0 && matches!(search_mode, 1 | -1) {
+        if let SheetTarget::Local(sid) = *target {
+            if let Some(res) =
+                session.lookup_exact_in_local_1d(sid, key_rect, is_vertical, needle, search_mode == -1)
+            {
+                return res;
+            }
+        }
+    }
+    let vec = match lazy_vec {
+        Some(v) => v,
+        None => {
+            let key_area = ResolvedArea {
+                target: target.clone(),
+                rect: key_rect,
+                whole_row_span: false,
+                whole_col_span: false,
+            };
+            let arr = session.materialize_area(&key_area)?;
+            *lazy_vec = Some(arr.values);
+            lazy_vec.as_ref().unwrap()
+        }
+    };
+    search_vector_1d(needle, vec, match_mode, search_mode, session.culture)
+}
+
 fn fn_xmatch(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if args.len() < 2 || args.len() > 4 {
         return EvalValue::error(CellError::Value);
     }
     let date1904 = session.date1904();
+
+    // Direct 1D Reference fast-path (zero array materialization + per-pass exact hash index!).
+    if let EvalValue::Reference(rref) = &args[1] {
+        if rref.areas.len() == 1 {
+            let area = &rref.areas[0];
+            let Some(rect) = session.effective_materialized_rect(area) else {
+                return EvalValue::error(CellError::Ref);
+            };
+            let is_vertical = if rect.col_span() == 1 {
+                true
+            } else if rect.row_span() == 1 {
+                false
+            } else {
+                return EvalValue::error(CellError::Value);
+            };
+            if session.record_active_cycles_in_area(&area.target, rect) {
+                return EvalValue::error(CellError::Calc);
+            }
+            let match_mode = match args.get(2) {
+                None | Some(EvalValue::Omitted) => 0,
+                Some(v) => match session.to_scalar(v).to_i64_trunc(date1904) {
+                    Ok(m) => m,
+                    Err(e) => return EvalValue::error(e),
+                },
+            };
+            let search_mode = match args.get(3) {
+                None | Some(EvalValue::Omitted) => 1,
+                Some(v) => match session.to_scalar(v).to_i64_trunc(date1904) {
+                    Ok(s) => s,
+                    Err(e) => return EvalValue::error(e),
+                },
+            };
+            let mut lazy_vec: Option<Vec<EvalScalar>> = None;
+            if let Some(needle) = session.try_as_fast_scalar(&args[0]) {
+                return EvalValue::Scalar(
+                    match search_1d_area(
+                        session,
+                        &area.target,
+                        rect,
+                        is_vertical,
+                        &needle,
+                        match_mode,
+                        search_mode,
+                        &mut lazy_vec,
+                    ) {
+                        Ok(Some(idx)) => EvalScalar::Number((idx + 1) as f64),
+                        Ok(None) => EvalScalar::Error(CellError::NA),
+                        Err(e) => EvalScalar::Error(e),
+                    },
+                );
+            }
+            let needle_arr = match session.to_array(&args[0]) {
+                Ok(a) => a,
+                Err(e) => return EvalValue::error(e),
+            };
+            let mut out = Vec::with_capacity(needle_arr.values.len());
+            for needle in &needle_arr.values {
+                out.push(
+                    match search_1d_area(
+                        session,
+                        &area.target,
+                        rect,
+                        is_vertical,
+                        needle,
+                        match_mode,
+                        search_mode,
+                        &mut lazy_vec,
+                    ) {
+                        Ok(Some(idx)) => EvalScalar::Number((idx + 1) as f64),
+                        Ok(None) => EvalScalar::Error(CellError::NA),
+                        Err(e) => EvalScalar::Error(e),
+                    },
+                );
+            }
+            return if needle_arr.is_single() {
+                EvalValue::Scalar(out.into_iter().next().unwrap())
+            } else {
+                EvalValue::Array(Array2D::new(needle_arr.rows, needle_arr.cols, out))
+            };
+        }
+    }
+
     let lookup_arr = match session.to_array(&args[1]) {
         Ok(a) => a,
         Err(e) => return EvalValue::error(e),
@@ -363,8 +552,9 @@ fn fn_xmatch(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         },
     };
 
+    let culture = *session.culture;
     session.lift_unary(&args[0], |needle| {
-        match search_vector_1d(needle, &vec1d, match_mode, search_mode) {
+        match search_vector_1d(needle, &vec1d, match_mode, search_mode, &culture) {
             Ok(Some(idx)) => EvalScalar::Number((idx + 1) as f64),
             Ok(None) => EvalScalar::Error(CellError::NA),
             Err(e) => EvalScalar::Error(e),
@@ -377,6 +567,301 @@ fn fn_xlookup(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         return EvalValue::error(CellError::Value);
     }
     let date1904 = session.date1904();
+
+    // Direct Reference fast-path: avoids materializing `lookup_array` (using per-pass hash index)
+    // AND avoids materializing `return_array` when both are single-area `Reference`s!
+    if let (EvalValue::Reference(look_ref), EvalValue::Reference(ret_ref)) = (&args[1], &args[2]) {
+        if look_ref.areas.len() == 1 && ret_ref.areas.len() == 1 {
+            let look_area = &look_ref.areas[0];
+            let ret_area = &ret_ref.areas[0];
+            let Some(look_rect) = session.effective_materialized_rect(look_area) else {
+                return EvalValue::error(CellError::Ref);
+            };
+            let is_vertical = if look_rect.col_span() == 1 {
+                true
+            } else if look_rect.row_span() == 1 {
+                false
+            } else {
+                return EvalValue::error(CellError::Value);
+            };
+            let Some(ret_rect) = session.effective_materialized_rect(ret_area) else {
+                return EvalValue::error(CellError::Ref);
+            };
+            let len = if is_vertical {
+                look_rect.row_span()
+            } else {
+                look_rect.col_span()
+            };
+            if is_vertical && ret_rect.row_span() != len {
+                return EvalValue::error(CellError::Value);
+            }
+            if !is_vertical && ret_rect.col_span() != len {
+                return EvalValue::error(CellError::Value);
+            }
+            let c1 = session.record_active_cycles_in_area(&look_area.target, look_rect);
+            let c2 = session.record_active_cycles_in_area(&ret_area.target, ret_rect);
+            if c1 || c2 {
+                return EvalValue::error(CellError::Calc);
+            }
+
+            let match_mode = match args.get(4) {
+                None | Some(EvalValue::Omitted) => 0,
+                Some(v) => match session.to_scalar(v).to_i64_trunc(date1904) {
+                    Ok(m) => m,
+                    Err(e) => return EvalValue::error(e),
+                },
+            };
+            let search_mode = match args.get(5) {
+                None | Some(EvalValue::Omitted) => 1,
+                Some(v) => match session.to_scalar(v).to_i64_trunc(date1904) {
+                    Ok(s) => s,
+                    Err(e) => return EvalValue::error(e),
+                },
+            };
+            let mut lazy_vec: Option<Vec<EvalScalar>> = None;
+
+            if let Some(needle) = session.try_as_fast_scalar(&args[0]) {
+                return match search_1d_area(
+                    session,
+                    &look_area.target,
+                    look_rect,
+                    is_vertical,
+                    &needle,
+                    match_mode,
+                    search_mode,
+                    &mut lazy_vec,
+                ) {
+                    Ok(Some(idx)) => {
+                        let slice_rect = if is_vertical {
+                            let row = ret_rect.top_row + idx as u32;
+                            VisualRect {
+                                top_row: row,
+                                left_col: ret_rect.left_col,
+                                bottom_row: row,
+                                right_col: ret_rect.right_col,
+                            }
+                        } else {
+                            let col = ret_rect.left_col + idx as u32;
+                            VisualRect {
+                                top_row: ret_rect.top_row,
+                                left_col: col,
+                                bottom_row: ret_rect.bottom_row,
+                                right_col: col,
+                            }
+                        };
+                        EvalValue::Reference(ResolvedRef::single(
+                            ret_area.target.clone(),
+                            slice_rect,
+                            false,
+                            false,
+                        ))
+                    }
+                    Ok(None) => match args.get(3) {
+                        None | Some(EvalValue::Omitted) => EvalValue::error(CellError::NA),
+                        Some(fallback) => fallback.clone(),
+                    },
+                    Err(e) => EvalValue::error(e),
+                };
+            }
+
+            let needle_arr = match session.to_array(&args[0]) {
+                Ok(a) => a,
+                Err(e) => return EvalValue::error(e),
+            };
+            if needle_arr.is_single() {
+                let needle = needle_arr.get(0, 0);
+                return match search_1d_area(
+                    session,
+                    &look_area.target,
+                    look_rect,
+                    is_vertical,
+                    needle,
+                    match_mode,
+                    search_mode,
+                    &mut lazy_vec,
+                ) {
+                    Ok(Some(idx)) => {
+                        let slice_rect = if is_vertical {
+                            let row = ret_rect.top_row + idx as u32;
+                            VisualRect {
+                                top_row: row,
+                                left_col: ret_rect.left_col,
+                                bottom_row: row,
+                                right_col: ret_rect.right_col,
+                            }
+                        } else {
+                            let col = ret_rect.left_col + idx as u32;
+                            VisualRect {
+                                top_row: ret_rect.top_row,
+                                left_col: col,
+                                bottom_row: ret_rect.bottom_row,
+                                right_col: col,
+                            }
+                        };
+                        EvalValue::Reference(ResolvedRef::single(
+                            ret_area.target.clone(),
+                            slice_rect,
+                            false,
+                            false,
+                        ))
+                    }
+                    Ok(None) => match args.get(3) {
+                        None | Some(EvalValue::Omitted) => EvalValue::error(CellError::NA),
+                        Some(fallback) => fallback.clone(),
+                    },
+                    Err(e) => EvalValue::error(e),
+                };
+            }
+
+            // Multi-needle direct reference path (reads only matched return cells!).
+            let ret_cols = ret_rect.col_span() as usize;
+            let ret_rows = ret_rect.row_span() as usize;
+            let ret_is_1d = (is_vertical && ret_cols == 1) || (!is_vertical && ret_rows == 1);
+            if ret_is_1d {
+                let nf_scalar = match args.get(3) {
+                    None | Some(EvalValue::Omitted) => EvalScalar::Error(CellError::NA),
+                    Some(v) => session.to_scalar(v),
+                };
+                let mut out = Vec::with_capacity(needle_arr.values.len());
+                for needle in &needle_arr.values {
+                    match search_1d_area(
+                        session,
+                        &look_area.target,
+                        look_rect,
+                        is_vertical,
+                        needle,
+                        match_mode,
+                        search_mode,
+                        &mut lazy_vec,
+                    ) {
+                        Ok(Some(idx)) => {
+                            let (r, c) = if is_vertical {
+                                (ret_rect.top_row + idx as u32, ret_rect.left_col)
+                            } else {
+                                (ret_rect.top_row, ret_rect.left_col + idx as u32)
+                            };
+                            let v = session.read_cell_at(&ret_area.target, r, c);
+                            out.push(if v.is_empty() {
+                                EvalScalar::Number(0.0)
+                            } else {
+                                v
+                            });
+                        }
+                        Ok(None) => out.push(nf_scalar.clone()),
+                        Err(e) => out.push(EvalScalar::Error(e)),
+                    }
+                }
+                return EvalValue::Array(Array2D::new(needle_arr.rows, needle_arr.cols, out));
+            }
+            if needle_arr.rows > 1 && needle_arr.cols > 1 {
+                return EvalValue::error(CellError::Value);
+            }
+            let nf_arr = match args.get(3) {
+                None | Some(EvalValue::Omitted) => Array2D::single(EvalScalar::Error(CellError::NA)),
+                Some(v) => match session.to_array(v) {
+                    Ok(a) => a,
+                    Err(e) => return EvalValue::error(e),
+                },
+            };
+            let key_count = needle_arr.values.len();
+            if is_vertical {
+                let Some(total) = key_count.checked_mul(ret_cols) else {
+                    return EvalValue::error(CellError::Num);
+                };
+                if total > 4_194_304 {
+                    return EvalValue::error(CellError::Num);
+                }
+                let mut out = Vec::with_capacity(total);
+                for needle in &needle_arr.values {
+                    match search_1d_area(
+                        session,
+                        &look_area.target,
+                        look_rect,
+                        true,
+                        needle,
+                        match_mode,
+                        search_mode,
+                        &mut lazy_vec,
+                    ) {
+                        Ok(Some(idx)) => {
+                            let r = ret_rect.top_row + idx as u32;
+                            for c in 0..ret_cols {
+                                let v = session.read_cell_at(
+                                    &ret_area.target,
+                                    r,
+                                    ret_rect.left_col + c as u32,
+                                );
+                                out.push(if v.is_empty() {
+                                    EvalScalar::Number(0.0)
+                                } else {
+                                    v
+                                });
+                            }
+                        }
+                        Ok(None) => {
+                            for c in 0..ret_cols {
+                                out.push(nf_arr.get_broadcast(0, c));
+                            }
+                        }
+                        Err(e) => {
+                            for _ in 0..ret_cols {
+                                out.push(EvalScalar::Error(e));
+                            }
+                        }
+                    }
+                }
+                return EvalValue::Array(Array2D::new(key_count, ret_cols, out));
+            } else {
+                let Some(total) = ret_rows.checked_mul(key_count) else {
+                    return EvalValue::error(CellError::Num);
+                };
+                if total > 4_194_304 {
+                    return EvalValue::error(CellError::Num);
+                }
+                let mut out = vec![EvalScalar::Empty; total];
+                for (k_idx, needle) in needle_arr.values.iter().enumerate() {
+                    match search_1d_area(
+                        session,
+                        &look_area.target,
+                        look_rect,
+                        false,
+                        needle,
+                        match_mode,
+                        search_mode,
+                        &mut lazy_vec,
+                    ) {
+                        Ok(Some(idx)) => {
+                            let c = ret_rect.left_col + idx as u32;
+                            for r in 0..ret_rows {
+                                let v = session.read_cell_at(
+                                    &ret_area.target,
+                                    ret_rect.top_row + r as u32,
+                                    c,
+                                );
+                                out[r * key_count + k_idx] = if v.is_empty() {
+                                    EvalScalar::Number(0.0)
+                                } else {
+                                    v
+                                };
+                            }
+                        }
+                        Ok(None) => {
+                            for r in 0..ret_rows {
+                                out[r * key_count + k_idx] = nf_arr.get_broadcast(r, 0);
+                            }
+                        }
+                        Err(e) => {
+                            for r in 0..ret_rows {
+                                out[r * key_count + k_idx] = EvalScalar::Error(e);
+                            }
+                        }
+                    }
+                }
+                return EvalValue::Array(Array2D::new(ret_rows, key_count, out));
+            }
+        }
+    }
+
     let lookup_arr = match session.to_array(&args[1]) {
         Ok(a) => a,
         Err(e) => return EvalValue::error(e),
@@ -424,6 +909,7 @@ fn fn_xlookup(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     // - Multi-row horizontal `return_array` (`R_ret x N`, `R_ret > 1`) with 1D `needle_arr` (`K` keys): produces `R_ret x K` 2D array!
     // - 2D `needle_arr` (`rows > 1 && cols > 1`) against multi-col/multi-row `return_array`: returns `#VALUE!` (never silently drops keys).
     let ret_is_1d = (is_vertical && ret_arr.cols == 1) || (!is_vertical && ret_arr.rows == 1);
+    let culture = *session.culture;
     if !needle_arr.is_single() {
         if ret_is_1d {
             let nf_scalar = match args.get(3) {
@@ -432,7 +918,7 @@ fn fn_xlookup(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
             };
             let mut out = Vec::with_capacity(needle_arr.values.len());
             for needle in &needle_arr.values {
-                match search_vector_1d(needle, &vec1d, match_mode, search_mode) {
+                match search_vector_1d(needle, &vec1d, match_mode, search_mode, &culture) {
                     Ok(Some(idx)) => {
                         let v = if is_vertical {
                             ret_arr.get(idx, 0).clone()
@@ -469,7 +955,7 @@ fn fn_xlookup(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
             let out_cols = ret_arr.cols;
             let mut out = Vec::with_capacity(key_count * out_cols);
             for needle in &needle_arr.values {
-                match search_vector_1d(needle, &vec1d, match_mode, search_mode) {
+                match search_vector_1d(needle, &vec1d, match_mode, search_mode, &culture) {
                     Ok(Some(idx)) => {
                         for c in 0..out_cols {
                             let v = ret_arr.get(idx, c).clone();
@@ -497,7 +983,7 @@ fn fn_xlookup(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
             let out_rows = ret_arr.rows;
             let mut out = vec![EvalScalar::Empty; out_rows * key_count];
             for (k_idx, needle) in needle_arr.values.iter().enumerate() {
-                match search_vector_1d(needle, &vec1d, match_mode, search_mode) {
+                match search_vector_1d(needle, &vec1d, match_mode, search_mode, &culture) {
                     Ok(Some(idx)) => {
                         for r in 0..out_rows {
                             let v = ret_arr.get(r, idx).clone();
@@ -525,7 +1011,7 @@ fn fn_xlookup(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     }
 
     let needle = needle_arr.get(0, 0);
-    match search_vector_1d(needle, &vec1d, match_mode, search_mode) {
+    match search_vector_1d(needle, &vec1d, match_mode, search_mode, &culture) {
         Ok(Some(idx)) => {
             // If `return_array` was a single-area `Reference`, return the sliced `Reference`
             // so `SUM(XLOOKUP(...):XLOOKUP(...))` works identically to Excel 365!
@@ -615,6 +1101,96 @@ fn fn_match(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         return EvalValue::error(CellError::Value);
     }
     let date1904 = session.date1904();
+
+    // Direct 1D Reference fast-path (per-pass hash index for exact match; lazy key materialization otherwise).
+    if let EvalValue::Reference(rref) = &args[1] {
+        if rref.areas.len() == 1 {
+            let area = &rref.areas[0];
+            let Some(rect) = session.effective_materialized_rect(area) else {
+                return EvalValue::error(CellError::Ref);
+            };
+            let is_vertical = if rect.col_span() == 1 {
+                true
+            } else if rect.row_span() == 1 {
+                false
+            } else {
+                return EvalValue::error(CellError::NA);
+            };
+            if session.record_active_cycles_in_area(&area.target, rect) {
+                return EvalValue::error(CellError::Calc);
+            }
+            let match_type = match args.get(2) {
+                None | Some(EvalValue::Omitted) => 1,
+                Some(v) => match session.to_scalar(v).to_i64_trunc(date1904) {
+                    Ok(m) => m,
+                    Err(e) => return EvalValue::error(e),
+                },
+            };
+            let mut lazy_vec: Option<Vec<EvalScalar>> = None;
+            let mut eval_one = |sess: &mut EvalSession<'_>, needle: &EvalScalar| -> EvalScalar {
+                if let Some(e) = needle.as_error() {
+                    return EvalScalar::Error(e);
+                }
+                if match_type == 0 {
+                    let mode = if has_wildcard_chars(needle) { 2 } else { 0 };
+                    match search_1d_area(
+                        sess,
+                        &area.target,
+                        rect,
+                        is_vertical,
+                        needle,
+                        mode,
+                        1,
+                        &mut lazy_vec,
+                    ) {
+                        Ok(Some(idx)) => EvalScalar::Number((idx + 1) as f64),
+                        Ok(None) => EvalScalar::Error(CellError::NA),
+                        Err(e) => EvalScalar::Error(e),
+                    }
+                } else {
+                    let vec = match &lazy_vec {
+                        Some(v) => v,
+                        None => {
+                            let key_area = ResolvedArea {
+                                target: area.target.clone(),
+                                rect,
+                                whole_row_span: false,
+                                whole_col_span: false,
+                            };
+                            match sess.materialize_area(&key_area) {
+                                Ok(arr) => {
+                                    lazy_vec = Some(arr.values);
+                                    lazy_vec.as_ref().unwrap()
+                                }
+                                Err(e) => return EvalScalar::Error(e),
+                            }
+                        }
+                    };
+                    match classic_approx_match(needle, vec, match_type > 0) {
+                        Some(idx) => EvalScalar::Number((idx + 1) as f64),
+                        None => EvalScalar::Error(CellError::NA),
+                    }
+                }
+            };
+            if let Some(needle) = session.try_as_fast_scalar(&args[0]) {
+                return EvalValue::Scalar(eval_one(session, &needle));
+            }
+            let needle_arr = match session.to_array(&args[0]) {
+                Ok(a) => a,
+                Err(e) => return EvalValue::error(e),
+            };
+            let mut out = Vec::with_capacity(needle_arr.values.len());
+            for needle in &needle_arr.values {
+                out.push(eval_one(session, needle));
+            }
+            return if needle_arr.is_single() {
+                EvalValue::Scalar(out.into_iter().next().unwrap())
+            } else {
+                EvalValue::Array(Array2D::new(needle_arr.rows, needle_arr.cols, out))
+            };
+        }
+    }
+
     let lookup_arr = match session.to_array(&args[1]) {
         Ok(a) => a,
         Err(e) => return EvalValue::error(e),
@@ -631,18 +1207,15 @@ fn fn_match(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         },
     };
 
+    let culture = *session.culture;
     session.lift_unary(&args[0], |needle| {
         if let Some(e) = needle.as_error() {
             return EvalScalar::Error(e);
         }
         if match_type == 0 {
             // Classic `MATCH(..., 0)` supports `*` / `?` wildcards automatically on text needles!
-            let mode = if matches!(needle, EvalScalar::Text(s) if s.contains(['*', '?', '~'])) {
-                2
-            } else {
-                0
-            };
-            match search_vector_1d(needle, &vec1d, mode, 1) {
+            let mode = if has_wildcard_chars(needle) { 2 } else { 0 };
+            match search_vector_1d(needle, &vec1d, mode, 1, &culture) {
                 Ok(Some(idx)) => EvalScalar::Number((idx + 1) as f64),
                 Ok(None) => EvalScalar::Error(CellError::NA),
                 Err(e) => EvalScalar::Error(e),
@@ -664,6 +1237,63 @@ fn fn_match(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
 }
 
 fn classic_approx_match(needle: &EvalScalar, vec: &[EvalScalar], ascending: bool) -> Option<usize> {
+    if vec.is_empty() {
+        return None;
+    }
+    // `O(log N)` upper-bound binary search for sorted homogeneous vectors (returns the rightmost
+    // index satisfying `<= needle` for ascending / `>= needle` for descending, matching Excel ties).
+    // Falls back seamlessly to linear scan if mixed types, blanks, or errors are encountered.
+    if vec.len() >= 16 {
+        let first = &vec[0];
+        let last = &vec[vec.len() - 1];
+        if !first.is_empty()
+            && first.as_error().is_none()
+            && same_comparable_category(needle, first)
+            && !last.is_empty()
+            && last.as_error().is_none()
+            && same_comparable_category(needle, last)
+        {
+            let mut lo = 0usize;
+            let mut hi = vec.len();
+            let mut clean = true;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let item = &vec[mid];
+                if item.is_empty()
+                    || item.as_error().is_some()
+                    || !same_comparable_category(needle, item)
+                {
+                    clean = false;
+                    break;
+                }
+                let Ok(ord) = excel_scalar_cmp(item, needle) else {
+                    clean = false;
+                    break;
+                };
+                let keep_right = if ascending {
+                    ord != Ordering::Greater
+                } else {
+                    ord != Ordering::Less
+                };
+                if keep_right {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            if clean {
+                return lo.checked_sub(1);
+            }
+        }
+    }
+    classic_approx_match_linear(needle, vec, ascending)
+}
+
+fn classic_approx_match_linear(
+    needle: &EvalScalar,
+    vec: &[EvalScalar],
+    ascending: bool,
+) -> Option<usize> {
     let mut best: Option<usize> = None;
     for (idx, item) in vec.iter().enumerate() {
         if item.is_empty() || item.as_error().is_some() || !same_comparable_category(needle, item) {
@@ -694,6 +1324,139 @@ fn fn_vlookup_or_hlookup(
         return EvalValue::error(CellError::Value);
     }
     let date1904 = session.date1904();
+
+    // Direct Reference fast-path: NEVER materializes the full 2D table! Uses per-pass `O(1)`
+    // hash index for exact matches and reads ONLY the single matched return cell.
+    if let EvalValue::Reference(rref) = &args[1] {
+        if rref.areas.len() == 1 {
+            let area = &rref.areas[0];
+            let Some(rect) = session.effective_materialized_rect(area) else {
+                return EvalValue::error(CellError::Ref);
+            };
+            if session.record_active_cycles_in_area(&area.target, rect) {
+                return EvalValue::error(CellError::Calc);
+            }
+            let index_num = match session.to_scalar(&args[2]).to_i64_trunc(date1904) {
+                Ok(i) => i,
+                Err(e) => return EvalValue::error(e),
+            };
+            if index_num < 1 {
+                return EvalValue::error(CellError::Value);
+            }
+            let max_dim = if is_vlookup {
+                rect.col_span()
+            } else {
+                rect.row_span()
+            };
+            let Ok(index_u32) = u32::try_from(index_num) else {
+                return EvalValue::error(CellError::Ref);
+            };
+            if index_u32 > max_dim {
+                return EvalValue::error(CellError::Ref);
+            }
+            let range_lookup = match args.get(3) {
+                None | Some(EvalValue::Omitted) => true,
+                Some(v) => match session.to_scalar(v).to_bool() {
+                    Ok(b) => b,
+                    Err(e) => return EvalValue::error(e),
+                },
+            };
+
+            let target_off = index_u32 - 1;
+            let key_rect = if is_vlookup {
+                VisualRect {
+                    top_row: rect.top_row,
+                    left_col: rect.left_col,
+                    bottom_row: rect.bottom_row,
+                    right_col: rect.left_col,
+                }
+            } else {
+                VisualRect {
+                    top_row: rect.top_row,
+                    left_col: rect.left_col,
+                    bottom_row: rect.top_row,
+                    right_col: rect.right_col,
+                }
+            };
+
+            let mut lazy_keys: Option<Vec<EvalScalar>> = None;
+            let mut eval_one = |sess: &mut EvalSession<'_>, needle: &EvalScalar| -> EvalScalar {
+                if let Some(e) = needle.as_error() {
+                    return EvalScalar::Error(e);
+                }
+                let hit = if !range_lookup {
+                    let mode = if has_wildcard_chars(needle) { 2 } else { 0 };
+                    match search_1d_area(
+                        sess,
+                        &area.target,
+                        key_rect,
+                        is_vlookup,
+                        needle,
+                        mode,
+                        1,
+                        &mut lazy_keys,
+                    ) {
+                        Ok(idx_opt) => idx_opt,
+                        Err(e) => return EvalScalar::Error(e),
+                    }
+                } else {
+                    let vec = match &lazy_keys {
+                        Some(v) => v,
+                        None => {
+                            let key_area = ResolvedArea {
+                                target: area.target.clone(),
+                                rect: key_rect,
+                                whole_row_span: false,
+                                whole_col_span: false,
+                            };
+                            match sess.materialize_area(&key_area) {
+                                Ok(arr) => {
+                                    lazy_keys = Some(arr.values);
+                                    lazy_keys.as_ref().unwrap()
+                                }
+                                Err(e) => return EvalScalar::Error(e),
+                            }
+                        }
+                    };
+                    classic_approx_match(needle, vec, true)
+                };
+                match hit {
+                    Some(pos) => {
+                        let (ret_r, ret_c) = if is_vlookup {
+                            (rect.top_row + pos as u32, rect.left_col + target_off)
+                        } else {
+                            (rect.top_row + target_off, rect.left_col + pos as u32)
+                        };
+                        let raw = sess.read_cell_at(&area.target, ret_r, ret_c);
+                        if raw.is_empty() {
+                            EvalScalar::Number(0.0)
+                        } else {
+                            raw
+                        }
+                    }
+                    None => EvalScalar::Error(CellError::NA),
+                }
+            };
+
+            if let Some(needle) = session.try_as_fast_scalar(&args[0]) {
+                return EvalValue::Scalar(eval_one(session, &needle));
+            }
+            let needle_arr = match session.to_array(&args[0]) {
+                Ok(a) => a,
+                Err(e) => return EvalValue::error(e),
+            };
+            let mut out = Vec::with_capacity(needle_arr.values.len());
+            for needle in &needle_arr.values {
+                out.push(eval_one(session, needle));
+            }
+            return if needle_arr.is_single() {
+                EvalValue::Scalar(out.into_iter().next().unwrap())
+            } else {
+                EvalValue::Array(Array2D::new(needle_arr.rows, needle_arr.cols, out))
+            };
+        }
+    }
+
     let table = match session.to_array(&args[1]) {
         Ok(a) => a,
         Err(e) => return EvalValue::error(e),
@@ -706,7 +1469,10 @@ fn fn_vlookup_or_hlookup(
         return EvalValue::error(CellError::Value);
     }
     let max_dim = if is_vlookup { table.cols } else { table.rows };
-    if (index_num as usize) > max_dim {
+    let Ok(index_usize) = usize::try_from(index_num) else {
+        return EvalValue::error(CellError::Ref);
+    };
+    if index_usize > max_dim {
         return EvalValue::error(CellError::Ref);
     }
 
@@ -724,18 +1490,15 @@ fn fn_vlookup_or_hlookup(
         (0..table.cols).map(|c| table.get(0, c).clone()).collect()
     };
 
-    let target_off = (index_num as usize) - 1;
+    let target_off = index_usize - 1;
+    let culture = *session.culture;
     session.lift_unary(&args[0], |needle| {
         if let Some(e) = needle.as_error() {
             return EvalScalar::Error(e);
         }
         let hit = if !range_lookup {
-            let mode = if matches!(needle, EvalScalar::Text(s) if s.contains(['*', '?', '~'])) {
-                2
-            } else {
-                0
-            };
-            match search_vector_1d(needle, &key_vec, mode, 1) {
+            let mode = if has_wildcard_chars(needle) { 2 } else { 0 };
+            match search_vector_1d(needle, &key_vec, mode, 1, &culture) {
                 Ok(idx_opt) => idx_opt,
                 Err(e) => return EvalScalar::Error(e),
             }
@@ -775,12 +1538,47 @@ fn fn_lookup(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
             Ok(a) => a,
             Err(e) => return EvalValue::error(e),
         };
-        let res_arr = match session.to_array(&args[2]) {
-            Ok(a) => a,
-            Err(e) => return EvalValue::error(e),
-        };
         let (look_vec, _) = match extract_1d_vector(&look_arr) {
             Ok(v) => v,
+            Err(e) => return EvalValue::error(e),
+        };
+        if let EvalValue::Reference(res_ref) = &args[2] {
+            if res_ref.areas.len() == 1 {
+                let res_area = &res_ref.areas[0];
+                let Some(res_rect) = session.effective_materialized_rect(res_area) else {
+                    return EvalValue::error(CellError::Ref);
+                };
+                if session.record_active_cycles_in_area(&res_area.target, res_rect) {
+                    return EvalValue::error(CellError::Calc);
+                }
+                let (res_len, res_vertical) = if res_rect.col_span() == 1 {
+                    (res_rect.row_span() as usize, true)
+                } else if res_rect.row_span() == 1 {
+                    (res_rect.col_span() as usize, false)
+                } else {
+                    return EvalValue::error(CellError::Value);
+                };
+                let Some(idx) = classic_approx_match(&needle, &look_vec, true) else {
+                    return EvalValue::error(CellError::NA);
+                };
+                if idx >= res_len {
+                    return EvalValue::error(CellError::NA);
+                }
+                let (r, c) = if res_vertical {
+                    (res_rect.top_row + idx as u32, res_rect.left_col)
+                } else {
+                    (res_rect.top_row, res_rect.left_col + idx as u32)
+                };
+                let val = session.read_cell_at(&res_area.target, r, c);
+                return EvalValue::Scalar(if val.is_empty() {
+                    EvalScalar::Number(0.0)
+                } else {
+                    val
+                });
+            }
+        }
+        let res_arr = match session.to_array(&args[2]) {
+            Ok(a) => a,
             Err(e) => return EvalValue::error(e),
         };
         let (res_vec, _) = match extract_1d_vector(&res_arr) {
@@ -800,6 +1598,59 @@ fn fn_lookup(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         })
     } else {
         // Array form: `LOOKUP(lookup_value, array)`
+        if let EvalValue::Reference(rref) = &args[1] {
+            if rref.areas.len() == 1 {
+                let area = &rref.areas[0];
+                let Some(rect) = session.effective_materialized_rect(area) else {
+                    return EvalValue::error(CellError::Ref);
+                };
+                if session.record_active_cycles_in_area(&area.target, rect) {
+                    return EvalValue::error(CellError::Calc);
+                }
+                let rows = rect.row_span();
+                let cols = rect.col_span();
+                let is_vert = rows >= cols;
+                let key_rect = if is_vert {
+                    VisualRect {
+                        top_row: rect.top_row,
+                        left_col: rect.left_col,
+                        bottom_row: rect.bottom_row,
+                        right_col: rect.left_col,
+                    }
+                } else {
+                    VisualRect {
+                        top_row: rect.top_row,
+                        left_col: rect.left_col,
+                        bottom_row: rect.top_row,
+                        right_col: rect.right_col,
+                    }
+                };
+                let key_area = ResolvedArea {
+                    target: area.target.clone(),
+                    rect: key_rect,
+                    whole_row_span: false,
+                    whole_col_span: false,
+                };
+                let key_arr = match session.materialize_area(&key_area) {
+                    Ok(a) => a,
+                    Err(e) => return EvalValue::error(e),
+                };
+                let Some(idx) = classic_approx_match(&needle, &key_arr.values, true) else {
+                    return EvalValue::error(CellError::NA);
+                };
+                let (r, c) = if is_vert {
+                    (rect.top_row + idx as u32, rect.right_col)
+                } else {
+                    (rect.bottom_row, rect.left_col + idx as u32)
+                };
+                let v = session.read_cell_at(&area.target, r, c);
+                return EvalValue::Scalar(if v.is_empty() {
+                    EvalScalar::Number(0.0)
+                } else {
+                    v
+                });
+            }
+        }
         let arr = match session.to_array(&args[1]) {
             Ok(a) => a,
             Err(e) => return EvalValue::error(e),
@@ -839,7 +1690,10 @@ fn fn_index(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     let area_num = match args.get(3) {
         None | Some(EvalValue::Omitted) => 1usize,
         Some(v) => match session.to_scalar(v).to_i64_trunc(date1904) {
-            Ok(a) if a >= 1 => a as usize,
+            Ok(a) if a >= 1 => match usize::try_from(a) {
+                Ok(n) => n,
+                Err(_) => return EvalValue::error(CellError::Ref),
+            },
             Ok(_) => return EvalValue::error(CellError::Ref),
             Err(e) => return EvalValue::error(e),
         },
@@ -876,27 +1730,30 @@ fn fn_index(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         let r_span = rect.row_span();
         let c_span = rect.col_span();
 
-        let (eff_r, eff_c) = if args.len() == 2 && r_span == 1 && c_span > 1 {
+        let (eff_r_i64, eff_c_i64) = if args.len() == 2 && r_span == 1 && c_span > 1 {
             // 1D horizontal range `INDEX(A1:E1, 3)` selects the 3rd column!
             (1i64, row_num)
         } else {
             (row_num, col_opt.unwrap_or(1))
         };
 
-        if (eff_r as u32) > r_span || (eff_c as u32) > c_span {
+        let (Ok(eff_r), Ok(eff_c)) = (u32::try_from(eff_r_i64), u32::try_from(eff_c_i64)) else {
+            return EvalValue::error(CellError::Ref);
+        };
+        if eff_r > r_span || eff_c > c_span {
             return EvalValue::error(CellError::Ref);
         }
 
         let top_r = if eff_r == 0 {
             rect.top_row
         } else {
-            rect.top_row + (eff_r as u32 - 1)
+            rect.top_row + (eff_r - 1)
         };
         let bot_r = if eff_r == 0 { rect.bottom_row } else { top_r };
         let left_c = if eff_c == 0 {
             rect.left_col
         } else {
-            rect.left_col + (eff_c as u32 - 1)
+            rect.left_col + (eff_c - 1)
         };
         let right_c = if eff_c == 0 { rect.right_col } else { left_c };
 
@@ -921,10 +1778,13 @@ fn fn_index(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         Err(e) => return EvalValue::error(e),
     };
 
-    let (eff_r, eff_c) = if args.len() == 2 && arr.rows == 1 && arr.cols > 1 {
-        (1usize, row_num as usize)
+    let (eff_r_i64, eff_c_i64) = if args.len() == 2 && arr.rows == 1 && arr.cols > 1 {
+        (1i64, row_num)
     } else {
-        (row_num as usize, col_opt.unwrap_or(1) as usize)
+        (row_num, col_opt.unwrap_or(1))
+    };
+    let (Ok(eff_r), Ok(eff_c)) = (usize::try_from(eff_r_i64), usize::try_from(eff_c_i64)) else {
+        return EvalValue::error(CellError::Ref);
     };
 
     if eff_r > arr.rows || eff_c > arr.cols {
@@ -1062,7 +1922,7 @@ fn fn_indirect(
         return EvalValue::error(CellError::Ref);
     }
 
-    let empty_env = std::sync::Arc::new(std::collections::HashMap::new());
+    let empty_env = std::sync::Arc::clone(&session.empty_env);
     let val = session.eval_expr(owner_sheet, &parsed, &empty_env);
     match val {
         EvalValue::Reference(rref) => {

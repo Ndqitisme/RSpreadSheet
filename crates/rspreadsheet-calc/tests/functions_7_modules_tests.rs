@@ -1,4 +1,4 @@
-//! Comprehensive Verification of all 7 Excel 365 Function Modules (303 built-in functions):
+//! Comprehensive Verification of all 7 Excel 365 Function Modules (313 built-in functions):
 //! 0. Registry Meta-Verification (`SUPPORTED_FUNCTIONS` sorted, unique, >= 250 fns, 0 `#NAME?` stubs!)
 //! 1. `lookup_ref.rs`
 //! 2. `dynamic_array.rs`

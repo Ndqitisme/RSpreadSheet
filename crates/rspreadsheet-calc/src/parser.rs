@@ -5,6 +5,7 @@
 use std::fmt;
 
 use rspreadsheet_locale::NumberCulture;
+use rspreadsheet_model::utf8::strip_ascii_prefix_ignore_case;
 use rspreadsheet_model::{
     CellError, CellValue, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, SheetId, SheetStore, Workbook,
     col_letters_to_index, excel_names_eq_ignore_case, parse_a1_cell,
@@ -618,9 +619,9 @@ fn try_lex_error_literal(s: &str) -> Option<(CellError, usize)> {
         ("#N/A", CellError::NA),
     ];
     for &(lit, err) in TABLE {
-        if s.len() >= lit.len() && s[..lit.len()].eq_ignore_ascii_case(lit) {
+        if let Some(rest) = strip_ascii_prefix_ignore_case(s, lit) {
             if lit == "#N/A" {
-                if let Some(next_ch) = s[lit.len()..].chars().next() {
+                if let Some(next_ch) = rest.chars().next() {
                     if next_ch.is_alphanumeric() || next_ch == '?' || next_ch == '!' {
                         continue;
                     }
@@ -2176,4 +2177,48 @@ fn parse_endpoint_token(s: &str) -> Option<EndpointKind> {
     }
 
     None
+}
+
+#[cfg(test)]
+mod utf8_tests {
+    use super::*;
+
+    #[test]
+    fn try_lex_error_literal_and_parser_never_panic_on_multibyte_utf8() {
+        let payloads = [
+            "中文名称测试",
+            "表格区域",
+            "Đơn hàng nhãn mác",
+            "📊🚀🎯🔥",
+            "a中文名称测试",
+            "aĐơn hàng",
+            "a📊🚀🎯",
+        ];
+
+        let wb = Workbook::new();
+        for sample in payloads {
+            let bounds: Vec<usize> = sample
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain(std::iter::once(sample.len()))
+                .filter(|&len| len > 0)
+                .collect();
+            for &end in &bounds {
+                let sub = &sample[..end];
+                // Previously panicked in `try_lex_error_literal` when `s[..lit.len()]` split a multi-byte char!
+                let hash_expr = format!("#{sub}");
+                assert_eq!(try_lex_error_literal(&hash_expr), None);
+                let _ = parse_formula(&wb, SheetId(0), &format!("={hash_expr}"));
+
+                // Also test CJK/Vietnamese/emoji defined-name identifiers around 6/12 byte boundaries
+                let _ = parse_formula(&wb, SheetId(0), &format!("=SUM({sub})"));
+                let _ = parse_formula(&wb, SheetId(0), &format!("=_xlfn.{sub}(1)"));
+            }
+        }
+
+        // Standard error literals still lex accurately
+        assert_eq!(try_lex_error_literal("#DIV/0!"), Some((CellError::Div0, 7)));
+        assert_eq!(try_lex_error_literal("#n/a+1"), Some((CellError::NA, 4)));
+        assert_eq!(try_lex_error_literal("#N/A中文"), None);
+    }
 }

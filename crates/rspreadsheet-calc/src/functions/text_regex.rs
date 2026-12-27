@@ -1,17 +1,19 @@
 //! Module 4: Text & PCRE-compatible Regex Functions (`TEXTSPLIT`, `TEXTJOIN`, `TEXTBEFORE`,
-//! `TEXTAFTER`, `CONCAT`, `CONCATENATE`, `LEFT`, `LEFTB`, `RIGHT`, `RIGHTB`, `MID`, `MIDB`,
-//! `LEN`, `LENB`, `TRIM`, `CLEAN`, `SUBSTITUTE`, `REPLACE`, `FIND`, `SEARCH`, `UPPER`, `LOWER`,
-//! `PROPER`, `EXACT`, `REPT`, `TEXT`, `VALUE`, `NUMBERVALUE`, `CHAR`, `CODE`, `UNICHAR`, `UNICODE`,
-//! `FIXED`, `DOLLAR`, `T`, `N`, `VALUETOTEXT`, `ARRAYTOTEXT`, `REGEXTEST`, `REGEXEXTRACT`, `REGEXREPLACE`).
+//! `TEXTAFTER`, `CONCAT`, `CONCATENATE`, `SPLIT`, `JOIN`, `LEFT`, `LEFTB`, `RIGHT`, `RIGHTB`,
+//! `MID`, `MIDB`, `LEN`, `LENB`, `TRIM`, `CLEAN`, `SUBSTITUTE`, `REPLACE`, `FIND`, `SEARCH`,
+//! `UPPER`, `LOWER`, `PROPER`, `EXACT`, `REPT`, `TEXT`, `VALUE`, `NUMBERVALUE`, `CHAR`, `CODE`,
+//! `UNICHAR`, `UNICODE`, `FIXED`, `DOLLAR`, `T`, `N`, `VALUETOTEXT`, `ARRAYTOTEXT`, `REGEXTEST`,
+//! `REGEXMATCH`, `REGEXEXTRACT`, `REGEXREPLACE`).
 
 use regex_lite::RegexBuilder;
 use rspreadsheet_locale::{
     NumberCulture, format_excel_text, format_excel_value, round_15_significant,
 };
 use rspreadsheet_model::CellError;
+use rspreadsheet_model::utf8::{prefix_at_most_bytes, starts_with_ascii_ignore_case};
 
 use crate::criteria::WildcardMatcher;
-use crate::eval::EvalSession;
+use crate::eval::{EvalSession, MAX_ARRAY_CELLS};
 use crate::value::{Array2D, EvalScalar, EvalValue, parse_scalar_text_to_number};
 
 pub fn try_eval_eager(
@@ -22,6 +24,8 @@ pub fn try_eval_eager(
     match upper_name {
         "TEXTSPLIT" => Some(fn_textsplit(session, args)),
         "TEXTJOIN" => Some(fn_textjoin(session, args)),
+        "SPLIT" => Some(fn_split(session, args)),
+        "JOIN" => Some(fn_join(session, args)),
         "TEXTBEFORE" => Some(fn_text_before_or_after(session, args, true)),
         "TEXTAFTER" => Some(fn_text_before_or_after(session, args, false)),
         "CONCAT" => Some(fn_concat(session, args, true)),
@@ -53,6 +57,7 @@ pub fn try_eval_eager(
         "VALUETOTEXT" => Some(fn_valuetotext(session, args)),
         "ARRAYTOTEXT" => Some(fn_arraytotext(session, args)),
         "REGEXTEST" => Some(fn_regextest(session, args)),
+        "REGEXMATCH" => Some(fn_regexmatch(session, args)),
         "REGEXEXTRACT" => Some(fn_regexextract(session, args)),
         "REGEXREPLACE" => Some(fn_regexreplace(session, args)),
         _ => None,
@@ -125,7 +130,7 @@ fn matches_prefix(hay: &str, needle: &str, case_insensitive: bool) -> bool {
         return hay.starts_with(needle);
     }
     if hay.is_ascii() && needle.is_ascii() {
-        return hay.len() >= needle.len() && hay[..needle.len()].eq_ignore_ascii_case(needle);
+        return starts_with_ascii_ignore_case(hay, needle);
     }
     let mut h_folded = hay.chars().flat_map(char::to_lowercase);
     for nc in needle.chars().flat_map(char::to_lowercase) {
@@ -301,6 +306,121 @@ fn fn_textjoin(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     EvalValue::text(out)
 }
 
+/// Google Sheets `SPLIT(text, delimiter, [split_by_each], [remove_empty_text])`:
+/// Horizontal dynamic-array split. `split_by_each` defaults to `TRUE` (split by any char in `delimiter`),
+/// `FALSE` splits by the whole `delimiter` string; `remove_empty_text` defaults to `TRUE`.
+/// Returns `#VALUE!` when `delimiter` is empty and `#CALC!` if all parts are empty and removed.
+fn fn_split(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+    if args.len() < 2 || args.len() > 4 {
+        return EvalValue::error(CellError::Value);
+    }
+    let text = match session.to_scalar(&args[0]).to_text(session.culture) {
+        Ok(s) => s,
+        Err(e) => return EvalValue::error(e),
+    };
+    let delim = match session.to_scalar(&args[1]).to_text(session.culture) {
+        Ok(s) => s,
+        Err(e) => return EvalValue::error(e),
+    };
+    if delim.is_empty() {
+        return EvalValue::error(CellError::Value);
+    }
+    let split_by_each = match args.get(2) {
+        None | Some(EvalValue::Omitted) => true,
+        Some(v) => match session.to_scalar(v).to_bool() {
+            Ok(b) => b,
+            Err(e) => return EvalValue::error(e),
+        },
+    };
+    let remove_empty = match args.get(3) {
+        None | Some(EvalValue::Omitted) => true,
+        Some(v) => match session.to_scalar(v).to_bool() {
+            Ok(b) => b,
+            Err(e) => return EvalValue::error(e),
+        },
+    };
+
+    let parts: Vec<EvalScalar> = if split_by_each {
+        let delim_chars: Vec<char> = delim.chars().collect();
+        text.split(|c| delim_chars.contains(&c))
+            .filter(|s| !remove_empty || !s.is_empty())
+            .map(EvalScalar::text)
+            .collect()
+    } else {
+        text.split(&delim)
+            .filter(|s| !remove_empty || !s.is_empty())
+            .map(EvalScalar::text)
+            .collect()
+    };
+
+    if parts.is_empty() {
+        return EvalValue::error(CellError::Calc);
+    }
+    if parts.len() > MAX_ARRAY_CELLS {
+        return EvalValue::error(CellError::Num);
+    }
+    let cols = parts.len();
+    EvalValue::Array(Array2D::new(1, cols, parts))
+}
+
+/// Google Sheets `JOIN(delimiter, value_or_array1, ...)`:
+/// Joins scalars and 2D ranges/arrays in row-major order, including empty cells as `""`
+/// and propagating errors cleanly.
+fn fn_join(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+    if args.len() < 2 {
+        return EvalValue::error(CellError::Value);
+    }
+    let culture = *session.culture;
+    let delim = match session.to_scalar(&args[0]).to_text(&culture) {
+        Ok(s) => s,
+        Err(e) => return EvalValue::error(e),
+    };
+
+    let mut out = String::new();
+    let mut first = true;
+    let mut push_piece = |piece: &str| {
+        if !first {
+            out.push_str(&delim);
+        }
+        first = false;
+        out.push_str(piece);
+    };
+
+    for arg in &args[1..] {
+        match arg {
+            EvalValue::Omitted => push_piece(""),
+            EvalValue::Callable(_) => return EvalValue::error(CellError::Calc),
+            EvalValue::Scalar(sc) => match sc.to_text(&culture) {
+                Ok(s) => push_piece(&s),
+                Err(e) => return EvalValue::error(e),
+            },
+            EvalValue::Array(arr) => {
+                for sc in &arr.values {
+                    match sc.to_text(&culture) {
+                        Ok(s) => push_piece(&s),
+                        Err(e) => return EvalValue::error(e),
+                    }
+                }
+            }
+            EvalValue::Reference(rref) => {
+                for area in &rref.areas {
+                    let arr = match session.materialize_area(area) {
+                        Ok(a) => a,
+                        Err(e) => return EvalValue::error(e),
+                    };
+                    for sc in &arr.values {
+                        match sc.to_text(&culture) {
+                            Ok(s) => push_piece(&s),
+                            Err(e) => return EvalValue::error(e),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    EvalValue::text(out)
+}
+
 fn fn_text_before_or_after(
     session: &mut EvalSession<'_>,
     args: &[EvalValue],
@@ -379,22 +499,20 @@ fn fn_text_before_or_after(
     }
 
     let target_match = if instance_num > 0 {
-        let idx = (instance_num as usize) - 1;
-        if idx < matches.len() {
-            Some(matches[idx])
-        } else if idx == matches.len() && match_end == 1 {
-            Some((text.len(), text.len()))
-        } else {
-            None
+        let idx_opt = usize::try_from(instance_num).ok().map(|u| u - 1);
+        match idx_opt {
+            Some(idx) if idx < matches.len() => Some(matches[idx]),
+            Some(idx) if idx == matches.len() && match_end == 1 => Some((text.len(), text.len())),
+            _ => None,
         }
     } else {
-        let rev_idx = (instance_num.unsigned_abs() as usize) - 1;
-        if rev_idx < matches.len() {
-            Some(matches[matches.len() - 1 - rev_idx])
-        } else if rev_idx == matches.len() && match_end == 1 {
-            Some((0, 0))
-        } else {
-            None
+        let rev_opt = usize::try_from(instance_num.unsigned_abs())
+            .ok()
+            .map(|u| u - 1);
+        match rev_opt {
+            Some(rev_idx) if rev_idx < matches.len() => Some(matches[matches.len() - 1 - rev_idx]),
+            Some(rev_idx) if rev_idx == matches.len() && match_end == 1 => Some((0, 0)),
+            _ => None,
         }
     };
 
@@ -465,7 +583,7 @@ fn fn_left_or_right(
             Err(e) => return EvalScalar::Error(e),
         };
         let n = match sc_n.to_i64_trunc(date1904) {
-            Ok(k) if k >= 0 => k as usize,
+            Ok(k) if k >= 0 => usize::try_from(k).unwrap_or(usize::MAX),
             Ok(_) => return EvalScalar::Error(CellError::Value),
             Err(e) => return EvalScalar::Error(e),
         };
@@ -482,11 +600,7 @@ fn fn_left_or_right(
             // Safe UTF-8 boundary clamp for `*B` variants
             let take = n.min(s.len());
             if is_left {
-                let mut end = take;
-                while end > 0 && !s.is_char_boundary(end) {
-                    end -= 1;
-                }
-                EvalScalar::text(&s[..end])
+                EvalScalar::text(prefix_at_most_bytes(&s, take))
             } else {
                 let mut start = s.len() - take;
                 while start < s.len() && !s.is_char_boundary(start) {
@@ -498,44 +612,97 @@ fn fn_left_or_right(
     })
 }
 
-fn fn_mid(session: &mut EvalSession<'_>, args: &[EvalValue], byte_mode: bool) -> EvalValue {
-    if args.len() != 3 {
-        return EvalValue::error(CellError::Value);
-    }
-    let date1904 = session.date1904();
-    let s = match session.to_scalar(&args[0]).to_text(session.culture) {
+fn eval_mid_scalar(
+    sc_text: &EvalScalar,
+    sc_start: &EvalScalar,
+    sc_len: &EvalScalar,
+    byte_mode: bool,
+    culture: &NumberCulture,
+    date1904: bool,
+) -> EvalScalar {
+    let s = match sc_text.to_text(culture) {
         Ok(t) => t,
-        Err(e) => return EvalValue::error(e),
+        Err(e) => return EvalScalar::Error(e),
     };
-    let start_1 = match session.to_scalar(&args[1]).to_i64_trunc(date1904) {
-        Ok(st) if st >= 1 => st as usize,
-        Ok(_) => return EvalValue::error(CellError::Value),
-        Err(e) => return EvalValue::error(e),
+    let start_1 = match sc_start.to_i64_trunc(date1904) {
+        Ok(st) if st >= 1 => usize::try_from(st).unwrap_or(usize::MAX),
+        Ok(_) => return EvalScalar::Error(CellError::Value),
+        Err(e) => return EvalScalar::Error(e),
     };
-    let num_chars = match session.to_scalar(&args[2]).to_i64_trunc(date1904) {
-        Ok(nc) if nc >= 0 => nc as usize,
-        Ok(_) => return EvalValue::error(CellError::Value),
-        Err(e) => return EvalValue::error(e),
+    let num_chars = match sc_len.to_i64_trunc(date1904) {
+        Ok(nc) if nc >= 0 => usize::try_from(nc).unwrap_or(usize::MAX),
+        Ok(_) => return EvalScalar::Error(CellError::Value),
+        Err(e) => return EvalScalar::Error(e),
     };
 
     if !byte_mode {
         let chars: Vec<char> = s.chars().collect();
         let st = start_1 - 1;
         if st >= chars.len() || num_chars == 0 {
-            return EvalValue::text("");
+            return EvalScalar::text("");
         }
-        let end = (st + num_chars).min(chars.len());
-        EvalValue::text(chars[st..end].iter().collect::<String>())
+        let end = st.saturating_add(num_chars).min(chars.len());
+        EvalScalar::text(chars[st..end].iter().collect::<String>())
     } else {
         let mut st = (start_1 - 1).min(s.len());
         while st < s.len() && !s.is_char_boundary(st) {
             st += 1;
         }
-        let mut end = (st + num_chars).min(s.len());
+        let mut end = st.saturating_add(num_chars).min(s.len());
         while end > st && !s.is_char_boundary(end) {
             end -= 1;
         }
-        EvalValue::text(&s[st..end])
+        EvalScalar::text(&s[st..end])
+    }
+}
+
+fn fn_mid(session: &mut EvalSession<'_>, args: &[EvalValue], byte_mode: bool) -> EvalValue {
+    if args.len() != 3 {
+        return EvalValue::error(CellError::Value);
+    }
+    let date1904 = session.date1904();
+    let culture = *session.culture;
+    if let (Some(s0), Some(s1), Some(s2)) = (
+        session.try_as_fast_scalar(&args[0]),
+        session.try_as_fast_scalar(&args[1]),
+        session.try_as_fast_scalar(&args[2]),
+    ) {
+        return EvalValue::Scalar(eval_mid_scalar(&s0, &s1, &s2, byte_mode, &culture, date1904));
+    }
+    let a0 = match session.to_array(&args[0]) {
+        Ok(a) => a,
+        Err(e) => return EvalValue::error(e),
+    };
+    let a1 = match session.to_array(&args[1]) {
+        Ok(a) => a,
+        Err(e) => return EvalValue::error(e),
+    };
+    let a2 = match session.to_array(&args[2]) {
+        Ok(a) => a,
+        Err(e) => return EvalValue::error(e),
+    };
+    let rows = a0.rows.max(a1.rows).max(a2.rows);
+    let cols = a0.cols.max(a1.cols).max(a2.cols);
+    let Some(total) = rows.checked_mul(cols).filter(|&t| t <= MAX_ARRAY_CELLS) else {
+        return EvalValue::error(CellError::Num);
+    };
+    let mut values = Vec::with_capacity(total);
+    for r in 0..rows {
+        for c in 0..cols {
+            values.push(eval_mid_scalar(
+                &a0.get_broadcast(r, c),
+                &a1.get_broadcast(r, c),
+                &a2.get_broadcast(r, c),
+                byte_mode,
+                &culture,
+                date1904,
+            ));
+        }
+    }
+    if rows == 1 && cols == 1 {
+        EvalValue::Scalar(values.pop().unwrap())
+    } else {
+        EvalValue::Array(Array2D::new(rows, cols, values))
     }
 }
 
@@ -603,38 +770,41 @@ fn fn_clean(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     })
 }
 
-fn fn_substitute(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
-    if args.len() < 3 || args.len() > 4 {
-        return EvalValue::error(CellError::Value);
-    }
-    let date1904 = session.date1904();
-    let text = match session.to_scalar(&args[0]).to_text(session.culture) {
+fn eval_substitute_scalar(
+    sc_text: &EvalScalar,
+    sc_old: &EvalScalar,
+    sc_new: &EvalScalar,
+    sc_inst: Option<&EvalScalar>,
+    culture: &NumberCulture,
+    date1904: bool,
+) -> EvalScalar {
+    let text = match sc_text.to_text(culture) {
         Ok(s) => s,
-        Err(e) => return EvalValue::error(e),
+        Err(e) => return EvalScalar::Error(e),
     };
-    let old_text = match session.to_scalar(&args[1]).to_text(session.culture) {
+    let old_text = match sc_old.to_text(culture) {
         Ok(s) => s,
-        Err(e) => return EvalValue::error(e),
+        Err(e) => return EvalScalar::Error(e),
     };
-    let new_text = match session.to_scalar(&args[2]).to_text(session.culture) {
+    let new_text = match sc_new.to_text(culture) {
         Ok(s) => s,
-        Err(e) => return EvalValue::error(e),
+        Err(e) => return EvalScalar::Error(e),
     };
-    let inst_opt = match args.get(3) {
-        None | Some(EvalValue::Omitted) => None,
-        Some(v) => match session.to_scalar(v).to_i64_trunc(date1904) {
-            Ok(i) if i >= 1 => Some(i as usize),
-            Ok(_) => return EvalValue::error(CellError::Value),
-            Err(e) => return EvalValue::error(e),
+    let inst_opt = match sc_inst {
+        None => None,
+        Some(v) => match v.to_i64_trunc(date1904) {
+            Ok(i) if i >= 1 => Some(usize::try_from(i).unwrap_or(usize::MAX)),
+            Ok(_) => return EvalScalar::Error(CellError::Value),
+            Err(e) => return EvalScalar::Error(e),
         },
     };
 
     if old_text.is_empty() {
-        return EvalValue::text(text);
+        return EvalScalar::text(text);
     }
 
     match inst_opt {
-        None => EvalValue::text(text.replace(&old_text, &new_text)),
+        None => EvalScalar::text(text.replace(&old_text, &new_text)),
         Some(target_inst) => {
             let mut out = String::with_capacity(text.len());
             let mut rest = text.as_str();
@@ -645,15 +815,138 @@ fn fn_substitute(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue
                     out.push_str(&rest[..pos]);
                     out.push_str(&new_text);
                     out.push_str(&rest[pos + old_text.len()..]);
-                    return EvalValue::text(out);
+                    return EvalScalar::text(out);
                 }
                 out.push_str(&rest[..pos + old_text.len()]);
                 rest = &rest[pos + old_text.len()..];
             }
             out.push_str(rest);
-            EvalValue::text(out)
+            EvalScalar::text(out)
         }
     }
+}
+
+fn fn_substitute(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+    if args.len() < 3 || args.len() > 4 {
+        return EvalValue::error(CellError::Value);
+    }
+    let date1904 = session.date1904();
+    let culture = *session.culture;
+    let inst_arg = args.get(3).filter(|v| !v.is_omitted());
+    if let (Some(s0), Some(s1), Some(s2)) = (
+        session.try_as_fast_scalar(&args[0]),
+        session.try_as_fast_scalar(&args[1]),
+        session.try_as_fast_scalar(&args[2]),
+    ) {
+        match inst_arg {
+            None => {
+                return EvalValue::Scalar(eval_substitute_scalar(
+                    &s0, &s1, &s2, None, &culture, date1904,
+                ));
+            }
+            Some(v) => {
+                if let Some(s3) = session.try_as_fast_scalar(v) {
+                    return EvalValue::Scalar(eval_substitute_scalar(
+                        &s0,
+                        &s1,
+                        &s2,
+                        Some(&s3),
+                        &culture,
+                        date1904,
+                    ));
+                }
+            }
+        }
+    }
+
+    let a0 = match session.to_array(&args[0]) {
+        Ok(a) => a,
+        Err(e) => return EvalValue::error(e),
+    };
+    let a1 = match session.to_array(&args[1]) {
+        Ok(a) => a,
+        Err(e) => return EvalValue::error(e),
+    };
+    let a2 = match session.to_array(&args[2]) {
+        Ok(a) => a,
+        Err(e) => return EvalValue::error(e),
+    };
+    let a3 = match inst_arg {
+        None => None,
+        Some(v) => match session.to_array(v) {
+            Ok(a) => Some(a),
+            Err(e) => return EvalValue::error(e),
+        },
+    };
+    let rows = a0
+        .rows
+        .max(a1.rows)
+        .max(a2.rows)
+        .max(a3.as_ref().map_or(1, |a| a.rows));
+    let cols = a0
+        .cols
+        .max(a1.cols)
+        .max(a2.cols)
+        .max(a3.as_ref().map_or(1, |a| a.cols));
+    let Some(total) = rows.checked_mul(cols).filter(|&t| t <= MAX_ARRAY_CELLS) else {
+        return EvalValue::error(CellError::Num);
+    };
+    let mut values = Vec::with_capacity(total);
+    for r in 0..rows {
+        for c in 0..cols {
+            let inst_sc = a3.as_ref().map(|a| a.get_broadcast(r, c));
+            values.push(eval_substitute_scalar(
+                &a0.get_broadcast(r, c),
+                &a1.get_broadcast(r, c),
+                &a2.get_broadcast(r, c),
+                inst_sc.as_ref(),
+                &culture,
+                date1904,
+            ));
+        }
+    }
+    if rows == 1 && cols == 1 {
+        EvalValue::Scalar(values.pop().unwrap())
+    } else {
+        EvalValue::Array(Array2D::new(rows, cols, values))
+    }
+}
+
+fn eval_replace_scalar(
+    sc_old: &EvalScalar,
+    sc_start: &EvalScalar,
+    sc_num: &EvalScalar,
+    sc_new: &EvalScalar,
+    culture: &NumberCulture,
+    date1904: bool,
+) -> EvalScalar {
+    let old_text = match sc_old.to_text(culture) {
+        Ok(s) => s,
+        Err(e) => return EvalScalar::Error(e),
+    };
+    let start_1 = match sc_start.to_i64_trunc(date1904) {
+        Ok(st) if st >= 1 => usize::try_from(st).unwrap_or(usize::MAX),
+        Ok(_) => return EvalScalar::Error(CellError::Value),
+        Err(e) => return EvalScalar::Error(e),
+    };
+    let num_chars = match sc_num.to_i64_trunc(date1904) {
+        Ok(nc) if nc >= 0 => usize::try_from(nc).unwrap_or(usize::MAX),
+        Ok(_) => return EvalScalar::Error(CellError::Value),
+        Err(e) => return EvalScalar::Error(e),
+    };
+    let new_text = match sc_new.to_text(culture) {
+        Ok(s) => s,
+        Err(e) => return EvalScalar::Error(e),
+    };
+
+    let chars: Vec<char> = old_text.chars().collect();
+    let st = (start_1 - 1).min(chars.len());
+    let end = st.saturating_add(num_chars).min(chars.len());
+    let mut out = String::with_capacity(old_text.len() + new_text.len());
+    out.extend(&chars[..st]);
+    out.push_str(&new_text);
+    out.extend(&chars[end..]);
+    EvalScalar::text(out)
 }
 
 fn fn_replace(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
@@ -661,33 +954,120 @@ fn fn_replace(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         return EvalValue::error(CellError::Value);
     }
     let date1904 = session.date1904();
-    let old_text = match session.to_scalar(&args[0]).to_text(session.culture) {
+    let culture = *session.culture;
+    if let (Some(s0), Some(s1), Some(s2), Some(s3)) = (
+        session.try_as_fast_scalar(&args[0]),
+        session.try_as_fast_scalar(&args[1]),
+        session.try_as_fast_scalar(&args[2]),
+        session.try_as_fast_scalar(&args[3]),
+    ) {
+        return EvalValue::Scalar(eval_replace_scalar(
+            &s0, &s1, &s2, &s3, &culture, date1904,
+        ));
+    }
+    let a0 = match session.to_array(&args[0]) {
+        Ok(a) => a,
+        Err(e) => return EvalValue::error(e),
+    };
+    let a1 = match session.to_array(&args[1]) {
+        Ok(a) => a,
+        Err(e) => return EvalValue::error(e),
+    };
+    let a2 = match session.to_array(&args[2]) {
+        Ok(a) => a,
+        Err(e) => return EvalValue::error(e),
+    };
+    let a3 = match session.to_array(&args[3]) {
+        Ok(a) => a,
+        Err(e) => return EvalValue::error(e),
+    };
+    let rows = a0.rows.max(a1.rows).max(a2.rows).max(a3.rows);
+    let cols = a0.cols.max(a1.cols).max(a2.cols).max(a3.cols);
+    let Some(total) = rows.checked_mul(cols).filter(|&t| t <= MAX_ARRAY_CELLS) else {
+        return EvalValue::error(CellError::Num);
+    };
+    let mut values = Vec::with_capacity(total);
+    for r in 0..rows {
+        for c in 0..cols {
+            values.push(eval_replace_scalar(
+                &a0.get_broadcast(r, c),
+                &a1.get_broadcast(r, c),
+                &a2.get_broadcast(r, c),
+                &a3.get_broadcast(r, c),
+                &culture,
+                date1904,
+            ));
+        }
+    }
+    if rows == 1 && cols == 1 {
+        EvalValue::Scalar(values.pop().unwrap())
+    } else {
+        EvalValue::Array(Array2D::new(rows, cols, values))
+    }
+}
+
+fn eval_find_or_search_scalar(
+    sc_needle: &EvalScalar,
+    sc_haystack: &EvalScalar,
+    sc_start: Option<&EvalScalar>,
+    case_sensitive_no_wildcards: bool,
+    precompiled_search: Option<&WildcardMatcher>,
+    culture: &NumberCulture,
+    date1904: bool,
+) -> EvalScalar {
+    let needle = match sc_needle.to_text(culture) {
         Ok(s) => s,
-        Err(e) => return EvalValue::error(e),
+        Err(e) => return EvalScalar::Error(e),
     };
-    let start_1 = match session.to_scalar(&args[1]).to_i64_trunc(date1904) {
-        Ok(st) if st >= 1 => st as usize,
-        Ok(_) => return EvalValue::error(CellError::Value),
-        Err(e) => return EvalValue::error(e),
-    };
-    let num_chars = match session.to_scalar(&args[2]).to_i64_trunc(date1904) {
-        Ok(nc) if nc >= 0 => nc as usize,
-        Ok(_) => return EvalValue::error(CellError::Value),
-        Err(e) => return EvalValue::error(e),
-    };
-    let new_text = match session.to_scalar(&args[3]).to_text(session.culture) {
+    let haystack = match sc_haystack.to_text(culture) {
         Ok(s) => s,
-        Err(e) => return EvalValue::error(e),
+        Err(e) => return EvalScalar::Error(e),
+    };
+    let start_1 = match sc_start {
+        None => 1usize,
+        Some(v) => match v.to_i64_trunc(date1904) {
+            Ok(st) if st >= 1 => match usize::try_from(st) {
+                Ok(u) => u,
+                Err(_) => return EvalScalar::Error(CellError::Value),
+            },
+            Ok(_) => return EvalScalar::Error(CellError::Value),
+            Err(e) => return EvalScalar::Error(e),
+        },
     };
 
-    let chars: Vec<char> = old_text.chars().collect();
-    let st = (start_1 - 1).min(chars.len());
-    let end = (st + num_chars).min(chars.len());
-    let mut out = String::with_capacity(old_text.len() + new_text.len());
-    out.extend(&chars[..st]);
-    out.push_str(&new_text);
-    out.extend(&chars[end..]);
-    EvalValue::text(out)
+    let hay_chars: Vec<char> = haystack.chars().collect();
+    let start_0 = start_1 - 1;
+    if start_0 > hay_chars.len() || (start_0 == hay_chars.len() && !needle.is_empty()) {
+        return EvalScalar::Error(CellError::Value);
+    }
+
+    if case_sensitive_no_wildcards {
+        // `FIND`: exact case-sensitive substring search returning 1-based Unicode char index!
+        if needle.is_empty() {
+            return EvalScalar::Number(start_1 as f64);
+        }
+        let needle_chars: Vec<char> = needle.chars().collect();
+        if needle_chars.len() + start_0 <= hay_chars.len() {
+            for pos in start_0..=(hay_chars.len() - needle_chars.len()) {
+                if hay_chars[pos..pos + needle_chars.len()] == needle_chars[..] {
+                    return EvalScalar::Number((pos + 1) as f64);
+                }
+            }
+        }
+        EvalScalar::Error(CellError::Value)
+    } else if let Some(matcher) = precompiled_search {
+        match matcher.find_substring_char_pos(&haystack, start_0, false) {
+            Some(pos) => EvalScalar::Number((pos + 1) as f64),
+            None => EvalScalar::Error(CellError::Value),
+        }
+    } else {
+        // `SEARCH`: case-insensitive WITH Excel wildcards (`*`, `?`, `~*`, `~?`, `~~`)!
+        let matcher = WildcardMatcher::compile(&needle, false);
+        match matcher.find_substring_char_pos(&haystack, start_0, false) {
+            Some(pos) => EvalScalar::Number((pos + 1) as f64),
+            None => EvalScalar::Error(CellError::Value),
+        }
+    }
 }
 
 fn fn_find_or_search(
@@ -699,50 +1079,93 @@ fn fn_find_or_search(
         return EvalValue::error(CellError::Value);
     }
     let date1904 = session.date1904();
-    let needle = match session.to_scalar(&args[0]).to_text(session.culture) {
-        Ok(s) => s,
-        Err(e) => return EvalValue::error(e),
-    };
-    let haystack = match session.to_scalar(&args[1]).to_text(session.culture) {
-        Ok(s) => s,
-        Err(e) => return EvalValue::error(e),
-    };
-    let start_1 = match args.get(2) {
-        None | Some(EvalValue::Omitted) => 1usize,
-        Some(v) => match session.to_scalar(v).to_i64_trunc(date1904) {
-            Ok(st) if st >= 1 => st as usize,
-            Ok(_) => return EvalValue::error(CellError::Value),
-            Err(e) => return EvalValue::error(e),
-        },
-    };
-
-    let hay_chars: Vec<char> = haystack.chars().collect();
-    let start_0 = start_1 - 1;
-    if start_0 > hay_chars.len() || (start_0 == hay_chars.len() && !needle.is_empty()) {
-        return EvalValue::error(CellError::Value);
-    }
-
-    if case_sensitive_no_wildcards {
-        // `FIND`: exact case-sensitive substring search returning 1-based Unicode char index!
-        if needle.is_empty() {
-            return EvalValue::number(start_1 as f64);
-        }
-        let needle_chars: Vec<char> = needle.chars().collect();
-        if needle_chars.len() + start_0 <= hay_chars.len() {
-            for pos in start_0..=(hay_chars.len() - needle_chars.len()) {
-                if hay_chars[pos..pos + needle_chars.len()] == needle_chars[..] {
-                    return EvalValue::number((pos + 1) as f64);
+    let culture = *session.culture;
+    let start_arg = args.get(2).filter(|v| !v.is_omitted());
+    if let (Some(s0), Some(s1)) = (
+        session.try_as_fast_scalar(&args[0]),
+        session.try_as_fast_scalar(&args[1]),
+    ) {
+        match start_arg {
+            None => {
+                return EvalValue::Scalar(eval_find_or_search_scalar(
+                    &s0,
+                    &s1,
+                    None,
+                    case_sensitive_no_wildcards,
+                    None,
+                    &culture,
+                    date1904,
+                ));
+            }
+            Some(v) => {
+                if let Some(s2) = session.try_as_fast_scalar(v) {
+                    return EvalValue::Scalar(eval_find_or_search_scalar(
+                        &s0,
+                        &s1,
+                        Some(&s2),
+                        case_sensitive_no_wildcards,
+                        None,
+                        &culture,
+                        date1904,
+                    ));
                 }
             }
         }
-        EvalValue::error(CellError::Value)
+    }
+
+    let a0 = match session.to_array(&args[0]) {
+        Ok(a) => a,
+        Err(e) => return EvalValue::error(e),
+    };
+    let a1 = match session.to_array(&args[1]) {
+        Ok(a) => a,
+        Err(e) => return EvalValue::error(e),
+    };
+    let a2 = match start_arg {
+        None => None,
+        Some(v) => match session.to_array(v) {
+            Ok(a) => Some(a),
+            Err(e) => return EvalValue::error(e),
+        },
+    };
+    let precompiled = if !case_sensitive_no_wildcards && a0.is_single() {
+        a0.values[0]
+            .to_text(&culture)
+            .ok()
+            .map(|pat| WildcardMatcher::compile(&pat, false))
     } else {
-        // `SEARCH`: case-insensitive WITH Excel wildcards (`*`, `?`, `~*`, `~?`, `~~`)!
-        let matcher = WildcardMatcher::compile(&needle, false);
-        match matcher.find_substring_char_pos(&haystack, start_0, false) {
-            Some(pos) => EvalValue::number((pos + 1) as f64),
-            None => EvalValue::error(CellError::Value),
+        None
+    };
+    let rows = a0
+        .rows
+        .max(a1.rows)
+        .max(a2.as_ref().map_or(1, |a| a.rows));
+    let cols = a0
+        .cols
+        .max(a1.cols)
+        .max(a2.as_ref().map_or(1, |a| a.cols));
+    let Some(total) = rows.checked_mul(cols).filter(|&t| t <= MAX_ARRAY_CELLS) else {
+        return EvalValue::error(CellError::Num);
+    };
+    let mut values = Vec::with_capacity(total);
+    for r in 0..rows {
+        for c in 0..cols {
+            let st_sc = a2.as_ref().map(|a| a.get_broadcast(r, c));
+            values.push(eval_find_or_search_scalar(
+                &a0.get_broadcast(r, c),
+                &a1.get_broadcast(r, c),
+                st_sc.as_ref(),
+                case_sensitive_no_wildcards,
+                precompiled.as_ref(),
+                &culture,
+                date1904,
+            ));
         }
+    }
+    if rows == 1 && cols == 1 {
+        EvalValue::Scalar(values.pop().unwrap())
+    } else {
+        EvalValue::Array(Array2D::new(rows, cols, values))
     }
 }
 
@@ -814,12 +1237,16 @@ fn fn_rept(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
             Err(e) => return EvalScalar::Error(e),
         };
         let n = match sc_n.to_i64_trunc(date1904) {
-            Ok(k) if k >= 0 => k as usize,
+            Ok(k) if k >= 0 => usize::try_from(k).unwrap_or(usize::MAX),
             Ok(_) => return EvalScalar::Error(CellError::Value),
             Err(e) => return EvalScalar::Error(e),
         };
         // Excel maximum cell string length is 32,767 characters (`#VALUE!` if exceeded)
-        if s.chars().count().saturating_mul(n) > 32_767 {
+        let char_len = s.chars().count();
+        if char_len == 0 || n == 0 {
+            return EvalScalar::text("");
+        }
+        if char_len.saturating_mul(n) > 32_767 {
             return EvalScalar::Error(CellError::Value);
         }
         EvalScalar::text(s.repeat(n))
@@ -1191,14 +1618,114 @@ fn scalar_to_repr(sc: &EvalScalar, strict: bool, culture: &NumberCulture) -> Str
     }
 }
 
-fn build_excel_regex(pattern: &str, case_sensitivity: i64) -> Result<regex_lite::Regex, CellError> {
+const REGEX_LRU_CAPACITY: usize = 128;
+
+struct RegexLruCache {
+    tick: u64,
+    entries: std::collections::HashMap<(String, bool), (u64, std::sync::Arc<regex_lite::Regex>)>,
+}
+
+impl RegexLruCache {
+    fn new() -> Self {
+        Self {
+            tick: 0,
+            entries: std::collections::HashMap::with_capacity(32),
+        }
+    }
+
+    fn get_or_compile(
+        &mut self,
+        pattern: &str,
+        case_insensitive: bool,
+    ) -> Result<std::sync::Arc<regex_lite::Regex>, CellError> {
+        self.tick = self.tick.wrapping_add(1);
+        let now = self.tick;
+        if let Some((last_used, re)) = self
+            .entries
+            .get_mut(&(pattern.to_owned(), case_insensitive))
+        {
+            *last_used = now;
+            return Ok(std::sync::Arc::clone(re));
+        }
+        let compiled = RegexBuilder::new(pattern)
+            .case_insensitive(case_insensitive)
+            .build()
+            .map_err(|_| CellError::Value)?;
+        let arc = std::sync::Arc::new(compiled);
+        if self.entries.len() >= REGEX_LRU_CAPACITY {
+            if let Some(evict_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (t, _))| *t)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&evict_key);
+            }
+        }
+        self.entries
+            .insert((pattern.to_owned(), case_insensitive), (now, std::sync::Arc::clone(&arc)));
+        Ok(arc)
+    }
+}
+
+thread_local! {
+    static REGEX_CACHE: std::cell::RefCell<RegexLruCache> =
+        std::cell::RefCell::new(RegexLruCache::new());
+}
+
+pub(crate) fn compile_cached_regex(
+    pattern: &str,
+    case_insensitive: bool,
+) -> Result<std::sync::Arc<regex_lite::Regex>, CellError> {
+    REGEX_CACHE.with(|cache| cache.borrow_mut().get_or_compile(pattern, case_insensitive))
+}
+
+fn build_excel_regex(
+    pattern: &str,
+    case_sensitivity: i64,
+) -> Result<std::sync::Arc<regex_lite::Regex>, CellError> {
     if case_sensitivity != 0 && case_sensitivity != 1 {
         return Err(CellError::Value);
     }
-    RegexBuilder::new(pattern)
-        .case_insensitive(case_sensitivity == 1)
-        .build()
-        .map_err(|_| CellError::Value)
+    compile_cached_regex(pattern, case_sensitivity == 1)
+}
+
+/// Google Sheets `REGEXMATCH(text, regular_expression)`:
+/// Boolean regex match reusing the cached `Regex` LRU, array-lifted cleanly across scalar/array
+/// inputs, propagating cell errors per-element consistently with array patterns and returning
+/// `#VALUE!` on invalid regex.
+fn fn_regexmatch(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+    if args.len() != 2 {
+        return EvalValue::error(CellError::Value);
+    }
+    let culture = *session.culture;
+    if let Some(sc_pat) = session.try_as_fast_scalar(&args[1]) {
+        let compiled = sc_pat
+            .to_text(&culture)
+            .and_then(|pat| compile_cached_regex(&pat, false));
+        return session.lift_unary(&args[0], |sc| match sc.to_text(&culture) {
+            Ok(s) => match &compiled {
+                Ok(re) => EvalScalar::Bool(re.is_match(&s)),
+                Err(e) => EvalScalar::Error(*e),
+            },
+            Err(e) => EvalScalar::Error(e),
+        });
+    }
+
+    session.lift_binary(&args[0], &args[1], |sc_text, sc_pat| {
+        let text = match sc_text.to_text(&culture) {
+            Ok(s) => s,
+            Err(e) => return EvalScalar::Error(e),
+        };
+        let pat = match sc_pat.to_text(&culture) {
+            Ok(p) => p,
+            Err(e) => return EvalScalar::Error(e),
+        };
+        match compile_cached_regex(&pat, false) {
+            Ok(re) => EvalScalar::Bool(re.is_match(&text)),
+            Err(e) => EvalScalar::Error(e),
+        }
+    })
 }
 
 /// Excel 365 `REGEXTEST(text, pattern, [case_sensitivity])` (`0` = case-sensitive default, `1` = case-insensitive).
@@ -1511,11 +2038,16 @@ fn replace_nth_pcre2(re: &regex_lite::Regex, text: &str, repl: &str, occurrence:
         return text.to_string();
     }
     let target_idx_opt = if occurrence > 0 {
-        let idx = (occurrence as usize) - 1;
-        (idx < total).then_some(idx)
+        usize::try_from(occurrence)
+            .ok()
+            .map(|u| u - 1)
+            .filter(|&idx| idx < total)
     } else {
-        let rev = (occurrence.unsigned_abs() as usize) - 1;
-        (rev < total).then(|| total - 1 - rev)
+        usize::try_from(occurrence.unsigned_abs())
+            .ok()
+            .map(|u| u - 1)
+            .filter(|&rev| rev < total)
+            .map(|rev| total - 1 - rev)
     };
     let Some(target_idx) = target_idx_opt else {
         return text.to_string();

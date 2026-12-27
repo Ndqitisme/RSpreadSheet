@@ -2,6 +2,7 @@
 //! `MAP`, `REDUCE`, `SCAN`, `MAKEARRAY`, `BYROW`, `BYCOL`, `PERCENTOF`, `GROUPBY`, `PIVOTBY`).
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use rspreadsheet_locale::{NumberCulture, excel_float_eq};
@@ -10,7 +11,7 @@ use rspreadsheet_model::{CellError, SheetId};
 use crate::ast::ExprAst;
 use crate::eval::EvalSession;
 use crate::value::{
-    Array2D, EvalScalar, EvalValue, LambdaCallable, LexicalEnv, excel_scalar_eq, excel_sort_cmp,
+    Array2D, EvalScalar, EvalValue, LambdaCallable, LexicalEnv, ScalarKey, excel_sort_cmp,
 };
 
 #[inline(never)]
@@ -176,24 +177,30 @@ fn fn_makearray(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
     }
     let date1904 = session.date1904();
     let rows = match session.to_scalar(&args[0]).to_i64_trunc(date1904) {
-        Ok(r) if r >= 1 => r as usize,
-        Ok(_) => return EvalValue::error(CellError::Value),
+        Ok(r) if r < 1 => return EvalValue::error(CellError::Value),
+        Ok(r) => match usize::try_from(r) {
+            Ok(u) => u,
+            Err(_) => return EvalValue::error(CellError::Num),
+        },
         Err(e) => return EvalValue::error(e),
     };
     let cols = match session.to_scalar(&args[1]).to_i64_trunc(date1904) {
-        Ok(c) if c >= 1 => c as usize,
-        Ok(_) => return EvalValue::error(CellError::Value),
+        Ok(c) if c < 1 => return EvalValue::error(CellError::Value),
+        Ok(c) => match usize::try_from(c) {
+            Ok(u) => u,
+            Err(_) => return EvalValue::error(CellError::Num),
+        },
         Err(e) => return EvalValue::error(e),
     };
-    if rows.saturating_mul(cols) > 4_194_304 {
+    let Some(total) = rows.checked_mul(cols).filter(|&t| t <= 4_194_304) else {
         return EvalValue::error(CellError::Num);
-    }
+    };
     let callable = match extract_callable(&args[2]) {
         Ok(c) => c.clone(),
         Err(e) => return EvalValue::error(e),
     };
 
-    let mut out = Vec::with_capacity(rows * cols);
+    let mut out = Vec::with_capacity(total);
     for r in 1..=rows {
         for c in 1..=cols {
             let res = session.invoke_callable(
@@ -397,29 +404,60 @@ fn parse_sort_specs(
     let mut specs = Vec::with_capacity(arr.values.len());
     for sc in &arr.values {
         let k = sc.to_i64_trunc(date1904)?;
-        if k == 0 || (k.unsigned_abs() as usize) > max_col_1based {
+        if k == 0 {
             return Err(CellError::Value);
         }
-        let col_idx = (k.unsigned_abs() as usize) - 1;
+        let Ok(abs_k) = usize::try_from(k.unsigned_abs()) else {
+            return Err(CellError::Value);
+        };
+        if abs_k > max_col_1based {
+            return Err(CellError::Value);
+        }
+        let col_idx = abs_k - 1;
         specs.push((col_idx, k > 0));
     }
     Ok(specs)
 }
 
-fn group_key_scalar_eq(a: &EvalScalar, b: &EvalScalar) -> bool {
-    match (a, b) {
-        (EvalScalar::Empty, EvalScalar::Empty) => true,
-        (EvalScalar::Empty, _) | (_, EvalScalar::Empty) => false,
-        (EvalScalar::Error(e1), EvalScalar::Error(e2)) => e1 == e2,
-        _ => excel_scalar_eq(a, b).unwrap_or(false),
+fn intersect_sorted_indices(a: &[usize], b: &[usize]) -> Vec<usize> {
+    if a.is_empty() || b.is_empty() {
+        return Vec::new();
     }
-}
-
-fn key_tuple_eq(a: &[EvalScalar], b: &[EvalScalar]) -> bool {
-    a.len() == b.len()
-        && a.iter()
-            .zip(b.iter())
-            .all(|(x, y)| group_key_scalar_eq(x, y))
+    // Galloping binary search when one slice is much smaller than the other, else two-pointer merge.
+    let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    if small.len().saturating_mul(8) < large.len() {
+        let mut out = Vec::new();
+        let mut lo = 0usize;
+        for &x in small {
+            match large[lo..].binary_search(&x) {
+                Ok(off) => {
+                    out.push(x);
+                    lo += off + 1;
+                }
+                Err(off) => {
+                    lo += off;
+                }
+            }
+            if lo >= large.len() {
+                break;
+            }
+        }
+        return out;
+    }
+    let mut out = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            Ordering::Less => i += 1,
+            Ordering::Greater => j += 1,
+            Ordering::Equal => {
+                out.push(a[i]);
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    out
 }
 
 struct AxisTreeNode {
@@ -441,23 +479,6 @@ fn collect_col_values(
     out
 }
 
-fn intersect_sorted_indices(a: &[usize], b: &[usize]) -> Vec<usize> {
-    let mut out = Vec::new();
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < a.len() && j < b.len() {
-        match a[i].cmp(&b[j]) {
-            Ordering::Less => i += 1,
-            Ordering::Greater => j += 1,
-            Ordering::Equal => {
-                out.push(a[i]);
-                i += 1;
-                j += 1;
-            }
-        }
-    }
-    out
-}
-
 #[allow(clippy::too_many_arguments)]
 fn build_axis_tree(
     session: &mut EvalSession<'_>,
@@ -472,11 +493,15 @@ fn build_axis_tree(
     sort_specs: &[(usize, bool)],
 ) -> Vec<AxisTreeNode> {
     let mut groups: Vec<(EvalScalar, Vec<usize>)> = Vec::new();
+    let mut key_map: HashMap<ScalarKey, usize> = HashMap::new();
     for &rec_idx in indices {
         let k = &keys[rec_idx][level];
-        if let Some((_, idxs)) = groups.iter_mut().find(|(gk, _)| group_key_scalar_eq(gk, k)) {
-            idxs.push(rec_idx);
+        let sk = ScalarKey::from_scalar(k);
+        if let Some(&gi) = key_map.get(&sk) {
+            groups[gi].1.push(rec_idx);
         } else {
+            let gi = groups.len();
+            key_map.insert(sk, gi);
             groups.push((k.clone(), vec![rec_idx]));
         }
     }
@@ -835,18 +860,25 @@ fn fn_groupby(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
             val_cols: Vec<Vec<EvalScalar>>,
         }
         let mut groups: Vec<GroupBucket> = Vec::new();
+        let mut key_map: HashMap<Vec<ScalarKey>, usize> = HashMap::new();
+        let mut key_buf: Vec<ScalarKey> = Vec::with_capacity(row_fields.cols);
         for (key, vals) in row_key_records.iter().zip(&val_records) {
-            let pos = groups.iter().position(|g| key_tuple_eq(&g.key, key));
-            let bucket = match pos {
-                Some(idx) => &mut groups[idx],
-                None => {
-                    groups.push(GroupBucket {
-                        key: key.clone(),
-                        val_cols: vec![Vec::new(); values.cols],
-                    });
-                    groups.last_mut().unwrap()
-                }
+            key_buf.clear();
+            for k in key {
+                key_buf.push(ScalarKey::from_scalar(k));
+            }
+            let gi = if let Some(&idx) = key_map.get(&key_buf) {
+                idx
+            } else {
+                let idx = groups.len();
+                key_map.insert(key_buf.clone(), idx);
+                groups.push(GroupBucket {
+                    key: key.clone(),
+                    val_cols: vec![Vec::new(); values.cols],
+                });
+                idx
             };
+            let bucket = &mut groups[gi];
             for (vc, bcol) in bucket.val_cols.iter_mut().enumerate().take(values.cols) {
                 bcol.push(vals[vc].clone());
             }
@@ -1204,8 +1236,29 @@ fn fn_pivotby(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         out_matrix.push(vhdr);
     }
 
+    // Pre-index leaf-to-leaf `(row_slot_idx, col_slot_idx) -> Vec<rec_idx>` in O(N) instead of
+    // running `intersect_sorted_indices` across O(R * C * N) cells!
+    let mut rec_to_row_leaf: Vec<Option<usize>> = vec![None; val_records.len()];
+    for (r_idx, rslot) in row_slots.iter().enumerate() {
+        if let PivotAxisSlot::Leaf { records, .. } = rslot {
+            for &rec in records {
+                rec_to_row_leaf[rec] = Some(r_idx);
+            }
+        }
+    }
+    let mut leaf_cell_records: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
+    for (c_idx, cslot) in col_slots.iter().enumerate() {
+        if let PivotAxisSlot::Leaf { records, .. } = cslot {
+            for &rec in records {
+                if let Some(r_idx) = rec_to_row_leaf[rec] {
+                    leaf_cell_records.entry((r_idx, c_idx)).or_default().push(rec);
+                }
+            }
+        }
+    }
+
     // 2. Build each row (grand total, row subtotals, and row leaves).
-    for rslot in &row_slots {
+    for (r_idx, rslot) in row_slots.iter().enumerate() {
         let mut prow = vec![EvalScalar::text(""); total_out_cols];
         match rslot {
             PivotAxisSlot::GrandTotal => {
@@ -1228,13 +1281,20 @@ fn fn_pivotby(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         let r_parent = rslot.parent_records(&all_indices);
 
         let mut write_slot = row_fields.cols;
-        for cslot in &col_slots {
+        for (c_idx, cslot) in col_slots.iter().enumerate() {
             let c_recs = cslot.records(&all_indices);
-            let cell_idxs = match (rslot, cslot) {
-                (PivotAxisSlot::GrandTotal, PivotAxisSlot::GrandTotal) => all_indices.clone(),
-                (PivotAxisSlot::GrandTotal, _) => c_recs.to_vec(),
-                (_, PivotAxisSlot::GrandTotal) => r_recs.to_vec(),
-                _ => intersect_sorted_indices(r_recs, c_recs),
+            let cell_idxs_owned: Option<Vec<usize>>;
+            let cell_idxs: &[usize] = match (rslot, cslot) {
+                (PivotAxisSlot::GrandTotal, PivotAxisSlot::GrandTotal) => &all_indices,
+                (PivotAxisSlot::GrandTotal, _) => c_recs,
+                (_, PivotAxisSlot::GrandTotal) => r_recs,
+                (PivotAxisSlot::Leaf { .. }, PivotAxisSlot::Leaf { .. }) => leaf_cell_records
+                    .get(&(r_idx, c_idx))
+                    .map_or(&[], Vec::as_slice),
+                _ => {
+                    cell_idxs_owned = Some(intersect_sorted_indices(r_recs, c_recs));
+                    cell_idxs_owned.as_deref().unwrap()
+                }
             };
             if !cell_idxs.is_empty() {
                 let c_parent = cslot.parent_records(&all_indices);
@@ -1259,7 +1319,7 @@ fn fn_pivotby(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
                     _ => denom_idxs_owned.as_deref().unwrap_or(&all_indices),
                 };
                 for vc in 0..values.cols {
-                    let subset = collect_col_values(&val_records, &cell_idxs, vc);
+                    let subset = collect_col_values(&val_records, cell_idxs, vc);
                     let denom_owned;
                     let denom = if relative_to == 2
                         || (relative_to == 0 && matches!(cslot, PivotAxisSlot::GrandTotal))

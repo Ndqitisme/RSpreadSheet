@@ -201,12 +201,40 @@ fn fn_iferror_eager(session: &mut EvalSession<'_>, args: &[EvalValue], na_only: 
     }
 }
 
+fn is_multi_eval_value(v: &EvalValue) -> bool {
+    match v {
+        EvalValue::Array(arr) => !arr.is_single(),
+        EvalValue::Reference(rref) => {
+            rref.areas.len() == 1 && !rref.areas[0].rect.is_single_cell()
+        }
+        _ => false,
+    }
+}
+
 fn fn_ifs_eager(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if args.len() < 2 || args.len() % 2 != 0 {
         return EvalValue::error(CellError::Value);
     }
     let mut i = 0usize;
     while i < args.len() {
+        if is_multi_eval_value(&args[i]) {
+            let first_cond = match session.to_array(&args[i]) {
+                Ok(a) => a,
+                Err(e) => return EvalValue::error(e),
+            };
+            let tail: Vec<EvalValue> = args[i + 1..]
+                .iter()
+                .enumerate()
+                .map(|(offset, v)| {
+                    if offset % 2 == 0 {
+                        coerce_omitted_zero(v.clone())
+                    } else {
+                        v.clone()
+                    }
+                })
+                .collect();
+            return session.combine_multi_ifs(first_cond, &tail);
+        }
         match session.to_scalar(&args[i]).to_bool() {
             Ok(true) => return coerce_omitted_zero(args[i + 1].clone()),
             Ok(false) => i += 2,
@@ -220,18 +248,61 @@ fn fn_switch_eager(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalVal
     if args.len() < 3 {
         return EvalValue::error(CellError::Value);
     }
-    let target_sc = session.to_scalar(&args[0]);
-    if let Some(e) = target_sc.as_error() {
-        return EvalValue::error(e);
-    }
     let has_default = (args.len() - 1) % 2 == 1;
     let pairs_end = if has_default {
         args.len() - 1
     } else {
         args.len()
     };
+    if is_multi_eval_value(&args[0]) {
+        let target_arr = match session.to_array(&args[0]) {
+            Ok(a) => a,
+            Err(e) => return EvalValue::error(e),
+        };
+        let tail: Vec<EvalValue> = args[1..]
+            .iter()
+            .enumerate()
+            .map(|(offset, v)| {
+                let abs_idx = offset + 1;
+                let is_result_slot =
+                    (abs_idx < pairs_end && abs_idx % 2 == 0) || (has_default && abs_idx == pairs_end);
+                if is_result_slot {
+                    coerce_omitted_zero(v.clone())
+                } else {
+                    v.clone()
+                }
+            })
+            .collect();
+        return session.combine_multi_switch(target_arr, None, &tail);
+    }
+
+    let target_sc = session.to_scalar(&args[0]);
+    if let Some(e) = target_sc.as_error() {
+        return EvalValue::error(e);
+    }
     let mut idx = 1usize;
     while idx < pairs_end {
+        if is_multi_eval_value(&args[idx]) {
+            let case_arr = match session.to_array(&args[idx]) {
+                Ok(a) => a,
+                Err(e) => return EvalValue::error(e),
+            };
+            let tail: Vec<EvalValue> = args[idx + 1..]
+                .iter()
+                .enumerate()
+                .map(|(offset, v)| {
+                    let abs_idx = idx + 1 + offset;
+                    let is_result_slot = (abs_idx < pairs_end && abs_idx % 2 == 0)
+                        || (has_default && abs_idx == pairs_end);
+                    if is_result_slot {
+                        coerce_omitted_zero(v.clone())
+                    } else {
+                        v.clone()
+                    }
+                })
+                .collect();
+            return session.combine_multi_switch(Array2D::single(target_sc), Some(case_arr), &tail);
+        }
         let case_sc = session.to_scalar(&args[idx]);
         match excel_scalar_eq(&target_sc, &case_sc) {
             Ok(true) => return coerce_omitted_zero(args[idx + 1].clone()),
@@ -267,7 +338,11 @@ fn fn_isformula_eager(session: &EvalSession<'_>, args: &[EvalValue]) -> EvalValu
         };
         let rows = rect.row_span() as usize;
         let cols = rect.col_span() as usize;
-        let mut out = Vec::with_capacity(rows * cols);
+        const MAX_ARRAY_CELLS: usize = 4_194_304;
+        let Some(total) = rows.checked_mul(cols).filter(|&t| t <= MAX_ARRAY_CELLS) else {
+            return EvalValue::error(CellError::Num);
+        };
+        let mut out = Vec::with_capacity(total);
         for r in 0..rows {
             for c in 0..cols {
                 let has = session
@@ -403,42 +478,43 @@ fn fn_and_or_xor(session: &mut EvalSession<'_>, args: &[EvalValue], mode: LogicF
                     }
                     if flags.check_overlay {
                         if let Some(sid) = flags.local_sheet {
-                            for (&coord, ov) in session.overlay_values {
-                                if coord.sheet == sid {
+                            let mut ov_err: Option<CellError> = None;
+                            session.for_each_overlay_in_rect(
+                                sid,
+                                sheet,
+                                area.rect,
+                                |coord, _vr, _vc, ov| {
+                                    if ov_err.is_some() {
+                                        return;
+                                    }
                                     let underlying = sheet.get_cell(coord.row, coord.col);
                                     if underlying.value.is_empty()
                                         && underlying.formula.is_none()
                                         && !underlying.has_extra
                                     {
-                                        if let (Some(vr), Some(vc)) = (
-                                            sheet.rows.index_of(coord.row),
-                                            sheet.cols.index_of(coord.col),
-                                        ) {
-                                            if area.rect.contains(vr, vc) {
-                                                match ov {
-                                                    EvalScalar::Error(e) => {
-                                                        return EvalValue::error(*e);
-                                                    }
-                                                    EvalScalar::Bool(b) => {
-                                                        saw_any = true;
-                                                        apply_logic_step(&mut acc, *b, mode);
-                                                    }
-                                                    EvalScalar::Number(n) => {
-                                                        saw_any = true;
-                                                        apply_logic_step(
-                                                            &mut acc,
-                                                            !rspreadsheet_locale::excel_float_eq(
-                                                                *n, 0.0,
-                                                            ),
-                                                            mode,
-                                                        );
-                                                    }
-                                                    EvalScalar::Empty | EvalScalar::Text(_) => {}
-                                                }
+                                        match ov {
+                                            EvalScalar::Error(e) => {
+                                                ov_err = Some(*e);
                                             }
+                                            EvalScalar::Bool(b) => {
+                                                saw_any = true;
+                                                apply_logic_step(&mut acc, *b, mode);
+                                            }
+                                            EvalScalar::Number(n) => {
+                                                saw_any = true;
+                                                apply_logic_step(
+                                                    &mut acc,
+                                                    !rspreadsheet_locale::excel_float_eq(*n, 0.0),
+                                                    mode,
+                                                );
+                                            }
+                                            EvalScalar::Empty | EvalScalar::Text(_) => {}
                                         }
                                     }
-                                }
+                                },
+                            );
+                            if let Some(e) = ov_err {
+                                return EvalValue::error(e);
                             }
                         }
                     }

@@ -1,4 +1,4 @@
-//! Module 6: Math, Trigonometry, Matrix, Bitwise, Combinatorics & Statistical Functions (133 functions).
+//! Module 6: Math, Trigonometry, Matrix, Bitwise, Combinatorics & Statistical Functions (137 functions).
 
 use std::cmp::Ordering;
 use std::f64::consts::PI;
@@ -10,8 +10,8 @@ use rspreadsheet_model::{CellError, FormulaId};
 
 use crate::ast::{BuiltinOrLambda, ExprAst};
 use crate::criteria::CompiledCriteria;
-use crate::eval::EvalSession;
-use crate::value::{Array2D, EvalScalar, EvalValue, ResolvedArea, SheetTarget};
+use crate::eval::{EvalSession, MAX_ARRAY_CELLS};
+use crate::value::{Array2D, EvalScalar, EvalValue, ResolvedArea, ScalarKey, SheetTarget};
 
 pub fn try_eval_eager(
     session: &mut EvalSession<'_>,
@@ -36,6 +36,8 @@ pub fn try_eval_eager(
         // Conditional Aggregations (`*IF` / `*IFS`)
         "COUNTIF" => Some(fn_countif(session, args)),
         "COUNTIFS" => Some(fn_countifs(session, args)),
+        "COUNTUNIQUE" => Some(fn_countunique(session, args)),
+        "COUNTUNIQUEIFS" => Some(fn_countuniqueifs(session, args)),
         "SUMIF" => Some(fn_sumif_or_averageif(session, args, false)),
         "AVERAGEIF" => Some(fn_sumif_or_averageif(session, args, true)),
         "SUMIFS" => Some(fn_multi_ifs(session, args, IfsOp::Sum)),
@@ -55,6 +57,8 @@ pub fn try_eval_eager(
         // Order Statistics & Dispersions
         "MEDIAN" => Some(fn_median(session, args)),
         "MODE" | "MODE.SNGL" => Some(fn_mode_sngl(session, args)),
+        "MODE.MULT" => Some(fn_mode_mult(session, args)),
+        "FREQUENCY" => Some(fn_frequency(session, args)),
         "LARGE" => Some(fn_large_or_small(session, args, true)),
         "SMALL" => Some(fn_large_or_small(session, args, false)),
         "PERCENTILE" | "PERCENTILE.INC" => Some(fn_percentile(session, args, false)),
@@ -446,15 +450,13 @@ where
 ///   in which case `Bool(true)=1`, `Bool(false)=0`, `Text=0`, while `Empty` is always skipped!).
 /// - Any `Error` encountered immediately aborts and returns `Err(e)`.
 /// - Uses zero-allocation `SheetStore::for_each_cell_in_visual_rect` on `Reference`s!
-fn for_each_numeric_arg<F>(
+#[inline(never)]
+fn for_each_numeric_arg(
     session: &mut EvalSession<'_>,
     args: &[EvalValue],
     include_a_types: bool,
-    mut visit: F,
-) -> Result<(), CellError>
-where
-    F: FnMut(f64),
-{
+    visit: &mut dyn FnMut(f64),
+) -> Result<(), CellError> {
     let date1904 = session.date1904();
     for arg in args {
         match arg {
@@ -480,7 +482,15 @@ where
             }
             EvalValue::Reference(rref) => {
                 for area in &rref.areas {
-                    visit_area_numbers(session, area, include_a_types, SkippedRows::None, false, false, &mut visit)?;
+                    visit_area_numbers(
+                        session,
+                        area,
+                        include_a_types,
+                        SkippedRows::None,
+                        false,
+                        false,
+                        visit,
+                    )?;
                 }
             }
         }
@@ -512,18 +522,16 @@ impl SkippedRows {
     }
 }
 
-fn visit_area_numbers<F>(
+#[inline(never)]
+fn visit_area_numbers(
     session: &mut EvalSession<'_>,
     area: &ResolvedArea,
     include_a_types: bool,
     skipped_rows: SkippedRows,
     skip_nested_subtotals: bool,
     ignore_errors: bool,
-    visit: &mut F,
-) -> Result<(), CellError>
-where
-    F: FnMut(f64),
-{
+    visit: &mut dyn FnMut(f64),
+) -> Result<(), CellError> {
     let Some((sheet, _strings)) = session.resolve_target_sheet(&area.target) else {
         return Err(CellError::Ref);
     };
@@ -632,46 +640,43 @@ where
 
     if flags.check_overlay {
         if let Some(sid) = flags.local_sheet {
-            for (&coord, ov) in session.overlay_values {
-                if coord.sheet == sid {
-                    let underlying = sheet.get_cell(coord.row, coord.col);
-                    if underlying.value.is_empty()
-                        && underlying.formula.is_none()
-                        && !underlying.has_extra
-                    {
-                        if let (Some(vr), Some(vc)) =
-                            (sheet.rows.index_of(coord.row), sheet.cols.index_of(coord.col))
-                        {
-                            if area.rect.contains(vr, vc) {
-                                if skipped_rows.skips(sheet, coord.row) {
-                                    continue;
-                                }
-                                if skip_nested_subtotals {
-                                    if let Some(fid) =
-                                        session.formula_id_at_visual(&area.target, vr, vc)
-                                    {
-                                        if formula_contains_subtotal_or_aggregate(session, fid) {
-                                            continue;
-                                        }
-                                    }
-                                }
-                                match ov {
-                                    EvalScalar::Error(e) => {
-                                        if !ignore_errors {
-                                            return Err(*e);
-                                        }
-                                    }
-                                    EvalScalar::Number(n) => visit(*n),
-                                    EvalScalar::Bool(b) if include_a_types => {
-                                        visit(if *b { 1.0 } else { 0.0 });
-                                    }
-                                    EvalScalar::Text(_) if include_a_types => visit(0.0),
-                                    _ => {}
-                                }
+            let mut ov_err: Option<CellError> = None;
+            session.for_each_overlay_in_rect(sid, sheet, area.rect, |coord, vr, vc, ov| {
+                if ov_err.is_some() {
+                    return;
+                }
+                let underlying = sheet.get_cell(coord.row, coord.col);
+                if underlying.value.is_empty()
+                    && underlying.formula.is_none()
+                    && !underlying.has_extra
+                {
+                    if skipped_rows.skips(sheet, coord.row) {
+                        return;
+                    }
+                    if skip_nested_subtotals {
+                        if let Some(fid) = session.formula_id_at_visual(&area.target, vr, vc) {
+                            if formula_contains_subtotal_or_aggregate(session, fid) {
+                                return;
                             }
                         }
                     }
+                    match ov {
+                        EvalScalar::Error(e) => {
+                            if !ignore_errors {
+                                ov_err = Some(*e);
+                            }
+                        }
+                        EvalScalar::Number(n) => visit(*n),
+                        EvalScalar::Bool(b) if include_a_types => {
+                            visit(if *b { 1.0 } else { 0.0 });
+                        }
+                        EvalScalar::Text(_) if include_a_types => visit(0.0),
+                        _ => {}
+                    }
                 }
+            });
+            if let Some(e) = ov_err {
+                return Err(e);
             }
         }
     }
@@ -716,7 +721,178 @@ pub(crate) fn ast_calls_subtotal_or_aggregate(root: &ExprAst) -> bool {
 
 fn collect_numbers_vec(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Result<Vec<f64>, CellError> {
     let mut nums = Vec::new();
-    for_each_numeric_arg(session, args, false, |n| nums.push(n))?;
+    for_each_numeric_arg(session, args, false, &mut |n| nums.push(n))?;
+    Ok(nums)
+}
+
+/// Visits numeric values inside `area` in deterministic strict row-major `(visual_row, visual_col)`
+/// order even when overlay/spill-ghost values intersect `area.rect`.
+///
+/// When no overlays intersect `area.rect`, delegates directly to the zero-allocation
+/// [`visit_area_numbers`] fast path (which already emits in strict row-major order).
+#[inline(never)]
+fn visit_area_numbers_row_major(
+    session: &mut EvalSession<'_>,
+    area: &ResolvedArea,
+    skipped_rows: SkippedRows,
+    skip_nested_subtotals: bool,
+    ignore_errors: bool,
+    visit: &mut dyn FnMut(f64),
+) -> Result<(), CellError> {
+    let Some((sheet, _strings)) = session.resolve_target_sheet(&area.target) else {
+        return Err(CellError::Ref);
+    };
+    let flags = session.area_scan_flags(&area.target, sheet, area.rect);
+    if !flags.check_overlay {
+        return visit_area_numbers(
+            session,
+            area,
+            false,
+            skipped_rows,
+            skip_nested_subtotals,
+            ignore_errors,
+            visit,
+        );
+    }
+
+    let mut items: Vec<(u32, u32, Result<f64, CellError>)> = Vec::new();
+    let mut cycle_hit: Option<rspreadsheet_model::CellCoord> = None;
+
+    session.for_each_sheet_cell_in_rect(sheet, area.rect, |vr, vc, rid, cid, view| {
+        if skipped_rows.skips(sheet, rid) {
+            return;
+        }
+        if skip_nested_subtotals {
+            let fid_opt = view.formula.or_else(|| {
+                flags
+                    .local_sheet
+                    .and_then(|sid| session.graph.formula_id_at((sid, rid, cid)))
+            });
+            if let Some(fid) = fid_opt {
+                if formula_contains_subtotal_or_aggregate(session, fid) {
+                    return;
+                }
+            }
+        }
+        if let Some(sid) = flags.local_sheet {
+            let coord = rspreadsheet_model::CellCoord::new(sid, rid, cid);
+            if flags.check_active && session.active_cells.contains(&coord) {
+                if cycle_hit.is_none() {
+                    cycle_hit = Some(coord);
+                }
+                if !ignore_errors {
+                    items.push((vr, vc, Err(CellError::Calc)));
+                }
+                return;
+            }
+            if let Some(ov) = session.overlay_values.get(&coord) {
+                match ov {
+                    EvalScalar::Error(e) if !ignore_errors => items.push((vr, vc, Err(*e))),
+                    EvalScalar::Number(n) => items.push((vr, vc, Ok(*n))),
+                    _ => {}
+                }
+                return;
+            }
+        }
+        match view.value {
+            rspreadsheet_model::CellValue::Number(n) => items.push((vr, vc, Ok(n))),
+            rspreadsheet_model::CellValue::Error(e) if !ignore_errors => {
+                items.push((vr, vc, Err(e)));
+            }
+            _ => {}
+        }
+    });
+
+    if flags.check_active {
+        if let Some(sid) = flags.local_sheet {
+            for &ac in session.active_cells {
+                if ac.sheet == sid {
+                    if let (Some(vr), Some(vc)) =
+                        (sheet.rows.index_of(ac.row), sheet.cols.index_of(ac.col))
+                    {
+                        if area.rect.contains(vr, vc) && !skipped_rows.skips(sheet, ac.row) {
+                            cycle_hit = Some(ac);
+                            if !ignore_errors {
+                                items.push((vr, vc, Err(CellError::Calc)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(ch) = cycle_hit {
+        session.record_cycle_hit(ch);
+    }
+
+    if let Some(sid) = flags.local_sheet {
+        session.for_each_overlay_in_rect(sid, sheet, area.rect, |coord, vr, vc, ov| {
+            let underlying = sheet.get_cell(coord.row, coord.col);
+            if underlying.value.is_empty() && underlying.formula.is_none() && !underlying.has_extra {
+                if skipped_rows.skips(sheet, coord.row) {
+                    return;
+                }
+                if skip_nested_subtotals {
+                    if let Some(fid) = session.formula_id_at_visual(&area.target, vr, vc) {
+                        if formula_contains_subtotal_or_aggregate(session, fid) {
+                            return;
+                        }
+                    }
+                }
+                match ov {
+                    EvalScalar::Error(e) if !ignore_errors => items.push((vr, vc, Err(*e))),
+                    EvalScalar::Number(n) => items.push((vr, vc, Ok(*n))),
+                    _ => {}
+                }
+            }
+        });
+    }
+
+    items.sort_unstable_by_key(|&(vr, vc, _)| (vr, vc));
+    for (_, _, item) in items {
+        visit(item?);
+    }
+    Ok(())
+}
+
+fn collect_numbers_row_major_vec(
+    session: &mut EvalSession<'_>,
+    args: &[EvalValue],
+) -> Result<Vec<f64>, CellError> {
+    let date1904 = session.date1904();
+    let mut nums = Vec::new();
+    for arg in args {
+        match arg {
+            EvalValue::Omitted => {}
+            EvalValue::Callable(_) => return Err(CellError::Calc),
+            EvalValue::Scalar(sc) => {
+                if !sc.is_empty() {
+                    nums.push(sc.to_number(date1904)?);
+                }
+            }
+            EvalValue::Array(arr) => {
+                for sc in &arr.values {
+                    match sc {
+                        EvalScalar::Error(e) => return Err(*e),
+                        EvalScalar::Number(n) => nums.push(*n),
+                        _ => {}
+                    }
+                }
+            }
+            EvalValue::Reference(rref) => {
+                for area in &rref.areas {
+                    visit_area_numbers_row_major(
+                        session,
+                        area,
+                        SkippedRows::None,
+                        false,
+                        false,
+                        &mut |n| nums.push(n),
+                    )?;
+                }
+            }
+        }
+    }
     Ok(nums)
 }
 
@@ -725,7 +901,7 @@ fn fn_sum(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         return EvalValue::error(CellError::Value);
     }
     let mut acc = 0.0f64;
-    match for_each_numeric_arg(session, args, false, |n| {
+    match for_each_numeric_arg(session, args, false, &mut |n| {
         acc = excel_snap_add(acc, n);
     }) {
         Ok(()) => EvalValue::Scalar(EvalScalar::from_f64(acc)),
@@ -738,7 +914,7 @@ fn fn_sumsq(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         return EvalValue::error(CellError::Value);
     }
     let mut acc = 0.0f64;
-    match for_each_numeric_arg(session, args, false, |n| {
+    match for_each_numeric_arg(session, args, false, &mut |n| {
         acc += n * n;
     }) {
         Ok(()) => EvalValue::Scalar(EvalScalar::from_f64(acc)),
@@ -752,7 +928,7 @@ fn fn_product(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     }
     let mut acc = 1.0f64;
     let mut saw_any = false;
-    match for_each_numeric_arg(session, args, false, |n| {
+    match for_each_numeric_arg(session, args, false, &mut |n| {
         saw_any = true;
         acc *= n;
     }) {
@@ -823,24 +999,22 @@ fn fn_count(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
                     }
                     if flags.check_overlay {
                         if let Some(sid) = flags.local_sheet {
-                            for (&coord, ov) in session.overlay_values {
-                                if coord.sheet == sid && matches!(ov, EvalScalar::Number(_)) {
-                                    let underlying = sheet.get_cell(coord.row, coord.col);
-                                    if underlying.value.is_empty()
-                                        && underlying.formula.is_none()
-                                        && !underlying.has_extra
-                                    {
-                                        if let (Some(vr), Some(vc)) = (
-                                            sheet.rows.index_of(coord.row),
-                                            sheet.cols.index_of(coord.col),
-                                        ) {
-                                            if area.rect.contains(vr, vc) {
-                                                cnt += 1;
-                                            }
+                            session.for_each_overlay_in_rect(
+                                sid,
+                                sheet,
+                                area.rect,
+                                |coord, _vr, _vc, ov| {
+                                    if matches!(ov, EvalScalar::Number(_)) {
+                                        let underlying = sheet.get_cell(coord.row, coord.col);
+                                        if underlying.value.is_empty()
+                                            && underlying.formula.is_none()
+                                            && !underlying.has_extra
+                                        {
+                                            cnt += 1;
                                         }
                                     }
-                                }
-                            }
+                                },
+                            );
                         }
                     }
                 }
@@ -913,24 +1087,22 @@ fn fn_counta(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
                     }
                     if flags.check_overlay {
                         if let Some(sid) = flags.local_sheet {
-                            for (&coord, ov) in session.overlay_values {
-                                if coord.sheet == sid && !ov.is_empty() {
-                                    let underlying = sheet.get_cell(coord.row, coord.col);
-                                    if underlying.value.is_empty()
-                                        && underlying.formula.is_none()
-                                        && !underlying.has_extra
-                                    {
-                                        if let (Some(vr), Some(vc)) = (
-                                            sheet.rows.index_of(coord.row),
-                                            sheet.cols.index_of(coord.col),
-                                        ) {
-                                            if area.rect.contains(vr, vc) {
-                                                cnt += 1;
-                                            }
+                            session.for_each_overlay_in_rect(
+                                sid,
+                                sheet,
+                                area.rect,
+                                |coord, _vr, _vc, ov| {
+                                    if !ov.is_empty() {
+                                        let underlying = sheet.get_cell(coord.row, coord.col);
+                                        if underlying.value.is_empty()
+                                            && underlying.formula.is_none()
+                                            && !underlying.has_extra
+                                        {
+                                            cnt += 1;
                                         }
                                     }
-                                }
-                            }
+                                },
+                            );
                         }
                     }
                 }
@@ -986,27 +1158,24 @@ fn fn_countblank(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue
             }
             if flags.check_overlay {
                 if let Some(sid) = flags.local_sheet {
-                    for (&coord, ov) in session.overlay_values {
-                        if coord.sheet == sid
-                            && !matches!(ov, EvalScalar::Empty)
-                            && !matches!(ov, EvalScalar::Text(s) if s.is_empty())
-                        {
-                            let underlying = sheet.get_cell(coord.row, coord.col);
-                            if underlying.value.is_empty()
-                                && underlying.formula.is_none()
-                                && !underlying.has_extra
+                    session.for_each_overlay_in_rect(
+                        sid,
+                        sheet,
+                        area.rect,
+                        |coord, _vr, _vc, ov| {
+                            if !matches!(ov, EvalScalar::Empty)
+                                && !matches!(ov, EvalScalar::Text(s) if s.is_empty())
                             {
-                                if let (Some(vr), Some(vc)) = (
-                                    sheet.rows.index_of(coord.row),
-                                    sheet.cols.index_of(coord.col),
-                                ) {
-                                    if area.rect.contains(vr, vc) {
-                                        non_blank += 1;
-                                    }
+                                let underlying = sheet.get_cell(coord.row, coord.col);
+                                if underlying.value.is_empty()
+                                    && underlying.formula.is_none()
+                                    && !underlying.has_extra
+                                {
+                                    non_blank += 1;
                                 }
                             }
-                        }
-                    }
+                        },
+                    );
                 }
             }
             EvalValue::number(total_cells.saturating_sub(non_blank) as f64)
@@ -1031,7 +1200,7 @@ fn fn_average(session: &mut EvalSession<'_>, args: &[EvalValue], include_a: bool
     }
     let mut sum = 0.0f64;
     let mut cnt = 0u64;
-    match for_each_numeric_arg(session, args, include_a, |n| {
+    match for_each_numeric_arg(session, args, include_a, &mut |n| {
         sum = excel_snap_add(sum, n);
         cnt += 1;
     }) {
@@ -1056,7 +1225,7 @@ fn fn_min_or_max(
         return EvalValue::error(CellError::Value);
     }
     let mut best: Option<f64> = None;
-    match for_each_numeric_arg(session, args, include_a, |n| {
+    match for_each_numeric_arg(session, args, include_a, &mut |n| {
         best = Some(match best {
             None => n,
             Some(cur) => {
@@ -1227,32 +1396,27 @@ impl<'a> RangeOrArray<'a> {
                 }
                 if flags.check_overlay {
                     if let Some(sid) = flags.local_sheet {
-                        for (&coord, ov) in sess.overlay_values {
-                            if coord.sheet == sid
-                                && !ov.is_empty()
-                                && !sess.active_cells.contains(&coord)
-                            {
-                                let underlying = sheet.get_cell(coord.row, coord.col);
-                                if underlying.value.is_empty()
-                                    && underlying.formula.is_none()
-                                    && !underlying.has_extra
-                                {
-                                    if let (Some(vr), Some(vc)) = (
-                                        sheet.rows.index_of(coord.row),
-                                        sheet.cols.index_of(coord.col),
-                                    ) {
-                                        if area.rect.contains(vr, vc) {
-                                            f(
-                                                vr - area.rect.top_row,
-                                                vc - area.rect.left_col,
-                                                ov.clone(),
-                                                cycle_hit,
-                                            );
-                                        }
+                        sess.for_each_overlay_in_rect(
+                            sid,
+                            sheet,
+                            area.rect,
+                            |coord, vr, vc, ov| {
+                                if !ov.is_empty() && !sess.is_active_cell(coord) {
+                                    let underlying = sheet.get_cell(coord.row, coord.col);
+                                    if underlying.value.is_empty()
+                                        && underlying.formula.is_none()
+                                        && !underlying.has_extra
+                                    {
+                                        f(
+                                            vr - area.rect.top_row,
+                                            vc - area.rect.left_col,
+                                            ov.clone(),
+                                            cycle_hit,
+                                        );
                                     }
                                 }
-                            }
-                        }
+                            },
+                        );
                     }
                 }
                 Ok(())
@@ -1281,6 +1445,166 @@ impl<'a> RangeOrArray<'a> {
             }
         }
     }
+
+    fn validate_target(&self, sess: &EvalSession<'_>) -> Result<(), CellError> {
+        if let Self::Ref(area) = self {
+            if sess.resolve_target_sheet(&area.target).is_none() {
+                return Err(CellError::Ref);
+            }
+        }
+        Ok(())
+    }
+
+    fn record_active_cycles(&self, sess: &EvalSession<'_>) -> bool {
+        match self {
+            Self::Ref(area) => sess.record_active_cycles_in_area(&area.target, area.rect),
+            Self::Arr(_) | Self::OwnedArr(_) => false,
+        }
+    }
+
+    fn try_exact_offsets(
+        &self,
+        sess: &EvalSession<'_>,
+        crit: &CompiledCriteria,
+        date1904: bool,
+    ) -> Option<std::sync::Arc<Vec<u32>>> {
+        if let Self::Ref(area) = self {
+            if let SheetTarget::Local(sid) = area.target {
+                return sess.criteria_exact_offsets_in_local_1d(sid, area.rect, crit, date1904);
+            }
+        }
+        None
+    }
+}
+
+/// Pre-resolved fast reader for a `RangeOrArray` avoiding per-row `Workbook::sheet(sid)` and
+/// `AreaScanFlags` lookups during `*IF` / `*IFS` inner loops.
+enum FastRoaReader<'a, 'b> {
+    DirectLocal {
+        sheet: &'a rspreadsheet_model::SheetStore,
+        strings: &'a rspreadsheet_model::StringInterner,
+        top_row: u32,
+        left_col: u32,
+    },
+    Fallback(&'b RangeOrArray<'a>),
+}
+
+impl<'a, 'b> FastRoaReader<'a, 'b> {
+    fn new(sess: &'a EvalSession<'a>, roa: &'b RangeOrArray<'a>) -> Self {
+        if let RangeOrArray::Ref(area) = roa {
+            if let Some((sheet, strings)) = sess.resolve_target_sheet(&area.target) {
+                let flags = sess.area_scan_flags(&area.target, sheet, area.rect);
+                if !flags.check_active && !flags.check_overlay && !sess.track_uneval_reads {
+                    return Self::DirectLocal {
+                        sheet,
+                        strings,
+                        top_row: area.rect.top_row,
+                        left_col: area.rect.left_col,
+                    };
+                }
+            }
+        }
+        Self::Fallback(roa)
+    }
+
+    #[inline]
+    fn get_offset(
+        &self,
+        sess: &EvalSession<'_>,
+        r_off: u32,
+        c_off: u32,
+        cycle_hit: &mut Option<rspreadsheet_model::CellCoord>,
+    ) -> EvalScalar {
+        match *self {
+            Self::DirectLocal {
+                sheet,
+                strings,
+                top_row,
+                left_col,
+            } => {
+                if let Some((rid, cid)) = sheet.cell_ids_at(top_row + r_off, left_col + c_off) {
+                    let val = sheet.get_value(rid, cid);
+                    EvalScalar::from_cell_value(&val, strings)
+                } else {
+                    EvalScalar::Empty
+                }
+            }
+            Self::Fallback(roa) => roa.get_offset(sess, r_off, c_off, cycle_hit),
+        }
+    }
+}
+
+/// Intersects two strictly ascending sorted offset slices into `out` (galloping binary search
+/// when one slice is much smaller than the other, linear merge otherwise).
+fn intersect_sorted_u32(a: &[u32], b: &[u32]) -> Vec<u32> {
+    let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    if small.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(small.len());
+    if large.len() >= small.len().saturating_mul(8) {
+        let mut lo = 0usize;
+        for &x in small {
+            if lo >= large.len() {
+                break;
+            }
+            match large[lo..].binary_search(&x) {
+                Ok(pos) => {
+                    out.push(x);
+                    lo += pos + 1;
+                }
+                Err(pos) => {
+                    lo += pos;
+                }
+            }
+        }
+    } else {
+        let mut i = 0usize;
+        let mut j = 0usize;
+        while i < small.len() && j < large.len() {
+            match small[i].cmp(&large[j]) {
+                Ordering::Less => i += 1,
+                Ordering::Greater => j += 1,
+                Ordering::Equal => {
+                    out.push(small[i]);
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn collect_indexed_candidates(
+    sess: &EvalSession<'_>,
+    pairs: &[(RangeOrArray<'_>, CompiledCriteria)],
+    date1904: bool,
+) -> Option<(Vec<u32>, Vec<usize>)> {
+    let mut indexed: Vec<(usize, std::sync::Arc<Vec<u32>>)> = Vec::new();
+    let mut unindexed: Vec<usize> = Vec::new();
+    for (idx, (roa, crit)) in pairs.iter().enumerate() {
+        if let Some(offsets) = roa.try_exact_offsets(sess, crit, date1904) {
+            indexed.push((idx, offsets));
+        } else {
+            unindexed.push(idx);
+        }
+    }
+    if indexed.is_empty() {
+        return None;
+    }
+    indexed.sort_unstable_by_key(|(_, list)| list.len());
+    if indexed[0].1.is_empty() {
+        return Some((Vec::new(), unindexed));
+    }
+    let mut cur: Vec<u32> = indexed[0].1.as_ref().clone();
+    for (_, next_list) in &indexed[1..] {
+        cur = intersect_sorted_u32(&cur, next_list);
+        if cur.is_empty() {
+            break;
+        }
+    }
+    Some((cur, unindexed))
 }
 
 fn fn_countif(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
@@ -1318,9 +1642,65 @@ fn fn_countifs(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     }
 
     let (r_span, c_span) = expected_dims.unwrap();
+
+    // Check EVERY referenced criteria range against `active_cells` / circular spills BEFORE
+    // taking any indexed/sparse shortcut so 0-match self-cycles or 2-cell cycles never bypass `#CALC!`.
+    let mut any_cycle = false;
+    for (roa, _) in &pairs {
+        any_cycle |= roa.record_active_cycles(session);
+    }
+    if any_cycle {
+        return EvalValue::error(CellError::Calc);
+    }
+
+    // Per-recalc-pass exact criteria posting-list fast path (`O(|min_matches|)`!).
+    if r_span == 1 || c_span == 1 {
+        let is_vertical = c_span == 1;
+        if let Some((candidates, unindexed)) = collect_indexed_candidates(session, &pairs, date1904) {
+            for (roa, _) in &pairs {
+                if let Err(e) = roa.validate_target(session) {
+                    return EvalValue::error(e);
+                }
+            }
+            if unindexed.is_empty() || candidates.is_empty() {
+                return EvalValue::number(candidates.len() as f64);
+            }
+            let readers: Vec<(FastRoaReader<'_, '_>, &CompiledCriteria)> = unindexed
+                .iter()
+                .map(|&idx| (FastRoaReader::new(session, &pairs[idx].0), &pairs[idx].1))
+                .collect();
+            let mut cycle_hit: Option<rspreadsheet_model::CellCoord> = None;
+            let mut count = 0u64;
+            for off in candidates {
+                let (r_off, c_off) = if is_vertical { (off, 0) } else { (0, off) };
+                let mut ok = true;
+                for (reader, crit) in &readers {
+                    let osc = reader.get_offset(session, r_off, c_off, &mut cycle_hit);
+                    if !crit.matches(&osc, date1904) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    count += 1;
+                }
+            }
+            if let Some(ch) = cycle_hit {
+                session.record_cycle_hit(ch);
+            }
+            return EvalValue::number(count as f64);
+        }
+    }
+
     let mut cycle_hit: Option<rspreadsheet_model::CellCoord> = None;
 
     if let Some(driver_idx) = pairs.iter().position(|(_, c)| !c.matches_empty()) {
+        let other_readers: Vec<(FastRoaReader<'_, '_>, &CompiledCriteria)> = pairs
+            .iter()
+            .enumerate()
+            .filter(|&(idx, _)| idx != driver_idx)
+            .map(|(_, (roa, crit))| (FastRoaReader::new(session, roa), crit))
+            .collect();
         let mut count = 0u64;
         let res = pairs[driver_idx].0.for_each_populated(
             session,
@@ -1329,11 +1709,8 @@ fn fn_countifs(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
                 if !pairs[driver_idx].1.matches(&sc, date1904) {
                     return;
                 }
-                for (idx, (other_roa, other_crit)) in pairs.iter().enumerate() {
-                    if idx == driver_idx {
-                        continue;
-                    }
-                    let osc = other_roa.get_offset(session, r_off, c_off, cyc);
+                for (reader, other_crit) in &other_readers {
+                    let osc = reader.get_offset(session, r_off, c_off, cyc);
                     if !other_crit.matches(&osc, date1904) {
                         return;
                     }
@@ -1381,6 +1758,205 @@ fn fn_countifs(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     EvalValue::number(total_cells.saturating_sub(failed) as f64)
 }
 
+#[inline]
+fn is_empty_for_countunique(sc: &EvalScalar) -> bool {
+    match sc {
+        EvalScalar::Empty => true,
+        EvalScalar::Text(s) => s.is_empty(),
+        _ => false,
+    }
+}
+
+/// Google Sheets `COUNTUNIQUE(value1, ...)`:
+/// Counts distinct non-empty values across ranges, arrays, and scalars using Excel-consistent
+/// Unicode case-insensitive text equality and 15-digit IEEE 754 float equality (`ScalarKey`).
+/// Blank cells and empty strings (`""`) are ignored (matching Google Sheets); error values are
+/// counted as distinct values while active circular references still return `#CALC!`.
+fn fn_countunique(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+    if args.is_empty() {
+        return EvalValue::error(CellError::Value);
+    }
+    let mut seen: std::collections::HashSet<ScalarKey> = std::collections::HashSet::new();
+    for arg in args {
+        match arg {
+            EvalValue::Omitted => {}
+            EvalValue::Callable(_) => return EvalValue::error(CellError::Calc),
+            EvalValue::Scalar(sc) => {
+                if !is_empty_for_countunique(sc) {
+                    seen.insert(ScalarKey::from_scalar(sc));
+                }
+            }
+            EvalValue::Array(arr) => {
+                for sc in &arr.values {
+                    if !is_empty_for_countunique(sc) {
+                        seen.insert(ScalarKey::from_scalar(sc));
+                    }
+                }
+            }
+            EvalValue::Reference(rref) => {
+                for area in &rref.areas {
+                    let Some((sheet, strings)) = session.resolve_target_sheet(&area.target) else {
+                        return EvalValue::error(CellError::Ref);
+                    };
+                    if session.record_active_cycles_in_area(&area.target, area.rect) {
+                        return EvalValue::error(CellError::Calc);
+                    }
+                    let flags = session.area_scan_flags(&area.target, sheet, area.rect);
+                    let mut cycle_hit: Option<rspreadsheet_model::CellCoord> = None;
+                    session.for_each_sheet_cell_in_rect(sheet, area.rect, |_, _, rid, cid, view| {
+                        let sc = session.resolve_visited_value(
+                            flags,
+                            rid,
+                            cid,
+                            &view.value,
+                            strings,
+                            &mut cycle_hit,
+                        );
+                        if !is_empty_for_countunique(&sc) {
+                            seen.insert(ScalarKey::from_scalar(&sc));
+                        }
+                    });
+                    if let Some(ch) = cycle_hit {
+                        session.record_cycle_hit(ch);
+                        return EvalValue::error(CellError::Calc);
+                    }
+                    if flags.check_overlay {
+                        if let Some(sid) = flags.local_sheet {
+                            session.for_each_overlay_in_rect(
+                                sid,
+                                sheet,
+                                area.rect,
+                                |coord, _vr, _vc, ov| {
+                                    if !is_empty_for_countunique(ov) {
+                                        let underlying = sheet.get_cell(coord.row, coord.col);
+                                        if underlying.value.is_empty()
+                                            && underlying.formula.is_none()
+                                            && !underlying.has_extra
+                                        {
+                                            seen.insert(ScalarKey::from_scalar(ov));
+                                        }
+                                    }
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    EvalValue::number(seen.len() as f64)
+}
+
+/// Google Sheets `COUNTUNIQUEIFS(count_range, criteria_range1, criterion1, ...)`:
+/// Counts distinct non-empty values in `count_range` at positions satisfying every
+/// `(criteria_range, criterion)` pair, preserving `record_active_cycles_in_area` safety.
+fn fn_countuniqueifs(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+    if args.len() < 3 || (args.len() - 1) % 2 != 0 {
+        return EvalValue::error(CellError::Value);
+    }
+    let date1904 = session.date1904();
+    let count_roa = match RangeOrArray::from_eval(session, &args[0], None) {
+        Ok(r) => r,
+        Err(e) => return EvalValue::error(e),
+    };
+    let dims = count_roa.dims();
+    let pair_count = (args.len() - 1) / 2;
+
+    let mut pairs: Vec<(RangeOrArray<'_>, CompiledCriteria)> = Vec::with_capacity(pair_count);
+    for p in 0..pair_count {
+        let croa = match RangeOrArray::from_eval(session, &args[1 + p * 2], None) {
+            Ok(r) => r,
+            Err(e) => return EvalValue::error(e),
+        };
+        if croa.dims() != dims {
+            return EvalValue::error(CellError::Value);
+        }
+        let crit = CompiledCriteria::compile(&session.to_scalar(&args[2 + p * 2]), date1904);
+        pairs.push((croa, crit));
+    }
+
+    let mut any_cycle = count_roa.record_active_cycles(session);
+    for (croa, _) in &pairs {
+        any_cycle |= croa.record_active_cycles(session);
+    }
+    if any_cycle {
+        return EvalValue::error(CellError::Calc);
+    }
+
+    if let Err(e) = count_roa.validate_target(session) {
+        return EvalValue::error(e);
+    }
+    for (croa, _) in &pairs {
+        if let Err(e) = croa.validate_target(session) {
+            return EvalValue::error(e);
+        }
+    }
+
+    if dims.0 == 1 || dims.1 == 1 {
+        let is_vertical = dims.1 == 1;
+        if let Some((candidates, unindexed)) = collect_indexed_candidates(session, &pairs, date1904) {
+            let count_reader = FastRoaReader::new(session, &count_roa);
+            let unindexed_readers: Vec<(FastRoaReader<'_, '_>, &CompiledCriteria)> = unindexed
+                .iter()
+                .map(|&idx| (FastRoaReader::new(session, &pairs[idx].0), &pairs[idx].1))
+                .collect();
+            let mut seen: std::collections::HashSet<ScalarKey> = std::collections::HashSet::new();
+            let mut cycle_hit: Option<rspreadsheet_model::CellCoord> = None;
+
+            for off in candidates {
+                let (r_off, c_off) = if is_vertical { (off, 0) } else { (0, off) };
+                let mut ok = true;
+                for (reader, crit) in &unindexed_readers {
+                    if !crit.matches(
+                        &reader.get_offset(session, r_off, c_off, &mut cycle_hit),
+                        date1904,
+                    ) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+                let v_sc = count_reader.get_offset(session, r_off, c_off, &mut cycle_hit);
+                if !is_empty_for_countunique(&v_sc) {
+                    seen.insert(ScalarKey::from_scalar(&v_sc));
+                }
+            }
+            if let Some(ch) = cycle_hit {
+                session.record_cycle_hit(ch);
+            }
+            return EvalValue::number(seen.len() as f64);
+        }
+    }
+
+    let crit_readers: Vec<(FastRoaReader<'_, '_>, &CompiledCriteria)> = pairs
+        .iter()
+        .map(|(croa, crit)| (FastRoaReader::new(session, croa), crit))
+        .collect();
+    let mut seen: std::collections::HashSet<ScalarKey> = std::collections::HashSet::new();
+    let mut cycle_hit: Option<rspreadsheet_model::CellCoord> = None;
+
+    let res = count_roa.for_each_populated(session, &mut cycle_hit, |r_off, c_off, v_sc, cyc| {
+        if is_empty_for_countunique(&v_sc) {
+            return;
+        }
+        for (reader, crit) in &crit_readers {
+            if !crit.matches(&reader.get_offset(session, r_off, c_off, cyc), date1904) {
+                return;
+            }
+        }
+        seen.insert(ScalarKey::from_scalar(&v_sc));
+    });
+    if let Some(ch) = cycle_hit {
+        session.record_cycle_hit(ch);
+    }
+    match res {
+        Ok(()) => EvalValue::number(seen.len() as f64),
+        Err(e) => EvalValue::error(e),
+    }
+}
+
 fn fn_sumif_or_averageif(
     session: &mut EvalSession<'_>,
     args: &[EvalValue],
@@ -1411,6 +1987,59 @@ fn fn_sumif_or_averageif(
         return EvalValue::error(CellError::Value);
     }
 
+    // Check BOTH criteria and value ranges against `active_cells` / circular spills BEFORE
+    // taking any indexed/sparse shortcut.
+    let c1 = crit_roa.record_active_cycles(session);
+    let c2 = val_roa.record_active_cycles(session);
+    if c1 || c2 {
+        return EvalValue::error(CellError::Calc);
+    }
+
+    // Per-recalc-pass exact criteria posting-list fast path!
+    if dims.0 == 1 || dims.1 == 1 {
+        let is_vertical = dims.1 == 1;
+        if let Some(offsets) = crit_roa.try_exact_offsets(session, &crit, date1904) {
+            if let Err(e) = val_roa.validate_target(session) {
+                return EvalValue::error(e);
+            }
+            let val_reader = FastRoaReader::new(session, &val_roa);
+            let mut sum = 0.0f64;
+            let mut cnt = 0u64;
+            let mut err_hit: Option<CellError> = None;
+            let mut cycle_hit: Option<rspreadsheet_model::CellCoord> = None;
+            for &off in offsets.iter() {
+                let (r_off, c_off) = if is_vertical { (off, 0) } else { (0, off) };
+                match val_reader.get_offset(session, r_off, c_off, &mut cycle_hit) {
+                    EvalScalar::Error(e) => {
+                        err_hit = Some(e);
+                        break;
+                    }
+                    EvalScalar::Number(n) => {
+                        sum = excel_snap_add(sum, n);
+                        cnt += 1;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(ch) = cycle_hit {
+                session.record_cycle_hit(ch);
+            }
+            if let Some(e) = err_hit {
+                return EvalValue::error(e);
+            }
+            return if is_average {
+                if cnt == 0 {
+                    EvalValue::error(CellError::Div0)
+                } else {
+                    EvalValue::Scalar(EvalScalar::from_f64(sum / (cnt as f64)))
+                }
+            } else {
+                EvalValue::Scalar(EvalScalar::from_f64(sum))
+            };
+        }
+    }
+
+    let crit_reader = FastRoaReader::new(session, &crit_roa);
     let mut sum = 0.0f64;
     let mut cnt = 0u64;
     let mut err_hit: Option<CellError> = None;
@@ -1423,7 +2052,7 @@ fn fn_sumif_or_averageif(
             if err_hit.is_some() {
                 return;
             }
-            let c_sc = crit_roa.get_offset(session, r_off, c_off, cyc);
+            let c_sc = crit_reader.get_offset(session, r_off, c_off, cyc);
             if crit.matches(&c_sc, date1904) {
                 match v_sc {
                     EvalScalar::Error(e) => err_hit = Some(e),
@@ -1490,6 +2119,97 @@ fn fn_multi_ifs(session: &mut EvalSession<'_>, args: &[EvalValue], op: IfsOp) ->
         pairs.push((croa, crit));
     }
 
+    // Check `val_roa` and ALL criteria ranges against `active_cells` / circular spills BEFORE
+    // taking any indexed/sparse shortcut.
+    let mut any_cycle = val_roa.record_active_cycles(session);
+    for (croa, _) in &pairs {
+        any_cycle |= croa.record_active_cycles(session);
+    }
+    if any_cycle {
+        return EvalValue::error(CellError::Calc);
+    }
+
+    // Per-recalc-pass exact criteria posting-list fast path (`O(|min_matches|)`!).
+    if dims.0 == 1 || dims.1 == 1 {
+        let is_vertical = dims.1 == 1;
+        if let Some((candidates, unindexed)) = collect_indexed_candidates(session, &pairs, date1904) {
+            if let Err(e) = val_roa.validate_target(session) {
+                return EvalValue::error(e);
+            }
+            for (croa, _) in &pairs {
+                if let Err(e) = croa.validate_target(session) {
+                    return EvalValue::error(e);
+                }
+            }
+            let val_reader = FastRoaReader::new(session, &val_roa);
+            let unindexed_readers: Vec<(FastRoaReader<'_, '_>, &CompiledCriteria)> = unindexed
+                .iter()
+                .map(|&idx| (FastRoaReader::new(session, &pairs[idx].0), &pairs[idx].1))
+                .collect();
+            let mut sum = 0.0f64;
+            let mut cnt = 0u64;
+            let mut best: Option<f64> = None;
+            let mut err_hit: Option<CellError> = None;
+            let mut cycle_hit: Option<rspreadsheet_model::CellCoord> = None;
+
+            for off in candidates {
+                let (r_off, c_off) = if is_vertical { (off, 0) } else { (0, off) };
+                let mut ok = true;
+                for (reader, crit) in &unindexed_readers {
+                    if !crit.matches(&reader.get_offset(session, r_off, c_off, &mut cycle_hit), date1904) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+                match val_reader.get_offset(session, r_off, c_off, &mut cycle_hit) {
+                    EvalScalar::Error(e) => {
+                        err_hit = Some(e);
+                        break;
+                    }
+                    EvalScalar::Number(n) => {
+                        sum = excel_snap_add(sum, n);
+                        cnt += 1;
+                        best = Some(match best {
+                            None => n,
+                            Some(cur) => match op {
+                                IfsOp::Min => cur.min(n),
+                                IfsOp::Max => cur.max(n),
+                                _ => cur,
+                            },
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(ch) = cycle_hit {
+                session.record_cycle_hit(ch);
+            }
+            if let Some(e) = err_hit {
+                return EvalValue::error(e);
+            }
+            return match op {
+                IfsOp::Sum => EvalValue::Scalar(EvalScalar::from_f64(sum)),
+                IfsOp::Average => {
+                    if cnt == 0 {
+                        EvalValue::error(CellError::Div0)
+                    } else {
+                        EvalValue::Scalar(EvalScalar::from_f64(sum / (cnt as f64)))
+                    }
+                }
+                IfsOp::Min | IfsOp::Max => {
+                    EvalValue::Scalar(EvalScalar::from_f64(best.unwrap_or(0.0)))
+                }
+            };
+        }
+    }
+
+    let crit_readers: Vec<(FastRoaReader<'_, '_>, &CompiledCriteria)> = pairs
+        .iter()
+        .map(|(croa, crit)| (FastRoaReader::new(session, croa), crit))
+        .collect();
     let mut sum = 0.0f64;
     let mut cnt = 0u64;
     let mut best: Option<f64> = None;
@@ -1503,8 +2223,8 @@ fn fn_multi_ifs(session: &mut EvalSession<'_>, args: &[EvalValue], op: IfsOp) ->
             if err_hit.is_some() {
                 return;
             }
-            for (croa, crit) in &pairs {
-                if !crit.matches(&croa.get_offset(session, r_off, c_off, cyc), date1904) {
+            for (reader, crit) in &crit_readers {
+                if !crit.matches(&reader.get_offset(session, r_off, c_off, cyc), date1904) {
                     return;
                 }
             }
@@ -1702,49 +2422,48 @@ fn eval_subtotal_core(
                         }
                         if flags.check_overlay {
                             if let Some(sid) = flags.local_sheet {
-                                for (&coord, ov) in session.overlay_values {
-                                    if coord.sheet == sid {
+                                let mut ov_err: Option<CellError> = None;
+                                session.for_each_overlay_in_rect(
+                                    sid,
+                                    sheet,
+                                    area.rect,
+                                    |coord, vr, vc, ov| {
+                                        if ov_err.is_some() {
+                                            return;
+                                        }
                                         let underlying = sheet.get_cell(coord.row, coord.col);
                                         if underlying.value.is_empty()
                                             && underlying.formula.is_none()
                                             && !underlying.has_extra
                                         {
-                                            if let (Some(vr), Some(vc)) = (
-                                                sheet.rows.index_of(coord.row),
-                                                sheet.cols.index_of(coord.col),
-                                            ) {
-                                                if area.rect.contains(vr, vc) {
-                                                    if skipped_rows.skips(sheet, coord.row) {
-                                                        continue;
-                                                    }
-                                                    if skip_nested {
-                                                        if let Some(fid) = session
-                                                            .formula_id_at_visual(
-                                                                &area.target,
-                                                                vr,
-                                                                vc,
-                                                            )
-                                                        {
-                                                            if formula_contains_subtotal_or_aggregate(
-                                                                session, fid,
-                                                            ) {
-                                                                continue;
-                                                            }
-                                                        }
-                                                    }
-                                                    if let Some(e) = ov.as_error() {
-                                                        if !ignore_errors {
-                                                            return EvalValue::error(e);
-                                                        }
-                                                        continue;
-                                                    }
-                                                    if !ov.is_empty() {
-                                                        count += 1;
+                                            if skipped_rows.skips(sheet, coord.row) {
+                                                return;
+                                            }
+                                            if skip_nested {
+                                                if let Some(fid) = session
+                                                    .formula_id_at_visual(&area.target, vr, vc)
+                                                {
+                                                    if formula_contains_subtotal_or_aggregate(
+                                                        session, fid,
+                                                    ) {
+                                                        return;
                                                     }
                                                 }
                                             }
+                                            if let Some(e) = ov.as_error() {
+                                                if !ignore_errors {
+                                                    ov_err = Some(e);
+                                                }
+                                                return;
+                                            }
+                                            if !ov.is_empty() {
+                                                count += 1;
+                                            }
                                         }
-                                    }
+                                    },
+                                );
+                                if let Some(e) = ov_err {
+                                    return EvalValue::error(e);
                                 }
                             }
                         }
@@ -1782,15 +2501,27 @@ fn eval_subtotal_core(
             EvalValue::Omitted => {}
             EvalValue::Reference(rref) => {
                 for area in &rref.areas {
-                    if let Err(e) = visit_area_numbers(
-                        session,
-                        area,
-                        false,
-                        skipped_rows,
-                        skip_nested,
-                        eff_ignore_errors,
-                        &mut |n| nums.push(n),
-                    ) {
+                    let res = if base_fn == 13 {
+                        visit_area_numbers_row_major(
+                            session,
+                            area,
+                            skipped_rows,
+                            skip_nested,
+                            eff_ignore_errors,
+                            &mut |n| nums.push(n),
+                        )
+                    } else {
+                        visit_area_numbers(
+                            session,
+                            area,
+                            false,
+                            skipped_rows,
+                            skip_nested,
+                            eff_ignore_errors,
+                            &mut |n| nums.push(n),
+                        )
+                    };
+                    if let Err(e) = res {
                         return EvalValue::error(e);
                     }
                 }
@@ -1916,39 +2647,49 @@ fn fn_mmult(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if a.cols != b.rows {
         return EvalValue::error(CellError::Value);
     }
-    // Every element in `MMULT` must be strictly numeric (`Empty`, `Text`, or `Bool` -> `#VALUE!`, `Error` propagates!)
-    for sc in a.values.iter().chain(b.values.iter()) {
-        if let Some(e) = sc.as_error() {
-            return EvalValue::error(e);
-        }
-        if !matches!(sc, EvalScalar::Number(_)) {
-            return EvalValue::error(CellError::Value);
-        }
-    }
-
     let m = a.rows;
     let k_dim = a.cols;
     let n = b.cols;
-    if m.saturating_mul(n) > 4_194_304 {
-        return EvalValue::error(CellError::Num);
+    match m.checked_mul(n) {
+        Some(cells) if cells <= 4_194_304 => {}
+        _ => return EvalValue::error(CellError::Num),
     }
 
-    let mut out = Vec::with_capacity(m * n);
-    for i in 0..m {
-        for j in 0..n {
-            let mut acc = 0.0f64;
-            for p in 0..k_dim {
-                let EvalScalar::Number(va) = a.get(i, p) else {
-                    unreachable!()
-                };
-                let EvalScalar::Number(vb) = b.get(p, j) else {
-                    unreachable!()
-                };
-                acc += (*va) * (*vb);
-            }
-            out.push(EvalScalar::from_f64(acc));
+    // Every element in `MMULT` must be strictly numeric (`Empty`, `Text`, or `Bool` -> `#VALUE!`, `Error` propagates!).
+    let mut a_f64 = Vec::with_capacity(a.values.len());
+    for sc in &a.values {
+        match *sc {
+            EvalScalar::Number(v) => a_f64.push(v),
+            EvalScalar::Error(e) => return EvalValue::error(e),
+            _ => return EvalValue::error(CellError::Value),
         }
     }
+    let mut b_f64 = Vec::with_capacity(b.values.len());
+    for sc in &b.values {
+        match *sc {
+            EvalScalar::Number(v) => b_f64.push(v),
+            EvalScalar::Error(e) => return EvalValue::error(e),
+            _ => return EvalValue::error(CellError::Value),
+        }
+    }
+
+    // Cache-friendly `i-p-j` loop order (contiguous row slices for auto-vectorization).
+    let mut acc = vec![0.0f64; m * n];
+    for i in 0..m {
+        let a_row = &a_f64[i * k_dim..(i + 1) * k_dim];
+        let c_row = &mut acc[i * n..(i + 1) * n];
+        for p in 0..k_dim {
+            let va = a_row[p];
+            if va == 0.0 {
+                continue;
+            }
+            let b_row = &b_f64[p * n..(p + 1) * n];
+            for j in 0..n {
+                c_row[j] += va * b_row[j];
+            }
+        }
+    }
+    let out: Vec<EvalScalar> = acc.into_iter().map(EvalScalar::from_f64).collect();
     EvalValue::Array(Array2D::new(m, n, out))
 }
 
@@ -1957,14 +2698,18 @@ fn fn_munit(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         return EvalValue::error(CellError::Value);
     }
     let n = match session.to_scalar(&args[0]).to_i64_trunc(session.date1904()) {
-        Ok(k) if k >= 1 => k as usize,
+        Ok(k) if k >= 1 => match usize::try_from(k) {
+            Ok(v) => v,
+            Err(_) => return EvalValue::error(CellError::Num),
+        },
         Ok(_) => return EvalValue::error(CellError::Value),
         Err(e) => return EvalValue::error(e),
     };
-    if n.saturating_mul(n) > 4_194_304 {
-        return EvalValue::error(CellError::Num);
-    }
-    let mut out = vec![EvalScalar::Number(0.0); n * n];
+    let total = match n.checked_mul(n) {
+        Some(cells) if cells <= 4_194_304 => cells,
+        _ => return EvalValue::error(CellError::Num),
+    };
+    let mut out = vec![EvalScalar::Number(0.0); total];
     for i in 0..n {
         out[i * n + i] = EvalScalar::Number(1.0);
     }
@@ -1989,19 +2734,38 @@ fn compute_median(nums: &mut [f64]) -> EvalValue {
     EvalValue::Scalar(EvalScalar::from_f64(med))
 }
 
+fn canonical_float_key(x: f64) -> u64 {
+    let r = round_15_significant(x);
+    if r == 0.0 {
+        0.0f64.to_bits()
+    } else {
+        r.to_bits()
+    }
+}
+
 fn compute_mode_sngl(nums: &[f64]) -> EvalValue {
-    let mut best_val: Option<f64> = None;
-    let mut best_cnt = 1usize;
+    if nums.len() < 2 {
+        return EvalValue::error(CellError::NA);
+    }
+    // `O(N)` frequency table keyed by 15-significant-digit canonical bit pattern (matches
+    // `excel_float_eq` and preserves Excel's tie-break rule: earliest occurrence wins).
+    let mut counts: std::collections::HashMap<u64, (usize, usize, f64)> =
+        std::collections::HashMap::with_capacity(nums.len().min(4096));
     for (i, &x) in nums.iter().enumerate() {
-        let mut cnt = 1usize;
-        for &y in &nums[i + 1..] {
-            if excel_float_eq(x, y) {
-                cnt += 1;
-            }
-        }
-        if cnt > best_cnt {
+        let key = canonical_float_key(x);
+        counts
+            .entry(key)
+            .and_modify(|e| e.0 += 1)
+            .or_insert((1, i, x));
+    }
+    let mut best_cnt = 1usize;
+    let mut best_first = usize::MAX;
+    let mut best_val: Option<f64> = None;
+    for &(cnt, first_idx, val) in counts.values() {
+        if cnt > best_cnt || (cnt == best_cnt && cnt > 1 && first_idx < best_first) {
             best_cnt = cnt;
-            best_val = Some(x);
+            best_first = first_idx;
+            best_val = Some(val);
         }
     }
     match best_val {
@@ -2010,25 +2774,61 @@ fn compute_mode_sngl(nums: &[f64]) -> EvalValue {
     }
 }
 
-fn compute_kth(nums: &mut [f64], k_f: f64, largest: bool) -> EvalValue {
-    if nums.is_empty() || k_f < 1.0 || k_f.fract() != 0.0 || (k_f as usize) > nums.len() {
-        // Note: in Excel `LARGE(arr, 1.5)` returns `#NUM!` if `k <= 0` or `k > n`; integer `k` selects k-th!
-        if nums.is_empty() || k_f < 1.0 || (k_f.ceil() as usize) > nums.len() {
-            return EvalValue::error(CellError::Num);
-        }
+/// Excel `MODE.MULT(number1, ...)`:
+/// Vertical dynamic array containing every tied most-frequent numeric value in order of first
+/// appearance, or `#N/A` if no value occurs at least twice.
+fn compute_mode_mult(nums: &[f64]) -> EvalValue {
+    if nums.len() < 2 {
+        return EvalValue::error(CellError::NA);
     }
-    let k = (k_f.trunc() as usize) - 1;
-    if k >= nums.len() {
+    let mut counts: std::collections::HashMap<u64, (usize, usize, f64)> =
+        std::collections::HashMap::with_capacity(nums.len().min(4096));
+    for (i, &x) in nums.iter().enumerate() {
+        let key = canonical_float_key(x);
+        counts
+            .entry(key)
+            .and_modify(|e| e.0 += 1)
+            .or_insert((1, i, x));
+    }
+    let max_cnt = counts.values().map(|&(c, _, _)| c).max().unwrap_or(0);
+    if max_cnt < 2 {
+        return EvalValue::error(CellError::NA);
+    }
+    let mut winners: Vec<(usize, f64)> = counts
+        .values()
+        .filter_map(|&(cnt, first_idx, val)| {
+            if cnt == max_cnt {
+                Some((first_idx, val))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if winners.len() > MAX_ARRAY_CELLS {
         return EvalValue::error(CellError::Num);
     }
-    nums.sort_by(|a, b| {
+    winners.sort_unstable_by_key(|&(first_idx, _)| first_idx);
+    let out: Vec<EvalScalar> = winners
+        .into_iter()
+        .map(|(_, v)| EvalScalar::from_f64(v))
+        .collect();
+    let rows = out.len();
+    EvalValue::Array(Array2D::new(rows, 1, out))
+}
+
+fn compute_kth(nums: &mut [f64], k_f: f64, largest: bool) -> EvalValue {
+    if nums.is_empty() || !k_f.is_finite() || k_f < 1.0 || k_f > (nums.len() as f64) {
+        return EvalValue::error(CellError::Num);
+    }
+    let k = (k_f.trunc() as usize) - 1;
+    let (_, nth, _) = nums.select_nth_unstable_by(k, |a, b| {
         if largest {
             excel_float_cmp(*b, *a)
         } else {
             excel_float_cmp(*a, *b)
         }
     });
-    EvalValue::Scalar(EvalScalar::from_f64(nums[k]))
+    EvalValue::Scalar(EvalScalar::from_f64(*nth))
 }
 
 fn compute_percentile(nums: &mut [f64], k: f64, exclusive: bool) -> EvalValue {
@@ -2111,10 +2911,127 @@ fn fn_mode_sngl(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
     if args.is_empty() {
         return EvalValue::error(CellError::Value);
     }
-    match collect_numbers_vec(session, args) {
+    match collect_numbers_row_major_vec(session, args) {
         Ok(nums) => compute_mode_sngl(&nums),
         Err(e) => EvalValue::error(e),
     }
+}
+
+fn fn_mode_mult(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+    if args.is_empty() {
+        return EvalValue::error(CellError::Value);
+    }
+    match collect_numbers_row_major_vec(session, args) {
+        Ok(nums) => compute_mode_mult(&nums),
+        Err(e) => EvalValue::error(e),
+    }
+}
+
+/// Collects strictly numeric values from a single `FREQUENCY` argument (`data_array` or `bins_array`),
+/// ignoring text, booleans, and empty cells while propagating errors and active cycle hits.
+fn collect_frequency_numbers(
+    session: &mut EvalSession<'_>,
+    arg: &EvalValue,
+    preserve_row_major_order: bool,
+) -> Result<Vec<f64>, CellError> {
+    let mut out = Vec::new();
+    match arg {
+        EvalValue::Omitted => {}
+        EvalValue::Callable(_) => return Err(CellError::Calc),
+        EvalValue::Scalar(sc) => match sc {
+            EvalScalar::Error(e) => return Err(*e),
+            EvalScalar::Number(n) => out.push(*n),
+            EvalScalar::Empty | EvalScalar::Text(_) | EvalScalar::Bool(_) => {}
+        },
+        EvalValue::Array(arr) => {
+            for sc in &arr.values {
+                match sc {
+                    EvalScalar::Error(e) => return Err(*e),
+                    EvalScalar::Number(n) => out.push(*n),
+                    EvalScalar::Empty | EvalScalar::Text(_) | EvalScalar::Bool(_) => {}
+                }
+            }
+        }
+        EvalValue::Reference(rref) => {
+            if !preserve_row_major_order {
+                for area in &rref.areas {
+                    visit_area_numbers(
+                        session,
+                        area,
+                        false,
+                        SkippedRows::None,
+                        false,
+                        false,
+                        &mut |n| out.push(n),
+                    )?;
+                }
+            } else {
+                for area in &rref.areas {
+                    let arr = session.materialize_area(area)?;
+                    for sc in &arr.values {
+                        match sc {
+                            EvalScalar::Error(e) => return Err(*e),
+                            EvalScalar::Number(n) => out.push(*n),
+                            EvalScalar::Empty | EvalScalar::Text(_) | EvalScalar::Bool(_) => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Excel `FREQUENCY(data_array, bins_array)`:
+/// Vertical dynamic array of length `len(numeric_bins) + 1` counting numeric values in `data_array`
+/// falling into each bin (`<= bin` and `> previous sorted bin`), handling unsorted and duplicate bins
+/// identically to Excel (duplicate bin values attribute their count to the first occurrence and `0`
+/// to subsequent duplicates; the final element counts values strictly greater than the maximum bin).
+fn fn_frequency(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+    if args.len() != 2 {
+        return EvalValue::error(CellError::Value);
+    }
+    let data_nums = match collect_frequency_numbers(session, &args[0], false) {
+        Ok(v) => v,
+        Err(e) => return EvalValue::error(e),
+    };
+    let bins = match collect_frequency_numbers(session, &args[1], true) {
+        Ok(v) => v,
+        Err(e) => return EvalValue::error(e),
+    };
+    let Some(out_len) = bins.len().checked_add(1).filter(|&l| l <= MAX_ARRAY_CELLS) else {
+        return EvalValue::error(CellError::Num);
+    };
+    if bins.is_empty() {
+        return EvalValue::Array(Array2D::new(
+            1,
+            1,
+            vec![EvalScalar::Number(data_nums.len() as f64)],
+        ));
+    }
+
+    let mut sorted_bins: Vec<(f64, usize)> = bins
+        .iter()
+        .enumerate()
+        .map(|(idx, &val)| (val, idx))
+        .collect();
+    sorted_bins.sort_by(|a, b| excel_float_cmp(a.0, b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut counts = vec![0u64; out_len];
+    let overflow_slot = bins.len();
+    for &x in &data_nums {
+        let pos = sorted_bins.partition_point(|&(b, _)| excel_float_cmp(b, x) == Ordering::Less);
+        if pos < sorted_bins.len() {
+            counts[sorted_bins[pos].1] += 1;
+        } else {
+            counts[overflow_slot] += 1;
+        }
+    }
+    let out: Vec<EvalScalar> = counts
+        .into_iter()
+        .map(|c| EvalScalar::Number(c as f64))
+        .collect();
+    EvalValue::Array(Array2D::new(out_len, 1, out))
 }
 
 fn fn_large_or_small(session: &mut EvalSession<'_>, args: &[EvalValue], largest: bool) -> EvalValue {
@@ -2126,11 +3043,31 @@ fn fn_large_or_small(session: &mut EvalSession<'_>, args: &[EvalValue], largest:
         Err(e) => return EvalValue::error(e),
     };
     let date1904 = session.date1904();
+    // Single-scalar `k`: `O(N)` selection without sorting the whole slice.
+    if let Some(k_sc) = session.try_as_fast_scalar(&args[1]) {
+        return match k_sc.to_number(date1904) {
+            Ok(k) => compute_kth(&mut nums, k, largest),
+            Err(e) => EvalValue::error(e),
+        };
+    }
+    // Array-lifted `k`: sort `nums` ONCE (`O(N log N)`), then answer every `k` in `O(1)`!
+    nums.sort_by(|a, b| {
+        if largest {
+            excel_float_cmp(*b, *a)
+        } else {
+            excel_float_cmp(*a, *b)
+        }
+    });
+    let n_f64 = nums.len() as f64;
     session.lift_unary(&args[1], |k_sc| match k_sc.to_number(date1904) {
-        Ok(k) => match compute_kth(&mut nums, k, largest) {
-            EvalValue::Scalar(s) => s,
-            _ => EvalScalar::Error(CellError::Num),
-        },
+        Ok(k_f) => {
+            if nums.is_empty() || !k_f.is_finite() || k_f < 1.0 || k_f > n_f64 {
+                EvalScalar::Error(CellError::Num)
+            } else {
+                let idx = (k_f.trunc() as usize) - 1;
+                EvalScalar::from_f64(nums[idx])
+            }
+        }
         Err(e) => EvalScalar::Error(e),
     })
 }

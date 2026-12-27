@@ -3,6 +3,7 @@
 //! (`INDIRECT`/`OFFSET`/`SUMIF`/`AVERAGEIF`), zero-redundant-lookup range scanning, and bounded
 //! recursion depth (`#CALC!` cycle safety).
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -20,15 +21,20 @@ use crate::ast::{
     ArrayLiteralItem, AxisSpanWitness, BinaryOp, BoundAxis, BoundSheet, BuiltinOrLambda, ExprAst,
     SheetReferenceResolver, UnaryOp, resolve_range_axis_pair,
 };
+use crate::criteria::{CmpOp, CompiledCriteria};
 use crate::functions;
 use crate::graph::CalcGraph;
 use crate::value::{
     Array2D, CustomEvalContext, EvalScalar, EvalValue, LambdaCallable, LexicalEnv, ResolvedArea,
-    ResolvedRef, SheetTarget, excel_scalar_cmp, excel_scalar_eq,
+    ResolvedRef, ScalarKey, SheetTarget, excel_scalar_cmp, excel_scalar_eq,
+    fold_unicode_lowercase, parse_scalar_text_to_number,
 };
 
 /// Maximum nested formula / recursive `LAMBDA` call depth before returning `#CALC!` safely.
 pub const MAX_EVAL_DEPTH: usize = 256;
+
+/// Maximum number of cells permitted in a single materialized or spilled dynamic array (`4 Mi`).
+pub const MAX_ARRAY_CELLS: usize = 4_194_304;
 
 /// Dynamic precedent recorded at runtime by `INDIRECT`, `OFFSET`, or implicitly resized `SUMIF`/`AVERAGEIF`.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -44,6 +50,99 @@ pub struct AreaScanFlags {
     pub local_sheet: Option<SheetId>,
     pub check_active: bool,
     pub check_overlay: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct SheetOverlayBucket {
+    pub(crate) bbox: Option<VisualRect>,
+    pub(crate) by_col: HashMap<u32, Vec<(u32, CellCoord)>>,
+    pub(crate) seen_coords: HashSet<CellCoord>,
+}
+
+/// Per-recalc-pass spatial index of `overlay_values` + per-column/per-row write generations so
+/// `area_scan_flags`, overlay iteration, and lookup/criteria caches run in `O(1)` when untouched.
+#[derive(Default)]
+pub(crate) struct OverlaySheetIndex {
+    pub(crate) sheets: HashMap<SheetId, SheetOverlayBucket>,
+    pub(crate) col_gen: HashMap<(SheetId, u32), u64>,
+    pub(crate) row_gen: HashMap<(SheetId, u32), u64>,
+    pub(crate) next_gen: u64,
+}
+
+impl OverlaySheetIndex {
+    pub(crate) fn record_write(&mut self, wb: &Workbook, coord: CellCoord) {
+        let Some(sheet) = wb.sheet(coord.sheet) else {
+            return;
+        };
+        let (Some(vr), Some(vc)) = (sheet.rows.index_of(coord.row), sheet.cols.index_of(coord.col))
+        else {
+            return;
+        };
+        self.next_gen = self.next_gen.wrapping_add(1);
+        let gen_id = self.next_gen;
+        self.col_gen.insert((coord.sheet, vc), gen_id);
+        self.row_gen.insert((coord.sheet, vr), gen_id);
+
+        let bucket = self.sheets.entry(coord.sheet).or_default();
+        bucket.bbox = Some(match bucket.bbox {
+            None => VisualRect {
+                top_row: vr,
+                left_col: vc,
+                bottom_row: vr,
+                right_col: vc,
+            },
+            Some(b) => VisualRect {
+                top_row: b.top_row.min(vr),
+                left_col: b.left_col.min(vc),
+                bottom_row: b.bottom_row.max(vr),
+                right_col: b.right_col.max(vc),
+            },
+        });
+        if bucket.seen_coords.insert(coord) {
+            bucket.by_col.entry(vc).or_default().push((vr, coord));
+        }
+    }
+
+    #[inline]
+    pub(crate) fn axis_write_gen(&self, sheet: SheetId, rect: VisualRect, is_vertical: bool) -> u64 {
+        if is_vertical {
+            self.col_gen
+                .get(&(sheet, rect.left_col))
+                .copied()
+                .unwrap_or(0)
+        } else {
+            self.row_gen
+                .get(&(sheet, rect.top_row))
+                .copied()
+                .unwrap_or(0)
+        }
+    }
+}
+
+pub(crate) struct CachedLookupIndex {
+    pub(crate) write_gen: u64,
+    pub(crate) first_idx: HashMap<ScalarKey, usize>,
+    pub(crate) last_idx: HashMap<ScalarKey, usize>,
+    pub(crate) first_empty: Option<usize>,
+    pub(crate) last_empty: Option<usize>,
+    pub(crate) has_formula_or_spill: bool,
+}
+
+pub(crate) struct CachedCriteriaIndex {
+    pub(crate) write_gen: u64,
+    pub(crate) text_offsets: HashMap<String, Arc<Vec<u32>>>,
+    pub(crate) num_offsets: HashMap<u64, Arc<Vec<u32>>>,
+    pub(crate) bool_offsets: [Arc<Vec<u32>>; 2],
+    pub(crate) err_offsets: HashMap<CellError, Arc<Vec<u32>>>,
+    pub(crate) has_formula_or_spill: bool,
+}
+
+/// Ephemeral caches scoped to a single `CalcGraph::recalculate_dirty()` pass (automatically
+/// dropped when the pass ends, and per-axis invalidated if any formula writes into a cached axis).
+#[derive(Default)]
+pub(crate) struct RecalcPassCaches {
+    pub(crate) lookup_exact: HashMap<(SheetId, VisualRect, bool), CachedLookupIndex>,
+    pub(crate) criteria_exact: HashMap<(SheetId, VisualRect, bool), CachedCriteriaIndex>,
 }
 
 struct DeferredAstCall {
@@ -145,7 +244,7 @@ enum VmTask<'b> {
     ApplyBinary(BinaryOp),
     FinishEagerNamed {
         sheet: SheetId,
-        upper: String,
+        upper: Cow<'b, str>,
         arity: usize,
     },
     AfterCallee {
@@ -188,12 +287,21 @@ enum VmTask<'b> {
         env: LexicalEnv,
         pair_offset: usize,
     },
+    IfsMultiCombine {
+        first_cond: Array2D,
+        remaining_count: usize,
+    },
     SwitchAfterTarget {
         sheet: SheetId,
         args: &'b [ExprAst],
         env: LexicalEnv,
     },
     SwitchAfterCase(Box<SwitchCaseState<'b>>),
+    SwitchMultiCombine {
+        target_arr: Array2D,
+        first_case: Option<Array2D>,
+        remaining_count: usize,
+    },
     ChooseAfterIndex {
         sheet: SheetId,
         args: &'b [ExprAst],
@@ -213,14 +321,19 @@ struct EvalVm<'b> {
 }
 
 impl<'b> EvalVm<'b> {
-    fn new(sheet: SheetId, ast: &'b ExprAst, env: &LexicalEnv) -> Self {
+    fn with_vals(
+        sheet: SheetId,
+        ast: &'b ExprAst,
+        env: &LexicalEnv,
+        vals: Vec<EvalValue>,
+    ) -> Self {
         Self {
             tasks: vec![VmTask::Eval {
                 sheet,
                 ast,
                 env: Arc::clone(env),
             }],
-            vals: Vec::new(),
+            vals,
         }
     }
 }
@@ -266,6 +379,10 @@ pub struct EvalSession<'a> {
     pub cycle_targets: RefCell<Vec<CellCoord>>,
     /// Freshly evaluated cell values computed earlier in the current recalculation pass.
     pub overlay_values: &'a HashMap<CellCoord, EvalScalar>,
+    /// Optional spatial index over `overlay_values` (populated during `recalculate_dirty`).
+    pub(crate) overlay_index: Option<&'a OverlaySheetIndex>,
+    /// Optional per-pass lookup/criteria/defined-name caches (populated during `recalculate_dirty`).
+    pub(crate) pass_caches: Option<&'a RefCell<RecalcPassCaches>>,
     /// Optional overlay spill rects computed during read-only hypothetical evaluation
     /// (e.g. Custom Data Validation); `Some(rect)` overrides the spill bounds of `anchor`,
     /// `None` indicates `anchor` no longer spills in the overlay (`#SPILL!` or scalar).
@@ -275,7 +392,13 @@ pub struct EvalSession<'a> {
     pub(crate) active_set: Option<&'a HashSet<CellCoord>>,
     pub(crate) evaluated_cells: Option<&'a HashSet<CellCoord>>,
     pub(crate) include_evaluated_reads: bool,
+    /// True only when at least one cell on `active_cells` has downstream dependents (so clean
+    /// formula reads by leaf formulas skip `read_formulas` tracking and forward BFS completely).
+    pub(crate) track_uneval_reads: bool,
+    pub(crate) empty_env: LexicalEnv,
     pub(crate) read_formulas: RefCell<ReadFormulaTracker>,
+    /// Reusable value stacks for nested `eval_expr` invocations (avoids per-eval `Vec` churn).
+    pub(crate) vm_vals_pool: Vec<Vec<EvalValue>>,
 }
 
 impl<'a> EvalSession<'a> {
@@ -309,13 +432,16 @@ impl<'a> EvalSession<'a> {
 
     #[inline]
     pub(crate) fn record_unevaluated_formula_read(&self, coord: CellCoord) {
-        if coord == self.caller || self.is_active_cell(coord) {
+        if !self.track_uneval_reads || coord == self.caller || self.is_active_cell(coord) {
             return;
         }
         if !self.include_evaluated_reads
             && !self.graph.is_active_circular_coord(coord)
             && self.evaluated_cells.is_some_and(|ev| ev.contains(&coord))
         {
+            return;
+        }
+        if !self.graph.formula_can_depend_on_other_formula(coord) {
             return;
         }
         self.read_formulas.borrow_mut().record(coord);
@@ -327,6 +453,45 @@ impl<'a> EvalSession<'a> {
         if !targets.contains(&coord) {
             targets.push(coord);
         }
+    }
+
+    /// Records any active call-stack cells (or circular spill owners) intersecting `(target, rect)`
+    /// in `O(|active_cells|)` time so indexed/direct-reference fast paths (`*IF`, `*IFS`,
+    /// `VLOOKUP`, `HLOOKUP`, `XLOOKUP`, `MATCH`, `XMATCH`, `LOOKUP`) can never bypass circular
+    /// references even when 0 rows match or an error short-circuits.
+    pub fn record_active_cycles_in_area(&self, target: &SheetTarget, rect: VisualRect) -> bool {
+        let SheetTarget::Local(sid) = *target else {
+            return false;
+        };
+        let Some(sheet) = self.wb.sheet(sid) else {
+            return false;
+        };
+        let mut hit = false;
+        for &ac in self.active_cells {
+            if ac.sheet == sid {
+                let direct_in_rect = sheet
+                    .rows
+                    .index_of(ac.row)
+                    .zip(sheet.cols.index_of(ac.col))
+                    .is_some_and(|(vr, vc)| rect.contains(vr, vc));
+                if direct_in_rect || self.graph.active_cell_spills_into_rect(sheet, ac, rect) {
+                    self.record_cycle_hit(ac);
+                    hit = true;
+                }
+            }
+        }
+        if self.graph.has_any_circular_spills() {
+            self.graph
+                .for_each_circular_spill_in_rect(sheet, rect, |_gc, owner| {
+                    if self.is_active_cell(owner) {
+                        self.record_cycle_hit(owner);
+                        hit = true;
+                    } else if self.track_uneval_reads {
+                        self.record_unevaluated_formula_read(owner);
+                    }
+                });
+        }
+        hit
     }
 
     /// Precomputes whether `self.active_cells` or `self.overlay_values` intersects `(target, rect)`
@@ -361,24 +526,33 @@ impl<'a> EvalSession<'a> {
                 }
             }
         }
-        let cells = (rect.row_span() as usize).saturating_mul(rect.col_span() as usize);
-        let check_overlay = if cells < self.overlay_values.len() {
-            (rect.top_row..=rect.bottom_row).any(|vr| {
-                (rect.left_col..=rect.right_col).any(|vc| {
-                    sheet.cell_ids_at(vr, vc).is_some_and(|(row, col)| {
-                        self.overlay_values.contains_key(&CellCoord::new(sid, row, col))
+        let check_overlay = if self.overlay_values.is_empty() {
+            false
+        } else if let Some(idx) = self.overlay_index {
+            idx.sheets
+                .get(&sid)
+                .is_some_and(|b| b.bbox.is_some_and(|bb| bb.intersects(rect)))
+        } else {
+            let cells = (rect.row_span() as usize).saturating_mul(rect.col_span() as usize);
+            if cells < self.overlay_values.len() {
+                (rect.top_row..=rect.bottom_row).any(|vr| {
+                    (rect.left_col..=rect.right_col).any(|vc| {
+                        sheet.cell_ids_at(vr, vc).is_some_and(|(row, col)| {
+                            self.overlay_values
+                                .contains_key(&CellCoord::new(sid, row, col))
+                        })
                     })
                 })
-            })
-        } else {
-            self.overlay_values.keys().any(|coord| {
-                coord.sheet == sid
-                    && sheet
-                        .rows
-                        .index_of(coord.row)
-                        .zip(sheet.cols.index_of(coord.col))
-                        .is_some_and(|(vr, vc)| rect.contains(vr, vc))
-            })
+            } else {
+                self.overlay_values.keys().any(|coord| {
+                    coord.sheet == sid
+                        && sheet
+                            .rows
+                            .index_of(coord.row)
+                            .zip(sheet.cols.index_of(coord.col))
+                            .is_some_and(|(vr, vc)| rect.contains(vr, vc))
+                })
+            }
         };
         AreaScanFlags {
             local_sheet: Some(sid),
@@ -387,13 +561,574 @@ impl<'a> EvalSession<'a> {
         }
     }
 
+    /// Visits every `(coord, vr, vc, &EvalScalar)` in `self.overlay_values` that lies on `sid`
+    /// inside `rect`, using the `O(1)` per-sheet/per-col spatial index when available.
+    pub(crate) fn for_each_overlay_in_rect<F>(
+        &self,
+        sid: SheetId,
+        sheet: &SheetStore,
+        rect: VisualRect,
+        mut f: F,
+    ) where
+        F: FnMut(CellCoord, u32, u32, &EvalScalar),
+    {
+        if self.overlay_values.is_empty() {
+            return;
+        }
+        if let Some(idx) = self.overlay_index {
+            let Some(bucket) = idx.sheets.get(&sid) else {
+                return;
+            };
+            if !bucket.bbox.is_some_and(|bb| bb.intersects(rect)) {
+                return;
+            }
+            if (rect.col_span() as usize) <= bucket.by_col.len() {
+                for vc in rect.left_col..=rect.right_col {
+                    if let Some(entries) = bucket.by_col.get(&vc) {
+                        for &(vr, coord) in entries {
+                            if vr >= rect.top_row && vr <= rect.bottom_row {
+                                if let Some(ov) = self.overlay_values.get(&coord) {
+                                    f(coord, vr, vc, ov);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (&vc, entries) in &bucket.by_col {
+                    if vc >= rect.left_col && vc <= rect.right_col {
+                        for &(vr, coord) in entries {
+                            if vr >= rect.top_row && vr <= rect.bottom_row {
+                                if let Some(ov) = self.overlay_values.get(&coord) {
+                                    f(coord, vr, vc, ov);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        for (&coord, ov) in self.overlay_values {
+            if coord.sheet == sid {
+                if let (Some(vr), Some(vc)) =
+                    (sheet.rows.index_of(coord.row), sheet.cols.index_of(coord.col))
+                {
+                    if rect.contains(vr, vc) {
+                        f(coord, vr, vc, ov);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Attempts an `O(1)` per-recalc-pass exact-match lookup on a 1D local reference `key_rect`
+    /// (`is_vertical == true` requires `left_col == right_col`; `false` requires `top_row == bottom_row`).
+    /// Returns `None` if caching is unavailable or unsafe (external sheet, active cycle in range,
+    /// or `track_uneval_reads` with formulas inside `key_rect`).
+    pub(crate) fn lookup_exact_in_local_1d(
+        &self,
+        sid: SheetId,
+        key_rect: VisualRect,
+        is_vertical: bool,
+        needle: &EvalScalar,
+        reverse: bool,
+    ) -> Option<Result<Option<usize>, CellError>> {
+        if let Some(e) = needle.as_error() {
+            return Some(Err(e));
+        }
+        let caches_cell = self.pass_caches?;
+        let sheet = self.wb.sheet(sid)?;
+        let flags = self.area_scan_flags(&SheetTarget::Local(sid), sheet, key_rect);
+        if flags.check_active {
+            return None;
+        }
+        let write_gen = self
+            .overlay_index
+            .map_or(0, |idx| idx.axis_write_gen(sid, key_rect, is_vertical));
+        let cache_key = (sid, key_rect, is_vertical);
+
+        {
+            let caches = caches_cell.borrow();
+            if let Some(entry) = caches.lookup_exact.get(&cache_key) {
+                if entry.write_gen == write_gen {
+                    if self.track_uneval_reads && entry.has_formula_or_spill {
+                        return None;
+                    }
+                    let hit = match needle {
+                        EvalScalar::Empty => {
+                            if reverse {
+                                entry.last_empty
+                            } else {
+                                entry.first_empty
+                            }
+                        }
+                        _ => {
+                            let sk = ScalarKey::from_scalar(needle);
+                            if reverse {
+                                entry.last_idx.get(&sk).copied()
+                            } else {
+                                entry.first_idx.get(&sk).copied()
+                            }
+                        }
+                    };
+                    return Some(Ok(hit));
+                }
+            }
+        }
+
+        // Build index once for this `(sid, key_rect, is_vertical, write_gen)`.
+        let len = if is_vertical {
+            key_rect.row_span() as usize
+        } else {
+            key_rect.col_span() as usize
+        };
+        let strings = &self.wb.strings;
+        let has_unattached = self.graph.has_unattached_formulas();
+        let has_spills = self.graph.has_any_spills();
+
+        let mut first_idx: HashMap<ScalarKey, usize> = HashMap::new();
+        let mut last_idx: HashMap<ScalarKey, usize> = HashMap::new();
+        let mut has_formula_or_spill = false;
+        if self.graph.has_any_circular_spills() {
+            self.graph
+                .for_each_circular_spill_in_rect(sheet, key_rect, |_gc, _owner| {
+                    has_formula_or_spill = true;
+                });
+        }
+        let mut first_empty: Option<usize> = None;
+        let mut last_empty: Option<usize> = None;
+        let mut expected_next: usize = 0;
+
+        if !flags.check_overlay {
+            let mut cycle_hit = None;
+            self.for_each_sheet_cell_in_rect(sheet, key_rect, |vr, vc, rid, cid, view| {
+                if !has_formula_or_spill {
+                    let coord = CellCoord::new(sid, rid, cid);
+                    if view.formula.is_some()
+                        || (has_unattached && self.graph.has_formula_coord(coord))
+                        || (has_spills && self.graph.effective_spill_owner_coord(self.wb, coord).is_some())
+                    {
+                        has_formula_or_spill = true;
+                    }
+                }
+                let idx = if is_vertical {
+                    (vr - key_rect.top_row) as usize
+                } else {
+                    (vc - key_rect.left_col) as usize
+                };
+                if idx > expected_next {
+                    if first_empty.is_none() {
+                        first_empty = Some(expected_next);
+                    }
+                    last_empty = Some(idx - 1);
+                }
+                expected_next = idx + 1;
+
+                let sc =
+                    self.resolve_visited_value(flags, rid, cid, &view.value, strings, &mut cycle_hit);
+                match sc {
+                    EvalScalar::Error(_) => {}
+                    EvalScalar::Empty => {
+                        if first_empty.is_none() {
+                            first_empty = Some(idx);
+                        }
+                        last_empty = Some(idx);
+                    }
+                    _ => {
+                        let sk = ScalarKey::from_scalar(&sc);
+                        first_idx.entry(sk.clone()).or_insert(idx);
+                        last_idx.insert(sk, idx);
+                    }
+                }
+            });
+            if expected_next < len {
+                if first_empty.is_none() {
+                    first_empty = Some(expected_next);
+                }
+                last_empty = Some(len - 1);
+            }
+        } else {
+            // Overlay intersects `key_rect`: collect `(idx, EvalScalar)` overrides cleanly so empty
+            // tracking and duplicate ordering stay 100% exact.
+            let mut overrides: HashMap<usize, EvalScalar> = HashMap::new();
+            self.for_each_overlay_in_rect(sid, sheet, key_rect, |_coord, vr, vc, ov| {
+                let idx = if is_vertical {
+                    (vr - key_rect.top_row) as usize
+                } else {
+                    (vc - key_rect.left_col) as usize
+                };
+                overrides.insert(idx, ov.clone());
+            });
+            if !overrides.is_empty() {
+                has_formula_or_spill = true;
+            }
+            let mut visited: Vec<(usize, EvalScalar)> = Vec::new();
+            let mut seen_idx: HashSet<usize> = HashSet::new();
+            let mut cycle_hit = None;
+            self.for_each_sheet_cell_in_rect(sheet, key_rect, |vr, vc, rid, cid, view| {
+                if !has_formula_or_spill {
+                    let coord = CellCoord::new(sid, rid, cid);
+                    if view.formula.is_some()
+                        || (has_unattached && self.graph.has_formula_coord(coord))
+                        || (has_spills && self.graph.effective_spill_owner_coord(self.wb, coord).is_some())
+                    {
+                        has_formula_or_spill = true;
+                    }
+                }
+                let idx = if is_vertical {
+                    (vr - key_rect.top_row) as usize
+                } else {
+                    (vc - key_rect.left_col) as usize
+                };
+                seen_idx.insert(idx);
+                let sc = if let Some(ov) = overrides.get(&idx) {
+                    ov.clone()
+                } else {
+                    self.resolve_visited_value(
+                        AreaScanFlags {
+                            check_overlay: false,
+                            ..flags
+                        },
+                        rid,
+                        cid,
+                        &view.value,
+                        strings,
+                        &mut cycle_hit,
+                    )
+                };
+                visited.push((idx, sc));
+            });
+            for (idx, ov) in overrides {
+                if seen_idx.insert(idx) {
+                    visited.push((idx, ov));
+                }
+            }
+            visited.sort_unstable_by_key(|&(i, _)| i);
+            for (idx, sc) in visited {
+                if idx > expected_next {
+                    if first_empty.is_none() {
+                        first_empty = Some(expected_next);
+                    }
+                    last_empty = Some(idx - 1);
+                }
+                expected_next = idx + 1;
+                match sc {
+                    EvalScalar::Error(_) => {}
+                    EvalScalar::Empty => {
+                        if first_empty.is_none() {
+                            first_empty = Some(idx);
+                        }
+                        last_empty = Some(idx);
+                    }
+                    _ => {
+                        let sk = ScalarKey::from_scalar(&sc);
+                        first_idx.entry(sk.clone()).or_insert(idx);
+                        last_idx.insert(sk, idx);
+                    }
+                }
+            }
+            if expected_next < len {
+                if first_empty.is_none() {
+                    first_empty = Some(expected_next);
+                }
+                last_empty = Some(len - 1);
+            }
+        }
+
+        let hit = match needle {
+            EvalScalar::Empty => {
+                if reverse {
+                    last_empty
+                } else {
+                    first_empty
+                }
+            }
+            _ => {
+                let sk = ScalarKey::from_scalar(needle);
+                if reverse {
+                    last_idx.get(&sk).copied()
+                } else {
+                    first_idx.get(&sk).copied()
+                }
+            }
+        };
+
+        let mut caches = caches_cell.borrow_mut();
+        caches.lookup_exact.insert(
+            cache_key,
+            CachedLookupIndex {
+                write_gen,
+                first_idx,
+                last_idx,
+                first_empty,
+                last_empty,
+                has_formula_or_spill,
+            },
+        );
+        Some(Ok(hit))
+    }
+
+    /// Attempts an `O(1)` per-recalc-pass exact criteria posting-list lookup on a 1D local reference
+    /// (`left_col == right_col` or `top_row == bottom_row`) for exact equality predicates
+    /// (`Text { Eq, !wildcards }`, `Numeric { Eq }`, `Boolean { Eq }`, `Error { Eq }`).
+    /// Returns sorted ascending 0-based offsets along the 1D span wrapped in `Arc<Vec<u32>>`.
+    pub(crate) fn criteria_exact_offsets_in_local_1d(
+        &self,
+        sid: SheetId,
+        rect: VisualRect,
+        crit: &CompiledCriteria,
+        date1904: bool,
+    ) -> Option<Arc<Vec<u32>>> {
+        let is_vertical = if rect.left_col == rect.right_col {
+            true
+        } else if rect.top_row == rect.bottom_row {
+            false
+        } else {
+            return None;
+        };
+        let query_kind = match crit {
+            CompiledCriteria::Text {
+                op: CmpOp::Eq,
+                raw: _,
+                matcher,
+            } if !matcher.has_wildcards() => 0u8,
+            CompiledCriteria::Numeric {
+                op: CmpOp::Eq,
+                target: _,
+            } => 1u8,
+            CompiledCriteria::Boolean {
+                op: CmpOp::Eq,
+                target: _,
+            } => 2u8,
+            CompiledCriteria::Error {
+                op: CmpOp::Eq,
+                target: _,
+            } => 3u8,
+            _ => {
+                let _ = date1904;
+                return None;
+            }
+        };
+        let caches_cell = self.pass_caches?;
+        let sheet = self.wb.sheet(sid)?;
+        let flags = self.area_scan_flags(&SheetTarget::Local(sid), sheet, rect);
+        if flags.check_active {
+            return None;
+        }
+        let write_gen = self
+            .overlay_index
+            .map_or(0, |idx| idx.axis_write_gen(sid, rect, is_vertical));
+        let cache_key = (sid, rect, date1904);
+
+        let empty_arc = || Arc::new(Vec::new());
+        let lookup_from = |entry: &CachedCriteriaIndex| -> Arc<Vec<u32>> {
+            match (query_kind, crit) {
+                (0, CompiledCriteria::Text { raw, .. }) => {
+                    let folded = fold_unicode_lowercase(raw);
+                    entry
+                        .text_offsets
+                        .get(&folded)
+                        .map_or_else(empty_arc, Arc::clone)
+                }
+                (1, CompiledCriteria::Numeric { target, .. }) => {
+                    let key = round_15_significant(*target).to_bits();
+                    entry
+                        .num_offsets
+                        .get(&key)
+                        .map_or_else(empty_arc, Arc::clone)
+                }
+                (2, CompiledCriteria::Boolean { target, .. }) => {
+                    Arc::clone(&entry.bool_offsets[usize::from(*target)])
+                }
+                (3, CompiledCriteria::Error { target, .. }) => entry
+                    .err_offsets
+                    .get(target)
+                    .map_or_else(empty_arc, Arc::clone),
+                _ => empty_arc(),
+            }
+        };
+
+        {
+            let caches = caches_cell.borrow();
+            if let Some(entry) = caches.criteria_exact.get(&cache_key) {
+                if entry.write_gen == write_gen {
+                    if self.track_uneval_reads && entry.has_formula_or_spill {
+                        return None;
+                    }
+                    return Some(lookup_from(entry));
+                }
+            }
+        }
+
+        let strings = &self.wb.strings;
+        let has_unattached = self.graph.has_unattached_formulas();
+        let has_spills = self.graph.has_any_spills();
+
+        let mut text_map: HashMap<String, Vec<u32>> = HashMap::new();
+        let mut num_map: HashMap<u64, Vec<u32>> = HashMap::new();
+        let mut bool_vecs: [Vec<u32>; 2] = [Vec::new(), Vec::new()];
+        let mut err_map: HashMap<CellError, Vec<u32>> = HashMap::new();
+        let mut has_formula_or_spill = false;
+        if self.graph.has_any_circular_spills() {
+            self.graph
+                .for_each_circular_spill_in_rect(sheet, rect, |_gc, _owner| {
+                    has_formula_or_spill = true;
+                });
+        }
+
+        let mut push_cell = |off: u32, sc: EvalScalar| match sc {
+            EvalScalar::Empty => {}
+            EvalScalar::Number(n) => {
+                num_map
+                    .entry(round_15_significant(n).to_bits())
+                    .or_default()
+                    .push(off);
+            }
+            EvalScalar::Bool(b) => {
+                bool_vecs[usize::from(b)].push(off);
+            }
+            EvalScalar::Error(e) => {
+                err_map.entry(e).or_default().push(off);
+            }
+            EvalScalar::Text(s) => {
+                let folded = fold_unicode_lowercase(&s);
+                text_map.entry(folded).or_default().push(off);
+                if let Some(parsed_n) = parse_scalar_text_to_number(&s, date1904) {
+                    num_map
+                        .entry(round_15_significant(parsed_n).to_bits())
+                        .or_default()
+                        .push(off);
+                }
+            }
+        };
+
+        if !flags.check_overlay {
+            let mut cycle_hit = None;
+            self.for_each_sheet_cell_in_rect(sheet, rect, |vr, vc, rid, cid, view| {
+                if !has_formula_or_spill {
+                    let coord = CellCoord::new(sid, rid, cid);
+                    if view.formula.is_some()
+                        || (has_unattached && self.graph.has_formula_coord(coord))
+                        || (has_spills && self.graph.effective_spill_owner_coord(self.wb, coord).is_some())
+                    {
+                        has_formula_or_spill = true;
+                    }
+                }
+                let off = if is_vertical {
+                    vr - rect.top_row
+                } else {
+                    vc - rect.left_col
+                };
+                let sc =
+                    self.resolve_visited_value(flags, rid, cid, &view.value, strings, &mut cycle_hit);
+                push_cell(off, sc);
+            });
+        } else {
+            let mut overrides: HashMap<u32, EvalScalar> = HashMap::new();
+            self.for_each_overlay_in_rect(sid, sheet, rect, |_coord, vr, vc, ov| {
+                let off = if is_vertical {
+                    vr - rect.top_row
+                } else {
+                    vc - rect.left_col
+                };
+                overrides.insert(off, ov.clone());
+            });
+            if !overrides.is_empty() {
+                has_formula_or_spill = true;
+            }
+            let mut items: Vec<(u32, EvalScalar)> = Vec::new();
+            let mut seen: HashSet<u32> = HashSet::new();
+            let mut cycle_hit = None;
+            self.for_each_sheet_cell_in_rect(sheet, rect, |vr, vc, rid, cid, view| {
+                if !has_formula_or_spill {
+                    let coord = CellCoord::new(sid, rid, cid);
+                    if view.formula.is_some()
+                        || (has_unattached && self.graph.has_formula_coord(coord))
+                        || (has_spills && self.graph.effective_spill_owner_coord(self.wb, coord).is_some())
+                    {
+                        has_formula_or_spill = true;
+                    }
+                }
+                let off = if is_vertical {
+                    vr - rect.top_row
+                } else {
+                    vc - rect.left_col
+                };
+                seen.insert(off);
+                let sc = if let Some(ov) = overrides.get(&off) {
+                    ov.clone()
+                } else {
+                    self.resolve_visited_value(
+                        AreaScanFlags {
+                            check_overlay: false,
+                            ..flags
+                        },
+                        rid,
+                        cid,
+                        &view.value,
+                        strings,
+                        &mut cycle_hit,
+                    )
+                };
+                items.push((off, sc));
+            });
+            for (off, ov) in overrides {
+                if seen.insert(off) {
+                    items.push((off, ov));
+                }
+            }
+            items.sort_unstable_by_key(|&(o, _)| o);
+            for (off, sc) in items {
+                push_cell(off, sc);
+            }
+        }
+
+        let built = CachedCriteriaIndex {
+            write_gen,
+            text_offsets: text_map.into_iter().map(|(k, v)| (k, Arc::new(v))).collect(),
+            num_offsets: num_map.into_iter().map(|(k, v)| (k, Arc::new(v))).collect(),
+            bool_offsets: [Arc::new(bool_vecs[0].clone()), Arc::new(bool_vecs[1].clone())],
+            err_offsets: err_map.into_iter().map(|(k, v)| (k, Arc::new(v))).collect(),
+            has_formula_or_spill,
+        };
+        let res = lookup_from(&built);
+        caches_cell
+            .borrow_mut()
+            .criteria_exact
+            .insert(cache_key, built);
+        Some(res)
+    }
+
+    pub(crate) fn cached_defined_name_ast(
+        &self,
+        scope_sheet: SheetId,
+        canonical_name: &str,
+        formula_str: &str,
+    ) -> Option<Arc<ExprAst>> {
+        self.graph
+            .cached_defined_name_ast(self.wb, scope_sheet, canonical_name, formula_str)
+    }
+
     /// Visits populated cells in `rect` on `sheet`, using adaptive strip-mining on sparse mega-ranges
     /// (`1,048,576` rows with `65..4,096` populated rows) and a single-lookup `DenseNumericRow` fast-path
     /// on dense numeric columns so `=SUM(A:A)` stays fast without redundant lookups.
+    #[inline]
     pub fn for_each_sheet_cell_in_rect<F>(&self, sheet: &SheetStore, rect: VisualRect, mut f: F)
     where
         F: FnMut(u32, u32, RowId, ColId, CellView),
     {
+        self.for_each_sheet_cell_in_rect_dyn(sheet, rect, &mut f);
+    }
+
+    #[inline(never)]
+    fn for_each_sheet_cell_in_rect_dyn(
+        &self,
+        sheet: &SheetStore,
+        rect: VisualRect,
+        f: &mut dyn FnMut(u32, u32, RowId, ColId, CellView),
+    ) {
         if sheet.rows.is_empty() || sheet.cols.is_empty() {
             return;
         }
@@ -408,6 +1143,7 @@ impl<'a> EvalSession<'a> {
             .wb
             .sheet(sheet.id)
             .is_some_and(|s| std::ptr::eq(s, sheet));
+        let mut active_in_rect = false;
         if is_local_sheet {
             for &ac in self.active_cells {
                 if ac.sheet == sheet.id {
@@ -417,28 +1153,47 @@ impl<'a> EvalSession<'a> {
                         .zip(sheet.cols.index_of(ac.col))
                         .is_some_and(|(vr, vc)| rect.contains(vr, vc));
                     if direct_in_rect || self.graph.active_cell_spills_into_rect(sheet, ac, rect) {
+                        active_in_rect = true;
                         self.record_cycle_hit(ac);
                     }
                 }
             }
-            self.graph
-                .for_each_circular_spill_in_rect(sheet, rect, |_gc, owner| {
-                    if self.is_active_cell(owner) {
-                        self.record_cycle_hit(owner);
-                    } else {
-                        self.record_unevaluated_formula_read(owner);
-                    }
-                });
+            if self.graph.has_any_circular_spills() {
+                self.graph
+                    .for_each_circular_spill_in_rect(sheet, rect, |_gc, owner| {
+                        if self.is_active_cell(owner) {
+                            active_in_rect = true;
+                            self.record_cycle_hit(owner);
+                        } else {
+                            self.record_unevaluated_formula_read(owner);
+                        }
+                    });
+            }
         }
+        let need_observe = is_local_sheet && (active_in_rect || self.track_uneval_reads);
+        let has_unattached = need_observe && self.graph.has_unattached_formulas();
+        let has_spills = need_observe && self.graph.has_any_spills();
         let mut observe_and_call = |vr: u32, vc: u32, rid: RowId, cid: ColId, view: CellView| {
-            if is_local_sheet {
+            if need_observe {
                 let coord = CellCoord::new(sheet.id, rid, cid);
-                if let Some(hit) = self.active_cycle_owner_of(coord) {
-                    self.record_cycle_hit(hit);
-                } else if view.formula.is_some() || self.graph.has_formula_coord(coord) {
-                    self.record_unevaluated_formula_read(coord);
-                } else if let Some(owner) = self.graph.effective_spill_owner_coord(self.wb, coord) {
-                    self.record_unevaluated_formula_read(owner);
+                if active_in_rect {
+                    if let Some(hit) = self.active_cycle_owner_of(coord) {
+                        self.record_cycle_hit(hit);
+                        f(vr, vc, rid, cid, view);
+                        return;
+                    }
+                }
+                if self.track_uneval_reads {
+                    if view.formula.is_some()
+                        || (has_unattached && self.graph.has_formula_coord(coord))
+                    {
+                        self.record_unevaluated_formula_read(coord);
+                    } else if has_spills {
+                        if let Some(owner) = self.graph.effective_spill_owner_coord(self.wb, coord)
+                        {
+                            self.record_unevaluated_formula_read(owner);
+                        }
+                    }
                 }
             }
             f(vr, vc, rid, cid, view);
@@ -492,13 +1247,22 @@ impl<'a> EvalSession<'a> {
                 {
                     let v_row = r_start + offset as u32;
                     if let Some(dense) = sheet.dense_numeric_row(rid) {
-                        let cids = dense.col_ids();
-                        if cids.as_ptr() != cached_ptr || cids.len() != cached_len {
-                            cached_ptr = cids.as_ptr();
-                            cached_len = cids.len();
-                            cached_off = cids.iter().position(|&c| c == target_cid);
-                        }
-                        if let Some(off) = cached_off {
+                        let off = if let Some(base) = dense.contiguous_base() {
+                            target_cid
+                                .0
+                                .checked_sub(base)
+                                .and_then(|d| usize::try_from(d).ok())
+                                .filter(|&rel| rel < dense.len())
+                        } else {
+                            let cids = dense.col_ids();
+                            if cids.as_ptr() != cached_ptr || cids.len() != cached_len {
+                                cached_ptr = cids.as_ptr();
+                                cached_len = cids.len();
+                                cached_off = cids.iter().position(|&c| c == target_cid);
+                            }
+                            cached_off
+                        };
+                        if let Some(off) = off {
                             if dense.is_valid_at(off) {
                                 observe_and_call(
                                     v_row,
@@ -628,21 +1392,50 @@ impl<'a> EvalSession<'a> {
         if let SheetTarget::Local(sid) = *target {
             if let Some((rid, cid)) = sheet.cell_ids_at(visual_row, visual_col) {
                 let coord = CellCoord::new(sid, rid, cid);
-                if let Some(hit) = self.active_cycle_owner_of(coord) {
-                    self.record_cycle_hit(hit);
-                    return EvalScalar::Error(CellError::Calc);
-                }
-                if sheet.get_formula(rid, cid).is_some() || self.graph.has_formula_coord(coord) {
-                    self.record_unevaluated_formula_read(coord);
-                } else if let Some(owner) = self.graph.effective_spill_owner_coord(self.wb, coord) {
-                    self.record_unevaluated_formula_read(owner);
-                }
-                if !self.overlay_values.is_empty() {
-                    if let Some(ov) = self.overlay_values.get(&coord) {
-                        return ov.clone();
+                if !self.active_cells.is_empty() {
+                    if let Some(hit) = self.active_cycle_owner_of(coord) {
+                        self.record_cycle_hit(hit);
+                        return EvalScalar::Error(CellError::Calc);
                     }
                 }
+                let cell_view = if !self.overlay_values.is_empty() {
+                    if let Some(ov) = self.overlay_values.get(&coord) {
+                        if self.track_uneval_reads {
+                            if sheet.get_formula(rid, cid).is_some()
+                                || (self.graph.has_unattached_formulas()
+                                    && self.graph.has_formula_coord(coord))
+                            {
+                                self.record_unevaluated_formula_read(coord);
+                            } else if self.graph.has_any_spills() {
+                                if let Some(owner) =
+                                    self.graph.effective_spill_owner_coord(self.wb, coord)
+                                {
+                                    self.record_unevaluated_formula_read(owner);
+                                }
+                            }
+                        }
+                        return ov.clone();
+                    }
+                    sheet.get_cell(rid, cid)
+                } else {
+                    sheet.get_cell(rid, cid)
+                };
+                if self.track_uneval_reads {
+                    if cell_view.formula.is_some()
+                        || (self.graph.has_unattached_formulas()
+                            && self.graph.has_formula_coord(coord))
+                    {
+                        self.record_unevaluated_formula_read(coord);
+                    } else if self.graph.has_any_spills() {
+                        if let Some(owner) = self.graph.effective_spill_owner_coord(self.wb, coord)
+                        {
+                            self.record_unevaluated_formula_read(owner);
+                        }
+                    }
+                }
+                return EvalScalar::from_cell_value(&cell_view.value, strings);
             }
+            return EvalScalar::Empty;
         }
         EvalScalar::from_cell_value(&sheet.get_value_at(visual_row, visual_col), strings)
     }
@@ -661,21 +1454,48 @@ impl<'a> EvalSession<'a> {
         if let SheetTarget::Local(sid) = *target {
             if let Some((rid, cid)) = sheet.cell_ids_at(visual_row, visual_col) {
                 let coord = CellCoord::new(sid, rid, cid);
-                if let Some(hit) = self.active_cycle_owner_of(coord) {
-                    self.record_cycle_hit(hit);
-                    return (EvalScalar::Error(CellError::Calc), Some(hit));
-                }
-                if sheet.get_formula(rid, cid).is_some() || self.graph.has_formula_coord(coord) {
-                    self.record_unevaluated_formula_read(coord);
-                } else if let Some(owner) = self.graph.effective_spill_owner_coord(self.wb, coord) {
-                    self.record_unevaluated_formula_read(owner);
+                if !self.active_cells.is_empty() {
+                    if let Some(hit) = self.active_cycle_owner_of(coord) {
+                        self.record_cycle_hit(hit);
+                        return (EvalScalar::Error(CellError::Calc), Some(hit));
+                    }
                 }
                 if !self.overlay_values.is_empty() {
                     if let Some(ov) = self.overlay_values.get(&coord) {
+                        if self.track_uneval_reads {
+                            if sheet.get_formula(rid, cid).is_some()
+                                || (self.graph.has_unattached_formulas()
+                                    && self.graph.has_formula_coord(coord))
+                            {
+                                self.record_unevaluated_formula_read(coord);
+                            } else if self.graph.has_any_spills() {
+                                if let Some(owner) =
+                                    self.graph.effective_spill_owner_coord(self.wb, coord)
+                                {
+                                    self.record_unevaluated_formula_read(owner);
+                                }
+                            }
+                        }
                         return (ov.clone(), None);
                     }
                 }
+                let cell_view = sheet.get_cell(rid, cid);
+                if self.track_uneval_reads {
+                    if cell_view.formula.is_some()
+                        || (self.graph.has_unattached_formulas()
+                            && self.graph.has_formula_coord(coord))
+                    {
+                        self.record_unevaluated_formula_read(coord);
+                    } else if self.graph.has_any_spills() {
+                        if let Some(owner) = self.graph.effective_spill_owner_coord(self.wb, coord)
+                        {
+                            self.record_unevaluated_formula_read(owner);
+                        }
+                    }
+                }
+                return (EvalScalar::from_cell_value(&cell_view.value, strings), None);
             }
+            return (EvalScalar::Empty, None);
         }
         (
             EvalScalar::from_cell_value(&sheet.get_value_at(visual_row, visual_col), strings),
@@ -802,7 +1622,7 @@ impl<'a> EvalSession<'a> {
         let rect = self.effective_materialized_rect(area).ok_or(CellError::Ref)?;
         let rows = (rect.row_span() as usize).max(1);
         let cols = (rect.col_span() as usize).max(1);
-        if rows.saturating_mul(cols) > 4_194_304 {
+        if rows.saturating_mul(cols) > MAX_ARRAY_CELLS {
             return Err(CellError::Num);
         }
         let flags = self.area_scan_flags(&area.target, sheet, rect);
@@ -859,21 +1679,15 @@ impl<'a> EvalSession<'a> {
         }
         if flags.check_overlay {
             if let Some(sid) = flags.local_sheet {
-                for (&coord, ov) in self.overlay_values {
-                    if coord.sheet == sid && self.active_cycle_owner_of(coord).is_none() {
-                        if let (Some(vr), Some(vc)) =
-                            (sheet.rows.index_of(coord.row), sheet.cols.index_of(coord.col))
-                        {
-                            if rect.contains(vr, vc) {
-                                arr.set(
-                                    (vr - rect.top_row) as usize,
-                                    (vc - rect.left_col) as usize,
-                                    ov.clone(),
-                                );
-                            }
-                        }
+                self.for_each_overlay_in_rect(sid, sheet, rect, |coord, vr, vc, ov| {
+                    if self.active_cycle_owner_of(coord).is_none() {
+                        arr.set(
+                            (vr - rect.top_row) as usize,
+                            (vc - rect.left_col) as usize,
+                            ov.clone(),
+                        );
                     }
-                }
+                });
             }
         }
         Ok(arr)
@@ -978,7 +1792,49 @@ impl<'a> EvalSession<'a> {
         if self.depth >= MAX_EVAL_DEPTH {
             return EvalValue::error(CellError::Calc);
         }
-        let mut vm = Box::new(EvalVm::new(owner_sheet, ast, env));
+        // Zero-allocation fast path for leaf ASTs (common in simple cell links and range-typed Defined Names).
+        match ast {
+            ExprAst::OmittedArg => return EvalValue::Omitted,
+            ExprAst::Literal(cv) => {
+                return EvalValue::Scalar(EvalScalar::from_cell_value(cv, &self.wb.strings));
+            }
+            ExprAst::TextLiteral(s) => {
+                return EvalValue::Scalar(EvalScalar::Text(Arc::from(s.as_ref())));
+            }
+            ExprAst::CellRef {
+                sheet: bs,
+                row,
+                col,
+                spill_range,
+            } => {
+                return self.eval_cell_ref(owner_sheet, bs, row, col, *spill_range);
+            }
+            ExprAst::RangeRef {
+                sheet: bs,
+                r1,
+                c1,
+                r2,
+                c2,
+                row_witness,
+                col_witness,
+            } => {
+                return self.eval_range_ref(
+                    owner_sheet,
+                    bs,
+                    r1,
+                    c1,
+                    r2,
+                    c2,
+                    row_witness,
+                    col_witness,
+                );
+            }
+            _ => {}
+        }
+
+        let mut vals = self.vm_vals_pool.pop().unwrap_or_default();
+        vals.clear();
+        let mut vm = EvalVm::with_vals(owner_sheet, ast, env, vals);
         loop {
             match self.drive_vm(&mut vm) {
                 VmStep::Done => break,
@@ -998,9 +1854,15 @@ impl<'a> EvalSession<'a> {
                 }
             }
         }
-        vm.vals
+        let result = vm
+            .vals
             .pop()
-            .unwrap_or_else(|| EvalValue::error(CellError::Calc))
+            .unwrap_or_else(|| EvalValue::error(CellError::Calc));
+        vm.vals.clear();
+        if self.vm_vals_pool.len() < 16 {
+            self.vm_vals_pool.push(vm.vals);
+        }
+        result
     }
 
     #[inline(never)]
@@ -1044,7 +1906,7 @@ impl<'a> EvalSession<'a> {
                         vm.vals.push(res);
                         continue;
                     }
-                    match upper.as_str() {
+                    match upper.as_ref() {
                         "MAP" => {
                             if let Some(step) = self.init_map_vm(&eval_args, vm) {
                                 return step;
@@ -1078,7 +1940,7 @@ impl<'a> EvalSession<'a> {
                         "GROUPBY" | "PIVOTBY" | "INDIRECT" => {
                             return VmStep::RunEager(Box::new(DeferredEagerCall {
                                 sheet,
-                                upper,
+                                upper: upper.into_owned(),
                                 eval_args,
                             }));
                         }
@@ -1118,7 +1980,11 @@ impl<'a> EvalSession<'a> {
                     match callee_val {
                         EvalValue::Callable(LambdaCallable::EtaBuiltin(eta_upper)) => {
                             self.schedule_named_builtin_or_custom_upper(
-                                sheet, eta_upper, args, env, vm,
+                                sheet,
+                                Cow::Owned(eta_upper),
+                                args,
+                                env,
+                                vm,
                             );
                         }
                         other => {
@@ -1162,7 +2028,11 @@ impl<'a> EvalSession<'a> {
                     match def_val {
                         EvalValue::Callable(LambdaCallable::EtaBuiltin(eta_upper)) => {
                             self.schedule_named_builtin_or_custom_upper(
-                                sheet, eta_upper, args, env, vm,
+                                sheet,
+                                Cow::Owned(eta_upper),
+                                args,
+                                env,
+                                vm,
                             );
                         }
                         EvalValue::Callable(callable) => {
@@ -1182,7 +2052,7 @@ impl<'a> EvalSession<'a> {
                             vm.vals.push(EvalValue::error(e));
                         }
                         _ => {
-                            let upper = raw_name.to_ascii_uppercase();
+                            let upper = ascii_upper_cow(raw_name);
                             if functions::is_known_builtin(&upper)
                                 || self.graph.has_custom_function(&upper)
                             {
@@ -1337,6 +2207,36 @@ impl<'a> EvalSession<'a> {
                     pair_offset,
                 } => {
                     let cond_val = vm.vals.pop().expect("IFS condition");
+                    let is_multi = match &cond_val {
+                        EvalValue::Array(arr) => !arr.is_single(),
+                        EvalValue::Reference(rref) => {
+                            rref.areas.len() == 1 && !rref.areas[0].rect.is_single_cell()
+                        }
+                        _ => false,
+                    };
+                    if is_multi {
+                        match self.to_array(&cond_val) {
+                            Err(e) => vm.vals.push(EvalValue::error(e)),
+                            Ok(first_cond) => {
+                                let remaining_count = args.len() - (pair_offset + 1);
+                                vm.tasks.push(VmTask::IfsMultiCombine {
+                                    first_cond,
+                                    remaining_count,
+                                });
+                                for idx in (pair_offset + 1..args.len()).rev() {
+                                    if idx % 2 == 1 {
+                                        vm.tasks.push(VmTask::CoerceOmittedToZero);
+                                    }
+                                    vm.tasks.push(VmTask::Eval {
+                                        sheet,
+                                        ast: &args[idx],
+                                        env: Arc::clone(&env),
+                                    });
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     let sc = self.to_scalar(&cond_val);
                     match sc.to_bool() {
                         Ok(true) => {
@@ -1368,19 +2268,61 @@ impl<'a> EvalSession<'a> {
                         Err(e) => vm.vals.push(EvalValue::error(e)),
                     }
                 }
+                VmTask::IfsMultiCombine {
+                    first_cond,
+                    remaining_count,
+                } => {
+                    let split_at = vm.vals.len() - remaining_count;
+                    let tail = vm.vals.split_off(split_at);
+                    let res = self.combine_multi_ifs(first_cond, &tail);
+                    vm.vals.push(res);
+                }
                 VmTask::SwitchAfterTarget { sheet, args, env } => {
                     let target_val = vm.vals.pop().expect("SWITCH target");
-                    let target_sc = self.to_scalar(&target_val);
-                    if let Some(e) = target_sc.as_error() {
-                        vm.vals.push(EvalValue::error(e));
-                        continue;
-                    }
                     let has_default = (args.len() - 1) % 2 == 1;
                     let pairs_end = if has_default {
                         args.len() - 1
                     } else {
                         args.len()
                     };
+                    let is_multi = match &target_val {
+                        EvalValue::Array(arr) => !arr.is_single(),
+                        EvalValue::Reference(rref) => {
+                            rref.areas.len() == 1 && !rref.areas[0].rect.is_single_cell()
+                        }
+                        _ => false,
+                    };
+                    if is_multi {
+                        match self.to_array(&target_val) {
+                            Err(e) => vm.vals.push(EvalValue::error(e)),
+                            Ok(target_arr) => {
+                                let remaining_count = args.len() - 1;
+                                vm.tasks.push(VmTask::SwitchMultiCombine {
+                                    target_arr,
+                                    first_case: None,
+                                    remaining_count,
+                                });
+                                for idx in (1..args.len()).rev() {
+                                    let is_result_slot = (idx < pairs_end && idx % 2 == 0)
+                                        || (has_default && idx == pairs_end);
+                                    if is_result_slot {
+                                        vm.tasks.push(VmTask::CoerceOmittedToZero);
+                                    }
+                                    vm.tasks.push(VmTask::Eval {
+                                        sheet,
+                                        ast: &args[idx],
+                                        env: Arc::clone(&env),
+                                    });
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    let target_sc = self.to_scalar(&target_val);
+                    if let Some(e) = target_sc.as_error() {
+                        vm.vals.push(EvalValue::error(e));
+                        continue;
+                    }
                     let state = Box::new(SwitchCaseState {
                         sheet,
                         args,
@@ -1399,6 +2341,40 @@ impl<'a> EvalSession<'a> {
                 }
                 VmTask::SwitchAfterCase(mut state) => {
                     let case_val = vm.vals.pop().expect("SWITCH case");
+                    let is_multi = match &case_val {
+                        EvalValue::Array(arr) => !arr.is_single(),
+                        EvalValue::Reference(rref) => {
+                            rref.areas.len() == 1 && !rref.areas[0].rect.is_single_cell()
+                        }
+                        _ => false,
+                    };
+                    if is_multi {
+                        match self.to_array(&case_val) {
+                            Err(e) => vm.vals.push(EvalValue::error(e)),
+                            Ok(case_arr) => {
+                                let start_idx = state.case_idx + 1;
+                                let remaining_count = state.args.len() - start_idx;
+                                vm.tasks.push(VmTask::SwitchMultiCombine {
+                                    target_arr: Array2D::single(state.target_sc),
+                                    first_case: Some(case_arr),
+                                    remaining_count,
+                                });
+                                for idx in (start_idx..state.args.len()).rev() {
+                                    let is_result_slot = (idx < state.pairs_end && idx % 2 == 0)
+                                        || (state.has_default && idx == state.pairs_end);
+                                    if is_result_slot {
+                                        vm.tasks.push(VmTask::CoerceOmittedToZero);
+                                    }
+                                    vm.tasks.push(VmTask::Eval {
+                                        sheet: state.sheet,
+                                        ast: &state.args[idx],
+                                        env: Arc::clone(&state.env),
+                                    });
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     let case_sc = self.to_scalar(&case_val);
                     match excel_scalar_eq(&state.target_sc, &case_sc) {
                         Ok(true) => {
@@ -1431,6 +2407,16 @@ impl<'a> EvalSession<'a> {
                         }
                         Err(e) => vm.vals.push(EvalValue::error(e)),
                     }
+                }
+                VmTask::SwitchMultiCombine {
+                    target_arr,
+                    first_case,
+                    remaining_count,
+                } => {
+                    let split_at = vm.vals.len() - remaining_count;
+                    let tail = vm.vals.split_off(split_at);
+                    let res = self.combine_multi_switch(target_arr, first_case, &tail);
+                    vm.vals.push(res);
                 }
                 VmTask::ChooseAfterIndex { sheet, args, env } => {
                     let idx_val = vm.vals.pop().expect("CHOOSE index");
@@ -1520,38 +2506,42 @@ impl<'a> EvalSession<'a> {
                         vm.vals.push(v);
                     }
                     ExprAst::NameRef(name) => {
-                        let lower = name.to_lowercase();
-                        if let Some(bound) = env.get(&lower) {
-                            vm.vals.push(bound.clone());
-                            continue;
-                        }
-                        if let Some(def) = self.wb.defined_name(name, Some(sheet)) {
-                            let scope_sheet = def.scope.unwrap_or(sheet);
-                            let formula_str = def.formula.clone();
-                            if let Ok(parsed) =
-                                crate::parser::parse_formula(self.wb, scope_sheet, &formula_str)
-                            {
-                                if self.depth >= MAX_EVAL_DEPTH {
-                                    vm.vals.push(EvalValue::error(CellError::Calc));
-                                    continue;
-                                }
-                                self.depth += 1;
-                                vm.tasks.push(VmTask::PopDepth);
-                                return VmStep::EvalDeferred(Box::new(DeferredAstCall {
-                                    sheet: scope_sheet,
-                                    ast: Arc::new(parsed),
-                                    env: Arc::new(HashMap::new()),
-                                }));
+                        if !env.is_empty() {
+                            let lower = name.to_lowercase();
+                            if let Some(bound) = env.get(&lower) {
+                                vm.vals.push(bound.clone());
+                                continue;
                             }
-                            vm.vals.push(EvalValue::error(CellError::Name));
-                            continue;
                         }
-                        let upper = name.to_ascii_uppercase();
+                        if !self.wb.defined_names.is_empty() {
+                            if let Some(def) = self.wb.defined_name(name, Some(sheet)) {
+                                let scope_sheet = def.scope.unwrap_or(sheet);
+                                if let Some(parsed) =
+                                    self.cached_defined_name_ast(scope_sheet, &def.name, &def.formula)
+                                {
+                                    if self.depth >= MAX_EVAL_DEPTH {
+                                        vm.vals.push(EvalValue::error(CellError::Calc));
+                                        continue;
+                                    }
+                                    self.depth += 1;
+                                    vm.tasks.push(VmTask::PopDepth);
+                                    return VmStep::EvalDeferred(Box::new(DeferredAstCall {
+                                        sheet: scope_sheet,
+                                        ast: parsed,
+                                        env: Arc::clone(&self.empty_env),
+                                    }));
+                                }
+                                vm.vals.push(EvalValue::error(CellError::Name));
+                                continue;
+                            }
+                        }
+                        let upper = ascii_upper_cow(name);
                         if functions::is_known_builtin(&upper)
                             || self.graph.has_custom_function(&upper)
                         {
-                            vm.vals
-                                .push(EvalValue::Callable(LambdaCallable::EtaBuiltin(upper)));
+                            vm.vals.push(EvalValue::Callable(LambdaCallable::EtaBuiltin(
+                                upper.into_owned(),
+                            )));
                         } else {
                             vm.vals.push(EvalValue::error(CellError::Name));
                         }
@@ -1599,54 +2589,59 @@ impl<'a> EvalSession<'a> {
                                 });
                             }
                             BuiltinOrLambda::Named(raw_name) => {
-                                let lower = raw_name.to_lowercase();
-                                if let Some(bound) = env.get(&lower) {
-                                    if let EvalValue::Callable(LambdaCallable::EtaBuiltin(
-                                        ref eta_upper,
-                                    )) = bound
-                                    {
-                                        self.schedule_named_builtin_or_custom_upper(
-                                            sheet,
-                                            eta_upper.clone(),
-                                            args,
-                                            env,
-                                            vm,
-                                        );
+                                if !env.is_empty() {
+                                    let lower = raw_name.to_lowercase();
+                                    if let Some(bound) = env.get(&lower) {
+                                        if let EvalValue::Callable(LambdaCallable::EtaBuiltin(
+                                            ref eta_upper,
+                                        )) = bound
+                                        {
+                                            self.schedule_named_builtin_or_custom_upper(
+                                                sheet,
+                                                Cow::Owned(eta_upper.clone()),
+                                                args,
+                                                env,
+                                                vm,
+                                            );
+                                            continue;
+                                        }
+                                        let bound_cloned = bound.clone();
+                                        vm.tasks.push(VmTask::InvokeBoundCallable {
+                                            bound: bound_cloned,
+                                            arity: args.len(),
+                                        });
+                                        for arg in args.iter().rev() {
+                                            vm.tasks.push(VmTask::Eval {
+                                                sheet,
+                                                ast: arg,
+                                                env: Arc::clone(&env),
+                                            });
+                                        }
                                         continue;
                                     }
-                                    let bound_cloned = bound.clone();
-                                    vm.tasks.push(VmTask::InvokeBoundCallable {
-                                        bound: bound_cloned,
-                                        arity: args.len(),
-                                    });
-                                    for arg in args.iter().rev() {
-                                        vm.tasks.push(VmTask::Eval {
-                                            sheet,
-                                            ast: arg,
-                                            env: Arc::clone(&env),
-                                        });
-                                    }
-                                    continue;
                                 }
-                                if let Some(def) = self.wb.defined_name(raw_name, Some(sheet)) {
-                                    let scope_sheet = def.scope.unwrap_or(sheet);
-                                    let formula_str = def.formula.clone();
-                                    if let Ok(parsed) = crate::parser::parse_formula(
-                                        self.wb,
-                                        scope_sheet,
-                                        &formula_str,
-                                    ) {
-                                        vm.tasks.push(VmTask::AfterDefinedNameCallee {
-                                            sheet,
-                                            raw_name: raw_name.as_ref(),
-                                            args,
-                                            env,
-                                        });
-                                        return VmStep::EvalDeferred(Box::new(DeferredAstCall {
-                                            sheet: scope_sheet,
-                                            ast: Arc::new(parsed),
-                                            env: Arc::new(HashMap::new()),
-                                        }));
+                                if !self.wb.defined_names.is_empty() {
+                                    if let Some(def) = self.wb.defined_name(raw_name, Some(sheet)) {
+                                        let scope_sheet = def.scope.unwrap_or(sheet);
+                                        if let Some(parsed) = self.cached_defined_name_ast(
+                                            scope_sheet,
+                                            &def.name,
+                                            &def.formula,
+                                        ) {
+                                            vm.tasks.push(VmTask::AfterDefinedNameCallee {
+                                                sheet,
+                                                raw_name: raw_name.as_ref(),
+                                                args,
+                                                env,
+                                            });
+                                            return VmStep::EvalDeferred(Box::new(
+                                                DeferredAstCall {
+                                                    sheet: scope_sheet,
+                                                    ast: parsed,
+                                                    env: Arc::clone(&self.empty_env),
+                                                },
+                                            ));
+                                        }
                                     }
                                 }
                                 self.schedule_named_builtin_or_custom(
@@ -1676,7 +2671,7 @@ impl<'a> EvalSession<'a> {
     ) {
         self.schedule_named_builtin_or_custom_upper(
             sheet,
-            raw_name.to_ascii_uppercase(),
+            ascii_upper_cow(raw_name),
             args,
             env,
             vm,
@@ -1687,7 +2682,7 @@ impl<'a> EvalSession<'a> {
     fn schedule_named_builtin_or_custom_upper<'b>(
         &mut self,
         sheet: SheetId,
-        upper: String,
+        upper: Cow<'b, str>,
         args: &'b [ExprAst],
         env: LexicalEnv,
         vm: &mut EvalVm<'b>,
@@ -1707,7 +2702,7 @@ impl<'a> EvalSession<'a> {
             }
             return;
         }
-        match upper.as_str() {
+        match upper.as_ref() {
             "IF" => {
                 if args.len() < 2 || args.len() > 3 {
                     vm.vals.push(EvalValue::error(CellError::Value));
@@ -1866,14 +2861,14 @@ impl<'a> EvalSession<'a> {
                     return;
                 }
             };
-            if idx < 1 || (idx as usize) >= args.len() {
+            let Some(slot) = usize::try_from(idx).ok().filter(|&u| u >= 1 && u < args.len()) else {
                 vm.vals.push(EvalValue::error(CellError::Value));
                 return;
-            }
+            };
             vm.tasks.push(VmTask::CoerceOmittedToZero);
             vm.tasks.push(VmTask::Eval {
                 sheet,
-                ast: &args[idx as usize],
+                ast: &args[slot],
                 env,
             });
         } else {
@@ -1913,11 +2908,13 @@ impl<'a> EvalSession<'a> {
                     return;
                 }
             };
-            if idx < 1 || (idx as usize) >= state.args.len() {
+            let Some(slot) = usize::try_from(idx)
+                .ok()
+                .filter(|&u| u >= 1 && u < state.args.len())
+            else {
                 vm.vals.push(EvalValue::error(CellError::Value));
                 return;
-            }
-            let slot = idx as usize;
+            };
             state.scan_pos += 1;
             if state.cached[slot].is_none() {
                 let sheet = state.sheet;
@@ -1939,11 +2936,17 @@ impl<'a> EvalSession<'a> {
             for c in 0..state.max_c {
                 let idx_sc = state.idx_arr.get_broadcast(r, c);
                 match idx_sc.to_i64_trunc(date1904) {
-                    Ok(i) if i >= 1 && (i as usize) < state.args.len() => {
-                        let opt_arr = state.cached[i as usize].as_ref().unwrap();
-                        out.push(opt_arr.get_broadcast(r, c));
+                    Ok(i) => {
+                        if let Some(slot) = usize::try_from(i)
+                            .ok()
+                            .filter(|&u| u >= 1 && u < state.args.len())
+                        {
+                            let opt_arr = state.cached[slot].as_ref().unwrap();
+                            out.push(opt_arr.get_broadcast(r, c));
+                        } else {
+                            out.push(EvalScalar::Error(CellError::Value));
+                        }
                     }
-                    Ok(_) => out.push(EvalScalar::Error(CellError::Value)),
                     Err(e) => out.push(EvalScalar::Error(e)),
                 }
             }
@@ -2164,31 +3167,43 @@ impl<'a> EvalSession<'a> {
         }
         let date1904 = self.date1904();
         let rows = match self.to_scalar(&eval_args[0]).to_i64_trunc(date1904) {
-            Ok(r) if r >= 1 => r as usize,
-            Ok(_) => {
+            Ok(r) if r < 1 => {
                 vm.vals.push(EvalValue::error(CellError::Value));
                 return None;
             }
+            Ok(r) => match usize::try_from(r) {
+                Ok(u) => u,
+                Err(_) => {
+                    vm.vals.push(EvalValue::error(CellError::Num));
+                    return None;
+                }
+            },
             Err(e) => {
                 vm.vals.push(EvalValue::error(e));
                 return None;
             }
         };
         let cols = match self.to_scalar(&eval_args[1]).to_i64_trunc(date1904) {
-            Ok(c) if c >= 1 => c as usize,
-            Ok(_) => {
+            Ok(c) if c < 1 => {
                 vm.vals.push(EvalValue::error(CellError::Value));
                 return None;
             }
+            Ok(c) => match usize::try_from(c) {
+                Ok(u) => u,
+                Err(_) => {
+                    vm.vals.push(EvalValue::error(CellError::Num));
+                    return None;
+                }
+            },
             Err(e) => {
                 vm.vals.push(EvalValue::error(e));
                 return None;
             }
         };
-        if rows.saturating_mul(cols) > 4_194_304 {
+        let Some(total) = rows.checked_mul(cols).filter(|&t| t <= 4_194_304) else {
             vm.vals.push(EvalValue::error(CellError::Num));
             return None;
-        }
+        };
         let callable = match functions::lambda_agg::extract_callable(&eval_args[2]) {
             Ok(c) => c.clone(),
             Err(e) => {
@@ -2196,7 +3211,6 @@ impl<'a> EvalSession<'a> {
                 return None;
             }
         };
-        let total = rows * cols;
         let state = Box::new(MakeArrayVmState {
             callable,
             rows,
@@ -2467,6 +3481,151 @@ impl<'a> EvalSession<'a> {
             }
         }
         EvalValue::Array(Array2D::new(rows, cols, out))
+    }
+
+    #[inline(never)]
+    pub(crate) fn combine_multi_ifs(
+        &mut self,
+        first_cond: Array2D,
+        tail: &[EvalValue],
+    ) -> EvalValue {
+        if tail.is_empty() || tail.len() % 2 != 1 {
+            return EvalValue::error(CellError::Value);
+        }
+        let mut to_arr_or_err = |v: &EvalValue| match self.to_array(v) {
+            Ok(a) => a,
+            Err(e) => Array2D::single(EvalScalar::Error(e)),
+        };
+        let mut pairs: Vec<(Array2D, Array2D)> = Vec::with_capacity(1 + tail.len() / 2);
+        let mut rows = first_cond.rows;
+        let mut cols = first_cond.cols;
+        let first_val = to_arr_or_err(&tail[0]);
+        rows = rows.max(first_val.rows);
+        cols = cols.max(first_val.cols);
+        pairs.push((first_cond, first_val));
+        for chunk in tail[1..].chunks_exact(2) {
+            let c_arr = to_arr_or_err(&chunk[0]);
+            let v_arr = to_arr_or_err(&chunk[1]);
+            rows = rows.max(c_arr.rows).max(v_arr.rows);
+            cols = cols.max(c_arr.cols).max(v_arr.cols);
+            pairs.push((c_arr, v_arr));
+        }
+        let Some(total) = rows.checked_mul(cols).filter(|&t| t <= MAX_ARRAY_CELLS) else {
+            return EvalValue::error(CellError::Num);
+        };
+        let mut out = Vec::with_capacity(total);
+        for r in 0..rows {
+            for c in 0..cols {
+                let mut picked = EvalScalar::Error(CellError::NA);
+                for (c_arr, v_arr) in &pairs {
+                    match c_arr.get_broadcast(r, c).to_bool() {
+                        Ok(true) => {
+                            picked = v_arr.get_broadcast(r, c);
+                            break;
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            picked = EvalScalar::Error(e);
+                            break;
+                        }
+                    }
+                }
+                out.push(picked);
+            }
+        }
+        if rows == 1 && cols == 1 {
+            EvalValue::Scalar(out.pop().unwrap())
+        } else {
+            EvalValue::Array(Array2D::new(rows, cols, out))
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn combine_multi_switch(
+        &mut self,
+        target_arr: Array2D,
+        first_case: Option<Array2D>,
+        tail: &[EvalValue],
+    ) -> EvalValue {
+        let mut to_arr_or_err = |v: &EvalValue| match self.to_array(v) {
+            Ok(a) => a,
+            Err(e) => Array2D::single(EvalScalar::Error(e)),
+        };
+        let mut rows = target_arr.rows;
+        let mut cols = target_arr.cols;
+        let mut pairs: Vec<(Array2D, Array2D)> = Vec::new();
+        let rest = if let Some(fc) = first_case {
+            if tail.is_empty() {
+                return EvalValue::error(CellError::Value);
+            }
+            let fr = to_arr_or_err(&tail[0]);
+            rows = rows.max(fc.rows).max(fr.rows);
+            cols = cols.max(fc.cols).max(fr.cols);
+            pairs.push((fc, fr));
+            &tail[1..]
+        } else {
+            tail
+        };
+        let has_default = rest.len() % 2 == 1;
+        let pairs_slice = if has_default {
+            &rest[..rest.len() - 1]
+        } else {
+            rest
+        };
+        for chunk in pairs_slice.chunks_exact(2) {
+            let c_arr = to_arr_or_err(&chunk[0]);
+            let r_arr = to_arr_or_err(&chunk[1]);
+            rows = rows.max(c_arr.rows).max(r_arr.rows);
+            cols = cols.max(c_arr.cols).max(r_arr.cols);
+            pairs.push((c_arr, r_arr));
+        }
+        let default_arr = if has_default {
+            let d = to_arr_or_err(&rest[rest.len() - 1]);
+            rows = rows.max(d.rows);
+            cols = cols.max(d.cols);
+            Some(d)
+        } else {
+            None
+        };
+        let Some(total) = rows.checked_mul(cols).filter(|&t| t <= MAX_ARRAY_CELLS) else {
+            return EvalValue::error(CellError::Num);
+        };
+        let mut out = Vec::with_capacity(total);
+        for r in 0..rows {
+            for c in 0..cols {
+                let t = target_arr.get_broadcast(r, c);
+                if let Some(e) = t.as_error() {
+                    out.push(EvalScalar::Error(e));
+                    continue;
+                }
+                let mut picked = None;
+                for (c_arr, r_arr) in &pairs {
+                    let c_sc = c_arr.get_broadcast(r, c);
+                    match excel_scalar_eq(&t, &c_sc) {
+                        Ok(true) => {
+                            picked = Some(r_arr.get_broadcast(r, c));
+                            break;
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            picked = Some(EvalScalar::Error(e));
+                            break;
+                        }
+                    }
+                }
+                out.push(picked.unwrap_or_else(|| {
+                    default_arr.as_ref().map_or(
+                        EvalScalar::Error(CellError::NA),
+                        |d| d.get_broadcast(r, c),
+                    )
+                }));
+            }
+        }
+        if rows == 1 && cols == 1 {
+            EvalValue::Scalar(out.pop().unwrap())
+        } else {
+            EvalValue::Array(Array2D::new(rows, cols, out))
+        }
     }
 
     #[inline(never)]
@@ -2888,6 +4047,15 @@ impl<'a> EvalSession<'a> {
         } else {
             EvalValue::Array(Array2D::new(rows, cols, values))
         }
+    }
+}
+
+#[inline]
+fn ascii_upper_cow(s: &str) -> Cow<'_, str> {
+    if s.bytes().all(|b| !b.is_ascii_lowercase()) {
+        Cow::Borrowed(s)
+    } else {
+        Cow::Owned(s.to_ascii_uppercase())
     }
 }
 

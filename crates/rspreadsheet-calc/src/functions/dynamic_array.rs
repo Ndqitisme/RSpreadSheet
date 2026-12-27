@@ -1,14 +1,15 @@
-//! Module 2: Dynamic Array Functions (`FILTER`, `SORT`, `SORTBY`, `UNIQUE`, `SEQUENCE`,
-//! `RANDARRAY`, `VSTACK`, `HSTACK`, `TOCOL`, `TOROW`, `WRAPROWS`, `WRAPCOLS`, `TAKE`, `DROP`,
-//! `CHOOSEROWS`, `CHOOSECOLS`, `EXPAND`, `TRIMRANGE`).
+//! Module 2: Dynamic Array Functions (`FILTER`, `SORT`, `SORTBY`, `SORTN`, `UNIQUE`, `SEQUENCE`,
+//! `RANDARRAY`, `VSTACK`, `HSTACK`, `FLATTEN`, `TOCOL`, `TOROW`, `WRAPROWS`, `WRAPCOLS`, `TAKE`,
+//! `DROP`, `CHOOSEROWS`, `CHOOSECOLS`, `EXPAND`, `TRIMRANGE`, `ARRAYFORMULA`).
 
 use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 
 use rspreadsheet_model::{CellError, VisualRect};
 
-use crate::eval::EvalSession;
+use crate::eval::{EvalSession, MAX_ARRAY_CELLS};
 use crate::value::{
-    Array2D, EvalScalar, EvalValue, ResolvedRef, excel_scalar_eq, excel_sort_cmp,
+    Array2D, EvalScalar, EvalValue, ResolvedRef, ScalarKey, excel_sort_cmp,
 };
 
 pub fn try_eval_eager(
@@ -20,11 +21,13 @@ pub fn try_eval_eager(
         "FILTER" => Some(fn_filter(session, args)),
         "SORT" => Some(fn_sort(session, args)),
         "SORTBY" => Some(fn_sortby(session, args)),
+        "SORTN" => Some(fn_sortn(session, args)),
         "UNIQUE" => Some(fn_unique(session, args)),
         "SEQUENCE" => Some(fn_sequence(session, args)),
         "RANDARRAY" => Some(fn_randarray(session, args)),
         "VSTACK" => Some(fn_vstack(session, args)),
         "HSTACK" => Some(fn_hstack(session, args)),
+        "FLATTEN" => Some(fn_flatten(session, args)),
         "TOCOL" => Some(fn_tocol_or_torow(session, args, true)),
         "TOROW" => Some(fn_tocol_or_torow(session, args, false)),
         "WRAPROWS" => Some(fn_wrap(session, args, true)),
@@ -35,6 +38,7 @@ pub fn try_eval_eager(
         "CHOOSECOLS" => Some(fn_choose_rows_or_cols(session, args, false)),
         "EXPAND" => Some(fn_expand(session, args)),
         "TRIMRANGE" => Some(fn_trimrange(session, args)),
+        "ARRAYFORMULA" => Some(fn_arrayformula(args)),
         _ => None,
     }
 }
@@ -155,10 +159,13 @@ fn fn_sort(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
                     Ok(i) => i,
                     Err(e) => return EvalValue::error(e),
                 };
-                if k < 1 || (k as usize) > key_limit {
+                let Ok(k_u) = usize::try_from(k) else {
+                    return EvalValue::error(CellError::Value);
+                };
+                if k_u < 1 || k_u > key_limit {
                     return EvalValue::error(CellError::Value);
                 }
-                out.push((k as usize) - 1);
+                out.push(k_u - 1);
             }
             out
         }
@@ -349,18 +356,19 @@ fn fn_unique(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
 
     if !by_col {
         let mut groups: Vec<(usize /* first_row */, usize /* count */)> = Vec::new();
+        let mut key_to_group: HashMap<Vec<ScalarKey>, usize> = HashMap::with_capacity(arr.rows);
+        let mut key_buf: Vec<ScalarKey> = Vec::with_capacity(arr.cols);
         for r in 0..arr.rows {
-            let mut matched = None;
-            for (g_idx, &(first_r, _)) in groups.iter().enumerate() {
-                if slices_excel_eq_row(&arr, r, first_r) {
-                    matched = Some(g_idx);
-                    break;
-                }
+            key_buf.clear();
+            for c in 0..arr.cols {
+                key_buf.push(ScalarKey::from_scalar(arr.get(r, c)));
             }
-            if let Some(gi) = matched {
+            if let Some(&gi) = key_to_group.get(&key_buf) {
                 groups[gi].1 += 1;
             } else {
+                let gi = groups.len();
                 groups.push((r, 1));
+                key_to_group.insert(key_buf.clone(), gi);
             }
         }
 
@@ -387,18 +395,19 @@ fn fn_unique(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         EvalValue::Array(Array2D::new(chosen.len(), arr.cols, out))
     } else {
         let mut groups: Vec<(usize /* first_col */, usize /* count */)> = Vec::new();
+        let mut key_to_group: HashMap<Vec<ScalarKey>, usize> = HashMap::with_capacity(arr.cols);
+        let mut key_buf: Vec<ScalarKey> = Vec::with_capacity(arr.rows);
         for c in 0..arr.cols {
-            let mut matched = None;
-            for (g_idx, &(first_c, _)) in groups.iter().enumerate() {
-                if slices_excel_eq_col(&arr, c, first_c) {
-                    matched = Some(g_idx);
-                    break;
-                }
+            key_buf.clear();
+            for r in 0..arr.rows {
+                key_buf.push(ScalarKey::from_scalar(arr.get(r, c)));
             }
-            if let Some(gi) = matched {
+            if let Some(&gi) = key_to_group.get(&key_buf) {
                 groups[gi].1 += 1;
             } else {
+                let gi = groups.len();
                 groups.push((c, 1));
+                key_to_group.insert(key_buf.clone(), gi);
             }
         }
 
@@ -423,34 +432,6 @@ fn fn_unique(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
             }
         }
         EvalValue::Array(Array2D::new(arr.rows, chosen.len(), out))
-    }
-}
-
-fn slices_excel_eq_row(arr: &Array2D, r1: usize, r2: usize) -> bool {
-    for c in 0..arr.cols {
-        if !scalars_same_for_unique(arr.get(r1, c), arr.get(r2, c)) {
-            return false;
-        }
-    }
-    true
-}
-
-fn slices_excel_eq_col(arr: &Array2D, c1: usize, c2: usize) -> bool {
-    for r in 0..arr.rows {
-        if !scalars_same_for_unique(arr.get(r, c1), arr.get(r, c2)) {
-            return false;
-        }
-    }
-    true
-}
-
-fn scalars_same_for_unique(a: &EvalScalar, b: &EvalScalar) -> bool {
-    match (a, b) {
-        (EvalScalar::Error(e1), EvalScalar::Error(e2)) => e1 == e2,
-        (EvalScalar::Empty, EvalScalar::Empty) => true,
-        // Note: in `UNIQUE`, `Empty` and `0` are DISTINCT (`Empty != 0`)!
-        (EvalScalar::Empty, _) | (_, EvalScalar::Empty) => false,
-        _ => excel_scalar_eq(a, b).unwrap_or(false),
     }
 }
 
@@ -479,10 +460,12 @@ fn fn_sequence(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if rows == 0 || cols == 0 {
         return EvalValue::error(CellError::Calc);
     }
-    let total = (rows as usize).saturating_mul(cols as usize);
-    if total > 4_194_304 {
+    let (Ok(rows_u), Ok(cols_u)) = (usize::try_from(rows), usize::try_from(cols)) else {
         return EvalValue::error(CellError::Num);
-    }
+    };
+    let Some(total) = rows_u.checked_mul(cols_u).filter(|&t| t <= 4_194_304) else {
+        return EvalValue::error(CellError::Num);
+    };
 
     let start = match args.get(2) {
         None | Some(EvalValue::Omitted) => 1.0,
@@ -503,7 +486,7 @@ fn fn_sequence(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     for i in 0..total {
         out.push(EvalScalar::from_f64(start + (i as f64) * step));
     }
-    EvalValue::Array(Array2D::new(rows as usize, cols as usize, out))
+    EvalValue::Array(Array2D::new(rows_u, cols_u, out))
 }
 
 fn fn_randarray(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
@@ -562,10 +545,12 @@ fn fn_randarray(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
         return EvalValue::error(CellError::Value);
     }
 
-    let total = (rows as usize).saturating_mul(cols as usize);
-    if total > 4_194_304 {
+    let (Ok(rows_u), Ok(cols_u)) = (usize::try_from(rows), usize::try_from(cols)) else {
         return EvalValue::error(CellError::Num);
-    }
+    };
+    let Some(total) = rows_u.checked_mul(cols_u).filter(|&t| t <= 4_194_304) else {
+        return EvalValue::error(CellError::Num);
+    };
 
     let mut out = Vec::with_capacity(total);
     for _ in 0..total {
@@ -578,7 +563,7 @@ fn fn_randarray(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
         };
         out.push(EvalScalar::from_f64(val));
     }
-    EvalValue::Array(Array2D::new(rows as usize, cols as usize, out))
+    EvalValue::Array(Array2D::new(rows_u, cols_u, out))
 }
 
 fn fn_vstack(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
@@ -740,7 +725,10 @@ fn fn_wrap(session: &mut EvalSession<'_>, args: &[EvalValue], wrap_rows: bool) -
         return EvalValue::error(CellError::Value);
     }
     let wrap_count = match session.to_scalar(&args[1]).to_i64_trunc(date1904) {
-        Ok(w) if w >= 1 => w as usize,
+        Ok(w) if w >= 1 => match usize::try_from(w) {
+            Ok(u) => u,
+            Err(_) => return EvalValue::error(CellError::Num),
+        },
         Ok(_) => return EvalValue::error(CellError::Num),
         Err(e) => return EvalValue::error(e),
     };
@@ -751,6 +739,10 @@ fn fn_wrap(session: &mut EvalSession<'_>, args: &[EvalValue], wrap_rows: bool) -
 
     let n = arr.values.len();
     let chunks = n.div_ceil(wrap_count).max(1);
+    let Some(total) = chunks.checked_mul(wrap_count).filter(|&t| t <= 4_194_304) else {
+        return EvalValue::error(CellError::Num);
+    };
+    let _ = total;
 
     if wrap_rows {
         // Each row has `wrap_count` items, `chunks` rows
@@ -833,7 +825,9 @@ fn slice_axis_bounds(len: usize, spec: Option<i64>, is_take: bool) -> Option<(us
     if n == 0 {
         return if is_take { None } else { Some((0, len)) };
     }
-    let k = (n.unsigned_abs() as usize).min(len);
+    let k = usize::try_from(n.unsigned_abs())
+        .unwrap_or(usize::MAX)
+        .min(len);
     let (s, e) = if is_take {
         if n > 0 {
             (0, k)
@@ -881,7 +875,7 @@ fn fn_choose_rows_or_cols(
                 Ok(i) => i,
                 Err(e) => return EvalValue::error(e),
             };
-            if k == 0 || k.abs() > axis_len {
+            if k == 0 || k.unsigned_abs() > (axis_len as u64) {
                 return EvalValue::error(CellError::Value);
             }
             let zero_idx = if k > 0 {
@@ -928,16 +922,22 @@ fn fn_expand(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     let target_rows = match &args[1] {
         EvalValue::Omitted => arr.rows,
         v => match session.to_scalar(v).to_i64_trunc(date1904) {
-            Ok(r) if r >= arr.rows as i64 => r as usize,
-            Ok(_) => return EvalValue::error(CellError::Value),
+            Ok(r) if r < arr.rows as i64 => return EvalValue::error(CellError::Value),
+            Ok(r) => match usize::try_from(r) {
+                Ok(u) => u,
+                Err(_) => return EvalValue::error(CellError::Num),
+            },
             Err(e) => return EvalValue::error(e),
         },
     };
     let target_cols = match args.get(2) {
         None | Some(EvalValue::Omitted) => arr.cols,
         Some(v) => match session.to_scalar(v).to_i64_trunc(date1904) {
-            Ok(c) if c >= arr.cols as i64 => c as usize,
-            Ok(_) => return EvalValue::error(CellError::Value),
+            Ok(c) if c < arr.cols as i64 => return EvalValue::error(CellError::Value),
+            Ok(c) => match usize::try_from(c) {
+                Ok(u) => u,
+                Err(_) => return EvalValue::error(CellError::Num),
+            },
             Err(e) => return EvalValue::error(e),
         },
     };
@@ -946,10 +946,13 @@ fn fn_expand(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         Some(v) => session.to_scalar(v),
     };
 
-    if target_rows.saturating_mul(target_cols) > 4_194_304 {
+    let Some(total) = target_rows
+        .checked_mul(target_cols)
+        .filter(|&t| t <= 4_194_304)
+    else {
         return EvalValue::error(CellError::Num);
-    }
-    let mut out = Vec::with_capacity(target_rows * target_cols);
+    };
+    let mut out = Vec::with_capacity(total);
     for r in 0..target_rows {
         for c in 0..target_cols {
             if r < arr.rows && c < arr.cols {
@@ -1049,21 +1052,15 @@ fn fn_trimrange(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
 
         // Also check `overlay_values` for cells populated earlier in the same recalculation pass
         if let crate::value::SheetTarget::Local(sid) = area.target {
-            for (&coord, ov) in session.overlay_values {
-                if coord.sheet == sid && !ov.is_empty() {
-                    if let (Some(vr), Some(vc)) =
-                        (sheet.rows.index_of(coord.row), sheet.cols.index_of(coord.col))
-                    {
-                        if area.rect.contains(vr, vc) {
-                            saw_non_blank = true;
-                            min_populated_r = min_populated_r.min(vr);
-                            max_populated_r = max_populated_r.max(vr);
-                            min_populated_c = min_populated_c.min(vc);
-                            max_populated_c = max_populated_c.max(vc);
-                        }
-                    }
+            session.for_each_overlay_in_rect(sid, sheet, area.rect, |_coord, vr, vc, ov| {
+                if !ov.is_empty() {
+                    saw_non_blank = true;
+                    min_populated_r = min_populated_r.min(vr);
+                    max_populated_r = max_populated_r.max(vr);
+                    min_populated_c = min_populated_c.min(vc);
+                    max_populated_c = max_populated_c.max(vc);
                 }
-            }
+            });
         }
 
         if !saw_non_blank {
@@ -1155,4 +1152,280 @@ fn fn_trimrange(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
         }
     }
     EvalValue::Array(Array2D::new(out_rows, out_cols, out))
+}
+
+/// Google Sheets `ARRAYFORMULA(expr)`:
+/// Preserves dynamic-array evaluation results without scalar-collapsing array values.
+fn fn_arrayformula(args: &[EvalValue]) -> EvalValue {
+    if args.len() != 1 {
+        return EvalValue::error(CellError::Value);
+    }
+    if args[0].is_omitted() {
+        return EvalValue::Scalar(EvalScalar::Empty);
+    }
+    args[0].clone()
+}
+
+/// Google Sheets `FLATTEN(range1, ...)`:
+/// Flattens one or more ranges, arrays, or scalars into a single vertical column in row-major order,
+/// enforcing [`MAX_ARRAY_CELLS`].
+fn fn_flatten(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+    if args.is_empty() {
+        return EvalValue::error(CellError::Value);
+    }
+    let mut out: Vec<EvalScalar> = Vec::new();
+    for arg in args {
+        match arg {
+            EvalValue::Omitted => {
+                if out.len() >= MAX_ARRAY_CELLS {
+                    return EvalValue::error(CellError::Num);
+                }
+                out.push(EvalScalar::Empty);
+            }
+            EvalValue::Callable(_) => return EvalValue::error(CellError::Calc),
+            EvalValue::Scalar(sc) => {
+                if out.len() >= MAX_ARRAY_CELLS {
+                    return EvalValue::error(CellError::Num);
+                }
+                out.push(sc.clone());
+            }
+            EvalValue::Array(arr) => {
+                if out
+                    .len()
+                    .checked_add(arr.values.len())
+                    .map_or(true, |total| total > MAX_ARRAY_CELLS)
+                {
+                    return EvalValue::error(CellError::Num);
+                }
+                out.extend(arr.values.iter().cloned());
+            }
+            EvalValue::Reference(rref) => {
+                for area in &rref.areas {
+                    let Some(rect) = session.effective_materialized_rect(area) else {
+                        return EvalValue::error(CellError::Ref);
+                    };
+                    if session.record_active_cycles_in_area(&area.target, rect) {
+                        return EvalValue::error(CellError::Calc);
+                    }
+                    let area_cells = (rect.row_span() as usize).checked_mul(rect.col_span() as usize);
+                    if area_cells
+                        .and_then(|c| out.len().checked_add(c))
+                        .map_or(true, |total| total > MAX_ARRAY_CELLS)
+                    {
+                        return EvalValue::error(CellError::Num);
+                    }
+                    let arr = match session.materialize_area(area) {
+                        Ok(a) => a,
+                        Err(e) => return EvalValue::error(e),
+                    };
+                    out.extend(arr.values);
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        return EvalValue::error(CellError::Calc);
+    }
+    let rows = out.len();
+    EvalValue::Array(Array2D::new(rows, 1, out))
+}
+
+enum SortNKey {
+    Column(usize),
+    External(Vec<EvalScalar>),
+}
+
+fn sortn_key_at<'a>(arr: &'a Array2D, key: &'a SortNKey, row: usize) -> &'a EvalScalar {
+    match key {
+        SortNKey::Column(col) => arr.get(row, *col),
+        SortNKey::External(vals) => &vals[row],
+    }
+}
+
+fn sortn_keys_equal(arr: &Array2D, specs: &[(SortNKey, bool)], ra: usize, rb: usize) -> bool {
+    specs.iter().all(|(key, _)| {
+        excel_sort_cmp(sortn_key_at(arr, key, ra), sortn_key_at(arr, key, rb), true)
+            == Ordering::Equal
+    })
+}
+
+/// Google Sheets `SORTN(range, [n], [display_ties_mode], [sort_column1, is_ascending1], ...)`:
+/// - `n`: max rows to return (default `1`, must be `>= 1`)
+/// - `display_ties_mode`:
+///   - `0` (default): first `n` rows
+///   - `1`: first `n` rows plus any rows tied with the `n`-th row on the sort key(s)
+///   - `2`: first `n` rows after removing duplicate rows
+///   - `3`: first `n` unique rows plus every duplicate of those rows
+/// - 1+ `(sort_column, is_ascending)` pairs (1-based column index or matching `N x 1` key range).
+fn fn_sortn(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+    if args.is_empty() {
+        return EvalValue::error(CellError::Value);
+    }
+    if args.len() > 3 && (args.len() - 3) % 2 != 0 {
+        return EvalValue::error(CellError::Value);
+    }
+    let date1904 = session.date1904();
+    let arr = match session.to_array(&args[0]) {
+        Ok(a) => a,
+        Err(e) => return EvalValue::error(e),
+    };
+    let n: usize = match args.get(1) {
+        None | Some(EvalValue::Omitted) => 1,
+        Some(v) => match session.to_scalar(v).to_i64_trunc(date1904) {
+            Ok(k) if k >= 1 => usize::try_from(k).unwrap_or(usize::MAX),
+            Ok(_) => return EvalValue::error(CellError::Value),
+            Err(e) => return EvalValue::error(e),
+        },
+    };
+    let display_ties_mode: i64 = match args.get(2) {
+        None | Some(EvalValue::Omitted) => 0,
+        Some(v) => match session.to_scalar(v).to_i64_trunc(date1904) {
+            Ok(m) if (0..=3).contains(&m) => m,
+            Ok(_) => return EvalValue::error(CellError::Value),
+            Err(e) => return EvalValue::error(e),
+        },
+    };
+
+    let mut specs: Vec<(SortNKey, bool)> = Vec::new();
+    if args.len() <= 3 {
+        specs.push((SortNKey::Column(0), true));
+    } else {
+        let mut i = 3usize;
+        while i < args.len() {
+            let col_arg = &args[i];
+            let asc_arg = &args[i + 1];
+            let asc = if asc_arg.is_omitted() {
+                true
+            } else {
+                match session.to_scalar(asc_arg).to_bool() {
+                    Ok(b) => b,
+                    Err(e) => return EvalValue::error(e),
+                }
+            };
+            let is_multi_key = match col_arg {
+                EvalValue::Array(a) => !a.is_single(),
+                EvalValue::Reference(rref) => {
+                    rref.areas.len() == 1 && !rref.areas[0].rect.is_single_cell()
+                }
+                _ => false,
+            };
+            if is_multi_key {
+                let key_arr = match session.to_array(col_arg) {
+                    Ok(a) => a,
+                    Err(e) => return EvalValue::error(e),
+                };
+                if key_arr.cols != 1 || key_arr.rows != arr.rows {
+                    return EvalValue::error(CellError::Value);
+                }
+                specs.push((SortNKey::External(key_arr.values), asc));
+            } else {
+                let col_i64 = match session.to_scalar(col_arg).to_i64_trunc(date1904) {
+                    Ok(c) => c,
+                    Err(e) => return EvalValue::error(e),
+                };
+                let Ok(col_u) = usize::try_from(col_i64) else {
+                    return EvalValue::error(CellError::Value);
+                };
+                if col_u < 1 || col_u > arr.cols {
+                    return EvalValue::error(CellError::Value);
+                }
+                specs.push((SortNKey::Column(col_u - 1), asc));
+            }
+            i += 2;
+        }
+    }
+
+    let mut perm: Vec<usize> = (0..arr.rows).collect();
+    perm.sort_by(|&ra, &rb| {
+        for (key, asc) in &specs {
+            let ord = excel_sort_cmp(
+                sortn_key_at(&arr, key, ra),
+                sortn_key_at(&arr, key, rb),
+                *asc,
+            );
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        Ordering::Equal
+    });
+
+    let chosen: Vec<usize> = match display_ties_mode {
+        0 => perm.into_iter().take(n).collect(),
+        1 => {
+            if n >= perm.len() {
+                perm
+            } else {
+                let nth = perm[n - 1];
+                let mut out_rows = perm[..n].to_vec();
+                for &r in &perm[n..] {
+                    if sortn_keys_equal(&arr, &specs, r, nth) {
+                        out_rows.push(r);
+                    } else {
+                        break;
+                    }
+                }
+                out_rows
+            }
+        }
+        2 => {
+            let mut seen: HashSet<Vec<ScalarKey>> = HashSet::with_capacity(n.min(perm.len()));
+            let mut out_rows = Vec::with_capacity(n.min(perm.len()));
+            let mut key_buf = Vec::with_capacity(arr.cols);
+            for r in perm {
+                key_buf.clear();
+                for c in 0..arr.cols {
+                    key_buf.push(ScalarKey::from_scalar(arr.get(r, c)));
+                }
+                if seen.insert(key_buf.clone()) {
+                    out_rows.push(r);
+                    if out_rows.len() == n {
+                        break;
+                    }
+                }
+            }
+            out_rows
+        }
+        3 => {
+            let mut allowed: HashSet<Vec<ScalarKey>> = HashSet::with_capacity(n.min(perm.len()));
+            let mut key_buf = Vec::with_capacity(arr.cols);
+            for &r in &perm {
+                if allowed.len() >= n {
+                    break;
+                }
+                key_buf.clear();
+                for c in 0..arr.cols {
+                    key_buf.push(ScalarKey::from_scalar(arr.get(r, c)));
+                }
+                allowed.insert(key_buf.clone());
+            }
+            let mut out_rows = Vec::with_capacity(n.min(perm.len()));
+            for r in perm {
+                key_buf.clear();
+                for c in 0..arr.cols {
+                    key_buf.push(ScalarKey::from_scalar(arr.get(r, c)));
+                }
+                if allowed.contains(&key_buf) {
+                    out_rows.push(r);
+                }
+            }
+            out_rows
+        }
+        _ => unreachable!(),
+    };
+
+    let Some(total) = chosen
+        .len()
+        .checked_mul(arr.cols)
+        .filter(|&t| t <= MAX_ARRAY_CELLS)
+    else {
+        return EvalValue::error(CellError::Num);
+    };
+    let mut out = Vec::with_capacity(total);
+    for r in &chosen {
+        for c in 0..arr.cols {
+            out.push(empty_to_zero(arr.get(*r, c).clone()));
+        }
+    }
+    EvalValue::Array(Array2D::new(chosen.len(), arr.cols, out))
 }

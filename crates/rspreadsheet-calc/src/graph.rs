@@ -17,10 +17,12 @@ use crate::ast::{
     AxisSpanWitness, BoundAxis, BoundSheet, BuiltinOrLambda, ExprAst, FormulaDialect,
     FormulaExport, SheetReferenceResolver, format_expr_ast, resolve_range_axis_pair,
 };
-use crate::eval::{DynamicDep, EvalSession, ReadFormulaTracker};
+use crate::eval::{
+    DynamicDep, EvalSession, OverlaySheetIndex, ReadFormulaTracker, RecalcPassCaches,
+};
 use crate::functions::math_stat::ast_calls_subtotal_or_aggregate;
 use crate::parser::{ParseError, parse_formula, parse_formula_with_culture};
-use crate::value::{Array2D, CustomFunction, EvalScalar, EvalValue};
+use crate::value::{Array2D, CustomFunction, EvalScalar, EvalValue, LexicalEnv};
 
 /// Bound range watched by a formula cell so insertions/edits anywhere inside the live rectangle
 /// mark the dependent formula dirty in `O(watchers_on_sheet)` without expanding `1,048,576` point edges.
@@ -86,7 +88,7 @@ impl WatchedBoundRange {
 #[derive(Clone, Debug)]
 struct FormulaEntry {
     owner: CellCoord,
-    ast: ExprAst,
+    ast: Arc<ExprAst>,
     is_layout_sensitive: bool,
     needs_initial_eval: bool,
     last_was_dynamic_array: bool,
@@ -152,7 +154,7 @@ enum EvalCellStage {
         idx: usize,
     },
     AfterLateDirty {
-        entry_snapshot: Box<FormulaEntry>,
+        ast: Arc<ExprAst>,
         res1_dyn_deps: Vec<DynamicDep>,
         res1_sp_deps: Vec<CellCoord>,
         late_dirty: Vec<CellCoord>,
@@ -176,19 +178,371 @@ struct CachedPopulatedRows {
     rows: Vec<(u32, RowId)>,
 }
 
-/// Where the watched ranges of a sheet lie, in the order of `range_watchers`. A recalculation asks
-/// this for every changed cell, so with many range formulas resolving them each time is quadratic.
+/// Row-block shift for bucketing short range watchers (`64` rows per block).
+const WATCHER_ROW_BLOCK_SHIFT: u32 = 6;
+/// Max column span indexed per-column (wider ranges go into `wide`).
+const WATCHER_MAX_COL_BUCKET_SPAN: u32 = 16;
+/// Max row-block span indexed into `(col, row_block)` (`16 * 64 = 1024` rows); taller ranges go into `tall_by_col`.
+const WATCHER_MAX_ROW_BLOCKS: u32 = 16;
+
+type WatchedRowInterval = (u32, u32, CellCoord);
+type WatchedColBlockMap = HashMap<(u32, u32), Vec<WatchedRowInterval>>;
+
+/// Spatial bucket index over resolved watched ranges on a single sheet, built lazily and reused
+/// across incremental edits until static edges or sheet axes change.
 #[derive(Debug)]
 struct WatchedRects {
     /// Layout epoch and length of the rows and the columns the ranges were resolved on.
     axes: [(u64, u32); 2],
-    rects: Vec<(CellCoord, Option<VisualRect>)>,
+    invalid: Vec<CellCoord>,
+    wide: Vec<(CellCoord, VisualRect)>,
+    tall_by_col: HashMap<u32, Vec<WatchedRowInterval>>,
+    blocks_by_col: WatchedColBlockMap,
+}
+
+impl WatchedRects {
+    fn build(
+        axes: [(u64, u32); 2],
+        sheet: &rspreadsheet_model::SheetStore,
+        watchers: &[(CellCoord, WatchedBoundRange)],
+    ) -> Self {
+        let mut invalid = Vec::new();
+        let mut wide = Vec::new();
+        let mut tall_by_col: HashMap<u32, Vec<WatchedRowInterval>> = HashMap::new();
+        let mut blocks_by_col: WatchedColBlockMap = HashMap::new();
+
+        for (dep, wr) in watchers {
+            match wr.resolve(sheet) {
+                None => invalid.push(*dep),
+                Some(rect) => {
+                    if rect.col_span() > WATCHER_MAX_COL_BUCKET_SPAN {
+                        wide.push((*dep, rect));
+                    } else {
+                        let b_start = rect.top_row >> WATCHER_ROW_BLOCK_SHIFT;
+                        let b_end = rect.bottom_row >> WATCHER_ROW_BLOCK_SHIFT;
+                        if b_end.saturating_sub(b_start) < WATCHER_MAX_ROW_BLOCKS {
+                            for vc in rect.left_col..=rect.right_col {
+                                for blk in b_start..=b_end {
+                                    blocks_by_col.entry((vc, blk)).or_default().push((
+                                        rect.top_row,
+                                        rect.bottom_row,
+                                        *dep,
+                                    ));
+                                }
+                            }
+                        } else {
+                            for vc in rect.left_col..=rect.right_col {
+                                tall_by_col.entry(vc).or_default().push((
+                                    rect.top_row,
+                                    rect.bottom_row,
+                                    *dep,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Self {
+            axes,
+            invalid,
+            wide,
+            tall_by_col,
+            blocks_by_col,
+        }
+    }
+
+    #[inline]
+    fn for_each_at<F: FnMut(CellCoord)>(&self, vr: u32, vc: u32, mut f: F) {
+        for &dep in &self.invalid {
+            f(dep);
+        }
+        for &(dep, rect) in &self.wide {
+            if rect.contains(vr, vc) {
+                f(dep);
+            }
+        }
+        if let Some(tall) = self.tall_by_col.get(&vc) {
+            for &(top, bot, dep) in tall {
+                if vr >= top && vr <= bot {
+                    f(dep);
+                }
+            }
+        }
+        let blk = vr >> WATCHER_ROW_BLOCK_SHIFT;
+        if let Some(bucket) = self.blocks_by_col.get(&(vc, blk)) {
+            for &(top, bot, dep) in bucket {
+                if vr >= top && vr <= bot {
+                    f(dep);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn has_any_at(&self, vr: u32, vc: u32) -> bool {
+        if !self.invalid.is_empty() {
+            return true;
+        }
+        if self.wide.iter().any(|&(_, rect)| rect.contains(vr, vc)) {
+            return true;
+        }
+        if let Some(tall) = self.tall_by_col.get(&vc) {
+            if tall.iter().any(|&(top, bot, _)| vr >= top && vr <= bot) {
+                return true;
+            }
+        }
+        let blk = vr >> WATCHER_ROW_BLOCK_SHIFT;
+        if let Some(bucket) = self.blocks_by_col.get(&(vc, blk)) {
+            if bucket.iter().any(|&(top, bot, _)| vr >= top && vr <= bot) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn for_each_intersecting<F: FnMut(CellCoord)>(&self, query: VisualRect, mut f: F) {
+        for &dep in &self.invalid {
+            f(dep);
+        }
+        for &(dep, rect) in &self.wide {
+            if rect.intersects(query) {
+                f(dep);
+            }
+        }
+        let q_b_start = query.top_row >> WATCHER_ROW_BLOCK_SHIFT;
+        let q_b_end = query.bottom_row >> WATCHER_ROW_BLOCK_SHIFT;
+        let col_span = query.col_span() as usize;
+        if col_span <= self.tall_by_col.len() {
+            for vc in query.left_col..=query.right_col {
+                if let Some(tall) = self.tall_by_col.get(&vc) {
+                    for &(top, bot, dep) in tall {
+                        if top <= query.bottom_row && bot >= query.top_row {
+                            f(dep);
+                        }
+                    }
+                }
+            }
+        } else {
+            for (&vc, tall) in &self.tall_by_col {
+                if vc >= query.left_col && vc <= query.right_col {
+                    for &(top, bot, dep) in tall {
+                        if top <= query.bottom_row && bot >= query.top_row {
+                            f(dep);
+                        }
+                    }
+                }
+            }
+        }
+        let block_probes = col_span.saturating_mul((q_b_end - q_b_start + 1) as usize);
+        if block_probes <= self.blocks_by_col.len() {
+            for vc in query.left_col..=query.right_col {
+                for blk in q_b_start..=q_b_end {
+                    if let Some(bucket) = self.blocks_by_col.get(&(vc, blk)) {
+                        for &(top, bot, dep) in bucket {
+                            if top <= query.bottom_row && bot >= query.top_row {
+                                f(dep);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            for (&(vc, blk), bucket) in &self.blocks_by_col {
+                if vc >= query.left_col
+                    && vc <= query.right_col
+                    && blk >= q_b_start
+                    && blk <= q_b_end
+                {
+                    for &(top, bot, dep) in bucket {
+                        if top <= query.bottom_row && bot >= query.top_row {
+                            f(dep);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Per-sheet column-sorted spatial index of queued-but-not-yet-evaluated formulas inside a single
+/// `recalculate_dirty()` pass so `queued_precedents_of` runs in `O(1)` when disjoint and
+/// `O(log Q + hits)` when overlapping (eliminating `O(F²)` on wide-range formulas).
+#[derive(Default)]
+struct SheetQueuedIndex {
+    bbox: Option<VisualRect>,
+    live_total: usize,
+    by_col: HashMap<u32, (usize, Vec<(u32, CellCoord)>)>,
+    col_sorted: HashMap<u32, bool>,
+}
+
+#[derive(Default)]
+struct QueuedSpatialIndex {
+    sheets: HashMap<SheetId, SheetQueuedIndex>,
+    positions: HashMap<CellCoord, (u32, u32)>,
+    live_flags: HashMap<CellCoord, bool>,
+}
+
+impl QueuedSpatialIndex {
+    fn record_queued(&mut self, wb: &Workbook, coord: CellCoord) {
+        if let Some(live) = self.live_flags.get_mut(&coord) {
+            if !*live {
+                *live = true;
+                if let Some(&(vr, vc)) = self.positions.get(&coord) {
+                    let _ = vr;
+                    if let Some(sh) = self.sheets.get_mut(&coord.sheet) {
+                        sh.live_total += 1;
+                        if let Some((cnt, _)) = sh.by_col.get_mut(&vc) {
+                            *cnt += 1;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        let Some(sheet) = wb.sheet(coord.sheet) else {
+            return;
+        };
+        let (Some(vr), Some(vc)) = (sheet.rows.index_of(coord.row), sheet.cols.index_of(coord.col))
+        else {
+            return;
+        };
+        self.positions.insert(coord, (vr, vc));
+        self.live_flags.insert(coord, true);
+        let sh = self.sheets.entry(coord.sheet).or_default();
+        sh.live_total += 1;
+        sh.bbox = Some(match sh.bbox {
+            None => VisualRect {
+                top_row: vr,
+                left_col: vc,
+                bottom_row: vr,
+                right_col: vc,
+            },
+            Some(b) => VisualRect {
+                top_row: b.top_row.min(vr),
+                left_col: b.left_col.min(vc),
+                bottom_row: b.bottom_row.max(vr),
+                right_col: b.right_col.max(vc),
+            },
+        });
+        let entry = sh.by_col.entry(vc).or_insert_with(|| (0, Vec::new()));
+        entry.0 += 1;
+        let is_in_order = entry.1.last().map_or(true, |&(last_vr, _)| last_vr <= vr);
+        entry.1.push((vr, coord));
+        if !is_in_order {
+            sh.col_sorted.insert(vc, false);
+        } else {
+            sh.col_sorted.entry(vc).or_insert(true);
+        }
+    }
+
+    fn mark_evaluated(&mut self, coord: CellCoord) {
+        if let Some(live) = self.live_flags.get_mut(&coord) {
+            if *live {
+                *live = false;
+                if let Some(&(_vr, vc)) = self.positions.get(&coord) {
+                    if let Some(sh) = self.sheets.get_mut(&coord.sheet) {
+                        sh.live_total = sh.live_total.saturating_sub(1);
+                        if let Some((cnt, _)) = sh.by_col.get_mut(&vc) {
+                            *cnt = cnt.saturating_sub(1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn for_each_live_in_rect<F: FnMut(CellCoord)>(
+        &mut self,
+        sid: SheetId,
+        rect: VisualRect,
+        evaluated: &HashSet<CellCoord>,
+        mut f: F,
+    ) {
+        let Some(sh) = self.sheets.get_mut(&sid) else {
+            return;
+        };
+        if sh.live_total == 0 {
+            return;
+        }
+        if !sh.bbox.is_some_and(|b| b.intersects(rect)) {
+            return;
+        }
+        let col_span = rect.col_span() as usize;
+        if col_span <= sh.by_col.len() {
+            for vc in rect.left_col..=rect.right_col {
+                if let Some((live_cnt, vec)) = sh.by_col.get_mut(&vc) {
+                    if *live_cnt == 0 {
+                        continue;
+                    }
+                    if !sh.col_sorted.get(&vc).copied().unwrap_or(true) {
+                        vec.sort_unstable_by_key(|&(vr, _)| vr);
+                        sh.col_sorted.insert(vc, true);
+                    }
+                    let lo = vec.partition_point(|&(vr, _)| vr < rect.top_row);
+                    for &(vr, coord) in &vec[lo..] {
+                        if vr > rect.bottom_row {
+                            break;
+                        }
+                        if !evaluated.contains(&coord) {
+                            f(coord);
+                        }
+                    }
+                }
+            }
+        } else {
+            let matching_cols: Vec<u32> = sh
+                .by_col
+                .iter()
+                .filter_map(|(&vc, &(live_cnt, _))| {
+                    if live_cnt > 0 && vc >= rect.left_col && vc <= rect.right_col {
+                        Some(vc)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for vc in matching_cols {
+                if let Some((_, vec)) = sh.by_col.get_mut(&vc) {
+                    if !sh.col_sorted.get(&vc).copied().unwrap_or(true) {
+                        vec.sort_unstable_by_key(|&(vr, _)| vr);
+                        sh.col_sorted.insert(vc, true);
+                    }
+                    let lo = vec.partition_point(|&(vr, _)| vr < rect.top_row);
+                    for &(vr, coord) in &vec[lo..] {
+                        if vr > rect.bottom_row {
+                            break;
+                        }
+                        if !evaluated.contains(&coord) {
+                            f(coord);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+type DefinedNameSheetStamp = (SheetId, u64, u64, u32, u32, String);
+type DefinedNameAstSlot = (String, Option<Arc<ExprAst>>);
+
+/// Persistent cache of parsed `DefinedName` ASTs on [`CalcGraph`], automatically invalidated
+/// whenever sheet identities, names, axis layout epochs, axis lengths, or a name's formula string
+/// change (works both inside `recalculate_dirty` and standalone conditional-formatting evaluation).
+#[derive(Default)]
+struct DefinedNameAstCache {
+    sheet_stamps: Vec<DefinedNameSheetStamp>,
+    entries: HashMap<SheetId, HashMap<String, DefinedNameAstSlot>>,
 }
 
 pub struct CalcGraph {
     formulas: HashMap<FormulaId, FormulaEntry>,
     cell_to_fid: HashMap<CellCoord, FormulaId>,
     next_fid: u32,
+    /// FormulaIds whose AST currently contains a `PendingTail` axis or `BoundSheet::Named` ref.
+    pending_tail_fids: HashSet<FormulaId>,
+    /// Formula coordinates that still require initial evaluation (eliminates scanning `self.formulas` on edits).
+    needs_initial_eval_coords: HashSet<CellCoord>,
 
     /// Reverse point-dependency edges: `precedent -> {dependent_formulas}`.
     point_dependents: HashMap<CellCoord, HashSet<CellCoord>>,
@@ -222,13 +576,18 @@ pub struct CalcGraph {
 
     /// Observed `(rows.layout_epoch(), cols.layout_epoch())` per sheet to detect raw row/col insertions, deletions, or moves.
     last_sheet_epochs: HashMap<SheetId, (u64, u64)>,
+    /// Observed `SheetStore::formula_clear_epoch()` per sheet to skip `O(ALL_FORMULAS)` overwrite scans.
+    last_sheet_formula_clear_epochs: HashMap<SheetId, u64>,
     /// Verified sparse populated-row index per local sheet (`O(populated_rows)` full-column scans).
     sheet_row_caches: std::sync::RwLock<HashMap<SheetId, CachedPopulatedRows>>,
-    /// Valid within one recalculation, until a watcher is added or removed.
+    /// Spatial bucket index over watched ranges per sheet, invalidated on static edge or axis changes.
     watched_rects: std::sync::RwLock<HashMap<SheetId, Arc<WatchedRects>>>,
+    /// Persistent parsed AST cache for `DefinedName` (`NameRef`) lookups.
+    defined_name_asts: std::sync::RwLock<DefinedNameAstCache>,
 
     custom_fns: HashMap<String, Box<dyn CustomFunction>>,
     resolver: Option<Arc<dyn SheetReferenceResolver>>,
+    empty_env: LexicalEnv,
     culture: NumberCulture,
     rng_state: u64,
     now_unix_ms: Option<f64>,
@@ -253,6 +612,8 @@ impl CalcGraph {
             formulas: HashMap::new(),
             cell_to_fid: HashMap::new(),
             next_fid: 1,
+            pending_tail_fids: HashSet::new(),
+            needs_initial_eval_coords: HashSet::new(),
             point_dependents: HashMap::new(),
             range_watchers: HashMap::new(),
             dynamic_watchers: HashMap::new(),
@@ -267,10 +628,13 @@ impl CalcGraph {
             circular_spill_owners: HashMap::new(),
             pending_wake_coords: HashSet::new(),
             last_sheet_epochs: HashMap::new(),
+            last_sheet_formula_clear_epochs: HashMap::new(),
             sheet_row_caches: std::sync::RwLock::new(HashMap::new()),
             watched_rects: std::sync::RwLock::new(HashMap::new()),
+            defined_name_asts: std::sync::RwLock::new(DefinedNameAstCache::default()),
             custom_fns: HashMap::new(),
             resolver: None,
+            empty_env: Arc::new(HashMap::new()),
             culture,
             rng_state: 0x853C_49E6_748F_EA9B,
             now_unix_ms: None,
@@ -327,6 +691,78 @@ impl CalcGraph {
         self.custom_fns.contains_key(upper_name)
     }
 
+    #[inline]
+    fn defined_name_stamps_match(
+        wb: &Workbook,
+        stamps: &[(SheetId, u64, u64, u32, u32, String)],
+    ) -> bool {
+        wb.sheets.len() == stamps.len()
+            && wb
+                .sheets
+                .iter()
+                .zip(stamps.iter())
+                .all(|(s, (id, re, ce, rl, cl, name))| {
+                    s.id == *id
+                        && s.rows.layout_epoch() == *re
+                        && s.cols.layout_epoch() == *ce
+                        && s.rows.len() == *rl
+                        && s.cols.len() == *cl
+                        && s.name == *name
+                })
+    }
+
+    pub(crate) fn cached_defined_name_ast(
+        &self,
+        wb: &Workbook,
+        scope_sheet: SheetId,
+        canonical_name: &str,
+        formula_str: &str,
+    ) -> Option<Arc<ExprAst>> {
+        if let Ok(cache) = self.defined_name_asts.read() {
+            if Self::defined_name_stamps_match(wb, &cache.sheet_stamps) {
+                if let Some((cached_formula, cached_ast)) = cache
+                    .entries
+                    .get(&scope_sheet)
+                    .and_then(|m| m.get(canonical_name))
+                {
+                    if cached_formula == formula_str {
+                        return cached_ast.clone();
+                    }
+                }
+            }
+        }
+
+        let parsed = parse_formula(wb, scope_sheet, formula_str).ok().map(Arc::new);
+        if let Ok(mut cache) = self.defined_name_asts.write() {
+            if !Self::defined_name_stamps_match(wb, &cache.sheet_stamps) {
+                cache.entries.clear();
+                cache.sheet_stamps = wb
+                    .sheets
+                    .iter()
+                    .map(|s| {
+                        (
+                            s.id,
+                            s.rows.layout_epoch(),
+                            s.cols.layout_epoch(),
+                            s.rows.len(),
+                            s.cols.len(),
+                            s.name.clone(),
+                        )
+                    })
+                    .collect();
+            }
+            cache
+                .entries
+                .entry(scope_sheet)
+                .or_default()
+                .insert(
+                    canonical_name.to_string(),
+                    (formula_str.to_string(), parsed.clone()),
+                );
+        }
+        parsed
+    }
+
     /// Looks up the [`FormulaId`] bound to `cell`, if any.
     #[inline]
     pub fn formula_id_at(&self, cell: (SheetId, RowId, ColId)) -> Option<FormulaId> {
@@ -337,6 +773,57 @@ impl CalcGraph {
     #[inline]
     pub(crate) fn has_formula_coord(&self, coord: CellCoord) -> bool {
         self.cell_to_fid.contains_key(&coord)
+    }
+
+    #[inline]
+    pub(crate) fn has_unattached_formulas(&self) -> bool {
+        !self.needs_initial_eval_coords.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn has_any_spills(&self) -> bool {
+        !self.spills.is_empty() || !self.circular_spill_ghosts.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn has_any_circular_spills(&self) -> bool {
+        !self.circular_spill_owners.is_empty()
+    }
+
+    /// Returns `false` if `coord` is a depth-1 formula whose inputs are exclusively non-formula,
+    /// non-spill static point cells (so it can never lie on a directed cycle from `active_stack`).
+    #[inline]
+    pub(crate) fn formula_can_depend_on_other_formula(&self, coord: CellCoord) -> bool {
+        if self.volatiles.contains(&coord) || self.active_circulars.contains(&coord) {
+            return true;
+        }
+        let Some(&fid) = self.cell_to_fid.get(&coord) else {
+            return false;
+        };
+        let Some(entry) = self.formulas.get(&fid) else {
+            return false;
+        };
+        if !entry.static_range_precedents.is_empty()
+            || !entry.dynamic_precedents.is_empty()
+            || !entry.static_spill_precedents.is_empty()
+            || !entry.dynamic_spill_precedents.is_empty()
+        {
+            return true;
+        }
+        entry.static_point_precedents.iter().any(|pt| {
+            self.cell_to_fid.contains_key(pt)
+                || self.spill_owners.contains_key(pt)
+                || self.circular_spill_owners.contains_key(pt)
+        })
+    }
+
+    /// Iterates over active or blocked dynamic-array spill anchor coordinates on `sheet` in
+    /// `O(spills)` instead of `O(all_formulas)`.
+    pub fn spill_anchors_on_sheet(&self, sheet: SheetId) -> impl Iterator<Item = CellCoord> + '_ {
+        self.spills
+            .keys()
+            .copied()
+            .filter(move |c| c.sheet == sheet)
     }
 
     #[inline]
@@ -514,7 +1001,7 @@ impl CalcGraph {
     /// Inspects the parsed [`ExprAst`] of `fid`.
     #[inline]
     pub fn ast_of(&self, fid: FormulaId) -> Option<&ExprAst> {
-        self.formulas.get(&fid).map(|e| &e.ast)
+        self.formulas.get(&fid).map(|e| e.ast.as_ref())
     }
 
     /// Pre-removal hook shrinking any bound range endpoints intersecting `[start_visual_row .. start_visual_row + count)`
@@ -543,7 +1030,7 @@ impl CalcGraph {
         let fids: Vec<FormulaId> = self.formulas.keys().copied().collect();
         for fid in fids {
             let owner = self.formulas[&fid].owner;
-            let mut ast_clone = self.formulas[&fid].ast.clone();
+            let mut ast_clone = (*self.formulas[&fid].ast).clone();
             let mut changed = false;
             upgrade_ast_pending_tails_on_sheet(
                 wb,
@@ -592,7 +1079,7 @@ impl CalcGraph {
         let fids: Vec<FormulaId> = self.formulas.keys().copied().collect();
         for fid in fids {
             let owner = self.formulas[&fid].owner;
-            let mut ast_clone = self.formulas[&fid].ast.clone();
+            let mut ast_clone = (*self.formulas[&fid].ast).clone();
             let mut changed = false;
             upgrade_ast_pending_tails_on_sheet(
                 wb,
@@ -684,8 +1171,13 @@ impl CalcGraph {
             &mut rngs,
             &mut sps,
         );
+        if ast_has_pending_tail_or_named_sheet(&new_ast) {
+            self.pending_tail_fids.insert(fid);
+        } else {
+            self.pending_tail_fids.remove(&fid);
+        }
         if let Some(entry_mut) = self.formulas.get_mut(&fid) {
-            entry_mut.ast = new_ast;
+            entry_mut.ast = Arc::new(new_ast);
             entry_mut.static_point_precedents = pts;
             entry_mut.static_range_precedents = rngs;
             entry_mut.static_spill_precedents = sps;
@@ -809,7 +1301,9 @@ impl CalcGraph {
         self.pending_wake_coords.extend(former_circ);
         self.spills.remove(&coord);
         self.active_circulars.remove(&coord);
+        self.needs_initial_eval_coords.remove(&coord);
         if let Some(fid) = self.cell_to_fid.remove(&coord) {
+            self.pending_tail_fids.remove(&fid);
             if let Some(entry) = self.formulas.remove(&fid) {
                 self.detach_static_edges(&entry);
                 self.detach_dynamic_edges(&entry);
@@ -848,6 +1342,11 @@ impl CalcGraph {
         let reads_hidden_rows = ast_calls_subtotal_or_aggregate(&ast);
         let is_layout_sensitive = ast.is_layout_sensitive();
         let last_was_dynamic_array = ast.is_static_dynamic_array();
+        if ast_has_pending_tail_or_named_sheet(&ast) {
+            self.pending_tail_fids.insert(fid);
+        } else {
+            self.pending_tail_fids.remove(&fid);
+        }
 
         let mut static_points = Vec::new();
         let mut static_ranges = Vec::new();
@@ -863,7 +1362,7 @@ impl CalcGraph {
 
         let entry = FormulaEntry {
             owner,
-            ast,
+            ast: Arc::new(ast),
             is_layout_sensitive,
             needs_initial_eval: true,
             last_was_dynamic_array,
@@ -875,6 +1374,7 @@ impl CalcGraph {
         };
 
         self.attach_static_edges(&entry);
+        self.needs_initial_eval_coords.insert(owner);
         if is_volatile {
             self.volatiles.insert(owner);
         } else {
@@ -931,10 +1431,7 @@ impl CalcGraph {
             return known;
         }
         let watchers = self.range_watchers.get(&sheet.id).map_or(&[][..], Vec::as_slice);
-        let resolved = Arc::new(WatchedRects {
-            axes,
-            rects: watchers.iter().map(|(dep, wr)| (*dep, wr.resolve(sheet))).collect(),
-        });
+        let resolved = Arc::new(WatchedRects::build(axes, sheet, watchers));
         if let Ok(mut all) = self.watched_rects.write() {
             all.insert(sheet.id, Arc::clone(&resolved));
         }
@@ -1093,8 +1590,10 @@ impl CalcGraph {
             .keys()
             .map(|c| (c.sheet, c.row, c.col))
             .collect();
+        self.needs_initial_eval_coords.clear();
         for entry in self.formulas.values_mut() {
             entry.needs_initial_eval = true;
+            self.needs_initial_eval_coords.insert(entry.owner);
         }
         self.recalculate_dirty(wb, &all_owners)
     }
@@ -1107,7 +1606,6 @@ impl CalcGraph {
         wb: &mut Workbook,
         dirty_seeds: &[(SheetId, RowId, ColId)],
     ) -> RecalcReport {
-        self.forget_watched_rects();
         let mut report = RecalcReport::default();
         let seed_set: HashSet<CellCoord> = dirty_seeds
             .iter()
@@ -1117,45 +1615,11 @@ impl CalcGraph {
             self.sync_cached_row_mutation(wb, seed.sheet, seed.row);
         }
 
-        // Step 1: Upgrade any `PendingTail` coordinates and refresh shrunk boundary witnesses on local sheets!
-        self.upgrade_pending_tail_bindings(wb);
-
-        // Step 2: Detect formulas overwritten on `SheetStore` by plain constants or deleted rows/cols,
-        // and detect user edits inside active ghost spill cells or previously blocked `#SPILL!` cells.
-        let mut worklist: VecDeque<CellCoord> = VecDeque::new();
-        let mut queued: HashSet<CellCoord> = HashSet::new();
-
-        let enqueue = |c: CellCoord, q: &mut VecDeque<CellCoord>, s: &mut HashSet<CellCoord>| {
-            if s.insert(c) {
-                q.push_back(c);
-            }
-        };
-
-        let mut overwritten_formulas = Vec::new();
-        for (&coord, &fid) in &self.cell_to_fid {
-            let Some(entry) = self.formulas.get(&fid) else {
-                continue;
-            };
-            let Some(sheet) = wb.sheet(coord.sheet) else {
-                overwritten_formulas.push(coord);
-                continue;
-            };
-            if !sheet.rows.contains(coord.row) || !sheet.cols.contains(coord.col) {
-                overwritten_formulas.push(coord);
-                continue;
-            }
-            if !entry.needs_initial_eval && sheet.get_formula(coord.row, coord.col) != Some(fid) {
-                overwritten_formulas.push(coord);
-            }
-        }
-        for coord in overwritten_formulas {
-            self.remove_formula(wb, (coord.sheet, coord.row, coord.col));
-        }
-
-        self.reconcile_spill_edits(wb, &seed_set, &mut worklist, &mut queued);
-
-        // Step 3: Detect sheet axis layout shifts (`insert_rows_at`, `remove_row_at`, `move_row`, etc.)
+        // Step 0: Detect sheet axis layout shifts (`insert_rows_at`, `remove_row_at`, `move_row`),
+        // deleted sheets, or out-of-band `SheetStore` formula clears in `O(sheets)` BEFORE touching
+        // any formula entries!
         let mut shifted_sheets = HashSet::new();
+        let mut formula_cleared_sheets = HashSet::new();
         for sheet in &wb.sheets {
             let cur_epochs = (sheet.rows.layout_epoch(), sheet.cols.layout_epoch());
             let prev = self.last_sheet_epochs.insert(sheet.id, cur_epochs);
@@ -1163,6 +1627,13 @@ impl CalcGraph {
                 if prev_epochs != cur_epochs {
                     shifted_sheets.insert(sheet.id);
                 }
+            }
+            let cur_fc_epoch = sheet.formula_clear_epoch();
+            let prev_fc = self
+                .last_sheet_formula_clear_epochs
+                .insert(sheet.id, cur_fc_epoch);
+            if prev_fc != Some(cur_fc_epoch) {
+                formula_cleared_sheets.insert(sheet.id);
             }
         }
         let live_sheet_ids: HashSet<SheetId> = wb.sheets.iter().map(|s| s.id).collect();
@@ -1174,39 +1645,123 @@ impl CalcGraph {
             }
             keep
         });
+        self.last_sheet_formula_clear_epochs
+            .retain(|sid, _| live_sheet_ids.contains(sid));
         if had_deleted_sheet {
             if let Ok(mut caches) = self.sheet_row_caches.write() {
                 caches.retain(|sid, _| live_sheet_ids.contains(sid));
             }
         }
 
-        // Step 4: Two-wave worklist seeding:
-        // Wave 1 runs all non-volatile dirty seeds and their full multi-hop non-volatile chains
-        // (`D1 -> C1 -> A1`) to fixed-point with value-equality pruning BEFORE Wave 2 triggers
-        // volatile formulas (`INDIRECT`, `OFFSET`, `RAND`, `NOW`), ensuring volatiles never
-        // observe stale multi-hop values.
-        for entry in self.formulas.values() {
-            if entry.needs_initial_eval {
-                enqueue(entry.owner, &mut worklist, &mut queued);
-                continue;
+        // Step 1: Upgrade any `PendingTail`/`BoundSheet::Named` bindings or shrunk boundary witnesses
+        // ONLY when such formulas exist or a sheet axis actually shifted (O(1) skip on steady-state edits!).
+        if !self.pending_tail_fids.is_empty() || !shifted_sheets.is_empty() {
+            self.upgrade_pending_tail_bindings(wb, &shifted_sheets);
+        }
+
+        // Step 2: Detect formulas overwritten on `SheetStore` by plain constants or deleted rows/cols.
+        // Fast O(|dirty_seeds|) path when no sheet deleted rows/cols/sheets or cleared formulas out-of-band!
+        let mut worklist: VecDeque<CellCoord> = VecDeque::new();
+        let mut queued: HashSet<CellCoord> = HashSet::new();
+        let mut queued_index = QueuedSpatialIndex::default();
+
+        let mut overwritten_formulas = Vec::new();
+        if had_deleted_sheet || !shifted_sheets.is_empty() || !formula_cleared_sheets.is_empty() {
+            for (&coord, &fid) in &self.cell_to_fid {
+                let Some(entry) = self.formulas.get(&fid) else {
+                    continue;
+                };
+                let Some(sheet) = wb.sheet(coord.sheet) else {
+                    overwritten_formulas.push(coord);
+                    continue;
+                };
+                if !sheet.rows.contains(coord.row) || !sheet.cols.contains(coord.col) {
+                    overwritten_formulas.push(coord);
+                    continue;
+                }
+                if !entry.needs_initial_eval && sheet.get_formula(coord.row, coord.col) != Some(fid)
+                {
+                    overwritten_formulas.push(coord);
+                }
             }
-            if self.volatiles.contains(&entry.owner) {
-                continue;
+        } else {
+            for &coord in &seed_set {
+                let Some(&fid) = self.cell_to_fid.get(&coord) else {
+                    continue;
+                };
+                let Some(entry) = self.formulas.get(&fid) else {
+                    continue;
+                };
+                let Some(sheet) = wb.sheet(coord.sheet) else {
+                    overwritten_formulas.push(coord);
+                    continue;
+                };
+                if !sheet.rows.contains(coord.row) || !sheet.cols.contains(coord.col) {
+                    overwritten_formulas.push(coord);
+                    continue;
+                }
+                if !entry.needs_initial_eval && sheet.get_formula(coord.row, coord.col) != Some(fid)
+                {
+                    overwritten_formulas.push(coord);
+                }
             }
-            if seed_set.contains(&entry.owner) {
-                enqueue(entry.owner, &mut worklist, &mut queued);
-                continue;
+        }
+        for coord in overwritten_formulas {
+            self.remove_formula(wb, (coord.sheet, coord.row, coord.col));
+        }
+
+        if !self.spills.is_empty() || !self.circular_spill_ghosts.is_empty() {
+            self.reconcile_spill_edits(wb, &seed_set, &mut worklist, &mut queued);
+            for &c in &queued {
+                queued_index.record_queued(wb, c);
             }
-            if had_deleted_sheet {
-                enqueue(entry.owner, &mut worklist, &mut queued);
-                continue;
-            }
-            if !shifted_sheets.is_empty()
-                && (entry.is_layout_sensitive
+        }
+
+        // Sync formula_clear_epochs after any `remove_formula` called above so the next edit stays on the fast path.
+        for sheet in &wb.sheets {
+            self.last_sheet_formula_clear_epochs
+                .insert(sheet.id, sheet.formula_clear_epoch());
+        }
+
+        // Step 4: Two-wave worklist seeding (O(|dirty_seeds| + |needs_initial_eval|) when axes unchanged!).
+        if had_deleted_sheet || !shifted_sheets.is_empty() {
+            for entry in self.formulas.values() {
+                if entry.needs_initial_eval {
+                    if queued.insert(entry.owner) {
+                        worklist.push_back(entry.owner);
+                        queued_index.record_queued(wb, entry.owner);
+                    }
+                    continue;
+                }
+                if self.volatiles.contains(&entry.owner) {
+                    continue;
+                }
+                if (seed_set.contains(&entry.owner)
+                    || had_deleted_sheet
+                    || entry.is_layout_sensitive
                     || shifted_sheets.contains(&entry.owner.sheet)
                     || ast_has_broken_ref(wb, entry.owner.sheet, &entry.ast))
-            {
-                enqueue(entry.owner, &mut worklist, &mut queued);
+                    && queued.insert(entry.owner)
+                {
+                    worklist.push_back(entry.owner);
+                    queued_index.record_queued(wb, entry.owner);
+                }
+            }
+        } else {
+            for &coord in &self.needs_initial_eval_coords {
+                if self.cell_to_fid.contains_key(&coord) && queued.insert(coord) {
+                    worklist.push_back(coord);
+                    queued_index.record_queued(wb, coord);
+                }
+            }
+            for &seed in &seed_set {
+                if self.cell_to_fid.contains_key(&seed)
+                    && !self.volatiles.contains(&seed)
+                    && queued.insert(seed)
+                {
+                    worklist.push_back(seed);
+                    queued_index.record_queued(wb, seed);
+                }
             }
         }
 
@@ -1215,8 +1770,9 @@ impl CalcGraph {
             let mut seed_dep_set = HashSet::new();
             self.collect_formula_output_dependents(wb, seed, &mut seed_deps, &mut seed_dep_set);
             for dep in seed_deps {
-                if !self.volatiles.contains(&dep) {
-                    enqueue(dep, &mut worklist, &mut queued);
+                if !self.volatiles.contains(&dep) && queued.insert(dep) {
+                    worklist.push_back(dep);
+                    queued_index.record_queued(wb, dep);
                 }
             }
         }
@@ -1227,17 +1783,19 @@ impl CalcGraph {
                 let mut wake_set = HashSet::new();
                 self.collect_direct_dependents_of_cell(wb, wc, &mut wake_deps, &mut wake_set);
                 for dep in wake_deps {
-                    if !self.volatiles.contains(&dep) {
-                        enqueue(dep, &mut worklist, &mut queued);
+                    if !self.volatiles.contains(&dep) && queued.insert(dep) {
+                        worklist.push_back(dep);
+                        queued_index.record_queued(wb, dep);
                     }
                 }
             }
         }
 
-        let has_live_volatiles = self
-            .volatiles
-            .iter()
-            .any(|vc| self.cell_to_fid.contains_key(vc));
+        let has_live_volatiles = !self.volatiles.is_empty()
+            && self
+                .volatiles
+                .iter()
+                .any(|vc| self.cell_to_fid.contains_key(vc));
         if worklist.is_empty() && !has_live_volatiles {
             self.populate_report_active_states(&HashSet::new(), &mut report);
             return report;
@@ -1249,6 +1807,8 @@ impl CalcGraph {
         let mut requeue_counts: HashMap<CellCoord, u8> = HashMap::new();
         let mut probed_dyn_cycles: HashSet<(CellCoord, CellCoord)> = HashSet::new();
         let mut overlay_values: HashMap<CellCoord, EvalScalar> = HashMap::new();
+        let mut overlay_index = OverlaySheetIndex::default();
+        let pass_caches = RefCell::new(RecalcPassCaches::default());
         let mut changed_set: HashSet<CellCoord> = HashSet::new();
         let mut circular_set: HashSet<CellCoord> = HashSet::new();
         let mut volatiles_seeded = false;
@@ -1264,10 +1824,13 @@ impl CalcGraph {
                     &seed_set,
                     &mut worklist,
                     &mut queued,
+                    &mut queued_index,
                     &mut evaluated_this_pass,
                     &mut requeue_counts,
                     &mut probed_dyn_cycles,
                     &mut overlay_values,
+                    &mut overlay_index,
+                    &pass_caches,
                     &mut changed_set,
                     &mut circular_set,
                     &mut report,
@@ -1280,6 +1843,7 @@ impl CalcGraph {
                     if self.cell_to_fid.contains_key(&vc) && !evaluated_this_pass.contains(&vc) {
                         queued.insert(vc);
                         worklist.push_back(vc);
+                        queued_index.record_queued(wb, vc);
                     }
                 }
                 if !worklist.is_empty() {
@@ -1287,6 +1851,12 @@ impl CalcGraph {
                 }
             }
             break;
+        }
+
+        // Sync formula_clear_epochs after commits (e.g., if spill clears occurred).
+        for sheet in &wb.sheets {
+            self.last_sheet_formula_clear_epochs
+                .insert(sheet.id, sheet.formula_clear_epoch());
         }
 
         let mut changed_vec: Vec<CellCoord> = changed_set.into_iter().collect();
@@ -1490,10 +2060,13 @@ impl CalcGraph {
         seed_set: &HashSet<CellCoord>,
         worklist: &mut VecDeque<CellCoord>,
         queued: &mut HashSet<CellCoord>,
+        queued_index: &mut QueuedSpatialIndex,
         evaluated_this_pass: &mut HashSet<CellCoord>,
         requeue_counts: &mut HashMap<CellCoord, u8>,
         probed_dyn_cycles: &mut HashSet<(CellCoord, CellCoord)>,
         overlay_values: &mut HashMap<CellCoord, EvalScalar>,
+        overlay_index: &mut OverlaySheetIndex,
+        pass_caches: &RefCell<RecalcPassCaches>,
         changed_set: &mut HashSet<CellCoord>,
         circular_set: &mut HashSet<CellCoord>,
         report: &mut RecalcReport,
@@ -1511,7 +2084,8 @@ impl CalcGraph {
 
         active_stack.push(root_cell);
         active_set.insert(root_cell);
-        let root_precs = self.queued_precedents_of(wb, root_fid, queued, evaluated_this_pass);
+        let root_precs =
+            self.queued_precedents_of(wb, root_fid, queued, queued_index, evaluated_this_pass);
         frames.push(EvalCellFrame {
             cell: root_cell,
             fid: root_fid,
@@ -1527,9 +2101,6 @@ impl CalcGraph {
 
             match &mut frame.stage {
                 EvalCellStage::ForcePrecs { precs, idx } => {
-                    // Evaluate already-queued dirty precedents BEFORE `cell` (skipping any on `active_stack`
-                    // so `run_single_eval` determines whether that branch is actually read at runtime rather
-                    // than short-circuited by `IF` / `CHOOSE`).
                     while *idx < precs.len() {
                         let prec = precs[*idx];
                         *idx += 1;
@@ -1542,6 +2113,7 @@ impl CalcGraph {
                                     wb,
                                     prec_fid,
                                     queued,
+                                    queued_index,
                                     evaluated_this_pass,
                                 );
                                 frames.push(EvalCellFrame {
@@ -1557,7 +2129,7 @@ impl CalcGraph {
                         }
                     }
 
-                    let Some(entry_snapshot) = self.formulas.get(&fid).cloned() else {
+                    let Some(ast) = self.formulas.get(&fid).map(|e| Arc::clone(&e.ast)) else {
                         let popped = active_stack.pop();
                         debug_assert_eq!(popped, Some(cell));
                         active_set.remove(&cell);
@@ -1569,6 +2141,7 @@ impl CalcGraph {
                         debug_assert_eq!(popped, Some(cell));
                         active_set.remove(&cell);
                         evaluated_this_pass.insert(cell);
+                        queued_index.mark_evaluated(cell);
                         report.evaluated_count += 1;
                         self.commit_cell_outcome(
                             wb,
@@ -1578,10 +2151,12 @@ impl CalcGraph {
                             seed_set,
                             worklist,
                             queued,
+                            queued_index,
                             evaluated_this_pass,
                             requeue_counts,
                             circular_set,
                             overlay_values,
+                            overlay_index,
                             changed_set,
                         );
                         continue 'frames;
@@ -1590,14 +2165,19 @@ impl CalcGraph {
                     let include_evaluated_reads = requeue_counts.get(&cell).copied().unwrap_or(0)
                         > 0
                         || self.is_volatile_coord(cell);
+                    let track_uneval_reads = self.active_stack_has_dependents(wb, &active_stack);
                     let res1 = self.run_single_eval(
                         wb,
-                        &entry_snapshot,
+                        cell,
+                        &ast,
                         overlay_values,
+                        Some(overlay_index),
+                        Some(pass_caches),
                         &active_stack,
                         &active_set,
                         evaluated_this_pass,
                         include_evaluated_reads,
+                        track_uneval_reads,
                     );
                     self.rng_state = res1.next_rng;
 
@@ -1608,11 +2188,7 @@ impl CalcGraph {
                         circular_set,
                     );
 
-                    // 2. Check `dyn_deps`, `sp_deps`, AND `uneval_formula_reads` against:
-                    //    (a) `active_stack` (direct dynamic cycle),
-                    //    (b) `queued && !evaluated_this_pass` (late-discovered dirty precedent), AND
-                    //    (c) formula cells reachable DOWNSTREAM from `active_stack` (catches `INDIRECT`/`OFFSET`
-                    //        cycles, static `IFERROR` cycles, AND ghost-spill `VSTACK` cycles!).
+                    // 2. Check `dyn_deps`, `sp_deps`, AND `uneval_formula_reads`.
                     let mut late_dirty: Vec<CellCoord> = Vec::new();
                     let mut runtime_formula_targets: Vec<CellCoord> = Vec::new();
 
@@ -1647,30 +2223,61 @@ impl CalcGraph {
                                 }
                             }
                             if !hit_cycle {
-                                for &fc in self.cell_to_fid.keys() {
-                                    if fc.sheet == dep.sheet && !active_set.contains(&fc) {
-                                        let direct_in = st
-                                            .rows
-                                            .index_of(fc.row)
-                                            .zip(st.cols.index_of(fc.col))
-                                            .is_some_and(|(vr, vc)| dep.rect.contains(vr, vc));
-                                        if direct_in
-                                            || self.active_cell_spills_into_rect(st, fc, dep.rect)
-                                        {
-                                            if queued.contains(&fc)
-                                                && !evaluated_this_pass.contains(&fc)
-                                                && !late_dirty.contains(&fc)
-                                            {
-                                                late_dirty.push(fc);
-                                            }
-                                            if (!evaluated_this_pass.contains(&fc)
-                                                || include_evaluated_reads
-                                                || self.active_circulars.contains(&fc))
-                                                && !runtime_formula_targets.contains(&fc)
-                                            {
-                                                runtime_formula_targets.push(fc);
-                                            }
+                                // Fast rect-scoped formula discovery (0 full-workbook `cell_to_fid` scan!):
+                                // every live formula is either attached on `SheetStore` (`view.formula.is_some()`),
+                                // pending initial eval, or a spilling anchor.
+                                let mut record_dyn_fc = |fc: CellCoord| {
+                                    if active_set.contains(&fc) || !self.cell_to_fid.contains_key(&fc)
+                                    {
+                                        return;
+                                    }
+                                    if queued.contains(&fc)
+                                        && !evaluated_this_pass.contains(&fc)
+                                        && !late_dirty.contains(&fc)
+                                    {
+                                        late_dirty.push(fc);
+                                    }
+                                    if (!evaluated_this_pass.contains(&fc)
+                                        || include_evaluated_reads
+                                        || self.active_circulars.contains(&fc))
+                                        && !runtime_formula_targets.contains(&fc)
+                                    {
+                                        runtime_formula_targets.push(fc);
+                                    }
+                                };
+                                st.for_each_cell_in_visual_rect(
+                                    dep.rect,
+                                    |_vr, _vc, rid, cid, view| {
+                                        if view.formula.is_some() {
+                                            record_dyn_fc(CellCoord::new(dep.sheet, rid, cid));
                                         }
+                                    },
+                                );
+                                if !self.needs_initial_eval_coords.is_empty() {
+                                    for &fc in &self.needs_initial_eval_coords {
+                                        if fc.sheet == dep.sheet
+                                            && st
+                                                .rows
+                                                .index_of(fc.row)
+                                                .zip(st.cols.index_of(fc.col))
+                                                .is_some_and(|(vr, vc)| dep.rect.contains(vr, vc))
+                                        {
+                                            record_dyn_fc(fc);
+                                        }
+                                    }
+                                }
+                                for &anchor in self.spills.keys() {
+                                    if anchor.sheet == dep.sheet
+                                        && self.active_cell_spills_into_rect(st, anchor, dep.rect)
+                                    {
+                                        record_dyn_fc(anchor);
+                                    }
+                                }
+                                for &anchor in self.circular_spill_ghosts.keys() {
+                                    if anchor.sheet == dep.sheet
+                                        && self.active_cell_spills_into_rect(st, anchor, dep.rect)
+                                    {
+                                        record_dyn_fc(anchor);
                                     }
                                 }
                             }
@@ -1701,7 +2308,7 @@ impl CalcGraph {
                         }
                     }
 
-                    if !hit_cycle && !runtime_formula_targets.is_empty() {
+                    if !hit_cycle && track_uneval_reads && !runtime_formula_targets.is_empty() {
                         let (reached_targets, path_nodes) = self.find_downstream_paths_from_stack(
                             wb,
                             &active_stack,
@@ -1713,6 +2320,7 @@ impl CalcGraph {
                                     if !active_set.contains(&pnode) {
                                         evaluated_this_pass.remove(&pnode);
                                         queued.insert(pnode);
+                                        queued_index.record_queued(wb, pnode);
                                     }
                                 }
                                 if !late_dirty.contains(&target) {
@@ -1728,6 +2336,7 @@ impl CalcGraph {
                         debug_assert_eq!(popped, Some(cell));
                         active_set.remove(&cell);
                         evaluated_this_pass.insert(cell);
+                        queued_index.mark_evaluated(cell);
                         report.evaluated_count += 1;
                         self.commit_cell_outcome(
                             wb,
@@ -1737,10 +2346,12 @@ impl CalcGraph {
                             seed_set,
                             worklist,
                             queued,
+                            queued_index,
                             evaluated_this_pass,
                             requeue_counts,
                             circular_set,
                             overlay_values,
+                            overlay_index,
                             changed_set,
                         );
                     } else if !late_dirty.is_empty() {
@@ -1748,7 +2359,7 @@ impl CalcGraph {
                             cell,
                             fid,
                             stage: EvalCellStage::AfterLateDirty {
-                                entry_snapshot: Box::new(entry_snapshot),
+                                ast,
                                 res1_dyn_deps: res1.dyn_deps,
                                 res1_sp_deps: res1.sp_deps,
                                 late_dirty,
@@ -1766,6 +2377,7 @@ impl CalcGraph {
                         debug_assert_eq!(popped, Some(cell));
                         active_set.remove(&cell);
                         evaluated_this_pass.insert(cell);
+                        queued_index.mark_evaluated(cell);
                         report.evaluated_count += 1;
                         self.commit_cell_outcome(
                             wb,
@@ -1775,17 +2387,19 @@ impl CalcGraph {
                             seed_set,
                             worklist,
                             queued,
+                            queued_index,
                             evaluated_this_pass,
                             requeue_counts,
                             circular_set,
                             overlay_values,
+                            overlay_index,
                             changed_set,
                         );
                     }
                 }
 
                 EvalCellStage::AfterLateDirty {
-                    entry_snapshot,
+                    ast,
                     res1_dyn_deps,
                     res1_sp_deps,
                     late_dirty,
@@ -1809,6 +2423,7 @@ impl CalcGraph {
                                     wb,
                                     t_fid,
                                     queued,
+                                    queued_index,
                                     evaluated_this_pass,
                                 );
                                 frames.push(EvalCellFrame {
@@ -1835,12 +2450,16 @@ impl CalcGraph {
                                 || self.is_volatile_coord(cell);
                         let res2 = self.run_single_eval(
                             wb,
-                            entry_snapshot,
+                            cell,
+                            ast,
                             overlay_values,
+                            Some(overlay_index),
+                            Some(pass_caches),
                             &active_stack,
                             &active_set,
                             evaluated_this_pass,
                             include_evaluated_reads,
+                            false,
                         );
                         self.rng_state = res2.next_rng;
                         let hit2 = mark_active_stack_cycles(
@@ -1860,6 +2479,7 @@ impl CalcGraph {
                     debug_assert_eq!(popped, Some(cell));
                     active_set.remove(&cell);
                     evaluated_this_pass.insert(cell);
+                    queued_index.mark_evaluated(cell);
                     report.evaluated_count += 1;
                     self.commit_cell_outcome(
                         wb,
@@ -1869,15 +2489,70 @@ impl CalcGraph {
                         seed_set,
                         worklist,
                         queued,
+                        queued_index,
                         evaluated_this_pass,
                         requeue_counts,
                         circular_set,
                         overlay_values,
+                        overlay_index,
                         changed_set,
                     );
                 }
             }
         }
+    }
+
+    /// Returns `true` iff at least one coordinate on `active_stack` (or its spill output) has any
+    /// direct formula dependent in `point_dependents`, `spill_dependents`, `range_watchers`, or
+    /// `dynamic_watchers`.
+    fn active_stack_has_dependents(&self, wb: &Workbook, active_stack: &[CellCoord]) -> bool {
+        for &ac in active_stack {
+            if self.point_dependents.contains_key(&ac) || self.spill_dependents.contains_key(&ac) {
+                return true;
+            }
+            if self
+                .spills
+                .get(&ac)
+                .is_some_and(|sp| !sp.ghost_cells.is_empty())
+                || self
+                    .circular_spill_ghosts
+                    .get(&ac)
+                    .is_some_and(|g| !g.is_empty())
+            {
+                return true;
+            }
+            let has_rw = self
+                .range_watchers
+                .get(&ac.sheet)
+                .is_some_and(|v| !v.is_empty());
+            let has_dw = self
+                .dynamic_watchers
+                .get(&ac.sheet)
+                .is_some_and(|v| !v.is_empty());
+            if has_rw || has_dw {
+                if let Some(sheet) = wb.sheet(ac.sheet) {
+                    if let (Some(vr), Some(vc)) =
+                        (sheet.rows.index_of(ac.row), sheet.cols.index_of(ac.col))
+                    {
+                        if has_rw && self.watched_rects_on(sheet).has_any_at(vr, vc) {
+                            return true;
+                        }
+                        if has_dw {
+                            if let Some(dws) = self.dynamic_watchers.get(&ac.sheet) {
+                                if dws.iter().any(|&(_, r)| r.contains(vr, vc)) {
+                                    return true;
+                                }
+                            }
+                        }
+                    } else {
+                        return true;
+                    }
+                } else {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Forward-BFS from `active_stack` over the formula dependency graph to check whether any
@@ -1994,12 +2669,17 @@ impl CalcGraph {
             spill_deps: Vec::new(),
             cycle_targets: RefCell::new(Vec::new()),
             overlay_values: values,
+            overlay_index: None,
+            pass_caches: None,
             overlay_spills,
             active_cells: &[],
             active_set: None,
             evaluated_cells: None,
             include_evaluated_reads: false,
+            track_uneval_reads: false,
+            empty_env: Arc::clone(&self.empty_env),
             read_formulas: RefCell::new(ReadFormulaTracker::default()),
+            vm_vals_pool: Vec::new(),
         }
     }
 
@@ -2112,7 +2792,7 @@ impl CalcGraph {
                 };
                 let mut sess =
                     self.session_at_with_spills(wb, dep, &overlay, Some(&overlay_spills));
-                let val = sess.eval_expr(dep.sheet, &entry.ast, &Default::default());
+                let val = sess.eval_expr(dep.sheet, &entry.ast, &self.empty_env);
                 let val = sess.finalize_top_level(val);
 
                 let prev_ghosts = overlay_ghosts.get(&dep).cloned().unwrap_or_default();
@@ -2330,17 +3010,21 @@ impl CalcGraph {
     fn run_single_eval(
         &self,
         wb: &Workbook,
-        entry: &FormulaEntry,
+        owner: CellCoord,
+        ast: &ExprAst,
         overlay_values: &HashMap<CellCoord, EvalScalar>,
+        overlay_index: Option<&OverlaySheetIndex>,
+        pass_caches: Option<&RefCell<RecalcPassCaches>>,
         active_stack: &[CellCoord],
         active_set: &HashSet<CellCoord>,
         evaluated_this_pass: &HashSet<CellCoord>,
         include_evaluated_reads: bool,
+        track_uneval_reads: bool,
     ) -> SingleEvalResult {
         let mut session = EvalSession {
             wb,
             graph: self,
-            caller: entry.owner,
+            caller: owner,
             culture: &self.culture,
             resolver: self.resolver.as_deref(),
             depth: 0,
@@ -2351,15 +3035,19 @@ impl CalcGraph {
             spill_deps: Vec::new(),
             cycle_targets: RefCell::new(Vec::new()),
             overlay_values,
+            overlay_index,
+            pass_caches,
             overlay_spills: None,
             active_cells: active_stack,
             active_set: Some(active_set),
             evaluated_cells: Some(evaluated_this_pass),
             include_evaluated_reads,
+            track_uneval_reads,
+            empty_env: Arc::clone(&self.empty_env),
             read_formulas: RefCell::new(ReadFormulaTracker::default()),
+            vm_vals_pool: Vec::new(),
         };
-        let empty_env = Arc::new(HashMap::new());
-        let raw_val = session.eval_expr(entry.owner.sheet, &entry.ast, &empty_env);
+        let raw_val = session.eval_expr(owner.sheet, ast, &self.empty_env);
         let val = session.finalize_top_level(raw_val);
         SingleEvalResult {
             val,
@@ -2381,10 +3069,12 @@ impl CalcGraph {
         seed_set: &HashSet<CellCoord>,
         worklist: &mut VecDeque<CellCoord>,
         queued: &mut HashSet<CellCoord>,
+        queued_index: &mut QueuedSpatialIndex,
         evaluated_this_pass: &mut HashSet<CellCoord>,
         requeue_counts: &mut HashMap<CellCoord, u8>,
         circular_set: &HashSet<CellCoord>,
         overlay_values: &mut HashMap<CellCoord, EvalScalar>,
+        overlay_index: &mut OverlaySheetIndex,
         changed_set: &mut HashSet<CellCoord>,
     ) {
         let was_initial = self
@@ -2393,6 +3083,7 @@ impl CalcGraph {
             .is_some_and(|e| e.needs_initial_eval);
         let was_circular = self.active_circulars.contains(&anchor);
         let is_circular = matches!(outcome, EvaluatedOutcome::Circular);
+        self.needs_initial_eval_coords.remove(&anchor);
         if let Some(entry_mut) = self.formulas.get_mut(&fid) {
             entry_mut.needs_initial_eval = false;
             entry_mut.last_was_dynamic_array = matches!(outcome, EvaluatedOutcome::DynamicArray(_))
@@ -2536,12 +3227,14 @@ impl CalcGraph {
                     sheet.set_value(anchor.row, anchor.col, err_cv.clone());
                 }
                 overlay_values.insert(anchor, EvalScalar::Error(CellError::Calc));
+                overlay_index.record_write(wb, anchor);
                 self.spills.remove(&anchor);
                 if old_anchor_val != err_cv || was_initial {
                     modified_coords.push(anchor);
                 }
                 for (gc, _) in cleared_ghost_coords {
                     overlay_values.insert(gc, EvalScalar::Empty);
+                    overlay_index.record_write(wb, gc);
                     modified_coords.push(gc);
                 }
             }
@@ -2553,6 +3246,7 @@ impl CalcGraph {
                     sheet.set_value(anchor.row, anchor.col, new_cv.clone());
                 }
                 overlay_values.insert(anchor, scalar);
+                overlay_index.record_write(wb, anchor);
                 let is_static_da = self
                     .formulas
                     .get(&fid)
@@ -2576,6 +3270,7 @@ impl CalcGraph {
                 }
                 for (gc, old_gv) in cleared_ghost_coords {
                     overlay_values.insert(gc, EvalScalar::Empty);
+                    overlay_index.record_write(wb, gc);
                     if !old_gv.is_empty() {
                         modified_coords.push(gc);
                     }
@@ -2592,6 +3287,7 @@ impl CalcGraph {
                     &old_ghosts,
                     cleared_ghost_coords,
                     overlay_values,
+                    overlay_index,
                     &mut modified_coords,
                 );
             }
@@ -2611,13 +3307,14 @@ impl CalcGraph {
             return;
         }
 
-        let mut try_wake_or_requeue = |dep: CellCoord, from_coord: CellCoord| {
+        let mut try_wake_or_requeue = |dep: CellCoord, from_coord: CellCoord, wb_ref: &Workbook| {
             if (dep == anchor && from_coord == anchor) || circular_set.contains(&dep) {
                 return;
             }
             if !evaluated_this_pass.contains(&dep) {
                 if queued.insert(dep) {
                     worklist.push_back(dep);
+                    queued_index.record_queued(wb_ref, dep);
                 }
             } else {
                 let cnt = requeue_counts.entry(dep).or_insert(0);
@@ -2626,6 +3323,7 @@ impl CalcGraph {
                     evaluated_this_pass.remove(&dep);
                     queued.insert(dep);
                     worklist.push_back(dep);
+                    queued_index.record_queued(wb_ref, dep);
                 }
             }
         };
@@ -2637,7 +3335,7 @@ impl CalcGraph {
             let mut next_set = HashSet::new();
             self.collect_direct_dependents_of_cell(wb, mc, &mut next_deps, &mut next_set);
             for dep in next_deps {
-                try_wake_or_requeue(dep, mc);
+                try_wake_or_requeue(dep, mc, wb);
             }
         }
 
@@ -2646,7 +3344,7 @@ impl CalcGraph {
             let mut next_set = HashSet::new();
             self.collect_formula_output_dependents(wb, anchor, &mut next_deps, &mut next_set);
             for dep in next_deps {
-                try_wake_or_requeue(dep, anchor);
+                try_wake_or_requeue(dep, anchor, wb);
             }
         }
 
@@ -2656,7 +3354,7 @@ impl CalcGraph {
                 let mut next_set = HashSet::new();
                 self.collect_direct_dependents_of_cell(wb, *rgc, &mut next_deps, &mut next_set);
                 for dep in next_deps {
-                    try_wake_or_requeue(dep, *rgc);
+                    try_wake_or_requeue(dep, *rgc, wb);
                 }
             }
         }
@@ -2666,7 +3364,7 @@ impl CalcGraph {
         if spill_shape_changed || !modified_coords.is_empty() || exited_cycle {
             if let Some(sp_deps) = self.spill_dependents.get(&anchor).cloned() {
                 for dep in sp_deps {
-                    try_wake_or_requeue(dep, anchor);
+                    try_wake_or_requeue(dep, anchor, wb);
                 }
             }
         }
@@ -2683,6 +3381,7 @@ impl CalcGraph {
         old_ghosts: &[(CellCoord, CellValue)],
         cleared_ghosts: Vec<(CellCoord, CellValue)>,
         overlay_values: &mut HashMap<CellCoord, EvalScalar>,
+        overlay_index: &mut OverlaySheetIndex,
         modified_coords: &mut Vec<CellCoord>,
     ) {
         let Some((vr, vc)) = wb
@@ -2702,6 +3401,7 @@ impl CalcGraph {
                 sheet.set_value(anchor.row, anchor.col, err_cv.clone());
             }
             overlay_values.insert(anchor, EvalScalar::Error(CellError::Spill));
+            overlay_index.record_write(wb, anchor);
             self.spills.insert(
                 anchor,
                 SpillEntry {
@@ -2717,6 +3417,7 @@ impl CalcGraph {
             }
             for (gc, old_gv) in cleared_ghosts {
                 overlay_values.insert(gc, EvalScalar::Empty);
+                overlay_index.record_write(wb, gc);
                 if !old_gv.is_empty() {
                     modified_coords.push(gc);
                 }
@@ -2740,7 +3441,7 @@ impl CalcGraph {
         let mut blockers: Vec<CellCoord> = Vec::new();
         if !target_rect.is_single_cell() {
             if let Some(sheet) = wb.sheet(anchor.sheet) {
-                for (m, m_rect) in sheet.active_merges() {
+                for &(m, m_rect) in sheet.active_merges_shared().iter() {
                     if m_rect.intersects(target_rect) {
                         blockers.push(CellCoord::new(anchor.sheet, m.top_row, m.left_col));
                     }
@@ -2779,6 +3480,7 @@ impl CalcGraph {
                 sheet.set_value(anchor.row, anchor.col, err_cv.clone());
             }
             overlay_values.insert(anchor, EvalScalar::Error(CellError::Spill));
+            overlay_index.record_write(wb, anchor);
             self.spills.insert(
                 anchor,
                 SpillEntry {
@@ -2794,6 +3496,7 @@ impl CalcGraph {
             }
             for (gc, old_gv) in cleared_ghosts {
                 overlay_values.insert(gc, EvalScalar::Empty);
+                overlay_index.record_write(wb, gc);
                 if !old_gv.is_empty() {
                     modified_coords.push(gc);
                 }
@@ -2817,6 +3520,7 @@ impl CalcGraph {
             sheet.set_value(anchor.row, anchor.col, anchor_cv.clone());
         }
         overlay_values.insert(anchor, anchor_scalar);
+        overlay_index.record_write(wb, anchor);
         if *old_anchor_val != anchor_cv {
             modified_coords.push(anchor);
         }
@@ -2838,6 +3542,7 @@ impl CalcGraph {
                         let g_coord = CellCoord::new(anchor.sheet, rid, cid);
                         sheet.set_value(rid, cid, cv.clone());
                         overlay_values.insert(g_coord, sc);
+                        overlay_index.record_write(wb, g_coord);
                         self.spill_owners.insert(g_coord, anchor);
                         if old_ghost_map.get(&g_coord) != Some(&cv) {
                             modified_coords.push(g_coord);
@@ -2859,6 +3564,7 @@ impl CalcGraph {
         for (gc, old_gv) in cleared_ghosts {
             if !new_ghost_coords.contains(&gc) {
                 overlay_values.insert(gc, EvalScalar::Empty);
+                overlay_index.record_write(wb, gc);
                 if !old_gv.is_empty() {
                     modified_coords.push(gc);
                 }
@@ -3109,19 +3815,15 @@ impl CalcGraph {
             .and_then(|s| Some((s, s.rows.index_of(cell.row)?, s.cols.index_of(cell.col)?)));
 
         if let Some(watchers) = self.range_watchers.get(&cell.sheet) {
-            match pos_opt {
-                Some((sheet, vr, vc)) => {
-                    for (dep, rect) in &self.watched_rects_on(sheet).rects {
-                        match rect {
-                            Some(rect) if rect.contains(vr, vc) => push(*dep),
-                            None => push(*dep),
-                            _ => {}
-                        }
+            if !watchers.is_empty() {
+                match pos_opt {
+                    Some((sheet, vr, vc)) => {
+                        self.watched_rects_on(sheet).for_each_at(vr, vc, &mut push);
                     }
-                }
-                None => {
-                    for (dep, _) in watchers {
-                        push(*dep);
+                    None => {
+                        for (dep, _) in watchers {
+                            push(*dep);
+                        }
                     }
                 }
             }
@@ -3228,12 +3930,13 @@ impl CalcGraph {
         }
 
         if let (Some(st), Some(ghost_rect)) = (sheet_opt, bbox) {
-            for (dep, rect) in &self.watched_rects_on(st).rects {
-                match rect {
-                    Some(rect) if rect.intersects(ghost_rect) => push(*dep),
-                    None => push(*dep),
-                    _ => {}
-                }
+            if self
+                .range_watchers
+                .get(&cell.sheet)
+                .is_some_and(|v| !v.is_empty())
+            {
+                self.watched_rects_on(st)
+                    .for_each_intersecting(ghost_rect, &mut push);
             }
             if let Some(dyn_ws) = self.dynamic_watchers.get(&cell.sheet) {
                 for &(dep, rect) in dyn_ws {
@@ -3287,6 +3990,7 @@ impl CalcGraph {
         wb: &Workbook,
         fid: FormulaId,
         queued: &HashSet<CellCoord>,
+        queued_index: &mut QueuedSpatialIndex,
         evaluated: &HashSet<CellCoord>,
     ) -> Vec<CellCoord> {
         let Some(entry) = self.formulas.get(&fid) else {
@@ -3324,15 +4028,9 @@ impl CalcGraph {
                 .collect();
             let cells: usize = ranges
                 .iter()
-                .map(|(_, r)| r.row_span() as usize * r.col_span() as usize)
+                .map(|(_, r)| (r.row_span() as usize).saturating_mul(r.col_span() as usize))
                 .fold(0, usize::saturating_add);
-            // Looking up the few cells of the ranges is cheaper than testing the whole queue. Only a
-            // spill can reach into a range from a cell outside it.
-            if cells < queued.len()
-                && entry.dynamic_precedents.is_empty()
-                && self.spills.is_empty()
-                && self.circular_spill_ghosts.is_empty()
-            {
+            if cells < queued.len() && cells <= 64 && entry.dynamic_precedents.is_empty() {
                 for (sid, rect) in &ranges {
                     let Some(sheet) = wb.sheet(*sid) else {
                         continue;
@@ -3345,37 +4043,41 @@ impl CalcGraph {
                         }
                     }
                 }
-                return out;
-            }
-            for &q in queued {
-                if q == entry.owner || evaluated.contains(&q) {
-                    continue;
-                }
-                let Some(q_sheet) = wb.sheet(q.sheet) else {
-                    continue;
-                };
-                let Some((q_vr, q_vc)) = q_sheet
-                    .rows
-                    .index_of(q.row)
-                    .zip(q_sheet.cols.index_of(q.col))
-                else {
-                    continue;
-                };
-                let q_rect = self.effective_spill_rect_for_deps(wb, q).unwrap_or(VisualRect {
-                    top_row: q_vr,
-                    left_col: q_vc,
-                    bottom_row: q_vr,
-                    right_col: q_vc,
-                });
-
-                for (sid, rect) in &ranges {
-                    if *sid == q.sheet && rect.intersects(q_rect) {
-                        add(q);
-                    }
+            } else {
+                for &(sid, rect) in &ranges {
+                    queued_index.for_each_live_in_rect(sid, rect, evaluated, &mut add);
                 }
                 for d in &entry.dynamic_precedents {
-                    if d.sheet == q.sheet && d.rect.intersects(q_rect) {
-                        add(q);
+                    queued_index.for_each_live_in_rect(d.sheet, d.rect, evaluated, &mut add);
+                }
+            }
+
+            // Also check active or circular spill anchors that could spill into any precedent range
+            // from outside the range (O(|spills|) instead of O(|queued|)!).
+            if !self.spills.is_empty() || !self.circular_spill_ghosts.is_empty() {
+                for &anchor in self
+                    .spills
+                    .keys()
+                    .chain(self.circular_spill_ghosts.keys())
+                {
+                    if anchor == entry.owner
+                        || !queued.contains(&anchor)
+                        || evaluated.contains(&anchor)
+                    {
+                        continue;
+                    }
+                    let Some(sp_rect) = self.effective_spill_rect_for_deps(wb, anchor) else {
+                        continue;
+                    };
+                    let hits_static = ranges
+                        .iter()
+                        .any(|&(sid, r)| sid == anchor.sheet && r.intersects(sp_rect));
+                    let hits_dyn = entry
+                        .dynamic_precedents
+                        .iter()
+                        .any(|d| d.sheet == anchor.sheet && d.rect.intersects(sp_rect));
+                    if hits_static || hits_dyn {
+                        add(anchor);
                     }
                 }
             }
@@ -3384,31 +4086,121 @@ impl CalcGraph {
         out
     }
 
-    fn upgrade_pending_tail_bindings(&mut self, wb: &mut Workbook) {
-        let mut required_sizes: HashMap<SheetId, (u32, u32)> = HashMap::new();
-        for entry in self.formulas.values() {
-            collect_pending_tail_bounds(wb, entry.owner.sheet, &entry.ast, &mut required_sizes);
-        }
-        for (sid, (min_r, min_c)) in required_sizes {
-            if let Some(sheet) = wb.sheet_mut(sid) {
-                let _ = sheet.ensure_grid_size(
-                    min_r.min(EXCEL_MAX_ROWS),
-                    min_c.min(EXCEL_MAX_COLS),
-                );
+    fn upgrade_pending_tail_bindings(&mut self, wb: &mut Workbook, shifted_sheets: &HashSet<SheetId>) {
+        if !self.pending_tail_fids.is_empty() {
+            let mut required_sizes: HashMap<SheetId, (u32, u32)> = HashMap::new();
+            for &fid in &self.pending_tail_fids {
+                if let Some(entry) = self.formulas.get(&fid) {
+                    collect_pending_tail_bounds(
+                        wb,
+                        entry.owner.sheet,
+                        &entry.ast,
+                        &mut required_sizes,
+                    );
+                }
+            }
+            for (sid, (min_r, min_c)) in required_sizes {
+                if let Some(sheet) = wb.sheet_mut(sid) {
+                    let _ = sheet.ensure_grid_size(
+                        min_r.min(EXCEL_MAX_ROWS),
+                        min_c.min(EXCEL_MAX_COLS),
+                    );
+                }
             }
         }
 
-        let fids: Vec<FormulaId> = self.formulas.keys().copied().collect();
-        for fid in fids {
+        // Only inspect formulas that either have pending-tail/named-sheet refs OR watch a shifted sheet!
+        let candidate_fids: Vec<FormulaId> = if shifted_sheets.is_empty() {
+            self.pending_tail_fids.iter().copied().collect()
+        } else {
+            self.formulas
+                .iter()
+                .filter_map(|(&fid, entry)| {
+                    if self.pending_tail_fids.contains(&fid)
+                        || entry
+                            .static_range_precedents
+                            .iter()
+                            .any(|(sid, _)| shifted_sheets.contains(sid))
+                    {
+                        Some(fid)
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+
+        for fid in candidate_fids {
             let mut changed = false;
-            let owner = self.formulas[&fid].owner;
-            let mut ast_clone = self.formulas[&fid].ast.clone();
-            upgrade_ast_axes(wb, owner.sheet, &mut ast_clone, &mut changed);
+            let Some(entry_mut) = self.formulas.get_mut(&fid) else {
+                continue;
+            };
+            let owner_sheet = entry_mut.owner.sheet;
+            // Mutate in-place via `Arc::make_mut` without unconditionally cloning every AST!
+            let ast_mut = Arc::make_mut(&mut entry_mut.ast);
+            upgrade_ast_axes(wb, owner_sheet, ast_mut, &mut changed);
+            let still_pending = ast_has_pending_tail_or_named_sheet(ast_mut);
+            if still_pending {
+                self.pending_tail_fids.insert(fid);
+            } else {
+                self.pending_tail_fids.remove(&fid);
+            }
             if changed {
-                self.replace_entry_ast_and_static_edges(wb, fid, ast_clone);
+                let updated_ast = (*self.formulas[&fid].ast).clone();
+                self.replace_entry_ast_and_static_edges(wb, fid, updated_ast);
             }
         }
     }
+}
+
+fn ast_has_pending_tail_or_named_sheet(root_ast: &ExprAst) -> bool {
+    let mut stack = vec![root_ast];
+    while let Some(ast) = stack.pop() {
+        match ast {
+            ExprAst::CellRef {
+                sheet, row, col, ..
+            } => {
+                if matches!(sheet, BoundSheet::Named(_))
+                    || matches!(row, BoundAxis::PendingTail { .. })
+                    || matches!(col, BoundAxis::PendingTail { .. })
+                {
+                    return true;
+                }
+            }
+            ExprAst::RangeRef {
+                sheet,
+                r1,
+                c1,
+                r2,
+                c2,
+                ..
+            } => {
+                if matches!(sheet, BoundSheet::Named(_))
+                    || matches!(r1, BoundAxis::PendingTail { .. })
+                    || matches!(c1, BoundAxis::PendingTail { .. })
+                    || matches!(r2, BoundAxis::PendingTail { .. })
+                    || matches!(c2, BoundAxis::PendingTail { .. })
+                {
+                    return true;
+                }
+            }
+            ExprAst::UnaryOp { expr, .. } => stack.push(expr),
+            ExprAst::BinaryOp { lhs, rhs, .. } => {
+                stack.push(rhs);
+                stack.push(lhs);
+            }
+            ExprAst::FuncCall { func, args } => {
+                if let BuiltinOrLambda::Callee(c) = func {
+                    stack.push(c);
+                }
+                for arg in args {
+                    stack.push(arg);
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn mark_active_stack_cycles(
