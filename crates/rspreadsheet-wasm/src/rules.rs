@@ -203,6 +203,17 @@ impl RuleFormulas for CalcRuleFormulas<'_> {
             Some(EvalScalar::Error(_)) | None => RuleValue::Invalid,
         }
     }
+
+    fn formula_display(&self, formula_id: FormulaId) -> Option<String> {
+        let formatted = self
+            .calc
+            .format_formula(self.wb, formula_id, FormulaDialect::DisplayLocale);
+        if formatted.is_empty() {
+            None
+        } else {
+            Some(formatted)
+        }
+    }
 }
 
 /// Entries of a list written into the rule itself (`"Có,Không"`); `None` for a formula.

@@ -1,7 +1,7 @@
 //! `rspreadsheet-wasm` — Core WebAssembly facade (`WorkbookEngine`) uniting:
 //! - `rspreadsheet-model`: `StableId` axes, `64`-row sparse chunks + `DenseNumericRow`, lossless `UnknownPartsStore`
 //! - `rspreadsheet-locale`: pinned `vi-VN` / `en-US` `NumberCulture`, 1900/1904 dates, 15-digit IEEE 754 SSF formatting
-//! - `rspreadsheet-calc`: incremental dirty-subgraph DAG, dynamic array spill (`#SPILL!`, `A1#`), and 303 Excel 365 functions
+//! - `rspreadsheet-calc`: incremental dirty-subgraph DAG, dynamic array spill (`#SPILL!`, `A1#`), and 313 Excel 365 functions
 //! - `rspreadsheet-layout`: `O(log N)` Fenwick `ViewportSpatialIndex`, WCAG 4.5:1 `CellInkMap`, zero-copy Little-Endian `RSF1` v1 frames
 //! - `rspreadsheet-xlsx`: pure-Rust OPC `.xlsx` reader/writer preserving Unknown Parts + `_xlfn.` + `XLDAPR` and SIMD RFC 4180 CSV
 //! - `rspreadsheet-collab` (`collab` feature, enabled by default): 2D CRDT `CollabReplica`, per-peer transaction Undo/Redo, and `RSOP v1` delta sync.
@@ -20,6 +20,7 @@ mod filter;
 pub mod formula_codec;
 mod goal_seek;
 mod rules;
+mod smart_data;
 pub mod tsv;
 mod ui;
 
@@ -40,7 +41,7 @@ use rspreadsheet_layout::{
     RuleCache, RuleContext, ViewportSpatialIndex,
 };
 use rspreadsheet_locale::{
-    NumberCulture, builtin_num_fmt_code, format_excel_text, format_excel_value,
+    LocaleId, NumberCulture, builtin_num_fmt_code, format_excel_text, format_excel_value,
     parse_date_input, round_15_significant, try_read_strict,
 };
 use rspreadsheet_model::{
@@ -244,20 +245,22 @@ fn is_vi_locale_id(locale_id: &str) -> bool {
 }
 
 #[inline]
+fn is_zh_locale_id(locale_id: &str) -> bool {
+    let trimmed = locale_id.trim();
+    trimmed.len() >= 2 && trimmed.as_bytes()[..2].eq_ignore_ascii_case(b"zh")
+}
+
+#[inline]
 fn culture_for_locale_id(locale_id: &str) -> NumberCulture {
-    if is_vi_locale_id(locale_id) {
-        NumberCulture::VI_VN_PINNED
-    } else {
-        NumberCulture::EN_US
-    }
+    NumberCulture::from_locale_id(locale_id)
 }
 
 #[inline]
 fn default_first_sheet_name(locale_id: &str) -> &'static str {
-    if is_vi_locale_id(locale_id) {
-        "Trang tính 1"
-    } else {
-        "Sheet1"
+    match LocaleId::from_locale_tag_lossy(locale_id) {
+        LocaleId::ViVn => "Trang tính 1",
+        LocaleId::ZhCn => "工作表1",
+        LocaleId::EnUs => "Sheet1",
     }
 }
 
@@ -592,6 +595,14 @@ pub struct WorkbookEngine {
     calc: CalcGraph,
     encoder: FrameEncoder,
     spatials: Vec<ViewportSpatialIndex>,
+    /// Per-sheet `(sheet_id, rows_metric_epoch, cols_metric_epoch, frozen_rows, frozen_cols)`
+    /// stamps so `ensure_spatials_synced()` skips rebuilding untouched Fenwick trees on cell edits.
+    spatial_stamps: Vec<(SheetId, u64, u64, u32, u32)>,
+    /// Per-sheet `(sheet_id, rows_layout_epoch, cols_layout_epoch, rows_len, cols_len)` stamps so
+    /// `resync_formulas_and_recalc()` skips `O(ALL_FORMULAS)` scans when no axis/sheet changed
+    /// while still noticing pure tail grid expansions (needed for `PendingTail` upgrades under
+    /// `--no-default-features`).
+    formula_axis_stamps: Vec<(SheetId, u64, u64, u32, u32)>,
     ink_map: CellInkMap,
     theme: ThemeState,
     /// Conditional formatting results, dropped by every change to the workbook.
@@ -599,6 +610,10 @@ pub struct WorkbookEngine {
     culture: NumberCulture,
     locale_id: String,
     view: ui::ViewState,
+    /// Strictly local per-viewer filter views (never emitted as CRDT ops).
+    filter_views: smart_data::LocalFilterViewsState,
+    /// Last non-zero physical clock timestamp seen by the engine (used for clockless batch ops).
+    last_now_ms: f64,
     /// Cells copied last, see `copy_range`.
     clip: Option<ui::Clip>,
     js_callbacks: custom_functions::CallbackHandles,
@@ -615,11 +630,16 @@ pub struct WorkbookEngine {
     /// Authoritative `cellXfs[0]` (`Normal`) style captured right after `.xlsx` import before CRDT
     /// rematerialization can re-index `wb.styles`.
     xf0_style: Option<CellStyle>,
+    /// `true` if any loaded formula cell lacked a cached `<v>` value on load and was not evaluated.
+    has_uncached_formulas: bool,
     #[cfg(feature = "collab")]
     collab: CollabReplica,
     /// [`CollabReplica::projection_epoch`] that `bound_formulas` was last attached to.
     #[cfg(feature = "collab")]
     attached_epoch: u64,
+    /// [`CollabReplica::incremental_rule_epoch`] that `rule_cache` was last synchronized with.
+    #[cfg(feature = "collab")]
+    attached_rule_epoch: u64,
     #[cfg(not(feature = "collab"))]
     fallback_undo: FallbackUndoStack,
 }
@@ -652,33 +672,46 @@ impl WorkbookEngine {
         let ink_map = CellInkMap::from_palette(&palette);
         let encoder = FrameEncoder::with_palette(palette);
         let spatials = wb.sheets.iter().map(ViewportSpatialIndex::from_sheet).collect();
+        let spatial_stamps = Self::capture_spatial_stamps(&wb);
+        let formula_axis_stamps = Self::capture_formula_axis_stamps(&wb);
 
         #[cfg(feature = "collab")]
         let mut collab = CollabReplica::new(alloc_distinct_peer_id());
         #[cfg(feature = "collab")]
         collab.bootstrap_from_workbook(&wb, 0);
+        #[cfg(feature = "collab")]
+        let attached_epoch = collab.projection_epoch();
+        #[cfg(feature = "collab")]
+        let attached_rule_epoch = collab.incremental_rule_epoch();
 
         Self {
             wb,
             calc,
             encoder,
             spatials,
+            spatial_stamps,
+            formula_axis_stamps,
             ink_map,
             rule_cache: RuleCache::default(),
             theme,
             culture,
             locale_id: normalized_locale,
             view: ui::ViewState::default(),
+            filter_views: smart_data::LocalFilterViewsState::default(),
+            last_now_ms: 0.0,
             clip: None,
             js_callbacks: custom_functions::CallbackHandles::default(),
             bound_formulas: HashMap::new(),
             retired_formula_remap: HashMap::new(),
             pending_loaded_spill_ghosts: HashSet::new(),
             xf0_style: None,
+            has_uncached_formulas: false,
             #[cfg(feature = "collab")]
             collab,
             #[cfg(feature = "collab")]
-            attached_epoch: 0,
+            attached_epoch,
+            #[cfg(feature = "collab")]
+            attached_rule_epoch,
             #[cfg(not(feature = "collab"))]
             fallback_undo: FallbackUndoStack::default(),
         }
@@ -1189,7 +1222,7 @@ impl WorkbookEngine {
 
         let sheet_id = sheet_store.id;
         let spill_overlays = self.collect_sheet_spill_overlays(sheet_id);
-        let peers = self.view.peer_overlays(sheet_id, idx);
+        let peers = self.view.peer_overlays(sheet_id);
         let spatial = &self.spatials[idx];
 
         let mut input =
@@ -1197,6 +1230,7 @@ impl WorkbookEngine {
         input.culture = &self.culture;
         input.dpr = if dpr.is_finite() && dpr > 0.0 { dpr } else { 1.0 };
         input.dark_mode_override = Some(self.theme.dark_mode);
+        input.hide_gridlines = !sheet_store.show_gridlines;
         input.spills = &spill_overlays;
         self.view.fill_overlays(&mut input, &peers);
         let formulas = rules::CalcRuleFormulas {
@@ -1233,7 +1267,6 @@ impl WorkbookEngine {
             let changed = self.collab.oplog_len() > oplog_before || !dirty.is_empty();
             if changed {
                 self.reconcile_formulas_from_collab(&dirty);
-                self.rebuild_all_spatials();
             }
             changed
         }
@@ -1265,7 +1298,6 @@ impl WorkbookEngine {
             let changed = self.collab.oplog_len() > oplog_before || !dirty.is_empty();
             if changed {
                 self.reconcile_formulas_from_collab(&dirty);
-                self.rebuild_all_spatials();
             }
             changed
         }
@@ -1419,6 +1451,8 @@ impl WorkbookEngine {
             self.resync_formulas_and_recalc(&[]);
         }
 
+        self.filter_views.remove_sheet(sheet_id);
+        self.view.sheet_view_flags.remove(&sheet_id);
         self.rebuild_all_spatials();
         true
     }
@@ -1492,15 +1526,33 @@ impl WorkbookEngine {
         if safe_id == self.collab.peer_id() {
             return;
         }
+        let saved_media = self.wb.media.clone();
+        let saved_drawings: Vec<(SheetId, Vec<rspreadsheet_model::SheetDrawing>)> = self
+            .wb
+            .sheets
+            .iter()
+            .filter(|s| !s.drawings.is_empty())
+            .map(|s| (s.id, s.drawings.clone()))
+            .collect();
         let snap = self.collab.export_compacted_snapshot(&self.wb);
         let mut next_replica = CollabReplica::new(safe_id);
         if next_replica
             .import_compacted_snapshot(&mut self.wb, &snap)
             .is_ok()
         {
+            if !saved_media.is_empty() || !saved_drawings.is_empty() {
+                next_replica.restore_local_media_and_drawings(
+                    &mut self.wb,
+                    saved_media,
+                    &saved_drawings,
+                );
+            }
             self.collab = next_replica;
+            // Force full formula re-attachment & recalc because `import_compacted_snapshot`
+            // rebuilt `self.wb` from scratch and initialized `next_replica.projection_epoch`
+            // fresh (which could otherwise numerically collide with `self.attached_epoch`).
+            self.attached_epoch = self.collab.projection_epoch().wrapping_sub(1);
             self.reconcile_formulas_from_collab(&[]);
-            self.rebuild_all_spatials();
         }
     }
 
@@ -1557,13 +1609,14 @@ impl WorkbookEngine {
         self.rule_cache = RuleCache::default();
         self.flush_pending_loaded_spill_ghosts(None);
         let report = self.calc.recalculate_all(&mut self.wb);
+        self.has_uncached_formulas = false;
         #[cfg(not(feature = "collab"))]
         let _ = self.upgrade_bound_formulas_pending_tails();
         self.sync_spatials_if_dimensions_grew();
         report.evaluated_count.min(u32::MAX as usize) as u32
     }
 
-    /// Total number of built-in Excel & Excel 365 functions supported by `rspreadsheet-calc` (`303`).
+    /// Total number of built-in Excel & Excel 365 functions supported by `rspreadsheet-calc` (`313`).
     #[must_use]
     pub fn supported_function_count() -> u32 {
         builtin_function_count() as u32
@@ -1608,6 +1661,14 @@ impl WorkbookEngine {
             max_uncompressed_bytes: rspreadsheet_xlsx::DEFAULT_MAX_UNCOMPRESSED_BYTES,
         };
         let (mut wb, deferred_formulas) = read_xlsx_bytes(bytes, &opts)?;
+        // Capture per-sheet view flags (`showGridLines`, `showFormulas`) before CRDT bootstrap
+        // rematerialization so they survive edits, undo, and `.xlsx` export.
+        let mut loaded_view_flags: HashMap<SheetId, (bool, bool)> = HashMap::new();
+        for sh in &wb.sheets {
+            if !sh.show_gridlines || sh.show_formulas {
+                loaded_view_flags.insert(sh.id, (sh.show_gridlines, sh.show_formulas));
+            }
+        }
         // Capture `cellXfs[0]` (`Normal`) style BEFORE CRDT bootstrap/rematerialization can
         // re-index `wb.styles` and invalidate `xf0StyleId`.
         let xf0_style = extract_xf0_style(&wb);
@@ -1734,22 +1795,32 @@ impl WorkbookEngine {
             let r = sheet.rows.len().max(MIN_VIEWPORT_GRID_ROWS);
             let c = sheet.cols.len().max(MIN_VIEWPORT_GRID_COLS);
             let _ = sheet.ensure_grid_size(r, c);
+            if let Some(&(show_gridlines, show_formulas)) = loaded_view_flags.get(&sheet.id) {
+                sheet.show_gridlines = show_gridlines;
+                sheet.show_formulas = show_formulas;
+            }
         }
 
         // Files written by libraries often carry formulas without results; showing them blank would
         // look like data loss, so compute them even when the caller asked for the saved values.
-        let recalculate = recalculate || deferred_formulas.iter().any(|f| f.needs_recalc);
-        let pending_loaded_spill_ghosts = if recalculate && !formula_seeds.is_empty() {
-            let _ = calc.recalculate_dirty(&mut wb, &formula_seeds);
-            HashSet::new()
-        } else {
-            for (g, val) in saved_ghost_values {
-                if let Some(sheet) = wb.sheet_mut(g.sheet) {
-                    sheet.set_value(g.row, g.col, val);
+        let any_uncached_on_load = deferred_formulas.iter().any(|f| f.needs_recalc);
+        let recalculate = recalculate || any_uncached_on_load;
+        let (pending_loaded_spill_ghosts, has_uncached_formulas) =
+            if recalculate && !formula_seeds.is_empty() {
+                let _ = calc.recalculate_dirty(&mut wb, &formula_seeds);
+                // Any formula with `needs_recalc` that failed to bind wasn't evaluated.
+                let still_uncached = deferred_formulas
+                    .iter()
+                    .any(|f| f.needs_recalc && !bound_formulas.contains_key(&f.coord));
+                (HashSet::new(), still_uncached)
+            } else {
+                for (g, val) in saved_ghost_values {
+                    if let Some(sheet) = wb.sheet_mut(g.sheet) {
+                        sheet.set_value(g.row, g.col, val);
+                    }
                 }
-            }
-            loaded_spill_ghosts
-        };
+                (loaded_spill_ghosts, any_uncached_on_load)
+            };
 
         let theme = ThemeState::default();
         let palette = theme.to_palette();
@@ -1758,28 +1829,44 @@ impl WorkbookEngine {
         // Saved results stay until a row is hidden or shown.
         let _ = calc.take_hidden_row_readers(&wb);
         let spatials = wb.sheets.iter().map(ViewportSpatialIndex::from_sheet).collect();
+        let spatial_stamps = Self::capture_spatial_stamps(&wb);
+        let formula_axis_stamps = Self::capture_formula_axis_stamps(&wb);
+        #[cfg(feature = "collab")]
+        let attached_epoch = collab.projection_epoch();
+        #[cfg(feature = "collab")]
+        let attached_rule_epoch = collab.incremental_rule_epoch();
+
+        let mut view = ui::ViewState::default();
+        view.sheet_view_flags = loaded_view_flags;
 
         Ok(Self {
             wb,
             calc,
             encoder,
             spatials,
+            spatial_stamps,
+            formula_axis_stamps,
             ink_map,
             rule_cache: RuleCache::default(),
             theme,
             culture,
             locale_id,
-            view: ui::ViewState::default(),
+            view,
+            filter_views: smart_data::LocalFilterViewsState::default(),
+            last_now_ms: 0.0,
             clip: None,
             js_callbacks: custom_functions::CallbackHandles::default(),
             bound_formulas,
             retired_formula_remap: HashMap::new(),
             pending_loaded_spill_ghosts,
             xf0_style,
+            has_uncached_formulas,
             #[cfg(feature = "collab")]
             collab,
             #[cfg(feature = "collab")]
-            attached_epoch: 0,
+            attached_epoch,
+            #[cfg(feature = "collab")]
+            attached_rule_epoch,
             #[cfg(not(feature = "collab"))]
             fallback_undo: FallbackUndoStack::default(),
         })
@@ -1802,34 +1889,47 @@ impl WorkbookEngine {
         let mut collab = CollabReplica::new(alloc_distinct_peer_id());
         #[cfg(feature = "collab")]
         collab.bootstrap_from_workbook(&wb, 0);
+        #[cfg(feature = "collab")]
+        let attached_epoch = collab.projection_epoch();
+        #[cfg(feature = "collab")]
+        let attached_rule_epoch = collab.incremental_rule_epoch();
 
         let theme = ThemeState::default();
         let palette = theme.to_palette();
         let ink_map = CellInkMap::from_palette(&palette);
         let encoder = FrameEncoder::with_palette(palette);
         let spatials = wb.sheets.iter().map(ViewportSpatialIndex::from_sheet).collect();
+        let spatial_stamps = Self::capture_spatial_stamps(&wb);
+        let formula_axis_stamps = Self::capture_formula_axis_stamps(&wb);
 
         Ok(Self {
             wb,
             calc,
             encoder,
             spatials,
+            spatial_stamps,
+            formula_axis_stamps,
             ink_map,
             rule_cache: RuleCache::default(),
             theme,
             culture,
             locale_id,
             view: ui::ViewState::default(),
+            filter_views: smart_data::LocalFilterViewsState::default(),
+            last_now_ms: 0.0,
             clip: None,
             js_callbacks: custom_functions::CallbackHandles::default(),
             bound_formulas: HashMap::new(),
             retired_formula_remap: HashMap::new(),
             pending_loaded_spill_ghosts: HashSet::new(),
             xf0_style: None,
+            has_uncached_formulas: false,
             #[cfg(feature = "collab")]
             collab,
             #[cfg(feature = "collab")]
-            attached_epoch: 0,
+            attached_epoch,
+            #[cfg(feature = "collab")]
+            attached_rule_epoch,
             #[cfg(not(feature = "collab"))]
             fallback_undo: FallbackUndoStack::default(),
         })
@@ -2133,7 +2233,6 @@ impl WorkbookEngine {
         }
         if applied_ops > 0 || !dirty.is_empty() {
             self.reconcile_formulas_from_collab(&dirty);
-            self.rebuild_all_spatials();
         }
         Ok(dirty.len().max(applied_ops).min(u32::MAX as usize) as u32)
     }
@@ -2588,16 +2687,34 @@ impl WorkbookEngine {
     /// `recalculate_dirty` (after in-place fast patches).
     fn resync_formulas_and_recalc(&mut self, dirty_seeds: &[(SheetId, RowId, ColId)]) {
         // Clear any un-evaluated cached `.xlsx` spill ghosts except cells explicitly edited just now.
-        let edited: HashSet<CellCoord> = dirty_seeds
-            .iter()
-            .map(|&(s, r, c)| CellCoord::new(s, r, c))
-            .collect();
-        self.flush_pending_loaded_spill_ghosts(Some(&edited));
+        let edited: HashSet<CellCoord> = if self.pending_loaded_spill_ghosts.is_empty()
+            && self.bound_formulas.is_empty()
+        {
+            HashSet::new()
+        } else {
+            dirty_seeds
+                .iter()
+                .map(|&(s, r, c)| CellCoord::new(s, r, c))
+                .collect()
+        };
+        if !self.pending_loaded_spill_ghosts.is_empty() {
+            self.flush_pending_loaded_spill_ghosts(Some(&edited));
+        }
 
         if self.bound_formulas.is_empty() {
             #[cfg(feature = "collab")]
-            sync_wb_axis_watermarks_with_collab(&mut self.wb, &self.collab);
-            let _ = self.calc.recalculate_dirty(&mut self.wb, dirty_seeds);
+            {
+                if self.attached_epoch != self.collab.projection_epoch()
+                    || !self.formula_axes_unchanged()
+                {
+                    sync_wb_axis_watermarks_with_collab(&mut self.wb, &self.collab);
+                    self.attached_epoch = self.collab.projection_epoch();
+                    self.formula_axis_stamps = Self::capture_formula_axis_stamps(&self.wb);
+                }
+            }
+            let report = self.calc.recalculate_dirty(&mut self.wb, dirty_seeds);
+            self.invalidate_rules_for_recalc(dirty_seeds, &report.changed_cells);
+            self.reapply_all_active_local_filter_views();
             return;
         }
 
@@ -2615,8 +2732,18 @@ impl WorkbookEngine {
             }
         }
 
-        let mut orphaned = Vec::new();
+        let axes_unchanged = self.formula_axes_unchanged();
 
+        // Fast-path: no rematerialization and no sheet/row/col structural change -> skip scanning
+        // all `self.bound_formulas` (`O(1)` overhead per 1-cell edit!).
+        if !rematerialized && axes_unchanged {
+            let report = self.calc.recalculate_dirty(&mut self.wb, dirty_seeds);
+            self.invalidate_rules_for_recalc(dirty_seeds, &report.changed_cells);
+            self.reapply_all_active_local_filter_views();
+            return;
+        }
+
+        let mut orphaned = Vec::new();
         for (&coord, rec) in &self.bound_formulas {
             match self.wb.sheet(coord.sheet) {
                 Some(store)
@@ -2649,25 +2776,150 @@ impl WorkbookEngine {
                 }
             }
             let _ = self.calc.recalculate_all(&mut self.wb);
+            self.rule_cache.clear();
             #[cfg(feature = "collab")]
             {
                 self.attached_epoch = self.collab.projection_epoch();
+                self.attached_rule_epoch = self.collab.incremental_rule_epoch();
             }
             #[cfg(not(feature = "collab"))]
             let _ = self.upgrade_bound_formulas_pending_tails();
         } else {
             #[cfg(not(feature = "collab"))]
             let _ = self.upgrade_bound_formulas_pending_tails();
-            let _ = self.calc.recalculate_dirty(&mut self.wb, dirty_seeds);
+            let report = self.calc.recalculate_dirty(&mut self.wb, dirty_seeds);
+            self.invalidate_rules_for_recalc(dirty_seeds, &report.changed_cells);
             #[cfg(not(feature = "collab"))]
             let _ = self.upgrade_bound_formulas_pending_tails();
         }
+        self.formula_axis_stamps = Self::capture_formula_axis_stamps(&self.wb);
+        self.reapply_all_active_local_filter_views();
+    }
+
+    #[inline]
+    fn invalidate_rules_for_recalc(
+        &self,
+        dirty_seeds: &[(SheetId, RowId, ColId)],
+        changed_cells: &[CellCoord],
+    ) {
+        if dirty_seeds.is_empty() && changed_cells.is_empty() {
+            return;
+        }
+        self.rule_cache.invalidate_sheets(
+            dirty_seeds
+                .iter()
+                .map(|&(s, _, _)| s)
+                .chain(changed_cells.iter().map(|c| c.sheet)),
+        );
+    }
+
+    fn capture_spatial_stamps(wb: &Workbook) -> Vec<(SheetId, u64, u64, u32, u32)> {
+        wb.sheets
+            .iter()
+            .map(|s| {
+                (
+                    s.id,
+                    s.rows.metric_epoch(),
+                    s.cols.metric_epoch(),
+                    s.frozen_rows,
+                    s.frozen_cols,
+                )
+            })
+            .collect()
+    }
+
+    fn capture_formula_axis_stamps(wb: &Workbook) -> Vec<(SheetId, u64, u64, u32, u32)> {
+        wb.sheets
+            .iter()
+            .map(|s| {
+                (
+                    s.id,
+                    s.rows.layout_epoch(),
+                    s.cols.layout_epoch(),
+                    s.rows.len(),
+                    s.cols.len(),
+                )
+            })
+            .collect()
+    }
+
+    #[inline]
+    fn formula_axes_unchanged(&self) -> bool {
+        self.wb.sheets.len() == self.formula_axis_stamps.len()
+            && self
+                .wb
+                .sheets
+                .iter()
+                .zip(self.formula_axis_stamps.iter())
+                .all(|(s, &(id, re, ce, rl, cl))| {
+                    s.id == id
+                        && s.rows.layout_epoch() == re
+                        && s.cols.layout_epoch() == ce
+                        && s.rows.len() == rl
+                        && s.cols.len() == cl
+                })
     }
 
     /// Synchronizes `CalcGraph` after `CollabReplica::undo`, `redo`, `import_remote_delta`, or
     /// structural sheet/row/column mutations.
     #[cfg(feature = "collab")]
     fn reconcile_formulas_from_collab(&mut self, dirty: &[CellCoord]) {
+        let incremental = self.attached_epoch == self.collab.projection_epoch()
+            && self.formula_axes_unchanged();
+
+        if incremental {
+            // Fast path for non-structural undo / redo / import_remote_delta:
+            // - Avoids scanning all `bound_formulas`, `reproject_all_live_formulas()`,
+            //   `calc.recalculate_all()`, and `rebuild_all_spatials()`.
+            // - Reconciles ONLY touched `dirty` formula bindings, re-attaches their `FormulaId`s,
+            //   runs incremental `calc.recalculate_dirty()`, and syncs touched spatials.
+            if !self.pending_loaded_spill_ghosts.is_empty() {
+                let preserve: HashSet<CellCoord> = self
+                    .pending_loaded_spill_ghosts
+                    .iter()
+                    .copied()
+                    .filter(|&g| self.collab.cell_has_content(g))
+                    .collect();
+                self.flush_pending_loaded_spill_ghosts(Some(&preserve));
+            }
+            self.reconcile_dirty_formula_bindings(dirty);
+            for &coord in dirty {
+                if let Some(rec) = self.bound_formulas.get(&coord) {
+                    if let Some(store) = self.wb.sheet_mut(coord.sheet) {
+                        store.set_formula(coord.row, coord.col, Some(rec.fid));
+                    }
+                }
+            }
+            let dirty_seeds: Vec<(SheetId, RowId, ColId)> = dirty
+                .iter()
+                .filter(|&&c| {
+                    // Style-only CRDT ops add `coord` to `dirty` without changing cell content;
+                    // feeding an unedited live spill ghost into `recalculate_dirty` would make
+                    // `CalcGraph::reconcile_spill_edits` mistake the ghost value for user input.
+                    self.collab.cell_has_content(c)
+                        || self.calc.is_spill_ghost((c.sheet, c.row, c.col)).is_none()
+                })
+                .map(|c| (c.sheet, c.row, c.col))
+                .collect();
+            let report = self.calc.recalculate_dirty(&mut self.wb, &dirty_seeds);
+            let rules_changed = self.attached_rule_epoch != self.collab.incremental_rule_epoch();
+            self.attached_rule_epoch = self.collab.incremental_rule_epoch();
+            if rules_changed || dirty.is_empty() {
+                // Non-cell ops (e.g. AutoFilter, CF/DV rules) may have no dirty cell coords, or
+                // may arrive in the same incremental batch as cell edits on another sheet.
+                self.rule_cache.clear();
+            } else {
+                let rule_sheets: Vec<(SheetId, RowId, ColId)> = dirty
+                    .iter()
+                    .map(|c| (c.sheet, c.row, c.col))
+                    .collect();
+                self.invalidate_rules_for_recalc(&rule_sheets, &report.changed_cells);
+            }
+            self.ensure_spatials_synced();
+            self.reapply_all_active_local_filter_views();
+            return;
+        }
+
         // 1. Prune formulas on any sheet/row/col tombstoned by this transition.
         self.pending_loaded_spill_ghosts.clear();
         let mut dead_coords = Vec::new();
@@ -2690,8 +2942,31 @@ impl WorkbookEngine {
         sync_wb_axis_watermarks_with_collab(&mut self.wb, &self.collab);
         self.ensure_min_grid();
 
-        // 3. Reconcile formula bindings on dirty cells purely from CRDT `collab_src` (decoding
-        //    `\x1fRSF1:...` StableId ASTs or falling back to A1 parsing for external peers).
+        // 3. Reconcile formula bindings on dirty cells purely from CRDT `collab_src`.
+        self.reconcile_dirty_formula_bindings(dirty);
+
+        // 4. Pure CRDT projection of all live formulas against `(self.wb, self.collab)` (restoring
+        //    shrunk/deleted ranges on `undo()` and shifting/shrinking identically across all peers),
+        //    re-attaching `FormulaId`s, and running topological DAG recalculation.
+        self.reproject_all_live_formulas();
+        for (&coord, rec) in &self.bound_formulas {
+            if let Some(store) = self.wb.sheet_mut(coord.sheet) {
+                store.set_formula(coord.row, coord.col, Some(rec.fid));
+            }
+        }
+        let _ = self.calc.recalculate_all(&mut self.wb);
+        self.rule_cache.clear();
+        self.attached_epoch = self.collab.projection_epoch();
+        self.attached_rule_epoch = self.collab.incremental_rule_epoch();
+        self.formula_axis_stamps = Self::capture_formula_axis_stamps(&self.wb);
+        self.rebuild_all_spatials();
+    }
+
+    #[cfg(feature = "collab")]
+    fn reconcile_dirty_formula_bindings(&mut self, dirty: &[CellCoord]) {
+        if dirty.is_empty() {
+            return;
+        }
         let mut restored = HashMap::new();
         let mut proj_ctx = CollabProjectionCtx::new(&self.wb, Some(&self.collab));
         for &coord in dirty {
@@ -2768,18 +3043,6 @@ impl WorkbookEngine {
                 }
             }
         }
-
-        // 4. Pure CRDT projection of all live formulas against `(self.wb, self.collab)` (restoring
-        //    shrunk/deleted ranges on `undo()` and shifting/shrinking identically across all peers),
-        //    re-attaching `FormulaId`s, and running topological DAG recalculation.
-        self.reproject_all_live_formulas();
-        for (&coord, rec) in &self.bound_formulas {
-            if let Some(store) = self.wb.sheet_mut(coord.sheet) {
-                store.set_formula(coord.row, coord.col, Some(rec.fid));
-            }
-        }
-        let _ = self.calc.recalculate_all(&mut self.wb);
-        self.attached_epoch = self.collab.projection_epoch();
     }
 
     fn flush_pending_loaded_spill_ghosts(&mut self, preserve_edited: Option<&HashSet<CellCoord>>) {
@@ -2850,10 +3113,8 @@ impl WorkbookEngine {
             return out;
         };
 
-        for &coord in self.bound_formulas.keys() {
-            if coord.sheet != sheet_id {
-                continue;
-            }
+        // Iterate ONLY active/blocked spill anchors on `sheet_id` (`O(S)` instead of `O(ALL_FORMULAS)`!).
+        for coord in self.calc.spill_anchors_on_sheet(sheet_id) {
             let tuple = (coord.sheet, coord.row, coord.col);
             if let Some(rect) = self.calc.spill_rect_of(&self.wb, tuple) {
                 if !rect.is_single_cell() {
@@ -2913,18 +3174,22 @@ impl WorkbookEngine {
 
     #[inline]
     fn update_calc_clock(&mut self, now_ms: f64) {
-        self.rule_cache = RuleCache::default();
+        self.rule_cache.invalidate_volatile();
         if now_ms.is_finite() && now_ms > 0.0 {
+            self.last_now_ms = self.last_now_ms.max(now_ms);
             self.calc.set_clock_unix_ms(now_ms);
         }
     }
 
     fn generate_unique_sheet_name(&self) -> String {
         let vi = is_vi_locale_id(&self.locale_id);
+        let zh = is_zh_locale_id(&self.locale_id);
         let mut idx = (self.wb.sheets.len() as u32).saturating_add(1);
         loop {
             let candidate = if vi {
                 format!("Trang tính {idx}")
+            } else if zh {
+                format!("工作表{idx}")
             } else {
                 format!("Sheet{idx}")
             };
@@ -2936,7 +3201,9 @@ impl WorkbookEngine {
     }
 
     fn rebuild_sheet_spatial(&mut self, sheet_idx: usize) {
-        if self.spatials.len() != self.wb.sheets.len() {
+        if self.spatials.len() != self.wb.sheets.len()
+            || self.spatial_stamps.len() != self.wb.sheets.len()
+        {
             self.rebuild_all_spatials();
             return;
         }
@@ -2945,7 +3212,16 @@ impl WorkbookEngine {
             self.wb.sheets.get(sheet_idx),
         ) {
             spatial.rebuild_from_sheet(sheet);
+            self.spatial_stamps[sheet_idx] = (
+                sheet.id,
+                sheet.rows.metric_epoch(),
+                sheet.cols.metric_epoch(),
+                sheet.frozen_rows,
+                sheet.frozen_cols,
+            );
+            self.rule_cache.invalidate_sheet(sheet.id);
         }
+        self.apply_active_local_filter_view_to_spatial(sheet_idx);
     }
 
     fn rebuild_all_spatials(&mut self) {
@@ -2953,27 +3229,65 @@ impl WorkbookEngine {
         if !subtotals.is_empty() {
             self.resync_formulas_and_recalc(&subtotals);
         }
-        self.rule_cache = RuleCache::default();
+        self.rule_cache.clear();
         self.spatials.clear();
         self.spatials.reserve(self.wb.sheets.len());
+        self.spatial_stamps.clear();
+        self.spatial_stamps.reserve(self.wb.sheets.len());
         for sheet in &self.wb.sheets {
             self.spatials.push(ViewportSpatialIndex::from_sheet(sheet));
+            self.spatial_stamps.push((
+                sheet.id,
+                sheet.rows.metric_epoch(),
+                sheet.cols.metric_epoch(),
+                sheet.frozen_rows,
+                sheet.frozen_cols,
+            ));
         }
+        self.reapply_all_active_local_filter_views();
     }
 
     fn ensure_spatials_synced(&mut self) {
-        if self.spatials.len() != self.wb.sheets.len() {
+        if self.spatials.len() != self.wb.sheets.len()
+            || self.spatial_stamps.len() != self.wb.sheets.len()
+        {
             self.rebuild_all_spatials();
             return;
         }
-        for (spatial, sheet) in self.spatials.iter_mut().zip(self.wb.sheets.iter()) {
-            if spatial.row_count() != sheet.rows.len()
-                || spatial.col_count() != sheet.cols.len()
-                || spatial.frozen_rows() != sheet.frozen_rows.min(sheet.rows.len())
-                || spatial.frozen_cols() != sheet.frozen_cols.min(sheet.cols.len())
-            {
-                spatial.rebuild_from_sheet(sheet);
+        let mut any_row_metric_changed = false;
+        let mut dirty_sheets: Vec<SheetId> = Vec::new();
+        for idx in 0..self.wb.sheets.len() {
+            let sheet = &self.wb.sheets[idx];
+            let stamp = (
+                sheet.id,
+                sheet.rows.metric_epoch(),
+                sheet.cols.metric_epoch(),
+                sheet.frozen_rows,
+                sheet.frozen_cols,
+            );
+            let prev = self.spatial_stamps[idx];
+            if prev.0 != stamp.0 {
+                self.rebuild_all_spatials();
+                return;
             }
+            if prev != stamp {
+                if prev.1 != stamp.1 {
+                    any_row_metric_changed = true;
+                }
+                self.spatials[idx].rebuild_from_sheet(sheet);
+                self.spatial_stamps[idx] = stamp;
+                dirty_sheets.push(sheet.id);
+            }
+        }
+        if any_row_metric_changed {
+            let subtotals = self.calc.take_hidden_row_readers(&self.wb);
+            if !subtotals.is_empty() {
+                self.resync_formulas_and_recalc(&subtotals);
+            }
+        }
+        if !dirty_sheets.is_empty() {
+            self.rule_cache.invalidate_sheets(dirty_sheets);
+            self.reapply_all_active_local_filter_views();
         }
     }
 
@@ -2983,15 +3297,10 @@ impl WorkbookEngine {
 
     #[cfg(feature = "collab")]
     fn reconcile_formulas_if_rematerialized(&mut self) {
-        let needs_reconcile = self.bound_formulas.iter().any(|(&coord, rec)| {
-            self.wb
-                .sheet(coord.sheet)
-                .is_none_or(|s| s.get_formula(coord.row, coord.col) != Some(rec.fid))
-        });
-        if needs_reconcile {
-            self.reconcile_formulas_from_collab(&[]);
-            self.rebuild_all_spatials();
+        if self.attached_epoch == self.collab.projection_epoch() {
+            return;
         }
+        self.reconcile_formulas_from_collab(&[]);
     }
 
     #[cfg(not(feature = "collab"))]
@@ -3070,6 +3379,8 @@ impl WorkbookEngine {
             }
         }
         let _ = self.calc.recalculate_all(&mut self.wb);
+        self.ensure_min_grid();
+        self.formula_axis_stamps = Self::capture_formula_axis_stamps(&self.wb);
         self.rebuild_all_spatials();
     }
 }

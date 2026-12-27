@@ -52,12 +52,12 @@ test('1. Pre-init guard, error recovery on invalid WASM bytes, and concurrent si
   assert.ok(hostMemory instanceof WebAssembly.Memory);
   assert.equal(wasmModNamespace.WorkbookEngine, WorkbookEngine);
 
-  assert.equal(WorkbookEngine.supported_function_count(), 303);
-  assert.equal(SUPPORTED_EXCEL_FUNCTION_COUNT, 303);
+  assert.equal(WorkbookEngine.supported_function_count(), 313);
+  assert.equal(SUPPORTED_EXCEL_FUNCTION_COUNT, 313);
   assert.equal(MAX_WASM_INPUT_BYTES, 128 * 1024 * 1024);
 });
 
-test('2. Vietnamese vi-VN NumberCulture, leading zeros, and 303 Excel 365 formulas in real WASM', async () => {
+test('2. Vietnamese vi-VN NumberCulture, leading zeros, and 313 Excel 365 formulas in real WASM', async () => {
   await initWasm();
   const engine = new WorkbookEngine('vi-VN');
   try {

@@ -186,12 +186,13 @@ fn top_bound(mut numbers: Vec<f64>, count: f64, percent: bool, bottom: bool) -> 
     Some(numbers[last])
 }
 
-/// Prepares the filters of `state` for testing the data rows `rows`.
-pub(crate) fn column_tests<'a>(
+/// Prepares one column filter condition for testing the data rows `rows`.
+pub(crate) fn build_column_test<'a>(
     store: &SheetStore,
-    state: &'a AutoFilterState,
+    col: u32,
+    kind: &'a ColumnFilterKind,
     rows: &std::ops::RangeInclusive<u32>,
-) -> Vec<(u32, ColumnTest<'a>)> {
+) -> ColumnTest<'a> {
     let numbers = |col: u32| {
         let mut found = Vec::new();
         let column = VisualRect::normalized(*rows.start(), col, *rows.end(), col);
@@ -203,60 +204,71 @@ pub(crate) fn column_tests<'a>(
         found
     };
     let bound = |operator, number: Option<f64>| ColumnTest::Custom {
-        tests: number.map(|n| CellTest::bound(operator, n)).into_iter().collect(),
+        tests: number
+            .map(|n| CellTest::bound(operator, n))
+            .into_iter()
+            .collect(),
         any: true,
     };
+    match kind {
+        ColumnFilterKind::Values {
+            allowed,
+            include_blanks,
+            dates,
+        } => ColumnTest::Values {
+            allowed,
+            include_blanks: *include_blanks,
+            dates,
+        },
+        ColumnFilterKind::Custom { conditions, any } => ColumnTest::Custom {
+            tests: conditions.iter().map(CellTest::new).collect(),
+            any: *any,
+        },
+        &ColumnFilterKind::Top {
+            count,
+            percent,
+            bottom,
+        } => bound(
+            if bottom {
+                ComparisonOperator::LessOrEqual
+            } else {
+                ComparisonOperator::GreaterOrEqual
+            },
+            top_bound(numbers(col), count, percent, bottom),
+        ),
+        &ColumnFilterKind::Average { above } => {
+            let all = numbers(col);
+            bound(
+                if above {
+                    ComparisonOperator::GreaterThan
+                } else {
+                    ComparisonOperator::LessThan
+                },
+                (!all.is_empty()).then(|| all.iter().sum::<f64>() / all.len() as f64),
+            )
+        }
+        &ColumnFilterKind::Color {
+            cell_color,
+            color_argb,
+        } => ColumnTest::Color {
+            cell_color,
+            color_rgb: color_argb.map(|c| c & 0x00FF_FFFF),
+        },
+    }
+}
+
+/// Prepares the filters of `state` for testing the data rows `rows`.
+pub(crate) fn column_tests<'a>(
+    store: &SheetStore,
+    state: &'a AutoFilterState,
+    rows: &std::ops::RangeInclusive<u32>,
+) -> Vec<(u32, ColumnTest<'a>)> {
     let mut out = Vec::new();
     for filter in &state.column_filters {
         let Some(col) = store.cols.index_of(filter.col) else {
             continue;
         };
-        let test = match &filter.kind {
-            ColumnFilterKind::Values {
-                allowed,
-                include_blanks,
-                dates,
-            } => ColumnTest::Values {
-                allowed,
-                include_blanks: *include_blanks,
-                dates,
-            },
-            ColumnFilterKind::Custom { conditions, any } => ColumnTest::Custom {
-                tests: conditions.iter().map(CellTest::new).collect(),
-                any: *any,
-            },
-            &ColumnFilterKind::Top {
-                count,
-                percent,
-                bottom,
-            } => bound(
-                if bottom {
-                    ComparisonOperator::LessOrEqual
-                } else {
-                    ComparisonOperator::GreaterOrEqual
-                },
-                top_bound(numbers(col), count, percent, bottom),
-            ),
-            &ColumnFilterKind::Average { above } => {
-                let all = numbers(col);
-                bound(
-                    if above {
-                        ComparisonOperator::GreaterThan
-                    } else {
-                        ComparisonOperator::LessThan
-                    },
-                    (!all.is_empty()).then(|| all.iter().sum::<f64>() / all.len() as f64),
-                )
-            }
-            &ColumnFilterKind::Color {
-                cell_color,
-                color_argb,
-            } => ColumnTest::Color {
-                cell_color,
-                color_rgb: color_argb.map(|c| c & 0x00FF_FFFF),
-            },
-        };
-        out.push((col, test));
+        out.push((col, build_column_test(store, col, &filter.kind, rows)));
     }
     out
 }

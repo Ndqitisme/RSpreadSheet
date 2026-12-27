@@ -13,6 +13,7 @@ mod structure;
 
 pub(crate) use clip::Clip;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 
@@ -20,13 +21,14 @@ use rspreadsheet_layout::{
     FindMatchInput, PeerOverlayInput, RenderFrameInput, default_col_header_height_px,
     default_row_header_width_px,
 };
-use rspreadsheet_locale::{is_date_num_fmt, serial_to_ymdhms};
+use rspreadsheet_locale::{LocaleId, is_date_num_fmt, serial_to_ymdhms};
 use rspreadsheet_model::{
     AutoFilterState, AxisMetric, BorderEdge, BorderStyle, CellComment, CellExtra, CellView,
     ColumnFilter, ColumnFilterKind, ConditionalFormatRule, DataValidationRule, DefinedName,
-    HorizontalAlign, Hyperlink, MergedRegion, RuleId, SortOrder, StableRange, StyleId,
-    UnderlineStyle, VerticalAlign, resolve_stable_range,
+    DrawingAnchor, DrawingKind, EMU_PER_PX, HorizontalAlign, Hyperlink, MediaId, MergedRegion,
+    RuleId, SortOrder, StableRange, StyleId, UnderlineStyle, VerticalAlign, resolve_stable_range,
 };
+use rspreadsheet_xlsx::inflate_media_asset;
 use rspreadsheet_xlsx::xlsx::translate_shared_formula;
 
 #[cfg(feature = "collab")]
@@ -67,6 +69,8 @@ pub(crate) struct ViewState {
     find: Vec<FindMatchInput>,
     /// Rows and columns to keep available for scrolling, beyond those that hold data.
     grid_floor: HashMap<SheetId, (u32, u32)>,
+    /// Per-sheet `(show_gridlines, show_formulas)` view flags preserved across CRDT rematerialization.
+    pub(crate) sheet_view_flags: HashMap<SheetId, (bool, bool)>,
 }
 
 impl ViewState {
@@ -85,11 +89,11 @@ impl ViewState {
         input.peers = peers;
     }
 
-    /// Other users' cursors on one sheet. Hosts without stable sheet ids send the tab index instead.
-    pub(crate) fn peer_overlays(&self, sheet_id: SheetId, idx: usize) -> Vec<PeerOverlayInput<'_>> {
+    /// Other users' cursors on one sheet, matched strictly by stable [`SheetId`].
+    pub(crate) fn peer_overlays(&self, sheet_id: SheetId) -> Vec<PeerOverlayInput<'_>> {
         self.peers
             .iter()
-            .filter(|p| p.sheet_id == sheet_id.0 || p.sheet_id as usize == idx)
+            .filter(|p| p.sheet_id == sheet_id.0)
             .map(|p| PeerOverlayInput {
                 peer_id: p.peer_id,
                 color_slot: p.color_slot,
@@ -381,14 +385,20 @@ fn parse_border_edge(raw: &str) -> BorderEdge {
     BorderEdge::new(style, parse_argb(color))
 }
 
-fn set_number_format(style: &mut CellStyle, name: &str, vietnamese: bool) {
+fn set_number_format(style: &mut CellStyle, name: &str, locale: LocaleId) {
     let (id, code) = match name {
         "number" => (4, None),
         "percent" => (10, None),
-        "currency" if vietnamese => (164, Some("#,##0\\ \"₫\"")),
-        "currency" => (164, Some("\"$\"#,##0.00")),
-        "date" if vietnamese => (14, None),
-        "date" => (164, Some("mm/dd/yyyy")),
+        "currency" => match locale {
+            LocaleId::ViVn => (164, Some("#,##0\\ \"₫\"")),
+            LocaleId::ZhCn => (164, Some("\"¥\"#,##0.00")),
+            LocaleId::EnUs => (164, Some("\"$\"#,##0.00")),
+        },
+        "date" => match locale {
+            LocaleId::ViVn => (14, None),
+            LocaleId::ZhCn => (164, Some("yyyy/m/d")),
+            LocaleId::EnUs => (164, Some("mm/dd/yyyy")),
+        },
         "text" => (49, Some("@")),
         "general" | "" => (0, None),
         custom => (164, Some(custom)),
@@ -400,6 +410,15 @@ fn set_number_format(style: &mut CellStyle, name: &str, vietnamese: bool) {
 /// Applies one `key=value` formatting change. Keys are written by `encodeStylePatch` in
 /// `packages/core/src/backend.ts`; an empty value clears an optional property.
 fn apply_style_key(style: &mut CellStyle, key: &str, value: &str, vietnamese: bool) {
+    let locale = if vietnamese {
+        LocaleId::ViVn
+    } else {
+        LocaleId::EnUs
+    };
+    apply_style_key_for_locale(style, key, value, locale);
+}
+
+fn apply_style_key_for_locale(style: &mut CellStyle, key: &str, value: &str, locale: LocaleId) {
     let on = value == "1";
     match key {
         "font" => style.font_family = (!value.is_empty()).then(|| value.to_string()),
@@ -438,7 +457,7 @@ fn apply_style_key(style: &mut CellStyle, key: &str, value: &str, vietnamese: bo
                 _ => VerticalAlign::Middle,
             }
         }
-        "fmt" => set_number_format(style, value, vietnamese),
+        "fmt" => set_number_format(style, value, locale),
         "bt" => style.borders.top = parse_border_edge(value),
         "br" => style.borders.right = parse_border_edge(value),
         "bb" => style.borders.bottom = parse_border_edge(value),
@@ -447,43 +466,186 @@ fn apply_style_key(style: &mut CellStyle, key: &str, value: &str, vietnamese: bo
     }
 }
 
-/// Byte ranges of `needle` in `hay`, compared character by character so case folding that changes
-/// the byte length of a letter cannot shift a match.
-fn find_occurrences(hay: &str, needle: &str, match_case: bool) -> Vec<(usize, usize)> {
-    let fold = |c: char| -> Vec<char> {
-        if match_case {
-            vec![c]
-        } else {
-            c.to_lowercase().collect()
-        }
-    };
-    let pattern: Vec<Vec<char>> = needle.chars().map(fold).collect();
-    if pattern.is_empty() {
-        return Vec::new();
-    }
-    let text: Vec<(usize, Vec<char>)> = hay.char_indices().map(|(i, c)| (i, fold(c))).collect();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i + pattern.len() <= text.len() {
-        if pattern.iter().zip(&text[i..]).all(|(p, (_, c))| p == c) {
-            let end = text.get(i + pattern.len()).map_or(hay.len(), |t| t.0);
-            out.push((text[i].0, end));
-            i += pattern.len();
-        } else {
-            i += 1;
-        }
-    }
-    out
+/// Reusable flat scratch buffers for Unicode case-insensitive substring matching (zero per-cell
+/// `Vec<Vec<char>>` allocations!).
+#[derive(Default)]
+struct UnicodeFoldScratch {
+    chars: Vec<char>,
+    /// Per haystack char: `(byte_offset, folded_start, folded_end)` into `self.chars`.
+    spans: Vec<(usize, u32, u32)>,
 }
 
-fn replace_occurrences(hay: &str, needle: &str, with: &str, match_case: bool) -> Option<String> {
-    let hits = find_occurrences(hay, needle, match_case);
+/// Precompiled substring matcher hoisted outside `WorkbookEngine::find()` / `replace_native()`:
+/// - Case-sensitive: zero-alloc `str::contains` / `str::match_indices`.
+/// - Case-insensitive ASCII on ASCII haystack: zero-alloc byte scan (`eq_ignore_ascii_case`).
+/// - Case-insensitive Unicode: single reused flat buffer (`UnicodeFoldScratch`), exact character
+///   comparison so multi-byte / multi-char case folds (`İ`, `ß`, Vietnamese diacritics) never shift.
+enum NeedleMatcher<'a> {
+    Empty,
+    Exact(&'a str),
+    CaseInsensitive {
+        ascii_bytes: Option<&'a [u8]>,
+        /// Flattened lowercased chars of each needle char.
+        folded_chars: Vec<char>,
+        /// `(folded_start, folded_end)` slice into `folded_chars` for each original needle char.
+        char_spans: Vec<(u32, u32)>,
+    },
+}
+
+impl<'a> NeedleMatcher<'a> {
+    fn compile(needle: &'a str, match_case: bool) -> Self {
+        if needle.is_empty() {
+            return Self::Empty;
+        }
+        if match_case {
+            return Self::Exact(needle);
+        }
+        let ascii_bytes = needle.is_ascii().then_some(needle.as_bytes());
+        let mut folded_chars = Vec::with_capacity(needle.len());
+        let mut char_spans = Vec::with_capacity(needle.len());
+        for c in needle.chars() {
+            let start = folded_chars.len() as u32;
+            folded_chars.extend(c.to_lowercase());
+            let end = folded_chars.len() as u32;
+            char_spans.push((start, end));
+        }
+        Self::CaseInsensitive {
+            ascii_bytes,
+            folded_chars,
+            char_spans,
+        }
+    }
+
+    fn contains_in(&self, hay: &str, scratch: &mut UnicodeFoldScratch) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::Exact(needle) => hay.contains(needle),
+            Self::CaseInsensitive {
+                ascii_bytes: Some(nb),
+                ..
+            } if hay.is_ascii() => {
+                let hb = hay.as_bytes();
+                let nlen = nb.len();
+                hb.len() >= nlen && hb.windows(nlen).any(|w| w.eq_ignore_ascii_case(nb))
+            }
+            Self::CaseInsensitive {
+                folded_chars,
+                char_spans,
+                ..
+            } => {
+                Self::fold_haystack(hay, scratch);
+                let pat_len = char_spans.len();
+                if scratch.spans.len() < pat_len {
+                    return false;
+                }
+                let max_i = scratch.spans.len() - pat_len;
+                for i in 0..=max_i {
+                    if Self::matches_at(i, folded_chars, char_spans, scratch) {
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    fn find_all_in(
+        &self,
+        hay: &str,
+        scratch: &mut UnicodeFoldScratch,
+        out: &mut Vec<(usize, usize)>,
+    ) {
+        out.clear();
+        match self {
+            Self::Empty => {}
+            Self::Exact(needle) => {
+                for (start, m) in hay.match_indices(needle) {
+                    out.push((start, start + m.len()));
+                }
+            }
+            Self::CaseInsensitive {
+                ascii_bytes: Some(nb),
+                ..
+            } if hay.is_ascii() => {
+                let hb = hay.as_bytes();
+                let nlen = nb.len();
+                let mut i = 0;
+                while i + nlen <= hb.len() {
+                    if hb[i..i + nlen].eq_ignore_ascii_case(nb) {
+                        out.push((i, i + nlen));
+                        i += nlen;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            Self::CaseInsensitive {
+                folded_chars,
+                char_spans,
+                ..
+            } => {
+                Self::fold_haystack(hay, scratch);
+                let pat_len = char_spans.len();
+                let mut i = 0;
+                while i + pat_len <= scratch.spans.len() {
+                    if Self::matches_at(i, folded_chars, char_spans, scratch) {
+                        let start = scratch.spans[i].0;
+                        let end = scratch
+                            .spans
+                            .get(i + pat_len)
+                            .map_or(hay.len(), |t| t.0);
+                        out.push((start, end));
+                        i += pat_len;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    fn fold_haystack(hay: &str, scratch: &mut UnicodeFoldScratch) {
+        scratch.chars.clear();
+        scratch.spans.clear();
+        for (byte_idx, c) in hay.char_indices() {
+            let start = scratch.chars.len() as u32;
+            scratch.chars.extend(c.to_lowercase());
+            let end = scratch.chars.len() as u32;
+            scratch.spans.push((byte_idx, start, end));
+        }
+    }
+
+    #[inline]
+    fn matches_at(
+        pos: usize,
+        pat_chars: &[char],
+        pat_spans: &[(u32, u32)],
+        scratch: &UnicodeFoldScratch,
+    ) -> bool {
+        for (k, &(ps, pe)) in pat_spans.iter().enumerate() {
+            let (_, hs, he) = scratch.spans[pos + k];
+            if pat_chars[ps as usize..pe as usize] != scratch.chars[hs as usize..he as usize] {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn replace_with_matcher(
+    hay: &str,
+    matcher: &NeedleMatcher<'_>,
+    with: &str,
+    scratch: &mut UnicodeFoldScratch,
+    hits: &mut Vec<(usize, usize)>,
+) -> Option<String> {
+    matcher.find_all_in(hay, scratch, hits);
     if hits.is_empty() {
         return None;
     }
     let mut out = String::with_capacity(hay.len());
     let mut at = 0;
-    for (start, end) in hits {
+    for &(start, end) in hits.iter() {
         out.push_str(&hay[at..start]);
         out.push_str(with);
         at = end;
@@ -630,6 +792,250 @@ fn js_err(err: WasmEngineError) -> JsValue {
     JsValue::from_str(&err.to_string())
 }
 
+fn push_json_f64_2dp(out: &mut String, val: f64) {
+    let v = if val.is_finite() {
+        (val * 100.0).round() / 100.0
+    } else {
+        0.0
+    };
+    let clean = if v == 0.0 { 0.0 } else { v };
+    let _ = write!(out, "{clean}");
+}
+
+fn push_json_f64_4dp(out: &mut String, val: f64) {
+    let v = if val.is_finite() {
+        (val * 10_000.0).round() / 10_000.0
+    } else {
+        0.0
+    };
+    let clean = if v == 0.0 { 0.0 } else { v };
+    let _ = write!(out, "{clean}");
+}
+
+fn push_drawing_css_color(out: &mut String, argb: u32) {
+    let a = (argb >> 24) & 0xFF;
+    let r = (argb >> 16) & 0xFF;
+    let g = (argb >> 8) & 0xFF;
+    let b = argb & 0xFF;
+    if a == 0xFF {
+        let _ = write!(out, "\"#{:02X}{:02X}{:02X}\"", r, g, b);
+    } else {
+        let alpha = ((f64::from(a) / 255.0) * 1000.0).round() / 1000.0;
+        let _ = write!(out, "\"rgba({r},{g},{b},{alpha})\"");
+    }
+}
+
+#[inline]
+fn col_offset_extrapolated(spatial: &ViewportSpatialIndex, store: &SheetStore, col: u32) -> f64 {
+    if col < spatial.col_count() {
+        spatial.col_offset_px(col) as f64
+    } else {
+        spatial.total_width_px() as f64
+            + f64::from(col - spatial.col_count()) * f64::from(store.cols.default_size_px())
+    }
+}
+
+#[inline]
+fn col_width_extrapolated(spatial: &ViewportSpatialIndex, store: &SheetStore, col: u32) -> f64 {
+    if col < spatial.col_count() {
+        f64::from(spatial.col_width_px(col))
+    } else {
+        f64::from(store.cols.default_size_px())
+    }
+}
+
+#[inline]
+fn row_offset_extrapolated(spatial: &ViewportSpatialIndex, store: &SheetStore, row: u32) -> f64 {
+    if row < spatial.row_count() {
+        spatial.row_offset_px(row) as f64
+    } else {
+        spatial.total_height_px() as f64
+            + f64::from(row - spatial.row_count()) * f64::from(store.rows.default_size_px())
+    }
+}
+
+#[inline]
+fn row_height_extrapolated(spatial: &ViewportSpatialIndex, store: &SheetStore, row: u32) -> f64 {
+    if row < spatial.row_count() {
+        f64::from(spatial.row_height_px(row))
+    } else {
+        f64::from(store.rows.default_size_px())
+    }
+}
+
+#[inline]
+fn clamp_emu_off_px(emu: i64, cell_span_px: f64) -> f64 {
+    if cell_span_px <= 0.0 {
+        0.0
+    } else {
+        (emu as f64 / EMU_PER_PX).clamp(0.0, cell_span_px)
+    }
+}
+
+/// Resolves a [`SheetDrawing`]'s outer anchor to `(xPx, yPx, wPx, hPx, hidden, fromRow, fromCol, toRow, toCol)`.
+#[allow(clippy::type_complexity)]
+fn resolve_drawing_geometry(
+    store: &SheetStore,
+    spatial: &ViewportSpatialIndex,
+    d: &rspreadsheet_model::SheetDrawing,
+    is_connector: bool,
+) -> (f64, f64, f64, f64, bool, u32, u32, Option<u32>, Option<u32>) {
+    match d.anchor {
+        DrawingAnchor::TwoCell { from, to, .. } => {
+            let fr = store.rows.index_of(from.row);
+            let tr = store.rows.index_of(to.row);
+            let fc = store.cols.index_of(from.col);
+            let tc = store.cols.index_of(to.col);
+            if (fr.is_none() && tr.is_none()) || (fc.is_none() && tc.is_none()) {
+                let init = d.initial_anchor_coords;
+                return (
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    true,
+                    init.map_or(0, |i| i.from_row),
+                    init.map_or(0, |i| i.from_col),
+                    init.and_then(|i| i.to_row),
+                    init.and_then(|i| i.to_col),
+                );
+            }
+            let (r1, off_r1, r2, off_r2) = match (fr, tr) {
+                (Some(a), Some(b)) => (a, from.row_off_emu, b, to.row_off_emu),
+                (None, Some(b)) => (
+                    d.initial_anchor_coords.map_or(0, |i| i.from_row).min(b),
+                    0,
+                    b,
+                    to.row_off_emu,
+                ),
+                (Some(a), None) => (
+                    a,
+                    from.row_off_emu,
+                    a.saturating_add(1).min(store.rows.len()),
+                    0,
+                ),
+                (None, None) => unreachable!(),
+            };
+            let (c1, off_c1, c2, off_c2) = match (fc, tc) {
+                (Some(a), Some(b)) => (a, from.col_off_emu, b, to.col_off_emu),
+                (None, Some(b)) => (
+                    d.initial_anchor_coords.map_or(0, |i| i.from_col).min(b),
+                    0,
+                    b,
+                    to.col_off_emu,
+                ),
+                (Some(a), None) => (
+                    a,
+                    from.col_off_emu,
+                    a.saturating_add(1).min(store.cols.len()),
+                    0,
+                ),
+                (None, None) => unreachable!(),
+            };
+
+            let x1 = col_offset_extrapolated(spatial, store, c1)
+                + clamp_emu_off_px(off_c1, col_width_extrapolated(spatial, store, c1));
+            let y1 = row_offset_extrapolated(spatial, store, r1)
+                + clamp_emu_off_px(off_r1, row_height_extrapolated(spatial, store, r1));
+            let x2 = col_offset_extrapolated(spatial, store, c2)
+                + clamp_emu_off_px(off_c2, col_width_extrapolated(spatial, store, c2));
+            let y2 = row_offset_extrapolated(spatial, store, r2)
+                + clamp_emu_off_px(off_r2, row_height_extrapolated(spatial, store, r2));
+
+            let x_px = x1.min(x2);
+            let y_px = y1.min(y2);
+            let w_px = (x2 - x1).abs();
+            let h_px = (y2 - y1).abs();
+            let lo_r = r1.min(r2);
+            let hi_r = r1.max(r2);
+            let lo_c = c1.min(c2);
+            let hi_c = c1.max(c2);
+
+            let collapsed = if is_connector {
+                let all_rows_hidden = (lo_r..=hi_r).all(|r| spatial.is_row_hidden(r));
+                let all_cols_hidden = (lo_c..=hi_c).all(|c| spatial.is_col_hidden(c));
+                (w_px < 0.5 && h_px < 0.5) || all_rows_hidden || all_cols_hidden
+            } else {
+                w_px < 0.5 || h_px < 0.5
+            };
+            (
+                x_px,
+                y_px,
+                w_px,
+                h_px,
+                d.hidden || collapsed,
+                lo_r,
+                lo_c,
+                Some(hi_r),
+                Some(hi_c),
+            )
+        }
+        DrawingAnchor::OneCell {
+            from,
+            ext_cx_emu,
+            ext_cy_emu,
+        } => {
+            let (Some(fr), Some(fc)) = (store.rows.index_of(from.row), store.cols.index_of(from.col))
+            else {
+                let init = d.initial_anchor_coords;
+                return (
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    true,
+                    init.map_or(0, |i| i.from_row),
+                    init.map_or(0, |i| i.from_col),
+                    None,
+                    None,
+                );
+            };
+            let x_px = col_offset_extrapolated(spatial, store, fc)
+                + clamp_emu_off_px(from.col_off_emu, col_width_extrapolated(spatial, store, fc));
+            let y_px = row_offset_extrapolated(spatial, store, fr)
+                + clamp_emu_off_px(from.row_off_emu, row_height_extrapolated(spatial, store, fr));
+            let w_px = (ext_cx_emu as f64 / EMU_PER_PX).max(0.0);
+            let h_px = (ext_cy_emu as f64 / EMU_PER_PX).max(0.0);
+            let anchor_hidden = spatial.is_row_hidden(fr) || spatial.is_col_hidden(fc);
+            let collapsed = if is_connector {
+                w_px < 0.5 && h_px < 0.5
+            } else {
+                w_px < 0.5 || h_px < 0.5
+            };
+            (
+                x_px,
+                y_px,
+                w_px,
+                h_px,
+                d.hidden || anchor_hidden || collapsed,
+                fr,
+                fc,
+                None,
+                None,
+            )
+        }
+        DrawingAnchor::Absolute {
+            x_emu,
+            y_emu,
+            cx_emu,
+            cy_emu,
+        } => {
+            let x_px = (x_emu as f64 / EMU_PER_PX).max(0.0);
+            let y_px = (y_emu as f64 / EMU_PER_PX).max(0.0);
+            let w_px = (cx_emu as f64 / EMU_PER_PX).max(0.0);
+            let h_px = (cy_emu as f64 / EMU_PER_PX).max(0.0);
+            let fr = spatial.row_at_y(y_px).0;
+            let fc = spatial.col_at_x(x_px).0;
+            let collapsed = if is_connector {
+                w_px < 0.5 && h_px < 0.5
+            } else {
+                w_px < 0.5 || h_px < 0.5
+            };
+            (x_px, y_px, w_px, h_px, d.hidden || collapsed, fr, fc, None, None)
+        }
+    }
+}
+
 #[wasm_bindgen]
 impl WorkbookEngine {
     /* ---------------------------------------------------------------- view state */
@@ -642,6 +1048,274 @@ impl WorkbookEngine {
     /// Tags every drawn cell with its row and column, needed by cell decorator plugins.
     pub fn set_cell_coord_tags(&mut self, enabled: bool) {
         self.view.cell_coord_tags = enabled;
+    }
+
+    /// Returns worksheet view flags as JSON: `{"showGridlines":bool,"showFormulas":bool}`.
+    #[must_use]
+    pub fn get_sheet_view_flags(&self, sheet: u32) -> String {
+        let (show_gridlines, show_formulas) = u16::try_from(sheet)
+            .ok()
+            .and_then(|s| self.wb.sheets.get(s as usize))
+            .map_or((true, false), |st| (st.show_gridlines, st.show_formulas));
+        format!("{{\"showGridlines\":{show_gridlines},\"showFormulas\":{show_formulas}}}")
+    }
+
+    /// Returns resolved drawings (pictures, shapes, connectors, chart placeholders) on `sheet`
+    /// as a JSON array matching `SheetDrawingItem[]` in `packages/core/src/backend.ts`.
+    ///
+    /// Anchors are resolved dynamically through `ViewportSpatialIndex` so custom row heights,
+    /// column widths, hidden rows/columns, and row/column insertions/deletions stay pixel-exact.
+    #[must_use]
+    pub fn get_sheet_drawings_json(&self, sheet: u32) -> String {
+        let Some(idx) = u16::try_from(sheet).ok().map(usize::from) else {
+            return "[]".to_string();
+        };
+        let Some(store) = self.wb.sheets.get(idx) else {
+            return "[]".to_string();
+        };
+        if store.drawings.is_empty() {
+            return "[]".to_string();
+        }
+
+        let current_stamp = (
+            store.id,
+            store.rows.metric_epoch(),
+            store.cols.metric_epoch(),
+            store.frozen_rows,
+            store.frozen_cols,
+        );
+        let spatial: Cow<'_, ViewportSpatialIndex> = match (
+            self.spatials.get(idx),
+            self.spatial_stamps.get(idx),
+        ) {
+            (Some(sp), Some(stamp)) if *stamp == current_stamp => Cow::Borrowed(sp),
+            _ => Cow::Owned(ViewportSpatialIndex::from_sheet(store)),
+        };
+
+        let mut indices: Vec<usize> = (0..store.drawings.len()).collect();
+        indices.sort_by_key(|&i| (store.drawings[i].z_order, i));
+
+        let mut out = String::with_capacity(store.drawings.len() * 192 + 2);
+        out.push('[');
+        for (emit_idx, &di) in indices.iter().enumerate() {
+            if emit_idx > 0 {
+                out.push(',');
+            }
+            let d = &store.drawings[di];
+            let is_connector = matches!(d.kind, DrawingKind::Connector { .. });
+            let (mut x_px, mut y_px, mut w_px, mut h_px, mut hidden, from_row, from_col, to_row, to_col) =
+                resolve_drawing_geometry(store, &spatial, d, is_connector);
+
+            if let Some([u0, v0, uw, vh]) = d.group_sub_rect {
+                let gx = x_px;
+                let gy = y_px;
+                let gw = w_px;
+                let gh = h_px;
+                x_px = gx + f64::from(u0) * gw;
+                y_px = gy + f64::from(v0) * gh;
+                w_px = (f64::from(uw) * gw).max(0.0);
+                h_px = (f64::from(vh) * gh).max(0.0);
+                if is_connector {
+                    if w_px < 0.5 && h_px < 0.5 {
+                        hidden = true;
+                    }
+                } else if w_px < 0.5 || h_px < 0.5 {
+                    hidden = true;
+                }
+            }
+
+            let mut json = JsonFields::open(&mut out);
+            let _ = write!(json.key("id"), "{}", d.id);
+            let _ = write!(json.key("zOrder"), "{}", d.z_order);
+            let kind_str = match &d.kind {
+                DrawingKind::Picture { .. } => "picture",
+                DrawingKind::Shape { .. } => "shape",
+                DrawingKind::Connector { .. } => "connector",
+                DrawingKind::Placeholder { .. } => "placeholder",
+            };
+            push_json_str(json.key("kind"), kind_str);
+            push_json_f64_2dp(json.key("xPx"), x_px);
+            push_json_f64_2dp(json.key("yPx"), y_px);
+            push_json_f64_2dp(json.key("wPx"), w_px);
+            push_json_f64_2dp(json.key("hPx"), h_px);
+            let _ = write!(json.key("hidden"), "{hidden}");
+            let _ = write!(json.key("fromRow"), "{from_row}");
+            let _ = write!(json.key("fromCol"), "{from_col}");
+            if let Some(tr) = to_row {
+                let _ = write!(json.key("toRow"), "{tr}");
+            }
+            if let Some(tc) = to_col {
+                let _ = write!(json.key("toCol"), "{tc}");
+            }
+
+            match &d.kind {
+                DrawingKind::Picture {
+                    media_id,
+                    crop_ltrb,
+                    rot_deg,
+                    flip_h,
+                    flip_v,
+                    name,
+                    ..
+                } => {
+                    let _ = write!(json.key("mediaId"), "{}", media_id.0);
+                    if let Some(asset) = self.wb.media.get(*media_id) {
+                        push_json_str(json.key("mime"), asset.mime.as_mime_str());
+                        if !asset.mime.is_browser_renderable() {
+                            let badge = if name.trim().is_empty() {
+                                asset.mime.kind_badge().to_string()
+                            } else {
+                                format!("{}: {}", asset.mime.kind_badge(), name.trim())
+                            };
+                            push_json_str(json.key("label"), &badge);
+                        } else if !name.trim().is_empty() {
+                            push_json_str(json.key("label"), name.trim());
+                        }
+                    }
+                    if let Some([l, t, r, b]) = *crop_ltrb {
+                        let mut crop = JsonFields::open(json.key("crop"));
+                        push_json_f64_4dp(crop.key("left"), f64::from(l));
+                        push_json_f64_4dp(crop.key("top"), f64::from(t));
+                        push_json_f64_4dp(crop.key("right"), f64::from(r));
+                        push_json_f64_4dp(crop.key("bottom"), f64::from(b));
+                        crop.close();
+                    }
+                    push_json_f64_2dp(json.key("rotDeg"), f64::from(*rot_deg));
+                    let _ = write!(json.key("flipH"), "{flip_h}");
+                    let _ = write!(json.key("flipV"), "{flip_v}");
+                }
+                DrawingKind::Shape {
+                    prst_geom,
+                    text,
+                    fill_argb,
+                    stroke_argb,
+                    stroke_width_px,
+                    font_argb,
+                    font_size_pt,
+                    bold,
+                    h_align,
+                    v_align,
+                    rot_deg,
+                    flip_h,
+                    flip_v,
+                } => {
+                    push_json_f64_2dp(json.key("rotDeg"), f64::from(*rot_deg));
+                    let _ = write!(json.key("flipH"), "{flip_h}");
+                    let _ = write!(json.key("flipV"), "{flip_v}");
+                    let mut sh = JsonFields::open(json.key("shape"));
+                    push_json_str(sh.key("prstGeom"), prst_geom);
+                    push_json_str(sh.key("text"), text);
+                    if let Some(argb) = *fill_argb {
+                        push_drawing_css_color(sh.key("fillCss"), argb);
+                    }
+                    if let Some(argb) = *stroke_argb {
+                        push_drawing_css_color(sh.key("strokeCss"), argb);
+                    }
+                    push_json_f64_2dp(sh.key("strokeWidthPx"), f64::from(*stroke_width_px));
+                    if let Some(argb) = *font_argb {
+                        push_drawing_css_color(sh.key("fontCss"), argb);
+                    }
+                    push_json_f64_2dp(sh.key("fontSizePt"), f64::from(*font_size_pt));
+                    let _ = write!(sh.key("bold"), "{bold}");
+                    push_json_str(sh.key("hAlign"), h_align.as_str());
+                    push_json_str(sh.key("vAlign"), v_align.as_str());
+                    sh.close();
+                }
+                DrawingKind::Connector {
+                    prst_geom,
+                    stroke_argb,
+                    stroke_width_px,
+                    rot_deg,
+                    flip_h,
+                    flip_v,
+                } => {
+                    push_json_f64_2dp(json.key("rotDeg"), f64::from(*rot_deg));
+                    let _ = write!(json.key("flipH"), "{flip_h}");
+                    let _ = write!(json.key("flipV"), "{flip_v}");
+                    let mut sh = JsonFields::open(json.key("shape"));
+                    push_json_str(sh.key("prstGeom"), prst_geom);
+                    push_json_str(sh.key("text"), "");
+                    if let Some(argb) = *stroke_argb {
+                        push_drawing_css_color(sh.key("strokeCss"), argb);
+                    }
+                    push_json_f64_2dp(sh.key("strokeWidthPx"), f64::from(*stroke_width_px));
+                    sh.close();
+                }
+                DrawingKind::Placeholder { kind_label, title } => {
+                    json.key("rotDeg").push('0');
+                    json.key("flipH").push_str("false");
+                    json.key("flipV").push_str("false");
+                    let label = match title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                        Some(t) if t.to_ascii_lowercase().starts_with(&kind_label.to_ascii_lowercase()) => {
+                            t.to_string()
+                        }
+                        Some(t) => format!("{kind_label}: {t}"),
+                        None => kind_label.clone(),
+                    };
+                    push_json_str(json.key("label"), &label);
+                }
+            }
+            json.close();
+        }
+        out.push(']');
+        out
+    }
+
+    /// Inflates (if stored lazily deflated) and returns the raw bytes of embedded media `media_id`.
+    #[must_use]
+    pub fn get_media_bytes(&self, media_id: u32) -> Option<Vec<u8>> {
+        let asset = self.wb.media.get(MediaId(media_id))?;
+        inflate_media_asset(asset).ok()
+    }
+
+    /// Returns the sniffed MIME type string for embedded media `media_id` (e.g. `"image/png"`).
+    #[must_use]
+    pub fn get_media_mime(&self, media_id: u32) -> Option<String> {
+        let asset = self.wb.media.get(MediaId(media_id))?;
+        Some(asset.mime.as_mime_str().to_string())
+    }
+
+    /// Returns `true` if any loaded formula cell lacked a cached `<v>` value on load and has not
+    /// been evaluated yet.
+    #[must_use]
+    pub fn has_uncached_formulas(&self) -> bool {
+        self.has_uncached_formulas
+    }
+
+    /// Toggles ambient gridlines visibility on `sheet` (persisted in `.xlsx`, local-only in CRDT).
+    pub fn set_sheet_show_gridlines(&mut self, sheet: u32, show: bool) -> bool {
+        let Some(idx) = u16::try_from(sheet).ok().map(usize::from) else {
+            return false;
+        };
+        let Some(st) = self.wb.sheets.get_mut(idx) else {
+            return false;
+        };
+        st.show_gridlines = show;
+        let entry = self
+            .view
+            .sheet_view_flags
+            .entry(st.id)
+            .or_insert((true, false));
+        entry.0 = show;
+        true
+    }
+
+    /// Toggles Excel Show Formulas mode (`Ctrl+\``) on `sheet` (persisted in `.xlsx`, local-only in CRDT).
+    pub fn set_sheet_show_formulas(&mut self, sheet: u32, show: bool) -> bool {
+        let Some(idx) = u16::try_from(sheet).ok().map(usize::from) else {
+            return false;
+        };
+        let Some(st) = self.wb.sheets.get_mut(idx) else {
+            return false;
+        };
+        st.show_formulas = show;
+        let entry = self
+            .view
+            .sheet_view_flags
+            .entry(st.id)
+            .or_insert((true, false));
+        entry.1 = show;
+        true
     }
 
     /// Sets what the selection overlay draws: `active` is `[]` or `[row, col]`, `primary` and `copy`
@@ -796,6 +1470,152 @@ impl WorkbookEngine {
         self.spatials
             .get(sheet as usize)
             .map_or(0, |s| s.col_at_x(x).0)
+    }
+
+    /// Batched visible row & column header layout in a single WASM call (reduces ~158 per-axis
+    /// FFI calls during scroll frames down to 1, computing `prefix_sum` once per axis and walking
+    /// sequentially while skipping hidden axes).
+    ///
+    /// Returns `[frozen_col_count, scroll_col_count, frozen_row_count, scroll_row_count,
+    /// ...triples(index, offset_px, size_px)]` in order:
+    /// frozen cols, visible scroll cols, frozen rows, visible scroll rows.
+    #[must_use]
+    pub fn visible_axis_layout(
+        &self,
+        sheet: u32,
+        scroll_x: f64,
+        scroll_y: f64,
+        viewport_w: f64,
+        viewport_h: f64,
+    ) -> Vec<f64> {
+        let Some(sp) = self.spatials.get(sheet as usize) else {
+            return Vec::new();
+        };
+        let sx = if scroll_x.is_finite() && scroll_x > 0.0 {
+            scroll_x
+        } else {
+            0.0
+        };
+        let sy = if scroll_y.is_finite() && scroll_y > 0.0 {
+            scroll_y
+        } else {
+            0.0
+        };
+        let vw = if viewport_w.is_finite() && viewport_w > 0.0 {
+            viewport_w
+        } else {
+            0.0
+        };
+        let vh = if viewport_h.is_finite() && viewport_h > 0.0 {
+            viewport_h
+        } else {
+            0.0
+        };
+
+        let mut out = Vec::with_capacity(4 + 3 * 64);
+        out.extend_from_slice(&[0.0, 0.0, 0.0, 0.0]);
+
+        // 1. Frozen columns (sequential prefix accumulation, 0 Fenwick queries).
+        let frozen_cols = sp.frozen_cols();
+        let col_count = sp.col_count();
+        let mut frozen_c = 0usize;
+        let mut frozen_w_u64 = 0u64;
+        for c in 0..frozen_cols {
+            if sp.is_col_hidden(c) {
+                continue;
+            }
+            let sz = sp.col_width_px(c);
+            if sz == 0 {
+                continue;
+            }
+            out.push(f64::from(c));
+            out.push(frozen_w_u64 as f64);
+            out.push(f64::from(sz));
+            frozen_w_u64 += u64::from(sz);
+            frozen_c += 1;
+        }
+
+        // 2. Visible scrollable columns (1 `prefix_sum` + sequential walk).
+        let frozen_w = frozen_w_u64 as f64;
+        let mut scroll_c = 0usize;
+        if vw > frozen_w && col_count > frozen_cols {
+            let first_col = sp.col_at_x(frozen_w + sx).0.max(frozen_cols);
+            let last_col = sp
+                .col_at_x(frozen_w + sx + (vw - frozen_w) + 120.0)
+                .0
+                .min(col_count - 1);
+            if first_col <= last_col {
+                let mut cur_off = sp.col_offset_px(first_col);
+                for c in first_col..=last_col {
+                    if sp.is_col_hidden(c) {
+                        continue;
+                    }
+                    let sz = sp.col_width_px(c);
+                    if sz == 0 {
+                        continue;
+                    }
+                    out.push(f64::from(c));
+                    out.push(cur_off as f64);
+                    out.push(f64::from(sz));
+                    cur_off += u64::from(sz);
+                    scroll_c += 1;
+                }
+            }
+        }
+
+        // 3. Frozen rows (sequential prefix accumulation, 0 Fenwick queries).
+        let frozen_rows = sp.frozen_rows();
+        let row_count = sp.row_count();
+        let mut frozen_r = 0usize;
+        let mut frozen_h_u64 = 0u64;
+        for r in 0..frozen_rows {
+            if sp.is_row_hidden(r) {
+                continue;
+            }
+            let sz = sp.row_height_px(r);
+            if sz == 0 {
+                continue;
+            }
+            out.push(f64::from(r));
+            out.push(frozen_h_u64 as f64);
+            out.push(f64::from(sz));
+            frozen_h_u64 += u64::from(sz);
+            frozen_r += 1;
+        }
+
+        // 4. Visible scrollable rows (1 `prefix_sum` + sequential walk).
+        let frozen_h = frozen_h_u64 as f64;
+        let mut scroll_r = 0usize;
+        if vh > frozen_h && row_count > frozen_rows {
+            let first_row = sp.row_at_y(frozen_h + sy).0.max(frozen_rows);
+            let last_row = sp
+                .row_at_y(frozen_h + sy + (vh - frozen_h) + 30.0)
+                .0
+                .min(row_count - 1);
+            if first_row <= last_row {
+                let mut cur_off = sp.row_offset_px(first_row);
+                for r in first_row..=last_row {
+                    if sp.is_row_hidden(r) {
+                        continue;
+                    }
+                    let sz = sp.row_height_px(r);
+                    if sz == 0 {
+                        continue;
+                    }
+                    out.push(f64::from(r));
+                    out.push(cur_off as f64);
+                    out.push(f64::from(sz));
+                    cur_off += u64::from(sz);
+                    scroll_r += 1;
+                }
+            }
+        }
+
+        out[0] = frozen_c as f64;
+        out[1] = scroll_c as f64;
+        out[2] = frozen_r as f64;
+        out[3] = scroll_r as f64;
+        out
     }
 
     /// Shows a new row height while the user is still dragging, without recording an edit.
@@ -1164,20 +1984,26 @@ impl WorkbookEngine {
     /// are skipped.
     #[must_use]
     pub fn find(&self, sheet: u16, query: &str, match_case: bool) -> Vec<u32> {
+        if query.is_empty() {
+            return Vec::new();
+        }
         let (Some(store), Some(sp)) = (
             self.wb.sheets.get(sheet as usize),
             self.spatials.get(sheet as usize),
         ) else {
             return Vec::new();
         };
+        let matcher = NeedleMatcher::compile(query, match_case);
+        let mut scratch = UnicodeFoldScratch::default();
         let mut hits: Vec<(u32, u32)> = store
             .iter_populated_cells()
             .into_iter()
             .filter(|(r, c, rid, cid, view)| {
+                if sp.is_row_hidden(*r) || sp.is_col_hidden(*c) {
+                    return false;
+                }
                 let text = self.display_text(view, store.get_extra(*rid, *cid));
-                !sp.is_row_hidden(*r)
-                    && !sp.is_col_hidden(*c)
-                    && !find_occurrences(&text, query, match_case).is_empty()
+                matcher.contains_in(&text, &mut scratch)
             })
             .map(|(r, c, ..)| (r, c))
             .collect();
@@ -1202,7 +2028,8 @@ impl WorkbookEngine {
 }
 
 impl WorkbookEngine {
-    /// Restores the scrollable blank area after the workbook was rebuilt from its saved rows.
+    /// Restores the scrollable blank area and preserved per-sheet view flags after the workbook
+    /// was rebuilt from its saved rows.
     pub(crate) fn ensure_min_grid(&mut self) {
         for sheet in &mut self.wb.sheets {
             let floor = self
@@ -1214,6 +2041,11 @@ impl WorkbookEngine {
             let r = sheet.rows.len().max(MIN_VIEWPORT_GRID_ROWS).max(floor.0);
             let c = sheet.cols.len().max(MIN_VIEWPORT_GRID_COLS).max(floor.1);
             let _ = sheet.ensure_grid_size(r, c);
+            if let Some(&(show_gridlines, show_formulas)) = self.view.sheet_view_flags.get(&sheet.id)
+            {
+                sheet.show_gridlines = show_gridlines;
+                sheet.show_formulas = show_formulas;
+            }
         }
     }
 
@@ -1232,7 +2064,7 @@ impl WorkbookEngine {
         #[cfg(feature = "collab")]
         self.reconcile_formulas_if_rematerialized();
         self.ensure_min_grid();
-        self.rebuild_all_spatials();
+        self.ensure_spatials_synced();
     }
 
     /// Applies `edits` as one Undo step.
@@ -1251,6 +2083,20 @@ impl WorkbookEngine {
 
     #[cfg(feature = "collab")]
     pub(crate) fn apply_edit(&mut self, edit: SheetEdit, now: u64) -> Result<(), WasmEngineError> {
+        let touched_sheet = match &edit {
+            SheetEdit::Style(at, _) | SheetEdit::Comment(at, _) | SheetEdit::Hyperlink(at, _) => {
+                Some(at.sheet)
+            }
+            SheetEdit::Row(s, ..)
+            | SheetEdit::Col(s, ..)
+            | SheetEdit::Freeze(s, ..)
+            | SheetEdit::AutoFilter(s, _)
+            | SheetEdit::Merge(s, _)
+            | SheetEdit::Unmerge(s, _)
+            | SheetEdit::ConditionalFormat(s, ..)
+            | SheetEdit::Validation(s, ..) => Some(*s),
+            SheetEdit::Name(scope, ..) => *scope,
+        };
         let mutation = match edit {
             SheetEdit::Style(at, style) => LocalMutation::SetStyle {
                 sheet: at.sheet,
@@ -1292,6 +2138,10 @@ impl WorkbookEngine {
         };
         self.collab
             .try_apply_local_mutation(&mut self.wb, mutation, now)?;
+        match touched_sheet {
+            Some(sid) => self.rule_cache.invalidate_sheet(sid),
+            None => self.rule_cache.clear(),
+        }
         Ok(())
     }
 
@@ -1307,6 +2157,10 @@ impl WorkbookEngine {
                     .defined_names
                     .retain(|n| n.scope != *scope || n.name.to_lowercase() != name.to_lowercase());
                 self.wb.defined_names.extend(defined.clone());
+                match scope {
+                    Some(sid) => self.rule_cache.invalidate_sheet(*sid),
+                    None => self.rule_cache.clear(),
+                }
                 return Ok(());
             }
             SheetEdit::Row(s, ..)
@@ -1359,6 +2213,7 @@ impl WorkbookEngine {
                 }
             }
         }
+        self.rule_cache.invalidate_sheet(sheet_id);
         Ok(())
     }
 
@@ -1562,7 +2417,7 @@ impl WorkbookEngine {
             .collect();
         self.resync_formulas_and_recalc(&seeds);
         self.ensure_min_grid();
-        self.rebuild_all_spatials();
+        self.ensure_spatials_synced();
         result.map(|_| ())
     }
 
@@ -1647,7 +2502,7 @@ impl WorkbookEngine {
         now_ms: f64,
     ) -> Result<(), WasmEngineError> {
         self.require_sheet_id(sheet)?;
-        let vi = is_vi_locale_id(&self.locale_id);
+        let locale = LocaleId::from_locale_tag_lossy(&self.locale_id);
         let used = self.wb.sheets[sheet as usize].used_visual_bounds();
         let mut styles: BTreeMap<(u32, u32), CellStyle> = BTreeMap::new();
         let mut new_checkboxes = Vec::new();
@@ -1682,7 +2537,7 @@ impl WorkbookEngine {
                         .entry((row, col))
                         .or_insert_with(|| self.wb.styles.get(view.style).clone());
                     for (key, value) in &keys {
-                        apply_style_key(style, key, value, vi);
+                        apply_style_key_for_locale(style, key, value, locale);
                     }
                     if checks && view.value.is_empty() && view.formula.is_none() {
                         new_checkboxes.push((row, col));
@@ -1981,7 +2836,13 @@ impl WorkbookEngine {
         now_ms: f64,
     ) -> Result<u32, WasmEngineError> {
         let sheet_id = self.require_sheet_id(sheet)?;
+        if query.is_empty() {
+            return Ok(0);
+        }
         let store = &self.wb.sheets[sheet as usize];
+        let matcher = NeedleMatcher::compile(query, match_case);
+        let mut scratch = UnicodeFoldScratch::default();
+        let mut hit_buf = Vec::new();
         let mut edits = Vec::new();
         for rc in cells.as_chunks::<2>().0 {
             let Some((rid, cid)) = store.cell_ids_at(rc[0], rc[1]) else {
@@ -1994,10 +2855,18 @@ impl WorkbookEngine {
             // Numbers are found by their displayed text, but the stored value is what gets edited:
             // try the plain text first so grouping dots and currency signs do not end up in it.
             let edit = self.edit_text(&view.value, self.wb.styles.get(view.style));
-            let next = replace_occurrences(&edit, query, replacement, match_case).or_else(|| {
-                let shown = self.display_text(&view, store.get_extra(rid, cid));
-                replace_occurrences(&shown, query, replacement, match_case)
-            });
+            let next =
+                replace_with_matcher(&edit, &matcher, replacement, &mut scratch, &mut hit_buf)
+                    .or_else(|| {
+                        let shown = self.display_text(&view, store.get_extra(rid, cid));
+                        replace_with_matcher(
+                            &shown,
+                            &matcher,
+                            replacement,
+                            &mut scratch,
+                            &mut hit_buf,
+                        )
+                    });
             if let Some(text) = next {
                 edits.push((rc[0], rc[1], text));
             }

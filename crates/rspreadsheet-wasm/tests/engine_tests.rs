@@ -9,7 +9,7 @@ use rspreadsheet_xlsx::{EmptyFormulaSource, OLE2_MAGIC, OpcArchive, write_xlsx_b
 
 #[test]
 fn supported_functions_and_locale_number_culture() {
-    assert_eq!(WorkbookEngine::supported_function_count(), 303);
+    assert_eq!(WorkbookEngine::supported_function_count(), 313);
 
     let mut eng = WorkbookEngine::new("vi-VN");
     assert_eq!(eng.get_locale(), "vi-VN");
@@ -198,11 +198,12 @@ fn xlsx_and_csv_roundtrip_preserve_unknown_parts_xlfn_xldapr_and_leading_zeros()
     base_wb.unknown_parts.raw_zip_entries.insert(
         "xl/charts/chart1.xml".to_string(),
         b"<c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\"/>"
-            .to_vec(),
+            .to_vec()
+            .into(),
     );
     base_wb.unknown_parts.raw_zip_entries.insert(
         "xl/vbaProject.bin".to_string(),
-        vec![0xD0, 0xCF, 0x11, 0xE0, 0xDE, 0xAD, 0xBE, 0xEF],
+        vec![0xD0, 0xCF, 0x11, 0xE0, 0xDE, 0xAD, 0xBE, 0xEF].into(),
     );
     let seed_xlsx = write_xlsx_bytes(&base_wb, &EmptyFormulaSource).unwrap();
 
@@ -3198,6 +3199,640 @@ fn r5_l2_failed_edit_and_oob_insert_after_tail_delete_preserve_formulas_and_xlsx
         assert_eq!(reloaded.get_cell_formula(0, 0, 1).as_deref(), Some("=A1*2"));
         assert_eq!(reloaded.get_cell_display(0, 0, 1), "84");
     }
+}
+
+#[test]
+fn round2_visible_axis_layout_frozen_hidden_and_scroll() {
+    let mut eng = WorkbookEngine::new("en-US");
+    eng.set_freeze_native(0, 2, 2, 100.0).unwrap();
+    // Hide one frozen col (1) and one scrollable col (3), plus one frozen row (0) and one scrollable row (4).
+    eng.set_hidden_native(0, true, &[1, 1], true, 101.0).unwrap();
+    eng.set_hidden_native(0, true, &[3, 3], true, 102.0).unwrap();
+    eng.set_hidden_native(0, false, &[0, 0], true, 103.0).unwrap();
+    eng.set_hidden_native(0, false, &[4, 4], true, 104.0).unwrap();
+    eng.set_axis_size_native(0, true, &[0, 0], 90.0, 105.0).unwrap();
+    eng.set_axis_size_native(0, false, &[1, 1], 40.0, 106.0).unwrap();
+
+    let layout = eng.visible_axis_layout(0, 240.0, 90.0, 600.0, 300.0);
+    assert!(layout.len() >= 4);
+    let frozen_c = layout[0] as usize;
+    let scroll_c = layout[1] as usize;
+    let frozen_r = layout[2] as usize;
+    let scroll_r = layout[3] as usize;
+    assert_eq!(layout.len(), 4 + 3 * (frozen_c + scroll_c + frozen_r + scroll_r));
+    assert_eq!(frozen_c, 1, "col 1 is hidden so only col 0 is visible frozen");
+    assert_eq!(frozen_r, 1, "row 0 is hidden so only row 1 is visible frozen");
+    assert!(scroll_c > 0 && scroll_r > 0);
+
+    let mut p = 4usize;
+    let check_col = |p: &mut usize| {
+        let idx = layout[*p] as u32;
+        let off = layout[*p + 1];
+        let sz = layout[*p + 2];
+        *p += 3;
+        assert!(!eng.is_col_hidden(0, idx));
+        assert_eq!(off, eng.col_offset_px(0, idx));
+        assert_eq!(sz, eng.col_width_px(0, idx));
+    };
+    for _ in 0..frozen_c {
+        check_col(&mut p);
+    }
+    for _ in 0..scroll_c {
+        check_col(&mut p);
+    }
+    let check_row = |p: &mut usize| {
+        let idx = layout[*p] as u32;
+        let off = layout[*p + 1];
+        let sz = layout[*p + 2];
+        *p += 3;
+        assert!(!eng.is_row_hidden(0, idx));
+        assert_eq!(off, eng.row_offset_px(0, idx));
+        assert_eq!(sz, eng.row_height_px(0, idx));
+    };
+    for _ in 0..frozen_r {
+        check_row(&mut p);
+    }
+    for _ in 0..scroll_r {
+        check_row(&mut p);
+    }
+    assert_eq!(p, layout.len());
+}
+
+#[test]
+fn round2_find_replace_hidden_unicode_and_pending_tail_upgrade() {
+    let mut eng = WorkbookEngine::new("vi-VN");
+    eng.set_cell_input_native(0, 0, 0, "Hà Nội", 10.0).unwrap();
+    eng.set_cell_input_native(0, 1, 0, "HÀ NỘI", 11.0).unwrap();
+    eng.set_cell_input_native(0, 2, 0, "Đà Nẵng", 12.0).unwrap();
+    eng.set_cell_input_native(0, 3, 0, "Hello World", 13.0).unwrap();
+    eng.set_cell_input_native(0, 4, 0, "Hidden Hà Nội", 14.0).unwrap();
+    eng.set_hidden_native(0, false, &[4, 4], true, 15.0).unwrap();
+
+    // Hidden row 4 MUST be skipped; case-insensitive Vietnamese matches both rows 0 and 1.
+    assert_eq!(eng.find(0, "hà nội", false), vec![0, 0, 1, 0]);
+    assert_eq!(eng.find(0, "HÀ NỘI", true), vec![1, 0]);
+    assert_eq!(eng.find(0, "đà nẵng", false), vec![2, 0]);
+    assert_eq!(eng.find(0, "hello", false), vec![3, 0]);
+    assert!(eng.find(0, "", false).is_empty());
+
+    let replaced = eng
+        .replace_native(0, &[0, 0, 1, 0], "hà nội", "Sài Gòn", false, 16.0)
+        .unwrap();
+    assert_eq!(replaced, 2);
+    assert_eq!(eng.get_cell_display(0, 0, 0), "Sài Gòn");
+    assert_eq!(eng.get_cell_display(0, 1, 0), "Sài Gòn");
+
+    // PendingTail upgrade after pure tail `ensure_grid_size` (critical under `--no-default-features`!).
+    let mut tail_eng = WorkbookEngine::new("en-US");
+    tail_eng
+        .set_cell_input_native(0, 0, 1, "=A200", 100.0)
+        .unwrap();
+    // Editing A200 expands the default 100-row grid via pure tail `ensure_grid_size`.
+    tail_eng
+        .set_cell_input_native(0, 199, 0, "42", 101.0)
+        .unwrap();
+    assert_eq!(tail_eng.get_cell_display(0, 0, 1), "42");
+    // Inserting a row at row 0 must shift `=A200` -> `=A201` (because PendingTail upgraded to live RowId!).
+    tail_eng.insert_rows(0, 0, 1, 102.0);
+    assert_eq!(
+        tail_eng.get_cell_formula(0, 1, 1).as_deref(),
+        Some("=A201")
+    );
+    assert_eq!(tail_eng.get_cell_display(0, 1, 1), "42");
+}
+
+#[cfg(feature = "collab")]
+#[test]
+fn round2_incremental_undo_redo_and_remote_delta_5k_formulas() {
+    use rspreadsheet_model::{CellValue, Workbook};
+    use rspreadsheet_xlsx::{EmptyFormulaSource, write_xlsx_bytes};
+
+    // Build a 5,000-formula workbook quickly via `.xlsx` load.
+    let mut wb = Workbook::new();
+    wb.sheets[0].ensure_grid_size(5_010, 4).unwrap();
+    for r in 0..5_000u32 {
+        let (rid, c0) = wb.sheets[0].cell_ids_at(r, 0).unwrap();
+        wb.sheets[0].set_value(rid, c0, CellValue::Number((r + 1) as f64));
+    }
+    let bytes = write_xlsx_bytes(&wb, &EmptyFormulaSource).unwrap();
+    let mut eng_a = WorkbookEngine::load_bytes_native(&bytes, false).unwrap();
+    eng_a.set_collab_peer_id(1);
+    let mut tsv = String::with_capacity(5_000 * 10);
+    for r in 1..=5_000u32 {
+        tsv.push_str(&format!("=A{r}*2\n"));
+    }
+    eng_a.apply_batch_tsv_native(0, 0, 1, &tsv, 100.0).unwrap();
+    assert_eq!(eng_a.get_cell_display(0, 0, 1), "2");
+    assert_eq!(eng_a.get_cell_display(0, 4_999, 1), "10000");
+
+    // Sync baseline to peer B via `join_room_native` (proper CRDT room join from snapshot/delta).
+    let init_delta = eng_a.collab_export_delta_native(&[]).unwrap();
+    let mut eng_b = WorkbookEngine::join_room_native("en-US", 2, &init_delta, 110.0).unwrap();
+    assert_eq!(eng_b.get_cell_display(0, 4_999, 1), "10000");
+
+    // Single-cell value edit on A1 -> undo -> redo -> remote delta to peer B.
+    let sv_b = eng_b.collab_state_vector();
+    eng_a.set_cell_input_native(0, 0, 0, "50", 200.0).unwrap();
+    assert_eq!(eng_a.get_cell_display(0, 0, 1), "100");
+    assert_eq!(eng_a.get_cell_display(0, 4_999, 1), "10000");
+
+    let d1 = eng_a.collab_export_delta_native(&sv_b).unwrap();
+    eng_b.collab_import_delta_native(&d1, 205.0).unwrap();
+    assert_eq!(eng_b.get_cell_display(0, 0, 1), "100");
+
+    let sv_b2 = eng_b.collab_state_vector();
+    assert!(eng_a.undo(210.0));
+    assert_eq!(eng_a.get_cell_display(0, 0, 1), "2");
+    let d_undo = eng_a.collab_export_delta_native(&sv_b2).unwrap();
+    eng_b.collab_import_delta_native(&d_undo, 215.0).unwrap();
+    assert_eq!(eng_b.get_cell_display(0, 0, 1), "2");
+
+    assert!(eng_a.redo(220.0));
+    assert_eq!(eng_a.get_cell_display(0, 0, 1), "100");
+}
+
+#[cfg(feature = "collab")]
+#[test]
+fn round3_out_of_order_losing_delta_preserves_formula_and_spill_ghost() {
+    let mut peer_a = WorkbookEngine::new("en-US");
+    peer_a.set_collab_peer_id(1);
+    let mut peer_b = WorkbookEngine::new("en-US");
+    peer_b.set_collab_peer_id(2);
+    let mut peer_c = WorkbookEngine::new("en-US");
+    peer_c.set_collab_peer_id(3);
+
+    // Sync identical initial room baseline (same peer-0 bootstrap state).
+    let sv0 = peer_a.collab_state_vector();
+
+    // Peer A authors a live formula `A1 = =1+2` at t=200 and a dynamic-array spill
+    // `C1 = =SEQUENCE(3)` whose ghost cell `C2` had a prior edit cleared at t=220.
+    peer_a.set_cell_input_native(0, 0, 0, "=1+2", 200.0).unwrap();
+    peer_a
+        .set_cell_input_native(0, 0, 2, "=SEQUENCE(3)", 205.0)
+        .unwrap();
+    peer_a.set_cell_input_native(0, 1, 2, "temp", 210.0).unwrap();
+    assert_eq!(peer_a.get_cell_display(0, 0, 2), "#SPILL!");
+    peer_a.set_cell_input_native(0, 1, 2, "", 220.0).unwrap();
+    assert_eq!(peer_a.get_cell_display(0, 0, 0), "3");
+    assert_eq!(peer_a.get_cell_formula(0, 0, 0).as_deref(), Some("=1+2"));
+    assert_eq!(peer_a.get_cell_display(0, 0, 2), "1");
+    assert_eq!(peer_a.get_cell_display(0, 1, 2), "2");
+    assert_eq!(peer_a.get_cell_display(0, 2, 2), "3");
+
+    // Peer B (offline at older timestamps t=150..151) edits A1 and C2 -> both ops lose LWW!
+    peer_b.set_cell_input_native(0, 0, 0, "999", 150.0).unwrap();
+    peer_b.set_cell_input_native(0, 1, 2, "888", 151.0).unwrap();
+    let stale_delta = peer_b.collab_export_delta_native(&sv0).unwrap();
+
+    peer_a.collab_import_delta_native(&stale_delta, 250.0).unwrap();
+    assert_eq!(
+        peer_a.get_cell_formula(0, 0, 0).as_deref(),
+        Some("=1+2"),
+        "LWW-losing SetCellContent must not clear live FormulaId"
+    );
+    assert_eq!(peer_a.get_cell_display(0, 0, 0), "3");
+    assert_eq!(
+        peer_a.get_cell_display(0, 1, 2),
+        "2",
+        "LWW-losing SetCellContent must not clear live dynamic-array spill ghost"
+    );
+    assert_eq!(peer_a.get_cell_display(0, 2, 2), "3");
+
+    // Peer C sends a mixed delta: older losing op on A1 (t=160) + newer winning op on B1 (t=260).
+    peer_c.set_cell_input_native(0, 0, 0, "777", 160.0).unwrap();
+    peer_c.set_cell_input_native(0, 0, 1, "42", 260.0).unwrap();
+    let mixed_delta = peer_c.collab_export_delta_native(&sv0).unwrap();
+
+    peer_a.collab_import_delta_native(&mixed_delta, 270.0).unwrap();
+    assert_eq!(peer_a.get_cell_formula(0, 0, 0).as_deref(), Some("=1+2"));
+    assert_eq!(peer_a.get_cell_display(0, 0, 0), "3");
+    assert_eq!(peer_a.get_cell_display(0, 0, 1), "42");
+    assert_eq!(peer_a.get_cell_display(0, 1, 2), "2");
+
+    // Subsequent unrelated edit on D1 must NOT cause CalcGraph to delete A1 via formula_clear_epoch!
+    peer_a.set_cell_input_native(0, 0, 3, "7", 280.0).unwrap();
+    assert_eq!(peer_a.get_cell_formula(0, 0, 0).as_deref(), Some("=1+2"));
+    assert_eq!(peer_a.get_cell_display(0, 0, 0), "3");
+
+    // Exported .xlsx must still preserve `=1+2`!
+    let saved = peer_a.save_xlsx_native().unwrap();
+    let mut reloaded = WorkbookEngine::load_bytes_native(&saved, true).unwrap();
+    reloaded.set_locale("en-US");
+    assert_eq!(reloaded.get_cell_formula(0, 0, 0).as_deref(), Some("=1+2"));
+    assert_eq!(reloaded.get_cell_display(0, 0, 0), "3");
+}
+
+#[cfg(feature = "collab")]
+#[test]
+fn round3_recalculate_false_xlsx_spill_ghost_preserves_remote_edit_and_triggers_spill() {
+    let mut author = WorkbookEngine::new("en-US");
+    author
+        .set_cell_input_native(0, 0, 0, "=SEQUENCE(3)", 100.0)
+        .unwrap();
+    assert_eq!(author.get_cell_display(0, 0, 0), "1");
+    assert_eq!(author.get_cell_display(0, 1, 0), "2");
+    assert_eq!(author.get_cell_display(0, 2, 0), "3");
+    let xlsx = author.save_xlsx_native().unwrap();
+
+    // Load two replicas from the saved `.xlsx` with `recalculate = false`
+    // (leaving `pending_loaded_spill_ghosts = {A2, A3}` intact — do NOT call `set_collab_peer_id`
+    // because `load_bytes_native` already assigns distinct peer IDs without flushing ghosts).
+    let mut peer_a = WorkbookEngine::load_bytes_native(&xlsx, false).unwrap();
+    let mut peer_b = WorkbookEngine::load_bytes_native(&xlsx, false).unwrap();
+    assert_ne!(peer_a.collab_peer_id(), peer_b.collab_peer_id());
+    assert_eq!(peer_b.get_cell_display(0, 0, 0), "1");
+    assert_eq!(peer_b.get_cell_display(0, 1, 0), "2");
+    assert_eq!(peer_b.get_cell_display(0, 2, 0), "3");
+
+    // Peer A sets A2 = "blocker" -> exports delta -> Peer B imports via incremental collab path.
+    let sv_b = peer_b.collab_state_vector();
+    peer_a
+        .set_cell_input_native(0, 1, 0, "blocker", 200.0)
+        .unwrap();
+    let delta = peer_a.collab_export_delta_native(&sv_b).unwrap();
+    peer_b.collab_import_delta_native(&delta, 205.0).unwrap();
+
+    assert_eq!(
+        peer_b.get_cell_display(0, 1, 0),
+        "blocker",
+        "remote edit on cached loaded spill ghost must not be erased"
+    );
+    assert_eq!(
+        peer_b.get_cell_display(0, 0, 0),
+        "#SPILL!",
+        "remote blocker on A2 must produce #SPILL! on A1"
+    );
+    assert_eq!(peer_b.get_cell_display(0, 2, 0), "");
+
+    // Style-only remote edit on A2 on both a `recalculate = false` (pending ghost) load AND
+    // a `recalculate = true` (live ghost) load must NOT false-trigger `#SPILL!`.
+    for recalc in [false, true] {
+        let mut peer_s1 = WorkbookEngine::load_bytes_native(&xlsx, recalc).unwrap();
+        let mut peer_s2 = WorkbookEngine::load_bytes_native(&xlsx, recalc).unwrap();
+        let sv_s2 = peer_s2.collab_state_vector();
+        peer_s1
+            .apply_styles_native(0, "1 0 1 0\tb=1", 300.0)
+            .unwrap();
+        let style_delta = peer_s1.collab_export_delta_native(&sv_s2).unwrap();
+        peer_s2
+            .collab_import_delta_native(&style_delta, 305.0)
+            .unwrap();
+        assert_eq!(peer_s2.get_cell_display(0, 0, 0), "1");
+        assert_eq!(peer_s2.get_cell_display(0, 1, 0), "2");
+        assert_eq!(peer_s2.get_cell_display(0, 2, 0), "3");
+        assert!(peer_s2.cell_snapshot(0, 1, 0).contains("\"bold\":true"));
+    }
+}
+
+#[test]
+fn round3_peer_overlays_strict_sheet_id_after_move_sheet() {
+    let mut eng = WorkbookEngine::new("en-US");
+    let sheet2_idx = eng.add_sheet(Some("Sheet2".to_string()));
+    assert_eq!(sheet2_idx, 1);
+    let ids_before = eng.sheet_ids();
+    assert_eq!(ids_before.len(), 2);
+    let sheet1_id = ids_before[0];
+    let sheet2_id = ids_before[1];
+    assert_eq!(sheet1_id, 0);
+    assert_ne!(sheet1_id, sheet2_id);
+
+    // Move Sheet2 (index 1) to index 0: tab 0 is now `sheet2_id`, tab 1 is now `sheet1_id == 0`.
+    eng.move_sheet_native(1, 0, 1_000.0).unwrap();
+    assert_eq!(eng.sheet_ids(), vec![sheet2_id, sheet1_id]);
+
+    // Place Alice on Sheet1 (`sheet1_id == 0`) and Bob on Sheet2 (`sheet2_id`).
+    eng.set_peers(
+        &[
+            101,
+            2,
+            u32::from(sheet1_id),
+            0,
+            0,
+            0,
+            0,
+            202,
+            5,
+            u32::from(sheet2_id),
+            1,
+            1,
+            1,
+            1,
+        ],
+        vec!["Alice".to_string(), "Bob".to_string()],
+    );
+
+    // Render tab 0 (`Sheet2`, `idx == 0` != `sheet2_id`): MUST show Bob and NEVER ghost Alice!
+    let len0 = eng.render_viewport(0, 0.0, 0.0, 800.0, 600.0, 1.0);
+    let frame0 = rspreadsheet_layout::decode_rsf1_frame(&eng.render_buffer_slice()[..len0]).unwrap();
+    let labels0: Vec<&str> = frame0
+        .overlays
+        .iter()
+        .filter(|o| !o.label.is_empty())
+        .map(|o| o.label.as_str())
+        .collect();
+    assert!(
+        labels0.contains(&"Bob"),
+        "expected Bob overlay on tab 0 (Sheet2), got {labels0:?}"
+    );
+    assert!(
+        !labels0.contains(&"Alice"),
+        "ghost peer Alice (SheetId(0)) must not match tab idx 0 after move_sheet(1, 0): {labels0:?}"
+    );
+
+    // Render tab 1 (`Sheet1`, `sheet1_id == 0`): MUST show Alice and NOT Bob!
+    let len1 = eng.render_viewport(1, 0.0, 0.0, 800.0, 600.0, 1.0);
+    let frame1 = rspreadsheet_layout::decode_rsf1_frame(&eng.render_buffer_slice()[..len1]).unwrap();
+    let labels1: Vec<&str> = frame1
+        .overlays
+        .iter()
+        .filter(|o| !o.label.is_empty())
+        .map(|o| o.label.as_str())
+        .collect();
+    assert!(
+        labels1.contains(&"Alice"),
+        "expected Alice overlay on tab 1 (Sheet1), got {labels1:?}"
+    );
+    assert!(
+        !labels1.contains(&"Bob"),
+        "Bob overlay must not appear on tab 1 (Sheet1): {labels1:?}"
+    );
+}
+
+#[cfg(feature = "collab")]
+#[test]
+fn round3_mixed_sheet_incremental_rule_cache_invalidation() {
+    const WHITE: u32 = 0xFFFF_FFFF;
+    const RED: u32 = 0xFFFF_0000;
+
+    let drawn_fill = |e: &mut WorkbookEngine, sheet: u16, row: u32, col: u32| -> u32 {
+        let len = e.render_viewport(sheet, 0.0, 0.0, 1200.0, 800.0, 1.0);
+        let frame =
+            rspreadsheet_layout::decode_rsf1_frame(&e.render_buffer_slice()[..len]).unwrap();
+        let x = e.col_offset_px(sheet, col) as f32 + 44.0;
+        let y = e.row_offset_px(sheet, row) as f32 + 28.0;
+        frame
+            .cells
+            .iter()
+            .find(|c| c.cmd.x_px == x && c.cmd.y_px == y)
+            .map_or(0, |c| c.cmd.bg_argb)
+    };
+    let cf_rule = || -> Vec<String> {
+        [
+            ("kind", "cellValue"),
+            ("operator", "greaterThan"),
+            ("formula1", "5"),
+            ("style.bgColor", "#FF0000"),
+        ]
+        .iter()
+        .flat_map(|&(k, v)| [k.to_string(), v.to_string()])
+        .collect()
+    };
+
+    let mut peer_a = WorkbookEngine::new("en-US");
+    peer_a.set_collab_peer_id(1);
+    assert_eq!(peer_a.add_sheet(Some("Sheet2".to_string())), 1);
+    peer_a.set_cell_input_native(1, 0, 0, "10", 100.0).unwrap();
+
+    let init_delta = peer_a.collab_export_delta_native(&[]).unwrap();
+    let mut peer_b = WorkbookEngine::join_room_native("en-US", 2, &init_delta, 110.0).unwrap();
+
+    // Warm peer_b's `rule_cache` on Sheet 1 (currently no CF -> white background).
+    assert_eq!(drawn_fill(&mut peer_b, 1, 0, 0), WHITE);
+
+    // Build ONE mixed delta combining a Sheet 0 cell edit (`dirty = [Sheet0!A1]`) AND
+    // a Sheet 1 conditional format rule (`SetRecord` with no dirty cell coords).
+    let sv_b1 = peer_b.collab_state_vector();
+    peer_a.begin_edit_group();
+    peer_a
+        .set_cell_input_native(0, 0, 0, "touched", 200.0)
+        .unwrap();
+    let rule_id = peer_a
+        .set_conditional_format_native(1, "", &[0, 0, 0, 0], cf_rule(), (0, 0), 201.0)
+        .unwrap();
+    peer_a.end_edit_group();
+    assert_eq!(drawn_fill(&mut peer_a, 1, 0, 0), RED);
+
+    let mixed_add = peer_a.collab_export_delta_native(&sv_b1).unwrap();
+    peer_b.collab_import_delta_native(&mixed_add, 205.0).unwrap();
+    assert_eq!(peer_b.get_cell_display(0, 0, 0), "touched");
+    assert_eq!(
+        drawn_fill(&mut peer_b, 1, 0, 0),
+        RED,
+        "Sheet 1 CF rule_cache must be invalidated when SetRecord arrives with Sheet 0 cell edit"
+    );
+
+    // Mixed-sheet incremental undo on peer_a (reverts both Sheet 0 cell + Sheet 1 CF in one batch)
+    // must also invalidate Sheet 1's warm rule_cache!
+    let sv_b2 = peer_b.collab_state_vector();
+    assert!(peer_a.undo(210.0));
+    assert_eq!(
+        drawn_fill(&mut peer_a, 1, 0, 0),
+        WHITE,
+        "mixed-sheet incremental undo must invalidate Sheet 1 rule_cache"
+    );
+    let mixed_undo = peer_a.collab_export_delta_native(&sv_b2).unwrap();
+    peer_b.collab_import_delta_native(&mixed_undo, 215.0).unwrap();
+    assert_eq!(
+        drawn_fill(&mut peer_b, 1, 0, 0),
+        WHITE,
+        "Sheet 1 CF rule_cache must clear when CF removal arrives with Sheet 0 cell edit"
+    );
+
+    // Mixed-sheet redo restores Sheet 1 red fill cleanly.
+    assert!(peer_a.redo(220.0));
+    assert_eq!(drawn_fill(&mut peer_a, 1, 0, 0), RED);
+    assert!(!rule_id.is_empty());
+}
+
+#[test]
+fn drawings_wasm_json_spatial_hidden_shift_undo_lazy_media_and_zh_cn() {
+    use rspreadsheet_xlsx::{OpcWriter, ZipCompression};
+
+    let png = b"\x89PNG\r\n\x1a\nWASM_TEST_PNG";
+    let mut big_bmp = vec![0u8; 512 * 1024];
+    big_bmp[0] = b'B';
+    big_bmp[1] = b'M';
+    let mut emf = vec![0u8; 48];
+    emf[0..4].copy_from_slice(&[0x01, 0x00, 0x00, 0x00]);
+    emf[40..44].copy_from_slice(b" EMF");
+
+    let content_types = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Default Extension="png" ContentType="image/png"/>
+  <Default Extension="bmp" ContentType="image/bmp"/>
+  <Default Extension="emf" ContentType="image/x-emf"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>
+</Types>"#;
+    let root_rels = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#;
+    let wb_rels = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"#;
+    let wb_xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets>
+</workbook>"#;
+    let sheet_rels = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/>
+</Relationships>"#;
+    let sheet_xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheetData><row r="1"><c r="A1"><v>10</v></c></row></sheetData>
+  <drawing r:id="rId1"/>
+</worksheet>"#;
+    let drawing_rels = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/img1.png"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/big_bmp"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/vec1"/>
+</Relationships>"#;
+    let drawing_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"
+          xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+          xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <xdr:twoCellAnchor>
+    <xdr:from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>
+    <xdr:to><xdr:col>3</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>3</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>
+    <xdr:pic>
+      <xdr:nvPicPr><xdr:cNvPr id="2" name="Img1"/><xdr:cNvPicPr/></xdr:nvPicPr>
+      <xdr:blipFill><a:blip r:embed="rId1"/><a:srcRect l="20000" t="0" r="10000" b="0"/></xdr:blipFill>
+      <xdr:spPr><a:xfrm rot="2700000"/></xdr:spPr>
+    </xdr:pic>
+    <xdr:clientData/>
+  </xdr:twoCellAnchor>
+  <xdr:oneCellAnchor>
+    <xdr:from><xdr:col>2</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>5</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>
+    <xdr:ext cx="1905000" cy="952500"/>
+    <xdr:pic>
+      <xdr:nvPicPr><xdr:cNvPr id="3" name="BigBmp"/><xdr:cNvPicPr/></xdr:nvPicPr>
+      <xdr:blipFill><a:blip r:embed="rId2"/></xdr:blipFill>
+      <xdr:spPr/>
+    </xdr:pic>
+    <xdr:clientData/>
+  </xdr:oneCellAnchor>
+  <xdr:oneCellAnchor>
+    <xdr:from><xdr:col>4</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>5</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>
+    <xdr:ext cx="952500" cy="476250"/>
+    <xdr:pic>
+      <xdr:nvPicPr><xdr:cNvPr id="4" name="VectorDiagram"/><xdr:cNvPicPr/></xdr:nvPicPr>
+      <xdr:blipFill><a:blip r:embed="rId3"/></xdr:blipFill>
+      <xdr:spPr/>
+    </xdr:pic>
+    <xdr:clientData/>
+  </xdr:oneCellAnchor>
+  <xdr:twoCellAnchor>
+    <xdr:from><xdr:col>0</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>8</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>
+    <xdr:to><xdr:col>2</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>10</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>
+    <xdr:sp>
+      <xdr:nvSpPr><xdr:cNvPr id="5" name="LabelBox"/><xdr:cNvSpPr txBox="1"/></xdr:nvSpPr>
+      <xdr:spPr><a:prstGeom prst="rect"/><a:solidFill><a:srgbClr val="EEEEEE"/></a:solidFill></xdr:spPr>
+      <xdr:txBody><a:p><a:r><a:t>Nhãn 标签</a:t></a:r></a:p></xdr:txBody>
+    </xdr:sp>
+    <xdr:clientData/>
+  </xdr:twoCellAnchor>
+</xdr:wsDr>"#.as_bytes();
+
+    let mut opc = OpcWriter::new();
+    opc.add_auto("[Content_Types].xml", content_types).unwrap();
+    opc.add_auto("_rels/.rels", root_rels).unwrap();
+    opc.add_auto("xl/workbook.xml", wb_xml).unwrap();
+    opc.add_auto("xl/_rels/workbook.xml.rels", wb_rels).unwrap();
+    opc.add_auto("xl/worksheets/sheet1.xml", sheet_xml).unwrap();
+    opc.add_auto("xl/worksheets/_rels/sheet1.xml.rels", sheet_rels)
+        .unwrap();
+    opc.add_auto("xl/drawings/drawing1.xml", drawing_xml)
+        .unwrap();
+    opc.add_auto("xl/drawings/_rels/drawing1.xml.rels", drawing_rels)
+        .unwrap();
+    opc.add_entry("xl/media/img1.png", png, ZipCompression::Stored)
+        .unwrap();
+    opc.add_entry("xl/media/big_bmp", &big_bmp, ZipCompression::Deflate)
+        .unwrap();
+    opc.add_entry("xl/media/vec1", &emf, ZipCompression::Deflate)
+        .unwrap();
+    let xlsx = opc.finish();
+
+    let mut eng = WorkbookEngine::load_bytes_native(&xlsx, false).unwrap();
+    assert!(!eng.has_uncached_formulas());
+
+    // Initial JSON coordinates: default row height 30px, col width 120px.
+    // Drawing 0: row 1..3 => yPx=30, hPx=60; col 1..3 => xPx=120, wPx=240.
+    let json0 = eng.get_sheet_drawings_json(0);
+    assert!(json0.contains("\"kind\":\"picture\""));
+    assert!(json0.contains("\"xPx\":120,\"yPx\":30,\"wPx\":240,\"hPx\":60,\"hidden\":false"));
+    assert!(json0.contains("\"rotDeg\":45"));
+    assert!(json0.contains("\"crop\":{\"left\":0.2,\"top\":0,\"right\":0.1,\"bottom\":0}"));
+    assert!(json0.contains("\"mime\":\"image/png\""));
+    assert!(json0.contains("\"mime\":\"image/bmp\""));
+    assert!(json0.contains("\"mime\":\"image/x-emf\""));
+    assert!(json0.contains("\"label\":\"EMF: VectorDiagram\""));
+    assert!(json0.contains("\"text\":\"Nhãn 标签\""));
+
+    // Custom row height updates drawing bounds dynamically!
+    eng.set_axis_size_native(0, false, &[1, 1], 60.0, 990.0)
+        .unwrap();
+    let json_resized = eng.get_sheet_drawings_json(0);
+    assert!(json_resized.contains("\"xPx\":120,\"yPx\":30,\"wPx\":240,\"hPx\":90,\"hidden\":false"));
+    assert!(eng.undo(991.0));
+
+    // On-demand lazy DEFLATE inflation for mediaId 1 (`big_bmp`) returns exact 512 KiB BMP!
+    assert_eq!(eng.get_media_mime(0).as_deref(), Some("image/png"));
+    assert_eq!(eng.get_media_bytes(0).unwrap(), png);
+    assert_eq!(eng.get_media_mime(1).as_deref(), Some("image/bmp"));
+    assert_eq!(eng.get_media_bytes(1).unwrap(), big_bmp);
+    assert_eq!(eng.get_media_mime(2).as_deref(), Some("image/x-emf"));
+
+    // Hide rows 1..=2 => TwoCell drawing 0 collapses to hPx=0 and hidden=true!
+    eng.set_hidden_native(0, false, &[1, 2], true, 1000.0)
+        .unwrap();
+    let json_hidden = eng.get_sheet_drawings_json(0);
+    assert!(json_hidden.contains("\"wPx\":240,\"hPx\":0,\"hidden\":true"));
+
+    // Hide row 5 => OneCell drawing 1 marks hidden=true!
+    eng.set_hidden_native(0, false, &[5, 5], true, 1001.0)
+        .unwrap();
+    let json_onecell_hidden = eng.get_sheet_drawings_json(0);
+    assert!(json_onecell_hidden.contains("\"fromRow\":5,\"fromCol\":2"));
+    assert!(json_onecell_hidden.contains("\"wPx\":200,\"hPx\":100,\"hidden\":true"));
+
+    // Undo both hides, then insert 2 rows at row 0 => drawing 0 shifts fromRow=3, toRow=5!
+    assert!(eng.undo(1002.0));
+    assert!(eng.undo(1003.0));
+    eng.insert_rows(0, 0, 2, 1004.0);
+    let json_shifted = eng.get_sheet_drawings_json(0);
+    assert!(json_shifted.contains("\"fromRow\":3,\"fromCol\":1,\"toRow\":5,\"toCol\":3"));
+    assert!(json_shifted.contains("\"yPx\":90,\"wPx\":240,\"hPx\":60,\"hidden\":false"));
+
+    // Save `.xlsx` and reload -> shifted drawing + lazy BMP both survive cleanly!
+    let saved = eng.save_xlsx_native().unwrap();
+    let reloaded = WorkbookEngine::load_bytes_native(&saved, false).unwrap();
+    let json_reloaded = reloaded.get_sheet_drawings_json(0);
+    assert!(json_reloaded.contains("\"fromRow\":3,\"fromCol\":1,\"toRow\":5,\"toCol\":3"));
+    assert_eq!(reloaded.get_media_bytes(1).unwrap(), big_bmp);
+
+    // Undo insert_rows -> restores original row 1..3!
+    assert!(eng.undo(1005.0));
+    let json_undone = eng.get_sheet_drawings_json(0);
+    assert!(json_undone.contains("\"fromRow\":1,\"fromCol\":1,\"toRow\":3,\"toCol\":3"));
+
+    // Verify zh-CN sheet naming and number formatting in WorkbookEngine.
+    let mut zh_eng = WorkbookEngine::new("zh-CN");
+    assert_eq!(zh_eng.sheet_name(0).as_deref(), Some("工作表1"));
+    zh_eng.add_sheet(None);
+    assert_eq!(zh_eng.sheet_name(1).as_deref(), Some("工作表2"));
+    zh_eng.set_cell_input_native(0, 0, 0, "1234.5", 2000.0).unwrap();
+    zh_eng
+        .apply_styles_native(0, "0 0 0 0\tfmt=currency", 2001.0)
+        .unwrap();
+    assert!(zh_eng.get_cell_display(0, 0, 0).contains('¥'));
 }
 
 

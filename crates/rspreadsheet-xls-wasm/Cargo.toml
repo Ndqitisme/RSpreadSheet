@@ -27,4 +27,5 @@ wasm-opt = [
     "--enable-sign-ext",
     "--enable-mutable-globals",
     "--enable-reference-types",
+    "--converge",
 ]

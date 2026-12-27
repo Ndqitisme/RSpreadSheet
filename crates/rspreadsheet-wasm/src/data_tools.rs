@@ -687,7 +687,7 @@ impl WorkbookEngine {
     }
 
     /// Fills each cell with what another cell held before the call, or with nothing.
-    fn rearrange_cells(
+    pub(crate) fn rearrange_cells(
         &mut self,
         sheet: u16,
         moves: &[(CellPos, Option<CellPos>)],
@@ -717,7 +717,7 @@ impl WorkbookEngine {
         })
     }
 
-    fn refuse_merges(&self, sheet: u16, rect: VisualRect) -> Result<(), WasmEngineError> {
+    pub(crate) fn refuse_merges(&self, sheet: u16, rect: VisualRect) -> Result<(), WasmEngineError> {
         let merges = self.wb.sheets[sheet as usize].active_merges();
         if merges.iter().any(|(_, m)| m.intersects(rect)) {
             return Err(WasmEngineError::MergedCellsInRange);
@@ -733,18 +733,43 @@ impl WorkbookEngine {
         now_ms: f64,
     ) -> Result<u32, WasmEngineError> {
         self.require_sheet_id(sheet)?;
-        let Some(rect) = rect_from(range) else {
+        let Some(req) = rect_from(range) else {
             return Ok(0);
         };
+        let store = &self.wb.sheets[sheet as usize];
+        let Some(used) = store.used_visual_bounds() else {
+            return Ok(0);
+        };
+        if !req.intersects(used) {
+            return Ok(0);
+        }
+        let rect = VisualRect::normalized(
+            req.top_row.max(used.top_row),
+            req.left_col.max(used.left_col),
+            req.bottom_row.min(used.bottom_row),
+            req.right_col.min(used.right_col),
+        );
         self.refuse_merges(sheet, rect)?;
         let store = &self.wb.sheets[sheet as usize];
         let mut seen: HashSet<Vec<String>> = HashSet::new();
         let kept: Vec<u32> = (rect.top_row..=rect.bottom_row)
             .filter(|&row| {
-                seen.insert(cols.iter().map(|&c| self.display_at(store, row, c).to_lowercase()).collect())
+                let key: Vec<String> = cols
+                    .iter()
+                    .map(|&c| self.display_at(store, row, c).to_lowercase())
+                    .collect();
+                // Skip all-blank rows so duplicate removal never silently deletes blank rows and
+                // matches `inspect_cleanup_suggestions`'s duplicate count 1:1.
+                if key.iter().all(String::is_empty) {
+                    return true;
+                }
+                seen.insert(key)
             })
             .collect();
         let removed = rect.row_span() - kept.len() as u32;
+        if removed == 0 {
+            return Ok(0);
+        }
         let mut moves = Vec::new();
         let mut sources = kept.into_iter();
         for to in rect.top_row..=rect.bottom_row {

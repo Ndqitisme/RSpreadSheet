@@ -23,6 +23,52 @@ import { fileURLToPath } from 'node:url';
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = fs.realpathSync(path.resolve(SCRIPT_DIR, '..'));
 
+const WASM_OPT_FLAGS = [
+  '-Oz',
+  '--enable-bulk-memory',
+  '--enable-nontrapping-float-to-int',
+  '--enable-sign-ext',
+  '--enable-mutable-globals',
+  '--enable-reference-types',
+  '--converge',
+];
+
+function findWasmOpt() {
+  const exe = process.platform === 'win32' ? 'wasm-opt.exe' : 'wasm-opt';
+  if (process.env.WASM_OPT && fs.existsSync(process.env.WASM_OPT)) {
+    return process.env.WASM_OPT;
+  }
+  const pathCheck = spawnSync(exe, ['--version'], { stdio: 'pipe' });
+  if (!pathCheck.error && pathCheck.status === 0) {
+    return exe;
+  }
+  const home = os.homedir();
+  const cacheRoots = [
+    process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, '.wasm-pack') : null,
+    process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'wasm-pack') : null,
+    path.join(home, '.cache', '.wasm-pack'),
+    path.join(home, '.cache', 'wasm-pack'),
+    path.join(home, 'Library', 'Caches', '.wasm-pack'),
+  ].filter(Boolean);
+  for (const root of cacheRoots) {
+    if (!fs.existsSync(root)) continue;
+    let entries;
+    try {
+      entries = fs.readdirSync(root, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of entries) {
+      if (!ent.isDirectory() || !ent.name.startsWith('wasm-opt')) continue;
+      const cand1 = path.join(root, ent.name, 'bin', exe);
+      if (fs.existsSync(cand1)) return cand1;
+      const cand2 = path.join(root, ent.name, exe);
+      if (fs.existsSync(cand2)) return cand2;
+    }
+  }
+  return null;
+}
+
 function safeRealpath(candidate) {
   if (!candidate) return null;
   try {
@@ -262,7 +308,7 @@ function runChecked(cmd, args, options = {}) {
   }
 }
 
-function buildWasmPackage({ crateDir, outDir, outName, forbidXlsDeps }) {
+function buildWasmPackage({ crateDir, outDir, outName, forbidXlsDeps, runWasmOpt = false }) {
   const absCrateDir = path.resolve(REPO_ROOT, crateDir);
   const absOutDir = path.resolve(REPO_ROOT, outDir);
 
@@ -273,7 +319,8 @@ function buildWasmPackage({ crateDir, outDir, outName, forbidXlsDeps }) {
       absCrateDir,
       '--target',
       'web',
-      '--release',
+      '--profile',
+      'wasm-release',
       '--out-dir',
       absOutDir,
       '--out-name',
@@ -308,7 +355,24 @@ function buildWasmPackage({ crateDir, outDir, outName, forbidXlsDeps }) {
     }
   }
 
-  verifyZeroDevPathsInBinary(path.join(absOutDir, `${outName}_bg.wasm`), {
+  const wasmFile = path.join(absOutDir, `${outName}_bg.wasm`);
+  if (runWasmOpt) {
+    const wasmOpt = findWasmOpt();
+    if (wasmOpt) {
+      const before = fs.statSync(wasmFile).size;
+      const tmpOut = `${wasmFile}.opt`;
+      runChecked(wasmOpt, [...WASM_OPT_FLAGS, wasmFile, '-o', tmpOut], { cwd: REPO_ROOT });
+      fs.renameSync(tmpOut, wasmFile);
+      const after = fs.statSync(wasmFile).size;
+      console.log(
+        `[wasm-opt] ${path.relative(REPO_ROOT, wasmFile)}: ${before.toLocaleString('en-US')} B -> ${after.toLocaleString('en-US')} B`,
+      );
+    } else {
+      console.warn('[wasm-opt] WARNING: wasm-opt not found; skipping post-optimization.');
+    }
+  }
+
+  verifyZeroDevPathsInBinary(wasmFile, {
     forbidXlsDeps,
   });
 }
@@ -340,6 +404,7 @@ function main() {
   let outDir = '';
   let outName = '';
   let forbidXlsDeps = false;
+  let runWasmOpt = false;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -354,6 +419,8 @@ function main() {
       i += 1;
     } else if (arg === '--forbid-xls-deps') {
       forbidXlsDeps = true;
+    } else if (arg === '--wasm-opt') {
+      runWasmOpt = true;
     } else {
       throw new Error(`Unrecognized argument: ${arg}`);
     }
@@ -361,11 +428,11 @@ function main() {
 
   if (!crateDir || !outDir || !outName) {
     throw new Error(
-      'Usage: node scripts/build-wasm.mjs --crate <dir> --out-dir <dir> --out-name <name> [--forbid-xls-deps]',
+      'Usage: node scripts/build-wasm.mjs --crate <dir> --out-dir <dir> --out-name <name> [--forbid-xls-deps] [--wasm-opt]',
     );
   }
 
-  buildWasmPackage({ crateDir, outDir, outName, forbidXlsDeps });
+  buildWasmPackage({ crateDir, outDir, outName, forbidXlsDeps, runWasmOpt });
 }
 
 main();

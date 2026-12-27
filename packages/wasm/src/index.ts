@@ -3,7 +3,7 @@
 /**
  * `@rspreadsheet/wasm` — Core WebAssembly spreadsheet engine (`WorkbookEngine`) loader & bindings
  * for Browser (`fetch` / WebView2 virtual host) and Node.js (`node:fs/promises`), zero-copy `RSF1`
- * linear memory frames, 303 Excel 365 formulas, lossless `.xlsx`/`.csv` I/O, and 2D CRDT sync.
+ * linear memory frames, 313 Excel 365 formulas, lossless `.xlsx`/`.csv` I/O, and 2D CRDT sync.
  *
  * Licensed under MIT OR Apache-2.0.
  */
@@ -14,7 +14,7 @@ import type { WorkbookEngine as RawWorkbookEngine } from './pkg/rspreadsheet_was
 export const MAX_WASM_INPUT_BYTES = 128 * 1024 * 1024;
 
 /** Number of built-in Excel & Excel 365 functions compiled into `rspreadsheet-calc`. */
-export const SUPPORTED_EXCEL_FUNCTION_COUNT = 303;
+export const SUPPORTED_EXCEL_FUNCTION_COUNT = 313;
 
 export type WasmInitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
 
@@ -43,8 +43,8 @@ export interface WasmModuleBinding {
 export class WasmEngineError extends Error {
   readonly code: string;
 
-  constructor(code: string, message: string) {
-    super(message);
+  constructor(code: string, message: string, options?: ErrorOptions) {
+    super(message, options);
     this.name = 'WasmEngineError';
     this.code = code;
   }
@@ -79,12 +79,59 @@ let loadedMemory: WebAssembly.Memory | null = null;
 let loadedBinding: WasmModuleBinding | null = null;
 let initPromise: Promise<WasmModuleBinding> | null = null;
 let pendingRawInstance: RawWorkbookEngine | null = null;
+let runtimeGeneration = 0;
+let lastReusableInput: WasmInitInput | undefined = undefined;
 
 /**
  * Live ES module binding populated once `initWasm()` / `loadWasmModule()` resolves
  * (compatible with `host-bridge.js` `wasmMod.memory ?? initOut.memory` and `WasmBackendAdapter`).
  */
 export let memory: WebAssembly.Memory | undefined = undefined;
+
+/**
+ * Returns `true` when `err` represents a fatal WebAssembly runtime trap (`unreachable`,
+ * `memory access out of bounds`, table trap) that poisons the active WASM instance.
+ */
+export function isWasmTrapError(err: unknown): boolean {
+  if (err instanceof WasmEngineError && err.code === 'WASM_RUNTIME_TRAP') {
+    return true;
+  }
+  if (typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError) {
+    return true;
+  }
+  return err instanceof Error && err.name === 'RuntimeError';
+}
+
+/**
+ * Discards the cached WebAssembly instance and advances the runtime generation so the very next
+ * `initWasm()` / `loadWasmModule()` call instantiates a fresh `WebAssembly.Instance` and linear
+ * memory. Existing `WorkbookEngine` handles from prior generations become inert and safe to `free()`.
+ */
+export function resetWasmRuntime(): void {
+  runtimeGeneration += 1;
+  loadedPkg = null;
+  loadedMemory = null;
+  loadedBinding = null;
+  initPromise = null;
+  pendingRawInstance = null;
+  memory = undefined;
+}
+
+function isReusableInitInput(input: WasmInitInput): boolean {
+  if (typeof Response !== 'undefined' && input instanceof Response) {
+    return false;
+  }
+  if (typeof Request !== 'undefined' && input instanceof Request) {
+    return false;
+  }
+  if (input instanceof ArrayBuffer) {
+    return input.byteLength > 0;
+  }
+  if (ArrayBuffer.isView(input)) {
+    return input.byteLength > 0;
+  }
+  return true;
+}
 
 function toWasmEngineError(err: unknown, fallbackCode = 'WASM_ENGINE_ERROR'): WasmEngineError {
   if (err instanceof WasmEngineError) {
@@ -94,6 +141,22 @@ function toWasmEngineError(err: unknown, fallbackCode = 'WASM_ENGINE_ERROR'): Wa
   const match = ERROR_CODE_RE.exec(raw);
   const code = match?.[1] ?? fallbackCode;
   return new WasmEngineError(code, raw);
+}
+
+function handleWasmCallError(err: unknown, fallbackCode = 'WASM_ENGINE_ERROR'): WasmEngineError {
+  if (err instanceof WasmEngineError) {
+    return err;
+  }
+  if (isWasmTrapError(err)) {
+    resetWasmRuntime();
+    const detail = err instanceof Error ? err.message : String(err);
+    return new WasmEngineError(
+      'WASM_RUNTIME_TRAP',
+      `[WASM_RUNTIME_TRAP] Lõi WebAssembly gặp lỗi dừng đột ngột và đã được đặt lại cho lần mở tiếp theo / WebAssembly runtime trapped and was reset for subsequent loads: ${detail}`,
+      { cause: err },
+    );
+  }
+  return toWasmEngineError(err, fallbackCode);
 }
 
 function requireInitializedPkg(): RawWasmPkgModule {
@@ -129,10 +192,12 @@ export interface WorkbookEngine
 
 /**
  * Safe TypeScript facade over the Rust `#[wasm_bindgen] WorkbookEngine` instance providing
- * initialization guards, structured `WasmEngineError` diagnostics, and idempotent `free()`.
+ * initialization guards, structured `WasmEngineError` diagnostics, automatic trap reset,
+ * and idempotent `free()`.
  */
 export class WorkbookEngine {
   #inner: RawWorkbookEngine | null;
+  #generation: number;
 
   /**
    * Adds every engine method that is not declared below, with the same checks. Runs once, when the
@@ -153,7 +218,7 @@ export class WorkbookEngine {
           try {
             return live[name]!(...args);
           } catch (err) {
-            throw toWasmEngineError(err);
+            throw handleWasmCallError(err);
           }
         },
       });
@@ -167,14 +232,17 @@ export class WorkbookEngine {
   constructor(localeId: string = 'vi-VN') {
     if (pendingRawInstance !== null) {
       this.#inner = pendingRawInstance;
+      this.#generation = runtimeGeneration;
       pendingRawInstance = null;
       return;
     }
     const pkg = requireInitializedPkg();
+    const gen = runtimeGeneration;
     try {
       this.#inner = new pkg.WorkbookEngine(localeId);
+      this.#generation = gen;
     } catch (err) {
-      throw toWasmEngineError(err);
+      throw handleWasmCallError(err);
     }
   }
 
@@ -185,7 +253,23 @@ export class WorkbookEngine {
         '[WASM_ENGINE_FREED] Đối tượng WorkbookEngine đã được giải phóng (free) / WorkbookEngine instance has already been freed.',
       );
     }
+    if (this.#generation !== runtimeGeneration) {
+      this.#inner = null;
+      throw new WasmEngineError(
+        'WASM_ENGINE_FREED',
+        '[WASM_ENGINE_FREED] Phiên bản lõi WebAssembly trước đó đã được đặt lại sau lỗi dừng; hãy khởi tạo lại / Previous WebAssembly runtime was reset after a trap; reinitialize before calling engine methods.',
+      );
+    }
     return this.#inner;
+  }
+
+  #call<T>(fn: (live: RawWorkbookEngine) => T): T {
+    const live = this.#requireLive();
+    try {
+      return fn(live);
+    } catch (err) {
+      throw handleWasmCallError(err);
+    }
   }
 
   /**
@@ -216,7 +300,7 @@ export class WorkbookEngine {
     try {
       raw = create(pkg);
     } catch (err) {
-      throw toWasmEngineError(err);
+      throw handleWasmCallError(err);
     }
     pendingRawInstance = raw;
     try {
@@ -226,32 +310,28 @@ export class WorkbookEngine {
     }
   }
 
-  /** Total number of built-in Excel & Excel 365 functions supported by the engine (`303`). */
+  /** Total number of built-in Excel & Excel 365 functions supported by the engine (`313`). */
   static supported_function_count(): number {
     if (loadedPkg !== null) {
-      return loadedPkg.WorkbookEngine.supported_function_count();
+      try {
+        return loadedPkg.WorkbookEngine.supported_function_count();
+      } catch (err) {
+        throw handleWasmCallError(err);
+      }
     }
     return SUPPORTED_EXCEL_FUNCTION_COUNT;
   }
 
   save_xlsx(): Uint8Array {
-    try {
-      return this.#requireLive().save_xlsx();
-    } catch (err) {
-      throw toWasmEngineError(err);
-    }
+    return this.#call((live) => live.save_xlsx());
   }
 
   save_csv(sheetIdx: number, delimiter = 0x2c, utf8Bom = true): Uint8Array {
-    return this.#requireLive().save_csv(sheetIdx, delimiter, utf8Bom);
+    return this.#call((live) => live.save_csv(sheetIdx, delimiter, utf8Bom));
   }
 
   set_cell_input(sheet: number, row: number, col: number, input: string, nowMs = Date.now()): void {
-    try {
-      this.#requireLive().set_cell_input(sheet, row, col, input, nowMs);
-    } catch (err) {
-      throw toWasmEngineError(err);
-    }
+    this.#call((live) => live.set_cell_input(sheet, row, col, input, nowMs));
   }
 
   apply_batch_tsv(
@@ -261,27 +341,23 @@ export class WorkbookEngine {
     tsv: string,
     nowMs = Date.now(),
   ): void {
-    try {
-      this.#requireLive().apply_batch_tsv(sheet, startRow, startCol, tsv, nowMs);
-    } catch (err) {
-      throw toWasmEngineError(err);
-    }
+    this.#call((live) => live.apply_batch_tsv(sheet, startRow, startCol, tsv, nowMs));
   }
 
   insert_rows(sheet: number, atRow: number, count: number, nowMs = Date.now()): void {
-    this.#requireLive().insert_rows(sheet, atRow, count, nowMs);
+    this.#call((live) => live.insert_rows(sheet, atRow, count, nowMs));
   }
 
   delete_rows(sheet: number, atRow: number, count: number, nowMs = Date.now()): void {
-    this.#requireLive().delete_rows(sheet, atRow, count, nowMs);
+    this.#call((live) => live.delete_rows(sheet, atRow, count, nowMs));
   }
 
   insert_cols(sheet: number, atCol: number, count: number, nowMs = Date.now()): void {
-    this.#requireLive().insert_cols(sheet, atCol, count, nowMs);
+    this.#call((live) => live.insert_cols(sheet, atCol, count, nowMs));
   }
 
   delete_cols(sheet: number, atCol: number, count: number, nowMs = Date.now()): void {
-    this.#requireLive().delete_cols(sheet, atCol, count, nowMs);
+    this.#call((live) => live.delete_cols(sheet, atCol, count, nowMs));
   }
 
   set_theme_tokens(
@@ -290,7 +366,7 @@ export class WorkbookEngine {
     cellText: number,
     gridLine: number,
   ): void {
-    this.#requireLive().set_theme_tokens(darkMode, cellBack, cellText, gridLine);
+    this.#call((live) => live.set_theme_tokens(darkMode, cellBack, cellText, gridLine));
   }
 
   render_viewport(
@@ -301,55 +377,52 @@ export class WorkbookEngine {
     vh: number,
     dpr: number,
   ): number {
-    return this.#requireLive().render_viewport(sheet, scrollX, scrollY, vw, vh, dpr);
+    return this.#call((live) => live.render_viewport(sheet, scrollX, scrollY, vw, vh, dpr));
   }
 
   render_buffer_ptr(): number {
-    return this.#requireLive().render_buffer_ptr();
+    return this.#call((live) => live.render_buffer_ptr());
   }
 
   undo(nowMs = Date.now()): boolean {
-    return this.#requireLive().undo(nowMs);
+    return this.#call((live) => live.undo(nowMs));
   }
 
   redo(nowMs = Date.now()): boolean {
-    return this.#requireLive().redo(nowMs);
+    return this.#call((live) => live.redo(nowMs));
   }
 
   sheet_names(): string[] {
-    return this.#requireLive().sheet_names();
+    return this.#call((live) => live.sheet_names());
   }
 
   sheet_count(): number {
-    return this.#requireLive().sheet_count();
+    return this.#call((live) => live.sheet_count());
   }
 
   sheet_name(sheet: number): string {
-    const live = this.#requireLive();
-    if (!Number.isInteger(sheet) || sheet < 0 || sheet > 0xffff) {
-      return '';
-    }
-    return live.sheet_name(sheet) ?? '';
+    return this.#call((live) => {
+      if (!Number.isInteger(sheet) || sheet < 0 || sheet > 0xffff) {
+        return '';
+      }
+      return live.sheet_name(sheet) ?? '';
+    });
   }
 
   add_sheet(name?: string): number {
-    return this.#requireLive().add_sheet(name);
+    return this.#call((live) => live.add_sheet(name));
   }
 
   rename_sheet(sheet: number, newName: string): void {
-    try {
-      this.#requireLive().rename_sheet(sheet, newName);
-    } catch (err) {
-      throw toWasmEngineError(err);
-    }
+    this.#call((live) => live.rename_sheet(sheet, newName));
   }
 
   delete_sheet(sheet: number): boolean {
-    return this.#requireLive().delete_sheet(sheet);
+    return this.#call((live) => live.delete_sheet(sheet));
   }
 
   collab_state_vector(): Uint8Array {
-    return this.#requireLive().collab_state_vector();
+    return this.#call((live) => live.collab_state_vector());
   }
 
   collab_export_delta(remoteSv: Uint8Array): Uint8Array {
@@ -358,7 +431,7 @@ export class WorkbookEngine {
     try {
       return live.collab_export_delta(remoteSv);
     } catch (err) {
-      throw toWasmEngineError(err);
+      throw handleWasmCallError(err);
     }
   }
 
@@ -368,7 +441,7 @@ export class WorkbookEngine {
     try {
       return live.collab_export_deltas(remoteSv, maxBytes);
     } catch (err) {
-      throw toWasmEngineError(err);
+      throw handleWasmCallError(err);
     }
   }
 
@@ -378,44 +451,53 @@ export class WorkbookEngine {
     try {
       return live.collab_import_delta(delta, nowMs);
     } catch (err) {
-      throw toWasmEngineError(err);
+      throw handleWasmCallError(err);
     }
   }
 
   collab_peer_id(): number {
-    return this.#requireLive().collab_peer_id();
+    return this.#call((live) => live.collab_peer_id());
   }
 
   set_collab_peer_id(peerId: number): void {
-    this.#requireLive().set_collab_peer_id(peerId);
+    this.#call((live) => live.set_collab_peer_id(peerId));
   }
 
   get_cell_display(sheet: number, row: number, col: number): string {
-    return this.#requireLive().get_cell_display(sheet, row, col);
+    return this.#call((live) => live.get_cell_display(sheet, row, col));
   }
 
   get_cell_formula(sheet: number, row: number, col: number): string | undefined {
-    return this.#requireLive().get_cell_formula(sheet, row, col);
+    return this.#call((live) => live.get_cell_formula(sheet, row, col));
   }
 
   set_locale(localeId: string): void {
-    this.#requireLive().set_locale(localeId);
+    this.#call((live) => live.set_locale(localeId));
   }
 
   get_locale(): string {
-    return this.#requireLive().get_locale();
+    return this.#call((live) => live.get_locale());
   }
 
   recalculate(): number {
-    return this.#requireLive().recalculate();
+    return this.#call((live) => live.recalculate());
   }
 
   /** Idempotent destructor releasing the underlying Rust `WorkbookEngine` allocation. */
   free(): void {
     const inner = this.#inner;
     if (inner !== null) {
+      const gen = this.#generation;
       this.#inner = null;
-      inner.free();
+      if (gen === runtimeGeneration) {
+        try {
+          inner.free();
+        } catch (err) {
+          if (isWasmTrapError(err)) {
+            resetWasmRuntime();
+          }
+        }
+      }
     }
   }
 }
@@ -450,6 +532,29 @@ async function resolveWasmInput(input?: WasmInitInput): Promise<WasmInitInput> {
   return defaultWasmUrl;
 }
 
+async function importRawWasmPkg(generation: number): Promise<RawWasmPkgModule> {
+  if (generation === 0) {
+    return (await import('./pkg/rspreadsheet_wasm.js')) as RawWasmPkgModule;
+  }
+
+  // `wasm-bindgen`'s generated glue caches `wasm` at module scope; busting the ESM module URL
+  // with `?rspreadsheet_gen=<N>` loads a clean glue instance so `pkg.default()` instantiates a
+  // brand-new `WebAssembly.Instance` and linear memory after a trap.
+  const freshUrl = new URL('./pkg/rspreadsheet_wasm.js', import.meta.url);
+  freshUrl.pathname = freshUrl.pathname.replace(
+    '/node_modules/.vite/deps/pkg/',
+    '/node_modules/@rspreadsheet/wasm/dist/pkg/',
+  );
+  freshUrl.searchParams.set('rspreadsheet_gen', String(generation));
+  try {
+    return (await import(
+      /* @vite-ignore */ /* webpackIgnore: true */ freshUrl.href
+    )) as RawWasmPkgModule;
+  } catch {
+    return (await import('./pkg/rspreadsheet_wasm.js')) as RawWasmPkgModule;
+  }
+}
+
 /**
  * Returns the initialized WASM linear `WebAssembly.Memory` backing zero-copy `RSF1` frame views.
  * Throws `WasmEngineError('WASM_NOT_INITIALIZED', ...)` if `initWasm()` has not resolved yet.
@@ -466,7 +571,8 @@ export function getWasmMemory(): WebAssembly.Memory {
 
 /**
  * Initializes the core `RSpreadsheet` WebAssembly module once (concurrency-safe singleton;
- * automatically resets and allows retry if an initialization attempt fails).
+ * automatically resets and allows retry if an initialization attempt fails or a runtime trap
+ * poisons the instance).
  *
  * Works seamlessly in Browsers (`fetch` + `new URL('./pkg/rspreadsheet_wasm_bg.wasm', import.meta.url)`),
  * WinForms WebView2 / Desktop virtual hosts, and Node.js (`node:fs/promises` fallback for `file:` URLs).
@@ -479,28 +585,42 @@ export function initWasm(input?: WasmInitInput): Promise<WasmModuleBinding> {
     return initPromise;
   }
 
+  const targetGen = runtimeGeneration;
+  const effectiveInput = input !== undefined ? input : lastReusableInput;
+
   const pending = (async (): Promise<WasmModuleBinding> => {
-    const pkg = (await import('./pkg/rspreadsheet_wasm.js')) as RawWasmPkgModule;
-    const resolvedInput = await resolveWasmInput(input);
+    const pkg = await importRawWasmPkg(targetGen);
+    const resolvedInput = await resolveWasmInput(effectiveInput);
     const out = await pkg.default({ module_or_path: resolvedInput });
+    if (targetGen !== runtimeGeneration) {
+      return initWasm(input);
+    }
     forwardEngineMethods(pkg.WorkbookEngine.prototype);
+    if (input !== undefined && isReusableInitInput(input)) {
+      lastReusableInput = input;
+    }
     loadedPkg = pkg;
     loadedMemory = out.memory;
     memory = out.memory;
     const binding: WasmModuleBinding = Object.freeze({
       WorkbookEngine,
-      memory: out.memory,
+      get memory(): WebAssembly.Memory {
+        return loadedMemory ?? out.memory;
+      },
     });
     loadedBinding = binding;
     return binding;
   })();
 
-  initPromise = pending.catch((err: unknown) => {
-    initPromise = null;
-    throw toWasmEngineError(err, 'WASM_LOAD_FAILED');
+  const tracked = pending.catch((err: unknown) => {
+    if (initPromise === tracked) {
+      initPromise = null;
+    }
+    throw handleWasmCallError(err, 'WASM_LOAD_FAILED');
   });
 
-  return initPromise;
+  initPromise = tracked;
+  return tracked;
 }
 
 /**
