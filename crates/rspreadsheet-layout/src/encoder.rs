@@ -628,6 +628,9 @@ pub struct RenderFrameInput<'a> {
     pub look_provider: Option<&'a dyn CellLookProvider>,
     /// Lets conditional formats use formulas; without it those rules are not drawn.
     pub rules: Option<RuleContext<'a>>,
+    /// Optional formula text resolver used when `SheetStore::show_formulas` is `true`
+    /// (overrides [`crate::RuleFormulas::formula_display`] when provided).
+    pub formula_display: Option<&'a dyn Fn(rspreadsheet_model::FormulaId) -> Option<String>>,
     pub active_cell: Option<(u32, u32)>,
     pub primary_selection: Option<VisualRect>,
     pub extra_selections: &'a [VisualRect],
@@ -671,6 +674,7 @@ impl<'a> RenderFrameInput<'a> {
             emit_data_bar_overlays: true,
             look_provider: None,
             rules: None,
+            formula_display: None,
             active_cell: None,
             primary_selection: None,
             extra_selections: &[],
@@ -1095,14 +1099,14 @@ impl FrameEncoder {
         if ctx.table_mode {
             viewport_flags |= VIEWPORT_FLAG_TABLE_MODE;
         }
-        if ctx.hide_gridlines {
+        if ctx.hide_gridlines || !sheet.show_gridlines {
             viewport_flags |= VIEWPORT_FLAG_HIDE_GRIDLINES;
         }
 
         let frozen_x_px = origin_x + layout.frozen_width_px;
         let frozen_y_px = origin_y + layout.frozen_height_px;
 
-        let all_merges = sheet.active_merges();
+        let all_merges = sheet.active_merges_shared();
         let cf_eval = SheetConditionalLookEvaluator::new(ctx.wb, sheet, ctx.rules);
         let auto_filters = collect_auto_filters(sheet);
 
@@ -1139,6 +1143,26 @@ impl FrameEncoder {
                     .filter(|rect| rect.intersects(pane_visual_rect))
                     .collect();
 
+                // Precompute visible columns `(c, cid, col_w_px, col_x_px)` ONCE per pane instead
+                // of running `O(log C)` Fenwick prefix queries on every `(r, c)` cell!
+                let mut visible_cols: Vec<(u32, rspreadsheet_model::ColId, f32, f32)> =
+                    Vec::with_capacity((c_end - c_start + 1) as usize);
+                for c in c_start..=c_end {
+                    let col_w = ctx.spatial.col_width_px(c);
+                    if col_w == 0 {
+                        continue;
+                    }
+                    let Some(cid) = sheet.cols.id_at(c) else {
+                        continue;
+                    };
+                    let cx = project_axis_px(
+                        origin_x,
+                        ctx.spatial.col_offset_px(c),
+                        pane_slice.scroll_off_x,
+                    );
+                    visible_cols.push((c, cid, col_w as f32, cx));
+                }
+
                 for r in r_start..=r_end {
                     let row_h = ctx.spatial.row_height_px(r);
                     if row_h == 0 {
@@ -1152,17 +1176,25 @@ impl FrameEncoder {
                     if !row_y.is_finite() {
                         continue;
                     }
+                    let Some(row_rid) = sheet.rows.id_at(r) else {
+                        continue;
+                    };
+                    // Resolve `RowStorage` ONCE per row instead of hashing `row_slots` per column!
+                    let row_view = sheet.row_view(row_rid);
+                    let row_has_merge = !pane_merges.is_empty()
+                        && pane_merges
+                            .iter()
+                            .any(|rect| r >= rect.top_row && r <= rect.bottom_row);
+                    let row_h_f32 = row_h as f32;
 
-                    for c in c_start..=c_end {
-                        let col_w = ctx.spatial.col_width_px(c);
-                        if col_w == 0 {
-                            continue;
-                        }
+                    for &(c, col_cid, col_w_f32, col_x) in &visible_cols {
+                        let covering_merge = if row_has_merge {
+                            pane_merges.iter().copied().find(|rect| rect.contains(r, c))
+                        } else {
+                            None
+                        };
 
-                        let covering_merge =
-                            pane_merges.iter().copied().find(|rect| rect.contains(r, c));
-
-                        let (target_r, target_c, x_px, y_px, w_px, h_px) =
+                        let (target_r, target_c, rid, cid, cell_view, x_px, y_px, w_px, h_px) =
                             if let Some(m_rect) = covering_merge {
                                 let anchor_key = (m_rect.top_row, m_rect.left_col);
                                 if !self.drawn_merges.insert(anchor_key) {
@@ -1195,23 +1227,31 @@ impl FrameEncoder {
                                 {
                                     continue;
                                 }
-                                (m_rect.top_row, m_rect.left_col, mx, my, mw, mh)
+                                let Some((m_rid, m_cid)) =
+                                    sheet.cell_ids_at(m_rect.top_row, m_rect.left_col)
+                                else {
+                                    continue;
+                                };
+                                let cv = sheet.get_cell(m_rid, m_cid);
+                                (
+                                    m_rect.top_row,
+                                    m_rect.left_col,
+                                    m_rid,
+                                    m_cid,
+                                    cv,
+                                    mx,
+                                    my,
+                                    mw,
+                                    mh,
+                                )
                             } else {
-                                let cx = project_axis_px(
-                                    origin_x,
-                                    ctx.spatial.col_offset_px(c),
-                                    pane_slice.scroll_off_x,
-                                );
-                                if !cx.is_finite() {
+                                if !col_x.is_finite() {
                                     continue;
                                 }
-                                (r, c, cx, row_y, col_w as f32, row_h as f32)
+                                let cv = row_view.get_cell(col_cid);
+                                (r, c, row_rid, col_cid, cv, col_x, row_y, col_w_f32, row_h_f32)
                             };
 
-                        let Some((rid, cid)) = sheet.cell_ids_at(target_r, target_c) else {
-                            continue;
-                        };
-                        let cell_view = sheet.get_cell(rid, cid);
                         let style = ctx.wb.styles.get(cell_view.style);
                         let extra = if cell_view.has_extra {
                             sheet.get_extra(rid, cid)
@@ -1220,7 +1260,8 @@ impl FrameEncoder {
                         };
 
                         // Evaluate render-only CellLook (external provider takes precedence over built-in CF).
-                        let cf_look = cf_eval.try_get_look(target_r, target_c);
+                        let cf_look =
+                            cf_eval.try_get_look_with_value(target_r, target_c, &cell_view.value);
                         let ext_look = ctx
                             .look_provider
                             .and_then(|p| p.try_get_look(target_r, target_c));
@@ -1238,14 +1279,38 @@ impl FrameEncoder {
                         let has_comment_dot = extra.is_some_and(|ex| ex.comment.is_some());
 
                         // Format cell display text and extract optional SSF section color (`[Red]`, etc.).
-                        let (formatted_str, ssf_color_argb) = format_cell_for_display(
-                            ctx.wb,
-                            &cell_view.value,
-                            style,
-                            extra,
-                            ctx.culture,
-                            is_checkbox || combined_look.as_ref().is_some_and(|l| l.hide_text),
-                        );
+                        // When `sheet.show_formulas` is enabled and the cell has a formula, emit
+                        // the raw formula text (`=...`) left-aligned like Excel.
+                        let raw_formula_display = if sheet.show_formulas {
+                            cell_view.formula.and_then(|fid| {
+                                ctx.formula_display.and_then(|f| f(fid)).or_else(|| {
+                                    ctx.rules
+                                        .and_then(|rc| rc.formulas.formula_display(fid))
+                                })
+                            })
+                        } else {
+                            None
+                        };
+                        let showing_formula = raw_formula_display.is_some();
+                        let (formatted_str, ssf_color_argb) =
+                            if let Some(formula_text) = raw_formula_display {
+                                let with_eq = if formula_text.starts_with('=') {
+                                    formula_text
+                                } else {
+                                    format!("={formula_text}")
+                                };
+                                (std::borrow::Cow::Owned(with_eq), None)
+                            } else {
+                                format_cell_for_display(
+                                    ctx.wb,
+                                    &cell_view.value,
+                                    style,
+                                    extra,
+                                    ctx.culture,
+                                    is_checkbox
+                                        || combined_look.as_ref().is_some_and(|l| l.hide_text),
+                                )
+                            };
 
                         // Resolve background fill: conditional look -> explicit CellStyle -> Table zebra -> default surface.
                         // Keep `raw_fill_argb` == 0 when there is no cell-specific fill so `CellInkMap`
@@ -1278,9 +1343,12 @@ impl FrameEncoder {
 
                         let fg_argb = match explicit_ink_opt {
                             Some(ink) => self.ink_map.resolve_text_argb(raw_fill_argb, true, ink),
-                            None if matches!(cell_view.value, CellValue::Error(_)) => self
-                                .ink_map
-                                .resolve_error_ink_argb(raw_fill_argb, error_ink_argb),
+                            None if !showing_formula
+                                && matches!(cell_view.value, CellValue::Error(_)) =>
+                            {
+                                self.ink_map
+                                    .resolve_error_ink_argb(raw_fill_argb, error_ink_argb)
+                            }
                             None => self.ink_map.resolve_text_argb(raw_fill_argb, false, 0),
                         };
 
@@ -1297,17 +1365,25 @@ impl FrameEncoder {
                                 && !(target_r == sr.top_row && target_c == sr.left_col)
                         });
 
-                        let h_align = resolve_h_align(style.h_align, &cell_view.value, is_checkbox);
+                        let h_align = if showing_formula {
+                            Rsf1HAlign::Left
+                        } else {
+                            resolve_h_align(style.h_align, &cell_view.value, is_checkbox)
+                        };
                         let v_align = resolve_v_align(style.v_align);
 
                         let add_styles = combined_look
                             .as_ref()
                             .map(|l| l.add_styles)
                             .unwrap_or_default();
-                        let extra_indent = combined_look
-                            .as_ref()
-                            .map(|l| (l.text_indent_left_px / 10.0).round().max(0.0) as u8)
-                            .unwrap_or(0);
+                        let extra_indent = if showing_formula {
+                            0
+                        } else {
+                            combined_look
+                                .as_ref()
+                                .map(|l| (l.text_indent_left_px / 10.0).round().max(0.0) as u8)
+                                .unwrap_or(0)
+                        };
                         let total_indent = style.indent.saturating_add(extra_indent).min(15);
 
                         let style_flags = pack_style_flags(
@@ -1377,8 +1453,9 @@ impl FrameEncoder {
                             });
                         }
 
-                        // Emit DataBar overlay when conditional formatting resolved a DataBarLook.
-                        if ctx.emit_data_bar_overlays {
+                        // Emit DataBar overlay when conditional formatting resolved a DataBarLook
+                        // (suppressed in Show Formulas mode so bars never collide with `=...` text).
+                        if ctx.emit_data_bar_overlays && !showing_formula {
                             if let Some(bar) = combined_look.as_ref().and_then(|l| l.data_bar) {
                                 let safe_ratio = if bar.ratio.is_finite() {
                                     bar.ratio.clamp(0.0, 1.0)
@@ -1429,36 +1506,42 @@ impl FrameEncoder {
                             }
                         }
 
-                        if let Some((icon, size)) = combined_look
-                            .as_ref()
-                            .and_then(|look| look.icon)
-                            .map(|icon| (icon, ICON_SIZE_PX.min(h_px - 2.0).min(w_px - 4.0)))
-                            .filter(|&(_, size)| size > 0.0)
-                        {
-                            let free = w_px - size;
-                            let inset = 3.0_f32.min(free / 2.0);
-                            let left = match style.h_align {
-                                // An icon without its value takes the place of the value.
-                                HorizontalAlign::Center if formatted_str.is_empty() => free / 2.0,
-                                HorizontalAlign::Right if formatted_str.is_empty() => free - inset,
-                                _ => inset,
-                            };
-                            self.overlays_scratch.push(OverlayCmd {
-                                kind: OverlayKind::CellIcon,
-                                pane: pane_u8,
-                                flags: 0,
-                                x_px: x_px + left,
-                                y_px: y_px + (h_px - size) / 2.0,
-                                w_px: size,
-                                h_px: size,
-                                color_argb: 0,
-                                str_offset: 0,
-                                str_byte_len: 0,
-                                aux: ((icon.kind as u16) << 8) | u16::from(icon.icon_index),
-                            });
+                        if !showing_formula {
+                            if let Some((icon, size)) = combined_look
+                                .as_ref()
+                                .and_then(|look| look.icon)
+                                .map(|icon| (icon, ICON_SIZE_PX.min(h_px - 2.0).min(w_px - 4.0)))
+                                .filter(|&(_, size)| size > 0.0)
+                            {
+                                let free = w_px - size;
+                                let inset = 3.0_f32.min(free / 2.0);
+                                let left = match style.h_align {
+                                    // An icon without its value takes the place of the value.
+                                    HorizontalAlign::Center if formatted_str.is_empty() => {
+                                        free / 2.0
+                                    }
+                                    HorizontalAlign::Right if formatted_str.is_empty() => {
+                                        free - inset
+                                    }
+                                    _ => inset,
+                                };
+                                self.overlays_scratch.push(OverlayCmd {
+                                    kind: OverlayKind::CellIcon,
+                                    pane: pane_u8,
+                                    flags: 0,
+                                    x_px: x_px + left,
+                                    y_px: y_px + (h_px - size) / 2.0,
+                                    w_px: size,
+                                    h_px: size,
+                                    color_argb: 0,
+                                    str_offset: 0,
+                                    str_byte_len: 0,
+                                    aux: ((icon.kind as u16) << 8) | u16::from(icon.icon_index),
+                                });
+                            }
                         }
 
-                        if is_checkbox {
+                        if is_checkbox && !showing_formula {
                             let checked = matches!(cell_view.value, CellValue::Bool(true))
                                 || matches!(cell_view.value, CellValue::Text(sid) if ctx.wb.strings.get(sid).eq_ignore_ascii_case("TRUE"));
                             self.overlays_scratch.push(OverlayCmd {
@@ -1494,24 +1577,30 @@ impl FrameEncoder {
                         }
 
                         // Custom cell borders (combining base style + perimeter of merged region + conditional borders).
-                        let effective_borders = resolve_cell_borders(
-                            ctx.wb,
-                            sheet,
-                            style,
-                            covering_merge,
-                            combined_look.as_ref().and_then(|l| l.borders),
-                        );
-                        if !effective_borders.is_empty() {
-                            Self::push_cell_borders(
-                                &mut self.borders_scratch,
-                                &mut self.ink_map,
-                                pane_u8,
-                                x_px,
-                                y_px,
-                                w_px,
-                                h_px,
-                                &effective_borders,
+                        let look_borders = combined_look.as_ref().and_then(|l| l.borders);
+                        if !style.borders.is_empty()
+                            || covering_merge.is_some()
+                            || look_borders.is_some()
+                        {
+                            let effective_borders = resolve_cell_borders(
+                                ctx.wb,
+                                sheet,
+                                style,
+                                covering_merge,
+                                look_borders,
                             );
+                            if !effective_borders.is_empty() {
+                                Self::push_cell_borders(
+                                    &mut self.borders_scratch,
+                                    &mut self.ink_map,
+                                    pane_u8,
+                                    x_px,
+                                    y_px,
+                                    w_px,
+                                    h_px,
+                                    &effective_borders,
+                                );
+                            }
                         }
                     }
                 }

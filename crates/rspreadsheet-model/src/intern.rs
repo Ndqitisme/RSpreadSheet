@@ -106,6 +106,16 @@ impl StringInterner {
         self.resolve(id).unwrap_or("")
     }
 
+    /// Resolves `id` to a shared `Arc<str>` in `O(1)` (atomic refcount increment, zero heap copy),
+    /// falling back to the interned `""` if `id` is out of range.
+    #[inline]
+    pub fn get_arc(&self, id: StringId) -> Arc<str> {
+        match self.entries.get(id.0 as usize) {
+            Some(s) => Arc::clone(s),
+            None => Arc::clone(&self.entries[0]),
+        }
+    }
+
     /// Total number of interned strings (including `StringId(0) == ""`).
     #[inline]
     pub fn len(&self) -> usize {

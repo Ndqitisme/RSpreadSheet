@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 
+use crate::drawing::MediaStore;
 use crate::ids::SheetId;
 use crate::intern::StringInterner;
 use crate::sheet::SheetStore;
@@ -15,7 +17,7 @@ pub const MAX_SHEET_NAME_CHARS: usize = 31;
 /// CustomXML, RichData metadata) and package relationships byte-for-byte across `.xlsx` round-trips.
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
 pub struct UnknownPartsStore {
-    pub raw_zip_entries: BTreeMap<String, Vec<u8>>,
+    pub raw_zip_entries: BTreeMap<String, Arc<[u8]>>,
     pub workbook_ext_lst: Option<Vec<u8>>,
     pub preserved_content_types: Vec<u8>,
     pub preserved_workbook_rels: Vec<u8>,
@@ -144,6 +146,7 @@ pub struct Workbook {
     pub defined_names: Vec<DefinedName>,
     /// `false` by default (1900 date system standard on Excel Windows; `true` for 1904 Mac system).
     pub date_system_1904: bool,
+    pub media: MediaStore,
     pub unknown_parts: UnknownPartsStore,
     next_sheet_id: u16,
 }
@@ -166,6 +169,7 @@ impl Workbook {
             styles: StyleTable::new(),
             defined_names: Vec::new(),
             date_system_1904: false,
+            media: MediaStore::new(),
             unknown_parts: UnknownPartsStore::default(),
             next_sheet_id: 1,
         }
@@ -181,6 +185,7 @@ impl Workbook {
             styles: StyleTable::new(),
             defined_names: Vec::new(),
             date_system_1904: false,
+            media: MediaStore::new(),
             unknown_parts: UnknownPartsStore::default(),
             next_sheet_id: 0,
         }

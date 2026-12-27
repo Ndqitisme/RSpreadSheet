@@ -3,7 +3,146 @@
 //! Numbers typed and shown in cells use `vi-VN` on every machine (decimal comma `,`, dot thousands `.`),
 //! falling back to dot-decimal (`.`, `,`) only when the string cannot be read as a valid `vi-VN` number.
 
+use std::fmt;
+
 use crate::math::round_15_significant;
+
+/// Built-in spreadsheet locale profile controlling separators, currency, and date/weekday names.
+///
+/// The default locale is [`LocaleId::ViVn`] (`"vi-VN"`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum LocaleId {
+    /// Vietnamese (`vi-VN`, LCID `0x042A`): decimal `','`, thousands `'.'`, list `';'`, currency `'₫'`, date `dd/mm/yyyy`.
+    #[default]
+    ViVn,
+    /// English (United States) (`en-US`, LCID `0x0409`): decimal `'.'`, thousands `','`, list `','`, currency `'$'`, date `mm/dd/yyyy`.
+    EnUs,
+    /// Simplified Chinese (`zh-CN`, LCID `0x0804`): decimal `'.'`, thousands `','`, list `','`, currency `'¥'`, date `yyyy/m/d`.
+    ZhCn,
+}
+
+impl LocaleId {
+    /// Parses a BCP-47 locale tag (`"vi-VN"`, `"en-US"`, `"zh-CN"`, `"zh-Hans"`, `"zh"`, etc.)
+    /// into a built-in [`LocaleId`], returning `None` for unrecognized tags.
+    pub fn from_locale_tag(tag: &str) -> Option<Self> {
+        let trimmed = tag.trim();
+        let bytes = trimmed.as_bytes();
+        if bytes.len() < 2 {
+            return None;
+        }
+        let boundary_ok = bytes.len() == 2 || matches!(bytes[2], b'-' | b'_');
+        if !boundary_ok {
+            return None;
+        }
+        if bytes[..2].eq_ignore_ascii_case(b"vi") {
+            Some(Self::ViVn)
+        } else if bytes[..2].eq_ignore_ascii_case(b"zh") {
+            Some(Self::ZhCn)
+        } else if bytes[..2].eq_ignore_ascii_case(b"en") {
+            Some(Self::EnUs)
+        } else {
+            None
+        }
+    }
+
+    /// Parses a BCP-47 locale tag into a [`LocaleId`], falling back to [`LocaleId::EnUs`] for
+    /// unrecognized non-empty tags and [`LocaleId::ViVn`] when empty.
+    pub fn from_locale_tag_lossy(tag: &str) -> Self {
+        let trimmed = tag.trim();
+        if trimmed.is_empty() {
+            return Self::ViVn;
+        }
+        Self::from_locale_tag(trimmed).unwrap_or(Self::EnUs)
+    }
+
+    /// Maps an Excel Windows LCID (low 16 bits of `[$-XXXX]`) to a built-in [`LocaleId`].
+    pub const fn from_lcid(lcid: u16) -> Option<Self> {
+        match lcid {
+            0x042A => Some(Self::ViVn),
+            0x0409 | 0x0809 | 0x0C09 | 0x1009 => Some(Self::EnUs),
+            0x0804 | 0x0404 | 0x0C04 | 0x1004 | 0x1404 => Some(Self::ZhCn),
+            _ => None,
+        }
+    }
+
+    /// Canonical BCP-47 tag (`"vi-VN"`, `"en-US"`, or `"zh-CN"`).
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::ViVn => "vi-VN",
+            Self::EnUs => "en-US",
+            Self::ZhCn => "zh-CN",
+        }
+    }
+
+    /// Primary Windows LCID for Excel SSF `[$-XXXX]` tags.
+    pub const fn lcid(self) -> u16 {
+        match self {
+            Self::ViVn => 0x042A,
+            Self::EnUs => 0x0409,
+            Self::ZhCn => 0x0804,
+        }
+    }
+
+    /// Number separator culture for this locale.
+    pub const fn culture(self) -> NumberCulture {
+        match self {
+            Self::ViVn => NumberCulture::VI_VN_PINNED,
+            Self::EnUs => NumberCulture::EN_US,
+            Self::ZhCn => NumberCulture::ZH_CN,
+        }
+    }
+
+    /// Default currency symbol (`"₫"`, `"$"`, or `"¥"`).
+    pub const fn currency_symbol(self) -> &'static str {
+        match self {
+            Self::ViVn => "₫",
+            Self::EnUs => "$",
+            Self::ZhCn => "¥",
+        }
+    }
+
+    /// Default Excel currency SSF format string.
+    pub const fn currency_format(self) -> &'static str {
+        match self {
+            Self::ViVn => "#,##0\\ \"₫\"",
+            Self::EnUs => "\"$\"#,##0.00",
+            Self::ZhCn => "\"¥\"#,##0.00",
+        }
+    }
+
+    /// Default Excel short date SSF format string.
+    pub const fn short_date_format(self) -> &'static str {
+        match self {
+            Self::ViVn => "dd/mm/yyyy",
+            Self::EnUs => "mm/dd/yyyy",
+            Self::ZhCn => "yyyy/m/d",
+        }
+    }
+
+    /// Default Excel short date + time SSF format string.
+    pub const fn short_datetime_format(self) -> &'static str {
+        match self {
+            Self::ViVn => "dd/mm/yyyy h:mm",
+            Self::EnUs => "mm/dd/yyyy h:mm",
+            Self::ZhCn => "yyyy/m/d h:mm",
+        }
+    }
+
+    /// Prefix used when generating default worksheet names (`"Trang tính "`, `"Sheet"`, `"工作表"`).
+    pub const fn default_sheet_prefix(self) -> &'static str {
+        match self {
+            Self::ViVn => "Trang tính ",
+            Self::EnUs => "Sheet",
+            Self::ZhCn => "工作表",
+        }
+    }
+}
+
+impl fmt::Display for LocaleId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.tag())
+    }
+}
 
 /// Target cell data format category for [`NumberCulture::normalize_input`], mirroring
 /// ReoGrid's `CellDataFormatFlag`.
@@ -21,12 +160,14 @@ pub enum CellFormatKind {
 /// Locale separators governing number display, formula argument separators, and pinned `vi-VN` input parsing.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct NumberCulture {
-    /// Decimal separator (`','` for `vi-VN`, `'.'` for `en-US`).
+    /// Decimal separator (`','` for `vi-VN`, `'.'` for `en-US` and `zh-CN`).
     pub decimal_sep: char,
-    /// Thousands group separator (`'.'` for `vi-VN`, `','` for `en-US`).
+    /// Thousands group separator (`'.'` for `vi-VN`, `','` for `en-US` and `zh-CN`).
     pub group_sep: char,
-    /// Formula argument separator (`';'` for `vi-VN` display, `','` for `en-US` and OpenXML storage).
+    /// Formula argument separator (`';'` for `vi-VN` display, `','` for `en-US`, `zh-CN`, and OpenXML storage).
     pub list_sep: char,
+    /// Built-in locale profile for date/weekday/month/currency formatting.
+    pub locale: LocaleId,
 }
 
 impl Default for NumberCulture {
@@ -41,6 +182,7 @@ impl NumberCulture {
         decimal_sep: ',',
         group_sep: '.',
         list_sep: ';',
+        locale: LocaleId::ViVn,
     };
 
     /// Standard `en-US` / invariant OpenXML culture (`decimal_sep: '.'`, `group_sep: ','`, `list_sep: ','`).
@@ -48,7 +190,21 @@ impl NumberCulture {
         decimal_sep: '.',
         group_sep: ',',
         list_sep: ',',
+        locale: LocaleId::EnUs,
     };
+
+    /// Simplified Chinese `zh-CN` culture (`decimal_sep: '.'`, `group_sep: ','`, `list_sep: ','`).
+    pub const ZH_CN: Self = Self {
+        decimal_sep: '.',
+        group_sep: ',',
+        list_sep: ',',
+        locale: LocaleId::ZhCn,
+    };
+
+    /// Resolves a BCP-47 locale tag (`"vi-VN"`, `"en-US"`, `"zh-CN"`, ...) into a [`NumberCulture`].
+    pub fn from_locale_id(locale_id: &str) -> Self {
+        LocaleId::from_locale_tag_lossy(locale_id).culture()
+    }
 
     /// Strict bare-number parser matching `NumberCulture.TryParseInput` in `NumberCulture.cs`
     /// (does NOT strip trailing `'%'`; tries `vi-VN` `(dec=',', grp='.')` first, then `(dec='.', grp=',')`).

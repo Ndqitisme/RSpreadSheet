@@ -2718,3 +2718,139 @@ fn rules_that_compare_cells_with_the_whole_range() {
     assert_eq!(highlighted(average(true, false, 0)), [0, 1, 8, 9]);
     assert_eq!(highlighted(average(false, false, 1)), [3]);
 }
+
+#[test]
+fn sheet_view_flags_hide_gridlines_and_show_formulas_left_aligned() {
+    let mut wb = Workbook::new();
+    let sid = wb.active_sheet;
+    {
+        let sheet = wb.sheet_mut(sid).unwrap();
+        sheet.ensure_grid_size(4, 3).unwrap();
+        let (r0, c0) = sheet.cell_ids_at(0, 0).unwrap();
+        let (r0_1, c1) = sheet.cell_ids_at(0, 1).unwrap();
+        let (r0_2, c2) = sheet.cell_ids_at(0, 2).unwrap();
+        sheet.set_value(r0, c0, CellValue::Number(42.0));
+        sheet.set_value(r0_1, c1, CellValue::Number(84.0));
+        sheet.set_formula(r0_1, c1, Some(rspreadsheet_model::FormulaId(7)));
+        sheet.set_value(r0_2, c2, CellValue::Error(CellError::Div0));
+        sheet.set_formula(r0_2, c2, Some(rspreadsheet_model::FormulaId(8)));
+        sheet.show_gridlines = false;
+        sheet.show_formulas = true;
+    }
+
+    let spatial = ViewportSpatialIndex::from_sheet(wb.sheet(sid).unwrap());
+    let mut enc = FrameEncoder::new();
+    let resolver = |fid: rspreadsheet_model::FormulaId| match fid.0 {
+        7 => Some("=A1*2".to_string()),
+        8 => Some("=1/0".to_string()),
+        _ => None,
+    };
+    let mut ctx = RenderFrameInput::new(&wb, sid, &spatial, 0.0, 0.0, 500.0, 200.0);
+    ctx.formula_display = Some(&resolver);
+    let dec = decode_rsf1_frame(enc.encode_viewport_frame(&ctx)).unwrap();
+
+    assert!(dec.header.hide_gridlines());
+    let plain = dec.cells.iter().find(|c| c.text == "42").unwrap();
+    assert_eq!(plain.cmd.h_align(), Rsf1HAlign::Right);
+    let formula_num = dec.cells.iter().find(|c| c.text == "=A1*2").unwrap();
+    assert_eq!(formula_num.cmd.h_align(), Rsf1HAlign::Left);
+    let formula_err = dec.cells.iter().find(|c| c.text == "=1/0").unwrap();
+    assert_eq!(formula_err.cmd.h_align(), Rsf1HAlign::Left);
+    assert_eq!(
+        formula_err.cmd.fg_argb, plain.cmd.fg_argb,
+        "Show Formulas mode must render formula text with normal ink, not error ink"
+    );
+}
+
+#[test]
+fn show_formulas_suppresses_cf_databar_and_cell_icon_overlays_on_formula_cells() {
+    let mut wb = Workbook::new();
+    let sid = wb.active_sheet;
+    {
+        let sheet = wb.sheet_mut(sid).unwrap();
+        sheet.ensure_grid_size(4, 2).unwrap();
+        let (r0, c0) = sheet.cell_ids_at(0, 0).unwrap();
+        let (r1, _) = sheet.cell_ids_at(1, 0).unwrap();
+        sheet.set_value(r0, c0, CellValue::Number(50.0));
+        sheet.set_value(r1, c0, CellValue::Number(100.0));
+        sheet.set_formula(r1, c0, Some(rspreadsheet_model::FormulaId(11)));
+        let range = StableRange::new(r0, c0, r1, c0);
+        sheet.conditional_formats.push(ConditionalFormatRule {
+            id: RuleId(1),
+            ranges: vec![range],
+            priority: 1,
+            stop_if_true: false,
+            kind: ConditionalFormatKind::DataBar {
+                min: CfValueObject::Number(0.0),
+                max: CfValueObject::Number(100.0),
+                fill_argb: 0xFF21_96F3,
+                border_argb: None,
+                negative_fill_argb: None,
+                show_value: true,
+            },
+        });
+        sheet.conditional_formats.push(ConditionalFormatRule {
+            id: RuleId(2),
+            ranges: vec![range],
+            priority: 2,
+            stop_if_true: false,
+            kind: ConditionalFormatKind::IconSet {
+                kind: IconSetKind::Arrows3,
+                thresholds: Vec::new(),
+                show_value: true,
+                reverse: false,
+            },
+        });
+        sheet.show_formulas = true;
+    }
+
+    let spatial = ViewportSpatialIndex::from_sheet(wb.sheet(sid).unwrap());
+    let mut enc = FrameEncoder::new();
+    let resolver = |fid: rspreadsheet_model::FormulaId| match fid.0 {
+        11 => Some("=A1*2".to_string()),
+        _ => None,
+    };
+    let mut ctx = RenderFrameInput::new(&wb, sid, &spatial, 0.0, 0.0, 400.0, 200.0);
+    ctx.formula_display = Some(&resolver);
+    let dec = decode_rsf1_frame(enc.encode_viewport_frame(&ctx)).unwrap();
+
+    // Only row 0 (plain cell `50`) should have DataBar & CellIcon; row 1 (`=A1*2`) must have neither!
+    let data_bars: Vec<_> = dec
+        .overlays
+        .iter()
+        .filter(|o| o.cmd.kind == OverlayKind::DataBar)
+        .collect();
+    let cell_icons: Vec<_> = dec
+        .overlays
+        .iter()
+        .filter(|o| o.cmd.kind == OverlayKind::CellIcon)
+        .collect();
+    assert_eq!(data_bars.len(), 1, "formula cell DataBar must be suppressed");
+    assert_eq!(cell_icons.len(), 1, "formula cell CellIcon must be suppressed");
+    let formula_cell = dec.cells.iter().find(|c| c.text == "=A1*2").unwrap();
+    assert_eq!(
+        formula_cell.cmd.indent_level(),
+        0,
+        "Show Formulas must not add icon left-indent onto `=...` formula text"
+    );
+
+    // Turning `show_formulas` off restores both DataBars and both CellIcons!
+    wb.sheet_mut(sid).unwrap().show_formulas = false;
+    let mut ctx2 = RenderFrameInput::new(&wb, sid, &spatial, 0.0, 0.0, 400.0, 200.0);
+    ctx2.formula_display = Some(&resolver);
+    let dec2 = decode_rsf1_frame(enc.encode_viewport_frame(&ctx2)).unwrap();
+    assert_eq!(
+        dec2.overlays
+            .iter()
+            .filter(|o| o.cmd.kind == OverlayKind::DataBar)
+            .count(),
+        2
+    );
+    assert_eq!(
+        dec2.overlays
+            .iter()
+            .filter(|o| o.cmd.kind == OverlayKind::CellIcon)
+            .count(),
+        2
+    );
+}

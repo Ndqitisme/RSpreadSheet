@@ -3,9 +3,10 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use crate::axis::{AxisError, AxisIndex, DEFAULT_COL_WIDTH_PX, DEFAULT_ROW_HEIGHT_PX};
+use crate::drawing::SheetDrawing;
 use crate::features::{
     AutoFilterState, CellComment, ConditionalFormatRule, DataValidationRule, Hyperlink, MergeError,
     MergedRegion, PageSetup, TableDef,
@@ -169,12 +170,30 @@ pub struct DenseNumericRow {
     start_visual_col: u32,
     cols_epoch: u64,
     col_ids: Arc<[ColId]>,
+    col_ids_sorted: bool,
+    /// When `col_ids[i].0 == base + i` for all `i`, stores `Some(base)` for branchless `O(1)`
+    /// offset calculation (`0` HashMap probes, valid even across column inserts/reorders).
+    contiguous_base: Option<u64>,
     values: Vec<f64>,
     valid_bits: Vec<u64>,
     valid_count: u32,
 }
 
 impl DenseNumericRow {
+    #[inline]
+    fn detect_contiguous_base(col_ids: &[ColId]) -> Option<u64> {
+        let first = col_ids.first()?.0;
+        if col_ids
+            .iter()
+            .enumerate()
+            .all(|(i, c)| first.checked_add(i as u64) == Some(c.0))
+        {
+            Some(first)
+        } else {
+            None
+        }
+    }
+
     fn from_numbers(
         start_visual_col: u32,
         cols_epoch: u64,
@@ -182,6 +201,8 @@ impl DenseNumericRow {
         numbers: &[f64],
     ) -> Self {
         debug_assert_eq!(col_ids.len(), numbers.len());
+        let col_ids_sorted = col_ids.windows(2).all(|w| w[0] < w[1]);
+        let contiguous_base = Self::detect_contiguous_base(&col_ids);
         let len = numbers.len();
         let word_count = len.div_ceil(64);
         let mut valid_bits = vec![u64::MAX; word_count];
@@ -199,6 +220,8 @@ impl DenseNumericRow {
             start_visual_col,
             cols_epoch,
             col_ids,
+            col_ids_sorted,
+            contiguous_base,
             values,
             valid_bits,
             valid_count: len as u32,
@@ -212,6 +235,8 @@ impl DenseNumericRow {
         numbers: &[Option<f64>],
     ) -> Self {
         debug_assert_eq!(col_ids.len(), numbers.len());
+        let col_ids_sorted = col_ids.windows(2).all(|w| w[0] < w[1]);
+        let contiguous_base = Self::detect_contiguous_base(&col_ids);
         let len = numbers.len();
         let word_count = len.div_ceil(64);
         let mut valid_bits = vec![0u64; word_count];
@@ -228,6 +253,8 @@ impl DenseNumericRow {
             start_visual_col,
             cols_epoch,
             col_ids,
+            col_ids_sorted,
+            contiguous_base,
             values,
             valid_bits,
             valid_count,
@@ -264,6 +291,13 @@ impl DenseNumericRow {
         &self.col_ids
     }
 
+    /// Returns `Some(base)` when `col_ids[i].0 == base + i` for all `i`, enabling `O(1)`
+    /// offset lookups with zero `HashMap` probes.
+    #[inline]
+    pub fn contiguous_base(&self) -> Option<u64> {
+        self.contiguous_base
+    }
+
     #[inline]
     pub fn is_valid_at(&self, offset: usize) -> bool {
         if offset >= self.values.len() {
@@ -274,6 +308,11 @@ impl DenseNumericRow {
 
     #[inline]
     fn offset_of(&self, col: ColId, cols: &AxisIndex<ColId>) -> Option<usize> {
+        if let Some(base) = self.contiguous_base {
+            let diff = col.0.checked_sub(base)?;
+            let rel = usize::try_from(diff).ok()?;
+            return (rel < self.col_ids.len()).then_some(rel);
+        }
         if self.cols_epoch == cols.layout_epoch() {
             let v_col = cols.index_of(col)?;
             let rel = v_col.checked_sub(self.start_visual_col)? as usize;
@@ -281,6 +320,8 @@ impl DenseNumericRow {
                 return Some(rel);
             }
             None
+        } else if self.col_ids_sorted {
+            self.col_ids.binary_search(&col).ok()
         } else {
             self.col_ids.iter().position(|&c| c == col)
         }
@@ -434,6 +475,124 @@ impl Default for RowChunk {
     }
 }
 
+/// Cached resolved active merges validated against axis epochs and `self.merges`.
+#[derive(Clone, Debug)]
+struct ActiveMergesCache {
+    rows_epoch: u64,
+    rows_len: u32,
+    cols_epoch: u64,
+    cols_len: u32,
+    source_merges: Vec<MergedRegion>,
+    active: Arc<[(MergedRegion, VisualRect)]>,
+}
+
+#[derive(Default)]
+struct ActiveMergesCacheSlot {
+    inner: RwLock<Option<Arc<ActiveMergesCache>>>,
+}
+
+impl Clone for ActiveMergesCacheSlot {
+    fn clone(&self) -> Self {
+        let snap = self.inner.read().ok().and_then(|g| g.clone());
+        Self {
+            inner: RwLock::new(snap),
+        }
+    }
+}
+
+impl fmt::Debug for ActiveMergesCacheSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ActiveMergesCacheSlot")
+    }
+}
+
+/// Borrowed single-row accessor fetched once per row (`O(1)` `row_slots` lookup amortized across
+/// all columns read on that row — used by viewport rendering and multi-column formula scans).
+#[derive(Clone, Copy)]
+pub struct RowView<'a> {
+    storage: Option<&'a RowStorage>,
+    cols: &'a AxisIndex<ColId>,
+    extras: &'a HashMap<(RowId, ColId), CellExtra>,
+    row: RowId,
+    row_has_extras: bool,
+}
+
+impl<'a> RowView<'a> {
+    /// Reads a combined [`CellView`] snapshot for `col` on this row without re-probing `row_slots`.
+    #[inline]
+    pub fn get_cell(&self, col: ColId) -> CellView {
+        let has_extra = self.row_has_extras && self.extras.contains_key(&(self.row, col));
+        match self.storage {
+            None | Some(RowStorage::Empty) => CellView {
+                value: CellValue::Empty,
+                formula: None,
+                style: StyleId::DEFAULT,
+                has_extra,
+            },
+            Some(RowStorage::DenseNumeric(dense)) => CellView {
+                value: dense
+                    .get_number(col, self.cols)
+                    .map_or(CellValue::Empty, CellValue::Number),
+                formula: None,
+                style: StyleId::DEFAULT,
+                has_extra,
+            },
+            Some(RowStorage::Sparse(sparse)) => match sparse.get(col) {
+                Some(c) => CellView {
+                    value: c.value.clone(),
+                    formula: c.formula(),
+                    style: c.style,
+                    has_extra,
+                },
+                None => CellView {
+                    value: CellValue::Empty,
+                    formula: None,
+                    style: StyleId::DEFAULT,
+                    has_extra,
+                },
+            },
+        }
+    }
+
+    /// Reads the scalar [`CellValue`] for `col` on this row without re-probing `row_slots`.
+    #[inline]
+    pub fn get_value(&self, col: ColId) -> CellValue {
+        match self.storage {
+            None | Some(RowStorage::Empty) => CellValue::Empty,
+            Some(RowStorage::DenseNumeric(dense)) => dense
+                .get_number(col, self.cols)
+                .map_or(CellValue::Empty, CellValue::Number),
+            Some(RowStorage::Sparse(sparse)) => sparse
+                .get(col)
+                .map_or(CellValue::Empty, |c| c.value.clone()),
+        }
+    }
+
+    /// Reads the optional [`FormulaId`] for `col` on this row.
+    #[inline]
+    pub fn get_formula(&self, col: ColId) -> Option<FormulaId> {
+        match self.storage {
+            Some(RowStorage::Sparse(sparse)) => sparse.get(col).and_then(CompactCell::formula),
+            _ => None,
+        }
+    }
+
+    /// Reads the optional [`CellExtra`] for `col` on this row (`O(1)` skip when row has no extras).
+    #[inline]
+    pub fn get_extra(&self, col: ColId) -> Option<&'a CellExtra> {
+        if !self.row_has_extras {
+            return None;
+        }
+        self.extras.get(&(self.row, col))
+    }
+
+    /// Returns `true` if this row has neither stored cells nor extras.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        !self.row_has_extras && matches!(self.storage, None | Some(RowStorage::Empty))
+    }
+}
+
 /// Worksheet store combining stable `RowId`/`ColId` axes, `64`-row sparse chunks,
 /// a `DenseNumericRow` fast-path, and full Excel worksheet metadata.
 #[derive(Clone, Debug)]
@@ -446,11 +605,16 @@ pub struct SheetStore {
     pub cols: AxisIndex<ColId>,
     pub frozen_rows: u32,
     pub frozen_cols: u32,
+    /// Whether ambient cell gridlines are shown (`true` by default).
+    pub show_gridlines: bool,
+    /// Whether formula cells render raw formula text (`=...`) instead of evaluated values (`false` by default).
+    pub show_formulas: bool,
     pub merges: Vec<MergedRegion>,
     pub conditional_formats: Vec<ConditionalFormatRule>,
     pub data_validations: Vec<DataValidationRule>,
     pub auto_filter: Option<AutoFilterState>,
     pub tables: Vec<TableDef>,
+    pub drawings: Vec<SheetDrawing>,
     pub page_setup: PageSetup,
     /// Preserved raw XML bytes of worksheet `<extLst>` for lossless `.xlsx` round-trip.
     pub raw_ext_lst: Option<Vec<u8>>,
@@ -460,8 +624,10 @@ pub struct SheetStore {
     next_slot: u32,
     chunks: Vec<Option<Box<RowChunk>>>,
     extras: HashMap<(RowId, ColId), CellExtra>,
-    extra_row_counts: HashMap<RowId, u32>,
+    extra_cols_by_row: HashMap<RowId, Vec<ColId>>,
     cached_col_span: Option<(u32, u64, Arc<[ColId]>)>,
+    active_merges_cache: ActiveMergesCacheSlot,
+    formula_clear_epoch: u64,
 }
 
 impl PartialEq for SheetStore {
@@ -474,11 +640,14 @@ impl PartialEq for SheetStore {
             && self.cols == other.cols
             && self.frozen_rows == other.frozen_rows
             && self.frozen_cols == other.frozen_cols
+            && self.show_gridlines == other.show_gridlines
+            && self.show_formulas == other.show_formulas
             && self.merges == other.merges
             && self.conditional_formats == other.conditional_formats
             && self.data_validations == other.data_validations
             && self.auto_filter == other.auto_filter
             && self.tables == other.tables
+            && self.drawings == other.drawings
             && self.page_setup == other.page_setup
             && self.raw_ext_lst == other.raw_ext_lst
             && self.iter_populated_cells() == other.iter_populated_cells()
@@ -507,11 +676,14 @@ impl SheetStore {
             cols: AxisIndex::new(DEFAULT_COL_WIDTH_PX),
             frozen_rows: 0,
             frozen_cols: 0,
+            show_gridlines: true,
+            show_formulas: false,
             merges: Vec::new(),
             conditional_formats: Vec::new(),
             data_validations: Vec::new(),
             auto_filter: None,
             tables: Vec::new(),
+            drawings: Vec::new(),
             page_setup: PageSetup::default(),
             raw_ext_lst: None,
             row_slots: HashMap::new(),
@@ -519,8 +691,10 @@ impl SheetStore {
             next_slot: 0,
             chunks: Vec::new(),
             extras: HashMap::new(),
-            extra_row_counts: HashMap::new(),
+            extra_cols_by_row: HashMap::new(),
             cached_col_span: None,
+            active_merges_cache: ActiveMergesCacheSlot::default(),
+            formula_clear_epoch: 1,
         }
     }
 
@@ -914,9 +1088,30 @@ impl SheetStore {
         }
     }
 
+    /// Monotonic counter incremented whenever an existing attached `Some(FormulaId)` is cleared
+    /// or replaced on this sheet (enables `CalcGraph::recalculate_dirty` to skip scanning all
+    /// workbook formulas on normal edits).
+    #[inline]
+    pub fn formula_clear_epoch(&self) -> u64 {
+        self.formula_clear_epoch
+    }
+
+    /// Fetches a single-row [`RowView`] accessor in `O(1)` so callers reading multiple columns
+    /// on the same row pay `row_slots.get(&row)` only once.
+    #[inline]
+    pub fn row_view(&self, row: RowId) -> RowView<'_> {
+        RowView {
+            storage: self.row_storage(row),
+            cols: &self.cols,
+            extras: &self.extras,
+            row,
+            row_has_extras: !self.extras.is_empty() && self.extra_cols_by_row.contains_key(&row),
+        }
+    }
+
     /// Reads a combined [`CellView`] snapshot of `(row, col)`.
     pub fn get_cell(&self, row: RowId, col: ColId) -> CellView {
-        let has_extra = self.extras.contains_key(&(row, col));
+        let has_extra = !self.extras.is_empty() && self.extras.contains_key(&(row, col));
         match self.row_storage(row) {
             None | Some(RowStorage::Empty) => CellView {
                 value: CellValue::Empty,
@@ -1069,11 +1264,18 @@ impl SheetStore {
         if formula.is_none() && !matches!(self.row_storage(row), Some(RowStorage::Sparse(_))) {
             return;
         }
+        let mut cleared_existing = false;
         self.mutate_sparse_row(row, |sparse| {
             let cell = sparse.upsert(col);
+            if cell.formula().is_some() && cell.formula() != formula {
+                cleared_existing = true;
+            }
             cell.set_formula(formula);
             sparse.remove_if_empty(col);
         });
+        if cleared_existing {
+            self.formula_clear_epoch = self.formula_clear_epoch.wrapping_add(1);
+        }
     }
 
     /// Sets the [`StyleId`] of `(row, col)`.
@@ -1106,27 +1308,42 @@ impl SheetStore {
             return;
         }
         if value.is_empty() && formula.is_none() && style.is_default() {
+            let mut cleared_existing = false;
             self.mutate_sparse_row(row, |sparse| {
+                if sparse.get(col).and_then(CompactCell::formula).is_some() {
+                    cleared_existing = true;
+                }
                 sparse.remove(col);
             });
+            if cleared_existing {
+                self.formula_clear_epoch = self.formula_clear_epoch.wrapping_add(1);
+            }
             return;
         }
+        let mut cleared_existing = false;
         self.mutate_sparse_row(row, |sparse| {
             let cell = sparse.upsert(col);
+            if cell.formula().is_some() && cell.formula() != formula {
+                cleared_existing = true;
+            }
             cell.value = value;
             cell.set_formula(formula);
             cell.style = style;
             sparse.remove_if_empty(col);
         });
+        if cleared_existing {
+            self.formula_clear_epoch = self.formula_clear_epoch.wrapping_add(1);
+        }
     }
 
     fn remove_extra_entry(&mut self, row: RowId, col: ColId) {
         if self.extras.remove(&(row, col)).is_some() {
-            if let Some(cnt) = self.extra_row_counts.get_mut(&row) {
-                if *cnt <= 1 {
-                    self.extra_row_counts.remove(&row);
-                } else {
-                    *cnt -= 1;
+            if let Some(cols) = self.extra_cols_by_row.get_mut(&row) {
+                if let Some(pos) = cols.iter().position(|&c| c == col) {
+                    cols.swap_remove(pos);
+                }
+                if cols.is_empty() {
+                    self.extra_cols_by_row.remove(&row);
                 }
             }
         }
@@ -1142,16 +1359,17 @@ impl SheetStore {
         if entry.is_empty() {
             self.extras.remove(&(row, col));
             if existed {
-                if let Some(cnt) = self.extra_row_counts.get_mut(&row) {
-                    if *cnt <= 1 {
-                        self.extra_row_counts.remove(&row);
-                    } else {
-                        *cnt -= 1;
+                if let Some(cols) = self.extra_cols_by_row.get_mut(&row) {
+                    if let Some(pos) = cols.iter().position(|&c| c == col) {
+                        cols.swap_remove(pos);
+                    }
+                    if cols.is_empty() {
+                        self.extra_cols_by_row.remove(&row);
                     }
                 }
             }
         } else if !existed {
-            *self.extra_row_counts.entry(row).or_insert(0) += 1;
+            self.extra_cols_by_row.entry(row).or_default().push(col);
         }
     }
 
@@ -1163,17 +1381,33 @@ impl SheetStore {
             return;
         }
         if self.row_storage(row).is_some() {
+            let mut cleared_existing = false;
             self.mutate_sparse_row(row, |sparse| {
+                if sparse.get(col).and_then(CompactCell::formula).is_some() {
+                    cleared_existing = true;
+                }
                 sparse.remove(col);
             });
+            if cleared_existing {
+                self.formula_clear_epoch = self.formula_clear_epoch.wrapping_add(1);
+            }
         }
     }
 
-    /// Clears all cell data and attachments stored on `row`.
+    /// Clears all cell data and attachments stored on `row` in `O(extras_on_row)`.
     pub fn clear_row_data(&mut self, row: RowId) {
+        let had_formula = matches!(
+            self.row_storage(row),
+            Some(RowStorage::Sparse(sp)) if sp.cells.iter().any(|(_, c)| c.formula().is_some())
+        );
         self.release_row_slot(row);
-        if self.extra_row_counts.remove(&row).is_some() {
-            self.extras.retain(|&(r, _), _| r != row);
+        if had_formula {
+            self.formula_clear_epoch = self.formula_clear_epoch.wrapping_add(1);
+        }
+        if let Some(cols) = self.extra_cols_by_row.remove(&row) {
+            for col in cols {
+                self.extras.remove(&(row, col));
+            }
         }
     }
 
@@ -1203,6 +1437,9 @@ impl SheetStore {
 
     #[inline]
     pub fn get_rich_text(&self, row: RowId, col: ColId) -> Option<&[RichTextRun]> {
+        if self.extras.is_empty() {
+            return None;
+        }
         self.extras.get(&(row, col))?.rich_text.as_deref()
     }
 
@@ -1215,6 +1452,9 @@ impl SheetStore {
 
     #[inline]
     pub fn get_comment(&self, row: RowId, col: ColId) -> Option<&CellComment> {
+        if self.extras.is_empty() {
+            return None;
+        }
         self.extras.get(&(row, col))?.comment.as_ref()
     }
 
@@ -1234,6 +1474,9 @@ impl SheetStore {
 
     #[inline]
     pub fn get_hyperlink(&self, row: RowId, col: ColId) -> Option<&Hyperlink> {
+        if self.extras.is_empty() {
+            return None;
+        }
         self.extras.get(&(row, col))?.hyperlink.as_ref()
     }
 
@@ -1246,6 +1489,9 @@ impl SheetStore {
 
     #[inline]
     pub fn has_checkbox(&self, row: RowId, col: ColId) -> bool {
+        if self.extras.is_empty() {
+            return false;
+        }
         self.extras
             .get(&(row, col))
             .is_some_and(|extra| extra.checkbox)
@@ -1253,6 +1499,9 @@ impl SheetStore {
 
     #[inline]
     pub fn get_extra(&self, row: RowId, col: ColId) -> Option<&CellExtra> {
+        if self.extras.is_empty() {
+            return None;
+        }
         self.extras.get(&(row, col))
     }
 
@@ -1296,6 +1545,9 @@ impl SheetStore {
             kept_rects.push(rect);
         }
         self.merges = kept;
+        if !removed.is_empty() {
+            self.invalidate_active_merges_cache();
+        }
         removed
     }
 
@@ -1306,8 +1558,39 @@ impl SheetStore {
             .is_some_and(|af| !af.column_filters.is_empty())
     }
 
-    /// Returns all currently valid, non-overlapping merged regions with their visual rectangles.
-    pub fn active_merges(&self) -> Vec<(MergedRegion, VisualRect)> {
+    /// Invalidates the cached resolved active merges list.
+    #[inline]
+    fn invalidate_active_merges_cache(&mut self) {
+        if let Ok(mut guard) = self.active_merges_cache.inner.write() {
+            *guard = None;
+        }
+    }
+
+    /// Returns all currently valid, non-overlapping merged regions with their visual rectangles,
+    /// served from an interior-mutable cache validated against axis epochs and `self.merges`
+    /// (`O(1)` when empty or cached, avoiding `O(M²)` pairwise checks on every 60 FPS frame).
+    pub fn active_merges_shared(&self) -> Arc<[(MergedRegion, VisualRect)]> {
+        if self.merges.is_empty() {
+            return Arc::from([]);
+        }
+        let rows_epoch = self.rows.layout_epoch();
+        let rows_len = self.rows.len();
+        let cols_epoch = self.cols.layout_epoch();
+        let cols_len = self.cols.len();
+
+        if let Ok(guard) = self.active_merges_cache.inner.read() {
+            if let Some(ref cached) = *guard {
+                if cached.rows_epoch == rows_epoch
+                    && cached.rows_len == rows_len
+                    && cached.cols_epoch == cols_epoch
+                    && cached.cols_len == cols_len
+                    && cached.source_merges == self.merges
+                {
+                    return Arc::clone(&cached.active);
+                }
+            }
+        }
+
         let mut out: Vec<(MergedRegion, VisualRect)> = Vec::with_capacity(self.merges.len());
         for &m in &self.merges {
             if let Some(rect) = m.resolve_visual(&self.rows, &self.cols) {
@@ -1316,7 +1599,23 @@ impl SheetStore {
                 }
             }
         }
-        out
+        let active: Arc<[(MergedRegion, VisualRect)]> = Arc::from(out);
+        if let Ok(mut guard) = self.active_merges_cache.inner.write() {
+            *guard = Some(Arc::new(ActiveMergesCache {
+                rows_epoch,
+                rows_len,
+                cols_epoch,
+                cols_len,
+                source_merges: self.merges.clone(),
+                active: Arc::clone(&active),
+            }));
+        }
+        active
+    }
+
+    /// Returns all currently valid, non-overlapping merged regions with their visual rectangles.
+    pub fn active_merges(&self) -> Vec<(MergedRegion, VisualRect)> {
+        self.active_merges_shared().to_vec()
     }
 
     /// Registers a [`MergedRegion`] (canonicalizing top-left / bottom-right order and pruning any
@@ -1331,14 +1630,18 @@ impl SheetStore {
             right_col: self.cols.id_at(rect.right_col).unwrap(),
         };
         self.merges.push(normalized);
+        self.invalidate_active_merges_cache();
         Ok(normalized)
     }
 
     /// Finds the active [`MergedRegion`] (and its [`VisualRect`]) covering `(row, col)`, if any.
     pub fn merge_covering(&self, row: RowId, col: ColId) -> Option<(MergedRegion, VisualRect)> {
+        if self.merges.is_empty() {
+            return None;
+        }
         let v_row = self.rows.index_of(row)?;
         let v_col = self.cols.index_of(col)?;
-        for (m, rect) in self.active_merges() {
+        for &(m, rect) in self.active_merges_shared().iter() {
             if rect.contains(v_row, v_col) {
                 return Some((m, rect));
             }
@@ -1362,6 +1665,9 @@ impl SheetStore {
                 true
             }
         });
+        if !removed.is_empty() {
+            self.invalidate_active_merges_cache();
+        }
         removed
     }
 
@@ -1413,6 +1719,7 @@ impl SheetStore {
         }
 
         self.merges = updated_merges;
+        self.invalidate_active_merges_cache();
         self.clear_row_data(row);
         self.page_setup.manual_row_breaks.retain(|&r| r != row);
         self.rows.remove_id(row)
@@ -1469,6 +1776,7 @@ impl SheetStore {
         }
 
         self.merges = updated_merges;
+        self.invalidate_active_merges_cache();
         self.clear_col_data(col);
         self.page_setup.manual_col_breaks.retain(|&c| c != col);
         self.cols.remove_id(col)
@@ -1628,7 +1936,7 @@ impl SheetStore {
     #[inline]
     pub fn has_row_data(&self, row: RowId) -> bool {
         self.rows.contains(row)
-            && (self.row_slots.contains_key(&row) || self.extra_row_counts.contains_key(&row))
+            && (self.row_slots.contains_key(&row) || self.extra_cols_by_row.contains_key(&row))
     }
 
     /// Total number of live rows on `self.rows` currently holding at least one populated cell or attachment
@@ -1639,12 +1947,65 @@ impl SheetStore {
             .keys()
             .filter(|&&r| self.rows.contains(r))
             .count();
-        for &r in self.extra_row_counts.keys() {
+        for &r in self.extra_cols_by_row.keys() {
             if !self.row_slots.contains_key(&r) && self.rows.contains(r) {
                 count += 1;
             }
         }
         count
+    }
+
+    /// Returns all live rows that hold stored cell data, extras, or custom row metrics, sorted by
+    /// ascending visual row index (`O(pop log pop)` on sparse sheets instead of scanning `1,048,576`
+    /// empty rows).
+    pub fn populated_or_custom_metric_rows(&self) -> Vec<(u32, RowId)> {
+        let approx_pop = self
+            .row_slots
+            .len()
+            .saturating_add(self.extra_cols_by_row.len())
+            .saturating_add(self.rows.custom_metric_count());
+        if approx_pop.saturating_mul(4) >= self.rows.len() as usize {
+            let mut out = Vec::with_capacity(approx_pop.min(self.rows.len() as usize));
+            for (v_row, rid) in self.rows.iter() {
+                let m = self.rows.metric_of(rid);
+                let has_metric = m.explicitly_sized || m.hidden || m.outline_level > 0;
+                if has_metric
+                    || self.row_slots.contains_key(&rid)
+                    || self.extra_cols_by_row.contains_key(&rid)
+                {
+                    out.push((v_row, rid));
+                }
+            }
+            return out;
+        }
+        let mut out: Vec<(u32, RowId)> = Vec::with_capacity(approx_pop);
+        for &rid in self.row_slots.keys() {
+            if let Some(vr) = self.rows.index_of(rid) {
+                out.push((vr, rid));
+            }
+        }
+        for &rid in self.extra_cols_by_row.keys() {
+            if !self.row_slots.contains_key(&rid) {
+                if let Some(vr) = self.rows.index_of(rid) {
+                    out.push((vr, rid));
+                }
+            }
+        }
+        if self.rows.custom_metric_count() > 0 {
+            for rid in self.rows.custom_metric_ids() {
+                if self.row_slots.contains_key(&rid) || self.extra_cols_by_row.contains_key(&rid) {
+                    continue;
+                }
+                if let Some(vr) = self.rows.index_of(rid) {
+                    let m = self.rows.metric_of(rid);
+                    if m.explicitly_sized || m.hidden || m.outline_level > 0 {
+                        out.push((vr, rid));
+                    }
+                }
+            }
+        }
+        out.sort_unstable_by_key(|&(vr, _)| vr);
+        out
     }
 
     /// Anchors `rect` on the rows and columns that are there now. A rectangle that reaches the last
@@ -1669,10 +2030,20 @@ impl SheetStore {
     /// Visits every populated cell inside `rect` in ascending visual `(visual_row, visual_col)` order
     /// (zero heap allocations when `<= 64` populated rows or dense linear scans; `O(pop log pop)` sparse
     /// fast-path on mega-ranges like `SUM(A:A)` across `1,048,576` rows so empty rows are skipped).
+    #[inline]
     pub fn for_each_cell_in_visual_rect<F>(&self, rect: VisualRect, mut f: F)
     where
         F: FnMut(u32, u32, RowId, ColId, CellView),
     {
+        self.for_each_cell_in_visual_rect_dyn(rect, &mut f);
+    }
+
+    #[inline(never)]
+    fn for_each_cell_in_visual_rect_dyn(
+        &self,
+        rect: VisualRect,
+        f: &mut dyn FnMut(u32, u32, RowId, ColId, CellView),
+    ) {
         if self.rows.is_empty() || self.cols.is_empty() {
             return;
         }
@@ -1685,7 +2056,7 @@ impl SheetStore {
         let pop_upper = self
             .row_slots
             .len()
-            .saturating_add(self.extra_row_counts.len());
+            .saturating_add(self.extra_cols_by_row.len());
         if pop_upper == 0 {
             return;
         }
@@ -1708,7 +2079,7 @@ impl SheetStore {
                     }
                 }
             }
-            for &rid in self.extra_row_counts.keys() {
+            for &rid in self.extra_cols_by_row.keys() {
                 if !self.row_slots.contains_key(&rid) {
                     if let Some(vr) = self.rows.index_of(rid) {
                         if vr >= r_start && vr <= r_end {
@@ -1720,7 +2091,7 @@ impl SheetStore {
             }
             hit_rows[..hit_len].sort_unstable_by_key(|&(vr, _)| vr);
             for &(vr, rid) in &hit_rows[..hit_len] {
-                self.emit_row_cells_in_col_window(vr, rid, c_start, c_end, &mut f);
+                self.emit_row_cells_in_col_window(vr, rid, c_start, c_end, f);
             }
             return;
         }
@@ -1736,7 +2107,7 @@ impl SheetStore {
                     }
                 }
             }
-            for &rid in self.extra_row_counts.keys() {
+            for &rid in self.extra_cols_by_row.keys() {
                 if !self.row_slots.contains_key(&rid) {
                     if let Some(vr) = self.rows.index_of(rid) {
                         if vr >= r_start && vr <= r_end {
@@ -1747,7 +2118,7 @@ impl SheetStore {
             }
             hit_rows.sort_unstable_by_key(|&(vr, _)| vr);
             for (vr, rid) in hit_rows {
-                self.emit_row_cells_in_col_window(vr, rid, c_start, c_end, &mut f);
+                self.emit_row_cells_in_col_window(vr, rid, c_start, c_end, f);
             }
             return;
         }
@@ -1755,24 +2126,22 @@ impl SheetStore {
         let row_slice = self.rows.as_slice();
         for v_row in r_start..=r_end {
             let rid = row_slice[v_row as usize];
-            if !self.row_slots.contains_key(&rid) && !self.extra_row_counts.contains_key(&rid) {
+            if !self.row_slots.contains_key(&rid) && !self.extra_cols_by_row.contains_key(&rid) {
                 continue;
             }
-            self.emit_row_cells_in_col_window(v_row, rid, c_start, c_end, &mut f);
+            self.emit_row_cells_in_col_window(v_row, rid, c_start, c_end, f);
         }
     }
 
-    fn emit_row_cells_in_col_window<F>(
+    fn emit_row_cells_in_col_window(
         &self,
         v_row: u32,
         rid: RowId,
         c_start: u32,
         c_end: u32,
-        f: &mut F,
-    ) where
-        F: FnMut(u32, u32, RowId, ColId, CellView),
-    {
-        let row_has_extras = self.extra_row_counts.contains_key(&rid);
+        f: &mut dyn FnMut(u32, u32, RowId, ColId, CellView),
+    ) {
+        let row_has_extras = self.extra_cols_by_row.contains_key(&rid);
         let col_span = (c_end - c_start + 1) as usize;
         let col_slice = self.cols.as_slice();
 
@@ -1969,6 +2338,7 @@ impl SheetStore {
     where
         F: FnMut(u32, ColId, CellView),
     {
+        let row_has_extras = !self.extras.is_empty() && self.extra_cols_by_row.contains_key(&row);
         match self.row_storage(row) {
             None | Some(RowStorage::Empty) => {}
             Some(RowStorage::DenseNumeric(dense)) => {
@@ -1982,7 +2352,8 @@ impl SheetStore {
                                     value: CellValue::Number(dense.values()[i]),
                                     formula: None,
                                     style: StyleId::DEFAULT,
-                                    has_extra: self.extras.contains_key(&(row, cid)),
+                                    has_extra: row_has_extras
+                                        && self.extras.contains_key(&(row, cid)),
                                 },
                             );
                         }
@@ -1999,7 +2370,8 @@ impl SheetStore {
                                 value: cell.value.clone(),
                                 formula: cell.formula(),
                                 style: cell.style,
-                                has_extra: self.extras.contains_key(&(row, cid)),
+                                has_extra: row_has_extras
+                                    && self.extras.contains_key(&(row, cid)),
                             },
                         );
                     }
@@ -2043,12 +2415,22 @@ impl SheetStore {
     }
 
     /// Visits every live cell holding non-default data (`value`, `formula`, `style`, or `extra`)
-    /// with zero intermediate `Vec` allocation.
+    /// with zero intermediate `Vec` allocation on dense sheets and `O(pop log pop)` on sparse sheets.
+    #[inline]
     pub fn for_each_populated_cell<F>(&self, mut f: F)
     where
         F: FnMut(u32, u32, RowId, ColId, CellView),
     {
-        for (v_row, rid) in self.rows.iter() {
+        self.for_each_populated_cell_dyn(&mut f);
+    }
+
+    #[inline(never)]
+    fn for_each_populated_cell_dyn(&self, f: &mut dyn FnMut(u32, u32, RowId, ColId, CellView)) {
+        let emit_row = |v_row: u32,
+                        rid: RowId,
+                        f: &mut dyn FnMut(u32, u32, RowId, ColId, CellView)| {
+            let row_has_extras =
+                !self.extras.is_empty() && self.extra_cols_by_row.contains_key(&rid);
             match self.row_storage(rid) {
                 None | Some(RowStorage::Empty) => {}
                 Some(RowStorage::DenseNumeric(dense)) => {
@@ -2064,7 +2446,8 @@ impl SheetStore {
                                         value: CellValue::Number(dense.values()[i]),
                                         formula: None,
                                         style: StyleId::DEFAULT,
-                                        has_extra: self.extras.contains_key(&(rid, cid)),
+                                        has_extra: row_has_extras
+                                            && self.extras.contains_key(&(rid, cid)),
                                     },
                                 );
                             }
@@ -2083,12 +2466,30 @@ impl SheetStore {
                                     value: cell.value.clone(),
                                     formula: cell.formula(),
                                     style: cell.style,
-                                    has_extra: self.extras.contains_key(&(rid, cid)),
+                                    has_extra: row_has_extras
+                                        && self.extras.contains_key(&(rid, cid)),
                                 },
                             );
                         }
                     }
                 }
+            }
+        };
+
+        if self.row_slots.len().saturating_mul(4) < self.rows.len() as usize {
+            let mut live_rows: Vec<(u32, RowId)> = Vec::with_capacity(self.row_slots.len());
+            for &rid in self.row_slots.keys() {
+                if let Some(v_row) = self.rows.index_of(rid) {
+                    live_rows.push((v_row, rid));
+                }
+            }
+            live_rows.sort_unstable_by_key(|&(vr, _)| vr);
+            for (v_row, rid) in live_rows {
+                emit_row(v_row, rid, f);
+            }
+        } else {
+            for (v_row, rid) in self.rows.iter() {
+                emit_row(v_row, rid, f);
             }
         }
         // Include cells that only carry extras (comment/hyperlink/checkbox) without value/style/formula,
@@ -2150,10 +2551,33 @@ impl SheetStore {
         let mut max_c = 0u32;
         let mut any = false;
 
-        for (v_row, rid) in self.rows.iter() {
-            match self.row_storage(rid) {
-                None | Some(RowStorage::Empty) => {}
-                Some(RowStorage::DenseNumeric(dense)) => {
+        let mut visit_row = |v_row: u32, rid: RowId| match self.row_storage(rid) {
+            None | Some(RowStorage::Empty) => {}
+            Some(RowStorage::DenseNumeric(dense)) => {
+                if dense.cols_epoch == self.cols.layout_epoch() && !dense.is_empty() {
+                    // O(words) first/last valid bit scan when cols_epoch matches!
+                    let mut first_off = None;
+                    let mut last_off = None;
+                    for (w_idx, &word) in dense.valid_bits.iter().enumerate() {
+                        if word != 0 {
+                            let lo = w_idx * 64 + word.trailing_zeros() as usize;
+                            let hi = w_idx * 64 + (63 - word.leading_zeros() as usize);
+                            if first_off.is_none() {
+                                first_off = Some(lo);
+                            }
+                            last_off = Some(hi);
+                        }
+                    }
+                    if let (Some(lo), Some(hi)) = (first_off, last_off) {
+                        let c_lo = dense.start_visual_col + lo as u32;
+                        let c_hi = dense.start_visual_col + hi as u32;
+                        min_r = min_r.min(v_row);
+                        max_r = max_r.max(v_row);
+                        min_c = min_c.min(c_lo);
+                        max_c = max_c.max(c_hi);
+                        any = true;
+                    }
+                } else {
                     for (i, &cid) in dense.col_ids().iter().enumerate() {
                         if dense.is_valid_at(i) {
                             if let Some(v_col) = self.cols.index_of(cid) {
@@ -2166,17 +2590,29 @@ impl SheetStore {
                         }
                     }
                 }
-                Some(RowStorage::Sparse(sparse)) => {
-                    for &(cid, _) in &sparse.cells {
-                        if let Some(v_col) = self.cols.index_of(cid) {
-                            min_r = min_r.min(v_row);
-                            max_r = max_r.max(v_row);
-                            min_c = min_c.min(v_col);
-                            max_c = max_c.max(v_col);
-                            any = true;
-                        }
+            }
+            Some(RowStorage::Sparse(sparse)) => {
+                for &(cid, _) in &sparse.cells {
+                    if let Some(v_col) = self.cols.index_of(cid) {
+                        min_r = min_r.min(v_row);
+                        max_r = max_r.max(v_row);
+                        min_c = min_c.min(v_col);
+                        max_c = max_c.max(v_col);
+                        any = true;
                     }
                 }
+            }
+        };
+
+        if self.row_slots.len().saturating_mul(4) < self.rows.len() as usize {
+            for &rid in self.row_slots.keys() {
+                if let Some(v_row) = self.rows.index_of(rid) {
+                    visit_row(v_row, rid);
+                }
+            }
+        } else {
+            for (v_row, rid) in self.rows.iter() {
+                visit_row(v_row, rid);
             }
         }
 
@@ -2190,12 +2626,14 @@ impl SheetStore {
             }
         }
 
-        for (_, rect) in self.active_merges() {
-            min_r = min_r.min(rect.top_row);
-            max_r = max_r.max(rect.bottom_row);
-            min_c = min_c.min(rect.left_col);
-            max_c = max_c.max(rect.right_col);
-            any = true;
+        if !self.merges.is_empty() {
+            for &(_, rect) in self.active_merges_shared().iter() {
+                min_r = min_r.min(rect.top_row);
+                max_r = max_r.max(rect.bottom_row);
+                min_c = min_c.min(rect.left_col);
+                max_c = max_c.max(rect.right_col);
+                any = true;
+            }
         }
 
         if any {

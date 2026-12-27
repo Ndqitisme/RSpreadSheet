@@ -272,6 +272,7 @@ fn parse_time_part(s: &str) -> Option<f64> {
 /// Supported formats (pinned independent of OS locale to prevent `TD6` ambiguity):
 /// 1. Vietnamese `dd/mm/yyyy` (also `d/m/yyyy`, e.g. `"25/12/2026"`, `"5/3/2026"`, `"29/02/1900"`, `"25/12/2026 14:30:00"`).
 /// 2. ISO-8601 `yyyy-mm-dd` (and `yyyy/mm/dd`, e.g. `"2026-12-25"`, `"2026-12-25T08:15:30"`, `"1900-02-29"`).
+/// 3. Chinese `yyyy年m月d日` (e.g. `"2026年12月25日"`, `"2026年5月3日 14:30:00"`).
 pub fn parse_date_input(text: &str, date1904: bool) -> Option<f64> {
     let trimmed = text.trim();
     if trimmed.is_empty() || trimmed.starts_with('=') {
@@ -301,7 +302,22 @@ pub fn parse_date_input(text: &str, date1904: bool) -> Option<f64> {
         None => 0.0,
     };
 
-    let (year, month, day) = if date_str.contains('/') {
+    let (year, month, day) = if date_str.contains('年') {
+        let (p0, after_y) = date_str.split_once('年')?;
+        let (p1, after_m) = after_y.split_once('月')?;
+        let p2 = after_m.strip_suffix('日').unwrap_or(after_m);
+        if p0.len() == 4
+            && (1..=2).contains(&p1.len())
+            && (1..=2).contains(&p2.len())
+            && p0.bytes().all(|b| b.is_ascii_digit())
+            && p1.bytes().all(|b| b.is_ascii_digit())
+            && p2.bytes().all(|b| b.is_ascii_digit())
+        {
+            (p0.parse().ok()?, p1.parse().ok()?, p2.parse().ok()?)
+        } else {
+            return None;
+        }
+    } else if date_str.contains('/') {
         let mut parts = date_str.split('/');
         let p0 = parts.next()?;
         let p1 = parts.next()?;

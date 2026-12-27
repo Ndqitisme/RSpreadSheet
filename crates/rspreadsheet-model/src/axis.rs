@@ -142,6 +142,9 @@ pub struct AxisIndex<Id: Copy + Eq + Hash> {
     /// Pure tail appends (`ensure_len`, `insert_at(len, ...)`) preserve existing indices `0..old_len`
     /// so `DenseNumericRow` fast-path column offsets remain valid without re-indexing.
     layout_epoch: u64,
+    /// Incremented on any length, order, default-size, or per-item metric change (used by spatial
+    /// indices to skip redundant Fenwick tree rebuilds on cell-only edits).
+    metric_epoch: u64,
 }
 
 impl<Id: Copy + Eq + Hash> PartialEq for AxisIndex<Id> {
@@ -167,6 +170,7 @@ impl<Id: Copy + Eq + Hash> AxisIndex<Id> {
             default_size_px,
             next_seq_by_peer: HashMap::new(),
             layout_epoch: 1,
+            metric_epoch: 1,
         }
     }
 
@@ -190,13 +194,22 @@ impl<Id: Copy + Eq + Hash> AxisIndex<Id> {
     /// adopts `new_default_px` in `O(1)`.
     #[inline]
     pub fn set_default_size_px(&mut self, new_default_px: u16) {
-        self.default_size_px = new_default_px;
+        if self.default_size_px != new_default_px {
+            self.default_size_px = new_default_px;
+            self.metric_epoch = self.metric_epoch.wrapping_add(1);
+        }
     }
 
     /// Monotonic counter incremented when any existing ID's visual index shifts.
     #[inline]
     pub fn layout_epoch(&self) -> u64 {
         self.layout_epoch
+    }
+
+    /// Monotonic counter incremented when axis length, order, default size, or any entry metric changes.
+    #[inline]
+    pub fn metric_epoch(&self) -> u64 {
+        self.metric_epoch
     }
 
     /// Returns the stable ID at `visual_idx` in `O(1)`.
@@ -253,6 +266,7 @@ impl<Id: Copy + Eq + Hash> AxisIndex<Id> {
         if shifted_existing {
             self.layout_epoch = self.layout_epoch.wrapping_add(1);
         }
+        self.metric_epoch = self.metric_epoch.wrapping_add(1);
     }
 
     /// Removes `id` from the axis, returning its former visual index if it was present.
@@ -265,6 +279,7 @@ impl<Id: Copy + Eq + Hash> AxisIndex<Id> {
             self.pos_of.insert(item, (idx_usize + offset) as u32);
         }
         self.layout_epoch = self.layout_epoch.wrapping_add(1);
+        self.metric_epoch = self.metric_epoch.wrapping_add(1);
         Some(idx)
     }
 
@@ -290,6 +305,7 @@ impl<Id: Copy + Eq + Hash> AxisIndex<Id> {
             self.pos_of.insert(item, (lo + offset) as u32);
         }
         self.layout_epoch = self.layout_epoch.wrapping_add(1);
+        self.metric_epoch = self.metric_epoch.wrapping_add(1);
         true
     }
 
@@ -317,7 +333,9 @@ impl<Id: Copy + Eq + Hash> AxisIndex<Id> {
     /// Sets the metric of `id`. Purely default metrics are pruned from the sparse map to save RAM.
     pub fn set_metric(&mut self, id: Id, metric: AxisMetric) {
         if metric.is_purely_default() {
-            self.metrics.remove(&id);
+            if self.metrics.remove(&id).is_some() {
+                self.metric_epoch = self.metric_epoch.wrapping_add(1);
+            }
         } else {
             let normalized = if metric.explicitly_sized {
                 metric
@@ -327,20 +345,30 @@ impl<Id: Copy + Eq + Hash> AxisIndex<Id> {
                     ..metric
                 }
             };
-            self.metrics.insert(id, normalized);
+            if self.metrics.insert(id, normalized) != Some(normalized) {
+                self.metric_epoch = self.metric_epoch.wrapping_add(1);
+            }
         }
     }
 
     /// Resets `id` back to the axis default metric (`explicitly_sized = false, hidden = false, outline_level = 0`).
     #[inline]
     pub fn reset_metric(&mut self, id: Id) {
-        self.metrics.remove(&id);
+        if self.metrics.remove(&id).is_some() {
+            self.metric_epoch = self.metric_epoch.wrapping_add(1);
+        }
     }
 
     /// Number of entries currently holding non-default metrics.
     #[inline]
     pub fn custom_metric_count(&self) -> usize {
         self.metrics.len()
+    }
+
+    /// Iterates over all IDs currently holding non-default metrics (in arbitrary order).
+    #[inline]
+    pub fn custom_metric_ids(&self) -> impl Iterator<Item = Id> + '_ {
+        self.metrics.keys().copied()
     }
 }
 
@@ -444,6 +472,7 @@ impl<Id: StableAxisId> AxisIndex<Id> {
         if shifted_existing {
             self.layout_epoch = self.layout_epoch.wrapping_add(1);
         }
+        self.metric_epoch = self.metric_epoch.wrapping_add(1);
         Ok(created)
     }
 
@@ -504,6 +533,7 @@ impl<Id: StableAxisId> AxisIndex<Id> {
             self.order.push(id);
             self.pos_of.insert(id, pos);
         }
+        self.metric_epoch = self.metric_epoch.wrapping_add(1);
         Ok(())
     }
 

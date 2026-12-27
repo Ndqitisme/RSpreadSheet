@@ -225,6 +225,12 @@ pub trait RuleFormulas {
         base: (u32, u32),
         at: (u32, u32),
     ) -> RuleValue;
+
+    /// Returns the display formula text (starting with `=`) for `formula_id`, used when
+    /// `SheetStore::show_formulas` is enabled.
+    fn formula_display(&self, _formula_id: rspreadsheet_model::FormulaId) -> Option<String> {
+        None
+    }
 }
 
 /// Sheet, position of the rule, nth formula of the rule, and cell.
@@ -233,11 +239,127 @@ type FormulaAt = (SheetId, usize, u8, u32, u32);
 /// Formula results kept between frames: far more than a screen shows.
 const MAX_CACHED_VALUES: usize = 100_000;
 
-/// What the rules of a workbook worked out about its cells. Replace it when a cell or rule changes.
+/// What the rules of a workbook worked out about its cells. Invalidate affected sheets when cells or rules change.
 #[derive(Default)]
 pub struct RuleCache {
     prepared: RefCell<HashMap<SheetId, Rc<Vec<PreparedCfRule>>>>,
     values: RefCell<HashMap<FormulaAt, RuleValue>>,
+    /// Sheets whose conditional format rules contain cross-sheet (`!`), volatile (`NOW`/`TODAY`/`RAND*`/
+    /// `INDIRECT`/`OFFSET`/`INFO`/`CELL`), or workbook defined-name formulas and must be invalidated
+    /// whenever any other sheet or clock changes.
+    cross_or_volatile: RefCell<HashSet<SheetId>>,
+}
+
+impl RuleCache {
+    /// Drops all cached conditional formatting state across every sheet.
+    pub fn clear(&self) {
+        self.prepared.borrow_mut().clear();
+        self.values.borrow_mut().clear();
+        self.cross_or_volatile.borrow_mut().clear();
+    }
+
+    /// Drops cached conditional formatting state for `sheet` (plus any sheet with cross-sheet or
+    /// volatile CF rules), keeping independent sheets warm.
+    pub fn invalidate_sheet(&self, sheet: SheetId) {
+        self.invalidate_sheets(std::iter::once(sheet));
+    }
+
+    /// Drops cached conditional formatting state for all sheets in `sheets` (plus any sheet with
+    /// cross-sheet or volatile CF rules).
+    pub fn invalidate_sheets<I: IntoIterator<Item = SheetId>>(&self, sheets: I) {
+        let mut prepared = self.prepared.borrow_mut();
+        let mut values = self.values.borrow_mut();
+        if prepared.is_empty() && values.is_empty() {
+            return;
+        }
+        let mut doomed: HashSet<SheetId> = sheets.into_iter().collect();
+        if doomed.is_empty() {
+            return;
+        }
+        {
+            let cv = self.cross_or_volatile.borrow();
+            doomed.extend(cv.iter().copied());
+        }
+        let mut removed_any = false;
+        for &sid in &doomed {
+            if prepared.remove(&sid).is_some() {
+                removed_any = true;
+            }
+        }
+        if !doomed.is_empty() {
+            let mut cv = self.cross_or_volatile.borrow_mut();
+            for &sid in &doomed {
+                cv.remove(&sid);
+            }
+        }
+        if !values.is_empty() && (removed_any || values.keys().any(|k| doomed.contains(&k.0))) {
+            values.retain(|k, _| !doomed.contains(&k.0));
+        }
+    }
+
+    /// Drops cached conditional formatting state only for sheets containing volatile/cross-sheet
+    /// formulas (e.g. `TODAY()`, `NOW()`, `RAND()`), leaving static sheets cached across clock ticks.
+    pub fn invalidate_volatile(&self) {
+        let cv_sheets: Vec<SheetId> = self.cross_or_volatile.borrow().iter().copied().collect();
+        if !cv_sheets.is_empty() {
+            self.invalidate_sheets(cv_sheets);
+        }
+    }
+
+    #[cfg(test)]
+    fn is_sheet_cached(&self, sheet: SheetId) -> bool {
+        self.prepared.borrow().contains_key(&sheet)
+    }
+}
+
+fn formula_is_cross_sheet_or_volatile(formula: &str, has_defined_names: bool) -> bool {
+    if formula.contains('!') || has_defined_names {
+        return true;
+    }
+    let upper = formula.to_ascii_uppercase();
+    for kw in [
+        "NOW(",
+        "TODAY(",
+        "RAND(",
+        "RANDBETWEEN(",
+        "RANDARRAY(",
+        "INDIRECT(",
+        "OFFSET(",
+        "INFO(",
+        "CELL(",
+    ] {
+        if upper.contains(kw) {
+            return true;
+        }
+    }
+    false
+}
+
+fn rules_are_cross_sheet_or_volatile(wb: &Workbook, rules: &[PreparedCfRule]) -> bool {
+    let has_names = !wb.defined_names.is_empty();
+    for rule in rules {
+        match &rule.kind {
+            PreparedRuleKind::Formula { formula, .. } => {
+                if formula_is_cross_sheet_or_volatile(formula, has_names) {
+                    return true;
+                }
+            }
+            PreparedRuleKind::CellValue { op1, op2, .. } => {
+                if let Operand::Formula(f) = op1 {
+                    if formula_is_cross_sheet_or_volatile(f, has_names) {
+                        return true;
+                    }
+                }
+                if let Some(Operand::Formula(f)) = op2 {
+                    if formula_is_cross_sheet_or_volatile(f, has_names) {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Lets rules use formulas and keep their results between frames.
@@ -350,19 +472,64 @@ pub struct SheetConditionalLookEvaluator<'a> {
     context: Option<RuleContext<'a>>,
 }
 
+fn cfvo_is_cross_sheet_or_volatile(cfvo: &CfValueObject, has_defined_names: bool) -> bool {
+    match cfvo {
+        CfValueObject::Formula(expr) => formula_is_cross_sheet_or_volatile(expr, has_defined_names),
+        _ => false,
+    }
+}
+
 impl<'a> SheetConditionalLookEvaluator<'a> {
     /// Builds a frame-scoped conditional formatting evaluator without mutating `wb` or `sheet`.
     /// Rules that need a formula evaluated apply only when there is a `context`.
     pub fn new(wb: &'a Workbook, sheet: &'a SheetStore, context: Option<RuleContext<'a>>) -> Self {
         let rules = match context {
             _ if sheet.conditional_formats.is_empty() => Rc::default(),
-            Some(context) => context
-                .cache
-                .prepared
-                .borrow_mut()
-                .entry(sheet.id)
-                .or_insert_with(|| Rc::new(prepare_rules(wb, sheet, Some(context.formulas))))
-                .clone(),
+            Some(context) => {
+                let mut prepared = context.cache.prepared.borrow_mut();
+                if let Some(existing) = prepared.get(&sheet.id) {
+                    Rc::clone(existing)
+                } else {
+                    let built = prepare_rules(wb, sheet, Some(context.formulas));
+                    let has_names = !wb.defined_names.is_empty();
+                    let is_cv = rules_are_cross_sheet_or_volatile(wb, &built)
+                        || sheet.conditional_formats.iter().any(|r| match &r.kind {
+                            ConditionalFormatKind::TimePeriod { .. } => true,
+                            ConditionalFormatKind::Formula { formula, .. } => {
+                                formula_is_cross_sheet_or_volatile(formula, has_names)
+                            }
+                            ConditionalFormatKind::CellValue {
+                                formula1, formula2, ..
+                            } => {
+                                formula_is_cross_sheet_or_volatile(formula1, has_names)
+                                    || formula2.as_deref().is_some_and(|f| {
+                                        formula_is_cross_sheet_or_volatile(f, has_names)
+                                    })
+                            }
+                            ConditionalFormatKind::ColorScale { min, mid, max } => {
+                                cfvo_is_cross_sheet_or_volatile(&min.0, has_names)
+                                    || mid.as_ref().is_some_and(|m| {
+                                        cfvo_is_cross_sheet_or_volatile(&m.0, has_names)
+                                    })
+                                    || cfvo_is_cross_sheet_or_volatile(&max.0, has_names)
+                            }
+                            ConditionalFormatKind::DataBar { min, max, .. } => {
+                                cfvo_is_cross_sheet_or_volatile(min, has_names)
+                                    || cfvo_is_cross_sheet_or_volatile(max, has_names)
+                            }
+                            ConditionalFormatKind::IconSet { thresholds, .. } => thresholds
+                                .iter()
+                                .any(|(t, _)| cfvo_is_cross_sheet_or_volatile(t, has_names)),
+                            _ => false,
+                        });
+                    if is_cv {
+                        context.cache.cross_or_volatile.borrow_mut().insert(sheet.id);
+                    }
+                    let rc = Rc::new(built);
+                    prepared.insert(sheet.id, Rc::clone(&rc));
+                    rc
+                }
+            }
             None => Rc::new(prepare_rules(wb, sheet, None)),
         };
         Self {
@@ -451,6 +618,47 @@ impl<'a> SheetConditionalLookEvaluator<'a> {
     pub fn is_empty(&self) -> bool {
         self.rules.is_empty()
     }
+
+    /// Fast-path conditional look evaluation reusing an already-fetched [`CellValue`] so callers
+    /// (such as `FrameEncoder`) avoid a duplicate `SheetStore::get_value_at` lookup per visible cell.
+    #[inline]
+    pub fn try_get_look_with_value(
+        &self,
+        visual_row: u32,
+        visual_col: u32,
+        cell_val: &CellValue,
+    ) -> Option<CellLook> {
+        if self.rules.is_empty() {
+            return None;
+        }
+        let mut acc: Option<CellLook> = None;
+
+        for (index, rule) in self.rules.iter().enumerate() {
+            if !rule
+                .rects
+                .iter()
+                .any(|r| r.contains(visual_row, visual_col))
+            {
+                continue;
+            }
+            let highlight = self.highlights(index, (visual_row, visual_col), cell_val);
+            let Some(step_look) = highlight
+                .map(dxf_to_cell_look)
+                .or_else(|| evaluate_scale(cell_val, &rule.kind))
+            else {
+                continue;
+            };
+            match &mut acc {
+                Some(existing) => existing.merge_lower_priority(&step_look),
+                None => acc = Some(step_look),
+            }
+            if rule.stop_if_true {
+                break;
+            }
+        }
+
+        acc
+    }
 }
 
 fn prepare_rules(
@@ -494,33 +702,7 @@ impl CellLookProvider for SheetConditionalLookEvaluator<'_> {
             return None;
         }
         let cell_val = self.sheet.get_value_at(visual_row, visual_col);
-        let mut acc: Option<CellLook> = None;
-
-        for (index, rule) in self.rules.iter().enumerate() {
-            if !rule
-                .rects
-                .iter()
-                .any(|r| r.contains(visual_row, visual_col))
-            {
-                continue;
-            }
-            let highlight = self.highlights(index, (visual_row, visual_col), &cell_val);
-            let Some(step_look) = highlight
-                .map(dxf_to_cell_look)
-                .or_else(|| evaluate_scale(&cell_val, &rule.kind))
-            else {
-                continue;
-            };
-            match &mut acc {
-                Some(existing) => existing.merge_lower_priority(&step_look),
-                None => acc = Some(step_look),
-            }
-            if rule.stop_if_true {
-                break;
-            }
-        }
-
-        acc
+        self.try_get_look_with_value(visual_row, visual_col, &cell_val)
     }
 }
 
@@ -1290,5 +1472,79 @@ fn matches_comparison(
             let inside = (first.is_ge() && second.is_le()) || (second.is_ge() && first.is_le());
             inside == matches!(operator, ComparisonOperator::Between)
         }
+    }
+}
+
+#[cfg(test)]
+mod rule_cache_tests {
+    use super::*;
+    use rspreadsheet_model::{RuleId, StableRange};
+
+    struct DummyFormulas;
+    impl RuleFormulas for DummyFormulas {
+        fn evaluate(
+            &self,
+            _sheet: SheetId,
+            _formula: &str,
+            _base: (u32, u32),
+            _at: (u32, u32),
+        ) -> RuleValue {
+            RuleValue::Bool(true)
+        }
+    }
+
+    #[test]
+    fn rule_cache_invalidates_per_sheet_and_cross_sheet_or_volatile() {
+        let mut wb = Workbook::new();
+        let s0 = SheetId(0);
+        let s1 = wb.add_sheet("Sheet2").unwrap();
+        let s2 = wb.add_sheet("Sheet3").unwrap();
+
+        for sid in [s0, s1, s2] {
+            let sh = wb.sheet_mut(sid).unwrap();
+            sh.ensure_grid_size(4, 4).unwrap();
+            let (r0, c0) = sh.cell_ids_at(0, 0).unwrap();
+            let (r2, c2) = sh.cell_ids_at(2, 2).unwrap();
+            let range = StableRange::new(r0, c0, r2, c2);
+            let kind = if sid == s2 {
+                ConditionalFormatKind::Formula {
+                    formula: "Sheet1!$A$1>0".to_string(),
+                    style: DxfStyle::default(),
+                }
+            } else {
+                ConditionalFormatKind::CellValue {
+                    operator: ComparisonOperator::GreaterThan,
+                    formula1: "10".to_string(),
+                    formula2: None,
+                    style: DxfStyle::default(),
+                }
+            };
+            sh.conditional_formats.push(ConditionalFormatRule {
+                id: RuleId(1),
+                ranges: vec![range],
+                priority: 1,
+                stop_if_true: false,
+                kind,
+            });
+        }
+
+        let cache = RuleCache::default();
+        let formulas = DummyFormulas;
+        let ctx = RuleContext {
+            formulas: &formulas,
+            cache: &cache,
+        };
+        let _ = SheetConditionalLookEvaluator::new(&wb, wb.sheet(s0).unwrap(), Some(ctx));
+        let _ = SheetConditionalLookEvaluator::new(&wb, wb.sheet(s1).unwrap(), Some(ctx));
+        let _ = SheetConditionalLookEvaluator::new(&wb, wb.sheet(s2).unwrap(), Some(ctx));
+        assert!(cache.is_sheet_cached(s0));
+        assert!(cache.is_sheet_cached(s1));
+        assert!(cache.is_sheet_cached(s2));
+
+        // Invalidating s0 must drop s0 AND cross-sheet s2, while keeping independent s1 warm!
+        cache.invalidate_sheet(s0);
+        assert!(!cache.is_sheet_cached(s0));
+        assert!(cache.is_sheet_cached(s1));
+        assert!(!cache.is_sheet_cached(s2));
     }
 }

@@ -5,12 +5,14 @@
 #![forbid(unsafe_code)]
 
 pub mod axis;
+pub mod drawing;
 pub mod features;
 pub mod formula_refs;
 pub mod ids;
 pub mod intern;
 pub mod sheet;
 pub mod style;
+pub mod utf8;
 pub mod value;
 pub mod workbook;
 
@@ -18,6 +20,11 @@ pub use axis::{
     AxisError, AxisIndex, AxisMetric, DEFAULT_COL_WIDTH_PX, DEFAULT_ROW_HEIGHT_PX,
     MIN_COL_WIDTH_PX, MIN_ROW_HEIGHT_PX, SHEET_COL_HEADER_HEIGHT_PX, SHEET_ROW_HEADER_WIDTH_PX,
     TABLE_COL_HEADER_HEIGHT_PX, TABLE_ROW_HEADER_WIDTH_PX,
+};
+pub use drawing::{
+    AnchorPoint, DrawingAnchor, DrawingEditAs, DrawingHAlign, DrawingKind, DrawingVAlign,
+    EMU_PER_PX, InitialAnchorCoords, MediaAsset, MediaId, MediaMime, MediaPayload, MediaStore,
+    SheetDrawing,
 };
 pub use features::{
     AutoFilterState, CellComment, CfValueObject, ColumnFilter, ColumnFilterKind, FilterCondition,
@@ -36,8 +43,8 @@ pub use ids::{
 };
 pub use intern::{StringInterner, StringInternerError};
 pub use sheet::{
-    CHUNK_ROWS, CellExtra, CellView, CompactCell, DenseNumericRow, GridBoundsError, SheetStore,
-    SheetVisibility,
+    CHUNK_ROWS, CellExtra, CellView, CompactCell, DenseNumericRow, GridBoundsError, RowView,
+    SheetStore, SheetVisibility,
 };
 pub use style::{
     BorderEdge, BorderStyle, CellBorders, CellStyle, HorizontalAlign, RichTextRun, StyleTable,

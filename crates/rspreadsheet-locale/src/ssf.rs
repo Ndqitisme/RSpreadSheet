@@ -8,7 +8,7 @@
 
 use std::fmt;
 
-use crate::culture::NumberCulture;
+use crate::culture::{LocaleId, NumberCulture};
 use crate::date::{max_serial_exclusive, serial_day_to_ymd_and_weekday};
 use crate::math::{excel_float_eq, round_15_significant};
 
@@ -76,6 +76,14 @@ pub const fn builtin_num_fmt_code(num_fmt_id: u16) -> Option<&'static str> {
         20 => Some("h:mm"),
         21 => Some("h:mm:ss"),
         22 => Some("dd/mm/yyyy h:mm"),
+        27 | 36 | 50 | 52 | 57 => Some("yyyy\"年\"m\"月\""),
+        28 | 29 | 51 | 53 | 54 | 58 => Some("m\"月\"d\"日\""),
+        30 => Some("m-d-yy"),
+        31 => Some("yyyy\"年\"m\"月\"d\"日\""),
+        32 => Some("h\"时\"mm\"分\""),
+        33 => Some("h\"时\"mm\"分\"ss\"秒\""),
+        34 | 55 => Some("AM/PM h\"时\"mm\"分\""),
+        35 | 56 => Some("AM/PM h\"时\"mm\"分\"ss\"秒\""),
         37 => Some("#,##0;(#,##0)"),
         38 => Some("#,##0;[Red](#,##0)"),
         39 => Some("#,##0.00;(#,##0.00)"),
@@ -87,6 +95,34 @@ pub const fn builtin_num_fmt_code(num_fmt_id: u16) -> Option<&'static str> {
         49 => Some("@"),
         _ => None,
     }
+}
+
+/// Maps ECMA-376 built-in `numFmtId` (`0..=58`) to locale-aware canonical SSF format strings.
+///
+/// Respects locale short date/datetime defaults (`vi-VN`: `dd/mm/yyyy`, `en-US`: `m/d/yyyy`,
+/// `zh-CN`: `yyyy/m/d`) while preserving all CJK built-in date/time IDs (`27..=36`, `50..=58`).
+pub const fn builtin_num_fmt_code_for_locale(
+    num_fmt_id: u16,
+    locale: LocaleId,
+) -> Option<&'static str> {
+    match (num_fmt_id, locale) {
+        (14, LocaleId::ZhCn) => Some("yyyy/m/d"),
+        (22, LocaleId::ZhCn) => Some("yyyy/m/d h:mm"),
+        (14, LocaleId::EnUs) => Some("m/d/yyyy"),
+        (22, LocaleId::EnUs) => Some("m/d/yyyy h:mm"),
+        _ => builtin_num_fmt_code(num_fmt_id),
+    }
+}
+
+/// Formats an `f64` value using the default [`NumberCulture`] for `locale`.
+pub fn format_excel_value_for_locale(
+    val: f64,
+    num_fmt_code: &str,
+    locale: LocaleId,
+    date1904: bool,
+) -> FormattedText {
+    let culture = locale.culture();
+    format_excel_value(val, num_fmt_code, &culture, date1904)
 }
 
 /// Returns `true` if `(num_fmt_id, num_fmt_code)` represents a date or time format.
@@ -144,7 +180,8 @@ pub fn format_excel_value(
         if clean_val < 0.0 {
             return FormattedText::with_color("########".to_string(), parsed.color_argb);
         }
-        let text = format_datetime_tokens(&parsed.tokens, clean_val, culture, date1904);
+        let text =
+            format_datetime_tokens(&parsed.tokens, clean_val, culture, parsed.locale, date1904);
         return FormattedText::with_color(text, parsed.color_argb);
     }
 
@@ -308,35 +345,39 @@ fn conds_cover_non_negative(conds: &[Option<SectionCond>]) -> bool {
 fn extract_section_condition(section: &str) -> Option<SectionCond> {
     let mut in_quotes = false;
     let mut escaped = false;
-    let bytes = section.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
+    let mut iter = section.char_indices();
+    while let Some((i, ch)) = iter.next() {
         if escaped {
             escaped = false;
-            i += 1;
             continue;
         }
-        match bytes[i] {
-            b'\\' | b'_' | b'*' if !in_quotes => {
+        match ch {
+            '\\' | '_' | '*' if !in_quotes => {
                 escaped = true;
-                i += 1;
             }
-            b'"' => {
+            '"' => {
                 in_quotes = !in_quotes;
-                i += 1;
             }
-            b'[' if !in_quotes => {
-                if let Some(end_rel) = section[i + 1..].find(']') {
-                    let inner = section[i + 1..i + 1 + end_rel].trim();
+            '[' if !in_quotes => {
+                let after_open = i + 1;
+                if let Some(end_rel) = section[after_open..].find(']') {
+                    let inner = section[after_open..after_open + end_rel].trim();
                     if let Some(cond) = parse_cond_expr(inner) {
                         return Some(cond);
                     }
-                    i += end_rel + 2;
+                    let skip_until = after_open + end_rel + 1;
+                    while let Some((next_idx, _)) = iter.clone().next() {
+                        if next_idx < skip_until {
+                            iter.next();
+                        } else {
+                            break;
+                        }
+                    }
                 } else {
                     break;
                 }
             }
-            _ => i += 1,
+            _ => {}
         }
     }
     None
@@ -429,6 +470,7 @@ enum SsfToken {
     MonthResolved(usize),
     MinuteResolved(usize),
     Day(String),
+    CjkWeekday(String),
     Hour(String),
     Second(String),
     ElapsedHours(usize),
@@ -443,7 +485,19 @@ enum SsfToken {
 
 struct ParsedSection {
     color_argb: Option<u32>,
+    locale: Option<LocaleId>,
     tokens: Vec<SsfToken>,
+}
+
+fn parse_excel_lcid(loc: &str) -> Option<LocaleId> {
+    let trimmed = loc.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(raw) = u32::from_str_radix(trimmed, 16) {
+        return LocaleId::from_lcid((raw & 0xFFFF) as u16);
+    }
+    LocaleId::from_locale_tag(trimmed)
 }
 
 fn parse_named_color(inner: &str) -> Option<u32> {
@@ -464,7 +518,12 @@ fn parse_named_color(inner: &str) -> Option<u32> {
         Some(0xFFFF_00FF)
     } else if t.eq_ignore_ascii_case("Cyan") {
         Some(0xFF00_FFFF)
-    } else if t.len() > 5 && t[..5].eq_ignore_ascii_case("Color") {
+    } else if t
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|head| head.eq_ignore_ascii_case(b"Color"))
+        && t.len() > 5
+    {
         let idx: u8 = t[5..].trim().parse().ok()?;
         match idx {
             1 => Some(0xFF00_0000),
@@ -525,6 +584,7 @@ fn push_quoted_literal_str(tokens: &mut Vec<SsfToken>, text: &str) {
 
 fn parse_section_tokens(section: &str) -> ParsedSection {
     let mut color_argb = None;
+    let mut locale = None;
     let mut tokens: Vec<SsfToken> = Vec::new();
     let chars: Vec<char> = section.chars().collect();
     let mut i = 0usize;
@@ -572,12 +632,17 @@ fn parse_section_tokens(section: &str) -> ParsedSection {
                 if let Some(c) = parse_named_color(inner_trim) {
                     color_argb = Some(c);
                 } else if let Some(rest) = inner_trim.strip_prefix('$') {
-                    // `[$₫-42a]` or `[$-409]`: currency symbol sits before `'-'` (if non-empty).
-                    let sym = match rest.split_once('-') {
-                        Some((currency, _locale)) => currency,
-                        None => rest,
+                    // `[$₫-42a]`, `[$-409]`, `[$-804]`, `[$¥-804]`: currency sits before `'-'`, LCID after.
+                    let (sym, lcid_part) = match rest.split_once('-') {
+                        Some((currency, loc)) => (currency, Some(loc)),
+                        None => (rest, None),
                     };
                     push_quoted_literal_str(&mut tokens, sym);
+                    if let Some(loc_str) = lcid_part {
+                        if let Some(parsed_loc) = parse_excel_lcid(loc_str) {
+                            locale = Some(parsed_loc);
+                        }
+                    }
                 } else if !inner_trim.is_empty()
                     && inner_trim.chars().all(|c| matches!(c, 'h' | 'H'))
                 {
@@ -616,6 +681,12 @@ fn parse_section_tokens(section: &str) -> ParsedSection {
                     short: true,
                 });
                 i += 3;
+            }
+            'A' | 'a' if count_run(&chars[i..], 'a', 'A') >= 3 => {
+                let n = count_run(&chars[i..], 'a', 'A');
+                let raw: String = chars[i..i + n].iter().collect();
+                tokens.push(SsfToken::CjkWeekday(raw));
+                i += n;
             }
             'E' | 'e' if i + 1 < chars.len() && matches!(chars[i + 1], '+' | '-') => {
                 tokens.push(SsfToken::Exponent {
@@ -691,7 +762,11 @@ fn parse_section_tokens(section: &str) -> ParsedSection {
         demote_datetime_tokens_to_literals(&mut tokens);
     }
 
-    ParsedSection { color_argb, tokens }
+    ParsedSection {
+        color_argb,
+        locale,
+        tokens,
+    }
 }
 
 fn demote_datetime_tokens_to_literals(tokens: &mut Vec<SsfToken>) {
@@ -701,6 +776,7 @@ fn demote_datetime_tokens_to_literals(tokens: &mut Vec<SsfToken>) {
             SsfToken::Year(raw)
             | SsfToken::MonthOrMinute(raw)
             | SsfToken::Day(raw)
+            | SsfToken::CjkWeekday(raw)
             | SsfToken::Hour(raw)
             | SsfToken::Second(raw)
             | SsfToken::AmPm { raw, .. } => push_literal_str(tokens, &raw),
@@ -746,6 +822,7 @@ fn section_is_datetime(tokens: &[SsfToken]) -> bool {
                 | SsfToken::MonthResolved(_)
                 | SsfToken::MinuteResolved(_)
                 | SsfToken::Day(_)
+                | SsfToken::CjkWeekday(_)
                 | SsfToken::Hour(_)
                 | SsfToken::Second(_)
                 | SsfToken::ElapsedHours(_)
@@ -802,6 +879,7 @@ fn resolve_month_vs_minute(tokens: &mut [SsfToken]) {
                 SsfToken::Second(_) | SsfToken::ElapsedSeconds(_) => Some(true),
                 SsfToken::Year(_)
                 | SsfToken::Day(_)
+                | SsfToken::CjkWeekday(_)
                 | SsfToken::Hour(_)
                 | SsfToken::ElapsedHours(_)
                 | SsfToken::ElapsedMinutes(_)
@@ -877,6 +955,37 @@ const WEEKDAY_FULL_EN: [&str; 7] = [
     "Saturday",
 ];
 
+const MONTH_ABBR_ZH: [&str; 12] = [
+    "1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月", "9月", "10月", "11月", "12月",
+];
+
+const MONTH_FULL_ZH: [&str; 12] = [
+    "一月",
+    "二月",
+    "三月",
+    "四月",
+    "五月",
+    "六月",
+    "七月",
+    "八月",
+    "九月",
+    "十月",
+    "十一月",
+    "十二月",
+];
+
+const WEEKDAY_ABBR_ZH: [&str; 7] = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+
+const WEEKDAY_FULL_ZH: [&str; 7] = [
+    "星期日",
+    "星期一",
+    "星期二",
+    "星期三",
+    "星期四",
+    "星期五",
+    "星期六",
+];
+
 fn max_subsecond_zeros(tokens: &[SsfToken]) -> usize {
     let mut max_zeros = 0usize;
     for idx in 1..tokens.len() {
@@ -904,8 +1013,10 @@ fn format_datetime_tokens(
     tokens: &[SsfToken],
     serial: f64,
     culture: &NumberCulture,
+    section_locale: Option<LocaleId>,
     date1904: bool,
 ) -> String {
+    let is_zh = matches!(section_locale.unwrap_or(culture.locale), LocaleId::ZhCn);
     if !serial.is_finite() || serial < 0.0 || serial >= max_serial_exclusive(date1904) {
         return "########".to_string();
     }
@@ -993,12 +1104,14 @@ fn format_datetime_tokens(
                 1 => out.push_str(&month.to_string()),
                 2 => out.push_str(&format!("{:02}", month)),
                 3 => {
-                    if let Some(name) = MONTH_ABBR_EN.get(month.saturating_sub(1) as usize) {
+                    let names = if is_zh { &MONTH_ABBR_ZH } else { &MONTH_ABBR_EN };
+                    if let Some(name) = names.get(month.saturating_sub(1) as usize) {
                         out.push_str(name);
                     }
                 }
                 _ => {
-                    if let Some(name) = MONTH_FULL_EN.get(month.saturating_sub(1) as usize) {
+                    let names = if is_zh { &MONTH_FULL_ZH } else { &MONTH_FULL_EN };
+                    if let Some(name) = names.get(month.saturating_sub(1) as usize) {
                         out.push_str(name);
                     }
                 }
@@ -1013,9 +1126,32 @@ fn format_datetime_tokens(
             SsfToken::Day(raw) => match raw.len() {
                 1 => out.push_str(&day.to_string()),
                 2 => out.push_str(&format!("{:02}", day)),
-                3 => out.push_str(WEEKDAY_ABBR_EN[weekday_sun0]),
-                _ => out.push_str(WEEKDAY_FULL_EN[weekday_sun0]),
+                3 => out.push_str(if is_zh {
+                    WEEKDAY_ABBR_ZH[weekday_sun0]
+                } else {
+                    WEEKDAY_ABBR_EN[weekday_sun0]
+                }),
+                _ => out.push_str(if is_zh {
+                    WEEKDAY_FULL_ZH[weekday_sun0]
+                } else {
+                    WEEKDAY_FULL_EN[weekday_sun0]
+                }),
             },
+            SsfToken::CjkWeekday(raw) => {
+                if raw.len() <= 3 {
+                    out.push_str(if is_zh {
+                        WEEKDAY_ABBR_ZH[weekday_sun0]
+                    } else {
+                        WEEKDAY_ABBR_EN[weekday_sun0]
+                    });
+                } else {
+                    out.push_str(if is_zh {
+                        WEEKDAY_FULL_ZH[weekday_sun0]
+                    } else {
+                        WEEKDAY_FULL_EN[weekday_sun0]
+                    });
+                }
+            }
             SsfToken::Hour(raw) => {
                 let h = if has_ampm {
                     match hour24 % 12 {
@@ -1051,15 +1187,19 @@ fn format_datetime_tokens(
             }
             SsfToken::AmPm { upper, short, .. } => {
                 let is_pm = hour24 >= 12;
-                let label = match (*upper, *short, is_pm) {
-                    (true, false, false) => "AM",
-                    (true, false, true) => "PM",
-                    (false, false, false) => "am",
-                    (false, false, true) => "pm",
-                    (true, true, false) => "A",
-                    (true, true, true) => "P",
-                    (false, true, false) => "a",
-                    (false, true, true) => "p",
+                let label = if is_zh {
+                    if is_pm { "下午" } else { "上午" }
+                } else {
+                    match (*upper, *short, is_pm) {
+                        (true, false, false) => "AM",
+                        (true, false, true) => "PM",
+                        (false, false, false) => "am",
+                        (false, false, true) => "pm",
+                        (true, true, false) => "A",
+                        (true, true, true) => "P",
+                        (false, true, false) => "a",
+                        (false, true, true) => "p",
+                    }
                 };
                 out.push_str(label);
             }

@@ -572,7 +572,7 @@ fn workbook_unicode_case_insensitive_sheets_names_and_unknown_parts() {
     // UnknownPartsStore preservation.
     wb.unknown_parts
         .raw_zip_entries
-        .insert("xl/vbaProject.bin".to_string(), vec![0xD0, 0xCF, 0x11, 0xE0]);
+        .insert("xl/vbaProject.bin".to_string(), vec![0xD0, 0xCF, 0x11, 0xE0].into());
     assert_eq!(wb.unknown_parts.raw_zip_entries.len(), 1);
 
     // Removing Sheet1 leaves `Kho Hàng` as last visible sheet; removing `Kho Hàng` is blocked.
@@ -1162,4 +1162,71 @@ fn n5_sparse_mega_range_500_rows_across_1m_exact_order_and_under_2ms() {
             "single-col 1M-row sparse scan took {best_col_ms:.3} ms (expected < 2.0 ms)"
         );
     }
+}
+
+#[test]
+fn round2_populated_or_custom_metric_rows_and_dense_contiguous_base() {
+    use rspreadsheet_model::{AxisMetric, EXCEL_MAX_ROWS};
+
+    let mut sheet = SheetStore::with_dimensions(SheetId(0), "SparseMetrics", EXCEL_MAX_ROWS, 8);
+    // Populate 5 scattered rows and set custom metrics on 2 OTHER empty rows.
+    for &vr in &[0u32, 500, 12_345, 500_000, 1_048_575] {
+        let (rid, cid) = sheet.cell_ids_at(vr, 0).unwrap();
+        sheet.set_value(rid, cid, CellValue::Number(vr as f64));
+    }
+    let m_row_1 = sheet.rows.id_at(42).unwrap();
+    sheet.rows.set_metric(m_row_1, AxisMetric::explicit(48));
+    let m_row_2 = sheet.rows.id_at(999_999).unwrap();
+    let mut hidden_m = AxisMetric::default_for(30);
+    hidden_m.hidden = true;
+    sheet.rows.set_metric(m_row_2, hidden_m);
+
+    let rows = sheet.populated_or_custom_metric_rows();
+    let visual_indices: Vec<u32> = rows.iter().map(|&(vr, _)| vr).collect();
+    assert_eq!(visual_indices, vec![0, 42, 500, 12_345, 500_000, 999_999, 1_048_575]);
+
+    // DenseNumericRow `contiguous_base` fast path stays valid across column insert & move.
+    let mut dense_sheet = SheetStore::with_dimensions(SheetId(1), "Dense", 4, 6);
+    let r0 = dense_sheet.rows.id_at(0).unwrap();
+    let col_ids_before: Vec<_> = (0..6u32).map(|c| dense_sheet.cols.id_at(c).unwrap()).collect();
+    dense_sheet
+        .try_bulk_load_row_numbers(r0, 0, &[10.0, 20.0, 30.0, 40.0, 50.0, 60.0])
+        .unwrap();
+    let dense_ref = dense_sheet.dense_numeric_row(r0).unwrap();
+    assert_eq!(dense_ref.contiguous_base(), Some(col_ids_before[0].0));
+
+    // Mid-insert a new column (bumping `cols.layout_epoch()`) and move col 4 -> col 1.
+    dense_sheet.cols.insert_at(2, 1, 7);
+    assert!(dense_sheet.cols.move_id(col_ids_before[4], 1));
+    for (i, &cid) in col_ids_before.iter().enumerate() {
+        assert_eq!(
+            dense_sheet.get_value(r0, cid),
+            CellValue::Number(((i + 1) * 10) as f64)
+        );
+    }
+    // In-place update after epoch bump still hits contiguous_base fast path accurately.
+    dense_sheet.set_value(r0, col_ids_before[3], CellValue::Number(444.0));
+    assert_eq!(
+        dense_sheet.get_value(r0, col_ids_before[3]),
+        CellValue::Number(444.0)
+    );
+}
+
+#[test]
+fn sheet_view_flags_default_and_equality() {
+    let mut a = SheetStore::new(SheetId(0), "Flags");
+    let mut b = SheetStore::new(SheetId(0), "Flags");
+    assert!(a.show_gridlines);
+    assert!(!a.show_formulas);
+    assert_eq!(a, b);
+
+    a.show_gridlines = false;
+    assert_ne!(a, b);
+    b.show_gridlines = false;
+    assert_eq!(a, b);
+
+    a.show_formulas = true;
+    assert_ne!(a, b);
+    b.show_formulas = true;
+    assert_eq!(a, b);
 }

@@ -1,9 +1,10 @@
 use std::cmp::Ordering;
 
 use rspreadsheet_locale::{
-    CellFormatKind, NumberCulture, builtin_num_fmt_code, excel_float_cmp, excel_float_eq,
-    excel_snap_add, excel_snap_sub, format_excel_text, format_excel_value, is_date_num_fmt,
-    parse_date_input, round_15_significant, serial_to_ymdhms, ymd_to_serial, ymdhms_to_serial,
+    CellFormatKind, LocaleId, NumberCulture, builtin_num_fmt_code, builtin_num_fmt_code_for_locale,
+    excel_float_cmp, excel_float_eq, excel_snap_add, excel_snap_sub, format_excel_text,
+    format_excel_value, format_excel_value_for_locale, is_date_num_fmt, parse_date_input,
+    round_15_significant, serial_to_ymdhms, ymd_to_serial, ymdhms_to_serial,
 };
 
 #[test]
@@ -739,5 +740,159 @@ fn ssf_r2_2_zero_placeholder_excluded_from_datetime() {
     assert_eq!(
         format_excel_value(60.0, "dd/mm/yyyy \"0\"", vi, false).text,
         "29/02/1900 0"
+    );
+}
+
+#[test]
+fn zh_cn_locale_profile_dates_lcid_and_utf8_safety() {
+    // Default locale remains `vi-VN`.
+    assert_eq!(LocaleId::default(), LocaleId::ViVn);
+    assert_eq!(LocaleId::ViVn.tag(), "vi-VN");
+    assert_eq!(LocaleId::EnUs.tag(), "en-US");
+    assert_eq!(LocaleId::ZhCn.tag(), "zh-CN");
+
+    assert_eq!(LocaleId::from_locale_tag("zh-CN"), Some(LocaleId::ZhCn));
+    assert_eq!(LocaleId::from_locale_tag("zh-Hans"), Some(LocaleId::ZhCn));
+    assert_eq!(LocaleId::from_locale_tag("zh"), Some(LocaleId::ZhCn));
+    assert_eq!(LocaleId::from_locale_tag("vi-VN"), Some(LocaleId::ViVn));
+    assert_eq!(LocaleId::from_locale_tag("en-US"), Some(LocaleId::EnUs));
+    assert_eq!(LocaleId::from_locale_tag("中文"), None);
+    assert_eq!(LocaleId::from_locale_tag_lossy("zh-CN"), LocaleId::ZhCn);
+    assert_eq!(LocaleId::from_locale_tag_lossy(""), LocaleId::ViVn);
+
+    let zh = &NumberCulture::ZH_CN;
+    assert_eq!(NumberCulture::from_locale_id("zh-CN"), *zh);
+    assert_eq!(zh.decimal_sep, '.');
+    assert_eq!(zh.group_sep, ',');
+    assert_eq!(zh.list_sep, ',');
+    assert_eq!(zh.locale, LocaleId::ZhCn);
+    assert_eq!(LocaleId::ZhCn.currency_symbol(), "¥");
+    assert_eq!(LocaleId::ZhCn.short_date_format(), "yyyy/m/d");
+    assert_eq!(LocaleId::ZhCn.lcid(), 0x0804);
+    assert_eq!(LocaleId::from_lcid(0x0804), Some(LocaleId::ZhCn));
+
+    // Locale-aware built-in short dates & CJK built-in numFmtIds.
+    assert_eq!(
+        builtin_num_fmt_code_for_locale(14, LocaleId::ViVn),
+        Some("dd/mm/yyyy")
+    );
+    assert_eq!(
+        builtin_num_fmt_code_for_locale(14, LocaleId::EnUs),
+        Some("m/d/yyyy")
+    );
+    assert_eq!(
+        builtin_num_fmt_code_for_locale(14, LocaleId::ZhCn),
+        Some("yyyy/m/d")
+    );
+    assert_eq!(
+        builtin_num_fmt_code_for_locale(22, LocaleId::ZhCn),
+        Some("yyyy/m/d h:mm")
+    );
+    assert_eq!(
+        builtin_num_fmt_code(31),
+        Some("yyyy\"年\"m\"月\"d\"日\"")
+    );
+
+    // 2026-12-25 14:05:09 is Friday.
+    let dt = ymdhms_to_serial(2026, 12, 25, 14, 5, 9, false).unwrap();
+    let may3 = ymdhms_to_serial(2026, 5, 3, 8, 5, 0, false).unwrap();
+
+    // Quoted & unquoted Chinese date strings + `[$-804]` LCID works EVEN under `vi-VN` host culture!
+    let vi = &NumberCulture::VI_VN_PINNED;
+    assert_eq!(
+        format_excel_value(dt, "yyyy\"年\"m\"月\"d\"日\"", vi, false).text,
+        "2026年12月25日"
+    );
+    assert_eq!(
+        format_excel_value(may3, "yyyy年m月d日", vi, false).text,
+        "2026年5月3日"
+    );
+    assert_eq!(
+        format_excel_value(may3, "[$-804]yyyy\"年\"m\"月\"d\"日\"", vi, false).text,
+        "2026年5月3日"
+    );
+    assert_eq!(
+        format_excel_value(may3, "[$-804]yyyy/m/d", vi, false).text,
+        "2026/5/3"
+    );
+    assert_eq!(
+        format_excel_value(dt, "[$-804]dddd", vi, false).text,
+        "星期五"
+    );
+    assert_eq!(
+        format_excel_value(dt, "[$-0804]ddd", vi, false).text,
+        "周五"
+    );
+    assert_eq!(
+        format_excel_value(dt, "[$-20804]aaaa", vi, false).text,
+        "星期五"
+    );
+    assert_eq!(
+        format_excel_value(dt, "[$-804]aaa", vi, false).text,
+        "周五"
+    );
+    assert_eq!(
+        format_excel_value(dt, "[$-804]mmm", vi, false).text,
+        "12月"
+    );
+    assert_eq!(
+        format_excel_value(dt, "[$-804]mmmm", vi, false).text,
+        "十二月"
+    );
+    assert_eq!(
+        format_excel_value(dt, "[$-804]h:mm AM/PM", vi, false).text,
+        "2:05 下午"
+    );
+    assert_eq!(
+        format_excel_value(may3, "[$-804]h:mm AM/PM", vi, false).text,
+        "8:05 上午"
+    );
+    assert_eq!(
+        format_excel_value(1234.5, "[$¥-804]#,##0.00", zh, false).text,
+        "¥1,234.50"
+    );
+    // Formatting with `LocaleId::ZhCn` without explicit `[$-804]` uses Chinese month/weekday names.
+    assert_eq!(
+        format_excel_value_for_locale(dt, "yyyy\"年\"m\"月\"d\"日\" dddd", LocaleId::ZhCn, false)
+            .text,
+        "2026年12月25日 星期五"
+    );
+    assert_eq!(
+        format_excel_value_for_locale(may3, "mmmm", LocaleId::ZhCn, false).text,
+        "五月"
+    );
+    // Chinese date input parsing.
+    assert_eq!(parse_date_input("2026年12月25日", false), Some(46_381.0));
+    assert_eq!(
+        parse_date_input("2026年12月25日 12:00:00", false),
+        Some(46_381.5)
+    );
+
+    // Adversarial UTF-8 safety in `ssf.rs` (`parse_named_color` byte-slice regression around byte 5!).
+    // Each of these brackets has byte length > 5 with a multi-byte char crossing byte index 5;
+    // the old `t[..5].eq_ignore_ascii_case("Color")` panicked here!
+    for fmt in [
+        "[中文]0.00",
+        "[中文颜色]#,##0",
+        "[ĐỏĐậm]0",
+        "[📊🚀]#,##0.00",
+        "[a中文]0",
+        "[ab中文]0",
+        "[abc中文]0",
+        "[abcd中文]0",
+        "[Color3]#,##0",
+        "[Color中文]0",
+        "\\年[>=10]#,##0;0",
+        "\"Đơn hàng 标签\" #,##0",
+    ] {
+        let out = format_excel_value(42.5, fmt, zh, false);
+        assert!(
+            !out.text.is_empty(),
+            "format {fmt:?} must format cleanly without UTF-8 panic"
+        );
+    }
+    assert_eq!(
+        format_excel_value(12.0, "[Color3]0", zh, false).color_argb,
+        Some(0xFFFF_0000)
     );
 }
