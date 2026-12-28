@@ -391,9 +391,9 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
   saveWarningLead:
     'Tệp này có thành phần mà RSpreadsheet chưa lưu lại được. Ghi đè lên tệp gốc sẽ làm mất các mục sau:',
   saveWarningSheetProtection:
-    'Bảo vệ trang tính ({0} trang tính: {1}) — khóa bảo vệ sẽ bị gỡ bỏ',
+    'Bảo vệ trang tính ({0} trang tính: {1}) — được giữ nguyên khi lưu .xlsx nhưng chưa khóa nhập liệu khi chỉnh sửa',
   saveWarningExternalFormulas:
-    'Công thức tham chiếu tệp ngoài ({0} công thức trên {1}) — sẽ chuyển thành giá trị tĩnh',
+    'Công thức tham chiếu tệp ngoài ({0} công thức trên {1}) — được giữ nguyên công thức khi lưu .xlsx; kiểm tra lại giá trị lưu đệm trong Excel',
   saveWarningControls:
     'Điều khiển biểu mẫu / ActiveX ({0} điều khiển trên {1}) — sẽ bị xóa',
   saveWarningOleObjects:
@@ -597,9 +597,9 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
   saveWarningLead:
     'This workbook contains features that RSpreadsheet does not preserve when saving. Overwriting the original file will lose:',
   saveWarningSheetProtection:
-    'Sheet protection ({0} sheet(s): {1}) — protection locks will be removed',
+    'Sheet protection ({0} sheet(s): {1}) — preserved on .xlsx save, not enforced during editing',
   saveWarningExternalFormulas:
-    'External workbook formulas ({0} formula(s) on {1}) — will be converted to static values',
+    'External workbook formulas ({0} formula(s) on {1}) — preserved on .xlsx save; verify cached values in Excel',
   saveWarningControls:
     'Form / ActiveX controls ({0} control(s) on {1}) — will be removed',
   saveWarningOleObjects:
@@ -803,9 +803,9 @@ export const ZH_CN_MESSAGES: ChromeMessages = Object.freeze({
   saveWarningLead:
     '此工作簿包含 RSpreadsheet 保存时无法保留的内容。覆盖原文件将丢失以下内容：',
   saveWarningSheetProtection:
-    '工作表保护（{0} 个工作表：{1}）——保护锁定将被移除',
+    '工作表保护（{0} 个工作表：{1}）——保存为 .xlsx 时将保留，但编辑时不会强制锁定',
   saveWarningExternalFormulas:
-    '外部工作簿公式（{0} 个公式，位于 {1}）——将转为静态值',
+    '外部工作簿公式（{0} 个公式，位于 {1}）——保存为 .xlsx 时将保留原公式；请在 Excel 中核对缓存值',
   saveWarningControls:
     '表单 / ActiveX 控件（{0} 个控件，位于 {1}）——将被移除',
   saveWarningOleObjects:

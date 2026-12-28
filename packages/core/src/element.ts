@@ -36,6 +36,7 @@ import {
   type SyncSessionConfig,
   type UiSlotActionContext,
 } from '@rspreadsheet/plugin-sdk';
+import { localizeWasmEngineErrorMessage } from './engine-errors.js';
 import {
   formatNumberForLocale,
   type ClipboardSerializedPayload,
@@ -2604,185 +2605,9 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     return detail === fallbackGuidance ? detail : `${fallbackGuidance} (${detail})`;
   }
 
-  /** Engine messages read `[CODE] Vietnamese / English`, and WorkbookError details may be English. */
+  /** Translates structured `[WASM_*]` engine diagnostics into `vi-VN`, `en-US`, or `zh-CN`. */
   private localizeEngineMessage(message: string): string {
-    const parts = /^\[([A-Z0-9_]+)\] (.+?) \/ (.+)$/s.exec(message);
-    const code = parts?.[1] ?? '';
-    const viPart = parts?.[2] ?? message;
-    const enPart = parts?.[3] ?? message;
-
-    const translateWorkbookDetailsZh = (text: string): string =>
-      text
-        .replace(
-          /worksheet name contains forbidden character ('[^']*'|"[^"]*"|\S+)/gi,
-          '工作表名称包含非法字符 $1',
-        )
-        .replace(/worksheet name cannot be empty/gi, '工作表名称不能为空')
-        .replace(
-          /worksheet name length \((\d+) UTF-16 units\) exceeds maximum of (\d+)/gi,
-          '工作表名称长度为 $1 个字符，超过最大限制 $2 个字符',
-        )
-        .replace(
-          /worksheet name cannot start or end with an apostrophe/gi,
-          "工作表名称不能以单引号 (') 开头或结尾",
-        )
-        .replace(/duplicate worksheet name:\s*("[^"]*"|'[^']*'|\S+)/gi, '工作表名称重复：$1')
-        .replace(/cannot remove the last visible worksheet/gi, '无法删除最后一个可见工作表')
-        .replace(
-          /workbook exceeded maximum capacity of 65,536 worksheets/gi,
-          '工作簿已超过 65,536 个工作表的上限',
-        )
-        .replace(/worksheet SheetId\((\d+)\) not found/gi, '未找到工作表 #$1')
-        .replace(/workbook is password-protected.*$/gi, '工作簿受密码保护，请先在 Excel 中取消加密')
-        .replace(/invalid zip archive|corrupt.*zip|end of central directory/gi, '压缩包已损坏或不是有效的 Excel 文件')
-        .replace(/empty input/gi, '文件内容为空');
-
-    if (this.isChinese && code) {
-      switch (code) {
-        case 'WASM_EMPTY_INPUT':
-          return '输入文件为空（0 字节），请选择有效的 .xlsx 或 .csv 文件。';
-        case 'WASM_INPUT_TOO_LARGE': {
-          const m = /\((\d+)\s*bytes?\).*\((\d+)\s*bytes?\)/i.exec(enPart);
-          if (m) {
-            const actualMib = (Number(m[1]) / (1024 * 1024)).toFixed(1);
-            const maxMib = String(Math.max(1, Math.round(Number(m[2]) / (1024 * 1024))));
-            return `文件过大（${actualMib} MiB），超出最大安全限制（${maxMib} MiB）。请拆分工作簿或删除未使用的工作表/行后重试。`;
-          }
-          return '文件过大，超出安全内存上限（128 MiB）。请拆分工作簿后重试。';
-        }
-        case 'WASM_DECOMPRESSION_LIMIT': {
-          const m = /\((\d+)\s*MiB\)/i.exec(enPart);
-          const maxMib = m?.[1] ?? '1536';
-          return `解压后的数据超出安全上限（${maxMib} MiB）。请拆分工作簿或删除未使用的工作表/空行后重新打开。`;
-        }
-        case 'WASM_LEGACY_XLS':
-          return '检测到旧版 Excel .xls 文件（OLE2 BIFF8），需要通过旧版 .xls 转换模块加载。';
-        case 'WASM_ENCRYPTED':
-          return '工作簿受密码保护或已加密，请先在 Excel 中取消密码保护后再打开。';
-        case 'WASM_SHEET_OUT_OF_RANGE': {
-          const m = /Sheet index (\d+) is out of range \(0\.\.(\d+)\)/i.exec(enPart);
-          return m
-            ? `工作表索引 ${m[1]} 超出有效范围（0..${m[2]}）。`
-            : '工作表索引超出有效范围。';
-        }
-        case 'WASM_CELL_OUT_OF_BOUNDS': {
-          const m = /Cell \((\d+),\s*(\d+)\)/i.exec(enPart);
-          return m
-            ? `单元格坐标（${m[1]}, ${m[2]}）超出 Excel 网格上限（1,048,576 行 × 16,384 列）。`
-            : '单元格坐标或区域超出 Excel 网格上限（1,048,576 行 × 16,384 列）。';
-        }
-        case 'WASM_SORT_MERGED_CELLS':
-          return '排序区域中的合并单元格大小不一致；请先取消合并后再重新排序。';
-        case 'WASM_MERGED_CELLS':
-          return '所选区域包含合并单元格；请先取消合并后再重试。';
-        case 'WASM_FILTER_COUNT':
-          return '请输入大于或等于 1 的数量。';
-        case 'WASM_TOO_MANY_GROUPS':
-          return '分组列产生的分类汇总过多。请先按此列排序，然后重新执行命令。';
-        case 'WASM_FILTER_VALUE':
-          return '请输入有效的数字或日期以筛选此列。';
-        case 'WASM_INVALID_RULE_VALUE': {
-          const m = /[“"]([^”"]+)[”"]/.exec(enPart);
-          return m
-            ? `值“${m[1]}”无效；请输入数字、日期或以 = 开头的公式。`
-            : '输入的值无效；请输入数字、日期或以 = 开头的公式。';
-        }
-        case 'WASM_LIST_ITEM_COMMA': {
-          const m = /[“"]([^”"]+)[”"]/.exec(enPart);
-          return m
-            ? `列表项“${m[1]}”包含逗号；请先将列表输入到单元格中，再引用该单元格区域作为来源。`
-            : '列表项包含逗号；请先将列表输入到单元格中，再引用该区域作为来源。';
-        }
-        case 'WASM_LIST_TOO_LONG':
-          return '下拉列表超过 255 个字符上限；请先将列表输入到单元格中，再选择该区域作为来源。';
-        case 'WASM_INVALID_NAME': {
-          const m = /[“"]([^”"]+)[”"]/.exec(enPart);
-          return m
-            ? `名称“${m[1]}”无效；名称必须以字母开头，仅可使用字母、数字、下划线或点号，且不能与单元格地址冲突。`
-            : '名称无效；名称必须以字母开头，仅可使用字母、数字、下划线或点号，且不能与单元格地址冲突。';
-        }
-        case 'WASM_INVALID_RULE': {
-          const m = /\((.+)\)\.?$/.exec(enPart);
-          return m ? `规则配置无效（${translateWorkbookDetailsZh(m[1]!)}）。` : '规则配置无效。';
-        }
-        case 'WASM_LAST_VISIBLE_SHEET':
-          return '工作簿至少需要保留一个可见工作表；请先取消隐藏其他工作表，再隐藏当前工作表。';
-        case 'WASM_PASTE_DOES_NOT_FIT':
-          return '粘贴区域超出工作表最后一行或最后一列；请选择其他起始单元格后重新粘贴。';
-        case 'WASM_CUT_CELLS_GONE':
-          return '已剪切的单元格已不存在于工作簿中；请重新剪切后再粘贴。';
-        case 'WASM_SERIES_START':
-          return '所选区域的第一个单元格必须包含数字或日期；请先输入起始值，再执行序列填充。';
-        case 'WASM_SERIES_STOP':
-          return '所选区域未指定终止边界；请输入与步长方向一致的终止值后重试。';
-        case 'WASM_SERIES_NUMBER':
-          return '步长和终止值必须为数字或日期；请修改后重新填充序列。';
-        case 'WASM_FORMULA_ERROR': {
-          const m = /at byte (\d+):\s*(.+?)\.?$/i.exec(enPart);
-          return m ? `公式语法错误（位置 ${m[1]}）：${m[2]}。` : '公式语法错误，请检查括号与参数分隔符。';
-        }
-        case 'WASM_INVALID_EXTERNAL_LINK': {
-          const mNone = /reference \[(\d+)\] is not allowed/i.exec(enPart);
-          if (mNone) {
-            return `当前工作簿不包含任何外部工作簿链接，无法引用 [${mNone[1]}]。`;
-          }
-          const mRange = /link \[(\d+)\].*1\.\.=(\d+)/i.exec(enPart);
-          if (mRange) {
-            return `外部工作簿链接 [${mRange[1]}] 不存在（有效范围：1 至 ${mRange[2]}）。`;
-          }
-          return '引用的外部工作簿链接索引无效。';
-        }
-        case 'WASM_IO_ERROR': {
-          const m = /Spreadsheet I\/O error \((.+)\)\.?$/i.exec(enPart);
-          const inner = m?.[1] ? translateWorkbookDetailsZh(m[1]) : '';
-          return inner && !/[A-Za-z]{4,}/.test(inner)
-            ? `读写表格文件失败（${inner}）。`
-            : '无法读取或写入表格文件，请确认文件未损坏且格式有效。';
-        }
-        case 'WASM_WORKBOOK_ERROR': {
-          const m = /Workbook constraint error \((.+)\)\.?$/i.exec(enPart);
-          const inner = m?.[1] ? translateWorkbookDetailsZh(m[1]) : '';
-          return inner ? `工作表操作受限：${inner}。` : '工作表操作不符合工作簿约束。';
-        }
-        case 'WASM_COLLAB_ERROR':
-          return '协作数据同步失败，请重新连接房间后重试。';
-        default:
-          return translateWorkbookDetailsZh(enPart);
-      }
-    }
-
-    let chosen = parts ? (this.isVietnamese ? viPart : enPart) : message;
-    if (this.isVietnamese) {
-      chosen = chosen
-        .replace(
-          /worksheet name contains forbidden character ('[^']*'|"[^"]*"|\S+)/gi,
-          'tên trang tính chứa ký tự không hợp lệ $1',
-        )
-        .replace(/worksheet name cannot be empty/gi, 'tên trang tính không được để trống')
-        .replace(
-          /worksheet name length \((\d+) UTF-16 units\) exceeds maximum of (\d+)/gi,
-          'tên trang tính dài $1 ký tự, vượt tối đa $2 ký tự',
-        )
-        .replace(
-          /worksheet name cannot start or end with an apostrophe/gi,
-          "tên trang tính không được bắt đầu hoặc kết thúc bằng dấu nháy đơn (')",
-        )
-        .replace(/duplicate worksheet name:\s*("[^"]*"|'[^']*'|\S+)/gi, 'trùng tên trang tính $1')
-        .replace(
-          /cannot remove the last visible worksheet/gi,
-          'không thể xóa trang tính hiển thị cuối cùng',
-        )
-        .replace(
-          /workbook exceeded maximum capacity of 65,536 worksheets/gi,
-          'bảng tính đã vượt giới hạn tối đa 65.536 trang tính',
-        )
-        .replace(/worksheet SheetId\((\d+)\) not found/gi, 'không tìm thấy trang tính #$1')
-        .replace(/\b(\d[\d,.]*) hàng\b/gi, '$1 dòng')
-        .replace(/vượt quá hàng hoặc cột/gi, 'vượt quá dòng hoặc cột');
-    } else if (this.isChinese) {
-      chosen = translateWorkbookDetailsZh(chosen);
-    }
-    return chosen;
+    return localizeWasmEngineErrorMessage(message, this.controller.locale);
   }
 
   private get isVietnamese(): boolean {
@@ -3484,10 +3309,12 @@ export class RSpreadsheetElement extends SafeHTMLElement {
           this.lastPopupTrigger = btn;
           this.requestPrint(btn);
         }),
-        makeIconBtn('share-lan', msg.shareLan, (btn) => {
-          this.lastPopupTrigger = btn;
-          this.showLanShareDialog(btn);
-        }),
+        edits(
+          makeIconBtn('share-lan', msg.shareLan, (btn) => {
+            this.lastPopupTrigger = btn;
+            this.showLanShareDialog(btn);
+          }),
+        ),
         themeBtn,
       );
       tb.appendChild(gApp);
@@ -5935,10 +5762,10 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       setFocusCrosshair: (enabled) => {
         element.focusCrosshair = enabled;
       },
-      syncViewState: () => {
+      syncViewState: (localOnly = false) => {
         element.syncFilterViewBar();
         element.renderer?.invalidate();
-        if (typeof CustomEvent !== 'undefined') {
+        if (!localOnly && !element.readOnly && typeof CustomEvent !== 'undefined') {
           element.dispatchEvent(
             new CustomEvent('rs-view-change', {
               detail: { sheetIndex: element.backend.getActiveSheetIndex() },

@@ -1378,13 +1378,13 @@ impl DocumentManager {
         Ok(pending.manifest)
     }
 
-    /// Saves `tab_id` in place (`Ctrl+S`) using `latest_xlsx_bytes` (or the tab's current snapshot if `None`).
-    /// Rejects overwriting `.xls` BIFF8 in place (`SaveAsRequired`), prompting Save As `.xlsx` instead.
-    pub fn save_tab(
-        &mut self,
+    /// Prepares a validated save plan for `tab_id` (`Ctrl+S`) without performing blocking disk I/O
+    /// so the GUI host can run [`execute_disk_save`] on `spawn_blocking`.
+    pub fn prepare_save_tab(
+        &self,
         tab_id: TabId,
         latest_xlsx_bytes: Option<&[u8]>,
-    ) -> Result<TabDocumentInfo, DocumentError> {
+    ) -> Result<PendingDiskSavePlan, DocumentError> {
         let (target_path, format, requires_save_as, title) = {
             let entry = self
                 .tabs
@@ -1425,16 +1425,16 @@ impl DocumentManager {
             });
         };
 
-        self.save_tab_as(tab_id, &dest_path, latest_xlsx_bytes)
+        self.prepare_save_tab_as(tab_id, &dest_path, latest_xlsx_bytes)
     }
 
-    /// Saves `tab_id` to `dest_path` (`.xlsx` or `.csv`) atomically and clears its crash-recovery checkpoint.
-    pub fn save_tab_as(
-        &mut self,
+    /// Prepares a validated Save As plan for `tab_id` without performing blocking disk writes.
+    pub fn prepare_save_tab_as(
+        &self,
         tab_id: TabId,
         dest_path: &Path,
         latest_xlsx_bytes: Option<&[u8]>,
-    ) -> Result<TabDocumentInfo, DocumentError> {
+    ) -> Result<PendingDiskSavePlan, DocumentError> {
         let abs_dest = make_absolute_best_effort(dest_path)?;
         let ext = abs_dest
             .extension()
@@ -1449,69 +1449,62 @@ impl DocumentManager {
             });
         }
 
-        if let Some(new_xlsx) = latest_xlsx_bytes {
-            let meta = inspect_xlsx_metadata(new_xlsx).map_err(|e| DocumentError::Format {
-                detail: format!("Gói dữ liệu lưu không phải định dạng .xlsx hợp lệ: {e}"),
-            })?;
-            let entry = self
-                .tabs
-                .get_mut(&tab_id)
-                .ok_or(DocumentError::TabNotFound(tab_id.0))?;
-            entry.invalidate_parsed();
-            entry.cached_sheet_names = meta.sheet_names;
-            entry.active_sheet_index = meta.active_sheet_index;
-            entry.cached_xlsx_bytes = new_xlsx.to_vec();
-        }
+        let entry = self
+            .tabs
+            .get(&tab_id)
+            .ok_or(DocumentError::TabNotFound(tab_id.0))?;
 
         let target_format = if ext == "csv" || ext == "tsv" {
             DocumentFormat::Csv
         } else {
             DocumentFormat::Xlsx
         };
+        let csv_delimiter = if ext == "tsv" {
+            b'\t'
+        } else {
+            entry.csv_delimiter
+        };
 
-        {
-            let entry = self
-                .tabs
-                .get(&tab_id)
-                .ok_or(DocumentError::TabNotFound(tab_id.0))?;
+        let (xlsx_bytes, has_updated_xlsx) = match latest_xlsx_bytes {
+            Some(new_bytes) => (new_bytes.to_vec(), true),
+            None => (entry.cached_xlsx_bytes.clone(), false),
+        };
 
-            match target_format {
-                DocumentFormat::Xlsx => {
-                    atomic_write_file(&abs_dest, &entry.cached_xlsx_bytes)?;
-                }
-                DocumentFormat::Csv => {
-                    let (wb, _) = entry.ensure_parsed_snapshot()?;
-                    let delim = if ext == "tsv" {
-                        b'\t'
-                    } else {
-                        entry.csv_delimiter
-                    };
-                    let active_sheet = wb
-                        .sheets
-                        .get(entry.active_sheet_index)
-                        .or_else(|| wb.sheets.first())
-                        .ok_or_else(|| DocumentError::Format {
-                            detail: "Sổ tính không có trang tính nào để xuất CSV.".to_string(),
-                        })?;
-                    // Include UTF-8 BOM (`true`) so Excel on Windows opens Vietnamese diacritics cleanly.
-                    let csv_bytes = write_csv_bytes(&wb, active_sheet.id, delim, true);
-                    atomic_write_file(&abs_dest, &csv_bytes)?;
-                }
-                DocumentFormat::Xls => unreachable!(),
-            }
-        }
+        Ok(PendingDiskSavePlan {
+            tab_id,
+            abs_dest,
+            target_format,
+            csv_delimiter,
+            active_sheet_index: entry.active_sheet_index,
+            xlsx_bytes,
+            has_updated_xlsx,
+        })
+    }
 
+    /// Commits a completed off-thread disk save into `DocumentManager` metadata and clears recovery.
+    pub fn commit_completed_disk_save(
+        &mut self,
+        completed: CompletedDiskSave,
+    ) -> Result<TabDocumentInfo, DocumentError> {
+        let tab_id = completed.tab_id;
         let info = {
             let entry = self
                 .tabs
                 .get_mut(&tab_id)
                 .ok_or(DocumentError::TabNotFound(tab_id.0))?;
-            entry.file_path = Some(abs_dest.clone());
-            entry.title = abs_dest
+            if let Some((new_xlsx, sheet_names, active_idx)) = completed.updated_xlsx {
+                entry.invalidate_parsed();
+                entry.cached_sheet_names = sheet_names;
+                entry.active_sheet_index = active_idx;
+                entry.cached_xlsx_bytes = new_xlsx;
+            }
+            entry.file_path = Some(completed.abs_dest.clone());
+            entry.title = completed
+                .abs_dest
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| entry.title.clone());
-            entry.format = target_format;
+            entry.format = completed.target_format;
             entry.requires_save_as = false;
             entry.dirty = false;
             entry.to_info()
@@ -1519,6 +1512,30 @@ impl DocumentManager {
 
         self.discard_owned_tab_recovery(tab_id);
         Ok(info)
+    }
+
+    /// Saves `tab_id` in place (`Ctrl+S`) using `latest_xlsx_bytes` (or the tab's current snapshot if `None`).
+    /// Rejects overwriting `.xls` BIFF8 in place (`SaveAsRequired`), prompting Save As `.xlsx` instead.
+    pub fn save_tab(
+        &mut self,
+        tab_id: TabId,
+        latest_xlsx_bytes: Option<&[u8]>,
+    ) -> Result<TabDocumentInfo, DocumentError> {
+        let plan = self.prepare_save_tab(tab_id, latest_xlsx_bytes)?;
+        let completed = execute_disk_save(plan)?;
+        self.commit_completed_disk_save(completed)
+    }
+
+    /// Saves `tab_id` to `dest_path` (`.xlsx` or `.csv`) atomically and clears its crash-recovery checkpoint.
+    pub fn save_tab_as(
+        &mut self,
+        tab_id: TabId,
+        dest_path: &Path,
+        latest_xlsx_bytes: Option<&[u8]>,
+    ) -> Result<TabDocumentInfo, DocumentError> {
+        let plan = self.prepare_save_tab_as(tab_id, dest_path, latest_xlsx_bytes)?;
+        let completed = execute_disk_save(plan)?;
+        self.commit_completed_disk_save(completed)
     }
 
     /// Closes `tab_id` (discarding its current-session recovery file when `discard_recovery == true`),
@@ -1844,16 +1861,13 @@ impl DocumentManager {
         Ok(sessions)
     }
 
-    /// Replays a leftover LAN `.rswal` session in recovery-only mode and opens the reconstructed
-    /// workbook as a NEW unsaved tab (`file_path: None`, `requires_save_as: true`, `dirty: true`).
-    /// Never overwrites the original workbook on disk. Removes the recovered `sess-*`/`room-*`
-    /// directory ONLY after the new tab is created and all WAL file handles are closed.
-    pub fn restore_lan_session_as_new_tab(
-        &mut self,
-        tokio_rt: &tokio::runtime::Runtime,
+    /// Validates `session_id` and resolves its scoped WAL directory on the UI thread without
+    /// running Tokio replay so [`execute_lan_session_restore`] can run off the UI thread.
+    pub fn prepare_lan_session_restore(
+        &self,
         session_id: &str,
         active_wal_dir: Option<&Path>,
-    ) -> Result<OpenedTabPayload, DocumentError> {
+    ) -> Result<PreparedLanRecoveryPlan, DocumentError> {
         let session_dir = self.resolve_scoped_lan_session_dir(session_id, active_wal_dir)?;
         let meta = read_lan_session_metadata(&session_dir);
         let Some((room_id, wal_path)) = find_lan_session_wal_file(&session_dir, meta.as_ref())
@@ -1872,96 +1886,36 @@ impl DocumentManager {
             });
         }
 
-        // Read original or backing `.xlsx` strictly READ-ONLY as optional baseline seed for
-        // delta-only WALs that have not yet written a CompactedSnapshot.
-        let seed_candidate = meta
-            .as_ref()
-            .and_then(|m| m.seed_xlsx_path.as_deref().or(m.original_xlsx_path.as_deref()))
-            .map(PathBuf::from);
-        let (initial_workbook, initial_formulas) = match seed_candidate {
-            Some(ref seed_path) if seed_path.is_file() => match fs::read(seed_path) {
-                Ok(bytes) => match read_xlsx_bytes(&bytes, &LoadOptions::default()) {
-                    Ok((wb, formulas)) => (Some(wb), formulas),
-                    Err(_) => (None, Vec::new()),
-                },
-                Err(_) => (None, Vec::new()),
-            },
-            _ => (None, Vec::new()),
-        };
-
-        // Never pass `original_xlsx_path` as `xlsx_path` to `RoomManager`: point to an unused
-        // scratch path inside `session_dir` and only call `export_xlsx_bytes()` in memory.
-        let scratch_xlsx_path = session_dir.join(".lan-recovery-scratch.xlsx");
-        let mgr_cfg = RoomManagerConfig {
-            data_dir: session_dir.clone(),
-            fixed_room: Some(FixedRoomConfig {
-                room_id: room_id.clone(),
-                xlsx_path: scratch_xlsx_path,
-                initial_workbook,
-                initial_formulas,
-            }),
-            auto_create_rooms: false,
-            ..RoomManagerConfig::default()
-        };
-        let mgr = RoomManager::new(mgr_cfg).map_err(|e| DocumentError::CorruptLanRecovery {
+        Ok(PreparedLanRecoveryPlan {
             session_id: session_id.to_string(),
-            detail: e.to_string(),
-        })?;
+            session_dir,
+            room_id,
+            meta,
+        })
+    }
 
-        let exported_res = tokio_rt.block_on(async {
-            let res = match mgr.open_existing_room(&room_id).await {
-                Ok(handle) => handle.export_xlsx_bytes().await,
-                Err(err) => Err(err),
-            };
-            mgr.close_all_wals().await;
-            res
-        });
-
-        let xlsx_bytes = exported_res.map_err(|e| DocumentError::CorruptLanRecovery {
-            session_id: session_id.to_string(),
-            detail: e.to_string(),
-        })?;
-
-        let (wb, formulas) = read_xlsx_bytes(&xlsx_bytes, &LoadOptions::default()).map_err(|e| {
-            DocumentError::CorruptLanRecovery {
-                session_id: session_id.to_string(),
-                detail: e.to_string(),
-            }
-        })?;
-
-        let base_title = meta
-            .as_ref()
-            .map(|m| m.title.clone())
-            .filter(|t| !t.trim().is_empty())
-            .unwrap_or_else(|| format!("{room_id}.xlsx"));
-        let recovery_title = if base_title.starts_with("Khôi phục LAN - ") {
-            base_title
-        } else {
-            format!("Khôi phục LAN - {base_title}")
-        };
-
-        let active_sheet_index = wb
-            .sheets
-            .iter()
-            .position(|s| s.id == wb.active_sheet)
-            .unwrap_or(0);
-        let sheet_names: Vec<String> = wb.sheets.iter().map(|s| s.name.clone()).collect();
-
+    /// Commits a reconstructed LAN recovery workbook as a NEW unsaved tab (`file_path: None`,
+    /// `requires_save_as: true`, `dirty: true`), writes its crash-recovery checkpoint, and removes
+    /// the recovered `sess-*`/`room-*` directory ONLY after the new tab is safely created.
+    pub fn commit_lan_session_restore(
+        &mut self,
+        completed: CompletedLanRecovery,
+    ) -> OpenedTabPayload {
         let new_tab_id = self.alloc_tab_id();
         let entry = OpenTabEntry {
             tab_id: new_tab_id,
-            title: recovery_title,
+            title: completed.recovery_title,
             file_path: None,
             format: DocumentFormat::Xlsx,
             dirty: true,
             requires_save_as: true,
             parsed: Mutex::new(Some(ParsedWorkbookCache {
-                workbook: wb,
-                formulas,
+                workbook: completed.workbook,
+                formulas: completed.formulas,
             })),
-            cached_sheet_names: sheet_names,
-            cached_xlsx_bytes: xlsx_bytes.clone(),
-            active_sheet_index,
+            cached_sheet_names: completed.sheet_names,
+            cached_xlsx_bytes: completed.xlsx_bytes.clone(),
+            active_sheet_index: completed.active_sheet_index,
             csv_delimiter: b',',
         };
         let info = entry.to_info();
@@ -1970,12 +1924,27 @@ impl DocumentManager {
         self.active_tab = Some(new_tab_id);
 
         let _ = self.write_recovery_for_tab(new_tab_id);
-        remove_dir_all_best_effort(&session_dir);
+        remove_dir_all_best_effort(&completed.session_dir);
 
-        Ok(OpenedTabPayload {
+        OpenedTabPayload {
             info,
-            transfer_xlsx_bytes: xlsx_bytes,
-        })
+            transfer_xlsx_bytes: completed.xlsx_bytes,
+        }
+    }
+
+    /// Replays a leftover LAN `.rswal` session in recovery-only mode and opens the reconstructed
+    /// workbook as a NEW unsaved tab (`file_path: None`, `requires_save_as: true`, `dirty: true`).
+    /// Never overwrites the original workbook on disk. Removes the recovered `sess-*`/`room-*`
+    /// directory ONLY after the new tab is created and all WAL file handles are closed.
+    pub fn restore_lan_session_as_new_tab(
+        &mut self,
+        tokio_rt: &tokio::runtime::Runtime,
+        session_id: &str,
+        active_wal_dir: Option<&Path>,
+    ) -> Result<OpenedTabPayload, DocumentError> {
+        let plan = self.prepare_lan_session_restore(session_id, active_wal_dir)?;
+        let completed = tokio_rt.block_on(execute_lan_session_restore(plan))?;
+        Ok(self.commit_lan_session_restore(completed))
     }
 
     /// Explicitly removes a leftover `sess-*` or `room-*` LAN WAL directory after validating
@@ -2040,25 +2009,16 @@ impl DocumentManager {
         }
     }
 
-    /// Reloads the atomic `.xlsx` saved by `CollabServer::shutdown()` back into `tab_id`'s
-    /// in-memory `OpenTabEntry` (`workbook`, `formulas`, `cached_xlsx_bytes`) so subsequent tab switches
-    /// (`tab.switch`) preserve 100% of colleague edits made during a LAN collaboration session.
-    pub fn reload_tab_after_lan_stop(
+    /// Commits a pre-read & parsed LAN-stop `.xlsx` reload back into `tab_id` on the UI thread.
+    pub fn commit_lan_reload_into_tab(
         &mut self,
         tab_id: TabId,
-        saved_xlsx_path: &Path,
+        prepared: PreparedLanReload,
     ) -> Result<OpenedTabPayload, DocumentError> {
-        let abs_saved = make_absolute_best_effort(saved_xlsx_path)?;
-        let xlsx_bytes = fs::read(&abs_saved).map_err(|e| DocumentError::Io {
-            path: abs_saved.clone(),
-            detail: e.to_string(),
-        })?;
-        let (wb, formulas) =
-            read_xlsx_bytes(&xlsx_bytes, &LoadOptions::default()).map_err(|e| {
-                DocumentError::Format {
-                    detail: e.to_string(),
-                }
-            })?;
+        let abs_saved = prepared.abs_saved;
+        let xlsx_bytes = prepared.xlsx_bytes;
+        let wb = prepared.workbook;
+        let formulas = prepared.formulas;
 
         let is_in_place_xlsx = {
             let entry = self
@@ -2112,6 +2072,18 @@ impl DocumentManager {
             info,
             transfer_xlsx_bytes: xlsx_bytes,
         })
+    }
+
+    /// Reloads the atomic `.xlsx` saved by `CollabServer::shutdown()` back into `tab_id`'s
+    /// in-memory `OpenTabEntry` (`workbook`, `formulas`, `cached_xlsx_bytes`) so subsequent tab switches
+    /// (`tab.switch`) preserve 100% of colleague edits made during a LAN collaboration session.
+    pub fn reload_tab_after_lan_stop(
+        &mut self,
+        tab_id: TabId,
+        saved_xlsx_path: &Path,
+    ) -> Result<OpenedTabPayload, DocumentError> {
+        let prepared = prepare_lan_reload_from_disk(saved_xlsx_path)?;
+        self.commit_lan_reload_into_tab(tab_id, prepared)
     }
 
     /// Ensures a stable `.xlsx` backing path exists for `tab_id` when launching 1-click LAN sharing
@@ -2305,6 +2277,223 @@ fn remove_dir_all_best_effort(dir: &Path) {
             Err(_) => return,
         }
     }
+}
+
+/// Off-thread disk save plan prepared by [`DocumentManager::prepare_save_tab`] / `prepare_save_tab_as`.
+#[derive(Debug)]
+pub struct PendingDiskSavePlan {
+    pub tab_id: TabId,
+    pub abs_dest: PathBuf,
+    pub target_format: DocumentFormat,
+    pub csv_delimiter: u8,
+    pub active_sheet_index: usize,
+    pub xlsx_bytes: Vec<u8>,
+    pub has_updated_xlsx: bool,
+}
+
+/// Completed off-thread disk save ready to commit back into [`DocumentManager`] on the UI thread.
+#[derive(Debug)]
+pub struct CompletedDiskSave {
+    pub tab_id: TabId,
+    pub abs_dest: PathBuf,
+    pub target_format: DocumentFormat,
+    pub updated_xlsx: Option<(Vec<u8>, Vec<String>, usize)>,
+}
+
+/// Validates and atomically writes a [`PendingDiskSavePlan`] to disk (safe to run inside `spawn_blocking`).
+pub fn execute_disk_save(plan: PendingDiskSavePlan) -> Result<CompletedDiskSave, DocumentError> {
+    let updated_xlsx = if plan.has_updated_xlsx {
+        let meta = inspect_xlsx_metadata(&plan.xlsx_bytes).map_err(|e| DocumentError::Format {
+            detail: format!("Gói dữ liệu lưu không phải định dạng .xlsx hợp lệ: {e}"),
+        })?;
+        Some((meta.sheet_names, meta.active_sheet_index))
+    } else {
+        None
+    };
+
+    let active_idx = updated_xlsx
+        .as_ref()
+        .map(|(_, idx)| *idx)
+        .unwrap_or(plan.active_sheet_index);
+
+    match plan.target_format {
+        DocumentFormat::Xlsx => {
+            atomic_write_file(&plan.abs_dest, &plan.xlsx_bytes)?;
+        }
+        DocumentFormat::Csv => {
+            let (wb, _) = read_xlsx_bytes(&plan.xlsx_bytes, &LoadOptions::default()).map_err(|e| {
+                DocumentError::Format {
+                    detail: format!("Gói dữ liệu lưu không phải định dạng .xlsx hợp lệ: {e}"),
+                }
+            })?;
+            let active_sheet = wb
+                .sheets
+                .get(active_idx)
+                .or_else(|| wb.sheets.first())
+                .ok_or_else(|| DocumentError::Format {
+                    detail: "Bảng tính không có trang tính nào để xuất CSV.".to_string(),
+                })?;
+            // Include UTF-8 BOM (`true`) so Excel on Windows opens Vietnamese diacritics cleanly.
+            let csv_bytes = write_csv_bytes(&wb, active_sheet.id, plan.csv_delimiter, true);
+            atomic_write_file(&plan.abs_dest, &csv_bytes)?;
+        }
+        DocumentFormat::Xls => unreachable!(),
+    }
+
+    Ok(CompletedDiskSave {
+        tab_id: plan.tab_id,
+        abs_dest: plan.abs_dest,
+        target_format: plan.target_format,
+        updated_xlsx: updated_xlsx.map(|(names, idx)| (plan.xlsx_bytes, names, idx)),
+    })
+}
+
+/// Off-thread LAN WAL recovery plan validated on the UI thread by [`DocumentManager::prepare_lan_session_restore`].
+#[derive(Debug)]
+pub struct PreparedLanRecoveryPlan {
+    pub session_id: String,
+    pub session_dir: PathBuf,
+    pub room_id: String,
+    pub meta: Option<LanSessionMetadata>,
+}
+
+/// Reconstructed workbook ready to commit into a new unsaved tab via [`DocumentManager::commit_lan_session_restore`].
+#[derive(Debug)]
+pub struct CompletedLanRecovery {
+    pub session_dir: PathBuf,
+    pub recovery_title: String,
+    pub workbook: Workbook,
+    pub formulas: Vec<DeferredFormula>,
+    pub sheet_names: Vec<String>,
+    pub active_sheet_index: usize,
+    pub xlsx_bytes: Vec<u8>,
+}
+
+/// Replays a prepared LAN `.rswal` session asynchronously without blocking the UI thread.
+pub async fn execute_lan_session_restore(
+    plan: PreparedLanRecoveryPlan,
+) -> Result<CompletedLanRecovery, DocumentError> {
+    let PreparedLanRecoveryPlan {
+        session_id,
+        session_dir,
+        room_id,
+        meta,
+    } = plan;
+
+    // Read original or backing `.xlsx` strictly READ-ONLY as optional baseline seed for
+    // delta-only WALs that have not yet written a CompactedSnapshot.
+    let seed_candidate = meta
+        .as_ref()
+        .and_then(|m| m.seed_xlsx_path.as_deref().or(m.original_xlsx_path.as_deref()))
+        .map(PathBuf::from);
+    let (initial_workbook, initial_formulas) = match seed_candidate {
+        Some(ref seed_path) if seed_path.is_file() => match fs::read(seed_path) {
+            Ok(bytes) => match read_xlsx_bytes(&bytes, &LoadOptions::default()) {
+                Ok((wb, formulas)) => (Some(wb), formulas),
+                Err(_) => (None, Vec::new()),
+            },
+            Err(_) => (None, Vec::new()),
+        },
+        _ => (None, Vec::new()),
+    };
+
+    // Never pass `original_xlsx_path` as `xlsx_path` to `RoomManager`: point to an unused
+    // scratch path inside `session_dir` and only call `export_xlsx_bytes()` in memory.
+    let scratch_xlsx_path = session_dir.join(".lan-recovery-scratch.xlsx");
+    let mgr_cfg = RoomManagerConfig {
+        data_dir: session_dir.clone(),
+        fixed_room: Some(FixedRoomConfig {
+            room_id: room_id.clone(),
+            xlsx_path: scratch_xlsx_path,
+            initial_workbook,
+            initial_formulas,
+        }),
+        auto_create_rooms: false,
+        ..RoomManagerConfig::default()
+    };
+    let mgr = RoomManager::new(mgr_cfg).map_err(|e| DocumentError::CorruptLanRecovery {
+        session_id: session_id.clone(),
+        detail: e.to_string(),
+    })?;
+
+    let exported_res = {
+        let res = match mgr.open_existing_room(&room_id).await {
+            Ok(handle) => handle.export_xlsx_bytes().await,
+            Err(err) => Err(err),
+        };
+        mgr.close_all_wals().await;
+        res
+    };
+
+    let xlsx_bytes = exported_res.map_err(|e| DocumentError::CorruptLanRecovery {
+        session_id: session_id.clone(),
+        detail: e.to_string(),
+    })?;
+
+    let (workbook, formulas) = read_xlsx_bytes(&xlsx_bytes, &LoadOptions::default()).map_err(|e| {
+        DocumentError::CorruptLanRecovery {
+            session_id,
+            detail: e.to_string(),
+        }
+    })?;
+
+    let base_title = meta
+        .as_ref()
+        .map(|m| m.title.clone())
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| format!("{room_id}.xlsx"));
+    let recovery_title = if base_title.starts_with("Khôi phục LAN - ") {
+        base_title
+    } else {
+        format!("Khôi phục LAN - {base_title}")
+    };
+
+    let active_sheet_index = workbook
+        .sheets
+        .iter()
+        .position(|s| s.id == workbook.active_sheet)
+        .unwrap_or(0);
+    let sheet_names: Vec<String> = workbook.sheets.iter().map(|s| s.name.clone()).collect();
+
+    Ok(CompletedLanRecovery {
+        session_dir,
+        recovery_title,
+        workbook,
+        formulas,
+        sheet_names,
+        active_sheet_index,
+        xlsx_bytes,
+    })
+}
+
+/// Pre-read & parsed `.xlsx` snapshot produced off-thread after stopping a LAN session.
+#[derive(Debug)]
+pub struct PreparedLanReload {
+    pub abs_saved: PathBuf,
+    pub xlsx_bytes: Vec<u8>,
+    pub workbook: Workbook,
+    pub formulas: Vec<DeferredFormula>,
+}
+
+/// Reads and parses `saved_xlsx_path` off the UI thread after `CollabServer::shutdown()`.
+pub fn prepare_lan_reload_from_disk(saved_xlsx_path: &Path) -> Result<PreparedLanReload, DocumentError> {
+    let abs_saved = make_absolute_best_effort(saved_xlsx_path)?;
+    let xlsx_bytes = fs::read(&abs_saved).map_err(|e| DocumentError::Io {
+        path: abs_saved.clone(),
+        detail: e.to_string(),
+    })?;
+    let (workbook, formulas) =
+        read_xlsx_bytes(&xlsx_bytes, &LoadOptions::default()).map_err(|e| {
+            DocumentError::Format {
+                detail: e.to_string(),
+            }
+        })?;
+    Ok(PreparedLanReload {
+        abs_saved,
+        xlsx_bytes,
+        workbook,
+        formulas,
+    })
 }
 
 fn now_unix_ms() -> u64 {

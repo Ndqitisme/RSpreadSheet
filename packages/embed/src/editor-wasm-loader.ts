@@ -405,7 +405,15 @@ function createGuardedEngineProxy(
       if (typeof val !== 'function') return val;
       const wrapped = (...args: unknown[]): unknown => {
         if (!inner || gen !== runtimeGeneration) {
+          const stale = inner;
           inner = null;
+          if (stale) {
+            try {
+              (stale as { __destroy_into_raw?: () => number }).__destroy_into_raw?.();
+            } catch {
+              // ignore stale unregister error
+            }
+          }
           throw Object.assign(new Error('WASM engine was reset or freed.'), {
             code: 'WASM_NOT_INITIALIZED',
           });

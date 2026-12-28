@@ -507,16 +507,72 @@ pub fn open_address(address: &str) {
     }
 }
 
+/// Localized titles and file filters for native Windows COM file dialogs (`vi-VN`, `en-US`, `zh-CN`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DialogLocaleStrings {
+    pub open_title: &'static str,
+    pub save_title: &'static str,
+    pub export_pdf_title: &'static str,
+    pub filter_spreadsheets: &'static str,
+    pub filter_xlsx: &'static str,
+    pub filter_xls: &'static str,
+    pub filter_csv: &'static str,
+    pub filter_all: &'static str,
+    pub filter_pdf: &'static str,
+}
+
+/// Resolves native COM file dialog titles and filter labels for the active Desktop UI locale.
+pub fn dialog_strings_for_locale(locale: &str) -> DialogLocaleStrings {
+    let norm = locale.trim().to_ascii_lowercase();
+    if norm.starts_with("zh") {
+        DialogLocaleStrings {
+            open_title: "打开工作簿 — RSpreadsheet",
+            save_title: "保存工作簿 — RSpreadsheet",
+            export_pdf_title: "导出矢量 PDF — RSpreadsheet",
+            filter_spreadsheets: "电子表格 (*.xlsx;*.xls;*.csv)",
+            filter_xlsx: "Excel OpenXML (*.xlsx)",
+            filter_xls: "Excel 97-2003 (*.xls)",
+            filter_csv: "CSV UTF-8 (*.csv)",
+            filter_all: "所有文件 (*.*)",
+            filter_pdf: "矢量 PDF 文档 (*.pdf)",
+        }
+    } else if norm.starts_with("en") {
+        DialogLocaleStrings {
+            open_title: "Open Spreadsheet — RSpreadsheet",
+            save_title: "Save Spreadsheet — RSpreadsheet",
+            export_pdf_title: "Export Vector PDF — RSpreadsheet",
+            filter_spreadsheets: "Spreadsheets (*.xlsx;*.xls;*.csv)",
+            filter_xlsx: "Excel OpenXML (*.xlsx)",
+            filter_xls: "Excel 97-2003 (*.xls)",
+            filter_csv: "CSV UTF-8 (*.csv)",
+            filter_all: "All Files (*.*)",
+            filter_pdf: "Vector PDF Document (*.pdf)",
+        }
+    } else {
+        DialogLocaleStrings {
+            open_title: "Mở bảng tính — RSpreadsheet",
+            save_title: "Lưu bảng tính — RSpreadsheet",
+            export_pdf_title: "Xuất PDF Vector — RSpreadsheet",
+            filter_spreadsheets: "Bảng tính (*.xlsx;*.xls;*.csv)",
+            filter_xlsx: "Excel OpenXML (*.xlsx)",
+            filter_xls: "Excel 97-2003 (*.xls)",
+            filter_csv: "CSV UTF-8 (*.csv)",
+            filter_all: "Tất cả tệp (*.*)",
+            filter_pdf: "Tài liệu PDF Vector (*.pdf)",
+        }
+    }
+}
+
 /// Modern Windows COM Open File Dialog (`IFileOpenDialog`) supporting unbounded multi-select for `.xlsx; .xls; .csv`.
 /// Intended to be invoked on a dedicated STA worker thread so `tao`'s event loop stays at `0.0%` CPU.
-pub fn pick_open_spreadsheet_files(owner_hwnd: Option<isize>) -> Vec<PathBuf> {
+pub fn pick_open_spreadsheet_files(owner_hwnd: Option<isize>, locale: &str) -> Vec<PathBuf> {
     #[cfg(windows)]
     {
-        win32_dialogs::open_files_dialog(owner_hwnd)
+        win32_dialogs::open_files_dialog(owner_hwnd, locale)
     }
     #[cfg(not(windows))]
     {
-        let _ = owner_hwnd;
+        let _ = (owner_hwnd, locale);
         Vec::new()
     }
 }
@@ -527,14 +583,15 @@ pub fn pick_save_file(
     owner_hwnd: Option<isize>,
     suggested_file_name: &str,
     pdf_mode: bool,
+    locale: &str,
 ) -> Option<PathBuf> {
     #[cfg(windows)]
     {
-        win32_dialogs::save_file_dialog(owner_hwnd, suggested_file_name, pdf_mode)
+        win32_dialogs::save_file_dialog(owner_hwnd, suggested_file_name, pdf_mode, locale)
     }
     #[cfg(not(windows))]
     {
-        let _ = (owner_hwnd, suggested_file_name, pdf_mode);
+        let _ = (owner_hwnd, suggested_file_name, pdf_mode, locale);
         None
     }
 }
@@ -692,10 +749,11 @@ mod win32_dialogs {
         }
     }
 
-    pub(super) fn open_files_dialog(owner_hwnd: Option<isize>) -> Vec<PathBuf> {
+    pub(super) fn open_files_dialog(owner_hwnd: Option<isize>, locale: &str) -> Vec<PathBuf> {
         let Some(_com_guard) = ComStaGuard::enter() else {
             return Vec::new();
         };
+        let strings = super::dialog_strings_for_locale(locale);
 
         // Inner scope guarantees all COM objects are released BEFORE `ComStaGuard` calls `CoUninitialize`.
         let result = (|| -> windows_core::Result<Vec<PathBuf>> {
@@ -705,13 +763,13 @@ mod win32_dialogs {
 
             let filters_owned: Vec<(HSTRING, HSTRING)> = vec![
                 (
-                    HSTRING::from("Bảng tính (*.xlsx;*.xls;*.csv)"),
+                    HSTRING::from(strings.filter_spreadsheets),
                     HSTRING::from("*.xlsx;*.xls;*.csv"),
                 ),
-                (HSTRING::from("Excel OpenXML (*.xlsx)"), HSTRING::from("*.xlsx")),
-                (HSTRING::from("Excel 97-2003 (*.xls)"), HSTRING::from("*.xls")),
-                (HSTRING::from("CSV UTF-8 (*.csv)"), HSTRING::from("*.csv")),
-                (HSTRING::from("Tất cả tệp (*.*)"), HSTRING::from("*.*")),
+                (HSTRING::from(strings.filter_xlsx), HSTRING::from("*.xlsx")),
+                (HSTRING::from(strings.filter_xls), HSTRING::from("*.xls")),
+                (HSTRING::from(strings.filter_csv), HSTRING::from("*.csv")),
+                (HSTRING::from(strings.filter_all), HSTRING::from("*.*")),
             ];
             let specs: Vec<COMDLG_FILTERSPEC> = filters_owned
                 .iter()
@@ -721,7 +779,7 @@ mod win32_dialogs {
                 })
                 .collect();
 
-            let title = HSTRING::from("Mở bảng tính — RSpreadsheet");
+            let title = HSTRING::from(strings.open_title);
 
             // SAFETY: `specs` and `title` remain alive for the duration of these synchronous COM calls.
             unsafe {
@@ -759,8 +817,10 @@ mod win32_dialogs {
         owner_hwnd: Option<isize>,
         suggested_file_name: &str,
         pdf_mode: bool,
+        locale: &str,
     ) -> Option<PathBuf> {
         let _com_guard = ComStaGuard::enter()?;
+        let strings = super::dialog_strings_for_locale(locale);
 
         let result = (|| -> windows_core::Result<Option<PathBuf>> {
             // SAFETY: COM STA initialized by `_com_guard`.
@@ -774,11 +834,8 @@ mod win32_dialogs {
                 &str,
             ) = if pdf_mode {
                 (
-                    vec![(
-                        HSTRING::from("Tài liệu PDF Vector (*.pdf)"),
-                        HSTRING::from("*.pdf"),
-                    )],
-                    "Xuất PDF Vector — RSpreadsheet",
+                    vec![(HSTRING::from(strings.filter_pdf), HSTRING::from("*.pdf"))],
+                    strings.export_pdf_title,
                     1,
                     "pdf",
                 )
@@ -786,10 +843,10 @@ mod win32_dialogs {
                 let is_csv_suggested = suggested_file_name.to_ascii_lowercase().ends_with(".csv");
                 (
                     vec![
-                        (HSTRING::from("Excel OpenXML (*.xlsx)"), HSTRING::from("*.xlsx")),
-                        (HSTRING::from("CSV UTF-8 (*.csv)"), HSTRING::from("*.csv")),
+                        (HSTRING::from(strings.filter_xlsx), HSTRING::from("*.xlsx")),
+                        (HSTRING::from(strings.filter_csv), HSTRING::from("*.csv")),
                     ],
-                    "Lưu bảng tính — RSpreadsheet",
+                    strings.save_title,
                     if is_csv_suggested { 2 } else { 1 },
                     if is_csv_suggested { "csv" } else { "xlsx" },
                 )

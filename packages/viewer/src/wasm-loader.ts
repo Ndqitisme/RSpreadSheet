@@ -371,6 +371,62 @@ export function resetViewerWasmRuntime(): void {
   pendingInit = null;
 }
 
+function createGuardedViewerEngineProxy(
+  raw: RawViewerEngine,
+  gen: number,
+): RawViewerEngine {
+  let inner: RawViewerEngine | null = raw;
+  const methodCache = new Map<PropertyKey, (...args: unknown[]) => unknown>();
+
+  return new Proxy(raw, {
+    get(_target, prop) {
+      if (prop === 'free') {
+        return () => {
+          const live = inner;
+          inner = null;
+          if (!live) return;
+          if (gen === viewerRuntimeGeneration) {
+            try {
+              live.free();
+            } catch {
+              // ignore free error after trap
+            }
+          } else {
+            try {
+              (live as { __destroy_into_raw?: () => number }).__destroy_into_raw?.();
+            } catch {
+              // ignore stale FinalizationRegistry unregister error
+            }
+          }
+        };
+      }
+      const cached = methodCache.get(prop);
+      if (cached) return cached;
+      const val = Reflect.get(raw, prop);
+      if (typeof val !== 'function') return val;
+      const wrapped = (...args: unknown[]): unknown => {
+        if (!inner || gen !== viewerRuntimeGeneration) {
+          const stale = inner;
+          inner = null;
+          if (stale) {
+            try {
+              (stale as { __destroy_into_raw?: () => number }).__destroy_into_raw?.();
+            } catch {
+              // ignore stale FinalizationRegistry unregister error
+            }
+          }
+          throw Object.assign(new Error('Viewer WASM engine was reset or freed.'), {
+            code: 'WASM_NOT_INITIALIZED',
+          });
+        }
+        return (val as (...a: unknown[]) => unknown).apply(inner, args);
+      };
+      methodCache.set(prop, wrapped);
+      return wrapped;
+    },
+  });
+}
+
 /** Initializes (or returns cached) ultra-light `ViewerEngine` WASM binding. */
 export function initViewerWasm(options: LoadViewerWasmOptions = {}): Promise<ViewerWasmBinding> {
   if (cachedBinding !== null) {
@@ -395,8 +451,19 @@ export function initViewerWasm(options: LoadViewerWasmOptions = {}): Promise<Vie
       return initViewerWasm(options);
     }
     activePkg = pkg;
+    const GuardedViewerEngine = new Proxy(pkg.ViewerEngine, {
+      construct(Target, args, newTarget) {
+        if (targetGen !== viewerRuntimeGeneration) {
+          throw Object.assign(new Error('Viewer WASM runtime was reset.'), {
+            code: 'WASM_NOT_INITIALIZED',
+          });
+        }
+        const raw = Reflect.construct(Target, args, newTarget) as RawViewerEngine;
+        return createGuardedViewerEngineProxy(raw, targetGen);
+      },
+    });
     const binding: ViewerWasmBinding = Object.freeze({
-      ViewerEngine: pkg.ViewerEngine,
+      ViewerEngine: GuardedViewerEngine,
       memory: initOut.memory,
       isStale: () => targetGen !== viewerRuntimeGeneration,
     });
@@ -404,8 +471,10 @@ export function initViewerWasm(options: LoadViewerWasmOptions = {}): Promise<Vie
     return binding;
   })();
 
-  pendingInit = run.catch((err) => {
-    pendingInit = null;
+  const wrappedRun = run.catch((err) => {
+    if (pendingInit === wrappedRun) {
+      pendingInit = null;
+    }
     if (err instanceof CodedViewerError) throw err;
     throw new CodedViewerError(
       'WASM_LOAD_FAILED',
@@ -413,8 +482,9 @@ export function initViewerWasm(options: LoadViewerWasmOptions = {}): Promise<Vie
       err,
     );
   });
+  pendingInit = wrappedRun;
 
-  return pendingInit;
+  return wrappedRun;
 }
 
 /* ============================================================================

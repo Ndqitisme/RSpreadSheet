@@ -166,9 +166,9 @@ const DESKTOP_MESSAGES = {
     saveWarningLead:
       'Tệp này có thành phần mà RSpreadsheet chưa lưu lại được. Ghi đè lên tệp gốc sẽ làm mất các mục sau:',
     saveWarningSheetProtection: (count, sheets) =>
-      `Bảo vệ trang tính (${count} trang tính: ${sheets}) — khóa bảo vệ sẽ bị gỡ bỏ`,
+      `Bảo vệ trang tính (${count} trang tính: ${sheets}) — cấu hình bảo vệ gốc vẫn được giữ khi lưu .xlsx`,
     saveWarningExternalFormulas: (count, sheets) =>
-      `Công thức tham chiếu tệp ngoài (${count} công thức trên ${sheets}) — sẽ chuyển thành giá trị tĩnh`,
+      `Công thức tham chiếu tệp ngoài (${count} công thức trên ${sheets}) — công thức gốc và giá trị lưu sẵn vẫn được giữ khi lưu .xlsx`,
     saveWarningControls: (count, sheets) =>
       `Điều khiển biểu mẫu / ActiveX (${count} điều khiển trên ${sheets}) — sẽ bị xóa`,
     saveWarningOleObjects: (count, sheets) =>
@@ -179,6 +179,14 @@ const DESKTOP_MESSAGES = {
       'Chọn "Lưu bản khác" để giữ nguyên tệp gốc, hoặc "Tiếp tục" để ghi đè.',
     saveWarningSaveAs: 'Lưu bản khác',
     saveWarningContinue: 'Tiếp tục',
+    errSaveRecovery:
+      'Không lưu được bản sao phục hồi của thẻ hiện tại trước khi chuyển thẻ. Bấm Lưu (Ctrl+S) để tránh mất dữ liệu.',
+    errLanReconnect:
+      'Không kết nối lại được phiên cộng tác LAN của thẻ này. Mở hộp thoại Chia sẻ LAN để kiểm tra kết nối.',
+    errAutosaveRecovery:
+      'Lưu bản sao phục hồi tự động gặp lỗi liên tiếp. Dùng Lưu (Ctrl+S) để bảo toàn dữ liệu.',
+    errInvalidLanRoomUrl: 'Địa chỉ phòng cộng tác LAN không hợp lệ.',
+    errCopyClipboard: 'Không sao chép được vào bộ nhớ tạm. Chọn nội dung và sao chép thủ công (Ctrl+C).',
     printEscapeRegion: 'Điều khiển chế độ in',
     printEscapeText:
       'Chế độ trang in giấy trắng đang hiển thị. Sau khi hoàn tất hoặc hủy hộp thoại in, nhấn Esc hoặc bấm nút bên phải để quay lại bảng tính.',
@@ -342,9 +350,9 @@ const DESKTOP_MESSAGES = {
     saveWarningLead:
       'This workbook contains features that RSpreadsheet does not preserve when saving. Overwriting the original file will lose:',
     saveWarningSheetProtection: (count, sheets) =>
-      `Sheet protection (${count} sheet(s): ${sheets}) — protection locks will be removed`,
+      `Sheet protection (${count} sheet(s): ${sheets}) — original protection settings are preserved on .xlsx save`,
     saveWarningExternalFormulas: (count, sheets) =>
-      `External workbook formulas (${count} formula(s) on ${sheets}) — will be converted to static values`,
+      `External workbook formulas (${count} formula(s) on ${sheets}) — original formulas and cached values are preserved on .xlsx save`,
     saveWarningControls: (count, sheets) =>
       `Form / ActiveX controls (${count} control(s) on ${sheets}) — will be removed`,
     saveWarningOleObjects: (count, sheets) =>
@@ -355,6 +363,14 @@ const DESKTOP_MESSAGES = {
       'Choose "Save As" to keep the original file intact, or "Continue" to overwrite.',
     saveWarningSaveAs: 'Save As',
     saveWarningContinue: 'Continue',
+    errSaveRecovery:
+      'Could not save the recovery copy of the current tab before switching tabs. Use Save (Ctrl+S) to protect your changes.',
+    errLanReconnect:
+      'Could not reconnect to the live LAN collaboration session for this tab. Open LAN Share to check the connection.',
+    errAutosaveRecovery:
+      'Background recovery autosave failed repeatedly. Use Save (Ctrl+S) to protect your changes.',
+    errInvalidLanRoomUrl: 'Invalid LAN collaboration room URL.',
+    errCopyClipboard: 'Could not copy to clipboard. Select the content and copy manually (Ctrl+C).',
     printEscapeRegion: 'Print mode controls',
     printEscapeText:
       'Light-paper print preview is active. After printing or canceling, press Esc or click the button to return to the grid.',
@@ -514,9 +530,9 @@ const DESKTOP_MESSAGES = {
     saveWarningLead:
       '此工作簿包含 RSpreadsheet 保存时无法保留的内容。覆盖原文件将丢失以下内容：',
     saveWarningSheetProtection: (count, sheets) =>
-      `工作表保护（${count} 个工作表：${sheets}）——保护锁定将被移除`,
+      `工作表保护（${count} 个工作表：${sheets}）——保存 .xlsx 时将保留原始保护设置`,
     saveWarningExternalFormulas: (count, sheets) =>
-      `外部工作簿公式（${count} 个公式，位于 ${sheets}）——将转为静态值`,
+      `外部工作簿公式（${count} 个公式，位于 ${sheets}）——保存 .xlsx 时将保留原始公式及缓存值`,
     saveWarningControls: (count, sheets) =>
       `表单 / ActiveX 控件（${count} 个控件，位于 ${sheets}）——将被移除`,
     saveWarningOleObjects: (count, sheets) =>
@@ -527,6 +543,11 @@ const DESKTOP_MESSAGES = {
       '选择“另存为”以保留原文件，或选择“继续”以覆盖原文件。',
     saveWarningSaveAs: '另存为',
     saveWarningContinue: '继续',
+    errSaveRecovery: '切换标签页前无法保存当前标签页的恢复副本，请使用保存 (Ctrl+S) 以免丢失数据。',
+    errLanReconnect: '无法重新连接到此标签页的局域网实时协作会话，请打开局域网共享检查连接状态。',
+    errAutosaveRecovery: '后台自动恢复保存连续失败，请使用保存 (Ctrl+S) 以免丢失数据。',
+    errInvalidLanRoomUrl: '局域网协作房间地址无效。',
+    errCopyClipboard: '无法复制到剪贴板，请手动选中并复制 (Ctrl+C)。',
     printEscapeRegion: '打印模式控制栏',
     printEscapeText:
       '当前处于白纸打印预览模式。完成或取消打印后，按 Esc 或点击右侧按钮返回表格。',
@@ -727,7 +748,10 @@ async function bootstrap() {
   let tabs = [];
   let activeTabId = null;
   let loadedTabId = null;
-  let suppressDirtyMark = false;
+  let suppressDirtyDepth = 0;
+  let tabTransitionChain = Promise.resolve();
+  let tabLoadGeneration = 0;
+  let consecutiveAutosaveFailures = 0;
   let autosaveTimer = null;
   let autosaveIdleId = null;
   let toastTimer = null;
@@ -920,7 +944,17 @@ async function bootstrap() {
     if (opt) opt.textContent = text;
   }
 
-  function applyLocale(nextLocale, persist = true) {
+  function isSuppressingDirty() {
+    return suppressDirtyDepth > 0;
+  }
+
+  function enqueueTabTransition(task) {
+    const run = tabTransitionChain.then(task, task);
+    tabTransitionChain = run.catch(() => {});
+    return run;
+  }
+
+  function applyLocale(nextLocale, persist = true, notifyHost = true) {
     currentLocale = normalizeDesktopLocale(nextLocale);
     const m = l10n();
     if (el && el.getAttribute?.('locale') !== currentLocale) {
@@ -940,6 +974,9 @@ async function bootstrap() {
       } catch {
         // Ignore unavailable localStorage
       }
+    }
+    if (notifyHost && isNativeDesktopHost) {
+      void callHostRpc('app.setLocale', { locale: currentLocale }, 0).catch(() => {});
     }
 
     tabListEl?.setAttribute?.('aria-label', m.tabsAria);
@@ -1072,7 +1109,7 @@ async function bootstrap() {
   if (wasmBackend) {
     el.backend = wasmBackend;
   }
-  applyLocale(currentLocale, false);
+  applyLocale(currentLocale, false, false);
   syncAnimationsPaused();
 
   function formatDesktopError(payloadOrErr, fallback) {
@@ -1576,7 +1613,10 @@ async function bootstrap() {
     return true;
   }
 
-  async function loadWorkbookBytesIntoGrid(bytes, tabId) {
+  async function performLoadWorkbookBytesIntoGrid(bytes, tabId, expectedGen) {
+    if (expectedGen !== tabLoadGeneration) {
+      return;
+    }
     // Cancel any open overwrite warning modal if an external open replaces the active grid!
     if (
       activeSaveWarningCancel &&
@@ -1596,8 +1636,12 @@ async function bootstrap() {
       snapshotTabUnsupportedReport(prevLoadedId);
       try {
         await flushActiveTabRecoveryIfChanged(prevLoadedId);
-      } catch {
-        // Best-effort snapshot flush before tab transition
+      } catch (flushErr) {
+        console.warn('[desktop-bridge] recovery flush failed before loading new tab bytes', flushErr);
+        presentDesktopError(flushErr, l10n().errSaveRecovery);
+      }
+      if (expectedGen !== tabLoadGeneration) {
+        return;
       }
     }
 
@@ -1611,11 +1655,17 @@ async function bootstrap() {
       activeCollabClient
     ) {
       await disconnectLocalCollabClient();
+      if (expectedGen !== tabLoadGeneration) {
+        return;
+      }
     }
 
-    suppressDirtyMark = true;
+    suppressDirtyDepth += 1;
     try {
       await el.loadBytes(bytes, false);
+      if (expectedGen !== tabLoadGeneration) {
+        return;
+      }
       lastPersistentErrorPayload = null;
       if (typeof tabId === 'number') {
         activeTabId = tabId;
@@ -1629,7 +1679,7 @@ async function bootstrap() {
       }
       renderTabBar();
     } finally {
-      suppressDirtyMark = false;
+      suppressDirtyDepth = Math.max(0, suppressDirtyDepth - 1);
     }
 
     // Re-attach live LAN session when switching back to the actively shared tab
@@ -1649,38 +1699,56 @@ async function bootstrap() {
           lanSharedSession.pin,
           l10n().hostDisplayName,
         );
-      } catch {
-        // Best-effort live reconnect
+      } catch (err) {
+        console.warn('[desktop-bridge] LAN live reconnect failed after tab switch', err);
+        presentDesktopError(err, l10n().errLanReconnect);
       }
     }
   }
 
-  async function switchToTab(nextTabId) {
-    if (dialogInFlight) return;
-    try {
-      const prevTabId = activeTabId;
-      if (prevTabId !== null && prevTabId !== nextTabId) {
-        snapshotTabUnsupportedReport(prevTabId);
-        try {
-          await flushActiveTabRecoveryIfChanged(prevTabId);
-          await settleInFlightRecoveryUpload({ tabId: prevTabId, abort: false });
-        } catch {
-          // Best-effort snapshot flush before tab transition
+  function loadWorkbookBytesIntoGrid(bytes, tabId) {
+    const gen = ++tabLoadGeneration;
+    return enqueueTabTransition(() => performLoadWorkbookBytesIntoGrid(bytes, tabId, gen));
+  }
+
+  function switchToTab(nextTabId) {
+    if (dialogInFlight) return Promise.resolve();
+    const switchGen = ++tabLoadGeneration;
+    return enqueueTabTransition(async () => {
+      if (dialogInFlight || switchGen !== tabLoadGeneration) return;
+      try {
+        const prevTabId = activeTabId;
+        if (prevTabId !== null && prevTabId !== nextTabId) {
+          snapshotTabUnsupportedReport(prevTabId);
+          try {
+            await flushActiveTabRecoveryIfChanged(prevTabId);
+            await settleInFlightRecoveryUpload({ tabId: prevTabId, abort: false });
+          } catch (flushErr) {
+            console.warn('[desktop-bridge] recovery flush failed on tab switch; aborting switch', flushErr);
+            presentDesktopError(flushErr, l10n().errSaveRecovery);
+            return;
+          }
+          if (switchGen !== tabLoadGeneration) return;
         }
+        const switchParams = { tabId: nextTabId };
+        if (prevTabId !== null && prevTabId !== nextTabId && tabSnapshotSeq.has(prevTabId)) {
+          switchParams.previousTabId = prevTabId;
+          switchParams.previousSnapshotSeq = tabSnapshotSeq.get(prevTabId);
+        }
+        const res = await callHostRpc('tab.switch', switchParams);
+        if (switchGen !== tabLoadGeneration) return;
+        syncTabStateFromResult(res);
+        if (res.delivery === 'inline-base64' && res.xlsxBase64) {
+          await performLoadWorkbookBytesIntoGrid(
+            base64ToUint8(res.xlsxBase64),
+            res.activeTabId,
+            switchGen,
+          );
+        }
+      } catch (err) {
+        presentDesktopError(err, l10n().errSwitchTab);
       }
-      const switchParams = { tabId: nextTabId };
-      if (prevTabId !== null && prevTabId !== nextTabId && tabSnapshotSeq.has(prevTabId)) {
-        switchParams.previousTabId = prevTabId;
-        switchParams.previousSnapshotSeq = tabSnapshotSeq.get(prevTabId);
-      }
-      const res = await callHostRpc('tab.switch', switchParams);
-      syncTabStateFromResult(res);
-      if (res.delivery === 'inline-base64' && res.xlsxBase64) {
-        await loadWorkbookBytesIntoGrid(base64ToUint8(res.xlsxBase64), res.activeTabId);
-      }
-    } catch (err) {
-      presentDesktopError(err, l10n().errSwitchTab);
-    }
+    });
   }
 
   async function closeTab(targetTabId) {
@@ -1760,11 +1828,19 @@ async function bootstrap() {
           if (seq < (tabSnapshotSeq.get(scheduledTabId) || 0)) return;
           if (!hasUnsavedVersionChange(scheduledTabId)) return;
           const res = await uploadRecoveryBytes(scheduledTabId, bytes, seq, versionAtExport);
+          consecutiveAutosaveFailures = 0;
           if (!res?.staleIgnored && versionAtExport !== null) {
             advanceTabSavedContentVersion(scheduledTabId, versionAtExport);
           }
-        } catch {
-          // Silent background recovery checkpoint
+        } catch (err) {
+          if (err && (err.name === 'AbortError' || err.code === 'TAB_NOT_FOUND')) {
+            return;
+          }
+          consecutiveAutosaveFailures += 1;
+          console.warn('[desktop-bridge] background recovery autosave failed', err);
+          if (consecutiveAutosaveFailures >= 2) {
+            showToast(l10n().errAutosaveRecovery, 'error', 6000);
+          }
         }
       };
       if (typeof window.requestIdleCallback === 'function') {
@@ -1851,7 +1927,7 @@ async function bootstrap() {
   }
 
   function markActiveTabDirty() {
-    if (suppressDirtyMark || !isNativeDesktopHost || activeTabId === null) return;
+    if (isSuppressingDirty() || !isNativeDesktopHost || activeTabId === null) return;
     const current = tabs.find((t) => t.tabId === activeTabId);
     if (current && !current.dirty) {
       current.dirty = true;
@@ -1867,7 +1943,7 @@ async function bootstrap() {
 
   // Mark active tab dirty & schedule %LOCALAPPDATA%\RSpreadsheet\recovery checkpoint on user edits
   el.addEventListener('rs-cell-change', (ev) => {
-    if (suppressDirtyMark || !isNativeDesktopHost || activeTabId === null) return;
+    if (isSuppressingDirty() || !isNativeDesktopHost || activeTabId === null) return;
     if (ev.detail?.kind === 'load') return;
     if (
       ev.detail?.kind === 'sheet' ||
@@ -1882,7 +1958,7 @@ async function bootstrap() {
 
   // Persisted sheet view flags (`showGridlines`, `showFormulas`) also mark the tab dirty & autosave
   el.addEventListener('rs-view-change', () => {
-    if (suppressDirtyMark || !isNativeDesktopHost || activeTabId === null) return;
+    if (isSuppressingDirty() || !isNativeDesktopHost || activeTabId === null) return;
     const nextSnap = snapshotActiveViewFlags();
     const prevSnap = tabViewFlagsSnapshot.get(activeTabId);
     if (prevSnap === undefined || nextSnap === prevSnap) return;
@@ -2141,8 +2217,8 @@ async function bootstrap() {
       try {
         const { html } = renderCurrentPrintHtml();
         enterLightPaperPrintDom(html, { showEscapeBar: true });
-      } catch {
-        // Ignore if spreadsheet controller is still initializing
+      } catch (err) {
+        console.warn('[desktop-bridge] beforeprint render failed', err);
       }
     }
   });
@@ -2404,9 +2480,25 @@ async function bootstrap() {
         : null;
       updateLanUi(status);
       if (status.localWsUrl && status.roomId && status.pin) {
-        await connectGridToLanRoom(status.localWsUrl, status.roomId, status.pin, l10n().hostDisplayName);
-        const refreshed = await callHostRpc('lan.status', {});
-        updateLanUi(refreshed);
+        try {
+          await connectGridToLanRoom(
+            status.localWsUrl,
+            status.roomId,
+            status.pin,
+            l10n().hostDisplayName,
+          );
+          const refreshed = await callHostRpc('lan.status', {});
+          updateLanUi(refreshed);
+        } catch (connectErr) {
+          console.warn('[desktop-bridge] host WS connect failed after lan.start; rolling back LAN server', connectErr);
+          lanSharedSession = null;
+          await disconnectLocalCollabClient();
+          await callHostRpc('lan.stop', {}).catch((stopErr) => {
+            console.warn('[desktop-bridge] lan.stop rollback failed', stopErr);
+          });
+          updateLanUi({ active: false });
+          throw connectErr;
+        }
       }
       showToast(l10n().lanStarted, 'success');
     } catch (err) {
@@ -2585,18 +2677,47 @@ async function bootstrap() {
   document.getElementById('btn-lan-start')?.addEventListener('click', () => void handleLanStart());
   document.getElementById('btn-lan-stop')?.addEventListener('click', () => void handleLanStop());
 
-  document.getElementById('btn-copy-lan-url')?.addEventListener('click', async () => {
-    if (lanUrlInput?.value) {
-      await navigator.clipboard.writeText(lanUrlInput.value);
-      showToast(l10n().copiedLanUrl, 'success', 2200);
+  async function copyTextToClipboard(text) {
+    try {
+      if (typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function') {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {
+      // Fall through to legacy textarea copy fallback
     }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      if (ta.style) {
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+      }
+      document.body?.appendChild?.(ta);
+      ta.select?.();
+      const copied = typeof document.execCommand === 'function' ? Boolean(document.execCommand('copy')) : false;
+      ta.remove?.();
+      return copied;
+    } catch {
+      return false;
+    }
+  }
+
+  document.getElementById('btn-copy-lan-url')?.addEventListener('click', () => {
+    void (async () => {
+      if (!lanUrlInput?.value) return;
+      const ok = await copyTextToClipboard(lanUrlInput.value);
+      showToast(ok ? l10n().copiedLanUrl : l10n().errCopyClipboard, ok ? 'success' : 'error', ok ? 2200 : 4000);
+    })();
   });
-  document.getElementById('btn-copy-lan-pin')?.addEventListener('click', async () => {
-    const pin = lanPinDisplay?.textContent?.trim();
-    if (pin && pin !== '------') {
-      await navigator.clipboard.writeText(pin);
-      showToast(l10n().copiedLanPin, 'success', 2200);
-    }
+  document.getElementById('btn-copy-lan-pin')?.addEventListener('click', () => {
+    void (async () => {
+      const pin = lanPinDisplay?.textContent?.trim();
+      if (!pin || pin === '------') return;
+      const ok = await copyTextToClipboard(pin);
+      showToast(ok ? l10n().copiedLanPin : l10n().errCopyClipboard, ok ? 'success' : 'error', ok ? 2200 : 4000);
+    })();
   });
 
   for (const id of [
@@ -2759,7 +2880,9 @@ async function bootstrap() {
       ? envInfo.ipcToken
       : null;
     if (typeof envInfo.locale === 'string' && envInfo.locale.trim().length > 0) {
-      applyLocale(envInfo.locale, false);
+      applyLocale(envInfo.locale, false, false);
+    } else {
+      void callHostRpc('app.setLocale', { locale: currentLocale }, 0).catch(() => {});
     }
     applyTheme(envInfo.theme || 'light', false);
     syncTabStateFromResult(envInfo);
@@ -2774,7 +2897,16 @@ async function bootstrap() {
     updateLanUi(envInfo.lanStatus);
   } else if (window.location.pathname.startsWith('/s/')) {
     // Colleague opened `http://<lan-ip>:<port>/s/<room>` in Chrome / Edge / Safari
-    const roomId = decodeURIComponent(window.location.pathname.slice(3)).split('/')[0];
+    let roomId = '';
+    try {
+      roomId = decodeURIComponent(window.location.pathname.slice(3)).split('/')[0].trim();
+    } catch {
+      roomId = '';
+    }
+    if (!roomId) {
+      showToast(l10n().errInvalidLanRoomUrl, 'error', 6000);
+      return;
+    }
     for (const id of ['btn-new-tab', 'btn-open-file', 'btn-save-file', 'btn-save-as', 'btn-share-lan']) {
       const btn = document.getElementById(id);
       if (btn) btn.hidden = true;

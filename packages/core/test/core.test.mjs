@@ -9500,3 +9500,157 @@ test('ATTACHMENTS_OMITTED (4002) shows localized banner in vi/en/zh-CN without d
     dom.restore();
   }
 });
+
+test('readOnly view toggles keep local preview without mutating persisted .xlsx or firing rs-view-change and disable share-lan', async () => {
+  const dom = installPhase2DomMock();
+  try {
+    let viewChangeCount = 0;
+    const el = dom.mountElement((host) => {
+      host.setAttribute('readonly', '');
+      host.addEventListener('rs-view-change', () => {
+        viewChangeCount += 1;
+      });
+    });
+
+    // 1. share-lan toolbar button must be disabled in readOnly mode
+    const shareLanBtn = el.shadowRoot
+      .querySelectorAll('button')
+      .find((b) => b.getAttribute?.('aria-label') === el.controller.messages.shareLan);
+    assert.ok(shareLanBtn, 'share-lan button must exist when app actions are visible');
+    assert.equal(shareLanBtn.disabled, true, 'share-lan button must be disabled in readOnly mode');
+
+    // 2. Ctrl+` in readOnly mode toggles local view override without mutating persisted sheet flags or firing rs-view-change
+    const contentBefore = el.backend.getContentVersion();
+    assert.equal(el.backend.getSheetViewFlags(0).showFormulas, false);
+    el.inputController.handleKeyDown({ key: '`', ctrlKey: true, preventDefault() {} });
+    assert.equal(el.backend.getSheetViewFlags(0).showFormulas, true);
+    assert.equal(viewChangeCount, 0, 'readOnly local view toggle must not emit rs-view-change');
+    assert.equal(
+      el.backend.getContentVersion(),
+      contentBefore,
+      'readOnly local view toggle must not bump persisted workbook contentVersion',
+    );
+
+    // Exported workbook state must NOT persist readOnly showFormulas=true!
+    const persisted = el.backend.getPersistedSheetViewFlags?.(0);
+    assert.deepEqual(
+      persisted,
+      { showGridlines: true, showFormulas: false },
+      'persisted workbook view flags must remain unchanged after readOnly Ctrl+` toggle',
+    );
+
+    el.disconnectedCallback();
+  } finally {
+    dom.restore();
+  }
+});
+
+test('saveWarning messages accurately reflect preserved sheetProtection and externalFormulas across vi-VN, en-US, zh-CN', () => {
+  assert.equal(VI_VN_MESSAGES.saveWarningSheetProtection.includes('sẽ bị gỡ bỏ'), false);
+  assert.equal(VI_VN_MESSAGES.saveWarningExternalFormulas.includes('chuyển thành giá trị tĩnh'), false);
+  assert.equal(EN_US_MESSAGES.saveWarningSheetProtection.toLowerCase().includes('will be removed'), false);
+  assert.equal(EN_US_MESSAGES.saveWarningExternalFormulas.toLowerCase().includes('converted to static'), false);
+  assert.equal(ZH_CN_MESSAGES.saveWarningSheetProtection.includes('将被移除'), false);
+  assert.equal(ZH_CN_MESSAGES.saveWarningExternalFormulas.includes('将转为静态值'), false);
+});
+
+test('zh-CN WASM_FORMULA_ERROR localizes parser diagnostics without leaking raw English words', () => {
+  const dom = installPhase2DomMock();
+  try {
+    const el = dom.mountElement((host) => host.setAttribute('locale', 'zh-CN'));
+    const zhMsg = el.localizeEngineMessage(
+      '[WASM_FORMULA_ERROR] Công thức không hợp lệ tại vị trí byte 5: unexpected token ")" / Invalid formula syntax at byte 5: unexpected token ")".',
+    );
+    assert.ok(/[\u4E00-\u9FFF]/.test(zhMsg), `expected Chinese formula error, got: ${zhMsg}`);
+    assert.equal(
+      /\b(unexpected|token|syntax|expected|invalid|missing)\b/i.test(zhMsg),
+      false,
+      `zh-CN WASM_FORMULA_ERROR must not leak English parser text: ${zhMsg}`,
+    );
+    el.disconnectedCallback();
+  } finally {
+    dom.restore();
+  }
+});
+
+test('WasmBackendAdapter.loadBytes re-fetches binding after xlsLoader reset and frees unadopted engine on failure', async () => {
+  let gen = 0;
+  let freedEngines = 0;
+  let staleConstructorCalled = false;
+
+  const makeBinding = (myGen) => ({
+    isStale: () => myGen !== gen,
+    WorkbookEngine: class {
+      static load_bytes() {
+        if (myGen !== gen) staleConstructorCalled = true;
+        return {
+          set_locale() {},
+          set_timezone_offset_minutes() {},
+          set_clock_unix_ms() {},
+          recalculate() {
+            throw new Error('simulated non-trap recalc failure');
+          },
+          free() {
+            freedEngines += 1;
+          },
+        };
+      }
+      constructor() {}
+      set_table_mode() {}
+      set_timezone_offset_minutes() {}
+      set_clock_unix_ms() {}
+      set_cell_coord_tags() {}
+      set_sheet_metrics() {}
+      sheet_names() {
+        return ['Sheet1'];
+      }
+      sheet_tab_colors() {
+        return new Uint32Array([0]);
+      }
+      sheet_hidden_flags() {
+        return new Uint8Array([0]);
+      }
+      sheet_ids() {
+        return new Uint32Array([0]);
+      }
+      sheet_metrics() {
+        return new Float64Array([100, 26, 24, 100, 44, 28, 0, 0, 2600, 2400]);
+      }
+      list_sheets() {
+        return JSON.stringify([{ index: 0, name: 'Sheet1', hidden: false }]);
+      }
+      active_sheet() {
+        return 0;
+      }
+      used_bounds() {
+        return new Uint32Array([0, 0]);
+      }
+      ensure_grid() {}
+      set_selection() {}
+      set_peers() {}
+      set_peer_presence() {}
+      free() {}
+    },
+  });
+
+  const ole2Dummy = new Uint8Array([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 0, 0]);
+  const backend = new WasmBackendAdapter({
+    wasmModule: async () => {
+      gen += 1;
+      return makeBinding(gen);
+    },
+    xlsLazyLoader: async () => {
+      // Simulate a trap reset invalidating gen 1 while async .xls conversion is in flight!
+      gen += 1;
+      return { kind: 'xlsx-bytes', bytes: new Uint8Array([0x50, 0x4b, 0x03, 0x04]) };
+    },
+  });
+
+  await assert.rejects(
+    () => backend.loadBytes(ole2Dummy, true),
+    /simulated non-trap recalc failure/,
+  );
+  assert.equal(staleConstructorCalled, false, 'loadBytes must refresh stale binding after await xlsLoader()');
+  assert.equal(freedEngines, 1, 'loadBytes must free unadopted WorkbookEngine when recalculate() throws');
+  backend.dispose();
+});

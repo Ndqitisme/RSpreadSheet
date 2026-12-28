@@ -5,7 +5,7 @@
  */
 
 import * as fullPkg from '../../wasm/dist/pkg/rspreadsheet_wasm.js';
-import { fetchWasmBinary } from './wasm-loader.js';
+import { fetchWasmBinary, isWasmTrapError } from './wasm-loader.js';
 
 declare const __RS_FULL_WASM_GZ__: string | undefined;
 declare const __RS_FULL_WASM_RAW__: string | undefined;
@@ -19,11 +19,24 @@ const FULL_WASM_RAW_NAME =
     ? __RS_FULL_WASM_RAW__
     : 'rspreadsheet_wasm_bg.wasm';
 
+interface ResettableWasmPkg {
+  __rspreadsheet_reset?: () => void;
+}
+
 let initPromise: Promise<void> | null = null;
+
+function resetFullRuntime(): void {
+  initPromise = null;
+  try {
+    (fullPkg as ResettableWasmPkg).__rspreadsheet_reset?.();
+  } catch {
+    // ignore post-trap reset error
+  }
+}
 
 async function ensureFullReady(): Promise<void> {
   if (!initPromise) {
-    initPromise = (async () => {
+    const run = (async () => {
       const base = new URL('./', import.meta.url).href;
       const bytes = await fetchWasmBinary(
         `${base}${FULL_WASM_GZ_NAME}`,
@@ -31,18 +44,23 @@ async function ensureFullReady(): Promise<void> {
       );
       await fullPkg.default({ module_or_path: bytes });
     })().catch((err) => {
-      initPromise = null;
+      if (initPromise === run) {
+        initPromise = null;
+      }
       throw err;
     });
+    initPromise = run;
   }
   return initPromise;
 }
 
 export async function recalculateXlsx(xlsxBytes: Uint8Array): Promise<Uint8Array> {
   await ensureFullReady();
-  const engine = fullPkg.WorkbookEngine.load_bytes(xlsxBytes, false);
+  let engine: ReturnType<typeof fullPkg.WorkbookEngine.load_bytes> | null = null;
+  let trapped = false;
   try {
-    const ext = engine as unknown as {
+    engine = fullPkg.WorkbookEngine.load_bytes(xlsxBytes, false);
+    const ext = engine as {
       set_timezone_offset_minutes?: (offset: number) => void;
       set_clock_unix_ms?: (ms: number) => void;
       recalculate(): number;
@@ -52,7 +70,21 @@ export async function recalculateXlsx(xlsxBytes: Uint8Array): Promise<Uint8Array
     ext.set_clock_unix_ms?.(Date.now());
     ext.recalculate();
     return engine.save_xlsx();
+  } catch (err) {
+    if (isWasmTrapError(err)) {
+      trapped = true;
+      resetFullRuntime();
+    }
+    throw err;
   } finally {
-    engine.free();
+    if (engine && !trapped) {
+      try {
+        engine.free();
+      } catch (freeErr) {
+        if (isWasmTrapError(freeErr)) {
+          resetFullRuntime();
+        }
+      }
+    }
   }
 }

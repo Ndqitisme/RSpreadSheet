@@ -121,7 +121,7 @@ impl fmt::Display for WasmEngineError {
         match self {
             Self::EmptyInput => write!(
                 f,
-                "[{code}] Dữ liệu đầu vào rỗng (0 byte); vui lòng chọn tệp .xlsx hoặc .csv hợp lệ / Input buffer is empty (0 bytes)."
+                "[{code}] Dữ liệu đầu vào rỗng (0 byte); chọn tệp .xlsx, .xls hoặc .csv hợp lệ / Input buffer is empty (0 bytes)."
             ),
             Self::InputTooLarge { size, max } => write!(
                 f,
@@ -136,11 +136,11 @@ impl fmt::Display for WasmEngineError {
             }
             Self::LegacyXlsDetected => write!(
                 f,
-                "[{code}] Phát hiện tệp Excel .xls cổ điển (OLE2 BIFF8); hãy chuyển qua mô-đun tải lười @rspreadsheet/wasm-xls / Legacy OLE2 .xls detected; route through @rspreadsheet/wasm-xls."
+                "[{code}] Phát hiện tệp Excel .xls cổ điển (OLE2 BIFF8); chuyển qua mô-đun tải lười @rspreadsheet/wasm-xls / Legacy OLE2 .xls detected; route through @rspreadsheet/wasm-xls."
             ),
             Self::EncryptedWorkbook => write!(
                 f,
-                "[{code}] Bảng tính đang được mã hóa bằng mật khẩu; hãy gỡ mật khẩu trong Excel trước khi mở / Workbook is password-protected; remove encryption before opening."
+                "[{code}] Bảng tính đang được mã hóa bằng mật khẩu; gỡ mật khẩu trong Excel trước khi mở / Workbook is password-protected; remove encryption before opening."
             ),
             Self::SheetOutOfRange { sheet, count } => write!(
                 f,
@@ -152,11 +152,11 @@ impl fmt::Display for WasmEngineError {
             ),
             Self::SortAcrossMergedCells => write!(
                 f,
-                "[{code}] Các ô gộp trong vùng sắp xếp có kích thước khác nhau; hãy tách ô, sau đó sắp xếp lại / The merged cells in the range differ in size; unmerge them, then sort again."
+                "[{code}] Các ô gộp trong vùng sắp xếp có kích thước khác nhau; tách ô, sau đó sắp xếp lại / The merged cells in the range differ in size; unmerge them, then sort again."
             ),
             Self::MergedCellsInRange => write!(
                 f,
-                "[{code}] Vùng dữ liệu có ô gộp; hãy tách ô, sau đó thực hiện lại / The range contains merged cells; unmerge them, then try again."
+                "[{code}] Vùng dữ liệu có ô gộp; tách ô, sau đó thực hiện lại / The range contains merged cells; unmerge them, then try again."
             ),
             Self::InvalidFilterCount => write!(
                 f,
@@ -192,27 +192,27 @@ impl fmt::Display for WasmEngineError {
             ),
             Self::LastVisibleSheet => write!(
                 f,
-                "[{code}] Sổ tính phải có ít nhất một trang tính hiển thị; hãy hiện một trang tính khác, sau đó ẩn trang tính này / A workbook must contain at least one visible sheet; unhide another sheet, then hide this one."
+                "[{code}] Bảng tính phải có ít nhất một trang tính hiển thị; hiện một trang tính khác, sau đó ẩn trang tính này / A workbook must contain at least one visible sheet; unhide another sheet, then hide this one."
             ),
             Self::PasteDoesNotFit => write!(
                 f,
-                "[{code}] Vùng dán vượt quá dòng hoặc cột cuối cùng của trang tính; hãy chọn ô bắt đầu khác, sau đó dán lại / The pasted area reaches past the last row or column; select another starting cell, then paste again."
+                "[{code}] Vùng dán vượt quá dòng hoặc cột cuối cùng của trang tính; chọn ô bắt đầu khác, sau đó dán lại / The pasted area reaches past the last row or column; select another starting cell, then paste again."
             ),
             Self::CutCellsGone => write!(
                 f,
-                "[{code}] Các ô đã cắt không còn trong sổ tính; hãy cắt lại, sau đó dán / The cut cells are no longer in the workbook; cut again, then paste."
+                "[{code}] Các ô đã cắt không còn trong bảng tính; cắt lại, sau đó dán / The cut cells are no longer in the workbook; cut again, then paste."
             ),
             Self::SeriesNeedsStart => write!(
                 f,
-                "[{code}] Ô đầu tiên của vùng chọn cần chứa số hoặc ngày; hãy nhập giá trị bắt đầu, sau đó điền chuỗi / The first selected cell must contain a number or a date; enter the starting value, then fill the series."
+                "[{code}] Ô đầu tiên của vùng chọn cần chứa số hoặc ngày; nhập giá trị bắt đầu, sau đó điền chuỗi / The first selected cell must contain a number or a date; enter the starting value, then fill the series."
             ),
             Self::SeriesNeedsStop => write!(
                 f,
-                "[{code}] Vùng chọn không có điểm kết thúc; hãy nhập giá trị dừng nằm trên chiều của bước nhảy, sau đó điền chuỗi / The selection has no end; enter a stop value that the step leads to, then fill the series."
+                "[{code}] Vùng chọn không có điểm kết thúc; nhập giá trị dừng nằm trên chiều của bước nhảy, sau đó điền chuỗi / The selection has no end; enter a stop value that the step leads to, then fill the series."
             ),
             Self::SeriesNeedsNumber => write!(
                 f,
-                "[{code}] Bước nhảy và giá trị dừng phải là số hoặc ngày; hãy sửa giá trị, sau đó điền chuỗi / The step and stop values must be numbers or dates; correct them, then fill the series."
+                "[{code}] Bước nhảy và giá trị dừng phải là số hoặc ngày; sửa giá trị, sau đó điền chuỗi / The step and stop values must be numbers or dates; correct them, then fill the series."
             ),
             Self::FormulaParse(err) => write!(
                 f,
@@ -223,7 +223,7 @@ impl fmt::Display for WasmEngineError {
                 if *max_links == 0 {
                     write!(
                         f,
-                        "[{code}] Sổ tính này không có liên kết bảng tính ngoài nào nên không thể tham chiếu [{index}] / This workbook has no external workbook links; external reference [{index}] is not allowed."
+                        "[{code}] Bảng tính này không có liên kết bảng tính ngoài nào nên không thể tham chiếu [{index}] / This workbook has no external workbook links; external reference [{index}] is not allowed."
                     )
                 } else {
                     write!(

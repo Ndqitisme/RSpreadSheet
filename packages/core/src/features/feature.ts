@@ -53,7 +53,7 @@ export interface FeatureHost {
   /** Toggles the Focus Cell Crosshair overlay without mutating workbook data. */
   setFocusCrosshair?(enabled: boolean): void;
   /** Refreshes view-only chrome (e.g. active local Filter View banner) after local view mutations. */
-  syncViewState?(): void;
+  syncViewState?(localOnly?: boolean): void;
 }
 
 export interface Feature {

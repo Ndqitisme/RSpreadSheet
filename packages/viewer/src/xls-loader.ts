@@ -5,7 +5,7 @@
  */
 
 import * as xlsPkg from '../../wasm-xls/dist/pkg/rspreadsheet_xls.js';
-import { fetchWasmBinary } from './wasm-loader.js';
+import { fetchWasmBinary, isWasmTrapError } from './wasm-loader.js';
 
 declare const __RS_XLS_WASM_GZ__: string | undefined;
 declare const __RS_XLS_WASM_RAW__: string | undefined;
@@ -19,11 +19,24 @@ const XLS_WASM_RAW_NAME =
     ? __RS_XLS_WASM_RAW__
     : 'rspreadsheet_xls_bg.wasm';
 
+interface ResettableWasmPkg {
+  __rspreadsheet_reset?: () => void;
+}
+
 let initPromise: Promise<void> | null = null;
+
+function resetXlsRuntime(): void {
+  initPromise = null;
+  try {
+    (xlsPkg as ResettableWasmPkg).__rspreadsheet_reset?.();
+  } catch {
+    // ignore post-trap reset error
+  }
+}
 
 async function ensureXlsReady(): Promise<void> {
   if (!initPromise) {
-    initPromise = (async () => {
+    const run = (async () => {
       const base = new URL('./', import.meta.url).href;
       const bytes = await fetchWasmBinary(
         `${base}${XLS_WASM_GZ_NAME}`,
@@ -31,14 +44,24 @@ async function ensureXlsReady(): Promise<void> {
       );
       await xlsPkg.default({ module_or_path: bytes });
     })().catch((err) => {
-      initPromise = null;
+      if (initPromise === run) {
+        initPromise = null;
+      }
       throw err;
     });
+    initPromise = run;
   }
   return initPromise;
 }
 
 export async function convertXlsToXlsx(ole2Bytes: Uint8Array): Promise<Uint8Array> {
   await ensureXlsReady();
-  return xlsPkg.convert_xls_to_xlsx(ole2Bytes);
+  try {
+    return xlsPkg.convert_xls_to_xlsx(ole2Bytes);
+  } catch (err) {
+    if (isWasmTrapError(err)) {
+      resetXlsRuntime();
+    }
+    throw err;
+  }
 }
