@@ -8,6 +8,7 @@ pub mod axis;
 pub mod drawing;
 pub mod features;
 pub mod formula_refs;
+pub mod hash;
 pub mod ids;
 pub mod intern;
 pub mod sheet;
@@ -28,15 +29,17 @@ pub use drawing::{
     SheetDrawing,
 };
 pub use features::{
-    AutoFilterState, CellComment, CfValueObject, ColumnFilter, ColumnFilterKind, FilterCondition,
-    ComparisonOperator, ConditionalFormatKind, ConditionalFormatRule, DataValidationKind,
-    DataValidationRule, DxfStyle, HeaderFooterSetup, Hyperlink, IconSetKind, MergeError,
-    MergedRegion, PageMargins, PageOrder, PageOrientation, PageSetup, PaperSize, RuleId, SortOrder,
-    SortSpec, TableColumnDef, TableDef, TableStyleInfo, TextOperator, TimePeriod,
-    TotalsRowFunction, ValidationErrorStyle, allocate_unique_table_name, dedupe_table_col_name,
-    resolve_stable_range, resolve_table_column_names, rewrite_table_name_in_formula,
-    rule_base_cell, table_col_needs_inner_brackets_after_at,
+    AutoFilterState, CellComment, CfValueObject, ColumnFilter, ColumnFilterKind,
+    ComparisonOperator, ConditionalFormatKind, ConditionalFormatRule, DataBarAxisPosition,
+    DataBarDirection, DataBarExt, DataValidationKind, DataValidationRule, DxfStyle,
+    FilterCondition, HeaderFooterSetup, Hyperlink, IconSetKind, MergeError, MergedRegion,
+    PageMargins, PageOrder, PageOrientation, PageSetup, PaperSize, RuleId, SortOrder, SortSpec,
+    TableColumnDef, TableDef, TableStyleInfo, TextOperator, TimePeriod, TotalsRowFunction,
+    ValidationErrorStyle, allocate_unique_table_name, dedupe_table_col_name, resolve_stable_range,
+    resolve_table_column_names, rewrite_table_name_in_formula, rule_base_cell,
+    table_col_needs_inner_brackets_after_at,
 };
+pub use hash::{CoordBuildHasher, CoordHashMap, CoordHashSet, CoordHasher};
 pub use ids::{
     CellCoord, ColId, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, FormulaId, MAX_PEER_ID, MAX_SEQ, RowId,
     SEQ_BITS, SheetId, StableAxisId, StableRange, StringId, StyleId, VisualRect,

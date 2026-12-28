@@ -1806,7 +1806,7 @@ fn regression_n4_calc_xlfn_100_percent_sync_and_let_lambda_complex_scoping() {
     let model_xlws_fns = extract_quoted_upper_names(&fn_body[..xlws_split]);
     let model_xlfn_fns = extract_quoted_upper_names(&fn_body[xlws_split + 14..xlfn_split]);
     assert_eq!(model_xlws_fns.len(), 3);
-    assert_eq!(model_xlfn_fns.len(), 102);
+    assert_eq!(model_xlfn_fns.len(), 153);
 
     for f in &model_xlws_fns {
         let call = format!("{f}(A1)");

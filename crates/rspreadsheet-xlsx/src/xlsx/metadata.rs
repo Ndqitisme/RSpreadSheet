@@ -2,14 +2,14 @@
 //! reader and depth-safe non-destructive merger, `[Content_Types].xml` / `.rels` helpers, and
 //! internal round-trip binding sidecar (`SheetId` ↔ OPC target / Chartsheets / non-`XLDAPR` `cm`/`vm`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use quick_xml::Reader;
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::writer::Writer;
 use rspreadsheet_model::{
-    BorderEdge, BorderStyle, CellBorders, CellProtection, CellStyle, ColId, HorizontalAlign, RowId,
-    SheetId, StyleId, UnderlineStyle, VerticalAlign, VisualRect,
+    BorderEdge, BorderStyle, CellBorders, CellError, CellProtection, CellStyle, ColId,
+    HorizontalAlign, RowId, SheetId, StyleId, UnderlineStyle, VerticalAlign, VisualRect,
 };
 
 use crate::IoError;
@@ -56,6 +56,8 @@ pub struct ParsedMetadataInfo {
     pub cell_metadata_count: u32,
     /// `true` if `<futureMetadata name="XLDAPR">` already exists.
     pub has_xldapr_future_metadata: bool,
+    /// Maps 1-based `vm` indices pointing to `_error` `XLRICHVALUE` records to their [`CellError`].
+    pub rich_value_errors: HashMap<u32, CellError>,
 }
 
 /// Parses `xl/metadata.xml` with strict XML tree `depth` tracking to locate all `1-based` `cm`
@@ -578,7 +580,10 @@ fn write_xldapr_cell_bk(
     Ok(())
 }
 
-fn rewrite_count_attr(e: &BytesStart<'_>, new_count: u32) -> Result<BytesStart<'static>, IoError> {
+pub(crate) fn rewrite_count_attr(
+    e: &BytesStart<'_>,
+    new_count: u32,
+) -> Result<BytesStart<'static>, IoError> {
     let tag_name = e.name().as_ref().to_string();
     let mut out = BytesStart::new(tag_name);
     let mut saw_count = false;

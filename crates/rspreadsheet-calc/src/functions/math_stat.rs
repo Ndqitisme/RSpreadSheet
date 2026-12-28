@@ -1576,14 +1576,108 @@ fn intersect_sorted_u32(a: &[u32], b: &[u32]) -> Vec<u32> {
     out
 }
 
+enum CriteriaGrid {
+    Scalar(EvalScalar),
+    Array(Array2D),
+}
+
+impl CriteriaGrid {
+    fn from_eval(session: &mut EvalSession<'_>, val: &EvalValue) -> Result<Self, CellError> {
+        if let EvalValue::Reference(rref) = val {
+            if rref.areas.len() != 1 {
+                return Err(CellError::Value);
+            }
+            let area = &rref.areas[0];
+            if session.record_active_cycles_in_area(&area.target, area.rect) {
+                return Err(CellError::Calc);
+            }
+            if area.rect.is_single_cell() {
+                let sc = session.read_cell_at(&area.target, area.rect.top_row, area.rect.left_col);
+                return Ok(Self::Scalar(sc));
+            }
+            let arr = session.materialize_area(area)?;
+            return if arr.is_single() {
+                Ok(Self::Scalar(
+                    arr.values.into_iter().next().unwrap_or(EvalScalar::Empty),
+                ))
+            } else {
+                Ok(Self::Array(arr))
+            };
+        }
+        if let Some(sc) = session.try_as_fast_scalar(val) {
+            return Ok(Self::Scalar(sc));
+        }
+        let arr = session.to_array(val)?;
+        if arr.is_single() {
+            Ok(Self::Scalar(
+                arr.values.into_iter().next().unwrap_or(EvalScalar::Empty),
+            ))
+        } else {
+            Ok(Self::Array(arr))
+        }
+    }
+
+    #[inline]
+    fn shape(&self) -> (usize, usize) {
+        match self {
+            Self::Scalar(_) => (1, 1),
+            Self::Array(arr) => (arr.rows, arr.cols),
+        }
+    }
+
+    #[inline]
+    fn is_array(&self) -> bool {
+        matches!(self, Self::Array(_))
+    }
+
+    /// Returns `Some(&EvalScalar)` at `(r, c)` under Excel 365 2D broadcast rules, or `None`
+    /// when `(r, c)` exceeds a `>1`-sized axis (distinct from a literal `#N/A` criterion).
+    #[inline]
+    fn get_broadcast_checked(&self, r: usize, c: usize) -> Option<&EvalScalar> {
+        match self {
+            Self::Scalar(sc) => Some(sc),
+            Self::Array(arr) => {
+                let rr = if arr.rows == 1 { 0 } else { r };
+                let cc = if arr.cols == 1 { 0 } else { c };
+                if rr >= arr.rows || cc >= arr.cols {
+                    None
+                } else {
+                    Some(arr.get(rr, cc))
+                }
+            }
+        }
+    }
+}
+
+fn compute_criteria_broadcast_shape(
+    grids: &[CriteriaGrid],
+) -> Result<Option<(usize, usize)>, CellError> {
+    if !grids.iter().any(CriteriaGrid::is_array) {
+        return Ok(None);
+    }
+    let mut rows = 1usize;
+    let mut cols = 1usize;
+    for g in grids {
+        let (gr, gc) = g.shape();
+        rows = rows.max(gr);
+        cols = cols.max(gc);
+    }
+    let total = rows.checked_mul(cols).ok_or(CellError::Num)?;
+    if total > MAX_ARRAY_CELLS {
+        return Err(CellError::Num);
+    }
+    Ok(Some((rows, cols)))
+}
+
 fn collect_indexed_candidates(
     sess: &EvalSession<'_>,
-    pairs: &[(RangeOrArray<'_>, CompiledCriteria)],
+    roas: &[RangeOrArray<'_>],
+    crits: &[CompiledCriteria],
     date1904: bool,
 ) -> Option<(Vec<u32>, Vec<usize>)> {
     let mut indexed: Vec<(usize, std::sync::Arc<Vec<u32>>)> = Vec::new();
     let mut unindexed: Vec<usize> = Vec::new();
-    for (idx, (roa, crit)) in pairs.iter().enumerate() {
+    for (idx, (roa, crit)) in roas.iter().zip(crits.iter()).enumerate() {
         if let Some(offsets) = roa.try_exact_offsets(sess, crit, date1904) {
             indexed.push((idx, offsets));
         } else {
@@ -1607,67 +1701,32 @@ fn collect_indexed_candidates(
     Some((cur, unindexed))
 }
 
-fn fn_countif(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
-    if args.len() != 2 {
-        return EvalValue::error(CellError::Value);
-    }
-    fn_countifs(session, args)
-}
-
-fn fn_countifs(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
-    if args.len() < 2 || args.len() % 2 != 0 {
-        return EvalValue::error(CellError::Value);
-    }
-    let date1904 = session.date1904();
-    let pair_count = args.len() / 2;
-
-    let mut pairs: Vec<(RangeOrArray<'_>, CompiledCriteria)> = Vec::with_capacity(pair_count);
-    let mut expected_dims: Option<(u32, u32)> = None;
-
-    for p in 0..pair_count {
-        let roa = match RangeOrArray::from_eval(session, &args[p * 2], None) {
-            Ok(r) => r,
-            Err(e) => return EvalValue::error(e),
-        };
-        let dims = roa.dims();
-        if let Some(exp) = expected_dims {
-            if dims != exp {
-                return EvalValue::error(CellError::Value);
-            }
-        } else {
-            expected_dims = Some(dims);
-        }
-        let crit_sc = session.to_scalar(&args[p * 2 + 1]);
-        pairs.push((roa, CompiledCriteria::compile(&crit_sc, date1904)));
-    }
-
-    let (r_span, c_span) = expected_dims.unwrap();
-
-    // Check EVERY referenced criteria range against `active_cells` / circular spills BEFORE
-    // taking any indexed/sparse shortcut so 0-match self-cycles or 2-cell cycles never bypass `#CALC!`.
-    let mut any_cycle = false;
-    for (roa, _) in &pairs {
-        any_cycle |= roa.record_active_cycles(session);
-    }
-    if any_cycle {
-        return EvalValue::error(CellError::Calc);
-    }
+fn eval_countifs_single(
+    session: &EvalSession<'_>,
+    roas: &[RangeOrArray<'_>],
+    crits: &[CompiledCriteria],
+    dims: (u32, u32),
+    date1904: bool,
+) -> EvalScalar {
+    let (r_span, c_span) = dims;
 
     // Per-recalc-pass exact criteria posting-list fast path (`O(|min_matches|)`!).
     if r_span == 1 || c_span == 1 {
         let is_vertical = c_span == 1;
-        if let Some((candidates, unindexed)) = collect_indexed_candidates(session, &pairs, date1904) {
-            for (roa, _) in &pairs {
+        if let Some((candidates, unindexed)) =
+            collect_indexed_candidates(session, roas, crits, date1904)
+        {
+            for roa in roas {
                 if let Err(e) = roa.validate_target(session) {
-                    return EvalValue::error(e);
+                    return EvalScalar::Error(e);
                 }
             }
             if unindexed.is_empty() || candidates.is_empty() {
-                return EvalValue::number(candidates.len() as f64);
+                return EvalScalar::Number(candidates.len() as f64);
             }
             let readers: Vec<(FastRoaReader<'_, '_>, &CompiledCriteria)> = unindexed
                 .iter()
-                .map(|&idx| (FastRoaReader::new(session, &pairs[idx].0), &pairs[idx].1))
+                .map(|&idx| (FastRoaReader::new(session, &roas[idx]), &crits[idx]))
                 .collect();
             let mut cycle_hit: Option<rspreadsheet_model::CellCoord> = None;
             let mut count = 0u64;
@@ -1688,25 +1747,26 @@ fn fn_countifs(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
             if let Some(ch) = cycle_hit {
                 session.record_cycle_hit(ch);
             }
-            return EvalValue::number(count as f64);
+            return EvalScalar::Number(count as f64);
         }
     }
 
     let mut cycle_hit: Option<rspreadsheet_model::CellCoord> = None;
 
-    if let Some(driver_idx) = pairs.iter().position(|(_, c)| !c.matches_empty()) {
-        let other_readers: Vec<(FastRoaReader<'_, '_>, &CompiledCriteria)> = pairs
+    if let Some(driver_idx) = crits.iter().position(|c| !c.matches_empty()) {
+        let other_readers: Vec<(FastRoaReader<'_, '_>, &CompiledCriteria)> = roas
             .iter()
+            .zip(crits.iter())
             .enumerate()
             .filter(|&(idx, _)| idx != driver_idx)
             .map(|(_, (roa, crit))| (FastRoaReader::new(session, roa), crit))
             .collect();
         let mut count = 0u64;
-        let res = pairs[driver_idx].0.for_each_populated(
+        let res = roas[driver_idx].for_each_populated(
             session,
             &mut cycle_hit,
             |r_off, c_off, sc, cyc| {
-                if !pairs[driver_idx].1.matches(&sc, date1904) {
+                if !crits[driver_idx].matches(&sc, date1904) {
                     return;
                 }
                 for (reader, other_crit) in &other_readers {
@@ -1722,14 +1782,14 @@ fn fn_countifs(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
             session.record_cycle_hit(ch);
         }
         return match res {
-            Ok(()) => EvalValue::number(count as f64),
-            Err(e) => EvalValue::error(e),
+            Ok(()) => EvalScalar::Number(count as f64),
+            Err(e) => EvalScalar::Error(e),
         };
     }
 
     let total_cells = (r_span as u64).saturating_mul(c_span as u64);
     let mut non_empty_coords = std::collections::HashSet::new();
-    for (roa, _) in &pairs {
+    for roa in roas {
         let r = roa.for_each_populated(session, &mut cycle_hit, |r_off, c_off, _, _| {
             non_empty_coords.insert((r_off, c_off));
         });
@@ -1737,12 +1797,12 @@ fn fn_countifs(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
             if let Some(ch) = cycle_hit {
                 session.record_cycle_hit(ch);
             }
-            return EvalValue::error(e);
+            return EvalScalar::Error(e);
         }
     }
     let mut failed = 0u64;
     for (r_off, c_off) in non_empty_coords {
-        let all_ok = pairs.iter().all(|(roa, crit)| {
+        let all_ok = roas.iter().zip(crits.iter()).all(|(roa, crit)| {
             crit.matches(
                 &roa.get_offset(session, r_off, c_off, &mut cycle_hit),
                 date1904,
@@ -1755,7 +1815,101 @@ fn fn_countifs(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if let Some(ch) = cycle_hit {
         session.record_cycle_hit(ch);
     }
-    EvalValue::number(total_cells.saturating_sub(failed) as f64)
+    EvalScalar::Number(total_cells.saturating_sub(failed) as f64)
+}
+
+fn fn_countif(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+    if args.len() != 2 {
+        return EvalValue::error(CellError::Value);
+    }
+    fn_countifs(session, args)
+}
+
+fn fn_countifs(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+    if args.len() < 2 || args.len() % 2 != 0 {
+        return EvalValue::error(CellError::Value);
+    }
+    let date1904 = session.date1904();
+    let pair_count = args.len() / 2;
+
+    let mut roas: Vec<RangeOrArray<'_>> = Vec::with_capacity(pair_count);
+    let mut crit_grids: Vec<CriteriaGrid> = Vec::with_capacity(pair_count);
+    let mut expected_dims: Option<(u32, u32)> = None;
+
+    for p in 0..pair_count {
+        let roa = match RangeOrArray::from_eval(session, &args[p * 2], None) {
+            Ok(r) => r,
+            Err(e) => return EvalValue::error(e),
+        };
+        let dims = roa.dims();
+        if let Some(exp) = expected_dims {
+            if dims != exp {
+                return EvalValue::error(CellError::Value);
+            }
+        } else {
+            expected_dims = Some(dims);
+        }
+        let grid = match CriteriaGrid::from_eval(session, &args[p * 2 + 1]) {
+            Ok(g) => g,
+            Err(e) => return EvalValue::error(e),
+        };
+        roas.push(roa);
+        crit_grids.push(grid);
+    }
+
+    let Some(dims) = expected_dims else {
+        return EvalValue::error(CellError::Value);
+    };
+
+    // Check EVERY referenced criteria range against `active_cells` / circular spills BEFORE
+    // taking any indexed/sparse shortcut so 0-match self-cycles or 2-cell cycles never bypass `#CALC!`.
+    let mut any_cycle = false;
+    for roa in &roas {
+        any_cycle |= roa.record_active_cycles(session);
+    }
+    if any_cycle {
+        return EvalValue::error(CellError::Calc);
+    }
+
+    let broadcast_shape = match compute_criteria_broadcast_shape(&crit_grids) {
+        Ok(s) => s,
+        Err(e) => return EvalValue::error(e),
+    };
+
+    let Some((out_rows, out_cols)) = broadcast_shape else {
+        let crits: Vec<CompiledCriteria> = crit_grids
+            .iter()
+            .map(|g| {
+                let sc = g.get_broadcast_checked(0, 0).unwrap_or(&EvalScalar::Empty);
+                CompiledCriteria::compile(sc, date1904)
+            })
+            .collect();
+        return EvalValue::Scalar(eval_countifs_single(session, &roas, &crits, dims, date1904));
+    };
+
+    let mut values = Vec::with_capacity(out_rows * out_cols);
+    let mut crits = Vec::with_capacity(pair_count);
+    for r in 0..out_rows {
+        for c in 0..out_cols {
+            crits.clear();
+            let mut out_of_bounds = false;
+            for g in &crit_grids {
+                match g.get_broadcast_checked(r, c) {
+                    Some(sc) => crits.push(CompiledCriteria::compile(sc, date1904)),
+                    None => {
+                        out_of_bounds = true;
+                        break;
+                    }
+                }
+            }
+            if out_of_bounds {
+                values.push(EvalScalar::Error(CellError::NA));
+            } else {
+                values.push(eval_countifs_single(session, &roas, &crits, dims, date1904));
+            }
+        }
+    }
+    EvalValue::Array(Array2D::new(out_rows, out_cols, values))
 }
 
 #[inline]
@@ -1847,58 +2001,23 @@ fn fn_countunique(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValu
     EvalValue::number(seen.len() as f64)
 }
 
-/// Google Sheets `COUNTUNIQUEIFS(count_range, criteria_range1, criterion1, ...)`:
-/// Counts distinct non-empty values in `count_range` at positions satisfying every
-/// `(criteria_range, criterion)` pair, preserving `record_active_cycles_in_area` safety.
-fn fn_countuniqueifs(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
-    if args.len() < 3 || (args.len() - 1) % 2 != 0 {
-        return EvalValue::error(CellError::Value);
-    }
-    let date1904 = session.date1904();
-    let count_roa = match RangeOrArray::from_eval(session, &args[0], None) {
-        Ok(r) => r,
-        Err(e) => return EvalValue::error(e),
-    };
-    let dims = count_roa.dims();
-    let pair_count = (args.len() - 1) / 2;
-
-    let mut pairs: Vec<(RangeOrArray<'_>, CompiledCriteria)> = Vec::with_capacity(pair_count);
-    for p in 0..pair_count {
-        let croa = match RangeOrArray::from_eval(session, &args[1 + p * 2], None) {
-            Ok(r) => r,
-            Err(e) => return EvalValue::error(e),
-        };
-        if croa.dims() != dims {
-            return EvalValue::error(CellError::Value);
-        }
-        let crit = CompiledCriteria::compile(&session.to_scalar(&args[2 + p * 2]), date1904);
-        pairs.push((croa, crit));
-    }
-
-    let mut any_cycle = count_roa.record_active_cycles(session);
-    for (croa, _) in &pairs {
-        any_cycle |= croa.record_active_cycles(session);
-    }
-    if any_cycle {
-        return EvalValue::error(CellError::Calc);
-    }
-
-    if let Err(e) = count_roa.validate_target(session) {
-        return EvalValue::error(e);
-    }
-    for (croa, _) in &pairs {
-        if let Err(e) = croa.validate_target(session) {
-            return EvalValue::error(e);
-        }
-    }
-
+fn eval_countuniqueifs_single(
+    session: &EvalSession<'_>,
+    count_roa: &RangeOrArray<'_>,
+    roas: &[RangeOrArray<'_>],
+    crits: &[CompiledCriteria],
+    dims: (u32, u32),
+    date1904: bool,
+) -> EvalScalar {
     if dims.0 == 1 || dims.1 == 1 {
         let is_vertical = dims.1 == 1;
-        if let Some((candidates, unindexed)) = collect_indexed_candidates(session, &pairs, date1904) {
-            let count_reader = FastRoaReader::new(session, &count_roa);
+        if let Some((candidates, unindexed)) =
+            collect_indexed_candidates(session, roas, crits, date1904)
+        {
+            let count_reader = FastRoaReader::new(session, count_roa);
             let unindexed_readers: Vec<(FastRoaReader<'_, '_>, &CompiledCriteria)> = unindexed
                 .iter()
-                .map(|&idx| (FastRoaReader::new(session, &pairs[idx].0), &pairs[idx].1))
+                .map(|&idx| (FastRoaReader::new(session, &roas[idx]), &crits[idx]))
                 .collect();
             let mut seen: std::collections::HashSet<ScalarKey> = std::collections::HashSet::new();
             let mut cycle_hit: Option<rspreadsheet_model::CellCoord> = None;
@@ -1926,12 +2045,13 @@ fn fn_countuniqueifs(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalV
             if let Some(ch) = cycle_hit {
                 session.record_cycle_hit(ch);
             }
-            return EvalValue::number(seen.len() as f64);
+            return EvalScalar::Number(seen.len() as f64);
         }
     }
 
-    let crit_readers: Vec<(FastRoaReader<'_, '_>, &CompiledCriteria)> = pairs
+    let crit_readers: Vec<(FastRoaReader<'_, '_>, &CompiledCriteria)> = roas
         .iter()
+        .zip(crits.iter())
         .map(|(croa, crit)| (FastRoaReader::new(session, croa), crit))
         .collect();
     let mut seen: std::collections::HashSet<ScalarKey> = std::collections::HashSet::new();
@@ -1952,8 +2072,199 @@ fn fn_countuniqueifs(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalV
         session.record_cycle_hit(ch);
     }
     match res {
-        Ok(()) => EvalValue::number(seen.len() as f64),
-        Err(e) => EvalValue::error(e),
+        Ok(()) => EvalScalar::Number(seen.len() as f64),
+        Err(e) => EvalScalar::Error(e),
+    }
+}
+
+/// Google Sheets `COUNTUNIQUEIFS(count_range, criteria_range1, criterion1, ...)`:
+/// Counts distinct non-empty values in `count_range` at positions satisfying every
+/// `(criteria_range, criterion)` pair, preserving `record_active_cycles_in_area` safety.
+fn fn_countuniqueifs(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+    if args.len() < 3 || (args.len() - 1) % 2 != 0 {
+        return EvalValue::error(CellError::Value);
+    }
+    let date1904 = session.date1904();
+    let count_roa = match RangeOrArray::from_eval(session, &args[0], None) {
+        Ok(r) => r,
+        Err(e) => return EvalValue::error(e),
+    };
+    let dims = count_roa.dims();
+    let pair_count = (args.len() - 1) / 2;
+
+    let mut roas: Vec<RangeOrArray<'_>> = Vec::with_capacity(pair_count);
+    let mut crit_grids: Vec<CriteriaGrid> = Vec::with_capacity(pair_count);
+    for p in 0..pair_count {
+        let croa = match RangeOrArray::from_eval(session, &args[1 + p * 2], None) {
+            Ok(r) => r,
+            Err(e) => return EvalValue::error(e),
+        };
+        if croa.dims() != dims {
+            return EvalValue::error(CellError::Value);
+        }
+        let grid = match CriteriaGrid::from_eval(session, &args[2 + p * 2]) {
+            Ok(g) => g,
+            Err(e) => return EvalValue::error(e),
+        };
+        roas.push(croa);
+        crit_grids.push(grid);
+    }
+
+    let mut any_cycle = count_roa.record_active_cycles(session);
+    for croa in &roas {
+        any_cycle |= croa.record_active_cycles(session);
+    }
+    if any_cycle {
+        return EvalValue::error(CellError::Calc);
+    }
+
+    if let Err(e) = count_roa.validate_target(session) {
+        return EvalValue::error(e);
+    }
+    for croa in &roas {
+        if let Err(e) = croa.validate_target(session) {
+            return EvalValue::error(e);
+        }
+    }
+
+    let broadcast_shape = match compute_criteria_broadcast_shape(&crit_grids) {
+        Ok(s) => s,
+        Err(e) => return EvalValue::error(e),
+    };
+
+    let Some((out_rows, out_cols)) = broadcast_shape else {
+        let crits: Vec<CompiledCriteria> = crit_grids
+            .iter()
+            .map(|g| {
+                let sc = g.get_broadcast_checked(0, 0).unwrap_or(&EvalScalar::Empty);
+                CompiledCriteria::compile(sc, date1904)
+            })
+            .collect();
+        return EvalValue::Scalar(eval_countuniqueifs_single(
+            session, &count_roa, &roas, &crits, dims, date1904,
+        ));
+    };
+
+    let mut values = Vec::with_capacity(out_rows * out_cols);
+    let mut crits = Vec::with_capacity(pair_count);
+    for r in 0..out_rows {
+        for c in 0..out_cols {
+            crits.clear();
+            let mut out_of_bounds = false;
+            for g in &crit_grids {
+                match g.get_broadcast_checked(r, c) {
+                    Some(sc) => crits.push(CompiledCriteria::compile(sc, date1904)),
+                    None => {
+                        out_of_bounds = true;
+                        break;
+                    }
+                }
+            }
+            if out_of_bounds {
+                values.push(EvalScalar::Error(CellError::NA));
+            } else {
+                values.push(eval_countuniqueifs_single(
+                    session, &count_roa, &roas, &crits, dims, date1904,
+                ));
+            }
+        }
+    }
+    EvalValue::Array(Array2D::new(out_rows, out_cols, values))
+}
+
+fn eval_sumif_or_averageif_single(
+    session: &EvalSession<'_>,
+    crit_roa: &RangeOrArray<'_>,
+    val_roa: &RangeOrArray<'_>,
+    crit: &CompiledCriteria,
+    dims: (u32, u32),
+    is_average: bool,
+    date1904: bool,
+) -> EvalScalar {
+    // Per-recalc-pass exact criteria posting-list fast path!
+    if dims.0 == 1 || dims.1 == 1 {
+        let is_vertical = dims.1 == 1;
+        if let Some(offsets) = crit_roa.try_exact_offsets(session, crit, date1904) {
+            if let Err(e) = val_roa.validate_target(session) {
+                return EvalScalar::Error(e);
+            }
+            let val_reader = FastRoaReader::new(session, val_roa);
+            let mut sum = 0.0f64;
+            let mut cnt = 0u64;
+            let mut err_hit: Option<CellError> = None;
+            let mut cycle_hit: Option<rspreadsheet_model::CellCoord> = None;
+            for &off in offsets.iter() {
+                let (r_off, c_off) = if is_vertical { (off, 0) } else { (0, off) };
+                match val_reader.get_offset(session, r_off, c_off, &mut cycle_hit) {
+                    EvalScalar::Error(e) => {
+                        err_hit = Some(e);
+                        break;
+                    }
+                    EvalScalar::Number(n) => {
+                        sum = excel_snap_add(sum, n);
+                        cnt += 1;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(ch) = cycle_hit {
+                session.record_cycle_hit(ch);
+            }
+            if let Some(e) = err_hit {
+                return EvalScalar::Error(e);
+            }
+            return if is_average {
+                if cnt == 0 {
+                    EvalScalar::Error(CellError::Div0)
+                } else {
+                    EvalScalar::from_f64(sum / (cnt as f64))
+                }
+            } else {
+                EvalScalar::from_f64(sum)
+            };
+        }
+    }
+
+    let crit_reader = FastRoaReader::new(session, crit_roa);
+    let mut sum = 0.0f64;
+    let mut cnt = 0u64;
+    let mut err_hit: Option<CellError> = None;
+    let mut cycle_hit: Option<rspreadsheet_model::CellCoord> = None;
+
+    let res = val_roa.for_each_populated(session, &mut cycle_hit, |r_off, c_off, v_sc, cyc| {
+        if err_hit.is_some() {
+            return;
+        }
+        let c_sc = crit_reader.get_offset(session, r_off, c_off, cyc);
+        if crit.matches(&c_sc, date1904) {
+            match v_sc {
+                EvalScalar::Error(e) => err_hit = Some(e),
+                EvalScalar::Number(n) => {
+                    sum = excel_snap_add(sum, n);
+                    cnt += 1;
+                }
+                _ => {}
+            }
+        }
+    });
+    if let Some(ch) = cycle_hit {
+        session.record_cycle_hit(ch);
+    }
+
+    if let Err(e) = res {
+        return EvalScalar::Error(e);
+    }
+    if let Some(e) = err_hit {
+        return EvalScalar::Error(e);
+    }
+    if is_average {
+        if cnt == 0 {
+            EvalScalar::Error(CellError::Div0)
+        } else {
+            EvalScalar::from_f64(sum / (cnt as f64))
+        }
+    } else {
+        EvalScalar::from_f64(sum)
     }
 }
 
@@ -1971,7 +2282,10 @@ fn fn_sumif_or_averageif(
         Err(e) => return EvalValue::error(e),
     };
     let dims = crit_roa.dims();
-    let crit = CompiledCriteria::compile(&session.to_scalar(&args[1]), date1904);
+    let crit_grid = match CriteriaGrid::from_eval(session, &args[1]) {
+        Ok(g) => g,
+        Err(e) => return EvalValue::error(e),
+    };
 
     let val_roa = match args.get(2) {
         None | Some(EvalValue::Omitted) => match RangeOrArray::from_eval(session, &args[0], None) {
@@ -1995,94 +2309,33 @@ fn fn_sumif_or_averageif(
         return EvalValue::error(CellError::Calc);
     }
 
-    // Per-recalc-pass exact criteria posting-list fast path!
-    if dims.0 == 1 || dims.1 == 1 {
-        let is_vertical = dims.1 == 1;
-        if let Some(offsets) = crit_roa.try_exact_offsets(session, &crit, date1904) {
-            if let Err(e) = val_roa.validate_target(session) {
-                return EvalValue::error(e);
-            }
-            let val_reader = FastRoaReader::new(session, &val_roa);
-            let mut sum = 0.0f64;
-            let mut cnt = 0u64;
-            let mut err_hit: Option<CellError> = None;
-            let mut cycle_hit: Option<rspreadsheet_model::CellCoord> = None;
-            for &off in offsets.iter() {
-                let (r_off, c_off) = if is_vertical { (off, 0) } else { (0, off) };
-                match val_reader.get_offset(session, r_off, c_off, &mut cycle_hit) {
-                    EvalScalar::Error(e) => {
-                        err_hit = Some(e);
-                        break;
-                    }
-                    EvalScalar::Number(n) => {
-                        sum = excel_snap_add(sum, n);
-                        cnt += 1;
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(ch) = cycle_hit {
-                session.record_cycle_hit(ch);
-            }
-            if let Some(e) = err_hit {
-                return EvalValue::error(e);
-            }
-            return if is_average {
-                if cnt == 0 {
-                    EvalValue::error(CellError::Div0)
-                } else {
-                    EvalValue::Scalar(EvalScalar::from_f64(sum / (cnt as f64)))
-                }
-            } else {
-                EvalValue::Scalar(EvalScalar::from_f64(sum))
-            };
+    match crit_grid {
+        CriteriaGrid::Scalar(sc) => {
+            let crit = CompiledCriteria::compile(&sc, date1904);
+            EvalValue::Scalar(eval_sumif_or_averageif_single(
+                session, &crit_roa, &val_roa, &crit, dims, is_average, date1904,
+            ))
         }
-    }
-
-    let crit_reader = FastRoaReader::new(session, &crit_roa);
-    let mut sum = 0.0f64;
-    let mut cnt = 0u64;
-    let mut err_hit: Option<CellError> = None;
-    let mut cycle_hit: Option<rspreadsheet_model::CellCoord> = None;
-
-    let res = val_roa.for_each_populated(
-        session,
-        &mut cycle_hit,
-        |r_off, c_off, v_sc, cyc| {
-            if err_hit.is_some() {
-                return;
+        CriteriaGrid::Array(arr) => {
+            if arr
+                .rows
+                .checked_mul(arr.cols)
+                .map_or(true, |n| n > MAX_ARRAY_CELLS)
+            {
+                return EvalValue::error(CellError::Num);
             }
-            let c_sc = crit_reader.get_offset(session, r_off, c_off, cyc);
-            if crit.matches(&c_sc, date1904) {
-                match v_sc {
-                    EvalScalar::Error(e) => err_hit = Some(e),
-                    EvalScalar::Number(n) => {
-                        sum = excel_snap_add(sum, n);
-                        cnt += 1;
-                    }
-                    _ => {}
-                }
-            }
-        },
-    );
-    if let Some(ch) = cycle_hit {
-        session.record_cycle_hit(ch);
-    }
-
-    if let Err(e) = res {
-        return EvalValue::error(e);
-    }
-    if let Some(e) = err_hit {
-        return EvalValue::error(e);
-    }
-    if is_average {
-        if cnt == 0 {
-            EvalValue::error(CellError::Div0)
-        } else {
-            EvalValue::Scalar(EvalScalar::from_f64(sum / (cnt as f64)))
+            let values: Vec<EvalScalar> = arr
+                .values
+                .iter()
+                .map(|sc| {
+                    let crit = CompiledCriteria::compile(sc, date1904);
+                    eval_sumif_or_averageif_single(
+                        session, &crit_roa, &val_roa, &crit, dims, is_average, date1904,
+                    )
+                })
+                .collect();
+            EvalValue::Array(Array2D::new(arr.rows, arr.cols, values))
         }
-    } else {
-        EvalValue::Scalar(EvalScalar::from_f64(sum))
     }
 }
 
@@ -2094,57 +2347,33 @@ enum IfsOp {
     Max,
 }
 
-fn fn_multi_ifs(session: &mut EvalSession<'_>, args: &[EvalValue], op: IfsOp) -> EvalValue {
-    if args.len() < 3 || (args.len() - 1) % 2 != 0 {
-        return EvalValue::error(CellError::Value);
-    }
-    let date1904 = session.date1904();
-    let val_roa = match RangeOrArray::from_eval(session, &args[0], None) {
-        Ok(r) => r,
-        Err(e) => return EvalValue::error(e),
-    };
-    let dims = val_roa.dims();
-    let pair_count = (args.len() - 1) / 2;
-
-    let mut pairs = Vec::with_capacity(pair_count);
-    for p in 0..pair_count {
-        let croa = match RangeOrArray::from_eval(session, &args[1 + p * 2], None) {
-            Ok(r) => r,
-            Err(e) => return EvalValue::error(e),
-        };
-        if croa.dims() != dims {
-            return EvalValue::error(CellError::Value);
-        }
-        let crit = CompiledCriteria::compile(&session.to_scalar(&args[2 + p * 2]), date1904);
-        pairs.push((croa, crit));
-    }
-
-    // Check `val_roa` and ALL criteria ranges against `active_cells` / circular spills BEFORE
-    // taking any indexed/sparse shortcut.
-    let mut any_cycle = val_roa.record_active_cycles(session);
-    for (croa, _) in &pairs {
-        any_cycle |= croa.record_active_cycles(session);
-    }
-    if any_cycle {
-        return EvalValue::error(CellError::Calc);
-    }
-
+fn eval_multi_ifs_single(
+    session: &EvalSession<'_>,
+    val_roa: &RangeOrArray<'_>,
+    roas: &[RangeOrArray<'_>],
+    crits: &[CompiledCriteria],
+    dims: (u32, u32),
+    op: IfsOp,
+    date1904: bool,
+) -> EvalScalar {
     // Per-recalc-pass exact criteria posting-list fast path (`O(|min_matches|)`!).
     if dims.0 == 1 || dims.1 == 1 {
         let is_vertical = dims.1 == 1;
-        if let Some((candidates, unindexed)) = collect_indexed_candidates(session, &pairs, date1904) {
+        if let Some((candidates, unindexed)) =
+            collect_indexed_candidates(session, roas, crits, date1904)
+        {
             if let Err(e) = val_roa.validate_target(session) {
-                return EvalValue::error(e);
+                return EvalScalar::Error(e);
             }
-            for (croa, _) in &pairs {
+            for croa in roas {
                 if let Err(e) = croa.validate_target(session) {
-                    return EvalValue::error(e);
+                    return EvalScalar::Error(e);
                 }
             }
-            let val_reader = FastRoaReader::new(session, &val_roa);
+            let val_reader = FastRoaReader::new(session, val_roa);
             let unindexed_readers: Vec<(FastRoaReader<'_, '_>, &CompiledCriteria)> = unindexed
                 .iter()
-                .map(|&idx| (FastRoaReader::new(session, &pairs[idx].0), &pairs[idx].1))
+                .map(|&idx| (FastRoaReader::new(session, &roas[idx]), &crits[idx]))
                 .collect();
             let mut sum = 0.0f64;
             let mut cnt = 0u64;
@@ -2156,7 +2385,10 @@ fn fn_multi_ifs(session: &mut EvalSession<'_>, args: &[EvalValue], op: IfsOp) ->
                 let (r_off, c_off) = if is_vertical { (off, 0) } else { (0, off) };
                 let mut ok = true;
                 for (reader, crit) in &unindexed_readers {
-                    if !crit.matches(&reader.get_offset(session, r_off, c_off, &mut cycle_hit), date1904) {
+                    if !crit.matches(
+                        &reader.get_offset(session, r_off, c_off, &mut cycle_hit),
+                        date1904,
+                    ) {
                         ok = false;
                         break;
                     }
@@ -2188,26 +2420,25 @@ fn fn_multi_ifs(session: &mut EvalSession<'_>, args: &[EvalValue], op: IfsOp) ->
                 session.record_cycle_hit(ch);
             }
             if let Some(e) = err_hit {
-                return EvalValue::error(e);
+                return EvalScalar::Error(e);
             }
             return match op {
-                IfsOp::Sum => EvalValue::Scalar(EvalScalar::from_f64(sum)),
+                IfsOp::Sum => EvalScalar::from_f64(sum),
                 IfsOp::Average => {
                     if cnt == 0 {
-                        EvalValue::error(CellError::Div0)
+                        EvalScalar::Error(CellError::Div0)
                     } else {
-                        EvalValue::Scalar(EvalScalar::from_f64(sum / (cnt as f64)))
+                        EvalScalar::from_f64(sum / (cnt as f64))
                     }
                 }
-                IfsOp::Min | IfsOp::Max => {
-                    EvalValue::Scalar(EvalScalar::from_f64(best.unwrap_or(0.0)))
-                }
+                IfsOp::Min | IfsOp::Max => EvalScalar::from_f64(best.unwrap_or(0.0)),
             };
         }
     }
 
-    let crit_readers: Vec<(FastRoaReader<'_, '_>, &CompiledCriteria)> = pairs
+    let crit_readers: Vec<(FastRoaReader<'_, '_>, &CompiledCriteria)> = roas
         .iter()
+        .zip(crits.iter())
         .map(|(croa, crit)| (FastRoaReader::new(session, croa), crit))
         .collect();
     let mut sum = 0.0f64;
@@ -2216,58 +2447,139 @@ fn fn_multi_ifs(session: &mut EvalSession<'_>, args: &[EvalValue], op: IfsOp) ->
     let mut err_hit: Option<CellError> = None;
     let mut cycle_hit: Option<rspreadsheet_model::CellCoord> = None;
 
-    let res = val_roa.for_each_populated(
-        session,
-        &mut cycle_hit,
-        |r_off, c_off, v_sc, cyc| {
-            if err_hit.is_some() {
+    let res = val_roa.for_each_populated(session, &mut cycle_hit, |r_off, c_off, v_sc, cyc| {
+        if err_hit.is_some() {
+            return;
+        }
+        for (reader, crit) in &crit_readers {
+            if !crit.matches(&reader.get_offset(session, r_off, c_off, cyc), date1904) {
                 return;
             }
-            for (reader, crit) in &crit_readers {
-                if !crit.matches(&reader.get_offset(session, r_off, c_off, cyc), date1904) {
-                    return;
-                }
+        }
+        match v_sc {
+            EvalScalar::Error(e) => err_hit = Some(e),
+            EvalScalar::Number(n) => {
+                sum = excel_snap_add(sum, n);
+                cnt += 1;
+                best = Some(match best {
+                    None => n,
+                    Some(cur) => match op {
+                        IfsOp::Min => cur.min(n),
+                        IfsOp::Max => cur.max(n),
+                        _ => cur,
+                    },
+                });
             }
-            match v_sc {
-                EvalScalar::Error(e) => err_hit = Some(e),
-                EvalScalar::Number(n) => {
-                    sum = excel_snap_add(sum, n);
-                    cnt += 1;
-                    best = Some(match best {
-                        None => n,
-                        Some(cur) => match op {
-                            IfsOp::Min => cur.min(n),
-                            IfsOp::Max => cur.max(n),
-                            _ => cur,
-                        },
-                    });
-                }
-                _ => {}
-            }
-        },
-    );
+            _ => {}
+        }
+    });
     if let Some(ch) = cycle_hit {
         session.record_cycle_hit(ch);
     }
 
     if let Err(e) = res {
-        return EvalValue::error(e);
+        return EvalScalar::Error(e);
     }
     if let Some(e) = err_hit {
-        return EvalValue::error(e);
+        return EvalScalar::Error(e);
     }
 
     match op {
-        IfsOp::Sum => EvalValue::Scalar(EvalScalar::from_f64(sum)),
+        IfsOp::Sum => EvalScalar::from_f64(sum),
         IfsOp::Average => {
             if cnt == 0 {
-                EvalValue::error(CellError::Div0)
+                EvalScalar::Error(CellError::Div0)
             } else {
-                EvalValue::Scalar(EvalScalar::from_f64(sum / (cnt as f64)))
+                EvalScalar::from_f64(sum / (cnt as f64))
             }
         }
-        IfsOp::Min | IfsOp::Max => EvalValue::Scalar(EvalScalar::from_f64(best.unwrap_or(0.0))),
+        IfsOp::Min | IfsOp::Max => EvalScalar::from_f64(best.unwrap_or(0.0)),
     }
+}
+
+fn fn_multi_ifs(session: &mut EvalSession<'_>, args: &[EvalValue], op: IfsOp) -> EvalValue {
+    if args.len() < 3 || (args.len() - 1) % 2 != 0 {
+        return EvalValue::error(CellError::Value);
+    }
+    let date1904 = session.date1904();
+    let val_roa = match RangeOrArray::from_eval(session, &args[0], None) {
+        Ok(r) => r,
+        Err(e) => return EvalValue::error(e),
+    };
+    let dims = val_roa.dims();
+    let pair_count = (args.len() - 1) / 2;
+
+    let mut roas: Vec<RangeOrArray<'_>> = Vec::with_capacity(pair_count);
+    let mut crit_grids: Vec<CriteriaGrid> = Vec::with_capacity(pair_count);
+    for p in 0..pair_count {
+        let croa = match RangeOrArray::from_eval(session, &args[1 + p * 2], None) {
+            Ok(r) => r,
+            Err(e) => return EvalValue::error(e),
+        };
+        if croa.dims() != dims {
+            return EvalValue::error(CellError::Value);
+        }
+        let grid = match CriteriaGrid::from_eval(session, &args[2 + p * 2]) {
+            Ok(g) => g,
+            Err(e) => return EvalValue::error(e),
+        };
+        roas.push(croa);
+        crit_grids.push(grid);
+    }
+
+    // Check `val_roa` and ALL criteria ranges against `active_cells` / circular spills BEFORE
+    // taking any indexed/sparse shortcut.
+    let mut any_cycle = val_roa.record_active_cycles(session);
+    for croa in &roas {
+        any_cycle |= croa.record_active_cycles(session);
+    }
+    if any_cycle {
+        return EvalValue::error(CellError::Calc);
+    }
+
+    let broadcast_shape = match compute_criteria_broadcast_shape(&crit_grids) {
+        Ok(s) => s,
+        Err(e) => return EvalValue::error(e),
+    };
+
+    let Some((out_rows, out_cols)) = broadcast_shape else {
+        let crits: Vec<CompiledCriteria> = crit_grids
+            .iter()
+            .map(|g| {
+                let sc = g.get_broadcast_checked(0, 0).unwrap_or(&EvalScalar::Empty);
+                CompiledCriteria::compile(sc, date1904)
+            })
+            .collect();
+        return EvalValue::Scalar(eval_multi_ifs_single(
+            session, &val_roa, &roas, &crits, dims, op, date1904,
+        ));
+    };
+
+    let mut values = Vec::with_capacity(out_rows * out_cols);
+    let mut crits = Vec::with_capacity(pair_count);
+    for r in 0..out_rows {
+        for c in 0..out_cols {
+            crits.clear();
+            let mut out_of_bounds = false;
+            for g in &crit_grids {
+                match g.get_broadcast_checked(r, c) {
+                    Some(sc) => crits.push(CompiledCriteria::compile(sc, date1904)),
+                    None => {
+                        out_of_bounds = true;
+                        break;
+                    }
+                }
+            }
+            if out_of_bounds {
+                values.push(EvalScalar::Error(CellError::NA));
+            } else {
+                values.push(eval_multi_ifs_single(
+                    session, &val_roa, &roas, &crits, dims, op, date1904,
+                ));
+            }
+        }
+    }
+    EvalValue::Array(Array2D::new(out_rows, out_cols, values))
 }
 
 // ============================================================================
@@ -3386,85 +3698,7 @@ fn fn_forecast_linear(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Eval
     EvalValue::Scalar(EvalScalar::from_f64(intercept + slope * x_target))
 }
 
-/// Standard normal PDF $\phi(z)$ and Abramowitz-Stegun / Cody CDF $\Phi(z)$ accurate to $< 10^{-15}$.
-fn std_norm_pdf(z: f64) -> f64 {
-    (-0.5 * z * z).exp() / (2.0 * PI).sqrt()
-}
-
-fn std_norm_cdf(z: f64) -> f64 {
-    // Abramowitz & Stegun 7.1.26 erfc rational approximation (< 1.5e-7) refined by Hart/Cody
-    0.5 * (1.0 + erf_approx(z / std::f64::consts::SQRT_2))
-}
-
-fn erf_approx(x: f64) -> f64 {
-    let sign = if x < 0.0 { -1.0 } else { 1.0 };
-    let ax = x.abs();
-    let t = 1.0 / (1.0 + 0.3275911 * ax);
-    let poly = t
-        * (0.254_829_592
-            + t * (-0.284_496_736
-                + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
-    sign * (1.0 - poly * (-ax * ax).exp())
-}
-
-/// Peter J. Acklam's rational inverse normal CDF $\Phi^{-1}(p)$ accurate to $< 1.15 \times 10^{-9}$.
-fn std_norm_inv(p: f64) -> Option<f64> {
-    if !(p > 0.0 && p < 1.0) {
-        return None;
-    }
-    const A: [f64; 6] = [
-        -3.969_683_028_665_376e1,
-        2.209_460_984_245_205e2,
-        -2.759_285_104_469_687e2,
-        1.383_577_518_672_69e2,
-        -3.066_479_806_614_716e1,
-        2.506_628_277_459_239,
-    ];
-    const B: [f64; 5] = [
-        -5.447_609_879_822_406e1,
-        1.615_858_368_580_409e2,
-        -1.556_989_798_598_866e2,
-        6.680_131_188_771_972e1,
-        -1.328_068_155_288_572e1,
-    ];
-    const C: [f64; 6] = [
-        -7.784_894_002_430_293e-3,
-        -3.223_964_580_411_365e-1,
-        -2.400_758_277_161_838,
-        -2.549_732_539_343_734,
-        4.374_664_141_464_968,
-        2.938_163_982_698_783,
-    ];
-    const D: [f64; 4] = [
-        7.784_695_709_041_462e-3,
-        3.224_671_290_700_398e-1,
-        2.445_134_137_142_996,
-        3.754_408_661_907_416,
-    ];
-    const P_LOW: f64 = 0.02425;
-    const P_HIGH: f64 = 1.0 - P_LOW;
-
-    if p < P_LOW {
-        let q = (-2.0 * p.ln()).sqrt();
-        Some(
-            (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
-                / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0),
-        )
-    } else if p <= P_HIGH {
-        let q = p - 0.5;
-        let r = q * q;
-        Some(
-            (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q
-                / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0),
-        )
-    } else {
-        let q = (-2.0 * (1.0 - p).ln()).sqrt();
-        Some(
-            -(((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
-                / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0),
-        )
-    }
-}
+use super::special_math::{std_norm_cdf, std_norm_inv, std_norm_pdf};
 
 fn fn_norm_s_dist(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if args.len() != 2 {

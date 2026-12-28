@@ -7,9 +7,11 @@ pub mod external_links;
 pub mod metadata;
 pub mod prefix;
 pub mod reader;
+pub mod rich_data;
 pub mod shared_formula;
 pub mod styles;
 pub mod writer;
+pub mod x14_cf;
 pub mod xml_util;
 
 pub use drawing::{inflate_media_asset, inflate_media_payload};

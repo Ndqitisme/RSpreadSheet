@@ -51,6 +51,11 @@ use crate::xlsx::reader::{
     parse_a1_range_or_cell, parse_workbook_sheet_decls_and_ext_refs, px_to_excel_col_width,
     px_to_points, rels_path_for,
 };
+use crate::xlsx::rich_data::{
+    DEFAULT_RD_RICH_VALUE_PATH, DEFAULT_RD_RICH_VALUE_STRUCTURE_PATH,
+    DEFAULT_RD_RICH_VALUE_TYPES_PATH, RichErrorVmIndices, find_rel_target_by_suffix,
+    has_rel_with_suffix, plan_rich_error_export,
+};
 use crate::xlsx::styles::{ExportDxf, write_styles_xml_with_export_dxfs, write_underline_tag};
 use crate::xlsx::xml_util::{
     attr_local, ensure_ext_lst_namespaces, escape_openxml_xstring, needs_xml_space_preserve,
@@ -596,9 +601,16 @@ pub fn write_xlsx_bytes_with_xf0(
     //    populated-cells `Vec` (zero intermediate cell copies on multi-million-cell workbooks!).
     let mut resolved_formulas: HashMap<CellCoord, FormulaExport> = HashMap::new();
     let mut any_dynamic_array = false;
+    let mut any_spill_error = false;
+    let mut any_calc_error = false;
 
     for sh in &wb.sheets {
         sh.for_each_populated_cell(|_, _, rid, cid, cell| {
+            match cell.value {
+                CellValue::Error(CellError::Spill) => any_spill_error = true,
+                CellValue::Error(CellError::Calc) => any_calc_error = true,
+                _ => {}
+            }
             if let Some(fid) = cell.formula {
                 let coord = CellCoord::new(sh.id, rid, cid);
                 if let Some(mut fe) = formulas.formula_for_cell(coord, fid) {
@@ -612,14 +624,53 @@ pub fn write_xlsx_bytes_with_xf0(
         });
     }
 
-    // 3. Build or non-destructively merge `xl/metadata.xml` when `any_dynamic_array == true`.
+    // 3. Build or non-destructively merge `xl/metadata.xml` (`XLDAPR` + `XLRICHVALUE`) and
+    //    `xl/richData/*` when dynamic arrays or `#SPILL!`/`#CALC!` errors are present.
     let existing_meta_raw = find_raw_entry_ci(&wb.unknown_parts.raw_zip_entries, "xl/metadata.xml");
-    let (merged_metadata_xml, xldapr_cm_idx) = if any_dynamic_array {
+    let (mut merged_metadata_xml, xldapr_cm_idx) = if any_dynamic_array {
         let (xml, cm_idx) = build_or_merge_xldapr_metadata(existing_meta_raw)?;
         (Some(xml), Some(cm_idx))
     } else {
         (None, None)
     };
+
+    let existing_rv_path =
+        find_rel_target_by_suffix(&preserved_wb_rels, "xl", "/rdRichValue");
+    let existing_rv_xml = find_raw_entry_ci(
+        &wb.unknown_parts.raw_zip_entries,
+        existing_rv_path
+            .as_deref()
+            .unwrap_or(DEFAULT_RD_RICH_VALUE_PATH),
+    );
+    let existing_struct_path =
+        find_rel_target_by_suffix(&preserved_wb_rels, "xl", "/rdRichValueStructure");
+    let existing_struct_xml = find_raw_entry_ci(
+        &wb.unknown_parts.raw_zip_entries,
+        existing_struct_path
+            .as_deref()
+            .unwrap_or(DEFAULT_RD_RICH_VALUE_STRUCTURE_PATH),
+    );
+    let has_existing_types_part = has_rel_with_suffix(&preserved_wb_rels, "/rdRichValueTypes")
+        || find_raw_entry_ci(
+            &wb.unknown_parts.raw_zip_entries,
+            DEFAULT_RD_RICH_VALUE_TYPES_PATH,
+        )
+        .is_some();
+
+    let rich_error_plan = plan_rich_error_export(
+        merged_metadata_xml.as_deref().or(existing_meta_raw),
+        existing_rv_path.as_deref(),
+        existing_rv_xml,
+        existing_struct_path.as_deref(),
+        existing_struct_xml,
+        has_existing_types_part,
+        any_spill_error,
+        any_calc_error,
+    )?;
+    if let Some(meta_with_rich) = rich_error_plan.metadata_xml {
+        merged_metadata_xml = Some(meta_with_rich);
+    }
+    let rich_error_vms = rich_error_plan.vm_indices;
 
     // 4. Plan `xl/_rels/workbook.xml.rels` and `<sheets>` mapping each `SheetId` directly to its
     //    exact original `(sheetId, r:id, target path)` (never by `.rels` positional index `i`!).
@@ -806,6 +857,9 @@ pub fn write_xlsx_bytes_with_xf0(
     }
     let mut drawing_parts_to_write: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut extra_ct_overrides: Vec<(String, &'static str)> = Vec::new();
+    for (zip_path, _, content_type) in &rich_error_plan.rich_parts_to_write {
+        extra_ct_overrides.push((format!("/{zip_path}"), *content_type));
+    }
     let mut taken_paths: HashSet<String> = wb
         .unknown_parts
         .raw_zip_entries
@@ -1206,6 +1260,18 @@ pub fn write_xlsx_bytes_with_xf0(
             target_mode: None,
         });
     }
+    for (rel_type, target) in &rich_error_plan.needed_wb_rels {
+        let suffix = rel_type.rsplit_once('/').map_or(*rel_type, |(_, tail)| tail);
+        let suffix_with_slash = format!("/{suffix}");
+        if !has_rel_with_suffix(&final_wb_rels, &suffix_with_slash) {
+            final_wb_rels.push(OpcRelationship {
+                id: alloc_next_rel_id(&mut used_rel_ids),
+                rel_type: (*rel_type).to_string(),
+                target: target.clone(),
+                target_mode: None,
+            });
+        }
+    }
 
     let wb_rels_xml = write_rels_xml(&final_wb_rels)?;
 
@@ -1293,6 +1359,9 @@ pub fn write_xlsx_bytes_with_xf0(
     if let Some(ref meta_bytes) = merged_metadata_xml {
         write_opc_part(&mut opc, &mut written_paths_lower, "xl/metadata.xml", meta_bytes)?;
     }
+    for (zip_path, bytes, _) in &rich_error_plan.rich_parts_to_write {
+        write_opc_part(&mut opc, &mut written_paths_lower, zip_path, bytes)?;
+    }
 
     // Stream each worksheet directly into the ZIP DEFLATE writer without materializing uncompressed
     // multi-hundred-megabyte XML buffers in RAM, collecting shared strings & updated `.rels` on the fly.
@@ -1319,6 +1388,7 @@ pub fn write_xlsx_bytes_with_xf0(
             &filter_color_dxf_map,
             &resolved_formulas,
             xldapr_cm_idx,
+            rich_error_vms,
             sh_cell_meta,
             sh_protection,
             sh_header_overrides,
@@ -1978,6 +2048,7 @@ fn write_worksheet_xml_to<W: Write>(
     filter_color_dxf_map: &HashMap<(usize, ColId), u32>,
     resolved_formulas: &HashMap<CellCoord, FormulaExport>,
     xldapr_cm_idx: Option<u32>,
+    rich_error_vms: RichErrorVmIndices,
     sh_cell_meta: Option<&HashMap<(RowId, ColId), PreservedCellMeta>>,
     sheet_protection_xml: Option<&str>,
     table_header_overrides: Option<&HashMap<(u32, u32), String>>,
@@ -2156,6 +2227,7 @@ fn write_worksheet_xml_to<W: Write>(
         style_to_xf,
         resolved_formulas,
         xldapr_cm_idx,
+        rich_error_vms,
         sh_cell_meta,
         table_header_overrides,
         sst_builder,
@@ -2214,13 +2286,25 @@ fn write_worksheet_xml_to<W: Write>(
         unique_priorities[idx] = desired;
         next_prio = desired.saturating_add(1);
     }
+    let mut x14_cf_fragments: Vec<String> = Vec::new();
     for (r_idx, rule) in sh.conditional_formats.iter().enumerate() {
         if let Some(sqref) = format_sqref(&rule.ranges, sh) {
             let dxf_id = dxf_index_map.get(&((sheet_idx << 20) | r_idx)).copied();
             let priority = unique_priorities[r_idx];
             let (row, col) = rule_base_cell(&rule.ranges, sh).unwrap_or_default();
             let first_cell = format_a1(row, col, false, false);
-            write_conditional_format_rule(&mut writer, rule, priority, &sqref, &first_cell, dxf_id)?;
+            let db_ext = sh.data_bar_ext(rule.id);
+            write_conditional_format_rule(
+                &mut writer,
+                rule,
+                sheet_idx,
+                priority,
+                &sqref,
+                &first_cell,
+                dxf_id,
+                db_ext,
+                &mut x14_cf_fragments,
+            )?;
         }
     }
 
@@ -2501,12 +2585,15 @@ fn write_worksheet_xml_to<W: Write>(
             .map_err(|e| IoError::Xml(e.to_string()))?;
     }
 
-    // 21. Preserved worksheet-level `<extLst>` (guaranteed W3C XML Namespace complete!).
-    if let Some(ref raw_ext) = sh.raw_ext_lst {
-        let ns_safe = ensure_ext_lst_namespaces(raw_ext, &[], &["r"])?;
+    // 21. Worksheet-level `<extLst>` (merges generated x14:conditionalFormattings DataBars with
+    //     any preserved `<extLst>` while guaranteeing W3C XML Namespace completeness).
+    if let Some(merged_ext) = crate::xlsx::x14_cf::merge_worksheet_ext_lst(
+        sh.raw_ext_lst.as_deref(),
+        &x14_cf_fragments,
+    )? {
         writer
             .get_mut()
-            .write_all(&ns_safe)
+            .write_all(&merged_ext)
             .map_err(|e| IoError::Xml(e.to_string()))?;
     }
 
@@ -2576,6 +2663,7 @@ fn write_sheet_data_section<W: Write>(
     style_to_xf: &[u32],
     resolved_formulas: &HashMap<CellCoord, FormulaExport>,
     xldapr_cm_idx: Option<u32>,
+    rich_error_vms: RichErrorVmIndices,
     sh_cell_meta: Option<&HashMap<(RowId, ColId), PreservedCellMeta>>,
     table_header_overrides: Option<&HashMap<(u32, u32), String>>,
     sst_builder: &mut SharedStringsBuilder,
@@ -2775,7 +2863,12 @@ fn write_sheet_data_section<W: Write>(
             } else {
                 preserved_cm_vm.and_then(|m| m.non_xldapr_cm)
             };
-            let vm_val = preserved_cm_vm.and_then(|m| m.vm);
+            let error_rich_vm = match &cell_view.value {
+                CellValue::Error(CellError::Spill) => rich_error_vms.spill_vm,
+                CellValue::Error(CellError::Calc) => rich_error_vms.calc_vm,
+                _ => None,
+            };
+            let vm_val = error_rich_vm.or_else(|| preserved_cm_vm.and_then(|m| m.vm));
             let has_cm_or_vm = cm_val.is_some() || vm_val.is_some();
 
             // Zero-allocation fast XML path for plain non-formula cells without `cm`/`vm` metadata
@@ -2948,7 +3041,13 @@ fn write_sheet_data_section<W: Write>(
                 CellValue::Error(err) => {
                     has_v = true;
                     c_elem.push_attribute(("t", "e"));
-                    v_buf.push_str(err.as_str());
+                    // Legacy ECMA-376 `<c t="e"><v>` rejects `#SPILL!` and `#CALC!`; Excel 365
+                    // writes `#VALUE!` paired with `vm="..."` pointing to `XLRICHVALUE` `_error`.
+                    let xml_err = match err {
+                        CellError::Spill | CellError::Calc => CellError::Value.as_str(),
+                        other => other.as_str(),
+                    };
+                    v_buf.push_str(xml_err);
                 }
                 CellValue::Text(sid) => {
                     has_v = true;
@@ -3402,13 +3501,17 @@ fn write_data_validation_rule<W: Write>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_conditional_format_rule<W: Write>(
     writer: &mut Writer<W>,
     rule: &rspreadsheet_model::ConditionalFormatRule,
+    sheet_idx: usize,
     priority: i32,
     sqref: &str,
     first_cell: &str,
     dxf_id: Option<u32>,
+    data_bar_ext: Option<&rspreadsheet_model::DataBarExt>,
+    x14_cf_fragments: &mut Vec<String>,
 ) -> Result<(), IoError> {
     let mut cf_root = BytesStart::new("conditionalFormatting");
     cf_root.push_attribute(("sqref", sqref));
@@ -3500,8 +3603,9 @@ fn write_conditional_format_rule<W: Write>(
             min,
             max,
             fill_argb,
+            border_argb,
+            negative_fill_argb,
             show_value,
-            ..
         } => {
             r_elem.extend_attributes([("type", "dataBar"), ("priority", prio_s.as_str())]);
             writer
@@ -3525,6 +3629,27 @@ fn write_conditional_format_rule<W: Write>(
             writer
                 .write_event(Event::End(BytesEnd::new("dataBar")))
                 .map_err(|e| IoError::Xml(e.to_string()))?;
+            if crate::xlsx::x14_cf::databar_needs_x14(
+                *border_argb,
+                *negative_fill_argb,
+                data_bar_ext,
+            ) {
+                let guid =
+                    crate::xlsx::x14_cf::resolve_databar_guid(sheet_idx, rule.id, data_bar_ext);
+                crate::xlsx::x14_cf::write_cf_rule_x14_id_ext(writer, &guid)?;
+                let default_ext = rspreadsheet_model::DataBarExt::default();
+                let eff_ext = data_bar_ext.unwrap_or(&default_ext);
+                let frag = crate::xlsx::x14_cf::build_x14_databar_fragment(
+                    &guid,
+                    sqref,
+                    min,
+                    max,
+                    *border_argb,
+                    *negative_fill_argb,
+                    eff_ext,
+                )?;
+                x14_cf_fragments.push(frag);
+            }
             writer
                 .write_event(Event::End(BytesEnd::new("cfRule")))
                 .map_err(|e| IoError::Xml(e.to_string()))?;

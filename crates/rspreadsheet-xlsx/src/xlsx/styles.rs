@@ -43,19 +43,9 @@ pub const DEFAULT_OFFICE_THEME_COLORS: [u32; 12] = [
     0xFF95_4F72, // 11: folHlink
 ];
 
-/// Standard ECMA-376 Part 1 §18.8.27 64-entry indexed color table (`0xAARRGGBB`).
-pub const STANDARD_INDEXED_COLORS: [u32; 64] = [
-    0xFF00_0000, 0xFFFF_FFFF, 0xFFFF_0000, 0xFF00_FF00, 0xFF00_00FF, 0xFFFF_FF00, 0xFFFF_00FF,
-    0xFF00_FFFF, 0xFF00_0000, 0xFFFF_FFFF, 0xFFFF_0000, 0xFF00_FF00, 0xFF00_00FF, 0xFFFF_FF00,
-    0xFFFF_00FF, 0xFF00_FFFF, 0xFF80_0000, 0xFF00_8000, 0xFF00_0080, 0xFF80_8000, 0xFF80_0080,
-    0xFF00_8080, 0xFFC0_C0C0, 0xFF80_8080, 0xFF99_99FF, 0xFF99_3366, 0xFFFF_FFCC, 0xFFCC_FFFF,
-    0xFF66_0066, 0xFFFF_8080, 0xFF00_66CC, 0xFFCC_CCFF, 0xFF00_0080, 0xFFFF_00FF, 0xFFFF_FF00,
-    0xFF00_FFFF, 0xFF80_0080, 0xFF80_0000, 0xFF00_8080, 0xFF00_00FF, 0xFF00_CCFF, 0xFFCC_FFFF,
-    0xFFCC_FFCC, 0xFFFF_FF99, 0xFF99_CCFF, 0xFFFF_99CC, 0xFFCC_99FF, 0xFFFF_CC99, 0xFF33_66FF,
-    0xFF33_CCCC, 0xFF99_CC00, 0xFFFF_CC00, 0xFFFF_9900, 0xFFFF_6600, 0xFF66_6699, 0xFF96_9696,
-    0xFF00_3366, 0xFF33_9966, 0xFF00_3300, 0xFF33_3300, 0xFF99_3300, 0xFF99_3366, 0xFF33_3399,
-    0xFF33_3333,
-];
+/// Standard ECMA-376 Part 1 §18.8.27 64-entry indexed color table (`0xAARRGGBB`),
+/// shared from `rspreadsheet-locale` as the single source of truth.
+pub use rspreadsheet_locale::STANDARD_INDEXED_COLORS;
 
 /// Palette context combining theme colors and custom indexed colors for resolving `<color .../>`.
 #[derive(Clone, Debug)]

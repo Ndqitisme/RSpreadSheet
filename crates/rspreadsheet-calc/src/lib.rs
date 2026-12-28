@@ -1,13 +1,14 @@
 //! `rspreadsheet-calc` — Pure-Rust Excel & Excel 365 formula lexer/parser, CRDT-ready `StableId`
 //! AST, incremental dirty-subgraph DAG evaluator with value-equality propagation pruning,
 //! dynamic dependency tracking (`INDIRECT`/`OFFSET`), cycle safety (`#CALC!`), dynamic array spill
-//! manager (`#SPILL!`, `A1#`, `XLDAPR` OpenXML export), `CustomFunction` plugin SDK, and 313
-//! built-in Excel functions across 7 domain modules.
+//! manager (`#SPILL!`, `A1#`, `XLDAPR` OpenXML export), `CustomFunction` plugin SDK, and 506
+//! built-in Excel functions across modular domain registries.
 
 #![forbid(unsafe_code)]
 
 pub mod ast;
 pub mod criteria;
+pub mod diagnostics;
 pub mod eval;
 pub mod formula_codec;
 pub mod functions;
@@ -24,6 +25,7 @@ pub use ast::{
     resolve_table_column_live_name, resolve_table_visual_rect, scan_raw_external_workbook_indices,
 };
 pub use criteria::{CompiledCriteria, WildcardMatcher};
+pub use diagnostics::{ErrorDiagnostic, ErrorDiagnosticMap, diagnose_cell_error};
 pub use eval::{DynamicDep, EvalSession, MAX_ARRAY_CELLS, MAX_EVAL_DEPTH};
 pub use functions::{SUPPORTED_FUNCTIONS, builtin_function_count, is_known_builtin};
 pub use graph::{CalcGraph, RecalcReport};

@@ -432,6 +432,71 @@ impl ConditionalFormatKind {
     }
 }
 
+/// Axis placement mode for Excel 2010+ (`x14:dataBar`) data bars.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum DataBarAxisPosition {
+    #[default]
+    Automatic,
+    Midpoint,
+    None,
+}
+
+/// Bar growth direction for Excel 2010+ (`x14:dataBar`) data bars.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum DataBarDirection {
+    #[default]
+    Context,
+    LeftToRight,
+    RightToLeft,
+}
+
+/// Extended Excel 2010+ (`x14:conditionalFormattings` / `x14:dataBar`) visual metadata
+/// stored in a side-map on [`SheetStore`] keyed by [`RuleId`] so [`ConditionalFormatRule`]
+/// and binary snapshot layouts stay 100% compatible.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct DataBarExt {
+    /// Original or generated GUID (e.g. `{...}`) linking `<cfRule>` `<x14:id>` to `<x14:cfRule id="...">`.
+    pub x14_id: Option<String>,
+    /// `true` for gradient fill (Excel 2010+ default), `false` for solid fill (`gradient="0"`).
+    pub gradient: bool,
+    /// `true` when positive/negative bars render an outline (`border="1"`).
+    pub border: bool,
+    /// Optional negative bar border color (`<x14:negativeBorderColor>`).
+    pub negative_border_argb: Option<u32>,
+    /// Optional negative axis line color (`<x14:axisColor>`).
+    pub axis_argb: Option<u32>,
+    /// Axis placement (`automatic` | `midpoint` | `none`).
+    pub axis_position: DataBarAxisPosition,
+    /// Bar direction (`context` | `leftToRight` | `rightToLeft`).
+    pub direction: DataBarDirection,
+    /// Minimum bar length percentage (`0..=100`, Excel default `0`).
+    pub min_length: u8,
+    /// Maximum bar length percentage (`0..=100`, Excel default `100`).
+    pub max_length: u8,
+    /// `true` when `<x14:cfvo type="autoMin"/>` is active.
+    pub auto_min: bool,
+    /// `true` when `<x14:cfvo type="autoMax"/>` is active.
+    pub auto_max: bool,
+}
+
+impl Default for DataBarExt {
+    fn default() -> Self {
+        Self {
+            x14_id: None,
+            gradient: true,
+            border: false,
+            negative_border_argb: None,
+            axis_argb: None,
+            axis_position: DataBarAxisPosition::Automatic,
+            direction: DataBarDirection::Context,
+            min_length: 0,
+            max_length: 100,
+            auto_min: false,
+            auto_max: false,
+        }
+    }
+}
+
 /// Identifies a conditional formatting or data validation rule on its worksheet. Rules read from a
 /// file are numbered from 1; rules added later carry the peer that made them, like [`RowId`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Default)]

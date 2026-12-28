@@ -37,6 +37,7 @@ use crate::xlsx::metadata::{
     parse_rels_xml, resolve_opc_target,
 };
 use crate::xlsx::prefix::{split_top_level_args, strip_openxml_formula_prefixes};
+use crate::xlsx::rich_data::{find_rel_target_by_suffix, parse_rich_value_errors};
 use crate::xlsx::shared_formula::translate_shared_formula;
 use crate::xlsx::styles::{
     ColorPalette, ParsedStylesheet, parse_hex_argb, parse_rich_run_props, parse_styles_xml,
@@ -407,12 +408,24 @@ pub fn read_xlsx_bytes(
         None => Vec::new(),
     };
 
-    // 5. Parse `xl/metadata.xml` (`XLDAPR` dynamic array indices).
-    let meta_info: ParsedMetadataInfo =
-        match read_part(&metadata_path, &mut buffered_cache, &mut budget)? {
-            Some(raw) => parse_metadata_xml(&raw)?,
-            None => ParsedMetadataInfo::default(),
-        };
+    // 5. Parse `xl/metadata.xml` (`XLDAPR` dynamic array + `XLRICHVALUE` error indices).
+    let meta_info: ParsedMetadataInfo = match read_part(&metadata_path, &mut buffered_cache, &mut budget)? {
+        Some(raw) => {
+            let mut info = parse_metadata_xml(&raw)?;
+            let rv_path = find_rel_target_by_suffix(&wb_rels, &wb_dir, "/rdRichValue")
+                .unwrap_or_else(|| join_dir(&wb_dir, "richData/rdrichvalue.xml"));
+            let struct_path = find_rel_target_by_suffix(&wb_rels, &wb_dir, "/rdRichValueStructure")
+                .unwrap_or_else(|| join_dir(&wb_dir, "richData/rdrichvaluestructure.xml"));
+            if let (Some(rv_raw), Some(st_raw)) = (
+                read_part(&rv_path, &mut buffered_cache, &mut budget)?,
+                read_part(&struct_path, &mut buffered_cache, &mut budget)?,
+            ) {
+                info.rich_value_errors = parse_rich_value_errors(&raw, &rv_raw, &st_raw)?;
+            }
+            info
+        }
+        None => ParsedMetadataInfo::default(),
+    };
 
     // 6. Parse `workbook.xml` (`date1904`, `activeTab`, `<sheets>`, `<definedNames>`, `<extLst>`).
     let parsed_wb = parse_workbook_xml(&workbook_xml)?;
@@ -1540,7 +1553,23 @@ impl XlsxStreamLoader {
         };
         let meta_info: ParsedMetadataInfo =
             match read_part(&metadata_path, &mut buffered_cache, &mut budget)? {
-                Some(raw) => parse_metadata_xml(&raw)?,
+                Some(raw) => {
+                    let mut info = parse_metadata_xml(&raw)?;
+                    let rv_path = find_rel_target_by_suffix(&wb_rels, &wb_dir, "/rdRichValue")
+                        .unwrap_or_else(|| join_dir(&wb_dir, "richData/rdrichvalue.xml"));
+                    let struct_path =
+                        find_rel_target_by_suffix(&wb_rels, &wb_dir, "/rdRichValueStructure")
+                            .unwrap_or_else(|| {
+                                join_dir(&wb_dir, "richData/rdrichvaluestructure.xml")
+                            });
+                    if let (Some(rv_raw), Some(st_raw)) = (
+                        read_part(&rv_path, &mut buffered_cache, &mut budget)?,
+                        read_part(&struct_path, &mut buffered_cache, &mut budget)?,
+                    ) {
+                        info.rich_value_errors = parse_rich_value_errors(&raw, &rv_raw, &st_raw)?;
+                    }
+                    info
+                }
                 None => ParsedMetadataInfo::default(),
             };
         let parsed_wb = parse_workbook_xml(&workbook_xml)?;
@@ -1946,6 +1975,7 @@ impl XlsxStreamLoader {
                                         &mut self.sidecar.cell_meta,
                                         &mut st.scratch.dense_nums,
                                         &mut st.scratch.opt_dense_nums,
+                                        &mut st.scratch.dense_styles,
                                         &mut st.scratch.bulk_cells,
                                     )?;
                                     remaining = remaining.saturating_sub(1);
@@ -2129,6 +2159,17 @@ impl XlsxStreamLoader {
                                             st.sheet_id,
                                             self.opts.effective_max_total_axis_slots(),
                                         )?;
+                                        let raw = match raw {
+                                            Some(bytes) => {
+                                                crate::xlsx::x14_cf::take_ext_conditional_formattings(
+                                                    bytes,
+                                                    wb,
+                                                    st.sheet_id,
+                                                    &self.stylesheet.palette,
+                                                )?
+                                            }
+                                            None => None,
+                                        };
                                         sheet_mut_or_err(wb, st.sheet_id)?.raw_ext_lst = raw;
                                     }
                                     _ => skip_element(&mut st.reader, &e)?,
@@ -2922,6 +2963,15 @@ fn parse_worksheet_xml_reader<R: BufRead>(
                         sheet_id,
                         opts.effective_max_total_axis_slots(),
                     )?;
+                    let raw = match raw {
+                        Some(bytes) => crate::xlsx::x14_cf::take_ext_conditional_formattings(
+                            bytes,
+                            wb,
+                            sheet_id,
+                            &stylesheet.palette,
+                        )?,
+                        None => None,
+                    };
                     sheet_mut_or_err(wb, sheet_id)?.raw_ext_lst = raw;
                 }
                 _ => skip_element(&mut reader, &e)?,
@@ -3523,6 +3573,7 @@ struct SheetParseScratch {
     row_cells: Vec<ParsedRowCell>,
     dense_nums: Vec<f64>,
     opt_dense_nums: Vec<Option<f64>>,
+    dense_styles: Vec<StyleId>,
     bulk_cells: Vec<(u32, CellValue, Option<FormulaId>, StyleId)>,
 }
 
@@ -3537,6 +3588,7 @@ impl SheetParseScratch {
             row_cells: Vec::with_capacity(128),
             dense_nums: Vec::with_capacity(64),
             opt_dense_nums: Vec::with_capacity(64),
+            dense_styles: Vec::with_capacity(64),
             bulk_cells: Vec::with_capacity(128),
         }
     }
@@ -3711,6 +3763,7 @@ fn parse_sheet_data_section<R: BufRead>(
                     preserved_cell_meta,
                     &mut scratch.dense_nums,
                     &mut scratch.opt_dense_nums,
+                    &mut scratch.dense_styles,
                     &mut scratch.bulk_cells,
                 )?;
             }
@@ -4128,7 +4181,20 @@ fn parse_single_cell<R: BufRead>(
         CellTypeAttr::Error => {
             if has_v && !v_text.trim().is_empty() {
                 had_cached_value = true;
-                CellValue::Error(CellError::parse(v_text).unwrap_or(CellError::Value))
+                let mut err = CellError::parse(v_text).unwrap_or(CellError::Value);
+                if err == CellError::Value {
+                    if let Some(vm_idx) = vm {
+                        if let Some(&rich_err) = meta_info.rich_value_errors.get(&vm_idx) {
+                            err = rich_err;
+                            if matches!(rich_err, CellError::Spill | CellError::Calc) {
+                                // Native `CellError::Spill`/`Calc` replaces the synthetic error
+                                // `vm` so later edits do not preserve a stale rich-error `vm`.
+                                vm = None;
+                            }
+                        }
+                    }
+                }
+                CellValue::Error(err)
             } else {
                 CellValue::Empty
             }
@@ -4269,6 +4335,7 @@ fn commit_worksheet_row(
     preserved_cell_meta: &mut Vec<PreservedCellMeta>,
     dense_nums: &mut Vec<f64>,
     opt_dense_nums: &mut Vec<Option<f64>>,
+    dense_styles: &mut Vec<StyleId>,
     bulk_cells: &mut Vec<(u32, CellValue, Option<FormulaId>, StyleId)>,
 ) -> Result<(), IoError> {
     if row_cells.is_empty() {
@@ -4312,12 +4379,12 @@ fn commit_worksheet_row(
         }
     }
 
-    // Check if this row qualifies for the `DenseNumericRow` fast-path:
-    // Every populated cell on the row must be a finite `CellValue::Number`, default style (`StyleId::DEFAULT`),
-    // with no formula and no rich text!
+    // Check if this row qualifies for the `DenseNumericRow` fast-path (including styled numeric
+    // rows compressed via Boyer-Moore majority style + sorted exception list):
+    // Every populated cell on the row must be a finite `CellValue::Number` with no formula and no
+    // rich text, and the row must not already carry cells from a duplicate `<row>` element.
     let eligible_dense = row_cells.iter().all(|c| {
-        c.style.is_default()
-            && c.formula.is_none()
+        c.formula.is_none()
             && c.rich_runs.is_none()
             && matches!(c.value, CellValue::Number(n) if n.is_finite())
     });
@@ -4327,35 +4394,81 @@ fn commit_worksheet_row(
 
         // Ensure dense bitmask storage isn't wasted on ultra-wide empty gaps (e.g. col 0 and col 5000).
         if span_len <= row_cells.len().saturating_mul(4) {
-            ensure_grid_size_budgeted(wb, sheet_id, v_row + 1, max_col + 1, max_slots)?;
-            let sh = sheet_mut_or_err(wb, sheet_id)?;
-            let rid = sh
-                .rows
-                .id_at(v_row)
-                .ok_or_else(|| IoError::Model(format!("missing RowId at row {v_row}")))?;
+            let row_empty = wb.sheet(sheet_id).is_some_and(|sh| {
+                v_row >= sh.rows.len()
+                    || sh
+                        .rows
+                        .id_at(v_row)
+                        .is_none_or(|rid| sh.row_view(rid).is_empty())
+            });
+            if row_empty {
+                ensure_grid_size_budgeted(wb, sheet_id, v_row + 1, max_col + 1, max_slots)?;
+                let sh = sheet_mut_or_err(wb, sheet_id)?;
+                let rid = sh
+                    .rows
+                    .id_at(v_row)
+                    .ok_or_else(|| IoError::Model(format!("missing RowId at row {v_row}")))?;
+                let all_default_style = row_cells.iter().all(|c| c.style.is_default());
+                let strictly_contiguous = span_len == row_cells.len()
+                    && row_cells.windows(2).all(|w| w[0].v_col < w[1].v_col);
 
-            if span_len == row_cells.len() {
-                dense_nums.clear();
-                dense_nums.reserve(span_len);
-                for c in row_cells.iter() {
-                    if let CellValue::Number(n) = c.value {
-                        dense_nums.push(n);
+                if strictly_contiguous {
+                    dense_nums.clear();
+                    dense_nums.reserve(span_len);
+                    for c in row_cells.iter() {
+                        if let CellValue::Number(n) = c.value {
+                            dense_nums.push(n);
+                        }
+                    }
+                    if all_default_style {
+                        sh.try_bulk_load_row_numbers(rid, min_col, dense_nums)
+                            .map_err(|e| IoError::Model(e.to_string()))?;
+                    } else {
+                        dense_styles.clear();
+                        dense_styles.reserve(span_len);
+                        for c in row_cells.iter() {
+                            dense_styles.push(c.style);
+                        }
+                        sh.try_bulk_load_row_numbers_with_styles(
+                            rid,
+                            min_col,
+                            dense_nums,
+                            dense_styles,
+                        )
+                        .map_err(|e| IoError::Model(e.to_string()))?;
+                    }
+                } else {
+                    opt_dense_nums.clear();
+                    opt_dense_nums.resize(span_len, None);
+                    if all_default_style {
+                        for c in row_cells.iter() {
+                            if let CellValue::Number(n) = c.value {
+                                opt_dense_nums[(c.v_col - min_col) as usize] = Some(n);
+                            }
+                        }
+                        sh.try_bulk_load_row_optional_numbers(rid, min_col, opt_dense_nums)
+                            .map_err(|e| IoError::Model(e.to_string()))?;
+                    } else {
+                        dense_styles.clear();
+                        dense_styles.resize(span_len, StyleId::DEFAULT);
+                        for c in row_cells.iter() {
+                            if let CellValue::Number(n) = c.value {
+                                let off = (c.v_col - min_col) as usize;
+                                opt_dense_nums[off] = Some(n);
+                                dense_styles[off] = c.style;
+                            }
+                        }
+                        sh.try_bulk_load_row_optional_numbers_with_styles(
+                            rid,
+                            min_col,
+                            opt_dense_nums,
+                            dense_styles,
+                        )
+                        .map_err(|e| IoError::Model(e.to_string()))?;
                     }
                 }
-                sh.try_bulk_load_row_numbers(rid, min_col, dense_nums)
-                    .map_err(|e| IoError::Model(e.to_string()))?;
-            } else {
-                opt_dense_nums.clear();
-                opt_dense_nums.resize(span_len, None);
-                for c in row_cells.iter() {
-                    if let CellValue::Number(n) = c.value {
-                        opt_dense_nums[(c.v_col - min_col) as usize] = Some(n);
-                    }
-                }
-                sh.try_bulk_load_row_optional_numbers(rid, min_col, opt_dense_nums)
-                    .map_err(|e| IoError::Model(e.to_string()))?;
+                return Ok(());
             }
-            return Ok(());
         }
     }
 
@@ -5182,6 +5295,7 @@ fn parse_cf_rule<R: BufRead>(
     let mut color_scale: Option<ConditionalFormatKind> = None;
     let mut data_bar: Option<ConditionalFormatKind> = None;
     let mut icon_set: Option<ConditionalFormatKind> = None;
+    let mut x14_id: Option<String> = None;
 
     if !is_empty {
         let mut buf = Vec::new();
@@ -5204,6 +5318,13 @@ fn parse_cf_rule<R: BufRead>(
                     }
                     "iconSet" => {
                         icon_set = parse_icon_set_inner(reader, &inner)?;
+                    }
+                    "extLst" => {
+                        if let Some(found_id) =
+                            crate::xlsx::x14_cf::parse_cf_rule_ext_x14_id(reader)?
+                        {
+                            x14_id = Some(found_id);
+                        }
                     }
                     _ => skip_element(reader, &inner)?,
                 },
@@ -5291,6 +5412,17 @@ fn parse_cf_rule<R: BufRead>(
     };
 
     let id = RuleId(sh.conditional_formats.len() as u64 + 1);
+    if matches!(kind, ConditionalFormatKind::DataBar { .. }) {
+        if let Some(guid) = x14_id {
+            sh.data_bar_exts.insert(
+                id,
+                rspreadsheet_model::DataBarExt {
+                    x14_id: Some(guid),
+                    ..rspreadsheet_model::DataBarExt::default()
+                },
+            );
+        }
+    }
     sh.conditional_formats.push(ConditionalFormatRule {
         id,
         ranges: ranges.to_vec(),

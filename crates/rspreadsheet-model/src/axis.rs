@@ -1,9 +1,9 @@
 //! Bidirectional `O(1)` axis index (`0..len` <-> `StableId`) and DPI-aware `AxisMetric`.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::hash::Hash;
 
+use crate::hash::CoordHashMap;
 use crate::ids::{MAX_PEER_ID, MAX_SEQ, StableAxisId};
 
 /// Error returned when an [`AxisIndex`] allocation exceeds 24-bit peer ID,
@@ -134,10 +134,10 @@ impl Default for AxisMetric {
 #[derive(Clone, Debug)]
 pub struct AxisIndex<Id: Copy + Eq + Hash> {
     order: Vec<Id>,
-    pos_of: HashMap<Id, u32>,
-    metrics: HashMap<Id, AxisMetric>,
+    pos_of: CoordHashMap<Id, u32>,
+    metrics: CoordHashMap<Id, AxisMetric>,
     default_size_px: u16,
-    next_seq_by_peer: HashMap<u32, u64>,
+    next_seq_by_peer: CoordHashMap<u32, u64>,
     /// Incremented whenever existing visual indices shift (mid-insert, remove, or move).
     /// Pure tail appends (`ensure_len`, `insert_at(len, ...)`) preserve existing indices `0..old_len`
     /// so `DenseNumericRow` fast-path column offsets remain valid without re-indexing.
@@ -165,10 +165,10 @@ impl<Id: Copy + Eq + Hash> AxisIndex<Id> {
     pub fn new(default_size_px: u16) -> Self {
         Self {
             order: Vec::new(),
-            pos_of: HashMap::new(),
-            metrics: HashMap::new(),
+            pos_of: CoordHashMap::default(),
+            metrics: CoordHashMap::default(),
             default_size_px,
-            next_seq_by_peer: HashMap::new(),
+            next_seq_by_peer: CoordHashMap::default(),
             layout_epoch: 1,
             metric_epoch: 1,
         }

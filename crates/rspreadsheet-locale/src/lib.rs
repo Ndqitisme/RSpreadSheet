@@ -18,7 +18,8 @@ pub use math::{
     excel_float_cmp, excel_float_eq, excel_snap_add, excel_snap_sub, round_15_significant,
 };
 pub use ssf::{
-    FormattedText, MAX_SSF_OUTPUT_CHARS, builtin_num_fmt_code, builtin_num_fmt_code_for_locale,
-    format_excel_text, format_excel_value, format_excel_value_for_locale, format_general,
-    is_date_num_fmt, try_format_excel_text, try_format_excel_value,
+    FormattedText, MAX_SSF_OUTPUT_CHARS, STANDARD_INDEXED_COLORS, builtin_num_fmt_code,
+    builtin_num_fmt_code_for_locale, format_excel_text, format_excel_value,
+    format_excel_value_for_locale, format_general, is_date_num_fmt, try_format_excel_text,
+    try_format_excel_value,
 };
