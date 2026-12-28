@@ -26,7 +26,7 @@ RSpreadsheet is an embeddable spreadsheet engine and grid component written in R
 
 **Calculation and files**
 
-- **Formula engine**: 313 built-in Excel and Google Sheets functions, Excel structured table references (`Table1[Col]`, `Table1[[#This Row],[Col]]`, `[@Col]`, `#All`, `#Headers`, `#Data`, `#Totals`), dynamic arrays (`FILTER`, `SORT`, `SORTN`, `UNIQUE`, `GROUPBY`, `PIVOTBY`, `SPLIT`, `JOIN`, `FLATTEN`, `FREQUENCY`, `ARRAYFORMULA`), `XLOOKUP` and `XMATCH` (with regex `match_mode=3`), `REGEXMATCH`/`REGEXTEST`/`REGEXEXTRACT`/`REGEXREPLACE`, `COUNTUNIQUE`/`COUNTUNIQUEIFS`, `MODE.MULT`, `LET`, and `LAMBDA`, with incremental recalculation. Host applications can register their own functions.
+- **Formula engine**: 506 built-in Excel and Google Sheets functions (including full statistical distributions, regression `LINEST`/`LOGEST`/`TREND`/`GROWTH`, bond/coupon/T-bill/depreciation financial functions, 49 engineering/complex/Bessel/unit `CONVERT` functions, 12 database `D*` functions, matrix `MDETERM`/`MINVERSE`/`MMULT`, and byte-mode text functions), Excel structured table references (`Table1[Col]`, `Table1[[#This Row],[Col]]`, `[@Col]`, `#All`, `#Headers`, `#Data`, `#Totals`), dynamic arrays (`FILTER`, `SORT`, `SORTN`, `UNIQUE`, `GROUPBY`, `PIVOTBY`, `SPLIT`, `JOIN`, `FLATTEN`, `FREQUENCY`, `ARRAYFORMULA`), criteria array spilling for `SUMIF`/`COUNTIF`/`AVERAGEIF`/`*IFS`, `XLOOKUP` and `XMATCH` (with regex `match_mode=3`), `REGEXMATCH`/`REGEXTEST`/`REGEXEXTRACT`/`REGEXREPLACE`, `COUNTUNIQUE`/`COUNTUNIQUEIFS`, `MODE.MULT`, `LET`, and `LAMBDA`, zero-overhead `ErrorDiagnostic` side-map, and incremental recalculation. Host applications can register their own functions.
 - **File formats**: reads and writes `.xlsx` and `.csv`, and reads legacy `.xls` (auto-detected by magic bytes and lazy-loaded on demand). Parts of an `.xlsx` package that the engine does not modify, such as charts, pivot tables, and VBA projects, are preserved byte-for-byte when the file is saved. Macros are never executed.
 - **Embedded drawings and media**: renders `.xlsx` embedded images (PNG, JPEG, BMP, GIF, WebP — detected by magic bytes even when extensionless), preset shapes, textboxes, connectors, and grouped drawings with crop (`srcRect`), rotation, horizontal/vertical flip, zoom, freeze-pane clipping, and viewport-bounded LRU decoding. Charts and non-browser vector formats (EMF, WMF) render as labeled placeholders. Drawings remain intact when saving `.xlsx` and shift anchors automatically when rows or columns are inserted or deleted.
 - **Printing**: vector print preview (including embedded drawings and placeholders on light paper regardless of Dark Mode), and PDF export from the desktop application and WinForms control.
@@ -34,7 +34,7 @@ RSpreadsheet is an embeddable spreadsheet engine and grid component written in R
 **Editing and formula UX**
 
 - Formatting, merged cells, frozen panes, row and column sizing, fill handle with number and date series, notes, hyperlinks, defined names, and checkboxes.
-- **313-function autocomplete and Point Mode**: localized signature and parameter hints for all 313 built-in functions, color-coded formula reference highlights, and click-or-drag Point Mode range insertion while editing formulas.
+- **506-function autocomplete and Point Mode**: localized signature and parameter hints for all 506 built-in functions, color-coded formula reference highlights, and click-or-drag Point Mode range insertion while editing formulas.
 - **Focus Crosshair and view flags**: optional row/column Focus Crosshair highlight, plus persistent `showGridlines` and `showFormulas` (`Ctrl+\``) view flags round-tripped with `.xlsx`.
 - **Paste Special and HTTP clipboard**: Paste Special (values, formulas, formats, notes, validation, column widths, arithmetic operations, and transpose), per-operation Undo/Redo, and two-way HTML/TSV clipboard with a non-secure HTTP fallback so `Ctrl+C` and context-menu Copy work over plain HTTP LAN hosts, iframes, and Shadow DOM.
 
@@ -77,26 +77,32 @@ The packages are not published to npm, NuGet, or crates.io yet. Build them from 
 
 | Package | Description |
 |---|---|
-| [`@rspreadsheet/viewer`](packages/viewer) | Ultra-light read-only single-`<script>` + Vue 2.7 / Vue 3 embeddable viewer (`~390 KiB` startup transfer over uncompressed HTTP via `DecompressionStream`, `~343 KiB` gzip-9) |
-| [`@rspreadsheet/embed`](packages/embed) | Self-contained single-`<script>` embeddable editor (`RSpreadsheetEditor`, `~744 KiB` IIFE + `~1.13 MiB` `.wasm.gz`) and static deployment bundle builder (`artifacts/embed/rspreadsheet/`) |
+| [`@rspreadsheet/viewer`](packages/viewer) | Ultra-light read-only single-`<script>` + Vue 2.7 / Vue 3 embeddable viewer (`~409 KiB` startup transfer over uncompressed HTTP via `DecompressionStream`, `~362 KiB` gzip-9) |
+| [`@rspreadsheet/embed`](packages/embed) | Self-contained single-`<script>` embeddable editor (`RSpreadsheetEditor`, `~794 KiB` IIFE + `~1.24 MiB` `.wasm.gz`) and static deployment bundle builder (`artifacts/embed/rspreadsheet/`) |
 | [`@rspreadsheet/core`](packages/core) | `<r-spreadsheet>` Web Component (`viewer`, `hide-app-actions`, `flat`), Canvas + Drawing renderer, and HTTP-safe clipboard |
 | [`@rspreadsheet/react`](packages/react) | React 18 and 19 component and hooks |
-| [`@rspreadsheet/wasm`](packages/wasm) | Full WebAssembly engine (`~3.15 MB` raw, `~1.19 MB` gzip-9) |
-| [`@rspreadsheet/wasm-xls`](packages/wasm-xls) | Optional `.xls` reader, loaded on demand (`~915 KB` raw, `~446 KB` gzip-9) |
+| [`@rspreadsheet/sdk`](packages/sdk) | High-level headless TypeScript/JavaScript SDK over `@rspreadsheet/wasm` (A1 addressing, typed values, `fromRows`/`toObjects`, zero DOM dependency) |
+| [`@rspreadsheet/wasm`](packages/wasm) | Full WebAssembly engine (506 functions) |
+| [`@rspreadsheet/wasm-xls`](packages/wasm-xls) | Optional `.xls` reader, loaded on demand |
 | [`@rspreadsheet/theme`](packages/theme) | Design tokens, WCAG 2.1 palettes, Lucide SVG icons, and `BRAND_LOGO_SVG` |
 | [`@rspreadsheet/plugin-sdk`](packages/plugin-sdk) | Plugin interfaces and error-isolated `PluginRegistry` |
 | [`@rspreadsheet/collab`](packages/collab) | Collaboration client (`RSWS v2` + IndexedDB offline & rejected-op quarantine store) |
 | [`@rspreadsheet/server`](packages/server) | Node.js wrapper and Docker bundle for the collaboration server |
+| [`rspreadsheet`](crates/rspreadsheet) | High-level headless Rust spreadsheet facade (`A1` addressing, styles, batching, `.xlsx`/`.xls`/`.csv` I/O) |
+| [`apps/cli`](apps/cli) | Headless batch CLI (`rspreadsheet-cli`: `inspect`, `eval`, `convert`, `recalc`) |
+| [`bindings/ffi`](bindings/ffi) | Panic-safe C-ABI shared library (`rspreadsheet.h` / `rspreadsheet_ffi`) |
+| [`bindings/python`](bindings/python) | Zero-dependency Python `ctypes` headless SDK over `bindings/ffi` |
+| [`bindings/dotnet-headless`](bindings/dotnet-headless) | Cross-platform .NET P/Invoke headless SDK (`RSpreadsheet.Headless`) over `bindings/ffi` |
 | [`RSpreadsheet.WinForms`](dotnet/RSpreadsheet.WinForms) | WinForms control for .NET 8 and .NET 10, based on WebView2 (atomic save + `vi-VN`/`en-US`/`zh-CN` dialogs) |
 | [`apps/desktop`](apps/desktop) | Standalone native desktop application (with leftover LAN WAL recovery to new tab) |
 
-The Rust crates (12 workspace members) are located in [`crates/`](crates) and [`apps/desktop`](apps/desktop), and the 10 NPM packages live under [`packages/`](packages). See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and [`docs/CODEBASE_MAP_AND_GLOSSARY.md`](docs/CODEBASE_MAP_AND_GLOSSARY.md) for architecture boundaries and shared contracts.
+The Rust crates (14 workspace members plus standalone [`bindings/ffi`](bindings/ffi)) are located in [`crates/`](crates), [`apps/cli`](apps/cli), [`apps/desktop`](apps/desktop), and [`bindings/`](bindings), and the 11 NPM packages live under [`packages/`](packages). See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and [`docs/CODEBASE_MAP_AND_GLOSSARY.md`](docs/CODEBASE_MAP_AND_GLOSSARY.md) for architecture boundaries and shared contracts.
 
 ## Building from source
 
 ### Prerequisites
 
-- **Rust MSRV**: `1.75` for the core pure-Rust library crates (`rspreadsheet-model`, `rspreadsheet-locale`, `rspreadsheet-calc`, `rspreadsheet-layout`, `rspreadsheet-collab`), `1.89` for the I/O, server, and WASM crates (`rspreadsheet-xlsx`, `rspreadsheet-io-xls`, `rspreadsheet-server`, `rspreadsheet-wasm`, `rspreadsheet-xls-wasm`, `rspreadsheet-viewer-wasm`), and `1.92` for the desktop application (`apps/desktop`), with the `wasm32-unknown-unknown` target installed
+- **Rust MSRV**: `1.75` for the core pure-Rust library crates (`rspreadsheet-model`, `rspreadsheet-locale`, `rspreadsheet-calc`, `rspreadsheet-layout`, `rspreadsheet-collab`), `1.89` for the headless facade, I/O, CLI, FFI, server, and WASM crates (`rspreadsheet`, `rspreadsheet-xlsx`, `rspreadsheet-io-xls`, `rspreadsheet-server`, `rspreadsheet-wasm`, `rspreadsheet-xls-wasm`, `rspreadsheet-viewer-wasm`, `rspreadsheet-cli`, `bindings/ffi`), and `1.92` for the desktop application (`apps/desktop`), with the `wasm32-unknown-unknown` target installed
 - [wasm-pack](https://github.com/rustwasm/wasm-pack) 0.13 or later
 - Node.js 20 or later and [pnpm](https://pnpm.io)
 - .NET SDK 10.0 (WinForms control only)

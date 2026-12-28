@@ -705,7 +705,7 @@ export class WorkbookEngine {
      */
     stale_external_formula_count(): number;
     /**
-     * Total number of built-in Excel & Excel 365 functions supported by `rspreadsheet-calc` (`313`).
+     * Total number of built-in Excel & Excel 365 functions supported by `rspreadsheet-calc` (`506`).
      */
     static supported_function_count(): number;
     /**

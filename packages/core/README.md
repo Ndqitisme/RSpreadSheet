@@ -2,7 +2,7 @@
 
 Core browser runtime and `<r-spreadsheet>` Web Component for **RSpreadsheet**.
 
-Provides the zero-copy `RSF1` binary viewport decoder, 4-viewport HTML5 Canvas renderer, viewport-bounded LRU `DrawingLayer` (embedded images, preset shapes, textboxes, connectors, and EMF/WMF/chart placeholders), Excel-grade IME input controller, 313-function Formula Autocomplete & Point Mode, searchable Data Validation dropdowns with colored chips, Focus Crosshair, Flash Fill (`Ctrl+E`), Smart Data Cleanup, Column Stats, Randomize Range, Local Filter Views, two-way HTML/TSV clipboard with non-secure HTTP fallback, vector print preview and pagination, `vi-VN`/`en-US`/`zh-CN` localization, and backend adapters (`WasmBackendAdapter`, `RemoteHostBackendAdapter`, `StandaloneLightBackend`).
+Provides the zero-copy `RSF1` binary viewport decoder, 4-viewport HTML5 Canvas renderer, viewport-bounded LRU `DrawingLayer` (embedded images, preset shapes, textboxes, connectors, and EMF/WMF/chart placeholders), Excel-grade IME input controller, 506-function Formula Autocomplete & Point Mode, searchable Data Validation dropdowns with colored chips, Focus Crosshair, Flash Fill (`Ctrl+E`), Smart Data Cleanup, Column Stats, Randomize Range, Local Filter Views, two-way HTML/TSV clipboard with non-secure HTTP fallback, vector print preview and pagination, `vi-VN`/`en-US`/`zh-CN` localization, and backend adapters (`WasmBackendAdapter`, `RemoteHostBackendAdapter`, `StandaloneLightBackend`).
 
 > **Note:** `@rspreadsheet/core` is at version `0.1.0` and is not published to npm yet. Build from the [RSpreadsheet monorepo](https://github.com/Ndqitisme/RSpreadSheet) and pack locally with `pnpm pack`.
 
@@ -57,7 +57,7 @@ const xlsxBytes = await backend.saveXlsx();
 | `@rspreadsheet/core/canvas-renderer` | `CanvasViewportRenderer`, `crispLine`, `splitCjkTextRuns` |
 | `@rspreadsheet/core/input-controller` | `SpreadsheetInputController`, `toggleFormulaReferenceLock` |
 | `@rspreadsheet/core/clipboard` | `parseClipboardData`, `serializeClipboardData`, `VI_VN_NUMBER_CULTURE`, `EN_US_NUMBER_CULTURE`, `ZH_CN_NUMBER_CULTURE`, `parseCellAddress`, `formatRangeAddress` |
-| `@rspreadsheet/core/chrome` | `getChromeMessages`, `VI_VN_MESSAGES`, `EN_US_MESSAGES`, `ZH_CN_MESSAGES`, `BUILTIN_FORMULA_CATALOG` (313 functions), `queryFormulaAutocomplete`, `getFormulaParameterHint`, `buildSpreadsheetShadowCss` |
+| `@rspreadsheet/core/chrome` | `getChromeMessages`, `VI_VN_MESSAGES`, `EN_US_MESSAGES`, `ZH_CN_MESSAGES`, `BUILTIN_FORMULA_CATALOG` (506 functions), `queryFormulaAutocomplete`, `getFormulaParameterHint`, `buildSpreadsheetShadowCss` |
 | `@rspreadsheet/core/print` | `generatePrintDocumentHtml` (including embedded drawings & placeholders), `paginateSheetForPrint`, `printVectorHtmlInIframe` |
 
 ## License

@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version = "1.89"
 license.workspace = true
 repository.workspace = true
-description = "Core WebAssembly spreadsheet engine (WorkbookEngine) combining sparse model, vi-VN/en-US/zh-CN locales, 313 Excel & Google Sheets formulas, zero-copy RSF1 layout, lossless OpenXML/CSV I/O, and 2D CRDT sync."
+description = "Core WebAssembly spreadsheet engine (WorkbookEngine) combining sparse model, vi-VN/en-US/zh-CN locales, 506 Excel & Google Sheets formulas, zero-copy RSF1 layout, lossless OpenXML/CSV I/O, and 2D CRDT sync."
 
 [lib]
 crate-type = ["cdylib", "rlib"]

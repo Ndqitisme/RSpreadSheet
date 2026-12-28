@@ -9,7 +9,7 @@ use rspreadsheet_xlsx::{EmptyFormulaSource, OLE2_MAGIC, OpcArchive, write_xlsx_b
 
 #[test]
 fn supported_functions_and_locale_number_culture() {
-    assert_eq!(WorkbookEngine::supported_function_count(), 313);
+    assert_eq!(WorkbookEngine::supported_function_count(), 506);
 
     let mut eng = WorkbookEngine::new("vi-VN");
     assert_eq!(eng.get_locale(), "vi-VN");

@@ -1,9 +1,9 @@
 /**
- * @rspreadsheet/core — Complete 313 Excel 365 & Google Sheets Formula Catalog & Parameter Hint Parser
+ * @rspreadsheet/core — Complete 506 Excel 365 & Google Sheets Formula Catalog & Parameter Hint Parser
  *
- * Covers every built-in function implemented in `rspreadsheet-calc` (303 base + 10 Excel 365/Sheets
- * extensions including `REGEXMATCH`, `SPLIT`, `JOIN`, `FLATTEN`, `COUNTUNIQUE`, `COUNTUNIQUEIFS`,
- * `SORTN`, `MODE.MULT`, `FREQUENCY`, `ARRAYFORMULA`, plus `XLOOKUP`/`XMATCH` regex match_mode=3)
+ * Covers every built-in function implemented in `rspreadsheet-calc` (506 Excel 365 & Google Sheets
+ * functions across Math, Matrix, Bitwise, Database, Engineering, Statistical, Regression, Logical,
+ * Information, Lookup, Dynamic Array, Lambda, Text/Regex, Date & Time, and Financial/Bond domains)
  * with category, parameter syntax, and concise industrial trilingual copy (vi/en/zh).
  *
  * Licensed under MIT OR Apache-2.0.
@@ -24,6 +24,8 @@ export interface BuiltinFormulaDoc {
 const CATEGORY_ZH: Readonly<Record<string, string>> = {
   Math: '数学与三角',
   Bitwise: '按位运算',
+  Database: '数据库',
+  Engineering: '工程',
   Statistical: '统计',
   Logical: '逻辑',
   Information: '信息',
@@ -389,9 +391,216 @@ const RAW_FUNCTIONS: readonly CompactFnTuple[] = [
   ['SYD', 'Financial', 'cost, salvage, life, per', 'Tính khấu hao theo tổng số năm sử dụng', 'Returns the sum-of-years’ digits depreciation of an asset', '按年数总和法返回资产指定期折旧额'],
   ['XIRR', 'Financial', 'values, dates, [guess]', 'Tính tỷ suất hoàn vốn nội bộ cho dòng tiền có ngày không đều', 'Returns the internal rate of return for a schedule of non-periodic cash flows', '返回不定期现金流的内部收益率'],
   ['XNPV', 'Financial', 'rate, values, dates', 'Tính giá trị hiện tại ròng cho dòng tiền có ngày không đều', 'Returns the net present value for a schedule of non-periodic cash flows', '返回不定期现金流的净现值'],
+
+  // --- Database (12) ---
+  ['DAVERAGE', 'Database', 'database, field, criteria', 'Tính trung bình các mục trong cơ sở dữ liệu thỏa điều kiện', 'Returns the average of selected database entries matching criteria', '返回符合条件的数据库条目的平均值'],
+  ['DCOUNT', 'Database', 'database, [field], criteria', 'Đếm số ô chứa số trong cơ sở dữ liệu thỏa điều kiện', 'Counts the cells that contain numbers in a database matching criteria', '计算数据库中符合条件的数值单元格个数'],
+  ['DCOUNTA', 'Database', 'database, [field], criteria', 'Đếm số ô không trống trong cơ sở dữ liệu thỏa điều kiện', 'Counts nonblank cells in a database matching criteria', '计算数据库中符合条件的非空单元格个数'],
+  ['DGET', 'Database', 'database, field, criteria', 'Trích xuất một bản ghi duy nhất từ cơ sở dữ liệu thỏa điều kiện', 'Extracts a single record from a database matching criteria', '从数据库中提取符合条件的单个记录'],
+  ['DMAX', 'Database', 'database, field, criteria', 'Trả về giá trị lớn nhất trong các mục cơ sở dữ liệu thỏa điều kiện', 'Returns the maximum value from selected database entries', '返回符合条件的数据库条目中的最大值'],
+  ['DMIN', 'Database', 'database, field, criteria', 'Trả về giá trị nhỏ nhất trong các mục cơ sở dữ liệu thỏa điều kiện', 'Returns the minimum value from selected database entries', '返回符合条件的数据库条目中的最小值'],
+  ['DPRODUCT', 'Database', 'database, field, criteria', 'Nhân các giá trị trong trường cơ sở dữ liệu thỏa điều kiện', 'Multiplies the values in a particular field of records matching criteria', '计算数据库中符合条件的字段值乘积'],
+  ['DSTDEV', 'Database', 'database, field, criteria', 'Ước lượng độ lệch chuẩn mẫu dựa trên các mục cơ sở dữ liệu chọn lọc', 'Estimates standard deviation based on a sample of selected database entries', '根据符合条件的数据库样本估算标准偏差'],
+  ['DSTDEVP', 'Database', 'database, field, criteria', 'Tính độ lệch chuẩn tổng thể dựa trên các mục cơ sở dữ liệu chọn lọc', 'Calculates standard deviation based on the entire population of selected database entries', '根据符合条件的数据库总体计算标准偏差'],
+  ['DSUM', 'Database', 'database, field, criteria', 'Tính tổng các số trong cột trường của cơ sở dữ liệu thỏa điều kiện', 'Adds the numbers in the field column of records in the database matching criteria', '对数据库中符合条件的字段列数值求和'],
+  ['DVAR', 'Database', 'database, field, criteria', 'Ước lượng phương sai mẫu dựa trên các mục cơ sở dữ liệu chọn lọc', 'Estimates variance based on a sample from selected database entries', '根据符合条件的数据库样本估算方差'],
+  ['DVARP', 'Database', 'database, field, criteria', 'Tính phương sai tổng thể dựa trên các mục cơ sở dữ liệu chọn lọc', 'Calculates variance based on the entire population of selected database entries', '根据符合条件的数据库总体计算方差'],
+
+  // --- Math & Matrix Extensions (9) ---
+  ['ECMA.CEILING', 'Math', 'number, significance', 'Làm tròn lên tới bội số gần nhất của significance theo chuẩn ECMA', 'Rounds a number up to the nearest integer or multiple of significance', '按 ECMA 标准向上舍入为指定基数的最接近倍数'],
+  ['ISO.CEILING', 'Math', 'number, [significance]', 'Làm tròn lên tới số nguyên hoặc bội số gần nhất không phụ thuộc dấu', 'Returns a number rounded up to the nearest integer or multiple of significance', '不考虑符号，向上舍入为最接近的整数或指定基数的倍数'],
+  ['MDETERM', 'Math', 'array', 'Tính định thức của ma trận vuông', 'Returns the matrix determinant of an array', '返回方阵的矩阵行列式值'],
+  ['MINVERSE', 'Dynamic Array', 'array', 'Tính ma trận nghịch đảo của ma trận vuông', 'Returns the inverse matrix for the matrix stored in an array', '返回数组所表示方阵的逆矩阵'],
+  ['ROMAN', 'Math', 'number, [form]', 'Chuyển số Ả Rập sang chữ số La Mã dạng văn bản', 'Converts an Arabic numeral to Roman as text', '将阿拉伯数字转换为文本形式的罗马数字'],
+  ['SERIESSUM', 'Math', 'x, n, m, coefficients', 'Tính tổng chuỗi lũy thừa theo công thức đa thức', 'Returns the sum of a power series based on the formula', '根据公式返回幂级数之和'],
+  ['SUMX2MY2', 'Math', 'array_x, array_y', 'Tính tổng hiệu bình phương các giá trị tương ứng trong hai mảng', 'Returns the sum of the difference of squares of corresponding values in two arrays', '返回两个数组中对应数值的平方差之和'],
+  ['SUMX2PY2', 'Math', 'array_x, array_y', 'Tính tổng của tổng bình phương các giá trị tương ứng trong hai mảng', 'Returns the sum of the sum of squares of corresponding values in two arrays', '返回两个数组中对应数值的平方和之和'],
+  ['SUMXMY2', 'Math', 'array_x, array_y', 'Tính tổng bình phương hiệu của các giá trị tương ứng trong hai mảng', 'Returns the sum of squares of differences of corresponding values in two arrays', '返回两个数组中对应数值之差的平方和'],
+
+  // --- Text & Byte-Mode Extensions (5) ---
+  ['ASC', 'Text', 'text', 'Chuyển ký tự toàn chiều rộng sang nửa chiều rộng', 'Changes full-width characters within a character string to half-width characters', '将字符串中的全角字符转换为半角字符'],
+  ['ENCODEURL', 'Text', 'text', 'Mã hóa chuỗi theo chuẩn phần trăm URL RFC 3986', 'Returns a URL-encoded string', '返回经过 URL 百分号编码的字符串'],
+  ['FINDB', 'Text', 'find_text, within_text, [start_num]', 'Tìm vị trí chuỗi con phân biệt hoa thường theo số byte', 'Finds one text value within another (case-sensitive) using byte positions', '按字节位置查找区分大小写的子字符串'],
+  ['REPLACEB', 'Text', 'old_text, start_num, num_bytes, new_text', 'Thay thế đoạn văn bản tại vị trí và độ dài tính theo byte', 'Replaces characters within text based on byte count', '按字节位置和字节数替换文本中的字符'],
+  ['SEARCHB', 'Text', 'find_text, within_text, [start_num]', 'Tìm chuỗi con hỗ trợ ký tự đại diện theo số byte', 'Finds one text value within another (not case-sensitive) using byte positions', '按字节位置查找不区分大小写且支持通配符的子字符串'],
+
+  // --- Information Extensions (2) ---
+  ['CELL', 'Information', 'info_type, [reference]', 'Trả về thông tin định dạng, vị trí hoặc nội dung của ô', 'Returns information about the formatting, location, or contents of a cell', '返回单元格的格式、位置或内容信息'],
+  ['INFO', 'Information', 'type_text', 'Trả về thông tin về môi trường vận hành hiện tại', 'Returns information about the current operating environment', '返回当前操作环境的相关信息'],
+
+  // --- Financial: Bonds, Coupons, T-Bills & Depreciation (30) ---
+  ['ACCRINT', 'Financial', 'issue, first_interest, settlement, rate, par, frequency, [basis], [calc_method]', 'Tính lãi cộng dồn của chứng khoán trả lãi định kỳ', 'Returns the accrued interest for a security that pays periodic interest', '返回定期付息有价证券的应计利息'],
+  ['ACCRINTM', 'Financial', 'issue, settlement, rate, par, [basis]', 'Tính lãi cộng dồn của chứng khoán trả lãi khi đáo hạn', 'Returns the accrued interest for a security that pays interest at maturity', '返回到期一次性付息有价证券的应计利息'],
+  ['AMORDEGRC', 'Financial', 'cost, date_purchased, first_period, salvage, period, rate, [basis]', 'Tính khấu hao theo từng kỳ kế toán dùng hệ số khấu hao', 'Returns the depreciation for each accounting period using a depreciation coefficient', '使用折旧系数返回每个会计期间的折旧值'],
+  ['AMORLINC', 'Financial', 'cost, date_purchased, first_period, salvage, period, rate, [basis]', 'Tính khấu hao tuyến tính cho từng kỳ kế toán theo chuẩn Pháp', 'Returns the depreciation for each accounting period using linear depreciation', '按线性折旧法返回每个会计期间的折旧值'],
+  ['COUPDAYBS', 'Financial', 'settlement, maturity, frequency, [basis]', 'Tính số ngày từ đầu kỳ trả lãi đến ngày thanh toán', 'Returns the number of days from the beginning of the coupon period to the settlement date', '返回从付息期开始到结算日的天数'],
+  ['COUPDAYS', 'Financial', 'settlement, maturity, frequency, [basis]', 'Tính tổng số ngày trong kỳ trả lãi chứa ngày thanh toán', 'Returns the number of days in the coupon period that contains the settlement date', '返回包含结算日的付息期总天数'],
+  ['COUPDAYSNC', 'Financial', 'settlement, maturity, frequency, [basis]', 'Tính số ngày từ ngày thanh toán đến kỳ trả lãi tiếp theo', 'Returns the number of days from the settlement date to the next coupon date', '返回从结算日到下一个付息日的天数'],
+  ['COUPNCD', 'Financial', 'settlement, maturity, frequency, [basis]', 'Trả về ngày trả lãi kế tiếp sau ngày thanh toán', 'Returns the next coupon date after the settlement date', '返回结算日之后的下一个付息日'],
+  ['COUPNUM', 'Financial', 'settlement, maturity, frequency, [basis]', 'Tính số kỳ trả lãi còn lại giữa ngày thanh toán và ngày đáo hạn', 'Returns the number of coupons payable between the settlement date and maturity date', '返回结算日与到期日之间的应付息票次数'],
+  ['COUPPCD', 'Financial', 'settlement, maturity, frequency, [basis]', 'Trả về ngày trả lãi liền trước ngày thanh toán', 'Returns the previous coupon date before the settlement date', '返回结算日之前的上一个付息日'],
+  ['DISC', 'Financial', 'settlement, maturity, pr, redemption, [basis]', 'Tính tỷ lệ chiết khấu của chứng khoán', 'Returns the discount rate for a security', '返回有价证券的贴现率'],
+  ['DURATION', 'Financial', 'settlement, maturity, coupon, yld, frequency, [basis]', 'Tính thời lượng Macaulay hằng năm của trái phiếu trả lãi định kỳ', 'Returns the annual Macaulay duration of a security with periodic interest payments', '返回定期付息有价证券的麦考利久期'],
+  ['INTRATE', 'Financial', 'settlement, maturity, investment, redemption, [basis]', 'Tính lãi suất của chứng khoán đầu tư toàn phần', 'Returns the interest rate for a fully invested security', '返回全额投资有价证券的利率'],
+  ['ISPMT', 'Financial', 'rate, per, nper, pv', 'Tính tiền lãi phải trả trong kỳ đầu tư cụ thể với gốc giảm đều', 'Calculates the interest paid during a specific period of an investment', '计算特定投资期间的利息支付额'],
+  ['MDURATION', 'Financial', 'settlement, maturity, coupon, yld, frequency, [basis]', 'Tính thời lượng Macaulay điều chỉnh cho trái phiếu mệnh giá 100', 'Returns the modified Macaulay duration for a security with an assumed par value of 100', '返回假设面值为 100 的有价证券修正久期'],
+  ['ODDFPRICE', 'Financial', 'settlement, maturity, issue, first_coupon, rate, yld, redemption, frequency, [basis]', 'Tính giá trên mệnh giá 100 của trái phiếu có kỳ đầu lẻ', 'Returns the price per $100 face value of a security with an odd first period', '返回首期付息期不规则的每百元面值债券价格'],
+  ['ODDFYIELD', 'Financial', 'settlement, maturity, issue, first_coupon, rate, pr, redemption, frequency, [basis]', 'Tính lợi suất của trái phiếu có kỳ đầu lẻ', 'Returns the yield of a security with an odd first period', '返回首期付息期不规则的有价证券收益率'],
+  ['ODDLPRICE', 'Financial', 'settlement, maturity, last_interest, rate, yld, redemption, frequency, [basis]', 'Tính giá trên mệnh giá 100 của trái phiếu có kỳ cuối lẻ', 'Returns the price per $100 face value of a security with an odd last period', '返回末期付息期不规则的每百元面值债券价格'],
+  ['ODDLYIELD', 'Financial', 'settlement, maturity, last_interest, rate, pr, redemption, frequency, [basis]', 'Tính lợi suất của trái phiếu có kỳ cuối lẻ', 'Returns the yield of a security with an odd last period', '返回末期付息期不规则的有价证券收益率'],
+  ['PRICE', 'Financial', 'settlement, maturity, rate, yld, redemption, frequency, [basis]', 'Tính giá trên mệnh giá 100 của trái phiếu trả lãi định kỳ', 'Returns the price per $100 face value of a security that pays periodic interest', '返回定期付息的每百元面值债券价格'],
+  ['PRICEDISC', 'Financial', 'settlement, maturity, discount, redemption, [basis]', 'Tính giá trên mệnh giá 100 của chứng khoán chiết khấu', 'Returns the price per $100 face value of a discounted security', '返回每百元面值的折价有价证券价格'],
+  ['PRICEMAT', 'Financial', 'settlement, maturity, issue, rate, yld, [basis]', 'Tính giá trên mệnh giá 100 của chứng khoán trả lãi khi đáo hạn', 'Returns the price per $100 face value of a security that pays interest at maturity', '返回到期付息的每百元面值债券价格'],
+  ['RECEIVED', 'Financial', 'settlement, maturity, investment, discount, [basis]', 'Tính số tiền nhận được khi đáo hạn của chứng khoán đầu tư toàn phần', 'Returns the amount received at maturity for a fully invested security', '返回全额投资有价证券到期收回的金额'],
+  ['TBILLEQ', 'Financial', 'settlement, maturity, discount', 'Tính lợi suất tương đương trái phiếu cho tín phiếu kho bạc', 'Returns the bond-equivalent yield for a Treasury bill', '返回国库券的等效债券收益率'],
+  ['TBILLPRICE', 'Financial', 'settlement, maturity, discount', 'Tính giá trên mệnh giá 100 cho tín phiếu kho bạc', 'Returns the price per $100 face value for a Treasury bill', '返回每百元面值的国库券价格'],
+  ['TBILLYIELD', 'Financial', 'settlement, maturity, pr', 'Tính lợi suất cho tín phiếu kho bạc', 'Returns the yield for a Treasury bill', '返回国库券的收益率'],
+  ['VDB', 'Financial', 'cost, salvage, life, start_period, end_period, [factor], [no_switch]', 'Tính khấu hao theo số dư giảm dần biến đổi trong khoảng kỳ chỉ định', 'Returns the depreciation of an asset for a specified or partial period using variable declining balance', '使用余额递减法返回指定期间或部分期间的资产折旧'],
+  ['YIELD', 'Financial', 'settlement, maturity, rate, pr, redemption, frequency, [basis]', 'Tính lợi suất của trái phiếu trả lãi định kỳ', 'Returns the yield on a security that pays periodic interest', '返回定期付息有价证券的收益率'],
+  ['YIELDDISC', 'Financial', 'settlement, maturity, pr, redemption, [basis]', 'Tính lợi suất hằng năm cho chứng khoán chiết khấu', 'Returns the annual yield for a discounted security', '返回折价有价证券的年收益率'],
+  ['YIELDMAT', 'Financial', 'settlement, maturity, issue, rate, pr, [basis]', 'Tính lợi suất hằng năm cho chứng khoán trả lãi khi đáo hạn', 'Returns the annual yield of a security that pays interest at maturity', '返回到期付息有价证券的年收益率'],
+
+  // --- Engineering: Bessel, Radix, Complex, Convert, Error & Step (49) ---
+  ['BESSELI', 'Engineering', 'x, n', 'Trả về hàm Bessel biến đổi In(x)', 'Returns the modified Bessel function In(x)', '返回修正贝塞尔函数 In(x)'],
+  ['BESSELJ', 'Engineering', 'x, n', 'Trả về hàm Bessel Jn(x)', 'Returns the Bessel function Jn(x)', '返回贝塞尔函数 Jn(x)'],
+  ['BESSELK', 'Engineering', 'x, n', 'Trả về hàm Bessel biến đổi Kn(x)', 'Returns the modified Bessel function Kn(x)', '返回修正贝塞尔函数 Kn(x)'],
+  ['BESSELY', 'Engineering', 'x, n', 'Trả về hàm Bessel Yn(x)', 'Returns the Bessel function Yn(x)', '返回贝塞尔函数 Yn(x)'],
+  ['BIN2DEC', 'Engineering', 'number', 'Chuyển số nhị phân sang hệ thập phân', 'Converts a binary number to decimal', '将二进制数转换为十进制数'],
+  ['BIN2HEX', 'Engineering', 'number, [places]', 'Chuyển số nhị phân sang hệ thập lục phân', 'Converts a binary number to hexadecimal', '将二进制数转换为十六进制数'],
+  ['BIN2OCT', 'Engineering', 'number, [places]', 'Chuyển số nhị phân sang hệ bát phân', 'Converts a binary number to octal', '将二进制数转换为八进制数'],
+  ['COMPLEX', 'Engineering', 'real_num, i_num, [suffix]', 'Chuyển phần thực và phần ảo thành chuỗi số phức', 'Converts real and imaginary coefficients into a complex number', '将实部和虚部系数转换为复数文本'],
+  ['CONVERT', 'Engineering', 'number, from_unit, to_unit', 'Chuyển đổi giá trị từ một đơn vị đo lường sang đơn vị khác', 'Converts a number from one measurement system to another', '将数字从一种度量单位转换为另一种度量单位'],
+  ['DEC2BIN', 'Engineering', 'number, [places]', 'Chuyển số thập phân sang hệ nhị phân', 'Converts a decimal number to binary', '将十进制数转换为二进制数'],
+  ['DEC2HEX', 'Engineering', 'number, [places]', 'Chuyển số thập phân sang hệ thập lục phân', 'Converts a decimal number to hexadecimal', '将十进制数转换为十六进制数'],
+  ['DEC2OCT', 'Engineering', 'number, [places]', 'Chuyển số thập phân sang hệ bát phân', 'Converts a decimal number to octal', '将十进制数转换为八进制数'],
+  ['DELTA', 'Engineering', 'number1, [number2]', 'Kiểm tra hai giá trị có bằng nhau hay không (trả về 1 hoặc 0)', 'Tests whether two values are equal', '检验两个数值是否相等（相等返回 1，否则返回 0）'],
+  ['ERF', 'Engineering', 'lower_limit, [upper_limit]', 'Trả về hàm sai số tích phân giữa hai cận', 'Returns the error function integrated between lower and upper limits', '返回上下限之间的误差函数积分'],
+  ['ERF.PRECISE', 'Engineering', 'x', 'Trả về hàm sai số chuẩn hóa tích phân từ 0 đến x', 'Returns the error function integrated between 0 and x', '返回从 0 到 x 的精确误差函数'],
+  ['ERFC', 'Engineering', 'x', 'Trả về hàm sai số bù tích phân từ x đến vô cực', 'Returns the complementary error function integrated from x to infinity', '返回从 x 到无穷大的互补误差函数'],
+  ['ERFC.PRECISE', 'Engineering', 'x', 'Trả về hàm sai số bù chuẩn hóa từ x đến vô cực', 'Returns the complementary ERF function integrated between x and infinity', '返回从 x 到无穷大的精确互补误差函数'],
+  ['GESTEP', 'Engineering', 'number, [step]', 'Kiểm tra số có lớn hơn hoặc bằng ngưỡng step không (1 hoặc 0)', 'Tests whether a number is greater than a threshold value', '检验数值是否大于等于阈值（是返回 1，否则返回 0）'],
+  ['HEX2BIN', 'Engineering', 'number, [places]', 'Chuyển số thập lục phân sang hệ nhị phân', 'Converts a hexadecimal number to binary', '将十六进制数转换为二进制数'],
+  ['HEX2DEC', 'Engineering', 'number', 'Chuyển số thập lục phân sang hệ thập phân', 'Converts a hexadecimal number to decimal', '将十六进制数转换为十进制数'],
+  ['HEX2OCT', 'Engineering', 'number, [places]', 'Chuyển số thập lục phân sang hệ bát phân', 'Converts a hexadecimal number to octal', '将十六进制数转换为八进制数'],
+  ['IMABS', 'Engineering', 'inumber', 'Trả về mô-đun (giá trị tuyệt đối) của số phức', 'Returns the absolute value (modulus) of a complex number', '返回复数的绝对值（模）'],
+  ['IMAGINARY', 'Engineering', 'inumber', 'Trả về hệ số phần ảo của số phức', 'Returns the imaginary coefficient of a complex number', '返回复数的虚系数'],
+  ['IMARGUMENT', 'Engineering', 'inumber', 'Trả về góc pha theta tính bằng radian của số phức', 'Returns the argument theta, an angle expressed in radians', '返回复数的辐角（以弧度表示）'],
+  ['IMCONJUGATE', 'Engineering', 'inumber', 'Trả về số phức liên hợp của số phức', 'Returns the complex conjugate of a complex number', '返回复数的共轭复数'],
+  ['IMCOS', 'Engineering', 'inumber', 'Trả về cosine của số phức', 'Returns the cosine of a complex number', '返回复数的余弦值'],
+  ['IMCOSH', 'Engineering', 'inumber', 'Trả về cosine hypebol của số phức', 'Returns the hyperbolic cosine of a complex number', '返回复数的双曲余弦值'],
+  ['IMCOT', 'Engineering', 'inumber', 'Trả về cotangent của số phức', 'Returns the cotangent of a complex number', '返回复数的余切值'],
+  ['IMCSC', 'Engineering', 'inumber', 'Trả về cosecant của số phức', 'Returns the cosecant of a complex number', '返回复数的余割值'],
+  ['IMCSCH', 'Engineering', 'inumber', 'Trả về cosecant hypebol của số phức', 'Returns the hyperbolic cosecant of a complex number', '返回复数的双曲余割值'],
+  ['IMDIV', 'Engineering', 'inumber1, inumber2', 'Tính thương của hai số phức', 'Returns the quotient of two complex numbers', '返回两个复数的商'],
+  ['IMEXP', 'Engineering', 'inumber', 'Trả về hàm mũ tự nhiên của số phức', 'Returns the exponential of a complex number', '返回复数的指数'],
+  ['IMLN', 'Engineering', 'inumber', 'Trả về logarit tự nhiên của số phức', 'Returns the natural logarithm of a complex number', '返回复数的自然对数'],
+  ['IMLOG10', 'Engineering', 'inumber', 'Trả về logarit cơ số 10 của số phức', 'Returns the base-10 logarithm of a complex number', '返回复数以 10 为底的对数'],
+  ['IMLOG2', 'Engineering', 'inumber', 'Trả về logarit cơ số 2 của số phức', 'Returns the base-2 logarithm of a complex number', '返回复数以 2 为底的对数'],
+  ['IMPOWER', 'Engineering', 'inumber, number', 'Tính lũy thừa số thực của một số phức', 'Returns a complex number raised to a real power', '返回复数的指定次幂'],
+  ['IMPRODUCT', 'Engineering', 'inumber1, [inumber2], ...', 'Tính tích của nhiều số phức', 'Returns the product of complex numbers', '返回多个复数的乘积'],
+  ['IMREAL', 'Engineering', 'inumber', 'Trả về hệ số phần thực của số phức', 'Returns the real coefficient of a complex number', '返回复数的实系数'],
+  ['IMSEC', 'Engineering', 'inumber', 'Trả về secant của số phức', 'Returns the secant of a complex number', '返回复数的正割值'],
+  ['IMSECH', 'Engineering', 'inumber', 'Trả về secant hypebol của số phức', 'Returns the hyperbolic secant of a complex number', '返回复数的双曲正割值'],
+  ['IMSIN', 'Engineering', 'inumber', 'Trả về sine của số phức', 'Returns the sine of a complex number', '返回复数的正弦值'],
+  ['IMSINH', 'Engineering', 'inumber', 'Trả về sine hypebol của số phức', 'Returns the hyperbolic sine of a complex number', '返回复数的双曲正弦值'],
+  ['IMSQRT', 'Engineering', 'inumber', 'Trả về căn bậc hai của số phức', 'Returns the square root of a complex number', '返回复数的平方根'],
+  ['IMSUB', 'Engineering', 'inumber1, inumber2', 'Tính hiệu của hai số phức', 'Returns the difference between two complex numbers', '返回两个复数的差'],
+  ['IMSUM', 'Engineering', 'inumber1, [inumber2], ...', 'Tính tổng của nhiều số phức', 'Returns the sum of complex numbers', '返回多个复数的和'],
+  ['IMTAN', 'Engineering', 'inumber', 'Trả về tangent của số phức', 'Returns the tangent of a complex number', '返回复数的正切值'],
+  ['OCT2BIN', 'Engineering', 'number, [places]', 'Chuyển số bát phân sang hệ nhị phân', 'Converts an octal number to binary', '将八进制数转换为二进制数'],
+  ['OCT2DEC', 'Engineering', 'number', 'Chuyển số bát phân sang hệ thập phân', 'Converts an octal number to decimal', '将八进制数转换为十进制数'],
+  ['OCT2HEX', 'Engineering', 'number, [places]', 'Chuyển số bát phân sang hệ thập lục phân', 'Converts an octal number to hexadecimal', '将八进制数转换为十六进制数'],
+
+  // --- Statistical, Distributions, Regression & Compatibility (86) ---
+  ['BETA.DIST', 'Statistical', 'x, alpha, beta, cumulative, [A], [B]', 'Trả về hàm phân phối xác suất tích lũy hoặc mật độ Beta', 'Returns the beta cumulative distribution or probability density function', '返回 Beta 分布的累积分布函数或概率密度函数'],
+  ['BETA.INV', 'Statistical', 'probability, alpha, beta, [A], [B]', 'Trả về hàm nghịch đảo của phân phối tích lũy Beta', 'Returns the inverse of the cumulative distribution function for a specified beta distribution', '返回指定 Beta 分布的累积分布函数反函数'],
+  ['BETADIST', 'Statistical', 'x, alpha, beta, [A], [B]', 'Trả về hàm phân phối xác suất tích lũy Beta (tương thích)', 'Returns the beta cumulative distribution function (compatibility)', '返回 Beta 累积分布函数（兼容函数）'],
+  ['BETAINV', 'Statistical', 'probability, alpha, beta, [A], [B]', 'Trả về hàm nghịch đảo phân phối tích lũy Beta (tương thích)', 'Returns the inverse of the beta cumulative distribution function (compatibility)', '返回 Beta 累积分布函数的反函数（兼容函数）'],
+  ['BINOM.DIST', 'Statistical', 'number_s, trials, probability_s, cumulative', 'Trả về xác suất phân phối nhị thức theo số lần thành công', 'Returns the individual term binomial distribution probability', '返回二项分布的概率值'],
+  ['BINOM.DIST.RANGE', 'Statistical', 'trials, probability_s, number_s, [number_s2]', 'Trả về xác suất kết quả thử nghiệm theo phân phối nhị thức trong khoảng', 'Returns the probability of a trial result using a binomial distribution range', '返回使用二项分布计算指定区间内试验结果的概率'],
+  ['BINOM.INV', 'Statistical', 'trials, probability_s, alpha', 'Trả về giá trị nhỏ nhất mà phân phối nhị thức tích lũy đạt ngưỡng alpha', 'Returns the smallest value for which the cumulative binomial distribution is greater than or equal to a criterion', '返回使累积二项分布大于等于临界值的最小数值'],
+  ['BINOMDIST', 'Statistical', 'number_s, trials, probability_s, cumulative', 'Trả về xác suất phân phối nhị thức (tương thích)', 'Returns the individual term binomial distribution probability (compatibility)', '返回二项分布概率值（兼容函数）'],
+  ['CHIDIST', 'Statistical', 'x, deg_freedom', 'Trả về xác suất đuôi phải của phân phối khi bình phương (tương thích)', 'Returns the right-tailed probability of the chi-squared distribution (compatibility)', '返回卡方分布的右尾概率（兼容函数）'],
+  ['CHIINV', 'Statistical', 'probability, deg_freedom', 'Trả về nghịch đảo xác suất đuôi phải phân phối khi bình phương (tương thích)', 'Returns the inverse of the right-tailed probability of the chi-squared distribution', '返回卡方分布右尾概率的反函数（兼容函数）'],
+  ['CHISQ.DIST', 'Statistical', 'x, deg_freedom, cumulative', 'Trả về xác suất đuôi trái của phân phối khi bình phương', 'Returns the left-tailed probability of the chi-squared distribution', '返回卡方分布的左尾概率'],
+  ['CHISQ.DIST.RT', 'Statistical', 'x, deg_freedom', 'Trả về xác suất đuôi phải của phân phối khi bình phương', 'Returns the right-tailed probability of the chi-squared distribution', '返回卡方分布的右尾概率'],
+  ['CHISQ.INV', 'Statistical', 'probability, deg_freedom', 'Trả về nghịch đảo xác suất đuôi trái của phân phối khi bình phương', 'Returns the inverse of the left-tailed probability of the chi-squared distribution', '返回卡方分布左尾概率的反函数'],
+  ['CHISQ.INV.RT', 'Statistical', 'probability, deg_freedom', 'Trả về nghịch đảo xác suất đuôi phải của phân phối khi bình phương', 'Returns the inverse of the right-tailed probability of the chi-squared distribution', '返回卡方分布右尾概率的反函数'],
+  ['CHISQ.TEST', 'Statistical', 'actual_range, expected_range', 'Kiểm định độc lập khi bình phương giữa giá trị thực tế và kỳ vọng', 'Returns the test for independence using the chi-squared distribution', '返回使用卡方分布进行的独立性检验值'],
+  ['CHITEST', 'Statistical', 'actual_range, expected_range', 'Kiểm định độc lập khi bình phương (tương thích)', 'Returns the test for independence (compatibility)', '返回独立性检验值（兼容函数）'],
+  ['CONFIDENCE', 'Statistical', 'alpha, standard_dev, size', 'Trả về nửa độ rộng khoảng tin cậy theo phân phối chuẩn (tương thích)', 'Returns the confidence interval for a population mean using a normal distribution', '使用正态分布返回总体均值的置信区间（兼容函数）'],
+  ['CONFIDENCE.NORM', 'Statistical', 'alpha, standard_dev, size', 'Trả về khoảng tin cậy cho trung bình tổng thể theo phân phối chuẩn', 'Returns the confidence interval for a population mean using a normal distribution', '使用正态分布返回总体均值的置信区间'],
+  ['CONFIDENCE.T', 'Statistical', 'alpha, standard_dev, size', 'Trả về khoảng tin cậy cho trung bình tổng thể theo phân phối Student t', 'Returns the confidence interval for a population mean using a Student’s t distribution', '使用学生 t 分布返回总体均值的置信区间'],
+  ['COVAR', 'Statistical', 'array1, array2', 'Trả về hiệp phương sai tổng thể của hai tập dữ liệu (tương thích)', 'Returns population covariance (compatibility)', '返回总体协方差（兼容函数）'],
+  ['CRITBINOM', 'Statistical', 'trials, probability_s, alpha', 'Trả về giá trị tới hạn của phân phối nhị thức tích lũy (tương thích)', 'Returns the smallest value for which the cumulative binomial distribution reaches criterion', '返回累积二项分布的临界值（兼容函数）'],
+  ['EXPON.DIST', 'Statistical', 'x, lambda, cumulative', 'Trả về phân phối mũ theo mật độ hoặc tích lũy', 'Returns the exponential distribution', '返回指数分布'],
+  ['EXPONDIST', 'Statistical', 'x, lambda, cumulative', 'Trả về phân phối mũ (tương thích)', 'Returns the exponential distribution (compatibility)', '返回指数分布（兼容函数）'],
+  ['F.DIST', 'Statistical', 'x, deg_freedom1, deg_freedom2, cumulative', 'Trả về phân phối xác suất F đuôi trái', 'Returns the left-tailed F probability distribution', '返回左尾 F 概率分布'],
+  ['F.DIST.RT', 'Statistical', 'x, deg_freedom1, deg_freedom2', 'Trả về phân phối xác suất F đuôi phải', 'Returns the right-tailed F probability distribution', '返回右尾 F 概率分布'],
+  ['F.INV', 'Statistical', 'probability, deg_freedom1, deg_freedom2', 'Trả về nghịch đảo phân phối xác suất F đuôi trái', 'Returns the inverse of the left-tailed F probability distribution', '返回左尾 F 概率分布的反函数'],
+  ['F.INV.RT', 'Statistical', 'probability, deg_freedom1, deg_freedom2', 'Trả về nghịch đảo phân phối xác suất F đuôi phải', 'Returns the inverse of the right-tailed F probability distribution', '返回右尾 F 概率分布的反函数'],
+  ['F.TEST', 'Statistical', 'array1, array2', 'Trả về xác suất hai đuôi của kiểm định F so sánh phương sai', 'Returns the result of an F-test comparing variances of two arrays', '返回比较两个数组方差的 F 检验双尾概率'],
+  ['FDIST', 'Statistical', 'x, deg_freedom1, deg_freedom2', 'Trả về phân phối xác suất F đuôi phải (tương thích)', 'Returns the right-tailed F probability distribution (compatibility)', '返回右尾 F 概率分布（兼容函数）'],
+  ['FINV', 'Statistical', 'probability, deg_freedom1, deg_freedom2', 'Trả về nghịch đảo phân phối F đuôi phải (tương thích)', 'Returns the inverse of the right-tailed F probability distribution (compatibility)', '返回右尾 F 概率分布的反函数（兼容函数）'],
+  ['FISHER', 'Statistical', 'x', 'Trả về phép biến đổi Fisher tại x', 'Returns the Fisher transformation at x', '返回点 x 处的 Fisher 变换值'],
+  ['FISHERINV', 'Statistical', 'y', 'Trả về phép biến đổi nghịch đảo Fisher', 'Returns the inverse of the Fisher transformation', '返回 Fisher 变换的反函数'],
+  ['FTEST', 'Statistical', 'array1, array2', 'Trả về kết quả kiểm định F so sánh phương sai (tương thích)', 'Returns the result of an F-test (compatibility)', '返回 F 检验结果（兼容函数）'],
+  ['GAMMA', 'Statistical', 'number', 'Trả về giá trị hàm Gamma tại số chỉ định', 'Returns the Gamma function value', '返回伽玛函数值'],
+  ['GAMMA.DIST', 'Statistical', 'x, alpha, beta, cumulative', 'Trả về phân phối Gamma theo mật độ hoặc tích lũy', 'Returns the gamma distribution', '返回伽玛分布'],
+  ['GAMMA.INV', 'Statistical', 'probability, alpha, beta', 'Trả về nghịch đảo phân phối tích lũy Gamma', 'Returns the inverse of the gamma cumulative distribution', '返回伽玛累积分布函数的反函数'],
+  ['GAMMADIST', 'Statistical', 'x, alpha, beta, cumulative', 'Trả về phân phối Gamma (tương thích)', 'Returns the gamma distribution (compatibility)', '返回伽玛分布（兼容函数）'],
+  ['GAMMAINV', 'Statistical', 'probability, alpha, beta', 'Trả về nghịch đảo phân phối tích lũy Gamma (tương thích)', 'Returns the inverse of the gamma cumulative distribution (compatibility)', '返回伽玛累积分布函数的反函数（兼容函数）'],
+  ['GAMMALN', 'Statistical', 'x', 'Trả về logarit tự nhiên của hàm Gamma', 'Returns the natural logarithm of the gamma function', '返回伽玛函数的自然对数'],
+  ['GAMMALN.PRECISE', 'Statistical', 'x', 'Trả về logarit tự nhiên chính xác của hàm Gamma', 'Returns the natural logarithm of the gamma function (precise)', '返回伽玛函数的精确自然对数'],
+  ['GAUSS', 'Statistical', 'z', 'Trả về xác suất nhỏ hơn 0,5 của phân phối chuẩn chuẩn hóa tích lũy tại z', 'Returns 0.5 less than the standard normal cumulative distribution', '返回标准正态累积分布减去 0.5 的值'],
+  ['GROWTH', 'Dynamic Array', 'known_y’s, [known_x’s], [new_x’s], [const]', 'Dự báo các giá trị theo xu hướng hàm mũ', 'Returns values along an exponential trend', '根据指数趋势返回预测值数组'],
+  ['HYPGEOM.DIST', 'Statistical', 'sample_s, number_sample, population_s, number_pop, cumulative', 'Trả về phân phối siêu bội theo mật độ hoặc tích lũy', 'Returns the hypergeometric distribution', '返回超几何分布'],
+  ['HYPGEOMDIST', 'Statistical', 'sample_s, number_sample, population_s, number_pop', 'Trả về mật độ xác suất phân phối siêu bội (tương thích)', 'Returns the hypergeometric distribution probability (compatibility)', '返回超几何分布概率（兼容函数）'],
+  ['KURT', 'Statistical', 'number1, [number2], ...', 'Tính độ nhọn thống kê của tập dữ liệu', 'Returns the kurtosis of a data set', '返回数据集的峰值'],
+  ['LINEST', 'Dynamic Array', 'known_y’s, [known_x’s], [const], [stats]', 'Tính các tham số và thống kê của hồi quy tuyến tính bình phương tối thiểu', 'Returns the parameters of a linear trend using least squares', '使用最小二乘法返回线性回归的参数及统计数组'],
+  ['LOGEST', 'Dynamic Array', 'known_y’s, [known_x’s], [const], [stats]', 'Tính các tham số và thống kê của đường cong hồi quy hàm mũ', 'Returns the parameters of an exponential trend', '返回指数回归曲线的参数及统计数组'],
+  ['LOGINV', 'Statistical', 'probability, mean, standard_dev', 'Trả về nghịch đảo phân phối log-chuẩn tích lũy (tương thích)', 'Returns the inverse of the lognormal cumulative distribution (compatibility)', '返回对数正态累积分布的反函数（兼容函数）'],
+  ['LOGNORM.DIST', 'Statistical', 'x, mean, standard_dev, cumulative', 'Trả về phân phối log-chuẩn theo mật độ hoặc tích lũy', 'Returns the lognormal distribution of x', '返回对数正态分布'],
+  ['LOGNORM.INV', 'Statistical', 'probability, mean, standard_dev', 'Trả về nghịch đảo phân phối log-chuẩn tích lũy', 'Returns the inverse of the lognormal cumulative distribution', '返回对数正态累积分布的反函数'],
+  ['LOGNORMDIST', 'Statistical', 'x, mean, standard_dev', 'Trả về phân phối log-chuẩn tích lũy (tương thích)', 'Returns the cumulative lognormal distribution (compatibility)', '返回对数正态累积分布（兼容函数）'],
+  ['NEGBINOM.DIST', 'Statistical', 'number_f, number_s, probability_s, cumulative', 'Trả về phân phối nhị thức âm theo mật độ hoặc tích lũy', 'Returns the negative binomial distribution', '返回负二项分布'],
+  ['NEGBINOMDIST', 'Statistical', 'number_f, number_s, probability_s', 'Trả về mật độ phân phối nhị thức âm (tương thích)', 'Returns the negative binomial distribution (compatibility)', '返回负二项分布（兼容函数）'],
+  ['NORMDIST', 'Statistical', 'x, mean, standard_dev, cumulative', 'Trả về phân phối chuẩn (tương thích)', 'Returns the normal distribution (compatibility)', '返回正态分布（兼容函数）'],
+  ['NORMINV', 'Statistical', 'probability, mean, standard_dev', 'Trả về nghịch đảo phân phối chuẩn tích lũy (tương thích)', 'Returns the inverse of the normal cumulative distribution (compatibility)', '返回正态累积分布的反函数（兼容函数）'],
+  ['NORMSDIST', 'Statistical', 'z', 'Trả về phân phối chuẩn chuẩn hóa tích lũy (tương thích)', 'Returns the standard normal cumulative distribution (compatibility)', '返回标准正态累积分布（兼容函数）'],
+  ['NORMSINV', 'Statistical', 'probability', 'Trả về nghịch đảo phân phối chuẩn chuẩn hóa tích lũy (tương thích)', 'Returns the inverse of the standard normal cumulative distribution (compatibility)', '返回标准正态累积分布的反函数（兼容函数）'],
+  ['PEARSON', 'Statistical', 'array1, array2', 'Trả về hệ số tương quan mô-men tích Pearson', 'Returns the Pearson product moment correlation coefficient', '返回皮尔逊乘积矩相关系数'],
+  ['PERCENTRANK', 'Statistical', 'array, x, [significance]', 'Trả về thứ hạng phần trăm của giá trị trong tập dữ liệu (tương thích)', 'Returns the percentage rank of a value in a data set (compatibility)', '返回数值在数据集中的百分比排位（兼容函数）'],
+  ['PERCENTRANK.EXC', 'Statistical', 'array, x, [significance]', 'Trả về thứ hạng phần trăm loại trừ biên (0..1) của giá trị trong tập dữ liệu', 'Returns the rank of a value in a data set as a percentage (0..1, exclusive)', '返回数值在数据集中的百分比排位（不含 0 和 1）'],
+  ['PERCENTRANK.INC', 'Statistical', 'array, x, [significance]', 'Trả về thứ hạng phần trăm bao gồm biên [0..1] của giá trị trong tập dữ liệu', 'Returns the rank of a value in a data set as a percentage (0..1, inclusive)', '返回数值在数据集中的百分比排位（含 0 和 1）'],
+  ['PHI', 'Statistical', 'x', 'Trả về hàm mật độ xác suất chuẩn chuẩn hóa tại x', 'Returns the value of the density function for a standard normal distribution', '返回标准正态分布的概率密度函数值'],
+  ['POISSON', 'Statistical', 'x, mean, cumulative', 'Trả về phân phối Poisson (tương thích)', 'Returns the Poisson distribution (compatibility)', '返回泊松分布（兼容函数）'],
+  ['POISSON.DIST', 'Statistical', 'x, mean, cumulative', 'Trả về phân phối Poisson theo mật độ hoặc tích lũy', 'Returns the Poisson distribution', '返回泊松分布'],
+  ['PROB', 'Statistical', 'x_range, prob_range, lower_limit, [upper_limit]', 'Tính xác suất để giá trị nằm giữa hai cận dựa trên phân phối rời rạc', 'Returns the probability that values in a range are between two limits', '返回区域中数值落在指定上下限之间的概率'],
+  ['SKEW', 'Statistical', 'number1, [number2], ...', 'Tính độ lệch (skewness) mẫu của phân phối', 'Returns the skewness of a distribution', '返回分布的偏斜度'],
+  ['SKEW.P', 'Statistical', 'number1, [number2], ...', 'Tính độ lệch tổng thể của phân phối', 'Returns the skewness of a distribution based on a population', '根据总体返回分布的偏斜度'],
+  ['STANDARDIZE', 'Statistical', 'x, mean, standard_dev', 'Trả về giá trị chuẩn hóa (z-score) từ trung bình và độ lệch chuẩn', 'Returns a normalized value from a distribution characterized by mean and standard deviation', '返回正态化数值（Z 分数）'],
+  ['STDEVA', 'Statistical', 'value1, [value2], ...', 'Ước lượng độ lệch chuẩn mẫu bao gồm cả số, văn bản và giá trị logic', 'Estimates standard deviation based on a sample, including numbers, text, and logical values', '基于样本估算标准偏差（包含文本和逻辑值）'],
+  ['STDEVPA', 'Statistical', 'value1, [value2], ...', 'Tính độ lệch chuẩn tổng thể bao gồm cả số, văn bản và giá trị logic', 'Calculates standard deviation based on the entire population, including text and logical values', '基于总体计算标准偏差（包含文本和逻辑值）'],
+  ['T.DIST', 'Statistical', 'x, deg_freedom, cumulative', 'Trả về phân phối Student t đuôi trái', 'Returns the left-tailed Student’s t-distribution', '返回左尾学生 t 分布'],
+  ['T.DIST.2T', 'Statistical', 'x, deg_freedom', 'Trả về xác suất hai đuôi của phân phối Student t', 'Returns the two-tailed Student’s t-distribution', '返回双尾学生 t 分布'],
+  ['T.DIST.RT', 'Statistical', 'x, deg_freedom', 'Trả về xác suất đuôi phải của phân phối Student t', 'Returns the right-tailed Student’s t-distribution', '返回右尾学生 t 分布'],
+  ['T.INV', 'Statistical', 'probability, deg_freedom', 'Trả về nghịch đảo phân phối Student t đuôi trái', 'Returns the left-tailed inverse of the Student’s t-distribution', '返回左尾学生 t 分布的反函数'],
+  ['T.INV.2T', 'Statistical', 'probability, deg_freedom', 'Trả về nghịch đảo phân phối Student t hai đuôi', 'Returns the two-tailed inverse of the Student’s t-distribution', '返回双尾学生 t 分布的反函数'],
+  ['T.TEST', 'Statistical', 'array1, array2, tails, type', 'Trả về xác suất liên kết với kiểm định Student t', 'Returns the probability associated with a Student’s t-test', '返回与学生 t 检验相关的概率'],
+  ['TDIST', 'Statistical', 'x, deg_freedom, tails', 'Trả về xác suất một hoặc hai đuôi phân phối Student t (tương thích)', 'Returns the Student’s t-distribution (compatibility)', '返回学生 t 分布（兼容函数）'],
+  ['TINV', 'Statistical', 'probability, deg_freedom', 'Trả về nghịch đảo hai đuôi của phân phối Student t (tương thích)', 'Returns the two-tailed inverse of the Student’s t-distribution (compatibility)', '返回双尾学生 t 分布的反函数（兼容函数）'],
+  ['TREND', 'Dynamic Array', 'known_y’s, [known_x’s], [new_x’s], [const]', 'Dự báo các giá trị theo xu hướng tuyến tính', 'Returns values along a linear trend', '返回沿线性趋势的预测值数组'],
+  ['TTEST', 'Statistical', 'array1, array2, tails, type', 'Trả về xác suất kiểm định Student t (tương thích)', 'Returns the probability associated with a Student’s t-test (compatibility)', '返回学生 t 检验概率（兼容函数）'],
+  ['VARA', 'Statistical', 'value1, [value2], ...', 'Ước lượng phương sai mẫu bao gồm cả số, văn bản và giá trị logic', 'Estimates variance based on a sample, including numbers, text, and logical values', '基于样本估算方差（包含文本和逻辑值）'],
+  ['VARPA', 'Statistical', 'value1, [value2], ...', 'Tính phương sai tổng thể bao gồm cả số, văn bản và giá trị logic', 'Calculates variance based on the entire population, including text and logical values', '基于总体计算方差（包含文本和逻辑值）'],
+  ['WEIBULL', 'Statistical', 'x, alpha, beta, cumulative', 'Trả về phân phối Weibull (tương thích)', 'Returns the Weibull distribution (compatibility)', '返回韦伯分布（兼容函数）'],
+  ['WEIBULL.DIST', 'Statistical', 'x, alpha, beta, cumulative', 'Trả về phân phối Weibull theo mật độ hoặc tích lũy', 'Returns the Weibull distribution', '返回韦伯分布'],
+  ['Z.TEST', 'Statistical', 'array, x, [sigma]', 'Trả về xác suất một đuôi của kiểm định Z', 'Returns the one-tailed probability-value of a z-test', '返回 Z 检验的单尾概率值'],
+  ['ZTEST', 'Statistical', 'array, x, [sigma]', 'Trả về xác suất một đuôi của kiểm định Z (tương thích)', 'Returns the one-tailed probability-value of a z-test (compatibility)', '返回 Z 检验单尾概率值（兼容函数）'],
 ];
 
-/** Complete alphabetically sorted built-in formula catalog (313 functions, 1:1 with `rspreadsheet-calc`). */
+/** Complete alphabetically sorted built-in formula catalog (506 functions, 1:1 with `rspreadsheet-calc`). */
 export const BUILTIN_FORMULA_CATALOG: readonly BuiltinFormulaDoc[] = Object.freeze(
   RAW_FUNCTIONS.map(([name, category, args, summaryVi, summaryEn, summaryZh]) =>
     Object.freeze({
@@ -439,7 +648,7 @@ export function extractFormulaFunctionPrefix(
 }
 
 /**
- * Merges the complete 313 built-in Excel 365 & Google Sheets function catalog with custom
+ * Merges the complete 506 built-in Excel 365 & Google Sheets function catalog with custom
  * functions registered in `PluginRegistry` (`@rspreadsheet/plugin-sdk`).
  */
 export function queryFormulaAutocomplete(
@@ -616,7 +825,7 @@ function splitSyntaxParams(syntax: string): readonly string[] {
 
 /**
  * Resolves live parameter hint metadata highlighting the active argument index while typing
- * inside `FUNC(...)`. Supports all 313 built-ins plus custom `PluginRegistry` functions.
+ * inside `FUNC(...)`. Supports all 506 built-ins plus custom `PluginRegistry` functions.
  */
 export function getFormulaParameterHint(
   formulaText: string,

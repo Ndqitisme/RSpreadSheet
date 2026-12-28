@@ -12,11 +12,11 @@ Built with `scripts/build-embed.mjs` (excluding `StandaloneLightBackend` via `Em
 
 | File | Raw Size | Gzip-9 Size | Loaded When |
 |---|---:|---:|---|
-| `rspreadsheet-editor.iife.js` | 750.3 KiB (768,264 B) | 222.9 KiB (228,250 B) | Editor page startup |
-| `rspreadsheet_wasm_bg.<hash>.wasm.gz` | 1,181.4 KiB (1,209,778 B) | 1,181.4 KiB (1,209,778 B) | Editor page startup (via `DecompressionStream`) |
-| `rspreadsheet-viewer.iife.js` | 72.0 KiB (73,734 B) | 25.2 KiB (25,759 B) | Preview page startup |
-| `rspreadsheet_viewer_bg.<hash>.wasm.gz` | 324.3 KiB (332,101 B) | 324.3 KiB (332,101 B) | Preview page startup |
-| `rspreadsheet-xls-loader.<hash>.js` + `rspreadsheet_xls_bg.<hash>.wasm.gz` | 6.3 KiB + 447.4 KiB | 2.6 KiB + 447.4 KiB | Only when opening legacy `.xls` (`0 B` on `.xlsx` startup) |
+| `rspreadsheet-editor.iife.js` | 793.9 KiB (812,949 B) | 231.8 KiB (237,397 B) | Editor page startup |
+| `rspreadsheet_wasm_bg.<hash>.wasm.gz` | 1,267.9 KiB (1,298,358 B) | 1,267.9 KiB (1,298,358 B) | Editor page startup (via `DecompressionStream`) |
+| `rspreadsheet-viewer.iife.js` | 72.0 KiB (73,734 B) | 25.2 KiB (25,760 B) | Preview page startup |
+| `rspreadsheet_viewer_bg.<hash>.wasm.gz` | 336.7 KiB (344,783 B) | 336.7 KiB (344,783 B) | Preview page startup |
+| `rspreadsheet-xls-loader.<hash>.js` + `rspreadsheet_xls_bg.<hash>.wasm.gz` | 6.3 KiB + 464.6 KiB | 2.6 KiB + 464.6 KiB | Only when opening legacy `.xls` (`0 B` on `.xlsx` startup) |
 
 ## Quick Start
 
@@ -42,7 +42,7 @@ Deploy the generated `artifacts/embed/rspreadsheet/` directory to your static we
 ## Key Capabilities
 
 - **Zero bundler required:** single `<script>` tag with Shadow DOM CSS isolation (`hide-app-actions` + `flat` enabled by default so host Bootstrap/jQuery styles never collide).
-- **Full editing & preservation-aware `.xlsx` save:** 313 Excel & Google Sheets functions, structured table references, stale cached formula indicator, embedded drawings/images, plain-HTTP `Ctrl+C`/`Ctrl+V`, round-trip preservation of charts/pivots/VBA/sheet protection/external links, and pre-save warning hooks (`onSaveWarning`, `SaveCancelledError`, `RSpreadsheetEditor.isSaveCancelled(err)`) before dropping unsupported `<controls>` or `<oleObjects>`.
+- **Full editing & preservation-aware `.xlsx` save:** 506 Excel & Google Sheets functions, structured table references, stale cached formula indicator, embedded drawings/images, plain-HTTP `Ctrl+C`/`Ctrl+V`, round-trip preservation of charts/pivots/VBA/sheet protection/external links, and pre-save warning hooks (`onSaveWarning`, `SaveCancelledError`, `RSpreadsheetEditor.isSaveCancelled(err)`) before dropping unsupported `<controls>` or `<oleObjects>`.
 - **Automatic WASM trap recovery:** resets linear memory cleanly across single or multiple editor instances without leaving stale handles.
 - **Content-hashed sidecars + `VERSION.json`:** safe cache busting across static CDN/intranet deployments.
 

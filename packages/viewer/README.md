@@ -10,13 +10,13 @@ Built with `rspreadsheet-viewer-wasm` (`[profile.viewer-wasm]` + `wasm-opt -Oz -
 
 | Startup Transfer Mode | Files Loaded Until First Cell | Measured Wire Size |
 |---|---|---|
-| **Uncompressed HTTP** (`DecompressionStream('gzip')`) | `rspreadsheet-viewer.iife.js` (`72.3 KiB`) + `rspreadsheet_viewer_bg.wasm.gz` (`324.3 KiB`) | **`396.7 KiB`** (`406,171 B`) |
-| **Gzip-9 HTTP** | `gz9(rspreadsheet-viewer.iife.js)` (`25.2 KiB`) + `rspreadsheet_viewer_bg.wasm.gz` (`324.3 KiB`) | **`349.5 KiB`** (`357,925 B`) |
-| **Uncompressed fallback** (no `DecompressionStream`) | `rspreadsheet-viewer.iife.js` (`72.3 KiB`) + `rspreadsheet_viewer_bg.wasm` (`754.8 KiB`) | **`827.2 KiB`** (`847,007 B`) |
+| **Uncompressed HTTP** (`DecompressionStream('gzip')`) | `rspreadsheet-viewer.iife.js` (`72.3 KiB`) + `rspreadsheet_viewer_bg.wasm.gz` (`336.7 KiB`) | **`409.0 KiB`** (`418,853 B`) |
+| **Gzip-9 HTTP** | `gz9(rspreadsheet-viewer.iife.js)` (`25.2 KiB`) + `rspreadsheet_viewer_bg.wasm.gz` (`336.7 KiB`) | **`361.9 KiB`** (`370,607 B`) |
+| **Uncompressed fallback** (no `DecompressionStream`) | `rspreadsheet-viewer.iife.js` (`72.3 KiB`) + `rspreadsheet_viewer_bg.wasm` (`784.8 KiB`) | **`857.2 KiB`** (`877,749 B`) |
 
 Lazy sibling chunks incur **0 KB** on normal `.xlsx` startup and are fetched only when required:
-- Legacy `.xls` converter: `rspreadsheet-xls-loader.js` (`6.7 KiB`) + `rspreadsheet_xls_bg.wasm.gz` (`447.4 KiB`)
-- Uncached-formula recalculator: `rspreadsheet-full-loader.js` (`39.7 KiB`) + `rspreadsheet_wasm_bg.wasm.gz` (`1,181.4 KiB`)
+- Legacy `.xls` converter: `rspreadsheet-xls-loader.js` (`6.7 KiB`) + `rspreadsheet_xls_bg.wasm.gz` (`464.6 KiB`)
+- Uncached-formula recalculator: `rspreadsheet-full-loader.js` (`39.7 KiB`) + `rspreadsheet_wasm_bg.wasm.gz` (`1,267.9 KiB`)
 
 ## Features
 

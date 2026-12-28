@@ -2,7 +2,7 @@
  * RSpreadsheet Standalone Desktop UI Bridge (`apps/desktop/ui/desktop-bridge.js`)
  *
  * Connects the Warm Stone multi-tab Desktop shell + `<r-spreadsheet>` (`@rspreadsheet/core` +
- * `@rspreadsheet/wasm` 313 Excel 365 functions + `@rspreadsheet/collab` LAN CRDT) to the native
+ * `@rspreadsheet/wasm` 506 Excel 365 functions + `@rspreadsheet/collab` LAN CRDT) to the native
  * Rust `wry`/`tao` host over `window.ipc.postMessage(JSON.stringify(...))` and zero-copy
  * WebView2 `CoreWebView2SharedBuffer` (`sharedbufferreceived`), with automatic Web-Colleague
  * join fallback when opened over `http://<lan-ip>:<port>/s/<room>`.

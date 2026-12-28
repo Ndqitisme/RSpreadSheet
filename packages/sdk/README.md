@@ -6,7 +6,7 @@ High-level headless TypeScript/JavaScript spreadsheet SDK wrapping `@rspreadshee
 
 - A1 cell and range addressing (`"A1"`, `"Sheet1!B2"`, `"'Kho hàng'!A1:D10"`).
 - Native JS typed values (`number | string | boolean | null | { error: string }`).
-- 313 Excel & Excel 365 formulas (`XLOOKUP`, `FILTER`, `SORT`, `GROUPBY`, `LET`, `LAMBDA`, `SEQUENCE`).
+- 506 Excel & Excel 365 formulas (`XLOOKUP`, `FILTER`, `SORT`, `GROUPBY`, `LET`, `LAMBDA`, `SEQUENCE`, statistics, bonds, engineering, database, matrix).
 - Locale-aware formatting (`vi-VN`, `en-US`, `zh-CN`), cell styles, and 10-mode range borders.
 - Tabular helpers `fromRows()` and `toObjects()` for server ETL and reporting pipelines.
 - Atomic `batch(fn)` edit grouping and deterministic resource cleanup via `dispose()` / `Symbol.dispose`.

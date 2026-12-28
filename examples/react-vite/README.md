@@ -1,6 +1,6 @@
 # React + Vite + TypeScript Example (`examples/react-vite`)
 
-Ứng dụng mẫu React 18 TypeScript tích hợp `<RSpreadsheet />`, `useRSpreadsheet()`, `useSheetSelection()` từ `@rspreadsheet/react` cùng lõi `@rspreadsheet/wasm` (313 hàm Excel & Google Sheets) và chunk tải lười `@rspreadsheet/wasm-xls`.
+Ứng dụng mẫu React 18 TypeScript tích hợp `<RSpreadsheet />`, `useRSpreadsheet()`, `useSheetSelection()` từ `@rspreadsheet/react` cùng lõi `@rspreadsheet/wasm` (506 hàm Excel & Google Sheets) và chunk tải lười `@rspreadsheet/wasm-xls`.
 
 ## Tính năng minh họa
 

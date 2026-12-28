@@ -1,6 +1,6 @@
 # Kiến trúc Kỹ thuật RSpreadsheet
 
-Tài liệu này trình bày kiến trúc tổng thể của monorepo RSpreadsheet: đồ thị phụ thuộc **12 Rust crates** và **10 NPM packages**, giao thức khung vẽ nhị phân zero-copy `RSF1`, tầng ảnh & hình vẽ DrawingML (`MediaStore` lazy-DEFLATE + `DrawingLayer` LRU theo viewport), gói xem siêu nhẹ `rspreadsheet-viewer-wasm` / `@rspreadsheet/viewer`, gói nhúng đơn script `@rspreadsheet/embed`, an toàn chuỗi UTF-8 (`rspreadsheet_model::utf8`) & phục hồi bẫy WASM, động cơ dữ liệu thông minh (`smart_data.rs`), bộ 2D CRDT `RSOP`/`RSWS v2` (bắt tay kiểm tra tương thích phiên bản, múi giờ phòng, chia mảnh đính kèm và cách ly op bị từ chối), tầng hiển thị `CellInkMap` Dark Mode đạt chuẩn WCAG 2.1, bản địa hóa `vi-VN`/`en-US`/`zh-CN`, bảo toàn OPC *Unknown Parts* & `XLDAPR`, chiến lược tách chunk `.xls` tải lười, và cầu nối Desktop COM STA + khôi phục sự cố nhị phân. Xem thêm [`docs/CODEBASE_MAP_AND_GLOSSARY.md`](CODEBASE_MAP_AND_GLOSSARY.md) để tra cứu bản đồ 1 nguồn chân lý và từ điển thuật ngữ.
+Tài liệu này trình bày kiến trúc tổng thể của monorepo RSpreadsheet: đồ thị phụ thuộc **14 Rust workspace crates** (kèm `bindings/ffi`, `bindings/python`, `bindings/dotnet-headless`) và **11 NPM packages** (kèm `@rspreadsheet/sdk`), giao thức khung vẽ nhị phân zero-copy `RSF1`, tầng ảnh & hình vẽ DrawingML (`MediaStore` lazy-DEFLATE + `DrawingLayer` LRU theo viewport), gói xem siêu nhẹ `rspreadsheet-viewer-wasm` / `@rspreadsheet/viewer`, gói nhúng đơn script `@rspreadsheet/embed`, an toàn chuỗi UTF-8 (`rspreadsheet_model::utf8`) & phục hồi bẫy WASM, động cơ dữ liệu thông minh (`smart_data.rs`), bộ 2D CRDT `RSOP`/`RSWS v2` (bắt tay kiểm tra tương thích phiên bản, múi giờ phòng, chia mảnh đính kèm và cách ly op bị từ chối), tầng hiển thị `CellInkMap` Dark Mode đạt chuẩn WCAG 2.1, bản địa hóa `vi-VN`/`en-US`/`zh-CN`, bảo toàn OPC *Unknown Parts*, `XLRICHVALUE`, `x14:conditionalFormattings` & `XLDAPR`, chiến lược tách chunk `.xls` tải lười, và cầu nối Desktop COM STA + khôi phục sự cố nhị phân. Xem thêm [`docs/CODEBASE_MAP_AND_GLOSSARY.md`](CODEBASE_MAP_AND_GLOSSARY.md) để tra cứu bản đồ 1 nguồn chân lý và từ điển thuật ngữ.
 
 ---
 
@@ -8,14 +8,16 @@ Tài liệu này trình bày kiến trúc tổng thể của monorepo RSpreadshe
 
 ```mermaid
 flowchart TD
-    subgraph RustCore["Rust Workspace — 12 Crates"]
-        MODEL["rspreadsheet-model (MSRV 1.75, utf8, drawing)"]
+    subgraph RustCore["Rust Workspace — 14 Crates (+ standalone bindings/ffi)"]
+        MODEL["rspreadsheet-model (MSRV 1.75, utf8, drawing, DenseNumericRow)"]
         LOCALE["rspreadsheet-locale (MSRV 1.75, vi/en/zh-CN)"]
-        CALC["rspreadsheet-calc (313 Excel & Sheets fns)"]
+        CALC["rspreadsheet-calc (506 Excel & Sheets fns)"]
         LAYOUT["rspreadsheet-layout (Fenwick, CellInkMap, RSF1)"]
-        XLSX["rspreadsheet-xlsx (OPC miniz_oxide, DrawingML, CSV)"]
+        XLSX["rspreadsheet-xlsx (OPC miniz_oxide, DrawingML, XLRICHVALUE, x14, CSV)"]
         IOXLS["rspreadsheet-io-xls (calamine BIFF8/BIFF5)"]
         COLLAB["rspreadsheet-collab (2D CRDT + RSOP + RSWS v2)"]
+        FACADE["rspreadsheet (Headless Rust Facade)"]
+        CLI["rspreadsheet-cli (apps/cli batch CLI)"]
         WASM["rspreadsheet-wasm (Full WorkbookEngine + smart_data)"]
         VIEWERWASM["rspreadsheet-viewer-wasm (Ultra-light ViewerEngine)"]
         XLSWASM["rspreadsheet-xls-wasm (Lazy .xls decoder)"]
@@ -23,9 +25,10 @@ flowchart TD
         DESKTOP["rspreadsheet-desktop (wry + tao + WebView2 COM)"]
     end
 
-    subgraph NpmPkgs["NPM Workspace — 10 Packages (@rspreadsheet/*)"]
+    subgraph NpmPkgs["NPM Workspace — 11 Packages (@rspreadsheet/*)"]
         THEME["@rspreadsheet/theme (tokens + BRAND_LOGO_SVG)"]
         SDK["@rspreadsheet/plugin-sdk"]
+        HEADLESSSDK["@rspreadsheet/sdk (Headless JS/TS SDK)"]
         JSCOLLAB["@rspreadsheet/collab"]
         JSWASM["@rspreadsheet/wasm (trap recovery)"]
         JSXLS["@rspreadsheet/wasm-xls (lazy)"]
@@ -108,9 +111,9 @@ flowchart TD
 
 ---
 
-## 2. Danh mục 12 Rust Crates
+## 2. Danh mục 14 Rust Workspace Crates (+ `bindings/ffi`)
 
-Toàn bộ **11 crate dưới `crates/`** bật `#![forbid(unsafe_code)]` (chỉ `apps/desktop` gọi FFI Windows COM có phạm vi rõ ràng). Các profile tối ưu tại `Cargo.toml` gốc:
+Toàn bộ **12 crate dưới `crates/`** và **`apps/cli`** bật `#![forbid(unsafe_code)]` (chỉ `apps/desktop` gọi FFI Windows COM và `bindings/ffi` xuất C-ABI có phạm vi rõ ràng). Các profile tối ưu tại `Cargo.toml` gốc:
 - `[profile.release]`: `opt-level = 3`, `lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = "debuginfo"`.
 - `[profile.wasm-release]`: kế thừa `release` với `opt-level = "z"` (giữ `opt-level = 3` riêng cho `rspreadsheet-locale`, `rspreadsheet-layout`, `miniz_oxide`).
 - `[profile.viewer-wasm]`: kế thừa `release` với `opt-level = "z"`, `strip = true`, kết hợp `wasm-opt -Oz --converge`.
@@ -119,7 +122,7 @@ Toàn bộ **11 crate dưới `crates/`** bật `#![forbid(unsafe_code)]` (chỉ
 |---|---:|---|---|
 | `rspreadsheet-model` | `1.75` | *(thuần `std`)* | Định danh ổn định `RowId(u64)`/`ColId(u64)`/`SheetId(u16)`, `AxisIndex`, khối hàng thưa kèm `Vec<f64>`, `StyleInterner`, `StringInterner`, `UnknownPartsStore` (`Arc<[u8]>`), helper cắt chuỗi an toàn `utf8`, và mô hình `drawing` (`MediaStore`, `MediaPayload::{Raw, Deflated}`, `SheetDrawing`). |
 | `rspreadsheet-locale` | `1.75` | *(thuần `std`)* | `LocaleId` & `NumberCulture` (`vi-VN` mặc định, `en-US`, `zh-CN`), định dạng SSF (gồm `[$-804]`, `yyyy"年"m"月"d"日"`, `aaa`/`aaaa`), lịch 1900/1904, làm tròn 15 chữ số có nghĩa, bảo vệ số `0` đầu chuỗi. |
-| `rspreadsheet-calc` | `1.75` | `model`, `locale` | Lexer/Parser an toàn UTF-8, AST neo theo `StableAxisRef`, máy trạng thái heap-stack cho `LAMBDA`/`MAP`/`REDUCE`/`SCAN`, Incremental Dirty-Subgraph DAG, `SpillRegion`, **313 hàm Excel & Google Sheets** (`XLOOKUP`/`XMATCH` hỗ trợ regex `match_mode=3`, `FILTER`, `SORT`, `SORTN`, `GROUPBY`, `PIVOTBY`, `REGEXMATCH`/`REGEXTEST`/`REGEXEXTRACT`/`REGEXREPLACE`, `SPLIT`, `JOIN`, `FLATTEN`, `COUNTUNIQUE`, `COUNTUNIQUEIFS`, `MODE.MULT`, `FREQUENCY`, `ARRAYFORMULA`). |
+| `rspreadsheet-calc` | `1.75` | `model`, `locale` | Lexer/Parser an toàn UTF-8, AST neo theo `StableAxisRef`, máy trạng thái heap-stack cho `LAMBDA`/`MAP`/`REDUCE`/`SCAN`, Incremental Dirty-Subgraph DAG, `SpillRegion`, side-map chẩn đoán lỗi 0 byte `ErrorDiagnostic`, **506 hàm Excel & Google Sheets** (`XLOOKUP`/`XMATCH` hỗ trợ regex `match_mode=3`, `FILTER`, `SORT`, `SORTN`, `GROUPBY`, `PIVOTBY`, `REGEXMATCH`/`REGEXTEST`/`REGEXEXTRACT`/`REGEXREPLACE`, `SPLIT`, `JOIN`, `FLATTEN`, `COUNTUNIQUE`, `COUNTUNIQUEIFS`, `MODE.MULT`, `FREQUENCY`, `ARRAYFORMULA`, 86 hàm thống kê/hồi quy, 49 hàm kỹ thuật/số phức/Bessel/`CONVERT`, 30 hàm trái phiếu/khấu hao, 12 hàm cơ sở dữ liệu `D*`, ma trận `MDETERM`/`MINVERSE`). |
 | `rspreadsheet-layout` | `1.75` | `model`, `locale` | Fenwick tree pixel spatial index (`O(log N)` hit-test/scroll), 4 khung đóng băng, `CellInkMap` WCAG Dark Mode, cờ hiển thị `show_gridlines`/`show_formulas`, `CellLookProvider`, phân trang in toàn ô, bộ mã hóa nhị phân `RSF1`. |
 | `rspreadsheet-collab` | `1.75` | `model` | 2D CRDT thuần `std`: `Hlc`, `FracKey` cơ số 256 kèm `rebalance_window`, `LwwReg`, Tombstones, `RSOP v1` / `RSSV` / `RSSN v2` (kèm trailer `RSMD\x01` cho `media`/`drawings` và chia mảnh đính kèm có trần), `PeerUndoManager`, `checkout(hlc)`, codec `RSWS v2` (kiểm tra phiên bản lúc bắt tay, múi giờ phòng, khung lỗi gắn seq `0x7D`). |
 | `rspreadsheet-xlsx` | `1.89` | `model`, `locale` | Container OPC ZIP thuần Rust (`miniz_oxide` + `crc32fast`, chặn ZIP-Slip & `DecompressionBudget` `256 MiB` buffered / `1,536 MiB` streamed, chặn tràn độ sâu nhóm hình `64` và khuếch đại trục `4.000.000` ô) + `quick-xml`, đọc/ghi DrawingML (`xl/drawings/*`, `xl/media/*` lazy-DEFLATE `>= 256 KiB`, `add_precompressed_deflate`, dịch neo khi chèn/xóa dòng cột), bảng cấu trúc `<tableColumns>`, bảo toàn *Unknown Parts* & `extLst`, `_xlfn.`/`_xlpm.`/`_xlws.` (dùng nguồn chung `rspreadsheet-model::xlfn`), `XLDAPR`, và `.csv`/`.tsv` SIMD `memchr`. |
@@ -128,18 +131,23 @@ Toàn bộ **11 crate dưới `crates/`** bật `#![forbid(unsafe_code)]` (chỉ
 | `rspreadsheet-viewer-wasm` | `1.89` | `model`, `locale`, `layout`, `xlsx` | Xuất `#[wasm_bindgen] ViewerEngine` chỉ đọc siêu nhẹ: loại bỏ hoàn toàn `calc`, `collab`, `io-xls`, regex và bộ ghi/chỉnh sửa; hỗ trợ `RSF1`, định dạng có điều kiện phi công thức, DrawingML/media, sheet ẩn, tìm kiếm `Ctrl+F`, copy HTML/TSV, và mã lỗi có cấu trúc. |
 | `rspreadsheet-xls-wasm` | `1.89` | `model`, `io-xls`, `xlsx` | Chunk WASM tách rời chuyển đổi `.xls` OLE2 sang `.xlsx` hoặc TSV theo từng sheet. |
 | `rspreadsheet-server` | `1.89` | `model`, `locale`, `calc`, `collab`, `xlsx` | Máy chủ Axum/Tungstenite `RSWS v2` vừa nhúng in-process trong Desktop vừa chạy độc lập, xác thực PIN/Bearer/HMAC-SHA256 an toàn UTF-8, WAL `.rswal` CRC-32 và lưu `.xlsx` nguyên tử. |
+| `rspreadsheet` | `1.89` | `model`, `locale`, `calc`, `xlsx`, `io-xls` (optional) | Mặt tiền Rust không giao diện (`Spreadsheet`) chuẩn địa chỉ A1, kiểu hóa giá trị ô, kiểu định dạng/viền 10 chế độ, cảnh báo lưu và đọc/ghi `.xlsx`/`.xls`/`.csv`. |
+| `rspreadsheet-cli` (`apps/cli`) | `1.89` | `rspreadsheet` | Công cụ dòng lệnh xử lý hàng loạt (`inspect`, `eval`, `convert`, `recalc`) không cần giao diện đồ họa. |
 | `rspreadsheet-desktop` (`apps/desktop`) | `1.92` | `model`, `xlsx`, `io-xls`, `server` | Ứng dụng Desktop gốc `wry 0.58` + `tao 0.38` + WebView2 COM (`SharedBuffer`, `PrintToPdf`, hộp thoại tệp COM STA `IFileOpenDialog`/`IFileSaveDialog`, khôi phục sự cố nhị phân `POST /__ipc/recovery-save`, biểu tượng Rust-"R", multi-tab, 1-click LAN Share + QR). |
+
+Ngoài ra, [`bindings/ffi`](../bindings/ffi) cung cấp thư viện động C-ABI (`rspreadsheet.h`) làm nền chung cho [`bindings/python`](../bindings/python) (Python `ctypes` 0 phụ thuộc) và [`bindings/dotnet-headless`](../bindings/dotnet-headless) (.NET P/Invoke đa nền tảng).
 
 ---
 
-## 3. Danh mục 10 NPM Packages (`@rspreadsheet/*`)
+## 3. Danh mục 11 NPM Packages (`@rspreadsheet/*`)
 
 | Gói | Vai trò & Hợp đồng chính |
 |---|---|
 | `@rspreadsheet/theme` | Token màu *Warm Stone* Light/Dark (`tokens.css`), `LIGHT_CANVAS_TOKENS`, `DARK_CANVAS_TOKENS`, `PEER_PRESENCE_PALETTE` (12 slot), hàm `wcagContrastRatio` / `meetsWcagAA` / `toRustThemeArgs`, bộ icon SVG Lucide tự lưu trữ, và biểu tượng thương hiệu nguồn duy nhất `BRAND_LOGO_SVG` / `renderBrandLogoSvg`. |
 | `@rspreadsheet/plugin-sdk` | Hợp đồng TypeScript không phụ thuộc ngoài cho 5 điểm mở rộng (`custom-function`, `cell-decorator`, `ui-slot`, `locale-theme`, `sync-adapter`), `BuiltinLocaleId` (`vi-VN`/`en-US`/`zh-CN`), tra cứu `i18n` không phân biệt hoa thường & theo tiền tố ngôn ngữ, trình kiểm `SemVer 2.0.0`, và `PluginRegistry` cách ly lỗi. |
 | `@rspreadsheet/collab` | Codec nhị phân `RSWS v2` khớp byte 100% với Rust `rspreadsheet-collab`, `LanCollabClient` (bắt tay kiểm tra phiên bản, backoff + jitter, presence throttle `>= 50 ms`, cách ly op bị từ chối vào `rejected_deltas`), và kho lưu ngoại tuyến `IndexedDbOpStore` / `MemoryOpStore`. |
-| `@rspreadsheet/core` | Bộ giải mã `RSF1` zero-copy, `CanvasViewportRenderer` 4 khung 60 FPS, tầng ảnh `DrawingLayer` LRU theo viewport, `SpreadsheetInputController` (IME tiếng Việt/CJK + Point Mode), danh mục tự hoàn thành 313 hàm (`vi-VN`/`en-US`/`zh-CN`), chuẩn hóa lỗi `[WASM_*]` 3 ngôn ngữ (`engine-errors.ts`), Dropdown tìm kiếm + Colored Chips, Focus Crosshair, clipboard 2 chiều HTML/TSV hỗ trợ dự phòng trên HTTP không bảo mật, động cơ phân trang in vector (kèm ảnh/hình nền sáng), `WasmBackendAdapter` / `StandaloneLightBackend` (cùng `EmptyPlaceholderBackend` nội bộ cho gói nhúng), và Web Component `<r-spreadsheet>` (`viewer`, `hide-app-actions`, `flat`). |
+| `@rspreadsheet/core` | Bộ giải mã `RSF1` zero-copy, `CanvasViewportRenderer` 4 khung 60 FPS, tầng ảnh `DrawingLayer` LRU theo viewport, `SpreadsheetInputController` (IME tiếng Việt/CJK + Point Mode), danh mục tự hoàn thành 506 hàm (`vi-VN`/`en-US`/`zh-CN`), chuẩn hóa lỗi `[WASM_*]` 3 ngôn ngữ (`engine-errors.ts`), Dropdown tìm kiếm + Colored Chips, Focus Crosshair, clipboard 2 chiều HTML/TSV hỗ trợ dự phòng trên HTTP không bảo mật, động cơ phân trang in vector (kèm ảnh/hình nền sáng), `WasmBackendAdapter` / `StandaloneLightBackend` (cùng `EmptyPlaceholderBackend` nội bộ cho gói nhúng), và Web Component `<r-spreadsheet>` (`viewer`, `hide-app-actions`, `flat`). |
+| `@rspreadsheet/sdk` | SDK TypeScript/JavaScript không giao diện bọc `@rspreadsheet/wasm` cho Node.js, Edge và Web Worker (địa chỉ A1, `fromRows`/`toObjects`, `batch()`, `Symbol.dispose`). |
 | `@rspreadsheet/react` | Thành phần `<RSpreadsheet />` an toàn SSR & React 18/19 StrictMode (hỗ trợ `viewer`, `mode="viewer"`, `hideAppActions`, `flat`, `zh-CN`, `onPrintRequest`, `onSaveWarning`, `onExport`, `getUnsupportedContent`, `setAnimationsPaused`) cùng 3 hook `useRSpreadsheet`, `useSheetSelection`, `useSheetCollabStatus`. |
 | `@rspreadsheet/viewer` | Gói xem chỉ đọc siêu nhẹ nhúng bằng 1 thẻ `<script>` (`rspreadsheet-viewer.iife.js` + `rspreadsheet_viewer_bg.wasm.gz` giải nén qua `DecompressionStream`), xuất tiện ích dùng chung `@rspreadsheet/viewer/wasm-utils`, ESM và component Vue 2.7 (`window.RSpreadsheetViewerVue2` / `@rspreadsheet/viewer/vue2`) + Vue 3 (`@rspreadsheet/viewer/vue3`), tự nhận `.xls` và tính lại công thức thiếu cache khi cần. |
 | `@rspreadsheet/embed` | Gói nhúng trình chỉnh sửa 1 thẻ `<script>` (`rspreadsheet-editor.iife.js`, đã tách sạch `StandaloneLightBackend` qua `EmptyPlaceholderBackend`, kèm `rspreadsheet-viewer.iife.js`, tệp `.wasm`/`.wasm.gz` gắn hash nội dung và `VERSION.json`) dành cho trang web truyền thống không có bundler. |
@@ -235,7 +243,7 @@ flowchart LR
   - **Chế độ xem bộ lọc cục bộ (`LocalFilterViewsState`):** áp bộ lọc trực tiếp lên `ViewportSpatialIndex` của phiên cục bộ, không sửa `AutoFilter` trong CRDT và không phát op sang phòng cộng tác LAN.
 - **Bản địa hóa đầy đủ `zh-CN` (giữ `vi-VN` làm mặc định):**
   - `rspreadsheet-locale`: `LocaleId::ZhCn`, `NumberCulture::ZH_CN` (dấu thập phân `.`, nhóm `,`, tiền tệ `¥`, ngày `yyyy/m/d`), phân tích đầu vào `yyyy年m月d日`, mã vùng `[$-804]`/`[$¥-804]`, mã thứ CJK `aaa`/`aaaa`, và `numFmtId` nội trú cho tiếng Trung.
-  - `@rspreadsheet/core`, `@rspreadsheet/plugin-sdk`, `@rspreadsheet/react`, `@rspreadsheet/viewer`, Desktop và WinForms: đồng bộ 100% nhãn giao diện, 21 mô-đun lệnh trong `features/` (29 tệp `.ts` kèm trợ giúp/kiểu), danh mục tự hoàn thành 313 hàm (`summaryZh`), nhận dạng ký hiệu toàn chiều rộng `￥`, và thông báo ARIA.
+  - `@rspreadsheet/core`, `@rspreadsheet/plugin-sdk`, `@rspreadsheet/react`, `@rspreadsheet/viewer`, Desktop và WinForms: đồng bộ 100% nhãn giao diện, 21 mô-đun lệnh trong `features/` (29 tệp `.ts` kèm trợ giúp/kiểu), danh mục tự hoàn thành 506 hàm (`summaryZh`), nhận dạng ký hiệu toàn chiều rộng `￥`, và thông báo ARIA.
 
 ---
 

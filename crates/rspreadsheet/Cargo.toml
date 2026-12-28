@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version = "1.89"
 license.workspace = true
 repository.workspace = true
-description = "High-level headless Rust spreadsheet facade uniting RSpreadsheet's sparse model, locale engine, 313-function Excel 365 calculator, and lossless .xlsx/.xls/.csv I/O."
+description = "High-level headless Rust spreadsheet facade uniting RSpreadsheet's sparse model, locale engine, 506-function Excel 365 calculator, and lossless .xlsx/.xls/.csv I/O."
 
 [features]
 default = ["xls", "serde"]

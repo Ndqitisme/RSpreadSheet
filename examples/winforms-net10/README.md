@@ -1,6 +1,6 @@
 # C# WinForms Sample (`examples/winforms-net10`)
 
-Ứng dụng Windows Forms (.NET 8 / .NET 10) nhúng trực tiếp `RSpreadsheetControl` từ `RSpreadsheet.WinForms` (đã tích hợp sẵn cả 2 chunk WASM `@rspreadsheet/wasm` 313 hàm Excel & Google Sheets và `@rspreadsheet/wasm-xls` tải lười `.xls` BIFF8/BIFF5).
+Ứng dụng Windows Forms (.NET 8 / .NET 10) nhúng trực tiếp `RSpreadsheetControl` từ `RSpreadsheet.WinForms` (đã tích hợp sẵn cả 2 chunk WASM `@rspreadsheet/wasm` 506 hàm Excel & Google Sheets và `@rspreadsheet/wasm-xls` tải lười `.xls` BIFF8/BIFF5).
 
 ## Tính năng minh họa
 

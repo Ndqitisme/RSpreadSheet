@@ -19,7 +19,7 @@ path = "src/main.rs"
 [dependencies]
 # Core data model, native .csv/.xlsx/.xls I/O, and embeddable LAN RSWS v1 collaboration server.
 # NOTE: `rspreadsheet-calc` is intentionally NOT linked here because the embedded `@rspreadsheet/wasm`
-# UI bundle already includes all 313 Excel 365 functions + 60 FPS RSF1 rendering without binary duplication.
+# UI bundle already includes all 506 Excel 365 functions + 60 FPS RSF1 rendering without binary duplication.
 rspreadsheet-model = { path = "../../crates/rspreadsheet-model" }
 rspreadsheet-xlsx = { path = "../../crates/rspreadsheet-xlsx" }
 rspreadsheet-io-xls = { path = "../../crates/rspreadsheet-io-xls" }

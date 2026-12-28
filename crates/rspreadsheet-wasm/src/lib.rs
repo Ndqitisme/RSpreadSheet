@@ -1,7 +1,7 @@
 //! `rspreadsheet-wasm` — Core WebAssembly facade (`WorkbookEngine`) uniting:
 //! - `rspreadsheet-model`: `StableId` axes, `64`-row sparse chunks + `DenseNumericRow`, lossless `UnknownPartsStore`
 //! - `rspreadsheet-locale`: pinned `vi-VN` / `en-US` `NumberCulture`, 1900/1904 dates, 15-digit IEEE 754 SSF formatting
-//! - `rspreadsheet-calc`: incremental dirty-subgraph DAG, dynamic array spill (`#SPILL!`, `A1#`), and 313 Excel 365 functions
+//! - `rspreadsheet-calc`: incremental dirty-subgraph DAG, dynamic array spill (`#SPILL!`, `A1#`), and 506 Excel 365 functions
 //! - `rspreadsheet-layout`: `O(log N)` Fenwick `ViewportSpatialIndex`, WCAG 4.5:1 `CellInkMap`, zero-copy Little-Endian `RSF1` v1 frames
 //! - `rspreadsheet-xlsx`: pure-Rust OPC `.xlsx` reader/writer preserving Unknown Parts + `_xlfn.` + `XLDAPR` and SIMD RFC 4180 CSV
 //! - `rspreadsheet-collab` (`collab` feature, enabled by default): 2D CRDT `CollabReplica`, per-peer transaction Undo/Redo, and `RSOP v1` delta sync.
@@ -1888,7 +1888,7 @@ impl WorkbookEngine {
         report.evaluated_count.min(u32::MAX as usize) as u32
     }
 
-    /// Total number of built-in Excel & Excel 365 functions supported by `rspreadsheet-calc` (`313`).
+    /// Total number of built-in Excel & Excel 365 functions supported by `rspreadsheet-calc` (`506`).
     #[must_use]
     pub fn supported_function_count() -> u32 {
         builtin_function_count() as u32

@@ -5346,12 +5346,12 @@ function installPhase2DomMock(options = {}) {
   };
 }
 
-test('Phase 2 G4: 313 Formula Autocomplete catalog parity, bilingual search, plugin merge & live Parameter Hints', () => {
-  // 1. Catalog has exact 313 built-ins (strict 1:1 parity with Rust rspreadsheet-calc), zero duplicates, full vi/en
+test('Phase 2 G4: 506 Formula Autocomplete catalog parity, bilingual search, plugin merge & live Parameter Hints', () => {
+  // 1. Catalog has exact 506 built-ins (strict 1:1 parity with Rust rspreadsheet-calc), zero duplicates, full vi/en
   assert.equal(
     BUILTIN_FORMULA_CATALOG.length,
-    313,
-    `expected exact 313 built-in functions, got ${BUILTIN_FORMULA_CATALOG.length}`,
+    506,
+    `expected exact 506 built-in functions, got ${BUILTIN_FORMULA_CATALOG.length}`,
   );
   const byName = new Map();
   for (const fn of BUILTIN_FORMULA_CATALOG) {
@@ -5360,10 +5360,10 @@ test('Phase 2 G4: 313 Formula Autocomplete catalog parity, bilingual search, plu
     assert.ok(fn.summaryVi.length > 0 && fn.summaryEn.length > 0, `bilingual summary for ${fn.name}`);
     byName.set(fn.name, fn);
   }
-  assert.equal(byName.has('ROMAN'), false, 'unimplemented ROMAN must not be advertised');
+  assert.equal(byName.has('ROMAN'), true, 'ROMAN is implemented in the 506-function engine');
   assert.equal(byName.has('COUNTUNIQUEIF'), false, 'unimplemented COUNTUNIQUEIF must not be advertised');
 
-  // 2. All 11+ Excel 365 & Google Sheets additions + XLOOKUP/XMATCH regex mode present
+  // 2. All Excel 365, Google Sheets, Database, Engineering, Bond, Regression & Matrix additions present
   const requiredNew = [
     'REGEXMATCH',
     'SPLIT',
@@ -5375,6 +5375,18 @@ test('Phase 2 G4: 313 Formula Autocomplete catalog parity, bilingual search, plu
     'MODE.MULT',
     'FREQUENCY',
     'ARRAYFORMULA',
+    'BESSELJ',
+    'CONVERT',
+    'COMPLEX',
+    'DSUM',
+    'PRICE',
+    'YIELD',
+    'LINEST',
+    'MDETERM',
+    'MINVERSE',
+    'CHISQ.DIST',
+    'T.DIST',
+    'ENCODEURL',
   ];
   for (const name of requiredNew) {
     assert.ok(byName.has(name), `missing required new function in catalog: ${name}`);
@@ -7129,7 +7141,7 @@ test('Phase 4 Part D1: Viewer-only mode (<r-spreadsheet viewer> & mode="viewer")
   }
 });
 
-test('Phase 4 Part D2: Complete zh-CN locale audit across chrome, status aggregates, 313 formulas, clipboard, ARIA & features (default remains vi-VN)', () => {
+test('Phase 4 Part D2: Complete zh-CN locale audit across chrome, status aggregates, 506 formulas, clipboard, ARIA & features (default remains vi-VN)', () => {
   // 1. Default locale MUST remain vi-VN
   const defaultCtrl = new RSpreadsheetController();
   assert.equal(defaultCtrl.locale, 'vi-VN');
@@ -7178,8 +7190,8 @@ test('Phase 4 Part D2: Complete zh-CN locale audit across chrome, status aggrega
   assert.equal(formatCellAddress(-1, -1, false, false, 'zh-CN'), '空');
   assert.equal(formatRangeAddress({ startRow: -1, startCol: -1, endRow: -1, endCol: -1 }, 'zh-CN'), '空');
 
-  // 4. All 313 built-in formulas have Chinese summaries and localized categories
-  assert.equal(BUILTIN_FORMULA_CATALOG.length, 313);
+  // 4. All 506 built-in formulas have Chinese summaries and localized categories
+  assert.equal(BUILTIN_FORMULA_CATALOG.length, 506);
   for (const fn of BUILTIN_FORMULA_CATALOG) {
     assert.ok(
       typeof fn.summaryZh === 'string' && cjkRe.test(fn.summaryZh) && !vietDiacriticRe.test(fn.summaryZh),

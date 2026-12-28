@@ -3,7 +3,7 @@
 /**
  * `@rspreadsheet/wasm` — Core WebAssembly spreadsheet engine (`WorkbookEngine`) loader & bindings
  * for Browser (`fetch` / WebView2 virtual host) and Node.js (`node:fs/promises`), zero-copy `RSF1`
- * linear memory frames, 313 Excel 365 formulas, lossless `.xlsx`/`.csv` I/O, and 2D CRDT sync.
+ * linear memory frames, 506 Excel 365 formulas, lossless `.xlsx`/`.csv` I/O, and 2D CRDT sync.
  *
  * Licensed under MIT OR Apache-2.0.
  */
@@ -17,7 +17,7 @@ import type {
 export const MAX_WASM_INPUT_BYTES = 128 * 1024 * 1024;
 
 /** Number of built-in Excel & Excel 365 functions compiled into `rspreadsheet-calc`. */
-export const SUPPORTED_EXCEL_FUNCTION_COUNT = 313;
+export const SUPPORTED_EXCEL_FUNCTION_COUNT = 506;
 
 export type WasmInitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
 
@@ -373,7 +373,7 @@ export class WorkbookEngine {
     return WorkbookEngine.#adoptRaw(raw);
   }
 
-  /** Total number of built-in Excel & Excel 365 functions supported by the engine (`313`). */
+  /** Total number of built-in Excel & Excel 365 functions supported by the engine (`506`). */
   static supported_function_count(): number {
     if (loadedPkg !== null) {
       try {

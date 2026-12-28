@@ -1,7 +1,7 @@
 /**
  * `@rspreadsheet/embed` — Single-`<script>` Embeddable Spreadsheet Editor (`RSpreadsheetEditor.init`).
  *
- * Wraps `<r-spreadsheet>` (`@rspreadsheet/core`) + full `@rspreadsheet/wasm` (313 Excel 365
+ * Wraps `<r-spreadsheet>` (`@rspreadsheet/core`) + full `@rspreadsheet/wasm` (506 Excel 365
  * formulas, lossless `.xlsx` export, Shadow DOM CSS isolation, plain-HTTP Ctrl+C/Ctrl+V) behind
  * a simple imperative API designed for legacy jQuery / Bootstrap 3 / Vue 2 host pages.
  *
