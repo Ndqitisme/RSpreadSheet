@@ -7,11 +7,13 @@
 
 use regex_lite::RegexBuilder;
 use rspreadsheet_locale::{
-    NumberCulture, format_excel_text, format_excel_value, round_15_significant,
+    NumberCulture, format_excel_value, round_15_significant, try_format_excel_text,
+    try_format_excel_value,
 };
 use rspreadsheet_model::CellError;
 use rspreadsheet_model::utf8::{prefix_at_most_bytes, starts_with_ascii_ignore_case};
 
+use crate::MAX_EXCEL_TEXT_CHARS;
 use crate::criteria::WildcardMatcher;
 use crate::eval::{EvalSession, MAX_ARRAY_CELLS};
 use crate::value::{Array2D, EvalScalar, EvalValue, parse_scalar_text_to_number};
@@ -1381,17 +1383,35 @@ fn fn_text(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         };
         match val_sc {
             EvalScalar::Number(n) => {
-                EvalScalar::text(format_excel_value(*n, &fmt_code, &culture, date1904).text)
+                match try_format_excel_value(*n, &fmt_code, &culture, date1904, MAX_EXCEL_TEXT_CHARS) {
+                    Some(formatted) => EvalScalar::text(formatted.text),
+                    None => EvalScalar::Error(CellError::Value),
+                }
             }
             EvalScalar::Empty => {
-                EvalScalar::text(format_excel_value(0.0, &fmt_code, &culture, date1904).text)
+                match try_format_excel_value(0.0, &fmt_code, &culture, date1904, MAX_EXCEL_TEXT_CHARS) {
+                    Some(formatted) => EvalScalar::text(formatted.text),
+                    None => EvalScalar::Error(CellError::Value),
+                }
             }
             EvalScalar::Bool(b) => EvalScalar::text(if *b { "TRUE" } else { "FALSE" }),
             EvalScalar::Text(s) => {
                 if let Some(parsed) = parse_scalar_text_to_number(s, date1904) {
-                    EvalScalar::text(format_excel_value(parsed, &fmt_code, &culture, date1904).text)
+                    match try_format_excel_value(
+                        parsed,
+                        &fmt_code,
+                        &culture,
+                        date1904,
+                        MAX_EXCEL_TEXT_CHARS,
+                    ) {
+                        Some(formatted) => EvalScalar::text(formatted.text),
+                        None => EvalScalar::Error(CellError::Value),
+                    }
                 } else {
-                    EvalScalar::text(format_excel_text(s, &fmt_code).text)
+                    match try_format_excel_text(s, &fmt_code, MAX_EXCEL_TEXT_CHARS) {
+                        Some(formatted) => EvalScalar::text(formatted.text),
+                        None => EvalScalar::Error(CellError::Value),
+                    }
                 }
             }
             EvalScalar::Error(e) => EvalScalar::Error(*e),
@@ -1651,7 +1671,12 @@ fn fn_valuetotext(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValu
         },
     };
     let culture = *session.culture;
-    session.lift_unary(&args[0], |sc| EvalScalar::text(scalar_to_repr(sc, format_mode == 1, &culture)))
+    session.lift_unary(&args[0], |sc| {
+        match try_scalar_to_repr(sc, format_mode == 1, &culture, MAX_EXCEL_TEXT_CHARS) {
+            Some(repr) => EvalScalar::text(repr),
+            None => EvalScalar::Error(CellError::Value),
+        }
+    })
 }
 
 fn fn_arraytotext(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
@@ -1674,17 +1699,33 @@ fn fn_arraytotext(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValu
     };
 
     if !strict {
-        let items: Vec<String> = arr
-            .values
-            .iter()
-            .map(|sc| scalar_to_repr(sc, false, session.culture))
-            .collect();
         let sep = if session.culture.list_sep == ';' {
             "; "
         } else {
             ", "
         };
-        EvalValue::text(items.join(sep))
+        let sep_chars = sep.chars().count();
+        let mut out = String::new();
+        let mut total_chars: usize = 0;
+        for (idx, sc) in arr.values.iter().enumerate() {
+            if idx > 0 {
+                let Some(next) = total_chars.checked_add(sep_chars) else {
+                    return EvalValue::error(CellError::Value);
+                };
+                if next > MAX_EXCEL_TEXT_CHARS {
+                    return EvalValue::error(CellError::Value);
+                }
+                total_chars = next;
+                out.push_str(sep);
+            }
+            let remaining = MAX_EXCEL_TEXT_CHARS - total_chars;
+            let Some(piece) = try_scalar_to_repr(sc, false, session.culture, remaining) else {
+                return EvalValue::error(CellError::Value);
+            };
+            total_chars += piece.chars().count();
+            out.push_str(&piece);
+        }
+        EvalValue::text(out)
     } else {
         let col_sep = if session.culture.decimal_sep == ',' {
             '\\'
@@ -1692,15 +1733,34 @@ fn fn_arraytotext(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValu
             ','
         };
         let mut out = String::from("{");
+        let mut total_chars: usize = 2;
+        if total_chars > MAX_EXCEL_TEXT_CHARS {
+            return EvalValue::error(CellError::Value);
+        }
         for r in 0..arr.rows {
             if r > 0 {
+                total_chars += 1;
+                if total_chars > MAX_EXCEL_TEXT_CHARS {
+                    return EvalValue::error(CellError::Value);
+                }
                 out.push(';');
             }
             for c in 0..arr.cols {
                 if c > 0 {
+                    total_chars += 1;
+                    if total_chars > MAX_EXCEL_TEXT_CHARS {
+                        return EvalValue::error(CellError::Value);
+                    }
                     out.push(col_sep);
                 }
-                out.push_str(&scalar_to_repr(arr.get(r, c), true, session.culture));
+                let remaining = MAX_EXCEL_TEXT_CHARS - total_chars;
+                let Some(piece) =
+                    try_scalar_to_repr(arr.get(r, c), true, session.culture, remaining)
+                else {
+                    return EvalValue::error(CellError::Value);
+                };
+                total_chars += piece.chars().count();
+                out.push_str(&piece);
             }
         }
         out.push('}');
@@ -1708,8 +1768,13 @@ fn fn_arraytotext(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValu
     }
 }
 
-fn scalar_to_repr(sc: &EvalScalar, strict: bool, culture: &NumberCulture) -> String {
-    match sc {
+fn try_scalar_to_repr(
+    sc: &EvalScalar,
+    strict: bool,
+    culture: &NumberCulture,
+    max_chars: usize,
+) -> Option<String> {
+    let repr = match sc {
         EvalScalar::Empty => {
             if strict {
                 "0".to_string()
@@ -1722,11 +1787,35 @@ fn scalar_to_repr(sc: &EvalScalar, strict: bool, culture: &NumberCulture) -> Str
         EvalScalar::Error(e) => e.as_str().to_string(),
         EvalScalar::Text(s) => {
             if strict {
-                format!("\"{}\"", s.replace('"', "\"\""))
+                let mut needed: usize = 2;
+                for ch in s.chars() {
+                    needed = needed.checked_add(if ch == '"' { 2 } else { 1 })?;
+                    if needed > max_chars {
+                        return None;
+                    }
+                }
+                let mut escaped = String::with_capacity(s.len().saturating_add(2));
+                escaped.push('"');
+                for ch in s.chars() {
+                    if ch == '"' {
+                        escaped.push('"');
+                    }
+                    escaped.push(ch);
+                }
+                escaped.push('"');
+                return Some(escaped);
             } else {
-                s.to_string()
+                if s.chars().count() > max_chars {
+                    return None;
+                }
+                return Some(s.to_string());
             }
         }
+    };
+    if repr.chars().count() > max_chars {
+        None
+    } else {
+        Some(repr)
     }
 }
 

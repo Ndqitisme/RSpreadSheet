@@ -321,3 +321,183 @@ fn corrupt_wal_backup_quota_checks_full_initial_file_len() {
     );
     wal2.close().unwrap();
 }
+
+#[tokio::test]
+async fn blocks_impersonating_online_peer_via_offline_peer_slot_and_preserves_legit_edits() {
+    let dir = TempDirGuard::must_new("sec-online-impersonate");
+    let now = unix_now_ms();
+    let rooms = RoomManager::new_async(RoomManagerConfig {
+        data_dir: dir.path().to_path_buf(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let room = rooms.open_or_create_room("impersonate-room").await.unwrap();
+
+    let mut peer1 = room.join_peer(RoomRole::ReadWrite, &[], None).await.unwrap();
+    let peer2 = room.join_peer(RoomRole::ReadWrite, &[], None).await.unwrap();
+
+    // Initialize Peer 1's local workbook & replica from the room baseline.
+    let mut wb1 = Workbook::empty();
+    let mut rep1 = CollabReplica::new(peer1.peer_id);
+    rep1.import_remote_delta(&mut wb1, &peer1.welcome_frame.missing_delta, now)
+        .unwrap();
+    while let Ok(raw) = peer1.outbound_rx.try_recv() {
+        if let Ok(RswsFrame::OpDelta(more)) = rspreadsheet_collab::decode_rsws_frame(&raw) {
+            rep1.import_remote_delta(&mut wb1, &more.delta, now).unwrap();
+        }
+    }
+    let sheet = wb1.sheets[0].id;
+    let r0 = wb1.sheets[0].rows.id_at(0).unwrap();
+    let c0 = wb1.sheets[0].cols.id_at(0).unwrap();
+
+    // Peer 2 attempts to forge an operation claiming Peer 1's active peer_id and seq=1.
+    let mut forged_wb = wb1.clone();
+    let mut forged_rep = CollabReplica::new(peer1.peer_id);
+    forged_rep
+        .import_remote_delta(&mut forged_wb, &peer1.welcome_frame.missing_delta, now)
+        .unwrap();
+    let sv_forged_before = forged_rep.encode_state_vector();
+    forged_rep.apply_local_mutation(
+        &mut forged_wb,
+        LocalMutation::set_cell_value(sheet, r0, c0, "POISONED_BY_PEER2"),
+        now + 10,
+    );
+    let forged_delta = forged_rep.export_delta_since(&sv_forged_before).unwrap();
+    let reject = room
+        .handle_op_delta(
+            peer2.peer_id,
+            OpDeltaFrame {
+                delta: forged_delta,
+                origin_peer_id: None,
+                client_seq: Some(1),
+            },
+            now + 10,
+        )
+        .await;
+    assert!(
+        matches!(reject, Err(OpDeltaReject::MalformedDelta(_))),
+        "Peer 2 must be blocked from impersonating online Peer 1, got {reject:?}"
+    );
+
+    // Peer 1 now sends its legitimate seq=1 edit; server MUST accept and converge it cleanly.
+    let sv1_before = rep1.encode_state_vector();
+    rep1.apply_local_mutation(
+        &mut wb1,
+        LocalMutation::set_cell_value(sheet, r0, c0, "LEGIT_PEER1_EDIT"),
+        now + 20,
+    );
+    let legit_delta = rep1.export_delta_since(&sv1_before).unwrap();
+    room.handle_op_delta(
+        peer1.peer_id,
+        OpDeltaFrame {
+            delta: legit_delta,
+            origin_peer_id: None,
+            client_seq: Some(1),
+        },
+        now + 20,
+    )
+    .await
+    .expect("Peer 1 legitimate edit must succeed");
+
+    // Verify a freshly joined Peer 3 sees Peer 1's legitimate edit, never Peer 2's forged value.
+    let peer3 = room.join_peer(RoomRole::ReadOnly, &[], None).await.unwrap();
+    let mut wb3 = Workbook::empty();
+    let mut rep3 = CollabReplica::new(peer3.peer_id);
+    rep3.import_remote_delta(&mut wb3, &peer3.welcome_frame.missing_delta, now + 30)
+        .unwrap();
+    let r0_3 = wb3.sheets[0].rows.id_at(0).unwrap();
+    let c0_3 = wb3.sheets[0].cols.id_at(0).unwrap();
+    let got = wb3.sheets[0].get_value(r0_3, c0_3);
+    assert_eq!(
+        got.as_text().map(|id| wb3.strings.get(id)),
+        Some("LEGIT_PEER1_EDIT")
+    );
+
+    rooms.close_all_wals().await;
+}
+
+#[tokio::test]
+async fn blocks_sparse_out_of_order_gap_bombing_without_blocking_other_writers() {
+    let dir = TempDirGuard::must_new("sec-ooo-gap-bomb");
+    let now = unix_now_ms();
+    let rooms = RoomManager::new_async(RoomManagerConfig {
+        data_dir: dir.path().to_path_buf(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let room = rooms.open_or_create_room("ooo-bomb-room").await.unwrap();
+
+    let attacker = room.join_peer(RoomRole::ReadWrite, &[], None).await.unwrap();
+    let mut victim = room.join_peer(RoomRole::ReadWrite, &[], None).await.unwrap();
+
+    // Attacker sends sparse even sequence numbers (2, 4, 6, ..., 160) attempting to bloat
+    // `StateVector.out_of_order` and deny service to the room.
+    let mut rejected_at_seq = None;
+    for k in 1..=80u64 {
+        let seq = k * 2;
+        let op = CrdtOp {
+            id: OpId::new(attacker.peer_id, seq),
+            hlc: Hlc::new(now + k, 0, attacker.peer_id),
+            payload: OpPayload::SetSheetAlive {
+                sheet: SheetId(0),
+                alive: true,
+            },
+        };
+        let res = room
+            .handle_op_delta(
+                attacker.peer_id,
+                OpDeltaFrame {
+                    delta: encode_rsop_delta(&[op]),
+                    origin_peer_id: None,
+                    client_seq: Some(k),
+                },
+                now + k,
+            )
+            .await;
+        if res.is_err() {
+            rejected_at_seq = Some(seq);
+            break;
+        }
+    }
+    assert!(
+        rejected_at_seq.is_some(),
+        "attacker sending >64 out-of-order sequence gaps must be rejected by per-peer cap"
+    );
+
+    // Other healthy writers in the same room must continue committing edits unhindered.
+    let mut wb_v = Workbook::empty();
+    let mut rep_v = CollabReplica::new(victim.peer_id);
+    rep_v
+        .import_remote_delta(&mut wb_v, &victim.welcome_frame.missing_delta, now + 200)
+        .unwrap();
+    while let Ok(raw) = victim.outbound_rx.try_recv() {
+        if let Ok(RswsFrame::OpDelta(more)) = rspreadsheet_collab::decode_rsws_frame(&raw) {
+            let _ = rep_v.import_remote_delta(&mut wb_v, &more.delta, now + 200);
+        }
+    }
+    let sv_before = rep_v.encode_state_vector();
+    let sheet = wb_v.sheets[0].id;
+    let r0 = wb_v.sheets[0].rows.id_at(0).unwrap();
+    let c0 = wb_v.sheets[0].cols.id_at(0).unwrap();
+    rep_v.apply_local_mutation(
+        &mut wb_v,
+        LocalMutation::set_cell_value(sheet, r0, c0, "HEALTHY_WRITER_OK"),
+        now + 210,
+    );
+    let delta = rep_v.export_delta_since(&sv_before).unwrap();
+    room.handle_op_delta(
+        victim.peer_id,
+        OpDeltaFrame {
+            delta,
+            origin_peer_id: None,
+            client_seq: Some(1),
+        },
+        now + 210,
+    )
+    .await
+    .expect("healthy writer must not be DoS'd by another peer's out-of-order gap bombing");
+
+    rooms.close_all_wals().await;
+}

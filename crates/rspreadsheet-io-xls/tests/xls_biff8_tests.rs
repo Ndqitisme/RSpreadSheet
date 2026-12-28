@@ -534,3 +534,20 @@ fn regression_l2_custom_max_cells_options_and_formula_prefix_stripping() {
     assert_eq!(formulas.len(), 1);
     assert!(formulas[0].needs_recalc);
 }
+
+#[test]
+fn enforces_workbook_wide_axis_slot_budget_for_xls() {
+    let xls_bytes = build_comprehensive_biff8_xls();
+    // Sheet 1 (5 rows + 5 cols = 10 slots) + Sheet 2 (5 rows + 4 cols = 9 slots) = 19 slots total.
+    // A tight cumulative budget of 12 slots allows Sheet 1 (10) but rejects Sheet 2 (+9 -> 19 > 12).
+    let err = rspreadsheet_io_xls::read_xls_bytes_with_axis_budget(
+        &xls_bytes,
+        &XlsLoadOptions::default(),
+        12,
+    )
+    .expect_err("multi-sheet XLS exceeding cumulative axis slot budget must fail");
+    assert!(
+        err.to_string().contains("axis allocation budget exceeded"),
+        "unexpected axis budget error: {err}"
+    );
+}

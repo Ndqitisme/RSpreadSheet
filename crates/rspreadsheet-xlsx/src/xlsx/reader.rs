@@ -695,8 +695,15 @@ fn load_sheet_comments_and_drawings<B: AsRef<[u8]>>(
                 .map(|(_, v)| v.as_slice())
         })
     })?;
-    if let Some(sheet) = wb.sheet_mut(sid) {
-        for ((row, col), comment) in comments {
+    for ((row, col), comment) in comments {
+        ensure_grid_size_budgeted(
+            wb,
+            sid,
+            row.saturating_add(1),
+            col.saturating_add(1),
+            max_total_axis_slots,
+        )?;
+        if let Some(sheet) = wb.sheet_mut(sid) {
             let (rid, cid) = sheet
                 .ensure_cell_ids(row, col)
                 .map_err(|e| IoError::Model(e.to_string()))?;
@@ -1331,6 +1338,7 @@ fn finalize_workbook_after_sheets<B: AsRef<[u8]>>(
         INTERNAL_ROUNDTRIP_SIDECAR_PATH.to_string(),
         Arc::from(sidecar_bytes),
     );
+    super::external_links::validate_external_link_axis_budget(wb, max_total_axis_slots)?;
     Ok(())
 }
 
@@ -2037,6 +2045,7 @@ impl XlsxStreamLoader {
                                             wb,
                                             st.sheet_id,
                                             &h_ref,
+                                            self.opts.effective_max_total_axis_slots(),
                                         )?;
                                     }
                                     "printOptions" => {
@@ -2857,9 +2866,13 @@ fn parse_worksheet_xml_reader<R: BufRead>(
                     stylesheet,
                     opts.effective_max_total_axis_slots(),
                 )?,
-                "hyperlinks" => {
-                    parse_hyperlinks_section(&mut reader, wb, sheet_id, &hyperlink_targets)?
-                }
+                "hyperlinks" => parse_hyperlinks_section(
+                    &mut reader,
+                    wb,
+                    sheet_id,
+                    &hyperlink_targets,
+                    opts.effective_max_total_axis_slots(),
+                )?,
                 "printOptions" => {
                     apply_print_options(&e, wb, sheet_id)?;
                     skip_element(&mut reader, &e)?;
@@ -5480,6 +5493,7 @@ fn parse_hyperlinks_section<R: BufRead>(
     wb: &mut Workbook,
     sheet_id: SheetId,
     hyperlink_targets: &HashMap<&str, &str>,
+    max_total_axis_slots: u64,
 ) -> Result<(), IoError> {
     let mut buf = Vec::new();
     loop {
@@ -5489,11 +5503,11 @@ fn parse_hyperlinks_section<R: BufRead>(
             .map_err(|e| IoError::Xml(e.to_string()))?
         {
             Event::Start(e) if e.local_name().as_ref() == "hyperlink" => {
-                apply_hyperlink_tag(&e, wb, sheet_id, hyperlink_targets)?;
+                apply_hyperlink_tag(&e, wb, sheet_id, hyperlink_targets, max_total_axis_slots)?;
                 skip_element(reader, &e)?;
             }
             Event::Empty(e) if e.local_name().as_ref() == "hyperlink" => {
-                apply_hyperlink_tag(&e, wb, sheet_id, hyperlink_targets)?;
+                apply_hyperlink_tag(&e, wb, sheet_id, hyperlink_targets, max_total_axis_slots)?;
             }
             Event::End(e) if e.local_name().as_ref() == "hyperlinks" => break,
             Event::Eof => break,
@@ -5508,6 +5522,7 @@ fn apply_hyperlink_tag(
     wb: &mut Workbook,
     sheet_id: SheetId,
     hyperlink_targets: &HashMap<&str, &str>,
+    max_total_axis_slots: u64,
 ) -> Result<(), IoError> {
     let Some(ref_str) = attr_local(e, "ref")? else {
         return Ok(());
@@ -5531,6 +5546,13 @@ fn apply_hyperlink_tag(
         return Ok(());
     }
 
+    ensure_grid_size_budgeted(
+        wb,
+        sheet_id,
+        rect.top_row.saturating_add(1),
+        rect.left_col.saturating_add(1),
+        max_total_axis_slots,
+    )?;
     let sh = sheet_mut_or_err(wb, sheet_id)?;
     let (rid, cid) = sh
         .ensure_cell_ids(rect.top_row, rect.left_col)

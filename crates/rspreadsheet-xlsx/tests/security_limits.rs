@@ -329,3 +329,276 @@ fn rewrites_multiple_fallback_anchors_inside_alternate_content() {
         "second fallback anchor must shift to rows 13..15, got:\n{fallback_xml}"
     );
 }
+
+#[test]
+fn rejects_axis_amplification_via_hyperlinks_comments_and_external_links() {
+    // 1. 6 sheets with `<hyperlink ref="A1048576" location="A1"/>` -> 6.29M rows > 4M cap.
+    let build_hyperlink_bomb = || {
+        let mut w = OpcWriter::new();
+        let mut ct = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>"#,
+        );
+        let mut wb_sheets = String::new();
+        let mut wb_rels = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+        );
+        for idx in 1..=6u32 {
+            ct.push_str(&format!(
+                r#"<Override PartName="/xl/worksheets/sheet{idx}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>"#
+            ));
+            wb_sheets.push_str(&format!(
+                r#"<sheet name="H{idx}" sheetId="{idx}" r:id="rId{idx}"/>"#
+            ));
+            wb_rels.push_str(&format!(
+                r#"<Relationship Id="rId{idx}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{idx}.xml"/>"#
+            ));
+            let sheet_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData/>
+  <hyperlinks><hyperlink ref="A1048576" location="A1"/></hyperlinks>
+</worksheet>"#;
+            w.add_entry(
+                &format!("xl/worksheets/sheet{idx}.xml"),
+                sheet_xml.as_bytes(),
+                ZipCompression::Deflate,
+            )
+            .unwrap();
+        }
+        ct.push_str("</Types>");
+        wb_rels.push_str("</Relationships>");
+        let wb_xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>{wb_sheets}</sheets>
+</workbook>"#
+        );
+        w.add_entry("[Content_Types].xml", ct.as_bytes(), ZipCompression::Deflate)
+            .unwrap();
+        w.add_entry(
+            "_rels/.rels",
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#,
+            ZipCompression::Deflate,
+        )
+        .unwrap();
+        w.add_entry("xl/workbook.xml", wb_xml.as_bytes(), ZipCompression::Deflate)
+            .unwrap();
+        w.add_entry(
+            "xl/_rels/workbook.xml.rels",
+            wb_rels.as_bytes(),
+            ZipCompression::Deflate,
+        )
+        .unwrap();
+        w.finish()
+    };
+
+    // 2. 6 sheets with `<comment ref="A1048576">` -> 6.29M rows > 4M cap.
+    let build_comment_bomb = || {
+        let mut w = OpcWriter::new();
+        let mut ct = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>"#,
+        );
+        let mut wb_sheets = String::new();
+        let mut wb_rels = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+        );
+        for idx in 1..=6u32 {
+            ct.push_str(&format!(
+                r#"<Override PartName="/xl/worksheets/sheet{idx}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>"#
+            ));
+            ct.push_str(&format!(
+                r#"<Override PartName="/xl/comments{idx}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml"/>"#
+            ));
+            wb_sheets.push_str(&format!(
+                r#"<sheet name="C{idx}" sheetId="{idx}" r:id="rId{idx}"/>"#
+            ));
+            wb_rels.push_str(&format!(
+                r#"<Relationship Id="rId{idx}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{idx}.xml"/>"#
+            ));
+            let sheet_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>"#;
+            let sh_rels = format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="../comments{idx}.xml"/>
+</Relationships>"#
+            );
+            let comment_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <authors><author>A</author></authors>
+  <commentList><comment ref="A1048576" authorId="0"><text><t>note</t></text></comment></commentList>
+</comments>"#;
+            w.add_entry(
+                &format!("xl/worksheets/sheet{idx}.xml"),
+                sheet_xml.as_bytes(),
+                ZipCompression::Deflate,
+            )
+            .unwrap();
+            w.add_entry(
+                &format!("xl/worksheets/_rels/sheet{idx}.xml.rels"),
+                sh_rels.as_bytes(),
+                ZipCompression::Deflate,
+            )
+            .unwrap();
+            w.add_entry(
+                &format!("xl/comments{idx}.xml"),
+                comment_xml.as_bytes(),
+                ZipCompression::Deflate,
+            )
+            .unwrap();
+        }
+        ct.push_str("</Types>");
+        wb_rels.push_str("</Relationships>");
+        let wb_xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>{wb_sheets}</sheets>
+</workbook>"#
+        );
+        w.add_entry("[Content_Types].xml", ct.as_bytes(), ZipCompression::Deflate)
+            .unwrap();
+        w.add_entry(
+            "_rels/.rels",
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#,
+            ZipCompression::Deflate,
+        )
+        .unwrap();
+        w.add_entry("xl/workbook.xml", wb_xml.as_bytes(), ZipCompression::Deflate)
+            .unwrap();
+        w.add_entry(
+            "xl/_rels/workbook.xml.rels",
+            wb_rels.as_bytes(),
+            ZipCompression::Deflate,
+        )
+        .unwrap();
+        w.finish()
+    };
+
+    // 3. `externalLink1.xml` with 6 external sheets referencing `A1048576` -> 6.29M rows > 4M cap.
+    let build_ext_link_bomb = || {
+        let mut w = OpcWriter::new();
+        w.add_entry(
+            "[Content_Types].xml",
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/externalLinks/externalLink1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.externalLink+xml"/>
+</Types>"#,
+            ZipCompression::Deflate,
+        )
+        .unwrap();
+        w.add_entry(
+            "_rels/.rels",
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#,
+            ZipCompression::Deflate,
+        )
+        .unwrap();
+        w.add_entry(
+            "xl/workbook.xml",
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets>
+  <externalReferences><externalReference r:id="rId2"/></externalReferences>
+</workbook>"#,
+            ZipCompression::Deflate,
+        )
+        .unwrap();
+        w.add_entry(
+            "xl/_rels/workbook.xml.rels",
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLink" Target="externalLinks/externalLink1.xml"/>
+</Relationships>"#,
+            ZipCompression::Deflate,
+        )
+        .unwrap();
+        w.add_entry(
+            "xl/worksheets/sheet1.xml",
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>"#,
+            ZipCompression::Deflate,
+        )
+        .unwrap();
+        let mut sheet_names = String::new();
+        let mut sheet_data_set = String::new();
+        for idx in 0..6u32 {
+            sheet_names.push_str(&format!(r#"<sheetName val="Ext{idx}"/>"#));
+            sheet_data_set.push_str(&format!(
+                r#"<sheetData sheetId="{idx}"><row r="1048576"><cell r="A1048576"><v>42</v></cell></row></sheetData>"#
+            ));
+        }
+        let ext_xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<externalLink xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <externalBook>
+    <sheetNames>{sheet_names}</sheetNames>
+    <sheetDataSet>{sheet_data_set}</sheetDataSet>
+  </externalBook>
+</externalLink>"#
+        );
+        w.add_entry(
+            "xl/externalLinks/externalLink1.xml",
+            ext_xml.as_bytes(),
+            ZipCompression::Deflate,
+        )
+        .unwrap();
+        w.finish()
+    };
+
+    for (label, bytes) in [
+        ("hyperlinks", build_hyperlink_bomb()),
+        ("comments", build_comment_bomb()),
+        ("externalLinks", build_ext_link_bomb()),
+    ] {
+        let eager_err = match read_xlsx_bytes(&bytes, &LoadOptions::default()) {
+            Err(err) => err,
+            Ok(_) => panic!("{label} eager load must enforce axis slot budget"),
+        };
+        assert!(
+            eager_err.to_string().contains("axis allocation budget"),
+            "unexpected eager error for {label}: {eager_err}"
+        );
+
+        let mut loader =
+            XlsxStreamLoader::start(bytes, LoadOptions::default()).expect("start stream loader");
+        let mut stream_err = None;
+        for _ in 0..10_000 {
+            match loader.step(256) {
+                Ok(true) => break,
+                Ok(false) => continue,
+                Err(e) => {
+                    stream_err = Some(e);
+                    break;
+                }
+            }
+        }
+        let stream_err = stream_err
+            .unwrap_or_else(|| panic!("{label} streaming load must enforce axis slot budget"));
+        assert!(
+            stream_err.to_string().contains("axis allocation budget"),
+            "unexpected stream error for {label}: {stream_err}"
+        );
+    }
+}

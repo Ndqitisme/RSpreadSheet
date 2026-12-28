@@ -2189,6 +2189,7 @@ fn validate_client_delta_ops(
     wb: &Workbook,
     authenticated_peer_id: u32,
     bound_offline_peer_id: Option<u32>,
+    blocked_offline_peers: &HashSet<u32>,
     incoming_ops: &[CrdtOp],
     sv_before: &StateVector,
     current_hlc: Hlc,
@@ -2198,6 +2199,7 @@ fn validate_client_delta_ops(
     let mut sim_sv = sv_before.clone();
     let mut active_offline_peer = bound_offline_peer_id;
     let mut max_seq_by_peer: HashMap<u32, u64> = HashMap::new();
+    const MAX_OUT_OF_ORDER_SEQS_PER_PEER: usize = 64;
     let max_external_links = extract_external_link_count(wb);
     let default_sheet = wb.sheets.first().map(|s| s.id).unwrap_or(SheetId(0));
 
@@ -2232,8 +2234,16 @@ fn validate_client_delta_ops(
 
         // Enforce sender peer identity: unseen operations may originate only from this session's
         // `authenticated_peer_id` or from at most one single offline-reconnect peer ID bound once
-        // for this session (never forging multiple distinct peer IDs).
+        // for this session. A connection may NEVER claim an offline peer ID that belongs to
+        // another currently connected peer (or another connection's claimed offline peer ID), nor
+        // adopt a foreign peer ID after already committing ops under its own `authenticated_peer_id`.
         if op.id.peer_id != authenticated_peer_id && !sv_before.has_seen(op.id) {
+            if blocked_offline_peers.contains(&op.id.peer_id) {
+                return Err(format!(
+                    "client OP_DELTA cannot impersonate active peer {} from session peer {authenticated_peer_id}",
+                    op.id.peer_id
+                ));
+            }
             match active_offline_peer {
                 Some(bound) if bound == op.id.peer_id => {}
                 None => {
@@ -2273,6 +2283,15 @@ fn validate_client_delta_ops(
             return Err(format!(
                 "room StateVector distinct peer limit ({MAX_DISTINCT_PEERS_PER_ROOM}) exceeded"
             ));
+        }
+        if let Some(prog) = sim_sv.peers.get(&op.id.peer_id) {
+            if prog.out_of_order.len() > MAX_OUT_OF_ORDER_SEQS_PER_PEER {
+                return Err(format!(
+                    "peer {} out-of-order sequence gap count ({}) exceeds safety cap ({MAX_OUT_OF_ORDER_SEQS_PER_PEER})",
+                    op.id.peer_id,
+                    prog.out_of_order.len()
+                ));
+            }
         }
 
         match &op.payload {
@@ -2690,10 +2709,28 @@ impl RoomHandle {
             let sv_before = StateVector::decode(&guard.replica.encode_state_vector())
                 .map_err(|e| OpDeltaReject::MalformedDelta(e.to_string()))?;
 
+            // Snapshot live peer IDs and their bound offline peer IDs while holding `inner`
+            // (preserving the global `inner -> peers` lock order used in `join_room`) so no
+            // connection can race-impersonate another currently online peer.
+            let blocked_offline_peers: HashSet<u32> = {
+                let hub = self.lock_peers();
+                let mut blocked = HashSet::with_capacity(hub.live_peers.len().saturating_mul(2));
+                for (&other_id, entry) in &hub.live_peers {
+                    if other_id != peer_id {
+                        blocked.insert(other_id);
+                        if let Some(other_offline) = entry.offline_peer_id {
+                            blocked.insert(other_offline);
+                        }
+                    }
+                }
+                blocked
+            };
+
             let (sim_sv, resolved_offline_peer) = validate_client_delta_ops(
                 &guard.wb,
                 peer_id,
                 bound_offline_peer_id,
+                &blocked_offline_peers,
                 &incoming_ops,
                 &sv_before,
                 guard.replica.current_hlc(),
@@ -4537,10 +4574,12 @@ mod tests {
                 Ok(v) => v,
                 Err(e) => panic!("StateVector::decode failed: {e}"),
             };
+            let empty_blocked = HashSet::new();
             match validate_client_delta_ops(
                 &guard.wb,
                 1,
                 None,
+                &empty_blocked,
                 &[bad_op],
                 &sv,
                 guard.replica.current_hlc(),

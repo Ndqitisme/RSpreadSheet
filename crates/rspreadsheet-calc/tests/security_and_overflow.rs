@@ -59,6 +59,12 @@ fn enforces_excel_32767_char_limit_across_string_builders() {
         "=REGEXREPLACE(REPT(\"a\",500),\"a\",REPT(\"b\",500))",
         "=REGEXREPLACE(REPT(\"a\",20000),\"a\",REPT(\"b\",20000),1)",
         "=REPLACE(REPT(\"a\",20000),1,0,REPT(\"b\",20000))",
+        "=ARRAYTOTEXT(EXPAND(REPT(\"A\",32767),5,1,REPT(\"A\",32767)))",
+        "=ARRAYTOTEXT(EXPAND(REPT(\"A\",32767),5,1,REPT(\"A\",32767)),1)",
+        "=TEXT(REPT(\"A\",32767),\"@@@@@\")",
+        "=TEXT(REPT(\"A\",32767),REPT(\"@\",32767))",
+        "=TEXT(1234567890,REPT(\"@\",10000))",
+        "=VALUETOTEXT(REPT(\"\"\"\",32767),1)",
     ];
     for formula in overflow_cases {
         assert_eq!(

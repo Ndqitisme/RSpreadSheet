@@ -187,7 +187,8 @@ pub fn format_excel_value(
 
     if section_is_text_only(&parsed.tokens) {
         let raw_text = format_general(clean_val, culture);
-        let text = render_text_tokens(&parsed.tokens, &raw_text);
+        let text = try_render_text_tokens(&parsed.tokens, &raw_text, MAX_SSF_OUTPUT_CHARS)
+            .unwrap_or_else(|| "#VALUE!".to_string());
         return FormattedText::with_color(text, parsed.color_argb);
     }
 
@@ -195,12 +196,53 @@ pub fn format_excel_value(
     FormattedText::with_color(text, parsed.color_argb)
 }
 
-/// Formats a text cell through an Excel SSF format string (applying the 4th section in
-/// `pos;neg;zero;text` or a single `@` section such as `[Blue]"Mã: "@`).
-pub fn format_excel_text(text: &str, num_fmt_code: &str) -> FormattedText {
+/// Maximum number of Unicode scalar characters produced by SSF text formatting (Excel's 32,767 cell limit).
+pub const MAX_SSF_OUTPUT_CHARS: usize = 32_767;
+
+/// Formats a numeric value through an Excel SSF format string, returning `None` if the formatted
+/// output would exceed `max_chars` Unicode characters (preventing unbounded format-string amplification).
+pub fn try_format_excel_value(
+    val: f64,
+    num_fmt_code: &str,
+    culture: &NumberCulture,
+    date1904: bool,
+    max_chars: usize,
+) -> Option<FormattedText> {
+    let trimmed = num_fmt_code.trim();
+    if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("General") && val.is_finite() {
+        let is_zero = excel_float_eq(val, 0.0);
+        let clean_val = if is_zero { 0.0 } else { val };
+        let sections = split_sections(num_fmt_code);
+        let (sec_raw, _, _) = select_numeric_section(&sections, clean_val);
+        let parsed = parse_section_tokens(sec_raw);
+        if section_is_text_only(&parsed.tokens) {
+            let raw_text = format_general(clean_val, culture);
+            let text = try_render_text_tokens(&parsed.tokens, &raw_text, max_chars)?;
+            return Some(FormattedText::with_color(text, parsed.color_argb));
+        }
+    }
+    let formatted = format_excel_value(val, num_fmt_code, culture, date1904);
+    if formatted.text.chars().count() > max_chars {
+        None
+    } else {
+        Some(formatted)
+    }
+}
+
+/// Formats a text cell through an Excel SSF format string, returning `None` if the output would
+/// exceed `max_chars` Unicode characters (e.g., repeated `@` tokens).
+pub fn try_format_excel_text(
+    text: &str,
+    num_fmt_code: &str,
+    max_chars: usize,
+) -> Option<FormattedText> {
     let trimmed = num_fmt_code.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("General") || trimmed == "@" {
-        return FormattedText::plain(text);
+        return if text.chars().count() > max_chars {
+            None
+        } else {
+            Some(FormattedText::plain(text))
+        };
     }
     let sections = split_sections(num_fmt_code);
     let chosen_opt = if sections.len() >= 4 {
@@ -208,10 +250,8 @@ pub fn format_excel_text(text: &str, num_fmt_code: &str) -> FormattedText {
     } else if sections.len() == 1 {
         let parsed = parse_section_tokens(sections[0]);
         if parsed.tokens.iter().any(|t| matches!(t, SsfToken::At)) {
-            return FormattedText::with_color(
-                render_text_tokens(&parsed.tokens, text),
-                parsed.color_argb,
-            );
+            let rendered = try_render_text_tokens(&parsed.tokens, text, max_chars)?;
+            return Some(FormattedText::with_color(rendered, parsed.color_argb));
         }
         None
     } else {
@@ -222,16 +262,27 @@ pub fn format_excel_text(text: &str, num_fmt_code: &str) -> FormattedText {
         Some(sec) => {
             let parsed = parse_section_tokens(sec);
             if parsed.tokens.is_empty() {
-                FormattedText::with_color(String::new(), parsed.color_argb)
+                Some(FormattedText::with_color(String::new(), parsed.color_argb))
             } else {
-                FormattedText::with_color(
-                    render_text_tokens(&parsed.tokens, text),
-                    parsed.color_argb,
-                )
+                let rendered = try_render_text_tokens(&parsed.tokens, text, max_chars)?;
+                Some(FormattedText::with_color(rendered, parsed.color_argb))
             }
         }
-        None => FormattedText::plain(text),
+        None => {
+            if text.chars().count() > max_chars {
+                None
+            } else {
+                Some(FormattedText::plain(text))
+            }
+        }
     }
+}
+
+/// Formats a text cell through an Excel SSF format string (applying the 4th section in
+/// `pos;neg;zero;text` or a single `@` section such as `[Blue]"Mã: "@`).
+pub fn format_excel_text(text: &str, num_fmt_code: &str) -> FormattedText {
+    try_format_excel_text(text, num_fmt_code, MAX_SSF_OUTPUT_CHARS)
+        .unwrap_or_else(|| FormattedText::plain("#VALUE!"))
 }
 
 /// Formats a number according to Excel's `General` rules with `culture.decimal_sep`.
@@ -908,20 +959,59 @@ fn section_is_text_only(tokens: &[SsfToken]) -> bool {
     has_at && !has_num
 }
 
-fn render_text_tokens(tokens: &[SsfToken], text: &str) -> String {
+fn try_render_text_tokens(tokens: &[SsfToken], text: &str, max_chars: usize) -> Option<String> {
+    let text_chars = text.chars().count();
     let mut out = String::new();
+    let mut total_chars: usize = 0;
     for tok in tokens {
         match tok {
-            SsfToken::Literal(s) | SsfToken::QuotedLiteral(s) => out.push_str(s),
-            SsfToken::Slash => out.push('/'),
-            SsfToken::At => out.push_str(text),
-            SsfToken::Percent => out.push('%'),
-            SsfToken::DecimalPoint => out.push('.'),
-            SsfToken::Comma => out.push(','),
+            SsfToken::Literal(s) | SsfToken::QuotedLiteral(s) => {
+                let add = s.chars().count();
+                total_chars = total_chars.checked_add(add)?;
+                if total_chars > max_chars {
+                    return None;
+                }
+                out.push_str(s);
+            }
+            SsfToken::Slash => {
+                total_chars = total_chars.checked_add(1)?;
+                if total_chars > max_chars {
+                    return None;
+                }
+                out.push('/');
+            }
+            SsfToken::At => {
+                total_chars = total_chars.checked_add(text_chars)?;
+                if total_chars > max_chars {
+                    return None;
+                }
+                out.push_str(text);
+            }
+            SsfToken::Percent => {
+                total_chars = total_chars.checked_add(1)?;
+                if total_chars > max_chars {
+                    return None;
+                }
+                out.push('%');
+            }
+            SsfToken::DecimalPoint => {
+                total_chars = total_chars.checked_add(1)?;
+                if total_chars > max_chars {
+                    return None;
+                }
+                out.push('.');
+            }
+            SsfToken::Comma => {
+                total_chars = total_chars.checked_add(1)?;
+                if total_chars > max_chars {
+                    return None;
+                }
+                out.push(',');
+            }
             _ => {}
         }
     }
-    out
+    Some(out)
 }
 
 const MONTH_ABBR_EN: [&str; 12] = [

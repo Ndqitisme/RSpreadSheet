@@ -968,7 +968,7 @@ async fn test_16mib_oversized_frame_and_rate_limits_keep_server_alive()
     let addr = server.local_addr();
 
     // Healthy bystander client connected BEFORE the oversized attack.
-    let (mut ws_good, welcome_good) =
+    let (mut ws_good, _welcome_good) =
         handshake_rsws_client(addr, "stress", "135790", Vec::new(), "HealthyPeer").await?;
 
     // Offending client connects and sends a binary frame > 16 MiB (`16 MiB + 4,096` bytes).
@@ -1033,13 +1033,13 @@ async fn test_16mib_oversized_frame_and_rate_limits_keep_server_alive()
 
     // Verify `OP_DELTA` token-bucket rate limiter (`burst = 2`) emits `RATE_LIMITED (3001)` on 3rd burst packet,
     // while `HealthyPeer` still operates normally!
-    let mut wb_good = Workbook::empty();
-    let mut rep_good = CollabReplica::new(welcome_good.assigned_peer_id);
+    let mut wb_spam = Workbook::empty();
+    let mut rep_spam = CollabReplica::new(welcome_spam.assigned_peer_id);
     let now_ms = unix_now_ms();
-    rep_good.import_remote_delta(&mut wb_good, &welcome_good.missing_delta, now_ms)?;
-    let sv0 = rep_good.encode_state_vector();
-    rep_good.try_apply_local_mutation(
-        &mut wb_good,
+    rep_spam.import_remote_delta(&mut wb_spam, &welcome_spam.missing_delta, now_ms)?;
+    let sv0 = rep_spam.encode_state_vector();
+    rep_spam.try_apply_local_mutation(
+        &mut wb_spam,
         LocalMutation::InsertRows {
             sheet: SheetId(0),
             at_visual_idx: 0,
@@ -1047,7 +1047,7 @@ async fn test_16mib_oversized_frame_and_rate_limits_keep_server_alive()
         },
         now_ms + 1,
     )?;
-    let valid_delta = rep_good.export_delta_since(&sv0)?;
+    let valid_delta = rep_spam.export_delta_since(&sv0)?;
 
     for seq in 1..=3u64 {
         send_rsws(
