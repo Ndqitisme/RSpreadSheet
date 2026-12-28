@@ -88,6 +88,8 @@ pub struct LanShareStartOptions {
     pub static_dir: Option<PathBuf>,
     /// Periodic atomic auto-save interval in seconds (`30` default).
     pub save_interval_secs: u64,
+    /// Room timezone offset in minutes relative to UTC (`-720..=840`; default `0` = UTC).
+    pub room_timezone_offset_minutes: i32,
 }
 
 impl LanShareStartOptions {
@@ -105,6 +107,7 @@ impl LanShareStartOptions {
             initial_formulas: Vec::new(),
             static_dir: None,
             save_interval_secs: 30,
+            room_timezone_offset_minutes: 0,
         }
     }
 }
@@ -276,6 +279,7 @@ impl DesktopLanShare {
                 initial_formulas: opts.initial_formulas,
             }),
             auto_create_rooms: false,
+            room_timezone_offset_minutes: opts.room_timezone_offset_minutes,
             ..RoomManagerConfig::default()
         };
 

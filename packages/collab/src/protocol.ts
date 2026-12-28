@@ -48,6 +48,21 @@ export const MAX_RSWS_FRAME_BYTES = 16 * 1024 * 1024;
 /** Maximum valid peer color slot index (0..11 inclusive, 12 slots total). */
 export const MAX_COLOR_SLOT = 11;
 
+/** Minimum allowed collaboration room timezone offset in minutes (`-12:00` = `-720`). */
+export const MIN_ROOM_TIMEZONE_OFFSET_MINUTES = -720;
+
+/** Maximum allowed collaboration room timezone offset in minutes (`+14:00` = `+840`). */
+export const MAX_ROOM_TIMEZONE_OFFSET_MINUTES = 840;
+
+/** Prefix-free extended SERVER_WELCOME wire tag (`0x08`) carrying upfront `flags: u8`. */
+const SERVER_WELCOME_EXT_TAG = 0x08;
+
+export const ServerWelcomeExtFlags = {
+  HasTimezoneOffset: 0x01,
+} as const;
+
+const SERVER_WELCOME_EXT_FLAGS_MASK = ServerWelcomeExtFlags.HasTimezoneOffset;
+
 const MAX_U8 = 0xff;
 const MAX_U16 = 0xffff;
 const MAX_U32 = 0xffffffff;
@@ -171,6 +186,8 @@ export interface ServerWelcomeFrame {
   readonly colorSlot: number;
   readonly missingDelta: Uint8Array;
   readonly activePeers: readonly SyncPeerPresence[];
+  /** Canonical room timezone offset in minutes relative to UTC (`-720..840`, default `0`). */
+  readonly roomTimezoneOffsetMinutes?: number;
 }
 
 export interface OpDeltaFrame {
@@ -308,6 +325,9 @@ export function decodeRswsFrame(
     case RswsFrameType.ServerWelcome:
       frame = decodeServerWelcome(reader);
       break;
+    case SERVER_WELCOME_EXT_TAG:
+      frame = decodeServerWelcomeExt(reader);
+      break;
     case RswsFrameType.OpDelta:
       frame = decodeOpDelta(reader);
       break;
@@ -399,29 +419,53 @@ function encodeServerWelcome(frame: ServerWelcomeFrame, maxBytes: number): Uint8
   }
   assertUintRange(frame.activePeers.length, 0, MAX_U16, 'activePeers.length');
 
+  const tzOffset = frame.roomTimezoneOffsetMinutes ?? 0;
+  if (
+    typeof tzOffset !== 'number' ||
+    !Number.isInteger(tzOffset) ||
+    tzOffset < MIN_ROOM_TIMEZONE_OFFSET_MINUTES ||
+    tzOffset > MAX_ROOM_TIMEZONE_OFFSET_MINUTES
+  ) {
+    throw new RswsProtocolError(
+      'INVALID_FIELD',
+      `Field "roomTimezoneOffsetMinutes" must be an integer in ${MIN_ROOM_TIMEZONE_OFFSET_MINUTES}..${MAX_ROOM_TIMEZONE_OFFSET_MINUTES}, got ${String(tzOffset)}.`,
+    );
+  }
+
   const encodedPeers = frame.activePeers.map((peer) => preparePresenceRecord(peer, false));
   let peersByteLength = 0;
   for (const p of encodedPeers) {
     peersByteLength += p.byteLength;
   }
 
+  const hasNonUtcTz = tzOffset !== 0;
   const totalBytes =
     1 + // tag
+    (hasNonUtcTz ? 1 : 0) + // ext flags
     4 + // assignedPeerId
     1 + // colorSlot
     4 + frame.missingDelta.byteLength +
-    2 + peersByteLength;
+    2 + peersByteLength +
+    (hasNonUtcTz ? 2 : 0);
 
   assertFrameLimit(totalBytes, maxBytes);
 
   const writer = new BinaryWriter(totalBytes);
-  writer.writeU8(RswsFrameType.ServerWelcome);
+  if (hasNonUtcTz) {
+    writer.writeU8(SERVER_WELCOME_EXT_TAG);
+    writer.writeU8(ServerWelcomeExtFlags.HasTimezoneOffset);
+  } else {
+    writer.writeU8(RswsFrameType.ServerWelcome);
+  }
   writer.writeU32(frame.assignedPeerId);
   writer.writeU8(frame.colorSlot);
   writer.writeU32Bytes(frame.missingDelta);
   writer.writeU16(encodedPeers.length);
   for (const p of encodedPeers) {
     writePresenceRecord(writer, p);
+  }
+  if (hasNonUtcTz) {
+    writer.writeI16(tzOffset);
   }
   return writer.bytes;
 }
@@ -603,6 +647,35 @@ function decodeServerWelcome(reader: BinaryReader): ServerWelcomeFrame {
     colorSlot,
     missingDelta,
     activePeers,
+  };
+}
+
+function decodeServerWelcomeExt(reader: BinaryReader): ServerWelcomeFrame {
+  const flags = reader.readU8();
+  if (flags === 0 || (flags & ~SERVER_WELCOME_EXT_FLAGS_MASK) !== 0) {
+    throw new RswsProtocolError(
+      'INVALID_FIELD',
+      `Invalid extended SERVER_WELCOME flags 0x${flags.toString(16).padStart(2, '0')}.`,
+    );
+  }
+  const base = decodeServerWelcome(reader);
+  let roomTimezoneOffsetMinutes: number | undefined;
+  if ((flags & ServerWelcomeExtFlags.HasTimezoneOffset) !== 0) {
+    const offset = reader.readI16();
+    if (
+      offset < MIN_ROOM_TIMEZONE_OFFSET_MINUTES ||
+      offset > MAX_ROOM_TIMEZONE_OFFSET_MINUTES
+    ) {
+      throw new RswsProtocolError(
+        'INVALID_FIELD',
+        `SERVER_WELCOME roomTimezoneOffsetMinutes ${offset} out of range ${MIN_ROOM_TIMEZONE_OFFSET_MINUTES}..${MAX_ROOM_TIMEZONE_OFFSET_MINUTES}.`,
+      );
+    }
+    roomTimezoneOffsetMinutes = offset;
+  }
+  return {
+    ...base,
+    ...(roomTimezoneOffsetMinutes !== undefined ? { roomTimezoneOffsetMinutes } : {}),
   };
 }
 
@@ -955,6 +1028,11 @@ class BinaryWriter {
     this.offset += 2;
   }
 
+  writeI16(value: number): void {
+    this.view.setInt16(this.offset, value, true);
+    this.offset += 2;
+  }
+
   writeU32(value: number): void {
     this.view.setUint32(this.offset, value, true);
     this.offset += 4;
@@ -1017,6 +1095,13 @@ class BinaryReader {
   readU16(): number {
     this.ensure(2, 'u16');
     const val = this.view.getUint16(this.offset, true);
+    this.offset += 2;
+    return val;
+  }
+
+  readI16(): number {
+    this.ensure(2, 'i16');
+    const val = this.view.getInt16(this.offset, true);
     this.offset += 2;
     return val;
   }

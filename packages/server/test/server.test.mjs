@@ -988,3 +988,15 @@ test('integration (L2-6): stop() gracefully flushes edited .xlsx to disk with sa
     rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test('timezone option validates UTC/±HH:MM/minutes and maps to --timezone CLI arg', () => {
+  assert.deepEqual(buildServerArgs({ timezone: '+07:00' }), ['--timezone', '+07:00']);
+  assert.deepEqual(buildServerArgs({ timezone: 'UTC' }), ['--timezone', 'UTC']);
+  assert.deepEqual(buildServerArgs({ timezone: 420 }), ['--timezone', '+07:00']);
+  assert.deepEqual(buildServerArgs({ timezone: -300 }), ['--timezone', '-05:00']);
+  assert.equal(SERVER_ENV_VARS.TIMEZONE, 'RSPREADSHEET_TIMEZONE');
+
+  for (const invalid of ['', 'Asia/Saigon', '+15:00', '-13:00', '+07:60', 841, -721]) {
+    assert.throws(() => buildServerArgs({ timezone: invalid }), RangeError);
+  }
+});

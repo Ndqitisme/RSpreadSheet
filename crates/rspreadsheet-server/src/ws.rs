@@ -176,6 +176,7 @@ struct RoomInfoResponse {
     wal_bytes: u64,
     dirty_since_save: bool,
     role: &'static str,
+    room_timezone_offset_minutes: i32,
 }
 
 #[derive(Serialize)]
@@ -288,6 +289,7 @@ async fn handle_room_info(
         wal_bytes: snap.wal_bytes,
         dirty_since_save: snap.dirty_since_save,
         role: grant.role.as_str(),
+        room_timezone_offset_minutes: snap.room_timezone_offset_minutes,
     };
     (StatusCode::OK, security_headers(), Json(body)).into_response()
 }

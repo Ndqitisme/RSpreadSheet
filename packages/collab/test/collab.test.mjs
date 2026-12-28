@@ -3845,4 +3845,90 @@ test('rejected deltas are quarantined (not deleted) for ForbiddenWrite, FrameToo
   }
 });
 
+test('SERVER_WELCOME round-trips non-UTC roomTimezoneOffsetMinutes and delivers it to onWelcome', async (t) => {
+  for (const offset of [420, -300, 330, 840, -720]) {
+    const encoded = encodeRswsFrame({
+      type: RswsFrameType.ServerWelcome,
+      assignedPeerId: 9,
+      colorSlot: 2,
+      missingDelta: new Uint8Array([1, 2]),
+      activePeers: [],
+      roomTimezoneOffsetMinutes: offset,
+    });
+    const decoded = decodeRswsFrame(encoded);
+    assert.equal(decoded.type, RswsFrameType.ServerWelcome);
+    assert.equal(decoded.roomTimezoneOffsetMinutes, offset);
+  }
+
+  // Out-of-range offset must be rejected
+  assert.throws(
+    () =>
+      encodeRswsFrame({
+        type: RswsFrameType.ServerWelcome,
+        assignedPeerId: 1,
+        colorSlot: 0,
+        missingDelta: new Uint8Array(0),
+        activePeers: [],
+        roomTimezoneOffsetMinutes: 900,
+      }),
+    (err) => err instanceof RswsProtocolError && err.code === 'INVALID_FIELD',
+  );
+
+  // LanCollabClient forwards roomTimezoneOffsetMinutes in onWelcome
+  const store = new MemoryOpStore();
+  const wsFactory = () => {
+    const ws = {
+      readyState: 0,
+      binaryType: 'arraybuffer',
+      onopen: null,
+      onmessage: null,
+      onerror: null,
+      onclose: null,
+      send(raw) {
+        const frame = decodeRswsFrame(raw);
+        if (frame.type === RswsFrameType.ClientHello) {
+          queueMicrotask(() => {
+            ws.onmessage?.({
+              data: encodeRswsFrame({
+                type: RswsFrameType.ServerWelcome,
+                assignedPeerId: 3,
+                colorSlot: 1,
+                missingDelta: new Uint8Array(0),
+                activePeers: [],
+                roomTimezoneOffsetMinutes: 420,
+              }),
+            });
+          });
+        }
+      },
+      close() {
+        ws.readyState = 3;
+      },
+    };
+    queueMicrotask(() => {
+      ws.readyState = 1;
+      ws.onopen?.({ type: 'open' });
+    });
+    return ws;
+  };
+
+  const client = new LanCollabClient(
+    { endpointUrl: 'ws://127.0.0.1:8787/ws/tz', roomId: 'tz-room', displayName: 'TZ' },
+    { store, webSocketFactory: wsFactory },
+  );
+  t.after(async () => {
+    await client.dispose();
+    await store.close();
+  });
+
+  let welcomeTz = null;
+  client.subscribe({
+    onWelcome: (info) => {
+      welcomeTz = info.roomTimezoneOffsetMinutes;
+    },
+  });
+  await client.connect(new Uint8Array(0));
+  assert.equal(welcomeTz, 420);
+});
+
 

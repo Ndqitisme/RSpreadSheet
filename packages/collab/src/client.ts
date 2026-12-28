@@ -976,6 +976,7 @@ export class LanCollabClient implements SyncAdapterSession {
       colorSlot: frame.colorSlot,
       ...(frame.missingDelta.byteLength > 0 ? { missingDelta: frame.missingDelta } : {}),
       activePeers: this.activePeers,
+      roomTimezoneOffsetMinutes: frame.roomTimezoneOffsetMinutes ?? 0,
     };
 
     for (const sub of [...this.subscribers]) {

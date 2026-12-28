@@ -335,12 +335,16 @@ export class WorkbookEngine {
     peerId: number,
     delta: Uint8Array,
     nowMs = Date.now(),
+    roomTimezoneOffsetMinutes = 0,
   ): WorkbookEngine {
     assertValidWasmBytes(delta, 'join_room');
+    const clampedTz = Number.isFinite(roomTimezoneOffsetMinutes)
+      ? Math.max(-720, Math.min(840, Math.trunc(roomTimezoneOffsetMinutes)))
+      : 0;
     return WorkbookEngine.#wrap((pkg) => {
       const raw = pkg.WorkbookEngine.join_room(localeId, peerId, delta, nowMs);
-      // Canonical collaboration room timezone is UTC (0) so peers across timezones never diverge.
-      applyInitialTimezoneAndClock(raw, 0, nowMs);
+      // Apply the room's canonical timezone offset (UTC 0 by default, or server-configured offset).
+      applyInitialTimezoneAndClock(raw, clampedTz === 0 ? 0 : clampedTz, nowMs);
       return raw;
     });
   }

@@ -150,6 +150,7 @@ fn make_manager(dir: &Path, storage_limits: StorageLimits) -> RoomManager {
         max_frame_bytes: rspreadsheet_collab::MAX_RSWS_FRAME_BYTES,
         auto_compact_oplog_threshold: 10_000,
         auto_compact_wal_bytes: 64 * 1024 * 1024,
+        room_timezone_offset_minutes: 0,
     })
     .unwrap()
 }

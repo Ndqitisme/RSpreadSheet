@@ -233,6 +233,8 @@ pub struct RoomManagerConfig {
     pub auto_compact_oplog_threshold: usize,
     /// Automatic compaction threshold by `.rswal` byte length (`0` disables byte-size trigger).
     pub auto_compact_wal_bytes: u64,
+    /// Canonical room timezone offset in minutes relative to UTC (`-720..=840`; default `0` = UTC).
+    pub room_timezone_offset_minutes: i32,
 }
 
 impl Default for RoomManagerConfig {
@@ -247,6 +249,7 @@ impl Default for RoomManagerConfig {
             storage_limits: StorageLimits::default(),
             auto_compact_oplog_threshold: DEFAULT_AUTO_COMPACT_OPLOG_THRESHOLD,
             auto_compact_wal_bytes: DEFAULT_AUTO_COMPACT_WAL_BYTES,
+            room_timezone_offset_minutes: 0,
         }
     }
 }
@@ -260,6 +263,7 @@ pub struct RoomInfoSnapshot {
     pub oplog_len: usize,
     pub wal_bytes: u64,
     pub dirty_since_save: bool,
+    pub room_timezone_offset_minutes: i32,
 }
 
 struct LivePeerEntry {
@@ -364,6 +368,7 @@ struct RoomState {
     max_frame_bytes: usize,
     auto_compact_oplog_threshold: usize,
     auto_compact_wal_bytes: u64,
+    room_timezone_offset_minutes: i32,
     compaction_consecutive_failures: u32,
     compaction_retry_after_ms: u64,
     compaction_attempt_count: u64,
@@ -387,6 +392,7 @@ struct RoomOpenParams {
     storage_limits: StorageLimits,
     auto_compact_oplog_threshold: usize,
     auto_compact_wal_bytes: u64,
+    room_timezone_offset_minutes: i32,
     fixed_target_xlsx: bool,
     create_if_missing: bool,
     now_ms: u64,
@@ -405,6 +411,7 @@ impl RoomState {
             mut storage_limits,
             auto_compact_oplog_threshold,
             auto_compact_wal_bytes,
+            room_timezone_offset_minutes,
             fixed_target_xlsx,
             create_if_missing,
             now_ms,
@@ -548,6 +555,7 @@ impl RoomState {
             max_frame_bytes,
             auto_compact_oplog_threshold,
             auto_compact_wal_bytes,
+            room_timezone_offset_minutes,
             compaction_consecutive_failures: 0,
             compaction_retry_after_ms: 0,
             compaction_attempt_count: 0,
@@ -741,6 +749,13 @@ impl RoomState {
     }
 
     fn build_export_workbook(&self) -> (Workbook, MapFormulaSource) {
+        self.build_export_workbook_at(None)
+    }
+
+    fn build_export_workbook_at(
+        &self,
+        now_ms_override: Option<u64>,
+    ) -> (Workbook, MapFormulaSource) {
         let mut export_wb = self.wb.clone();
         restore_xf0_style_in_export_workbook(&mut export_wb);
         // Clear any stale `FormulaId`s on `export_wb` BEFORE binding so unparseable formulas can
@@ -822,12 +837,14 @@ impl RoomState {
             }
         }
 
-        // Bind and evaluate formulas on `export_wb` (canonical UTC `tz_offset_minutes = 0`) so
-        // Web/WASM CRDT formulas (`value = Empty` + `formula = "\x1fRSF1:..."`) export both valid
-        // OpenXML `<f>` expressions (`_xlfn.` + `XLDAPR` `spill_ref`) AND accurate cached `<v>`
-        // results, while evaluating mixed external formulas against `xl/externalLinks/` caches
-        // and preserving pre-existing cached `<v>` values on unparseable/uncached formulas.
+        // Bind and evaluate formulas on `export_wb` using the room's configured timezone offset
+        // (`0` = UTC by default, or operator-configured `--timezone`) so Web/WASM CRDT formulas
+        // export both valid OpenXML `<f>` expressions and cached `<v>` matching every peer.
         let mut calc = CalcGraph::with_culture(NumberCulture::EN_US);
+        calc.set_timezone_offset_minutes(self.room_timezone_offset_minutes);
+        if let Some(ms) = now_ms_override {
+            calc.set_clock_unix_ms(ms as f64);
+        }
         let ext_cache = parse_external_link_cache(&export_wb);
         if !ext_cache.is_empty() {
             calc.set_sheet_resolver(Some(Arc::new(ServerExternalLinkResolver(ext_cache))));
@@ -2361,6 +2378,7 @@ impl RoomHandle {
             oplog_len: guard.replica.oplog_len(),
             wal_bytes: guard.wal_current_len(),
             dirty_since_save: guard.dirty_since_save,
+            room_timezone_offset_minutes: guard.room_timezone_offset_minutes,
         }
     }
 
@@ -2419,10 +2437,19 @@ impl RoomHandle {
     /// Serializes the room's current converged [`Workbook`] into OpenXML `.xlsx` bytes on Tokio's
     /// blocking pool without holding the room mutex across ZIP compression.
     pub async fn export_xlsx_bytes(&self) -> Result<Vec<u8>, ServerError> {
+        self.export_xlsx_bytes_at_unix_ms(None).await
+    }
+
+    /// Serializes the room's current converged [`Workbook`] into OpenXML `.xlsx` bytes,
+    /// optionally evaluating volatile date/time functions at an explicit Unix timestamp (`ms`).
+    pub async fn export_xlsx_bytes_at_unix_ms(
+        &self,
+        now_ms_override: Option<u64>,
+    ) -> Result<Vec<u8>, ServerError> {
         let (export_wb, formula_src, xf0_override) = {
             let guard = self.inner.lock().await;
             self.touch_activity(unix_now_ms());
-            let (wb, src) = guard.build_export_workbook();
+            let (wb, src) = guard.build_export_workbook_at(now_ms_override);
             let xf0 = guard.replica.default_style().cloned();
             (wb, src, xf0)
         };
@@ -2514,6 +2541,7 @@ impl RoomHandle {
                 color_slot,
                 missing_delta,
                 active_peers,
+                room_timezone_offset_minutes: guard.room_timezone_offset_minutes as i16,
             };
             let welcome_bytes = encode_rsws_frame_with_options(
                 &RswsFrame::ServerWelcome(welcome_frame.clone()),
@@ -3029,6 +3057,7 @@ impl RoomManager {
         if let Some(ref fixed) = config.fixed_room {
             validate_room_id(&fixed.room_id)?;
         }
+        crate::validate_timezone_offset_minutes(config.room_timezone_offset_minutes)?;
         Ok(())
     }
 
@@ -3051,6 +3080,7 @@ impl RoomManager {
                 storage_limits: config.storage_limits,
                 auto_compact_oplog_threshold: config.auto_compact_oplog_threshold,
                 auto_compact_wal_bytes: config.auto_compact_wal_bytes,
+                room_timezone_offset_minutes: config.room_timezone_offset_minutes,
                 fixed_target_xlsx: true,
                 create_if_missing: true,
                 now_ms,
@@ -3094,6 +3124,7 @@ impl RoomManager {
                 storage_limits: config.storage_limits,
                 auto_compact_oplog_threshold: config.auto_compact_oplog_threshold,
                 auto_compact_wal_bytes: config.auto_compact_wal_bytes,
+                room_timezone_offset_minutes: config.room_timezone_offset_minutes,
                 fixed_target_xlsx: true,
                 create_if_missing: true,
                 now_ms: unix_now_ms(),
@@ -3420,6 +3451,7 @@ impl RoomManager {
             storage_limits: self.config.storage_limits,
             auto_compact_oplog_threshold: self.config.auto_compact_oplog_threshold,
             auto_compact_wal_bytes: self.config.auto_compact_wal_bytes,
+            room_timezone_offset_minutes: self.config.room_timezone_offset_minutes,
             fixed_target_xlsx: is_fixed_room,
             create_if_missing: effective_create,
             now_ms: unix_now_ms(),
@@ -3496,6 +3528,7 @@ impl RoomManager {
             storage_limits: self.config.storage_limits,
             auto_compact_oplog_threshold: self.config.auto_compact_oplog_threshold,
             auto_compact_wal_bytes: self.config.auto_compact_wal_bytes,
+            room_timezone_offset_minutes: self.config.room_timezone_offset_minutes,
             fixed_target_xlsx: is_fixed_room,
             create_if_missing: is_fixed_room || self.config.auto_create_rooms,
             now_ms: unix_now_ms(),
@@ -3821,6 +3854,7 @@ mod tests {
             storage_limits: StorageLimits::default(),
             auto_compact_oplog_threshold: 10_000,
             auto_compact_wal_bytes: 64 * 1024 * 1024,
+            room_timezone_offset_minutes: 0,
             fixed_target_xlsx: false,
             create_if_missing: true,
             now_ms: 1_700_000_000_000,
@@ -3974,6 +4008,7 @@ mod tests {
             storage_limits: StorageLimits::default(),
             auto_compact_oplog_threshold: 10_000,
             auto_compact_wal_bytes: 64 * 1024 * 1024,
+            room_timezone_offset_minutes: 0,
             fixed_target_xlsx: false,
             create_if_missing: true,
             now_ms: 1_700_000_000_000,

@@ -122,6 +122,7 @@ export interface SyncAdapterCallbacks {
     readonly colorSlot: number;
     readonly missingDelta?: Uint8Array;
     readonly activePeers: readonly SyncPeerPresence[];
+    readonly roomTimezoneOffsetMinutes?: number;
   }): void;
   onDelta?(envelope: SyncDeltaEnvelope): void;
   onPresence?(peers: readonly SyncPeerPresence[]): void;

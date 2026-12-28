@@ -987,7 +987,12 @@ export interface SheetBackend {
    * gave this user. `workbook` is the room's answer to an empty state vector; `null` keeps the
    * current workbook.
    */
-  collabJoin(peerId: number, workbook: Uint8Array | null, nowMs?: number): void;
+  collabJoin(
+    peerId: number,
+    workbook: Uint8Array | null,
+    nowMs?: number,
+    roomTimezoneOffsetMinutes?: number,
+  ): void;
   collabLeave(): void;
 
   /** Calls `listener` after every change to the workbook, whoever made it. */
@@ -1857,6 +1862,7 @@ export interface WasmWorkbookEngineStatic {
     peerId: number,
     delta: Uint8Array,
     nowMs: number,
+    roomTimezoneOffsetMinutes?: number,
   ): WasmWorkbookEngineInstance;
 }
 
@@ -2082,6 +2088,7 @@ export class WasmBackendAdapter implements SheetBackend {
   private contentVersion = 0;
   private overlayVersion = 0;
   private inRoom = false;
+  private roomTimezoneOffsetMinutes = 0;
   readonly subscribeEdits = reportEdits(this);
 
   constructor(options: WasmBackendAdapterOptions = {}) {
@@ -2190,7 +2197,7 @@ export class WasmBackendAdapter implements SheetBackend {
   }
 
   private resolveEffectiveTimezoneOffsetMinutes(): number {
-    if (this.inRoom) return 0;
+    if (this.inRoom) return this.roomTimezoneOffsetMinutes;
     const raw = Math.trunc(this.timezoneOffsetProvider());
     if (!Number.isFinite(raw)) return 0;
     const clamped = Math.max(-720, Math.min(840, raw));
@@ -2925,13 +2932,28 @@ export class WasmBackendAdapter implements SheetBackend {
     return this.inRoom ? this.requireEngine().collab_state_vector() : new Uint8Array(0);
   }
 
-  collabJoin(peerId: number, workbook: Uint8Array | null, nowMs = Date.now()): void {
+  collabJoin(
+    peerId: number,
+    workbook: Uint8Array | null,
+    nowMs = Date.now(),
+    roomTimezoneOffsetMinutes = 0,
+  ): void {
     const engine = this.requireEngine();
-    // Canonical room timezone is UTC (0) so peers across timezones never diverge on TODAY()/NOW().
+    const rawTz = Math.trunc(roomTimezoneOffsetMinutes);
+    const clampedTz = Number.isFinite(rawTz) ? Math.max(-720, Math.min(840, rawTz)) : 0;
+    this.roomTimezoneOffsetMinutes = clampedTz === 0 ? 0 : clampedTz;
     this.inRoom = true;
     if (workbook) {
       const { WorkbookEngine } = this.binding!;
-      this.adoptEngine(WorkbookEngine.join_room(this.localeId, peerId, workbook, nowMs));
+      this.adoptEngine(
+        WorkbookEngine.join_room(
+          this.localeId,
+          peerId,
+          workbook,
+          nowMs,
+          this.roomTimezoneOffsetMinutes,
+        ),
+      );
     } else {
       engine.set_collab_peer_id(peerId);
       this.syncEngineTimezone(engine, nowMs, true);
@@ -2941,6 +2963,7 @@ export class WasmBackendAdapter implements SheetBackend {
   collabLeave(): void {
     if (!this.inRoom) return;
     this.inRoom = false;
+    this.roomTimezoneOffsetMinutes = 0;
     if (this.engine) {
       this.syncEngineTimezone(this.engine, this.clockProvider(), true);
     }
@@ -4308,9 +4331,17 @@ export class RemoteHostBackendAdapter implements SheetBackend {
     });
     return this.fallback.collabImportDelta(delta, nowMs);
   }
-  collabJoin(peerId: number, workbook: Uint8Array | null, nowMs = Date.now()): void {
-    this.transport.postCommand({ cmd: 'collab_join', payload: { peerId, nowMs } });
-    this.fallback.collabJoin(peerId, workbook, nowMs);
+  collabJoin(
+    peerId: number,
+    workbook: Uint8Array | null,
+    nowMs = Date.now(),
+    roomTimezoneOffsetMinutes = 0,
+  ): void {
+    this.transport.postCommand({
+      cmd: 'collab_join',
+      payload: { peerId, nowMs, roomTimezoneOffsetMinutes },
+    });
+    this.fallback.collabJoin(peerId, workbook, nowMs, roomTimezoneOffsetMinutes);
   }
   collabLeave(): void {
     this.transport.postCommand({ cmd: 'collab_leave', payload: {} });
@@ -6444,7 +6475,12 @@ export class StandaloneLightBackend implements SheetBackend {
     return utf8Encoder.encode(JSON.stringify(missing));
   }
 
-  collabJoin(_peerId: number, workbook: Uint8Array | null, nowMs = Date.now()): void {
+  collabJoin(
+    _peerId: number,
+    workbook: Uint8Array | null,
+    nowMs = Date.now(),
+    _roomTimezoneOffsetMinutes = 0,
+  ): void {
     if (workbook) this.collabImportDelta(workbook, nowMs);
     this.contentVersion++;
   }

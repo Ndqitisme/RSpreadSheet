@@ -9261,3 +9261,109 @@ test('rejected collaboration edits show distinct localized save-copy guidance an
     dom.restore();
   }
 });
+
+test('WasmBackendAdapter adopts room timezone from SERVER_WELCOME and restores local timezone on collabLeave', async () => {
+  const FIXED_UNIX_MS = Date.UTC(2026, 11, 27, 23, 30, 0); // 2026-12-27T23:30:00Z
+  const localTz = -300; // Host machine is in UTC-5 (2026-12-27 18:30)
+
+  const makeMockEngine = () => {
+    let tz = 0;
+    let clock = FIXED_UNIX_MS;
+    return {
+      get tz() {
+        return tz;
+      },
+      set_timezone_offset_minutes(v) {
+        tz = v;
+      },
+      get_timezone_offset_minutes() {
+        return tz;
+      },
+      set_clock_unix_ms(ms) {
+        clock = ms;
+      },
+      set_locale() {},
+      set_table_mode() {},
+      set_theme_tokens() {},
+      set_cell_coord_tags() {},
+      set_selection() {},
+      set_peers() {},
+      set_collab_peer_id() {},
+      sheet_names() {
+        return ['Sheet1'];
+      },
+      sheet_tab_colors() {
+        return new Uint32Array([0]);
+      },
+      sheet_hidden_flags() {
+        return new Uint8Array([0]);
+      },
+      sheet_ids() {
+        return new Uint32Array([1]);
+      },
+      active_sheet() {
+        return 0;
+      },
+      used_bounds() {
+        return new Uint32Array([0, 0, 0, 0]);
+      },
+      sheet_metrics() {
+        return new Float64Array([100, 26, 22, 100, 44, 24, 0, 0, 0, 0, 2600, 2200]);
+      },
+      set_grid_dimensions() {},
+      ensure_grid() {},
+      set_active_sheet() {},
+      recalculate() {
+        return 1;
+      },
+      collab_state_vector() {
+        return new Uint8Array(0);
+      },
+      collab_apply_remote_delta() {
+        return true;
+      },
+      free() {},
+    };
+  };
+
+  let lastEngine = makeMockEngine();
+  const fakeModule = {
+    WorkbookEngine: class {
+      constructor() {
+        lastEngine = makeMockEngine();
+        return lastEngine;
+      }
+      static join_room(_loc, _peer, _delta, _now) {
+        lastEngine = makeMockEngine();
+        return lastEngine;
+      }
+    },
+    memory: new WebAssembly.Memory({ initial: 1 }),
+  };
+
+  const backend = new WasmBackendAdapter({
+    localeId: 'en-US',
+    clockUnixMs: () => FIXED_UNIX_MS,
+    timezoneOffsetMinutes: () => localTz,
+    wasmModule: fakeModule,
+  });
+  await backend.whenReady();
+  assert.equal(lastEngine.tz, -300, 'standalone workbook starts in host local timezone (-300)');
+  assert.equal(backend.getTimezoneOffsetMinutes(), -300);
+
+  // Joining a room configured with UTC+7 (+420) applies +420 even though host is UTC-5
+  backend.collabJoin(1, null, FIXED_UNIX_MS, 420);
+  assert.equal(lastEngine.tz, 420, 'collab room must apply server room timezone (+420)');
+  assert.equal(backend.getTimezoneOffsetMinutes(), 420);
+
+  // Leaving the room restores the host local timezone (-300)
+  backend.collabLeave();
+  assert.equal(lastEngine.tz, -300, 'leaving collab room must restore host local timezone (-300)');
+  assert.equal(backend.getTimezoneOffsetMinutes(), -300);
+
+  // Default room (omitted offset) uses UTC (0)
+  backend.collabJoin(2, null, FIXED_UNIX_MS);
+  assert.equal(lastEngine.tz, 0, 'default collab room without explicit offset uses UTC (0)');
+
+  backend.dispose();
+});

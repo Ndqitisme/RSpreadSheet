@@ -1431,6 +1431,31 @@ impl IpcRouter {
 
                 let session_wal_dir = self.docs.alloc_unique_lan_session_dir(&room_id, tab_id);
 
+                let room_timezone_offset_minutes = match req.params.get("timezoneOffsetMinutes") {
+                    None | Some(Value::Null) => 0,
+                    Some(v) => {
+                        let Some(raw) = v.as_i64().and_then(|n| i32::try_from(n).ok()) else {
+                            return IpcDispatchOutcome::respond(IpcResponse::err(
+                                rid,
+                                "INVALID_PARAM",
+                                "timezoneOffsetMinutes must be an integer in -720..=840",
+                                false,
+                            ));
+                        };
+                        match rspreadsheet_server::validate_timezone_offset_minutes(raw) {
+                            Ok(valid) => valid,
+                            Err(err) => {
+                                return IpcDispatchOutcome::respond(IpcResponse::err(
+                                    rid,
+                                    "INVALID_PARAM",
+                                    err.to_string(),
+                                    false,
+                                ));
+                            }
+                        }
+                    }
+                };
+
                 let opts = LanShareStartOptions {
                     bind_addr: SocketAddr::new(bind_ip, port),
                     data_dir: session_wal_dir,
@@ -1440,6 +1465,7 @@ impl IpcRouter {
                     initial_formulas: formulas,
                     static_dir: self.static_ui_dir.clone(),
                     save_interval_secs: 30,
+                    room_timezone_offset_minutes,
                 };
 
                 match self

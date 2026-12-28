@@ -36,6 +36,22 @@ pub const MAX_RSWS_FRAME_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum valid peer presence color slot index (`0..=11`, 12 slots total).
 pub const MAX_COLOR_SLOT: u8 = 11;
 
+/// Minimum allowed collaboration room timezone offset in minutes (`-12:00` = `-720`).
+pub const MIN_ROOM_TIMEZONE_OFFSET_MINUTES: i16 = -720;
+
+/// Maximum allowed collaboration room timezone offset in minutes (`+14:00` = `+840`).
+pub const MAX_ROOM_TIMEZONE_OFFSET_MINUTES: i16 = 840;
+
+/// Extended `SERVER_WELCOME` wire tag (`0x08`) carrying upfront `flags: u8` and optional
+/// room timezone offset (`i16` LE minutes), keeping `0x02` byte-identical for UTC rooms.
+pub const SERVER_WELCOME_EXT_TAG: u8 = 0x08;
+
+/// `SERVER_WELCOME` extended frame bit flags (`0x01`).
+pub mod server_welcome_ext_flags {
+    pub const HAS_TIMEZONE_OFFSET: u8 = 0x01;
+    pub const MASK: u8 = HAS_TIMEZONE_OFFSET;
+}
+
 /// JavaScript `Number.MAX_SAFE_INTEGER` (`2^53 - 1` = `9,007,199,254,740,991`), enforced on
 /// `client_seq`, `server_timestamp_ms`, and `acked_client_seq` for 100% JS interoperability.
 pub const JS_MAX_SAFE_INTEGER: u64 = (1u64 << 53) - 1;
@@ -345,6 +361,8 @@ pub struct ServerWelcomeFrame {
     pub color_slot: u8,
     pub missing_delta: Vec<u8>,
     pub active_peers: Vec<RswsPeerPresence>,
+    /// Canonical room timezone offset in minutes relative to UTC (`-720..=840`; `0` = UTC).
+    pub room_timezone_offset_minutes: i16,
 }
 
 /// `0x03 OP_DELTA` frame.
@@ -466,6 +484,8 @@ pub fn decode_rsws_frame_with_options(
     let tag = reader.read_u8()?;
     let frame = if tag == ERROR_FRAME_ATTRIBUTED_TAG {
         RswsFrame::Error(decode_attributed_error_frame(&mut reader)?)
+    } else if tag == SERVER_WELCOME_EXT_TAG {
+        RswsFrame::ServerWelcome(decode_server_welcome_ext(&mut reader)?)
     } else {
         let Some(frame_type) = RswsFrameType::from_tag(tag) else {
             return Err(RswsProtocolError::new(
@@ -581,6 +601,19 @@ fn encode_server_welcome(
             ),
         ));
     }
+    if !(MIN_ROOM_TIMEZONE_OFFSET_MINUTES..=MAX_ROOM_TIMEZONE_OFFSET_MINUTES)
+        .contains(&frame.room_timezone_offset_minutes)
+    {
+        return Err(RswsProtocolError::new(
+            RswsErrorKind::InvalidField,
+            format!(
+                "Field \"roomTimezoneOffsetMinutes\" must be in {}..={}, got {}.",
+                MIN_ROOM_TIMEZONE_OFFSET_MINUTES,
+                MAX_ROOM_TIMEZONE_OFFSET_MINUTES,
+                frame.room_timezone_offset_minutes
+            ),
+        ));
+    }
     let Ok(peer_count_u16) = u16::try_from(frame.active_peers.len()) else {
         return Err(RswsProtocolError::new(
             RswsErrorKind::InvalidField,
@@ -600,14 +633,27 @@ fn encode_server_welcome(
         prepared_peers.push(prep);
     }
 
-    let mut total = 1usize + 4 + 1 + 4;
+    let has_non_utc_tz = frame.room_timezone_offset_minutes != 0;
+    let mut total = if has_non_utc_tz {
+        1usize + 1 + 4 + 1 + 4
+    } else {
+        1usize + 4 + 1 + 4
+    };
     total = checked_add_frame_size(total, frame.missing_delta.len(), max_bytes)?;
     total = checked_add_frame_size(total, 2, max_bytes)?;
     total = checked_add_frame_size(total, peers_byte_len, max_bytes)?;
+    if has_non_utc_tz {
+        total = checked_add_frame_size(total, 2, max_bytes)?;
+    }
     assert_frame_limit(total, max_bytes)?;
 
     let mut writer = BinaryWriter::with_capacity(total);
-    writer.write_u8(RswsFrameType::ServerWelcome.tag());
+    if has_non_utc_tz {
+        writer.write_u8(SERVER_WELCOME_EXT_TAG);
+        writer.write_u8(server_welcome_ext_flags::HAS_TIMEZONE_OFFSET);
+    } else {
+        writer.write_u8(RswsFrameType::ServerWelcome.tag());
+    }
     writer.write_u32(frame.assigned_peer_id);
     writer.write_u8(frame.color_slot);
     writer.write_u32(delta_len_u32);
@@ -615,6 +661,9 @@ fn encode_server_welcome(
     writer.write_u16(peer_count_u16);
     for prep in &prepared_peers {
         write_presence_record(&mut writer, prep);
+    }
+    if has_non_utc_tz {
+        writer.write_u16(frame.room_timezone_offset_minutes as u16);
     }
     debug_assert_eq!(writer.buf.len(), total);
     Ok(writer.buf)
@@ -828,7 +877,36 @@ fn decode_server_welcome(
         color_slot,
         missing_delta,
         active_peers,
+        room_timezone_offset_minutes: 0,
     })
+}
+
+fn decode_server_welcome_ext(
+    reader: &mut BinaryReader<'_>,
+) -> Result<ServerWelcomeFrame, RswsProtocolError> {
+    let flags = reader.read_u8()?;
+    if flags == 0 || (flags & !server_welcome_ext_flags::MASK) != 0 {
+        return Err(RswsProtocolError::new(
+            RswsErrorKind::InvalidField,
+            format!("Invalid extended SERVER_WELCOME flags 0x{flags:02x}."),
+        ));
+    }
+    let mut base = decode_server_welcome(reader)?;
+    if (flags & server_welcome_ext_flags::HAS_TIMEZONE_OFFSET) != 0 {
+        let offset = reader.read_u16()? as i16;
+        if !(MIN_ROOM_TIMEZONE_OFFSET_MINUTES..=MAX_ROOM_TIMEZONE_OFFSET_MINUTES).contains(&offset)
+        {
+            return Err(RswsProtocolError::new(
+                RswsErrorKind::InvalidField,
+                format!(
+                    "SERVER_WELCOME roomTimezoneOffsetMinutes {offset} out of range {}..={}.",
+                    MIN_ROOM_TIMEZONE_OFFSET_MINUTES, MAX_ROOM_TIMEZONE_OFFSET_MINUTES
+                ),
+            ));
+        }
+        base.room_timezone_offset_minutes = offset;
+    }
+    Ok(base)
 }
 
 fn decode_op_delta(reader: &mut BinaryReader<'_>) -> Result<OpDeltaFrame, RswsProtocolError> {

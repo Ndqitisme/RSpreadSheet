@@ -31,6 +31,8 @@ export interface RSpreadsheetServerOptions {
   readonly staticDir?: string;
   /** Periodic atomic `.xlsx` save interval in seconds (`--save-interval-secs`, `0` = on exit). */
   readonly saveIntervalSecs?: number;
+  /** Room timezone for TODAY()/NOW() (`--timezone`, e.g. `"UTC"`, `"+07:00"`, or minutes `-720..840`). */
+  readonly timezone?: string | number;
   /** Additional trusted browser WebSocket origins (`--allowed-origin`, exact `http(s)://host[:port]`, no `*`). */
   readonly allowedOrigins?: readonly string[];
   /** Explicit path to the `rspreadsheet-server` executable (overrides auto-resolution). */
@@ -66,8 +68,91 @@ export const SERVER_ENV_VARS = {
   HMAC_SECRET: 'RSPREADSHEET_HMAC_SECRET',
   STATIC_DIR: 'RSPREADSHEET_STATIC_DIR',
   SAVE_INTERVAL_SECS: 'RSPREADSHEET_SAVE_INTERVAL_SECS',
+  TIMEZONE: 'RSPREADSHEET_TIMEZONE',
   ALLOWED_ORIGINS: 'RSPREADSHEET_ALLOWED_ORIGINS',
 } as const;
+
+const MIN_TIMEZONE_OFFSET_MINUTES = -720;
+const MAX_TIMEZONE_OFFSET_MINUTES = 840;
+
+/**
+ * Parses a room timezone specification (`"UTC"`, `"+07:00"`, `"UTC+7"`, or integer minutes `-720..840`)
+ * into a validated offset in minutes relative to UTC.
+ */
+export function parseTimezoneOffsetMinutes(raw: string | number): number {
+  if (typeof raw === 'number') {
+    if (
+      !Number.isInteger(raw) ||
+      raw < MIN_TIMEZONE_OFFSET_MINUTES ||
+      raw > MAX_TIMEZONE_OFFSET_MINUTES
+    ) {
+      throw new RangeError(
+        `Invalid timezone offset ${String(raw)}: expected integer minutes in ${MIN_TIMEZONE_OFFSET_MINUTES}..${MAX_TIMEZONE_OFFSET_MINUTES}.`,
+      );
+    }
+    return raw === 0 ? 0 : raw;
+  }
+  if (typeof raw !== 'string') {
+    throw new RangeError('Invalid timezone: expected a string (e.g. "UTC", "+07:00") or integer minutes.');
+  }
+  if (raw.includes('\0') || raw.includes('\r') || raw.includes('\n')) {
+    throw new RangeError(`Invalid timezone ${JSON.stringify(raw)}: cannot contain NUL or newline characters.`);
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    throw new RangeError('Invalid timezone: value cannot be empty.');
+  }
+  const upper = trimmed.toUpperCase();
+  if (upper === 'UTC' || upper === 'GMT' || upper === 'Z') {
+    return 0;
+  }
+  const hasPrefix = upper.startsWith('UTC') || upper.startsWith('GMT');
+  const rest = hasPrefix ? upper.slice(3) : upper;
+
+  const colonIdx = rest.indexOf(':');
+  if (colonIdx !== -1) {
+    const m = /^([+-])([0-9]{1,2}):([0-9]{2})$/.exec(rest);
+    if (!m) {
+      throw new RangeError(
+        `Invalid timezone ${JSON.stringify(raw)}: expected ±HH:MM (e.g. "+07:00", "-05:00", "+05:30").`,
+      );
+    }
+    const sign = m[1] === '-' ? -1 : 1;
+    const hours = Number(m[2]);
+    const mins = Number(m[3]);
+    if (mins >= 60) {
+      throw new RangeError(`Invalid timezone ${JSON.stringify(raw)}: minutes must be in 00..59.`);
+    }
+    return parseTimezoneOffsetMinutes(sign * (hours * 60 + mins));
+  }
+
+  if (hasPrefix) {
+    const m = /^([+-])([0-9]{1,2})$/.exec(rest);
+    if (!m) {
+      throw new RangeError(`Invalid timezone ${JSON.stringify(raw)}: expected UTC±H or UTC±HH:MM.`);
+    }
+    const sign = m[1] === '-' ? -1 : 1;
+    return parseTimezoneOffsetMinutes(sign * Number(m[2]) * 60);
+  }
+
+  if (!/^[+-]?[0-9]+$/.test(rest)) {
+    throw new RangeError(
+      `Invalid timezone ${JSON.stringify(raw)}: expected UTC, ±HH:MM (e.g. "+07:00"), or integer minutes (-720..840).`,
+    );
+  }
+  return parseTimezoneOffsetMinutes(Number(rest));
+}
+
+/** Formats a validated room timezone offset in minutes into `"UTC"` or `"±HH:MM"`. */
+export function formatTimezoneOffset(offsetMinutes: number): string {
+  const valid = parseTimezoneOffsetMinutes(offsetMinutes);
+  if (valid === 0) return 'UTC';
+  const sign = valid > 0 ? '+' : '-';
+  const abs = Math.abs(valid);
+  const hours = String(Math.floor(abs / 60)).padStart(2, '0');
+  const mins = String(abs % 60).padStart(2, '0');
+  return `${sign}${hours}:${mins}`;
+}
 
 const ROOM_ID_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
 const SIX_DIGIT_PIN_PATTERN = /^[0-9]{6}$/;
@@ -304,6 +389,10 @@ export function validateServerOptions(options: RSpreadsheetServerOptions): void 
     }
   }
 
+  if (options.timezone !== undefined) {
+    parseTimezoneOffsetMinutes(options.timezone);
+  }
+
   if (options.allowedOrigins !== undefined) {
     if (!Array.isArray(options.allowedOrigins)) {
       throw new RangeError('Invalid allowedOrigins: expected an array of origin strings.');
@@ -420,6 +509,9 @@ export function buildServerArgs(options: RSpreadsheetServerOptions = {}): string
   }
   if (options.saveIntervalSecs !== undefined) {
     args.push('--save-interval-secs', String(options.saveIntervalSecs));
+  }
+  if (options.timezone !== undefined) {
+    args.push('--timezone', formatTimezoneOffset(parseTimezoneOffsetMinutes(options.timezone)));
   }
   if (options.allowedOrigins !== undefined) {
     for (const origin of options.allowedOrigins) {

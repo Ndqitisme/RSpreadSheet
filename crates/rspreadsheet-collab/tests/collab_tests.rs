@@ -954,8 +954,20 @@ fn rsws_v1_matches_typescript_golden_wire_vectors_byte_for_byte() {
                     },
                     RswsPeerPresence::new(8, "Viewer", 5, SheetId(0)),
                 ],
+                room_timezone_offset_minutes: 0,
             }),
             "02040302010b0500000052534f50010200030700000000020012005472e1baa76e2048e1bbaf75204ce1bb9963000400000f0000000a00000001000000140000000500000000080000000500000600566965776572",
+        ),
+        (
+            "welcome_tz_plus7",
+            RswsFrame::ServerWelcome(ServerWelcomeFrame {
+                assigned_peer_id: 9,
+                color_slot: 2,
+                missing_delta: vec![1, 2],
+                active_peers: Vec::new(),
+                room_timezone_offset_minutes: 420,
+            }),
+            "080109000000020200000001020000a401",
         ),
         (
             "op_delta_full",
@@ -1301,6 +1313,7 @@ fn rsws_v1_enforces_16_mib_hard_ceiling_and_rejects_reserved_flags_and_corrupted
         color_slot: 0,
         missing_delta: Vec::new(),
         active_peers: Vec::new(),
+        room_timezone_offset_minutes: 0,
     }))
     .unwrap();
     bad_color[5] = 12;

@@ -62,6 +62,134 @@ pub use ws::{
 /// preserving graceful-shutdown atomic save).
 pub const DEFAULT_SAVE_INTERVAL_SECS: u64 = 30;
 
+/// Minimum allowed collaboration room timezone offset in minutes (`-12:00` = `-720`).
+pub const MIN_ROOM_TIMEZONE_OFFSET_MINUTES: i32 = -720;
+
+/// Maximum allowed collaboration room timezone offset in minutes (`+14:00` = `+840`).
+pub const MAX_ROOM_TIMEZONE_OFFSET_MINUTES: i32 = 840;
+
+/// Validates a room timezone offset in minutes (`-720..=840`).
+pub fn validate_timezone_offset_minutes(offset_minutes: i32) -> Result<i32, ServerError> {
+    if !(MIN_ROOM_TIMEZONE_OFFSET_MINUTES..=MAX_ROOM_TIMEZONE_OFFSET_MINUTES)
+        .contains(&offset_minutes)
+    {
+        return Err(ServerError::InvalidConfig(format!(
+            "room timezone offset {offset_minutes} minutes is out of range ({MIN_ROOM_TIMEZONE_OFFSET_MINUTES}..={MAX_ROOM_TIMEZONE_OFFSET_MINUTES}, i.e. -12:00..=+14:00)"
+        )));
+    }
+    Ok(offset_minutes)
+}
+
+/// Parses a room timezone specification into an offset in minutes relative to UTC (`-720..=840`).
+///
+/// Accepts:
+/// - `"UTC"`, `"GMT"`, `"Z"` -> `0`
+/// - `±HH:MM`, `UTC±HH:MM`, `GMT±HH:MM` (e.g. `"+07:00"`, `"-05:00"`, `"UTC+05:30"`)
+/// - `UTC±H` / `GMT±H` (e.g. `"UTC+7"`, `"GMT-5"`)
+/// - Plain integer minutes (e.g. `"0"`, `"420"`, `"+420"`, `"-300"`)
+pub fn parse_timezone_offset_minutes(raw: &str) -> Result<i32, ServerError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ServerError::InvalidConfig(
+            "timezone cannot be empty; expected UTC, ±HH:MM (e.g. +07:00), or minutes (-720..=840)"
+                .to_string(),
+        ));
+    }
+
+    let upper = trimmed.to_ascii_uppercase();
+    if upper == "UTC" || upper == "GMT" || upper == "Z" {
+        return Ok(0);
+    }
+
+    let (had_utc_prefix, rest) = if let Some(r) = upper.strip_prefix("UTC") {
+        (true, r)
+    } else if let Some(r) = upper.strip_prefix("GMT") {
+        (true, r)
+    } else {
+        (false, upper.as_str())
+    };
+
+    if let Some((h_part, m_part)) = rest.split_once(':') {
+        let sign: i32 = if h_part.starts_with('+') {
+            1
+        } else if h_part.starts_with('-') {
+            -1
+        } else {
+            return Err(ServerError::InvalidConfig(format!(
+                "invalid timezone {raw:?}: HH:MM offset must start with '+' or '-' (e.g. +07:00)"
+            )));
+        };
+        let h_digits = &h_part[1..];
+        if h_digits.is_empty()
+            || h_digits.len() > 2
+            || !h_digits.bytes().all(|b| b.is_ascii_digit())
+            || m_part.len() != 2
+            || !m_part.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(ServerError::InvalidConfig(format!(
+                "invalid timezone {raw:?}: expected ±HH:MM (e.g. +07:00, -05:00, +05:30)"
+            )));
+        }
+        let hours: i32 = h_digits
+            .parse()
+            .map_err(|_| ServerError::InvalidConfig(format!("invalid timezone {raw:?}")))?;
+        let mins: i32 = m_part
+            .parse()
+            .map_err(|_| ServerError::InvalidConfig(format!("invalid timezone {raw:?}")))?;
+        if mins >= 60 {
+            return Err(ServerError::InvalidConfig(format!(
+                "invalid timezone {raw:?}: minutes must be in 00..=59"
+            )));
+        }
+        return validate_timezone_offset_minutes(sign * (hours * 60 + mins));
+    }
+
+    if had_utc_prefix {
+        let sign: i32 = if rest.starts_with('+') {
+            1
+        } else if rest.starts_with('-') {
+            -1
+        } else {
+            return Err(ServerError::InvalidConfig(format!(
+                "invalid timezone {raw:?}: expected UTC, UTC±H, or UTC±HH:MM"
+            )));
+        };
+        let h_digits = &rest[1..];
+        if h_digits.is_empty()
+            || h_digits.len() > 2
+            || !h_digits.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(ServerError::InvalidConfig(format!(
+                "invalid timezone {raw:?}: expected UTC±H or UTC±HH:MM"
+            )));
+        }
+        let hours: i32 = h_digits
+            .parse()
+            .map_err(|_| ServerError::InvalidConfig(format!("invalid timezone {raw:?}")))?;
+        return validate_timezone_offset_minutes(sign * hours * 60);
+    }
+
+    // Plain integer minutes (e.g. "0", "420", "-300", "+420")
+    let minutes: i32 = rest.parse().map_err(|_| {
+        ServerError::InvalidConfig(format!(
+            "invalid timezone {raw:?}: expected UTC, ±HH:MM (e.g. +07:00), or integer minutes (-720..=840)"
+        ))
+    })?;
+    validate_timezone_offset_minutes(minutes)
+}
+
+/// Formats a room timezone offset in minutes into canonical display form (`"UTC"`, `"UTC+07:00"`).
+pub fn format_timezone_offset(offset_minutes: i32) -> String {
+    if offset_minutes == 0 {
+        return "UTC".to_string();
+    }
+    let sign = if offset_minutes > 0 { '+' } else { '-' };
+    let abs = offset_minutes.unsigned_abs();
+    let hours = abs / 60;
+    let mins = abs % 60;
+    format!("UTC{sign}{hours:02}:{mins:02}")
+}
+
 /// Top-level configuration for starting an embeddable or standalone [`CollabServer`].
 #[derive(Clone, Debug)]
 pub struct ServerConfig {

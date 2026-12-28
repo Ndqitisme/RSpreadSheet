@@ -599,7 +599,12 @@ export class RSpreadsheetController {
           this._localPeerId = info.assignedPeerId;
           const workbook = info.missingDelta?.byteLength ? info.missingDelta : null;
           if (!joined) {
-            this._backend.collabJoin(info.assignedPeerId, workbook, Date.now());
+            this._backend.collabJoin(
+              info.assignedPeerId,
+              workbook,
+              Date.now(),
+              info.roomTimezoneOffsetMinutes ?? 0,
+            );
             joined = true;
             sentSv = this._backend.collabStateVector();
             options.onRemoteMutation?.();
