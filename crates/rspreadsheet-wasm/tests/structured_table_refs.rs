@@ -288,3 +288,54 @@ fn unparseable_verbatim_and_downstream_cells_flag_stale_cached_value() {
     assert!(!eng.cell_snapshot(0, 0, 4).contains("\"staleExternalFormula\":true"));
     assert!(!eng.cell_snapshot(0, 0, 5).contains("\"staleExternalFormula\":true"));
 }
+
+#[test]
+fn inserted_rows_and_cols_survive_table_boundary_deletion_in_eval_and_export() {
+    let bytes = build_structured_table_xlsx();
+    let mut eng = WorkbookEngine::load_bytes_native(&bytes, true).unwrap();
+    eng.set_locale("en-US");
+
+    // Insert a row inside Bang1 (visual row 3, right above totals row 4), populate Gia=50,
+    // then delete the original totals row (now visual row 4).
+    eng.insert_rows(0, 3, 1, 1000.0);
+    eng.set_cell_input_native(0, 3, 0, "Nhom", 1100.0).unwrap();
+    eng.set_cell_input_native(0, 3, 1, "4", 1200.0).unwrap();
+    eng.set_cell_input_native(0, 3, 2, "50", 1300.0).unwrap();
+    eng.delete_rows(0, 4, 1, 1400.0);
+
+    // SUM(Bang1[Gia]) at F1 must still include the inserted row (100 + 200 + 50 = 350)!
+    assert_eq!(eng.get_cell_display(0, 0, 5), "350");
+
+    // Insert a column inside Bang1 (visual col 3, before ThanhTien), give it header "PhuPhi" & values,
+    // then delete the original rightmost column (now visual col 4).
+    eng.insert_cols(0, 3, 1, 1500.0);
+    eng.set_cell_input_native(0, 0, 3, "PhuPhi", 1600.0).unwrap();
+    eng.set_cell_input_native(0, 1, 3, "10", 1700.0).unwrap();
+    eng.set_cell_input_native(0, 2, 3, "20", 1800.0).unwrap();
+    eng.set_cell_input_native(0, 3, 3, "30", 1900.0).unwrap();
+    eng.delete_cols(0, 4, 1, 2000.0);
+
+    // Formula referencing the inserted column evaluates cleanly after boundary deletion.
+    eng.set_cell_input_native(0, 0, 7, "=SUM(Bang1[PhuPhi])", 2100.0)
+        .unwrap();
+    assert_eq!(eng.get_cell_display(0, 0, 7), "60");
+
+    // Exported table1.xml preserves both the inserted row and the inserted column!
+    let saved = eng.save_xlsx_native().unwrap();
+    let arch = OpcArchive::read(&saved).unwrap();
+    let table_xml = std::str::from_utf8(arch.get("xl/tables/table1.xml").unwrap()).unwrap();
+    assert!(table_xml.contains("ref=\"A1:D4\""), "{table_xml}");
+    assert!(table_xml.contains("name=\"PhuPhi\""), "{table_xml}");
+}
+
+#[test]
+fn duplicate_sheet_preserves_and_renames_tables_across_feature_modes() {
+    let bytes = build_structured_table_xlsx();
+    let mut eng = WorkbookEngine::load_bytes_native(&bytes, true).unwrap();
+    eng.set_locale("en-US");
+
+    let copy_idx = eng.duplicate_sheet_native(0, 1000.0).unwrap();
+    eng.set_cell_input_native(copy_idx, 0, 7, "=SUM(Bang1_2[Gia])", 1100.0)
+        .unwrap();
+    assert_eq!(eng.get_cell_display(copy_idx, 0, 7), "300");
+}

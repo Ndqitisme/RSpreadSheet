@@ -54,7 +54,7 @@ use crate::xlsx::reader::{
 use crate::xlsx::styles::{ExportDxf, write_styles_xml_with_export_dxfs, write_underline_tag};
 use crate::xlsx::xml_util::{
     attr_local, ensure_ext_lst_namespaces, escape_openxml_xstring, needs_xml_space_preserve,
-    skip_element,
+    read_element_text, skip_element,
 };
 use crate::{FormulaExport, FormulaExportSource, IoError};
 
@@ -3802,12 +3802,20 @@ enum PlannedTableCol {
     },
 }
 
-fn scan_orig_table_column_names(orig_xml: &[u8]) -> Result<Vec<String>, IoError> {
+struct OrigTableMeta {
+    table_id: Option<u32>,
+    table_name: String,
+    col_names: Vec<String>,
+}
+
+fn scan_orig_table_meta(orig_xml: &[u8]) -> Result<OrigTableMeta, IoError> {
     let mut scan = Reader::from_reader(orig_xml);
     scan.config_mut().trim_text(false);
     let mut sbuf = Vec::new();
     let mut in_cols = false;
-    let mut names = Vec::new();
+    let mut table_id: Option<u32> = None;
+    let mut table_name = String::new();
+    let mut col_names = Vec::new();
     loop {
         sbuf.clear();
         match scan
@@ -3815,30 +3823,341 @@ fn scan_orig_table_column_names(orig_xml: &[u8]) -> Result<Vec<String>, IoError>
             .map_err(|e| IoError::Xml(e.to_string()))?
         {
             Event::Start(e) => {
-                if e.local_name().as_ref() == "tableColumns" {
+                let local = e.local_name();
+                if local.as_ref() == "table" && table_id.is_none() {
+                    table_id = attr_local(&e, "id")?.and_then(|s| s.trim().parse::<u32>().ok());
+                    table_name = attr_local(&e, "name")?
+                        .or(attr_local(&e, "displayName")?)
+                        .unwrap_or_default();
+                } else if local.as_ref() == "tableColumns" {
                     in_cols = true;
-                } else if in_cols && e.local_name().as_ref() == "tableColumn" {
-                    names.push(attr_local(&e, "name")?.unwrap_or_default());
+                } else if in_cols && local.as_ref() == "tableColumn" {
+                    col_names.push(attr_local(&e, "name")?.unwrap_or_default());
                 }
             }
-            Event::Empty(e) if in_cols && e.local_name().as_ref() == "tableColumn" => {
-                names.push(attr_local(&e, "name")?.unwrap_or_default());
+            Event::Empty(e) => {
+                let local = e.local_name();
+                if local.as_ref() == "table" && table_id.is_none() {
+                    table_id = attr_local(&e, "id")?.and_then(|s| s.trim().parse::<u32>().ok());
+                    table_name = attr_local(&e, "name")?
+                        .or(attr_local(&e, "displayName")?)
+                        .unwrap_or_default();
+                } else if in_cols && local.as_ref() == "tableColumn" {
+                    col_names.push(attr_local(&e, "name")?.unwrap_or_default());
+                }
             }
             Event::End(e) if e.local_name().as_ref() == "tableColumns" => break,
             Event::Eof => break,
             _ => {}
         }
     }
-    Ok(names)
+    Ok(OrigTableMeta {
+        table_id,
+        table_name,
+        col_names,
+    })
 }
 
-fn rewrite_table_column_name_attr(raw_col: &[u8], new_name: &str) -> Result<Vec<u8>, IoError> {
+fn dedupe_table_col_name(desired: &str, reserved: &[String]) -> String {
+    if !reserved
+        .iter()
+        .any(|existing| excel_names_eq_ignore_case(existing, desired))
+    {
+        return desired.to_string();
+    }
+    let mut suffix = 2u32;
+    loop {
+        let cand = format!("{desired}{suffix}");
+        if !reserved
+            .iter()
+            .any(|existing| excel_names_eq_ignore_case(existing, &cand))
+        {
+            return cand;
+        }
+        suffix = suffix.saturating_add(1);
+    }
+}
+
+fn unescape_table_col_token(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\'' {
+            if let Some(&next) = chars.peek() {
+                if matches!(next, '\'' | '[' | ']' | '#' | '@') {
+                    out.push(next);
+                    chars.next();
+                    continue;
+                }
+            }
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn escape_table_col_token(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 4);
+    for ch in name.chars() {
+        if matches!(ch, '\'' | '[' | ']' | '#' | '@') {
+            out.push('\'');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn col_name_needs_inner_brackets_after_at(name: &str) -> bool {
+    if name.is_empty() {
+        return true;
+    }
+    if let Some(first) = name.chars().next() {
+        if first.is_ascii_digit() || first.is_whitespace() {
+            return true;
+        }
+    }
+    name.chars().any(|ch| {
+        ch.is_whitespace()
+            || matches!(
+                ch,
+                '+' | '-'
+                    | '*'
+                    | '/'
+                    | '^'
+                    | '&'
+                    | '='
+                    | '<'
+                    | '>'
+                    | ','
+                    | ';'
+                    | '('
+                    | ')'
+                    | '{'
+                    | '}'
+                    | '['
+                    | ']'
+                    | '\''
+                    | '#'
+                    | '@'
+                    | ':'
+                    | '!'
+                    | '"'
+                    | '%'
+                    | '~'
+                    | '\\'
+                    | '?'
+                    | '$'
+            )
+    })
+}
+
+fn is_excel_table_ident_char(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '_' | '.' | '\\')
+}
+
+fn find_matching_structured_bracket_end(bytes: &[u8], open_pos: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = open_pos;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' if i + 1 < bytes.len()
+                && matches!(bytes[i + 1], b'\'' | b'[' | b']' | b'#' | b'@') =>
+            {
+                i += 2;
+            }
+            b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(i);
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn lookup_renamed_col<'a>(raw_token: &str, renames: &'a [(String, String)]) -> Option<&'a str> {
+    let unescaped = unescape_table_col_token(raw_token);
+    renames
+        .iter()
+        .find(|(old_nm, _)| excel_names_eq_ignore_case(old_nm, &unescaped))
+        .map(|(_, new_nm)| new_nm.as_str())
+}
+
+/// Rewrites renamed column references of `table_name` inside `<calculatedColumnFormula>` or
+/// `<totalsRowFormula>` in a single pass while leaving string literals and other tables intact.
+fn rewrite_structured_formula_column_names(
+    formula: &str,
+    table_name: &str,
+    renames: &[(String, String)],
+) -> String {
+    if renames.is_empty() || !formula.contains('[') {
+        return formula.to_string();
+    }
+    let bytes = formula.as_bytes();
+    let mut out = String::with_capacity(formula.len() + 16);
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'"' {
+                    i += 1;
+                    if i < bytes.len() && bytes[i] == b'"' {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&formula[start..i]);
+            continue;
+        }
+
+        if bytes[i] == b'[' {
+            let Some(close_pos) = find_matching_structured_bracket_end(bytes, i) else {
+                out.push_str(&formula[i..]);
+                break;
+            };
+
+            // Determine whether this `[` is qualified by a preceding table identifier.
+            let prefix_ident: &str = {
+                let before = &formula[..i];
+                let ident_start = before
+                    .char_indices()
+                    .rev()
+                    .take_while(|&(_, ch)| is_excel_table_ident_char(ch))
+                    .last()
+                    .map(|(idx, _)| idx)
+                    .unwrap_or(i);
+                &formula[ident_start..i]
+            };
+
+            let belongs_to_this_table = prefix_ident.is_empty()
+                || (!table_name.is_empty() && excel_names_eq_ignore_case(prefix_ident, table_name));
+
+            if !belongs_to_this_table {
+                out.push_str(&formula[i..=close_pos]);
+                i = close_pos + 1;
+                continue;
+            }
+
+            let inner = &formula[i + 1..close_pos];
+            // Check if `inner` contains any unescaped nested `[`.
+            let inner_bytes = inner.as_bytes();
+            let mut has_nested = false;
+            let mut scan = 0usize;
+            while scan < inner_bytes.len() {
+                if inner_bytes[scan] == b'\''
+                    && scan + 1 < inner_bytes.len()
+                    && matches!(
+                        inner_bytes[scan + 1],
+                        b'\'' | b'[' | b']' | b'#' | b'@'
+                    )
+                {
+                    scan += 2;
+                    continue;
+                }
+                if inner_bytes[scan] == b'[' {
+                    has_nested = true;
+                    break;
+                }
+                scan += 1;
+            }
+
+            if !has_nested {
+                if let Some(after_at) = inner.strip_prefix('@') {
+                    if !after_at.starts_with('#') {
+                        if let Some(new_nm) = lookup_renamed_col(after_at, renames) {
+                            let esc = escape_table_col_token(new_nm);
+                            if col_name_needs_inner_brackets_after_at(new_nm) {
+                                out.push_str("[@[");
+                                out.push_str(&esc);
+                                out.push_str("]]");
+                            } else {
+                                out.push_str("[@");
+                                out.push_str(&esc);
+                                out.push(']');
+                            }
+                        } else {
+                            out.push_str(&formula[i..=close_pos]);
+                        }
+                    } else {
+                        out.push_str(&formula[i..=close_pos]);
+                    }
+                } else if inner.starts_with('#') {
+                    out.push_str(&formula[i..=close_pos]);
+                } else if let Some(new_nm) = lookup_renamed_col(inner, renames) {
+                    out.push('[');
+                    out.push_str(&escape_table_col_token(new_nm));
+                    out.push(']');
+                } else {
+                    out.push_str(&formula[i..=close_pos]);
+                }
+            } else {
+                // Nested form: `[[#This Row],[Col]]`, `[@[Col]]`, `[[Col1]:[Col2]]`, etc.
+                out.push('[');
+                let mut k = 0usize;
+                while k < inner_bytes.len() {
+                    if inner_bytes[k] == b'[' {
+                        if let Some(sub_close) = find_matching_structured_bracket_end(inner_bytes, k)
+                        {
+                            let sub_body = &inner[k + 1..sub_close];
+                            if sub_body.starts_with('#') {
+                                out.push_str(&inner[k..=sub_close]);
+                            } else if let Some(new_nm) = lookup_renamed_col(sub_body, renames) {
+                                out.push('[');
+                                out.push_str(&escape_table_col_token(new_nm));
+                                out.push(']');
+                            } else {
+                                out.push_str(&inner[k..=sub_close]);
+                            }
+                            k = sub_close + 1;
+                            continue;
+                        }
+                    }
+                    let ch = inner[k..].chars().next().unwrap_or(' ');
+                    out.push(ch);
+                    k += ch.len_utf8();
+                }
+                out.push(']');
+            }
+
+            i = close_pos + 1;
+            continue;
+        }
+
+        let ch = formula[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+fn rewrite_table_column_xml(
+    raw_col: &[u8],
+    new_name: Option<&str>,
+    table_name: &str,
+    col_renames: &[(String, String)],
+) -> Result<Vec<u8>, IoError> {
     let mut reader = Reader::from_reader(raw_col);
     reader.config_mut().trim_text(false);
-    let mut writer = Writer::new(Vec::with_capacity(raw_col.len() + new_name.len() + 16));
+    let mut writer = Writer::new(Vec::with_capacity(
+        raw_col.len() + new_name.map_or(0, str::len) + 32,
+    ));
     let mut buf = Vec::new();
     let mut patched_root = false;
-    let clean_nm = crate::xlsx::xml_util::strip_illegal_xml10_chars(new_name);
+    let clean_nm = new_name.map(crate::xlsx::xml_util::strip_illegal_xml10_chars);
     loop {
         buf.clear();
         let ev = reader
@@ -3847,42 +4166,80 @@ fn rewrite_table_column_name_attr(raw_col: &[u8], new_name: &str) -> Result<Vec<
         match &ev {
             Event::Start(e) if !patched_root && e.local_name().as_ref() == "tableColumn" => {
                 patched_root = true;
-                let mut out = BytesStart::new(e.name().as_ref().to_string());
-                let mut saw_name = false;
-                for attr_res in e.attributes().with_checks(false) {
-                    let attr = attr_res.map_err(|err| IoError::Xml(err.to_string()))?;
-                    if attr.key.local_name().as_ref() == "name" {
-                        out.push_attribute((attr.key.as_ref(), clean_nm.as_ref()));
-                        saw_name = true;
-                    } else {
-                        out.push_attribute((attr.key.as_ref(), attr.value.as_ref()));
+                if let Some(ref clean_nm) = clean_nm {
+                    let mut out = BytesStart::new(e.name().as_ref().to_string());
+                    let mut saw_name = false;
+                    for attr_res in e.attributes().with_checks(false) {
+                        let attr = attr_res.map_err(|err| IoError::Xml(err.to_string()))?;
+                        if attr.key.local_name().as_ref() == "name" {
+                            out.push_attribute((attr.key.as_ref(), clean_nm.as_ref()));
+                            saw_name = true;
+                        } else {
+                            out.push_attribute((attr.key.as_ref(), attr.value.as_ref()));
+                        }
                     }
+                    if !saw_name {
+                        out.push_attribute(("name", clean_nm.as_ref()));
+                    }
+                    writer
+                        .write_event(Event::Start(out))
+                        .map_err(|err| IoError::Xml(err.to_string()))?;
+                } else {
+                    writer
+                        .write_event(ev.borrow())
+                        .map_err(|err| IoError::Xml(err.to_string()))?;
                 }
-                if !saw_name {
-                    out.push_attribute(("name", clean_nm.as_ref()));
-                }
-                writer
-                    .write_event(Event::Start(out))
-                    .map_err(|err| IoError::Xml(err.to_string()))?;
             }
             Event::Empty(e) if !patched_root && e.local_name().as_ref() == "tableColumn" => {
                 patched_root = true;
-                let mut out = BytesStart::new(e.name().as_ref().to_string());
-                let mut saw_name = false;
-                for attr_res in e.attributes().with_checks(false) {
-                    let attr = attr_res.map_err(|err| IoError::Xml(err.to_string()))?;
-                    if attr.key.local_name().as_ref() == "name" {
-                        out.push_attribute((attr.key.as_ref(), clean_nm.as_ref()));
-                        saw_name = true;
-                    } else {
-                        out.push_attribute((attr.key.as_ref(), attr.value.as_ref()));
+                if let Some(ref clean_nm) = clean_nm {
+                    let mut out = BytesStart::new(e.name().as_ref().to_string());
+                    let mut saw_name = false;
+                    for attr_res in e.attributes().with_checks(false) {
+                        let attr = attr_res.map_err(|err| IoError::Xml(err.to_string()))?;
+                        if attr.key.local_name().as_ref() == "name" {
+                            out.push_attribute((attr.key.as_ref(), clean_nm.as_ref()));
+                            saw_name = true;
+                        } else {
+                            out.push_attribute((attr.key.as_ref(), attr.value.as_ref()));
+                        }
                     }
+                    if !saw_name {
+                        out.push_attribute(("name", clean_nm.as_ref()));
+                    }
+                    writer
+                        .write_event(Event::Empty(out))
+                        .map_err(|err| IoError::Xml(err.to_string()))?;
+                } else {
+                    writer
+                        .write_event(ev.borrow())
+                        .map_err(|err| IoError::Xml(err.to_string()))?;
                 }
-                if !saw_name {
-                    out.push_attribute(("name", clean_nm.as_ref()));
-                }
+            }
+            Event::Start(e)
+                if !col_renames.is_empty()
+                    && matches!(
+                        e.local_name().as_ref(),
+                        "calculatedColumnFormula" | "totalsRowFormula"
+                    ) =>
+            {
+                let start_owned = e.to_owned();
+                let end_name = e.name().as_ref().to_string();
+                let raw_formula = read_element_text(&mut reader, &start_owned)?;
+                let rewritten = rewrite_structured_formula_column_names(
+                    &raw_formula,
+                    table_name,
+                    col_renames,
+                );
+                let clean_f = crate::xlsx::xml_util::strip_illegal_xml10_chars(&rewritten);
                 writer
-                    .write_event(Event::Empty(out))
+                    .write_event(Event::Start(start_owned))
+                    .map_err(|err| IoError::Xml(err.to_string()))?;
+                writer
+                    .write_event(Event::Text(BytesText::new(clean_f.as_ref())))
+                    .map_err(|err| IoError::Xml(err.to_string()))?;
+                writer
+                    .write_event(Event::End(BytesEnd::new(end_name)))
                     .map_err(|err| IoError::Xml(err.to_string()))?;
             }
             Event::Eof => break,
@@ -3902,6 +4259,11 @@ fn plan_preserved_table_export(
     anchor: &PreservedTableAnchor,
     orig_table_xml: &[u8],
 ) -> Result<TableExportDecision, IoError> {
+    let orig_meta = scan_orig_table_meta(orig_table_xml)?;
+    let live_table = orig_meta
+        .table_id
+        .and_then(|tid| sh.tables.iter().find(|t| t.id == tid));
+
     // 1. Header row check: if `header_row_count > 0`, the original header row MUST still be alive.
     let header_vr = if anchor.header_row_count > 0 {
         let Some(h_vr) = sh.rows.index_of(anchor.start_row_id) else {
@@ -3912,25 +4274,35 @@ fn plan_preserved_table_export(
         None
     };
 
-    // 2. Resolve surviving `(min_vr, max_vr)` across original table rows (`start_row_id..=end_row_id`).
-    let (min_vr, max_vr) = match (
-        sh.rows.index_of(anchor.start_row_id),
-        sh.rows.index_of(anchor.end_row_id),
-    ) {
-        (Some(r1), Some(r2)) => (r1.min(r2), r1.max(r2)),
-        _ => {
-            let mut lo: Option<u32> = None;
-            let mut hi: Option<u32> = None;
-            for (vr, rid) in sh.rows.iter() {
-                if rid.0 >= anchor.start_row_id.0 && rid.0 <= anchor.end_row_id.0 {
-                    lo = Some(lo.map_or(vr, |cur| cur.min(vr)));
-                    hi = Some(hi.map_or(vr, |cur| cur.max(vr)));
+    // 2. Resolve surviving `(min_vr, max_vr)`, preferring the live projected `TableDef` bounds so
+    //    rows inserted inside the table survive when an original boundary row is deleted.
+    let (min_vr, max_vr) = if let Some((r1, r2)) = live_table.and_then(|tbl| {
+        Some((
+            sh.rows.index_of(tbl.range.start_row)?,
+            sh.rows.index_of(tbl.range.end_row)?,
+        ))
+    }) {
+        (r1.min(r2), r1.max(r2))
+    } else {
+        match (
+            sh.rows.index_of(anchor.start_row_id),
+            sh.rows.index_of(anchor.end_row_id),
+        ) {
+            (Some(r1), Some(r2)) => (r1.min(r2), r1.max(r2)),
+            _ => {
+                let mut lo: Option<u32> = None;
+                let mut hi: Option<u32> = None;
+                for (vr, rid) in sh.rows.iter() {
+                    if rid.0 >= anchor.start_row_id.0 && rid.0 <= anchor.end_row_id.0 {
+                        lo = Some(lo.map_or(vr, |cur| cur.min(vr)));
+                        hi = Some(hi.map_or(vr, |cur| cur.max(vr)));
+                    }
                 }
+                let (Some(r1), Some(r2)) = (lo, hi) else {
+                    return Ok(TableExportDecision::Detach);
+                };
+                (r1, r2)
             }
-            let (Some(r1), Some(r2)) = (lo, hi) else {
-                return Ok(TableExportDecision::Detach);
-            };
-            (r1, r2)
         }
     };
     if let Some(h_vr) = header_vr {
@@ -3939,8 +4311,9 @@ fn plan_preserved_table_export(
         }
     }
 
-    let totals_deleted =
-        anchor.totals_row_count > 0 && sh.rows.index_of(anchor.end_row_id).is_none();
+    let totals_deleted = anchor.totals_row_count > 0
+        && (sh.rows.index_of(anchor.end_row_id).is_none()
+            || live_table.is_some_and(|tbl| tbl.totals_row_count == 0));
     let effective_totals_rows = if totals_deleted {
         0
     } else {
@@ -3960,35 +4333,49 @@ fn plan_preserved_table_export(
         return Ok(TableExportDecision::Detach);
     }
 
-    // 3. Resolve surviving original columns (`start_col_id..=end_col_id`) and inspect any columns
-    //    inside `min_vc..=max_vc`.
+    // 3. Resolve surviving `(left_col, right_col)`, preferring the live `TableDef` bounds so
+    //    columns inserted inside the table survive when an original boundary column is deleted.
     let orig_col_count = (anchor
         .end_col_id
         .0
         .saturating_sub(anchor.start_col_id.0)
         .saturating_add(1)) as usize;
-    let mut min_vc: Option<u32> = None;
-    let mut max_vc: Option<u32> = None;
-    for (vc, cid) in sh.cols.iter() {
-        if cid.0 >= anchor.start_col_id.0 && cid.0 <= anchor.end_col_id.0 {
-            min_vc = Some(min_vc.map_or(vc, |cur| cur.min(vc)));
-            max_vc = Some(max_vc.map_or(vc, |cur| cur.max(vc)));
+    let (left_col, right_col) = if let Some((c1, c2)) = live_table.and_then(|tbl| {
+        Some((
+            sh.cols.index_of(tbl.range.start_col)?,
+            sh.cols.index_of(tbl.range.end_col)?,
+        ))
+    }) {
+        (c1.min(c2), c1.max(c2))
+    } else {
+        let mut min_vc: Option<u32> = None;
+        let mut max_vc: Option<u32> = None;
+        for (vc, cid) in sh.cols.iter() {
+            if cid.0 >= anchor.start_col_id.0 && cid.0 <= anchor.end_col_id.0 {
+                min_vc = Some(min_vc.map_or(vc, |cur| cur.min(vc)));
+                max_vc = Some(max_vc.map_or(vc, |cur| cur.max(vc)));
+            }
         }
-    }
-    let (Some(left_col), Some(right_col)) = (min_vc, max_vc) else {
-        return Ok(TableExportDecision::Detach);
+        let (Some(lc), Some(rc)) = (min_vc, max_vc) else {
+            return Ok(TableExportDecision::Detach);
+        };
+        (lc, rc)
     };
 
-    let orig_col_names = if anchor.header_row_count > 0 {
-        scan_orig_table_column_names(orig_table_xml)?
-    } else {
-        Vec::new()
-    };
-    let mut col_plan: Vec<PlannedTableCol> =
-        Vec::with_capacity((right_col - left_col + 1) as usize);
-    let mut cols_identical_to_orig = ((right_col - left_col + 1) as usize) == orig_col_count;
-    let mut any_header_renamed = false;
-    let mut seen_synced_headers: Vec<String> = Vec::with_capacity((right_col - left_col + 1) as usize);
+    enum RawColSlot {
+        KeepOrig {
+            orig_idx: usize,
+            orig_name: Option<String>,
+            live_hdr: Option<String>,
+        },
+        Inserted {
+            desired_name: String,
+        },
+    }
+
+    let col_span = (right_col - left_col + 1) as usize;
+    let mut raw_slots: Vec<RawColSlot> = Vec::with_capacity(col_span);
+    let mut cols_identical_to_orig = col_span == orig_col_count;
 
     for (offset, vc) in (left_col..=right_col).enumerate() {
         let Some(cid) = sh.cols.id_at(vc) else {
@@ -3999,36 +4386,16 @@ fn plan_preserved_table_export(
             if orig_idx != offset {
                 cols_identical_to_orig = false;
             }
-            let synced_name = if anchor.header_row_count > 0 {
-                let live_hdr = extract_non_empty_table_header_text(wb, sh, min_vr, vc);
-                let orig_nm = orig_col_names.get(orig_idx).map(String::as_str);
-                match (live_hdr, orig_nm) {
-                    (Some(live), Some(orig))
-                        if live != orig
-                            && !seen_synced_headers
-                                .iter()
-                                .any(|s| excel_names_eq_ignore_case(s, &live)) =>
-                    {
-                        any_header_renamed = true;
-                        seen_synced_headers.push(live.clone());
-                        Some(live)
-                    }
-                    (_, Some(orig)) => {
-                        seen_synced_headers.push(orig.to_string());
-                        None
-                    }
-                    (Some(live), None) => {
-                        seen_synced_headers.push(live);
-                        None
-                    }
-                    (None, None) => None,
-                }
+            let live_hdr = if anchor.header_row_count > 0 {
+                extract_non_empty_table_header_text(wb, sh, min_vr, vc)
             } else {
                 None
             };
-            col_plan.push(PlannedTableCol::KeepOrig {
+            let orig_name = orig_meta.col_names.get(orig_idx).cloned();
+            raw_slots.push(RawColSlot::KeepOrig {
                 orig_idx,
-                synced_name,
+                orig_name,
+                live_hdr,
             });
         } else {
             cols_identical_to_orig = false;
@@ -4037,13 +4404,107 @@ fn plan_preserved_table_export(
                     // Blank inserted header cell inside a table triggers Excel File Repair -> detach cleanly.
                     return Ok(TableExportDecision::Detach);
                 };
-                seen_synced_headers.push(hdr_text.clone());
-                col_plan.push(PlannedTableCol::Inserted {
-                    header_name: hdr_text,
+                raw_slots.push(RawColSlot::Inserted {
+                    desired_name: hdr_text,
                 });
             } else {
+                raw_slots.push(RawColSlot::Inserted {
+                    desired_name: format!("Column{}", offset + 1),
+                });
+            }
+        }
+    }
+
+    // Two-pass collision-free column name resolution across ALL columns (left, right, renamed, and
+    // inserted) so `<tableColumn name="..."/>` values are globally unique case-insensitively.
+    let mut reserved_names: Vec<String> = Vec::with_capacity(raw_slots.len());
+    let mut is_unchanged_orig: Vec<bool> = vec![false; raw_slots.len()];
+    for (idx, slot) in raw_slots.iter().enumerate() {
+        if let RawColSlot::KeepOrig {
+            orig_name: Some(orig),
+            live_hdr,
+            ..
+        } = slot
+        {
+            let unchanged = match live_hdr {
+                None => true,
+                Some(live) => live == orig,
+            };
+            if unchanged {
+                is_unchanged_orig[idx] = true;
+                reserved_names.push(orig.clone());
+            }
+        }
+    }
+
+    let mut col_plan: Vec<PlannedTableCol> = Vec::with_capacity(raw_slots.len());
+    let mut any_header_renamed = false;
+    let mut col_renames: Vec<(String, String)> = Vec::new();
+
+    for (idx, slot) in raw_slots.into_iter().enumerate() {
+        match slot {
+            RawColSlot::KeepOrig {
+                orig_idx,
+                orig_name,
+                live_hdr,
+            } => {
+                if is_unchanged_orig[idx] {
+                    col_plan.push(PlannedTableCol::KeepOrig {
+                        orig_idx,
+                        synced_name: None,
+                    });
+                    continue;
+                }
+                let synced_name = match (live_hdr, orig_name) {
+                    (Some(live), Some(orig)) => {
+                        let same_ci_self = excel_names_eq_ignore_case(&live, &orig);
+                        let collides = reserved_names
+                            .iter()
+                            .any(|existing| excel_names_eq_ignore_case(existing, &live));
+                        if !collides || same_ci_self {
+                            any_header_renamed = true;
+                            reserved_names.push(live.clone());
+                            if !same_ci_self {
+                                col_renames.push((orig, live.clone()));
+                            }
+                            Some(live)
+                        } else if !reserved_names
+                            .iter()
+                            .any(|existing| excel_names_eq_ignore_case(existing, &orig))
+                        {
+                            reserved_names.push(orig);
+                            None
+                        } else {
+                            let unique = dedupe_table_col_name(&live, &reserved_names);
+                            any_header_renamed = true;
+                            reserved_names.push(unique.clone());
+                            if !excel_names_eq_ignore_case(&orig, &unique) {
+                                col_renames.push((orig, unique.clone()));
+                            }
+                            Some(unique)
+                        }
+                    }
+                    (Some(live), None) => {
+                        let unique = dedupe_table_col_name(&live, &reserved_names);
+                        reserved_names.push(unique);
+                        None
+                    }
+                    (None, Some(orig)) => {
+                        reserved_names.push(orig);
+                        None
+                    }
+                    (None, None) => None,
+                };
+                col_plan.push(PlannedTableCol::KeepOrig {
+                    orig_idx,
+                    synced_name,
+                });
+            }
+            RawColSlot::Inserted { desired_name } => {
+                let unique = dedupe_table_col_name(&desired_name, &reserved_names);
+                reserved_names.push(unique.clone());
                 col_plan.push(PlannedTableCol::Inserted {
-                    header_name: format!("Column{}", offset + 1),
+                    header_name: unique,
                 });
             }
         }
@@ -4087,6 +4548,8 @@ fn plan_preserved_table_export(
         } else {
             Some(&col_plan)
         },
+        &orig_meta.table_name,
+        &col_renames,
     )?;
     Ok(TableExportDecision::Rewritten(rewritten))
 }
@@ -4114,11 +4577,12 @@ fn rewrite_table_xml(
     new_af_rect: Option<VisualRect>,
     clear_totals_row: bool,
     col_plan: Option<&[PlannedTableCol]>,
+    table_name: &str,
+    col_renames: &[(String, String)],
 ) -> Result<Vec<u8>, IoError> {
-    // Pre-capture raw `<tableColumn>` elements when column count/order changed.
+    // Pre-capture raw `<tableColumn>` elements when column count/order or names changed.
     let mut orig_col_xmls: Vec<Vec<u8>> = Vec::new();
     let mut max_col_id: u32 = 0;
-    let mut used_col_names: Vec<String> = Vec::new();
     if col_plan.is_some() {
         let mut scan = Reader::from_reader(orig_xml);
         scan.config_mut().trim_text(false);
@@ -4139,9 +4603,6 @@ fn rewrite_table_xml(
                         {
                             max_col_id = max_col_id.max(id_v);
                         }
-                        if let Some(nm) = attr_local(&e, "name")? {
-                            used_col_names.push(nm);
-                        }
                         let raw =
                             crate::xlsx::xml_util::capture_raw_element_with_ns(&mut scan, &e, false, &[])?;
                         orig_col_xmls.push(raw);
@@ -4152,9 +4613,6 @@ fn rewrite_table_xml(
                         attr_local(&e, "id")?.and_then(|s| s.trim().parse::<u32>().ok())
                     {
                         max_col_id = max_col_id.max(id_v);
-                    }
-                    if let Some(nm) = attr_local(&e, "name")? {
-                        used_col_names.push(nm);
                     }
                     let raw =
                         crate::xlsx::xml_util::capture_raw_element_with_ns(&mut scan, &e, true, &[])?;
@@ -4209,7 +4667,8 @@ fn rewrite_table_xml(
                             plan,
                             &orig_col_xmls,
                             &mut max_col_id,
-                            &mut used_col_names,
+                            table_name,
+                            col_renames,
                         )?;
                         skip_element(&mut reader, e)?;
                         depth -= 1;
@@ -4315,7 +4774,8 @@ fn write_rewritten_table_columns(
     plan: &[PlannedTableCol],
     orig_col_xmls: &[Vec<u8>],
     max_col_id: &mut u32,
-    used_col_names: &mut Vec<String>,
+    table_name: &str,
+    col_renames: &[(String, String)],
 ) -> Result<(), IoError> {
     let tag_name = orig_start.name().as_ref().to_string();
     let mut root = BytesStart::new(tag_name.clone());
@@ -4344,8 +4804,13 @@ fn write_rewritten_table_columns(
                 synced_name,
             } => {
                 if let Some(raw_col) = orig_col_xmls.get(*orig_idx) {
-                    if let Some(new_name) = synced_name {
-                        let patched = rewrite_table_column_name_attr(raw_col, new_name)?;
+                    if synced_name.is_some() || !col_renames.is_empty() {
+                        let patched = rewrite_table_column_xml(
+                            raw_col,
+                            synced_name.as_deref(),
+                            table_name,
+                            col_renames,
+                        )?;
                         writer
                             .get_mut()
                             .write_all(&patched)
@@ -4360,28 +4825,9 @@ fn write_rewritten_table_columns(
             }
             PlannedTableCol::Inserted { header_name } => {
                 *max_col_id = max_col_id.saturating_add(1);
-                let mut unique = header_name.clone();
-                if used_col_names
-                    .iter()
-                    .any(|existing| excel_names_eq_ignore_case(existing, &unique))
-                {
-                    let mut suffix = 2u32;
-                    loop {
-                        let cand = format!("{header_name}{suffix}");
-                        if !used_col_names
-                            .iter()
-                            .any(|existing| excel_names_eq_ignore_case(existing, &cand))
-                        {
-                            unique = cand;
-                            break;
-                        }
-                        suffix = suffix.saturating_add(1);
-                    }
-                }
-                used_col_names.push(unique.clone());
                 let mut col_elem = BytesStart::new("tableColumn");
                 let id_s = max_col_id.to_string();
-                let clean_nm = crate::xlsx::xml_util::strip_illegal_xml10_chars(&unique);
+                let clean_nm = crate::xlsx::xml_util::strip_illegal_xml10_chars(header_name);
                 col_elem.extend_attributes([
                     ("id", id_s.as_str()),
                     ("name", clean_nm.as_ref()),

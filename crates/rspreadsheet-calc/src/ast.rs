@@ -3001,6 +3001,9 @@ pub fn find_table_for_structured_ref<'a>(
                     }
                 }
             }
+            // An unqualified structured reference (`[@Col]` / `[Col]`) is only valid when the
+            // owning cell lies inside a table on this worksheet.
+            return None;
         }
         if let Some(tid) = table_id {
             if let Some(tbl) = sh.tables.iter().find(|t| t.id == tid) {
@@ -3068,6 +3071,16 @@ pub fn resolve_structured_ref_rect(
         table_sheet,
         table_id,
     ) else {
+        if table_name.is_empty() && owner_vr_vc.is_some() {
+            let table_still_exists = table_id.is_some_and(|tid| {
+                wb.sheet(owner_coord.sheet)
+                    .is_some_and(|sh| sh.tables.iter().any(|t| t.id == tid))
+            });
+            if table_id.is_some() && !table_still_exists {
+                return Err(CellError::Ref);
+            }
+            return Err(CellError::Name);
+        }
         return Err(if table_id.is_some() {
             CellError::Ref
         } else {
@@ -3127,7 +3140,7 @@ pub fn resolve_structured_ref_rect(
         let Some((vr, _)) = owner_vr_vc else {
             return Err(CellError::Value);
         };
-        if vr < table_rect.top_row || vr > table_rect.bottom_row {
+        if vr < data_top || vr >= data_bottom_excl {
             return Err(CellError::Value);
         }
         (vr, vr)

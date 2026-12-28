@@ -2106,7 +2106,6 @@ impl CrdtCoreState {
             store.frozen_rows = sc.freeze.value.rows;
             store.frozen_cols = sc.freeze.value.cols;
             store.auto_filter = sc.auto_filter.value.clone();
-            store.tables = sc.baseline.tables.clone();
             store.drawings = sc.baseline.drawings.clone();
             store.page_setup = sc.baseline.page_setup.clone();
             store.raw_ext_lst = sc.baseline.raw_ext_lst.clone();
@@ -2134,6 +2133,99 @@ impl CrdtCoreState {
             for c in sc.cols.values().filter(|c| !c.alive.value) {
                 store.cols.reserve_id(c.id);
             }
+
+            // Project baseline tables onto live `(FracKey, Id)` bounds so inserted rows/columns
+            // remain inside the table even if an original boundary row or column was tombstoned.
+            store.tables = sc
+                .baseline
+                .tables
+                .iter()
+                .filter_map(|tbl| {
+                    let mut proj = tbl.clone();
+                    if let (Some(start_r), Some(end_r)) = (
+                        sc.rows.get(&tbl.range.start_row),
+                        sc.rows.get(&tbl.range.end_row),
+                    ) {
+                        if tbl.header_row_count > 0 && !start_r.alive.value {
+                            return None;
+                        }
+                        let (lo_r, hi_r) =
+                            if start_r.pos.value.cmp_with_id(start_r.id, &end_r.pos.value, end_r.id)
+                                != std::cmp::Ordering::Greater
+                            {
+                                (start_r, end_r)
+                            } else {
+                                (end_r, start_r)
+                            };
+                        let mut first_r: Option<RowId> = None;
+                        let mut last_r: Option<RowId> = None;
+                        for r_entry in &live_rows {
+                            let ge_lo = r_entry
+                                .pos
+                                .value
+                                .cmp_with_id(r_entry.id, &lo_r.pos.value, lo_r.id)
+                                != std::cmp::Ordering::Less;
+                            let le_hi = r_entry
+                                .pos
+                                .value
+                                .cmp_with_id(r_entry.id, &hi_r.pos.value, hi_r.id)
+                                != std::cmp::Ordering::Greater;
+                            if ge_lo && le_hi {
+                                if first_r.is_none() {
+                                    first_r = Some(r_entry.id);
+                                }
+                                last_r = Some(r_entry.id);
+                            }
+                        }
+                        let (new_start_r, new_end_r) = (first_r?, last_r?);
+                        proj.range.start_row = new_start_r;
+                        proj.range.end_row = new_end_r;
+                        if tbl.totals_row_count > 0 && !end_r.alive.value {
+                            proj.totals_row_count = 0;
+                        }
+                    }
+
+                    if let (Some(start_c), Some(end_c)) = (
+                        sc.cols.get(&tbl.range.start_col),
+                        sc.cols.get(&tbl.range.end_col),
+                    ) {
+                        let (lo_c, hi_c) =
+                            if start_c.pos.value.cmp_with_id(start_c.id, &end_c.pos.value, end_c.id)
+                                != std::cmp::Ordering::Greater
+                            {
+                                (start_c, end_c)
+                            } else {
+                                (end_c, start_c)
+                            };
+                        let mut first_c: Option<ColId> = None;
+                        let mut last_c: Option<ColId> = None;
+                        for c_entry in &live_cols {
+                            let ge_lo = c_entry
+                                .pos
+                                .value
+                                .cmp_with_id(c_entry.id, &lo_c.pos.value, lo_c.id)
+                                != std::cmp::Ordering::Less;
+                            let le_hi = c_entry
+                                .pos
+                                .value
+                                .cmp_with_id(c_entry.id, &hi_c.pos.value, hi_c.id)
+                                != std::cmp::Ordering::Greater;
+                            if ge_lo && le_hi {
+                                if first_c.is_none() {
+                                    first_c = Some(c_entry.id);
+                                }
+                                last_c = Some(c_entry.id);
+                            }
+                        }
+                        let (new_start_c, new_end_c) = (first_c?, last_c?);
+                        proj.range.start_col = new_start_c;
+                        proj.range.end_col = new_end_c;
+                        proj.columns.retain(|c| store.cols.contains(c.col));
+                    }
+
+                    Some(proj)
+                })
+                .collect();
 
             // Populate live cells in canonical visual `(row_idx, col_idx)` order so
             // `wb.strings` and `wb.styles` receive identical interned IDs across all peers!

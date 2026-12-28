@@ -204,3 +204,31 @@ fn structured_ref_totals_without_totals_row_evaluates_to_ref_error() {
         CellValue::Error(CellError::Ref)
     );
 }
+
+#[test]
+fn unqualified_structured_ref_outside_table_and_this_row_on_header_or_totals_return_errors() {
+    let mut wb = make_table_workbook(true);
+    let mut calc = CalcGraph::with_culture(NumberCulture::EN_US);
+
+    // Unqualified `[@Gia]` and `[Gia]` placed outside Bang1 (col G) on a single-table sheet must error.
+    let g2 = coord(&wb, 0, 1, 6);
+    let h2 = coord(&wb, 0, 1, 7);
+    calc.set_cell_formula(&mut wb, g2, "=[@Gia]").unwrap();
+    calc.set_cell_formula(&mut wb, h2, "=SUM([Gia])").unwrap();
+
+    // Explicit `Bang1[@Gia]` on the header row (row 0) and totals row (row 4) must return #VALUE!,
+    // whereas on a data row (row 2, col G) it returns that data row's Gia value (200).
+    let g1 = coord(&wb, 0, 0, 6);
+    let g3 = coord(&wb, 0, 2, 6);
+    let g5 = coord(&wb, 0, 4, 6);
+    calc.set_cell_formula(&mut wb, g1, "=Bang1[@Gia]").unwrap();
+    calc.set_cell_formula(&mut wb, g3, "=Bang1[@Gia]").unwrap();
+    calc.set_cell_formula(&mut wb, g5, "=Bang1[@Gia]").unwrap();
+
+    let _ = calc.recalculate_all(&mut wb);
+    assert_eq!(wb.sheets[0].get_value_at(1, 6), CellValue::Error(CellError::Name));
+    assert_eq!(wb.sheets[0].get_value_at(1, 7), CellValue::Error(CellError::Name));
+    assert_eq!(wb.sheets[0].get_value_at(0, 6), CellValue::Error(CellError::Value));
+    assert_eq!(wb.sheets[0].get_value_at(2, 6), CellValue::Number(200.0));
+    assert_eq!(wb.sheets[0].get_value_at(4, 6), CellValue::Error(CellError::Value));
+}

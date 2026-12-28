@@ -516,10 +516,23 @@ impl WorkbookEngine {
                 .map(|d| d.id.saturating_add(1))
                 .max()
                 .unwrap_or(1);
+            let next_table_id = self
+                .wb
+                .sheets
+                .iter()
+                .flat_map(|s| &s.tables)
+                .map(|t| t.id.saturating_add(1))
+                .max()
+                .unwrap_or(1);
             let mut copy = self.wb.sheets[sheet as usize].clone();
             (copy.id, copy.name) = (id, name.clone());
             copy.visible = SheetVisibility::Visible;
-            copy.tables.clear();
+            for (offset, table) in copy.tables.iter_mut().enumerate() {
+                let new_id = next_table_id.saturating_add(offset as u32);
+                table.id = new_id;
+                table.name = format!("{}_{new_id}", table.name);
+                table.display_name = format!("{}_{new_id}", table.display_name);
+            }
             for (offset, d) in copy.drawings.iter_mut().enumerate() {
                 d.id = next_drawing_id.saturating_add(offset as u32);
             }
