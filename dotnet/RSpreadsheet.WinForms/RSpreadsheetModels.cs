@@ -585,6 +585,14 @@ public sealed class RSpreadsheetUnsupportedContentReport
     /// <summary>Gets the worksheet names containing embedded OLE objects.</summary>
     [JsonPropertyName("oleObjectSheets")]
     public IReadOnlyList<string> OleObjectSheets { get; init; } = Array.Empty<string>();
+
+    /// <summary>Gets the number of unparseable formulas whose references could not be shifted after structural edits.</summary>
+    [JsonPropertyName("unshiftedFormulaCount")]
+    public int UnshiftedFormulaCount { get; init; }
+
+    /// <summary>Gets the worksheet names containing unshifted unparseable formulas.</summary>
+    [JsonPropertyName("unshiftedFormulaSheets")]
+    public IReadOnlyList<string> UnshiftedFormulaSheets { get; init; } = Array.Empty<string>();
 }
 
 /// <summary>
@@ -611,6 +619,48 @@ public sealed class RSpreadsheetSaveWarningEventArgs : CancelEventArgs
 
     /// <summary>Gets or sets a value indicating whether the host should prompt for Save As instead of overwriting.</summary>
     public bool SaveAsRequested { get; set; }
+}
+
+/// <summary>
+/// Event arguments raised when the user triggers toolbar Export XLSX or Export CSV (<c>rs-export</c>).
+/// Set <see cref="HandledEventArgs.Handled"/> to <see langword="true"/> after saving the bytes yourself;
+/// otherwise the control prompts with a standard WinForms <see cref="SaveFileDialog"/>.
+/// </summary>
+public sealed class RSpreadsheetExportRequestedEventArgs : HandledEventArgs
+{
+    /// <summary>Initializes a new instance of <see cref="RSpreadsheetExportRequestedEventArgs"/>.</summary>
+    public RSpreadsheetExportRequestedEventArgs(
+        string format,
+        byte[] bytes,
+        bool saveAs = false,
+        RSpreadsheetUnsupportedContentReport? unsupportedContent = null,
+        string? suggestedFileName = null)
+    {
+        Format = string.Equals(format, "csv", StringComparison.OrdinalIgnoreCase) ? "csv" : "xlsx";
+        Bytes = bytes ?? Array.Empty<byte>();
+        SaveAs = saveAs;
+        UnsupportedContent = unsupportedContent ?? RSpreadsheetUnsupportedContentReport.Empty;
+        SuggestedFileName = !string.IsNullOrWhiteSpace(suggestedFileName)
+            ? suggestedFileName
+            : Format == "csv"
+                ? "workbook.csv"
+                : "workbook.xlsx";
+    }
+
+    /// <summary>Gets the export format (<c>"xlsx"</c> or <c>"csv"</c>).</summary>
+    public string Format { get; }
+
+    /// <summary>Gets the exported file bytes.</summary>
+    public byte[] Bytes { get; }
+
+    /// <summary>Gets a value indicating whether the user chose Save As after an overwrite warning.</summary>
+    public bool SaveAs { get; }
+
+    /// <summary>Gets the unsupported-content report associated with an <c>.xlsx</c> export.</summary>
+    public RSpreadsheetUnsupportedContentReport UnsupportedContent { get; }
+
+    /// <summary>Gets the suggested default file name for saving.</summary>
+    public string SuggestedFileName { get; }
 }
 
 /// <summary>Event arguments raised when the active cell or selection range changes (<c>rs-selection-change</c>).</summary>

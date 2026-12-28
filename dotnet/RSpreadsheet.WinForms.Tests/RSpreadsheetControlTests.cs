@@ -831,6 +831,8 @@ public sealed class RSpreadsheetControlTests
                         controlSheets = new[] { "FormSheet" },
                         oleObjectCount = 2,
                         oleObjectSheets = new[] { "Attachments" },
+                        unshiftedFormulaCount = 4,
+                        unshiftedFormulaSheets = new[] { "Orders" },
                     });
                     return Task.CompletedTask;
                 }
@@ -852,6 +854,8 @@ public sealed class RSpreadsheetControlTests
             Assert.Equal(new[] { "FormSheet" }, report.ControlSheets);
             Assert.Equal(2, report.OleObjectCount);
             Assert.Equal(new[] { "Attachments" }, report.OleObjectSheets);
+            Assert.Equal(4, report.UnshiftedFormulaCount);
+            Assert.Equal(new[] { "Orders" }, report.UnshiftedFormulaSheets);
 
             RSpreadsheetSaveWarningEventArgs? received = null;
             control.SaveWarning += (_, e) =>
@@ -887,6 +891,151 @@ public sealed class RSpreadsheetControlTests
             Assert.Equal(5, received.Report.ExternalFormulaCount);
             Assert.Equal(1, received.Report.ControlCount);
             Assert.Equal(0, received.Report.OleObjectCount);
+        });
+    }
+
+    [Fact]
+    public async Task Loop4_SaveWarningRoundTrip_ExportXlsxBytesAsyncGuard_AndExportRequestedEvent()
+    {
+        await RunOnWinFormsStaAsync(async form =>
+        {
+            var runtime = new FakeBridgeRuntime();
+            var resolvedDecisions = new List<(string WarningId, string Decision)>();
+            byte[] sampleXlsx = new byte[] { 0x50, 0x4B, 0x03, 0x04, 0x14, 0x00 };
+
+            runtime.OnRequestAsync = (reqId, method, parameters) =>
+            {
+                if (method == "resolveSaveWarning")
+                {
+                    resolvedDecisions.Add((
+                        parameters.GetProperty("warningId").GetString() ?? "",
+                        parameters.GetProperty("decision").GetString() ?? ""));
+                    runtime.RespondOk(reqId, new { resolved = true });
+                    return Task.CompletedTask;
+                }
+
+                if (method == "getUnsupportedContent")
+                {
+                    runtime.RespondOk(reqId, new
+                    {
+                        hasUnsupported = true,
+                        controlCount = 2,
+                        controlSheets = new[] { "FormSheet" },
+                        oleObjectCount = 0,
+                        oleObjectSheets = Array.Empty<string>(),
+                        unshiftedFormulaCount = 1,
+                        unshiftedFormulaSheets = new[] { "Sheet1" },
+                    });
+                    return Task.CompletedTask;
+                }
+
+                if (method == "exportXlsx")
+                {
+                    runtime.RespondOk(reqId, new
+                    {
+                        base64 = Convert.ToBase64String(sampleXlsx),
+                        byteLength = sampleXlsx.Length,
+                    });
+                    return Task.CompletedTask;
+                }
+
+                runtime.RespondOk(reqId, new { activeSheetIndex = 0 });
+                return Task.CompletedTask;
+            };
+
+            using var control = new RSpreadsheetControl(runtime);
+            form.Controls.Add(control);
+            await control.EnsureInitializedAsync();
+
+            object sampleWarningPayload(string warningId) => new
+            {
+                warningId,
+                format = "xlsx",
+                report = new
+                {
+                    hasUnsupported = true,
+                    controlCount = 1,
+                    controlSheets = new[] { "FormSheet" },
+                },
+            };
+
+            // 1. No SaveWarning subscriber -> resolves with "prompt" so built-in modal opens instead of silent cancel
+            runtime.EmitEvent("rs-save-warning", sampleWarningPayload("warn-1"));
+            Assert.Contains(("warn-1", "prompt"), resolvedDecisions);
+
+            // 2. Subscriber sets Cancel = true -> resolves with "cancel"
+            EventHandler<RSpreadsheetSaveWarningEventArgs> cancelHandler = (_, e) => e.Cancel = true;
+            control.SaveWarning += cancelHandler;
+            runtime.EmitEvent("rs-save-warning", sampleWarningPayload("warn-2"));
+            Assert.Contains(("warn-2", "cancel"), resolvedDecisions);
+
+            // ExportXlsxBytesAsync honors SaveWarning Cancel = true by throwing OperationCanceledException
+            await Assert.ThrowsAsync<OperationCanceledException>(() => control.ExportXlsxBytesAsync());
+            // skipWarning: true bypasses SaveWarning cleanly
+            byte[] skippedBytes = await control.ExportXlsxBytesAsync(skipWarning: true);
+            Assert.Equal(sampleXlsx, skippedBytes);
+            control.SaveWarning -= cancelHandler;
+
+            // 3. Subscriber sets SaveAsRequested = true (Cancel = false) -> resolves with "save-as"
+            EventHandler<RSpreadsheetSaveWarningEventArgs> saveAsHandler = (_, e) => e.SaveAsRequested = true;
+            control.SaveWarning += saveAsHandler;
+            runtime.EmitEvent("rs-save-warning", sampleWarningPayload("warn-3"));
+            Assert.Contains(("warn-3", "save-as"), resolvedDecisions);
+            control.SaveWarning -= saveAsHandler;
+
+            // 4. Subscriber leaves Cancel = false & SaveAsRequested = false -> resolves with "continue" and allows ExportXlsxBytesAsync
+            EventHandler<RSpreadsheetSaveWarningEventArgs> continueHandler = (_, _) => { };
+            control.SaveWarning += continueHandler;
+            runtime.EmitEvent("rs-save-warning", sampleWarningPayload("warn-4"));
+            Assert.Contains(("warn-4", "continue"), resolvedDecisions);
+            byte[] allowedBytes = await control.ExportXlsxBytesAsync();
+            Assert.Equal(sampleXlsx, allowedBytes);
+            control.SaveWarning -= continueHandler;
+
+            // 5. rs-export raises ExportRequested with decoded bytes, format, saveAs, and unsupported content
+            var exports = new List<RSpreadsheetExportRequestedEventArgs>();
+            control.ExportRequested += (_, e) =>
+            {
+                exports.Add(e);
+                e.Handled = true;
+            };
+
+            runtime.EmitEvent("rs-export", new
+            {
+                format = "xlsx",
+                base64 = Convert.ToBase64String(sampleXlsx),
+                byteLength = sampleXlsx.Length,
+                saveAs = true,
+                suggestedFileName = "orders.xlsx",
+                unsupportedContent = new
+                {
+                    hasUnsupported = true,
+                    controlCount = 2,
+                    controlSheets = new[] { "FormSheet" },
+                },
+            });
+
+            byte[] csvBytes = System.Text.Encoding.UTF8.GetBytes("A,B\n1,2\n");
+            runtime.EmitEvent("rs-export", new
+            {
+                format = "csv",
+                base64 = Convert.ToBase64String(csvBytes),
+                byteLength = csvBytes.Length,
+                saveAs = false,
+                suggestedFileName = "orders.csv",
+            });
+
+            Assert.Equal(2, exports.Count);
+            Assert.Equal("xlsx", exports[0].Format);
+            Assert.Equal(sampleXlsx, exports[0].Bytes);
+            Assert.True(exports[0].SaveAs);
+            Assert.Equal("orders.xlsx", exports[0].SuggestedFileName);
+            Assert.Equal(2, exports[0].UnsupportedContent.ControlCount);
+
+            Assert.Equal("csv", exports[1].Format);
+            Assert.Equal(csvBytes, exports[1].Bytes);
+            Assert.False(exports[1].SaveAs);
+            Assert.Equal("orders.csv", exports[1].SuggestedFileName);
         });
     }
 }

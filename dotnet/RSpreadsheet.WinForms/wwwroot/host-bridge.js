@@ -367,13 +367,72 @@ async function bootstrap() {
     postEvent('rs-hyperlink-open', ev.detail);
   });
 
+  let saveWarningSeq = 0;
+  const pendingSaveWarnings = new Map();
+
+  function requestHostSaveWarningDecision(report, format) {
+    const warningId = `warn-${++saveWarningSeq}`;
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (decision) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        pendingSaveWarnings.delete(warningId);
+        resolve(decision);
+      };
+      const timer = setTimeout(() => finish('cancel'), 300_000);
+      pendingSaveWarnings.set(warningId, finish);
+      postEvent('rs-save-warning', {
+        warningId,
+        report,
+        format: format || 'xlsx',
+      });
+    });
+  }
+
   el.addEventListener('rs-save-warning', (ev) => {
     if (!ev.detail?.report) return;
     ev.preventDefault();
-    postEvent('rs-save-warning', {
-      report: ev.detail.report,
-      format: ev.detail.format || 'xlsx',
-    });
+    const format = ev.detail.format || 'xlsx';
+    if (typeof ev.detail.respondWith === 'function') {
+      ev.detail.respondWith(requestHostSaveWarningDecision(ev.detail.report, format));
+    } else {
+      postEvent('rs-save-warning', {
+        report: ev.detail.report,
+        format,
+      });
+    }
+  });
+
+  el.addEventListener('rs-export', (ev) => {
+    const d = ev.detail || {};
+    const bytes = d.bytes instanceof Uint8Array ? d.bytes : null;
+    if (!bytes) return;
+    try {
+      assertWithinTransferLimit(bytes.byteLength, 'rs-export');
+      const format = d.format === 'csv' ? 'csv' : 'xlsx';
+      postEvent('rs-export', {
+        format,
+        base64: uint8ToBase64(bytes),
+        byteLength: bytes.byteLength,
+        saveAs: Boolean(d.saveAs),
+        unsupportedContent: d.unsupportedContent ?? null,
+        suggestedFileName:
+          typeof d.suggestedFileName === 'string' && d.suggestedFileName.length > 0
+            ? d.suggestedFileName
+            : format === 'csv'
+              ? 'workbook.csv'
+              : 'workbook.xlsx',
+      });
+    } catch (err) {
+      postEvent('rs-error', {
+        source: 'bridge',
+        code: err?.code ? String(err.code) : 'EXPORT_FAILED',
+        message: err instanceof Error ? err.message : String(err),
+        retryable: false,
+      });
+    }
   });
 
   el.addEventListener('rs-error', (ev) => {
@@ -730,6 +789,23 @@ async function bootstrap() {
           return;
         }
 
+        case 'resolveSaveWarning': {
+          const warningId = typeof params?.warningId === 'string' ? params.warningId : '';
+          const rawDecision = typeof params?.decision === 'string' ? params.decision : 'cancel';
+          const decision =
+            rawDecision === 'continue' ||
+            rawDecision === 'save-as' ||
+            rawDecision === 'prompt'
+              ? rawDecision
+              : 'cancel';
+          const resolver = pendingSaveWarnings.get(warningId);
+          if (resolver) {
+            resolver(decision);
+          }
+          postResponseOk(requestId, { resolved: Boolean(resolver), decision });
+          return;
+        }
+
         case 'exportXlsx': {
           const bytes = await el.saveXlsx();
           assertWithinTransferLimit(bytes.byteLength, 'exportXlsx');
@@ -750,6 +826,8 @@ async function bootstrap() {
             controlSheets: [],
             oleObjectCount: 0,
             oleObjectSheets: [],
+            unshiftedFormulaCount: 0,
+            unshiftedFormulaSheets: [],
           };
           postResponseOk(requestId, report);
           return;

@@ -380,6 +380,13 @@ public class RSpreadsheetControl : UserControl
     /// </summary>
     public event EventHandler<RSpreadsheetSaveWarningEventArgs>? SaveWarning;
 
+    /// <summary>
+    /// Raised on the UI thread when the user triggers toolbar Export XLSX or Export CSV (<c>rs-export</c>).
+    /// Set <see cref="HandledEventArgs.Handled"/> to <see langword="true"/> to handle saving manually;
+    /// otherwise a WinForms <see cref="SaveFileDialog"/> is displayed.
+    /// </summary>
+    public event EventHandler<RSpreadsheetExportRequestedEventArgs>? ExportRequested;
+
     /// <summary>Raised on the UI thread when the active cell or selected range changes.</summary>
     public event EventHandler<RSpreadsheetSelectionChangedEventArgs>? SelectionChanged;
 
@@ -578,11 +585,46 @@ public class RSpreadsheetControl : UserControl
         SyncActiveSheetIndexFromResult(result);
     }
 
-    /// <summary>Exports the current workbook as binary <c>.xlsx</c> bytes.</summary>
-    public async Task<byte[]> ExportXlsxBytesAsync(CancellationToken cancellationToken = default)
+    /// <summary>
+    /// Exports the current workbook as binary <c>.xlsx</c> bytes. When <see cref="SaveWarning"/> has subscribers
+    /// and the workbook contains unsupported features, raises <see cref="SaveWarning"/> first and throws
+    /// <see cref="OperationCanceledException"/> if a subscriber sets <see cref="CancelEventArgs.Cancel"/>.
+    /// </summary>
+    public Task<byte[]> ExportXlsxBytesAsync(CancellationToken cancellationToken = default) =>
+        ExportXlsxBytesAsync(skipWarning: false, cancellationToken);
+
+    /// <summary>
+    /// Exports the current workbook as binary <c>.xlsx</c> bytes, optionally skipping the <see cref="SaveWarning"/> check.
+    /// </summary>
+    public async Task<byte[]> ExportXlsxBytesAsync(
+        bool skipWarning,
+        CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
         await EnsureInitializedAsync(cancellationToken);
+
+        EventHandler<RSpreadsheetSaveWarningEventArgs>? warningHandler = SaveWarning;
+        if (!skipWarning && warningHandler is not null)
+        {
+            RSpreadsheetUnsupportedContentReport report = await GetUnsupportedContentAsync(cancellationToken);
+            if (report.HasUnsupported)
+            {
+                var warningArgs = new RSpreadsheetSaveWarningEventArgs(report, "xlsx");
+                await InvokeOnUiThreadAsync(() =>
+                {
+                    if (_disposed || IsDisposed || Disposing) return Task.CompletedTask;
+                    SaveWarning?.Invoke(this, warningArgs);
+                    return Task.CompletedTask;
+                });
+
+                if (warningArgs.Cancel)
+                {
+                    throw new OperationCanceledException(
+                        "XLSX export was cancelled by a SaveWarning handler.",
+                        cancellationToken);
+                }
+            }
+        }
 
         ExportXlsxResponse response = await RequireChannel().SendRequestAsync<ExportXlsxResponse>(
             "exportXlsx",
@@ -1514,6 +1556,10 @@ public class RSpreadsheetControl : UserControl
                 HandleSaveWarningEvent(payload);
                 break;
 
+            case "rs-export":
+                HandleExportEvent(payload);
+                break;
+
             case "rs-collab-state-change":
                 HandleCollabStateEvent(payload);
                 break;
@@ -1602,8 +1648,98 @@ public class RSpreadsheetControl : UserControl
     {
         SaveWarningPayload? data = payload?.Deserialize<SaveWarningPayload>(RSpreadsheetBridgeProtocol.JsonOptions);
         RSpreadsheetUnsupportedContentReport report = data?.Report ?? RSpreadsheetUnsupportedContentReport.Empty;
-        var args = new RSpreadsheetSaveWarningEventArgs(report, data?.Format ?? "xlsx");
-        RaiseOnUiThread(() => SaveWarning?.Invoke(this, args));
+        string format = data?.Format ?? "xlsx";
+        string? warningId = data?.WarningId;
+
+        RaiseOnUiThread(() =>
+        {
+            EventHandler<RSpreadsheetSaveWarningEventArgs>? handler = SaveWarning;
+            string decision;
+            if (handler is null)
+            {
+                decision = "prompt";
+            }
+            else
+            {
+                var args = new RSpreadsheetSaveWarningEventArgs(report, format);
+                handler.Invoke(this, args);
+                decision = args.Cancel
+                    ? "cancel"
+                    : args.SaveAsRequested
+                        ? "save-as"
+                        : "continue";
+            }
+
+            if (!string.IsNullOrEmpty(warningId) && _rpcChannel is not null && !_disposed)
+            {
+                _ = SendFireAndForgetConfigAsync(
+                    "resolveSaveWarning",
+                    new { warningId, decision });
+            }
+        });
+    }
+
+    private void HandleExportEvent(JsonElement? payload)
+    {
+        if (!payload.HasValue) return;
+        ExportEventPayload? data = payload.Value.Deserialize<ExportEventPayload>(RSpreadsheetBridgeProtocol.JsonOptions);
+        if (data is null) return;
+
+        byte[] decoded;
+        try
+        {
+            RSpreadsheetBridgeProtocol.ValidateBufferSize(data.ByteLength, _maxTransferBytes);
+            decoded = string.IsNullOrEmpty(data.Base64)
+                ? Array.Empty<byte>()
+                : Convert.FromBase64String(data.Base64);
+            RSpreadsheetBridgeProtocol.ValidateBufferSize(decoded.Length, _maxTransferBytes);
+        }
+        catch (Exception ex)
+        {
+            RaiseOnUiThread(() => ErrorOccurred?.Invoke(
+                this,
+                new RSpreadsheetErrorEventArgs("bridge", "EXPORT_DECODE_FAILED", ex.Message, exception: ex)));
+            return;
+        }
+
+        var args = new RSpreadsheetExportRequestedEventArgs(
+            data.Format ?? "xlsx",
+            decoded,
+            data.SaveAs,
+            data.UnsupportedContent,
+            data.SuggestedFileName);
+
+        RaiseOnUiThread(() =>
+        {
+            ExportRequested?.Invoke(this, args);
+            if (args.Handled || _runtime is not LiveWebView2BridgeRuntime || !IsHandleCreated)
+            {
+                return;
+            }
+
+            try
+            {
+                using var dialog = new SaveFileDialog
+                {
+                    FileName = args.SuggestedFileName,
+                    DefaultExt = args.Format,
+                    Filter = args.Format == "csv"
+                        ? "CSV (*.csv)|*.csv|All Files (*.*)|*.*"
+                        : "Excel Workbook (*.xlsx)|*.xlsx|All Files (*.*)|*.*",
+                    OverwritePrompt = true,
+                };
+                if (dialog.ShowDialog(FindForm()) == DialogResult.OK && !string.IsNullOrWhiteSpace(dialog.FileName))
+                {
+                    File.WriteAllBytes(dialog.FileName, args.Bytes);
+                }
+            }
+            catch (Exception ex)
+            {
+                ErrorOccurred?.Invoke(
+                    this,
+                    new RSpreadsheetErrorEventArgs("bridge", "EXPORT_SAVE_FAILED", ex.Message, exception: ex));
+            }
+        });
     }
 
     private void HandleSelectionChangeEvent(JsonElement? payload)
@@ -1925,11 +2061,35 @@ public class RSpreadsheetControl : UserControl
 
     private sealed class SaveWarningPayload
     {
+        [JsonPropertyName("warningId")]
+        public string? WarningId { get; init; }
+
         [JsonPropertyName("report")]
         public RSpreadsheetUnsupportedContentReport? Report { get; init; }
 
         [JsonPropertyName("format")]
         public string? Format { get; init; }
+    }
+
+    private sealed class ExportEventPayload
+    {
+        [JsonPropertyName("format")]
+        public string? Format { get; init; }
+
+        [JsonPropertyName("base64")]
+        public string? Base64 { get; init; }
+
+        [JsonPropertyName("byteLength")]
+        public int ByteLength { get; init; }
+
+        [JsonPropertyName("saveAs")]
+        public bool SaveAs { get; init; }
+
+        [JsonPropertyName("unsupportedContent")]
+        public RSpreadsheetUnsupportedContentReport? UnsupportedContent { get; init; }
+
+        [JsonPropertyName("suggestedFileName")]
+        public string? SuggestedFileName { get; init; }
     }
 
     private sealed class CellChangePayload
