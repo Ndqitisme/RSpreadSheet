@@ -414,15 +414,16 @@ fn fit_linear_regression(
     }
 
     let df = (n as f64) - (sol.kept as f64);
+    let y_energy: f64 = y.iter().map(|&yi| yi * yi).sum();
     let ss_tot: f64 = if const_term {
         let mean_y = y.iter().sum::<f64>() / (n as f64);
         y.iter().map(|&yi| (yi - mean_y).powi(2)).sum()
     } else {
-        y.iter().map(|&yi| yi * yi).sum()
+        y_energy
     };
-    // Snap Householder QR floating-point residual noise (~1e-31) on exact linear fits to 0.0
-    // so `F = (ss_reg / df_model) / (ss_res / df)` cleanly produces `#NUM!` like Excel.
-    let ss_res = if sol.ss_res <= 1e-26 * ss_tot.max(1.0) {
+    // Snap Householder QR floating-point residual noise (~1e-31 relative) on exact linear fits
+    // to 0.0 without breaking scale invariance for tiny y (e.g. 1e-14), so exact-fit `F` yields `#NUM!`.
+    let ss_res = if sol.ss_res <= 1e-26 * ss_tot.max(y_energy) {
         0.0
     } else {
         sol.ss_res

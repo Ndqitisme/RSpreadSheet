@@ -187,13 +187,26 @@ fn arg_complex(session: &mut EvalSession<'_>, val: &EvalValue) -> Result<Complex
     parse_complex_scalar(&sc)
 }
 
-/// Formats a single real/imag component to Excel-compatible compact precision.
+/// Formats a single real/imag component to Excel-compatible compact precision
+/// (fixed decimal across `[1e-16, 1e21)`, scientific with explicit `E+`/`E-` outside).
 fn format_component(v: f64) -> String {
     if v == 0.0 {
         return String::from("0");
     }
-    if v.abs() < 1e-10 || v.abs() >= 1e15 {
-        format!("{v:E}")
+    let av = v.abs();
+    if !(1e-16..1e21).contains(&av) {
+        let s = format!("{v:E}");
+        if let Some(pos) = s.find('E') {
+            let exp = &s[pos + 1..];
+            if !exp.starts_with('-') && !exp.starts_with('+') {
+                let mut out = String::with_capacity(s.len() + 1);
+                out.push_str(&s[..=pos]);
+                out.push('+');
+                out.push_str(exp);
+                return out;
+            }
+        }
+        s
     } else {
         format!("{v}")
     }

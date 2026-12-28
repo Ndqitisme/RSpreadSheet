@@ -331,7 +331,26 @@ fn discount_maturity_tbill_and_depreciation_functions() {
         EvalScalar::Error(CellError::Num)
     );
 
-    // Extreme period counts in AMORLINC and AMORDEGRC terminate immediately in O(1).
+    // Extreme period counts in AMORLINC and AMORDEGRC terminate immediately in O(1),
+    // fractional period truncates toward zero, and penultimate transition stays exact.
+    assert_close(
+        &eval_single("=AMORLINC(1000, DATE(2020,7,1), DATE(2020,12,31), 100, 8.9, 0.1)"),
+        100.0,
+        1e-12,
+        "AMORLINC fractional period truncates",
+    );
+    assert_close(
+        &eval_single("=AMORDEGRC(1000, DATE(2020,1,1), DATE(2020,12,31), 10, 199998, 0.000005)"),
+        41.0,
+        1e-12,
+        "AMORDEGRC fast-path penultimate period",
+    );
+    assert_close(
+        &eval_single("=AMORDEGRC(1000, DATE(2020,1,1), DATE(2020,12,31), 10, 199999, 0.000005)"),
+        41.0,
+        1e-12,
+        "AMORDEGRC fast-path final period",
+    );
     assert!(matches!(
         eval_single("=AMORLINC(1000, DATE(2020,1,1), DATE(2020,12,31), 100, 1E16, 1E-16)"),
         EvalScalar::Number(v) if v.is_finite()

@@ -566,6 +566,30 @@ fn regression_linest_logest_trend_and_growth() {
         eval_single("=INDEX(LINEST({3,5,7},{1,2,3},TRUE,TRUE),4,1)"),
         EvalScalar::Error(CellError::Num)
     );
+    // Scale-invariant LINEST on tiny y (1e-14) must not zero out genuine residuals.
+    assert_close(
+        &eval_single("=INDEX(LINEST({1E-14,2E-14,4E-14},{1,2,3},TRUE,TRUE),3,1)"),
+        0.964_285_714_285_714_4,
+        1e-12,
+        "LINEST tiny y R^2",
+    );
+    assert_close(
+        &eval_single("=INDEX(LINEST({1E-14,2E-14,4E-14},{1,2,3},TRUE,TRUE),4,1)"),
+        27.0,
+        1e-10,
+        "LINEST tiny y F",
+    );
+    assert_close(
+        &eval_single("=INDEX(LINEST({1E-14,2E-14,4E-14},{1,2,3},TRUE,TRUE),5,2)"),
+        1.666_666_666_666_666_6e-29,
+        1e-40,
+        "LINEST tiny y ss_res",
+    );
+    // Exact linear fit on tiny y (1e-14) still cleanly yields #NUM! for F.
+    assert_eq!(
+        eval_single("=INDEX(LINEST({3E-14,5E-14,7E-14},{1,2,3},TRUE,TRUE),4,1)"),
+        EvalScalar::Error(CellError::Num)
+    );
 }
 
 #[test]

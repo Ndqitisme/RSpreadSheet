@@ -337,4 +337,20 @@ fn engineering_bessel_erf_delta_gestep_and_convert() {
         "2.51674710150943E-87+i",
         "IMTAN y=100 real part",
     );
+    // COMPLEX fixed-vs-scientific notation thresholds and explicit E+ exponent sign.
+    assert_text(
+        &eval_single("=COMPLEX(1E-11, 0)"),
+        "0.00000000001",
+        "COMPLEX fixed down to 1E-16",
+    );
+    assert_text(
+        &eval_single("=COMPLEX(1E15, 0)"),
+        "1000000000000000",
+        "COMPLEX fixed up to 1E20",
+    );
+    assert_text(
+        &eval_single("=COMPLEX(1E21, 0)"),
+        "1E+21",
+        "COMPLEX scientific includes E+",
+    );
 }
