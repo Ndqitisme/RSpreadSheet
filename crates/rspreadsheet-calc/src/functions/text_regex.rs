@@ -1382,6 +1382,64 @@ fn fn_numbervalue(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValu
     EvalValue::Scalar(EvalScalar::from_f64(round_15_significant(val)))
 }
 
+/// Windows-1252 codepoints for `0x80..=0x9F` (`128..=159`), matching Excel on Windows.
+///
+/// The five undefined CP1252 slots (`129, 141, 143, 144, 157`) retain their Unicode C1
+/// codepoints per Microsoft's CP1252 mapping so `CODE(CHAR(n)) == n` holds for all `1..=255`.
+const WIN1252_128_159: [char; 32] = [
+    '\u{20AC}', // 128 €
+    '\u{0081}', // 129
+    '\u{201A}', // 130 ‚
+    '\u{0192}', // 131 ƒ
+    '\u{201E}', // 132 „
+    '\u{2026}', // 133 …
+    '\u{2020}', // 134 †
+    '\u{2021}', // 135 ‡
+    '\u{02C6}', // 136 ˆ
+    '\u{2030}', // 137 ‰
+    '\u{0160}', // 138 Š
+    '\u{2039}', // 139 ‹
+    '\u{0152}', // 140 Œ
+    '\u{008D}', // 141
+    '\u{017D}', // 142 Ž
+    '\u{008F}', // 143
+    '\u{0090}', // 144
+    '\u{2018}', // 145 ‘
+    '\u{2019}', // 146 ’
+    '\u{201C}', // 147 “
+    '\u{201D}', // 148 ”
+    '\u{2022}', // 149 •
+    '\u{2013}', // 150 –
+    '\u{2014}', // 151 —
+    '\u{02DC}', // 152 ˜
+    '\u{2122}', // 153 ™
+    '\u{0161}', // 154 š
+    '\u{203A}', // 155 ›
+    '\u{0153}', // 156 œ
+    '\u{009D}', // 157
+    '\u{017E}', // 158 ž
+    '\u{0178}', // 159 Ÿ
+];
+
+fn win1252_to_char(code: u32) -> Option<char> {
+    match code {
+        1..=127 | 160..=255 => char::from_u32(code),
+        128..=159 => Some(WIN1252_128_159[(code - 128) as usize]),
+        _ => None,
+    }
+}
+
+fn char_to_win1252(ch: char) -> Option<u32> {
+    let cp = ch as u32;
+    match cp {
+        1..=127 | 160..=255 => Some(cp),
+        _ => WIN1252_128_159
+            .iter()
+            .position(|&wc| wc == ch)
+            .map(|idx| 128 + idx as u32),
+    }
+}
+
 fn fn_char(session: &mut EvalSession<'_>, args: &[EvalValue], full_unicode: bool) -> EvalValue {
     if args.len() != 1 {
         return EvalValue::error(CellError::Value);
@@ -1392,9 +1450,20 @@ fn fn_char(session: &mut EvalSession<'_>, args: &[EvalValue], full_unicode: bool
             Ok(c) => c,
             Err(e) => return EvalScalar::Error(e),
         };
-        let max_code = if full_unicode { 0x10_FFFF } else { 255 };
-        if code < 1 || code > max_code {
+        if !full_unicode {
+            if !(1..=255).contains(&code) {
+                return EvalScalar::Error(CellError::Value);
+            }
+            return match win1252_to_char(code as u32) {
+                Some(ch) => EvalScalar::text(ch.to_string()),
+                None => EvalScalar::Error(CellError::Value),
+            };
+        }
+        if !(1..=0x10_FFFF).contains(&code) {
             return EvalScalar::Error(CellError::Value);
+        }
+        if (0xD800..=0xDFFF).contains(&code) {
+            return EvalScalar::Error(CellError::NA);
         }
         match char::from_u32(code as u32) {
             Some(ch) => EvalScalar::text(ch.to_string()),
@@ -1403,14 +1472,18 @@ fn fn_char(session: &mut EvalSession<'_>, args: &[EvalValue], full_unicode: bool
     })
 }
 
-fn fn_code(session: &mut EvalSession<'_>, args: &[EvalValue], _full_unicode: bool) -> EvalValue {
+fn fn_code(session: &mut EvalSession<'_>, args: &[EvalValue], full_unicode: bool) -> EvalValue {
     if args.len() != 1 {
         return EvalValue::error(CellError::Value);
     }
     let culture = *session.culture;
     session.lift_unary(&args[0], |sc| match sc.to_text(&culture) {
         Ok(s) => match s.chars().next() {
-            Some(ch) => EvalScalar::Number((ch as u32) as f64),
+            Some(ch) if full_unicode => EvalScalar::Number((ch as u32) as f64),
+            Some(ch) => match char_to_win1252(ch) {
+                Some(code) => EvalScalar::Number(code as f64),
+                None => EvalScalar::Error(CellError::Value),
+            },
             None => EvalScalar::Error(CellError::Value),
         },
         Err(e) => EvalScalar::Error(e),

@@ -13,6 +13,7 @@ pub mod lambda_agg;
 pub mod logical_cond;
 pub mod lookup_ref;
 pub mod math_stat;
+pub(crate) mod special_math;
 pub mod text_regex;
 
 use rspreadsheet_model::{CellError, SheetId};

@@ -709,71 +709,73 @@ fn fn_isoweeknum(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue
     EvalValue::number((days_since_jan1 / 7 + 1) as f64)
 }
 
-fn fn_yearfrac(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
-    if args.len() < 2 || args.len() > 3 {
-        return EvalValue::error(CellError::Value);
+/// Computes the year fraction between two floored serial dates under Excel day-count basis `0..=4`.
+///
+/// Basis `0` implements the financial US (NASD) 30/360 convention (`ModifyStartDate`), which
+/// differs from `DAYS360(..., FALSE)` at February month-ends: an end date on the last day of
+/// February collapses to 30 only when the start date is also a February month-end, and the
+/// `end == 31` collapse tests the original un-adjusted start day (`>= 30`).
+pub(crate) fn yearfrac_fraction(
+    mut s1: f64,
+    mut s2: f64,
+    basis: i64,
+    date1904: bool,
+) -> Result<f64, CellError> {
+    if !(0..=4).contains(&basis) {
+        return Err(CellError::Num);
     }
-    let date1904 = session.date1904();
-    let mut s1 = match coerce_date_serial(&session.to_scalar(&args[0]), date1904) {
-        Ok(v) => v.floor(),
-        Err(e) => return EvalValue::error(e),
-    };
-    let mut s2 = match coerce_date_serial(&session.to_scalar(&args[1]), date1904) {
-        Ok(v) => v.floor(),
-        Err(e) => return EvalValue::error(e),
-    };
-    let basis = match args.get(2) {
-        None | Some(EvalValue::Omitted) => 0i64,
-        Some(v) => match session.to_scalar(v).to_i64_trunc(date1904) {
-            Ok(b) if (0..=4).contains(&b) => b,
-            Ok(_) => return EvalValue::error(CellError::Num),
-            Err(e) => return EvalValue::error(e),
-        },
-    };
     if s1 > s2 {
         std::mem::swap(&mut s1, &mut s2);
     }
     if excel_float_eq(s1, s2) {
-        return EvalValue::number(0.0);
+        return Ok(0.0);
     }
-
     match basis {
         0 => {
-            let d360 = fn_days360(
-                session,
-                &[
-                    EvalValue::number(s1),
-                    EvalValue::number(s2),
-                    EvalValue::boolean(false),
-                ],
-            );
-            match session.to_scalar(&d360).to_number(date1904) {
-                Ok(d) => EvalValue::number(d.abs() / 360.0),
-                Err(e) => EvalValue::error(e),
+            let (Some((y1, m1, d1, _, _, _)), Some((y2, m2, d2, _, _, _))) = (
+                serial_to_ymdhms(s1, date1904),
+                serial_to_ymdhms(s2, date1904),
+            ) else {
+                return Err(CellError::Num);
+            };
+            let last_feb1 = gregorian_days_in_month(y1, 2).unwrap_or(28);
+            let last_feb2 = gregorian_days_in_month(y2, 2).unwrap_or(28);
+            let sd_is_feb_last = m1 == 2 && d1 == last_feb1;
+            let ed_is_feb_last = m2 == 2 && d2 == last_feb2;
+            let mut sd = d1 as i32;
+            let mut ed = d2 as i32;
+            if ed_is_feb_last && sd_is_feb_last {
+                ed = 30;
             }
+            if ed == 31 && sd >= 30 {
+                ed = 30;
+            }
+            if sd == 31 || sd_is_feb_last {
+                sd = 30;
+            }
+            let d360 = (y2 - y1) * 360 + ((m2 as i32) - (m1 as i32)) * 30 + (ed - sd);
+            Ok((d360 as f64) / 360.0)
         }
         4 => {
-            let d360 = fn_days360(
-                session,
-                &[
-                    EvalValue::number(s1),
-                    EvalValue::number(s2),
-                    EvalValue::boolean(true),
-                ],
-            );
-            match session.to_scalar(&d360).to_number(date1904) {
-                Ok(d) => EvalValue::number(d.abs() / 360.0),
-                Err(e) => EvalValue::error(e),
-            }
+            let (Some((y1, m1, d1, _, _, _)), Some((y2, m2, d2, _, _, _))) = (
+                serial_to_ymdhms(s1, date1904),
+                serial_to_ymdhms(s2, date1904),
+            ) else {
+                return Err(CellError::Num);
+            };
+            let sd = if d1 == 31 { 30 } else { d1 as i32 };
+            let ed = if d2 == 31 { 30 } else { d2 as i32 };
+            let d360 = (y2 - y1) * 360 + ((m2 as i32) - (m1 as i32)) * 30 + (ed - sd);
+            Ok((d360 as f64) / 360.0)
         }
-        2 => EvalValue::number((s2 - s1) / 360.0),
-        3 => EvalValue::number((s2 - s1) / 365.0),
+        2 => Ok((s2 - s1) / 360.0),
+        3 => Ok((s2 - s1) / 365.0),
         1 => {
             let (Some((y1, m1, d1, _, _, _)), Some((y2, m2, d2, _, _, _))) = (
                 serial_to_ymdhms(s1, date1904),
                 serial_to_ymdhms(s2, date1904),
             ) else {
-                return EvalValue::error(CellError::Num);
+                return Err(CellError::Num);
             };
             let denom = if y1 == y2 {
                 if is_gregorian_leap_year(y1) {
@@ -782,7 +784,6 @@ fn fn_yearfrac(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
                     365.0
                 }
             } else if y2 == y1 + 1 && (m2 < m1 || (m2 == m1 && d2 <= d1)) {
-                // Within 1 year spanning a year boundary: check if Feb 29 falls inside [s1..=s2]
                 let has_feb29 = (is_gregorian_leap_year(y1)
                     && (m1 < 2 || (m1 == 2 && d1 <= 29)))
                     || (is_gregorian_leap_year(y2) && (m2 > 2 || (m2 == 2 && d2 == 29)));
@@ -802,9 +803,36 @@ fn fn_yearfrac(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
                 }
                 sum_days / ((y2 - y1 + 1) as f64)
             };
-            EvalValue::number((s2 - s1) / denom)
+            Ok((s2 - s1) / denom)
         }
-        _ => unreachable!(),
+        _ => Err(CellError::Num),
+    }
+}
+
+fn fn_yearfrac(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+    if args.len() < 2 || args.len() > 3 {
+        return EvalValue::error(CellError::Value);
+    }
+    let date1904 = session.date1904();
+    let s1 = match coerce_date_serial(&session.to_scalar(&args[0]), date1904) {
+        Ok(v) => v.floor(),
+        Err(e) => return EvalValue::error(e),
+    };
+    let s2 = match coerce_date_serial(&session.to_scalar(&args[1]), date1904) {
+        Ok(v) => v.floor(),
+        Err(e) => return EvalValue::error(e),
+    };
+    let basis = match args.get(2) {
+        None | Some(EvalValue::Omitted) => 0i64,
+        Some(v) => match session.to_scalar(v).to_i64_trunc(date1904) {
+            Ok(b) if (0..=4).contains(&b) => b,
+            Ok(_) => return EvalValue::error(CellError::Num),
+            Err(e) => return EvalValue::error(e),
+        },
+    };
+    match yearfrac_fraction(s1, s2, basis, date1904) {
+        Ok(frac) => EvalValue::number(frac),
+        Err(e) => EvalValue::error(e),
     }
 }
 

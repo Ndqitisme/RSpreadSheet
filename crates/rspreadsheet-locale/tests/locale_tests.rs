@@ -896,3 +896,67 @@ fn zh_cn_locale_profile_dates_lcid_and_utf8_safety() {
         Some(0xFFFF_0000)
     );
 }
+
+#[test]
+fn indexed_colors_1_through_56_and_negative_1904_dates() {
+    let en = NumberCulture::EN_US;
+
+    // Every [Color1]..[Color56] resolves to ECMA-376 STANDARD_INDEXED_COLORS[7 + idx].
+    for idx in 1u8..=56 {
+        let fmt = format!("[Color{idx}]0");
+        let out = format_excel_value(42.0, &fmt, &en, false);
+        assert_eq!(out.text, "42");
+        assert_eq!(
+            out.color_argb,
+            Some(rspreadsheet_locale::STANDARD_INDEXED_COLORS[7 + usize::from(idx)]),
+            "mismatch for [Color{idx}]"
+        );
+    }
+    assert_eq!(
+        format_excel_value(42.0, "[Color11]0", &en, false).color_argb,
+        Some(0xFF00_0080)
+    );
+    assert_eq!(
+        format_excel_value(42.0, "[Color44]0", &en, false).color_argb,
+        Some(0xFFFF_CC00)
+    );
+    assert_eq!(
+        format_excel_value(42.0, "[Color56]0", &en, false).color_argb,
+        Some(0xFF33_3333)
+    );
+    assert_eq!(
+        format_excel_value(42.0, "[Color0]0", &en, false).color_argb,
+        None
+    );
+    assert_eq!(
+        format_excel_value(42.0, "[Color57]0", &en, false).color_argb,
+        None
+    );
+
+    // Negative dates and times under the 1904 date system format with leading minus; 1900 yields `########`.
+    assert_eq!(format_excel_value(-0.25, "h:mm", &en, true).text, "-6:00");
+    assert_eq!(
+        format_excel_value(-2.0, "m/d/yyyy", &en, true).text,
+        "-1/3/1904"
+    );
+    assert_eq!(
+        format_excel_value(-1.25, "[h]:mm", &en, true).text,
+        "-30:00"
+    );
+    let two_sec = format_excel_value(-0.25, "h:mm;[Red](h:mm)", &en, true);
+    assert_eq!(two_sec.text, "(6:00)");
+    assert_eq!(two_sec.color_argb, Some(0xFFFF_0000));
+    assert_eq!(
+        format_excel_value(-3_000_000.0, "m/d/yyyy", &en, true).text,
+        "########"
+    );
+
+    assert_eq!(
+        format_excel_value(-0.25, "h:mm", &en, false).text,
+        "########"
+    );
+    assert_eq!(
+        format_excel_value(-2.0, "m/d/yyyy", &en, false).text,
+        "########"
+    );
+}

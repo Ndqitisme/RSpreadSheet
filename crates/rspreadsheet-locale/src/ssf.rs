@@ -176,9 +176,24 @@ pub fn format_excel_value(
     }
 
     if section_is_datetime(&parsed.tokens) {
-        // Excel displays `########` for negative serial dates.
+        // Excel 1900 displays `########` for negative serial dates; Excel 1904 formats
+        // the magnitude as a positive 1904 date/time with a leading minus when the section
+        // does not already format negative values explicitly.
         if clean_val < 0.0 {
-            return FormattedText::with_color("########".to_string(), parsed.color_argb);
+            if !date1904 {
+                return FormattedText::with_color("########".to_string(), parsed.color_argb);
+            }
+            let text =
+                format_datetime_tokens(&parsed.tokens, -clean_val, culture, parsed.locale, true);
+            if text == "########" {
+                return FormattedText::with_color(text, parsed.color_argb);
+            }
+            let signed = if auto_minus {
+                format!("-{text}")
+            } else {
+                text
+            };
+            return FormattedText::with_color(signed, parsed.color_argb);
         }
         let text =
             format_datetime_tokens(&parsed.tokens, clean_val, culture, parsed.locale, date1904);
@@ -500,6 +515,23 @@ fn parse_excel_lcid(loc: &str) -> Option<LocaleId> {
     LocaleId::from_locale_tag(trimmed)
 }
 
+/// Standard ECMA-376 Part 1 §18.8.27 64-entry indexed color table (`0xAARRGGBB`).
+///
+/// Entries `0..=7` duplicate the 8 legacy EGA colors; entries `8..=63` are the 56 indexed
+/// workbook palette colors referenced by `[Color1]` through `[Color56]` in number formats.
+pub const STANDARD_INDEXED_COLORS: [u32; 64] = [
+    0xFF00_0000, 0xFFFF_FFFF, 0xFFFF_0000, 0xFF00_FF00, 0xFF00_00FF, 0xFFFF_FF00, 0xFFFF_00FF,
+    0xFF00_FFFF, 0xFF00_0000, 0xFFFF_FFFF, 0xFFFF_0000, 0xFF00_FF00, 0xFF00_00FF, 0xFFFF_FF00,
+    0xFFFF_00FF, 0xFF00_FFFF, 0xFF80_0000, 0xFF00_8000, 0xFF00_0080, 0xFF80_8000, 0xFF80_0080,
+    0xFF00_8080, 0xFFC0_C0C0, 0xFF80_8080, 0xFF99_99FF, 0xFF99_3366, 0xFFFF_FFCC, 0xFFCC_FFFF,
+    0xFF66_0066, 0xFFFF_8080, 0xFF00_66CC, 0xFFCC_CCFF, 0xFF00_0080, 0xFFFF_00FF, 0xFFFF_FF00,
+    0xFF00_FFFF, 0xFF80_0080, 0xFF80_0000, 0xFF00_8080, 0xFF00_00FF, 0xFF00_CCFF, 0xFFCC_FFFF,
+    0xFFCC_FFCC, 0xFFFF_FF99, 0xFF99_CCFF, 0xFFFF_99CC, 0xFFCC_99FF, 0xFFFF_CC99, 0xFF33_66FF,
+    0xFF33_CCCC, 0xFF99_CC00, 0xFFFF_CC00, 0xFFFF_9900, 0xFFFF_6600, 0xFF66_6699, 0xFF96_9696,
+    0xFF00_3366, 0xFF33_9966, 0xFF00_3300, 0xFF33_3300, 0xFF99_3300, 0xFF99_3366, 0xFF33_3399,
+    0xFF33_3333,
+];
+
 fn parse_named_color(inner: &str) -> Option<u32> {
     let t = inner.trim();
     if t.eq_ignore_ascii_case("Black") {
@@ -525,19 +557,10 @@ fn parse_named_color(inner: &str) -> Option<u32> {
         && t.len() > 5
     {
         let idx: u8 = t[5..].trim().parse().ok()?;
-        match idx {
-            1 => Some(0xFF00_0000),
-            2 => Some(0xFFFF_FFFF),
-            3 => Some(0xFFFF_0000),
-            4 => Some(0xFF00_FF00),
-            5 => Some(0xFF00_00FF),
-            6 => Some(0xFFFF_FF00),
-            7 => Some(0xFFFF_00FF),
-            8 => Some(0xFF00_FFFF),
-            9 => Some(0xFF80_0000),
-            10 => Some(0xFF00_8000),
-            _ if (1..=56).contains(&idx) => Some(0xFF4A_4F56),
-            _ => None,
+        if (1..=56).contains(&idx) {
+            Some(STANDARD_INDEXED_COLORS[7 + usize::from(idx)])
+        } else {
+            None
         }
     } else {
         None
