@@ -20,35 +20,15 @@ import {
   registerViewerPkgLoader,
   resetViewerWasmRuntime,
   setDefaultAssetBaseUrl,
-  type ViewerPkgGlue,
 } from './wasm-loader.js';
+import { captureCurrentScriptBaseUrl } from './wasm-utils.js';
 import { init, mount, preview } from './viewer.js';
 import { createVue2Component, createVue3Component } from './vue-core.js';
 
 // Capture script base URL synchronously before any async callbacks!
-(() => {
-  try {
-    if (typeof document !== 'undefined') {
-      const cur = document.currentScript as HTMLScriptElement | null;
-      if (cur?.src) {
-        setDefaultAssetBaseUrl(new URL('./', cur.src).href);
-        return;
-      }
-      const scripts = document.scripts;
-      for (let i = scripts.length - 1; i >= 0; i--) {
-        const src = scripts[i]?.src;
-        if (src && /rspreadsheet[-_]?viewer/i.test(src)) {
-          setDefaultAssetBaseUrl(new URL('./', src).href);
-          return;
-        }
-      }
-    }
-  } catch {
-    // fallback handled by resolveAssetBaseUrl
-  }
-})();
+setDefaultAssetBaseUrl(captureCurrentScriptBaseUrl(/rspreadsheet[-_]?viewer/i));
 
-registerViewerPkgLoader(() => Promise.resolve(viewerPkg as unknown as ViewerPkgGlue));
+registerViewerPkgLoader(() => Promise.resolve(viewerPkg));
 
 const Vue2Component = createVue2Component(mount);
 

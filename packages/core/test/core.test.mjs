@@ -9183,9 +9183,9 @@ test('rejected collaboration edits show distinct localized save-copy guidance an
   const dom = installPhase2DomMock();
   try {
     for (const [locale, forbiddenSub, tooLargeSub, malformedSub, unsyncedSub, forbiddenClock] of [
-      ['vi-VN', 'bản sao .xlsx', '16 MB', 'bản sao .xlsx', '2 thay đổi chưa đồng bộ', 'ngày giờ'],
+      ['vi-VN', 'bản sao .xlsx', '16 MiB', 'bản sao .xlsx', '2 thay đổi chưa đồng bộ', 'ngày giờ'],
       ['en-US', '.xlsx copy', '16 MiB', '.xlsx copy', '2 unsynced change(s)', 'date and time'],
-      ['zh-CN', '.xlsx 副本', '16 MB', '.xlsx 副本', '2 项更改未同步', '日期时间'],
+      ['zh-CN', '.xlsx 副本', '16 MiB', '.xlsx 副本', '2 项更改未同步', '日期时间'],
     ]) {
       const el = dom.mountElement((elem) => {
         elem.setAttribute('locale', locale);

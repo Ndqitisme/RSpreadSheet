@@ -1,6 +1,6 @@
 # Hướng dẫn Tự Triển khai Máy chủ Cộng tác LAN / On-Premise (`rspreadsheet-server`)
 
-`rspreadsheet-server` là máy chủ cộng tác bảng tính thời gian thực (`RSWS v1`) viết bằng Rust (`#![forbid(unsafe_code)]`, `0` phụ thuộc cơ sở dữ liệu ngoài), lưu bền vững bằng Write-Ahead Log `.rswal` có kiểm tổng CRC-32 và ghi tệp `.xlsx` nguyên tử kèm bản sao lưu `.xlsx.bak`.
+`rspreadsheet-server` là máy chủ cộng tác bảng tính thời gian thực (`RSWS v2`) viết bằng Rust (`#![forbid(unsafe_code)]`, `0` phụ thuộc cơ sở dữ liệu ngoài), lưu bền vững bằng Write-Ahead Log `.rswal` có kiểm tổng CRC-32 và ghi tệp `.xlsx` nguyên tử kèm bản sao lưu `.xlsx.bak`.
 
 ---
 
@@ -92,6 +92,7 @@ Khi cùng đặt cả hai, **cờ CLI ghi đè biến môi trường**. Luôn ư
 | `--room <ROOM_ID>` | `RSPREADSHEET_ROOM` | `default` *(hoặc suy từ tên `--xlsx`)* | Khóa cố định 1 phòng (`[a-zA-Z0-9_-]{1,64}`, chặn path traversal & tên thiết bị Windows). |
 | `--data-dir <DIR>` | `RSPREADSHEET_DATA_DIR` | `rspreadsheet-data` *(hoặc `.rspreadsheet-wal` cạnh `--xlsx`)* | Thư mục lưu `.rswal` WAL và `.xlsx` bền vững (không bao giờ mặc định vào `%TEMP%`). |
 | `--xlsx <FILE.xlsx>` | `RSPREADSHEET_XLSX` | *(không)* | Chia sẻ 1 tệp `.xlsx` cụ thể kèm lưu nguyên tử & sao lưu `.xlsx.bak`. |
+| `--timezone <OFFSET>` | `RSPREADSHEET_TIMEZONE` | `UTC` | Múi giờ của phòng cộng tác (`UTC`, `Z`, `+07:00`, `-05:00`, `-720..+840` phút), đồng bộ qua `SERVER_WELCOME` để `TODAY()`/`NOW()` khớp nhau giữa các máy khách và bản xuất từ máy chủ. |
 | `--pin <6-DIGITS>` | `RSPREADSHEET_PIN` | *(tự sinh CSPRNG nếu không có auth nào khác)* | Mã PIN 6 chữ số (`000000..999999`) quyền đọc-ghi. |
 | `--token <TOKEN>` | `RSPREADSHEET_TOKEN` | *(không)* | Bearer token tĩnh quyền đọc-ghi (`ReadWrite`). |
 | `--read-only-token <TOKEN>` | `RSPREADSHEET_READ_ONLY_TOKEN` | *(không)* | Bearer token tĩnh quyền chỉ xem (`ReadOnly`, phải khác `--token`). |

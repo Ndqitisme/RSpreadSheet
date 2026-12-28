@@ -112,7 +112,7 @@ function argbToCss(argb: number): string {
 }
 
 const colLettersCache: string[] = [];
-export function colToLetters(col: number): string {
+function colToLetters(col: number): string {
   if (col < 16384 && colLettersCache[col]) return colLettersCache[col]!;
   let n = col + 1;
   let s = '';

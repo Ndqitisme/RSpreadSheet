@@ -95,7 +95,9 @@ function translateFormulaParserReason(reason: string, lang: EngineErrorLocale): 
       return lang === 'vi' ? viText : zhText;
     }
   }
-  return lang === 'zh' ? '请检查括号、引号与参数分隔符' : trimmed;
+  return lang === 'zh'
+    ? '请检查括号、引号与参数分隔符'
+    : 'kiểm tra dấu ngoặc, dấu nháy và dấu phân tách tham số';
 }
 
 const STATIC_WASM_ERRORS: Readonly<Record<string, LocalizedTriple>> = {

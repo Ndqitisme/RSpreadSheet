@@ -15,7 +15,7 @@ flowchart TD
         LAYOUT["rspreadsheet-layout (Fenwick, CellInkMap, RSF1)"]
         XLSX["rspreadsheet-xlsx (OPC miniz_oxide, DrawingML, CSV)"]
         IOXLS["rspreadsheet-io-xls (calamine BIFF8/BIFF5)"]
-        COLLAB["rspreadsheet-collab (2D CRDT + RSOP + RSWS v1)"]
+        COLLAB["rspreadsheet-collab (2D CRDT + RSOP + RSWS v2)"]
         WASM["rspreadsheet-wasm (Full WorkbookEngine + smart_data)"]
         VIEWERWASM["rspreadsheet-viewer-wasm (Ultra-light ViewerEngine)"]
         XLSWASM["rspreadsheet-xls-wasm (Lazy .xls decoder)"]
@@ -127,7 +127,7 @@ Toàn bộ **11 crate dưới `crates/`** bật `#![forbid(unsafe_code)]` (chỉ
 | `rspreadsheet-wasm` | `1.89` | `model`, `locale`, `calc`, `layout`, `xlsx`, `collab` (optional) | Xuất `#[wasm_bindgen] WorkbookEngine`, `RSF1` zero-copy, động cơ dữ liệu thông minh `smart_data.rs` (Flash Fill, Smart Data Cleanup, Column Stats, Randomize, Local Filter Views), API vẽ ảnh/media (`get_sheet_drawings_json`, `get_media_bytes`, `get_media_mime`, `has_uncached_formulas`), hoàn toàn không chứa `calamine`/`encoding_rs`. |
 | `rspreadsheet-viewer-wasm` | `1.89` | `model`, `locale`, `layout`, `xlsx` | Xuất `#[wasm_bindgen] ViewerEngine` chỉ đọc siêu nhẹ: loại bỏ hoàn toàn `calc`, `collab`, `io-xls`, regex và bộ ghi/chỉnh sửa; hỗ trợ `RSF1`, định dạng có điều kiện phi công thức, DrawingML/media, sheet ẩn, tìm kiếm `Ctrl+F`, copy HTML/TSV, và mã lỗi có cấu trúc. |
 | `rspreadsheet-xls-wasm` | `1.89` | `model`, `io-xls`, `xlsx` | Chunk WASM tách rời chuyển đổi `.xls` OLE2 sang `.xlsx` hoặc TSV theo từng sheet. |
-| `rspreadsheet-server` | `1.89` | `model`, `locale`, `calc`, `collab`, `xlsx` | Máy chủ Axum/Tungstenite `RSWS v1` vừa nhúng in-process trong Desktop vừa chạy độc lập, xác thực PIN/Bearer/HMAC-SHA256 an toàn UTF-8, WAL `.rswal` CRC-32 và lưu `.xlsx` nguyên tử. |
+| `rspreadsheet-server` | `1.89` | `model`, `locale`, `calc`, `collab`, `xlsx` | Máy chủ Axum/Tungstenite `RSWS v2` vừa nhúng in-process trong Desktop vừa chạy độc lập, xác thực PIN/Bearer/HMAC-SHA256 an toàn UTF-8, WAL `.rswal` CRC-32 và lưu `.xlsx` nguyên tử. |
 | `rspreadsheet-desktop` (`apps/desktop`) | `1.92` | `model`, `xlsx`, `io-xls`, `server` | Ứng dụng Desktop gốc `wry 0.58` + `tao 0.38` + WebView2 COM (`SharedBuffer`, `PrintToPdf`, hộp thoại tệp COM STA `IFileOpenDialog`/`IFileSaveDialog`, khôi phục sự cố nhị phân `POST /__ipc/recovery-save`, biểu tượng Rust-"R", multi-tab, 1-click LAN Share + QR). |
 
 ---
@@ -139,7 +139,7 @@ Toàn bộ **11 crate dưới `crates/`** bật `#![forbid(unsafe_code)]` (chỉ
 | `@rspreadsheet/theme` | Token màu *Warm Stone* Light/Dark (`tokens.css`), `LIGHT_CANVAS_TOKENS`, `DARK_CANVAS_TOKENS`, `PEER_PRESENCE_PALETTE` (12 slot), hàm `wcagContrastRatio` / `meetsWcagAA` / `toRustThemeArgs`, bộ icon SVG Lucide tự lưu trữ, và biểu tượng thương hiệu nguồn duy nhất `BRAND_LOGO_SVG` / `renderBrandLogoSvg`. |
 | `@rspreadsheet/plugin-sdk` | Hợp đồng TypeScript không phụ thuộc ngoài cho 5 điểm mở rộng (`custom-function`, `cell-decorator`, `ui-slot`, `locale-theme`, `sync-adapter`), `BuiltinLocaleId` (`vi-VN`/`en-US`/`zh-CN`), tra cứu `i18n` không phân biệt hoa thường & theo tiền tố ngôn ngữ, trình kiểm `SemVer 2.0.0`, và `PluginRegistry` cách ly lỗi. |
 | `@rspreadsheet/collab` | Codec nhị phân `RSWS v2` khớp byte 100% với Rust `rspreadsheet-collab`, `LanCollabClient` (bắt tay kiểm tra phiên bản, backoff + jitter, presence throttle `>= 50 ms`, cách ly op bị từ chối vào `rejected_deltas`), và kho lưu ngoại tuyến `IndexedDbOpStore` / `MemoryOpStore`. |
-| `@rspreadsheet/core` | Bộ giải mã `RSF1` zero-copy, `CanvasViewportRenderer` 4 khung 60 FPS, tầng ảnh `DrawingLayer` LRU theo viewport, `SpreadsheetInputController` (IME tiếng Việt/CJK + Point Mode), danh mục tự hoàn thành 313 hàm (`vi-VN`/`en-US`/`zh-CN`), chuẩn hóa lỗi `[WASM_*]` 3 ngôn ngữ (`engine-errors.ts`), Dropdown tìm kiếm + Colored Chips, Focus Crosshair, clipboard 2 chiều HTML/TSV hỗ trợ dự phòng trên HTTP không bảo mật, động cơ phân trang in vector (kèm ảnh/hình nền sáng), `WasmBackendAdapter` / `EmptyPlaceholderBackend` / `StandaloneLightBackend`, và Web Component `<r-spreadsheet>` (`viewer`, `hide-app-actions`, `flat`). |
+| `@rspreadsheet/core` | Bộ giải mã `RSF1` zero-copy, `CanvasViewportRenderer` 4 khung 60 FPS, tầng ảnh `DrawingLayer` LRU theo viewport, `SpreadsheetInputController` (IME tiếng Việt/CJK + Point Mode), danh mục tự hoàn thành 313 hàm (`vi-VN`/`en-US`/`zh-CN`), chuẩn hóa lỗi `[WASM_*]` 3 ngôn ngữ (`engine-errors.ts`), Dropdown tìm kiếm + Colored Chips, Focus Crosshair, clipboard 2 chiều HTML/TSV hỗ trợ dự phòng trên HTTP không bảo mật, động cơ phân trang in vector (kèm ảnh/hình nền sáng), `WasmBackendAdapter` / `StandaloneLightBackend` (cùng `EmptyPlaceholderBackend` nội bộ cho gói nhúng), và Web Component `<r-spreadsheet>` (`viewer`, `hide-app-actions`, `flat`). |
 | `@rspreadsheet/react` | Thành phần `<RSpreadsheet />` an toàn SSR & React 18/19 StrictMode (hỗ trợ `viewer`, `mode="viewer"`, `hideAppActions`, `flat`, `zh-CN`, `onPrintRequest`, `onSaveWarning`, `onExport`, `getUnsupportedContent`, `setAnimationsPaused`) cùng 3 hook `useRSpreadsheet`, `useSheetSelection`, `useSheetCollabStatus`. |
 | `@rspreadsheet/viewer` | Gói xem chỉ đọc siêu nhẹ nhúng bằng 1 thẻ `<script>` (`rspreadsheet-viewer.iife.js` + `rspreadsheet_viewer_bg.wasm.gz` giải nén qua `DecompressionStream`), xuất tiện ích dùng chung `@rspreadsheet/viewer/wasm-utils`, ESM và component Vue 2.7 (`window.RSpreadsheetViewerVue2` / `@rspreadsheet/viewer/vue2`) + Vue 3 (`@rspreadsheet/viewer/vue3`), tự nhận `.xls` và tính lại công thức thiếu cache khi cần. |
 | `@rspreadsheet/embed` | Gói nhúng trình chỉnh sửa 1 thẻ `<script>` (`rspreadsheet-editor.iife.js`, đã tách sạch `StandaloneLightBackend` qua `EmptyPlaceholderBackend`, kèm `rspreadsheet-viewer.iife.js`, tệp `.wasm`/`.wasm.gz` gắn hash nội dung và `VERSION.json`) dành cho trang web truyền thống không có bundler. |
@@ -221,7 +221,7 @@ flowchart LR
 
 ## 7. An toàn UTF-8 (`rspreadsheet_model::utf8`) & Phục hồi bẫy WASM
 
-- **Tầng Rust (`crates/rspreadsheet-model/src/utf8.rs`, MSRV 1.75, 0 phụ thuộc):** cung cấp 4 hàm cắt chuỗi theo ranh giới ký tự UTF-8 hợp lệ: `strip_ascii_prefix_ignore_case`, `strip_ascii_suffix_ignore_case`, `starts_with_ascii_ignore_case`, và `prefix_at_most_bytes`. Toàn bộ các vị trí cắt chuỗi theo byte trên dữ liệu đầu vào trong `rspreadsheet-xlsx` (`prefix.rs`), `rspreadsheet-calc` (`xlfn.rs`, `parser.rs`, `text_regex.rs`), `rspreadsheet-io-xls`, `rspreadsheet-locale` (`ssf.rs`), `rspreadsheet-collab` (`records.rs`), và `rspreadsheet-server` (`auth.rs`, `crdt_formula.rs`, `room.rs`) đã được thống nhất qua helper này — loại bỏ hoàn toàn nguy cơ panic trên tên vùng/công thức/mã định dạng có chữ Hán, tiếng Việt hoặc emoji, cũng như lỗ hổng DoS từ xa qua thông tin đăng nhập UTF-8 khi máy chủ chạy `panic = "abort"`.
+- **Tầng Rust (`crates/rspreadsheet-model/src/utf8.rs`, MSRV 1.75, 0 phụ thuộc):** cung cấp 4 hàm cắt chuỗi theo ranh giới ký tự UTF-8 hợp lệ: `strip_ascii_prefix_ignore_case`, `strip_ascii_suffix_ignore_case`, `starts_with_ascii_ignore_case`, và `prefix_at_most_bytes`. Toàn bộ các vị trí cắt chuỗi theo byte trên dữ liệu đầu vào trong `rspreadsheet-xlsx` (`prefix.rs`), `rspreadsheet-calc` (`xlfn.rs`, `parser.rs`, `text_regex.rs`), `rspreadsheet-io-xls`, `rspreadsheet-locale` (`ssf.rs`), `rspreadsheet-collab` (`records.rs`), và `rspreadsheet-server` (`auth.rs`, `room.rs`) đã được thống nhất qua helper này — loại bỏ hoàn toàn nguy cơ panic trên tên vùng/công thức/mã định dạng có chữ Hán, tiếng Việt hoặc emoji, cũng như lỗ hổng DoS từ xa qua thông tin đăng nhập UTF-8 khi máy chủ chạy `panic = "abort"`.
 - **Tầng WASM (`packages/wasm/src/index.ts`, `packages/viewer/src/wasm-loader.ts`):** mọi lệnh gọi vào `WorkbookEngine` và `ViewerEngine` đều qua lớp phát hiện bẫy `isWasmTrapError` (`WebAssembly.RuntimeError` / `WASM_RUNTIME_TRAP`). Khi xảy ra bẫy, `resetWasmRuntime()` (hoặc `resetViewerWasmRuntime()`) lập tức xóa trạng thái module cũ, tăng `runtimeGeneration` và khởi tạo một `WebAssembly.Instance` + `WebAssembly.Memory` mới sạch cho lần mở tệp kế tiếp; các handle cũ gọi `.free()` trở thành no-op an toàn.
 
 ---
@@ -252,13 +252,13 @@ Thay vì dùng CRDT văn bản tổng quát nặng bộ nhớ, `rspreadsheet-col
 
 | Tag | Tên khung | Trường chính |
 |---|---|---|
-| `0x01` | `CLIENT_HELLO` | `version=2` (tương thích kiểm tra với v1/v2), `flags`, `roomId`, `auth` (PIN / Bearer / HMAC), `stateVector`, `displayName?`, capability/op version |
+| `0x01` | `CLIENT_HELLO` | `protocol_version` (`2`, kiểm tra tương thích với v1/v2 lúc bắt tay), `flags`, `roomId`, `auth` (PIN / Bearer / HMAC), `stateVector`, `displayName?` |
 | `0x02` | `SERVER_WELCOME` | `assignedPeerId`, `colorSlot (0..11)`, `missingDelta`, `activePeers[]`, phần mở rộng `roomTimezoneOffsetMinutes` (`0x08`) |
 | `0x03` | `OP_DELTA` | `flags`, `delta (RSOP)`, `originPeerId?`, `clientSeq?` |
 | `0x04` | `PRESENCE_UPDATE` | `flags` (cursor/selection/leaving/stableU64), `peerId`, `colorSlot`, `sheetId`, `name`, tọa độ |
 | `0x05` | `ACK_CHECKPOINT` | `flags`, `serverStateVector`, `serverTimestampMs?`, `ackedClientSeq?` (chỉ xóa hàng đợi IndexedDB khi khớp đúng seq) |
 | `0x7D` | `ATTRIBUTED_ERROR` | Khung lỗi gắn đích danh `clientSeq` để máy khách cách ly đúng op bị từ chối (`rejected_deltas`) mà không xóa nhầm op phía sau |
-| `0x7F` | `ERROR_FRAME` | `errorCode (u16)` (gồm `PROTOCOL_VERSION_MISMATCH`, `ATTACHMENTS_OMITTED = 4002`, `FORBIDDEN_WRITE`, `FRAME_TOO_LARGE`) + `reason` UTF-8 có cấu trúc |
+| `0x7F` | `ERROR_FRAME` | `errorCode (u16)` (gồm `INVALID_PROTOCOL = 1001` cho sai lệch phiên bản, `ATTACHMENTS_OMITTED = 4002`, `FORBIDDEN_WRITE`, `FRAME_TOO_LARGE`) + `reason` UTF-8 có cấu trúc |
 
 ---
 

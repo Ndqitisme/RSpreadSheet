@@ -2293,9 +2293,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     this.inputController = new SpreadsheetInputController({
       backend: this.backend,
       renderer: this.renderer,
-      textarea: mirror as unknown as ConstructorParameters<
-        typeof SpreadsheetInputController
-      >[0]['textarea'],
+      textarea: mirror,
       ariaLiveRegion: this.ariaLiveEl,
       ariaActiveCellNode: this.ariaCellEl,
       readOnly: this.hasAttribute('readonly') || this.isViewerMode,

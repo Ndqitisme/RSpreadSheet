@@ -214,6 +214,7 @@ export interface Canvas2DContextLike extends DecoratorCanvasContext {
   rotate?(angle: number): void;
   scale(x: number, y: number): void;
   setLineDash(segments: number[]): void;
+  stroke(path?: Path2D): void;
   fillText(text: string, x: number, y: number, maxWidth?: number): void;
   measureText(text: string): { readonly width: number };
   createLinearGradient(
@@ -505,7 +506,7 @@ export class CanvasViewportRenderer {
       options.requestFrame ??
       (typeof requestAnimationFrame === 'function'
         ? (cb) => requestAnimationFrame(cb)
-        : (cb) => setTimeout(() => cb(Date.now()), 16) as unknown as number);
+        : (cb) => Number(setTimeout(() => cb(Date.now()), 16)));
     this.canFrame =
       options.cancelFrame ??
       (typeof cancelAnimationFrame === 'function'
@@ -519,7 +520,7 @@ export class CanvasViewportRenderer {
       options.doc !== undefined
         ? options.doc
         : typeof document !== 'undefined'
-          ? (document as unknown as VisibilityDocumentLike)
+          ? document
           : null;
     this.win =
       options.win !== undefined
@@ -3496,7 +3497,7 @@ export class CanvasViewportRenderer {
       ctx.save();
       ctx.translate(ov.xPx + 3, ov.yPx + 3);
       ctx.scale(12 / 24, 12 / 24);
-      (ctx as unknown as CanvasRenderingContext2D).stroke(filterPath);
+      ctx.stroke(filterPath);
       ctx.restore();
     } else {
       ctx.beginPath();

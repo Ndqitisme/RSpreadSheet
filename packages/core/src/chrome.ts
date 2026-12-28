@@ -298,8 +298,8 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
   copy: 'Sao chép',
   cut: 'Cắt',
   paste: 'Dán',
-  copyFailed: 'Không thể sao chép vào bảng nhớ tạm. Hãy bấm Ctrl+C.',
-  pasteBlockedHttp: 'Trình duyệt chặn dán từ menu trên HTTP — hãy bấm Ctrl+V.',
+  copyFailed: 'Không thể sao chép vào bảng nhớ tạm. Bấm Ctrl+C.',
+  pasteBlockedHttp: 'Trình duyệt chặn dán từ menu trên HTTP — bấm Ctrl+V.',
   insertRowAbove: 'Chèn dòng phía trên',
   deleteRow: 'Xóa dòng đang chọn',
   insertColLeft: 'Chèn cột bên trái',
@@ -367,7 +367,7 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
   syncRejected:
     'Máy chủ từ chối thay đổi do thiếu quyền ghi. Thay đổi cục bộ chưa được lưu lên phòng; lưu bản sao .xlsx để tránh mất dữ liệu.',
   syncFrameTooLarge:
-    'Thay đổi vượt giới hạn 16 MB mỗi gói nên chưa được gửi lên phòng. Lưu bản sao .xlsx hoặc tách nhỏ thao tác, sau đó thử lại.',
+    'Thay đổi vượt giới hạn 16 MiB mỗi gói nên chưa được gửi lên phòng. Lưu bản sao .xlsx hoặc tách nhỏ thao tác, sau đó thử lại.',
   syncMalformedRejected:
     'Máy chủ từ chối gói thay đổi cục bộ. Dữ liệu trên màn hình chưa được lưu lên phòng; lưu bản sao .xlsx trước khi kết nối lại.',
   syncUnsyncedChip: '{0} thay đổi chưa đồng bộ',
@@ -795,7 +795,7 @@ export const ZH_CN_MESSAGES: ChromeMessages = Object.freeze({
   syncRejected:
     '由于缺少写入权限，服务器拒绝了此更改。本地更改尚未保存到房间；请导出本地 .xlsx 副本以免丢失数据。',
   syncFrameTooLarge:
-    '此更改超出 16 MB 单帧上限，未发送至房间。请导出本地 .xlsx 副本或拆分操作后重试。',
+    '此更改超出 16 MiB 单帧上限，未发送至房间。请导出本地 .xlsx 副本或拆分操作后重试。',
   syncMalformedRejected:
     '服务器拒绝了本地更改数据包。屏幕上的修改尚未保存到房间；请在重新连接前导出本地 .xlsx 副本。',
   syncUnsyncedChip: '{0} 项更改未同步',

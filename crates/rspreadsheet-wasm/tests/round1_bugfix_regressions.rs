@@ -1138,18 +1138,15 @@ fn regression_62_4_duplicate_sheet_collab_preserves_cse_array_with_self_sheet_re
     );
 
     // Syncing duplicated sheet to a joining peer must also preserve CSE array flag in CRDT!
-    #[cfg(feature = "collab")]
-    {
-        let delta = e.collab_export_delta_native(&[]).unwrap();
-        let p2 = WorkbookEngine::join_room_native("en-US", 8_204, &delta, NOW + 10.0).unwrap();
-        let saved_p2 = p2.save_xlsx_native().unwrap();
-        let zip_p2 = OpcArchive::read(&saved_p2).unwrap();
-        let sh2_p2 = std::str::from_utf8(zip_p2.get("xl/worksheets/sheet2.xml").unwrap()).unwrap();
-        assert!(
-            sh2_p2.contains(r#"<f t="array" ref="C1">SUM(A1:A3*B1:B3)</f>"#),
-            "peer 2 must receive CSE t=\"array\" ref=\"C1\" on duplicated sheet: {sh2_p2}"
-        );
-    }
+    let delta = e.collab_export_delta_native(&[]).unwrap();
+    let p2 = WorkbookEngine::join_room_native("en-US", 8_204, &delta, NOW + 10.0).unwrap();
+    let saved_p2 = p2.save_xlsx_native().unwrap();
+    let zip_p2 = OpcArchive::read(&saved_p2).unwrap();
+    let sh2_p2 = std::str::from_utf8(zip_p2.get("xl/worksheets/sheet2.xml").unwrap()).unwrap();
+    assert!(
+        sh2_p2.contains(r#"<f t="array" ref="C1">SUM(A1:A3*B1:B3)</f>"#),
+        "peer 2 must receive CSE t=\"array\" ref=\"C1\" on duplicated sheet: {sh2_p2}"
+    );
 }
 
 /// #62 #3 (end-to-end Custom Data Validation via `validate_input` for cases a, b, c + direct `B1#`).

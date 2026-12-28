@@ -841,8 +841,6 @@ impl<Id> Hash for AxisSpanWitness<Id> {
 impl<Id: StableAxisId> AxisSpanWitness<Id> {
     /// Legacy window constant preserved for API compatibility.
     pub const CAP: usize = 2048;
-    /// Legacy span constant preserved for API compatibility.
-    pub const FULL_SPAN_CAP: usize = 4096;
 
     /// Captures all materialized `StableId`s across `[idx1.min(idx2) ..= idx1.max(idx2)]`.
     pub fn capture(axis: Option<&AxisIndex<Id>>, idx1: u32, idx2: u32) -> Self {

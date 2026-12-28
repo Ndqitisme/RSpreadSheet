@@ -18,40 +18,20 @@
  */
 
 import * as wasmPkg from '../../wasm/dist/pkg/rspreadsheet_wasm.js';
+import { captureCurrentScriptBaseUrl } from '@rspreadsheet/viewer/wasm-utils';
 import {
   initEditorWasm,
   isWasmTrapError,
   registerEditorPkgLoader,
   resetEditorWasmRuntime,
   setDefaultEditorAssetBaseUrl,
-  type EditorPkgGlue,
 } from './editor-wasm-loader.js';
 import { SaveCancelledError, init, isSaveCancelled } from './editor.js';
 
 // Capture script base URL synchronously before any async callbacks run!
-(() => {
-  try {
-    if (typeof document !== 'undefined') {
-      const cur = document.currentScript as HTMLScriptElement | null;
-      if (cur?.src) {
-        setDefaultEditorAssetBaseUrl(new URL('./', cur.src).href);
-        return;
-      }
-      const scripts = document.scripts;
-      for (let i = scripts.length - 1; i >= 0; i--) {
-        const src = scripts[i]?.src;
-        if (src && /rspreadsheet[-_]?editor/i.test(src)) {
-          setDefaultEditorAssetBaseUrl(new URL('./', src).href);
-          return;
-        }
-      }
-    }
-  } catch {
-    // Fallback resolved lazily via resolveEditorAssetBaseUrl
-  }
-})();
+setDefaultEditorAssetBaseUrl(captureCurrentScriptBaseUrl(/rspreadsheet[-_]?editor/i));
 
-registerEditorPkgLoader(() => Promise.resolve(wasmPkg as unknown as EditorPkgGlue));
+registerEditorPkgLoader(() => Promise.resolve(wasmPkg));
 
 const api = {
   init,

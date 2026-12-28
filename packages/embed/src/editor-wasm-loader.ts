@@ -11,8 +11,10 @@ import {
   isGzipBytes,
   isWasmMagic,
   isWasmTrapError,
+  lazyConvertXlsToXlsxShared,
   resolveScriptBaseUrl,
   resolveUrlAgainstPage,
+  resolveWasmBinaryInput,
 } from '@rspreadsheet/viewer/wasm-utils';
 import type { EditorErrorCode, EditorWasmBinaryInput } from './types.js';
 
@@ -132,31 +134,15 @@ export function fetchEditorWasmBinary(
 async function resolveEditorWasmSource(
   options: LoadEditorWasmOptions,
 ): Promise<Uint8Array | WebAssembly.Module> {
-  const input = options.wasmUrl;
-  if (typeof WebAssembly !== 'undefined' && input instanceof WebAssembly.Module) {
-    return input;
-  }
-  if (input instanceof Uint8Array) {
-    return isGzipBytes(input) ? inflateGzipBytes(input) : input;
-  }
-  if (input instanceof ArrayBuffer) {
-    const u8 = new Uint8Array(input);
-    return isGzipBytes(u8) ? inflateGzipBytes(u8) : u8;
-  }
-  if (typeof input === 'string' || input instanceof URL) {
-    const str = String(input);
-    if (str.endsWith('.gz')) {
-      return fetchEditorWasmBinary(input, str.slice(0, -3), options.fetch);
-    }
-    return fetchEditorWasmBinary(input, null, options.fetch);
-  }
-  if (cachedWasmSource !== null) {
-    return cachedWasmSource;
-  }
   const base = resolveEditorAssetBaseUrl(options.baseUrl);
-  const gzUrl = `${base}${EDITOR_WASM_GZ_NAME}`;
-  const rawUrl = `${base}${EDITOR_WASM_RAW_NAME}`;
-  return fetchEditorWasmBinary(gzUrl, rawUrl, options.fetch);
+  return resolveWasmBinaryInput({
+    input: options.wasmUrl,
+    cached: cachedWasmSource,
+    defaultGzUrl: `${base}${EDITOR_WASM_GZ_NAME}`,
+    defaultRawUrl: `${base}${EDITOR_WASM_RAW_NAME}`,
+    fetchImpl: options.fetch,
+    createError: editorLoadError,
+  });
 }
 
 /**
@@ -498,65 +484,23 @@ export async function lazyConvertXlsToXlsx(
     readonly xlsConverter?: (bytes: Uint8Array) => Promise<Uint8Array>;
   } = {},
 ): Promise<Uint8Array> {
-  if (options.xlsConverter) {
-    return options.xlsConverter(ole2Bytes);
-  }
-  if (!cachedXlsConverter) {
-    const base = resolveEditorAssetBaseUrl(options.baseUrl);
-    const loaderUrl = options.xlsLoaderUrl
-      ? resolveUrlAgainstPage(options.xlsLoaderUrl)
-      : `${base}${XLS_LOADER_JS_NAME}`;
-    try {
-      const mod = (await import(/* @vite-ignore */ loaderUrl)) as {
-        convertXlsToXlsx?: (bytes: Uint8Array) => Promise<Uint8Array>;
-      };
-      if (typeof mod.convertXlsToXlsx === 'function') {
-        cachedXlsConverter = mod.convertXlsToXlsx;
-      }
-    } catch (loadErr) {
-      if (typeof __RS_BROWSER_IIFE__ !== 'undefined') {
-        throw new CodedEditorError(
-          'XLS_CONVERSION_FAILED',
-          `Failed to lazy-load .xls converter from ${loaderUrl}`,
-          loadErr,
-        );
-      }
-      try {
-        const pkgName = '@rspreadsheet/wasm-xls';
-        const mod = (await import(/* @vite-ignore */ pkgName)) as {
-          convertXlsToXlsx?: (bytes: Uint8Array) => Promise<Uint8Array>;
-        };
-        if (typeof mod.convertXlsToXlsx === 'function') {
-          cachedXlsConverter = mod.convertXlsToXlsx;
-        }
-      } catch (err) {
-        throw new CodedEditorError(
-          'XLS_CONVERSION_FAILED',
-          `Failed to lazy-load .xls converter from ${loaderUrl}`,
-          err,
-        );
-      }
-    }
-  }
-  if (!cachedXlsConverter) {
-    throw new CodedEditorError(
-      'XLS_CONVERSION_FAILED',
-      'Lazy .xls loader missing convertXlsToXlsx export.',
-    );
-  }
-  try {
-    return await cachedXlsConverter(ole2Bytes);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (msg.includes('XLS_ENCRYPTED')) {
-      throw new CodedEditorError('ENCRYPTED_FILE', msg, err);
-    }
-    if (msg.includes('XLS_CORRUPTED')) {
-      throw new CodedEditorError('CORRUPT_ZIP', msg, err);
-    }
-    if (msg.includes('XLS_CELL_LIMIT') || msg.includes('XLS_INPUT_TOO_LARGE')) {
-      throw new CodedEditorError('BUDGET_EXCEEDED', msg, err);
-    }
-    throw new CodedEditorError('XLS_CONVERSION_FAILED', msg, err);
-  }
+  const base = resolveEditorAssetBaseUrl(options.baseUrl);
+  const loaderUrl = options.xlsLoaderUrl
+    ? resolveUrlAgainstPage(options.xlsLoaderUrl)
+    : `${base}${XLS_LOADER_JS_NAME}`;
+  return lazyConvertXlsToXlsxShared({
+    ole2Bytes,
+    loaderUrl,
+    customConverter: options.xlsConverter,
+    getCached: () => cachedXlsConverter,
+    setCached: (fn) => {
+      cachedXlsConverter = fn;
+    },
+    errors: {
+      encrypted: (msg, cause) => new CodedEditorError('ENCRYPTED_FILE', msg, cause),
+      corrupt: (msg, cause) => new CodedEditorError('CORRUPT_ZIP', msg, cause),
+      budgetExceeded: (msg, cause) => new CodedEditorError('BUDGET_EXCEEDED', msg, cause),
+      failed: (msg, cause) => new CodedEditorError('XLS_CONVERSION_FAILED', msg, cause),
+    },
+  });
 }

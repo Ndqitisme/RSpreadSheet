@@ -21,6 +21,7 @@ import {
   type SupportedLocaleId,
   type UnsupportedContentReport,
 } from '@rspreadsheet/core';
+import { resolveContainerElement } from '@rspreadsheet/viewer/wasm-utils';
 import {
   CodedEditorError,
   MAX_EDITOR_INPUT_BYTES,
@@ -88,17 +89,7 @@ function normalizeTheme(raw?: EditorTheme): EditorTheme {
 }
 
 function resolveContainer(container: string | HTMLElement): HTMLElement {
-  if (typeof container === 'string') {
-    const el = document.querySelector<HTMLElement>(container);
-    if (!el) {
-      throw new Error(`RSpreadsheetEditor: container "${container}" not found.`);
-    }
-    return el;
-  }
-  if (!container || typeof container.appendChild !== 'function') {
-    throw new Error('RSpreadsheetEditor: invalid container element.');
-  }
-  return container;
+  return resolveContainerElement(container, 'RSpreadsheetEditor');
 }
 
 function indexOfBytes(haystack: Uint8Array, needle: readonly number[]): number {
@@ -260,7 +251,7 @@ function localizedErrorMessage(code: EditorErrorCode, locale: SupportedLocaleId,
         return isZh
           ? '保存确认期间工作簿已变更，请重新保存。'
           : isVi
-            ? 'Bảng tính đã thay đổi trong lúc chờ xác nhận lưu, hãy lưu lại.'
+            ? 'Bảng tính đã thay đổi trong lúc chờ xác nhận lưu; lưu lại.'
             : 'Workbook changed while save confirmation was open. Please save again.';
       }
       return isZh

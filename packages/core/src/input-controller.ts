@@ -242,12 +242,12 @@ export interface TextareaMirrorLike {
   selectionStart: number;
   selectionEnd: number;
   readOnly?: boolean;
-  style: Record<string, string>;
+  style: CSSStyleDeclaration | Record<string, string>;
   focus(options?: { preventScroll?: boolean }): void;
   select?(): void;
   setSelectionRange?(start: number, end: number): void;
-  addEventListener?(type: string, listener: (ev: unknown) => void): void;
-  removeEventListener?(type: string, listener: (ev: unknown) => void): void;
+  addEventListener?(type: string, listener: (ev: Event) => void): void;
+  removeEventListener?(type: string, listener: (ev: Event) => void): void;
 }
 
 export interface AriaLiveElementLike {

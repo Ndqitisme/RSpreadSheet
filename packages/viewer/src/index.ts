@@ -7,7 +7,6 @@ import * as viewerPkg from './pkg/rspreadsheet_viewer.js';
 import {
   registerViewerPkgLoader,
   setDefaultAssetBaseUrl,
-  type ViewerPkgGlue,
 } from './wasm-loader.js';
 
 try {
@@ -18,7 +17,7 @@ try {
   // ignore in non-URL module loaders
 }
 
-registerViewerPkgLoader(() => Promise.resolve(viewerPkg as unknown as ViewerPkgGlue));
+registerViewerPkgLoader(() => Promise.resolve(viewerPkg));
 
 export { init, mount, preview } from './viewer.js';
 export {

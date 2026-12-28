@@ -6,6 +6,7 @@
 //! conditional formatting, hidden sheets, search, and HTTP clipboard copy.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 #![cfg_attr(target_arch = "wasm32", allow(clippy::incompatible_msrv))]
 
 mod clipboard;

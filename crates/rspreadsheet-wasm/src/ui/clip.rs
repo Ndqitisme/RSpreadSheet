@@ -1998,7 +1998,9 @@ impl WorkbookEngine {
                 continue;
             };
             if kind == "growth" && open_ended {
-                let stop_val = stop.expect("checked above");
+                let Some(stop_val) = stop else {
+                    return Err(WasmEngineError::SeriesNeedsStop);
+                };
                 if first == 0.0 || step == 1.0 || step == -1.0 {
                     return Err(WasmEngineError::SeriesNeedsStop);
                 }

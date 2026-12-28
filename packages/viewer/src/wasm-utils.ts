@@ -208,3 +208,147 @@ export function isWasmTrapError(err: unknown): boolean {
   }
   return false;
 }
+
+/** Captures the base directory of the currently executing `<script>` synchronously at load time. */
+export function captureCurrentScriptBaseUrl(scriptSrcPattern: RegExp): string {
+  try {
+    if (typeof document !== 'undefined') {
+      const cur = document.currentScript as HTMLScriptElement | null;
+      if (cur?.src) {
+        return new URL('./', cur.src).href;
+      }
+      const scripts = document.scripts;
+      for (let i = scripts.length - 1; i >= 0; i--) {
+        const src = scripts[i]?.src;
+        if (src && scriptSrcPattern.test(src)) {
+          return new URL('./', src).href;
+        }
+      }
+    }
+  } catch {
+    // Fallback resolved lazily via resolveScriptBaseUrl
+  }
+  return '';
+}
+
+/** Resolves a CSS selector or HTMLElement mount container with a prefixed error message. */
+export function resolveContainerElement(
+  container: string | HTMLElement,
+  productName: string,
+): HTMLElement {
+  if (typeof container === 'string') {
+    const el = document.querySelector<HTMLElement>(container);
+    if (!el) {
+      throw new Error(`${productName}: container "${container}" not found.`);
+    }
+    return el;
+  }
+  if (!container || typeof container.appendChild !== 'function') {
+    throw new Error(`${productName}: invalid container element.`);
+  }
+  return container;
+}
+
+/** Resolves a caller-supplied WASM binary input or fetches sibling `.wasm.gz` / `.wasm` assets. */
+export async function resolveWasmBinaryInput(params: {
+  readonly input: Uint8Array | ArrayBuffer | URL | string | WebAssembly.Module | undefined;
+  readonly cached?: Uint8Array | WebAssembly.Module | null;
+  readonly defaultGzUrl: string;
+  readonly defaultRawUrl: string;
+  readonly fetchImpl?: typeof fetch;
+  readonly createError: (message: string, cause?: unknown) => Error;
+}): Promise<Uint8Array | WebAssembly.Module> {
+  const { input, cached, defaultGzUrl, defaultRawUrl, fetchImpl, createError } = params;
+  if (typeof WebAssembly !== 'undefined' && input instanceof WebAssembly.Module) {
+    return input;
+  }
+  if (input instanceof Uint8Array) {
+    return isGzipBytes(input) ? inflateGzipBytes(input, createError) : input;
+  }
+  if (input instanceof ArrayBuffer) {
+    const u8 = new Uint8Array(input);
+    return isGzipBytes(u8) ? inflateGzipBytes(u8, createError) : u8;
+  }
+  if (typeof input === 'string' || input instanceof URL) {
+    const str = String(input);
+    if (str.endsWith('.gz')) {
+      return fetchWasmBinaryWithFallback(input, str.slice(0, -3), fetchImpl, createError);
+    }
+    return fetchWasmBinaryWithFallback(input, null, fetchImpl, createError);
+  }
+  if (cached != null) {
+    return cached;
+  }
+  return fetchWasmBinaryWithFallback(defaultGzUrl, defaultRawUrl, fetchImpl, createError);
+}
+
+export interface LazyXlsConversionErrorFactory {
+  readonly encrypted: (msg: string, cause?: unknown) => Error;
+  readonly corrupt: (msg: string, cause?: unknown) => Error;
+  readonly budgetExceeded: (msg: string, cause?: unknown) => Error;
+  readonly failed: (msg: string, cause?: unknown) => Error;
+}
+
+/**
+ * Shared lazy `.xls` -> `.xlsx` converter loader reused by `@rspreadsheet/viewer` and
+ * `@rspreadsheet/embed` (`0 B` downloaded on `.xlsx` startup).
+ */
+export async function lazyConvertXlsToXlsxShared(params: {
+  readonly ole2Bytes: Uint8Array;
+  readonly loaderUrl: string;
+  readonly customConverter?: (bytes: Uint8Array) => Promise<Uint8Array>;
+  readonly getCached: () => ((bytes: Uint8Array) => Promise<Uint8Array>) | null;
+  readonly setCached: (fn: (bytes: Uint8Array) => Promise<Uint8Array>) => void;
+  readonly errors: LazyXlsConversionErrorFactory;
+}): Promise<Uint8Array> {
+  const { ole2Bytes, loaderUrl, customConverter, getCached, setCached, errors } = params;
+  if (customConverter) {
+    return customConverter(ole2Bytes);
+  }
+  let converter = getCached();
+  if (!converter) {
+    try {
+      const mod = (await import(/* @vite-ignore */ loaderUrl)) as {
+        convertXlsToXlsx?: (bytes: Uint8Array) => Promise<Uint8Array>;
+      };
+      if (typeof mod.convertXlsToXlsx === 'function') {
+        converter = mod.convertXlsToXlsx;
+        setCached(converter);
+      }
+    } catch (loadErr) {
+      if (typeof __RS_BROWSER_IIFE__ !== 'undefined') {
+        throw errors.failed(`Failed to lazy-load .xls converter from ${loaderUrl}`, loadErr);
+      }
+      try {
+        const pkgName = '@rspreadsheet/wasm-xls';
+        const mod = (await import(/* @vite-ignore */ pkgName)) as {
+          convertXlsToXlsx?: (bytes: Uint8Array) => Promise<Uint8Array>;
+        };
+        if (typeof mod.convertXlsToXlsx === 'function') {
+          converter = mod.convertXlsToXlsx;
+          setCached(converter);
+        }
+      } catch (err) {
+        throw errors.failed(`Failed to lazy-load .xls converter from ${loaderUrl}`, err);
+      }
+    }
+  }
+  if (!converter) {
+    throw errors.failed('Lazy .xls loader missing convertXlsToXlsx export.');
+  }
+  try {
+    return await converter(ole2Bytes);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.includes('XLS_ENCRYPTED')) {
+      throw errors.encrypted(msg, err);
+    }
+    if (msg.includes('XLS_CORRUPTED')) {
+      throw errors.corrupt(msg, err);
+    }
+    if (msg.includes('XLS_CELL_LIMIT') || msg.includes('XLS_INPUT_TOO_LARGE')) {
+      throw errors.budgetExceeded(msg, err);
+    }
+    throw errors.failed(msg, err);
+  }
+}

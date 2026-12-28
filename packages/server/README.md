@@ -1,6 +1,6 @@
 # `@rspreadsheet/server`
 
-On-Premise & LAN CLI wrapper, zero-dependency Node.js lifecycle API, and Docker deployment bundle for the native Rust `rspreadsheet-server` (`RSWS v1` real-time collaboration server).
+On-Premise & LAN CLI wrapper, zero-dependency Node.js lifecycle API, and Docker deployment bundle for the native Rust `rspreadsheet-server` (`RSWS v2` real-time collaboration server).
 
 ## Quick Start (CLI)
 

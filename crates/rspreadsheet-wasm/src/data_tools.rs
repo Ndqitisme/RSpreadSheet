@@ -118,10 +118,14 @@ impl SplitRule {
                 while let Some(c) = chars.next() {
                     if quoted {
                         if Some(c) != *quote {
-                            parts.last_mut().expect("never empty").push(c);
+                            if let Some(last) = parts.last_mut() {
+                                last.push(c);
+                            }
                         } else if chars.peek() == quote.as_ref() {
                             chars.next();
-                            parts.last_mut().expect("never empty").push(c);
+                            if let Some(last) = parts.last_mut() {
+                                last.push(c);
+                            }
                         } else {
                             quoted = false;
                         }
@@ -134,8 +138,8 @@ impl SplitRule {
                         continue;
                     } else if at_start && Some(c) == *quote {
                         quoted = true;
-                    } else {
-                        parts.last_mut().expect("never empty").push(c);
+                    } else if let Some(last) = parts.last_mut() {
+                        last.push(c);
                     }
                     at_start = false;
                     after_delimiter = false;

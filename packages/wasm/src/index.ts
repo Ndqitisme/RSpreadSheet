@@ -217,16 +217,15 @@ function localTimezoneOffsetMinutes(): number {
 }
 
 function applyInitialTimezoneAndClock(
-  raw: RawWorkbookEngine,
+  raw: RawWorkbookEngine & {
+    set_timezone_offset_minutes?: (offset: number) => void;
+    set_clock_unix_ms?: (ms: number) => void;
+  },
   offsetMinutes: number,
   nowMs: number,
 ): void {
-  const ext = raw as unknown as {
-    set_timezone_offset_minutes?: (offset: number) => void;
-    set_clock_unix_ms?: (ms: number) => void;
-  };
-  ext.set_timezone_offset_minutes?.(offsetMinutes);
-  ext.set_clock_unix_ms?.(nowMs);
+  raw.set_timezone_offset_minutes?.(offsetMinutes);
+  raw.set_clock_unix_ms?.(nowMs);
 }
 
 /**

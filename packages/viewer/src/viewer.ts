@@ -26,6 +26,7 @@ import type {
   ViewerTheme,
 } from './types.js';
 import { getViewerStrings, resolveViewerLocale } from './i18n.js';
+import { resolveContainerElement } from './wasm-utils.js';
 import { CodedViewerError, normalizeViewerSource, sniffSpreadsheetBytes } from './sniff.js';
 import {
   initViewerWasm,
@@ -125,17 +126,7 @@ function ensureStylesInjected(container: HTMLElement): void {
 }
 
 function resolveContainer(container: string | HTMLElement): HTMLElement {
-  if (typeof container === 'string') {
-    const el = document.querySelector<HTMLElement>(container);
-    if (!el) {
-      throw new Error(`RSpreadsheetViewer: container "${container}" not found.`);
-    }
-    return el;
-  }
-  if (!container || typeof container.appendChild !== 'function') {
-    throw new Error('RSpreadsheetViewer: invalid container element.');
-  }
-  return container;
+  return resolveContainerElement(container, 'RSpreadsheetViewer');
 }
 
 function mapRustErrorCode(raw: string): ViewerErrorCode {

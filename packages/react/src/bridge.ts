@@ -563,7 +563,7 @@ function areRangesEqual(a: CellRange | null | undefined, b: CellRange | null | u
   );
 }
 
-export function areSelectionsEqual(a: SheetSelectionState, b: SheetSelectionState): boolean {
+function areSelectionsEqual(a: SheetSelectionState, b: SheetSelectionState): boolean {
   if (a === b) return true;
   if (
     a.sheetIndex !== b.sheetIndex ||
@@ -583,7 +583,7 @@ export function areSelectionsEqual(a: SheetSelectionState, b: SheetSelectionStat
   return true;
 }
 
-export function arePeerListsEqual(
+function arePeerListsEqual(
   a: readonly SyncPeerPresence[],
   b: readonly SyncPeerPresence[],
 ): boolean {

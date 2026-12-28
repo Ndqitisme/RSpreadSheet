@@ -324,13 +324,16 @@ export function resolveThemeTokens(
   if (!overrides) {
     return { ...base };
   }
-  const merged: Record<string, string> = { ...base };
-  for (const [key, value] of Object.entries(overrides)) {
-    if (key !== 'mode' && typeof value === 'string' && value.length > 0 && Object.hasOwn(base, key)) {
+  const merged: { -readonly [K in keyof CanvasThemeTokens]: CanvasThemeTokens[K] } = { ...base };
+  const overrideMap: Partial<Record<keyof CanvasThemeTokens, string>> = overrides;
+  for (const key of Object.keys(base) as Array<keyof CanvasThemeTokens>) {
+    if (key === 'mode') continue;
+    const value = overrideMap[key];
+    if (typeof value === 'string' && value.length > 0) {
       merged[key] = value;
     }
   }
-  return merged as unknown as CanvasThemeTokens;
+  return merged;
 }
 
 /**

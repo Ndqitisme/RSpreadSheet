@@ -465,7 +465,7 @@ impl WorkbookEngine {
                 kept + &suffix
             })
             .find(|name| self.wb.sheet_by_name(name).is_none())
-            .expect("fewer sheets than numbers")
+            .unwrap_or_else(|| format!("{base} (copy)"))
     }
 
     pub fn duplicate_sheet_native(

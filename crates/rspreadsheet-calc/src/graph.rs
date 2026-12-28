@@ -767,12 +767,6 @@ impl CalcGraph {
         self.stale_external_cells.contains(&coord)
     }
 
-    /// Returns the total count of formula cells currently flagged as stale external formulas.
-    #[inline]
-    pub fn stale_external_cell_count(&self) -> usize {
-        self.stale_external_cells.len()
-    }
-
     /// Registers or clears an opaque/verbatim formula cell whose cached `<v>` is preserved outside `CalcGraph`.
     #[inline]
     pub fn set_opaque_cached_cell(&mut self, coord: CellCoord, opaque: bool) {
@@ -781,12 +775,6 @@ impl CalcGraph {
         } else {
             self.opaque_cached_cells.remove(&coord);
         }
-    }
-
-    /// Clears all registered opaque/verbatim formula cells.
-    #[inline]
-    pub fn clear_opaque_cached_cells(&mut self) {
-        self.opaque_cached_cells.clear();
     }
 
     /// Recomputes `stale_downstream_cells` and `stale_external_downstream_cells` by walking

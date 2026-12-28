@@ -20,10 +20,10 @@ Mọi nơi trong mã nguồn phải import từ đúng đường dẫn gốc dư
 | Cắt chuỗi an toàn UTF-8 (`strip_ascii_*`, `prefix_at_most_bytes`) | `crates/rspreadsheet-model/src/utf8.rs` | MSRV `1.75`, 0 phụ thuộc; mọi thao tác cắt chuỗi đầu vào đều đi qua đây |
 | Bảng hàm OpenXML `_xlfn.` / `_xlfn._xlws.` & `strip_openxml_prefix` | `crates/rspreadsheet-model/src/xlfn.rs` | Nguồn duy nhất cho `rspreadsheet-calc::xlfn` và `rspreadsheet-xlsx::xlsx::prefix` |
 | Trait giải tham chiếu sheet/link ngoài (`SheetReferenceResolver`) | `crates/rspreadsheet-model/src/lib.rs` | Re-export từ `rspreadsheet-calc::ast`; cài trực tiếp trên `ExternalLinkCache` |
-| Danh mục 313 hàm Excel & Google Sheets | `crates/rspreadsheet-calc/src/functions/mod.rs` | Khớp 1:1 với `packages/core/src/formula-catalog.ts` và `SUPPORTED_EXCEL_FUNCTION_COUNT = 313` |
+| Danh mục 313 hàm Excel & Google Sheets | `crates/rspreadsheet-calc/src/functions/mod.rs` | Khớp 1:1 với `packages/core/src/formula-catalog.ts` và `SUPPORTED_EXCEL_FUNCTION_COUNT = 313` (`packages/wasm/src/index.ts`) |
 | Codec công thức CRDT neo trục (`\x1fRSF1:`) | `crates/rspreadsheet-calc/src/formula_codec.rs` | Nguồn duy nhất sau feature `collab`, dùng chung cho `rspreadsheet-server` và `rspreadsheet-wasm` |
 | Giao thức 2D CRDT (`RSOP v1`, `RSSV`, `RSSN v2`, `RSWS v2`, chunking) | `crates/rspreadsheet-collab/src/` | Khớp byte 100% với `packages/collab/src/protocol.ts` |
-| Giới hạn an toàn đọc/ghi `.xlsx` & DrawingML | `crates/rspreadsheet-xlsx/src/xlsx/` (`opc.rs`, `drawing.rs`, `axis.rs`) | Trần giải nén `256 MiB` buffered / `1,536 MiB` streamed, `MAX_DRAWING_NESTING_DEPTH = 64`, `DEFAULT_MAX_TOTAL_AXIS_SLOTS = 4_000_000` |
+| Giới hạn an toàn đọc/ghi `.xlsx` & DrawingML | `crates/rspreadsheet-xlsx/src/opc.rs`, `crates/rspreadsheet-xlsx/src/lib.rs`, `crates/rspreadsheet-xlsx/src/xlsx/{drawing.rs, reader.rs}` | Trần giải nén `256 MiB` buffered / `1,536 MiB` streamed, `MAX_DRAWING_NESTING_DEPTH = 64`, `DEFAULT_MAX_TOTAL_AXIS_SLOTS = 4_000_000` |
 | Mã lỗi lõi WASM có cấu trúc (`[WASM_*]`) | `crates/rspreadsheet-wasm/src/error.rs` | Mọi lỗi WASM gắn mã `[WASM_*]` cố định để tầng UI dịch trực tiếp sang `vi-VN`/`en-US`/`zh-CN` |
 | Dọn thư mục tạm trong kiểm thử máy chủ | `crates/rspreadsheet-server/tests/common/mod.rs` (`TempDirGuard`) | Đảm bảo 0 thư mục tạm sót lại trong `%TEMP%` sau mọi ca kiểm thử |
 | Bản địa hóa hộp thoại COM Desktop | `apps/desktop/src/win_webview2.rs` (`DialogLocaleStrings`) | Chọn tiêu đề/bộ lọc theo `vi-VN` / `en-US` / `zh-CN` đồng bộ qua IPC `app.setLocale` |
@@ -38,7 +38,7 @@ Mọi nơi trong mã nguồn phải import từ đúng đường dẫn gốc dư
 | Chuẩn hóa lỗi lõi WASM 3 ngôn ngữ (`[WASM_*]`) | `packages/core/src/engine-errors.ts` | Bảng ánh xạ tĩnh/động theo mã lỗi cho `vi-VN` / `en-US` / `zh-CN` (không dùng regex vá ngược) |
 | Chuỗi giao diện 3 ngôn ngữ & định dạng cảnh báo lưu/cộng tác | `packages/core/src/chrome.ts` | `VI_VN_MESSAGES`, `EN_US_MESSAGES`, `ZH_CN_MESSAGES`, `formatUnsupportedContentItems`, `formatCollabProtocolMismatchError`, `formatCollabRejectedOpError` |
 | Thoát ký tự HTML dùng cho Clipboard & In ấn | `packages/core/src/html-escape.ts` | Dùng chung bởi `clipboard.ts` và `print.ts` |
-| Token màu Light/Dark, Lucide SVG, biểu tượng thương hiệu | `packages/theme/src/` (`palette.ts`, `icons.ts`, `brand-logo.ts`, `tokens.css`) | Nguồn duy nhất cho màu WCAG 2.1 và `BRAND_LOGO_SVG` |
+| Token màu Light/Dark, Lucide SVG, biểu tượng thương hiệu | `packages/theme/src/` (`palette.ts`, `icons.ts`, `tokens.css`) | Nguồn duy nhất cho màu WCAG 2.1 và `BRAND_LOGO_SVG` (đặt trong `icons.ts`) |
 | Hợp đồng mở rộng Plugin SDK | `packages/plugin-sdk/src/types.ts` | Hợp đồng chuẩn 0 phụ thuộc ngoài |
 | Hạ tầng script build WASM / Viewer / Embed | `scripts/lib/build-common.mjs` | Dùng chung bởi `build-wasm.mjs`, `build-viewer.mjs`, `build-embed.mjs` (đồng bộ cờ `wasm-opt`, `--remap-path-prefix`, trap reset patch) |
 | Ghi tệp nguyên tử & chuỗi bản địa hóa WinForms | `dotnet/RSpreadsheet.WinForms/AtomicFileWriter.cs`, `RSpreadsheetLocalizedStrings.cs` | Ghi tệp tạm cùng thư mục + flush + thay thế nguyên tử; bộ lọc/thông báo `vi-VN`/`en-US`/`zh-CN` |
@@ -53,7 +53,7 @@ Mọi nơi trong mã nguồn phải import từ đúng đường dẫn gốc dư
 | Giải mã `.xls` cổ điển | `rspreadsheet-io-xls` (`calamine` `default-features = false`) | **Cấm** đưa vào đồ thị phụ thuộc của `rspreadsheet-wasm` và `rspreadsheet-viewer-wasm` (luôn tải lười qua `@rspreadsheet/wasm-xls`) |
 | Đóng gói IIFE trình duyệt | `esbuild` qua `scripts/lib/build-common.mjs` | Không phát sinh tệp `.map` trong `dist/` và `artifacts/`; không để lọt `StandaloneLightBackend` vào `rspreadsheet-editor.iife.js` |
 | An toàn bộ nhớ Rust | `#![forbid(unsafe_code)]` ở toàn bộ 11 crate trong `crates/` | Chỉ `apps/desktop/src/win_webview2.rs` gọi FFI Windows COM có phạm vi kiểm soát |
-| Không panic ở mã nguồn sản xuất | `#![deny(clippy::unwrap_used, clippy::expect_used)]` ở server/WASM | Lỗi đầu vào/mạng/file luôn trả về `Result` có mã lỗi cấu trúc |
+| Không panic ở mã nguồn sản xuất | `#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]` ở `rspreadsheet-server`, `rspreadsheet-wasm`, `rspreadsheet-viewer-wasm`, `rspreadsheet-xls-wasm` | Lỗi đầu vào/mạng/file luôn trả về `Result` có mã lỗi cấu trúc |
 
 ---
 

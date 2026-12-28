@@ -3,6 +3,7 @@
 //! TSV JSON payloads without bloating the core WebAssembly bundle with `calamine` / `encoding_rs`.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use std::fmt;
 

@@ -11,6 +11,7 @@
 //! `[WASM_LEGACY_XLS]` so `WasmBackendAdapter` lazy-loads `@rspreadsheet/wasm-xls` on demand.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 #![cfg_attr(target_arch = "wasm32", allow(clippy::incompatible_msrv))]
 
 mod custom_functions;

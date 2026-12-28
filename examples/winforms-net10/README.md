@@ -8,7 +8,7 @@
 - Nạp dữ liệu mẫu & công thức Excel 365 (`SUM`, `XLOOKUP`) thông qua `SetCellInputAsync`.
 - Mở tệp `.xlsx`/`.xls`/`.csv` không sao chép thừa qua WebView2 `CoreWebView2SharedBuffer` (`LoadFileAsync`).
 - Lưu `.xlsx` (`ExportXlsxBytesAsync`), xuất `.csv` UTF-8 BOM (`ExportCsvAsync`), xuất PDF Vector nền giấy trắng (`PrintToPdfAsync`), mở hộp thoại in Windows (`ShowPrintDialogAsync`).
-- Kết nối cộng tác mạng LAN `RSWS v1` bằng mã PIN 6 số (`ConnectCollabAsync` / `DisconnectCollabAsync`).
+- Kết nối cộng tác mạng LAN `RSWS v2` bằng mã PIN 6 số (`ConnectCollabAsync` / `DisconnectCollabAsync`).
 
 ## Biên dịch & chạy
 
