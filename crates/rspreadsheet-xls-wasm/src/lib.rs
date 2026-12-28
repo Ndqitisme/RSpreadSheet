@@ -189,6 +189,15 @@ pub fn convert_xls_to_xlsx_native(ole2_bytes: &[u8]) -> Result<Vec<u8>, XlsWasmE
 
     let mut formula_src = MapFormulaSource::new();
     for df in &formulas {
+        let trimmed = df.formula.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("Unrecognised formula for cell")
+            || trimmed.starts_with("Unrecognized formula for cell")
+            || trimmed.contains("Unsupported ptg:")
+            || trimmed.eq_ignore_ascii_case("empty rgce")
+        {
+            continue;
+        }
         let export = FormulaExport {
             xml_formula: df.formula.clone(),
             is_dynamic_array: false,

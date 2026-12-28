@@ -16,7 +16,9 @@ use rspreadsheet_locale::parse_date_input;
 use rspreadsheet_model::utf8::strip_ascii_prefix_ignore_case;
 use rspreadsheet_model::{
     CellCoord, CellError, CellValue, DefinedName, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, FormulaId,
-    MergedRegion, SheetId, SheetVisibility, StyleId, Workbook, validate_sheet_name,
+    MergedRegion, SheetId, SheetVisibility, StyleId, Workbook, col_letters_to_index,
+    excel_names_eq_ignore_case, parse_a1_cell, quote_sheet_name, unquote_sheet_name,
+    validate_sheet_name,
 };
 
 /// Magic bytes of an OLE2 Compound File Binary (`D0 CF 11 E0 A1 B1 1A E1`).
@@ -192,6 +194,7 @@ pub fn read_xls_bytes_with_options(
     let mut next_formula_id: u32 = 0;
     let mut dense_scratch: Vec<f64> = Vec::with_capacity(32);
     let mut opt_dense_scratch: Vec<Option<f64>> = Vec::with_capacity(32);
+    let mut sheet_mappings: Vec<XlsSheetMapping> = Vec::with_capacity(sheets_meta.len());
 
     for meta in &sheets_meta {
         if meta.typ != SheetType::WorkSheet {
@@ -210,8 +213,13 @@ pub fn read_xls_bytes_with_options(
 
         let safe_name = make_unique_valid_sheet_name(&meta.name, &wb);
         let sid = wb
-            .add_sheet(safe_name)
+            .add_sheet(safe_name.clone())
             .map_err(|e| XlsError::Model(e.to_string()))?;
+        sheet_mappings.push(XlsSheetMapping {
+            raw_name: meta.name.clone(),
+            safe_name,
+            sheet_id: sid,
+        });
         if let Some(sh) = wb.sheet_mut(sid) {
             sh.visible = match meta.visible {
                 SheetVisible::Visible => SheetVisibility::Visible,
@@ -220,17 +228,22 @@ pub fn read_xls_bytes_with_options(
             };
         }
 
-        // Collect rows that contain formulas so our `DenseNumericRow` fast-path never skips formula attachment.
+        // Collect rows that contain valid formulas so our `DenseNumericRow` fast-path never skips
+        // formula attachment, while rejecting `calamine` error diagnostic strings (`"Unrecognised
+        // formula for cell ..."`) so cached BIFF8 values survive intact.
         let (f_start_row, f_start_col) = formula_range.start().unwrap_or((0, 0));
         let mut formula_rows: HashSet<u32> = HashSet::new();
         let mut sheet_formulas: Vec<(u32, u32, String)> = Vec::new();
         for (rel_r, rel_c, f_str) in formula_range.used_cells() {
-            if !f_str.is_empty() {
+            if !f_str.is_empty() && !is_calamine_diagnostic_formula(f_str) {
                 let abs_r = f_start_row.saturating_add(rel_r as u32);
                 let abs_c = f_start_col.saturating_add(rel_c as u32);
                 if abs_r < EXCEL_MAX_ROWS && abs_c < EXCEL_MAX_COLS {
-                    formula_rows.insert(abs_r);
-                    sheet_formulas.push((abs_r, abs_c, strip_xlfn_prefixes(f_str)));
+                    let cleaned = strip_xlfn_prefixes(f_str);
+                    if !cleaned.trim().is_empty() && !is_calamine_diagnostic_formula(&cleaned) {
+                        formula_rows.insert(abs_r);
+                        sheet_formulas.push((abs_r, abs_c, cleaned));
+                    }
                 }
             }
         }
@@ -423,9 +436,16 @@ pub fn read_xls_bytes_with_options(
         ));
     }
 
-    for (name, formula) in raw_defined_names {
-        if !name.is_empty() && !formula.is_empty() {
-            wb.set_defined_name(DefinedName::new(name, None, strip_xlfn_prefixes(&formula)));
+    // Match longest sheet prefixes first so unquoted `calamine` 3D refs (`Đơn Hàng!A1`) are
+    // quoted cleanly in both cell formulas and defined names.
+    sheet_mappings.sort_by_key(|a| std::cmp::Reverse(a.raw_name.len()));
+    for df in &mut all_formulas {
+        df.formula = quote_unquoted_xls_sheet_refs_in_formula(&df.formula, &sheet_mappings);
+    }
+
+    for (raw_name, raw_formula) in raw_defined_names {
+        if let Some(dn) = sanitize_xls_defined_name(&raw_name, &raw_formula, &sheet_mappings) {
+            wb.set_defined_name(dn);
         }
     }
 
@@ -691,6 +711,328 @@ fn truncate_utf16(s: &str, max_units: usize) -> String {
         used += w;
         out.push(ch);
     }
+    out
+}
+
+#[derive(Clone, Debug)]
+struct XlsSheetMapping {
+    raw_name: String,
+    safe_name: String,
+    sheet_id: SheetId,
+}
+
+fn is_calamine_diagnostic_formula(s: &str) -> bool {
+    let trimmed = s.trim();
+    trimmed.is_empty()
+        || trimmed.starts_with("Unrecognised formula for cell")
+        || trimmed.starts_with("Unrecognized formula for cell")
+        || trimmed.starts_with("Unsupported ptg:")
+        || trimmed.contains("Unsupported ptg:")
+        || trimmed.eq_ignore_ascii_case("empty rgce")
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() && !matches!(ch, '\t' | '\n' | '\r'))
+}
+
+fn is_valid_xls_defined_name_ident(name: &str) -> bool {
+    if name.is_empty() || name.encode_utf16().count() > 255 {
+        return false;
+    }
+    if name.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+        return false;
+    }
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_alphabetic() || first == '_' || first == '\\') {
+        return false;
+    }
+    if !chars.all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '.' | '\\' | '?')) {
+        return false;
+    }
+    if name.eq_ignore_ascii_case("TRUE")
+        || name.eq_ignore_ascii_case("FALSE")
+        || name.eq_ignore_ascii_case("R")
+        || name.eq_ignore_ascii_case("C")
+    {
+        return false;
+    }
+    if parse_a1_cell(name).is_some() || is_r1c1_cell_ident(name) {
+        return false;
+    }
+    true
+}
+
+fn is_r1c1_cell_ident(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if !bytes.first().is_some_and(|b| b.eq_ignore_ascii_case(&b'R')) {
+        return false;
+    }
+    let mut i = 1usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i >= bytes.len() || !bytes[i].eq_ignore_ascii_case(&b'C') {
+        return false;
+    }
+    let c_start = i + 1;
+    if c_start > bytes.len() {
+        return false;
+    }
+    bytes[c_start..].iter().all(u8::is_ascii_digit) && (i > 1 || c_start < bytes.len())
+}
+
+fn is_valid_a1_or_axis_endpoint(token: &str) -> bool {
+    let s = token.trim();
+    if s.is_empty() {
+        return false;
+    }
+    if parse_a1_cell(s).is_some() {
+        return true;
+    }
+    let stripped = s.strip_prefix('$').unwrap_or(s);
+    if stripped.is_empty() {
+        return false;
+    }
+    if stripped.bytes().all(|b| b.is_ascii_digit()) {
+        return stripped
+            .parse::<u32>()
+            .is_ok_and(|r| (1..=EXCEL_MAX_ROWS).contains(&r));
+    }
+    if stripped.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return col_letters_to_index(stripped).is_some();
+    }
+    false
+}
+
+fn is_valid_defined_name_ref_tail(tail: &str) -> bool {
+    let t = tail.trim();
+    if t.is_empty() || t.contains('#') {
+        return false;
+    }
+    match t.split_once(':') {
+        Some((a, b)) => is_valid_a1_or_axis_endpoint(a) && is_valid_a1_or_axis_endpoint(b),
+        None => parse_a1_cell(t).is_some(),
+    }
+}
+
+fn resolve_and_quote_xls_defined_name_ref(
+    raw_formula: &str,
+    mappings: &[XlsSheetMapping],
+) -> Option<(SheetId, String)> {
+    let cleaned = strip_xlfn_prefixes(raw_formula);
+    let trimmed = cleaned.trim().strip_prefix('=').unwrap_or(cleaned.trim()).trim();
+    if trimmed.is_empty() || is_calamine_diagnostic_formula(trimmed) || trimmed.contains("#REF") {
+        return None;
+    }
+
+    if trimmed.starts_with('\'') {
+        let bytes = trimmed.as_bytes();
+        let mut i = 1usize;
+        while i < bytes.len() {
+            if bytes[i] == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                if i + 1 < bytes.len() && bytes[i + 1] == b'!' {
+                    let quoted_prefix = &trimmed[..=i];
+                    let tail = &trimmed[i + 2..];
+                    if !is_valid_defined_name_ref_tail(tail) {
+                        return None;
+                    }
+                    let unquoted = unquote_sheet_name(quoted_prefix)?;
+                    let m = mappings.iter().find(|m| {
+                        m.raw_name == unquoted
+                            || excel_names_eq_ignore_case(&m.raw_name, &unquoted)
+                            || excel_names_eq_ignore_case(&m.safe_name, &unquoted)
+                    })?;
+                    return Some((
+                        m.sheet_id,
+                        format!("{}!{}", quote_sheet_name(&m.safe_name), tail.trim()),
+                    ));
+                }
+                break;
+            }
+            i += 1;
+        }
+        return None;
+    }
+
+    for m in mappings {
+        for cand in [m.raw_name.as_str(), m.safe_name.as_str()] {
+            if let Some(after_prefix) = trimmed.get(cand.len()..) {
+                if let Some(tail) = after_prefix.strip_prefix('!') {
+                    let head = &trimmed[..cand.len()];
+                    if (head == cand || excel_names_eq_ignore_case(head, cand))
+                        && is_valid_defined_name_ref_tail(tail)
+                    {
+                        return Some((
+                            m.sheet_id,
+                            format!("{}!{}", quote_sheet_name(&m.safe_name), tail.trim()),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn sanitize_xls_defined_name(
+    raw_name: &str,
+    raw_formula: &str,
+    mappings: &[XlsSheetMapping],
+) -> Option<DefinedName> {
+    if raw_name.is_empty() {
+        return None;
+    }
+
+    // BIFF8 `Lbl` built-in names (`fBuiltin = 1`) are stored as 1-byte codes `0x00..=0x0D`.
+    // Map `0x06` (`Print_Area`) and `0x07` (`Print_Titles`) to their OOXML `_xlnm.*` equivalents
+    // scoped to the resolved target worksheet (`localSheetId`), and drop `0x0D` (`_FilterDatabase`)
+    // and legacy macro built-ins so Excel never encounters control-character or un-scoped names.
+    if raw_name.len() == 1 && raw_name.as_bytes()[0] <= 0x0D {
+        let builtin_ooxml = match raw_name.as_bytes()[0] {
+            0x06 => "_xlnm.Print_Area",
+            0x07 => "_xlnm.Print_Titles",
+            _ => return None,
+        };
+        let (sid, quoted_formula) = resolve_and_quote_xls_defined_name_ref(raw_formula, mappings)?;
+        return Some(DefinedName::new(builtin_ooxml, Some(sid), quoted_formula));
+    }
+
+    if strip_ascii_prefix_ignore_case(raw_name, "_xlnm.").is_some() {
+        if raw_name.eq_ignore_ascii_case("_xlnm._FilterDatabase") {
+            return None;
+        }
+        if raw_name.eq_ignore_ascii_case("_xlnm.Print_Area")
+            || raw_name.eq_ignore_ascii_case("_xlnm.Print_Titles")
+        {
+            let (sid, quoted_formula) =
+                resolve_and_quote_xls_defined_name_ref(raw_formula, mappings)?;
+            return Some(DefinedName::new(raw_name, Some(sid), quoted_formula));
+        }
+    }
+
+    if !is_valid_xls_defined_name_ident(raw_name) {
+        return None;
+    }
+
+    let (_, quoted_formula) = resolve_and_quote_xls_defined_name_ref(raw_formula, mappings)?;
+    Some(DefinedName::new(raw_name, None, quoted_formula))
+}
+
+fn is_formula_sheet_token_boundary(prev: Option<char>) -> bool {
+    match prev {
+        None => true,
+        Some(ch) => matches!(
+            ch,
+            '(' | ',' | ';' | ':' | '+' | '-' | '*' | '/' | '^' | '&' | '=' | '<' | '>' | '{'
+                | ' ' | '\t' | '\r' | '\n'
+        ),
+    }
+}
+
+fn quote_unquoted_xls_sheet_refs_in_formula(
+    formula: &str,
+    mappings: &[XlsSheetMapping],
+) -> String {
+    if !formula.contains('!') {
+        return formula.to_string();
+    }
+    let mut out = String::with_capacity(formula.len() + 16);
+    let bytes = formula.as_bytes();
+    let mut i = 0usize;
+    let mut prev_ch: Option<char> = None;
+
+    while i < bytes.len() {
+        let Some(ch) = formula[i..].chars().next() else {
+            break;
+        };
+        if ch == '"' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'"' {
+                    i += 1;
+                    if i < bytes.len() && bytes[i] == b'"' {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += formula[i..].chars().next().map_or(1, char::len_utf8);
+            }
+            out.push_str(&formula[start..i]);
+            prev_ch = Some('"');
+            continue;
+        }
+        if ch == '\'' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    i += 1;
+                    if i < bytes.len() && bytes[i] == b'\'' {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += formula[i..].chars().next().map_or(1, char::len_utf8);
+            }
+            out.push_str(&formula[start..i]);
+            prev_ch = out.chars().next_back();
+            continue;
+        }
+
+        if is_formula_sheet_token_boundary(prev_ch) {
+            // Collapse calamine deleted-sheet `#REF!A1` / `#REF!$A$1:$B$2` / `#REF!#REF!` -> `#REF!`
+            if let Some(after_ref) = strip_ascii_prefix_ignore_case(&formula[i..], "#REF!") {
+                if let Some(after_dup) = strip_ascii_prefix_ignore_case(after_ref, "#REF!") {
+                    out.push_str("#REF!");
+                    i = formula.len() - after_dup.len();
+                    prev_ch = Some('!');
+                    continue;
+                }
+                let ref_tail_len = after_ref
+                    .bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || *b == b'$' || *b == b':')
+                    .count();
+                if ref_tail_len > 0 && is_valid_defined_name_ref_tail(&after_ref[..ref_tail_len]) {
+                    out.push_str("#REF!");
+                    i += 5 + ref_tail_len;
+                    prev_ch = Some('!');
+                    continue;
+                }
+            }
+
+            let mut matched = false;
+            for m in mappings {
+                if let Some(rest) = formula[i..].strip_prefix(m.raw_name.as_str()) {
+                    if rest.starts_with('!') {
+                        let quoted = quote_sheet_name(&m.safe_name);
+                        out.push_str(&quoted);
+                        out.push('!');
+                        i += m.raw_name.len() + 1;
+                        prev_ch = Some('!');
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if matched {
+                continue;
+            }
+        }
+
+        out.push(ch);
+        i += ch.len_utf8();
+        prev_ch = Some(ch);
+    }
+
     out
 }
 
