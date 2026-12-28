@@ -102,10 +102,26 @@ export function registerEditorPkgLoader(loader: () => Promise<EditorPkgGlue>): v
   registeredPkgLoader = loader;
 }
 
+function resolveUrlAgainstPage(rawUrl: string): string {
+  const baseRef =
+    (typeof document !== 'undefined' && document.baseURI) ||
+    (typeof location !== 'undefined' && location.href) ||
+    '';
+  if (baseRef) {
+    try {
+      return new URL(rawUrl, baseRef).href;
+    } catch {
+      // fall through to rawUrl
+    }
+  }
+  return rawUrl;
+}
+
 /** Resolves the asset base directory for sibling `.wasm.gz` and lazy `.xls` loader scripts. */
 export function resolveEditorAssetBaseUrl(explicitBase?: string): string {
   if (explicitBase) {
-    return explicitBase.endsWith('/') ? explicitBase : `${explicitBase}/`;
+    const withSlash = explicitBase.endsWith('/') ? explicitBase : `${explicitBase}/`;
+    return resolveUrlAgainstPage(withSlash);
   }
   if (defaultBaseUrl) return defaultBaseUrl;
   if (typeof document !== 'undefined') {
@@ -367,11 +383,18 @@ function createGuardedEngineProxy(
         return () => {
           const live = inner;
           inner = null;
-          if (live && gen === runtimeGeneration) {
+          if (!live) return;
+          if (gen === runtimeGeneration) {
             try {
               live.free();
             } catch {
               // ignore free error after trap
+            }
+          } else {
+            try {
+              (live as unknown as { __destroy_into_raw?: () => number }).__destroy_into_raw?.();
+            } catch {
+              // ignore stale unregister error
             }
           }
         };
@@ -399,9 +422,16 @@ function createGuardedEngineProxy(
   });
 }
 
+function applyLocalTimezoneAndClock(raw: WasmWorkbookEngineInstance): void {
+  const rawOff = -new Date().getTimezoneOffset();
+  raw.set_timezone_offset_minutes?.(rawOff === 0 ? 0 : rawOff);
+  raw.set_clock_unix_ms?.(Date.now());
+}
+
 function createGuardedSessionProxy(
   raw: RawEditorLoadSession,
   gen: number,
+  recalculateOnFinish = false,
 ): RawEditorLoadSession {
   let inner: RawEditorLoadSession | null = raw;
   const requireLive = (): RawEditorLoadSession => {
@@ -453,7 +483,12 @@ function createGuardedSessionProxy(
       const live = requireLive();
       inner = null;
       try {
-        return createGuardedEngineProxy(live.finish(), gen);
+        const finished = live.finish();
+        applyLocalTimezoneAndClock(finished);
+        if (recalculateOnFinish) {
+          finished.recalculate();
+        }
+        return createGuardedEngineProxy(finished, gen);
       } catch (err) {
         throw wrapTrappableError(err);
       }
@@ -461,11 +496,18 @@ function createGuardedSessionProxy(
     free(): void {
       const live = inner;
       inner = null;
-      if (live && gen === runtimeGeneration) {
+      if (!live) return;
+      if (gen === runtimeGeneration) {
         try {
           live.free();
         } catch {
           // ignore
+        }
+      } else {
+        try {
+          (live as unknown as { __destroy_into_raw?: () => number }).__destroy_into_raw?.();
+        } catch {
+          // ignore stale unregister error
         }
       }
     },
@@ -507,7 +549,9 @@ export function initEditorWasm(options: LoadEditorWasmOptions = {}): Promise<Was
         throw Object.assign(new Error('WASM runtime was reset.'), { code: 'WASM_NOT_INITIALIZED' });
       }
       try {
-        return createGuardedEngineProxy(new pkg.WorkbookEngine(localeId), targetGen);
+        const raw = new pkg.WorkbookEngine(localeId);
+        applyLocalTimezoneAndClock(raw);
+        return createGuardedEngineProxy(raw, targetGen);
       } catch (err) {
         throw wrapTrappableError(err);
       }
@@ -521,10 +565,12 @@ export function initEditorWasm(options: LoadEditorWasmOptions = {}): Promise<Was
         throw Object.assign(new Error('WASM runtime was reset.'), { code: 'WASM_NOT_INITIALIZED' });
       }
       try {
-        return createGuardedEngineProxy(
-          pkg.WorkbookEngine.load_bytes(bytes, recalculate),
-          targetGen,
-        );
+        const raw = pkg.WorkbookEngine.load_bytes(bytes, false);
+        applyLocalTimezoneAndClock(raw);
+        if (recalculate) {
+          raw.recalculate();
+        }
+        return createGuardedEngineProxy(raw, targetGen);
       } catch (err) {
         throw wrapTrappableError(err);
       }
@@ -562,8 +608,9 @@ export function initEditorWasm(options: LoadEditorWasmOptions = {}): Promise<Was
             }
             try {
               return createGuardedSessionProxy(
-                pkg.WorkbookLoadSession!.start(bytes, recalculate),
+                pkg.WorkbookLoadSession!.start(bytes, false),
                 targetGen,
+                recalculate,
               );
             } catch (err) {
               throw wrapTrappableError(err);
@@ -576,6 +623,7 @@ export function initEditorWasm(options: LoadEditorWasmOptions = {}): Promise<Was
       WorkbookEngine: GuardedWorkbookEngine,
       WorkbookLoadSession: GuardedLoadSession,
       memory: initOut.memory,
+      isStale: () => targetGen !== runtimeGeneration,
     });
     cachedBinding = binding;
     return binding;
@@ -613,7 +661,9 @@ export async function lazyConvertXlsToXlsx(
   }
   if (!cachedXlsConverter) {
     const base = resolveEditorAssetBaseUrl(options.baseUrl);
-    const loaderUrl = options.xlsLoaderUrl ?? `${base}${XLS_LOADER_JS_NAME}`;
+    const loaderUrl = options.xlsLoaderUrl
+      ? resolveUrlAgainstPage(options.xlsLoaderUrl)
+      : `${base}${XLS_LOADER_JS_NAME}`;
     try {
       const mod = (await import(/* @vite-ignore */ loaderUrl)) as {
         convertXlsToXlsx?: (bytes: Uint8Array) => Promise<Uint8Array>;

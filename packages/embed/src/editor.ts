@@ -248,13 +248,78 @@ function localizedErrorMessage(code: EditorErrorCode, locale: SupportedLocaleId,
           : 'Failed to download the workbook file. Check network connectivity or URL.';
     case 'SAVE_CANCELLED':
       return isZh ? '已取消保存。' : isVi ? 'Đã hủy lưu tệp.' : 'Save cancelled.';
-    default:
-      return rawMsg && rawMsg.trim().length > 0
-        ? rawMsg
-        : isZh
-          ? '表格操作失败。'
+    case 'SAVE_FAILED': {
+      const lower = (rawMsg ?? '').toLowerCase();
+      if (lower.includes('destroyed')) {
+        return isZh
+          ? '编辑器实例已销毁，无法保存。'
           : isVi
-            ? 'Không thực hiện được thao tác bảng tính.'
+            ? 'Phiên trình chỉnh sửa đã đóng, không thể lưu tệp.'
+            : 'Editor instance has been destroyed and cannot save.';
+      }
+      if (lower.includes('still in progress')) {
+        return isZh
+          ? '工作簿仍在加载中，请等待加载完成后再保存。'
+          : isVi
+            ? 'Bảng tính đang được nạp, chờ nạp xong rồi lưu lại.'
+            : 'Workbook load is still in progress. Wait for loading to finish before saving.';
+      }
+      if (lower.includes('no workbook')) {
+        return isZh
+          ? '尚未加载任何工作簿，无法保存。'
+          : isVi
+            ? 'Chưa có bảng tính nào được mở để lưu.'
+            : 'No workbook has been loaded.';
+      }
+      if (lower.includes('changed while save confirmation')) {
+        return isZh
+          ? '保存确认期间工作簿已变更，请重新保存。'
+          : isVi
+            ? 'Bảng tính đã thay đổi trong lúc chờ xác nhận lưu, hãy lưu lại.'
+            : 'Workbook changed while save confirmation was open. Please save again.';
+      }
+      return isZh
+        ? '保存工作簿失败，请重试。'
+        : isVi
+          ? 'Không lưu được tệp bảng tính. Thử lại sau.'
+          : 'Failed to save the workbook. Please try again.';
+    }
+    case 'INVALID_SOURCE':
+      return isZh
+        ? '不支持的工作簿数据来源类型，请传入文件、字节数组或有效地址。'
+        : isVi
+          ? 'Nguồn dữ liệu bảng tính không hợp lệ. Truyền tệp, mảng byte hoặc đường dẫn hợp lệ.'
+          : 'Unsupported workbook source type. Provide a file, byte array, or valid URL.';
+    case 'XLS_CONVERSION_FAILED':
+      return isZh
+        ? '无法转换旧版 .xls 文件，请确认文件完整且 .xls 转换模块可用。'
+        : isVi
+          ? 'Không chuyển đổi được tệp .xls cổ điển. Kiểm tra tệp nguồn và mô-đun tải lười .xls.'
+          : 'Failed to convert legacy .xls workbook. Verify the file and lazy .xls converter.';
+    case 'EDITOR_ERROR': {
+      const lower = (rawMsg ?? '').toLowerCase();
+      if (lower.includes('destroyed')) {
+        return isZh
+          ? '编辑器实例已销毁，无法执行操作。'
+          : isVi
+            ? 'Phiên trình chỉnh sửa đã đóng, không thể thực hiện thao tác.'
+            : 'Editor instance has been destroyed.';
+      }
+      return isZh
+        ? '表格操作失败。'
+        : isVi
+          ? 'Không thực hiện được thao tác bảng tính.'
+          : rawMsg && rawMsg.trim().length > 0
+            ? rawMsg
+            : 'Spreadsheet operation failed.';
+    }
+    default:
+      return isZh
+        ? '表格操作失败。'
+        : isVi
+          ? 'Không thực hiện được thao tác bảng tính.'
+          : rawMsg && rawMsg.trim().length > 0
+            ? rawMsg
             : 'Spreadsheet operation failed.';
   }
 }
@@ -352,10 +417,38 @@ export function init(
 
   let locale: SupportedLocaleId = normalizeLocaleId(options.locale);
   let theme: EditorTheme = normalizeTheme(options.theme);
-  let dirty = false;
+  let undoCursor = 0;
+  let cleanCursor: number | null = 0;
+  let pendingSheetMutation = false;
+  let savedViewFlagsSnapshot = '';
+  let lastKnownViewFlagsSnapshot = '';
+  let hasLoadedWorkbook = false;
+  let activeLoadGen: number | null = null;
   let destroyed = false;
   let loadGeneration = 0;
   let internalSavePromptActive = false;
+  const destroyWaiters = new Set<() => void>();
+
+  const snapshotViewFlags = (): string => {
+    if (destroyed) return savedViewFlagsSnapshot;
+    try {
+      const sheets = backend.listSheets();
+      return sheets
+        .map((s) => {
+          const flags = backend.getSheetViewFlags(s.index);
+          return `${s.id}:${flags.showGridlines ? 1 : 0}:${flags.showFormulas ? 1 : 0}`;
+        })
+        .join('|');
+    } catch {
+      return savedViewFlagsSnapshot;
+    }
+  };
+
+  const isDirtyNow = (): boolean =>
+    pendingSheetMutation ||
+    cleanCursor === null ||
+    undoCursor !== cleanCursor ||
+    (hasLoadedWorkbook && snapshotViewFlags() !== savedViewFlagsSnapshot);
 
   const listeners: { [K in keyof EditorEventMap]: Set<(payload: EditorEventMap[K]) => void> } = {
     change: new Set(),
@@ -419,13 +512,33 @@ export function init(
 
   const onCellChange = (ev: Event): void => {
     if (destroyed) return;
-    const detail = (ev as CustomEvent<{ kind?: string; sheetIndex?: number } | undefined>).detail;
+    const detail = (
+      ev as CustomEvent<{ kind?: string; sheetIndex?: number; undoStep?: boolean } | undefined>
+    ).detail;
     if (!detail || detail.kind === 'load') return;
-    dirty = true;
+    pendingSheetMutation = false;
+    const kind = detail.kind ?? 'cell-input';
+    if (kind === 'undo') {
+      undoCursor = Math.max(0, undoCursor - 1);
+    } else if (kind === 'redo') {
+      undoCursor += 1;
+    } else if (kind === 'remote-delta') {
+      // Non-undoable remote mutations cannot be undone back to the previous clean cursor.
+      cleanCursor = null;
+    } else if (detail.undoStep !== false) {
+      if (cleanCursor !== null && undoCursor < cleanCursor) {
+        cleanCursor = null;
+      }
+      undoCursor += 1;
+    }
+    if (kind === 'sheet' || kind === 'undo' || kind === 'redo' || kind === 'remote-delta') {
+      lastKnownViewFlagsSnapshot = snapshotViewFlags();
+    }
+    const dirtyNow = isDirtyNow();
     emit('change', {
-      kind: detail.kind ?? 'cell-input',
+      kind,
       sheetIndex: typeof detail.sheetIndex === 'number' ? detail.sheetIndex : backend.getActiveSheetIndex(),
-      dirty: true,
+      dirty: dirtyNow,
       detail,
     });
   };
@@ -434,18 +547,44 @@ export function init(
     if (destroyed) return;
     const detail = (ev as CustomEvent<{ kind?: string; activeSheetIndex?: number } | undefined>).detail;
     if (!detail || detail.kind === 'load' || detail.kind === 'switch') return;
-    dirty = true;
+    // Sheet structural mutations also fire `rs-cell-change` (`kind: 'sheet'`) right after this event,
+    // which advances `undoCursor` once per Undo step. Mark `pendingSheetMutation` so `dirty` is already
+    // accurate during this callback without double-counting `undoCursor`.
+    pendingSheetMutation = true;
+    lastKnownViewFlagsSnapshot = snapshotViewFlags();
     emit('change', {
       kind: `sheet:${detail.kind ?? 'change'}`,
       sheetIndex: typeof detail.activeSheetIndex === 'number' ? detail.activeSheetIndex : backend.getActiveSheetIndex(),
-      dirty: true,
+      dirty: isDirtyNow(),
+      detail,
+    });
+  };
+
+  const onViewChange = (ev: Event): void => {
+    if (destroyed || !hasLoadedWorkbook) return;
+    const nextSnapshot = snapshotViewFlags();
+    if (nextSnapshot === lastKnownViewFlagsSnapshot) return;
+    lastKnownViewFlagsSnapshot = nextSnapshot;
+    const detail = (ev as CustomEvent<{ sheetIndex?: number } | undefined>).detail;
+    emit('change', {
+      kind: 'view',
+      sheetIndex: typeof detail?.sheetIndex === 'number' ? detail.sheetIndex : backend.getActiveSheetIndex(),
+      dirty: isDirtyNow(),
       detail,
     });
   };
 
   const onError = (ev: Event): void => {
     if (destroyed) return;
-    const detail = (ev as CustomEvent<{ code?: string; message?: string; cause?: unknown } | undefined>).detail;
+    const detail = (
+      ev as CustomEvent<{ source?: string; code?: string; message?: string; cause?: unknown } | undefined>
+    ).detail;
+    // Recoverable user validation rejections (duplicate sheet name, sort across merged cells,
+    // invalid external link) are already shown in `<r-spreadsheet>`'s dismissible `.rs-error-banner`
+    // and must NOT emit fatal editor teardown errors on `editor.on('error')`.
+    if (detail?.source === 'data' && !isWasmTrapError(detail.cause)) {
+      return;
+    }
     emit('error', classifyError(detail?.cause ?? detail ?? new Error('Editor error'), locale));
   };
 
@@ -469,6 +608,7 @@ export function init(
 
   el.addEventListener('rs-cell-change', onCellChange);
   el.addEventListener('rs-sheet-change', onSheetChange);
+  el.addEventListener('rs-view-change', onViewChange);
   el.addEventListener('rs-error', onError);
   el.addEventListener('rs-save-warning', onSaveWarning);
 
@@ -489,11 +629,16 @@ export function init(
     renderer?.renderNow();
   };
 
+  const localizedCodedError = (code: EditorErrorCode, reason?: string): CodedEditorError =>
+    new CodedEditorError(code, localizedErrorMessage(code, locale, reason));
+
   const load = async (source: EditorSource): Promise<void> => {
     if (destroyed) {
-      throw new CodedEditorError('EDITOR_ERROR', 'Editor instance has been destroyed.');
+      throw localizedCodedError('EDITOR_ERROR', 'Editor instance has been destroyed.');
     }
     const gen = ++loadGeneration;
+    activeLoadGen = gen;
+    hasLoadedWorkbook = false;
     try {
       const bytes = await normalizeEditorSource(source, options.fetch);
       if (destroyed || gen !== loadGeneration) return;
@@ -511,7 +656,12 @@ export function init(
       }
       await el.loadBytes(bytes, false);
       if (destroyed || gen !== loadGeneration) return;
-      dirty = false;
+      hasLoadedWorkbook = true;
+      undoCursor = 0;
+      cleanCursor = 0;
+      pendingSheetMutation = false;
+      savedViewFlagsSnapshot = snapshotViewFlags();
+      lastKnownViewFlagsSnapshot = savedViewFlagsSnapshot;
       el.clearErrorMessage?.();
       resize();
     } catch (err) {
@@ -524,6 +674,10 @@ export function init(
         emit('error', editorErr);
       }
       throw new CodedEditorError(editorErr.code, editorErr.message, editorErr.cause);
+    } finally {
+      if (activeLoadGen === gen) {
+        activeLoadGen = null;
+      }
     }
   };
 
@@ -578,8 +732,24 @@ export function init(
 
     if (handled) {
       if (asyncDecision) {
-        const resolved = await asyncDecision;
-        return normalizeWarningDecision(resolved);
+        let onDestroy: (() => void) | null = null;
+        const destroyPromise = new Promise<'cancel'>((resolve) => {
+          if (destroyed) {
+            resolve('cancel');
+            return;
+          }
+          onDestroy = () => resolve('cancel');
+          destroyWaiters.add(onDestroy);
+        });
+        try {
+          const resolved = await Promise.race([
+            Promise.resolve(asyncDecision).then((val) => normalizeWarningDecision(val)),
+            destroyPromise,
+          ]);
+          return destroyed ? 'cancel' : resolved;
+        } finally {
+          if (onDestroy) destroyWaiters.delete(onDestroy);
+        }
       }
       return syncChoice ?? 'cancel';
     }
@@ -620,15 +790,31 @@ export function init(
 
   const saveBytes = async (saveOptions?: EditorSaveOptions): Promise<Uint8Array> => {
     if (destroyed) {
-      throw new CodedEditorError('SAVE_FAILED', 'Editor instance has been destroyed.');
+      throw localizedCodedError('SAVE_FAILED', 'Editor instance has been destroyed.');
     }
+    if (activeLoadGen !== null) {
+      throw localizedCodedError('SAVE_FAILED', 'Workbook load is still in progress.');
+    }
+    if (!hasLoadedWorkbook) {
+      throw localizedCodedError('SAVE_FAILED', 'No workbook has been loaded.');
+    }
+    const saveLoadGen = loadGeneration;
     if (!saveOptions?.skipWarning) {
       const report = el.getUnsupportedContent?.() ?? EMPTY_UNSUPPORTED_CONTENT_REPORT;
       if (report.hasUnsupported) {
         const choice = await confirmSaveWithWarning(report);
+        if (destroyed) {
+          throw localizedCodedError('SAVE_FAILED', 'Editor instance has been destroyed.');
+        }
+        if (saveLoadGen !== loadGeneration || activeLoadGen !== null || !hasLoadedWorkbook) {
+          throw localizedCodedError('SAVE_FAILED', 'Workbook changed while save confirmation was open.');
+        }
         if (choice === 'save-as') {
           if (typeof options.onSaveAs === 'function') {
             const bytes = await exportXlsxBytesRaw();
+            if (destroyed) {
+              throw localizedCodedError('SAVE_FAILED', 'Editor instance has been destroyed.');
+            }
             await options.onSaveAs(toXlsxBlob(bytes), report);
           }
           throw new SaveCancelledError(
@@ -646,6 +832,9 @@ export function init(
         }
       }
     }
+    if (destroyed) {
+      throw localizedCodedError('SAVE_FAILED', 'Editor instance has been destroyed.');
+    }
     return exportXlsxBytesRaw();
   };
 
@@ -658,9 +847,12 @@ export function init(
     load,
     saveBlob,
     saveBytes,
-    isDirty: () => dirty,
+    isDirty: () => isDirtyNow(),
     markSaved: () => {
-      dirty = false;
+      pendingSheetMutation = false;
+      cleanCursor = undoCursor;
+      savedViewFlagsSnapshot = snapshotViewFlags();
+      lastKnownViewFlagsSnapshot = savedViewFlagsSnapshot;
       if (!destroyed) {
         el.clearUnsupportedContent?.();
       }
@@ -702,8 +894,15 @@ export function init(
       if (destroyed) return;
       destroyed = true;
       loadGeneration += 1;
+      activeLoadGen = null;
+      hasLoadedWorkbook = false;
+      for (const resolveDestroy of [...destroyWaiters]) {
+        resolveDestroy();
+      }
+      destroyWaiters.clear();
       el.removeEventListener('rs-cell-change', onCellChange);
       el.removeEventListener('rs-sheet-change', onSheetChange);
+      el.removeEventListener('rs-view-change', onViewChange);
       el.removeEventListener('rs-error', onError);
       el.removeEventListener('rs-save-warning', onSaveWarning);
       listeners.change.clear();

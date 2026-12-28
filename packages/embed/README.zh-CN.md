@@ -6,7 +6,7 @@
 - **编辑页（`XlsxFileEditForm`）**：引入 1 个 `<script>`（`rspreadsheet-editor.iife.js`），样式内嵌于 Shadow DOM，不与 Bootstrap 3.3.7 / jQuery 2.1.4 / Vue 2.7.14 样式或快捷键冲突，默认隐藏“打开 / 保存 / 局域网共享”按钮。
 - **内网 HTTP 剪贴板**：即使页面通过 `http://192.168.x.x` 访问（`window.isSecureContext === false`），`Ctrl+C` / `Ctrl+V` 与右键复制仍可正常工作。
 
-> **说明**：本文档不包含 VDS 项目视图文件的完整原始源码；下方改造步骤按真实函数名与目录结构定位，请对照 VDS 仓库中的对应函数逐项修改，切勿直接整段覆盖原有业务逻辑（如鉴权头、弹窗封装、错误上报等）。
+> **说明**：本文档不包含 VDS 项目视图文件的完整原始源码；下方改造步骤按真实函数名与目录结构定位，请对照 VDS 仓库中的对应函数逐项修改，切勿直接整段覆盖原有业务逻辑（如鉴权头、弹窗封装、上传接口与状态字段）。
 
 ---
 
@@ -54,26 +54,28 @@ wwwroot/lib/rspreadsheet/
 在 `ShowFileForm` 中找到以下位置（原始实现细节以 VDS 仓库代码为准）：
 
 1. **`createPreviewer(container, filePath, index)` 中的 `switch (ext)`**：
-   - **原有结构**：`xlsx` / `xls` / `csv` 分支返回 `jsPreviewExcel.init(container, this.previewOptions['excel'])`；`docx` 分支调用 `jsPreviewDocx`；实例保存在 `this.activePreviewers`（`Map`）。
+   - **原有结构**：`xlsx` / `xls` / `csv` 分支直接 `return jsPreviewExcel.init(container, this.previewOptions['excel'])`（注释说明 `csv` 预览时后端已转成 `.xlsx` 字节，走 Excel 预览器）；`docx` 分支调用 `jsPreviewDocx`；返回的实例保存在 `this.activePreviewers`（`Map`）。
    - **改造方式**：
-     - 在 `xlsx` 与 `xls` 分支改为调用 `RSpreadsheetViewer.init`：
+     - 保持 `case 'xlsx':`、`case 'xls':`、`case 'csv':` 在同一分支中，将 `return jsPreviewExcel.init(...)` 直接替换为 `return RSpreadsheetViewer.init(...)`：
        ```js
        case 'xlsx':
        case 'xls':
-         previewer = RSpreadsheetViewer.init(
+       case 'csv': // csv 预览时后端已转成 xlsx 字节，走 Excel 预览器
+         return RSpreadsheetViewer.init(
            container,
            Object.assign({ locale: 'zh-CN' }, this.previewOptions['excel'])
          );
-         break;
        ```
-       `this.previewOptions['excel']` 中原有的旧参数（如 `showContextmenu`、`minColLength`、`widthOffset` 等）会被自动忽略，无需逐项清理。
-     - **关于 `csv` 分支的特别说明**：`RSpreadsheetViewer` 按文件头魔数识别 `.xlsx`（ZIP）与 `.xls`（OLE2），**不支持直接解析纯文本 `.csv`**（会返回 `UNSUPPORTED_FORMAT`）。如果 `ShowFileForm` 当前把 `case 'csv':` 与 `xlsx`/`xls` 合并在一起，请将 `case 'csv':` 单独拆出（保留原有 CSV 预览方案，或改用 `RSpreadsheetEditor` 加载 `.csv`）。
+       说明：
+       - 请保持直接 **`return`**（不要改写为赋值后 `break` 而遗漏 `return`）。
+       - `this.previewOptions['excel']` 中原有的旧参数（如 `showContextmenu`、`minColLength`、`widthOffset` 等）会被自动忽略，无需逐项清理。
+       - 因为 VDS 后端在预览 `.csv` 时已经先转换为 `.xlsx` 字节流，`RSpreadsheetViewer` 按魔数识别为 `.xlsx` 即可直接预览，**无需拆出 `case 'csv':`**。
      - **`case 'docx':` 分支保持原样不动**，继续使用 `jsPreviewDocx`。
 2. **`preview(blob).then(...)`、`this.activePreviewers` 与销毁逻辑**：
    - `RSpreadsheetViewer.init(...)` 返回的实例保留 `.preview(blob)`（返回 `Promise`）与 `.destroy()`，原有 `this.activePreviewers.set(index, previewer)`、`.preview(blob).then(...)`、`resize` 处理与销毁流程可继续沿用。
    - **Vue 2.7 提示**：如果 `this.activePreviewers` 目前定义在 `data()` 中，建议改为在 `created()` 挂到非响应式属性（`this.activePreviewers = new Map()`），避免 Vue 遍历内部句柄。
 
-**改动范围**：HTML 约 2–3 行；`createPreviewer` 约 2–4 行（另视是否需拆分 `case 'csv':` 增加 2–3 行）。
+**改动范围**：HTML 约 2–3 行；`createPreviewer` 约 1–3 行（总计约 3–6 行）。
 
 ---
 
@@ -102,64 +104,88 @@ wwwroot/lib/rspreadsheet/
 
 ### 3.3 `initSpreadsheet(index, arrayBuffer)` 与 `getExcelBlob(index)` 改造
 
-> 原 VDS 流程：`initSpreadsheet(index, arrayBuffer)` 先 `XLSX.read` → `wsToSheetData` → `$nextTick` + `setTimeout` 找到 `editor-container-${index}` 创建 `x_spreadsheet` 并存入 `this.activeEditors`；`getExcelBlob(index)` 同步读取 `this.activeEditors.get(index)`，数据为空时返回 `null`，调用方提示 `ys.msgWarning('表格数据为空')`。
+> 原 VDS 流程：状态数组为 `this.files[index]`，且视图通过 `v-show="file.loading === 1"` 控制编辑器容器显示，状态码约定为 **`0` = 加载中、`1` = 已加载（显示编辑器）、`2` = 错误**。读取文件成功后，`initSpreadsheet(index, arrayBuffer)` 先调用 `this.updateFileState(index, { loading: 1, error: null })` 显示编辑器容器，再经 `$nextTick` 找到 `editor-container-${index}` 创建编辑器并存入 `this.activeEditors`；失败时调用 `this.updateFileState(index, { loading: 2, error: ... })`；**注意结束时不要再设为 `loading: 0`，否则 `v-show="file.loading === 1"` 会把编辑器隐藏！** `getExcelBlob(index)` 原先同步读取 `this.activeEditors.get(index)`，数据为空时返回 `null`，调用方提示 `ys.msgWarning('表格数据为空')`。
 
-改造要点（请按 VDS 实际上下文合并原有 loading / 提示逻辑）：
+改造要点（请按 VDS 源码中 `this.files[index]` 的实际上下文合并）：
 
 ```js
 // 建议在 created() 中挂载非响应式 Map：this.activeEditors = new Map();
 
+// 注意：本函数在读取 arrayBuffer 成功后调用（初始状态 loading: 0 表示加载中）
 initSpreadsheet: async function (index, arrayBuffer) {
   var self = this;
-  await self.$nextTick();
-
-  var container = document.getElementById('editor-container-' + index);
-  if (!container) throw new Error('未找到容器 editor-container-' + index);
-
+  // 1) 先销毁旧实例并移除 activeEditors 引用，防止加载中途或失败时被 getExcelBlob 误导出空白工作簿
   var oldEditor = self.activeEditors.get(index);
   if (oldEditor) {
     oldEditor.destroy();
     self.activeEditors.delete(index);
   }
-  container.innerHTML = '';
+  // 2) 读取文件成功后、创建编辑器前，将状态置为 loading: 1（让 v-show="file.loading === 1" 显示容器）
+  //    切勿在加载完成后改回 loading: 0，否则编辑器会被 v-show 隐藏！
+  self.updateFileState(index, { loading: 1, error: null });
 
-  var editor = RSpreadsheetEditor.init(container, {
-    locale: 'zh-CN',
-    theme: 'light'
-    // 可选：默认使用内置警告弹窗；若要改用自定义异步弹窗（如 layer.confirm），
-    // 注意：确认、取消、右上角关闭等所有退出分支都必须调用 resolve，否则 saveBlob() 会一直挂起！
-    // onSaveWarning: function (ev) {
-    //   ev.respondWith(new Promise(function (resolve) {
-    //     var settled = false;
-    //     var done = function (ok) { if (!settled) { settled = true; resolve(ok); } };
-    //     layer.confirm(
-    //       '继续保存将丢失：' + ev.items.join('；'),
-    //       { btn: ['继续', '取消'], end: function () { done(false); } },
-    //       function (idx) { layer.close(idx); done(true); },
-    //       function () { done(false); }
-    //     );
-    //   }));
-    // }
-  });
-  self.activeEditors.set(index, editor);
+  var editor = null;
+  try {
+    await self.$nextTick();
 
-  editor.on('change', function () {
-    // 同步当前标签页的脏标记（具体字段名以 VDS 源码为准）
-    if (self.tabs[index]) self.tabs[index].dirty = editor.isDirty();
-  });
-  editor.on('error', function (err) {
-    ys.msgError(err && err.message ? err.message : '表格加载失败');
-  });
+    var container = document.getElementById('editor-container-' + index);
+    if (!container) throw new Error('未找到容器 editor-container-' + index);
+    container.innerHTML = '';
 
-  await editor.load(arrayBuffer); // 支持 ArrayBuffer / Uint8Array / Blob / File / URL
+    editor = RSpreadsheetEditor.init(container, {
+      locale: 'zh-CN',
+      theme: 'light'
+      // 可选：默认使用内置警告弹窗；若要改用自定义异步弹窗（如 layer.confirm），
+      // 注意：确认、取消、右上角关闭等所有退出分支都必须调用 resolve，否则 saveBlob() 会一直挂起！
+      // onSaveWarning: function (ev) {
+      //   ev.respondWith(new Promise(function (resolve) {
+      //     var settled = false;
+      //     var done = function (ok) { if (!settled) { settled = true; resolve(ok); } };
+      //     layer.confirm(
+      //       '继续保存将丢失：' + ev.items.join('；'),
+      //       { btn: ['继续', '取消'], end: function () { done(false); } },
+      //       function (idx) { layer.close(idx); done(true); },
+      //       function () { done(false); }
+      //     );
+      //   }));
+      // }
+    });
+
+    editor.on('change', function () {
+      // 若 VDS 的 this.files[index] 维护了脏标记字段，请在此按原字段名同步 editor.isDirty()；
+      // 也可直接让 hasUnsavedChanges() 遍历 this.activeEditors 查询 editor.isDirty()
+    });
+    editor.on('error', function (err) {
+      var msg = (err && err.message) ? err.message : '表格操作失败';
+      // 可恢复的编辑校验提示（如重名工作表等）由编辑器内置横幅展示，不会触发致命错误；
+      // 若运行中触发 error 且文件已加载成功，仅轻提示而不改 loading: 2，避免隐藏编辑器丢失未保存修改
+      if (self.activeEditors.get(index) === editor) {
+        ys.msgError(msg);
+      } else {
+        self.updateFileState(index, { loading: 2, error: msg });
+      }
+    });
+
+    await editor.load(arrayBuffer); // 支持 ArrayBuffer / Uint8Array / Blob / File / URL
+    // 仅在 load() 真正成功后才登记到 activeEditors，避免加载中/失败时被 getExcelBlob 导出空白表
+    self.activeEditors.set(index, editor);
+    // 成功后保持 loading: 1（已加载并显示编辑器），不要改回 loading: 0
+  } catch (err) {
+    if (editor) editor.destroy();
+    self.activeEditors.delete(index);
+    var msg = (err && err.message) ? err.message : '表格加载失败';
+    self.updateFileState(index, { loading: 2, error: msg });
+    throw err;
+  }
 },
 
 // 关键变更：由同步改为 async（返回 Promise<Blob | null>）
-// - 无编辑器/未加载数据时返回 null（保留 ys.msgWarning('表格数据为空') 语义）
+// - 无编辑器/未加载完成（file.loading !== 1）时返回 null（保留 ys.msgWarning('表格数据为空') 语义）
 // - 用户在警告弹窗点“取消”时向外抛出 SaveCancelledError，不返回 null
 getExcelBlob: async function (index, saveOpts) {
+  var file = this.files[index];
   var editor = this.activeEditors.get(index);
-  if (!editor) return null;
+  if (!file || file.loading !== 1 || !editor) return null;
   return await editor.saveBlob(saveOpts);
 }
 ```
@@ -168,16 +194,16 @@ getExcelBlob: async function (index, saveOpts) {
 
 ### 3.4 VDS 全部 7 个关联函数改造清单（务必逐一核对）
 
-由于我们没有 VDS `XlsxFileEditForm` 的完整源码，以下按**真实函数名**列出全部 7 处必须核对/修改的位置，请逐个搜索定位：
+由于本文档不包含 VDS `XlsxFileEditForm` 的完整源码，以下按**真实函数名**列出全部 7 处必须核对/修改的位置，请逐个搜索定位：
 
 | # | 函数名 | 改造要求与注意事项 |
 |---|---|---|
-| 1 | `saveToVds(index)` | 改为 `async`；`const blob = await this.getExcelBlob(index)`；在 `catch (err)` 中先判断 `if (RSpreadsheetEditor.isSaveCancelled(err)) return false;`（静默中止，**不要**弹 `ys.msgWarning('表格数据为空')` 或报错）；若 `!blob` 维持原有 `ys.msgWarning('表格数据为空')`；上传 VDS 成功后调用 `editor.markSaved()` 并清除该页脏标记。建议返回 `{ ok: true, blob }` 供 `saveToLocal` 复用。 |
+| 1 | `saveToVds(index)` | 改为 `async`；`const blob = await this.getExcelBlob(index)`；在 `catch (err)` 中先判断 `if (RSpreadsheetEditor.isSaveCancelled(err)) return false;`（静默中止，**不要**弹 `ys.msgWarning('表格数据为空')` 或报错）；若 `!blob` 维持原有 `ys.msgWarning('表格数据为空')`；上传 VDS 成功后调用 `editor.markSaved()` 并同步 `this.files[index]` 状态。建议返回 `{ ok: true, blob }` 供 `saveToLocal` 复用。 |
 | 2 | `saveToLocal(index)` | **注意 VDS 真实行为：先保存到 VDS，再触发本地下载。** 改为 `async`：先 `const res = await this.saveToVds(index)`；若用户取消（`!res || !res.ok`）则**同时中止本地下载**；成功后直接用 `res.blob` 触发浏览器下载（不要再调一次 `saveBlob()`，避免重复导出或二次弹窗）。 |
 | 3 | `saveCurrentFileToVds(callback)` | 改为 `async`，**务必保留 `callback` 参数**！等待 `await this.saveToVds(currentIndex)` 结束后，按 VDS 原有约定在对应时机执行 `if (typeof callback === 'function') callback(...)`，不要删掉 `callback` 导致关闭前自动保存等调用方失效。 |
-| 4 | `hasUnsavedChanges()` | 遍历 `this.activeEditors`（或标签页状态），通过 `editor.isDirty()` 判断是否存在未保存修改；替换原 x-data-spreadsheet 的脏状态判断。 |
-| 5 | `retryLoad(index)` | 重新拉取文件字节后，调用改造后的 `await this.initSpreadsheet(index, arrayBuffer)`（其内部会先 `destroy()` 旧实例，避免泄漏），并清理错误状态。 |
-| 6 | `onReplaceFileSelect(e)` | 用户选择本地替换文件时，直接取出 `file = e.target.files[0]`，调用 `await editor.load(file)`（支持 `.xlsx` 与 `.xls`，无需再经 `XLSX.read` / `wsToSheetData`），加载后按需更新脏状态并清空 `e.target.value`。 |
+| 4 | `hasUnsavedChanges()` | 遍历 `this.activeEditors`（配合 `this.files`），通过 `editor.isDirty()` 判断是否存在未保存修改；替换原 x-data-spreadsheet 的脏状态判断。 |
+| 5 | `retryLoad(index)` | 重新拉取文件字节后，调用改造后的 `await this.initSpreadsheet(index, arrayBuffer)`（其内部会调用 `updateFileState` 并先 `destroy()` 旧实例，避免状态卡死或内存泄漏）。 |
+| 6 | `onReplaceFileSelect(e)` | **务必保留原有上传到 `/VDSManage/VDSFiles/SaveFileBlob` 的逻辑！** 用户选择本地替换文件后，仍按 VDS 原有方式将替换文件上传到 `/VDSManage/VDSFiles/SaveFileBlob`（确保服务端文件被真正替换）；上传成功后，不再需要 `XLSX.read` / `wsToSheetData`，直接调用 `await editor.load(file)`（或 `initSpreadsheet(index, arrayBuffer)`）刷新界面并调用 `editor.markSaved()`，最后清空 `e.target.value`。 |
 | 7 | `beforeDestroy()` | 遍历销毁所有实例：`this.activeEditors.forEach(function (ed) { ed.destroy(); }); this.activeEditors.clear();`，释放 DOM 事件监听与 WebAssembly 内存。 |
 
 **`saveToVds` / `saveToLocal` / `saveCurrentFileToVds` 参考骨架（按 VDS 原上传接口调整）：**
@@ -197,7 +223,7 @@ saveToVds: async function (index) {
     return { ok: false, cancelled: false };
   }
 
-  // TODO: 此处沿用 VDS 原有的上传接口（FormData / AJAX）
+  // TODO: 此处沿用 VDS 原有的上传接口（例如 POST /VDSManage/VDSFiles/SaveFileBlob）
   await uploadBlobToVds(index, blob);
 
   var editor = this.activeEditors.get(index);

@@ -160,10 +160,35 @@ function createBrowserIifePlugin() {
       }));
       build.onLoad({ filter: /rspreadsheet_(wasm|viewer)\.js$/ }, (args) => {
         let text = fs.readFileSync(args.path, 'utf8');
+        if (!text.includes('__rs_make_finalizer')) {
+          const helper =
+            `let __rs_wasm_gen = 0;\n` +
+            `function __rs_make_finalizer(freeFn) {\n` +
+            `    if (typeof FinalizationRegistry === 'undefined') return { register: () => {}, unregister: () => {} };\n` +
+            `    const reg = new FinalizationRegistry((held) => {\n` +
+            `        if (held && held.gen === __rs_wasm_gen && wasm) {\n` +
+            `            try { freeFn(held.ptr, 1); } catch {}\n` +
+            `        }\n` +
+            `    });\n` +
+            `    return {\n` +
+            `        register(target, ptr, token) { reg.register(target, { ptr, gen: __rs_wasm_gen }, token); },\n` +
+            `        unregister(token) { reg.unregister(token); },\n` +
+            `    };\n` +
+            `}\n`;
+          text = helper + text.replace(
+            /new FinalizationRegistry\(ptr => wasm\.(__wbg_\w+_free)\(ptr, 1\)\)/g,
+            '__rs_make_finalizer((ptr, a) => wasm.$1(ptr, a))',
+          );
+        }
         if (!text.includes('__rspreadsheet_reset')) {
           const resetMatch = text.match(/cached\w+Memory0\s*=\s*null;/g) || [];
           const resets = [...new Set(resetMatch)].join('\n    ');
-          text += `\nexport function __rspreadsheet_reset() {\n    wasm = undefined;\n    wasmInstance = undefined;\n    wasmModule = undefined;\n    __wbg_init_promise = undefined;\n    ${resets}\n}\n`;
+          text += `\nexport function __rspreadsheet_reset() {\n    __rs_wasm_gen += 1;\n    wasm = undefined;\n    wasmInstance = undefined;\n    wasmModule = undefined;\n    __wbg_init_promise = undefined;\n    ${resets}\n}\n`;
+        } else if (!text.includes('__rs_wasm_gen += 1')) {
+          text = text.replace(
+            'export function __rspreadsheet_reset() {',
+            'export function __rspreadsheet_reset() {\n    __rs_wasm_gen += 1;',
+          );
         }
         return { contents: text, loader: 'js' };
       });

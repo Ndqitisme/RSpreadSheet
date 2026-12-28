@@ -73,6 +73,7 @@
         <div class="btn-group btn-group-sm" role="group" aria-label="示例文件">
           <button id="btn-open-xlsx" type="button" class="btn btn-primary" @click="openFile('/api/files/rich-edit.xlsx', '订单明细.xlsx')">订单明细.xlsx</button>
           <button id="btn-open-xls" type="button" class="btn btn-default" @click="openFile('/api/files/legacy-biff8.xls', '旧版订单.xls')">旧版订单.xls</button>
+          <button id="btn-open-csv" type="button" class="btn btn-default" @click="openFile('/api/files/backend-converted.csv', '导出数据.csv')">后端转码.csv</button>
           <button id="btn-open-docx" type="button" class="btn btn-default" @click="openFile('/api/files/sample-notice.docx', '通知单.docx')">通知单.docx</button>
           <button id="btn-open-corrupt" type="button" class="btn btn-warning" @click="openFile('/api/files/corrupt.xlsx', '损坏文件.xlsx')">损坏文件</button>
           <button id="btn-open-encrypted" type="button" class="btn btn-danger" @click="openFile('/api/files/encrypted.xlsx', '加密文件.xlsx')">密码保护.xlsx</button>
@@ -184,33 +185,26 @@
           this.destroyAllPreviewers();
         },
         methods: {
-          // 镜像 VDS ShowFileForm.createPreviewer(container, filePath, index) 的 switch (ext)
+          // 镜像真实 VDS ShowFileForm.createPreviewer(container, filePath, index)：直接 return
           createPreviewer: function (container, filePath, index) {
             var cleanPath = String(filePath || '').split('?')[0];
             var dot = cleanPath.lastIndexOf('.');
             var ext = dot >= 0 ? cleanPath.slice(dot + 1).toLowerCase() : '';
-            var previewer = null;
 
             switch (ext) {
               case 'xlsx':
               case 'xls':
-                previewer = window.RSpreadsheetViewer.init(
+              case 'csv': // csv 预览时后端已转成 xlsx 字节，走 Excel 预览器
+                return window.RSpreadsheetViewer.init(
                   container,
                   Object.assign({ locale: 'zh-CN' }, this.previewOptions['excel'])
                 );
-                break;
               case 'docx':
                 // docx 仍走原有 jsPreviewDocx，保持完全不动
-                previewer = window.jsPreviewDocx.init(container);
-                break;
+                return window.jsPreviewDocx.init(container);
               default:
                 throw new Error('不支持的文件类型: .' + ext);
             }
-
-            if (previewer && index !== undefined) {
-              this.activePreviewers.set(index, previewer);
-            }
-            return previewer;
           },
 
           destroyPreviewer: function (index) {
@@ -232,6 +226,7 @@
           },
 
           closePreview: function () {
+            this._openSeq = (this._openSeq || 0) + 1;
             this.destroyAllPreviewers();
             this.statusText = '已关闭预览';
           },
@@ -240,6 +235,7 @@
             var self = this;
             var slot = index !== undefined ? index : 0;
             var filePath = displayName || url;
+            var reqId = (self._openSeq = (self._openSeq || 0) + 1);
             var t0 = performance.now();
             self.currentFileName = filePath;
             self.errorText = '';
@@ -252,13 +248,16 @@
                 return resp.blob();
               })
               .then(function (blob) {
+                if (reqId !== self._openSeq) return null;
                 self.destroyPreviewer(slot);
                 var container = self.$refs.previewContainer;
                 container.innerHTML = '';
                 var previewer = self.createPreviewer(container, filePath, slot);
+                if (previewer) self.activePreviewers.set(slot, previewer);
                 return previewer.preview(blob);
               })
               .then(function (payload) {
+                if (reqId !== self._openSeq) return null;
                 self.lastElapsedMs = Math.round(performance.now() - t0);
                 self.previewCount += 1;
                 self.lastReadyPayload = payload;
@@ -271,6 +270,7 @@
                 return payload;
               })
               .catch(function (err) {
+                if (reqId !== self._openSeq) return null;
                 self.lastElapsedMs = Math.round(performance.now() - t0);
                 var code = err && err.code ? err.code : 'PREVIEW_ERROR';
                 var msg = err && err.message ? err.message : String(err);
@@ -293,6 +293,7 @@
               this.destroyPreviewer(0);
               container.innerHTML = '';
               var previewer = this.createPreviewer(container, 'rich-edit.xlsx', 0);
+              if (previewer) this.activePreviewers.set(0, previewer);
               await previewer.preview(blob);
               this.previewCount += 1;
             }

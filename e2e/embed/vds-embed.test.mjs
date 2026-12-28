@@ -19,6 +19,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test, { after, before, describe } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
 import { chromium } from 'playwright-core';
 
 import { startVdsMockServer } from '../../examples/vds-mock/server.mjs';
@@ -56,6 +57,103 @@ function listFilesRecursive(dir) {
     else out.push(full);
   }
   return out;
+}
+
+/**
+ * Pure-Node `.tgz` extractor (POSIX ustar + PAX + GNU LongName, 0 external subprocesses).
+ * Avoids MSYS/Git Bash `tar` treating `C:\...` Windows drive letters as remote hosts.
+ */
+function parseTarSize(buf, offset) {
+  // GNU base-256 binary size encoding if high bit set
+  if ((buf[offset] & 0x80) !== 0) {
+    let n = 0;
+    for (let i = 1; i < 12; i += 1) n = n * 256 + buf[offset + i];
+    return n;
+  }
+  const raw = buf.subarray(offset, offset + 12).toString('ascii').replace(/\0.*$/, '').trim();
+  return raw ? parseInt(raw, 8) : 0;
+}
+
+function readTarString(buf, offset, length) {
+  const slice = buf.subarray(offset, offset + length);
+  const nul = slice.indexOf(0);
+  return (nul >= 0 ? slice.subarray(0, nul) : slice).toString('utf8');
+}
+
+function parsePaxRecords(data) {
+  const map = {};
+  const text = data.toString('utf8');
+  let pos = 0;
+  while (pos < text.length) {
+    const sp = text.indexOf(' ', pos);
+    if (sp < 0) break;
+    const recLen = parseInt(text.slice(pos, sp), 10);
+    if (!Number.isFinite(recLen) || recLen <= 0) break;
+    const rec = text.slice(sp + 1, pos + recLen - 1);
+    const eq = rec.indexOf('=');
+    if (eq > 0) map[rec.slice(0, eq)] = rec.slice(eq + 1);
+    pos += recLen;
+  }
+  return map;
+}
+
+function extractTgz(tgzPath, destDir) {
+  const tarBuf = zlib.gunzipSync(fs.readFileSync(tgzPath));
+  const rootAbs = path.resolve(destDir);
+  let offset = 0;
+  let paxNext = null;
+  let gnuLongName = null;
+
+  while (offset + 512 <= tarBuf.length) {
+    const header = tarBuf.subarray(offset, offset + 512);
+    let allZero = true;
+    for (let i = 0; i < 512; i += 1) {
+      if (header[i] !== 0) { allZero = false; break; }
+    }
+    if (allZero) break;
+
+    const rawName = readTarString(header, 0, 100);
+    const prefix = readTarString(header, 345, 155);
+    const typeFlag = String.fromCharCode(header[156] || 0x30);
+    let size = parseTarSize(header, 124);
+    if (typeFlag !== 'x' && typeFlag !== 'g' && typeFlag !== 'L' && paxNext?.size) {
+      size = parseInt(paxNext.size, 10);
+    }
+    offset += 512;
+
+    const data = tarBuf.subarray(offset, offset + size);
+    offset += Math.ceil(size / 512) * 512;
+
+    if (typeFlag === 'x') {
+      paxNext = parsePaxRecords(data);
+      continue;
+    }
+    if (typeFlag === 'g') {
+      continue;
+    }
+    if (typeFlag === 'L') {
+      gnuLongName = data.toString('utf8').replace(/\0.*$/, '');
+      continue;
+    }
+
+    let entryName = gnuLongName ?? paxNext?.path ?? (prefix ? `${prefix}/${rawName}` : rawName);
+    paxNext = null;
+    gnuLongName = null;
+
+    entryName = entryName.replace(/^\/+/, '');
+    if (!entryName) continue;
+    const target = path.resolve(rootAbs, entryName);
+    if (target !== rootAbs && !target.startsWith(rootAbs + path.sep)) {
+      throw new Error(`Tarball entry escapes destination: ${entryName}`);
+    }
+
+    if (typeFlag === '5') {
+      fs.mkdirSync(target, { recursive: true });
+    } else if (typeFlag === '0' || typeFlag === '\0') {
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, data.subarray(0, size));
+    }
+  }
 }
 
 /** Clicks a cell inside a specific `<r-spreadsheet>` host locator. */
@@ -134,14 +232,40 @@ describe('VDS embed artifact hygiene', () => {
 
     const readme = fs.readFileSync(path.join(EMBED_DIR, 'README.zh-CN.md'), 'utf8');
     assert.equal(readme.includes('完整保留'), false, 'README.zh-CN.md must not claim 完整保留');
+    assert.equal(readme.includes('self.tabs['), false, 'README.zh-CN.md must not invent self.tabs[]');
+    assert.equal(
+      readme.includes('updateFileState(index, { loading: 0'),
+      false,
+      'README.zh-CN.md must NOT reset loading: 0 at end of initSpreadsheet (v-show="file.loading === 1" hides editor!)',
+    );
+    const loadPos = readme.indexOf('await editor.load(arrayBuffer)');
+    const setPos = readme.indexOf('self.activeEditors.set(index, editor)');
+    assert.ok(
+      loadPos > 0 && setPos > loadPos,
+      'L3-1c: README.zh-CN.md must register activeEditors.set(index, editor) ONLY AFTER await editor.load(arrayBuffer)',
+    );
+    assert.ok(
+      readme.includes('if (!file || file.loading !== 1 || !editor) return null;'),
+      'L3-1c: README.zh-CN.md getExcelBlob must guard file.loading === 1 before calling saveBlob()',
+    );
+    assert.ok(
+      readme.includes('self.activeEditors.get(index) === editor'),
+      'L3-2: README.zh-CN.md editor.on("error") must NOT flip loading: 2 after workbook has finished loading',
+    );
     for (const token of [
       'wwwroot/lib/rspreadsheet/',
       'ShowFileForm',
       'jsPreviewDocx',
       'activePreviewers',
+      'return RSpreadsheetViewer.init',
+      "case 'csv':",
       'XlsxFileEditForm',
       'activeEditors',
       'editor-container-',
+      'updateFileState',
+      'v-show="file.loading === 1"',
+      'this.files',
+      '/VDSManage/VDSFiles/SaveFileBlob',
       'getExcelBlob',
       'isSaveCancelled',
       'saveToLocal',
@@ -183,8 +307,11 @@ for (const channel of resolveBrowserChannels()) {
       if (browser) await browser.close();
     });
 
-    async function newTrackedPage(t, { allowErrors = false } = {}) {
-      const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    async function newTrackedPage(t, { allowErrors = false, timezoneId } = {}) {
+      const ctx = await browser.newContext({
+        viewport: { width: 1280, height: 800 },
+        ...(timezoneId ? { timezoneId } : {}),
+      });
       ctx.setDefaultTimeout(20_000);
       const page = await ctx.newPage();
       const pageErrors = [];
@@ -293,7 +420,13 @@ for (const channel of resolveBrowserChannels()) {
       const viewerPasted = (await page.locator('#paste-check').inputValue()).trim();
       assert.ok(viewerPasted.length > 0, `expected non-empty plain-HTTP copy from viewer, got "${viewerPasted}"`);
 
-      // 1a-iii. Verify untouched docx branch (`jsPreviewDocx`) still works in switch(ext)
+      // 1a-iii. Verify backend-converted .csv routes through same Excel switch branch & untouched docx branch works
+      const csvPayload = await page.evaluate(() =>
+        window.__vdsShowFile.openFile('/api/files/backend-converted.csv', '导出数据.csv', 0),
+      );
+      assert.equal(csvPayload.visibleSheetCount, 1);
+      assert.equal(csvPayload.convertedFromXls, false);
+
       const docxPayload = await page.evaluate(() =>
         window.__vdsShowFile.openFile('/api/files/sample-notice.docx', '通知单.docx', 0),
       );
@@ -473,7 +606,8 @@ for (const channel of resolveBrowserChannels()) {
       assert.equal((await getEditorCell(reopenedHost, 2, 5)).rawValue, 38750);
       assert.equal((await getEditorCell(reopenedHost, 1, 1, 2)).rawValue, 71650);
 
-      // onReplaceFileSelect(e) — replace active tab with tab-b.xlsx via real file input
+      // onReplaceFileSelect(e) — MUST upload replacement file to /VDSManage/VDSFiles/SaveFileBlob AND refresh editor!
+      mockServer.savedStore.delete('reopened');
       await page.locator('#replace-file-input').setInputFiles({
         name: 'replaced-b.xlsx',
         mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
@@ -482,10 +616,36 @@ for (const channel of resolveBrowserChannels()) {
       await page.waitForFunction(
         (idx) => {
           const el = document.querySelector(`#editor-container-${idx} r-spreadsheet`);
-          return el?.backend?.getCellSnapshot(0, 0, 0)?.displayText === 'TAB-B-标题';
+          return (
+            el?.backend?.getCellSnapshot(0, 0, 0)?.displayText === 'TAB-B-标题' &&
+            window.__vdsEditForm.vm.lastReplaceUploadResult?.endpoint === '/VDSManage/VDSFiles/SaveFileBlob'
+          );
         },
         reopenedTab.index,
       );
+      assert.ok(
+        mockServer.savedStore.has('reopened'),
+        'onReplaceFileSelect must upload replacement file to /VDSManage/VDSFiles/SaveFileBlob',
+      );
+      assert.deepEqual(
+        mockServer.savedStore.get('reopened'),
+        mockServer.fixtures['tab-b.xlsx'],
+        'uploaded replacement file bytes must match selected file',
+      );
+      const replacedState = await page.evaluate((idx) => {
+        const entry = window.__vdsEditForm.vm.files.find((f) => f.index === idx);
+        const mount = document.getElementById(`editor-container-${idx}`);
+        return {
+          loading: entry?.loading,
+          error: entry?.error,
+          visible: mount ? getComputedStyle(mount).display !== 'none' : false,
+          dirty: window.__vdsEditForm.hasUnsavedChanges(),
+        };
+      }, reopenedTab.index);
+      assert.equal(replacedState.loading, 1, 'real VDS file.loading === 1 means loaded & visible');
+      assert.equal(replacedState.visible, true, 'editor container must be visible via v-show="file.loading === 1"');
+      assert.equal(replacedState.error, null);
+      assert.equal(replacedState.dirty, false);
 
       // beforeDestroy() cleans all activeEditors cleanly
       await page.evaluate(() => window.__vdsEditForm.destroyVm());
@@ -638,22 +798,43 @@ for (const channel of resolveBrowserChannels()) {
       const xlsHost = page.locator(`#editor-container-${xlsTab.index} r-spreadsheet`);
       assert.match((await getEditorCell(xlsHost, 0, 0)).displayText, /旧版XLS汇总/);
 
-      // Corrupt file -> error event -> retryLoad recovery
+      // Corrupt file -> updateFileState(loading: 2, error) -> retryLoad recovery (loading: 1, error: null, visible)
       const badErr = await page.evaluate(() =>
         window.__vdsEditForm
           .openTab('/api/files/corrupt.xlsx', '损坏.xlsx', { fileId: 'bad-tab' })
           .then(() => null, (e) => String(e?.message ?? e)),
       );
       assert.ok(badErr && badErr.length > 0);
-      await page.evaluate(async () => {
-        const badTab = window.__vdsEditForm.vm.tabs.find((x) => x.fileId === 'bad-tab');
-        badTab.url = '/api/files/tab-b.xlsx';
-        await window.__vdsEditForm.retryLoad(badTab.index);
+      const failedState = await page.evaluate(() => {
+        const entry = window.__vdsEditForm.vm.files.find((x) => x.fileId === 'bad-tab');
+        const mount = entry ? document.getElementById(`editor-container-${entry.index}`) : null;
+        return {
+          loading: entry?.loading,
+          error: entry?.error,
+          visible: mount ? getComputedStyle(mount).display !== 'none' : false,
+        };
       });
-      const recoveredError = await page.evaluate(
-        () => window.__vdsEditForm.vm.tabs.find((x) => x.fileId === 'bad-tab').loadError,
-      );
-      assert.equal(recoveredError, '');
+      assert.equal(failedState.loading, 2, 'corrupt load must set updateFileState loading=2');
+      assert.equal(failedState.visible, false, 'loading=2 hides editor via v-show="file.loading === 1"');
+      assert.ok(failedState.error && failedState.error.length > 0);
+
+      await page.evaluate(async () => {
+        const badEntry = window.__vdsEditForm.vm.files.find((x) => x.fileId === 'bad-tab');
+        badEntry.url = '/api/files/tab-b.xlsx';
+        await window.__vdsEditForm.retryLoad(badEntry.index);
+      });
+      const recoveredState = await page.evaluate(() => {
+        const entry = window.__vdsEditForm.vm.files.find((x) => x.fileId === 'bad-tab');
+        const mount = entry ? document.getElementById(`editor-container-${entry.index}`) : null;
+        return {
+          loading: entry?.loading,
+          error: entry?.error,
+          visible: mount ? getComputedStyle(mount).display !== 'none' : false,
+        };
+      });
+      assert.equal(recoveredState.loading, 1, 'retryLoad success must keep updateFileState loading=1 (visible)');
+      assert.equal(recoveredState.visible, true, 'editor must be visible via v-show="file.loading === 1" after retryLoad');
+      assert.equal(recoveredState.error, null);
     });
 
     test('Scenario 5 (A1 + B3): sheetProtection & [1]Sheet!A1 save cleanly with 0 warnings; controls/oleObjects warn only on those 2 items with Cancel/Continue/onSaveWarning/onSaveAs', async (t) => {
@@ -842,7 +1023,7 @@ for (const channel of resolveBrowserChannels()) {
       }
       const tgz = fs.readdirSync(tmpDir).find((f) => f.endsWith('.tgz'));
       assert.ok(tgz, 'pnpm pack must emit a .tgz tarball');
-      execFileSync('tar', ['-xzf', path.join(tmpDir, tgz), '-C', tmpDir], { stdio: 'pipe' });
+      extractTgz(path.join(tmpDir, tgz), tmpDir);
 
       const unpackedPkgDir = path.join(tmpDir, 'package');
       const unpackedDistDir = path.join(unpackedPkgDir, 'dist');
@@ -885,6 +1066,440 @@ for (const channel of resolveBrowserChannels()) {
 
       for (const r of embedResponses) {
         assert.equal(r.status, 200, `packed dist asset must return 200 (0 WASM_LOAD_FAILED): ${r.pathname}`);
+      }
+    });
+
+    test('Scenario 7 (Loop 3 regressions): L3-1a/1b/1c save safety, L3-2 recoverable edit error, L3-3/L3-4 local TZ volatile & TimePeriod CF, L3-6 BS3 modal Escape, L3-7 openFile race, L3-10 bare relative baseUrl', async (t) => {
+      // 7a/7b/7c/7d: L3-1a, L3-1b, L3-1c, L3-2 in XlsxFileEditForm
+      {
+        const { page } = await newTrackedPage(t);
+        await page.goto(`${mockServer.origin}/xlsx-file-edit-form.html`);
+
+        // L3-1a: async onSaveWarning (ev.respondWith) + destroy() while confirm dialog open
+        // MUST reject with SAVE_FAILED and NEVER resolve with a blank 2,486 B .xlsx!
+        const l3_1a = await page.evaluate(async () => {
+          let resolveWarn;
+          let notifyWarnOpened;
+          const warnOpened = new Promise((r) => {
+            notifyWarnOpened = r;
+          });
+          const entry = await window.__vdsEditForm.openTab('/api/files/lossy-warning.xlsx', 'L3-1a.xlsx', {
+            fileId: 'l3-1a',
+            editorOptions: {
+              onSaveWarning: (ev) => {
+                ev.respondWith(
+                  new Promise((r) => {
+                    resolveWarn = r;
+                    notifyWarnOpened();
+                  }),
+                );
+              },
+            },
+          });
+          const ed = window.__vdsEditForm.getEditor(entry.index);
+          const savePromise = ed.saveBlob();
+          await warnOpened;
+          window.__vdsEditForm.closeTab(entry.index);
+          resolveWarn(true);
+          try {
+            const blob = await savePromise;
+            return { resolved: true, size: blob?.size ?? -1 };
+          } catch (err) {
+            return { resolved: false, code: err?.code ?? null, message: String(err?.message ?? err) };
+          }
+        });
+        assert.equal(l3_1a.resolved, false, `L3-1a: saveBlob after destroy() must reject, got: ${JSON.stringify(l3_1a)}`);
+        assert.equal(l3_1a.code, 'SAVE_FAILED', `L3-1a expected SAVE_FAILED, got: ${JSON.stringify(l3_1a)}`);
+
+        // L3-1b (i): built-in save-warning modal open + closeTab(tab0) must settle saveToVds cleanly (no deadlock!)
+        const tab0 = await page.evaluate(() =>
+          window.__vdsEditForm.openTab('/api/files/lossy-warning.xlsx', 'L3-1b-warn.xlsx', { fileId: 'l3-1b-0' }),
+        );
+        const tab1 = await page.evaluate(() =>
+          window.__vdsEditForm.openTab('/api/files/tab-a.xlsx', 'L3-1b-ok.xlsx', {
+            fileId: 'l3-1b-1',
+            background: true,
+          }),
+        );
+        const host0 = page.locator(`#editor-container-${tab0.index} r-spreadsheet`);
+        const saveTab0Promise = page.evaluate((idx) => window.__vdsEditForm.saveToVds(idx), tab0.index);
+        await host0.locator('[role="alertdialog"]').waitFor({ state: 'visible' });
+        assert.equal(await page.evaluate(() => window.__vdsEditForm.vm.saving), true);
+
+        await page.evaluate((idx) => window.__vdsEditForm.closeTab(idx), tab0.index);
+        const saveTab0Res = await saveTab0Promise;
+        assert.equal(saveTab0Res.ok, false);
+        assert.match(
+          String(saveTab0Res.error ?? ''),
+          /已销毁/,
+          `L3-1b + L4-9: closing tab in zh-CN must settle cleanly with localized destroyed SAVE_FAILED (no deadlock or raw English): ${JSON.stringify(saveTab0Res)}`,
+        );
+        assert.equal(mockServer.savedStore.has('l3-1b-0'), false, 'L3-1b: destroyed tab must NOT upload to VDS');
+        assert.equal(await page.evaluate(() => window.__vdsEditForm.vm.saving), false, 'L3-1b: vm.saving must NOT deadlock');
+        assert.equal(await page.locator('#btn-save-vds').isDisabled(), false, 'L3-1b: Save button must stay enabled');
+        const saveTab1Res = await page.evaluate((idx) => window.__vdsEditForm.saveToVds(idx), tab1.index);
+        assert.equal(saveTab1Res.ok, true, 'L3-1b: remaining tab must save cleanly after closing warned tab');
+
+        // L3-1b (ii): concurrent saveBlob() calls -> cancelling modal settles BOTH promises
+        const tabConc = await page.evaluate(() =>
+          window.__vdsEditForm.openTab('/api/files/lossy-warning.xlsx', 'L3-1b-conc.xlsx', { fileId: 'l3-1b-conc' }),
+        );
+        const hostConc = page.locator(`#editor-container-${tabConc.index} r-spreadsheet`);
+        const concPromise = page.evaluate((idx) => {
+          const ed = window.__vdsEditForm.getEditor(idx);
+          const settle = (p) =>
+            p.then(
+              () => ({ ok: true }),
+              (err) => ({ ok: false, cancelled: window.RSpreadsheetEditor.isSaveCancelled(err), code: err?.code ?? null }),
+            );
+          return Promise.all([settle(ed.saveBlob()), settle(ed.saveBlob())]);
+        }, tabConc.index);
+        const concDialog = hostConc.locator('[role="alertdialog"]');
+        await concDialog.waitFor({ state: 'visible' });
+        await concDialog.locator('[data-save-warning-choice="cancel"]').click();
+        const [r1, r2] = await concPromise;
+        assert.equal(r1.ok, false);
+        assert.equal(r1.cancelled, true, `L3-1b concurrent p1 must settle cancelled: ${JSON.stringify(r1)}`);
+        assert.equal(r2.ok, false);
+        assert.equal(r2.cancelled, true, `L3-1b concurrent p2 must settle cancelled: ${JSON.stringify(r2)}`);
+
+        // L3-1c: failed retryLoad on corrupt.xlsx -> getExcelBlob() returns null & saveToVds uploads NOTHING;
+        // AND uninitialized editor.saveBlob() rejects with SAVE_FAILED.
+        mockServer.savedStore.delete('l3-1c-fail');
+        const tab1c = await page.evaluate(() =>
+          window.__vdsEditForm.openTab('/api/files/tab-a.xlsx', 'L3-1c.xlsx', { fileId: 'l3-1c-fail' }),
+        );
+        const l3_1c = await page.evaluate(async (idx) => {
+          const entry = window.__vdsEditForm.vm.files.find((f) => f.index === idx);
+          entry.url = '/api/files/corrupt.xlsx';
+          let retryFailed = false;
+          try {
+            await window.__vdsEditForm.retryLoad(idx);
+          } catch {
+            retryFailed = true;
+          }
+          const blob = await window.__vdsEditForm.getExcelBlob(idx);
+          const saveRes = await window.__vdsEditForm.saveToVds(idx);
+
+          // Direct editor.saveBlob() before load() must also reject with SAVE_FAILED
+          const tmp = document.createElement('div');
+          tmp.style.cssText = 'width:300px;height:200px;';
+          document.body.appendChild(tmp);
+          const freshEd = window.RSpreadsheetEditor.init(tmp, { locale: 'zh-CN' });
+          let freshSaveCode = null;
+          let freshResolved = false;
+          try {
+            await freshEd.saveBlob();
+            freshResolved = true;
+          } catch (err) {
+            freshSaveCode = err?.code ?? null;
+          } finally {
+            freshEd.destroy();
+            tmp.remove();
+          }
+
+          return {
+            retryFailed,
+            loading: entry.loading,
+            ready: entry.ready,
+            blobIsNull: blob === null,
+            saveEmpty: Boolean(saveRes?.empty),
+            freshResolved,
+            freshSaveCode,
+          };
+        }, tab1c.index);
+        assert.equal(l3_1c.retryFailed, true);
+        assert.equal(l3_1c.loading, 2);
+        assert.equal(l3_1c.ready, false);
+        assert.equal(l3_1c.blobIsNull, true, 'L3-1c: getExcelBlob on failed tab must return null');
+        assert.equal(l3_1c.saveEmpty, true);
+        assert.equal(mockServer.savedStore.has('l3-1c-fail'), false, 'L3-1c: failed tab must NEVER upload blank .xlsx');
+        assert.equal(l3_1c.freshResolved, false, 'L3-1c: saveBlob() before load() must reject');
+        assert.equal(l3_1c.freshSaveCode, 'SAVE_FAILED');
+
+        // L3-2: recoverable edit validation error (duplicate sheet rename) MUST keep file.loading === 1,
+        // keep editor visible, show .rs-error-banner, and preserve unsaved edits!
+        mockServer.savedStore.delete('l3-2-rich');
+        const tab2 = await page.evaluate(() =>
+          window.__vdsEditForm.openTab('/api/files/rich-edit.xlsx', 'L3-2.xlsx', { fileId: 'l3-2-rich' }),
+        );
+        const host2 = page.locator(`#editor-container-${tab2.index} r-spreadsheet`);
+        await clickEditorCell(page, host2, 2, 3); // D3
+        await page.keyboard.type('9999');
+        await page.keyboard.press('Enter');
+        await settleFrames(page);
+        assert.equal((await getEditorCell(host2, 2, 3)).displayText, '9,999.00');
+
+        // Double-click sheet tab '订单明细' (sheetIdx 0) and try renaming it to existing '汇总表'
+        const sheetTab0 = host2.locator('.rs-sheet-tab[data-sheet-idx="0"]');
+        await sheetTab0.dblclick();
+        await page.keyboard.press('Control+a');
+        await page.keyboard.type('汇总表');
+        await page.keyboard.press('Enter');
+        await settleFrames(page);
+
+        const l3_2 = await page.evaluate((idx) => {
+          const entry = window.__vdsEditForm.vm.files.find((f) => f.index === idx);
+          const mount = document.getElementById(`editor-container-${idx}`);
+          const rs = mount?.querySelector('r-spreadsheet');
+          const banner = rs?.shadowRoot?.querySelector('.rs-error-banner');
+          return {
+            loading: entry?.loading,
+            ready: entry?.ready,
+            dirty: window.__vdsEditForm.getEditor(idx)?.isDirty?.() ?? false,
+            mountVisible: mount ? getComputedStyle(mount).display !== 'none' : false,
+            bannerHidden: banner ? banner.hidden : true,
+            bannerText: banner?.textContent?.trim() ?? '',
+          };
+        }, tab2.index);
+        assert.equal(l3_2.loading, 1, `L3-2: recoverable edit error must keep loading=1, got ${JSON.stringify(l3_2)}`);
+        assert.equal(l3_2.ready, true);
+        assert.equal(l3_2.mountVisible, true, 'L3-2: editor container must stay visible');
+        assert.equal(l3_2.dirty, true, 'L3-2: unsaved edits must remain intact');
+        assert.equal(l3_2.bannerHidden, false, 'L3-2: dismissible .rs-error-banner must show validation message');
+        assert.equal((await getEditorCell(host2, 2, 3)).displayText, '9,999.00');
+
+        const l3_2Save = await page.evaluate((idx) => window.__vdsEditForm.saveToVds(idx), tab2.index);
+        assert.equal(l3_2Save.ok, true);
+        assert.match(unzip(mockServer.savedStore.get('l3-2-rich'))['xl/worksheets/sheet1.xml'], /<v>9999<\/v>/);
+      }
+
+      // 7e: L3-3 (uncached TODAY()/NOW() in Editor) & L3-4 (TimePeriod CF "today" in Viewer)
+      // Verified across TWO distinct IANA timezones (Asia/Ho_Chi_Minh +07:00 and America/New_York -05/-04)
+      for (const tz of ['Asia/Ho_Chi_Minh', 'America/New_York']) {
+        const { page } = await newTrackedPage(t, { timezoneId: tz });
+
+        // L3-3: Editor loads uncached TODAY()/NOW() -> must match browser local TZ & clock, NOT 2026-12-25 UTC!
+        await page.goto(`${mockServer.origin}/xlsx-file-edit-form.html`);
+        const l3_3 = await page.evaluate(async () => {
+          const fmtYmd = (d) =>
+            String(d.getFullYear() * 10000 + (d.getMonth() + 1) * 100 + d.getDate());
+          const before = new Date();
+          const entry = await window.__vdsEditForm.openTab('/api/files/uncached-volatile.xlsx', '时钟测试.xlsx', {
+            fileId: 'l3-3-tz',
+          });
+          const after = new Date();
+          const rs = document.querySelector(`#editor-container-${entry.index} r-spreadsheet`);
+          const b1 = rs.backend.getCellSnapshot(0, 0, 1).displayText;
+          const d1 = rs.backend.getCellSnapshot(0, 0, 3).displayText;
+          return {
+            b1,
+            d1,
+            expectedYmds: [...new Set([fmtYmd(before), fmtYmd(after)])],
+            expectedHours: [...new Set([String(before.getHours()), String(after.getHours())])],
+          };
+        });
+        assert.notEqual(l3_3.b1, '20261225', `L3-3 [${tz}]: TODAY() must not freeze at 2026-12-25`);
+        assert.ok(
+          l3_3.expectedYmds.includes(l3_3.b1),
+          `L3-3 [${tz}]: B1=${l3_3.b1} must match local YYYYMMDD ${JSON.stringify(l3_3.expectedYmds)}`,
+        );
+        assert.ok(
+          l3_3.expectedHours.includes(l3_3.d1),
+          `L3-3 [${tz}]: D1=${l3_3.d1} must match local hour ${JSON.stringify(l3_3.expectedHours)}`,
+        );
+
+        // L3-4: Viewer renders TimePeriod CF timePeriod="today" (#FFCC00 gold fill) ONLY on local today's row (A2)
+        await page.goto(`${mockServer.origin}/show-file-form.html`);
+        const l3_4 = await page.evaluate(async () => {
+          const now = new Date();
+          const localSerial =
+            Math.floor(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()) / 86_400_000) + 25569;
+          await window.__vdsShowFile.openFile(
+            `/api/files/timeperiod-today.xlsx?serial=${localSerial}`,
+            '日期条件格式.xlsx',
+            0,
+          );
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const canvas = document.querySelector('#excel-preview-container canvas');
+          const ctx2d = canvas.getContext('2d');
+          const rect = canvas.getBoundingClientRect();
+          const scaleX = canvas.width / rect.width;
+          const scaleY = canvas.height / rect.height;
+
+          const countGoldInRow = (rowIdx) => {
+            // colHeaderHeightPx=28, rowHeaderWidthPx=44, row ht=24pt (=32 CSS px)
+            const x0 = Math.round(52 * scaleX);
+            const w = Math.max(1, Math.round(90 * scaleX));
+            const y0 = Math.round((28 + rowIdx * 32 + 6) * scaleY);
+            const h = Math.max(1, Math.round(20 * scaleY));
+            const data = ctx2d.getImageData(x0, y0, w, h).data;
+            let gold = 0;
+            for (let i = 0; i < data.length; i += 4) {
+              const r = data[i];
+              const g = data[i + 1];
+              const b = data[i + 2];
+              if (r >= 240 && g >= 190 && g <= 220 && b <= 30) gold += 1;
+            }
+            return gold;
+          };
+          return {
+            row0Yesterday: countGoldInRow(0),
+            row1Today: countGoldInRow(1),
+            row2Tomorrow: countGoldInRow(2),
+          };
+        });
+        assert.equal(l3_4.row0Yesterday, 0, `L3-4 [${tz}]: yesterday A1 must have 0 gold pixels: ${JSON.stringify(l3_4)}`);
+        assert.ok(l3_4.row1Today > 100, `L3-4 [${tz}]: today A2 must render #FFCC00 CF fill: ${JSON.stringify(l3_4)}`);
+        assert.equal(l3_4.row2Tomorrow, 0, `L3-4 [${tz}]: tomorrow A3 must have 0 gold pixels: ${JSON.stringify(l3_4)}`);
+      }
+
+      // 7f: L3-6 (Bootstrap 3.3.7 modal + Escape inside Editor inline edit & Viewer Find bar)
+      {
+        // Editor inside Bootstrap 3.3.7 modal
+        const { page } = await newTrackedPage(t);
+        await page.goto(`${mockServer.origin}/xlsx-file-edit-form.html`);
+        await page.evaluate(async () => {
+          const modalHtml = `
+            <div id="l3-bs-modal" class="modal" tabindex="-1" role="dialog">
+              <div class="modal-dialog modal-lg" role="document">
+                <div class="modal-content">
+                  <div class="modal-body" style="padding: 8px;">
+                    <div id="l3-modal-editor-mount" style="width: 760px; height: 420px;"></div>
+                  </div>
+                </div>
+              </div>
+            </div>`;
+          document.body.insertAdjacentHTML('beforeend', modalHtml);
+          window.__l3ModalHiddenCount = 0;
+          window.jQuery('#l3-bs-modal').on('hidden.bs.modal', () => {
+            window.__l3ModalHiddenCount += 1;
+          });
+          window.jQuery('#l3-bs-modal').modal('show');
+          const mount = document.getElementById('l3-modal-editor-mount');
+          window.__l3ModalEd = window.RSpreadsheetEditor.init(mount, { locale: 'zh-CN' });
+          await window.__l3ModalEd.load('/api/files/tab-a.xlsx');
+        });
+        const modalEdHost = page.locator('#l3-modal-editor-mount r-spreadsheet');
+        await clickEditorCell(page, modalEdHost, 1, 0); // A2 = 'TAB-A-初始值'
+        await page.keyboard.type('editing-draft');
+        await settleFrames(page);
+        await page.keyboard.press('Escape');
+        await settleFrames(page);
+
+        const edModalState = await page.evaluate(() => ({
+          shown: window.jQuery('#l3-bs-modal').hasClass('in'),
+          hiddenCount: window.__l3ModalHiddenCount,
+        }));
+        assert.equal(edModalState.shown, true, 'L3-6: Escape cancelling Editor inline edit must NOT close Bootstrap 3.3.7 modal');
+        assert.equal(edModalState.hiddenCount, 0);
+        assert.equal((await getEditorCell(modalEdHost, 1, 0)).displayText, 'TAB-A-初始值');
+        await page.evaluate(() => {
+          window.__l3ModalEd?.destroy();
+          window.jQuery('#l3-bs-modal').modal('hide');
+        });
+
+        // Viewer inside Bootstrap 3.3.7 modal
+        await page.goto(`${mockServer.origin}/show-file-form.html`);
+        await page.evaluate(async () => {
+          const modalHtml = `
+            <div id="l3-bs-viewer-modal" class="modal" tabindex="-1" role="dialog">
+              <div class="modal-dialog modal-lg" role="document">
+                <div class="modal-content">
+                  <div class="modal-body" style="padding: 8px;">
+                    <div id="l3-modal-viewer-mount" style="width: 760px; height: 420px;"></div>
+                  </div>
+                </div>
+              </div>
+            </div>`;
+          document.body.insertAdjacentHTML('beforeend', modalHtml);
+          window.__l3ViewerModalHiddenCount = 0;
+          window.jQuery('#l3-bs-viewer-modal').on('hidden.bs.modal', () => {
+            window.__l3ViewerModalHiddenCount += 1;
+          });
+          window.jQuery('#l3-bs-viewer-modal').modal('show');
+          const mount = document.getElementById('l3-modal-viewer-mount');
+          window.__l3ModalViewer = window.RSpreadsheetViewer.init(mount, { locale: 'zh-CN' });
+          const blob = await (await fetch('/api/files/tab-a.xlsx')).blob();
+          await window.__l3ModalViewer.preview(blob);
+        });
+        const vCanvas = page.locator('#l3-modal-viewer-mount canvas');
+        const vBox = await vCanvas.boundingBox();
+        assert.ok(vBox && vBox.width > 300);
+        await page.mouse.click(vBox.x + 80, vBox.y + 60);
+        await page.keyboard.press('Control+f');
+        await page.locator('#l3-modal-viewer-mount .rsv-find[data-open="true"]').waitFor({ state: 'visible' });
+        await page.keyboard.press('Escape');
+        await settleFrames(page);
+
+        const vModalState = await page.evaluate(() => ({
+          findOpen: document.querySelector('#l3-modal-viewer-mount .rsv-find')?.getAttribute('data-open') ?? null,
+          shown: window.jQuery('#l3-bs-viewer-modal').hasClass('in'),
+          hiddenCount: window.__l3ViewerModalHiddenCount,
+        }));
+        assert.notEqual(vModalState.findOpen, 'true', 'L3-6: Escape must close Viewer Find bar');
+        assert.equal(vModalState.shown, true, 'L3-6: Escape closing Viewer Find bar must NOT close Bootstrap 3.3.7 modal');
+        assert.equal(vModalState.hiddenCount, 0);
+        await page.evaluate(() => {
+          window.__l3ModalViewer?.destroy();
+          window.jQuery('#l3-bs-viewer-modal').modal('hide');
+        });
+      }
+
+      // 7g (L3-7): Overlapping openFile() in ShowFileForm keeps newer file
+      // 7h (L3-10): Bare relative baseUrl: 'lib/rspreadsheet' loads BOTH .xlsx and .xls in Viewer & Editor
+      {
+        const { page } = await newTrackedPage(t);
+        await page.goto(`${mockServer.origin}/show-file-form.html`);
+
+        const l3_7 = await page.evaluate(async () => {
+          const pSlow = window.__vdsShowFile.openFile('/api/files/tab-a.xlsx?delayMs=350', '慢表A.xlsx', 0);
+          await new Promise((r) => setTimeout(r, 30));
+          const pFast = window.__vdsShowFile.openFile('/api/files/rich-edit.xlsx', '快表订单明细.xlsx', 0);
+          await Promise.all([pSlow, pFast]);
+          await new Promise((r) => setTimeout(r, 100));
+          const tabs = [...document.querySelectorAll('#excel-preview-container .rsv-tab')].map((el) =>
+            el.textContent?.trim(),
+          );
+          return {
+            fileName: document.getElementById('current-file-name')?.textContent?.trim(),
+            tabs,
+          };
+        });
+        assert.equal(l3_7.fileName, '快表订单明细.xlsx', `L3-7: title must stay on newer file: ${JSON.stringify(l3_7)}`);
+        assert.deepEqual(l3_7.tabs, ['订单明细', '汇总表'], `L3-7: slow response must not overwrite viewer: ${JSON.stringify(l3_7)}`);
+
+        // L3-10 Viewer bare relative baseUrl: 'lib/rspreadsheet'
+        const l3_10Viewer = await page.evaluate(async () => {
+          const mount = document.createElement('div');
+          mount.style.cssText = 'width:600px;height:300px;';
+          document.body.appendChild(mount);
+          const v = window.RSpreadsheetViewer.init(mount, { baseUrl: 'lib/rspreadsheet', locale: 'zh-CN' });
+          try {
+            const b1 = await (await fetch('/api/files/tab-a.xlsx')).blob();
+            const p1 = await v.preview(b1);
+            const b2 = await (await fetch('/api/files/legacy-biff8.xls')).blob();
+            const p2 = await v.preview(b2);
+            return { xlsxSheets: p1.visibleSheetCount, xlsConverted: p2.convertedFromXls };
+          } finally {
+            v.destroy();
+            mount.remove();
+          }
+        });
+        assert.equal(l3_10Viewer.xlsxSheets, 1);
+        assert.equal(l3_10Viewer.xlsConverted, true, 'L3-10: Viewer with bare relative baseUrl must load .xls');
+
+        // L3-10 Editor bare relative baseUrl: 'lib/rspreadsheet'
+        await page.goto(`${mockServer.origin}/xlsx-file-edit-form.html`);
+        const l3_10Editor = await page.evaluate(async () => {
+          const mount = document.createElement('div');
+          mount.style.cssText = 'width:600px;height:300px;';
+          document.body.appendChild(mount);
+          const ed = window.RSpreadsheetEditor.init(mount, { baseUrl: 'lib/rspreadsheet', locale: 'zh-CN' });
+          try {
+            await ed.load('/api/files/tab-a.xlsx');
+            const rs = mount.querySelector('r-spreadsheet');
+            const a1Xlsx = rs.backend.getCellSnapshot(0, 0, 0).displayText;
+            await ed.load('/api/files/legacy-biff8.xls');
+            const a1Xls = rs.backend.getCellSnapshot(0, 0, 0).displayText;
+            return { a1Xlsx, a1Xls };
+          } finally {
+            ed.destroy();
+            mount.remove();
+          }
+        });
+        assert.equal(l3_10Editor.a1Xlsx, 'TAB-A-标题');
+        assert.match(l3_10Editor.a1Xls, /旧版XLS汇总/, 'L3-10: Editor with bare relative baseUrl must load .xls');
       }
     });
   });

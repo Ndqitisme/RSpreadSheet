@@ -639,6 +639,130 @@ function buildSimpleTabXlsx(sheetName, tag, baseVal) {
   ]);
 }
 
+export function buildUncachedVolatileXlsx() {
+  return buildZip([
+    [
+      '[Content_Types].xml',
+      `<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>`,
+    ],
+    [
+      '_rels/.rels',
+      `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>`,
+    ],
+    [
+      'xl/workbook.xml',
+      `<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="时钟测试" sheetId="1" r:id="rId1"/></sheets>
+</workbook>`,
+    ],
+    [
+      'xl/_rels/workbook.xml.rels',
+      `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>`,
+    ],
+    [
+      'xl/worksheets/sheet1.xml',
+      `<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1"><f>TODAY()</f></c>
+      <c r="B1"><f>YEAR(A1)*10000+MONTH(A1)*100+DAY(A1)</f></c>
+      <c r="C1"><f>NOW()</f></c>
+      <c r="D1"><f>HOUR(C1)</f></c>
+    </row>
+  </sheetData>
+</worksheet>`,
+    ],
+  ]);
+}
+
+export function buildTimePeriodTodayXlsx(centerSerial) {
+  const s = Number.isFinite(centerSerial)
+    ? Math.trunc(centerSerial)
+    : Math.floor(Date.now() / 86_400_000) + 25569;
+  return buildZip([
+    [
+      '[Content_Types].xml',
+      `<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>`,
+    ],
+    [
+      '_rels/.rels',
+      `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>`,
+    ],
+    [
+      'xl/workbook.xml',
+      `<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="日期条件格式" sheetId="1" r:id="rId1"/></sheets>
+</workbook>`,
+    ],
+    [
+      'xl/_rels/workbook.xml.rels',
+      `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+</Relationships>`,
+    ],
+    [
+      'xl/styles.xml',
+      `<?xml version="1.0" encoding="UTF-8"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <numFmts count="1"><numFmt numFmtId="164" formatCode="yyyy-mm-dd"/></numFmts>
+  <fonts count="1"><font><sz val="11"/><name val="Microsoft YaHei UI"/></font></fonts>
+  <fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>
+  <borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
+  <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+  <cellXfs count="2">
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
+    <xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>
+  </cellXfs>
+  <dxfs count="1">
+    <dxf><fill><patternFill patternType="solid"><fgColor rgb="FFFFCC00"/><bgColor rgb="FFFFCC00"/></patternFill></fill></dxf>
+  </dxfs>
+</styleSheet>`,
+    ],
+    [
+      'xl/worksheets/sheet1.xml',
+      `<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <cols><col min="1" max="1" width="18" customWidth="1"/></cols>
+  <sheetData>
+    <row r="1" ht="24" customHeight="1"><c r="A1" s="1"><v>${s - 1}</v></c></row>
+    <row r="2" ht="24" customHeight="1"><c r="A2" s="1"><v>${s}</v></c></row>
+    <row r="3" ht="24" customHeight="1"><c r="A3" s="1"><v>${s + 1}</v></c></row>
+  </sheetData>
+  <conditionalFormatting sqref="A1:A3">
+    <cfRule type="timePeriod" dxfId="0" priority="1" timePeriod="today"/>
+  </conditionalFormatting>
+</worksheet>`,
+    ],
+  ]);
+}
+
 function colLetters(idx) {
   let n = idx;
   let out = '';
@@ -933,11 +1057,14 @@ export async function startVdsMockServer({
 } = {}) {
   const fixtures = {
     'rich-edit.xlsx': buildRichOrderXlsx(),
+    // Mirrors VDS backend converting `.csv` to `.xlsx` bytes before Excel preview
+    'backend-converted.csv': buildSimpleTabXlsx('CSV转XLSX', 'CSV-BACKEND', 420),
     'protected-ext-preserved.xlsx': buildProtectedAndExternalPreservedXlsx(),
     'lossy-warning.xlsx': buildLossyWarningXlsx(),
     'tab-a.xlsx': buildSimpleTabXlsx('订单A', 'TAB-A', 100),
     'tab-b.xlsx': buildSimpleTabXlsx('采购B', 'TAB-B', 200),
     'tab-c.xlsx': buildSimpleTabXlsx('库存C', 'TAB-C', 300),
+    'uncached-volatile.xlsx': buildUncachedVolatileXlsx(),
     'legacy-biff8.xls': buildLegacyBiff8Xls(),
     'corrupt.xlsx': Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0xff, 0xde, 0xad]),
     'encrypted.xlsx': buildEncryptedXlsx(),
@@ -1005,10 +1132,19 @@ export async function startVdsMockServer({
 
     // 4. Synthetic VDS workbook files
     if (pathname.startsWith('/api/files/')) {
+      const delayRaw = Number(parsed.searchParams.get('delayMs') ?? '0');
+      if (Number.isFinite(delayRaw) && delayRaw > 0) {
+        await new Promise((r) => setTimeout(r, Math.min(5_000, Math.round(delayRaw))));
+      }
       const name = pathname.slice('/api/files/'.length);
       if (name === 'bench-20k.xlsx') {
         if (!cachedBench20k) cachedBench20k = buildBench20kXlsx(20_000, 20);
         return sendBuffer(res, 200, MIME['.xlsx'], cachedBench20k);
+      }
+      if (name === 'timeperiod-today.xlsx') {
+        const serialParam = parsed.searchParams.get('serial');
+        const centerSerial = serialParam !== null ? Number(serialParam) : Number.NaN;
+        return sendBuffer(res, 200, MIME['.xlsx'], buildTimePeriodTodayXlsx(centerSerial));
       }
       if (Object.prototype.hasOwnProperty.call(fixtures, name)) {
         const ext = path.extname(name).toLowerCase();
@@ -1017,15 +1153,21 @@ export async function startVdsMockServer({
       return sendBuffer(res, 404, 'text/plain; charset=utf-8', Buffer.from(`Unknown fixture: ${name}`));
     }
 
-    // 5. Mock VDS save endpoint (stores uploaded .xlsx blob in RAM for round-trip diffing)
-    if (pathname === '/api/vds/save' && req.method === 'POST') {
-      const id = parsed.searchParams.get('id') || 'default';
+    // 5. Mock VDS save endpoints (`/api/vds/save` and real VDS path `/VDSManage/VDSFiles/SaveFileBlob`)
+    if (
+      (pathname === '/api/vds/save' || pathname === '/VDSManage/VDSFiles/SaveFileBlob') &&
+      req.method === 'POST'
+    ) {
+      const id = parsed.searchParams.get('id') || parsed.searchParams.get('fileId') || 'default';
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
       const body = Buffer.concat(chunks);
       savedStore.set(id, body);
       const sha256 = crypto.createHash('sha256').update(body).digest('hex');
-      const payload = Buffer.from(JSON.stringify({ ok: true, id, bytes: body.length, sha256 }), 'utf8');
+      const payload = Buffer.from(
+        JSON.stringify({ ok: true, endpoint: pathname, id, bytes: body.length, sha256 }),
+        'utf8',
+      );
       return sendBuffer(res, 200, MIME['.json'], payload);
     }
 

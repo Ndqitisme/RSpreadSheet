@@ -16,6 +16,7 @@ import {
   isWasmTrapError,
   registerEditorPkgLoader,
   resetEditorWasmRuntime,
+  resolveEditorAssetBaseUrl,
 } from '../dist/index.js';
 import { readGitVersionInfo } from '../../../scripts/build-embed.mjs';
 
@@ -897,6 +898,205 @@ describe('@rspreadsheet/embed — RSpreadsheetEditor API, multi-instance, lazy .
       sandbox.self = sandbox;
       vm.runInNewContext(code, sandbox, { filename: file });
       assert.equal(typeof sandbox[globalName]?.init, 'function', `${globalName}.init must exist`);
+    }
+  });
+
+  test('L3-1/L3-2/L3-5/L3-9/L3-10: prevent blank save on destroy/unloaded, suppress data rs-error, multi-instance trap recovery, accurate isDirty, and bare relative baseUrl', async () => {
+    const dom = installMinimalEditorDom();
+    try {
+      resetEditorWasmRuntime();
+      const rawWasm = new Uint8Array(
+        fs.readFileSync(path.join(REPO_ROOT, 'packages/wasm/dist/pkg/rspreadsheet_wasm_bg.wasm')),
+      );
+
+      // 1. L3-10: bare relative baseUrl resolves to absolute URL when location.href is present
+      const prevLoc = globalThis.location;
+      try {
+        globalThis.location = { href: 'http://192.168.101.83:8080/vds/edit.html' };
+        assert.equal(
+          resolveEditorAssetBaseUrl('lib/rspreadsheet'),
+          'http://192.168.101.83:8080/vds/lib/rspreadsheet/',
+        );
+      } finally {
+        if (prevLoc === undefined) delete globalThis.location;
+        else globalThis.location = prevLoc;
+      }
+
+      // 2. L3-1c: saveBytes/saveBlob before load() or after failed load() MUST reject SAVE_FAILED (never blank 2,486 B .xlsx!)
+      const host1 = dom.createHost();
+      const ed1 = init(host1, { locale: 'zh-CN', theme: 'light', wasmUrl: rawWasm });
+      await assert.rejects(() => ed1.saveBytes(), (err) => err?.code === 'SAVE_FAILED');
+      await assert.rejects(() => ed1.load(new Uint8Array(0)), (err) => err?.code === 'EMPTY_FILE');
+      await assert.rejects(() => ed1.saveBlob(), (err) => err?.code === 'SAVE_FAILED');
+
+      // 3. L3-1a: async onSaveWarning respondWith + destroy() MUST reject SAVE_FAILED (never export blank .xlsx!)
+      const lossyXlsx = makeSampleXlsx('报价', 50, false, { controls: true });
+      let resolveWarning;
+      ed1.on('saveWarning', (ev) => {
+        ev.respondWith(new Promise((res) => { resolveWarning = res; }));
+      });
+      await ed1.load(lossyXlsx);
+      const saveP = ed1.saveBlob();
+      await Promise.resolve();
+      ed1.destroy();
+      resolveWarning?.(true);
+      await assert.rejects(() => saveP, (err) => err?.code === 'SAVE_FAILED');
+
+      // 4. L3-2: recoverable rs-error (source === 'data') MUST NOT trigger editor.on('error')
+      const host2 = dom.createHost();
+      const ed2 = init(host2, { locale: 'zh-CN', theme: 'light', wasmUrl: rawWasm });
+      const ed2Errors = [];
+      ed2.on('error', (err) => ed2Errors.push(err));
+      await ed2.load(makeSampleXlsx('明细', 10, false));
+      ed2.getElement().dispatchEvent(
+        new globalThis.CustomEvent('rs-error', {
+          detail: { source: 'data', message: '工作表名称已存在', cause: new Error('Sheet name already exists') },
+        }),
+      );
+      assert.equal(ed2Errors.length, 0, 'Recoverable data validation rs-error must NOT fire editor.on("error")');
+      // Fatal WASM trap on rs-error MUST still fire editor.on('error')
+      ed2.getElement().dispatchEvent(
+        new globalThis.CustomEvent('rs-error', {
+          detail: { source: 'data', message: 'trap', cause: new WebAssembly.RuntimeError('unreachable') },
+        }),
+      );
+      assert.equal(ed2Errors.length, 1);
+      assert.equal(ed2Errors[0].code, 'WASM_TRAPPED');
+
+      // 5. L3-9: isDirty() returns false after undoing back to clean baseline, and view-flag changes emit 'change'
+      const host3 = dom.createHost();
+      const ed3 = init(host3, { locale: 'zh-CN', theme: 'light', wasmUrl: rawWasm });
+      const ed3Changes = [];
+      ed3.on('change', (ev) => ed3Changes.push(ev));
+      await ed3.load(makeSampleXlsx('脏状态', 20, false));
+      const el3 = ed3.getElement();
+      assert.equal(ed3.isDirty(), false);
+      el3.backend.setCellInput(0, 0, 1, '99', Date.now());
+      el3.dispatchEvent(new globalThis.CustomEvent('rs-cell-change', { detail: { kind: 'cell-input', sheetIndex: 0 } }));
+      assert.equal(ed3.isDirty(), true);
+      el3.backend.undo(Date.now());
+      el3.dispatchEvent(new globalThis.CustomEvent('rs-cell-change', { detail: { kind: 'undo', sheetIndex: 0 } }));
+      assert.equal(ed3.isDirty(), false, 'Undoing back to loaded baseline must restore isDirty() === false');
+
+      el3.backend.setCellInput(0, 0, 1, '123', Date.now());
+      el3.dispatchEvent(new globalThis.CustomEvent('rs-cell-change', { detail: { kind: 'cell-input', sheetIndex: 0 } }));
+      ed3.markSaved();
+      assert.equal(ed3.isDirty(), false);
+      el3.backend.undo(Date.now());
+      el3.dispatchEvent(new globalThis.CustomEvent('rs-cell-change', { detail: { kind: 'undo', sheetIndex: 0 } }));
+      assert.equal(ed3.isDirty(), true, 'Undoing past markSaved() must mark dirty');
+      el3.backend.redo(Date.now());
+      el3.dispatchEvent(new globalThis.CustomEvent('rs-cell-change', { detail: { kind: 'redo', sheetIndex: 0 } }));
+      assert.equal(ed3.isDirty(), false, 'Redoing back to markSaved() must restore clean');
+
+      ed3Changes.length = 0;
+      el3.backend.setSheetShowGridlines(0, false);
+      el3.dispatchEvent(new globalThis.CustomEvent('rs-view-change', { detail: { sheetIndex: 0 } }));
+      assert.equal(ed3.isDirty(), true, 'Persisted setSheetShowGridlines change must mark dirty');
+      assert.equal(ed3Changes.length, 1, 'View-flag change must emit editor.on("change")');
+      assert.equal(ed3Changes[0].kind, 'view');
+      assert.equal(ed3Changes[0].dirty, true);
+
+      // Repeated rs-view-change with no view-flag delta (e.g. filter view) MUST NOT fire duplicate change
+      el3.dispatchEvent(new globalThis.CustomEvent('rs-view-change', { detail: { sheetIndex: 0 } }));
+      assert.equal(ed3Changes.length, 1);
+
+      el3.backend.setSheetShowGridlines(0, true);
+      el3.dispatchEvent(new globalThis.CustomEvent('rs-view-change', { detail: { sheetIndex: 0 } }));
+      assert.equal(ed3.isDirty(), false, 'Reverting showGridlines back to baseline must restore clean');
+      assert.equal(ed3Changes.length, 2);
+      assert.equal(ed3Changes[1].kind, 'view');
+      assert.equal(ed3Changes[1].dirty, false);
+
+      el3.backend.setSheetShowFormulas(0, true);
+      el3.dispatchEvent(new globalThis.CustomEvent('rs-view-change', { detail: { sheetIndex: 0 } }));
+      assert.equal(ed3.isDirty(), true, 'Persisted setSheetShowFormulas change must mark dirty');
+      assert.equal(ed3Changes.length, 3);
+      assert.equal(ed3Changes[2].dirty, true);
+      ed3.markSaved();
+      assert.equal(ed3.isDirty(), false);
+
+      // 6. L3-3 (#172 #3): initEditorWasm() applies local timezone offset on ctor, load_bytes & WorkbookLoadSession.finish()
+      {
+        const binding = await initEditorWasm({ wasmUrl: rawWasm });
+        const rawOff = -new Date().getTimezoneOffset();
+        const expectedTz = rawOff === 0 ? 0 : rawOff;
+        const freshEng = new binding.WorkbookEngine('zh-CN');
+        assert.equal(freshEng.get_timezone_offset_minutes(), expectedTz, 'new WorkbookEngine must seed local TZ');
+        freshEng.free();
+
+        const loadedEng = binding.WorkbookEngine.load_bytes(makeSampleXlsx('时区', 7, false), true);
+        assert.equal(loadedEng.get_timezone_offset_minutes(), expectedTz, 'load_bytes must seed local TZ before recalc');
+        loadedEng.free();
+
+        if (binding.WorkbookLoadSession) {
+          const sess = binding.WorkbookLoadSession.start(makeSampleXlsx('会话时区', 8, false), true);
+          while (!sess.step(4096)) {
+            // step to completion
+          }
+          const sessEng = sess.finish();
+          assert.equal(sessEng.get_timezone_offset_minutes(), expectedTz, 'WorkbookLoadSession.finish() must seed local TZ');
+          sessEng.free();
+        }
+      }
+
+      // 7. L3-5: Multi-instance WASM trap reset MUST allow sibling ed3.resize() without throwing and ed3.load() on first try
+      resetEditorWasmRuntime();
+      assert.doesNotThrow(() => ed3.resize());
+      await ed3.load(makeSampleXlsx('恢复', 30, false));
+      assert.equal(ed3.getElement().backend.getCellSnapshot(0, 0, 1).displayText, '30');
+
+      // 8. L4-9: SAVE_FAILED, INVALID_SOURCE, XLS_CONVERSION_FAILED, and EDITOR_ERROR localize in vi-VN and zh-CN
+      const leakedEnglish = /(No workbook has been loaded|Unsupported workbook source|Editor instance has been destroyed|Workbook load is still in progress)/i;
+      for (const [loc, expectRe] of [
+        ['vi-VN', /Chưa có bảng tính|không hợp lệ|đã đóng/i],
+        ['zh-CN', /[\u4E00-\u9FFF]/],
+      ]) {
+        const hostLoc = dom.createHost();
+        const edLoc = init(hostLoc, { locale: loc, theme: 'light', wasmUrl: rawWasm });
+        await assert.rejects(
+          () => edLoc.saveBytes(),
+          (err) => {
+            assert.equal(err?.code, 'SAVE_FAILED');
+            assert.equal(leakedEnglish.test(err.message), false, `${loc} SAVE_FAILED leaked English: ${err.message}`);
+            assert.match(err.message, expectRe);
+            return true;
+          },
+        );
+        await assert.rejects(
+          () => edLoc.load(12345),
+          (err) => {
+            assert.equal(err?.code, 'INVALID_SOURCE');
+            assert.equal(leakedEnglish.test(err.message), false, `${loc} INVALID_SOURCE leaked English: ${err.message}`);
+            assert.match(err.message, expectRe);
+            return true;
+          },
+        );
+        edLoc.destroy();
+        await assert.rejects(
+          () => edLoc.saveBytes(),
+          (err) => {
+            assert.equal(err?.code, 'SAVE_FAILED');
+            assert.equal(leakedEnglish.test(err.message), false, `${loc} destroyed SAVE_FAILED leaked English: ${err.message}`);
+            assert.match(err.message, expectRe);
+            return true;
+          },
+        );
+        await assert.rejects(
+          () => edLoc.load(new Uint8Array([1, 2, 3])),
+          (err) => {
+            assert.equal(err?.code, 'EDITOR_ERROR');
+            assert.equal(leakedEnglish.test(err.message), false, `${loc} destroyed EDITOR_ERROR leaked English: ${err.message}`);
+            assert.match(err.message, expectRe);
+            return true;
+          },
+        );
+      }
+
+      ed2.destroy();
+      ed3.destroy();
+    } finally {
+      dom.cleanup();
     }
   });
 });
