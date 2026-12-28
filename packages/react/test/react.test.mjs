@@ -1738,4 +1738,56 @@ describe('Client-side <RSpreadsheet /> & hooks', () => {
 
     await tree.unmount();
   });
+
+  test('L4-6: forwards rs-export events via onExport prop for xlsx and csv exports', async () => {
+    const exportsReceived = [];
+    const handleRef = { current: null };
+
+    const tree = await mount(
+      createElement(RSpreadsheet, {
+        ref: handleRef,
+        onExport: (ev) => exportsReceived.push(ev),
+      }),
+    );
+
+    const el = handleRef.current.getElement();
+    const xlsxBytes = new Uint8Array([0x50, 0x4b, 0x03, 0x04]);
+    const csvBytes = new TextEncoder().encode('A,B\n1,2\n');
+
+    el.dispatchEvent(
+      new CustomEvent('rs-export', {
+        detail: {
+          format: 'xlsx',
+          bytes: xlsxBytes,
+          saveAs: true,
+          unsupportedContent: {
+            hasUnsupported: true,
+            controlCount: 1,
+            controlSheets: ['Form1'],
+          },
+        },
+        bubbles: true,
+      }),
+    );
+
+    el.dispatchEvent(
+      new CustomEvent('rs-export', {
+        detail: { format: 'csv', bytes: csvBytes },
+        bubbles: true,
+      }),
+    );
+
+    assert.equal(exportsReceived.length, 2);
+    assert.equal(exportsReceived[0].format, 'xlsx');
+    assert.deepEqual(exportsReceived[0].bytes, xlsxBytes);
+    assert.equal(exportsReceived[0].saveAs, true);
+    assert.equal(exportsReceived[0].suggestedFileName, 'workbook.xlsx');
+    assert.equal(exportsReceived[0].unsupportedContent?.controlCount, 1);
+
+    assert.equal(exportsReceived[1].format, 'csv');
+    assert.deepEqual(exportsReceived[1].bytes, csvBytes);
+    assert.equal(exportsReceived[1].suggestedFileName, 'workbook.csv');
+
+    await tree.unmount();
+  });
 });

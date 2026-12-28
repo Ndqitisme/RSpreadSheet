@@ -49,10 +49,13 @@ const actions = {
   },
   save: () => backend.saveXlsx(),
   /** Cuts the network; the client keeps retrying until `online`. */
-  offline() {
+  async offline() {
     blocked = true;
     for (const s of sockets) s.close();
     sockets = [];
+    for (const end = Date.now() + 2000; controller.syncState === 'connected' && Date.now() < end; ) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
   },
   online() {
     blocked = false;

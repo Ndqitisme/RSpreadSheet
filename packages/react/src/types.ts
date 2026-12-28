@@ -76,6 +76,24 @@ export interface SaveWarningEvent {
   readonly format: 'xlsx';
   /** Suppresses `<r-spreadsheet>`'s built-in overwrite warning modal when the host handles it. */
   preventDefault(): void;
+  /** Optional host response resolving `<r-spreadsheet>.confirmOverwriteSave()` directly. */
+  respondWith?(
+    decision:
+      | 'continue'
+      | 'save-as'
+      | 'cancel'
+      | 'prompt'
+      | PromiseLike<'continue' | 'save-as' | 'cancel' | 'prompt'>,
+  ): void;
+}
+
+/** Export event emitted when the user clicks toolbar Export XLSX or Export CSV (`rs-export`). */
+export interface ExportEvent {
+  readonly format: 'xlsx' | 'csv';
+  readonly bytes: Uint8Array;
+  readonly saveAs?: boolean;
+  readonly unsupportedContent?: UnsupportedContentReport;
+  readonly suggestedFileName?: string;
 }
 
 /** Cell or workbook mutation event emitted via `onCellChange`. */
@@ -205,6 +223,7 @@ export interface RSpreadsheetProps {
   readonly onHyperlinkOpen?: (event: HyperlinkOpenEvent) => void;
   readonly onPrintRequest?: (event: PrintRequestEvent) => void;
   readonly onSaveWarning?: (event: SaveWarningEvent) => void;
+  readonly onExport?: (event: ExportEvent) => void;
   readonly onCollabStateChange?: (state: SyncConnectionState) => void;
   readonly onPresenceChange?: (peers: readonly SyncPeerPresence[]) => void;
   readonly onError?: (error: RSpreadsheetErrorEvent) => void;

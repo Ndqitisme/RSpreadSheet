@@ -750,7 +750,36 @@ export function mount(
     scheduleRender();
   }
 
+  let lastAppliedTzOffset: number | null = null;
+  let lastAppliedLocalDay: number | null = null;
+  function syncViewerTimezone(eng: RawViewerEngine, seedClock = false): boolean {
+    const nowMs = Date.now();
+    const rawOff = -new Date(nowMs).getTimezoneOffset();
+    const offset = rawOff === 0 ? 0 : rawOff;
+    const localDay = Math.floor((nowMs + offset * 60_000) / 86_400_000);
+    let changed = false;
+    if (lastAppliedTzOffset !== offset && typeof eng.set_timezone_offset_minutes === 'function') {
+      eng.set_timezone_offset_minutes(offset);
+      lastAppliedTzOffset = offset;
+      changed = true;
+    }
+    if ((seedClock || lastAppliedLocalDay !== localDay) && typeof eng.set_clock_unix_ms === 'function') {
+      eng.set_clock_unix_ms(nowMs);
+      if (lastAppliedLocalDay !== localDay) {
+        lastAppliedLocalDay = localDay;
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
   async function ensureEngineReady(): Promise<{ binding: ViewerWasmBinding; engine: RawViewerEngine }> {
+    if (binding?.isStale?.()) {
+      binding = null;
+      engine = null;
+      lastAppliedTzOffset = null;
+      lastAppliedLocalDay = null;
+    }
     if (!binding) {
       wasmInitPromise = initViewerWasm({
         wasmUrl: options.wasmUrl,
@@ -761,6 +790,9 @@ export function mount(
     }
     if (!engine) {
       engine = new binding.ViewerEngine(locale);
+      lastAppliedTzOffset = null;
+      lastAppliedLocalDay = null;
+      syncViewerTimezone(engine, true);
       syncEngineTheme();
       drawingLayer.configure(
         (mediaId) => {
@@ -832,6 +864,7 @@ export function mount(
       }
 
       try {
+        syncViewerTimezone(ready.engine, true);
         ready.engine.load_xlsx(xlsxBytes);
       } catch (err) {
         if (isWasmTrapError(err)) {
@@ -864,6 +897,7 @@ export function mount(
           };
         }
         if (evaluated !== xlsxBytes) {
+          syncViewerTimezone(ready.engine, true);
           ready.engine.load_xlsx(evaluated);
           recalculated = true;
         }
@@ -1106,8 +1140,14 @@ export function mount(
       return;
     }
     if (ev.key === 'Escape') {
-      closeMenu();
-      if (findOpen) closeFind();
+      const menuWasOpen = menu.dataset['open'] === 'true';
+      const findWasOpen = findOpen;
+      if (menuWasOpen) closeMenu();
+      if (findWasOpen) closeFind();
+      if (menuWasOpen || findWasOpen) {
+        ev.preventDefault();
+        ev.stopPropagation();
+      }
       return;
     }
     if (document.activeElement === findInput) return;
@@ -1186,6 +1226,7 @@ export function mount(
       stepFind(ev.shiftKey ? -1 : 1);
     } else if (ev.key === 'Escape') {
       ev.preventDefault();
+      ev.stopPropagation();
       closeFind();
     }
   });
@@ -1210,6 +1251,11 @@ export function mount(
     resizeObserver.observe(stage);
   }
   listen(window, 'resize', () => scheduleRender());
+  listen(window, 'focus', () => {
+    if (engine && syncViewerTimezone(engine, true)) {
+      scheduleRender();
+    }
+  });
 
   function setLocale(next: ViewerLocale): void {
     locale = resolveViewerLocale(next);

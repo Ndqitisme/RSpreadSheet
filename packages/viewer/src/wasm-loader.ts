@@ -76,12 +76,16 @@ export interface RawViewerEngine {
   find_matches_json(sheet: number, query: string, matchCase: boolean): string;
   get_sheet_drawings_json(sheet: number): string;
   get_media_bytes(mediaId: number): Uint8Array | undefined;
+  set_timezone_offset_minutes?(offsetMinutes: number): void;
+  get_timezone_offset_minutes?(): number;
+  set_clock_unix_ms?(nowMs: number): void;
   free(): void;
 }
 
 export interface ViewerWasmBinding {
   readonly ViewerEngine: new (localeId: string) => RawViewerEngine;
   readonly memory: WebAssembly.Memory;
+  readonly isStale?: () => boolean;
 }
 
 export interface ViewerPkgGlue {
@@ -107,9 +111,25 @@ const WASM_MAGIC = [0x00, 0x61, 0x73, 0x6d] as const;
 let defaultBaseUrl = '';
 let registeredPkgLoader: (() => Promise<ViewerPkgGlue>) | null = null;
 
+let viewerRuntimeGeneration = 0;
 let cachedBinding: ViewerWasmBinding | null = null;
 let pendingInit: Promise<ViewerWasmBinding> | null = null;
 let activePkg: ViewerPkgGlue | null = null;
+
+function resolveUrlAgainstPage(rawUrl: string): string {
+  const baseRef =
+    (typeof document !== 'undefined' && document.baseURI) ||
+    (typeof location !== 'undefined' && location.href) ||
+    '';
+  if (baseRef) {
+    try {
+      return new URL(rawUrl, baseRef).href;
+    } catch {
+      // fall through
+    }
+  }
+  return rawUrl;
+}
 
 /** Registers the synchronously captured script base URL (called by IIFE/ESM entry at load time). */
 export function setDefaultAssetBaseUrl(url: string): void {
@@ -124,7 +144,8 @@ export function registerViewerPkgLoader(loader: () => Promise<ViewerPkgGlue>): v
 /** Resolves the asset base directory for sibling `.wasm.gz` and lazy loader scripts. */
 export function resolveAssetBaseUrl(explicitBase?: string): string {
   if (explicitBase) {
-    return explicitBase.endsWith('/') ? explicitBase : `${explicitBase}/`;
+    const withSlash = explicitBase.endsWith('/') ? explicitBase : `${explicitBase}/`;
+    return resolveUrlAgainstPage(withSlash);
   }
   if (defaultBaseUrl) return defaultBaseUrl;
   if (typeof document !== 'undefined') {
@@ -339,6 +360,7 @@ export function isWasmTrapError(err: unknown): boolean {
  * `load()` cleanly instantiates a fresh WebAssembly instance without reloading the page.
  */
 export function resetViewerWasmRuntime(): void {
+  viewerRuntimeGeneration += 1;
   try {
     activePkg?.__rspreadsheet_reset?.();
   } catch {
@@ -358,6 +380,7 @@ export function initViewerWasm(options: LoadViewerWasmOptions = {}): Promise<Vie
     return pendingInit;
   }
 
+  const targetGen = viewerRuntimeGeneration;
   const run = (async (): Promise<ViewerWasmBinding> => {
     const pkgLoader = options.pkgLoader ?? registeredPkgLoader;
     if (!pkgLoader) {
@@ -368,10 +391,14 @@ export function initViewerWasm(options: LoadViewerWasmOptions = {}): Promise<Vie
     }
     const [pkg, wasmSource] = await Promise.all([pkgLoader(), resolveWasmModuleSource(options)]);
     const initOut = await pkg.default({ module_or_path: wasmSource });
+    if (targetGen !== viewerRuntimeGeneration) {
+      return initViewerWasm(options);
+    }
     activePkg = pkg;
     const binding: ViewerWasmBinding = Object.freeze({
       ViewerEngine: pkg.ViewerEngine,
       memory: initOut.memory,
+      isStale: () => targetGen !== viewerRuntimeGeneration,
     });
     cachedBinding = binding;
     return binding;
@@ -414,7 +441,9 @@ export async function lazyConvertXlsToXlsx(
   }
   if (!cachedXlsConverter) {
     const base = resolveAssetBaseUrl(options.baseUrl);
-    const loaderUrl = options.xlsLoaderUrl ?? `${base}${XLS_LOADER_JS_NAME}`;
+    const loaderUrl = options.xlsLoaderUrl
+      ? resolveUrlAgainstPage(options.xlsLoaderUrl)
+      : `${base}${XLS_LOADER_JS_NAME}`;
     try {
       const mod = (await import(/* @vite-ignore */ loaderUrl)) as {
         convertXlsToXlsx?: (bytes: Uint8Array) => Promise<Uint8Array>;
@@ -486,7 +515,9 @@ export async function lazyRecalculateUncachedXlsx(
   }
   if (!cachedFullRecalculator) {
     const base = resolveAssetBaseUrl(options.baseUrl);
-    const loaderUrl = options.fullLoaderUrl ?? `${base}${FULL_LOADER_JS_NAME}`;
+    const loaderUrl = options.fullLoaderUrl
+      ? resolveUrlAgainstPage(options.fullLoaderUrl)
+      : `${base}${FULL_LOADER_JS_NAME}`;
     try {
       const mod = (await import(/* @vite-ignore */ loaderUrl)) as {
         recalculateXlsx?: (bytes: Uint8Array) => Promise<Uint8Array>;
@@ -506,6 +537,9 @@ export async function lazyRecalculateUncachedXlsx(
           initWasm: () => Promise<{
             WorkbookEngine: {
               load_bytes(bytes: Uint8Array, recalc: boolean): {
+                set_timezone_offset_minutes?(offset: number): void;
+                set_clock_unix_ms?(ms: number): void;
+                recalculate(): number;
                 save_xlsx(): Uint8Array;
                 free(): void;
               };
@@ -514,8 +548,12 @@ export async function lazyRecalculateUncachedXlsx(
         };
         cachedFullRecalculator = async (bytes: Uint8Array): Promise<Uint8Array> => {
           const binding = await mod.initWasm();
-          const full = binding.WorkbookEngine.load_bytes(bytes, true);
+          const full = binding.WorkbookEngine.load_bytes(bytes, false);
           try {
+            const rawOff = -new Date().getTimezoneOffset();
+            full.set_timezone_offset_minutes?.(rawOff === 0 ? 0 : rawOff);
+            full.set_clock_unix_ms?.(Date.now());
+            full.recalculate();
             return full.save_xlsx();
           } finally {
             full.free();

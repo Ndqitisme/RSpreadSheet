@@ -194,10 +194,17 @@ export interface ChromeMessages {
   readonly saveWarningExternalFormulas: string;
   readonly saveWarningControls: string;
   readonly saveWarningOleObjects: string;
+  readonly saveWarningUnshiftedFormulas: string;
   readonly saveWarningHint: string;
   readonly saveWarningHintOverwriteOnly: string;
   readonly saveWarningSaveAs: string;
   readonly saveWarningContinue: string;
+  readonly unshiftedFormulaNotice: string;
+  readonly invalidExternalLinkError: string;
+  readonly externalFormulaPastedAsValuesNotice: string;
+  readonly staleExternalFormulaHint: string;
+  readonly unparseableFormulaHint: string;
+  readonly unshiftedFormulaHint: string;
 }
 
 export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
@@ -369,12 +376,26 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
     'Điều khiển biểu mẫu / ActiveX ({0} điều khiển trên {1}) — sẽ bị xóa',
   saveWarningOleObjects:
     'Đối tượng nhúng OLE ({0} đối tượng trên {1}) — sẽ bị xóa',
+  saveWarningUnshiftedFormulas:
+    'Công thức chưa cập nhật tham chiếu ({0} công thức trên {1}) — kiểm tra lại sau khi chèn/xóa dòng hoặc cột',
   saveWarningHint:
     'Chọn "Lưu bản khác" để giữ nguyên tệp gốc, hoặc "Tiếp tục" để ghi đè.',
   saveWarningHintOverwriteOnly:
     'Chọn "Tiếp tục" để lưu đè và chấp nhận mất các mục trên, hoặc "Hủy" để giữ nguyên tệp hiện tại.',
   saveWarningSaveAs: 'Lưu bản khác',
   saveWarningContinue: 'Tiếp tục',
+  unshiftedFormulaNotice:
+    'Có {0} công thức trên {1} không thể tự động cập nhật tham chiếu. Kiểm tra lại trước khi lưu.',
+  invalidExternalLinkError:
+    'Không tìm thấy liên kết tệp ngoài [{0}] trong bảng tính này (hiện có {1} liên kết ngoài).',
+  externalFormulaPastedAsValuesNotice:
+    'Đã dán giá trị cho {0} công thức tham chiếu tệp ngoài vì không thể chuyển liên kết tệp ngoài giữa hai bảng tính khác nhau.',
+  staleExternalFormulaHint:
+    'Giá trị cũ: thiếu bộ đệm tệp ngoài, công thức chưa tính lại',
+  unparseableFormulaHint:
+    'Công thức giữ nguyên bản gốc (chưa hỗ trợ tính toán trực tiếp)',
+  unshiftedFormulaHint:
+    'Tham chiếu công thức chưa tự cập nhật sau khi chèn/xóa dòng hoặc cột',
 });
 
 export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
@@ -546,12 +567,26 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
     'Form / ActiveX controls ({0} control(s) on {1}) — will be removed',
   saveWarningOleObjects:
     'Embedded OLE objects ({0} object(s) on {1}) — will be removed',
+  saveWarningUnshiftedFormulas:
+    'Formulas not shifted ({0} formula(s) on {1}) — review references after inserting/deleting rows or columns',
   saveWarningHint:
     'Choose "Save As" to keep the original file intact, or "Continue" to overwrite.',
   saveWarningHintOverwriteOnly:
     'Choose "Continue" to save and discard the items above, or "Cancel" to abort.',
   saveWarningSaveAs: 'Save As',
   saveWarningContinue: 'Continue',
+  unshiftedFormulaNotice:
+    '{0} formula(s) on {1} could not update references automatically. Review before saving.',
+  invalidExternalLinkError:
+    'External workbook link [{0}] does not exist in this workbook ({1} external link(s) available).',
+  externalFormulaPastedAsValuesNotice:
+    'Pasted cached values for {0} external workbook formula(s) because external workbook links cannot be transferred across workbooks.',
+  staleExternalFormulaHint:
+    'Cached value: external cache missing, formula not recalculated',
+  unparseableFormulaHint:
+    'Original formula preserved verbatim (not recalculated)',
+  unshiftedFormulaHint:
+    'Formula references were not shifted after row/column edit',
 });
 
 export const ZH_CN_MESSAGES: ChromeMessages = Object.freeze({
@@ -723,12 +758,26 @@ export const ZH_CN_MESSAGES: ChromeMessages = Object.freeze({
     '表单 / ActiveX 控件（{0} 个控件，位于 {1}）——将被移除',
   saveWarningOleObjects:
     '嵌入的 OLE 对象（{0} 个对象，位于 {1}）——将被移除',
+  saveWarningUnshiftedFormulas:
+    '未调整引用的公式（{0} 个公式，位于 {1}）——插入/删除行或列后请检查引用',
   saveWarningHint:
     '选择“另存为”以保留原文件，或选择“继续”以覆盖原文件。',
   saveWarningHintOverwriteOnly:
     '选择“继续”以保存并舍弃上述内容，或选择“取消”以中止保存。',
   saveWarningSaveAs: '另存为',
   saveWarningContinue: '继续',
+  unshiftedFormulaNotice:
+    '{1} 中有 {0} 个公式无法自动更新引用，请在保存前核对。',
+  invalidExternalLinkError:
+    '当前工作簿中不存在外部链接 [{0}]（可用外部链接数：{1}）。',
+  externalFormulaPastedAsValuesNotice:
+    '已将 {0} 个外部工作簿公式按值粘贴，因为无法在不同工作簿之间转移外部链接。',
+  staleExternalFormulaHint:
+    '保留旧缓存值：缺少外部缓存，未重新计算',
+  unparseableFormulaHint:
+    '已按原样保留公式（暂不支持直接计算）',
+  unshiftedFormulaHint:
+    '插入/删除行或列后该公式引用未自动调整',
 });
 
 /** Formats a list of sheet names compactly for warning dialogs. */
@@ -748,6 +797,8 @@ export function formatUnsupportedContentItems(
     readonly controlSheets: readonly string[];
     readonly oleObjectCount: number;
     readonly oleObjectSheets: readonly string[];
+    readonly unshiftedFormulaCount?: number;
+    readonly unshiftedFormulaSheets?: readonly string[];
   },
   msg: ChromeMessages,
 ): string[] {
@@ -778,6 +829,13 @@ export function formatUnsupportedContentItems(
       msg.saveWarningOleObjects
         .replace('{0}', String(report.oleObjectCount))
         .replace('{1}', formatSheetNameList(report.oleObjectSheets)),
+    );
+  }
+  if ((report.unshiftedFormulaCount ?? 0) > 0) {
+    items.push(
+      msg.saveWarningUnshiftedFormulas
+        .replace('{0}', String(report.unshiftedFormulaCount))
+        .replace('{1}', formatSheetNameList(report.unshiftedFormulaSheets ?? [])),
     );
   }
   return items;
@@ -1153,7 +1211,7 @@ export function buildSpreadsheetShadowCss(): string {
   align-items: center;
   justify-content: center;
   padding: 24px;
-  background: color-mix(in srgb, var(--rs-bg-canvas) 78%, transparent);
+  background: color-mix(in srgb, var(--rs-grid-bg, var(--rs-surface)) 78%, transparent);
   backdrop-filter: blur(2px);
 }
 .rs-loading-overlay[hidden] {
@@ -1449,6 +1507,36 @@ export function buildSpreadsheetShadowCss(): string {
 }
 
 .rs-formula-refs-bar[hidden] {
+  display: none;
+}
+
+.rs-formula-status-badge {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  max-width: 320px;
+  height: 24px;
+  margin-top: 4px;
+  padding: 0 8px;
+  border-radius: 4px;
+  border: 1px solid #d97706;
+  background: rgba(245, 158, 11, 0.12);
+  color: #92400e;
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+:host([theme="dark"]) .rs-formula-status-badge,
+.rs-root[data-rs-theme="dark"] .rs-formula-status-badge {
+  border-color: #f59e0b;
+  background: rgba(245, 158, 11, 0.18);
+  color: #fcd34d;
+}
+
+.rs-formula-status-badge[hidden] {
   display: none;
 }
 

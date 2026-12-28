@@ -53,6 +53,7 @@ import type {
   PrintRequestEvent,
   RSpreadsheetErrorEvent,
   RSpreadsheetHandle,
+  SaveWarningEvent,
   RSpreadsheetProps,
   SelectionChangeEvent,
   SheetChangeEvent,
@@ -216,6 +217,7 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
       onHyperlinkOpen,
       onPrintRequest,
       onSaveWarning,
+      onExport,
       onCollabStateChange,
       onPresenceChange,
       onError,
@@ -237,6 +239,7 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
       onHyperlinkOpen,
       onPrintRequest,
       onSaveWarning,
+      onExport,
       onCollabStateChange,
       onPresenceChange,
       onError,
@@ -249,6 +252,7 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
       onHyperlinkOpen,
       onPrintRequest,
       onSaveWarning,
+      onExport,
       onCollabStateChange,
       onPresenceChange,
       onError,
@@ -461,13 +465,48 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
 
       const handleSaveWarningEvent = (ev: Event): void => {
         const detail = (
-          ev as CustomEvent<{ report?: UnsupportedContentReport; format?: 'xlsx' } | undefined>
+          ev as CustomEvent<
+            | {
+                report?: UnsupportedContentReport;
+                format?: 'xlsx';
+                respondWith?: SaveWarningEvent['respondWith'];
+              }
+            | undefined
+          >
         ).detail;
         const report = normalizeUnsupportedContentReport(detail?.report);
         callbacksRef.current.onSaveWarning?.({
           report,
           format: detail?.format ?? 'xlsx',
           preventDefault: () => ev.preventDefault(),
+          respondWith: detail?.respondWith,
+        });
+      };
+
+      const handleExportEvent = (ev: Event): void => {
+        const detail = (
+          ev as CustomEvent<
+            | {
+                format?: 'xlsx' | 'csv';
+                bytes?: Uint8Array;
+                saveAs?: boolean;
+                unsupportedContent?: UnsupportedContentReport;
+                suggestedFileName?: string;
+              }
+            | undefined
+          >
+        ).detail;
+        if (!detail || !(detail.bytes instanceof Uint8Array)) return;
+        const format = detail.format === 'csv' ? 'csv' : 'xlsx';
+        callbacksRef.current.onExport?.({
+          format,
+          bytes: detail.bytes,
+          saveAs: detail.saveAs,
+          unsupportedContent: detail.unsupportedContent
+            ? normalizeUnsupportedContentReport(detail.unsupportedContent)
+            : undefined,
+          suggestedFileName:
+            detail.suggestedFileName ?? (format === 'csv' ? 'workbook.csv' : 'workbook.xlsx'),
         });
       };
 
@@ -484,6 +523,7 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
       el.addEventListener('rs-hyperlink-open', handleHyperlinkEvent);
       el.addEventListener('rs-print-request', handlePrintRequestEvent);
       el.addEventListener('rs-save-warning', handleSaveWarningEvent);
+      el.addEventListener('rs-export', handleExportEvent);
       el.addEventListener('rs-error', handleErrorEvent);
 
       const seenPluginErrors = new WeakSet<object>();
@@ -507,6 +547,7 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
         el.removeEventListener('rs-hyperlink-open', handleHyperlinkEvent);
         el.removeEventListener('rs-print-request', handlePrintRequestEvent);
         el.removeEventListener('rs-save-warning', handleSaveWarningEvent);
+        el.removeEventListener('rs-export', handleExportEvent);
         el.removeEventListener('rs-error', handleErrorEvent);
         unsubPluginErrors?.();
       };

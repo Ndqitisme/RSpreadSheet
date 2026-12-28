@@ -149,7 +149,8 @@ export type BackendErrorCode =
   | 'WASM_LOAD_FAILED'
   | 'WASM_NOT_READY'
   | 'HOST_IPC_ERROR'
-  | 'SHEET_LIMIT';
+  | 'SHEET_LIMIT'
+  | 'BACKEND_DISPOSED';
 
 export class SheetBackendError extends Error {
   readonly code: BackendErrorCode;
@@ -446,6 +447,9 @@ export interface CellSnapshot {
   readonly comment?: string;
   readonly commentAuthor?: string;
   readonly style: ClipboardCellStyle & { readonly checkbox?: boolean; readonly indent?: number };
+  readonly unparseableFormula?: boolean;
+  readonly unshiftedFormula?: boolean;
+  readonly staleExternalFormula?: boolean;
 }
 
 export interface PasteOptions {
@@ -462,6 +466,8 @@ export interface PasteOptions {
   readonly operation: 'none' | 'add' | 'subtract' | 'multiply' | 'divide';
   readonly skipBlanks: boolean;
   readonly transpose: boolean;
+  /** `true` when pasting clipboard cells originating from the same loaded workbook instance. */
+  readonly sameWorkbook?: boolean;
 }
 
 export const PASTE_ALL: PasteOptions = Object.freeze({
@@ -809,9 +815,14 @@ export interface LoadBytesOptions {
   readonly onProgress?: (info: LoadProgressInfo) => void;
 }
 
+export interface PasteNotice {
+  readonly code: 'EXTERNAL_FORMULA_PASTED_AS_VALUES' | (string & {});
+  readonly count: number;
+}
+
 /**
- * Summary of `.xlsx` worksheet features detected on open that are not preserved when saving back
- * to `.xlsx` (`sheetProtection`, external workbook formulas, `<controls>`, `<oleObjects>`).
+ * Summary of `.xlsx` worksheet features detected on open or structural edit that require user
+ * attention before overwriting (`<controls>`, `<oleObjects>`, unshifted unparseable formulas).
  */
 export interface UnsupportedContentReport {
   readonly hasUnsupported: boolean;
@@ -822,6 +833,8 @@ export interface UnsupportedContentReport {
   readonly controlSheets: readonly string[];
   readonly oleObjectCount: number;
   readonly oleObjectSheets: readonly string[];
+  readonly unshiftedFormulaCount: number;
+  readonly unshiftedFormulaSheets: readonly string[];
 }
 
 export const EMPTY_UNSUPPORTED_CONTENT_REPORT: UnsupportedContentReport = Object.freeze({
@@ -833,6 +846,8 @@ export const EMPTY_UNSUPPORTED_CONTENT_REPORT: UnsupportedContentReport = Object
   controlSheets: Object.freeze([]),
   oleObjectCount: 0,
   oleObjectSheets: Object.freeze([]),
+  unshiftedFormulaCount: 0,
+  unshiftedFormulaSheets: Object.freeze([]),
 });
 
 export function normalizeUnsupportedContentReport(raw: unknown): UnsupportedContentReport {
@@ -852,12 +867,15 @@ export function normalizeUnsupportedContentReport(raw: unknown): UnsupportedCont
   const controlSheets = toSheetList(obj.controlSheets);
   const oleObjectCount = toCount(obj.oleObjectCount);
   const oleObjectSheets = toSheetList(obj.oleObjectSheets);
+  const unshiftedFormulaCount = toCount(obj.unshiftedFormulaCount);
+  const unshiftedFormulaSheets = toSheetList(obj.unshiftedFormulaSheets);
   const hasUnsupported =
     Boolean(obj.hasUnsupported) ||
     protectedSheets.length > 0 ||
     externalFormulaCount > 0 ||
     controlCount > 0 ||
-    oleObjectCount > 0;
+    oleObjectCount > 0 ||
+    unshiftedFormulaCount > 0;
   if (!hasUnsupported) {
     return EMPTY_UNSUPPORTED_CONTENT_REPORT;
   }
@@ -870,6 +888,8 @@ export function normalizeUnsupportedContentReport(raw: unknown): UnsupportedCont
     controlSheets,
     oleObjectCount,
     oleObjectSheets,
+    unshiftedFormulaCount,
+    unshiftedFormulaSheets,
   };
 }
 
@@ -1146,6 +1166,20 @@ export interface SheetBackend {
   getUnsupportedContent?(): UnsupportedContentReport;
   /** Clears the unsupported-content warning after an overwrite save completes. */
   clearUnsupportedContent?(): void;
+  /** Unique token identifying the currently loaded workbook instance (refreshed on `loadBytes`). */
+  getWorkbookInstanceId?(): string;
+  /** Returns active timezone offset in minutes east of UTC (`0` when connected to a collab room). */
+  getTimezoneOffsetMinutes?(): number;
+  /** Synchronizes engine timezone offset & optional live clock Unix ms (picks up DST transitions). */
+  syncTimezoneOffset?(nowMs?: number): void;
+  /** Re-evaluates workbook formulas with current timezone & clock. */
+  recalculate?(): number;
+  /** Number of external workbook links (`1..=N`) available in the current workbook. */
+  getExternalLinkCount?(): number;
+  /** Number of cells whose external workbook formula kept a stale cached value due to missing cache. */
+  getStaleExternalFormulaCount?(): number;
+  /** Consumes any notice emitted by the last paste operation (e.g. foreign external links pasted as values). */
+  takeLastPasteNotice?(): PasteNotice | null;
 
   // --- Rules and links of a sheet. A range that ends at Excel's last row or column stays open-ended ---
   /** Rules with their formulas written for `at`, or for their first cell when `at` is outside them. */
@@ -1248,6 +1282,8 @@ export interface SheetEdit {
   readonly col?: number;
   readonly range?: CellRange;
   readonly input?: string;
+  /** `false` for secondary sub-edits folded into the same atomic `batch()` Undo step. */
+  readonly undoStep?: boolean;
 }
 
 type EditMethods = {
@@ -1387,6 +1423,7 @@ function reportEdits(
   };
   let insideEdit = false;
   let batched: (SheetEdit | null)[] | null = null;
+  let loadCallSeq = 0;
   const methods = backend as unknown as Record<string, (...args: unknown[]) => unknown>;
 
   for (const [name, describe] of Object.entries(EDIT_METHODS)) {
@@ -1396,6 +1433,7 @@ function reportEdits(
     const toEdit = describe as (args: unknown[], result: unknown, b: SheetBackend) => SheetEdit | null;
     methods[name] = (...args) => {
       if (insideEdit) return run(...args);
+      const callSeq = name === 'loadBytes' ? ++loadCallSeq : 0;
       let result: unknown;
       insideEdit = true;
       try {
@@ -1405,6 +1443,9 @@ function reportEdits(
       }
       if (result instanceof Promise) {
         return result.then((value) => {
+          if (name === 'loadBytes' && callSeq !== loadCallSeq) {
+            return value as unknown;
+          }
           onMutate?.();
           emit(toEdit(args, value, backend));
           return value as unknown;
@@ -1426,7 +1467,12 @@ function reportEdits(
     } finally {
       batched = null;
       onMutate?.();
-      done.forEach(emit);
+      let firstInBatch = true;
+      for (const item of done) {
+        if (!item) continue;
+        emit(firstInBatch ? item : { ...item, undoStep: false });
+        firstInBatch = false;
+      }
     }
   };
 
@@ -1765,6 +1811,41 @@ export interface WasmWorkbookEngineInstance {
   get_media_mime?(mediaId: number): string | undefined;
   has_uncached_formulas?(): boolean;
 
+  // Timezone, clock, external links, paste-as-values notice & stale external formula count
+  set_timezone_offset_minutes?(offsetMinutes: number): void;
+  get_timezone_offset_minutes?(): number;
+  set_clock_unix_ms?(nowMs: number): void;
+  external_link_count?(): number;
+  stale_external_formula_count?(): number;
+  paste_cells_same_workbook?(
+    sheet: number,
+    target: FlatCells,
+    origin: FlatCells,
+    tsv: string,
+    styles: string,
+    merges: FlatCells,
+    what: string,
+    operation: string,
+    skipBlanks: boolean,
+    transpose: boolean,
+    nowMs: number,
+  ): Uint32Array;
+  paste_cells_with_values?(
+    sheet: number,
+    target: FlatCells,
+    origin: FlatCells,
+    tsv: string,
+    valuesTsv: string,
+    styles: string,
+    merges: FlatCells,
+    what: string,
+    operation: string,
+    skipBlanks: boolean,
+    transpose: boolean,
+    nowMs: number,
+  ): Uint32Array;
+  take_last_paste_notice_json?(): string;
+
   free(): void;
 }
 
@@ -1797,6 +1878,8 @@ export interface WasmModuleBinding {
   readonly WorkbookEngine: WasmWorkbookEngineStatic;
   readonly WorkbookLoadSession?: WasmWorkbookLoadSessionStatic;
   readonly memory: WebAssembly.Memory;
+  /** Optional runtime-generation check returning `true` after a WASM trap reset invalidated this binding. */
+  readonly isStale?: () => boolean;
 }
 
 export interface XlsDecodedSheet {
@@ -1819,6 +1902,14 @@ export interface WasmBackendAdapterOptions {
    * Keeps the core bundle completely free of legacy BIFF8 / `encoding_rs` (~203 KB gzip) tables.
    */
   readonly xlsLazyLoader?: XlsLazyLoaderFn;
+  /**
+   * Optional provider returning local timezone offset in minutes east of UTC
+   * (defaults to `-new Date().getTimezoneOffset()`, e.g. `+420` for `Asia/Ho_Chi_Minh`,
+   * `-300` EST / `-240` EDT for `America/New_York`). Overridden to `0` (UTC) while in a collab room.
+   */
+  readonly timezoneOffsetMinutes?: () => number;
+  /** Optional physical clock Unix ms provider (defaults to `Date.now`). */
+  readonly clockUnixMs?: () => number;
 }
 
 async function defaultLoadXlsChunk(
@@ -1934,6 +2025,18 @@ const splitArguments = (split: TextSplit) =>
  * Until the module has loaded the grid is shown blank. Edits made in that time are kept and applied
  * once the engine is ready.
  */
+let nextWorkbookInstanceSeq = 1;
+function allocateWorkbookInstanceId(): string {
+  const seq = nextWorkbookInstanceSeq++;
+  const rand = Math.floor(Math.random() * 0x1_0000_0000).toString(36);
+  return `rs-wb-${seq}-${rand}`;
+}
+
+function defaultLocalTimezoneOffsetMinutes(): number {
+  const offset = -new Date().getTimezoneOffset();
+  return offset === 0 ? 0 : offset;
+}
+
 export class WasmBackendAdapter implements SheetBackend {
   readonly kind = 'wasm' as const;
 
@@ -1947,6 +2050,10 @@ export class WasmBackendAdapter implements SheetBackend {
     | (() => Promise<WasmModuleBinding>)
     | undefined;
   private readonly xlsLoader: XlsLazyLoaderFn;
+  private readonly timezoneOffsetProvider: () => number;
+  private readonly clockProvider: () => number;
+  private lastAppliedTzOffset: number | null = null;
+  private workbookInstanceId: string = allocateWorkbookInstanceId();
   /** Draws the blank grid until the engine is ready. Never receives edits. */
   private readonly blank: StandaloneLightBackend;
   private readonly queuedEdits: (() => void)[] = [];
@@ -1981,6 +2088,8 @@ export class WasmBackendAdapter implements SheetBackend {
     this.localeId = options.localeId ?? 'vi-VN';
     this.moduleSource = options.wasmModule;
     this.xlsLoader = options.xlsLazyLoader ?? ((bytes) => defaultLoadXlsChunk(bytes, this.localeId));
+    this.timezoneOffsetProvider = options.timezoneOffsetMinutes ?? defaultLocalTimezoneOffsetMinutes;
+    this.clockProvider = options.clockUnixMs ?? (() => Date.now());
     this.blank = new StandaloneLightBackend({ localeId: this.localeId });
 
     if (options.wasmModule && typeof options.wasmModule === 'object') {
@@ -1993,10 +2102,27 @@ export class WasmBackendAdapter implements SheetBackend {
    * Engine lifecycle
    * ------------------------------------------------------------------------ */
 
+  /** Drops invalidated engine/binding references if another tab triggered a WASM trap reset. */
+  private liveEngine(): WasmWorkbookEngineInstance | null {
+    if (this.binding?.isStale?.()) {
+      this.binding = null;
+      this.engine = null;
+      this.initPromise = null;
+      this.autoInitStarted = false;
+      this.invalidateCache();
+      return null;
+    }
+    return this.engine;
+  }
+
   /** Loads the WASM module and creates the workbook. Safe to call repeatedly and concurrently. */
   init(): Promise<void> {
-    if (this.engine) return Promise.resolve();
-    this.disposed = false;
+    if (this.disposed) {
+      return Promise.reject(
+        new SheetBackendError('BACKEND_DISPOSED', 'WasmBackendAdapter has been disposed.'),
+      );
+    }
+    if (this.liveEngine()) return Promise.resolve();
     this.initPromise ??= this.createEngine().finally(() => {
       this.initPromise = null;
     });
@@ -2008,6 +2134,10 @@ export class WasmBackendAdapter implements SheetBackend {
   }
 
   private async createEngine(): Promise<void> {
+    if (this.binding?.isStale?.()) {
+      this.binding = null;
+      this.engine = null;
+    }
     this.binding ??= await this.loadModule();
     if (this.disposed || this.engine) return;
     this.adoptEngine(new this.binding.WorkbookEngine(this.localeId));
@@ -2047,6 +2177,9 @@ export class WasmBackendAdapter implements SheetBackend {
     if (this.autoInitStarted || this.disposed || this.engine) return;
     this.autoInitStarted = true;
     this.init().catch((err: unknown) => {
+      if (this.disposed || (err instanceof SheetBackendError && err.code === 'BACKEND_DISPOSED')) {
+        return;
+      }
       console.error('[rspreadsheet] The WASM engine could not be loaded:', err);
     });
   }
@@ -2056,13 +2189,99 @@ export class WasmBackendAdapter implements SheetBackend {
     this.contentVersion++;
   }
 
+  private resolveEffectiveTimezoneOffsetMinutes(): number {
+    if (this.inRoom) return 0;
+    const raw = Math.trunc(this.timezoneOffsetProvider());
+    if (!Number.isFinite(raw)) return 0;
+    const clamped = Math.max(-720, Math.min(840, raw));
+    return clamped === 0 ? 0 : clamped;
+  }
+
+  private syncEngineTimezone(
+    engine: WasmWorkbookEngineInstance,
+    seedClockMs?: number,
+    forceOffset = false,
+  ): void {
+    const offset = this.resolveEffectiveTimezoneOffsetMinutes();
+    if (
+      (forceOffset || this.lastAppliedTzOffset !== offset) &&
+      typeof engine.set_timezone_offset_minutes === 'function'
+    ) {
+      engine.set_timezone_offset_minutes(offset);
+      this.lastAppliedTzOffset = offset;
+      this.invalidateCache();
+    }
+    if (seedClockMs !== undefined && typeof engine.set_clock_unix_ms === 'function') {
+      engine.set_clock_unix_ms(seedClockMs);
+    }
+  }
+
+  getWorkbookInstanceId(): string {
+    return this.workbookInstanceId;
+  }
+
+  getTimezoneOffsetMinutes(): number {
+    const engine = this.liveEngine();
+    if (engine && typeof engine.get_timezone_offset_minutes === 'function') {
+      return engine.get_timezone_offset_minutes();
+    }
+    return this.resolveEffectiveTimezoneOffsetMinutes();
+  }
+
+  syncTimezoneOffset(nowMs?: number): void {
+    const engine = this.liveEngine();
+    if (!engine) return;
+    this.syncEngineTimezone(engine, nowMs);
+  }
+
+  recalculate(): number {
+    const engine = this.liveEngine();
+    if (!engine) return 0;
+    this.syncEngineTimezone(engine, this.clockProvider());
+    const count = engine.recalculate();
+    this.invalidateCache();
+    return count;
+  }
+
+  getExternalLinkCount(): number {
+    const engine = this.liveEngine();
+    if (!engine || typeof engine.external_link_count !== 'function') return 0;
+    return engine.external_link_count();
+  }
+
+  getStaleExternalFormulaCount(): number {
+    const engine = this.liveEngine();
+    if (!engine || typeof engine.stale_external_formula_count !== 'function') return 0;
+    return engine.stale_external_formula_count();
+  }
+
+  takeLastPasteNotice(): PasteNotice | null {
+    const engine = this.liveEngine();
+    if (!engine || typeof engine.take_last_paste_notice_json !== 'function') return null;
+    try {
+      const raw = engine.take_last_paste_notice_json();
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as { code?: unknown; count?: unknown };
+      if (typeof parsed.code === 'string' && typeof parsed.count === 'number' && parsed.count > 0) {
+        return { code: parsed.code, count: parsed.count };
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
   private adoptEngine(next: WasmWorkbookEngineInstance): void {
     this.engine?.free();
     this.engine = next;
+    this.workbookInstanceId = allocateWorkbookInstanceId();
+    this.lastAppliedTzOffset = null;
     this.registeredFunctions.clear();
     this.fallbackViewFlags.clear();
     this.fallbackFilterViews.clear();
     this.invalidateCache();
+    // Apply timezone BEFORE seeding clock so TimePeriod CF and volatile formulas use local TZ (or UTC in rooms).
+    this.syncEngineTimezone(next, this.clockProvider(), true);
     if (this.themeArgs) next.set_theme_tokens(...this.themeArgs);
     next.set_table_mode(this.displayMode === 'table');
     this.syncPlugins(next);
@@ -2094,7 +2313,8 @@ export class WasmBackendAdapter implements SheetBackend {
 
   /** Runs an edit, or keeps it until the engine is ready and returns `whenQueued`. */
   private edit<T>(run: (engine: WasmWorkbookEngineInstance) => T, whenQueued: T): T {
-    if (!this.engine) {
+    const engine = this.liveEngine();
+    if (!engine) {
       if (!this.disposed) {
         this.queuedEdits.push(() => void this.edit(run, whenQueued));
         this.startInit();
@@ -2102,7 +2322,8 @@ export class WasmBackendAdapter implements SheetBackend {
       return whenQueued;
     }
     try {
-      return run(this.engine);
+      this.syncEngineTimezone(engine);
+      return run(engine);
     } catch (err) {
       this.resetIfWasmTrapped(err);
       throw err;
@@ -2111,13 +2332,14 @@ export class WasmBackendAdapter implements SheetBackend {
     }
   }
 
-  private resetIfWasmTrapped(err: unknown): void {
+  private resetIfWasmTrapped(err: unknown): boolean {
     const code = (err as { code?: unknown } | null)?.code;
     if (
       err instanceof WebAssembly.RuntimeError ||
       code === 'WASM_RUNTIME_TRAP' ||
       code === 'WASM_TRAPPED' ||
-      code === 'WASM_NOT_INITIALIZED'
+      code === 'WASM_NOT_INITIALIZED' ||
+      code === 'WASM_ENGINE_FREED'
     ) {
       // Poisoned WASM instance: drop cached binding/engine so the next init/load re-instantiates cleanly.
       this.binding = null;
@@ -2125,7 +2347,9 @@ export class WasmBackendAdapter implements SheetBackend {
       this.initPromise = null;
       this.autoInitStarted = false;
       this.invalidateCache();
+      return true;
     }
+    return false;
   }
 
   private cached<T>(key: string, read: () => T): T {
@@ -2164,7 +2388,7 @@ export class WasmBackendAdapter implements SheetBackend {
     try {
       let next: WasmWorkbookEngineInstance;
       if (WorkbookLoadSession && typeof WorkbookLoadSession.start === 'function') {
-        const session = WorkbookLoadSession.start(source, recalculate);
+        const session = WorkbookLoadSession.start(source, false);
         try {
           const now =
             typeof performance !== 'undefined' && typeof performance.now === 'function'
@@ -2222,9 +2446,18 @@ export class WasmBackendAdapter implements SheetBackend {
           throw sessionErr;
         }
       } else {
-        next = WorkbookEngine.load_bytes(source, recalculate);
+        next = WorkbookEngine.load_bytes(source, false);
       }
+      this.inRoom = false;
       next.set_locale(this.localeId);
+      // Set timezone and live clock BEFORE optional recalculate so TODAY()/NOW() use local TZ.
+      const tzOffset = this.resolveEffectiveTimezoneOffsetMinutes();
+      if (typeof next.set_timezone_offset_minutes === 'function') {
+        next.set_timezone_offset_minutes(tzOffset);
+      }
+      if (typeof next.set_clock_unix_ms === 'function') {
+        next.set_clock_unix_ms(this.clockProvider());
+      }
       if (recalculate) next.recalculate();
       this.adoptEngine(next);
     } catch (err) {
@@ -2250,9 +2483,12 @@ export class WasmBackendAdapter implements SheetBackend {
 
   async saveXlsx(): Promise<Uint8Array> {
     await this.init();
+    if (this.disposed || !this.engine) {
+      throw new SheetBackendError('BACKEND_DISPOSED', 'WasmBackendAdapter has been disposed.');
+    }
     try {
-      this.engine!.set_active_sheet(this.activeIndex);
-      return this.engine!.save_xlsx();
+      this.engine.set_active_sheet(this.activeIndex);
+      return this.engine.save_xlsx();
     } catch (err) {
       this.resetIfWasmTrapped(err);
       throw err;
@@ -2260,11 +2496,12 @@ export class WasmBackendAdapter implements SheetBackend {
   }
 
   getUnsupportedContent(): UnsupportedContentReport {
-    if (!this.engine || typeof this.engine.unsupported_content_json !== 'function') {
+    const engine = this.liveEngine();
+    if (!engine || typeof engine.unsupported_content_json !== 'function') {
       return EMPTY_UNSUPPORTED_CONTENT_REPORT;
     }
     try {
-      const raw = JSON.parse(this.engine.unsupported_content_json());
+      const raw = JSON.parse(engine.unsupported_content_json());
       return normalizeUnsupportedContentReport(raw);
     } catch {
       return EMPTY_UNSUPPORTED_CONTENT_REPORT;
@@ -2272,14 +2509,18 @@ export class WasmBackendAdapter implements SheetBackend {
   }
 
   clearUnsupportedContent(): void {
-    if (this.engine && typeof this.engine.clear_unsupported_content === 'function') {
-      this.engine.clear_unsupported_content();
+    const engine = this.liveEngine();
+    if (engine && typeof engine.clear_unsupported_content === 'function') {
+      engine.clear_unsupported_content();
     }
   }
 
   async saveCsv(sheetIdx: number, delimiter = 0x2c, utf8Bom = true): Promise<Uint8Array> {
     await this.init();
-    return this.engine!.save_csv(sheetIdx, delimiter, utf8Bom);
+    if (this.disposed || !this.engine) {
+      throw new SheetBackendError('BACKEND_DISPOSED', 'WasmBackendAdapter has been disposed.');
+    }
+    return this.engine.save_csv(sheetIdx, delimiter, utf8Bom);
   }
 
   /* ------------------------------------------------------------------------
@@ -2386,7 +2627,7 @@ export class WasmBackendAdapter implements SheetBackend {
     sheet: number,
     target: CellRange,
     cells: ParsedClipboardGrid | null,
-    { what, operation, skipBlanks, transpose }: PasteOptions,
+    { what, operation, skipBlanks, transpose, sameWorkbook }: PasteOptions,
     nowMs = Date.now(),
   ): CellRange | null {
     const at = flattenRange(target);
@@ -2395,16 +2636,22 @@ export class WasmBackendAdapter implements SheetBackend {
       if (!cells) return this.filled(e, sheet, e.paste(sheet, at, ...how));
       const pastesFormulas = what === 'all' || what === 'formulas' || what === 'all-but-borders';
       const lines: string[] = [];
+      const valueLines: string[] = [];
       const styles: string[] = [];
       cells.cells.forEach((row, r) => {
-        const fields = row.map((cell, c) => {
+        const fields: string[] = [];
+        const valFields: string[] = [];
+        row.forEach((cell, c) => {
           if (cell.style) {
             const place = { startRow: r, startCol: c, endRow: r, endCol: c };
             styles.push(encodeStylePatch(place, cell.style));
           }
-          return escapeTsvField(pastesFormulas ? cell.inputText : (cell.shownInput ?? cell.inputText));
+          const shown = cell.shownInput ?? cell.inputText;
+          fields.push(escapeTsvField(pastesFormulas ? cell.inputText : shown));
+          valFields.push(escapeTsvField(shown));
         });
         lines.push(fields.join('\t'));
+        valueLines.push(valFields.join('\t'));
       });
       const merges = cells.merges.flatMap((m) => [
         m.rowOffset,
@@ -2413,6 +2660,37 @@ export class WasmBackendAdapter implements SheetBackend {
         m.colOffset + m.colSpan - 1,
       ]);
       const origin = cells.sourceOrigin ?? { row: at[0]!, col: at[1]! };
+      if (sameWorkbook && typeof e.paste_cells_same_workbook === 'function') {
+        return this.filled(
+          e,
+          sheet,
+          e.paste_cells_same_workbook(
+            sheet,
+            at,
+            [origin.row, origin.col],
+            lines.join('\r\n'),
+            styles.join('\n'),
+            merges,
+            ...how,
+          ),
+        );
+      }
+      if (typeof e.paste_cells_with_values === 'function') {
+        return this.filled(
+          e,
+          sheet,
+          e.paste_cells_with_values(
+            sheet,
+            at,
+            [origin.row, origin.col],
+            lines.join('\r\n'),
+            valueLines.join('\r\n'),
+            styles.join('\n'),
+            merges,
+            ...how,
+          ),
+        );
+      }
       return this.filled(
         e,
         sheet,
@@ -2480,7 +2758,7 @@ export class WasmBackendAdapter implements SheetBackend {
     read: (engine: WasmWorkbookEngineInstance) => string | undefined,
     none: T,
   ): T {
-    const engine = this.engine;
+    const engine = this.liveEngine();
     if (!engine) return none;
     return this.cached(key, () => {
       const json = read(engine);
@@ -2649,17 +2927,23 @@ export class WasmBackendAdapter implements SheetBackend {
 
   collabJoin(peerId: number, workbook: Uint8Array | null, nowMs = Date.now()): void {
     const engine = this.requireEngine();
+    // Canonical room timezone is UTC (0) so peers across timezones never diverge on TODAY()/NOW().
+    this.inRoom = true;
     if (workbook) {
       const { WorkbookEngine } = this.binding!;
       this.adoptEngine(WorkbookEngine.join_room(this.localeId, peerId, workbook, nowMs));
     } else {
       engine.set_collab_peer_id(peerId);
+      this.syncEngineTimezone(engine, nowMs, true);
     }
-    this.inRoom = true;
   }
 
   collabLeave(): void {
+    if (!this.inRoom) return;
     this.inRoom = false;
+    if (this.engine) {
+      this.syncEngineTimezone(this.engine, this.clockProvider(), true);
+    }
   }
 
   collabExportDelta(remoteSv: Uint8Array): Uint8Array {
@@ -2685,14 +2969,14 @@ export class WasmBackendAdapter implements SheetBackend {
 
   setThemeTokens(darkMode: boolean, cellBack: number, cellText: number, gridLine: number): void {
     this.themeArgs = [darkMode, cellBack, cellText, gridLine];
-    this.engine?.set_theme_tokens(darkMode, cellBack, cellText, gridLine);
+    this.liveEngine()?.set_theme_tokens(darkMode, cellBack, cellText, gridLine);
     this.blank.setThemeTokens(darkMode, cellBack, cellText, gridLine);
     this.contentVersion++;
   }
 
   setDisplayMode(mode: GridDisplayMode): void {
     this.displayMode = mode;
-    this.engine?.set_table_mode(mode === 'table');
+    this.liveEngine()?.set_table_mode(mode === 'table');
     this.blank.setDisplayMode(mode);
     this.invalidateCache();
   }
@@ -2703,7 +2987,7 @@ export class WasmBackendAdapter implements SheetBackend {
 
   setLocale(localeId: SupportedLocaleId): void {
     this.localeId = localeId;
-    this.engine?.set_locale(localeId);
+    this.liveEngine()?.set_locale(localeId);
     this.blank.setLocale(localeId);
     this.invalidateCache();
   }
@@ -2754,7 +3038,8 @@ export class WasmBackendAdapter implements SheetBackend {
   setSelectionState(state: SelectionRenderState): void {
     this.selection = state;
     this.overlayVersion++;
-    if (this.engine) this.pushSelection(this.engine);
+    const engine = this.liveEngine();
+    if (engine) this.pushSelection(engine);
     else this.blank.setSelectionState(state);
   }
 
@@ -2773,7 +3058,8 @@ export class WasmBackendAdapter implements SheetBackend {
   setPeerPresences(peers: readonly SyncPeerPresence[]): void {
     this.peers = peers;
     this.overlayVersion++;
-    if (this.engine) this.pushPeers(this.engine);
+    const engine = this.liveEngine();
+    if (engine) this.pushPeers(engine);
   }
 
   private pushPeers(engine: WasmWorkbookEngineInstance): void {
@@ -2794,7 +3080,7 @@ export class WasmBackendAdapter implements SheetBackend {
   setFindHighlights(state: FindMatchState): void {
     this.findState = state;
     this.overlayVersion++;
-    this.engine?.set_find_matches(
+    this.liveEngine()?.set_find_matches(
       state.matches.flatMap((m) => [m.row, m.col]),
       state.currentIndex,
     );
@@ -2822,17 +3108,26 @@ export class WasmBackendAdapter implements SheetBackend {
     vh: number,
     dpr: number,
   ): Uint8Array {
-    if (!this.engine || !this.binding) {
+    const engine = this.liveEngine();
+    if (!engine || !this.binding) {
       this.startInit();
       return this.blank.renderViewportFrame(0, scrollX, scrollY, vw, vh, dpr);
     }
-    const byteLength = this.engine.render_viewport(sheet, scrollX, scrollY, vw, vh, dpr);
-    // Read `memory.buffer` after rendering: growing WASM memory detaches the previous buffer.
-    return new Uint8Array(
-      this.binding.memory.buffer,
-      this.engine.render_buffer_ptr() >>> 0,
-      byteLength,
-    );
+    try {
+      this.syncEngineTimezone(engine);
+      const byteLength = engine.render_viewport(sheet, scrollX, scrollY, vw, vh, dpr);
+      // Read `memory.buffer` after rendering: growing WASM memory detaches the previous buffer.
+      return new Uint8Array(
+        this.binding.memory.buffer,
+        engine.render_buffer_ptr() >>> 0,
+        byteLength,
+      );
+    } catch (err) {
+      if (this.resetIfWasmTrapped(err)) {
+        return this.blank.renderViewportFrame(0, scrollX, scrollY, vw, vh, dpr);
+      }
+      throw err;
+    }
   }
 
   /* ------------------------------------------------------------------------
@@ -2851,7 +3146,7 @@ export class WasmBackendAdapter implements SheetBackend {
   }
 
   listSheets(): readonly SheetTabInfo[] {
-    return this.engine ? this.tabs : this.blank.listSheets();
+    return this.liveEngine() ? this.tabs : this.blank.listSheets();
   }
 
   addSheet(name?: string): number {
@@ -3000,7 +3295,7 @@ export class WasmBackendAdapter implements SheetBackend {
   }
 
   getSheetMetrics(sheet: number): SheetLayoutMetrics {
-    const engine = this.engine;
+    const engine = this.liveEngine();
     if (!engine) return this.blank.getSheetMetrics(0);
     return this.cached(`metrics:${sheet}`, () => {
       const m = engine.sheet_metrics(sheet);
@@ -3023,39 +3318,41 @@ export class WasmBackendAdapter implements SheetBackend {
   }
 
   getRowOffsetPx(sheet: number, row: number): number {
-    return this.engine?.row_offset_px(sheet, row) ?? this.blank.getRowOffsetPx(0, row);
+    return this.liveEngine()?.row_offset_px(sheet, row) ?? this.blank.getRowOffsetPx(0, row);
   }
 
   getRowHeightPx(sheet: number, row: number): number {
-    return this.engine?.row_height_px(sheet, row) ?? this.blank.getRowHeightPx(0, row);
+    return this.liveEngine()?.row_height_px(sheet, row) ?? this.blank.getRowHeightPx(0, row);
   }
 
   getColOffsetPx(sheet: number, col: number): number {
-    return this.engine?.col_offset_px(sheet, col) ?? this.blank.getColOffsetPx(0, col);
+    return this.liveEngine()?.col_offset_px(sheet, col) ?? this.blank.getColOffsetPx(0, col);
   }
 
   getColWidthPx(sheet: number, col: number): number {
-    return this.engine?.col_width_px(sheet, col) ?? this.blank.getColWidthPx(0, col);
+    return this.liveEngine()?.col_width_px(sheet, col) ?? this.blank.getColWidthPx(0, col);
   }
 
   isRowHidden(sheet: number, row: number): boolean {
-    return this.engine?.is_row_hidden(sheet, row) ?? false;
+    return this.liveEngine()?.is_row_hidden(sheet, row) ?? false;
   }
 
   isColHidden(sheet: number, col: number): boolean {
-    return this.engine?.is_col_hidden(sheet, col) ?? false;
+    return this.liveEngine()?.is_col_hidden(sheet, col) ?? false;
   }
 
   rowAtContentY(sheet: number, contentY: number): { readonly row: number; readonly offsetPx: number } {
-    if (!this.engine) return this.blank.rowAtContentY(0, contentY);
-    const row = this.engine.row_at(sheet, contentY);
-    return { row, offsetPx: Math.max(0, contentY - this.engine.row_offset_px(sheet, row)) };
+    const engine = this.liveEngine();
+    if (!engine) return this.blank.rowAtContentY(0, contentY);
+    const row = engine.row_at(sheet, contentY);
+    return { row, offsetPx: Math.max(0, contentY - engine.row_offset_px(sheet, row)) };
   }
 
   colAtContentX(sheet: number, contentX: number): { readonly col: number; readonly offsetPx: number } {
-    if (!this.engine) return this.blank.colAtContentX(0, contentX);
-    const col = this.engine.col_at(sheet, contentX);
-    return { col, offsetPx: Math.max(0, contentX - this.engine.col_offset_px(sheet, col)) };
+    const engine = this.liveEngine();
+    if (!engine) return this.blank.colAtContentX(0, contentX);
+    const col = engine.col_at(sheet, contentX);
+    return { col, offsetPx: Math.max(0, contentX - engine.col_offset_px(sheet, col)) };
   }
 
   getVisibleAxisLayout(
@@ -3065,11 +3362,16 @@ export class WasmBackendAdapter implements SheetBackend {
     viewportW: number,
     viewportH: number,
   ): ArrayLike<number> | null {
-    const engine = this.engine;
+    const engine = this.liveEngine();
     if (!engine || typeof engine.visible_axis_layout !== 'function') {
       return null;
     }
-    return engine.visible_axis_layout(sheet, scrollX, scrollY, viewportW, viewportH);
+    try {
+      return engine.visible_axis_layout(sheet, scrollX, scrollY, viewportW, viewportH);
+    } catch (err) {
+      if (this.resetIfWasmTrapped(err)) return null;
+      throw err;
+    }
   }
 
   setRowHeight(sheet: number, row: number, heightPx: number): void {
@@ -3118,7 +3420,7 @@ export class WasmBackendAdapter implements SheetBackend {
    * ------------------------------------------------------------------------ */
 
   getCellSnapshot(sheet: number, row: number, col: number): CellSnapshot {
-    const engine = this.engine;
+    const engine = this.liveEngine();
     if (!engine) return this.blank.getCellSnapshot(0, row, col);
     return this.cached(
       `snap:${sheet}:${row}:${col}`,
@@ -3127,8 +3429,9 @@ export class WasmBackendAdapter implements SheetBackend {
   }
 
   private snapshotRange(sheet: number, range: CellRange): CellSnapshot[] {
-    if (!this.engine) return [];
-    return JSON.parse(this.engine.range_snapshot(sheet, flattenRange(range))) as CellSnapshot[];
+    const engine = this.liveEngine();
+    if (!engine) return [];
+    return JSON.parse(engine.range_snapshot(sheet, flattenRange(range))) as CellSnapshot[];
   }
 
   getMergedRegionAt(sheet: number, row: number, col: number): CellRange | null {
@@ -3136,14 +3439,14 @@ export class WasmBackendAdapter implements SheetBackend {
   }
 
   listMergedRegions(sheet: number): readonly CellRange[] {
-    const engine = this.engine;
+    const engine = this.liveEngine();
     if (!engine) return [];
     return this.cached(`merges:${sheet}`, () => rangesFromFlat(engine.merges(sheet)));
   }
 
   getSelectionAggregates(sheet: number, ranges: readonly CellRange[]): SelectionAggregates {
     const [count = 0, numericCount = 0, sum = 0, min = 0, max = 0] =
-      this.engine?.aggregates(sheet, ranges.flatMap(flattenRange)) ?? [];
+      this.liveEngine()?.aggregates(sheet, ranges.flatMap(flattenRange)) ?? [];
     const numeric = numericCount > 0;
     return {
       count,
@@ -3212,7 +3515,7 @@ export class WasmBackendAdapter implements SheetBackend {
   }
 
   getLastUsedCell(sheet: number): CellCoord {
-    const used = this.engine?.used_bounds(sheet) ?? [];
+    const used = this.liveEngine()?.used_bounds(sheet) ?? [];
     return { row: used[2] ?? 0, col: used[3] ?? 0 };
   }
 
@@ -3225,7 +3528,7 @@ export class WasmBackendAdapter implements SheetBackend {
   }
 
   getAutoFilterRange(sheet: number): CellRange | null {
-    const engine = this.engine;
+    const engine = this.liveEngine();
     if (!engine) return null;
     return this.cached(
       `filter:${sheet}`,
@@ -3413,7 +3716,7 @@ export class WasmBackendAdapter implements SheetBackend {
   }
 
   getSheetViewFlags(sheet: number): SheetViewFlags {
-    const engine = this.engine;
+    const engine = this.liveEngine();
     if (engine && typeof engine.get_sheet_view_flags === 'function') {
       return this.cached(`view-flags:${sheet}`, () => {
         const parsed = JSON.parse(engine.get_sheet_view_flags!(sheet)) as Partial<SheetViewFlags>;
@@ -3428,7 +3731,7 @@ export class WasmBackendAdapter implements SheetBackend {
   }
 
   setSheetShowGridlines(sheet: number, show: boolean): boolean {
-    const engine = this.engine;
+    const engine = this.liveEngine();
     if (engine && typeof engine.set_sheet_show_gridlines === 'function') {
       return this.edit((e) => Boolean(e.set_sheet_show_gridlines!(sheet, show)), false);
     }
@@ -3440,7 +3743,7 @@ export class WasmBackendAdapter implements SheetBackend {
   }
 
   setSheetShowFormulas(sheet: number, show: boolean): boolean {
-    const engine = this.engine;
+    const engine = this.liveEngine();
     if (engine && typeof engine.set_sheet_show_formulas === 'function') {
       return this.edit((e) => Boolean(e.set_sheet_show_formulas!(sheet, show)), false);
     }
@@ -3729,7 +4032,7 @@ export class WasmBackendAdapter implements SheetBackend {
    * ------------------------------------------------------------------------ */
 
   getSheetDrawings(sheet: number): readonly SheetDrawingItem[] {
-    const engine = this.engine;
+    const engine = this.liveEngine();
     if (!engine || typeof engine.get_sheet_drawings_json !== 'function') {
       return [];
     }
@@ -3746,7 +4049,7 @@ export class WasmBackendAdapter implements SheetBackend {
   }
 
   getMediaAsset(mediaId: number): MediaAsset | null {
-    const engine = this.engine;
+    const engine = this.liveEngine();
     if (!engine || typeof engine.get_media_bytes !== 'function') {
       return null;
     }
@@ -3761,7 +4064,7 @@ export class WasmBackendAdapter implements SheetBackend {
   }
 
   hasUncachedFormulas(): boolean {
-    return Boolean(this.engine?.has_uncached_formulas?.());
+    return Boolean(this.liveEngine()?.has_uncached_formulas?.());
   }
 
   /* ------------------------------------------------------------------------
@@ -4011,6 +4314,7 @@ export class RemoteHostBackendAdapter implements SheetBackend {
   }
   collabLeave(): void {
     this.transport.postCommand({ cmd: 'collab_leave', payload: {} });
+    this.fallback.collabLeave();
   }
 
   setDisplayMode(mode: GridDisplayMode): void {
@@ -4470,6 +4774,11 @@ export class StandaloneLightBackend implements SheetBackend {
   readonly subscribeEdits = reportEdits(this, () => {
     this.contentVersion++;
   });
+  private workbookInstanceId: string = allocateWorkbookInstanceId();
+
+  getWorkbookInstanceId(): string {
+    return this.workbookInstanceId;
+  }
 
   constructor(options: StandaloneLightBackendOptions = {}) {
     this.localeId = options.localeId ?? 'vi-VN';

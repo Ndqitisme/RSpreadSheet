@@ -24,6 +24,7 @@ import {
   writeClipboardSyncFallback,
   initViewerWasm,
   resetViewerWasmRuntime,
+  resolveAssetBaseUrl,
   isWasmTrapError,
   init,
   mount,
@@ -1247,6 +1248,86 @@ describe('Criterion #4 drawings parity: horizontal/vertical connectors & arrow/p
 
       previewer.destroy();
       v2.destroy();
+    } finally {
+      dom.cleanup();
+    }
+  });
+
+  test('L3-6 & L3-10: Escape calls stopPropagation when Find bar is open and bare relative baseUrl resolves to absolute URL', async () => {
+    // 1. L3-10: bare relative baseUrl resolves against location.href
+    const prevLoc = globalThis.location;
+    try {
+      globalThis.location = { href: 'http://192.168.101.83:8080/vds/show.html' };
+      assert.equal(
+        resolveAssetBaseUrl('lib/rspreadsheet'),
+        'http://192.168.101.83:8080/vds/lib/rspreadsheet/',
+      );
+    } finally {
+      if (prevLoc === undefined) delete globalThis.location;
+      else globalThis.location = prevLoc;
+    }
+
+    // 2. L3-6: Escape inside Find bar stops propagation so Bootstrap 3.3.7 modal stays open
+    const dom = installMinimalMockDom();
+    try {
+      resetViewerWasmRuntime();
+      const gzBytes = new Uint8Array(fs.readFileSync(path.join(DIST_DIR, 'rspreadsheet_viewer_bg.wasm.gz')));
+      const validXlsx = makeSyntheticXlsx({ uncachedFormula: false });
+      const host = dom.createHost();
+      const viewer = await preview(host, validXlsx, { wasmUrl: gzBytes, locale: 'zh-CN' });
+
+      const findByClass = (node, cls) => {
+        if (!node) return null;
+        if (typeof node.className === 'string' && node.className.split(/\s+/).includes(cls)) return node;
+        for (const c of node.children ?? []) {
+          const hit = findByClass(c, cls);
+          if (hit) return hit;
+        }
+        return null;
+      };
+      const rootEl = findByClass(host, 'rsv-root');
+      const findInput = findByClass(host, 'rsv-find-input');
+      const findBar = findByClass(host, 'rsv-find');
+      assert.ok(rootEl && findInput && findBar);
+
+      // Open Find via Ctrl+F on root
+      rootEl.dispatchEvent({ type: 'keydown', key: 'f', ctrlKey: true, preventDefault() {}, stopPropagation() {} });
+      assert.equal(findBar.dataset.open, 'true');
+
+      // Escape on findInput MUST stopPropagation
+      let stoppedOnFindInput = false;
+      findInput.dispatchEvent({
+        type: 'keydown',
+        key: 'Escape',
+        preventDefault() {},
+        stopPropagation() { stoppedOnFindInput = true; },
+      });
+      assert.equal(stoppedOnFindInput, true, 'Escape closing Find bar must call stopPropagation()');
+      assert.equal(findBar.dataset.open, 'false');
+
+      // Re-open Find and press Escape on rootEl -> MUST stopPropagation
+      rootEl.dispatchEvent({ type: 'keydown', key: 'f', ctrlKey: true, preventDefault() {}, stopPropagation() {} });
+      let stoppedOnRoot = false;
+      rootEl.dispatchEvent({
+        type: 'keydown',
+        key: 'Escape',
+        preventDefault() {},
+        stopPropagation() { stoppedOnRoot = true; },
+      });
+      assert.equal(stoppedOnRoot, true, 'Escape closing Find bar on root must call stopPropagation()');
+      assert.equal(findBar.dataset.open, 'false');
+
+      // Idle Escape on rootEl (nothing open) -> MUST NOT stopPropagation
+      let stoppedIdle = false;
+      rootEl.dispatchEvent({
+        type: 'keydown',
+        key: 'Escape',
+        preventDefault() {},
+        stopPropagation() { stoppedIdle = true; },
+      });
+      assert.equal(stoppedIdle, false, 'Idle Escape with no open Find/menu should bubble normally');
+
+      viewer.destroy();
     } finally {
       dom.cleanup();
     }

@@ -13,6 +13,7 @@ export {
 
 export type {
   CellChangeEvent,
+  ExportEvent,
   HyperlinkOpenEvent,
   PrintRequestEvent,
   CellCoord,

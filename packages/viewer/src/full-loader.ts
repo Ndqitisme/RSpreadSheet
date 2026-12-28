@@ -40,8 +40,17 @@ async function ensureFullReady(): Promise<void> {
 
 export async function recalculateXlsx(xlsxBytes: Uint8Array): Promise<Uint8Array> {
   await ensureFullReady();
-  const engine = fullPkg.WorkbookEngine.load_bytes(xlsxBytes, true);
+  const engine = fullPkg.WorkbookEngine.load_bytes(xlsxBytes, false);
   try {
+    const ext = engine as unknown as {
+      set_timezone_offset_minutes?: (offset: number) => void;
+      set_clock_unix_ms?: (ms: number) => void;
+      recalculate(): number;
+    };
+    const rawOff = -new Date().getTimezoneOffset();
+    ext.set_timezone_offset_minutes?.(rawOff === 0 ? 0 : rawOff);
+    ext.set_clock_unix_ms?.(Date.now());
+    ext.recalculate();
     return engine.save_xlsx();
   } finally {
     engine.free();

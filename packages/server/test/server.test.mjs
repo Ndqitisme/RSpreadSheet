@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { chmodSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -849,5 +849,142 @@ test('integration: Bug 2 allowedOrigins, built-in https://rspreadsheet.local, en
     );
   } finally {
     rmSync(dataDir3, { recursive: true, force: true });
+  }
+});
+
+function httpGetBuffer(url, headers = {}) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const req = httpRequest(
+      url,
+      { method: 'GET', headers: { connection: 'close', ...headers }, timeout: 5_000 },
+      (res) => {
+        const chunks = [];
+        res.on('data', (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+        res.on('end', () => {
+          resolvePromise({ statusCode: res.statusCode ?? 0, body: Buffer.concat(chunks) });
+        });
+      },
+    );
+    req.on('timeout', () => req.destroy(new Error('HTTP binary request timed out')));
+    req.on('error', rejectPromise);
+    req.end();
+  });
+}
+
+test('integration (L2-6): stop() gracefully flushes edited .xlsx to disk with saveIntervalSecs=0', async (t) => {
+  let binaryPath;
+  try {
+    binaryPath = resolveServerBinaryPath();
+  } catch {
+    t.skip('Native rspreadsheet-server binary not present in workspace target/');
+    return;
+  }
+
+  let WasmBackendAdapter;
+  let RSpreadsheetController;
+  let LanCollabClient;
+  let loadWasmModule;
+  try {
+    ({ WasmBackendAdapter, RSpreadsheetController } = await import('../../core/dist/index.js'));
+    ({ LanCollabClient } = await import('../../collab/dist/index.js'));
+    ({ loadWasmModule } = await import('../../wasm/dist/index.js'));
+  } catch {
+    t.skip('Workspace core/collab/wasm dist bundles not built');
+    return;
+  }
+
+  const readA1 = async (bytes) => {
+    const reader = new WasmBackendAdapter({ wasmModule: loadWasmModule });
+    await reader.init();
+    await reader.loadBytes(new Uint8Array(bytes));
+    return reader.getCellSnapshot(0, 0, 0).displayText;
+  };
+
+  const dataDir = mkdtempSync(join(tmpdir(), 'rspreadsheet-l2-6-stop-'));
+  const xlsxPath = join(dataDir, 'graceful-stop.xlsx');
+  let handle = null;
+  let client = null;
+
+  try {
+    const seed = new WasmBackendAdapter({ wasmModule: loadWasmModule });
+    await seed.init();
+    seed.setCellInput(0, 0, 0, '10');
+    writeFileSync(xlsxPath, await seed.saveXlsx());
+    assert.equal(await readA1(readFileSync(xlsxPath)), '10');
+
+    handle = await startRSpreadsheetServer({
+      binaryPath,
+      bind: '127.0.0.1',
+      port: 0,
+      room: 'l2-6-stop',
+      dataDir,
+      xlsx: xlsxPath,
+      pin: '482910',
+      saveIntervalSecs: 0,
+      startupTimeoutMs: 10_000,
+    });
+
+    const backend = new WasmBackendAdapter({ wasmModule: loadWasmModule });
+    await backend.init();
+    const controller = new RSpreadsheetController({ backend });
+    client = new LanCollabClient({
+      endpointUrl: handle.wsUrls[handle.wsUrls.length - 1],
+      roomId: 'l2-6-stop',
+      displayName: 'L2-6 Tester',
+      auth: { kind: 'pin', token: '482910' },
+    });
+    controller.attachCollabSession(client, { displayName: 'L2-6 Tester' });
+    await client.connect(backend.collabStateVector());
+
+    assert.equal(backend.getCellSnapshot(0, 0, 0).displayText, '10');
+    backend.setCellInput(0, 0, 0, '999');
+    await controller.broadcastLocalChanges();
+
+    // Confirm the edit reached server memory via live HTTP export before stopping.
+    let liveA1 = '';
+    for (let deadline = Date.now() + 5_000; Date.now() < deadline; ) {
+      const exported = await httpGetBuffer(`${handle.url}/api/rooms/l2-6-stop/export.xlsx`, {
+        'x-room-pin': '482910',
+      });
+      if (exported.statusCode === 200 && exported.body.length > 0) {
+        liveA1 = await readA1(exported.body);
+        if (liveA1 === '999') break;
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.equal(liveA1, '999', 'Server room must hold A1=999 in memory before stop()');
+
+    // With saveIntervalSecs=0, the on-disk .xlsx must still have the original value before stop().
+    assert.equal(
+      await readA1(readFileSync(xlsxPath)),
+      '10',
+      'With saveIntervalSecs=0, .xlsx on disk should not be overwritten before graceful shutdown',
+    );
+
+    await client.disconnect();
+    client = null;
+
+    const stopRes = await handle.stop(5_000);
+    assert.equal(stopRes.forced, false, 'Expected graceful shutdown without forced kill');
+    assert.equal(stopRes.exitCode, 0, `Expected exitCode 0 on graceful shutdown, got ${String(stopRes.exitCode)}`);
+    assert.equal(stopRes.signal, null, `Expected null signal on graceful shutdown, got ${String(stopRes.signal)}`);
+    assert.equal(handle.isRunning(), false);
+    assert.equal(isPidAlive(handle.pid), false);
+    handle = null;
+
+    // On-disk .xlsx MUST now reflect the flushed edit after graceful stop().
+    assert.equal(
+      await readA1(readFileSync(xlsxPath)),
+      '999',
+      'On-disk .xlsx must persist A1=999 flushed during graceful stop()',
+    );
+  } finally {
+    if (client !== null) {
+      await client.disconnect().catch(() => {});
+    }
+    if (handle !== null) {
+      await handle.stop(3_000);
+    }
+    rmSync(dataDir, { recursive: true, force: true });
   }
 });

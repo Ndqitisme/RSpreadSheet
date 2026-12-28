@@ -1550,4 +1550,147 @@ test('11. Regression R5-L1 & R5-L2: CompactedState compaction invariance (S1a/S1
   }
 });
 
+test('Bug #2 + #4 (REAL compiled WASM): local TZ (HCM/Shanghai/NY EST->EDT DST), collab UTC, invalid [n], and paste_cells_with_values', async () => {
+  const binding = await initWasm();
+
+  // 1. REAL WASM CalcGraph evaluation across Asia/Ho_Chi_Minh, Asia/Shanghai, America/New_York (EST -> EDT DST), and Collab UTC
+  let tzOffset = 420; // Asia/Ho_Chi_Minh UTC+7
+  let nowMs = Date.UTC(2026, 11, 27, 22, 0, 0); // 2026-12-28 05:00 local in UTC+7 (prev day in UTC!)
+
+  const adapter = new WasmBackendAdapter({
+    localeId: 'en-US',
+    wasmModule: binding,
+    timezoneOffsetMinutes: () => tzOffset,
+    clockUnixMs: () => nowMs,
+  });
+  try {
+    adapter.setCellInput(0, 0, 0, '=DAY(TODAY())', nowMs);
+    adapter.setCellInput(0, 0, 1, '=MONTH(TODAY())', nowMs);
+    adapter.setCellInput(0, 0, 2, '=HOUR(NOW())', nowMs);
+
+    // Asia/Ho_Chi_Minh (+420) at 05:00 local -> 2026-12-28 05:00 (NOT 2026-12-27 22:00 UTC!)
+    assert.equal(adapter.getTimezoneOffsetMinutes(), 420);
+    assert.equal(adapter.getCellSnapshot(0, 0, 0).displayText, '28');
+    assert.equal(adapter.getCellSnapshot(0, 0, 1).displayText, '12');
+    assert.equal(adapter.getCellSnapshot(0, 0, 2).displayText, '5');
+
+    // Asia/Shanghai (+480) at 05:00 local (21:00 UTC prev day) -> 2026-12-28 05:00
+    tzOffset = 480;
+    nowMs = Date.UTC(2026, 11, 27, 21, 0, 0);
+    adapter.syncTimezoneOffset(nowMs);
+    adapter.recalculate();
+    assert.equal(adapter.getTimezoneOffsetMinutes(), 480);
+    assert.equal(adapter.getCellSnapshot(0, 0, 0).displayText, '28');
+    assert.equal(adapter.getCellSnapshot(0, 0, 2).displayText, '5');
+
+    // America/New_York winter EST (-300) at 05:00 local (10:00 UTC) -> 2026-01-15 05:00
+    tzOffset = -300;
+    nowMs = Date.UTC(2026, 0, 15, 10, 0, 0);
+    adapter.syncTimezoneOffset(nowMs);
+    adapter.recalculate();
+    assert.equal(adapter.getTimezoneOffsetMinutes(), -300);
+    assert.equal(adapter.getCellSnapshot(0, 0, 0).displayText, '15');
+    assert.equal(adapter.getCellSnapshot(0, 0, 1).displayText, '1');
+    assert.equal(adapter.getCellSnapshot(0, 0, 2).displayText, '5');
+
+    // America/New_York summer EDT (-240) at 05:00 local (09:00 UTC) -> 2026-07-15 05:00
+    tzOffset = -240;
+    nowMs = Date.UTC(2026, 6, 15, 9, 0, 0);
+    adapter.syncTimezoneOffset(nowMs);
+    adapter.recalculate();
+    assert.equal(adapter.getTimezoneOffsetMinutes(), -240);
+    assert.equal(adapter.getCellSnapshot(0, 0, 0).displayText, '15');
+    assert.equal(adapter.getCellSnapshot(0, 0, 1).displayText, '7');
+    assert.equal(adapter.getCellSnapshot(0, 0, 2).displayText, '5');
+
+    // Dynamic DST transition at same UTC instant (2026-03-08 07:00 UTC: EST 02:00 -> EDT 03:00)
+    tzOffset = -300;
+    nowMs = Date.UTC(2026, 2, 8, 7, 0, 0);
+    adapter.syncTimezoneOffset(nowMs);
+    adapter.recalculate();
+    assert.equal(adapter.getCellSnapshot(0, 0, 2).displayText, '2');
+    tzOffset = -240;
+    adapter.syncTimezoneOffset(); // MUST detect DST change & recalculate volatile NOW() automatically!
+    assert.equal(adapter.getCellSnapshot(0, 0, 2).displayText, '3');
+
+    // Collab room forces canonical UTC (0); leaving collab restores local TZ (+420)!
+    tzOffset = 420;
+    nowMs = Date.UTC(2026, 11, 27, 22, 0, 0);
+    adapter.syncTimezoneOffset(nowMs);
+    adapter.recalculate();
+    assert.equal(adapter.getCellSnapshot(0, 0, 0).displayText, '28');
+    assert.equal(adapter.getCellSnapshot(0, 0, 2).displayText, '5');
+
+    adapter.collabJoin(7, null, nowMs);
+    assert.equal(adapter.getTimezoneOffsetMinutes(), 0);
+    assert.equal(adapter.getCellSnapshot(0, 0, 0).displayText, '27');
+    assert.equal(adapter.getCellSnapshot(0, 0, 2).displayText, '22');
+
+    adapter.collabLeave();
+    assert.equal(adapter.getTimezoneOffsetMinutes(), 420);
+    assert.equal(adapter.getCellSnapshot(0, 0, 0).displayText, '28');
+    assert.equal(adapter.getCellSnapshot(0, 0, 2).displayText, '5');
+
+    // 2. Bug #4: Invalid [n] external link rejected with WASM_INVALID_EXTERNAL_LINK
+    assert.equal(adapter.getExternalLinkCount(), 0);
+    assert.throws(
+      () => adapter.setCellInput(0, 1, 0, '=[9]Sheet1!Q7', nowMs),
+      (err) => err?.code === 'WASM_INVALID_EXTERNAL_LINK',
+    );
+  } finally {
+    adapter.dispose();
+  }
+
+  // 3. Bug #4: paste_cells_with_values downgrades foreign [n] formula to cached value and emits notice
+  const eng = new WorkbookEngine('en-US');
+  try {
+    eng.paste_cells_with_values(
+      0,
+      new Uint32Array([0, 0, 0, 0]),
+      new Uint32Array([0, 0]),
+      '=[1]Sheet1!A1',
+      '42',
+      '',
+      new Uint32Array([]),
+      'all',
+      'none',
+      false,
+      false,
+      Date.now(),
+    );
+    assert.equal(eng.get_cell_display(0, 0, 0), '42');
+    assert.equal(eng.get_cell_formula(0, 0, 0), undefined);
+    const notice = JSON.parse(eng.take_last_paste_notice_json());
+    assert.equal(notice.code, 'EXTERNAL_FORMULA_PASTED_AS_VALUES');
+    assert.equal(notice.count, 1);
+    assert.equal(eng.take_last_paste_notice_json(), '');
+  } finally {
+    eng.free();
+  }
+
+  // 4. L3-3: WorkbookLoadSession.start(bytes, true).finish() MUST apply local timezone offset (not 0)
+  const expectedLocalTz = -new Date().getTimezoneOffset() || 0;
+  const seed = new WorkbookEngine('en-US');
+  seed.set_cell_input(0, 0, 0, '=TODAY()', Date.now());
+  const seedBytes = seed.save_xlsx();
+  seed.free();
+  const sess = binding.WorkbookLoadSession.start(seedBytes, true);
+  try {
+    while (!sess.step(4000)) { /* drain */ }
+    const loaded = sess.finish();
+    try {
+      assert.equal(
+        loaded.get_timezone_offset_minutes(),
+        expectedLocalTz,
+        'WorkbookLoadSession.finish() must apply local timezone offset',
+      );
+    } finally {
+      loaded.free();
+    }
+  } catch (err) {
+    sess.free();
+    throw err;
+  }
+});
+
 

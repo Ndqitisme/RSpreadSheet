@@ -21,6 +21,10 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
 
 import {
   DARK_CANVAS_TOKENS,
@@ -76,6 +80,7 @@ import {
   createEmptyCellGeom,
   crispLine,
   decodeRsf1Frame,
+  defaultPrintFooterTemplate,
   detectMachineNumberConflict,
   detectSpreadsheetFormat,
   encodeRsf1Frame,
@@ -4700,6 +4705,17 @@ test('R3 #49: <r-spreadsheet> Name Box & Formula Bar sync immediately on pre-pop
         this.parentElement = null;
       }
     }
+    replaceWith(...nodes) {
+      if (!this.parentElement) return;
+      const parent = this.parentElement;
+      const idx = parent.children.indexOf(this);
+      if (idx < 0) return;
+      for (const n of nodes) {
+        if (n && typeof n === 'object') n.parentElement = parent;
+      }
+      parent.children.splice(idx, 1, ...nodes);
+      this.parentElement = null;
+    }
     contains(n) {
       if (n === this) return true;
       return this.children.some((c) => c.contains?.(n));
@@ -5032,6 +5048,17 @@ function installPhase2DomMock(options = {}) {
         this.parentElement.children = this.parentElement.children.filter((c) => c !== this);
         this.parentElement = null;
       }
+    }
+    replaceWith(...nodes) {
+      if (!this.parentElement) return;
+      const parent = this.parentElement;
+      const idx = parent.children.indexOf(this);
+      if (idx < 0) return;
+      for (const n of nodes) {
+        if (n && typeof n === 'object') n.parentElement = parent;
+      }
+      parent.children.splice(idx, 1, ...nodes);
+      this.parentElement = null;
     }
     contains(n) {
       if (n === this) return true;
@@ -7499,4 +7526,1555 @@ test('Bug 6: overwrite save warning emits cancelable rs-save-warning and renders
   } finally {
     dom.restore();
   }
+});
+
+test('Bug #2: WasmBackendAdapter applies local TZ (HCM/Shanghai/NY EST->EDT DST), UTC in collab rooms, and restores local TZ on leave', async () => {
+  const tzCalls = [];
+  const clockCalls = [];
+  let activeOffset = 420; // Asia/Ho_Chi_Minh UTC+7
+  let activeNowMs = Date.UTC(2026, 11, 27, 22, 0, 0); // 2026-12-28 05:00 local in UTC+7!
+
+  function makeFakeEngine() {
+    let tz = 0;
+    let clock = 0;
+    let recalcCount = 0;
+    return {
+      set_timezone_offset_minutes(off) {
+        tz = off;
+        tzCalls.push(off);
+      },
+      get_timezone_offset_minutes() {
+        return tz;
+      },
+      set_clock_unix_ms(ms) {
+        clock = ms;
+        clockCalls.push(ms);
+      },
+      set_locale() {},
+      set_table_mode() {},
+      set_theme_tokens() {},
+      set_cell_coord_tags() {},
+      set_selection() {},
+      set_peers() {},
+      set_collab_peer_id() {},
+      sheet_names() {
+        return ['Sheet1'];
+      },
+      sheet_tab_colors() {
+        return new Uint32Array([0]);
+      },
+      sheet_hidden_flags() {
+        return new Uint8Array([0]);
+      },
+      sheet_ids() {
+        return new Uint32Array([1]);
+      },
+      used_bounds() {
+        return new Uint32Array([0, 0, 0, 0]);
+      },
+      ensure_grid() {},
+      active_sheet() {
+        return 0;
+      },
+      set_cell_input() {},
+      recalculate() {
+        recalcCount += 1;
+        return recalcCount;
+      },
+      free() {},
+      _clock: () => clock,
+    };
+  }
+
+  const fakeModule = {
+    WorkbookEngine: Object.assign(
+      function FakeWorkbookEngine() {
+        return makeFakeEngine();
+      },
+      {
+        load_bytes() {
+          return makeFakeEngine();
+        },
+        join_room() {
+          return makeFakeEngine();
+        },
+      },
+    ),
+    memory: new WebAssembly.Memory({ initial: 1 }),
+  };
+
+  // 1. Asia/Ho_Chi_Minh (UTC+7 = +420) at 05:00 local (22:00 UTC prev day)
+  const adapter = new WasmBackendAdapter({
+    localeId: 'vi-VN',
+    wasmModule: fakeModule,
+    timezoneOffsetMinutes: () => activeOffset,
+    clockUnixMs: () => activeNowMs,
+  });
+  assert.equal(adapter.getTimezoneOffsetMinutes(), 420);
+  assert.equal(tzCalls.at(-1), 420);
+  assert.equal(clockCalls.at(-1), activeNowMs);
+
+  // 2. Asia/Shanghai (UTC+8 = +480) at 05:00 local (21:00 UTC prev day)
+  activeOffset = 480;
+  activeNowMs = Date.UTC(2026, 11, 27, 21, 0, 0);
+  adapter.setCellInput(0, 0, 0, '=TODAY()', activeNowMs);
+  assert.equal(adapter.getTimezoneOffsetMinutes(), 480);
+
+  // 3. America/New_York winter EST (-300) at 05:00 local -> summer EDT (-240) DST transition
+  activeOffset = -300;
+  activeNowMs = Date.UTC(2026, 0, 15, 10, 0, 0); // 05:00 EST
+  adapter.syncTimezoneOffset(activeNowMs);
+  assert.equal(adapter.getTimezoneOffsetMinutes(), -300);
+
+  activeOffset = -240;
+  activeNowMs = Date.UTC(2026, 6, 15, 9, 0, 0); // 05:00 EDT
+  adapter.recalculate();
+  assert.equal(adapter.getTimezoneOffsetMinutes(), -240);
+
+  // 4. Collab room enforces canonical UTC (0) regardless of peer's local TZ, and collabLeave restores local TZ!
+  adapter.collabJoin(7, null, activeNowMs);
+  assert.equal(adapter.getTimezoneOffsetMinutes(), 0, 'Collab room must force UTC (0)');
+  adapter.setCellInput(0, 0, 1, '=NOW()', activeNowMs);
+  assert.equal(adapter.getTimezoneOffsetMinutes(), 0, 'Edits inside collab room must stay UTC (0)');
+  adapter.collabLeave();
+  assert.equal(adapter.getTimezoneOffsetMinutes(), -240, 'Leaving collab room must restore local TZ');
+
+  adapter.dispose();
+});
+
+test('Bugs #1/#4/#6 UI: unshifted formulas warning, invalid [n] error, cross-workbook paste-as-values, and stale external badge', async () => {
+  const { hasExternalWorkbookRef, stripCrossWorkbookExternalFormulas, shiftFormula, serializeClipboardData, parseClipboardData } =
+    await import('../dist/index.js');
+
+  // shiftFormula must shift local refs (incl. after numeric table column) while leaving external workbook refs untouched
+  assert.equal(
+    shiftFormula("=SUM(A1:A5)+[1]Sheet1!B2+'[2]Price List'!C3:D4+[Book1]Sheet1!E5", 2, 1),
+    "=SUM(B3:B7)+[1]Sheet1!B2+'[2]Price List'!C3:D4+[Book1]Sheet1!E5",
+  );
+  assert.equal(
+    shiftFormula('=SUM(Table[2025])+Sheet2!A1', 1, 0),
+    '=SUM(Table[2025])+Sheet2!A2',
+  );
+  assert.equal(hasExternalWorkbookRef('=[1]Sheet1!A1+B2'), true);
+  assert.equal(hasExternalWorkbookRef('=[Book1]Sheet1!A1'), true);
+  assert.equal(hasExternalWorkbookRef("='[Book1]Sheet1'!A1"), true);
+  assert.equal(hasExternalWorkbookRef("=SUM('[9]Q1-2026'!Bang[Gia])"), true);
+  assert.equal(hasExternalWorkbookRef('=SUM(Table[2025])+Sheet2!A1'), false);
+  assert.equal(hasExternalWorkbookRef('="literal [1]Sheet1!A1"'), false);
+  assert.equal(hasExternalWorkbookRef('=SUM(Bang1[Gia])'), false);
+
+  // Cross-workbook HTML clipboard downgrades foreign [n] formula to cached display value
+  const serialized = serializeClipboardData(
+    {
+      rowCount: 1,
+      colCount: 2,
+      origin: { row: 0, col: 0 },
+      workbookId: 'wb-source-A',
+      cells: [[
+        { kind: 'number', rawValue: 42, displayText: '42', formula: '=[1]Sheet1!A1' },
+        { kind: 'number', rawValue: 10, displayText: '10', formula: '=A1+5' },
+      ]],
+    },
+    { sheetLocale: 'en-US' },
+  );
+  const parsed = parseClipboardData(serialized, { sourceLocale: 'en-US', targetLocale: 'en-US' });
+  assert.equal(parsed.sourceWorkbookId, 'wb-source-A');
+  const stripped = stripCrossWorkbookExternalFormulas(parsed);
+  assert.equal(stripped.downgradedCount, 1);
+  assert.equal(stripped.grid.cells[0][0].inputText, '42');
+  assert.equal(stripped.grid.cells[0][1].inputText, '=A1+5');
+
+  // L1-6 TS parity: downgraded cached text starting with '=' must be apostrophe-quoted so it never runs as a live formula
+  const eqParsed = parseClipboardData(
+    { html: '<table><tr><td data-rs-formula="=[1]Sheet1!A1">=1+1</td></tr></table>' },
+    { sourceLocale: 'en-US', targetLocale: 'en-US' },
+  );
+  const eqStripped = stripCrossWorkbookExternalFormulas(eqParsed);
+  assert.equal(eqStripped.downgradedCount, 1);
+  assert.equal(eqStripped.grid.cells[0][0].inputText, "'=1+1");
+
+  // Element UI: Bug #1 unshifted formula warning + Bug #4 invalid [n] error + Bug #6 stale badge across 3 locales
+  const dom = installPhase2DomMock();
+  try {
+    const el = dom.mountElement((elem) => {
+      elem.setAttribute('locale', 'vi-VN');
+    });
+
+    // Bug #4: WASM_INVALID_EXTERNAL_LINK formats cleanly across vi-VN / en-US / zh-CN
+    el.backend.getExternalLinkCount = () => 1;
+    for (const [loc, expectedSub] of [
+      ['vi-VN', 'liên kết tệp ngoài [9]'],
+      ['en-US', 'External workbook link [9]'],
+      ['zh-CN', '外部链接 [9]'],
+    ]) {
+      el.setAttribute('locale', loc);
+      const errMsg = el.formatUiErrorMessage(
+        Object.assign(new Error('[WASM_INVALID_EXTERNAL_LINK] Invalid external link [9]'), { code: 'WASM_INVALID_EXTERNAL_LINK' }),
+        'fallback',
+      );
+      assert.ok(errMsg.includes(expectedSub), `${loc}: expected "${expectedSub}" in "${errMsg}"`);
+    }
+
+    // Bug #6 & #1: Formula bar status badge for staleExternalFormula, unparseableFormula, unshiftedFormula
+    const origGetSnap = el.backend.getCellSnapshot.bind(el.backend);
+    let snapFlags = { staleExternalFormula: true };
+    el.backend.getCellSnapshot = (s, r, c) => ({
+      ...origGetSnap(s, r, c),
+      formula: '=[1]Sheet1!A1+C1',
+      ...snapFlags,
+    });
+    el.setAttribute('locale', 'zh-CN');
+    el.refreshFormulaBar({ row: 0, col: 0 });
+    const badge = el.shadowRoot.querySelector('.rs-formula-status-badge');
+    assert.ok(badge && !badge.hidden, 'staleExternalFormula badge must be visible');
+    assert.equal(badge.dataset.kind, 'stale-external');
+    assert.ok(badge.textContent.includes('外部缓存'));
+
+    snapFlags = { unshiftedFormula: true, unparseableFormula: true };
+    el.setAttribute('locale', 'vi-VN');
+    el.refreshFormulaBar({ row: 0, col: 0 });
+    assert.equal(badge.dataset.kind, 'unshifted');
+    assert.ok(badge.textContent.includes('dòng'));
+
+    // Bug #1: save-warning bullets include unshiftedFormulaCount across all 3 locales
+    el.backend.getUnsupportedContent = () => ({
+      hasUnsupported: true,
+      protectedSheets: [],
+      externalFormulaCount: 0,
+      externalFormulaSheets: [],
+      controlCount: 0,
+      controlSheets: [],
+      oleObjectCount: 0,
+      oleObjectSheets: [],
+      unshiftedFormulaCount: 3,
+      unshiftedFormulaSheets: ['Sheet1'],
+    });
+    const collectByTag = (root, tagUpper) => {
+      const out = [];
+      const walk = (n) => {
+        if (!n) return;
+        if (n.tagName === tagUpper) out.push(n);
+        for (const c of n.children ?? []) walk(c);
+      };
+      walk(root);
+      return out;
+    };
+    const pending = el.confirmOverwriteSave();
+    const dialog = el.shadowRoot.querySelector('.rs-save-warning-dialog');
+    assert.ok(dialog);
+    const items = collectByTag(dialog, 'LI').map((li) => li.textContent ?? '');
+    assert.equal(items.length, 1);
+    assert.ok(items[0].includes('3 công thức') && items[0].includes('dòng'));
+    const cancelBtn = collectByTag(dialog, 'BUTTON').find((b) => b.dataset?.saveWarningChoice === 'cancel');
+    assert.ok(cancelBtn);
+    cancelBtn.dispatchEvent(new globalThis.CustomEvent('click'));
+    assert.equal(await pending, 'cancel');
+
+    el.disconnectedCallback();
+  } finally {
+    dom.restore();
+  }
+});
+
+test('L2-10: RSpreadsheetController.attachCollabSession restores local TZ via collabLeave() on external disconnect and fatal error', async () => {
+  let activeOffset = 420; // UTC+7 (Asia/Ho_Chi_Minh)
+  const makeFakeEngine = () => {
+    let tz = 0;
+    return {
+      set_timezone_offset_minutes(off) {
+        tz = off;
+      },
+      get_timezone_offset_minutes() {
+        return tz;
+      },
+      set_clock_unix_ms() {},
+      set_locale() {},
+      set_table_mode() {},
+      set_theme_tokens() {},
+      set_cell_coord_tags() {},
+      set_selection() {},
+      set_peers() {},
+      set_collab_peer_id() {},
+      collab_state_vector() {
+        return new Uint8Array([1]);
+      },
+      collab_export_delta() {
+        return new Uint8Array(0);
+      },
+      collab_import_delta() {
+        return 0;
+      },
+      sheet_names() {
+        return ['Sheet1'];
+      },
+      sheet_tab_colors() {
+        return new Uint32Array([0]);
+      },
+      sheet_hidden_flags() {
+        return new Uint8Array([0]);
+      },
+      sheet_ids() {
+        return new Uint32Array([1]);
+      },
+      used_bounds() {
+        return new Uint32Array([0, 0, 0, 0]);
+      },
+      ensure_grid() {},
+      active_sheet() {
+        return 0;
+      },
+      free() {},
+    };
+  };
+  const fakeModule = {
+    WorkbookEngine: Object.assign(
+      function FakeWorkbookEngine() {
+        return makeFakeEngine();
+      },
+      {
+        load_bytes() {
+          return makeFakeEngine();
+        },
+        join_room() {
+          return makeFakeEngine();
+        },
+      },
+    ),
+    memory: new WebAssembly.Memory({ initial: 1 }),
+  };
+
+  const backend = new WasmBackendAdapter({
+    localeId: 'vi-VN',
+    wasmModule: fakeModule,
+    timezoneOffsetMinutes: () => activeOffset,
+    clockUnixMs: () => Date.UTC(2026, 11, 27, 22, 0, 0),
+  });
+  const controller = new RSpreadsheetController({ backend });
+  assert.equal(backend.getTimezoneOffsetMinutes(), 420);
+
+  let callbacks = null;
+  const externalSession = {
+    state: 'disconnected',
+    subscribe(cb) {
+      callbacks = cb;
+      return () => {
+        callbacks = null;
+      };
+    },
+    async connect() {
+      this.state = 'connected';
+      callbacks?.onStateChange?.('connected');
+      callbacks?.onWelcome?.({
+        assignedPeerId: 7,
+        colorSlot: 1,
+        activePeers: [{ peerId: 2, displayName: 'Peer', colorSlot: 2, activeSheetId: 1 }],
+      });
+    },
+    async disconnect() {
+      this.state = 'disconnected';
+      callbacks?.onStateChange?.('disconnected');
+    },
+    async sendDelta() {},
+    sendPresence() {},
+    updateLocalStateVector() {},
+  };
+
+  const detach = controller.attachCollabSession(externalSession, { ownsSession: false });
+
+  // 1. Connecting switches workbook timezone to canonical room UTC (0).
+  await externalSession.connect();
+  await backend.whenReady?.();
+  await Promise.resolve();
+  assert.equal(backend.getTimezoneOffsetMinutes(), 0, 'Connected collab session must enforce UTC (0)');
+  assert.equal(controller.activePeers.length, 1);
+
+  // 2. Transient reconnecting MUST keep UTC (0) until session actually disconnects or fails.
+  externalSession.state = 'reconnecting';
+  callbacks?.onStateChange?.('reconnecting');
+  assert.equal(backend.getTimezoneOffsetMinutes(), 0, 'Transient reconnecting must keep room UTC (0)');
+
+  // 3. External session.disconnect() MUST call collabLeave() and restore local TZ (420).
+  await externalSession.disconnect();
+  assert.equal(
+    backend.getTimezoneOffsetMinutes(),
+    420,
+    'External disconnect() must restore local timezone offset (420)',
+  );
+  assert.equal(controller.activePeers.length, 0);
+
+  // 4. Re-connecting the same external session re-enters UTC (0), and fatal error restores local TZ (420).
+  await externalSession.connect();
+  await Promise.resolve();
+  assert.equal(backend.getTimezoneOffsetMinutes(), 0, 'Re-joining room must enforce UTC (0) again');
+  externalSession.state = 'error';
+  callbacks?.onStateChange?.('error');
+  assert.equal(
+    backend.getTimezoneOffsetMinutes(),
+    420,
+    'Fatal session error must restore local timezone offset (420)',
+  );
+  assert.equal(controller.activePeers.length, 0);
+
+  detach();
+  backend.dispose();
+});
+
+test('L3-1a/1b/5/6/7/9 (Core): disposed reject, save-warning modal cancel, stale-WASM recovery, Escape stopPropagation, overlapping loadBytes guard, and view-flag edits', async () => {
+  // 1. L3-1a: Disposed WasmBackendAdapter permanently rejects init() and saveXlsx() without resurrecting engine
+  {
+    let ctorCalls = 0;
+    const makeFakeEng = () => ({
+      set_timezone_offset_minutes() {},
+      get_timezone_offset_minutes() { return 0; },
+      set_clock_unix_ms() {},
+      set_locale() {},
+      set_table_mode() {},
+      set_theme_tokens() {},
+      set_cell_coord_tags() {},
+      set_selection() {},
+      set_peers() {},
+      set_active_sheet() {},
+      save_xlsx() { return new Uint8Array([0x50, 0x4b, 0x03, 0x04]); },
+      sheet_names() { return ['Sheet1']; },
+      sheet_tab_colors() { return new Uint32Array([0]); },
+      sheet_hidden_flags() { return new Uint8Array([0]); },
+      sheet_ids() { return new Uint32Array([1]); },
+      used_bounds() { return new Uint32Array([0, 0, 0, 0]); },
+      ensure_grid() {},
+      active_sheet() { return 0; },
+      free() {},
+    });
+    const fakeMod = {
+      WorkbookEngine: Object.assign(
+        function FakeEng() { ctorCalls += 1; return makeFakeEng(); },
+        { load_bytes() { return makeFakeEng(); }, join_room() { return makeFakeEng(); } },
+      ),
+      memory: new WebAssembly.Memory({ initial: 1 }),
+    };
+    const adapter = new WasmBackendAdapter({ wasmModule: async () => fakeMod });
+    await adapter.init();
+    assert.equal(ctorCalls, 1);
+    adapter.dispose();
+    await assert.rejects(() => adapter.init(), /disposed/i);
+    await assert.rejects(() => adapter.saveXlsx(), /disposed/i);
+    assert.equal(ctorCalls, 1, 'disposed adapter must NEVER allocate a new WASM engine');
+  }
+
+  // 2. L3-1b: Built-in save-warning modal settles with 'cancel' on concurrent call and disconnectedCallback()
+  {
+    const dom = installPhase2DomMock();
+    try {
+      const el = dom.mountElement((elem) => { elem.setAttribute('locale', 'zh-CN'); });
+      el.backend.getUnsupportedContent = () => ({
+        hasUnsupported: true,
+        protectedSheets: [],
+        externalFormulaCount: 0,
+        externalFormulaSheets: [],
+        controlCount: 1,
+        controlSheets: ['Sheet1'],
+        oleObjectCount: 0,
+        oleObjectSheets: [],
+      });
+
+      // Concurrent confirmOverwriteSave: p1 MUST settle with 'cancel' when p2 opens
+      const p1 = el.confirmOverwriteSave({ showSaveAs: false });
+      const p2 = el.confirmOverwriteSave({ showSaveAs: false });
+      const r1 = await Promise.race([
+        p1,
+        new Promise((res) => setTimeout(() => res('HUNG'), 80)),
+      ]);
+      assert.equal(r1, 'cancel', 'Superseded save-warning modal must settle with cancel, never hang');
+
+      // Disconnecting element while p2 is open MUST settle p2 with 'cancel'
+      el.disconnectedCallback();
+      const r2 = await Promise.race([
+        p2,
+        new Promise((res) => setTimeout(() => res('HUNG'), 80)),
+      ]);
+      assert.equal(r2, 'cancel', 'disconnectedCallback() must cancel pending save-warning modal');
+    } finally {
+      dom.restore();
+    }
+  }
+
+  // 3. L3-5: Multi-instance stale WASM binding recovery on resize/render and loadBytes()
+  {
+    let generation = 0;
+    let loadModuleCalls = 0;
+    const makeBinding = () => {
+      const myGen = generation;
+      loadModuleCalls += 1;
+      const guard = () => {
+        if (myGen !== generation) {
+          throw Object.assign(new Error('WASM engine was reset or freed.'), {
+            code: 'WASM_NOT_INITIALIZED',
+          });
+        }
+      };
+      const makeEng = () => ({
+        set_timezone_offset_minutes() { guard(); },
+        get_timezone_offset_minutes() { guard(); return 0; },
+        set_clock_unix_ms() { guard(); },
+        set_locale() { guard(); },
+        set_table_mode() { guard(); },
+        set_theme_tokens() { guard(); },
+        set_cell_coord_tags() { guard(); },
+        set_selection() { guard(); },
+        set_peers() { guard(); },
+        render_viewport() { guard(); return 0; },
+        render_buffer_ptr() { guard(); return 0; },
+        sheet_names() { guard(); return ['Sheet1']; },
+        sheet_tab_colors() { guard(); return new Uint32Array([0]); },
+        sheet_hidden_flags() { guard(); return new Uint8Array([0]); },
+        sheet_ids() { guard(); return new Uint32Array([1]); },
+        used_bounds() { guard(); return new Uint32Array([0, 0, 0, 0]); },
+        ensure_grid() { guard(); },
+        active_sheet() { guard(); return 0; },
+        free() {},
+      });
+      return {
+        isStale: () => myGen !== generation,
+        WorkbookEngine: Object.assign(
+          function GenEng() { guard(); return makeEng(); },
+          {
+            load_bytes() { guard(); return makeEng(); },
+            join_room() { guard(); return makeEng(); },
+          },
+        ),
+        memory: new WebAssembly.Memory({ initial: 1 }),
+      };
+    };
+
+    const sibling = new WasmBackendAdapter({ wasmModule: async () => makeBinding() });
+    await sibling.init();
+    assert.equal(loadModuleCalls, 1);
+
+    // Simulate another tab triggering WASM trap reset!
+    generation += 1;
+
+    // Sibling renderViewportFrame (as called by resize()) MUST NOT throw uncaught!
+    const fallbackFrame = sibling.renderViewportFrame(0, 0, 0, 400, 300, 1);
+    assert.ok(fallbackFrame instanceof Uint8Array);
+
+    // Sibling loadBytes() MUST detect stale generation and succeed on the FIRST call!
+    await sibling.loadBytes(new Uint8Array([0x50, 0x4b, 0x03, 0x04]), false);
+    assert.equal(loadModuleCalls, 2);
+    sibling.dispose();
+  }
+
+  // 4. L3-6: InputController stops Escape propagation ONLY when consumed by active state
+  {
+    const backend = new StandaloneLightBackend();
+    const ta = createMockTextarea();
+    const input = new SpreadsheetInputController({ backend, textarea: ta });
+    input.selectCell(0, 0);
+
+    // Idle Escape (nothing active) -> does NOT stopPropagation so host modal can still close if idle
+    let stoppedIdle = false;
+    const handledIdle = input.handleKeyDown({
+      key: 'Escape',
+      preventDefault() {},
+      stopPropagation() { stoppedIdle = true; },
+    });
+    assert.equal(handledIdle, false);
+    assert.equal(stoppedIdle, false);
+
+    // Active inline edit Escape -> MUST call stopPropagation()
+    input.startEdit({ byTyping: false });
+    let stoppedEdit = false;
+    const handledEdit = input.handleKeyDown({
+      key: 'Escape',
+      preventDefault() {},
+      stopPropagation() { stoppedEdit = true; },
+    });
+    assert.equal(handledEdit, true);
+    assert.equal(stoppedEdit, true, 'Escape cancelling inline edit must stopPropagation for Bootstrap modal');
+    assert.equal(input.isEditing, false);
+
+    // Active copy marching-ants Escape -> MUST call stopPropagation()
+    input.copySelection();
+    let stoppedCopy = false;
+    const handledCopy = input.handleKeyDown({
+      key: 'Escape',
+      preventDefault() {},
+      stopPropagation() { stoppedCopy = true; },
+    });
+    assert.equal(handledCopy, true);
+    assert.equal(stoppedCopy, true, 'Escape clearing marching ants must stopPropagation for Bootstrap modal');
+
+    input.dispose();
+  }
+
+  // 5. L3-7: Superseded slow loadBytes() MUST NOT clobber newer load's edit, selection, scroll, or emit 'load'
+  {
+    // 5a. WasmBackendAdapter + reportEdits: superseded slow .xls loadBytes emits 0 extra { kind: 'load' }
+    let resolveSlowXls;
+    const slowXlsPromise = new Promise((res) => { resolveSlowXls = res; });
+    const wasmBackend = new WasmBackendAdapter({
+      wasmModule: { WorkbookEngine: EngineStub, memory: EngineStub.memory },
+      xlsLazyLoader: async () => ({ kind: 'xlsx-bytes', bytes: await slowXlsPromise }),
+    });
+    const loadEdits = [];
+    wasmBackend.subscribeEdits((e) => { if (e.kind === 'load') loadEdits.push(e); });
+    const ole2Bytes = new Uint8Array([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]);
+    const fastXlsxBytes = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x02]);
+    const pSlowWasm = wasmBackend.loadBytes(ole2Bytes, false);
+    await wasmBackend.loadBytes(fastXlsxBytes, false);
+    assert.equal(loadEdits.length, 1);
+    resolveSlowXls(new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x01]));
+    await pSlowWasm;
+    assert.equal(loadEdits.length, 1, 'Superseded WasmBackendAdapter.loadBytes must NOT emit a second { kind: "load" } edit');
+    wasmBackend.dispose();
+
+    // 5b. RSpreadsheetElement.loadBytes: superseded slow load MUST NOT cancel edit or reset selection/scroll
+    const dom = installPhase2DomMock();
+    try {
+      const el = dom.mountElement();
+      const origLoad = el.backend.loadBytes.bind(el.backend);
+      let resolveSlowEl;
+      let loadCalls = 0;
+      el.backend.loadBytes = async (bytes, recalc, opts) => {
+        loadCalls += 1;
+        if (loadCalls === 1) {
+          await new Promise((res) => { resolveSlowEl = res; });
+          return;
+        }
+        return origLoad(bytes, recalc, opts);
+      };
+
+      const pSlowEl = el.loadBytes(ole2Bytes, false);
+      await el.loadBytes(new TextEncoder().encode('A,B\n1,2\n'), false);
+
+      // User moves to D4, scrolls to 120, and begins typing '8'
+      el.inputController.selectCell(3, 3);
+      el.renderer.setViewport({ scrollY: 120 }, false);
+      el.inputController.startEdit({ byTyping: true, initialChar: '8' });
+      assert.equal(el.inputController.isEditing, true);
+
+      // Now stale slow load finishes!
+      resolveSlowEl();
+      await pSlowEl;
+
+      assert.equal(el.inputController.isEditing, true, 'Superseded loadBytes must NOT cancel/commit in-progress edit');
+      assert.deepEqual(el.inputController.currentActiveCell, { row: 3, col: 3 }, 'Superseded loadBytes must NOT reset selection to A1');
+      assert.equal(el.renderer.viewport.scrollY, 120, 'Superseded loadBytes must NOT reset scrollY to 0');
+
+      el.disconnectedCallback();
+    } finally {
+      dom.restore();
+    }
+  }
+
+  // 6. L3-8 (TS): same-workbook fallback paste routes to paste_cells_same_workbook (not paste_cells_with_values)
+  {
+    const calls = [];
+    class PasteSpyEngine extends EngineStub {
+      sheet_metrics() { return [100, 26, 22, 100, 44, 24, 0, 0, 0, 0, 2600, 2200]; }
+      merges() { return new Uint32Array(0); }
+      row_offset_px(_s, r) { return r * 22; }
+      col_offset_px(_s, c) { return c * 100; }
+      row_height_px() { return 22; }
+      col_width_px() { return 100; }
+      cell_snapshot() { return JSON.stringify({ displayText: '', valueKind: 'empty', style: {} }); }
+      paste() { return new Uint32Array(0); }
+      paste_cells_same_workbook(_s, _t, _o, tsv) {
+        calls.push({ fn: 'paste_cells_same_workbook', tsv });
+        return new Uint32Array([2, 2, 2, 2]);
+      }
+      paste_cells_with_values(_s, _t, _o, tsv) {
+        calls.push({ fn: 'paste_cells_with_values', tsv });
+        return new Uint32Array([2, 2, 2, 2]);
+      }
+      paste_cells(_s, _t, _o, tsv) {
+        calls.push({ fn: 'paste_cells', tsv });
+        return new Uint32Array([2, 2, 2, 2]);
+      }
+    }
+    const backend = new WasmBackendAdapter({
+      localeId: 'en-US',
+      wasmModule: { WorkbookEngine: PasteSpyEngine, memory: EngineStub.memory },
+    });
+    const ta = createMockTextarea();
+    const input = new SpreadsheetInputController({ backend, textarea: ta });
+    input.selectCell(2, 2);
+    const wbId = backend.getWorkbookInstanceId();
+
+    // Same-workbook paste when native self.clip is empty -> MUST call paste_cells_same_workbook preserving =[1]PriceList!B2
+    input.pasteClipboardData({
+      html: `<table data-rs-wb="${wbId}"><tr><td data-rs-formula="=[1]PriceList!B2">128.5</td></tr></table>`,
+      plainText: '128.5',
+    });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].fn, 'paste_cells_same_workbook');
+    assert.equal(calls[0].tsv, '=[1]PriceList!B2');
+
+    // Cross-workbook paste -> MUST strip formula and route to paste_cells_with_values
+    input.pasteClipboardData({
+      html: '<table data-rs-wb="wb-other"><tr><td data-rs-formula="=[1]PriceList!B2">128.5</td></tr></table>',
+      plainText: '128.5',
+    });
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].fn, 'paste_cells_with_values');
+    assert.equal(calls[1].tsv, '128.5');
+
+    input.dispose();
+    backend.dispose();
+  }
+
+  // 7. #171 & #179: Fast init/auto-init -> dispose() before wasmModule resolves never logs
+  //    console.error, never allocates WorkbookEngine, never rejects in-flight init() (React StrictMode),
+  //    while concurrent/subsequent saveXlsx()/saveCsv() and subsequent init() still reject BACKEND_DISPOSED
+  {
+    let resolveMod;
+    let ctorCalls = 0;
+    const errors = [];
+    const origConsoleError = console.error;
+    console.error = (...args) => errors.push(args);
+    try {
+      const makeCountingMod = () => ({
+        WorkbookEngine: Object.assign(
+          function CountingEng() { ctorCalls += 1; return new EngineStub(); },
+          { load_bytes() { return new EngineStub(); }, join_room() { return new EngineStub(); } },
+        ),
+        memory: EngineStub.memory,
+      });
+
+      // 7a. Auto-init via renderViewportFrame -> immediate dispose()
+      const autoAdapter = new WasmBackendAdapter({
+        wasmModule: () => new Promise((res) => { resolveMod = res; }),
+      });
+      autoAdapter.renderViewportFrame(0, 0, 0, 200, 120, 1);
+      autoAdapter.dispose();
+      resolveMod?.(makeCountingMod());
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(errors.length, 0, 'Fast init->dispose must not log console.error for BACKEND_DISPOSED');
+      assert.equal(ctorCalls, 0, 'Disposed adapter must never construct WorkbookEngine when wasmModule resolves');
+
+      // 7b. Explicit init() + concurrent saveXlsx() -> dispose() mid-load (React StrictMode unmount pattern)
+      let resolveReactMod;
+      const reactAdapter = new WasmBackendAdapter({
+        wasmModule: () => new Promise((res) => { resolveReactMod = res; }),
+      });
+      const inFlightInit = reactAdapter.init();
+      const inFlightSave = reactAdapter.saveXlsx();
+      reactAdapter.dispose();
+      resolveReactMod?.(makeCountingMod());
+      await assert.doesNotReject(() => inFlightInit, 'In-flight init() interrupted by dispose() must resolve quietly');
+      await assert.rejects(() => inFlightSave, (err) => err?.code === 'BACKEND_DISPOSED');
+      await assert.rejects(() => reactAdapter.init(), (err) => err?.code === 'BACKEND_DISPOSED');
+      await assert.rejects(() => reactAdapter.saveXlsx(), (err) => err?.code === 'BACKEND_DISPOSED');
+      await assert.rejects(() => reactAdapter.saveCsv(0), (err) => err?.code === 'BACKEND_DISPOSED');
+      assert.equal(ctorCalls, 0, 'In-flight init() interrupted by dispose() must not allocate WorkbookEngine');
+    } finally {
+      console.error = origConsoleError;
+    }
+  }
+
+  // 8. #172 #1/#2/#4/#5: Sheet-tab rename Escape stopPropagation, overlapping loadBytes indicator
+  //    balance (both orders), stale-WASM view flags via liveEngine(), and rs-view-change event
+  {
+    // 8a. #172 #4: setSheetShowGridlines / setSheetShowFormulas tolerate stale WASM binding cleanly
+    let staleGen = 0;
+    const makeStaleMod = () => {
+      const myGen = staleGen;
+      const guard = () => {
+        if (myGen !== staleGen) {
+          throw Object.assign(new Error('WASM engine was reset or freed.'), { code: 'WASM_NOT_INITIALIZED' });
+        }
+      };
+      const eng = Object.assign(new EngineStub(), {
+        get_sheet_view_flags() { guard(); return JSON.stringify({ showGridlines: true, showFormulas: false }); },
+        set_sheet_show_gridlines() { guard(); return true; },
+        set_sheet_show_formulas() { guard(); return true; },
+      });
+      return {
+        isStale: () => myGen !== staleGen,
+        WorkbookEngine: Object.assign(
+          function GenViewEng() { guard(); return eng; },
+          { load_bytes() { guard(); return eng; }, join_room() { guard(); return eng; } },
+        ),
+        memory: EngineStub.memory,
+      };
+    };
+    const staleAdapter = new WasmBackendAdapter({ wasmModule: async () => makeStaleMod() });
+    await staleAdapter.init();
+    staleGen += 1;
+    assert.doesNotThrow(() => staleAdapter.setSheetShowGridlines(0, false));
+    assert.doesNotThrow(() => staleAdapter.setSheetShowFormulas(0, true));
+    staleAdapter.dispose();
+
+    // 8b. #172 #1: Inline sheet-tab rename Escape stops propagation
+    const dom = installPhase2DomMock();
+    try {
+      const el = dom.mountElement();
+      const firstTab = el.shadowRoot.querySelector('.rs-sheet-tab');
+      assert.ok(firstTab, 'Expected initial sheet tab');
+      firstTab.dispatchEvent({ type: 'dblclick', preventDefault() {}, stopPropagation() {} });
+      const renameInput = el.shadowRoot.querySelector('.rs-tab-rename-input');
+      assert.ok(renameInput, 'Double-clicking sheet tab must open inline rename input');
+      let tabEscStopped = false;
+      renameInput.dispatchEvent({
+        type: 'keydown',
+        key: 'Escape',
+        preventDefault() {},
+        stopPropagation() { tabEscStopped = true; },
+      });
+      assert.equal(tabEscStopped, true, 'Inline sheet-tab rename Escape must call stopPropagation()');
+
+      // 8c. #172 #2: Overlapping loadBytes balances loading indicator in BOTH completion orders
+      const prevDelay = RSpreadsheetElement.LOADING_OVERLAY_DELAY_MS;
+      RSpreadsheetElement.LOADING_OVERLAY_DELAY_MS = 0;
+      try {
+        const origLoad = el.backend.loadBytes.bind(el.backend);
+        let loadSeq = 0;
+        let res1;
+        let res2;
+        el.backend.loadBytes = async (bytes, recalc, opts) => {
+          loadSeq += 1;
+          const idx = loadSeq;
+          if (idx === 1) {
+            await new Promise((r) => { res1 = r; });
+            return;
+          }
+          if (idx === 2) {
+            await new Promise((r) => { res2 = r; });
+            return origLoad(bytes, recalc, opts);
+          }
+          if (idx === 3) {
+            await new Promise((r) => { res1 = r; });
+            return;
+          }
+          return origLoad(bytes, recalc, opts);
+        };
+        const sampleCsv = new TextEncoder().encode('H\n1\n');
+
+        // Order A: Load 1 superseded & finishes BEFORE Load 2 -> overlay must stay active until Load 2 completes
+        const pA1 = el.loadBytes(sampleCsv, false);
+        const pA2 = el.loadBytes(sampleCsv, false);
+        await new Promise((r) => setTimeout(r, 10));
+        assert.equal(el.shadowRoot.querySelector('.rs-loading-overlay').hidden, false);
+        res1();
+        await pA1;
+        assert.equal(
+          el.shadowRoot.querySelector('.rs-loading-overlay').hidden,
+          false,
+          'Superseded Load 1 finishing early must NOT hide Load 2 loading overlay',
+        );
+        res2();
+        await pA2;
+        assert.equal(
+          el.shadowRoot.querySelector('.rs-loading-overlay').hidden,
+          true,
+          'Loading overlay must hide once latest Load 2 finishes',
+        );
+
+        // Order B: Fast Load 4 finishes BEFORE slow Load 3 -> overlay must hide immediately (never stuck)
+        const pB3 = el.loadBytes(sampleCsv, false);
+        const pB4 = el.loadBytes(sampleCsv, false);
+        await pB4;
+        assert.equal(
+          el.shadowRoot.querySelector('.rs-loading-overlay').hidden,
+          true,
+          'Fast latest load finishing before slow superseded load must clear loading overlay immediately',
+        );
+        res1();
+        await pB3;
+        assert.equal(el.shadowRoot.querySelector('.rs-loading-overlay').hidden, true);
+      } finally {
+        RSpreadsheetElement.LOADING_OVERLAY_DELAY_MS = prevDelay;
+      }
+
+      // 8d. #172 #5: syncViewState & Ctrl+` dispatch rs-view-change without firing subscribeEdits
+      const viewEvents = [];
+      let editCount = 0;
+      el.addEventListener('rs-view-change', (ev) => viewEvents.push(ev.detail));
+      const unsub = el.backend.subscribeEdits(() => { editCount += 1; });
+      const host = el.featureHost();
+      el.backend.setSheetShowGridlines(0, false);
+      host.syncViewState();
+      el.inputController.handleKeyDown({ key: '`', code: 'Backquote', ctrlKey: true, preventDefault() {} });
+      assert.equal(editCount, 0, 'Local view flag toggles must NOT fire subscribeEdits / collab broadcast');
+      assert.equal(viewEvents.length, 2, 'syncViewState and Ctrl+` must dispatch rs-view-change');
+      assert.equal(viewEvents[0].sheetIndex, 0);
+      assert.equal(el.backend.getSheetViewFlags(0).showFormulas, true);
+      unsub();
+
+      el.disconnectedCallback();
+    } finally {
+      dom.restore();
+    }
+  }
+});
+
+test('Loop 4 (L4-6, L4-7, L4-10): confirmOverwriteSave respondWith, all 28 [WASM_*] zh-CN errors + vi-VN dòng + locale print footer, and dark-theme CSS tokens', async () => {
+  // 1. L4-10: Dark-theme selector on .rs-formula-status-badge and defined loading-overlay backdrop token
+  const css = buildSpreadsheetShadowCss();
+  assert.ok(
+    css.includes('.rs-root[data-rs-theme="dark"] .rs-formula-status-badge'),
+    'Dark-theme formula badge must target [data-rs-theme="dark"]',
+  );
+  assert.equal(
+    css.includes('.rs-root[data-theme="dark"] .rs-formula-status-badge'),
+    false,
+    'Typo selector [data-theme="dark"] must be removed',
+  );
+  assert.equal(css.includes('--rs-bg-canvas'), false, 'Undefined token --rs-bg-canvas must not appear in shadow CSS');
+  assert.ok(
+    css.includes('var(--rs-grid-bg, var(--rs-surface))'),
+    'Loading overlay must use defined grid/surface background token',
+  );
+
+  // 2. L4-7: Locale-aware default print footer across vi-VN, en-US, zh-CN + custom footer preservation
+  assert.equal(defaultPrintFooterTemplate('vi-VN'), 'Trang &P / &N');
+  assert.equal(defaultPrintFooterTemplate('en-US'), 'Page &P / &N');
+  assert.equal(defaultPrintFooterTemplate('zh-CN'), '第 &P / &N 页');
+
+  const ctrlEn = new RSpreadsheetController({ locale: 'en-US' });
+  const htmlEn = ctrlEn.generatePrintHtml('Budget');
+  assert.ok(htmlEn.includes('Page 1 / 1'), 'en-US print HTML must use English page footer');
+  assert.equal(htmlEn.includes('Trang 1 / 1'), false, 'en-US print HTML must not leak Vietnamese footer');
+
+  ctrlEn.setLocale('zh-CN');
+  const htmlZh = ctrlEn.generatePrintHtml('预算表');
+  assert.ok(htmlZh.includes('第 1 / 1 页'), 'zh-CN print HTML must use Chinese page footer');
+  assert.equal(htmlZh.includes('Trang 1 / 1'), false, 'zh-CN print HTML must not leak Vietnamese footer');
+
+  ctrlEn.setLocale('vi-VN');
+  const htmlVi = ctrlEn.generatePrintHtml('Báo cáo');
+  assert.ok(htmlVi.includes('Trang 1 / 1'), 'vi-VN print HTML must use Vietnamese page footer');
+
+  ctrlEn.updatePrintSetup({ footerTemplate: 'CONFIDENTIAL &P/&N' });
+  ctrlEn.setLocale('en-US');
+  assert.ok(ctrlEn.generatePrintHtml('Report').includes('CONFIDENTIAL 1/1'), 'Custom footerTemplate must persist across locale switch');
+
+  // Direct generatePrintDocumentHtml(..., undefined, { locale }) resolves default Vietnamese footer per locale
+  const snapDirect = ctrlEn.backend.getPrintSheetSnapshot(0, 'Direct');
+  const directEn = generatePrintDocumentHtml(snapDirect, undefined, { locale: 'en-US' });
+  assert.ok(directEn.includes('Page 1 / 1'), 'Direct generatePrintDocumentHtml with locale en-US must emit English footer');
+  assert.equal(directEn.includes('Trang 1 / 1'), false);
+  const directZh = generatePrintDocumentHtml(snapDirect, undefined, { locale: 'zh-CN' });
+  assert.ok(directZh.includes('第 1 / 1 页'), 'Direct generatePrintDocumentHtml with locale zh-CN must emit Chinese footer');
+  const directEmpty = generatePrintDocumentHtml(
+    snapDirect,
+    { ...ctrlEn.printSetup, footerTemplate: '' },
+    { locale: 'en-US' },
+  );
+  assert.equal(directEmpty.includes('<footer'), false, 'Explicit empty footerTemplate must remain suppressed');
+
+  // 3. L4-7: All 28 [WASM_*] error codes localize cleanly in zh-CN (0 leaked English sentences) and vi-VN uses "dòng"
+  const dom = installPhase2DomMock();
+  try {
+    const el = dom.mountElement((elem) => elem.setAttribute('locale', 'zh-CN'));
+    const allWasmSamples = [
+      '[WASM_EMPTY_INPUT] Dữ liệu đầu vào rỗng (0 byte) / Input buffer is empty (0 bytes).',
+      '[WASM_INPUT_TOO_LARGE] Kích thước tệp (150000000 byte) vượt giới hạn (134217728 byte) / Input size (150000000 bytes) exceeds safe WASM memory limit (134217728 bytes).',
+      '[WASM_DECOMPRESSION_LIMIT] Vượt quá 1536 MiB / Unpacked spreadsheet data exceeds the safe memory limit (1536 MiB).',
+      '[WASM_LEGACY_XLS] Tệp .xls cổ điển / Legacy OLE2 .xls detected; route through @rspreadsheet/wasm-xls.',
+      '[WASM_ENCRYPTED] Bảng tính mã hóa / Workbook is password-protected; remove encryption before opening.',
+      '[WASM_SHEET_OUT_OF_RANGE] Chỉ số 5 / Sheet index 5 is out of range (0..2).',
+      '[WASM_CELL_OUT_OF_BOUNDS] Tọa độ ô (1048576, 0) vượt giới hạn lưới Excel (1048576 hàng × 16384 cột) / Cell (1048576, 0) exceeds Excel grid bounds.',
+      '[WASM_SORT_MERGED_CELLS] Ô gộp / The merged cells in the range differ in size; unmerge them, then sort again.',
+      '[WASM_MERGED_CELLS] Ô gộp / The range contains merged cells; unmerge them, then try again.',
+      '[WASM_FILTER_COUNT] Nhập số / Enter a number from 1 up.',
+      '[WASM_TOO_MANY_GROUPS] Quá nhiều tổng phụ / The grouping column gives too many subtotals.',
+      '[WASM_FILTER_VALUE] Nhập số / Enter a valid number or date to filter this column.',
+      '[WASM_INVALID_RULE_VALUE] Giá trị “abc” không hợp lệ / “abc” is not a valid value; enter a number, a date or a formula starting with =.',
+      '[WASM_LIST_ITEM_COMMA] Mục “a,b” chứa dấu phẩy / “a,b” contains a comma; put the list in cells.',
+      '[WASM_LIST_TOO_LONG] Danh sách dài quá 255 / The list is longer than 255 characters.',
+      '[WASM_INVALID_NAME] Tên “1Bad” không hợp lệ / “1Bad” is not a valid name.',
+      '[WASM_INVALID_RULE] Quy tắc không hợp lệ (missing min) / Invalid rule (missing min).',
+      '[WASM_LAST_VISIBLE_SHEET] Trang tính cuối / A workbook must contain at least one visible sheet; unhide another sheet, then hide this one.',
+      '[WASM_PASTE_DOES_NOT_FIT] Vùng dán vượt quá hàng hoặc cột cuối cùng / The pasted area reaches past the last row or column; select another starting cell, then paste again.',
+      '[WASM_CUT_CELLS_GONE] Đã cắt / The cut cells are no longer in the workbook; cut again, then paste.',
+      '[WASM_SERIES_START] Ô đầu tiên / The first selected cell must contain a number or a date.',
+      '[WASM_SERIES_STOP] Điểm kết thúc / The selection has no end.',
+      '[WASM_SERIES_NUMBER] Bước nhảy / The step and stop values must be numbers or dates.',
+      '[WASM_FORMULA_ERROR] Công thức lỗi tại vị trí byte 3: unexpected / Invalid formula syntax at byte 3: unexpected.',
+      '[WASM_INVALID_EXTERNAL_LINK] Không có liên kết [2] / This workbook has no external workbook links; external reference [2] is not allowed.',
+      '[WASM_IO_ERROR] Lỗi IO (invalid zip archive) / Spreadsheet I/O error (invalid zip archive).',
+      '[WASM_WORKBOOK_ERROR] Thao tác lỗi (duplicate worksheet name: "Sheet1") / Workbook constraint error (duplicate worksheet name: "Sheet1").',
+      '[WASM_COLLAB_ERROR] Lỗi đồng bộ (bad frame) / CRDT synchronization error (bad frame).',
+    ];
+    const cjkRe = /[\u4E00-\u9FFF]/;
+    const leakedEnRe = /(The merged cells|The range contains|A workbook must|The pasted area|The cut cells|Input buffer is empty|Workbook is password-protected|Sheet index|exceeds Excel grid bounds|Spreadsheet I\/O error|Workbook constraint error|CRDT synchronization error)/i;
+    for (const sample of allWasmSamples) {
+      const zh = el.localizeEngineMessage(sample);
+      assert.ok(cjkRe.test(zh), `zh-CN error must contain Chinese for ${sample}, got: ${zh}`);
+      assert.equal(leakedEnRe.test(zh), false, `zh-CN error must not leak English for ${sample}, got: ${zh}`);
+    }
+
+    el.setAttribute('locale', 'vi-VN');
+    const viBounds = el.localizeEngineMessage(allWasmSamples[6]);
+    const viPaste = el.localizeEngineMessage(allWasmSamples[18]);
+    assert.equal(/\bhàng\b/i.test(viBounds), false, `vi-VN bounds must use dòng, got: ${viBounds}`);
+    assert.ok(viBounds.includes('dòng'));
+    assert.equal(/\bhàng\b/i.test(viPaste), false, `vi-VN paste must use dòng, got: ${viPaste}`);
+    assert.ok(viPaste.includes('dòng'));
+
+    // 4. L4-6: confirmOverwriteSave() honors ev.detail.respondWith('continue' | 'save-as' | 'cancel' | 'prompt')
+    el.backend.getUnsupportedContent = () => ({
+      hasUnsupported: true,
+      protectedSheets: [],
+      externalFormulaCount: 0,
+      externalFormulaSheets: [],
+      controlCount: 1,
+      controlSheets: ['Sheet1'],
+      oleObjectCount: 0,
+      oleObjectSheets: [],
+      unshiftedFormulaCount: 0,
+      unshiftedFormulaSheets: [],
+    });
+
+    for (const expected of ['continue', 'save-as', 'cancel']) {
+      const handler = (ev) => {
+        ev.preventDefault();
+        ev.detail.respondWith(Promise.resolve(expected));
+      };
+      el.addEventListener('rs-save-warning', handler);
+      const got = await el.confirmOverwriteSave({ format: 'xlsx' });
+      el.removeEventListener('rs-save-warning', handler);
+      assert.equal(got, expected, `respondWith(${expected}) must resolve to ${expected}`);
+    }
+
+    // Legacy preventDefault()-only (no respondWith) still returns 'cancel'
+    const legacyHandler = (ev) => ev.preventDefault();
+    el.addEventListener('rs-save-warning', legacyHandler);
+    assert.equal(await el.confirmOverwriteSave({ format: 'xlsx' }), 'cancel');
+    el.removeEventListener('rs-save-warning', legacyHandler);
+
+    el.disconnectedCallback();
+  } finally {
+    dom.restore();
+  }
+});
+
+test('Loop 4 Desktop Bridge (L4-2, L4-3, L4-4, L4-5, L4-7, L4-8): save-warning tab-switch lock, unshifted survival, rs-view-change dirty, fromAsyncOpen balance & 3-locale i18n', async () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
+  const bridgeSrc = fs.readFileSync(path.join(repoRoot, 'apps', 'desktop', 'ui', 'desktop-bridge.js'), 'utf8');
+  const indexHtml = fs.readFileSync(path.join(repoRoot, 'apps', 'desktop', 'ui', 'index.html'), 'utf8');
+
+  // Verify index.html declares all close-dialog / region IDs updated by applyLocale()
+  for (const id of [
+    'rs-desktop-actions',
+    'btn-lan-inactive-close',
+    'btn-lan-active-collapse',
+    'rs-print-preview-pane',
+    'btn-print-cancel',
+  ]) {
+    assert.ok(indexHtml.includes(`id="${id}"`), `index.html must include id="${id}"`);
+  }
+
+  // Strip ESM imports from desktop-bridge.js and run in an isolated VM with mock Desktop DOM & IPC host
+  const runnableSrc = bridgeSrc
+    .replace(/import\s*\{[\s\S]*?\}\s*from\s*'@rspreadsheet\/core';\s*/, '')
+    .replace(/import\s*\{[\s\S]*?\}\s*from\s*'@rspreadsheet\/collab';\s*/, '');
+
+  const listeners = { win: new Map(), webview: new Map() };
+  const makeNode = (tag, id = '', attrs = {}) => {
+    const node = {
+      tagName: tag.toUpperCase(),
+      id,
+      attrs: new Map(Object.entries(attrs)),
+      dataset: {},
+      classList: {
+        _set: new Set((attrs.class || '').split(/\s+/).filter(Boolean)),
+        add(c) { this._set.add(c); },
+        remove(c) { this._set.delete(c); },
+        contains(c) { return this._set.has(c); },
+      },
+      children: [],
+      parentElement: null,
+      textContent: '',
+      innerHTML: '',
+      value: attrs.value || '',
+      title: '',
+      hidden: false,
+      disabled: false,
+      checked: Boolean(attrs.checked),
+      open: false,
+      _listeners: new Map(),
+      addEventListener(type, fn) {
+        if (!this._listeners.has(type)) this._listeners.set(type, new Set());
+        this._listeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) {
+        this._listeners.get(type)?.delete(fn);
+      },
+      dispatchEvent(ev) {
+        for (const fn of [...(this._listeners.get(ev.type) ?? [])]) fn(ev);
+      },
+      setAttribute(k, v) { this.attrs.set(k, String(v)); },
+      getAttribute(k) { return this.attrs.has(k) ? this.attrs.get(k) : null; },
+      removeAttribute(k) { this.attrs.delete(k); },
+      appendChild(c) { c.parentElement = this; this.children.push(c); return c; },
+      append(...cs) { for (const c of cs) this.appendChild(c); },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] ?? null; },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = (n) => {
+          for (const c of n.children || []) {
+            if (
+              (sel.startsWith('.') && c.classList?.contains(sel.slice(1))) ||
+              (sel === 'span' && c.tagName === 'SPAN') ||
+              (sel === 'strong' && c.tagName === 'STRONG') ||
+              (sel.startsWith('option[value="') &&
+                c.tagName === 'OPTION' &&
+                c.value === sel.slice(14, -2))
+            ) {
+              out.push(c);
+            }
+            walk(c);
+          }
+        };
+        walk(this);
+        return out;
+      },
+      showModal() { this.open = true; },
+      close() { this.open = false; },
+      focus() {},
+      scrollIntoView() {},
+    };
+    return node;
+  };
+
+  const nodesById = new Map();
+  const reg = (tag, id, attrs = {}) => {
+    const n = makeNode(tag, id, attrs);
+    if (id) nodesById.set(id, n);
+    return n;
+  };
+
+  // Build key DOM nodes matching apps/desktop/ui/index.html
+  let mockContentVersion = 1;
+  let mockShowGridlines = true;
+  let mockLoadedBytes = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x01]);
+  let mockUnsupported = { hasUnsupported: false };
+  let loadingIndicatorDepth = 0;
+  const shownErrors = [];
+
+  const rsHost = reg('r-spreadsheet', 'rs-host', { locale: 'vi-VN', theme: 'light' });
+  rsHost.backend = {
+    getContentVersion: () => mockContentVersion,
+    getActiveSheetIndex: () => 0,
+    listSheets: () => [{ id: 1, index: 0, name: 'Sheet1' }],
+    getSheetViewFlags: () => ({ showGridlines: mockShowGridlines, showFormulas: false }),
+  };
+  rsHost.controller = {
+    generatePrintHtml: (_t, setup) => `<html><body>${setup.footerTemplate || ''}</body></html>`,
+  };
+  rsHost.loadBytes = async (bytes) => {
+    mockLoadedBytes = new Uint8Array(bytes);
+    mockContentVersion += 1;
+    mockUnsupported = { hasUnsupported: false };
+  };
+  rsHost.saveXlsx = async () => mockLoadedBytes;
+  rsHost.getUnsupportedContent = () => mockUnsupported;
+  rsHost.clearUnsupportedContent = () => { mockUnsupported = { hasUnsupported: false }; };
+  rsHost.beginLoadingIndicator = () => { loadingIndicatorDepth += 1; };
+  rsHost.endLoadingIndicator = (force) => { loadingIndicatorDepth = force ? 0 : Math.max(0, loadingIndicatorDepth - 1); };
+  rsHost.showErrorMessage = (msg) => { shownErrors.push(msg); };
+  rsHost.setAnimationsPaused = () => {};
+
+  reg('div', 'rs-print-host');
+  const tabListEl = reg('div', 'rs-doc-tabs');
+  const toastEl = reg('div', 'rs-toast');
+  const recoveryBanner = reg('div', 'rs-recovery-banner');
+  recoveryBanner.appendChild(makeNode('strong'));
+  reg('span', 'rs-recovery-summary');
+  reg('button', 'btn-recovery-restore');
+  reg('button', 'btn-recovery-discard');
+  reg('nav', 'rs-desktop-actions');
+  reg('button', 'btn-new-tab');
+  for (const id of ['btn-open-file', 'btn-save-file', 'btn-save-as', 'btn-print-pdf']) {
+    const b = reg('button', id);
+    b.appendChild(makeNode('span'));
+  }
+  reg('button', 'btn-share-lan');
+  reg('span', 'lan-btn-label');
+  reg('span', 'lan-live-dot');
+  reg('button', 'btn-toggle-theme');
+  reg('svg', 'icon-theme-sun');
+  reg('svg', 'icon-theme-moon');
+  reg('select', 'rs-locale-select', { value: 'vi-VN' });
+
+  const lanDialog = reg('dialog', 'rs-lan-dialog');
+  reg('h2', 'lan-dialog-title');
+  const lanInactivePanel = reg('div', 'lan-inactive-panel');
+  lanInactivePanel.appendChild(makeNode('p', '', { class: 'rs-dialog-desc' }));
+  reg('button', 'btn-lan-inactive-close', { 'data-close-dialog': 'rs-lan-dialog' });
+  reg('button', 'btn-lan-start');
+  reg('div', 'lan-active-panel');
+  reg('div', 'lan-qr-box');
+  reg('input', 'lan-url-input');
+  reg('code', 'lan-pin-display');
+  reg('span', 'lan-peer-summary');
+  reg('button', 'btn-copy-lan-url');
+  reg('button', 'btn-copy-lan-pin');
+  reg('button', 'btn-lan-active-collapse', { 'data-close-dialog': 'rs-lan-dialog' });
+  reg('button', 'btn-lan-stop');
+
+  const printDialog = reg('dialog', 'rs-print-dialog');
+  reg('h2', 'print-dialog-title');
+  const paperSel = reg('select', 'print-paper-size', { value: 'A4' });
+  for (const v of ['A4', 'Letter', 'A3', 'Legal']) {
+    paperSel.appendChild(makeNode('option', '', { value: v }));
+  }
+  const orientSel = reg('select', 'print-orientation', { value: 'portrait' });
+  orientSel.appendChild(makeNode('option', '', { value: 'portrait' }));
+  orientSel.appendChild(makeNode('option', '', { value: 'landscape' }));
+  const fitSel = reg('select', 'print-fit-mode', { value: 'fit-columns' });
+  for (const v of ['fit-columns', 'fit-sheet', 'actual']) fitSel.appendChild(makeNode('option', '', { value: v }));
+  reg('input', 'print-repeat-rows', { value: '0' });
+  reg('input', 'print-gridlines', { checked: true });
+  reg('input', 'print-headings', { checked: false });
+  reg('section', 'rs-print-preview-pane');
+  reg('iframe', 'rs-print-preview-frame');
+  reg('button', 'btn-print-cancel', { 'data-close-dialog': 'rs-print-dialog' });
+  reg('button', 'btn-system-print');
+  reg('button', 'btn-export-pdf');
+  const closeIconBtn = makeNode('button', '', { class: 'rs-icon-btn', 'data-close-dialog': 'rs-print-dialog' });
+
+  const saveWarningDialog = reg('dialog', 'rs-save-warning-dialog');
+  reg('h2', 'save-warning-title');
+  reg('p', 'save-warning-lead');
+  reg('ul', 'save-warning-list');
+  reg('p', 'save-warning-hint');
+  reg('button', 'btn-save-warning-close');
+  reg('button', 'btn-save-warning-cancel');
+  reg('button', 'btn-save-warning-continue');
+  reg('button', 'btn-save-warning-save-as');
+
+  const rpcLog = [];
+  let mockSaveAsSucceeds = true;
+  const hostTabs = [
+    { tabId: 1, title: 'Tab1.xlsx', filePath: 'C:\\Tab1.xlsx', formatBadge: 'XLSX', dirty: false },
+    { tabId: 2, title: 'Tab2.xlsx', filePath: 'C:\\Tab2.xlsx', formatBadge: 'XLSX', dirty: false },
+  ];
+  const tab1Bytes = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x11]);
+  const tab2Bytes = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x22]);
+
+  const sandbox = {
+    WasmBackendAdapter,
+    LanCollabClient,
+    defineSpreadsheetElement: () => {},
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 0,
+    clearInterval: () => {},
+    requestAnimationFrame: (cb) => { cb(); return 1; },
+    Uint8Array,
+    Map,
+    Set,
+    Promise,
+    Error,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    Math,
+    Date,
+    JSON,
+    RegExp,
+    btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
+    atob: (s) => Buffer.from(s, 'base64').toString('binary'),
+    DOMParser: class {
+      parseFromString(html) {
+        return { querySelectorAll: () => [], body: { innerHTML: html } };
+      }
+    },
+    document: {
+      documentElement: makeNode('html'),
+      hidden: false,
+      getElementById: (id) => nodesById.get(id) || null,
+      createElement: (tag) => makeNode(tag),
+      querySelector: () => null,
+      querySelectorAll: (sel) => (sel === '[data-close-dialog]' ? [closeIconBtn] : []),
+      addEventListener: () => {},
+    },
+    window: null,
+    navigator: { clipboard: { writeText: async () => {} } },
+  };
+  sandbox.window = {
+    location: { protocol: 'file:', pathname: '/', search: '' },
+    confirm: () => true,
+    addEventListener: (type, fn) => {
+      if (!listeners.win.has(type)) listeners.win.set(type, new Set());
+      listeners.win.get(type).add(fn);
+    },
+    ipc: {
+      postMessage(raw) {
+        const req = JSON.parse(raw);
+        rpcLog.push(req);
+        let result = { ok: true };
+        if (req.method === 'app.getEnv') {
+          result = { locale: 'vi-VN', theme: 'light', tabs: hostTabs, activeTabId: 1, recoverableSessions: [], lanStatus: { active: false } };
+        } else if (req.method === 'tab.switch') {
+          const target = req.params.tabId;
+          const bytes = target === 1 ? tab1Bytes : tab2Bytes;
+          result = {
+            tabs: hostTabs,
+            activeTabId: target,
+            delivery: 'inline-base64',
+            xlsxBase64: Buffer.from(bytes).toString('base64'),
+          };
+        } else if (req.method === 'file.save' || req.method === 'file.saveAs') {
+          if (req.method === 'file.saveAs' && !mockSaveAsSucceeds) {
+            result = { saved: false, cancelled: true };
+          } else {
+            result = { saved: true, tabs: hostTabs, activeTabId: req.params.tabId, tab: hostTabs.find((t) => t.tabId === req.params.tabId) };
+          }
+        } else if (req.method === 'lan.start') {
+          result = { active: true, tabId: req.params.tabId, roomId: 'room-1', pin: '123456', activePeers: 0 };
+        } else if (req.method === 'print.exportPdf') {
+          result = { exported: true, path: 'C:\\out.pdf' };
+        }
+        queueMicrotask(() => {
+          sandbox.window.__RS_DESKTOP_ON_HOST_MESSAGE__({
+            type: 'response',
+            requestId: req.requestId,
+            ok: true,
+            result,
+          });
+        });
+      },
+    },
+    chrome: {
+      webview: {
+        addEventListener: (type, fn) => {
+          if (!listeners.webview.has(type)) listeners.webview.set(type, new Set());
+          listeners.webview.get(type).add(fn);
+        },
+        releaseBuffer: () => {},
+      },
+    },
+  };
+  sandbox.globalThis = sandbox;
+
+  vm.runInNewContext(runnableSrc, sandbox, { filename: 'desktop-bridge.js' });
+  await new Promise((r) => setTimeout(r, 25));
+
+  // Initial load of Tab 1 into grid
+  sandbox.window.__RS_DESKTOP_ON_HOST_MESSAGE__({
+    type: 'event',
+    event: 'desktop-tab-bytes',
+    payload: { tabId: 1, xlsxBase64: Buffer.from(tab1Bytes).toString('base64'), fromAsyncOpen: false },
+  });
+  await new Promise((r) => setTimeout(r, 15));
+
+  // 1. L4-3: unshiftedFormulaCount on Tab 1 survives Tab 1 -> Tab 2 -> Tab 1 switch and still opens warning on Ctrl+S
+  mockUnsupported = {
+    hasUnsupported: true,
+    protectedSheets: [],
+    externalFormulaCount: 0,
+    externalFormulaSheets: [],
+    controlCount: 0,
+    controlSheets: [],
+    oleObjectCount: 0,
+    oleObjectSheets: [],
+    unshiftedFormulaCount: 2,
+    unshiftedFormulaSheets: ['Sheet1'],
+  };
+  // Switch to Tab 2 via Ctrl+Tab
+  for (const fn of listeners.win.get('keydown') || []) {
+    fn({ ctrlKey: true, key: 'Tab', shiftKey: false, preventDefault() {} });
+  }
+  await new Promise((r) => setTimeout(r, 20));
+  // Switch back to Tab 1 via Ctrl+Tab
+  for (const fn of listeners.win.get('keydown') || []) {
+    fn({ ctrlKey: true, key: 'Tab', shiftKey: false, preventDefault() {} });
+  }
+  await new Promise((r) => setTimeout(r, 20));
+  // mockUnsupported was reset to false by loadBytes, yet Ctrl+S MUST open #rs-save-warning-dialog!
+  assert.equal(mockUnsupported.hasUnsupported, false);
+  for (const fn of listeners.win.get('keydown') || []) {
+    fn({ ctrlKey: true, key: 's', shiftKey: false, preventDefault() {} });
+  }
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(saveWarningDialog.open, true, 'L4-3: unshiftedFormulaCount must survive tab switches and open warning dialog');
+
+  // 2. L4-2: While #rs-save-warning-dialog is open, Ctrl+Tab, Ctrl+N, Ctrl+W and tab-bar clicks MUST be blocked!
+  const switchCountBefore = rpcLog.filter((r) => r.method === 'tab.switch' || r.method === 'tab.new' || r.method === 'tab.close').length;
+  for (const key of ['Tab', 'n', 'w']) {
+    for (const fn of listeners.win.get('keydown') || []) {
+      fn({ ctrlKey: true, key, shiftKey: false, preventDefault() {} });
+    }
+  }
+  for (const btn of tabListEl.children) {
+    btn.dispatchEvent({ type: 'click', stopPropagation() {} });
+  }
+  await new Promise((r) => setTimeout(r, 15));
+  const switchCountAfter = rpcLog.filter((r) => r.method === 'tab.switch' || r.method === 'tab.new' || r.method === 'tab.close').length;
+  assert.equal(switchCountAfter, switchCountBefore, 'L4-2: Tab switch/new/close MUST be blocked while save-warning dialog is open');
+
+  // Cancel the open warning dialog via simulated external SingleInstanceWake (`desktop-tabs-changed` -> `SharedBuffer` on Tab 2)
+  sandbox.window.__RS_DESKTOP_ON_HOST_MESSAGE__({
+    type: 'event',
+    event: 'desktop-tabs-changed',
+    payload: { tabs: hostTabs, activeTabId: 2 },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(
+    saveWarningDialog.open,
+    false,
+    'L4-2 (#194): External desktop-tabs-changed switching activeTabId must immediately cancel & close Tab 1 save-warning dialog',
+  );
+  // Restore Tab 1 active for subsequent assertions
+  sandbox.window.__RS_DESKTOP_ON_HOST_MESSAGE__({
+    type: 'event',
+    event: 'desktop-tabs-changed',
+    payload: { tabs: hostTabs, activeTabId: 1 },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+
+  // 3. L4-4: rs-view-change after toggling showGridlines marks Tab 1 dirty and sends tab.markDirty
+  hostTabs[0].dirty = false;
+  mockShowGridlines = false;
+  mockContentVersion += 1;
+  rsHost.dispatchEvent({ type: 'rs-view-change', detail: { sheetIndex: 0 } });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(hostTabs[0].dirty, true, 'L4-4: rs-view-change must mark active tab dirty');
+  assert.ok(rpcLog.some((r) => r.method === 'tab.markDirty' && r.params.tabId === 1), 'L4-4: must send tab.markDirty');
+
+  // 4. L4-5: hostLoadingDepth ignores non-async SharedBuffer and balances strictly on fromAsyncOpen: true / desktop-load-end
+  loadingIndicatorDepth = 0;
+  sandbox.window.__RS_DESKTOP_ON_HOST_MESSAGE__({
+    type: 'event',
+    event: 'desktop-load-start',
+    payload: { fileName: 'Big.xlsx' },
+  });
+  assert.equal(loadingIndicatorDepth, 1);
+  // Non-async SharedBuffer (e.g. tab.switch) MUST NOT decrement loadingIndicatorDepth!
+  for (const fn of listeners.webview.get('sharedbufferreceived') || []) {
+    await fn({
+      additionalData: JSON.stringify({ transferId: 't1', tabId: 1, byteLength: tab1Bytes.byteLength }),
+      getBuffer: () => tab1Bytes.buffer.slice(tab1Bytes.byteOffset, tab1Bytes.byteOffset + tab1Bytes.byteLength),
+    });
+  }
+  assert.equal(loadingIndicatorDepth, 1, 'L4-5: Non-async SharedBuffer must NOT prematurely release loading indicator');
+  // Paired async SharedBuffer (fromAsyncOpen: true) releases loadingIndicatorDepth back to 0!
+  for (const fn of listeners.webview.get('sharedbufferreceived') || []) {
+    await fn({
+      additionalData: JSON.stringify({ transferId: 't2', tabId: 1, byteLength: tab1Bytes.byteLength, fromAsyncOpen: true }),
+      getBuffer: () => tab1Bytes.buffer.slice(tab1Bytes.byteOffset, tab1Bytes.byteOffset + tab1Bytes.byteLength),
+    });
+  }
+  assert.equal(loadingIndicatorDepth, 0, 'L4-5: Paired fromAsyncOpen SharedBuffer must balance loading indicator to 0');
+
+  // 5. L4-8 & L4-7: Switching locale to en-US and zh-CN updates ALL close buttons, paper labels, ARIA, error codes, and print footer
+  nodesById.get('rs-locale-select').value = 'en-US';
+  nodesById.get('rs-locale-select').dispatchEvent({ type: 'change', target: { value: 'en-US' } });
+  assert.equal(nodesById.get('btn-lan-inactive-close').textContent, 'Close');
+  assert.equal(nodesById.get('btn-lan-active-collapse').textContent, 'Minimize');
+  assert.equal(nodesById.get('btn-print-cancel').textContent, 'Cancel');
+  assert.equal(closeIconBtn.getAttribute('aria-label'), 'Close dialog');
+  assert.equal(paperSel.querySelector('option[value="Letter"]').textContent, 'Letter (215.9 × 279.4 mm)');
+
+  // Encrypted error in en-US must be pure English (no Vietnamese)
+  shownErrors.length = 0;
+  sandbox.window.__RS_DESKTOP_ON_HOST_MESSAGE__({
+    type: 'event',
+    event: 'desktop-error',
+    payload: {
+      code: 'SPREADSHEET_FORMAT_ERROR',
+      message: 'Không đọc được nội dung bảng tính: workbook is password-protected',
+      details: { reason: 'encrypted' },
+    },
+  });
+  assert.equal(shownErrors.length, 1);
+  assert.ok(/password-protected/i.test(shownErrors[0]));
+  assert.equal(/Không đọc/.test(shownErrors[0]), false, 'en-US error must not leak Vietnamese');
+
+  // Switch to zh-CN and verify close buttons + encrypted error + PDF export footerTemplate
+  nodesById.get('rs-locale-select').value = 'zh-CN';
+  nodesById.get('rs-locale-select').dispatchEvent({ type: 'change', target: { value: 'zh-CN' } });
+  assert.equal(nodesById.get('btn-lan-inactive-close').textContent, '关闭');
+  assert.equal(nodesById.get('btn-lan-active-collapse').textContent, '收起');
+  assert.equal(nodesById.get('btn-print-cancel').textContent, '取消');
+  assert.equal(closeIconBtn.getAttribute('aria-label'), '关闭对话框');
+
+  shownErrors.length = 0;
+  sandbox.window.__RS_DESKTOP_ON_HOST_MESSAGE__({
+    type: 'event',
+    event: 'desktop-error',
+    payload: {
+      code: 'SPREADSHEET_FORMAT_ERROR',
+      message: 'Không đọc được: password-protected',
+      details: { reason: 'encrypted' },
+    },
+  });
+  assert.equal(shownErrors.length, 1);
+  assert.ok(/密码保护/.test(shownErrors[0]), `zh-CN encrypted error must be Chinese, got: ${shownErrors[0]}`);
+
+  // Trigger Export PDF in zh-CN and verify setup.footerTemplate === '第 &P / &N 页'
+  nodesById.get('btn-export-pdf').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 20));
+  const pdfRpc = rpcLog.find((r) => r.method === 'print.exportPdf');
+  assert.ok(pdfRpc, 'Expected print.exportPdf RPC');
+  assert.equal(pdfRpc.params.setup.footerTemplate, '第 &P / &N 页', 'L4-7: Desktop zh-CN PDF export must use Chinese footer');
+
+  // 6. L5-5: Share LAN (`#btn-lan-start`) gates on #rs-save-warning-dialog for existing .xlsx with unsupported content
+  const lanStartBtn = nodesById.get('btn-lan-start');
+  const setTab1Lossy = () => {
+    mockUnsupported = {
+      hasUnsupported: true,
+      protectedSheets: [],
+      externalFormulaCount: 0,
+      externalFormulaSheets: [],
+      controlCount: 2,
+      controlSheets: ['Sheet1'],
+      oleObjectCount: 1,
+      oleObjectSheets: ['Sheet1'],
+      unshiftedFormulaCount: 0,
+      unshiftedFormulaSheets: [],
+    };
+  };
+
+  // 6a. Cancel aborts LAN share (0 lan.start RPCs)
+  setTab1Lossy();
+  const lanCountBeforeCancel = rpcLog.filter((r) => r.method === 'lan.start').length;
+  lanStartBtn.dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(saveWarningDialog.open, true, 'L5-5: Share LAN must open save-warning dialog on lossy existing .xlsx');
+  nodesById.get('btn-save-warning-cancel').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(saveWarningDialog.open, false);
+  assert.equal(rpcLog.filter((r) => r.method === 'lan.start').length, lanCountBeforeCancel, 'L5-5: Cancel must abort lan.start');
+
+  // 6b. Save As cancelled by user aborts LAN share (file.saveAs called, 0 lan.start RPCs)
+  setTab1Lossy();
+  mockSaveAsSucceeds = false;
+  const saveAsBeforeAbort = rpcLog.filter((r) => r.method === 'file.saveAs').length;
+  lanStartBtn.dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(saveWarningDialog.open, true);
+  nodesById.get('btn-save-warning-save-as').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(rpcLog.filter((r) => r.method === 'file.saveAs').length, saveAsBeforeAbort + 1, 'L5-5: Save As choice must invoke file.saveAs');
+  assert.equal(rpcLog.filter((r) => r.method === 'lan.start').length, lanCountBeforeCancel, 'L5-5: Aborted Save As must abort lan.start');
+
+  // 6c. Save As succeeding proceeds to lan.start on the newly saved copy
+  setTab1Lossy();
+  mockSaveAsSucceeds = true;
+  lanStartBtn.dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(saveWarningDialog.open, true);
+  nodesById.get('btn-save-warning-save-as').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(rpcLog.filter((r) => r.method === 'file.saveAs').length, saveAsBeforeAbort + 2);
+  assert.equal(rpcLog.filter((r) => r.method === 'lan.start').length, lanCountBeforeCancel + 1, 'L5-5: Successful Save As must start LAN share');
+
+  // 6d. Continue clears unsupported warning and starts LAN share directly without Save As
+  setTab1Lossy();
+  const saveAsBeforeContinue = rpcLog.filter((r) => r.method === 'file.saveAs').length;
+  const lanBeforeContinue = rpcLog.filter((r) => r.method === 'lan.start').length;
+  lanStartBtn.dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(saveWarningDialog.open, true);
+  nodesById.get('btn-save-warning-continue').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(rpcLog.filter((r) => r.method === 'file.saveAs').length, saveAsBeforeContinue, 'L5-5: Continue must not call file.saveAs');
+  assert.equal(rpcLog.filter((r) => r.method === 'lan.start').length, lanBeforeContinue + 1, 'L5-5: Continue must start LAN share');
+  assert.equal(mockUnsupported.hasUnsupported, false, 'L5-5: Continue must clear acknowledged unsupported report');
 });

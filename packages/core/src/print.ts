@@ -84,6 +84,13 @@ export const DEFAULT_PRINT_MARGINS_MM: PrintMarginsMm = Object.freeze({
   footer: 7.62,
 });
 
+export function defaultPrintFooterTemplate(locale?: string): string {
+  const lc = String(locale ?? '').trim().toLowerCase();
+  if (lc.startsWith('zh')) return '第 &P / &N 页';
+  if (lc.startsWith('en')) return 'Page &P / &N';
+  return 'Trang &P / &N';
+}
+
 export const DEFAULT_PRINT_PAGE_SETUP: PrintPageSetup = Object.freeze({
   paperSize: 'A4',
   orientation: 'portrait',
@@ -408,6 +415,8 @@ export interface GeneratePrintHtmlOptions {
   readonly activeUiTheme?: 'light' | 'dark';
   /** Fixed print date string for deterministic unit tests (defaults to localized today). */
   readonly printDateText?: string;
+  /** Locale used for `<html lang="...">` and fallback default page footer when `footerTemplate` is omitted. */
+  readonly locale?: string;
 }
 
 function escapeHtml(text: string): string {
@@ -1349,7 +1358,13 @@ export function generatePrintDocumentHtml(
       workbookTitle: snapshot.workbookTitle,
       sheetName: snapshot.sheetName,
     });
-    const footerText = expandHeaderFooterTokens(setup.footerTemplate, {
+    const effectiveFooterTemplate =
+      options.locale &&
+      (setup.footerTemplate === undefined ||
+        setup.footerTemplate === DEFAULT_PRINT_PAGE_SETUP.footerTemplate)
+        ? defaultPrintFooterTemplate(options.locale)
+        : setup.footerTemplate;
+    const footerText = expandHeaderFooterTokens(effectiveFooterTemplate, {
       pageNumber: page.pageNumber,
       totalPages: page.totalPages,
       dateText,
@@ -1394,8 +1409,16 @@ export function generatePrintDocumentHtml(
     );
   });
 
+  const docLang = options.locale
+    ? options.locale.toLowerCase().startsWith('zh')
+      ? 'zh-CN'
+      : options.locale.toLowerCase().startsWith('en')
+        ? 'en-US'
+        : 'vi'
+    : 'vi';
+
   return (
-    `<!DOCTYPE html><html lang="vi" data-rs-print="light-only"><head><meta charset="utf-8">` +
+    `<!DOCTYPE html><html lang="${docLang}" data-rs-print="light-only"><head><meta charset="utf-8">` +
     `<title>${escapeHtml(snapshot.workbookTitle)} — ${escapeHtml(snapshot.sheetName)}</title>` +
     `<style>` +
     `@page{size:${paperWidthMm}mm ${paperHeightMm}mm;margin:0;}` +

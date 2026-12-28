@@ -20,6 +20,9 @@ declare namespace NodeJS {
 
   interface WritableStream {
     write(chunk: string | Uint8Array): boolean;
+    end(): this;
+    on(event: 'error', listener: (err: Error) => void): this;
+    destroy?(error?: Error): this;
   }
 
   interface Process {
@@ -63,6 +66,7 @@ declare module 'node:child_process' {
     readonly exitCode: number | null;
     readonly signalCode: NodeJS.Signals | null;
     readonly killed: boolean;
+    readonly stdin: NodeJS.WritableStream | null;
     readonly stdout: NodeJS.ReadableStream | null;
     readonly stderr: NodeJS.ReadableStream | null;
     kill(signal?: NodeJS.Signals | number): boolean;

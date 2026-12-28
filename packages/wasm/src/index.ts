@@ -211,6 +211,24 @@ let forwardEngineMethods: (engine: RawWorkbookEngine) => void;
 export interface WorkbookEngine
   extends Pick<RawWorkbookEngine, Extract<keyof RawWorkbookEngine, string>> {}
 
+function localTimezoneOffsetMinutes(): number {
+  const offset = -new Date().getTimezoneOffset();
+  return offset === 0 ? 0 : offset;
+}
+
+function applyInitialTimezoneAndClock(
+  raw: RawWorkbookEngine,
+  offsetMinutes: number,
+  nowMs: number,
+): void {
+  const ext = raw as unknown as {
+    set_timezone_offset_minutes?: (offset: number) => void;
+    set_clock_unix_ms?: (ms: number) => void;
+  };
+  ext.set_timezone_offset_minutes?.(offsetMinutes);
+  ext.set_clock_unix_ms?.(nowMs);
+}
+
 /**
  * Safe TypeScript facade over the Rust `#[wasm_bindgen] WorkbookEngine` instance providing
  * initialization guards, structured `WasmEngineError` diagnostics, automatic trap reset,
@@ -260,7 +278,9 @@ export class WorkbookEngine {
     const pkg = requireInitializedPkg();
     const gen = runtimeGeneration;
     try {
-      this.#inner = new pkg.WorkbookEngine(localeId);
+      const raw = new pkg.WorkbookEngine(localeId);
+      applyInitialTimezoneAndClock(raw, localTimezoneOffsetMinutes(), Date.now());
+      this.#inner = raw;
       this.#generation = gen;
     } catch (err) {
       throw handleWasmCallError(err);
@@ -299,7 +319,14 @@ export class WorkbookEngine {
    */
   static load_bytes(bytes: Uint8Array, recalculate = false): WorkbookEngine {
     assertValidWasmBytes(bytes, 'load_bytes');
-    return WorkbookEngine.#wrap((pkg) => pkg.WorkbookEngine.load_bytes(bytes, recalculate));
+    return WorkbookEngine.#wrap((pkg) => {
+      const raw = pkg.WorkbookEngine.load_bytes(bytes, false);
+      applyInitialTimezoneAndClock(raw, localTimezoneOffsetMinutes(), Date.now());
+      if (recalculate) {
+        raw.recalculate();
+      }
+      return raw;
+    });
   }
 
   /** Opens the workbook of a collaboration room from its answer to an empty state vector. */
@@ -310,9 +337,12 @@ export class WorkbookEngine {
     nowMs = Date.now(),
   ): WorkbookEngine {
     assertValidWasmBytes(delta, 'join_room');
-    return WorkbookEngine.#wrap((pkg) =>
-      pkg.WorkbookEngine.join_room(localeId, peerId, delta, nowMs),
-    );
+    return WorkbookEngine.#wrap((pkg) => {
+      const raw = pkg.WorkbookEngine.join_room(localeId, peerId, delta, nowMs);
+      // Canonical collaboration room timezone is UTC (0) so peers across timezones never diverge.
+      applyInitialTimezoneAndClock(raw, 0, nowMs);
+      return raw;
+    });
   }
 
   static #wrap(create: (pkg: ReturnType<typeof requireInitializedPkg>) => RawWorkbookEngine): WorkbookEngine {
@@ -643,6 +673,7 @@ export function initWasm(input?: WasmInitInput): Promise<WasmModuleBinding> {
     const binding: WasmModuleBinding = Object.freeze({
       WorkbookEngine,
       WorkbookLoadSession,
+      isStale: () => targetGen !== runtimeGeneration,
       get memory(): WebAssembly.Memory {
         return loadedMemory ?? out.memory;
       },
@@ -669,10 +700,12 @@ export function initWasm(input?: WasmInitInput): Promise<WasmModuleBinding> {
 export class WorkbookLoadSession implements WasmWorkbookLoadSessionInstance {
   #inner: RawWorkbookLoadSession | null;
   #generation: number;
+  #recalculate: boolean;
 
-  private constructor(raw: RawWorkbookLoadSession, generation: number) {
+  private constructor(raw: RawWorkbookLoadSession, generation: number, recalculate: boolean) {
     this.#inner = raw;
     this.#generation = generation;
+    this.#recalculate = recalculate;
   }
 
   static start(bytes: Uint8Array, recalculate = false): WorkbookLoadSession {
@@ -686,8 +719,8 @@ export class WorkbookLoadSession implements WasmWorkbookLoadSessionInstance {
     }
     const gen = runtimeGeneration;
     try {
-      const raw = pkg.WorkbookLoadSession.start(bytes, recalculate);
-      return new WorkbookLoadSession(raw, gen);
+      const raw = pkg.WorkbookLoadSession.start(bytes, false);
+      return new WorkbookLoadSession(raw, gen, recalculate);
     } catch (err) {
       throw handleWasmCallError(err);
     }
@@ -760,6 +793,10 @@ export class WorkbookLoadSession implements WasmWorkbookLoadSessionInstance {
     this.#inner = null;
     try {
       const rawEngine = live.finish();
+      applyInitialTimezoneAndClock(rawEngine, localTimezoneOffsetMinutes(), Date.now());
+      if (this.#recalculate) {
+        rawEngine.recalculate();
+      }
       return WorkbookEngine._fromRawForSession(rawEngine);
     } catch (err) {
       throw handleWasmCallError(err);

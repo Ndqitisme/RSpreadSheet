@@ -204,6 +204,10 @@ export class WorkbookEngine {
      */
     exit_local_filter_view(sheet: number): boolean;
     /**
+     * Returns the number of `<externalReference>` workbook links (`1..=N` valid `[n]` indices).
+     */
+    external_link_count(): number;
+    /**
      * Excel Fill Down (`Ctrl+D`): copies the top row of `[r1..=r2, c1..=c2]` down into all
      * remaining rows (or, when a single row `r1 == r2 > 0` is selected, copies from `r1 - 1` into
      * `r1`), shifting relative formula references cleanly in one atomic Undo + Collab step.
@@ -299,6 +303,10 @@ export class WorkbookEngine {
      */
     get_sheet_view_flags(sheet: number): string;
     /**
+     * Returns the active local timezone offset in minutes relative to UTC.
+     */
+    get_timezone_offset_minutes(): number;
+    /**
      * Changes the input cell so that the formula cell shows `goal` and returns the new input.
      * Without a solution nothing changes. Cells are `[row, col]`.
      */
@@ -393,8 +401,29 @@ export class WorkbookEngine {
      * Pastes cells that come from another program or workbook. `tsv` holds what would be typed into
      * them, `styles` one line per formatted cell as in [`Self::apply_styles`] and `merges` ranges,
      * both relative to the block. `origin` is the cell its formulas were written in.
+     *
+     * Any external workbook reference (`[n]Sheet!A1`) in `tsv` is rejected with
+     * `[WASM_INVALID_EXTERNAL_LINK]` because no cached values were provided; use
+     * [`Self::paste_cells_with_values`] to downgrade foreign external formulas to cached values.
      */
     paste_cells(sheet: number, target: Uint32Array | number[], origin: Uint32Array | number[], tsv: string, styles: string, merges: Uint32Array | number[], what: string, operation: string, skip_blanks: boolean, transpose: boolean, now_ms: number): Uint32Array;
+    /**
+     * Pastes cells copied or cut earlier from this same workbook (`isSameWorkbook === true`) when
+     * the internal clipboard was already consumed (e.g. second `Ctrl+V` after `Ctrl+X` + `Ctrl+V`).
+     *
+     * Preserves valid external workbook references (`1..=external_link_count`) as live formulas
+     * without downgrading or emitting a cross-workbook paste notice, while still rejecting
+     * out-of-range `[0]` / `[>N]` or non-numeric `[Book.xlsx]` external links with
+     * `[WASM_INVALID_EXTERNAL_LINK]`.
+     */
+    paste_cells_same_workbook(sheet: number, target: Uint32Array | number[], origin: Uint32Array | number[], tsv: string, styles: string, merges: Uint32Array | number[], what: string, operation: string, skip_blanks: boolean, transpose: boolean, now_ms: number): Uint32Array;
+    /**
+     * Pastes cells that come from another workbook along with a parallel `values_tsv` of their
+     * cached display values. Any formula in `tsv` referencing an external workbook (`[n]...`) is
+     * downgraded to its cached value from `values_tsv` instead of silently pointing to this
+     * workbook's `[n]` link, recording a notice retrievable via [`Self::take_last_paste_notice_json`].
+     */
+    paste_cells_with_values(sheet: number, target: Uint32Array | number[], origin: Uint32Array | number[], tsv: string, values_tsv: string, styles: string, merges: Uint32Array | number[], what: string, operation: string, skip_blanks: boolean, transpose: boolean, now_ms: number): Uint32Array;
     /**
      * Shows a new column width while the user is still dragging, without recording an edit.
      */
@@ -509,6 +538,12 @@ export class WorkbookEngine {
      * and incrementally recalculates the dirty DAG subgraph.
      */
     set_cell_input(sheet: number, row: number, col: number, input: string, now_ms: number): void;
+    /**
+     * Seeds the physical Unix epoch clock (in milliseconds) used by `NOW()`, `TODAY()`, and
+     * `TimePeriod` conditional formatting rules, recalculating any live/uncached volatile
+     * formulas while preserving file-cached `<v>` values loaded with `recalculate == false`.
+     */
+    set_clock_unix_ms(now_ms: number): void;
     set_col_width(sheet: number, col: number, px: number, now_ms: number): void;
     /**
      * Reassigns this engine's CRDT `peer_id` (e.g. upon receiving `SERVER_WELCOME` from `rspreadsheet-server`)
@@ -601,6 +636,16 @@ export class WorkbookEngine {
      */
     set_theme_tokens(dark_mode: boolean, cell_back: number, cell_text: number, grid_line: number): void;
     /**
+     * Configures the local timezone offset in minutes relative to UTC (positive east of UTC,
+     * matching JS `-new Date().getTimezoneOffset()`, e.g. `+420` for UTC+7, `-300` for EST,
+     * `-240` for EDT; clamped to `-720..=840`).
+     *
+     * Invalidates volatile conditional formatting caches (`TimePeriod`), and if any live
+     * (non-file-cached) volatile formulas (`NOW()`, `TODAY()`) exist, recalculates them
+     * immediately so displayed results reflect the new timezone.
+     */
+    set_timezone_offset_minutes(offset_minutes: number): void;
+    /**
      * Number of worksheets currently in the workbook.
      */
     sheet_count(): number;
@@ -654,9 +699,19 @@ export class WorkbookEngine {
      */
     split_text(sheet: number, source: Uint32Array | number[], delimiters: string, merge: boolean, quote: string | null | undefined, breaks: Uint32Array | number[] | null | undefined, formats: string[], target: Uint32Array | number[], now_ms: number): void;
     /**
+     * Returns the number of formula cells currently flagged as stale because their external
+     * workbook cache entry was missing from `xl/externalLinks/externalLink*.xml`.
+     */
+    stale_external_formula_count(): number;
+    /**
      * Total number of built-in Excel & Excel 365 functions supported by `rspreadsheet-calc` (`313`).
      */
     static supported_function_count(): number;
+    /**
+     * Returns and clears the latest cross-workbook paste notice JSON (`""` if none, or
+     * `{"code":"EXTERNAL_FORMULA_PASTED_AS_VALUES","count":N}`).
+     */
+    take_last_paste_notice_json(): string;
     /**
      * Trims leading/trailing whitespace and collapses internal horizontal spaces on text cells
      * in `[r1..=r2, c1..=c2]` (skipping formulas & non-text cells). Atomic 1-step Undo + Collab.
@@ -675,7 +730,8 @@ export class WorkbookEngine {
     unmerge(sheet: number, range: Uint32Array | number[], now_ms: number): boolean;
     /**
      * Returns a JSON summary of unsupported `.xlsx` content detected when this workbook was
-     * opened (`sheetProtection`, external workbook formulas, `<controls>`, `<oleObjects>`).
+     * opened (`<controls>`, `<oleObjects>`) plus any unparseable formulas whose references could
+     * not be shifted after structural edits (`unshiftedFormulaCount`, `unshiftedFormulaSheets`).
      */
     unsupported_content_json(): string;
     /**
@@ -792,6 +848,7 @@ export interface InitOutput {
     readonly workbookengine_end_edit_group: (a: number) => void;
     readonly workbookengine_ensure_grid: (a: number, b: number, c: number, d: number) => void;
     readonly workbookengine_exit_local_filter_view: (a: number, b: number) => number;
+    readonly workbookengine_external_link_count: (a: number) => number;
     readonly workbookengine_fill_down: (a: number, b: number, c: number, d: number, e: number, f: number) => number;
     readonly workbookengine_fill_down_end: (a: number, b: number, c: number, d: number) => number;
     readonly workbookengine_fill_range: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number];
@@ -809,6 +866,7 @@ export interface InitOutput {
     readonly workbookengine_get_media_mime: (a: number, b: number) => [number, number];
     readonly workbookengine_get_sheet_drawings_json: (a: number, b: number) => [number, number];
     readonly workbookengine_get_sheet_view_flags: (a: number, b: number) => [number, number];
+    readonly workbookengine_get_timezone_offset_minutes: (a: number) => number;
     readonly workbookengine_goal_seek: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
     readonly workbookengine_has_uncached_formulas: (a: number) => number;
     readonly workbookengine_hyperlink_at: (a: number, b: number, c: number, d: number) => [number, number];
@@ -831,6 +889,8 @@ export interface InitOutput {
     readonly workbookengine_parse_number: (a: number, b: number, c: number) => [number, number];
     readonly workbookengine_paste: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => [number, number, number, number];
     readonly workbookengine_paste_cells: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number, q: number, r: number, s: number) => [number, number, number, number];
+    readonly workbookengine_paste_cells_same_workbook: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number, q: number, r: number, s: number) => [number, number, number, number];
+    readonly workbookengine_paste_cells_with_values: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number, q: number, r: number, s: number, t: number, u: number) => [number, number, number, number];
     readonly workbookengine_preview_col_width: (a: number, b: number, c: number, d: number) => void;
     readonly workbookengine_preview_row_height: (a: number, b: number, c: number, d: number) => void;
     readonly workbookengine_randomize_range: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
@@ -857,6 +917,7 @@ export interface InitOutput {
     readonly workbookengine_set_axis_size: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
     readonly workbookengine_set_cell_coord_tags: (a: number, b: number) => void;
     readonly workbookengine_set_cell_input: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
+    readonly workbookengine_set_clock_unix_ms: (a: number, b: number) => void;
     readonly workbookengine_set_col_width: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly workbookengine_set_collab_peer_id: (a: number, b: number) => void;
     readonly workbookengine_set_comment: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number];
@@ -879,6 +940,7 @@ export interface InitOutput {
     readonly workbookengine_set_sheet_tab_color: (a: number, b: number, c: number, d: number) => [number, number];
     readonly workbookengine_set_table_mode: (a: number, b: number) => void;
     readonly workbookengine_set_theme_tokens: (a: number, b: number, c: number, d: number, e: number) => void;
+    readonly workbookengine_set_timezone_offset_minutes: (a: number, b: number) => void;
     readonly workbookengine_sheet_count: (a: number) => number;
     readonly workbookengine_sheet_hidden_flags: (a: number) => [number, number];
     readonly workbookengine_sheet_ids: (a: number) => [number, number];
@@ -890,7 +952,9 @@ export interface InitOutput {
     readonly workbookengine_sort_texts: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
     readonly workbookengine_split_preview: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number) => [number, number];
     readonly workbookengine_split_text: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number) => [number, number];
+    readonly workbookengine_stale_external_formula_count: (a: number) => number;
     readonly workbookengine_supported_function_count: () => number;
+    readonly workbookengine_take_last_paste_notice_json: (a: number) => [number, number];
     readonly workbookengine_trim_whitespace: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
     readonly workbookengine_undo: (a: number, b: number) => number;
     readonly workbookengine_unmerge: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];

@@ -80,6 +80,7 @@ import {
 } from './input-controller.js';
 import {
   DEFAULT_PRINT_PAGE_SETUP,
+  defaultPrintFooterTemplate,
   generatePrintDocumentHtml,
   paginateSheetForPrint,
   printVectorHtmlInIframe,
@@ -93,6 +94,7 @@ import {
   SWATCH_COLORS_TEXT,
   buildSpreadsheetShadowCss,
   extractFormulaFunctionPrefix,
+  formatSheetNameList,
   formatUnsupportedContentItems,
   getChromeMessages,
   getFormulaParameterHint,
@@ -153,6 +155,7 @@ export class RSpreadsheetController {
   private _mode: GridDisplayMode;
   private _locale: SupportedLocaleId;
   private _printSetup: PrintPageSetup = { ...DEFAULT_PRINT_PAGE_SETUP };
+  private hasCustomFooterTemplate = false;
 
   private collabSession: SyncAdapterSession | null = null;
   private collabUnsub: (() => void) | null = null;
@@ -175,6 +178,10 @@ export class RSpreadsheetController {
 
   constructor(options: RSpreadsheetControllerOptions = {}) {
     this._locale = options.locale ?? 'vi-VN';
+    this._printSetup = {
+      ...DEFAULT_PRINT_PAGE_SETUP,
+      footerTemplate: defaultPrintFooterTemplate(this._locale),
+    };
     const isViewer = Boolean(options.viewer) || options.mode === 'viewer';
     this._mode = options.mode === 'table' ? 'table' : 'sheet';
     this._themePref = options.theme ?? 'light';
@@ -369,11 +376,20 @@ export class RSpreadsheetController {
 
   setLocale(localeId: SupportedLocaleId): void {
     this._locale = localeId;
+    if (!this.hasCustomFooterTemplate) {
+      this._printSetup = {
+        ...this._printSetup,
+        footerTemplate: defaultPrintFooterTemplate(this._locale),
+      };
+    }
     this._backend.setLocale(localeId);
     this.onUiInvalidate?.();
   }
 
   updatePrintSetup(patch: Partial<PrintPageSetup>): PrintPageSetup {
+    if (patch.footerTemplate !== undefined) {
+      this.hasCustomFooterTemplate = true;
+    }
     this._printSetup = {
       ...this._printSetup,
       ...patch,
@@ -394,6 +410,7 @@ export class RSpreadsheetController {
       : this._printSetup;
     return generatePrintDocumentHtml(snap, effectiveSetup, {
       activeUiTheme: this.effectiveThemeMode,
+      locale: this._locale,
     });
   }
 
@@ -546,9 +563,15 @@ export class RSpreadsheetController {
     const unsub = session.subscribe({
       onStateChange: (state) => {
         this._syncState = state;
-        if (state === 'disconnected') {
+        if (state === 'disconnected' || state === 'error') {
           this._activePeers = [];
           this._backend.setPeerPresences([]);
+          if (joined) {
+            joined = false;
+            sentSv = new Uint8Array(0);
+            outbox.length = 0;
+            this._backend.collabLeave();
+          }
           this.onOverlayInvalidate?.();
         } else if (state === 'reconnecting' && joined) {
           session.updateLocalStateVector?.(this._backend.collabStateVector());
@@ -770,6 +793,8 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   private nameBoxEl: HTMLInputElement | null = null;
   private lastAddressLabel = 'A1';
   private formulaInputEl: HTMLTextAreaElement | null = null;
+  private formulaStatusBadgeEl: HTMLSpanElement | null = null;
+  private lastKnownUnshiftedFormulaCount = 0;
   private autocompleteEl: HTMLDivElement | null = null;
   private paramHintEl: HTMLDivElement | null = null;
   private formulaRefsBarEl: HTMLDivElement | null = null;
@@ -854,6 +879,9 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   private pendingTabRefreshAfterRename = false;
   private chromeSyncQueued = false;
   private handlingFallbackCopy = false;
+  private loadBytesGeneration = 0;
+  private loadBytesIndicatorActive = false;
+  private activeSaveWarningCancel: (() => void) | null = null;
   /** Toolbar controls that change the workbook; disabled while read-only. */
   private readonly editControls: (HTMLButtonElement | HTMLSelectElement)[] = [];
 
@@ -882,6 +910,11 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         this.reportUiError('collab', err, fallbackKey);
       },
       onSheetChange: (ev) => {
+        if (ev.kind === 'load') {
+          this.lastKnownUnshiftedFormulaCount = this.getUnsupportedContent().unshiftedFormulaCount;
+        } else if (ev.kind === 'rename' || ev.kind === 'delete') {
+          this.checkUnshiftedFormulaIncrease();
+        }
         if (this.errorBannerSource === 'data') {
           this.dismissErrorBanner();
         }
@@ -915,6 +948,14 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     if (edit.kind !== 'remote-delta' && this.errorBannerSource === 'data') {
       this.dismissErrorBanner();
     }
+    if (
+      edit.kind === 'structure' ||
+      edit.kind === 'sheet' ||
+      edit.kind === 'undo' ||
+      edit.kind === 'redo'
+    ) {
+      this.checkUnshiftedFormulaIncrease();
+    }
     if (typeof CustomEvent !== 'undefined') {
       const { kind, sheetIndex, row, col } = edit;
       const snapshot =
@@ -938,6 +979,20 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     });
   }
 
+  private checkUnshiftedFormulaIncrease(): void {
+    const report = this.getUnsupportedContent();
+    if (report.unshiftedFormulaCount > this.lastKnownUnshiftedFormulaCount) {
+      const added = report.unshiftedFormulaCount - this.lastKnownUnshiftedFormulaCount;
+      this.lastKnownUnshiftedFormulaCount = report.unshiftedFormulaCount;
+      const msg = this.controller.messages.unshiftedFormulaNotice
+        .replace('{0}', String(added))
+        .replace('{1}', formatSheetNameList(report.unshiftedFormulaSheets));
+      this.showErrorMessage(msg);
+    } else {
+      this.lastKnownUnshiftedFormulaCount = report.unshiftedFormulaCount;
+    }
+  }
+
   private refreshFormulaBar(activeCell?: CellCoord | null): void {
     if (!this.formulaInputEl || this.inputController?.isEditing) return;
     this.clearFormulaAssist();
@@ -946,11 +1001,43 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       activeCell !== undefined ? activeCell : (this.inputController?.currentActiveCell ?? null);
     if (!ac) {
       this.formulaInputEl.value = '';
+      if (this.formulaStatusBadgeEl) {
+        this.formulaStatusBadgeEl.hidden = true;
+        this.formulaStatusBadgeEl.textContent = '';
+        this.formulaStatusBadgeEl.title = '';
+        delete this.formulaStatusBadgeEl.dataset['kind'];
+      }
       return;
     }
     const sheet = this.backend.getActiveSheetIndex();
     const snap = this.backend.getCellSnapshot(sheet, ac.row, ac.col);
     this.formulaInputEl.value = snap.formula ?? snap.editText;
+    if (this.formulaStatusBadgeEl) {
+      const m = this.controller.messages;
+      let text = '';
+      let kind = '';
+      if (snap.unshiftedFormula) {
+        text = m.unshiftedFormulaHint;
+        kind = 'unshifted';
+      } else if (snap.staleExternalFormula) {
+        text = m.staleExternalFormulaHint;
+        kind = 'stale-external';
+      } else if (snap.unparseableFormula) {
+        text = m.unparseableFormulaHint;
+        kind = 'unparseable';
+      }
+      if (text) {
+        this.formulaStatusBadgeEl.textContent = text;
+        this.formulaStatusBadgeEl.title = text;
+        this.formulaStatusBadgeEl.dataset['kind'] = kind;
+        this.formulaStatusBadgeEl.hidden = false;
+      } else {
+        this.formulaStatusBadgeEl.hidden = true;
+        this.formulaStatusBadgeEl.textContent = '';
+        this.formulaStatusBadgeEl.title = '';
+        delete this.formulaStatusBadgeEl.dataset['kind'];
+      }
+    }
   }
 
   private get readOnly(): boolean {
@@ -1097,6 +1184,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       clearTimeout(this.noticeTimer);
       this.noticeTimer = null;
     }
+    this.loadBytesIndicatorActive = false;
     this.endLoadingIndicator(true);
     this.noticeEl?.remove();
     this.noticeEl = null;
@@ -1289,18 +1377,30 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   }
 
   async loadBytes(bytes: Uint8Array, recalculate = false): Promise<void> {
+    const loadGen = ++this.loadBytesGeneration;
     if (this.inputController?.isEditing) {
       this.inputController.cancelEdit();
     }
-    this.beginLoadingIndicator();
+    if (!this.loadBytesIndicatorActive) {
+      this.loadBytesIndicatorActive = true;
+      this.beginLoadingIndicator();
+    }
     try {
       await this.backend.loadBytes(bytes, recalculate, {
         onProgress: (info) => {
-          this.updateLoadingProgress(info.progress, info.phase);
+          if (loadGen === this.loadBytesGeneration) {
+            this.updateLoadingProgress(info.progress, info.phase);
+          }
         },
       });
     } finally {
-      this.endLoadingIndicator();
+      if (loadGen === this.loadBytesGeneration && this.loadBytesIndicatorActive) {
+        this.loadBytesIndicatorActive = false;
+        this.endLoadingIndicator();
+      }
+    }
+    if (loadGen !== this.loadBytesGeneration) {
+      return;
     }
     this.hoveredCell = null;
     this.hoveredLink = null;
@@ -1328,6 +1428,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   /** Clears the recorded unsupported-content warning after an overwrite save completes. */
   clearUnsupportedContent(): void {
     this.backend.clearUnsupportedContent?.();
+    this.lastKnownUnshiftedFormulaCount = 0;
   }
 
   /**
@@ -1350,10 +1451,17 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     const format = options?.format ?? 'xlsx';
     const showSaveAs = options?.showSaveAs ?? true;
     if (!options?.skipEvent) {
+      type SaveWarningResponse = 'continue' | 'save-as' | 'cancel' | 'prompt';
       let prevented = false;
+      let asyncResponse: PromiseLike<SaveWarningResponse> | SaveWarningResponse | null = null;
+      const respondWith = (
+        decision: SaveWarningResponse | PromiseLike<SaveWarningResponse>,
+      ): void => {
+        asyncResponse = decision;
+      };
       try {
         const ev = new CustomEvent('rs-save-warning', {
-          detail: { report, format },
+          detail: { report, format, respondWith },
           bubbles: true,
           composed: true,
           cancelable: true,
@@ -1362,6 +1470,34 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         prevented = !notCanceled || ev.defaultPrevented;
       } catch {
         prevented = false;
+      }
+      const hostDecision = asyncResponse as
+        | PromiseLike<SaveWarningResponse>
+        | SaveWarningResponse
+        | null;
+      if (hostDecision !== null) {
+        this.activeSaveWarningCancel?.();
+        let cancelPending: (() => void) | null = null;
+        const cancelPromise = new Promise<'cancel'>((resolve) => {
+          cancelPending = () => resolve('cancel');
+        });
+        this.activeSaveWarningCancel = cancelPending;
+        try {
+          const resolved = await Promise.race([Promise.resolve(hostDecision), cancelPromise]);
+          if (resolved === 'prompt') {
+            return this.showSaveWarningDialog(report, { showSaveAs });
+          }
+          if (resolved === 'continue' || resolved === 'save-as') {
+            return resolved;
+          }
+          return 'cancel';
+        } catch {
+          return 'cancel';
+        } finally {
+          if (this.activeSaveWarningCancel === cancelPending) {
+            this.activeSaveWarningCancel = null;
+          }
+        }
       }
       if (prevented) {
         return 'cancel';
@@ -1384,13 +1520,20 @@ export class RSpreadsheetElement extends SafeHTMLElement {
 
     return new Promise((resolve) => {
       let settled = false;
+      const cancelSelf = (): void => finish('cancel');
       const finish = (choice: 'continue' | 'save-as' | 'cancel'): void => {
         if (settled) return;
         settled = true;
+        if (this.activeSaveWarningCancel === cancelSelf) {
+          this.activeSaveWarningCancel = null;
+        }
         scrim.remove();
-        this.mirrorEl?.focus({ preventScroll: true });
+        if (this.isConnected) {
+          this.mirrorEl?.focus({ preventScroll: true });
+        }
         resolve(choice);
       };
+      this.activeSaveWarningCancel = cancelSelf;
 
       const scrim = document.createElement('div');
       scrim.className = 'rs-modal-scrim';
@@ -1621,6 +1764,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         }
       } else if (e.key === 'Escape') {
         e.preventDefault();
+        e.stopPropagation();
         nameBox.value = this.lastAddressLabel;
         this.mirrorEl?.focus({ preventScroll: true });
       }
@@ -1720,7 +1864,13 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     formulaRefsBar.hidden = true;
     this.formulaRefsBarEl = formulaRefsBar;
 
-    formulaBar.append(nameBox, fxBadge, formulaWrap, formulaResizer, formulaRefsBar);
+    const formulaStatusBadge = document.createElement('span');
+    formulaStatusBadge.className = 'rs-formula-status-badge';
+    formulaStatusBadge.setAttribute('role', 'status');
+    formulaStatusBadge.hidden = true;
+    this.formulaStatusBadgeEl = formulaStatusBadge;
+
+    formulaBar.append(nameBox, fxBadge, formulaWrap, formulaStatusBadge, formulaResizer, formulaRefsBar);
     root.appendChild(formulaBar);
 
     // 2b. Subtle Local Filter View Active Indicator Bar
@@ -2023,6 +2173,24 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         },
         onClipboardWrite: (payload) => {
           this.writeClipboardPayload(payload);
+        },
+        onPasteNotice: (notice) => {
+          if (notice.code === 'EXTERNAL_FORMULA_PASTED_AS_VALUES' && notice.count > 0) {
+            const text = this.controller.messages.externalFormulaPastedAsValuesNotice.replace(
+              '{0}',
+              String(notice.count),
+            );
+            this.showErrorMessage(text);
+          }
+          if (typeof CustomEvent !== 'undefined') {
+            this.dispatchEvent(
+              new CustomEvent('rs-paste-notice', {
+                detail: notice,
+                bubbles: true,
+                composed: true,
+              }),
+            );
+          }
         },
         onRequestFind: (replaceMode) => this.showFindReplaceBar(replaceMode),
         onRequestPrint: () => this.requestPrint(),
@@ -2346,6 +2514,15 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       return this.controller.messages.decompressionLimitError.replace('{0}', maxMib);
     }
 
+    if (codeStr === 'WASM_INVALID_EXTERNAL_LINK') {
+      const idxMatch = /\[(\d+)\]/.exec(rawText);
+      const linkIdx = idxMatch?.[1] ?? '?';
+      const avail = String(this.backend.getExternalLinkCount?.() ?? 0);
+      return this.controller.messages.invalidExternalLinkError
+        .replace('{0}', linkIdx)
+        .replace('{1}', avail);
+    }
+
     const detail = rawText ? this.localizeEngineMessage(rawText) : '';
     if (!detail) {
       return fallbackGuidance;
@@ -2355,8 +2532,152 @@ export class RSpreadsheetElement extends SafeHTMLElement {
 
   /** Engine messages read `[CODE] Vietnamese / English`, and WorkbookError details may be English. */
   private localizeEngineMessage(message: string): string {
-    const parts = /^\[[A-Z_]+\] (.+?) \/ (.+)$/s.exec(message);
-    let chosen = parts ? (this.isVietnamese ? parts[1]! : parts[2]!) : message;
+    const parts = /^\[([A-Z0-9_]+)\] (.+?) \/ (.+)$/s.exec(message);
+    const code = parts?.[1] ?? '';
+    const viPart = parts?.[2] ?? message;
+    const enPart = parts?.[3] ?? message;
+
+    const translateWorkbookDetailsZh = (text: string): string =>
+      text
+        .replace(
+          /worksheet name contains forbidden character ('[^']*'|"[^"]*"|\S+)/gi,
+          '工作表名称包含非法字符 $1',
+        )
+        .replace(/worksheet name cannot be empty/gi, '工作表名称不能为空')
+        .replace(
+          /worksheet name length \((\d+) UTF-16 units\) exceeds maximum of (\d+)/gi,
+          '工作表名称长度为 $1 个字符，超过最大限制 $2 个字符',
+        )
+        .replace(
+          /worksheet name cannot start or end with an apostrophe/gi,
+          "工作表名称不能以单引号 (') 开头或结尾",
+        )
+        .replace(/duplicate worksheet name:\s*("[^"]*"|'[^']*'|\S+)/gi, '工作表名称重复：$1')
+        .replace(/cannot remove the last visible worksheet/gi, '无法删除最后一个可见工作表')
+        .replace(
+          /workbook exceeded maximum capacity of 65,536 worksheets/gi,
+          '工作簿已超过 65,536 个工作表的上限',
+        )
+        .replace(/worksheet SheetId\((\d+)\) not found/gi, '未找到工作表 #$1')
+        .replace(/workbook is password-protected.*$/gi, '工作簿受密码保护，请先在 Excel 中取消加密')
+        .replace(/invalid zip archive|corrupt.*zip|end of central directory/gi, '压缩包已损坏或不是有效的 Excel 文件')
+        .replace(/empty input/gi, '文件内容为空');
+
+    if (this.isChinese && code) {
+      switch (code) {
+        case 'WASM_EMPTY_INPUT':
+          return '输入文件为空（0 字节），请选择有效的 .xlsx 或 .csv 文件。';
+        case 'WASM_INPUT_TOO_LARGE': {
+          const m = /\((\d+)\s*bytes?\).*\((\d+)\s*bytes?\)/i.exec(enPart);
+          if (m) {
+            const actualMib = (Number(m[1]) / (1024 * 1024)).toFixed(1);
+            const maxMib = String(Math.max(1, Math.round(Number(m[2]) / (1024 * 1024))));
+            return `文件过大（${actualMib} MiB），超出最大安全限制（${maxMib} MiB）。请拆分工作簿或删除未使用的工作表/行后重试。`;
+          }
+          return '文件过大，超出安全内存上限（128 MiB）。请拆分工作簿后重试。';
+        }
+        case 'WASM_DECOMPRESSION_LIMIT': {
+          const m = /\((\d+)\s*MiB\)/i.exec(enPart);
+          const maxMib = m?.[1] ?? '1536';
+          return `解压后的数据超出安全上限（${maxMib} MiB）。请拆分工作簿或删除未使用的工作表/空行后重新打开。`;
+        }
+        case 'WASM_LEGACY_XLS':
+          return '检测到旧版 Excel .xls 文件（OLE2 BIFF8），需要通过旧版 .xls 转换模块加载。';
+        case 'WASM_ENCRYPTED':
+          return '工作簿受密码保护或已加密，请先在 Excel 中取消密码保护后再打开。';
+        case 'WASM_SHEET_OUT_OF_RANGE': {
+          const m = /Sheet index (\d+) is out of range \(0\.\.(\d+)\)/i.exec(enPart);
+          return m
+            ? `工作表索引 ${m[1]} 超出有效范围（0..${m[2]}）。`
+            : '工作表索引超出有效范围。';
+        }
+        case 'WASM_CELL_OUT_OF_BOUNDS': {
+          const m = /Cell \((\d+),\s*(\d+)\)/i.exec(enPart);
+          return m
+            ? `单元格坐标（${m[1]}, ${m[2]}）超出 Excel 网格上限（1,048,576 行 × 16,384 列）。`
+            : '单元格坐标或区域超出 Excel 网格上限（1,048,576 行 × 16,384 列）。';
+        }
+        case 'WASM_SORT_MERGED_CELLS':
+          return '排序区域中的合并单元格大小不一致；请先取消合并后再重新排序。';
+        case 'WASM_MERGED_CELLS':
+          return '所选区域包含合并单元格；请先取消合并后再重试。';
+        case 'WASM_FILTER_COUNT':
+          return '请输入大于或等于 1 的数量。';
+        case 'WASM_TOO_MANY_GROUPS':
+          return '分组列产生的分类汇总过多。请先按此列排序，然后重新执行命令。';
+        case 'WASM_FILTER_VALUE':
+          return '请输入有效的数字或日期以筛选此列。';
+        case 'WASM_INVALID_RULE_VALUE': {
+          const m = /[“"]([^”"]+)[”"]/.exec(enPart);
+          return m
+            ? `值“${m[1]}”无效；请输入数字、日期或以 = 开头的公式。`
+            : '输入的值无效；请输入数字、日期或以 = 开头的公式。';
+        }
+        case 'WASM_LIST_ITEM_COMMA': {
+          const m = /[“"]([^”"]+)[”"]/.exec(enPart);
+          return m
+            ? `列表项“${m[1]}”包含逗号；请先将列表输入到单元格中，再引用该单元格区域作为来源。`
+            : '列表项包含逗号；请先将列表输入到单元格中，再引用该区域作为来源。';
+        }
+        case 'WASM_LIST_TOO_LONG':
+          return '下拉列表超过 255 个字符上限；请先将列表输入到单元格中，再选择该区域作为来源。';
+        case 'WASM_INVALID_NAME': {
+          const m = /[“"]([^”"]+)[”"]/.exec(enPart);
+          return m
+            ? `名称“${m[1]}”无效；名称必须以字母开头，仅可使用字母、数字、下划线或点号，且不能与单元格地址冲突。`
+            : '名称无效；名称必须以字母开头，仅可使用字母、数字、下划线或点号，且不能与单元格地址冲突。';
+        }
+        case 'WASM_INVALID_RULE': {
+          const m = /\((.+)\)\.?$/.exec(enPart);
+          return m ? `规则配置无效（${translateWorkbookDetailsZh(m[1]!)}）。` : '规则配置无效。';
+        }
+        case 'WASM_LAST_VISIBLE_SHEET':
+          return '工作簿至少需要保留一个可见工作表；请先取消隐藏其他工作表，再隐藏当前工作表。';
+        case 'WASM_PASTE_DOES_NOT_FIT':
+          return '粘贴区域超出工作表最后一行或最后一列；请选择其他起始单元格后重新粘贴。';
+        case 'WASM_CUT_CELLS_GONE':
+          return '已剪切的单元格已不存在于工作簿中；请重新剪切后再粘贴。';
+        case 'WASM_SERIES_START':
+          return '所选区域的第一个单元格必须包含数字或日期；请先输入起始值，再执行序列填充。';
+        case 'WASM_SERIES_STOP':
+          return '所选区域未指定终止边界；请输入与步长方向一致的终止值后重试。';
+        case 'WASM_SERIES_NUMBER':
+          return '步长和终止值必须为数字或日期；请修改后重新填充序列。';
+        case 'WASM_FORMULA_ERROR': {
+          const m = /at byte (\d+):\s*(.+?)\.?$/i.exec(enPart);
+          return m ? `公式语法错误（位置 ${m[1]}）：${m[2]}。` : '公式语法错误，请检查括号与参数分隔符。';
+        }
+        case 'WASM_INVALID_EXTERNAL_LINK': {
+          const mNone = /reference \[(\d+)\] is not allowed/i.exec(enPart);
+          if (mNone) {
+            return `当前工作簿不包含任何外部工作簿链接，无法引用 [${mNone[1]}]。`;
+          }
+          const mRange = /link \[(\d+)\].*1\.\.=(\d+)/i.exec(enPart);
+          if (mRange) {
+            return `外部工作簿链接 [${mRange[1]}] 不存在（有效范围：1 至 ${mRange[2]}）。`;
+          }
+          return '引用的外部工作簿链接索引无效。';
+        }
+        case 'WASM_IO_ERROR': {
+          const m = /Spreadsheet I\/O error \((.+)\)\.?$/i.exec(enPart);
+          const inner = m?.[1] ? translateWorkbookDetailsZh(m[1]) : '';
+          return inner && !/[A-Za-z]{4,}/.test(inner)
+            ? `读写表格文件失败（${inner}）。`
+            : '无法读取或写入表格文件，请确认文件未损坏且格式有效。';
+        }
+        case 'WASM_WORKBOOK_ERROR': {
+          const m = /Workbook constraint error \((.+)\)\.?$/i.exec(enPart);
+          const inner = m?.[1] ? translateWorkbookDetailsZh(m[1]) : '';
+          return inner ? `工作表操作受限：${inner}。` : '工作表操作不符合工作簿约束。';
+        }
+        case 'WASM_COLLAB_ERROR':
+          return '协作数据同步失败，请重新连接房间后重试。';
+        default:
+          return translateWorkbookDetailsZh(enPart);
+      }
+    }
+
+    let chosen = parts ? (this.isVietnamese ? viPart : enPart) : message;
     if (this.isVietnamese) {
       chosen = chosen
         .replace(
@@ -2381,32 +2702,11 @@ export class RSpreadsheetElement extends SafeHTMLElement {
           /workbook exceeded maximum capacity of 65,536 worksheets/gi,
           'bảng tính đã vượt giới hạn tối đa 65.536 trang tính',
         )
-        .replace(/worksheet SheetId\((\d+)\) not found/gi, 'không tìm thấy trang tính #$1');
+        .replace(/worksheet SheetId\((\d+)\) not found/gi, 'không tìm thấy trang tính #$1')
+        .replace(/\b(\d[\d,.]*) hàng\b/gi, '$1 dòng')
+        .replace(/vượt quá hàng hoặc cột/gi, 'vượt quá dòng hoặc cột');
     } else if (this.isChinese) {
-      chosen = chosen
-        .replace(
-          /worksheet name contains forbidden character ('[^']*'|"[^"]*"|\S+)/gi,
-          '工作表名称包含非法字符 $1',
-        )
-        .replace(/worksheet name cannot be empty/gi, '工作表名称不能为空')
-        .replace(
-          /worksheet name length \((\d+) UTF-16 units\) exceeds maximum of (\d+)/gi,
-          '工作表名称长度为 $1 个字符，超过最大限制 $2 个字符',
-        )
-        .replace(
-          /worksheet name cannot start or end with an apostrophe/gi,
-          "工作表名称不能以单引号 (') 开头或结尾",
-        )
-        .replace(/duplicate worksheet name:\s*("[^"]*"|'[^']*'|\S+)/gi, '工作表名称重复：$1')
-        .replace(
-          /cannot remove the last visible worksheet/gi,
-          '无法删除最后一个可见工作表',
-        )
-        .replace(
-          /workbook exceeded maximum capacity of 65,536 worksheets/gi,
-          '工作簿已超过 65,536 个工作表的上限',
-        )
-        .replace(/worksheet SheetId\((\d+)\) not found/gi, '未找到工作表 #$1');
+      chosen = translateWorkbookDetailsZh(chosen);
     }
     return chosen;
   }
@@ -2693,6 +2993,17 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       });
       this.resizeObserver.observe(this.canvasStageEl);
     }
+
+    const onWindowFocus = (): void => {
+      const before = this.backend.getTimezoneOffsetMinutes?.();
+      this.backend.syncTimezoneOffset?.(Date.now());
+      const after = this.backend.getTimezoneOffsetMinutes?.();
+      if (before !== undefined && after !== undefined && before !== after) {
+        this.renderer?.invalidate();
+      }
+    };
+    window.addEventListener('focus', onWindowFocus);
+    this.cleanupFns.push(() => window.removeEventListener('focus', onWindowFocus));
 
     if (typeof window.matchMedia === 'function') {
       this.darkMediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
@@ -3551,6 +3862,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         this.mirrorEl?.focus({ preventScroll: true });
       } else if (e.key === 'Escape') {
         e.preventDefault();
+        e.stopPropagation();
         finish(false);
         this.mirrorEl?.focus({ preventScroll: true });
       }
@@ -4241,6 +4553,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
 
     if (e.key === 'Escape') {
       e.preventDefault();
+      e.stopPropagation();
       this.hideAutocomplete();
       this.inputController?.cancelEdit();
       this.mirrorEl?.focus({ preventScroll: true });
@@ -4252,6 +4565,9 @@ export class RSpreadsheetElement extends SafeHTMLElement {
    * -------------------------------------------------------------------------- */
 
   private closeFloatingMenus(restoreFocus = false): void {
+    const cancelWarning = this.activeSaveWarningCancel;
+    this.activeSaveWarningCancel = null;
+    cancelWarning?.();
     if (this.overlayLayerEl) {
       this.overlayLayerEl.innerHTML = '';
     }
@@ -5508,6 +5824,14 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       syncViewState: () => {
         element.syncFilterViewBar();
         element.renderer?.invalidate();
+        if (typeof CustomEvent !== 'undefined') {
+          element.dispatchEvent(
+            new CustomEvent('rs-view-change', {
+              detail: { sheetIndex: element.backend.getActiveSheetIndex() },
+              bubbles: true,
+            }),
+          );
+        }
       },
     };
   }

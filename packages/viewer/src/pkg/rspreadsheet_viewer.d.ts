@@ -41,6 +41,10 @@ export class ViewerEngine {
      */
     get_sheet_drawings_json(sheet: number): string;
     /**
+     * Returns the active local timezone offset in minutes relative to UTC.
+     */
+    get_timezone_offset_minutes(): number;
+    /**
      * Returns `true` if any loaded formula cell lacked a cached `<v>` value on load and needs
      * recalculation via the lazy-loaded full `@rspreadsheet/wasm` engine.
      */
@@ -81,6 +85,10 @@ export class ViewerEngine {
      */
     render_viewport(sheet: number, scroll_x: number, scroll_y: number, vw: number, vh: number, dpr: number, zoom: number): number;
     /**
+     * Seeds the physical Unix epoch clock (in milliseconds) for read-only viewer rendering.
+     */
+    set_clock_unix_ms(now_ms: number): void;
+    /**
      * Toggles Warm Stone Light/Dark mode palette for WCAG 4.5:1 cell contrast lifting.
      */
     set_dark_mode(dark: boolean): void;
@@ -100,6 +108,11 @@ export class ViewerEngine {
      * Sets explicit ARGB (`0xAARRGGBB`) theme tokens for Light/Dark mode.
      */
     set_theme_tokens(dark_mode: boolean, cell_back: number, cell_text: number, grid_line: number): void;
+    /**
+     * Configures the local timezone offset in minutes relative to UTC (positive east of UTC,
+     * matching JS `-new Date().getTimezoneOffset()`; clamped to `-720..=840`).
+     */
+    set_timezone_offset_minutes(offset_minutes: number): void;
     /**
      * Total number of worksheets in the loaded workbook (including hidden sheets).
      */
@@ -128,6 +141,7 @@ export interface InitOutput {
     readonly viewerengine_get_locale: (a: number, b: number) => void;
     readonly viewerengine_get_media_bytes: (a: number, b: number, c: number) => void;
     readonly viewerengine_get_sheet_drawings_json: (a: number, b: number, c: number) => void;
+    readonly viewerengine_get_timezone_offset_minutes: (a: number) => number;
     readonly viewerengine_has_uncached_formulas: (a: number) => number;
     readonly viewerengine_hit_test: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => void;
     readonly viewerengine_list_sheets_json: (a: number, b: number) => void;
@@ -136,11 +150,13 @@ export interface InitOutput {
     readonly viewerengine_new: (a: number, b: number) => number;
     readonly viewerengine_render_buffer_ptr: (a: number) => number;
     readonly viewerengine_render_viewport: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => number;
+    readonly viewerengine_set_clock_unix_ms: (a: number, b: number) => void;
     readonly viewerengine_set_dark_mode: (a: number, b: number) => void;
     readonly viewerengine_set_find_matches: (a: number, b: number, c: number, d: number) => void;
     readonly viewerengine_set_locale: (a: number, b: number, c: number) => void;
     readonly viewerengine_set_selection: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly viewerengine_set_theme_tokens: (a: number, b: number, c: number, d: number, e: number) => void;
+    readonly viewerengine_set_timezone_offset_minutes: (a: number, b: number) => void;
     readonly viewerengine_sheet_count: (a: number) => number;
     readonly viewerengine_sheet_metrics_json: (a: number, b: number, c: number) => void;
     readonly viewerengine_visible_axis_layout: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;

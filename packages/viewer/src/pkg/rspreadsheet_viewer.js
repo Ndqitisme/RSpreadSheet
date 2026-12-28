@@ -1,3 +1,16 @@
+let __rs_wasm_gen = 0;
+function __rs_make_finalizer(freeFn) {
+    if (typeof FinalizationRegistry === 'undefined') return { register: () => {}, unregister: () => {} };
+    const reg = new FinalizationRegistry((held) => {
+        if (held && held.gen === __rs_wasm_gen && wasm) {
+            try { freeFn(held.ptr, 1); } catch {}
+        }
+    });
+    return {
+        register(target, ptr, token) { reg.register(target, { ptr, gen: __rs_wasm_gen }, token); },
+        unregister(token) { reg.unregister(token); },
+    };
+}
 /* @ts-self-types="./rspreadsheet_viewer.d.ts" */
 
 /**
@@ -181,6 +194,14 @@ export class ViewerEngine {
         }
     }
     /**
+     * Returns the active local timezone offset in minutes relative to UTC.
+     * @returns {number}
+     */
+    get_timezone_offset_minutes() {
+        const ret = wasm.viewerengine_get_timezone_offset_minutes(this.__wbg_ptr);
+        return ret;
+    }
+    /**
      * Returns `true` if any loaded formula cell lacked a cached `<v>` value on load and needs
      * recalculation via the lazy-loaded full `@rspreadsheet/wasm` engine.
      * @returns {boolean}
@@ -315,6 +336,13 @@ export class ViewerEngine {
         return ret >>> 0;
     }
     /**
+     * Seeds the physical Unix epoch clock (in milliseconds) for read-only viewer rendering.
+     * @param {number} now_ms
+     */
+    set_clock_unix_ms(now_ms) {
+        wasm.viewerengine_set_clock_unix_ms(this.__wbg_ptr, now_ms);
+    }
+    /**
      * Toggles Warm Stone Light/Dark mode palette for WCAG 4.5:1 cell contrast lifting.
      * @param {boolean} dark
      */
@@ -369,6 +397,14 @@ export class ViewerEngine {
      */
     set_theme_tokens(dark_mode, cell_back, cell_text, grid_line) {
         wasm.viewerengine_set_theme_tokens(this.__wbg_ptr, dark_mode, cell_back, cell_text, grid_line);
+    }
+    /**
+     * Configures the local timezone offset in minutes relative to UTC (positive east of UTC,
+     * matching JS `-new Date().getTimezoneOffset()`; clamped to `-720..=840`).
+     * @param {number} offset_minutes
+     */
+    set_timezone_offset_minutes(offset_minutes) {
+        wasm.viewerengine_set_timezone_offset_minutes(this.__wbg_ptr, offset_minutes);
     }
     /**
      * Total number of worksheets in the loaded workbook (including hidden sheets).
@@ -452,7 +488,7 @@ function __wbg_get_imports() {
 
 const ViewerEngineFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
-    : new FinalizationRegistry(ptr => wasm.__wbg_viewerengine_free(ptr, 1));
+    : __rs_make_finalizer((ptr, a) => wasm.__wbg_viewerengine_free(ptr, a));
 
 function getArrayF64FromWasm0(ptr, len) {
     ptr = ptr >>> 0;
@@ -731,6 +767,7 @@ async function __wbg_init_once(module_or_path) {
 export { initSync, __wbg_init as default };
 
 export function __rspreadsheet_reset() {
+    __rs_wasm_gen += 1;
     wasm = undefined;
     wasmInstance = undefined;
     wasmModule = undefined;

@@ -111,6 +111,24 @@ interface PendingConnectDeferred {
   reject: (err: Error) => void;
 }
 
+interface ActiveConnectionState {
+  readonly gen: number;
+  welcomed: boolean;
+  closed: boolean;
+  receivedFrameTooLargeError: boolean;
+  readonly inFlightSeqs: number[];
+  readonly inFlightSeqSet: Set<number>;
+  readonly deferredRetrySeqSet: Set<number>;
+}
+
+function isNonRetryableOpRejectionError(errorCode: number): boolean {
+  return (
+    errorCode === RswsErrorCode.ForbiddenWrite ||
+    errorCode === RswsErrorCode.FrameTooLarge ||
+    errorCode === RswsErrorCode.MalformedFrame
+  );
+}
+
 /**
  * Local-First LAN WebSocket Collaboration Client implementing `SyncAdapterSession`.
  */
@@ -158,8 +176,7 @@ export class LanCollabClient implements SyncAdapterSession {
 
   private readonly peers = new Map<number, TrackedPeer>();
   private readonly subscribers = new Set<SyncAdapterCallbacks>();
-  private readonly inFlightSeqs: number[] = [];
-  private readonly inFlightSeqSet = new Set<number>();
+  private activeConn: ActiveConnectionState | null = null;
   private queueMutex: Promise<void> = Promise.resolve();
   private connectDeferred: PendingConnectDeferred | null = null;
   private consecutiveSendFailures = 0;
@@ -457,8 +474,17 @@ export class LanCollabClient implements SyncAdapterSession {
 
     this.connectionGen += 1;
     const gen = this.connectionGen;
+    const conn: ActiveConnectionState = {
+      gen,
+      welcomed: false,
+      closed: false,
+      receivedFrameTooLargeError: false,
+      inFlightSeqs: [],
+      inFlightSeqSet: new Set<number>(),
+      deferredRetrySeqSet: new Set<number>(),
+    };
+    this.activeConn = conn;
     this.welcomed = false;
-    this.resetInFlightTracking();
     this.setState(isReconnect ? 'reconnecting' : 'connecting');
 
     // Guard against disconnect()/dispose()/connect() invoked synchronously inside onStateChange.
@@ -503,6 +529,7 @@ export class LanCollabClient implements SyncAdapterSession {
 
     // Strict per-connection FIFO queue ensuring sequential frame processing (even for async Blobs).
     let incomingChain: Promise<void> = Promise.resolve();
+    let pendingIncoming = 0;
 
     this.startHandshakeTimer(gen);
 
@@ -518,9 +545,18 @@ export class LanCollabClient implements SyncAdapterSession {
         return;
       }
       const rawData = event.data;
+      pendingIncoming += 1;
+      let settled = false;
+      const markSettled = () => {
+        if (!settled) {
+          settled = true;
+          pendingIncoming -= 1;
+        }
+      };
       incomingChain = incomingChain
-        .then(() => this.handleRawMessage(gen, rawData))
+        .then(() => this.handleRawMessage(conn, rawData, markSettled))
         .catch((err) => {
+          markSettled();
           if (gen !== this.connectionGen || this.disposed || this.manualDisconnect) {
             return;
           }
@@ -530,7 +566,8 @@ export class LanCollabClient implements SyncAdapterSession {
             message: err instanceof Error ? err.message : String(err),
             retryable: false,
           });
-        });
+        })
+        .finally(markSettled);
     };
 
     ws.onerror = () => {
@@ -547,23 +584,74 @@ export class LanCollabClient implements SyncAdapterSession {
       if (gen !== this.connectionGen || this.disposed) {
         return;
       }
+      conn.closed = true;
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.onclose = null;
       this.clearHandshakeTimer();
       this.clearStalePeerTimer();
       this.clearPresenceTimer();
+      this.clearResendTimer();
       this.socket = null;
       this.welcomed = false;
-      this.resetInFlightTracking();
 
-      if (this.manualDisconnect || this.suppressReconnect) {
-        const nextState = this._state !== 'error' ? 'disconnected' : null;
-        this.transitionAndClearPeers(nextState, gen);
-        return;
+      const finalizeClose = () => {
+        if (gen !== this.connectionGen || this.disposed) {
+          return;
+        }
+        if (this.manualDisconnect || this.suppressReconnect) {
+          const nextState = this._state !== 'error' ? 'disconnected' : null;
+          this.transitionAndClearPeers(nextState, gen);
+          return;
+        }
+
+        const reason = event?.reason
+          ? `WebSocket closed (code ${event.code ?? 1006}: ${event.reason})`
+          : `WebSocket closed (code ${event?.code ?? 1006})`;
+
+        // Proxy/transport-level 1009 (Message Too Big) without a preceding RSWS ERROR_FRAME(1003):
+        // evict the rejected in-flight delta so reconnect does not enter an infinite kick loop.
+        if (
+          event?.code === 1009 &&
+          conn.welcomed &&
+          !conn.receivedFrameTooLargeError &&
+          conn.inFlightSeqs.length > 0
+        ) {
+          void this.evictRejectedInFlightDelta(conn)
+            .then(() => {
+              if (gen !== this.connectionGen || this.disposed || this.manualDisconnect) {
+                return;
+              }
+              this.emitError({
+                code: RswsErrorCode.FrameTooLarge,
+                message: event.reason || reason,
+                retryable: false,
+              });
+              if (gen !== this.connectionGen || this.disposed || this.manualDisconnect) {
+                return;
+              }
+              this.handleConnectionFailure(gen, new Error(reason));
+            })
+            .catch(() => {
+              if (gen !== this.connectionGen || this.disposed || this.manualDisconnect) {
+                return;
+              }
+              this.handleConnectionFailure(gen, new Error(reason));
+            });
+          return;
+        }
+
+        this.handleConnectionFailure(gen, new Error(reason));
+      };
+
+      // Drain queued incoming frames (e.g. same-tick ACK_CHECKPOINT / ERROR_FRAME arriving right
+      // before Close(1009)) before scheduling reconnect or finalizing close state.
+      if (pendingIncoming > 0) {
+        void incomingChain.then(finalizeClose, finalizeClose);
+      } else {
+        finalizeClose();
       }
-
-      const reason = event?.reason
-        ? `WebSocket closed (code ${event.code ?? 1006}: ${event.reason})`
-        : `WebSocket closed (code ${event?.code ?? 1006})`;
-      this.handleConnectionFailure(gen, new Error(reason));
     };
   }
 
@@ -635,8 +723,14 @@ export class LanCollabClient implements SyncAdapterSession {
     deferred?.reject(rejectionError);
   }
 
-  private async handleRawMessage(gen: number, rawData: unknown): Promise<void> {
+  private async handleRawMessage(
+    conn: ActiveConnectionState,
+    rawData: unknown,
+    markSettled: () => void,
+  ): Promise<void> {
+    const gen = conn.gen;
     if (gen !== this.connectionGen || this.disposed || this.manualDisconnect) {
+      markSettled();
       return;
     }
 
@@ -644,6 +738,7 @@ export class LanCollabClient implements SyncAdapterSession {
     try {
       bytes = await toUint8Array(rawData);
     } catch (err) {
+      markSettled();
       if (gen !== this.connectionGen || this.disposed || this.manualDisconnect) return;
       const message = err instanceof Error ? err.message : 'Received non-binary WebSocket message.';
       const payload: SyncErrorPayload = {
@@ -651,7 +746,7 @@ export class LanCollabClient implements SyncAdapterSession {
         message,
         retryable: false,
       };
-      if (!this.welcomed) {
+      if (!conn.welcomed) {
         this.failHandshakeProtocolError(payload, err instanceof Error ? err : new Error(message));
         return;
       }
@@ -660,6 +755,7 @@ export class LanCollabClient implements SyncAdapterSession {
     }
 
     if (gen !== this.connectionGen || this.disposed || this.manualDisconnect) {
+      markSettled();
       return;
     }
 
@@ -667,6 +763,7 @@ export class LanCollabClient implements SyncAdapterSession {
     try {
       frame = decodeRswsFrame(bytes, { maxFrameBytes: this.maxFrameBytes });
     } catch (err) {
+      markSettled();
       const isTooLarge = err instanceof RswsProtocolError && err.code === 'FRAME_TOO_LARGE';
       const code = isTooLarge ? RswsErrorCode.FrameTooLarge : RswsErrorCode.MalformedFrame;
       const message = err instanceof Error ? err.message : String(err);
@@ -675,7 +772,7 @@ export class LanCollabClient implements SyncAdapterSession {
         message,
         retryable: false,
       };
-      if (!this.welcomed) {
+      if (!conn.welcomed) {
         this.failHandshakeProtocolError(payload, err instanceof Error ? err : new Error(message));
         return;
       }
@@ -684,33 +781,39 @@ export class LanCollabClient implements SyncAdapterSession {
     }
 
     if (gen !== this.connectionGen || this.disposed || this.manualDisconnect) {
+      markSettled();
       return;
     }
 
     switch (frame.type) {
       case RswsFrameType.ServerWelcome:
-        this.handleServerWelcome(gen, frame);
+        this.handleServerWelcome(conn, frame, markSettled);
         break;
       case RswsFrameType.OpDelta:
+        markSettled();
         this.handleIncomingOpDelta(frame);
         break;
       case RswsFrameType.PresenceUpdate:
-        this.handleIncomingPresence(frame);
+        markSettled();
+        if (!conn.closed) {
+          this.handleIncomingPresence(frame);
+        }
         break;
       case RswsFrameType.AckCheckpoint:
-        await this.handleAckCheckpoint(gen, frame);
+        await this.handleAckCheckpoint(conn, frame, markSettled);
         break;
       case RswsFrameType.ErrorFrame:
-        this.handleServerErrorFrame(gen, frame);
+        await this.handleServerErrorFrame(conn, frame, markSettled);
         break;
       case RswsFrameType.ClientHello: {
+        markSettled();
         const message = 'Client unexpectedly received CLIENT_HELLO frame from server.';
         const payload: SyncErrorPayload = {
           code: RswsErrorCode.MalformedFrame,
           message,
           retryable: false,
         };
-        if (!this.welcomed) {
+        if (!conn.welcomed) {
           this.failHandshakeProtocolError(
             payload,
             new RswsProtocolError('INVALID_FIELD', message),
@@ -724,15 +827,19 @@ export class LanCollabClient implements SyncAdapterSession {
   }
 
   private handleServerWelcome(
-    gen: number,
+    conn: ActiveConnectionState,
     frame: Extract<ReturnType<typeof decodeRswsFrame>, { type: typeof RswsFrameType.ServerWelcome }>,
+    markSettled: () => void,
   ): void {
-    if (gen !== this.connectionGen || this.disposed || this.manualDisconnect) {
+    const gen = conn.gen;
+    if (conn.closed || gen !== this.connectionGen || this.disposed || this.manualDisconnect) {
+      markSettled();
       return;
     }
 
     this.clearHandshakeTimer();
     this.welcomed = true;
+    conn.welcomed = true;
     this.reconnectAttempts = 0;
     this.consecutiveSendFailures = 0;
     this._peerId = frame.assignedPeerId;
@@ -746,6 +853,7 @@ export class LanCollabClient implements SyncAdapterSession {
       }
     }
 
+    markSettled();
     this.setState('connected');
     if (gen !== this.connectionGen || this.disposed || this.manualDisconnect) {
       return;
@@ -843,10 +951,13 @@ export class LanCollabClient implements SyncAdapterSession {
   }
 
   private async handleAckCheckpoint(
-    gen: number,
+    conn: ActiveConnectionState,
     frame: Extract<ReturnType<typeof decodeRswsFrame>, { type: typeof RswsFrameType.AckCheckpoint }>,
+    markSettled: () => void,
   ): Promise<void> {
+    const gen = conn.gen;
     if (gen !== this.connectionGen || this.disposed || this.manualDisconnect) {
+      markSettled();
       return;
     }
 
@@ -868,14 +979,14 @@ export class LanCollabClient implements SyncAdapterSession {
           if (coveredSeqs.length > 0) {
             await this.store.removePendingDeltas(this.config.roomId, coveredSeqs);
             if (gen === this.connectionGen) {
-              this.removeFromInFlight(coveredSeqs);
+              this.removeFromInFlight(conn, coveredSeqs);
             }
           }
         } else if (frame.ackedClientSeq !== undefined) {
           const ackedSeq = frame.ackedClientSeq;
           await this.store.removePendingDeltas(this.config.roomId, [ackedSeq]);
           if (gen === this.connectionGen) {
-            this.removeFromInFlight([ackedSeq]);
+            this.removeFromInFlight(conn, [ackedSeq]);
           }
         } else {
           // Safety: never blindly pop inFlightSeqs.shift() without either
@@ -888,6 +999,7 @@ export class LanCollabClient implements SyncAdapterSession {
       });
     } catch (err) {
       if (this.disposed) {
+        markSettled();
         return;
       }
       this.log?.('error', 'Failed to prune acknowledged deltas from OfflineOpStore', err);
@@ -898,6 +1010,7 @@ export class LanCollabClient implements SyncAdapterSession {
       });
     }
 
+    markSettled();
     if (gen !== this.connectionGen || this.disposed || this.manualDisconnect) {
       return;
     }
@@ -916,11 +1029,14 @@ export class LanCollabClient implements SyncAdapterSession {
     }
   }
 
-  private handleServerErrorFrame(
-    gen: number,
+  private async handleServerErrorFrame(
+    conn: ActiveConnectionState,
     frame: Extract<ReturnType<typeof decodeRswsFrame>, { type: typeof RswsFrameType.ErrorFrame }>,
-  ): void {
+    markSettled: () => void,
+  ): Promise<void> {
+    const gen = conn.gen;
     if (gen !== this.connectionGen || this.disposed || this.manualDisconnect) {
+      markSettled();
       return;
     }
 
@@ -942,7 +1058,8 @@ export class LanCollabClient implements SyncAdapterSession {
       frame.errorCode === RswsErrorCode.InvalidProtocol ||
       frame.errorCode === RswsErrorCode.RoomNotFound;
 
-    if (isFatalSessionError || (!this.welcomed && !retryable)) {
+    if (isFatalSessionError || (!conn.welcomed && !retryable)) {
+      markSettled();
       const deferred = this.connectDeferred;
       this.connectDeferred = null;
       this.suppressReconnect = true;
@@ -959,10 +1076,57 @@ export class LanCollabClient implements SyncAdapterSession {
       return;
     }
 
-    // Non-fatal server error (e.g., FORBIDDEN_WRITE, FRAME_TOO_LARGE, RATE_LIMITED):
-    // surface clearly to UI without killing a healthy authenticated connection.
-    if (retryable) this.scheduleResend(gen);
+    // Non-fatal server error after SERVER_WELCOME:
+    // - Retryable errors (RATE_LIMITED, SERVER_BUSY, INTERNAL_ERROR) keep the op in OfflineOpStore
+    //   and defer resend until RESEND_DELAY_MS.
+    // - Non-retryable op-rejection errors (FORBIDDEN_WRITE, FRAME_TOO_LARGE, MALFORMED_FRAME)
+    //   evict the rejected in-flight delta from OfflineOpStore so reconnect never loops on it.
+    // - Room-wide alerts like SAVE_FAILED (4001) leave pending deltas untouched.
+    if (retryable) {
+      const retrySeq = conn.inFlightSeqs.shift();
+      if (retrySeq !== undefined) {
+        conn.inFlightSeqSet.delete(retrySeq);
+        conn.deferredRetrySeqSet.add(retrySeq);
+      }
+      if (!conn.closed) {
+        this.scheduleResend(conn);
+      }
+    } else if (isNonRetryableOpRejectionError(frame.errorCode)) {
+      if (frame.errorCode === RswsErrorCode.FrameTooLarge) {
+        conn.receivedFrameTooLargeError = true;
+      }
+      await this.evictRejectedInFlightDelta(conn);
+      if (gen !== this.connectionGen || this.disposed || this.manualDisconnect) {
+        markSettled();
+        return;
+      }
+    }
+
+    markSettled();
     this.emitError(payload);
+  }
+
+  private async evictRejectedInFlightDelta(conn: ActiveConnectionState): Promise<void> {
+    const gen = conn.gen;
+    try {
+      await this.runSerializedQueueOp(async () => {
+        if (gen !== this.connectionGen || this.disposed || this.manualDisconnect) {
+          return;
+        }
+        const rejectedSeq = conn.inFlightSeqs.shift();
+        if (rejectedSeq === undefined) {
+          return;
+        }
+        conn.inFlightSeqSet.delete(rejectedSeq);
+        conn.deferredRetrySeqSet.delete(rejectedSeq);
+        await this.store.removePendingDeltas(this.config.roomId, [rejectedSeq]);
+      });
+    } catch (err) {
+      if (this.disposed) {
+        return;
+      }
+      this.log?.('error', 'Failed to evict rejected OP_DELTA from OfflineOpStore', err);
+    }
   }
 
   /* ============================================================================
@@ -978,17 +1142,18 @@ export class LanCollabClient implements SyncAdapterSession {
     return next;
   }
 
-  private removeFromInFlight(seqs: readonly number[]): void {
+  private removeFromInFlight(conn: ActiveConnectionState, seqs: readonly number[]): void {
     const removeSet = new Set(seqs);
-    for (let i = this.inFlightSeqs.length - 1; i >= 0; i -= 1) {
-      const seq = this.inFlightSeqs[i]!;
+    for (let i = conn.inFlightSeqs.length - 1; i >= 0; i -= 1) {
+      const seq = conn.inFlightSeqs[i]!;
       if (removeSet.has(seq)) {
-        this.inFlightSeqs.splice(i, 1);
-        this.inFlightSeqSet.delete(seq);
+        conn.inFlightSeqs.splice(i, 1);
+        conn.inFlightSeqSet.delete(seq);
       }
     }
     for (const seq of seqs) {
-      this.inFlightSeqSet.delete(seq);
+      conn.inFlightSeqSet.delete(seq);
+      conn.deferredRetrySeqSet.delete(seq);
     }
   }
 
@@ -996,27 +1161,31 @@ export class LanCollabClient implements SyncAdapterSession {
    * Sends every unacknowledged delta again after a pause: the server does not say which one it
    * turned down, and one that did arrive has no effect the second time.
    */
-  private scheduleResend(gen: number): void {
+  private scheduleResend(conn: ActiveConnectionState): void {
+    const gen = conn.gen;
     this.resendTimer ??= setTimeout(() => {
       this.resendTimer = null;
-      if (gen !== this.connectionGen) return;
-      this.resetInFlightTracking();
+      if (conn.closed || gen !== this.connectionGen) return;
+      conn.inFlightSeqs.length = 0;
+      conn.inFlightSeqSet.clear();
+      conn.deferredRetrySeqSet.clear();
       void this.flushPendingDeltas(gen);
     }, RESEND_DELAY_MS);
   }
 
   private async flushPendingDeltas(gen: number): Promise<void> {
     await this.runSerializedQueueOp(async () => {
-      if (gen !== this.connectionGen || !this.isReadyToSend()) {
+      const conn = this.activeConn;
+      if (!conn || conn.gen !== gen || gen !== this.connectionGen || !this.isReadyToSend()) {
         return;
       }
       try {
         const pending = await this.store.listPendingDeltas(this.config.roomId);
         for (const rec of pending) {
-          if (gen !== this.connectionGen || !this.isReadyToSend()) {
+          if (conn.closed || gen !== this.connectionGen || !this.isReadyToSend()) {
             return;
           }
-          if (this.inFlightSeqSet.has(rec.seq)) {
+          if (conn.inFlightSeqSet.has(rec.seq) || conn.deferredRetrySeqSet.has(rec.seq)) {
             continue;
           }
           let frameBytes: Uint8Array;
@@ -1026,14 +1195,17 @@ export class LanCollabClient implements SyncAdapterSession {
               { maxFrameBytes: this.maxFrameBytes },
             );
           } catch (err) {
+            if (err instanceof RswsProtocolError && err.code === 'FRAME_TOO_LARGE') {
+              await this.store.removePendingDeltas(this.config.roomId, [rec.seq]);
+            }
             this.emitError({
               code: RswsErrorCode.FrameTooLarge,
               message: err instanceof Error ? err.message : String(err),
               retryable: false,
             });
-            return;
+            continue;
           }
-          const sent = this.transmitPendingFrame(gen, rec.seq, frameBytes);
+          const sent = this.transmitPendingFrame(conn, rec.seq, frameBytes);
           if (!sent) {
             return;
           }
@@ -1052,26 +1224,32 @@ export class LanCollabClient implements SyncAdapterSession {
     });
   }
 
-  private transmitPendingFrame(gen: number, seq: number, frameBytes: Uint8Array): boolean {
-    if (!this.socket || this.socket.readyState !== WS_OPEN || !this.welcomed) {
+  private transmitPendingFrame(
+    conn: ActiveConnectionState,
+    seq: number,
+    frameBytes: Uint8Array,
+  ): boolean {
+    const gen = conn.gen;
+    if (!this.socket || this.socket.readyState !== WS_OPEN || !this.welcomed || conn.closed) {
       return false;
     }
     try {
-      this.inFlightSeqs.push(seq);
-      this.inFlightSeqSet.add(seq);
+      conn.inFlightSeqs.push(seq);
+      conn.inFlightSeqSet.add(seq);
       this.socket.send(frameBytes);
       this.consecutiveSendFailures = 0;
       return true;
     } catch (err) {
       // Remove from in-flight tracking, KEEP intact in OfflineOpStore for retry.
-      const idx = this.inFlightSeqs.lastIndexOf(seq);
+      const idx = conn.inFlightSeqs.lastIndexOf(seq);
       if (idx >= 0) {
-        this.inFlightSeqs.splice(idx, 1);
+        conn.inFlightSeqs.splice(idx, 1);
       }
-      this.inFlightSeqSet.delete(seq);
+      conn.inFlightSeqSet.delete(seq);
       this.consecutiveSendFailures += 1;
       const message = err instanceof Error ? err.message : String(err);
       // Close broken transport first so any re-entrant connect() inside onError is untouched.
+      conn.closed = true;
       this.teardownSocket(true);
       this.welcomed = false;
       this.resetInFlightTracking();
@@ -1216,6 +1394,7 @@ export class LanCollabClient implements SyncAdapterSession {
     this.clearHandshakeTimer();
     this.clearStalePeerTimer();
     this.clearPresenceTimer();
+    this.clearResendTimer();
 
     const ws = this.socket;
     this.socket = null;
@@ -1263,8 +1442,11 @@ export class LanCollabClient implements SyncAdapterSession {
   }
 
   private resetInFlightTracking(): void {
-    this.inFlightSeqs.length = 0;
-    this.inFlightSeqSet.clear();
+    if (this.activeConn) {
+      this.activeConn.inFlightSeqs.length = 0;
+      this.activeConn.inFlightSeqSet.clear();
+      this.activeConn.deferredRetrySeqSet.clear();
+    }
   }
 
   private clearAllTimers(): void {
@@ -1272,8 +1454,14 @@ export class LanCollabClient implements SyncAdapterSession {
     this.clearHandshakeTimer();
     this.clearPresenceTimer();
     this.clearStalePeerTimer();
-    if (this.resendTimer !== null) clearTimeout(this.resendTimer);
-    this.resendTimer = null;
+    this.clearResendTimer();
+  }
+
+  private clearResendTimer(): void {
+    if (this.resendTimer !== null) {
+      clearTimeout(this.resendTimer);
+      this.resendTimer = null;
+    }
   }
 
   private clearReconnectTimer(): void {

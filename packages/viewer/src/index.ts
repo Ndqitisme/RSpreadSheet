@@ -21,7 +21,12 @@ try {
 registerViewerPkgLoader(() => Promise.resolve(viewerPkg as unknown as ViewerPkgGlue));
 
 export { init, mount, preview } from './viewer.js';
-export { initViewerWasm, resetViewerWasmRuntime, isWasmTrapError } from './wasm-loader.js';
+export {
+  initViewerWasm,
+  resetViewerWasmRuntime,
+  resolveAssetBaseUrl,
+  isWasmTrapError,
+} from './wasm-loader.js';
 export {
   OLE2_MAGIC,
   isOle2Magic,

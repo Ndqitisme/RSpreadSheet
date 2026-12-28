@@ -77,12 +77,91 @@ export interface ParsedCellAddress extends CellCoord {
   readonly absCol: boolean;
 }
 
+const UNQUOTED_SHEET_CHAR_RE = /^[^\s!,'"+\-*/^&=<>()[\]\\;:]$/;
+
 /**
- * Text in quotes and quoted sheet names are matched first so references inside them stay as they
- * are. The last alternative covers whole columns (`A:C`) and rows (`1:3`).
+ * Returns `true` when `formula` contains an external workbook reference (`[n]Sheet!A1`,
+ * `'[n]Sheet Name'!B2`, `[n]!Name`, `[Book1]Sheet1!A1`, or `'C:\...\[Book.xlsx]Sheet1'!A1`)
+ * outside double-quoted string literals.
+ */
+export function hasExternalWorkbookRef(formula: string): boolean {
+  const trimmed = formula.trimStart();
+  if (!trimmed.startsWith('=')) return false;
+  let i = 1;
+  while (i < trimmed.length) {
+    const ch = trimmed[i]!;
+    if (ch === '"') {
+      // Skip double-quoted string literal (handling `""` escapes).
+      i += 1;
+      while (i < trimmed.length) {
+        if (trimmed[i] === '"') {
+          if (trimmed[i + 1] === '"') {
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "'") {
+      // Single-quoted sheet prefix `'...'!` (Excel forbids `[` / `]` in local sheet names).
+      const start = i + 1;
+      i += 1;
+      while (i < trimmed.length) {
+        if (trimmed[i] === "'") {
+          if (trimmed[i + 1] === "'") {
+            i += 2;
+            continue;
+          }
+          const inner = trimmed.slice(start, i);
+          i += 1;
+          if (trimmed[i] === '!' && /\[[^\]]+\]/.test(inner)) {
+            return true;
+          }
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '[') {
+      // Unquoted external prefix `[1]Sheet1!`, `[1]!`, `[Book1]Sheet1!` (never `[Col]` in Table[2025]+Sheet2!A1).
+      const close = trimmed.indexOf(']', i + 1);
+      if (close > i + 1) {
+        const inner = trimmed.slice(i + 1, close);
+        let validBook = true;
+        for (let k = 0; k < inner.length; k++) {
+          if (!UNQUOTED_SHEET_CHAR_RE.test(inner[k]!)) {
+            validBook = false;
+            break;
+          }
+        }
+        if (validBook) {
+          let j = close + 1;
+          while (j < trimmed.length && UNQUOTED_SHEET_CHAR_RE.test(trimmed[j]!)) {
+            j += 1;
+          }
+          if (trimmed[j] === '!') {
+            return true;
+          }
+        }
+      }
+    }
+    i += 1;
+  }
+  return false;
+}
+
+/**
+ * Text in quotes, external workbook references (`[n]Sheet!A1`, `[Book1]Sheet1!A1`,
+ * `'[n]Sheet Name'!A1:B2`), and quoted sheet names are matched first so references inside them
+ * stay as they are. The last alternative covers whole columns (`A:C`) and rows (`1:3`).
  */
 const FORMULA_REF_RE =
-  /"(?:[^"]|"")*"|'(?:[^']|'')*'|(?<![\p{L}\p{N}_.$])(?:(\$?)([A-Za-z]{1,3})(\$?)([1-9]\d{0,6})(?![\p{L}\p{N}_.(!])|(\$?)([A-Za-z]{1,3}):(\$?)([A-Za-z]{1,3})(?![\p{L}\p{N}_.(!:])|(\$?)([1-9]\d{0,6}):(\$?)([1-9]\d{0,6})(?![\p{L}\p{N}_.:]))/gu;
+  /"(?:[^"]|"")*"|(?:'(?:[^']|'')*\[[^\]]+\](?:[^']|'')*'|\[[^\]\s!,'"+\-*/^&=<>()[\]\\;:]+\][^\s!,'"+\-*/^&=<>()[\]\\;:]*)!(?:\$?[A-Za-z]{1,3}\$?[1-9]\d{0,6}(?::\$?[A-Za-z]{1,3}\$?[1-9]\d{0,6})?|\$?[A-Za-z]{1,3}:\$?[A-Za-z]{1,3}|\$?[1-9]\d{0,6}:\$?[1-9]\d{0,6})|'(?:[^']|'')*'|(?<![\p{L}\p{N}_.$])(?:(\$?)([A-Za-z]{1,3})(\$?)([1-9]\d{0,6})(?![\p{L}\p{N}_.(!])|(\$?)([A-Za-z]{1,3}):(\$?)([A-Za-z]{1,3})(?![\p{L}\p{N}_.(!:])|(\$?)([1-9]\d{0,6}):(\$?)([1-9]\d{0,6})(?![\p{L}\p{N}_.:]))/gu;
 
 /** Moves the relative references of a formula; one that leaves the sheet becomes `#REF!`. */
 export function shiftFormula(formula: string, rows: number, cols: number): string {
@@ -558,6 +637,8 @@ export interface ClipboardGridBlock {
   readonly merges?: readonly ClipboardMergeSpan[];
   /** Cell the block was copied from. Lets a paste shift relative formula references. */
   readonly origin?: CellCoord;
+  /** Unique workbook instance token used to detect cross-workbook pastes of external `[n]` links. */
+  readonly workbookId?: string;
 }
 
 export interface ClipboardSerializeOptions {
@@ -601,6 +682,49 @@ export interface ParsedClipboardGrid {
   readonly sourceFormat: 'html' | 'tsv' | 'empty';
   /** Cell the block was copied from, when it comes from RSpreadsheet. */
   readonly sourceOrigin?: CellCoord;
+  /** Source workbook instance token when copied from an RSpreadsheet instance. */
+  readonly sourceWorkbookId?: string;
+}
+
+/**
+ * Replaces external workbook formulas (`[n]Sheet!A1`) from a foreign workbook with their cached
+ * display values so pasting across workbooks never silently rebinds `[n]` to another workbook's link table.
+ */
+export function stripCrossWorkbookExternalFormulas(parsed: ParsedClipboardGrid): {
+  readonly grid: ParsedClipboardGrid;
+  readonly downgradedCount: number;
+} {
+  let downgradedCount = 0;
+  let mutated = false;
+  const nextCells = parsed.cells.map((row) =>
+    row.map((cell) => {
+      if (cell.inputText.trimStart().startsWith('=') && hasExternalWorkbookRef(cell.inputText)) {
+        downgradedCount += 1;
+        mutated = true;
+        const rawFallback = cell.shownInput ?? '';
+        // Prevent downgraded cached text starting with '=' from executing as a live formula.
+        const fallback = rawFallback.trimStart().startsWith('=') ? `'${rawFallback}` : rawFallback;
+        return {
+          ...cell,
+          kind: rawFallback.length === 0 ? ('empty' as const) : ('text' as const),
+          value: rawFallback.length === 0 ? null : rawFallback,
+          inputText: fallback,
+          shownInput: fallback,
+        };
+      }
+      return cell;
+    }),
+  );
+  if (!mutated) {
+    return { grid: parsed, downgradedCount: 0 };
+  }
+  return {
+    grid: {
+      ...parsed,
+      cells: nextCells,
+    },
+    downgradedCount,
+  };
 }
 
 /* ============================================================================
@@ -897,10 +1021,13 @@ export function serializeClipboardData(
   const originAttr = block.origin
     ? ` data-rs-origin="${block.origin.row},${block.origin.col}"`
     : '';
+  const wbAttr = block.workbookId
+    ? ` data-rs-wb="${escapeDoubleQuotedAttr(block.workbookId)}"`
+    : '';
   const html =
     '<!DOCTYPE html><html><head><meta charset="utf-8"></head><body>' +
     '<!--StartFragment-->' +
-    `<table data-rs-clipboard="1"${originAttr} style="border-collapse:collapse;">${htmlRows.join('')}</table>` +
+    `<table data-rs-clipboard="1"${originAttr}${wbAttr} style="border-collapse:collapse;">${htmlRows.join('')}</table>` +
     '<!--EndFragment-->' +
     '</body></html>';
 
@@ -2369,7 +2496,9 @@ export function parseHtmlClipboard(
   if (!table) {
     return null;
   }
-  const originMatch = /^(\d+),(\d+)$/.exec(parseAttributes(table.attrText)['data-rs-origin'] ?? '');
+  const tableAttrs = parseAttributes(table.attrText);
+  const originMatch = /^(\d+),(\d+)$/.exec(tableAttrs['data-rs-origin'] ?? '');
+  const sourceWorkbookId = tableAttrs['data-rs-wb'] || undefined;
 
   const grid: (ParsedClipboardCell | undefined)[][] = [];
   const occupied: boolean[][] = [];
@@ -2518,6 +2647,7 @@ export function parseHtmlClipboard(
     ...(originMatch
       ? { sourceOrigin: { row: Number(originMatch[1]), col: Number(originMatch[2]) } }
       : {}),
+    ...(sourceWorkbookId ? { sourceWorkbookId } : {}),
   };
 }
 

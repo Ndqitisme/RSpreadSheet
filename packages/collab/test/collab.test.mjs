@@ -3217,4 +3217,377 @@ test('Bug 3: RswsErrorCode.SaveFailed (4001) surfaces non-retryable room error w
   assert.match(errors[0].message, /disk full/);
 });
 
+test('L2-8: non-retryable rejected OP_DELTA is evicted from OfflineOpStore and same-tick ERROR_FRAME + Close(1009) reconnects cleanly', async (t) => {
+  // 1. FORBIDDEN_WRITE evicts the rejected delta so pendingCount drops to 0 and reconnect does NOT replay it.
+  {
+    const broker = new MockLanBroker({ expectedAuth: 'Bearer ro-token' });
+    broker.forbidWrites = true;
+    const store = new MemoryOpStore();
+    const client = new LanCollabClient(
+      {
+        endpointUrl: 'ws://127.0.0.1:8787/ws/ro',
+        roomId: 'ro-room',
+        displayName: 'Viewer',
+        auth: { kind: 'bearer', token: 'ro-token' },
+      },
+      { store, webSocketFactory: broker.createWebSocketFactory() },
+    );
+    t.after(async () => {
+      await client.dispose();
+      await store.close();
+    });
+
+    const errors = [];
+    client.subscribe({ onError: (e) => errors.push(e) });
+
+    await client.connect(new Uint8Array(0));
+    await client.sendDelta(utf8Enc.encode('forbidden-edit'));
+    await waitUntil(() => errors.length === 1);
+    assert.equal(errors[0].code, RswsErrorCode.ForbiddenWrite);
+    assert.equal(
+      await client.getPendingDeltaCount(),
+      0,
+      'FORBIDDEN_WRITE must evict the rejected delta from OfflineOpStore',
+    );
+
+    // Disconnect and reconnect -> forbidden delta must NOT be replayed.
+    await client.disconnect();
+    await client.connect(new Uint8Array(0));
+    await waitMs(40);
+    assert.equal(errors.length, 1, 'Reconnect must NOT replay evicted FORBIDDEN_WRITE delta');
+    assert.equal(await client.getPendingDeltaCount(), 0);
+
+    // Subsequent allowed write works cleanly.
+    broker.forbidWrites = false;
+    await client.sendDelta(utf8Enc.encode('allowed-edit'));
+    await waitUntil(async () => (await client.getPendingDeltaCount()) === 0);
+    assert.equal(errors.length, 1);
+  }
+
+  // Helper for 2a (2-packet 15ms gap) & 2b (same-tick coalesced) FRAME_TOO_LARGE + Close(1009) tests.
+  const runOversizedDeltaScenario = async (sameTick) => {
+    const SERVER_MAX_FRAME_BYTES = 64;
+    const sockets = [];
+    let welcomes = 0;
+    let oversizedRejections = 0;
+    const acceptedPayloads = [];
+
+    const wsFactory = (url) => {
+      const ws = {
+        url,
+        readyState: 0,
+        binaryType: 'arraybuffer',
+        onopen: null,
+        onmessage: null,
+        onerror: null,
+        onclose: null,
+        closed: false,
+        send(data) {
+          if (this.closed) return;
+          const raw = data instanceof Uint8Array ? data : new Uint8Array(data);
+          if (raw.byteLength > SERVER_MAX_FRAME_BYTES) {
+            oversizedRejections += 1;
+            const errBytes = encodeRswsFrame({
+              type: RswsFrameType.ErrorFrame,
+              errorCode: RswsErrorCode.FrameTooLarge,
+              reason: `Frame ${raw.byteLength} B exceeds server limit ${SERVER_MAX_FRAME_BYTES} B`,
+            });
+            const closeNow = () => {
+              if (this.closed) return;
+              this.closed = true;
+              this.readyState = 3;
+              this.onclose?.({ code: 1009, reason: 'Message too big', wasClean: false });
+            };
+            if (sameTick) {
+              // Coalesced same-tick arrival: onmessage queues microtask, onclose fires synchronously before it!
+              this.onmessage?.({ data: errBytes.slice().buffer });
+              closeNow();
+            } else {
+              // 2-packet arrival: ERROR_FRAME first, Close(1009) 15ms later.
+              this.onmessage?.({ data: errBytes.slice().buffer });
+              setTimeout(closeNow, 15);
+            }
+            return;
+          }
+
+          const frame = decodeRswsFrame(raw);
+          if (frame.type === RswsFrameType.ClientHello) {
+            welcomes += 1;
+            const welcomeBytes = encodeRswsFrame({
+              type: RswsFrameType.ServerWelcome,
+              assignedPeerId: 42,
+              colorSlot: 0,
+              missingDelta: new Uint8Array(0),
+              activePeers: [],
+            });
+            queueMicrotask(() => {
+              if (!this.closed) this.onmessage?.({ data: welcomeBytes.slice().buffer });
+            });
+          } else if (frame.type === RswsFrameType.OpDelta) {
+            acceptedPayloads.push(utf8Dec.decode(frame.delta));
+            const ackBytes = encodeRswsFrame({
+              type: RswsFrameType.AckCheckpoint,
+              stateVector: utf8Enc.encode(`sv-${frame.clientSeq ?? 0}`),
+              ackedClientSeq: frame.clientSeq,
+            });
+            queueMicrotask(() => {
+              if (!this.closed) this.onmessage?.({ data: ackBytes.slice().buffer });
+            });
+          }
+        },
+        close(code = 1000, reason = '') {
+          if (this.closed) return;
+          this.closed = true;
+          this.readyState = 3;
+          this.onclose?.({ code, reason, wasClean: code === 1000 });
+        },
+      };
+      sockets.push(ws);
+      queueMicrotask(() => {
+        if (!ws.closed) {
+          ws.readyState = 1;
+          ws.onopen?.({ type: 'open' });
+        }
+      });
+      return ws;
+    };
+
+    const store = new MemoryOpStore();
+    const client = new LanCollabClient(
+      {
+        endpointUrl: 'ws://127.0.0.1:8787/ws/big',
+        roomId: 'big-room',
+        displayName: 'Editor',
+        reconnect: { enabled: true, initialDelayMs: 15, maxDelayMs: 30, maxAttempts: 10 },
+      },
+      { store, webSocketFactory: wsFactory, maxFrameBytes: 4096 },
+    );
+    t.after(async () => {
+      await client.dispose();
+      await store.close();
+    });
+
+    const errors = [];
+    const acks = [];
+    client.subscribe({
+      onError: (e) => errors.push(e),
+      onAck: (a) => acks.push(a),
+    });
+
+    await client.connect(new Uint8Array(0));
+    // Queue oversized delta (seq 1) and a valid small delta (seq 2) together.
+    await store.appendPendingDelta('big-room', new Uint8Array(128).fill(0x41));
+    await client.sendDelta(utf8Enc.encode('valid-op-2'));
+
+    await waitUntil(() => acks.length === 1 && client.state === 'connected', 2_000);
+    // Let any spurious reconnect-kick loop manifest if broken.
+    await waitMs(120);
+
+    assert.equal(client.state, 'connected', `sameTick=${sameTick}: session must reconnect cleanly instead of dying or looping`);
+    assert.equal(welcomes, 2, `sameTick=${sameTick}: expected exactly 2 welcomes (initial + 1 reconnect)`);
+    assert.equal(oversizedRejections, 1, `sameTick=${sameTick}: oversized delta must NOT loop on reconnect`);
+    assert.equal(await client.getPendingDeltaCount(), 0, `sameTick=${sameTick}: pending queue must drain cleanly`);
+    assert.deepEqual(acceptedPayloads, ['valid-op-2'], `sameTick=${sameTick}: valid delta must NOT be lost`);
+    assert.equal(
+      errors.filter((e) => e.code === RswsErrorCode.FrameTooLarge).length,
+      1,
+      `sameTick=${sameTick}: must surface FrameTooLarge exactly once`,
+    );
+  };
+
+  // 2a. 2-packet arrival (15ms gap)
+  await runOversizedDeltaScenario(false);
+  // 2b. Coalesced same-tick arrival (ws.onclose runs synchronously before incomingChain microtask)
+  await runOversizedDeltaScenario(true);
+
+  // 2c. Same-tick ACK(1) + ERROR_FRAME(1003) + Close(1009): only seq=2 evicted, seq=1 acked, seq=3 delivered after reconnect!
+  {
+    const sockets = [];
+    const accepted = [];
+    const wsFactory = (url) => {
+      let handledBatch = false;
+      const ws = {
+        url,
+        readyState: 0,
+        binaryType: 'arraybuffer',
+        onopen: null,
+        onmessage: null,
+        onerror: null,
+        onclose: null,
+        closed: false,
+        pendingOps: [],
+        send(data) {
+          if (this.closed) return;
+          const frame = decodeRswsFrame(data instanceof Uint8Array ? data : new Uint8Array(data));
+          if (frame.type === RswsFrameType.ClientHello) {
+            queueMicrotask(() => {
+              if (!this.closed) {
+                this.onmessage?.({
+                  data: encodeRswsFrame({
+                    type: RswsFrameType.ServerWelcome,
+                    assignedPeerId: 9,
+                    colorSlot: 2,
+                    missingDelta: new Uint8Array(0),
+                    activePeers: [],
+                  }).slice().buffer,
+                });
+              }
+            });
+          } else if (frame.type === RswsFrameType.OpDelta) {
+            if (sockets.length === 1) {
+              this.pendingOps.push(frame);
+              if (!handledBatch && this.pendingOps.length === 3) {
+                handledBatch = true;
+                // Same-tick: ACK(seq=1), then ERROR_FRAME(1003) for seq=2, then Close(1009) before seq=3 is processed.
+                accepted.push(utf8Dec.decode(this.pendingOps[0].delta));
+                this.onmessage?.({
+                  data: encodeRswsFrame({
+                    type: RswsFrameType.AckCheckpoint,
+                    stateVector: utf8Enc.encode('sv-1'),
+                    ackedClientSeq: this.pendingOps[0].clientSeq,
+                  }).slice().buffer,
+                });
+                this.onmessage?.({
+                  data: encodeRswsFrame({
+                    type: RswsFrameType.ErrorFrame,
+                    errorCode: RswsErrorCode.FrameTooLarge,
+                    reason: 'op2 too large',
+                  }).slice().buffer,
+                });
+                this.closed = true;
+                this.readyState = 3;
+                this.onclose?.({ code: 1009, reason: 'Message too big', wasClean: false });
+              }
+            } else {
+              accepted.push(utf8Dec.decode(frame.delta));
+              queueMicrotask(() => {
+                if (!this.closed) {
+                  this.onmessage?.({
+                    data: encodeRswsFrame({
+                      type: RswsFrameType.AckCheckpoint,
+                      stateVector: utf8Enc.encode(`sv-${frame.clientSeq}`),
+                      ackedClientSeq: frame.clientSeq,
+                    }).slice().buffer,
+                  });
+                }
+              });
+            }
+          }
+        },
+        close() {
+          if (this.closed) return;
+          this.closed = true;
+          this.readyState = 3;
+        },
+      };
+      sockets.push(ws);
+      queueMicrotask(() => {
+        if (!ws.closed) {
+          ws.readyState = 1;
+          ws.onopen?.({ type: 'open' });
+        }
+      });
+      return ws;
+    };
+
+    const store = new MemoryOpStore();
+    const client = new LanCollabClient(
+      {
+        endpointUrl: 'ws://127.0.0.1:8787/ws/batch',
+        roomId: 'batch-room',
+        displayName: 'Batcher',
+        reconnect: { enabled: true, initialDelayMs: 15, maxDelayMs: 30, maxAttempts: 5 },
+      },
+      { store, webSocketFactory: wsFactory },
+    );
+    t.after(async () => {
+      await client.dispose();
+      await store.close();
+    });
+
+    await client.connect(new Uint8Array(0));
+    await store.appendPendingDelta('batch-room', utf8Enc.encode('op1-ok'));
+    await store.appendPendingDelta('batch-room', utf8Enc.encode('op2-oversized'));
+    await client.sendDelta(utf8Enc.encode('op3-ok'));
+
+    await waitUntil(async () => (await client.getPendingDeltaCount()) === 0 && accepted.length === 2, 2_000);
+    assert.deepEqual(accepted, ['op1-ok', 'op3-ok']);
+    assert.equal(client.state, 'connected');
+  }
+
+  // 2d. RATE_LIMITED (retryable, keeps op1) interleaved with MALFORMED_FRAME (non-retryable, evicts ONLY op2).
+  {
+    const sockets = [];
+    const wsFactory = (url) => {
+      const ws = {
+        url,
+        readyState: 0,
+        binaryType: 'arraybuffer',
+        onopen: null,
+        onmessage: null,
+        onerror: null,
+        onclose: null,
+        sent: [],
+        send(data) {
+          this.sent.push(decodeRswsFrame(data instanceof Uint8Array ? data : new Uint8Array(data)));
+        },
+        close() {
+          this.readyState = 3;
+        },
+        deliver(frame) {
+          this.onmessage?.({ data: encodeRswsFrame(frame).slice().buffer });
+        },
+      };
+      sockets.push(ws);
+      queueMicrotask(() => {
+        ws.readyState = 1;
+        ws.onopen?.({ type: 'open' });
+        ws.deliver({
+          type: RswsFrameType.ServerWelcome,
+          assignedPeerId: 12,
+          colorSlot: 3,
+          missingDelta: new Uint8Array(0),
+          activePeers: [],
+        });
+      });
+      return ws;
+    };
+
+    const store = new MemoryOpStore();
+    const client = new LanCollabClient(
+      { endpointUrl: 'ws://127.0.0.1:8787/ws/mix', roomId: 'mix-room', displayName: 'Mix' },
+      { store, webSocketFactory: wsFactory },
+    );
+    t.after(async () => {
+      await client.dispose();
+      await store.close();
+    });
+
+    const errors = [];
+    client.subscribe({ onError: (e) => errors.push(e) });
+
+    await client.connect(new Uint8Array(0));
+    await client.sendDelta(utf8Enc.encode('op1-rate-limited'));
+    await client.sendDelta(utf8Enc.encode('op2-malformed'));
+
+    const ws = sockets[0];
+    ws.deliver({
+      type: RswsFrameType.ErrorFrame,
+      errorCode: RswsErrorCode.RateLimited,
+      reason: 'Slow down',
+    });
+    ws.deliver({
+      type: RswsFrameType.ErrorFrame,
+      errorCode: RswsErrorCode.MalformedFrame,
+      reason: 'Invalid RSOP op',
+    });
+
+    await waitUntil(() => errors.length === 2);
+    const remaining = await store.listPendingDeltas('mix-room');
+    assert.equal(remaining.length, 1, 'op1 must stay for retry while malformed op2 is evicted');
+    assert.equal(utf8Dec.decode(remaining[0].delta), 'op1-rate-limited');
+    assert.equal(client.state, 'connected');
+  }
+});
+
 

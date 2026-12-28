@@ -26,10 +26,11 @@ import {
   normalizeRange,
   parseClipboardData,
   serializeClipboardData,
+  stripCrossWorkbookExternalFormulas,
   type ClipboardSerializedPayload,
   type SupportedLocaleId,
 } from './clipboard.js';
-import { PASTE_ALL, type Axis, type AxisSpan, type FillMode, type PasteOptions, type SheetBackend } from './backend.js';
+import { PASTE_ALL, type Axis, type AxisSpan, type FillMode, type PasteNotice, type PasteOptions, type SheetBackend } from './backend.js';
 import type { CanvasViewportRenderer } from './canvas-renderer.js';
 import {
   canInsertFormulaReferenceAt,
@@ -354,6 +355,7 @@ export interface InputControllerCallbacks {
   ): void;
   onCommitCell?(coord: CellCoord, committedText: string): void;
   onClipboardWrite?(payload: ClipboardSerializedPayload): void;
+  onPasteNotice?(notice: PasteNotice): void;
   onRequestFind?(replaceMode: boolean): void;
   /** Returns `false` when the host suppresses core print handling so the shortcut can bubble. */
   onRequestPrint?(): boolean | void;
@@ -423,6 +425,7 @@ export class SpreadsheetInputController {
   private isCutMode = false;
   private internalClipboard: ClipboardSerializedPayload | null = null;
   private copySheetId = 0;
+  private copyWorkbookId: string | undefined = undefined;
   /** Ctrl+Shift+V was pressed: the paste event that follows takes values only. */
   private pastesValues = false;
   private formatPainter: { readonly sheetId: number; readonly range: CellRange; readonly keep: boolean } | null =
@@ -1186,6 +1189,7 @@ export class SpreadsheetInputController {
       }
       if (key === 'Escape') {
         ev.preventDefault?.();
+        ev.stopPropagation?.();
         this.cancelEdit();
         return true;
       }
@@ -1452,11 +1456,13 @@ export class SpreadsheetInputController {
     if (key === 'Escape') {
       if (this.formatPainter) {
         ev.preventDefault?.();
+        ev.stopPropagation?.();
         this.stopFormatPainter();
         return true;
       }
       if (this.copyRange) {
         ev.preventDefault?.();
+        ev.stopPropagation?.();
         this.copyRange = null;
         this.isCutMode = false;
         this.syncSelectionToBackend();
@@ -2510,14 +2516,19 @@ export class SpreadsheetInputController {
     const sheetIdx = this.backend.getActiveSheetIndex();
     const block = this.backend.getClipboardBlock(sheetIdx, range);
     const sheetLocale = this.backend.getLocale();
-    const payload = serializeClipboardData(block, {
-      sheetLocale,
-      machineLocale: machineLocale ?? sheetLocale,
-    });
+    const wbId = this.backend.getWorkbookInstanceId?.();
+    const payload = serializeClipboardData(
+      wbId ? { ...block, workbookId: wbId } : block,
+      {
+        sheetLocale,
+        machineLocale: machineLocale ?? sheetLocale,
+      },
+    );
 
     this.backend.copyRange?.(sheetIdx, range, isCut);
     this.copyRange = range;
     this.copySheetId = this.backend.listSheets()[sheetIdx]?.id ?? sheetIdx;
+    this.copyWorkbookId = wbId;
     this.isCutMode = isCut;
     this.internalClipboard = payload;
     this.syncSelectionToBackend();
@@ -2541,21 +2552,44 @@ export class SpreadsheetInputController {
     const ac = this.activeCell ?? this.getTopLeftVisibleCell();
     const sheetIdx = this.backend.getActiveSheetIndex();
     const targetLocale = this.backend.getLocale();
-    // Browsers rewrite the HTML on its way through the clipboard, so use the original if it is ours.
+    const currentWbId = this.backend.getWorkbookInstanceId?.();
+    // Browsers rewrite the HTML on its way through the clipboard, so use the original if it is ours
+    // AND came from the same loaded workbook instance (reloading a different workbook invalidates `isOwn`).
     const own = this.internalClipboard;
-    const isOwn = own !== null && lines(own.plainText) === lines(input.plainText ?? '');
-    const parsed = parseClipboardData(isOwn ? own : input, {
+    const sameOwnWorkbook =
+      this.copyWorkbookId === undefined ||
+      currentWbId === undefined ||
+      this.copyWorkbookId === currentWbId;
+    const isOwn = own !== null && sameOwnWorkbook && lines(own.plainText) === lines(input.plainText ?? '');
+    const parsedRaw = parseClipboardData(isOwn ? own : input, {
       sourceLocale: sourceLocale ?? targetLocale,
       targetLocale,
     });
-    if (parsed.rowCount === 0 || parsed.colCount === 0) return null;
+    if (parsedRaw.rowCount === 0 || parsedRaw.colCount === 0) return null;
+
+    const isSameWorkbook =
+      isOwn ||
+      (currentWbId !== undefined &&
+        parsedRaw.sourceWorkbookId !== undefined &&
+        parsedRaw.sourceWorkbookId === currentWbId);
+
+    // Cross-workbook paste: downgrade foreign `[n]` external formulas to cached values so they
+    // never silently rebind to the destination workbook's `[n]` link table.
+    let parsed = parsedRaw;
+    let downgradedExternalCount = 0;
+    if (!isSameWorkbook) {
+      const stripped = stripCrossWorkbookExternalFormulas(parsedRaw);
+      parsed = stripped.grid;
+      downgradedExternalCount = stripped.downgradedCount;
+    }
 
     const cut = this.isCutMode && isOwn ? this.copyRange : null;
     const cutSheetIdx = this.backend.listSheets().findIndex((s) => s.id === this.copySheetId);
     const pastedRange = this.edit((b) => {
       if (b.paste) {
         const target = this.pasteTarget(ac);
-        return (isOwn && b.paste(sheetIdx, target, null, options)) || b.paste(sheetIdx, target, parsed, options);
+        const pasteOpts = isSameWorkbook ? { ...options, sameWorkbook: true } : options;
+        return (isOwn && b.paste(sheetIdx, target, null, pasteOpts)) || b.paste(sheetIdx, target, parsed, pasteOpts);
       }
       let range: CellRange | null = null;
       b.batch(() => {
@@ -2567,6 +2601,16 @@ export class SpreadsheetInputController {
       return range;
     });
     if (!pastedRange) return null;
+    const backendNotice = this.backend.takeLastPasteNotice?.();
+    const totalNoticeCount =
+      downgradedExternalCount +
+      (backendNotice?.code === 'EXTERNAL_FORMULA_PASTED_AS_VALUES' ? backendNotice.count : 0);
+    if (totalNoticeCount > 0) {
+      this.callbacks.onPasteNotice?.({
+        code: 'EXTERNAL_FORMULA_PASTED_AS_VALUES',
+        count: totalNoticeCount,
+      });
+    }
     if (this.isCutMode) {
       this.copyRange = null;
       this.isCutMode = false;

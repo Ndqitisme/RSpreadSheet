@@ -48,8 +48,9 @@ export interface RSpreadsheetServerHandle {
   /** Probes `GET /health` against the running server instance. */
   checkHealth(timeoutMs?: number): Promise<ServerHealthStatus>;
   /**
-   * Gracefully shuts down the server (`SIGINT` on POSIX to flush WAL & save `.xlsx` atomically,
-   * clean termination on Windows) and guarantees the child process exits with zero zombies.
+   * Gracefully shuts down the server (`SIGTERM` on POSIX, stdin-EOF via `--shutdown-on-stdin-eof`
+   * on Windows) so it flushes WAL & saves `.xlsx` atomically, and guarantees the child process
+   * exits with zero zombies.
    */
   stop(timeoutMs?: number): Promise<ServerStopResult>;
 }
@@ -244,12 +245,18 @@ export async function startRSpreadsheetServer(
   const startupTimeoutMs = options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
   const pollIntervalMs = options.healthPollIntervalMs ?? DEFAULT_HEALTH_POLL_INTERVAL_MS;
 
-  const child = spawn(binaryPath, args, {
+  const useStdinEofShutdown = process.platform === 'win32';
+  const spawnArgs = useStdinEofShutdown ? [...args, '--shutdown-on-stdin-eof'] : args;
+
+  const child = spawn(binaryPath, spawnArgs, {
     cwd: options.cwd,
     env,
     shell: false,
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdio: [useStdinEofShutdown ? 'pipe' : 'ignore', 'pipe', 'pipe'],
     windowsHide: true,
+  });
+  child.stdin?.on('error', () => {
+    // Ignore EPIPE / teardown errors if the child exits before stdin is closed.
   });
 
   let actualHost: string | null = null;
@@ -318,6 +325,7 @@ export async function startRSpreadsheetServer(
   });
 
   const destroyStreams = (): void => {
+    child.stdin?.destroy?.();
     child.stdout?.destroy?.();
     child.stderr?.destroy?.();
   };
@@ -468,11 +476,13 @@ export async function startRSpreadsheetServer(
       let forced = false;
       const effectiveTimeout = Math.max(200, timeoutMs);
 
-      if (process.platform === 'win32') {
+      if (useStdinEofShutdown && child.stdin) {
+        // On Windows, child.kill('SIGTERM') invokes TerminateProcess and skips atomic .xlsx flush.
+        // Closing piped stdin with `--shutdown-on-stdin-eof` triggers graceful Rust server shutdown.
         try {
-          child.kill('SIGTERM');
+          child.stdin.end();
         } catch {
-          // Process may have exited between check and kill.
+          // Process/pipe may have closed between check and end().
         }
       } else {
         // On POSIX, Rust main.rs handles SIGTERM (and SIGINT) for graceful WAL flush + atomic .xlsx save;

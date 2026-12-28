@@ -178,6 +178,7 @@ test('rules added or changed at the same moment: both rules stay, one edit of th
   const limits = (s) => s.formats.map((rule) => rule.formula1).sort();
   const sendBoth = () => Promise.all([a.send('sendAll'), b.send('sendAll')]);
 
+  await Promise.all([a.send('offline'), b.send('offline')]);
   const id = await a.call('setConditionalFormat', 0, null, [range(0, 0, 3, 0)], above('1'), at);
   await b.call('setConditionalFormat', 0, null, [range(0, 0, 3, 0)], above('2'), at);
   await b.call('insertRows', 0, 1, 1);
@@ -188,15 +189,18 @@ test('rules added or changed at the same moment: both rules stay, one edit of th
   };
   await a.call('setDataValidation', 0, [range(0, 1, 3, 1)], list, at);
   await sendBoth();
+  await Promise.all([a.send('online'), b.send('online')]);
   await converge(a, b, ([s]) => {
     assert.deepEqual(limits(s), ['1', '2']);
     for (const rule of [...s.formats, ...s.validations]) assert.equal(rule.ranges[0].endRow, 4);
     assert.equal(s.validations.length, 1);
   });
 
+  await Promise.all([a.send('offline'), b.send('offline')]);
   await a.call('setConditionalFormat', 0, id, [range(0, 0, 4, 0)], above('10'), at);
   await b.call('setConditionalFormat', 0, id, [range(0, 0, 4, 0)], above('20'), at);
   await sendBoth();
+  await Promise.all([a.send('online'), b.send('online')]);
   await converge(a, b, ([s]) => {
     assert.equal(s.formats.length, 2);
     assert.ok(['10', '20'].includes(limits(s).find((limit) => limit !== '2')));
