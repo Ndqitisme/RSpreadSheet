@@ -50,10 +50,10 @@ use rspreadsheet_locale::{
 };
 use rspreadsheet_model::{
     CellCoord, CellError, CellStyle, CellValue, ColId, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, FormulaId,
-    RowId, SheetId, SheetStore, SheetVisibility, StringInterner, VisualRect, Workbook,
+    RowId, SheetId, SheetStore, SheetVisibility, VisualRect, Workbook,
 };
 use rspreadsheet_xlsx::{
-    DeferredFormula, ExternalLinkCache, FormulaExport, FormulaExportSource, LoadOptions,
+    DeferredFormula, FormulaExport, FormulaExportSource, LoadOptions,
     SpreadsheetFileFormat, UnsupportedContentReport, XlsxLoadPhase, XlsxStreamLoader,
     clear_unsupported_content, copy_preserved_sheet_protection, detect_format_magic,
     extract_external_link_count, extract_unsupported_content, extract_xf0_style,
@@ -169,33 +169,6 @@ pub(crate) struct VerbatimFormulaRecord {
     /// moved copy/paste where internal references inside this unparseable formula could not be
     /// shifted reliably.
     pub unshifted: bool,
-}
-
-/// Read-only `SheetReferenceResolver` backed by parsed `xl/externalLinks/externalLink*.xml` caches.
-struct CachedExternalResolver(ExternalLinkCache);
-
-impl SheetReferenceResolver for CachedExternalResolver {
-    fn resolve_sheet<'a>(&'a self, name: &str) -> Option<(&'a SheetStore, &'a StringInterner)> {
-        self.0.resolve_sheet(name)
-    }
-
-    fn has_cached_cell(&self, name: &str, visual_row: u32, visual_col: u32) -> bool {
-        self.0.has_cached_cell(name, visual_row, visual_col)
-    }
-
-    fn has_cached_range(
-        &self,
-        name: &str,
-        rect: VisualRect,
-        whole_cols: bool,
-        whole_rows: bool,
-    ) -> bool {
-        self.0.has_cached_range(name, rect, whole_cols, whole_rows)
-    }
-
-    fn resolve_external_defined_name(&self, book_or_sheet: &str, name: &str) -> Option<String> {
-        self.0.resolve_external_defined_name(book_or_sheet, name)
-    }
 }
 
 struct CalcFormulaExportAdapter<'a> {
@@ -1991,7 +1964,7 @@ impl WorkbookEngine {
             if ext_cache.is_empty() {
                 None
             } else {
-                Some(Arc::new(CachedExternalResolver(ext_cache)))
+                Some(Arc::new(ext_cache))
             };
         let mut calc = CalcGraph::with_culture(culture);
         calc.set_sheet_resolver(external_link_resolver.clone());
@@ -3696,7 +3669,7 @@ impl WorkbookEngine {
         self.external_link_resolver = if ext_cache.is_empty() {
             None
         } else {
-            Some(Arc::new(CachedExternalResolver(ext_cache)))
+            Some(Arc::new(ext_cache))
         };
         self.calc
             .set_sheet_resolver(self.external_link_resolver.clone());

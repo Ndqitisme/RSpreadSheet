@@ -84,6 +84,8 @@ import {
   type Rsf1OverlayInput,
   type Rsf1VAlignValue,
 } from './rsf1.js';
+import type { XlsDecodedSheet } from '@rspreadsheet/wasm-xls';
+import { EmptyPlaceholderBackend } from './empty-placeholder-backend.js';
 import {
   fallbackChangeCase,
   fallbackColumnStats,
@@ -1890,10 +1892,7 @@ export interface WasmModuleBinding {
   readonly isStale?: () => boolean;
 }
 
-export interface XlsDecodedSheet {
-  readonly name: string;
-  readonly tsv: string;
-}
+export type { XlsDecodedSheet };
 
 export type XlsLazyLoadResult =
   | { readonly kind: 'xlsx-bytes'; readonly bytes: Uint8Array }
@@ -2063,7 +2062,7 @@ export class WasmBackendAdapter implements SheetBackend {
   private lastAppliedTzOffset: number | null = null;
   private workbookInstanceId: string = allocateWorkbookInstanceId();
   /** Draws the blank grid until the engine is ready. Never receives edits. */
-  private readonly blank: StandaloneLightBackend;
+  private readonly blank: EmptyPlaceholderBackend;
   private readonly queuedEdits: (() => void)[] = [];
   private loadGeneration = 0;
 
@@ -2103,7 +2102,7 @@ export class WasmBackendAdapter implements SheetBackend {
     this.xlsLoader = options.xlsLazyLoader ?? ((bytes) => defaultLoadXlsChunk(bytes, this.localeId));
     this.timezoneOffsetProvider = options.timezoneOffsetMinutes ?? defaultLocalTimezoneOffsetMinutes;
     this.clockProvider = options.clockUnixMs ?? (() => Date.now());
-    this.blank = new StandaloneLightBackend({ localeId: this.localeId });
+    this.blank = new EmptyPlaceholderBackend({ localeId: this.localeId });
 
     if (options.wasmModule && typeof options.wasmModule === 'object') {
       this.binding = options.wasmModule;

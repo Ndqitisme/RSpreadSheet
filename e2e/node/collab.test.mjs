@@ -342,7 +342,7 @@ test('a change larger than one network frame does not hold up the next ones', as
 
 const rg = (startRow, startCol, endRow, endCol) => ({ startRow, startCol, endRow, endCol });
 const SPLIT = { delimiters: ',', mergeDelimiters: false, quote: '"', breaks: null, formats: ['general', 'general'] };
-const SUBTOTAL = { groupCol: 13, function: 9, cols: [14], replace: true, groupLabel: '{} C?ng', grandLabel: 'T?ng c?ng' };
+const SUBTOTAL = { groupCol: 13, function: 9, cols: [14], replace: true, groupLabel: '{} Cộng', grandLabel: 'Tổng cộng' };
 const WIDE = { rows: 9, cols: 16 };
 /** One edit of the page, announced to the room. */
 const act = async (u, method, ...args) => {
@@ -361,9 +361,9 @@ const undo = async (u) => {
   await u.send('sendAll');
 };
 
-test('split, remove duplicates, sort and subtotals by two people at once; undo only takes back one�s own', async (t) => {
+test("split, remove duplicates, sort and subtotals by two people at once; undo only takes back one's own", async (t) => {
   const r = await room(t);
-  const [a, b] = await Promise.all([user(t, 'An'), user(t, 'B�nh')]);
+  const [a, b] = await Promise.all([user(t, 'An'), user(t, 'Bình')]);
   await r.join(a);
   await r.join(b);
   await a.type([0, 0, 'a,1'], [1, 0, 'b,2'], [2, 0, 'c,3'], [0, 3, 'x'], [1, 3, 'y'], [2, 3, 'x'], [3, 3, 'z']);
@@ -377,7 +377,7 @@ test('split, remove duplicates, sort and subtotals by two people at once; undo o
   );
   await settle(a, b, start);
 
-  // 1. Same moment: An splits text to columns, B�nh sorts.
+  // 1. Same moment: An splits text to columns, Bình sorts.
   await Promise.all([
     act(a, 'splitText', 0, rg(0, 0, 2, 0), SPLIT, { row: 0, col: 0 }),
     act(b, 'sortRange', 0, rg(0, 6, 2, 6), [{ col: 6, by: 'value', descending: false }]),
@@ -390,7 +390,7 @@ test('split, remove duplicates, sort and subtotals by two people at once; undo o
   );
   await settle(a, b, split);
 
-  // 2. Same moment: An removes duplicates, B�nh adds subtotals (which inserts rows).
+  // 2. Same moment: An removes duplicates, Bình adds subtotals (which inserts rows).
   const [removed] = await Promise.all([
     act(a, 'removeDuplicates', 0, rg(0, 3, 3, 3), [3]),
     act(b, 'addSubtotals', 0, rg(0, 13, 2, 14), SUBTOTAL),
@@ -399,36 +399,36 @@ test('split, remove duplicates, sort and subtotals by two people at once; undo o
   const both = grid(
     row({ 0: 'a', 1: '1', 3: 'x', 6: 'a', 13: 'g1', 14: '1' }),
     row({ 0: 'b', 1: '2', 3: 'y', 6: 'b', 13: 'g1', 14: '2' }),
-    row({ 13: 'g1 C?ng', 14: '3' }),
+    row({ 13: 'g1 Cộng', 14: '3' }),
     row({ 0: 'c', 1: '3', 3: 'z', 6: 'c', 13: 'g2', 14: '5' }),
-    row({ 13: 'g2 C?ng', 14: '5' }),
-    row({ 13: 'T?ng c?ng', 14: '8' }),
+    row({ 13: 'g2 Cộng', 14: '5' }),
+    row({ 13: 'Tổng cộng', 14: '8' }),
   );
   await settle(a, b, both);
 
-  // An undoes: first the duplicates come back (B�nh's subtotals stay), then the split goes
-  // (B�nh's sort and subtotals stay).
+  // An undoes: first the duplicates come back (Bình's subtotals stay), then the split goes
+  // (Bình's sort and subtotals stay).
   await undo(a);
   await settle(a, b, grid(
     row({ 0: 'a', 1: '1', 3: 'x', 6: 'a', 13: 'g1', 14: '1' }),
     row({ 0: 'b', 1: '2', 3: 'y', 6: 'b', 13: 'g1', 14: '2' }),
-    row({ 13: 'g1 C?ng', 14: '3' }),
+    row({ 13: 'g1 Cộng', 14: '3' }),
     row({ 0: 'c', 1: '3', 3: 'x', 6: 'c', 13: 'g2', 14: '5' }),
-    row({ 13: 'g2 C?ng', 14: '5' }),
-    row({ 13: 'T?ng c?ng', 14: '8' }),
+    row({ 13: 'g2 Cộng', 14: '5' }),
+    row({ 13: 'Tổng cộng', 14: '8' }),
     row({ 3: 'z' }),
   ));
   await undo(a);
   await settle(a, b, grid(
     row({ 0: 'a,1', 3: 'x', 6: 'a', 13: 'g1', 14: '1' }),
     row({ 0: 'b,2', 3: 'y', 6: 'b', 13: 'g1', 14: '2' }),
-    row({ 13: 'g1 C?ng', 14: '3' }),
+    row({ 13: 'g1 Cộng', 14: '3' }),
     row({ 0: 'c,3', 3: 'x', 6: 'c', 13: 'g2', 14: '5' }),
-    row({ 13: 'g2 C?ng', 14: '5' }),
-    row({ 13: 'T?ng c?ng', 14: '8' }),
+    row({ 13: 'g2 Cộng', 14: '5' }),
+    row({ 13: 'Tổng cộng', 14: '8' }),
     row({ 3: 'z' }),
   ));
-  // B�nh undoes: the subtotals go (An's work was already taken back), then the sort.
+  // Bình undoes: the subtotals go (An's work was already taken back), then the sort.
   await undo(b);
   await settle(a, b, grid(
     row({ 0: 'a,1', 3: 'x', 6: 'a', 13: 'g1', 14: '1' }),
@@ -442,7 +442,7 @@ test('split, remove duplicates, sort and subtotals by two people at once; undo o
 
 test('split, remove duplicates, sort and subtotals by two people at once; the one who undoes second still only takes back their own', async (t) => {
   const r = await room(t);
-  const [a, b] = await Promise.all([user(t, 'An'), user(t, 'B�nh')]);
+  const [a, b] = await Promise.all([user(t, 'An'), user(t, 'Bình')]);
   await r.join(a);
   await r.join(b);
   await a.type([0, 0, 'a,1'], [1, 0, 'b,2'], [2, 0, 'c,3'], [0, 3, 'x'], [1, 3, 'y'], [2, 3, 'x'], [3, 3, 'z']);
@@ -456,7 +456,7 @@ test('split, remove duplicates, sort and subtotals by two people at once; the on
   );
   await settle(a, b, start);
 
-  // 1. Same moment: An splits text to columns, B�nh sorts.
+  // 1. Same moment: An splits text to columns, Bình sorts.
   await Promise.all([
     act(a, 'splitText', 0, rg(0, 0, 2, 0), SPLIT, { row: 0, col: 0 }),
     act(b, 'sortRange', 0, rg(0, 6, 2, 6), [{ col: 6, by: 'value', descending: false }]),
@@ -469,7 +469,7 @@ test('split, remove duplicates, sort and subtotals by two people at once; the on
   );
   await settle(a, b, split);
 
-  // 2. Same moment: An removes duplicates, B�nh adds subtotals (which inserts rows).
+  // 2. Same moment: An removes duplicates, Bình adds subtotals (which inserts rows).
   const [removed] = await Promise.all([
     act(a, 'removeDuplicates', 0, rg(0, 3, 3, 3), [3]),
     act(b, 'addSubtotals', 0, rg(0, 13, 2, 14), SUBTOTAL),
@@ -478,14 +478,14 @@ test('split, remove duplicates, sort and subtotals by two people at once; the on
   const both = grid(
     row({ 0: 'a', 1: '1', 3: 'x', 6: 'a', 13: 'g1', 14: '1' }),
     row({ 0: 'b', 1: '2', 3: 'y', 6: 'b', 13: 'g1', 14: '2' }),
-    row({ 13: 'g1 C?ng', 14: '3' }),
+    row({ 13: 'g1 Cộng', 14: '3' }),
     row({ 0: 'c', 1: '3', 3: 'z', 6: 'c', 13: 'g2', 14: '5' }),
-    row({ 13: 'g2 C?ng', 14: '5' }),
-    row({ 13: 'T?ng c?ng', 14: '8' }),
+    row({ 13: 'g2 Cộng', 14: '5' }),
+    row({ 13: 'Tổng cộng', 14: '8' }),
   );
   await settle(a, b, both);
 
-  // B�nh undoes first: the subtotals go and the sort goes, An's split and duplicates stay.
+  // Bình undoes first: the subtotals go and the sort goes, An's split and duplicates stay.
   await undo(b);
   await settle(a, b, grid(
     row({ 0: 'a', 1: '1', 3: 'x', 6: 'a', 13: 'g1', 14: '1' }),

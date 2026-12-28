@@ -1,9 +1,9 @@
 /**
- * @rspreadsheet/core — Soft-UI Mac-Grade Chrome Tokens, Stylesheet, I18n & Formula Autocomplete
+ * @rspreadsheet/core — Chrome Tokens, Stylesheet, 3-Language I18n & Formula Autocomplete
  *
  * - Consumes `@rspreadsheet/theme` (`LIGHT_CANVAS_TOKENS`, `DARK_CANVAS_TOKENS`, `PEER_PRESENCE_PALETTE`,
  *   `renderIconSvg`, `hasIcon`) directly as the single source of truth — 0 duplicated hex tokens or SVGs.
- * - Industrial bilingual copy (`vi-VN` & `en-US`) free of colloquial filler words.
+ * - Industrial 3-language UI copy (`vi-VN`, `en-US`, `zh-CN`) free of colloquial filler words.
  * - Built-in Excel 365 function catalog merged dynamically with `PluginRegistry.listFunctionAutocomplete`.
  *
  * Licensed under MIT OR Apache-2.0.
@@ -36,7 +36,7 @@ export {
 };
 
 /* ============================================================================
- * 1. Industrial Bilingual UI Copy (`vi-VN` & `en-US`)
+ * 1. Industrial 3-Language UI Copy (`vi-VN`, `en-US`, `zh-CN`)
  * ============================================================================ */
 
 export interface ChromeMessages {

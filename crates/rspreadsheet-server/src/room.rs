@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rspreadsheet_calc::{
-    CalcGraph, SheetReferenceResolver, parse_formula, scan_raw_external_workbook_indices,
+    CalcGraph, parse_formula, scan_raw_external_workbook_indices,
 };
 use rspreadsheet_collab::{
     AckCheckpointFrame, BOOTSTRAP_PEER_ID, CellContent, CellRegister, CollabReplica,
@@ -33,13 +33,13 @@ use rspreadsheet_locale::NumberCulture;
 use rspreadsheet_model::utf8::{prefix_at_most_bytes, strip_ascii_prefix_ignore_case};
 use rspreadsheet_model::{
     BorderEdge, BorderStyle, CellBorders, CellCoord, CellStyle, CellValue, ColId, FormulaId,
-    HorizontalAlign, MAX_PEER_ID, RowId, SheetId, SheetStore, StringInterner, StyleId,
-    UnderlineStyle, UnknownPartsStore, VerticalAlign, VisualRect, Workbook,
+    HorizontalAlign, MAX_PEER_ID, RowId, SheetId, SheetStore, StyleId, UnderlineStyle,
+    UnknownPartsStore, VerticalAlign, Workbook,
 };
 use rspreadsheet_xlsx::{
-    DEFAULT_MAX_UNCOMPRESSED_BYTES, DeferredFormula, ExternalLinkCache, FormulaExport, LoadOptions,
-    MapFormulaSource, extract_external_link_count, extract_xf0_style, parse_external_link_cache,
-    read_xlsx_bytes, write_xlsx_bytes_with_xf0,
+    DEFAULT_MAX_UNCOMPRESSED_BYTES, DeferredFormula, FormulaExport, LoadOptions, MapFormulaSource,
+    extract_external_link_count, extract_xf0_style, parse_external_link_cache, read_xlsx_bytes,
+    write_xlsx_bytes_with_xf0,
 };
 use tokio::sync::{Mutex, mpsc};
 
@@ -74,32 +74,6 @@ pub const PEER_OUTBOUND_QUEUE_CAPACITY: usize = 256;
 /// High-bit sentinel base for unparseable formulas on server `.xlsx` export so they can NEVER
 /// collide with `CalcGraph`'s sequential `1..` `FormulaId` space.
 const SERVER_FALLBACK_FORMULA_ID_BASE: u32 = 0x8000_0000;
-
-struct ServerExternalLinkResolver(ExternalLinkCache);
-
-impl SheetReferenceResolver for ServerExternalLinkResolver {
-    fn resolve_sheet<'a>(&'a self, name: &str) -> Option<(&'a SheetStore, &'a StringInterner)> {
-        self.0.resolve_sheet(name)
-    }
-
-    fn has_cached_cell(&self, name: &str, visual_row: u32, visual_col: u32) -> bool {
-        self.0.has_cached_cell(name, visual_row, visual_col)
-    }
-
-    fn has_cached_range(
-        &self,
-        name: &str,
-        rect: VisualRect,
-        whole_cols: bool,
-        whole_rows: bool,
-    ) -> bool {
-        self.0.has_cached_range(name, rect, whole_cols, whole_rows)
-    }
-
-    fn resolve_external_defined_name(&self, book_or_sheet: &str, name: &str) -> Option<String> {
-        self.0.resolve_external_defined_name(book_or_sheet, name)
-    }
-}
 
 /// Size of the deltas a joining peer receives the workbook in.
 const MAX_CATCH_UP_DELTA_BYTES: usize = 4 * 1024 * 1024;
@@ -858,7 +832,7 @@ impl RoomState {
         }
         let ext_cache = parse_external_link_cache(&export_wb);
         if !ext_cache.is_empty() {
-            calc.set_sheet_resolver(Some(Arc::new(ServerExternalLinkResolver(ext_cache))));
+            calc.set_sheet_resolver(Some(Arc::new(ext_cache)));
         }
         let mut pre_existing_cached: HashMap<CellCoord, CellValue> = HashMap::new();
         let mut bound_fids: HashMap<CellCoord, FormulaId> = HashMap::new();
@@ -1015,7 +989,7 @@ fn bootstrap_replica_with_formulas(
         let mut calc = CalcGraph::with_culture(NumberCulture::EN_US);
         let ext_cache = parse_external_link_cache(wb);
         if !ext_cache.is_empty() {
-            calc.set_sheet_resolver(Some(Arc::new(ServerExternalLinkResolver(ext_cache))));
+            calc.set_sheet_resolver(Some(Arc::new(ext_cache)));
         }
         let formula_coord_set: HashSet<CellCoord> = deferred.iter().map(|df| df.coord).collect();
         for df in deferred {

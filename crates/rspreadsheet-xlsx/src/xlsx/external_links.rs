@@ -50,6 +50,30 @@ pub struct ExternalCachedBook {
     pub sheet_scoped_names: HashMap<(String, String), String>,
 }
 
+impl rspreadsheet_model::SheetReferenceResolver for ExternalLinkCache {
+    fn resolve_sheet<'a>(&'a self, name: &str) -> Option<(&'a SheetStore, &'a StringInterner)> {
+        ExternalLinkCache::resolve_sheet(self, name)
+    }
+
+    fn has_cached_cell(&self, name: &str, visual_row: u32, visual_col: u32) -> bool {
+        ExternalLinkCache::has_cached_cell(self, name, visual_row, visual_col)
+    }
+
+    fn has_cached_range(
+        &self,
+        name: &str,
+        rect: VisualRect,
+        whole_cols: bool,
+        whole_rows: bool,
+    ) -> bool {
+        ExternalLinkCache::has_cached_range(self, name, rect, whole_cols, whole_rows)
+    }
+
+    fn resolve_external_defined_name(&self, book_or_sheet: &str, name: &str) -> Option<String> {
+        ExternalLinkCache::resolve_external_defined_name(self, book_or_sheet, name)
+    }
+}
+
 /// Read-only cache of all `xl/externalLinks/externalLink*.xml` parts in a workbook.
 #[derive(Clone, Debug, Default)]
 pub struct ExternalLinkCache {

@@ -62,6 +62,10 @@ const api = {
   SaveCancelledError,
 };
 
-(globalThis as unknown as Record<string, unknown>)['RSpreadsheetEditor'] = api;
+interface EditorIifeGlobalScope {
+  RSpreadsheetEditor?: typeof api;
+}
+
+(globalThis as EditorIifeGlobalScope).RSpreadsheetEditor = api;
 
 export default api;

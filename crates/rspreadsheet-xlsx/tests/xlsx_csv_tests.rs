@@ -1747,18 +1747,26 @@ fn regression_n3_extlst_root_and_custom_namespaces_w3c_strict_validation() {
 
 #[test]
 fn regression_n4_calc_xlfn_100_percent_sync_and_let_lambda_complex_scoping() {
-    // 1. Mechanical 1-to-1 verification against `crates/rspreadsheet-calc/src/xlfn.rs`!
+    // 1. Verify single source of truth in `rspreadsheet-model/src/xlfn.rs` and delegation in both crates.
+    let model_xlfn_src = include_str!("../../rspreadsheet-model/src/xlfn.rs");
     let calc_xlfn_src = include_str!("../../rspreadsheet-calc/src/xlfn.rs");
     let prefix_src = include_str!("../src/xlsx/prefix.rs");
 
-    let body_start = calc_xlfn_src
+    let calc_xlfn_prod = calc_xlfn_src.split("#[cfg(test)]").next().unwrap_or(calc_xlfn_src);
+    assert!(
+        calc_xlfn_prod.contains("rspreadsheet_model::xlfn::")
+            && !calc_xlfn_prod.contains("\"_xlfn._xlws.\""),
+        "rspreadsheet-calc::xlfn must re-export rspreadsheet_model::xlfn instead of duplicating the table"
+    );
+    assert!(
+        prefix_src.contains("rspreadsheet_model::xlfn::openxml_function_prefix"),
+        "rspreadsheet-xlsx::xlsx::prefix must delegate to rspreadsheet_model::xlfn::openxml_function_prefix"
+    );
+
+    let body_start = model_xlfn_src
         .find("pub fn openxml_function_prefix")
         .expect("openxml_function_prefix exists");
-    let body_end = calc_xlfn_src[body_start..]
-        .find("pub fn is_volatile_function_name")
-        .map(|off| body_start + off)
-        .unwrap_or(calc_xlfn_src.len());
-    let fn_body = &calc_xlfn_src[body_start..body_end];
+    let fn_body = &model_xlfn_src[body_start..];
 
     let xlws_split = fn_body
         .find("\"_xlfn._xlws.\"")
@@ -1795,12 +1803,12 @@ fn regression_n4_calc_xlfn_100_percent_sync_and_let_lambda_complex_scoping() {
         names
     };
 
-    let calc_xlws_fns = extract_quoted_upper_names(&fn_body[..xlws_split]);
-    let calc_xlfn_fns = extract_quoted_upper_names(&fn_body[xlws_split + 14..xlfn_split]);
-    assert_eq!(calc_xlws_fns.len(), 3);
-    assert_eq!(calc_xlfn_fns.len(), 102);
+    let model_xlws_fns = extract_quoted_upper_names(&fn_body[..xlws_split]);
+    let model_xlfn_fns = extract_quoted_upper_names(&fn_body[xlws_split + 14..xlfn_split]);
+    assert_eq!(model_xlws_fns.len(), 3);
+    assert_eq!(model_xlfn_fns.len(), 102);
 
-    for f in &calc_xlws_fns {
+    for f in &model_xlws_fns {
         let call = format!("{f}(A1)");
         assert_eq!(
             ensure_openxml_formula_prefixes(&call),
@@ -1808,7 +1816,7 @@ fn regression_n4_calc_xlfn_100_percent_sync_and_let_lambda_complex_scoping() {
             "mismatch on _xlfn._xlws. function {f}"
         );
     }
-    for f in &calc_xlfn_fns {
+    for f in &model_xlfn_fns {
         let call = if f == "LET" {
             "LET(a,1,a)".to_string()
         } else if f == "LAMBDA" {
@@ -1819,32 +1827,9 @@ fn regression_n4_calc_xlfn_100_percent_sync_and_let_lambda_complex_scoping() {
         let got = ensure_openxml_formula_prefixes(&call);
         assert!(
             got.starts_with(&format!("_xlfn.{f}(")),
-            "function {f} from calc/xlfn.rs must start with _xlfn.{f}(, got {got:?}"
+            "function {f} from model/xlfn.rs must start with _xlfn.{f}(, got {got:?}"
         );
     }
-
-    // Also verify `prefix.rs` has ZERO extra functions absent from `calc/src/xlfn.rs`!
-    let p_xlws_pos = prefix_src
-        .find("fn needs_xlfn_xlws_prefix")
-        .expect("needs_xlfn_xlws_prefix");
-    let p_xlfn_pos = prefix_src
-        .find("fn needs_xlfn_prefix")
-        .expect("needs_xlfn_prefix");
-    let p_strip_pos = prefix_src
-        .find("pub fn strip_openxml_formula_prefixes")
-        .expect("strip_openxml_formula_prefixes");
-    let prefix_xlws_set: HashSet<String> =
-        extract_quoted_upper_names(&prefix_src[p_xlws_pos..p_xlfn_pos])
-            .into_iter()
-            .collect();
-    let prefix_xlfn_set: HashSet<String> =
-        extract_quoted_upper_names(&prefix_src[p_xlfn_pos..p_strip_pos])
-            .into_iter()
-            .collect();
-    let calc_xlws_set: HashSet<String> = calc_xlws_fns.into_iter().collect();
-    let calc_xlfn_set: HashSet<String> = calc_xlfn_fns.into_iter().collect();
-    assert_eq!(prefix_xlws_set, calc_xlws_set);
-    assert_eq!(prefix_xlfn_set, calc_xlfn_set);
 
     // Explicitly check standard ECMA-376 functions stay unprefixed:
     for std_fn in ["WORKDAY.INTL", "NETWORKDAYS.INTL", "SUM", "VLOOKUP", "MMULT"] {

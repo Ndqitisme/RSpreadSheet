@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rspreadsheet_io_xls::{DeferredXlsFormula, XlsLoadOptions, read_xls_bytes_with_options};
-use rspreadsheet_model::{Workbook, format_a1};
+use rspreadsheet_model::Workbook;
 use rspreadsheet_xlsx::{
     DeferredFormula, EmptyFormulaSource, FormulaExport, IoError, LoadOptions, MapFormulaSource,
     OpcError, SpreadsheetFileFormat, detect_format_magic, inspect_xlsx_metadata,
@@ -2170,12 +2170,6 @@ fn scan_existing_recovery_tab_ids(recovery_dir: &Path) -> BTreeSet<TabId> {
     }
 
     ids
-}
-
-/// Helper formatting an A1 coordinate label for diagnostics.
-#[inline]
-pub fn format_cell_a1(row: u32, col: u32) -> String {
-    format_a1(row, col, false, false)
 }
 
 fn read_lan_session_metadata(session_dir: &Path) -> Option<LanSessionMetadata> {

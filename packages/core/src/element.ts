@@ -45,7 +45,6 @@ import {
 import {
   EMPTY_UNSUPPORTED_CONTENT_REPORT,
   PASTE_ALL,
-  StandaloneLightBackend,
   normalizeUnsupportedContentReport,
   type BackendSheetChangeNotification,
   type CellStylePatch,
@@ -54,6 +53,7 @@ import {
   type SheetEdit,
   type UnsupportedContentReport,
 } from './backend.js';
+import { createDefaultSheetBackend } from './default-backend.js';
 import { CanvasViewportRenderer } from './canvas-renderer.js';
 import { CellPrompt } from './cell-prompt.js';
 import { filterRange } from './features/data-range.js';
@@ -209,7 +209,7 @@ export class RSpreadsheetController {
 
     this._backend =
       options.backend ??
-      new StandaloneLightBackend({
+      createDefaultSheetBackend({
         localeId: this._locale,
         mode: this._mode,
       });
@@ -2848,6 +2848,20 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         this.inputController?.pasteFromKeys({ html, plainText });
       }
     });
+  }
+
+  /** Synchronizes the canvas renderer viewport to the element's current CSS box and repaints. */
+  resizeViewport(): void {
+    if (!this.renderer) return;
+    const rect = (this.canvasStageEl ?? this).getBoundingClientRect?.();
+    if (!rect || rect.width <= 0 || rect.height <= 0) return;
+    const w = Math.max(100, Math.round(rect.width));
+    const h = Math.max(100, Math.round(rect.height));
+    const dpr = (typeof window !== 'undefined' && window.devicePixelRatio) || 1;
+    this.cachedStageWidth = w;
+    this.cachedStageHeight = h;
+    this.renderer.setViewport({ viewportWidth: w, viewportHeight: h, dpr }, true);
+    this.renderer.renderNow();
   }
 
   private setupMediaAndResizeObservers(): void {

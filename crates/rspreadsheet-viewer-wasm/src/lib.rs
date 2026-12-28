@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use rspreadsheet_layout::{
-    CanvasHit, CellInkMap, FindMatchInput, FrameEncoder, RenderFrameInput, RuleCache, RuleContext,
+    CanvasHit, FindMatchInput, FrameEncoder, RenderFrameInput, RuleCache, RuleContext,
     RuleFormulas, RuleValue, ThemePalette, ViewportSpatialIndex, default_col_header_height_px,
     default_row_header_width_px,
 };
@@ -134,8 +134,6 @@ pub struct ViewerEngine {
     wb: Workbook,
     spatials: Vec<ViewportSpatialIndex>,
     encoder: FrameEncoder,
-    #[allow(dead_code)]
-    ink_map: CellInkMap,
     rule_cache: RuleCache,
     dark_mode: bool,
     locale_id: String,
@@ -172,7 +170,6 @@ impl ViewerEngine {
             wb,
             spatials,
             encoder: FrameEncoder::with_palette(palette),
-            ink_map: CellInkMap::from_palette(&palette),
             rule_cache: RuleCache::default(),
             dark_mode: false,
             locale_id: resolved,
@@ -296,7 +293,6 @@ impl ViewerEngine {
         if self.dark_mode != dark {
             self.dark_mode = dark;
             let palette = ThemePalette::for_mode(dark);
-            self.ink_map = CellInkMap::from_palette(&palette);
             self.encoder.set_theme_palette(palette);
         }
     }
@@ -314,7 +310,6 @@ impl ViewerEngine {
         palette.cell_back = cell_back;
         palette.cell_text = cell_text;
         palette.grid_line = grid_line;
-        self.ink_map = CellInkMap::from_palette(&palette);
         self.encoder.set_theme_palette(palette);
     }
 

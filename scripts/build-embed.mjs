@@ -16,29 +16,32 @@
 import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 
-import { findWasmOpt } from './build-viewer.mjs';
+import {
+  REPO_ROOT,
+  WASM_OPT_FLAGS,
+  findWasmOpt,
+  loadEsbuild,
+  patchWasmGlueForTrapReset,
+  resolveTscJsPath,
+  runChecked,
+  safeRealpath,
+} from './lib/build-common.mjs';
 
-const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = fs.realpathSync(path.resolve(SCRIPT_DIR, '..'));
 const EMBED_PKG_DIR = path.join(REPO_ROOT, 'packages', 'embed');
 const EMBED_DIST_DIR = path.join(EMBED_PKG_DIR, 'dist');
 const VIEWER_PKG_DIR = path.join(REPO_ROOT, 'packages', 'viewer');
 const ARTIFACT_OUT_DIR = path.join(REPO_ROOT, 'artifacts', 'embed', 'rspreadsheet');
-
-const WASM_OPT_FLAGS = [
-  '-Oz',
-  '--enable-bulk-memory',
-  '--enable-nontrapping-float-to-int',
-  '--enable-sign-ext',
-  '--enable-mutable-globals',
-  '--enable-reference-types',
-  '--converge',
-];
+const CORE_EMPTY_BACKEND_PATH = path.join(
+  REPO_ROOT,
+  'packages',
+  'core',
+  'src',
+  'empty-placeholder-backend.ts',
+);
 
 function shortHash(buf) {
   return crypto.createHash('sha256').update(buf).digest('hex').slice(0, 8);
@@ -46,61 +49,6 @@ function shortHash(buf) {
 
 function sha256Hex(buf) {
   return crypto.createHash('sha256').update(buf).digest('hex');
-}
-
-function safeRealpath(candidate) {
-  if (!candidate) return null;
-  try {
-    return fs.realpathSync(candidate);
-  } catch {
-    return path.resolve(candidate);
-  }
-}
-
-function loadEsbuild() {
-  const require = createRequire(import.meta.url);
-  try {
-    return require('esbuild');
-  } catch {
-    const pnpmDir = path.join(REPO_ROOT, 'node_modules', '.pnpm');
-    if (fs.existsSync(pnpmDir)) {
-      const hit = fs.readdirSync(pnpmDir).find((d) => d.startsWith('esbuild@'));
-      if (hit) {
-        return require(path.join(pnpmDir, hit, 'node_modules', 'esbuild'));
-      }
-    }
-    throw new Error('Could not locate esbuild in workspace node_modules.');
-  }
-}
-
-function resolveTscJsPath() {
-  const candidates = [
-    path.join(EMBED_PKG_DIR, 'node_modules', 'typescript', 'bin', 'tsc'),
-    path.join(REPO_ROOT, 'packages', 'core', 'node_modules', 'typescript', 'bin', 'tsc'),
-    path.join(REPO_ROOT, 'node_modules', 'typescript', 'bin', 'tsc'),
-  ];
-  for (const c of candidates) {
-    if (fs.existsSync(c)) return c;
-  }
-  const pnpmDir = path.join(REPO_ROOT, 'node_modules', '.pnpm');
-  if (fs.existsSync(pnpmDir)) {
-    const hit = fs.readdirSync(pnpmDir).find((d) => d.startsWith('typescript@'));
-    if (hit) {
-      const p = path.join(pnpmDir, hit, 'node_modules', 'typescript', 'bin', 'tsc');
-      if (fs.existsSync(p)) return p;
-    }
-  }
-  return null;
-}
-
-function runChecked(cmd, args, options = {}) {
-  const res = spawnSync(cmd, args, {
-    stdio: 'inherit',
-    shell: process.platform === 'win32' && cmd.endsWith('.cmd'),
-    ...options,
-  });
-  if (res.error) throw res.error;
-  if (res.status !== 0) process.exit(res.status ?? 1);
 }
 
 /**
@@ -134,7 +82,7 @@ export function readGitVersionInfo(cwd = REPO_ROOT) {
  *    `@rspreadsheet/collab`, `node:fs/promises`, `node:zlib`) with zero-byte runtime stubs so
  *    esbuild produces 100% self-contained browser bundles with 0 B collab/xls startup weight.
  */
-function createBrowserIifePlugin() {
+function createBrowserIifePlugin({ stripStandaloneBackend = false } = {}) {
   const stubbedSpecifiers = new Set([
     '@rspreadsheet/wasm',
     '@rspreadsheet/wasm-xls',
@@ -145,6 +93,14 @@ function createBrowserIifePlugin() {
   return {
     name: 'rspreadsheet-browser-iife',
     setup(build) {
+      if (stripStandaloneBackend) {
+        build.onResolve({ filter: /^\.\/default-backend\.js$/ }, (args) => {
+          if (args.importer && /[\\/]packages[\\/]core[\\/](src|dist)[\\/]/.test(args.importer)) {
+            return { path: CORE_EMPTY_BACKEND_PATH };
+          }
+          return null;
+        });
+      }
       build.onResolve(
         { filter: /^(@rspreadsheet\/(wasm|wasm-xls|collab)|node:(fs\/promises|zlib))$/ },
         (args) => {
@@ -158,40 +114,10 @@ function createBrowserIifePlugin() {
         )});}\nexport function loadWasmModule(){throw new Error("Use IIFE WASM loader");}\nexport function convertXlsToXlsx(){throw new Error("Use lazy .xls loader");}\nexport class LanCollabClient{constructor(){throw new Error("LAN collab is disabled in embed IIFE");}}\nexport function readFile(){throw new Error("node:fs/promises unavailable in browser");}\nexport function gunzipSync(){throw new Error("node:zlib unavailable in browser");}\n`,
         loader: 'js',
       }));
-      build.onLoad({ filter: /rspreadsheet_(wasm|viewer)\.js$/ }, (args) => {
-        let text = fs.readFileSync(args.path, 'utf8');
-        if (!text.includes('__rs_make_finalizer')) {
-          const helper =
-            `let __rs_wasm_gen = 0;\n` +
-            `function __rs_make_finalizer(freeFn) {\n` +
-            `    if (typeof FinalizationRegistry === 'undefined') return { register: () => {}, unregister: () => {} };\n` +
-            `    const reg = new FinalizationRegistry((held) => {\n` +
-            `        if (held && held.gen === __rs_wasm_gen && wasm) {\n` +
-            `            try { freeFn(held.ptr, 1); } catch {}\n` +
-            `        }\n` +
-            `    });\n` +
-            `    return {\n` +
-            `        register(target, ptr, token) { reg.register(target, { ptr, gen: __rs_wasm_gen }, token); },\n` +
-            `        unregister(token) { reg.unregister(token); },\n` +
-            `    };\n` +
-            `}\n`;
-          text = helper + text.replace(
-            /new FinalizationRegistry\(ptr => wasm\.(__wbg_\w+_free)\(ptr, 1\)\)/g,
-            '__rs_make_finalizer((ptr, a) => wasm.$1(ptr, a))',
-          );
-        }
-        if (!text.includes('__rspreadsheet_reset')) {
-          const resetMatch = text.match(/cached\w+Memory0\s*=\s*null;/g) || [];
-          const resets = [...new Set(resetMatch)].join('\n    ');
-          text += `\nexport function __rspreadsheet_reset() {\n    __rs_wasm_gen += 1;\n    wasm = undefined;\n    wasmInstance = undefined;\n    wasmModule = undefined;\n    __wbg_init_promise = undefined;\n    ${resets}\n}\n`;
-        } else if (!text.includes('__rs_wasm_gen += 1')) {
-          text = text.replace(
-            'export function __rspreadsheet_reset() {',
-            'export function __rspreadsheet_reset() {\n    __rs_wasm_gen += 1;',
-          );
-        }
-        return { contents: text, loader: 'js' };
-      });
+      build.onLoad({ filter: /rspreadsheet_(wasm|viewer)\.js$/ }, (args) => ({
+        contents: patchWasmGlueForTrapReset(fs.readFileSync(args.path, 'utf8')),
+        loader: 'js',
+      }));
     },
   };
 }
@@ -260,6 +186,8 @@ async function buildSelfContainedEmbedDist(esbuild, { requireReadme }) {
     platform: 'neutral',
     external: [
       '@rspreadsheet/core',
+      '@rspreadsheet/viewer',
+      '@rspreadsheet/viewer/wasm-utils',
       '@rspreadsheet/wasm',
       '@rspreadsheet/wasm-xls',
       'node:fs/promises',
@@ -270,7 +198,7 @@ async function buildSelfContainedEmbedDist(esbuild, { requireReadme }) {
   // 2. Emit clean `.d.ts` files via tsc
   const typesOutDir = path.join(EMBED_DIST_DIR, 'types');
   fs.rmSync(typesOutDir, { recursive: true, force: true });
-  const tscJs = resolveTscJsPath();
+  const tscJs = resolveTscJsPath([EMBED_PKG_DIR]);
   if (tscJs) {
     runChecked(
       process.execPath,
@@ -413,7 +341,7 @@ async function buildSelfContainedEmbedDist(esbuild, { requireReadme }) {
       __RS_EDITOR_WASM_RAW__: JSON.stringify(editorWasm.rawName),
       __RS_XLS_LOADER_JS__: JSON.stringify(xlsLoaderName),
     },
-    plugins: [createBrowserIifePlugin()],
+    plugins: [createBrowserIifePlugin({ stripStandaloneBackend: true })],
   });
 
   // 9. Verify emitted IIFE scripts contain zero unresolved `import.meta.url` or bare `@rspreadsheet/` imports

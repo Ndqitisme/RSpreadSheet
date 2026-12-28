@@ -64,7 +64,13 @@ const api = {
     createVue3Component(h, mount),
 };
 
-(globalThis as unknown as Record<string, unknown>)['RSpreadsheetViewer'] = api;
-(globalThis as unknown as Record<string, unknown>)['RSpreadsheetViewerVue2'] = Vue2Component;
+interface ViewerIifeGlobalScope {
+  RSpreadsheetViewer?: typeof api;
+  RSpreadsheetViewerVue2?: typeof Vue2Component;
+}
+
+const globalScope = globalThis as ViewerIifeGlobalScope;
+globalScope.RSpreadsheetViewer = api;
+globalScope.RSpreadsheetViewerVue2 = Vue2Component;
 
 export default api;

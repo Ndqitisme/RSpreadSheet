@@ -8,46 +8,15 @@ use std::sync::Arc;
 use rspreadsheet_locale::{NumberCulture, round_15_significant};
 use rspreadsheet_model::{
     AxisIndex, CellCoord, CellError, CellValue, ColId, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, RowId,
-    SheetId, SheetStore, StableAxisId, StringInterner, TableDef, VisualRect, Workbook,
-    col_index_to_letters, excel_names_eq_ignore_case, format_a1, quote_sheet_name,
+    SheetId, SheetStore, StableAxisId, TableDef, VisualRect, Workbook, col_index_to_letters,
+    excel_names_eq_ignore_case, format_a1, quote_sheet_name,
 };
+pub use rspreadsheet_model::SheetReferenceResolver;
 
 use crate::functions::is_known_builtin;
 use crate::xlfn::{
     is_dynamic_array_function_name, is_volatile_function_name, openxml_function_prefix,
 };
-
-/// Resolves external or cross-workbook sheet names during formula evaluation
-/// (inheriting ReoGrid `NOTICE.md` 2026-10-21: missing sheets evaluate to `#REF!`,
-/// never silently falling back to the formula's own worksheet).
-pub trait SheetReferenceResolver: Send + Sync {
-    /// Looks up an external worksheet and its workbook string interner by unquoted sheet name.
-    fn resolve_sheet<'a>(&'a self, name: &str) -> Option<(&'a SheetStore, &'a StringInterner)>;
-
-    /// Returns `true` when `(visual_row, visual_col)` is explicitly present in cached external
-    /// sheet data. Defaults to `true` for live in-memory external workbooks; read-only
-    /// `xl/externalLinks/` caches return `false` for cells omitted from `<sheetData>`.
-    fn has_cached_cell(&self, _name: &str, _visual_row: u32, _visual_col: u32) -> bool {
-        true
-    }
-
-    /// Returns `true` when cached external sheet data exists and covers `rect`.
-    fn has_cached_range(
-        &self,
-        name: &str,
-        _rect: VisualRect,
-        _whole_cols: bool,
-        _whole_rows: bool,
-    ) -> bool {
-        self.resolve_sheet(name).is_some()
-    }
-
-    /// Resolves an external workbook defined name (e.g. `[1]!GlobalRate` or `[1]Sheet1!Rate`) to
-    /// its formula text scoped to that external workbook index.
-    fn resolve_external_defined_name(&self, _book_or_sheet: &str, _name: &str) -> Option<String> {
-        None
-    }
-}
 
 /// Parses a leading `[n]` numeric external workbook index from an unquoted `BoundSheet::External`
 /// string (e.g. `"[1]Sheet1"` -> `Some(1)`, `"[9]Sheet1"` -> `Some(9)`, `"[0]Sheet1"` -> `Some(0)`,

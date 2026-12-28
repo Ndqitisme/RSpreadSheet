@@ -6,6 +6,17 @@
 
 import type { WasmBinaryInput } from './types.js';
 import { CodedViewerError } from './sniff.js';
+import {
+  fetchWasmBinaryWithFallback,
+  inflateGzipBytes as inflateGzipBytesShared,
+  isGzipBytes,
+  isWasmMagic,
+  isWasmTrapError,
+  resolveScriptBaseUrl,
+  resolveUrlAgainstPage,
+} from './wasm-utils.js';
+
+export { isGzipBytes, isWasmMagic, isWasmTrapError };
 
 declare const __RS_BROWSER_IIFE__: boolean | undefined;
 declare const __RS_VIEWER_WASM_GZ__: string | undefined;
@@ -104,10 +115,6 @@ export interface LoadViewerWasmOptions {
   readonly pkgLoader?: () => Promise<ViewerPkgGlue>;
 }
 
-const GZIP_MAGIC_0 = 0x1f;
-const GZIP_MAGIC_1 = 0x8b;
-const WASM_MAGIC = [0x00, 0x61, 0x73, 0x6d] as const;
-
 let defaultBaseUrl = '';
 let registeredPkgLoader: (() => Promise<ViewerPkgGlue>) | null = null;
 
@@ -115,21 +122,6 @@ let viewerRuntimeGeneration = 0;
 let cachedBinding: ViewerWasmBinding | null = null;
 let pendingInit: Promise<ViewerWasmBinding> | null = null;
 let activePkg: ViewerPkgGlue | null = null;
-
-function resolveUrlAgainstPage(rawUrl: string): string {
-  const baseRef =
-    (typeof document !== 'undefined' && document.baseURI) ||
-    (typeof location !== 'undefined' && location.href) ||
-    '';
-  if (baseRef) {
-    try {
-      return new URL(rawUrl, baseRef).href;
-    } catch {
-      // fall through
-    }
-  }
-  return rawUrl;
-}
 
 /** Registers the synchronously captured script base URL (called by IIFE/ESM entry at load time). */
 export function setDefaultAssetBaseUrl(url: string): void {
@@ -143,99 +135,15 @@ export function registerViewerPkgLoader(loader: () => Promise<ViewerPkgGlue>): v
 
 /** Resolves the asset base directory for sibling `.wasm.gz` and lazy loader scripts. */
 export function resolveAssetBaseUrl(explicitBase?: string): string {
-  if (explicitBase) {
-    const withSlash = explicitBase.endsWith('/') ? explicitBase : `${explicitBase}/`;
-    return resolveUrlAgainstPage(withSlash);
-  }
-  if (defaultBaseUrl) return defaultBaseUrl;
-  if (typeof document !== 'undefined') {
-    const cur = document.currentScript as HTMLScriptElement | null;
-    if (cur?.src) {
-      try {
-        return new URL('./', cur.src).href;
-      } catch {
-        // ignore
-      }
-    }
-    const scripts = document.scripts;
-    for (let i = scripts.length - 1; i >= 0; i--) {
-      const src = scripts[i]?.src;
-      if (src && /rspreadsheet[-_]?viewer/i.test(src)) {
-        try {
-          return new URL('./', src).href;
-        } catch {
-          // ignore
-        }
-      }
-    }
-  }
-  if (typeof location !== 'undefined' && location.href) {
-    try {
-      return new URL('./', location.href).href;
-    } catch {
-      // ignore
-    }
-  }
-  return '';
+  return resolveScriptBaseUrl(explicitBase, defaultBaseUrl, /rspreadsheet[-_]?viewer/i);
 }
 
-export function isGzipBytes(bytes: Uint8Array): boolean {
-  return bytes.byteLength >= 2 && bytes[0] === GZIP_MAGIC_0 && bytes[1] === GZIP_MAGIC_1;
-}
-
-export function isWasmMagic(bytes: Uint8Array): boolean {
-  return (
-    bytes.byteLength >= 4 &&
-    bytes[0] === WASM_MAGIC[0] &&
-    bytes[1] === WASM_MAGIC[1] &&
-    bytes[2] === WASM_MAGIC[2] &&
-    bytes[3] === WASM_MAGIC[3]
-  );
-}
+const viewerLoadError = (msg: string, cause?: unknown): CodedViewerError =>
+  new CodedViewerError('WASM_LOAD_FAILED', msg, cause);
 
 /** Inflates gzip-compressed bytes using native `DecompressionStream('gzip')` (or Node `zlib`). */
-export async function inflateGzipBytes(gzBytes: Uint8Array): Promise<Uint8Array> {
-  if (!isGzipBytes(gzBytes)) {
-    return gzBytes;
-  }
-  if (typeof DecompressionStream === 'function') {
-    const copy = new Uint8Array(gzBytes.byteLength);
-    copy.set(gzBytes);
-    const stream = new Blob([copy]).stream().pipeThrough(new DecompressionStream('gzip'));
-    const ab = await new Response(stream).arrayBuffer();
-    return new Uint8Array(ab);
-  }
-  // Node.js test/SSR fallback when DecompressionStream is unavailable
-  if (typeof __RS_BROWSER_IIFE__ === 'undefined') {
-    try {
-      const zlibName = 'node:zlib';
-      const zlib = (await import(/* @vite-ignore */ zlibName)) as {
-        gunzipSync(buf: Uint8Array): Uint8Array;
-      };
-      return new Uint8Array(zlib.gunzipSync(gzBytes));
-    } catch (err) {
-      throw new CodedViewerError(
-        'WASM_LOAD_FAILED',
-        'DecompressionStream("gzip") is unavailable in this environment.',
-        err,
-      );
-    }
-  }
-  throw new CodedViewerError(
-    'WASM_LOAD_FAILED',
-    'DecompressionStream("gzip") is unavailable in this browser.',
-  );
-}
-
-async function readLocalFileUrl(url: URL): Promise<Uint8Array> {
-  if (typeof __RS_BROWSER_IIFE__ !== 'undefined') {
-    throw new CodedViewerError('WASM_LOAD_FAILED', 'file:// WASM URLs are unsupported in browser IIFE.');
-  }
-  const fsName = 'node:fs/promises';
-  const fsMod = (await import(/* @vite-ignore */ fsName)) as {
-    readFile(p: URL): Promise<Uint8Array>;
-  };
-  return new Uint8Array(await fsMod.readFile(url));
+export function inflateGzipBytes(gzBytes: Uint8Array): Promise<Uint8Array> {
+  return inflateGzipBytesShared(gzBytes, viewerLoadError);
 }
 
 /**
@@ -243,66 +151,12 @@ async function readLocalFileUrl(url: URL): Promise<Uint8Array> {
  * with transparent fallback to raw `.wasm` when `.wasm.gz` is absent or `DecompressionStream`
  * is unsupported. Handles servers that already transparently decompress `.wasm.gz`!
  */
-export async function fetchWasmBinary(
+export function fetchWasmBinary(
   gzUrl: string | URL,
   rawFallbackUrl: string | URL | null,
   fetchImpl?: typeof fetch,
 ): Promise<Uint8Array> {
-  const isNodeEnv = typeof (globalThis as Record<string, unknown>)['process'] !== 'undefined';
-  const canDecompress = typeof DecompressionStream === 'function' || isNodeEnv;
-
-  const tryFetch = async (target: string | URL): Promise<Uint8Array> => {
-    const urlObj = target instanceof URL ? target : null;
-    if (urlObj && urlObj.protocol === 'file:') {
-      return readLocalFileUrl(urlObj);
-    }
-    if (typeof target === 'string' && target.startsWith('file:')) {
-      return readLocalFileUrl(new URL(target));
-    }
-    const fetcher = fetchImpl ?? globalThis.fetch;
-    if (typeof fetcher !== 'function') {
-      throw new CodedViewerError('WASM_LOAD_FAILED', 'Fetch API is unavailable.');
-    }
-    const resp = await fetcher(String(target));
-    if (!resp.ok) {
-      throw new Error(`HTTP ${resp.status} loading ${String(target)}`);
-    }
-    const bytes = new Uint8Array(await resp.arrayBuffer());
-    return bytes;
-  };
-
-  if (canDecompress) {
-    try {
-      const bytes = await tryFetch(gzUrl);
-      if (isWasmMagic(bytes)) return bytes;
-      if (isGzipBytes(bytes)) return await inflateGzipBytes(bytes);
-      return bytes;
-    } catch (gzErr) {
-      if (!rawFallbackUrl) {
-        throw new CodedViewerError(
-          'WASM_LOAD_FAILED',
-          `Failed to load WASM binary from ${String(gzUrl)}`,
-          gzErr,
-        );
-      }
-    }
-  }
-
-  if (rawFallbackUrl) {
-    try {
-      const rawBytes = await tryFetch(rawFallbackUrl);
-      if (isGzipBytes(rawBytes)) return await inflateGzipBytes(rawBytes);
-      return rawBytes;
-    } catch (rawErr) {
-      throw new CodedViewerError(
-        'WASM_LOAD_FAILED',
-        `Failed to load WASM binary from ${String(rawFallbackUrl)}`,
-        rawErr,
-      );
-    }
-  }
-
-  throw new CodedViewerError('WASM_LOAD_FAILED', `Failed to resolve WASM binary ${String(gzUrl)}`);
+  return fetchWasmBinaryWithFallback(gzUrl, rawFallbackUrl, fetchImpl, viewerLoadError);
 }
 
 async function resolveWasmModuleSource(
@@ -331,28 +185,6 @@ async function resolveWasmModuleSource(
   const gzUrl = `${base}${VIEWER_WASM_GZ_NAME}`;
   const rawUrl = `${base}${VIEWER_WASM_RAW_NAME}`;
   return fetchWasmBinary(gzUrl, rawUrl, options.fetch);
-}
-
-/**
- * Detects `WebAssembly.RuntimeError` (e.g. `unreachable` / OOB trap) which poisons a WASM
- * instance's linear memory / stack pointer and requires fresh re-instantiation.
- */
-export function isWasmTrapError(err: unknown): boolean {
-  if (typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError) {
-    return true;
-  }
-  if (err instanceof Error) {
-    if (err.name === 'RuntimeError') return true;
-    const msg = err.message.toLowerCase();
-    if (
-      msg.includes('unreachable') ||
-      msg.includes('memory access out of bounds') ||
-      msg.includes('null function or function signature mismatch')
-    ) {
-      return true;
-    }
-  }
-  return false;
 }
 
 /**

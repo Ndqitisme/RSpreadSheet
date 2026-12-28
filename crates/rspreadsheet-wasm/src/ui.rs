@@ -2255,7 +2255,10 @@ impl WorkbookEngine {
 
     #[cfg(not(feature = "collab"))]
     pub(crate) fn apply_edit(&mut self, edit: SheetEdit, _now: u64) -> Result<(), WasmEngineError> {
-        self.record_fallback_step();
+        // Freeze panes is a view setting, not an undoable edit step (matches `collab` mode).
+        if !matches!(edit, SheetEdit::Freeze(..)) {
+            self.record_fallback_step();
+        }
         let sheet_id = match &edit {
             SheetEdit::Style(at, _) | SheetEdit::Comment(at, _) | SheetEdit::Hyperlink(at, _) => {
                 at.sheet

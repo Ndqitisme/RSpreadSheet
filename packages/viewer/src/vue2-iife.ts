@@ -4,25 +4,16 @@
  * Licensed under MIT OR Apache-2.0.
  */
 
-import { createVue2Component, type ViewerMountFn } from './vue-core.js';
+import { createVue2Component, resolveGlobalViewerMount } from './vue-core.js';
 
-function resolveGlobalMount(): ViewerMountFn {
-  const g = globalThis as unknown as {
-    RSpreadsheetViewer?: { mount?: ViewerMountFn };
-  };
-  if (!g.RSpreadsheetViewer?.mount) {
-    throw new Error(
-      'RSpreadsheetViewerVue2 requires rspreadsheet-viewer.iife.js to be loaded first.',
-    );
-  }
-  return g.RSpreadsheetViewer.mount;
+interface Vue2GlobalScope {
+  RSpreadsheetViewerVue2?: unknown;
 }
 
 const RSpreadsheetViewerVue2 = createVue2Component((container, opts) =>
-  resolveGlobalMount()(container, opts),
+  resolveGlobalViewerMount('RSpreadsheetViewerVue2')(container, opts),
 );
 
-(globalThis as unknown as Record<string, unknown>)['RSpreadsheetViewerVue2'] =
-  RSpreadsheetViewerVue2;
+(globalThis as Vue2GlobalScope).RSpreadsheetViewerVue2 = RSpreadsheetViewerVue2;
 
 export default RSpreadsheetViewerVue2;

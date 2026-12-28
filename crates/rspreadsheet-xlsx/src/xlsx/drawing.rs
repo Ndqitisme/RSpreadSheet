@@ -26,11 +26,6 @@ pub const REL_TYPE_DRAWING: &str =
 pub const REL_TYPE_DRAWING_STRICT: &str =
     "http://purl.oclc.org/ooxml/officeDocument/relationships/drawing";
 
-pub const REL_TYPE_IMAGE: &str =
-    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image";
-pub const REL_TYPE_IMAGE_STRICT: &str =
-    "http://purl.oclc.org/ooxml/officeDocument/relationships/image";
-
 pub const REL_TYPE_CHART: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart";
 pub const REL_TYPE_CHART_STRICT: &str =

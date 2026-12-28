@@ -14,6 +14,7 @@
 
 import { argbToHex, cssColorToArgb } from '@rspreadsheet/theme';
 import type { CellCoord, CellRange } from '@rspreadsheet/plugin-sdk';
+import { escapeHtml } from './html-escape.js';
 
 /* ============================================================================
  * 1. Excel Bounds & A1 Coordinate Utilities
@@ -730,15 +731,6 @@ export function stripCrossWorkbookExternalFormulas(parsed: ParsedClipboardGrid):
 /* ============================================================================
  * 4. Clipboard Serializer (RSpreadsheet -> Excel HTML + Locale-Aware TSV)
  * ============================================================================ */
-
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
 
 /** Escapes double-quoted HTML attribute values while keeping single quotes literal (required by Excel `mso-number-format:'\@'`). */
 function escapeDoubleQuotedAttr(text: string): string {

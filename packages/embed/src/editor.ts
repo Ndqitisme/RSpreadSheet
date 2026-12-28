@@ -15,6 +15,8 @@ import {
   defineSpreadsheetElement,
   formatUnsupportedContentItems,
   getChromeMessages,
+  isOle2MagicBytes,
+  isZipMagicBytes,
   normalizeUnsupportedContentReport,
   type SupportedLocaleId,
   type UnsupportedContentReport,
@@ -42,7 +44,6 @@ import type {
 } from './types.js';
 
 const XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
-const OLE2_MAGIC = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1] as const;
 
 /**
  * Thrown by `saveBlob()` / `saveBytes()` when the user (or host `saveWarning` handler) cancels
@@ -100,22 +101,6 @@ function resolveContainer(container: string | HTMLElement): HTMLElement {
   return container;
 }
 
-function isZipMagic(bytes: Uint8Array): boolean {
-  if (bytes.byteLength < 4) return false;
-  if (bytes[0] !== 0x50 || bytes[1] !== 0x4b) return false;
-  const b2 = bytes[2];
-  const b3 = bytes[3];
-  return (b2 === 0x03 && b3 === 0x04) || (b2 === 0x05 && b3 === 0x06) || (b2 === 0x07 && b3 === 0x08);
-}
-
-function isOle2Bytes(bytes: Uint8Array): boolean {
-  if (bytes.byteLength < OLE2_MAGIC.length) return false;
-  for (let i = 0; i < OLE2_MAGIC.length; i++) {
-    if (bytes[i] !== OLE2_MAGIC[i]) return false;
-  }
-  return true;
-}
-
 function indexOfBytes(haystack: Uint8Array, needle: readonly number[]): number {
   const limit = haystack.byteLength - needle.length;
   if (limit < 0 || needle.length === 0) return -1;
@@ -131,7 +116,7 @@ function indexOfBytes(haystack: Uint8Array, needle: readonly number[]): number {
 }
 
 function hasEncryptedOle2Marker(bytes: Uint8Array): boolean {
-  if (!isOle2Bytes(bytes)) return false;
+  if (!isOle2MagicBytes(bytes)) return false;
   // UTF-16LE "EncryptedPackage" and "EncryptionInfo"
   const encPkg = [
     0x45, 0x00, 0x6e, 0x00, 0x63, 0x00, 0x72, 0x00, 0x79, 0x00, 0x70, 0x00, 0x74, 0x00, 0x65, 0x00,
@@ -157,7 +142,7 @@ function hasEncryptedOle2Marker(bytes: Uint8Array): boolean {
 
 /** Rejects clearly non-spreadsheet binary files (PDF, PNG, JPEG, GIF, NUL-bearing binaries) before CSV fallback. */
 function isUnsupportedBinaryFormat(bytes: Uint8Array): boolean {
-  if (isZipMagic(bytes) || isOle2Bytes(bytes)) return false;
+  if (isZipMagicBytes(bytes) || isOle2MagicBytes(bytes)) return false;
   // %PDF-
   if (
     bytes.byteLength >= 5 &&
@@ -638,17 +623,7 @@ export function init(
 
   const resize = (): void => {
     if (destroyed) return;
-    const stage = el.shadowRoot?.querySelector?.('.rs-canvas-stage') as HTMLElement | null;
-    const rect = (stage ?? el).getBoundingClientRect?.();
-    if (!rect || rect.width <= 0 || rect.height <= 0) return;
-    const w = Math.max(100, Math.round(rect.width));
-    const h = Math.max(100, Math.round(rect.height));
-    const dpr = (typeof window !== 'undefined' && window.devicePixelRatio) || 1;
-    const renderer = (el as unknown as {
-      renderer?: { setViewport(v: Record<string, number>, render?: boolean): void; renderNow(): void };
-    }).renderer;
-    renderer?.setViewport({ viewportWidth: w, viewportHeight: h, dpr }, true);
-    renderer?.renderNow();
+    el.resizeViewport?.();
   };
 
   const localizedCodedError = (code: EditorErrorCode, reason?: string): CodedEditorError =>

@@ -14,7 +14,6 @@
   },
   "type": "module",
   "sideEffects": [
-    "./dist/index.js",
     "./dist/element.js"
   ],
   "main": "./dist/index.js",
