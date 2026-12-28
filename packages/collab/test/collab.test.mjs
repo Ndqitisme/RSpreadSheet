@@ -756,7 +756,7 @@ test('RSWS v1 decoder rejects every truncated prefix, invalid UTF-8, bad tags, t
   const samples = [
     encodeRswsFrame({
       type: RswsFrameType.ClientHello,
-      protocolVersion: 1,
+      protocolVersion: RSWS_PROTOCOL_VERSION,
       roomId: 'room-1',
       authTokenOrPin: '123456',
       stateVector: new Uint8Array([1, 2, 3]),
@@ -849,12 +849,12 @@ test('RSWS v1 decoder rejects every truncated prefix, invalid UTF-8, bad tags, t
   // Unsupported protocol version
   const badVer = encodeRswsFrame({
     type: RswsFrameType.ClientHello,
-    protocolVersion: 1,
+    protocolVersion: RSWS_PROTOCOL_VERSION,
     roomId: 'r',
     authTokenOrPin: '',
     stateVector: new Uint8Array(0),
   });
-  badVer[1] = 2;
+  badVer[1] = 1;
   assert.throws(
     () => decodeRswsFrame(badVer),
     (err) => err instanceof RswsProtocolError && err.code === 'UNSUPPORTED_PROTOCOL_VERSION',
@@ -2404,7 +2404,7 @@ test('[H1] RSWS v1 explicit flags lock PeerPresence u32 vs u64 StableId wire spe
   // Reserved flag bits on CLIENT_HELLO, OP_DELTA, ACK_CHECKPOINT MUST throw INVALID_FIELD.
   const hello = encodeRswsFrame({
     type: RswsFrameType.ClientHello,
-    protocolVersion: 1,
+    protocolVersion: RSWS_PROTOCOL_VERSION,
     roomId: 'r',
     authTokenOrPin: '',
     stateVector: new Uint8Array(0),
@@ -3587,6 +3587,92 @@ test('L2-8: non-retryable rejected OP_DELTA is evicted from OfflineOpStore and s
     assert.equal(remaining.length, 1, 'op1 must stay for retry while malformed op2 is evicted');
     assert.equal(utf8Dec.decode(remaining[0].delta), 'op1-rate-limited');
     assert.equal(client.state, 'connected');
+  }
+});
+
+test('protocol version mismatch reports structured upgradeTarget for outdated client and outdated server', async (t) => {
+  assert.equal(RSWS_PROTOCOL_VERSION, 2);
+
+  for (const scenario of [
+    {
+      name: 'outdated server v1 rejects v2 client',
+      serverReason: 'Unsupported RSWS protocol version 2; expected 1.',
+      expectedTarget: 'server',
+      expectedClientVer: 2,
+      expectedServerVer: 1,
+    },
+    {
+      name: 'newer server v3 rejects v2 client',
+      serverReason: 'Unsupported RSWS protocol version 2; expected 3 (client update required).',
+      expectedTarget: 'client',
+      expectedClientVer: 2,
+      expectedServerVer: 3,
+    },
+  ]) {
+    const store = new MemoryOpStore();
+    const wsFactory = () => {
+      const ws = {
+        readyState: 0,
+        binaryType: 'arraybuffer',
+        onopen: null,
+        onmessage: null,
+        onerror: null,
+        onclose: null,
+        send(raw) {
+          const decoded = decodeRswsFrame(raw);
+          assert.equal(decoded.type, RswsFrameType.ClientHello);
+          assert.equal(decoded.protocolVersion, RSWS_PROTOCOL_VERSION);
+          queueMicrotask(() => {
+            const errBytes = encodeRswsFrame({
+              type: RswsFrameType.ErrorFrame,
+              errorCode: RswsErrorCode.InvalidProtocol,
+              reason: scenario.serverReason,
+            });
+            ws.onmessage?.({ data: errBytes });
+          });
+        },
+        close() {
+          ws.readyState = 3;
+        },
+      };
+      queueMicrotask(() => {
+        ws.readyState = 1;
+        ws.onopen?.({ type: 'open' });
+      });
+      return ws;
+    };
+
+    const client = new LanCollabClient(
+      { endpointUrl: 'ws://127.0.0.1:8787/ws/ver', roomId: 'ver-room', displayName: 'Ver' },
+      { store, webSocketFactory: wsFactory },
+    );
+    t.after(async () => {
+      await client.dispose();
+      await store.close();
+    });
+
+    const errors = [];
+    client.subscribe({ onError: (e) => errors.push(e) });
+
+    let caught = null;
+    try {
+      await client.connect(new Uint8Array(0));
+    } catch (err) {
+      caught = err;
+    }
+
+    assert.ok(caught, `${scenario.name}: connect must reject`);
+    assert.equal(caught.code, RswsErrorCode.InvalidProtocol);
+    assert.equal(caught.upgradeTarget, scenario.expectedTarget);
+    assert.equal(caught.clientProtocolVersion, scenario.expectedClientVer);
+    assert.equal(caught.serverProtocolVersion, scenario.expectedServerVer);
+
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0].code, RswsErrorCode.InvalidProtocol);
+    assert.equal(errors[0].upgradeTarget, scenario.expectedTarget);
+    assert.equal(errors[0].clientProtocolVersion, scenario.expectedClientVer);
+    assert.equal(errors[0].serverProtocolVersion, scenario.expectedServerVer);
+    assert.equal(client.state, 'error');
   }
 });
 

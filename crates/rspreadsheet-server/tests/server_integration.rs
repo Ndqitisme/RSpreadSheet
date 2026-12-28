@@ -395,7 +395,7 @@ async fn test_auth_pin_token_hmac_readonly_and_bruteforce() -> Result<(), Box<dy
     );
     let health_json: serde_json::Value = serde_json::from_slice(&body_health)?;
     assert_eq!(health_json["status"], "ok");
-    assert_eq!(health_json["protocol"], "rsws-v1");
+    assert_eq!(health_json["protocol"], "rsws-v2");
 
     // 2. Unauthenticated HTTP room access -> 401 (does NOT burn brute-force attempts).
     let (st_no_auth, _, _) = raw_http_get(addr, "/api/rooms/finance/info", &[]).await?;

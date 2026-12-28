@@ -107,6 +107,9 @@ export interface SyncErrorPayload {
   readonly code: number | string;
   readonly message: string;
   readonly retryable: boolean;
+  readonly clientProtocolVersion?: number;
+  readonly serverProtocolVersion?: number;
+  readonly upgradeTarget?: 'client' | 'server' | 'unknown';
 }
 
 export interface SyncAdapterCallbacks {

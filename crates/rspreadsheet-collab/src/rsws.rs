@@ -27,8 +27,8 @@ use std::fmt;
 
 use rspreadsheet_model::{ColId, RowId, SheetId};
 
-/// Wire protocol version (`1`).
-pub const RSWS_PROTOCOL_VERSION: u8 = 1;
+/// Wire protocol version (`2`).
+pub const RSWS_PROTOCOL_VERSION: u8 = 2;
 
 /// Hard upper limit per RSWS binary WebSocket frame: `16 MiB` (`16,777,216` bytes).
 pub const MAX_RSWS_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -503,10 +503,15 @@ fn encode_client_hello(
         ));
     }
     if frame.protocol_version != RSWS_PROTOCOL_VERSION {
+        let guidance = if frame.protocol_version < RSWS_PROTOCOL_VERSION {
+            "client update required"
+        } else {
+            "server update required"
+        };
         return Err(RswsProtocolError::new(
             RswsErrorKind::UnsupportedProtocolVersion,
             format!(
-                "Unsupported RSWS protocol version {}; expected {}.",
+                "Unsupported RSWS protocol version {}; expected {} ({guidance}).",
                 frame.protocol_version, RSWS_PROTOCOL_VERSION
             ),
         ));
@@ -714,10 +719,15 @@ fn encode_error_frame(
 fn decode_client_hello(reader: &mut BinaryReader<'_>) -> Result<ClientHelloFrame, RswsProtocolError> {
     let protocol_version = reader.read_u8()?;
     if protocol_version != RSWS_PROTOCOL_VERSION {
+        let guidance = if protocol_version < RSWS_PROTOCOL_VERSION {
+            "client update required"
+        } else {
+            "server update required"
+        };
         return Err(RswsProtocolError::new(
             RswsErrorKind::UnsupportedProtocolVersion,
             format!(
-                "Unsupported RSWS protocol version {}; expected {}.",
+                "Unsupported RSWS protocol version {}; expected {} ({guidance}).",
                 protocol_version, RSWS_PROTOCOL_VERSION
             ),
         ));

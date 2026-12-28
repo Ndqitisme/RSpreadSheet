@@ -353,14 +353,14 @@ test('integration: startRSpreadsheetServer boots real Rust binary, answers /heal
 
     // Initial health parsed on startup + live HTTP GET /health check
     assert.equal(handle.health.status, 'ok');
-    assert.equal(handle.health.protocol, 'rsws-v1');
-    assert.equal(handle.health.protocol_version, 1);
+    assert.equal(handle.health.protocol, 'rsws-v2');
+    assert.equal(handle.health.protocol_version, 2);
 
     const liveHealth = await httpGet(handle.healthUrl);
     assert.equal(liveHealth.statusCode, 200);
     const parsedHealth = JSON.parse(liveHealth.body);
     assert.equal(parsedHealth.status, 'ok');
-    assert.equal(parsedHealth.protocol, 'rsws-v1');
+    assert.equal(parsedHealth.protocol, 'rsws-v2');
 
     // Verify PIN injected via RSPREADSHEET_PIN env (never argv) is active on the real server
     const unauthRoom = await httpGet(`${handle.url}/api/rooms/live-smoke/info`);

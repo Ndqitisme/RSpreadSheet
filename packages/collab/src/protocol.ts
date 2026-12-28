@@ -40,7 +40,7 @@ import type {
   SyncPeerPresence,
 } from './types.js';
 
-export const RSWS_PROTOCOL_VERSION = 1;
+export const RSWS_PROTOCOL_VERSION = 2;
 
 /** Hard upper limit per WebSocket binary frame: 16 MiB (16,777,216 bytes). */
 export const MAX_RSWS_FRAME_BYTES = 16 * 1024 * 1024;
@@ -334,9 +334,13 @@ export function decodeRswsFrame(
 function encodeClientHello(frame: ClientHelloFrame, maxBytes: number): Uint8Array {
   assertUintRange(frame.protocolVersion, 1, MAX_U8, 'protocolVersion');
   if (frame.protocolVersion !== RSWS_PROTOCOL_VERSION) {
+    const guidance =
+      frame.protocolVersion < RSWS_PROTOCOL_VERSION
+        ? 'client update required'
+        : 'server update required';
     throw new RswsProtocolError(
       'UNSUPPORTED_PROTOCOL_VERSION',
-      `Unsupported RSWS protocol version ${frame.protocolVersion}; expected ${RSWS_PROTOCOL_VERSION}.`,
+      `Unsupported RSWS protocol version ${frame.protocolVersion}; expected ${RSWS_PROTOCOL_VERSION} (${guidance}).`,
     );
   }
   const roomBytes = encodeU16StringBytes(frame.roomId, 'roomId');
@@ -508,9 +512,13 @@ function encodeErrorFrame(frame: ErrorFrame, maxBytes: number): Uint8Array {
 function decodeClientHello(reader: BinaryReader): ClientHelloFrame {
   const protocolVersion = reader.readU8();
   if (protocolVersion !== RSWS_PROTOCOL_VERSION) {
+    const guidance =
+      protocolVersion < RSWS_PROTOCOL_VERSION
+        ? 'client update required'
+        : 'server update required';
     throw new RswsProtocolError(
       'UNSUPPORTED_PROTOCOL_VERSION',
-      `Unsupported RSWS protocol version ${protocolVersion}; expected ${RSWS_PROTOCOL_VERSION}.`,
+      `Unsupported RSWS protocol version ${protocolVersion}; expected ${RSWS_PROTOCOL_VERSION} (${guidance}).`,
     );
   }
   const flags = reader.readU8();

@@ -999,6 +999,15 @@ async function bootstrap() {
                 code: String(syncErr.code),
                 message: syncErr.message,
                 retryable: Boolean(syncErr.retryable),
+                ...(syncErr.clientProtocolVersion !== undefined
+                  ? { clientProtocolVersion: syncErr.clientProtocolVersion }
+                  : {}),
+                ...(syncErr.serverProtocolVersion !== undefined
+                  ? { serverProtocolVersion: syncErr.serverProtocolVersion }
+                  : {}),
+                ...(syncErr.upgradeTarget !== undefined
+                  ? { upgradeTarget: syncErr.upgradeTarget }
+                  : {}),
               });
             },
           });

@@ -180,6 +180,9 @@ export interface ChromeMessages {
   readonly exitFilterView: string;
   readonly syncRejected: string;
   readonly syncFailed: string;
+  readonly syncVersionMismatchClient: string;
+  readonly syncVersionMismatchServer: string;
+  readonly syncVersionMismatchUnknown: string;
   readonly syncSaveFailed: string;
   readonly lanReplaceNotice: string;
   readonly loadingWorkbook: string;
@@ -354,6 +357,12 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
   exitFilterView: 'Thoát chế độ xem',
   syncRejected: 'Máy chủ từ chối thay đổi. Kiểm tra quyền chỉnh sửa, sau đó kết nối lại phiên.',
   syncFailed: 'Không đồng bộ được với phòng. Kiểm tra ngày giờ của máy, sau đó kết nối lại phiên.',
+  syncVersionMismatchClient:
+    'Phiên bản ứng dụng ({0}) cũ hơn máy chủ cộng tác ({1}). Hãy tải lại trang hoặc cập nhật ứng dụng.',
+  syncVersionMismatchServer:
+    'Phiên bản máy chủ cộng tác ({1}) cũ hơn ứng dụng ({0}). Hãy cập nhật máy chủ cộng tác.',
+  syncVersionMismatchUnknown:
+    'Phiên bản giao thức cộng tác giữa ứng dụng và máy chủ không tương thích. Hãy cập nhật ứng dụng hoặc máy chủ lên cùng phiên bản.',
   syncSaveFailed:
     'Máy chủ không lưu được tệp .xlsx. Kiểm tra dung lượng ổ đĩa hoặc quyền ghi trên máy chủ, hoặc xuất bản sao cục bộ.',
   lanReplaceNotice:
@@ -546,6 +555,12 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
   exitFilterView: 'Exit view',
   syncRejected: 'The server rejected the change. Check your edit permission, then connect again.',
   syncFailed: 'Changes cannot be synchronized with the room. Check the date and time of this computer, then connect again.',
+  syncVersionMismatchClient:
+    'Client protocol version ({0}) is older than the collaboration server ({1}). Reload the page or update the application.',
+  syncVersionMismatchServer:
+    'Collaboration server protocol version ({1}) is older than this client ({0}). Update the collaboration server.',
+  syncVersionMismatchUnknown:
+    'Client and collaboration server protocol versions are incompatible. Update the client or server to matching versions.',
   syncSaveFailed:
     'The server failed to save the .xlsx file. Check server disk space or write permissions, or export a local copy.',
   lanReplaceNotice:
@@ -738,6 +753,12 @@ export const ZH_CN_MESSAGES: ChromeMessages = Object.freeze({
   exitFilterView: '退出视图',
   syncRejected: '服务器拒绝更改。请检查编辑权限后重新连接。',
   syncFailed: '无法与房间同步更改。请检查本机日期时间后重新连接。',
+  syncVersionMismatchClient:
+    '客户端协议版本（{0}）低于协作服务器（{1}）。请刷新页面或更新应用程序。',
+  syncVersionMismatchServer:
+    '协作服务器协议版本（{1}）低于当前客户端（{0}）。请更新协作服务器。',
+  syncVersionMismatchUnknown:
+    '客户端与协作服务器的协议版本不兼容。请将客户端或服务器更新至相同版本。',
   syncSaveFailed:
     '服务器无法保存 .xlsx 文件。请检查服务器磁盘空间或写入权限，或导出本地副本。',
   lanReplaceNotice:
@@ -850,6 +871,82 @@ export function getChromeMessages(localeId: SupportedLocaleId): ChromeMessages {
   if (low.startsWith('vi')) return VI_VN_MESSAGES;
   if (low.startsWith('zh')) return ZH_CN_MESSAGES;
   return EN_US_MESSAGES;
+}
+
+/**
+ * Formats a collaboration protocol version mismatch error into actionable localized guidance
+ * stating whether the client or collaboration server needs to be updated. Returns `null` if
+ * `err` is not a protocol-version mismatch.
+ */
+export function formatCollabProtocolMismatchError(
+  err: unknown,
+  msg: ChromeMessages,
+): string | null {
+  const obj = err && typeof err === 'object' ? (err as Record<string, unknown>) : null;
+  const rawMessage =
+    typeof obj?.message === 'string'
+      ? obj.message
+      : typeof err === 'string'
+        ? err
+        : '';
+  const code = obj?.code;
+  const parsed = /Unsupported RSWS protocol version (\d+);\s*expected (\d+)/i.exec(rawMessage);
+  const isVersionCode =
+    code === 1001 ||
+    code === '1001' ||
+    code === 'INVALID_PROTOCOL' ||
+    code === 'UNSUPPORTED_PROTOCOL_VERSION';
+
+  if (!parsed && !isVersionCode) {
+    return null;
+  }
+
+  let clientVer =
+    typeof obj?.clientProtocolVersion === 'number' ? obj.clientProtocolVersion : undefined;
+  let serverVer =
+    typeof obj?.serverProtocolVersion === 'number' ? obj.serverProtocolVersion : undefined;
+  if (parsed) {
+    clientVer ??= Number(parsed[1]);
+    serverVer ??= Number(parsed[2]);
+  }
+
+  let upgradeTarget =
+    obj?.upgradeTarget === 'client' || obj?.upgradeTarget === 'server'
+      ? obj.upgradeTarget
+      : undefined;
+  if (!upgradeTarget && clientVer !== undefined && serverVer !== undefined) {
+    if (clientVer < serverVer) {
+      upgradeTarget = 'client';
+    } else if (clientVer > serverVer) {
+      upgradeTarget = 'server';
+    }
+  }
+
+  if (
+    upgradeTarget === 'client' &&
+    clientVer !== undefined &&
+    serverVer !== undefined
+  ) {
+    return msg.syncVersionMismatchClient
+      .replace('{0}', String(clientVer))
+      .replace('{1}', String(serverVer));
+  }
+  if (
+    upgradeTarget === 'server' &&
+    clientVer !== undefined &&
+    serverVer !== undefined
+  ) {
+    return msg.syncVersionMismatchServer
+      .replace('{0}', String(clientVer))
+      .replace('{1}', String(serverVer));
+  }
+
+  // Only treat generic INVALID_PROTOCOL (1001) as a version mismatch when version metadata
+  // or wording is present; other 1001 errors (bad roomId, timeout) fall through normally.
+  if (parsed || code === 'UNSUPPORTED_PROTOCOL_VERSION' || /protocol version/i.test(rawMessage)) {
+    return msg.syncVersionMismatchUnknown;
+  }
+  return null;
 }
 
 /** Curated Warm-Stone & Semantic Swatches for Fill / Text Color Split Buttons. */

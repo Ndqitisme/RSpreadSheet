@@ -94,6 +94,7 @@ import {
   SWATCH_COLORS_TEXT,
   buildSpreadsheetShadowCss,
   extractFormulaFunctionPrefix,
+  formatCollabProtocolMismatchError,
   formatSheetNameList,
   formatUnsupportedContentItems,
   getChromeMessages,
@@ -112,6 +113,8 @@ import {
 
 /** Well below the largest frame a collaboration server accepts (16 MiB). */
 const MAX_DELTA_BYTES = 4 * 1024 * 1024;
+/** Error code of the RSWS protocol for protocol/handshake incompatibility. */
+const INVALID_PROTOCOL = 1001;
 /** Error code of the RSWS protocol for a change by someone who may only read. */
 const FORBIDDEN_WRITE = 2004;
 /** Error code of the RSWS protocol when the server fails to persist the room's `.xlsx` file. */
@@ -452,6 +455,7 @@ export class RSpreadsheetController {
       readonly displayName?: string;
       readonly onRemoteMutation?: () => void;
       readonly ownsSession?: boolean;
+      readonly suppressHandshakeCollabError?: boolean;
     } = {},
   ): () => void {
     this.detachCollabSession();
@@ -610,7 +614,12 @@ export class RSpreadsheetController {
         this.onUiInvalidate?.();
       },
       onError: (error) => {
-        if (joined && !error.retryable) this.onCollabError?.(error);
+        const isPreWelcomeProtocolMismatch =
+          !options.suppressHandshakeCollabError &&
+          (error.code === INVALID_PROTOCOL || error.code === 'UNSUPPORTED_PROTOCOL_VERSION');
+        if ((joined || isPreWelcomeProtocolMismatch) && !error.retryable) {
+          this.onCollabError?.(error);
+        }
       },
     });
 
@@ -674,6 +683,7 @@ export class RSpreadsheetController {
     this.attachCollabSession(session, {
       displayName: config.displayName,
       ownsSession: true,
+      suppressHandshakeCollabError: true,
       ...(onRemoteMutation ? { onRemoteMutation } : {}),
     });
 
@@ -698,7 +708,22 @@ export class RSpreadsheetController {
       },
       onError: (syncErr) => {
         if (!reachedConnected) {
-          initialFailure = new Error(syncErr.message || this.messages.lanConnectError);
+          initialFailure = Object.assign(
+            new Error(syncErr.message || this.messages.lanConnectError),
+            {
+              code: syncErr.code,
+              retryable: syncErr.retryable,
+              ...(syncErr.clientProtocolVersion !== undefined
+                ? { clientProtocolVersion: syncErr.clientProtocolVersion }
+                : {}),
+              ...(syncErr.serverProtocolVersion !== undefined
+                ? { serverProtocolVersion: syncErr.serverProtocolVersion }
+                : {}),
+              ...(syncErr.upgradeTarget !== undefined
+                ? { upgradeTarget: syncErr.upgradeTarget }
+                : {}),
+            },
+          );
           if (!syncErr.retryable) {
             rejectHandshake?.(initialFailure);
           }
@@ -903,8 +928,11 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         this.reportUiError('data', err, 'editError');
       },
       onCollabError: (err) => {
-        const fallbackKey: keyof ChromeMessages =
-          err.code === FORBIDDEN_WRITE
+        const isProtocolMismatch =
+          err.code === INVALID_PROTOCOL || err.code === 'UNSUPPORTED_PROTOCOL_VERSION';
+        const fallbackKey: keyof ChromeMessages = isProtocolMismatch
+          ? 'syncVersionMismatchUnknown'
+          : err.code === FORBIDDEN_WRITE
             ? 'syncRejected'
             : err.code === SAVE_FAILED
               ? 'syncSaveFailed'
@@ -2461,6 +2489,11 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   }
 
   private formatUiErrorMessage(err: unknown, fallbackGuidance: string): string {
+    const protocolMismatch = formatCollabProtocolMismatchError(err, this.controller.messages);
+    if (protocolMismatch) {
+      return protocolMismatch;
+    }
+
     const obj = err && typeof err === 'object' ? (err as Record<string, unknown>) : null;
     const rawText = typeof obj?.message === 'string' ? obj.message.trim() : typeof err === 'string' ? err.trim() : '';
     const codeStr =

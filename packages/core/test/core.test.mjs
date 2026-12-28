@@ -9109,3 +9109,72 @@ test('status bar shows workbook-level outdated cached value indicator across all
     dom.restore();
   }
 });
+
+test('protocol version mismatch surfaces localized client/server update guidance before welcome in all 3 locales', async () => {
+  const dom = installPhase2DomMock();
+  try {
+    for (const [locale, expectedClientHint, expectedServerHint, forbiddenClockHint] of [
+      ['vi-VN', 'cập nhật ứng dụng', 'cập nhật máy chủ', 'ngày giờ'],
+      ['en-US', 'update the application', 'Update the collaboration server', 'date and time'],
+      ['zh-CN', '更新应用程序', '更新协作服务器', '日期时间'],
+    ]) {
+      const el = dom.mountElement((elem) => {
+        elem.setAttribute('locale', locale);
+      });
+
+      // Pre-welcome INVALID_PROTOCOL (1001) on attachCollabSession must NOT be swallowed while joined=false
+      let callbacks;
+      const detach = el.attachCollabSession({
+        state: 'connecting',
+        subscribe: (cb) => ((callbacks = cb), () => {}),
+        connect: async () => {},
+        disconnect: async () => {},
+        sendDelta: async () => {},
+        sendPresence() {},
+      });
+
+      callbacks.onError({
+        code: 1001,
+        message: 'Unsupported RSWS protocol version 2; expected 3 (client update required).',
+        retryable: false,
+        clientProtocolVersion: 2,
+        serverProtocolVersion: 3,
+        upgradeTarget: 'client',
+      });
+      const banner = el.shadowRoot.querySelector('.rs-error-banner');
+      const bannerText = el.shadowRoot.querySelector('.rs-error-banner-text');
+      assert.ok(banner && !banner.hidden, `${locale}: version mismatch banner must appear before welcome`);
+      assert.ok(
+        bannerText.textContent.includes(expectedClientHint),
+        `${locale}: expected client update hint (${expectedClientHint}), got ${bannerText.textContent}`,
+      );
+      assert.ok(
+        !bannerText.textContent.includes(forbiddenClockHint),
+        `${locale}: must never blame system clock (${bannerText.textContent})`,
+      );
+
+      // Server outdated (client v2 -> server v1)
+      callbacks.onError({
+        code: 1001,
+        message: 'Unsupported RSWS protocol version 2; expected 1.',
+        retryable: false,
+        clientProtocolVersion: 2,
+        serverProtocolVersion: 1,
+        upgradeTarget: 'server',
+      });
+      assert.ok(
+        bannerText.textContent.includes(expectedServerHint),
+        `${locale}: expected server update hint (${expectedServerHint}), got ${bannerText.textContent}`,
+      );
+      assert.ok(
+        !bannerText.textContent.includes(forbiddenClockHint),
+        `${locale}: must never blame system clock (${bannerText.textContent})`,
+      );
+
+      detach();
+      el.disconnectedCallback();
+    }
+  } finally {
+    dom.restore();
+  }
+});

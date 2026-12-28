@@ -922,7 +922,7 @@ fn rsws_v1_matches_typescript_golden_wire_vectors_byte_for_byte() {
                 state_vector: vec![1, 2, 3, 255],
                 display_name: Some("Nguyễn Minh Anh".to_owned()),
             }),
-            "010101100070686f6e672d6b652d746f616e2d5134060034383239313004000000010203ff11004e677579e1bb856e204d696e6820416e68",
+            "010201100070686f6e672d6b652d746f616e2d5134060034383239313004000000010203ff11004e677579e1bb856e204d696e6820416e68",
         ),
         (
             "hello_min",
@@ -933,7 +933,7 @@ fn rsws_v1_matches_typescript_golden_wire_vectors_byte_for_byte() {
                 state_vector: Vec::new(),
                 display_name: None,
             }),
-            "0101000d006d696e696d616c2d68656c6c6f000000000000",
+            "0102000d006d696e696d616c2d68656c6c6f000000000000",
         ),
         (
             "welcome",
@@ -1214,14 +1214,14 @@ fn rsws_v1_enforces_16_mib_hard_ceiling_and_rejects_reserved_flags_and_corrupted
 
     // 4. Unsupported protocol version
     let mut bad_ver = encode_rsws_frame(&RswsFrame::ClientHello(ClientHelloFrame {
-        protocol_version: 1,
+        protocol_version: RSWS_PROTOCOL_VERSION,
         room_id: "r".to_owned(),
         auth_token_or_pin: String::new(),
         state_vector: Vec::new(),
         display_name: None,
     }))
     .unwrap();
-    bad_ver[1] = 2;
+    bad_ver[1] = 1;
     assert_eq!(
         decode_rsws_frame(&bad_ver).unwrap_err().kind,
         RswsErrorKind::UnsupportedProtocolVersion
@@ -1229,7 +1229,7 @@ fn rsws_v1_enforces_16_mib_hard_ceiling_and_rejects_reserved_flags_and_corrupted
 
     // 5. Reserved flag bits across all flag-bearing frames
     let mut bad_hello_flags = encode_rsws_frame(&RswsFrame::ClientHello(ClientHelloFrame {
-        protocol_version: 1,
+        protocol_version: RSWS_PROTOCOL_VERSION,
         room_id: "r".to_owned(),
         auth_token_or_pin: String::new(),
         state_vector: Vec::new(),

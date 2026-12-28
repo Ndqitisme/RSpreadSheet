@@ -13,6 +13,8 @@
 import {
   WasmBackendAdapter,
   defineSpreadsheetElement,
+  formatCollabProtocolMismatchError,
+  getChromeMessages,
 } from '@rspreadsheet/core';
 import { LanCollabClient } from '@rspreadsheet/collab';
 
@@ -2680,7 +2682,12 @@ async function bootstrap() {
         showToast(l10n().joinedLan(roomId), 'success');
       } catch (err) {
         if (joinErr) {
-          joinErr.textContent = err.message || l10n().errJoinLan;
+          const localizedMismatch =
+            typeof formatCollabProtocolMismatchError === 'function' &&
+            typeof getChromeMessages === 'function'
+              ? formatCollabProtocolMismatchError(err, getChromeMessages(currentLocale))
+              : null;
+          joinErr.textContent = localizedMismatch || err.message || l10n().errJoinLan;
           joinErr.hidden = false;
         }
       }

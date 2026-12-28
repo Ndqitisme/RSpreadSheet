@@ -237,7 +237,7 @@ async fn handle_health(
 
     let body = HealthResponse {
         status: "ok",
-        protocol: "rsws-v1",
+        protocol: "rsws-v2",
         protocol_version: RSWS_PROTOCOL_VERSION,
         active_rooms: state.rooms.room_count(),
     };
@@ -1556,7 +1556,7 @@ async fn run_rsws_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         let _ = send_error_and_close(
                             &mut socket,
                             rsws_error_code::MALFORMED_FRAME,
-                            "RSWS v1 requires binary WebSocket frames; text frames are not supported.",
+                            "RSWS requires binary WebSocket frames; text frames are not supported.",
                         )
                         .await;
                         break;
@@ -1647,7 +1647,7 @@ async fn wait_for_client_hello<S: AsyncRead + AsyncWrite + Unpin>(
                 let _ = send_error_and_close(
                     socket,
                     rsws_error_code::MALFORMED_FRAME,
-                    "RSWS v1 requires binary WebSocket frames; text frames are not supported.",
+                    "RSWS requires binary WebSocket frames; text frames are not supported.",
                 )
                 .await;
                 return Err(());

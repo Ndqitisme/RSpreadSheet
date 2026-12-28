@@ -129,6 +129,61 @@ function isNonRetryableOpRejectionError(errorCode: number): boolean {
   );
 }
 
+interface ProtocolMismatchMeta {
+  readonly clientProtocolVersion?: number;
+  readonly serverProtocolVersion?: number;
+  readonly upgradeTarget?: 'client' | 'server' | 'unknown';
+}
+
+function parseProtocolVersionMismatchMeta(
+  code: number | string,
+  reason: string,
+): ProtocolMismatchMeta {
+  const match = /Unsupported RSWS protocol version (\d+);\s*expected (\d+)/i.exec(reason);
+  if (match) {
+    const clientVer = Number(match[1]);
+    const serverVer = Number(match[2]);
+    const upgradeTarget: 'client' | 'server' | 'unknown' =
+      clientVer < serverVer ? 'client' : clientVer > serverVer ? 'server' : 'unknown';
+    return {
+      clientProtocolVersion: clientVer,
+      serverProtocolVersion: serverVer,
+      upgradeTarget,
+    };
+  }
+  if (
+    code === 'UNSUPPORTED_PROTOCOL_VERSION' ||
+    (code === RswsErrorCode.InvalidProtocol && /protocol version/i.test(reason))
+  ) {
+    return { upgradeTarget: 'unknown' };
+  }
+  return {};
+}
+
+function attachErrorMeta(error: Error, payload: SyncErrorPayload): Error {
+  const target = error as Error & {
+    code?: number | string;
+    retryable?: boolean;
+    clientProtocolVersion?: number;
+    serverProtocolVersion?: number;
+    upgradeTarget?: 'client' | 'server' | 'unknown';
+  };
+  if (target.code === undefined) {
+    target.code = payload.code;
+  }
+  target.retryable = payload.retryable;
+  if (payload.clientProtocolVersion !== undefined) {
+    target.clientProtocolVersion = payload.clientProtocolVersion;
+  }
+  if (payload.serverProtocolVersion !== undefined) {
+    target.serverProtocolVersion = payload.serverProtocolVersion;
+  }
+  if (payload.upgradeTarget !== undefined) {
+    target.upgradeTarget = payload.upgradeTarget;
+  }
+  return error;
+}
+
 /**
  * Local-First LAN WebSocket Collaboration Client implementing `SyncAdapterSession`.
  */
@@ -765,15 +820,27 @@ export class LanCollabClient implements SyncAdapterSession {
     } catch (err) {
       markSettled();
       const isTooLarge = err instanceof RswsProtocolError && err.code === 'FRAME_TOO_LARGE';
-      const code = isTooLarge ? RswsErrorCode.FrameTooLarge : RswsErrorCode.MalformedFrame;
+      const isUnsupportedVer =
+        err instanceof RswsProtocolError && err.code === 'UNSUPPORTED_PROTOCOL_VERSION';
+      const code = isTooLarge
+        ? RswsErrorCode.FrameTooLarge
+        : isUnsupportedVer
+          ? RswsErrorCode.InvalidProtocol
+          : RswsErrorCode.MalformedFrame;
       const message = err instanceof Error ? err.message : String(err);
+      const versionMeta = parseProtocolVersionMismatchMeta(code, message);
       const payload: SyncErrorPayload = {
         code,
         message,
         retryable: false,
+        ...versionMeta,
       };
       if (!conn.welcomed) {
-        this.failHandshakeProtocolError(payload, err instanceof Error ? err : new Error(message));
+        const rejectionErr = attachErrorMeta(
+          err instanceof Error ? err : new Error(message),
+          payload,
+        );
+        this.failHandshakeProtocolError(payload, rejectionErr);
         return;
       }
       this.emitError(payload);
@@ -1046,10 +1113,12 @@ export class LanCollabClient implements SyncAdapterSession {
         ? frame.reason
         : `Server returned error code ${frame.errorCode}.`;
 
+    const versionMeta = parseProtocolVersionMismatchMeta(frame.errorCode, reason);
     const payload: SyncErrorPayload = {
       code: frame.errorCode,
       message: reason,
       retryable,
+      ...versionMeta,
     };
 
     const isFatalSessionError =
@@ -1072,7 +1141,11 @@ export class LanCollabClient implements SyncAdapterSession {
       if (this.transitionAndClearPeers('error', fatalGen)) {
         this.emitError(payload);
       }
-      deferred?.reject(new Error(`[RSWS ${frame.errorCode}] ${reason}`));
+      const rejectionErr = attachErrorMeta(
+        new Error(`[RSWS ${frame.errorCode}] ${reason}`),
+        payload,
+      );
+      deferred?.reject(rejectionErr);
       return;
     }
 

@@ -585,7 +585,15 @@ export function init(
     if (detail?.source === 'data' && !isWasmTrapError(detail.cause)) {
       return;
     }
-    emit('error', classifyError(detail?.cause ?? detail ?? new Error('Editor error'), locale));
+    const classified = classifyError(detail?.cause ?? detail ?? new Error('Editor error'), locale);
+    if (detail?.source === 'collab' && typeof detail.message === 'string' && detail.message.trim().length > 0) {
+      emit('error', {
+        ...classified,
+        message: detail.message,
+      });
+      return;
+    }
+    emit('error', classified);
   };
 
   const onSaveWarning = (ev: Event): void => {
