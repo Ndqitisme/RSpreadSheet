@@ -1,7 +1,7 @@
 //! `rspreadsheet-calc` — Pure-Rust Excel & Excel 365 formula lexer/parser, CRDT-ready `StableId`
 //! AST, incremental dirty-subgraph DAG evaluator with value-equality propagation pruning,
 //! dynamic dependency tracking (`INDIRECT`/`OFFSET`), cycle safety (`#CALC!`), dynamic array spill
-//! manager (`#SPILL!`, `A1#`, `XLDAPR` OpenXML export), `CustomFunction` plugin SDK, and 341
+//! manager (`#SPILL!`, `A1#`, `XLDAPR` OpenXML export), `CustomFunction` plugin SDK, and 427
 //! built-in Excel functions across modular domain registries.
 
 #![forbid(unsafe_code)]

@@ -88,8 +88,8 @@ fn set_text(wb: &mut Workbook, sid: SheetId, r: u32, c: u32, text: &str) {
 }
 
 #[test]
-fn function_registry_count_reaches_341() {
-    assert_eq!(builtin_function_count(), 341);
+fn function_registry_count_reaches_at_least_341() {
+    assert!(builtin_function_count() >= 341);
 }
 
 #[test]

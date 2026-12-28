@@ -962,14 +962,14 @@ fn regression_l1_and_l2_dynamic_array_metadata_and_303_function_count() {
     assert!(!calc.formula_export(&wb, fid_single).unwrap().is_dynamic_array);
 
     // Exact function catalog count synchronized with crate doc-comments
-    assert_eq!(builtin_function_count(), 341);
-    assert_eq!(SUPPORTED_FUNCTIONS.len(), 341);
+    assert_eq!(builtin_function_count(), 427);
+    assert_eq!(SUPPORTED_FUNCTIONS.len(), 427);
     let lib_src = include_str!("../src/lib.rs");
     let math_src = include_str!("../src/functions/math_stat.rs");
     assert!(
-        lib_src.contains("341\n//! built-in Excel functions")
-            || lib_src.contains("341\r\n//! built-in Excel functions"),
-        "src/lib.rs doc-comment must state 341 built-in Excel functions"
+        lib_src.contains("427\n//! built-in Excel functions")
+            || lib_src.contains("427\r\n//! built-in Excel functions"),
+        "src/lib.rs doc-comment must state 427 built-in Excel functions"
     );
     assert!(
         math_src.contains("(137 functions)"),
