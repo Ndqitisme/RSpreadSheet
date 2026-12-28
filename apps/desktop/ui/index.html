@@ -76,7 +76,7 @@
       </div>
 
       <!-- File, Print/PDF, LAN Share & Theme Controls -->
-      <nav class="rs-desktop-actions" aria-label="Thao tác tệp và cộng tác">
+      <nav id="rs-desktop-actions" class="rs-desktop-actions" aria-label="Thao tác tệp và cộng tác">
         <button id="btn-open-file" type="button" class="rs-action-btn" title="Mở tệp .xlsx, .xls, .csv (Ctrl+O)">
           <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2" />
@@ -171,7 +171,7 @@
         Máy chủ cộng tác đang tắt (0 cổng mạng mở). Bấm <strong>"Bật chia sẻ LAN"</strong> để mở phòng đồng bộ thời gian thực ngay trên máy này kèm mã PIN 6 số bảo vệ.
       </p>
       <div class="rs-dialog-footer">
-        <button type="button" class="rs-action-btn" data-close-dialog="rs-lan-dialog">Đóng</button>
+        <button id="btn-lan-inactive-close" type="button" class="rs-action-btn" data-close-dialog="rs-lan-dialog">Đóng</button>
         <button id="btn-lan-start" type="button" class="rs-primary-btn">Bật chia sẻ LAN</button>
       </div>
     </div>
@@ -204,7 +204,7 @@
       </div>
 
       <div class="rs-dialog-footer">
-        <button type="button" class="rs-action-btn" data-close-dialog="rs-lan-dialog">Thu gọn</button>
+        <button id="btn-lan-active-collapse" type="button" class="rs-action-btn" data-close-dialog="rs-lan-dialog">Thu gọn</button>
         <button id="btn-lan-stop" type="button" class="rs-danger-btn">Dừng chia sẻ &amp; Lưu .xlsx</button>
       </div>
     </div>
@@ -270,13 +270,13 @@
         </p>
       </aside>
 
-      <section class="rs-print-preview-pane" aria-label="Xem trước trang in">
+      <section id="rs-print-preview-pane" class="rs-print-preview-pane" aria-label="Xem trước trang in">
         <iframe id="rs-print-preview-frame" title="Xem trước bản in Vector"></iframe>
       </section>
     </div>
 
     <div class="rs-dialog-footer">
-      <button type="button" class="rs-action-btn" data-close-dialog="rs-print-dialog">Hủy</button>
+      <button id="btn-print-cancel" type="button" class="rs-action-btn" data-close-dialog="rs-print-dialog">Hủy</button>
       <button id="btn-system-print" type="button" class="rs-action-btn">In hệ thống...</button>
       <button id="btn-export-pdf" type="button" class="rs-primary-btn">Xuất PDF Vector...</button>
     </div>

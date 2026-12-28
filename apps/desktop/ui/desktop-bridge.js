@@ -56,6 +56,16 @@ const DESKTOP_MESSAGES = {
     close: 'Đóng',
     cancel: 'Hủy',
     collapse: 'Thu gọn',
+    closeDialogAria: 'Đóng hộp thoại',
+    recoveryBannerAria: 'Khôi phục bản sao tự động',
+    lanQrAria: 'Mã QR địa chỉ phòng LAN',
+    printPreviewAria: 'Xem trước trang in',
+    printPreviewTitle: 'Xem trước bản in Vector',
+    paperA4: 'A4 (210 × 297 mm)',
+    paperLetter: 'Letter (215,9 × 279,4 mm)',
+    paperA3: 'A3 (297 × 420 mm)',
+    paperLegal: 'Legal (215,9 × 355,6 mm)',
+    printFooterTemplate: 'Trang &P / &N',
     lanStart: 'Bật chia sẻ LAN',
     lanUrlLabel: 'Địa chỉ mở trên trình duyệt đồng nghiệp',
     copy: 'Sao chép',
@@ -103,6 +113,37 @@ const DESKTOP_MESSAGES = {
     errDecompressionLimit: (maxMib) =>
       `Dữ liệu giải nén của tệp vượt quá giới hạn tối đa ${maxMib} MiB. Tách bảng tính thành các tệp nhỏ hơn hoặc xóa bớt trang tính/dòng trống, sau đó mở lại.`,
     errSaveFile: 'Không lưu được tệp bảng tính.',
+    errEncryptedFile:
+      'Tệp đang được bảo vệ bằng mật khẩu hoặc đã mã hóa. Gỡ mật khẩu trong Excel trước khi mở lại.',
+    errCorruptFile:
+      'Tệp bảng tính bị hỏng hoặc cấu trúc XML/ZIP không hợp lệ. Kiểm tra lại tệp gốc và thử mở lại.',
+    errEmptyFile: 'Tệp trống (0 byte), không có dữ liệu bảng tính để mở.',
+    errUnsupportedFormat: 'Định dạng tệp không được hỗ trợ. Chỉ hỗ trợ tệp .xlsx, .xls và .csv.',
+    errFormatGeneric: 'Không đọc được nội dung bảng tính. Kiểm tra định dạng tệp và thử lại.',
+    errFileIo: (fileName) =>
+      fileName
+        ? `Không đọc/ghi được tệp "${fileName}". Kiểm tra quyền truy cập hoặc đóng tệp ở ứng dụng khác rồi thử lại.`
+        : 'Không đọc/ghi được tệp. Kiểm tra quyền truy cập hoặc đóng tệp ở ứng dụng khác rồi thử lại.',
+    errSaveAsRequired: (format) =>
+      format === 'xls'
+        ? 'Tệp .xls cổ điển không ghi đè trực tiếp được. Chọn "Lưu thành..." để lưu sang định dạng .xlsx.'
+        : 'Bảng tính này cần chọn đường dẫn mới. Dùng "Lưu thành..." để lưu tệp.',
+    errForbiddenTempDir:
+      'Không được lưu tệp dữ liệu bền vững trong thư mục tạm (%TEMP%). Chọn thư mục khác trên máy.',
+    errMissingAppDataEnv:
+      'Không xác định được thư mục dữ liệu người dùng (%LOCALAPPDATA%). Kiểm tra biến môi trường hệ thống.',
+    errTabNotFound: (tabId) =>
+      tabId ? `Không tìm thấy thẻ tài liệu #${tabId}. Chọn một thẻ đang mở.` : 'Không tìm thấy thẻ tài liệu đang chọn.',
+    errCorruptRecovery: (tabId) =>
+      tabId
+        ? `Bản sao phục hồi của thẻ #${tabId} bị hỏng. Mở lại tệp gốc để tiếp tục.`
+        : 'Bản sao phục hồi bị hỏng. Mở lại tệp gốc để tiếp tục.',
+    errPrintBusy: 'Đang thực hiện thao tác in hoặc xuất PDF khác. Chờ hoàn tất rồi thử lại.',
+    errDialogSpawn: 'Không mở được hộp thoại hệ thống. Thử lại sau.',
+    errIpcOffline: 'Chế độ trình duyệt web không có kênh IPC Desktop gốc.',
+    errIpcTimeout: (method) => `Quá thời gian phản hồi cho thao tác "${method}".`,
+    errIpcGeneric: 'Không thực hiện được yêu cầu với ứng dụng Desktop.',
+    errXlsLoader: 'Không nạp được bộ giải mã tệp .xls.',
     saveWarningTitle: 'Cảnh báo mất dữ liệu khi lưu .xlsx',
     saveWarningLead:
       'Tệp này có thành phần mà RSpreadsheet chưa lưu lại được. Ghi đè lên tệp gốc sẽ làm mất các mục sau:',
@@ -114,6 +155,8 @@ const DESKTOP_MESSAGES = {
       `Điều khiển biểu mẫu / ActiveX (${count} điều khiển trên ${sheets}) — sẽ bị xóa`,
     saveWarningOleObjects: (count, sheets) =>
       `Đối tượng nhúng OLE (${count} đối tượng trên ${sheets}) — sẽ bị xóa`,
+    saveWarningUnshiftedFormulas: (count, sheets) =>
+      `Công thức chưa cập nhật tham chiếu (${count} công thức trên ${sheets}) — kiểm tra lại sau khi chèn/xóa dòng hoặc cột`,
     saveWarningHint:
       'Chọn "Lưu bản khác" để giữ nguyên tệp gốc, hoặc "Tiếp tục" để ghi đè.',
     saveWarningSaveAs: 'Lưu bản khác',
@@ -173,6 +216,16 @@ const DESKTOP_MESSAGES = {
     close: 'Close',
     cancel: 'Cancel',
     collapse: 'Minimize',
+    closeDialogAria: 'Close dialog',
+    recoveryBannerAria: 'Crash recovery banner',
+    lanQrAria: 'LAN room URL QR code',
+    printPreviewAria: 'Print preview',
+    printPreviewTitle: 'Vector print preview',
+    paperA4: 'A4 (210 × 297 mm)',
+    paperLetter: 'Letter (215.9 × 279.4 mm)',
+    paperA3: 'A3 (297 × 420 mm)',
+    paperLegal: 'Legal (215.9 × 355.6 mm)',
+    printFooterTemplate: 'Page &P / &N',
     lanStart: 'Start LAN Share',
     lanUrlLabel: 'Browser URL for teammates',
     copy: 'Copy',
@@ -220,6 +273,37 @@ const DESKTOP_MESSAGES = {
     errDecompressionLimit: (maxMib) =>
       `Unpacked workbook data exceeds the ${maxMib} MiB maximum limit. Split the workbook into smaller files or remove unused sheets/rows and reopen.`,
     errSaveFile: 'Could not save workbook.',
+    errEncryptedFile:
+      'This workbook is password-protected or encrypted. Remove encryption in Excel before opening.',
+    errCorruptFile:
+      'The spreadsheet file is corrupted or has invalid ZIP/XML structure. Verify the file and try again.',
+    errEmptyFile: 'The file is empty (0 bytes) and cannot be opened.',
+    errUnsupportedFormat: 'Unsupported file format. Please open an .xlsx, .xls, or .csv file.',
+    errFormatGeneric: 'Could not read spreadsheet content. Check the file format and try again.',
+    errFileIo: (fileName) =>
+      fileName
+        ? `Could not read or write "${fileName}". Check file permissions or close it in other apps and retry.`
+        : 'Could not read or write the file. Check permissions or close it in other apps and retry.',
+    errSaveAsRequired: (format) =>
+      format === 'xls'
+        ? 'Legacy .xls files cannot be overwritten directly. Use "Save As..." to save as .xlsx.'
+        : 'A destination path is required. Use "Save As..." to save this workbook.',
+    errForbiddenTempDir:
+      'Saving persistent workbook data inside a temporary directory (%TEMP%) is not allowed. Choose another folder.',
+    errMissingAppDataEnv:
+      'Could not locate the user application data folder (%LOCALAPPDATA%). Check system environment variables.',
+    errTabNotFound: (tabId) =>
+      tabId ? `Document tab #${tabId} was not found. Select an open tab.` : 'The selected document tab was not found.',
+    errCorruptRecovery: (tabId) =>
+      tabId
+        ? `Autosave recovery data for tab #${tabId} is corrupted. Reopen the original file.`
+        : 'Autosave recovery data is corrupted. Reopen the original file.',
+    errPrintBusy: 'Another print or PDF export is already in progress. Wait for it to finish and retry.',
+    errDialogSpawn: 'Could not open the system file dialog. Please try again.',
+    errIpcOffline: 'Native Desktop IPC channel is unavailable in web browser mode.',
+    errIpcTimeout: (method) => `Timed out waiting for Desktop operation "${method}".`,
+    errIpcGeneric: 'Desktop IPC operation failed.',
+    errXlsLoader: 'Could not load legacy .xls decoder module.',
     saveWarningTitle: 'Unsupported content will be lost on save',
     saveWarningLead:
       'This workbook contains features that RSpreadsheet does not preserve when saving. Overwriting the original file will lose:',
@@ -231,6 +315,8 @@ const DESKTOP_MESSAGES = {
       `Form / ActiveX controls (${count} control(s) on ${sheets}) — will be removed`,
     saveWarningOleObjects: (count, sheets) =>
       `Embedded OLE objects (${count} object(s) on ${sheets}) — will be removed`,
+    saveWarningUnshiftedFormulas: (count, sheets) =>
+      `Formulas not shifted (${count} formula(s) on ${sheets}) — review references after inserting/deleting rows or columns`,
     saveWarningHint:
       'Choose "Save As" to keep the original file intact, or "Continue" to overwrite.',
     saveWarningSaveAs: 'Save As',
@@ -290,6 +376,16 @@ const DESKTOP_MESSAGES = {
     close: '关闭',
     cancel: '取消',
     collapse: '收起',
+    closeDialogAria: '关闭对话框',
+    recoveryBannerAria: '自动恢复横幅',
+    lanQrAria: '局域网房间地址二维码',
+    printPreviewAria: '打印预览',
+    printPreviewTitle: '矢量打印预览',
+    paperA4: 'A4 (210 × 297 mm)',
+    paperLetter: 'Letter (215.9 × 279.4 mm)',
+    paperA3: 'A3 (297 × 420 mm)',
+    paperLegal: 'Legal (215.9 × 355.6 mm)',
+    printFooterTemplate: '第 &P / &N 页',
     lanStart: '开启局域网共享',
     lanUrlLabel: '同事浏览器访问地址',
     copy: '复制',
@@ -337,6 +433,33 @@ const DESKTOP_MESSAGES = {
     errDecompressionLimit: (maxMib) =>
       `文件解压后的数据超出最大限制 ${maxMib} MiB。请将工作簿拆分为较小的文件，或删除未使用的工作表/空行后重新打开。`,
     errSaveFile: '无法保存工作簿文件。',
+    errEncryptedFile: '工作簿受密码保护或已加密，请先在 Excel 中取消密码保护后再打开。',
+    errCorruptFile: '表格文件已损坏或 ZIP/XML 结构无效，请核对原文件后重试。',
+    errEmptyFile: '文件为空（0 字节），无法打开。',
+    errUnsupportedFormat: '不支持的文件格式，请打开 .xlsx、.xls 或 .csv 文件。',
+    errFormatGeneric: '无法读取表格内容，请检查文件格式后重试。',
+    errFileIo: (fileName) =>
+      fileName
+        ? `无法读写文件“${fileName}”。请检查访问权限或确认文件未被其他程序占用后重试。`
+        : '无法读写文件。请检查访问权限或确认文件未被其他程序占用后重试。',
+    errSaveAsRequired: (format) =>
+      format === 'xls'
+        ? '旧版 .xls 文件不支持直接覆盖保存，请使用“另存为...”保存为 .xlsx 格式。'
+        : '当前工作簿需要指定保存路径，请使用“另存为...”保存。',
+    errForbiddenTempDir: '禁止将持久化数据保存到临时目录（%TEMP%），请选择其他目录。',
+    errMissingAppDataEnv: '无法定位用户数据目录（%LOCALAPPDATA%），请检查系统环境变量。',
+    errTabNotFound: (tabId) =>
+      tabId ? `未找到文档标签页 #${tabId}，请选择已打开的标签页。` : '未找到所选文档标签页。',
+    errCorruptRecovery: (tabId) =>
+      tabId
+        ? `标签页 #${tabId} 的自动恢复数据已损坏，请重新打开原文件。`
+        : '自动恢复数据已损坏，请重新打开原文件。',
+    errPrintBusy: '当前有正在进行的打印或 PDF 导出任务，请等待完成后重试。',
+    errDialogSpawn: '无法打开系统文件对话框，请稍后重试。',
+    errIpcOffline: '浏览器协作模式不支持本地桌面 IPC 通道。',
+    errIpcTimeout: (method) => `等待桌面端操作“${method}”响应超时。`,
+    errIpcGeneric: '桌面端处理指令失败。',
+    errXlsLoader: '无法加载旧版 .xls 解码模块。',
     saveWarningTitle: '保存为 .xlsx 时将丢失不受支持的内容',
     saveWarningLead:
       '此工作簿包含 RSpreadsheet 保存时无法保留的内容。覆盖原文件将丢失以下内容：',
@@ -348,6 +471,8 @@ const DESKTOP_MESSAGES = {
       `表单 / ActiveX 控件（${count} 个控件，位于 ${sheets}）——将被移除`,
     saveWarningOleObjects: (count, sheets) =>
       `嵌入的 OLE 对象（${count} 个对象，位于 ${sheets}）——将被移除`,
+    saveWarningUnshiftedFormulas: (count, sheets) =>
+      `未调整引用的公式（${count} 个公式，位于 ${sheets}）——插入/删除行或列后请检查引用`,
     saveWarningHint:
       '选择“另存为”以保留原文件，或选择“继续”以覆盖原文件。',
     saveWarningSaveAs: '另存为',
@@ -434,7 +559,9 @@ function base64ToUint8(base64) {
  */
 function callHostRpc(method, params = {}, timeoutMs = 30000) {
   if (!isNativeDesktopHost) {
-    return Promise.reject(new Error('Chế độ trình duyệt web không có kênh IPC Desktop gốc.'));
+    const err = new Error('Native Desktop IPC channel is unavailable.');
+    err.code = 'IPC_OFFLINE';
+    return Promise.reject(err);
   }
   rpcSeq += 1;
   const requestId = `req-${rpcSeq}`;
@@ -445,7 +572,10 @@ function callHostRpc(method, params = {}, timeoutMs = 30000) {
       timeoutMs > 0
         ? setTimeout(() => {
             if (pendingRequests.delete(requestId)) {
-              reject(new Error(`Quá thời gian phản hồi cho thao tác '${method}'.`));
+              const err = new Error(`IPC timeout for ${method}`);
+              err.code = 'IPC_TIMEOUT';
+              err.details = { method };
+              reject(err);
             }
           }, timeoutMs)
         : null;
@@ -488,7 +618,9 @@ async function createDesktopWasmBackend(localeId) {
         const sheets = await xlsMod.decodeXlsSheetsTsv(ole2Bytes);
         return { kind: 'sheets-tsv', sheets };
       }
-      throw new Error('Không nạp được bộ giải mã tệp .xls (@rspreadsheet/wasm-xls).');
+      const xlsErr = new Error('Legacy .xls decoder unavailable');
+      xlsErr.code = 'XLS_LOADER_FAILED';
+      throw xlsErr;
     };
 
     const adapter = new WasmBackendAdapter({
@@ -564,8 +696,87 @@ async function bootstrap() {
   const tabSavedContentVersion = new Map();
   const tabSnapshotSeq = new Map();
   const tabUnsupportedReports = new Map();
+  const tabViewFlagsSnapshot = new Map();
   let activeSaveWarningReport = null;
+  let activeSaveWarningCancel = null;
   let inFlightRecoveryUpload = null; // { tabId, seq, versionAtExport, controller, promise }
+
+  function mergeSheetLists(a, b) {
+    const out = [];
+    const seen = new Set();
+    for (const list of [a, b]) {
+      if (!Array.isArray(list)) continue;
+      for (const name of list) {
+        const s = String(name || '');
+        if (s && !seen.has(s)) {
+          seen.add(s);
+          out.push(s);
+        }
+      }
+    }
+    return out;
+  }
+
+  function mergeUnsupportedReports(a, b) {
+    if (!a?.hasUnsupported && !b?.hasUnsupported) return null;
+    if (!a?.hasUnsupported) return b;
+    if (!b?.hasUnsupported) return a;
+    const protectedSheets = mergeSheetLists(a.protectedSheets, b.protectedSheets);
+    const externalFormulaSheets = mergeSheetLists(a.externalFormulaSheets, b.externalFormulaSheets);
+    const controlSheets = mergeSheetLists(a.controlSheets, b.controlSheets);
+    const oleObjectSheets = mergeSheetLists(a.oleObjectSheets, b.oleObjectSheets);
+    const unshiftedFormulaSheets = mergeSheetLists(a.unshiftedFormulaSheets, b.unshiftedFormulaSheets);
+    const externalFormulaCount = Math.max(a.externalFormulaCount || 0, b.externalFormulaCount || 0);
+    const controlCount = Math.max(a.controlCount || 0, b.controlCount || 0);
+    const oleObjectCount = Math.max(a.oleObjectCount || 0, b.oleObjectCount || 0);
+    const unshiftedFormulaCount = Math.max(a.unshiftedFormulaCount || 0, b.unshiftedFormulaCount || 0);
+    return {
+      hasUnsupported:
+        protectedSheets.length > 0 ||
+        externalFormulaCount > 0 ||
+        controlCount > 0 ||
+        oleObjectCount > 0 ||
+        unshiftedFormulaCount > 0,
+      protectedSheets,
+      externalFormulaCount,
+      externalFormulaSheets,
+      controlCount,
+      controlSheets,
+      oleObjectCount,
+      oleObjectSheets,
+      unshiftedFormulaCount,
+      unshiftedFormulaSheets,
+    };
+  }
+
+  function snapshotTabUnsupportedReport(tabId) {
+    if (typeof tabId !== 'number') return;
+    const live = el.getUnsupportedContent?.();
+    if (live?.hasUnsupported) {
+      const merged = mergeUnsupportedReports(tabUnsupportedReports.get(tabId) || null, live);
+      if (merged?.hasUnsupported) {
+        tabUnsupportedReports.set(tabId, merged);
+      }
+    }
+  }
+
+  function snapshotActiveViewFlags() {
+    try {
+      const sheets = el.backend?.listSheets?.();
+      if (!Array.isArray(sheets)) return '';
+      return sheets
+        .map((s) => {
+          const flags = el.backend?.getSheetViewFlags?.(s.index) || {
+            showGridlines: true,
+            showFormulas: false,
+          };
+          return `${s.id}:${flags.showGridlines ? 1 : 0}:${flags.showFormulas ? 1 : 0}`;
+        })
+        .join('|');
+    } catch {
+      return '';
+    }
+  }
 
   function syncAnimationsPaused() {
     const paused = dialogInFlight || !hostWindowFocused || inPrintMode;
@@ -679,6 +890,7 @@ async function bootstrap() {
     }
 
     tabListEl?.setAttribute?.('aria-label', m.tabsAria);
+    document.getElementById('rs-desktop-actions')?.setAttribute?.('aria-label', m.actionsAria);
     const newTabBtn = document.getElementById('btn-new-tab');
     if (newTabBtn) {
       newTabBtn.title = m.newTabTitle;
@@ -695,21 +907,28 @@ async function bootstrap() {
       themeBtn.setAttribute?.('aria-label', m.themeTitle);
     }
 
+    recoveryBanner?.setAttribute?.('aria-label', m.recoveryBannerAria);
     const recoveryStrong = recoveryBanner?.querySelector?.('strong');
     if (recoveryStrong) recoveryStrong.textContent = m.recoveryTitle;
+    if (recoverySummary && recoverableSessions.length === 0) {
+      recoverySummary.textContent = m.recoveryDefault;
+    }
     setElementText('btn-recovery-restore', m.recoveryRestore);
     setElementText('btn-recovery-discard', m.recoveryDiscard);
 
     setElementText('lan-dialog-title', m.lanDialogTitle);
     const lanDesc = lanInactivePanel?.querySelector?.('.rs-dialog-desc');
     if (lanDesc) lanDesc.textContent = m.lanInactiveDesc;
+    setElementText('btn-lan-inactive-close', m.close);
     setElementText('btn-lan-start', m.lanStart);
+    lanQrBox?.setAttribute?.('aria-label', m.lanQrAria);
     const lanUrlLabel = lanActivePanel?.querySelector?.('label[for="lan-url-input"]');
     if (lanUrlLabel) lanUrlLabel.textContent = m.lanUrlLabel;
     setElementText('btn-copy-lan-url', m.copy);
     const lanPinLabel = lanActivePanel?.querySelectorAll?.('.rs-field-group label')?.[1];
     if (lanPinLabel) lanPinLabel.textContent = m.lanPinLabel;
     setElementText('btn-copy-lan-pin', m.copyPin);
+    setElementText('btn-lan-active-collapse', m.collapse);
     setElementText('btn-lan-stop', m.lanStop);
 
     setElementText('print-dialog-title', m.printDialogTitle);
@@ -718,6 +937,10 @@ async function bootstrap() {
       if (label) label.textContent = text;
     };
     setForLabel('print-paper-size', m.paperSize);
+    setSelectOptionText('print-paper-size', 'A4', m.paperA4);
+    setSelectOptionText('print-paper-size', 'Letter', m.paperLetter);
+    setSelectOptionText('print-paper-size', 'A3', m.paperA3);
+    setSelectOptionText('print-paper-size', 'Legal', m.paperLegal);
     setForLabel('print-orientation', m.orientation);
     setSelectOptionText('print-orientation', 'portrait', m.portrait);
     setSelectOptionText('print-orientation', 'landscape', m.landscape);
@@ -732,8 +955,18 @@ async function bootstrap() {
     if (headingsSpan) headingsSpan.textContent = m.printHeadings;
     const printNoteEl = printDialog?.querySelector?.('.rs-print-note');
     if (printNoteEl) printNoteEl.textContent = m.printNote;
+    document.getElementById('rs-print-preview-pane')?.setAttribute?.('aria-label', m.printPreviewAria);
+    if (printPreviewFrame) printPreviewFrame.title = m.printPreviewTitle;
+    setElementText('btn-print-cancel', m.cancel);
     setElementText('btn-system-print', m.systemPrint);
     setElementText('btn-export-pdf', m.exportPdf);
+
+    for (const closeBtn of document.querySelectorAll?.('[data-close-dialog]') ?? []) {
+      if (closeBtn.classList?.contains?.('rs-icon-btn')) {
+        closeBtn.setAttribute?.('aria-label', m.closeDialogAria);
+      }
+    }
+    document.getElementById('btn-save-warning-close')?.setAttribute?.('aria-label', m.closeDialogAria);
 
     setElementText('join-lan-title', m.joinTitle);
     setForLabel('join-display-name', m.joinNameLabel);
@@ -806,7 +1039,86 @@ async function bootstrap() {
       const maxMib = String(Math.max(1, Math.round(maxBytes / (1024 * 1024))));
       return { text: m.errDecompressionLimit(maxMib), persistent: true };
     }
-    return { text: rawMsg || fallback, persistent: false };
+    if (code === 'SPREADSHEET_FORMAT_ERROR' || code === 'WASM_ENCRYPTED' || code === 'WASM_EMPTY_INPUT') {
+      const reason = typeof details?.reason === 'string' ? details.reason.toLowerCase() : '';
+      if (code === 'WASM_ENCRYPTED' || reason === 'encrypted' || /password|encrypt/i.test(rawMsg)) {
+        return { text: m.errEncryptedFile, persistent: true };
+      }
+      if (code === 'WASM_EMPTY_INPUT' || reason === 'empty' || /empty input|\b0 bytes?\b/i.test(rawMsg)) {
+        return { text: m.errEmptyFile, persistent: true };
+      }
+      if (reason === 'unsupported_format' || /unsupported.*format|format mismatch/i.test(rawMsg)) {
+        return { text: m.errUnsupportedFormat, persistent: true };
+      }
+      if (
+        reason === 'corrupt' ||
+        /invalid zip|corrupt|end of central directory|missing required part|xml/i.test(rawMsg)
+      ) {
+        return { text: m.errCorruptFile, persistent: true };
+      }
+      return { text: m.errFormatGeneric, persistent: true };
+    }
+    if (code === 'FILE_IO_ERROR') {
+      const fileName = typeof details?.fileName === 'string' ? details.fileName : '';
+      return { text: m.errFileIo(fileName), persistent: false };
+    }
+    if (code === 'SAVE_AS_REQUIRED') {
+      const fmt = typeof details?.format === 'string' ? details.format.toLowerCase() : '';
+      return { text: m.errSaveAsRequired(fmt), persistent: false };
+    }
+    if (code === 'FORBIDDEN_TEMP_DIR') {
+      return { text: m.errForbiddenTempDir, persistent: false };
+    }
+    if (code === 'MISSING_APPDATA_ENV') {
+      return { text: m.errMissingAppDataEnv, persistent: false };
+    }
+    if (code === 'TAB_NOT_FOUND') {
+      const tabId = typeof details?.tabId === 'number' ? details.tabId : null;
+      return { text: m.errTabNotFound(tabId), persistent: false };
+    }
+    if (code === 'CORRUPT_RECOVERY') {
+      const tabId = typeof details?.tabId === 'number' ? details.tabId : null;
+      return { text: m.errCorruptRecovery(tabId), persistent: false };
+    }
+    if (code === 'OPEN_FILE_FAILED') {
+      return { text: m.errOpenFile, persistent: false };
+    }
+    if (code === 'SAVE_FAILED') {
+      return { text: m.errSaveFile, persistent: false };
+    }
+    if (code === 'EXPORT_BUSY') {
+      return { text: m.errPrintBusy, persistent: false };
+    }
+    if (
+      code === 'PRINT_ERROR' ||
+      code === 'PRINT_GENERATE_FAILED' ||
+      code === 'PDF_EXPORT_FAILED' ||
+      code === 'PRINT_UI_FAILED'
+    ) {
+      return {
+        text: code === 'PRINT_UI_FAILED' ? m.errSystemPrint : m.errExportPdf,
+        persistent: false,
+      };
+    }
+    if (code === 'LAN_START_FAILED') {
+      return { text: m.errLanStart, persistent: false };
+    }
+    if (code === 'LAN_STOP_FAILED') {
+      return { text: m.errLanStop, persistent: false };
+    }
+    if (code === 'DIALOG_SPAWN_FAILED') {
+      return { text: m.errDialogSpawn, persistent: false };
+    }
+    if (code === 'IPC_OFFLINE') {
+      return { text: m.errIpcOffline, persistent: false };
+    }
+    if (code === 'IPC_TIMEOUT') {
+      return { text: m.errIpcTimeout(details?.method || ''), persistent: false };
+    }
+    if (code === 'XLS_LOADER_FAILED') {
+      return { text: m.errXlsLoader, persistent: false };
+    }
+    return { text: fallback || m.errGenericApp, persistent: false };
   }
 
   function hideToast() {
@@ -862,6 +1174,14 @@ async function bootstrap() {
         ),
       );
     }
+    if (report?.unshiftedFormulaCount > 0) {
+      items.push(
+        m.saveWarningUnshiftedFormulas(
+          report.unshiftedFormulaCount,
+          formatDesktopSheetList(report.unshiftedFormulaSheets),
+        ),
+      );
+    }
     for (const line of items) {
       const li = document.createElement('li');
       li.textContent = line;
@@ -893,6 +1213,9 @@ async function bootstrap() {
       const finish = (choice) => {
         if (settled) return;
         settled = true;
+        if (activeSaveWarningCancel === onCancel) {
+          activeSaveWarningCancel = null;
+        }
         activeSaveWarningReport = null;
         closeBtn?.removeEventListener('click', onCancel);
         cancelBtn?.removeEventListener('click', onCancel);
@@ -912,6 +1235,7 @@ async function bootstrap() {
         ev.preventDefault();
         finish('cancel');
       };
+      activeSaveWarningCancel = onCancel;
 
       closeBtn?.addEventListener('click', onCancel);
       cancelBtn?.addEventListener('click', onCancel);
@@ -1036,17 +1360,20 @@ async function bootstrap() {
 
       closeSpan.addEventListener('click', (ev) => {
         ev.stopPropagation();
+        if (dialogInFlight) return;
         void closeTab(tab.tabId);
       });
       closeSpan.addEventListener('keydown', (ev) => {
         if (ev.key === 'Enter' || ev.key === ' ') {
           ev.preventDefault();
           ev.stopPropagation();
+          if (dialogInFlight) return;
           void closeTab(tab.tabId);
         }
       });
 
       btn.addEventListener('click', () => {
+        if (dialogInFlight) return;
         if (tab.tabId !== activeTabId) {
           void switchToTab(tab.tabId);
         }
@@ -1156,6 +1483,7 @@ async function bootstrap() {
 
   async function flushActiveTabRecoveryIfChanged(targetTabId) {
     if (!isNativeDesktopHost || targetTabId === null) return false;
+    snapshotTabUnsupportedReport(targetTabId);
     cancelScheduledAutosave();
     if (inFlightRecoveryUpload && inFlightRecoveryUpload.tabId === targetTabId) {
       const sameVersion =
@@ -1181,7 +1509,15 @@ async function bootstrap() {
   }
 
   async function loadWorkbookBytesIntoGrid(bytes, tabId) {
-    // Preserve unsaved edits of the previously loaded tab before swapping workbook bytes
+    // Cancel any open overwrite warning modal if an external open replaces the active grid!
+    if (
+      activeSaveWarningCancel &&
+      typeof tabId === 'number' &&
+      (tabId !== activeTabId || (loadedTabId !== null && tabId !== loadedTabId))
+    ) {
+      activeSaveWarningCancel();
+    }
+    // Preserve unsaved edits and unsupported-content flags of the previously loaded tab before swapping bytes
     const prevLoadedId = loadedTabId !== null ? loadedTabId : activeTabId;
     if (
       isNativeDesktopHost &&
@@ -1189,6 +1525,7 @@ async function bootstrap() {
       typeof tabId === 'number' &&
       tabId !== prevLoadedId
     ) {
+      snapshotTabUnsupportedReport(prevLoadedId);
       try {
         await flushActiveTabRecoveryIfChanged(prevLoadedId);
       } catch {
@@ -1219,10 +1556,8 @@ async function bootstrap() {
         if (ver !== null) {
           tabSavedContentVersion.set(tabId, ver);
         }
-        const unsupported = el.getUnsupportedContent?.();
-        if (unsupported?.hasUnsupported) {
-          tabUnsupportedReports.set(tabId, unsupported);
-        }
+        snapshotTabUnsupportedReport(tabId);
+        tabViewFlagsSnapshot.set(tabId, snapshotActiveViewFlags());
       }
       renderTabBar();
     } finally {
@@ -1253,9 +1588,11 @@ async function bootstrap() {
   }
 
   async function switchToTab(nextTabId) {
+    if (dialogInFlight) return;
     try {
       const prevTabId = activeTabId;
       if (prevTabId !== null && prevTabId !== nextTabId) {
+        snapshotTabUnsupportedReport(prevTabId);
         try {
           await flushActiveTabRecoveryIfChanged(prevTabId);
           await settleInFlightRecoveryUpload({ tabId: prevTabId, abort: false });
@@ -1274,11 +1611,12 @@ async function bootstrap() {
         await loadWorkbookBytesIntoGrid(base64ToUint8(res.xlsxBase64), res.activeTabId);
       }
     } catch (err) {
-      showToast(err.message || l10n().errSwitchTab, 'error');
+      presentDesktopError(err, l10n().errSwitchTab);
     }
   }
 
   async function closeTab(targetTabId) {
+    if (dialogInFlight) return;
     const tab = tabs.find((t) => t.tabId === targetTabId);
     if (tab && tab.dirty) {
       const ok = window.confirm(l10n().confirmCloseTab(tab.title));
@@ -1305,6 +1643,7 @@ async function bootstrap() {
       tabSavedContentVersion.delete(targetTabId);
       tabSnapshotSeq.delete(targetTabId);
       tabUnsupportedReports.delete(targetTabId);
+      tabViewFlagsSnapshot.delete(targetTabId);
       if (closingLanSharedTab) {
         updateLanUi({ active: false });
       }
@@ -1313,12 +1652,13 @@ async function bootstrap() {
         await loadWorkbookBytesIntoGrid(base64ToUint8(res.xlsxBase64), res.activeTabId);
       }
     } catch (err) {
-      showToast(err.message || l10n().errCloseTab, 'error');
+      presentDesktopError(err, l10n().errCloseTab);
     }
   }
 
   function syncTabStateFromResult(res) {
     if (!res || typeof res !== 'object') return;
+    const prevActive = activeTabId;
     if (Array.isArray(res.tabs)) {
       tabs = res.tabs;
     }
@@ -1326,6 +1666,9 @@ async function bootstrap() {
       activeTabId = res.activeTabId;
     } else if (res.tab && typeof res.tab.tabId === 'number') {
       activeTabId = res.tab.tabId;
+    }
+    if (activeSaveWarningCancel && activeTabId !== prevActive) {
+      activeSaveWarningCancel();
     }
     renderTabBar();
   }
@@ -1439,11 +1782,8 @@ async function bootstrap() {
     }
   }
 
-  // Mark active tab dirty & schedule %LOCALAPPDATA%\RSpreadsheet\recovery checkpoint on user edits
-  el.addEventListener('rs-cell-change', (ev) => {
+  function markActiveTabDirty() {
     if (suppressDirtyMark || !isNativeDesktopHost || activeTabId === null) return;
-    if (ev.detail?.kind === 'load') return;
-
     const current = tabs.find((t) => t.tabId === activeTabId);
     if (current && !current.dirty) {
       current.dirty = true;
@@ -1455,11 +1795,37 @@ async function bootstrap() {
       }).catch(() => {});
     }
     scheduleCrashRecoveryAutosave();
+  }
+
+  // Mark active tab dirty & schedule %LOCALAPPDATA%\RSpreadsheet\recovery checkpoint on user edits
+  el.addEventListener('rs-cell-change', (ev) => {
+    if (suppressDirtyMark || !isNativeDesktopHost || activeTabId === null) return;
+    if (ev.detail?.kind === 'load') return;
+    if (
+      ev.detail?.kind === 'sheet' ||
+      ev.detail?.kind === 'undo' ||
+      ev.detail?.kind === 'redo' ||
+      ev.detail?.kind === 'remote-delta'
+    ) {
+      tabViewFlagsSnapshot.set(activeTabId, snapshotActiveViewFlags());
+    }
+    markActiveTabDirty();
+  });
+
+  // Persisted sheet view flags (`showGridlines`, `showFormulas`) also mark the tab dirty & autosave
+  el.addEventListener('rs-view-change', () => {
+    if (suppressDirtyMark || !isNativeDesktopHost || activeTabId === null) return;
+    const nextSnap = snapshotActiveViewFlags();
+    const prevSnap = tabViewFlagsSnapshot.get(activeTabId);
+    if (prevSnap === undefined || nextSnap === prevSnap) return;
+    tabViewFlagsSnapshot.set(activeTabId, nextSnap);
+    markActiveTabDirty();
   });
 
   /* --- File Operations --- */
 
   async function handleNewTab() {
+    if (dialogInFlight) return;
     try {
       if (activeTabId !== null) {
         await flushActiveTabRecoveryIfChanged(activeTabId);
@@ -1470,7 +1836,7 @@ async function bootstrap() {
         await loadWorkbookBytesIntoGrid(base64ToUint8(res.xlsxBase64), res.activeTabId);
       }
     } catch (err) {
-      showToast(err.message || l10n().errNewTab, 'error');
+      presentDesktopError(err, l10n().errNewTab);
     }
   }
 
@@ -1491,14 +1857,17 @@ async function bootstrap() {
     }
   }
 
-  async function handleSave(forceSaveAs = false) {
-    if (!isNativeDesktopHost || activeTabId === null || dialogInFlight) return;
-    const savingTabId = activeTabId;
+  async function handleSave(forceSaveAs = false, explicitTabId = null) {
+    if (!isNativeDesktopHost || dialogInFlight) return false;
+    const savingTabId = typeof explicitTabId === 'number' ? explicitTabId : activeTabId;
+    if (savingTabId === null || savingTabId !== activeTabId) return false;
+    if (loadedTabId !== null && loadedTabId !== savingTabId) return false;
     const currentTab = tabs.find((t) => t.tabId === savingTabId);
     const liveReport = el.getUnsupportedContent?.();
-    const unsupportedReport = liveReport?.hasUnsupported
-      ? liveReport
-      : tabUnsupportedReports.get(savingTabId) || null;
+    const unsupportedReport = mergeUnsupportedReports(
+      tabUnsupportedReports.get(savingTabId) || null,
+      liveReport?.hasUnsupported ? liveReport : null,
+    );
     const isOverwriteXlsx =
       !forceSaveAs &&
       Boolean(currentTab?.filePath) &&
@@ -1514,28 +1883,47 @@ async function bootstrap() {
         dialogInFlight = false;
         syncAnimationsPaused();
       }
-      if (decision === 'cancel') return;
-      if (decision === 'save-as') {
-        return handleSave(true);
+      if (
+        decision === 'cancel' ||
+        activeTabId !== savingTabId ||
+        (loadedTabId !== null && loadedTabId !== savingTabId)
+      ) {
+        return false;
       }
+      if (decision === 'save-as') {
+        return handleSave(true, savingTabId);
+      }
+    }
+
+    if (activeTabId !== savingTabId || (loadedTabId !== null && loadedTabId !== savingTabId)) {
+      return false;
     }
 
     dialogInFlight = true;
     syncAnimationsPaused();
+    let didSave = false;
     try {
       cancelScheduledAutosave();
       await settleInFlightRecoveryUpload({ tabId: savingTabId, abort: true });
+      if (activeTabId !== savingTabId || (loadedTabId !== null && loadedTabId !== savingTabId)) {
+        return false;
+      }
       const versionAtExport = currentContentVersion();
       const snapshotSeq = nextTabSnapshotSeq(savingTabId);
       const xlsxBase64 = await exportCurrentXlsxBase64();
+      if (activeTabId !== savingTabId || (loadedTabId !== null && loadedTabId !== savingTabId)) {
+        return false;
+      }
       const method = forceSaveAs ? 'file.saveAs' : 'file.save';
       const params = forceSaveAs
         ? { tabId: savingTabId, xlsxBase64, snapshotSeq }
         : { tabId: savingTabId, xlsxBase64, snapshotSeq, promptIfSaveAsRequired: true };
       const res = await callHostRpc(method, params, 0);
       if (res && res.saved) {
+        didSave = true;
         el.clearUnsupportedContent?.();
         tabUnsupportedReports.delete(savingTabId);
+        tabViewFlagsSnapshot.set(savingTabId, snapshotActiveViewFlags());
         if (versionAtExport !== null) {
           advanceTabSavedContentVersion(savingTabId, versionAtExport);
         }
@@ -1543,11 +1931,12 @@ async function bootstrap() {
         showToast(l10n().savedToast(res.tab?.title || l10n().defaultWorkbookName), 'success');
       }
     } catch (err) {
-      showToast(err.message || l10n().errSaveFile, 'error');
+      presentDesktopError(err, l10n().errSaveFile);
     } finally {
       dialogInFlight = false;
       syncAnimationsPaused();
     }
+    return didSave;
   }
 
   /* --- Vector Print Preview & Light-Paper PDF Export --- */
@@ -1578,6 +1967,8 @@ async function bootstrap() {
       repeatHeaderCols: 0,
       showGridlines,
       showHeadings,
+      locale: currentLocale,
+      footerTemplate: l10n().printFooterTemplate,
     };
   }
 
@@ -1720,7 +2111,7 @@ async function bootstrap() {
         showToast(l10n().pdfExported(res.path), 'success');
       }
     } catch (err) {
-      showToast(err.message || l10n().errExportPdf, 'error');
+      presentDesktopError(err, l10n().errExportPdf);
     } finally {
       dialogInFlight = false;
       exitLightPaperPrintDom();
@@ -1739,7 +2130,7 @@ async function bootstrap() {
         window.print();
       } catch (err) {
         exitLightPaperPrintDom();
-        showToast(err.message || l10n().errBrowserPrint, 'error');
+        presentDesktopError(err, l10n().errBrowserPrint);
       }
       return;
     }
@@ -1749,7 +2140,7 @@ async function bootstrap() {
       await callHostRpc('print.showSystemDialog', {}, 0);
     } catch (err) {
       exitLightPaperPrintDom();
-      showToast(err.message || l10n().errSystemPrint, 'error');
+      presentDesktopError(err, l10n().errSystemPrint);
     }
   }
 
@@ -1866,23 +2257,74 @@ async function bootstrap() {
   }
 
   async function handleLanStart() {
+    if (!isNativeDesktopHost || dialogInFlight) return;
+    const sharedTabId = activeTabId;
+    if (sharedTabId === null || (loadedTabId !== null && loadedTabId !== sharedTabId)) return;
     const startBtn = document.getElementById('btn-lan-start');
     if (startBtn) startBtn.disabled = true;
     try {
-      const sharedTabId = activeTabId;
-      if (sharedTabId !== null) {
-        cancelScheduledAutosave();
-        await settleInFlightRecoveryUpload({ tabId: sharedTabId, abort: true });
+      const currentTab = tabs.find((t) => t.tabId === sharedTabId);
+      const liveReport = el.getUnsupportedContent?.();
+      const unsupportedReport = mergeUnsupportedReports(
+        tabUnsupportedReports.get(sharedTabId) || null,
+        liveReport?.hasUnsupported ? liveReport : null,
+      );
+      const isExistingXlsx =
+        Boolean(currentTab?.filePath) &&
+        (currentTab?.formatBadge === 'XLSX' || /\.xls[xm]$/i.test(String(currentTab?.filePath || '')));
+
+      if (isExistingXlsx && unsupportedReport?.hasUnsupported) {
+        dialogInFlight = true;
+        syncAnimationsPaused();
+        let decision = 'cancel';
+        try {
+          decision = await promptDesktopSaveWarning(unsupportedReport);
+        } finally {
+          dialogInFlight = false;
+          syncAnimationsPaused();
+        }
+        if (
+          decision === 'cancel' ||
+          activeTabId !== sharedTabId ||
+          (loadedTabId !== null && loadedTabId !== sharedTabId)
+        ) {
+          return;
+        }
+        if (decision === 'save-as') {
+          const savedAs = await handleSave(true, sharedTabId);
+          if (
+            !savedAs ||
+            activeTabId !== sharedTabId ||
+            (loadedTabId !== null && loadedTabId !== sharedTabId)
+          ) {
+            return;
+          }
+        } else {
+          // User acknowledged overwriting original .xlsx during LAN autosave / stop flush
+          el.clearUnsupportedContent?.();
+          tabUnsupportedReports.delete(sharedTabId);
+        }
       }
-      const snapshotSeq = sharedTabId !== null ? nextTabSnapshotSeq(sharedTabId) : null;
+
+      if (activeTabId !== sharedTabId || (loadedTabId !== null && loadedTabId !== sharedTabId)) {
+        return;
+      }
+
+      cancelScheduledAutosave();
+      await settleInFlightRecoveryUpload({ tabId: sharedTabId, abort: true });
+      if (activeTabId !== sharedTabId || (loadedTabId !== null && loadedTabId !== sharedTabId)) {
+        return;
+      }
+      const snapshotSeq = nextTabSnapshotSeq(sharedTabId);
       const xlsxBase64 = await exportCurrentXlsxBase64();
+      if (activeTabId !== sharedTabId || (loadedTabId !== null && loadedTabId !== sharedTabId)) {
+        return;
+      }
       const lanParams = {
         tabId: sharedTabId,
         xlsxBase64,
+        snapshotSeq,
       };
-      if (snapshotSeq !== null) {
-        lanParams.snapshotSeq = snapshotSeq;
-      }
       const status = await callHostRpc('lan.start', lanParams);
       lanSharedSession = status?.active
         ? {
@@ -1900,7 +2342,7 @@ async function bootstrap() {
       }
       showToast(l10n().lanStarted, 'success');
     } catch (err) {
-      showToast(err.message || l10n().errLanStart, 'error');
+      presentDesktopError(err, l10n().errLanStart);
     } finally {
       if (startBtn) startBtn.disabled = false;
     }
@@ -1920,7 +2362,7 @@ async function bootstrap() {
       updateLanUi(res);
       showToast(l10n().lanStopped, 'success');
     } catch (err) {
-      showToast(err.message || l10n().errLanStop, 'error');
+      presentDesktopError(err, l10n().errLanStop);
     } finally {
       if (stopBtn) stopBtn.disabled = false;
     }
@@ -1947,7 +2389,7 @@ async function bootstrap() {
         if (msg.ok) {
           entry.resolve(msg.result);
         } else {
-          const err = new Error(msg.error?.message || 'Lỗi xử lý lệnh IPC từ Host.');
+          const err = new Error(msg.error?.message || l10n().errIpcGeneric);
           err.code = msg.error?.code;
           err.details = msg.error?.details;
           entry.reject(err);
@@ -1967,7 +2409,8 @@ async function bootstrap() {
         case 'desktop-tabs-changed':
           syncTabStateFromResult(msg.payload);
           break;
-        case 'desktop-tab-bytes':
+        case 'desktop-tab-bytes': {
+          const fromAsyncOpen = msg.payload?.fromAsyncOpen === true;
           if (msg.payload?.xlsxBase64) {
             void loadWorkbookBytesIntoGrid(
               base64ToUint8(msg.payload.xlsxBase64),
@@ -1977,14 +2420,14 @@ async function bootstrap() {
                 presentDesktopError(err, l10n().errOpenFile);
               })
               .finally(() => {
-                releaseHostLoadingIndicator(false);
+                if (fromAsyncOpen) releaseHostLoadingIndicator(false);
               });
-          } else {
+          } else if (fromAsyncOpen) {
             releaseHostLoadingIndicator(false);
           }
           break;
+        }
         case 'desktop-error': {
-          releaseHostLoadingIndicator(true);
           presentDesktopError(msg.payload, l10n().errGenericApp);
           break;
         }
@@ -2019,6 +2462,7 @@ async function bootstrap() {
       }
       const transferId = typeof meta?.transferId === 'string' ? meta.transferId : '';
       const tabId = typeof meta?.tabId === 'number' ? meta.tabId : activeTabId;
+      const fromAsyncOpen = meta?.fromAsyncOpen === true;
       const sharedBuf = ev.getBuffer();
       let copied = null;
 
@@ -2046,9 +2490,9 @@ async function bootstrap() {
         } catch (err) {
           presentDesktopError(err, l10n().errSharedBuf);
         } finally {
-          releaseHostLoadingIndicator(false);
+          if (fromAsyncOpen) releaseHostLoadingIndicator(false);
         }
-      } else {
+      } else if (fromAsyncOpen) {
         releaseHostLoadingIndicator(false);
       }
     });
@@ -2122,7 +2566,7 @@ async function bootstrap() {
       updateRecoveryBanner();
       showToast(l10n().restoredToast(first.title), 'success');
     } catch (err) {
-      showToast(err.message || l10n().errRestore, 'error');
+      presentDesktopError(err, l10n().errRestore);
     }
   });
 
@@ -2159,7 +2603,7 @@ async function bootstrap() {
   // Global Desktop Keyboard Accelerators (Ctrl+O, Ctrl+S, Ctrl+Shift+S, Ctrl+N, Ctrl+P, Ctrl+W, Ctrl+Tab)
   window.addEventListener('keydown', (ev) => {
     const ctrl = ev.ctrlKey || ev.metaKey;
-    if (!ctrl) return;
+    if (!ctrl || dialogInFlight) return;
     const key = ev.key.toLowerCase();
 
     if (key === 'o' && isNativeDesktopHost) {

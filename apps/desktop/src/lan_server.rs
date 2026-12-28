@@ -141,6 +141,7 @@ struct ActiveLanSession {
     room_id: String,
     pin: String,
     xlsx_path: PathBuf,
+    data_dir: PathBuf,
     qr_svg: String,
 }
 
@@ -173,6 +174,11 @@ impl DesktopLanShare {
         self.active
             .as_ref()
             .map(|s| (s.tab_id, s.xlsx_path.clone()))
+    }
+
+    /// Returns the WAL directory of the currently active LAN collaboration session, if running.
+    pub fn active_session_wal_dir(&self) -> Option<PathBuf> {
+        self.active.as_ref().map(|s| s.data_dir.clone())
     }
 
     /// Returns a live status snapshot (including real-time connected peer count).
@@ -260,6 +266,7 @@ impl DesktopLanShare {
         );
 
         let room_id = opts.room_id.clone();
+        let session_data_dir = validated_data_dir.clone();
         cfg.rooms = RoomManagerConfig {
             data_dir: validated_data_dir,
             fixed_room: Some(FixedRoomConfig {
@@ -289,6 +296,7 @@ impl DesktopLanShare {
             room_id,
             pin,
             xlsx_path: opts.xlsx_path,
+            data_dir: session_data_dir,
             qr_svg,
         });
 

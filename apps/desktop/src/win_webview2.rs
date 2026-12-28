@@ -170,6 +170,7 @@ impl SharedBufferRegistry {
         title: &str,
         format_badge: &str,
         payload: &[u8],
+        from_async_open: bool,
     ) -> Result<String, WinWebViewError> {
         use webview2_com::Microsoft::Web::WebView2::Win32::{
             COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_ONLY, ICoreWebView2_17,
@@ -248,6 +249,7 @@ impl SharedBufferRegistry {
             "formatBadge": format_badge,
             "byteLength": payload.len(),
             "recalculate": false,
+            "fromAsyncOpen": from_async_open,
         })
         .to_string();
         let meta_hstr = HSTRING::from(meta_json);

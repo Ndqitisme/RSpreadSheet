@@ -752,6 +752,61 @@ impl DialogLifecycleGuard {
     }
 }
 
+/// Monotonic generation tracker for asynchronous background file opens.
+///
+/// Ensures a slower earlier background open finishing after a newer open or manual tab switch
+/// commits its tab in the background (`activate = false`) without stealing `active_tab_id`.
+#[derive(Default, Debug, Clone, Copy)]
+pub struct AsyncOpenTracker {
+    latest_gen: u64,
+}
+
+impl AsyncOpenTracker {
+    /// Allocates a new generation token when starting an async background file open.
+    #[inline]
+    pub fn begin_async_open(&mut self) -> u64 {
+        self.latest_gen = self.latest_gen.saturating_add(1);
+        self.latest_gen
+    }
+
+    /// Invalidates activation for any in-flight async file opens when the user explicitly
+    /// creates, switches, closes, or restores a tab before those opens complete.
+    #[inline]
+    pub fn notify_manual_tab_focus_change(&mut self) -> u64 {
+        self.latest_gen = self.latest_gen.saturating_add(1);
+        self.latest_gen
+    }
+
+    /// Returns `true` iff `open_gen` is still the most recent focus-claiming action.
+    #[inline]
+    pub fn should_activate(&self, open_gen: u64) -> bool {
+        open_gen > 0 && open_gen == self.latest_gen
+    }
+
+    #[inline]
+    pub fn latest_gen(&self) -> u64 {
+        self.latest_gen
+    }
+}
+
+/// Returns `true` when `method` is an explicit user-initiated tab focus transition that supersedes
+/// activation of older in-flight background file opens.
+#[inline]
+pub fn is_manual_tab_focus_ipc_method(method: &str) -> bool {
+    matches!(
+        method,
+        "tab.new" | "tab.switch" | "tab.close" | "recovery.restore"
+    )
+}
+
+fn extract_ipc_method_name(raw_json: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(raw_json)
+        .ok()?
+        .get("method")?
+        .as_str()
+        .map(str::to_owned)
+}
+
 /// Decision produced when evaluating the `CloseRequested` watchdog timer at `now` (`#44-3`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CloseWatchdogDecision {
@@ -1086,6 +1141,7 @@ pub enum DesktopUserEvent {
     FileDialogCompleted(FileDialogOutcome),
     /// Async completion callback from Tokio `spawn_blocking` after reading/validating external files off the UI thread.
     ExternalFilesPrepared {
+        open_gen: u64,
         request_id: Option<String>,
         is_open_path_rpc: bool,
         replace_clean_initial_blank: bool,
@@ -1122,12 +1178,14 @@ impl fmt::Debug for DesktopUserEvent {
                 f.debug_tuple("FileDialogCompleted").field(out).finish()
             }
             Self::ExternalFilesPrepared {
+                open_gen,
                 request_id,
                 is_open_path_rpc,
                 replace_clean_initial_blank,
                 results,
             } => f
                 .debug_struct("ExternalFilesPrepared")
+                .field("open_gen", open_gen)
                 .field("request_id", request_id)
                 .field("is_open_path_rpc", is_open_path_rpc)
                 .field("replace_clean_initial_blank", replace_clean_initial_blank)
@@ -1361,6 +1419,7 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
     let shared_buffers_rc = Rc::new(RefCell::new(SharedBufferRegistry::new()));
     let shared_buffer_next_reap_rc: Rc<RefCell<Option<Instant>>> = Rc::new(RefCell::new(None));
     let lifecycle_rc = Rc::new(RefCell::new(DialogLifecycleGuard::default()));
+    let async_open_tracker_rc = Rc::new(RefCell::new(AsyncOpenTracker::default()));
     #[cfg(windows)]
     let webview_low_memory_rc = Rc::new(RefCell::new(false));
     let ui_ready_rc = Rc::new(RefCell::new(false));
@@ -1479,6 +1538,7 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
                         &webview,
                         &proxy,
                         &router_rc,
+                        &async_open_tracker_rc,
                         paths,
                         None,
                         false,
@@ -1541,8 +1601,21 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
                         }
                     }
 
-                    let is_get_env = raw_json.contains("\"app.getEnv\"");
+                    let ipc_method = extract_ipc_method_name(&raw_json);
+                    let is_get_env = ipc_method.as_deref() == Some("app.getEnv");
                     let outcome = router_rc.borrow_mut().handle_raw_json(&raw_json);
+                    if ipc_method
+                        .as_deref()
+                        .is_some_and(is_manual_tab_focus_ipc_method)
+                        && outcome
+                            .immediate_response
+                            .as_ref()
+                            .is_some_and(|resp| resp.ok)
+                    {
+                        async_open_tracker_rc
+                            .borrow_mut()
+                            .notify_manual_tab_focus_change();
+                    }
                     apply_dispatch_outcome(
                         &window,
                         &webview,
@@ -1552,6 +1625,7 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
                         &shared_buffers_rc,
                         &shared_buffer_next_reap_rc,
                         &lifecycle_rc,
+                        &async_open_tracker_rc,
                         &close_state_rc,
                         &should_exit_rc,
                         outcome,
@@ -1572,6 +1646,7 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
                                 &webview,
                                 &proxy,
                                 &router_rc,
+                                &async_open_tracker_rc,
                                 cli_files,
                                 None,
                                 false,
@@ -1593,6 +1668,7 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
                                     &shared_buffers_rc,
                                     &shared_buffer_next_reap_rc,
                                     &opened,
+                                    false,
                                 );
                             }
                         }
@@ -1607,6 +1683,7 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
                             &shared_buffers_rc,
                             &shared_buffer_next_reap_rc,
                             &lifecycle_rc,
+                            &async_open_tracker_rc,
                             true,
                             #[cfg(windows)]
                             &webview_low_memory_rc,
@@ -1638,6 +1715,7 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
                             &webview,
                             &proxy,
                             &router_rc,
+                            &async_open_tracker_rc,
                             ready_paths,
                             None,
                             false,
@@ -1664,6 +1742,7 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
                             &router_rc,
                             &shared_buffers_rc,
                             &shared_buffer_next_reap_rc,
+                            &async_open_tracker_rc,
                             ready_wake,
                             #[cfg(windows)]
                             &webview_low_memory_rc,
@@ -1682,6 +1761,7 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
                         &shared_buffers_rc,
                         &shared_buffer_next_reap_rc,
                         &lifecycle_rc,
+                        &async_open_tracker_rc,
                         dialog_outcome,
                     );
                     drain_deferred_external_events(
@@ -1693,6 +1773,7 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
                         &shared_buffers_rc,
                         &shared_buffer_next_reap_rc,
                         &lifecycle_rc,
+                        &async_open_tracker_rc,
                         *ui_ready_rc.borrow(),
                         #[cfg(windows)]
                         &webview_low_memory_rc,
@@ -1700,6 +1781,7 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
                 }
 
                 DesktopUserEvent::ExternalFilesPrepared {
+                    open_gen,
                     request_id,
                     is_open_path_rpc,
                     replace_clean_initial_blank,
@@ -1714,8 +1796,10 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
                         &shared_buffers_rc,
                         &shared_buffer_next_reap_rc,
                         &lifecycle_rc,
+                        &async_open_tracker_rc,
                         &close_state_rc,
                         &should_exit_rc,
+                        open_gen,
                         request_id,
                         is_open_path_rpc,
                         replace_clean_initial_blank,
@@ -1753,6 +1837,7 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
                         &shared_buffers_rc,
                         &shared_buffer_next_reap_rc,
                         &lifecycle_rc,
+                        &async_open_tracker_rc,
                         *ui_ready_rc.borrow(),
                         #[cfg(windows)]
                         &webview_low_memory_rc,
@@ -1833,6 +1918,7 @@ fn drain_deferred_external_events(
     shared_buffers_rc: &Rc<RefCell<SharedBufferRegistry>>,
     shared_buffer_next_reap_rc: &Rc<RefCell<Option<Instant>>>,
     lifecycle_rc: &Rc<RefCell<DialogLifecycleGuard>>,
+    async_open_tracker_rc: &Rc<RefCell<AsyncOpenTracker>>,
     ui_ready: bool,
     #[cfg(windows)] webview_low_memory_rc: &Rc<RefCell<bool>>,
 ) {
@@ -1842,6 +1928,7 @@ fn drain_deferred_external_events(
             webview,
             proxy,
             router_rc,
+            async_open_tracker_rc,
             queued_files,
             None,
             false,
@@ -1857,6 +1944,7 @@ fn drain_deferred_external_events(
             router_rc,
             shared_buffers_rc,
             shared_buffer_next_reap_rc,
+            async_open_tracker_rc,
             wake,
             #[cfg(windows)]
             webview_low_memory_rc,
@@ -1873,6 +1961,7 @@ fn process_single_instance_wake(
     router_rc: &Rc<RefCell<IpcRouter>>,
     _shared_buffers_rc: &Rc<RefCell<SharedBufferRegistry>>,
     _shared_buffer_next_reap_rc: &Rc<RefCell<Option<Instant>>>,
+    async_open_tracker_rc: &Rc<RefCell<AsyncOpenTracker>>,
     wake: SingleInstancePayload,
     #[cfg(windows)] webview_low_memory_rc: &Rc<RefCell<bool>>,
 ) {
@@ -1914,6 +2003,7 @@ fn process_single_instance_wake(
             webview,
             proxy,
             router_rc,
+            async_open_tracker_rc,
             resolved_paths,
             None,
             false,
@@ -1932,6 +2022,7 @@ fn apply_dispatch_outcome(
     shared_buffers_rc: &Rc<RefCell<SharedBufferRegistry>>,
     shared_buffer_next_reap_rc: &Rc<RefCell<Option<Instant>>>,
     lifecycle_rc: &Rc<RefCell<DialogLifecycleGuard>>,
+    async_open_tracker_rc: &Rc<RefCell<AsyncOpenTracker>>,
     close_state_rc: &Rc<RefCell<Option<Option<Instant>>>>,
     should_exit_rc: &Rc<RefCell<bool>>,
     outcome: IpcDispatchOutcome,
@@ -1952,6 +2043,7 @@ fn apply_dispatch_outcome(
             title,
             format_badge,
             bytes,
+            from_async_open,
         } => {
             window.set_title(&format!("{title} — RSpreadsheet"));
             deliver_bytes_via_shared_buffer_or_fallback(
@@ -1962,6 +2054,7 @@ fn apply_dispatch_outcome(
                 &title,
                 &format_badge,
                 &bytes,
+                from_async_open,
             );
         }
 
@@ -1978,6 +2071,7 @@ fn apply_dispatch_outcome(
                 webview,
                 proxy,
                 router_rc,
+                async_open_tracker_rc,
                 vec![path],
                 Some(request_id),
                 true,
@@ -2241,6 +2335,7 @@ fn handle_completed_file_dialog(
     _shared_buffers_rc: &Rc<RefCell<SharedBufferRegistry>>,
     _shared_buffer_next_reap_rc: &Rc<RefCell<Option<Instant>>>,
     lifecycle_rc: &Rc<RefCell<DialogLifecycleGuard>>,
+    async_open_tracker_rc: &Rc<RefCell<AsyncOpenTracker>>,
     dialog_outcome: FileDialogOutcome,
 ) {
     match dialog_outcome {
@@ -2259,6 +2354,7 @@ fn handle_completed_file_dialog(
                 webview,
                 proxy,
                 router_rc,
+                async_open_tracker_rc,
                 paths,
                 Some(request_id),
                 false,
@@ -2304,7 +2400,10 @@ fn handle_completed_file_dialog(
                         }),
                     )
                 }
-                Err(err) => IpcResponse::err(request_id, "SAVE_FAILED", err.to_string(), true),
+                Err(err) => {
+                    let (code, details) = document_error_code_and_details(&err);
+                    IpcResponse::err_with_details(request_id, code, err.to_string(), true, details)
+                }
             };
             if let Ok(s) = serde_json::to_string(&resp) {
                 let _ = post_json_to_webview(webview, &s);
@@ -2384,15 +2483,18 @@ fn start_pdf_export_to_path(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_async_open_files(
     webview: &WebView,
     proxy: &EventLoopProxy<DesktopUserEvent>,
     router_rc: &Rc<RefCell<IpcRouter>>,
+    async_open_tracker_rc: &Rc<RefCell<AsyncOpenTracker>>,
     paths: Vec<PathBuf>,
     request_id: Option<String>,
     is_open_path_rpc: bool,
     replace_clean_initial_blank: bool,
 ) {
+    let open_gen = async_open_tracker_rc.borrow_mut().begin_async_open();
     let first_name = paths
         .first()
         .and_then(|p| p.file_name())
@@ -2416,12 +2518,38 @@ fn spawn_async_open_files(
             results.push((path, res));
         }
         let _ = cb_proxy.send_event(DesktopUserEvent::ExternalFilesPrepared {
+            open_gen,
             request_id,
             is_open_path_rpc,
             replace_clean_initial_blank,
             results,
         });
     });
+}
+
+fn emit_desktop_load_end(webview: &WebView) {
+    let end_ev = json!({
+        "type": "event",
+        "event": "desktop-load-end",
+        "payload": {}
+    });
+    let _ = post_json_to_webview(webview, &end_ev.to_string());
+}
+
+fn emit_desktop_tabs_changed(webview: &WebView, router_rc: &Rc<RefCell<IpcRouter>>) {
+    let (tabs, active_id) = {
+        let r = router_rc.borrow();
+        (r.docs.list_tabs(), r.docs.active_tab_id().map(|t| t.0))
+    };
+    let sync_ev = json!({
+        "type": "event",
+        "event": "desktop-tabs-changed",
+        "payload": {
+            "tabs": tabs,
+            "activeTabId": active_id,
+        }
+    });
+    let _ = post_json_to_webview(webview, &sync_ev.to_string());
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2434,43 +2562,74 @@ fn handle_prepared_external_files(
     shared_buffers_rc: &Rc<RefCell<SharedBufferRegistry>>,
     shared_buffer_next_reap_rc: &Rc<RefCell<Option<Instant>>>,
     lifecycle_rc: &Rc<RefCell<DialogLifecycleGuard>>,
+    async_open_tracker_rc: &Rc<RefCell<AsyncOpenTracker>>,
     close_state_rc: &Rc<RefCell<Option<Option<Instant>>>>,
     should_exit_rc: &Rc<RefCell<bool>>,
+    open_gen: u64,
     request_id: Option<String>,
     is_open_path_rpc: bool,
     replace_clean_initial_blank: bool,
     results: Vec<(PathBuf, Result<PreparedFileOpen, DocumentError>)>,
 ) {
+    let activate = async_open_tracker_rc.borrow().should_activate(open_gen);
+
     if is_open_path_rpc {
         let Some(rid) = request_id else {
+            emit_desktop_load_end(webview);
             return;
         };
         let outcome = match results.into_iter().next() {
-            Some((_, Ok(prepared))) => {
+            Some((_, Ok(prepared))) if activate => {
                 let opened = router_rc
                     .borrow_mut()
                     .docs
-                    .commit_prepared_file(prepared, replace_clean_initial_blank);
-                router_rc
+                    .commit_prepared_file_with_activation(
+                        prepared,
+                        replace_clean_initial_blank,
+                        true,
+                    );
+                let built = router_rc
                     .borrow()
-                    .build_opened_tab_outcome_for_host(rid, opened)
+                    .build_opened_tab_outcome_for_host(rid, opened);
+                // When SharedBuffer transport is off (`delivery: "inline-base64"`), no
+                // SharedBuffer / `desktop-tab-bytes` event is posted, so release the
+                // `desktop-load-start` depth explicitly.
+                if built.side_effect.is_none() {
+                    emit_desktop_load_end(webview);
+                }
+                built
+            }
+            Some((_, Ok(prepared))) => {
+                // Superseded by a newer file open or manual tab switch:
+                // commit the tab in the background without stealing `active_tab_id` or overwriting
+                // the active workbook bytes in the UI, and release `desktop-load-start` 1:1.
+                let opened = router_rc
+                    .borrow_mut()
+                    .docs
+                    .commit_prepared_file_with_activation(prepared, false, false);
+                emit_desktop_tabs_changed(webview, router_rc);
+                emit_desktop_load_end(webview);
+                let (tabs, active_id) = {
+                    let r = router_rc.borrow();
+                    (r.docs.list_tabs(), r.docs.active_tab_id().map(|t| t.0))
+                };
+                IpcDispatchOutcome::respond(IpcResponse::ok(
+                    rid,
+                    json!({
+                        "tab": opened.info,
+                        "tabs": tabs,
+                        "activeTabId": active_id,
+                        "delivery": "background-tab",
+                        "superseded": true,
+                    }),
+                ))
             }
             Some((_, Err(err))) => {
-                let end_ev = json!({
-                    "type": "event",
-                    "event": "desktop-load-end",
-                    "payload": {}
-                });
-                let _ = post_json_to_webview(webview, &end_ev.to_string());
+                emit_desktop_load_end(webview);
                 router_rc.borrow().map_doc_error_for_host(rid, err)
             }
             None => {
-                let end_ev = json!({
-                    "type": "event",
-                    "event": "desktop-load-end",
-                    "payload": {}
-                });
-                let _ = post_json_to_webview(webview, &end_ev.to_string());
+                emit_desktop_load_end(webview);
                 IpcDispatchOutcome::respond(IpcResponse::err(
                     rid,
                     "OPEN_FILE_FAILED",
@@ -2488,6 +2647,7 @@ fn handle_prepared_external_files(
             shared_buffers_rc,
             shared_buffer_next_reap_rc,
             lifecycle_rc,
+            async_open_tracker_rc,
             close_state_rc,
             should_exit_rc,
             outcome,
@@ -2497,7 +2657,7 @@ fn handle_prepared_external_files(
 
     let mut last_opened = None;
     let mut opened_count = 0usize;
-    let mut replace_blank = replace_clean_initial_blank;
+    let mut replace_blank = replace_clean_initial_blank && activate;
 
     for (_path, res) in results {
         match res {
@@ -2505,7 +2665,7 @@ fn handle_prepared_external_files(
                 let opened = router_rc
                     .borrow_mut()
                     .docs
-                    .commit_prepared_file(prepared, replace_blank);
+                    .commit_prepared_file_with_activation(prepared, replace_blank, activate);
                 replace_blank = false;
                 opened_count += 1;
                 last_opened = Some(opened);
@@ -2526,22 +2686,25 @@ fn handle_prepared_external_files(
         }
     }
 
-    if let Some(ref opened) = last_opened {
-        deliver_opened_tab_to_ui(
-            window,
-            webview,
-            router_rc,
-            shared_buffers_rc,
-            shared_buffer_next_reap_rc,
-            opened,
-        );
+    if activate {
+        if let Some(ref opened) = last_opened {
+            deliver_opened_tab_to_ui(
+                window,
+                webview,
+                router_rc,
+                shared_buffers_rc,
+                shared_buffer_next_reap_rc,
+                opened,
+                true,
+            );
+        } else {
+            emit_desktop_load_end(webview);
+        }
     } else {
-        let end_ev = json!({
-            "type": "event",
-            "event": "desktop-load-end",
-            "payload": {}
-        });
-        let _ = post_json_to_webview(webview, &end_ev.to_string());
+        if opened_count > 0 {
+            emit_desktop_tabs_changed(webview, router_rc);
+        }
+        emit_desktop_load_end(webview);
     }
 
     if let Some(rid) = request_id {
@@ -2556,6 +2719,7 @@ fn handle_prepared_external_files(
                 "openedCount": opened_count,
                 "tabs": tabs,
                 "activeTabId": active_id,
+                "superseded": !activate,
             }),
         );
         if let Ok(s) = serde_json::to_string(&resp) {
@@ -2571,26 +2735,14 @@ fn deliver_opened_tab_to_ui(
     shared_buffers_rc: &Rc<RefCell<SharedBufferRegistry>>,
     shared_buffer_next_reap_rc: &Rc<RefCell<Option<Instant>>>,
     opened: &crate::document_manager::OpenedTabPayload,
+    from_async_open: bool,
 ) {
     let tab_id = opened.info.tab_id;
     let title = &opened.info.title;
     let format_badge = &opened.info.format_badge;
     let xlsx_bytes = &opened.transfer_xlsx_bytes;
     window.set_title(&format!("{title} — RSpreadsheet"));
-    let (tabs, active_id) = {
-        let r = router_rc.borrow();
-        (r.docs.list_tabs(), r.docs.active_tab_id().map(|t| t.0))
-    };
-
-    let sync_ev = json!({
-        "type": "event",
-        "event": "desktop-tabs-changed",
-        "payload": {
-            "tabs": tabs,
-            "activeTabId": active_id,
-        }
-    });
-    let _ = post_json_to_webview(webview, &sync_ev.to_string());
+    emit_desktop_tabs_changed(webview, router_rc);
 
     deliver_bytes_via_shared_buffer_or_fallback(
         webview,
@@ -2600,9 +2752,11 @@ fn deliver_opened_tab_to_ui(
         title,
         format_badge,
         xlsx_bytes,
+        from_async_open,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn deliver_bytes_via_shared_buffer_or_fallback(
     webview: &WebView,
     shared_buffers_rc: &Rc<RefCell<SharedBufferRegistry>>,
@@ -2611,12 +2765,13 @@ fn deliver_bytes_via_shared_buffer_or_fallback(
     title: &str,
     format_badge: &str,
     bytes: &[u8],
+    from_async_open: bool,
 ) {
     #[cfg(windows)]
     {
         if shared_buffers_rc
             .borrow_mut()
-            .post_bytes_to_webview(webview, tab_id, title, format_badge, bytes)
+            .post_bytes_to_webview(webview, tab_id, title, format_badge, bytes, from_async_open)
             .is_ok()
         {
             let mut next_reap = shared_buffer_next_reap_rc.borrow_mut();
@@ -2638,6 +2793,7 @@ fn deliver_bytes_via_shared_buffer_or_fallback(
             "title": title,
             "formatBadge": format_badge,
             "xlsxBase64": crate::ipc_router::encode_base64(bytes),
+            "fromAsyncOpen": from_async_open,
         }
     });
     let _ = post_json_to_webview(webview, &fallback_ev.to_string());

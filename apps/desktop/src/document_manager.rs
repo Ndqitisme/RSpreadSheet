@@ -1027,6 +1027,18 @@ impl DocumentManager {
         Ok(self.commit_prepared_file(prepared, false))
     }
 
+    /// Allocates a guaranteed-unique per-session WAL directory under `lan-collab/` so a fresh LAN
+    /// collaboration session started from an authoritative in-memory workbook can never replay a
+    /// stale `.rswal` left over from an earlier session or another workbook sharing the same name.
+    pub fn alloc_unique_lan_session_dir(&self, room_id: &str, tab_id: TabId) -> PathBuf {
+        let mut rand_bytes = [0u8; 8];
+        let _ = getrandom::fill(&mut rand_bytes);
+        let nonce = u64::from_le_bytes(rand_bytes);
+        let ts = now_unix_ms();
+        self.lan_collab_dir
+            .join(format!("sess-{room_id}-tab-{}-{ts}-{nonce:016x}", tab_id.0))
+    }
+
     /// Commits a [`PreparedFileOpen`] produced off the UI thread into the tab table.
     /// When `replace_clean_initial_blank` is `true` and the window holds only a single untitled,
     /// unmodified blank tab (e.g. initial CLI launch), replaces that placeholder cleanly.
@@ -1034,6 +1046,18 @@ impl DocumentManager {
         &mut self,
         prepared: PreparedFileOpen,
         replace_clean_initial_blank: bool,
+    ) -> OpenedTabPayload {
+        self.commit_prepared_file_with_activation(prepared, replace_clean_initial_blank, true)
+    }
+
+    /// Commits a [`PreparedFileOpen`] into the tab table, optionally keeping the currently active
+    /// tab focused (`activate == false`) when an older slow async file open completes after a newer
+    /// open or user tab switch.
+    pub fn commit_prepared_file_with_activation(
+        &mut self,
+        prepared: PreparedFileOpen,
+        replace_clean_initial_blank: bool,
+        activate: bool,
     ) -> OpenedTabPayload {
         if let Some(ref abs_path) = prepared.file_path {
             let norm_target = normalize_path_for_compare(abs_path);
@@ -1044,7 +1068,9 @@ impl DocumentManager {
                     .map(|p| normalize_path_for_compare(p) == norm_target)
                     .unwrap_or(false)
             }) {
-                self.active_tab = Some(existing_id);
+                if activate || self.active_tab.is_none() {
+                    self.active_tab = Some(existing_id);
+                }
                 let entry = &self.tabs[&existing_id];
                 return OpenedTabPayload {
                     info: entry.to_info(),
@@ -1053,7 +1079,7 @@ impl DocumentManager {
             }
         }
 
-        if replace_clean_initial_blank && self.tab_order.len() == 1 {
+        if activate && replace_clean_initial_blank && self.tab_order.len() == 1 {
             let sole_id = self.tab_order[0];
             let is_clean_untitled = self
                 .tabs
@@ -1084,7 +1110,9 @@ impl DocumentManager {
         let info = entry.to_info();
         self.tabs.insert(tab_id, entry);
         self.tab_order.push(tab_id);
-        self.active_tab = Some(tab_id);
+        if activate || self.active_tab.is_none() {
+            self.active_tab = Some(tab_id);
+        }
 
         OpenedTabPayload {
             info,

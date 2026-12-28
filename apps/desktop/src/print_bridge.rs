@@ -130,6 +130,8 @@ pub struct DesktopPrintSetup {
     #[serde(default = "default_footer_template")]
     pub footer_template: Option<String>,
     #[serde(default)]
+    pub locale: Option<String>,
+    #[serde(default)]
     pub sheet_index: Option<usize>,
     #[serde(default)]
     pub print_date_text: Option<String>,
@@ -147,8 +149,25 @@ fn default_header_template() -> Option<String> {
     Some("&F — &A".to_string())
 }
 
+const DEFAULT_FOOTER_VI: &str = "Trang &P / &N";
+const DEFAULT_FOOTER_EN: &str = "Page &P / &N";
+const DEFAULT_FOOTER_ZH: &str = "第 &P / &N 页";
+
+/// Returns the localized default page-number footer template for `locale` (`vi-VN`, `en-US`, `zh-CN`).
+#[must_use]
+pub fn default_footer_template_for_locale(locale: &str) -> &'static str {
+    let lower = locale.trim().to_ascii_lowercase();
+    if lower.starts_with("zh") {
+        DEFAULT_FOOTER_ZH
+    } else if lower.starts_with("en") {
+        DEFAULT_FOOTER_EN
+    } else {
+        DEFAULT_FOOTER_VI
+    }
+}
+
 fn default_footer_template() -> Option<String> {
-    Some("Trang &P / &N".to_string())
+    Some(DEFAULT_FOOTER_VI.to_string())
 }
 
 impl Default for DesktopPrintSetup {
@@ -165,6 +184,7 @@ impl Default for DesktopPrintSetup {
             show_headings: false,
             header_template: default_header_template(),
             footer_template: default_footer_template(),
+            locale: None,
             sheet_index: None,
             print_date_text: None,
         }
@@ -172,6 +192,35 @@ impl Default for DesktopPrintSetup {
 }
 
 impl DesktopPrintSetup {
+    /// Effective footer template, translating the built-in default footer to `self.locale` when
+    /// a non-Vietnamese locale (`en-US`, `zh-CN`) is active and no custom footer was specified.
+    #[must_use]
+    pub fn resolved_footer_template(&self) -> Option<&str> {
+        match self.footer_template.as_deref() {
+            Some(DEFAULT_FOOTER_VI) => match self.locale.as_deref() {
+                Some(loc) if !loc.trim().is_empty() => Some(default_footer_template_for_locale(loc)),
+                _ => Some(DEFAULT_FOOTER_VI),
+            },
+            other => other,
+        }
+    }
+
+    #[must_use]
+    fn resolved_html_lang(&self) -> &'static str {
+        match self.locale.as_deref() {
+            Some(loc) => {
+                let lower = loc.trim().to_ascii_lowercase();
+                if lower.starts_with("zh") {
+                    "zh-CN"
+                } else if lower.starts_with("en") {
+                    "en"
+                } else {
+                    "vi"
+                }
+            }
+            None => "vi",
+        }
+    }
     /// Returns `(width_mm, height_mm)` respecting `paper_size` and `orientation`.
     #[inline]
     pub fn effective_paper_mm(&self) -> (f64, f64) {
@@ -277,7 +326,8 @@ pub fn generate_vector_print_document(
     } else {
         0.0
     };
-    let footer_reserve_mm = if setup.footer_template.as_deref().is_some_and(|s| !s.is_empty()) {
+    let resolved_footer = setup.resolved_footer_template();
+    let footer_reserve_mm = if resolved_footer.is_some_and(|s| !s.is_empty()) {
         setup.margins_mm.footer.max(6.0)
     } else {
         0.0
@@ -590,7 +640,7 @@ pub fn generate_vector_print_document(
 
         pages_html.push_str("</tbody></table></div>");
 
-        if let Some(ref ftr_tpl) = setup.footer_template {
+        if let Some(ftr_tpl) = resolved_footer {
             let expanded = expand_hf_tokens(
                 ftr_tpl,
                 page_num,
@@ -611,8 +661,9 @@ pub fn generate_vector_print_document(
         pages_html.push_str("</section>");
     }
 
+    let html_lang = setup.resolved_html_lang();
     let html = format!(
-        "<!DOCTYPE html><html lang=\"vi\" data-rs-print=\"light-only\"><head><meta charset=\"utf-8\">\
+        "<!DOCTYPE html><html lang=\"{html_lang}\" data-rs-print=\"light-only\"><head><meta charset=\"utf-8\">\
          <title>{title} — {sheet_name}</title>\
          <style>\
          @page{{size:{paper_width_mm}mm {paper_height_mm}mm;margin:0;}}\
