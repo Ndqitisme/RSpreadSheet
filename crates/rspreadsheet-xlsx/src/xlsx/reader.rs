@@ -36,6 +36,7 @@ use crate::xlsx::metadata::{
     parse_rels_xml, resolve_opc_target,
 };
 use crate::xlsx::prefix::{split_top_level_args, strip_openxml_formula_prefixes};
+use crate::xlsx::rich_data::{find_rel_target_by_suffix, parse_rich_value_errors};
 use crate::xlsx::shared_formula::translate_shared_formula;
 use crate::xlsx::styles::{
     ColorPalette, ParsedStylesheet, parse_hex_argb, parse_rich_run_props, parse_styles_xml,
@@ -406,12 +407,24 @@ pub fn read_xlsx_bytes(
         None => Vec::new(),
     };
 
-    // 5. Parse `xl/metadata.xml` (`XLDAPR` dynamic array indices).
-    let meta_info: ParsedMetadataInfo =
-        match read_part(&metadata_path, &mut buffered_cache, &mut budget)? {
-            Some(raw) => parse_metadata_xml(&raw)?,
-            None => ParsedMetadataInfo::default(),
-        };
+    // 5. Parse `xl/metadata.xml` (`XLDAPR` dynamic array + `XLRICHVALUE` error indices).
+    let meta_info: ParsedMetadataInfo = match read_part(&metadata_path, &mut buffered_cache, &mut budget)? {
+        Some(raw) => {
+            let mut info = parse_metadata_xml(&raw)?;
+            let rv_path = find_rel_target_by_suffix(&wb_rels, &wb_dir, "/rdRichValue")
+                .unwrap_or_else(|| join_dir(&wb_dir, "richData/rdrichvalue.xml"));
+            let struct_path = find_rel_target_by_suffix(&wb_rels, &wb_dir, "/rdRichValueStructure")
+                .unwrap_or_else(|| join_dir(&wb_dir, "richData/rdrichvaluestructure.xml"));
+            if let (Some(rv_raw), Some(st_raw)) = (
+                read_part(&rv_path, &mut buffered_cache, &mut budget)?,
+                read_part(&struct_path, &mut buffered_cache, &mut budget)?,
+            ) {
+                info.rich_value_errors = parse_rich_value_errors(&raw, &rv_raw, &st_raw)?;
+            }
+            info
+        }
+        None => ParsedMetadataInfo::default(),
+    };
 
     // 6. Parse `workbook.xml` (`date1904`, `activeTab`, `<sheets>`, `<definedNames>`, `<extLst>`).
     let parsed_wb = parse_workbook_xml(&workbook_xml)?;
@@ -1230,7 +1243,23 @@ impl XlsxStreamLoader {
         };
         let meta_info: ParsedMetadataInfo =
             match read_part(&metadata_path, &mut buffered_cache, &mut budget)? {
-                Some(raw) => parse_metadata_xml(&raw)?,
+                Some(raw) => {
+                    let mut info = parse_metadata_xml(&raw)?;
+                    let rv_path = find_rel_target_by_suffix(&wb_rels, &wb_dir, "/rdRichValue")
+                        .unwrap_or_else(|| join_dir(&wb_dir, "richData/rdrichvalue.xml"));
+                    let struct_path =
+                        find_rel_target_by_suffix(&wb_rels, &wb_dir, "/rdRichValueStructure")
+                            .unwrap_or_else(|| {
+                                join_dir(&wb_dir, "richData/rdrichvaluestructure.xml")
+                            });
+                    if let (Some(rv_raw), Some(st_raw)) = (
+                        read_part(&rv_path, &mut buffered_cache, &mut budget)?,
+                        read_part(&struct_path, &mut buffered_cache, &mut budget)?,
+                    ) {
+                        info.rich_value_errors = parse_rich_value_errors(&raw, &rv_raw, &st_raw)?;
+                    }
+                    info
+                }
                 None => ParsedMetadataInfo::default(),
             };
         let parsed_wb = parse_workbook_xml(&workbook_xml)?;
@@ -3738,7 +3767,20 @@ fn parse_single_cell<R: BufRead>(
         CellTypeAttr::Error => {
             if has_v && !v_text.trim().is_empty() {
                 had_cached_value = true;
-                CellValue::Error(CellError::parse(v_text).unwrap_or(CellError::Value))
+                let mut err = CellError::parse(v_text).unwrap_or(CellError::Value);
+                if err == CellError::Value {
+                    if let Some(vm_idx) = vm {
+                        if let Some(&rich_err) = meta_info.rich_value_errors.get(&vm_idx) {
+                            err = rich_err;
+                            if matches!(rich_err, CellError::Spill | CellError::Calc) {
+                                // Native `CellError::Spill`/`Calc` replaces the synthetic error
+                                // `vm` so later edits do not preserve a stale rich-error `vm`.
+                                vm = None;
+                            }
+                        }
+                    }
+                }
+                CellValue::Error(err)
             } else {
                 CellValue::Empty
             }

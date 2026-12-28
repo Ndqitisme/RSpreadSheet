@@ -7,6 +7,7 @@ pub mod external_links;
 pub mod metadata;
 pub mod prefix;
 pub mod reader;
+pub mod rich_data;
 pub mod shared_formula;
 pub mod styles;
 pub mod writer;

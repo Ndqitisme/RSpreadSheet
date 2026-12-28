@@ -51,6 +51,11 @@ use crate::xlsx::reader::{
     parse_a1_range_or_cell, parse_workbook_sheet_decls_and_ext_refs, px_to_excel_col_width,
     px_to_points, rels_path_for,
 };
+use crate::xlsx::rich_data::{
+    DEFAULT_RD_RICH_VALUE_PATH, DEFAULT_RD_RICH_VALUE_STRUCTURE_PATH,
+    DEFAULT_RD_RICH_VALUE_TYPES_PATH, RichErrorVmIndices, find_rel_target_by_suffix,
+    has_rel_with_suffix, plan_rich_error_export,
+};
 use crate::xlsx::styles::{ExportDxf, write_styles_xml_with_export_dxfs, write_underline_tag};
 use crate::xlsx::xml_util::{
     attr_local, ensure_ext_lst_namespaces, escape_openxml_xstring, needs_xml_space_preserve,
@@ -578,9 +583,16 @@ pub fn write_xlsx_bytes_with_xf0(
     //    populated-cells `Vec` (zero intermediate cell copies on multi-million-cell workbooks!).
     let mut resolved_formulas: HashMap<CellCoord, FormulaExport> = HashMap::new();
     let mut any_dynamic_array = false;
+    let mut any_spill_error = false;
+    let mut any_calc_error = false;
 
     for sh in &wb.sheets {
         sh.for_each_populated_cell(|_, _, rid, cid, cell| {
+            match cell.value {
+                CellValue::Error(CellError::Spill) => any_spill_error = true,
+                CellValue::Error(CellError::Calc) => any_calc_error = true,
+                _ => {}
+            }
             if let Some(fid) = cell.formula {
                 let coord = CellCoord::new(sh.id, rid, cid);
                 if let Some(mut fe) = formulas.formula_for_cell(coord, fid) {
@@ -594,14 +606,53 @@ pub fn write_xlsx_bytes_with_xf0(
         });
     }
 
-    // 3. Build or non-destructively merge `xl/metadata.xml` when `any_dynamic_array == true`.
+    // 3. Build or non-destructively merge `xl/metadata.xml` (`XLDAPR` + `XLRICHVALUE`) and
+    //    `xl/richData/*` when dynamic arrays or `#SPILL!`/`#CALC!` errors are present.
     let existing_meta_raw = find_raw_entry_ci(&wb.unknown_parts.raw_zip_entries, "xl/metadata.xml");
-    let (merged_metadata_xml, xldapr_cm_idx) = if any_dynamic_array {
+    let (mut merged_metadata_xml, xldapr_cm_idx) = if any_dynamic_array {
         let (xml, cm_idx) = build_or_merge_xldapr_metadata(existing_meta_raw)?;
         (Some(xml), Some(cm_idx))
     } else {
         (None, None)
     };
+
+    let existing_rv_path =
+        find_rel_target_by_suffix(&preserved_wb_rels, "xl", "/rdRichValue");
+    let existing_rv_xml = find_raw_entry_ci(
+        &wb.unknown_parts.raw_zip_entries,
+        existing_rv_path
+            .as_deref()
+            .unwrap_or(DEFAULT_RD_RICH_VALUE_PATH),
+    );
+    let existing_struct_path =
+        find_rel_target_by_suffix(&preserved_wb_rels, "xl", "/rdRichValueStructure");
+    let existing_struct_xml = find_raw_entry_ci(
+        &wb.unknown_parts.raw_zip_entries,
+        existing_struct_path
+            .as_deref()
+            .unwrap_or(DEFAULT_RD_RICH_VALUE_STRUCTURE_PATH),
+    );
+    let has_existing_types_part = has_rel_with_suffix(&preserved_wb_rels, "/rdRichValueTypes")
+        || find_raw_entry_ci(
+            &wb.unknown_parts.raw_zip_entries,
+            DEFAULT_RD_RICH_VALUE_TYPES_PATH,
+        )
+        .is_some();
+
+    let rich_error_plan = plan_rich_error_export(
+        merged_metadata_xml.as_deref().or(existing_meta_raw),
+        existing_rv_path.as_deref(),
+        existing_rv_xml,
+        existing_struct_path.as_deref(),
+        existing_struct_xml,
+        has_existing_types_part,
+        any_spill_error,
+        any_calc_error,
+    )?;
+    if let Some(meta_with_rich) = rich_error_plan.metadata_xml {
+        merged_metadata_xml = Some(meta_with_rich);
+    }
+    let rich_error_vms = rich_error_plan.vm_indices;
 
     // 4. Plan `xl/_rels/workbook.xml.rels` and `<sheets>` mapping each `SheetId` directly to its
     //    exact original `(sheetId, r:id, target path)` (never by `.rels` positional index `i`!).
@@ -760,6 +811,9 @@ pub fn write_xlsx_bytes_with_xf0(
     let mut table_parts_to_write: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut drawing_parts_to_write: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut extra_ct_overrides: Vec<(String, &'static str)> = Vec::new();
+    for (zip_path, _, content_type) in &rich_error_plan.rich_parts_to_write {
+        extra_ct_overrides.push((format!("/{zip_path}"), *content_type));
+    }
     let mut taken_paths: HashSet<String> = wb
         .unknown_parts
         .raw_zip_entries
@@ -1069,6 +1123,18 @@ pub fn write_xlsx_bytes_with_xf0(
             target_mode: None,
         });
     }
+    for (rel_type, target) in &rich_error_plan.needed_wb_rels {
+        let suffix = rel_type.rsplit_once('/').map_or(*rel_type, |(_, tail)| tail);
+        let suffix_with_slash = format!("/{suffix}");
+        if !has_rel_with_suffix(&final_wb_rels, &suffix_with_slash) {
+            final_wb_rels.push(OpcRelationship {
+                id: alloc_next_rel_id(&mut used_rel_ids),
+                rel_type: (*rel_type).to_string(),
+                target: target.clone(),
+                target_mode: None,
+            });
+        }
+    }
 
     let wb_rels_xml = write_rels_xml(&final_wb_rels)?;
 
@@ -1156,6 +1222,9 @@ pub fn write_xlsx_bytes_with_xf0(
     if let Some(ref meta_bytes) = merged_metadata_xml {
         write_opc_part(&mut opc, &mut written_paths_lower, "xl/metadata.xml", meta_bytes)?;
     }
+    for (zip_path, bytes, _) in &rich_error_plan.rich_parts_to_write {
+        write_opc_part(&mut opc, &mut written_paths_lower, zip_path, bytes)?;
+    }
 
     // Stream each worksheet directly into the ZIP DEFLATE writer without materializing uncompressed
     // multi-hundred-megabyte XML buffers in RAM, collecting shared strings & updated `.rels` on the fly.
@@ -1181,6 +1250,7 @@ pub fn write_xlsx_bytes_with_xf0(
             &filter_color_dxf_map,
             &resolved_formulas,
             xldapr_cm_idx,
+            rich_error_vms,
             sh_cell_meta,
             sh_protection,
             &mut sst_builder,
@@ -1839,6 +1909,7 @@ fn write_worksheet_xml_to<W: Write>(
     filter_color_dxf_map: &HashMap<(usize, ColId), u32>,
     resolved_formulas: &HashMap<CellCoord, FormulaExport>,
     xldapr_cm_idx: Option<u32>,
+    rich_error_vms: RichErrorVmIndices,
     sh_cell_meta: Option<&HashMap<(RowId, ColId), PreservedCellMeta>>,
     sheet_protection_xml: Option<&str>,
     sst_builder: &mut SharedStringsBuilder,
@@ -2016,6 +2087,7 @@ fn write_worksheet_xml_to<W: Write>(
         style_to_xf,
         resolved_formulas,
         xldapr_cm_idx,
+        rich_error_vms,
         sh_cell_meta,
         sst_builder,
         &mut hyperlinks_to_write,
@@ -2435,6 +2507,7 @@ fn write_sheet_data_section<W: Write>(
     style_to_xf: &[u32],
     resolved_formulas: &HashMap<CellCoord, FormulaExport>,
     xldapr_cm_idx: Option<u32>,
+    rich_error_vms: RichErrorVmIndices,
     sh_cell_meta: Option<&HashMap<(RowId, ColId), PreservedCellMeta>>,
     sst_builder: &mut SharedStringsBuilder,
     hyperlinks_out: &mut Vec<(u32, u32, Hyperlink)>,
@@ -2606,7 +2679,12 @@ fn write_sheet_data_section<W: Write>(
             } else {
                 preserved_cm_vm.and_then(|m| m.non_xldapr_cm)
             };
-            let vm_val = preserved_cm_vm.and_then(|m| m.vm);
+            let error_rich_vm = match &cell_view.value {
+                CellValue::Error(CellError::Spill) => rich_error_vms.spill_vm,
+                CellValue::Error(CellError::Calc) => rich_error_vms.calc_vm,
+                _ => None,
+            };
+            let vm_val = error_rich_vm.or_else(|| preserved_cm_vm.and_then(|m| m.vm));
             let has_cm_or_vm = cm_val.is_some() || vm_val.is_some();
 
             // Zero-allocation fast XML path for plain non-formula cells without `cm`/`vm` metadata
@@ -2758,7 +2836,13 @@ fn write_sheet_data_section<W: Write>(
                 CellValue::Error(err) => {
                     has_v = true;
                     c_elem.push_attribute(("t", "e"));
-                    v_buf.push_str(err.as_str());
+                    // Legacy ECMA-376 `<c t="e"><v>` rejects `#SPILL!` and `#CALC!`; Excel 365
+                    // writes `#VALUE!` paired with `vm="..."` pointing to `XLRICHVALUE` `_error`.
+                    let xml_err = match err {
+                        CellError::Spill | CellError::Calc => CellError::Value.as_str(),
+                        other => other.as_str(),
+                    };
+                    v_buf.push_str(xml_err);
                 }
                 CellValue::Text(sid) => {
                     has_v = true;
