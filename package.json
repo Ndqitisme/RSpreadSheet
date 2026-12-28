@@ -16,6 +16,7 @@
     "lint": "pnpm -r --if-present lint",
     "typecheck": "pnpm -r --if-present typecheck",
     "clean": "pnpm -r --if-present clean",
+    "clean:target": "node scripts/trim-target.mjs",
     "changeset": "changeset",
     "version-packages": "changeset version",
     "release": "changeset publish"

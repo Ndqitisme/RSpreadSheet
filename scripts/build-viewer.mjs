@@ -25,6 +25,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 
+import { trimDebugTarget } from './trim-target.mjs';
+
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = fs.realpathSync(path.resolve(SCRIPT_DIR, '..'));
 const VIEWER_PKG_DIR = path.join(REPO_ROOT, 'packages', 'viewer');
@@ -269,6 +271,7 @@ function buildViewerWasm({ skipOpt }) {
   fs.mkdirSync(VIEWER_SRC_PKG_DIR, { recursive: true });
   fs.mkdirSync(VIEWER_DIST_DIR, { recursive: true });
 
+  trimDebugTarget();
   console.log('[viewer-wasm] Building crates/rspreadsheet-viewer-wasm (--profile viewer-wasm)...');
   runChecked(
     'wasm-pack',
@@ -295,17 +298,43 @@ function buildViewerWasm({ skipOpt }) {
     fs.rmSync(path.join(VIEWER_SRC_PKG_DIR, extra), { force: true });
   }
 
-  // Append deterministic trap-recovery reset hook to generated wasm-bindgen glue so both ESM and
-  // single-<script> IIFE bundles can cleanly re-instantiate a brand-new WebAssembly.Instance & Memory.
+  // Patch generated wasm-bindgen glue so trap recovery resets linear memory cleanly AND old-generation
+  // FinalizationRegistry callbacks never free stale pointers into a newly instantiated WebAssembly.Instance.
   const glueFile = path.join(VIEWER_SRC_PKG_DIR, 'rspreadsheet_viewer.js');
   if (fs.existsSync(glueFile)) {
-    const glueText = fs.readFileSync(glueFile, 'utf8');
+    let glueText = fs.readFileSync(glueFile, 'utf8');
+    if (!glueText.includes('__rs_make_finalizer')) {
+      const helper =
+        `let __rs_wasm_gen = 0;\n` +
+        `function __rs_make_finalizer(freeFn) {\n` +
+        `    if (typeof FinalizationRegistry === 'undefined') return { register: () => {}, unregister: () => {} };\n` +
+        `    const reg = new FinalizationRegistry((held) => {\n` +
+        `        if (held && held.gen === __rs_wasm_gen && wasm) {\n` +
+        `            try { freeFn(held.ptr, 1); } catch {}\n` +
+        `        }\n` +
+        `    });\n` +
+        `    return {\n` +
+        `        register(target, ptr, token) { reg.register(target, { ptr, gen: __rs_wasm_gen }, token); },\n` +
+        `        unregister(token) { reg.unregister(token); },\n` +
+        `    };\n` +
+        `}\n`;
+      glueText = helper + glueText.replace(
+        /new FinalizationRegistry\(ptr => wasm\.(__wbg_\w+_free)\(ptr, 1\)\)/g,
+        '__rs_make_finalizer((ptr, a) => wasm.$1(ptr, a))',
+      );
+    }
     if (!glueText.includes('__rspreadsheet_reset')) {
       const resetMatch = glueText.match(/cached\w+Memory0\s*=\s*null;/g) || [];
       const resets = [...new Set(resetMatch)].join('\n    ');
-      const hook = `\nexport function __rspreadsheet_reset() {\n    wasm = undefined;\n    wasmInstance = undefined;\n    wasmModule = undefined;\n    __wbg_init_promise = undefined;\n    ${resets}\n}\n`;
-      fs.writeFileSync(glueFile, glueText + hook);
+      const hook = `\nexport function __rspreadsheet_reset() {\n    __rs_wasm_gen += 1;\n    wasm = undefined;\n    wasmInstance = undefined;\n    wasmModule = undefined;\n    __wbg_init_promise = undefined;\n    ${resets}\n}\n`;
+      glueText += hook;
+    } else if (!glueText.includes('__rs_wasm_gen += 1')) {
+      glueText = glueText.replace(
+        'export function __rspreadsheet_reset() {',
+        'export function __rspreadsheet_reset() {\n    __rs_wasm_gen += 1;',
+      );
     }
+    fs.writeFileSync(glueFile, glueText);
   }
 
   const rawSrcWasm = path.join(VIEWER_SRC_PKG_DIR, 'rspreadsheet_viewer_bg.wasm');

@@ -40,6 +40,8 @@ cargo test --workspace
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 ```
 
+Cargo không tự xóa bản build debug cũ. Script build WASM tự chạy `cargo clean --profile dev` khi `target/debug` vượt 10 GB; chạy tay bằng `pnpm run clean:target`. Khi build vào thư mục khác (`CARGO_TARGET_DIR`, bản sao trong thư mục tạm), xóa thư mục đó sau khi dùng xong.
+
 ### WebAssembly (`wasm-pack`)
 
 > **Lưu ý quan trọng về `wasm-opt`:** `Cargo.toml` gốc sử dụng `strip = "debuginfo"` (không dùng `strip = true`) để giữ custom section `target_features` cho `wasm-bindgen`/`wasm-opt`. Cả `crates/rspreadsheet-wasm/Cargo.toml` và `crates/rspreadsheet-xls-wasm/Cargo.toml` đã khóa sẵn 6 cờ `wasm-opt` (`-Oz`, `--enable-bulk-memory`, `--enable-nontrapping-float-to-int`, `--enable-sign-ext`, `--enable-mutable-globals`, `--enable-reference-types`).
