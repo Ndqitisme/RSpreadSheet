@@ -452,6 +452,7 @@ export interface CellSnapshot {
   readonly unparseableFormula?: boolean;
   readonly unshiftedFormula?: boolean;
   readonly staleExternalFormula?: boolean;
+  readonly staleCachedFormula?: boolean;
 }
 
 export interface PasteOptions {
@@ -995,6 +996,8 @@ export interface SheetBackend {
     nowMs?: number,
     roomTimezoneOffsetMinutes?: number,
   ): void;
+  /** Updates the active collaboration room timezone offset after a reconnect welcome. */
+  setRoomTimezoneOffsetMinutes?(offsetMinutes: number, nowMs?: number): void;
   collabLeave(): void;
 
   /** Calls `listener` after every change to the workbook, whoever made it. */
@@ -2990,6 +2993,20 @@ export class WasmBackendAdapter implements SheetBackend {
     }
   }
 
+  setRoomTimezoneOffsetMinutes(offsetMinutes: number, nowMs = Date.now()): void {
+    const rawTz = Math.trunc(offsetMinutes);
+    const clampedTz = Number.isFinite(rawTz) ? Math.max(-720, Math.min(840, rawTz)) : 0;
+    const nextTz = clampedTz === 0 ? 0 : clampedTz;
+    if (this.inRoom && this.roomTimezoneOffsetMinutes === nextTz) {
+      return;
+    }
+    this.roomTimezoneOffsetMinutes = nextTz;
+    if (this.engine && this.inRoom) {
+      this.syncEngineTimezone(this.engine, nowMs, true);
+      this.invalidateCache();
+    }
+  }
+
   collabLeave(): void {
     if (!this.inRoom) return;
     this.inRoom = false;
@@ -4442,6 +4459,13 @@ export class RemoteHostBackendAdapter implements SheetBackend {
       payload: { peerId, nowMs, roomTimezoneOffsetMinutes },
     });
     this.fallback.collabJoin(peerId, workbook, nowMs, roomTimezoneOffsetMinutes);
+  }
+  setRoomTimezoneOffsetMinutes(offsetMinutes: number, nowMs = Date.now()): void {
+    this.transport.postCommand({
+      cmd: 'set_room_timezone',
+      payload: { offsetMinutes, nowMs },
+    });
+    this.fallback.setRoomTimezoneOffsetMinutes?.(offsetMinutes, nowMs);
   }
   collabLeave(): void {
     this.transport.postCommand({ cmd: 'collab_leave', payload: {} });
@@ -6597,6 +6621,8 @@ export class StandaloneLightBackend implements SheetBackend {
     if (workbook) this.collabImportDelta(workbook, nowMs);
     this.contentVersion++;
   }
+
+  setRoomTimezoneOffsetMinutes(_offsetMinutes: number, _nowMs?: number): void {}
 
   collabLeave(): void {}
 

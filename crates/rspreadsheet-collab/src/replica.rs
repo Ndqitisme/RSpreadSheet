@@ -303,11 +303,15 @@ impl Default for CellRegister {
 /// Maximum total buffered bytes across all in-flight chunked attachment reassemblies in one replica
 /// (`128 MiB`), bounding receiver memory against malformed or incomplete chunk streams.
 const MAX_TOTAL_INFLIGHT_REASSEMBLY_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum number of concurrent incomplete attachment reassembly streams kept in flight.
+const MAX_INFLIGHT_REASSEMBLY_STREAMS: usize = 32;
 
 #[derive(Clone, Debug)]
 struct PendingRawZipReassembly {
     total_len: usize,
-    buf: Vec<u8>,
+    received_bytes: usize,
+    last_touch: u64,
+    chunks: BTreeMap<usize, Vec<u8>>,
 }
 
 #[derive(Clone, Debug)]
@@ -315,7 +319,9 @@ struct PendingMediaReassembly {
     mime: rspreadsheet_model::MediaMime,
     deflated_meta: Option<(u64, u32)>,
     total_len: usize,
-    buf: Vec<u8>,
+    received_bytes: usize,
+    last_touch: u64,
+    chunks: BTreeMap<usize, Vec<u8>>,
 }
 
 #[derive(Clone, Default, Debug)]
@@ -323,15 +329,190 @@ struct AttachmentChunkReassembler {
     raw_zip: BTreeMap<String, PendingRawZipReassembly>,
     media: BTreeMap<String, PendingMediaReassembly>,
     inflight_bytes: usize,
+    touch_seq: u64,
+}
+
+#[derive(Clone, Debug)]
+enum ChunkInsertUndo {
+    RawZip { path: String, offset: usize },
+    Media { path: String, offset: usize },
+}
+
+enum ChunkCheckOutcome {
+    DuplicateNoOp,
+    InsertNew,
+}
+
+fn check_chunk_slot(
+    chunks: &BTreeMap<usize, Vec<u8>>,
+    offset: usize,
+    bytes: &[u8],
+) -> Result<ChunkCheckOutcome, CollabError> {
+    if let Some(existing) = chunks.get(&offset) {
+        if existing.as_slice() == bytes {
+            return Ok(ChunkCheckOutcome::DuplicateNoOp);
+        }
+        return Err(CollabError::CorruptedPayload {
+            context: "AttachmentChunk conflicting duplicate offset",
+        });
+    }
+    let end = offset.saturating_add(bytes.len());
+    if let Some((&prev_off, prev_bytes)) = chunks.range(..offset).next_back() {
+        if prev_off.saturating_add(prev_bytes.len()) > offset {
+            return Err(CollabError::CorruptedPayload {
+                context: "AttachmentChunk overlapping previous range",
+            });
+        }
+    }
+    if let Some((&next_off, _)) = chunks.range(offset..).next() {
+        if end > next_off {
+            return Err(CollabError::CorruptedPayload {
+                context: "AttachmentChunk overlapping next range",
+            });
+        }
+    }
+    Ok(ChunkCheckOutcome::InsertNew)
+}
+
+fn assemble_contiguous_chunks(
+    chunks: &BTreeMap<usize, Vec<u8>>,
+    total_len: usize,
+) -> Result<Vec<u8>, CollabError> {
+    let mut out = Vec::with_capacity(total_len);
+    let mut cursor = 0usize;
+    for (&off, part) in chunks {
+        if off != cursor {
+            return Err(CollabError::CorruptedPayload {
+                context: "AttachmentChunk non-contiguous final assembly",
+            });
+        }
+        out.extend_from_slice(part);
+        cursor = cursor.saturating_add(part.len());
+    }
+    if cursor != total_len {
+        return Err(CollabError::CorruptedPayload {
+            context: "AttachmentChunk length mismatch on final assembly",
+        });
+    }
+    Ok(out)
 }
 
 impl AttachmentChunkReassembler {
+    fn next_touch(&mut self) -> u64 {
+        self.touch_seq = self.touch_seq.saturating_add(1);
+        self.touch_seq
+    }
+
+    fn total_streams(&self) -> usize {
+        self.raw_zip.len().saturating_add(self.media.len())
+    }
+
+    fn evict_oldest_stream_except(&mut self, protect_is_media: bool, protect_path: &str) -> bool {
+        let mut victim: Option<(u64, bool, String)> = None;
+        for (p, st) in &self.raw_zip {
+            if !protect_is_media && p == protect_path {
+                continue;
+            }
+            if match victim {
+                None => true,
+                Some((t, _, _)) => st.last_touch < t,
+            } {
+                victim = Some((st.last_touch, false, p.clone()));
+            }
+        }
+        for (p, st) in &self.media {
+            if protect_is_media && p == protect_path {
+                continue;
+            }
+            if match victim {
+                None => true,
+                Some((t, _, _)) => st.last_touch < t,
+            } {
+                victim = Some((st.last_touch, true, p.clone()));
+            }
+        }
+        match victim {
+            Some((_, false, p)) => {
+                if let Some(removed) = self.raw_zip.remove(&p) {
+                    self.inflight_bytes = self.inflight_bytes.saturating_sub(removed.received_bytes);
+                }
+                true
+            }
+            Some((_, true, p)) => {
+                if let Some(removed) = self.media.remove(&p) {
+                    self.inflight_bytes = self.inflight_bytes.saturating_sub(removed.received_bytes);
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn ensure_capacity_for(
+        &mut self,
+        incoming_bytes: usize,
+        need_new_stream: bool,
+        protect_is_media: bool,
+        protect_path: &str,
+    ) -> Result<(), CollabError> {
+        while need_new_stream && self.total_streams() >= MAX_INFLIGHT_REASSEMBLY_STREAMS {
+            if !self.evict_oldest_stream_except(protect_is_media, protect_path) {
+                break;
+            }
+        }
+        while self.inflight_bytes.saturating_add(incoming_bytes) > MAX_TOTAL_INFLIGHT_REASSEMBLY_BYTES
+        {
+            if !self.evict_oldest_stream_except(protect_is_media, protect_path) {
+                return Err(CollabError::CorruptedPayload {
+                    context: "AttachmentChunk inflight reassembly cap exceeded",
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn rollback_inserts(&mut self, undo_log: &[ChunkInsertUndo]) {
+        for item in undo_log.iter().rev() {
+            match item {
+                ChunkInsertUndo::RawZip { path, offset } => {
+                    let remove_stream = if let Some(entry) = self.raw_zip.get_mut(path) {
+                        if let Some(chunk) = entry.chunks.remove(offset) {
+                            entry.received_bytes = entry.received_bytes.saturating_sub(chunk.len());
+                            self.inflight_bytes = self.inflight_bytes.saturating_sub(chunk.len());
+                        }
+                        entry.chunks.is_empty()
+                    } else {
+                        false
+                    };
+                    if remove_stream {
+                        self.raw_zip.remove(path);
+                    }
+                }
+                ChunkInsertUndo::Media { path, offset } => {
+                    let remove_stream = if let Some(entry) = self.media.get_mut(path) {
+                        if let Some(chunk) = entry.chunks.remove(offset) {
+                            entry.received_bytes = entry.received_bytes.saturating_sub(chunk.len());
+                            self.inflight_bytes = self.inflight_bytes.saturating_sub(chunk.len());
+                        }
+                        entry.chunks.is_empty()
+                    } else {
+                        false
+                    };
+                    if remove_stream {
+                        self.media.remove(path);
+                    }
+                }
+            }
+        }
+    }
+
     fn ingest_raw_zip_chunk(
         &mut self,
         path: &str,
         total_len: u32,
         offset: u32,
         bytes: &[u8],
+        undo_log: &mut Vec<ChunkInsertUndo>,
     ) -> Result<Option<Arc<[u8]>>, CollabError> {
         let total = total_len as usize;
         let off = offset as usize;
@@ -344,53 +525,58 @@ impl AttachmentChunkReassembler {
                 context: "RawZipEntryChunk bounds",
             });
         }
-        if off == 0 {
+        if off == 0 && bytes.len() == total {
             if let Some(prev) = self.raw_zip.remove(path) {
-                self.inflight_bytes = self.inflight_bytes.saturating_sub(prev.buf.len());
+                self.inflight_bytes = self.inflight_bytes.saturating_sub(prev.received_bytes);
             }
-            if self.inflight_bytes.saturating_add(bytes.len()) > MAX_TOTAL_INFLIGHT_REASSEMBLY_BYTES
-            {
-                return Err(CollabError::CorruptedPayload {
-                    context: "RawZipEntryChunk inflight reassembly cap exceeded",
-                });
-            }
-            let mut buf = Vec::with_capacity(bytes.len());
-            buf.extend_from_slice(bytes);
-            if buf.len() == total {
-                return Ok(Some(Arc::from(buf)));
-            }
-            self.inflight_bytes = self.inflight_bytes.saturating_add(buf.len());
-            self.raw_zip
-                .insert(path.to_owned(), PendingRawZipReassembly { total_len: total, buf });
-            return Ok(None);
+            return Ok(Some(Arc::from(bytes.to_vec())));
         }
 
-        let Some(entry) = self.raw_zip.get_mut(path) else {
-            return Err(CollabError::CorruptedPayload {
-                context: "RawZipEntryChunk missing initial chunk",
-            });
-        };
-        if entry.total_len != total || entry.buf.len() != off {
-            return Err(CollabError::CorruptedPayload {
-                context: "RawZipEntryChunk non-contiguous offset",
-            });
-        }
-        if self.inflight_bytes.saturating_add(bytes.len()) > MAX_TOTAL_INFLIGHT_REASSEMBLY_BYTES {
-            return Err(CollabError::CorruptedPayload {
-                context: "RawZipEntryChunk inflight reassembly cap exceeded",
-            });
-        }
-        entry.buf.extend_from_slice(bytes);
-        self.inflight_bytes = self.inflight_bytes.saturating_add(bytes.len());
-        if entry.buf.len() == entry.total_len {
-            if let Some(done) = self.raw_zip.remove(path) {
-                self.inflight_bytes = self.inflight_bytes.saturating_sub(done.buf.len());
-                return Ok(Some(Arc::from(done.buf)));
+        if let Some(entry) = self.raw_zip.get(path) {
+            if entry.total_len != total {
+                return Err(CollabError::CorruptedPayload {
+                    context: "RawZipEntryChunk total_len mismatch",
+                });
             }
+            if let ChunkCheckOutcome::DuplicateNoOp = check_chunk_slot(&entry.chunks, off, bytes)? {
+                return Ok(None);
+            }
+        }
+
+        let need_new_stream = !self.raw_zip.contains_key(path);
+        self.ensure_capacity_for(bytes.len(), need_new_stream, false, path)?;
+        let touch = self.next_touch();
+        let entry = self
+            .raw_zip
+            .entry(path.to_owned())
+            .or_insert_with(|| PendingRawZipReassembly {
+                total_len: total,
+                received_bytes: 0,
+                last_touch: touch,
+                chunks: BTreeMap::new(),
+            });
+        entry.last_touch = touch;
+        entry.chunks.insert(off, bytes.to_vec());
+        entry.received_bytes = entry.received_bytes.saturating_add(bytes.len());
+        self.inflight_bytes = self.inflight_bytes.saturating_add(bytes.len());
+        undo_log.push(ChunkInsertUndo::RawZip {
+            path: path.to_owned(),
+            offset: off,
+        });
+
+        if entry.received_bytes == entry.total_len {
+            let done = match self.raw_zip.remove(path) {
+                Some(d) => d,
+                None => return Ok(None),
+            };
+            self.inflight_bytes = self.inflight_bytes.saturating_sub(done.received_bytes);
+            let full = assemble_contiguous_chunks(&done.chunks, done.total_len)?;
+            return Ok(Some(Arc::from(full)));
         }
         Ok(None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ingest_media_chunk(
         &mut self,
         path: &str,
@@ -399,6 +585,7 @@ impl AttachmentChunkReassembler {
         total_len: u32,
         offset: u32,
         bytes: &[u8],
+        undo_log: &mut Vec<ChunkInsertUndo>,
     ) -> Result<Option<rspreadsheet_model::MediaAsset>, CollabError> {
         let total = total_len as usize;
         let off = offset as usize;
@@ -439,60 +626,58 @@ impl AttachmentChunkReassembler {
                 })
             };
 
-        if off == 0 {
+        if off == 0 && bytes.len() == total {
             if let Some(prev) = self.media.remove(path) {
-                self.inflight_bytes = self.inflight_bytes.saturating_sub(prev.buf.len());
+                self.inflight_bytes = self.inflight_bytes.saturating_sub(prev.received_bytes);
             }
-            if self.inflight_bytes.saturating_add(bytes.len()) > MAX_TOTAL_INFLIGHT_REASSEMBLY_BYTES
-            {
-                return Err(CollabError::CorruptedPayload {
-                    context: "MediaEntryChunk inflight reassembly cap exceeded",
-                });
-            }
-            let mut buf = Vec::with_capacity(bytes.len());
-            buf.extend_from_slice(bytes);
-            if buf.len() == total {
-                return Ok(Some(build_asset(mime, deflated_meta, buf)?));
-            }
-            self.inflight_bytes = self.inflight_bytes.saturating_add(buf.len());
-            self.media.insert(
-                path.to_owned(),
-                PendingMediaReassembly {
-                    mime,
-                    deflated_meta,
-                    total_len: total,
-                    buf,
-                },
-            );
-            return Ok(None);
+            return Ok(Some(build_asset(mime, deflated_meta, bytes.to_vec())?));
         }
 
-        let Some(entry) = self.media.get_mut(path) else {
-            return Err(CollabError::CorruptedPayload {
-                context: "MediaEntryChunk missing initial chunk",
-            });
-        };
-        if entry.total_len != total
-            || entry.buf.len() != off
-            || entry.mime != mime
-            || entry.deflated_meta != deflated_meta
-        {
-            return Err(CollabError::CorruptedPayload {
-                context: "MediaEntryChunk metadata or offset mismatch",
-            });
-        }
-        if self.inflight_bytes.saturating_add(bytes.len()) > MAX_TOTAL_INFLIGHT_REASSEMBLY_BYTES {
-            return Err(CollabError::CorruptedPayload {
-                context: "MediaEntryChunk inflight reassembly cap exceeded",
-            });
-        }
-        entry.buf.extend_from_slice(bytes);
-        self.inflight_bytes = self.inflight_bytes.saturating_add(bytes.len());
-        if entry.buf.len() == entry.total_len {
-            if let Some(done) = self.media.remove(path) {
-                self.inflight_bytes = self.inflight_bytes.saturating_sub(done.buf.len());
-                return Ok(Some(build_asset(done.mime, done.deflated_meta, done.buf)?));
+        if let Some(entry) = self.media.get(path) {
+            if entry.total_len != total
+                || entry.mime != mime
+                || entry.deflated_meta != deflated_meta
+            {
+                return Err(CollabError::CorruptedPayload {
+                    context: "MediaEntryChunk metadata mismatch",
+                });
             }
+            if let ChunkCheckOutcome::DuplicateNoOp = check_chunk_slot(&entry.chunks, off, bytes)? {
+                return Ok(None);
+            }
+        }
+
+        let need_new_stream = !self.media.contains_key(path);
+        self.ensure_capacity_for(bytes.len(), need_new_stream, true, path)?;
+        let touch = self.next_touch();
+        let entry = self
+            .media
+            .entry(path.to_owned())
+            .or_insert_with(|| PendingMediaReassembly {
+                mime,
+                deflated_meta,
+                total_len: total,
+                received_bytes: 0,
+                last_touch: touch,
+                chunks: BTreeMap::new(),
+            });
+        entry.last_touch = touch;
+        entry.chunks.insert(off, bytes.to_vec());
+        entry.received_bytes = entry.received_bytes.saturating_add(bytes.len());
+        self.inflight_bytes = self.inflight_bytes.saturating_add(bytes.len());
+        undo_log.push(ChunkInsertUndo::Media {
+            path: path.to_owned(),
+            offset: off,
+        });
+
+        if entry.received_bytes == entry.total_len {
+            let done = match self.media.remove(path) {
+                Some(d) => d,
+                None => return Ok(None),
+            };
+            self.inflight_bytes = self.inflight_bytes.saturating_sub(done.received_bytes);
+            let full = assemble_contiguous_chunks(&done.chunks, done.total_len)?;
+            return Ok(Some(build_asset(done.mime, done.deflated_meta, full)?));
         }
         Ok(None)
     }
@@ -4517,7 +4702,15 @@ impl CollabReplica {
         let remote_sv = StateVector::decode(remote_state_vector)?;
         let mut out_ops = Vec::new();
 
-        if remote_sv.is_empty() {
+        let needs_baseline_sync = remote_sv.is_empty()
+            || match self.compacted_base {
+                Some(ref base) => !remote_sv.covers(&base.state_vector),
+                None => {
+                    !self.bootstrap_watermark.is_empty()
+                        && !remote_sv.covers(&self.bootstrap_watermark)
+                }
+            };
+        if needs_baseline_sync {
             let baseline_src = match self.compacted_base {
                 Some(ref base) => &base.core,
                 None => &self.state,
@@ -4601,6 +4794,7 @@ impl CollabReplica {
         let mut any_applied = false;
         let mut baseline_synced = false;
         let mut deferred_watermarks: Vec<StateVector> = Vec::new();
+        let mut chunk_undo_log: Vec<ChunkInsertUndo> = Vec::new();
         let has_boot = !self.bootstrap_watermark.is_empty();
         for op in incoming_ops {
             if let OpPayload::CompactedWatermark { state_vector } = op.payload {
@@ -4615,18 +4809,37 @@ impl CollabReplica {
                         offset,
                         bytes,
                     } => {
-                        if let Some(full_bytes) = self
-                            .chunk_reassembler
-                            .ingest_raw_zip_chunk(path, *total_len, *offset, bytes)?
-                        {
-                            Arc::make_mut(&mut self.state)
-                                .wb_baseline
-                                .unknown_parts
-                                .raw_zip_entries
-                                .insert(path.clone(), full_bytes);
-                            true
-                        } else {
+                        let already_installed = self
+                            .state
+                            .wb_baseline
+                            .unknown_parts
+                            .raw_zip_entries
+                            .get(path)
+                            .is_some_and(|existing| existing.len() == *total_len as usize);
+                        if already_installed {
                             false
+                        } else {
+                            match self.chunk_reassembler.ingest_raw_zip_chunk(
+                                path,
+                                *total_len,
+                                *offset,
+                                bytes,
+                                &mut chunk_undo_log,
+                            ) {
+                                Ok(Some(full_bytes)) => {
+                                    Arc::make_mut(&mut self.state)
+                                        .wb_baseline
+                                        .unknown_parts
+                                        .raw_zip_entries
+                                        .insert(path.clone(), full_bytes);
+                                    true
+                                }
+                                Ok(None) => false,
+                                Err(err) => {
+                                    self.chunk_reassembler.rollback_inserts(&chunk_undo_log);
+                                    return Err(err);
+                                }
+                            }
                         }
                     }
                     crate::oplog::BaselineSyncChunk::MediaEntryChunk {
@@ -4637,21 +4850,47 @@ impl CollabReplica {
                         offset,
                         bytes,
                     } => {
-                        if let Some(asset) = self.chunk_reassembler.ingest_media_chunk(
-                            path,
-                            *mime,
-                            *deflated_meta,
-                            *total_len,
-                            *offset,
-                            bytes,
-                        )? {
-                            Arc::make_mut(&mut self.state)
-                                .wb_baseline
-                                .media
-                                .insert(asset);
-                            true
-                        } else {
+                        let already_installed = self
+                            .state
+                            .wb_baseline
+                            .media
+                            .id_by_path(path)
+                            .and_then(|id| self.state.wb_baseline.media.get(id))
+                            .is_some_and(|asset| {
+                                let stored_len = match &asset.payload {
+                                    rspreadsheet_model::MediaPayload::Raw(b) => b.len(),
+                                    rspreadsheet_model::MediaPayload::Deflated {
+                                        compressed,
+                                        ..
+                                    } => compressed.len(),
+                                };
+                                stored_len == *total_len as usize && asset.mime == *mime
+                            });
+                        if already_installed {
                             false
+                        } else {
+                            match self.chunk_reassembler.ingest_media_chunk(
+                                path,
+                                *mime,
+                                *deflated_meta,
+                                *total_len,
+                                *offset,
+                                bytes,
+                                &mut chunk_undo_log,
+                            ) {
+                                Ok(Some(asset)) => {
+                                    Arc::make_mut(&mut self.state)
+                                        .wb_baseline
+                                        .media
+                                        .insert(asset);
+                                    true
+                                }
+                                Ok(None) => false,
+                                Err(err) => {
+                                    self.chunk_reassembler.rollback_inserts(&chunk_undo_log);
+                                    return Err(err);
+                                }
+                            }
                         }
                     }
                     other => Arc::make_mut(&mut self.state).apply_baseline_sync_chunk(other),
@@ -4662,7 +4901,10 @@ impl CollabReplica {
                 }
                 continue;
             }
-            let _ = self.clock.observe(op.hlc, now_ms)?;
+            if let Err(err) = self.clock.observe(op.hlc, now_ms) {
+                self.chunk_reassembler.rollback_inserts(&chunk_undo_log);
+                return Err(err);
+            }
             if !self.state_vector.mark_seen(op.id) {
                 // Exact duplicate `(origin_peer, op_seq)` -> idempotent no-op!
                 continue;

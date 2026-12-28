@@ -1356,13 +1356,17 @@ export class LanCollabClient implements SyncAdapterSession {
             );
           } catch (err) {
             const errMsg = err instanceof Error ? err.message : String(err);
+            const errCode =
+              err instanceof RswsProtocolError && err.code === 'FRAME_TOO_LARGE'
+                ? RswsErrorCode.FrameTooLarge
+                : RswsErrorCode.MalformedFrame;
             let rejectedCount = 0;
-            if (err instanceof RswsProtocolError && err.code === 'FRAME_TOO_LARGE') {
+            if (err instanceof RswsProtocolError) {
               if (this.store.movePendingDeltaToRejected) {
                 await this.store.movePendingDeltaToRejected(
                   this.config.roomId,
                   rec.seq,
-                  RswsErrorCode.FrameTooLarge,
+                  errCode,
                   errMsg,
                 );
               } else {
@@ -1371,7 +1375,7 @@ export class LanCollabClient implements SyncAdapterSession {
               rejectedCount = (await this.store.getRejectedCount?.(this.config.roomId)) ?? 0;
             }
             this.emitError({
-              code: RswsErrorCode.FrameTooLarge,
+              code: errCode,
               message: errMsg,
               retryable: false,
               rejectedSeq: rec.seq,

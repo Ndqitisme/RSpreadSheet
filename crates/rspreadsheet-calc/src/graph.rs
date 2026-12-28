@@ -596,6 +596,8 @@ pub struct CalcGraph {
     stale_unparseable_dep_cells: HashSet<CellCoord>,
     /// Bound formula coordinates transitively downstream of any stale external, opaque, or unparseable cell.
     stale_downstream_cells: HashSet<CellCoord>,
+    /// Bound formula coordinates transitively downstream of a missing external workbook cache cell.
+    stale_external_downstream_cells: HashSet<CellCoord>,
 
     custom_fns: HashMap<String, Box<dyn CustomFunction>>,
     resolver: Option<Arc<dyn SheetReferenceResolver>>,
@@ -648,6 +650,7 @@ impl CalcGraph {
             opaque_cached_cells: HashSet::new(),
             stale_unparseable_dep_cells: HashSet::new(),
             stale_downstream_cells: HashSet::new(),
+            stale_external_downstream_cells: HashSet::new(),
             custom_fns: HashMap::new(),
             resolver: None,
             empty_env: Arc::new(HashMap::new()),
@@ -786,10 +789,28 @@ impl CalcGraph {
         self.opaque_cached_cells.clear();
     }
 
-    /// Recomputes `stale_downstream_cells` by walking direct and spill dependents from every
-    /// stale external, opaque/verbatim, and unparseable-dependency cell.
+    /// Recomputes `stale_downstream_cells` and `stale_external_downstream_cells` by walking
+    /// direct and spill dependents from every stale external, opaque/verbatim, and unparseable cell.
     pub fn refresh_stale_downstream_cells(&mut self, wb: &Workbook) {
         self.stale_downstream_cells.clear();
+        self.stale_external_downstream_cells.clear();
+        if !self.stale_external_cells.is_empty() {
+            let mut ext_visited: HashSet<CellCoord> = HashSet::new();
+            let mut ext_q: VecDeque<CellCoord> = VecDeque::new();
+            for &c in &self.stale_external_cells {
+                if ext_visited.insert(c) {
+                    ext_q.push_back(c);
+                }
+            }
+            while let Some(cur) = ext_q.pop_front() {
+                self.collect_formula_output_dependents(wb, cur, &mut ext_q, &mut ext_visited);
+            }
+            for c in ext_visited {
+                if !self.stale_external_cells.contains(&c) {
+                    self.stale_external_downstream_cells.insert(c);
+                }
+            }
+        }
         if self.stale_external_cells.is_empty()
             && self.opaque_cached_cells.is_empty()
             && self.stale_unparseable_dep_cells.is_empty()
@@ -819,6 +840,14 @@ impl CalcGraph {
                 self.stale_downstream_cells.insert(c);
             }
         }
+    }
+
+    /// Returns `true` when `coord` is stale specifically due to a missing external workbook cache
+    /// entry (either directly or transitively downstream of one).
+    #[inline]
+    pub fn is_stale_from_external(&self, coord: CellCoord) -> bool {
+        self.stale_external_cells.contains(&coord)
+            || self.stale_external_downstream_cells.contains(&coord)
     }
 
     /// Returns `true` when `coord` displays a cached value that could not be recalculated
@@ -1692,6 +1721,7 @@ impl CalcGraph {
         self.stale_external_cells.remove(&coord);
         self.stale_unparseable_dep_cells.remove(&coord);
         self.stale_downstream_cells.remove(&coord);
+        self.stale_external_downstream_cells.remove(&coord);
         if let Some(sheet) = wb.sheet_mut(cell.0) {
             if sheet.get_formula(cell.1, cell.2).is_some() {
                 sheet.set_formula(cell.1, cell.2, None);

@@ -109,6 +109,36 @@ public sealed class AtomicSaveAndBridgeTests
         Assert.Contains("表格错误", RSpreadsheetLocalizedStrings.GetUnexpectedErrorMessage("zh-CN"));
     }
 
+    [Fact]
+    public void AtomicFileWriter_HandlesLongTargetFilenameAndHiddenTargetFile()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"rs-atomic-long-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            // 1. Long valid NTFS filename (>205 chars) would overflow a +52 char temp suffix;
+            //    short 15-char sibling temp name succeeds without PathTooLongException.
+            string longName = new string('a', 190) + "_report.xlsx";
+            string longTarget = Path.Combine(tempDir, longName);
+            byte[] payload = "long-filename-ok"u8.ToArray();
+            AtomicFileWriter.WriteAllBytesAtomic(longTarget, payload);
+            Assert.Equal(payload, File.ReadAllBytes(longTarget));
+            Assert.Single(Directory.GetFiles(tempDir));
+
+            // 2. Existing Hidden target file is replaced atomically via File.Replace without error.
+            string hiddenTarget = Path.Combine(tempDir, "hidden-book.xlsx");
+            File.WriteAllBytes(hiddenTarget, "old-hidden"u8.ToArray());
+            File.SetAttributes(hiddenTarget, File.GetAttributes(hiddenTarget) | FileAttributes.Hidden);
+            byte[] updated = "new-hidden-v2"u8.ToArray();
+            AtomicFileWriter.WriteAllBytesAtomic(hiddenTarget, updated);
+            Assert.Equal(updated, File.ReadAllBytes(hiddenTarget));
+        }
+        finally
+        {
+            TryDeleteDirectory(tempDir);
+        }
+    }
+
     private static void TryDeleteDirectory(string path)
     {
         for (int i = 0; i < 5; i++)

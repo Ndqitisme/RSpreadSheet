@@ -106,6 +106,64 @@ use serde::{Deserialize, Serialize};
 
 /// Sidecar metadata file persisted inside each `lan-collab/sess-*` directory when a LAN share starts.
 pub const LAN_SESSION_META_FILE: &str = "lan-session.json";
+/// OS-held lock file inside an active `lan-collab/sess-*` directory preventing cross-process WAL
+/// recovery or deletion while a LAN share is live.
+pub const LAN_SESSION_LOCK_FILE: &str = "lan-session.lock";
+
+/// Acquires an exclusive OS file lock inside `session_dir` for the lifetime of an active LAN share.
+pub fn acquire_lan_session_lock(session_dir: &Path) -> Option<fs::File> {
+    let lock_path = session_dir.join(LAN_SESSION_LOCK_FILE);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ (1): allow read-only inspection/backup while blocking any other process
+        // from acquiring an exclusive write handle (`is_lan_session_locked`).
+        fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(1)
+            .open(&lock_path)
+            .ok()
+    }
+    #[cfg(not(windows))]
+    {
+        fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .ok()
+    }
+}
+
+/// Returns `true` when `session_dir` currently holds an active cross-process LAN session lock.
+pub fn is_lan_session_locked(session_dir: &Path) -> bool {
+    let lock_path = session_dir.join(LAN_SESSION_LOCK_FILE);
+    if !lock_path.exists() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        match fs::OpenOptions::new()
+            .write(true)
+            .share_mode(0)
+            .open(&lock_path)
+        {
+            Ok(_) => false,
+            Err(err) => matches!(
+                err.raw_os_error(),
+                Some(32) | Some(33) // ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION
+            ) || err.kind() == std::io::ErrorKind::PermissionDenied,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = lock_path;
+        false
+    }
+}
 
 /// Metadata recorded when a Desktop LAN collaboration session starts, enabling crash recovery
 /// without ever overwriting the original workbook on disk.
@@ -120,6 +178,8 @@ pub struct LanSessionMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed_xlsx_path: Option<String>,
     pub started_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_pid: Option<u32>,
 }
 
 /// Summary of an unclosed leftover LAN collaboration WAL directory under `lan-collab/`.
@@ -1790,6 +1850,12 @@ impl DocumentManager {
                 reason: "mục đích không phải thư mục hợp lệ".to_string(),
             });
         }
+        if is_lan_session_locked(&candidate) {
+            return Err(DocumentError::InvalidLanSession {
+                session_id: session_id.to_string(),
+                reason: "phiên cộng tác LAN này đang được tiến trình khác sử dụng".to_string(),
+            });
+        }
         Ok(candidate)
     }
 
@@ -1827,6 +1893,9 @@ impl DocumentManager {
                 continue;
             };
             if !session_id.starts_with("sess-") && !session_id.starts_with("room-") {
+                continue;
+            }
+            if is_lan_session_locked(&path) {
                 continue;
             }
 
@@ -1896,12 +1965,13 @@ impl DocumentManager {
 
     /// Commits a reconstructed LAN recovery workbook as a NEW unsaved tab (`file_path: None`,
     /// `requires_save_as: true`, `dirty: true`), writes its crash-recovery checkpoint, and removes
-    /// the recovered `sess-*`/`room-*` directory ONLY after the new tab is safely created.
+    /// the recovered `sess-*`/`room-*` directory ONLY after the checkpoint succeeds on disk.
     pub fn commit_lan_session_restore(
         &mut self,
         completed: CompletedLanRecovery,
-    ) -> OpenedTabPayload {
+    ) -> Result<OpenedTabPayload, DocumentError> {
         let new_tab_id = self.alloc_tab_id();
+        let prev_active = self.active_tab;
         let entry = OpenTabEntry {
             tab_id: new_tab_id,
             title: completed.recovery_title,
@@ -1923,19 +1993,24 @@ impl DocumentManager {
         self.tab_order.push(new_tab_id);
         self.active_tab = Some(new_tab_id);
 
-        let _ = self.write_recovery_for_tab(new_tab_id);
+        if let Err(err) = self.write_recovery_for_tab(new_tab_id) {
+            self.tabs.remove(&new_tab_id);
+            self.tab_order.retain(|&id| id != new_tab_id);
+            self.active_tab = prev_active;
+            return Err(err);
+        }
         remove_dir_all_best_effort(&completed.session_dir);
 
-        OpenedTabPayload {
+        Ok(OpenedTabPayload {
             info,
             transfer_xlsx_bytes: completed.xlsx_bytes,
-        }
+        })
     }
 
     /// Replays a leftover LAN `.rswal` session in recovery-only mode and opens the reconstructed
     /// workbook as a NEW unsaved tab (`file_path: None`, `requires_save_as: true`, `dirty: true`).
     /// Never overwrites the original workbook on disk. Removes the recovered `sess-*`/`room-*`
-    /// directory ONLY after the new tab is created and all WAL file handles are closed.
+    /// directory ONLY after the new tab is created, checkpointed, and all WAL file handles are closed.
     pub fn restore_lan_session_as_new_tab(
         &mut self,
         tokio_rt: &tokio::runtime::Runtime,
@@ -1944,7 +2019,7 @@ impl DocumentManager {
     ) -> Result<OpenedTabPayload, DocumentError> {
         let plan = self.prepare_lan_session_restore(session_id, active_wal_dir)?;
         let completed = tokio_rt.block_on(execute_lan_session_restore(plan))?;
-        Ok(self.commit_lan_session_restore(completed))
+        self.commit_lan_session_restore(completed)
     }
 
     /// Explicitly removes a leftover `sess-*` or `room-*` LAN WAL directory after validating
@@ -2331,7 +2406,12 @@ pub fn execute_disk_save(plan: PendingDiskSavePlan) -> Result<CompletedDiskSave,
             let csv_bytes = write_csv_bytes(&wb, active_sheet.id, plan.csv_delimiter, true);
             atomic_write_file(&plan.abs_dest, &csv_bytes)?;
         }
-        DocumentFormat::Xls => unreachable!(),
+        DocumentFormat::Xls => {
+            return Err(DocumentError::Format {
+                detail: "Định dạng .xls chỉ hỗ trợ đọc; chọn Lưu thành để lưu sang .xlsx hoặc .csv."
+                    .to_string(),
+            });
+        }
     }
 
     Ok(CompletedDiskSave {

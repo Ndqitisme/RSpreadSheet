@@ -2781,33 +2781,53 @@ async function bootstrap() {
     recoveryBanner.hidden = false;
   }
 
+  let lanRecoveryBusy = false;
+
+  function setLanRecoveryButtonsBusy(busy) {
+    lanRecoveryBusy = busy;
+    const restoreBtn = document.getElementById('btn-lan-recovery-restore');
+    const discardBtn = document.getElementById('btn-lan-recovery-discard');
+    if (restoreBtn) restoreBtn.disabled = busy;
+    if (discardBtn) discardBtn.disabled = busy;
+  }
+
   document.getElementById('btn-lan-recovery-restore')?.addEventListener('click', async () => {
-    const first = recoverableLanSessions[0];
-    if (!first) return;
+    if (lanRecoveryBusy) return;
+    const target = recoverableLanSessions[0];
+    if (!target) return;
+    const targetSessionId = target.sessionId;
+    setLanRecoveryButtonsBusy(true);
     try {
-      const res = await callHostRpc('lanRecovery.restore', { sessionId: first.sessionId });
+      const res = await callHostRpc('lanRecovery.restore', { sessionId: targetSessionId });
       syncTabStateFromResult(res);
       if (res.delivery === 'inline-base64' && res.xlsxBase64) {
         await loadWorkbookBytesIntoGrid(base64ToUint8(res.xlsxBase64), res.activeTabId);
       }
-      recoverableLanSessions.shift();
+      recoverableLanSessions = recoverableLanSessions.filter((s) => s.sessionId !== targetSessionId);
       updateLanRecoveryBanner();
-      showToast(l10n().lanRestoredToast(first.title), 'success');
+      showToast(l10n().lanRestoredToast(target.title), 'success');
     } catch (err) {
       presentDesktopError(err, l10n().errLanRestore);
+    } finally {
+      setLanRecoveryButtonsBusy(false);
     }
   });
 
   document.getElementById('btn-lan-recovery-discard')?.addEventListener('click', async () => {
-    const first = recoverableLanSessions[0];
-    if (!first) return;
+    if (lanRecoveryBusy) return;
+    const target = recoverableLanSessions[0];
+    if (!target) return;
+    const targetSessionId = target.sessionId;
+    setLanRecoveryButtonsBusy(true);
     try {
-      await callHostRpc('lanRecovery.discard', { sessionId: first.sessionId });
-      recoverableLanSessions.shift();
+      await callHostRpc('lanRecovery.discard', { sessionId: targetSessionId });
+      recoverableLanSessions = recoverableLanSessions.filter((s) => s.sessionId !== targetSessionId);
       updateLanRecoveryBanner();
       showToast(l10n().lanDiscardedToast, 'info');
     } catch (err) {
       presentDesktopError(err, l10n().errLanDiscard);
+    } finally {
+      setLanRecoveryButtonsBusy(false);
     }
   });
 

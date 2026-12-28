@@ -37,17 +37,12 @@ internal static class AtomicFileWriter
 
         Directory.CreateDirectory(dir);
 
-        string fileName = Path.GetFileName(fullPath);
-        if (string.IsNullOrEmpty(fileName))
-        {
-            fileName = "workbook.xlsx";
-        }
-
+        // Keep sibling temp filename strictly 15 chars (`~rsXXXXXXXX.tmp`) so long valid target
+        // filenames or paths near MAX_PATH / 255-char NTFS limits never hit PathTooLongException.
+        string shortId = Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture)[..8];
         string tempPath = Path.Combine(
             dir,
-            string.Create(
-                CultureInfo.InvariantCulture,
-                $".{fileName}.{Environment.ProcessId}.{Guid.NewGuid():N}.rs_tmp"));
+            string.Create(CultureInfo.InvariantCulture, $"~rs{shortId}.tmp"));
 
         try
         {
@@ -83,6 +78,21 @@ internal static class AtomicFileWriter
         {
             try
             {
+                if (File.Exists(fullPath))
+                {
+                    try
+                    {
+                        // Preserves target ACLs, creation timestamp, and works cleanly on Hidden files.
+                        File.Replace(tempPath, fullPath, destinationBackupFileName: null, ignoreMetadataErrors: true);
+                        return;
+                    }
+                    catch (FileNotFoundException)
+                    {
+                        File.Move(tempPath, fullPath, overwrite: true);
+                        return;
+                    }
+                }
+
                 File.Move(tempPath, fullPath, overwrite: true);
                 return;
             }

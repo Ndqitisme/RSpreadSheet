@@ -2844,18 +2844,21 @@ fn handle_async_host_op_completed(
         }
         AsyncHostOpOutcome::LanRecoveryRestore { request_id, result } => {
             let outcome = match result {
-                Ok(completed) => {
-                    let opened = router_rc
-                        .borrow_mut()
-                        .docs
-                        .commit_lan_session_restore(*completed);
-                    async_open_tracker_rc
-                        .borrow_mut()
-                        .notify_manual_tab_focus_change();
-                    router_rc
-                        .borrow()
-                        .build_opened_tab_outcome_for_host(request_id, opened)
-                }
+                Ok(completed) => match router_rc
+                    .borrow_mut()
+                    .docs
+                    .commit_lan_session_restore(*completed)
+                {
+                    Ok(opened) => {
+                        async_open_tracker_rc
+                            .borrow_mut()
+                            .notify_manual_tab_focus_change();
+                        router_rc
+                            .borrow()
+                            .build_opened_tab_outcome_for_host(request_id, opened)
+                    }
+                    Err(err) => router_rc.borrow().map_doc_error_for_host(request_id, err),
+                },
                 Err(err) => router_rc.borrow().map_doc_error_for_host(request_id, err),
             };
             apply_dispatch_outcome(

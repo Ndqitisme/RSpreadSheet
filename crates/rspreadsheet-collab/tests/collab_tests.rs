@@ -3862,3 +3862,167 @@ fn b1_cell_protection_rsop_and_rssn_v2_roundtrip_and_backwards_compat() {
         Err(CollabError::CorruptedPayload { .. })
     ));
 }
+
+#[test]
+fn chunked_attachments_are_idempotent_out_of_order_rollback_safe_and_recover_on_reconnect() {
+    use rspreadsheet_collab::oplog::{BaselineSyncChunk, CrdtOp, OpId, OpPayload};
+    use std::sync::Arc;
+
+    // 1. Build a host workbook carrying a multi-chunk raw ZIP part (12 KiB).
+    let mut host_wb = Workbook::new();
+    host_wb.sheets[0].ensure_grid_size(2, 2).unwrap();
+    let payload: Vec<u8> = (0..12_288).map(|i| ((i * 31) % 251) as u8).collect();
+    host_wb
+        .unknown_parts
+        .raw_zip_entries
+        .insert("xl/media/chunked_test.bin".to_string(), Arc::from(payload.as_slice()));
+
+    let mut host = CollabReplica::new(1);
+    host.bootstrap_from_workbook(&host_wb, 100);
+
+    let empty_sv = StateVector::default().encode();
+    let deltas = host.export_deltas_since(&empty_sv, 6 * 1024).unwrap();
+    assert!(
+        deltas.len() >= 3,
+        "expected multiple chunked deltas, got {}",
+        deltas.len()
+    );
+
+    // 2. Out-of-order delivery (reverse order!) + duplicate replay of every delta MUST succeed
+    //    idempotently and reconstruct the exact 12 KiB attachment.
+    let mut wb_ooo = Workbook::empty();
+    let mut peer_ooo = CollabReplica::new(2);
+    for d in deltas.iter().rev() {
+        peer_ooo.import_remote_delta(&mut wb_ooo, d, 200).unwrap();
+    }
+    for d in &deltas {
+        peer_ooo.import_remote_delta(&mut wb_ooo, d, 201).unwrap();
+    }
+    assert_eq!(
+        wb_ooo
+            .unknown_parts
+            .raw_zip_entries
+            .get("xl/media/chunked_test.bin")
+            .map(|b| b.as_ref()),
+        Some(payload.as_slice())
+    );
+
+    // 3. Batch rollback on error: chunk 0 followed by an overlapping chunk 1 in the same delta
+    //    batch must pass decode, fail inside the reassembler, and roll back chunk 0 cleanly so a
+    //    subsequent valid stream with a different total_len succeeds.
+    let bad_batch = encode_rsop_delta(&[
+        CrdtOp {
+            id: OpId::new(0, 1),
+            hlc: Hlc::ZERO,
+            payload: OpPayload::WorkbookBaselineSync(Box::new(
+                BaselineSyncChunk::RawZipEntryChunk {
+                    path: "xl/media/rollback.bin".to_string(),
+                    total_len: 100,
+                    offset: 0,
+                    bytes: Arc::from(vec![1u8; 50]),
+                },
+            )),
+        },
+        CrdtOp {
+            id: OpId::new(0, 1),
+            hlc: Hlc::ZERO,
+            payload: OpPayload::WorkbookBaselineSync(Box::new(
+                BaselineSyncChunk::RawZipEntryChunk {
+                    path: "xl/media/rollback.bin".to_string(),
+                    total_len: 100,
+                    offset: 25,
+                    bytes: Arc::from(vec![2u8; 50]), // overlaps [0..50) -> reassembler error + rollback
+                },
+            )),
+        },
+    ]);
+    let mut wb_rb = Workbook::new();
+    let mut peer_rb = CollabReplica::new(3);
+    peer_rb.bootstrap_from_workbook(&wb_rb, 250);
+    assert!(peer_rb.import_remote_delta(&mut wb_rb, &bad_batch, 300).is_err());
+    // Now deliver a clean 2-chunk stream for the same path with different total_len (60 bytes):
+    // must succeed because chunk 0 (total_len=100) was rolled back!
+    let good_stream = encode_rsop_delta(&[
+        CrdtOp {
+            id: OpId::new(0, 1),
+            hlc: Hlc::ZERO,
+            payload: OpPayload::WorkbookBaselineSync(Box::new(
+                BaselineSyncChunk::RawZipEntryChunk {
+                    path: "xl/media/rollback.bin".to_string(),
+                    total_len: 60,
+                    offset: 0,
+                    bytes: Arc::from(vec![7u8; 30]),
+                },
+            )),
+        },
+        CrdtOp {
+            id: OpId::new(0, 1),
+            hlc: Hlc::ZERO,
+            payload: OpPayload::WorkbookBaselineSync(Box::new(
+                BaselineSyncChunk::RawZipEntryChunk {
+                    path: "xl/media/rollback.bin".to_string(),
+                    total_len: 60,
+                    offset: 30,
+                    bytes: Arc::from(vec![8u8; 30]),
+                },
+            )),
+        },
+    ]);
+    peer_rb.import_remote_delta(&mut wb_rb, &good_stream, 301).unwrap();
+    assert_eq!(
+        wb_rb
+            .unknown_parts
+            .raw_zip_entries
+            .get("xl/media/rollback.bin")
+            .map(|b| b.len()),
+        Some(60)
+    );
+
+    // 4. Mid-catch-up disconnect & reconnect recovery: client receives chunk 0 AND one live edit
+    //    from peer 1 (so its StateVector is non-empty!) before disconnecting, then reconnects.
+    let s0 = host_wb.sheets[0].id;
+    let r0 = host_wb.sheets[0].rows.id_at(0).unwrap();
+    let c0 = host_wb.sheets[0].cols.id_at(0).unwrap();
+    host.apply_local_mutation(
+        &mut host_wb,
+        LocalMutation::SetCell {
+            sheet: s0,
+            row: r0,
+            col: c0,
+            value: CrdtValue::number(99.0),
+            formula: None,
+        },
+        400,
+    );
+    let live_edit_delta = host.export_delta_since(&host.encode_state_vector()).unwrap();
+    let _ = live_edit_delta;
+    let all_deltas = host.export_deltas_since(&empty_sv, 6 * 1024).unwrap();
+    let mut wb_reconn = Workbook::empty();
+    let mut peer_reconn = CollabReplica::new(4);
+    // Receive ONLY the first delta (partial attachment) + the last delta (which has peer 1's live edit)
+    peer_reconn
+        .import_remote_delta(&mut wb_reconn, &all_deltas[0], 410)
+        .unwrap();
+    let partial_sv_before = peer_reconn.encode_state_vector();
+    // Simulate a live op making remote_sv non-empty while bootstrap_watermark is NOT yet covered:
+    let mut live_only_sv = StateVector::default();
+    live_only_sv.mark_seen(OpId::new(99, 1));
+    let reconnect_deltas = host
+        .export_deltas_since(&live_only_sv.encode(), 6 * 1024)
+        .unwrap();
+    let _ = partial_sv_before;
+    for d in &reconnect_deltas {
+        peer_reconn
+            .import_remote_delta(&mut wb_reconn, d, 420)
+            .unwrap();
+    }
+    assert_eq!(
+        wb_reconn
+            .unknown_parts
+            .raw_zip_entries
+            .get("xl/media/chunked_test.bin")
+            .map(|b| b.as_ref()),
+        Some(payload.as_slice()),
+        "reconnecting with non-empty StateVector before bootstrap completion must finish attachment sync"
+    );
+}

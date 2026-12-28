@@ -864,6 +864,10 @@ impl RoomState {
             }
         }
 
+        if calc.has_volatile_formulas() {
+            any_needs_eval = true;
+        }
+
         if any_needs_eval && !bound_fids.is_empty() {
             let _ = calc.recalculate_all(&mut export_wb);
             for (coord, saved_val) in pre_existing_cached {

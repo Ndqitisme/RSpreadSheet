@@ -9090,8 +9090,8 @@ test('status bar shows workbook-level outdated cached value indicator across all
 
     for (const [loc, expectedSub] of [
       ['vi-VN', '3 ô dùng giá trị cũ'],
-      ['en-US', '3 cached value(s)'],
-      ['zh-CN', '3 个单元格使用旧缓存值'],
+      ['en-US', '3 outdated cached value(s)'],
+      ['zh-CN', '3 个单元格使用过时缓存值'],
     ]) {
       el.setAttribute('locale', loc);
       el.updateStatusBar();
@@ -9452,7 +9452,7 @@ test('toolbar export XLSX preserves unsupportedContent until host confirms save 
   }
 });
 
-test('ATTACHMENTS_OMITTED (4002) shows localized banner in vi/en/zh-CN without disconnecting', async () => {
+test('ATTACHMENTS_OMITTED (4002) shows localized banner in vi/en/zh-CN without disconnecting, including before async whenReady resolves', async () => {
   const dom = installPhase2DomMock();
   try {
     for (const [locale, expectedFragment] of [
@@ -9461,6 +9461,12 @@ test('ATTACHMENTS_OMITTED (4002) shows localized banner in vi/en/zh-CN without d
       ['zh-CN', '过大的附件'],
     ]) {
       const el = dom.mountElement((host) => host.setAttribute('locale', locale));
+      let resolveReady = null;
+      const readyPromise = new Promise((resolve) => {
+        resolveReady = resolve;
+      });
+      // Simulate WasmBackendAdapter whose whenReady() resolves asynchronously AFTER SERVER_WELCOME + 4002 arrive.
+      el.backend.whenReady = () => readyPromise;
       let cbs = null;
       const fakeSession = {
         state: 'connected',
@@ -9474,7 +9480,12 @@ test('ATTACHMENTS_OMITTED (4002) shows localized banner in vi/en/zh-CN without d
         async disconnect() {},
       };
       el.attachCollabSession(fakeSession);
-      cbs.onWelcome?.(2, 0, new Uint8Array(0), [], 0);
+      cbs.onWelcome?.({
+        assignedPeerId: 2,
+        colorSlot: 0,
+        activePeers: [],
+        roomTimezoneOffsetMinutes: 0,
+      });
       cbs.onError({
         code: 4002,
         message: 'One or more oversized attachments were omitted from live sync; server saves still preserve them.',
@@ -9482,7 +9493,7 @@ test('ATTACHMENTS_OMITTED (4002) shows localized banner in vi/en/zh-CN without d
       });
 
       const banner = el.shadowRoot.querySelector('.rs-error-banner');
-      assert.equal(banner.hidden, false, `${locale}: error banner must be visible for 4002`);
+      assert.equal(banner.hidden, false, `${locale}: error banner must be visible for 4002 before whenReady settles`);
       assert.ok(
         banner.textContent.toLowerCase().includes(expectedFragment.toLowerCase()),
         `${locale}: expected '${expectedFragment}' in '${banner.textContent}'`,
@@ -9494,6 +9505,8 @@ test('ATTACHMENTS_OMITTED (4002) shows localized banner in vi/en/zh-CN without d
         );
       }
 
+      resolveReady?.();
+      await readyPromise;
       el.disconnectedCallback();
     }
   } finally {
@@ -9653,4 +9666,98 @@ test('WasmBackendAdapter.loadBytes re-fetches binding after xlsLoader reset and 
   assert.equal(staleConstructorCalled, false, 'loadBytes must refresh stale binding after await xlsLoader()');
   assert.equal(freedEngines, 1, 'loadBytes must free unadopted WorkbookEngine when recalculate() throws');
   backend.dispose();
+});
+
+test('stale cached formula hints separate unparseable internal formulas from external cache errors, non-version 1001 avoids mismatch text, reconnect syncs timezone, and rejected_deltas restore with actions', async () => {
+  const dom = installPhase2DomMock();
+  try {
+    const el = dom.mountElement((host) => host.setAttribute('locale', 'en-US'));
+    const origGetSnap = el.backend.getCellSnapshot.bind(el.backend);
+    let mode = 'unparseable';
+    el.backend.getCellSnapshot = (sheet, row, col) => {
+      const base = origGetSnap(sheet, row, col);
+      if (mode === 'unparseable') {
+        return { ...base, unparseableFormula: true, staleCachedFormula: true, staleExternalFormula: false };
+      }
+      if (mode === 'downstream') {
+        return { ...base, staleCachedFormula: true, staleExternalFormula: false };
+      }
+      return { ...base, staleExternalFormula: true, staleCachedFormula: true };
+    };
+
+    el.refreshFormulaBar({ row: 0, col: 0 });
+    const badge = el.shadowRoot.querySelector('.rs-formula-status-badge');
+    assert.equal(badge.dataset.kind, 'unparseable');
+    assert.equal(badge.textContent, el.controller.messages.unparseableFormulaHint);
+
+    mode = 'downstream';
+    el.refreshFormulaBar({ row: 0, col: 1 });
+    assert.equal(badge.dataset.kind, 'stale-cached');
+    assert.equal(badge.textContent, el.controller.messages.staleCachedFormulaHint);
+
+    mode = 'external';
+    el.refreshFormulaBar({ row: 0, col: 2 });
+    assert.equal(badge.dataset.kind, 'stale-external');
+    assert.equal(badge.textContent, el.controller.messages.staleExternalFormulaHint);
+    assert.ok(
+      el.controller.messages.staleCachedCellsBadge.toLowerCase().includes('outdated'),
+      'en-US staleCachedCellsBadge must include outdated',
+    );
+
+    // Non-version 1001 protocol error must NOT claim protocol version mismatch!
+    let cbs = null;
+    let storedRejected = 2;
+    let lastTz = null;
+    el.backend.setRoomTimezoneOffsetMinutes = (tz) => {
+      lastTz = tz;
+    };
+    const fakeSession = {
+      state: 'connected',
+      subscribe(callbacks) {
+        cbs = callbacks;
+        return () => {};
+      },
+      async connect() {},
+      async disconnect() {},
+      async sendDelta() {},
+      sendPresence() {},
+      async getRejectedCount() {
+        return storedRejected;
+      },
+      async discardRejectedDeltas() {
+        const n = storedRejected;
+        storedRejected = 0;
+        return n;
+      },
+      async requeueRejectedDeltas() {
+        return 0;
+      },
+    };
+    el.attachCollabSession(fakeSession);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(el.controller.unsyncedRejectedCount, 2, 'persisted rejected count must be restored on attach');
+
+    // Non-version 1001 error (e.g. Invalid roomId) must use syncFailed, not syncVersionMismatchUnknown.
+    cbs.onError({ code: 1001, message: 'Invalid roomId', retryable: false });
+    const banner = el.shadowRoot.querySelector('.rs-error-banner');
+    assert.equal(banner.hidden, false);
+    assert.ok(
+      !banner.textContent.toLowerCase().includes('protocol version'),
+      `non-version 1001 must not say protocol version mismatch: ${banner.textContent}`,
+    );
+
+    // Reconnect SERVER_WELCOME updates roomTimezoneOffsetMinutes even when already joined!
+    cbs.onWelcome({ assignedPeerId: 2, colorSlot: 0, activePeers: [], roomTimezoneOffsetMinutes: 420 });
+    cbs.onWelcome({ assignedPeerId: 2, colorSlot: 0, activePeers: [], roomTimezoneOffsetMinutes: -300 });
+    assert.equal(lastTz, -300, 'reconnect onWelcome must propagate updated roomTimezoneOffsetMinutes');
+
+    // Discarding rejected deltas via controller clears count back to 0.
+    const removed = await el.controller.discardRejectedCollabChanges();
+    assert.equal(removed, 2);
+    assert.equal(el.controller.unsyncedRejectedCount, 0);
+
+    el.disconnectedCallback();
+  } finally {
+    dom.restore();
+  }
 });

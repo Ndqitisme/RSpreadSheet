@@ -1788,6 +1788,7 @@ impl IpcRouter {
                         .map(|p| p.to_string_lossy().into_owned()),
                     seed_xlsx_path: Some(backing_xlsx.to_string_lossy().into_owned()),
                     started_unix_ms: rspreadsheet_server::unix_now_ms(),
+                    owner_pid: Some(std::process::id()),
                 };
                 let _ = self
                     .docs

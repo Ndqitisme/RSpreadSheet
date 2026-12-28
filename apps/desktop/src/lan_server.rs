@@ -22,7 +22,7 @@ use rspreadsheet_server::{
 use rspreadsheet_xlsx::DeferredFormula;
 use serde::{Deserialize, Serialize};
 
-use crate::document_manager::validate_persistent_app_dir;
+use crate::document_manager::{acquire_lan_session_lock, validate_persistent_app_dir};
 
 /// Pair of browser HTTP URL and binary `RSWS v1` WebSocket URL for a shared room.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -147,6 +147,7 @@ struct ActiveLanSession {
     xlsx_path: PathBuf,
     data_dir: PathBuf,
     qr_svg: String,
+    _session_lock: Option<std::fs::File>,
 }
 
 #[derive(Clone, Default)]
@@ -352,6 +353,7 @@ impl DesktopLanShare {
 
         std::fs::create_dir_all(&validated_data_dir)
             .map_err(|e| LanShareError::Server(format!("cannot create LAN WAL dir: {e}")))?;
+        let session_lock = acquire_lan_session_lock(&validated_data_dir);
 
         let (mut cfg, pin) = ServerConfig::with_generated_pin()
             .map_err(|e| LanShareError::Server(e.to_string()))?;
@@ -398,6 +400,7 @@ impl DesktopLanShare {
             xlsx_path: opts.xlsx_path.clone(),
             data_dir: session_data_dir.clone(),
             qr_svg,
+            _session_lock: session_lock,
         };
         let status = Self::build_session_status(&sess).await;
         {

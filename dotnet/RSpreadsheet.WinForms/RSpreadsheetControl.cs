@@ -67,6 +67,7 @@ public class RSpreadsheetControl : UserControl
     private int _activeSheetIndex;
     private bool _activeSheetIndexExplicitlySet;
     private string? _assetDirectory;
+    private string? _loadedFilePath;
     private TimeSpan _bridgeTimeout = RSpreadsheetBridgeProtocol.DefaultRequestTimeout;
     private int _maxTransferBytes = RSpreadsheetBridgeProtocol.DefaultMaxBufferBytes;
 
@@ -534,6 +535,7 @@ public class RSpreadsheetControl : UserControl
         RSpreadsheetBridgeProtocol.ValidateBufferSize(info.Length, _maxTransferBytes);
         byte[] bytes = await File.ReadAllBytesAsync(fullPath, cancellationToken);
         await LoadBytesAsync(bytes, info.Name, cancellationToken);
+        _loadedFilePath = fullPath;
     }
 
     /// <summary>
@@ -558,6 +560,7 @@ public class RSpreadsheetControl : UserControl
         CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
+        _loadedFilePath = null;
         RSpreadsheetBridgeProtocol.ValidateBufferSize(bytes.Length, _maxTransferBytes);
 
         await EnsureInitializedAsync(cancellationToken);
@@ -1795,9 +1798,16 @@ public class RSpreadsheetControl : UserControl
                 return;
             }
 
+            bool overwroteLoadedFile =
+                _loadedFilePath is not null &&
+                string.Equals(
+                    Path.GetFullPath(targetPath),
+                    Path.GetFullPath(_loadedFilePath),
+                    StringComparison.OrdinalIgnoreCase);
             bool shouldClearUnsupported =
                 string.Equals(args.Format, "xlsx", StringComparison.OrdinalIgnoreCase) &&
                 !args.SaveAs &&
+                overwroteLoadedFile &&
                 args.UnsupportedContent.HasUnsupported;
             byte[] bytesToWrite = args.Bytes;
 

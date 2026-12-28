@@ -296,26 +296,39 @@ fn chunk_decoder_rejects_oversized_or_out_of_bounds_chunk_headers() {
         "decoder must reject RawZipEntryChunk declaring total_len > MAX_CHUNKED_ATTACHMENT_BYTES"
     );
 
-    // Non-contiguous offset without initial chunk must be rejected cleanly by CollabReplica.
-    let gap_op = CrdtOp {
-        id: OpId::new(0, 1),
-        hlc: Hlc::ZERO,
-        payload: OpPayload::WorkbookBaselineSync(Box::new(
-            BaselineSyncChunk::RawZipEntryChunk {
-                path: "xl/custom/gap.bin".to_owned(),
-                total_len: 100,
-                offset: 50,
-                bytes: Arc::from(vec![1u8; 10]),
-            },
-        )),
-    };
-    let gap_encoded = encode_rsop_delta(&[gap_op]);
+    // Overlapping attachment chunks must be rejected cleanly by CollabReplica without corrupting state.
+    let overlap_encoded = encode_rsop_delta(&[
+        CrdtOp {
+            id: OpId::new(0, 1),
+            hlc: Hlc::ZERO,
+            payload: OpPayload::WorkbookBaselineSync(Box::new(
+                BaselineSyncChunk::RawZipEntryChunk {
+                    path: "xl/custom/overlap.bin".to_owned(),
+                    total_len: 100,
+                    offset: 0,
+                    bytes: Arc::from(vec![1u8; 60]),
+                },
+            )),
+        },
+        CrdtOp {
+            id: OpId::new(0, 1),
+            hlc: Hlc::ZERO,
+            payload: OpPayload::WorkbookBaselineSync(Box::new(
+                BaselineSyncChunk::RawZipEntryChunk {
+                    path: "xl/custom/overlap.bin".to_owned(),
+                    total_len: 100,
+                    offset: 50,
+                    bytes: Arc::from(vec![2u8; 20]),
+                },
+            )),
+        },
+    ]);
     let mut wb = Workbook::empty();
     let mut replica = CollabReplica::new(2);
     assert!(
         replica
-            .import_remote_delta(&mut wb, &gap_encoded, 1_798_500_000_000)
+            .import_remote_delta(&mut wb, &overlap_encoded, 1_798_500_000_000)
             .is_err(),
-        "replica must reject non-contiguous attachment chunk"
+        "replica must reject overlapping attachment chunk"
     );
 }

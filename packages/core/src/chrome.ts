@@ -182,6 +182,9 @@ export interface ChromeMessages {
   readonly syncFrameTooLarge: string;
   readonly syncMalformedRejected: string;
   readonly syncUnsyncedChip: string;
+  readonly syncUnsyncedStoredNotice: string;
+  readonly syncRetryRejected: string;
+  readonly syncDiscardRejected: string;
   readonly syncFailed: string;
   readonly syncVersionMismatchClient: string;
   readonly syncVersionMismatchServer: string;
@@ -210,7 +213,9 @@ export interface ChromeMessages {
   readonly invalidExternalLinkError: string;
   readonly externalFormulaPastedAsValuesNotice: string;
   readonly staleExternalFormulaHint: string;
+  readonly staleCachedFormulaHint: string;
   readonly staleCachedCellsBadge: string;
+  readonly staleCachedCellsTooltip: string;
   readonly unparseableFormulaHint: string;
   readonly unshiftedFormulaHint: string;
 }
@@ -366,6 +371,10 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
   syncMalformedRejected:
     'Máy chủ từ chối gói thay đổi cục bộ. Dữ liệu trên màn hình chưa được lưu lên phòng; lưu bản sao .xlsx trước khi kết nối lại.',
   syncUnsyncedChip: '{0} thay đổi chưa đồng bộ',
+  syncUnsyncedStoredNotice:
+    'Còn {0} thay đổi cục bộ từng bị máy chủ từ chối đang giữ riêng trên máy. Xuất bản sao .xlsx, thử gửi lại hoặc bỏ qua.',
+  syncRetryRejected: 'Gửi lại',
+  syncDiscardRejected: 'Bỏ thay đổi bị từ chối',
   syncFailed: 'Không đồng bộ được với phòng. Kiểm tra ngày giờ của máy, sau đó kết nối lại phiên.',
   syncVersionMismatchClient:
     'Phiên bản ứng dụng ({0}) cũ hơn máy chủ cộng tác ({1}). Tải lại trang hoặc cập nhật ứng dụng.',
@@ -414,7 +423,11 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
     'Đã dán giá trị cho {0} công thức tham chiếu tệp ngoài vì không thể chuyển liên kết tệp ngoài giữa hai bảng tính khác nhau.',
   staleExternalFormulaHint:
     'Giá trị cũ: thiếu bộ đệm tệp ngoài, công thức chưa tính lại',
+  staleCachedFormulaHint:
+    'Giá trị cũ: phụ thuộc công thức chưa hỗ trợ tính toán trực tiếp',
   staleCachedCellsBadge: '{0} ô dùng giá trị cũ',
+  staleCachedCellsTooltip:
+    'Một số ô đang hiển thị giá trị cũ do công thức chưa hỗ trợ hoặc thiếu bộ đệm tệp ngoài',
   unparseableFormulaHint:
     'Công thức giữ nguyên bản gốc (chưa hỗ trợ tính toán trực tiếp)',
   unshiftedFormulaHint:
@@ -572,6 +585,10 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
   syncMalformedRejected:
     'The server rejected a local change payload. On-screen edits are not saved to the room; export a local .xlsx copy before reconnecting.',
   syncUnsyncedChip: '{0} unsynced change(s)',
+  syncUnsyncedStoredNotice:
+    '{0} previously rejected local change(s) remain saved locally and unsynced. Export a .xlsx backup, retry sending, or discard.',
+  syncRetryRejected: 'Retry',
+  syncDiscardRejected: 'Discard rejected',
   syncFailed: 'Changes cannot be synchronized with the room. Check the date and time of this computer, then connect again.',
   syncVersionMismatchClient:
     'Client protocol version ({0}) is older than the collaboration server ({1}). Reload the page or update the application.',
@@ -619,8 +636,12 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
   externalFormulaPastedAsValuesNotice:
     'Pasted cached values for {0} external workbook formula(s) because external workbook links cannot be transferred across workbooks.',
   staleExternalFormulaHint:
-    'Cached value: external cache missing, formula not recalculated',
-  staleCachedCellsBadge: '{0} cached value(s)',
+    'Outdated cached value: external cache missing, formula not recalculated',
+  staleCachedFormulaHint:
+    'Outdated cached value: depends on an unsupported formula (not recalculated)',
+  staleCachedCellsBadge: '{0} outdated cached value(s)',
+  staleCachedCellsTooltip:
+    'Some cells display outdated cached values due to unsupported formulas or missing external workbook cache',
   unparseableFormulaHint:
     'Original formula preserved verbatim (not recalculated)',
   unshiftedFormulaHint:
@@ -778,6 +799,10 @@ export const ZH_CN_MESSAGES: ChromeMessages = Object.freeze({
   syncMalformedRejected:
     '服务器拒绝了本地更改数据包。屏幕上的修改尚未保存到房间；请在重新连接前导出本地 .xlsx 副本。',
   syncUnsyncedChip: '{0} 项更改未同步',
+  syncUnsyncedStoredNotice:
+    '有 {0} 项此前被服务器拒绝的本地更改保留在本地且尚未同步。请导出 .xlsx 副本、尝试重发或放弃。',
+  syncRetryRejected: '重试',
+  syncDiscardRejected: '放弃被拒更改',
   syncFailed: '无法与房间同步更改。请检查本机日期时间后重新连接。',
   syncVersionMismatchClient:
     '客户端协议版本（{0}）低于协作服务器（{1}）。请刷新页面或更新应用程序。',
@@ -825,8 +850,12 @@ export const ZH_CN_MESSAGES: ChromeMessages = Object.freeze({
   externalFormulaPastedAsValuesNotice:
     '已将 {0} 个外部工作簿公式按值粘贴，因为无法在不同工作簿之间转移外部链接。',
   staleExternalFormulaHint:
-    '保留旧缓存值：缺少外部缓存，未重新计算',
-  staleCachedCellsBadge: '{0} 个单元格使用旧缓存值',
+    '过时缓存值：缺少外部缓存，未重新计算',
+  staleCachedFormulaHint:
+    '过时缓存值：依赖暂不支持直接计算的公式，未重新计算',
+  staleCachedCellsBadge: '{0} 个单元格使用过时缓存值',
+  staleCachedCellsTooltip:
+    '部分单元格因公式暂不支持或缺少外部缓存而显示过时缓存值',
   unparseableFormulaHint:
     '已按原样保留公式（暂不支持直接计算）',
   unshiftedFormulaHint:

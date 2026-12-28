@@ -153,6 +153,12 @@ export interface SyncAdapterSession {
   subscribe(callbacks: SyncAdapterCallbacks): () => void;
   /** Tells the session what the workbook holds, so that a reconnect only asks for what is missing. */
   updateLocalStateVector?(stateVector: Uint8Array): void;
+  /** Returns the number of local edits quarantined after server rejection. */
+  getRejectedCount?(): Promise<number>;
+  /** Re-queues quarantined rejected edits for retry and returns how many were queued. */
+  requeueRejectedDeltas?(seqs?: readonly number[]): Promise<number>;
+  /** Explicitly discards quarantined rejected edits and returns how many were removed. */
+  discardRejectedDeltas?(seqs?: readonly number[]): Promise<number>;
   dispose?(): void | Promise<void>;
 }
 

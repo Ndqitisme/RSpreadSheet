@@ -253,7 +253,8 @@ fn unparseable_verbatim_and_downstream_cells_flag_stale_cached_value() {
     let mut eng = WorkbookEngine::load_bytes_native(&bytes, false).unwrap();
     eng.set_locale("en-US");
 
-    // Verbatim cell D1 keeps its cached 300, AND D1 + downstream E1 + 2-hop F1 MUST all report staleExternalFormula!
+    // Verbatim cell D1 keeps its cached 300, AND D1 + downstream E1 + 2-hop F1 MUST all report
+    // staleCachedFormula:true WITHOUT falsely claiming staleExternalFormula:true (no external links!).
     assert_eq!(eng.get_cell_display(0, 0, 3), "300");
     assert_eq!(eng.get_cell_display(0, 0, 4), "600");
     assert_eq!(eng.get_cell_display(0, 0, 5), "610");
@@ -264,19 +265,24 @@ fn unparseable_verbatim_and_downstream_cells_flag_stale_cached_value() {
     let f1_snap = eng.cell_snapshot(0, 0, 5);
     let g1_snap = eng.cell_snapshot(0, 0, 6);
     assert!(
-        d1_snap.contains("\"staleExternalFormula\":true"),
-        "verbatim cell D1 must report staleExternalFormula:true: {d1_snap}"
+        d1_snap.contains("\"unparseableFormula\":true")
+            && d1_snap.contains("\"staleCachedFormula\":true")
+            && !d1_snap.contains("\"staleExternalFormula\":true"),
+        "verbatim cell D1 must report unparseableFormula+staleCachedFormula without staleExternalFormula: {d1_snap}"
     );
     assert!(
-        e1_snap.contains("\"staleExternalFormula\":true"),
-        "downstream cell E1 (=D1*2) must report staleExternalFormula:true: {e1_snap}"
+        e1_snap.contains("\"staleCachedFormula\":true")
+            && !e1_snap.contains("\"staleExternalFormula\":true"),
+        "downstream cell E1 (=D1*2) must report staleCachedFormula without staleExternalFormula: {e1_snap}"
     );
     assert!(
-        f1_snap.contains("\"staleExternalFormula\":true"),
-        "2-hop downstream cell F1 (=E1+10) must report staleExternalFormula:true: {f1_snap}"
+        f1_snap.contains("\"staleCachedFormula\":true")
+            && !f1_snap.contains("\"staleExternalFormula\":true"),
+        "2-hop downstream cell F1 (=E1+10) must report staleCachedFormula without staleExternalFormula: {f1_snap}"
     );
     assert!(
-        !g1_snap.contains("\"staleExternalFormula\":true"),
+        !g1_snap.contains("\"staleCachedFormula\":true")
+            && !g1_snap.contains("\"staleExternalFormula\":true"),
         "unrelated normal formula G1 (=A1+5) must NOT be flagged stale: {g1_snap}"
     );
 
@@ -285,8 +291,8 @@ fn unparseable_verbatim_and_downstream_cells_flag_stale_cached_value() {
     assert_eq!(eng.get_cell_display(0, 0, 4), "1000");
     assert_eq!(eng.get_cell_display(0, 0, 5), "1010");
     assert_eq!(eng.stale_external_formula_count(), 0);
-    assert!(!eng.cell_snapshot(0, 0, 4).contains("\"staleExternalFormula\":true"));
-    assert!(!eng.cell_snapshot(0, 0, 5).contains("\"staleExternalFormula\":true"));
+    assert!(!eng.cell_snapshot(0, 0, 4).contains("\"staleCachedFormula\":true"));
+    assert!(!eng.cell_snapshot(0, 0, 5).contains("\"staleCachedFormula\":true"));
 }
 
 #[test]
