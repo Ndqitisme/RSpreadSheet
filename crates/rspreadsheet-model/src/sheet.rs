@@ -1,7 +1,6 @@
 //! Chunked sparse worksheet storage (`64` rows/chunk) with a **Dense Numeric Row** fast-path
 //! (`Vec<f64>` + 64-bit validity bitmask) for high-density numeric tables.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, RwLock};
 
@@ -11,6 +10,7 @@ use crate::features::{
     AutoFilterState, CellComment, ConditionalFormatRule, DataValidationRule, Hyperlink, MergeError,
     MergedRegion, PageSetup, TableDef,
 };
+use crate::hash::CoordHashMap;
 use crate::ids::{
     ColId, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, FormulaId, RowId, SheetId, StableRange, StyleId,
     VisualRect,
@@ -160,11 +160,12 @@ pub struct CellView {
     pub has_extra: bool,
 }
 
-/// Contiguous numeric row storage (`Vec<f64>` + 1-bit-per-column validity mask + shared `Arc<[ColId]>`).
+/// Contiguous numeric row storage (`Vec<f64>` + 1-bit-per-column validity mask + shared
+/// `Arc<[ColId]>` + Boyer-Moore majority [`StyleId`] + sorted per-offset style exceptions).
 ///
-/// Shares a single `Arc<[ColId]>` across thousands of rows with the same column span, cutting
-/// memory by 3–4x on numeric CSV/XLSX datasets while remaining 100% immune to concurrent CRDT
-/// column insertions/reordering!
+/// Shares a single `Arc<[ColId]>` across thousands of rows with the same column span and keeps
+/// styled numeric tables compact (~8–10 B/cell vs 32 B/cell in sparse storage) while remaining
+/// immune to concurrent CRDT column insertions and reordering.
 #[derive(Clone, PartialEq, Debug)]
 pub struct DenseNumericRow {
     start_visual_col: u32,
@@ -177,6 +178,26 @@ pub struct DenseNumericRow {
     values: Vec<f64>,
     valid_bits: Vec<u64>,
     valid_count: u32,
+    /// Majority [`StyleId`] shared by valid numeric cells on this row (Boyer-Moore vote).
+    default_style: StyleId,
+    /// Exceptions for valid offsets whose [`StyleId`] differs from `default_style`, sorted by offset.
+    other_styles: Box<[(u32, StyleId)]>,
+}
+
+fn boyer_moore_majority_style(styles: impl Iterator<Item = StyleId>) -> StyleId {
+    let mut candidate = StyleId::DEFAULT;
+    let mut lead = 0i32;
+    for s in styles {
+        if lead == 0 {
+            candidate = s;
+        }
+        if s == candidate {
+            lead += 1;
+        } else {
+            lead -= 1;
+        }
+    }
+    candidate
 }
 
 impl DenseNumericRow {
@@ -225,7 +246,31 @@ impl DenseNumericRow {
             values,
             valid_bits,
             valid_count: len as u32,
+            default_style: StyleId::DEFAULT,
+            other_styles: Box::default(),
         }
+    }
+
+    fn from_numbers_with_styles(
+        start_visual_col: u32,
+        cols_epoch: u64,
+        col_ids: Arc<[ColId]>,
+        numbers: &[f64],
+        styles: &[StyleId],
+    ) -> Self {
+        let mut row = Self::from_numbers(start_visual_col, cols_epoch, col_ids, numbers);
+        let len = numbers.len();
+        let style_at_i = |i: usize| styles.get(i).copied().unwrap_or(StyleId::DEFAULT);
+        let default_style = boyer_moore_majority_style((0..len).map(style_at_i));
+        let other_styles: Vec<(u32, StyleId)> = (0..len)
+            .filter_map(|i| {
+                let s = style_at_i(i);
+                (s != default_style).then_some((i as u32, s))
+            })
+            .collect();
+        row.default_style = default_style;
+        row.other_styles = other_styles.into_boxed_slice();
+        row
     }
 
     fn from_optional_numbers(
@@ -258,7 +303,38 @@ impl DenseNumericRow {
             values,
             valid_bits,
             valid_count,
+            default_style: StyleId::DEFAULT,
+            other_styles: Box::default(),
         }
+    }
+
+    fn from_optional_numbers_with_styles(
+        start_visual_col: u32,
+        cols_epoch: u64,
+        col_ids: Arc<[ColId]>,
+        numbers: &[Option<f64>],
+        styles: &[StyleId],
+    ) -> Self {
+        let mut row = Self::from_optional_numbers(start_visual_col, cols_epoch, col_ids, numbers);
+        let style_at_i = |i: usize| styles.get(i).copied().unwrap_or(StyleId::DEFAULT);
+        let default_style = boyer_moore_majority_style(
+            numbers
+                .iter()
+                .enumerate()
+                .filter_map(|(i, opt)| opt.map(|_| style_at_i(i))),
+        );
+        let other_styles: Vec<(u32, StyleId)> = numbers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, opt)| {
+                (*opt)?;
+                let s = style_at_i(i);
+                (s != default_style).then_some((i as u32, s))
+            })
+            .collect();
+        row.default_style = default_style;
+        row.other_styles = other_styles.into_boxed_slice();
+        row
     }
 
     #[inline]
@@ -291,6 +367,26 @@ impl DenseNumericRow {
         &self.col_ids
     }
 
+    /// Majority [`StyleId`] shared by valid numeric cells on this row.
+    #[inline]
+    pub fn default_style(&self) -> StyleId {
+        self.default_style
+    }
+
+    /// Sorted `(offset, StyleId)` exceptions for valid offsets differing from [`Self::default_style`].
+    #[inline]
+    pub fn other_styles(&self) -> &[(u32, StyleId)] {
+        &self.other_styles
+    }
+
+    /// Estimated per-row heap allocation in bytes (excluding the shared `Arc<[ColId]>`).
+    #[inline]
+    pub fn heap_bytes_estimate(&self) -> usize {
+        self.values.capacity() * std::mem::size_of::<f64>()
+            + self.valid_bits.capacity() * std::mem::size_of::<u64>()
+            + self.other_styles.len() * std::mem::size_of::<(u32, StyleId)>()
+    }
+
     /// Returns `Some(base)` when `col_ids[i].0 == base + i` for all `i`, enabling `O(1)`
     /// offset lookups with zero `HashMap` probes.
     #[inline]
@@ -304,6 +400,57 @@ impl DenseNumericRow {
             return false;
         }
         (self.valid_bits[offset / 64] & (1u64 << (offset % 64))) != 0
+    }
+
+    #[inline]
+    fn style_at_valid(&self, offset: usize) -> StyleId {
+        if self.other_styles.is_empty() {
+            return self.default_style;
+        }
+        match self
+            .other_styles
+            .binary_search_by_key(&(offset as u32), |&(at, _)| at)
+        {
+            Ok(idx) => self.other_styles[idx].1,
+            Err(_) => self.default_style,
+        }
+    }
+
+    /// Returns the [`StyleId`] of `offset` (`StyleId::DEFAULT` if `offset` is empty/out of range).
+    #[inline]
+    pub fn style_at(&self, offset: usize) -> StyleId {
+        if !self.is_valid_at(offset) {
+            return StyleId::DEFAULT;
+        }
+        self.style_at_valid(offset)
+    }
+
+    fn set_style_override_at(&mut self, offset: usize, style: StyleId) {
+        let key = offset as u32;
+        if style == self.default_style {
+            self.remove_style_override_at(offset);
+            return;
+        }
+        match self.other_styles.binary_search_by_key(&key, |&(at, _)| at) {
+            Ok(idx) => self.other_styles[idx].1 = style,
+            Err(idx) => {
+                let mut vec = std::mem::take(&mut self.other_styles).into_vec();
+                vec.insert(idx, (key, style));
+                self.other_styles = vec.into_boxed_slice();
+            }
+        }
+    }
+
+    fn remove_style_override_at(&mut self, offset: usize) {
+        if self.other_styles.is_empty() {
+            return;
+        }
+        let key = offset as u32;
+        if let Ok(idx) = self.other_styles.binary_search_by_key(&key, |&(at, _)| at) {
+            let mut vec = std::mem::take(&mut self.other_styles).into_vec();
+            vec.remove(idx);
+            self.other_styles = vec.into_boxed_slice();
+        }
     }
 
     #[inline]
@@ -337,35 +484,125 @@ impl DenseNumericRow {
         }
     }
 
-    /// Attempts an in-place `O(1)` update if `col` already lies inside this dense span.
-    fn try_set_in_place(
+    #[inline]
+    fn get_style(&self, col: ColId, cols: &AxisIndex<ColId>) -> StyleId {
+        let Some(off) = self.offset_of(col, cols) else {
+            return StyleId::DEFAULT;
+        };
+        self.style_at(off)
+    }
+
+    #[inline]
+    fn get_number_and_style(&self, col: ColId, cols: &AxisIndex<ColId>) -> Option<(f64, StyleId)> {
+        let off = self.offset_of(col, cols)?;
+        if self.is_valid_at(off) {
+            Some((self.values[off], self.style_at_valid(off)))
+        } else {
+            None
+        }
+    }
+
+    /// Updates value in place while preserving each cell's existing [`StyleId`].
+    ///
+    /// Returns `Err(())` when clearing a valid cell with a non-default style (must promote to
+    /// `SparseRow` so the empty cell retains its style) or when writing a number outside the span.
+    fn try_set_value_in_place(
         &mut self,
         col: ColId,
         cols: &AxisIndex<ColId>,
         val: Option<f64>,
     ) -> Result<(), ()> {
         let Some(off) = self.offset_of(col, cols) else {
-            return Err(());
+            // Out-of-span cells are already empty with default style.
+            return if val.is_none() { Ok(()) } else { Err(()) };
         };
-        let word = &mut self.valid_bits[off / 64];
+        let word_idx = off / 64;
         let mask = 1u64 << (off % 64);
-        let was_valid = (*word & mask) != 0;
+        let was_valid = (self.valid_bits[word_idx] & mask) != 0;
         match val {
             Some(n) => {
                 self.values[off] = n;
                 if !was_valid {
-                    *word |= mask;
+                    self.valid_bits[word_idx] |= mask;
                     self.valid_count += 1;
+                    if !self.default_style.is_default() {
+                        self.set_style_override_at(off, StyleId::DEFAULT);
+                    }
                 }
+                Ok(())
             }
             None => {
-                self.values[off] = 0.0;
-                if was_valid {
-                    *word &= !mask;
-                    self.valid_count -= 1;
+                if !was_valid {
+                    return Ok(());
                 }
+                if !self.style_at_valid(off).is_default() {
+                    // Clearing only value on a styled cell must preserve its non-default style.
+                    return Err(());
+                }
+                self.values[off] = 0.0;
+                self.valid_bits[word_idx] &= !mask;
+                self.valid_count -= 1;
+                self.remove_style_override_at(off);
+                Ok(())
             }
         }
+    }
+
+    /// Clears BOTH value and style at `col` in place without ever promoting to `SparseRow`.
+    fn clear_cell_in_place(&mut self, col: ColId, cols: &AxisIndex<ColId>) {
+        let Some(off) = self.offset_of(col, cols) else {
+            return;
+        };
+        let word = &mut self.valid_bits[off / 64];
+        let mask = 1u64 << (off % 64);
+        if (*word & mask) != 0 {
+            self.values[off] = 0.0;
+            *word &= !mask;
+            self.valid_count -= 1;
+            self.remove_style_override_at(off);
+        }
+    }
+
+    /// Updates [`StyleId`] in place for a valid numeric cell (or no-ops when assigning
+    /// `StyleId::DEFAULT` to an empty cell). Promotes only when styling an empty cell.
+    fn try_set_style_in_place(
+        &mut self,
+        col: ColId,
+        cols: &AxisIndex<ColId>,
+        style: StyleId,
+    ) -> Result<(), ()> {
+        let Some(off) = self.offset_of(col, cols) else {
+            return if style.is_default() { Ok(()) } else { Err(()) };
+        };
+        if self.is_valid_at(off) {
+            self.set_style_override_at(off, style);
+            Ok(())
+        } else if style.is_default() {
+            Ok(())
+        } else {
+            Err(())
+        }
+    }
+
+    /// Atomically updates both numeric value and [`StyleId`] inside the dense span.
+    fn try_set_number_and_style_in_place(
+        &mut self,
+        col: ColId,
+        cols: &AxisIndex<ColId>,
+        val: f64,
+        style: StyleId,
+    ) -> Result<(), ()> {
+        let Some(off) = self.offset_of(col, cols) else {
+            return Err(());
+        };
+        self.values[off] = val;
+        let word = &mut self.valid_bits[off / 64];
+        let mask = 1u64 << (off % 64);
+        if (*word & mask) == 0 {
+            *word |= mask;
+            self.valid_count += 1;
+        }
+        self.set_style_override_at(off, style);
         Ok(())
     }
 
@@ -375,7 +612,11 @@ impl DenseNumericRow {
             if self.is_valid_at(i) {
                 cells.push((
                     col_id,
-                    CompactCell::new(CellValue::Number(self.values[i]), None, StyleId::DEFAULT),
+                    CompactCell::new(
+                        CellValue::Number(self.values[i]),
+                        None,
+                        self.style_at_valid(i),
+                    ),
                 ));
             }
         }
@@ -512,7 +753,7 @@ impl fmt::Debug for ActiveMergesCacheSlot {
 pub struct RowView<'a> {
     storage: Option<&'a RowStorage>,
     cols: &'a AxisIndex<ColId>,
-    extras: &'a HashMap<(RowId, ColId), CellExtra>,
+    extras: &'a CoordHashMap<(RowId, ColId), CellExtra>,
     row: RowId,
     row_has_extras: bool,
 }
@@ -529,13 +770,20 @@ impl<'a> RowView<'a> {
                 style: StyleId::DEFAULT,
                 has_extra,
             },
-            Some(RowStorage::DenseNumeric(dense)) => CellView {
-                value: dense
-                    .get_number(col, self.cols)
-                    .map_or(CellValue::Empty, CellValue::Number),
-                formula: None,
-                style: StyleId::DEFAULT,
-                has_extra,
+            Some(RowStorage::DenseNumeric(dense)) => match dense.get_number_and_style(col, self.cols)
+            {
+                Some((n, style)) => CellView {
+                    value: CellValue::Number(n),
+                    formula: None,
+                    style,
+                    has_extra,
+                },
+                None => CellView {
+                    value: CellValue::Empty,
+                    formula: None,
+                    style: StyleId::DEFAULT,
+                    has_extra,
+                },
             },
             Some(RowStorage::Sparse(sparse)) => match sparse.get(col) {
                 Some(c) => CellView {
@@ -619,12 +867,12 @@ pub struct SheetStore {
     /// Preserved raw XML bytes of worksheet `<extLst>` for lossless `.xlsx` round-trip.
     pub raw_ext_lst: Option<Vec<u8>>,
 
-    row_slots: HashMap<RowId, u32>,
+    row_slots: CoordHashMap<RowId, u32>,
     free_slots: Vec<u32>,
     next_slot: u32,
     chunks: Vec<Option<Box<RowChunk>>>,
-    extras: HashMap<(RowId, ColId), CellExtra>,
-    extra_cols_by_row: HashMap<RowId, Vec<ColId>>,
+    extras: CoordHashMap<(RowId, ColId), CellExtra>,
+    extra_cols_by_row: CoordHashMap<RowId, Vec<ColId>>,
     cached_col_span: Option<(u32, u64, Arc<[ColId]>)>,
     active_merges_cache: ActiveMergesCacheSlot,
     formula_clear_epoch: u64,
@@ -686,12 +934,12 @@ impl SheetStore {
             drawings: Vec::new(),
             page_setup: PageSetup::default(),
             raw_ext_lst: None,
-            row_slots: HashMap::new(),
+            row_slots: CoordHashMap::default(),
             free_slots: Vec::new(),
             next_slot: 0,
             chunks: Vec::new(),
-            extras: HashMap::new(),
-            extra_cols_by_row: HashMap::new(),
+            extras: CoordHashMap::default(),
+            extra_cols_by_row: CoordHashMap::default(),
             cached_col_span: None,
             active_merges_cache: ActiveMergesCacheSlot::default(),
             formula_clear_epoch: 1,
@@ -1011,6 +1259,83 @@ impl SheetStore {
         Ok(())
     }
 
+    /// Fallible bulk loader storing contiguous styled numeric values in a [`DenseNumericRow`]
+    /// using Boyer-Moore majority style compression (`default_style` + sorted `other_styles`).
+    pub fn try_bulk_load_row_numbers_with_styles(
+        &mut self,
+        row: RowId,
+        start_visual_col: u32,
+        values: &[f64],
+        styles: &[StyleId],
+    ) -> Result<(), GridBoundsError> {
+        if values.is_empty() {
+            self.release_row_slot(row);
+            return Ok(());
+        }
+        let col_ids = self.shared_col_span(start_visual_col, values.len())?;
+        if values.iter().all(|v| v.is_finite()) {
+            let epoch = self.cols.layout_epoch();
+            let dense = DenseNumericRow::from_numbers_with_styles(
+                start_visual_col,
+                epoch,
+                col_ids,
+                values,
+                styles,
+            );
+            self.write_row_storage(row, RowStorage::DenseNumeric(dense));
+        } else {
+            let mut cells = Vec::with_capacity(values.len());
+            for (i, (&cid, &v)) in col_ids.iter().zip(values.iter()).enumerate() {
+                let st = styles.get(i).copied().unwrap_or(StyleId::DEFAULT);
+                cells.push((cid, CompactCell::new(CellValue::from_f64(v), None, st)));
+            }
+            cells.sort_unstable_by_key(|(cid, _)| *cid);
+            self.write_row_storage(row, RowStorage::Sparse(SparseRow { cells }));
+        }
+        Ok(())
+    }
+
+    /// Fallible bulk loader for styled numeric rows with blank gaps (`None`), backed by a
+    /// [`DenseNumericRow`] validity bitmask and Boyer-Moore majority style compression.
+    pub fn try_bulk_load_row_optional_numbers_with_styles(
+        &mut self,
+        row: RowId,
+        start_visual_col: u32,
+        values: &[Option<f64>],
+        styles: &[StyleId],
+    ) -> Result<(), GridBoundsError> {
+        if values.iter().all(Option::is_none) {
+            self.release_row_slot(row);
+            return Ok(());
+        }
+        let col_ids = self.shared_col_span(start_visual_col, values.len())?;
+        if values
+            .iter()
+            .all(|opt| opt.map_or(true, |v| v.is_finite()))
+        {
+            let epoch = self.cols.layout_epoch();
+            let dense = DenseNumericRow::from_optional_numbers_with_styles(
+                start_visual_col,
+                epoch,
+                col_ids,
+                values,
+                styles,
+            );
+            self.write_row_storage(row, RowStorage::DenseNumeric(dense));
+        } else {
+            let mut cells = Vec::new();
+            for (i, (&cid, &opt_v)) in col_ids.iter().zip(values.iter()).enumerate() {
+                if let Some(v) = opt_v {
+                    let st = styles.get(i).copied().unwrap_or(StyleId::DEFAULT);
+                    cells.push((cid, CompactCell::new(CellValue::from_f64(v), None, st)));
+                }
+            }
+            cells.sort_unstable_by_key(|(cid, _)| *cid);
+            self.write_row_storage(row, RowStorage::Sparse(SparseRow { cells }));
+        }
+        Ok(())
+    }
+
     /// Fast-path bulk loader for numeric rows that contain blank gaps (`None`), backed by the
     /// [`DenseNumericRow`] 64-bit validity bitmask. Clamps columns extending past [`EXCEL_MAX_COLS`].
     pub fn bulk_load_row_optional_numbers(
@@ -1193,6 +1518,7 @@ impl SheetStore {
     /// Reads the [`StyleId`] of `(row, col)` (defaults to [`StyleId::DEFAULT`]).
     pub fn get_style(&self, row: RowId, col: ColId) -> StyleId {
         match self.row_storage(row) {
+            Some(RowStorage::DenseNumeric(dense)) => dense.get_style(col, &self.cols),
             Some(RowStorage::Sparse(sparse)) => {
                 sparse.get(col).map_or(StyleId::DEFAULT, |c| c.style)
             }
@@ -1231,14 +1557,22 @@ impl SheetStore {
                 style: StyleId::DEFAULT,
                 has_extra,
             },
-            Some(RowStorage::DenseNumeric(dense)) => CellView {
-                value: dense
-                    .get_number(col, &self.cols)
-                    .map_or(CellValue::Empty, CellValue::Number),
-                formula: None,
-                style: StyleId::DEFAULT,
-                has_extra,
-            },
+            Some(RowStorage::DenseNumeric(dense)) => {
+                match dense.get_number_and_style(col, &self.cols) {
+                    Some((n, style)) => CellView {
+                        value: CellValue::Number(n),
+                        formula: None,
+                        style,
+                        has_extra,
+                    },
+                    None => CellView {
+                        value: CellValue::Empty,
+                        formula: None,
+                        style: StyleId::DEFAULT,
+                        has_extra,
+                    },
+                }
+            }
             Some(RowStorage::Sparse(sparse)) => match sparse.get(col) {
                 Some(c) => CellView {
                     value: c.value.clone(),
@@ -1318,17 +1652,17 @@ impl SheetStore {
                 if let RowStorage::DenseNumeric(ref mut dense) = chunk.rows[in_chunk] {
                     match &value {
                         CellValue::Empty => {
-                            if dense.try_set_in_place(col, &self.cols, None).is_ok()
-                                && dense.is_empty()
-                            {
-                                self.release_row_slot(row);
+                            if dense.try_set_value_in_place(col, &self.cols, None).is_ok() {
+                                if dense.is_empty() {
+                                    self.release_row_slot(row);
+                                }
+                                return;
                             }
-                            // Out-of-span cells on a DenseNumericRow are already empty with default
-                            // style and no formula — never promote DenseNumericRow to SparseRow!
-                            return;
                         }
                         CellValue::Number(n)
-                            if dense.try_set_in_place(col, &self.cols, Some(*n)).is_ok() =>
+                            if dense
+                                .try_set_value_in_place(col, &self.cols, Some(*n))
+                                .is_ok() =>
                         {
                             return;
                         }
@@ -1392,7 +1726,17 @@ impl SheetStore {
 
     /// Sets the [`StyleId`] of `(row, col)`.
     pub fn set_style(&mut self, row: RowId, col: ColId, style: StyleId) {
-        if style.is_default() && !matches!(self.row_storage(row), Some(RowStorage::Sparse(_))) {
+        if let Some(&slot) = self.row_slots.get(&row) {
+            let chunk_idx = slot as usize / CHUNK_ROWS;
+            let in_chunk = slot as usize % CHUNK_ROWS;
+            if let Some(Some(chunk)) = self.chunks.get_mut(chunk_idx) {
+                if let RowStorage::DenseNumeric(ref mut dense) = chunk.rows[in_chunk] {
+                    if dense.try_set_style_in_place(col, &self.cols, style).is_ok() {
+                        return;
+                    }
+                }
+            }
+        } else if style.is_default() {
             return;
         }
         self.mutate_sparse_row(row, |sparse| {
@@ -1412,12 +1756,35 @@ impl SheetStore {
         style: StyleId,
     ) {
         let value = value.normalized();
-        if formula.is_none()
-            && style.is_default()
-            && !matches!(self.row_storage(row), Some(RowStorage::Sparse(_)))
-        {
-            self.set_value(row, col, value);
-            return;
+        if formula.is_none() {
+            if let Some(&slot) = self.row_slots.get(&row) {
+                let chunk_idx = slot as usize / CHUNK_ROWS;
+                let in_chunk = slot as usize % CHUNK_ROWS;
+                if let Some(Some(chunk)) = self.chunks.get_mut(chunk_idx) {
+                    if let RowStorage::DenseNumeric(ref mut dense) = chunk.rows[in_chunk] {
+                        match &value {
+                            CellValue::Empty if style.is_default() => {
+                                dense.clear_cell_in_place(col, &self.cols);
+                                if dense.is_empty() {
+                                    self.release_row_slot(row);
+                                }
+                                return;
+                            }
+                            CellValue::Number(n)
+                                if dense
+                                    .try_set_number_and_style_in_place(col, &self.cols, *n, style)
+                                    .is_ok() =>
+                            {
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            } else if style.is_default() {
+                self.set_value(row, col, value);
+                return;
+            }
         }
         if value.is_empty() && formula.is_none() && style.is_default() {
             let mut cleared_existing = false;
@@ -1488,9 +1855,18 @@ impl SheetStore {
     /// Clears value, formula, style, and all rich attachments on `(row, col)`.
     pub fn clear_cell(&mut self, row: RowId, col: ColId) {
         self.remove_extra_entry(row, col);
-        if self.is_row_dense_numeric(row) {
-            self.set_value(row, col, CellValue::Empty);
-            return;
+        if let Some(&slot) = self.row_slots.get(&row) {
+            let chunk_idx = slot as usize / CHUNK_ROWS;
+            let in_chunk = slot as usize % CHUNK_ROWS;
+            if let Some(Some(chunk)) = self.chunks.get_mut(chunk_idx) {
+                if let RowStorage::DenseNumeric(ref mut dense) = chunk.rows[in_chunk] {
+                    dense.clear_cell_in_place(col, &self.cols);
+                    if dense.is_empty() {
+                        self.release_row_slot(row);
+                    }
+                    return;
+                }
+            }
         }
         if self.row_storage(row).is_some() {
             let mut cleared_existing = false;
@@ -2301,7 +2677,7 @@ impl SheetStore {
                                 CellView {
                                     value: CellValue::Number(dense.values[off]),
                                     formula: None,
-                                    style: StyleId::DEFAULT,
+                                    style: dense.style_at_valid(off),
                                     has_extra: false,
                                 },
                             );
@@ -2334,7 +2710,7 @@ impl SheetStore {
                             CellView {
                                 value: CellValue::Number(dense.values[off]),
                                 formula: None,
-                                style: StyleId::DEFAULT,
+                                style: dense.style_at_valid(off),
                                 has_extra: false,
                             },
                         );
@@ -2344,9 +2720,9 @@ impl SheetStore {
 
                 for v_col in c_start..=c_end {
                     let cid = col_slice[v_col as usize];
-                    let num_opt = dense.get_number(cid, &self.cols);
+                    let num_style_opt = dense.get_number_and_style(cid, &self.cols);
                     let has_extra = row_has_extras && self.extras.contains_key(&(rid, cid));
-                    if let Some(n) = num_opt {
+                    if let Some((n, style)) = num_style_opt {
                         f(
                             v_row,
                             v_col,
@@ -2355,7 +2731,7 @@ impl SheetStore {
                             CellView {
                                 value: CellValue::Number(n),
                                 formula: None,
-                                style: StyleId::DEFAULT,
+                                style,
                                 has_extra,
                             },
                         );
@@ -2463,7 +2839,7 @@ impl SheetStore {
                                 CellView {
                                     value: CellValue::Number(dense.values()[i]),
                                     formula: None,
-                                    style: StyleId::DEFAULT,
+                                    style: dense.style_at_valid(i),
                                     has_extra: row_has_extras
                                         && self.extras.contains_key(&(row, cid)),
                                 },
@@ -2557,7 +2933,7 @@ impl SheetStore {
                                     CellView {
                                         value: CellValue::Number(dense.values()[i]),
                                         formula: None,
-                                        style: StyleId::DEFAULT,
+                                        style: dense.style_at_valid(i),
                                         has_extra: row_has_extras
                                             && self.extras.contains_key(&(rid, cid)),
                                     },

@@ -13,8 +13,9 @@ use rspreadsheet_locale::{
     round_15_significant, ymdhms_to_serial,
 };
 use rspreadsheet_model::{
-    CellCoord, CellError, CellValue, CellView, ColId, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, FormulaId,
-    RowId, SheetId, SheetStore, StringInterner, StyleId, VisualRect, Workbook,
+    CellCoord, CellError, CellValue, CellView, ColId, CoordHashMap, CoordHashSet, EXCEL_MAX_COLS,
+    EXCEL_MAX_ROWS, FormulaId, RowId, SheetId, SheetStore, StringInterner, StyleId, VisualRect,
+    Workbook,
 };
 
 use crate::ast::{
@@ -55,17 +56,17 @@ pub struct AreaScanFlags {
 #[derive(Default)]
 pub(crate) struct SheetOverlayBucket {
     pub(crate) bbox: Option<VisualRect>,
-    pub(crate) by_col: HashMap<u32, Vec<(u32, CellCoord)>>,
-    pub(crate) seen_coords: HashSet<CellCoord>,
+    pub(crate) by_col: CoordHashMap<u32, Vec<(u32, CellCoord)>>,
+    pub(crate) seen_coords: CoordHashSet<CellCoord>,
 }
 
 /// Per-recalc-pass spatial index of `overlay_values` + per-column/per-row write generations so
 /// `area_scan_flags`, overlay iteration, and lookup/criteria caches run in `O(1)` when untouched.
 #[derive(Default)]
 pub(crate) struct OverlaySheetIndex {
-    pub(crate) sheets: HashMap<SheetId, SheetOverlayBucket>,
-    pub(crate) col_gen: HashMap<(SheetId, u32), u64>,
-    pub(crate) row_gen: HashMap<(SheetId, u32), u64>,
+    pub(crate) sheets: CoordHashMap<SheetId, SheetOverlayBucket>,
+    pub(crate) col_gen: CoordHashMap<(SheetId, u32), u64>,
+    pub(crate) row_gen: CoordHashMap<(SheetId, u32), u64>,
     pub(crate) next_gen: u64,
 }
 
@@ -131,9 +132,9 @@ pub(crate) struct CachedLookupIndex {
 pub(crate) struct CachedCriteriaIndex {
     pub(crate) write_gen: u64,
     pub(crate) text_offsets: HashMap<String, Arc<Vec<u32>>>,
-    pub(crate) num_offsets: HashMap<u64, Arc<Vec<u32>>>,
+    pub(crate) num_offsets: CoordHashMap<u64, Arc<Vec<u32>>>,
     pub(crate) bool_offsets: [Arc<Vec<u32>>; 2],
-    pub(crate) err_offsets: HashMap<CellError, Arc<Vec<u32>>>,
+    pub(crate) err_offsets: CoordHashMap<CellError, Arc<Vec<u32>>>,
     pub(crate) has_formula_or_spill: bool,
 }
 
@@ -141,8 +142,8 @@ pub(crate) struct CachedCriteriaIndex {
 /// dropped when the pass ends, and per-axis invalidated if any formula writes into a cached axis).
 #[derive(Default)]
 pub(crate) struct RecalcPassCaches {
-    pub(crate) lookup_exact: HashMap<(SheetId, VisualRect, bool), CachedLookupIndex>,
-    pub(crate) criteria_exact: HashMap<(SheetId, VisualRect, bool), CachedCriteriaIndex>,
+    pub(crate) lookup_exact: CoordHashMap<(SheetId, VisualRect, bool), CachedLookupIndex>,
+    pub(crate) criteria_exact: CoordHashMap<(SheetId, VisualRect, bool), CachedCriteriaIndex>,
 }
 
 struct DeferredAstCall {
@@ -341,7 +342,7 @@ impl<'b> EvalVm<'b> {
 #[derive(Default)]
 pub(crate) struct ReadFormulaTracker {
     pub(crate) vec: Vec<CellCoord>,
-    set: HashSet<CellCoord>,
+    set: CoordHashSet<CellCoord>,
 }
 
 impl ReadFormulaTracker {
@@ -758,7 +759,7 @@ impl<'a> EvalSession<'a> {
         } else {
             // Overlay intersects `key_rect`: collect `(idx, EvalScalar)` overrides cleanly so empty
             // tracking and duplicate ordering stay 100% exact.
-            let mut overrides: HashMap<usize, EvalScalar> = HashMap::new();
+            let mut overrides: CoordHashMap<usize, EvalScalar> = CoordHashMap::default();
             self.for_each_overlay_in_rect(sid, sheet, key_rect, |_coord, vr, vc, ov| {
                 let idx = if is_vertical {
                     (vr - key_rect.top_row) as usize
@@ -771,7 +772,7 @@ impl<'a> EvalSession<'a> {
                 has_formula_or_spill = true;
             }
             let mut visited: Vec<(usize, EvalScalar)> = Vec::new();
-            let mut seen_idx: HashSet<usize> = HashSet::new();
+            let mut seen_idx: CoordHashSet<usize> = CoordHashSet::default();
             let mut cycle_hit = None;
             self.for_each_sheet_cell_in_rect(sheet, key_rect, |vr, vc, rid, cid, view| {
                 if !has_formula_or_spill {
@@ -973,9 +974,9 @@ impl<'a> EvalSession<'a> {
         let has_spills = self.graph.has_any_spills();
 
         let mut text_map: HashMap<String, Vec<u32>> = HashMap::new();
-        let mut num_map: HashMap<u64, Vec<u32>> = HashMap::new();
+        let mut num_map: CoordHashMap<u64, Vec<u32>> = CoordHashMap::default();
         let mut bool_vecs: [Vec<u32>; 2] = [Vec::new(), Vec::new()];
-        let mut err_map: HashMap<CellError, Vec<u32>> = HashMap::new();
+        let mut err_map: CoordHashMap<CellError, Vec<u32>> = CoordHashMap::default();
         let mut has_formula_or_spill = false;
         if self.graph.has_any_circular_spills() {
             self.graph
@@ -1032,7 +1033,7 @@ impl<'a> EvalSession<'a> {
                 push_cell(off, sc);
             });
         } else {
-            let mut overrides: HashMap<u32, EvalScalar> = HashMap::new();
+            let mut overrides: CoordHashMap<u32, EvalScalar> = CoordHashMap::default();
             self.for_each_overlay_in_rect(sid, sheet, rect, |_coord, vr, vc, ov| {
                 let off = if is_vertical {
                     vr - rect.top_row
@@ -1045,7 +1046,7 @@ impl<'a> EvalSession<'a> {
                 has_formula_or_spill = true;
             }
             let mut items: Vec<(u32, EvalScalar)> = Vec::new();
-            let mut seen: HashSet<u32> = HashSet::new();
+            let mut seen: CoordHashSet<u32> = CoordHashSet::default();
             let mut cycle_hit = None;
             self.for_each_sheet_cell_in_rect(sheet, rect, |vr, vc, rid, cid, view| {
                 if !has_formula_or_spill {
@@ -1278,7 +1279,7 @@ impl<'a> EvalSession<'a> {
                                     CellView {
                                         value: CellValue::Number(dense.values()[off]),
                                         formula: None,
-                                        style: StyleId::DEFAULT,
+                                        style: dense.style_at(off),
                                         has_extra: false,
                                     },
                                 );

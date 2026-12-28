@@ -8,6 +8,7 @@ pub mod axis;
 pub mod drawing;
 pub mod features;
 pub mod formula_refs;
+pub mod hash;
 pub mod ids;
 pub mod intern;
 pub mod sheet;
@@ -35,6 +36,7 @@ pub use features::{
     TotalsRowFunction, ValidationErrorStyle,
     resolve_stable_range, rule_base_cell,
 };
+pub use hash::{CoordBuildHasher, CoordHashMap, CoordHashSet, CoordHasher};
 pub use ids::{
     CellCoord, ColId, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, FormulaId, MAX_PEER_ID, MAX_SEQ, RowId,
     SEQ_BITS, SheetId, StableAxisId, StableRange, StringId, StyleId, VisualRect,
