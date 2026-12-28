@@ -33,8 +33,9 @@ pub use features::{
     DataValidationRule, DxfStyle, HeaderFooterSetup, Hyperlink, IconSetKind, MergeError,
     MergedRegion, PageMargins, PageOrder, PageOrientation, PageSetup, PaperSize, RuleId, SortOrder,
     SortSpec, TableColumnDef, TableDef, TableStyleInfo, TextOperator, TimePeriod,
-    TotalsRowFunction, ValidationErrorStyle,
-    resolve_stable_range, rule_base_cell,
+    TotalsRowFunction, ValidationErrorStyle, allocate_unique_table_name, dedupe_table_col_name,
+    resolve_stable_range, resolve_table_column_names, rewrite_table_name_in_formula,
+    rule_base_cell, table_col_needs_inner_brackets_after_at,
 };
 pub use ids::{
     CellCoord, ColId, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, FormulaId, MAX_PEER_ID, MAX_SEQ, RowId,

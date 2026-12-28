@@ -859,3 +859,255 @@ impl Default for PageSetup {
         }
     }
 }
+
+/// Returns `desired` if it does not collide case-insensitively with any name in `reserved`,
+/// otherwise appends the smallest numeric suffix `2, 3, ...` that is unique.
+pub fn dedupe_table_col_name(desired: &str, reserved: &[String]) -> String {
+    if !reserved
+        .iter()
+        .any(|existing| crate::workbook::excel_names_eq_ignore_case(existing, desired))
+    {
+        return desired.to_string();
+    }
+    let mut suffix = 2u32;
+    loop {
+        let cand = format!("{desired}{suffix}");
+        if !reserved
+            .iter()
+            .any(|existing| crate::workbook::excel_names_eq_ignore_case(existing, &cand))
+        {
+            return cand;
+        }
+        suffix = suffix.saturating_add(1);
+    }
+}
+
+/// Allocates a globally unique table name (case-insensitive) derived from `base` and
+/// `preferred_id`, appending `used_names_lower` so subsequent allocations in the same batch stay
+/// collision-free.
+pub fn allocate_unique_table_name(
+    base: &str,
+    preferred_id: u32,
+    used_names_lower: &mut Vec<String>,
+) -> String {
+    let mut suffix = preferred_id.max(1);
+    loop {
+        let candidate = format!("{base}_{suffix}");
+        let lower = candidate.to_ascii_lowercase();
+        if !used_names_lower.iter().any(|u| u == &lower) {
+            used_names_lower.push(lower);
+            return candidate;
+        }
+        suffix = suffix.saturating_add(1);
+    }
+}
+
+/// Returns `true` when an Excel table column name must be wrapped in inner brackets inside an `@`
+/// structured reference (`[@[Col Name]]` rather than `[@ColName]`).
+///
+/// Uses an allowlist matching Excel's unbracketed identifier syntax: non-empty, starting with an
+/// alphabetic character or `_`, and containing only alphanumeric characters, `_`, or `.`.
+pub fn table_col_needs_inner_brackets_after_at(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return true;
+    };
+    if !(first.is_alphabetic() || first == '_') {
+        return true;
+    }
+    chars.any(|ch| !(ch.is_alphanumeric() || matches!(ch, '_' | '.')))
+}
+
+/// Resolves the canonical, globally unique column names for every live visual column inside
+/// `table_rect` using a deterministic two-pass strategy:
+/// 1. Columns whose live header cell text is unchanged (or blank) relative to their stored
+///    `TableColumnDef::name` reserve their original names first.
+/// 2. Renamed or newly inserted columns take their live header text if unique, otherwise receive
+///    the lowest numeric suffix (`Name2`, `Name3`, ...) so worksheet header cells, `table*.xml`
+///    `<tableColumn name="..."/>`, and structured formula references remain 100% consistent.
+pub fn resolve_table_column_names(
+    wb: &crate::Workbook,
+    sheet: &crate::SheetStore,
+    table: &TableDef,
+    table_rect: VisualRect,
+    format_num: impl Fn(f64) -> String,
+) -> Vec<(u32, ColId, String)> {
+    struct Slot {
+        vc: u32,
+        cid: ColId,
+        orig_name: Option<String>,
+        live_hdr: Option<String>,
+    }
+
+    let col_span = table_rect
+        .right_col
+        .saturating_sub(table_rect.left_col)
+        .saturating_add(1) as usize;
+    let mut slots: Vec<Slot> = Vec::with_capacity(col_span);
+    for vc in table_rect.left_col..=table_rect.right_col {
+        let Some(cid) = sheet.cols.id_at(vc) else {
+            continue;
+        };
+        let orig_name = table
+            .columns
+            .iter()
+            .find(|c| c.col == cid)
+            .map(|c| c.name.clone());
+        let live_hdr = if table.header_row_count > 0 {
+            match sheet.get_value_at(table_rect.top_row, vc) {
+                crate::CellValue::Text(sid) => {
+                    let s = wb.strings.get(sid).trim();
+                    if s.is_empty() {
+                        None
+                    } else {
+                        Some(s.to_string())
+                    }
+                }
+                crate::CellValue::Number(n) if n.is_finite() => Some(format_num(n)),
+                crate::CellValue::Bool(b) => Some(if b { "TRUE" } else { "FALSE" }.to_string()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        slots.push(Slot {
+            vc,
+            cid,
+            orig_name,
+            live_hdr,
+        });
+    }
+
+    let mut reserved: Vec<String> = Vec::with_capacity(slots.len());
+    let mut resolved: Vec<Option<String>> = vec![None; slots.len()];
+
+    // Pass 1: reserve unchanged original columns (or original columns with cleared header cells).
+    for (idx, slot) in slots.iter().enumerate() {
+        if let Some(ref orig) = slot.orig_name {
+            let unchanged = match slot.live_hdr.as_deref() {
+                None => true,
+                Some(live) => live == orig,
+            };
+            if unchanged
+                && !reserved
+                    .iter()
+                    .any(|e| crate::workbook::excel_names_eq_ignore_case(e, orig))
+            {
+                reserved.push(orig.clone());
+                resolved[idx] = Some(orig.clone());
+            }
+        }
+    }
+
+    // Pass 2: resolve renamed and newly inserted columns without case-insensitive collisions.
+    for (idx, slot) in slots.iter().enumerate() {
+        if resolved[idx].is_some() {
+            continue;
+        }
+        let fallback = || {
+            slot.orig_name
+                .clone()
+                .unwrap_or_else(|| format!("Column{}", idx + 1))
+        };
+        let desired = slot.live_hdr.clone().unwrap_or_else(fallback);
+        let chosen = if let Some(ref orig) = slot.orig_name {
+            let same_ci_self = crate::workbook::excel_names_eq_ignore_case(&desired, orig);
+            let collides = reserved
+                .iter()
+                .any(|e| crate::workbook::excel_names_eq_ignore_case(e, &desired));
+            if !collides || same_ci_self {
+                desired
+            } else {
+                dedupe_table_col_name(&desired, &reserved)
+            }
+        } else {
+            dedupe_table_col_name(&desired, &reserved)
+        };
+        reserved.push(chosen.clone());
+        resolved[idx] = Some(chosen);
+    }
+
+    slots
+        .into_iter()
+        .zip(resolved)
+        .filter_map(|(s, name)| Some((s.vc, s.cid, name?)))
+        .collect()
+}
+
+/// Rewrites qualified references `old_name[...]` to `new_name[...]` inside an Excel formula
+/// (case-insensitively) while skipping double-quoted string literals `"..."` and single-quoted
+/// worksheet names `'...'`.
+pub fn rewrite_table_name_in_formula(formula: &str, old_name: &str, new_name: &str) -> String {
+    if old_name.is_empty()
+        || crate::workbook::excel_names_eq_ignore_case(old_name, new_name)
+        || !formula.contains('[')
+    {
+        return formula.to_string();
+    }
+    let bytes = formula.as_bytes();
+    let mut out = String::with_capacity(formula.len() + 8);
+    let mut i = 0usize;
+    let is_ident = |ch: char| ch.is_alphanumeric() || matches!(ch, '_' | '.' | '\\');
+
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'"' {
+                    i += 1;
+                    if i < bytes.len() && bytes[i] == b'"' {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&formula[start..i]);
+            continue;
+        }
+        if bytes[i] == b'\'' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    i += 1;
+                    if i < bytes.len() && bytes[i] == b'\'' {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&formula[start..i]);
+            continue;
+        }
+        let ch = formula[i..].chars().next().unwrap_or(' ');
+        if is_ident(ch) {
+            let start = i;
+            while i < bytes.len() {
+                let c = formula[i..].chars().next().unwrap_or(' ');
+                if is_ident(c) {
+                    i += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let ident = &formula[start..i];
+            if i < bytes.len()
+                && bytes[i] == b'['
+                && crate::workbook::excel_names_eq_ignore_case(ident, old_name)
+            {
+                out.push_str(new_name);
+            } else {
+                out.push_str(ident);
+            }
+            continue;
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}

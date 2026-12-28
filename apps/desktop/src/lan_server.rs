@@ -353,7 +353,12 @@ impl DesktopLanShare {
 
         std::fs::create_dir_all(&validated_data_dir)
             .map_err(|e| LanShareError::Server(format!("cannot create LAN WAL dir: {e}")))?;
-        let session_lock = acquire_lan_session_lock(&validated_data_dir);
+        let session_lock = Some(acquire_lan_session_lock(&validated_data_dir).ok_or_else(|| {
+            LanShareError::Server(format!(
+                "cannot acquire LAN session lock in {}",
+                validated_data_dir.display()
+            ))
+        })?);
 
         let (mut cfg, pin) = ServerConfig::with_generated_pin()
             .map_err(|e| LanShareError::Server(e.to_string()))?;

@@ -568,11 +568,13 @@ fn pasted_span(selected: u32, copied: u32) -> Option<u32> {
 }
 
 /// Calls `visit` for every reference in `ast`.
-fn for_each_reference(ast: &mut ExprAst, mut visit: impl FnMut(&mut ExprAst)) {
+pub(super) fn for_each_reference(ast: &mut ExprAst, mut visit: impl FnMut(&mut ExprAst)) {
     let mut stack = vec![ast];
     while let Some(node) = stack.pop() {
         match node {
-            ExprAst::CellRef { .. } | ExprAst::RangeRef { .. } => visit(node),
+            ExprAst::CellRef { .. }
+            | ExprAst::RangeRef { .. }
+            | ExprAst::StructuredRef { .. } => visit(node),
             ExprAst::UnaryOp { expr, .. } => stack.push(expr),
             ExprAst::BinaryOp { lhs, rhs, .. } => {
                 stack.push(lhs);
@@ -589,8 +591,7 @@ fn for_each_reference(ast: &mut ExprAst, mut visit: impl FnMut(&mut ExprAst)) {
             | ExprAst::OmittedArg
             | ExprAst::ArrayLiteral(_)
             | ExprAst::NameRef(_)
-            | ExprAst::ExternalName { .. }
-            | ExprAst::StructuredRef { .. } => {}
+            | ExprAst::ExternalName { .. } => {}
         }
     }
 }

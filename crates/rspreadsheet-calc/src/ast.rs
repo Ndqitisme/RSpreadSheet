@@ -2922,8 +2922,8 @@ pub fn live_table_header_text(
     }
 }
 
-/// Resolves the live name of a table column `col_id` (preferring an edited live header cell text
-/// when unique and non-empty, falling back to `TableColumnDef::name`).
+/// Resolves the live unique name of a table column `col_id` (consistent across worksheet headers,
+/// `table*.xml`, and structured formula references).
 pub fn resolve_table_column_live_name(
     wb: &Workbook,
     sheet: &SheetStore,
@@ -2935,20 +2935,22 @@ pub fn resolve_table_column_live_name(
     if vc < table_rect.left_col || vc > table_rect.right_col {
         return None;
     }
-    if table.header_row_count > 0 {
-        if let Some(live) = live_table_header_text(wb, sheet, table_rect.top_row, vc) {
-            return Some(live);
-        }
-    }
-    table
-        .columns
-        .iter()
-        .find(|c| c.col == col_id)
-        .map(|c| c.name.clone())
+    let resolved = rspreadsheet_model::resolve_table_column_names(
+        wb,
+        sheet,
+        table,
+        table_rect,
+        |n| format!("{}", round_15_significant(n)),
+    );
+    resolved
+        .into_iter()
+        .find(|&(_, cid, _)| cid == col_id)
+        .map(|(_, _, name)| name)
 }
 
-/// Finds a column's `(visual_col, ColId)` inside `table` by name (matching either live header text
-/// or `TableColumnDef::name`, case-insensitively).
+/// Finds a column's `(visual_col, ColId)` inside `table` by its canonical unique name
+/// (case-insensitive), falling back to stored `TableColumnDef::name` only when no live column
+/// matches.
 pub fn find_table_column_by_name(
     wb: &Workbook,
     sheet: &SheetStore,
@@ -2956,16 +2958,18 @@ pub fn find_table_column_by_name(
     table_rect: VisualRect,
     col_name: &str,
 ) -> Option<(u32, ColId)> {
-    if table.header_row_count > 0 {
-        for vc in table_rect.left_col..=table_rect.right_col {
-            if let Some(live) = live_table_header_text(wb, sheet, table_rect.top_row, vc) {
-                if excel_names_eq_ignore_case(&live, col_name) {
-                    if let Some(cid) = sheet.cols.id_at(vc) {
-                        return Some((vc, cid));
-                    }
-                }
-            }
-        }
+    let resolved = rspreadsheet_model::resolve_table_column_names(
+        wb,
+        sheet,
+        table,
+        table_rect,
+        |n| format!("{}", round_15_significant(n)),
+    );
+    if let Some((vc, cid, _)) = resolved
+        .into_iter()
+        .find(|(_, _, name)| excel_names_eq_ignore_case(name, col_name))
+    {
+        return Some((vc, cid));
     }
     for col_def in &table.columns {
         if excel_names_eq_ignore_case(&col_def.name, col_name) {
@@ -3200,48 +3204,7 @@ fn escape_structured_ref_col_name(name: &str, out: &mut String) {
 }
 
 fn needs_inner_brackets_after_at(name: &str) -> bool {
-    if name.is_empty() {
-        return true;
-    }
-    let mut chars = name.chars();
-    if let Some(first) = chars.next() {
-        if first.is_ascii_digit() || first.is_whitespace() {
-            return true;
-        }
-    }
-    name.chars().any(|ch| {
-        ch.is_whitespace()
-            || matches!(
-                ch,
-                '+' | '-'
-                    | '*'
-                    | '/'
-                    | '^'
-                    | '&'
-                    | '='
-                    | '<'
-                    | '>'
-                    | ','
-                    | ';'
-                    | '('
-                    | ')'
-                    | '{'
-                    | '}'
-                    | '['
-                    | ']'
-                    | '\''
-                    | '#'
-                    | '@'
-                    | ':'
-                    | '!'
-                    | '"'
-                    | '%'
-                    | '~'
-                    | '\\'
-                    | '?'
-                    | '$'
-            )
-    })
+    rspreadsheet_model::table_col_needs_inner_brackets_after_at(name)
 }
 
 #[allow(clippy::too_many_arguments)]

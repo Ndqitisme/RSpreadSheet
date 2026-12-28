@@ -340,8 +340,87 @@ fn duplicate_sheet_preserves_and_renames_tables_across_feature_modes() {
     let mut eng = WorkbookEngine::load_bytes_native(&bytes, true).unwrap();
     eng.set_locale("en-US");
 
-    let copy_idx = eng.duplicate_sheet_native(0, 1000.0).unwrap();
-    eng.set_cell_input_native(copy_idx, 0, 7, "=SUM(Bang1_2[Gia])", 1100.0)
+    // Insert a data row inside Bang1 (Gia=50) and delete original totals row BEFORE duplicating.
+    eng.insert_rows(0, 3, 1, 1000.0);
+    eng.set_cell_input_native(0, 3, 0, "Nhom", 1100.0).unwrap();
+    eng.set_cell_input_native(0, 3, 1, "4", 1200.0).unwrap();
+    eng.set_cell_input_native(0, 3, 2, "50", 1300.0).unwrap();
+    eng.set_cell_input_native(0, 3, 3, "=[@SoLuong]*[@Gia]", 1350.0)
         .unwrap();
-    assert_eq!(eng.get_cell_display(copy_idx, 0, 7), "300");
+    eng.delete_rows(0, 4, 1, 1400.0);
+    assert_eq!(eng.get_cell_display(0, 0, 5), "350");
+
+    // Duplicate Sheet1 -> Sheet1 (2): unqualified [@SoLuong]*[@Gia], qualified SUM(Bang1_2[Gia]),
+    // and inserted row SP4 must ALL evaluate cleanly without #REF!
+    let copy_idx = eng.duplicate_sheet_native(0, 2000.0).unwrap();
+    assert_eq!(
+        eng.get_cell_formula(copy_idx, 1, 3).as_deref(),
+        Some("=[@SoLuong]*[@Gia]"),
+        "duplicated sheet must retain unqualified structured formula without #REF!"
+    );
+    assert_eq!(eng.get_cell_display(copy_idx, 1, 3), "200");
+    assert_eq!(eng.get_cell_display(copy_idx, 3, 3), "200");
+    assert_eq!(eng.get_cell_display(copy_idx, 0, 5), "350");
+
+    // Save .xlsx must synthesize xl/tables/table2.xml + <tableParts> for the duplicated sheet,
+    // and reloading must preserve both tables cleanly.
+    let saved = eng.save_xlsx_native().unwrap();
+    let arch = OpcArchive::read(&saved).unwrap();
+    let t2_xml = std::str::from_utf8(
+        arch.get("xl/tables/table2.xml")
+            .expect("duplicated sheet must export xl/tables/table2.xml"),
+    )
+    .unwrap();
+    assert!(t2_xml.contains("name=\"Bang1_2\""), "{t2_xml}");
+    assert!(t2_xml.contains("ref=\"A1:D4\""), "{t2_xml}");
+    let s3_xml = std::str::from_utf8(
+        arch.get("xl/worksheets/sheet3.xml")
+            .expect("duplicated sheet must be exported as xl/worksheets/sheet3.xml"),
+    )
+    .unwrap();
+    assert!(s3_xml.contains("<tableParts"), "{s3_xml}");
+
+    let mut reloaded = WorkbookEngine::load_bytes_native(&saved, true).unwrap();
+    reloaded.set_locale("en-US");
+    assert_eq!(reloaded.get_cell_display(copy_idx, 1, 3), "200");
+    assert_eq!(reloaded.get_cell_display(copy_idx, 0, 5), "350");
+    reloaded
+        .set_cell_input_native(copy_idx, 1, 2, "400", 3000.0)
+        .unwrap();
+    assert_eq!(reloaded.get_cell_display(copy_idx, 1, 3), "800");
+    assert_eq!(reloaded.get_cell_display(copy_idx, 0, 5), "650");
+}
+
+#[test]
+fn renaming_table_header_to_duplicate_keeps_sheet_table_and_formulas_three_way_consistent() {
+    let bytes = build_structured_table_xlsx();
+    let mut eng = WorkbookEngine::load_bytes_native(&bytes, true).unwrap();
+    eng.set_locale("en-US");
+
+    // Rename C1 ("Gia") to "SanPham" (colliding with existing A1 "SanPham").
+    eng.set_cell_input_native(0, 0, 2, "SanPham", 1000.0).unwrap();
+
+    // Live formula projection must unambiguously target "SanPham2" (Col 2), NEVER Col 0 ("SanPham").
+    assert_eq!(
+        eng.get_cell_formula(0, 0, 5).as_deref(),
+        Some("=SUM(Bang1[SanPham2])")
+    );
+    assert_eq!(eng.get_cell_display(0, 0, 5), "300");
+    assert_eq!(eng.get_cell_display(0, 1, 3), "200");
+
+    // Saved .xlsx must keep sheet1.xml header cell C1, table1.xml <tableColumn>, and <f> formulas
+    // 100% consistent as "SanPham2".
+    let saved = eng.save_xlsx_native().unwrap();
+    let arch = OpcArchive::read(&saved).unwrap();
+    let table_xml = std::str::from_utf8(arch.get("xl/tables/table1.xml").unwrap()).unwrap();
+    assert!(table_xml.contains("name=\"SanPham2\""), "{table_xml}");
+    let sheet_xml = std::str::from_utf8(arch.get("xl/worksheets/sheet1.xml").unwrap()).unwrap();
+    assert!(sheet_xml.contains("<f>SUM(Bang1[SanPham2])</f><v>300</v>"), "{sheet_xml}");
+
+    let mut reloaded = WorkbookEngine::load_bytes_native(&saved, true).unwrap();
+    reloaded.set_locale("en-US");
+    assert_eq!(reloaded.get_cell_display(0, 0, 0), "SanPham");
+    assert_eq!(reloaded.get_cell_display(0, 0, 2), "SanPham2");
+    assert_eq!(reloaded.get_cell_display(0, 0, 5), "300");
+    assert_eq!(reloaded.get_cell_display(0, 1, 3), "200");
 }

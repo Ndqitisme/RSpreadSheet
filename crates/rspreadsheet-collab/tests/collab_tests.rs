@@ -4026,3 +4026,149 @@ fn chunked_attachments_are_idempotent_out_of_order_rollback_safe_and_recover_on_
         "reconnecting with non-empty StateVector before bootstrap completion must finish attachment sync"
     );
 }
+
+#[test]
+fn chunk_reassembler_resets_on_chunk_size_change_caps_chunk_count_and_rolls_back_mixed_batch() {
+    use std::sync::Arc;
+    use rspreadsheet_collab::CellContent;
+    use rspreadsheet_collab::oplog::{BaselineSyncChunk, CrdtOp, OpId, OpPayload};
+
+    let mut wb = Workbook::empty();
+    let s0 = SheetId(0);
+    wb.push_sheet(SheetStore::with_dimensions(s0, "Sheet1", 2, 2))
+        .unwrap();
+    let r0 = wb.sheets[0].rows.id_at(0).unwrap();
+    let c0 = wb.sheets[0].cols.id_at(0).unwrap();
+
+    let mut peer = CollabReplica::new(10);
+    peer.bootstrap_from_workbook(&wb, 1_000);
+
+    // 1. Reconnect with different chunk size: receive first 20 bytes of a 100-byte payload, then
+    //    reconnect and re-receive the same payload in 40+60 byte chunks starting at offset 0.
+    let expected: Vec<u8> = (0u8..100).collect();
+    let partial_old = encode_rsop_delta(&[CrdtOp {
+        id: OpId::new(0, 1),
+        hlc: Hlc::ZERO,
+        payload: OpPayload::WorkbookBaselineSync(Box::new(
+            BaselineSyncChunk::RawZipEntryChunk {
+                path: "xl/media/reconn_resize.bin".to_string(),
+                total_len: 100,
+                offset: 0,
+                bytes: Arc::from(&expected[..20]),
+            },
+        )),
+    }]);
+    peer.import_remote_delta(&mut wb, &partial_old, 1_010).unwrap();
+
+    let new_c0 = encode_rsop_delta(&[CrdtOp {
+        id: OpId::new(0, 1),
+        hlc: Hlc::ZERO,
+        payload: OpPayload::WorkbookBaselineSync(Box::new(
+            BaselineSyncChunk::RawZipEntryChunk {
+                path: "xl/media/reconn_resize.bin".to_string(),
+                total_len: 100,
+                offset: 0,
+                bytes: Arc::from(&expected[..40]),
+            },
+        )),
+    }]);
+    let new_c1 = encode_rsop_delta(&[CrdtOp {
+        id: OpId::new(0, 1),
+        hlc: Hlc::ZERO,
+        payload: OpPayload::WorkbookBaselineSync(Box::new(
+            BaselineSyncChunk::RawZipEntryChunk {
+                path: "xl/media/reconn_resize.bin".to_string(),
+                total_len: 100,
+                offset: 40,
+                bytes: Arc::from(&expected[40..]),
+            },
+        )),
+    }]);
+    peer.import_remote_delta(&mut wb, &new_c0, 1_020).unwrap();
+    peer.import_remote_delta(&mut wb, &new_c1, 1_030).unwrap();
+    assert_eq!(
+        wb.unknown_parts
+            .raw_zip_entries
+            .get("xl/media/reconn_resize.bin")
+            .map(|b| b.as_ref()),
+        Some(expected.as_slice()),
+        "reconnecting with a different chunk size at offset 0 must reset stale stream cleanly"
+    );
+
+    // 2. Mixed batch atomicity: a valid cell edit followed by an invalid overlapping chunk MUST
+    //    fail and leave wb, oplog, and StateVector completely unchanged.
+    let sv_before = peer.encode_state_vector();
+    let mixed_bad = encode_rsop_delta(&[
+        CrdtOp {
+            id: OpId::new(22, 1),
+            hlc: Hlc::new(1_040, 0, 22),
+            payload: OpPayload::SetCellContent {
+                coord: CellCoord::new(s0, r0, c0),
+                content: CellContent {
+                    value: CrdtValue::number(777.0),
+                    formula: None,
+                    is_cse_array: false,
+                },
+            },
+        },
+        CrdtOp {
+            id: OpId::new(0, 1),
+            hlc: Hlc::ZERO,
+            payload: OpPayload::WorkbookBaselineSync(Box::new(
+                BaselineSyncChunk::RawZipEntryChunk {
+                    path: "xl/media/atomic_bad.bin".to_string(),
+                    total_len: 50,
+                    offset: 0,
+                    bytes: Arc::from(vec![1u8; 25]),
+                },
+            )),
+        },
+        CrdtOp {
+            id: OpId::new(0, 1),
+            hlc: Hlc::ZERO,
+            payload: OpPayload::WorkbookBaselineSync(Box::new(
+                BaselineSyncChunk::RawZipEntryChunk {
+                    path: "xl/media/atomic_bad.bin".to_string(),
+                    total_len: 50,
+                    offset: 10,
+                    bytes: Arc::from(vec![2u8; 25]),
+                },
+            )),
+        },
+    ]);
+    assert!(
+        peer.import_remote_delta(&mut wb, &mixed_bad, 1_040).is_err(),
+        "mixed batch with overlapping chunk must fail"
+    );
+    assert_eq!(
+        peer.encode_state_vector(),
+        sv_before,
+        "StateVector must not advance when a mixed batch rolls back"
+    );
+    assert_eq!(
+        wb.sheets[0].get_value(r0, c0),
+        CellValue::Empty,
+        "cell mutation preceding a failing chunk in the same batch must not be committed"
+    );
+
+    // 3. Per-stream chunk count cap: >4096 tiny 1-byte chunks for one stream must be rejected.
+    let tiny_ops: Vec<CrdtOp> = (0u32..4097)
+        .map(|off| CrdtOp {
+            id: OpId::new(0, 1),
+            hlc: Hlc::ZERO,
+            payload: OpPayload::WorkbookBaselineSync(Box::new(
+                BaselineSyncChunk::RawZipEntryChunk {
+                    path: "xl/media/tiny_flood.bin".to_string(),
+                    total_len: 5000,
+                    offset: off,
+                    bytes: Arc::from(vec![0x41u8; 1]),
+                },
+            )),
+        })
+        .collect();
+    let tiny_delta = encode_rsop_delta(&tiny_ops);
+    assert!(
+        peer.import_remote_delta(&mut wb, &tiny_delta, 1_050).is_err(),
+        "stream exceeding 4096 chunks must be rejected"
+    );
+}

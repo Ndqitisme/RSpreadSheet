@@ -491,3 +491,23 @@ fn discard_lan_session_removes_scoped_dir_and_rejects_traversal_or_active_sessio
 
     router.shutdown();
 }
+
+#[test]
+fn readonly_stale_lan_session_lock_does_not_block_recovery() {
+    let root = PersistentTestDir::new("lan-recovery-readonly-lock");
+    let app_data = root.path().join("appdata");
+    let sess_dir = app_data
+        .join("lan-collab")
+        .join("sess-readonly-tab-1-1000-0000000000000001");
+    fs::create_dir_all(&sess_dir).unwrap();
+    let lock_path = sess_dir.join(rspreadsheet_desktop::document_manager::LAN_SESSION_LOCK_FILE);
+    fs::write(&lock_path, b"").unwrap();
+    let mut perms = fs::metadata(&lock_path).unwrap().permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&lock_path, perms).unwrap();
+
+    assert!(
+        !rspreadsheet_desktop::document_manager::is_lan_session_locked(&sess_dir),
+        "stale ReadOnly lock file without an active holder must not block crash recovery"
+    );
+}

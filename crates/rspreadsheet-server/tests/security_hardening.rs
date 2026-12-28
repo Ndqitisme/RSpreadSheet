@@ -501,3 +501,157 @@ async fn blocks_sparse_out_of_order_gap_bombing_without_blocking_other_writers()
 
     rooms.close_all_wals().await;
 }
+
+#[tokio::test]
+async fn blocks_offline_peer_adoption_after_own_commit_and_concurrent_claim_race() {
+    let dir = TempDirGuard::must_new("sec-offline-peer-hardening");
+    let now = unix_now_ms();
+    let rooms = RoomManager::new_async(RoomManagerConfig {
+        data_dir: dir.path().to_path_buf(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let room = rooms.open_or_create_room("offline-hardening").await.unwrap();
+
+    // 1. Peer A joins, commits (peer_a, seq=1), then disconnects.
+    let peer_a = room.join_peer(RoomRole::ReadWrite, &[], None).await.unwrap();
+    let peer_a_id = peer_a.peer_id;
+    let mut wb_a = Workbook::empty();
+    let mut rep_a = CollabReplica::new(peer_a_id);
+    rep_a
+        .import_remote_delta(&mut wb_a, &peer_a.welcome_frame.missing_delta, now)
+        .unwrap();
+    let s0 = wb_a.sheets[0].id;
+    let r0 = wb_a.sheets[0].rows.id_at(0).unwrap();
+    let c0 = wb_a.sheets[0].cols.id_at(0).unwrap();
+    let sv_a0 = rep_a.encode_state_vector();
+    rep_a.apply_local_mutation(
+        &mut wb_a,
+        LocalMutation::set_cell_value(s0, r0, c0, "PEER_A_INIT"),
+        now + 1,
+    );
+    let delta_a1 = rep_a.export_delta_since(&sv_a0).unwrap();
+    room.handle_op_delta(
+        peer_a_id,
+        OpDeltaFrame {
+            delta: delta_a1,
+            origin_peer_id: None,
+            client_seq: Some(1),
+        },
+        now + 1,
+    )
+    .await
+    .unwrap();
+    room.remove_peer(peer_a_id).await;
+
+    // 2. Peer B joins, commits an op under its own peer_id, then tries to adopt disconnected Peer A.
+    let peer_b = room.join_peer(RoomRole::ReadWrite, &[], None).await.unwrap();
+    let mut wb_b = Workbook::empty();
+    let mut rep_b = CollabReplica::new(peer_b.peer_id);
+    rep_b
+        .import_remote_delta(&mut wb_b, &peer_b.welcome_frame.missing_delta, now + 2)
+        .unwrap();
+    let sv_b0 = rep_b.encode_state_vector();
+    rep_b.apply_local_mutation(
+        &mut wb_b,
+        LocalMutation::set_cell_value(s0, r0, c0, "PEER_B_OWN"),
+        now + 3,
+    );
+    let delta_b1 = rep_b.export_delta_since(&sv_b0).unwrap();
+    room.handle_op_delta(
+        peer_b.peer_id,
+        OpDeltaFrame {
+            delta: delta_b1,
+            origin_peer_id: None,
+            client_seq: Some(1),
+        },
+        now + 3,
+    )
+    .await
+    .unwrap();
+
+    let forged_a = encode_rsop_delta(&[CrdtOp {
+        id: OpId::new(peer_a_id, 2),
+        hlc: Hlc::new(now + 4, 0, peer_a_id),
+        payload: OpPayload::SetCellContent {
+            coord: rspreadsheet_model::CellCoord::new(s0, r0, c0),
+            content: rspreadsheet_collab::CellContent {
+                value: rspreadsheet_collab::CrdtValue::Text("FORGED_BY_B".into()),
+                formula: None,
+                is_cse_array: false,
+            },
+        },
+    }]);
+    let res_b = room
+        .handle_op_delta(
+            peer_b.peer_id,
+            OpDeltaFrame {
+                delta: forged_a,
+                origin_peer_id: None,
+                client_seq: Some(2),
+            },
+            now + 4,
+        )
+        .await;
+    assert!(
+        matches!(res_b, Err(OpDeltaReject::MalformedDelta(_))),
+        "peer that already committed ops under its own peer_id must not adopt a foreign offline peer_id: {res_b:?}"
+    );
+
+    // 3. Two fresh peers concurrently try to adopt the same disconnected peer_a_id:
+    //    at most one may succeed (zero TOCTOU race).
+    let peer_c = room.join_peer(RoomRole::ReadWrite, &[], None).await.unwrap();
+    let peer_d = room.join_peer(RoomRole::ReadWrite, &[], None).await.unwrap();
+    let claim_c = encode_rsop_delta(&[CrdtOp {
+        id: OpId::new(peer_a_id, 2),
+        hlc: Hlc::new(now + 5, 0, peer_a_id),
+        payload: OpPayload::SetCellContent {
+            coord: rspreadsheet_model::CellCoord::new(s0, r0, c0),
+            content: rspreadsheet_collab::CellContent {
+                value: rspreadsheet_collab::CrdtValue::Text("CLAIM_C".into()),
+                formula: None,
+                is_cse_array: false,
+            },
+        },
+    }]);
+    let claim_d = encode_rsop_delta(&[CrdtOp {
+        id: OpId::new(peer_a_id, 3),
+        hlc: Hlc::new(now + 6, 0, peer_a_id),
+        payload: OpPayload::SetCellContent {
+            coord: rspreadsheet_model::CellCoord::new(s0, r0, c0),
+            content: rspreadsheet_collab::CellContent {
+                value: rspreadsheet_collab::CrdtValue::Text("CLAIM_D".into()),
+                formula: None,
+                is_cse_array: false,
+            },
+        },
+    }]);
+    let (res_c, res_d) = tokio::join!(
+        room.handle_op_delta(
+            peer_c.peer_id,
+            OpDeltaFrame {
+                delta: claim_c,
+                origin_peer_id: None,
+                client_seq: Some(1),
+            },
+            now + 5,
+        ),
+        room.handle_op_delta(
+            peer_d.peer_id,
+            OpDeltaFrame {
+                delta: claim_d,
+                origin_peer_id: None,
+                client_seq: Some(1),
+            },
+            now + 6,
+        ),
+    );
+    let ok_count = usize::from(res_c.is_ok()) + usize::from(res_d.is_ok());
+    assert_eq!(
+        ok_count, 1,
+        "at most one concurrent session may bind the same offline peer_id (res_c={res_c:?}, res_d={res_d:?})"
+    );
+
+    rooms.close_all_wals().await;
+}

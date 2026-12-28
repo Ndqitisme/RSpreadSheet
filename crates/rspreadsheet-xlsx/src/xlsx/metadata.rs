@@ -27,6 +27,8 @@ pub const REL_TYPE_TABLE: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/table";
 pub const REL_TYPE_TABLE_STRICT: &str =
     "http://purl.oclc.org/ooxml/officeDocument/relationships/table";
+pub const CONTENT_TYPE_TABLE: &str =
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml";
 pub const CONTENT_TYPE_DRAWING: &str =
     "application/vnd.openxmlformats-officedocument.drawing+xml";
 pub const CONTENT_TYPE_CHART: &str =

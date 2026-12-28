@@ -1297,30 +1297,62 @@ fn fn_case(session: &mut EvalSession<'_>, args: &[EvalValue], mode: CaseMode) ->
     let culture = *session.culture;
     session.lift_unary(&args[0], |sc| match sc.to_text(&culture) {
         Ok(s) => {
-            let transformed = match mode {
-                CaseMode::Upper => s.to_uppercase(),
-                CaseMode::Lower => s.to_lowercase(),
-                CaseMode::Proper => {
-                    // Excel `PROPER`: capitalizes first letter after any non-alphabetic character!
-                    let mut out = String::with_capacity(s.len());
-                    let mut cap_next = true;
-                    for ch in s.chars() {
+            let mut out = String::with_capacity(s.len().min(MAX_EXCEL_TEXT_CHARS));
+            let mut char_count = 0usize;
+            let mut cap_next = true;
+            for ch in s.chars() {
+                match mode {
+                    CaseMode::Upper => {
+                        for uc in ch.to_uppercase() {
+                            char_count += 1;
+                            if char_count > MAX_EXCEL_TEXT_CHARS {
+                                return EvalScalar::Error(CellError::Value);
+                            }
+                            out.push(uc);
+                        }
+                    }
+                    CaseMode::Lower => {
+                        for lc in ch.to_lowercase() {
+                            char_count += 1;
+                            if char_count > MAX_EXCEL_TEXT_CHARS {
+                                return EvalScalar::Error(CellError::Value);
+                            }
+                            out.push(lc);
+                        }
+                    }
+                    CaseMode::Proper => {
+                        // Excel `PROPER`: capitalizes first letter after any non-alphabetic character!
                         if ch.is_alphabetic() {
                             if cap_next {
-                                out.extend(ch.to_uppercase());
+                                for uc in ch.to_uppercase() {
+                                    char_count += 1;
+                                    if char_count > MAX_EXCEL_TEXT_CHARS {
+                                        return EvalScalar::Error(CellError::Value);
+                                    }
+                                    out.push(uc);
+                                }
                                 cap_next = false;
                             } else {
-                                out.extend(ch.to_lowercase());
+                                for lc in ch.to_lowercase() {
+                                    char_count += 1;
+                                    if char_count > MAX_EXCEL_TEXT_CHARS {
+                                        return EvalScalar::Error(CellError::Value);
+                                    }
+                                    out.push(lc);
+                                }
                             }
                         } else {
+                            char_count += 1;
+                            if char_count > MAX_EXCEL_TEXT_CHARS {
+                                return EvalScalar::Error(CellError::Value);
+                            }
                             out.push(ch);
                             cap_next = true;
                         }
                     }
-                    out
                 }
-            };
-            EvalScalar::text(transformed)
+            }
+            EvalScalar::text(out)
         }
         Err(e) => EvalScalar::Error(e),
     })

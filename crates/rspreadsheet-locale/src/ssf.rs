@@ -138,20 +138,59 @@ pub fn is_date_num_fmt(num_fmt_id: u16, num_fmt_code: Option<&str>) -> bool {
 }
 
 /// Formats an `f64` value according to an Excel SSF format string (`num_fmt_code`),
-/// localized separators (`culture`), and workbook date system (`date1904`).
+/// localized separators (`culture`), and workbook date system (`date1904`), enforcing
+/// [`MAX_SSF_OUTPUT_CHARS`] (`32,767`) across all branches.
 pub fn format_excel_value(
     val: f64,
     num_fmt_code: &str,
     culture: &NumberCulture,
     date1904: bool,
 ) -> FormattedText {
+    match try_format_excel_value_inner(val, num_fmt_code, culture, date1904, MAX_SSF_OUTPUT_CHARS) {
+        Ok(ft) => ft,
+        Err(color_argb) => FormattedText::with_color("#VALUE!".to_string(), color_argb),
+    }
+}
+
+/// Maximum number of Unicode scalar characters produced by SSF formatting (Excel's 32,767 cell limit).
+pub const MAX_SSF_OUTPUT_CHARS: usize = 32_767;
+
+/// Formats a numeric value through an Excel SSF format string, returning `None` if the formatted
+/// output would exceed `max_chars` Unicode characters (preventing unbounded format-string amplification).
+pub fn try_format_excel_value(
+    val: f64,
+    num_fmt_code: &str,
+    culture: &NumberCulture,
+    date1904: bool,
+    max_chars: usize,
+) -> Option<FormattedText> {
+    try_format_excel_value_inner(val, num_fmt_code, culture, date1904, max_chars).ok()
+}
+
+fn try_format_excel_value_inner(
+    val: f64,
+    num_fmt_code: &str,
+    culture: &NumberCulture,
+    date1904: bool,
+    max_chars: usize,
+) -> Result<FormattedText, Option<u32>> {
     if !val.is_finite() {
-        return FormattedText::plain(if val.is_nan() { "#NUM!" } else { "#DIV/0!" });
+        let s = if val.is_nan() { "#NUM!" } else { "#DIV/0!" };
+        return if s.len() > max_chars {
+            Err(None)
+        } else {
+            Ok(FormattedText::plain(s))
+        };
     }
 
     let trimmed = num_fmt_code.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("General") || trimmed == "@" {
-        return FormattedText::plain(format_general(val, culture));
+        let s = format_general(val, culture);
+        return if s.chars().count() > max_chars {
+            Err(None)
+        } else {
+            Ok(FormattedText::plain(s))
+        };
     }
 
     let sections = split_sections(num_fmt_code);
@@ -164,7 +203,7 @@ pub fn format_excel_value(
     let parsed = parse_section_tokens(chosen_raw);
     if parsed.tokens.is_empty() {
         // Empty section (e.g. third section in `0;-0;;@`) intentionally hides the value!
-        return FormattedText::with_color(String::new(), parsed.color_argb);
+        return Ok(FormattedText::with_color(String::new(), parsed.color_argb));
     }
 
     if is_general_tokens(&parsed.tokens) {
@@ -172,61 +211,51 @@ pub fn format_excel_value(
         if auto_minus && clean_val < 0.0 && s != "0" && !s.starts_with('-') {
             s.insert(0, '-');
         }
-        return FormattedText::with_color(s, parsed.color_argb);
+        return if s.chars().count() > max_chars {
+            Err(parsed.color_argb)
+        } else {
+            Ok(FormattedText::with_color(s, parsed.color_argb))
+        };
     }
 
     if section_is_datetime(&parsed.tokens) {
         // Excel displays `########` for negative serial dates.
         if clean_val < 0.0 {
-            return FormattedText::with_color("########".to_string(), parsed.color_argb);
+            let s = "########".to_string();
+            return if s.len() > max_chars {
+                Err(parsed.color_argb)
+            } else {
+                Ok(FormattedText::with_color(s, parsed.color_argb))
+            };
         }
-        let text =
-            format_datetime_tokens(&parsed.tokens, clean_val, culture, parsed.locale, date1904);
-        return FormattedText::with_color(text, parsed.color_argb);
+        let text = try_format_datetime_tokens(
+            &parsed.tokens,
+            clean_val,
+            culture,
+            parsed.locale,
+            date1904,
+            max_chars,
+        )
+        .ok_or(parsed.color_argb)?;
+        return Ok(FormattedText::with_color(text, parsed.color_argb));
     }
 
     if section_is_text_only(&parsed.tokens) {
         let raw_text = format_general(clean_val, culture);
-        let text = try_render_text_tokens(&parsed.tokens, &raw_text, MAX_SSF_OUTPUT_CHARS)
-            .unwrap_or_else(|| "#VALUE!".to_string());
-        return FormattedText::with_color(text, parsed.color_argb);
+        let text = try_render_text_tokens(&parsed.tokens, &raw_text, max_chars)
+            .ok_or(parsed.color_argb)?;
+        return Ok(FormattedText::with_color(text, parsed.color_argb));
     }
 
-    let text = format_numeric_tokens(&parsed.tokens, target_val, auto_minus && clean_val < 0.0, culture);
-    FormattedText::with_color(text, parsed.color_argb)
-}
-
-/// Maximum number of Unicode scalar characters produced by SSF text formatting (Excel's 32,767 cell limit).
-pub const MAX_SSF_OUTPUT_CHARS: usize = 32_767;
-
-/// Formats a numeric value through an Excel SSF format string, returning `None` if the formatted
-/// output would exceed `max_chars` Unicode characters (preventing unbounded format-string amplification).
-pub fn try_format_excel_value(
-    val: f64,
-    num_fmt_code: &str,
-    culture: &NumberCulture,
-    date1904: bool,
-    max_chars: usize,
-) -> Option<FormattedText> {
-    let trimmed = num_fmt_code.trim();
-    if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("General") && val.is_finite() {
-        let is_zero = excel_float_eq(val, 0.0);
-        let clean_val = if is_zero { 0.0 } else { val };
-        let sections = split_sections(num_fmt_code);
-        let (sec_raw, _, _) = select_numeric_section(&sections, clean_val);
-        let parsed = parse_section_tokens(sec_raw);
-        if section_is_text_only(&parsed.tokens) {
-            let raw_text = format_general(clean_val, culture);
-            let text = try_render_text_tokens(&parsed.tokens, &raw_text, max_chars)?;
-            return Some(FormattedText::with_color(text, parsed.color_argb));
-        }
-    }
-    let formatted = format_excel_value(val, num_fmt_code, culture, date1904);
-    if formatted.text.chars().count() > max_chars {
-        None
-    } else {
-        Some(formatted)
-    }
+    let text = try_format_numeric_tokens(
+        &parsed.tokens,
+        target_val,
+        auto_minus && clean_val < 0.0,
+        culture,
+        max_chars,
+    )
+    .ok_or(parsed.color_argb)?;
+    Ok(FormattedText::with_color(text, parsed.color_argb))
 }
 
 /// Formats a text cell through an Excel SSF format string, returning `None` if the output would
@@ -1099,16 +1128,81 @@ fn max_subsecond_zeros(tokens: &[SsfToken]) -> usize {
     max_zeros
 }
 
-fn format_datetime_tokens(
+struct BoundedOut {
+    buf: String,
+    chars: usize,
+    max_chars: usize,
+}
+
+impl BoundedOut {
+    fn with_capacity(cap: usize, max_chars: usize) -> Self {
+        Self {
+            buf: String::with_capacity(cap.min(max_chars).min(4096)),
+            chars: 0,
+            max_chars,
+        }
+    }
+
+    #[inline]
+    fn push_char(&mut self, ch: char) -> Option<()> {
+        if self.chars >= self.max_chars {
+            return None;
+        }
+        self.buf.push(ch);
+        self.chars += 1;
+        Some(())
+    }
+
+    #[inline]
+    fn push_str(&mut self, s: &str) -> Option<()> {
+        let add = s.chars().count();
+        if self.chars.saturating_add(add) > self.max_chars {
+            return None;
+        }
+        self.buf.push_str(s);
+        self.chars += add;
+        Some(())
+    }
+
+    fn push_repeated(&mut self, ch: char, count: usize) -> Option<()> {
+        if self.chars.saturating_add(count) > self.max_chars {
+            return None;
+        }
+        for _ in 0..count {
+            self.buf.push(ch);
+        }
+        self.chars += count;
+        Some(())
+    }
+
+    fn push_non_numeric_tokens(&mut self, slice: &[SsfToken]) -> Option<()> {
+        for tok in slice {
+            match tok {
+                SsfToken::Literal(s) | SsfToken::QuotedLiteral(s) => self.push_str(s)?,
+                SsfToken::Slash => self.push_char('/')?,
+                SsfToken::Percent => self.push_char('%')?,
+                _ => {}
+            }
+        }
+        Some(())
+    }
+
+    fn into_string(self) -> String {
+        self.buf
+    }
+}
+
+fn try_format_datetime_tokens(
     tokens: &[SsfToken],
     serial: f64,
     culture: &NumberCulture,
     section_locale: Option<LocaleId>,
     date1904: bool,
-) -> String {
+    max_chars: usize,
+) -> Option<String> {
     let is_zh = matches!(section_locale.unwrap_or(culture.locale), LocaleId::ZhCn);
     if !serial.is_finite() || serial < 0.0 || serial >= max_serial_exclusive(date1904) {
-        return "########".to_string();
+        return (8 <= max_chars).then(|| "########".to_string());
     }
 
     // Round total seconds at `10^(-prec)` BEFORE splitting day/hour/minute/second/subsecond
@@ -1129,7 +1223,7 @@ fn format_datetime_tokens(
     let Some((year, month, day, weekday_sun0)) =
         serial_day_to_ymd_and_weekday(day_serial, date1904)
     else {
-        return "########".to_string();
+        return (8 <= max_chars).then(|| "########".to_string());
     };
 
     let total_secs_in_day = (day_ticks / scale) as u32;
@@ -1142,14 +1236,14 @@ fn format_datetime_tokens(
     let total_elapsed_ticks = (day_serial as i128) * ticks_per_day + day_ticks;
     let total_secs_elapsed = (total_elapsed_ticks / scale) as i64;
 
-    let mut out = String::with_capacity(24);
+    let mut out = BoundedOut::with_capacity(24, max_chars);
     let mut idx = 0usize;
     while idx < tokens.len() {
         match &tokens[idx] {
-            SsfToken::Literal(s) | SsfToken::QuotedLiteral(s) => out.push_str(s),
-            SsfToken::Slash => out.push('/'),
-            SsfToken::Comma => out.push(','),
-            SsfToken::Percent => out.push('%'),
+            SsfToken::Literal(s) | SsfToken::QuotedLiteral(s) => out.push_str(s)?,
+            SsfToken::Slash => out.push_char('/')?,
+            SsfToken::Comma => out.push_char(',')?,
+            SsfToken::Percent => out.push_char('%')?,
             SsfToken::DecimalPoint => {
                 // Fractional seconds pattern `ss.000`
                 let prev_is_sec = idx > 0
@@ -1165,67 +1259,68 @@ fn format_datetime_tokens(
                         zeros += 1;
                     }
                     if zeros > 0 {
+                        if zeros > max_chars {
+                            return None;
+                        }
                         let eff_zeros = zeros.min(9) as u32;
                         let divisor = 10u64.pow(prec - eff_zeros);
                         let frac_digits = subsec_scaled / divisor;
-                        out.push(culture.decimal_sep);
+                        out.push_char(culture.decimal_sep)?;
                         out.push_str(&format!(
                             "{:0width$}",
                             frac_digits,
                             width = eff_zeros as usize
-                        ));
-                        for _ in 0..zeros.saturating_sub(9) {
-                            out.push('0');
-                        }
+                        ))?;
+                        out.push_repeated('0', zeros.saturating_sub(9))?;
                         idx += 1 + zeros;
                         continue;
                     }
                 }
-                out.push('.');
+                out.push_char('.')?;
             }
             SsfToken::Year(raw) => {
                 if raw.len() <= 2 {
-                    out.push_str(&format!("{:02}", year.rem_euclid(100)));
+                    out.push_str(&format!("{:02}", year.rem_euclid(100)))?;
                 } else {
-                    out.push_str(&format!("{:04}", year));
+                    out.push_str(&format!("{:04}", year))?;
                 }
             }
             SsfToken::MonthResolved(n) => match *n {
-                1 => out.push_str(&month.to_string()),
-                2 => out.push_str(&format!("{:02}", month)),
+                1 => out.push_str(&month.to_string())?,
+                2 => out.push_str(&format!("{:02}", month))?,
                 3 => {
                     let names = if is_zh { &MONTH_ABBR_ZH } else { &MONTH_ABBR_EN };
                     if let Some(name) = names.get(month.saturating_sub(1) as usize) {
-                        out.push_str(name);
+                        out.push_str(name)?;
                     }
                 }
                 _ => {
                     let names = if is_zh { &MONTH_FULL_ZH } else { &MONTH_FULL_EN };
                     if let Some(name) = names.get(month.saturating_sub(1) as usize) {
-                        out.push_str(name);
+                        out.push_str(name)?;
                     }
                 }
             },
             SsfToken::MinuteResolved(n) => {
                 if *n == 1 {
-                    out.push_str(&minute.to_string());
+                    out.push_str(&minute.to_string())?;
                 } else {
-                    out.push_str(&format!("{:02}", minute));
+                    out.push_str(&format!("{:02}", minute))?;
                 }
             }
             SsfToken::Day(raw) => match raw.len() {
-                1 => out.push_str(&day.to_string()),
-                2 => out.push_str(&format!("{:02}", day)),
+                1 => out.push_str(&day.to_string())?,
+                2 => out.push_str(&format!("{:02}", day))?,
                 3 => out.push_str(if is_zh {
                     WEEKDAY_ABBR_ZH[weekday_sun0]
                 } else {
                     WEEKDAY_ABBR_EN[weekday_sun0]
-                }),
+                })?,
                 _ => out.push_str(if is_zh {
                     WEEKDAY_FULL_ZH[weekday_sun0]
                 } else {
                     WEEKDAY_FULL_EN[weekday_sun0]
-                }),
+                })?,
             },
             SsfToken::CjkWeekday(raw) => {
                 if raw.len() <= 3 {
@@ -1233,13 +1328,13 @@ fn format_datetime_tokens(
                         WEEKDAY_ABBR_ZH[weekday_sun0]
                     } else {
                         WEEKDAY_ABBR_EN[weekday_sun0]
-                    });
+                    })?;
                 } else {
                     out.push_str(if is_zh {
                         WEEKDAY_FULL_ZH[weekday_sun0]
                     } else {
                         WEEKDAY_FULL_EN[weekday_sun0]
-                    });
+                    })?;
                 }
             }
             SsfToken::Hour(raw) => {
@@ -1252,28 +1347,37 @@ fn format_datetime_tokens(
                     hour24
                 };
                 if raw.len() == 1 {
-                    out.push_str(&h.to_string());
+                    out.push_str(&h.to_string())?;
                 } else {
-                    out.push_str(&format!("{:02}", h));
+                    out.push_str(&format!("{:02}", h))?;
                 }
             }
             SsfToken::Second(raw) => {
                 if raw.len() == 1 {
-                    out.push_str(&second.to_string());
+                    out.push_str(&second.to_string())?;
                 } else {
-                    out.push_str(&format!("{:02}", second));
+                    out.push_str(&format!("{:02}", second))?;
                 }
             }
             SsfToken::ElapsedHours(n) => {
+                if *n > max_chars {
+                    return None;
+                }
                 let eh = total_secs_elapsed / 3600;
-                out.push_str(&format!("{:0width$}", eh, width = *n));
+                out.push_str(&format!("{:0width$}", eh, width = *n))?;
             }
             SsfToken::ElapsedMinutes(n) => {
+                if *n > max_chars {
+                    return None;
+                }
                 let em = total_secs_elapsed / 60;
-                out.push_str(&format!("{:0width$}", em, width = *n));
+                out.push_str(&format!("{:0width$}", em, width = *n))?;
             }
             SsfToken::ElapsedSeconds(n) => {
-                out.push_str(&format!("{:0width$}", total_secs_elapsed, width = *n));
+                if *n > max_chars {
+                    return None;
+                }
+                out.push_str(&format!("{:0width$}", total_secs_elapsed, width = *n))?;
             }
             SsfToken::AmPm { upper, short, .. } => {
                 let is_pm = hour24 >= 12;
@@ -1291,14 +1395,14 @@ fn format_datetime_tokens(
                         (false, true, true) => "p",
                     }
                 };
-                out.push_str(label);
+                out.push_str(label)?;
             }
-            SsfToken::Placeholder(c) => out.push(*c),
+            SsfToken::Placeholder(c) => out.push_char(*c)?,
             _ => {}
         }
         idx += 1;
     }
-    out
+    Some(out.into_string())
 }
 
 fn format_scientific_fixed(val: f64, frac_digits: usize, culture: &NumberCulture) -> String {
@@ -1324,23 +1428,33 @@ fn format_scientific_fixed(val: f64, frac_digits: usize, culture: &NumberCulture
     out
 }
 
-fn format_numeric_tokens(
+fn try_format_numeric_tokens(
     tokens: &[SsfToken],
     magnitude: f64,
     prepend_minus: bool,
     culture: &NumberCulture,
-) -> String {
+    max_chars: usize,
+) -> Option<String> {
     // Check scientific / engineering exponent token (`0.00E+00`, `##0.0E+0`).
     if let Some(exp_pos) = tokens
         .iter()
         .position(|t| matches!(t, SsfToken::Exponent { .. }))
     {
-        return format_scientific_section(tokens, exp_pos, magnitude, prepend_minus, culture);
+        return try_format_scientific_section(
+            tokens,
+            exp_pos,
+            magnitude,
+            prepend_minus,
+            culture,
+            max_chars,
+        );
     }
 
     // Check fraction format (`# ?/?`, `# ??/??`, `?/?`, `# ?/8`).
-    if let Some(frac_out) = try_format_fraction_section(tokens, magnitude, prepend_minus, culture) {
-        return frac_out;
+    if let Some(frac_res) =
+        try_format_fraction_section(tokens, magnitude, prepend_minus, culture, max_chars)
+    {
+        return frac_res;
     }
 
     let percent_count = tokens
@@ -1423,6 +1537,9 @@ fn format_numeric_tokens(
     scaled = round_15_significant(scaled);
 
     let max_frac = frac_placeholders.len();
+    if max_frac > max_chars || int_placeholders.len() > max_chars {
+        return None;
+    }
     let (int_digits_raw, frac_digits_raw) = round_to_decimal_strings(scaled, max_frac);
 
     // Determine fractional placeholder outputs ('0' keeps trailing zero, '#' drops, '?' spaces).
@@ -1484,85 +1601,92 @@ fn format_numeric_tokens(
         .iter()
         .filter(|c| c.is_some_and(|ch| ch.is_ascii_digit()))
         .count();
+    let group_sep_count = if use_thousands && total_int_digits > 3 {
+        (total_int_digits - 1) / 3
+    } else {
+        0
+    };
+    if total_int_digits.saturating_add(group_sep_count) > max_chars {
+        return None;
+    }
     let has_any_digit =
         total_int_digits > 0 || frac_slot_chars.iter().any(|c| c.is_ascii_digit());
 
     if int_ph_indices.is_empty() && frac_ph_indices.is_empty() && dec_pos.is_none() {
-        let mut out = String::new();
+        let mut out = BoundedOut::with_capacity(16, max_chars);
         if prepend_minus && has_any_digit {
-            out.push('-');
+            out.push_char('-')?;
         }
-        append_non_numeric_tokens(&mut out, tokens);
-        return out;
+        out.push_non_numeric_tokens(tokens)?;
+        return Some(out.into_string());
     }
 
-    let mut out = String::with_capacity(total_slots + last_keep + 16);
+    let mut out = BoundedOut::with_capacity(total_slots + last_keep + 16, max_chars);
     if prepend_minus && has_any_digit {
-        out.push('-');
+        out.push_char('-')?;
     }
 
     let mut seen_int_digits = 0usize;
-    let push_int_slot = |out: &mut String, opt_ch: Option<char>, seen: &mut usize| {
+    let push_int_slot = |out: &mut BoundedOut, opt_ch: Option<char>, seen: &mut usize| -> Option<()> {
         if let Some(ch) = opt_ch {
-            out.push(ch);
+            out.push_char(ch)?;
             if ch.is_ascii_digit() {
                 *seen += 1;
                 let remaining = total_int_digits - *seen;
                 if use_thousands && remaining > 0 && remaining % 3 == 0 {
-                    out.push(culture.group_sep);
+                    out.push_char(culture.group_sep)?;
                 }
             }
         }
+        Some(())
     };
 
     if !int_ph_indices.is_empty() {
-        append_non_numeric_tokens(&mut out, &int_tokens[..int_ph_indices[0]]);
+        out.push_non_numeric_tokens(&int_tokens[..int_ph_indices[0]])?;
         for &opt_ch in int_slot_chars.iter().take(extra_digits) {
-            push_int_slot(&mut out, opt_ch, &mut seen_int_digits);
+            push_int_slot(&mut out, opt_ch, &mut seen_int_digits)?;
         }
         for k in 0..ph_count {
-            push_int_slot(&mut out, int_slot_chars[extra_digits + k], &mut seen_int_digits);
+            push_int_slot(&mut out, int_slot_chars[extra_digits + k], &mut seen_int_digits)?;
             if k + 1 < ph_count {
-                append_non_numeric_tokens(
-                    &mut out,
+                out.push_non_numeric_tokens(
                     &int_tokens[int_ph_indices[k] + 1..int_ph_indices[k + 1]],
-                );
+                )?;
             }
         }
         if dec_pos.is_some() {
-            append_non_numeric_tokens(&mut out, &int_tokens[int_ph_indices[ph_count - 1] + 1..]);
+            out.push_non_numeric_tokens(&int_tokens[int_ph_indices[ph_count - 1] + 1..])?;
         }
     } else {
         // Formats starting directly with `.00` (no integer placeholders before decimal point).
-        append_non_numeric_tokens(&mut out, int_tokens);
+        out.push_non_numeric_tokens(int_tokens)?;
         for &opt_ch in &int_slot_chars {
-            push_int_slot(&mut out, opt_ch, &mut seen_int_digits);
+            push_int_slot(&mut out, opt_ch, &mut seen_int_digits)?;
         }
     }
 
     if dec_pos.is_some() {
         if !frac_slot_chars.is_empty() {
-            out.push(culture.decimal_sep);
+            out.push_char(culture.decimal_sep)?;
             if !frac_ph_indices.is_empty() {
-                append_non_numeric_tokens(&mut out, &frac_tokens[..frac_ph_indices[0]]);
+                out.push_non_numeric_tokens(&frac_tokens[..frac_ph_indices[0]])?;
                 for (j, &fch) in frac_slot_chars.iter().enumerate() {
-                    out.push(fch);
+                    out.push_char(fch)?;
                     if j + 1 < frac_slot_chars.len() {
-                        append_non_numeric_tokens(
-                            &mut out,
+                        out.push_non_numeric_tokens(
                             &frac_tokens[frac_ph_indices[j] + 1..frac_ph_indices[j + 1]],
-                        );
+                        )?;
                     }
                 }
             }
         }
         let suffix_start = frac_ph_indices.last().map_or(0, |&idx| idx + 1);
-        append_non_numeric_tokens(&mut out, &frac_tokens[suffix_start..]);
+        out.push_non_numeric_tokens(&frac_tokens[suffix_start..])?;
     } else if let Some(&last_int_idx) = int_ph_indices.last() {
-        append_non_numeric_tokens(&mut out, &int_tokens[last_int_idx + 1..]);
+        out.push_non_numeric_tokens(&int_tokens[last_int_idx + 1..])?;
     }
 
-    out
+    Some(out.into_string())
 }
 
 #[derive(Clone, Copy)]
@@ -1634,7 +1758,8 @@ fn try_format_fraction_section(
     magnitude: f64,
     prepend_minus: bool,
     culture: &NumberCulture,
-) -> Option<String> {
+    max_chars: usize,
+) -> Option<Option<String>> {
     if tokens
         .iter()
         .any(|t| matches!(t, SsfToken::DecimalPoint | SsfToken::Percent | SsfToken::Exponent { .. }))
@@ -1796,30 +1921,36 @@ fn try_format_fraction_section(
             } else {
                 int_digits_raw
             };
-            let mut out = String::new();
-            if prepend_minus {
-                out.push('-');
+            let mut out = BoundedOut::with_capacity(32, max_chars);
+            if prepend_minus && out.push_char('-').is_none() {
+                return Some(None);
             }
-            append_non_numeric_tokens(&mut out, prefix_tokens);
-            out.push_str(&whole_formatted);
-            out.push_str(trailing_lit_suffix);
-            append_non_numeric_tokens(&mut out, suffix_tokens);
-            return Some(out);
+            if out.push_non_numeric_tokens(prefix_tokens).is_none()
+                || out.push_str(&whole_formatted).is_none()
+                || out.push_str(trailing_lit_suffix).is_none()
+                || out.push_non_numeric_tokens(suffix_tokens).is_none()
+            {
+                return Some(None);
+            }
+            return Some(Some(out.into_string()));
         } else {
             let prefix_tokens = &tokens[..num_start];
-            let mut out = String::new();
-            if prepend_minus {
-                out.push('-');
+            let mut out = BoundedOut::with_capacity(32, max_chars);
+            if prepend_minus && out.push_char('-').is_none() {
+                return Some(None);
             }
-            append_non_numeric_tokens(&mut out, prefix_tokens);
-            out.push_str(&int_digits_raw);
-            out.push_str(before_slash);
-            out.push('/');
-            out.push_str(leading_after_spaces);
-            out.push('1');
-            out.push_str(trailing_lit_suffix);
-            append_non_numeric_tokens(&mut out, suffix_tokens);
-            return Some(out);
+            if out.push_non_numeric_tokens(prefix_tokens).is_none()
+                || out.push_str(&int_digits_raw).is_none()
+                || out.push_str(before_slash).is_none()
+                || out.push_char('/').is_none()
+                || out.push_str(leading_after_spaces).is_none()
+                || out.push_char('1').is_none()
+                || out.push_str(trailing_lit_suffix).is_none()
+                || out.push_non_numeric_tokens(suffix_tokens).is_none()
+            {
+                return Some(None);
+            }
+            return Some(Some(out.into_string()));
         }
     }
 
@@ -1845,11 +1976,13 @@ fn try_format_fraction_section(
         }
 
         let is_nonzero_rendered = whole > 0 || num > 0;
-        let mut out = String::new();
-        if prepend_minus && is_nonzero_rendered {
-            out.push('-');
+        let mut out = BoundedOut::with_capacity(32, max_chars);
+        if prepend_minus && is_nonzero_rendered && out.push_char('-').is_none() {
+            return Some(None);
         }
-        append_non_numeric_tokens(&mut out, prefix_tokens);
+        if out.push_non_numeric_tokens(prefix_tokens).is_none() {
+            return Some(None);
+        }
 
         let whole_chars: Vec<char> = whole.to_string().chars().collect();
         let whole_formatted = if use_thousands {
@@ -1858,27 +1991,30 @@ fn try_format_fraction_section(
             whole_chars.into_iter().collect()
         };
 
-        if num == 0 {
-            out.push_str(&whole_formatted);
+        let ok = if num == 0 {
+            out.push_str(&whole_formatted).is_some()
         } else if whole > 0 || int_requires_zero {
-            out.push_str(&whole_formatted);
-            append_non_numeric_tokens(&mut out, mid_sep_tokens);
-            out.push_str(&num.to_string());
-            out.push_str(before_slash);
-            out.push('/');
-            out.push_str(leading_after_spaces);
-            out.push_str(&den.to_string());
+            out.push_str(&whole_formatted).is_some()
+                && out.push_non_numeric_tokens(mid_sep_tokens).is_some()
+                && out.push_str(&num.to_string()).is_some()
+                && out.push_str(before_slash).is_some()
+                && out.push_char('/').is_some()
+                && out.push_str(leading_after_spaces).is_some()
+                && out.push_str(&den.to_string()).is_some()
         } else {
-            out.push_str(&num.to_string());
-            out.push_str(before_slash);
-            out.push('/');
-            out.push_str(leading_after_spaces);
-            out.push_str(&den.to_string());
+            out.push_str(&num.to_string()).is_some()
+                && out.push_str(before_slash).is_some()
+                && out.push_char('/').is_some()
+                && out.push_str(leading_after_spaces).is_some()
+                && out.push_str(&den.to_string()).is_some()
+        };
+        if !ok
+            || out.push_str(trailing_lit_suffix).is_none()
+            || out.push_non_numeric_tokens(suffix_tokens).is_none()
+        {
+            return Some(None);
         }
-
-        out.push_str(trailing_lit_suffix);
-        append_non_numeric_tokens(&mut out, suffix_tokens);
-        Some(out)
+        Some(Some(out.into_string()))
     } else {
         // Improper fraction (`N/D`).
         let prefix_tokens = &tokens[..num_start];
@@ -1901,31 +2037,35 @@ fn try_format_fraction_section(
             FractionDenSpec::Fixed(d) => ((clean * (d as f64)).round() as u64, d),
         };
 
-        let mut out = String::new();
-        if prepend_minus && num > 0 {
-            out.push('-');
+        let mut out = BoundedOut::with_capacity(32, max_chars);
+        if prepend_minus && num > 0 && out.push_char('-').is_none() {
+            return Some(None);
         }
-        append_non_numeric_tokens(&mut out, prefix_tokens);
-        out.push_str(&num.to_string());
-        out.push_str(before_slash);
-        out.push('/');
-        out.push_str(leading_after_spaces);
-        out.push_str(&den.to_string());
-        out.push_str(trailing_lit_suffix);
-        append_non_numeric_tokens(&mut out, suffix_tokens);
-        Some(out)
+        if out.push_non_numeric_tokens(prefix_tokens).is_none()
+            || out.push_str(&num.to_string()).is_none()
+            || out.push_str(before_slash).is_none()
+            || out.push_char('/').is_none()
+            || out.push_str(leading_after_spaces).is_none()
+            || out.push_str(&den.to_string()).is_none()
+            || out.push_str(trailing_lit_suffix).is_none()
+            || out.push_non_numeric_tokens(suffix_tokens).is_none()
+        {
+            return Some(None);
+        }
+        Some(Some(out.into_string()))
     }
 }
 
-fn format_scientific_section(
+fn try_format_scientific_section(
     tokens: &[SsfToken],
     exp_pos: usize,
     magnitude: f64,
     prepend_minus: bool,
     culture: &NumberCulture,
-) -> String {
+    max_chars: usize,
+) -> Option<String> {
     let SsfToken::Exponent { upper, always_sign } = tokens[exp_pos] else {
-        unreachable!()
+        return None;
     };
     let before = &tokens[..exp_pos];
     let after = &tokens[exp_pos + 1..];
@@ -1964,6 +2104,9 @@ fn format_scientific_section(
         .filter(|t| matches!(t, SsfToken::Placeholder('0')))
         .count()
         .max(1);
+    if int_placeholders.len() > max_chars || frac_count > max_chars || exp_width > max_chars {
+        return None;
+    }
 
     let clean = round_15_significant(magnitude.abs());
 
@@ -2085,40 +2228,29 @@ fn format_scientific_section(
         None => int_before,
     };
 
-    let mut out = String::new();
+    let mut out = BoundedOut::with_capacity(32, max_chars);
     if prepend_minus && clean != 0.0 {
-        out.push('-');
+        out.push_char('-')?;
     }
-    append_non_numeric_tokens(&mut out, prefix_before);
-    out.push_str(&rendered_int);
+    out.push_non_numeric_tokens(prefix_before)?;
+    out.push_str(&rendered_int)?;
     if dec_pos.is_some() && !rendered_frac.is_empty() {
-        out.push(culture.decimal_sep);
-        out.push_str(&rendered_frac);
+        out.push_char(culture.decimal_sep)?;
+        out.push_str(&rendered_frac)?;
     }
-    out.push(if upper { 'E' } else { 'e' });
+    out.push_char(if upper { 'E' } else { 'e' })?;
     if display_exp < 0 {
-        out.push('-');
+        out.push_char('-')?;
     } else if always_sign {
-        out.push('+');
+        out.push_char('+')?;
     }
     out.push_str(&format!(
         "{:0width$}",
         display_exp.unsigned_abs(),
         width = exp_width
-    ));
-    append_non_numeric_tokens(&mut out, after);
-    out
-}
-
-fn append_non_numeric_tokens(out: &mut String, slice: &[SsfToken]) {
-    for tok in slice {
-        match tok {
-            SsfToken::Literal(s) | SsfToken::QuotedLiteral(s) => out.push_str(s),
-            SsfToken::Slash => out.push('/'),
-            SsfToken::Percent => out.push('%'),
-            _ => {}
-        }
-    }
+    ))?;
+    out.push_non_numeric_tokens(after)?;
+    Some(out.into_string())
 }
 
 fn insert_group_separators(chars: &[char], group_sep: char) -> String {

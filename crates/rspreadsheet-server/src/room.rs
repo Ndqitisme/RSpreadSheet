@@ -2194,6 +2194,7 @@ fn validate_client_delta_ops(
     authenticated_peer_id: u32,
     bound_offline_peer_id: Option<u32>,
     blocked_offline_peers: &HashSet<u32>,
+    known_room_peers: &HashSet<u32>,
     incoming_ops: &[CrdtOp],
     sv_before: &StateVector,
     current_hlc: Hlc,
@@ -2202,6 +2203,7 @@ fn validate_client_delta_ops(
     let mut sim_hlc = current_hlc;
     let mut sim_sv = sv_before.clone();
     let mut active_offline_peer = bound_offline_peer_id;
+    let mut committed_own_peer = sv_before.peers.contains_key(&authenticated_peer_id);
     let mut max_seq_by_peer: HashMap<u32, u64> = HashMap::new();
     const MAX_OUT_OF_ORDER_SEQS_PER_PEER: usize = 64;
     let max_external_links = extract_external_link_count(wb);
@@ -2250,8 +2252,17 @@ fn validate_client_delta_ops(
             }
             match active_offline_peer {
                 Some(bound) if bound == op.id.peer_id => {}
-                None => {
+                None if !committed_own_peer
+                    || (!sv_before.peers.contains_key(&op.id.peer_id)
+                        && !known_room_peers.contains(&op.id.peer_id)) =>
+                {
                     active_offline_peer = Some(op.id.peer_id);
+                }
+                None => {
+                    return Err(format!(
+                        "client OP_DELTA cannot adopt existing room peer {} after committing ops under session peer {authenticated_peer_id}",
+                        op.id.peer_id
+                    ));
                 }
                 Some(bound) => {
                     return Err(format!(
@@ -2260,6 +2271,8 @@ fn validate_client_delta_ops(
                     ));
                 }
             }
+        } else if op.id.peer_id == authenticated_peer_id && !sv_before.has_seen(op.id) {
+            committed_own_peer = true;
         }
         if op.hlc.peer_id != op.id.peer_id && op.hlc.peer_id != authenticated_peer_id {
             return Err(format!(
@@ -2688,7 +2701,8 @@ impl RoomHandle {
         frame: OpDeltaFrame,
         now_ms: u64,
     ) -> Result<Vec<u8>, OpDeltaReject> {
-        let bound_offline_peer_id = {
+        // Quick pre-check before awaiting `self.inner` so disconnected or read-only peers fail fast.
+        {
             let hub = self.lock_peers();
             let Some(peer_entry) = hub.live_peers.get(&peer_id) else {
                 return Err(OpDeltaReject::SessionGone);
@@ -2696,10 +2710,9 @@ impl RoomHandle {
             if !peer_entry.role.can_write() {
                 return Err(OpDeltaReject::ForbiddenWrite);
             }
-            peer_entry.offline_peer_id
-        };
+        }
 
-        let (ack_bytes, bcast_bytes_opt, new_offline_peer_id) = {
+        let (ack_bytes, bcast_bytes_opt) = {
             let mut guard = self.inner.lock().await;
             if guard.evicted || guard.closed {
                 return Err(OpDeltaReject::SessionGone);
@@ -2713,11 +2726,18 @@ impl RoomHandle {
             let sv_before = StateVector::decode(&guard.replica.encode_state_vector())
                 .map_err(|e| OpDeltaReject::MalformedDelta(e.to_string()))?;
 
-            // Snapshot live peer IDs and their bound offline peer IDs while holding `inner`
-            // (preserving the global `inner -> peers` lock order used in `join_room`) so no
-            // connection can race-impersonate another currently online peer.
-            let blocked_offline_peers: HashSet<u32> = {
+            // Re-read this session's `bound_offline_peer_id` AND snapshot all other live peer IDs
+            // + their bound offline peer IDs while holding `self.inner` (preserving the global
+            // `inner -> peers` lock order used in `join_room`), eliminating any TOCTOU window.
+            let (bound_offline_peer_id, blocked_offline_peers) = {
                 let hub = self.lock_peers();
+                let Some(self_entry) = hub.live_peers.get(&peer_id) else {
+                    return Err(OpDeltaReject::SessionGone);
+                };
+                if !self_entry.role.can_write() {
+                    return Err(OpDeltaReject::ForbiddenWrite);
+                }
+                let bound = self_entry.offline_peer_id;
                 let mut blocked = HashSet::with_capacity(hub.live_peers.len().saturating_mul(2));
                 for (&other_id, entry) in &hub.live_peers {
                     if other_id != peer_id {
@@ -2727,7 +2747,7 @@ impl RoomHandle {
                         }
                     }
                 }
-                blocked
+                (bound, blocked)
             };
 
             let (sim_sv, resolved_offline_peer) = validate_client_delta_ops(
@@ -2735,6 +2755,7 @@ impl RoomHandle {
                 peer_id,
                 bound_offline_peer_id,
                 &blocked_offline_peers,
+                &guard.used_peer_ids,
                 &incoming_ops,
                 &sv_before,
                 guard.replica.current_hlc(),
@@ -2843,24 +2864,26 @@ impl RoomHandle {
                 }
             }
 
-            (ack_bytes, preencoded_bcast_opt, resolved_offline_peer)
-        };
-
-        if new_offline_peer_id != bound_offline_peer_id || bcast_bytes_opt.is_some() {
-            let mut hub = self.lock_peers();
-            if new_offline_peer_id != bound_offline_peer_id {
+            // Record bound `offline_peer_id` BEFORE dropping `self.inner` so no concurrent
+            // `handle_op_delta` can snapshot `blocked_offline_peers` and claim the same ID.
+            if resolved_offline_peer != bound_offline_peer_id {
+                let mut hub = self.lock_peers();
                 if let Some(entry) = hub.live_peers.get_mut(&peer_id) {
-                    entry.offline_peer_id = new_offline_peer_id;
+                    entry.offline_peer_id = resolved_offline_peer;
                 }
             }
-            if let Some(bcast_bytes) = bcast_bytes_opt {
-                hub.broadcast_encoded(
-                    Some(peer_id),
-                    &bcast_bytes,
-                    false,
-                    &self.active_peer_count,
-                );
-            }
+
+            (ack_bytes, preencoded_bcast_opt)
+        };
+
+        if let Some(bcast_bytes) = bcast_bytes_opt {
+            let mut hub = self.lock_peers();
+            hub.broadcast_encoded(
+                Some(peer_id),
+                &bcast_bytes,
+                false,
+                &self.active_peer_count,
+            );
         }
 
         Ok(ack_bytes)
@@ -4584,6 +4607,7 @@ mod tests {
                 1,
                 None,
                 &empty_blocked,
+                &guard.used_peer_ids,
                 &[bad_op],
                 &sv,
                 guard.replica.current_hlc(),

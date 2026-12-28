@@ -65,6 +65,10 @@ fn enforces_excel_32767_char_limit_across_string_builders() {
         "=TEXT(REPT(\"A\",32767),REPT(\"@\",32767))",
         "=TEXT(1234567890,REPT(\"@\",10000))",
         "=VALUETOTEXT(REPT(\"\"\"\",32767),1)",
+        "=UPPER(REPT(\"ß\",20000))",
+        "=UPPER(REPT(\"ﬃ\",20000))",
+        "=LOWER(REPT(UNICHAR(304),20000))",
+        "=PROPER(REPT(\"ﬃ \",15000))",
     ];
     for formula in overflow_cases {
         assert_eq!(
@@ -73,6 +77,38 @@ fn enforces_excel_32767_char_limit_across_string_builders() {
             "expected #VALUE! for string overflow in {formula}"
         );
     }
+
+    // SSF formatting must cap datetime, numeric, and scientific outputs to 32,767 chars on all paths.
+    let culture = rspreadsheet_locale::NumberCulture::from_locale_id("en-US");
+    let long_dt = "dddd ".repeat(6553);
+    assert!(
+        rspreadsheet_locale::try_format_excel_value(1.0, &long_dt, &culture, false, 32_767).is_none(),
+        "datetime format expanding beyond 32,767 chars must return None"
+    );
+    assert_eq!(
+        rspreadsheet_locale::format_excel_value(1.0, &long_dt, &culture, false).text,
+        "#VALUE!"
+    );
+
+    let long_num = format!("#,{}", "0".repeat(32_765));
+    assert!(
+        rspreadsheet_locale::try_format_excel_value(1.0, &long_num, &culture, false, 32_767).is_none(),
+        "numeric format with thousands separators expanding beyond 32,767 chars must return None"
+    );
+    assert_eq!(
+        rspreadsheet_locale::format_excel_value(1.0, &long_num, &culture, false).text,
+        "#VALUE!"
+    );
+
+    let long_elapsed = format!("[{}]", "h".repeat(40_000));
+    assert!(
+        rspreadsheet_locale::try_format_excel_value(1.0, &long_elapsed, &culture, false, 32_767)
+            .is_none()
+    );
+    assert_eq!(
+        rspreadsheet_locale::format_excel_value(1.0, &long_elapsed, &culture, false).text,
+        "#VALUE!"
+    );
 }
 
 #[test]

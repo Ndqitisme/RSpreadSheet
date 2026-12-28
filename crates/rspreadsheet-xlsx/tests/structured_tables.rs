@@ -338,3 +338,65 @@ fn xlsx_writer_keeps_inserted_rows_and_cols_when_table_boundary_is_deleted() {
         "tableColumns must include inserted column Thue after deleting original last column:\n{table_xml}"
     );
 }
+
+#[test]
+fn xlsx_writer_skips_quoted_sheets_and_external_refs_and_brackets_special_chars_on_col_rename() {
+    let base_bytes = build_workbook_with_table();
+    let arch = OpcArchive::read(&base_bytes).unwrap();
+    let mut opc = OpcWriter::with_deflate_level(1);
+    let custom_table1 = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" name="Bang1" displayName="Bang1" ref="A1:D4" headerRowCount="1" totalsRowCount="1">
+  <autoFilter ref="A1:D3"/>
+  <tableColumns count="4">
+    <tableColumn id="1" name="SanPham" totalsRowLabel="Tong"/>
+    <tableColumn id="2" name="SoLuong" totalsRowFunction="sum"/>
+    <tableColumn id="3" name="Gia"/>
+    <tableColumn id="4" name="ThanhTien" totalsRowFunction="sum">
+      <calculatedColumnFormula>[@SoLuong]*[@Gia]+'Report [Gia]'!A1+[1]Sheet1!A1</calculatedColumnFormula>
+      <totalsRowFormula>SUBTOTAL(109,Bang1[Gia])+'Report [Gia]'!B1</totalsRowFormula>
+    </tableColumn>
+  </tableColumns>
+  <tableStyleInfo name="TableStyleMedium9" showFirstColumn="1" showLastColumn="0" showRowStripes="1" showColumnStripes="0"/>
+</table>"#;
+    for name in [
+        "[Content_Types].xml",
+        "_rels/.rels",
+        "xl/workbook.xml",
+        "xl/_rels/workbook.xml.rels",
+        "xl/styles.xml",
+        "xl/worksheets/sheet1.xml",
+        "xl/worksheets/_rels/sheet1.xml.rels",
+        "xl/tables/table1.xml",
+    ] {
+        if name == "xl/tables/table1.xml" {
+            opc.add_auto(name, custom_table1.as_bytes()).unwrap();
+        } else {
+            opc.add_auto(name, arch.get(name).unwrap()).unwrap();
+        }
+    }
+    let bytes = opc.finish();
+
+    let (mut wb, _) = read_xlsx_bytes(&bytes, &LoadOptions::default()).unwrap();
+    let sid = wb.strings.intern("Gia|VND");
+    let _ = wb.sheets[0].set_value_at(0, 2, CellValue::Text(sid));
+
+    let saved = write_xlsx_bytes(&wb, &EmptyFormulaSource).unwrap();
+    let arch2 = OpcArchive::read(&saved).unwrap();
+    let table_xml = std::str::from_utf8(arch2.get("xl/tables/table1.xml").unwrap()).unwrap();
+    assert!(
+        table_xml.contains(
+            "<calculatedColumnFormula>[@SoLuong]*[@[Gia|VND]]+&apos;Report [Gia]&apos;!A1+[1]Sheet1!A1</calculatedColumnFormula>"
+        ) || table_xml.contains(
+            "<calculatedColumnFormula>[@SoLuong]*[@[Gia|VND]]+'Report [Gia]'!A1+[1]Sheet1!A1</calculatedColumnFormula>"
+        ),
+        "single-quoted sheet name and external workbook prefix must remain untouched while | triggers inner brackets:\n{table_xml}"
+    );
+    assert!(
+        table_xml.contains(
+            "<totalsRowFormula>SUBTOTAL(109,Bang1[Gia|VND])+&apos;Report [Gia]&apos;!B1</totalsRowFormula>"
+        ) || table_xml.contains(
+            "<totalsRowFormula>SUBTOTAL(109,Bang1[Gia|VND])+'Report [Gia]'!B1</totalsRowFormula>"
+        ),
+        "totalsRowFormula must leave single-quoted sheet name untouched:\n{table_xml}"
+    );
+}

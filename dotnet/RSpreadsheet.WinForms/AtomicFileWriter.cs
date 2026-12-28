@@ -91,6 +91,14 @@ internal static class AtomicFileWriter
                         File.Move(tempPath, fullPath, overwrite: true);
                         return;
                     }
+                    catch (IOException)
+                    {
+                        // Cross-volume symlinks/reparse points or network shares without ReplaceFileW:
+                        // fall back to atomic overwrite move (transient sharing violations still bubble
+                        // into the outer retry loop cleanly).
+                        File.Move(tempPath, fullPath, overwrite: true);
+                        return;
+                    }
                 }
 
                 File.Move(tempPath, fullPath, overwrite: true);

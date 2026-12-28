@@ -110,9 +110,33 @@ pub const LAN_SESSION_META_FILE: &str = "lan-session.json";
 /// recovery or deletion while a LAN share is live.
 pub const LAN_SESSION_LOCK_FILE: &str = "lan-session.lock";
 
+/// Clears a stale read-only attribute on a lock file safely (clearing `FILE_ATTRIBUTE_READONLY`
+/// on Windows, or granting owner-only write bit `0o200` on Unix without making it world-writable).
+fn clear_lock_file_readonly(lock_path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(lock_path) else {
+        return false;
+    };
+    let mut perms = meta.permissions();
+    if !perms.readonly() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(perms.mode() | 0o200);
+    }
+    fs::set_permissions(lock_path, perms).is_ok()
+}
+
 /// Acquires an exclusive OS file lock inside `session_dir` for the lifetime of an active LAN share.
 pub fn acquire_lan_session_lock(session_dir: &Path) -> Option<fs::File> {
     let lock_path = session_dir.join(LAN_SESSION_LOCK_FILE);
+    let _ = clear_lock_file_readonly(&lock_path);
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
@@ -128,12 +152,14 @@ pub fn acquire_lan_session_lock(session_dir: &Path) -> Option<fs::File> {
     }
     #[cfg(not(windows))]
     {
-        fs::OpenOptions::new()
+        let file = fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
             .open(&lock_path)
-            .ok()
+            .ok()?;
+        file.try_lock().ok()?;
+        Some(file)
     }
 }
 
@@ -146,22 +172,55 @@ pub fn is_lan_session_locked(session_dir: &Path) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        match fs::OpenOptions::new()
-            .write(true)
-            .share_mode(0)
-            .open(&lock_path)
-        {
+        let probe = |path: &Path| {
+            fs::OpenOptions::new()
+                .write(true)
+                .share_mode(0)
+                .open(path)
+        };
+        match probe(&lock_path) {
             Ok(_) => false,
-            Err(err) => matches!(
-                err.raw_os_error(),
-                Some(32) | Some(33) // ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION
-            ) || err.kind() == std::io::ErrorKind::PermissionDenied,
+            Err(err) => {
+                if matches!(err.raw_os_error(), Some(32) | Some(33)) {
+                    return true; // ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION
+                }
+                if err.kind() == std::io::ErrorKind::PermissionDenied {
+                    // A stale ReadOnly attribute must not lock out crash recovery forever;
+                    // clear ReadOnly and re-probe to distinguish live sharing violations.
+                    if clear_lock_file_readonly(&lock_path) {
+                        return match probe(&lock_path) {
+                            Ok(_) => false,
+                            Err(e2) => matches!(e2.raw_os_error(), Some(32) | Some(33)),
+                        };
+                    }
+                    return true;
+                }
+                false
+            }
         }
     }
     #[cfg(not(windows))]
     {
-        let _ = lock_path;
-        false
+        let open_rw = || fs::OpenOptions::new().read(true).write(true).open(&lock_path);
+        let file = match open_rw() {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                let _ = clear_lock_file_readonly(&lock_path);
+                match open_rw() {
+                    Ok(f) => f,
+                    Err(_) => return false,
+                }
+            }
+            Err(_) => return false,
+        };
+        match file.try_lock() {
+            Ok(()) => {
+                let _ = file.unlock();
+                false
+            }
+            Err(std::fs::TryLockError::WouldBlock) => true,
+            Err(_) => false,
+        }
     }
 }
 
