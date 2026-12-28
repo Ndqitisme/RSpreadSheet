@@ -1,0 +1,17 @@
+[package]
+name = "rspreadsheet-cli"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.89"
+license.workspace = true
+repository.workspace = true
+description = "Headless batch spreadsheet CLI (inspect, eval, convert, recalc) powered by RSpreadsheet."
+
+[[bin]]
+name = "rspreadsheet-cli"
+path = "src/main.rs"
+
+[dependencies]
+rspreadsheet = { path = "../../crates/rspreadsheet" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
