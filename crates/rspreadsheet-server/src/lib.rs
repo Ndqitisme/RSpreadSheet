@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 pub mod auth;
-pub mod crdt_formula;
+pub use rspreadsheet_calc::formula_codec as crdt_formula;
 pub mod error;
 pub mod room;
 pub mod static_files;

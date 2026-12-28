@@ -17,7 +17,7 @@ mod custom_functions;
 mod data_tools;
 pub mod error;
 mod filter;
-pub mod formula_codec;
+pub use rspreadsheet_calc::formula_codec;
 mod goal_seek;
 mod rules;
 mod smart_data;

@@ -18,7 +18,7 @@ path = "src/main.rs"
 [dependencies]
 rspreadsheet-model = { path = "../rspreadsheet-model" }
 rspreadsheet-locale = { path = "../rspreadsheet-locale" }
-rspreadsheet-calc = { path = "../rspreadsheet-calc" }
+rspreadsheet-calc = { path = "../rspreadsheet-calc", features = ["collab"] }
 rspreadsheet-collab = { path = "../rspreadsheet-collab" }
 rspreadsheet-xlsx = { path = "../rspreadsheet-xlsx" }
 axum = { version = "0.8.4", default-features = false, features = [

@@ -9,6 +9,7 @@
 pub mod ast;
 pub mod criteria;
 pub mod eval;
+pub mod formula_codec;
 pub mod functions;
 pub mod graph;
 pub mod parser;

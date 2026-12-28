@@ -12,7 +12,7 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 default = ["collab"]
-collab = ["dep:rspreadsheet-collab"]
+collab = ["dep:rspreadsheet-collab", "rspreadsheet-calc/collab"]
 
 [dependencies]
 rspreadsheet-calc = { path = "../rspreadsheet-calc" }
