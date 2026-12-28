@@ -1,8 +1,8 @@
 //! Excel Engineering functions (49 functions):
-//! - Base conversions (`BIN2*`, `DEC2*`, `HEX2*`, `OCT2*`) in [`number_basis`]
-//! - Complex number arithmetic & trigonometry (`COMPLEX`, `IM*`) in [`complex`]
-//! - Modified & ordinary Bessel functions (`BESSELI`, `BESSELJ`, `BESSELK`, `BESSELY`) in [`bessel`]
-//! - Physical unit conversion (`CONVERT`) in [`convert`]
+//! - Base conversions (`BIN2*`, `DEC2*`, `HEX2*`, `OCT2*`) in `number_basis`
+//! - Complex number arithmetic & trigonometry (`COMPLEX`, `IM*`) in `complex`
+//! - Modified & ordinary Bessel functions (`BESSELI`, `BESSELJ`, `BESSELK`, `BESSELY`) in `bessel`
+//! - Physical unit conversion (`CONVERT`) in `convert`
 //! - Error functions & step indicators (`ERF`, `ERF.PRECISE`, `ERFC`, `ERFC.PRECISE`, `DELTA`, `GESTEP`)
 
 mod bessel;

@@ -7,8 +7,8 @@ use std::sync::{Arc, RwLock};
 use crate::axis::{AxisError, AxisIndex, DEFAULT_COL_WIDTH_PX, DEFAULT_ROW_HEIGHT_PX};
 use crate::drawing::SheetDrawing;
 use crate::features::{
-    AutoFilterState, CellComment, ConditionalFormatRule, DataValidationRule, Hyperlink, MergeError,
-    MergedRegion, PageSetup, TableDef,
+    AutoFilterState, CellComment, ConditionalFormatRule, DataBarExt, DataValidationRule,
+    Hyperlink, MergeError, MergedRegion, PageSetup, RuleId, TableDef,
 };
 use crate::hash::CoordHashMap;
 use crate::ids::{
@@ -859,6 +859,8 @@ pub struct SheetStore {
     pub show_formulas: bool,
     pub merges: Vec<MergedRegion>,
     pub conditional_formats: Vec<ConditionalFormatRule>,
+    /// Side-map of Excel 2010+ (`x14:dataBar`) extended formatting options keyed by [`RuleId`].
+    pub data_bar_exts: CoordHashMap<RuleId, DataBarExt>,
     pub data_validations: Vec<DataValidationRule>,
     pub auto_filter: Option<AutoFilterState>,
     pub tables: Vec<TableDef>,
@@ -892,6 +894,7 @@ impl PartialEq for SheetStore {
             && self.show_formulas == other.show_formulas
             && self.merges == other.merges
             && self.conditional_formats == other.conditional_formats
+            && self.data_bar_exts == other.data_bar_exts
             && self.data_validations == other.data_validations
             && self.auto_filter == other.auto_filter
             && self.tables == other.tables
@@ -928,6 +931,7 @@ impl SheetStore {
             show_formulas: false,
             merges: Vec::new(),
             conditional_formats: Vec::new(),
+            data_bar_exts: CoordHashMap::default(),
             data_validations: Vec::new(),
             auto_filter: None,
             tables: Vec::new(),
@@ -944,6 +948,18 @@ impl SheetStore {
             active_merges_cache: ActiveMergesCacheSlot::default(),
             formula_clear_epoch: 1,
         }
+    }
+
+    /// Returns the Excel 2010+ (`x14:dataBar`) extended metadata associated with `rule_id`, if any.
+    #[inline]
+    pub fn data_bar_ext(&self, rule_id: RuleId) -> Option<&DataBarExt> {
+        self.data_bar_exts.get(&rule_id)
+    }
+
+    /// Associates Excel 2010+ (`x14:dataBar`) extended metadata with a conditional format `rule_id`.
+    #[inline]
+    pub fn set_data_bar_ext(&mut self, rule_id: RuleId, ext: DataBarExt) {
+        self.data_bar_exts.insert(rule_id, ext);
     }
 
     /// Creates a worksheet pre-populated with `initial_rows x initial_cols` axis IDs (`peer_id = 0`),

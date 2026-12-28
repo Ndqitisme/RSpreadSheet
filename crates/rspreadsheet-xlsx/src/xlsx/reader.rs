@@ -1831,6 +1831,17 @@ impl XlsxStreamLoader {
                                             &st.root_xmlns,
                                         )?;
                                         let raw = take_ext_data_validations(raw, wb, st.sheet_id)?;
+                                        let raw = match raw {
+                                            Some(bytes) => {
+                                                crate::xlsx::x14_cf::take_ext_conditional_formattings(
+                                                    bytes,
+                                                    wb,
+                                                    st.sheet_id,
+                                                    &self.stylesheet.palette,
+                                                )?
+                                            }
+                                            None => None,
+                                        };
                                         sheet_mut_or_err(wb, st.sheet_id)?.raw_ext_lst = raw;
                                     }
                                     _ => skip_element(&mut st.reader, &e)?,
@@ -2592,6 +2603,15 @@ fn parse_worksheet_xml_reader<R: BufRead>(
                 "extLst" => {
                     let raw = capture_raw_element_with_ns(&mut reader, &e, false, &root_xmlns)?;
                     let raw = take_ext_data_validations(raw, wb, sheet_id)?;
+                    let raw = match raw {
+                        Some(bytes) => crate::xlsx::x14_cf::take_ext_conditional_formattings(
+                            bytes,
+                            wb,
+                            sheet_id,
+                            &stylesheet.palette,
+                        )?,
+                        None => None,
+                    };
                     sheet_mut_or_err(wb, sheet_id)?.raw_ext_lst = raw;
                 }
                 _ => skip_element(&mut reader, &e)?,
@@ -4825,6 +4845,7 @@ fn parse_cf_rule<R: BufRead>(
     let mut color_scale: Option<ConditionalFormatKind> = None;
     let mut data_bar: Option<ConditionalFormatKind> = None;
     let mut icon_set: Option<ConditionalFormatKind> = None;
+    let mut x14_id: Option<String> = None;
 
     if !is_empty {
         let mut buf = Vec::new();
@@ -4847,6 +4868,13 @@ fn parse_cf_rule<R: BufRead>(
                     }
                     "iconSet" => {
                         icon_set = parse_icon_set_inner(reader, &inner)?;
+                    }
+                    "extLst" => {
+                        if let Some(found_id) =
+                            crate::xlsx::x14_cf::parse_cf_rule_ext_x14_id(reader)?
+                        {
+                            x14_id = Some(found_id);
+                        }
                     }
                     _ => skip_element(reader, &inner)?,
                 },
@@ -4934,6 +4962,17 @@ fn parse_cf_rule<R: BufRead>(
     };
 
     let id = RuleId(sh.conditional_formats.len() as u64 + 1);
+    if matches!(kind, ConditionalFormatKind::DataBar { .. }) {
+        if let Some(guid) = x14_id {
+            sh.data_bar_exts.insert(
+                id,
+                rspreadsheet_model::DataBarExt {
+                    x14_id: Some(guid),
+                    ..rspreadsheet_model::DataBarExt::default()
+                },
+            );
+        }
+    }
     sh.conditional_formats.push(ConditionalFormatRule {
         id,
         ranges: ranges.to_vec(),

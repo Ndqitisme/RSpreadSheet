@@ -8,6 +8,7 @@
 
 pub mod ast;
 pub mod criteria;
+pub mod diagnostics;
 pub mod eval;
 pub mod functions;
 pub mod graph;
@@ -21,6 +22,7 @@ pub use ast::{
     parse_external_workbook_index, scan_raw_external_workbook_indices,
 };
 pub use criteria::{CompiledCriteria, WildcardMatcher};
+pub use diagnostics::{ErrorDiagnostic, ErrorDiagnosticMap, diagnose_cell_error};
 pub use eval::{DynamicDep, EvalSession, MAX_ARRAY_CELLS, MAX_EVAL_DEPTH};
 pub use functions::{SUPPORTED_FUNCTIONS, builtin_function_count, is_known_builtin};
 pub use graph::{CalcGraph, RecalcReport};

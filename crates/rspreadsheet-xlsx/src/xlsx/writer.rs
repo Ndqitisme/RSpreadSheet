@@ -2145,13 +2145,25 @@ fn write_worksheet_xml_to<W: Write>(
         unique_priorities[idx] = desired;
         next_prio = desired.saturating_add(1);
     }
+    let mut x14_cf_fragments: Vec<String> = Vec::new();
     for (r_idx, rule) in sh.conditional_formats.iter().enumerate() {
         if let Some(sqref) = format_sqref(&rule.ranges, sh) {
             let dxf_id = dxf_index_map.get(&((sheet_idx << 20) | r_idx)).copied();
             let priority = unique_priorities[r_idx];
             let (row, col) = rule_base_cell(&rule.ranges, sh).unwrap_or_default();
             let first_cell = format_a1(row, col, false, false);
-            write_conditional_format_rule(&mut writer, rule, priority, &sqref, &first_cell, dxf_id)?;
+            let db_ext = sh.data_bar_ext(rule.id);
+            write_conditional_format_rule(
+                &mut writer,
+                rule,
+                sheet_idx,
+                priority,
+                &sqref,
+                &first_cell,
+                dxf_id,
+                db_ext,
+                &mut x14_cf_fragments,
+            )?;
         }
     }
 
@@ -2432,12 +2444,15 @@ fn write_worksheet_xml_to<W: Write>(
             .map_err(|e| IoError::Xml(e.to_string()))?;
     }
 
-    // 21. Preserved worksheet-level `<extLst>` (guaranteed W3C XML Namespace complete!).
-    if let Some(ref raw_ext) = sh.raw_ext_lst {
-        let ns_safe = ensure_ext_lst_namespaces(raw_ext, &[], &["r"])?;
+    // 21. Worksheet-level `<extLst>` (merges generated x14:conditionalFormattings DataBars with
+    //     any preserved `<extLst>` while guaranteeing W3C XML Namespace completeness).
+    if let Some(merged_ext) = crate::xlsx::x14_cf::merge_worksheet_ext_lst(
+        sh.raw_ext_lst.as_deref(),
+        &x14_cf_fragments,
+    )? {
         writer
             .get_mut()
-            .write_all(&ns_safe)
+            .write_all(&merged_ext)
             .map_err(|e| IoError::Xml(e.to_string()))?;
     }
 
@@ -3295,13 +3310,17 @@ fn write_data_validation_rule<W: Write>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_conditional_format_rule<W: Write>(
     writer: &mut Writer<W>,
     rule: &rspreadsheet_model::ConditionalFormatRule,
+    sheet_idx: usize,
     priority: i32,
     sqref: &str,
     first_cell: &str,
     dxf_id: Option<u32>,
+    data_bar_ext: Option<&rspreadsheet_model::DataBarExt>,
+    x14_cf_fragments: &mut Vec<String>,
 ) -> Result<(), IoError> {
     let mut cf_root = BytesStart::new("conditionalFormatting");
     cf_root.push_attribute(("sqref", sqref));
@@ -3393,8 +3412,9 @@ fn write_conditional_format_rule<W: Write>(
             min,
             max,
             fill_argb,
+            border_argb,
+            negative_fill_argb,
             show_value,
-            ..
         } => {
             r_elem.extend_attributes([("type", "dataBar"), ("priority", prio_s.as_str())]);
             writer
@@ -3418,6 +3438,27 @@ fn write_conditional_format_rule<W: Write>(
             writer
                 .write_event(Event::End(BytesEnd::new("dataBar")))
                 .map_err(|e| IoError::Xml(e.to_string()))?;
+            if crate::xlsx::x14_cf::databar_needs_x14(
+                *border_argb,
+                *negative_fill_argb,
+                data_bar_ext,
+            ) {
+                let guid =
+                    crate::xlsx::x14_cf::resolve_databar_guid(sheet_idx, rule.id, data_bar_ext);
+                crate::xlsx::x14_cf::write_cf_rule_x14_id_ext(writer, &guid)?;
+                let default_ext = rspreadsheet_model::DataBarExt::default();
+                let eff_ext = data_bar_ext.unwrap_or(&default_ext);
+                let frag = crate::xlsx::x14_cf::build_x14_databar_fragment(
+                    &guid,
+                    sqref,
+                    min,
+                    max,
+                    *border_argb,
+                    *negative_fill_argb,
+                    eff_ext,
+                )?;
+                x14_cf_fragments.push(frag);
+            }
             writer
                 .write_event(Event::End(BytesEnd::new("cfRule")))
                 .map_err(|e| IoError::Xml(e.to_string()))?;

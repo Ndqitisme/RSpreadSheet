@@ -28,13 +28,13 @@ pub use drawing::{
     SheetDrawing,
 };
 pub use features::{
-    AutoFilterState, CellComment, CfValueObject, ColumnFilter, ColumnFilterKind, FilterCondition,
-    ComparisonOperator, ConditionalFormatKind, ConditionalFormatRule, DataValidationKind,
-    DataValidationRule, DxfStyle, HeaderFooterSetup, Hyperlink, IconSetKind, MergeError,
-    MergedRegion, PageMargins, PageOrder, PageOrientation, PageSetup, PaperSize, RuleId, SortOrder,
-    SortSpec, TableColumnDef, TableDef, TableStyleInfo, TextOperator, TimePeriod,
-    TotalsRowFunction, ValidationErrorStyle,
-    resolve_stable_range, rule_base_cell,
+    AutoFilterState, CellComment, CfValueObject, ColumnFilter, ColumnFilterKind,
+    ComparisonOperator, ConditionalFormatKind, ConditionalFormatRule, DataBarAxisPosition,
+    DataBarDirection, DataBarExt, DataValidationKind, DataValidationRule, DxfStyle,
+    FilterCondition, HeaderFooterSetup, Hyperlink, IconSetKind, MergeError, MergedRegion,
+    PageMargins, PageOrder, PageOrientation, PageSetup, PaperSize, RuleId, SortOrder, SortSpec,
+    TableColumnDef, TableDef, TableStyleInfo, TextOperator, TimePeriod, TotalsRowFunction,
+    ValidationErrorStyle, resolve_stable_range, rule_base_cell,
 };
 pub use hash::{CoordBuildHasher, CoordHashMap, CoordHashSet, CoordHasher};
 pub use ids::{
