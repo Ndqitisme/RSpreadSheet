@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::document_manager::{
-    DocumentError, DocumentManager, OpenedTabPayload, PendingRecoveryWrite, RecoveryManifest,
-    TabId, convert_xls_to_xlsx_bytes,
+    DocumentError, DocumentManager, LanSessionMetadata, OpenedTabPayload, PendingRecoveryWrite,
+    RecoveryManifest, TabId, convert_xls_to_xlsx_bytes,
 };
 use crate::file_assoc::{
     RegistryBackend, register_current_user_file_associations,
@@ -195,6 +195,18 @@ pub fn document_error_code_and_details(err: &DocumentError) -> (&'static str, Op
             "CORRUPT_RECOVERY",
             Some(json!({
                 "tabId": tab_id,
+            })),
+        ),
+        DocumentError::InvalidLanSession { session_id, .. } => (
+            "INVALID_LAN_SESSION",
+            Some(json!({
+                "sessionId": session_id,
+            })),
+        ),
+        DocumentError::CorruptLanRecovery { session_id, .. } => (
+            "CORRUPT_LAN_RECOVERY",
+            Some(json!({
+                "sessionId": session_id,
             })),
         ),
     }
@@ -753,6 +765,11 @@ impl IpcRouter {
                     .docs
                     .list_recoverable_sessions()
                     .unwrap_or_default();
+                let active_lan_wal = self.lan.active_session_wal_dir();
+                let recoverable_lan = self
+                    .docs
+                    .list_recoverable_lan_sessions(active_lan_wal.as_deref())
+                    .unwrap_or_default();
                 IpcDispatchOutcome::respond(IpcResponse::ok(
                     rid,
                     json!({
@@ -768,6 +785,7 @@ impl IpcRouter {
                         "tabs": self.docs.list_tabs(),
                         "activeTabId": self.docs.active_tab_id().map(|t| t.0),
                         "recoverableSessions": recoverable,
+                        "recoverableLanSessions": recoverable_lan,
                         "recoveryWriteErrors": self.recovery_queue.all_errors(),
                         "lanStatus": self.tokio_rt.block_on(self.lan.status()),
                     }),
@@ -1346,6 +1364,53 @@ impl IpcRouter {
                 }
             }
 
+            "lanRecovery.list" => {
+                let active_lan_wal = self.lan.active_session_wal_dir();
+                match self
+                    .docs
+                    .list_recoverable_lan_sessions(active_lan_wal.as_deref())
+                {
+                    Ok(sessions) => IpcDispatchOutcome::respond(IpcResponse::ok(
+                        rid,
+                        json!({ "sessions": sessions }),
+                    )),
+                    Err(err) => self.map_doc_error(rid, err),
+                }
+            }
+
+            "lanRecovery.restore" => {
+                self.drain_pending_recovery_writes();
+                let Some(session_id) = req.params.get("sessionId").and_then(Value::as_str) else {
+                    return missing_param_outcome(rid, "sessionId");
+                };
+                let active_lan_wal = self.lan.active_session_wal_dir();
+                match self.docs.restore_lan_session_as_new_tab(
+                    &self.tokio_rt,
+                    session_id,
+                    active_lan_wal.as_deref(),
+                ) {
+                    Ok(opened) => self.build_opened_tab_outcome(rid, opened),
+                    Err(err) => self.map_doc_error(rid, err),
+                }
+            }
+
+            "lanRecovery.discard" => {
+                let Some(session_id) = req.params.get("sessionId").and_then(Value::as_str) else {
+                    return missing_param_outcome(rid, "sessionId");
+                };
+                let active_lan_wal = self.lan.active_session_wal_dir();
+                match self
+                    .docs
+                    .discard_lan_session(session_id, active_lan_wal.as_deref())
+                {
+                    Ok(()) => IpcDispatchOutcome::respond(IpcResponse::ok(
+                        rid,
+                        json!({ "discarded": true, "sessionId": session_id }),
+                    )),
+                    Err(err) => self.map_doc_error(rid, err),
+                }
+            }
+
             "lan.status" => {
                 let st = self.tokio_rt.block_on(self.lan.status());
                 IpcDispatchOutcome::respond(IpcResponse::ok(rid, json!(st)))
@@ -1396,7 +1461,7 @@ impl IpcRouter {
                     self.record_tab_snapshot_commit(tab_id, snapshot_seq);
                 }
 
-                let (wb, formulas, _, title) = match self.docs.tab_workbook_snapshot(tab_id) {
+                let (wb, formulas, orig_file_path, title) = match self.docs.tab_workbook_snapshot(tab_id) {
                     Ok(t) => t,
                     Err(err) => return self.map_doc_error(rid, err),
                 };
@@ -1430,11 +1495,30 @@ impl IpcRouter {
                     .unwrap_or_else(|| sanitize_room_id_from_title(&title));
 
                 let session_wal_dir = self.docs.alloc_unique_lan_session_dir(&room_id, tab_id);
+                let session_id = session_wal_dir
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let lan_meta = LanSessionMetadata {
+                    session_id,
+                    room_id: room_id.clone(),
+                    tab_id: tab_id.0,
+                    title: title.clone(),
+                    original_xlsx_path: orig_file_path
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().into_owned()),
+                    seed_xlsx_path: Some(backing_xlsx.to_string_lossy().into_owned()),
+                    started_unix_ms: rspreadsheet_server::unix_now_ms(),
+                };
+                let _ = self
+                    .docs
+                    .write_lan_session_metadata(&session_wal_dir, &lan_meta);
 
                 let room_timezone_offset_minutes = match req.params.get("timezoneOffsetMinutes") {
                     None | Some(Value::Null) => 0,
                     Some(v) => {
                         let Some(raw) = v.as_i64().and_then(|n| i32::try_from(n).ok()) else {
+                            self.remove_lan_session_wal_dir_if_scoped(Some(session_wal_dir));
                             return IpcDispatchOutcome::respond(IpcResponse::err(
                                 rid,
                                 "INVALID_PARAM",
@@ -1445,6 +1529,7 @@ impl IpcRouter {
                         match rspreadsheet_server::validate_timezone_offset_minutes(raw) {
                             Ok(valid) => valid,
                             Err(err) => {
+                                self.remove_lan_session_wal_dir_if_scoped(Some(session_wal_dir));
                                 return IpcDispatchOutcome::respond(IpcResponse::err(
                                     rid,
                                     "INVALID_PARAM",
@@ -1458,7 +1543,7 @@ impl IpcRouter {
 
                 let opts = LanShareStartOptions {
                     bind_addr: SocketAddr::new(bind_ip, port),
-                    data_dir: session_wal_dir,
+                    data_dir: session_wal_dir.clone(),
                     room_id,
                     xlsx_path: backing_xlsx,
                     initial_workbook: Some(wb),
@@ -1473,12 +1558,15 @@ impl IpcRouter {
                     .block_on(self.lan.start_for_tab(Some(tab_id.0), opts))
                 {
                     Ok(status) => IpcDispatchOutcome::respond(IpcResponse::ok(rid, json!(status))),
-                    Err(err) => IpcDispatchOutcome::respond(IpcResponse::err(
-                        rid,
-                        "LAN_START_FAILED",
-                        err.to_string(),
-                        true,
-                    )),
+                    Err(err) => {
+                        self.remove_lan_session_wal_dir_if_scoped(Some(session_wal_dir));
+                        IpcDispatchOutcome::respond(IpcResponse::err(
+                            rid,
+                            "LAN_START_FAILED",
+                            err.to_string(),
+                            true,
+                        ))
+                    }
                 }
             }
 

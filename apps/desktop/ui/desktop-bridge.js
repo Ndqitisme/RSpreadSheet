@@ -52,6 +52,22 @@ const DESKTOP_MESSAGES = {
     recoveryDiscard: 'Bỏ qua',
     recoverySummary: (title, count) =>
       `"${title}" (${count} bản chưa lưu trong %LOCALAPPDATA%\\RSpreadsheet\\recovery).`,
+    lanRecoveryBannerAria: 'Khôi phục phiên cộng tác LAN',
+    lanRecoveryTitle: 'Nhật ký phiên cộng tác LAN chưa đóng:',
+    lanRecoveryDefault: 'Phát hiện nhật ký phiên cộng tác LAN còn sót từ lần chạy trước.',
+    lanRecoveryRestore: 'Khôi phục ra bản mới',
+    lanRecoveryDiscard: 'Bỏ qua & dọn',
+    lanRecoverySummary: (title, count, corrupt) =>
+      corrupt
+        ? `"${title}" (nhật ký phiên LAN bị hỏng — chọn "Bỏ qua & dọn" để xóa ${count} phiên sót).`
+        : `"${title}" (${count} nhật ký phiên LAN chưa đóng — khôi phục sang thẻ mới, không ghi đè tệp gốc).`,
+    lanRestoredToast: (title) =>
+      `Đã khôi phục phiên LAN "${title}" sang thẻ mới. Chọn "Lưu thành..." để lưu ra tệp riêng.`,
+    lanDiscardedToast: 'Đã bỏ qua và dọn nhật ký phiên LAN còn sót.',
+    errLanRestore: 'Không khôi phục được nhật ký phiên cộng tác LAN.',
+    errLanDiscard: 'Không dọn được nhật ký phiên cộng tác LAN.',
+    errCorruptLanRecovery: 'Nhật ký phiên cộng tác LAN bị hỏng. Chọn "Bỏ qua & dọn" để xóa thư mục sót.',
+    errInvalidLanSession: 'Phiên khôi phục LAN không hợp lệ hoặc đang hoạt động.',
     lanDialogTitle: 'Chia sẻ cộng tác mạng LAN',
     lanInactiveDesc:
       'Máy chủ cộng tác đang tắt (0 cổng mạng mở). Bấm "Bật chia sẻ LAN" để mở phòng đồng bộ thời gian thực ngay trên máy này kèm mã PIN 6 số bảo vệ.',
@@ -212,6 +228,22 @@ const DESKTOP_MESSAGES = {
     recoveryDiscard: 'Discard',
     recoverySummary: (title, count) =>
       `"${title}" (${count} unsaved recovery file(s) in %LOCALAPPDATA%\\RSpreadsheet\\recovery).`,
+    lanRecoveryBannerAria: 'LAN collaboration session recovery',
+    lanRecoveryTitle: 'Unclosed LAN collaboration log:',
+    lanRecoveryDefault: 'Leftover LAN collaboration logs were found from a previous run.',
+    lanRecoveryRestore: 'Restore as New Copy',
+    lanRecoveryDiscard: 'Discard & Clean',
+    lanRecoverySummary: (title, count, corrupt) =>
+      corrupt
+        ? `"${title}" (corrupt LAN log — choose "Discard & Clean" to remove ${count} leftover session(s)).`
+        : `"${title}" (${count} unclosed LAN session(s) — restores into a new unsaved tab without overwriting the original file).`,
+    lanRestoredToast: (title) =>
+      `Restored LAN session "${title}" into a new tab. Use "Save As..." to save to a separate file.`,
+    lanDiscardedToast: 'Discarded and cleaned leftover LAN session log.',
+    errLanRestore: 'Could not restore leftover LAN collaboration session.',
+    errLanDiscard: 'Could not clean leftover LAN collaboration session.',
+    errCorruptLanRecovery: 'Leftover LAN collaboration log is corrupt. Choose "Discard & Clean" to remove it.',
+    errInvalidLanSession: 'Invalid or active LAN recovery session.',
     lanDialogTitle: 'LAN Collaboration Sharing',
     lanInactiveDesc:
       'Collaboration server is off (0 open ports). Click "Start LAN Share" to open a live room on this machine protected by a 6-digit PIN.',
@@ -372,6 +404,22 @@ const DESKTOP_MESSAGES = {
     recoveryDiscard: '忽略',
     recoverySummary: (title, count) =>
       `“${title}”（%LOCALAPPDATA%\\RSpreadsheet\\recovery 中有 ${count} 份未保存副本）。`,
+    lanRecoveryBannerAria: '局域网协作会话恢复',
+    lanRecoveryTitle: '未关闭的局域网协作日志：',
+    lanRecoveryDefault: '检测到上次运行遗留的局域网协作日志。',
+    lanRecoveryRestore: '恢复为新副本',
+    lanRecoveryDiscard: '忽略并清理',
+    lanRecoverySummary: (title, count, corrupt) =>
+      corrupt
+        ? `“${title}”（局域网日志已损坏——选择“忽略并清理”以删除 ${count} 个遗留会话）。`
+        : `“${title}”（共 ${count} 个未关闭的局域网会话——恢复到新标签页，不会覆盖原文件）。`,
+    lanRestoredToast: (title) =>
+      `已将局域网会话“${title}”恢复到新标签页。请使用“另存为...”保存为新文件。`,
+    lanDiscardedToast: '已忽略并清理遗留的局域网会话日志。',
+    errLanRestore: '无法恢复遗留的局域网协作会话。',
+    errLanDiscard: '无法清理遗留的局域网协作会话。',
+    errCorruptLanRecovery: '局域网协作日志已损坏。请选择“忽略并清理”以删除遗留目录。',
+    errInvalidLanSession: '局域网恢复会话无效或正在运行中。',
     lanDialogTitle: '局域网协作共享',
     lanInactiveDesc:
       '协作服务器当前已关闭（未监听网络端口）。点击“开启局域网共享”即可在本机启动实时同步房间并生成 6 位 PIN 码保护。',
@@ -651,6 +699,8 @@ async function bootstrap() {
 
   const recoveryBanner = document.getElementById('rs-recovery-banner');
   const recoverySummary = document.getElementById('rs-recovery-summary');
+  const lanRecoveryBanner = document.getElementById('rs-lan-recovery-banner');
+  const lanRecoverySummary = document.getElementById('rs-lan-recovery-summary');
 
   const lanDialog = document.getElementById('rs-lan-dialog');
   const lanInactivePanel = document.getElementById('lan-inactive-panel');
@@ -693,6 +743,7 @@ async function bootstrap() {
   let lanSharedSession = null;
   let closeInFlight = false;
   let recoverableSessions = [];
+  let recoverableLanSessions = [];
   let ipcToken = null;
   let lastExportMs = 0;
   const tabSavedContentVersion = new Map();
@@ -918,6 +969,14 @@ async function bootstrap() {
     setElementText('btn-recovery-restore', m.recoveryRestore);
     setElementText('btn-recovery-discard', m.recoveryDiscard);
 
+    lanRecoveryBanner?.setAttribute?.('aria-label', m.lanRecoveryBannerAria);
+    setElementText('rs-lan-recovery-title', m.lanRecoveryTitle);
+    if (lanRecoverySummary && recoverableLanSessions.length === 0) {
+      lanRecoverySummary.textContent = m.lanRecoveryDefault;
+    }
+    setElementText('btn-lan-recovery-restore', m.lanRecoveryRestore);
+    setElementText('btn-lan-recovery-discard', m.lanRecoveryDiscard);
+
     setElementText('lan-dialog-title', m.lanDialogTitle);
     const lanDesc = lanInactivePanel?.querySelector?.('.rs-dialog-desc');
     if (lanDesc) lanDesc.textContent = m.lanInactiveDesc;
@@ -989,6 +1048,7 @@ async function bootstrap() {
 
     renderTabBar();
     updateRecoveryBanner();
+    updateLanRecoveryBanner();
     updateLanUi(lastLanStatus || { active: false });
     hideToast();
     if (lastPersistentErrorPayload) {
@@ -1081,6 +1141,12 @@ async function bootstrap() {
     if (code === 'CORRUPT_RECOVERY') {
       const tabId = typeof details?.tabId === 'number' ? details.tabId : null;
       return { text: m.errCorruptRecovery(tabId), persistent: false };
+    }
+    if (code === 'CORRUPT_LAN_RECOVERY') {
+      return { text: m.errCorruptLanRecovery, persistent: false };
+    }
+    if (code === 'INVALID_LAN_SESSION') {
+      return { text: m.errInvalidLanSession, persistent: false };
     }
     if (code === 'OPEN_FILE_FAILED') {
       return { text: m.errOpenFile, persistent: false };
@@ -2595,6 +2661,55 @@ async function bootstrap() {
     recoveryBanner.hidden = false;
   }
 
+  document.getElementById('btn-lan-recovery-restore')?.addEventListener('click', async () => {
+    const first = recoverableLanSessions[0];
+    if (!first) return;
+    try {
+      const res = await callHostRpc('lanRecovery.restore', { sessionId: first.sessionId });
+      syncTabStateFromResult(res);
+      if (res.delivery === 'inline-base64' && res.xlsxBase64) {
+        await loadWorkbookBytesIntoGrid(base64ToUint8(res.xlsxBase64), res.activeTabId);
+      }
+      recoverableLanSessions.shift();
+      updateLanRecoveryBanner();
+      showToast(l10n().lanRestoredToast(first.title), 'success');
+    } catch (err) {
+      presentDesktopError(err, l10n().errLanRestore);
+    }
+  });
+
+  document.getElementById('btn-lan-recovery-discard')?.addEventListener('click', async () => {
+    const first = recoverableLanSessions[0];
+    if (!first) return;
+    try {
+      await callHostRpc('lanRecovery.discard', { sessionId: first.sessionId });
+      recoverableLanSessions.shift();
+      updateLanRecoveryBanner();
+      showToast(l10n().lanDiscardedToast, 'info');
+    } catch (err) {
+      presentDesktopError(err, l10n().errLanDiscard);
+    }
+  });
+
+  function updateLanRecoveryBanner() {
+    if (!lanRecoveryBanner || !lanRecoverySummary) return;
+    if (recoverableLanSessions.length === 0) {
+      lanRecoveryBanner.hidden = true;
+      return;
+    }
+    const first = recoverableLanSessions[0];
+    lanRecoverySummary.textContent = l10n().lanRecoverySummary(
+      first.title,
+      recoverableLanSessions.length,
+      Boolean(first.corrupt),
+    );
+    const restoreBtn = document.getElementById('btn-lan-recovery-restore');
+    if (restoreBtn) {
+      restoreBtn.hidden = Boolean(first.corrupt);
+    }
+    lanRecoveryBanner.hidden = false;
+  }
+
   // Intercept cancelable `rs-print-request` from `<r-spreadsheet>` (Ctrl+P or print action)
   // so Desktop opens ONLY `#rs-print-dialog` and never duplicates core's internal print modal.
   el.addEventListener('rs-print-request', (ev) => {
@@ -2651,7 +2766,11 @@ async function bootstrap() {
     recoverableSessions = Array.isArray(envInfo.recoverableSessions)
       ? envInfo.recoverableSessions
       : [];
+    recoverableLanSessions = Array.isArray(envInfo.recoverableLanSessions)
+      ? envInfo.recoverableLanSessions
+      : [];
     updateRecoveryBanner();
+    updateLanRecoveryBanner();
     updateLanUi(envInfo.lanStatus);
   } else if (window.location.pathname.startsWith('/s/')) {
     // Colleague opened `http://<lan-ip>:<port>/s/<room>` in Chrome / Edge / Safari

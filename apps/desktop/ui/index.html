@@ -146,6 +146,18 @@
       </div>
     </div>
 
+    <!-- Leftover LAN Collaboration Session Recovery Banner (%LOCALAPPDATA%\RSpreadsheet\lan-collab) -->
+    <div id="rs-lan-recovery-banner" class="rs-recovery-banner" role="region" aria-label="Khôi phục phiên cộng tác LAN" hidden>
+      <div class="rs-recovery-text">
+        <strong id="rs-lan-recovery-title">Nhật ký phiên cộng tác LAN chưa đóng:</strong>
+        <span id="rs-lan-recovery-summary">Phát hiện nhật ký phiên cộng tác LAN còn sót từ lần chạy trước.</span>
+      </div>
+      <div class="rs-recovery-btns">
+        <button id="btn-lan-recovery-restore" type="button" class="rs-primary-btn rs-btn-sm">Khôi phục ra bản mới</button>
+        <button id="btn-lan-recovery-discard" type="button" class="rs-action-btn rs-btn-sm">Bỏ qua &amp; dọn</button>
+      </div>
+    </div>
+
     <!-- Core Spreadsheet Surface (@rspreadsheet/core + @rspreadsheet/wasm 303 Excel 365 functions) -->
     <main class="rs-workspace" role="main">
       <r-spreadsheet id="rs-host" theme="light" locale="vi-VN" mode="sheet" hide-app-actions flat></r-spreadsheet>
