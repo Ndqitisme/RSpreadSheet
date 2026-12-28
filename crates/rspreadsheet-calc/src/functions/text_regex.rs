@@ -1,9 +1,11 @@
 //! Module 4: Text & PCRE-compatible Regex Functions (`TEXTSPLIT`, `TEXTJOIN`, `TEXTBEFORE`,
 //! `TEXTAFTER`, `CONCAT`, `CONCATENATE`, `SPLIT`, `JOIN`, `LEFT`, `LEFTB`, `RIGHT`, `RIGHTB`,
-//! `MID`, `MIDB`, `LEN`, `LENB`, `TRIM`, `CLEAN`, `SUBSTITUTE`, `REPLACE`, `FIND`, `SEARCH`,
-//! `UPPER`, `LOWER`, `PROPER`, `EXACT`, `REPT`, `TEXT`, `VALUE`, `NUMBERVALUE`, `CHAR`, `CODE`,
-//! `UNICHAR`, `UNICODE`, `FIXED`, `DOLLAR`, `T`, `N`, `VALUETOTEXT`, `ARRAYTOTEXT`, `REGEXTEST`,
-//! `REGEXMATCH`, `REGEXEXTRACT`, `REGEXREPLACE`).
+//! `MID`, `MIDB`, `LEN`, `LENB`, `TRIM`, `CLEAN`, `SUBSTITUTE`, `REPLACE`, `REPLACEB`, `FIND`,
+//! `FINDB`, `SEARCH`, `SEARCHB`, `UPPER`, `LOWER`, `PROPER`, `EXACT`, `REPT`, `TEXT`, `VALUE`,
+//! `NUMBERVALUE`, `CHAR`, `CODE`, `UNICHAR`, `UNICODE`, `ASC`, `ENCODEURL`, `FIXED`, `DOLLAR`,
+//! `T`, `N`, `VALUETOTEXT`, `ARRAYTOTEXT`, `REGEXTEST`, `REGEXMATCH`, `REGEXEXTRACT`, `REGEXREPLACE`).
+
+use std::fmt::Write as _;
 
 use regex_lite::RegexBuilder;
 use rspreadsheet_locale::{
@@ -37,9 +39,14 @@ pub fn try_eval_eager(
         "TRIM" => Some(fn_trim(session, args)),
         "CLEAN" => Some(fn_clean(session, args)),
         "SUBSTITUTE" => Some(fn_substitute(session, args)),
-        "REPLACE" => Some(fn_replace(session, args)),
-        "FIND" => Some(fn_find_or_search(session, args, true)),
-        "SEARCH" => Some(fn_find_or_search(session, args, false)),
+        "REPLACE" => Some(fn_replace(session, args, false)),
+        "REPLACEB" => Some(fn_replace(session, args, true)),
+        "FIND" => Some(fn_find_or_search(session, args, true, false)),
+        "FINDB" => Some(fn_find_or_search(session, args, true, true)),
+        "SEARCH" => Some(fn_find_or_search(session, args, false, false)),
+        "SEARCHB" => Some(fn_find_or_search(session, args, false, true)),
+        "ASC" => Some(fn_asc(session, args)),
+        "ENCODEURL" => Some(fn_encodeurl(session, args)),
         "UPPER" => Some(fn_case(session, args, CaseMode::Upper)),
         "LOWER" => Some(fn_case(session, args, CaseMode::Lower)),
         "PROPER" => Some(fn_case(session, args, CaseMode::Proper)),
@@ -917,6 +924,7 @@ fn eval_replace_scalar(
     sc_start: &EvalScalar,
     sc_num: &EvalScalar,
     sc_new: &EvalScalar,
+    byte_mode: bool,
     culture: &NumberCulture,
     date1904: bool,
 ) -> EvalScalar {
@@ -929,7 +937,7 @@ fn eval_replace_scalar(
         Ok(_) => return EvalScalar::Error(CellError::Value),
         Err(e) => return EvalScalar::Error(e),
     };
-    let num_chars = match sc_num.to_i64_trunc(date1904) {
+    let num_units = match sc_num.to_i64_trunc(date1904) {
         Ok(nc) if nc >= 0 => usize::try_from(nc).unwrap_or(usize::MAX),
         Ok(_) => return EvalScalar::Error(CellError::Value),
         Err(e) => return EvalScalar::Error(e),
@@ -939,17 +947,33 @@ fn eval_replace_scalar(
         Err(e) => return EvalScalar::Error(e),
     };
 
-    let chars: Vec<char> = old_text.chars().collect();
-    let st = (start_1 - 1).min(chars.len());
-    let end = st.saturating_add(num_chars).min(chars.len());
-    let mut out = String::with_capacity(old_text.len() + new_text.len());
-    out.extend(&chars[..st]);
-    out.push_str(&new_text);
-    out.extend(&chars[end..]);
-    EvalScalar::text(out)
+    if !byte_mode {
+        let chars: Vec<char> = old_text.chars().collect();
+        let st = (start_1 - 1).min(chars.len());
+        let end = st.saturating_add(num_units).min(chars.len());
+        let mut out = String::with_capacity(old_text.len() + new_text.len());
+        out.extend(&chars[..st]);
+        out.push_str(&new_text);
+        out.extend(&chars[end..]);
+        EvalScalar::text(out)
+    } else {
+        let mut st = (start_1 - 1).min(old_text.len());
+        while st < old_text.len() && !old_text.is_char_boundary(st) {
+            st += 1;
+        }
+        let mut end = st.saturating_add(num_units).min(old_text.len());
+        while end > st && !old_text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let mut out = String::with_capacity(old_text.len() + new_text.len());
+        out.push_str(&old_text[..st]);
+        out.push_str(&new_text);
+        out.push_str(&old_text[end..]);
+        EvalScalar::text(out)
+    }
 }
 
-fn fn_replace(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+fn fn_replace(session: &mut EvalSession<'_>, args: &[EvalValue], byte_mode: bool) -> EvalValue {
     if args.len() != 4 {
         return EvalValue::error(CellError::Value);
     }
@@ -962,7 +986,7 @@ fn fn_replace(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         session.try_as_fast_scalar(&args[3]),
     ) {
         return EvalValue::Scalar(eval_replace_scalar(
-            &s0, &s1, &s2, &s3, &culture, date1904,
+            &s0, &s1, &s2, &s3, byte_mode, &culture, date1904,
         ));
     }
     let a0 = match session.to_array(&args[0]) {
@@ -994,27 +1018,44 @@ fn fn_replace(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
                 &a1.get_broadcast(r, c),
                 &a2.get_broadcast(r, c),
                 &a3.get_broadcast(r, c),
+                byte_mode,
                 &culture,
                 date1904,
             ));
         }
     }
     if rows == 1 && cols == 1 {
-        EvalValue::Scalar(values.pop().unwrap())
+        match values.pop() {
+            Some(v) => EvalValue::Scalar(v),
+            None => EvalValue::error(CellError::Value),
+        }
     } else {
         EvalValue::Array(Array2D::new(rows, cols, values))
     }
+}
+
+#[derive(Clone, Copy)]
+struct FindSearchOpts<'a> {
+    case_sensitive_no_wildcards: bool,
+    byte_mode: bool,
+    precompiled_search: Option<&'a WildcardMatcher>,
+    culture: &'a NumberCulture,
+    date1904: bool,
 }
 
 fn eval_find_or_search_scalar(
     sc_needle: &EvalScalar,
     sc_haystack: &EvalScalar,
     sc_start: Option<&EvalScalar>,
-    case_sensitive_no_wildcards: bool,
-    precompiled_search: Option<&WildcardMatcher>,
-    culture: &NumberCulture,
-    date1904: bool,
+    opts: FindSearchOpts<'_>,
 ) -> EvalScalar {
+    let FindSearchOpts {
+        case_sensitive_no_wildcards,
+        byte_mode,
+        precompiled_search,
+        culture,
+        date1904,
+    } = opts;
     let needle = match sc_needle.to_text(culture) {
         Ok(s) => s,
         Err(e) => return EvalScalar::Error(e),
@@ -1034,9 +1075,44 @@ fn eval_find_or_search_scalar(
             Err(e) => return EvalScalar::Error(e),
         },
     };
+    let start_0 = start_1 - 1;
+
+    if byte_mode {
+        if start_0 > haystack.len() || (start_0 == haystack.len() && !needle.is_empty()) {
+            return EvalScalar::Error(CellError::Value);
+        }
+        if needle.is_empty() {
+            return EvalScalar::Number(start_1 as f64);
+        }
+        let mut byte_start = start_0;
+        while byte_start < haystack.len() && !haystack.is_char_boundary(byte_start) {
+            byte_start += 1;
+        }
+        if case_sensitive_no_wildcards {
+            return match haystack[byte_start..].find(&needle) {
+                Some(rel) => EvalScalar::Number((byte_start + rel + 1) as f64),
+                None => EvalScalar::Error(CellError::Value),
+            };
+        }
+        let start_char_idx = haystack[..byte_start].chars().count();
+        let found_char = match precompiled_search {
+            Some(matcher) => matcher.find_substring_char_pos(&haystack, start_char_idx, false),
+            None => WildcardMatcher::compile(&needle, false)
+                .find_substring_char_pos(&haystack, start_char_idx, false),
+        };
+        return match found_char {
+            Some(ci) => {
+                let byte_pos = haystack
+                    .char_indices()
+                    .nth(ci)
+                    .map_or(haystack.len(), |(b, _)| b);
+                EvalScalar::Number((byte_pos + 1) as f64)
+            }
+            None => EvalScalar::Error(CellError::Value),
+        };
+    }
 
     let hay_chars: Vec<char> = haystack.chars().collect();
-    let start_0 = start_1 - 1;
     if start_0 > hay_chars.len() || (start_0 == hay_chars.len() && !needle.is_empty()) {
         return EvalScalar::Error(CellError::Value);
     }
@@ -1074,6 +1150,7 @@ fn fn_find_or_search(
     session: &mut EvalSession<'_>,
     args: &[EvalValue],
     case_sensitive_no_wildcards: bool,
+    byte_mode: bool,
 ) -> EvalValue {
     if args.len() < 2 || args.len() > 3 {
         return EvalValue::error(CellError::Value);
@@ -1081,21 +1158,20 @@ fn fn_find_or_search(
     let date1904 = session.date1904();
     let culture = *session.culture;
     let start_arg = args.get(2).filter(|v| !v.is_omitted());
+    let base_opts = FindSearchOpts {
+        case_sensitive_no_wildcards,
+        byte_mode,
+        precompiled_search: None,
+        culture: &culture,
+        date1904,
+    };
     if let (Some(s0), Some(s1)) = (
         session.try_as_fast_scalar(&args[0]),
         session.try_as_fast_scalar(&args[1]),
     ) {
         match start_arg {
             None => {
-                return EvalValue::Scalar(eval_find_or_search_scalar(
-                    &s0,
-                    &s1,
-                    None,
-                    case_sensitive_no_wildcards,
-                    None,
-                    &culture,
-                    date1904,
-                ));
+                return EvalValue::Scalar(eval_find_or_search_scalar(&s0, &s1, None, base_opts));
             }
             Some(v) => {
                 if let Some(s2) = session.try_as_fast_scalar(v) {
@@ -1103,10 +1179,7 @@ fn fn_find_or_search(
                         &s0,
                         &s1,
                         Some(&s2),
-                        case_sensitive_no_wildcards,
-                        None,
-                        &culture,
-                        date1904,
+                        base_opts,
                     ));
                 }
             }
@@ -1148,6 +1221,10 @@ fn fn_find_or_search(
         return EvalValue::error(CellError::Num);
     };
     let mut values = Vec::with_capacity(total);
+    let array_opts = FindSearchOpts {
+        precompiled_search: precompiled.as_ref(),
+        ..base_opts
+    };
     for r in 0..rows {
         for c in 0..cols {
             let st_sc = a2.as_ref().map(|a| a.get_broadcast(r, c));
@@ -1155,18 +1232,75 @@ fn fn_find_or_search(
                 &a0.get_broadcast(r, c),
                 &a1.get_broadcast(r, c),
                 st_sc.as_ref(),
-                case_sensitive_no_wildcards,
-                precompiled.as_ref(),
-                &culture,
-                date1904,
+                array_opts,
             ));
         }
     }
     if rows == 1 && cols == 1 {
-        EvalValue::Scalar(values.pop().unwrap())
+        match values.pop() {
+            Some(v) => EvalValue::Scalar(v),
+            None => EvalValue::error(CellError::Value),
+        }
     } else {
         EvalValue::Array(Array2D::new(rows, cols, values))
     }
+}
+
+/// Excel `ASC(text)`: converts full-width ASCII (`U+FF01..=U+FF5E`) and ideographic space (`U+3000`)
+/// to standard half-width ASCII characters.
+fn fn_asc(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+    if args.len() != 1 {
+        return EvalValue::error(CellError::Value);
+    }
+    let culture = *session.culture;
+    session.lift_unary(&args[0], |sc| match sc.to_text(&culture) {
+        Ok(s) => {
+            let converted: String = s
+                .chars()
+                .map(|c| {
+                    let cp = c as u32;
+                    if cp == 0x3000 {
+                        ' '
+                    } else if (0xFF01..=0xFF5E).contains(&cp) {
+                        char::from_u32(cp - 0xFF01 + 0x0021).unwrap_or(c)
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            EvalScalar::text(converted)
+        }
+        Err(e) => EvalScalar::Error(e),
+    })
+}
+
+/// Excel `ENCODEURL(text)`: RFC 3986 percent-encoding of UTF-8 bytes with uppercase `%XX`.
+fn fn_encodeurl(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+    const MAX_ENCODED_LEN: usize = 32_766;
+    if args.len() != 1 {
+        return EvalValue::error(CellError::Value);
+    }
+    let culture = *session.culture;
+    session.lift_unary(&args[0], |sc| match sc.to_text(&culture) {
+        Ok(s) => {
+            let mut out = String::with_capacity(s.len());
+            for &byte in s.as_bytes() {
+                match byte {
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                        out.push(byte as char);
+                    }
+                    _ => {
+                        let _ = write!(out, "%{byte:02X}");
+                    }
+                }
+                if out.len() > MAX_ENCODED_LEN {
+                    return EvalScalar::Error(CellError::Value);
+                }
+            }
+            EvalScalar::text(out)
+        }
+        Err(e) => EvalScalar::Error(e),
+    })
 }
 
 #[derive(Clone, Copy)]

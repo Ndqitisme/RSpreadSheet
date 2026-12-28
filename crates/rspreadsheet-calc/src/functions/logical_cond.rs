@@ -1,11 +1,15 @@
 //! Module 5: Logical & Information Functions (`IF`, `IFS`, `SWITCH`, `AND`, `OR`, `XOR`, `NOT`,
 //! `TRUE`, `FALSE`, `NA`, `IFERROR`, `IFNA`, `ISBLANK`, `ISNUMBER`, `ISTEXT`, `ISNONTEXT`,
-//! `ISLOGICAL`, `ISERROR`, `ISERR`, `ISNA`, `ISFORMULA`, `ISREF`, `ISEVEN`, `ISODD`, `ERROR.TYPE`, `TYPE`).
+//! `ISLOGICAL`, `ISERROR`, `ISERR`, `ISNA`, `ISFORMULA`, `ISREF`, `ISEVEN`, `ISODD`, `ERROR.TYPE`,
+//! `TYPE`, `CELL`, `INFO`).
 
-use rspreadsheet_model::CellError;
+use rspreadsheet_locale::builtin_num_fmt_code;
+use rspreadsheet_model::{
+    CellError, CellStyle, HorizontalAlign, col_index_to_letters, quote_sheet_name,
+};
 
 use crate::eval::EvalSession;
-use crate::value::{Array2D, EvalScalar, EvalValue, excel_scalar_eq};
+use crate::value::{Array2D, EvalScalar, EvalValue, SheetTarget, excel_scalar_eq};
 
 #[inline(never)]
 pub fn try_eval_eager(
@@ -70,6 +74,8 @@ pub fn try_eval_eager(
         "ISODD" => Some(fn_iseven_or_isodd(session, args, false)),
         "ERROR.TYPE" => Some(fn_error_type(session, args)),
         "TYPE" => Some(fn_type(session, args)),
+        "CELL" => Some(fn_cell(session, args)),
+        "INFO" => Some(fn_info(session, args)),
         _ => None,
     }
 }
@@ -668,5 +674,272 @@ fn fn_type(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
             };
             EvalValue::number(code)
         }
+    }
+}
+
+fn fn_cell(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+    if args.is_empty() || args.len() > 2 {
+        return EvalValue::error(CellError::Value);
+    }
+    let info_type = match session.to_scalar(&args[0]).to_text(session.culture) {
+        Ok(s) => s.trim().to_ascii_uppercase(),
+        Err(e) => return EvalValue::error(e),
+    };
+
+    let (target, vr, vc) = match args.get(1) {
+        None | Some(EvalValue::Omitted) => {
+            let Some(sheet) = session.wb.sheet(session.caller.sheet) else {
+                return EvalValue::error(CellError::Ref);
+            };
+            let (Some(vr), Some(vc)) = (
+                sheet.rows.index_of(session.caller.row),
+                sheet.cols.index_of(session.caller.col),
+            ) else {
+                return EvalValue::error(CellError::Ref);
+            };
+            (SheetTarget::Local(session.caller.sheet), vr, vc)
+        }
+        Some(EvalValue::Reference(rref)) => {
+            let Some(area) = rref.first_area() else {
+                return EvalValue::error(CellError::Ref);
+            };
+            (area.target.clone(), area.rect.top_row, area.rect.left_col)
+        }
+        Some(other) => {
+            let sc = session.to_scalar(other);
+            return match sc.as_error() {
+                Some(e) => EvalValue::error(e),
+                None => EvalValue::error(CellError::Value),
+            };
+        }
+    };
+
+    match info_type.as_str() {
+        "ADDRESS" => {
+            let col_str = col_index_to_letters(vc);
+            let local_addr = format!("${col_str}${}", vr + 1);
+            match &target {
+                SheetTarget::Local(sid) if *sid == session.caller.sheet => {
+                    EvalValue::text(local_addr)
+                }
+                SheetTarget::Local(sid) => {
+                    let Some(sheet) = session.wb.sheet(*sid) else {
+                        return EvalValue::error(CellError::Ref);
+                    };
+                    EvalValue::text(format!("{}!{local_addr}", quote_sheet_name(&sheet.name)))
+                }
+                SheetTarget::External(raw) => {
+                    EvalValue::text(format!("{}!{local_addr}", quote_sheet_name(raw)))
+                }
+            }
+        }
+        "COL" => EvalValue::number((vc + 1) as f64),
+        "ROW" => EvalValue::number((vr + 1) as f64),
+        "CONTENTS" => EvalValue::Scalar(session.read_cell_at(&target, vr, vc)),
+        "TYPE" => {
+            let sc = session.read_cell_at(&target, vr, vc);
+            let code = match sc {
+                EvalScalar::Empty => "b",
+                EvalScalar::Text(_) => "l",
+                EvalScalar::Number(_) | EvalScalar::Bool(_) | EvalScalar::Error(_) => "v",
+            };
+            EvalValue::text(code)
+        }
+        "PREFIX" => {
+            let sc = session.read_cell_at(&target, vr, vc);
+            if !matches!(sc, EvalScalar::Text(_)) {
+                return EvalValue::text("");
+            }
+            let h_align = cell_style_at(session, &target, vr, vc)
+                .map_or(HorizontalAlign::General, |s| s.h_align);
+            let prefix = match h_align {
+                HorizontalAlign::General | HorizontalAlign::Left => "'",
+                HorizontalAlign::Right => "\"",
+                HorizontalAlign::Center | HorizontalAlign::CenterContinuous => "^",
+                HorizontalAlign::Fill => "\\",
+                HorizontalAlign::Justify | HorizontalAlign::Distributed => "'",
+            };
+            EvalValue::text(prefix)
+        }
+        "PROTECT" => {
+            let locked = cell_style_at(session, &target, vr, vc)
+                .and_then(|s| s.protection)
+                .map_or(true, |p| p.locked);
+            EvalValue::number(if locked { 1.0 } else { 0.0 })
+        }
+        "COLOR" => {
+            let code = effective_num_fmt_code(session, &target, vr, vc);
+            EvalValue::number(if has_negative_color_code(code) {
+                1.0
+            } else {
+                0.0
+            })
+        }
+        "PARENTHESES" => {
+            let code = effective_num_fmt_code(session, &target, vr, vc);
+            EvalValue::number(if code.contains('(') { 1.0 } else { 0.0 })
+        }
+        "FORMAT" => {
+            let style = cell_style_at(session, &target, vr, vc);
+            let code = effective_num_fmt_code(session, &target, vr, vc);
+            let fmt_id = style.map_or(0, |s| s.num_fmt_id);
+            EvalValue::text(classify_cell_format_code(fmt_id, code))
+        }
+        "WIDTH" => {
+            let px = match &target {
+                SheetTarget::Local(sid) => session.wb.sheet(*sid).map_or(120u16, |sheet| {
+                    sheet.cols.id_at(vc).map_or(sheet.cols.default_size_px(), |cid| {
+                        sheet.cols.metric_of(cid).effective_size_px()
+                    })
+                }),
+                SheetTarget::External(_) => 120u16,
+            };
+            // Convert 96-DPI pixel width to approximate Excel character-width integer.
+            let char_width = ((px as f64) / 7.5).round();
+            EvalValue::number(char_width)
+        }
+        "FILENAME" => EvalValue::text(""),
+        _ => EvalValue::error(CellError::Value),
+    }
+}
+
+fn cell_style_at<'a>(
+    session: &'a EvalSession<'_>,
+    target: &SheetTarget,
+    vr: u32,
+    vc: u32,
+) -> Option<&'a CellStyle> {
+    let SheetTarget::Local(sid) = *target else {
+        return None;
+    };
+    let sheet = session.wb.sheet(sid)?;
+    let (rid, cid) = sheet.cell_ids_at(vr, vc)?;
+    let view = sheet.get_cell(rid, cid);
+    Some(session.wb.styles.get(view.style))
+}
+
+fn effective_num_fmt_code<'a>(
+    session: &'a EvalSession<'_>,
+    target: &SheetTarget,
+    vr: u32,
+    vc: u32,
+) -> &'a str {
+    let Some(style) = cell_style_at(session, target, vr, vc) else {
+        return "General";
+    };
+    if let Some(ref custom) = style.num_fmt_code {
+        return custom.as_str();
+    }
+    builtin_num_fmt_code(style.num_fmt_id).unwrap_or("General")
+}
+
+fn has_negative_color_code(fmt: &str) -> bool {
+    let Some((_, neg_section)) = fmt.split_once(';') else {
+        return false;
+    };
+    let neg_only = neg_section.split(';').next().unwrap_or(neg_section);
+    let lower = neg_only.to_ascii_lowercase();
+    lower.contains("[red]")
+        || lower.contains("[blue]")
+        || lower.contains("[green]")
+        || lower.contains("[cyan]")
+        || lower.contains("[magenta]")
+        || lower.contains("[yellow]")
+        || lower.contains("[white]")
+        || lower.contains("[black]")
+        || lower.contains("[color")
+}
+
+fn classify_cell_format_code(num_fmt_id: u16, code: &str) -> String {
+    match num_fmt_id {
+        0 => return "G".to_string(),
+        1 => return "F0".to_string(),
+        2 => return "F2".to_string(),
+        3 => return ",0".to_string(),
+        4 => return ",2".to_string(),
+        9 => return "P0".to_string(),
+        10 => return "P2".to_string(),
+        11 => return "S2".to_string(),
+        14 => return "D4".to_string(),
+        15 => return "D1".to_string(),
+        16 => return "D2".to_string(),
+        17 => return "D3".to_string(),
+        18 => return "D7".to_string(),
+        19 => return "D6".to_string(),
+        20 => return "D9".to_string(),
+        21 => return "D8".to_string(),
+        22 => return "D4".to_string(),
+        _ => {}
+    }
+    let first = code.split(';').next().unwrap_or(code).trim();
+    if first.is_empty() || first.eq_ignore_ascii_case("General") || first == "@" {
+        return "G".to_string();
+    }
+    let lower = first.to_ascii_lowercase();
+    if lower.contains('y') || lower.contains('d') || lower.contains('m') && !lower.contains("mm") {
+        if lower.contains('h') || lower.contains('s') {
+            return "D4".to_string();
+        }
+        return "D1".to_string();
+    }
+    if lower.contains('h') || lower.contains('s') {
+        return if lower.contains("am/pm") {
+            "D6".to_string()
+        } else {
+            "D8".to_string()
+        };
+    }
+    let decimals = count_format_decimals(first);
+    if first.contains('%') {
+        return format!("P{decimals}");
+    }
+    if lower.contains("e+") || lower.contains("e-") {
+        return format!("S{decimals}");
+    }
+    if first.contains('$') || first.contains('€') || first.contains('£') || first.contains('¥') {
+        return format!("C{decimals}");
+    }
+    if first.contains(',') {
+        return format!(",{decimals}");
+    }
+    if first.contains('0') || first.contains('#') {
+        return format!("F{decimals}");
+    }
+    "G".to_string()
+}
+
+fn count_format_decimals(section: &str) -> usize {
+    let Some((_, after_dot)) = section.split_once('.') else {
+        return 0;
+    };
+    after_dot
+        .chars()
+        .take_while(|&c| matches!(c, '0' | '#' | '?'))
+        .count()
+}
+
+fn fn_info(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+    if args.len() != 1 {
+        return EvalValue::error(CellError::Value);
+    }
+    let type_text = match session.to_scalar(&args[0]).to_text(session.culture) {
+        Ok(s) => s.trim().to_ascii_uppercase(),
+        Err(e) => return EvalValue::error(e),
+    };
+    match type_text.as_str() {
+        "NUMFILE" => EvalValue::number(session.wb.sheets.len() as f64),
+        "RECALC" => EvalValue::text("Automatic"),
+        "RELEASE" => EvalValue::text(env!("CARGO_PKG_VERSION")),
+        "SYSTEM" => {
+            if cfg!(target_os = "macos") {
+                EvalValue::text("mac")
+            } else {
+                EvalValue::text("pcdos")
+            }
+        }
+        "OSVERSION" => EvalValue::text(format!("{} {}", std::env::consts::OS, std::env::consts::ARCH)),
+        "ORIGIN" => EvalValue::text("$A$1"),
+        "DIRECTORY" => EvalValue::text(""),
+        _ => EvalValue::error(CellError::Value),
     }
 }

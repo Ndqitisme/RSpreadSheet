@@ -7,12 +7,14 @@
 //! 6. [`math_stat`] — Math, Trigonometry, Matrix & Statistics (`SUM`, `SUMIFS`, `COUNTIFS`, `SUBTOTAL`, `AGGREGATE`, `MMULT`, ...)
 //! 7. [`date_fin`] — Date/Time (1900/1904) & Financial (`DATE`, `WORKDAY.INTL`, `NETWORKDAYS.INTL`, `DATEDIF`, `PMT`, `IRR`, `XIRR`, ...)
 
+pub mod database;
 pub mod date_fin;
 pub mod dynamic_array;
 pub mod lambda_agg;
 pub mod logical_cond;
 pub mod lookup_ref;
 pub mod math_stat;
+pub mod matrix_math;
 pub(crate) mod special_math;
 pub mod text_regex;
 
@@ -36,6 +38,7 @@ pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "AREAS",
     "ARRAYFORMULA",
     "ARRAYTOTEXT",
+    "ASC",
     "ASIN",
     "ASINH",
     "ATAN",
@@ -57,6 +60,7 @@ pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "CEILING",
     "CEILING.MATH",
     "CEILING.PRECISE",
+    "CELL",
     "CHAR",
     "CHOOSE",
     "CHOOSECOLS",
@@ -90,20 +94,34 @@ pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "DATE",
     "DATEDIF",
     "DATEVALUE",
+    "DAVERAGE",
     "DAY",
     "DAYS",
     "DAYS360",
     "DB",
+    "DCOUNT",
+    "DCOUNTA",
     "DDB",
     "DECIMAL",
     "DEGREES",
     "DEVSQ",
+    "DGET",
+    "DMAX",
+    "DMIN",
     "DOLLAR",
     "DOLLARDE",
     "DOLLARFR",
+    "DPRODUCT",
     "DROP",
+    "DSTDEV",
+    "DSTDEVP",
+    "DSUM",
+    "DVAR",
+    "DVARP",
+    "ECMA.CEILING",
     "EDATE",
     "EFFECT",
+    "ENCODEURL",
     "EOMONTH",
     "ERROR.TYPE",
     "EVEN",
@@ -115,6 +133,7 @@ pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "FALSE",
     "FILTER",
     "FIND",
+    "FINDB",
     "FIXED",
     "FLATTEN",
     "FLOOR",
@@ -140,6 +159,7 @@ pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "IFS",
     "INDEX",
     "INDIRECT",
+    "INFO",
     "INT",
     "INTERCEPT",
     "IPMT",
@@ -153,6 +173,7 @@ pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "ISNA",
     "ISNONTEXT",
     "ISNUMBER",
+    "ISO.CEILING",
     "ISODD",
     "ISOMITTED",
     "ISOWEEKNUM",
@@ -178,6 +199,7 @@ pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "MAX",
     "MAXA",
     "MAXIFS",
+    "MDETERM",
     "MEDIAN",
     "MID",
     "MIDB",
@@ -185,6 +207,7 @@ pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "MINA",
     "MINIFS",
     "MINUTE",
+    "MINVERSE",
     "MIRR",
     "MMULT",
     "MOD",
@@ -245,9 +268,11 @@ pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "REGEXREPLACE",
     "REGEXTEST",
     "REPLACE",
+    "REPLACEB",
     "REPT",
     "RIGHT",
     "RIGHTB",
+    "ROMAN",
     "ROUND",
     "ROUNDDOWN",
     "ROUNDUP",
@@ -257,10 +282,12 @@ pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "RSQ",
     "SCAN",
     "SEARCH",
+    "SEARCHB",
     "SEC",
     "SECH",
     "SECOND",
     "SEQUENCE",
+    "SERIESSUM",
     "SHEET",
     "SHEETS",
     "SIGN",
@@ -288,6 +315,9 @@ pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "SUMIFS",
     "SUMPRODUCT",
     "SUMSQ",
+    "SUMX2MY2",
+    "SUMX2PY2",
+    "SUMXMY2",
     "SWITCH",
     "SYD",
     "T",
@@ -374,6 +404,12 @@ pub fn eval_eager_builtin(
         return res;
     }
     if let Some(res) = math_stat::try_eval_eager(session, upper_name, args) {
+        return res;
+    }
+    if let Some(res) = matrix_math::try_eval_eager(session, upper_name, args) {
+        return res;
+    }
+    if let Some(res) = database::try_eval_eager(session, upper_name, args) {
         return res;
     }
     if let Some(res) = date_fin::try_eval_eager(session, upper_name, args) {

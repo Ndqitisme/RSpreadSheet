@@ -56,7 +56,7 @@ fn needs_xlfn_xlws_prefix(upper_name: &str) -> bool {
 }
 
 /// Functions mandated by `[MS-XLSX]` §2.3.2 to carry the `_xlfn.` prefix.
-/// Synchronized 1-to-1 with `rspreadsheet-calc::xlfn::openxml_function_prefix` (`102` functions).
+/// Synchronized 1-to-1 with `rspreadsheet-calc::xlfn::openxml_function_prefix` (`103` functions).
 fn needs_xlfn_prefix(upper_name: &str) -> bool {
     matches!(
         upper_name,
@@ -105,6 +105,7 @@ fn needs_xlfn_prefix(upper_name: &str) -> bool {
             | "UNICODE"
             | "ARRAYTOTEXT"
             | "VALUETOTEXT"
+            | "ENCODEURL"
             | "REGEXTEST"
             | "REGEXEXTRACT"
             | "REGEXREPLACE"
