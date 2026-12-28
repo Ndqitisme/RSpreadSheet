@@ -105,39 +105,40 @@ fn convert_temperature(value: f64, from: TempUnit, to: TempUnit) -> f64 {
     }
 }
 
-/// Looks up an SI decimal or IEC binary unit prefix multiplier.
-fn lookup_prefix(prefix: &str) -> Option<f64> {
+/// Looks up an SI decimal or IEC binary unit prefix multiplier, returning `(multiplier, is_binary)`.
+/// Per Excel `CONVERT`, IEC binary prefixes (`ki`..`Yi`) are valid only on `Information` units.
+fn lookup_prefix(prefix: &str) -> Option<(f64, bool)> {
     let val = match prefix {
         // SI decimal prefixes
-        "Y" => 1e24,
-        "Z" => 1e21,
-        "E" => 1e18,
-        "P" => 1e15,
-        "T" => 1e12,
-        "G" => 1e9,
-        "M" => 1e6,
-        "k" => 1e3,
-        "h" => 1e2,
-        "da" | "e" => 1e1,
-        "d" => 1e-1,
-        "c" => 1e-2,
-        "m" => 1e-3,
-        "u" => 1e-6,
-        "n" => 1e-9,
-        "p" => 1e-12,
-        "f" => 1e-15,
-        "a" => 1e-18,
-        "z" => 1e-21,
-        "y" => 1e-24,
-        // IEC binary prefixes (Excel uses lowercase "ki")
-        "Yi" => 1_208_925_819_614_629_174_706_176.0, // 2^80
-        "Zi" => 1_180_591_620_717_411_303_424.0,     // 2^70
-        "Ei" => 1_152_921_504_606_846_976.0,         // 2^60
-        "Pi" => 1_125_899_906_842_624.0,             // 2^50
-        "Ti" => 1_099_511_627_776.0,                 // 2^40
-        "Gi" => 1_073_741_824.0,                     // 2^30
-        "Mi" => 1_048_576.0,                         // 2^20
-        "ki" => 1_024.0,                             // 2^10
+        "Y" => (1e24, false),
+        "Z" => (1e21, false),
+        "E" => (1e18, false),
+        "P" => (1e15, false),
+        "T" => (1e12, false),
+        "G" => (1e9, false),
+        "M" => (1e6, false),
+        "k" => (1e3, false),
+        "h" => (1e2, false),
+        "da" | "e" => (1e1, false),
+        "d" => (1e-1, false),
+        "c" => (1e-2, false),
+        "m" => (1e-3, false),
+        "u" => (1e-6, false),
+        "n" => (1e-9, false),
+        "p" => (1e-12, false),
+        "f" => (1e-15, false),
+        "a" => (1e-18, false),
+        "z" => (1e-21, false),
+        "y" => (1e-24, false),
+        // IEC binary prefixes (Excel uses lowercase "ki" and restricts them to Information units)
+        "Yi" => (1_208_925_819_614_629_174_706_176.0, true), // 2^80
+        "Zi" => (1_180_591_620_717_411_303_424.0, true),     // 2^70
+        "Ei" => (1_152_921_504_606_846_976.0, true),         // 2^60
+        "Pi" => (1_125_899_906_842_624.0, true),             // 2^50
+        "Ti" => (1_099_511_627_776.0, true),                 // 2^40
+        "Gi" => (1_073_741_824.0, true),                     // 2^30
+        "Mi" => (1_048_576.0, true),                         // 2^20
+        "ki" => (1_024.0, true),                             // 2^10
         _ => return None,
     };
     Some(val)
@@ -344,7 +345,10 @@ fn resolve_unit(name: &str) -> Option<ResolvedUnit> {
             continue;
         }
         if let Some(prefix_str) = name.strip_suffix(spec.symbol) {
-            if let Some(mult) = lookup_prefix(prefix_str) {
+            if let Some((mult, is_binary)) = lookup_prefix(prefix_str) {
+                if is_binary && spec.group != UnitGroup::Information {
+                    continue;
+                }
                 let scaled_mult = match spec.prefix {
                     PrefixScale::None => continue,
                     PrefixScale::Linear => mult,

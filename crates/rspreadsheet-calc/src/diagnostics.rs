@@ -229,13 +229,28 @@ fn find_upstream_error_precedent(
     ast: &ExprAst,
     visited: &CoordHashSet<CellCoord>,
 ) -> Option<(CellCoord, CellError)> {
+    let mut seen_names: std::collections::HashSet<(Option<SheetId>, String)> =
+        std::collections::HashSet::new();
+    find_upstream_error_precedent_inner(wb, graph, cur, cur_err, ast, visited, &mut seen_names, 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn find_upstream_error_precedent_inner(
+    wb: &Workbook,
+    graph: &CalcGraph,
+    cur: CellCoord,
+    cur_err: CellError,
+    ast: &ExprAst,
+    visited: &CoordHashSet<CellCoord>,
+    seen_names: &mut std::collections::HashSet<(Option<SheetId>, String)>,
+    name_depth: usize,
+) -> Option<(CellCoord, CellError)> {
+    const MAX_NAME_EXPANSION_DEPTH: usize = 32;
     let mut matching: Option<(CellCoord, CellError)> = None;
     let mut fallback: Option<(CellCoord, CellError)> = None;
 
     let mut stack: Vec<(SheetId, &ExprAst)> = vec![(cur.sheet, ast)];
-    let mut expanded_names: Vec<ExprAst> = Vec::new();
-    let mut seen_names: std::collections::HashSet<(Option<SheetId>, String)> =
-        std::collections::HashSet::new();
+    let mut expanded_names: Vec<(SheetId, ExprAst)> = Vec::new();
 
     // Note: expanded defined-name ASTs are inspected in a second phase to keep borrows clean.
     while let Some((ctx_sheet, node)) = stack.pop() {
@@ -335,14 +350,19 @@ fn find_upstream_error_precedent(
                 }
             }
             ExprAst::NameRef(name) => {
-                if let Some(def) = wb.defined_name(name, Some(ctx_sheet)) {
-                    let key = (def.scope, def.name.to_lowercase());
-                    if seen_names.insert(key) {
-                        let scope_sheet = def.scope.unwrap_or(ctx_sheet);
-                        if let Ok(def_ast) =
-                            parse_formula_with_culture(wb, scope_sheet, &def.formula, graph.culture())
-                        {
-                            expanded_names.push(def_ast);
+                if name_depth < MAX_NAME_EXPANSION_DEPTH {
+                    if let Some(def) = wb.defined_name(name, Some(ctx_sheet)) {
+                        let key = (def.scope, def.name.to_lowercase());
+                        if seen_names.insert(key) {
+                            let scope_sheet = def.scope.unwrap_or(ctx_sheet);
+                            if let Ok(def_ast) = parse_formula_with_culture(
+                                wb,
+                                scope_sheet,
+                                &def.formula,
+                                graph.culture(),
+                            ) {
+                                expanded_names.push((scope_sheet, def_ast));
+                            }
                         }
                     }
                 }
@@ -388,9 +408,18 @@ fn find_upstream_error_precedent(
         }
     }
 
-    for def_ast in &expanded_names {
-        if let Some(hit) = find_upstream_error_precedent(wb, graph, cur, cur_err, def_ast, visited)
-        {
+    for (scope_sheet, def_ast) in &expanded_names {
+        let name_ctx = CellCoord::new(*scope_sheet, cur.row, cur.col);
+        if let Some(hit) = find_upstream_error_precedent_inner(
+            wb,
+            graph,
+            name_ctx,
+            cur_err,
+            def_ast,
+            visited,
+            seen_names,
+            name_depth + 1,
+        ) {
             if hit.1 == cur_err {
                 return Some(hit);
             }

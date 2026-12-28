@@ -148,3 +148,35 @@ fn diagnostics_explain_spill_obstruction_unknown_name_lookup_na_and_cycles() {
     assert_eq!(d_ghost.origin, f1);
     assert_eq!(d_ghost.trace, vec![f1, f2]);
 }
+
+#[test]
+fn diagnostics_handle_mutually_recursive_defined_names_without_stack_overflow() {
+    let mut wb = Workbook::new();
+    let sid = wb.active_sheet;
+    wb.defined_names.push(rspreadsheet_model::DefinedName {
+        name: "CycleA".to_string(),
+        formula: "=CycleB".to_string(),
+        scope: None,
+        comment: None,
+        hidden: false,
+    });
+    wb.defined_names.push(rspreadsheet_model::DefinedName {
+        name: "CycleB".to_string(),
+        formula: "=CycleA".to_string(),
+        scope: None,
+        comment: None,
+        hidden: false,
+    });
+
+    let mut graph = CalcGraph::new();
+    let (r0, c0) = wb.sheet_mut(sid).unwrap().ensure_cell_ids(0, 0).unwrap();
+    let a1 = CellCoord::new(sid, r0, c0);
+    graph
+        .parse_and_bind(&wb, (sid, r0, c0), "=1/0+CycleA")
+        .unwrap();
+    graph.recalculate_all(&mut wb);
+
+    let diag = diagnose_cell_error(&wb, &graph, a1).expect("A1 diagnostic");
+    assert_eq!(diag.origin, a1);
+    assert_eq!(diag.error, CellError::Div0);
+}

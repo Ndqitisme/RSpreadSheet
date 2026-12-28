@@ -413,13 +413,19 @@ fn fit_linear_regression(
         });
     }
 
-    let ss_res = sol.ss_res;
     let df = (n as f64) - (sol.kept as f64);
     let ss_tot: f64 = if const_term {
         let mean_y = y.iter().sum::<f64>() / (n as f64);
         y.iter().map(|&yi| (yi - mean_y).powi(2)).sum()
     } else {
         y.iter().map(|&yi| yi * yi).sum()
+    };
+    // Snap Householder QR floating-point residual noise (~1e-31) on exact linear fits to 0.0
+    // so `F = (ss_reg / df_model) / (ss_res / df)` cleanly produces `#NUM!` like Excel.
+    let ss_res = if sol.ss_res <= 1e-26 * ss_tot.max(1.0) {
+        0.0
+    } else {
+        sol.ss_res
     };
     let ss_reg = (ss_tot - ss_res).max(0.0);
     let r_sq = if ss_tot > 0.0 {
@@ -431,7 +437,7 @@ fn fit_linear_regression(
     let se_y = var_y.sqrt();
 
     let df_model = (sol.kept.saturating_sub(usize::from(const_term))) as f64;
-    let f_stat = if df > 0.0 && df_model > 0.0 {
+    let f_stat = if df > 0.0 && df_model > 0.0 && ss_res > 0.0 {
         (ss_reg / df_model) / (ss_res / df)
     } else {
         f64::NAN

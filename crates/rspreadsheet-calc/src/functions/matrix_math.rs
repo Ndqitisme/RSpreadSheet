@@ -60,36 +60,42 @@ fn extract_square_matrix(
     Ok((n, mat))
 }
 
-/// In-place LU decomposition with partial pivoting scaled by matrix infinity norm.
+/// In-place LU decomposition with row-scaled partial pivoting.
 ///
+/// Using per-row infinity norms (`row_scale[i]`) avoids false singularity on well-conditioned
+/// matrices whose rows differ by many orders of magnitude (e.g. `diag(1e10, 1e-6)`).
 /// Returns `Ok((det_sign, row_swaps))` or `Err(())` when the matrix is numerically singular.
 pub(crate) fn lu_decompose(mat: &mut [f64], n: usize) -> Result<(f64, Vec<usize>), ()> {
-    let mut norm_inf = 0.0f64;
-    for &v in mat.iter() {
-        let av = v.abs();
-        if av > norm_inf {
-            norm_inf = av;
+    let mut row_scale = vec![0.0f64; n];
+    for (row, scale_slot) in row_scale.iter_mut().enumerate() {
+        let mut rmax = 0.0f64;
+        let off = row * n;
+        for &v in &mat[off..off + n] {
+            let av = v.abs();
+            if av > rmax {
+                rmax = av;
+            }
         }
+        if rmax == 0.0 || !rmax.is_finite() {
+            return Err(());
+        }
+        *scale_slot = rmax;
     }
-    if norm_inf == 0.0 || !norm_inf.is_finite() {
-        return Err(());
-    }
-    let pivot_tol = 1e-15 * norm_inf;
 
     let mut swaps = vec![0usize; n];
     let mut sign = 1.0f64;
 
     for col in 0..n {
-        let mut max_val = mat[col * n + col].abs();
+        let mut max_scaled = mat[col * n + col].abs() / row_scale[col];
         let mut max_row = col;
         for row in (col + 1)..n {
-            let v = mat[row * n + col].abs();
-            if v > max_val {
-                max_val = v;
+            let v = mat[row * n + col].abs() / row_scale[row];
+            if v > max_scaled {
+                max_scaled = v;
                 max_row = row;
             }
         }
-        if max_val <= pivot_tol || !max_val.is_finite() {
+        if max_scaled <= 1e-15 || !max_scaled.is_finite() {
             return Err(());
         }
         swaps[col] = max_row;
@@ -97,9 +103,13 @@ pub(crate) fn lu_decompose(mat: &mut [f64], n: usize) -> Result<(f64, Vec<usize>
             for k in 0..n {
                 mat.swap(col * n + k, max_row * n + k);
             }
+            row_scale.swap(col, max_row);
             sign = -sign;
         }
         let pivot = mat[col * n + col];
+        if pivot == 0.0 || !pivot.is_finite() {
+            return Err(());
+        }
         for row in (col + 1)..n {
             let factor = mat[row * n + col] / pivot;
             mat[row * n + col] = factor;

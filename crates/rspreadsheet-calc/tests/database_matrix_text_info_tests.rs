@@ -262,6 +262,24 @@ fn matrix_mdeterm_and_minverse_precision_and_errors() {
         1e-52,
         "MDETERM scaled small matrix not falsely singular",
     );
+    assert_num_close(
+        &eval_single("=MDETERM({10000000000,0;0,0.000001})"),
+        10_000.0,
+        1e-9,
+        "MDETERM widely scaled rows preserve non-singularity",
+    );
+    assert_num_close(
+        &eval_single("=INDEX(MINVERSE({10000000000,0;0,0.000001}),1,1)"),
+        1e-10,
+        1e-22,
+        "MINVERSE widely scaled rows (1,1)",
+    );
+    assert_num_close(
+        &eval_single("=INDEX(MINVERSE({10000000000,0;0,0.000001}),2,2)"),
+        1_000_000.0,
+        1e-6,
+        "MINVERSE widely scaled rows (2,2)",
+    );
     assert_eq!(
         eval_single("=MDETERM({1,2,3;4,5,6})"),
         EvalScalar::Error(CellError::Value)

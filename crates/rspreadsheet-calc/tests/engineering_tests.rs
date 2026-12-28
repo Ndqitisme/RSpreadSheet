@@ -307,4 +307,34 @@ fn engineering_bessel_erf_delta_gestep_and_convert() {
     assert_close(&eval_single("=CONVERT(36, \"km/h\", \"m/s\")"), 10.0, 1e-11, "speed");
     assert_eq!(eval_single("=CONVERT(1, \"m\", \"kg\")"), EvalScalar::Error(CellError::NA));
     assert_eq!(eval_single("=CONVERT(1, \"invalid\", \"m\")"), EvalScalar::Error(CellError::NA));
+    // Binary prefixes are restricted to Information units.
+    assert_eq!(eval_single("=CONVERT(1, \"kim\", \"m\")"), EvalScalar::Error(CellError::NA));
+    assert_eq!(eval_single("=CONVERT(1, \"Mig\", \"g\")"), EvalScalar::Error(CellError::NA));
+
+    // Extreme Bessel orders terminate immediately with #NUM! (no overflow or long loop).
+    assert_eq!(
+        eval_single("=BESSELJ(2000000000, 2147483640)"),
+        EvalScalar::Error(CellError::Num)
+    );
+    assert_eq!(eval_single("=BESSELJ(1E9, 1E9)"), EvalScalar::Error(CellError::Num));
+    assert_eq!(eval_single("=BESSELY(1E9, 1E9)"), EvalScalar::Error(CellError::Num));
+    assert_eq!(eval_single("=BESSELI(1E9, 1E9)"), EvalScalar::Error(CellError::Num));
+    assert_eq!(eval_single("=BESSELK(1E9, 1E9)"), EvalScalar::Error(CellError::Num));
+
+    // IMTAN / IMCOT retain exact small real component for 20 < |y| <= 355.
+    assert_text(
+        &eval_single("=IMTAN(\"1+20.1i\")"),
+        "6.32554260545396E-18+i",
+        "IMTAN large imaginary real part",
+    );
+    assert_text(
+        &eval_single("=IMCOT(\"1+20.1i\")"),
+        "6.32554260545396E-18-i",
+        "IMCOT large imaginary real part",
+    );
+    assert_text(
+        &eval_single("=IMTAN(\"1+100i\")"),
+        "2.51674710150943E-87+i",
+        "IMTAN y=100 real part",
+    );
 }

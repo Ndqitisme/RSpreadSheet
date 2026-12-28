@@ -1158,18 +1158,27 @@ pub(crate) fn hypergeometric_pmf(k: f64, n: f64, successes: f64, total: f64) -> 
 
 /// Hypergeometric CDF $P(X \le k)$.
 pub(crate) fn hypergeometric_cdf(k: f64, n: f64, successes: f64, total: f64) -> f64 {
+    const MAX_HYPGEOM_STEPS: usize = 1_000_000;
     let failures = total - successes;
     let tail = |k0: f64, s0: f64, f0: f64| {
         let mut term = 1.0;
         let mut sum = 1.0;
         let mut j = k0;
-        while j > 0.0 {
-            term *= j * (f0 - n + j) / ((n - j + 1.0) * (s0 - j + 1.0));
-            sum += term;
-            if term <= f64::EPSILON * sum {
+        for _ in 0..MAX_HYPGEOM_STEPS {
+            if j <= 0.0 {
                 break;
             }
-            j -= 1.0;
+            term *= j * (f0 - n + j) / ((n - j + 1.0) * (s0 - j + 1.0));
+            sum += term;
+            if term <= f64::EPSILON * sum || !sum.is_finite() {
+                break;
+            }
+            let next_j = j - 1.0;
+            // Guard against IEEE 754 precision stagnation when j >= 2^53.
+            if next_j >= j {
+                break;
+            }
+            j = next_j;
         }
         sum * hypergeometric_pmf(k0, n, s0, total)
     };

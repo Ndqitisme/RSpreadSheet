@@ -320,4 +320,24 @@ fn discount_maturity_tbill_and_depreciation_functions() {
         eval_single("=AMORLINC(2400, DATE(2008,8,19), DATE(2008,12,31), 300, 1, 0.15, 2)"),
         EvalScalar::Error(CellError::Num)
     );
+
+    // TBILLEQ / TBILLPRICE reject settlement == maturity with #NUM!
+    assert_eq!(
+        eval_single("=TBILLEQ(DATE(2020,1,1), DATE(2020,1,1), 0.05)"),
+        EvalScalar::Error(CellError::Num)
+    );
+    assert_eq!(
+        eval_single("=TBILLPRICE(DATE(2020,1,1), DATE(2020,1,1), 0.05)"),
+        EvalScalar::Error(CellError::Num)
+    );
+
+    // Extreme period counts in AMORLINC and AMORDEGRC terminate immediately in O(1).
+    assert!(matches!(
+        eval_single("=AMORLINC(1000, DATE(2020,1,1), DATE(2020,12,31), 100, 1E16, 1E-16)"),
+        EvalScalar::Number(v) if v.is_finite()
+    ));
+    assert!(matches!(
+        eval_single("=AMORDEGRC(1000, DATE(2020,1,1), DATE(2020,12,31), 100, 1E16, 1E-16)"),
+        EvalScalar::Number(v) if v.is_finite()
+    ));
 }

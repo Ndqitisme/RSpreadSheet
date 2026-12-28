@@ -290,3 +290,81 @@ fn adding_spill_error_preserves_existing_non_error_xlrichvalue_indices() {
         CellValue::Error(CellError::Spill)
     );
 }
+
+#[test]
+fn non_ascii_relationship_type_never_panics_on_rich_data_lookup() {
+    let mut w = OpcWriter::new();
+    w.add_entry(
+        "[Content_Types].xml",
+        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/metadata.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml"/>
+</Types>"#,
+        ZipCompression::Deflate,
+    )
+    .unwrap();
+    w.add_entry(
+        "_rels/.rels",
+        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#,
+        ZipCompression::Deflate,
+    )
+    .unwrap();
+    w.add_entry(
+        "xl/workbook.xml",
+        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets>
+</workbook>"#,
+        ZipCompression::Deflate,
+    )
+    .unwrap();
+    // Contains a multi-byte UTF-8 character right at the byte-suffix boundary.
+    w.add_entry(
+        "xl/_rels/workbook.xml.rels",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>
+<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">
+  <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/>
+  <Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sheetMetadata\" Target=\"metadata.xml\"/>
+  <Relationship Id=\"rId4\" Type=\"http://x/đ12345678901\" Target=\"custom.xml\"/>
+</Relationships>"
+            .as_bytes(),
+        ZipCompression::Deflate,
+    )
+    .unwrap();
+    w.add_entry(
+        "xl/metadata.xml",
+        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<metadata xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>"#,
+        ZipCompression::Deflate,
+    )
+    .unwrap();
+    w.add_entry(
+        "xl/worksheets/sheet1.xml",
+        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData><row r="1"><c r="A1"><v>7</v></c></row></sheetData>
+</worksheet>"#,
+        ZipCompression::Deflate,
+    )
+    .unwrap();
+
+    let bytes = w.finish();
+    let (mut wb, _) = read_xlsx_bytes(&bytes, &LoadOptions::default()).unwrap();
+    assert_eq!(wb.sheets[0].get_value_at(0, 0), CellValue::Number(7.0));
+    wb.sheets[0]
+        .set_value_at(0, 1, CellValue::Error(CellError::Spill))
+        .unwrap();
+    let saved = write_xlsx_bytes(&wb, &MapFormulas(HashMap::new())).unwrap();
+    let (wb2, _) = read_xlsx_bytes(&saved, &LoadOptions::default()).unwrap();
+    assert_eq!(
+        wb2.sheets[0].get_value_at(0, 1),
+        CellValue::Error(CellError::Spill)
+    );
+}

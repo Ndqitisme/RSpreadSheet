@@ -1760,7 +1760,7 @@ fn fn_tbilleq(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         Ok(v) => v,
         Err(e) => return EvalValue::error(e),
     };
-    if set > mat || disc <= 0.0 {
+    if set >= mat || disc <= 0.0 {
         return EvalValue::error(CellError::Num);
     }
     match is_within_one_year(set, mat, session.date1904()) {
@@ -1807,7 +1807,7 @@ fn fn_tbillprice(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue
         Ok(v) => v,
         Err(e) => return EvalValue::error(e),
     };
-    if set > mat || disc <= 0.0 {
+    if set >= mat || disc <= 0.0 {
         return EvalValue::error(CellError::Num);
     }
     match is_within_one_year(set, mat, session.date1904()) {
@@ -2086,17 +2086,12 @@ fn fn_amorlinc(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if t.period == 0.0 {
         return finite_or_num(first_depr);
     }
-    let mut depr = t.rate * t.cost;
-    let mut avail = t.cost - t.salvage - first_depr;
-    let mut counted = 1.0;
-    while counted <= t.period {
-        if depr > avail {
-            depr = avail;
-        }
-        avail = (avail - depr).max(0.0);
-        counted += 1.0;
-    }
-    finite_or_num(depr)
+    // Closed-form O(1) linear depreciation after period 0 (immune to huge period values).
+    let step = t.rate * t.cost;
+    let avail = (t.cost - t.salvage - first_depr).max(0.0);
+    let prior_used = (t.period - 1.0) * step;
+    let remaining = (avail - prior_used).max(0.0);
+    finite_or_num(step.min(remaining))
 }
 
 fn amor_round(x: f64) -> f64 {
@@ -2104,6 +2099,7 @@ fn amor_round(x: f64) -> f64 {
 }
 
 fn fn_amordegrc(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+    const MAX_AMORDEGRC_STEPS: u64 = 100_000;
     let t = match parse_amor_terms(session, args) {
         Ok(v) => v,
         Err(e) => return EvalValue::error(e),
@@ -2134,11 +2130,53 @@ fn fn_amordegrc(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
     if t.period == 0.0 {
         return finite_or_num(first_depr);
     }
+
+    // For extreme period counts (e.g. period = 1e16, rate = 1e-16), jump directly to the
+    // requested period via closed-form geometric decay to avoid unbounded iteration.
+    if t.period > (MAX_AMORDEGRC_STEPS as f64) {
+        let mut remain = t.cost - first_depr;
+        let regular_limit = (asset_life - 3.0).max(0.0);
+        let fast_steps = (t.period - 1.0).min(regular_limit);
+        let decay = 1.0 - depr_r;
+        if decay <= 0.0 {
+            return EvalValue::number(0.0);
+        }
+        remain *= decay.powf(fast_steps);
+        let mut counted = fast_steps + 1.0;
+        let mut depr = 0.0;
+        let mut cur_rate = depr_r;
+        let mut guard = 0u32;
+        while counted <= t.period && guard < 16 {
+            guard += 1;
+            let next_c = counted + 1.0;
+            let calc_t = asset_life - next_c;
+            let is_penultimate = (calc_t - 2.0).abs() < 0.0001;
+            let tmp = if is_penultimate {
+                cur_rate = 1.0;
+                remain * 0.5
+            } else {
+                cur_rate * remain
+            };
+            depr = if remain < t.salvage {
+                (remain - t.salvage).max(0.0)
+            } else {
+                tmp
+            };
+            remain -= depr;
+            if next_c <= counted {
+                break;
+            }
+            counted = next_c;
+        }
+        return finite_or_num(amor_round(depr));
+    }
+
+    let steps = t.period as u64;
     let mut counted = 1.0;
     let mut depr = 0.0;
     let mut cur_rate = depr_r;
     let mut remain = t.cost - first_depr;
-    while counted <= t.period {
+    for _ in 0..steps {
         counted += 1.0;
         let calc_t = asset_life - counted;
         let is_penultimate = (calc_t - 2.0).abs() < 0.0001;

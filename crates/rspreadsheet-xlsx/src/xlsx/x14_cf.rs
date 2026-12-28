@@ -168,7 +168,7 @@ fn parse_x14_data_bar_element<R: BufRead>(
         .as_deref()
         .is_some_and(parse_xml_bool);
     let axis_position = match attr_local(start, "axisPosition")?.as_deref() {
-        Some("midpoint") => DataBarAxisPosition::Midpoint,
+        Some("middle" | "midpoint") => DataBarAxisPosition::Midpoint,
         Some("none") => DataBarAxisPosition::None,
         _ => DataBarAxisPosition::Automatic,
     };
@@ -456,13 +456,17 @@ pub fn take_ext_conditional_formattings(
                         {
                             skip_element(&mut reader, &cf_e)?;
                             let cf_end = reader.buffer_position() as usize;
-                            let block = &raw[cf_pos..cf_end];
-                            let consumed = match parse_x14_cf_block(block, palette)? {
-                                Some(entries) => apply_x14_data_bars(wb, sheet_id, &entries),
+                            let consumed = match raw.get(cf_pos..cf_end) {
+                                Some(block) => match parse_x14_cf_block(block, palette)? {
+                                    Some(entries) => apply_x14_data_bars(wb, sheet_id, &entries),
+                                    None => false,
+                                },
                                 None => false,
                             };
                             if consumed {
-                                cf_inner_kept.extend_from_slice(&raw[cf_kept_from..cf_pos]);
+                                if let Some(prefix) = raw.get(cf_kept_from..cf_pos) {
+                                    cf_inner_kept.extend_from_slice(prefix);
+                                }
                                 cf_kept_from = cf_end;
                                 consumed_any = true;
                             } else {
@@ -479,7 +483,9 @@ pub fn take_ext_conditional_formattings(
                         Event::End(end)
                             if end.local_name().as_ref() == "conditionalFormattings" =>
                         {
-                            cf_inner_kept.extend_from_slice(&raw[cf_kept_from..cf_pos]);
+                            if let Some(tail) = raw.get(cf_kept_from..cf_pos) {
+                                cf_inner_kept.extend_from_slice(tail);
+                            }
                             break;
                         }
                         Event::Eof => break,
@@ -498,19 +504,30 @@ pub fn take_ext_conditional_formattings(
                 if consumed_any {
                     if !kept_any_cf {
                         // Drop the entire `<ext>` wrapper cleanly.
-                        rest.extend_from_slice(&raw[kept_from..ext_start]);
+                        if let Some(prefix) = raw.get(kept_from..ext_start) {
+                            rest.extend_from_slice(prefix);
+                        }
                         kept_from = ext_end;
                     } else {
                         // Rebuild this `<ext>` keeping only unconsumed `<x14:conditionalFormatting>` entries.
                         has_other_ext = true;
-                        rest.extend_from_slice(&raw[kept_from..pos]);
+                        if let Some(prefix) = raw.get(kept_from..pos) {
+                            rest.extend_from_slice(prefix);
+                        }
                         // Write original opening `<x14:conditionalFormattings ...>` tag slice.
                         let open_end = find_tag_close(&raw, pos).unwrap_or(pos);
-                        rest.extend_from_slice(&raw[pos..open_end]);
+                        if let Some(open_slice) = raw.get(pos..open_end) {
+                            rest.extend_from_slice(open_slice);
+                        }
                         rest.extend_from_slice(&cf_inner_kept);
                         // Closing `</x14:conditionalFormattings>...</ext>`.
-                        let close_start = find_last_lt(&raw[..cfs_end]).unwrap_or(cfs_end);
-                        rest.extend_from_slice(&raw[close_start..ext_end]);
+                        let close_start = raw
+                            .get(..cfs_end)
+                            .and_then(find_last_lt)
+                            .unwrap_or(cfs_end);
+                        if let Some(close_slice) = raw.get(close_start..ext_end) {
+                            rest.extend_from_slice(close_slice);
+                        }
                         kept_from = ext_end;
                     }
                 } else {
@@ -529,7 +546,9 @@ pub fn take_ext_conditional_formattings(
         }
     }
 
-    rest.extend_from_slice(&raw[kept_from..]);
+    if let Some(tail) = raw.get(kept_from..) {
+        rest.extend_from_slice(tail);
+    }
     Ok((has_other_ext || kept_from == 0).then_some(rest))
 }
 
@@ -725,7 +744,7 @@ pub fn build_x14_databar_fragment(
     }
     match ext.axis_position {
         DataBarAxisPosition::Automatic => {}
-        DataBarAxisPosition::Midpoint => db.push_attribute(("axisPosition", "midpoint")),
+        DataBarAxisPosition::Midpoint => db.push_attribute(("axisPosition", "middle")),
         DataBarAxisPosition::None => db.push_attribute(("axisPosition", "none")),
     }
     match ext.direction {

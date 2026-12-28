@@ -560,4 +560,44 @@ fn regression_linest_logest_trend_and_growth() {
     eval_formula(&mut wb, &mut graph, 17, 0, "=GROWTH({20;40;80;160}, {1;2;3;4}, {5;6})");
     assert_close(&read_cell(&wb, sid, 17, 0), 320.0, 1e-10, "GROWTH(5)");
     assert_close(&read_cell(&wb, sid, 18, 0), 640.0, 1e-10, "GROWTH(6)");
+
+    // Exact linear fit F statistic must be #NUM! (no QR rounding noise leakage).
+    assert_eq!(
+        eval_single("=INDEX(LINEST({3,5,7},{1,2,3},TRUE,TRUE),4,1)"),
+        EvalScalar::Error(CellError::Num)
+    );
+}
+
+#[test]
+fn statistical_boundary_and_termination_edge_cases() {
+    // Huge HYPGEOM.DIST population returns #NUM! immediately without hanging.
+    assert_eq!(
+        eval_single("=HYPGEOM.DIST(1E16, 2E16, 2E16, 4E16, TRUE)"),
+        EvalScalar::Error(CellError::Num)
+    );
+    // T.INV.2T validates upper probability bound even when df = 1.
+    assert_eq!(
+        eval_single("=T.INV.2T(2.5, 1)"),
+        EvalScalar::Error(CellError::Num)
+    );
+    // Z.TEST rejects negative sigma.
+    assert_eq!(
+        eval_single("=Z.TEST({1,2,3,4,5}, 3, -1)"),
+        EvalScalar::Error(CellError::Num)
+    );
+    // WEIBULL.DIST(0, alpha, beta, FALSE) evaluates to 0 across all valid alpha > 0.
+    assert_close(&eval_single("=WEIBULL.DIST(0, 0.5, 2, FALSE)"), 0.0, 1e-12, "WEIBULL pdf x=0 a=0.5");
+    assert_close(&eval_single("=WEIBULL.DIST(0, 1, 2, FALSE)"), 0.0, 1e-12, "WEIBULL pdf x=0 a=1");
+    assert_close(&eval_single("=WEIBULL.DIST(0, 2, 2, FALSE)"), 0.0, 1e-12, "WEIBULL pdf x=0 a=2");
+    // Single-element PERCENTRANK.INC / PERCENTRANK.EXC parity with Excel.
+    assert_close(&eval_single("=PERCENTRANK.INC({10}, 10)"), 1.0, 1e-12, "PERCENTRANK.INC single");
+    assert_close(&eval_single("=PERCENTRANK.EXC({10}, 10)"), 1.0, 1e-12, "PERCENTRANK.EXC single");
+    assert_eq!(
+        eval_single("=PERCENTRANK.INC({10}, 5)"),
+        EvalScalar::Error(CellError::NA)
+    );
+    assert_eq!(
+        eval_single("=PERCENTRANK.EXC({10}, 5)"),
+        EvalScalar::Error(CellError::NA)
+    );
 }

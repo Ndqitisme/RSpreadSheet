@@ -66,13 +66,11 @@ pub(crate) fn find_rel_target_by_suffix(
     base_dir: &str,
     suffix: &str,
 ) -> Option<String> {
-    let suffix_len = suffix.len();
+    let suf = suffix.as_bytes();
     for r in rels {
-        if r.rel_type.len() >= suffix_len {
-            let tail = &r.rel_type[r.rel_type.len() - suffix_len..];
-            if tail.eq_ignore_ascii_case(suffix) {
-                return Some(resolve_opc_target(base_dir, &r.target));
-            }
+        let bytes = r.rel_type.as_bytes();
+        if bytes.len() >= suf.len() && bytes[bytes.len() - suf.len()..].eq_ignore_ascii_case(suf) {
+            return Some(resolve_opc_target(base_dir, &r.target));
         }
     }
     None
@@ -80,10 +78,10 @@ pub(crate) fn find_rel_target_by_suffix(
 
 /// Returns `true` if `rels` already contains a relationship whose `Type` ends with `suffix`.
 pub(crate) fn has_rel_with_suffix(rels: &[OpcRelationship], suffix: &str) -> bool {
-    let suffix_len = suffix.len();
+    let suf = suffix.as_bytes();
     rels.iter().any(|r| {
-        r.rel_type.len() >= suffix_len
-            && r.rel_type[r.rel_type.len() - suffix_len..].eq_ignore_ascii_case(suffix)
+        let bytes = r.rel_type.as_bytes();
+        bytes.len() >= suf.len() && bytes[bytes.len() - suf.len()..].eq_ignore_ascii_case(suf)
     })
 }
 

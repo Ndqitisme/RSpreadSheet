@@ -22,8 +22,11 @@ use super::{arg_num_no_bool, finite_or_num};
 /// Euler–Mascheroni constant `gamma`.
 const EULER_GAMMA: f64 = 0.577_215_664_901_532_9;
 
+/// Maximum integer order `n` permitted in `BESSEL*` recurrence loops to prevent overflow or DoS.
+const MAX_BESSEL_ORDER: i32 = 100_000;
+
 /// Parses Excel `(x, n)` arguments for Bessel functions.
-/// Excel truncates `n` toward zero and rejects `n < 0` with `#NUM!`.
+/// Excel truncates `n` toward zero and rejects `n < 0` or extreme orders with `#NUM!`.
 fn parse_bessel_args(
     session: &mut EvalSession<'_>,
     args: &[EvalValue],
@@ -33,7 +36,7 @@ fn parse_bessel_args(
     }
     let x = arg_num_no_bool(session, &args[0])?;
     let n_raw = arg_num_no_bool(session, &args[1])?;
-    if !x.is_finite() || !n_raw.is_finite() || n_raw < 0.0 || n_raw > (i32::MAX as f64) {
+    if !x.is_finite() || !n_raw.is_finite() || n_raw < 0.0 || n_raw > (MAX_BESSEL_ORDER as f64) {
         return Err(CellError::Num);
     }
     Ok((x, n_raw.trunc() as i32))
@@ -41,7 +44,7 @@ fn parse_bessel_args(
 
 /// Computes `I_n(x)` for `n >= 0` and real `x` to ~15 significant digits.
 pub(crate) fn bessel_i(n: i32, x: f64) -> f64 {
-    if n < 0 || !x.is_finite() {
+    if !(0..=MAX_BESSEL_ORDER).contains(&n) || !x.is_finite() {
         return f64::NAN;
     }
     if x == 0.0 {
@@ -79,18 +82,19 @@ pub(crate) fn bessel_i(n: i32, x: f64) -> f64 {
         }
     }
     if ax > 709.0 {
-        // I_n(x) ~ e^x / sqrt(2*pi*x) overflows f64 for modest n; check via Stirling asymptotic.
+        // I_n(x) overflows f64 whenever exp(ax) overflows and order n <= MAX_BESSEL_ORDER.
         let nf = n as f64;
         let approx_log = ax - 0.5 * (2.0 * PI * ax).ln() - (nf * nf) / (2.0 * ax);
         if approx_log > 709.78 {
             return sign * f64::INFINITY;
         }
+        return f64::NAN;
     }
 
     // Miller backward recurrence normalized by the exact positive identity:
     //   I_0(ax) + 2 * sum_{k>=1} I_k(ax) = exp(ax)
-    let top = n.max(ax as i32);
-    let m = top + 40 + (1.8 * (top as f64).sqrt()) as i32;
+    let top = (n as i64).max(ax as i64);
+    let m = top + 40 + (1.8 * (top as f64).sqrt()) as i64;
     let mut b_next = 0.0_f64;
     let mut b_curr = 1e-200_f64;
     let tox = 2.0 / ax;
@@ -107,7 +111,7 @@ pub(crate) fn bessel_i(n: i32, x: f64) -> f64 {
             target *= 1e-200;
         }
         let idx = k - 1;
-        if idx == n {
+        if idx == (n as i64) {
             target = b_curr;
         }
         norm += if idx > 0 { 2.0 * b_curr } else { b_curr };
@@ -121,7 +125,7 @@ pub(crate) fn bessel_i(n: i32, x: f64) -> f64 {
 
 /// Computes `K_n(x)` for `n >= 0` and `x > 0` to ~15 significant digits.
 pub(crate) fn bessel_k(n: i32, x: f64) -> f64 {
-    if n < 0 || !x.is_finite() || x <= 0.0 {
+    if !(0..=MAX_BESSEL_ORDER).contains(&n) || !x.is_finite() || x <= 0.0 {
         return f64::NAN;
     }
 
@@ -386,7 +390,7 @@ fn bessel_jy_01(x: f64) -> (f64, f64, f64, f64) {
 
 /// Computes `J_n(x)` for `n >= 0` and real `x` to ~15 significant digits.
 pub(crate) fn bessel_j(n: i32, x: f64) -> f64 {
-    if n < 0 || !x.is_finite() {
+    if !(0..=MAX_BESSEL_ORDER).contains(&n) || !x.is_finite() {
         return f64::NAN;
     }
     if x == 0.0 {
@@ -404,7 +408,7 @@ pub(crate) fn bessel_j(n: i32, x: f64) -> f64 {
         return sign * j1;
     }
 
-    // Forward recurrence is stable when n <= ax.
+    // Forward recurrence is stable when n <= ax (bounded by MAX_BESSEL_ORDER).
     if (n as f64) <= ax {
         let (mut a, mut b, _, _) = bessel_jy_01(ax);
         let tox = 2.0 / ax;
@@ -423,7 +427,7 @@ pub(crate) fn bessel_j(n: i32, x: f64) -> f64 {
     }
 
     // Miller backward recurrence normalized by J_0(ax) + 2*(J_2(ax) + J_4(ax) + ...) = 1.
-    let m = 2 * ((n + 40 + (1.8 * nf.sqrt()) as i32) / 2 + 1);
+    let m = 2 * (((n as i64) + 40 + (1.8 * nf.sqrt()) as i64) / 2 + 1);
     let mut b_next = 0.0_f64;
     let mut b_curr = 1.0_f64;
     let tox = 2.0 / ax;
@@ -440,7 +444,7 @@ pub(crate) fn bessel_j(n: i32, x: f64) -> f64 {
             target *= 1e-100;
         }
         let idx = k - 1;
-        if idx == n {
+        if idx == (n as i64) {
             target = b_curr;
         }
         if (idx & 1) == 0 {
@@ -452,7 +456,7 @@ pub(crate) fn bessel_j(n: i32, x: f64) -> f64 {
 
 /// Computes `Y_n(x)` for `n >= 0` and `x > 0` to ~15 significant digits.
 pub(crate) fn bessel_y(n: i32, x: f64) -> f64 {
-    if n < 0 || !x.is_finite() || x <= 0.0 {
+    if !(0..=MAX_BESSEL_ORDER).contains(&n) || !x.is_finite() || x <= 0.0 {
         return f64::NAN;
     }
     let (_, _, y0, y1) = bessel_jy_01(x);

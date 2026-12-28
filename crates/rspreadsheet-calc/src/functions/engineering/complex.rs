@@ -192,7 +192,7 @@ fn format_component(v: f64) -> String {
     if v == 0.0 {
         return String::from("0");
     }
-    if v.abs() <= 9e-20 {
+    if v.abs() < 1e-10 || v.abs() >= 1e15 {
         format!("{v:E}")
     } else {
         format!("{v}")
@@ -608,9 +608,17 @@ pub(super) fn fn_imtan(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Eva
         Ok(z) => z,
         Err(e) => return EvalValue::error(e),
     };
-    if z.im.abs() > 20.0 {
-        // For |y| > 20, tanh(y) == ±1 to full f64 precision and cosh(2y) > 1e17.
-        return format_complex(0.0, z.im.signum(), z.resolved_suffix());
+    let ay = z.im.abs();
+    if ay > 20.0 {
+        // tan(x + i*y) = (sin(2x) + i*sinh(2y)) / (cos(2x) + cosh(2y)).
+        // For |y| > 20, cosh(2y) = 0.5*exp(2|y|) and tanh(2y) = sign(y) to full f64 precision;
+        // exp(-2|y|) avoids cosh overflow while keeping the real part exact up to |y| <= 355.
+        let re = if ay > 355.0 {
+            0.0
+        } else {
+            2.0 * (2.0 * z.re).sin() * (-2.0 * ay).exp()
+        };
+        return format_complex(re, z.im.signum(), z.resolved_suffix());
     }
     let sin_re = z.re.sin() * z.im.cosh();
     let sin_im = z.re.cos() * z.im.sinh();
@@ -630,8 +638,15 @@ pub(super) fn fn_imcot(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Eva
         Ok(z) => z,
         Err(e) => return EvalValue::error(e),
     };
-    if z.im.abs() > 20.0 {
-        return format_complex(0.0, -z.im.signum(), z.resolved_suffix());
+    let ay = z.im.abs();
+    if ay > 20.0 {
+        // cot(x + i*y) = (sin(2x) - i*sinh(2y)) / (cosh(2y) - cos(2x)).
+        let re = if ay > 355.0 {
+            0.0
+        } else {
+            2.0 * (2.0 * z.re).sin() * (-2.0 * ay).exp()
+        };
+        return format_complex(re, -z.im.signum(), z.resolved_suffix());
     }
     let sin_re = z.re.sin() * z.im.cosh();
     let sin_im = z.re.cos() * z.im.sinh();

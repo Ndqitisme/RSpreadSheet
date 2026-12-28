@@ -80,8 +80,8 @@ fn x14_advanced_databar_roundtrip_eager_stream_and_double_save() {
     assert!(xml1.contains("gradient=\"0\""), "must emit solid fill flag");
     assert!(xml1.contains("border=\"1\""), "must emit border flag");
     assert!(
-        xml1.contains("axisPosition=\"midpoint\""),
-        "must emit midpoint axis"
+        xml1.contains("axisPosition=\"middle\""),
+        "must emit canonical [MS-XLSX] middle axis position"
     );
     assert!(
         xml1.contains("direction=\"rightToLeft\""),

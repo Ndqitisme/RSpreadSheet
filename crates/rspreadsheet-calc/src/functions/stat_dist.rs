@@ -753,7 +753,8 @@ fn fn_weibull_dist(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalVal
     let res = if cumulative {
         -(-t).exp_m1()
     } else if scaled == 0.0 {
-        alpha / beta * scaled.powf(alpha - 1.0)
+        // Excel evaluates WEIBULL.DIST(0, alpha, beta, FALSE) as 0 for all valid alpha > 0.
+        0.0
     } else {
         let d = (alpha / x) * t * (-t).exp();
         if d.is_finite() && d > 0.0 {
@@ -1153,7 +1154,9 @@ fn fn_hypgeom_dist(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalVal
         Ok(b) => b,
         Err(e) => return EvalValue::error(e),
     };
+    const MAX_HYPGEOM_POP: f64 = 1e9;
     if sample_s < 0.0
+        || number_pop > MAX_HYPGEOM_POP
         || sample_s > number_sample.min(population_s)
         || sample_s < (number_sample + population_s - number_pop).max(0.0)
         || number_sample <= 0.0
@@ -1354,14 +1357,14 @@ fn fn_t_inv_2t(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         Ok(v) => v.trunc(),
         Err(e) => return EvalValue::error(e),
     };
-    if df == 1.0 && p >= 0.0 {
-        if p == 0.0 {
-            return EvalValue::error(CellError::Div0);
-        }
-        return finite_or_num(cauchy_upper_quantile(0.5 * p));
+    if df == 1.0 && p == 0.0 {
+        return EvalValue::error(CellError::Div0);
     }
     if !(p > 0.0 && p < 2.0) || df < 1.0 {
         return EvalValue::error(CellError::Num);
+    }
+    if df == 1.0 {
+        return finite_or_num(cauchy_upper_quantile(0.5 * p));
     }
     let x = if p > 1.0 {
         -student_t_two_tailed_inverse(2.0 - p, df)
@@ -1496,7 +1499,7 @@ fn fn_z_test(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         None | Some(EvalValue::Omitted) => None,
         Some(v) => match arg_num_no_bool(session, v) {
             Ok(s) => {
-                if s == 0.0 {
+                if s <= 0.0 {
                     return EvalValue::error(CellError::Num);
                 }
                 Some(s)
@@ -1584,8 +1587,7 @@ fn fn_percentrank(session: &mut EvalSession<'_>, args: &[EvalValue], exclusive: 
         Err(e) => return EvalValue::error(e),
     };
     let mut sorted: Vec<f64> = vals.into_iter().flatten().collect();
-    let min_len = if exclusive { 1 } else { 2 };
-    if sorted.len() < min_len {
+    if sorted.is_empty() {
         return EvalValue::error(CellError::NA);
     }
     sorted.sort_by(|a, b| excel_float_cmp(*a, *b));
@@ -1606,6 +1608,10 @@ fn fn_percentrank(session: &mut EvalSession<'_>, args: &[EvalValue], exclusive: 
     let n = sorted.len();
     if x < sorted[0] || x > sorted[n - 1] {
         return EvalValue::error(CellError::NA);
+    }
+    if n == 1 {
+        // Single-element array matching x yields 1.0 in both PERCENTRANK.INC and PERCENTRANK.EXC.
+        return EvalValue::number(1.0);
     }
 
     let k = sorted.partition_point(|&v| v < x);
