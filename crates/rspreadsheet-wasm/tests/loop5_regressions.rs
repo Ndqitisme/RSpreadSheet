@@ -327,9 +327,62 @@ fn l5_3_duplicate_sheet_preserves_drawings_on_copy_without_corrupting_original_s
 }
 
 #[cfg(feature = "collab")]
+fn build_verbatim_formula_xlsx_fixture() -> Vec<u8> {
+    let content_types = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>"#;
+    let root_rels = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#;
+    let workbook_xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+          xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="Sheet1" sheetId="1" r:id="rId1"/>
+  </sheets>
+</workbook>"#;
+    let wb_rels = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"#;
+    let sheet1_xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1" t="inlineStr"><is><t>SP</t></is></c>
+      <c r="B1" t="inlineStr"><is><t>Gia</t></is></c>
+      <c r="C1" t="inlineStr"><is><t>Verbatim</t></is></c>
+    </row>
+    <row r="2">
+      <c r="A2" t="inlineStr"><is><t>Tao</t></is></c>
+      <c r="B2"><v>100</v></c>
+      <c r="C2"><f>B2+FUTURE_SYNTAX(</f><v>200</v></c>
+    </row>
+    <row r="3">
+      <c r="A3" t="inlineStr"><is><t>Cam</t></is></c>
+      <c r="B3"><v>250</v></c>
+      <c r="C3"><f>B3+FUTURE_SYNTAX(</f><v>500</v></c>
+    </row>
+  </sheetData>
+</worksheet>"#;
+    build_xlsx_from_parts(&[
+        ("[Content_Types].xml", content_types),
+        ("_rels/.rels", root_rels),
+        ("xl/workbook.xml", workbook_xml),
+        ("xl/_rels/workbook.xml.rels", wb_rels),
+        ("xl/worksheets/sheet1.xml", sheet1_xml),
+    ])
+}
+
+#[cfg(feature = "collab")]
 #[test]
 fn l5_4_remote_collab_structural_edits_mark_verbatim_formulas_unshifted_on_receiving_peers() {
-    let xlsx = build_table_xlsx_fixture();
+    let xlsx = build_verbatim_formula_xlsx_fixture();
 
     let seed = WorkbookEngine::load_bytes_native(&xlsx, false).expect("seed load");
     let init_delta = seed.collab_export_delta_native(&[]).expect("export init");
@@ -437,7 +490,7 @@ fn l5_4_remote_collab_structural_edits_mark_verbatim_formulas_unshifted_on_recei
             br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
   <sheetData>
-    <row r="1"><c r="A1"><f>DataSrc!A1+[@Unparsed]</f><v>42</v></c></row>
+    <row r="1"><c r="A1"><f>DataSrc!A1+FUTURE_SYNTAX(</f><v>42</v></c></row>
   </sheetData>
 </worksheet>"#,
         ),

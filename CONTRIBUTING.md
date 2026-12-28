@@ -8,9 +8,9 @@ Cảm ơn bạn đã quan tâm và đóng góp cho RSpreadsheet. Tài liệu nà
 
 - **Rust** với target `wasm32-unknown-unknown`:
   - MSRV **`1.75`** cho 5 crate lõi thuần `std`: `rspreadsheet-model`, `rspreadsheet-locale`, `rspreadsheet-calc`, `rspreadsheet-layout`, `rspreadsheet-collab`.
-  - MSRV **`1.89`** cho 5 crate I/O, máy chủ và WASM: `rspreadsheet-xlsx`, `rspreadsheet-io-xls`, `rspreadsheet-server`, `rspreadsheet-wasm`, `rspreadsheet-xls-wasm`.
+  - MSRV **`1.89`** cho 6 crate I/O, máy chủ và WASM: `rspreadsheet-xlsx`, `rspreadsheet-io-xls`, `rspreadsheet-server`, `rspreadsheet-wasm`, `rspreadsheet-xls-wasm`, `rspreadsheet-viewer-wasm`.
   - MSRV **`1.92`** cho ứng dụng Desktop `rspreadsheet-desktop` (do `wry 0.58` và `tao 0.38` yêu cầu).
-  - Đã đo bằng `cargo +<phiên bản> check`: 5 crate lõi đạt trên 1.75; 5 crate I/O đạt trên 1.89; Desktop đạt trên 1.92. Dưới 1.85 Cargo không đọc được phụ thuộc (`edition2024`) nên không thể hạ thêm cho nhóm I/O.
+  - Đã đo bằng `cargo +<phiên bản> check`: 5 crate lõi đạt trên 1.75; 6 crate I/O và WASM đạt trên 1.89; Desktop đạt trên 1.92. Dưới 1.85 Cargo không đọc được phụ thuộc (`edition2024`) nên không thể hạ thêm cho nhóm I/O.
   - Cài target WebAssembly:
     ```bash
     rustup target add wasm32-unknown-unknown
@@ -24,17 +24,18 @@ Cảm ơn bạn đã quan tâm và đóng góp cho RSpreadsheet. Tài liệu nà
 
 ## 2. Lệnh Build, Test & Kiểm tĩnh chuẩn
 
-### Rust Workspace (11 crates)
+### Rust Workspace (12 crates)
 
 ```bash
 # Kiểm tĩnh Clippy nghiêm ngặt (0 warnings)
 cargo clippy --workspace --all-targets -- -D warnings
 
 # Kiểm tra MSRV & đích wasm32
-cargo check -p rspreadsheet-wasm -p rspreadsheet-xls-wasm --target wasm32-unknown-unknown
+cargo check -p rspreadsheet-wasm -p rspreadsheet-xls-wasm -p rspreadsheet-viewer-wasm --target wasm32-unknown-unknown
 
-# Chạy toàn bộ unit & integration tests (11 crates)
+# Chạy toàn bộ unit & integration tests (12 crates) và kiểm nhánh tắt collab
 cargo test --workspace
+cargo test -p rspreadsheet-wasm --no-default-features
 
 # Kiểm tra rustdoc không cảnh báo
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
@@ -47,26 +48,29 @@ Cargo không tự xóa bản build debug cũ. Script build WASM tự chạy `car
 > **Lưu ý quan trọng về `wasm-opt`:** `Cargo.toml` gốc sử dụng `strip = "debuginfo"` (không dùng `strip = true`) để giữ custom section `target_features` cho `wasm-bindgen`/`wasm-opt`. Cả `crates/rspreadsheet-wasm/Cargo.toml` và `crates/rspreadsheet-xls-wasm/Cargo.toml` đã khóa sẵn 6 cờ `wasm-opt` (`-Oz`, `--enable-bulk-memory`, `--enable-nontrapping-float-to-int`, `--enable-sign-ext`, `--enable-mutable-globals`, `--enable-reference-types`).
 
 ```bash
-# Biên dịch 2 gói WASM (bắt buộc trên bản clone mới hoặc khi có thay đổi ở crates Rust;
-# scripts/build-wasm.mjs tự động thiết lập --remap-path-prefix và kiểm tra 0 dev paths)
+# Biên dịch 3 gói WASM (bắt buộc trên bản clone mới hoặc khi có thay đổi ở crates Rust;
+# scripts/build-wasm.mjs & build-viewer.mjs tự động thiết lập --remap-path-prefix và kiểm tra 0 dev paths)
 pnpm --filter @rspreadsheet/wasm run build:wasm
 pnpm --filter @rspreadsheet/wasm-xls run build:wasm
+pnpm --filter @rspreadsheet/viewer run build:all
 ```
 
-### TypeScript / NPM Workspace (8 packages)
+### TypeScript / NPM Workspace (10 packages)
 
 ```bash
 pnpm install
-# Trên bản clone sạch chưa có dist/pkg/*.wasm, chạy build:wasm trước:
+# Trên bản clone sạch chưa có dist/pkg/*.wasm, chạy build:wasm và viewer build:all trước:
 pnpm --filter @rspreadsheet/wasm run build:wasm
 pnpm --filter @rspreadsheet/wasm-xls run build:wasm
+pnpm --filter @rspreadsheet/viewer run build:all
 
 pnpm -r run typecheck
 pnpm -r run build
+pnpm run build:embed
 pnpm -r run test
 
 # Xác nhận gói publish sạch (không lọt .map, không thiếu LICENSE-MIT/LICENSE-APACHE)
-for pkg in theme plugin-sdk collab core react wasm wasm-xls server; do
+for pkg in theme plugin-sdk collab core react wasm wasm-xls viewer embed server; do
   (cd "packages/$pkg" && npm pack --dry-run)
 done
 ```
@@ -102,7 +106,7 @@ dotnet build examples/winforms-net10/RSpreadsheetSample.csproj -c Release
 ## 3. Chuẩn Mã nguồn Mở Bắt buộc
 
 1. **An toàn bộ nhớ tuyệt đối (`#![forbid(unsafe_code)]`):**
-   - Toàn bộ 10 crate trong `crates/` đều phải giữ `#![forbid(unsafe_code)]` (chỉ ngoại lệ Win32/WebView2 COM trong `apps/desktop/src/win_webview2.rs` khi gọi FFI hệ điều hành).
+   - Toàn bộ 11 crate trong `crates/` đều phải giữ `#![forbid(unsafe_code)]` (chỉ ngoại lệ Win32/WebView2 COM trong `apps/desktop/src/win_webview2.rs` khi gọi FFI hệ điều hành).
 2. **Không panic trên dữ liệu người dùng / mạng (`0` `.unwrap()` / `.expect()`):**
    - Các crate lõi, máy chủ và WASM cấm sử dụng `.unwrap()`, `.expect()`, `panic!()`, `todo!()`, `unimplemented!()` trong `src/` (đã khóa `#![deny(clippy::unwrap_used, clippy::expect_used)]` ở server/WASM). Mọi lỗi đầu vào phải trả về `Result` kèm mã lỗi tường minh.
 3. **Không phát tán bí mật xác thực:**

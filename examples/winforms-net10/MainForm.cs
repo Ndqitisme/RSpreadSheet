@@ -134,7 +134,7 @@ public sealed class MainForm : Form
 
     private void OnSpreadsheetReady(object? sender, RSpreadsheetReadyEventArgs e)
     {
-        string engineLabel = e.HasWasm ? "WASM (303 hàm Excel 365)" : e.BackendKind;
+        string engineLabel = e.HasWasm ? "WASM (313 hàm Excel & Google Sheets)" : e.BackendKind;
         _statusMessage.Text = $"Sẵn sàng · Lõi: {engineLabel} · {e.Sheets.Count} trang tính";
     }
 

@@ -58,6 +58,9 @@ jobs:
       - name: Run Rust workspace test suite
         run: cargo test --workspace
 
+      - name: Verify rspreadsheet-wasm tests without default collab feature
+        run: cargo test -p rspreadsheet-wasm --no-default-features
+
       - name: Verify rustdoc zero warnings across workspace
         env:
           RUSTDOCFLAGS: -D warnings

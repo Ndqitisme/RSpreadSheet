@@ -43,8 +43,8 @@ export function Sheet() {
   - `data`, `backend`, `locale` (`'vi-VN' | 'en-US' | 'zh-CN'`, default `'vi-VN'`), `theme` (`'light' | 'dark' | 'auto'`)
   - `mode` (`'sheet' | 'table' | 'viewer'`), `viewer` (chromeless read-only viewer mode), `readOnly`, `compactToolbar`, `hideAppActions`, `flat`
   - `plugins`, `collab`, `className`, `style`
-  - Event handlers: `onCellChange`, `onSelectionChange`, `onSheetChange`, `onHyperlinkOpen`, `onPrintRequest`, `onCollabStateChange`, `onPresenceChange`, `onError`, `onReady`
-- **`useRSpreadsheet()`** — Returns `{ ref, api }` with imperative methods `loadBytes`, `saveXlsx`, `saveCsv`, `setCellInput`, `undo`, `redo`, `openPrintPreview`, `setTheme`, `setAnimationsPaused`, `getElement`, `getRegistry`.
+  - Event handlers: `onCellChange`, `onSelectionChange`, `onSheetChange`, `onHyperlinkOpen`, `onPrintRequest`, `onSaveWarning`, `onExport`, `onCollabStateChange`, `onPresenceChange`, `onError`, `onReady`
+- **`useRSpreadsheet()`** — Returns `{ ref, api }` with imperative methods `loadBytes`, `saveXlsx`, `saveCsv`, `getUnsupportedContent`, `setCellInput`, `undo`, `redo`, `openPrintPreview`, `setTheme`, `setAnimationsPaused`, `getElement`, `getRegistry`.
 - **`useSheetSelection(ref)`** — Subscribes reactively to `{ activeCell, primaryRange, extraRanges, addressLabel, sheetIndex, sheetName }`.
 - **`useSheetCollabStatus(ref)`** — Subscribes reactively to `{ state, peers, isConnected, error }`.
 

@@ -27,7 +27,7 @@ const readme = await readFile(join(repo, 'README.md'), 'utf8');
 const snippet = (language, n = 0) =>
   [...readme.matchAll(new RegExp('```' + language + '\\r?\\n([\\s\\S]*?)```', 'g'))][n][1];
 
-const packages = ['theme', 'plugin-sdk', 'collab', 'wasm', 'wasm-xls', 'core', 'react', 'server'];
+const packages = ['theme', 'plugin-sdk', 'collab', 'wasm', 'wasm-xls', 'core', 'react', 'viewer', 'embed', 'server'];
 
 before(async () => {
   for (const name of packages) run(`pnpm pack --pack-destination "${dir}"`, join(repo, 'packages', name));

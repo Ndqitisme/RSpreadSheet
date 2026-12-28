@@ -198,7 +198,7 @@ export function App() {
   }, []);
 
   const handleToggleLocale = useCallback(() => {
-    setLocale((prev) => (prev === 'vi-VN' ? 'en-US' : 'vi-VN'));
+    setLocale((prev) => (prev === 'vi-VN' ? 'en-US' : prev === 'en-US' ? 'zh-CN' : 'vi-VN'));
   }, []);
 
   const handleCellChange = useCallback((event: CellChangeEvent) => {

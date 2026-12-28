@@ -10,16 +10,16 @@ Copy the built files from `packages/viewer/dist/` into your static assets direct
 
 | File | Required? | Raw Size | Gzip-9 Size | Purpose |
 |---|---|---:|---:|---|
-| `rspreadsheet-viewer.iife.js` | **Required (startup)** | 68.2 KB (69,855 B) | 23.5 KB (24,022 B) | Single `<script>` entry exposing `window.RSpreadsheetViewer` & `window.RSpreadsheetViewerVue2` (includes CSS, Canvas renderer, drawing layer, HTTP clipboard, i18n, WASM glue) |
-| `rspreadsheet_viewer_bg.wasm.gz` | **Required (startup)** | 301.4 KB (308,660 B) | 301.4 KB (308,660 B) | Pre-compressed viewer WASM inflated in-browser via native `DecompressionStream('gzip')` |
-| `rspreadsheet_viewer_bg.wasm` | Recommended fallback | 692.7 KB (709,348 B) | 301.4 KB (308,660 B) | Automatic fallback for older browsers without `DecompressionStream` |
-| `rspreadsheet-xls-loader.js` + `rspreadsheet_xls_bg.wasm.gz` | Optional (lazy) | 5.2 KB + 418.7 KB | 2.2 KB + 418.7 KB | Downloaded **only** when a legacy `.xls` (OLE2) workbook is opened (`0 B` on `.xlsx` startup) |
-| `rspreadsheet-full-loader.js` + `rspreadsheet_wasm_bg.wasm.gz` | Optional (lazy) | 34.0 KB + 1,055.4 KB | 8.0 KB + 1,055.4 KB | Downloaded **only** when an `.xlsx` contains uncached formulas missing `<v>` values (`0 B` for normal workbooks) |
+| `rspreadsheet-viewer.iife.js` | **Required (startup)** | 72.7 KiB (74,464 B) | 25.3 KiB (25,880 B) | Single `<script>` entry exposing `window.RSpreadsheetViewer` & `window.RSpreadsheetViewerVue2` (includes CSS, Canvas renderer, drawing layer, HTTP clipboard, i18n, WASM glue) |
+| `rspreadsheet_viewer_bg.wasm.gz` | **Required (startup)** | 317.4 KiB (325,063 B) | 317.4 KiB (325,063 B) | Pre-compressed viewer WASM inflated in-browser via native `DecompressionStream('gzip')` |
+| `rspreadsheet_viewer_bg.wasm` | Recommended fallback | 734.2 KiB (751,771 B) | 317.4 KiB (325,063 B) | Automatic fallback for older browsers without `DecompressionStream` |
+| `rspreadsheet-xls-loader.js` + `rspreadsheet_xls_bg.wasm.gz` | Optional (lazy) | 6.6 KiB + 435.7 KiB | 2.7 KiB + 435.7 KiB | Downloaded **only** when a legacy `.xls` (OLE2) workbook is opened (`0 B` on `.xlsx` startup) |
+| `rspreadsheet-full-loader.js` + `rspreadsheet_wasm_bg.wasm.gz` | Optional (lazy) | 39.7 KiB + 1,158.5 KiB | 9.2 KiB + 1,158.5 KiB | Downloaded **only** when an `.xlsx` contains uncached formulas missing `<v>` values (`0 B` for normal workbooks) |
 
 **Total initial startup transfer (every byte until the first cell renders):**
-- **Uncompressed static HTTP server** (`IIFE + .wasm.gz` via `DecompressionStream`): **369.6 KB (378,515 B)**
-- **Uncompressed HTTP fallback** (`IIFE + raw .wasm`): **760.9 KB (779,203 B)**
-- **Gzip-enabled HTTP server** (`gz9(IIFE) + .wasm.gz`): **324.9 KB (332,682 B)**
+- **Uncompressed static HTTP server** (`IIFE + .wasm.gz` via `DecompressionStream`): **390.2 KiB (399,527 B)**
+- **Uncompressed HTTP fallback** (`IIFE + raw .wasm`): **806.9 KiB (826,235 B)**
+- **Gzip-enabled HTTP server** (`gz9(IIFE) + .wasm.gz`): **342.7 KiB (350,943 B)**
 
 > **Server MIME tip:** Serve `.wasm` as `application/wasm` and `.wasm.gz` as `application/octet-stream` without adding an extra `Content-Encoding: gzip` header (or, if your server sets `Content-Encoding: gzip` automatically, `@rspreadsheet/viewer` sniffs the WASM magic bytes `\0asm` vs gzip `1f 8b` and handles both transparently).
 
@@ -320,7 +320,7 @@ Key pattern used in `examples/iframe-vue2-preview/`:
 
 ### Automatic `.xls` Detection (No Extension or Config Needed)
 - `@rspreadsheet/viewer` inspects the file's leading magic bytes — **not** the filename extension.
-- If the bytes begin with the OLE2 signature (`D0 CF 11 E0 A1 B1 1A E1`) without Office encryption markers, the viewer automatically lazy-loads `rspreadsheet-xls-loader.js` + `rspreadsheet_xls_bg.wasm.gz`, converts BIFF8/BIFF5 `.xls` to `.xlsx` in memory, and renders it seamlessly.
+- If the bytes begin with the OLE2 signature (`D0 CF 11 E0 A1 B1 1A E1`) without Office encryption markers, the viewer automatically lazy-loads `rspreadsheet-xls-loader.js` + `rspreadsheet_xls_bg.wasm.gz`, converts BIFF8/BIFF5 `.xls` to `.xlsx` in memory, and renders the workbook directly.
 - Password-protected OLE2/OOXML workbooks are rejected immediately with error code `ENCRYPTED_FILE` and a clear localized message.
 
 ### Plain HTTP Clipboard Copy (`isSecureContext === false`)

@@ -1,6 +1,6 @@
 # `@rspreadsheet/wasm`
 
-Core WebAssembly spreadsheet engine (`WorkbookEngine`) for **RSpreadsheet** (`~2.84 MB` raw / `~1.08 MB` gzip-9).
+Core WebAssembly spreadsheet engine (`WorkbookEngine`) for **RSpreadsheet** (`~3.15 MB` raw / `~1.19 MB` gzip-9).
 
 Provides a single compact `.wasm` binary uniting:
 

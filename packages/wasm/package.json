@@ -1,7 +1,7 @@
 {
   "name": "@rspreadsheet/wasm",
   "version": "0.1.0",
-  "description": "Core WebAssembly spreadsheet engine (WorkbookEngine: sparse grid, vi-VN locale, 303 Excel 365 functions, zero-copy RSF1 viewport frames, lossless .xlsx/.csv I/O, and 2D CRDT sync) for RSpreadsheet.",
+  "description": "Core WebAssembly spreadsheet engine (WorkbookEngine: sparse grid, vi-VN/en-US/zh-CN locales, 313 Excel & Google Sheets functions, zero-copy RSF1 viewport frames, lossless .xlsx/.csv I/O, and 2D CRDT sync) for RSpreadsheet.",
   "license": "MIT OR Apache-2.0",
   "homepage": "https://github.com/Ndqitisme/RSpreadSheet#readme",
   "bugs": {

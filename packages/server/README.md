@@ -99,6 +99,8 @@ curl http://127.0.0.1:8787/health
 | `--read-only-token <TOKEN>` | `RSPREADSHEET_READ_ONLY_TOKEN` | — | Read-only viewer Bearer token |
 | `--hmac-secret <SECRET>` | `RSPREADSHEET_HMAC_SECRET` | — | HMAC-SHA256 secret for signed `rsws1.*` tokens |
 | `--static-dir <DIR>` | `RSPREADSHEET_STATIC_DIR` | — | Serve static web spreadsheet UI directory |
+| `--allowed-origin <ORIGIN>` | `RSPREADSHEET_ALLOWED_ORIGINS` | Same-origin | Allowed WebSocket/CORS origins (repeatable CLI flag or comma-separated env var; wildcard `*` rejected) |
+| `--timezone <OFFSET>` | `RSPREADSHEET_TIMEZONE` | `UTC` (`+00:00`) | Canonical room time zone for `TODAY()` / `NOW()` synced via `SERVER_WELCOME` (e.g. `UTC`, `+07:00`, `-05:00`, or offset minutes) |
 | `--save-interval-secs <SECS>` | `RSPREADSHEET_SAVE_INTERVAL_SECS` | `30` | Periodic atomic `.xlsx` save interval (`0` = on exit) |
 
 ## License

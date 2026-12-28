@@ -1,6 +1,6 @@
 # Kiến trúc Kỹ thuật RSpreadsheet
 
-Tài liệu này trình bày kiến trúc tổng thể của monorepo RSpreadsheet: đồ thị phụ thuộc **12 Rust crates** và **9 NPM packages**, giao thức khung vẽ nhị phân zero-copy `RSF1`, tầng ảnh & hình vẽ DrawingML (`MediaStore` lazy-DEFLATE + `DrawingLayer` LRU theo viewport), gói xem siêu nhẹ `rspreadsheet-viewer-wasm` / `@rspreadsheet/viewer`, an toàn chuỗi UTF-8 (`rspreadsheet_model::utf8`) & phục hồi bẫy WASM, động cơ dữ liệu thông minh (`smart_data.rs`), bộ 2D CRDT `RSOP`/`RSWS v1`, tầng hiển thị `CellInkMap` Dark Mode đạt chuẩn WCAG 2.1, bản địa hóa `vi-VN`/`en-US`/`zh-CN`, bảo toàn OPC *Unknown Parts* & `XLDAPR`, chiến lược tách chunk `.xls` tải lười, và cầu nối Desktop COM STA + khôi phục sự cố nhị phân.
+Tài liệu này trình bày kiến trúc tổng thể của monorepo RSpreadsheet: đồ thị phụ thuộc **12 Rust crates** và **10 NPM packages**, giao thức khung vẽ nhị phân zero-copy `RSF1`, tầng ảnh & hình vẽ DrawingML (`MediaStore` lazy-DEFLATE + `DrawingLayer` LRU theo viewport), gói xem siêu nhẹ `rspreadsheet-viewer-wasm` / `@rspreadsheet/viewer`, gói nhúng đơn script `@rspreadsheet/embed`, an toàn chuỗi UTF-8 (`rspreadsheet_model::utf8`) & phục hồi bẫy WASM, động cơ dữ liệu thông minh (`smart_data.rs`), bộ 2D CRDT `RSOP`/`RSWS v2` (bắt tay kiểm tra tương thích phiên bản, múi giờ phòng, chia mảnh đính kèm và cách ly op bị từ chối), tầng hiển thị `CellInkMap` Dark Mode đạt chuẩn WCAG 2.1, bản địa hóa `vi-VN`/`en-US`/`zh-CN`, bảo toàn OPC *Unknown Parts* & `XLDAPR`, chiến lược tách chunk `.xls` tải lười, và cầu nối Desktop COM STA + khôi phục sự cố nhị phân. Xem thêm [`docs/CODEBASE_MAP_AND_GLOSSARY.md`](CODEBASE_MAP_AND_GLOSSARY.md) để tra cứu bản đồ 1 nguồn chân lý và từ điển thuật ngữ.
 
 ---
 
@@ -23,7 +23,7 @@ flowchart TD
         DESKTOP["rspreadsheet-desktop (wry + tao + WebView2 COM)"]
     end
 
-    subgraph NpmPkgs["NPM Workspace — 9 Packages (@rspreadsheet/*)"]
+    subgraph NpmPkgs["NPM Workspace — 10 Packages (@rspreadsheet/*)"]
         THEME["@rspreadsheet/theme (tokens + BRAND_LOGO_SVG)"]
         SDK["@rspreadsheet/plugin-sdk"]
         JSCOLLAB["@rspreadsheet/collab"]
@@ -32,6 +32,7 @@ flowchart TD
         CORE["@rspreadsheet/core (<r-spreadsheet> Canvas + DrawingLayer)"]
         REACT["@rspreadsheet/react (<RSpreadsheet />)"]
         VIEWER["@rspreadsheet/viewer (1-script IIFE + Vue 2.7/3)"]
+        EMBED["@rspreadsheet/embed (1-script Editor + static bundle)"]
         JSSERVER["@rspreadsheet/server (CLI + Docker)"]
     end
 
@@ -90,6 +91,10 @@ flowchart TD
     JSWASM --> CORE
     JSXLS -. "dynamic import on OLE2" .-> CORE
     CORE --> REACT
+    CORE --> EMBED
+    VIEWER --> EMBED
+    JSWASM --> EMBED
+    JSXLS --> EMBED
 
     CORE --> WINFORMS
     JSWASM --> WINFORMS
@@ -116,8 +121,8 @@ Toàn bộ **11 crate dưới `crates/`** bật `#![forbid(unsafe_code)]` (chỉ
 | `rspreadsheet-locale` | `1.75` | *(thuần `std`)* | `LocaleId` & `NumberCulture` (`vi-VN` mặc định, `en-US`, `zh-CN`), định dạng SSF (gồm `[$-804]`, `yyyy"年"m"月"d"日"`, `aaa`/`aaaa`), lịch 1900/1904, làm tròn 15 chữ số có nghĩa, bảo vệ số `0` đầu chuỗi. |
 | `rspreadsheet-calc` | `1.75` | `model`, `locale` | Lexer/Parser an toàn UTF-8, AST neo theo `StableAxisRef`, máy trạng thái heap-stack cho `LAMBDA`/`MAP`/`REDUCE`/`SCAN`, Incremental Dirty-Subgraph DAG, `SpillRegion`, **313 hàm Excel & Google Sheets** (`XLOOKUP`/`XMATCH` hỗ trợ regex `match_mode=3`, `FILTER`, `SORT`, `SORTN`, `GROUPBY`, `PIVOTBY`, `REGEXMATCH`/`REGEXTEST`/`REGEXEXTRACT`/`REGEXREPLACE`, `SPLIT`, `JOIN`, `FLATTEN`, `COUNTUNIQUE`, `COUNTUNIQUEIFS`, `MODE.MULT`, `FREQUENCY`, `ARRAYFORMULA`). |
 | `rspreadsheet-layout` | `1.75` | `model`, `locale` | Fenwick tree pixel spatial index (`O(log N)` hit-test/scroll), 4 khung đóng băng, `CellInkMap` WCAG Dark Mode, cờ hiển thị `show_gridlines`/`show_formulas`, `CellLookProvider`, phân trang in toàn ô, bộ mã hóa nhị phân `RSF1`. |
-| `rspreadsheet-collab` | `1.75` | `model` | 2D CRDT thuần `std`: `Hlc`, `FracKey` cơ số 256 kèm `rebalance_window`, `LwwReg`, Tombstones, `RSOP v1` / `RSSV` / `RSSN v2` snapshot compaction, `PeerUndoManager`, `checkout(hlc)`, codec `RSWS v1`. Bảo toàn `media`/`drawings` cục bộ qua `WorkbookBaseline` mà không phá tương thích wire `RSSN v2`. |
-| `rspreadsheet-xlsx` | `1.89` | `model`, `locale` | Container OPC ZIP thuần Rust (`miniz_oxide` + `crc32fast`, chặn ZIP-Slip & `DecompressionBudget`) + `quick-xml`, đọc/ghi DrawingML (`xl/drawings/*`, `xl/media/*` lazy-DEFLATE `>= 256 KiB`, `add_precompressed_deflate`, dịch neo khi chèn/xóa dòng cột), bảo toàn *Unknown Parts* & `extLst`, `_xlfn.`/`_xlpm.`/`_xlws.`, `XLDAPR`, và `.csv`/`.tsv` SIMD `memchr`. |
+| `rspreadsheet-collab` | `1.75` | `model` | 2D CRDT thuần `std`: `Hlc`, `FracKey` cơ số 256 kèm `rebalance_window`, `LwwReg`, Tombstones, `RSOP v1` / `RSSV` / `RSSN v2` (kèm trailer `RSMD\x01` cho `media`/`drawings` và chia mảnh đính kèm có trần), `PeerUndoManager`, `checkout(hlc)`, codec `RSWS v2` (kiểm tra phiên bản lúc bắt tay, múi giờ phòng, khung lỗi gắn seq `0x7D`). |
+| `rspreadsheet-xlsx` | `1.89` | `model`, `locale` | Container OPC ZIP thuần Rust (`miniz_oxide` + `crc32fast`, chặn ZIP-Slip & `DecompressionBudget` `256 MiB` buffered / `1,536 MiB` streamed, chặn tràn độ sâu nhóm hình `64` và khuếch đại trục `4.000.000` ô) + `quick-xml`, đọc/ghi DrawingML (`xl/drawings/*`, `xl/media/*` lazy-DEFLATE `>= 256 KiB`, `add_precompressed_deflate`, dịch neo khi chèn/xóa dòng cột), bảng cấu trúc `<tableColumns>`, bảo toàn *Unknown Parts* & `extLst`, `_xlfn.`/`_xlpm.`/`_xlws.` (dùng nguồn chung `rspreadsheet-model::xlfn`), `XLDAPR`, và `.csv`/`.tsv` SIMD `memchr`. |
 | `rspreadsheet-io-xls` | `1.89` | `model` | Đọc tệp `.xls` BIFF8/BIFF5 cổ điển qua `calamine::Xls` (`default-features = false`), giải mã codepage di sản (gồm Windows-1258 tiếng Việt), ngày 1900/1904, công thức và vùng trộn ô. |
 | `rspreadsheet-wasm` | `1.89` | `model`, `locale`, `calc`, `layout`, `xlsx`, `collab` (optional) | Xuất `#[wasm_bindgen] WorkbookEngine`, `RSF1` zero-copy, động cơ dữ liệu thông minh `smart_data.rs` (Flash Fill, Smart Data Cleanup, Column Stats, Randomize, Local Filter Views), API vẽ ảnh/media (`get_sheet_drawings_json`, `get_media_bytes`, `get_media_mime`, `has_uncached_formulas`), hoàn toàn không chứa `calamine`/`encoding_rs`. |
 | `rspreadsheet-viewer-wasm` | `1.89` | `model`, `locale`, `layout`, `xlsx` | Xuất `#[wasm_bindgen] ViewerEngine` chỉ đọc siêu nhẹ: loại bỏ hoàn toàn `calc`, `collab`, `io-xls`, regex và bộ ghi/chỉnh sửa; hỗ trợ `RSF1`, định dạng có điều kiện phi công thức, DrawingML/media, sheet ẩn, tìm kiếm `Ctrl+F`, copy HTML/TSV, và mã lỗi có cấu trúc. |
@@ -127,19 +132,20 @@ Toàn bộ **11 crate dưới `crates/`** bật `#![forbid(unsafe_code)]` (chỉ
 
 ---
 
-## 3. Danh mục 9 NPM Packages (`@rspreadsheet/*`)
+## 3. Danh mục 10 NPM Packages (`@rspreadsheet/*`)
 
 | Gói | Vai trò & Hợp đồng chính |
 |---|---|
 | `@rspreadsheet/theme` | Token màu *Warm Stone* Light/Dark (`tokens.css`), `LIGHT_CANVAS_TOKENS`, `DARK_CANVAS_TOKENS`, `PEER_PRESENCE_PALETTE` (12 slot), hàm `wcagContrastRatio` / `meetsWcagAA` / `toRustThemeArgs`, bộ icon SVG Lucide tự lưu trữ, và biểu tượng thương hiệu nguồn duy nhất `BRAND_LOGO_SVG` / `renderBrandLogoSvg`. |
 | `@rspreadsheet/plugin-sdk` | Hợp đồng TypeScript không phụ thuộc ngoài cho 5 điểm mở rộng (`custom-function`, `cell-decorator`, `ui-slot`, `locale-theme`, `sync-adapter`), `BuiltinLocaleId` (`vi-VN`/`en-US`/`zh-CN`), tra cứu `i18n` không phân biệt hoa thường & theo tiền tố ngôn ngữ, trình kiểm `SemVer 2.0.0`, và `PluginRegistry` cách ly lỗi. |
-| `@rspreadsheet/collab` | Codec nhị phân `RSWS v1` khớp byte 100% với Rust `rspreadsheet-collab`, `LanCollabClient` (backoff + jitter, presence throttle `>= 50 ms`), và kho lưu ngoại tuyến `IndexedDbOpStore` / `MemoryOpStore`. |
-| `@rspreadsheet/core` | Bộ giải mã `RSF1` zero-copy, `CanvasViewportRenderer` 4 khung 60 FPS, tầng ảnh `DrawingLayer` LRU theo viewport, `SpreadsheetInputController` (IME tiếng Việt/CJK + Point Mode), danh mục tự hoàn thành 313 hàm (`vi-VN`/`en-US`/`zh-CN`), Dropdown tìm kiếm + Colored Chips, Focus Crosshair, clipboard 2 chiều HTML/TSV hỗ trợ dự phòng trên HTTP không bảo mật, động cơ phân trang in vector (kèm ảnh/hình nền sáng), `WasmBackendAdapter` / `StandaloneLightBackend`, và Web Component `<r-spreadsheet>` (`viewer`, `hide-app-actions`, `flat`). |
-| `@rspreadsheet/react` | Thành phần `<RSpreadsheet />` an toàn SSR & React 18/19 StrictMode (hỗ trợ `viewer`, `mode="viewer"`, `hideAppActions`, `flat`, `zh-CN`, `onPrintRequest`, `setAnimationsPaused`) cùng 3 hook `useRSpreadsheet`, `useSheetSelection`, `useSheetCollabStatus`. |
-| `@rspreadsheet/viewer` | Gói xem chỉ đọc siêu nhẹ nhúng bằng 1 thẻ `<script>` (`rspreadsheet-viewer.iife.js` + `rspreadsheet_viewer_bg.wasm.gz` giải nén qua `DecompressionStream`), ESM và component Vue 2.7 (`window.RSpreadsheetViewerVue2` / `@rspreadsheet/viewer/vue2`) + Vue 3 (`@rspreadsheet/viewer/vue3`), tự nhận `.xls` và tính lại công thức thiếu cache khi cần. |
+| `@rspreadsheet/collab` | Codec nhị phân `RSWS v2` khớp byte 100% với Rust `rspreadsheet-collab`, `LanCollabClient` (bắt tay kiểm tra phiên bản, backoff + jitter, presence throttle `>= 50 ms`, cách ly op bị từ chối vào `rejected_deltas`), và kho lưu ngoại tuyến `IndexedDbOpStore` / `MemoryOpStore`. |
+| `@rspreadsheet/core` | Bộ giải mã `RSF1` zero-copy, `CanvasViewportRenderer` 4 khung 60 FPS, tầng ảnh `DrawingLayer` LRU theo viewport, `SpreadsheetInputController` (IME tiếng Việt/CJK + Point Mode), danh mục tự hoàn thành 313 hàm (`vi-VN`/`en-US`/`zh-CN`), chuẩn hóa lỗi `[WASM_*]` 3 ngôn ngữ (`engine-errors.ts`), Dropdown tìm kiếm + Colored Chips, Focus Crosshair, clipboard 2 chiều HTML/TSV hỗ trợ dự phòng trên HTTP không bảo mật, động cơ phân trang in vector (kèm ảnh/hình nền sáng), `WasmBackendAdapter` / `EmptyPlaceholderBackend` / `StandaloneLightBackend`, và Web Component `<r-spreadsheet>` (`viewer`, `hide-app-actions`, `flat`). |
+| `@rspreadsheet/react` | Thành phần `<RSpreadsheet />` an toàn SSR & React 18/19 StrictMode (hỗ trợ `viewer`, `mode="viewer"`, `hideAppActions`, `flat`, `zh-CN`, `onPrintRequest`, `onSaveWarning`, `onExport`, `getUnsupportedContent`, `setAnimationsPaused`) cùng 3 hook `useRSpreadsheet`, `useSheetSelection`, `useSheetCollabStatus`. |
+| `@rspreadsheet/viewer` | Gói xem chỉ đọc siêu nhẹ nhúng bằng 1 thẻ `<script>` (`rspreadsheet-viewer.iife.js` + `rspreadsheet_viewer_bg.wasm.gz` giải nén qua `DecompressionStream`), xuất tiện ích dùng chung `@rspreadsheet/viewer/wasm-utils`, ESM và component Vue 2.7 (`window.RSpreadsheetViewerVue2` / `@rspreadsheet/viewer/vue2`) + Vue 3 (`@rspreadsheet/viewer/vue3`), tự nhận `.xls` và tính lại công thức thiếu cache khi cần. |
+| `@rspreadsheet/embed` | Gói nhúng trình chỉnh sửa 1 thẻ `<script>` (`rspreadsheet-editor.iife.js`, đã tách sạch `StandaloneLightBackend` qua `EmptyPlaceholderBackend`, kèm `rspreadsheet-viewer.iife.js`, tệp `.wasm`/`.wasm.gz` gắn hash nội dung và `VERSION.json`) dành cho trang web truyền thống không có bundler. |
 | `@rspreadsheet/wasm` | Wrapper TypeScript (`initWasm`, `loadWasmModule`, `WorkbookEngine`, `getWasmMemory`, `isWasmTrapError`, `resetWasmRuntime`, `WasmEngineError`) chạy trên Browser & Node.js kèm tự động phục hồi bẫy WASM và `dist/pkg/rspreadsheet_wasm_bg.wasm`. |
-| `@rspreadsheet/wasm-xls` | Loader tải lười (`isOle2XlsBytes`, `initXlsWasm`, `convertXlsToXlsx`, `decodeXlsSheetsTsv`, `XlsWasmError`) dùng chung cho cả `@rspreadsheet/core` và `@rspreadsheet/viewer`, chỉ tải `dist/pkg/rspreadsheet_xls_bg.wasm` khi gặp tệp `.xls`. |
-| `@rspreadsheet/server` | CLI `rspreadsheet-server` & API Node.js (`startRSpreadsheetServer`, `buildServerArgs`, `buildServerEnv`), luôn đẩy bí mật sang biến môi trường `RSPREADSHEET_*` kèm `Dockerfile` & `docker-compose.yml`. |
+| `@rspreadsheet/wasm-xls` | Loader tải lười (`isOle2XlsBytes`, `initXlsWasm`, `convertXlsToXlsx`, `decodeXlsSheetsTsv`, `XlsWasmError`) dùng chung cho cả `@rspreadsheet/core`, `@rspreadsheet/viewer` và `@rspreadsheet/embed`, chỉ tải `dist/pkg/rspreadsheet_xls_bg.wasm` khi gặp tệp `.xls`. |
+| `@rspreadsheet/server` | CLI `rspreadsheet-server` & API Node.js (`startRSpreadsheetServer`, `buildServerArgs`, `buildServerEnv` gồm `--timezone` và `--allowed-origin`), luôn đẩy bí mật sang biến môi trường `RSPREADSHEET_*` kèm `Dockerfile` & `docker-compose.yml`. |
 
 ### Lệnh trong menu (`packages/core/src/features/`)
 
@@ -180,7 +186,7 @@ flowchart LR
 - **Crate `crates/rspreadsheet-viewer-wasm`:** chỉ liên kết `rspreadsheet-model`, `rspreadsheet-locale`, `rspreadsheet-layout`, `rspreadsheet-xlsx` và `wasm-bindgen`; hoàn toàn không chứa `rspreadsheet-calc`, `rspreadsheet-collab`, `rspreadsheet-io-xls`, `regex-lite` hay mã ghi `.xlsx`. Biên dịch bằng `[profile.viewer-wasm]` và hậu xử lý `wasm-opt -Oz --converge` (tự động đóng gói sẵn `rspreadsheet_viewer_bg.wasm.gz` mức nén gzip-9).
 - **Gói `packages/viewer` (`@rspreadsheet/viewer`):**
   - Xuất bản đơn tệp IIFE (`dist/rspreadsheet-viewer.iife.js`) tự ghi lại `document.currentScript.src` đồng bộ lúc nạp để định vị các tệp đi kèm không cần cấu hình.
-  - Tự giải nén `rspreadsheet_viewer_bg.wasm.gz` ngay trong trình duyệt bằng API chuẩn `DecompressionStream('gzip')` (tự lùi về `.wasm` thô khi trình duyệt thiếu API), giúp tổng truyền tải khởi động trên HTTP không nén chỉ còn `~370 KB` (`~325 KB` với gzip-9).
+  - Tự giải nén `rspreadsheet_viewer_bg.wasm.gz` ngay trong trình duyệt bằng API chuẩn `DecompressionStream('gzip')` (tự lùi về `.wasm` thô khi trình duyệt thiếu API), giúp tổng truyền tải khởi động trên HTTP không nén đạt `~390 KiB` (`~343 KiB` với gzip-9).
   - Tự nhận biết `.xls` OLE2 theo magic byte (`D0 CF 11 E0 A1 B1 1A E1`) để tải lười `rspreadsheet-xls-loader.js` + `rspreadsheet_xls_bg.wasm.gz`, và gọi `has_uncached_formulas()` để tải lười `rspreadsheet-full-loader.js` + `rspreadsheet_wasm_bg.wasm.gz` chỉ khi tệp có công thức chưa lưu giá trị `<v>`.
   - Cung cấp sẵn wrapper runtime-only cho **Vue 2.7** (`window.RSpreadsheetViewerVue2`, `@rspreadsheet/viewer/vue2`) và **Vue 3** (`@rspreadsheet/viewer/vue3`, `dist/vue3.iife.js`), cùng dự phòng clipboard HTTP (`Ctrl+C` & menu chuột phải Copy giữ cả `text/html` và `text/plain` trong iframe).
 
@@ -204,7 +210,7 @@ flowchart LR
   - `MediaStore` quản lý `MediaId(u32)` với `MediaPayload::{Raw(Arc<[u8]>), Deflated { compressed: Arc<[u8]>, uncompressed_len, crc32 }}`. Mọi media nén DEFLATE `>= 256 KiB` được đọc bằng `OpcPackage::read_entry_lazy_if_large`: giữ nguyên luồng nén trong RAM và chỉ giải nén 64 byte đầu để nhận dạng MIME theo magic byte (`PNG`, `JPEG`, `BMP`, `GIF`, `WebP`, `EMF`, `WMF` — chạy đúng ngay cả khi tệp ảnh trong ZIP không có phần mở rộng).
   - Bộ đọc DrawingML hỗ trợ `twoCellAnchor`, `oneCellAnchor`, `absoluteAnchor`, `pic` (`srcRect`, `rot`, `flipH`/`flipV`), `sp` (textbox & hình khối cơ bản kèm bảng màu DrawingML `srgbClr`/`schemeClr`/`sysClr`/`prstClr` và `alpha`/`tint`/`shade`/`lumMod`/`lumOff`), đường nối `cxnSp`, làm phẳng đệ quy nhóm hình `<xdr:grpSp>` theo biến đổi affine (`chOff`/`chExt`), khung giữ chỗ biểu đồ `<xdr:graphicFrame>`, và xử lý `<mc:AlternateContent>` không trùng lặp.
   - Khi lưu `.xlsx`, `OpcWriter::add_precompressed_deflate` ghi thẳng media nén lười không cần giải nén hay nén lại; `drawing*.xml` không đổi vị trí được giữ nguyên từng byte, còn khi có chèn/xóa dòng cột thì `rewrite_drawing_xml_anchors` cập nhật đúng `<from>`/`<to>` (`<col>`/`<row>`).
-  - Trong cộng tác LAN, `WorkbookBaseline` bảo toàn ảnh và hình vẽ cục bộ qua chỉnh sửa, hoàn tác và snapshot mà không đưa vào payload đồng bộ `RSSN v2`/`RSOP v1` để giữ gói mạng gọn và tương thích định dạng v2.
+  - Trong cộng tác LAN, `WorkbookBaseline` đồng bộ ảnh, hình vẽ, bảng cấu trúc, bảo vệ trang tính và liên kết tệp ngoài qua trailer snapshot `RSMD\x01`, `BaselineSyncChunk` và cơ chế chia mảnh đính kèm `RSOP` có chặn trần (`64 MiB`/phần, `128 MiB` đang truyền). Khi đính kèm vượt ngưỡng không thể đồng bộ, `SheetBaseline` vẫn được bảo toàn nguyên vẹn và máy khách vào phòng nhận mã thông báo `ATTACHMENTS_OMITTED` (`4002`) đa ngôn ngữ.
 - **Tầng Canvas & In ấn (`packages/core/src/drawing-layer.ts`, `canvas-renderer.ts`, `print.ts`):**
   - `DrawingLayer` được vẽ **sau `fgLayer` và trước Pass G** (vùng chọn, ô đang kích hoạt, viền peer, tiêu đề), cắt gọn theo từng khung trong 4 khung đóng băng.
   - Chỉ giải mã ảnh nằm trong cửa sổ `1.5×` viewport (ưu tiên vùng đang thấy trước vùng đệm), giới hạn tối đa **6** tác vụ giải mã đồng thời (`createImageBitmap` có dự phòng `HTMLImageElement`), và dùng bộ đệm LRU chặn trần **32 bitmap / 48 MiB RGBA** tự gọi `bitmap.close()` ngay khi loại bỏ, đổi sheet, tải tệp mới hoặc `dispose()`.
@@ -233,7 +239,7 @@ flowchart LR
 
 ---
 
-## 9. Kiến trúc 2D CRDT (`RSOP`) & Giao thức Đồng bộ `RSWS v1`
+## 9. Kiến trúc 2D CRDT (`RSOP`) & Giao thức Đồng bộ `RSWS v2`
 
 Thay vì dùng CRDT văn bản tổng quát nặng bộ nhớ, `rspreadsheet-collab` mô hình hóa bảng tính thành đúng cấu trúc 2D phẳng:
 
@@ -242,16 +248,17 @@ Thay vì dùng CRDT văn bản tổng quát nặng bộ nhớ, `rspreadsheet-col
 - **Hoàn tác theo từng người dùng (`PeerUndoManager`):** Mỗi giao dịch cục bộ lưu `applied_hlc`; khi Peer A bấm `Ctrl+Z`, hệ thống chỉ phát sinh op đảo cho các ô chưa bị Peer B ghi đè bằng `Hlc` mới hơn.
 - **Đóng gói lịch sử (`RSOP v1`, `RSSV`, `RSSN v2`):** `StateVector` (`RSSV`) tóm tắt chuỗi `PeerId -> max_seq`, chỉ trao đổi phần chênh lệch `export_delta(remote_sv)` dạng `RSOP v1` và hỗ trợ nén trạng thái (`CompactedState` / `RSSN v2`) cùng xem lại quá khứ (`checkout(target_hlc)`).
 
-### 6 khung nhị phân `RSWS v1` (Little-Endian, giới hạn tối đa `16 MiB/khung`)
+### Khung nhị phân `RSWS v2` (Little-Endian, giới hạn tối đa `16 MiB/khung`)
 
 | Tag | Tên khung | Trường chính |
 |---|---|---|
-| `0x01` | `CLIENT_HELLO` | `version=1`, `flags`, `roomId`, `auth` (PIN / Bearer / HMAC), `stateVector`, `displayName?` |
-| `0x02` | `SERVER_WELCOME` | `assignedPeerId`, `colorSlot (0..11)`, `missingDelta`, `activePeers[]` |
+| `0x01` | `CLIENT_HELLO` | `version=2` (tương thích kiểm tra với v1/v2), `flags`, `roomId`, `auth` (PIN / Bearer / HMAC), `stateVector`, `displayName?`, capability/op version |
+| `0x02` | `SERVER_WELCOME` | `assignedPeerId`, `colorSlot (0..11)`, `missingDelta`, `activePeers[]`, phần mở rộng `roomTimezoneOffsetMinutes` (`0x08`) |
 | `0x03` | `OP_DELTA` | `flags`, `delta (RSOP)`, `originPeerId?`, `clientSeq?` |
 | `0x04` | `PRESENCE_UPDATE` | `flags` (cursor/selection/leaving/stableU64), `peerId`, `colorSlot`, `sheetId`, `name`, tọa độ |
-| `0x05` | `ACK_CHECKPOINT` | `flags`, `serverStateVector`, `serverTimestampMs?`, `ackedClientSeq?` (chỉ xóa hàng đợi IndexedDB khi khớp ACK) |
-| `0x7F` | `ERROR_FRAME` | `errorCode (u16)` + `reason` UTF-8 có cấu trúc |
+| `0x05` | `ACK_CHECKPOINT` | `flags`, `serverStateVector`, `serverTimestampMs?`, `ackedClientSeq?` (chỉ xóa hàng đợi IndexedDB khi khớp đúng seq) |
+| `0x7D` | `ATTRIBUTED_ERROR` | Khung lỗi gắn đích danh `clientSeq` để máy khách cách ly đúng op bị từ chối (`rejected_deltas`) mà không xóa nhầm op phía sau |
+| `0x7F` | `ERROR_FRAME` | `errorCode (u16)` (gồm `PROTOCOL_VERSION_MISMATCH`, `ATTACHMENTS_OMITTED = 4002`, `FORBIDDEN_WRITE`, `FRAME_TOO_LARGE`) + `reason` UTF-8 có cấu trúc |
 
 ---
 

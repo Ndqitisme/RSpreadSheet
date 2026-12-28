@@ -1,0 +1,51 @@
+# `@rspreadsheet/embed`
+
+Self-contained single-`<script>` embeddable spreadsheet editor (`RSpreadsheetEditor`) and static deployment bundle builder for legacy web applications (jQuery, Bootstrap, Vue 2, or static HTML pages without a bundler).
+
+For the Simplified Chinese intranet integration guide, see [`README.zh-CN.md`](./README.zh-CN.md).
+
+> **Note:** `@rspreadsheet/embed` is at version `0.1.0` and is not published to npm yet. Build from the [RSpreadsheet monorepo](https://github.com/Ndqitisme/RSpreadSheet) with `pnpm run build:embed` (outputs both `packages/embed/dist/` and `artifacts/embed/rspreadsheet/`).
+
+## Measured Deployment Bundle Sizes
+
+Built with `scripts/build-embed.mjs` (excluding `StandaloneLightBackend` via `EmptyPlaceholderBackend`, zero `.map` files, zero leaked host paths, content-hashed `.wasm`/`.wasm.gz` and lazy chunks):
+
+| File | Raw Size | Gzip-9 Size | Loaded When |
+|---|---:|---:|---|
+| `rspreadsheet-editor.iife.js` | 743.9 KiB (761,786 B) | 221.5 KiB (226,767 B) | Editor page startup |
+| `rspreadsheet_wasm_bg.<hash>.wasm.gz` | 1,158.5 KiB (1,186,307 B) | 1,158.5 KiB (1,186,307 B) | Editor page startup (via `DecompressionStream`) |
+| `rspreadsheet-viewer.iife.js` | 71.5 KiB (73,233 B) | 25.0 KiB (25,590 B) | Preview page startup |
+| `rspreadsheet_viewer_bg.<hash>.wasm.gz` | 317.4 KiB (325,063 B) | 317.4 KiB (325,063 B) | Preview page startup |
+| `rspreadsheet-xls-loader.<hash>.js` + `rspreadsheet_xls_bg.<hash>.wasm.gz` | 6.2 KiB + 435.7 KiB | 2.5 KiB + 435.7 KiB | Only when opening legacy `.xls` (`0 B` on `.xlsx` startup) |
+
+## Quick Start
+
+Deploy the generated `artifacts/embed/rspreadsheet/` directory to your static web root (e.g. `/lib/rspreadsheet/`):
+
+```html
+<div id="editor" style="width: 100%; height: 640px;"></div>
+<script src="/lib/rspreadsheet/rspreadsheet-editor.iife.js"></script>
+<script>
+  const editor = RSpreadsheetEditor.init('#editor', {
+    locale: 'en-US',
+    theme: 'light',
+    onDirtyChange: (dirty) => console.log('Dirty:', dirty),
+    onSaveWarning: (ev) => console.log('Unsupported content:', ev.report),
+  });
+
+  editor.load('/reports/budget.xlsx').then(() => {
+    console.log('Loaded');
+  });
+</script>
+```
+
+## Key Capabilities
+
+- **Zero bundler required:** single `<script>` tag with Shadow DOM CSS isolation (`hide-app-actions` + `flat` enabled by default so host Bootstrap/jQuery styles never collide).
+- **Full editing & lossless `.xlsx` save:** 313 Excel & Google Sheets functions, structured table references, stale cached formula indicator, embedded drawings/images, plain-HTTP `Ctrl+C`/`Ctrl+V`, and overwrite warning hooks (`onSaveWarning`, `SaveCancelledError`, `RSpreadsheetEditor.isSaveCancelled(err)`).
+- **Automatic WASM trap recovery:** resets linear memory cleanly across single or multiple editor instances without leaving stale handles.
+- **Content-hashed sidecars + `VERSION.json`:** safe cache busting across static CDN/intranet deployments.
+
+## License
+
+Dual-licensed under [MIT](./LICENSE-MIT) OR [Apache-2.0](./LICENSE-APACHE).
