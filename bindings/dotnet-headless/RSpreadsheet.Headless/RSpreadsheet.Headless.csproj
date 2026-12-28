@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+    <Deterministic>true</Deterministic>
+    <NeutralLanguage>en</NeutralLanguage>
+
+    <PackageId>RSpreadsheet.Headless</PackageId>
+    <Version>0.1.0</Version>
+    <Authors>RSpreadsheet Contributors</Authors>
+    <Company>RSpreadsheet</Company>
+    <Product>RSpreadsheet.Headless</Product>
+    <Description>Cross-platform headless .NET spreadsheet engine binding over RSpreadsheet's native C-ABI (no WinForms or WebView2 required).</Description>
+    <PackageTags>spreadsheet;excel;xlsx;xls;csv;headless;erp;rspreadsheet</PackageTags>
+    <PackageLicenseExpression>MIT OR Apache-2.0</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+
+    <RSpreadsheetRepoRoot>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)\..\..\..'))</RSpreadsheetRepoRoot>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="..\README.md" Pack="true" PackagePath="\" Link="README.md" />
+    <None Include="$(RSpreadsheetRepoRoot)\LICENSE-MIT" Pack="true" PackagePath="\" Link="LICENSE-MIT" />
+    <None Include="$(RSpreadsheetRepoRoot)\LICENSE-APACHE" Pack="true" PackagePath="\" Link="LICENSE-APACHE" />
+  </ItemGroup>
+
+</Project>
