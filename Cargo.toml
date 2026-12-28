@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/rspreadsheet",
     "crates/rspreadsheet-model",
     "crates/rspreadsheet-locale",
     "crates/rspreadsheet-calc",
