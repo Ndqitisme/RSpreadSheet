@@ -11,6 +11,19 @@ const GZIP_MAGIC_0 = 0x1f;
 const GZIP_MAGIC_1 = 0x8b;
 const WASM_MAGIC = [0x00, 0x61, 0x73, 0x6d] as const;
 
+/**
+ * Runtime-computed dynamic import helper that prevents esbuild/Vite/Rollup minifiers from
+ * constant-folding optional Node-only or lazy peer specifiers into static browser import graphs
+ * while remaining 100% CSP-compliant (no `eval` or `new Function`).
+ */
+function dynamicImportRuntime(parts: readonly string[]): Promise<unknown> {
+  let specifier = '';
+  for (let i = 0; i < parts.length; i++) {
+    specifier += parts[i];
+  }
+  return import(/* @vite-ignore */ specifier);
+}
+
 export function resolveUrlAgainstPage(rawUrl: string): string {
   const baseRef =
     (typeof document !== 'undefined' && document.baseURI) ||
@@ -99,8 +112,7 @@ export async function inflateGzipBytes(
   }
   if (typeof __RS_BROWSER_IIFE__ === 'undefined') {
     try {
-      const zlibName = 'node:zlib';
-      const zlib = (await import(/* @vite-ignore */ zlibName)) as {
+      const zlib = (await dynamicImportRuntime(['node:', 'zlib'])) as {
         gunzipSync(buf: Uint8Array): Uint8Array;
       };
       return new Uint8Array(zlib.gunzipSync(gzBytes));
@@ -118,8 +130,7 @@ export async function readLocalFileUrl(
   if (typeof __RS_BROWSER_IIFE__ !== 'undefined') {
     throw createError('file:// WASM URLs are unsupported in browser IIFE.');
   }
-  const fsName = 'node:fs/promises';
-  const fsMod = (await import(/* @vite-ignore */ fsName)) as {
+  const fsMod = (await dynamicImportRuntime(['node:', 'fs/promises'])) as {
     readFile(p: URL): Promise<Uint8Array>;
   };
   return new Uint8Array(await fsMod.readFile(url));
@@ -320,8 +331,7 @@ export async function lazyConvertXlsToXlsxShared(params: {
         throw errors.failed(`Failed to lazy-load .xls converter from ${loaderUrl}`, loadErr);
       }
       try {
-        const pkgName = '@rspreadsheet/wasm-xls';
-        const mod = (await import(/* @vite-ignore */ pkgName)) as {
+        const mod = (await dynamicImportRuntime(['@rspreadsheet/', 'wasm-xls'])) as {
           convertXlsToXlsx?: (bytes: Uint8Array) => Promise<Uint8Array>;
         };
         if (typeof mod.convertXlsToXlsx === 'function') {

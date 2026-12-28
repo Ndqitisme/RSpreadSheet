@@ -1388,6 +1388,17 @@ export function buildSpreadsheetShadowCss(): string {
   user-select: text;
 }
 
+.rs-error-banner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.rs-error-banner-actions[hidden] {
+  display: none;
+}
+
 /* Delayed (> 300ms) Non-Blocking Workbook Loading Overlay */
 .rs-loading-overlay {
   position: absolute;

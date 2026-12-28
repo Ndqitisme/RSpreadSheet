@@ -423,7 +423,7 @@ test('viewer traps on post-recalculation reload reset WASM runtime cleanly', asy
     );
     assert.ok(resets >= 1, 'runtime reset must be invoked after trap on evaluated reload');
 
-    // Next load must recover seamlessly on fresh gen2 instance!
+    // Next load must recover cleanly on fresh gen2 instance!
     const ready = await viewer.load(zipDummy);
     assert.equal(ready.sheetCount, 1);
 

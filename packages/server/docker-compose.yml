@@ -1,4 +1,4 @@
-# On-Premise / LAN deployment template for RSpreadsheet Server (`RSWS v1`).
+# On-Premise / LAN deployment template for RSpreadsheet Server (`RSWS v2`).
 #
 # Configure secrets in a local `.env` file next to this compose file (NEVER hardcode
 # PINs, tokens, or HMAC secrets in compose files or version control):

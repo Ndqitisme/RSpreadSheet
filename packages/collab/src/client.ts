@@ -337,17 +337,23 @@ export class LanCollabClient implements SyncAdapterSession {
   /** Explicitly discards quarantined rejected edits once the user exported or dismissed them. */
   async discardRejectedDeltas(seqs?: readonly number[]): Promise<number> {
     this.assertNotDisposed();
-    return (await this.store.discardRejectedDeltas?.(this.config.roomId, seqs)) ?? 0;
+    return this.runSerializedQueueOp(async () => {
+      this.assertNotDisposed();
+      return (await this.store.discardRejectedDeltas?.(this.config.roomId, seqs)) ?? 0;
+    });
   }
 
   /** Re-queues quarantined rejected edits (e.g. after permissions are restored) and flushes if connected. */
   async requeueRejectedDeltas(seqs?: readonly number[]): Promise<number> {
     this.assertNotDisposed();
-    const moved = (await this.store.requeueRejectedDeltas?.(this.config.roomId, seqs)) ?? [];
-    if (moved.length > 0 && this.isReadyToSend()) {
-      await this.flushPendingDeltas(this.connectionGen);
-    }
-    return moved.length;
+    return this.runSerializedQueueOp(async () => {
+      this.assertNotDisposed();
+      const moved = (await this.store.requeueRejectedDeltas?.(this.config.roomId, seqs)) ?? [];
+      if (moved.length > 0 && this.isReadyToSend()) {
+        await this.flushPendingDeltas(this.connectionGen);
+      }
+      return moved.length;
+    });
   }
 
   subscribe(callbacks: SyncAdapterCallbacks): () => void {

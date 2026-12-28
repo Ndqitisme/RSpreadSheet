@@ -214,7 +214,7 @@ async function buildViewerJs() {
     outfile: path.join(VIEWER_DIST_DIR, 'rspreadsheet-viewer.iife.js'),
     format: 'iife',
     platform: 'browser',
-    define: { 'import.meta.url': '""' },
+    define: { 'import.meta.url': '""', __RS_BROWSER_IIFE__: 'true' },
   });
 
   // 2. Main ESM entry (@rspreadsheet/viewer) & shared low-level wasm-utils subpath

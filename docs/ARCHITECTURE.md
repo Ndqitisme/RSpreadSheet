@@ -186,7 +186,7 @@ flowchart LR
 - **Crate `crates/rspreadsheet-viewer-wasm`:** chỉ liên kết `rspreadsheet-model`, `rspreadsheet-locale`, `rspreadsheet-layout`, `rspreadsheet-xlsx` và `wasm-bindgen`; hoàn toàn không chứa `rspreadsheet-calc`, `rspreadsheet-collab`, `rspreadsheet-io-xls`, `regex-lite` hay mã ghi `.xlsx`. Biên dịch bằng `[profile.viewer-wasm]` và hậu xử lý `wasm-opt -Oz --converge` (tự động đóng gói sẵn `rspreadsheet_viewer_bg.wasm.gz` mức nén gzip-9).
 - **Gói `packages/viewer` (`@rspreadsheet/viewer`):**
   - Xuất bản đơn tệp IIFE (`dist/rspreadsheet-viewer.iife.js`) tự ghi lại `document.currentScript.src` đồng bộ lúc nạp để định vị các tệp đi kèm không cần cấu hình.
-  - Tự giải nén `rspreadsheet_viewer_bg.wasm.gz` ngay trong trình duyệt bằng API chuẩn `DecompressionStream('gzip')` (tự lùi về `.wasm` thô khi trình duyệt thiếu API), giúp tổng truyền tải khởi động trên HTTP không nén đạt `~390 KiB` (`~343 KiB` với gzip-9).
+  - Tự giải nén `rspreadsheet_viewer_bg.wasm.gz` ngay trong trình duyệt bằng API chuẩn `DecompressionStream('gzip')` (tự lùi về `.wasm` thô khi trình duyệt thiếu API), giúp tổng truyền tải khởi động trên HTTP không nén đạt `~397 KiB` (`~350 KiB` với gzip-9).
   - Tự nhận biết `.xls` OLE2 theo magic byte (`D0 CF 11 E0 A1 B1 1A E1`) để tải lười `rspreadsheet-xls-loader.js` + `rspreadsheet_xls_bg.wasm.gz`, và gọi `has_uncached_formulas()` để tải lười `rspreadsheet-full-loader.js` + `rspreadsheet_wasm_bg.wasm.gz` chỉ khi tệp có công thức chưa lưu giá trị `<v>`.
   - Cung cấp sẵn wrapper runtime-only cho **Vue 2.7** (`window.RSpreadsheetViewerVue2`, `@rspreadsheet/viewer/vue2`) và **Vue 3** (`@rspreadsheet/viewer/vue3`, `dist/vue3.iife.js`), cùng dự phòng clipboard HTTP (`Ctrl+C` & menu chuột phải Copy giữ cả `text/html` và `text/plain` trong iframe).
 
@@ -235,7 +235,7 @@ flowchart LR
   - **Chế độ xem bộ lọc cục bộ (`LocalFilterViewsState`):** áp bộ lọc trực tiếp lên `ViewportSpatialIndex` của phiên cục bộ, không sửa `AutoFilter` trong CRDT và không phát op sang phòng cộng tác LAN.
 - **Bản địa hóa đầy đủ `zh-CN` (giữ `vi-VN` làm mặc định):**
   - `rspreadsheet-locale`: `LocaleId::ZhCn`, `NumberCulture::ZH_CN` (dấu thập phân `.`, nhóm `,`, tiền tệ `¥`, ngày `yyyy/m/d`), phân tích đầu vào `yyyy年m月d日`, mã vùng `[$-804]`/`[$¥-804]`, mã thứ CJK `aaa`/`aaaa`, và `numFmtId` nội trú cho tiếng Trung.
-  - `@rspreadsheet/core`, `@rspreadsheet/plugin-sdk`, `@rspreadsheet/react`, `@rspreadsheet/viewer`, Desktop và WinForms: đồng bộ 100% nhãn giao diện, 25 tệp lệnh `features/*.ts`, danh mục tự hoàn thành 313 hàm (`summaryZh`), nhận dạng ký hiệu toàn chiều rộng `￥`, và thông báo ARIA.
+  - `@rspreadsheet/core`, `@rspreadsheet/plugin-sdk`, `@rspreadsheet/react`, `@rspreadsheet/viewer`, Desktop và WinForms: đồng bộ 100% nhãn giao diện, 21 mô-đun lệnh trong `features/` (29 tệp `.ts` kèm trợ giúp/kiểu), danh mục tự hoàn thành 313 hàm (`summaryZh`), nhận dạng ký hiệu toàn chiều rộng `￥`, và thông báo ARIA.
 
 ---
 

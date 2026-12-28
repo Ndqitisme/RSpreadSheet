@@ -9751,6 +9751,33 @@ test('stale cached formula hints separate unparseable internal formulas from ext
     cbs.onWelcome({ assignedPeerId: 2, colorSlot: 0, activePeers: [], roomTimezoneOffsetMinutes: -300 });
     assert.equal(lastTz, -300, 'reconnect onWelcome must propagate updated roomTimezoneOffsetMinutes');
 
+    // Rejected-deltas banner keeps buttons attached ONLY for collab unsynced state,
+    // translates BOTH message & button labels on live locale changes, and detaches on local errors.
+    el.setAttribute('locale', 'vi-VN');
+    cbs.onError({ code: 'UNSYNCED_REJECTED_DELTAS', rejectedCount: 2, message: 'unsynced', retryable: false });
+    const actionsVi = banner.querySelector('.rs-error-banner-actions');
+    assert.ok(actionsVi && actionsVi.hidden === false, 'collab unsynced banner must mount visible action buttons');
+    assert.ok(banner.textContent.includes('2 thay đổi cục bộ'), `expected vi-VN unsynced text: ${banner.textContent}`);
+    assert.equal(actionsVi.children[0].textContent, 'Gửi lại');
+
+    el.setAttribute('locale', 'en-US');
+    assert.ok(
+      banner.textContent.includes('2 previously rejected local change(s)'),
+      `locale switch to en-US must translate unsynced banner body: ${banner.textContent}`,
+    );
+    assert.equal(actionsVi.children[0].textContent, 'Retry');
+
+    el.setAttribute('locale', 'zh-CN');
+    assert.ok(
+      banner.textContent.includes('2 项此前被服务器拒绝的本地更改'),
+      `locale switch to zh-CN must translate unsynced banner body: ${banner.textContent}`,
+    );
+    assert.equal(actionsVi.children[0].textContent, '重试');
+
+    // Local showErrorMessage must detach .rs-error-banner-actions so non-collab banners have 0 stray buttons.
+    el.showErrorMessage('Local validation failure');
+    assert.equal(banner.querySelector('.rs-error-banner-actions'), null, 'showErrorMessage must detach collab action buttons');
+
     // Discarding rejected deltas via controller clears count back to 0.
     const removed = await el.controller.discardRejectedCollabChanges();
     assert.equal(removed, 2);

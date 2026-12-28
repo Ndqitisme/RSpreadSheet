@@ -1025,11 +1025,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         if (err.code === 'UNSYNCED_REJECTED_DELTAS') {
           const count = err.rejectedCount ?? this.controller.unsyncedRejectedCount;
           if (count > 0) {
-            const notice = this.controller.messages.syncUnsyncedStoredNotice.replace(
-              '{0}',
-              String(count),
-            );
-            this.showCollabUnsyncedBanner(notice);
+            this.showCollabUnsyncedBanner(count);
           }
           return;
         }
@@ -1487,6 +1483,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     this.errorBannerSource = 'element';
     this.errorBannerRecord = null;
     this.errorBannerTextEl.textContent = message;
+    this.syncRejectedBannerActions();
     this.errorBannerEl.hidden = false;
   }
 
@@ -2056,20 +2053,37 @@ export class RSpreadsheetElement extends SafeHTMLElement {
 
     const errorBannerActions = document.createElement('span');
     errorBannerActions.className = 'rs-error-banner-actions';
-    errorBannerActions.style.display = 'inline-flex';
-    errorBannerActions.style.gap = '6px';
     errorBannerActions.hidden = true;
+
+    let rejectedActionBusy = false;
+    const setRejectedActionsBusy = (busy: boolean): void => {
+      rejectedActionBusy = busy;
+      errorBannerRetryBtn.disabled = busy;
+      errorBannerDiscardBtn.disabled = busy;
+    };
 
     const errorBannerRetryBtn = document.createElement('button');
     errorBannerRetryBtn.type = 'button';
     errorBannerRetryBtn.className = 'rs-btn';
     errorBannerRetryBtn.textContent = this.controller.messages.syncRetryRejected;
     errorBannerRetryBtn.addEventListener('click', () => {
-      void this.controller.requeueRejectedCollabChanges().then(() => {
-        if (this.controller.unsyncedRejectedCount === 0) {
-          this.dismissErrorBanner();
-        }
-      });
+      if (rejectedActionBusy) return;
+      setRejectedActionsBusy(true);
+      void this.controller
+        .requeueRejectedCollabChanges()
+        .then(() => {
+          if (this.controller.unsyncedRejectedCount === 0) {
+            this.dismissErrorBanner();
+          } else {
+            this.syncRejectedBannerActions();
+          }
+        })
+        .catch((err) => {
+          this.reportUiError('collab', err, 'syncFailed');
+        })
+        .finally(() => {
+          setRejectedActionsBusy(false);
+        });
     });
 
     const errorBannerDiscardBtn = document.createElement('button');
@@ -2077,18 +2091,30 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     errorBannerDiscardBtn.className = 'rs-btn';
     errorBannerDiscardBtn.textContent = this.controller.messages.syncDiscardRejected;
     errorBannerDiscardBtn.addEventListener('click', () => {
-      void this.controller.discardRejectedCollabChanges().then(() => {
-        if (this.controller.unsyncedRejectedCount === 0) {
-          this.dismissErrorBanner();
-        }
-      });
+      if (rejectedActionBusy) return;
+      setRejectedActionsBusy(true);
+      void this.controller
+        .discardRejectedCollabChanges()
+        .then(() => {
+          if (this.controller.unsyncedRejectedCount === 0) {
+            this.dismissErrorBanner();
+          } else {
+            this.syncRejectedBannerActions();
+          }
+        })
+        .catch((err) => {
+          this.reportUiError('collab', err, 'syncFailed');
+        })
+        .finally(() => {
+          setRejectedActionsBusy(false);
+        });
     });
 
     errorBannerActions.append(errorBannerRetryBtn, errorBannerDiscardBtn);
 
     const errorBannerClose = document.createElement('button');
     errorBannerClose.type = 'button';
-    errorBannerClose.className = 'rs-btn';
+    errorBannerClose.className = 'rs-btn rs-error-banner-close';
     errorBannerClose.title = this.controller.messages.close;
     errorBannerClose.setAttribute('aria-label', this.controller.messages.close);
     errorBannerClose.innerHTML = renderIconSvg('x', { size: 15 });
@@ -2097,7 +2123,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       this.mirrorEl?.focus({ preventScroll: true });
     });
 
-    errorBanner.append(errorBannerText, errorBannerActions, errorBannerClose);
+    errorBanner.append(errorBannerText, errorBannerClose);
     this.errorBannerEl = errorBanner;
     this.errorBannerTextEl = errorBannerText;
     this.errorBannerActionsEl = errorBannerActions;
@@ -2630,6 +2656,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   private dismissErrorBanner(): void {
     this.errorBannerSource = null;
     this.errorBannerRecord = null;
+    this.syncRejectedBannerActions();
     if (this.errorBannerEl) {
       this.errorBannerEl.hidden = true;
     }
@@ -2639,6 +2666,14 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   }
 
   private formatUiErrorMessage(err: unknown, fallbackGuidance: string): string {
+    const obj = err && typeof err === 'object' ? (err as Record<string, unknown>) : null;
+    if (obj?.code === 'UNSYNCED_REJECTED_DELTAS') {
+      const count =
+        typeof obj.rejectedCount === 'number'
+          ? obj.rejectedCount
+          : this.controller.unsyncedRejectedCount;
+      return this.controller.messages.syncUnsyncedStoredNotice.replace('{0}', String(count));
+    }
     const protocolMismatch = formatCollabProtocolMismatchError(err, this.controller.messages);
     if (protocolMismatch) {
       return protocolMismatch;
@@ -2648,7 +2683,6 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       return rejectedOpMsg;
     }
 
-    const obj = err && typeof err === 'object' ? (err as Record<string, unknown>) : null;
     if (obj?.code === ATTACHMENTS_OMITTED) {
       return this.controller.messages.syncAttachmentsOmitted;
     }
@@ -2735,11 +2769,15 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     return this.controller.locale.toLowerCase().startsWith('zh');
   }
 
-  private showCollabUnsyncedBanner(message: string): void {
+  private showCollabUnsyncedBanner(count: number): void {
     if (!this.errorBannerEl || !this.errorBannerTextEl) return;
+    const recordErr = { code: 'UNSYNCED_REJECTED_DELTAS', rejectedCount: count };
     this.errorBannerSource = 'collab';
-    this.errorBannerRecord = null;
-    this.errorBannerTextEl.textContent = message;
+    this.errorBannerRecord = { err: recordErr, fallbackKey: 'syncUnsyncedStoredNotice' };
+    this.errorBannerTextEl.textContent = this.formatUiErrorMessage(
+      recordErr,
+      this.controller.messages.syncUnsyncedStoredNotice,
+    );
     this.syncRejectedBannerActions();
     this.errorBannerEl.hidden = false;
   }
@@ -2751,6 +2789,20 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       this.controller.unsyncedRejectedCount > 0 &&
       this.controller.hasCollabRejectedActions;
     this.errorBannerActionsEl.hidden = !show;
+    if (show) {
+      if (
+        this.errorBannerEl &&
+        this.errorBannerActionsEl.parentElement !== this.errorBannerEl
+      ) {
+        if (this.errorBannerCloseBtn && this.errorBannerCloseBtn.parentElement === this.errorBannerEl) {
+          this.errorBannerEl.insertBefore(this.errorBannerActionsEl, this.errorBannerCloseBtn);
+        } else {
+          this.errorBannerEl.appendChild(this.errorBannerActionsEl);
+        }
+      }
+    } else if (this.errorBannerActionsEl.parentElement) {
+      this.errorBannerActionsEl.remove();
+    }
     if (this.errorBannerRetryBtn) {
       this.errorBannerRetryBtn.textContent = this.controller.messages.syncRetryRejected;
     }
@@ -3954,11 +4006,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     syncChip.addEventListener('click', () => {
       const count = this.controller.unsyncedRejectedCount;
       if (count > 0) {
-        const notice = this.controller.messages.syncUnsyncedStoredNotice.replace(
-          '{0}',
-          String(count),
-        );
-        this.showCollabUnsyncedBanner(notice);
+        this.showCollabUnsyncedBanner(count);
       }
     });
     this.statusSyncChipEl = syncChip;
