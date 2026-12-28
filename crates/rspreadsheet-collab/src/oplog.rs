@@ -1331,6 +1331,11 @@ pub(crate) fn decode_cell_style(r: &mut VarReader<'_>) -> Result<CellStyle, Coll
         0x01 => {
             let font_family = r.read_opt_str("CellStyle.font_family")?;
             let font_size_pt = f32::from_bits(r.read_u32_le("CellStyle.font_size_pt")?);
+            if !font_size_pt.is_finite() || font_size_pt <= 0.0 || font_size_pt > 409.0 {
+                return Err(CollabError::CorruptedPayload {
+                    context: "CellStyle.font_size_pt out of valid finite range",
+                });
+            }
             let bool_flags = r.read_u8("CellStyle.bool_flags")?;
             if (bool_flags & 0x20) == 0 && (bool_flags & 0xC0) != 0 {
                 return Err(CollabError::CorruptedPayload {

@@ -15,6 +15,10 @@ use rspreadsheet_model::{
 
 use crate::ast::ExprAst;
 
+/// Maximum string length (in Unicode scalar values / characters) allowed for a single Excel cell
+/// string result (`32,767` chars). Operations exceeding this ceiling return `#VALUE!`.
+pub const MAX_EXCEL_TEXT_CHARS: usize = 32_767;
+
 /// Worksheet source for a resolved reference (either inside the local [`Workbook`] or an external
 /// sheet supplied by [`crate::SheetReferenceResolver`]).
 #[derive(Clone, PartialEq, Eq, Debug)]

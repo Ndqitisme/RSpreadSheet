@@ -193,11 +193,16 @@ impl WorkbookEngine {
             return spans.to_vec();
         }
         let mut beside = Vec::new();
-        for [first, last] in spans.as_chunks::<2>().0 {
-            let before = (0..*first).rev().take_while(is_hidden).last();
-            let after = (last + 1..len).take_while(is_hidden).last();
+        for &[first, last] in spans.as_chunks::<2>().0 {
+            if first >= len || first > last {
+                continue;
+            }
+            let last = last.min(len - 1);
+            let before = (0..first).rev().take_while(is_hidden).last();
+            let after_start = last.saturating_add(1);
+            let after = (after_start..len).take_while(is_hidden).last();
             beside.extend(before.into_iter().flat_map(|i| [i, first - 1]));
-            beside.extend(after.into_iter().flat_map(|i| [last + 1, i]));
+            beside.extend(after.into_iter().flat_map(|i| [after_start, i]));
         }
         beside
     }

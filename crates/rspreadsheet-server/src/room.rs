@@ -50,7 +50,7 @@ use crate::crdt_formula::{
 };
 use crate::error::{ServerError, StorageError};
 use crate::storage::{
-    AtomicSaveReport, StorageLimits, WalEntry, WalFile, WalRecordKind, atomic_save_xlsx,
+    AtomicSaveReport, StorageLimits, WalEntry, WalFile, WalRecordKind, atomic_save_xlsx_with_xf0,
     room_storage_paths, validate_room_id,
 };
 
@@ -59,6 +59,14 @@ pub const DEFAULT_MAX_ROOMS: usize = 128;
 
 /// Default maximum number of simultaneous WebSocket peers per room.
 pub const DEFAULT_MAX_PEERS_PER_ROOM: usize = 64;
+
+/// Maximum number of distinct CRDT peer IDs permitted in a single room's `StateVector`,
+/// preventing unbounded state-vector growth and pre-authentication reconnect lockout.
+pub const MAX_DISTINCT_PEERS_PER_ROOM: usize = 4_096;
+
+/// Maximum encoded `StateVector` byte length permitted in a room (kept safely below the
+/// 256 KiB pre-authentication `CLIENT_HELLO` limit so reconnecting peers always fit).
+const MAX_ROOM_STATE_VECTOR_BYTES: usize = 128 * 1024;
 
 /// Bounded outbound frame queue depth per connected WebSocket peer.
 pub const PEER_OUTBOUND_QUEUE_CAPACITY: usize = 256;
@@ -272,6 +280,9 @@ struct LivePeerEntry {
     role: RoomRole,
     presence: RswsPeerPresence,
     tx: mpsc::Sender<Vec<u8>>,
+    /// Single prior peer ID bound if this connection replays offline operations minted before
+    /// disconnecting/restarting; prevents forging arbitrary distinct peer IDs on one session.
+    offline_peer_id: Option<u32>,
 }
 
 /// Ephemeral connected-peer registry & presence broadcast hub decoupled from [`RoomState`] so
@@ -2188,19 +2199,30 @@ fn validate_formula_external_links(
 /// Strictly validates incoming client `RSOP v1` operations BEFORE writing to `.rswal` or mutating
 /// in-memory CRDT state:
 /// - Rejects `OpPayload::CompactedWatermark` (only the server may synthesize compaction watermarks).
-/// - Rejects `BOOTSTRAP_PEER_ID` (`0`) and bootstrap/zero HLC timestamps.
+/// - Rejects `BOOTSTRAP_PEER_ID` (`0`), out-of-range peer IDs (`> MAX_PEER_ID`), and zero/bootstrap HLCs.
+/// - Enforces peer-identity attribution: each op must belong to `authenticated_peer_id`, an
+///   already-seen op in `sv_before`, or at most one offline-reconnect `peer_id` bound once to
+///   this connection (preventing a client from forging multiple distinct peer IDs while still
+///   allowing fast Wi-Fi reconnects before a stale half-open socket times out).
+/// - Enforces room-wide `MAX_DISTINCT_PEERS_PER_ROOM` and `MAX_ROOM_STATE_VECTOR_BYTES` ceilings
+///   so a client cannot poison `StateVector` and lock out reconnecting peers.
 /// - Rejects `u64::MAX` or excessive forward sequence jumps that could poison `StateVector`.
 /// - Rejects formulas referencing external workbook indices `[n]` outside `1..=external_link_count`.
 /// - Simulates HLC drift & overflow checks on a 12-byte copy so `replica.import_remote_delta` is
 ///   guaranteed infallible once `wal.append_and_sync` commits.
+#[allow(clippy::too_many_arguments)]
 fn validate_client_delta_ops(
     wb: &Workbook,
+    authenticated_peer_id: u32,
+    bound_offline_peer_id: Option<u32>,
     incoming_ops: &[CrdtOp],
     sv_before: &StateVector,
     current_hlc: Hlc,
     now_ms: u64,
-) -> Result<(), String> {
+) -> Result<(StateVector, Option<u32>), String> {
     let mut sim_hlc = current_hlc;
+    let mut sim_sv = sv_before.clone();
+    let mut active_offline_peer = bound_offline_peer_id;
     let mut max_seq_by_peer: HashMap<u32, u64> = HashMap::new();
     let max_external_links = extract_external_link_count(wb);
     let default_sheet = wb.sheets.first().map(|s| s.id).unwrap_or(SheetId(0));
@@ -2215,18 +2237,47 @@ fn validate_client_delta_ops(
                     .to_string(),
             );
         }
-        if op.id.peer_id == BOOTSTRAP_PEER_ID {
-            return Err(
-                "client OP_DELTA cannot use reserved BOOTSTRAP_PEER_ID (0)".to_string(),
-            );
+        if op.id.peer_id == BOOTSTRAP_PEER_ID || op.id.peer_id > MAX_PEER_ID {
+            return Err(format!(
+                "client OP_DELTA carries invalid or reserved peer_id {}",
+                op.id.peer_id
+            ));
         }
-        if op.hlc.peer_id == BOOTSTRAP_PEER_ID || op.hlc <= Hlc::BOOTSTRAP {
+        if op.hlc.peer_id == BOOTSTRAP_PEER_ID
+            || op.hlc.peer_id > MAX_PEER_ID
+            || op.hlc <= Hlc::BOOTSTRAP
+        {
             return Err(
-                "client OP_DELTA carries reserved bootstrap or zero HLC timestamp".to_string(),
+                "client OP_DELTA carries reserved bootstrap, out-of-range, or zero HLC timestamp"
+                    .to_string(),
             );
         }
         if op.id.seq == 0 || op.id.seq == u64::MAX {
             return Err("client OP_DELTA carries invalid operation sequence boundary".to_string());
+        }
+
+        // Enforce sender peer identity: unseen operations may originate only from this session's
+        // `authenticated_peer_id` or from at most one single offline-reconnect peer ID bound once
+        // for this session (never forging multiple distinct peer IDs).
+        if op.id.peer_id != authenticated_peer_id && !sv_before.has_seen(op.id) {
+            match active_offline_peer {
+                Some(bound) if bound == op.id.peer_id => {}
+                None => {
+                    active_offline_peer = Some(op.id.peer_id);
+                }
+                Some(bound) => {
+                    return Err(format!(
+                        "client OP_DELTA mixes multiple unauthorized peer IDs ({bound} and {}) on peer {authenticated_peer_id}",
+                        op.id.peer_id
+                    ));
+                }
+            }
+        }
+        if op.hlc.peer_id != op.id.peer_id && op.hlc.peer_id != authenticated_peer_id {
+            return Err(format!(
+                "client OP_DELTA HLC peer_id {} does not match operation peer_id {}",
+                op.hlc.peer_id, op.id.peer_id
+            ));
         }
 
         let known_max = max_seq_by_peer
@@ -2241,6 +2292,13 @@ fn validate_client_delta_ops(
         }
         if op.id.seq > known_max {
             max_seq_by_peer.insert(op.id.peer_id, op.id.seq);
+        }
+
+        sim_sv.mark_seen(op.id);
+        if sim_sv.peers.len() > MAX_DISTINCT_PEERS_PER_ROOM {
+            return Err(format!(
+                "room StateVector distinct peer limit ({MAX_DISTINCT_PEERS_PER_ROOM}) exceeded"
+            ));
         }
 
         match &op.payload {
@@ -2288,7 +2346,14 @@ fn validate_client_delta_ops(
             .map_err(|e| e.to_string())?;
     }
 
-    Ok(())
+    let encoded_sv_len = sim_sv.encode().len();
+    if encoded_sv_len > MAX_ROOM_STATE_VECTOR_BYTES {
+        return Err(format!(
+            "room StateVector encoded size ({encoded_sv_len} bytes) exceeds safety cap ({MAX_ROOM_STATE_VECTOR_BYTES} bytes)"
+        ));
+    }
+
+    Ok((sim_sv, active_offline_peer))
 }
 
 /// Session descriptor returned to a WebSocket task when a peer joins a [`RoomHandle`].
@@ -2577,6 +2642,7 @@ impl RoomHandle {
                     role,
                     presence: initial_presence.clone(),
                     tx,
+                    offline_peer_id: None,
                 },
             );
             self.active_peer_count
@@ -2625,7 +2691,7 @@ impl RoomHandle {
         frame: OpDeltaFrame,
         now_ms: u64,
     ) -> Result<Vec<u8>, OpDeltaReject> {
-        {
+        let bound_offline_peer_id = {
             let hub = self.lock_peers();
             let Some(peer_entry) = hub.live_peers.get(&peer_id) else {
                 return Err(OpDeltaReject::SessionGone);
@@ -2633,9 +2699,10 @@ impl RoomHandle {
             if !peer_entry.role.can_write() {
                 return Err(OpDeltaReject::ForbiddenWrite);
             }
-        }
+            peer_entry.offline_peer_id
+        };
 
-        let (ack_bytes, bcast_bytes_opt) = {
+        let (ack_bytes, bcast_bytes_opt, new_offline_peer_id) = {
             let mut guard = self.inner.lock().await;
             if guard.evicted || guard.closed {
                 return Err(OpDeltaReject::SessionGone);
@@ -2649,8 +2716,10 @@ impl RoomHandle {
             let sv_before = StateVector::decode(&guard.replica.encode_state_vector())
                 .map_err(|e| OpDeltaReject::MalformedDelta(e.to_string()))?;
 
-            validate_client_delta_ops(
+            let (sim_sv, resolved_offline_peer) = validate_client_delta_ops(
                 &guard.wb,
+                peer_id,
+                bound_offline_peer_id,
                 &incoming_ops,
                 &sv_before,
                 guard.replica.current_hlc(),
@@ -2659,6 +2728,32 @@ impl RoomHandle {
             .map_err(OpDeltaReject::MalformedDelta)?;
 
             let has_unseen_ops = incoming_ops.iter().any(|op| !sv_before.has_seen(op.id));
+
+            // 1b. Pre-encode outbound ACK_CHECKPOINT and (when needed) broadcast OP_DELTA BEFORE
+            //     appending to `.rswal` or mutating RAM so frame-size rejections never leave WAL
+            //     or peers out of sync.
+            let preencoded_ack_bytes = encode_rsws_frame_with_options(
+                &RswsFrame::AckCheckpoint(AckCheckpointFrame {
+                    state_vector: sim_sv.encode(),
+                    server_timestamp_ms: Some(now_ms),
+                    acked_client_seq: frame.client_seq,
+                }),
+                codec_opts,
+            )
+            .map_err(|e| OpDeltaReject::FrameTooLarge(e.to_string()))?;
+
+            let preencoded_bcast_opt = if has_unseen_ops {
+                let broadcast_frame = RswsFrame::OpDelta(OpDeltaFrame {
+                    delta: frame.delta.clone(),
+                    origin_peer_id: Some(peer_id),
+                    client_seq: None,
+                });
+                let encoded = encode_rsws_frame_with_options(&broadcast_frame, codec_opts)
+                    .map_err(|e| OpDeltaReject::FrameTooLarge(e.to_string()))?;
+                Some(encoded)
+            } else {
+                None
+            };
 
             if has_unseen_ops {
                 // 2. WRITE-AHEAD LOG FIRST: persist and `fsync` to `.rswal` BEFORE mutating RAM!
@@ -2722,39 +2817,35 @@ impl RoomHandle {
                 acked_client_seq: frame.client_seq,
             });
             let ack_bytes = encode_rsws_frame_with_options(&ack_frame, codec_opts)
-                .map_err(|e| OpDeltaReject::FrameTooLarge(e.to_string()))?;
+                .unwrap_or(preencoded_ack_bytes);
 
-            let bcast_bytes_opt = if has_unseen_ops {
-                let broadcast_frame = RswsFrame::OpDelta(OpDeltaFrame {
-                    delta: frame.delta,
-                    origin_peer_id: Some(peer_id),
-                    client_seq: None,
-                });
-                let encoded =
-                    encode_rsws_frame_with_options(&broadcast_frame, codec_opts).ok();
-
-                // 4. Automatic WAL & op-log compaction when configured thresholds are reached (#10).
+            if has_unseen_ops {
+                // 4. Automatic WAL & op-log compaction when configured thresholds are reached.
                 //    `compact_room_state_locked` logs failures and applies exponential backoff so
                 //    compaction is not retried on every edit when failing.
                 if guard.should_auto_compact(now_ms) {
                     let _ = compact_room_state_locked(&mut guard, now_ms).await;
                 }
-                encoded
-            } else {
-                None
-            };
+            }
 
-            (ack_bytes, bcast_bytes_opt)
+            (ack_bytes, preencoded_bcast_opt, resolved_offline_peer)
         };
 
-        if let Some(bcast_bytes) = bcast_bytes_opt {
+        if new_offline_peer_id != bound_offline_peer_id || bcast_bytes_opt.is_some() {
             let mut hub = self.lock_peers();
-            hub.broadcast_encoded(
-                Some(peer_id),
-                &bcast_bytes,
-                false,
-                &self.active_peer_count,
-            );
+            if new_offline_peer_id != bound_offline_peer_id {
+                if let Some(entry) = hub.live_peers.get_mut(&peer_id) {
+                    entry.offline_peer_id = new_offline_peer_id;
+                }
+            }
+            if let Some(bcast_bytes) = bcast_bytes_opt {
+                hub.broadcast_encoded(
+                    Some(peer_id),
+                    &bcast_bytes,
+                    false,
+                    &self.active_peer_count,
+                );
+            }
         }
 
         Ok(ack_bytes)
@@ -2880,17 +2971,25 @@ impl RoomHandle {
                 let target = guard.xlsx_path.clone();
                 let gen_at_snap = guard.mutation_gen;
                 let (export_wb, formula_src) = guard.build_export_workbook();
-                Some((target, export_wb, formula_src, limits, gen_at_snap))
+                let xf0_override = guard.replica.default_style().cloned();
+                Some((target, export_wb, formula_src, xf0_override, limits, gen_at_snap))
             }
         };
 
-        let Some((target, export_wb, formula_src, limits, gen_at_snap)) = snapshot_opt else {
+        let Some((target, export_wb, formula_src, xf0_override, limits, gen_at_snap)) = snapshot_opt
+        else {
             return Ok(None);
         };
 
         let target_for_log = target.clone();
         let save_res = tokio::task::spawn_blocking(move || {
-            atomic_save_xlsx(&target, &export_wb, &formula_src, &limits)
+            atomic_save_xlsx_with_xf0(
+                &target,
+                &export_wb,
+                &formula_src,
+                xf0_override.as_ref(),
+                &limits,
+            )
         })
         .await
         .map_err(|e| {
@@ -3315,8 +3414,15 @@ impl RoomManager {
                 let limits = state_guard.wal_limits().unwrap_or_default();
                 let target = state_guard.xlsx_path.clone();
                 let (export_wb, formula_src) = state_guard.build_export_workbook();
+                let xf0_override = state_guard.replica.default_style().cloned();
                 let save_res = tokio::task::spawn_blocking(move || {
-                    atomic_save_xlsx(&target, &export_wb, &formula_src, &limits)
+                    atomic_save_xlsx_with_xf0(
+                        &target,
+                        &export_wb,
+                        &formula_src,
+                        xf0_override.as_ref(),
+                        &limits,
+                    )
                 })
                 .await
                 .map_err(|e| {
@@ -4459,6 +4565,8 @@ mod tests {
             };
             match validate_client_delta_ops(
                 &guard.wb,
+                1,
+                None,
                 &[bad_op],
                 &sv,
                 guard.replica.current_hlc(),
@@ -4468,7 +4576,7 @@ mod tests {
                     err.contains("WASM_INVALID_EXTERNAL_LINK"),
                     "unexpected error for {bad_formula}: {err}"
                 ),
-                Ok(()) => panic!("server must reject invalid external link {bad_formula}"),
+                Ok(_) => panic!("server must reject invalid external link {bad_formula}"),
             }
         }
 

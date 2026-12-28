@@ -4277,8 +4277,17 @@ fn eval_scalar_binary_op(
         },
         BinaryOp::Concat => match (a.to_text(culture), b.to_text(culture)) {
             (Ok(mut sa), Ok(sb)) => {
-                sa.push_str(&sb);
-                EvalScalar::Text(Arc::from(sa))
+                if sa
+                    .chars()
+                    .count()
+                    .saturating_add(sb.chars().count())
+                    > crate::value::MAX_EXCEL_TEXT_CHARS
+                {
+                    EvalScalar::Error(CellError::Value)
+                } else {
+                    sa.push_str(&sb);
+                    EvalScalar::Text(Arc::from(sa))
+                }
             }
             (Err(e), _) | (_, Err(e)) => EvalScalar::Error(e),
         },

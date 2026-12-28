@@ -30,8 +30,8 @@ use std::time::Duration;
 
 use crc32fast::Hasher;
 use rspreadsheet_collab::MAX_RSWS_FRAME_BYTES;
-use rspreadsheet_model::Workbook;
-use rspreadsheet_xlsx::{FormulaExportSource, OpcArchive, write_xlsx_bytes};
+use rspreadsheet_model::{CellStyle, Workbook};
+use rspreadsheet_xlsx::{FormulaExportSource, OpcArchive, write_xlsx_bytes_with_xf0};
 
 use crate::error::StorageError;
 
@@ -404,7 +404,7 @@ impl WalFile {
         let backup_path = if truncated_tail_bytes > 0 {
             let can_write_corrupt_bak = match path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 Some(dir) => compute_dir_bytes(dir)
-                    .map(|used| used.saturating_add(valid_end_offset) <= limits.max_data_dir_bytes)
+                    .map(|used| used.saturating_add(initial_len) <= limits.max_data_dir_bytes)
                     .unwrap_or(false),
                 None => true,
             };
@@ -814,6 +814,18 @@ pub fn atomic_save_xlsx(
     formulas: &dyn FormulaExportSource,
     limits: &StorageLimits,
 ) -> Result<AtomicSaveReport, StorageError> {
+    atomic_save_xlsx_with_xf0(target_path, wb, formulas, None, limits)
+}
+
+/// Atomically persists `wb` to `target_path`, optionally overriding `cellXfs[0]` (`Normal` style)
+/// with `xf0_override` so server saves match `export_xlsx_bytes` with 100% fidelity.
+pub fn atomic_save_xlsx_with_xf0(
+    target_path: &Path,
+    wb: &Workbook,
+    formulas: &dyn FormulaExportSource,
+    xf0_override: Option<&CellStyle>,
+    limits: &StorageLimits,
+) -> Result<AtomicSaveReport, StorageError> {
     if wb.sheets.is_empty() {
         return Err(StorageError::VerificationFailed {
             path: target_path.display().to_string(),
@@ -832,7 +844,8 @@ pub fn atomic_save_xlsx(
         }
     }
 
-    let serialized = write_xlsx_bytes(wb, formulas).map_err(StorageError::XlsxSerialize)?;
+    let serialized =
+        write_xlsx_bytes_with_xf0(wb, formulas, xf0_override).map_err(StorageError::XlsxSerialize)?;
     if serialized.is_empty() {
         return Err(StorageError::VerificationFailed {
             path: target_path.display().to_string(),

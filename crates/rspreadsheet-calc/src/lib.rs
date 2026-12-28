@@ -30,7 +30,8 @@ pub use graph::{CalcGraph, RecalcReport};
 pub use parser::{MAX_PARSE_DEPTH, ParseError, parse_formula, parse_formula_with_culture};
 pub use value::{
     Array2D, CustomEvalContext, CustomFunction, EvalScalar, EvalValue, LambdaCallable, LexicalEnv,
-    ResolvedArea, ResolvedRef, SheetTarget, excel_scalar_cmp, excel_scalar_eq, excel_sort_cmp,
+    MAX_EXCEL_TEXT_CHARS, ResolvedArea, ResolvedRef, SheetTarget, excel_scalar_cmp,
+    excel_scalar_eq, excel_sort_cmp,
 };
 pub use xlfn::{
     is_dynamic_array_function_name, is_volatile_function_name, openxml_function_prefix,

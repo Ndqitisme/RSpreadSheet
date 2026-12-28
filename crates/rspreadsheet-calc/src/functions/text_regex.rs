@@ -252,6 +252,39 @@ fn fn_textsplit(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
     EvalValue::Array(Array2D::new(out_rows, max_cols, values))
 }
 
+/// Appends `chunk` to `out` while enforcing Excel's `32,767`-character string ceiling BEFORE
+/// growing the buffer. Returns `Err(CellError::Value)` if the combined length exceeds the limit.
+#[inline]
+fn push_bounded_text(
+    out: &mut String,
+    char_count: &mut usize,
+    chunk: &str,
+) -> Result<(), CellError> {
+    let added = chunk.chars().count();
+    let next = char_count.saturating_add(added);
+    if next > crate::value::MAX_EXCEL_TEXT_CHARS {
+        return Err(CellError::Value);
+    }
+    out.push_str(chunk);
+    *char_count = next;
+    Ok(())
+}
+
+#[inline]
+fn push_bounded_char(
+    out: &mut String,
+    char_count: &mut usize,
+    ch: char,
+) -> Result<(), CellError> {
+    let next = char_count.saturating_add(1);
+    if next > crate::value::MAX_EXCEL_TEXT_CHARS {
+        return Err(CellError::Value);
+    }
+    out.push(ch);
+    *char_count = next;
+    Ok(())
+}
+
 fn fn_textjoin(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if args.len() < 3 {
         return EvalValue::error(CellError::Value);
@@ -272,11 +305,28 @@ fn fn_textjoin(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         Err(e) => return EvalValue::error(e),
     };
 
-    let mut pieces: Vec<String> = Vec::new();
+    let mut out = String::new();
+    let mut out_chars = 0usize;
+    let mut emitted_count = 0usize;
+    let mut append_piece = |piece: &str| -> Result<(), CellError> {
+        if emitted_count > 0 && !delims.is_empty() {
+            push_bounded_text(
+                &mut out,
+                &mut out_chars,
+                &delims[(emitted_count - 1) % delims.len()],
+            )?;
+        }
+        push_bounded_text(&mut out, &mut out_chars, piece)?;
+        emitted_count += 1;
+        Ok(())
+    };
+
     for arg in &args[2..] {
         if arg.is_omitted() {
             if !ignore_empty {
-                pieces.push(String::new());
+                if let Err(e) = append_piece("") {
+                    return EvalValue::error(e);
+                }
             }
             continue;
         }
@@ -292,17 +342,12 @@ fn fn_textjoin(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
             if ignore_empty && s.is_empty() {
                 continue;
             }
-            pieces.push(s);
+            if let Err(e) = append_piece(&s) {
+                return EvalValue::error(e);
+            }
         }
     }
 
-    let mut out = String::new();
-    for (idx, piece) in pieces.iter().enumerate() {
-        if idx > 0 && !delims.is_empty() {
-            out.push_str(&delims[(idx - 1) % delims.len()]);
-        }
-        out.push_str(piece);
-    }
     EvalValue::text(out)
 }
 
@@ -377,27 +422,40 @@ fn fn_join(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     };
 
     let mut out = String::new();
+    let mut out_chars = 0usize;
     let mut first = true;
-    let mut push_piece = |piece: &str| {
+    let mut push_piece = |piece: &str| -> Result<(), CellError> {
         if !first {
-            out.push_str(&delim);
+            push_bounded_text(&mut out, &mut out_chars, &delim)?;
         }
         first = false;
-        out.push_str(piece);
+        push_bounded_text(&mut out, &mut out_chars, piece)
     };
 
     for arg in &args[1..] {
         match arg {
-            EvalValue::Omitted => push_piece(""),
+            EvalValue::Omitted => {
+                if let Err(e) = push_piece("") {
+                    return EvalValue::error(e);
+                }
+            }
             EvalValue::Callable(_) => return EvalValue::error(CellError::Calc),
             EvalValue::Scalar(sc) => match sc.to_text(&culture) {
-                Ok(s) => push_piece(&s),
+                Ok(s) => {
+                    if let Err(e) = push_piece(&s) {
+                        return EvalValue::error(e);
+                    }
+                }
                 Err(e) => return EvalValue::error(e),
             },
             EvalValue::Array(arr) => {
                 for sc in &arr.values {
                     match sc.to_text(&culture) {
-                        Ok(s) => push_piece(&s),
+                        Ok(s) => {
+                            if let Err(e) = push_piece(&s) {
+                                return EvalValue::error(e);
+                            }
+                        }
                         Err(e) => return EvalValue::error(e),
                     }
                 }
@@ -410,7 +468,11 @@ fn fn_join(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
                     };
                     for sc in &arr.values {
                         match sc.to_text(&culture) {
-                            Ok(s) => push_piece(&s),
+                            Ok(s) => {
+                                if let Err(e) = push_piece(&s) {
+                                    return EvalValue::error(e);
+                                }
+                            }
                             Err(e) => return EvalValue::error(e),
                         }
                     }
@@ -536,6 +598,7 @@ fn fn_concat(session: &mut EvalSession<'_>, args: &[EvalValue], flatten_ranges: 
         return EvalValue::error(CellError::Value);
     }
     let mut out = String::new();
+    let mut out_chars = 0usize;
     for arg in args {
         if flatten_ranges {
             let arr = match session.to_array(arg) {
@@ -544,14 +607,22 @@ fn fn_concat(session: &mut EvalSession<'_>, args: &[EvalValue], flatten_ranges: 
             };
             for sc in &arr.values {
                 match sc.to_text(session.culture) {
-                    Ok(s) => out.push_str(&s),
+                    Ok(s) => {
+                        if let Err(e) = push_bounded_text(&mut out, &mut out_chars, &s) {
+                            return EvalValue::error(e);
+                        }
+                    }
                     Err(e) => return EvalValue::error(e),
                 }
             }
         } else {
             let sc = session.to_scalar(arg);
             match sc.to_text(session.culture) {
-                Ok(s) => out.push_str(&s),
+                Ok(s) => {
+                    if let Err(e) = push_bounded_text(&mut out, &mut out_chars, &s) {
+                        return EvalValue::error(e);
+                    }
+                }
                 Err(e) => return EvalValue::error(e),
             }
         }
@@ -804,23 +875,58 @@ fn eval_substitute_scalar(
     }
 
     match inst_opt {
-        None => EvalScalar::text(text.replace(&old_text, &new_text)),
+        None => {
+            let mut out = String::with_capacity(text.len().min(crate::value::MAX_EXCEL_TEXT_CHARS));
+            let mut out_chars = 0usize;
+            let mut last_end = 0usize;
+            for (pos, _) in text.match_indices(&old_text) {
+                if let Err(e) = push_bounded_text(&mut out, &mut out_chars, &text[last_end..pos]) {
+                    return EvalScalar::Error(e);
+                }
+                if let Err(e) = push_bounded_text(&mut out, &mut out_chars, &new_text) {
+                    return EvalScalar::Error(e);
+                }
+                last_end = pos + old_text.len();
+            }
+            if let Err(e) = push_bounded_text(&mut out, &mut out_chars, &text[last_end..]) {
+                return EvalScalar::Error(e);
+            }
+            EvalScalar::text(out)
+        }
         Some(target_inst) => {
-            let mut out = String::with_capacity(text.len());
             let mut rest = text.as_str();
             let mut seen = 0usize;
+            let mut match_byte_pos: Option<usize> = None;
+            let mut offset = 0usize;
             while let Some(pos) = rest.find(&old_text) {
                 seen += 1;
                 if seen == target_inst {
-                    out.push_str(&rest[..pos]);
-                    out.push_str(&new_text);
-                    out.push_str(&rest[pos + old_text.len()..]);
-                    return EvalScalar::text(out);
+                    match_byte_pos = Some(offset + pos);
+                    break;
                 }
-                out.push_str(&rest[..pos + old_text.len()]);
-                rest = &rest[pos + old_text.len()..];
+                let adv = pos + old_text.len();
+                offset += adv;
+                rest = &rest[adv..];
             }
-            out.push_str(rest);
+            let Some(pos) = match_byte_pos else {
+                return EvalScalar::text(text);
+            };
+            let result_chars = text
+                .chars()
+                .count()
+                .saturating_sub(old_text.chars().count())
+                .saturating_add(new_text.chars().count());
+            if result_chars > crate::value::MAX_EXCEL_TEXT_CHARS {
+                return EvalScalar::Error(CellError::Value);
+            }
+            let mut out = String::with_capacity(
+                text.len()
+                    .saturating_sub(old_text.len())
+                    .saturating_add(new_text.len()),
+            );
+            out.push_str(&text[..pos]);
+            out.push_str(&new_text);
+            out.push_str(&text[pos + old_text.len()..]);
             EvalScalar::text(out)
         }
     }
@@ -942,7 +1048,13 @@ fn eval_replace_scalar(
     let chars: Vec<char> = old_text.chars().collect();
     let st = (start_1 - 1).min(chars.len());
     let end = st.saturating_add(num_chars).min(chars.len());
-    let mut out = String::with_capacity(old_text.len() + new_text.len());
+    let result_chars = st
+        .saturating_add(chars.len() - end)
+        .saturating_add(new_text.chars().count());
+    if result_chars > crate::value::MAX_EXCEL_TEXT_CHARS {
+        return EvalScalar::Error(CellError::Value);
+    }
+    let mut out = String::with_capacity(old_text.len().saturating_add(new_text.len()));
     out.extend(&chars[..st]);
     out.push_str(&new_text);
     out.extend(&chars[end..]);
@@ -1246,7 +1358,7 @@ fn fn_rept(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         if char_len == 0 || n == 0 {
             return EvalScalar::text("");
         }
-        if char_len.saturating_mul(n) > 32_767 {
+        if char_len.saturating_mul(n) > crate::value::MAX_EXCEL_TEXT_CHARS {
             return EvalScalar::Error(CellError::Value);
         }
         EvalScalar::text(s.repeat(n))
@@ -1882,10 +1994,14 @@ fn fn_regexreplace(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalVal
             Ok(t) => t,
             Err(e) => return EvalScalar::Error(e),
         };
-        if occurrence == 0 {
-            EvalScalar::text(replace_all_pcre2(&re, &text, &repl))
+        let res = if occurrence == 0 {
+            replace_all_pcre2(&re, &text, &repl)
         } else {
-            EvalScalar::text(replace_nth_pcre2(&re, &text, &repl, occurrence))
+            replace_nth_pcre2(&re, &text, &repl, occurrence)
+        };
+        match res {
+            Ok(s) => EvalScalar::text(s),
+            Err(e) => EvalScalar::Error(e),
         }
     })
 }
@@ -1911,7 +2027,8 @@ fn expand_pcre2_replacement(
     caps: &regex_lite::Captures<'_>,
     repl: &str,
     out: &mut String,
-) {
+    out_chars: &mut usize,
+) -> Result<(), CellError> {
     let bytes = repl.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -1919,21 +2036,21 @@ fn expand_pcre2_replacement(
             let next_dollar = repl[i..]
                 .find('$')
                 .map_or(bytes.len(), |off| i + off);
-            out.push_str(&repl[i..next_dollar]);
+            push_bounded_text(out, out_chars, &repl[i..next_dollar])?;
             i = next_dollar;
             continue;
         }
         if i + 1 >= bytes.len() {
-            out.push('$');
+            push_bounded_char(out, out_chars, '$')?;
             break;
         }
         let next = bytes[i + 1];
         if next == b'$' {
-            out.push('$');
+            push_bounded_char(out, out_chars, '$')?;
             i += 2;
         } else if next == b'&' {
             if let Some(m) = caps.get(0) {
-                out.push_str(m.as_str());
+                push_bounded_text(out, out_chars, m.as_str())?;
             }
             i += 2;
         } else if next == b'{' {
@@ -1942,17 +2059,17 @@ fn expand_pcre2_replacement(
                 if !inner.is_empty() && inner.bytes().all(|b| b.is_ascii_digit()) {
                     if let Ok(idx) = inner.parse::<usize>() {
                         if let Some(m) = caps.get(idx) {
-                            out.push_str(m.as_str());
+                            push_bounded_text(out, out_chars, m.as_str())?;
                         }
                     }
                 } else if !inner.is_empty() {
                     if let Some(m) = caps.name(inner) {
-                        out.push_str(m.as_str());
+                        push_bounded_text(out, out_chars, m.as_str())?;
                     }
                 }
                 i += 3 + rel_close;
             } else {
-                out.push('$');
+                push_bounded_char(out, out_chars, '$')?;
                 i += 1;
             }
         } else if next == b'<' {
@@ -1962,15 +2079,15 @@ fn expand_pcre2_replacement(
                     && re.capture_names().flatten().any(|n| n == inner)
                 {
                     if let Some(m) = caps.name(inner) {
-                        out.push_str(m.as_str());
+                        push_bounded_text(out, out_chars, m.as_str())?;
                     }
                     i += 3 + rel_close;
                 } else {
-                    out.push('$');
+                    push_bounded_char(out, out_chars, '$')?;
                     i += 1;
                 }
             } else {
-                out.push('$');
+                push_bounded_char(out, out_chars, '$')?;
                 i += 1;
             }
         } else if next.is_ascii_digit() {
@@ -1981,7 +2098,7 @@ fn expand_pcre2_replacement(
                 let d2 = d1 * 10 + ((bytes[i + 2] - b'0') as usize);
                 if d2 < caps.len() {
                     if let Some(m) = caps.get(d2) {
-                        out.push_str(m.as_str());
+                        push_bounded_text(out, out_chars, m.as_str())?;
                     }
                     i += 3;
                     continue;
@@ -1989,7 +2106,7 @@ fn expand_pcre2_replacement(
             }
             if d1 < caps.len() {
                 if let Some(m) = caps.get(d1) {
-                    out.push_str(m.as_str());
+                    push_bounded_text(out, out_chars, m.as_str())?;
                 }
             }
             i += 2;
@@ -2002,18 +2119,24 @@ fn expand_pcre2_replacement(
             }
             let name = &repl[i + 1..end];
             if let Some(m) = caps.name(name) {
-                out.push_str(m.as_str());
+                push_bounded_text(out, out_chars, m.as_str())?;
             }
             i = end;
         } else {
-            out.push('$');
+            push_bounded_char(out, out_chars, '$')?;
             i += 1;
         }
     }
+    Ok(())
 }
 
-fn replace_all_pcre2(re: &regex_lite::Regex, text: &str, repl: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+fn replace_all_pcre2(
+    re: &regex_lite::Regex,
+    text: &str,
+    repl: &str,
+) -> Result<String, CellError> {
+    let mut out = String::with_capacity(text.len().min(crate::value::MAX_EXCEL_TEXT_CHARS));
+    let mut out_chars = 0usize;
     let mut last_end = 0usize;
     let mut matched_any = false;
     for caps in re.captures_iter(text) {
@@ -2021,21 +2144,26 @@ fn replace_all_pcre2(re: &regex_lite::Regex, text: &str, repl: &str) -> String {
             continue;
         };
         matched_any = true;
-        out.push_str(&text[last_end..m0.start()]);
-        expand_pcre2_replacement(re, &caps, repl, &mut out);
+        push_bounded_text(&mut out, &mut out_chars, &text[last_end..m0.start()])?;
+        expand_pcre2_replacement(re, &caps, repl, &mut out, &mut out_chars)?;
         last_end = m0.end();
     }
     if !matched_any {
-        return text.to_string();
+        return Ok(text.to_string());
     }
-    out.push_str(&text[last_end..]);
-    out
+    push_bounded_text(&mut out, &mut out_chars, &text[last_end..])?;
+    Ok(out)
 }
 
-fn replace_nth_pcre2(re: &regex_lite::Regex, text: &str, repl: &str, occurrence: i64) -> String {
+fn replace_nth_pcre2(
+    re: &regex_lite::Regex,
+    text: &str,
+    repl: &str,
+    occurrence: i64,
+) -> Result<String, CellError> {
     let total = re.find_iter(text).count();
     if total == 0 {
-        return text.to_string();
+        return Ok(text.to_string());
     }
     let target_idx_opt = if occurrence > 0 {
         usize::try_from(occurrence)
@@ -2050,17 +2178,22 @@ fn replace_nth_pcre2(re: &regex_lite::Regex, text: &str, repl: &str, occurrence:
             .map(|rev| total - 1 - rev)
     };
     let Some(target_idx) = target_idx_opt else {
-        return text.to_string();
+        return Ok(text.to_string());
     };
     let Some(caps) = re.captures_iter(text).nth(target_idx) else {
-        return text.to_string();
+        return Ok(text.to_string());
     };
     let Some(m0) = caps.get(0) else {
-        return text.to_string();
+        return Ok(text.to_string());
     };
-    let mut out = String::with_capacity(text.len() + repl.len());
-    out.push_str(&text[..m0.start()]);
-    expand_pcre2_replacement(re, &caps, repl, &mut out);
-    out.push_str(&text[m0.end()..]);
-    out
+    let mut out = String::with_capacity(
+        text.len()
+            .saturating_add(repl.len())
+            .min(crate::value::MAX_EXCEL_TEXT_CHARS),
+    );
+    let mut out_chars = 0usize;
+    push_bounded_text(&mut out, &mut out_chars, &text[..m0.start()])?;
+    expand_pcre2_replacement(re, &caps, repl, &mut out, &mut out_chars)?;
+    push_bounded_text(&mut out, &mut out_chars, &text[m0.end()..])?;
+    Ok(out)
 }

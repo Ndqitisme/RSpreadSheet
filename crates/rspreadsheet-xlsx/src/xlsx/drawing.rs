@@ -1,7 +1,7 @@
 //! OpenXML SpreadsheetDrawing (`xl/drawings/drawing*.xml`) reader, DrawingML color resolver,
 //! lazy media payload inflater, and lossless anchor-shifting XML rewriter.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use miniz_oxide::inflate::{TINFLStatus, decompress_to_vec_with_limit};
@@ -17,7 +17,7 @@ use rspreadsheet_model::{
 use crate::IoError;
 use crate::opc::OpcError;
 use crate::xlsx::metadata::{OpcRelationship, resolve_opc_target};
-use crate::xlsx::reader::parent_dir;
+use crate::xlsx::reader::{ensure_grid_size_budgeted, parent_dir};
 use crate::xlsx::styles::{ColorPalette, parse_hex_argb};
 use crate::xlsx::xml_util::{attr_local, parse_xml_bool, read_element_text, skip_element};
 
@@ -37,6 +37,10 @@ pub const REL_TYPE_CHART_STRICT: &str =
     "http://purl.oclc.org/ooxml/officeDocument/relationships/chart";
 
 const EMU_PER_PX_F64: f64 = 9525.0;
+
+/// Maximum recursive nesting depth for `<xdr:grpSp>` and `<mc:AlternateContent>` drawing elements,
+/// preventing stack overflow on maliciously crafted `.xlsx` archives.
+pub const MAX_DRAWING_NESTING_DEPTH: usize = 64;
 
 /// Inflates a [`MediaPayload`] into raw uncompressed bytes, verifying exact length and CRC-32
 /// when decompressing a lazy [`MediaPayload::Deflated`] entry.
@@ -225,6 +229,7 @@ struct DrawingParseCtx<'a> {
     next_drawing_id: &'a mut u32,
     next_z_order: &'a mut u32,
     anchor_ordinal: usize,
+    max_total_axis_slots: u64,
     loader: &'a mut dyn DrawingPartLoader,
 }
 
@@ -303,12 +308,6 @@ impl<'a> DrawingParseCtx<'a> {
         &mut self,
         raw: RawAnchor,
     ) -> Result<(DrawingAnchor, Option<InitialAnchorCoords>), IoError> {
-        let Some(sheet) = self.wb.sheet_mut(self.sheet_id) else {
-            return Err(IoError::Model(format!(
-                "worksheet SheetId({}) missing while resolving drawing anchor",
-                self.sheet_id.0
-            )));
-        };
         match raw {
             RawAnchor::TwoCell { from, to, edit_as } => {
                 let f_row = from.row.min(EXCEL_MAX_ROWS - 1);
@@ -317,9 +316,19 @@ impl<'a> DrawingParseCtx<'a> {
                 let t_col = to.col.min(EXCEL_MAX_COLS - 1);
                 let need_rows = f_row.max(t_row).saturating_add(1).min(EXCEL_MAX_ROWS);
                 let need_cols = f_col.max(t_col).saturating_add(1).min(EXCEL_MAX_COLS);
-                sheet
-                    .ensure_grid_size(sheet.rows.len().max(need_rows), sheet.cols.len().max(need_cols))
-                    .map_err(|e| IoError::Model(e.to_string()))?;
+                ensure_grid_size_budgeted(
+                    self.wb,
+                    self.sheet_id,
+                    need_rows,
+                    need_cols,
+                    self.max_total_axis_slots,
+                )?;
+                let Some(sheet) = self.wb.sheet(self.sheet_id) else {
+                    return Err(IoError::Model(format!(
+                        "worksheet SheetId({}) missing while resolving drawing anchor",
+                        self.sheet_id.0
+                    )));
+                };
                 let (f_rid, f_cid) = sheet
                     .cell_ids_at(f_row, f_col)
                     .ok_or_else(|| IoError::Model("failed to allocate drawing from anchor".into()))?;
@@ -349,9 +358,19 @@ impl<'a> DrawingParseCtx<'a> {
                 let f_col = from.col.min(EXCEL_MAX_COLS - 1);
                 let need_rows = f_row.saturating_add(1).min(EXCEL_MAX_ROWS);
                 let need_cols = f_col.saturating_add(1).min(EXCEL_MAX_COLS);
-                sheet
-                    .ensure_grid_size(sheet.rows.len().max(need_rows), sheet.cols.len().max(need_cols))
-                    .map_err(|e| IoError::Model(e.to_string()))?;
+                ensure_grid_size_budgeted(
+                    self.wb,
+                    self.sheet_id,
+                    need_rows,
+                    need_cols,
+                    self.max_total_axis_slots,
+                )?;
+                let Some(sheet) = self.wb.sheet(self.sheet_id) else {
+                    return Err(IoError::Model(format!(
+                        "worksheet SheetId({}) missing while resolving drawing anchor",
+                        self.sheet_id.0
+                    )));
+                };
                 let (f_rid, f_cid) = sheet
                     .cell_ids_at(f_row, f_col)
                     .ok_or_else(|| IoError::Model("failed to allocate oneCell anchor".into()))?;
@@ -399,6 +418,7 @@ pub(crate) fn parse_drawing_xml(
     sheet_id: SheetId,
     next_drawing_id: &mut u32,
     next_z_order: &mut u32,
+    max_total_axis_slots: u64,
     loader: &mut dyn DrawingPartLoader,
 ) -> Result<(), IoError> {
     let rel_by_id: HashMap<&str, &OpcRelationship> =
@@ -414,6 +434,7 @@ pub(crate) fn parse_drawing_xml(
         next_drawing_id,
         next_z_order,
         anchor_ordinal: 0,
+        max_total_axis_slots,
         loader,
     };
 
@@ -431,7 +452,7 @@ pub(crate) fn parse_drawing_xml(
                 "twoCellAnchor" => parse_anchor(&mut reader, &e, AnchorTag::TwoCell, &mut ctx)?,
                 "oneCellAnchor" => parse_anchor(&mut reader, &e, AnchorTag::OneCell, &mut ctx)?,
                 "absoluteAnchor" => parse_anchor(&mut reader, &e, AnchorTag::Absolute, &mut ctx)?,
-                "AlternateContent" => parse_alt_content_top(&mut reader, &e, &mut ctx)?,
+                "AlternateContent" => parse_alt_content_top(&mut reader, &e, &mut ctx, 0)?,
                 _ => {}
             },
             Event::Empty(e) => {
@@ -461,7 +482,13 @@ fn parse_alt_content_top(
     reader: &mut Reader<&[u8]>,
     start: &BytesStart<'_>,
     ctx: &mut DrawingParseCtx<'_>,
+    depth: usize,
 ) -> Result<(), IoError> {
+    if depth >= MAX_DRAWING_NESTING_DEPTH {
+        return Err(IoError::Xml(format!(
+            "drawing XML nesting depth exceeded maximum limit ({MAX_DRAWING_NESTING_DEPTH})"
+        )));
+    }
     let end_name = start.name();
     let mut choice_yielded = false;
     let mut buf = Vec::new();
@@ -478,7 +505,7 @@ fn parse_alt_content_top(
                         .wb
                         .sheet(ctx.sheet_id)
                         .map_or(0, |s| s.drawings.len());
-                    parse_alt_branch(reader, &e, true, ctx)?;
+                    parse_alt_branch(reader, &e, true, ctx, depth + 1)?;
                     let after = ctx
                         .wb
                         .sheet(ctx.sheet_id)
@@ -488,7 +515,7 @@ fn parse_alt_content_top(
                     }
                 }
                 "Fallback" => {
-                    parse_alt_branch(reader, &e, !choice_yielded, ctx)?;
+                    parse_alt_branch(reader, &e, !choice_yielded, ctx, depth + 1)?;
                 }
                 _ => skip_element(reader, &e)?,
             },
@@ -505,7 +532,13 @@ fn parse_alt_branch(
     start: &BytesStart<'_>,
     emit: bool,
     ctx: &mut DrawingParseCtx<'_>,
+    depth: usize,
 ) -> Result<(), IoError> {
+    if depth >= MAX_DRAWING_NESTING_DEPTH {
+        return Err(IoError::Xml(format!(
+            "drawing XML nesting depth exceeded maximum limit ({MAX_DRAWING_NESTING_DEPTH})"
+        )));
+    }
     let end_name = start.name();
     let mut buf = Vec::new();
 
@@ -537,6 +570,13 @@ fn parse_alt_branch(
                         parse_anchor(reader, &e, AnchorTag::Absolute, ctx)?;
                     } else {
                         ctx.anchor_ordinal += 1;
+                        skip_element(reader, &e)?;
+                    }
+                }
+                "AlternateContent" => {
+                    if emit {
+                        parse_alt_content_top(reader, &e, ctx, depth + 1)?;
+                    } else {
                         skip_element(reader, &e)?;
                     }
                 }
@@ -628,10 +668,10 @@ fn parse_anchor(
                     }
                 }
                 "grpSp" => {
-                    parse_grp_sp(reader, &e, None, ctx, &mut items)?;
+                    parse_grp_sp(reader, &e, None, ctx, &mut items, 0)?;
                 }
                 "AlternateContent" => {
-                    parse_alt_content_in_anchor(reader, &e, None, ctx, &mut items)?;
+                    parse_alt_content_in_anchor(reader, &e, None, ctx, &mut items, 0)?;
                 }
                 _ => skip_element(reader, &e)?,
             },
@@ -690,7 +730,13 @@ fn parse_alt_content_in_anchor(
     group: Option<&GroupTransform>,
     ctx: &mut DrawingParseCtx<'_>,
     out: &mut Vec<ParsedDrawingItem>,
+    depth: usize,
 ) -> Result<(), IoError> {
+    if depth >= MAX_DRAWING_NESTING_DEPTH {
+        return Err(IoError::Xml(format!(
+            "drawing XML nesting depth exceeded maximum limit ({MAX_DRAWING_NESTING_DEPTH})"
+        )));
+    }
     let end_name = start.name();
     let mut choice_yielded = false;
     let mut buf = Vec::new();
@@ -703,7 +749,7 @@ fn parse_alt_content_in_anchor(
             Event::Start(e) => match e.local_name().as_ref() {
                 "Choice" => {
                     let before = out.len();
-                    parse_drawing_children(reader, &e, group, ctx, out)?;
+                    parse_drawing_children(reader, &e, group, ctx, out, depth + 1)?;
                     if out.len() > before {
                         choice_yielded = true;
                     }
@@ -712,7 +758,7 @@ fn parse_alt_content_in_anchor(
                     if choice_yielded {
                         skip_element(reader, &e)?;
                     } else {
-                        parse_drawing_children(reader, &e, group, ctx, out)?;
+                        parse_drawing_children(reader, &e, group, ctx, out, depth + 1)?;
                     }
                 }
                 _ => skip_element(reader, &e)?,
@@ -731,7 +777,13 @@ fn parse_drawing_children(
     group: Option<&GroupTransform>,
     ctx: &mut DrawingParseCtx<'_>,
     out: &mut Vec<ParsedDrawingItem>,
+    depth: usize,
 ) -> Result<(), IoError> {
+    if depth >= MAX_DRAWING_NESTING_DEPTH {
+        return Err(IoError::Xml(format!(
+            "drawing XML nesting depth exceeded maximum limit ({MAX_DRAWING_NESTING_DEPTH})"
+        )));
+    }
     let end_name = start.name();
     let mut buf = Vec::new();
     loop {
@@ -761,9 +813,9 @@ fn parse_drawing_children(
                         out.push(item);
                     }
                 }
-                "grpSp" => parse_grp_sp(reader, &e, group, ctx, out)?,
+                "grpSp" => parse_grp_sp(reader, &e, group, ctx, out, depth + 1)?,
                 "AlternateContent" => {
-                    parse_alt_content_in_anchor(reader, &e, group, ctx, out)?;
+                    parse_alt_content_in_anchor(reader, &e, group, ctx, out, depth + 1)?;
                 }
                 _ => skip_element(reader, &e)?,
             },
@@ -1777,7 +1829,13 @@ fn parse_grp_sp(
     parent_group: Option<&GroupTransform>,
     ctx: &mut DrawingParseCtx<'_>,
     out: &mut Vec<ParsedDrawingItem>,
+    depth: usize,
 ) -> Result<(), IoError> {
+    if depth >= MAX_DRAWING_NESTING_DEPTH {
+        return Err(IoError::Xml(format!(
+            "drawing XML nesting depth exceeded maximum limit ({MAX_DRAWING_NESTING_DEPTH})"
+        )));
+    }
     let mut nv = NvProps::default();
     let mut grp_xfrm = XfrmInfo::default();
     let mut cur_transform: Option<GroupTransform> = None;
@@ -1832,13 +1890,13 @@ fn parse_grp_sp(
                     let tf = cur_transform.unwrap_or_else(|| {
                         build_group_transform(parent_group, &grp_xfrm, nv.hidden)
                     });
-                    parse_grp_sp(reader, &e, Some(&tf), ctx, out)?;
+                    parse_grp_sp(reader, &e, Some(&tf), ctx, out, depth + 1)?;
                 }
                 "AlternateContent" => {
                     let tf = cur_transform.unwrap_or_else(|| {
                         build_group_transform(parent_group, &grp_xfrm, nv.hidden)
                     });
-                    parse_alt_content_in_anchor(reader, &e, Some(&tf), ctx, out)?;
+                    parse_alt_content_in_anchor(reader, &e, Some(&tf), ctx, out, depth + 1)?;
                 }
                 _ => skip_element(reader, &e)?,
             },
@@ -2464,7 +2522,7 @@ pub(crate) fn rewrite_drawing_xml_anchors(
     let mut in_alt_content = false;
     let mut in_choice = false;
     let mut in_fallback = false;
-    let mut choice_shifted: Option<ShiftedAnchorCoords> = None;
+    let mut choice_shifted: VecDeque<Option<ShiftedAnchorCoords>> = VecDeque::new();
     let mut in_from = false;
     let mut in_to = false;
     let mut replace_text: Option<String> = None;
@@ -2486,7 +2544,7 @@ pub(crate) fn rewrite_drawing_xml_anchors(
                             in_alt_content = true;
                             in_choice = false;
                             in_fallback = false;
-                            choice_shifted = None;
+                            choice_shifted.clear();
                         }
                         "Choice" if in_alt_content => {
                             in_choice = true;
@@ -2501,10 +2559,12 @@ pub(crate) fn rewrite_drawing_xml_anchors(
                             if let Some(&coords) = updates.get(&ord) {
                                 active_anchor = Some((ord, coords));
                                 if in_choice {
-                                    choice_shifted = Some(coords);
+                                    choice_shifted.push_back(Some(coords));
                                 }
+                            } else if in_choice {
+                                choice_shifted.push_back(None);
                             } else if in_fallback {
-                                if let Some(coords) = choice_shifted {
+                                if let Some(Some(coords)) = choice_shifted.pop_front() {
                                     active_anchor = Some((ord, coords));
                                 }
                             }
@@ -2604,7 +2664,7 @@ pub(crate) fn rewrite_drawing_xml_anchors(
                             in_alt_content = false;
                             in_choice = false;
                             in_fallback = false;
-                            choice_shifted = None;
+                            choice_shifted.clear();
                         }
                         _ => {}
                     }

@@ -129,8 +129,15 @@ fn fn_date(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     }
 
     // Normalize arbitrary `month` (`<= 0` or `> 12`) into `(adj_year, adj_month 1..=12)`
-    let total_months = y * 12 + (m - 1);
-    let adj_y = total_months.div_euclid(12) as i32;
+    let Some(total_months) = m
+        .checked_sub(1)
+        .and_then(|m0| y.checked_mul(12).and_then(|ym| ym.checked_add(m0)))
+    else {
+        return EvalValue::error(CellError::Num);
+    };
+    let Ok(adj_y) = i32::try_from(total_months.div_euclid(12)) else {
+        return EvalValue::error(CellError::Num);
+    };
     let adj_m = (total_months.rem_euclid(12) + 1) as u32;
     if !(1900..=9999).contains(&adj_y) {
         return EvalValue::error(CellError::Num);
@@ -143,8 +150,14 @@ fn fn_date(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     let Some(first_of_month_serial) = ymd_to_serial(adj_y, adj_m, 1, date1904) else {
         return EvalValue::error(CellError::Num);
     };
-    let target_serial = first_of_month_serial + ((d - 1) as f64);
-    if target_serial < (if date1904 { 0.0 } else { 1.0 }) || target_serial > 2_958_465.0 {
+    let Some(day_offset) = d.checked_sub(1) else {
+        return EvalValue::error(CellError::Num);
+    };
+    let target_serial = first_of_month_serial + (day_offset as f64);
+    if !target_serial.is_finite()
+        || target_serial < (if date1904 { 0.0 } else { 1.0 })
+        || target_serial > 2_958_465.0
+    {
         return EvalValue::error(CellError::Num);
     }
     EvalValue::number(target_serial)
@@ -170,7 +183,13 @@ fn fn_time(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if h > 32767 || m > 32767 || s > 32767 {
         return EvalValue::error(CellError::Num);
     }
-    let total_secs = h * 3600 + m * 60 + s;
+    let Some(total_secs) = h
+        .checked_mul(3600)
+        .and_then(|hs| m.checked_mul(60).and_then(|ms| hs.checked_add(ms)))
+        .and_then(|hms| hms.checked_add(s))
+    else {
+        return EvalValue::error(CellError::Num);
+    };
     if total_secs < 0 {
         return EvalValue::error(CellError::Num);
     }
@@ -396,9 +415,20 @@ fn fn_edate_or_eomonth(
         return EvalValue::error(CellError::Num);
     };
 
-    let tot_m = (y as i64) * 12 + ((m as i64) - 1) + delta_m;
-    let ny = tot_m.div_euclid(12) as i32;
+    let Some(tot_m) = (y as i64)
+        .checked_mul(12)
+        .and_then(|ym| ym.checked_add((m as i64) - 1))
+        .and_then(|ym| ym.checked_add(delta_m))
+    else {
+        return EvalValue::error(CellError::Num);
+    };
+    let Ok(ny) = i32::try_from(tot_m.div_euclid(12)) else {
+        return EvalValue::error(CellError::Num);
+    };
     let nm = (tot_m.rem_euclid(12) + 1) as u32;
+    if !(1900..=9999).contains(&ny) {
+        return EvalValue::error(CellError::Num);
+    }
     let Some(max_d) = gregorian_days_in_month(ny, nm) else {
         return EvalValue::error(CellError::Num);
     };
@@ -529,7 +559,7 @@ fn fn_workday(session: &mut EvalSession<'_>, args: &[EvalValue], intl: bool) -> 
         Ok(v) => v.floor() as i64,
         Err(e) => return EvalValue::error(e),
     };
-    let mut rem_days = match session.to_scalar(&args[1]).to_i64_trunc(date1904) {
+    let rem_days = match session.to_scalar(&args[1]).to_i64_trunc(date1904) {
         Ok(d) => d,
         Err(e) => return EvalValue::error(e),
     };
@@ -548,17 +578,17 @@ fn fn_workday(session: &mut EvalSession<'_>, args: &[EvalValue], intl: bool) -> 
     };
 
     let step = if rem_days >= 0 { 1i64 } else { -1i64 };
-    rem_days = rem_days.abs();
-    if rem_days > 4_000_000 {
+    let mut rem_abs = rem_days.unsigned_abs();
+    if rem_abs > 4_000_000 {
         return EvalValue::error(CellError::Num);
     }
-    while rem_days > 0 {
+    while rem_abs > 0 {
         cur += step;
         if !(0..=2_958_465).contains(&cur) {
             return EvalValue::error(CellError::Num);
         }
         if is_workday(cur, date1904, &weekend, &holidays) {
-            rem_days -= 1;
+            rem_abs -= 1;
         }
     }
     EvalValue::number(cur as f64)

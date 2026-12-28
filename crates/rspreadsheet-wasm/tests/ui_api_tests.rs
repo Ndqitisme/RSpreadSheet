@@ -487,3 +487,23 @@ fn subtotals_leave_out_filtered_rows_and_follow_the_filter() {
     e.set_hidden_native(0, false, &[3, 3], false, NOW).unwrap();
     assert_eq!(shown(&e), ["13", "13", "3"]);
 }
+
+#[test]
+fn set_hidden_clamps_u32_max_without_wrapping_to_row_zero() {
+    let mut e = engine();
+    e.set_hidden_native(0, false, &[0, 0], true, NOW).unwrap();
+    assert!(e.is_row_hidden(0, 0));
+
+    // Passing u32::MAX as span end must not overflow `last + 1` or unhide row 0.
+    e.set_hidden_native(0, false, &[5, u32::MAX], false, NOW)
+        .unwrap();
+    assert!(
+        e.is_row_hidden(0, 0),
+        "row 0 must stay hidden when unhiding an out-of-range span ending at u32::MAX"
+    );
+
+    // Completely out-of-bounds span [u32::MAX, u32::MAX] must also be a safe no-op.
+    e.set_hidden_native(0, false, &[u32::MAX, u32::MAX], false, NOW)
+        .unwrap();
+    assert!(e.is_row_hidden(0, 0));
+}
