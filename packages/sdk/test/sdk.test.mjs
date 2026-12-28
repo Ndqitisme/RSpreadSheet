@@ -112,4 +112,13 @@ test('4. Spreadsheet.fromXlsx works directly on in-memory Uint8Array bytes', asy
     using wb2 = await Spreadsheet.fromXlsx(bytes, { locale: 'en-US' });
     assert.equal(wb2.getValue('Summary!A2'), 84);
   }
+
+  const bogus = new TextEncoder().encode('this is not an xlsx file');
+  await assert.rejects(() => Spreadsheet.fromXlsx(bogus), /Invalid \.xlsx buffer/);
+
+  const csvBytes = new TextEncoder().encode('ColA,ColB\nhello,99\n');
+  {
+    using csvWb = await Spreadsheet.fromBytes(csvBytes, { locale: 'en-US' });
+    assert.equal(csvWb.getValue('B2'), 99);
+  }
 });

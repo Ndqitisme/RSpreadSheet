@@ -67,23 +67,29 @@ export interface ChromeMessages {
   readonly badTone: string;
   readonly badRow: string;
   readonly goodBusiness: string;
+  readonly goodMultiBusiness: string;
 }
 export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
   badTone: 'Xoá dữ liệu',
   badRow: 'Chèn hàng phía trên',
   goodBusiness: 'Báo cáo kho hàng và đơn hàng của khách hàng',
+  goodMultiBusiness: 'Nhập kho hàng và tổng số hàng hóa',
 });
 export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
   badTone: 'Delete data',
   badRow: 'Insert row above',
   goodBusiness: 'Warehouse and customer order report',
+  goodMultiBusiness: 'Warehouse intake and total goods',
 });
 export const ZH_CN_MESSAGES: ChromeMessages = Object.freeze({
   badTone: '删除数据',
   badRow: '在上方插入行',
   goodBusiness: '仓库与客户订单报表',
+  goodMultiBusiness: '仓库入库与商品总数',
 });
-export function refAll(m: ChromeMessages) { return m.badTone + m.badRow + m.goodBusiness; }
+export function refAll(m: ChromeMessages) {
+  return m.badTone + m.badRow + m.goodBusiness + m.goodMultiBusiness;
+}
 `;
   const root = await createFixtureRepo(chrome);
   try {
@@ -92,6 +98,7 @@ export function refAll(m: ChromeMessages) { return m.badTone + m.badRow + m.good
     assert.equal(report.errors.filter((e) => e.rule === 'VI-TONE-XOA').length, 1);
     assert.equal(report.errors.filter((e) => e.rule === 'VI-TERM-HANG').length, 1);
     assert.ok(report.errors.every((e) => !e.message.includes('goodBusiness')));
+    assert.ok(report.errors.every((e) => !e.message.includes('goodMultiBusiness')));
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }

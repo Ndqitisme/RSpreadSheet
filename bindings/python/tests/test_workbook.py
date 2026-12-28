@@ -120,6 +120,23 @@ class WorkbookTests(unittest.TestCase):
                 wb.get_value("Sheet1!INVALID")
             with self.assertRaises(KeyError):
                 _ = wb["NonExistentSheet"]
+            with self.assertRaises(TypeError):
+                _ = wb[True]
+            with self.assertRaises(ValueError):
+                wb["Sheet1"]["A1"] = "before\x00after"
+
+            # Failed write must not poison subsequent read calls or error messages.
+            with self.assertRaises(SpreadsheetError):
+                wb.delete_sheet(0)
+            self.assertIsNone(wb.get_formula("Sheet1!A1"))
+            with self.assertRaisesRegex(SpreadsheetError, "invalid A1 address"):
+                wb.get_value("Sheet1!BAD_CELL_REF")
+
+        # Strict from_xlsx_bytes rejects non-XLSX payloads; from_bytes supports CSV auto-detect.
+        with self.assertRaises(SpreadsheetError):
+            Workbook.from_xlsx_bytes(b"this is not an xlsx file")
+        with Workbook.from_bytes(b"col1,col2\n10,20\n", locale="en-US") as csv_wb:
+            self.assertEqual(csv_wb["Sheet1"]["B2"], 20.0)
 
 
 if __name__ == "__main__":

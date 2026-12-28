@@ -8,6 +8,7 @@ import {
   escapeTsvField,
   formatInputForEngine,
   isCommaDecimalLocale,
+  isZipXlsxMagic,
   loadNodeFs,
   type RawCellSnapshotJson,
   type RawUnsupportedJson,
@@ -47,6 +48,15 @@ export class Spreadsheet {
   }
 
   static async fromXlsx(bytes: Uint8Array, options: LoadXlsxOptions = {}): Promise<Spreadsheet> {
+    if (!isZipXlsxMagic(bytes)) {
+      throw new Error(
+        'Invalid .xlsx buffer: expected OpenXML ZIP signature (PK). Use Spreadsheet.fromBytes() for CSV or auto-detection.',
+      );
+    }
+    return Spreadsheet.fromBytes(bytes, options);
+  }
+
+  static async fromBytes(bytes: Uint8Array, options: LoadXlsxOptions = {}): Promise<Spreadsheet> {
     await initWasm(options.wasm);
     const engine = WorkbookEngine.load_bytes(bytes, options.recalculate ?? false);
     if (options.locale !== undefined) {
@@ -59,7 +69,11 @@ export class Spreadsheet {
     const fs = await loadNodeFs();
     const raw = await fs.readFile(filePath);
     const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
-    return Spreadsheet.fromXlsx(bytes, options);
+    const lower = filePath.toLowerCase();
+    if (lower.endsWith('.xlsx') || lower.endsWith('.xlsm')) {
+      return Spreadsheet.fromXlsx(bytes, options);
+    }
+    return Spreadsheet.fromBytes(bytes, options);
   }
 
   get rawEngine(): WorkbookEngine {

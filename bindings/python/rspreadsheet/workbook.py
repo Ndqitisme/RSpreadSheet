@@ -139,7 +139,29 @@ class Workbook:
         locale: str = "vi-VN",
         recalculate: bool = False,
     ) -> Workbook:
-        """Opens an `.xlsx`, `.xls`, or `.csv` workbook from an in-memory `bytes` buffer."""
+        """Opens a strict OpenXML `.xlsx` / `.xlsm` payload from memory (rejects non-ZIP data)."""
+        return cls._open_memory_bytes(data, locale=locale, recalculate=recalculate, strict_xlsx=True)
+
+    @classmethod
+    def from_bytes(
+        cls,
+        data: bytes,
+        *,
+        locale: str = "vi-VN",
+        recalculate: bool = False,
+    ) -> Workbook:
+        """Auto-detects format (`.xlsx`, `.xls`, or `.csv`) and opens a workbook from memory."""
+        return cls._open_memory_bytes(data, locale=locale, recalculate=recalculate, strict_xlsx=False)
+
+    @classmethod
+    def _open_memory_bytes(
+        cls,
+        data: bytes,
+        *,
+        locale: str,
+        recalculate: bool,
+        strict_xlsx: bool,
+    ) -> Workbook:
         if not isinstance(data, (bytes, bytearray, memoryview)):
             raise TypeError("data must be bytes-like")
         raw = bytes(data)
@@ -148,7 +170,8 @@ class Workbook:
         lib = load_native_library()
         buf = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw)
         locale_bytes = encode_utf8(locale) if locale else None
-        handle = lib.rs_workbook_open_xlsx(buf, len(raw), locale_bytes, int(recalculate))
+        opener = lib.rs_workbook_open_xlsx if strict_xlsx else lib.rs_workbook_open_bytes
+        handle = opener(buf, len(raw), locale_bytes, int(recalculate))
         if not handle:
             raise SpreadsheetError(last_error_message(lib, None))
         return cls(locale=locale, _handle=int(handle), _lib=lib)
@@ -191,6 +214,8 @@ class Workbook:
             lib.rs_workbook_free(handle)
 
     def __getitem__(self, sheet: Union[str, int]) -> Worksheet:
+        if isinstance(sheet, bool) or not isinstance(sheet, (int, str)):
+            raise TypeError(f"Worksheet key must be str or int, got {type(sheet).__name__}")
         names = self.sheet_names
         if isinstance(sheet, int):
             if sheet < 0 or sheet >= len(names):

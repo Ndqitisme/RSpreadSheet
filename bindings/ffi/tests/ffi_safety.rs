@@ -4,12 +4,12 @@ use std::ptr;
 use rspreadsheet_ffi::{
     rs_bytes_free, rs_string_free, rs_workbook_add_sheet, rs_workbook_delete_sheet,
     rs_workbook_errors_json, rs_workbook_free, rs_workbook_get_formatted, rs_workbook_get_formula,
-    rs_workbook_get_value_json, rs_workbook_last_error, rs_workbook_new, rs_workbook_open_xlsx,
-    rs_workbook_recalculate, rs_workbook_rename_sheet, rs_workbook_save_warnings_json,
-    rs_workbook_save_xlsx, rs_workbook_set_bool, rs_workbook_set_formula, rs_workbook_set_number,
-    rs_workbook_set_pause_recalc, rs_workbook_set_range_border, rs_workbook_set_range_style_json,
-    rs_workbook_set_text, rs_workbook_set_value, rs_workbook_sheet_names_json,
-    rs_workbook_summary_json,
+    rs_workbook_get_value_json, rs_workbook_last_error, rs_workbook_new, rs_workbook_open_bytes,
+    rs_workbook_open_xlsx, rs_workbook_recalculate, rs_workbook_rename_sheet,
+    rs_workbook_save_warnings_json, rs_workbook_save_xlsx, rs_workbook_set_bool,
+    rs_workbook_set_formula, rs_workbook_set_number, rs_workbook_set_pause_recalc,
+    rs_workbook_set_range_border, rs_workbook_set_range_style_json, rs_workbook_set_text,
+    rs_workbook_set_value, rs_workbook_sheet_names_json, rs_workbook_summary_json,
 };
 
 fn cstr(s: &str) -> CString {
@@ -62,6 +62,41 @@ fn null_pointers_and_invalid_inputs_are_safe() {
         assert!(!rs_workbook_last_error(wb).is_null());
 
         assert!(rs_workbook_open_xlsx(ptr::null(), 0, ptr::null(), 0).is_null());
+
+        // Oversized length (> isize::MAX) must fail cleanly without creating a slice.
+        let dummy_byte: u8 = 0x50;
+        assert!(rs_workbook_open_xlsx(&dummy_byte, usize::MAX, ptr::null(), 0).is_null());
+        assert!(!rs_workbook_last_error(ptr::null()).is_null());
+        assert!(rs_workbook_open_bytes(&dummy_byte, usize::MAX, ptr::null(), 0).is_null());
+        let mut dummy_mut: u8 = 0;
+        rs_bytes_free(&mut dummy_mut, usize::MAX);
+
+        // Strict open_xlsx rejects plain ASCII / HTML / JSON; open_bytes auto-detects CSV.
+        let not_xlsx = b"this is not an xlsx file";
+        assert!(
+            rs_workbook_open_xlsx(not_xlsx.as_ptr(), not_xlsx.len(), ptr::null(), 0).is_null()
+        );
+        let csv_wb = rs_workbook_open_bytes(not_xlsx.as_ptr(), not_xlsx.len(), ptr::null(), 0);
+        assert!(!csv_wb.is_null());
+        rs_workbook_free(csv_wb);
+
+        // Stale write error must be cleared by subsequent read calls (get_formula & get_value_json).
+        assert_eq!(rs_workbook_delete_sheet(wb, 0), -1);
+        assert!(!rs_workbook_last_error(wb).is_null());
+        assert!(rs_workbook_get_formula(wb, addr.as_ptr()).is_null());
+        assert!(
+            rs_workbook_last_error(wb).is_null(),
+            "successful get_formula returning NULL must clear stale handle error"
+        );
+        let bad_addr = cstr("Sheet1!NOT_A_CELL");
+        assert!(rs_workbook_get_value_json(wb, bad_addr.as_ptr()).is_null());
+        let latest_err = CStr::from_ptr(rs_workbook_last_error(wb))
+            .to_str()
+            .expect("utf-8 error");
+        assert!(
+            latest_err.contains("invalid A1 address"),
+            "expected fresh A1 error, got {latest_err:?}"
+        );
 
         rs_workbook_free(wb);
     }

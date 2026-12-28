@@ -53,6 +53,15 @@ export function decodeRawCellValue(raw: RawCellSnapshotJson): CellValue {
   }
 }
 
+export function isZipXlsxMagic(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < 4 || bytes[0] !== 0x50 || bytes[1] !== 0x4b) {
+    return false;
+  }
+  const b2 = bytes[2];
+  const b3 = bytes[3];
+  return (b2 === 0x03 && b3 === 0x04) || (b2 === 0x05 && b3 === 0x06) || (b2 === 0x07 && b3 === 0x08);
+}
+
 export function isCommaDecimalLocale(locale: string): boolean {
   return locale.trim().toLowerCase().startsWith('vi');
 }

@@ -19,6 +19,7 @@ public sealed class HeadlessWorkbook : IDisposable
     /// <summary>Creates a blank workbook with a single <c>Sheet1</c> worksheet.</summary>
     public static HeadlessWorkbook Create(string locale = "vi-VN")
     {
+        ValidateNoNullChar(locale, nameof(locale));
         IntPtr ptr = NativeMethods.rs_workbook_new(locale);
         if (ptr == IntPtr.Zero)
         {
@@ -31,6 +32,8 @@ public sealed class HeadlessWorkbook : IDisposable
     public static HeadlessWorkbook Open(string filePath, string locale = "vi-VN", bool recalculate = false)
     {
         ArgumentException.ThrowIfNullOrEmpty(filePath);
+        ValidateNoNullChar(filePath, nameof(filePath));
+        ValidateNoNullChar(locale, nameof(locale));
         IntPtr ptr = NativeMethods.rs_workbook_open_file(filePath, locale, recalculate ? 1 : 0);
         if (ptr == IntPtr.Zero)
         {
@@ -39,22 +42,33 @@ public sealed class HeadlessWorkbook : IDisposable
         return new HeadlessWorkbook(new WorkbookSafeHandle(ptr));
     }
 
-    /// <summary>Opens an <c>.xlsx</c>, <c>.xls</c>, or <c>.csv</c> payload from memory.</summary>
+    /// <summary>Opens a strict OpenXML <c>.xlsx</c> / <c>.xlsm</c> payload from memory.</summary>
     public static HeadlessWorkbook FromXlsxBytes(
         ReadOnlySpan<byte> bytes,
         string locale = "vi-VN",
-        bool recalculate = false)
+        bool recalculate = false) => OpenMemoryBytes(bytes, locale, recalculate, strictXlsx: true);
+
+    /// <summary>Auto-detects format (<c>.xlsx</c>, <c>.xls</c>, or <c>.csv</c>) and opens a workbook from memory.</summary>
+    public static HeadlessWorkbook FromBytes(
+        ReadOnlySpan<byte> bytes,
+        string locale = "vi-VN",
+        bool recalculate = false) => OpenMemoryBytes(bytes, locale, recalculate, strictXlsx: false);
+
+    private static HeadlessWorkbook OpenMemoryBytes(
+        ReadOnlySpan<byte> bytes,
+        string locale,
+        bool recalculate,
+        bool strictXlsx)
     {
+        ValidateNoNullChar(locale, nameof(locale));
         if (bytes.IsEmpty)
         {
             throw new SpreadsheetException("Input byte buffer is empty.");
         }
         byte[] buffer = bytes.ToArray();
-        IntPtr ptr = NativeMethods.rs_workbook_open_xlsx(
-            buffer,
-            (nuint)buffer.Length,
-            locale,
-            recalculate ? 1 : 0);
+        IntPtr ptr = strictXlsx
+            ? NativeMethods.rs_workbook_open_xlsx(buffer, (nuint)buffer.Length, locale, recalculate ? 1 : 0)
+            : NativeMethods.rs_workbook_open_bytes(buffer, (nuint)buffer.Length, locale, recalculate ? 1 : 0);
         if (ptr == IntPtr.Zero)
         {
             throw new SpreadsheetException(ReadThreadError());
@@ -76,6 +90,7 @@ public sealed class HeadlessWorkbook : IDisposable
     public int AddSheet(string name)
     {
         ArgumentException.ThrowIfNullOrEmpty(name);
+        ValidateNoNullChar(name, nameof(name));
         return CheckReturnCode(NativeMethods.rs_workbook_add_sheet(RequireHandle(), name));
     }
 
@@ -84,6 +99,7 @@ public sealed class HeadlessWorkbook : IDisposable
     {
         ArgumentOutOfRangeException.ThrowIfNegative(sheetIndex);
         ArgumentException.ThrowIfNullOrEmpty(newName);
+        ValidateNoNullChar(newName, nameof(newName));
         CheckReturnCode(NativeMethods.rs_workbook_rename_sheet(RequireHandle(), (nuint)sheetIndex, newName));
     }
 
@@ -98,6 +114,7 @@ public sealed class HeadlessWorkbook : IDisposable
     public void SetLocale(string locale)
     {
         ArgumentException.ThrowIfNullOrEmpty(locale);
+        ValidateNoNullChar(locale, nameof(locale));
         CheckReturnCode(NativeMethods.rs_workbook_set_locale(RequireHandle(), locale));
     }
 
@@ -106,6 +123,8 @@ public sealed class HeadlessWorkbook : IDisposable
     {
         ArgumentException.ThrowIfNullOrEmpty(address);
         ArgumentNullException.ThrowIfNull(rawInput);
+        ValidateNoNullChar(address, nameof(address));
+        ValidateNoNullChar(rawInput, nameof(rawInput));
         CheckReturnCode(NativeMethods.rs_workbook_set_value(RequireHandle(), address, rawInput));
     }
 
@@ -113,6 +132,7 @@ public sealed class HeadlessWorkbook : IDisposable
     public void SetNumber(string address, double value)
     {
         ArgumentException.ThrowIfNullOrEmpty(address);
+        ValidateNoNullChar(address, nameof(address));
         CheckReturnCode(NativeMethods.rs_workbook_set_number(RequireHandle(), address, value));
     }
 
@@ -121,6 +141,8 @@ public sealed class HeadlessWorkbook : IDisposable
     {
         ArgumentException.ThrowIfNullOrEmpty(address);
         ArgumentNullException.ThrowIfNull(text);
+        ValidateNoNullChar(address, nameof(address));
+        ValidateNoNullChar(text, nameof(text));
         CheckReturnCode(NativeMethods.rs_workbook_set_text(RequireHandle(), address, text));
     }
 
@@ -128,6 +150,7 @@ public sealed class HeadlessWorkbook : IDisposable
     public void SetBool(string address, bool value)
     {
         ArgumentException.ThrowIfNullOrEmpty(address);
+        ValidateNoNullChar(address, nameof(address));
         CheckReturnCode(NativeMethods.rs_workbook_set_bool(RequireHandle(), address, value ? 1 : 0));
     }
 
@@ -135,6 +158,7 @@ public sealed class HeadlessWorkbook : IDisposable
     public void ClearCell(string address)
     {
         ArgumentException.ThrowIfNullOrEmpty(address);
+        ValidateNoNullChar(address, nameof(address));
         CheckReturnCode(NativeMethods.rs_workbook_clear_cell(RequireHandle(), address));
     }
 
@@ -143,6 +167,8 @@ public sealed class HeadlessWorkbook : IDisposable
     {
         ArgumentException.ThrowIfNullOrEmpty(address);
         ArgumentException.ThrowIfNullOrEmpty(formula);
+        ValidateNoNullChar(address, nameof(address));
+        ValidateNoNullChar(formula, nameof(formula));
         CheckReturnCode(NativeMethods.rs_workbook_set_formula(RequireHandle(), address, formula));
     }
 
@@ -150,6 +176,7 @@ public sealed class HeadlessWorkbook : IDisposable
     public CellValue GetValue(string address)
     {
         ArgumentException.ThrowIfNullOrEmpty(address);
+        ValidateNoNullChar(address, nameof(address));
         string json = TakeRequiredString(NativeMethods.rs_workbook_get_value_json(RequireHandle(), address));
         return CellValue.ParseJson(json);
     }
@@ -158,6 +185,7 @@ public sealed class HeadlessWorkbook : IDisposable
     public string GetFormatted(string address)
     {
         ArgumentException.ThrowIfNullOrEmpty(address);
+        ValidateNoNullChar(address, nameof(address));
         return TakeRequiredString(NativeMethods.rs_workbook_get_formatted(RequireHandle(), address));
     }
 
@@ -165,6 +193,7 @@ public sealed class HeadlessWorkbook : IDisposable
     public string? GetFormula(string address)
     {
         ArgumentException.ThrowIfNullOrEmpty(address);
+        ValidateNoNullChar(address, nameof(address));
         WorkbookSafeHandle handle = RequireHandle();
         IntPtr ptr = NativeMethods.rs_workbook_get_formula(handle, address);
         if (ptr == IntPtr.Zero)
@@ -193,18 +222,20 @@ public sealed class HeadlessWorkbook : IDisposable
     {
         ArgumentNullException.ThrowIfNull(action);
         PauseRecalc();
+        bool succeeded = false;
         try
         {
             action(this);
+            succeeded = true;
         }
         finally
         {
-            if (!_disposed)
+            if (!succeeded && !_disposed)
             {
                 _ = NativeMethods.rs_workbook_set_pause_recalc(_handle, 0);
             }
         }
-        return Recalculate();
+        return ResumeRecalc();
     }
 
     /// <summary>Applies a <see cref="StylePatch"/> across A1 <paramref name="rangeAddress"/>.</summary>
@@ -212,7 +243,9 @@ public sealed class HeadlessWorkbook : IDisposable
     {
         ArgumentException.ThrowIfNullOrEmpty(rangeAddress);
         ArgumentNullException.ThrowIfNull(style);
+        ValidateNoNullChar(rangeAddress, nameof(rangeAddress));
         string json = JsonSerializer.Serialize(style);
+        ValidateNoNullChar(json, nameof(style));
         CheckReturnCode(NativeMethods.rs_workbook_set_range_style_json(RequireHandle(), rangeAddress, json));
     }
 
@@ -224,6 +257,11 @@ public sealed class HeadlessWorkbook : IDisposable
         string? colorHex = null)
     {
         ArgumentException.ThrowIfNullOrEmpty(rangeAddress);
+        ValidateNoNullChar(rangeAddress, nameof(rangeAddress));
+        if (colorHex is not null)
+        {
+            ValidateNoNullChar(colorHex, nameof(colorHex));
+        }
         string areaName = area switch
         {
             BorderArea.All => "all",
@@ -254,6 +292,7 @@ public sealed class HeadlessWorkbook : IDisposable
     public void SaveXlsx(string filePath)
     {
         ArgumentException.ThrowIfNullOrEmpty(filePath);
+        ValidateNoNullChar(filePath, nameof(filePath));
         CheckReturnCode(NativeMethods.rs_workbook_save_xlsx_file(RequireHandle(), filePath));
     }
 
@@ -298,6 +337,14 @@ public sealed class HeadlessWorkbook : IDisposable
         {
             _disposed = true;
             _handle.Dispose();
+        }
+    }
+
+    private static void ValidateNoNullChar(string value, string paramName)
+    {
+        if (value.Contains('\0'))
+        {
+            throw new ArgumentException("Embedded NUL character is not permitted.", paramName);
         }
     }
 

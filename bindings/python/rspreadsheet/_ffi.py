@@ -23,6 +23,7 @@ _UINT8_P = ctypes.POINTER(_UINT8)
 _SIGNATURES: tuple[tuple[str, list[Any], Any], ...] = (
     ("rs_workbook_new", [_CHAR_P], _VOID_P),
     ("rs_workbook_open_xlsx", [_VOID_P, _SIZE_T, _CHAR_P, _INT32], _VOID_P),
+    ("rs_workbook_open_bytes", [_VOID_P, _SIZE_T, _CHAR_P, _INT32], _VOID_P),
     ("rs_workbook_open_file", [_CHAR_P, _CHAR_P, _INT32], _VOID_P),
     ("rs_workbook_save_xlsx", [_VOID_P, ctypes.POINTER(_UINT8_P), ctypes.POINTER(_SIZE_T)], _INT32),
     ("rs_workbook_save_xlsx_file", [_VOID_P, _CHAR_P], _INT32),

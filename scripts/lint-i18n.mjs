@@ -15,7 +15,7 @@ const FORBIDDEN_XOA_RE = /(?<![\p{L}\p{N}_])xoá(?![\p{L}\p{N}_])/iu;
 const ROW_HANG_CONTEXT_RE =
   /(?<![\p{L}\p{N}_])(?:chèn|xóa|xoá|ẩn|hiện|cố định|tách|gộp|sao chép|cắt|dán|di chuyển|lọc|sắp xếp|chọn|số|tổng số|theo|từng|mỗi|các|nhiều|chiều cao|độ cao|tiêu đề)\s+hàng(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])hàng\s+(?:trống|đầu|cuối|tiêu đề|trùng|trùng lặp|trên|dưới|kế tiếp|trước|sau|này|đã chọn|ẩn|và cột|\/cột)(?![\p{L}\p{N}_])/iu;
 const BUSINESS_HANG_RE =
-  /(?<![\p{L}\p{N}_])(?:kho|đơn|khách|mặt|mã|tên|cửa|gian|bán|nhập|xuất|giao|nhận|đặt|ngân|nhà|hải|thương|sản phẩm|danh mục)\s+hàng(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])hàng\s+(?:hóa|hoá|tồn|mới|nhập|xuất)(?![\p{L}\p{N}_])/iu;
+  /(?<![\p{L}\p{N}_])(?:kho|đơn|khách|mặt|mã|tên|cửa|gian|bán|nhập|xuất|giao|nhận|đặt|ngân|nhà|hải|thương|sản phẩm|danh mục)\s+hàng(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])hàng\s+(?:hóa|hoá|tồn|mới|nhập|xuất)(?![\p{L}\p{N}_])/giu;
 
 function skipString(src, start) {
   const quote = src[start];

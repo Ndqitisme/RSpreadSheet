@@ -111,10 +111,46 @@ public sealed class HeadlessWorkbookTests
         Assert.Contains("\"total_error_cells\":1", wb.GetSummaryJson());
 
         Assert.Throws<SpreadsheetException>(() => wb.DeleteSheet(0));
+        Assert.Null(wb.GetFormula("Sheet1!A2"));
+        SpreadsheetException badAddrEx = Assert.Throws<SpreadsheetException>(() => wb.GetValue("Sheet1!BAD_ADDR"));
+        Assert.Contains("invalid A1 address", badAddrEx.Message);
+
+        Assert.Throws<ArgumentException>(() => wb.SetText("Sheet1!A2", "abc\0def"));
         Assert.Throws<SpreadsheetException>(() => HeadlessWorkbook.Create("bad-locale"));
+        Assert.Throws<SpreadsheetException>(() => HeadlessWorkbook.FromXlsxBytes("this is not an xlsx file"u8));
+
+        using (HeadlessWorkbook csvWb = HeadlessWorkbook.FromBytes("k,v\nA,42\n"u8, "en-US"))
+        {
+            Assert.Equal(42.0, csvWb.GetValue("Sheet1!B2").NumberValue);
+        }
 
         wb.Dispose();
         wb.Dispose();
         Assert.Throws<ObjectDisposedException>(() => _ = wb.SheetNames);
+    }
+
+    [Fact]
+    public void WithPausedRecalcEvaluatesOnceAndResumesAfterException()
+    {
+        using HeadlessWorkbook wb = HeadlessWorkbook.Create("en-US");
+        int evaluated = wb.WithPausedRecalc(w =>
+        {
+            w.SetNumber("Sheet1!A1", 10);
+            w.SetNumber("Sheet1!A2", 20);
+            w.SetFormula("Sheet1!A3", "=SUM(A1:A2)");
+        });
+        Assert.Equal(1, evaluated);
+        Assert.Equal(30.0, wb.GetValue("Sheet1!A3").NumberValue);
+
+        Assert.Throws<InvalidOperationException>(() =>
+            wb.WithPausedRecalc(w =>
+            {
+                w.SetNumber("Sheet1!A1", 50);
+                throw new InvalidOperationException("abort batch");
+            }));
+
+        Assert.Equal(70.0, wb.GetValue("Sheet1!A3").NumberValue);
+        wb.SetNumber("Sheet1!A2", 30);
+        Assert.Equal(80.0, wb.GetValue("Sheet1!A3").NumberValue);
     }
 }

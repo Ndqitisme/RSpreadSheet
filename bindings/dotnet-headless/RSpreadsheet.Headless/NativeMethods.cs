@@ -23,6 +23,13 @@ internal static class NativeMethods
         int recalculate);
 
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern IntPtr rs_workbook_open_bytes(
+        byte[] bytes,
+        nuint len,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string? locale,
+        int recalculate);
+
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
     internal static extern IntPtr rs_workbook_open_file(
         [MarshalAs(UnmanagedType.LPUTF8Str)] string path,
         [MarshalAs(UnmanagedType.LPUTF8Str)] string? locale,

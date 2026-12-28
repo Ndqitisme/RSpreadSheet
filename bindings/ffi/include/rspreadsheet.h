@@ -23,6 +23,11 @@ RsWorkbook* rs_workbook_open_xlsx(
     size_t len,
     const char* locale,
     int32_t recalculate);
+RsWorkbook* rs_workbook_open_bytes(
+    const uint8_t* bytes,
+    size_t len,
+    const char* locale,
+    int32_t recalculate);
 RsWorkbook* rs_workbook_open_file(
     const char* path,
     const char* locale,

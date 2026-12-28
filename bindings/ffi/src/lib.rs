@@ -21,7 +21,7 @@ use crate::style::{parse_border_area, parse_border_edge, parse_style_patch_json}
 /// Opaque handle representing a live headless spreadsheet session across the C-ABI boundary.
 pub struct RsWorkbook {
     inner: Spreadsheet,
-    last_error: Option<CString>,
+    last_error: RefCell<Option<CString>>,
 }
 
 thread_local! {
@@ -43,14 +43,18 @@ fn sanitize_cstring(msg: &str) -> CString {
 
 fn set_thread_error(msg: &str) {
     let cs = sanitize_cstring(msg);
-    THREAD_LAST_ERROR.with(|slot| {
-        *slot.borrow_mut() = Some(cs);
+    let _ = THREAD_LAST_ERROR.try_with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            *guard = Some(cs);
+        }
     });
 }
 
 fn clear_thread_error() {
-    THREAD_LAST_ERROR.with(|slot| {
-        *slot.borrow_mut() = None;
+    let _ = THREAD_LAST_ERROR.try_with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            *guard = None;
+        }
     });
 }
 
@@ -58,20 +62,26 @@ impl RsWorkbook {
     fn new(inner: Spreadsheet) -> Self {
         Self {
             inner,
-            last_error: None,
+            last_error: RefCell::new(None),
         }
     }
 
-    fn set_error(&mut self, msg: &str) {
+    fn set_error(&self, msg: &str) {
         let cs = sanitize_cstring(msg);
-        self.last_error = Some(cs.clone());
-        THREAD_LAST_ERROR.with(|slot| {
-            *slot.borrow_mut() = Some(cs);
+        if let Ok(mut guard) = self.last_error.try_borrow_mut() {
+            *guard = Some(cs.clone());
+        }
+        let _ = THREAD_LAST_ERROR.try_with(|slot| {
+            if let Ok(mut guard) = slot.try_borrow_mut() {
+                *guard = Some(cs);
+            }
         });
     }
 
-    fn clear_error(&mut self) {
-        self.last_error = None;
+    fn clear_error(&self) {
+        if let Ok(mut guard) = self.last_error.try_borrow_mut() {
+            *guard = None;
+        }
         clear_thread_error();
     }
 }
@@ -172,19 +182,44 @@ where
         set_thread_error("null RsWorkbook handle");
         return ptr::null_mut();
     }
-    clear_thread_error();
     // SAFETY: `wb` was checked non-null and points to a valid live `RsWorkbook` handle.
     let handle = unsafe { &*wb };
+    handle.clear_error();
     match catch_unwind(AssertUnwindSafe(|| f(handle))) {
         Ok(Ok(Some(text))) => into_owned_c_string(&text),
         Ok(Ok(None)) => ptr::null_mut(),
         Ok(Err(msg)) => {
-            set_thread_error(&msg);
+            handle.set_error(&msg);
             ptr::null_mut()
         }
         Err(_) => {
-            set_thread_error("internal panic caught at FFI boundary");
+            handle.set_error("internal panic caught at FFI boundary");
             ptr::null_mut()
+        }
+    }
+}
+
+/// Helper executing a read-only workbook operation returning an `i32` status code (`0` / `-1`).
+fn with_wb_ref_i32<F>(wb: *const RsWorkbook, f: F) -> i32
+where
+    F: FnOnce(&RsWorkbook) -> Result<i32, String>,
+{
+    if wb.is_null() {
+        set_thread_error("null RsWorkbook handle");
+        return -1;
+    }
+    // SAFETY: `wb` was checked non-null and points to a valid live `RsWorkbook` handle.
+    let handle = unsafe { &*wb };
+    handle.clear_error();
+    match catch_unwind(AssertUnwindSafe(|| f(handle))) {
+        Ok(Ok(code)) => code,
+        Ok(Err(msg)) => {
+            handle.set_error(&msg);
+            -1
+        }
+        Err(_) => {
+            handle.set_error("internal panic caught at FFI boundary");
+            -1
         }
     }
 }
@@ -217,7 +252,7 @@ pub unsafe extern "C" fn rs_workbook_new(locale: *const c_char) -> *mut RsWorkbo
     }
 }
 
-/// Opens a workbook from `.xlsx`, `.xls`, or `.csv` bytes in memory.
+/// Opens a strict OpenXML `.xlsx` / `.xlsm` byte buffer in memory (rejects non-ZIP / CSV payloads).
 ///
 /// Pass `locale = NULL` for default `"vi-VN"` and `recalculate = 0` to keep Excel cached values
 /// (`!= 0` recalculates all formulas on load). Returns `NULL` on failure.
@@ -237,8 +272,51 @@ pub unsafe extern "C" fn rs_workbook_open_xlsx(
         if bytes.is_null() || len == 0 {
             return Err("empty or null byte buffer".to_string());
         }
+        if len > (isize::MAX as usize) {
+            return Err(format!("byte buffer length {len} exceeds isize::MAX"));
+        }
         let loc = parse_locale_opt(locale)?;
-        // SAFETY: `bytes` is non-null and caller guarantees `len` readable bytes for this FFI call.
+        // SAFETY: `bytes` is non-null, `0 < len <= isize::MAX`, and caller guarantees `len` readable bytes.
+        let data = unsafe { slice::from_raw_parts(bytes, len) };
+        let opts = OpenOptions::with_locale(loc).with_recalculate_on_load(recalculate != 0);
+        let sheet = Spreadsheet::from_xlsx_bytes_with_options(data, &opts)
+            .map_err(|err| err.to_string())?;
+        Ok::<RsWorkbook, String>(RsWorkbook::new(sheet))
+    })) {
+        Ok(Ok(wb)) => Box::into_raw(Box::new(wb)),
+        Ok(Err(msg)) => {
+            set_thread_error(&msg);
+            ptr::null_mut()
+        }
+        Err(_) => {
+            set_thread_error("internal panic caught in rs_workbook_open_xlsx");
+            ptr::null_mut()
+        }
+    }
+}
+
+/// Auto-detects format (`.xlsx`, `.xls`, or `.csv`) by magic bytes and opens a buffer in memory.
+///
+/// # Safety
+/// `bytes` must be valid for `len` readable bytes when non-null; `locale`, when non-null, must
+/// point to a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rs_workbook_open_bytes(
+    bytes: *const u8,
+    len: usize,
+    locale: *const c_char,
+    recalculate: i32,
+) -> *mut RsWorkbook {
+    clear_thread_error();
+    match catch_unwind(AssertUnwindSafe(|| {
+        if bytes.is_null() || len == 0 {
+            return Err("empty or null byte buffer".to_string());
+        }
+        if len > (isize::MAX as usize) {
+            return Err(format!("byte buffer length {len} exceeds isize::MAX"));
+        }
+        let loc = parse_locale_opt(locale)?;
+        // SAFETY: `bytes` is non-null, `0 < len <= isize::MAX`, and caller guarantees `len` readable bytes.
         let data = unsafe { slice::from_raw_parts(bytes, len) };
         let opts = OpenOptions::with_locale(loc).with_recalculate_on_load(recalculate != 0);
         let sheet = Spreadsheet::open_bytes(data, &opts).map_err(|err| err.to_string())?;
@@ -250,7 +328,7 @@ pub unsafe extern "C" fn rs_workbook_open_xlsx(
             ptr::null_mut()
         }
         Err(_) => {
-            set_thread_error("internal panic caught in rs_workbook_open_xlsx");
+            set_thread_error("internal panic caught in rs_workbook_open_bytes");
             ptr::null_mut()
         }
     }
@@ -300,27 +378,11 @@ pub unsafe extern "C" fn rs_workbook_save_xlsx(
     out_ptr: *mut *mut u8,
     out_len: *mut usize,
 ) -> i32 {
-    if wb.is_null() {
-        set_thread_error("null RsWorkbook handle");
-        return -1;
-    }
-    clear_thread_error();
-    // SAFETY: `wb` was checked non-null and points to a valid live `RsWorkbook` handle.
-    let handle = unsafe { &*wb };
-    match catch_unwind(AssertUnwindSafe(|| {
+    with_wb_ref_i32(wb, |handle| {
         let bytes = handle.inner.to_xlsx_bytes().map_err(|err| err.to_string())?;
-        write_owned_bytes(bytes, out_ptr, out_len)
-    })) {
-        Ok(Ok(())) => 0,
-        Ok(Err(msg)) => {
-            set_thread_error(&msg);
-            -1
-        }
-        Err(_) => {
-            set_thread_error("internal panic caught in rs_workbook_save_xlsx");
-            -1
-        }
-    }
+        write_owned_bytes(bytes, out_ptr, out_len)?;
+        Ok(0)
+    })
 }
 
 /// Saves the workbook directly to an `.xlsx` file at UTF-8 `path`. Returns `0` on success, `-1` on error.
@@ -329,30 +391,14 @@ pub unsafe extern "C" fn rs_workbook_save_xlsx(
 /// `wb` must be a live workbook handle and `path` a valid NUL-terminated UTF-8 C string when non-null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rs_workbook_save_xlsx_file(wb: *const RsWorkbook, path: *const c_char) -> i32 {
-    if wb.is_null() {
-        set_thread_error("null RsWorkbook handle");
-        return -1;
-    }
-    clear_thread_error();
-    // SAFETY: `wb` was checked non-null and points to a valid live `RsWorkbook` handle.
-    let handle = unsafe { &*wb };
-    match catch_unwind(AssertUnwindSafe(|| {
+    with_wb_ref_i32(wb, |handle| {
         let path_str = read_required_cstr(path, "path")?;
         handle
             .inner
             .save_xlsx(path_str)
-            .map_err(|err| err.to_string())
-    })) {
-        Ok(Ok(())) => 0,
-        Ok(Err(msg)) => {
-            set_thread_error(&msg);
-            -1
-        }
-        Err(_) => {
-            set_thread_error("internal panic caught in rs_workbook_save_xlsx_file");
-            -1
-        }
-    }
+            .map_err(|err| err.to_string())?;
+        Ok(0)
+    })
 }
 
 /// Exports worksheet `sheet_index` to RFC 4180 CSV/TSV bytes.
@@ -369,30 +415,14 @@ pub unsafe extern "C" fn rs_workbook_save_csv(
     out_ptr: *mut *mut u8,
     out_len: *mut usize,
 ) -> i32 {
-    if wb.is_null() {
-        set_thread_error("null RsWorkbook handle");
-        return -1;
-    }
-    clear_thread_error();
-    // SAFETY: `wb` was checked non-null and points to a valid live `RsWorkbook` handle.
-    let handle = unsafe { &*wb };
-    match catch_unwind(AssertUnwindSafe(|| {
+    with_wb_ref_i32(wb, |handle| {
         let bytes = handle
             .inner
             .to_csv_bytes(sheet_index, delimiter, utf8_bom != 0)
             .map_err(|err| err.to_string())?;
-        write_owned_bytes(bytes, out_ptr, out_len)
-    })) {
-        Ok(Ok(())) => 0,
-        Ok(Err(msg)) => {
-            set_thread_error(&msg);
-            -1
-        }
-        Err(_) => {
-            set_thread_error("internal panic caught in rs_workbook_save_csv");
-            -1
-        }
-    }
+        write_owned_bytes(bytes, out_ptr, out_len)?;
+        Ok(0)
+    })
 }
 
 // =============================================================================
@@ -789,7 +819,7 @@ pub unsafe extern "C" fn rs_workbook_summary_json(wb: *const RsWorkbook) -> *mut
 // =============================================================================
 
 /// Returns a borrowed UTF-8 error message from the last failed call on `wb` (or on the current
-/// thread when `wb` is `NULL` or has no handle-scoped error), or `NULL` if no error occurred.
+/// thread when `wb` is `NULL`), or `NULL` if the most recent call succeeded.
 ///
 /// The returned pointer is borrowed and remains valid until the next FFI call on `wb` or the
 /// current thread; do NOT pass it to `rs_string_free`.
@@ -798,17 +828,27 @@ pub unsafe extern "C" fn rs_workbook_summary_json(wb: *const RsWorkbook) -> *mut
 /// `wb`, when non-null, must point to a valid live `RsWorkbook` handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rs_workbook_last_error(wb: *const RsWorkbook) -> *const c_char {
-    if !wb.is_null() {
-        // SAFETY: `wb` was checked non-null and points to a valid live `RsWorkbook` handle.
-        let handle = unsafe { &*wb };
-        if let Some(ref cs) = handle.last_error {
-            return cs.as_ptr();
+    catch_unwind(AssertUnwindSafe(|| {
+        if !wb.is_null() {
+            // SAFETY: `wb` was checked non-null and points to a valid live `RsWorkbook` handle.
+            let handle = unsafe { &*wb };
+            return handle
+                .last_error
+                .try_borrow()
+                .ok()
+                .and_then(|guard| guard.as_ref().map(|cs| cs.as_ptr()))
+                .unwrap_or(ptr::null());
         }
-    }
-    THREAD_LAST_ERROR.with(|slot| match slot.borrow().as_ref() {
-        Some(cs) => cs.as_ptr(),
-        None => ptr::null(),
-    })
+        THREAD_LAST_ERROR
+            .try_with(|slot| {
+                slot.try_borrow()
+                    .ok()
+                    .and_then(|guard| guard.as_ref().map(|cs| cs.as_ptr()))
+                    .unwrap_or(ptr::null())
+            })
+            .unwrap_or(ptr::null())
+    }))
+    .unwrap_or(ptr::null())
 }
 
 /// Frees an owned string previously returned by `rs_workbook_*`. Passing `NULL` is a safe no-op.
@@ -821,29 +861,33 @@ pub unsafe extern "C" fn rs_string_free(ptr: *mut c_char) {
     if ptr.is_null() {
         return;
     }
-    // SAFETY: `ptr` was created via `CString::into_raw` by this library and is freed at most once.
-    unsafe {
-        drop(CString::from_raw(ptr));
-    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `ptr` was created via `CString::into_raw` by this library and is freed at most once.
+        unsafe {
+            drop(CString::from_raw(ptr));
+        }
+    }));
 }
 
 /// Frees an owned byte buffer previously returned by `rs_workbook_save_xlsx` or `rs_workbook_save_csv`.
-/// Passing `NULL` or `len == 0` is a safe no-op.
+/// Passing `NULL`, `len == 0`, or `len > isize::MAX` is a safe no-op.
 ///
 /// # Safety
-/// `(ptr, len)`, when `ptr` is non-null and `len > 0`, must have been returned by
+/// `(ptr, len)`, when `ptr` is non-null and `0 < len <= isize::MAX`, must have been returned by
 /// `rs_workbook_save_xlsx` or `rs_workbook_save_csv` and must not be freed more than once.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rs_bytes_free(ptr: *mut u8, len: usize) {
-    if ptr.is_null() || len == 0 {
+    if ptr.is_null() || len == 0 || len > (isize::MAX as usize) {
         return;
     }
-    // SAFETY: `ptr` and `len` originate from `Box<[u8]>::into_raw` in `write_owned_bytes` (so
-    // allocation capacity equals `len`) and are freed at most once.
-    unsafe {
-        let slice_ptr = ptr::slice_from_raw_parts_mut(ptr, len);
-        drop(Box::from_raw(slice_ptr));
-    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `ptr` and `len` originate from `Box<[u8]>::into_raw` in `write_owned_bytes` (so
+        // allocation capacity equals `len <= isize::MAX`) and are freed at most once.
+        unsafe {
+            let slice_ptr = ptr::slice_from_raw_parts_mut(ptr, len);
+            drop(Box::from_raw(slice_ptr));
+        }
+    }));
 }
 
 /// Destroys a workbook handle created by `rs_workbook_new` or `rs_workbook_open_*`.
@@ -857,8 +901,10 @@ pub unsafe extern "C" fn rs_workbook_free(wb: *mut RsWorkbook) {
     if wb.is_null() {
         return;
     }
-    // SAFETY: `wb` was allocated with `Box::into_raw(Box::new(RsWorkbook))` and is freed at most once.
-    unsafe {
-        drop(Box::from_raw(wb));
-    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `wb` was allocated with `Box::into_raw(Box::new(RsWorkbook))` and is freed at most once.
+        unsafe {
+            drop(Box::from_raw(wb));
+        }
+    }));
 }

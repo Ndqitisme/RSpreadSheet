@@ -70,7 +70,9 @@ def qualify_address(sheet_name: str, target: str) -> str:
 
 
 def encode_utf8(text: str) -> bytes:
-    """Encodes a Python string to UTF-8 bytes for C-ABI calls."""
+    """Encodes a Python string to UTF-8 bytes for C-ABI calls, rejecting embedded NUL bytes."""
+    if "\x00" in text:
+        raise ValueError("Embedded NUL byte is not allowed in spreadsheet text arguments")
     return text.encode("utf-8")
 
 
