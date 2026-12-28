@@ -397,6 +397,12 @@ pub struct EvalSession<'a> {
     pub(crate) track_uneval_reads: bool,
     pub(crate) empty_env: LexicalEnv,
     pub(crate) read_formulas: RefCell<ReadFormulaTracker>,
+    /// Set to `true` whenever evaluating this cell hits a missing external workbook sheet,
+    /// uncached external cell/range, or unresolved external defined name.
+    pub(crate) external_cache_miss: std::cell::Cell<bool>,
+    /// Set to `true` whenever evaluating this cell encounters a local `<definedName>` whose
+    /// `refersTo` formula is unparseable (e.g. `Bang1[Gia]`), so pre-existing cached `<v>` is preserved.
+    pub(crate) unparseable_dep_miss: std::cell::Cell<bool>,
     /// Reusable value stacks for nested `eval_expr` invocations (avoids per-eval `Vec` churn).
     pub(crate) vm_vals_pool: Vec<Vec<EvalValue>>,
 }
@@ -1380,9 +1386,11 @@ impl<'a> EvalSession<'a> {
                     if res.resolve_sheet(name).is_some() {
                         Some(SheetTarget::External(name.clone()))
                     } else {
+                        self.external_cache_miss.set(true);
                         None
                     }
                 } else {
+                    self.external_cache_miss.set(true);
                     None
                 }
             }
@@ -1839,9 +1847,6 @@ impl<'a> EvalSession<'a> {
                     row_witness,
                     col_witness,
                 );
-            }
-            ExprAst::ExternalName { .. } => {
-                return EvalValue::error(CellError::Ref);
             }
             _ => {}
         }
@@ -2519,7 +2524,35 @@ impl<'a> EvalSession<'a> {
                         );
                         vm.vals.push(v);
                     }
-                    ExprAst::ExternalName { .. } => {
+                    ExprAst::ExternalName {
+                        sheet: ext_sheet,
+                        name,
+                    } => {
+                        let resolved = match (ext_sheet, self.resolver) {
+                            (BoundSheet::External(raw), Some(res)) => {
+                                res.resolve_external_defined_name(raw, name).map(|f| (raw, f))
+                            }
+                            _ => None,
+                        };
+                        if let Some((raw, refers_to)) = resolved {
+                            let cache_key = format!("\x1fEXT:{raw}!{name}");
+                            if let Some(parsed) =
+                                self.cached_defined_name_ast(sheet, &cache_key, &refers_to)
+                            {
+                                if self.depth >= MAX_EVAL_DEPTH {
+                                    vm.vals.push(EvalValue::error(CellError::Calc));
+                                    continue;
+                                }
+                                self.depth += 1;
+                                vm.tasks.push(VmTask::PopDepth);
+                                return VmStep::EvalDeferred(Box::new(DeferredAstCall {
+                                    sheet,
+                                    ast: parsed,
+                                    env: Arc::clone(&self.empty_env),
+                                }));
+                            }
+                        }
+                        self.external_cache_miss.set(true);
                         vm.vals.push(EvalValue::error(CellError::Ref));
                     }
                     ExprAst::NameRef(name) => {
@@ -2548,6 +2581,7 @@ impl<'a> EvalSession<'a> {
                                         env: Arc::clone(&self.empty_env),
                                     }));
                                 }
+                                self.unparseable_dep_miss.set(true);
                                 vm.vals.push(EvalValue::error(CellError::Name));
                                 continue;
                             }
@@ -3670,6 +3704,15 @@ impl<'a> EvalSession<'a> {
             return EvalValue::error(CellError::Ref);
         };
 
+        if matches!(sheet, BoundSheet::External(_)) {
+            if let (SheetTarget::External(ref ext_name), Some(res)) = (&target, self.resolver) {
+                if !res.has_cached_cell(ext_name, vr, vc) {
+                    self.external_cache_miss.set(true);
+                    return EvalValue::error(CellError::Ref);
+                }
+            }
+        }
+
         if spill_range {
             if let SheetTarget::Local(sid) = target {
                 if let Some((rid, cid)) = st.cell_ids_at(vr, vc) {
@@ -3750,6 +3793,14 @@ impl<'a> EvalSession<'a> {
                 return EvalValue::error(CellError::Ref);
             };
             let rect = VisualRect::normalized(0, vc1, EXCEL_MAX_ROWS - 1, vc2);
+            if matches!(sheet, BoundSheet::External(_)) {
+                if let (SheetTarget::External(ref ext_name), Some(res)) = (&target, self.resolver) {
+                    if !res.has_cached_range(ext_name, rect, true, false) {
+                        self.external_cache_miss.set(true);
+                        return EvalValue::error(CellError::Ref);
+                    }
+                }
+            }
             return EvalValue::Reference(ResolvedRef::single(target, rect, true, false));
         }
 
@@ -3760,6 +3811,14 @@ impl<'a> EvalSession<'a> {
                 return EvalValue::error(CellError::Ref);
             };
             let rect = VisualRect::normalized(vr1, 0, vr2, EXCEL_MAX_COLS - 1);
+            if matches!(sheet, BoundSheet::External(_)) {
+                if let (SheetTarget::External(ref ext_name), Some(res)) = (&target, self.resolver) {
+                    if !res.has_cached_range(ext_name, rect, false, true) {
+                        self.external_cache_miss.set(true);
+                        return EvalValue::error(CellError::Ref);
+                    }
+                }
+            }
             return EvalValue::Reference(ResolvedRef::single(target, rect, false, true));
         }
 
@@ -3770,6 +3829,14 @@ impl<'a> EvalSession<'a> {
             return EvalValue::error(CellError::Ref);
         };
         let rect = VisualRect::normalized(vr1, vc1, vr2, vc2);
+        if matches!(sheet, BoundSheet::External(_)) {
+            if let (SheetTarget::External(ref ext_name), Some(res)) = (&target, self.resolver) {
+                if !res.has_cached_range(ext_name, rect, false, false) {
+                    self.external_cache_miss.set(true);
+                    return EvalValue::error(CellError::Ref);
+                }
+            }
+        }
         EvalValue::Reference(ResolvedRef::single(target, rect, false, false))
     }
 

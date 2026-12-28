@@ -7,12 +7,14 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use rspreadsheet_locale::{excel_float_cmp, excel_float_eq, NumberCulture};
+use rspreadsheet_locale::{
+    excel_float_cmp, excel_float_eq, gregorian_days_in_month, ymd_to_serial, NumberCulture,
+};
 use rspreadsheet_model::{
     excel_names_eq_ignore_case, format_a1, parse_a1_cell, resolve_stable_range, rule_base_cell,
     unquote_sheet_name, CellBorders, CellValue, CfValueObject, ComparisonOperator,
     ConditionalFormatKind, ConditionalFormatRule, DxfStyle, IconSetKind, SheetId, SheetStore,
-    VisualRect, Workbook,
+    TimePeriod, VisualRect, Workbook,
 };
 
 use crate::ink_map::{pack_argb, unpack_argb};
@@ -367,6 +369,8 @@ fn rules_are_cross_sheet_or_volatile(wb: &Workbook, rules: &[PreparedCfRule]) ->
 pub struct RuleContext<'a> {
     pub formulas: &'a dyn RuleFormulas,
     pub cache: &'a RuleCache,
+    pub clock_unix_ms: Option<f64>,
+    pub tz_offset_minutes: i32,
 }
 
 /// A value that is the same for every cell of a rule, or a formula to evaluate at each.
@@ -406,6 +410,12 @@ enum PreparedRuleKind {
     },
     Formula {
         formula: String,
+        dxf: DxfStyle,
+    },
+    /// Closed integer Excel serial day window `[min_day, max_day]` for [`ConditionalFormatKind::TimePeriod`].
+    TimePeriod {
+        min_day: i64,
+        max_day: i64,
         dxf: DxfStyle,
     },
     Duplicates {
@@ -490,7 +500,13 @@ impl<'a> SheetConditionalLookEvaluator<'a> {
                 if let Some(existing) = prepared.get(&sheet.id) {
                     Rc::clone(existing)
                 } else {
-                    let built = prepare_rules(wb, sheet, Some(context.formulas));
+                    let built = prepare_rules(
+                        wb,
+                        sheet,
+                        Some(context.formulas),
+                        context.clock_unix_ms,
+                        context.tz_offset_minutes,
+                    );
                     let has_names = !wb.defined_names.is_empty();
                     let is_cv = rules_are_cross_sheet_or_volatile(wb, &built)
                         || sheet.conditional_formats.iter().any(|r| match &r.kind {
@@ -530,7 +546,7 @@ impl<'a> SheetConditionalLookEvaluator<'a> {
                     rc
                 }
             }
-            None => Rc::new(prepare_rules(wb, sheet, None)),
+            None => Rc::new(prepare_rules(wb, sheet, None, None, 0)),
         };
         Self {
             wb,
@@ -577,6 +593,20 @@ impl<'a> SheetConditionalLookEvaluator<'a> {
             }
             PreparedRuleKind::Formula { formula, dxf } => {
                 (self.formula_value(index, 0, formula, at).is_true(), dxf)
+            }
+            PreparedRuleKind::TimePeriod {
+                min_day,
+                max_day,
+                dxf,
+            } => {
+                let matches = match *cell {
+                    CellValue::Number(n) if n.is_finite() && (0.0..=2_958_466.0).contains(&n) => {
+                        let day = n.floor() as i64;
+                        (*min_day..=*max_day).contains(&day)
+                    }
+                    _ => false,
+                };
+                (matches, dxf)
             }
             PreparedRuleKind::Duplicates {
                 repeated,
@@ -665,6 +695,8 @@ fn prepare_rules(
     wb: &Workbook,
     sheet: &SheetStore,
     formulas: Option<&dyn RuleFormulas>,
+    clock_unix_ms: Option<f64>,
+    tz_offset_minutes: i32,
 ) -> Vec<PreparedCfRule> {
     // The lowest OpenXML priority wins; tie-break deterministically by RuleId across CRDT peers.
     let mut ordered: Vec<&ConditionalFormatRule> = sheet.conditional_formats.iter().collect();
@@ -684,6 +716,8 @@ fn prepare_rules(
                 rects: &rects,
                 base,
                 formulas,
+                clock_unix_ms,
+                tz_offset_minutes,
             };
             let kind = prepare_rule_kind(&source, &rule.kind)?;
             Some(PreparedCfRule {
@@ -713,6 +747,8 @@ struct RuleSource<'a> {
     rects: &'a [VisualRect],
     base: (u32, u32),
     formulas: Option<&'a dyn RuleFormulas>,
+    clock_unix_ms: Option<f64>,
+    tz_offset_minutes: i32,
 }
 
 impl RuleSource<'_> {
@@ -875,11 +911,23 @@ fn prepare_rule_kind(
             op2: formula2.as_deref().map(|f2| source.operand(f2)),
             dxf: style.clone(),
         }),
+        ConditionalFormatKind::TimePeriod { period, style } => {
+            let (min_day, max_day) = prepare_time_period_bounds(
+                *period,
+                source.wb.date_system_1904,
+                source.clock_unix_ms,
+                source.tz_offset_minutes,
+            )?;
+            Some(PreparedRuleKind::TimePeriod {
+                min_day,
+                max_day,
+                dxf: style.clone(),
+            })
+        }
         ConditionalFormatKind::Formula { style, .. }
         | ConditionalFormatKind::Text { style, .. }
         | ConditionalFormatKind::Blanks { style, .. }
-        | ConditionalFormatKind::Errors { style, .. }
-        | ConditionalFormatKind::TimePeriod { style, .. } => {
+        | ConditionalFormatKind::Errors { style, .. } => {
             source.formulas?;
             let (row, col) = source.base;
             Some(PreparedRuleKind::Formula {
@@ -1046,6 +1094,96 @@ fn prepare_rule_kind(
                 reverse: *reverse,
                 show_value: *show_value,
             })
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn default_platform_unix_ms() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64() * 1000.0)
+        .unwrap_or(1_798_156_800_000.0)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn default_platform_unix_ms() -> f64 {
+    1_798_156_800_000.0
+}
+
+const fn civil_from_unix_days(days_since_unix: i64) -> (i32, u32, u32) {
+    let z = days_since_unix + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year as i32, m as u32, d as u32)
+}
+
+fn month_day_span(year: i32, month: u32, date1904: bool) -> Option<(i64, i64)> {
+    let min_day = ymd_to_serial(year, month, 1, date1904)? as i64;
+    let last_dom = if !date1904 && year == 1900 && month == 2 {
+        29
+    } else {
+        gregorian_days_in_month(year, month)?
+    };
+    let max_day = ymd_to_serial(year, month, last_dom, date1904)? as i64;
+    Some((min_day, max_day))
+}
+
+fn prepare_time_period_bounds(
+    period: TimePeriod,
+    date1904: bool,
+    clock_unix_ms: Option<f64>,
+    tz_offset_minutes: i32,
+) -> Option<(i64, i64)> {
+    let unix_ms = match clock_unix_ms {
+        Some(ms) if ms.is_finite() => ms,
+        _ => default_platform_unix_ms(),
+    };
+    let local_ms = unix_ms + (tz_offset_minutes as f64) * 60_000.0;
+    if !local_ms.is_finite() {
+        return None;
+    }
+    let total_secs = (local_ms / 1000.0).floor() as i64;
+    let days_since_1970 = total_secs.div_euclid(86_400);
+    let (today_y, today_m, today_d) = civil_from_unix_days(days_since_1970);
+    let today_serial = ymd_to_serial(today_y, today_m, today_d, date1904)? as i64;
+    let weekday_sun0 = if !date1904 {
+        (today_serial - 1).rem_euclid(7)
+    } else {
+        (today_serial + 5).rem_euclid(7)
+    };
+    let week_start = today_serial - weekday_sun0;
+    match period {
+        TimePeriod::Yesterday => Some((today_serial - 1, today_serial - 1)),
+        TimePeriod::Today => Some((today_serial, today_serial)),
+        TimePeriod::Tomorrow => Some((today_serial + 1, today_serial + 1)),
+        TimePeriod::Last7Days => Some((today_serial - 6, today_serial)),
+        TimePeriod::ThisWeek => Some((week_start, week_start + 6)),
+        TimePeriod::LastWeek => Some((week_start - 7, week_start - 1)),
+        TimePeriod::NextWeek => Some((week_start + 7, week_start + 13)),
+        TimePeriod::ThisMonth => month_day_span(today_y, today_m, date1904),
+        TimePeriod::LastMonth => {
+            let (y, m) = if today_m == 1 {
+                (today_y - 1, 12)
+            } else {
+                (today_y, today_m - 1)
+            };
+            month_day_span(y, m, date1904)
+        }
+        TimePeriod::NextMonth => {
+            let (y, m) = if today_m == 12 {
+                (today_y + 1, 1)
+            } else {
+                (today_y, today_m + 1)
+            };
+            month_day_span(y, m, date1904)
         }
     }
 }
@@ -1533,6 +1671,8 @@ mod rule_cache_tests {
         let ctx = RuleContext {
             formulas: &formulas,
             cache: &cache,
+            clock_unix_ms: None,
+            tz_offset_minutes: 0,
         };
         let _ = SheetConditionalLookEvaluator::new(&wb, wb.sheet(s0).unwrap(), Some(ctx));
         let _ = SheetConditionalLookEvaluator::new(&wb, wb.sheet(s1).unwrap(), Some(ctx));

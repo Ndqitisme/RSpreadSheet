@@ -9,7 +9,7 @@ use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::writer::Writer;
 use rspreadsheet_model::{
     BorderEdge, BorderStyle, CellBorders, CellProtection, CellStyle, ColId, HorizontalAlign, RowId,
-    SheetId, StyleId, UnderlineStyle, VerticalAlign,
+    SheetId, StyleId, UnderlineStyle, VerticalAlign, VisualRect,
 };
 
 use crate::IoError;
@@ -23,6 +23,14 @@ pub const REL_TYPE_SHEET_METADATA: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/sheetMetadata";
 pub const CONTENT_TYPE_SHEET_METADATA: &str =
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml";
+pub const REL_TYPE_TABLE: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/table";
+pub const REL_TYPE_TABLE_STRICT: &str =
+    "http://purl.oclc.org/ooxml/officeDocument/relationships/table";
+pub const CONTENT_TYPE_DRAWING: &str =
+    "application/vnd.openxmlformats-officedocument.drawing+xml";
+pub const CONTENT_TYPE_CHART: &str =
+    "application/vnd.openxmlformats-officedocument.drawingml.chart+xml";
 
 /// Internal-only key inside `UnknownPartsStore::raw_zip_entries` storing lossless round-trip
 /// `SheetId` ↔ OPC target bindings, preserved non-worksheet tabs (Chartsheets), `xf[0]` default
@@ -671,10 +679,11 @@ pub fn write_rels_xml(rels: &[OpcRelationship]) -> Result<Vec<u8>, IoError> {
 
     for r in rels {
         let mut elem = BytesStart::new("Relationship");
+        let clean_tgt = crate::xlsx::xml_util::strip_illegal_xml10_chars(&r.target);
         elem.extend_attributes([
             ("Id", r.id.as_str()),
             ("Type", r.rel_type.as_str()),
-            ("Target", r.target.as_str()),
+            ("Target", clean_tgt.as_ref()),
         ]);
         if let Some(ref mode) = r.target_mode {
             elem.push_attribute(("TargetMode", mode.as_str()));
@@ -770,14 +779,26 @@ pub struct UnsupportedContentReport {
     pub ole_object_count: u32,
     /// Distinct worksheet names containing embedded `<oleObjects>`.
     pub ole_object_sheets: Vec<String>,
+    /// Number of unparseable formulas whose internal references could not be shifted after a
+    /// structural edit (row/col insert/delete or sheet rename/delete).
+    pub unshifted_formula_count: u32,
+    /// Distinct worksheet names containing unshifted unparseable formulas.
+    pub unshifted_formula_sheets: Vec<String>,
 }
 
 impl UnsupportedContentReport {
-    /// Returns `true` when at least one unsupported feature (`<controls>` or `<oleObjects>`) will
-    /// be lost on `.xlsx` save.
+    /// Returns `true` when at least one unsupported feature (`<controls>`, `<oleObjects>`, or
+    /// unshifted unparseable formulas) requires user confirmation before overwriting `.xlsx`.
     #[inline]
     pub fn has_unsupported(&self) -> bool {
-        self.control_count > 0 || self.ole_object_count > 0
+        self.control_count > 0 || self.ole_object_count > 0 || self.unshifted_formula_count > 0
+    }
+
+    pub fn record_unshifted_formulas(&mut self, sheet_name: &str, count: u32) {
+        if count > 0 {
+            self.unshifted_formula_count = self.unshifted_formula_count.saturating_add(count);
+            push_unique_sheet_name(&mut self.unshifted_formula_sheets, sheet_name);
+        }
     }
 
     pub(crate) fn record_controls(&mut self, sheet_name: &str, count: u32) {
@@ -801,6 +822,21 @@ fn push_unique_sheet_name(list: &mut Vec<String>, name: &str) {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PreservedTableAnchor {
+    pub sheet_id: SheetId,
+    pub rel_id: String,
+    pub zip_path: String,
+    pub initial_ref: VisualRect,
+    pub initial_autofilter_ref: Option<VisualRect>,
+    pub header_row_count: u32,
+    pub totals_row_count: u32,
+    pub start_row_id: RowId,
+    pub end_row_id: RowId,
+    pub start_col_id: ColId,
+    pub end_col_id: ColId,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RoundtripSidecar {
     pub orig_wb_path: Option<String>,
@@ -810,6 +846,7 @@ pub(crate) struct RoundtripSidecar {
     pub cell_meta: Vec<PreservedCellMeta>,
     pub sheet_protections: Vec<(SheetId, String)>,
     pub external_ref_rids: Vec<String>,
+    pub tables: Vec<PreservedTableAnchor>,
     pub unsupported: UnsupportedContentReport,
 }
 
@@ -916,8 +953,9 @@ pub(crate) fn encode_roundtrip_sidecar(sidecar: &RoundtripSidecar) -> Result<Vec
         writer
             .write_event(Event::Start(pe))
             .map_err(|err| IoError::Xml(err.to_string()))?;
+        let clean_raw = crate::xlsx::xml_util::strip_illegal_xml10_chars(raw_xml);
         writer
-            .write_event(Event::Text(BytesText::new(raw_xml)))
+            .write_event(Event::Text(BytesText::new(&clean_raw)))
             .map_err(|err| IoError::Xml(err.to_string()))?;
         writer
             .write_event(Event::End(BytesEnd::new("sheetProt")))
@@ -932,16 +970,58 @@ pub(crate) fn encode_roundtrip_sidecar(sidecar: &RoundtripSidecar) -> Result<Vec
             .map_err(|err| IoError::Xml(err.to_string()))?;
     }
 
+    for tbl in &sidecar.tables {
+        let mut te = BytesStart::new("tableAnchor");
+        let s_s = tbl.sheet_id.0.to_string();
+        let ir = format!(
+            "{},{},{},{}",
+            tbl.initial_ref.top_row,
+            tbl.initial_ref.left_col,
+            tbl.initial_ref.bottom_row,
+            tbl.initial_ref.right_col
+        );
+        let hrc = tbl.header_row_count.to_string();
+        let trc = tbl.totals_row_count.to_string();
+        let sr = tbl.start_row_id.0.to_string();
+        let er = tbl.end_row_id.0.to_string();
+        let sc = tbl.start_col_id.0.to_string();
+        let ec = tbl.end_col_id.0.to_string();
+        te.extend_attributes([
+            ("s", s_s.as_str()),
+            ("relId", tbl.rel_id.as_str()),
+            ("zipPath", tbl.zip_path.as_str()),
+            ("initRef", ir.as_str()),
+            ("hdrRows", hrc.as_str()),
+            ("totRows", trc.as_str()),
+            ("sr", sr.as_str()),
+            ("er", er.as_str()),
+            ("sc", sc.as_str()),
+            ("ec", ec.as_str()),
+        ]);
+        if let Some(af) = tbl.initial_autofilter_ref {
+            let af_s = format!(
+                "{},{},{},{}",
+                af.top_row, af.left_col, af.bottom_row, af.right_col
+            );
+            te.push_attribute(("afRef", af_s.as_str()));
+        }
+        writer
+            .write_event(Event::Empty(te))
+            .map_err(|err| IoError::Xml(err.to_string()))?;
+    }
+
     if sidecar.unsupported.has_unsupported() {
         let u = &sidecar.unsupported;
         let mut ue = BytesStart::new("unsupported");
         let ext_s = u.external_formula_count.to_string();
         let ctrl_s = u.control_count.to_string();
         let ole_s = u.ole_object_count.to_string();
+        let unshifted_s = u.unshifted_formula_count.to_string();
         ue.extend_attributes([
             ("extFormulas", ext_s.as_str()),
             ("controls", ctrl_s.as_str()),
             ("oleObjects", ole_s.as_str()),
+            ("unshiftedFormulas", unshifted_s.as_str()),
         ]);
         writer
             .write_event(Event::Start(ue))
@@ -951,10 +1031,12 @@ pub(crate) fn encode_roundtrip_sidecar(sidecar: &RoundtripSidecar) -> Result<Vec
             ("extSheet", &u.external_formula_sheets),
             ("ctrlSheet", &u.control_sheets),
             ("oleSheet", &u.ole_object_sheets),
+            ("unshiftedSheet", &u.unshifted_formula_sheets),
         ] {
             for sheet_name in list {
                 let mut se = BytesStart::new(tag);
-                se.push_attribute(("name", sheet_name.as_str()));
+                let clean_sn = crate::xlsx::xml_util::strip_illegal_xml10_chars(sheet_name);
+                se.push_attribute(("name", clean_sn.as_ref()));
                 writer
                     .write_event(Event::Empty(se))
                     .map_err(|err| IoError::Xml(err.to_string()))?;
@@ -1066,6 +1148,49 @@ pub(crate) fn decode_roundtrip_sidecar(bytes: &[u8]) -> Result<RoundtripSidecar,
                         }
                     }
                 }
+                "tableAnchor" => {
+                    if let (
+                        Some(s_id),
+                        Some(rel_id),
+                        Some(zip_path),
+                        Some(init_ref),
+                        Some(sr),
+                        Some(er),
+                        Some(sc),
+                        Some(ec),
+                    ) = (
+                        attr_local(&e, "s")?.and_then(|s| s.trim().parse::<u16>().ok()),
+                        attr_local(&e, "relId")?,
+                        attr_local(&e, "zipPath")?,
+                        attr_local(&e, "initRef")?.and_then(|s| parse_rect_quad(&s)),
+                        attr_local(&e, "sr")?.and_then(|s| s.trim().parse::<u64>().ok()),
+                        attr_local(&e, "er")?.and_then(|s| s.trim().parse::<u64>().ok()),
+                        attr_local(&e, "sc")?.and_then(|s| s.trim().parse::<u64>().ok()),
+                        attr_local(&e, "ec")?.and_then(|s| s.trim().parse::<u64>().ok()),
+                    ) {
+                        let header_row_count = attr_local(&e, "hdrRows")?
+                            .and_then(|s| s.trim().parse::<u32>().ok())
+                            .unwrap_or(1);
+                        let totals_row_count = attr_local(&e, "totRows")?
+                            .and_then(|s| s.trim().parse::<u32>().ok())
+                            .unwrap_or(0);
+                        let initial_autofilter_ref =
+                            attr_local(&e, "afRef")?.and_then(|s| parse_rect_quad(&s));
+                        out.tables.push(PreservedTableAnchor {
+                            sheet_id: SheetId(s_id),
+                            rel_id,
+                            zip_path,
+                            initial_ref: init_ref,
+                            initial_autofilter_ref,
+                            header_row_count,
+                            totals_row_count,
+                            start_row_id: RowId(sr),
+                            end_row_id: RowId(er),
+                            start_col_id: ColId(sc),
+                            end_col_id: ColId(ec),
+                        });
+                    }
+                }
                 "unsupported" => {
                     out.unsupported.external_formula_count = attr_local(&e, "extFormulas")?
                         .and_then(|s| s.trim().parse::<u32>().ok())
@@ -1074,6 +1199,9 @@ pub(crate) fn decode_roundtrip_sidecar(bytes: &[u8]) -> Result<RoundtripSidecar,
                         .and_then(|s| s.trim().parse::<u32>().ok())
                         .unwrap_or(0);
                     out.unsupported.ole_object_count = attr_local(&e, "oleObjects")?
+                        .and_then(|s| s.trim().parse::<u32>().ok())
+                        .unwrap_or(0);
+                    out.unsupported.unshifted_formula_count = attr_local(&e, "unshiftedFormulas")?
                         .and_then(|s| s.trim().parse::<u32>().ok())
                         .unwrap_or(0);
                 }
@@ -1097,6 +1225,11 @@ pub(crate) fn decode_roundtrip_sidecar(bytes: &[u8]) -> Result<RoundtripSidecar,
                         push_unique_sheet_name(&mut out.unsupported.ole_object_sheets, &name);
                     }
                 }
+                "unshiftedSheet" => {
+                    if let Some(name) = attr_local(&e, "name")? {
+                        push_unique_sheet_name(&mut out.unsupported.unshifted_formula_sheets, &name);
+                    }
+                }
                 _ => {}
             },
             Event::Eof => break,
@@ -1105,6 +1238,23 @@ pub(crate) fn decode_roundtrip_sidecar(bytes: &[u8]) -> Result<RoundtripSidecar,
     }
 
     Ok(out)
+}
+
+fn parse_rect_quad(s: &str) -> Option<VisualRect> {
+    let mut parts = s.split(',');
+    let top_row = parts.next()?.trim().parse::<u32>().ok()?;
+    let left_col = parts.next()?.trim().parse::<u32>().ok()?;
+    let bottom_row = parts.next()?.trim().parse::<u32>().ok()?;
+    let right_col = parts.next()?.trim().parse::<u32>().ok()?;
+    if parts.next().is_some() || top_row > bottom_row || left_col > right_col {
+        return None;
+    }
+    Some(VisualRect {
+        top_row,
+        left_col,
+        bottom_row,
+        right_col,
+    })
 }
 
 fn border_style_to_u8(style: BorderStyle) -> u8 {

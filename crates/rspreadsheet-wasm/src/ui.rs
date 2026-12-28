@@ -31,6 +31,111 @@ use rspreadsheet_model::{
 use rspreadsheet_xlsx::inflate_media_asset;
 use rspreadsheet_xlsx::xlsx::translate_shared_formula;
 
+/// Shifts local same-sheet relative references when rearranging rows on `own_sheet_name`
+/// (`sort_range` / `remove_duplicates`), while keeping cross-sheet (`Other!A2`) and external
+/// workbook (`[1]Sheet1!Z2`, `'C:\Data\[Book.xlsx]Sheet1'!A2`) references anchored to their
+/// target rows — matching Excel's `Range.Sort` formula shifting semantics.
+fn translate_sorted_row_formula(
+    formula: &str,
+    own_sheet_name: &str,
+    from: (u32, u32),
+    to: (u32, u32),
+) -> String {
+    use rspreadsheet_model::formula_refs::{
+        AxisRef, FormulaPiece, is_external_sheet_piece, split_formula_refs,
+    };
+    if from == to || formula.is_empty() {
+        return formula.to_string();
+    }
+    let shift_axis = |(idx, abs): AxisRef, src: u32, dst: u32, limit: u32| -> Option<AxisRef> {
+        if abs {
+            return Some((idx, abs));
+        }
+        let moved = i64::from(idx) + i64::from(dst) - i64::from(src);
+        u32::try_from(moved).ok().filter(|&i| i < limit).map(|i| (i, abs))
+    };
+
+    let pieces = split_formula_refs(formula);
+    let mut out = String::with_capacity(formula.len());
+    let mut foreign_sheet_active = false;
+    let mut prev_was_foreign_colon = false;
+    for piece in pieces {
+        match piece {
+            FormulaPiece::Sheet(s) => {
+                let is_foreign = if is_external_sheet_piece(s) || prev_was_foreign_colon {
+                    true
+                } else if let Some(body) = s.strip_suffix('!') {
+                    let unquoted = rspreadsheet_model::unquote_sheet_name(body);
+                    !rspreadsheet_model::excel_names_eq_ignore_case(
+                        unquoted.as_deref().unwrap_or(body),
+                        own_sheet_name,
+                    )
+                } else {
+                    false
+                };
+                foreign_sheet_active = is_foreign;
+                prev_was_foreign_colon = false;
+                out.push_str(s);
+            }
+            FormulaPiece::Cell { row, col } => {
+                prev_was_foreign_colon = false;
+                if foreign_sheet_active {
+                    out.push_str(&piece.to_string());
+                } else {
+                    match shift_axis(row, from.0, to.0, EXCEL_MAX_ROWS)
+                        .zip(shift_axis(col, from.1, to.1, EXCEL_MAX_COLS))
+                    {
+                        Some((r, c)) => out.push_str(&FormulaPiece::Cell { row: r, col: c }.to_string()),
+                        None => out.push_str("#REF!"),
+                    }
+                }
+            }
+            FormulaPiece::Rows { from: r1, op, to: r2 } => {
+                prev_was_foreign_colon = false;
+                if foreign_sheet_active {
+                    out.push_str(&piece.to_string());
+                } else {
+                    match shift_axis(r1, from.0, to.0, EXCEL_MAX_ROWS)
+                        .zip(shift_axis(r2, from.0, to.0, EXCEL_MAX_ROWS))
+                    {
+                        Some((a, b)) => {
+                            out.push_str(&FormulaPiece::Rows { from: a, op, to: b }.to_string());
+                        }
+                        None => out.push_str("#REF!"),
+                    }
+                }
+            }
+            FormulaPiece::Cols { from: c1, op, to: c2 } => {
+                prev_was_foreign_colon = false;
+                if foreign_sheet_active {
+                    out.push_str(&piece.to_string());
+                } else {
+                    match shift_axis(c1, from.1, to.1, EXCEL_MAX_COLS)
+                        .zip(shift_axis(c2, from.1, to.1, EXCEL_MAX_COLS))
+                    {
+                        Some((a, b)) => {
+                            out.push_str(&FormulaPiece::Cols { from: a, op, to: b }.to_string());
+                        }
+                        None => out.push_str("#REF!"),
+                    }
+                }
+            }
+            FormulaPiece::Text(":") => {
+                if foreign_sheet_active {
+                    prev_was_foreign_colon = true;
+                }
+                out.push(':');
+            }
+            other => {
+                foreign_sheet_active = false;
+                prev_was_foreign_colon = false;
+                out.push_str(&other.to_string());
+            }
+        }
+    }
+    out
+}
+
 #[cfg(feature = "collab")]
 use rspreadsheet_collab::{FreezePanes, Record, RecordKey};
 
@@ -122,26 +227,19 @@ pub(crate) enum SheetEdit {
 }
 
 /// Contents and formatting of one cell, detached from its position.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct CellRecord {
     value: CellValue,
     /// Localized formula text with the leading `=`.
     formula: Option<String>,
+    /// `Some((is_dynamic_array, is_cse_array, array_ref, unshifted))` when `formula` is an
+    /// unparseable verbatim formula preserved outside `CalcGraph`.
+    verbatim_meta: Option<(bool, bool, Option<VisualRect>, bool)>,
+    /// `Some((is_cse_array, loaded_is_dynamic_array, loaded_array_ref))` for bound formulas.
+    bound_meta: Option<(bool, bool, Option<VisualRect>)>,
     pub(crate) style: CellStyle,
     pub(crate) comment: Option<CellComment>,
     pub(crate) link: Option<Hyperlink>,
-}
-
-impl Default for CellRecord {
-    fn default() -> Self {
-        Self {
-            value: CellValue::Empty,
-            formula: None,
-            style: CellStyle::default(),
-            comment: None,
-            link: None,
-        }
-    }
 }
 
 pub(crate) fn rect_from(flat: &[u32]) -> Option<VisualRect> {
@@ -2333,11 +2431,18 @@ impl WorkbookEngine {
     }
 
     fn push_cell_json(&self, out: &mut String, sheet: u16, row: u32, col: u32) {
-        let cell = self.wb.sheets.get(sheet as usize).and_then(|store| {
+        let cell_coord = self.wb.sheets.get(sheet as usize).and_then(|store| {
             let (rid, cid) = store.cell_ids_at(row, col)?;
-            Some((store.get_cell(rid, cid), store.get_extra(rid, cid)))
+            Some((
+                CellCoord::new(store.id, rid, cid),
+                store.get_cell(rid, cid),
+                store.get_extra(rid, cid),
+            ))
         });
-        let (view, extra) = cell.unwrap_or_default();
+        let (coord_opt, view, extra) = match cell_coord {
+            Some((coord, view, extra)) => (Some(coord), view, extra),
+            None => (None, CellView::default(), None),
+        };
         let style = self.wb.styles.get(view.style);
         let formula = self.get_cell_formula(sheet, row, col);
         let edit = formula
@@ -2352,6 +2457,17 @@ impl WorkbookEngine {
         push_json_str(json.key("displayText"), &self.display_text(&view, extra));
         if let Some(f) = &formula {
             push_json_str(json.key("formula"), f);
+        }
+        if let Some(coord) = coord_opt {
+            if let Some(vrec) = self.verbatim_formulas.get(&coord) {
+                json.key("unparseableFormula").push_str("true");
+                if vrec.unshifted {
+                    json.key("unshiftedFormula").push_str("true");
+                }
+            }
+            if self.calc.is_stale_external_cell(coord) {
+                json.key("staleExternalFormula").push_str("true");
+            }
         }
         let kind = match view.value {
             CellValue::Empty => "empty",
@@ -2393,16 +2509,33 @@ impl WorkbookEngine {
         let view = store.get_cell(rid, cid);
         let formula = self.get_cell_formula(sheet, row, col);
         let coord = CellCoord::new(store.id, rid, cid);
-        let computed = formula.is_some()
-            || self.calc.is_spill_ghost((store.id, rid, cid)).is_some()
-            || self.pending_loaded_spill_ghosts.contains(&coord);
+        let verbatim_meta = self.verbatim_formulas.get(&coord).map(|v| {
+            (
+                v.is_dynamic_array,
+                v.is_cse_array,
+                v.array_ref,
+                v.unshifted,
+            )
+        });
+        let bound_meta = self.bound_formulas.get(&coord).map(|b| {
+            (
+                b.is_cse_array,
+                b.loaded_is_dynamic_array,
+                b.loaded_array_ref,
+            )
+        });
+        let is_spill_ghost = formula.is_none()
+            && (self.calc.is_spill_ghost((store.id, rid, cid)).is_some()
+                || self.pending_loaded_spill_ghosts.contains(&coord));
         CellRecord {
-            value: if computed {
+            value: if is_spill_ghost {
                 CellValue::Empty
             } else {
                 view.value
             },
             formula,
+            verbatim_meta,
+            bound_meta,
             style: self.wb.styles.get(view.style).clone(),
             comment: store.get_comment(rid, cid).cloned(),
             link: store.get_hyperlink(rid, cid).cloned(),
@@ -2444,9 +2577,47 @@ impl WorkbookEngine {
         now: u64,
     ) -> Result<CellCoord, WasmEngineError> {
         let coord = self.coord_at(sheet, to.0, to.1)?;
+        let shift_rect = |rect_opt: Option<VisualRect>| -> Option<VisualRect> {
+            let rect = rect_opt?;
+            let dr = i64::from(to.0) - i64::from(from.0);
+            let dc = i64::from(to.1) - i64::from(from.1);
+            let r1 = u32::try_from(i64::from(rect.top_row) + dr).ok()?;
+            let c1 = u32::try_from(i64::from(rect.left_col) + dc).ok()?;
+            let r2 = u32::try_from(i64::from(rect.bottom_row) + dr).ok()?;
+            let c2 = u32::try_from(i64::from(rect.right_col) + dc).ok()?;
+            if r2 >= EXCEL_MAX_ROWS || c2 >= EXCEL_MAX_COLS {
+                return None;
+            }
+            Some(VisualRect::normalized(r1, c1, r2, c2))
+        };
         if let Some(formula) = &rec.formula {
-            let shifted = translate_shared_formula(formula, from, to);
-            self.apply_single_cell_edit(coord.sheet, to.0, to.1, &shifted, now, true)?;
+            if let Some((is_da, is_cse, array_ref, was_unshifted)) = rec.verbatim_meta {
+                self.write_verbatim_formula_cell_with_meta(
+                    coord,
+                    formula,
+                    rec.value.clone(),
+                    is_da,
+                    is_cse,
+                    shift_rect(array_ref),
+                    was_unshifted || from != to,
+                    now,
+                )?;
+            } else {
+                let own_sheet_name = self.wb.sheets[sheet as usize].name.clone();
+                let shifted = translate_sorted_row_formula(formula, &own_sheet_name, from, to);
+                let (is_cse, loaded_da, loaded_rect) = rec.bound_meta.unwrap_or((false, false, None));
+                self.write_internal_formula_cell(
+                    coord.sheet,
+                    to.0,
+                    to.1,
+                    &shifted,
+                    rec.value.clone(),
+                    is_cse,
+                    loaded_da,
+                    shift_rect(loaded_rect),
+                    now,
+                )?;
+            }
         } else {
             self.retire_formula_if_present(coord);
             self.write_plain_cell_value(coord, rec.value.clone(), None, now)?;
@@ -2548,7 +2719,7 @@ impl WorkbookEngine {
                         .unwrap_or_default();
                     let style = styles
                         .entry((row, col))
-                        .or_insert_with(|| self.wb.styles.get(view.style).clone());
+                        .or_insert_with(|| self.effective_cell_style(view.style).clone());
                     for (key, value) in &keys {
                         apply_style_key_for_locale(style, key, value, locale);
                     }

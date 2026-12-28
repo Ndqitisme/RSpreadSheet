@@ -18,6 +18,7 @@ pub mod xlfn;
 pub use ast::{
     ArrayLiteralItem, AxisSpanWitness, BinaryOp, BoundAxis, BoundSheet, BuiltinOrLambda, ExprAst,
     FormulaDialect, FormulaExport, SheetReferenceResolver, TrimRefMode, UnaryOp, format_expr_ast,
+    parse_external_workbook_index, scan_raw_external_workbook_indices,
 };
 pub use criteria::{CompiledCriteria, WildcardMatcher};
 pub use eval::{DynamicDep, EvalSession, MAX_ARRAY_CELLS, MAX_EVAL_DEPTH};

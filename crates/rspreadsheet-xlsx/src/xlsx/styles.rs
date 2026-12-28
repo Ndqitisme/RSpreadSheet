@@ -386,6 +386,7 @@ pub fn parse_styles_xml(
     let mut fonts: Vec<ParsedFont> = Vec::new();
     let mut fills: Vec<Option<u32>> = Vec::new();
     let mut borders: Vec<CellBorders> = Vec::new();
+    let mut cell_style_xfs_prots: Vec<CellProtection> = Vec::new();
     let mut xf_to_style_id: Vec<StyleId> = Vec::new();
     let mut dxfs: Vec<DxfStyle> = Vec::new();
 
@@ -402,13 +403,16 @@ pub fn parse_styles_xml(
                 "fonts" => parse_fonts_section(&mut reader, &palette, &mut fonts)?,
                 "fills" => parse_fills_section(&mut reader, &palette, &mut fills)?,
                 "borders" => parse_borders_section(&mut reader, &palette, &mut borders)?,
-                "cellStyleXfs" => skip_element(&mut reader, &e)?,
+                "cellStyleXfs" => {
+                    parse_cell_style_xfs_section(&mut reader, &mut cell_style_xfs_prots)?
+                }
                 "cellXfs" => parse_cell_xfs_section(
                     &mut reader,
                     &num_fmts,
                     &fonts,
                     &fills,
                     &borders,
+                    &cell_style_xfs_prots,
                     style_table,
                     &mut xf_to_style_id,
                 )?,
@@ -915,12 +919,59 @@ pub fn format_border_style(style: BorderStyle) -> &'static str {
     }
 }
 
+fn parse_cell_style_xfs_section(
+    reader: &mut Reader<&[u8]>,
+    prots: &mut Vec<CellProtection>,
+) -> Result<(), IoError> {
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader
+            .read_event_into(&mut buf)
+            .map_err(|e| IoError::Xml(e.to_string()))?
+        {
+            Event::Start(e) if e.local_name().as_ref() == "xf" => {
+                let mut prot = CellProtection::default();
+                let mut inner = Vec::new();
+                loop {
+                    inner.clear();
+                    match reader
+                        .read_event_into(&mut inner)
+                        .map_err(|err| IoError::Xml(err.to_string()))?
+                    {
+                        Event::Start(p) if p.local_name().as_ref() == "protection" => {
+                            prot = parse_protection_attrs(&p)?;
+                            skip_element(reader, &p)?;
+                        }
+                        Event::Empty(p) if p.local_name().as_ref() == "protection" => {
+                            prot = parse_protection_attrs(&p)?;
+                        }
+                        Event::End(end) if end.local_name().as_ref() == "xf" => break,
+                        Event::Eof => break,
+                        _ => {}
+                    }
+                }
+                prots.push(prot);
+            }
+            Event::Empty(e) if e.local_name().as_ref() == "xf" => {
+                prots.push(CellProtection::default());
+            }
+            Event::End(e) if e.local_name().as_ref() == "cellStyleXfs" => break,
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn parse_cell_xfs_section(
     reader: &mut Reader<&[u8]>,
     num_fmts: &HashMap<u16, String>,
     fonts: &[ParsedFont],
     fills: &[Option<u32>],
     borders: &[CellBorders],
+    cell_style_xfs_prots: &[CellProtection],
     style_table: &mut StyleTable,
     xf_to_style_id: &mut Vec<StyleId>,
 ) -> Result<(), IoError> {
@@ -936,6 +987,13 @@ fn parse_cell_xfs_section(
         {
             Event::Start(e) if e.local_name().as_ref() == "xf" => {
                 let is_xf_zero = xf_to_style_id.is_empty();
+                let xf_id = attr_local(&e, "xfId")?
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                let inherited_prot = cell_style_xfs_prots
+                    .get(xf_id)
+                    .copied()
+                    .unwrap_or_default();
                 let apply_prot = attr_local(&e, "applyProtection")?
                     .as_deref()
                     .map(parse_xml_bool);
@@ -975,18 +1033,19 @@ fn parse_cell_xfs_section(
                         _ => {}
                     }
                 }
-                if apply_prot != Some(false) {
-                    if let Some(prot) = parsed_prot {
-                        let is_default_prot = prot.locked && !prot.hidden;
-                        if is_xf_zero {
-                            if !is_default_prot {
-                                cs.protection = Some(prot);
-                                xf0_has_custom_protection = true;
-                            }
-                        } else if !is_default_prot || xf0_has_custom_protection {
-                            cs.protection = Some(prot);
-                        }
+                let effective_prot = if apply_prot == Some(false) {
+                    inherited_prot
+                } else {
+                    parsed_prot.unwrap_or(inherited_prot)
+                };
+                let is_default_prot = effective_prot.locked && !effective_prot.hidden;
+                if is_xf_zero {
+                    if !is_default_prot {
+                        cs.protection = Some(effective_prot);
+                        xf0_has_custom_protection = true;
                     }
+                } else if !is_default_prot || xf0_has_custom_protection {
+                    cs.protection = Some(effective_prot);
                 }
                 let sid = style_table
                     .try_intern(cs)
@@ -994,15 +1053,32 @@ fn parse_cell_xfs_section(
                 xf_to_style_id.push(sid);
             }
             Event::Empty(e) if e.local_name().as_ref() == "xf" => {
-                let cs = build_cell_style_from_xf_attrs(
+                let is_xf_zero = xf_to_style_id.is_empty();
+                let xf_id = attr_local(&e, "xfId")?
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                let inherited_prot = cell_style_xfs_prots
+                    .get(xf_id)
+                    .copied()
+                    .unwrap_or_default();
+                let mut cs = build_cell_style_from_xf_attrs(
                     &e,
-                    xf_to_style_id.is_empty(),
+                    is_xf_zero,
                     default_font_0,
                     num_fmts,
                     fonts,
                     fills,
                     borders,
                 )?;
+                let is_default_prot = inherited_prot.locked && !inherited_prot.hidden;
+                if is_xf_zero {
+                    if !is_default_prot {
+                        cs.protection = Some(inherited_prot);
+                        xf0_has_custom_protection = true;
+                    }
+                } else if !is_default_prot || xf0_has_custom_protection {
+                    cs.protection = Some(inherited_prot);
+                }
                 let sid = style_table
                     .try_intern(cs)
                     .map_err(|err| IoError::Model(err.to_string()))?;
@@ -1251,6 +1327,10 @@ pub(crate) enum ExportDxf {
     ColorFilterSolid(u32),
     ColorFilterNoFill,
     ColorFilterAutoFont,
+    /// Preserves a 0-based `<dxf/>` slot referenced by preserved Unknown Parts (`xl/tables/*.xml`
+    /// `dataDxfId`, `headerRowDxfId`, `totalsRowDxfId`, pivot/slicer `dxfId`) so Excel never
+    /// rejects saved workbooks for out-of-range differential style indices.
+    EmptyPlaceholder,
 }
 
 /// Serializes `style_table` and differential `dxfs` into a valid ECMA-376 `xl/styles.xml` stream,
@@ -1421,7 +1501,6 @@ pub(crate) fn write_styles_xml_with_export_dxfs(
         style_to_xf[sid.0 as usize] = 0;
     }
 
-    let xf0_has_custom_protection = base_xf0_style.protection.is_some();
     let xf0_is_plain_font_default = !base_xf0_style.bold
         && !base_xf0_style.italic
         && !base_xf0_style.strike
@@ -1434,8 +1513,7 @@ pub(crate) fn write_styles_xml_with_export_dxfs(
         && base_xf0_style.h_align == HorizontalAlign::General
         && base_xf0_style.v_align == VerticalAlign::Middle
         && !base_xf0_style.wrap_text
-        && base_xf0_style.indent == 0
-        && base_xf0_style.protection.is_none();
+        && base_xf0_style.indent == 0;
 
     for (sid, cs) in style_table.iter() {
         if Some(sid) == effective_xf0_sid {
@@ -1479,7 +1557,11 @@ pub(crate) fn write_styles_xml_with_export_dxfs(
         for (id, code) in &custom_num_fmts {
             let mut nf = BytesStart::new("numFmt");
             let id_s = id.to_string();
-            nf.extend_attributes([("numFmtId", id_s.as_str()), ("formatCode", code.as_str())]);
+            let clean_code = crate::xlsx::xml_util::strip_illegal_xml10_chars(code);
+            nf.extend_attributes([
+                ("numFmtId", id_s.as_str()),
+                ("formatCode", clean_code.as_ref()),
+            ]);
             writer
                 .write_event(Event::Empty(nf))
                 .map_err(|e| IoError::Xml(e.to_string()))?;
@@ -1534,7 +1616,8 @@ pub(crate) fn write_styles_xml_with_export_dxfs(
         }
 
         let mut nm = BytesStart::new("name");
-        nm.push_attribute(("val", f.family.as_str()));
+        let clean_fam = crate::xlsx::xml_util::strip_illegal_xml10_chars(&f.family);
+        nm.push_attribute(("val", clean_fam.as_ref()));
         writer
             .write_event(Event::Empty(nm))
             .map_err(|e| IoError::Xml(e.to_string()))?;
@@ -1589,7 +1672,7 @@ pub(crate) fn write_styles_xml_with_export_dxfs(
         .write_event(Event::End(BytesEnd::new("borders")))
         .map_err(|e| IoError::Xml(e.to_string()))?;
 
-    // 5. `<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>`
+    // 5. `<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0">...</xf></cellStyleXfs>`
     let mut csx = BytesStart::new("cellStyleXfs");
     csx.push_attribute(("count", "1"));
     writer
@@ -1602,9 +1685,30 @@ pub(crate) fn write_styles_xml_with_export_dxfs(
         ("fillId", "0"),
         ("borderId", "0"),
     ]);
-    writer
-        .write_event(Event::Empty(base_xf))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    if let Some(prot) = base_xf0_style.protection {
+        writer
+            .write_event(Event::Start(base_xf))
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+        let mut pr = BytesStart::new("protection");
+        if !prot.locked {
+            pr.push_attribute(("locked", "0"));
+        } else if !prot.hidden {
+            pr.push_attribute(("locked", "1"));
+        }
+        if prot.hidden {
+            pr.push_attribute(("hidden", "1"));
+        }
+        writer
+            .write_event(Event::Empty(pr))
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer
+            .write_event(Event::End(BytesEnd::new("xf")))
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+    } else {
+        writer
+            .write_event(Event::Empty(base_xf))
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+    }
     writer
         .write_event(Event::End(BytesEnd::new("cellStyleXfs")))
         .map_err(|e| IoError::Xml(e.to_string()))?;
@@ -1617,7 +1721,7 @@ pub(crate) fn write_styles_xml_with_export_dxfs(
         .write_event(Event::Start(cx_root))
         .map_err(|e| IoError::Xml(e.to_string()))?;
 
-    for (xf_idx, xf) in xfs.iter().enumerate() {
+        for xf in &xfs {
         let mut elem = BytesStart::new("xf");
         let nf_s = xf.num_fmt_id.to_string();
         let fn_s = xf.font_id.to_string();
@@ -1647,11 +1751,7 @@ pub(crate) fn write_styles_xml_with_export_dxfs(
             || xf.v_align != VerticalAlign::Middle
             || xf.wrap_text
             || xf.indent > 0;
-        let effective_prot = match xf.protection {
-            Some(p) => Some(p),
-            None if xf_idx > 0 && xf0_has_custom_protection => Some(CellProtection::default()),
-            None => None,
-        };
+        let effective_prot = xf.protection.or(base_xf0_style.protection);
 
         if has_custom_align {
             elem.push_attribute(("applyAlignment", "1"));
@@ -2007,6 +2107,12 @@ fn write_export_dxf_element(
                 .map_err(|e| IoError::Xml(e.to_string()))?;
             writer
                 .write_event(Event::End(BytesEnd::new("dxf")))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+            Ok(())
+        }
+        ExportDxf::EmptyPlaceholder => {
+            writer
+                .write_event(Event::Empty(BytesStart::new("dxf")))
                 .map_err(|e| IoError::Xml(e.to_string()))?;
             Ok(())
         }

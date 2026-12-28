@@ -31,8 +31,9 @@ use crate::xlsx::drawing::{
 };
 use crate::xlsx::metadata::{
     INTERNAL_ROUNDTRIP_SIDECAR_PATH, OpcRelationship, ParsedMetadataInfo, PreservedCellMeta,
-    PreservedWorkbookTab, RoundtripSidecar, UnsupportedContentReport, encode_roundtrip_sidecar,
-    parse_metadata_xml, parse_rels_xml, resolve_opc_target,
+    PreservedTableAnchor, PreservedWorkbookTab, REL_TYPE_TABLE, REL_TYPE_TABLE_STRICT,
+    RoundtripSidecar, UnsupportedContentReport, encode_roundtrip_sidecar, parse_metadata_xml,
+    parse_rels_xml, resolve_opc_target,
 };
 use crate::xlsx::prefix::{split_top_level_args, strip_openxml_formula_prefixes};
 use crate::xlsx::shared_formula::translate_shared_formula;
@@ -449,6 +450,7 @@ pub fn read_xlsx_bytes(
         cell_meta: Vec::new(),
         sheet_protections: Vec::new(),
         external_ref_rids: parsed_wb.external_ref_rids.clone(),
+        tables: Vec::new(),
         unsupported: UnsupportedContentReport::default(),
     };
 
@@ -562,7 +564,7 @@ pub fn read_xlsx_bytes(
         let (uncomp, comp) = sheet_stream.byte_counts();
         budget.record_streamed(uncomp, comp);
 
-        // Preload comment part + drawings referenced by this sheet.
+        // Preload comment part + drawings + table range anchors referenced by this sheet.
         load_sheet_comments_and_drawings(
             &pkg,
             &target_path,
@@ -574,6 +576,7 @@ pub fn read_xlsx_bytes(
             &mut budget,
             &mut regenerated_keys_lower,
             &mut next_drawing_id,
+            &mut sidecar.tables,
         )?;
 
         wb_decl_idx_to_sheet_id.push(Some(sid));
@@ -607,6 +610,7 @@ fn load_sheet_comments_and_drawings<B: AsRef<[u8]>>(
     budget: &mut DecompressionBudget,
     regenerated_keys_lower: &mut HashSet<String>,
     next_drawing_id: &mut u32,
+    preserved_tables: &mut Vec<PreservedTableAnchor>,
 ) -> Result<(), IoError> {
     let map_opc_err = |err: OpcError| match err {
         OpcError::EncryptedEntry(_) => IoError::Encrypted,
@@ -791,7 +795,119 @@ fn load_sheet_comments_and_drawings<B: AsRef<[u8]>>(
         )?;
     }
 
+    for r in sheet_rels {
+        if r.rel_type != REL_TYPE_TABLE && r.rel_type != REL_TYPE_TABLE_STRICT {
+            continue;
+        }
+        if r.target_mode
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("External"))
+        {
+            continue;
+        }
+        let tpath = resolve_opc_target(&sheet_dir, &r.target);
+        let Some(canon_tpath) = pkg.resolve_key(&tpath).map(str::to_string) else {
+            continue;
+        };
+        let Some(txml) = read_part(&canon_tpath, buffered_cache, budget)? else {
+            continue;
+        };
+        if let Some(anchor) = parse_preserved_table_anchor(&canon_tpath, &r.id, &txml, wb, sid)? {
+            preserved_tables.push(anchor);
+        }
+    }
+
     Ok(())
+}
+
+fn parse_preserved_table_anchor(
+    zip_path: &str,
+    rel_id: &str,
+    table_xml: &[u8],
+    wb: &mut Workbook,
+    sheet_id: SheetId,
+) -> Result<Option<PreservedTableAnchor>, IoError> {
+    let mut reader = Reader::from_reader(table_xml);
+    reader.config_mut().trim_text(false);
+    let mut buf = Vec::new();
+    let mut initial_ref: Option<VisualRect> = None;
+    let mut initial_autofilter_ref: Option<VisualRect> = None;
+    let mut header_row_count: u32 = 1;
+    let mut totals_row_count: u32 = 0;
+
+    loop {
+        buf.clear();
+        match reader
+            .read_event_into(&mut buf)
+            .map_err(|e| IoError::Xml(e.to_string()))?
+        {
+            Event::Start(e) | Event::Empty(e) => match e.local_name().as_ref() {
+                "table" if initial_ref.is_none() => {
+                    if let Some(r_str) = attr_local(&e, "ref")? {
+                        initial_ref = parse_a1_range_or_cell(&r_str);
+                    }
+                    if let Some(h_str) = attr_local(&e, "headerRowCount")? {
+                        if let Ok(n) = h_str.trim().parse::<u32>() {
+                            header_row_count = n;
+                        }
+                    }
+                    if let Some(t_str) = attr_local(&e, "totalsRowCount")? {
+                        if let Ok(n) = t_str.trim().parse::<u32>() {
+                            totals_row_count = n;
+                        }
+                    }
+                }
+                "autoFilter" if initial_autofilter_ref.is_none() => {
+                    if let Some(af_str) = attr_local(&e, "ref")? {
+                        initial_autofilter_ref = parse_a1_range_or_cell(&af_str);
+                    }
+                }
+                "tableColumns" => break,
+                _ => {}
+            },
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+
+    let Some(rect) = initial_ref else {
+        return Ok(None);
+    };
+    if rect.bottom_row >= EXCEL_MAX_ROWS || rect.right_col >= EXCEL_MAX_COLS {
+        return Ok(None);
+    }
+    let Some(sheet) = wb.sheet_mut(sheet_id) else {
+        return Ok(None);
+    };
+    sheet
+        .ensure_grid_size(
+            sheet.rows.len().max(rect.bottom_row + 1),
+            sheet.cols.len().max(rect.right_col + 1),
+        )
+        .map_err(|e| IoError::Model(e.to_string()))?;
+
+    let (Some(start_row_id), Some(end_row_id), Some(start_col_id), Some(end_col_id)) = (
+        sheet.rows.id_at(rect.top_row),
+        sheet.rows.id_at(rect.bottom_row),
+        sheet.cols.id_at(rect.left_col),
+        sheet.cols.id_at(rect.right_col),
+    ) else {
+        return Ok(None);
+    };
+
+    Ok(Some(PreservedTableAnchor {
+        sheet_id,
+        rel_id: rel_id.to_string(),
+        zip_path: zip_path.to_string(),
+        initial_ref: rect,
+        initial_autofilter_ref,
+        header_row_count,
+        totals_row_count,
+        start_row_id,
+        end_row_id,
+        start_col_id,
+        end_col_id,
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1179,6 +1295,7 @@ impl XlsxStreamLoader {
             cell_meta: Vec::new(),
             sheet_protections: Vec::new(),
             external_ref_rids: parsed_wb.external_ref_rids.clone(),
+            tables: Vec::new(),
             unsupported: UnsupportedContentReport::default(),
         };
         let used_xml_sheet_ids: HashSet<u32> = parsed_wb
@@ -1765,6 +1882,7 @@ impl XlsxStreamLoader {
                                 &mut self.budget,
                                 &mut self.regenerated_keys_lower,
                                 &mut self.next_drawing_id,
+                                &mut self.sidecar.tables,
                             )?;
                             self.wb_decl_idx_to_sheet_id.push(Some(st_owned.sheet_id));
                         }
@@ -3145,12 +3263,14 @@ fn attr_raw_or_normalized<'a>(
     attr: &'a quick_xml::events::attributes::Attribute<'a>,
 ) -> Result<std::borrow::Cow<'a, [u8]>, IoError> {
     let raw = attr.value.as_ref().as_bytes();
-    if !raw.contains(&b'&') {
+    if !raw.contains(&b'&')
+        && raw
+            .iter()
+            .all(|&b| b >= 0x20 || matches!(b, b'\t' | b'\n' | b'\r'))
+    {
         return Ok(std::borrow::Cow::Borrowed(raw));
     }
-    let norm = attr
-        .normalized_value(quick_xml::XmlVersion::Implicit1_0)
-        .map_err(|err| IoError::Xml(err.to_string()))?;
+    let norm = crate::xlsx::xml_util::decode_attr_xml10_lenient(attr)?;
     Ok(std::borrow::Cow::Owned(norm.into_owned().into_bytes()))
 }
 

@@ -8,10 +8,11 @@ use std::sync::Arc;
 use rspreadsheet_locale::{NumberCulture, round_15_significant};
 use rspreadsheet_model::{
     AxisIndex, CellError, CellValue, ColId, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, RowId, SheetId,
-    SheetStore, StableAxisId, StringInterner, Workbook, col_index_to_letters,
+    SheetStore, StableAxisId, StringInterner, VisualRect, Workbook, col_index_to_letters,
     excel_names_eq_ignore_case, format_a1, quote_sheet_name,
 };
 
+use crate::functions::is_known_builtin;
 use crate::xlfn::{
     is_dynamic_array_function_name, is_volatile_function_name, openxml_function_prefix,
 };
@@ -22,6 +23,147 @@ use crate::xlfn::{
 pub trait SheetReferenceResolver: Send + Sync {
     /// Looks up an external worksheet and its workbook string interner by unquoted sheet name.
     fn resolve_sheet<'a>(&'a self, name: &str) -> Option<(&'a SheetStore, &'a StringInterner)>;
+
+    /// Returns `true` when `(visual_row, visual_col)` is explicitly present in cached external
+    /// sheet data. Defaults to `true` for live in-memory external workbooks; read-only
+    /// `xl/externalLinks/` caches return `false` for cells omitted from `<sheetData>`.
+    fn has_cached_cell(&self, _name: &str, _visual_row: u32, _visual_col: u32) -> bool {
+        true
+    }
+
+    /// Returns `true` when cached external sheet data exists and covers `rect`.
+    fn has_cached_range(
+        &self,
+        name: &str,
+        _rect: VisualRect,
+        _whole_cols: bool,
+        _whole_rows: bool,
+    ) -> bool {
+        self.resolve_sheet(name).is_some()
+    }
+
+    /// Resolves an external workbook defined name (e.g. `[1]!GlobalRate` or `[1]Sheet1!Rate`) to
+    /// its formula text scoped to that external workbook index.
+    fn resolve_external_defined_name(&self, _book_or_sheet: &str, _name: &str) -> Option<String> {
+        None
+    }
+}
+
+/// Parses a leading `[n]` numeric external workbook index from an unquoted `BoundSheet::External`
+/// string (e.g. `"[1]Sheet1"` -> `Some(1)`, `"[9]Sheet1"` -> `Some(9)`, `"[0]Sheet1"` -> `Some(0)`,
+/// `"[Book.xlsx]Sheet1"` -> `None`).
+pub fn parse_external_workbook_index(raw_sheet: &str) -> Option<u32> {
+    let rest = raw_sheet.strip_prefix('[')?;
+    let close = rest.find(']')?;
+    let digits = &rest[..close];
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u32>().ok()
+}
+
+/// Scans raw formula text (even if unparseable, such as `=SUM([1]!Bang[Gia])`,
+/// `=SUM('[9]Q1-2026'!Bang[Gia])`, `=SUM('[1]Sales (2026)'!Bang[Gia])`, or
+/// `=SUM('[Book.xlsx]Sheet1'!Bang[Gia])`) outside double-quoted string literals and returns every
+/// external workbook index referenced before `!` (reporting `0` for non-numeric `[Book.xlsx]`
+/// references, matching [`ExprAst::invalid_external_workbook_index`]).
+pub fn scan_raw_external_workbook_indices(formula: &str) -> Vec<u32> {
+    let mut out = Vec::new();
+    let bytes = formula.as_bytes();
+    let mut i = 0usize;
+    let mut in_double = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            if in_double && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                i += 2;
+                continue;
+            }
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if in_double {
+            i += 1;
+            continue;
+        }
+
+        // Single-quoted external sheet prefix `'...'!` (supports escaped `''` and characters such
+        // as `-`, `(`, `)`, spaces, or non-numeric `[Book.xlsx]` inside quotes).
+        if b == b'\'' {
+            let content_start = i + 1;
+            let mut j = content_start;
+            let mut closed_at = None;
+            while j < bytes.len() {
+                if bytes[j] == b'\'' {
+                    if j + 1 < bytes.len() && bytes[j + 1] == b'\'' {
+                        j += 2;
+                        continue;
+                    }
+                    closed_at = Some(j);
+                    j += 1;
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end_q) = closed_at {
+                if j < bytes.len() && bytes[j] == b'!' {
+                    let inner = &formula[content_start..end_q];
+                    if let Some(open) = inner.find('[') {
+                        let after_open = &inner[open + 1..];
+                        if let Some(close) = after_open.find(']') {
+                            let inside = &after_open[..close];
+                            if !inside.is_empty() && inside.bytes().all(|c| c.is_ascii_digit()) {
+                                out.push(inside.parse::<u32>().unwrap_or(0));
+                            } else if !inside.is_empty() {
+                                out.push(0);
+                            }
+                        }
+                    }
+                    i = j + 1;
+                    continue;
+                }
+            }
+            i = j;
+            continue;
+        }
+
+        // Unquoted `[n]...` or `[Book.xlsx]...` immediately preceding `!`.
+        if b == b'[' {
+            let start = i + 1;
+            let mut j = start;
+            while j < bytes.len() && bytes[j] != b']' && bytes[j] != b'[' {
+                j += 1;
+            }
+            if j > start && j < bytes.len() && bytes[j] == b']' {
+                let mut k = j + 1;
+                let mut found_bang = false;
+                while k < bytes.len() {
+                    match bytes[k] {
+                        b'!' => {
+                            found_bang = true;
+                            break;
+                        }
+                        b'"' | b'\'' | b'(' | b')' | b',' | b';' | b'+' | b'-' | b'*' | b'/'
+                        | b'=' | b'<' | b'>' | b'^' | b'&' | b'[' | b']' => break,
+                        _ => k += 1,
+                    }
+                }
+                if found_bang {
+                    let inside = &formula[start..j];
+                    if inside.bytes().all(|c| c.is_ascii_digit()) {
+                        out.push(inside.parse::<u32>().unwrap_or(0));
+                    } else {
+                        out.push(0);
+                    }
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
 }
 
 /// Axis coordinate bound to a stable `RowId` or `ColId` so concurrent row/column
@@ -1677,6 +1819,88 @@ impl ExprAst {
             }
         }
         false
+    }
+
+    /// Returns `true` if this AST calls a function that is neither built in, a defined name, nor
+    /// bound by `LET`/`LAMBDA` inside the formula (an add-in function, `GETPIVOTDATA`, ...).
+    pub fn calls_unknown_function(&self, wb: &Workbook, sheet: SheetId) -> bool {
+        let mut stack = vec![self];
+        let mut unknown = Vec::new();
+        let mut names = Vec::new();
+        while let Some(node) = stack.pop() {
+            match node {
+                Self::NameRef(name) => names.push(name),
+                Self::UnaryOp { expr, .. } => stack.push(expr),
+                Self::BinaryOp { lhs, rhs, .. } => stack.extend([&**lhs, &**rhs]),
+                Self::FuncCall { func, args } => {
+                    match func {
+                        BuiltinOrLambda::Callee(callee) => stack.push(callee),
+                        BuiltinOrLambda::Named(name) => {
+                            if !is_known_builtin(&name.to_ascii_uppercase())
+                                && wb.defined_name(name, Some(sheet)).is_none()
+                            {
+                                unknown.push(name);
+                            }
+                        }
+                    }
+                    stack.extend(args);
+                }
+                _ => {}
+            }
+        }
+        unknown
+            .iter()
+            .any(|f| !names.iter().any(|n| n.to_lowercase() == f.to_lowercase()))
+    }
+
+    /// Returns `Some(bad_index)` if any external workbook reference in this AST uses an index
+    /// outside `1..=max_links` (or a non-numeric `[Book.xlsx]` external path, reported as `0`).
+    /// Returns `None` when every external reference points to a valid `1..=max_links` link (or
+    /// the formula has no external references).
+    pub fn invalid_external_workbook_index(&self, max_links: u32) -> Option<u32> {
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            match node {
+                Self::CellRef {
+                    sheet: BoundSheet::External(raw),
+                    ..
+                }
+                | Self::RangeRef {
+                    sheet: BoundSheet::External(raw),
+                    ..
+                }
+                | Self::ExternalName {
+                    sheet: BoundSheet::External(raw),
+                    ..
+                } => match parse_external_workbook_index(raw) {
+                    Some(idx) if idx >= 1 && idx <= max_links => {}
+                    Some(idx) => return Some(idx),
+                    None => return Some(0),
+                },
+                Self::Literal(_)
+                | Self::TextLiteral(_)
+                | Self::OmittedArg
+                | Self::ArrayLiteral(_)
+                | Self::CellRef { .. }
+                | Self::RangeRef { .. }
+                | Self::NameRef(_)
+                | Self::ExternalName { .. } => {}
+                Self::UnaryOp { expr, .. } => stack.push(expr),
+                Self::BinaryOp { lhs, rhs, .. } => {
+                    stack.push(rhs);
+                    stack.push(lhs);
+                }
+                Self::FuncCall { func, args } => {
+                    if let BuiltinOrLambda::Callee(c) = func {
+                        stack.push(c);
+                    }
+                    for arg in args {
+                        stack.push(arg);
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Returns `true` if any node in this AST invokes a volatile function (`NOW`, `TODAY`, `RAND`, `RANDBETWEEN`, `RANDARRAY`, `INDIRECT`, `OFFSET`).

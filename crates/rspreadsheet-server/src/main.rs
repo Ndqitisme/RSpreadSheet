@@ -35,6 +35,7 @@ struct CliOptions {
     static_dir: Option<PathBuf>,
     save_interval_secs: u64,
     allowed_origins: Vec<String>,
+    shutdown_on_stdin_eof: bool,
     show_help: bool,
     show_version: bool,
 }
@@ -60,6 +61,7 @@ impl fmt::Debug for CliOptions {
             .field("static_dir", &self.static_dir)
             .field("save_interval_secs", &self.save_interval_secs)
             .field("allowed_origins", &self.allowed_origins)
+            .field("shutdown_on_stdin_eof", &self.shutdown_on_stdin_eof)
             .field("show_help", &self.show_help)
             .field("show_version", &self.show_version)
             .finish()
@@ -81,6 +83,7 @@ impl Default for CliOptions {
             static_dir: None,
             save_interval_secs: DEFAULT_SAVE_INTERVAL_SECS,
             allowed_origins: Vec::new(),
+            shutdown_on_stdin_eof: false,
             show_help: false,
             show_version: false,
         }
@@ -108,6 +111,7 @@ fn print_help() {
         "  --static-dir <DIR>            Serve static web spreadsheet UI directory [env: RSPREADSHEET_STATIC_DIR]\n",
         "  --save-interval-secs <SECS>   Periodic atomic .xlsx save interval (0 = on exit) [env: RSPREADSHEET_SAVE_INTERVAL_SECS] (default: 30)\n",
         "  --allowed-origin <ORIGIN>     Allow extra WebSocket browser origin (repeatable, exact scheme://host[:port], no *) [env: RSPREADSHEET_ALLOWED_ORIGINS]\n",
+        "  --shutdown-on-stdin-eof       Flush WAL, save .xlsx atomically, and exit when stdin closes [env: RSPREADSHEET_SHUTDOWN_ON_STDIN_EOF]\n",
         "  -h, --help                    Print help instructions\n",
         "  -V, --version                 Print version\n"
     );
@@ -223,6 +227,28 @@ where
             opts.allowed_origins = parse_allowed_origins_env(trimmed)?;
         }
     }
+    if let Some(v) = get_env("RSPREADSHEET_SHUTDOWN_ON_STDIN_EOF") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            if trimmed == "1"
+                || trimmed.eq_ignore_ascii_case("true")
+                || trimmed.eq_ignore_ascii_case("yes")
+                || trimmed.eq_ignore_ascii_case("on")
+            {
+                opts.shutdown_on_stdin_eof = true;
+            } else if trimmed == "0"
+                || trimmed.eq_ignore_ascii_case("false")
+                || trimmed.eq_ignore_ascii_case("no")
+                || trimmed.eq_ignore_ascii_case("off")
+            {
+                opts.shutdown_on_stdin_eof = false;
+            } else {
+                return Err(format!(
+                    "invalid RSPREADSHEET_SHUTDOWN_ON_STDIN_EOF={trimmed:?}: expected 1/0 or true/false"
+                ));
+            }
+        }
+    }
 
     // 2. Parse explicit CLI flags.
     let mut cli_allowed_origins: Vec<String> = Vec::new();
@@ -294,6 +320,9 @@ where
                 let validated = validate_allowed_origin(&val)
                     .map_err(|e| format!("invalid --allowed-origin value {val:?}: {e}"))?;
                 cli_allowed_origins.push(validated);
+            }
+            "--shutdown-on-stdin-eof" => {
+                opts.shutdown_on_stdin_eof = true;
             }
             unknown => {
                 return Err(format!(
@@ -463,6 +492,7 @@ async fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    let shutdown_on_stdin_eof = opts.shutdown_on_stdin_eof;
     let (config, primary_room, auto_pin) = match build_server_config(opts) {
         Ok(v) => v,
         Err(err) => {
@@ -487,8 +517,9 @@ async fn main() -> ExitCode {
     };
 
     // Install shutdown signal handlers BEFORE printing the readiness banner so callers that send
-    // SIGINT/SIGTERM immediately upon observing stdout never race ahead of signal registration.
-    let shutdown_wait = install_shutdown_signal();
+    // SIGINT/SIGTERM (or close stdin when `--shutdown-on-stdin-eof` is set) immediately upon
+    // observing stdout never race ahead of signal registration.
+    let shutdown_wait = install_shutdown_signal(shutdown_on_stdin_eof);
 
     // Interactive console banner (never written to persistent log files).
     let _ = writeln!(
@@ -536,25 +567,66 @@ struct ShutdownSignal {
     sigint: Option<tokio::signal::unix::Signal>,
     #[cfg(unix)]
     sigterm: Option<tokio::signal::unix::Signal>,
+    stdin_eof_rx: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
-fn install_shutdown_signal() -> ShutdownSignal {
+fn spawn_stdin_shutdown_watcher() -> Option<tokio::sync::oneshot::Receiver<()>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let spawned = std::thread::Builder::new()
+        .name("rspreadsheet-stdin-eof".to_string())
+        .spawn(move || {
+            use std::io::BufRead;
+            let stdin = io::stdin();
+            let mut reader = io::BufReader::new(stdin.lock());
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) if line.trim().eq_ignore_ascii_case("shutdown") => break,
+                    Ok(_) => {}
+                }
+            }
+            let _ = tx.send(());
+        });
+    match spawned {
+        Ok(_) => Some(rx),
+        Err(_) => None,
+    }
+}
+
+fn install_shutdown_signal(shutdown_on_stdin_eof: bool) -> ShutdownSignal {
+    let stdin_eof_rx = if shutdown_on_stdin_eof {
+        spawn_stdin_shutdown_watcher()
+    } else {
+        None
+    };
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
         ShutdownSignal {
             sigint: signal(SignalKind::interrupt()).ok(),
             sigterm: signal(SignalKind::terminate()).ok(),
+            stdin_eof_rx,
         }
     }
     #[cfg(not(unix))]
     {
-        ShutdownSignal {}
+        ShutdownSignal { stdin_eof_rx }
     }
 }
 
 impl ShutdownSignal {
-    async fn wait(self) {
+    async fn wait(mut self) {
+        let stdin_rx = self.stdin_eof_rx.take();
+        let wait_stdin = async move {
+            match stdin_rx {
+                Some(rx) => {
+                    let _ = rx.await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
         #[cfg(unix)]
         {
             match (self.sigint, self.sigterm) {
@@ -562,25 +634,36 @@ impl ShutdownSignal {
                     tokio::select! {
                         _ = sigint.recv() => {}
                         _ = sigterm.recv() => {}
+                        _ = wait_stdin => {}
                     }
                 }
                 (Some(mut sigint), None) => {
-                    let _ = sigint.recv().await;
+                    tokio::select! {
+                        _ = sigint.recv() => {}
+                        _ = wait_stdin => {}
+                    }
                 }
                 (None, Some(mut sigterm)) => {
                     tokio::select! {
                         _ = tokio::signal::ctrl_c() => {}
                         _ = sigterm.recv() => {}
+                        _ = wait_stdin => {}
                     }
                 }
                 (None, None) => {
-                    let _ = tokio::signal::ctrl_c().await;
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {}
+                        _ = wait_stdin => {}
+                    }
                 }
             }
         }
         #[cfg(not(unix))]
         {
-            let _ = tokio::signal::ctrl_c().await;
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = wait_stdin => {}
+            }
         }
     }
 }
@@ -671,5 +754,32 @@ mod tests {
             (k == "RSPREADSHEET_ALLOWED_ORIGINS").then(|| "*".to_string())
         });
         assert!(wildcard_env.is_err());
+    }
+
+    #[test]
+    fn cli_shutdown_on_stdin_eof_flag_and_env() {
+        let default_opts = parse_cli_args_with_env(Vec::<String>::new(), |_| None);
+        assert_eq!(default_opts.map(|o| o.shutdown_on_stdin_eof), Ok(false));
+
+        let env_true = parse_cli_args_with_env(Vec::<String>::new(), |k| {
+            (k == "RSPREADSHEET_SHUTDOWN_ON_STDIN_EOF").then(|| "true".to_string())
+        });
+        assert_eq!(env_true.map(|o| o.shutdown_on_stdin_eof), Ok(true));
+
+        let env_zero = parse_cli_args_with_env(Vec::<String>::new(), |k| {
+            (k == "RSPREADSHEET_SHUTDOWN_ON_STDIN_EOF").then(|| "0".to_string())
+        });
+        assert_eq!(env_zero.map(|o| o.shutdown_on_stdin_eof), Ok(false));
+
+        let cli_flag = parse_cli_args_with_env(
+            vec!["--shutdown-on-stdin-eof".to_string()],
+            |k| (k == "RSPREADSHEET_SHUTDOWN_ON_STDIN_EOF").then(|| "0".to_string()),
+        );
+        assert_eq!(cli_flag.map(|o| o.shutdown_on_stdin_eof), Ok(true));
+
+        let env_invalid = parse_cli_args_with_env(Vec::<String>::new(), |k| {
+            (k == "RSPREADSHEET_SHUTDOWN_ON_STDIN_EOF").then(|| "maybe".to_string())
+        });
+        assert!(env_invalid.is_err());
     }
 }

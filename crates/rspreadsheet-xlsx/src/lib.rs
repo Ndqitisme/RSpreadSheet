@@ -20,11 +20,13 @@ pub use opc::{
     ZipCompression, sanitize_opc_path,
 };
 pub use xlsx::{
-    UnsupportedContentReport, XlsxLoadPhase, XlsxMetadata, XlsxStreamLoader,
-    clear_unsupported_content, ensure_openxml_formula_prefixes, extract_unsupported_content,
-    extract_xf0_style, inflate_media_asset, inflate_media_payload, inspect_xlsx_metadata,
-    inspect_xlsx_metadata_with_options, read_xlsx_bytes, strip_openxml_formula_prefixes,
-    translate_shared_formula, write_xlsx_bytes, write_xlsx_bytes_with_xf0,
+    ExternalCachedBook, ExternalCachedSheet, ExternalLinkCache, UnsupportedContentReport,
+    XlsxLoadPhase, XlsxMetadata, XlsxStreamLoader, clear_unsupported_content,
+    copy_preserved_sheet_protection, ensure_openxml_formula_prefixes, extract_external_link_count,
+    extract_unsupported_content, extract_xf0_style, inflate_media_asset, inflate_media_payload,
+    inspect_xlsx_metadata, inspect_xlsx_metadata_with_options, parse_external_link_cache,
+    read_xlsx_bytes, strip_openxml_formula_prefixes, translate_shared_formula, write_xlsx_bytes,
+    write_xlsx_bytes_with_xf0,
 };
 
 /// Magic bytes of a standard ZIP Local File Header (`PK\x03\x04`).

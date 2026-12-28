@@ -925,6 +925,81 @@ pub(crate) fn materialize(snap: &CompactedState) -> Workbook {
     CrdtCoreState::from_compacted(snap).materialize_workbook()
 }
 
+const INTERNAL_ROUNDTRIP_META_PATH: &str = "__rspreadsheet_internal__/roundtrip_meta.xml";
+
+/// Clones any `<sheetProt modelId="{from}">...</sheetProt>` entry inside
+/// `unknown_parts.raw_zip_entries["__rspreadsheet_internal__/roundtrip_meta.xml"]`
+/// to `modelId="{to}"` (replacing any prior `to` entry), returning `true` if modified.
+fn copy_sidecar_sheet_protection(
+    unknown_parts: &mut rspreadsheet_model::UnknownPartsStore,
+    from: SheetId,
+    to: SheetId,
+) -> bool {
+    if from == to {
+        return false;
+    }
+    let Some(raw_bytes) = unknown_parts
+        .raw_zip_entries
+        .get(INTERNAL_ROUNDTRIP_META_PATH)
+    else {
+        return false;
+    };
+    let Ok(xml) = std::str::from_utf8(raw_bytes) else {
+        return false;
+    };
+    let from_open = format!("<sheetProt modelId=\"{}\">", from.0);
+    let close_tag = "</sheetProt>";
+    let src_inner = xml.find(&from_open).and_then(|start| {
+        let body_start = start + from_open.len();
+        let rel_end = xml[body_start..].find(close_tag)?;
+        Some(xml[body_start..body_start + rel_end].to_owned())
+    });
+
+    // Strip any existing `<sheetProt modelId="{to}">...</sheetProt>` span first.
+    let to_open = format!("<sheetProt modelId=\"{}\">", to.0);
+    let mut cleaned = String::with_capacity(xml.len() + 128);
+    let mut rest = xml;
+    let mut removed_to = false;
+    while let Some(pos) = rest.find(&to_open) {
+        let after_open = &rest[pos + to_open.len()..];
+        let Some(end_rel) = after_open.find(close_tag) else {
+            break;
+        };
+        cleaned.push_str(&rest[..pos]);
+        rest = &after_open[end_rel + close_tag.len()..];
+        removed_to = true;
+    }
+    cleaned.push_str(rest);
+
+    let Some(inner) = src_inner else {
+        if removed_to {
+            unknown_parts.raw_zip_entries.insert(
+                INTERNAL_ROUNDTRIP_META_PATH.to_owned(),
+                Arc::from(cleaned.into_bytes()),
+            );
+            return true;
+        }
+        return false;
+    };
+
+    let Some(close_root_idx) = cleaned.rfind("</roundtripMeta>") else {
+        return false;
+    };
+    let new_entry = format!("<sheetProt modelId=\"{}\">{inner}</sheetProt>", to.0);
+    let mut updated = String::with_capacity(cleaned.len() + new_entry.len());
+    updated.push_str(&cleaned[..close_root_idx]);
+    updated.push_str(&new_entry);
+    updated.push_str(&cleaned[close_root_idx..]);
+    if updated == xml {
+        return false;
+    }
+    unknown_parts.raw_zip_entries.insert(
+        INTERNAL_ROUNDTRIP_META_PATH.to_owned(),
+        Arc::from(updated.into_bytes()),
+    );
+    true
+}
+
 impl CrdtCoreState {
     fn from_compacted(snap: &CompactedState) -> Self {
         let mut core = Self {
@@ -1057,6 +1132,7 @@ impl CrdtCoreState {
                 visible,
                 tab_color_argb,
             } => {
+                let prev_survivor = self.survivor_sheet_id();
                 let entry = self
                     .sheets
                     .entry(*sheet)
@@ -1078,10 +1154,20 @@ impl CrdtCoreState {
                 changed |= entry.tab_color_argb.apply(*tab_color_argb, hlc, oid);
                 if changed {
                     self.collect_sheet_cells(*sheet, dirty);
+                    let next_survivor = self.survivor_sheet_id();
+                    if prev_survivor != next_survivor {
+                        if let Some(sid) = prev_survivor {
+                            self.collect_sheet_cells(sid, dirty);
+                        }
+                        if let Some(sid) = next_survivor {
+                            self.collect_sheet_cells(sid, dirty);
+                        }
+                    }
                 }
                 changed
             }
             OpPayload::SetSheetAlive { sheet, alive } => {
+                let prev_survivor = self.survivor_sheet_id();
                 let entry = self
                     .sheets
                     .entry(*sheet)
@@ -1090,6 +1176,15 @@ impl CrdtCoreState {
                 let changed = entry.alive.apply(*alive, hlc, oid);
                 if changed {
                     self.collect_sheet_cells(*sheet, dirty);
+                    let next_survivor = self.survivor_sheet_id();
+                    if prev_survivor != next_survivor {
+                        if let Some(sid) = prev_survivor {
+                            self.collect_sheet_cells(sid, dirty);
+                        }
+                        if let Some(sid) = next_survivor {
+                            self.collect_sheet_cells(sid, dirty);
+                        }
+                    }
                 }
                 changed
             }
@@ -1469,8 +1564,170 @@ impl CrdtCoreState {
                 }
                 reg.apply(record.clone(), hlc, oid)
             }
+            OpPayload::CopySheetBaseline { from, to } => {
+                let mut changed = false;
+                if let Some(mut baseline) = self.sheets.get(from).map(|s| s.baseline.clone()) {
+                    baseline.raw_ext_lst = None;
+                    let next_table = self
+                        .sheets
+                        .iter()
+                        .filter(|(&sid, _)| sid != *to)
+                        .flat_map(|(_, s)| &s.baseline.tables)
+                        .map(|t| t.id + 1)
+                        .max()
+                        .unwrap_or(1);
+                    for (id, table) in (next_table..).zip(&mut baseline.tables) {
+                        table.id = id;
+                        table.name = format!("{}_{id}", table.name);
+                        table.display_name = format!("{}_{id}", table.display_name);
+                    }
+                    let next_drawing = self
+                        .sheets
+                        .iter()
+                        .filter(|(&sid, _)| sid != *to)
+                        .flat_map(|(_, s)| &s.baseline.drawings)
+                        .map(|d| d.id.saturating_add(1))
+                        .max()
+                        .unwrap_or(1);
+                    for (offset, drawing) in baseline.drawings.iter_mut().enumerate() {
+                        drawing.id = next_drawing.saturating_add(offset as u32);
+                    }
+                    let dst = self
+                        .sheets
+                        .entry(*to)
+                        .or_insert_with(|| SheetCrdt::placeholder(*to));
+                    if dst.baseline != baseline {
+                        dst.baseline = baseline;
+                        changed = true;
+                    }
+                }
+                if copy_sidecar_sheet_protection(&mut self.wb_baseline.unknown_parts, *from, *to) {
+                    changed = true;
+                }
+                changed
+            }
+            OpPayload::WorkbookBaselineSync(chunk) => self.apply_baseline_sync_chunk(chunk),
             OpPayload::CompactedWatermark { .. } => false,
         }
+    }
+
+    fn apply_baseline_sync_chunk(&mut self, chunk: &crate::oplog::BaselineSyncChunk) -> bool {
+        use crate::oplog::BaselineSyncChunk;
+        match chunk {
+            BaselineSyncChunk::WorkbookCore {
+                active_sheet,
+                date_system_1904,
+                workbook_ext_lst,
+                preserved_content_types,
+                preserved_workbook_rels,
+            } => {
+                self.wb_baseline.active_sheet = *active_sheet;
+                self.wb_baseline.date_system_1904 = *date_system_1904;
+                self.wb_baseline.unknown_parts.workbook_ext_lst = workbook_ext_lst.clone();
+                self.wb_baseline.unknown_parts.preserved_content_types =
+                    preserved_content_types.clone();
+                self.wb_baseline.unknown_parts.preserved_workbook_rels =
+                    preserved_workbook_rels.clone();
+                true
+            }
+            BaselineSyncChunk::RawZipEntry { path, bytes } => {
+                self.wb_baseline
+                    .unknown_parts
+                    .raw_zip_entries
+                    .insert(path.clone(), Arc::clone(bytes));
+                true
+            }
+            BaselineSyncChunk::MediaEntry(asset) => {
+                self.wb_baseline.media.insert(asset.clone());
+                true
+            }
+            BaselineSyncChunk::SheetBaseline { sheet, baseline } => {
+                let dst = self
+                    .sheets
+                    .entry(*sheet)
+                    .or_insert_with(|| SheetCrdt::placeholder(*sheet));
+                dst.baseline = (**baseline).clone();
+                true
+            }
+        }
+    }
+
+    fn synthesize_baseline_sync_ops(&self) -> Vec<CrdtOp> {
+        use crate::oplog::BaselineSyncChunk;
+        let mut ops = Vec::new();
+        let wb_core_non_default = self.wb_baseline.active_sheet != SheetId(0)
+            || self.wb_baseline.date_system_1904
+            || self.wb_baseline.unknown_parts.workbook_ext_lst.is_some()
+            || !self
+                .wb_baseline
+                .unknown_parts
+                .preserved_content_types
+                .is_empty()
+            || !self
+                .wb_baseline
+                .unknown_parts
+                .preserved_workbook_rels
+                .is_empty();
+        if wb_core_non_default {
+            ops.push(CrdtOp {
+                id: OpId::new(BOOTSTRAP_PEER_ID, 1),
+                hlc: Hlc::ZERO,
+                payload: OpPayload::WorkbookBaselineSync(Box::new(
+                    BaselineSyncChunk::WorkbookCore {
+                        active_sheet: self.wb_baseline.active_sheet,
+                        date_system_1904: self.wb_baseline.date_system_1904,
+                        workbook_ext_lst: self.wb_baseline.unknown_parts.workbook_ext_lst.clone(),
+                        preserved_content_types: self
+                            .wb_baseline
+                            .unknown_parts
+                            .preserved_content_types
+                            .clone(),
+                        preserved_workbook_rels: self
+                            .wb_baseline
+                            .unknown_parts
+                            .preserved_workbook_rels
+                            .clone(),
+                    },
+                )),
+            });
+        }
+        for (path, bytes) in &self.wb_baseline.unknown_parts.raw_zip_entries {
+            ops.push(CrdtOp {
+                id: OpId::new(BOOTSTRAP_PEER_ID, 1),
+                hlc: Hlc::ZERO,
+                payload: OpPayload::WorkbookBaselineSync(Box::new(
+                    BaselineSyncChunk::RawZipEntry {
+                        path: path.clone(),
+                        bytes: Arc::clone(bytes),
+                    },
+                )),
+            });
+        }
+        for (_, asset) in self.wb_baseline.media.iter() {
+            ops.push(CrdtOp {
+                id: OpId::new(BOOTSTRAP_PEER_ID, 1),
+                hlc: Hlc::ZERO,
+                payload: OpPayload::WorkbookBaselineSync(Box::new(BaselineSyncChunk::MediaEntry(
+                    asset.clone(),
+                ))),
+            });
+        }
+        let default_sb = SheetBaselineMeta::default();
+        for (&sid, sc) in &self.sheets {
+            if sc.baseline != default_sb {
+                ops.push(CrdtOp {
+                    id: OpId::new(BOOTSTRAP_PEER_ID, 1),
+                    hlc: Hlc::ZERO,
+                    payload: OpPayload::WorkbookBaselineSync(Box::new(
+                        BaselineSyncChunk::SheetBaseline {
+                            sheet: sid,
+                            baseline: Box::new(sc.baseline.clone()),
+                        },
+                    )),
+                });
+            }
+        }
+        ops
     }
 
     fn hyperlink(&self, coord: CellCoord) -> Option<Hyperlink> {
@@ -1879,6 +2136,18 @@ impl CollabReplica {
         self
     }
 
+    /// Disables the future clock drift ceiling in place on an existing replica.
+    #[inline]
+    pub fn disable_drift_limit(&mut self) {
+        self.clock.set_max_drift_ms(u64::MAX);
+    }
+
+    /// Maximum tolerated future physical clock drift in milliseconds (`u64::MAX` when unbounded).
+    #[inline]
+    pub const fn max_drift_ms(&self) -> u64 {
+        self.clock.max_drift_ms()
+    }
+
     #[inline]
     pub const fn peer_id(&self) -> u32 {
         self.peer_id
@@ -1899,6 +2168,12 @@ impl CollabReplica {
     #[inline]
     pub fn oplog_len(&self) -> usize {
         self.oplog.len()
+    }
+
+    /// Read-only slice of uncompacted operations in the in-memory `RSOP` op-log.
+    #[inline]
+    pub fn oplog(&self) -> &[CrdtOp] {
+        &self.oplog
     }
 
     /// Immutable access to this replica's [`PeerUndoManager`].
@@ -1938,6 +2213,13 @@ impl CollabReplica {
     /// Returns the replicated workbook-wide default cell style (`cellXfs[0]` / Normal font), if set.
     pub fn default_style(&self) -> Option<&CellStyle> {
         self.state.default_style.value.as_ref()
+    }
+
+    /// Synchronizes preserved OPC `UnknownPartsStore` (such as internal round-trip `<sheetProtection>`
+    /// sidecar entries updated during `duplicate_sheet` or `clear_unsupported_content`) onto this
+    /// replica's baseline so subsequent `materialize_workbook` projections preserve them.
+    pub fn sync_baseline_unknown_parts(&mut self, unknown_parts: UnknownPartsStore) {
+        Arc::make_mut(&mut self.state).wb_baseline.unknown_parts = unknown_parts;
     }
 
     /// Re-attaches local workbook media and per-sheet drawings onto this replica's baseline after
@@ -3453,27 +3735,9 @@ impl CollabReplica {
                         });
                     }
                 }
+                ops.push(OpPayload::CopySheetBaseline { from, to });
                 for op in ops {
                     self.emit_local_op(now_ms, op, dirty)?;
-                }
-                // Formats without an operation of their own reach only this user's copy.
-                let mut baseline = source.baseline;
-                baseline.raw_ext_lst = None;
-                let next_table = self
-                    .state
-                    .sheets
-                    .values()
-                    .flat_map(|s| &s.baseline.tables)
-                    .map(|t| t.id + 1)
-                    .max()
-                    .unwrap_or(1);
-                for (id, table) in (next_table..).zip(&mut baseline.tables) {
-                    table.id = id;
-                    table.name = format!("{}_{id}", table.name);
-                    table.display_name = format!("{}_{id}", table.display_name);
-                }
-                if let Some(sheet) = Arc::make_mut(&mut self.state).sheets.get_mut(&to) {
-                    sheet.baseline = baseline;
                 }
             }
             LocalMutation::MoveSheet { sheet, target_idx } => {
@@ -3846,9 +4110,46 @@ impl CollabReplica {
         Ok(encode_rsop_deltas(&self.ops_since(remote_state_vector)?, max_bytes))
     }
 
+    /// Like [`Self::export_deltas_since`], without the preserved `.xlsx` parts, media and drawings.
+    /// They refer to each other, so either all of them are sent or none.
+    pub fn export_deltas_without_attachments(
+        &self,
+        remote_state_vector: &[u8],
+        max_bytes: usize,
+    ) -> Result<Vec<Vec<u8>>, CollabError> {
+        use crate::oplog::BaselineSyncChunk;
+        let mut ops = self.ops_since(remote_state_vector)?;
+        ops.retain_mut(|op| match &mut op.payload {
+            OpPayload::WorkbookBaselineSync(chunk) => match &mut **chunk {
+                BaselineSyncChunk::WorkbookCore {
+                    workbook_ext_lst,
+                    preserved_content_types,
+                    preserved_workbook_rels,
+                    ..
+                } => {
+                    *workbook_ext_lst = None;
+                    preserved_content_types.clear();
+                    preserved_workbook_rels.clear();
+                    true
+                }
+                _ => false,
+            },
+            _ => true,
+        });
+        Ok(encode_rsop_deltas(&ops, max_bytes))
+    }
+
     fn ops_since(&self, remote_state_vector: &[u8]) -> Result<Vec<CrdtOp>, CollabError> {
         let remote_sv = StateVector::decode(remote_state_vector)?;
         let mut out_ops = Vec::new();
+
+        if remote_sv.is_empty() {
+            let baseline_src = match self.compacted_base {
+                Some(ref base) => &base.core,
+                None => &self.state,
+            };
+            out_ops.extend(baseline_src.synthesize_baseline_sync_ops());
+        }
 
         if let Some(ref base) = self.compacted_base {
             if !remote_sv.covers(&base.state_vector) {
@@ -3911,7 +4212,10 @@ impl CollabReplica {
         // 1. Decode and validate the entire batch before mutating any state (atomic all-or-nothing!).
         let incoming_ops = decode_rsop_delta(delta_bytes)?;
         for op in &incoming_ops {
-            if !matches!(op.payload, OpPayload::CompactedWatermark { .. }) {
+            if !matches!(
+                op.payload,
+                OpPayload::CompactedWatermark { .. } | OpPayload::WorkbookBaselineSync(_)
+            ) {
                 self.clock.check_drift(op.hlc, now_ms)?;
             }
         }
@@ -3921,11 +4225,19 @@ impl CollabReplica {
         let mut dirty = BTreeSet::new();
         let mut winning_ops: Vec<usize> = Vec::new();
         let mut any_applied = false;
+        let mut baseline_synced = false;
         let mut deferred_watermarks: Vec<StateVector> = Vec::new();
         let has_boot = !self.bootstrap_watermark.is_empty();
         for op in incoming_ops {
             if let OpPayload::CompactedWatermark { state_vector } = op.payload {
                 deferred_watermarks.push(state_vector);
+                continue;
+            }
+            if let OpPayload::WorkbookBaselineSync(ref chunk) = op.payload {
+                if Arc::make_mut(&mut self.state).apply_baseline_sync_chunk(chunk) {
+                    baseline_synced = true;
+                    any_applied = true;
+                }
                 continue;
             }
             let _ = self.clock.observe(op.hlc, now_ms)?;
@@ -3960,7 +4272,8 @@ impl CollabReplica {
 
         if any_applied || wb.sheets.is_empty() {
             self.bootstrapped = true;
-            if wb.sheets.is_empty()
+            if baseline_synced
+                || wb.sheets.is_empty()
                 || !self.wb_canonicalized
                 || (!winning_ops.is_empty()
                     && !self.try_apply_ops_incrementally(wb, &winning_ops))

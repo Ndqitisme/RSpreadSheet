@@ -2634,13 +2634,19 @@ async fn test_reg_16_single_baseline_formula_survives_insert_delete_lru_eviction
         let init_r2 = sh0.rows.id_at(2).ok_or("init_r2")?;
         let init_c0 = sh0.cols.id_at(0).ok_or("init_c0")?;
         let init_c1 = sh0.cols.id_at(1).ok_or("init_c1")?;
-        assert_eq!(
-            rep.cell_formula(CellCoord::new(SheetId(0), init_r2, init_c0)),
-            Some("=SUM(A1:A2)")
+        let f_c0 = rep
+            .cell_formula(CellCoord::new(SheetId(0), init_r2, init_c0))
+            .unwrap_or("");
+        let f_c1 = rep
+            .cell_formula(CellCoord::new(SheetId(0), init_r2, init_c1))
+            .unwrap_or("");
+        assert!(
+            f_c0.starts_with("\x1fRSF1:") && f_c0.contains("SUM"),
+            "expected StableId-anchored \\x1fRSF1: SUM formula, got {f_c0:?}"
         );
-        assert_eq!(
-            rep.cell_formula(CellCoord::new(SheetId(0), init_r2, init_c1)),
-            Some("=AVERAGE(A1:A2)")
+        assert!(
+            f_c1.starts_with("\x1fRSF1:") && f_c1.contains("AVERAGE"),
+            "expected StableId-anchored \\x1fRSF1: AVERAGE formula, got {f_c1:?}"
         );
 
         let sv0 = rep.encode_state_vector();
@@ -2699,15 +2705,15 @@ async fn test_reg_16_single_baseline_formula_survives_insert_delete_lru_eviction
             exp_formulas
                 .iter()
                 .any(|df| df.coord == CellCoord::new(SheetId(0), row3, col0)
-                    && df.formula == "SUM(A1:A2)"),
-            "expected SUM(A1:A2) at visual row 3 col 0, got {exp_formulas:?}"
+                    && df.formula == "SUM(A2:A3)"),
+            "expected shifted SUM(A2:A3) at visual row 3 col 0, got {exp_formulas:?}"
         );
         assert!(
             exp_formulas
                 .iter()
                 .any(|df| df.coord == CellCoord::new(SheetId(0), row3, col1)
-                    && df.formula == "AVERAGE(A1:A2)"),
-            "expected uncached AVERAGE(A1:A2) at visual row 3 col 1, got {exp_formulas:?}"
+                    && df.formula == "AVERAGE(A2:A3)"),
+            "expected shifted AVERAGE(A2:A3) at visual row 3 col 1, got {exp_formulas:?}"
         );
     }
 
@@ -2967,8 +2973,8 @@ async fn test_reg_17_multiple_baseline_formulas_never_swap_or_resurrect_across_e
 
         // Exactly 3 formulas must exist:
         // - `(vr0, vc1)` -> `"1+1"` (new CRDT formula on inserted top row)
-        // - `(vr2, vc0)` -> `"A1*2"` (untouched baseline formula #1)
-        // - `(vr3, vc0)` -> `"SUM(A1:A2)"` (untouched baseline formula #2 — NEVER swapped to `"A1*2"`!)
+        // - `(vr2, vc0)` -> `"A2*2"` (shifted baseline formula #1 after InsertRows at 0)
+        // - `(vr3, vc0)` -> `"SUM(A2:A3)"` (shifted baseline formula #2 — NEVER swapped to `"A2*2"`!)
         assert_eq!(
             formulas.len(),
             3,
@@ -2983,15 +2989,15 @@ async fn test_reg_17_multiple_baseline_formulas_never_swap_or_resurrect_across_e
         assert!(
             formulas
                 .iter()
-                .any(|df| df.coord == CellCoord::new(SheetId(0), vr2, vc0) && df.formula == "A1*2"),
-            "baseline formula A1*2 missing from (vr2, vc0): {formulas:?}"
+                .any(|df| df.coord == CellCoord::new(SheetId(0), vr2, vc0) && df.formula == "A2*2"),
+            "shifted baseline formula A2*2 missing from (vr2, vc0): {formulas:?}"
         );
         assert!(
             formulas.iter().any(
                 |df| df.coord == CellCoord::new(SheetId(0), vr3, vc0)
-                    && df.formula == "SUM(A1:A2)"
+                    && df.formula == "SUM(A2:A3)"
             ),
-            "CRITICAL #150 Case 3b: total row (vr3, vc0) lost SUM(A1:A2) or was swapped: {formulas:?}"
+            "CRITICAL #150 Case 3b: total row (vr3, vc0) lost shifted SUM(A2:A3) or was swapped: {formulas:?}"
         );
         assert!(
             !formulas
@@ -3660,11 +3666,11 @@ async fn test_reg_19_xf0_normal_style_and_dynamic_array_metadata_survive_evictio
             &pre_bytes,
             1,
             &[
-                ("C5", "_xlfn._xlws.FILTER(A2:A3,A2:A3&gt;50)"),
+                ("C5", "_xlfn._xlws.FILTER(A3:A4,A3:A4&gt;50)"),
                 ("D5", "_xlfn.UNIQUE(A3:A4)"),
             ],
             &[
-                ("B5", "SUM(A2:A3)"),
+                ("B5", "SUM(A3:A4)"),
                 ("E5", "@_xlfn._xlws.FILTER(A3:A4,A3:A4&gt;0)"),
             ],
             &[],
@@ -3694,11 +3700,11 @@ async fn test_reg_19_xf0_normal_style_and_dynamic_array_metadata_survive_evictio
             &post_evict_bytes,
             1,
             &[
-                ("C5", "_xlfn._xlws.FILTER(A2:A3,A2:A3&gt;50)"),
+                ("C5", "_xlfn._xlws.FILTER(A3:A4,A3:A4&gt;50)"),
                 ("D5", "_xlfn.UNIQUE(A3:A4)"),
             ],
             &[
-                ("B5", "SUM(A2:A3)"),
+                ("B5", "SUM(A3:A4)"),
                 ("E5", "@_xlfn._xlws.FILTER(A3:A4,A3:A4&gt;0)"),
             ],
             &[],
@@ -3716,11 +3722,11 @@ async fn test_reg_19_xf0_normal_style_and_dynamic_array_metadata_survive_evictio
         &fs::read(&room_xlsx)?,
         1,
         &[
-            ("C5", "_xlfn._xlws.FILTER(A2:A3,A2:A3&gt;50)"),
+            ("C5", "_xlfn._xlws.FILTER(A3:A4,A3:A4&gt;50)"),
             ("D5", "_xlfn.UNIQUE(A3:A4)"),
         ],
         &[
-            ("B5", "SUM(A2:A3)"),
+            ("B5", "SUM(A3:A4)"),
             ("E5", "@_xlfn._xlws.FILTER(A3:A4,A3:A4&gt;0)"),
         ],
         &[],
@@ -3744,11 +3750,11 @@ async fn test_reg_19_xf0_normal_style_and_dynamic_array_metadata_survive_evictio
             &post_restart_bytes,
             1,
             &[
-                ("C5", "_xlfn._xlws.FILTER(A2:A3,A2:A3&gt;50)"),
+                ("C5", "_xlfn._xlws.FILTER(A3:A4,A3:A4&gt;50)"),
                 ("D5", "_xlfn.UNIQUE(A3:A4)"),
             ],
             &[
-                ("B5", "SUM(A2:A3)"),
+                ("B5", "SUM(A3:A4)"),
                 ("E5", "@_xlfn._xlws.FILTER(A3:A4,A3:A4&gt;0)"),
             ],
             &[],
@@ -3837,7 +3843,7 @@ async fn test_reg_19_xf0_normal_style_and_dynamic_array_metadata_survive_evictio
                 ("F5", "_xlfn._xlws.SORT(A3:A4)"),
             ],
             &[
-                ("B5", "SUM(A2:A3)"),
+                ("B5", "SUM(A3:A4)"),
                 ("E5", "@_xlfn._xlws.FILTER(A3:A4,A3:A4&gt;0)"),
             ],
             &["C5"],
@@ -3890,7 +3896,7 @@ async fn test_reg_19_xf0_normal_style_and_dynamic_array_metadata_survive_evictio
         1,
         &[],
         &[
-            ("B5", "SUM(A2:A3)"),
+            ("B5", "SUM(A3:A4)"),
             ("E5", "@_xlfn._xlws.FILTER(A3:A4,A3:A4&gt;0)"),
         ],
         &["C5", "D5", "F5"],

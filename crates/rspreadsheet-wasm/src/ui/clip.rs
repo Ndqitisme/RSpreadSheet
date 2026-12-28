@@ -15,8 +15,22 @@ enum Content {
     /// A number, logical value or error.
     Value(CellValue),
     Text(String),
-    /// Localized formula text and the value it shows.
-    Formula(String, Box<Content>),
+    /// Localized formula text, the value it shows, and optional internal workbook metadata
+    /// `Some((is_cse_array, loaded_is_dynamic_array, loaded_array_ref))` when copied from an
+    /// existing cell in this workbook (`None` for clipboard TSV from outside).
+    Formula(
+        String,
+        Box<Content>,
+        Option<(bool, bool, Option<VisualRect>)>,
+    ),
+    /// Preserved unparseable formula text, cached value it shows,
+    /// `(is_dynamic_array, is_cse_array, array_ref)`, and whether it moved from origin.
+    VerbatimFormula(
+        String,
+        Box<Content>,
+        (bool, bool, Option<VisualRect>),
+        bool,
+    ),
     /// Value of an array whose formula, copied along, writes it again wherever it is pasted.
     Spilled(Box<Content>),
     /// Text from another program, read the way typed input is.
@@ -220,6 +234,10 @@ impl WorkbookEngine {
     /// Pastes cells that come from another program or workbook. `tsv` holds what would be typed into
     /// them, `styles` one line per formatted cell as in [`Self::apply_styles`] and `merges` ranges,
     /// both relative to the block. `origin` is the cell its formulas were written in.
+    ///
+    /// Any external workbook reference (`[n]Sheet!A1`) in `tsv` is rejected with
+    /// `[WASM_INVALID_EXTERNAL_LINK]` because no cached values were provided; use
+    /// [`Self::paste_cells_with_values`] to downgrade foreign external formulas to cached values.
     #[allow(clippy::too_many_arguments)]
     pub fn paste_cells(
         &mut self,
@@ -235,10 +253,96 @@ impl WorkbookEngine {
         transpose: bool,
         now_ms: f64,
     ) -> Result<Vec<u32>, JsValue> {
-        let options = PasteOptions::new(what, operation, skip_blanks, transpose);
-        let clip = clip_from_text(origin, tsv, styles, merges);
-        self.paste_clip(&clip, sheet, target, &options, now_ms)
-            .map_err(js_err)
+        self.paste_cells_native(
+            sheet,
+            target,
+            origin,
+            tsv,
+            None,
+            styles,
+            merges,
+            what,
+            operation,
+            skip_blanks,
+            transpose,
+            now_ms,
+        )
+        .map_err(js_err)
+    }
+
+    /// Pastes cells copied or cut earlier from this same workbook (`isSameWorkbook === true`) when
+    /// the internal clipboard was already consumed (e.g. second `Ctrl+V` after `Ctrl+X` + `Ctrl+V`).
+    ///
+    /// Preserves valid external workbook references (`1..=external_link_count`) as live formulas
+    /// without downgrading or emitting a cross-workbook paste notice, while still rejecting
+    /// out-of-range `[0]` / `[>N]` or non-numeric `[Book.xlsx]` external links with
+    /// `[WASM_INVALID_EXTERNAL_LINK]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paste_cells_same_workbook(
+        &mut self,
+        sheet: u16,
+        target: &[u32],
+        origin: &[u32],
+        tsv: &str,
+        styles: &str,
+        merges: &[u32],
+        what: &str,
+        operation: &str,
+        skip_blanks: bool,
+        transpose: bool,
+        now_ms: f64,
+    ) -> Result<Vec<u32>, JsValue> {
+        self.paste_cells_same_workbook_native(
+            sheet,
+            target,
+            origin,
+            tsv,
+            styles,
+            merges,
+            what,
+            operation,
+            skip_blanks,
+            transpose,
+            now_ms,
+        )
+        .map_err(js_err)
+    }
+
+    /// Pastes cells that come from another workbook along with a parallel `values_tsv` of their
+    /// cached display values. Any formula in `tsv` referencing an external workbook (`[n]...`) is
+    /// downgraded to its cached value from `values_tsv` instead of silently pointing to this
+    /// workbook's `[n]` link, recording a notice retrievable via [`Self::take_last_paste_notice_json`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn paste_cells_with_values(
+        &mut self,
+        sheet: u16,
+        target: &[u32],
+        origin: &[u32],
+        tsv: &str,
+        values_tsv: &str,
+        styles: &str,
+        merges: &[u32],
+        what: &str,
+        operation: &str,
+        skip_blanks: bool,
+        transpose: bool,
+        now_ms: f64,
+    ) -> Result<Vec<u32>, JsValue> {
+        self.paste_cells_native(
+            sheet,
+            target,
+            origin,
+            tsv,
+            Some(values_tsv),
+            styles,
+            merges,
+            what,
+            operation,
+            skip_blanks,
+            transpose,
+            now_ms,
+        )
+        .map_err(js_err)
     }
 
     /// Gives `target` the formatting of `source`, repeated as pasting would.
@@ -298,8 +402,41 @@ impl WorkbookEngine {
     }
 }
 
-/// Builds the copied block from what another program put on the clipboard.
-fn clip_from_text(origin: &[u32], tsv: &str, styles: &str, merges: &[u32]) -> Clip {
+/// Returns the offending external workbook index if `input` (a formula starting with `=`)
+/// references any external workbook (`[n]Sheet!A1`, `'[Book.xlsx]Sheet1'!A1`, `[1]!Name`, etc.).
+fn detect_external_ref_in_pasted_formula(
+    wb: &Workbook,
+    sheet_id: SheetId,
+    culture: &NumberCulture,
+    input: &str,
+) -> Option<u32> {
+    if let Ok(ast) = rspreadsheet_calc::parse_formula_with_culture(wb, sheet_id, input, culture)
+        .or_else(|_| parse_formula(wb, sheet_id, input))
+    {
+        if ast.contains_external_workbook_ref() {
+            return ast.invalid_external_workbook_index(0).or(Some(1));
+        }
+    }
+    let raw_indices = rspreadsheet_calc::scan_raw_external_workbook_indices(input);
+    raw_indices.into_iter().next()
+}
+
+/// Builds the copied block from what another program put on the clipboard, safeguarding against
+/// cross-workbook `[n]` external-link rebinding.
+#[allow(clippy::too_many_arguments)]
+fn clip_from_text_checked(
+    wb: &Workbook,
+    sheet_id: SheetId,
+    culture: &NumberCulture,
+    max_links: u32,
+    same_workbook: bool,
+    parse_formulas: bool,
+    origin: &[u32],
+    tsv: &str,
+    values_tsv: Option<&str>,
+    styles: &str,
+    merges: &[u32],
+) -> Result<(Clip, u32), WasmEngineError> {
     let blank = ClipCell {
         content: Content::Blank,
         style: ClipStyle::Keep,
@@ -307,11 +444,79 @@ fn clip_from_text(origin: &[u32], tsv: &str, styles: &str, merges: &[u32]) -> Cl
         link: None,
     };
     let lines = parse_tsv_rows(tsv);
+    let value_lines = values_tsv.map(parse_tsv_rows);
     let mut cells: HashMap<(u32, u32), ClipCell> = HashMap::new();
+    let mut downgraded_external_count = 0u32;
     for (r, line) in lines.iter().enumerate() {
         for (c, input) in line.iter().enumerate().filter(|(_, i)| !i.is_empty()) {
-            let content = if input.starts_with('=') {
-                Content::Formula(input.clone(), Box::new(Content::Blank))
+            let content = if !parse_formulas {
+                if input.starts_with('=') {
+                    Content::Text(input.clone())
+                } else {
+                    Content::Input(input.clone())
+                }
+            } else if input.starts_with('=') {
+                if same_workbook {
+                    if let Ok(ast) =
+                        rspreadsheet_calc::parse_formula_with_culture(wb, sheet_id, input, culture)
+                            .or_else(|_| parse_formula(wb, sheet_id, input))
+                    {
+                        if let Some(bad_idx) = ast.invalid_external_workbook_index(max_links) {
+                            return Err(WasmEngineError::InvalidExternalLink {
+                                index: bad_idx,
+                                max_links,
+                            });
+                        }
+                        Content::Formula(
+                            input.clone(),
+                            Box::new(Content::Blank),
+                            Some((false, false, None)),
+                        )
+                    } else {
+                        for idx in rspreadsheet_calc::scan_raw_external_workbook_indices(input) {
+                            if idx == 0 || idx > max_links {
+                                return Err(WasmEngineError::InvalidExternalLink {
+                                    index: idx,
+                                    max_links,
+                                });
+                            }
+                        }
+                        Content::VerbatimFormula(
+                            input.clone(),
+                            Box::new(Content::Blank),
+                            (false, false, None),
+                            false,
+                        )
+                    }
+                } else if let Some(ext_idx) =
+                    detect_external_ref_in_pasted_formula(wb, sheet_id, culture, input)
+                {
+                    if let Some(ref val_rows) = value_lines {
+                        downgraded_external_count = downgraded_external_count.saturating_add(1);
+                        let cached = val_rows
+                            .get(r)
+                            .and_then(|row| row.get(c))
+                            .map(String::as_str)
+                            .unwrap_or("");
+                        let trimmed_cached = cached.trim_start();
+                        if cached.is_empty() {
+                            Content::Blank
+                        } else if trimmed_cached.starts_with('=')
+                            || trimmed_cached.starts_with('\'')
+                        {
+                            Content::Text(cached.to_string())
+                        } else {
+                            Content::Input(cached.to_string())
+                        }
+                    } else {
+                        return Err(WasmEngineError::InvalidExternalLink {
+                            index: ext_idx,
+                            max_links,
+                        });
+                    }
+                } else {
+                    Content::Formula(input.clone(), Box::new(Content::Blank), None)
+                }
             } else {
                 Content::Input(input.clone())
             };
@@ -336,7 +541,7 @@ fn clip_from_text(origin: &[u32], tsv: &str, styles: &str, merges: &[u32]) -> Cl
         [r, c] => (r, c),
         _ => (0, 0),
     };
-    Clip {
+    let clip = Clip {
         rows: (top..top + lines.len() as u32).collect(),
         left,
         cols: lines.iter().map(Vec::len).max().unwrap_or(0) as u32,
@@ -348,7 +553,8 @@ fn clip_from_text(origin: &[u32], tsv: &str, styles: &str, merges: &[u32]) -> Cl
         whole_rows: false,
         whole_cols: false,
         cut: None,
-    }
+    };
+    Ok((clip, downgraded_external_count))
 }
 
 /// Length the pasted block takes along one side: the selection's when it holds the block a whole
@@ -445,12 +651,35 @@ impl WorkbookEngine {
                 return;
             };
             let shown = self.shown_content(&view, store.get_extra(rid, cid));
-            let content = match self.get_cell_formula(sheet, row, col) {
-                Some(formula) => Content::Formula(formula, Box::new(shown)),
-                None if self.spills_from_inside((store.id, rid, cid), rect) => {
-                    Content::Spilled(Box::new(shown))
+            let coord = CellCoord::new(store.id, rid, cid);
+            let content = if let Some(vrec) = self.verbatim_formulas.get(&coord) {
+                Content::VerbatimFormula(
+                    vrec.display_formula.clone(),
+                    Box::new(shown),
+                    (vrec.is_dynamic_array, vrec.is_cse_array, vrec.array_ref),
+                    vrec.unshifted,
+                )
+            } else {
+                match self.get_cell_formula(sheet, row, col) {
+                    Some(formula) => {
+                        let meta = self.bound_formulas.get(&coord).map(|b| {
+                            (
+                                b.is_cse_array,
+                                b.loaded_is_dynamic_array,
+                                b.loaded_array_ref,
+                            )
+                        });
+                        Content::Formula(
+                            formula,
+                            Box::new(shown),
+                            Some(meta.unwrap_or((false, false, None))),
+                        )
+                    }
+                    None if self.spills_from_inside((store.id, rid, cid), rect) => {
+                        Content::Spilled(Box::new(shown))
+                    }
+                    None => shown,
                 }
-                None => shown,
             };
             let cell = ClipCell {
                 content,
@@ -527,6 +756,113 @@ impl WorkbookEngine {
         store
             .and_then(|s| s.rows.index_of(anchor.row).zip(s.cols.index_of(anchor.col)))
             .is_some_and(|(r, c)| rect.contains(r, c))
+    }
+
+    /// Pure-Rust native equivalent of [`Self::paste_cells`] / [`Self::paste_cells_with_values`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn paste_cells_native(
+        &mut self,
+        sheet: u16,
+        target: &[u32],
+        origin: &[u32],
+        tsv: &str,
+        values_tsv: Option<&str>,
+        styles: &str,
+        merges: &[u32],
+        what: &str,
+        operation: &str,
+        skip_blanks: bool,
+        transpose: bool,
+        now_ms: f64,
+    ) -> Result<Vec<u32>, WasmEngineError> {
+        self.paste_cells_checked_inner(
+            sheet,
+            target,
+            origin,
+            tsv,
+            values_tsv,
+            false,
+            styles,
+            merges,
+            what,
+            operation,
+            skip_blanks,
+            transpose,
+            now_ms,
+        )
+    }
+
+    /// Pure-Rust native equivalent of [`Self::paste_cells_same_workbook`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn paste_cells_same_workbook_native(
+        &mut self,
+        sheet: u16,
+        target: &[u32],
+        origin: &[u32],
+        tsv: &str,
+        styles: &str,
+        merges: &[u32],
+        what: &str,
+        operation: &str,
+        skip_blanks: bool,
+        transpose: bool,
+        now_ms: f64,
+    ) -> Result<Vec<u32>, WasmEngineError> {
+        self.paste_cells_checked_inner(
+            sheet,
+            target,
+            origin,
+            tsv,
+            None,
+            true,
+            styles,
+            merges,
+            what,
+            operation,
+            skip_blanks,
+            transpose,
+            now_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paste_cells_checked_inner(
+        &mut self,
+        sheet: u16,
+        target: &[u32],
+        origin: &[u32],
+        tsv: &str,
+        values_tsv: Option<&str>,
+        same_workbook: bool,
+        styles: &str,
+        merges: &[u32],
+        what: &str,
+        operation: &str,
+        skip_blanks: bool,
+        transpose: bool,
+        now_ms: f64,
+    ) -> Result<Vec<u32>, WasmEngineError> {
+        let sheet_id = self.require_sheet_id(sheet)?;
+        self.last_paste_notice = None;
+        let options = PasteOptions::new(what, operation, skip_blanks, transpose);
+        let (clip, downgraded) = clip_from_text_checked(
+            &self.wb,
+            sheet_id,
+            &self.culture,
+            self.external_link_count,
+            same_workbook,
+            options.what.has_formulas(),
+            origin,
+            tsv,
+            values_tsv,
+            styles,
+            merges,
+        )?;
+        let res = self.paste_clip(&clip, sheet, target, &options, now_ms)?;
+        if downgraded > 0 {
+            self.last_paste_notice = Some(("EXTERNAL_FORMULA_PASTED_AS_VALUES", downgraded));
+        }
+        Ok(res)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -677,12 +1013,12 @@ impl WorkbookEngine {
                         shifted(&cell.content, from, (row, col), options.transpose)
                     });
                     let content = match content {
-                        Some(Content::Formula(_, shown) | Content::Spilled(shown))
-                            if !what.has_formulas() =>
-                        {
-                            Some(*shown)
-                        }
-                        other => other,
+                        Some(
+                            Content::Formula(_, shown, _)
+                            | Content::VerbatimFormula(_, shown, _, _)
+                            | Content::Spilled(shown),
+                        ) if !what.has_formulas() => Some(*shown),
+                        other => other.map(|c| drop_outdated_value(c, &cell.content)),
                     };
                     let content = match (content, options.operation) {
                         (Some(content), Some(op)) => {
@@ -836,8 +1172,45 @@ impl WorkbookEngine {
         }
         let wrote = match content {
             None => false,
-            Some(Content::Formula(text, _) | Content::Input(text)) => {
+            Some(Content::Formula(text, shown, Some((is_cse, loaded_da, loaded_rect)))) => {
+                let cached_val = match *shown {
+                    Content::Value(v) => v,
+                    Content::Text(s) => CellValue::Text(self.wb.strings.intern(&s)),
+                    _ => CellValue::Empty,
+                };
+                self.write_internal_formula_cell(
+                    coord.sheet,
+                    at.0,
+                    at.1,
+                    &text,
+                    cached_val,
+                    is_cse,
+                    loaded_da,
+                    loaded_rect,
+                    now,
+                )?;
+                true
+            }
+            Some(Content::Formula(text, _, None) | Content::Input(text)) => {
                 self.apply_single_cell_edit(coord.sheet, at.0, at.1, &text, now, true)?;
+                true
+            }
+            Some(Content::VerbatimFormula(text, shown, (is_da, is_cse, array_ref), moved)) => {
+                let cached_val = match *shown {
+                    Content::Value(v) => v,
+                    Content::Text(s) => CellValue::Text(self.wb.strings.intern(&s)),
+                    _ => CellValue::Empty,
+                };
+                self.write_verbatim_formula_cell_with_meta(
+                    coord,
+                    &text,
+                    cached_val,
+                    is_da,
+                    is_cse,
+                    array_ref,
+                    moved,
+                    now,
+                )?;
                 true
             }
             Some(Content::Blank | Content::Spilled(_)) => {
@@ -861,7 +1234,8 @@ impl WorkbookEngine {
         value: CellValue,
         now: u64,
     ) -> Result<bool, WasmEngineError> {
-        let had_formula = self.bound_formulas.contains_key(&coord);
+        let had_formula = self.bound_formulas.contains_key(&coord)
+            || self.verbatim_formulas.contains_key(&coord);
         let store = self.wb.sheet(coord.sheet);
         let was_blank = store.is_none_or(|s| s.get_value(coord.row, coord.col).is_empty());
         if value.is_empty() && was_blank && !had_formula {
@@ -906,7 +1280,9 @@ impl WorkbookEngine {
         let operand = |content: &Content| match content {
             Content::Blank | Content::Spilled(_) => Some(Operand::Number(0.0)),
             Content::Value(CellValue::Number(n)) => Some(Operand::Number(*n)),
-            Content::Formula(text, _) => Some(Operand::Formula(text.clone())),
+            Content::Formula(text, _, _) | Content::VerbatimFormula(text, _, _, _) => {
+                Some(Operand::Formula(text.clone()))
+            }
             Content::Input(text) => self.typed_number(text).map(Operand::Number),
             Content::Value(_) | Content::Text(_) => None,
         };
@@ -933,6 +1309,7 @@ impl WorkbookEngine {
             (a, b) => Content::Formula(
                 format!("={}{op}{}", term(&a), term(&b)),
                 Box::new(Content::Blank),
+                None,
             ),
         })
     }
@@ -1005,8 +1382,20 @@ impl WorkbookEngine {
                     _ => None,
                 };
                 // Formulas are written below, once all moved cells are in place.
+                let from_pos = (clip.rows[line as usize], clip.left + col);
                 let content = match &cell.content {
                     Content::Formula(..) => None,
+                    Content::VerbatimFormula(
+                        text,
+                        shown,
+                        (is_da, is_cse, rect),
+                        was_unshifted,
+                    ) => Some(Content::VerbatimFormula(
+                        text.clone(),
+                        shown.clone(),
+                        (*is_da, *is_cse, shift_opt_rect(*rect, from_pos, at, false)),
+                        *was_unshifted || from != to || from_pos != at,
+                    )),
                     other => Some(other.clone()),
                 };
                 engine.write_cell(coord, at, content, style, now)?;
@@ -1019,8 +1408,16 @@ impl WorkbookEngine {
             for m in &clip.merges {
                 engine.merge_at(sheet, *m, (top, left), now)?;
             }
-            for (coord, text, is_cse_array) in formulas {
-                touched.push(engine.write_formula(coord, &text, is_cse_array, now)?);
+            for (coord, text, cached_val, is_cse_array, loaded_da, loaded_rect) in formulas {
+                touched.push(engine.write_formula_preserving_cache(
+                    coord,
+                    &text,
+                    cached_val,
+                    is_cse_array,
+                    loaded_da,
+                    loaded_rect,
+                    now,
+                )?);
             }
             Ok(touched)
         })?;
@@ -1040,11 +1437,15 @@ impl WorkbookEngine {
         Ok(result)
     }
 
-    fn write_formula(
+    #[allow(clippy::too_many_arguments)]
+    fn write_formula_preserving_cache(
         &mut self,
         coord: CellCoord,
         text: &str,
+        cached_val: CellValue,
         is_cse_array: bool,
+        loaded_da: bool,
+        loaded_rect: Option<VisualRect>,
         now: u64,
     ) -> Result<CellCoord, WasmEngineError> {
         let at = self
@@ -1054,7 +1455,17 @@ impl WorkbookEngine {
         let Some((row, col)) = at else {
             return Ok(coord);
         };
-        self.apply_single_cell_edit_inner(coord.sheet, row, col, text, now, true, is_cse_array)
+        self.write_internal_formula_cell(
+            coord.sheet,
+            row,
+            col,
+            text,
+            cached_val,
+            is_cse_array,
+            loaded_da,
+            loaded_rect,
+            now,
+        )
     }
 
     fn filled_cells(&self, sheet: u16, rect: VisualRect) -> Vec<CellCoord> {
@@ -1067,7 +1478,18 @@ impl WorkbookEngine {
     }
 
     /// Formulas that change because cells move, with the place each one has afterwards.
-    fn formulas_after_move(&self, moved: &Move) -> Vec<(CellCoord, String, bool)> {
+    #[allow(clippy::type_complexity)]
+    fn formulas_after_move(
+        &self,
+        moved: &Move,
+    ) -> Vec<(
+        CellCoord,
+        String,
+        CellValue,
+        bool,
+        bool,
+        Option<VisualRect>,
+    )> {
         let (Some(source), Some(target)) = (self.wb.sheet(moved.from), self.wb.sheet(moved.to))
         else {
             return Vec::new();
@@ -1134,7 +1556,34 @@ impl WorkbookEngine {
             } else {
                 coord
             };
-            out.push((after, self.formula_text(owner, &ast), rec.is_cse_array));
+            let cached_val = self
+                .wb
+                .sheet(coord.sheet)
+                .map(|s| s.get_value(coord.row, coord.col))
+                .unwrap_or(CellValue::Empty);
+            let shifted_rect = if moves {
+                let (to_r, to_c) = moved.shifted(row, col);
+                rec.loaded_array_ref.and_then(|r| {
+                    let dr = i64::from(to_r) - i64::from(row);
+                    let dc = i64::from(to_c) - i64::from(col);
+                    let r1 = u32::try_from(i64::from(r.top_row) + dr).ok()?;
+                    let c1 = u32::try_from(i64::from(r.left_col) + dc).ok()?;
+                    let r2 = u32::try_from(i64::from(r.bottom_row) + dr).ok()?;
+                    let c2 = u32::try_from(i64::from(r.right_col) + dc).ok()?;
+                    (r2 < EXCEL_MAX_ROWS && c2 < EXCEL_MAX_COLS)
+                        .then(|| VisualRect::normalized(r1, c1, r2, c2))
+                })
+            } else {
+                rec.loaded_array_ref
+            };
+            out.push((
+                after,
+                self.formula_text(owner, &ast),
+                cached_val,
+                rec.is_cse_array,
+                rec.loaded_is_dynamic_array,
+                shifted_rect,
+            ));
         }
         out
     }
@@ -1212,13 +1661,80 @@ impl WorkbookEngine {
                 }
             });
             if changed {
-                edits.push((coord, self.formula_text(to, &ast), rec.is_cse_array));
+                let cached_val = self
+                    .wb
+                    .sheet(coord.sheet)
+                    .map(|s| s.get_value(coord.row, coord.col))
+                    .unwrap_or(CellValue::Empty);
+                edits.push((
+                    coord,
+                    self.formula_text(to, &ast),
+                    cached_val,
+                    rec.is_cse_array,
+                    rec.loaded_is_dynamic_array,
+                    rec.loaded_array_ref,
+                ));
+            }
+        }
+        let mut verbatim_edits = Vec::new();
+        if let (Some(orig_name), Some(new_name)) = (
+            self.wb.sheet(from).map(|s| s.name.clone()),
+            self.wb.sheet(to).map(|s| s.name.clone()),
+        ) {
+            for (&coord, vrec) in self
+                .verbatim_formulas
+                .iter()
+                .filter(|(at, _)| at.sheet == to)
+            {
+                let rewritten = super::structure::rewrite_sheet_refs_in_formula(
+                    &vrec.xml_formula,
+                    &orig_name,
+                    &new_name,
+                );
+                if rewritten != vrec.xml_formula {
+                    let cached_val = self
+                        .wb
+                        .sheet(coord.sheet)
+                        .map(|s| s.get_value(coord.row, coord.col))
+                        .unwrap_or(CellValue::Empty);
+                    verbatim_edits.push((
+                        coord,
+                        format!("={rewritten}"),
+                        cached_val,
+                        vrec.is_dynamic_array,
+                        vrec.is_cse_array,
+                        vrec.array_ref,
+                        vrec.unshifted,
+                    ));
+                }
             }
         }
         let mut touched = Vec::with_capacity(edits.len());
-        for (coord, text, is_cse_array) in edits {
-            let at = self.write_formula(coord, &text, is_cse_array, now)?;
+        for (coord, text, cached_val, is_cse_array, loaded_da, loaded_rect) in edits {
+            let at = self.write_formula_preserving_cache(
+                coord,
+                &text,
+                cached_val,
+                is_cse_array,
+                loaded_da,
+                loaded_rect,
+                now,
+            )?;
             touched.push((at.sheet, at.row, at.col));
+        }
+        for (coord, display_formula, cached_val, is_da, is_cse, array_ref, unshifted) in
+            verbatim_edits
+        {
+            self.write_verbatim_formula_cell_with_meta(
+                coord,
+                &display_formula,
+                cached_val,
+                is_da,
+                is_cse,
+                array_ref,
+                unshifted,
+                now,
+            )?;
         }
         self.resync_formulas_and_recalc(&touched);
         Ok(())
@@ -1329,7 +1845,8 @@ impl WorkbookEngine {
                         Some(Seed::Text(text)) => Content::Text(text),
                         Some(Seed::Other) | None => {
                             let from = (clip.rows[r as usize], clip.left + c);
-                            shifted(&cell.content, from, (row, col), false)
+                            let content = shifted(&cell.content, from, (row, col), false);
+                            drop_outdated_value(content, &cell.content)
                         }
                     });
                     if what.has_links() {
@@ -1642,18 +2159,59 @@ fn move_reference(
     }
 }
 
+fn shift_opt_rect(
+    rect_opt: Option<VisualRect>,
+    from: (u32, u32),
+    to: (u32, u32),
+    transpose: bool,
+) -> Option<VisualRect> {
+    if transpose {
+        return None;
+    }
+    let rect = rect_opt?;
+    let dr = i64::from(to.0) - i64::from(from.0);
+    let dc = i64::from(to.1) - i64::from(from.1);
+    let r1 = u32::try_from(i64::from(rect.top_row) + dr).ok()?;
+    let c1 = u32::try_from(i64::from(rect.left_col) + dc).ok()?;
+    let r2 = u32::try_from(i64::from(rect.bottom_row) + dr).ok()?;
+    let c2 = u32::try_from(i64::from(rect.right_col) + dc).ok()?;
+    (r2 < EXCEL_MAX_ROWS && c2 < EXCEL_MAX_COLS).then(|| VisualRect::normalized(r1, c1, r2, c2))
+}
+
 /// `content` as it reads in the cell `to` after being copied from `from`.
 fn shifted(content: &Content, from: (u32, u32), to: (u32, u32), transpose: bool) -> Content {
     match content {
-        Content::Formula(text, shown) => {
+        Content::Formula(text, shown, meta) => {
             let text = if transpose {
                 transpose_formula(text, from, to)
             } else {
                 translate_shared_formula(text, from, to)
             };
-            Content::Formula(text, shown.clone())
+            let next_meta = meta.map(|(is_cse, is_da, rect)| {
+                (is_cse, is_da, shift_opt_rect(rect, from, to, transpose))
+            });
+            Content::Formula(text, shown.clone(), next_meta)
+        }
+        Content::VerbatimFormula(text, shown, (is_da, is_cse, rect), was_unshifted) => {
+            Content::VerbatimFormula(
+                text.clone(),
+                shown.clone(),
+                (*is_da, *is_cse, shift_opt_rect(*rect, from, to, transpose)),
+                *was_unshifted || from != to || transpose,
+            )
         }
         other => other.clone(),
+    }
+}
+
+/// A copied formula that now reads other cells must not start from the value of its source: it
+/// would be kept, and look right, when the new external reference has no cached value.
+fn drop_outdated_value(content: Content, source: &Content) -> Content {
+    match (content, source) {
+        (Content::Formula(text, _, meta), Content::Formula(before, ..)) if text != *before => {
+            Content::Formula(text, Box::new(Content::Blank), meta)
+        }
+        (content, _) => content,
     }
 }
 

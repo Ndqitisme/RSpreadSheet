@@ -18,30 +18,35 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rspreadsheet_calc::CalcGraph;
+use rspreadsheet_calc::{
+    CalcGraph, SheetReferenceResolver, parse_formula, scan_raw_external_workbook_indices,
+};
 use rspreadsheet_collab::{
     AckCheckpointFrame, BOOTSTRAP_PEER_ID, CellContent, CellRegister, CollabReplica,
     CompactedState, CrdtOp, CrdtValue, ErrorFrame, Hlc, LwwReg, MAX_COLOR_SLOT,
-    MAX_RSWS_FRAME_BYTES, OpDeltaFrame, OpId, OpPayload, PresenceUpdateFrame, RswsCodecOptions,
-    RswsFrame, RswsPeerPresence, ServerWelcomeFrame, StateVector, decode_compacted_state,
-    decode_rsop_delta, encode_compacted_state, encode_rsws_frame_with_options, rsws_error_code,
+    MAX_RSWS_FRAME_BYTES, OpDeltaFrame, OpId, OpPayload, PresenceUpdateFrame, Record,
+    RswsCodecOptions, RswsFrame, RswsPeerPresence, ServerWelcomeFrame, StateVector,
+    decode_compacted_state, decode_rsop_delta, encode_compacted_state,
+    encode_rsws_frame_with_options, rsws_error_code,
 };
 use rspreadsheet_locale::NumberCulture;
 use rspreadsheet_model::utf8::{prefix_at_most_bytes, strip_ascii_prefix_ignore_case};
 use rspreadsheet_model::{
     BorderEdge, BorderStyle, CellBorders, CellCoord, CellStyle, CellValue, ColId, FormulaId,
-    HorizontalAlign, MAX_PEER_ID, RowId, SheetId, SheetStore, StyleId, UnderlineStyle,
-    UnknownPartsStore, VerticalAlign, Workbook,
+    HorizontalAlign, MAX_PEER_ID, RowId, SheetId, SheetStore, StringInterner, StyleId,
+    UnderlineStyle, UnknownPartsStore, VerticalAlign, VisualRect, Workbook,
 };
 use rspreadsheet_xlsx::{
-    DEFAULT_MAX_UNCOMPRESSED_BYTES, DeferredFormula, FormulaExport, LoadOptions, MapFormulaSource,
-    extract_xf0_style, read_xlsx_bytes, write_xlsx_bytes_with_xf0,
+    DEFAULT_MAX_UNCOMPRESSED_BYTES, DeferredFormula, ExternalLinkCache, FormulaExport, LoadOptions,
+    MapFormulaSource, extract_external_link_count, extract_xf0_style, parse_external_link_cache,
+    read_xlsx_bytes, write_xlsx_bytes_with_xf0,
 };
 use tokio::sync::{Mutex, mpsc};
 
 use crate::auth::RoomRole;
 use crate::crdt_formula::{
-    ServerFormulaProjector, is_encoded_crdt_dynamic_array_formula, is_encoded_crdt_formula,
+    ServerFormulaProjector, decode_anchored_formula, is_encoded_crdt_dynamic_array_formula,
+    is_encoded_crdt_formula,
 };
 use crate::error::{ServerError, StorageError};
 use crate::storage::{
@@ -57,6 +62,36 @@ pub const DEFAULT_MAX_PEERS_PER_ROOM: usize = 64;
 
 /// Bounded outbound frame queue depth per connected WebSocket peer.
 pub const PEER_OUTBOUND_QUEUE_CAPACITY: usize = 256;
+
+/// High-bit sentinel base for unparseable formulas on server `.xlsx` export so they can NEVER
+/// collide with `CalcGraph`'s sequential `1..` `FormulaId` space.
+const SERVER_FALLBACK_FORMULA_ID_BASE: u32 = 0x8000_0000;
+
+struct ServerExternalLinkResolver(ExternalLinkCache);
+
+impl SheetReferenceResolver for ServerExternalLinkResolver {
+    fn resolve_sheet<'a>(&'a self, name: &str) -> Option<(&'a SheetStore, &'a StringInterner)> {
+        self.0.resolve_sheet(name)
+    }
+
+    fn has_cached_cell(&self, name: &str, visual_row: u32, visual_col: u32) -> bool {
+        self.0.has_cached_cell(name, visual_row, visual_col)
+    }
+
+    fn has_cached_range(
+        &self,
+        name: &str,
+        rect: VisualRect,
+        whole_cols: bool,
+        whole_rows: bool,
+    ) -> bool {
+        self.0.has_cached_range(name, rect, whole_cols, whole_rows)
+    }
+
+    fn resolve_external_defined_name(&self, book_or_sheet: &str, name: &str) -> Option<String> {
+        self.0.resolve_external_defined_name(book_or_sheet, name)
+    }
+}
 
 /// Size of the deltas a joining peer receives the workbook in.
 const MAX_CATCH_UP_DELTA_BYTES: usize = 4 * 1024 * 1024;
@@ -708,8 +743,20 @@ impl RoomState {
     fn build_export_workbook(&self) -> (Workbook, MapFormulaSource) {
         let mut export_wb = self.wb.clone();
         restore_xf0_style_in_export_workbook(&mut export_wb);
+        // Clear any stale `FormulaId`s on `export_wb` BEFORE binding so unparseable formulas can
+        // never inherit or collide with `CalcGraph` `FormulaId(1..)` handles.
+        for sh in &mut export_wb.sheets {
+            let clear_coords: Vec<(RowId, ColId)> = sh
+                .iter_populated_cells()
+                .into_iter()
+                .filter_map(|(_, _, rid, cid, view)| view.formula.map(|_| (rid, cid)))
+                .collect();
+            for (rid, cid) in clear_coords {
+                sh.set_formula(rid, cid, None);
+            }
+        }
         let mut formula_src = MapFormulaSource::new();
-        let mut next_fid: u32 = 1;
+        let mut next_fallback_fid: u32 = SERVER_FALLBACK_FORMULA_ID_BASE;
 
         // Every baseline and collaborative formula lives on its stable 64-bit `(SheetId, RowId, ColId)`
         // inside `self.replica` (`CellContent.formula`), surviving arbitrary `InsertRows`/`DeleteRows`,
@@ -727,9 +774,15 @@ impl RoomState {
         all_coords.dedup();
 
         // Project any `\x1fRSF1:...` CRDT-anchored AST formulas emitted by `WorkbookEngine`
-        // Web/WASM clients into canonical `en-US` A1 formulas before binding/serializing to OpenXML.
-        let mut resolved_formulas: Vec<(CellCoord, String, bool)> =
-            Vec::with_capacity(all_coords.len());
+        // Web/WASM clients into canonical `en-US` A1 formulas before binding/serializing to OpenXML,
+        // and decode any `\x1fRSV1:...` multi-cell array metadata envelope.
+        let mut resolved_formulas: Vec<(
+            CellCoord,
+            String,
+            bool,
+            bool,
+            Option<rspreadsheet_model::VisualRect>,
+        )> = Vec::with_capacity(all_coords.len());
         {
             let mut projector = ServerFormulaProjector::new(&export_wb, &self.replica);
             for coord in all_coords {
@@ -742,49 +795,67 @@ impl RoomState {
                 if !is_live {
                     continue;
                 }
-                let encoded_crdt = is_encoded_crdt_formula(raw_formula);
+                let (unwrapped, meta_da, meta_rect) =
+                    rspreadsheet_model::formula_refs::decode_crdt_array_formula_meta(raw_formula);
+                let encoded_crdt = is_encoded_crdt_formula(unwrapped);
                 let resolved = if encoded_crdt {
-                    let Some(projected) = projector.project_encoded(coord.sheet, raw_formula)
+                    let Some(projected) = projector.project_encoded(coord.sheet, unwrapped)
                     else {
                         continue;
                     };
                     projected
                 } else {
-                    raw_formula.to_owned()
+                    unwrapped.to_owned()
                 };
                 let trimmed = resolved.trim();
                 let clean = trimmed.strip_prefix('=').unwrap_or(trimmed).trim();
                 if clean.is_empty() {
                     continue;
                 }
-                resolved_formulas.push((coord, clean.to_owned(), encoded_crdt));
+                resolved_formulas.push((
+                    coord,
+                    clean.to_owned(),
+                    encoded_crdt,
+                    meta_da,
+                    meta_rect,
+                ));
             }
         }
 
-        // Bind and evaluate formulas on `export_wb` so Web/WASM CRDT formulas (`value = Empty` +
-        // `formula = "\x1fRSF1:..."`) export both valid OpenXML `<f>` expressions (`_xlfn.` +
-        // `XLDAPR` `spill_ref`) AND accurate cached `<v>` results, while preserving pre-existing
-        // non-error cached `<v>` values on untouched imported Excel formulas (e.g. external add-ins).
+        // Bind and evaluate formulas on `export_wb` (canonical UTC `tz_offset_minutes = 0`) so
+        // Web/WASM CRDT formulas (`value = Empty` + `formula = "\x1fRSF1:..."`) export both valid
+        // OpenXML `<f>` expressions (`_xlfn.` + `XLDAPR` `spill_ref`) AND accurate cached `<v>`
+        // results, while evaluating mixed external formulas against `xl/externalLinks/` caches
+        // and preserving pre-existing cached `<v>` values on unparseable/uncached formulas.
         let mut calc = CalcGraph::with_culture(NumberCulture::EN_US);
+        let ext_cache = parse_external_link_cache(&export_wb);
+        if !ext_cache.is_empty() {
+            calc.set_sheet_resolver(Some(Arc::new(ServerExternalLinkResolver(ext_cache))));
+        }
         let mut pre_existing_cached: HashMap<CellCoord, CellValue> = HashMap::new();
         let mut bound_fids: HashMap<CellCoord, FormulaId> = HashMap::new();
-        let mut any_needs_eval = false;
+        let mut any_needs_eval =
+            self.dirty_since_save || self.mutation_gen > 0 || self.replica.oplog_len() > 0;
 
-        for &(coord, ref clean, encoded_crdt) in &resolved_formulas {
+        for &(coord, ref clean, encoded_crdt, _, _) in &resolved_formulas {
             let cur_val = export_wb
                 .sheet(coord.sheet)
                 .map(|s| s.get_value(coord.row, coord.col))
                 .unwrap_or(CellValue::Empty);
+            let has_result = !cur_val.is_empty() && !matches!(cur_val, CellValue::Error(_));
             if encoded_crdt || cur_val.is_empty() {
                 any_needs_eval = true;
-            } else if !matches!(cur_val, CellValue::Error(_)) {
+            } else if has_result {
                 pre_existing_cached.insert(coord, cur_val);
             }
 
             let with_eq = format!("={clean}");
-            if let Ok(fid) =
-                calc.parse_and_bind(&export_wb, (coord.sheet, coord.row, coord.col), &with_eq)
-            {
+            if let Ok(ast) = parse_formula(&export_wb, coord.sheet, &with_eq) {
+                // The result saved by Excel stays, for this cell and for the cells that read it.
+                if has_result && ast.calls_unknown_function(&export_wb, coord.sheet) {
+                    continue;
+                }
+                let fid = calc.install_bound_ast(&export_wb, coord, ast);
                 if attach_formula_on_live_cell(&mut export_wb, coord, fid) {
                     bound_fids.insert(coord, fid);
                 }
@@ -794,18 +865,34 @@ impl RoomState {
         if any_needs_eval && !bound_fids.is_empty() {
             let _ = calc.recalculate_all(&mut export_wb);
             for (coord, saved_val) in pre_existing_cached {
-                if let Some(sh) = export_wb.sheet_mut(coord.sheet) {
-                    if matches!(sh.get_value(coord.row, coord.col), CellValue::Error(_)) {
-                        sh.set_value(coord.row, coord.col, saved_val);
+                let should_preserve = calc.is_stale_external_cell(coord)
+                    || bound_fids
+                        .get(&coord)
+                        .and_then(|&fid| calc.ast_of(fid))
+                        .is_some_and(|ast| {
+                            calc.ast_has_uncached_or_unparseable_dep(&export_wb, coord.sheet, ast)
+                        });
+                if should_preserve {
+                    if let Some(sh) = export_wb.sheet_mut(coord.sheet) {
+                        if matches!(sh.get_value(coord.row, coord.col), CellValue::Error(_)) {
+                            sh.set_value(coord.row, coord.col, saved_val);
+                        }
                     }
                 }
             }
         }
 
-        for (coord, clean, _) in resolved_formulas {
+        let format_rect_a1 = |rect: rspreadsheet_model::VisualRect| -> String {
+            let a = rspreadsheet_model::format_a1(rect.top_row, rect.left_col, false, false);
+            let b = rspreadsheet_model::format_a1(rect.bottom_row, rect.right_col, false, false);
+            if a == b { a } else { format!("{a}:{b}") }
+        };
+
+        for (coord, clean, _, meta_da, meta_rect) in resolved_formulas {
             if let Some(&fid) = bound_fids.get(&coord) {
                 let calc_exp = calc.formula_export(&export_wb, fid);
-                let is_da = self.dynamic_array_coords.contains(&coord)
+                let is_da = meta_da
+                    || self.dynamic_array_coords.contains(&coord)
                     || is_excel365_dynamic_array_formula(&clean)
                     || calc_exp.as_ref().is_some_and(|e| e.is_dynamic_array);
                 let is_cse = !is_da && self.replica.cell_is_cse_array(coord);
@@ -814,13 +901,17 @@ impl RoomState {
                 } else {
                     None
                 };
-                if is_cse && spill_ref.is_none() {
-                    if let Some(sh) = export_wb.sheet(coord.sheet) {
-                        if let (Some(vr), Some(vc)) =
-                            (sh.rows.index_of(coord.row), sh.cols.index_of(coord.col))
-                        {
-                            spill_ref =
-                                Some(rspreadsheet_model::format_a1(vr, vc, false, false));
+                if spill_ref.is_none() {
+                    if let Some(rect) = meta_rect {
+                        spill_ref = Some(format_rect_a1(rect));
+                    } else if is_cse {
+                        if let Some(sh) = export_wb.sheet(coord.sheet) {
+                            if let (Some(vr), Some(vc)) =
+                                (sh.rows.index_of(coord.row), sh.cols.index_of(coord.col))
+                            {
+                                spill_ref =
+                                    Some(rspreadsheet_model::format_a1(vr, vc, false, false));
+                            }
                         }
                     }
                 }
@@ -833,19 +924,30 @@ impl RoomState {
                     },
                 );
             } else {
-                while bound_fids.values().any(|f| f.0 == next_fid) {
-                    next_fid = next_fid.saturating_add(1);
-                }
-                let fallback_fid = FormulaId(next_fid);
-                next_fid = next_fid.saturating_add(1);
+                let fallback_fid = FormulaId(next_fallback_fid);
+                next_fallback_fid = next_fallback_fid.saturating_add(1);
                 if attach_formula_on_live_cell(&mut export_wb, coord, fallback_fid) {
+                    let is_da = meta_da
+                        || self.dynamic_array_coords.contains(&coord)
+                        || is_excel365_dynamic_array_formula(&clean);
+                    let is_cse = !is_da && self.replica.cell_is_cse_array(coord);
+                    let mut spill_ref = meta_rect.map(format_rect_a1);
+                    if spill_ref.is_none() && is_cse {
+                        if let Some(sh) = export_wb.sheet(coord.sheet) {
+                            if let (Some(vr), Some(vc)) =
+                                (sh.rows.index_of(coord.row), sh.cols.index_of(coord.col))
+                            {
+                                spill_ref =
+                                    Some(rspreadsheet_model::format_a1(vr, vc, false, false));
+                            }
+                        }
+                    }
                     formula_src.insert_coord(
                         coord,
                         FormulaExport {
-                            is_dynamic_array: self.dynamic_array_coords.contains(&coord)
-                                || is_excel365_dynamic_array_formula(&clean),
+                            is_dynamic_array: is_da,
                             xml_formula: clean,
-                            spill_ref: None,
+                            spill_ref,
                         },
                     );
                 }
@@ -869,6 +971,90 @@ fn bootstrap_replica_with_formulas(
     dynamic_array_coords: &mut HashSet<CellCoord>,
     now_ms: u64,
 ) -> Result<(), ServerError> {
+    let mut anchored_by_coord: HashMap<CellCoord, String> = HashMap::new();
+    if !deferred.is_empty() {
+        let mut calc = CalcGraph::with_culture(NumberCulture::EN_US);
+        let ext_cache = parse_external_link_cache(wb);
+        if !ext_cache.is_empty() {
+            calc.set_sheet_resolver(Some(Arc::new(ServerExternalLinkResolver(ext_cache))));
+        }
+        let formula_coord_set: HashSet<CellCoord> = deferred.iter().map(|df| df.coord).collect();
+        for df in deferred {
+            if let Some(sheet) = wb.sheet_mut(df.coord.sheet) {
+                sheet.set_formula(df.coord.row, df.coord.col, None);
+            }
+        }
+        let mut loaded_spill_ghosts: HashSet<CellCoord> = HashSet::new();
+        for df in deferred {
+            let trimmed = df.formula.trim();
+            let clean_body = trimmed.strip_prefix('=').unwrap_or(trimmed).trim();
+            if clean_body.is_empty() {
+                continue;
+            }
+            let with_eq = format!("={clean_body}");
+            let cell_tuple = (df.coord.sheet, df.coord.row, df.coord.col);
+            if let Ok(mut fid) = calc.parse_and_bind(wb, cell_tuple, &with_eq) {
+                let expansions = calc
+                    .ast_of(fid)
+                    .map(|ast| {
+                        crate::crdt_formula::collect_pending_tail_grid_expansion(
+                            wb,
+                            df.coord.sheet,
+                            ast,
+                        )
+                    })
+                    .unwrap_or_default();
+                if !expansions.is_empty() {
+                    for (sid, need_r, need_c) in expansions {
+                        if let Some(st) = wb.sheet_mut(sid) {
+                            let r = st.rows.len().max(need_r);
+                            let c = st.cols.len().max(need_c);
+                            let _ = st.ensure_grid_size(r, c);
+                        }
+                    }
+                    if let Ok(rebound_fid) = calc.parse_and_bind(wb, cell_tuple, &with_eq) {
+                        fid = rebound_fid;
+                    }
+                }
+                if let Some(ast) = calc.ast_of(fid) {
+                    let can_recompute_spill =
+                        !calc.ast_has_uncached_or_unparseable_dep(wb, df.coord.sheet, ast);
+                    if can_recompute_spill {
+                        if let Some(rect) = df.array_ref {
+                            if !rect.is_single_cell() {
+                                if let Some(sheet) = wb.sheet(df.coord.sheet) {
+                                    for vr in rect.top_row..=rect.bottom_row {
+                                        for vc in rect.left_col..=rect.right_col {
+                                            if let Some((rid, cid)) = sheet.cell_ids_at(vr, vc) {
+                                                let c = CellCoord::new(df.coord.sheet, rid, cid);
+                                                if c != df.coord && !formula_coord_set.contains(&c)
+                                                {
+                                                    loaded_spill_ghosts.insert(c);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let detached = crate::crdt_formula::detach_ast_for_collab(wb, ast);
+                    let encoded = crate::crdt_formula::encode_anchored_formula(wb, &detached);
+                    anchored_by_coord.insert(df.coord, encoded);
+                }
+            }
+        }
+        // Strip cached dynamic-array spill ghost `<v>` cells BEFORE `bootstrap_from_workbook`
+        // so spilled cached values are never committed as permanent CRDT constants (`#SPILL!`).
+        for g in loaded_spill_ghosts {
+            if let Some(sheet) = wb.sheet_mut(g.sheet) {
+                if !sheet.get_value(g.row, g.col).is_empty() {
+                    sheet.set_value(g.row, g.col, CellValue::Empty);
+                }
+            }
+        }
+    }
+
     replica.bootstrap_from_workbook(wb, now_ms);
     formula_coords.clear();
     dynamic_array_coords.clear();
@@ -910,8 +1096,21 @@ fn bootstrap_replica_with_formulas(
             continue;
         }
 
-        let crdt_formula = format!("={clean_body}");
+        let inner_formula = anchored_by_coord
+            .get(&df.coord)
+            .cloned()
+            .unwrap_or_else(|| format!("={clean_body}"));
+        let crdt_formula = rspreadsheet_model::formula_refs::encode_crdt_array_formula_meta(
+            &inner_formula,
+            df.is_dynamic_array,
+            df.array_ref,
+        );
         let is_cse_array = !df.is_dynamic_array && df.array_ref.is_some();
+        let cached_val = wb
+            .sheet(df.coord.sheet)
+            .map(|s| s.get_value(df.coord.row, df.coord.col))
+            .unwrap_or(CellValue::Empty);
+        let crdt_val = CrdtValue::from_model(&cached_val, wb);
         if let Some(reg) = snap.cells.get_mut(&df.coord) {
             if reg.content.origin_op.seq > 0 {
                 reg.content.value.formula = Some(crdt_formula);
@@ -921,7 +1120,7 @@ fn bootstrap_replica_with_formulas(
                 let oid = OpId::new(BOOTSTRAP_PEER_ID, next_boot_seq);
                 reg.content = LwwReg::new(
                     CellContent {
-                        value: CrdtValue::Empty,
+                        value: crdt_val,
                         formula: Some(crdt_formula),
                         is_cse_array,
                     },
@@ -938,7 +1137,7 @@ fn bootstrap_replica_with_formulas(
                 CellRegister {
                     content: LwwReg::new(
                         CellContent {
-                            value: CrdtValue::Empty,
+                            value: crdt_val,
                             formula: Some(crdt_formula),
                             is_cse_array,
                         },
@@ -1798,6 +1997,10 @@ fn is_dynamic_array_function_name(name: &str) -> bool {
 /// suppression and ignoring string literals, quoted sheet names, structured table references
 /// (`[#Data]`), and error literals (`#N/A`, `#REF!`).
 fn is_excel365_dynamic_array_formula(raw: &str) -> bool {
+    let (raw, meta_da, _) = rspreadsheet_model::formula_refs::decode_crdt_array_formula_meta(raw);
+    if meta_da {
+        return true;
+    }
     if is_encoded_crdt_formula(raw) {
         return is_encoded_crdt_dynamic_array_formula(raw);
     }
@@ -1918,14 +2121,52 @@ fn is_excel365_dynamic_array_formula(raw: &str) -> bool {
     false
 }
 
+fn validate_formula_external_links(
+    wb: &Workbook,
+    sheet: SheetId,
+    raw_formula: &str,
+    max_links: u32,
+) -> Result<(), String> {
+    let (raw_formula, _, _) =
+        rspreadsheet_model::formula_refs::decode_crdt_array_formula_meta(raw_formula);
+    if is_encoded_crdt_formula(raw_formula) {
+        if let Some(ast) = decode_anchored_formula(raw_formula) {
+            if let Some(bad_idx) = ast.invalid_external_workbook_index(max_links) {
+                return Err(format!(
+                    "[WASM_INVALID_EXTERNAL_LINK] External workbook link [{bad_idx}] does not exist (valid range: 1..={max_links})."
+                ));
+            }
+        }
+        return Ok(());
+    }
+    if let Ok(ast) = parse_formula(wb, sheet, raw_formula) {
+        if let Some(bad_idx) = ast.invalid_external_workbook_index(max_links) {
+            return Err(format!(
+                "[WASM_INVALID_EXTERNAL_LINK] External workbook link [{bad_idx}] does not exist (valid range: 1..={max_links})."
+            ));
+        }
+        return Ok(());
+    }
+    for idx in scan_raw_external_workbook_indices(raw_formula) {
+        if idx == 0 || idx > max_links {
+            return Err(format!(
+                "[WASM_INVALID_EXTERNAL_LINK] External workbook link [{idx}] does not exist (valid range: 1..={max_links})."
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Strictly validates incoming client `RSOP v1` operations BEFORE writing to `.rswal` or mutating
 /// in-memory CRDT state:
 /// - Rejects `OpPayload::CompactedWatermark` (only the server may synthesize compaction watermarks).
 /// - Rejects `BOOTSTRAP_PEER_ID` (`0`) and bootstrap/zero HLC timestamps.
 /// - Rejects `u64::MAX` or excessive forward sequence jumps that could poison `StateVector`.
+/// - Rejects formulas referencing external workbook indices `[n]` outside `1..=external_link_count`.
 /// - Simulates HLC drift & overflow checks on a 12-byte copy so `replica.import_remote_delta` is
 ///   guaranteed infallible once `wal.append_and_sync` commits.
 fn validate_client_delta_ops(
+    wb: &Workbook,
     incoming_ops: &[CrdtOp],
     sv_before: &StateVector,
     current_hlc: Hlc,
@@ -1933,11 +2174,17 @@ fn validate_client_delta_ops(
 ) -> Result<(), String> {
     let mut sim_hlc = current_hlc;
     let mut max_seq_by_peer: HashMap<u32, u64> = HashMap::new();
+    let max_external_links = extract_external_link_count(wb);
+    let default_sheet = wb.sheets.first().map(|s| s.id).unwrap_or(SheetId(0));
 
     for op in incoming_ops {
-        if matches!(op.payload, OpPayload::CompactedWatermark { .. }) {
+        if matches!(
+            op.payload,
+            OpPayload::CompactedWatermark { .. } | OpPayload::WorkbookBaselineSync(_)
+        ) {
             return Err(
-                "client OP_DELTA is not permitted to inject CompactedWatermark".to_string(),
+                "client OP_DELTA is not permitted to inject server-only baseline/compaction ops"
+                    .to_string(),
             );
         }
         if op.id.peer_id == BOOTSTRAP_PEER_ID {
@@ -1966,6 +2213,46 @@ fn validate_client_delta_ops(
         }
         if op.id.seq > known_max {
             max_seq_by_peer.insert(op.id.peer_id, op.id.seq);
+        }
+
+        match &op.payload {
+            OpPayload::SetCellContent { coord, content } => {
+                if let Some(ref f) = content.formula {
+                    validate_formula_external_links(wb, coord.sheet, f, max_external_links)?;
+                }
+            }
+            OpPayload::SetRecord {
+                record: Some(rec), ..
+            } => match rec {
+                Record::DefinedName(dn) => {
+                    let sc = dn.scope.unwrap_or(default_sheet);
+                    validate_formula_external_links(wb, sc, &dn.formula, max_external_links)?;
+                }
+                Record::ConditionalFormat(cf) => {
+                    let mut kind_copy = cf.kind.clone();
+                    for f in kind_copy.formulas_mut() {
+                        validate_formula_external_links(
+                            wb,
+                            default_sheet,
+                            f,
+                            max_external_links,
+                        )?;
+                    }
+                }
+                Record::DataValidation(dv) => {
+                    let mut kind_copy = dv.kind.clone();
+                    for f in kind_copy.formulas_mut() {
+                        validate_formula_external_links(
+                            wb,
+                            default_sheet,
+                            f,
+                            max_external_links,
+                        )?;
+                    }
+                }
+                Record::Hyperlink(_) => {}
+            },
+            _ => {}
         }
 
         sim_hlc
@@ -2168,7 +2455,15 @@ impl RoomHandle {
 
         // A large workbook follows the welcome in further deltas.
         let max_delta = MAX_CATCH_UP_DELTA_BYTES.min(guard.max_frame_bytes / 2);
-        let deltas = guard.replica.export_deltas_since(client_state_vector, max_delta)?;
+        let mut deltas = guard.replica.export_deltas_since(client_state_vector, max_delta)?;
+        // One attached part (an image, a pivot cache) can be larger than any frame. The peer then
+        // joins without the attached parts; the room keeps them for its own saves.
+        let largest = guard.max_frame_bytes - guard.max_frame_bytes / 16;
+        if deltas.iter().any(|d| d.len() > largest) {
+            deltas = guard
+                .replica
+                .export_deltas_without_attachments(client_state_vector, max_delta)?;
+        }
         let mut deltas = deltas.into_iter();
         let missing_delta = deltas.next().unwrap_or_default();
 
@@ -2294,6 +2589,7 @@ impl RoomHandle {
                 .map_err(|e| OpDeltaReject::MalformedDelta(e.to_string()))?;
 
             validate_client_delta_ops(
+                &guard.wb,
                 &incoming_ops,
                 &sv_before,
                 guard.replica.current_hlc(),
@@ -3947,6 +4243,358 @@ mod tests {
             Err(other) => panic!("expected DecompressionLimitExceeded(256 MiB), got {other:?}"),
         }
 
+        mgr.close_all_wals().await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn server_preserves_unparseable_formulas_validates_ext_links_and_recalcs_ext_cache() {
+        let ct = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/externalLinks/externalLink1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.externalLink+xml"/>
+</Types>"#;
+        let root_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#;
+        let wb_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets>
+  <externalReferences><externalReference r:id="rId3"/></externalReferences>
+</workbook>"#;
+        let wb_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLink" Target="externalLinks/externalLink1.xml"/>
+</Relationships>"#;
+        let styles = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>
+  <fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>
+  <borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
+  <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+  <cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs>
+</styleSheet>"#;
+        let ext_link = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<externalLink xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <externalBook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:id="rId1">
+    <sheetNames><sheetName val="Sheet1"/></sheetNames>
+    <sheetDataSet>
+      <sheetData sheetId="0">
+        <row r="1"><cell r="A1"><v>42</v></cell></row>
+      </sheetData>
+    </sheetDataSet>
+  </externalBook>
+</externalLink>"#;
+        let ext_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLinkPath" Target="Catalog.xlsx" TargetMode="External"/>
+</Relationships>"#;
+        let sheet1 = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1"><c r="A1"><f>1+1</f><v>2</v></c></row>
+    <row r="2"><c r="A2"><f>SUM(Bang1[Gia])</f><v>6</v></c></row>
+    <row r="3"><c r="A3"><f>[1]Sheet1!A1+B3</f><v>52</v></c><c r="B3"><v>10</v></c></row>
+  </sheetData>
+</worksheet>"#;
+
+        let mut opc = rspreadsheet_xlsx::OpcWriter::with_deflate_level(1);
+        for (p, x) in [
+            ("[Content_Types].xml", ct),
+            ("_rels/.rels", root_rels),
+            ("xl/workbook.xml", wb_xml),
+            ("xl/_rels/workbook.xml.rels", wb_rels),
+            ("xl/styles.xml", styles),
+            ("xl/worksheets/sheet1.xml", sheet1),
+            ("xl/externalLinks/externalLink1.xml", ext_link),
+            ("xl/externalLinks/_rels/externalLink1.xml.rels", ext_rels),
+        ] {
+            if let Err(e) = opc.add_auto(p, x.as_bytes()) {
+                panic!("opc.add_auto({p}) failed: {e}");
+            }
+        }
+        let xlsx_bytes = opc.finish();
+
+        let dir = std::env::temp_dir().join(format!(
+            "rspreadsheet_srv_r2_{}_{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        if let Err(e) = fs::create_dir_all(&dir) {
+            panic!("create_dir_all failed: {e}");
+        }
+        if let Err(e) = fs::write(dir.join("room_r2.xlsx"), &xlsx_bytes) {
+            panic!("write room_r2.xlsx failed: {e}");
+        }
+
+        let mgr = match RoomManager::new_async(RoomManagerConfig {
+            data_dir: dir.clone(),
+            auto_create_rooms: false,
+            ..RoomManagerConfig::default()
+        })
+        .await
+        {
+            Ok(m) => m,
+            Err(e) => panic!("RoomManager::new_async failed: {e}"),
+        };
+        let room = match mgr.open_or_create_room("room_r2").await {
+            Ok(r) => r,
+            Err(e) => panic!("open_or_create_room failed: {e}"),
+        };
+
+        // 1. Reject invalid external links inside client CRDT deltas BEFORE mutating WAL/RAM
+        //    (plain `[9]`, single-quoted hyphenated sheet `'[9]Q1-2026'!Bang[Gia]`, and
+        //    non-numeric `'[Book.xlsx]Sheet1'!Bang[Gia]`).
+        for bad_formula in [
+            "=[9]Sheet1!Q7",
+            "=SUM('[9]Q1-2026'!Bang[Gia])",
+            "=SUM('[Book.xlsx]Sheet1'!Bang[Gia])",
+        ] {
+            let bad_op = CrdtOp {
+                id: OpId::new(1, 1),
+                hlc: Hlc::new(unix_now_ms(), 1, 1),
+                payload: OpPayload::SetCellContent {
+                    coord: CellCoord::new(SheetId(0), RowId::from_raw(0), ColId::from_raw(0)),
+                    content: CellContent {
+                        value: CrdtValue::Empty,
+                        formula: Some(bad_formula.to_string()),
+                        is_cse_array: false,
+                    },
+                },
+            };
+            let guard = room.inner.lock().await;
+            let sv = match StateVector::decode(&guard.replica.encode_state_vector()) {
+                Ok(v) => v,
+                Err(e) => panic!("StateVector::decode failed: {e}"),
+            };
+            match validate_client_delta_ops(
+                &guard.wb,
+                &[bad_op],
+                &sv,
+                guard.replica.current_hlc(),
+                unix_now_ms(),
+            ) {
+                Err(err) => assert!(
+                    err.contains("WASM_INVALID_EXTERNAL_LINK"),
+                    "unexpected error for {bad_formula}: {err}"
+                ),
+                Ok(()) => panic!("server must reject invalid external link {bad_formula}"),
+            }
+        }
+
+        // 2. Apply a real client delta editing constant B3 from 10 -> 20, then export `.xlsx`:
+        //    - A3 (`[1]Sheet1!A1+B3`) MUST recalculate live from 52 -> 62 via ExternalLinkCache.
+        //    - A2 (`SUM(Bang1[Gia])`) MUST stay verbatim `<f>SUM(Bang1[Gia])</f>` with `<v>6</v>`.
+        let (b3_coord, delta_bytes) = {
+            let guard = room.inner.lock().await;
+            let Some(sh) = guard.wb.sheets.first() else {
+                panic!("missing Sheet1");
+            };
+            let Some((r2, c1)) = sh.cell_ids_at(2, 1) else {
+                panic!("missing B3 cell ids");
+            };
+            let coord = CellCoord::new(sh.id, r2, c1);
+            let op = CrdtOp {
+                id: OpId::new(1, 1),
+                hlc: Hlc::new(unix_now_ms(), 1, 1),
+                payload: OpPayload::SetCellContent {
+                    coord,
+                    content: CellContent {
+                        value: CrdtValue::number(20.0),
+                        formula: None,
+                        is_cse_array: false,
+                    },
+                },
+            };
+            (coord, rspreadsheet_collab::encode_rsop_delta(&[op]))
+        };
+        let _ = b3_coord;
+        {
+            let mut guard = room.inner.lock().await;
+            let RoomState {
+                ref mut replica,
+                ref mut wb,
+                ref mut dirty_since_save,
+                ref mut mutation_gen,
+                ..
+            } = *guard;
+            if let Err(e) = replica.import_remote_delta(wb, &delta_bytes, unix_now_ms()) {
+                panic!("import_remote_delta failed: {e}");
+            }
+            *dirty_since_save = true;
+            *mutation_gen = mutation_gen.wrapping_add(1);
+        }
+
+        let exported = match room.export_xlsx_bytes().await {
+            Ok(b) => b,
+            Err(e) => panic!("export_xlsx_bytes failed: {e}"),
+        };
+        let arch = match rspreadsheet_xlsx::OpcArchive::read(&exported) {
+            Ok(a) => a,
+            Err(e) => panic!("OpcArchive::read failed: {e}"),
+        };
+        let Some(raw_s1) = arch.get("xl/worksheets/sheet1.xml") else {
+            panic!("missing xl/worksheets/sheet1.xml");
+        };
+        let out_s1 = match std::str::from_utf8(raw_s1) {
+            Ok(s) => s,
+            Err(e) => panic!("invalid utf-8 in sheet1.xml: {e}"),
+        };
+        assert!(out_s1.contains("<f>1+1</f>"), "{out_s1}");
+        assert!(
+            out_s1.contains("<f>SUM(Bang1[Gia])</f><v>6</v>"),
+            "A2 verbatim formula and cached <v>6</v> must survive client edit: {out_s1}"
+        );
+        assert!(
+            out_s1.contains("<f>[1]Sheet1!A1+B3</f><v>62</v>"),
+            "A3 mixed external formula must recalculate from 52 to 62 on server export: {out_s1}"
+        );
+
+        mgr.close_all_wals().await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn loop1_l1_3_server_exports_verbatim_and_uncached_external_multicell_array_formulas() {
+        let mut opc = rspreadsheet_xlsx::OpcWriter::with_deflate_level(1);
+        let ct = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+  <Override PartName="/xl/metadata.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/externalLinks/externalLink1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.externalLink+xml"/>
+</Types>"#;
+        let root_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#;
+        let wb_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets>
+  <externalReferences><externalReference r:id="rId3"/></externalReferences>
+</workbook>"#;
+        let wb_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLink" Target="externalLinks/externalLink1.xml"/>
+  <Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sheetMetadata" Target="metadata.xml"/>
+</Relationships>"#;
+        let styles = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>
+  <fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>
+  <borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
+  <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+  <cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs>
+</styleSheet>"#;
+        let meta = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<metadata xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:xda="http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray">
+  <metadataTypes count="1"><metadataType name="XLDAPR" minSupportedVersion="120000" copy="1" pasteAll="1" pasteValues="1" merge="1" splitFirst="1" rowColShift="1" clearFormats="1" clearComments="1" assign="1" coerce="1" cellMeta="1"/></metadataTypes>
+  <futureMetadata name="XLDAPR" count="1"><bk><extLst><ext uri="{BDBB8CDC-FA1E-496E-A857-3C3F30C029C3}"><xda:dynamicArrayProperties fDynamic="1" fCollapsed="0"/></ext></extLst></bk></futureMetadata>
+  <cellMetadata count="1"><bk><rc t="1" v="0"/></bk></cellMetadata>
+</metadata>"#;
+        let ext_link = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<externalLink xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <externalBook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:id="rId1">
+    <sheetNames><sheetName val="Sheet1"/></sheetNames>
+    <sheetDataSet><sheetData sheetId="0"><row r="1"><cell r="A1"><v>1</v></cell></row></sheetData></sheetDataSet>
+  </externalBook>
+</externalLink>"#;
+        let ext_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLinkPath" Target="BookSource.xlsx" TargetMode="External"/>
+</Relationships>"#;
+        let sheet1 = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1"><c r="A1"><f>1+1</f><v>2</v></c></row>
+    <row r="2">
+      <c r="B2" cm="1"><f t="array" ref="B2:B4">_xlfn.SORT(Bang1[Gia])</f><v>10</v></c>
+      <c r="D2"><f t="array" ref="D2:D4">Bang1[Gia]*2</f><v>100</v></c>
+      <c r="E2" cm="1"><f t="array" ref="E2:E4">[1]Sheet1!Z1:Z3*2</f><v>7</v></c>
+    </row>
+    <row r="3"><c r="B3"><v>20</v></c><c r="D3"><v>200</v></c><c r="E3"><v>8</v></c></row>
+    <row r="4"><c r="B4"><v>30</v></c><c r="D4"><v>300</v></c><c r="E4"><v>9</v></c></row>
+  </sheetData>
+</worksheet>"#;
+        for (p, s) in [
+            ("[Content_Types].xml", ct),
+            ("_rels/.rels", root_rels),
+            ("xl/workbook.xml", wb_xml),
+            ("xl/_rels/workbook.xml.rels", wb_rels),
+            ("xl/styles.xml", styles),
+            ("xl/metadata.xml", meta),
+            ("xl/worksheets/sheet1.xml", sheet1),
+            ("xl/externalLinks/externalLink1.xml", ext_link),
+            ("xl/externalLinks/_rels/externalLink1.xml.rels", ext_rels),
+        ] {
+            if let Err(e) = opc.add_auto(p, s.as_bytes()) {
+                panic!("opc.add_auto({p}) failed: {e}");
+            }
+        }
+        let xlsx_bytes = opc.finish();
+        let dir = std::env::temp_dir().join(format!(
+            "rspreadsheet_srv_l1_3_{}_{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        if let Err(e) = fs::create_dir_all(&dir) {
+            panic!("create_dir_all failed: {e}");
+        }
+        if let Err(e) = fs::write(dir.join("room_l1_3.xlsx"), &xlsx_bytes) {
+            panic!("write room_l1_3.xlsx failed: {e}");
+        }
+        let mgr = match RoomManager::new_async(RoomManagerConfig {
+            data_dir: dir.clone(),
+            auto_create_rooms: false,
+            ..RoomManagerConfig::default()
+        })
+        .await
+        {
+            Ok(m) => m,
+            Err(e) => panic!("RoomManager::new_async failed: {e}"),
+        };
+        let room = match mgr.open_or_create_room("room_l1_3").await {
+            Ok(r) => r,
+            Err(e) => panic!("open_or_create_room failed: {e}"),
+        };
+        {
+            let mut guard = room.inner.lock().await;
+            guard.dirty_since_save = true;
+            guard.mutation_gen = 1;
+        }
+        let exported = match room.export_xlsx_bytes().await {
+            Ok(b) => b,
+            Err(e) => panic!("export_xlsx_bytes failed: {e}"),
+        };
+        let arch = match rspreadsheet_xlsx::OpcArchive::read(&exported) {
+            Ok(a) => a,
+            Err(e) => panic!("OpcArchive::read failed: {e}"),
+        };
+        let Some(raw_s1) = arch.get("xl/worksheets/sheet1.xml") else {
+            panic!("missing xl/worksheets/sheet1.xml");
+        };
+        let out_s1 = match std::str::from_utf8(raw_s1) {
+            Ok(s) => s,
+            Err(e) => panic!("invalid utf-8: {e}"),
+        };
+        assert!(
+            out_s1.contains("ref=\"B2:B4\"")
+                && out_s1.contains("ref=\"D2:D4\"")
+                && out_s1.contains("ref=\"E2:E4\""),
+            "Server export lost multi-cell array refs on B2/D2/E2: {out_s1}"
+        );
         mgr.close_all_wals().await;
         let _ = fs::remove_dir_all(&dir);
     }

@@ -37,6 +37,439 @@ pub fn is_encoded_crdt_formula(src: &str) -> bool {
     src.starts_with(CRDT_FORMULA_PREFIX)
 }
 
+const MAX_EAGER_FORMULA_TAIL_ROWS: u32 = 2_048;
+const MAX_EAGER_FORMULA_TAIL_COLS: u32 = 512;
+
+enum DetachTask<'a> {
+    Visit(&'a ExprAst),
+    BuildUnary(UnaryOp),
+    BuildBinary(BinaryOp),
+    BuildNamedCall(&'a str, usize),
+    BuildCalleeCall(usize),
+}
+
+/// Clones `root` iteratively for CRDT storage: detaches interned `StringId` literals and clears
+/// local `row_witness` / `col_witness` caches so the retained AST matches `WorkbookEngine` clients.
+#[must_use]
+pub fn detach_ast_for_collab(wb: &Workbook, root: &ExprAst) -> ExprAst {
+    let mut tasks = vec![DetachTask::Visit(root)];
+    let mut vals: Vec<ExprAst> = Vec::new();
+
+    while let Some(task) = tasks.pop() {
+        match task {
+            DetachTask::Visit(node) => match node {
+                ExprAst::Literal(CellValue::Text(sid)) => {
+                    vals.push(ExprAst::TextLiteral(wb.strings.get(*sid).into()));
+                }
+                ExprAst::Literal(v) => vals.push(ExprAst::Literal(v.clone())),
+                ExprAst::TextLiteral(s) => vals.push(ExprAst::TextLiteral(s.clone())),
+                ExprAst::OmittedArg => vals.push(ExprAst::OmittedArg),
+                ExprAst::ArrayLiteral(rows) => vals.push(ExprAst::ArrayLiteral(rows.clone())),
+                ExprAst::CellRef {
+                    sheet,
+                    row,
+                    col,
+                    spill_range,
+                } => vals.push(ExprAst::CellRef {
+                    sheet: sheet.clone(),
+                    row: *row,
+                    col: *col,
+                    spill_range: *spill_range,
+                }),
+                ExprAst::RangeRef {
+                    sheet,
+                    r1,
+                    c1,
+                    r2,
+                    c2,
+                    ..
+                } => vals.push(ExprAst::RangeRef {
+                    sheet: sheet.clone(),
+                    r1: *r1,
+                    c1: *c1,
+                    r2: *r2,
+                    c2: *c2,
+                    row_witness: AxisSpanWitness::default(),
+                    col_witness: AxisSpanWitness::default(),
+                }),
+                ExprAst::NameRef(s) => vals.push(ExprAst::NameRef(s.clone())),
+                ExprAst::ExternalName { sheet, name } => vals.push(ExprAst::ExternalName {
+                    sheet: sheet.clone(),
+                    name: name.clone(),
+                }),
+                ExprAst::UnaryOp { op, expr } => {
+                    tasks.push(DetachTask::BuildUnary(*op));
+                    tasks.push(DetachTask::Visit(expr));
+                }
+                ExprAst::BinaryOp { op, lhs, rhs } => {
+                    tasks.push(DetachTask::BuildBinary(*op));
+                    tasks.push(DetachTask::Visit(rhs));
+                    tasks.push(DetachTask::Visit(lhs));
+                }
+                ExprAst::FuncCall { func, args } => match func {
+                    BuiltinOrLambda::Named(name) => {
+                        tasks.push(DetachTask::BuildNamedCall(name, args.len()));
+                        for arg in args.iter().rev() {
+                            tasks.push(DetachTask::Visit(arg));
+                        }
+                    }
+                    BuiltinOrLambda::Callee(callee) => {
+                        tasks.push(DetachTask::BuildCalleeCall(args.len()));
+                        for arg in args.iter().rev() {
+                            tasks.push(DetachTask::Visit(arg));
+                        }
+                        tasks.push(DetachTask::Visit(callee));
+                    }
+                },
+            },
+            DetachTask::BuildUnary(op) => {
+                let expr = vals.pop().unwrap_or(ExprAst::OmittedArg);
+                vals.push(ExprAst::UnaryOp {
+                    op,
+                    expr: Box::new(expr),
+                });
+            }
+            DetachTask::BuildBinary(op) => {
+                let rhs = vals.pop().unwrap_or(ExprAst::OmittedArg);
+                let lhs = vals.pop().unwrap_or(ExprAst::OmittedArg);
+                vals.push(ExprAst::BinaryOp {
+                    op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                });
+            }
+            DetachTask::BuildNamedCall(name, arity) => {
+                let split_at = vals.len().saturating_sub(arity);
+                let args = vals.split_off(split_at);
+                vals.push(ExprAst::FuncCall {
+                    func: BuiltinOrLambda::Named(name.into()),
+                    args,
+                });
+            }
+            DetachTask::BuildCalleeCall(arity) => {
+                let split_at = vals.len().saturating_sub(arity);
+                let args = vals.split_off(split_at);
+                let callee = vals.pop().unwrap_or(ExprAst::OmittedArg);
+                vals.push(ExprAst::FuncCall {
+                    func: BuiltinOrLambda::Callee(Box::new(callee)),
+                    args,
+                });
+            }
+        }
+    }
+
+    vals.pop().unwrap_or(ExprAst::OmittedArg)
+}
+
+/// Collects any `(SheetId, min_rows, min_cols)` expansions needed to eagerly anchor near-origin
+/// `BoundAxis::PendingTail` references (`< 2,048` rows, `< 512` cols) to concrete `BoundAxis::Live` IDs.
+#[must_use]
+pub fn collect_pending_tail_grid_expansion(
+    wb: &Workbook,
+    owner_sheet: SheetId,
+    root: &ExprAst,
+) -> Vec<(SheetId, u32, u32)> {
+    let mut out: Vec<(SheetId, u32, u32)> = Vec::new();
+    let mut record = |sid: SheetId, need_r: u32, need_c: u32| {
+        if need_r == 0 && need_c == 0 {
+            return;
+        }
+        if let Some(entry) = out.iter_mut().find(|(s, _, _)| *s == sid) {
+            entry.1 = entry.1.max(need_r);
+            entry.2 = entry.2.max(need_c);
+        } else {
+            out.push((sid, need_r, need_c));
+        }
+    };
+
+    let resolve_sid = |sheet: &BoundSheet| -> Option<SheetId> {
+        match sheet {
+            BoundSheet::Current => Some(owner_sheet),
+            BoundSheet::Local(sid) => wb.sheet(*sid).map(|_| *sid),
+            BoundSheet::Named(name) => wb.sheet_id_by_name(name),
+            BoundSheet::External(_) => None,
+        }
+    };
+
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node {
+            ExprAst::CellRef {
+                sheet, row, col, ..
+            } => {
+                let Some(sid) = resolve_sid(sheet) else {
+                    continue;
+                };
+                let Some(st) = wb.sheet(sid) else {
+                    continue;
+                };
+                let mut need_r = 0u32;
+                let mut need_c = 0u32;
+                if matches!(row, BoundAxis::PendingTail { .. }) {
+                    if let Some((vr, _)) = row.resolve_index(Some(&st.rows), EXCEL_MAX_ROWS) {
+                        if vr < MAX_EAGER_FORMULA_TAIL_ROWS && vr + 1 > st.rows.len() {
+                            need_r = vr + 1;
+                        }
+                    }
+                }
+                if matches!(col, BoundAxis::PendingTail { .. }) {
+                    if let Some((vc, _)) = col.resolve_index(Some(&st.cols), EXCEL_MAX_COLS) {
+                        if vc < MAX_EAGER_FORMULA_TAIL_COLS && vc + 1 > st.cols.len() {
+                            need_c = vc + 1;
+                        }
+                    }
+                }
+                record(sid, need_r, need_c);
+            }
+            ExprAst::RangeRef {
+                sheet,
+                r1,
+                c1,
+                r2,
+                c2,
+                ..
+            } => {
+                let Some(sid) = resolve_sid(sheet) else {
+                    continue;
+                };
+                let Some(st) = wb.sheet(sid) else {
+                    continue;
+                };
+                let mut need_r = 0u32;
+                let mut need_c = 0u32;
+                for r in [r1, r2] {
+                    if matches!(r, BoundAxis::PendingTail { .. }) {
+                        if let Some((vr, _)) = r.resolve_index(Some(&st.rows), EXCEL_MAX_ROWS) {
+                            if vr < MAX_EAGER_FORMULA_TAIL_ROWS && vr + 1 > st.rows.len() {
+                                need_r = need_r.max(vr + 1);
+                            }
+                        }
+                    }
+                }
+                for c in [c1, c2] {
+                    if matches!(c, BoundAxis::PendingTail { .. }) {
+                        if let Some((vc, _)) = c.resolve_index(Some(&st.cols), EXCEL_MAX_COLS) {
+                            if vc < MAX_EAGER_FORMULA_TAIL_COLS && vc + 1 > st.cols.len() {
+                                need_c = need_c.max(vc + 1);
+                            }
+                        }
+                    }
+                }
+                record(sid, need_r, need_c);
+            }
+            ExprAst::UnaryOp { expr, .. } => stack.push(expr),
+            ExprAst::BinaryOp { lhs, rhs, .. } => {
+                stack.push(rhs);
+                stack.push(lhs);
+            }
+            ExprAst::FuncCall { func, args } => {
+                if let BuiltinOrLambda::Callee(c) = func {
+                    stack.push(c);
+                }
+                for arg in args {
+                    stack.push(arg);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Serializes `root` into a compact, deterministic `StableId`-anchored CRDT formula string (`\x1fRSF1:...`).
+#[must_use]
+pub fn encode_anchored_formula(wb: &Workbook, root: &ExprAst) -> String {
+    let mut out = String::with_capacity(64);
+    out.push_str(CRDT_FORMULA_PREFIX);
+
+    let mut stack: Vec<&ExprAst> = vec![root];
+    while let Some(node) = stack.pop() {
+        match node {
+            ExprAst::Literal(val) => match val {
+                CellValue::Empty => out.push('E'),
+                CellValue::Number(n) => {
+                    out.push('N');
+                    out.push_str(&format!("{:x};", n.to_bits()));
+                }
+                CellValue::Bool(b) => out.push_str(if *b { "B1" } else { "B0" }),
+                CellValue::Text(sid) => {
+                    push_enc_len_str(&mut out, 'S', wb.strings.get(*sid));
+                }
+                CellValue::Error(err) => {
+                    out.push('X');
+                    out.push_str(err.as_str());
+                    out.push(';');
+                }
+            },
+            ExprAst::TextLiteral(s) => push_enc_len_str(&mut out, 'S', s),
+            ExprAst::OmittedArg => out.push('O'),
+            ExprAst::ArrayLiteral(rows) => {
+                let r_cnt = rows.len();
+                let c_cnt = rows.first().map_or(0, Vec::len);
+                out.push_str(&format!("A{r_cnt},{c_cnt};"));
+                for row in rows {
+                    for c_idx in 0..c_cnt {
+                        match row.get(c_idx) {
+                            None | Some(ArrayLiteralItem::Empty) => out.push('E'),
+                            Some(ArrayLiteralItem::Number(n)) => {
+                                out.push('N');
+                                out.push_str(&format!("{:x};", n.to_bits()));
+                            }
+                            Some(ArrayLiteralItem::Bool(b)) => {
+                                out.push_str(if *b { "B1" } else { "B0" });
+                            }
+                            Some(ArrayLiteralItem::Text(s)) => push_enc_len_str(&mut out, 'S', s),
+                            Some(ArrayLiteralItem::Error(err)) => {
+                                out.push('X');
+                                out.push_str(err.as_str());
+                                out.push(';');
+                            }
+                        }
+                    }
+                }
+            }
+            ExprAst::CellRef {
+                sheet,
+                row,
+                col,
+                spill_range,
+            } => {
+                out.push('C');
+                encode_enc_sheet(&mut out, sheet);
+                encode_enc_axis(&mut out, row);
+                encode_enc_axis(&mut out, col);
+                out.push(if *spill_range { '1' } else { '0' });
+            }
+            ExprAst::RangeRef {
+                sheet,
+                r1,
+                c1,
+                r2,
+                c2,
+                ..
+            } => {
+                out.push('R');
+                encode_enc_sheet(&mut out, sheet);
+                encode_enc_axis(&mut out, r1);
+                encode_enc_axis(&mut out, c1);
+                encode_enc_axis(&mut out, r2);
+                encode_enc_axis(&mut out, c2);
+            }
+            ExprAst::NameRef(name) => push_enc_len_str(&mut out, 'M', name),
+            ExprAst::ExternalName { sheet, name } => {
+                out.push('Q');
+                encode_enc_sheet(&mut out, sheet);
+                out.push_str(&format!("{}:{name}", name.len()));
+            }
+            ExprAst::UnaryOp { op, expr } => {
+                out.push('U');
+                out.push(encode_enc_unary(*op));
+                stack.push(expr);
+            }
+            ExprAst::BinaryOp { op, lhs, rhs } => {
+                out.push('K');
+                out.push(encode_enc_binary(*op));
+                stack.push(rhs);
+                stack.push(lhs);
+            }
+            ExprAst::FuncCall { func, args } => match func {
+                BuiltinOrLambda::Named(name) => {
+                    push_enc_len_str(&mut out, 'F', name);
+                    out.push_str(&format!("{};", args.len()));
+                    for arg in args.iter().rev() {
+                        stack.push(arg);
+                    }
+                }
+                BuiltinOrLambda::Callee(callee) => {
+                    out.push_str(&format!("L{};", args.len()));
+                    for arg in args.iter().rev() {
+                        stack.push(arg);
+                    }
+                    stack.push(callee);
+                }
+            },
+        }
+    }
+    out
+}
+
+fn push_enc_len_str(out: &mut String, tag: char, s: &str) {
+    out.push_str(&format!("{tag}{}:{s}", s.len()));
+}
+
+fn encode_enc_sheet(out: &mut String, sheet: &BoundSheet) {
+    match sheet {
+        BoundSheet::Current => out.push('c'),
+        BoundSheet::Local(sid) => out.push_str(&format!("l{:x};", sid.0)),
+        BoundSheet::Named(name) => push_enc_len_str(out, 'n', name),
+        BoundSheet::External(raw) => push_enc_len_str(out, 'e', raw),
+    }
+}
+
+fn encode_enc_axis<Id: StableAxisId>(out: &mut String, axis: &BoundAxis<Id>) {
+    match axis {
+        BoundAxis::Live { id, absolute } => {
+            out.push('i');
+            out.push(if *absolute { '1' } else { '0' });
+            out.push_str(&format!("{:x};", id.raw()));
+        }
+        BoundAxis::PendingTail {
+            visual_idx,
+            anchor_before,
+            base_p0_seq,
+            base_epoch,
+            base_live_p0,
+            base_other_dead,
+            absolute,
+        } => {
+            out.push('p');
+            out.push(if *absolute { '1' } else { '0' });
+            out.push_str(&format!("{:x};", *visual_idx as u64));
+            match anchor_before {
+                Some((aid, aidx)) => {
+                    out.push_str(&format!("1{:x};{:x};", aid.raw(), *aidx as u64));
+                }
+                None => out.push('0'),
+            }
+            out.push_str(&format!(
+                "{base_p0_seq:x};{base_epoch:x};{:x};{:x};",
+                *base_live_p0 as u64, *base_other_dead as u64
+            ));
+        }
+        BoundAxis::WholeAxis => out.push('w'),
+        BoundAxis::Deleted => out.push('d'),
+    }
+}
+
+const fn encode_enc_unary(op: UnaryOp) -> char {
+    match op {
+        UnaryOp::Plus => '+',
+        UnaryOp::Minus => '-',
+        UnaryOp::Percent => '%',
+        UnaryOp::ImplicitIntersection => '@',
+    }
+}
+
+const fn encode_enc_binary(op: BinaryOp) -> char {
+    match op {
+        BinaryOp::Range => ':',
+        BinaryOp::Intersect => 'i',
+        BinaryOp::Union => 'u',
+        BinaryOp::Pow => '^',
+        BinaryOp::Mul => '*',
+        BinaryOp::Div => '/',
+        BinaryOp::Add => '+',
+        BinaryOp::Sub => '-',
+        BinaryOp::Concat => '&',
+        BinaryOp::Eq => '=',
+        BinaryOp::Ne => 'n',
+        BinaryOp::Lt => '<',
+        BinaryOp::Le => 'l',
+        BinaryOp::Gt => '>',
+        BinaryOp::Ge => 'g',
+    }
+}
+
 const fn decode_unary_op(b: u8) -> Option<UnaryOp> {
     match b {
         b'+' => Some(UnaryOp::Plus),

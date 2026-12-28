@@ -7,10 +7,13 @@ use rspreadsheet_model::{
     AutoFilterState, AxisMetric, BorderEdge, BorderStyle, CellBorders, CellComment, CellCoord,
     CellExtra, CellStyle, CfValueObject, ColId, ColumnFilter, ColumnFilterKind, FilterCondition,
     ComparisonOperator, ConditionalFormatKind, ConditionalFormatRule, DataValidationKind,
-    DataValidationRule, DefinedName, DxfStyle, HeaderFooterSetup, Hyperlink, IconSetKind,
-    PageMargins, PageOrder, PageOrientation, PageSetup, PaperSize, RichTextRun, RowId, RuleId,
-    SheetId, SheetVisibility, SortOrder, SortSpec, StableRange, TableColumnDef, TableDef,
-    TableStyleInfo, TextOperator, TimePeriod, TotalsRowFunction, UnderlineStyle, UnknownPartsStore, ValidationErrorStyle,
+    DataValidationRule, DefinedName, DrawingAnchor, DrawingEditAs, DrawingHAlign, DrawingKind,
+    DrawingVAlign, DxfStyle, HeaderFooterSetup, Hyperlink, IconSetKind, InitialAnchorCoords,
+    MediaAsset, MediaId, MediaMime, MediaPayload, MediaStore, PageMargins, PageOrder,
+    PageOrientation, PageSetup, PaperSize, RichTextRun, RowId, RuleId, SheetDrawing, SheetId,
+    SheetVisibility, SortOrder, SortSpec, StableRange, TableColumnDef, TableDef, TableStyleInfo,
+    TextOperator, TimePeriod, TotalsRowFunction, UnderlineStyle, UnknownPartsStore,
+    ValidationErrorStyle, AnchorPoint,
 };
 
 use crate::error::CollabError;
@@ -35,6 +38,8 @@ use crate::replica::{
 pub const RSSN_MAGIC: [u8; 5] = *b"RSSN\x02";
 /// Written by 0.1.0, which kept frozen panes, the filter and notes outside the shared registers.
 const RSSN_V1_MAGIC: [u8; 5] = *b"RSSN\x01";
+/// Optional backwards-compatible `RSSN v2` trailer storing `wb_baseline.media` + per-sheet `drawings`.
+const RSSN_MEDIA_DRAWINGS_MAGIC: [u8; 5] = *b"RSMD\x01";
 
 /// Compacted CRDT snapshot capturing the exact winning LWW register states, tombstones,
 /// [`StateVector`], maximum [`Hlc`], and baseline workbook metadata in $O(\text{cells + axes})$
@@ -93,6 +98,26 @@ pub fn encode_compacted_state(snap: &CompactedState) -> Vec<u8> {
         encode_lww(&mut w, reg, |w, record| encode_opt_record(w, record.as_ref()));
     }
 
+    let has_drawings = snap
+        .sheets
+        .values()
+        .any(|s| !s.baseline.drawings.is_empty());
+    if !snap.wb_baseline.media.is_empty() || has_drawings {
+        w.write_raw(&RSSN_MEDIA_DRAWINGS_MAGIC);
+        encode_media_store(&mut w, &snap.wb_baseline.media);
+        let drawing_sheets: Vec<(&SheetId, &Vec<SheetDrawing>)> = snap
+            .sheets
+            .iter()
+            .filter(|(_, s)| !s.baseline.drawings.is_empty())
+            .map(|(id, s)| (id, &s.baseline.drawings))
+            .collect();
+        w.write_var_u32(drawing_sheets.len() as u32);
+        for (sid, drawings) in drawing_sheets {
+            w.write_u16_le(sid.0);
+            encode_sheet_drawings(&mut w, drawings);
+        }
+    }
+
     w.into_bytes()
 }
 
@@ -104,7 +129,7 @@ pub fn decode_compacted_state(bytes: &[u8]) -> Result<CompactedState, CollabErro
     let max_hlc = decode_hlc(&mut r)?;
     let mut state_vector = StateVector::decode_body(&mut r)?;
     let mut old_records = Vec::new();
-    let wb_baseline = decode_workbook_baseline(&mut r, v1.then_some(&mut old_records))?;
+    let mut wb_baseline = decode_workbook_baseline(&mut r, v1.then_some(&mut old_records))?;
     let default_style = if v1 {
         LwwReg::zero(None)
     } else {
@@ -167,6 +192,24 @@ pub fn decode_compacted_state(bytes: &[u8]) -> Result<CompactedState, CollabErro
             return Err(CollabError::CorruptedPayload {
                 context: "duplicate record in RSSN snapshot",
             });
+        }
+    }
+
+    if !v1 && r.has_prefix(&RSSN_MEDIA_DRAWINGS_MAGIC) {
+        r.expect_magic(&RSSN_MEDIA_DRAWINGS_MAGIC, "RSMD v1")?;
+        wb_baseline.media = decode_media_store(&mut r)?;
+        let ds_count = r.read_var_u32("RSMD.sheet_count")? as usize;
+        if ds_count.saturating_mul(3) > r.remaining() {
+            return Err(CollabError::TruncatedBuffer {
+                context: "RSMD.sheets",
+            });
+        }
+        for _ in 0..ds_count {
+            let sid = SheetId(r.read_u16_le("RSMD.sheet_id")?);
+            let drawings = decode_sheet_drawings(&mut r)?;
+            if let Some(sc) = sheets.get_mut(&sid) {
+                sc.baseline.drawings = drawings;
+            }
         }
     }
 
@@ -2089,4 +2132,543 @@ fn decode_tables(r: &mut VarReader<'_>) -> Result<Vec<TableDef>, CollabError> {
         });
     }
     Ok(out)
+}
+
+/* ============================================================================
+ * MediaStore & SheetDrawing Binary Serialization (`RSMD v1` & `RSOP v1` 0x7E)
+ * ============================================================================ */
+
+pub(crate) fn encode_media_mime(w: &mut VarWriter, mime: MediaMime) {
+    let code = match mime {
+        MediaMime::Png => 1u8,
+        MediaMime::Jpeg => 2,
+        MediaMime::Bmp => 3,
+        MediaMime::Gif => 4,
+        MediaMime::Webp => 5,
+        MediaMime::Emf => 6,
+        MediaMime::Wmf => 7,
+        MediaMime::Unknown => 0,
+    };
+    w.write_u8(code);
+}
+
+pub(crate) fn decode_media_mime(r: &mut VarReader<'_>) -> Result<MediaMime, CollabError> {
+    match r.read_u8("MediaMime")? {
+        0 => Ok(MediaMime::Unknown),
+        1 => Ok(MediaMime::Png),
+        2 => Ok(MediaMime::Jpeg),
+        3 => Ok(MediaMime::Bmp),
+        4 => Ok(MediaMime::Gif),
+        5 => Ok(MediaMime::Webp),
+        6 => Ok(MediaMime::Emf),
+        7 => Ok(MediaMime::Wmf),
+        _ => Err(CollabError::CorruptedPayload {
+            context: "MediaMime",
+        }),
+    }
+}
+
+pub(crate) fn encode_media_asset(w: &mut VarWriter, asset: &MediaAsset) {
+    w.write_str(&asset.path);
+    encode_media_mime(w, asset.mime);
+    match &asset.payload {
+        MediaPayload::Raw(bytes) => {
+            w.write_u8(0);
+            w.write_bytes(bytes);
+        }
+        MediaPayload::Deflated {
+            compressed,
+            uncompressed_len,
+            crc32,
+        } => {
+            w.write_u8(1);
+            w.write_bytes(compressed);
+            w.write_var_u64(*uncompressed_len as u64);
+            w.write_u32_le(*crc32);
+        }
+    }
+}
+
+pub(crate) fn decode_media_asset(r: &mut VarReader<'_>) -> Result<MediaAsset, CollabError> {
+    let path = r.read_str("MediaAsset.path")?;
+    let mime = decode_media_mime(r)?;
+    let payload = match r.read_u8("MediaAsset.payload_tag")? {
+        0 => {
+            let raw = r.read_bytes("MediaPayload.raw")?;
+            MediaPayload::Raw(std::sync::Arc::from(raw))
+        }
+        1 => {
+            let comp = r.read_bytes("MediaPayload.compressed")?;
+            let uncomp_u64 = r.read_var_u64("MediaPayload.uncompressed_len")?;
+            let Ok(uncompressed_len) = usize::try_from(uncomp_u64) else {
+                return Err(CollabError::CorruptedPayload {
+                    context: "MediaPayload.uncompressed_len overflow",
+                });
+            };
+            let crc32 = r.read_u32_le("MediaPayload.crc32")?;
+            MediaPayload::Deflated {
+                compressed: std::sync::Arc::from(comp),
+                uncompressed_len,
+                crc32,
+            }
+        }
+        _ => {
+            return Err(CollabError::CorruptedPayload {
+                context: "MediaAsset.payload_tag",
+            });
+        }
+    };
+    Ok(MediaAsset {
+        path,
+        mime,
+        payload,
+    })
+}
+
+fn encode_media_store(w: &mut VarWriter, store: &MediaStore) {
+    w.write_var_u32(store.len() as u32);
+    for (_, asset) in store.iter() {
+        encode_media_asset(w, asset);
+    }
+}
+
+fn decode_media_store(r: &mut VarReader<'_>) -> Result<MediaStore, CollabError> {
+    let count = r.read_var_u32("MediaStore.count")? as usize;
+    if count.saturating_mul(3) > r.remaining() {
+        return Err(CollabError::TruncatedBuffer {
+            context: "MediaStore.assets",
+        });
+    }
+    let mut store = MediaStore::new();
+    for _ in 0..count {
+        store.insert(decode_media_asset(r)?);
+    }
+    Ok(store)
+}
+
+fn encode_anchor_point(w: &mut VarWriter, pt: AnchorPoint) {
+    w.write_u64_le(pt.col.0);
+    w.write_u64_le(pt.col_off_emu as u64);
+    w.write_u64_le(pt.row.0);
+    w.write_u64_le(pt.row_off_emu as u64);
+}
+
+fn decode_anchor_point(r: &mut VarReader<'_>) -> Result<AnchorPoint, CollabError> {
+    Ok(AnchorPoint {
+        col: ColId(r.read_u64_le("AnchorPoint.col")?),
+        col_off_emu: r.read_u64_le("AnchorPoint.col_off_emu")? as i64,
+        row: RowId(r.read_u64_le("AnchorPoint.row")?),
+        row_off_emu: r.read_u64_le("AnchorPoint.row_off_emu")? as i64,
+    })
+}
+
+pub(crate) fn encode_sheet_drawings(w: &mut VarWriter, drawings: &[SheetDrawing]) {
+    w.write_var_u32(drawings.len() as u32);
+    for d in drawings {
+        w.write_u32_le(d.id);
+        w.write_u32_le(d.z_order);
+        match d.anchor {
+            DrawingAnchor::TwoCell { from, to, edit_as } => {
+                w.write_u8(0);
+                encode_anchor_point(w, from);
+                encode_anchor_point(w, to);
+                let ea = match edit_as {
+                    DrawingEditAs::TwoCell => 0u8,
+                    DrawingEditAs::OneCell => 1,
+                    DrawingEditAs::Absolute => 2,
+                };
+                w.write_u8(ea);
+            }
+            DrawingAnchor::OneCell {
+                from,
+                ext_cx_emu,
+                ext_cy_emu,
+            } => {
+                w.write_u8(1);
+                encode_anchor_point(w, from);
+                w.write_u64_le(ext_cx_emu as u64);
+                w.write_u64_le(ext_cy_emu as u64);
+            }
+            DrawingAnchor::Absolute {
+                x_emu,
+                y_emu,
+                cx_emu,
+                cy_emu,
+            } => {
+                w.write_u8(2);
+                w.write_u64_le(x_emu as u64);
+                w.write_u64_le(y_emu as u64);
+                w.write_u64_le(cx_emu as u64);
+                w.write_u64_le(cy_emu as u64);
+            }
+        }
+        match &d.kind {
+            DrawingKind::Picture {
+                media_id,
+                crop_ltrb,
+                rot_deg,
+                flip_h,
+                flip_v,
+                name,
+                descr,
+            } => {
+                w.write_u8(0);
+                w.write_u32_le(media_id.0);
+                match crop_ltrb {
+                    None => w.write_u8(0),
+                    Some(arr) => {
+                        w.write_u8(1);
+                        for &v in arr {
+                            w.write_u32_le(v.to_bits());
+                        }
+                    }
+                }
+                w.write_u32_le(rot_deg.to_bits());
+                w.write_bool(*flip_h);
+                w.write_bool(*flip_v);
+                w.write_str(name);
+                w.write_str(descr);
+            }
+            DrawingKind::Shape {
+                prst_geom,
+                text,
+                fill_argb,
+                stroke_argb,
+                stroke_width_px,
+                font_argb,
+                font_size_pt,
+                bold,
+                h_align,
+                v_align,
+                rot_deg,
+                flip_h,
+                flip_v,
+            } => {
+                w.write_u8(1);
+                w.write_str(prst_geom);
+                w.write_str(text);
+                w.write_opt_u32_le(*fill_argb);
+                w.write_opt_u32_le(*stroke_argb);
+                w.write_u32_le(stroke_width_px.to_bits());
+                w.write_opt_u32_le(*font_argb);
+                w.write_u32_le(font_size_pt.to_bits());
+                w.write_bool(*bold);
+                let ha = match h_align {
+                    DrawingHAlign::Left => 0u8,
+                    DrawingHAlign::Center => 1,
+                    DrawingHAlign::Right => 2,
+                };
+                let va = match v_align {
+                    DrawingVAlign::Top => 0u8,
+                    DrawingVAlign::Middle => 1,
+                    DrawingVAlign::Bottom => 2,
+                };
+                w.write_u8(ha);
+                w.write_u8(va);
+                w.write_u32_le(rot_deg.to_bits());
+                w.write_bool(*flip_h);
+                w.write_bool(*flip_v);
+            }
+            DrawingKind::Connector {
+                prst_geom,
+                stroke_argb,
+                stroke_width_px,
+                rot_deg,
+                flip_h,
+                flip_v,
+            } => {
+                w.write_u8(2);
+                w.write_str(prst_geom);
+                w.write_opt_u32_le(*stroke_argb);
+                w.write_u32_le(stroke_width_px.to_bits());
+                w.write_u32_le(rot_deg.to_bits());
+                w.write_bool(*flip_h);
+                w.write_bool(*flip_v);
+            }
+            DrawingKind::Placeholder { kind_label, title } => {
+                w.write_u8(3);
+                w.write_str(kind_label);
+                w.write_opt_str(title.as_deref());
+            }
+        }
+        w.write_bool(d.hidden);
+        match d.group_sub_rect {
+            None => w.write_u8(0),
+            Some(arr) => {
+                w.write_u8(1);
+                for v in arr {
+                    w.write_u32_le(v.to_bits());
+                }
+            }
+        }
+        w.write_opt_str(d.source_part.as_deref());
+        match d.source_anchor_index {
+            None => w.write_u8(0),
+            Some(idx) => {
+                w.write_u8(1);
+                w.write_var_u64(idx as u64);
+            }
+        }
+        match d.initial_anchor_coords {
+            None => w.write_u8(0),
+            Some(ic) => {
+                w.write_u8(1);
+                w.write_u32_le(ic.from_row);
+                w.write_u32_le(ic.from_col);
+                w.write_opt_u32_le(ic.to_row);
+                w.write_opt_u32_le(ic.to_col);
+            }
+        }
+    }
+}
+
+pub(crate) fn decode_sheet_drawings(
+    r: &mut VarReader<'_>,
+) -> Result<Vec<SheetDrawing>, CollabError> {
+    let count = r.read_var_u32("SheetDrawings.count")? as usize;
+    if count.saturating_mul(16) > r.remaining() {
+        return Err(CollabError::TruncatedBuffer {
+            context: "SheetDrawings",
+        });
+    }
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let id = r.read_u32_le("SheetDrawing.id")?;
+        let z_order = r.read_u32_le("SheetDrawing.z_order")?;
+        let anchor = match r.read_u8("SheetDrawing.anchor_tag")? {
+            0 => {
+                let from = decode_anchor_point(r)?;
+                let to = decode_anchor_point(r)?;
+                let edit_as = match r.read_u8("DrawingEditAs")? {
+                    0 => DrawingEditAs::TwoCell,
+                    1 => DrawingEditAs::OneCell,
+                    2 => DrawingEditAs::Absolute,
+                    _ => {
+                        return Err(CollabError::CorruptedPayload {
+                            context: "DrawingEditAs",
+                        });
+                    }
+                };
+                DrawingAnchor::TwoCell { from, to, edit_as }
+            }
+            1 => DrawingAnchor::OneCell {
+                from: decode_anchor_point(r)?,
+                ext_cx_emu: r.read_u64_le("OneCell.ext_cx_emu")? as i64,
+                ext_cy_emu: r.read_u64_le("OneCell.ext_cy_emu")? as i64,
+            },
+            2 => DrawingAnchor::Absolute {
+                x_emu: r.read_u64_le("Absolute.x_emu")? as i64,
+                y_emu: r.read_u64_le("Absolute.y_emu")? as i64,
+                cx_emu: r.read_u64_le("Absolute.cx_emu")? as i64,
+                cy_emu: r.read_u64_le("Absolute.cy_emu")? as i64,
+            },
+            _ => {
+                return Err(CollabError::CorruptedPayload {
+                    context: "SheetDrawing.anchor_tag",
+                });
+            }
+        };
+        let kind = match r.read_u8("SheetDrawing.kind_tag")? {
+            0 => {
+                let media_id = MediaId(r.read_u32_le("Picture.media_id")?);
+                let crop_ltrb = match r.read_u8("Picture.crop_flag")? {
+                    0 => None,
+                    1 => Some([
+                        f32::from_bits(r.read_u32_le("Picture.crop_l")?),
+                        f32::from_bits(r.read_u32_le("Picture.crop_t")?),
+                        f32::from_bits(r.read_u32_le("Picture.crop_r")?),
+                        f32::from_bits(r.read_u32_le("Picture.crop_b")?),
+                    ]),
+                    _ => {
+                        return Err(CollabError::CorruptedPayload {
+                            context: "Picture.crop_flag",
+                        });
+                    }
+                };
+                let rot_deg = f32::from_bits(r.read_u32_le("Picture.rot_deg")?);
+                let flip_h = r.read_bool("Picture.flip_h")?;
+                let flip_v = r.read_bool("Picture.flip_v")?;
+                let name = r.read_str("Picture.name")?;
+                let descr = r.read_str("Picture.descr")?;
+                DrawingKind::Picture {
+                    media_id,
+                    crop_ltrb,
+                    rot_deg,
+                    flip_h,
+                    flip_v,
+                    name,
+                    descr,
+                }
+            }
+            1 => {
+                let prst_geom = r.read_str("Shape.prst_geom")?;
+                let text = r.read_str("Shape.text")?;
+                let fill_argb = r.read_opt_u32_le("Shape.fill_argb")?;
+                let stroke_argb = r.read_opt_u32_le("Shape.stroke_argb")?;
+                let stroke_width_px = f32::from_bits(r.read_u32_le("Shape.stroke_width_px")?);
+                let font_argb = r.read_opt_u32_le("Shape.font_argb")?;
+                let font_size_pt = f32::from_bits(r.read_u32_le("Shape.font_size_pt")?);
+                let bold = r.read_bool("Shape.bold")?;
+                let h_align = match r.read_u8("Shape.h_align")? {
+                    0 => DrawingHAlign::Left,
+                    1 => DrawingHAlign::Center,
+                    2 => DrawingHAlign::Right,
+                    _ => {
+                        return Err(CollabError::CorruptedPayload {
+                            context: "Shape.h_align",
+                        });
+                    }
+                };
+                let v_align = match r.read_u8("Shape.v_align")? {
+                    0 => DrawingVAlign::Top,
+                    1 => DrawingVAlign::Middle,
+                    2 => DrawingVAlign::Bottom,
+                    _ => {
+                        return Err(CollabError::CorruptedPayload {
+                            context: "Shape.v_align",
+                        });
+                    }
+                };
+                let rot_deg = f32::from_bits(r.read_u32_le("Shape.rot_deg")?);
+                let flip_h = r.read_bool("Shape.flip_h")?;
+                let flip_v = r.read_bool("Shape.flip_v")?;
+                DrawingKind::Shape {
+                    prst_geom,
+                    text,
+                    fill_argb,
+                    stroke_argb,
+                    stroke_width_px,
+                    font_argb,
+                    font_size_pt,
+                    bold,
+                    h_align,
+                    v_align,
+                    rot_deg,
+                    flip_h,
+                    flip_v,
+                }
+            }
+            2 => DrawingKind::Connector {
+                prst_geom: r.read_str("Connector.prst_geom")?,
+                stroke_argb: r.read_opt_u32_le("Connector.stroke_argb")?,
+                stroke_width_px: f32::from_bits(r.read_u32_le("Connector.stroke_width_px")?),
+                rot_deg: f32::from_bits(r.read_u32_le("Connector.rot_deg")?),
+                flip_h: r.read_bool("Connector.flip_h")?,
+                flip_v: r.read_bool("Connector.flip_v")?,
+            },
+            3 => DrawingKind::Placeholder {
+                kind_label: r.read_str("Placeholder.kind_label")?,
+                title: r.read_opt_str("Placeholder.title")?,
+            },
+            _ => {
+                return Err(CollabError::CorruptedPayload {
+                    context: "SheetDrawing.kind_tag",
+                });
+            }
+        };
+        let hidden = r.read_bool("SheetDrawing.hidden")?;
+        let group_sub_rect = match r.read_u8("SheetDrawing.group_sub_rect_flag")? {
+            0 => None,
+            1 => Some([
+                f32::from_bits(r.read_u32_le("group_sub_rect.0")?),
+                f32::from_bits(r.read_u32_le("group_sub_rect.1")?),
+                f32::from_bits(r.read_u32_le("group_sub_rect.2")?),
+                f32::from_bits(r.read_u32_le("group_sub_rect.3")?),
+            ]),
+            _ => {
+                return Err(CollabError::CorruptedPayload {
+                    context: "SheetDrawing.group_sub_rect_flag",
+                });
+            }
+        };
+        let source_part = r.read_opt_str("SheetDrawing.source_part")?;
+        let source_anchor_index = match r.read_u8("SheetDrawing.source_anchor_index_flag")? {
+            0 => None,
+            1 => {
+                let raw = r.read_var_u64("SheetDrawing.source_anchor_index")?;
+                let Ok(idx) = usize::try_from(raw) else {
+                    return Err(CollabError::CorruptedPayload {
+                        context: "SheetDrawing.source_anchor_index overflow",
+                    });
+                };
+                Some(idx)
+            }
+            _ => {
+                return Err(CollabError::CorruptedPayload {
+                    context: "SheetDrawing.source_anchor_index_flag",
+                });
+            }
+        };
+        let initial_anchor_coords = match r.read_u8("SheetDrawing.initial_anchor_coords_flag")? {
+            0 => None,
+            1 => Some(InitialAnchorCoords {
+                from_row: r.read_u32_le("InitialAnchorCoords.from_row")?,
+                from_col: r.read_u32_le("InitialAnchorCoords.from_col")?,
+                to_row: r.read_opt_u32_le("InitialAnchorCoords.to_row")?,
+                to_col: r.read_opt_u32_le("InitialAnchorCoords.to_col")?,
+            }),
+            _ => {
+                return Err(CollabError::CorruptedPayload {
+                    context: "SheetDrawing.initial_anchor_coords_flag",
+                });
+            }
+        };
+        out.push(SheetDrawing {
+            id,
+            z_order,
+            anchor,
+            kind,
+            hidden,
+            group_sub_rect,
+            source_part,
+            source_anchor_index,
+            initial_anchor_coords,
+        });
+    }
+    Ok(out)
+}
+
+pub(crate) fn encode_sheet_baseline_meta(w: &mut VarWriter, base: &SheetBaselineMeta) {
+    w.write_u16_le(base.default_row_px);
+    w.write_u16_le(base.default_col_px);
+    match &base.raw_ext_lst {
+        Some(ext) => {
+            w.write_u8(1);
+            w.write_bytes(ext);
+        }
+        None => w.write_u8(0),
+    }
+    encode_page_setup(w, &base.page_setup);
+    encode_cell_extras(w, &base.extras);
+    encode_tables(w, &base.tables);
+    encode_sheet_drawings(w, &base.drawings);
+}
+
+pub(crate) fn decode_sheet_baseline_meta(
+    r: &mut VarReader<'_>,
+) -> Result<SheetBaselineMeta, CollabError> {
+    let default_row_px = r.read_u16_le("SheetBaselineMeta.default_row_px")?;
+    let default_col_px = r.read_u16_le("SheetBaselineMeta.default_col_px")?;
+    let raw_ext_lst = match r.read_u8("SheetBaselineMeta.raw_ext_lst_flag")? {
+        0 => None,
+        1 => Some(r.read_bytes("SheetBaselineMeta.raw_ext_lst")?),
+        _ => {
+            return Err(CollabError::CorruptedPayload {
+                context: "SheetBaselineMeta.raw_ext_lst_flag",
+            });
+        }
+    };
+    let page_setup = decode_page_setup(r)?;
+    let extras = decode_cell_extras(r)?;
+    let tables = decode_tables(r)?;
+    let drawings = decode_sheet_drawings(r)?;
+    Ok(SheetBaselineMeta {
+        default_row_px,
+        default_col_px,
+        tables,
+        drawings,
+        page_setup,
+        raw_ext_lst,
+        extras,
+    })
 }

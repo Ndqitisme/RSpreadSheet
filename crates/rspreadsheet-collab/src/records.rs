@@ -261,14 +261,23 @@ fn anchor_formula(
     let pieces = split_formula_refs(formula);
     let mut out = String::with_capacity(formula.len());
     let mut i = 0;
+    let mut ext_ref_active = false;
+    let mut prev_was_ext_colon = false;
     while i < pieces.len() {
         let (prefix, first) = match &pieces[i] {
             FormulaPiece::Sheet(name) => (*name, i + 1),
             _ => ("", i),
         };
-        let sheet = match prefix.strip_suffix('!') {
-            Some(name) => wb.sheet_by_name(name),
-            None => home,
+        let is_external = (!prefix.is_empty()
+            && rspreadsheet_model::formula_refs::is_external_sheet_piece(prefix))
+            || (!prefix.is_empty() && prev_was_ext_colon);
+        let sheet = if is_external {
+            None
+        } else {
+            match prefix.strip_suffix('!') {
+                Some(name) => wb.sheet_by_name(name),
+                None => home,
+            }
         };
         let area = match pieces.get(first..first + 3) {
             Some(
@@ -286,11 +295,15 @@ fn anchor_formula(
                 ('K', vec![], vec![*from, *to], *op, 1)
             }
             _ => {
+                prev_was_ext_colon = pieces[i] == FormulaPiece::Text(":") && ext_ref_active;
+                ext_ref_active = false;
                 out.push_str(&pieces[i].to_string());
                 i += 1;
                 continue;
             }
         };
+        ext_ref_active = is_external;
+        prev_was_ext_colon = false;
         let end = first + len;
         let anchors = sheet.and_then(|sheet| {
             let local = home.is_some_and(|h| h.id == sheet.id);

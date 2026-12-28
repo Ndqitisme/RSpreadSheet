@@ -479,6 +479,11 @@ impl WorkbookEngine {
             let result = self.copy_sheet(from, sheet, name.clone(), now);
             self.collab.commit_transaction();
             result?;
+            if let Some(to) = self.wb.sheet_id_by_name(&name) {
+                copy_preserved_sheet_protection(&mut self.wb, from, to);
+                self.collab
+                    .sync_baseline_unknown_parts(self.wb.unknown_parts.clone());
+            }
         }
         #[cfg(not(feature = "collab"))]
         {
@@ -487,16 +492,41 @@ impl WorkbookEngine {
             let formulas: Vec<_> = snap
                 .formulas
                 .iter()
-                .filter(|(at, _, _)| at.sheet == from)
+                .filter(|(at, _, _, _, _)| at.sheet == from)
+                .cloned()
+                .collect();
+            let verbatim_on_sheet: Vec<_> = snap
+                .verbatim_formulas
+                .iter()
+                .filter(|(at, _, _, _, _, _)| at.sheet == from)
                 .cloned()
                 .collect();
             let id = self.wb.add_sheet(name.clone())?;
             let orig_name = self.wb.sheets[sheet as usize].name.clone();
+            let next_drawing_id = self
+                .wb
+                .sheets
+                .iter()
+                .flat_map(|s| &s.drawings)
+                .map(|d| d.id.saturating_add(1))
+                .max()
+                .unwrap_or(1);
             let mut copy = self.wb.sheets[sheet as usize].clone();
             (copy.id, copy.name) = (id, name.clone());
             copy.visible = SheetVisibility::Visible;
             copy.tables.clear();
+            for (offset, d) in copy.drawings.iter_mut().enumerate() {
+                d.id = next_drawing_id.saturating_add(offset as u32);
+            }
             copy.raw_ext_lst = None;
+            let stale_formula_cells: Vec<(RowId, ColId)> = copy
+                .iter_populated_cells()
+                .into_iter()
+                .filter_map(|(_, _, r, c, v)| v.formula.map(|_| (r, c)))
+                .collect();
+            for (r, c) in stale_formula_cells {
+                copy.set_formula(r, c, None);
+            }
             for rule in &mut copy.conditional_formats {
                 for formula in rule.kind.formulas_mut() {
                     *formula = rewrite_sheet_refs_in_formula(formula, &orig_name, &name);
@@ -509,6 +539,7 @@ impl WorkbookEngine {
             }
             self.wb.sheets.pop();
             self.wb.sheets.insert(sheet as usize + 1, copy);
+            copy_preserved_sheet_protection(&mut self.wb, from, id);
             let local_names: Vec<_> = self
                 .wb
                 .defined_names
@@ -522,14 +553,43 @@ impl WorkbookEngine {
                 self.wb.set_defined_name(dn);
             }
             self.fallback_undo.record(snap);
-            for (at, text, is_cse_array) in formulas {
+            for (at, text, is_cse_array, loaded_da, loaded_rect) in formulas {
                 let coord = CellCoord::new(id, at.row, at.col);
                 let rewritten = rewrite_sheet_refs_in_formula(&text, &orig_name, &name);
                 if let Ok(mut rec) = self.bind_formula_with_locale_fallback(coord, &rewritten, true)
                 {
                     rec.is_cse_array = is_cse_array;
+                    rec.loaded_is_dynamic_array = loaded_da;
+                    rec.loaded_array_ref = loaded_rect;
+                    let fid = rec.fid;
                     self.bound_formulas.insert(coord, rec);
+                    if let Some(store) = self.wb.sheet_mut(id) {
+                        store.set_formula(at.row, at.col, Some(fid));
+                    }
+                } else {
+                    self.register_verbatim_formula(
+                        coord,
+                        rewritten,
+                        loaded_da,
+                        is_cse_array,
+                        loaded_rect,
+                        false,
+                    );
                 }
+            }
+            for (at, xml_formula, is_dynamic_array, is_cse_array, array_ref, unshifted) in
+                verbatim_on_sheet
+            {
+                let coord = CellCoord::new(id, at.row, at.col);
+                let rewritten = rewrite_sheet_refs_in_formula(&xml_formula, &orig_name, &name);
+                self.register_verbatim_formula(
+                    coord,
+                    rewritten,
+                    is_dynamic_array,
+                    is_cse_array,
+                    array_ref,
+                    unshifted,
+                );
             }
             self.resync_formulas_and_recalc(&[]);
         }
@@ -573,6 +633,7 @@ impl WorkbookEngine {
         let copied: Vec<CellCoord> = self
             .bound_formulas
             .keys()
+            .chain(self.verbatim_formulas.keys())
             .filter(|at| at.sheet == from)
             .map(|at| CellCoord::new(to, at.row, at.col))
             .collect();
@@ -581,27 +642,60 @@ impl WorkbookEngine {
     }
 }
 
-/// Rewrites explicit references to `orig_name` inside a copied sheet's formula (`'O''Brien'!A1`)
-/// so they point to the duplicated sheet `new_name` (`'O''Brien (2)'!A1`).
-#[cfg(not(feature = "collab"))]
-fn rewrite_sheet_refs_in_formula(formula: &str, orig_name: &str, new_name: &str) -> String {
-    let pieces = rspreadsheet_model::formula_refs::split_formula_refs(formula);
+/// Rewrites explicit references to local `orig_name` inside a copied sheet's formula
+/// (`'O''Brien'!A1` -> `'O''Brien (2)'!A1`) without touching external workbook references
+/// (`[1]Sheet1!A1` or `[1]Sheet1!A1:Sheet1!B2`).
+pub(super) fn rewrite_sheet_refs_in_formula(
+    formula: &str,
+    orig_name: &str,
+    new_name: &str,
+) -> String {
+    use rspreadsheet_model::formula_refs::{
+        FormulaPiece, is_external_sheet_piece, split_formula_refs,
+    };
+    let pieces = split_formula_refs(formula);
     let mut rebuilt = String::with_capacity(formula.len());
+    let mut ext_ref_active = false;
+    let mut prev_was_ext_colon = false;
     for piece in pieces {
         match piece {
-            rspreadsheet_model::formula_refs::FormulaPiece::Sheet(s)
-                if s.strip_suffix('!').is_some_and(|n| {
+            FormulaPiece::Sheet(s) => {
+                if is_external_sheet_piece(s) || prev_was_ext_colon {
+                    ext_ref_active = true;
+                    prev_was_ext_colon = false;
+                    rebuilt.push_str(s);
+                    continue;
+                }
+                ext_ref_active = false;
+                prev_was_ext_colon = false;
+                let matches_local = s.strip_suffix('!').is_some_and(|n| {
                     let unquoted = rspreadsheet_model::unquote_sheet_name(n);
                     rspreadsheet_model::excel_names_eq_ignore_case(
                         unquoted.as_deref().unwrap_or(n),
                         orig_name,
                     )
-                }) =>
-            {
-                rebuilt.push_str(&rspreadsheet_model::quote_sheet_name(new_name));
-                rebuilt.push('!');
+                });
+                if matches_local {
+                    rebuilt.push_str(&rspreadsheet_model::quote_sheet_name(new_name));
+                    rebuilt.push('!');
+                } else {
+                    rebuilt.push_str(s);
+                }
             }
-            other => rebuilt.push_str(&other.to_string()),
+            FormulaPiece::Cell { .. } | FormulaPiece::Rows { .. } | FormulaPiece::Cols { .. } => {
+                prev_was_ext_colon = false;
+                rebuilt.push_str(&piece.to_string());
+            }
+            FormulaPiece::Text(":") if ext_ref_active => {
+                prev_was_ext_colon = true;
+                ext_ref_active = false;
+                rebuilt.push(':');
+            }
+            other => {
+                ext_ref_active = false;
+                prev_was_ext_colon = false;
+                rebuilt.push_str(&other.to_string());
+            }
         }
     }
     rebuilt

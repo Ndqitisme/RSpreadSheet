@@ -3895,7 +3895,7 @@ fn bug6_wasm_engine_exposes_unsupported_content_json_and_clear_across_eager_and_
     let eager_json = eager.unsupported_content_json();
     assert_eq!(
         eager_json,
-        r#"{"hasUnsupported":true,"protectedSheets":[],"externalFormulaCount":0,"externalFormulaSheets":[],"controlCount":1,"controlSheets":["LockedSheet"],"oleObjectCount":1,"oleObjectSheets":["LockedSheet"]}"#
+        r#"{"hasUnsupported":true,"protectedSheets":[],"externalFormulaCount":0,"externalFormulaSheets":[],"controlCount":1,"controlSheets":["LockedSheet"],"oleObjectCount":1,"oleObjectSheets":["LockedSheet"],"unshiftedFormulaCount":0,"unshiftedFormulaSheets":[]}"#
     );
 
     let mut session =
@@ -3907,7 +3907,7 @@ fn bug6_wasm_engine_exposes_unsupported_content_json_and_clear_across_eager_and_
     eager.clear_unsupported_content();
     assert_eq!(
         eager.unsupported_content_json(),
-        r#"{"hasUnsupported":false,"protectedSheets":[],"externalFormulaCount":0,"externalFormulaSheets":[],"controlCount":0,"controlSheets":[],"oleObjectCount":0,"oleObjectSheets":[]}"#
+        r#"{"hasUnsupported":false,"protectedSheets":[],"externalFormulaCount":0,"externalFormulaSheets":[],"controlCount":0,"controlSheets":[],"oleObjectCount":0,"oleObjectSheets":[],"unshiftedFormulaCount":0,"unshiftedFormulaSheets":[]}"#
     );
 }
 

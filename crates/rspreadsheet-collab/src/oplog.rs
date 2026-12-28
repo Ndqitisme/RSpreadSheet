@@ -10,7 +10,10 @@ use rspreadsheet_model::{
 };
 
 use crate::error::CollabError;
-use crate::snapshot::{decode_opt_auto_filter, encode_opt_auto_filter};
+use crate::snapshot::{
+    decode_media_asset, decode_opt_auto_filter, decode_sheet_baseline_meta, encode_media_asset,
+    encode_opt_auto_filter, encode_sheet_baseline_meta,
+};
 use crate::frackey::FracKey;
 use crate::hlc::Hlc;
 use crate::records::{
@@ -488,6 +491,29 @@ pub struct FreezePanes {
     pub cols: u32,
 }
 
+/// Chunked workbook/worksheet baseline metadata delivered to newly joining peers via `RSOP v1`
+/// so individual WebSocket `OP_DELTA` frames split cleanly under `max_frame_bytes` even on
+/// workbooks with multi-megabyte embedded images or OpenXML parts.
+#[derive(Clone, PartialEq, Debug)]
+pub enum BaselineSyncChunk {
+    WorkbookCore {
+        active_sheet: SheetId,
+        date_system_1904: bool,
+        workbook_ext_lst: Option<Vec<u8>>,
+        preserved_content_types: Vec<u8>,
+        preserved_workbook_rels: Vec<u8>,
+    },
+    RawZipEntry {
+        path: String,
+        bytes: std::sync::Arc<[u8]>,
+    },
+    MediaEntry(rspreadsheet_model::MediaAsset),
+    SheetBaseline {
+        sheet: SheetId,
+        baseline: Box<crate::replica::SheetBaselineMeta>,
+    },
+}
+
 /// Commutative atomic CRDT register operation payload encoded inside `RSOP v1`.
 #[derive(Clone, PartialEq, Debug)]
 pub enum OpPayload {
@@ -521,6 +547,12 @@ pub enum OpPayload {
     /// Workbook-wide default cell style (`cellXfs[0]` / Normal font) replicated to joining peers.
     SetDefaultStyle {
         style: Option<CellStyle>,
+    },
+    /// Replicates baseline worksheet metadata (`page_setup`, `tables`, `drawings`, and preserved
+    /// `<sheetProtection>` sidecar entry) when duplicating worksheet `from` into `to`.
+    CopySheetBaseline {
+        from: SheetId,
+        to: SheetId,
     },
     SetSheetFreeze {
         sheet: SheetId,
@@ -594,6 +626,8 @@ pub enum OpPayload {
         key: RecordKey,
         record: Option<Record>,
     },
+    /// Server-to-client baseline workbook/worksheet metadata sync chunk sent on initial room join.
+    WorkbookBaselineSync(Box<BaselineSyncChunk>),
     /// Causal compaction watermark advancing receiver [`StateVector`] across superseded
     /// operations that were garbage-collected into a [`crate::CompactedState`].
     CompactedWatermark {
@@ -729,6 +763,11 @@ pub(crate) fn encode_crdt_op(w: &mut VarWriter, op: &CrdtOp) {
             w.write_u8(0x09);
             encode_opt_cell_style(w, style.as_ref());
         }
+        OpPayload::CopySheetBaseline { from, to } => {
+            w.write_u8(0x0A);
+            w.write_u16_le(from.0);
+            w.write_u16_le(to.0);
+        }
         OpPayload::UpsertRow {
             sheet,
             row,
@@ -819,6 +858,10 @@ pub(crate) fn encode_crdt_op(w: &mut VarWriter, op: &CrdtOp) {
             encode_record_key(w, key);
             encode_opt_record(w, record.as_ref());
         }
+        OpPayload::WorkbookBaselineSync(chunk) => {
+            w.write_u8(0x7E);
+            encode_baseline_sync_chunk(w, chunk);
+        }
         OpPayload::CompactedWatermark { state_vector } => {
             w.write_u8(0x7F);
             state_vector.encode_body(w);
@@ -881,6 +924,10 @@ pub(crate) fn decode_crdt_op(r: &mut VarReader<'_>) -> Result<CrdtOp, CollabErro
         },
         0x09 => OpPayload::SetDefaultStyle {
             style: decode_opt_cell_style(r)?,
+        },
+        0x0A => OpPayload::CopySheetBaseline {
+            from: SheetId(r.read_u16_le("CopySheetBaseline.from")?),
+            to: SheetId(r.read_u16_le("CopySheetBaseline.to")?),
         },
         0x10 => OpPayload::UpsertRow {
             sheet: SheetId(r.read_u16_le("UpsertRow.sheet")?),
@@ -946,6 +993,7 @@ pub(crate) fn decode_crdt_op(r: &mut VarReader<'_>) -> Result<CrdtOp, CollabErro
             let record = decode_opt_record(r, &key)?;
             OpPayload::SetRecord { key, record }
         }
+        0x7E => OpPayload::WorkbookBaselineSync(Box::new(decode_baseline_sync_chunk(r)?)),
         0x7F => OpPayload::CompactedWatermark {
             state_vector: StateVector::decode_body(r)?,
         },
@@ -1508,6 +1556,12 @@ impl<'a> VarReader<'a> {
         self.bytes.len() - self.offset
     }
 
+    #[inline]
+    pub(crate) fn has_prefix(&self, prefix: &[u8]) -> bool {
+        self.remaining() >= prefix.len()
+            && &self.bytes[self.offset..self.offset + prefix.len()] == prefix
+    }
+
     pub(crate) fn expect_magic(
         &mut self,
         magic: &[u8],
@@ -1664,5 +1718,93 @@ impl<'a> VarReader<'a> {
             1 => Ok(Some(self.read_str(context)?)),
             _ => Err(CollabError::CorruptedPayload { context }),
         }
+    }
+}
+
+fn encode_baseline_sync_chunk(w: &mut VarWriter, chunk: &BaselineSyncChunk) {
+    match chunk {
+        BaselineSyncChunk::WorkbookCore {
+            active_sheet,
+            date_system_1904,
+            workbook_ext_lst,
+            preserved_content_types,
+            preserved_workbook_rels,
+        } => {
+            w.write_u8(0);
+            w.write_u16_le(active_sheet.0);
+            w.write_bool(*date_system_1904);
+            match workbook_ext_lst {
+                Some(ext) => {
+                    w.write_u8(1);
+                    w.write_bytes(ext);
+                }
+                None => w.write_u8(0),
+            }
+            w.write_bytes(preserved_content_types);
+            w.write_bytes(preserved_workbook_rels);
+        }
+        BaselineSyncChunk::RawZipEntry { path, bytes } => {
+            w.write_u8(1);
+            w.write_str(path);
+            w.write_bytes(bytes);
+        }
+        BaselineSyncChunk::MediaEntry(asset) => {
+            w.write_u8(2);
+            encode_media_asset(w, asset);
+        }
+        BaselineSyncChunk::SheetBaseline { sheet, baseline } => {
+            w.write_u8(3);
+            w.write_u16_le(sheet.0);
+            encode_sheet_baseline_meta(w, baseline);
+        }
+    }
+}
+
+fn decode_baseline_sync_chunk(r: &mut VarReader<'_>) -> Result<BaselineSyncChunk, CollabError> {
+    match r.read_u8("BaselineSyncChunk.tag")? {
+        0 => {
+            let active_sheet = SheetId(r.read_u16_le("BaselineSyncChunk.active_sheet")?);
+            let date_system_1904 = r.read_bool("BaselineSyncChunk.date_system_1904")?;
+            let workbook_ext_lst = match r.read_u8("BaselineSyncChunk.workbook_ext_lst_flag")? {
+                0 => None,
+                1 => Some(r.read_bytes("BaselineSyncChunk.workbook_ext_lst")?),
+                _ => {
+                    return Err(CollabError::CorruptedPayload {
+                        context: "BaselineSyncChunk.workbook_ext_lst_flag",
+                    });
+                }
+            };
+            let preserved_content_types =
+                r.read_bytes("BaselineSyncChunk.preserved_content_types")?;
+            let preserved_workbook_rels =
+                r.read_bytes("BaselineSyncChunk.preserved_workbook_rels")?;
+            Ok(BaselineSyncChunk::WorkbookCore {
+                active_sheet,
+                date_system_1904,
+                workbook_ext_lst,
+                preserved_content_types,
+                preserved_workbook_rels,
+            })
+        }
+        1 => {
+            let path = r.read_str("BaselineSyncChunk.path")?;
+            let data = r.read_bytes("BaselineSyncChunk.bytes")?;
+            Ok(BaselineSyncChunk::RawZipEntry {
+                path,
+                bytes: std::sync::Arc::from(data),
+            })
+        }
+        2 => Ok(BaselineSyncChunk::MediaEntry(decode_media_asset(r)?)),
+        3 => {
+            let sheet = SheetId(r.read_u16_le("BaselineSyncChunk.sheet")?);
+            let baseline = decode_sheet_baseline_meta(r)?;
+            Ok(BaselineSyncChunk::SheetBaseline {
+                sheet,
+                baseline: Box::new(baseline),
+            })
+        }
+        _ => Err(CollabError::CorruptedPayload {
+            context: "BaselineSyncChunk.tag",
+        }),
     }
 }

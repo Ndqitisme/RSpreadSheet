@@ -458,11 +458,19 @@ fn b2_mixed_formula_delete_rows_cols_undo_uncached_manual_and_3d_rejection() {
     let wb_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
   <sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets>
+  <externalReferences><externalReference r:id="rId2"/></externalReferences>
 </workbook>"#;
     let wb_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLink" Target="externalLinks/externalLink1.xml"/>
 </Relationships>"#;
+    let ext_link = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<externalLink xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <externalBook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:id="rId1">
+    <sheetNames><sheetName val="Sheet1"/></sheetNames>
+  </externalBook>
+</externalLink>"#;
     let sheet1 = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
   <sheetData>
@@ -480,6 +488,7 @@ fn b2_mixed_formula_delete_rows_cols_undo_uncached_manual_and_3d_rejection() {
         ("xl/workbook.xml", wb_xml),
         ("xl/_rels/workbook.xml.rels", wb_rels),
         ("xl/worksheets/sheet1.xml", sheet1),
+        ("xl/externalLinks/externalLink1.xml", ext_link),
     ]);
 
     let mut eng = WorkbookEngine::load_bytes_native(&bytes, false).unwrap();
@@ -509,6 +518,23 @@ fn b2_mixed_formula_delete_rows_cols_undo_uncached_manual_and_3d_rejection() {
         Some("=SUM(A1:A5)+[1]Sheet1!B2+'https://contoso.sharepoint.com/[Budget 2026.xlsx]Q1'!D4")
     );
     assert_eq!(eng.get_cell_display(0, 4, 2), "333");
+
+    // Filled or pasted elsewhere, the formula reads other cells: it must not show the 333 it had
+    // at C5. Pasting values only still gives that 333.
+    eng.fill_range_native(0, &[4, 2, 4, 2], &[4, 2, 5, 2], "copy", 4100.0)
+        .unwrap();
+    assert_eq!(
+        eng.get_cell_formula(0, 5, 2).as_deref(),
+        Some("=SUM(A2:A6)+[1]Sheet1!B3+'https://contoso.sharepoint.com/[Budget 2026.xlsx]Q1'!D5")
+    );
+    assert_eq!(eng.get_cell_display(0, 5, 2), "#REF!");
+    eng.copy_range(0, &[4, 2, 4, 2], false);
+    eng.paste_native(0, &[7, 4, 7, 4], "all", "none", false, false, 4200.0)
+        .unwrap();
+    assert_eq!(eng.get_cell_display(0, 7, 4), "#REF!");
+    eng.paste_native(0, &[8, 4, 8, 4], "values", "none", false, false, 4300.0)
+        .unwrap();
+    assert_eq!(eng.get_cell_display(0, 8, 4), "333");
 
     // Manually typing a brand-new external formula over a populated cell (A1=10) must NOT keep
     // stale value 10 -> evaluates cleanly to #REF! (no cached external value exists).

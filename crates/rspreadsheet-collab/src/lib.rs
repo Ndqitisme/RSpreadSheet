@@ -24,8 +24,8 @@ pub use hlc::{
     HlcClock,
 };
 pub use oplog::{
-    CellContent, CrdtOp, CrdtValue, FreezePanes, OpId, OpPayload, PeerProgress, RSOP_MAGIC, RSSV_MAGIC,
-    StateVector, decode_rsop_delta, encode_rsop_delta, encode_rsop_deltas,
+    BaselineSyncChunk, CellContent, CrdtOp, CrdtValue, FreezePanes, OpId, OpPayload, PeerProgress,
+    RSOP_MAGIC, RSSV_MAGIC, StateVector, decode_rsop_delta, encode_rsop_delta, encode_rsop_deltas,
 };
 pub use records::{Record, RecordKey, Records};
 pub use replica::{

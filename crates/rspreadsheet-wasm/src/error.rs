@@ -63,6 +63,9 @@ pub enum WasmEngineError {
     SeriesNeedsNumber,
     /// Formula syntax error reported by `rspreadsheet-calc`.
     FormulaParse(ParseError),
+    /// Formula references an external workbook index `[n]` not backed by any `<externalReference>`
+    /// link in this workbook (would trigger Excel Repair on `Workbooks.Open`).
+    InvalidExternalLink { index: u32, max_links: u32 },
     /// OpenXML `.xlsx` or `.csv` I/O failure.
     Io(String),
     /// Worksheet naming or structural constraint error.
@@ -103,6 +106,7 @@ impl WasmEngineError {
             Self::SeriesNeedsStop => "WASM_SERIES_STOP",
             Self::SeriesNeedsNumber => "WASM_SERIES_NUMBER",
             Self::FormulaParse(_) => "WASM_FORMULA_ERROR",
+            Self::InvalidExternalLink { .. } => "WASM_INVALID_EXTERNAL_LINK",
             Self::Io(_) => "WASM_IO_ERROR",
             Self::Workbook(_) => "WASM_WORKBOOK_ERROR",
             #[cfg(feature = "collab")]
@@ -144,7 +148,7 @@ impl fmt::Display for WasmEngineError {
             ),
             Self::CellOutOfBounds { row, col } => write!(
                 f,
-                "[{code}] Tọa độ ô ({row}, {col}) vượt giới hạn lưới Excel ({EXCEL_MAX_ROWS} hàng × {EXCEL_MAX_COLS} cột) / Cell ({row}, {col}) exceeds Excel grid bounds."
+                "[{code}] Tọa độ ô ({row}, {col}) vượt giới hạn lưới Excel ({EXCEL_MAX_ROWS} dòng × {EXCEL_MAX_COLS} cột) / Cell ({row}, {col}) exceeds Excel grid bounds."
             ),
             Self::SortAcrossMergedCells => write!(
                 f,
@@ -192,7 +196,7 @@ impl fmt::Display for WasmEngineError {
             ),
             Self::PasteDoesNotFit => write!(
                 f,
-                "[{code}] Vùng dán vượt quá hàng hoặc cột cuối cùng; hãy chọn ô bắt đầu khác, sau đó dán lại / The pasted area reaches past the last row or column; select another starting cell, then paste again."
+                "[{code}] Vùng dán vượt quá dòng hoặc cột cuối cùng của trang tính; hãy chọn ô bắt đầu khác, sau đó dán lại / The pasted area reaches past the last row or column; select another starting cell, then paste again."
             ),
             Self::CutCellsGone => write!(
                 f,
@@ -215,6 +219,19 @@ impl fmt::Display for WasmEngineError {
                 "[{code}] Công thức không hợp lệ tại vị trí byte {}: {} / Invalid formula syntax at byte {}: {}.",
                 err.offset, err.message, err.offset, err.message
             ),
+            Self::InvalidExternalLink { index, max_links } => {
+                if *max_links == 0 {
+                    write!(
+                        f,
+                        "[{code}] Sổ tính này không có liên kết bảng tính ngoài nào nên không thể tham chiếu [{index}] / This workbook has no external workbook links; external reference [{index}] is not allowed."
+                    )
+                } else {
+                    write!(
+                        f,
+                        "[{code}] Liên kết bảng tính ngoài [{index}] không tồn tại (chỉ hợp lệ từ 1 đến {max_links}) / External workbook link [{index}] does not exist (valid range: 1..={max_links})."
+                    )
+                }
+            }
             Self::Io(detail) => write!(
                 f,
                 "[{code}] Lỗi đọc/ghi tệp bảng tính ({detail}) / Spreadsheet I/O error ({detail})."

@@ -113,7 +113,57 @@ pub fn split_formula_refs(formula: &str) -> Vec<FormulaPiece<'_>> {
                 continue;
             }
             '[' => {
-                i = skip_structured_ref_brackets(formula, i);
+                let prev_is_token = prev_char.is_some_and(|p| {
+                    p.is_alphanumeric() || matches!(p, '_' | '.' | '$' | '\\')
+                });
+                let end_bracket = skip_structured_ref_brackets(formula, i);
+                if !prev_is_token {
+                    if bytes.get(end_bracket) == Some(&b'!') {
+                        i = end_bracket + 1;
+                        prev_char = Some('!');
+                        push(
+                            &mut text_start,
+                            start,
+                            i,
+                            FormulaPiece::Sheet(&formula[start..i]),
+                        );
+                        continue;
+                    }
+                    if let Some((tok_len, _)) = scan_simple_ref_token(&formula[end_bracket..]) {
+                        let after_tok = end_bracket + tok_len;
+                        if bytes.get(after_tok) == Some(&b'!') {
+                            i = after_tok + 1;
+                            prev_char = Some('!');
+                            push(
+                                &mut text_start,
+                                start,
+                                i,
+                                FormulaPiece::Sheet(&formula[start..i]),
+                            );
+                            continue;
+                        }
+                        if bytes.get(after_tok) == Some(&b':') {
+                            let second_start = after_tok + 1;
+                            if let Some((second_len, _)) =
+                                scan_simple_ref_token(&formula[second_start..])
+                            {
+                                let end_3d = second_start + second_len;
+                                if bytes.get(end_3d) == Some(&b'!') {
+                                    i = end_3d + 1;
+                                    prev_char = Some('!');
+                                    push(
+                                        &mut text_start,
+                                        start,
+                                        i,
+                                        FormulaPiece::Sheet(&formula[start..i]),
+                                    );
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+                i = end_bracket;
                 prev_char = Some(']');
                 continue;
             }
@@ -374,4 +424,70 @@ pub fn skip_structured_ref_brackets(src: &str, open_idx: usize) -> usize {
         }
     }
     i
+}
+
+/// Returns `true` when a [`FormulaPiece::Sheet`] slice (e.g. `"[1]Sheet1!"`, `"'[1]My Sheet'!"`,
+/// `"[1]!"`, or `"'C:\\Data\\[Book.xlsx]Sheet1'!"`) refers to an external workbook rather than a
+/// local worksheet.
+#[must_use]
+pub fn is_external_sheet_piece(sheet_piece: &str) -> bool {
+    let body = sheet_piece.strip_suffix('!').unwrap_or(sheet_piece);
+    match crate::unquote_sheet_name(body) {
+        Some(unquoted) => unquoted.starts_with('[') || unquoted.contains('['),
+        None => body.starts_with('[') || body.contains('['),
+    }
+}
+
+/// Wire-compatible CRDT formula prefix carrying OpenXML multi-cell / dynamic-array metadata
+/// (`is_dynamic_array` + optional `VisualRect` `<f t="array" ref="...">`) for unparseable verbatim
+/// formulas and cached external array formulas without changing `RSOP v1` or `RSSN v2` binary tags.
+pub const VERBATIM_ARRAY_CRDT_PREFIX: &str = "\x1fRSV1:";
+
+/// Encodes `(formula_with_eq, is_dynamic_array, array_ref)` into a CRDT formula string.
+/// Plain scalar formulas (`!is_dynamic_array && array_ref.is_none()`) are returned unchanged.
+#[must_use]
+pub fn encode_crdt_array_formula_meta(
+    formula_with_eq: &str,
+    is_dynamic_array: bool,
+    array_ref: Option<crate::VisualRect>,
+) -> String {
+    if !is_dynamic_array && array_ref.is_none() {
+        return formula_with_eq.to_string();
+    }
+    let da = u8::from(is_dynamic_array);
+    match array_ref {
+        Some(r) => format!(
+            "{VERBATIM_ARRAY_CRDT_PREFIX}{da},{},{},{},{}:{formula_with_eq}",
+            r.top_row, r.left_col, r.bottom_row, r.right_col
+        ),
+        None => format!("{VERBATIM_ARRAY_CRDT_PREFIX}{da},-:{formula_with_eq}"),
+    }
+}
+
+/// Decodes any [`VERBATIM_ARRAY_CRDT_PREFIX`] envelope from `stored`, returning
+/// `(inner_formula, is_dynamic_array, array_ref)`.
+#[must_use]
+pub fn decode_crdt_array_formula_meta(stored: &str) -> (&str, bool, Option<crate::VisualRect>) {
+    let Some(rest) = stored.strip_prefix(VERBATIM_ARRAY_CRDT_PREFIX) else {
+        return (stored, false, None);
+    };
+    let Some((header, inner)) = rest.split_once(':') else {
+        return (stored, false, None);
+    };
+    let Some((da_str, rect_str)) = header.split_once(',') else {
+        return (stored, false, None);
+    };
+    let is_da = da_str == "1";
+    let array_ref = if rect_str == "-" {
+        None
+    } else {
+        let mut nums = rect_str.split(',').filter_map(|s| s.parse::<u32>().ok());
+        match (nums.next(), nums.next(), nums.next(), nums.next()) {
+            (Some(r1), Some(c1), Some(r2), Some(c2)) => {
+                Some(crate::VisualRect::normalized(r1, c1, r2, c2))
+            }
+            _ => None,
+        }
+    };
+    (inner, is_da, array_ref)
 }

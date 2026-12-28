@@ -677,6 +677,18 @@ fn is_valid_origin_host(host: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
 }
 
+/// Canonicalizes an origin/request `host` for comparison: bracketed IPv6 literals are parsed via
+/// [`Ipv6Addr`] and formatted in RFC 5952 lowercase compressed form (`[2001:0db8:0:0:0:0:0:1]` ->
+/// `[2001:db8::1]`), while DNS names and IPv4 literals are lowercased in ASCII.
+fn canonicalize_origin_host(host: &str) -> String {
+    if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        if let Ok(ipv6) = inner.parse::<Ipv6Addr>() {
+            return format!("[{ipv6}]");
+        }
+    }
+    host.to_ascii_lowercase()
+}
+
 /// Validated exact WebSocket browser origin (`scheme://host[:port]`, no wildcards).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) struct AllowedOrigin {
@@ -719,18 +731,18 @@ impl AllowedOrigin {
             )));
         }
         let scheme_lower = scheme.to_ascii_lowercase();
-        let host_lower = host.to_ascii_lowercase();
+        let host_canonical = canonicalize_origin_host(host);
         let port = effective_http_port(&scheme_lower, explicit_port);
         Ok(Self {
             scheme: scheme_lower,
-            host: host_lower,
+            host: host_canonical,
             port,
         })
     }
 
     fn matches(&self, scheme: &str, host: &str, effective_port: u16) -> bool {
         self.scheme.eq_ignore_ascii_case(scheme)
-            && self.host.eq_ignore_ascii_case(host)
+            && self.host == canonicalize_origin_host(host)
             && self.port == effective_port
     }
 }
@@ -828,7 +840,7 @@ fn is_ws_origin_allowed(
         return false;
     };
 
-    if !origin_host.eq_ignore_ascii_case(req_host) {
+    if canonicalize_origin_host(origin_host) != canonicalize_origin_host(req_host) {
         return false;
     }
 

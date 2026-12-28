@@ -2435,6 +2435,19 @@ pub(crate) fn collect_shifted_drawing_parts(
         .collect()
 }
 
+/// Inspects drawings on `sheet` whose `source_part` matches `target_part` (case-insensitively)
+/// and returns `Some(anchor_ordinal -> new coords)` when at least one anchor shifted relative to
+/// load time (`None` when unshifted).
+pub(crate) fn collect_shifted_anchors_for_part(
+    sheet: &SheetStore,
+    target_part: &str,
+) -> Option<HashMap<usize, ShiftedAnchorCoords>> {
+    collect_shifted_drawing_parts(sheet)
+        .into_iter()
+        .find(|(part, _)| part.eq_ignore_ascii_case(target_part))
+        .map(|(_, updates)| updates)
+}
+
 /// Streams a preserved `xl/drawings/drawing*.xml` part verbatim while patching ONLY `<col>` and
 /// `<row>` text inside `<from>` / `<to>` of top-level anchors listed in `updates`.
 pub(crate) fn rewrite_drawing_xml_anchors(

@@ -23,7 +23,8 @@ use rspreadsheet_layout::{
 };
 use rspreadsheet_locale::NumberCulture;
 use rspreadsheet_model::{
-    EXCEL_MAX_COLS, EXCEL_MAX_ROWS, RowId, SheetId, SheetVisibility, VisualRect, Workbook,
+    EXCEL_MAX_COLS, EXCEL_MAX_ROWS, FormulaId, RowId, SheetId, SheetVisibility, VisualRect,
+    Workbook,
 };
 use rspreadsheet_xlsx::{
     LoadOptions, OLE2_MAGIC, ZIP_EMPTY_MAGIC, ZIP_LOCAL_MAGIC, ZIP_SPANNED_MAGIC, read_xlsx_bytes,
@@ -104,11 +105,14 @@ fn rect_from(flat: &[u32]) -> Option<VisualRect> {
     }
 }
 
-/// Read-only conditional-formatting formula bridge (evaluates all value/color-scale/data-bar/
-/// icon-set/rank/duplicate rules natively without linking `rspreadsheet-calc`).
-struct ViewerNoCalcRuleFormulas;
+/// Read-only conditional-formatting & formula-display bridge (evaluates all value/color-scale/
+/// data-bar/icon-set/rank/duplicate rules natively without linking `rspreadsheet-calc`, and
+/// displays exact verbatim formulas when `show_formulas = true`).
+struct ViewerNoCalcRuleFormulas<'a> {
+    verbatim_formulas: &'a HashMap<FormulaId, String>,
+}
 
-impl RuleFormulas for ViewerNoCalcRuleFormulas {
+impl RuleFormulas for ViewerNoCalcRuleFormulas<'_> {
     fn evaluate(
         &self,
         _sheet: SheetId,
@@ -117,6 +121,10 @@ impl RuleFormulas for ViewerNoCalcRuleFormulas {
         _at: (u32, u32),
     ) -> RuleValue {
         RuleValue::Invalid
+    }
+
+    fn formula_display(&self, formula_id: FormulaId) -> Option<String> {
+        self.verbatim_formulas.get(&formula_id).cloned()
     }
 }
 
@@ -132,6 +140,9 @@ pub struct ViewerEngine {
     dark_mode: bool,
     locale_id: String,
     culture: NumberCulture,
+    tz_offset_minutes: i32,
+    clock_unix_ms: Option<f64>,
+    verbatim_formulas: HashMap<FormulaId, String>,
     uncached_formulas: bool,
     active_cell: Option<(u32, u32)>,
     primary_selection: Option<VisualRect>,
@@ -166,6 +177,9 @@ impl ViewerEngine {
             dark_mode: false,
             locale_id: resolved,
             culture,
+            tz_offset_minutes: 0,
+            clock_unix_ms: None,
+            verbatim_formulas: HashMap::new(),
             uncached_formulas: false,
             active_cell: None,
             primary_selection: None,
@@ -251,6 +265,30 @@ impl ViewerEngine {
     #[must_use]
     pub fn get_locale(&self) -> String {
         self.locale_id.clone()
+    }
+
+    /// Configures the local timezone offset in minutes relative to UTC (positive east of UTC,
+    /// matching JS `-new Date().getTimezoneOffset()`; clamped to `-720..=840`).
+    pub fn set_timezone_offset_minutes(&mut self, offset_minutes: i32) {
+        let clamped = offset_minutes.clamp(-720, 840);
+        if self.tz_offset_minutes != clamped {
+            self.tz_offset_minutes = clamped;
+            self.rule_cache.invalidate_volatile();
+        }
+    }
+
+    /// Returns the active local timezone offset in minutes relative to UTC.
+    #[must_use]
+    pub fn get_timezone_offset_minutes(&self) -> i32 {
+        self.tz_offset_minutes
+    }
+
+    /// Seeds the physical Unix epoch clock (in milliseconds) for read-only viewer rendering.
+    pub fn set_clock_unix_ms(&mut self, now_ms: f64) {
+        if now_ms.is_finite() && now_ms > 0.0 && self.clock_unix_ms != Some(now_ms) {
+            self.clock_unix_ms = Some(now_ms);
+            self.rule_cache.invalidate_volatile();
+        }
     }
 
     /// Toggles Warm Stone Light/Dark mode palette for WCAG 4.5:1 cell contrast lifting.
@@ -368,10 +406,14 @@ impl ViewerEngine {
         input.active_cell = self.active_cell;
         input.primary_selection = self.primary_selection;
         input.find_matches = &self.find_matches;
-        let formulas = ViewerNoCalcRuleFormulas;
+        let formulas = ViewerNoCalcRuleFormulas {
+            verbatim_formulas: &self.verbatim_formulas,
+        };
         input.rules = Some(RuleContext {
             formulas: &formulas,
             cache: &self.rule_cache,
+            clock_unix_ms: self.clock_unix_ms,
+            tz_offset_minutes: self.tz_offset_minutes,
         });
 
         self.encoder.encode_viewport_frame(&input).len()
@@ -736,6 +778,12 @@ impl ViewerEngine {
  * ============================================================================ */
 
 impl ViewerEngine {
+    /// Immutable reference to the most recently encoded `RSF1` frame slice (for native inspection/testing).
+    #[must_use]
+    pub fn render_buffer_slice(&self) -> &[u8] {
+        self.encoder.buffer()
+    }
+
     /// Pure-Rust native equivalent of [`Self::load_xlsx`].
     pub fn load_xlsx_native(&mut self, bytes: &[u8]) -> Result<(), ViewerError> {
         if bytes.is_empty() {
@@ -770,6 +818,14 @@ impl ViewerEngine {
         let opts = LoadOptions::default();
         let (mut wb, deferred_formulas) = read_xlsx_bytes(bytes, &opts)?;
         let uncached = deferred_formulas.iter().any(|f| f.needs_recalc);
+        let mut verbatim_formulas = HashMap::with_capacity(deferred_formulas.len());
+        for df in &deferred_formulas {
+            let trimmed = df.formula.trim();
+            let body = trimmed.strip_prefix('=').unwrap_or(trimmed);
+            if !body.is_empty() {
+                verbatim_formulas.insert(df.formula_id, format!("={body}"));
+            }
+        }
         fit_rows_to_fonts(&mut wb);
         for sheet in &mut wb.sheets {
             let r = sheet.rows.len().max(MIN_VIEWPORT_GRID_ROWS);
@@ -782,6 +838,7 @@ impl ViewerEngine {
         self.wb = wb;
         self.spatials = spatials;
         self.rule_cache = RuleCache::default();
+        self.verbatim_formulas = verbatim_formulas;
         self.uncached_formulas = uncached;
         self.active_cell = None;
         self.primary_selection = None;
@@ -976,5 +1033,22 @@ mod tests {
         let loaded = engine.get_media_bytes(media_id.0).expect("media bytes");
         assert_eq!(loaded, fake_png);
         assert!(engine.get_media_bytes(999).is_none());
+    }
+
+    #[test]
+    fn viewer_timezone_clock_and_verbatim_formula_display_work() {
+        let mut engine = ViewerEngine::new("vi-VN");
+        assert_eq!(engine.get_timezone_offset_minutes(), 0);
+        engine.set_timezone_offset_minutes(420);
+        assert_eq!(engine.get_timezone_offset_minutes(), 420);
+        engine.set_timezone_offset_minutes(9999);
+        assert_eq!(engine.get_timezone_offset_minutes(), 840);
+        engine.set_timezone_offset_minutes(-9999);
+        assert_eq!(engine.get_timezone_offset_minutes(), -720);
+        engine.set_clock_unix_ms(1_798_408_800_000.0);
+
+        let bytes = make_sample_xlsx();
+        engine.load_xlsx_native(&bytes).expect("load sample xlsx");
+        assert_eq!(engine.get_timezone_offset_minutes(), -720);
     }
 }

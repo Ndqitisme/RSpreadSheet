@@ -6,21 +6,199 @@ use std::borrow::Cow;
 use std::io::BufRead;
 
 use quick_xml::Reader;
-use quick_xml::XmlVersion;
 use quick_xml::escape::resolve_predefined_entity;
+use quick_xml::events::attributes::Attribute;
 use quick_xml::events::{BytesRef, BytesStart, Event};
 use quick_xml::writer::Writer;
 
 use crate::IoError;
+
+/// Returns `true` if `ch` matches the W3C XML 1.0 `Char` production (`#x9 | #xA | #xD |
+/// [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF]`).
+#[inline]
+pub const fn is_valid_xml10_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\t' | '\n' | '\r' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..='\u{10FFFF}'
+    )
+}
+
+/// Strips any character disallowed by W3C XML 1.0 (`0x00..=0x1F` except `\t`, `\n`, `\r`, plus
+/// `U+FFFE` and `U+FFFF`), returning `Cow::Borrowed(s)` with zero allocation when `s` is already clean.
+#[inline]
+pub fn strip_illegal_xml10_chars(s: &str) -> Cow<'_, str> {
+    if s.chars().all(is_valid_xml10_char) {
+        return Cow::Borrowed(s);
+    }
+    Cow::Owned(s.chars().filter(|&ch| is_valid_xml10_char(ch)).collect())
+}
+
+/// Parses a numeric character reference body (after `&`, before `;`, e.g. `"#x0"`, `"#0"`,
+/// `"#10"`, `"#x000A"`, `"#xFFFE"`).
+///
+/// - Returns `None` if `ent` does not start with `'#'` (named entity).
+/// - Returns `Some(Ok(Some(ch)))` if `ent` is a valid XML 1.0 character.
+/// - Returns `Some(Ok(None))` if `ent` is syntactically numeric (`#dec` or `#xHEX`) but refers to
+///   a codepoint forbidden in XML 1.0 (`0x0`, `0x1..=0x8`, `0xB`, `0xC`, `0xE..=0x1F`, surrogates,
+///   `0xFFFE`, `0xFFFF`, or `> 0x10FFFF`), allowing lenient recovery of malformed third-party `.xlsx` files.
+/// - Returns `Some(Err(...))` if `ent` starts with `'#'` but contains non-digit syntax.
+fn try_parse_xml_numeric_char_ref(ent: &str) -> Option<Result<Option<char>, IoError>> {
+    let rest = ent.strip_prefix('#')?;
+    let (digits, radix) = if let Some(hex) = rest.strip_prefix('x').or_else(|| rest.strip_prefix('X'))
+    {
+        (hex, 16u32)
+    } else {
+        (rest, 10u32)
+    };
+    if digits.is_empty()
+        || !digits.bytes().all(|b| {
+            if radix == 16 {
+                b.is_ascii_hexdigit()
+            } else {
+                b.is_ascii_digit()
+            }
+        })
+    {
+        return Some(Err(IoError::Xml(format!(
+            "malformed numeric character reference &{ent};"
+        ))));
+    }
+    let trimmed = digits.trim_start_matches('0');
+    if trimmed.is_empty() {
+        // `&#0;` or `&#x0;` -> NUL (forbidden in XML 1.0; skip during lenient recovery).
+        return Some(Ok(None));
+    }
+    let Ok(code) = u32::from_str_radix(trimmed, radix) else {
+        return Some(Ok(None));
+    };
+    Some(Ok(char::from_u32(code).filter(|&ch| is_valid_xml10_char(ch))))
+}
+
+/// Decodes and normalizes an XML 1.0 attribute value while gracefully skipping illegal XML 1.0
+/// raw bytes and illegal numeric character references (`&#x0;`, `&#0;`, `&#xFFFE;`, etc.).
+pub fn decode_attr_xml10_lenient<'a>(attr: &'a Attribute<'a>) -> Result<Cow<'a, str>, IoError> {
+    let raw = attr.value.as_ref();
+    let s = std::str::from_utf8(raw.as_bytes()).map_err(|e| IoError::Xml(e.to_string()))?;
+    if !raw.as_bytes().contains(&b'&')
+        && s.chars()
+            .all(|ch| !matches!(ch, '\r' | '\n' | '\t') && is_valid_xml10_char(ch))
+    {
+        return Ok(Cow::Borrowed(s));
+    }
+
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'&' => {
+                let Some(rel_semi) = s[i + 1..].find(';') else {
+                    return Err(IoError::Xml(
+                        "unterminated entity reference in XML attribute".to_string(),
+                    ));
+                };
+                let ent = &s[i + 1..i + 1 + rel_semi];
+                if let Some(num_res) = try_parse_xml_numeric_char_ref(ent) {
+                    if let Some(ch) = num_res? {
+                        out.push(ch);
+                    }
+                } else if let Some(resolved) = resolve_predefined_entity(ent) {
+                    out.push_str(resolved);
+                } else {
+                    return Err(IoError::Xml(format!(
+                        "unrecognized XML entity &{ent}; in attribute"
+                    )));
+                }
+                i += rel_semi + 2;
+            }
+            b'\r' => {
+                out.push(' ');
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            b'\n' | b'\t' => {
+                out.push(' ');
+                i += 1;
+            }
+            _ => {
+                let Some(ch) = s[i..].chars().next() else {
+                    break;
+                };
+                if is_valid_xml10_char(ch) {
+                    out.push(ch);
+                }
+                i += ch.len_utf8();
+            }
+        }
+    }
+    Ok(Cow::Owned(out))
+}
+
+/// Strips raw illegal XML 1.0 characters and illegal numeric character references (`&#x0;`, `&#0;`,
+/// `&#xFFFE;`, etc.) from a preserved raw UTF-8 XML buffer (`<extLst>` or untouched `.xml`/`.rels`
+/// parts), returning `Cow::Borrowed(raw)` byte-for-byte when the input is already valid XML 1.0.
+pub fn sanitize_raw_xml10_bytes(raw: &[u8]) -> Cow<'_, [u8]> {
+    let Ok(s) = std::str::from_utf8(raw) else {
+        return Cow::Borrowed(raw);
+    };
+    let has_raw_illegal = !s.chars().all(is_valid_xml10_char);
+    let has_illegal_num_ref = !has_raw_illegal && raw_str_has_illegal_xml10_num_ref(s);
+    if !has_raw_illegal && !has_illegal_num_ref {
+        return Cow::Borrowed(raw);
+    }
+
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'&' && bytes.get(i + 1) == Some(&b'#') {
+            if let Some(rel_semi) = s[i + 1..].find(';') {
+                let ent = &s[i + 1..i + 1 + rel_semi];
+                if matches!(try_parse_xml_numeric_char_ref(ent), Some(Ok(None))) {
+                    i += rel_semi + 2;
+                    continue;
+                }
+            }
+        }
+        let Some(ch) = s[i..].chars().next() else {
+            break;
+        };
+        if is_valid_xml10_char(ch) {
+            out.push(ch);
+        }
+        i += ch.len_utf8();
+    }
+    Cow::Owned(out.into_bytes())
+}
+
+fn raw_str_has_illegal_xml10_num_ref(s: &str) -> bool {
+    let mut rest = s;
+    while let Some(pos) = rest.find("&#") {
+        let after_amp = &rest[pos + 1..];
+        if let Some(semi) = after_amp.find(';') {
+            if matches!(
+                try_parse_xml_numeric_char_ref(&after_amp[..semi]),
+                Some(Ok(None))
+            ) {
+                return true;
+            }
+            rest = &after_amp[semi + 1..];
+        } else {
+            break;
+        }
+    }
+    false
+}
 
 /// Extracts a normalized attribute value matching `key` verbatim (e.g. `"r:id"`).
 pub fn attr_exact(e: &BytesStart<'_>, key: &str) -> Result<Option<String>, IoError> {
     for attr_res in e.attributes().with_checks(false) {
         let attr = attr_res.map_err(|err| IoError::Xml(err.to_string()))?;
         if attr.key.as_ref() == key {
-            let val = attr
-                .normalized_value(XmlVersion::Implicit1_0)
-                .map_err(|err| IoError::Xml(err.to_string()))?;
+            let val = decode_attr_xml10_lenient(&attr)?;
             return Ok(Some(val.into_owned()));
         }
     }
@@ -32,9 +210,7 @@ pub fn attr_local(e: &BytesStart<'_>, local_key: &str) -> Result<Option<String>,
     for attr_res in e.attributes().with_checks(false) {
         let attr = attr_res.map_err(|err| IoError::Xml(err.to_string()))?;
         if attr.key.local_name().as_ref() == local_key {
-            let val = attr
-                .normalized_value(XmlVersion::Implicit1_0)
-                .map_err(|err| IoError::Xml(err.to_string()))?;
+            let val = decode_attr_xml10_lenient(&attr)?;
             return Ok(Some(val.into_owned()));
         }
     }
@@ -56,16 +232,16 @@ pub fn parse_toggle_tag_bool(e: &BytesStart<'_>) -> Result<bool, IoError> {
     }
 }
 
-/// Appends a resolved `Event::GeneralRef` (`&amp;`, `&lt;`, `&#10;`, `&#x000A;`) into `out`.
+/// Appends a resolved `Event::GeneralRef` (`&amp;`, `&lt;`, `&#10;`, `&#x000A;`) into `out`,
+/// silently skipping numeric character references to codepoints disallowed by XML 1.0 (`&#x0;`, etc.).
 pub fn push_general_ref(r: &BytesRef<'_>, out: &mut String) -> Result<(), IoError> {
-    if let Some(ch) = r
-        .resolve_char_ref()
-        .map_err(|err| IoError::Xml(err.to_string()))?
-    {
-        out.push(ch);
+    let name = r.as_ref();
+    if let Some(num_res) = try_parse_xml_numeric_char_ref(name) {
+        if let Some(ch) = num_res? {
+            out.push(ch);
+        }
         return Ok(());
     }
-    let name = r.as_ref();
     if let Some(resolved) = resolve_predefined_entity(name) {
         out.push_str(resolved);
         return Ok(());
@@ -106,10 +282,20 @@ pub fn read_element_text_into<R: BufRead>(
                 }
             }
             Event::Text(t) => {
-                out.push_str(&t.xml10_content());
+                let s = t.xml10_content();
+                if s.chars().all(is_valid_xml10_char) {
+                    out.push_str(&s);
+                } else {
+                    out.extend(s.chars().filter(|&ch| is_valid_xml10_char(ch)));
+                }
             }
             Event::CData(c) => {
-                out.push_str(&c.xml10_content());
+                let s = c.xml10_content();
+                if s.chars().all(is_valid_xml10_char) {
+                    out.push_str(&s);
+                } else {
+                    out.extend(s.chars().filter(|&ch| is_valid_xml10_char(ch)));
+                }
             }
             Event::GeneralRef(r) => {
                 push_general_ref(&r, out)?;
@@ -149,9 +335,7 @@ pub fn extract_xmlns_bindings(
         let key = attr.key.as_ref();
         if let Some(prefix) = key.strip_prefix("xmlns:") {
             if !prefix.is_empty() {
-                let val = attr
-                    .normalized_value(XmlVersion::Implicit1_0)
-                    .map_err(|err| IoError::Xml(err.to_string()))?;
+                let val = decode_attr_xml10_lenient(&attr)?;
                 out.push((prefix.to_string(), val.into_owned()));
             }
         }
@@ -183,7 +367,9 @@ pub fn capture_raw_element_with_ns<R: BufRead>(
         raw_writer
             .write_event(Event::Empty(start.borrow()))
             .map_err(|e| IoError::Xml(e.to_string()))?;
-        return ensure_ext_lst_namespaces(&raw_writer.into_inner(), ancestor_ns, &[]);
+        let captured = raw_writer.into_inner();
+        let clean = sanitize_raw_xml10_bytes(&captured);
+        return ensure_ext_lst_namespaces(&clean, ancestor_ns, &[]);
     }
 
     raw_writer
@@ -234,7 +420,8 @@ pub fn capture_raw_element_with_ns<R: BufRead>(
     }
 
     let captured = raw_writer.into_inner();
-    ensure_ext_lst_namespaces(&captured, ancestor_ns, &[])
+    let clean = sanitize_raw_xml10_bytes(&captured);
+    ensure_ext_lst_namespaces(&clean, ancestor_ns, &[])
 }
 
 /// Ensures every namespace prefix referenced inside `raw_ext_lst` (on element QNames, attribute
@@ -386,17 +573,13 @@ fn record_missing_prefixes_on_tag(
             local.as_ref(),
             "Ignorable" | "Requires" | "MustUnderstand" | "ProcessContent"
         ) {
-            let val = attr
-                .normalized_value(XmlVersion::Implicit1_0)
-                .map_err(|err| IoError::Xml(err.to_string()))?;
+            let val = decode_attr_xml10_lenient(&attr)?;
             for tok in val.split_whitespace() {
                 let p = tok.split(':').next().unwrap_or("");
                 push_unique_missing(p, scope_stack, missing);
             }
         } else if attr_prefix_opt == Some("xsi") && local.as_ref() == "type" {
-            let val = attr
-                .normalized_value(XmlVersion::Implicit1_0)
-                .map_err(|err| IoError::Xml(err.to_string()))?;
+            let val = decode_attr_xml10_lenient(&attr)?;
             if let Some((qname_prefix, _)) = val.trim().split_once(':') {
                 push_unique_missing(qname_prefix, scope_stack, missing);
             }

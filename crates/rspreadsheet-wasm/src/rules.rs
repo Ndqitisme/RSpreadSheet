@@ -153,6 +153,8 @@ struct ListItem {
 pub(crate) struct CalcRuleFormulas<'a> {
     pub wb: &'a Workbook,
     pub calc: &'a CalcGraph,
+    pub verbatim_formulas: &'a HashMap<CellCoord, VerbatimFormulaRecord>,
+    pub verbatim_fid_to_coord: &'a HashMap<FormulaId, CellCoord>,
 }
 
 impl CalcRuleFormulas<'_> {
@@ -205,6 +207,13 @@ impl RuleFormulas for CalcRuleFormulas<'_> {
     }
 
     fn formula_display(&self, formula_id: FormulaId) -> Option<String> {
+        if formula_id.0 >= VERBATIM_FORMULA_ID_BASE {
+            let coord = self.verbatim_fid_to_coord.get(&formula_id)?;
+            return self
+                .verbatim_formulas
+                .get(coord)
+                .map(|v| v.display_formula.clone());
+        }
         let formatted = self
             .calc
             .format_formula(self.wb, formula_id, FormulaDialect::DisplayLocale);
@@ -600,6 +609,12 @@ impl WorkbookEngine {
 
     fn formula_in(&self, sheet: SheetId, formula: &str) -> Result<String, WasmEngineError> {
         let ast = parse_formula_with_culture(&self.wb, sheet, formula, &self.culture)?;
+        if let Some(bad_idx) = ast.invalid_external_workbook_index(self.external_link_count) {
+            return Err(WasmEngineError::InvalidExternalLink {
+                index: bad_idx,
+                max_links: self.external_link_count,
+            });
+        }
         Ok(format_expr_ast(
             &self.wb,
             sheet,
@@ -1068,6 +1083,8 @@ impl WorkbookEngine {
         let formulas = CalcRuleFormulas {
             wb: &self.wb,
             calc: &self.calc,
+            verbatim_formulas: &self.verbatim_formulas,
+            verbatim_fid_to_coord: &self.verbatim_fid_to_coord,
         };
         let none = HashMap::new();
 
@@ -1208,6 +1225,8 @@ impl WorkbookEngine {
         let formulas = CalcRuleFormulas {
             wb: &self.wb,
             calc: &self.calc,
+            verbatim_formulas: &self.verbatim_formulas,
+            verbatim_fid_to_coord: &self.verbatim_fid_to_coord,
         };
         let place = (CellCoord::new(store.id, row, col), at);
         let value = formulas.with_value(source, base, place, &HashMap::new(), |_, value| value);

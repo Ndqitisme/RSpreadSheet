@@ -402,11 +402,26 @@ impl WalFile {
         let valid_end_offset = cursor as u64;
         let truncated_tail_bytes = initial_len.saturating_sub(valid_end_offset);
         let backup_path = if truncated_tail_bytes > 0 {
-            let bak = backup_wal_before_truncation(path, &raw, now_ms)?;
-            eprintln!(
-                "{}",
-                format_wal_truncation_log(path, &bak, truncated_tail_bytes, valid_end_offset)
-            );
+            let can_write_corrupt_bak = match path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                Some(dir) => compute_dir_bytes(dir)
+                    .map(|used| used.saturating_add(valid_end_offset) <= limits.max_data_dir_bytes)
+                    .unwrap_or(false),
+                None => true,
+            };
+            let bak_opt = if can_write_corrupt_bak {
+                let bak = backup_wal_before_truncation(path, &raw, now_ms)?;
+                eprintln!(
+                    "{}",
+                    format_wal_truncation_log(path, &bak, truncated_tail_bytes, valid_end_offset)
+                );
+                Some(bak)
+            } else {
+                eprintln!(
+                    "[rspreadsheet-server] Truncating {truncated_tail_bytes} trailing corrupt/incomplete byte(s) from WAL {:?} at offset {valid_end_offset} (skipped .corrupt-*.bak copy to stay within max_data_dir_bytes={}).",
+                    path, limits.max_data_dir_bytes
+                );
+                None
+            };
             file.set_len(valid_end_offset).map_err(|e| {
                 StorageError::io(
                     format!("failed to truncate torn WAL tail on {:?}", path),
@@ -416,7 +431,7 @@ impl WalFile {
             file.sync_all().map_err(|e| {
                 StorageError::io(format!("failed to fsync truncated WAL {:?}", path), e)
             })?;
-            Some(bak)
+            bak_opt
         } else {
             None
         };
@@ -833,13 +848,25 @@ pub fn atomic_save_xlsx(
         });
     }
 
+    let tmp_path = append_file_suffix(target_path, ".tmp");
+    let bak_path = append_file_suffix(target_path, ".bak");
+
     if let Some(parent) = target_path.parent() {
         if !parent.as_os_str().is_empty() {
             let dir_used = compute_dir_bytes(parent)?;
             let existing_len = fs::metadata(target_path).map(|m| m.len()).unwrap_or(0);
-            let projected = dir_used
-                .saturating_sub(existing_len)
-                .saturating_add(serialized_len);
+            let existing_bak_len = fs::metadata(&bak_path).map(|m| m.len()).unwrap_or(0);
+            // When `existing_len > 0`, Step 3 preserves the prior `target_path` (`existing_len`)
+            // as `<file>.xlsx.bak` (replacing `existing_bak_len`), while Step 4 writes `serialized_len`
+            // to `target_path`. Accounting for `.bak` guarantees a permitted save never pushes
+            // `data_dir` permanently over `max_data_dir_bytes` and wedges future WAL appends/saves.
+            let projected = if existing_len > 0 {
+                dir_used
+                    .saturating_sub(existing_bak_len)
+                    .saturating_add(serialized_len)
+            } else {
+                dir_used.saturating_add(serialized_len)
+            };
             if projected > limits.max_data_dir_bytes {
                 return Err(StorageError::LimitExceeded {
                     resource: "data directory",
@@ -849,9 +876,6 @@ pub fn atomic_save_xlsx(
             }
         }
     }
-
-    let tmp_path = append_file_suffix(target_path, ".tmp");
-    let bak_path = append_file_suffix(target_path, ".bak");
 
     // Step 1: Write `<file>.xlsx.tmp` and fsync to physical media.
     {
