@@ -7,13 +7,13 @@ import { execSync, spawn } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import test, { after } from 'node:test';
+import test, { after, before } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { open, serve } from '../ui/harness.mjs';
 
 const repo = fileURLToPath(new URL('../../', import.meta.url));
 const dir = await mkdtemp(join(await realpath(tmpdir()), 'rspreadsheet-consumer-'));
-after(() => rm(dir, { recursive: true, force: true, maxRetries: 5 }));
+after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 }));
 const run = (command, cwd = dir) => {
   try {
     return execSync(command, { cwd, encoding: 'utf8', stdio: 'pipe' });
@@ -28,62 +28,65 @@ const snippet = (language, n = 0) =>
   [...readme.matchAll(new RegExp('```' + language + '\\r?\\n([\\s\\S]*?)```', 'g'))][n][1];
 
 const packages = ['theme', 'plugin-sdk', 'collab', 'wasm', 'wasm-xls', 'core', 'react', 'server'];
-for (const name of packages) run(`pnpm pack --pack-destination "${dir}"`, join(repo, 'packages', name));
-const tarballs = (await readdir(dir)).filter((f) => f.endsWith('.tgz'));
-assert.equal(tarballs.length, packages.length);
 
-await mkdir(join(dir, 'src'));
-const files = {
-  'package.json': JSON.stringify({
-    name: 'consumer',
-    private: true,
-    type: 'module',
-    dependencies: {
-      ...Object.fromEntries(tarballs.map((f) => [`@rspreadsheet/${f.slice(13).replace(/-\d.*/, '')}`, `file:./${f}`])),
-      react: '^19.0.0',
-      'react-dom': '^19.0.0',
-    },
-    devDependencies: {
-      '@types/react': '^19.0.0',
-      '@types/react-dom': '^19.0.0',
-      typescript: '^5.8.3',
-      vite: '^6.2.0',
-      webpack: '^5.100.0',
-      'webpack-cli': '^6.0.0',
-    },
-  }),
-  'tsconfig.json': JSON.stringify({
-    compilerOptions: {
-      target: 'ES2022',
-      lib: ['ES2022', 'DOM', 'DOM.Iterable'],
-      module: 'ESNext',
-      moduleResolution: 'bundler',
-      jsx: 'react-jsx',
-      strict: true,
-      noEmit: true,
-      types: ['vite/client'],
-    },
-    include: ['src'],
-  }),
-  'index.html': `<!doctype html><title>Consumer</title><link rel="icon" href="data:,">${snippet('html')}<script type="module" src="/src/page.js"></script>`,
-  'react.html': '<!doctype html><title>Consumer</title><link rel="icon" href="data:,"><div id="root"></div><script type="module" src="/src/main.tsx"></script>',
-  'vite.config.js': "export default { base: './', build: { target: 'es2022', rollupOptions: { input: ['index.html', 'react.html'] } } };",
-  'src/page.js': `${snippet('js')}\nwindow.ready = true;\n`,
-  'src/Sheet.tsx': snippet('tsx'),
-  'src/main.tsx': `import { StrictMode } from 'react';
+before(async () => {
+  for (const name of packages) run(`pnpm pack --pack-destination "${dir}"`, join(repo, 'packages', name));
+  const tarballs = (await readdir(dir)).filter((f) => f.endsWith('.tgz'));
+  assert.equal(tarballs.length, packages.length);
+
+  await mkdir(join(dir, 'src'));
+  const files = {
+    'package.json': JSON.stringify({
+      name: 'consumer',
+      private: true,
+      type: 'module',
+      dependencies: {
+        ...Object.fromEntries(tarballs.map((f) => [`@rspreadsheet/${f.slice(13).replace(/-\d.*/, '')}`, `file:./${f}`])),
+        react: '^19.0.0',
+        'react-dom': '^19.0.0',
+      },
+      devDependencies: {
+        '@types/react': '^19.0.0',
+        '@types/react-dom': '^19.0.0',
+        typescript: '^5.8.3',
+        vite: '^6.2.0',
+        webpack: '^5.100.0',
+        'webpack-cli': '^6.0.0',
+      },
+    }),
+    'tsconfig.json': JSON.stringify({
+      compilerOptions: {
+        target: 'ES2022',
+        lib: ['ES2022', 'DOM', 'DOM.Iterable'],
+        module: 'ESNext',
+        moduleResolution: 'bundler',
+        jsx: 'react-jsx',
+        strict: true,
+        noEmit: true,
+        types: ['vite/client'],
+      },
+      include: ['src'],
+    }),
+    'index.html': `<!doctype html><title>Consumer</title><link rel="icon" href="data:,">${snippet('html')}<script type="module" src="/src/page.js"></script>`,
+    'react.html': '<!doctype html><title>Consumer</title><link rel="icon" href="data:,"><div id="root"></div><script type="module" src="/src/main.tsx"></script>',
+    'vite.config.js': "export default { base: './', build: { target: 'es2022', rollupOptions: { input: ['index.html', 'react.html'] } } };",
+    'src/page.js': `${snippet('js')}\nwindow.ready = true;\n`,
+    'src/Sheet.tsx': snippet('tsx'),
+    'src/main.tsx': `import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Sheet } from './Sheet';
 createRoot(document.getElementById('root')!).render(<StrictMode><Sheet /></StrictMode>);
 Object.assign(window, { ready: true });
 `,
-  'src/xls.js': "import { convertXlsToXlsx } from '@rspreadsheet/wasm-xls'; window.convert = convertXlsToXlsx;",
-  'webpack.config.js': `export default {
+    'src/xls.js': "import { convertXlsToXlsx } from '@rspreadsheet/wasm-xls'; window.convert = convertXlsToXlsx;",
+    'webpack.config.js': `export default {
   mode: 'production', entry: './src/page.js', performance: { hints: false },
   module: { rules: [{ test: /\\.css$/, type: 'asset/resource' }] },
 };`,
-};
-for (const [name, text] of Object.entries(files)) await writeFile(join(dir, name), text);
-run('npm install --no-audit --no-fund --loglevel=error');
+  };
+  for (const [name, text] of Object.entries(files)) await writeFile(join(dir, name), text);
+  run('npm install --no-audit --no-fund --loglevel=error');
+});
 
 test('the README code passes a strict type check', () => {
   run('npx tsc -p tsconfig.json');

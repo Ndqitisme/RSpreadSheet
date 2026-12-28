@@ -1,11 +1,12 @@
 //! Protocol version handshake rejection and delta-only legacy WAL recovery tests.
 
-use std::env;
+mod common;
+
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+use common::TempDirGuard;
 
 use futures_util::{SinkExt, StreamExt};
 use rspreadsheet_collab::{
@@ -28,40 +29,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
-
-static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-struct TempDirGuard {
-    path: PathBuf,
-}
-
-impl TempDirGuard {
-    fn new(prefix: &str) -> Self {
-        let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let now = unix_now_ms();
-        let path = env::temp_dir().join(format!("rspreadsheet-proto-wal-{prefix}-{pid}-{now}-{seq}"));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        for attempt in 0..8 {
-            if !self.path.exists() || fs::remove_dir_all(&self.path).is_ok() {
-                return;
-            }
-            if attempt < 7 {
-                std::thread::sleep(Duration::from_millis(20 * (attempt + 1)));
-            }
-        }
-    }
-}
 
 fn build_raw_client_hello(protocol_version: u8, room_id: &str) -> Vec<u8> {
     let mut bytes = encode_rsws_frame(&RswsFrame::ClientHello(ClientHelloFrame {
@@ -89,7 +56,7 @@ async fn http_get_body(addr: SocketAddr, path: &str) -> String {
 
 #[tokio::test]
 async fn handshake_rejects_mismatched_protocol_version_with_direction_guidance() {
-    let tmp = TempDirGuard::new("handshake-version");
+    let tmp = TempDirGuard::must_new("handshake-version");
     let cfg = ServerConfig {
         bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
         auth: AuthConfig {
@@ -190,7 +157,7 @@ async fn delta_only_legacy_wal_replays_cleanly_on_blank_and_seeded_rooms() {
     let fixture: &[u8] = include_bytes!("data/room-0.1.0-delta-only.rswal");
 
     // Verify the fixture contains strictly RsopDelta records and zero CompactedSnapshot records.
-    let tmp_check = TempDirGuard::new("delta-wal-verify");
+    let tmp_check = TempDirGuard::must_new("delta-wal-verify");
     let verify_path = tmp_check.path().join("check.rswal");
     fs::write(&verify_path, fixture).expect("write verify fixture");
     let (wal_check, recovery) =
@@ -207,7 +174,7 @@ async fn delta_only_legacy_wal_replays_cleanly_on_blank_and_seeded_rooms() {
     drop(wal_check);
 
     // 1. Blank room + delta-only 0.1.0 WAL
-    let tmp_blank = TempDirGuard::new("delta-wal-blank");
+    let tmp_blank = TempDirGuard::must_new("delta-wal-blank");
     fs::write(tmp_blank.path().join("legacy_blank.rswal"), fixture).expect("write blank WAL");
     let rooms = RoomManager::new_async(RoomManagerConfig {
         data_dir: tmp_blank.path().to_path_buf(),
@@ -250,7 +217,7 @@ async fn delta_only_legacy_wal_replays_cleanly_on_blank_and_seeded_rooms() {
     rooms.close_all_wals().await;
 
     // 2. Seeded `.xlsx` room (formulas + comment + AutoFilter) + delta-only 0.1.0 WAL
-    let tmp_seeded = TempDirGuard::new("delta-wal-seeded");
+    let tmp_seeded = TempDirGuard::must_new("delta-wal-seeded");
     let mut seed_wb = Workbook::empty();
     let initial_str = seed_wb.strings.intern("Initial");
     let mut seed_sheet = SheetStore::with_dimensions(SheetId(0), "Sheet1", 10, 5);

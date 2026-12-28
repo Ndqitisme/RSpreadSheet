@@ -3635,6 +3635,51 @@ impl RoomManager {
 mod tests {
     use super::*;
 
+    struct TestTempDir(PathBuf);
+
+    impl TestTempDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "rspreadsheet-room-{name}-{}-{}",
+                std::process::id(),
+                unix_now_ms()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            if let Err(e) = fs::create_dir_all(&dir) {
+                panic!("failed to create temp test dir {:?}: {e}", dir);
+            }
+            Self(dir)
+        }
+    }
+
+    impl std::ops::Deref for TestTempDir {
+        type Target = PathBuf;
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            for attempt in 0..16u32 {
+                match fs::remove_dir_all(&self.0) {
+                    Ok(()) => return,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+                    Err(_) if attempt < 15 => {
+                        std::thread::yield_now();
+                        std::thread::sleep(std::time::Duration::from_millis(
+                            (15 * u64::from(attempt + 1)).min(100),
+                        ));
+                    }
+                    Err(e) => {
+                        eprintln!("[room::tests] failed to remove {:?}: {e}", self.0);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn cell_style_sidecar_roundtrips_all_fields_and_rejects_corrupt_bytes() {
         let custom = CellStyle {
@@ -3855,14 +3900,8 @@ mod tests {
 
     #[tokio::test]
     async fn run_wal_blocking_recovers_wal_after_panic_and_missing_handle() {
-        let dir = std::env::temp_dir().join(format!(
-            "rspreadsheet-wal-recover-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        if let Err(e) = fs::create_dir_all(&dir) {
-            panic!("failed to create temp WAL test dir: {e}");
-        }
+        let dir_guard = TestTempDir::new("wal-recover");
+        let dir = (*dir_guard).clone();
 
         let mut state = match RoomState::open_or_recover(RoomOpenParams {
             room_id: "wal-recover".to_owned(),
@@ -4009,14 +4048,8 @@ mod tests {
 
     #[tokio::test]
     async fn wal_closed_state_returns_broken_pipe_recovers_failed_reopen_and_stays_closed_after_shutdown() {
-        let dir = std::env::temp_dir().join(format!(
-            "rspreadsheet-wal-closed-reopen-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        if let Err(e) = fs::create_dir_all(&dir) {
-            panic!("failed to create temp WAL test dir: {e}");
-        }
+        let dir_guard = TestTempDir::new("wal-closed-reopen");
+        let dir = (*dir_guard).clone();
 
         let mut state = match RoomState::open_or_recover(RoomOpenParams {
             room_id: "wal-reopen".to_owned(),
@@ -4143,14 +4176,8 @@ mod tests {
 
     #[tokio::test]
     async fn handle_op_delta_rejects_evicted_room_and_eviction_ptr_eq_protects_replaced_handle() {
-        let dir = std::env::temp_dir().join(format!(
-            "rspreadsheet-evict-ptr-eq-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        if let Err(e) = fs::create_dir_all(&dir) {
-            panic!("failed to create temp dir: {e}");
-        }
+        let dir_guard = TestTempDir::new("evict-ptr-eq");
+        let dir = (*dir_guard).clone();
 
         let mgr = match RoomManager::new_async(RoomManagerConfig {
             data_dir: dir.clone(),
@@ -4220,14 +4247,8 @@ mod tests {
         use rspreadsheet_xlsx::{OpcWriter, ZipCompression};
         use std::io::Write;
 
-        let dir = std::env::temp_dir().join(format!(
-            "rspreadsheet-server-256mib-pin-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        if let Err(e) = fs::create_dir_all(&dir) {
-            panic!("failed to create temp dir: {e}");
-        }
+        let dir_guard = TestTempDir::new("server-256mib-pin");
+        let dir = (*dir_guard).clone();
 
         // Build an .xlsx with a 264 MiB Stored streamed worksheet (> 256 MiB server pin,
         // even though desktop/WASM allow up to 1.5 GiB streamed).
@@ -4390,14 +4411,8 @@ mod tests {
         }
         let xlsx_bytes = opc.finish();
 
-        let dir = std::env::temp_dir().join(format!(
-            "rspreadsheet_srv_r2_{}_{}",
-            std::process::id(),
-            unix_now_ms()
-        ));
-        if let Err(e) = fs::create_dir_all(&dir) {
-            panic!("create_dir_all failed: {e}");
-        }
+        let dir_guard = TestTempDir::new("srv-r2");
+        let dir = (*dir_guard).clone();
         if let Err(e) = fs::write(dir.join("room_r2.xlsx"), &xlsx_bytes) {
             panic!("write room_r2.xlsx failed: {e}");
         }
@@ -4612,14 +4627,8 @@ mod tests {
             }
         }
         let xlsx_bytes = opc.finish();
-        let dir = std::env::temp_dir().join(format!(
-            "rspreadsheet_srv_l1_3_{}_{}",
-            std::process::id(),
-            unix_now_ms()
-        ));
-        if let Err(e) = fs::create_dir_all(&dir) {
-            panic!("create_dir_all failed: {e}");
-        }
+        let dir_guard = TestTempDir::new("srv-l1-3");
+        let dir = (*dir_guard).clone();
         if let Err(e) = fs::write(dir.join("room_l1_3.xlsx"), &xlsx_bytes) {
             panic!("write room_l1_3.xlsx failed: {e}");
         }

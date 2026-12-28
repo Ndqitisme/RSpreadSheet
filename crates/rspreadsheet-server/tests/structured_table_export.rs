@@ -1,40 +1,12 @@
 //! Server-side CRDT recalculation & `.xlsx` export tests for Excel Structured Table References.
 
-use std::path::PathBuf;
+mod common;
 
+use common::TempDirGuard;
 use rspreadsheet_collab::OpDeltaFrame;
 use rspreadsheet_server::{RoomManager, RoomManagerConfig, RoomRole, unix_now_ms};
 use rspreadsheet_wasm::WorkbookEngine;
 use rspreadsheet_xlsx::{OpcArchive, OpcWriter};
-
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn new(label: &str) -> Self {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let p = std::env::temp_dir().join(format!(
-            "rspreadsheet-tbl-srv-{label}-{}-{nanos}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&p);
-        std::fs::create_dir_all(&p).unwrap();
-        Self(p)
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        for _ in 0..20 {
-            if std::fs::remove_dir_all(&self.0).is_ok() || !self.0.exists() {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(25));
-        }
-    }
-}
 
 fn build_table_seed_xlsx() -> Vec<u8> {
     let ct = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -127,11 +99,11 @@ fn build_table_seed_xlsx() -> Vec<u8> {
 
 #[tokio::test]
 async fn server_collab_room_recalculates_and_exports_structured_table_formulas() {
-    let dir = TempDirGuard::new("structured-export");
-    std::fs::write(dir.0.join("r1.xlsx"), build_table_seed_xlsx()).unwrap();
+    let dir = TempDirGuard::must_new("structured-export");
+    std::fs::write(dir.path().join("r1.xlsx"), build_table_seed_xlsx()).unwrap();
 
     let rooms = RoomManager::new_async(RoomManagerConfig {
-        data_dir: dir.0.clone(),
+        data_dir: dir.path().to_path_buf(),
         ..Default::default()
     })
     .await

@@ -487,6 +487,12 @@ impl RunningServer {
 impl Drop for RunningServer {
     fn drop(&mut self) {
         self.shutdown_token.cancel();
+        if let Some(autosave) = self.autosave_task.take() {
+            autosave.abort();
+        }
+        if let Some(http) = self.http_task.take() {
+            http.abort();
+        }
     }
 }
 

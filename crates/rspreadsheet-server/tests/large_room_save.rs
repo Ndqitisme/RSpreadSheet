@@ -5,11 +5,8 @@
 //! - Forced `.xlsx` write failure notifies all connected peers in the room via `SAVE_FAILED (4001)`.
 //! - Compaction failure exponential backoff prevents retrying compaction on every edit.
 
-use std::env;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
@@ -24,46 +21,13 @@ use rspreadsheet_server::{
     RateLimitConfig, RoomManager, RoomManagerConfig, RoomRole, ServerConfig, StorageLimits,
     WalFile, WalRecordKind, unix_now_ms,
 };
+mod common;
+
+use common::TempDirGuard;
 use rspreadsheet_xlsx::{LoadOptions, MapFormulaSource, read_xlsx_bytes, write_xlsx_bytes};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
-
-static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-struct TempDirGuard {
-    path: PathBuf,
-}
-
-impl TempDirGuard {
-    fn new(prefix: &str) -> Result<Self, Box<dyn std::error::Error>> {
-        let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = env::temp_dir().join(format!(
-            "rspreadsheet-bug3-{prefix}-{}-{}-{seq}",
-            std::process::id(),
-            unix_now_ms()
-        ));
-        fs::create_dir_all(&dir)?;
-        Ok(Self { path: dir })
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        for attempt in 0..6 {
-            if !self.path.exists() || fs::remove_dir_all(&self.path).is_ok() {
-                return;
-            }
-            if attempt < 5 {
-                std::thread::sleep(Duration::from_millis(20 * (attempt + 1)));
-            }
-        }
-    }
-}
 
 fn ephemeral_loopback() -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)

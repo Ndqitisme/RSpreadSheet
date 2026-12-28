@@ -598,7 +598,7 @@ describe('@rspreadsheet/embed — RSpreadsheetEditor API, multi-instance, lazy .
       assert.equal(dirtyInfo.gitDirty, true);
       assert.equal(dirtyInfo.gitCommit, `${cleanInfo.gitCommit}-dirty`);
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   });
 

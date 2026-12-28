@@ -5,8 +5,11 @@
 //!    (`tables`, `page_setup`, default row/col sizes) is preserved, server emits `ATTACHMENTS_OMITTED`
 //!    (`4002`) without disconnecting, and server's own `.xlsx` export preserves the full attachment.
 
+mod common;
+
 use std::sync::Arc;
-use std::time::Duration;
+
+use common::TempDirGuard;
 
 use rspreadsheet_collab::{
     BaselineSyncChunk, CollabReplica, CrdtOp, Hlc, MAX_CHUNKED_ATTACHMENT_BYTES,
@@ -18,39 +21,6 @@ use rspreadsheet_model::{
     StyleId, TableColumnDef, TableDef, TableStyleInfo, Workbook,
 };
 use rspreadsheet_server::{FixedRoomConfig, RoomManager, RoomManagerConfig, RoomRole};
-
-struct TempDirGuard {
-    path: std::path::PathBuf,
-}
-
-impl TempDirGuard {
-    fn new(label: &str) -> Self {
-        let mut nonce = [0u8; 4];
-        let _ = getrandom::fill(&mut nonce);
-        let dir = std::env::temp_dir().join(format!(
-            "rspreadsheet-large-att-{label}-{}-{:08x}",
-            std::process::id(),
-            u32::from_le_bytes(nonce)
-        ));
-        let _ = std::fs::create_dir_all(&dir);
-        Self { path: dir }
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        for attempt in 0..8u32 {
-            match std::fs::remove_dir_all(&self.path) {
-                Ok(()) => return,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-                Err(_) if attempt < 7 => {
-                    std::thread::sleep(Duration::from_millis(25 * u64::from(attempt + 1)));
-                }
-                Err(_) => return,
-            }
-        }
-    }
-}
 
 fn make_workbook_with_table_and_page_setup() -> Workbook {
     let mut wb = Workbook::empty();
@@ -108,7 +78,7 @@ fn make_workbook_with_table_and_page_setup() -> Workbook {
 
 #[tokio::test]
 async fn large_attachment_over_16mib_syncs_byte_for_byte_via_bounded_chunks() {
-    let tmp = TempDirGuard::new("chunk-17m");
+    let tmp = TempDirGuard::must_new("chunk-17m");
     let mut wb = make_workbook_with_table_and_page_setup();
 
     // Plant a >16 MiB (17 MiB) preserved ZIP part + a 1.5 MiB media image.
@@ -130,10 +100,10 @@ async fn large_attachment_over_16mib_syncs_byte_for_byte_via_bounded_chunks() {
     });
 
     let mgr = RoomManager::new(RoomManagerConfig {
-        data_dir: tmp.path.clone(),
+        data_dir: tmp.path().to_path_buf(),
         fixed_room: Some(FixedRoomConfig {
             room_id: "big-room".to_owned(),
-            xlsx_path: tmp.path.join("big-room.xlsx"),
+            xlsx_path: tmp.path().join("big-room.xlsx"),
             initial_workbook: Some(wb),
             initial_formulas: Vec::new(),
         }),
@@ -218,7 +188,7 @@ async fn large_attachment_over_16mib_syncs_byte_for_byte_via_bounded_chunks() {
 
 #[tokio::test]
 async fn omission_fallback_preserves_sheet_baseline_and_notifies_joining_peer_with_4002() {
-    let tmp = TempDirGuard::new("omit-fallback");
+    let tmp = TempDirGuard::must_new("omit-fallback");
     let mut wb = make_workbook_with_table_and_page_setup();
 
     // Trigger omission fallback cleanly using a non-chunkable `workbook_ext_lst` exceeding a tight
@@ -230,10 +200,10 @@ async fn omission_fallback_preserves_sheet_baseline_and_notifies_joining_peer_wi
 
     let custom_max_frame = 256 * 1024;
     let mgr = RoomManager::new(RoomManagerConfig {
-        data_dir: tmp.path.clone(),
+        data_dir: tmp.path().to_path_buf(),
         fixed_room: Some(FixedRoomConfig {
             room_id: "fallback-room".to_owned(),
-            xlsx_path: tmp.path.join("fallback-room.xlsx"),
+            xlsx_path: tmp.path().join("fallback-room.xlsx"),
             initial_workbook: Some(wb),
             initial_formulas: Vec::new(),
         }),

@@ -1,11 +1,11 @@
 //! Collaboration room timezone propagation (`SERVER_WELCOME`, `/api/rooms/{room}/info`, and `.xlsx` export).
 
-use std::env;
-use std::fs;
+mod common;
+
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+use common::TempDirGuard;
 
 use futures_util::{SinkExt, StreamExt};
 use rspreadsheet_collab::{
@@ -23,40 +23,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
-
-static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-struct TempDirGuard {
-    path: PathBuf,
-}
-
-impl TempDirGuard {
-    fn new(prefix: &str) -> Self {
-        let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let now = unix_now_ms();
-        let path = env::temp_dir().join(format!("rspreadsheet-tz-{prefix}-{pid}-{now}-{seq}"));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        for attempt in 0..8 {
-            if !self.path.exists() || fs::remove_dir_all(&self.path).is_ok() {
-                return;
-            }
-            if attempt < 7 {
-                std::thread::sleep(Duration::from_millis(20 * (attempt + 1)));
-            }
-        }
-    }
-}
 
 async fn http_get_json(addr: SocketAddr, path: &str) -> serde_json::Value {
     let mut stream = TcpStream::connect(addr).await.expect("connect http");
@@ -103,7 +69,7 @@ async fn room_configured_with_utc_plus_7_evaluates_today_consistently_on_server_
     const SERIAL_2026_12_28: f64 = 46384.0;
 
     for (tz_offset, expected_serial) in [(0i32, SERIAL_2026_12_27), (420i32, SERIAL_2026_12_28)] {
-        let tmp = TempDirGuard::new(if tz_offset == 0 { "utc" } else { "utc-plus-7" });
+        let tmp = TempDirGuard::must_new(if tz_offset == 0 { "utc" } else { "utc-plus-7" });
         let cfg = ServerConfig {
             bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
             auth: AuthConfig {

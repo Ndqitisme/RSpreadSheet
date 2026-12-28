@@ -55,16 +55,20 @@ async function user(t, name) {
 
 async function room(t, { xlsx } = {}) {
   const dataDir = await mkdtemp(join(tmpdir(), 'rs-collab-'));
+  let server = null;
+  // Register cleanup immediately so startup failures never leak `rs-collab-*` temp dirs.
+  t.after(async () => {
+    if (server) {
+      await server.stop();
+    }
+    await rm(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
+  });
   const options = { bind: '127.0.0.1', port: 0, room: 'so-cai', pin: PIN, dataDir };
   if (xlsx) {
     options.xlsx = join(dataDir, 'so.xlsx');
     await writeFile(options.xlsx, xlsx);
   }
-  const server = await startRSpreadsheetServer(options);
-  t.after(async () => {
-    await server.stop();
-    await rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-  });
+  server = await startRSpreadsheetServer(options);
   const join_ = (u, extra = {}) =>
     u.send('join', { url: server.wsUrls.at(-1), room: 'so-cai', pin: PIN, name: u.name, ...extra });
   return { join: join_, url: server.wsUrls.at(-1) };

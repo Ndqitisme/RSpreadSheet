@@ -42,43 +42,13 @@ use rspreadsheet_xlsx::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
+mod common;
+
+use common::TempDirGuard;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-/// RAII temporary directory guard that deletes ONLY the directory created by this test.
-struct TempDirGuard {
-    path: PathBuf,
-}
-
-impl TempDirGuard {
-    fn new(prefix: &str) -> Result<Self, Box<dyn std::error::Error>> {
-        let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let now = unix_now_ms();
-        let dir = env::temp_dir().join(format!("rspreadsheet-srv-test-{prefix}-{pid}-{now}-{seq}"));
-        fs::create_dir_all(&dir)?;
-        Ok(Self { path: dir })
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        for attempt in 0..6 {
-            if !self.path.exists() || fs::remove_dir_all(&self.path).is_ok() {
-                return;
-            }
-            if attempt < 5 {
-                std::thread::sleep(Duration::from_millis(20 * (attempt + 1)));
-            }
-        }
-    }
-}
 
 /// RAII temporary file guard ensuring temporary Node script cleanup in `%TEMP%` even on test failure.
 struct TempFileGuard {
@@ -2739,6 +2709,7 @@ async fn regression_62_2_room_manager_seeds_default_style_for_wasm_join_room()
             st_server.contains(r#"<font><sz val="12"/><name val="Times New Roman"/></font>"#),
             "{label}: server export lost Times New Roman 12pt font[0]: {st_server}"
         );
+        manager.close_all_wals().await;
     }
 
     Ok(())
