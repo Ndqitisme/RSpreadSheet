@@ -358,6 +358,16 @@ importers:
         specifier: ^5.8.3
         version: 5.9.3
 
+  packages/sdk:
+    dependencies:
+      '@rspreadsheet/wasm':
+        specifier: workspace:*
+        version: link:../wasm
+    devDependencies:
+      typescript:
+        specifier: ^5.8.3
+        version: 5.9.3
+
   packages/server:
     devDependencies:
       typescript:
