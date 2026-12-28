@@ -2492,13 +2492,23 @@ impl RoomHandle {
             }
         }
 
-        // A large workbook follows the welcome in further deltas.
+        // A large workbook follows the welcome in further deltas (attachments <= 64 MiB are
+        // automatically chunked to fit inside `max_delta`).
         let max_delta = MAX_CATCH_UP_DELTA_BYTES.min(guard.max_frame_bytes / 2);
-        let mut deltas = guard.replica.export_deltas_since(client_state_vector, max_delta)?;
-        // One attached part (an image, a pivot cache) can be larger than any frame. The peer then
-        // joins without the attached parts; the room keeps them for its own saves.
+        let mut deltas = guard
+            .replica
+            .export_deltas_since(client_state_vector, max_delta)?;
+        // If any single non-chunkable part or attachment above the chunk reassembly ceiling still
+        // exceeds a single frame, fall back to attachment-stripped sync (preserving SheetBaseline
+        // tables/page_setup) and notify the joining peer explicitly via ATTACHMENTS_OMITTED (4002).
         let largest = guard.max_frame_bytes - guard.max_frame_bytes / 16;
+        let mut attachments_omitted = false;
         if deltas.iter().any(|d| d.len() > largest) {
+            attachments_omitted = true;
+            eprintln!(
+                "[rspreadsheet-server] room {:?}: one or more oversized attachments exceeded max frame ({} B); omitting from live sync for joining peer while preserving on server saves",
+                guard.room_id, guard.max_frame_bytes
+            );
             deltas = guard
                 .replica
                 .export_deltas_without_attachments(client_state_vector, max_delta)?;
@@ -2508,12 +2518,23 @@ impl RoomHandle {
 
         let peer_id = guard.allocate_peer_id()?;
         let active_sheet: SheetId = guard.wb.active_sheet;
-        let (tx, rx) = mpsc::channel(PEER_OUTBOUND_QUEUE_CAPACITY + deltas.len());
+        let extra_notice = usize::from(attachments_omitted);
+        let (tx, rx) = mpsc::channel(PEER_OUTBOUND_QUEUE_CAPACITY + deltas.len() + extra_notice);
         for delta in deltas {
             let frame = OpDeltaFrame { delta, origin_peer_id: None, client_seq: None };
             let bytes = encode_rsws_frame_with_options(&RswsFrame::OpDelta(frame), codec_opts)?;
             // The queue was made large enough for them.
             let _ = tx.try_send(bytes);
+        }
+        if attachments_omitted {
+            let notice = RswsFrame::Error(ErrorFrame {
+                error_code: rsws_error_code::ATTACHMENTS_OMITTED,
+                reason: "One or more oversized attachments were omitted from live sync; server saves still preserve them.".to_owned(),
+                rejected_client_seq: None,
+            });
+            if let Ok(bytes) = encode_rsws_frame_with_options(&notice, codec_opts) {
+                let _ = tx.try_send(bytes);
+            }
         }
 
         let (color_slot, welcome_frame, welcome_bytes) = {

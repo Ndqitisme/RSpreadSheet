@@ -134,6 +134,7 @@ export const RswsErrorCode = {
   RateLimited: 3001,
   ServerBusy: 3002,
   SaveFailed: 4001,
+  AttachmentsOmitted: 4002,
   InternalError: 5000,
 } as const;
 

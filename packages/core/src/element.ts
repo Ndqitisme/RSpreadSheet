@@ -124,6 +124,8 @@ const FRAME_TOO_LARGE = 1003;
 const FORBIDDEN_WRITE = 2004;
 /** Error code of the RSWS protocol when the server fails to persist the room's `.xlsx` file. */
 const SAVE_FAILED = 4001;
+/** Error code of the RSWS protocol when oversized attachments are omitted from live room sync. */
+const ATTACHMENTS_OMITTED = 4002;
 
 export type ThemePreference = 'light' | 'dark' | 'auto';
 export type ElementDisplayMode = GridDisplayMode | 'viewer';
@@ -964,7 +966,9 @@ export class RSpreadsheetElement extends SafeHTMLElement {
                 ? 'syncMalformedRejected'
                 : err.code === SAVE_FAILED
                   ? 'syncSaveFailed'
-                  : 'syncFailed';
+                  : err.code === ATTACHMENTS_OMITTED
+                    ? 'syncAttachmentsOmitted'
+                    : 'syncFailed';
         this.reportUiError('collab', err, fallbackKey);
       },
       onSheetChange: (ev) => {
@@ -2527,6 +2531,9 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     }
 
     const obj = err && typeof err === 'object' ? (err as Record<string, unknown>) : null;
+    if (obj?.code === ATTACHMENTS_OMITTED) {
+      return this.controller.messages.syncAttachmentsOmitted;
+    }
     const rawText = typeof obj?.message === 'string' ? obj.message.trim() : typeof err === 'string' ? err.trim() : '';
     const codeStr =
       typeof obj?.code === 'string'

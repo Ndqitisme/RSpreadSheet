@@ -9451,3 +9451,52 @@ test('toolbar export XLSX preserves unsupportedContent until host confirms save 
     dom.restore();
   }
 });
+
+test('ATTACHMENTS_OMITTED (4002) shows localized banner in vi/en/zh-CN without disconnecting', async () => {
+  const dom = installPhase2DomMock();
+  try {
+    for (const [locale, expectedFragment] of [
+      ['vi-VN', 'tệp đính kèm'],
+      ['en-US', 'oversized attachments'],
+      ['zh-CN', '过大的附件'],
+    ]) {
+      const el = dom.mountElement((host) => host.setAttribute('locale', locale));
+      let cbs = null;
+      const fakeSession = {
+        state: 'connected',
+        activePeers: [],
+        subscribe(callbacks) {
+          cbs = callbacks;
+          return () => {};
+        },
+        async sendDelta() {},
+        sendPresence() {},
+        async disconnect() {},
+      };
+      el.attachCollabSession(fakeSession);
+      cbs.onWelcome?.(2, 0, new Uint8Array(0), [], 0);
+      cbs.onError({
+        code: 4002,
+        message: 'One or more oversized attachments were omitted from live sync; server saves still preserve them.',
+        retryable: false,
+      });
+
+      const banner = el.shadowRoot.querySelector('.rs-error-banner');
+      assert.equal(banner.hidden, false, `${locale}: error banner must be visible for 4002`);
+      assert.ok(
+        banner.textContent.toLowerCase().includes(expectedFragment.toLowerCase()),
+        `${locale}: expected '${expectedFragment}' in '${banner.textContent}'`,
+      );
+      if (locale !== 'en-US') {
+        assert.ok(
+          !banner.textContent.includes('One or more oversized'),
+          `${locale}: must not leak raw English server reason string`,
+        );
+      }
+
+      el.disconnectedCallback();
+    }
+  } finally {
+    dom.restore();
+  }
+});

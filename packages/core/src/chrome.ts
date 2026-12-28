@@ -187,6 +187,7 @@ export interface ChromeMessages {
   readonly syncVersionMismatchServer: string;
   readonly syncVersionMismatchUnknown: string;
   readonly syncSaveFailed: string;
+  readonly syncAttachmentsOmitted: string;
   readonly lanReplaceNotice: string;
   readonly loadingWorkbook: string;
   readonly loadingSharedStrings: string;
@@ -374,6 +375,8 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
     'Phiên bản giao thức cộng tác giữa ứng dụng và máy chủ không tương thích. Cập nhật ứng dụng hoặc máy chủ lên cùng phiên bản.',
   syncSaveFailed:
     'Máy chủ không lưu được tệp .xlsx. Kiểm tra dung lượng ổ đĩa hoặc quyền ghi trên máy chủ, hoặc xuất bản sao cục bộ.',
+  syncAttachmentsOmitted:
+    'Một số tệp đính kèm hoặc hình ảnh quá lớn không tải về trong phiên cộng tác; bản lưu trên máy chủ vẫn giữ nguyên.',
   lanReplaceNotice:
     'Bảng tính của phòng thay thế bảng tính đang mở. Lưu tệp trước khi bấm "Kết nối phiên".',
   loadingWorkbook: 'Đang mở bảng tính...',
@@ -578,6 +581,8 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
     'Client and collaboration server protocol versions are incompatible. Update the client or server to matching versions.',
   syncSaveFailed:
     'The server failed to save the .xlsx file. Check server disk space or write permissions, or export a local copy.',
+  syncAttachmentsOmitted:
+    'Some oversized attachments or images were omitted from live collaboration sync; server saves still preserve them.',
   lanReplaceNotice:
     'The workbook of the room replaces the open workbook. Save the file before clicking "Connect Session".',
   loadingWorkbook: 'Opening workbook...',
@@ -782,6 +787,8 @@ export const ZH_CN_MESSAGES: ChromeMessages = Object.freeze({
     '客户端与协作服务器的协议版本不兼容。请将客户端或服务器更新至相同版本。',
   syncSaveFailed:
     '服务器无法保存 .xlsx 文件。请检查服务器磁盘空间或写入权限，或导出本地副本。',
+  syncAttachmentsOmitted:
+    '部分过大的附件或图片未在实时协作中同步到客户端；服务器保存的文件仍会完整保留它们。',
   lanReplaceNotice:
     '房间内的工作簿将替换当前打开的工作簿。点击“连接会话”前请先保存文件。',
   loadingWorkbook: '正在打开工作簿...',

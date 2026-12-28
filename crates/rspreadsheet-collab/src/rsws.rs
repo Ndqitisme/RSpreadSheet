@@ -141,6 +141,9 @@ pub mod rsws_error_code {
     pub const SERVER_BUSY: u16 = 3002;
     /// Server failed to persist the room's `.xlsx` workbook to disk (non-fatal room notice).
     pub const SAVE_FAILED: u16 = 4001;
+    /// One or more oversized attachments were omitted from live catch-up sync while remaining
+    /// preserved on the server's saved `.xlsx` workbook (non-fatal room notice).
+    pub const ATTACHMENTS_OMITTED: u16 = 4002;
     pub const INTERNAL_ERROR: u16 = 5000;
 }
 

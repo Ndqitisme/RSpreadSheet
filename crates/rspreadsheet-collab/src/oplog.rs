@@ -11,8 +11,8 @@ use rspreadsheet_model::{
 
 use crate::error::CollabError;
 use crate::snapshot::{
-    decode_media_asset, decode_opt_auto_filter, decode_sheet_baseline_meta, encode_media_asset,
-    encode_opt_auto_filter, encode_sheet_baseline_meta,
+    decode_media_asset, decode_media_mime, decode_opt_auto_filter, decode_sheet_baseline_meta,
+    encode_media_asset, encode_media_mime, encode_opt_auto_filter, encode_sheet_baseline_meta,
 };
 use crate::frackey::FracKey;
 use crate::hlc::Hlc;
@@ -491,6 +491,10 @@ pub struct FreezePanes {
     pub cols: u32,
 }
 
+/// Maximum total byte length of a single attachment (raw ZIP part or media payload) that may
+/// be split and reassembled via `BaselineSyncChunk::RawZipEntryChunk` / `MediaEntryChunk` (`64 MiB`).
+pub const MAX_CHUNKED_ATTACHMENT_BYTES: usize = 64 * 1024 * 1024;
+
 /// Chunked workbook/worksheet baseline metadata delivered to newly joining peers via `RSOP v1`
 /// so individual WebSocket `OP_DELTA` frames split cleanly under `max_frame_bytes` even on
 /// workbooks with multi-megabyte embedded images or OpenXML parts.
@@ -511,6 +515,23 @@ pub enum BaselineSyncChunk {
     SheetBaseline {
         sheet: SheetId,
         baseline: Box<crate::replica::SheetBaselineMeta>,
+    },
+    /// Sequential slice of a large preserved ZIP entry (`bytes.len() > chunk_limit`, `<= 64 MiB`).
+    RawZipEntryChunk {
+        path: String,
+        total_len: u32,
+        offset: u32,
+        bytes: std::sync::Arc<[u8]>,
+    },
+    /// Sequential slice of a large workbook media asset (`<= 64 MiB`), preserving `MediaMime` and
+    /// optional raw-DEFLATE metadata (`(uncompressed_len, crc32)`).
+    MediaEntryChunk {
+        path: String,
+        mime: rspreadsheet_model::MediaMime,
+        deflated_meta: Option<(u64, u32)>,
+        total_len: u32,
+        offset: u32,
+        bytes: std::sync::Arc<[u8]>,
     },
 }
 
@@ -1757,6 +1778,41 @@ fn encode_baseline_sync_chunk(w: &mut VarWriter, chunk: &BaselineSyncChunk) {
             w.write_u16_le(sheet.0);
             encode_sheet_baseline_meta(w, baseline);
         }
+        BaselineSyncChunk::RawZipEntryChunk {
+            path,
+            total_len,
+            offset,
+            bytes,
+        } => {
+            w.write_u8(4);
+            w.write_str(path);
+            w.write_u32_le(*total_len);
+            w.write_u32_le(*offset);
+            w.write_bytes(bytes);
+        }
+        BaselineSyncChunk::MediaEntryChunk {
+            path,
+            mime,
+            deflated_meta,
+            total_len,
+            offset,
+            bytes,
+        } => {
+            w.write_u8(5);
+            w.write_str(path);
+            encode_media_mime(w, *mime);
+            match deflated_meta {
+                Some((uncompressed_len, crc32)) => {
+                    w.write_u8(1);
+                    w.write_var_u64(*uncompressed_len);
+                    w.write_u32_le(*crc32);
+                }
+                None => w.write_u8(0),
+            }
+            w.write_u32_le(*total_len);
+            w.write_u32_le(*offset);
+            w.write_bytes(bytes);
+        }
     }
 }
 
@@ -1801,6 +1857,68 @@ fn decode_baseline_sync_chunk(r: &mut VarReader<'_>) -> Result<BaselineSyncChunk
             Ok(BaselineSyncChunk::SheetBaseline {
                 sheet,
                 baseline: Box::new(baseline),
+            })
+        }
+        4 => {
+            let path = r.read_str("BaselineSyncChunk.chunk_path")?;
+            let total_len = r.read_u32_le("BaselineSyncChunk.chunk_total_len")?;
+            let offset = r.read_u32_le("BaselineSyncChunk.chunk_offset")?;
+            let data = r.read_bytes("BaselineSyncChunk.chunk_bytes")?;
+            let total_usize = total_len as usize;
+            let offset_usize = offset as usize;
+            if total_usize == 0
+                || total_usize > MAX_CHUNKED_ATTACHMENT_BYTES
+                || data.is_empty()
+                || offset_usize.saturating_add(data.len()) > total_usize
+            {
+                return Err(CollabError::CorruptedPayload {
+                    context: "BaselineSyncChunk.RawZipEntryChunk bounds",
+                });
+            }
+            Ok(BaselineSyncChunk::RawZipEntryChunk {
+                path,
+                total_len,
+                offset,
+                bytes: std::sync::Arc::from(data),
+            })
+        }
+        5 => {
+            let path = r.read_str("BaselineSyncChunk.media_chunk_path")?;
+            let mime = decode_media_mime(r)?;
+            let deflated_meta = match r.read_u8("BaselineSyncChunk.media_chunk_deflated_flag")? {
+                0 => None,
+                1 => {
+                    let uncomp = r.read_var_u64("BaselineSyncChunk.media_chunk_uncompressed_len")?;
+                    let crc32 = r.read_u32_le("BaselineSyncChunk.media_chunk_crc32")?;
+                    Some((uncomp, crc32))
+                }
+                _ => {
+                    return Err(CollabError::CorruptedPayload {
+                        context: "BaselineSyncChunk.media_chunk_deflated_flag",
+                    });
+                }
+            };
+            let total_len = r.read_u32_le("BaselineSyncChunk.media_chunk_total_len")?;
+            let offset = r.read_u32_le("BaselineSyncChunk.media_chunk_offset")?;
+            let data = r.read_bytes("BaselineSyncChunk.media_chunk_bytes")?;
+            let total_usize = total_len as usize;
+            let offset_usize = offset as usize;
+            if total_usize == 0
+                || total_usize > MAX_CHUNKED_ATTACHMENT_BYTES
+                || data.is_empty()
+                || offset_usize.saturating_add(data.len()) > total_usize
+            {
+                return Err(CollabError::CorruptedPayload {
+                    context: "BaselineSyncChunk.MediaEntryChunk bounds",
+                });
+            }
+            Ok(BaselineSyncChunk::MediaEntryChunk {
+                path,
+                mime,
+                deflated_meta,
+                total_len,
+                offset,
+                bytes: std::sync::Arc::from(data),
             })
         }
         _ => Err(CollabError::CorruptedPayload {
