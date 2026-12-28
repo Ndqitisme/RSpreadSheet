@@ -293,7 +293,7 @@ test('resolveServerBinaryPath follows exact priority order and gives actionable 
       ServerBinaryNotFoundError,
     );
   } finally {
-    rmSync(sandbox, { recursive: true, force: true });
+    rmSync(sandbox, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -353,14 +353,14 @@ test('integration: startRSpreadsheetServer boots real Rust binary, answers /heal
 
     // Initial health parsed on startup + live HTTP GET /health check
     assert.equal(handle.health.status, 'ok');
-    assert.equal(handle.health.protocol, 'rsws-v1');
-    assert.equal(handle.health.protocol_version, 1);
+    assert.equal(handle.health.protocol, 'rsws-v2');
+    assert.equal(handle.health.protocol_version, 2);
 
     const liveHealth = await httpGet(handle.healthUrl);
     assert.equal(liveHealth.statusCode, 200);
     const parsedHealth = JSON.parse(liveHealth.body);
     assert.equal(parsedHealth.status, 'ok');
-    assert.equal(parsedHealth.protocol, 'rsws-v1');
+    assert.equal(parsedHealth.protocol, 'rsws-v2');
 
     // Verify PIN injected via RSPREADSHEET_PIN env (never argv) is active on the real server
     const unauthRoom = await httpGet(`${handle.url}/api/rooms/live-smoke/info`);
@@ -391,7 +391,7 @@ test('integration: startRSpreadsheetServer boots real Rust binary, answers /heal
     if (handle !== null) {
       await handle.stop(3_000);
     }
-    rmSync(dataDir, { recursive: true, force: true });
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -436,7 +436,7 @@ test('integration: auto-generated CSPRNG PIN, Bearer/RO tokens via env (hidden f
     pinHandle = null;
   } finally {
     if (pinHandle !== null) await pinHandle.stop(3_000);
-    rmSync(dataDirPin, { recursive: true, force: true });
+    rmSync(dataDirPin, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 
   // 2. Bearer RW & RO tokens via env: verify RBAC + verify secrets never appear in OS CommandLine
@@ -494,7 +494,7 @@ test('integration: auto-generated CSPRNG PIN, Bearer/RO tokens via env (hidden f
     tokHandle = null;
   } finally {
     if (tokHandle !== null) await tokHandle.stop(3_000);
-    rmSync(dataDirTok, { recursive: true, force: true });
+    rmSync(dataDirTok, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 
   // 3. Premature startup error (missing staticDir) rejects cleanly with stderr context
@@ -513,7 +513,7 @@ test('integration: auto-generated CSPRNG PIN, Bearer/RO tokens via env (hidden f
       /exited prematurely during startup/i,
     );
   } finally {
-    rmSync(dataDirBad, { recursive: true, force: true });
+    rmSync(dataDirBad, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -570,7 +570,7 @@ test('regression #3: startRSpreadsheetServer rejects cleanly with 0 uncaughtExce
     assert.equal(uncaught.length, 0, `Unexpected uncaughtException(s): ${uncaught.map(String).join('; ')}`);
   } finally {
     process.off('uncaughtException', onUncaught);
-    rmSync(sandbox, { recursive: true, force: true });
+    rmSync(sandbox, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -639,8 +639,8 @@ test('regression #2: occupied port rejects with AddrInUse instead of returning a
   } finally {
     if (server2 !== null) await server2.stop(3_000);
     if (server1 !== null) await server1.stop(3_000);
-    rmSync(dataDir1, { recursive: true, force: true });
-    rmSync(dataDir2, { recursive: true, force: true });
+    rmSync(dataDir1, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    rmSync(dataDir2, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -686,7 +686,7 @@ test('regression #48 #4: whitespace hmacSecret option is rejected and whitespace
     handle = null;
   } finally {
     if (handle !== null) await handle.stop(3_000);
-    rmSync(dataDir, { recursive: true, force: true });
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -788,7 +788,7 @@ test('integration: Bug 2 allowedOrigins, built-in https://rspreadsheet.local, en
     handle1 = null;
   } finally {
     if (handle1 !== null) await handle1.stop(3_000);
-    rmSync(dataDir1, { recursive: true, force: true });
+    rmSync(dataDir1, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 
   // 2. RSPREADSHEET_ALLOWED_ORIGINS environment variable
@@ -826,7 +826,7 @@ test('integration: Bug 2 allowedOrigins, built-in https://rspreadsheet.local, en
     handle2 = null;
   } finally {
     if (handle2 !== null) await handle2.stop(3_000);
-    rmSync(dataDir2, { recursive: true, force: true });
+    rmSync(dataDir2, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 
   // 3. Wildcard '*' in RSPREADSHEET_ALLOWED_ORIGINS MUST fail startup cleanly
@@ -848,7 +848,7 @@ test('integration: Bug 2 allowedOrigins, built-in https://rspreadsheet.local, en
       /exited prematurely during startup/i,
     );
   } finally {
-    rmSync(dataDir3, { recursive: true, force: true });
+    rmSync(dataDir3, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -985,6 +985,18 @@ test('integration (L2-6): stop() gracefully flushes edited .xlsx to disk with sa
     if (handle !== null) {
       await handle.stop(3_000);
     }
-    rmSync(dataDir, { recursive: true, force: true });
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test('timezone option validates UTC/±HH:MM/minutes and maps to --timezone CLI arg', () => {
+  assert.deepEqual(buildServerArgs({ timezone: '+07:00' }), ['--timezone', '+07:00']);
+  assert.deepEqual(buildServerArgs({ timezone: 'UTC' }), ['--timezone', 'UTC']);
+  assert.deepEqual(buildServerArgs({ timezone: 420 }), ['--timezone', '+07:00']);
+  assert.deepEqual(buildServerArgs({ timezone: -300 }), ['--timezone', '-05:00']);
+  assert.equal(SERVER_ENV_VARS.TIMEZONE, 'RSPREADSHEET_TIMEZONE');
+
+  for (const invalid of ['', 'Asia/Saigon', '+15:00', '-13:00', '+07:60', 841, -721]) {
+    assert.throws(() => buildServerArgs({ timezone: invalid }), RangeError);
   }
 });

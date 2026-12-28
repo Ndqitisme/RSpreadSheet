@@ -9,6 +9,7 @@
 pub mod ast;
 pub mod criteria;
 pub mod eval;
+pub mod formula_codec;
 pub mod functions;
 pub mod graph;
 pub mod parser;
@@ -17,8 +18,10 @@ pub mod xlfn;
 
 pub use ast::{
     ArrayLiteralItem, AxisSpanWitness, BinaryOp, BoundAxis, BoundSheet, BuiltinOrLambda, ExprAst,
-    FormulaDialect, FormulaExport, SheetReferenceResolver, TrimRefMode, UnaryOp, format_expr_ast,
-    parse_external_workbook_index, scan_raw_external_workbook_indices,
+    FormulaDialect, FormulaExport, SheetReferenceResolver, StructuredItemSpec, TrimRefMode,
+    UnaryOp, find_table_column_by_name, find_table_for_structured_ref, format_expr_ast,
+    live_table_header_text, parse_external_workbook_index, resolve_structured_ref_rect,
+    resolve_table_column_live_name, resolve_table_visual_rect, scan_raw_external_workbook_indices,
 };
 pub use criteria::{CompiledCriteria, WildcardMatcher};
 pub use eval::{DynamicDep, EvalSession, MAX_ARRAY_CELLS, MAX_EVAL_DEPTH};
@@ -27,7 +30,8 @@ pub use graph::{CalcGraph, RecalcReport};
 pub use parser::{MAX_PARSE_DEPTH, ParseError, parse_formula, parse_formula_with_culture};
 pub use value::{
     Array2D, CustomEvalContext, CustomFunction, EvalScalar, EvalValue, LambdaCallable, LexicalEnv,
-    ResolvedArea, ResolvedRef, SheetTarget, excel_scalar_cmp, excel_scalar_eq, excel_sort_cmp,
+    MAX_EXCEL_TEXT_CHARS, ResolvedArea, ResolvedRef, SheetTarget, excel_scalar_cmp,
+    excel_scalar_eq, excel_sort_cmp,
 };
 pub use xlfn::{
     is_dynamic_array_function_name, is_volatile_function_name, openxml_function_prefix,

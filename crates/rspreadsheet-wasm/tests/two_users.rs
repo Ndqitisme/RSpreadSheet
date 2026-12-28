@@ -1,5 +1,7 @@
 //! Two people in one room: what each of them must not lose. Licensed under MIT OR Apache-2.0.
 
+#![cfg(feature = "collab")]
+
 use rspreadsheet_collab::StateVector;
 use rspreadsheet_wasm::WorkbookEngine;
 

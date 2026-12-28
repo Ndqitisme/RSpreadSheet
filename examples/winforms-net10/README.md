@@ -1,6 +1,6 @@
 # C# WinForms Sample (`examples/winforms-net10`)
 
-Ứng dụng Windows Forms (.NET 8 / .NET 10) nhúng trực tiếp `RSpreadsheetControl` từ `RSpreadsheet.WinForms` (đã tích hợp sẵn cả 2 chunk WASM `@rspreadsheet/wasm` 303 hàm Excel 365 và `@rspreadsheet/wasm-xls` tải lười `.xls` BIFF8/BIFF5).
+Ứng dụng Windows Forms (.NET 8 / .NET 10) nhúng trực tiếp `RSpreadsheetControl` từ `RSpreadsheet.WinForms` (đã tích hợp sẵn cả 2 chunk WASM `@rspreadsheet/wasm` 313 hàm Excel & Google Sheets và `@rspreadsheet/wasm-xls` tải lười `.xls` BIFF8/BIFF5).
 
 ## Tính năng minh họa
 
@@ -8,7 +8,7 @@
 - Nạp dữ liệu mẫu & công thức Excel 365 (`SUM`, `XLOOKUP`) thông qua `SetCellInputAsync`.
 - Mở tệp `.xlsx`/`.xls`/`.csv` không sao chép thừa qua WebView2 `CoreWebView2SharedBuffer` (`LoadFileAsync`).
 - Lưu `.xlsx` (`ExportXlsxBytesAsync`), xuất `.csv` UTF-8 BOM (`ExportCsvAsync`), xuất PDF Vector nền giấy trắng (`PrintToPdfAsync`), mở hộp thoại in Windows (`ShowPrintDialogAsync`).
-- Kết nối cộng tác mạng LAN `RSWS v1` bằng mã PIN 6 số (`ConnectCollabAsync` / `DisconnectCollabAsync`).
+- Kết nối cộng tác mạng LAN `RSWS v2` bằng mã PIN 6 số (`ConnectCollabAsync` / `DisconnectCollabAsync`).
 
 ## Biên dịch & chạy
 

@@ -1,6 +1,6 @@
 # `@rspreadsheet/wasm`
 
-Core WebAssembly spreadsheet engine (`WorkbookEngine`) for **RSpreadsheet** (`~2.84 MB` raw / `~1.08 MB` gzip-9).
+Core WebAssembly spreadsheet engine (`WorkbookEngine`) for **RSpreadsheet** (`~3.15 MB` raw / `~1.19 MB` gzip-9).
 
 Provides a single compact `.wasm` binary uniting:
 
@@ -9,7 +9,7 @@ Provides a single compact `.wasm` binary uniting:
 - **Incremental DAG & 313 Excel/Sheets Functions** (`rspreadsheet-calc`): `XLOOKUP`/`XMATCH` (including regex `match_mode=3`), `FILTER`, `SORT`, `SORTN`, `UNIQUE`, `LET`, `LAMBDA`, `GROUPBY`, `PIVOTBY`, `REGEXMATCH`/`REGEXTEST`/`REGEXEXTRACT`/`REGEXREPLACE`, `SPLIT`, `JOIN`, `FLATTEN`, `COUNTUNIQUE`/`COUNTUNIQUEIFS`, `MODE.MULT`, `FREQUENCY`, `ARRAYFORMULA`, and dynamic array spill (`#SPILL!`, `A1#`).
 - **Smart Data Engine & Local Filter Views** (`smart_data.rs`): pure-Rust Flash Fill (`Ctrl+E`), Smart Data Cleanup (`trim_whitespace`, `change_case`, `convert_text_to_numbers`, `remove_blank_rows`, `inspect_cleanup_suggestions`), `column_stats`, Fisher-Yates `randomize_range`, Fill Down/Right, and strictly local per-viewer Filter Views.
 - **60 FPS Zero-Copy `RSF1` Layout** (`rspreadsheet-layout`): `O(log N)` Fenwick pixel spatial index, 4-pane Freeze Panes, persistent `showGridlines`/`showFormulas` view flags, WCAG 4.5:1 Dark Mode `CellInkMap`, and Little-Endian `RSF1` v1 binary command frames read directly from `WebAssembly.Memory`.
-- **Lossless OpenXML `.xlsx` & Fast CSV I/O** (`rspreadsheet-xlsx`): parses SpreadsheetDrawing (`xl/drawings/drawing*.xml` + `.rels` + `xl/media/*`) with lazy-DEFLATE media (`>= 256 KiB`), exposes `get_sheet_drawings_json` / `get_media_bytes` / `get_media_mime` / `has_uncached_formulas`, shifts anchors automatically on row/column insert/delete, and preserves Charts, PivotTables, VBA `vbaProject.bin`, `_xlfn.`/`_xlws.`/`_xlpm.` prefixes, and `xl/metadata.xml` (`XLDAPR`). Legacy `.xls` (OLE2 BIFF8) is kept out of this core bundle (`0 KB` overhead) and delegated on demand to `@rspreadsheet/wasm-xls`.
+- **Preservation-Aware OpenXML `.xlsx` & Fast CSV I/O** (`rspreadsheet-xlsx`): parses SpreadsheetDrawing (`xl/drawings/drawing*.xml` + `.rels` + `xl/media/*`) with lazy-DEFLATE media (`>= 256 KiB`), exposes `get_sheet_drawings_json` / `get_media_bytes` / `get_media_mime` / `has_uncached_formulas`, shifts anchors automatically on row/column insert/delete, preserves Charts, PivotTables, VBA `vbaProject.bin`, sheet protection, external workbook links, `_xlfn.`/`_xlws.`/`_xlpm.` prefixes, and `xl/metadata.xml` (`XLDAPR`), and surfaces pre-save warnings for unsupported `<controls>` / `<oleObjects>`. Legacy `.xls` (OLE2 BIFF8) is kept out of this core bundle (`0 KB` overhead) and delegated on demand to `@rspreadsheet/wasm-xls`.
 - **2D Spreadsheet CRDT** (`rspreadsheet-collab`): Hybrid Logical Clocks, fractional indexing, per-peer transaction Undo/Redo, and `RSOP v1` / `RSSN v2` delta synchronization.
 - **Automatic WASM Trap Recovery**: wraps `WorkbookEngine` calls with `isWasmTrapError` / `resetWasmRuntime` so any `WebAssembly.RuntimeError` resets linear memory and instantiates a fresh `WebAssembly.Instance` on the next call.
 

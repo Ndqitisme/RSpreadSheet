@@ -146,7 +146,19 @@
       </div>
     </div>
 
-    <!-- Core Spreadsheet Surface (@rspreadsheet/core + @rspreadsheet/wasm 303 Excel 365 functions) -->
+    <!-- Leftover LAN Collaboration Session Recovery Banner (%LOCALAPPDATA%\RSpreadsheet\lan-collab) -->
+    <div id="rs-lan-recovery-banner" class="rs-recovery-banner" role="region" aria-label="Khôi phục phiên cộng tác LAN" hidden>
+      <div class="rs-recovery-text">
+        <strong id="rs-lan-recovery-title">Nhật ký phiên cộng tác LAN chưa đóng:</strong>
+        <span id="rs-lan-recovery-summary">Phát hiện nhật ký phiên cộng tác LAN còn sót từ lần chạy trước.</span>
+      </div>
+      <div class="rs-recovery-btns">
+        <button id="btn-lan-recovery-restore" type="button" class="rs-primary-btn rs-btn-sm">Khôi phục ra bản mới</button>
+        <button id="btn-lan-recovery-discard" type="button" class="rs-action-btn rs-btn-sm">Bỏ qua &amp; dọn</button>
+      </div>
+    </div>
+
+    <!-- Core Spreadsheet Surface (@rspreadsheet/core + @rspreadsheet/wasm 313 Excel & Google Sheets functions) -->
     <main class="rs-workspace" role="main">
       <r-spreadsheet id="rs-host" theme="light" locale="vi-VN" mode="sheet" hide-app-actions flat></r-spreadsheet>
     </main>
@@ -181,7 +193,7 @@
         <div id="lan-qr-box" class="rs-lan-qr" aria-label="Mã QR địa chỉ phòng LAN"></div>
         <div class="rs-lan-details">
           <div class="rs-field-group">
-            <label for="lan-url-input">Địa chỉ mở trên trình duyệt đồng nghiệp</label>
+            <label for="lan-url-input">Địa chỉ mở trên trình duyệt người tham gia</label>
             <div class="rs-input-row">
               <input id="lan-url-input" type="text" class="rs-input rs-mono" readonly />
               <button id="btn-copy-lan-url" type="button" class="rs-action-btn">Sao chép</button>
@@ -198,7 +210,7 @@
 
           <div class="rs-lan-status-chip">
             <span class="rs-lan-dot"></span>
-            <span id="lan-peer-summary">Đang mở trên mạng nội bộ · 0 đồng nghiệp kết nối</span>
+            <span id="lan-peer-summary">Đang mở trên mạng nội bộ · 0 kết nối đang hoạt động</span>
           </div>
         </div>
       </div>

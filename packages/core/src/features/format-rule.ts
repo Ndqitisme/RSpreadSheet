@@ -17,8 +17,9 @@ import { formatRanges, parseRanges } from './ranges.js';
 type Kind = ConditionalFormatRule['kind'];
 type Options<T extends string = string> = readonly (readonly [T, Localized])[];
 type RuleOf<K extends Kind> = Extract<ConditionalFormatRule, { readonly kind: K }>;
+type StripMeta<T> = T extends unknown ? Omit<T, 'stopIfTrue' | 'style'> : never;
 /** A rule without what every kind has, as read from the fields of its kind. */
-type Condition = { readonly kind: Kind } & Record<string, unknown>;
+type Condition = StripMeta<ConditionalFormatRule>;
 
 const KINDS: Options<Kind> = [
   ['cellValue', { vi: 'Giá trị ô', en: 'Cell value', zh: '单元格值' }],
@@ -179,13 +180,22 @@ function conditionFields(host: FeatureHost, form: DialogForm, kind: Kind, rule: 
         }),
       );
       operator.addEventListener('change', redraw);
-      return () => ({ kind, operator: operator.value, formula1: value1?.value, formula2: value2?.value });
+      return () => ({
+        kind,
+        operator: operator.value as RuleOf<'cellValue'>['operator'],
+        formula1: value1?.value ?? '',
+        ...(value2 !== undefined && { formula2: value2.value }),
+      });
     }
     case 'text': {
       const old = rule.kind === kind ? rule : undefined;
       const operator = pick(form, { vi: 'Điều kiện', en: 'Condition', zh: '条件' }, TEXT_OPERATORS, old?.operator);
       const text = form.text(say({ vi: 'Văn bản', en: 'Text', zh: '文本' }), old?.text);
-      return () => ({ kind, operator: operator.value, text: text.value });
+      return () => ({
+        kind,
+        operator: operator.value as RuleOf<'text'>['operator'],
+        text: text.value,
+      });
     }
     case 'timePeriod': {
       const old = rule.kind === kind ? rule.period : 'today';
@@ -208,14 +218,27 @@ function conditionFields(host: FeatureHost, form: DialogForm, kind: Kind, rule: 
       const percent = form.check(
         say({ vi: 'Tính theo % của vùng áp dụng', en: '% of the selected range', zh: '所选范围的百分比' }), old.percent,
       );
-      return () => ({ kind, rank: rank.value, percent: percent.checked, bottom: bottom.value });
+      return () => {
+        const trimmed = rank.value.trim();
+        return {
+          kind,
+          rank: trimmed.length === 0 ? Number.NaN : Number(trimmed),
+          percent: percent.checked,
+          bottom: bottom.value === 'true',
+        };
+      };
     }
     case 'average': {
       const old = rule.kind === kind ? `${rule.below},${rule.orEqual},${rule.stdDev}` : undefined;
       const which = pick(form, { vi: 'Tô các giá trị', en: 'Format values that are', zh: '为满足以下条件的值设置格式' }, AVERAGES, old);
       return () => {
         const [below, orEqual, stdDev] = which.value.split(',');
-        return { kind, below, orEqual, stdDev };
+        return {
+          kind,
+          below: below === 'true',
+          orEqual: orEqual === 'true',
+          stdDev: Number(stdDev ?? '0'),
+        };
       };
     }
     case 'formula': {
@@ -318,13 +341,18 @@ function conditionFields(host: FeatureHost, form: DialogForm, kind: Kind, rule: 
       const iconOnly = form.check(say({ vi: 'Chỉ hiện biểu tượng', en: 'Show icon only', zh: '仅显示图标' }), old?.showValue === false);
       return () => ({
         kind,
-        icons: icons.value,
+        icons: icons.value as RuleIcons,
         reverse: reverse.checked,
         showValue: !iconOnly.checked,
         points: reads.map((read) => read()),
       });
     }
-    default:
+    case 'blanks':
+    case 'noBlanks':
+    case 'errors':
+    case 'noErrors':
+    case 'duplicates':
+    case 'unique':
       return () => ({ kind });
   }
 }
@@ -517,12 +545,22 @@ export function openRuleDialog(
           zh: '应用范围无效。请输入单元格区域，例如 =$A$1:$B$10。',
         });
       }
-      const next = {
-        ...readCondition(),
-        ...(readStyle && { style: readStyle() }),
-        stopIfTrue: rule.stopIfTrue,
-      } as unknown as ConditionalFormatRule;
-      if (Object.entries(next).some(([key, value]) => /^(formula\d|text|rank)$/.test(key) && value === '')) {
+      const cond = readCondition();
+      const next: ConditionalFormatRule =
+        cond.kind === 'dataBar' || cond.kind === 'colorScale' || cond.kind === 'iconSet'
+          ? { ...cond, stopIfTrue: rule.stopIfTrue }
+          : {
+              ...cond,
+              style: readStyle ? readStyle() : STYLES[0]![1],
+              stopIfTrue: rule.stopIfTrue,
+            };
+      if (
+        Object.entries(next).some(
+          ([key, value]) =>
+            /^(formula\d|text|rank)$/.test(key) &&
+            (value === '' || (typeof value === 'number' && !Number.isFinite(value))),
+        )
+      ) {
         return host.say({
           vi: 'Nhập đủ giá trị cho điều kiện, sau đó bấm OK.',
           en: 'Fill in every value of the condition, then click OK.',

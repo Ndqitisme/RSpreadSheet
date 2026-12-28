@@ -4,22 +4,15 @@
  * Licensed under MIT OR Apache-2.0.
  */
 
-import { createVue3Component, type ViewerMountFn, type Vue3RenderH } from './vue-core.js';
+import { createVue3Component, resolveGlobalViewerMount, type Vue3RenderH } from './vue-core.js';
 
-function resolveGlobalMount(): ViewerMountFn {
-  const g = globalThis as unknown as {
-    RSpreadsheetViewer?: { mount?: ViewerMountFn };
-  };
-  if (!g.RSpreadsheetViewer?.mount) {
-    throw new Error(
-      'RSpreadsheetViewerVue3 requires rspreadsheet-viewer.iife.js to be loaded first.',
-    );
-  }
-  return g.RSpreadsheetViewer.mount;
+interface Vue3GlobalScope {
+  Vue?: { h?: Vue3RenderH };
+  RSpreadsheetViewerVue3?: unknown;
 }
 
 const hBridge: Vue3RenderH = (tag, props, children) => {
-  const g = globalThis as unknown as { Vue?: { h?: Vue3RenderH } };
+  const g = globalThis as Vue3GlobalScope;
   if (!g.Vue?.h) {
     throw new Error('RSpreadsheetViewerVue3 requires global Vue 3 (window.Vue.h).');
   }
@@ -27,10 +20,9 @@ const hBridge: Vue3RenderH = (tag, props, children) => {
 };
 
 const RSpreadsheetViewerVue3 = createVue3Component(hBridge, (container, opts) =>
-  resolveGlobalMount()(container, opts),
+  resolveGlobalViewerMount('RSpreadsheetViewerVue3')(container, opts),
 );
 
-(globalThis as unknown as Record<string, unknown>)['RSpreadsheetViewerVue3'] =
-  RSpreadsheetViewerVue3;
+(globalThis as Vue3GlobalScope).RSpreadsheetViewerVue3 = RSpreadsheetViewerVue3;
 
 export default RSpreadsheetViewerVue3;

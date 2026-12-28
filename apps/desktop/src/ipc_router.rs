@@ -7,12 +7,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 
+use rspreadsheet_model::Workbook;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::document_manager::{
-    DocumentError, DocumentManager, OpenedTabPayload, PendingRecoveryWrite, RecoveryManifest,
-    TabId, convert_xls_to_xlsx_bytes,
+    DocumentError, DocumentManager, LanSessionMetadata, OpenedTabPayload, PendingDiskSavePlan,
+    PendingRecoveryWrite, PreparedLanRecoveryPlan, RecoveryManifest, TabId,
+    convert_xls_to_xlsx_bytes,
 };
 use crate::file_assoc::{
     RegistryBackend, register_current_user_file_associations,
@@ -197,6 +199,18 @@ pub fn document_error_code_and_details(err: &DocumentError) -> (&'static str, Op
                 "tabId": tab_id,
             })),
         ),
+        DocumentError::InvalidLanSession { session_id, .. } => (
+            "INVALID_LAN_SESSION",
+            Some(json!({
+                "sessionId": session_id,
+            })),
+        ),
+        DocumentError::CorruptLanRecovery { session_id, .. } => (
+            "CORRUPT_LAN_RECOVERY",
+            Some(json!({
+                "sessionId": session_id,
+            })),
+        ),
     }
 }
 
@@ -214,7 +228,7 @@ pub enum HostSideEffect {
     /// Close an active `ICoreWebView2SharedBuffer` handle immediately upon JS ACK.
     CloseSharedBuffer { transfer_id: String },
     /// Show native Win32 multi-file Open dialog on the UI thread.
-    OpenFileDialog { request_id: String },
+    OpenFileDialog { request_id: String, locale: String },
     /// Prepare and open a single filesystem path off the UI thread (`spawn_blocking`).
     OpenFilePathAsync { request_id: String, path: PathBuf },
     /// Show native Win32 Save As dialog on the UI thread.
@@ -224,6 +238,43 @@ pub enum HostSideEffect {
         suggested_name: String,
         xlsx_bytes: Option<Vec<u8>>,
         snapshot_seq: Option<u64>,
+        locale: String,
+    },
+    /// Execute a prepared atomic disk save (`.xlsx` or `.csv`) off the UI thread (`spawn_blocking`).
+    FileSaveAsync {
+        request_id: String,
+        plan: PendingDiskSavePlan,
+        snapshot_seq: Option<u64>,
+    },
+    /// Query live LAN server status asynchronously on Tokio without blocking the GUI thread.
+    LanStatusAsync { request_id: String },
+    /// Start (or replace) the embedded LAN server asynchronously on Tokio without blocking the GUI thread.
+    LanStartAsync {
+        request_id: String,
+        tab_id: u64,
+        opts: LanShareStartOptions,
+        session_wal_dir: PathBuf,
+    },
+    /// Stop the embedded LAN server and reload its saved `.xlsx` off the GUI thread.
+    LanStopAsync { request_id: String },
+    /// Stop the embedded LAN server for a closing tab asynchronously before closing the tab.
+    TabCloseWithLanStopAsync {
+        request_id: String,
+        tab_id: u64,
+        discard_recovery: bool,
+    },
+    /// Replay a leftover LAN `.rswal` directory asynchronously off the GUI thread.
+    LanRecoveryRestoreAsync {
+        request_id: String,
+        plan: PreparedLanRecoveryPlan,
+    },
+    /// Generate paginated Vector Print HTML off the GUI thread (`spawn_blocking`).
+    PrintGenerateHtmlAsync {
+        request_id: String,
+        title: String,
+        workbook: Workbook,
+        setup: DesktopPrintSetup,
+        theme: ActiveUiTheme,
     },
     /// Trigger WebView2 `PrintToPdf` (optionally prompting for destination `.pdf` path if `target_path` is `None`).
     ExportPdf {
@@ -232,6 +283,7 @@ pub enum HostSideEffect {
         suggested_name: String,
         setup: DesktopPrintSetup,
         target_path: Option<PathBuf>,
+        locale: String,
     },
     /// Trigger WebView2 `ShowPrintUI(SYSTEM)`.
     ShowSystemPrintDialog { request_id: String },
@@ -530,13 +582,15 @@ pub struct IpcRouter {
     pub docs: DocumentManager,
     pub lan: DesktopLanShare,
     pub ui_theme: ActiveUiTheme,
+    pub ui_locale: String,
     pub static_ui_dir: Option<PathBuf>,
     /// When `true` (Windows WebView2 runtime), large workbook bytes are delivered via `SharedBuffer`;
     /// when `false` (headless tests / non-Windows fallback), inline Base64 is also included.
     pub use_shared_buffer_transport: bool,
-    /// When `true` (live Desktop GUI host), `"file.openPath"` delegates disk I/O and conversion
-    /// onto `tokio_handle().spawn_blocking` via [`HostSideEffect::OpenFilePathAsync`] so the UI
-    /// thread never stalls; headless tests keep it `false` for synchronous dispatch.
+    /// When `true` (live Desktop GUI host), blocking disk/network/Tokio operations (`file.openPath`,
+    /// `file.save`, `file.saveAs`, `lan.*`, `lanRecovery.restore`, `print.generateHtml`, and
+    /// `tab.close` of an active LAN tab) are offloaded to Tokio via async [`HostSideEffect`]s so
+    /// the Win32 UI thread never stalls; headless tests keep it `false` for synchronous dispatch.
     pub async_file_open: bool,
     tokio_rt: tokio::runtime::Runtime,
     /// Per-launch cryptographically random bearer token guarding binary custom-protocol IPC (`X-RS-IPC-Token`).
@@ -570,6 +624,7 @@ impl IpcRouter {
             docs,
             lan: DesktopLanShare::new(),
             ui_theme: ActiveUiTheme::Light,
+            ui_locale: "vi-VN".to_string(),
             static_ui_dir,
             use_shared_buffer_transport,
             async_file_open: false,
@@ -719,12 +774,97 @@ impl IpcRouter {
         }
     }
 
-    fn remove_lan_session_wal_dir_if_scoped(&self, wal_dir: Option<PathBuf>) {
+    pub fn remove_lan_session_wal_dir_if_scoped(&self, wal_dir: Option<PathBuf>) {
         if let Some(dir) = wal_dir {
             if dir.parent() == Some(self.docs.lan_collab_dir()) {
                 let _ = std::fs::remove_dir_all(&dir);
             }
         }
+    }
+
+    pub fn finish_tab_close_for_host(
+        &mut self,
+        rid: String,
+        tab_id: TabId,
+        discard: bool,
+    ) -> IpcDispatchOutcome {
+        match self.docs.close_tab(tab_id, discard) {
+            Ok(Some(next_active)) => {
+                self.recovery_queue.clear_tab(tab_id);
+                self.latest_snapshot_seq_by_tab.remove(&tab_id);
+                self.build_opened_tab_outcome(rid, next_active)
+            }
+            Ok(None) => {
+                self.recovery_queue.clear_tab(tab_id);
+                self.latest_snapshot_seq_by_tab.remove(&tab_id);
+                match self.docs.create_blank_tab(None) {
+                    Ok(blank) => self.build_opened_tab_outcome(rid, blank),
+                    Err(err) => self.map_doc_error(rid, err),
+                }
+            }
+            Err(err) => self.map_doc_error(rid, err),
+        }
+    }
+
+    pub fn build_lan_stop_outcome_for_host(
+        &self,
+        rid: String,
+        saved_rooms: usize,
+        reloaded: Option<OpenedTabPayload>,
+    ) -> IpcDispatchOutcome {
+        if let Some(reloaded) = reloaded {
+            let tid = reloaded.info.tab_id;
+            let tabs = self.docs.list_tabs();
+            let active_id = self.docs.active_tab_id().map(|t| t.0);
+            let is_active_tab = active_id == Some(tid);
+
+            if is_active_tab && self.use_shared_buffer_transport {
+                let effect = HostSideEffect::SendSharedBuffer {
+                    tab_id: reloaded.info.tab_id,
+                    title: reloaded.info.title.clone(),
+                    format_badge: reloaded.info.format_badge.clone(),
+                    bytes: reloaded.transfer_xlsx_bytes,
+                    from_async_open: false,
+                };
+                return IpcDispatchOutcome::respond_with_effect(
+                    IpcResponse::ok(
+                        rid,
+                        json!({
+                            "active": false,
+                            "savedRooms": saved_rooms,
+                            "tab": reloaded.info,
+                            "tabs": tabs,
+                            "activeTabId": active_id,
+                            "delivery": "shared-buffer",
+                        }),
+                    ),
+                    effect,
+                );
+            }
+
+            let mut body = json!({
+                "active": false,
+                "savedRooms": saved_rooms,
+                "tab": reloaded.info,
+                "tabs": tabs,
+                "activeTabId": active_id,
+            });
+            if is_active_tab {
+                body["delivery"] = json!("inline-base64");
+                body["xlsxBase64"] = json!(encode_base64(&reloaded.transfer_xlsx_bytes));
+            }
+            return IpcDispatchOutcome::respond(IpcResponse::ok(rid, body));
+        }
+
+        IpcDispatchOutcome::respond(IpcResponse::ok(
+            rid,
+            json!({
+                "active": false,
+                "savedRooms": saved_rooms,
+                "tabs": self.docs.list_tabs(),
+                "activeTabId": self.docs.active_tab_id().map(|t| t.0),
+            }),
+        ))
     }
 
     /// Parses and executes a raw JSON-RPC message string from the WebView.
@@ -753,6 +893,16 @@ impl IpcRouter {
                     .docs
                     .list_recoverable_sessions()
                     .unwrap_or_default();
+                let active_lan_wal = self.lan.active_session_wal_dir();
+                let recoverable_lan = self
+                    .docs
+                    .list_recoverable_lan_sessions(active_lan_wal.as_deref())
+                    .unwrap_or_default();
+                let lan_status = if self.async_file_open {
+                    self.lan.cached_status()
+                } else {
+                    self.tokio_rt.block_on(self.lan.status())
+                };
                 IpcDispatchOutcome::respond(IpcResponse::ok(
                     rid,
                     json!({
@@ -768,9 +918,32 @@ impl IpcRouter {
                         "tabs": self.docs.list_tabs(),
                         "activeTabId": self.docs.active_tab_id().map(|t| t.0),
                         "recoverableSessions": recoverable,
+                        "recoverableLanSessions": recoverable_lan,
                         "recoveryWriteErrors": self.recovery_queue.all_errors(),
-                        "lanStatus": self.tokio_rt.block_on(self.lan.status()),
+                        "lanStatus": lan_status,
                     }),
+                ))
+            }
+
+            "app.setLocale" => {
+                let raw = req
+                    .params
+                    .get("locale")
+                    .and_then(Value::as_str)
+                    .unwrap_or("vi-VN")
+                    .trim()
+                    .to_ascii_lowercase();
+                let normalized = if raw.starts_with("zh") {
+                    "zh-CN"
+                } else if raw.starts_with("en") {
+                    "en-US"
+                } else {
+                    "vi-VN"
+                };
+                self.ui_locale = normalized.to_string();
+                IpcDispatchOutcome::respond(IpcResponse::ok(
+                    rid,
+                    json!({ "locale": self.ui_locale }),
                 ))
             }
 
@@ -989,8 +1162,22 @@ impl IpcRouter {
                 let Some(tab_id) = extract_tab_id(&req.params) else {
                     return missing_param_outcome(rid, "tabId");
                 };
+                let discard = req
+                    .params
+                    .get("discardRecovery")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
                 if let Some((Some(lan_tid), saved_path)) = self.lan.active_session_target() {
                     if lan_tid == tab_id.0 {
+                        if self.async_file_open {
+                            return IpcDispatchOutcome::defer_to_host(
+                                HostSideEffect::TabCloseWithLanStopAsync {
+                                    request_id: rid,
+                                    tab_id: tab_id.0,
+                                    discard_recovery: discard,
+                                },
+                            );
+                        }
                         let prev_wal_dir = self.lan.active_session_wal_dir();
                         if self.tokio_rt.block_on(self.lan.stop()).is_ok() {
                             let _ = self.docs.reload_tab_after_lan_stop(tab_id, &saved_path);
@@ -998,27 +1185,7 @@ impl IpcRouter {
                         }
                     }
                 }
-                let discard = req
-                    .params
-                    .get("discardRecovery")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true);
-                match self.docs.close_tab(tab_id, discard) {
-                    Ok(Some(next_active)) => {
-                        self.recovery_queue.clear_tab(tab_id);
-                        self.latest_snapshot_seq_by_tab.remove(&tab_id);
-                        self.build_opened_tab_outcome(rid, next_active)
-                    }
-                    Ok(None) => {
-                        self.recovery_queue.clear_tab(tab_id);
-                        self.latest_snapshot_seq_by_tab.remove(&tab_id);
-                        match self.docs.create_blank_tab(None) {
-                            Ok(blank) => self.build_opened_tab_outcome(rid, blank),
-                            Err(err) => self.map_doc_error(rid, err),
-                        }
-                    }
-                    Err(err) => self.map_doc_error(rid, err),
-                }
+                self.finish_tab_close_for_host(rid, tab_id, discard)
             }
 
             "tab.markDirty" => {
@@ -1050,6 +1217,7 @@ impl IpcRouter {
             "file.openDialog" => {
                 IpcDispatchOutcome::defer_to_host(HostSideEffect::OpenFileDialog {
                     request_id: rid,
+                    locale: self.ui_locale.clone(),
                 })
             }
 
@@ -1135,6 +1303,58 @@ impl IpcRouter {
                     }
                 };
 
+                if self.async_file_open {
+                    match self.docs.prepare_save_tab(tab_id, latest_bytes.as_deref()) {
+                        Ok(plan) => {
+                            return IpcDispatchOutcome::defer_to_host(HostSideEffect::FileSaveAsync {
+                                request_id: rid,
+                                plan,
+                                snapshot_seq,
+                            });
+                        }
+                        Err(DocumentError::SaveAsRequired {
+                            tab_id: req_tid,
+                            reason,
+                        }) => {
+                            let prompt_dialog = req
+                                .params
+                                .get("promptIfSaveAsRequired")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            if prompt_dialog {
+                                let suggested = self
+                                    .docs
+                                    .tab_info(tab_id)
+                                    .map(|t| {
+                                        Path::new(&t.title)
+                                            .with_extension("xlsx")
+                                            .to_string_lossy()
+                                            .into_owned()
+                                    })
+                                    .unwrap_or_else(|_| "Workbook.xlsx".to_string());
+                                return IpcDispatchOutcome::defer_to_host(
+                                    HostSideEffect::SaveFileDialog {
+                                        request_id: rid,
+                                        tab_id: tab_id.0,
+                                        suggested_name: suggested,
+                                        xlsx_bytes: latest_bytes,
+                                        snapshot_seq,
+                                        locale: self.ui_locale.clone(),
+                                    },
+                                );
+                            }
+                            return self.map_doc_error(
+                                rid,
+                                DocumentError::SaveAsRequired {
+                                    tab_id: req_tid,
+                                    reason,
+                                },
+                            );
+                        }
+                        Err(err) => return self.map_doc_error(rid, err),
+                    }
+                }
+
                 match self.docs.save_tab(tab_id, latest_bytes.as_deref()) {
                     Ok(info) => {
                         self.recovery_queue.clear_error_for_tab(tab_id);
@@ -1171,6 +1391,7 @@ impl IpcRouter {
                                 suggested_name: suggested,
                                 xlsx_bytes: latest_bytes,
                                 snapshot_seq,
+                                locale: self.ui_locale.clone(),
                             })
                         } else {
                             self.map_doc_error(
@@ -1206,6 +1427,22 @@ impl IpcRouter {
                 };
 
                 if let Some(dest_str) = req.params.get("path").and_then(Value::as_str) {
+                    if self.async_file_open {
+                        return match self.docs.prepare_save_tab_as(
+                            tab_id,
+                            Path::new(dest_str),
+                            latest_bytes.as_deref(),
+                        ) {
+                            Ok(plan) => {
+                                IpcDispatchOutcome::defer_to_host(HostSideEffect::FileSaveAsync {
+                                    request_id: rid,
+                                    plan,
+                                    snapshot_seq,
+                                })
+                            }
+                            Err(err) => self.map_doc_error(rid, err),
+                        };
+                    }
                     match self.docs.save_tab_as(
                         tab_id,
                         Path::new(dest_str),
@@ -1242,6 +1479,7 @@ impl IpcRouter {
                         suggested_name: suggested,
                         xlsx_bytes: latest_bytes,
                         snapshot_seq,
+                        locale: self.ui_locale.clone(),
                     })
                 }
             }
@@ -1346,7 +1584,73 @@ impl IpcRouter {
                 }
             }
 
+            "lanRecovery.list" => {
+                let active_lan_wal = self.lan.active_session_wal_dir();
+                match self
+                    .docs
+                    .list_recoverable_lan_sessions(active_lan_wal.as_deref())
+                {
+                    Ok(sessions) => IpcDispatchOutcome::respond(IpcResponse::ok(
+                        rid,
+                        json!({ "sessions": sessions }),
+                    )),
+                    Err(err) => self.map_doc_error(rid, err),
+                }
+            }
+
+            "lanRecovery.restore" => {
+                self.drain_pending_recovery_writes();
+                let Some(session_id) = req.params.get("sessionId").and_then(Value::as_str) else {
+                    return missing_param_outcome(rid, "sessionId");
+                };
+                let active_lan_wal = self.lan.active_session_wal_dir();
+                if self.async_file_open {
+                    return match self
+                        .docs
+                        .prepare_lan_session_restore(session_id, active_lan_wal.as_deref())
+                    {
+                        Ok(plan) => IpcDispatchOutcome::defer_to_host(
+                            HostSideEffect::LanRecoveryRestoreAsync {
+                                request_id: rid,
+                                plan,
+                            },
+                        ),
+                        Err(err) => self.map_doc_error(rid, err),
+                    };
+                }
+                match self.docs.restore_lan_session_as_new_tab(
+                    &self.tokio_rt,
+                    session_id,
+                    active_lan_wal.as_deref(),
+                ) {
+                    Ok(opened) => self.build_opened_tab_outcome(rid, opened),
+                    Err(err) => self.map_doc_error(rid, err),
+                }
+            }
+
+            "lanRecovery.discard" => {
+                let Some(session_id) = req.params.get("sessionId").and_then(Value::as_str) else {
+                    return missing_param_outcome(rid, "sessionId");
+                };
+                let active_lan_wal = self.lan.active_session_wal_dir();
+                match self
+                    .docs
+                    .discard_lan_session(session_id, active_lan_wal.as_deref())
+                {
+                    Ok(()) => IpcDispatchOutcome::respond(IpcResponse::ok(
+                        rid,
+                        json!({ "discarded": true, "sessionId": session_id }),
+                    )),
+                    Err(err) => self.map_doc_error(rid, err),
+                }
+            }
+
             "lan.status" => {
+                if self.async_file_open {
+                    return IpcDispatchOutcome::defer_to_host(HostSideEffect::LanStatusAsync {
+                        request_id: rid,
+                    });
+                }
                 let st = self.tokio_rt.block_on(self.lan.status());
                 IpcDispatchOutcome::respond(IpcResponse::ok(rid, json!(st)))
             }
@@ -1358,48 +1662,88 @@ impl IpcRouter {
                     return missing_param_outcome(rid, "tabId");
                 };
 
-                // If another tab was previously sharing over LAN, flush & reload its latest `.xlsx` first!
-                if let Some((Some(prev_tid), prev_path)) = self.lan.active_session_target() {
-                    let prev_wal_dir = self.lan.active_session_wal_dir();
-                    if self.tokio_rt.block_on(self.lan.stop()).is_ok() {
-                        let _ = self
-                            .docs
-                            .reload_tab_after_lan_stop(TabId(prev_tid), &prev_path);
-                        self.remove_lan_session_wal_dir_if_scoped(prev_wal_dir);
+                // Validate Base64 and snapshot BEFORE stopping any previously active LAN session.
+                let latest_bytes = match extract_optional_base64(&req.params, "xlsxBase64") {
+                    Ok(opt) => opt.filter(|b| !b.is_empty()),
+                    Err(msg) => {
+                        return IpcDispatchOutcome::respond(IpcResponse::err(
+                            rid,
+                            "INVALID_BASE64",
+                            msg,
+                            false,
+                        ));
                     }
-                }
+                };
+
+                let room_timezone_offset_minutes = match req.params.get("timezoneOffsetMinutes") {
+                    None | Some(Value::Null) => 0,
+                    Some(v) => {
+                        let Some(raw) = v.as_i64().and_then(|n| i32::try_from(n).ok()) else {
+                            return IpcDispatchOutcome::respond(IpcResponse::err(
+                                rid,
+                                "INVALID_PARAM",
+                                "timezoneOffsetMinutes must be an integer in -720..=840",
+                                false,
+                            ));
+                        };
+                        match rspreadsheet_server::validate_timezone_offset_minutes(raw) {
+                            Ok(valid) => valid,
+                            Err(err) => {
+                                return IpcDispatchOutcome::respond(IpcResponse::err(
+                                    rid,
+                                    "INVALID_PARAM",
+                                    err.to_string(),
+                                    false,
+                                ));
+                            }
+                        }
+                    }
+                };
 
                 let snapshot_seq = extract_snapshot_seq(&req.params);
-                let was_dirty = self
-                    .docs
-                    .tab_info(tab_id)
-                    .map(|t| t.dirty)
-                    .unwrap_or(false);
-                let latest_bytes = extract_optional_base64(&req.params, "xlsxBase64")
-                    .ok()
-                    .flatten()
-                    .filter(|b| !b.is_empty());
+                let was_dirty = match self.docs.tab_info(tab_id) {
+                    Ok(t) => t.dirty,
+                    Err(err) => return self.map_doc_error(rid, err),
+                };
                 if let Some(latest_bytes) = latest_bytes {
                     if was_dirty {
-                        if self
+                        if let Err(err) = self
                             .docs
                             .sync_tab_snapshot_and_autosave(tab_id, &latest_bytes)
-                            .is_ok()
                         {
-                            self.recovery_queue.clear_error_for_tab(tab_id);
+                            return self.map_doc_error(rid, err);
                         }
-                    } else {
-                        let _ = self.docs.refresh_clean_tab_snapshot(tab_id, &latest_bytes);
+                        self.recovery_queue.clear_error_for_tab(tab_id);
+                    } else if let Err(err) =
+                        self.docs.refresh_clean_tab_snapshot(tab_id, &latest_bytes)
+                    {
+                        return self.map_doc_error(rid, err);
                     }
                     self.record_tab_snapshot_commit(tab_id, snapshot_seq);
                 } else {
                     self.record_tab_snapshot_commit(tab_id, snapshot_seq);
                 }
 
-                let (wb, formulas, _, title) = match self.docs.tab_workbook_snapshot(tab_id) {
-                    Ok(t) => t,
-                    Err(err) => return self.map_doc_error(rid, err),
-                };
+                // In synchronous test mode (`async_file_open == false`), flush & reload any prior
+                // LAN session before constructing the new snapshot; in async GUI mode, the Tokio
+                // task stops the prior session atomically inside `start_for_tab_replacing`.
+                if !self.async_file_open {
+                    if let Some((Some(prev_tid), prev_path)) = self.lan.active_session_target() {
+                        let prev_wal_dir = self.lan.active_session_wal_dir();
+                        if self.tokio_rt.block_on(self.lan.stop()).is_ok() {
+                            let _ = self
+                                .docs
+                                .reload_tab_after_lan_stop(TabId(prev_tid), &prev_path);
+                            self.remove_lan_session_wal_dir_if_scoped(prev_wal_dir);
+                        }
+                    }
+                }
+
+                let (wb, formulas, orig_file_path, title) =
+                    match self.docs.tab_workbook_snapshot(tab_id) {
+                        Ok(t) => t,
+                        Err(err) => return self.map_doc_error(rid, err),
+                    };
                 let backing_xlsx = match self.docs.ensure_lan_backing_xlsx_path(tab_id) {
                     Ok(p) => p,
                     Err(err) => return self.map_doc_error(rid, err),
@@ -1430,98 +1774,83 @@ impl IpcRouter {
                     .unwrap_or_else(|| sanitize_room_id_from_title(&title));
 
                 let session_wal_dir = self.docs.alloc_unique_lan_session_dir(&room_id, tab_id);
+                let session_id = session_wal_dir
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let lan_meta = LanSessionMetadata {
+                    session_id,
+                    room_id: room_id.clone(),
+                    tab_id: tab_id.0,
+                    title: title.clone(),
+                    original_xlsx_path: orig_file_path
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().into_owned()),
+                    seed_xlsx_path: Some(backing_xlsx.to_string_lossy().into_owned()),
+                    started_unix_ms: rspreadsheet_server::unix_now_ms(),
+                    owner_pid: Some(std::process::id()),
+                };
+                let _ = self
+                    .docs
+                    .write_lan_session_metadata(&session_wal_dir, &lan_meta);
 
                 let opts = LanShareStartOptions {
                     bind_addr: SocketAddr::new(bind_ip, port),
-                    data_dir: session_wal_dir,
+                    data_dir: session_wal_dir.clone(),
                     room_id,
                     xlsx_path: backing_xlsx,
                     initial_workbook: Some(wb),
                     initial_formulas: formulas,
                     static_dir: self.static_ui_dir.clone(),
                     save_interval_secs: 30,
+                    room_timezone_offset_minutes,
                 };
+
+                if self.async_file_open {
+                    return IpcDispatchOutcome::defer_to_host(HostSideEffect::LanStartAsync {
+                        request_id: rid,
+                        tab_id: tab_id.0,
+                        opts,
+                        session_wal_dir,
+                    });
+                }
 
                 match self
                     .tokio_rt
                     .block_on(self.lan.start_for_tab(Some(tab_id.0), opts))
                 {
                     Ok(status) => IpcDispatchOutcome::respond(IpcResponse::ok(rid, json!(status))),
-                    Err(err) => IpcDispatchOutcome::respond(IpcResponse::err(
-                        rid,
-                        "LAN_START_FAILED",
-                        err.to_string(),
-                        true,
-                    )),
+                    Err(err) => {
+                        self.remove_lan_session_wal_dir_if_scoped(Some(session_wal_dir));
+                        IpcDispatchOutcome::respond(IpcResponse::err(
+                            rid,
+                            "LAN_START_FAILED",
+                            err.to_string(),
+                            true,
+                        ))
+                    }
                 }
             }
 
             "lan.stop" => {
                 self.drain_pending_recovery_writes();
+                if self.async_file_open {
+                    return IpcDispatchOutcome::defer_to_host(HostSideEffect::LanStopAsync {
+                        request_id: rid,
+                    });
+                }
                 let prev_target = self.lan.active_session_target();
                 let prev_wal_dir = self.lan.active_session_wal_dir();
                 match self.tokio_rt.block_on(self.lan.stop()) {
                     Ok(reports) => {
-                        if let Some((Some(tid), saved_path)) = prev_target {
-                            if let Ok(reloaded) = self
-                                .docs
+                        let reloaded = prev_target.and_then(|(tid_opt, saved_path)| {
+                            let tid = tid_opt?;
+                            self.docs
                                 .reload_tab_after_lan_stop(TabId(tid), &saved_path)
-                            {
-                                self.remove_lan_session_wal_dir_if_scoped(prev_wal_dir);
-                                let tabs = self.docs.list_tabs();
-                                let active_id = self.docs.active_tab_id().map(|t| t.0);
-                                let is_active_tab = active_id == Some(tid);
-
-                                if is_active_tab && self.use_shared_buffer_transport {
-                                    let effect = HostSideEffect::SendSharedBuffer {
-                                        tab_id: reloaded.info.tab_id,
-                                        title: reloaded.info.title.clone(),
-                                        format_badge: reloaded.info.format_badge.clone(),
-                                        bytes: reloaded.transfer_xlsx_bytes,
-                                        from_async_open: false,
-                                    };
-                                    return IpcDispatchOutcome::respond_with_effect(
-                                        IpcResponse::ok(
-                                            rid,
-                                            json!({
-                                                "active": false,
-                                                "savedRooms": reports.len(),
-                                                "tab": reloaded.info,
-                                                "tabs": tabs,
-                                                "activeTabId": active_id,
-                                                "delivery": "shared-buffer",
-                                            }),
-                                        ),
-                                        effect,
-                                    );
-                                }
-
-                                let mut body = json!({
-                                    "active": false,
-                                    "savedRooms": reports.len(),
-                                    "tab": reloaded.info,
-                                    "tabs": tabs,
-                                    "activeTabId": active_id,
-                                });
-                                if is_active_tab {
-                                    body["delivery"] = json!("inline-base64");
-                                    body["xlsxBase64"] =
-                                        json!(encode_base64(&reloaded.transfer_xlsx_bytes));
-                                }
-                                return IpcDispatchOutcome::respond(IpcResponse::ok(rid, body));
-                            }
-                        }
+                                .ok()
+                        });
                         self.remove_lan_session_wal_dir_if_scoped(prev_wal_dir);
-
-                        IpcDispatchOutcome::respond(IpcResponse::ok(
-                            rid,
-                            json!({
-                                "active": false,
-                                "savedRooms": reports.len(),
-                                "tabs": self.docs.list_tabs(),
-                                "activeTabId": self.docs.active_tab_id().map(|t| t.0),
-                            }),
-                        ))
+                        self.build_lan_stop_outcome_for_host(rid, reports.len(), reloaded)
                     }
                     Err(err) => IpcDispatchOutcome::respond(IpcResponse::err(
                         rid,
@@ -1541,18 +1870,30 @@ impl IpcRouter {
                     return missing_param_outcome(rid, "tabId");
                 };
                 let snapshot_seq = extract_snapshot_seq(&req.params);
-                if let Ok(Some(latest_bytes)) = extract_optional_base64(&req.params, "xlsxBase64") {
-                    if !latest_bytes.is_empty()
-                        && self
+                match extract_optional_base64(&req.params, "xlsxBase64") {
+                    Ok(Some(latest_bytes)) if !latest_bytes.is_empty() => {
+                        if let Err(err) = self
                             .docs
                             .sync_tab_snapshot_and_autosave(tab_id, &latest_bytes)
-                            .is_ok()
-                    {
+                        {
+                            return self.map_doc_error(rid, err);
+                        }
                         self.recovery_queue.clear_error_for_tab(tab_id);
                         self.record_tab_snapshot_commit(tab_id, snapshot_seq);
                     }
-                } else if snapshot_seq.is_some() {
-                    self.record_tab_snapshot_commit(tab_id, snapshot_seq);
+                    Ok(_) => {
+                        if snapshot_seq.is_some() {
+                            self.record_tab_snapshot_commit(tab_id, snapshot_seq);
+                        }
+                    }
+                    Err(msg) => {
+                        return IpcDispatchOutcome::respond(IpcResponse::err(
+                            rid,
+                            "INVALID_BASE64",
+                            msg,
+                            false,
+                        ));
+                    }
                 }
                 let setup: DesktopPrintSetup = req
                     .params
@@ -1565,6 +1906,18 @@ impl IpcRouter {
                     Ok(t) => t,
                     Err(err) => return self.map_doc_error(rid, err),
                 };
+
+                if self.async_file_open {
+                    return IpcDispatchOutcome::defer_to_host(
+                        HostSideEffect::PrintGenerateHtmlAsync {
+                            request_id: rid,
+                            title,
+                            workbook: wb,
+                            setup,
+                            theme: self.ui_theme,
+                        },
+                    );
+                }
 
                 match generate_vector_print_document(&wb, &title, &setup, self.ui_theme) {
                     Ok(doc) => IpcDispatchOutcome::respond(IpcResponse::ok(rid, json!(doc))),
@@ -1610,6 +1963,7 @@ impl IpcRouter {
                     suggested_name: suggested,
                     setup,
                     target_path,
+                    locale: self.ui_locale.clone(),
                 })
             }
 

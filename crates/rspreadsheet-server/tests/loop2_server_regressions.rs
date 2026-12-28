@@ -14,13 +14,14 @@
 //! - `L2-11`: `--allowed-origin` with uncompressed IPv6 literal (`[2001:0db8:0:0:0:0:0:1]:3000`) matches
 //!   RFC 5952 browser `Origin: http://[2001:db8::1]:3000`.
 
-use std::env;
+mod common;
+
 use std::fs;
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::path::Path;
+
+use common::TempDirGuard;
 
 use rspreadsheet_collab::{OpDeltaFrame, RswsFrame, decode_rsws_frame};
 use rspreadsheet_model::{CellValue, Workbook};
@@ -35,40 +36,6 @@ use rspreadsheet_xlsx::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-
-static LOOP2_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-struct TempDirGuard {
-    path: PathBuf,
-}
-
-impl TempDirGuard {
-    fn new(prefix: &str) -> Self {
-        let seq = LOOP2_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let now = unix_now_ms();
-        let dir = env::temp_dir().join(format!("rspreadsheet-l2-srv-{prefix}-{pid}-{now}-{seq}"));
-        fs::create_dir_all(&dir).unwrap();
-        Self { path: dir }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        for attempt in 0..6 {
-            if !self.path.exists() || fs::remove_dir_all(&self.path).is_ok() {
-                return;
-            }
-            if attempt < 5 {
-                std::thread::sleep(Duration::from_millis(20 * (attempt + 1)));
-            }
-        }
-    }
-}
 
 fn build_xlsx_bytes(parts: &[(&str, &[u8])]) -> Vec<u8> {
     let mut opc = OpcWriter::with_deflate_level(1);
@@ -150,13 +117,14 @@ fn make_manager(dir: &Path, storage_limits: StorageLimits) -> RoomManager {
         max_frame_bytes: rspreadsheet_collab::MAX_RSWS_FRAME_BYTES,
         auto_compact_oplog_threshold: 10_000,
         auto_compact_wal_bytes: 64 * 1024 * 1024,
+        room_timezone_offset_minutes: 0,
     })
     .unwrap()
 }
 
 #[tokio::test]
 async fn l2_1_server_loaded_xlsx_baseline_formulas_shift_for_late_joiners_and_export() {
-    let tmp = TempDirGuard::new("l2-1");
+    let tmp = TempDirGuard::must_new("l2-1");
     let ct = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
   <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
@@ -272,11 +240,12 @@ async fn l2_1_server_loaded_xlsx_baseline_formulas_shift_for_late_joiners_and_ex
         Some("='Kho chính'!B3+1")
     );
     assert_eq!(exp_eng.get_cell_display(1, 0, 0), "8");
+    mgr.close_all_wals().await;
 }
 
 #[tokio::test]
 async fn l2_2_server_loaded_xlsx_dynamic_array_strips_spill_ghosts_without_spill_error() {
-    let tmp = TempDirGuard::new("l2-2");
+    let tmp = TempDirGuard::must_new("l2-2");
     let ct = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
   <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
@@ -362,12 +331,13 @@ async fn l2_2_server_loaded_xlsx_dynamic_array_strips_spill_ghosts_without_spill
     assert_eq!(exp_eng.get_cell_display(0, 1, 2), "80");
     assert_eq!(exp_eng.get_cell_display(0, 0, 4), "100");
     assert_eq!(exp_eng.get_cell_display(0, 1, 4), "200");
+    mgr.close_all_wals().await;
 }
 
 #[tokio::test]
 async fn l2_3_server_loaded_xlsx_preserves_embedded_media_and_drawings_across_export_and_compaction()
 {
-    let tmp = TempDirGuard::new("l2-3");
+    let tmp = TempDirGuard::must_new("l2-3");
     let png_bytes: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82";
     let ct = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
@@ -486,11 +456,12 @@ async fn l2_3_server_loaded_xlsx_preserves_embedded_media_and_drawings_across_ex
     );
     let (reloaded_wb, _) = read_xlsx_bytes(&exported2, &LoadOptions::default()).unwrap();
     assert_eq!(reloaded_wb.sheets[0].drawings.len(), 1);
+    mgr2.close_all_wals().await;
 }
 
 #[tokio::test]
 async fn l2_4_server_export_never_overwrites_legitimate_formula_errors_with_stale_cached_values() {
-    let tmp = TempDirGuard::new("l2-4");
+    let tmp = TempDirGuard::must_new("l2-4");
     let ct = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
   <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
@@ -564,12 +535,13 @@ async fn l2_4_server_export_never_overwrites_legitimate_formula_errors_with_stal
         CellValue::Number(999.0),
         "D1 cached <v> in exported .xlsx must be 999"
     );
+    mgr.close_all_wals().await;
 }
 
 #[tokio::test]
 async fn l2_5_server_join_delivers_date1904_external_links_and_replicates_duplicated_sheet_protection()
 {
-    let tmp = TempDirGuard::new("l2-5");
+    let tmp = TempDirGuard::must_new("l2-5");
     let ct = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
   <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
@@ -660,11 +632,12 @@ async fn l2_5_server_join_delivers_date1904_external_links_and_replicates_duplic
         s2_xml.contains("<sheetProtection"),
         "server export sheet2.xml lost <sheetProtection>: {s2_xml}"
     );
+    mgr.close_all_wals().await;
 }
 
 #[test]
 fn l2_9_atomic_save_and_corrupt_wal_backup_respect_max_data_dir_bytes_without_wedging_room() {
-    let tmp = TempDirGuard::new("l2-9");
+    let tmp = TempDirGuard::must_new("l2-9");
     let mut wb = Workbook::new();
     wb.sheets[0].name = "Quota".to_string();
     let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -733,11 +706,12 @@ fn l2_9_atomic_save_and_corrupt_wal_backup_respect_max_data_dir_bytes_without_we
         .expect("WAL check_can_append after torn-tail recovery must not be wedged over max_data_dir_bytes!");
     wal2.append_and_sync(WalRecordKind::RsopDelta, b"delta3", 3000)
         .unwrap();
+    wal2.close().unwrap();
 }
 
 #[tokio::test]
 async fn l2_11_ipv6_allowed_origin_and_same_host_canonicalize_rfc5952() {
-    let tmp = TempDirGuard::new("l2-11");
+    let tmp = TempDirGuard::must_new("l2-11");
     let cfg = ServerConfig {
         bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
         auth: AuthConfig {
@@ -793,7 +767,7 @@ fn l2_6_cli_shutdown_on_stdin_eof_flushes_xlsx_and_exits_cleanly() {
     use std::io::BufRead;
     use std::process::{Command, Stdio};
 
-    let tmp = TempDirGuard::new("l2-6");
+    let tmp = TempDirGuard::must_new("l2-6");
     let bin = env!("CARGO_BIN_EXE_rspreadsheet-server");
     let mut child = Command::new(bin)
         .args([
@@ -882,7 +856,7 @@ fn one_sheet_xlsx(sheet_data: &str, extra: &[(&str, &[u8])]) -> Vec<u8> {
 
 #[tokio::test]
 async fn export_keeps_cached_results_of_functions_the_engine_does_not_have() {
-    let tmp = TempDirGuard::new("unknown-fn");
+    let tmp = TempDirGuard::must_new("unknown-fn");
     let xlsx = one_sheet_xlsx(
         r#"<row r="1"><c r="A1"><v>1</v></c><c r="B1"><f>MYADDIN(A1)</f><v>777</v></c><c r="C1"><f>IFERROR(CUBEVALUE("c",A1),0)</f><v>888</v></c><c r="D1"><f>B1+A1</f><v>778</v></c><c r="E1"><f>LET(f,LAMBDA(x,x*2),f(A1))</f><v>2</v></c></row>"#,
         &[],
@@ -906,11 +880,12 @@ async fn export_keeps_cached_results_of_functions_the_engine_does_not_have() {
     let (wb, _) = read_xlsx_bytes(&exported, &LoadOptions::default()).unwrap();
     let row: Vec<CellValue> = (0..5).map(|c| wb.sheets[0].get_value_at(0, c)).collect();
     assert_eq!(row, [5.0, 777.0, 888.0, 782.0, 10.0].map(CellValue::Number));
+    mgr.close_all_wals().await;
 }
 
 #[tokio::test]
 async fn a_part_larger_than_a_frame_does_not_keep_peers_out_of_the_room() {
-    let tmp = TempDirGuard::new("big-part");
+    let tmp = TempDirGuard::must_new("big-part");
     // Noise: the reader refuses entries that compress like a ZIP bomb.
     let mut x = 1u32;
     let big: Vec<u8> = (0..=rspreadsheet_collab::MAX_RSWS_FRAME_BYTES)
@@ -935,4 +910,5 @@ async fn a_part_larger_than_a_frame_does_not_keep_peers_out_of_the_room() {
     assert!(peer_wb.date_system_1904);
     let exported = room.export_xlsx_bytes().await.unwrap();
     assert_eq!(read_zip_entry_bytes(&exported, "xl/custom/big.bin").map(|b| b.len()), Some(big.len()));
+    mgr.close_all_wals().await;
 }

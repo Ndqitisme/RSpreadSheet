@@ -24,13 +24,19 @@ use wry::{
 };
 
 use crate::document_manager::{
-    DocumentError, PreparedFileOpen, TabId, prepare_file_for_open, resolve_default_app_data_dir,
+    CompletedDiskSave, CompletedLanRecovery, DocumentError, PreparedFileOpen, PreparedLanReload,
+    TabId, execute_disk_save, execute_lan_session_restore, prepare_file_for_open,
+    prepare_lan_reload_from_disk, resolve_default_app_data_dir,
 };
 use crate::ipc_router::{
     BinaryRecoveryOutcome, HostSideEffect, IpcDispatchOutcome, IpcResponse, IpcRouter,
     document_error_code_and_details,
 };
-use crate::print_bridge::{ActiveUiTheme, DesktopPrintSetup};
+use crate::lan_server::{LanShareError, LanShareStatus};
+use crate::print_bridge::{
+    ActiveUiTheme, DesktopPrintSetup, GeneratedPrintDocument, PrintBridgeError,
+    generate_vector_print_document,
+};
 use crate::single_instance::{
     SingleInstanceOutcome, SingleInstancePayload, default_pipe_name, try_acquire_or_forward,
 };
@@ -795,7 +801,7 @@ impl AsyncOpenTracker {
 pub fn is_manual_tab_focus_ipc_method(method: &str) -> bool {
     matches!(
         method,
-        "tab.new" | "tab.switch" | "tab.close" | "recovery.restore"
+        "tab.new" | "tab.switch" | "tab.close" | "recovery.restore" | "lanRecovery.restore"
     )
 }
 
@@ -1122,6 +1128,49 @@ pub enum FileDialogOutcome {
     },
 }
 
+/// Completed result of a background Tokio / `spawn_blocking` host operation dispatched off the UI thread.
+pub enum AsyncHostOpOutcome {
+    LanStatus {
+        request_id: String,
+        status: Box<LanShareStatus>,
+    },
+    LanStart {
+        request_id: String,
+        session_wal_dir: PathBuf,
+        prev_reload: Option<(u64, Box<PreparedLanReload>)>,
+        prev_wal_dir: Option<PathBuf>,
+        result: Result<Box<LanShareStatus>, LanShareError>,
+    },
+    LanStop {
+        request_id: String,
+        prev_reload: Option<(u64, Box<PreparedLanReload>)>,
+        prev_wal_dir: Option<PathBuf>,
+        result: Result<usize, LanShareError>,
+    },
+    TabCloseWithLanStop {
+        request_id: String,
+        tab_id: u64,
+        discard_recovery: bool,
+        prev_reload: Option<(u64, Box<PreparedLanReload>)>,
+        prev_wal_dir: Option<PathBuf>,
+    },
+    LanRecoveryRestore {
+        request_id: String,
+        result: Result<Box<CompletedLanRecovery>, DocumentError>,
+    },
+    FileSave {
+        request_id: String,
+        tab_id: u64,
+        snapshot_seq: Option<u64>,
+        from_save_dialog: bool,
+        result: Result<CompletedDiskSave, DocumentError>,
+    },
+    PrintGenerateHtml {
+        request_id: String,
+        result: Result<GeneratedPrintDocument, PrintBridgeError>,
+    },
+}
+
 /// Custom user events pumped into the `tao` UI event loop.
 pub enum DesktopUserEvent {
     /// Raw JSON-RPC request string posted from JavaScript `window.ipc.postMessage(...)`.
@@ -1147,6 +1196,8 @@ pub enum DesktopUserEvent {
         replace_clean_initial_blank: bool,
         results: Vec<(PathBuf, Result<PreparedFileOpen, DocumentError>)>,
     },
+    /// Async completion callback from off-thread LAN / save / print / WAL recovery operations.
+    AsyncHostOpCompleted(Box<AsyncHostOpOutcome>),
     /// Async completion callback from WebView2 `PrintToPdf`.
     PdfExportCompleted {
         request_id: String,
@@ -1191,6 +1242,7 @@ impl fmt::Debug for DesktopUserEvent {
                 .field("replace_clean_initial_blank", replace_clean_initial_blank)
                 .field("count", &results.len())
                 .finish(),
+            Self::AsyncHostOpCompleted(_) => f.debug_tuple("AsyncHostOpCompleted").finish(),
             Self::PdfExportCompleted {
                 request_id,
                 output_path,
@@ -1807,6 +1859,23 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
                     );
                 }
 
+                DesktopUserEvent::AsyncHostOpCompleted(op_outcome) => {
+                    handle_async_host_op_completed(
+                        &window,
+                        &webview,
+                        owner_hwnd,
+                        &proxy,
+                        &router_rc,
+                        &shared_buffers_rc,
+                        &shared_buffer_next_reap_rc,
+                        &lifecycle_rc,
+                        &async_open_tracker_rc,
+                        &close_state_rc,
+                        &should_exit_rc,
+                        *op_outcome,
+                    );
+                }
+
                 DesktopUserEvent::PdfExportCompleted {
                     request_id,
                     output_path,
@@ -2079,7 +2148,7 @@ fn apply_dispatch_outcome(
             );
         }
 
-        HostSideEffect::OpenFileDialog { request_id } => {
+        HostSideEffect::OpenFileDialog { request_id, locale } => {
             if let Err((code, msg)) = try_begin_file_dialog_guarded(
                 &mut lifecycle_rc.borrow_mut(),
                 *close_state_rc.borrow(),
@@ -2106,7 +2175,7 @@ fn apply_dispatch_outcome(
                             ));
                         },
                     );
-                    let paths = pick_open_spreadsheet_files(owner_hwnd);
+                    let paths = pick_open_spreadsheet_files(owner_hwnd, &locale);
                     guard.complete(FileDialogOutcome::OpenFiles {
                         request_id: req_id_thread,
                         paths,
@@ -2132,6 +2201,7 @@ fn apply_dispatch_outcome(
             suggested_name,
             xlsx_bytes,
             snapshot_seq,
+            locale,
         } => {
             if let Err((code, msg)) = try_begin_file_dialog_guarded(
                 &mut lifecycle_rc.borrow_mut(),
@@ -2162,7 +2232,7 @@ fn apply_dispatch_outcome(
                             ));
                         },
                     );
-                    let chosen_path = pick_save_file(owner_hwnd, &suggested_name, false);
+                    let chosen_path = pick_save_file(owner_hwnd, &suggested_name, false, &locale);
                     guard.complete(FileDialogOutcome::SaveFile {
                         request_id: req_id_thread,
                         tab_id,
@@ -2185,11 +2255,213 @@ fn apply_dispatch_outcome(
             }
         }
 
+        HostSideEffect::FileSaveAsync {
+            request_id,
+            plan,
+            snapshot_seq,
+        } => {
+            let tab_id = plan.tab_id.0;
+            let rt = router_rc.borrow().tokio_handle();
+            let cb_proxy = proxy.clone();
+            rt.spawn_blocking(move || {
+                let result = execute_disk_save(plan);
+                let _ = cb_proxy.send_event(DesktopUserEvent::AsyncHostOpCompleted(Box::new(
+                    AsyncHostOpOutcome::FileSave {
+                        request_id,
+                        tab_id,
+                        snapshot_seq,
+                        from_save_dialog: false,
+                        result,
+                    },
+                )));
+            });
+        }
+
+        HostSideEffect::LanStatusAsync { request_id } => {
+            let lan = router_rc.borrow().lan.clone();
+            let rt = router_rc.borrow().tokio_handle();
+            let cb_proxy = proxy.clone();
+            rt.spawn(async move {
+                let status = Box::new(lan.status().await);
+                let _ = cb_proxy.send_event(DesktopUserEvent::AsyncHostOpCompleted(Box::new(
+                    AsyncHostOpOutcome::LanStatus { request_id, status },
+                )));
+            });
+        }
+
+        HostSideEffect::LanStartAsync {
+            request_id,
+            tab_id,
+            opts,
+            session_wal_dir,
+        } => {
+            let mut lan = router_rc.borrow().lan.clone();
+            let rt = router_rc.borrow().tokio_handle();
+            let cb_proxy = proxy.clone();
+            rt.spawn(async move {
+                match lan.start_for_tab_replacing(Some(tab_id), opts).await {
+                    Ok((status, prev_stopped)) => {
+                        let (prev_reload, prev_wal_dir) = if let Some(prev) = prev_stopped {
+                            let reload = match prev.prev_target {
+                                Some((Some(prev_tid), saved_path)) => {
+                                    tokio::task::spawn_blocking(move || {
+                                        prepare_lan_reload_from_disk(&saved_path)
+                                            .ok()
+                                            .map(|r| (prev_tid, Box::new(r)))
+                                    })
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                }
+                                _ => None,
+                            };
+                            (reload, prev.prev_wal_dir)
+                        } else {
+                            (None, None)
+                        };
+                        let _ = cb_proxy.send_event(DesktopUserEvent::AsyncHostOpCompleted(
+                            Box::new(AsyncHostOpOutcome::LanStart {
+                                request_id,
+                                session_wal_dir,
+                                prev_reload,
+                                prev_wal_dir,
+                                result: Ok(Box::new(status)),
+                            }),
+                        ));
+                    }
+                    Err(err) => {
+                        let _ = cb_proxy.send_event(DesktopUserEvent::AsyncHostOpCompleted(
+                            Box::new(AsyncHostOpOutcome::LanStart {
+                                request_id,
+                                session_wal_dir,
+                                prev_reload: None,
+                                prev_wal_dir: None,
+                                result: Err(err),
+                            }),
+                        ));
+                    }
+                }
+            });
+        }
+
+        HostSideEffect::LanStopAsync { request_id } => {
+            let mut lan = router_rc.borrow().lan.clone();
+            let rt = router_rc.borrow().tokio_handle();
+            let cb_proxy = proxy.clone();
+            rt.spawn(async move {
+                match lan.stop_with_target().await {
+                    Ok(stopped) => {
+                        let saved_rooms = stopped.reports.len();
+                        let prev_reload = match stopped.prev_target {
+                            Some((Some(prev_tid), saved_path)) => {
+                                tokio::task::spawn_blocking(move || {
+                                    prepare_lan_reload_from_disk(&saved_path)
+                                        .ok()
+                                        .map(|r| (prev_tid, Box::new(r)))
+                                })
+                                .await
+                                .ok()
+                                .flatten()
+                            }
+                            _ => None,
+                        };
+                        let _ = cb_proxy.send_event(DesktopUserEvent::AsyncHostOpCompleted(
+                            Box::new(AsyncHostOpOutcome::LanStop {
+                                request_id,
+                                prev_reload,
+                                prev_wal_dir: stopped.prev_wal_dir,
+                                result: Ok(saved_rooms),
+                            }),
+                        ));
+                    }
+                    Err(err) => {
+                        let _ = cb_proxy.send_event(DesktopUserEvent::AsyncHostOpCompleted(
+                            Box::new(AsyncHostOpOutcome::LanStop {
+                                request_id,
+                                prev_reload: None,
+                                prev_wal_dir: None,
+                                result: Err(err),
+                            }),
+                        ));
+                    }
+                }
+            });
+        }
+
+        HostSideEffect::TabCloseWithLanStopAsync {
+            request_id,
+            tab_id,
+            discard_recovery,
+        } => {
+            let mut lan = router_rc.borrow().lan.clone();
+            let rt = router_rc.borrow().tokio_handle();
+            let cb_proxy = proxy.clone();
+            rt.spawn(async move {
+                let (prev_reload, prev_wal_dir) = match lan.stop_with_target().await {
+                    Ok(stopped) => {
+                        let reload = match stopped.prev_target {
+                            Some((Some(prev_tid), saved_path)) => {
+                                tokio::task::spawn_blocking(move || {
+                                    prepare_lan_reload_from_disk(&saved_path)
+                                        .ok()
+                                        .map(|r| (prev_tid, Box::new(r)))
+                                })
+                                .await
+                                .ok()
+                                .flatten()
+                            }
+                            _ => None,
+                        };
+                        (reload, stopped.prev_wal_dir)
+                    }
+                    Err(_) => (None, None),
+                };
+                let _ = cb_proxy.send_event(DesktopUserEvent::AsyncHostOpCompleted(Box::new(
+                    AsyncHostOpOutcome::TabCloseWithLanStop {
+                        request_id,
+                        tab_id,
+                        discard_recovery,
+                        prev_reload,
+                        prev_wal_dir,
+                    },
+                )));
+            });
+        }
+
+        HostSideEffect::LanRecoveryRestoreAsync { request_id, plan } => {
+            let rt = router_rc.borrow().tokio_handle();
+            let cb_proxy = proxy.clone();
+            rt.spawn(async move {
+                let result = execute_lan_session_restore(plan).await.map(Box::new);
+                let _ = cb_proxy.send_event(DesktopUserEvent::AsyncHostOpCompleted(Box::new(
+                    AsyncHostOpOutcome::LanRecoveryRestore { request_id, result },
+                )));
+            });
+        }
+
+        HostSideEffect::PrintGenerateHtmlAsync {
+            request_id,
+            title,
+            workbook,
+            setup,
+            theme,
+        } => {
+            let rt = router_rc.borrow().tokio_handle();
+            let cb_proxy = proxy.clone();
+            rt.spawn_blocking(move || {
+                let result = generate_vector_print_document(&workbook, &title, &setup, theme);
+                let _ = cb_proxy.send_event(DesktopUserEvent::AsyncHostOpCompleted(Box::new(
+                    AsyncHostOpOutcome::PrintGenerateHtml { request_id, result },
+                )));
+            });
+        }
+
         HostSideEffect::ExportPdf {
             request_id,
             suggested_name,
             setup,
             target_path,
+            locale,
             ..
         } => {
             if let Some(pdf_path) = target_path {
@@ -2248,7 +2520,7 @@ fn apply_dispatch_outcome(
                             ));
                         },
                     );
-                    let chosen_path = pick_save_file(owner_hwnd, &suggested_name, true);
+                    let chosen_path = pick_save_file(owner_hwnd, &suggested_name, true, &locale);
                     guard.complete(FileDialogOutcome::ExportPdf {
                         request_id: req_id_thread,
                         setup,
@@ -2328,7 +2600,7 @@ fn apply_dispatch_outcome(
 
 #[allow(clippy::too_many_arguments)]
 fn handle_completed_file_dialog(
-    window: &Window,
+    _window: &Window,
     webview: &WebView,
     proxy: &EventLoopProxy<DesktopUserEvent>,
     router_rc: &Rc<RefCell<IpcRouter>>,
@@ -2377,36 +2649,36 @@ fn handle_completed_file_dialog(
                 return;
             };
             router_rc.borrow_mut().drain_pending_recovery_writes();
-            let save_res = router_rc.borrow_mut().docs.save_tab_as(
+            let plan_res = router_rc.borrow().docs.prepare_save_tab_as(
                 TabId(tab_id),
                 &dest_path,
                 xlsx_bytes.as_deref(),
             );
-            let resp = match save_res {
-                Ok(info) => {
-                    {
-                        let mut r = router_rc.borrow_mut();
-                        r.clear_recovery_write_error(TabId(tab_id));
-                        r.record_tab_snapshot_commit(TabId(tab_id), snapshot_seq);
-                    }
-                    window.set_title(&format!("{} — RSpreadsheet", info.title));
-                    IpcResponse::ok(
-                        request_id,
-                        json!({
-                            "cancelled": false,
-                            "saved": true,
-                            "tab": info,
-                            "tabs": router_rc.borrow().docs.list_tabs(),
-                        }),
-                    )
+            match plan_res {
+                Ok(plan) => {
+                    let rt = router_rc.borrow().tokio_handle();
+                    let cb_proxy = proxy.clone();
+                    rt.spawn_blocking(move || {
+                        let result = execute_disk_save(plan);
+                        let _ = cb_proxy.send_event(DesktopUserEvent::AsyncHostOpCompleted(
+                            Box::new(AsyncHostOpOutcome::FileSave {
+                                request_id,
+                                tab_id,
+                                snapshot_seq,
+                                from_save_dialog: true,
+                                result,
+                            }),
+                        ));
+                    });
                 }
                 Err(err) => {
                     let (code, details) = document_error_code_and_details(&err);
-                    IpcResponse::err_with_details(request_id, code, err.to_string(), true, details)
+                    let resp =
+                        IpcResponse::err_with_details(request_id, code, err.to_string(), true, details);
+                    if let Ok(s) = serde_json::to_string(&resp) {
+                        let _ = post_json_to_webview(webview, &s);
+                    }
                 }
-            };
-            if let Ok(s) = serde_json::to_string(&resp) {
-                let _ = post_json_to_webview(webview, &s);
             }
         }
 
@@ -2425,6 +2697,244 @@ fn handle_completed_file_dialog(
             };
             if start_pdf_export_to_path(webview, proxy, request_id, pdf_path, &setup) {
                 lifecycle_rc.borrow_mut().begin_pdf_export();
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_async_host_op_completed(
+    window: &Window,
+    webview: &WebView,
+    owner_hwnd: Option<isize>,
+    proxy: &EventLoopProxy<DesktopUserEvent>,
+    router_rc: &Rc<RefCell<IpcRouter>>,
+    shared_buffers_rc: &Rc<RefCell<SharedBufferRegistry>>,
+    shared_buffer_next_reap_rc: &Rc<RefCell<Option<Instant>>>,
+    lifecycle_rc: &Rc<RefCell<DialogLifecycleGuard>>,
+    async_open_tracker_rc: &Rc<RefCell<AsyncOpenTracker>>,
+    close_state_rc: &Rc<RefCell<Option<Option<Instant>>>>,
+    should_exit_rc: &Rc<RefCell<bool>>,
+    op_outcome: AsyncHostOpOutcome,
+) {
+    match op_outcome {
+        AsyncHostOpOutcome::LanStatus { request_id, status } => {
+            let resp = IpcResponse::ok(request_id, json!(status));
+            if let Ok(s) = serde_json::to_string(&resp) {
+                let _ = post_json_to_webview(webview, &s);
+            }
+        }
+        AsyncHostOpOutcome::LanStart {
+            request_id,
+            session_wal_dir,
+            prev_reload,
+            prev_wal_dir,
+            result,
+        } => {
+            if let Some((prev_tid, prepared)) = prev_reload {
+                let _ = router_rc
+                    .borrow_mut()
+                    .docs
+                    .commit_lan_reload_into_tab(TabId(prev_tid), *prepared);
+            }
+            if prev_wal_dir.is_some() {
+                router_rc
+                    .borrow()
+                    .remove_lan_session_wal_dir_if_scoped(prev_wal_dir);
+            }
+            let resp = match result {
+                Ok(status) => IpcResponse::ok(request_id, json!(*status)),
+                Err(err) => {
+                    router_rc
+                        .borrow()
+                        .remove_lan_session_wal_dir_if_scoped(Some(session_wal_dir));
+                    IpcResponse::err(request_id, "LAN_START_FAILED", err.to_string(), true)
+                }
+            };
+            if let Ok(s) = serde_json::to_string(&resp) {
+                let _ = post_json_to_webview(webview, &s);
+            }
+        }
+        AsyncHostOpOutcome::LanStop {
+            request_id,
+            prev_reload,
+            prev_wal_dir,
+            result,
+        } => {
+            let outcome = match result {
+                Ok(saved_rooms) => {
+                    let reloaded = prev_reload.and_then(|(prev_tid, prepared)| {
+                        router_rc
+                            .borrow_mut()
+                            .docs
+                            .commit_lan_reload_into_tab(TabId(prev_tid), *prepared)
+                            .ok()
+                    });
+                    router_rc
+                        .borrow()
+                        .remove_lan_session_wal_dir_if_scoped(prev_wal_dir);
+                    router_rc
+                        .borrow()
+                        .build_lan_stop_outcome_for_host(request_id, saved_rooms, reloaded)
+                }
+                Err(err) => IpcDispatchOutcome::respond(IpcResponse::err(
+                    request_id,
+                    "LAN_STOP_FAILED",
+                    err.to_string(),
+                    true,
+                )),
+            };
+            apply_dispatch_outcome(
+                window,
+                webview,
+                owner_hwnd,
+                proxy,
+                router_rc,
+                shared_buffers_rc,
+                shared_buffer_next_reap_rc,
+                lifecycle_rc,
+                async_open_tracker_rc,
+                close_state_rc,
+                should_exit_rc,
+                outcome,
+            );
+        }
+        AsyncHostOpOutcome::TabCloseWithLanStop {
+            request_id,
+            tab_id,
+            discard_recovery,
+            prev_reload,
+            prev_wal_dir,
+        } => {
+            if let Some((prev_tid, prepared)) = prev_reload {
+                let _ = router_rc
+                    .borrow_mut()
+                    .docs
+                    .commit_lan_reload_into_tab(TabId(prev_tid), *prepared);
+            }
+            if prev_wal_dir.is_some() {
+                router_rc
+                    .borrow()
+                    .remove_lan_session_wal_dir_if_scoped(prev_wal_dir);
+            }
+            let outcome = router_rc.borrow_mut().finish_tab_close_for_host(
+                request_id,
+                TabId(tab_id),
+                discard_recovery,
+            );
+            if outcome.immediate_response.as_ref().is_some_and(|r| r.ok) {
+                async_open_tracker_rc
+                    .borrow_mut()
+                    .notify_manual_tab_focus_change();
+            }
+            apply_dispatch_outcome(
+                window,
+                webview,
+                owner_hwnd,
+                proxy,
+                router_rc,
+                shared_buffers_rc,
+                shared_buffer_next_reap_rc,
+                lifecycle_rc,
+                async_open_tracker_rc,
+                close_state_rc,
+                should_exit_rc,
+                outcome,
+            );
+        }
+        AsyncHostOpOutcome::LanRecoveryRestore { request_id, result } => {
+            let outcome = match result {
+                Ok(completed) => match router_rc
+                    .borrow_mut()
+                    .docs
+                    .commit_lan_session_restore(*completed)
+                {
+                    Ok(opened) => {
+                        async_open_tracker_rc
+                            .borrow_mut()
+                            .notify_manual_tab_focus_change();
+                        router_rc
+                            .borrow()
+                            .build_opened_tab_outcome_for_host(request_id, opened)
+                    }
+                    Err(err) => router_rc.borrow().map_doc_error_for_host(request_id, err),
+                },
+                Err(err) => router_rc.borrow().map_doc_error_for_host(request_id, err),
+            };
+            apply_dispatch_outcome(
+                window,
+                webview,
+                owner_hwnd,
+                proxy,
+                router_rc,
+                shared_buffers_rc,
+                shared_buffer_next_reap_rc,
+                lifecycle_rc,
+                async_open_tracker_rc,
+                close_state_rc,
+                should_exit_rc,
+                outcome,
+            );
+        }
+        AsyncHostOpOutcome::FileSave {
+            request_id,
+            tab_id,
+            snapshot_seq,
+            from_save_dialog,
+            result,
+        } => {
+            let resp = match result.and_then(|c| router_rc.borrow_mut().docs.commit_completed_disk_save(c)) {
+                Ok(info) => {
+                    {
+                        let mut r = router_rc.borrow_mut();
+                        r.clear_recovery_write_error(TabId(tab_id));
+                        r.record_tab_snapshot_commit(TabId(tab_id), snapshot_seq);
+                    }
+                    window.set_title(&format!("{} — RSpreadsheet", info.title));
+                    let tabs = router_rc.borrow().docs.list_tabs();
+                    let body = if from_save_dialog {
+                        json!({
+                            "cancelled": false,
+                            "saved": true,
+                            "tab": info,
+                            "tabs": tabs,
+                        })
+                    } else {
+                        json!({
+                            "saved": true,
+                            "tab": info,
+                            "tabs": tabs,
+                        })
+                    };
+                    IpcResponse::ok(request_id, body)
+                }
+                Err(err) => {
+                    let (code, details) = document_error_code_and_details(&err);
+                    IpcResponse::err_with_details(
+                        request_id,
+                        code,
+                        err.to_string(),
+                        from_save_dialog,
+                        details,
+                    )
+                }
+            };
+            if let Ok(s) = serde_json::to_string(&resp) {
+                let _ = post_json_to_webview(webview, &s);
+            }
+        }
+        AsyncHostOpOutcome::PrintGenerateHtml { request_id, result } => {
+            let resp = match result {
+                Ok(doc) => IpcResponse::ok(request_id, json!(doc)),
+                Err(err) => IpcResponse::err(
+                    request_id,
+                    "PRINT_GENERATE_FAILED",
+                    err.to_string(),
+                    false,
+                ),
+            };
+            if let Ok(s) = serde_json::to_string(&resp) {
+                let _ = post_json_to_webview(webview, &s);
             }
         }
     }

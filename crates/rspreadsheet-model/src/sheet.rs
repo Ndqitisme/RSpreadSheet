@@ -1832,6 +1832,55 @@ impl SheetStore {
 
         self.merges = updated_merges;
         self.invalidate_active_merges_cache();
+
+        if !self.tables.is_empty() {
+            let mut updated_tables = Vec::with_capacity(self.tables.len());
+            for mut tbl in self.tables.drain(..) {
+                match (
+                    self.rows.index_of(tbl.range.start_row),
+                    self.rows.index_of(tbl.range.end_row),
+                ) {
+                    (Some(r1), Some(r2)) => {
+                        let (top, bot) = (r1.min(r2), r1.max(r2));
+                        if v_row < top || v_row > bot {
+                            updated_tables.push(tbl);
+                        } else if top == bot {
+                            // Last surviving row of the table was removed.
+                        } else if v_row == top {
+                            if tbl.header_row_count > 0 {
+                                // Deleting the table header row detaches the table.
+                            } else if let Some(next_id) = self.rows.id_at(top + 1) {
+                                if tbl.range.start_row == row {
+                                    tbl.range.start_row = next_id;
+                                }
+                                if tbl.range.end_row == row {
+                                    tbl.range.end_row = next_id;
+                                }
+                                updated_tables.push(tbl);
+                            }
+                        } else if v_row == bot {
+                            if let Some(prev_id) = self.rows.id_at(bot - 1) {
+                                if tbl.range.start_row == row {
+                                    tbl.range.start_row = prev_id;
+                                }
+                                if tbl.range.end_row == row {
+                                    tbl.range.end_row = prev_id;
+                                }
+                                if tbl.totals_row_count > 0 {
+                                    tbl.totals_row_count = 0;
+                                }
+                                updated_tables.push(tbl);
+                            }
+                        } else {
+                            updated_tables.push(tbl);
+                        }
+                    }
+                    _ => updated_tables.push(tbl),
+                }
+            }
+            self.tables = updated_tables;
+        }
+
         self.clear_row_data(row);
         self.page_setup.manual_row_breaks.retain(|&r| r != row);
         self.rows.remove_id(row)
@@ -1889,6 +1938,51 @@ impl SheetStore {
 
         self.merges = updated_merges;
         self.invalidate_active_merges_cache();
+
+        if !self.tables.is_empty() {
+            let mut updated_tables = Vec::with_capacity(self.tables.len());
+            for mut tbl in self.tables.drain(..) {
+                tbl.columns.retain(|c| c.col != col);
+                match (
+                    self.cols.index_of(tbl.range.start_col),
+                    self.cols.index_of(tbl.range.end_col),
+                ) {
+                    (Some(c1), Some(c2)) => {
+                        let (left, right) = (c1.min(c2), c1.max(c2));
+                        if v_col < left || v_col > right {
+                            updated_tables.push(tbl);
+                        } else if left == right {
+                            // Last surviving column of the table was removed.
+                        } else if v_col == left {
+                            if let Some(next_id) = self.cols.id_at(left + 1) {
+                                if tbl.range.start_col == col {
+                                    tbl.range.start_col = next_id;
+                                }
+                                if tbl.range.end_col == col {
+                                    tbl.range.end_col = next_id;
+                                }
+                                updated_tables.push(tbl);
+                            }
+                        } else if v_col == right {
+                            if let Some(prev_id) = self.cols.id_at(right - 1) {
+                                if tbl.range.start_col == col {
+                                    tbl.range.start_col = prev_id;
+                                }
+                                if tbl.range.end_col == col {
+                                    tbl.range.end_col = prev_id;
+                                }
+                                updated_tables.push(tbl);
+                            }
+                        } else {
+                            updated_tables.push(tbl);
+                        }
+                    }
+                    _ => updated_tables.push(tbl),
+                }
+            }
+            self.tables = updated_tables;
+        }
+
         self.clear_col_data(col);
         self.page_setup.manual_col_breaks.retain(|&c| c != col);
         self.cols.remove_id(col)

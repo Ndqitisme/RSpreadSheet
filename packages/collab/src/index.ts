@@ -6,14 +6,18 @@
 export {
   AckCheckpointFlags,
   ClientHelloFlags,
+  ErrorFrameExtFlags,
   MAX_COLOR_SLOT,
+  MAX_ROOM_TIMEZONE_OFFSET_MINUTES,
   MAX_RSWS_FRAME_BYTES,
+  MIN_ROOM_TIMEZONE_OFFSET_MINUTES,
   OpDeltaFlags,
   PresenceFlags,
   RSWS_PROTOCOL_VERSION,
   RswsErrorCode,
   RswsFrameType,
   RswsProtocolError,
+  ServerWelcomeExtFlags,
   decodeRswsFrame,
   encodeRswsFrame,
   isRetryableRswsErrorCode,
@@ -41,6 +45,7 @@ export {
   type OfflineOpStore,
   type OfflineStoreErrorCode,
   type PendingDeltaRecord,
+  type RejectedDeltaRecord,
   type StoredSnapshotRecord,
 } from './storage.js';
 

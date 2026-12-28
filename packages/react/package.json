@@ -35,8 +35,7 @@
   "dependencies": {
     "@rspreadsheet/collab": "workspace:*",
     "@rspreadsheet/core": "workspace:*",
-    "@rspreadsheet/plugin-sdk": "workspace:*",
-    "@rspreadsheet/theme": "workspace:*"
+    "@rspreadsheet/plugin-sdk": "workspace:*"
   },
   "peerDependencies": {
     "react": ">=18.0.0"

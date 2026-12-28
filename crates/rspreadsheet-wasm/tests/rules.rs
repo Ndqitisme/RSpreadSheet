@@ -327,6 +327,7 @@ fn links_and_names() {
     }
 }
 
+#[cfg(feature = "collab")]
 #[test]
 fn two_users_edit_the_rules_of_one_room() {
     let mut a = engine();

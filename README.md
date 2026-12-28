@@ -26,7 +26,7 @@ RSpreadsheet is an embeddable spreadsheet engine and grid component written in R
 
 **Calculation and files**
 
-- **Formula engine**: 313 built-in Excel and Google Sheets functions, including dynamic arrays (`FILTER`, `SORT`, `SORTN`, `UNIQUE`, `GROUPBY`, `PIVOTBY`, `SPLIT`, `JOIN`, `FLATTEN`, `FREQUENCY`, `ARRAYFORMULA`), `XLOOKUP` and `XMATCH` (with regex `match_mode=3`), `REGEXMATCH`/`REGEXTEST`/`REGEXEXTRACT`/`REGEXREPLACE`, `COUNTUNIQUE`/`COUNTUNIQUEIFS`, `MODE.MULT`, `LET`, and `LAMBDA`, with incremental recalculation. Host applications can register their own functions.
+- **Formula engine**: 313 built-in Excel and Google Sheets functions, Excel structured table references (`Table1[Col]`, `Table1[[#This Row],[Col]]`, `[@Col]`, `#All`, `#Headers`, `#Data`, `#Totals`), dynamic arrays (`FILTER`, `SORT`, `SORTN`, `UNIQUE`, `GROUPBY`, `PIVOTBY`, `SPLIT`, `JOIN`, `FLATTEN`, `FREQUENCY`, `ARRAYFORMULA`), `XLOOKUP` and `XMATCH` (with regex `match_mode=3`), `REGEXMATCH`/`REGEXTEST`/`REGEXEXTRACT`/`REGEXREPLACE`, `COUNTUNIQUE`/`COUNTUNIQUEIFS`, `MODE.MULT`, `LET`, and `LAMBDA`, with incremental recalculation. Host applications can register their own functions.
 - **File formats**: reads and writes `.xlsx` and `.csv`, and reads legacy `.xls` (auto-detected by magic bytes and lazy-loaded on demand). Parts of an `.xlsx` package that the engine does not modify, such as charts, pivot tables, and VBA projects, are preserved byte-for-byte when the file is saved. Macros are never executed.
 - **Embedded drawings and media**: renders `.xlsx` embedded images (PNG, JPEG, BMP, GIF, WebP — detected by magic bytes even when extensionless), preset shapes, textboxes, connectors, and grouped drawings with crop (`srcRect`), rotation, horizontal/vertical flip, zoom, freeze-pane clipping, and viewport-bounded LRU decoding. Charts and non-browser vector formats (EMF, WMF) render as labeled placeholders. Drawings remain intact when saving `.xlsx` and shift anchors automatically when rows or columns are inserted or deleted.
 - **Printing**: vector print preview (including embedded drawings and placeholders on light paper regardless of Dark Mode), and PDF export from the desktop application and WinForms control.
@@ -52,19 +52,19 @@ RSpreadsheet is an embeddable spreadsheet engine and grid component written in R
 - **Hosts**: `<r-spreadsheet>` Web Component (including `viewer`-only mode, `hide-app-actions`, and `flat`), React 18/19 (`<RSpreadsheet />`), ultra-light standalone `@rspreadsheet/viewer` (single `<script>` tag plus Vue 2.7 and Vue 3 components), WinForms (.NET 8/10 WebView2), and standalone Desktop application (native Windows COM STA file dialogs with 0% idle/dialog CPU, custom Rust-"R" brand icon, binary crash-recovery IPC, and 1-click LAN Share).
 - **Localization**: `vi-VN` (default), `en-US`, and `zh-CN` (Simplified Chinese, including `[$-804]` and `yyyy"年"m"月"d"日"` date formatting) across UI chrome, dialogs, number/date formatting, argument separators, and formula autocomplete.
 - **Themes**: Warm Stone light and dark themes with WCAG 2.1 contrast-lifting `CellInkMap`, adjustable design tokens, and shared Rust-"R" brand icon.
-- **Collaboration**: 2D CRDT synchronization through a self-hosted server (`RSWS v1`), with PIN, bearer token, or HMAC authentication. Per-peer Undo affects only the user's own changes.
+- **Collaboration**: 2D CRDT synchronization through a self-hosted server (`RSWS v2` protocol with version-compatibility handshake, room time zone sync, bounded attachment chunking, and rejected-op quarantine), with PIN, bearer token, or HMAC authentication. Per-peer Undo affects only the user's own changes.
 - **Plugins**: typed plugin SDK for custom functions, cell decorators, toolbar and menu items, locales, themes, and synchronization adapters.
 
 ## Differences from Excel
 
 - **Drawings and media**: embedded images (PNG, JPEG, BMP, GIF, WebP), preset shapes, textboxes, connectors, crop/rotation/flip, and print/PDF rendering are supported. Charts and EMF/WMF media render as labeled placeholders and are preserved intact when saving `.xlsx`. Interactive image/shape insertion and editing are not included.
-- **Drawings in LAN collaboration**: drawings and embedded media remain local to the host workbook (preserved across local edits, row/column shifts, undo/redo, and `.xlsx` export); they are not replicated over `RSSN v2` / `RSOP v1` LAN join payloads.
+- **Drawings and attachments in LAN collaboration**: drawings, embedded media, tables, protection, and external links are replicated across collaboration rooms (`RSMD\x01` snapshot trailer, `BaselineSyncChunk`, and bounded `RSOP` attachment chunking up to 64 MiB per part / 128 MiB in flight). If an attachment exceeds transfer caps, `SheetBaseline` metadata is still preserved and joining clients receive a localized `ATTACHMENTS_OMITTED` notice. Clients and servers validate compatibility during the `RSWS v2` handshake and report whether the client or server must be updated; newer servers continue opening legacy `0.1.0` snapshots and delta-only WAL files.
 - **Row and column grouping**: outline levels are preserved in `.xlsx`, but interactive outline collapse buttons are not rendered yet.
 - **PivotTables**: pivot summaries are formula-based (`GROUPBY`/`PIVOTBY`). Existing PivotTables in a file are preserved on save but cannot be refreshed.
 - **Filters**: dynamic date filters (such as "this month") and icon filters are dropped when a file is opened.
 - **Worksheet protection and external workbook formulas (preserved on save)**: `<sheetProtection>` (passthrough — preserved verbatim with password hashes/flags on `.xlsx` save without blocking edits to locked cells in the UI yet), cell `<xf>` `<protection locked/hidden>` attributes, and external workbook formulas (e.g. `[1]Sheet1!A:A`, cached values, and `externalLinks`) are preserved when saving `.xlsx` without auto-opening external files; local references in mixed formulas shift on row/column/sheet edits while external `[n]...` references remain untouched. When `xl/externalLinks/externalLink*.xml` carries cached values, mixed formulas recalculate live against that read-only cache; when the cache is missing, the previous cached value is kept and marked stale in the formula bar. Entering `[n]` referencing a non-existent external link is rejected, and pasting external workbook formulas from another workbook pastes cached values with a notice instead of rebinding links.
 - **Unsupported `.xlsx` features on save (with overwrite warning)**: saving `.xlsx` drops form/ActiveX `<controls>` and embedded `<oleObjects>`, and warns if any unparseable verbatim formulas could not be shifted after row/column/sheet edits. When saving over an opened `.xlsx` that contains any of these items, RSpreadsheet warns specifically what will be lost or needs review and offers **Save As** (to keep the original file intact) or **Continue** (to overwrite). Embedded hosts can inspect or intercept this via `<r-spreadsheet>`'s cancelable `rs-save-warning` event (and `getUnsupportedContent()`), `RSpreadsheetEditor`'s `onSaveWarning` / `SaveCancelledError` (`isSaveCancelled`), React's `onSaveWarning` prop (`handle.getUnsupportedContent()`), and WinForms' `SaveWarning` event (`GetUnsupportedContentAsync()`).
-- **Timezone for `NOW()` / `TODAY()`**: standalone workbooks (Web, Desktop, WinForms, Viewer) evaluate `NOW()`, `TODAY()`, and `TimePeriod` conditional formatting in the host's local timezone (updating dynamically across DST changes). Active LAN collaboration rooms use canonical **UTC (`+00:00`)** across all peers so collaborators in different timezones stay convergent, restoring local timezone upon disconnect.
+- **Timezone for `NOW()` / `TODAY()`**: standalone workbooks (Web, Desktop, WinForms, Viewer) evaluate `NOW()`, `TODAY()`, and `TimePeriod` conditional formatting in the host's local timezone (updating dynamically across DST changes). Active collaboration rooms default to canonical **UTC (`+00:00`)** and can be configured to a shared room timezone via `--timezone` (e.g. `--timezone +07:00`) or `RSPREADSHEET_TIMEZONE=+07:00`. The room timezone is synced to every client in `SERVER_WELCOME` so all participants and server-exported `.xlsx` files compute identical `TODAY()`/`NOW()` values, restoring local timezone upon disconnect.
 - **Overwriting referenced cells**: pasting over cells that another formula refers to keeps the reference instead of turning it into `#REF!`.
 - **Conflict resolution**: conflicting edits of the same cell by two collaborators are resolved deterministically by Hybrid Logical Clock (later edit wins).
 - **WebAssembly & CSP**: browser hosts require WebAssembly support. If the host page sets a Content Security Policy, include `'wasm-unsafe-eval'` in `script-src`.
@@ -77,19 +77,20 @@ The packages are not published to npm, NuGet, or crates.io yet. Build them from 
 
 | Package | Description |
 |---|---|
-| [`@rspreadsheet/viewer`](packages/viewer) | Ultra-light read-only single-`<script>` + Vue 2.7 / Vue 3 embeddable viewer (`~370 KB` startup transfer over uncompressed HTTP via `DecompressionStream`, `~325 KB` gzip-9) |
+| [`@rspreadsheet/viewer`](packages/viewer) | Ultra-light read-only single-`<script>` + Vue 2.7 / Vue 3 embeddable viewer (`~390 KiB` startup transfer over uncompressed HTTP via `DecompressionStream`, `~343 KiB` gzip-9) |
+| [`@rspreadsheet/embed`](packages/embed) | Self-contained single-`<script>` embeddable editor (`RSpreadsheetEditor`, `~744 KiB` IIFE + `~1.13 MiB` `.wasm.gz`) and static deployment bundle builder (`artifacts/embed/rspreadsheet/`) |
 | [`@rspreadsheet/core`](packages/core) | `<r-spreadsheet>` Web Component (`viewer`, `hide-app-actions`, `flat`), Canvas + Drawing renderer, and HTTP-safe clipboard |
 | [`@rspreadsheet/react`](packages/react) | React 18 and 19 component and hooks |
-| [`@rspreadsheet/wasm`](packages/wasm) | Full WebAssembly engine (`~2.84 MB` raw, `~1.08 MB` gzip-9) |
-| [`@rspreadsheet/wasm-xls`](packages/wasm-xls) | Optional `.xls` reader, loaded on demand (`~868 KB` raw, `~430 KB` gzip-9) |
+| [`@rspreadsheet/wasm`](packages/wasm) | Full WebAssembly engine (`~3.15 MB` raw, `~1.19 MB` gzip-9) |
+| [`@rspreadsheet/wasm-xls`](packages/wasm-xls) | Optional `.xls` reader, loaded on demand (`~915 KB` raw, `~446 KB` gzip-9) |
 | [`@rspreadsheet/theme`](packages/theme) | Design tokens, WCAG 2.1 palettes, Lucide SVG icons, and `BRAND_LOGO_SVG` |
 | [`@rspreadsheet/plugin-sdk`](packages/plugin-sdk) | Plugin interfaces and error-isolated `PluginRegistry` |
-| [`@rspreadsheet/collab`](packages/collab) | Collaboration client (`RSWS v1` + IndexedDB offline store) |
+| [`@rspreadsheet/collab`](packages/collab) | Collaboration client (`RSWS v2` + IndexedDB offline & rejected-op quarantine store) |
 | [`@rspreadsheet/server`](packages/server) | Node.js wrapper and Docker bundle for the collaboration server |
-| [`RSpreadsheet.WinForms`](dotnet/RSpreadsheet.WinForms) | WinForms control for .NET 8 and .NET 10, based on WebView2 |
-| [`apps/desktop`](apps/desktop) | Standalone native desktop application |
+| [`RSpreadsheet.WinForms`](dotnet/RSpreadsheet.WinForms) | WinForms control for .NET 8 and .NET 10, based on WebView2 (atomic save + `vi-VN`/`en-US`/`zh-CN` dialogs) |
+| [`apps/desktop`](apps/desktop) | Standalone native desktop application (with leftover LAN WAL recovery to new tab) |
 
-The Rust crates (12 workspace members) are located in [`crates/`](crates) and [`apps/desktop`](apps/desktop). See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for their responsibilities.
+The Rust crates (12 workspace members) are located in [`crates/`](crates) and [`apps/desktop`](apps/desktop), and the 10 NPM packages live under [`packages/`](packages). See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and [`docs/CODEBASE_MAP_AND_GLOSSARY.md`](docs/CODEBASE_MAP_AND_GLOSSARY.md) for architecture boundaries and shared contracts.
 
 ## Building from source
 
@@ -177,6 +178,9 @@ Formulas in a file show the results saved with it. For files written by a librar
 | `rs-sheet-change` | A sheet is added, renamed, deleted, or activated, or a file is opened |
 | `rs-hyperlink-open` | The user follows a link. Call `preventDefault()` to handle it yourself. |
 | `rs-print-request` | The user triggers Print (`Ctrl+P` or toolbar). Call `preventDefault()` to handle printing in the host shell. |
+| `rs-save-warning` | Overwriting/exporting an `.xlsx` with unsupported features (`<controls>`, `<oleObjects>`, unshifted formulas). Call `preventDefault()` (and optional `respondWith(...)`) to handle in the host shell. |
+| `rs-paste-notice` | Pasting external workbook formulas from another workbook downgrades them to cached display values |
+| `rs-view-change` | `showGridlines` or `showFormulas` changes for the active sheet |
 | `rs-export` | The user exports a file from the toolbar |
 | `rs-error` | An operation fails |
 
@@ -227,7 +231,7 @@ export function Sheet() {
 }
 ```
 
-The component accepts `readOnly`, `viewer`, `mode` (`'sheet' | 'table' | 'viewer'`), `compactToolbar`, `hideAppActions`, `flat`, `locale` (`'vi-VN' | 'en-US' | 'zh-CN'`), `theme`, `collab`, and `plugins`, and reports changes through `onCellChange`, `onSelectionChange`, `onSheetChange`, `onHyperlinkOpen`, `onPrintRequest`, and `onError`. A complete project is available in [`examples/react-vite`](examples/react-vite).
+The component accepts `readOnly`, `viewer`, `mode` (`'sheet' | 'table' | 'viewer'`), `compactToolbar`, `hideAppActions`, `flat`, `locale` (`'vi-VN' | 'en-US' | 'zh-CN'`), `theme`, `collab`, and `plugins`, and reports changes through `onCellChange`, `onSelectionChange`, `onSheetChange`, `onHyperlinkOpen`, `onPrintRequest`, `onSaveWarning`, `onExport`, and `onError`. The ref handle also exposes `getUnsupportedContent()`. A complete project is available in [`examples/react-vite`](examples/react-vite).
 
 ### WinForms
 

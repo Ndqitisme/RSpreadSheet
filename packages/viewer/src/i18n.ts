@@ -44,17 +44,17 @@ const VI_VN: ViewerStrings = Object.freeze({
   copiedToast: 'Đã sao chép',
   chartLabel: 'Biểu đồ',
   errors: Object.freeze({
-    EMPTY_FILE: 'Tệp rỗng (0 byte). Vui lòng chọn tệp Excel hợp lệ.',
+    EMPTY_FILE: 'Tệp rỗng (0 byte). Chọn tệp Excel hợp lệ.',
     CORRUPT_ZIP: 'Tệp bảng tính bị hỏng hoặc bị cắt cụt.',
-    ENCRYPTED_FILE: 'Tệp đang được bảo vệ bằng mật khẩu. Hãy gỡ mật khẩu trước khi xem.',
+    ENCRYPTED_FILE: 'Tệp đang được bảo vệ bằng mật khẩu. Gỡ mật khẩu trước khi xem.',
     UNSUPPORTED_FORMAT: 'Định dạng tệp không được hỗ trợ. Chỉ hỗ trợ tệp Excel (.xlsx, .xls).',
     BUDGET_EXCEEDED:
       'Tệp vượt quá giới hạn dung lượng an toàn (tối đa 128 MiB tệp gốc / 1.536 MiB dữ liệu giải nén). Tách bảng tính thành các tệp nhỏ hơn hoặc xóa bớt trang tính/dòng trống, sau đó mở lại.',
     WASM_LOAD_FAILED: 'Không thể khởi tạo mô-đun WebAssembly.',
-    WASM_TRAPPED: 'Lỗi xử lý tệp bảng tính. Bộ máy đã được khôi phục, bạn có thể mở tệp khác.',
+    WASM_TRAPPED: 'Lỗi xử lý tệp bảng tính. Bộ máy đã được khôi phục, mở lại tệp khác để tiếp tục.',
     FETCH_FAILED: 'Không thể tải tệp từ đường dẫn được cung cấp.',
     XLS_CONVERSION_FAILED: 'Không thể chuyển đổi tệp Excel cổ điển (.xls).',
-    COPY_FAILED: 'Không thể sao chép vào bảng tạm. Hãy thử bấm Ctrl+C.',
+    COPY_FAILED: 'Không thể sao chép vào bảng tạm. Thử bấm Ctrl+C.',
     INVALID_SOURCE: 'Nguồn dữ liệu đầu vào không hợp lệ.',
   }),
 });

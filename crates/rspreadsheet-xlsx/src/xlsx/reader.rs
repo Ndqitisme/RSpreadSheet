@@ -17,7 +17,8 @@ use rspreadsheet_model::{
     DataValidationRule, DefinedName, DxfStyle, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, FilterCondition,
     FormulaId, Hyperlink, IconSetKind, MergedRegion, PageOrder, PageOrientation, PaperSize,
     RichTextRun, RowId, RuleId, SheetId, SheetStore, SheetVisibility, SortOrder, SortSpec,
-    StableRange, StringId, StyleId, TextOperator, TimePeriod, ValidationErrorStyle, VisualRect,
+    StableRange, StringId, StyleId, TableColumnDef, TableDef, TableStyleInfo, TextOperator,
+    TimePeriod, TotalsRowFunction, ValidationErrorStyle, VisualRect,
     Workbook, col_letters_to_index, parse_a1_cell, unquote_sheet_name, validate_sheet_name,
 };
 
@@ -572,6 +573,7 @@ pub fn read_xlsx_bytes(
             &stylesheet.palette,
             &mut wb,
             sid,
+            opts.effective_max_total_axis_slots(),
             &mut buffered_cache,
             &mut budget,
             &mut regenerated_keys_lower,
@@ -589,6 +591,7 @@ pub fn read_xlsx_bytes(
         parsed_wb.defined_names,
         &wb_decl_idx_to_sheet_id,
         &regenerated_keys_lower,
+        opts.effective_max_total_axis_slots(),
         &mut buffered_cache,
         &mut budget,
         &all_formulas,
@@ -596,6 +599,45 @@ pub fn read_xlsx_bytes(
     )?;
 
     Ok((wb, all_formulas))
+}
+
+/// Ensures `sheet_id` has at least `(min_rows, min_cols)` materialized while enforcing a
+/// workbook-wide ceiling (`max_total_slots`) across all worksheets BEFORE allocating.
+/// Fast-paths in O(1) when the target dimensions are already materialized.
+pub(crate) fn ensure_grid_size_budgeted(
+    wb: &mut Workbook,
+    sheet_id: SheetId,
+    min_rows: u32,
+    min_cols: u32,
+    max_total_slots: u64,
+) -> Result<(), IoError> {
+    let Some(cur_sh) = wb.sheet(sheet_id) else {
+        return Err(IoError::InvalidSpreadsheetStructure(format!(
+            "missing worksheet {sheet_id:?}"
+        )));
+    };
+    let cur_rows = cur_sh.rows.len();
+    let cur_cols = cur_sh.cols.len();
+    if min_rows <= cur_rows && min_cols <= cur_cols {
+        return Ok(());
+    }
+    let target_rows = cur_rows.max(min_rows);
+    let target_cols = cur_cols.max(min_cols);
+    let added = u64::from(target_rows - cur_rows).saturating_add(u64::from(target_cols - cur_cols));
+    let existing_total: u64 = wb
+        .sheets
+        .iter()
+        .map(|s| u64::from(s.rows.len()).saturating_add(u64::from(s.cols.len())))
+        .fold(0u64, u64::saturating_add);
+    let projected = existing_total.saturating_add(added);
+    if projected > max_total_slots {
+        return Err(IoError::Model(format!(
+            "workbook axis allocation budget exceeded ({projected} slots requested, limit {max_total_slots})"
+        )));
+    }
+    let sh = sheet_mut_or_err(wb, sheet_id)?;
+    sh.ensure_grid_size(target_rows, target_cols)
+        .map_err(|e| IoError::Model(e.to_string()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -606,6 +648,7 @@ fn load_sheet_comments_and_drawings<B: AsRef<[u8]>>(
     palette: &ColorPalette,
     wb: &mut Workbook,
     sid: SheetId,
+    max_total_axis_slots: u64,
     buffered_cache: &mut HashMap<String, Vec<u8>>,
     budget: &mut DecompressionBudget,
     regenerated_keys_lower: &mut HashSet<String>,
@@ -652,8 +695,15 @@ fn load_sheet_comments_and_drawings<B: AsRef<[u8]>>(
                 .map(|(_, v)| v.as_slice())
         })
     })?;
-    if let Some(sheet) = wb.sheet_mut(sid) {
-        for ((row, col), comment) in comments {
+    for ((row, col), comment) in comments {
+        ensure_grid_size_budgeted(
+            wb,
+            sid,
+            row.saturating_add(1),
+            col.saturating_add(1),
+            max_total_axis_slots,
+        )?;
+        if let Some(sheet) = wb.sheet_mut(sid) {
             let (rid, cid) = sheet
                 .ensure_cell_ids(row, col)
                 .map_err(|e| IoError::Model(e.to_string()))?;
@@ -791,6 +841,7 @@ fn load_sheet_comments_and_drawings<B: AsRef<[u8]>>(
             sid,
             next_drawing_id,
             &mut next_z_order,
+            max_total_axis_slots,
             &mut loader,
         )?;
     }
@@ -812,12 +863,44 @@ fn load_sheet_comments_and_drawings<B: AsRef<[u8]>>(
         let Some(txml) = read_part(&canon_tpath, buffered_cache, budget)? else {
             continue;
         };
-        if let Some(anchor) = parse_preserved_table_anchor(&canon_tpath, &r.id, &txml, wb, sid)? {
+        if let Some(anchor) = parse_preserved_table_anchor(
+            &canon_tpath,
+            &r.id,
+            &txml,
+            wb,
+            sid,
+            max_total_axis_slots,
+        )? {
             preserved_tables.push(anchor);
         }
     }
 
     Ok(())
+}
+
+struct RawTableCol {
+    id: u32,
+    name: String,
+    calculated_column_formula: Option<String>,
+    totals_row_label: Option<String>,
+    totals_row_function: Option<TotalsRowFunction>,
+    totals_row_formula: Option<String>,
+}
+
+fn parse_totals_row_function(raw: &str) -> Option<TotalsRowFunction> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "none" => Some(TotalsRowFunction::None),
+        "sum" => Some(TotalsRowFunction::Sum),
+        "average" => Some(TotalsRowFunction::Average),
+        "count" => Some(TotalsRowFunction::Count),
+        "countnums" => Some(TotalsRowFunction::CountNums),
+        "min" => Some(TotalsRowFunction::Min),
+        "max" => Some(TotalsRowFunction::Max),
+        "stddev" => Some(TotalsRowFunction::StdDev),
+        "var" => Some(TotalsRowFunction::Var),
+        "custom" => Some(TotalsRowFunction::Custom),
+        _ => None,
+    }
 }
 
 fn parse_preserved_table_anchor(
@@ -826,14 +909,22 @@ fn parse_preserved_table_anchor(
     table_xml: &[u8],
     wb: &mut Workbook,
     sheet_id: SheetId,
+    max_total_axis_slots: u64,
 ) -> Result<Option<PreservedTableAnchor>, IoError> {
     let mut reader = Reader::from_reader(table_xml);
     reader.config_mut().trim_text(false);
     let mut buf = Vec::new();
     let mut initial_ref: Option<VisualRect> = None;
     let mut initial_autofilter_ref: Option<VisualRect> = None;
+    let mut table_id: u32 = 1;
+    let mut table_name = String::new();
+    let mut table_display_name = String::new();
     let mut header_row_count: u32 = 1;
     let mut totals_row_count: u32 = 0;
+    let mut raw_cols: Vec<RawTableCol> = Vec::new();
+    let mut in_table_columns = false;
+    let mut active_col: Option<RawTableCol> = None;
+    let mut style_info = TableStyleInfo::default();
 
     loop {
         buf.clear();
@@ -841,8 +932,19 @@ fn parse_preserved_table_anchor(
             .read_event_into(&mut buf)
             .map_err(|e| IoError::Xml(e.to_string()))?
         {
-            Event::Start(e) | Event::Empty(e) => match e.local_name().as_ref() {
+            Event::Start(e) => match e.local_name().as_ref() {
                 "table" if initial_ref.is_none() => {
+                    if let Some(id_str) = attr_local(&e, "id")? {
+                        if let Ok(n) = id_str.trim().parse::<u32>() {
+                            table_id = n;
+                        }
+                    }
+                    if let Some(nm) = attr_local(&e, "name")? {
+                        table_name = nm;
+                    }
+                    if let Some(dn) = attr_local(&e, "displayName")? {
+                        table_display_name = dn;
+                    }
                     if let Some(r_str) = attr_local(&e, "ref")? {
                         initial_ref = parse_a1_range_or_cell(&r_str);
                     }
@@ -862,7 +964,143 @@ fn parse_preserved_table_anchor(
                         initial_autofilter_ref = parse_a1_range_or_cell(&af_str);
                     }
                 }
-                "tableColumns" => break,
+                "tableColumns" => {
+                    in_table_columns = true;
+                }
+                "tableColumn" if in_table_columns => {
+                    let col_id = attr_local(&e, "id")?
+                        .and_then(|s| s.trim().parse::<u32>().ok())
+                        .unwrap_or_else(|| (raw_cols.len() as u32).saturating_add(1));
+                    let col_name = attr_local(&e, "name")?.unwrap_or_default();
+                    let totals_row_label = attr_local(&e, "totalsRowLabel")?;
+                    let totals_row_function = attr_local(&e, "totalsRowFunction")?
+                        .as_deref()
+                        .and_then(parse_totals_row_function);
+                    active_col = Some(RawTableCol {
+                        id: col_id,
+                        name: col_name,
+                        calculated_column_formula: None,
+                        totals_row_label,
+                        totals_row_function,
+                        totals_row_formula: None,
+                    });
+                }
+                "calculatedColumnFormula" => {
+                    if let Some(ref mut col) = active_col {
+                        let txt = read_element_text(&mut reader, &e)?;
+                        if !txt.trim().is_empty() {
+                            col.calculated_column_formula = Some(txt);
+                        }
+                    }
+                }
+                "totalsRowFormula" => {
+                    if let Some(ref mut col) = active_col {
+                        let txt = read_element_text(&mut reader, &e)?;
+                        if !txt.trim().is_empty() {
+                            col.totals_row_formula = Some(txt);
+                        }
+                    }
+                }
+                "tableStyleInfo" => {
+                    style_info = TableStyleInfo {
+                        style_name: attr_local(&e, "name")?.filter(|s| !s.is_empty()),
+                        show_first_column: attr_local(&e, "showFirstColumn")?
+                            .as_deref()
+                            .is_some_and(parse_xml_bool),
+                        show_last_column: attr_local(&e, "showLastColumn")?
+                            .as_deref()
+                            .is_some_and(parse_xml_bool),
+                        show_row_stripes: attr_local(&e, "showRowStripes")?
+                            .as_deref()
+                            .is_some_and(parse_xml_bool),
+                        show_column_stripes: attr_local(&e, "showColumnStripes")?
+                            .as_deref()
+                            .is_some_and(parse_xml_bool),
+                    };
+                }
+                _ => {}
+            },
+            Event::Empty(e) => match e.local_name().as_ref() {
+                "table" if initial_ref.is_none() => {
+                    if let Some(id_str) = attr_local(&e, "id")? {
+                        if let Ok(n) = id_str.trim().parse::<u32>() {
+                            table_id = n;
+                        }
+                    }
+                    if let Some(nm) = attr_local(&e, "name")? {
+                        table_name = nm;
+                    }
+                    if let Some(dn) = attr_local(&e, "displayName")? {
+                        table_display_name = dn;
+                    }
+                    if let Some(r_str) = attr_local(&e, "ref")? {
+                        initial_ref = parse_a1_range_or_cell(&r_str);
+                    }
+                    if let Some(h_str) = attr_local(&e, "headerRowCount")? {
+                        if let Ok(n) = h_str.trim().parse::<u32>() {
+                            header_row_count = n;
+                        }
+                    }
+                    if let Some(t_str) = attr_local(&e, "totalsRowCount")? {
+                        if let Ok(n) = t_str.trim().parse::<u32>() {
+                            totals_row_count = n;
+                        }
+                    }
+                }
+                "autoFilter" if initial_autofilter_ref.is_none() => {
+                    if let Some(af_str) = attr_local(&e, "ref")? {
+                        initial_autofilter_ref = parse_a1_range_or_cell(&af_str);
+                    }
+                }
+                "tableColumn" if in_table_columns => {
+                    let col_id = attr_local(&e, "id")?
+                        .and_then(|s| s.trim().parse::<u32>().ok())
+                        .unwrap_or_else(|| (raw_cols.len() as u32).saturating_add(1));
+                    let col_name = attr_local(&e, "name")?.unwrap_or_default();
+                    let totals_row_label = attr_local(&e, "totalsRowLabel")?;
+                    let totals_row_function = attr_local(&e, "totalsRowFunction")?
+                        .as_deref()
+                        .and_then(parse_totals_row_function);
+                    raw_cols.push(RawTableCol {
+                        id: col_id,
+                        name: col_name,
+                        calculated_column_formula: None,
+                        totals_row_label,
+                        totals_row_function,
+                        totals_row_formula: None,
+                    });
+                }
+                "tableStyleInfo" => {
+                    style_info = TableStyleInfo {
+                        style_name: attr_local(&e, "name")?.filter(|s| !s.is_empty()),
+                        show_first_column: attr_local(&e, "showFirstColumn")?
+                            .as_deref()
+                            .is_some_and(parse_xml_bool),
+                        show_last_column: attr_local(&e, "showLastColumn")?
+                            .as_deref()
+                            .is_some_and(parse_xml_bool),
+                        show_row_stripes: attr_local(&e, "showRowStripes")?
+                            .as_deref()
+                            .is_some_and(parse_xml_bool),
+                        show_column_stripes: attr_local(&e, "showColumnStripes")?
+                            .as_deref()
+                            .is_some_and(parse_xml_bool),
+                    };
+                }
+                _ => {}
+            },
+            Event::End(e) => match e.local_name().as_ref() {
+                "tableColumn" => {
+                    if let Some(col) = active_col.take() {
+                        raw_cols.push(col);
+                    }
+                }
+                "tableColumns" => {
+                    if let Some(col) = active_col.take() {
+                        raw_cols.push(col);
+                    }
+                    in_table_columns = false;
+                }
                 _ => {}
             },
             Event::Eof => break,
@@ -876,15 +1114,16 @@ fn parse_preserved_table_anchor(
     if rect.bottom_row >= EXCEL_MAX_ROWS || rect.right_col >= EXCEL_MAX_COLS {
         return Ok(None);
     }
+    ensure_grid_size_budgeted(
+        wb,
+        sheet_id,
+        rect.bottom_row + 1,
+        rect.right_col + 1,
+        max_total_axis_slots,
+    )?;
     let Some(sheet) = wb.sheet_mut(sheet_id) else {
         return Ok(None);
     };
-    sheet
-        .ensure_grid_size(
-            sheet.rows.len().max(rect.bottom_row + 1),
-            sheet.cols.len().max(rect.right_col + 1),
-        )
-        .map_err(|e| IoError::Model(e.to_string()))?;
 
     let (Some(start_row_id), Some(end_row_id), Some(start_col_id), Some(end_col_id)) = (
         sheet.rows.id_at(rect.top_row),
@@ -894,6 +1133,75 @@ fn parse_preserved_table_anchor(
     ) else {
         return Ok(None);
     };
+
+    if table_name.is_empty() {
+        table_name = if !table_display_name.is_empty() {
+            table_display_name.clone()
+        } else {
+            format!("Table{table_id}")
+        };
+    }
+    if table_display_name.is_empty() {
+        table_display_name = table_name.clone();
+    }
+
+    let span_cols = rect.col_span() as usize;
+    let mut columns = Vec::with_capacity(raw_cols.len().max(span_cols));
+    for (idx, raw) in raw_cols.into_iter().enumerate() {
+        let vc = rect.left_col.saturating_add(idx as u32);
+        if vc > rect.right_col {
+            break;
+        }
+        if let Some(cid) = sheet.cols.id_at(vc) {
+            columns.push(TableColumnDef {
+                id: raw.id,
+                col: cid,
+                name: raw.name,
+                calculated_column_formula: raw.calculated_column_formula,
+                totals_row_label: raw.totals_row_label,
+                totals_row_function: raw.totals_row_function,
+                totals_row_formula: raw.totals_row_formula,
+            });
+        }
+    }
+
+    let auto_filter = initial_autofilter_ref.and_then(|af| {
+        if af.bottom_row >= EXCEL_MAX_ROWS || af.right_col >= EXCEL_MAX_COLS {
+            return None;
+        }
+        Some(AutoFilterState {
+            range: StableRange {
+                start_row: sheet.rows.id_at(af.top_row)?,
+                start_col: sheet.cols.id_at(af.left_col)?,
+                end_row: sheet.rows.id_at(af.bottom_row)?,
+                end_col: sheet.cols.id_at(af.right_col)?,
+            },
+            column_filters: Vec::new(),
+            sort_specs: Vec::new(),
+        })
+    });
+
+    if !sheet.tables.iter().any(|existing| {
+        existing.id == table_id
+            && existing.name.eq_ignore_ascii_case(&table_name)
+    }) {
+        sheet.tables.push(TableDef {
+            id: table_id,
+            name: table_name,
+            display_name: table_display_name,
+            range: StableRange {
+                start_row: start_row_id,
+                start_col: start_col_id,
+                end_row: end_row_id,
+                end_col: end_col_id,
+            },
+            header_row_count,
+            totals_row_count,
+            columns,
+            style_info,
+            auto_filter,
+        });
+    }
 
     Ok(Some(PreservedTableAnchor {
         sheet_id,
@@ -918,6 +1226,7 @@ fn finalize_workbook_after_sheets<B: AsRef<[u8]>>(
     defined_names: Vec<RawDefinedName>,
     wb_decl_idx_to_sheet_id: &[Option<SheetId>],
     regenerated_keys_lower: &HashSet<String>,
+    max_total_axis_slots: u64,
     buffered_cache: &mut HashMap<String, Vec<u8>>,
     budget: &mut DecompressionBudget,
     all_formulas: &[DeferredFormula],
@@ -949,13 +1258,13 @@ fn finalize_workbook_after_sheets<B: AsRef<[u8]>>(
         };
         if raw_dn.name.eq_ignore_ascii_case("_xlnm.Print_Area") {
             if let Some(sid) = scope {
-                if apply_print_area_defined_name(wb, sid, &raw_dn.formula) {
+                if apply_print_area_defined_name(wb, sid, &raw_dn.formula, max_total_axis_slots) {
                     continue;
                 }
             }
         } else if raw_dn.name.eq_ignore_ascii_case("_xlnm.Print_Titles") {
             if let Some(sid) = scope {
-                if apply_print_titles_defined_name(wb, sid, &raw_dn.formula) {
+                if apply_print_titles_defined_name(wb, sid, &raw_dn.formula, max_total_axis_slots) {
                     continue;
                 }
             }
@@ -1029,6 +1338,7 @@ fn finalize_workbook_after_sheets<B: AsRef<[u8]>>(
         INTERNAL_ROUNDTRIP_SIDECAR_PATH.to_string(),
         Arc::from(sidecar_bytes),
     );
+    super::external_links::validate_external_link_axis_budget(wb, max_total_axis_slots)?;
     Ok(())
 }
 
@@ -1610,6 +1920,7 @@ impl XlsxStreamLoader {
                                         st.next_auto_row,
                                         wb,
                                         st.sheet_id,
+                                        self.opts.effective_max_total_axis_slots(),
                                     )?;
                                     st.next_auto_row = v_row.saturating_add(1);
                                     st.scratch.row_cells.clear();
@@ -1645,6 +1956,7 @@ impl XlsxStreamLoader {
                                         st.next_auto_row,
                                         wb,
                                         st.sheet_id,
+                                        self.opts.effective_max_total_axis_slots(),
                                     )?;
                                     st.next_auto_row = v_row.saturating_add(1);
                                     remaining = remaining.saturating_sub(1);
@@ -1684,7 +1996,12 @@ impl XlsxStreamLoader {
                                         apply_sheet_format_pr(&e, wb, st.sheet_id)?;
                                         skip_element(&mut st.reader, &e)?;
                                     }
-                                    "cols" => parse_cols_section(&mut st.reader, wb, st.sheet_id)?,
+                                    "cols" => parse_cols_section(
+                                        &mut st.reader,
+                                        wb,
+                                        st.sheet_id,
+                                        self.opts.effective_max_total_axis_slots(),
+                                    )?,
                                     "sheetData" => {
                                         st.in_sheet_data = true;
                                         st.next_auto_row = 0;
@@ -1699,10 +2016,14 @@ impl XlsxStreamLoader {
                                         wb,
                                         st.sheet_id,
                                         &self.stylesheet.dxfs,
+                                        self.opts.effective_max_total_axis_slots(),
                                     )?,
-                                    "dataValidations" => {
-                                        parse_data_validations_section(&mut st.reader, wb, st.sheet_id)?
-                                    }
+                                    "dataValidations" => parse_data_validations_section(
+                                        &mut st.reader,
+                                        wb,
+                                        st.sheet_id,
+                                        self.opts.effective_max_total_axis_slots(),
+                                    )?,
                                     "conditionalFormatting" => {
                                         parse_conditional_formatting_section(
                                             &mut st.reader,
@@ -1710,6 +2031,7 @@ impl XlsxStreamLoader {
                                             wb,
                                             st.sheet_id,
                                             &self.stylesheet,
+                                            self.opts.effective_max_total_axis_slots(),
                                         )?
                                     }
                                     "hyperlinks" => {
@@ -1723,6 +2045,7 @@ impl XlsxStreamLoader {
                                             wb,
                                             st.sheet_id,
                                             &h_ref,
+                                            self.opts.effective_max_total_axis_slots(),
                                         )?;
                                     }
                                     "printOptions" => {
@@ -1800,7 +2123,12 @@ impl XlsxStreamLoader {
                                             false,
                                             &st.root_xmlns,
                                         )?;
-                                        let raw = take_ext_data_validations(raw, wb, st.sheet_id)?;
+                                        let raw = take_ext_data_validations(
+                                            raw,
+                                            wb,
+                                            st.sheet_id,
+                                            self.opts.effective_max_total_axis_slots(),
+                                        )?;
                                         sheet_mut_or_err(wb, st.sheet_id)?.raw_ext_lst = raw;
                                     }
                                     _ => skip_element(&mut st.reader, &e)?,
@@ -1823,7 +2151,12 @@ impl XlsxStreamLoader {
                                             );
                                         }
                                     }
-                                    "autoFilter" => apply_empty_auto_filter(&e, wb, st.sheet_id)?,
+                                    "autoFilter" => apply_empty_auto_filter(
+                                        &e,
+                                        wb,
+                                        st.sheet_id,
+                                        self.opts.effective_max_total_axis_slots(),
+                                    )?,
                                     "printOptions" => apply_print_options(&e, wb, st.sheet_id)?,
                                     "pageMargins" => apply_page_margins(&e, wb, st.sheet_id)?,
                                     "pageSetup" => apply_page_setup_tag(&e, wb, st.sheet_id)?,
@@ -1870,7 +2203,7 @@ impl XlsxStreamLoader {
                                 st_owned.raw_merge_refs,
                                 st_owned.raw_row_breaks,
                                 st_owned.raw_col_breaks,
-                            );
+                            )?;
                             load_sheet_comments_and_drawings(
                                 &self.pkg,
                                 &st_owned.target_path,
@@ -1878,6 +2211,7 @@ impl XlsxStreamLoader {
                                 &self.stylesheet.palette,
                                 wb,
                                 st_owned.sheet_id,
+                                self.opts.effective_max_total_axis_slots(),
                                 &mut self.buffered_cache,
                                 &mut self.budget,
                                 &mut self.regenerated_keys_lower,
@@ -1906,6 +2240,7 @@ impl XlsxStreamLoader {
                         defined_names,
                         &self.wb_decl_idx_to_sheet_id,
                         &self.regenerated_keys_lower,
+                        self.opts.effective_max_total_axis_slots(),
                         &mut self.buffered_cache,
                         &mut self.budget,
                         &self.all_formulas,
@@ -2488,7 +2823,12 @@ fn parse_worksheet_xml_reader<R: BufRead>(
                     apply_sheet_format_pr(&e, wb, sheet_id)?;
                     skip_element(&mut reader, &e)?;
                 }
-                "cols" => parse_cols_section(&mut reader, wb, sheet_id)?,
+                "cols" => parse_cols_section(
+                    &mut reader,
+                    wb,
+                    sheet_id,
+                    opts.effective_max_total_axis_slots(),
+                )?,
                 "sheetData" => parse_sheet_data_section(
                     &mut reader,
                     wb,
@@ -2504,20 +2844,35 @@ fn parse_worksheet_xml_reader<R: BufRead>(
                     preserved_cell_meta,
                 )?,
                 "mergeCells" => parse_merge_cells_section(&mut reader, &mut raw_merge_refs)?,
-                "autoFilter" => {
-                    parse_auto_filter_section(&mut reader, &e, wb, sheet_id, &stylesheet.dxfs)?
-                }
-                "dataValidations" => parse_data_validations_section(&mut reader, wb, sheet_id)?,
+                "autoFilter" => parse_auto_filter_section(
+                    &mut reader,
+                    &e,
+                    wb,
+                    sheet_id,
+                    &stylesheet.dxfs,
+                    opts.effective_max_total_axis_slots(),
+                )?,
+                "dataValidations" => parse_data_validations_section(
+                    &mut reader,
+                    wb,
+                    sheet_id,
+                    opts.effective_max_total_axis_slots(),
+                )?,
                 "conditionalFormatting" => parse_conditional_formatting_section(
                     &mut reader,
                     &e,
                     wb,
                     sheet_id,
                     stylesheet,
+                    opts.effective_max_total_axis_slots(),
                 )?,
-                "hyperlinks" => {
-                    parse_hyperlinks_section(&mut reader, wb, sheet_id, &hyperlink_targets)?
-                }
+                "hyperlinks" => parse_hyperlinks_section(
+                    &mut reader,
+                    wb,
+                    sheet_id,
+                    &hyperlink_targets,
+                    opts.effective_max_total_axis_slots(),
+                )?,
                 "printOptions" => {
                     apply_print_options(&e, wb, sheet_id)?;
                     skip_element(&mut reader, &e)?;
@@ -2561,7 +2916,12 @@ fn parse_worksheet_xml_reader<R: BufRead>(
                 }
                 "extLst" => {
                     let raw = capture_raw_element_with_ns(&mut reader, &e, false, &root_xmlns)?;
-                    let raw = take_ext_data_validations(raw, wb, sheet_id)?;
+                    let raw = take_ext_data_validations(
+                        raw,
+                        wb,
+                        sheet_id,
+                        opts.effective_max_total_axis_slots(),
+                    )?;
                     sheet_mut_or_err(wb, sheet_id)?.raw_ext_lst = raw;
                 }
                 _ => skip_element(&mut reader, &e)?,
@@ -2575,7 +2935,12 @@ fn parse_worksheet_xml_reader<R: BufRead>(
                         record_sheet_protection(sheet_protections, sheet_id, xml_str);
                     }
                 }
-                "autoFilter" => apply_empty_auto_filter(&e, wb, sheet_id)?,
+                "autoFilter" => apply_empty_auto_filter(
+                    &e,
+                    wb,
+                    sheet_id,
+                    opts.effective_max_total_axis_slots(),
+                )?,
                 "printOptions" => apply_print_options(&e, wb, sheet_id)?,
                 "pageMargins" => apply_page_margins(&e, wb, sheet_id)?,
                 "pageSetup" => apply_page_setup_tag(&e, wb, sheet_id)?,
@@ -2601,7 +2966,7 @@ fn parse_worksheet_xml_reader<R: BufRead>(
         raw_merge_refs,
         raw_row_breaks,
         raw_col_breaks,
-    );
+    )?;
 
     Ok(())
 }
@@ -2618,7 +2983,7 @@ fn finalize_worksheet_post_xml(
     raw_merge_refs: Vec<VisualRect>,
     raw_row_breaks: Vec<u32>,
     raw_col_breaks: Vec<u32>,
-) {
+) -> Result<(), IoError> {
     // Resolve all deferred shared-formula slaves AFTER scanning the entire `<sheetData>`!
     // Per ReoGrid `NOTICE.md` (2026-12-02): works seamlessly even when a slave cell appeared
     // BEFORE its master cell in XML, and never panics or overwrites cached `<v>` if the master
@@ -2654,15 +3019,18 @@ fn finalize_worksheet_post_xml(
         });
     }
 
-    // Apply merged regions & manual page breaks.
-    if let Some(sh) = wb.sheet_mut(sheet_id) {
-        for rect in raw_merge_refs {
-            if rect.bottom_row < EXCEL_MAX_ROWS
-                && rect.right_col < EXCEL_MAX_COLS
-                && sh
-                    .ensure_grid_size(rect.bottom_row + 1, rect.right_col + 1)
-                    .is_ok()
-            {
+    // Apply merged regions & manual page breaks under the workbook axis-slot budget.
+    let max_slots = opts.effective_max_total_axis_slots();
+    for rect in raw_merge_refs {
+        if rect.bottom_row < EXCEL_MAX_ROWS && rect.right_col < EXCEL_MAX_COLS {
+            ensure_grid_size_budgeted(
+                wb,
+                sheet_id,
+                rect.bottom_row + 1,
+                rect.right_col + 1,
+                max_slots,
+            )?;
+            if let Some(sh) = wb.sheet_mut(sheet_id) {
                 if let (Some(tr), Some(lc), Some(br), Some(rc)) = (
                     sh.rows.id_at(rect.top_row),
                     sh.cols.id_at(rect.left_col),
@@ -2673,9 +3041,12 @@ fn finalize_worksheet_post_xml(
                 }
             }
         }
+    }
 
-        for r_break in raw_row_breaks {
-            if r_break < EXCEL_MAX_ROWS && sh.rows.try_ensure_len(r_break + 1).is_ok() {
+    for r_break in raw_row_breaks {
+        if r_break < EXCEL_MAX_ROWS {
+            ensure_grid_size_budgeted(wb, sheet_id, r_break + 1, 0, max_slots)?;
+            if let Some(sh) = wb.sheet_mut(sheet_id) {
                 if let Some(rid) = sh.rows.id_at(r_break) {
                     if !sh.page_setup.manual_row_breaks.contains(&rid) {
                         sh.page_setup.manual_row_breaks.push(rid);
@@ -2683,9 +3054,12 @@ fn finalize_worksheet_post_xml(
                 }
             }
         }
+    }
 
-        for c_break in raw_col_breaks {
-            if c_break < EXCEL_MAX_COLS && sh.cols.try_ensure_len(c_break + 1).is_ok() {
+    for c_break in raw_col_breaks {
+        if c_break < EXCEL_MAX_COLS {
+            ensure_grid_size_budgeted(wb, sheet_id, 0, c_break + 1, max_slots)?;
+            if let Some(sh) = wb.sheet_mut(sheet_id) {
                 if let Some(cid) = sh.cols.id_at(c_break) {
                     if !sh.page_setup.manual_col_breaks.contains(&cid) {
                         sh.page_setup.manual_col_breaks.push(cid);
@@ -2694,6 +3068,8 @@ fn finalize_worksheet_post_xml(
             }
         }
     }
+
+    Ok(())
 }
 
 fn record_sheet_protection(
@@ -3045,6 +3421,7 @@ fn parse_cols_section<R: BufRead>(
     reader: &mut Reader<R>,
     wb: &mut Workbook,
     sheet_id: SheetId,
+    max_total_axis_slots: u64,
 ) -> Result<(), IoError> {
     let mut buf = Vec::new();
     loop {
@@ -3054,11 +3431,11 @@ fn parse_cols_section<R: BufRead>(
             .map_err(|e| IoError::Xml(e.to_string()))?
         {
             Event::Start(e) if e.local_name().as_ref() == "col" => {
-                apply_col_tag(&e, wb, sheet_id)?;
+                apply_col_tag(&e, wb, sheet_id, max_total_axis_slots)?;
                 skip_element(reader, &e)?;
             }
             Event::Empty(e) if e.local_name().as_ref() == "col" => {
-                apply_col_tag(&e, wb, sheet_id)?;
+                apply_col_tag(&e, wb, sheet_id, max_total_axis_slots)?;
             }
             Event::End(e) if e.local_name().as_ref() == "cols" => break,
             Event::Eof => break,
@@ -3068,7 +3445,12 @@ fn parse_cols_section<R: BufRead>(
     Ok(())
 }
 
-fn apply_col_tag(e: &BytesStart<'_>, wb: &mut Workbook, sheet_id: SheetId) -> Result<(), IoError> {
+fn apply_col_tag(
+    e: &BytesStart<'_>,
+    wb: &mut Workbook,
+    sheet_id: SheetId,
+    max_total_axis_slots: u64,
+) -> Result<(), IoError> {
     let Some(min_1b) = attr_local(e, "min")?.and_then(|s| s.trim().parse::<u32>().ok()) else {
         return Ok(());
     };
@@ -3104,6 +3486,7 @@ fn apply_col_tag(e: &BytesStart<'_>, wb: &mut Workbook, sheet_id: SheetId) -> Re
         return Ok(());
     }
 
+    ensure_grid_size_budgeted(wb, sheet_id, 0, end_col + 1, max_total_axis_slots)?;
     let sh = sheet_mut_or_err(wb, sheet_id)?;
     let default_px = sh.cols.default_size_px();
     let size_px = width_opt
@@ -3113,10 +3496,6 @@ fn apply_col_tag(e: &BytesStart<'_>, wb: &mut Workbook, sheet_id: SheetId) -> Re
         } else {
             DEFAULT_COL_WIDTH_PX
         });
-
-    sh.cols
-        .try_ensure_len(end_col + 1)
-        .map_err(|err| IoError::Model(err.to_string()))?;
     let metric = AxisMetric {
         size_px,
         explicitly_sized,
@@ -3299,7 +3678,13 @@ fn parse_sheet_data_section<R: BufRead>(
             .map_err(|e| IoError::Xml(e.to_string()))?
         {
             Event::Start(e) if e.local_name().as_ref() == "row" => {
-                let v_row = parse_row_start_and_metrics(&e, next_auto_row, wb, sheet_id)?;
+                let v_row = parse_row_start_and_metrics(
+                    &e,
+                    next_auto_row,
+                    wb,
+                    sheet_id,
+                    opts.effective_max_total_axis_slots(),
+                )?;
                 next_auto_row = v_row.saturating_add(1);
 
                 scratch.row_cells.clear();
@@ -3330,7 +3715,13 @@ fn parse_sheet_data_section<R: BufRead>(
                 )?;
             }
             Event::Empty(e) if e.local_name().as_ref() == "row" => {
-                let v_row = parse_row_start_and_metrics(&e, next_auto_row, wb, sheet_id)?;
+                let v_row = parse_row_start_and_metrics(
+                    &e,
+                    next_auto_row,
+                    wb,
+                    sheet_id,
+                    opts.effective_max_total_axis_slots(),
+                )?;
                 next_auto_row = v_row.saturating_add(1);
             }
             Event::End(e) if e.local_name().as_ref() == "sheetData" => break,
@@ -3348,6 +3739,7 @@ fn parse_row_start_and_metrics(
     fallback: u32,
     wb: &mut Workbook,
     sheet_id: SheetId,
+    max_total_axis_slots: u64,
 ) -> Result<u32, IoError> {
     let mut r_opt: Option<u32> = None;
     let mut ht_opt: Option<f64> = None;
@@ -3413,10 +3805,8 @@ fn parse_row_start_and_metrics(
 
     let explicitly_sized = custom_height || ht_opt.is_some();
     if explicitly_sized || hidden || outline_level != 0 {
+        ensure_grid_size_budgeted(wb, sheet_id, v_row + 1, 0, max_total_axis_slots)?;
         let sh = sheet_mut_or_err(wb, sheet_id)?;
-        sh.rows
-            .try_ensure_len(v_row + 1)
-            .map_err(|err| IoError::Model(err.to_string()))?;
         let default_px = sh.rows.default_size_px();
         let size_px = ht_opt
             .filter(|&pt| pt.is_finite() && pt > 0.0)
@@ -3891,15 +4281,16 @@ fn commit_worksheet_row(
     let min_col = row_cells.first().map_or(0, |c| c.v_col);
     let max_col = row_cells.last().map_or(0, |c| c.v_col);
 
+    let max_slots = opts.effective_max_total_axis_slots();
+
     // Preserve any non-`XLDAPR` `cm` and/or `vm` attributes (e.g. Excel 365 Rich Data) keyed by
     // stable `(SheetId, RowId, ColId)` even if the row uses the `DenseNumericRow` fast-path!
     if row_cells
         .iter()
         .any(|c| c.non_xldapr_cm.is_some() || c.vm.is_some())
     {
+        ensure_grid_size_budgeted(wb, sheet_id, v_row + 1, max_col + 1, max_slots)?;
         let sh = sheet_mut_or_err(wb, sheet_id)?;
-        sh.ensure_grid_size(v_row + 1, max_col + 1)
-            .map_err(|e| IoError::Model(e.to_string()))?;
         if let Some(rid) = sh.rows.id_at(v_row) {
             for c in row_cells.iter() {
                 if c.non_xldapr_cm.is_some() || c.vm.is_some() {
@@ -3936,9 +4327,8 @@ fn commit_worksheet_row(
 
         // Ensure dense bitmask storage isn't wasted on ultra-wide empty gaps (e.g. col 0 and col 5000).
         if span_len <= row_cells.len().saturating_mul(4) {
+            ensure_grid_size_budgeted(wb, sheet_id, v_row + 1, max_col + 1, max_slots)?;
             let sh = sheet_mut_or_err(wb, sheet_id)?;
-            sh.ensure_grid_size(v_row + 1, max_col + 1)
-                .map_err(|e| IoError::Model(e.to_string()))?;
             let rid = sh
                 .rows
                 .id_at(v_row)
@@ -3970,10 +4360,11 @@ fn commit_worksheet_row(
     }
 
     // General sparse path (mixed values, styles, formulas, rich-text runs).
+    let row_already_existed = wb
+        .sheet(sheet_id)
+        .is_some_and(|sh| v_row < sh.rows.len());
+    ensure_grid_size_budgeted(wb, sheet_id, v_row + 1, max_col + 1, max_slots)?;
     let sh = sheet_mut_or_err(wb, sheet_id)?;
-    let row_already_existed = v_row < sh.rows.len();
-    sh.ensure_grid_size(v_row + 1, max_col + 1)
-        .map_err(|e| IoError::Model(e.to_string()))?;
     let rid = sh
         .rows
         .id_at(v_row)
@@ -4088,9 +4479,20 @@ pub(crate) fn parse_a1_range_or_cell(s: &str) -> Option<VisualRect> {
     }
 }
 
-fn ensure_stable_range(sh: &mut SheetStore, rect: VisualRect) -> Result<StableRange, IoError> {
-    sh.ensure_grid_size(rect.bottom_row + 1, rect.right_col + 1)
-        .map_err(|e| IoError::Model(e.to_string()))?;
+fn ensure_stable_range(
+    wb: &mut Workbook,
+    sheet_id: SheetId,
+    rect: VisualRect,
+    max_total_axis_slots: u64,
+) -> Result<StableRange, IoError> {
+    ensure_grid_size_budgeted(
+        wb,
+        sheet_id,
+        rect.bottom_row + 1,
+        rect.right_col + 1,
+        max_total_axis_slots,
+    )?;
+    let sh = sheet_mut_or_err(wb, sheet_id)?;
     let top = sh
         .rows
         .id_at(rect.top_row)
@@ -4110,15 +4512,28 @@ fn ensure_stable_range(sh: &mut SheetStore, rect: VisualRect) -> Result<StableRa
     Ok(StableRange::new(top, left, bot, right))
 }
 
-fn parse_sqref_ranges(sh: &mut SheetStore, sqref: &str) -> Result<Vec<StableRange>, IoError> {
+fn parse_sqref_ranges(
+    wb: &mut Workbook,
+    sheet_id: SheetId,
+    sqref: &str,
+    max_total_axis_slots: u64,
+) -> Result<Vec<StableRange>, IoError> {
     let mut out = Vec::new();
     for tok in sqref.split_whitespace() {
         if let Some(rect) = parse_a1_range_or_cell(tok) {
             // Rules on whole columns are common; they must not create a million rows.
-            let bottom = if rect.bottom_row == EXCEL_MAX_ROWS - 1 { rect.top_row } else { rect.bottom_row };
-            let right = if rect.right_col == EXCEL_MAX_COLS - 1 { rect.left_col } else { rect.right_col };
-            sh.ensure_grid_size(bottom + 1, right + 1)
-                .map_err(|e| IoError::Model(e.to_string()))?;
+            let bottom = if rect.bottom_row == EXCEL_MAX_ROWS - 1 {
+                rect.top_row
+            } else {
+                rect.bottom_row
+            };
+            let right = if rect.right_col == EXCEL_MAX_COLS - 1 {
+                rect.left_col
+            } else {
+                rect.right_col
+            };
+            ensure_grid_size_budgeted(wb, sheet_id, bottom + 1, right + 1, max_total_axis_slots)?;
+            let sh = sheet_mut_or_err(wb, sheet_id)?;
             out.extend(sh.stable_range(rect));
         }
     }
@@ -4163,11 +4578,12 @@ fn apply_empty_auto_filter(
     e: &BytesStart<'_>,
     wb: &mut Workbook,
     sheet_id: SheetId,
+    max_total_axis_slots: u64,
 ) -> Result<(), IoError> {
     if let Some(r) = attr_local(e, "ref")? {
         if let Some(rect) = parse_a1_range_or_cell(&r) {
+            let range = ensure_stable_range(wb, sheet_id, rect, max_total_axis_slots)?;
             let sh = sheet_mut_or_err(wb, sheet_id)?;
-            let range = ensure_stable_range(sh, rect)?;
             sh.auto_filter = Some(AutoFilterState {
                 range,
                 column_filters: Vec::new(),
@@ -4184,6 +4600,7 @@ fn parse_auto_filter_section<R: BufRead>(
     wb: &mut Workbook,
     sheet_id: SheetId,
     dxfs: &[DxfStyle],
+    max_total_axis_slots: u64,
 ) -> Result<(), IoError> {
     let Some(ref_str) = attr_local(start, "ref")? else {
         return skip_element(reader, start);
@@ -4192,10 +4609,7 @@ fn parse_auto_filter_section<R: BufRead>(
         return skip_element(reader, start);
     };
 
-    let range = {
-        let sh = sheet_mut_or_err(wb, sheet_id)?;
-        ensure_stable_range(sh, rect)?
-    };
+    let range = ensure_stable_range(wb, sheet_id, rect, max_total_axis_slots)?;
 
     let mut column_filters: Vec<ColumnFilter> = Vec::new();
     let mut sort_specs: Vec<SortSpec> = Vec::new();
@@ -4214,9 +4628,14 @@ fn parse_auto_filter_section<R: BufRead>(
                         .unwrap_or(0);
                     let target_vcol = rect.left_col.saturating_add(col_offset);
                     let cid_opt = {
-                        let sh = sheet_mut_or_err(wb, sheet_id)?;
-                        let _ = sh.cols.try_ensure_len(target_vcol + 1);
-                        sh.cols.id_at(target_vcol)
+                        let _ = ensure_grid_size_budgeted(
+                            wb,
+                            sheet_id,
+                            0,
+                            target_vcol.saturating_add(1),
+                            max_total_axis_slots,
+                        );
+                        sheet_mut_or_err(wb, sheet_id)?.cols.id_at(target_vcol)
                     };
                     let kind_opt = parse_filter_column_inner(reader, dxfs)?;
                     if let (Some(cid), Some(kind)) = (cid_opt, kind_opt) {
@@ -4224,7 +4643,13 @@ fn parse_auto_filter_section<R: BufRead>(
                     }
                 }
                 "sortState" => {
-                    parse_sort_state_inner(reader, wb, sheet_id, &mut sort_specs)?;
+                    parse_sort_state_inner(
+                        reader,
+                        wb,
+                        sheet_id,
+                        &mut sort_specs,
+                        max_total_axis_slots,
+                    )?;
                 }
                 _ => skip_element(reader, &e)?,
             },
@@ -4394,6 +4819,7 @@ fn parse_sort_state_inner<R: BufRead>(
     wb: &mut Workbook,
     sheet_id: SheetId,
     sort_specs: &mut Vec<SortSpec>,
+    max_total_axis_slots: u64,
 ) -> Result<(), IoError> {
     let mut buf = Vec::new();
     loop {
@@ -4403,11 +4829,11 @@ fn parse_sort_state_inner<R: BufRead>(
             .map_err(|e| IoError::Xml(e.to_string()))?
         {
             Event::Start(e) if e.local_name().as_ref() == "sortCondition" => {
-                apply_sort_condition(&e, wb, sheet_id, sort_specs)?;
+                apply_sort_condition(&e, wb, sheet_id, sort_specs, max_total_axis_slots)?;
                 skip_element(reader, &e)?;
             }
             Event::Empty(e) if e.local_name().as_ref() == "sortCondition" => {
-                apply_sort_condition(&e, wb, sheet_id, sort_specs)?;
+                apply_sort_condition(&e, wb, sheet_id, sort_specs, max_total_axis_slots)?;
             }
             Event::End(e) if e.local_name().as_ref() == "sortState" => break,
             Event::Eof => break,
@@ -4422,6 +4848,7 @@ fn apply_sort_condition(
     wb: &mut Workbook,
     sheet_id: SheetId,
     sort_specs: &mut Vec<SortSpec>,
+    max_total_axis_slots: u64,
 ) -> Result<(), IoError> {
     let desc = attr_local(e, "descending")?
         .as_deref()
@@ -4429,8 +4856,14 @@ fn apply_sort_condition(
         .unwrap_or(false);
     if let Some(r) = attr_local(e, "ref")? {
         if let Some(rect) = parse_a1_range_or_cell(&r) {
+            let _ = ensure_grid_size_budgeted(
+                wb,
+                sheet_id,
+                0,
+                rect.left_col.saturating_add(1),
+                max_total_axis_slots,
+            );
             let sh = sheet_mut_or_err(wb, sheet_id)?;
-            let _ = sh.cols.try_ensure_len(rect.left_col + 1);
             if let Some(cid) = sh.cols.id_at(rect.left_col) {
                 sort_specs.push(SortSpec {
                     col: cid,
@@ -4450,6 +4883,7 @@ fn parse_data_validations_section<R: BufRead>(
     reader: &mut Reader<R>,
     wb: &mut Workbook,
     sheet_id: SheetId,
+    max_total_axis_slots: u64,
 ) -> Result<(), IoError> {
     let mut buf = Vec::new();
     loop {
@@ -4459,10 +4893,24 @@ fn parse_data_validations_section<R: BufRead>(
             .map_err(|e| IoError::Xml(e.to_string()))?
         {
             Event::Start(e) if e.local_name().as_ref() == "dataValidation" => {
-                parse_single_data_validation(reader, &e, false, wb, sheet_id)?;
+                parse_single_data_validation(
+                    reader,
+                    &e,
+                    false,
+                    wb,
+                    sheet_id,
+                    max_total_axis_slots,
+                )?;
             }
             Event::Empty(e) if e.local_name().as_ref() == "dataValidation" => {
-                parse_single_data_validation(reader, &e, true, wb, sheet_id)?;
+                parse_single_data_validation(
+                    reader,
+                    &e,
+                    true,
+                    wb,
+                    sheet_id,
+                    max_total_axis_slots,
+                )?;
             }
             Event::End(e) if e.local_name().as_ref() == "dataValidations" => break,
             Event::Eof => break,
@@ -4478,6 +4926,7 @@ fn take_ext_data_validations(
     raw: Vec<u8>,
     wb: &mut Workbook,
     sheet_id: SheetId,
+    max_total_axis_slots: u64,
 ) -> Result<Option<Vec<u8>>, IoError> {
     let mut rest = Vec::with_capacity(raw.len());
     let mut kept_from = 0usize;
@@ -4494,7 +4943,7 @@ fn take_ext_data_validations(
         {
             Event::Start(e) if e.local_name().as_ref() == "ext" => ext_start = start,
             Event::Start(e) if e.local_name().as_ref() == "dataValidations" => {
-                parse_data_validations_section(&mut reader, wb, sheet_id)?;
+                parse_data_validations_section(&mut reader, wb, sheet_id, max_total_axis_slots)?;
                 rest.extend_from_slice(&raw[kept_from..ext_start]);
                 // The rest of this `<ext>` holds nothing but its end tag.
                 while !matches!(
@@ -4532,6 +4981,7 @@ fn parse_single_data_validation<R: BufRead>(
     is_empty: bool,
     wb: &mut Workbook,
     sheet_id: SheetId,
+    max_total_axis_slots: u64,
 ) -> Result<(), IoError> {
     let mut sqref = attr_local(e, "sqref")?.unwrap_or_default();
     let v_type = attr_local(e, "type")?;
@@ -4594,8 +5044,8 @@ fn parse_single_data_validation<R: BufRead>(
         }
     }
 
+    let ranges = parse_sqref_ranges(wb, sheet_id, &sqref, max_total_axis_slots)?;
     let sh = sheet_mut_or_err(wb, sheet_id)?;
-    let ranges = parse_sqref_ranges(sh, &sqref)?;
     if ranges.is_empty() {
         return Ok(());
     }
@@ -4672,12 +5122,10 @@ fn parse_conditional_formatting_section<R: BufRead>(
     wb: &mut Workbook,
     sheet_id: SheetId,
     stylesheet: &ParsedStylesheet,
+    max_total_axis_slots: u64,
 ) -> Result<(), IoError> {
     let sqref = attr_local(start, "sqref")?.unwrap_or_default();
-    let ranges = {
-        let sh = sheet_mut_or_err(wb, sheet_id)?;
-        parse_sqref_ranges(sh, &sqref)?
-    };
+    let ranges = parse_sqref_ranges(wb, sheet_id, &sqref, max_total_axis_slots)?;
 
     let mut buf = Vec::new();
     loop {
@@ -5045,6 +5493,7 @@ fn parse_hyperlinks_section<R: BufRead>(
     wb: &mut Workbook,
     sheet_id: SheetId,
     hyperlink_targets: &HashMap<&str, &str>,
+    max_total_axis_slots: u64,
 ) -> Result<(), IoError> {
     let mut buf = Vec::new();
     loop {
@@ -5054,11 +5503,11 @@ fn parse_hyperlinks_section<R: BufRead>(
             .map_err(|e| IoError::Xml(e.to_string()))?
         {
             Event::Start(e) if e.local_name().as_ref() == "hyperlink" => {
-                apply_hyperlink_tag(&e, wb, sheet_id, hyperlink_targets)?;
+                apply_hyperlink_tag(&e, wb, sheet_id, hyperlink_targets, max_total_axis_slots)?;
                 skip_element(reader, &e)?;
             }
             Event::Empty(e) if e.local_name().as_ref() == "hyperlink" => {
-                apply_hyperlink_tag(&e, wb, sheet_id, hyperlink_targets)?;
+                apply_hyperlink_tag(&e, wb, sheet_id, hyperlink_targets, max_total_axis_slots)?;
             }
             Event::End(e) if e.local_name().as_ref() == "hyperlinks" => break,
             Event::Eof => break,
@@ -5073,6 +5522,7 @@ fn apply_hyperlink_tag(
     wb: &mut Workbook,
     sheet_id: SheetId,
     hyperlink_targets: &HashMap<&str, &str>,
+    max_total_axis_slots: u64,
 ) -> Result<(), IoError> {
     let Some(ref_str) = attr_local(e, "ref")? else {
         return Ok(());
@@ -5096,6 +5546,13 @@ fn apply_hyperlink_tag(
         return Ok(());
     }
 
+    ensure_grid_size_budgeted(
+        wb,
+        sheet_id,
+        rect.top_row.saturating_add(1),
+        rect.left_col.saturating_add(1),
+        max_total_axis_slots,
+    )?;
     let sh = sheet_mut_or_err(wb, sheet_id)?;
     let (rid, cid) = sh
         .ensure_cell_ids(rect.top_row, rect.left_col)
@@ -5316,7 +5773,12 @@ fn parse_breaks_section<R: BufRead>(
     Ok(())
 }
 
-fn apply_print_area_defined_name(wb: &mut Workbook, sheet_id: SheetId, formula: &str) -> bool {
+fn apply_print_area_defined_name(
+    wb: &mut Workbook,
+    sheet_id: SheetId,
+    formula: &str,
+    max_total_axis_slots: u64,
+) -> bool {
     let parts = split_top_level_args(formula);
     if parts.len() != 1 {
         return false;
@@ -5326,8 +5788,8 @@ fn apply_print_area_defined_name(wb: &mut Workbook, sheet_id: SheetId, formula: 
         None => parts[0],
     };
     if let Some(rect) = parse_a1_range_or_cell(rhs) {
-        if let Some(sh) = wb.sheet_mut(sheet_id) {
-            if let Ok(sr) = ensure_stable_range(sh, rect) {
+        if let Ok(sr) = ensure_stable_range(wb, sheet_id, rect, max_total_axis_slots) {
+            if let Some(sh) = wb.sheet_mut(sheet_id) {
                 sh.page_setup.print_area = Some(sr);
                 return true;
             }
@@ -5336,7 +5798,12 @@ fn apply_print_area_defined_name(wb: &mut Workbook, sheet_id: SheetId, formula: 
     false
 }
 
-fn apply_print_titles_defined_name(wb: &mut Workbook, sheet_id: SheetId, formula: &str) -> bool {
+fn apply_print_titles_defined_name(
+    wb: &mut Workbook,
+    sheet_id: SheetId,
+    formula: &str,
+    max_total_axis_slots: u64,
+) -> bool {
     let parts = split_top_level_args(formula);
     if parts.is_empty() {
         return false;
@@ -5357,16 +5824,18 @@ fn apply_print_titles_defined_name(wb: &mut Workbook, sheet_id: SheetId, formula
             && b_clean.bytes().all(|c| c.is_ascii_digit())
         {
             if let (Ok(r1), Ok(r2)) = (a_clean.parse::<u32>(), b_clean.parse::<u32>()) {
-                if r1 > 0 && r2 >= r1 && r2 <= EXCEL_MAX_ROWS {
+                if r1 > 0
+                    && r2 >= r1
+                    && r2 <= EXCEL_MAX_ROWS
+                    && ensure_grid_size_budgeted(wb, sheet_id, r2, 0, max_total_axis_slots).is_ok()
+                {
                     if let Some(sh) = wb.sheet_mut(sheet_id) {
-                        if sh.rows.try_ensure_len(r2).is_ok() {
-                            if let (Some(id1), Some(id2)) =
-                                (sh.rows.id_at(r1 - 1), sh.rows.id_at(r2 - 1))
-                            {
-                                sh.page_setup.print_title_rows = Some((id1, id2));
-                                applied_any = true;
-                                continue;
-                            }
+                        if let (Some(id1), Some(id2)) =
+                            (sh.rows.id_at(r1 - 1), sh.rows.id_at(r2 - 1))
+                        {
+                            sh.page_setup.print_title_rows = Some((id1, id2));
+                            applied_any = true;
+                            continue;
                         }
                     }
                 }
@@ -5375,14 +5844,15 @@ fn apply_print_titles_defined_name(wb: &mut Workbook, sheet_id: SheetId, formula
         } else if let (Some(c1), Some(c2)) =
             (col_letters_to_index(a_clean), col_letters_to_index(b_clean))
         {
-            if c2 >= c1 && c2 < EXCEL_MAX_COLS {
+            if c2 >= c1
+                && c2 < EXCEL_MAX_COLS
+                && ensure_grid_size_budgeted(wb, sheet_id, 0, c2 + 1, max_total_axis_slots).is_ok()
+            {
                 if let Some(sh) = wb.sheet_mut(sheet_id) {
-                    if sh.cols.try_ensure_len(c2 + 1).is_ok() {
-                        if let (Some(id1), Some(id2)) = (sh.cols.id_at(c1), sh.cols.id_at(c2)) {
-                            sh.page_setup.print_title_cols = Some((id1, id2));
-                            applied_any = true;
-                            continue;
-                        }
+                    if let (Some(id1), Some(id2)) = (sh.cols.id_at(c1), sh.cols.id_at(c2)) {
+                        sh.page_setup.print_title_cols = Some((id1, id2));
+                        applied_any = true;
+                        continue;
                     }
                 }
             }

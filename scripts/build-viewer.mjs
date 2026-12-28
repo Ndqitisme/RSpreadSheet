@@ -17,172 +17,32 @@
  * Licensed under MIT OR Apache-2.0.
  */
 
-import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import { createRequire } from 'node:module';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 
+import {
+  REPO_ROOT,
+  WASM_OPT_FLAGS,
+  buildChildEnv,
+  expandPlatformPathVariants,
+  findWasmOpt,
+  loadEsbuild,
+  patchWasmGlueForTrapReset,
+  resolveHostDirs,
+  resolveTscJsPath,
+  runChecked,
+  safeRealpath,
+} from './lib/build-common.mjs';
 import { trimDebugTarget } from './trim-target.mjs';
 
-const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = fs.realpathSync(path.resolve(SCRIPT_DIR, '..'));
+export { findWasmOpt };
+
 const VIEWER_PKG_DIR = path.join(REPO_ROOT, 'packages', 'viewer');
 const VIEWER_SRC_PKG_DIR = path.join(VIEWER_PKG_DIR, 'src', 'pkg');
 const VIEWER_DIST_DIR = path.join(VIEWER_PKG_DIR, 'dist');
 const VIEWER_CRATE_DIR = path.join(REPO_ROOT, 'crates', 'rspreadsheet-viewer-wasm');
-
-const WASM_OPT_FLAGS = [
-  '-Oz',
-  '--enable-bulk-memory',
-  '--enable-nontrapping-float-to-int',
-  '--enable-sign-ext',
-  '--enable-mutable-globals',
-  '--enable-reference-types',
-  '--converge',
-];
-
-function safeRealpath(candidate) {
-  if (!candidate) return null;
-  try {
-    return fs.realpathSync(candidate);
-  } catch {
-    return path.resolve(candidate);
-  }
-}
-
-function stripExtendedPrefix(p) {
-  if (p.startsWith('\\\\?\\UNC\\')) return `\\\\${p.slice(8)}`;
-  if (p.startsWith('\\\\?\\')) return p.slice(4);
-  return p;
-}
-
-function expandPlatformPathVariants(rawPath) {
-  if (!rawPath) return [];
-  const variants = new Set();
-  const add = (val) => {
-    const trimmed = val.replace(/[\\/]+$/, '');
-    if (trimmed.length < 3) return;
-    variants.add(trimmed);
-    if (/^[A-Za-z]:/.test(trimmed)) {
-      variants.add(trimmed[0].toUpperCase() + trimmed.slice(1));
-      variants.add(trimmed[0].toLowerCase() + trimmed.slice(1));
-    }
-  };
-  for (const cand of [rawPath, safeRealpath(rawPath)].filter(Boolean)) {
-    const clean = stripExtendedPrefix(String(cand));
-    add(clean);
-    if (process.platform === 'win32') {
-      add(clean.replace(/\\/g, '/'));
-      add(clean.replace(/\//g, '\\'));
-    }
-  }
-  return [...variants];
-}
-
-function resolveHostDirs() {
-  const homeCandidates = [os.homedir(), process.env.USERPROFILE, process.env.HOME].filter(Boolean);
-  const primaryHome = homeCandidates[0] ?? '';
-  const cargoHome = process.env.CARGO_HOME || (primaryHome ? path.join(primaryHome, '.cargo') : '');
-  const rustupHome =
-    process.env.RUSTUP_HOME || (primaryHome ? path.join(primaryHome, '.rustup') : '');
-  return { repoRoot: REPO_ROOT, cargoHome, rustupHome, homeCandidates };
-}
-
-function buildEncodedRustflags() {
-  const { repoRoot, cargoHome, rustupHome, homeCandidates } = resolveHostDirs();
-  const flags = [];
-  if (process.env.CARGO_ENCODED_RUSTFLAGS) {
-    for (const part of process.env.CARGO_ENCODED_RUSTFLAGS.split('\x1f')) {
-      if (part) flags.push(part);
-    }
-  } else if (process.env.RUSTFLAGS) {
-    for (const part of process.env.RUSTFLAGS.trim().split(/\s+/)) {
-      if (part) flags.push(part);
-    }
-  }
-  flags.push('-C', 'strip=symbols');
-
-  const orderedMappings = [];
-  for (const h of homeCandidates) {
-    for (const v of expandPlatformPathVariants(h)) orderedMappings.push([v, '/home']);
-  }
-  for (const v of expandPlatformPathVariants(rustupHome)) orderedMappings.push([v, '/rustup']);
-  for (const v of expandPlatformPathVariants(cargoHome)) orderedMappings.push([v, '/cargo']);
-  for (const v of expandPlatformPathVariants(repoRoot)) orderedMappings.push([v, '/rspreadsheet']);
-  orderedMappings.sort((a, b) => a[0].length - b[0].length);
-
-  const seen = new Set();
-  for (const [fromPrefix, toPrefix] of orderedMappings) {
-    if (seen.has(fromPrefix) || fromPrefix === toPrefix || fromPrefix === '/') continue;
-    seen.add(fromPrefix);
-    flags.push(`--remap-path-prefix=${fromPrefix}=${toPrefix}`);
-  }
-  return flags.join('\x1f');
-}
-
-function buildChildEnv() {
-  const env = { ...process.env };
-  env.CARGO_ENCODED_RUSTFLAGS = buildEncodedRustflags();
-  delete env.RUSTFLAGS;
-  return env;
-}
-
-/**
- * Discovers `wasm-opt` from `WASM_OPT`, `PATH`, or `wasm-pack`'s local cache directories.
- */
-export function findWasmOpt() {
-  const exe = process.platform === 'win32' ? 'wasm-opt.exe' : 'wasm-opt';
-  if (process.env.WASM_OPT && fs.existsSync(process.env.WASM_OPT)) {
-    return process.env.WASM_OPT;
-  }
-
-  // 1. Check PATH
-  const pathCheck = spawnSync(exe, ['--version'], { stdio: 'pipe' });
-  if (!pathCheck.error && pathCheck.status === 0) {
-    return exe;
-  }
-
-  // 2. Check wasm-pack caches on Windows, macOS, and Linux
-  const home = os.homedir();
-  const cacheRoots = [
-    process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, '.wasm-pack') : null,
-    process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'wasm-pack') : null,
-    path.join(home, '.cache', '.wasm-pack'),
-    path.join(home, '.cache', 'wasm-pack'),
-    path.join(home, 'Library', 'Caches', '.wasm-pack'),
-  ].filter(Boolean);
-
-  for (const root of cacheRoots) {
-    if (!fs.existsSync(root)) continue;
-    let entries;
-    try {
-      entries = fs.readdirSync(root, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const ent of entries) {
-      if (!ent.isDirectory() || !ent.name.startsWith('wasm-opt')) continue;
-      const cand1 = path.join(root, ent.name, 'bin', exe);
-      if (fs.existsSync(cand1)) return cand1;
-      const cand2 = path.join(root, ent.name, exe);
-      if (fs.existsSync(cand2)) return cand2;
-    }
-  }
-  return null;
-}
-
-function runChecked(cmd, args, options = {}) {
-  const result = spawnSync(cmd, args, {
-    stdio: 'inherit',
-    shell: process.platform === 'win32' && cmd.endsWith('.cmd'),
-    ...options,
-  });
-  if (result.error) throw result.error;
-  if (result.status !== 0) process.exit(result.status ?? 1);
-}
 
 function verifyViewerWasmBinary(filePath) {
   const buf = fs.readFileSync(filePath);
@@ -230,43 +90,6 @@ function verifyViewerWasmBinary(filePath) {
   );
 }
 
-function loadEsbuild() {
-  const require = createRequire(import.meta.url);
-  try {
-    return require('esbuild');
-  } catch {
-    const pnpmDir = path.join(REPO_ROOT, 'node_modules', '.pnpm');
-    if (fs.existsSync(pnpmDir)) {
-      const hit = fs.readdirSync(pnpmDir).find((d) => d.startsWith('esbuild@'));
-      if (hit) {
-        return require(path.join(pnpmDir, hit, 'node_modules', 'esbuild'));
-      }
-    }
-    throw new Error('Could not locate esbuild in workspace node_modules.');
-  }
-}
-
-function resolveTscJsPath() {
-  const candidates = [
-    path.join(VIEWER_PKG_DIR, 'node_modules', 'typescript', 'bin', 'tsc'),
-    path.join(REPO_ROOT, 'packages', 'wasm', 'node_modules', 'typescript', 'bin', 'tsc'),
-    path.join(REPO_ROOT, 'packages', 'core', 'node_modules', 'typescript', 'bin', 'tsc'),
-    path.join(REPO_ROOT, 'node_modules', 'typescript', 'bin', 'tsc'),
-  ];
-  for (const c of candidates) {
-    if (fs.existsSync(c)) return c;
-  }
-  const pnpmDir = path.join(REPO_ROOT, 'node_modules', '.pnpm');
-  if (fs.existsSync(pnpmDir)) {
-    const hit = fs.readdirSync(pnpmDir).find((d) => d.startsWith('typescript@'));
-    if (hit) {
-      const p = path.join(pnpmDir, hit, 'node_modules', 'typescript', 'bin', 'tsc');
-      if (fs.existsSync(p)) return p;
-    }
-  }
-  return null;
-}
-
 function buildViewerWasm({ skipOpt }) {
   fs.mkdirSync(VIEWER_SRC_PKG_DIR, { recursive: true });
   fs.mkdirSync(VIEWER_DIST_DIR, { recursive: true });
@@ -290,7 +113,7 @@ function buildViewerWasm({ skipOpt }) {
     ],
     {
       cwd: REPO_ROOT,
-      env: buildChildEnv(),
+      env: buildChildEnv({ stripMode: 'symbols' }),
     },
   );
 
@@ -298,42 +121,9 @@ function buildViewerWasm({ skipOpt }) {
     fs.rmSync(path.join(VIEWER_SRC_PKG_DIR, extra), { force: true });
   }
 
-  // Patch generated wasm-bindgen glue so trap recovery resets linear memory cleanly AND old-generation
-  // FinalizationRegistry callbacks never free stale pointers into a newly instantiated WebAssembly.Instance.
   const glueFile = path.join(VIEWER_SRC_PKG_DIR, 'rspreadsheet_viewer.js');
   if (fs.existsSync(glueFile)) {
-    let glueText = fs.readFileSync(glueFile, 'utf8');
-    if (!glueText.includes('__rs_make_finalizer')) {
-      const helper =
-        `let __rs_wasm_gen = 0;\n` +
-        `function __rs_make_finalizer(freeFn) {\n` +
-        `    if (typeof FinalizationRegistry === 'undefined') return { register: () => {}, unregister: () => {} };\n` +
-        `    const reg = new FinalizationRegistry((held) => {\n` +
-        `        if (held && held.gen === __rs_wasm_gen && wasm) {\n` +
-        `            try { freeFn(held.ptr, 1); } catch {}\n` +
-        `        }\n` +
-        `    });\n` +
-        `    return {\n` +
-        `        register(target, ptr, token) { reg.register(target, { ptr, gen: __rs_wasm_gen }, token); },\n` +
-        `        unregister(token) { reg.unregister(token); },\n` +
-        `    };\n` +
-        `}\n`;
-      glueText = helper + glueText.replace(
-        /new FinalizationRegistry\(ptr => wasm\.(__wbg_\w+_free)\(ptr, 1\)\)/g,
-        '__rs_make_finalizer((ptr, a) => wasm.$1(ptr, a))',
-      );
-    }
-    if (!glueText.includes('__rspreadsheet_reset')) {
-      const resetMatch = glueText.match(/cached\w+Memory0\s*=\s*null;/g) || [];
-      const resets = [...new Set(resetMatch)].join('\n    ');
-      const hook = `\nexport function __rspreadsheet_reset() {\n    __rs_wasm_gen += 1;\n    wasm = undefined;\n    wasmInstance = undefined;\n    wasmModule = undefined;\n    __wbg_init_promise = undefined;\n    ${resets}\n}\n`;
-      glueText += hook;
-    } else if (!glueText.includes('__rs_wasm_gen += 1')) {
-      glueText = glueText.replace(
-        'export function __rspreadsheet_reset() {',
-        'export function __rspreadsheet_reset() {\n    __rs_wasm_gen += 1;',
-      );
-    }
+    const glueText = patchWasmGlueForTrapReset(fs.readFileSync(glueFile, 'utf8'));
     fs.writeFileSync(glueFile, glueText);
   }
 
@@ -424,10 +214,10 @@ async function buildViewerJs() {
     outfile: path.join(VIEWER_DIST_DIR, 'rspreadsheet-viewer.iife.js'),
     format: 'iife',
     platform: 'browser',
-    define: { 'import.meta.url': '""' },
+    define: { 'import.meta.url': '""', __RS_BROWSER_IIFE__: 'true' },
   });
 
-  // 2. Main ESM entry (@rspreadsheet/viewer)
+  // 2. Main ESM entry (@rspreadsheet/viewer) & shared low-level wasm-utils subpath
   await esbuild.build({
     ...common,
     entryPoints: [path.join(VIEWER_PKG_DIR, 'src', 'index.ts')],
@@ -435,6 +225,14 @@ async function buildViewerJs() {
     format: 'esm',
     platform: 'neutral',
     mainFields: ['module', 'main'],
+  });
+  await esbuild.build({
+    ...common,
+    entryPoints: [path.join(VIEWER_PKG_DIR, 'src', 'wasm-utils.ts')],
+    outfile: path.join(VIEWER_DIST_DIR, 'wasm-utils.js'),
+    format: 'esm',
+    platform: 'neutral',
+    external: ['node:fs/promises', 'node:zlib'],
   });
 
   // 3. Vue 2.7 ESM & IIFE
@@ -494,7 +292,7 @@ async function buildViewerJs() {
   // 6. Emit clean .d.ts files via tsc
   const typesOutDir = path.join(VIEWER_DIST_DIR, 'types');
   fs.rmSync(typesOutDir, { recursive: true, force: true });
-  const tscJs = resolveTscJsPath();
+  const tscJs = resolveTscJsPath([VIEWER_PKG_DIR]);
   if (tscJs) {
     runChecked(
       process.execPath,

@@ -15,6 +15,7 @@ pub mod style;
 pub mod utf8;
 pub mod value;
 pub mod workbook;
+pub mod xlfn;
 
 pub use axis::{
     AxisError, AxisIndex, AxisMetric, DEFAULT_COL_WIDTH_PX, DEFAULT_ROW_HEIGHT_PX,
@@ -32,8 +33,9 @@ pub use features::{
     DataValidationRule, DxfStyle, HeaderFooterSetup, Hyperlink, IconSetKind, MergeError,
     MergedRegion, PageMargins, PageOrder, PageOrientation, PageSetup, PaperSize, RuleId, SortOrder,
     SortSpec, TableColumnDef, TableDef, TableStyleInfo, TextOperator, TimePeriod,
-    TotalsRowFunction, ValidationErrorStyle,
-    resolve_stable_range, rule_base_cell,
+    TotalsRowFunction, ValidationErrorStyle, allocate_unique_table_name, dedupe_table_col_name,
+    resolve_stable_range, resolve_table_column_names, rewrite_table_name_in_formula,
+    rule_base_cell, table_col_needs_inner_brackets_after_at,
 };
 pub use ids::{
     CellCoord, ColId, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, FormulaId, MAX_PEER_ID, MAX_SEQ, RowId,
@@ -55,3 +57,35 @@ pub use workbook::{
     DefinedName, MAX_SHEET_NAME_CHARS, UnknownPartsStore, Workbook, WorkbookError,
     excel_names_eq_ignore_case, validate_sheet_name,
 };
+
+/// Resolves external or cross-workbook sheet names during formula evaluation
+/// (inheriting ReoGrid `NOTICE.md` 2026-10-21: missing sheets evaluate to `#REF!`,
+/// never silently falling back to the formula's own worksheet).
+pub trait SheetReferenceResolver: Send + Sync {
+    /// Looks up an external worksheet and its workbook string interner by unquoted sheet name.
+    fn resolve_sheet<'a>(&'a self, name: &str) -> Option<(&'a SheetStore, &'a StringInterner)>;
+
+    /// Returns `true` when `(visual_row, visual_col)` is explicitly present in cached external
+    /// sheet data. Defaults to `true` for live in-memory external workbooks; read-only
+    /// `xl/externalLinks/` caches return `false` for cells omitted from `<sheetData>`.
+    fn has_cached_cell(&self, _name: &str, _visual_row: u32, _visual_col: u32) -> bool {
+        true
+    }
+
+    /// Returns `true` when cached external sheet data exists and covers `rect`.
+    fn has_cached_range(
+        &self,
+        name: &str,
+        _rect: VisualRect,
+        _whole_cols: bool,
+        _whole_rows: bool,
+    ) -> bool {
+        self.resolve_sheet(name).is_some()
+    }
+
+    /// Resolves an external workbook defined name (e.g. `[1]!GlobalRate` or `[1]Sheet1!Rate`) to
+    /// its formula text scoped to that external workbook index.
+    fn resolve_external_defined_name(&self, _book_or_sheet: &str, _name: &str) -> Option<String> {
+        None
+    }
+}

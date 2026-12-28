@@ -300,6 +300,502 @@ impl Default for CellRegister {
     }
 }
 
+/// Maximum total buffered bytes across all in-flight chunked attachment reassemblies in one replica
+/// (`128 MiB`), bounding receiver memory against malformed or incomplete chunk streams.
+const MAX_TOTAL_INFLIGHT_REASSEMBLY_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum number of concurrent incomplete attachment reassembly streams kept in flight.
+const MAX_INFLIGHT_REASSEMBLY_STREAMS: usize = 32;
+/// Maximum number of individual chunks accepted per in-flight attachment stream (caps `BTreeMap`
+/// node overhead against 1-byte chunk memory amplification while supporting 64 MiB attachments).
+const MAX_CHUNKS_PER_STREAM: usize = 4096;
+
+#[derive(Clone, Debug)]
+struct PendingRawZipReassembly {
+    total_len: usize,
+    received_bytes: usize,
+    last_touch: u64,
+    chunks: BTreeMap<usize, Vec<u8>>,
+}
+
+#[derive(Clone, Debug)]
+struct PendingMediaReassembly {
+    mime: rspreadsheet_model::MediaMime,
+    deflated_meta: Option<(u64, u32)>,
+    total_len: usize,
+    received_bytes: usize,
+    last_touch: u64,
+    chunks: BTreeMap<usize, Vec<u8>>,
+}
+
+#[derive(Clone, Default, Debug)]
+struct AttachmentChunkReassembler {
+    raw_zip: BTreeMap<String, PendingRawZipReassembly>,
+    media: BTreeMap<String, PendingMediaReassembly>,
+    inflight_bytes: usize,
+    touch_seq: u64,
+}
+
+#[derive(Clone, Debug)]
+enum ChunkInsertUndo {
+    RemoveRawZipChunk { path: String, offset: usize },
+    RemoveMediaChunk { path: String, offset: usize },
+    RestoreRawZipStream { path: String, state: PendingRawZipReassembly },
+    RestoreMediaStream { path: String, state: PendingMediaReassembly },
+}
+
+enum ChunkCheckOutcome {
+    DuplicateNoOp,
+    InsertNew,
+}
+
+fn check_chunk_slot(
+    chunks: &BTreeMap<usize, Vec<u8>>,
+    offset: usize,
+    bytes: &[u8],
+) -> Result<ChunkCheckOutcome, CollabError> {
+    if let Some(existing) = chunks.get(&offset) {
+        if existing.as_slice() == bytes {
+            return Ok(ChunkCheckOutcome::DuplicateNoOp);
+        }
+        return Err(CollabError::CorruptedPayload {
+            context: "AttachmentChunk conflicting duplicate offset",
+        });
+    }
+    let end = offset.saturating_add(bytes.len());
+    if let Some((&prev_off, prev_bytes)) = chunks.range(..offset).next_back() {
+        if prev_off.saturating_add(prev_bytes.len()) > offset {
+            return Err(CollabError::CorruptedPayload {
+                context: "AttachmentChunk overlapping previous range",
+            });
+        }
+    }
+    if let Some((&next_off, _)) = chunks.range(offset..).next() {
+        if end > next_off {
+            return Err(CollabError::CorruptedPayload {
+                context: "AttachmentChunk overlapping next range",
+            });
+        }
+    }
+    Ok(ChunkCheckOutcome::InsertNew)
+}
+
+fn assemble_contiguous_chunks(
+    chunks: &BTreeMap<usize, Vec<u8>>,
+    total_len: usize,
+) -> Result<Vec<u8>, CollabError> {
+    let mut out = Vec::with_capacity(total_len);
+    let mut cursor = 0usize;
+    for (&off, part) in chunks {
+        if off != cursor {
+            return Err(CollabError::CorruptedPayload {
+                context: "AttachmentChunk non-contiguous final assembly",
+            });
+        }
+        out.extend_from_slice(part);
+        cursor = cursor.saturating_add(part.len());
+    }
+    if cursor != total_len {
+        return Err(CollabError::CorruptedPayload {
+            context: "AttachmentChunk length mismatch on final assembly",
+        });
+    }
+    Ok(out)
+}
+
+impl AttachmentChunkReassembler {
+    fn next_touch(&mut self) -> u64 {
+        self.touch_seq = self.touch_seq.saturating_add(1);
+        self.touch_seq
+    }
+
+    fn total_streams(&self) -> usize {
+        self.raw_zip.len().saturating_add(self.media.len())
+    }
+
+    fn evict_oldest_stream_except(
+        &mut self,
+        protect_is_media: bool,
+        protect_path: &str,
+        undo_log: &mut Vec<ChunkInsertUndo>,
+    ) -> bool {
+        let mut victim: Option<(u64, bool, String)> = None;
+        for (p, st) in &self.raw_zip {
+            if !protect_is_media && p == protect_path {
+                continue;
+            }
+            if match victim {
+                None => true,
+                Some((t, _, _)) => st.last_touch < t,
+            } {
+                victim = Some((st.last_touch, false, p.clone()));
+            }
+        }
+        for (p, st) in &self.media {
+            if protect_is_media && p == protect_path {
+                continue;
+            }
+            if match victim {
+                None => true,
+                Some((t, _, _)) => st.last_touch < t,
+            } {
+                victim = Some((st.last_touch, true, p.clone()));
+            }
+        }
+        match victim {
+            Some((_, false, p)) => {
+                if let Some(removed) = self.raw_zip.remove(&p) {
+                    self.inflight_bytes = self.inflight_bytes.saturating_sub(removed.received_bytes);
+                    undo_log.push(ChunkInsertUndo::RestoreRawZipStream {
+                        path: p,
+                        state: removed,
+                    });
+                }
+                true
+            }
+            Some((_, true, p)) => {
+                if let Some(removed) = self.media.remove(&p) {
+                    self.inflight_bytes = self.inflight_bytes.saturating_sub(removed.received_bytes);
+                    undo_log.push(ChunkInsertUndo::RestoreMediaStream {
+                        path: p,
+                        state: removed,
+                    });
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn ensure_capacity_for(
+        &mut self,
+        incoming_bytes: usize,
+        need_new_stream: bool,
+        protect_is_media: bool,
+        protect_path: &str,
+        undo_log: &mut Vec<ChunkInsertUndo>,
+    ) -> Result<(), CollabError> {
+        while need_new_stream && self.total_streams() >= MAX_INFLIGHT_REASSEMBLY_STREAMS {
+            if !self.evict_oldest_stream_except(protect_is_media, protect_path, undo_log) {
+                break;
+            }
+        }
+        while self.inflight_bytes.saturating_add(incoming_bytes) > MAX_TOTAL_INFLIGHT_REASSEMBLY_BYTES
+        {
+            if !self.evict_oldest_stream_except(protect_is_media, protect_path, undo_log) {
+                return Err(CollabError::CorruptedPayload {
+                    context: "AttachmentChunk inflight reassembly cap exceeded",
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn rollback_inserts(&mut self, undo_log: &[ChunkInsertUndo]) {
+        for item in undo_log.iter().rev() {
+            match item {
+                ChunkInsertUndo::RemoveRawZipChunk { path, offset } => {
+                    let remove_stream = if let Some(entry) = self.raw_zip.get_mut(path) {
+                        if let Some(chunk) = entry.chunks.remove(offset) {
+                            entry.received_bytes = entry.received_bytes.saturating_sub(chunk.len());
+                            self.inflight_bytes = self.inflight_bytes.saturating_sub(chunk.len());
+                        }
+                        entry.chunks.is_empty()
+                    } else {
+                        false
+                    };
+                    if remove_stream {
+                        self.raw_zip.remove(path);
+                    }
+                }
+                ChunkInsertUndo::RemoveMediaChunk { path, offset } => {
+                    let remove_stream = if let Some(entry) = self.media.get_mut(path) {
+                        if let Some(chunk) = entry.chunks.remove(offset) {
+                            entry.received_bytes = entry.received_bytes.saturating_sub(chunk.len());
+                            self.inflight_bytes = self.inflight_bytes.saturating_sub(chunk.len());
+                        }
+                        entry.chunks.is_empty()
+                    } else {
+                        false
+                    };
+                    if remove_stream {
+                        self.media.remove(path);
+                    }
+                }
+                ChunkInsertUndo::RestoreRawZipStream { path, state } => {
+                    if let Some(prev) = self.raw_zip.insert(path.clone(), state.clone()) {
+                        self.inflight_bytes = self.inflight_bytes.saturating_sub(prev.received_bytes);
+                    }
+                    self.inflight_bytes = self.inflight_bytes.saturating_add(state.received_bytes);
+                }
+                ChunkInsertUndo::RestoreMediaStream { path, state } => {
+                    if let Some(prev) = self.media.insert(path.clone(), state.clone()) {
+                        self.inflight_bytes = self.inflight_bytes.saturating_sub(prev.received_bytes);
+                    }
+                    self.inflight_bytes = self.inflight_bytes.saturating_add(state.received_bytes);
+                }
+            }
+        }
+    }
+
+    fn ingest_raw_zip_chunk(
+        &mut self,
+        path: &str,
+        total_len: u32,
+        offset: u32,
+        bytes: &[u8],
+        batch_touched: &mut BTreeSet<String>,
+        undo_log: &mut Vec<ChunkInsertUndo>,
+    ) -> Result<Option<Arc<[u8]>>, CollabError> {
+        let total = total_len as usize;
+        let off = offset as usize;
+        if total == 0
+            || total > crate::oplog::MAX_CHUNKED_ATTACHMENT_BYTES
+            || bytes.is_empty()
+            || off.saturating_add(bytes.len()) > total
+        {
+            return Err(CollabError::CorruptedPayload {
+                context: "RawZipEntryChunk bounds",
+            });
+        }
+        if off == 0 && bytes.len() == total {
+            if let Some(prev) = self.raw_zip.remove(path) {
+                self.inflight_bytes = self.inflight_bytes.saturating_sub(prev.received_bytes);
+                undo_log.push(ChunkInsertUndo::RestoreRawZipStream {
+                    path: path.to_owned(),
+                    state: prev,
+                });
+            }
+            batch_touched.insert(path.to_owned());
+            return Ok(Some(Arc::from(bytes.to_vec())));
+        }
+
+        let mut reset_stale_stream = false;
+        if let Some(entry) = self.raw_zip.get(path) {
+            let same_meta = entry.total_len == total;
+            if same_meta {
+                match check_chunk_slot(&entry.chunks, off, bytes) {
+                    Ok(ChunkCheckOutcome::DuplicateNoOp) => return Ok(None),
+                    Ok(ChunkCheckOutcome::InsertNew) => {
+                        if entry.chunks.len() >= MAX_CHUNKS_PER_STREAM {
+                            return Err(CollabError::CorruptedPayload {
+                                context: "RawZipEntryChunk chunk count cap exceeded",
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        // A reconnect from a sender with a different chunk size restarts from
+                        // offset 0; reset the stale pre-batch stream instead of failing forever.
+                        if off == 0 && !batch_touched.contains(path) {
+                            reset_stale_stream = true;
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                }
+            } else if off == 0 && !batch_touched.contains(path) {
+                reset_stale_stream = true;
+            } else {
+                return Err(CollabError::CorruptedPayload {
+                    context: "RawZipEntryChunk total_len mismatch",
+                });
+            }
+        }
+
+        if reset_stale_stream {
+            if let Some(prev) = self.raw_zip.remove(path) {
+                self.inflight_bytes = self.inflight_bytes.saturating_sub(prev.received_bytes);
+                undo_log.push(ChunkInsertUndo::RestoreRawZipStream {
+                    path: path.to_owned(),
+                    state: prev,
+                });
+            }
+        }
+
+        let need_new_stream = !self.raw_zip.contains_key(path);
+        self.ensure_capacity_for(bytes.len(), need_new_stream, false, path, undo_log)?;
+        let touch = self.next_touch();
+        let entry = self
+            .raw_zip
+            .entry(path.to_owned())
+            .or_insert_with(|| PendingRawZipReassembly {
+                total_len: total,
+                received_bytes: 0,
+                last_touch: touch,
+                chunks: BTreeMap::new(),
+            });
+        entry.last_touch = touch;
+        entry.chunks.insert(off, bytes.to_vec());
+        entry.received_bytes = entry.received_bytes.saturating_add(bytes.len());
+        self.inflight_bytes = self.inflight_bytes.saturating_add(bytes.len());
+        batch_touched.insert(path.to_owned());
+        undo_log.push(ChunkInsertUndo::RemoveRawZipChunk {
+            path: path.to_owned(),
+            offset: off,
+        });
+
+        if entry.received_bytes == entry.total_len {
+            let done = match self.raw_zip.remove(path) {
+                Some(d) => d,
+                None => return Ok(None),
+            };
+            self.inflight_bytes = self.inflight_bytes.saturating_sub(done.received_bytes);
+            let full = assemble_contiguous_chunks(&done.chunks, done.total_len)?;
+            undo_log.push(ChunkInsertUndo::RestoreRawZipStream {
+                path: path.to_owned(),
+                state: done,
+            });
+            return Ok(Some(Arc::from(full)));
+        }
+        Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ingest_media_chunk(
+        &mut self,
+        path: &str,
+        mime: rspreadsheet_model::MediaMime,
+        deflated_meta: Option<(u64, u32)>,
+        total_len: u32,
+        offset: u32,
+        bytes: &[u8],
+        batch_touched: &mut BTreeSet<String>,
+        undo_log: &mut Vec<ChunkInsertUndo>,
+    ) -> Result<Option<rspreadsheet_model::MediaAsset>, CollabError> {
+        let total = total_len as usize;
+        let off = offset as usize;
+        if total == 0
+            || total > crate::oplog::MAX_CHUNKED_ATTACHMENT_BYTES
+            || bytes.is_empty()
+            || off.saturating_add(bytes.len()) > total
+        {
+            return Err(CollabError::CorruptedPayload {
+                context: "MediaEntryChunk bounds",
+            });
+        }
+
+        let build_asset =
+            |mime: rspreadsheet_model::MediaMime,
+             deflated_meta: Option<(u64, u32)>,
+             buf: Vec<u8>|
+             -> Result<rspreadsheet_model::MediaAsset, CollabError> {
+                let payload = match deflated_meta {
+                    None => rspreadsheet_model::MediaPayload::Raw(Arc::from(buf)),
+                    Some((uncomp_u64, crc32)) => {
+                        let Ok(uncompressed_len) = usize::try_from(uncomp_u64) else {
+                            return Err(CollabError::CorruptedPayload {
+                                context: "MediaEntryChunk uncompressed_len overflow",
+                            });
+                        };
+                        rspreadsheet_model::MediaPayload::Deflated {
+                            compressed: Arc::from(buf),
+                            uncompressed_len,
+                            crc32,
+                        }
+                    }
+                };
+                Ok(rspreadsheet_model::MediaAsset {
+                    path: path.to_owned(),
+                    mime,
+                    payload,
+                })
+            };
+
+        if off == 0 && bytes.len() == total {
+            let asset = build_asset(mime, deflated_meta, bytes.to_vec())?;
+            if let Some(prev) = self.media.remove(path) {
+                self.inflight_bytes = self.inflight_bytes.saturating_sub(prev.received_bytes);
+                undo_log.push(ChunkInsertUndo::RestoreMediaStream {
+                    path: path.to_owned(),
+                    state: prev,
+                });
+            }
+            batch_touched.insert(path.to_owned());
+            return Ok(Some(asset));
+        }
+
+        let mut reset_stale_stream = false;
+        if let Some(entry) = self.media.get(path) {
+            let same_meta =
+                entry.total_len == total && entry.mime == mime && entry.deflated_meta == deflated_meta;
+            if same_meta {
+                match check_chunk_slot(&entry.chunks, off, bytes) {
+                    Ok(ChunkCheckOutcome::DuplicateNoOp) => return Ok(None),
+                    Ok(ChunkCheckOutcome::InsertNew) => {
+                        if entry.chunks.len() >= MAX_CHUNKS_PER_STREAM {
+                            return Err(CollabError::CorruptedPayload {
+                                context: "MediaEntryChunk chunk count cap exceeded",
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        if off == 0 && !batch_touched.contains(path) {
+                            reset_stale_stream = true;
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                }
+            } else if off == 0 && !batch_touched.contains(path) {
+                reset_stale_stream = true;
+            } else {
+                return Err(CollabError::CorruptedPayload {
+                    context: "MediaEntryChunk metadata mismatch",
+                });
+            }
+        }
+
+        if reset_stale_stream {
+            if let Some(prev) = self.media.remove(path) {
+                self.inflight_bytes = self.inflight_bytes.saturating_sub(prev.received_bytes);
+                undo_log.push(ChunkInsertUndo::RestoreMediaStream {
+                    path: path.to_owned(),
+                    state: prev,
+                });
+            }
+        }
+
+        let need_new_stream = !self.media.contains_key(path);
+        self.ensure_capacity_for(bytes.len(), need_new_stream, true, path, undo_log)?;
+        let touch = self.next_touch();
+        let entry = self
+            .media
+            .entry(path.to_owned())
+            .or_insert_with(|| PendingMediaReassembly {
+                mime,
+                deflated_meta,
+                total_len: total,
+                received_bytes: 0,
+                last_touch: touch,
+                chunks: BTreeMap::new(),
+            });
+        entry.last_touch = touch;
+        entry.chunks.insert(off, bytes.to_vec());
+        entry.received_bytes = entry.received_bytes.saturating_add(bytes.len());
+        self.inflight_bytes = self.inflight_bytes.saturating_add(bytes.len());
+        batch_touched.insert(path.to_owned());
+        undo_log.push(ChunkInsertUndo::RemoveMediaChunk {
+            path: path.to_owned(),
+            offset: off,
+        });
+
+        if entry.received_bytes == entry.total_len {
+            let done = match self.media.remove(path) {
+                Some(d) => d,
+                None => return Ok(None),
+            };
+            self.inflight_bytes = self.inflight_bytes.saturating_sub(done.received_bytes);
+            let full = assemble_contiguous_chunks(&done.chunks, done.total_len)?;
+            let asset = build_asset(done.mime, done.deflated_meta, full)?;
+            undo_log.push(ChunkInsertUndo::RestoreMediaStream {
+                path: path.to_owned(),
+                state: done,
+            });
+            return Ok(Some(asset));
+        }
+        Ok(None)
+    }
+}
+
 /// Preserved non-CRDT worksheet metadata from initial workbook load.
 #[derive(Clone, PartialEq, Debug)]
 pub struct SheetBaselineMeta {
@@ -1566,20 +2062,59 @@ impl CrdtCoreState {
             }
             OpPayload::CopySheetBaseline { from, to } => {
                 let mut changed = false;
-                if let Some(mut baseline) = self.sheets.get(from).map(|s| s.baseline.clone()) {
+                if let Some(source_sc) = self.sheets.get(from) {
+                    let mut baseline = source_sc.baseline.clone();
                     baseline.raw_ext_lst = None;
+
+                    // Project source tables onto live `(FracKey, Id)` bounds BEFORE copying so
+                    // inserted rows/cols remain inside the copied table even if an original
+                    // boundary row or column was tombstoned on `from`.
+                    let mut live_rows: Vec<&AxisEntry<RowId>> =
+                        source_sc.rows.values().filter(|r| r.alive.value).collect();
+                    live_rows.sort_by(|a, b| a.pos.value.cmp_with_id(a.id, &b.pos.value, b.id));
+                    let mut live_cols: Vec<&AxisEntry<ColId>> =
+                        source_sc.cols.values().filter(|c| c.alive.value).collect();
+                    live_cols.sort_by(|a, b| a.pos.value.cmp_with_id(a.id, &b.pos.value, b.id));
+                    baseline.tables = project_sheet_tables(source_sc, &live_rows, &live_cols);
+
                     let next_table = self
                         .sheets
                         .iter()
                         .filter(|(&sid, _)| sid != *to)
                         .flat_map(|(_, s)| &s.baseline.tables)
-                        .map(|t| t.id + 1)
+                        .map(|t| t.id.saturating_add(1))
                         .max()
                         .unwrap_or(1);
-                    for (id, table) in (next_table..).zip(&mut baseline.tables) {
+                    let mut used_table_names_lower: Vec<String> = self
+                        .sheets
+                        .iter()
+                        .filter(|(&sid, _)| sid != *to)
+                        .flat_map(|(_, s)| &s.baseline.tables)
+                        .map(|t| t.name.to_ascii_lowercase())
+                        .collect();
+                    for (offset, table) in baseline.tables.iter_mut().enumerate() {
+                        let id = next_table.saturating_add(offset as u32);
+                        let old_name = table.name.clone();
+                        let new_name = rspreadsheet_model::allocate_unique_table_name(
+                            &old_name,
+                            id,
+                            &mut used_table_names_lower,
+                        );
                         table.id = id;
-                        table.name = format!("{}_{id}", table.name);
-                        table.display_name = format!("{}_{id}", table.display_name);
+                        table.name = new_name.clone();
+                        table.display_name = new_name.clone();
+                        for col in &mut table.columns {
+                            if let Some(ref mut f) = col.calculated_column_formula {
+                                *f = rspreadsheet_model::rewrite_table_name_in_formula(
+                                    f, &old_name, &new_name,
+                                );
+                            }
+                            if let Some(ref mut f) = col.totals_row_formula {
+                                *f = rspreadsheet_model::rewrite_table_name_in_formula(
+                                    f, &old_name, &new_name,
+                                );
+                            }
+                        }
                     }
                     let next_drawing = self
                         .sheets
@@ -1649,11 +2184,13 @@ impl CrdtCoreState {
                 dst.baseline = (**baseline).clone();
                 true
             }
+            BaselineSyncChunk::RawZipEntryChunk { .. }
+            | BaselineSyncChunk::MediaEntryChunk { .. } => false,
         }
     }
 
-    fn synthesize_baseline_sync_ops(&self) -> Vec<CrdtOp> {
-        use crate::oplog::BaselineSyncChunk;
+    fn synthesize_baseline_sync_ops(&self, chunk_payload_limit: Option<usize>) -> Vec<CrdtOp> {
+        use crate::oplog::{BaselineSyncChunk, MAX_CHUNKED_ATTACHMENT_BYTES};
         let mut ops = Vec::new();
         let wb_core_non_default = self.wb_baseline.active_sheet != SheetId(0)
             || self.wb_baseline.date_system_1904
@@ -1692,6 +2229,29 @@ impl CrdtCoreState {
             });
         }
         for (path, bytes) in &self.wb_baseline.unknown_parts.raw_zip_entries {
+            if let Some(limit) = chunk_payload_limit {
+                if bytes.len() > limit && bytes.len() <= MAX_CHUNKED_ATTACHMENT_BYTES {
+                    let total_len = bytes.len() as u32;
+                    let mut offset = 0usize;
+                    while offset < bytes.len() {
+                        let end = (offset + limit).min(bytes.len());
+                        ops.push(CrdtOp {
+                            id: OpId::new(BOOTSTRAP_PEER_ID, 1),
+                            hlc: Hlc::ZERO,
+                            payload: OpPayload::WorkbookBaselineSync(Box::new(
+                                BaselineSyncChunk::RawZipEntryChunk {
+                                    path: path.clone(),
+                                    total_len,
+                                    offset: offset as u32,
+                                    bytes: Arc::from(&bytes[offset..end]),
+                                },
+                            )),
+                        });
+                        offset = end;
+                    }
+                    continue;
+                }
+            }
             ops.push(CrdtOp {
                 id: OpId::new(BOOTSTRAP_PEER_ID, 1),
                 hlc: Hlc::ZERO,
@@ -1704,6 +2264,41 @@ impl CrdtCoreState {
             });
         }
         for (_, asset) in self.wb_baseline.media.iter() {
+            if let Some(limit) = chunk_payload_limit {
+                let (payload_slice, deflated_meta) = match &asset.payload {
+                    rspreadsheet_model::MediaPayload::Raw(b) => (b.as_ref(), None),
+                    rspreadsheet_model::MediaPayload::Deflated {
+                        compressed,
+                        uncompressed_len,
+                        crc32,
+                    } => (compressed.as_ref(), Some((*uncompressed_len as u64, *crc32))),
+                };
+                if payload_slice.len() > limit
+                    && payload_slice.len() <= MAX_CHUNKED_ATTACHMENT_BYTES
+                {
+                    let total_len = payload_slice.len() as u32;
+                    let mut offset = 0usize;
+                    while offset < payload_slice.len() {
+                        let end = (offset + limit).min(payload_slice.len());
+                        ops.push(CrdtOp {
+                            id: OpId::new(BOOTSTRAP_PEER_ID, 1),
+                            hlc: Hlc::ZERO,
+                            payload: OpPayload::WorkbookBaselineSync(Box::new(
+                                BaselineSyncChunk::MediaEntryChunk {
+                                    path: asset.path.clone(),
+                                    mime: asset.mime,
+                                    deflated_meta,
+                                    total_len,
+                                    offset: offset as u32,
+                                    bytes: Arc::from(&payload_slice[offset..end]),
+                                },
+                            )),
+                        });
+                        offset = end;
+                    }
+                    continue;
+                }
+            }
             ops.push(CrdtOp {
                 id: OpId::new(BOOTSTRAP_PEER_ID, 1),
                 hlc: Hlc::ZERO,
@@ -1848,7 +2443,6 @@ impl CrdtCoreState {
             store.frozen_rows = sc.freeze.value.rows;
             store.frozen_cols = sc.freeze.value.cols;
             store.auto_filter = sc.auto_filter.value.clone();
-            store.tables = sc.baseline.tables.clone();
             store.drawings = sc.baseline.drawings.clone();
             store.page_setup = sc.baseline.page_setup.clone();
             store.raw_ext_lst = sc.baseline.raw_ext_lst.clone();
@@ -1876,6 +2470,10 @@ impl CrdtCoreState {
             for c in sc.cols.values().filter(|c| !c.alive.value) {
                 store.cols.reserve_id(c.id);
             }
+
+            // Project baseline tables onto live `(FracKey, Id)` bounds so inserted rows/columns
+            // remain inside the table even if an original boundary row or column was tombstoned.
+            store.tables = project_sheet_tables(sc, &live_rows, &live_cols);
 
             // Populate live cells in canonical visual `(row_idx, col_idx)` order so
             // `wb.strings` and `wb.styles` receive identical interned IDs across all peers!
@@ -2017,6 +2615,106 @@ impl CrdtCoreState {
     }
 }
 
+/// Projects `sc.baseline.tables` onto `sc`'s live `(FracKey, Id)` row and column bounds so
+/// rows/columns inserted inside a table remain inside the table even after an original boundary
+/// row or column has been tombstoned.
+fn project_sheet_tables(
+    sc: &SheetCrdt,
+    live_rows: &[&AxisEntry<RowId>],
+    live_cols: &[&AxisEntry<ColId>],
+) -> Vec<TableDef> {
+    sc.baseline
+        .tables
+        .iter()
+        .filter_map(|tbl| {
+            let mut proj = tbl.clone();
+            if let (Some(start_r), Some(end_r)) = (
+                sc.rows.get(&tbl.range.start_row),
+                sc.rows.get(&tbl.range.end_row),
+            ) {
+                if tbl.header_row_count > 0 && !start_r.alive.value {
+                    return None;
+                }
+                let (lo_r, hi_r) =
+                    if start_r.pos.value.cmp_with_id(start_r.id, &end_r.pos.value, end_r.id)
+                        != std::cmp::Ordering::Greater
+                    {
+                        (start_r, end_r)
+                    } else {
+                        (end_r, start_r)
+                    };
+                let mut first_r: Option<RowId> = None;
+                let mut last_r: Option<RowId> = None;
+                for r_entry in live_rows {
+                    let ge_lo = r_entry
+                        .pos
+                        .value
+                        .cmp_with_id(r_entry.id, &lo_r.pos.value, lo_r.id)
+                        != std::cmp::Ordering::Less;
+                    let le_hi = r_entry
+                        .pos
+                        .value
+                        .cmp_with_id(r_entry.id, &hi_r.pos.value, hi_r.id)
+                        != std::cmp::Ordering::Greater;
+                    if ge_lo && le_hi {
+                        if first_r.is_none() {
+                            first_r = Some(r_entry.id);
+                        }
+                        last_r = Some(r_entry.id);
+                    }
+                }
+                let (new_start_r, new_end_r) = (first_r?, last_r?);
+                proj.range.start_row = new_start_r;
+                proj.range.end_row = new_end_r;
+                if tbl.totals_row_count > 0 && !end_r.alive.value {
+                    proj.totals_row_count = 0;
+                }
+            }
+
+            if let (Some(start_c), Some(end_c)) = (
+                sc.cols.get(&tbl.range.start_col),
+                sc.cols.get(&tbl.range.end_col),
+            ) {
+                let (lo_c, hi_c) =
+                    if start_c.pos.value.cmp_with_id(start_c.id, &end_c.pos.value, end_c.id)
+                        != std::cmp::Ordering::Greater
+                    {
+                        (start_c, end_c)
+                    } else {
+                        (end_c, start_c)
+                    };
+                let mut first_c: Option<ColId> = None;
+                let mut last_c: Option<ColId> = None;
+                for c_entry in live_cols {
+                    let ge_lo = c_entry
+                        .pos
+                        .value
+                        .cmp_with_id(c_entry.id, &lo_c.pos.value, lo_c.id)
+                        != std::cmp::Ordering::Less;
+                    let le_hi = c_entry
+                        .pos
+                        .value
+                        .cmp_with_id(c_entry.id, &hi_c.pos.value, hi_c.id)
+                        != std::cmp::Ordering::Greater;
+                    if ge_lo && le_hi {
+                        if first_c.is_none() {
+                            first_c = Some(c_entry.id);
+                        }
+                        last_c = Some(c_entry.id);
+                    }
+                }
+                let (new_start_c, new_end_c) = (first_c?, last_c?);
+                proj.range.start_col = new_start_c;
+                proj.range.end_col = new_end_c;
+                proj.columns
+                    .retain(|c| sc.cols.get(&c.col).is_some_and(|e| e.alive.value));
+            }
+
+            Some(proj)
+        })
+        .collect()
+}
+
 /// Deterministic unique sheet name resolver (truncating safely to 31 UTF-16 code units)
 /// so concurrent creation/renaming of two sheets with the same name never panics or diverges.
 fn resolve_unique_sheet_name(raw_name: &str, id: SheetId, existing: &[String]) -> String {
@@ -2102,6 +2800,7 @@ pub struct CollabReplica {
     projection_stale: bool,
     projection_epoch: u64,
     incremental_rule_epoch: u64,
+    chunk_reassembler: AttachmentChunkReassembler,
 }
 
 impl CollabReplica {
@@ -2126,6 +2825,7 @@ impl CollabReplica {
             projection_stale: false,
             projection_epoch: 0,
             incremental_rule_epoch: 0,
+            chunk_reassembler: AttachmentChunkReassembler::default(),
         }
     }
 
@@ -4097,28 +4797,35 @@ impl CollabReplica {
     /// alongside a causal compaction watermark so the receiver's [`StateVector`] never retains
     /// permanent `out_of_order` gaps for garbage-collected superseded operations.
     pub fn export_delta_since(&self, remote_state_vector: &[u8]) -> Result<Vec<u8>, CollabError> {
-        Ok(encode_rsop_delta(&self.ops_since(remote_state_vector)?))
+        Ok(encode_rsop_delta(&self.ops_since(remote_state_vector, None)?))
     }
 
     /// Exports the same operations as [`Self::export_delta_since`] in deltas of up to `max_bytes`,
-    /// to be imported in this order; none when the remote side has seen everything.
+    /// splitting large preserved ZIP parts and media assets (`<= MAX_CHUNKED_ATTACHMENT_BYTES`)
+    /// into sequential chunks so each delta fits within `max_bytes`.
     pub fn export_deltas_since(
         &self,
         remote_state_vector: &[u8],
         max_bytes: usize,
     ) -> Result<Vec<Vec<u8>>, CollabError> {
-        Ok(encode_rsop_deltas(&self.ops_since(remote_state_vector)?, max_bytes))
+        // Reserve comfortable headroom for RSOP/op/path/mime framing so every chunk stays <= max_bytes.
+        let chunk_payload_limit = max_bytes.saturating_sub(4096).max(512);
+        Ok(encode_rsop_deltas(
+            &self.ops_since(remote_state_vector, Some(chunk_payload_limit))?,
+            max_bytes,
+        ))
     }
 
-    /// Like [`Self::export_deltas_since`], without the preserved `.xlsx` parts, media and drawings.
-    /// They refer to each other, so either all of them are sent or none.
+    /// Like [`Self::export_deltas_since`], omitting preserved `.xlsx` attachment parts, media, and
+    /// drawings while preserving core worksheet metadata (`tables`, `page_setup`, default axis sizes,
+    /// and cell extras) inside `SheetBaseline`.
     pub fn export_deltas_without_attachments(
         &self,
         remote_state_vector: &[u8],
         max_bytes: usize,
     ) -> Result<Vec<Vec<u8>>, CollabError> {
         use crate::oplog::BaselineSyncChunk;
-        let mut ops = self.ops_since(remote_state_vector)?;
+        let mut ops = self.ops_since(remote_state_vector, None)?;
         ops.retain_mut(|op| match &mut op.payload {
             OpPayload::WorkbookBaselineSync(chunk) => match &mut **chunk {
                 BaselineSyncChunk::WorkbookCore {
@@ -4132,23 +4839,46 @@ impl CollabReplica {
                     preserved_workbook_rels.clear();
                     true
                 }
-                _ => false,
+                BaselineSyncChunk::SheetBaseline { baseline, .. } => {
+                    // Drawings reference stripped `MediaEntry` assets and `raw_ext_lst` may hold
+                    // external part references, so clear only those while keeping `tables`,
+                    // `page_setup`, `default_row_px`, `default_col_px`, and `extras`.
+                    baseline.drawings.clear();
+                    baseline.raw_ext_lst = None;
+                    true
+                }
+                BaselineSyncChunk::RawZipEntry { .. }
+                | BaselineSyncChunk::RawZipEntryChunk { .. }
+                | BaselineSyncChunk::MediaEntry(_)
+                | BaselineSyncChunk::MediaEntryChunk { .. } => false,
             },
             _ => true,
         });
         Ok(encode_rsop_deltas(&ops, max_bytes))
     }
 
-    fn ops_since(&self, remote_state_vector: &[u8]) -> Result<Vec<CrdtOp>, CollabError> {
+    fn ops_since(
+        &self,
+        remote_state_vector: &[u8],
+        chunk_payload_limit: Option<usize>,
+    ) -> Result<Vec<CrdtOp>, CollabError> {
         let remote_sv = StateVector::decode(remote_state_vector)?;
         let mut out_ops = Vec::new();
 
-        if remote_sv.is_empty() {
+        let needs_baseline_sync = remote_sv.is_empty()
+            || match self.compacted_base {
+                Some(ref base) => !remote_sv.covers(&base.state_vector),
+                None => {
+                    !self.bootstrap_watermark.is_empty()
+                        && !remote_sv.covers(&self.bootstrap_watermark)
+                }
+            };
+        if needs_baseline_sync {
             let baseline_src = match self.compacted_base {
                 Some(ref base) => &base.core,
                 None => &self.state,
             };
-            out_ops.extend(baseline_src.synthesize_baseline_sync_ops());
+            out_ops.extend(baseline_src.synthesize_baseline_sync_ops(chunk_payload_limit));
         }
 
         if let Some(ref base) = self.compacted_base {
@@ -4209,38 +4939,169 @@ impl CollabReplica {
         delta_bytes: &[u8],
         now_ms: u64,
     ) -> Result<Vec<CellCoord>, CollabError> {
-        // 1. Decode and validate the entire batch before mutating any state (atomic all-or-nothing!).
+        // 1. Decode and validate ALL fallible operations (HLC drift/observe AND chunked
+        //    attachment reassembly) BEFORE mutating `self.state`, `self.oplog`, `self.state_vector`,
+        //    or `self.clock`, ensuring strict all-or-nothing batch atomicity.
         let incoming_ops = decode_rsop_delta(delta_bytes)?;
+        let mut clock_sim = self.clock;
         for op in &incoming_ops {
             if !matches!(
                 op.payload,
                 OpPayload::CompactedWatermark { .. } | OpPayload::WorkbookBaselineSync(_)
             ) {
-                self.clock.check_drift(op.hlc, now_ms)?;
+                clock_sim.observe(op.hlc, now_ms)?;
             }
         }
 
-        // 2. Apply unseen register ops idempotently, deferring compaction watermarks until all
-        //    accompanying ops in the batch have been applied regardless of op permutation order.
+        let mut chunk_undo_log: Vec<ChunkInsertUndo> = Vec::new();
+        let mut batch_touched_raw_zip: BTreeSet<String> = BTreeSet::new();
+        let mut batch_touched_media: BTreeSet<String> = BTreeSet::new();
+        let mut staged_raw_zips: Vec<(String, Arc<[u8]>)> = Vec::new();
+        let mut staged_media: Vec<rspreadsheet_model::MediaAsset> = Vec::new();
+        for op in &incoming_ops {
+            let OpPayload::WorkbookBaselineSync(ref chunk) = op.payload else {
+                continue;
+            };
+            match &**chunk {
+                crate::oplog::BaselineSyncChunk::RawZipEntryChunk {
+                    path,
+                    total_len,
+                    offset,
+                    bytes,
+                } => {
+                    let already_installed = self
+                        .state
+                        .wb_baseline
+                        .unknown_parts
+                        .raw_zip_entries
+                        .get(path)
+                        .is_some_and(|existing| existing.len() == *total_len as usize)
+                        || staged_raw_zips
+                            .iter()
+                            .any(|(p, b)| p == path && b.len() == *total_len as usize);
+                    if !already_installed {
+                        match self.chunk_reassembler.ingest_raw_zip_chunk(
+                            path,
+                            *total_len,
+                            *offset,
+                            bytes,
+                            &mut batch_touched_raw_zip,
+                            &mut chunk_undo_log,
+                        ) {
+                            Ok(Some(full_bytes)) => {
+                                staged_raw_zips.push((path.clone(), full_bytes));
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                self.chunk_reassembler.rollback_inserts(&chunk_undo_log);
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+                crate::oplog::BaselineSyncChunk::MediaEntryChunk {
+                    path,
+                    mime,
+                    deflated_meta,
+                    total_len,
+                    offset,
+                    bytes,
+                } => {
+                    let already_installed = self
+                        .state
+                        .wb_baseline
+                        .media
+                        .id_by_path(path)
+                        .and_then(|id| self.state.wb_baseline.media.get(id))
+                        .is_some_and(|asset| {
+                            let stored_len = match &asset.payload {
+                                rspreadsheet_model::MediaPayload::Raw(b) => b.len(),
+                                rspreadsheet_model::MediaPayload::Deflated {
+                                    compressed, ..
+                                } => compressed.len(),
+                            };
+                            stored_len == *total_len as usize && asset.mime == *mime
+                        })
+                        || staged_media.iter().any(|asset| {
+                            let stored_len = match &asset.payload {
+                                rspreadsheet_model::MediaPayload::Raw(b) => b.len(),
+                                rspreadsheet_model::MediaPayload::Deflated {
+                                    compressed, ..
+                                } => compressed.len(),
+                            };
+                            asset.path == *path
+                                && stored_len == *total_len as usize
+                                && asset.mime == *mime
+                        });
+                    if !already_installed {
+                        match self.chunk_reassembler.ingest_media_chunk(
+                            path,
+                            *mime,
+                            *deflated_meta,
+                            *total_len,
+                            *offset,
+                            bytes,
+                            &mut batch_touched_media,
+                            &mut chunk_undo_log,
+                        ) {
+                            Ok(Some(asset)) => {
+                                staged_media.push(asset);
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                self.chunk_reassembler.rollback_inserts(&chunk_undo_log);
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 2. Commit validated clock, staged completed attachments, and all unseen register ops
+        //    infallibly, deferring compaction watermarks until all ops in the batch are applied.
+        self.clock = clock_sim;
         let mut dirty = BTreeSet::new();
         let mut winning_ops: Vec<usize> = Vec::new();
         let mut any_applied = false;
         let mut baseline_synced = false;
         let mut deferred_watermarks: Vec<StateVector> = Vec::new();
         let has_boot = !self.bootstrap_watermark.is_empty();
+
+        if !staged_raw_zips.is_empty() || !staged_media.is_empty() {
+            let state_mut = Arc::make_mut(&mut self.state);
+            for (path, full_bytes) in staged_raw_zips {
+                state_mut
+                    .wb_baseline
+                    .unknown_parts
+                    .raw_zip_entries
+                    .insert(path, full_bytes);
+            }
+            for asset in staged_media {
+                state_mut.wb_baseline.media.insert(asset);
+            }
+            baseline_synced = true;
+            any_applied = true;
+        }
+
         for op in incoming_ops {
             if let OpPayload::CompactedWatermark { state_vector } = op.payload {
                 deferred_watermarks.push(state_vector);
                 continue;
             }
             if let OpPayload::WorkbookBaselineSync(ref chunk) = op.payload {
-                if Arc::make_mut(&mut self.state).apply_baseline_sync_chunk(chunk) {
+                if !matches!(
+                    **chunk,
+                    crate::oplog::BaselineSyncChunk::RawZipEntryChunk { .. }
+                        | crate::oplog::BaselineSyncChunk::MediaEntryChunk { .. }
+                ) && Arc::make_mut(&mut self.state).apply_baseline_sync_chunk(chunk)
+                {
                     baseline_synced = true;
                     any_applied = true;
                 }
                 continue;
             }
-            let _ = self.clock.observe(op.hlc, now_ms)?;
             if !self.state_vector.mark_seen(op.id) {
                 // Exact duplicate `(origin_peer, op_seq)` -> idempotent no-op!
                 continue;

@@ -219,6 +219,8 @@ export {
   ZH_CN_MESSAGES,
   buildSpreadsheetShadowCss,
   extractFormulaFunctionPrefix,
+  formatCollabProtocolMismatchError,
+  formatCollabRejectedOpError,
   formatSheetNameList,
   formatUnsupportedContentItems,
   getChromeMessages,

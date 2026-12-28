@@ -13,7 +13,8 @@ use rspreadsheet_model::{
 
 use crate::ast::{
     ArrayLiteralItem, AxisSpanWitness, BinaryOp, BoundAxis, BoundSheet, BuiltinOrLambda, ExprAst,
-    UnaryOp, is_external_workbook_sheet_ref,
+    StructuredItemSpec, UnaryOp, find_table_column_by_name, is_external_workbook_sheet_ref,
+    resolve_table_visual_rect,
 };
 use crate::xlfn::strip_openxml_prefix;
 
@@ -62,6 +63,8 @@ enum TokenKind {
     ExternalSheetPrefix(String),
     /// Unquoted identifier, A1 coordinate (`$A$1`, `C2`, `$D`, `$5`), or function name (`_xlfn.XLOOKUP`).
     Ident(String),
+    /// Balanced structured-reference bracket payload `[...]` (contents inside outermost brackets).
+    StructuredBracket(String),
     Plus,
     Minus,
     Star,
@@ -227,7 +230,7 @@ impl<'a> Lexer<'a> {
                 })
             }
             b'[' => {
-                // Recognize unquoted OpenXML external workbook prefix `[n]Sheet!` or `[n]!`
+                // 1. Recognize unquoted OpenXML external workbook prefix `[n]Sheet!` or `[n]!`
                 // (e.g. `[1]Sheet1!A1`, `[1]Price!$A:$B`, `[1]!GlobalRate`).
                 let mut i = start + 1;
                 let digits_start = i;
@@ -254,7 +257,50 @@ impl<'a> Lexer<'a> {
                         }
                     }
                 }
-                Err(ParseError::new(start, "unexpected character '['"))
+
+                // 2. Otherwise lex a balanced Excel structured table reference bracket `[...]`
+                // respecting single-quote escapes (`'[`, `']`, `''`, `'#`, `'@`).
+                let mut j = start + 1;
+                let mut depth = 1usize;
+                while j < self.bytes.len() {
+                    let cur = self.bytes[j];
+                    if cur == b'\'' {
+                        if j + 1 < self.bytes.len()
+                            && matches!(self.bytes[j + 1], b'\'' | b'[' | b']' | b'#' | b'@')
+                        {
+                            j += 2;
+                            continue;
+                        }
+                        j += 1;
+                        continue;
+                    }
+                    if cur == b'[' {
+                        depth += 1;
+                        if depth > 8 {
+                            return Err(ParseError::new(
+                                j,
+                                "structured reference bracket nesting too deep",
+                            ));
+                        }
+                        j += 1;
+                    } else if cur == b']' {
+                        depth -= 1;
+                        if depth == 0 {
+                            let inner = self.src[start + 1..j].to_string();
+                            self.pos = j + 1;
+                            return Ok(Token {
+                                kind: TokenKind::StructuredBracket(inner),
+                                offset: start,
+                                had_leading_space,
+                            });
+                        }
+                        j += 1;
+                    } else {
+                        let ch_len = self.src[j..].chars().next().map_or(1, char::len_utf8);
+                        j += ch_len;
+                    }
+                }
+                Err(ParseError::new(start, "unterminated '[' in structured reference"))
             }
             b'#' => {
                 if let Some((err, consumed)) = try_lex_error_literal(&self.src[start..]) {
@@ -1469,6 +1515,7 @@ impl<'a> Parser<'a> {
         matches!(
             self.peek().kind,
             TokenKind::Ident(_)
+                | TokenKind::StructuredBracket(_)
                 | TokenKind::QuotedSheetPrefix(_)
                 | TokenKind::ExternalSheetPrefix(_)
                 | TokenKind::LParen
@@ -1510,12 +1557,27 @@ impl<'a> Parser<'a> {
                 let bound_sheet = BoundSheet::External(raw.clone().into_boxed_str());
                 self.parse_after_sheet_prefix(bound_sheet, &raw, tok.offset)
             }
+            TokenKind::StructuredBracket(inner) => {
+                self.bump();
+                self.parse_structured_ref(None, &inner, tok.offset)
+            }
             TokenKind::Ident(raw_ident) => {
                 if self.peek_n(1).kind == TokenKind::Bang && !self.peek_n(1).had_leading_space {
                     self.bump();
                     self.bump();
                     let bound_sheet = self.bind_sheet_name(&raw_ident);
                     return self.parse_after_sheet_prefix(bound_sheet, &raw_ident, tok.offset);
+                }
+
+                if matches!(self.peek_n(1).kind, TokenKind::StructuredBracket(_))
+                    && !self.peek_n(1).had_leading_space
+                    && !raw_ident.contains('$')
+                {
+                    self.bump(); // table name
+                    let bracket_tok = self.bump();
+                    if let TokenKind::StructuredBracket(inner) = bracket_tok.kind {
+                        return self.parse_structured_ref(Some(&raw_ident), &inner, tok.offset);
+                    }
                 }
 
                 self.bump(); // consume identifier
@@ -1628,6 +1690,8 @@ impl<'a> Parser<'a> {
         prefix_offset: usize,
     ) -> Result<ExprAst, ParseError> {
         let next = self.peek().clone();
+        // Reject external workbook structured table refs like `[1]!Bang[Gia]` cleanly so they
+        // remain preserved verbatim instead of misbinding as local table refs.
         match next.kind {
             TokenKind::Error(CellError::Ref) => {
                 self.bump();
@@ -1661,6 +1725,7 @@ impl<'a> Parser<'a> {
                 // prefix ends with `]` (no worksheet name after the workbook bracket).
                 if matches!(&bound_sheet, BoundSheet::External(raw) if raw.ends_with(']'))
                     && !ident.contains('$')
+                    && !matches!(self.peek().kind, TokenKind::StructuredBracket(_))
                 {
                     return Ok(ExprAst::ExternalName {
                         sheet: bound_sheet,
@@ -1710,7 +1775,10 @@ impl<'a> Parser<'a> {
                     });
                 }
                 // Sheet-scoped external defined name (`[1]Sheet1!ExtPrice`, `'[2]Sheet 1'!RateTable`).
-                if matches!(bound_sheet, BoundSheet::External(_)) && !ident.contains('$') {
+                if matches!(bound_sheet, BoundSheet::External(_))
+                    && !ident.contains('$')
+                    && !matches!(self.peek().kind, TokenKind::StructuredBracket(_))
+                {
                     return Ok(ExprAst::ExternalName {
                         sheet: bound_sheet,
                         name: ident.into_boxed_str(),
@@ -1953,6 +2021,130 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn parse_structured_ref(
+        &self,
+        table_name_opt: Option<&str>,
+        raw_inner: &str,
+        offset: usize,
+    ) -> Result<ExprAst, ParseError> {
+        let (item_spec, col_start_name, col_end_name) =
+            parse_structured_bracket_inner(raw_inner, offset)?;
+
+        if let Some(tname) = table_name_opt {
+            let mut found = None;
+            'outer: for sh in &self.wb.sheets {
+                for tbl in &sh.tables {
+                    if excel_names_eq_ignore_case(&tbl.name, tname)
+                        || excel_names_eq_ignore_case(&tbl.display_name, tname)
+                    {
+                        found = Some((sh, tbl));
+                        break 'outer;
+                    }
+                }
+            }
+            let Some((sh, tbl)) = found else {
+                return Err(ParseError::new(
+                    offset,
+                    format!("unknown table {tname:?} in structured reference"),
+                ));
+            };
+            let Some((rect, _)) = resolve_table_visual_rect(sh, tbl) else {
+                return Err(ParseError::new(
+                    offset,
+                    format!("table {tname:?} has no live range"),
+                ));
+            };
+            let col_start_id = match col_start_name.as_deref() {
+                Some(cname) => {
+                    let (_, cid) = find_table_column_by_name(self.wb, sh, tbl, rect, cname)
+                        .ok_or_else(|| {
+                            ParseError::new(
+                                offset,
+                                format!("unknown column {cname:?} in table {tname:?}"),
+                            )
+                        })?;
+                    Some(cid)
+                }
+                None => None,
+            };
+            let col_end_id = match col_end_name.as_deref() {
+                Some(cname) => {
+                    let (_, cid) = find_table_column_by_name(self.wb, sh, tbl, rect, cname)
+                        .ok_or_else(|| {
+                            ParseError::new(
+                                offset,
+                                format!("unknown column {cname:?} in table {tname:?}"),
+                            )
+                        })?;
+                    Some(cid)
+                }
+                None => None,
+            };
+            return Ok(ExprAst::StructuredRef {
+                table_name: tbl.name.clone().into_boxed_str(),
+                table_sheet: Some(sh.id),
+                table_id: Some(tbl.id),
+                item_spec,
+                col_start_name: col_start_name.map(String::into_boxed_str),
+                col_start_id,
+                col_end_name: col_end_name.map(String::into_boxed_str),
+                col_end_id,
+            });
+        }
+
+        // Unqualified structured reference (`[@Gia]`, `[[#This Row],[Gia]]`, `[Gia]`, ...):
+        // validate at least one table on `owner_sheet` matches the requested column(s).
+        let Some(sh) = self.wb.sheet(self.owner_sheet) else {
+            return Err(ParseError::new(
+                offset,
+                "unqualified structured reference requires an active worksheet with a table",
+            ));
+        };
+        let mut matches_on_sheet = Vec::new();
+        for tbl in &sh.tables {
+            let Some((rect, _)) = resolve_table_visual_rect(sh, tbl) else {
+                continue;
+            };
+            let c1 = match col_start_name.as_deref() {
+                Some(cname) => match find_table_column_by_name(self.wb, sh, tbl, rect, cname) {
+                    Some((_, cid)) => Some(cid),
+                    None => continue,
+                },
+                None => None,
+            };
+            let c2 = match col_end_name.as_deref() {
+                Some(cname) => match find_table_column_by_name(self.wb, sh, tbl, rect, cname) {
+                    Some((_, cid)) => Some(cid),
+                    None => continue,
+                },
+                None => None,
+            };
+            matches_on_sheet.push((tbl.id, c1, c2));
+        }
+        if matches_on_sheet.is_empty() {
+            return Err(ParseError::new(
+                offset,
+                "unqualified structured reference does not match any table on this worksheet",
+            ));
+        }
+        let (table_id, col_start_id, col_end_id) = if matches_on_sheet.len() == 1 {
+            let (tid, c1, c2) = matches_on_sheet[0];
+            (Some(tid), c1, c2)
+        } else {
+            (None, None, None)
+        };
+        Ok(ExprAst::StructuredRef {
+            table_name: Box::from(""),
+            table_sheet: Some(sh.id),
+            table_id,
+            item_spec,
+            col_start_name: col_start_name.map(String::into_boxed_str),
+            col_start_id,
+            col_end_name: col_end_name.map(String::into_boxed_str),
+            col_end_id,
+        })
+    }
+
     fn bound_sheets_compatible(&self, s1: &BoundSheet, s2: &BoundSheet) -> bool {
         if s1 == s2 || *s2 == BoundSheet::Current {
             return true;
@@ -2189,6 +2381,7 @@ fn is_ref_expr(expr: &ExprAst) -> bool {
         expr,
         ExprAst::CellRef { .. }
             | ExprAst::RangeRef { .. }
+            | ExprAst::StructuredRef { .. }
             | ExprAst::NameRef(_)
             | ExprAst::ExternalName { .. }
             | ExprAst::FuncCall { .. }
@@ -2246,6 +2439,241 @@ fn parse_endpoint_token(s: &str) -> Option<EndpointKind> {
     }
 
     None
+}
+
+fn unescape_structured_name(raw: &str, offset: usize) -> Result<String, ParseError> {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\'' {
+            if let Some(&next) = chars.peek() {
+                if matches!(next, '\'' | '[' | ']' | '#' | '@') {
+                    chars.next();
+                    out.push(next);
+                    continue;
+                }
+            }
+            return Err(ParseError::new(
+                offset,
+                "unescaped single quote in structured reference column name",
+            ));
+        }
+        if matches!(ch, '[' | ']' | '#' | '@') {
+            return Err(ParseError::new(
+                offset,
+                format!("unescaped '{ch}' in structured reference column name"),
+            ));
+        }
+        out.push(ch);
+    }
+    if out.is_empty() {
+        return Err(ParseError::new(
+            offset,
+            "empty column name in structured reference",
+        ));
+    }
+    Ok(out)
+}
+
+fn parse_structured_specifier(raw: &str) -> Option<StructuredItemSpec> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("#All") {
+        Some(StructuredItemSpec::ALL)
+    } else if trimmed.eq_ignore_ascii_case("#Headers") {
+        Some(StructuredItemSpec::HEADERS)
+    } else if trimmed.eq_ignore_ascii_case("#Data") {
+        Some(StructuredItemSpec::DATA)
+    } else if trimmed.eq_ignore_ascii_case("#Totals") {
+        Some(StructuredItemSpec::TOTALS)
+    } else if trimmed.eq_ignore_ascii_case("#This Row") {
+        Some(StructuredItemSpec::THIS_ROW.union(StructuredItemSpec::EXPLICIT_THIS_ROW))
+    } else {
+        None
+    }
+}
+
+fn extract_one_bracket_segment(s: &str, offset: usize) -> Result<(&str, &str), ParseError> {
+    let bytes = s.as_bytes();
+    if bytes.first().copied() != Some(b'[') {
+        return Err(ParseError::new(
+            offset,
+            "expected '[' in structured reference segment",
+        ));
+    }
+    let mut i = 1usize;
+    let mut depth = 1usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' {
+            if i + 1 < bytes.len() && matches!(bytes[i + 1], b'\'' | b'[' | b']' | b'#' | b'@') {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'[' {
+            depth += 1;
+            i += 1;
+        } else if b == b']' {
+            depth -= 1;
+            if depth == 0 {
+                return Ok((&s[1..i], &s[i + 1..]));
+            }
+            i += 1;
+        } else {
+            let ch_len = s[i..].chars().next().map_or(1, char::len_utf8);
+            i += ch_len;
+        }
+    }
+    Err(ParseError::new(
+        offset,
+        "unterminated inner '[' in structured reference",
+    ))
+}
+
+fn parse_bracketed_col_or_span(
+    s: &str,
+    offset: usize,
+) -> Result<(String, Option<String>, &str), ParseError> {
+    let (seg1, rest1) = extract_one_bracket_segment(s, offset)?;
+    let c1 = unescape_structured_name(seg1, offset)?;
+    let rest_trim = rest1.trim_start();
+    if let Some(after_colon) = rest_trim.strip_prefix(':') {
+        let after_colon = after_colon.trim_start();
+        let (seg2, rest2) = extract_one_bracket_segment(after_colon, offset)?;
+        let c2 = unescape_structured_name(seg2, offset)?;
+        Ok((c1, Some(c2), rest2))
+    } else {
+        Ok((c1, None, rest1))
+    }
+}
+
+fn validate_structured_spec_combo(spec: StructuredItemSpec, offset: usize) -> Result<(), ParseError> {
+    let sem = spec.semantic_bits();
+    let valid = matches!(
+        sem,
+        0x00 // NONE
+        | 0x01 // ALL
+        | 0x02 // HEADERS
+        | 0x04 // DATA
+        | 0x08 // TOTALS
+        | 0x10 // THIS_ROW
+        | 0x06 // HEADERS | DATA
+        | 0x0C // DATA | TOTALS
+    );
+    if !valid {
+        return Err(ParseError::new(
+            offset,
+            "invalid combination of structured reference item specifiers",
+        ));
+    }
+    Ok(())
+}
+
+fn parse_structured_bracket_inner(
+    raw_inner: &str,
+    offset: usize,
+) -> Result<(StructuredItemSpec, Option<String>, Option<String>), ParseError> {
+    let trimmed = raw_inner.trim();
+    if trimmed.is_empty() {
+        return Ok((StructuredItemSpec::NONE, None, None));
+    }
+
+    // Form 1: `@` shorthand (`[@]`, `[@Col]`, `[@[Col Name]]`, `[@[Col1]:[Col2]]`)
+    if let Some(after_at) = trimmed.strip_prefix('@') {
+        let rest = after_at.trim();
+        if rest.is_empty() {
+            return Ok((StructuredItemSpec::THIS_ROW, None, None));
+        }
+        if rest.starts_with('[') {
+            let (c1, c2, rem) = parse_bracketed_col_or_span(rest, offset)?;
+            if !rem.trim().is_empty() {
+                return Err(ParseError::new(
+                    offset,
+                    "unexpected trailing tokens in '@' structured reference",
+                ));
+            }
+            return Ok((StructuredItemSpec::THIS_ROW, Some(c1), c2));
+        }
+        let col_name = unescape_structured_name(rest, offset)?;
+        return Ok((StructuredItemSpec::THIS_ROW, Some(col_name), None));
+    }
+
+    // Form 2: Nested bracket list (`[[#This Row],[Gia]]`, `[[Cot1]:[Cot2]]`, `[[#Headers],[#Data],[Gia]]`, `[[Gia]]`)
+    if trimmed.starts_with('[') {
+        let mut cur = trimmed;
+        let mut spec = StructuredItemSpec::NONE;
+        let mut col_start: Option<String> = None;
+        let mut col_end: Option<String> = None;
+
+        loop {
+            cur = cur.trim_start();
+            if cur.is_empty() {
+                return Err(ParseError::new(
+                    offset,
+                    "trailing separator in structured reference",
+                ));
+            }
+            if col_start.is_some() {
+                return Err(ParseError::new(
+                    offset,
+                    "unexpected segment after column specification in structured reference",
+                ));
+            }
+            let (seg, after_seg) = extract_one_bracket_segment(cur, offset)?;
+            let seg_trim = seg.trim();
+            if seg_trim.starts_with('#') {
+                let parsed = parse_structured_specifier(seg_trim).ok_or_else(|| {
+                    ParseError::new(
+                        offset,
+                        format!("unknown structured reference specifier {seg_trim:?}"),
+                    )
+                })?;
+                if (spec.semantic_bits() & parsed.semantic_bits()) != 0 {
+                    return Err(ParseError::new(
+                        offset,
+                        "duplicate specifier in structured reference",
+                    ));
+                }
+                spec = spec.union(parsed);
+                cur = after_seg.trim_start();
+            } else {
+                let (c1, c2, rem) = parse_bracketed_col_or_span(cur, offset)?;
+                col_start = Some(c1);
+                col_end = c2;
+                cur = rem.trim_start();
+            }
+
+            if cur.is_empty() {
+                break;
+            }
+            if let Some(next) = cur.strip_prefix(',').or_else(|| cur.strip_prefix(';')) {
+                cur = next;
+            } else {
+                return Err(ParseError::new(
+                    offset,
+                    "expected ',' between structured reference segments",
+                ));
+            }
+        }
+        validate_structured_spec_combo(spec, offset)?;
+        return Ok((spec, col_start, col_end));
+    }
+
+    // Form 3: Single item inside outer brackets (`[#Headers]`, `[#Totals]`, `[#All]`, `[#Data]`, `[#This Row]`, `[Gia]`)
+    if trimmed.starts_with('#') {
+        let parsed = parse_structured_specifier(trimmed).ok_or_else(|| {
+            ParseError::new(
+                offset,
+                format!("unknown structured reference specifier {trimmed:?}"),
+            )
+        })?;
+        return Ok((parsed, None, None));
+    }
+
+    let col_name = unescape_structured_name(trimmed, offset)?;
+    Ok((StructuredItemSpec::NONE, Some(col_name), None))
 }
 
 #[cfg(test)]

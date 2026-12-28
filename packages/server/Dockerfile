@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-# Multi-stage On-Premise / LAN Docker build for `rspreadsheet-server` (RSWS v1).
+# Multi-stage On-Premise / LAN Docker build for `rspreadsheet-server` (RSWS v2).
 # Build from the RSpreadsheet monorepo root:
 #   docker build -f packages/server/Dockerfile -t rspreadsheet-server:latest .
 

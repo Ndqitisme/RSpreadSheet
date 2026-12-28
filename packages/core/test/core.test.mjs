@@ -9078,3 +9078,713 @@ test('Loop 4 Desktop Bridge (L4-2, L4-3, L4-4, L4-5, L4-7, L4-8): save-warning t
   assert.equal(rpcLog.filter((r) => r.method === 'lan.start').length, lanBeforeContinue + 1, 'L5-5: Continue must start LAN share');
   assert.equal(mockUnsupported.hasUnsupported, false, 'L5-5: Continue must clear acknowledged unsupported report');
 });
+
+test('status bar shows workbook-level outdated cached value indicator across all 3 locales', () => {
+  const dom = installPhase2DomMock();
+  try {
+    const el = dom.mountElement((elem) => {
+      elem.setAttribute('locale', 'vi-VN');
+    });
+    let staleCount = 3;
+    el.backend.getStaleExternalFormulaCount = () => staleCount;
+
+    for (const [loc, expectedSub] of [
+      ['vi-VN', '3 ô dùng giá trị cũ'],
+      ['en-US', '3 outdated cached value(s)'],
+      ['zh-CN', '3 个单元格使用过时缓存值'],
+    ]) {
+      el.setAttribute('locale', loc);
+      el.updateStatusBar();
+      const chip = el.shadowRoot.querySelector('.rs-stale-chip');
+      assert.ok(chip && !chip.hidden, `${loc}: stale status chip must be visible`);
+      assert.equal(chip.textContent, expectedSub);
+    }
+
+    staleCount = 0;
+    el.updateStatusBar();
+    const chip = el.shadowRoot.querySelector('.rs-stale-chip');
+    assert.ok(chip && chip.hidden, 'stale status chip must hide once stale count reaches 0');
+    el.disconnectedCallback();
+  } finally {
+    dom.restore();
+  }
+});
+
+test('protocol version mismatch surfaces localized client/server update guidance before welcome in all 3 locales', async () => {
+  const dom = installPhase2DomMock();
+  try {
+    for (const [locale, expectedClientHint, expectedServerHint, forbiddenClockHint] of [
+      ['vi-VN', 'cập nhật ứng dụng', 'cập nhật máy chủ', 'ngày giờ'],
+      ['en-US', 'update the application', 'Update the collaboration server', 'date and time'],
+      ['zh-CN', '更新应用程序', '更新协作服务器', '日期时间'],
+    ]) {
+      const el = dom.mountElement((elem) => {
+        elem.setAttribute('locale', locale);
+      });
+
+      // Pre-welcome INVALID_PROTOCOL (1001) on attachCollabSession must NOT be swallowed while joined=false
+      let callbacks;
+      const detach = el.attachCollabSession({
+        state: 'connecting',
+        subscribe: (cb) => ((callbacks = cb), () => {}),
+        connect: async () => {},
+        disconnect: async () => {},
+        sendDelta: async () => {},
+        sendPresence() {},
+      });
+
+      callbacks.onError({
+        code: 1001,
+        message: 'Unsupported RSWS protocol version 2; expected 3 (client update required).',
+        retryable: false,
+        clientProtocolVersion: 2,
+        serverProtocolVersion: 3,
+        upgradeTarget: 'client',
+      });
+      const banner = el.shadowRoot.querySelector('.rs-error-banner');
+      const bannerText = el.shadowRoot.querySelector('.rs-error-banner-text');
+      assert.ok(banner && !banner.hidden, `${locale}: version mismatch banner must appear before welcome`);
+      assert.ok(
+        bannerText.textContent.includes(expectedClientHint),
+        `${locale}: expected client update hint (${expectedClientHint}), got ${bannerText.textContent}`,
+      );
+      assert.ok(
+        !bannerText.textContent.includes(forbiddenClockHint),
+        `${locale}: must never blame system clock (${bannerText.textContent})`,
+      );
+
+      // Server outdated (client v2 -> server v1)
+      callbacks.onError({
+        code: 1001,
+        message: 'Unsupported RSWS protocol version 2; expected 1.',
+        retryable: false,
+        clientProtocolVersion: 2,
+        serverProtocolVersion: 1,
+        upgradeTarget: 'server',
+      });
+      assert.ok(
+        bannerText.textContent.toLowerCase().includes(expectedServerHint.toLowerCase()),
+        `${locale}: expected server update hint (${expectedServerHint}), got ${bannerText.textContent}`,
+      );
+      assert.ok(
+        !bannerText.textContent.includes(forbiddenClockHint),
+        `${locale}: must never blame system clock (${bannerText.textContent})`,
+      );
+
+      detach();
+      el.disconnectedCallback();
+    }
+  } finally {
+    dom.restore();
+  }
+});
+
+test('rejected collaboration edits show distinct localized save-copy guidance and unsynced status in all 3 locales', () => {
+  const dom = installPhase2DomMock();
+  try {
+    for (const [locale, forbiddenSub, tooLargeSub, malformedSub, unsyncedSub, forbiddenClock] of [
+      ['vi-VN', 'bản sao .xlsx', '16 MiB', 'bản sao .xlsx', '2 thay đổi chưa đồng bộ', 'ngày giờ'],
+      ['en-US', '.xlsx copy', '16 MiB', '.xlsx copy', '2 unsynced change(s)', 'date and time'],
+      ['zh-CN', '.xlsx 副本', '16 MiB', '.xlsx 副本', '2 项更改未同步', '日期时间'],
+    ]) {
+      const el = dom.mountElement((elem) => {
+        elem.setAttribute('locale', locale);
+      });
+      const rsErrors = [];
+      el.addEventListener('rs-error', (ev) => rsErrors.push(ev.detail));
+
+      let callbacks;
+      const detach = el.attachCollabSession({
+        state: 'connected',
+        subscribe: (cb) => ((callbacks = cb), () => {}),
+        connect: async () => {},
+        disconnect: async () => {},
+        sendDelta: async () => {},
+        sendPresence() {},
+      });
+      callbacks.onWelcome({
+        assignedPeerId: 1,
+        colorSlot: 0,
+        missingDelta: new Uint8Array(0),
+        activePeers: [],
+      });
+
+      const bannerText = el.shadowRoot.querySelector('.rs-error-banner-text');
+
+      callbacks.onError({
+        code: 2004,
+        message: 'Read-only session is not permitted to modify the workbook.',
+        retryable: false,
+        rejectedSeq: 1,
+        rejectedCount: 1,
+        localChangeUnsynced: true,
+      });
+      assert.ok(bannerText.textContent.includes(forbiddenSub), `${locale} 2004: ${bannerText.textContent}`);
+      assert.ok(!bannerText.textContent.includes(forbiddenClock), `${locale} 2004 clock leak`);
+
+      callbacks.onError({
+        code: 1003,
+        message: 'RSWS frame exceeds 16 MiB.',
+        retryable: false,
+        rejectedSeq: 2,
+        rejectedCount: 2,
+        localChangeUnsynced: true,
+      });
+      assert.ok(bannerText.textContent.includes(tooLargeSub), `${locale} 1003: ${bannerText.textContent}`);
+      assert.ok(!bannerText.textContent.includes(forbiddenClock), `${locale} 1003 clock leak`);
+
+      el.updateStatusBar();
+      const syncChip = el.shadowRoot.querySelector('.rs-sync-chip');
+      assert.ok(
+        syncChip && syncChip.textContent.includes(unsyncedSub),
+        `${locale}: sync chip should display unsynced count (${unsyncedSub}), got ${syncChip?.textContent}`,
+      );
+
+      callbacks.onError({
+        code: 1002,
+        message: 'Invalid RSOP delta payload.',
+        retryable: false,
+        rejectedSeq: 3,
+        rejectedCount: 3,
+        localChangeUnsynced: true,
+      });
+      assert.ok(bannerText.textContent.includes(malformedSub), `${locale} 1002: ${bannerText.textContent}`);
+      assert.ok(!bannerText.textContent.includes(forbiddenClock), `${locale} 1002 clock leak`);
+
+      assert.equal(rsErrors.at(-1).rejectedCount, 3);
+      assert.equal(rsErrors.at(-1).localChangeUnsynced, true);
+
+      detach();
+      el.disconnectedCallback();
+    }
+  } finally {
+    dom.restore();
+  }
+});
+
+test('WasmBackendAdapter adopts room timezone from SERVER_WELCOME and restores local timezone on collabLeave', async () => {
+  const FIXED_UNIX_MS = Date.UTC(2026, 11, 27, 23, 30, 0); // 2026-12-27T23:30:00Z
+  const localTz = -300; // Host machine is in UTC-5 (2026-12-27 18:30)
+
+  const makeMockEngine = () => {
+    let tz = 0;
+    let clock = FIXED_UNIX_MS;
+    return {
+      get tz() {
+        return tz;
+      },
+      set_timezone_offset_minutes(v) {
+        tz = v;
+      },
+      get_timezone_offset_minutes() {
+        return tz;
+      },
+      set_clock_unix_ms(ms) {
+        clock = ms;
+      },
+      set_locale() {},
+      set_table_mode() {},
+      set_theme_tokens() {},
+      set_cell_coord_tags() {},
+      set_selection() {},
+      set_peers() {},
+      set_collab_peer_id() {},
+      sheet_names() {
+        return ['Sheet1'];
+      },
+      sheet_tab_colors() {
+        return new Uint32Array([0]);
+      },
+      sheet_hidden_flags() {
+        return new Uint8Array([0]);
+      },
+      sheet_ids() {
+        return new Uint32Array([1]);
+      },
+      active_sheet() {
+        return 0;
+      },
+      used_bounds() {
+        return new Uint32Array([0, 0, 0, 0]);
+      },
+      sheet_metrics() {
+        return new Float64Array([100, 26, 22, 100, 44, 24, 0, 0, 0, 0, 2600, 2200]);
+      },
+      set_grid_dimensions() {},
+      ensure_grid() {},
+      set_active_sheet() {},
+      recalculate() {
+        return 1;
+      },
+      collab_state_vector() {
+        return new Uint8Array(0);
+      },
+      collab_apply_remote_delta() {
+        return true;
+      },
+      free() {},
+    };
+  };
+
+  let lastEngine = makeMockEngine();
+  const fakeModule = {
+    WorkbookEngine: class {
+      constructor() {
+        lastEngine = makeMockEngine();
+        return lastEngine;
+      }
+      static join_room(_loc, _peer, _delta, _now) {
+        lastEngine = makeMockEngine();
+        return lastEngine;
+      }
+    },
+    memory: new WebAssembly.Memory({ initial: 1 }),
+  };
+
+  const backend = new WasmBackendAdapter({
+    localeId: 'en-US',
+    clockUnixMs: () => FIXED_UNIX_MS,
+    timezoneOffsetMinutes: () => localTz,
+    wasmModule: fakeModule,
+  });
+  await backend.whenReady();
+  assert.equal(lastEngine.tz, -300, 'standalone workbook starts in host local timezone (-300)');
+  assert.equal(backend.getTimezoneOffsetMinutes(), -300);
+
+  // Joining a room configured with UTC+7 (+420) applies +420 even though host is UTC-5
+  backend.collabJoin(1, null, FIXED_UNIX_MS, 420);
+  assert.equal(lastEngine.tz, 420, 'collab room must apply server room timezone (+420)');
+  assert.equal(backend.getTimezoneOffsetMinutes(), 420);
+
+  // Leaving the room restores the host local timezone (-300)
+  backend.collabLeave();
+  assert.equal(lastEngine.tz, -300, 'leaving collab room must restore host local timezone (-300)');
+  assert.equal(backend.getTimezoneOffsetMinutes(), -300);
+
+  // Default room (omitted offset) uses UTC (0)
+  backend.collabJoin(2, null, FIXED_UNIX_MS);
+  assert.equal(lastEngine.tz, 0, 'default collab room without explicit offset uses UTC (0)');
+
+  backend.dispose();
+});
+
+test('toolbar export XLSX preserves unsupportedContent until host confirms save succeeded', async () => {
+  const dom = installPhase2DomMock();
+  try {
+    const el = dom.mountElement();
+    let clearCalls = 0;
+    let activeReport = {
+      hasUnsupported: true,
+      protectedSheets: [],
+      externalFormulaCount: 0,
+      externalFormulaSheets: [],
+      controlCount: 1,
+      controlSheets: ['Sheet1'],
+      oleObjectCount: 0,
+      oleObjectSheets: [],
+      unshiftedFormulaCount: 0,
+      unshiftedFormulaSheets: [],
+    };
+    el.backend.getUnsupportedContent = () => activeReport;
+    el.backend.clearUnsupportedContent = () => {
+      clearCalls += 1;
+      activeReport = { ...activeReport, hasUnsupported: false, controlCount: 0, controlSheets: [] };
+    };
+    el.saveXlsx = async () => new Uint8Array([0x50, 0x4b, 0x03, 0x04]);
+
+    // Host intercepts save warning and chooses 'continue'
+    el.addEventListener('rs-save-warning', (ev) => {
+      ev.preventDefault();
+      ev.detail.respondWith('continue');
+    });
+
+    let exportDetail = null;
+    let stillUnsupportedAtExportDispatch = false;
+    el.addEventListener('rs-export', (ev) => {
+      exportDetail = ev.detail;
+      stillUnsupportedAtExportDispatch = el.getUnsupportedContent().hasUnsupported;
+    });
+
+    // Trigger export menu and click XLSX export item
+    const allButtons = [];
+    const walkBtns = (node) => {
+      if (!node) return;
+      if (node.tagName === 'BUTTON') allButtons.push(node);
+      for (const ch of node.children ?? []) walkBtns(ch);
+    };
+    walkBtns(el.shadowRoot);
+    const exportBtn = allButtons.find(
+      (b) => b.getAttribute?.('aria-label') === el.controller.messages.exportXlsx,
+    );
+    assert.ok(exportBtn, 'export menu button must exist');
+    exportBtn.dispatchEvent(new globalThis.CustomEvent('click'));
+    const postClickButtons = [];
+    const walkPost = (node) => {
+      if (!node) return;
+      if (node.tagName === 'BUTTON') postClickButtons.push(node);
+      for (const ch of node.children ?? []) walkPost(ch);
+    };
+    walkPost(el.shadowRoot);
+    const menuItems = postClickButtons.filter((b) => !allButtons.includes(b));
+    assert.ok(menuItems.length > 0, 'export popover menu must contain XLSX export item');
+    menuItems[0].dispatchEvent(new globalThis.CustomEvent('click'));
+
+    // Wait for async confirmOverwriteSave + saveXlsx
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    assert.ok(exportDetail, 'rs-export event must be dispatched');
+    assert.equal(exportDetail.format, 'xlsx');
+    assert.equal(
+      stillUnsupportedAtExportDispatch,
+      true,
+      'unsupportedContent must NOT be cleared before host confirms save succeeded',
+    );
+    assert.equal(clearCalls, 0, 'element must not prematurely clear unsupportedContent');
+
+    // Once host confirms save succeeded, host explicitly calls clearUnsupportedContent()
+    el.clearUnsupportedContent();
+    assert.equal(clearCalls, 1);
+    assert.equal(el.getUnsupportedContent().hasUnsupported, false);
+
+    el.disconnectedCallback();
+  } finally {
+    dom.restore();
+  }
+});
+
+test('ATTACHMENTS_OMITTED (4002) shows localized banner in vi/en/zh-CN without disconnecting, including before async whenReady resolves', async () => {
+  const dom = installPhase2DomMock();
+  try {
+    for (const [locale, expectedFragment] of [
+      ['vi-VN', 'tệp đính kèm'],
+      ['en-US', 'oversized attachments'],
+      ['zh-CN', '过大的附件'],
+    ]) {
+      const el = dom.mountElement((host) => host.setAttribute('locale', locale));
+      let resolveReady = null;
+      const readyPromise = new Promise((resolve) => {
+        resolveReady = resolve;
+      });
+      // Simulate WasmBackendAdapter whose whenReady() resolves asynchronously AFTER SERVER_WELCOME + 4002 arrive.
+      el.backend.whenReady = () => readyPromise;
+      let cbs = null;
+      const fakeSession = {
+        state: 'connected',
+        activePeers: [],
+        subscribe(callbacks) {
+          cbs = callbacks;
+          return () => {};
+        },
+        async sendDelta() {},
+        sendPresence() {},
+        async disconnect() {},
+      };
+      el.attachCollabSession(fakeSession);
+      cbs.onWelcome?.({
+        assignedPeerId: 2,
+        colorSlot: 0,
+        activePeers: [],
+        roomTimezoneOffsetMinutes: 0,
+      });
+      cbs.onError({
+        code: 4002,
+        message: 'One or more oversized attachments were omitted from live sync; server saves still preserve them.',
+        retryable: false,
+      });
+
+      const banner = el.shadowRoot.querySelector('.rs-error-banner');
+      assert.equal(banner.hidden, false, `${locale}: error banner must be visible for 4002 before whenReady settles`);
+      assert.ok(
+        banner.textContent.toLowerCase().includes(expectedFragment.toLowerCase()),
+        `${locale}: expected '${expectedFragment}' in '${banner.textContent}'`,
+      );
+      if (locale !== 'en-US') {
+        assert.ok(
+          !banner.textContent.includes('One or more oversized'),
+          `${locale}: must not leak raw English server reason string`,
+        );
+      }
+
+      resolveReady?.();
+      await readyPromise;
+      el.disconnectedCallback();
+    }
+  } finally {
+    dom.restore();
+  }
+});
+
+test('readOnly view toggles keep local preview without mutating persisted .xlsx or firing rs-view-change and disable share-lan', async () => {
+  const dom = installPhase2DomMock();
+  try {
+    let viewChangeCount = 0;
+    const el = dom.mountElement((host) => {
+      host.setAttribute('readonly', '');
+      host.addEventListener('rs-view-change', () => {
+        viewChangeCount += 1;
+      });
+    });
+
+    // 1. share-lan toolbar button must be disabled in readOnly mode
+    const shareLanBtn = el.shadowRoot
+      .querySelectorAll('button')
+      .find((b) => b.getAttribute?.('aria-label') === el.controller.messages.shareLan);
+    assert.ok(shareLanBtn, 'share-lan button must exist when app actions are visible');
+    assert.equal(shareLanBtn.disabled, true, 'share-lan button must be disabled in readOnly mode');
+
+    // 2. Ctrl+` in readOnly mode toggles local view override without mutating persisted sheet flags or firing rs-view-change
+    const contentBefore = el.backend.getContentVersion();
+    assert.equal(el.backend.getSheetViewFlags(0).showFormulas, false);
+    el.inputController.handleKeyDown({ key: '`', ctrlKey: true, preventDefault() {} });
+    assert.equal(el.backend.getSheetViewFlags(0).showFormulas, true);
+    assert.equal(viewChangeCount, 0, 'readOnly local view toggle must not emit rs-view-change');
+    assert.equal(
+      el.backend.getContentVersion(),
+      contentBefore,
+      'readOnly local view toggle must not bump persisted workbook contentVersion',
+    );
+
+    // Exported workbook state must NOT persist readOnly showFormulas=true!
+    const persisted = el.backend.getPersistedSheetViewFlags?.(0);
+    assert.deepEqual(
+      persisted,
+      { showGridlines: true, showFormulas: false },
+      'persisted workbook view flags must remain unchanged after readOnly Ctrl+` toggle',
+    );
+
+    el.disconnectedCallback();
+  } finally {
+    dom.restore();
+  }
+});
+
+test('saveWarning messages accurately reflect preserved sheetProtection and externalFormulas across vi-VN, en-US, zh-CN', () => {
+  assert.equal(VI_VN_MESSAGES.saveWarningSheetProtection.includes('sẽ bị gỡ bỏ'), false);
+  assert.equal(VI_VN_MESSAGES.saveWarningExternalFormulas.includes('chuyển thành giá trị tĩnh'), false);
+  assert.equal(EN_US_MESSAGES.saveWarningSheetProtection.toLowerCase().includes('will be removed'), false);
+  assert.equal(EN_US_MESSAGES.saveWarningExternalFormulas.toLowerCase().includes('converted to static'), false);
+  assert.equal(ZH_CN_MESSAGES.saveWarningSheetProtection.includes('将被移除'), false);
+  assert.equal(ZH_CN_MESSAGES.saveWarningExternalFormulas.includes('将转为静态值'), false);
+});
+
+test('zh-CN WASM_FORMULA_ERROR localizes parser diagnostics without leaking raw English words', () => {
+  const dom = installPhase2DomMock();
+  try {
+    const el = dom.mountElement((host) => host.setAttribute('locale', 'zh-CN'));
+    const zhMsg = el.localizeEngineMessage(
+      '[WASM_FORMULA_ERROR] Công thức không hợp lệ tại vị trí byte 5: unexpected token ")" / Invalid formula syntax at byte 5: unexpected token ")".',
+    );
+    assert.ok(/[\u4E00-\u9FFF]/.test(zhMsg), `expected Chinese formula error, got: ${zhMsg}`);
+    assert.equal(
+      /\b(unexpected|token|syntax|expected|invalid|missing)\b/i.test(zhMsg),
+      false,
+      `zh-CN WASM_FORMULA_ERROR must not leak English parser text: ${zhMsg}`,
+    );
+    el.disconnectedCallback();
+  } finally {
+    dom.restore();
+  }
+});
+
+test('WasmBackendAdapter.loadBytes re-fetches binding after xlsLoader reset and frees unadopted engine on failure', async () => {
+  let gen = 0;
+  let freedEngines = 0;
+  let staleConstructorCalled = false;
+
+  const makeBinding = (myGen) => ({
+    isStale: () => myGen !== gen,
+    WorkbookEngine: class {
+      static load_bytes() {
+        if (myGen !== gen) staleConstructorCalled = true;
+        return {
+          set_locale() {},
+          set_timezone_offset_minutes() {},
+          set_clock_unix_ms() {},
+          recalculate() {
+            throw new Error('simulated non-trap recalc failure');
+          },
+          free() {
+            freedEngines += 1;
+          },
+        };
+      }
+      constructor() {}
+      set_table_mode() {}
+      set_timezone_offset_minutes() {}
+      set_clock_unix_ms() {}
+      set_cell_coord_tags() {}
+      set_sheet_metrics() {}
+      sheet_names() {
+        return ['Sheet1'];
+      }
+      sheet_tab_colors() {
+        return new Uint32Array([0]);
+      }
+      sheet_hidden_flags() {
+        return new Uint8Array([0]);
+      }
+      sheet_ids() {
+        return new Uint32Array([0]);
+      }
+      sheet_metrics() {
+        return new Float64Array([100, 26, 24, 100, 44, 28, 0, 0, 2600, 2400]);
+      }
+      list_sheets() {
+        return JSON.stringify([{ index: 0, name: 'Sheet1', hidden: false }]);
+      }
+      active_sheet() {
+        return 0;
+      }
+      used_bounds() {
+        return new Uint32Array([0, 0]);
+      }
+      ensure_grid() {}
+      set_selection() {}
+      set_peers() {}
+      set_peer_presence() {}
+      free() {}
+    },
+  });
+
+  const ole2Dummy = new Uint8Array([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 0, 0]);
+  const backend = new WasmBackendAdapter({
+    wasmModule: async () => {
+      gen += 1;
+      return makeBinding(gen);
+    },
+    xlsLazyLoader: async () => {
+      // Simulate a trap reset invalidating gen 1 while async .xls conversion is in flight!
+      gen += 1;
+      return { kind: 'xlsx-bytes', bytes: new Uint8Array([0x50, 0x4b, 0x03, 0x04]) };
+    },
+  });
+
+  await assert.rejects(
+    () => backend.loadBytes(ole2Dummy, true),
+    /simulated non-trap recalc failure/,
+  );
+  assert.equal(staleConstructorCalled, false, 'loadBytes must refresh stale binding after await xlsLoader()');
+  assert.equal(freedEngines, 1, 'loadBytes must free unadopted WorkbookEngine when recalculate() throws');
+  backend.dispose();
+});
+
+test('stale cached formula hints separate unparseable internal formulas from external cache errors, non-version 1001 avoids mismatch text, reconnect syncs timezone, and rejected_deltas restore with actions', async () => {
+  const dom = installPhase2DomMock();
+  try {
+    const el = dom.mountElement((host) => host.setAttribute('locale', 'en-US'));
+    const origGetSnap = el.backend.getCellSnapshot.bind(el.backend);
+    let mode = 'unparseable';
+    el.backend.getCellSnapshot = (sheet, row, col) => {
+      const base = origGetSnap(sheet, row, col);
+      if (mode === 'unparseable') {
+        return { ...base, unparseableFormula: true, staleCachedFormula: true, staleExternalFormula: false };
+      }
+      if (mode === 'downstream') {
+        return { ...base, staleCachedFormula: true, staleExternalFormula: false };
+      }
+      return { ...base, staleExternalFormula: true, staleCachedFormula: true };
+    };
+
+    el.refreshFormulaBar({ row: 0, col: 0 });
+    const badge = el.shadowRoot.querySelector('.rs-formula-status-badge');
+    assert.equal(badge.dataset.kind, 'unparseable');
+    assert.equal(badge.textContent, el.controller.messages.unparseableFormulaHint);
+
+    mode = 'downstream';
+    el.refreshFormulaBar({ row: 0, col: 1 });
+    assert.equal(badge.dataset.kind, 'stale-cached');
+    assert.equal(badge.textContent, el.controller.messages.staleCachedFormulaHint);
+
+    mode = 'external';
+    el.refreshFormulaBar({ row: 0, col: 2 });
+    assert.equal(badge.dataset.kind, 'stale-external');
+    assert.equal(badge.textContent, el.controller.messages.staleExternalFormulaHint);
+    assert.ok(
+      el.controller.messages.staleCachedCellsBadge.toLowerCase().includes('outdated'),
+      'en-US staleCachedCellsBadge must include outdated',
+    );
+
+    // Non-version 1001 protocol error must NOT claim protocol version mismatch!
+    let cbs = null;
+    let storedRejected = 2;
+    let lastTz = null;
+    el.backend.setRoomTimezoneOffsetMinutes = (tz) => {
+      lastTz = tz;
+    };
+    const fakeSession = {
+      state: 'connected',
+      subscribe(callbacks) {
+        cbs = callbacks;
+        return () => {};
+      },
+      async connect() {},
+      async disconnect() {},
+      async sendDelta() {},
+      sendPresence() {},
+      async getRejectedCount() {
+        return storedRejected;
+      },
+      async discardRejectedDeltas() {
+        const n = storedRejected;
+        storedRejected = 0;
+        return n;
+      },
+      async requeueRejectedDeltas() {
+        return 0;
+      },
+    };
+    el.attachCollabSession(fakeSession);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(el.controller.unsyncedRejectedCount, 2, 'persisted rejected count must be restored on attach');
+
+    // Non-version 1001 error (e.g. Invalid roomId) must use syncFailed, not syncVersionMismatchUnknown.
+    cbs.onError({ code: 1001, message: 'Invalid roomId', retryable: false });
+    const banner = el.shadowRoot.querySelector('.rs-error-banner');
+    assert.equal(banner.hidden, false);
+    assert.ok(
+      !banner.textContent.toLowerCase().includes('protocol version'),
+      `non-version 1001 must not say protocol version mismatch: ${banner.textContent}`,
+    );
+
+    // Reconnect SERVER_WELCOME updates roomTimezoneOffsetMinutes even when already joined!
+    cbs.onWelcome({ assignedPeerId: 2, colorSlot: 0, activePeers: [], roomTimezoneOffsetMinutes: 420 });
+    cbs.onWelcome({ assignedPeerId: 2, colorSlot: 0, activePeers: [], roomTimezoneOffsetMinutes: -300 });
+    assert.equal(lastTz, -300, 'reconnect onWelcome must propagate updated roomTimezoneOffsetMinutes');
+
+    // Rejected-deltas banner keeps buttons attached ONLY for collab unsynced state,
+    // translates BOTH message & button labels on live locale changes, and detaches on local errors.
+    el.setAttribute('locale', 'vi-VN');
+    cbs.onError({ code: 'UNSYNCED_REJECTED_DELTAS', rejectedCount: 2, message: 'unsynced', retryable: false });
+    const actionsVi = banner.querySelector('.rs-error-banner-actions');
+    assert.ok(actionsVi && actionsVi.hidden === false, 'collab unsynced banner must mount visible action buttons');
+    assert.ok(banner.textContent.includes('2 thay đổi cục bộ'), `expected vi-VN unsynced text: ${banner.textContent}`);
+    assert.equal(actionsVi.children[0].textContent, 'Gửi lại');
+
+    el.setAttribute('locale', 'en-US');
+    assert.ok(
+      banner.textContent.includes('2 previously rejected local change(s)'),
+      `locale switch to en-US must translate unsynced banner body: ${banner.textContent}`,
+    );
+    assert.equal(actionsVi.children[0].textContent, 'Retry');
+
+    el.setAttribute('locale', 'zh-CN');
+    assert.ok(
+      banner.textContent.includes('2 项此前被服务器拒绝的本地更改'),
+      `locale switch to zh-CN must translate unsynced banner body: ${banner.textContent}`,
+    );
+    assert.equal(actionsVi.children[0].textContent, '重试');
+
+    // Local showErrorMessage must detach .rs-error-banner-actions so non-collab banners have 0 stray buttons.
+    el.showErrorMessage('Local validation failure');
+    assert.equal(banner.querySelector('.rs-error-banner-actions'), null, 'showErrorMessage must detach collab action buttons');
+
+    // Discarding rejected deltas via controller clears count back to 0.
+    const removed = await el.controller.discardRejectedCollabChanges();
+    assert.equal(removed, 2);
+    assert.equal(el.controller.unsyncedRejectedCount, 0);
+
+    el.disconnectedCallback();
+  } finally {
+    dom.restore();
+  }
+});

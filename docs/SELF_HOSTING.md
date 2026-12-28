@@ -1,6 +1,6 @@
 # Hướng dẫn Tự Triển khai Máy chủ Cộng tác LAN / On-Premise (`rspreadsheet-server`)
 
-`rspreadsheet-server` là máy chủ cộng tác bảng tính thời gian thực (`RSWS v1`) viết bằng Rust (`#![forbid(unsafe_code)]`, `0` phụ thuộc cơ sở dữ liệu ngoài), lưu bền vững bằng Write-Ahead Log `.rswal` có kiểm tổng CRC-32 và ghi tệp `.xlsx` nguyên tử kèm bản sao lưu `.xlsx.bak`.
+`rspreadsheet-server` là máy chủ cộng tác bảng tính thời gian thực (`RSWS v2`) viết bằng Rust (`#![forbid(unsafe_code)]`, `0` phụ thuộc cơ sở dữ liệu ngoài), lưu bền vững bằng Write-Ahead Log `.rswal` có kiểm tổng CRC-32 và ghi tệp `.xlsx` nguyên tử kèm bản sao lưu `.xlsx.bak`.
 
 ---
 
@@ -92,6 +92,7 @@ Khi cùng đặt cả hai, **cờ CLI ghi đè biến môi trường**. Luôn ư
 | `--room <ROOM_ID>` | `RSPREADSHEET_ROOM` | `default` *(hoặc suy từ tên `--xlsx`)* | Khóa cố định 1 phòng (`[a-zA-Z0-9_-]{1,64}`, chặn path traversal & tên thiết bị Windows). |
 | `--data-dir <DIR>` | `RSPREADSHEET_DATA_DIR` | `rspreadsheet-data` *(hoặc `.rspreadsheet-wal` cạnh `--xlsx`)* | Thư mục lưu `.rswal` WAL và `.xlsx` bền vững (không bao giờ mặc định vào `%TEMP%`). |
 | `--xlsx <FILE.xlsx>` | `RSPREADSHEET_XLSX` | *(không)* | Chia sẻ 1 tệp `.xlsx` cụ thể kèm lưu nguyên tử & sao lưu `.xlsx.bak`. |
+| `--timezone <OFFSET>` | `RSPREADSHEET_TIMEZONE` | `UTC` | Múi giờ của phòng cộng tác (`UTC`, `Z`, `+07:00`, `-05:00`, `-720..+840` phút), đồng bộ qua `SERVER_WELCOME` để `TODAY()`/`NOW()` khớp nhau giữa các máy khách và bản xuất từ máy chủ. |
 | `--pin <6-DIGITS>` | `RSPREADSHEET_PIN` | *(tự sinh CSPRNG nếu không có auth nào khác)* | Mã PIN 6 chữ số (`000000..999999`) quyền đọc-ghi. |
 | `--token <TOKEN>` | `RSPREADSHEET_TOKEN` | *(không)* | Bearer token tĩnh quyền đọc-ghi (`ReadWrite`). |
 | `--read-only-token <TOKEN>` | `RSPREADSHEET_READ_ONLY_TOKEN` | *(không)* | Bearer token tĩnh quyền chỉ xem (`ReadOnly`, phải khác `--token`). |
@@ -168,7 +169,7 @@ rspreadsheet-server \
 ### Múi giờ chuẩn trong phòng cộng tác (`NOW()`, `TODAY()` và định dạng theo ngày)
 
 - Khi mở bảng tính cục bộ (không kết nối phòng cộng tác), `NOW()`, `TODAY()` và quy tắc định dạng có điều kiện theo thời gian (`TimePeriod`, ví dụ *Hôm nay*) luôn dùng **múi giờ cục bộ của trình duyệt/hệ điều hành** (tự cập nhật khi chuyển giờ mùa hè DST).
-- Khi kết nối vào một phòng cộng tác trên `rspreadsheet-server`, mọi thành viên tự động dùng chung **một múi giờ chuẩn duy nhất là UTC (`+00:00`)** khớp với lõi tính toán trên máy chủ, để các máy ở múi giờ khác nhau không bao giờ lệch kết quả công thức. Khi ngắt kết nối khỏi phòng và quay về chế độ cục bộ, múi giờ cục bộ của thiết bị được khôi phục lại ngay.
+- Khi kết nối vào một phòng cộng tác trên `rspreadsheet-server`, mặc định mọi thành viên dùng chung **UTC (`+00:00`)**. Đội nhóm làm việc trong cùng một múi giờ có thể đặt múi giờ chung cho phòng qua cờ `--timezone` (ví dụ `--timezone +07:00`) hoặc biến môi trường `RSPREADSHEET_TIMEZONE=+07:00` (chấp nhận `UTC`, `±HH:MM`, `UTC±H`, hoặc số phút `-720..=840`; cờ CLI ghi đè biến môi trường). Máy chủ gửi múi giờ phòng qua `SERVER_WELCOME` để mọi trình duyệt/ứng dụng và tệp `.xlsx` xuất ra từ máy chủ luôn tính `TODAY()`, `NOW()` và quy tắc `TimePeriod` trùng khớp tuyệt đối; khi rời phòng, múi giờ cục bộ của thiết bị được khôi phục ngay.
 
 ---
 
@@ -176,10 +177,10 @@ rspreadsheet-server \
 
 | Endpoint | Phương thức | Xác thực | Mô tả |
 |---|---|---|---|
-| `/health` | `GET` | Kiểm IP lockout | Trả JSON `{ "status": "ok", "protocol": "rsws-v1", "protocol_version": 1, "active_rooms": N }`. |
-| `/api/rooms/{room}/info` | `GET` | Bắt buộc | Trả thống kê phòng (`active_peers`, `sheet_count`, `oplog_len`, `wal_bytes`, `dirty_since_save`, `role`). |
+| `/health` | `GET` | Kiểm IP lockout | Trả JSON `{ "status": "ok", "protocol": "rsws-v2", "protocol_version": 2, "active_rooms": N }`. |
+| `/api/rooms/{room}/info` | `GET` | Bắt buộc | Trả thống kê phòng (`active_peers`, `sheet_count`, `oplog_len`, `wal_bytes`, `dirty_since_save`, `role`, `room_timezone_offset_minutes`). |
 | `/api/rooms/{room}/export.xlsx` | `GET` | Bắt buộc | Tải về ảnh chụp `.xlsx` mới nhất của phòng. |
-| `/ws` và `/ws/{room}` | `GET` (Upgrade) | Qua `CLIENT_HELLO` (hoặc HTTP header) | Kênh nhị phân `RSWS v1` đồng bộ `OP_DELTA` và `PRESENCE_UPDATE`. |
+| `/ws` và `/ws/{room}` | `GET` (Upgrade) | Qua `CLIENT_HELLO` (hoặc HTTP header) | Kênh nhị phân `RSWS v2` đồng bộ `OP_DELTA`, `PRESENCE_UPDATE` và múi giờ phòng qua `SERVER_WELCOME`. |
 
 ---
 

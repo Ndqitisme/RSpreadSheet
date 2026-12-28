@@ -5,7 +5,20 @@
  */
 
 import type { WasmModuleBinding, WasmWorkbookEngineInstance } from '@rspreadsheet/core';
+import {
+  fetchWasmBinaryWithFallback,
+  inflateGzipBytes as inflateGzipBytesShared,
+  isGzipBytes,
+  isWasmMagic,
+  isWasmTrapError,
+  lazyConvertXlsToXlsxShared,
+  resolveScriptBaseUrl,
+  resolveUrlAgainstPage,
+  resolveWasmBinaryInput,
+} from '@rspreadsheet/viewer/wasm-utils';
 import type { EditorErrorCode, EditorWasmBinaryInput } from './types.js';
+
+export { isGzipBytes, isWasmMagic, isWasmTrapError };
 
 declare const __RS_BROWSER_IIFE__: boolean | undefined;
 declare const __RS_EDITOR_WASM_GZ__: string | undefined;
@@ -24,10 +37,6 @@ const XLS_LOADER_JS_NAME =
   typeof __RS_XLS_LOADER_JS__ === 'string' && __RS_XLS_LOADER_JS__.length > 0
     ? __RS_XLS_LOADER_JS__
     : 'rspreadsheet-xls-loader.js';
-
-const GZIP_MAGIC_0 = 0x1f;
-const GZIP_MAGIC_1 = 0x8b;
-const WASM_MAGIC = [0x00, 0x61, 0x73, 0x6d] as const;
 
 export const MAX_EDITOR_INPUT_BYTES = 128 * 1024 * 1024;
 
@@ -102,228 +111,38 @@ export function registerEditorPkgLoader(loader: () => Promise<EditorPkgGlue>): v
   registeredPkgLoader = loader;
 }
 
-function resolveUrlAgainstPage(rawUrl: string): string {
-  const baseRef =
-    (typeof document !== 'undefined' && document.baseURI) ||
-    (typeof location !== 'undefined' && location.href) ||
-    '';
-  if (baseRef) {
-    try {
-      return new URL(rawUrl, baseRef).href;
-    } catch {
-      // fall through to rawUrl
-    }
-  }
-  return rawUrl;
-}
-
 /** Resolves the asset base directory for sibling `.wasm.gz` and lazy `.xls` loader scripts. */
 export function resolveEditorAssetBaseUrl(explicitBase?: string): string {
-  if (explicitBase) {
-    const withSlash = explicitBase.endsWith('/') ? explicitBase : `${explicitBase}/`;
-    return resolveUrlAgainstPage(withSlash);
-  }
-  if (defaultBaseUrl) return defaultBaseUrl;
-  if (typeof document !== 'undefined') {
-    const cur = document.currentScript as HTMLScriptElement | null;
-    if (cur?.src) {
-      try {
-        return new URL('./', cur.src).href;
-      } catch {
-        // ignore
-      }
-    }
-    const scripts = document.scripts;
-    for (let i = scripts.length - 1; i >= 0; i--) {
-      const src = scripts[i]?.src;
-      if (src && /rspreadsheet[-_]?editor/i.test(src)) {
-        try {
-          return new URL('./', src).href;
-        } catch {
-          // ignore
-        }
-      }
-    }
-  }
-  if (typeof location !== 'undefined' && location.href) {
-    try {
-      return new URL('./', location.href).href;
-    } catch {
-      // ignore
-    }
-  }
-  return '';
+  return resolveScriptBaseUrl(explicitBase, defaultBaseUrl, /rspreadsheet[-_]?editor/i);
 }
 
-export function isGzipBytes(bytes: Uint8Array): boolean {
-  return bytes.byteLength >= 2 && bytes[0] === GZIP_MAGIC_0 && bytes[1] === GZIP_MAGIC_1;
+const editorLoadError = (msg: string, cause?: unknown): CodedEditorError =>
+  new CodedEditorError('WASM_LOAD_FAILED', msg, cause);
+
+export function inflateGzipBytes(gzBytes: Uint8Array): Promise<Uint8Array> {
+  return inflateGzipBytesShared(gzBytes, editorLoadError);
 }
 
-export function isWasmMagic(bytes: Uint8Array): boolean {
-  return (
-    bytes.byteLength >= 4 &&
-    bytes[0] === WASM_MAGIC[0] &&
-    bytes[1] === WASM_MAGIC[1] &&
-    bytes[2] === WASM_MAGIC[2] &&
-    bytes[3] === WASM_MAGIC[3]
-  );
-}
-
-export async function inflateGzipBytes(gzBytes: Uint8Array): Promise<Uint8Array> {
-  if (!isGzipBytes(gzBytes)) {
-    return gzBytes;
-  }
-  if (typeof DecompressionStream === 'function') {
-    const copy = new Uint8Array(gzBytes.byteLength);
-    copy.set(gzBytes);
-    const stream = new Blob([copy]).stream().pipeThrough(new DecompressionStream('gzip'));
-    const ab = await new Response(stream).arrayBuffer();
-    return new Uint8Array(ab);
-  }
-  if (typeof __RS_BROWSER_IIFE__ === 'undefined') {
-    try {
-      const zlibName = 'node:zlib';
-      const zlib = (await import(/* @vite-ignore */ zlibName)) as {
-        gunzipSync(buf: Uint8Array): Uint8Array;
-      };
-      return new Uint8Array(zlib.gunzipSync(gzBytes));
-    } catch (err) {
-      throw new CodedEditorError(
-        'WASM_LOAD_FAILED',
-        'DecompressionStream("gzip") is unavailable in this environment.',
-        err,
-      );
-    }
-  }
-  throw new CodedEditorError(
-    'WASM_LOAD_FAILED',
-    'DecompressionStream("gzip") is unavailable in this browser.',
-  );
-}
-
-async function readLocalFileUrl(url: URL): Promise<Uint8Array> {
-  if (typeof __RS_BROWSER_IIFE__ !== 'undefined') {
-    throw new CodedEditorError('WASM_LOAD_FAILED', 'file:// WASM URLs are unsupported in browser IIFE.');
-  }
-  const fsName = 'node:fs/promises';
-  const fsMod = (await import(/* @vite-ignore */ fsName)) as {
-    readFile(p: URL): Promise<Uint8Array>;
-  };
-  return new Uint8Array(await fsMod.readFile(url));
-}
-
-export async function fetchEditorWasmBinary(
+export function fetchEditorWasmBinary(
   gzUrl: string | URL,
   rawFallbackUrl: string | URL | null,
   fetchImpl?: typeof fetch,
 ): Promise<Uint8Array> {
-  const isNodeEnv = typeof (globalThis as Record<string, unknown>)['process'] !== 'undefined';
-  const canDecompress = typeof DecompressionStream === 'function' || isNodeEnv;
-
-  const tryFetch = async (target: string | URL): Promise<Uint8Array> => {
-    const urlObj = target instanceof URL ? target : null;
-    if (urlObj && urlObj.protocol === 'file:') {
-      return readLocalFileUrl(urlObj);
-    }
-    if (typeof target === 'string' && target.startsWith('file:')) {
-      return readLocalFileUrl(new URL(target));
-    }
-    const fetcher = fetchImpl ?? globalThis.fetch;
-    if (typeof fetcher !== 'function') {
-      throw new CodedEditorError('WASM_LOAD_FAILED', 'Fetch API is unavailable.');
-    }
-    const resp = await fetcher(String(target));
-    if (!resp.ok) {
-      throw new Error(`HTTP ${resp.status} loading ${String(target)}`);
-    }
-    return new Uint8Array(await resp.arrayBuffer());
-  };
-
-  if (canDecompress) {
-    try {
-      const bytes = await tryFetch(gzUrl);
-      if (isWasmMagic(bytes)) return bytes;
-      if (isGzipBytes(bytes)) return await inflateGzipBytes(bytes);
-      return bytes;
-    } catch (gzErr) {
-      if (!rawFallbackUrl) {
-        throw new CodedEditorError(
-          'WASM_LOAD_FAILED',
-          `Failed to load editor WASM binary from ${String(gzUrl)}`,
-          gzErr,
-        );
-      }
-    }
-  }
-
-  if (rawFallbackUrl) {
-    try {
-      const rawBytes = await tryFetch(rawFallbackUrl);
-      if (isGzipBytes(rawBytes)) return await inflateGzipBytes(rawBytes);
-      return rawBytes;
-    } catch (rawErr) {
-      throw new CodedEditorError(
-        'WASM_LOAD_FAILED',
-        `Failed to load editor WASM binary from ${String(rawFallbackUrl)}`,
-        rawErr,
-      );
-    }
-  }
-
-  throw new CodedEditorError('WASM_LOAD_FAILED', `Failed to resolve editor WASM ${String(gzUrl)}`);
+  return fetchWasmBinaryWithFallback(gzUrl, rawFallbackUrl, fetchImpl, editorLoadError);
 }
 
 async function resolveEditorWasmSource(
   options: LoadEditorWasmOptions,
 ): Promise<Uint8Array | WebAssembly.Module> {
-  const input = options.wasmUrl;
-  if (typeof WebAssembly !== 'undefined' && input instanceof WebAssembly.Module) {
-    return input;
-  }
-  if (input instanceof Uint8Array) {
-    return isGzipBytes(input) ? inflateGzipBytes(input) : input;
-  }
-  if (input instanceof ArrayBuffer) {
-    const u8 = new Uint8Array(input);
-    return isGzipBytes(u8) ? inflateGzipBytes(u8) : u8;
-  }
-  if (typeof input === 'string' || input instanceof URL) {
-    const str = String(input);
-    if (str.endsWith('.gz')) {
-      return fetchEditorWasmBinary(input, str.slice(0, -3), options.fetch);
-    }
-    return fetchEditorWasmBinary(input, null, options.fetch);
-  }
-  if (cachedWasmSource !== null) {
-    return cachedWasmSource;
-  }
   const base = resolveEditorAssetBaseUrl(options.baseUrl);
-  const gzUrl = `${base}${EDITOR_WASM_GZ_NAME}`;
-  const rawUrl = `${base}${EDITOR_WASM_RAW_NAME}`;
-  return fetchEditorWasmBinary(gzUrl, rawUrl, options.fetch);
-}
-
-/** Detects `WebAssembly.RuntimeError` (unreachable / OOB trap) that poisons WASM linear memory. */
-export function isWasmTrapError(err: unknown): boolean {
-  if (typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError) {
-    return true;
-  }
-  if (err && typeof err === 'object') {
-    const code = (err as { code?: unknown }).code;
-    if (code === 'WASM_RUNTIME_TRAP' || code === 'WASM_TRAPPED') return true;
-  }
-  if (err instanceof Error) {
-    if (err.name === 'RuntimeError') return true;
-    const msg = err.message.toLowerCase();
-    if (
-      msg.includes('unreachable') ||
-      msg.includes('memory access out of bounds') ||
-      msg.includes('null function or function signature mismatch')
-    ) {
-      return true;
-    }
-  }
-  return false;
+  return resolveWasmBinaryInput({
+    input: options.wasmUrl,
+    cached: cachedWasmSource,
+    defaultGzUrl: `${base}${EDITOR_WASM_GZ_NAME}`,
+    defaultRawUrl: `${base}${EDITOR_WASM_RAW_NAME}`,
+    fetchImpl: options.fetch,
+    createError: editorLoadError,
+  });
 }
 
 /**
@@ -392,7 +211,7 @@ function createGuardedEngineProxy(
             }
           } else {
             try {
-              (live as unknown as { __destroy_into_raw?: () => number }).__destroy_into_raw?.();
+              (live as { __destroy_into_raw?: () => number }).__destroy_into_raw?.();
             } catch {
               // ignore stale unregister error
             }
@@ -401,11 +220,19 @@ function createGuardedEngineProxy(
       }
       const cached = methodCache.get(prop);
       if (cached) return cached;
-      const val = Reflect.get(raw as unknown as object, prop);
+      const val = Reflect.get(raw as object, prop);
       if (typeof val !== 'function') return val;
       const wrapped = (...args: unknown[]): unknown => {
         if (!inner || gen !== runtimeGeneration) {
+          const stale = inner;
           inner = null;
+          if (stale) {
+            try {
+              (stale as { __destroy_into_raw?: () => number }).__destroy_into_raw?.();
+            } catch {
+              // ignore stale unregister error
+            }
+          }
           throw Object.assign(new Error('WASM engine was reset or freed.'), {
             code: 'WASM_NOT_INITIALIZED',
           });
@@ -505,7 +332,7 @@ function createGuardedSessionProxy(
         }
       } else {
         try {
-          (live as unknown as { __destroy_into_raw?: () => number }).__destroy_into_raw?.();
+          (live as { __destroy_into_raw?: () => number }).__destroy_into_raw?.();
         } catch {
           // ignore stale unregister error
         }
@@ -595,8 +422,9 @@ export function initEditorWasm(options: LoadEditorWasmOptions = {}): Promise<Was
       }
     };
 
-    (GuardedWorkbookEngine as unknown as { supported_function_count?: () => number }).supported_function_count =
-      (): number => pkg.WorkbookEngine.supported_function_count();
+    Object.assign(GuardedWorkbookEngine, {
+      supported_function_count: (): number => pkg.WorkbookEngine.supported_function_count(),
+    });
 
     const GuardedLoadSession = pkg.WorkbookLoadSession
       ? {
@@ -656,65 +484,23 @@ export async function lazyConvertXlsToXlsx(
     readonly xlsConverter?: (bytes: Uint8Array) => Promise<Uint8Array>;
   } = {},
 ): Promise<Uint8Array> {
-  if (options.xlsConverter) {
-    return options.xlsConverter(ole2Bytes);
-  }
-  if (!cachedXlsConverter) {
-    const base = resolveEditorAssetBaseUrl(options.baseUrl);
-    const loaderUrl = options.xlsLoaderUrl
-      ? resolveUrlAgainstPage(options.xlsLoaderUrl)
-      : `${base}${XLS_LOADER_JS_NAME}`;
-    try {
-      const mod = (await import(/* @vite-ignore */ loaderUrl)) as {
-        convertXlsToXlsx?: (bytes: Uint8Array) => Promise<Uint8Array>;
-      };
-      if (typeof mod.convertXlsToXlsx === 'function') {
-        cachedXlsConverter = mod.convertXlsToXlsx;
-      }
-    } catch (loadErr) {
-      if (typeof __RS_BROWSER_IIFE__ !== 'undefined') {
-        throw new CodedEditorError(
-          'XLS_CONVERSION_FAILED',
-          `Failed to lazy-load .xls converter from ${loaderUrl}`,
-          loadErr,
-        );
-      }
-      try {
-        const pkgName = '@rspreadsheet/wasm-xls';
-        const mod = (await import(/* @vite-ignore */ pkgName)) as {
-          convertXlsToXlsx?: (bytes: Uint8Array) => Promise<Uint8Array>;
-        };
-        if (typeof mod.convertXlsToXlsx === 'function') {
-          cachedXlsConverter = mod.convertXlsToXlsx;
-        }
-      } catch (err) {
-        throw new CodedEditorError(
-          'XLS_CONVERSION_FAILED',
-          `Failed to lazy-load .xls converter from ${loaderUrl}`,
-          err,
-        );
-      }
-    }
-  }
-  if (!cachedXlsConverter) {
-    throw new CodedEditorError(
-      'XLS_CONVERSION_FAILED',
-      'Lazy .xls loader missing convertXlsToXlsx export.',
-    );
-  }
-  try {
-    return await cachedXlsConverter(ole2Bytes);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (msg.includes('XLS_ENCRYPTED')) {
-      throw new CodedEditorError('ENCRYPTED_FILE', msg, err);
-    }
-    if (msg.includes('XLS_CORRUPTED')) {
-      throw new CodedEditorError('CORRUPT_ZIP', msg, err);
-    }
-    if (msg.includes('XLS_CELL_LIMIT') || msg.includes('XLS_INPUT_TOO_LARGE')) {
-      throw new CodedEditorError('BUDGET_EXCEEDED', msg, err);
-    }
-    throw new CodedEditorError('XLS_CONVERSION_FAILED', msg, err);
-  }
+  const base = resolveEditorAssetBaseUrl(options.baseUrl);
+  const loaderUrl = options.xlsLoaderUrl
+    ? resolveUrlAgainstPage(options.xlsLoaderUrl)
+    : `${base}${XLS_LOADER_JS_NAME}`;
+  return lazyConvertXlsToXlsxShared({
+    ole2Bytes,
+    loaderUrl,
+    customConverter: options.xlsConverter,
+    getCached: () => cachedXlsConverter,
+    setCached: (fn) => {
+      cachedXlsConverter = fn;
+    },
+    errors: {
+      encrypted: (msg, cause) => new CodedEditorError('ENCRYPTED_FILE', msg, cause),
+      corrupt: (msg, cause) => new CodedEditorError('CORRUPT_ZIP', msg, cause),
+      budgetExceeded: (msg, cause) => new CodedEditorError('BUDGET_EXCEEDED', msg, cause),
+      failed: (msg, cause) => new CodedEditorError('XLS_CONVERSION_FAILED', msg, cause),
+    },
+  });
 }

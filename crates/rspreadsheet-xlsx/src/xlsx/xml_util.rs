@@ -343,16 +343,6 @@ pub fn extract_xmlns_bindings(
     Ok(())
 }
 
-/// Captures an entire raw XML subtree `<tag ...>...</tag>` verbatim as UTF-8 bytes
-/// (used for lossless round-trip of `<extLst>` at both workbook and worksheet levels).
-pub fn capture_raw_element<R: BufRead>(
-    reader: &mut Reader<R>,
-    start: &BytesStart<'_>,
-    is_empty: bool,
-) -> Result<Vec<u8>, IoError> {
-    capture_raw_element_with_ns(reader, start, is_empty, &[])
-}
-
 /// Captures `<tag ...>...</tag>` and hoists any needed `xmlns:<prefix>` declarations from
 /// `ancestor_ns` (such as `<workbook>` or `<worksheet>` root tags) directly onto `<tag>` so
 /// `<extLst>` remains 100% self-contained and W3C XML Namespace valid across round-trips.

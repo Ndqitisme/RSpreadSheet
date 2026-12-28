@@ -15,12 +15,9 @@
 //! - `#11..#14` `display_name` UTF-8 128-byte truncation & control-character stripping, no hardcoded
 //!   default PIN in `ServerConfig::default()`, and `.trim()` parity on Bearer tokens.
 
-use std::env;
 use std::fs;
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -42,46 +39,15 @@ use rspreadsheet_server::{
 use rspreadsheet_xlsx::{
     FormulaExport, LoadOptions, MapFormulaSource, OpcArchive, read_xlsx_bytes, write_xlsx_bytes,
 };
+mod common;
+
+use common::TempDirGuard;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::http::Request as HttpRequest;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
-
-static REG_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-struct TempDirGuard {
-    path: PathBuf,
-}
-
-impl TempDirGuard {
-    fn new(prefix: &str) -> Result<Self, Box<dyn std::error::Error>> {
-        let seq = REG_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let now = unix_now_ms();
-        let dir = env::temp_dir().join(format!("rspreadsheet-reg-{prefix}-{pid}-{now}-{seq}"));
-        fs::create_dir_all(&dir)?;
-        Ok(Self { path: dir })
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        for attempt in 0..6 {
-            if !self.path.exists() || fs::remove_dir_all(&self.path).is_ok() {
-                return;
-            }
-            if attempt < 5 {
-                std::thread::sleep(Duration::from_millis(20 * (attempt + 1)));
-            }
-        }
-    }
-}
 
 fn ephemeral_loopback() -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)

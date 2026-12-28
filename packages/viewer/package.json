@@ -13,7 +13,7 @@
     "directory": "packages/viewer"
   },
   "type": "module",
-  "sideEffects": false,
+  "sideEffects": ["./dist/index.js"],
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
@@ -28,6 +28,10 @@
     "./vue3": {
       "types": "./dist/vue3.d.ts",
       "import": "./dist/vue3.js"
+    },
+    "./wasm-utils": {
+      "types": "./dist/wasm-utils.d.ts",
+      "import": "./dist/wasm-utils.js"
     },
     "./iife": "./dist/rspreadsheet-viewer.iife.js",
     "./wasm": "./dist/rspreadsheet_viewer_bg.wasm",

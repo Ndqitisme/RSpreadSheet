@@ -3,55 +3,18 @@
 //! must NEVER silently truncate valid trailing records; genuine torn tails from power loss
 //! must auto-recover after backing up the pre-truncation `.rswal` and logging discarded bytes.
 
-use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
 use rspreadsheet_collab::{CollabReplica, LocalMutation};
 use rspreadsheet_model::{CellValue, SheetId, SheetStore, StyleId, Workbook};
+mod common;
+
+use common::TempDirGuard;
 use rspreadsheet_server::{
     StorageError, StorageLimits, WAL_HEADER_BYTES, WAL_RECORD_HEADER_BYTES, WalFile, WalRecordKind,
-    unix_now_ms,
 };
-
-static COUNTER: AtomicU64 = AtomicU64::new(1);
-
-struct TempDirGuard {
-    path: PathBuf,
-}
-
-impl TempDirGuard {
-    fn new(prefix: &str) -> Result<Self, Box<dyn std::error::Error>> {
-        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = env::temp_dir().join(format!(
-            "rspreadsheet-bug4-{prefix}-{}-{}-{seq}",
-            std::process::id(),
-            unix_now_ms()
-        ));
-        fs::create_dir_all(&dir)?;
-        Ok(Self { path: dir })
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        for attempt in 0..6 {
-            if !self.path.exists() || fs::remove_dir_all(&self.path).is_ok() {
-                return;
-            }
-            if attempt < 5 {
-                std::thread::sleep(Duration::from_millis(20 * (attempt + 1)));
-            }
-        }
-    }
-}
 
 struct SeededWal {
     path: PathBuf,

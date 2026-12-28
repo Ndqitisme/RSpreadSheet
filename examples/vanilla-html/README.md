@@ -1,6 +1,6 @@
 # Vanilla HTML + WebAssembly Example (`examples/vanilla-html`)
 
-Ví dụ nhúng trực tiếp Web Component `<r-spreadsheet>` (`@rspreadsheet/core`) kết hợp lõi tính toán `@rspreadsheet/wasm` (303 hàm Excel 365) và chunk giải mã `.xls` tải lười `@rspreadsheet/wasm-xls` chỉ bằng HTML/ESM chuẩn (không cần bundler).
+Ví dụ nhúng trực tiếp Web Component `<r-spreadsheet>` (`@rspreadsheet/core`) kết hợp lõi tính toán `@rspreadsheet/wasm` (313 hàm Excel & Google Sheets) và chunk giải mã `.xls` tải lười `@rspreadsheet/wasm-xls` chỉ bằng HTML/ESM chuẩn (không cần bundler).
 
 ## Tính năng minh họa
 

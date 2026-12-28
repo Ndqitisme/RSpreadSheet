@@ -67,6 +67,7 @@ public class RSpreadsheetControl : UserControl
     private int _activeSheetIndex;
     private bool _activeSheetIndexExplicitlySet;
     private string? _assetDirectory;
+    private string? _loadedFilePath;
     private TimeSpan _bridgeTimeout = RSpreadsheetBridgeProtocol.DefaultRequestTimeout;
     private int _maxTransferBytes = RSpreadsheetBridgeProtocol.DefaultMaxBufferBytes;
 
@@ -376,7 +377,7 @@ public class RSpreadsheetControl : UserControl
 
     /// <summary>
     /// Raised on the UI thread before saving/exporting an <c>.xlsx</c> workbook that contains unsupported
-    /// features (<c>sheetProtection</c>, external workbook formulas, <c>&lt;controls&gt;</c>, or <c>&lt;oleObjects&gt;</c>).
+    /// features (<c>&lt;controls&gt;</c>, <c>&lt;oleObjects&gt;</c>, or unshifted formulas).
     /// </summary>
     public event EventHandler<RSpreadsheetSaveWarningEventArgs>? SaveWarning;
 
@@ -534,6 +535,7 @@ public class RSpreadsheetControl : UserControl
         RSpreadsheetBridgeProtocol.ValidateBufferSize(info.Length, _maxTransferBytes);
         byte[] bytes = await File.ReadAllBytesAsync(fullPath, cancellationToken);
         await LoadBytesAsync(bytes, info.Name, cancellationToken);
+        _loadedFilePath = fullPath;
     }
 
     /// <summary>
@@ -558,6 +560,7 @@ public class RSpreadsheetControl : UserControl
         CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
+        _loadedFilePath = null;
         RSpreadsheetBridgeProtocol.ValidateBufferSize(bytes.Length, _maxTransferBytes);
 
         await EnsureInitializedAsync(cancellationToken);
@@ -589,6 +592,7 @@ public class RSpreadsheetControl : UserControl
     /// Exports the current workbook as binary <c>.xlsx</c> bytes. When <see cref="SaveWarning"/> has subscribers
     /// and the workbook contains unsupported features, raises <see cref="SaveWarning"/> first and throws
     /// <see cref="OperationCanceledException"/> if a subscriber sets <see cref="CancelEventArgs.Cancel"/>.
+    /// Call <see cref="ExportXlsxAsync"/> when you also need to inspect <see cref="RSpreadsheetSaveWarningEventArgs.SaveAsRequested"/>.
     /// </summary>
     public Task<byte[]> ExportXlsxBytesAsync(CancellationToken cancellationToken = default) =>
         ExportXlsxBytesAsync(skipWarning: false, cancellationToken);
@@ -600,13 +604,28 @@ public class RSpreadsheetControl : UserControl
         bool skipWarning,
         CancellationToken cancellationToken = default)
     {
+        RSpreadsheetXlsxExportResult result = await ExportXlsxAsync(skipWarning, cancellationToken);
+        return result.Bytes;
+    }
+
+    /// <summary>
+    /// Exports the current workbook as binary <c>.xlsx</c> bytes together with the resolved
+    /// <see cref="RSpreadsheetSaveWarningEventArgs.SaveAsRequested"/> decision and unsupported-content report.
+    /// </summary>
+    public async Task<RSpreadsheetXlsxExportResult> ExportXlsxAsync(
+        bool skipWarning = false,
+        CancellationToken cancellationToken = default)
+    {
         ThrowIfDisposed();
         await EnsureInitializedAsync(cancellationToken);
+
+        RSpreadsheetUnsupportedContentReport report = RSpreadsheetUnsupportedContentReport.Empty;
+        bool saveAsRequested = false;
 
         EventHandler<RSpreadsheetSaveWarningEventArgs>? warningHandler = SaveWarning;
         if (!skipWarning && warningHandler is not null)
         {
-            RSpreadsheetUnsupportedContentReport report = await GetUnsupportedContentAsync(cancellationToken);
+            report = await GetUnsupportedContentAsync(cancellationToken);
             if (report.HasUnsupported)
             {
                 var warningArgs = new RSpreadsheetSaveWarningEventArgs(report, "xlsx");
@@ -623,6 +642,8 @@ public class RSpreadsheetControl : UserControl
                         "XLSX export was cancelled by a SaveWarning handler.",
                         cancellationToken);
                 }
+
+                saveAsRequested = warningArgs.SaveAsRequested;
             }
         }
 
@@ -637,12 +658,12 @@ public class RSpreadsheetControl : UserControl
             ? Array.Empty<byte>()
             : Convert.FromBase64String(response.Base64);
         RSpreadsheetBridgeProtocol.ValidateBufferSize(decoded.Length, _maxTransferBytes);
-        return decoded;
+        return new RSpreadsheetXlsxExportResult(decoded, saveAsRequested, report);
     }
 
     /// <summary>
     /// Queries unsupported <c>.xlsx</c> features detected when the current workbook was opened
-    /// (<c>sheetProtection</c>, external workbook formulas, <c>&lt;controls&gt;</c>, <c>&lt;oleObjects&gt;</c>).
+    /// (<c>&lt;controls&gt;</c>, <c>&lt;oleObjects&gt;</c>, or unshifted unparseable formulas).
     /// </summary>
     public async Task<RSpreadsheetUnsupportedContentReport> GetUnsupportedContentAsync(
         CancellationToken cancellationToken = default)
@@ -658,6 +679,21 @@ public class RSpreadsheetControl : UserControl
                 cancellationToken: cancellationToken);
 
         return response ?? RSpreadsheetUnsupportedContentReport.Empty;
+    }
+
+    /// <summary>
+    /// Clears the recorded unsupported-content warning after the host has confirmed an overwrite save succeeded.
+    /// </summary>
+    public async Task ClearUnsupportedContentAsync(CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        await EnsureInitializedAsync(cancellationToken);
+
+        await RequireChannel().SendRequestRawAsync(
+            "clearUnsupportedContent",
+            parameters: null,
+            timeout: _bridgeTimeout,
+            cancellationToken: cancellationToken);
     }
 
     /// <summary>Exports a worksheet as a UTF-8 CSV string.</summary>
@@ -1651,30 +1687,46 @@ public class RSpreadsheetControl : UserControl
         string format = data?.Format ?? "xlsx";
         string? warningId = data?.WarningId;
 
-        RaiseOnUiThread(() =>
+        PostOnUiThread(() =>
         {
             EventHandler<RSpreadsheetSaveWarningEventArgs>? handler = SaveWarning;
-            string decision;
-            if (handler is null)
+            string decision = "cancel";
+            try
             {
-                decision = "prompt";
+                if (handler is null)
+                {
+                    decision = "prompt";
+                }
+                else
+                {
+                    var args = new RSpreadsheetSaveWarningEventArgs(report, format);
+                    handler.Invoke(this, args);
+                    decision = args.Cancel
+                        ? "cancel"
+                        : args.SaveAsRequested
+                            ? "save-as"
+                            : "continue";
+                }
             }
-            else
+            catch (Exception ex)
             {
-                var args = new RSpreadsheetSaveWarningEventArgs(report, format);
-                handler.Invoke(this, args);
-                decision = args.Cancel
-                    ? "cancel"
-                    : args.SaveAsRequested
-                        ? "save-as"
-                        : "continue";
+                decision = "cancel";
+                ErrorOccurred?.Invoke(
+                    this,
+                    new RSpreadsheetErrorEventArgs(
+                        "bridge",
+                        "SAVE_WARNING_HANDLER_FAILED",
+                        ex.Message,
+                        exception: ex));
             }
-
-            if (!string.IsNullOrEmpty(warningId) && _rpcChannel is not null && !_disposed)
+            finally
             {
-                _ = SendFireAndForgetConfigAsync(
-                    "resolveSaveWarning",
-                    new { warningId, decision });
+                if (!string.IsNullOrEmpty(warningId) && _rpcChannel is not null && !_disposed)
+                {
+                    _ = SendFireAndForgetConfigAsync(
+                        "resolveSaveWarning",
+                        new { warningId, decision });
+                }
             }
         });
     }
@@ -1709,7 +1761,7 @@ public class RSpreadsheetControl : UserControl
             data.UnsupportedContent,
             data.SuggestedFileName);
 
-        RaiseOnUiThread(() =>
+        PostOnUiThread(() =>
         {
             ExportRequested?.Invoke(this, args);
             if (args.Handled || _runtime is not LiveWebView2BridgeRuntime || !IsHandleCreated)
@@ -1717,20 +1769,20 @@ public class RSpreadsheetControl : UserControl
                 return;
             }
 
+            string? targetPath = null;
             try
             {
                 using var dialog = new SaveFileDialog
                 {
+                    Title = RSpreadsheetLocalizedStrings.GetSaveFileDialogTitle(_culture, args.SaveAs),
                     FileName = args.SuggestedFileName,
                     DefaultExt = args.Format,
-                    Filter = args.Format == "csv"
-                        ? "CSV (*.csv)|*.csv|All Files (*.*)|*.*"
-                        : "Excel Workbook (*.xlsx)|*.xlsx|All Files (*.*)|*.*",
+                    Filter = RSpreadsheetLocalizedStrings.GetSaveFileDialogFilter(_culture, args.Format),
                     OverwritePrompt = true,
                 };
                 if (dialog.ShowDialog(FindForm()) == DialogResult.OK && !string.IsNullOrWhiteSpace(dialog.FileName))
                 {
-                    File.WriteAllBytes(dialog.FileName, args.Bytes);
+                    targetPath = dialog.FileName;
                 }
             }
             catch (Exception ex)
@@ -1738,7 +1790,44 @@ public class RSpreadsheetControl : UserControl
                 ErrorOccurred?.Invoke(
                     this,
                     new RSpreadsheetErrorEventArgs("bridge", "EXPORT_SAVE_FAILED", ex.Message, exception: ex));
+                return;
             }
+
+            if (string.IsNullOrWhiteSpace(targetPath))
+            {
+                return;
+            }
+
+            bool overwroteLoadedFile =
+                _loadedFilePath is not null &&
+                string.Equals(
+                    Path.GetFullPath(targetPath),
+                    Path.GetFullPath(_loadedFilePath),
+                    StringComparison.OrdinalIgnoreCase);
+            bool shouldClearUnsupported =
+                string.Equals(args.Format, "xlsx", StringComparison.OrdinalIgnoreCase) &&
+                !args.SaveAs &&
+                overwroteLoadedFile &&
+                args.UnsupportedContent.HasUnsupported;
+            byte[] bytesToWrite = args.Bytes;
+
+            _ = Task.Run(() =>
+            {
+                try
+                {
+                    AtomicFileWriter.WriteAllBytesAtomic(targetPath, bytesToWrite);
+                    if (shouldClearUnsupported && _rpcChannel is not null && !_disposed)
+                    {
+                        _ = SendFireAndForgetConfigAsync("clearUnsupportedContent", new { });
+                    }
+                }
+                catch (Exception ex)
+                {
+                    RaiseOnUiThread(() => ErrorOccurred?.Invoke(
+                        this,
+                        new RSpreadsheetErrorEventArgs("bridge", "EXPORT_SAVE_FAILED", ex.Message, exception: ex)));
+                }
+            });
         });
     }
 
@@ -1797,8 +1886,10 @@ public class RSpreadsheetControl : UserControl
         var args = new RSpreadsheetErrorEventArgs(
             data?.Source ?? "element",
             data?.Code,
-            data?.Message ?? "An unexpected spreadsheet error occurred.",
-            data?.Retryable ?? false);
+            data?.Message ?? RSpreadsheetLocalizedStrings.GetUnexpectedErrorMessage(_culture),
+            data?.Retryable ?? false,
+            rejectedCount: data?.RejectedCount ?? 0,
+            localChangeUnsynced: data?.LocalChangeUnsynced ?? false);
 
         RaiseOnUiThread(() => ErrorOccurred?.Invoke(this, args));
     }
@@ -1813,6 +1904,45 @@ public class RSpreadsheetControl : UserControl
         {
             _activeSheetIndex = idx;
         }
+    }
+
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    internal bool DeferUiCallbacksForTesting { get; set; }
+
+    /// <summary>
+    /// Marshals <paramref name="action"/> to the UI thread, always deferring via <c>BeginInvoke</c>
+    /// when backed by live WebView2 (or <see cref="DeferUiCallbacksForTesting"/>) so modal dialogs
+    /// and re-entrant COM calls never execute synchronously inside <c>CoreWebView2.WebMessageReceived</c>.
+    /// </summary>
+    internal void PostOnUiThread(Action action)
+    {
+        if (_disposed || IsDisposed || Disposing)
+        {
+            return;
+        }
+
+        if (IsHandleCreated && (_runtime is LiveWebView2BridgeRuntime || DeferUiCallbacksForTesting))
+        {
+            try
+            {
+                BeginInvoke(new Action(() =>
+                {
+                    if (_disposed || IsDisposed || Disposing) return;
+                    action();
+                }));
+                return;
+            }
+            catch (ObjectDisposedException)
+            {
+                return;
+            }
+            catch (InvalidOperationException)
+            {
+                return;
+            }
+        }
+
+        RaiseOnUiThread(action);
     }
 
     internal void RaiseOnUiThread(Action action)
@@ -1895,6 +2025,7 @@ public class RSpreadsheetControl : UserControl
         private readonly WebView2 _webView;
         private CoreWebView2Environment? _env;
         private CoreWebView2? _core;
+        private string? _allowedHostPrefix;
 
         public LiveWebView2BridgeRuntime(WebView2 webView)
         {
@@ -1915,6 +2046,7 @@ public class RSpreadsheetControl : UserControl
 
             DetachEvents();
             _core = core;
+            _allowedHostPrefix = $"https://{manifest.VirtualHostName}/";
 
             // Map virtual HTTPS host (never file://) so ES modules, import maps, and WASM load cleanly.
             core.SetVirtualHostNameToFolderMapping(
@@ -1927,6 +2059,8 @@ public class RSpreadsheetControl : UserControl
             core.Settings.IsStatusBarEnabled = false;
 
             core.WebMessageReceived += OnCoreWebMessageReceived;
+            core.NavigationStarting += OnCoreNavigationStarting;
+            core.NewWindowRequested += OnCoreNewWindowRequested;
             core.NavigationCompleted += OnCoreNavigationCompleted;
             core.ProcessFailed += OnCoreProcessFailed;
         }
@@ -1971,9 +2105,34 @@ public class RSpreadsheetControl : UserControl
             if (_core is not null)
             {
                 _core.WebMessageReceived -= OnCoreWebMessageReceived;
+                _core.NavigationStarting -= OnCoreNavigationStarting;
+                _core.NewWindowRequested -= OnCoreNewWindowRequested;
                 _core.NavigationCompleted -= OnCoreNavigationCompleted;
                 _core.ProcessFailed -= OnCoreProcessFailed;
             }
+        }
+
+        private void OnCoreNavigationStarting(object? sender, CoreWebView2NavigationStartingEventArgs e)
+        {
+            string uri = e.Uri ?? string.Empty;
+            if (string.Equals(uri, "about:blank", StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            if (_allowedHostPrefix is not null &&
+                uri.StartsWith(_allowedHostPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            // Block drag-and-drop file:// or external navigations that would replace the workbook UI.
+            e.Cancel = true;
+        }
+
+        private void OnCoreNewWindowRequested(object? sender, CoreWebView2NewWindowRequestedEventArgs e)
+        {
+            e.Handled = true;
         }
 
         private void OnCoreWebMessageReceived(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
@@ -2174,6 +2333,12 @@ public class RSpreadsheetControl : UserControl
 
         [JsonPropertyName("retryable")]
         public bool Retryable { get; init; }
+
+        [JsonPropertyName("rejectedCount")]
+        public int RejectedCount { get; init; }
+
+        [JsonPropertyName("localChangeUnsynced")]
+        public bool LocalChangeUnsynced { get; init; }
     }
 
     #endregion

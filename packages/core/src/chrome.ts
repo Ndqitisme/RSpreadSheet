@@ -1,9 +1,9 @@
 /**
- * @rspreadsheet/core — Soft-UI Mac-Grade Chrome Tokens, Stylesheet, I18n & Formula Autocomplete
+ * @rspreadsheet/core — Chrome Tokens, Stylesheet, 3-Language I18n & Formula Autocomplete
  *
  * - Consumes `@rspreadsheet/theme` (`LIGHT_CANVAS_TOKENS`, `DARK_CANVAS_TOKENS`, `PEER_PRESENCE_PALETTE`,
  *   `renderIconSvg`, `hasIcon`) directly as the single source of truth — 0 duplicated hex tokens or SVGs.
- * - Industrial bilingual copy (`vi-VN` & `en-US`) free of colloquial filler words.
+ * - Industrial 3-language UI copy (`vi-VN`, `en-US`, `zh-CN`) free of colloquial filler words.
  * - Built-in Excel 365 function catalog merged dynamically with `PluginRegistry.listFunctionAutocomplete`.
  *
  * Licensed under MIT OR Apache-2.0.
@@ -36,7 +36,7 @@ export {
 };
 
 /* ============================================================================
- * 1. Industrial Bilingual UI Copy (`vi-VN` & `en-US`)
+ * 1. Industrial 3-Language UI Copy (`vi-VN`, `en-US`, `zh-CN`)
  * ============================================================================ */
 
 export interface ChromeMessages {
@@ -179,8 +179,18 @@ export interface ChromeMessages {
   readonly filterViewHidden: string;
   readonly exitFilterView: string;
   readonly syncRejected: string;
+  readonly syncFrameTooLarge: string;
+  readonly syncMalformedRejected: string;
+  readonly syncUnsyncedChip: string;
+  readonly syncUnsyncedStoredNotice: string;
+  readonly syncRetryRejected: string;
+  readonly syncDiscardRejected: string;
   readonly syncFailed: string;
+  readonly syncVersionMismatchClient: string;
+  readonly syncVersionMismatchServer: string;
+  readonly syncVersionMismatchUnknown: string;
   readonly syncSaveFailed: string;
+  readonly syncAttachmentsOmitted: string;
   readonly lanReplaceNotice: string;
   readonly loadingWorkbook: string;
   readonly loadingSharedStrings: string;
@@ -203,6 +213,9 @@ export interface ChromeMessages {
   readonly invalidExternalLinkError: string;
   readonly externalFormulaPastedAsValuesNotice: string;
   readonly staleExternalFormulaHint: string;
+  readonly staleCachedFormulaHint: string;
+  readonly staleCachedCellsBadge: string;
+  readonly staleCachedCellsTooltip: string;
   readonly unparseableFormulaHint: string;
   readonly unshiftedFormulaHint: string;
 }
@@ -285,8 +298,8 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
   copy: 'Sao chép',
   cut: 'Cắt',
   paste: 'Dán',
-  copyFailed: 'Không thể sao chép vào bảng nhớ tạm. Hãy bấm Ctrl+C.',
-  pasteBlockedHttp: 'Trình duyệt chặn dán từ menu trên HTTP — hãy bấm Ctrl+V.',
+  copyFailed: 'Không thể sao chép vào bảng nhớ tạm. Bấm Ctrl+C.',
+  pasteBlockedHttp: 'Trình duyệt chặn dán từ menu trên HTTP — bấm Ctrl+V.',
   insertRowAbove: 'Chèn dòng phía trên',
   deleteRow: 'Xóa dòng đang chọn',
   insertColLeft: 'Chèn cột bên trái',
@@ -351,10 +364,28 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
   filterViewBanner: 'Chế độ xem bộ lọc: {0}',
   filterViewHidden: 'ẩn {0} dòng',
   exitFilterView: 'Thoát chế độ xem',
-  syncRejected: 'Máy chủ từ chối thay đổi. Kiểm tra quyền chỉnh sửa, sau đó kết nối lại phiên.',
+  syncRejected:
+    'Máy chủ từ chối thay đổi do thiếu quyền ghi. Thay đổi cục bộ chưa được lưu lên phòng; lưu bản sao .xlsx để tránh mất dữ liệu.',
+  syncFrameTooLarge:
+    'Thay đổi vượt giới hạn 16 MiB mỗi gói nên chưa được gửi lên phòng. Lưu bản sao .xlsx hoặc tách nhỏ thao tác, sau đó thử lại.',
+  syncMalformedRejected:
+    'Máy chủ từ chối gói thay đổi cục bộ. Dữ liệu trên màn hình chưa được lưu lên phòng; lưu bản sao .xlsx trước khi kết nối lại.',
+  syncUnsyncedChip: '{0} thay đổi chưa đồng bộ',
+  syncUnsyncedStoredNotice:
+    'Còn {0} thay đổi cục bộ từng bị máy chủ từ chối đang giữ riêng trên máy. Xuất bản sao .xlsx, thử gửi lại hoặc bỏ qua.',
+  syncRetryRejected: 'Gửi lại',
+  syncDiscardRejected: 'Bỏ thay đổi bị từ chối',
   syncFailed: 'Không đồng bộ được với phòng. Kiểm tra ngày giờ của máy, sau đó kết nối lại phiên.',
+  syncVersionMismatchClient:
+    'Phiên bản ứng dụng ({0}) cũ hơn máy chủ cộng tác ({1}). Tải lại trang hoặc cập nhật ứng dụng.',
+  syncVersionMismatchServer:
+    'Phiên bản máy chủ cộng tác ({1}) cũ hơn ứng dụng ({0}). Cập nhật máy chủ cộng tác.',
+  syncVersionMismatchUnknown:
+    'Phiên bản giao thức cộng tác giữa ứng dụng và máy chủ không tương thích. Cập nhật ứng dụng hoặc máy chủ lên cùng phiên bản.',
   syncSaveFailed:
     'Máy chủ không lưu được tệp .xlsx. Kiểm tra dung lượng ổ đĩa hoặc quyền ghi trên máy chủ, hoặc xuất bản sao cục bộ.',
+  syncAttachmentsOmitted:
+    'Một số tệp đính kèm hoặc hình ảnh quá lớn không tải về trong phiên cộng tác; bản lưu trên máy chủ vẫn giữ nguyên.',
   lanReplaceNotice:
     'Bảng tính của phòng thay thế bảng tính đang mở. Lưu tệp trước khi bấm "Kết nối phiên".',
   loadingWorkbook: 'Đang mở bảng tính...',
@@ -369,9 +400,9 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
   saveWarningLead:
     'Tệp này có thành phần mà RSpreadsheet chưa lưu lại được. Ghi đè lên tệp gốc sẽ làm mất các mục sau:',
   saveWarningSheetProtection:
-    'Bảo vệ trang tính ({0} trang tính: {1}) — khóa bảo vệ sẽ bị gỡ bỏ',
+    'Bảo vệ trang tính ({0} trang tính: {1}) — được giữ nguyên khi lưu .xlsx nhưng chưa khóa nhập liệu khi chỉnh sửa',
   saveWarningExternalFormulas:
-    'Công thức tham chiếu tệp ngoài ({0} công thức trên {1}) — sẽ chuyển thành giá trị tĩnh',
+    'Công thức tham chiếu tệp ngoài ({0} công thức trên {1}) — được giữ nguyên công thức khi lưu .xlsx; kiểm tra lại giá trị lưu đệm trong Excel',
   saveWarningControls:
     'Điều khiển biểu mẫu / ActiveX ({0} điều khiển trên {1}) — sẽ bị xóa',
   saveWarningOleObjects:
@@ -392,6 +423,11 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
     'Đã dán giá trị cho {0} công thức tham chiếu tệp ngoài vì không thể chuyển liên kết tệp ngoài giữa hai bảng tính khác nhau.',
   staleExternalFormulaHint:
     'Giá trị cũ: thiếu bộ đệm tệp ngoài, công thức chưa tính lại',
+  staleCachedFormulaHint:
+    'Giá trị cũ: phụ thuộc công thức chưa hỗ trợ tính toán trực tiếp',
+  staleCachedCellsBadge: '{0} ô dùng giá trị cũ',
+  staleCachedCellsTooltip:
+    'Một số ô đang hiển thị giá trị cũ do công thức chưa hỗ trợ hoặc thiếu bộ đệm tệp ngoài',
   unparseableFormulaHint:
     'Công thức giữ nguyên bản gốc (chưa hỗ trợ tính toán trực tiếp)',
   unshiftedFormulaHint:
@@ -542,10 +578,28 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
   filterViewBanner: 'Filter view: {0}',
   filterViewHidden: '{0} rows hidden',
   exitFilterView: 'Exit view',
-  syncRejected: 'The server rejected the change. Check your edit permission, then connect again.',
+  syncRejected:
+    'The server rejected this edit due to missing write permission. Local changes are not saved to the room; export a local .xlsx copy to avoid losing work.',
+  syncFrameTooLarge:
+    'This change exceeds the 16 MiB frame limit and was not sent to the room. Export a local .xlsx copy or split the edit into smaller steps.',
+  syncMalformedRejected:
+    'The server rejected a local change payload. On-screen edits are not saved to the room; export a local .xlsx copy before reconnecting.',
+  syncUnsyncedChip: '{0} unsynced change(s)',
+  syncUnsyncedStoredNotice:
+    '{0} previously rejected local change(s) remain saved locally and unsynced. Export a .xlsx backup, retry sending, or discard.',
+  syncRetryRejected: 'Retry',
+  syncDiscardRejected: 'Discard rejected',
   syncFailed: 'Changes cannot be synchronized with the room. Check the date and time of this computer, then connect again.',
+  syncVersionMismatchClient:
+    'Client protocol version ({0}) is older than the collaboration server ({1}). Reload the page or update the application.',
+  syncVersionMismatchServer:
+    'Collaboration server protocol version ({1}) is older than this client ({0}). Update the collaboration server.',
+  syncVersionMismatchUnknown:
+    'Client and collaboration server protocol versions are incompatible. Update the client or server to matching versions.',
   syncSaveFailed:
     'The server failed to save the .xlsx file. Check server disk space or write permissions, or export a local copy.',
+  syncAttachmentsOmitted:
+    'Some oversized attachments or images were omitted from live collaboration sync; server saves still preserve them.',
   lanReplaceNotice:
     'The workbook of the room replaces the open workbook. Save the file before clicking "Connect Session".',
   loadingWorkbook: 'Opening workbook...',
@@ -560,9 +614,9 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
   saveWarningLead:
     'This workbook contains features that RSpreadsheet does not preserve when saving. Overwriting the original file will lose:',
   saveWarningSheetProtection:
-    'Sheet protection ({0} sheet(s): {1}) — protection locks will be removed',
+    'Sheet protection ({0} sheet(s): {1}) — preserved on .xlsx save, not enforced during editing',
   saveWarningExternalFormulas:
-    'External workbook formulas ({0} formula(s) on {1}) — will be converted to static values',
+    'External workbook formulas ({0} formula(s) on {1}) — preserved on .xlsx save; verify cached values in Excel',
   saveWarningControls:
     'Form / ActiveX controls ({0} control(s) on {1}) — will be removed',
   saveWarningOleObjects:
@@ -582,7 +636,12 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
   externalFormulaPastedAsValuesNotice:
     'Pasted cached values for {0} external workbook formula(s) because external workbook links cannot be transferred across workbooks.',
   staleExternalFormulaHint:
-    'Cached value: external cache missing, formula not recalculated',
+    'Outdated cached value: external cache missing, formula not recalculated',
+  staleCachedFormulaHint:
+    'Outdated cached value: depends on an unsupported formula (not recalculated)',
+  staleCachedCellsBadge: '{0} outdated cached value(s)',
+  staleCachedCellsTooltip:
+    'Some cells display outdated cached values due to unsupported formulas or missing external workbook cache',
   unparseableFormulaHint:
     'Original formula preserved verbatim (not recalculated)',
   unshiftedFormulaHint:
@@ -733,10 +792,28 @@ export const ZH_CN_MESSAGES: ChromeMessages = Object.freeze({
   filterViewBanner: '筛选视图：{0}',
   filterViewHidden: '已隐藏 {0} 行',
   exitFilterView: '退出视图',
-  syncRejected: '服务器拒绝更改。请检查编辑权限后重新连接。',
+  syncRejected:
+    '由于缺少写入权限，服务器拒绝了此更改。本地更改尚未保存到房间；请导出本地 .xlsx 副本以免丢失数据。',
+  syncFrameTooLarge:
+    '此更改超出 16 MiB 单帧上限，未发送至房间。请导出本地 .xlsx 副本或拆分操作后重试。',
+  syncMalformedRejected:
+    '服务器拒绝了本地更改数据包。屏幕上的修改尚未保存到房间；请在重新连接前导出本地 .xlsx 副本。',
+  syncUnsyncedChip: '{0} 项更改未同步',
+  syncUnsyncedStoredNotice:
+    '有 {0} 项此前被服务器拒绝的本地更改保留在本地且尚未同步。请导出 .xlsx 副本、尝试重发或放弃。',
+  syncRetryRejected: '重试',
+  syncDiscardRejected: '放弃被拒更改',
   syncFailed: '无法与房间同步更改。请检查本机日期时间后重新连接。',
+  syncVersionMismatchClient:
+    '客户端协议版本（{0}）低于协作服务器（{1}）。请刷新页面或更新应用程序。',
+  syncVersionMismatchServer:
+    '协作服务器协议版本（{1}）低于当前客户端（{0}）。请更新协作服务器。',
+  syncVersionMismatchUnknown:
+    '客户端与协作服务器的协议版本不兼容。请将客户端或服务器更新至相同版本。',
   syncSaveFailed:
     '服务器无法保存 .xlsx 文件。请检查服务器磁盘空间或写入权限，或导出本地副本。',
+  syncAttachmentsOmitted:
+    '部分过大的附件或图片未在实时协作中同步到客户端；服务器保存的文件仍会完整保留它们。',
   lanReplaceNotice:
     '房间内的工作簿将替换当前打开的工作簿。点击“连接会话”前请先保存文件。',
   loadingWorkbook: '正在打开工作簿...',
@@ -751,9 +828,9 @@ export const ZH_CN_MESSAGES: ChromeMessages = Object.freeze({
   saveWarningLead:
     '此工作簿包含 RSpreadsheet 保存时无法保留的内容。覆盖原文件将丢失以下内容：',
   saveWarningSheetProtection:
-    '工作表保护（{0} 个工作表：{1}）——保护锁定将被移除',
+    '工作表保护（{0} 个工作表：{1}）——保存为 .xlsx 时将保留，但编辑时不会强制锁定',
   saveWarningExternalFormulas:
-    '外部工作簿公式（{0} 个公式，位于 {1}）——将转为静态值',
+    '外部工作簿公式（{0} 个公式，位于 {1}）——保存为 .xlsx 时将保留原公式；请在 Excel 中核对缓存值',
   saveWarningControls:
     '表单 / ActiveX 控件（{0} 个控件，位于 {1}）——将被移除',
   saveWarningOleObjects:
@@ -773,7 +850,12 @@ export const ZH_CN_MESSAGES: ChromeMessages = Object.freeze({
   externalFormulaPastedAsValuesNotice:
     '已将 {0} 个外部工作簿公式按值粘贴，因为无法在不同工作簿之间转移外部链接。',
   staleExternalFormulaHint:
-    '保留旧缓存值：缺少外部缓存，未重新计算',
+    '过时缓存值：缺少外部缓存，未重新计算',
+  staleCachedFormulaHint:
+    '过时缓存值：依赖暂不支持直接计算的公式，未重新计算',
+  staleCachedCellsBadge: '{0} 个单元格使用过时缓存值',
+  staleCachedCellsTooltip:
+    '部分单元格因公式暂不支持或缺少外部缓存而显示过时缓存值',
   unparseableFormulaHint:
     '已按原样保留公式（暂不支持直接计算）',
   unshiftedFormulaHint:
@@ -846,6 +928,110 @@ export function getChromeMessages(localeId: SupportedLocaleId): ChromeMessages {
   if (low.startsWith('vi')) return VI_VN_MESSAGES;
   if (low.startsWith('zh')) return ZH_CN_MESSAGES;
   return EN_US_MESSAGES;
+}
+
+/**
+ * Formats a collaboration protocol version mismatch error into actionable localized guidance
+ * stating whether the client or collaboration server needs to be updated. Returns `null` if
+ * `err` is not a protocol-version mismatch.
+ */
+export function formatCollabProtocolMismatchError(
+  err: unknown,
+  msg: ChromeMessages,
+): string | null {
+  const obj = err && typeof err === 'object' ? (err as Record<string, unknown>) : null;
+  const rawMessage =
+    typeof obj?.message === 'string'
+      ? obj.message
+      : typeof err === 'string'
+        ? err
+        : '';
+  const code = obj?.code;
+  const parsed = /Unsupported RSWS protocol version (\d+);\s*expected (\d+)/i.exec(rawMessage);
+  const isVersionCode =
+    code === 1001 ||
+    code === '1001' ||
+    code === 'INVALID_PROTOCOL' ||
+    code === 'UNSUPPORTED_PROTOCOL_VERSION';
+
+  if (!parsed && !isVersionCode) {
+    return null;
+  }
+
+  let clientVer =
+    typeof obj?.clientProtocolVersion === 'number' ? obj.clientProtocolVersion : undefined;
+  let serverVer =
+    typeof obj?.serverProtocolVersion === 'number' ? obj.serverProtocolVersion : undefined;
+  if (parsed) {
+    clientVer ??= Number(parsed[1]);
+    serverVer ??= Number(parsed[2]);
+  }
+
+  let upgradeTarget =
+    obj?.upgradeTarget === 'client' || obj?.upgradeTarget === 'server'
+      ? obj.upgradeTarget
+      : undefined;
+  if (!upgradeTarget && clientVer !== undefined && serverVer !== undefined) {
+    if (clientVer < serverVer) {
+      upgradeTarget = 'client';
+    } else if (clientVer > serverVer) {
+      upgradeTarget = 'server';
+    }
+  }
+
+  if (
+    upgradeTarget === 'client' &&
+    clientVer !== undefined &&
+    serverVer !== undefined
+  ) {
+    return msg.syncVersionMismatchClient
+      .replace('{0}', String(clientVer))
+      .replace('{1}', String(serverVer));
+  }
+  if (
+    upgradeTarget === 'server' &&
+    clientVer !== undefined &&
+    serverVer !== undefined
+  ) {
+    return msg.syncVersionMismatchServer
+      .replace('{0}', String(clientVer))
+      .replace('{1}', String(serverVer));
+  }
+
+  // Only treat generic INVALID_PROTOCOL (1001) as a version mismatch when version metadata
+  // or wording is present; other 1001 errors (bad roomId, timeout) fall through normally.
+  if (parsed || code === 'UNSUPPORTED_PROTOCOL_VERSION' || /protocol version/i.test(rawMessage)) {
+    return msg.syncVersionMismatchUnknown;
+  }
+  return null;
+}
+
+/**
+ * Formats server-rejected local collaboration edit errors (`FORBIDDEN_WRITE`,
+ * `FRAME_TOO_LARGE`, `MALFORMED_FRAME`) into actionable localized copy instructing
+ * the user to save a local `.xlsx` copy rather than misattributing to clock drift.
+ */
+export function formatCollabRejectedOpError(
+  err: unknown,
+  msg: ChromeMessages,
+): string | null {
+  const obj = err && typeof err === 'object' ? (err as Record<string, unknown>) : null;
+  const code = obj?.code;
+  if (code === 2004 || code === '2004' || code === 'FORBIDDEN_WRITE') {
+    return msg.syncRejected;
+  }
+  if (
+    code === 1003 ||
+    code === '1003' ||
+    code === 'FRAME_TOO_LARGE' ||
+    code === 'PAYLOAD_TOO_LARGE'
+  ) {
+    return msg.syncFrameTooLarge;
+  }
+  if (code === 1002 || code === '1002' || code === 'MALFORMED_FRAME') {
+    return msg.syncMalformedRejected;
+  }
+  return null;
 }
 
 /** Curated Warm-Stone & Semantic Swatches for Fill / Text Color Split Buttons. */
@@ -1202,6 +1388,17 @@ export function buildSpreadsheetShadowCss(): string {
   user-select: text;
 }
 
+.rs-error-banner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.rs-error-banner-actions[hidden] {
+  display: none;
+}
+
 /* Delayed (> 300ms) Non-Blocking Workbook Loading Overlay */
 .rs-loading-overlay {
   position: absolute;
@@ -1537,6 +1734,32 @@ export function buildSpreadsheetShadowCss(): string {
 }
 
 .rs-formula-status-badge[hidden] {
+  display: none;
+}
+
+.rs-stale-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 4px;
+  border: 1px solid #d97706;
+  background: rgba(245, 158, 11, 0.12);
+  color: #92400e;
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+:host([theme="dark"]) .rs-stale-chip,
+.rs-root[data-rs-theme="dark"] .rs-stale-chip,
+.rs-root[data-theme="dark"] .rs-stale-chip {
+  border-color: #f59e0b;
+  background: rgba(245, 158, 11, 0.18);
+  color: #fcd34d;
+}
+
+.rs-stale-chip[hidden] {
   display: none;
 }
 

@@ -12,6 +12,7 @@
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex};
 
 use rspreadsheet_model::Workbook;
 use rspreadsheet_server::{
@@ -21,7 +22,7 @@ use rspreadsheet_server::{
 use rspreadsheet_xlsx::DeferredFormula;
 use serde::{Deserialize, Serialize};
 
-use crate::document_manager::validate_persistent_app_dir;
+use crate::document_manager::{acquire_lan_session_lock, validate_persistent_app_dir};
 
 /// Pair of browser HTTP URL and binary `RSWS v1` WebSocket URL for a shared room.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -88,6 +89,8 @@ pub struct LanShareStartOptions {
     pub static_dir: Option<PathBuf>,
     /// Periodic atomic auto-save interval in seconds (`30` default).
     pub save_interval_secs: u64,
+    /// Room timezone offset in minutes relative to UTC (`-720..=840`; default `0` = UTC).
+    pub room_timezone_offset_minutes: i32,
 }
 
 impl LanShareStartOptions {
@@ -105,6 +108,7 @@ impl LanShareStartOptions {
             initial_formulas: Vec::new(),
             static_dir: None,
             save_interval_secs: 30,
+            room_timezone_offset_minutes: 0,
         }
     }
 }
@@ -143,50 +147,101 @@ struct ActiveLanSession {
     xlsx_path: PathBuf,
     data_dir: PathBuf,
     qr_svg: String,
+    _session_lock: Option<std::fs::File>,
+}
+
+#[derive(Clone, Default)]
+struct LanShareSummary {
+    active: bool,
+    tab_id: Option<u64>,
+    xlsx_path: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    local_addr: Option<SocketAddr>,
+    last_status: Option<LanShareStatus>,
 }
 
 /// Lifecycle controller for the embedded Desktop LAN collaboration server (OFF by default).
-#[derive(Default)]
+///
+/// Cloneable handle backed by an async `tokio::sync::Mutex` plus a lock-free/instant summary
+/// snapshot so GUI callers can spawn `start`/`stop`/`status` asynchronously on Tokio without ever
+/// blocking the Win32 event loop thread.
+#[derive(Clone)]
 pub struct DesktopLanShare {
-    active: Option<ActiveLanSession>,
+    active: Arc<tokio::sync::Mutex<Option<ActiveLanSession>>>,
+    summary: Arc<StdMutex<LanShareSummary>>,
+}
+
+impl Default for DesktopLanShare {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Result returned when stopping an active LAN session together with its stopped target metadata.
+#[derive(Debug)]
+pub struct StoppedLanSession {
+    pub prev_target: Option<(Option<u64>, PathBuf)>,
+    pub prev_wal_dir: Option<PathBuf>,
+    pub reports: Vec<AtomicSaveReport>,
 }
 
 impl DesktopLanShare {
     /// Creates a new [`DesktopLanShare`] in the default **OFF** state (0 sockets bound).
-    pub const fn new() -> Self {
-        Self { active: None }
+    pub fn new() -> Self {
+        Self {
+            active: Arc::new(tokio::sync::Mutex::new(None)),
+            summary: Arc::new(StdMutex::new(LanShareSummary::default())),
+        }
     }
 
     /// Returns `true` iff the embedded LAN server is currently listening.
     #[inline]
-    pub const fn is_running(&self) -> bool {
-        self.active.is_some()
+    pub fn is_running(&self) -> bool {
+        self.summary
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active
     }
 
     /// Bound local socket address when running (`None` when OFF).
     pub fn local_addr(&self) -> Option<SocketAddr> {
-        self.active.as_ref().map(|s| s.server.local_addr())
+        self.summary
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .local_addr
     }
 
     /// Returns the associated Desktop `tab_id` and backing `.xlsx` file path for the currently
     /// active LAN collaboration session (so `IpcRouter` can reload merged colleague edits on stop).
     pub fn active_session_target(&self) -> Option<(Option<u64>, PathBuf)> {
-        self.active
-            .as_ref()
-            .map(|s| (s.tab_id, s.xlsx_path.clone()))
+        let s = self.summary.lock().unwrap_or_else(|e| e.into_inner());
+        if !s.active {
+            return None;
+        }
+        s.xlsx_path.clone().map(|p| (s.tab_id, p))
     }
 
     /// Returns the WAL directory of the currently active LAN collaboration session, if running.
     pub fn active_session_wal_dir(&self) -> Option<PathBuf> {
-        self.active.as_ref().map(|s| s.data_dir.clone())
+        let s = self.summary.lock().unwrap_or_else(|e| e.into_inner());
+        if !s.active {
+            return None;
+        }
+        s.data_dir.clone()
     }
 
-    /// Returns a live status snapshot (including real-time connected peer count).
-    pub async fn status(&self) -> LanShareStatus {
-        let Some(ref sess) = self.active else {
+    /// Returns the most recently observed status snapshot without awaiting or blocking.
+    pub fn cached_status(&self) -> LanShareStatus {
+        let s = self.summary.lock().unwrap_or_else(|e| e.into_inner());
+        if !s.active {
             return LanShareStatus::inactive();
-        };
+        }
+        s.last_status
+            .clone()
+            .unwrap_or_else(LanShareStatus::inactive)
+    }
 
+    async fn build_session_status(sess: &ActiveLanSession) -> LanShareStatus {
         let pairs: Vec<LanEndpointPair> = sess
             .server
             .share_urls(&sess.room_id)
@@ -225,6 +280,26 @@ impl DesktopLanShare {
         }
     }
 
+    fn clear_summary(&self) {
+        let mut s = self.summary.lock().unwrap_or_else(|e| e.into_inner());
+        *s = LanShareSummary::default();
+    }
+
+    /// Returns a live status snapshot (including real-time connected peer count).
+    pub async fn status(&self) -> LanShareStatus {
+        let guard = self.active.lock().await;
+        let Some(ref sess) = *guard else {
+            self.clear_summary();
+            return LanShareStatus::inactive();
+        };
+        let st = Self::build_session_status(sess).await;
+        {
+            let mut s = self.summary.lock().unwrap_or_else(|e| e.into_inner());
+            s.last_status = Some(st.clone());
+        }
+        st
+    }
+
     /// Starts (or restarts) 1-click LAN sharing with a fresh 6-digit CSPRNG PIN and QR code SVG.
     pub async fn start(
         &mut self,
@@ -240,6 +315,17 @@ impl DesktopLanShare {
         tab_id: Option<u64>,
         opts: LanShareStartOptions,
     ) -> Result<LanShareStatus, LanShareError> {
+        let (status, _) = self.start_for_tab_replacing(tab_id, opts).await?;
+        Ok(status)
+    }
+
+    /// Atomically stops any previous session (returning its stopped target/WAL metadata if one was
+    /// running) and starts a new 1-click LAN session linked to `tab_id`.
+    pub async fn start_for_tab_replacing(
+        &mut self,
+        tab_id: Option<u64>,
+        opts: LanShareStartOptions,
+    ) -> Result<(LanShareStatus, Option<StoppedLanSession>), LanShareError> {
         // Validate `data_dir` strictly against `%TEMP%` BEFORE stopping any running session
         // or opening sockets.
         let validated_data_dir = validate_persistent_app_dir(&opts.data_dir)
@@ -248,12 +334,31 @@ impl DesktopLanShare {
         validate_room_id(&opts.room_id)
             .map_err(|e| LanShareError::InvalidRoomId(e.to_string()))?;
 
-        if self.active.is_some() {
-            let _ = self.stop().await;
-        }
+        let mut guard = self.active.lock().await;
+        let prev_stopped = if let Some(prev) = guard.take() {
+            self.clear_summary();
+            let prev_target = Some((prev.tab_id, prev.xlsx_path));
+            let prev_wal_dir = Some(prev.data_dir);
+            match prev.server.shutdown().await {
+                Ok(reports) => Some(StoppedLanSession {
+                    prev_target,
+                    prev_wal_dir,
+                    reports,
+                }),
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
 
         std::fs::create_dir_all(&validated_data_dir)
             .map_err(|e| LanShareError::Server(format!("cannot create LAN WAL dir: {e}")))?;
+        let session_lock = Some(acquire_lan_session_lock(&validated_data_dir).ok_or_else(|| {
+            LanShareError::Server(format!(
+                "cannot acquire LAN session lock in {}",
+                validated_data_dir.display()
+            ))
+        })?);
 
         let (mut cfg, pin) = ServerConfig::with_generated_pin()
             .map_err(|e| LanShareError::Server(e.to_string()))?;
@@ -276,6 +381,7 @@ impl DesktopLanShare {
                 initial_formulas: opts.initial_formulas,
             }),
             auto_create_rooms: false,
+            room_timezone_offset_minutes: opts.room_timezone_offset_minutes,
             ..RoomManagerConfig::default()
         };
 
@@ -289,29 +395,61 @@ impl DesktopLanShare {
             .map(|(http, _)| http.as_str())
             .unwrap_or("http://127.0.0.1");
         let qr_svg = generate_qr_svg(qr_target)?;
+        let bound_addr = server.local_addr();
 
-        self.active = Some(ActiveLanSession {
+        let sess = ActiveLanSession {
             server,
             tab_id,
             room_id,
             pin,
-            xlsx_path: opts.xlsx_path,
-            data_dir: session_data_dir,
+            xlsx_path: opts.xlsx_path.clone(),
+            data_dir: session_data_dir.clone(),
             qr_svg,
-        });
-
-        Ok(self.status().await)
+            _session_lock: session_lock,
+        };
+        let status = Self::build_session_status(&sess).await;
+        {
+            let mut s = self.summary.lock().unwrap_or_else(|e| e.into_inner());
+            s.active = true;
+            s.tab_id = tab_id;
+            s.xlsx_path = Some(opts.xlsx_path);
+            s.data_dir = Some(session_data_dir);
+            s.local_addr = Some(bound_addr);
+            s.last_status = Some(status.clone());
+        }
+        *guard = Some(sess);
+        Ok((status, prev_stopped))
     }
 
     /// Gracefully stops LAN sharing, flushes WALs, atomically saves `.xlsx`, and closes all sockets.
     pub async fn stop(&mut self) -> Result<Vec<AtomicSaveReport>, LanShareError> {
-        let Some(sess) = self.active.take() else {
-            return Ok(Vec::new());
+        Ok(self.stop_with_target().await?.reports)
+    }
+
+    /// Gracefully stops LAN sharing and returns both the stopped session metadata and save reports.
+    pub async fn stop_with_target(&mut self) -> Result<StoppedLanSession, LanShareError> {
+        let mut guard = self.active.lock().await;
+        let Some(sess) = guard.take() else {
+            self.clear_summary();
+            return Ok(StoppedLanSession {
+                prev_target: None,
+                prev_wal_dir: None,
+                reports: Vec::new(),
+            });
         };
-        sess.server
+        self.clear_summary();
+        let prev_target = Some((sess.tab_id, sess.xlsx_path));
+        let prev_wal_dir = Some(sess.data_dir);
+        let reports = sess
+            .server
             .shutdown()
             .await
-            .map_err(|e| LanShareError::Server(e.to_string()))
+            .map_err(|e| LanShareError::Server(e.to_string()))?;
+        Ok(StoppedLanSession {
+            prev_target,
+            prev_wal_dir,
+            reports,
+        })
     }
 }
 

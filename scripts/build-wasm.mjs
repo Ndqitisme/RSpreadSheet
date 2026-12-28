@@ -18,187 +18,17 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
+import {
+  REPO_ROOT,
+  WASM_OPT_FLAGS,
+  buildChildEnv,
+  expandPlatformPathVariants,
+  findWasmOpt,
+  resolveHostDirs,
+  runChecked,
+} from './lib/build-common.mjs';
 import { trimDebugTarget } from './trim-target.mjs';
-
-const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = fs.realpathSync(path.resolve(SCRIPT_DIR, '..'));
-
-const WASM_OPT_FLAGS = [
-  '-Oz',
-  '--enable-bulk-memory',
-  '--enable-nontrapping-float-to-int',
-  '--enable-sign-ext',
-  '--enable-mutable-globals',
-  '--enable-reference-types',
-  '--converge',
-];
-
-function findWasmOpt() {
-  const exe = process.platform === 'win32' ? 'wasm-opt.exe' : 'wasm-opt';
-  if (process.env.WASM_OPT && fs.existsSync(process.env.WASM_OPT)) {
-    return process.env.WASM_OPT;
-  }
-  const pathCheck = spawnSync(exe, ['--version'], { stdio: 'pipe' });
-  if (!pathCheck.error && pathCheck.status === 0) {
-    return exe;
-  }
-  const home = os.homedir();
-  const cacheRoots = [
-    process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, '.wasm-pack') : null,
-    process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'wasm-pack') : null,
-    path.join(home, '.cache', '.wasm-pack'),
-    path.join(home, '.cache', 'wasm-pack'),
-    path.join(home, 'Library', 'Caches', '.wasm-pack'),
-  ].filter(Boolean);
-  for (const root of cacheRoots) {
-    if (!fs.existsSync(root)) continue;
-    let entries;
-    try {
-      entries = fs.readdirSync(root, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const ent of entries) {
-      if (!ent.isDirectory() || !ent.name.startsWith('wasm-opt')) continue;
-      const cand1 = path.join(root, ent.name, 'bin', exe);
-      if (fs.existsSync(cand1)) return cand1;
-      const cand2 = path.join(root, ent.name, exe);
-      if (fs.existsSync(cand2)) return cand2;
-    }
-  }
-  return null;
-}
-
-function safeRealpath(candidate) {
-  if (!candidate) return null;
-  try {
-    return fs.realpathSync(candidate);
-  } catch {
-    return path.resolve(candidate);
-  }
-}
-
-function stripExtendedPrefix(p) {
-  if (p.startsWith('\\\\?\\UNC\\')) {
-    return `\\\\${p.slice(8)}`;
-  }
-  if (p.startsWith('\\\\?\\')) {
-    return p.slice(4);
-  }
-  return p;
-}
-
-function expandPlatformPathVariants(rawPath) {
-  if (!rawPath) return [];
-  const variants = new Set();
-  const addWithDriveCases = (val) => {
-    const trimmed = val.replace(/[\\/]+$/, '');
-    if (trimmed.length < 3) return;
-    variants.add(trimmed);
-    if (/^[A-Za-z]:/.test(trimmed)) {
-      variants.add(trimmed[0].toUpperCase() + trimmed.slice(1));
-      variants.add(trimmed[0].toLowerCase() + trimmed.slice(1));
-    }
-  };
-
-  for (const cand of [rawPath, safeRealpath(rawPath)].filter(Boolean)) {
-    const clean = stripExtendedPrefix(String(cand));
-    addWithDriveCases(clean);
-    if (process.platform === 'win32') {
-      addWithDriveCases(clean.replace(/\\/g, '/'));
-      addWithDriveCases(clean.replace(/\//g, '\\'));
-    }
-  }
-  return [...variants];
-}
-
-function resolveHostDirs() {
-  const homeCandidates = [
-    os.homedir(),
-    process.env.USERPROFILE,
-    process.env.HOME,
-  ].filter(Boolean);
-  const primaryHome = homeCandidates[0] ?? '';
-
-  const cargoHome =
-    process.env.CARGO_HOME ||
-    (primaryHome ? path.join(primaryHome, '.cargo') : '');
-  const rustupHome =
-    process.env.RUSTUP_HOME ||
-    (primaryHome ? path.join(primaryHome, '.rustup') : '');
-
-  return {
-    repoRoot: REPO_ROOT,
-    cargoHome,
-    rustupHome,
-    homeCandidates,
-  };
-}
-
-/**
- * Builds `\x1f`-delimited `CARGO_ENCODED_RUSTFLAGS` preserving any caller-supplied flags and
- * ordering `--remap-path-prefix` rules from most-specific to broadest.
- *
- * Note: `rustc` applies `--remap-path-prefix` arguments in reverse (last matching flag wins),
- * so we push broadest (`userHome -> /home`) FIRST and most-specific (`repoRoot -> /rspreadsheet`,
- * `cargoHome -> /cargo`) LAST!
- */
-function buildEncodedRustflags({ stripMode = 'debuginfo' } = {}) {
-  const { repoRoot, cargoHome, rustupHome, homeCandidates } = resolveHostDirs();
-  const flags = [];
-
-  if (process.env.CARGO_ENCODED_RUSTFLAGS) {
-    for (const part of process.env.CARGO_ENCODED_RUSTFLAGS.split('\x1f')) {
-      if (part) flags.push(part);
-    }
-  } else if (process.env.RUSTFLAGS) {
-    for (const part of process.env.RUSTFLAGS.trim().split(/\s+/)) {
-      if (part) flags.push(part);
-    }
-  }
-
-  flags.push('-C', `strip=${stripMode}`);
-
-  // Broadest prefixes first, most-specific prefixes last (rustc evaluates last-to-first).
-  const orderedMappings = [];
-  for (const h of homeCandidates) {
-    for (const v of expandPlatformPathVariants(h)) {
-      orderedMappings.push([v, '/home']);
-    }
-  }
-  for (const v of expandPlatformPathVariants(rustupHome)) {
-    orderedMappings.push([v, '/rustup']);
-  }
-  for (const v of expandPlatformPathVariants(cargoHome)) {
-    orderedMappings.push([v, '/cargo']);
-  }
-  for (const v of expandPlatformPathVariants(repoRoot)) {
-    orderedMappings.push([v, '/rspreadsheet']);
-  }
-
-  // Sort ascending by source length within tiers so longer (more specific) paths always come LAST.
-  orderedMappings.sort((a, b) => a[0].length - b[0].length);
-
-  const seen = new Set();
-  for (const [fromPrefix, toPrefix] of orderedMappings) {
-    if (seen.has(fromPrefix) || fromPrefix === toPrefix || fromPrefix === '/') {
-      continue;
-    }
-    seen.add(fromPrefix);
-    flags.push(`--remap-path-prefix=${fromPrefix}=${toPrefix}`);
-  }
-
-  return flags.join('\x1f');
-}
-
-function buildChildEnv({ stripMode = 'debuginfo' } = {}) {
-  const env = { ...process.env };
-  env.CARGO_ENCODED_RUSTFLAGS = buildEncodedRustflags({ stripMode });
-  delete env.RUSTFLAGS;
-  return env;
-}
 
 function encodeUtf16Le(str) {
   return Buffer.from(str, 'utf16le');
@@ -294,20 +124,6 @@ function verifyZeroDevPathsInBinary(filePath, { forbidXlsDeps = false } = {}) {
   console.log(
     `[verify-clean] OK: ${path.relative(REPO_ROOT, resolved)} (${buf.length.toLocaleString('en-US')} B, 0 dev paths)`,
   );
-}
-
-function runChecked(cmd, args, options = {}) {
-  const result = spawnSync(cmd, args, {
-    stdio: 'inherit',
-    shell: process.platform === 'win32' && cmd.endsWith('.cmd'),
-    ...options,
-  });
-  if (result.error) {
-    throw result.error;
-  }
-  if (result.status !== 0) {
-    process.exit(result.status ?? 1);
-  }
 }
 
 function buildWasmPackage({ crateDir, outDir, outName, forbidXlsDeps, runWasmOpt = false }) {

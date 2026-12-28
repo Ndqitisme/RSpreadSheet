@@ -1,5 +1,8 @@
 //! Rooms that outlive a restart or an upgrade. Licensed under MIT OR Apache-2.0.
 
+mod common;
+
+use common::TempDirGuard;
 use rspreadsheet_collab::{CollabReplica, OpDeltaFrame, RswsFrame, StateVector, decode_rsws_frame};
 use rspreadsheet_model::Workbook;
 use rspreadsheet_server::{
@@ -7,11 +10,8 @@ use rspreadsheet_server::{
 };
 use rspreadsheet_wasm::WorkbookEngine;
 
-fn dir(name: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("rspreadsheet-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn dir(name: &str) -> TempDirGuard {
+    TempDirGuard::must_new(name)
 }
 
 async fn open(dir: &std::path::Path) -> (RoomManager, RoomHandle) {
@@ -33,8 +33,8 @@ async fn join(room: &RoomHandle, now: f64) -> (u32, WorkbookEngine) {
 #[tokio::test]
 async fn a_room_saved_by_0_1_0_opens() {
     let dir = dir("v1-room");
-    std::fs::write(dir.join("r1.rswal"), include_bytes!("data/room-0.1.0.rswal")).unwrap();
-    let (rooms, room) = open(&dir).await;
+    std::fs::write(dir.path().join("r1.rswal"), include_bytes!("data/room-0.1.0.rswal")).unwrap();
+    let (rooms, room) = open(dir.path()).await;
     let (_, engine) = join(&room, unix_now_ms() as f64).await;
     assert_eq!(engine.get_cell_display(0, 0, 0), "precious");
     rooms.close_all_wals().await;
@@ -45,7 +45,7 @@ async fn offline_work_survives_a_server_restart_and_a_slow_clock() {
     let dir = dir("restart");
     let now = unix_now_ms();
     let t = now as f64;
-    let (rooms, room) = open(&dir).await;
+    let (rooms, room) = open(dir.path()).await;
     let (b_id, mut b) = join(&room, t).await;
     room.remove_peer(b_id).await;
     let before = b.collab_state_vector();
@@ -53,7 +53,7 @@ async fn offline_work_survives_a_server_restart_and_a_slow_clock() {
     rooms.close_all_wals().await;
     drop((rooms, room));
 
-    let (rooms, room) = open(&dir).await;
+    let (rooms, room) = open(dir.path()).await;
     let send = |id, engine: &WorkbookEngine, since: &[u8]| {
         let delta = engine.collab_export_delta_native(since).unwrap();
         let frame = OpDeltaFrame { delta, origin_peer_id: None, client_seq: Some(1) };
@@ -75,7 +75,12 @@ async fn offline_work_survives_a_server_restart_and_a_slow_clock() {
 async fn a_workbook_larger_than_one_frame_reaches_a_joiner() {
     let max_frame_bytes = 32 * 1024;
     let data_dir = dir("large");
-    let (rooms, room) = open_with(RoomManagerConfig { data_dir, max_frame_bytes, ..Default::default() }).await;
+    let (rooms, room) = open_with(RoomManagerConfig {
+        data_dir: data_dir.path().to_path_buf(),
+        max_frame_bytes,
+        ..Default::default()
+    })
+    .await;
     let now = unix_now_ms();
     let (a_id, mut a) = join(&room, now as f64).await;
     let since = a.collab_state_vector();

@@ -36,6 +36,7 @@ import {
   type SyncSessionConfig,
   type UiSlotActionContext,
 } from '@rspreadsheet/plugin-sdk';
+import { localizeWasmEngineErrorMessage } from './engine-errors.js';
 import {
   formatNumberForLocale,
   type ClipboardSerializedPayload,
@@ -44,7 +45,6 @@ import {
 import {
   EMPTY_UNSUPPORTED_CONTENT_REPORT,
   PASTE_ALL,
-  StandaloneLightBackend,
   normalizeUnsupportedContentReport,
   type BackendSheetChangeNotification,
   type CellStylePatch,
@@ -53,6 +53,7 @@ import {
   type SheetEdit,
   type UnsupportedContentReport,
 } from './backend.js';
+import { createDefaultSheetBackend } from './default-backend.js';
 import { CanvasViewportRenderer } from './canvas-renderer.js';
 import { CellPrompt } from './cell-prompt.js';
 import { filterRange } from './features/data-range.js';
@@ -94,6 +95,8 @@ import {
   SWATCH_COLORS_TEXT,
   buildSpreadsheetShadowCss,
   extractFormulaFunctionPrefix,
+  formatCollabProtocolMismatchError,
+  formatCollabRejectedOpError,
   formatSheetNameList,
   formatUnsupportedContentItems,
   getChromeMessages,
@@ -112,10 +115,18 @@ import {
 
 /** Well below the largest frame a collaboration server accepts (16 MiB). */
 const MAX_DELTA_BYTES = 4 * 1024 * 1024;
+/** Error code of the RSWS protocol for protocol/handshake incompatibility. */
+const INVALID_PROTOCOL = 1001;
+/** Error code of the RSWS protocol when an incoming op payload is malformed. */
+const MALFORMED_FRAME = 1002;
+/** Error code of the RSWS protocol when an incoming op exceeds the 16 MiB frame ceiling. */
+const FRAME_TOO_LARGE = 1003;
 /** Error code of the RSWS protocol for a change by someone who may only read. */
 const FORBIDDEN_WRITE = 2004;
 /** Error code of the RSWS protocol when the server fails to persist the room's `.xlsx` file. */
 const SAVE_FAILED = 4001;
+/** Error code of the RSWS protocol when oversized attachments are omitted from live room sync. */
+const ATTACHMENTS_OMITTED = 4002;
 
 export type ThemePreference = 'light' | 'dark' | 'auto';
 export type ElementDisplayMode = GridDisplayMode | 'viewer';
@@ -163,6 +174,7 @@ export class RSpreadsheetController {
   private backendUnsub: (() => void) | null = null;
   readOnly = false;
   private _syncState: SyncConnectionState = 'disconnected';
+  private _unsyncedRejectedCount = 0;
   private _activePeers: readonly SyncPeerPresence[] = [];
   private _localPeerId = 1;
   private _localColorSlot = 0;
@@ -197,7 +209,7 @@ export class RSpreadsheetController {
 
     this._backend =
       options.backend ??
-      new StandaloneLightBackend({
+      createDefaultSheetBackend({
         localeId: this._locale,
         mode: this._mode,
       });
@@ -314,6 +326,11 @@ export class RSpreadsheetController {
 
   get syncState(): SyncConnectionState {
     return this._syncState;
+  }
+
+  /** Number of local edits rejected by the collaboration server and quarantined unsynced. */
+  get unsyncedRejectedCount(): number {
+    return this._unsyncedRejectedCount;
   }
 
   get activePeers(): readonly SyncPeerPresence[] {
@@ -452,6 +469,7 @@ export class RSpreadsheetController {
       readonly displayName?: string;
       readonly onRemoteMutation?: () => void;
       readonly ownsSession?: boolean;
+      readonly suppressHandshakeCollabError?: boolean;
     } = {},
   ): () => void {
     this.detachCollabSession();
@@ -465,6 +483,31 @@ export class RSpreadsheetController {
     /** Local changes the session has not accepted, oldest first. */
     const outbox: Uint8Array[] = [];
     let sending: Promise<void> | null = null;
+    let welcomeReceived = false;
+
+    const refreshPersistedRejectedCount = (notifyIfPresent: boolean): void => {
+      if (!session.getRejectedCount) return;
+      void session
+        .getRejectedCount()
+        .then((count) => {
+          if (this.collabSession !== session) return;
+          const next = count > 0 ? count : 0;
+          if (next !== this._unsyncedRejectedCount) {
+            this._unsyncedRejectedCount = next;
+            this.onUiInvalidate?.();
+          }
+          if (notifyIfPresent && next > 0) {
+            this.onCollabError?.({
+              code: 'UNSYNCED_REJECTED_DELTAS',
+              message: `${next} previously rejected local change(s) remain saved locally and unsynced.`,
+              retryable: false,
+              rejectedCount: next,
+              localChangeUnsynced: true,
+            });
+          }
+        })
+        .catch(() => {});
+    };
 
     const collectLocalChanges = (): void => {
       const now = this._backend.collabStateVector();
@@ -564,6 +607,7 @@ export class RSpreadsheetController {
       onStateChange: (state) => {
         this._syncState = state;
         if (state === 'disconnected' || state === 'error') {
+          welcomeReceived = false;
           this._activePeers = [];
           this._backend.setPeerPresences([]);
           if (joined) {
@@ -578,25 +622,34 @@ export class RSpreadsheetController {
         }
         this.onUiInvalidate?.();
       },
-      onWelcome: (info) =>
+      onWelcome: (info) => {
+        welcomeReceived = true;
         afterReady(() => {
           this._localColorSlot = info.colorSlot;
           this._localPeerId = info.assignedPeerId;
+          const tzOffset = info.roomTimezoneOffsetMinutes ?? 0;
           const workbook = info.missingDelta?.byteLength ? info.missingDelta : null;
           if (!joined) {
-            this._backend.collabJoin(info.assignedPeerId, workbook, Date.now());
+            this._backend.collabJoin(info.assignedPeerId, workbook, Date.now(), tzOffset);
             joined = true;
             sentSv = this._backend.collabStateVector();
             options.onRemoteMutation?.();
-          } else if (workbook) {
-            receive(workbook, Date.now());
+          } else {
+            this._backend.setRoomTimezoneOffsetMinutes?.(tzOffset, Date.now());
+            if (workbook) {
+              receive(workbook, Date.now());
+            } else {
+              options.onRemoteMutation?.();
+            }
           }
           this._activePeers = info.activePeers;
           this._backend.setPeerPresences(info.activePeers);
           this.onOverlayInvalidate?.();
           this.onUiInvalidate?.();
+          refreshPersistedRejectedCount(false);
           void this.broadcastLocalChanges();
-        }),
+        });
+      },
       onDelta: (envelope) =>
         afterReady(() => {
           receive(envelope.delta, envelope.receivedAtMs);
@@ -610,9 +663,25 @@ export class RSpreadsheetController {
         this.onUiInvalidate?.();
       },
       onError: (error) => {
-        if (joined && !error.retryable) this.onCollabError?.(error);
+        if (typeof error.rejectedCount === 'number' && error.rejectedCount > 0) {
+          this._unsyncedRejectedCount = error.rejectedCount;
+          this.onUiInvalidate?.();
+        } else if (error.localChangeUnsynced) {
+          this._unsyncedRejectedCount += 1;
+          this.onUiInvalidate?.();
+        }
+        const isPreWelcomeProtocolMismatch =
+          !options.suppressHandshakeCollabError &&
+          (error.code === INVALID_PROTOCOL || error.code === 'UNSUPPORTED_PROTOCOL_VERSION');
+        const isRoomNotice =
+          error.code === ATTACHMENTS_OMITTED || error.code === 'UNSYNCED_REJECTED_DELTAS';
+        if ((joined || welcomeReceived || isRoomNotice || isPreWelcomeProtocolMismatch) && !error.retryable) {
+          this.onCollabError?.(error);
+        }
       },
     });
+
+    refreshPersistedRejectedCount(true);
 
     const ownedByController = this.ownsCollabSession;
     this.collabUnsub = () => {
@@ -674,6 +743,7 @@ export class RSpreadsheetController {
     this.attachCollabSession(session, {
       displayName: config.displayName,
       ownsSession: true,
+      suppressHandshakeCollabError: true,
       ...(onRemoteMutation ? { onRemoteMutation } : {}),
     });
 
@@ -698,7 +768,22 @@ export class RSpreadsheetController {
       },
       onError: (syncErr) => {
         if (!reachedConnected) {
-          initialFailure = new Error(syncErr.message || this.messages.lanConnectError);
+          initialFailure = Object.assign(
+            new Error(syncErr.message || this.messages.lanConnectError),
+            {
+              code: syncErr.code,
+              retryable: syncErr.retryable,
+              ...(syncErr.clientProtocolVersion !== undefined
+                ? { clientProtocolVersion: syncErr.clientProtocolVersion }
+                : {}),
+              ...(syncErr.serverProtocolVersion !== undefined
+                ? { serverProtocolVersion: syncErr.serverProtocolVersion }
+                : {}),
+              ...(syncErr.upgradeTarget !== undefined
+                ? { upgradeTarget: syncErr.upgradeTarget }
+                : {}),
+            },
+          );
           if (!syncErr.retryable) {
             rejectHandshake?.(initialFailure);
           }
@@ -734,6 +819,35 @@ export class RSpreadsheetController {
     return session;
   }
 
+  async requeueRejectedCollabChanges(): Promise<number> {
+    const session = this.collabSession;
+    if (!session?.requeueRejectedDeltas) return 0;
+    const moved = await session.requeueRejectedDeltas();
+    const remaining = (await session.getRejectedCount?.()) ?? 0;
+    if (this.collabSession === session) {
+      this._unsyncedRejectedCount = remaining > 0 ? remaining : 0;
+      this.onUiInvalidate?.();
+    }
+    return moved;
+  }
+
+  async discardRejectedCollabChanges(): Promise<number> {
+    const session = this.collabSession;
+    if (!session?.discardRejectedDeltas) return 0;
+    const removed = await session.discardRejectedDeltas();
+    const remaining = (await session.getRejectedCount?.()) ?? 0;
+    if (this.collabSession === session) {
+      this._unsyncedRejectedCount = remaining > 0 ? remaining : 0;
+      this.onUiInvalidate?.();
+    }
+    return removed;
+  }
+
+  get hasCollabRejectedActions(): boolean {
+    const session = this.collabSession;
+    return Boolean(session?.requeueRejectedDeltas || session?.discardRejectedDeltas);
+  }
+
   detachCollabSession(): void {
     if (this.collabUnsub) {
       const fn = this.collabUnsub;
@@ -743,6 +857,7 @@ export class RSpreadsheetController {
     this.collabSession = null;
     this.ownsCollabSession = false;
     this._syncState = 'disconnected';
+    this._unsyncedRejectedCount = 0;
     this._activePeers = [];
     this._backend.setPeerPresences([]);
     this.onOverlayInvalidate?.();
@@ -788,6 +903,10 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   private formulaBarEl: HTMLDivElement | null = null;
   private errorBannerEl: HTMLDivElement | null = null;
   private errorBannerTextEl: HTMLSpanElement | null = null;
+  private errorBannerActionsEl: HTMLSpanElement | null = null;
+  private errorBannerRetryBtn: HTMLButtonElement | null = null;
+  private errorBannerDiscardBtn: HTMLButtonElement | null = null;
+  private errorBannerCloseBtn: HTMLButtonElement | null = null;
   private errorBannerSource: 'data' | 'plugin' | 'collab' | 'element' | null = null;
   private errorBannerRecord: { readonly err: unknown; readonly fallbackKey: keyof ChromeMessages } | null = null;
   private nameBoxEl: HTMLInputElement | null = null;
@@ -813,12 +932,14 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   private allSheetsBtnEl: HTMLButtonElement | null = null;
   private addSheetBtnEl: HTMLButtonElement | null = null;
   private statusRightEl: HTMLDivElement | null = null;
+  private statusStaleChipEl: HTMLSpanElement | null = null;
   private statusSyncChipEl: HTMLSpanElement | null = null;
   private statusPeerPillsEl: HTMLSpanElement | null = null;
   private statusAggGroupEl: HTMLSpanElement | null = null;
   private statusAggTextEl: HTMLSpanElement | null = null;
   private statusPluginWidgetsEl: HTMLSpanElement | null = null;
   private statusZoomSelectEl: HTMLSelectElement | null = null;
+  private lastStatusStaleText = '';
   private lastStatusSyncState = '';
   private lastStatusSyncText = '';
   private lastStatusPeersKey = '';
@@ -901,12 +1022,30 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         this.reportUiError('data', err, 'editError');
       },
       onCollabError: (err) => {
-        const fallbackKey: keyof ChromeMessages =
-          err.code === FORBIDDEN_WRITE
+        if (err.code === 'UNSYNCED_REJECTED_DELTAS') {
+          const count = err.rejectedCount ?? this.controller.unsyncedRejectedCount;
+          if (count > 0) {
+            this.showCollabUnsyncedBanner(count);
+          }
+          return;
+        }
+        const isProtocolMismatch =
+          err.code === 'UNSUPPORTED_PROTOCOL_VERSION' ||
+          (err.code === INVALID_PROTOCOL &&
+            formatCollabProtocolMismatchError(err, this.controller.messages) !== null);
+        const fallbackKey: keyof ChromeMessages = isProtocolMismatch
+          ? 'syncVersionMismatchUnknown'
+          : err.code === FORBIDDEN_WRITE
             ? 'syncRejected'
-            : err.code === SAVE_FAILED
-              ? 'syncSaveFailed'
-              : 'syncFailed';
+            : err.code === FRAME_TOO_LARGE
+              ? 'syncFrameTooLarge'
+              : err.code === MALFORMED_FRAME
+                ? 'syncMalformedRejected'
+                : err.code === SAVE_FAILED
+                  ? 'syncSaveFailed'
+                  : err.code === ATTACHMENTS_OMITTED
+                    ? 'syncAttachmentsOmitted'
+                    : 'syncFailed';
         this.reportUiError('collab', err, fallbackKey);
       },
       onSheetChange: (ev) => {
@@ -1019,12 +1158,15 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       if (snap.unshiftedFormula) {
         text = m.unshiftedFormulaHint;
         kind = 'unshifted';
-      } else if (snap.staleExternalFormula) {
-        text = m.staleExternalFormulaHint;
-        kind = 'stale-external';
       } else if (snap.unparseableFormula) {
         text = m.unparseableFormulaHint;
         kind = 'unparseable';
+      } else if (snap.staleExternalFormula) {
+        text = m.staleExternalFormulaHint;
+        kind = 'stale-external';
+      } else if (snap.staleCachedFormula) {
+        text = m.staleCachedFormulaHint;
+        kind = 'stale-cached';
       }
       if (text) {
         this.formulaStatusBadgeEl.textContent = text;
@@ -1341,6 +1483,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     this.errorBannerSource = 'element';
     this.errorBannerRecord = null;
     this.errorBannerTextEl.textContent = message;
+    this.syncRejectedBannerActions();
     this.errorBannerEl.hidden = false;
   }
 
@@ -1908,9 +2051,70 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     const errorBannerText = document.createElement('span');
     errorBannerText.className = 'rs-error-banner-text';
 
+    const errorBannerActions = document.createElement('span');
+    errorBannerActions.className = 'rs-error-banner-actions';
+    errorBannerActions.hidden = true;
+
+    let rejectedActionBusy = false;
+    const setRejectedActionsBusy = (busy: boolean): void => {
+      rejectedActionBusy = busy;
+      errorBannerRetryBtn.disabled = busy;
+      errorBannerDiscardBtn.disabled = busy;
+    };
+
+    const errorBannerRetryBtn = document.createElement('button');
+    errorBannerRetryBtn.type = 'button';
+    errorBannerRetryBtn.className = 'rs-btn';
+    errorBannerRetryBtn.textContent = this.controller.messages.syncRetryRejected;
+    errorBannerRetryBtn.addEventListener('click', () => {
+      if (rejectedActionBusy) return;
+      setRejectedActionsBusy(true);
+      void this.controller
+        .requeueRejectedCollabChanges()
+        .then(() => {
+          if (this.controller.unsyncedRejectedCount === 0) {
+            this.dismissErrorBanner();
+          } else {
+            this.syncRejectedBannerActions();
+          }
+        })
+        .catch((err) => {
+          this.reportUiError('collab', err, 'syncFailed');
+        })
+        .finally(() => {
+          setRejectedActionsBusy(false);
+        });
+    });
+
+    const errorBannerDiscardBtn = document.createElement('button');
+    errorBannerDiscardBtn.type = 'button';
+    errorBannerDiscardBtn.className = 'rs-btn';
+    errorBannerDiscardBtn.textContent = this.controller.messages.syncDiscardRejected;
+    errorBannerDiscardBtn.addEventListener('click', () => {
+      if (rejectedActionBusy) return;
+      setRejectedActionsBusy(true);
+      void this.controller
+        .discardRejectedCollabChanges()
+        .then(() => {
+          if (this.controller.unsyncedRejectedCount === 0) {
+            this.dismissErrorBanner();
+          } else {
+            this.syncRejectedBannerActions();
+          }
+        })
+        .catch((err) => {
+          this.reportUiError('collab', err, 'syncFailed');
+        })
+        .finally(() => {
+          setRejectedActionsBusy(false);
+        });
+    });
+
+    errorBannerActions.append(errorBannerRetryBtn, errorBannerDiscardBtn);
+
     const errorBannerClose = document.createElement('button');
     errorBannerClose.type = 'button';
-    errorBannerClose.className = 'rs-btn';
+    errorBannerClose.className = 'rs-btn rs-error-banner-close';
     errorBannerClose.title = this.controller.messages.close;
     errorBannerClose.setAttribute('aria-label', this.controller.messages.close);
     errorBannerClose.innerHTML = renderIconSvg('x', { size: 15 });
@@ -1922,6 +2126,10 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     errorBanner.append(errorBannerText, errorBannerClose);
     this.errorBannerEl = errorBanner;
     this.errorBannerTextEl = errorBannerText;
+    this.errorBannerActionsEl = errorBannerActions;
+    this.errorBannerRetryBtn = errorBannerRetryBtn;
+    this.errorBannerDiscardBtn = errorBannerDiscardBtn;
+    this.errorBannerCloseBtn = errorBannerClose;
     root.appendChild(errorBanner);
 
     // 3. Main Workspace (Canvas 4-Viewport + Inline Textarea Mirror + ARIA Live Region)
@@ -2111,9 +2319,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     this.inputController = new SpreadsheetInputController({
       backend: this.backend,
       renderer: this.renderer,
-      textarea: mirror as unknown as ConstructorParameters<
-        typeof SpreadsheetInputController
-      >[0]['textarea'],
+      textarea: mirror,
       ariaLiveRegion: this.ariaLiveEl,
       ariaActiveCellNode: this.ariaCellEl,
       readOnly: this.hasAttribute('readonly') || this.isViewerMode,
@@ -2450,6 +2656,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   private dismissErrorBanner(): void {
     this.errorBannerSource = null;
     this.errorBannerRecord = null;
+    this.syncRejectedBannerActions();
     if (this.errorBannerEl) {
       this.errorBannerEl.hidden = true;
     }
@@ -2460,6 +2667,25 @@ export class RSpreadsheetElement extends SafeHTMLElement {
 
   private formatUiErrorMessage(err: unknown, fallbackGuidance: string): string {
     const obj = err && typeof err === 'object' ? (err as Record<string, unknown>) : null;
+    if (obj?.code === 'UNSYNCED_REJECTED_DELTAS') {
+      const count =
+        typeof obj.rejectedCount === 'number'
+          ? obj.rejectedCount
+          : this.controller.unsyncedRejectedCount;
+      return this.controller.messages.syncUnsyncedStoredNotice.replace('{0}', String(count));
+    }
+    const protocolMismatch = formatCollabProtocolMismatchError(err, this.controller.messages);
+    if (protocolMismatch) {
+      return protocolMismatch;
+    }
+    const rejectedOpMsg = formatCollabRejectedOpError(err, this.controller.messages);
+    if (rejectedOpMsg) {
+      return rejectedOpMsg;
+    }
+
+    if (obj?.code === ATTACHMENTS_OMITTED) {
+      return this.controller.messages.syncAttachmentsOmitted;
+    }
     const rawText = typeof obj?.message === 'string' ? obj.message.trim() : typeof err === 'string' ? err.trim() : '';
     const codeStr =
       typeof obj?.code === 'string'
@@ -2530,185 +2756,9 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     return detail === fallbackGuidance ? detail : `${fallbackGuidance} (${detail})`;
   }
 
-  /** Engine messages read `[CODE] Vietnamese / English`, and WorkbookError details may be English. */
+  /** Translates structured `[WASM_*]` engine diagnostics into `vi-VN`, `en-US`, or `zh-CN`. */
   private localizeEngineMessage(message: string): string {
-    const parts = /^\[([A-Z0-9_]+)\] (.+?) \/ (.+)$/s.exec(message);
-    const code = parts?.[1] ?? '';
-    const viPart = parts?.[2] ?? message;
-    const enPart = parts?.[3] ?? message;
-
-    const translateWorkbookDetailsZh = (text: string): string =>
-      text
-        .replace(
-          /worksheet name contains forbidden character ('[^']*'|"[^"]*"|\S+)/gi,
-          '工作表名称包含非法字符 $1',
-        )
-        .replace(/worksheet name cannot be empty/gi, '工作表名称不能为空')
-        .replace(
-          /worksheet name length \((\d+) UTF-16 units\) exceeds maximum of (\d+)/gi,
-          '工作表名称长度为 $1 个字符，超过最大限制 $2 个字符',
-        )
-        .replace(
-          /worksheet name cannot start or end with an apostrophe/gi,
-          "工作表名称不能以单引号 (') 开头或结尾",
-        )
-        .replace(/duplicate worksheet name:\s*("[^"]*"|'[^']*'|\S+)/gi, '工作表名称重复：$1')
-        .replace(/cannot remove the last visible worksheet/gi, '无法删除最后一个可见工作表')
-        .replace(
-          /workbook exceeded maximum capacity of 65,536 worksheets/gi,
-          '工作簿已超过 65,536 个工作表的上限',
-        )
-        .replace(/worksheet SheetId\((\d+)\) not found/gi, '未找到工作表 #$1')
-        .replace(/workbook is password-protected.*$/gi, '工作簿受密码保护，请先在 Excel 中取消加密')
-        .replace(/invalid zip archive|corrupt.*zip|end of central directory/gi, '压缩包已损坏或不是有效的 Excel 文件')
-        .replace(/empty input/gi, '文件内容为空');
-
-    if (this.isChinese && code) {
-      switch (code) {
-        case 'WASM_EMPTY_INPUT':
-          return '输入文件为空（0 字节），请选择有效的 .xlsx 或 .csv 文件。';
-        case 'WASM_INPUT_TOO_LARGE': {
-          const m = /\((\d+)\s*bytes?\).*\((\d+)\s*bytes?\)/i.exec(enPart);
-          if (m) {
-            const actualMib = (Number(m[1]) / (1024 * 1024)).toFixed(1);
-            const maxMib = String(Math.max(1, Math.round(Number(m[2]) / (1024 * 1024))));
-            return `文件过大（${actualMib} MiB），超出最大安全限制（${maxMib} MiB）。请拆分工作簿或删除未使用的工作表/行后重试。`;
-          }
-          return '文件过大，超出安全内存上限（128 MiB）。请拆分工作簿后重试。';
-        }
-        case 'WASM_DECOMPRESSION_LIMIT': {
-          const m = /\((\d+)\s*MiB\)/i.exec(enPart);
-          const maxMib = m?.[1] ?? '1536';
-          return `解压后的数据超出安全上限（${maxMib} MiB）。请拆分工作簿或删除未使用的工作表/空行后重新打开。`;
-        }
-        case 'WASM_LEGACY_XLS':
-          return '检测到旧版 Excel .xls 文件（OLE2 BIFF8），需要通过旧版 .xls 转换模块加载。';
-        case 'WASM_ENCRYPTED':
-          return '工作簿受密码保护或已加密，请先在 Excel 中取消密码保护后再打开。';
-        case 'WASM_SHEET_OUT_OF_RANGE': {
-          const m = /Sheet index (\d+) is out of range \(0\.\.(\d+)\)/i.exec(enPart);
-          return m
-            ? `工作表索引 ${m[1]} 超出有效范围（0..${m[2]}）。`
-            : '工作表索引超出有效范围。';
-        }
-        case 'WASM_CELL_OUT_OF_BOUNDS': {
-          const m = /Cell \((\d+),\s*(\d+)\)/i.exec(enPart);
-          return m
-            ? `单元格坐标（${m[1]}, ${m[2]}）超出 Excel 网格上限（1,048,576 行 × 16,384 列）。`
-            : '单元格坐标或区域超出 Excel 网格上限（1,048,576 行 × 16,384 列）。';
-        }
-        case 'WASM_SORT_MERGED_CELLS':
-          return '排序区域中的合并单元格大小不一致；请先取消合并后再重新排序。';
-        case 'WASM_MERGED_CELLS':
-          return '所选区域包含合并单元格；请先取消合并后再重试。';
-        case 'WASM_FILTER_COUNT':
-          return '请输入大于或等于 1 的数量。';
-        case 'WASM_TOO_MANY_GROUPS':
-          return '分组列产生的分类汇总过多。请先按此列排序，然后重新执行命令。';
-        case 'WASM_FILTER_VALUE':
-          return '请输入有效的数字或日期以筛选此列。';
-        case 'WASM_INVALID_RULE_VALUE': {
-          const m = /[“"]([^”"]+)[”"]/.exec(enPart);
-          return m
-            ? `值“${m[1]}”无效；请输入数字、日期或以 = 开头的公式。`
-            : '输入的值无效；请输入数字、日期或以 = 开头的公式。';
-        }
-        case 'WASM_LIST_ITEM_COMMA': {
-          const m = /[“"]([^”"]+)[”"]/.exec(enPart);
-          return m
-            ? `列表项“${m[1]}”包含逗号；请先将列表输入到单元格中，再引用该单元格区域作为来源。`
-            : '列表项包含逗号；请先将列表输入到单元格中，再引用该区域作为来源。';
-        }
-        case 'WASM_LIST_TOO_LONG':
-          return '下拉列表超过 255 个字符上限；请先将列表输入到单元格中，再选择该区域作为来源。';
-        case 'WASM_INVALID_NAME': {
-          const m = /[“"]([^”"]+)[”"]/.exec(enPart);
-          return m
-            ? `名称“${m[1]}”无效；名称必须以字母开头，仅可使用字母、数字、下划线或点号，且不能与单元格地址冲突。`
-            : '名称无效；名称必须以字母开头，仅可使用字母、数字、下划线或点号，且不能与单元格地址冲突。';
-        }
-        case 'WASM_INVALID_RULE': {
-          const m = /\((.+)\)\.?$/.exec(enPart);
-          return m ? `规则配置无效（${translateWorkbookDetailsZh(m[1]!)}）。` : '规则配置无效。';
-        }
-        case 'WASM_LAST_VISIBLE_SHEET':
-          return '工作簿至少需要保留一个可见工作表；请先取消隐藏其他工作表，再隐藏当前工作表。';
-        case 'WASM_PASTE_DOES_NOT_FIT':
-          return '粘贴区域超出工作表最后一行或最后一列；请选择其他起始单元格后重新粘贴。';
-        case 'WASM_CUT_CELLS_GONE':
-          return '已剪切的单元格已不存在于工作簿中；请重新剪切后再粘贴。';
-        case 'WASM_SERIES_START':
-          return '所选区域的第一个单元格必须包含数字或日期；请先输入起始值，再执行序列填充。';
-        case 'WASM_SERIES_STOP':
-          return '所选区域未指定终止边界；请输入与步长方向一致的终止值后重试。';
-        case 'WASM_SERIES_NUMBER':
-          return '步长和终止值必须为数字或日期；请修改后重新填充序列。';
-        case 'WASM_FORMULA_ERROR': {
-          const m = /at byte (\d+):\s*(.+?)\.?$/i.exec(enPart);
-          return m ? `公式语法错误（位置 ${m[1]}）：${m[2]}。` : '公式语法错误，请检查括号与参数分隔符。';
-        }
-        case 'WASM_INVALID_EXTERNAL_LINK': {
-          const mNone = /reference \[(\d+)\] is not allowed/i.exec(enPart);
-          if (mNone) {
-            return `当前工作簿不包含任何外部工作簿链接，无法引用 [${mNone[1]}]。`;
-          }
-          const mRange = /link \[(\d+)\].*1\.\.=(\d+)/i.exec(enPart);
-          if (mRange) {
-            return `外部工作簿链接 [${mRange[1]}] 不存在（有效范围：1 至 ${mRange[2]}）。`;
-          }
-          return '引用的外部工作簿链接索引无效。';
-        }
-        case 'WASM_IO_ERROR': {
-          const m = /Spreadsheet I\/O error \((.+)\)\.?$/i.exec(enPart);
-          const inner = m?.[1] ? translateWorkbookDetailsZh(m[1]) : '';
-          return inner && !/[A-Za-z]{4,}/.test(inner)
-            ? `读写表格文件失败（${inner}）。`
-            : '无法读取或写入表格文件，请确认文件未损坏且格式有效。';
-        }
-        case 'WASM_WORKBOOK_ERROR': {
-          const m = /Workbook constraint error \((.+)\)\.?$/i.exec(enPart);
-          const inner = m?.[1] ? translateWorkbookDetailsZh(m[1]) : '';
-          return inner ? `工作表操作受限：${inner}。` : '工作表操作不符合工作簿约束。';
-        }
-        case 'WASM_COLLAB_ERROR':
-          return '协作数据同步失败，请重新连接房间后重试。';
-        default:
-          return translateWorkbookDetailsZh(enPart);
-      }
-    }
-
-    let chosen = parts ? (this.isVietnamese ? viPart : enPart) : message;
-    if (this.isVietnamese) {
-      chosen = chosen
-        .replace(
-          /worksheet name contains forbidden character ('[^']*'|"[^"]*"|\S+)/gi,
-          'tên trang tính chứa ký tự không hợp lệ $1',
-        )
-        .replace(/worksheet name cannot be empty/gi, 'tên trang tính không được để trống')
-        .replace(
-          /worksheet name length \((\d+) UTF-16 units\) exceeds maximum of (\d+)/gi,
-          'tên trang tính dài $1 ký tự, vượt tối đa $2 ký tự',
-        )
-        .replace(
-          /worksheet name cannot start or end with an apostrophe/gi,
-          "tên trang tính không được bắt đầu hoặc kết thúc bằng dấu nháy đơn (')",
-        )
-        .replace(/duplicate worksheet name:\s*("[^"]*"|'[^']*'|\S+)/gi, 'trùng tên trang tính $1')
-        .replace(
-          /cannot remove the last visible worksheet/gi,
-          'không thể xóa trang tính hiển thị cuối cùng',
-        )
-        .replace(
-          /workbook exceeded maximum capacity of 65,536 worksheets/gi,
-          'bảng tính đã vượt giới hạn tối đa 65.536 trang tính',
-        )
-        .replace(/worksheet SheetId\((\d+)\) not found/gi, 'không tìm thấy trang tính #$1')
-        .replace(/\b(\d[\d,.]*) hàng\b/gi, '$1 dòng')
-        .replace(/vượt quá hàng hoặc cột/gi, 'vượt quá dòng hoặc cột');
-    } else if (this.isChinese) {
-      chosen = translateWorkbookDetailsZh(chosen);
-    }
-    return chosen;
+    return localizeWasmEngineErrorMessage(message, this.controller.locale);
   }
 
   private get isVietnamese(): boolean {
@@ -2717,6 +2767,48 @@ export class RSpreadsheetElement extends SafeHTMLElement {
 
   private get isChinese(): boolean {
     return this.controller.locale.toLowerCase().startsWith('zh');
+  }
+
+  private showCollabUnsyncedBanner(count: number): void {
+    if (!this.errorBannerEl || !this.errorBannerTextEl) return;
+    const recordErr = { code: 'UNSYNCED_REJECTED_DELTAS', rejectedCount: count };
+    this.errorBannerSource = 'collab';
+    this.errorBannerRecord = { err: recordErr, fallbackKey: 'syncUnsyncedStoredNotice' };
+    this.errorBannerTextEl.textContent = this.formatUiErrorMessage(
+      recordErr,
+      this.controller.messages.syncUnsyncedStoredNotice,
+    );
+    this.syncRejectedBannerActions();
+    this.errorBannerEl.hidden = false;
+  }
+
+  private syncRejectedBannerActions(): void {
+    if (!this.errorBannerActionsEl) return;
+    const show =
+      this.errorBannerSource === 'collab' &&
+      this.controller.unsyncedRejectedCount > 0 &&
+      this.controller.hasCollabRejectedActions;
+    this.errorBannerActionsEl.hidden = !show;
+    if (show) {
+      if (
+        this.errorBannerEl &&
+        this.errorBannerActionsEl.parentElement !== this.errorBannerEl
+      ) {
+        if (this.errorBannerCloseBtn && this.errorBannerCloseBtn.parentElement === this.errorBannerEl) {
+          this.errorBannerEl.insertBefore(this.errorBannerActionsEl, this.errorBannerCloseBtn);
+        } else {
+          this.errorBannerEl.appendChild(this.errorBannerActionsEl);
+        }
+      }
+    } else if (this.errorBannerActionsEl.parentElement) {
+      this.errorBannerActionsEl.remove();
+    }
+    if (this.errorBannerRetryBtn) {
+      this.errorBannerRetryBtn.textContent = this.controller.messages.syncRetryRejected;
+    }
+    if (this.errorBannerDiscardBtn) {
+      this.errorBannerDiscardBtn.textContent = this.controller.messages.syncDiscardRejected;
+    }
   }
 
   private reportUiError(
@@ -2733,25 +2825,33 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         : undefined;
 
     if (showBanner && this.errorBannerEl && this.errorBannerTextEl) {
-      if (this.errorBannerCloseLabelNeedsSync()) {
-        const btn = this.errorBannerEl.querySelector<HTMLButtonElement>('button');
-        if (btn) {
-          btn.title = this.controller.messages.close;
-          btn.setAttribute('aria-label', this.controller.messages.close);
-        }
+      if (this.errorBannerCloseLabelNeedsSync() && this.errorBannerCloseBtn) {
+        this.errorBannerCloseBtn.title = this.controller.messages.close;
+        this.errorBannerCloseBtn.setAttribute('aria-label', this.controller.messages.close);
       }
       this.errorBannerSource = source;
       this.errorBannerRecord = { err, fallbackKey };
       this.errorBannerTextEl.textContent = message;
+      this.syncRejectedBannerActions();
       this.errorBannerEl.hidden = false;
     }
 
     if (typeof CustomEvent !== 'undefined') {
+      const errRec = err && typeof err === 'object' ? (err as Record<string, unknown>) : null;
+      const rejectedSeq =
+        typeof errRec?.rejectedSeq === 'number' ? errRec.rejectedSeq : undefined;
+      const rejectedCount =
+        typeof errRec?.rejectedCount === 'number' ? errRec.rejectedCount : undefined;
+      const localChangeUnsynced =
+        typeof errRec?.localChangeUnsynced === 'boolean' ? errRec.localChangeUnsynced : undefined;
       this.dispatchEvent(
         new CustomEvent('rs-error', {
           detail: {
             source,
             ...(code !== undefined ? { code } : {}),
+            ...(rejectedSeq !== undefined ? { rejectedSeq } : {}),
+            ...(rejectedCount !== undefined ? { rejectedCount } : {}),
+            ...(localChangeUnsynced !== undefined ? { localChangeUnsynced } : {}),
             message,
             cause: err,
           },
@@ -2764,7 +2864,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   }
 
   private errorBannerCloseLabelNeedsSync(): boolean {
-    const btn = this.errorBannerEl?.querySelector<HTMLButtonElement>('button');
+    const btn = this.errorBannerCloseBtn;
     return Boolean(btn && btn.title !== this.controller.messages.close);
   }
 
@@ -2941,6 +3041,20 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     });
   }
 
+  /** Synchronizes the canvas renderer viewport to the element's current CSS box and repaints. */
+  resizeViewport(): void {
+    if (!this.renderer) return;
+    const rect = (this.canvasStageEl ?? this).getBoundingClientRect?.();
+    if (!rect || rect.width <= 0 || rect.height <= 0) return;
+    const w = Math.max(100, Math.round(rect.width));
+    const h = Math.max(100, Math.round(rect.height));
+    const dpr = (typeof window !== 'undefined' && window.devicePixelRatio) || 1;
+    this.cachedStageWidth = w;
+    this.cachedStageHeight = h;
+    this.renderer.setViewport({ viewportWidth: w, viewportHeight: h, dpr }, true);
+    this.renderer.renderNow();
+  }
+
   private setupMediaAndResizeObservers(): void {
     if (typeof window === 'undefined') return;
 
@@ -3101,11 +3215,11 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     this.labelFormulaBar();
     this.nameBoxEl?.setAttribute('aria-label', msg.nameBoxLabel);
     this.mirrorEl?.setAttribute('aria-label', msg.cellEditorLabel);
-    const bannerBtn = this.errorBannerEl?.querySelector<HTMLButtonElement>('button');
-    if (bannerBtn) {
-      bannerBtn.title = msg.close;
-      bannerBtn.setAttribute('aria-label', msg.close);
+    if (this.errorBannerCloseBtn) {
+      this.errorBannerCloseBtn.title = msg.close;
+      this.errorBannerCloseBtn.setAttribute('aria-label', msg.close);
     }
+    this.syncRejectedBannerActions();
     if (
       this.errorBannerRecord &&
       this.errorBannerEl &&
@@ -3400,10 +3514,12 @@ export class RSpreadsheetElement extends SafeHTMLElement {
           this.lastPopupTrigger = btn;
           this.requestPrint(btn);
         }),
-        makeIconBtn('share-lan', msg.shareLan, (btn) => {
-          this.lastPopupTrigger = btn;
-          this.showLanShareDialog(btn);
-        }),
+        edits(
+          makeIconBtn('share-lan', msg.shareLan, (btn) => {
+            this.lastPopupTrigger = btn;
+            this.showLanShareDialog(btn);
+          }),
+        ),
         themeBtn,
       );
       tb.appendChild(gApp);
@@ -3879,8 +3995,20 @@ export class RSpreadsheetElement extends SafeHTMLElement {
 
     box.innerHTML = '';
 
+    const staleChip = document.createElement('span');
+    staleChip.className = 'rs-stale-chip';
+    staleChip.setAttribute('role', 'status');
+    staleChip.hidden = true;
+    this.statusStaleChipEl = staleChip;
+
     const syncChip = document.createElement('span');
     syncChip.className = 'rs-sync-chip';
+    syncChip.addEventListener('click', () => {
+      const count = this.controller.unsyncedRejectedCount;
+      if (count > 0) {
+        this.showCollabUnsyncedBanner(count);
+      }
+    });
     this.statusSyncChipEl = syncChip;
 
     const peerPills = document.createElement('span');
@@ -3920,13 +4048,14 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     });
     this.statusZoomSelectEl = zoomSel;
 
+    this.lastStatusStaleText = '';
     this.lastStatusSyncState = '';
     this.lastStatusSyncText = '';
     this.lastStatusPeersKey = '';
     this.lastStatusAggText = '';
     this.lastStatusPluginsKey = '';
 
-    box.append(syncChip, peerPills, aggGroup, pluginWidgets, zDiv, zoomSel);
+    box.append(staleChip, syncChip, peerPills, aggGroup, pluginWidgets, zDiv, zoomSel);
   }
 
   private updateStatusBar(): void {
@@ -3935,9 +4064,27 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     const msg = this.controller.messages;
     const locale = this.controller.locale;
 
+    // 0. Workbook-level stale/outdated cached formula indicator (visible even when cursor is elsewhere)
+    if (this.statusStaleChipEl) {
+      const staleCount = this.backend.getStaleExternalFormulaCount?.() ?? 0;
+      const shouldHide = staleCount <= 0;
+      if (this.statusStaleChipEl.hidden !== shouldHide) {
+        this.statusStaleChipEl.hidden = shouldHide;
+      }
+      const nextStaleText = shouldHide
+        ? ''
+        : msg.staleCachedCellsBadge.replace('{0}', String(staleCount));
+      if (this.lastStatusStaleText !== nextStaleText) {
+        this.statusStaleChipEl.textContent = nextStaleText;
+        this.statusStaleChipEl.title = shouldHide ? '' : msg.staleCachedCellsTooltip;
+        this.lastStatusStaleText = nextStaleText;
+      }
+    }
+
     // 1. LAN Collaboration Sync Chip + Active Viewer Badges (updated in-place!)
     const syncState = this.controller.syncState;
-    const syncText =
+    const unsyncedRejected = this.controller.unsyncedRejectedCount;
+    const baseSyncText =
       syncState === 'connected'
         ? msg.syncConnected
         : syncState === 'connecting' || syncState === 'reconnecting'
@@ -3945,16 +4092,23 @@ export class RSpreadsheetElement extends SafeHTMLElement {
           : syncState === 'error'
             ? msg.syncError
             : msg.syncOffline;
+    const syncText =
+      unsyncedRejected > 0
+        ? `${baseSyncText} · ${msg.syncUnsyncedChip.replace('{0}', String(unsyncedRejected))}`
+        : baseSyncText;
+    const effectiveChipState = unsyncedRejected > 0 ? 'error' : syncState;
     if (this.statusSyncChipEl) {
-      if (this.lastStatusSyncState !== syncState) {
-        this.statusSyncChipEl.dataset['state'] = syncState;
-        this.lastStatusSyncState = syncState;
+      if (this.lastStatusSyncState !== effectiveChipState) {
+        this.statusSyncChipEl.dataset['state'] = effectiveChipState;
+        this.lastStatusSyncState = effectiveChipState;
       }
       if (this.lastStatusSyncText !== syncText) {
         this.statusSyncChipEl.textContent = syncText;
         this.lastStatusSyncText = syncText;
       }
+      this.statusSyncChipEl.style.cursor = unsyncedRejected > 0 ? 'pointer' : '';
     }
+    this.syncRejectedBannerActions();
 
     const visiblePeers = this.controller.activePeers.slice(0, 3);
     let peersKey = '';
@@ -5821,10 +5975,10 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       setFocusCrosshair: (enabled) => {
         element.focusCrosshair = enabled;
       },
-      syncViewState: () => {
+      syncViewState: (localOnly = false) => {
         element.syncFilterViewBar();
         element.renderer?.invalidate();
-        if (typeof CustomEvent !== 'undefined') {
+        if (!localOnly && !element.readOnly && typeof CustomEvent !== 'undefined') {
           element.dispatchEvent(
             new CustomEvent('rs-view-change', {
               detail: { sheetIndex: element.backend.getActiveSheetIndex() },
@@ -6070,9 +6224,6 @@ export class RSpreadsheetElement extends SafeHTMLElement {
               saveAs = decision === 'save-as';
             }
             const bytes = await this.saveXlsx();
-            if (report.hasUnsupported && !saveAs) {
-              this.clearUnsupportedContent();
-            }
             this.dispatchEvent(
               new CustomEvent('rs-export', {
                 detail: {

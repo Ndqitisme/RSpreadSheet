@@ -33,6 +33,9 @@ pub fn is_ole2_magic(bytes: &[u8]) -> bool {
     bytes.starts_with(&OLE2_MAGIC)
 }
 
+/// Default workbook-wide ceiling on total materialized row + column axis slots across all sheets.
+pub const DEFAULT_MAX_TOTAL_AXIS_SLOTS: u64 = 4_000_000;
+
 /// Options controlling `.xls` BIFF8/BIFF5 import behavior.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct XlsLoadOptions {
@@ -54,6 +57,43 @@ impl Default for XlsLoadOptions {
             recalculate_on_load: false,
         }
     }
+}
+
+fn ensure_xls_grid_size_budgeted(
+    wb: &mut Workbook,
+    sid: SheetId,
+    min_rows: u32,
+    min_cols: u32,
+    max_total_slots: u64,
+) -> Result<(), XlsError> {
+    let Some(cur_sh) = wb.sheet(sid) else {
+        return Err(XlsError::Model("missing target XLS worksheet".to_string()));
+    };
+    let cur_rows = cur_sh.rows.len();
+    let cur_cols = cur_sh.cols.len();
+    if min_rows <= cur_rows && min_cols <= cur_cols {
+        return Ok(());
+    }
+    let target_rows = cur_rows.max(min_rows);
+    let target_cols = cur_cols.max(min_cols);
+    let added =
+        u64::from(target_rows - cur_rows).saturating_add(u64::from(target_cols - cur_cols));
+    let existing_total: u64 = wb
+        .sheets
+        .iter()
+        .map(|s| u64::from(s.rows.len()).saturating_add(u64::from(s.cols.len())))
+        .fold(0u64, u64::saturating_add);
+    let projected = existing_total.saturating_add(added);
+    if projected > max_total_slots {
+        return Err(XlsError::Model(format!(
+            "XLS workbook axis allocation budget exceeded ({projected} slots requested, limit {max_total_slots})"
+        )));
+    }
+    let sh = wb
+        .sheet_mut(sid)
+        .ok_or_else(|| XlsError::Model("missing target XLS worksheet".to_string()))?;
+    sh.ensure_grid_size(target_rows, target_cols)
+        .map_err(|e| XlsError::Model(e.to_string()))
 }
 
 /// Formula record extracted from a BIFF8/BIFF5 `.xls` worksheet cell.
@@ -143,10 +183,21 @@ pub fn read_xls_bytes(bytes: &[u8]) -> Result<(Workbook, Vec<DeferredXlsFormula>
     read_xls_bytes_with_options(bytes, &XlsLoadOptions::default())
 }
 
-/// Reads a legacy Excel `.xls` (BIFF8/BIFF5) byte buffer with custom [`XlsLoadOptions`].
+/// Reads a legacy Excel `.xls` (BIFF8/BIFF5) byte buffer with custom [`XlsLoadOptions`],
+/// enforcing [`DEFAULT_MAX_TOTAL_AXIS_SLOTS`] across all worksheets.
 pub fn read_xls_bytes_with_options(
     bytes: &[u8],
     opts: &XlsLoadOptions,
+) -> Result<(Workbook, Vec<DeferredXlsFormula>), XlsError> {
+    read_xls_bytes_with_axis_budget(bytes, opts, DEFAULT_MAX_TOTAL_AXIS_SLOTS)
+}
+
+/// Reads a legacy Excel `.xls` (BIFF8/BIFF5) byte buffer with custom [`XlsLoadOptions`] and an
+/// explicit workbook-wide axis-slot allocation ceiling (`max_total_axis_slots`).
+pub fn read_xls_bytes_with_axis_budget(
+    bytes: &[u8],
+    opts: &XlsLoadOptions,
+    max_total_axis_slots: u64,
 ) -> Result<(Workbook, Vec<DeferredXlsFormula>), XlsError> {
     if bytes.is_empty() {
         return Err(XlsError::EmptyInput);
@@ -300,11 +351,16 @@ pub fn read_xls_bytes_with_options(
                                 _ => {}
                             }
                         }
+                        ensure_xls_grid_size_budgeted(
+                            &mut wb,
+                            sid,
+                            v_row.saturating_add(1),
+                            start_col.saturating_add(dense_scratch.len() as u32),
+                            max_total_axis_slots,
+                        )?;
                         let sh = wb
                             .sheet_mut(sid)
                             .ok_or_else(|| XlsError::Model("missing target XLS worksheet".to_string()))?;
-                        sh.ensure_grid_size(v_row + 1, start_col + (dense_scratch.len() as u32))
-                            .map_err(|e| XlsError::Model(e.to_string()))?;
                         if let Some(rid) = sh.rows.id_at(v_row) {
                             sh.try_bulk_load_row_numbers(rid, start_col, &dense_scratch)
                                 .map_err(|e| XlsError::Model(e.to_string()))?;
@@ -328,14 +384,16 @@ pub fn read_xls_bytes_with_options(
                             }
                         }
                         let eff_start_col = start_col + (first_rel as u32);
+                        ensure_xls_grid_size_budgeted(
+                            &mut wb,
+                            sid,
+                            v_row.saturating_add(1),
+                            eff_start_col.saturating_add(opt_dense_scratch.len() as u32),
+                            max_total_axis_slots,
+                        )?;
                         let sh = wb
                             .sheet_mut(sid)
                             .ok_or_else(|| XlsError::Model("missing target XLS worksheet".to_string()))?;
-                        sh.ensure_grid_size(
-                            v_row + 1,
-                            eff_start_col + (opt_dense_scratch.len() as u32),
-                        )
-                        .map_err(|e| XlsError::Model(e.to_string()))?;
                         if let Some(rid) = sh.rows.id_at(v_row) {
                             sh.try_bulk_load_row_optional_numbers(
                                 rid,
@@ -365,11 +423,16 @@ pub fn read_xls_bytes_with_options(
                 }
 
                 if let Some(&(max_col, _, _)) = staged.last() {
+                    ensure_xls_grid_size_budgeted(
+                        &mut wb,
+                        sid,
+                        v_row.saturating_add(1),
+                        max_col.saturating_add(1),
+                        max_total_axis_slots,
+                    )?;
                     let sh = wb
                         .sheet_mut(sid)
                         .ok_or_else(|| XlsError::Model("missing target XLS worksheet".to_string()))?;
-                    sh.ensure_grid_size(v_row + 1, max_col + 1)
-                        .map_err(|e| XlsError::Model(e.to_string()))?;
                     if let Some(rid) = sh.rows.id_at(v_row) {
                         for (v_col, cv, st) in staged {
                             if let Some(cid) = sh.cols.id_at(v_col) {
@@ -383,10 +446,17 @@ pub fn read_xls_bytes_with_options(
 
         // Attach formulas while keeping cached BIFF values intact!
         if !sheet_formulas.is_empty() {
-            let sh = wb
-                .sheet_mut(sid)
-                .ok_or_else(|| XlsError::Model("missing target XLS worksheet".to_string()))?;
             for (abs_r, abs_c, clean_formula) in sheet_formulas {
+                ensure_xls_grid_size_budgeted(
+                    &mut wb,
+                    sid,
+                    abs_r.saturating_add(1),
+                    abs_c.saturating_add(1),
+                    max_total_axis_slots,
+                )?;
+                let sh = wb
+                    .sheet_mut(sid)
+                    .ok_or_else(|| XlsError::Model("missing target XLS worksheet".to_string()))?;
                 let (rid, cid) = sh
                     .ensure_cell_ids(abs_r, abs_c)
                     .map_err(|e| XlsError::Model(e.to_string()))?;
@@ -405,18 +475,22 @@ pub fn read_xls_bytes_with_options(
 
         // Attach merged regions.
         if !merges.is_empty() {
-            let sh = wb
-                .sheet_mut(sid)
-                .ok_or_else(|| XlsError::Model("missing target XLS worksheet".to_string()))?;
             for dim in merges {
                 let (r1, c1) = dim.start;
                 let (r2, c2) = dim.end;
                 let bot = r1.max(r2);
                 let right = c1.max(c2);
-                if bot < EXCEL_MAX_ROWS
-                    && right < EXCEL_MAX_COLS
-                    && sh.ensure_grid_size(bot + 1, right + 1).is_ok()
-                {
+                if bot < EXCEL_MAX_ROWS && right < EXCEL_MAX_COLS {
+                    ensure_xls_grid_size_budgeted(
+                        &mut wb,
+                        sid,
+                        bot.saturating_add(1),
+                        right.saturating_add(1),
+                        max_total_axis_slots,
+                    )?;
+                    let sh = wb
+                        .sheet_mut(sid)
+                        .ok_or_else(|| XlsError::Model("missing target XLS worksheet".to_string()))?;
                     if let (Some(tr), Some(lc), Some(br), Some(rc)) = (
                         sh.rows.id_at(r1.min(r2)),
                         sh.cols.id_at(c1.min(c2)),

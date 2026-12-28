@@ -40,13 +40,28 @@ import type {
   SyncPeerPresence,
 } from './types.js';
 
-export const RSWS_PROTOCOL_VERSION = 1;
+export const RSWS_PROTOCOL_VERSION = 2;
 
 /** Hard upper limit per WebSocket binary frame: 16 MiB (16,777,216 bytes). */
 export const MAX_RSWS_FRAME_BYTES = 16 * 1024 * 1024;
 
 /** Maximum valid peer color slot index (0..11 inclusive, 12 slots total). */
 export const MAX_COLOR_SLOT = 11;
+
+/** Minimum allowed collaboration room timezone offset in minutes (`-12:00` = `-720`). */
+export const MIN_ROOM_TIMEZONE_OFFSET_MINUTES = -720;
+
+/** Maximum allowed collaboration room timezone offset in minutes (`+14:00` = `+840`). */
+export const MAX_ROOM_TIMEZONE_OFFSET_MINUTES = 840;
+
+/** Prefix-free extended SERVER_WELCOME wire tag (`0x08`) carrying upfront `flags: u8`. */
+const SERVER_WELCOME_EXT_TAG = 0x08;
+
+export const ServerWelcomeExtFlags = {
+  HasTimezoneOffset: 0x01,
+} as const;
+
+const SERVER_WELCOME_EXT_FLAGS_MASK = ServerWelcomeExtFlags.HasTimezoneOffset;
 
 const MAX_U8 = 0xff;
 const MAX_U16 = 0xffff;
@@ -88,6 +103,15 @@ export const AckCheckpointFlags = {
 const ACK_CHECKPOINT_FLAGS_MASK =
   AckCheckpointFlags.HasServerTimestamp | AckCheckpointFlags.HasAckedClientSeq;
 
+/** Prefix-free attributed ERROR_FRAME wire tag (`0x7D`) carrying upfront `flags: u8`. */
+const ERROR_FRAME_ATTRIBUTED_TAG = 0x7d;
+
+export const ErrorFrameExtFlags = {
+  HasRejectedClientSeq: 0x01,
+} as const;
+
+const ERROR_FRAME_EXT_FLAGS_MASK = ErrorFrameExtFlags.HasRejectedClientSeq;
+
 export const RswsFrameType = {
   ClientHello: 0x01,
   ServerWelcome: 0x02,
@@ -110,6 +134,7 @@ export const RswsErrorCode = {
   RateLimited: 3001,
   ServerBusy: 3002,
   SaveFailed: 4001,
+  AttachmentsOmitted: 4002,
   InternalError: 5000,
 } as const;
 
@@ -162,6 +187,8 @@ export interface ServerWelcomeFrame {
   readonly colorSlot: number;
   readonly missingDelta: Uint8Array;
   readonly activePeers: readonly SyncPeerPresence[];
+  /** Canonical room timezone offset in minutes relative to UTC (`-720..840`, default `0`). */
+  readonly roomTimezoneOffsetMinutes?: number;
 }
 
 export interface OpDeltaFrame {
@@ -190,6 +217,8 @@ export interface ErrorFrame {
   readonly type: typeof RswsFrameType.ErrorFrame;
   readonly errorCode: number;
   readonly reason: string;
+  /** Optional `OP_DELTA.clientSeq` identifying the exact rejected edit. */
+  readonly rejectedClientSeq?: number;
 }
 
 export type RswsFrame =
@@ -297,6 +326,9 @@ export function decodeRswsFrame(
     case RswsFrameType.ServerWelcome:
       frame = decodeServerWelcome(reader);
       break;
+    case SERVER_WELCOME_EXT_TAG:
+      frame = decodeServerWelcomeExt(reader);
+      break;
     case RswsFrameType.OpDelta:
       frame = decodeOpDelta(reader);
       break;
@@ -308,6 +340,9 @@ export function decodeRswsFrame(
       break;
     case RswsFrameType.ErrorFrame:
       frame = decodeErrorFrame(reader);
+      break;
+    case ERROR_FRAME_ATTRIBUTED_TAG:
+      frame = decodeAttributedErrorFrame(reader);
       break;
     default:
       throw new RswsProtocolError(
@@ -334,9 +369,13 @@ export function decodeRswsFrame(
 function encodeClientHello(frame: ClientHelloFrame, maxBytes: number): Uint8Array {
   assertUintRange(frame.protocolVersion, 1, MAX_U8, 'protocolVersion');
   if (frame.protocolVersion !== RSWS_PROTOCOL_VERSION) {
+    const guidance =
+      frame.protocolVersion < RSWS_PROTOCOL_VERSION
+        ? 'client update required'
+        : 'server update required';
     throw new RswsProtocolError(
       'UNSUPPORTED_PROTOCOL_VERSION',
-      `Unsupported RSWS protocol version ${frame.protocolVersion}; expected ${RSWS_PROTOCOL_VERSION}.`,
+      `Unsupported RSWS protocol version ${frame.protocolVersion}; expected ${RSWS_PROTOCOL_VERSION} (${guidance}).`,
     );
   }
   const roomBytes = encodeU16StringBytes(frame.roomId, 'roomId');
@@ -381,29 +420,53 @@ function encodeServerWelcome(frame: ServerWelcomeFrame, maxBytes: number): Uint8
   }
   assertUintRange(frame.activePeers.length, 0, MAX_U16, 'activePeers.length');
 
+  const tzOffset = frame.roomTimezoneOffsetMinutes ?? 0;
+  if (
+    typeof tzOffset !== 'number' ||
+    !Number.isInteger(tzOffset) ||
+    tzOffset < MIN_ROOM_TIMEZONE_OFFSET_MINUTES ||
+    tzOffset > MAX_ROOM_TIMEZONE_OFFSET_MINUTES
+  ) {
+    throw new RswsProtocolError(
+      'INVALID_FIELD',
+      `Field "roomTimezoneOffsetMinutes" must be an integer in ${MIN_ROOM_TIMEZONE_OFFSET_MINUTES}..${MAX_ROOM_TIMEZONE_OFFSET_MINUTES}, got ${String(tzOffset)}.`,
+    );
+  }
+
   const encodedPeers = frame.activePeers.map((peer) => preparePresenceRecord(peer, false));
   let peersByteLength = 0;
   for (const p of encodedPeers) {
     peersByteLength += p.byteLength;
   }
 
+  const hasNonUtcTz = tzOffset !== 0;
   const totalBytes =
     1 + // tag
+    (hasNonUtcTz ? 1 : 0) + // ext flags
     4 + // assignedPeerId
     1 + // colorSlot
     4 + frame.missingDelta.byteLength +
-    2 + peersByteLength;
+    2 + peersByteLength +
+    (hasNonUtcTz ? 2 : 0);
 
   assertFrameLimit(totalBytes, maxBytes);
 
   const writer = new BinaryWriter(totalBytes);
-  writer.writeU8(RswsFrameType.ServerWelcome);
+  if (hasNonUtcTz) {
+    writer.writeU8(SERVER_WELCOME_EXT_TAG);
+    writer.writeU8(ServerWelcomeExtFlags.HasTimezoneOffset);
+  } else {
+    writer.writeU8(RswsFrameType.ServerWelcome);
+  }
   writer.writeU32(frame.assignedPeerId);
   writer.writeU8(frame.colorSlot);
   writer.writeU32Bytes(frame.missingDelta);
   writer.writeU16(encodedPeers.length);
   for (const p of encodedPeers) {
     writePresenceRecord(writer, p);
+  }
+  if (hasNonUtcTz) {
+    writer.writeI16(tzOffset);
   }
   return writer.bytes;
 }
@@ -490,6 +553,19 @@ function encodeAckCheckpoint(frame: AckCheckpointFrame, maxBytes: number): Uint8
 function encodeErrorFrame(frame: ErrorFrame, maxBytes: number): Uint8Array {
   assertUintRange(frame.errorCode, 0, MAX_U16, 'errorCode');
   const reasonBytes = encodeU16StringBytes(frame.reason, 'reason');
+  if (frame.rejectedClientSeq !== undefined) {
+    assertNonNegativeSafeInt(frame.rejectedClientSeq, 'rejectedClientSeq');
+    const totalBytes = 1 + 1 + 2 + 2 + reasonBytes.byteLength + 8;
+    assertFrameLimit(totalBytes, maxBytes);
+
+    const writer = new BinaryWriter(totalBytes);
+    writer.writeU8(ERROR_FRAME_ATTRIBUTED_TAG);
+    writer.writeU8(ErrorFrameExtFlags.HasRejectedClientSeq);
+    writer.writeU16(frame.errorCode);
+    writer.writeU16Bytes(reasonBytes);
+    writer.writeU64(BigInt(frame.rejectedClientSeq));
+    return writer.bytes;
+  }
 
   const totalBytes = 1 + 2 + 2 + reasonBytes.byteLength;
   assertFrameLimit(totalBytes, maxBytes);
@@ -508,9 +584,13 @@ function encodeErrorFrame(frame: ErrorFrame, maxBytes: number): Uint8Array {
 function decodeClientHello(reader: BinaryReader): ClientHelloFrame {
   const protocolVersion = reader.readU8();
   if (protocolVersion !== RSWS_PROTOCOL_VERSION) {
+    const guidance =
+      protocolVersion < RSWS_PROTOCOL_VERSION
+        ? 'client update required'
+        : 'server update required';
     throw new RswsProtocolError(
       'UNSUPPORTED_PROTOCOL_VERSION',
-      `Unsupported RSWS protocol version ${protocolVersion}; expected ${RSWS_PROTOCOL_VERSION}.`,
+      `Unsupported RSWS protocol version ${protocolVersion}; expected ${RSWS_PROTOCOL_VERSION} (${guidance}).`,
     );
   }
   const flags = reader.readU8();
@@ -568,6 +648,35 @@ function decodeServerWelcome(reader: BinaryReader): ServerWelcomeFrame {
     colorSlot,
     missingDelta,
     activePeers,
+  };
+}
+
+function decodeServerWelcomeExt(reader: BinaryReader): ServerWelcomeFrame {
+  const flags = reader.readU8();
+  if (flags === 0 || (flags & ~SERVER_WELCOME_EXT_FLAGS_MASK) !== 0) {
+    throw new RswsProtocolError(
+      'INVALID_FIELD',
+      `Invalid extended SERVER_WELCOME flags 0x${flags.toString(16).padStart(2, '0')}.`,
+    );
+  }
+  const base = decodeServerWelcome(reader);
+  let roomTimezoneOffsetMinutes: number | undefined;
+  if ((flags & ServerWelcomeExtFlags.HasTimezoneOffset) !== 0) {
+    const offset = reader.readI16();
+    if (
+      offset < MIN_ROOM_TIMEZONE_OFFSET_MINUTES ||
+      offset > MAX_ROOM_TIMEZONE_OFFSET_MINUTES
+    ) {
+      throw new RswsProtocolError(
+        'INVALID_FIELD',
+        `SERVER_WELCOME roomTimezoneOffsetMinutes ${offset} out of range ${MIN_ROOM_TIMEZONE_OFFSET_MINUTES}..${MAX_ROOM_TIMEZONE_OFFSET_MINUTES}.`,
+      );
+    }
+    roomTimezoneOffsetMinutes = offset;
+  }
+  return {
+    ...base,
+    ...(roomTimezoneOffsetMinutes !== undefined ? { roomTimezoneOffsetMinutes } : {}),
   };
 }
 
@@ -660,6 +769,35 @@ function decodeErrorFrame(reader: BinaryReader): ErrorFrame {
     type: RswsFrameType.ErrorFrame,
     errorCode,
     reason,
+  };
+}
+
+function decodeAttributedErrorFrame(reader: BinaryReader): ErrorFrame {
+  const flags = reader.readU8();
+  if (flags === 0 || (flags & ~ERROR_FRAME_EXT_FLAGS_MASK) !== 0) {
+    throw new RswsProtocolError(
+      'INVALID_FIELD',
+      `Invalid attributed ERROR_FRAME flags 0x${flags.toString(16).padStart(2, '0')}.`,
+    );
+  }
+  const errorCode = reader.readU16();
+  const reason = reader.readU16String('reason');
+  let rejectedClientSeq: number | undefined;
+  if ((flags & ErrorFrameExtFlags.HasRejectedClientSeq) !== 0) {
+    const rawSeq = reader.readU64();
+    if (rawSeq > MAX_SAFE_BIGINT) {
+      throw new RswsProtocolError(
+        'INVALID_FIELD',
+        `ERROR_FRAME rejectedClientSeq ${rawSeq.toString()} exceeds JS MAX_SAFE_INTEGER.`,
+      );
+    }
+    rejectedClientSeq = Number(rawSeq);
+  }
+  return {
+    type: RswsFrameType.ErrorFrame,
+    errorCode,
+    reason,
+    ...(rejectedClientSeq !== undefined ? { rejectedClientSeq } : {}),
   };
 }
 
@@ -891,6 +1029,11 @@ class BinaryWriter {
     this.offset += 2;
   }
 
+  writeI16(value: number): void {
+    this.view.setInt16(this.offset, value, true);
+    this.offset += 2;
+  }
+
   writeU32(value: number): void {
     this.view.setUint32(this.offset, value, true);
     this.offset += 4;
@@ -945,9 +1088,21 @@ class BinaryReader {
     return val;
   }
 
+  peekU8(): number {
+    this.ensure(1, 'u8');
+    return this.view.getUint8(this.offset);
+  }
+
   readU16(): number {
     this.ensure(2, 'u16');
     const val = this.view.getUint16(this.offset, true);
+    this.offset += 2;
+    return val;
+  }
+
+  readI16(): number {
+    this.ensure(2, 'i16');
+    const val = this.view.getInt16(this.offset, true);
     this.offset += 2;
     return val;
   }

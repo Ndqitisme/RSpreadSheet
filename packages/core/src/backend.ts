@@ -84,6 +84,8 @@ import {
   type Rsf1OverlayInput,
   type Rsf1VAlignValue,
 } from './rsf1.js';
+import type { XlsDecodedSheet } from '@rspreadsheet/wasm-xls';
+import { EmptyPlaceholderBackend } from './empty-placeholder-backend.js';
 import {
   fallbackChangeCase,
   fallbackColumnStats,
@@ -450,6 +452,7 @@ export interface CellSnapshot {
   readonly unparseableFormula?: boolean;
   readonly unshiftedFormula?: boolean;
   readonly staleExternalFormula?: boolean;
+  readonly staleCachedFormula?: boolean;
 }
 
 export interface PasteOptions {
@@ -987,7 +990,14 @@ export interface SheetBackend {
    * gave this user. `workbook` is the room's answer to an empty state vector; `null` keeps the
    * current workbook.
    */
-  collabJoin(peerId: number, workbook: Uint8Array | null, nowMs?: number): void;
+  collabJoin(
+    peerId: number,
+    workbook: Uint8Array | null,
+    nowMs?: number,
+    roomTimezoneOffsetMinutes?: number,
+  ): void;
+  /** Updates the active collaboration room timezone offset after a reconnect welcome. */
+  setRoomTimezoneOffsetMinutes?(offsetMinutes: number, nowMs?: number): void;
   collabLeave(): void;
 
   /** Calls `listener` after every change to the workbook, whoever made it. */
@@ -1226,8 +1236,10 @@ export interface SheetBackend {
 
   // --- Phase 2: View Flags, Flash Fill, Smart Data Cleanup, Column Stats & Local Filter Views ---
   getSheetViewFlags?(sheet: number): SheetViewFlags;
-  setSheetShowGridlines?(sheet: number, show: boolean): boolean;
-  setSheetShowFormulas?(sheet: number, show: boolean): boolean;
+  /** Returns persisted workbook sheet view flags (ignoring temporary read-only local overrides). */
+  getPersistedSheetViewFlags?(sheet: number): SheetViewFlags;
+  setSheetShowGridlines?(sheet: number, show: boolean, localOnly?: boolean): boolean;
+  setSheetShowFormulas?(sheet: number, show: boolean, localOnly?: boolean): boolean;
   flashFill?(sheet: number, range: CellRange): FlashFillResult;
   trimWhitespace?(sheet: number, range: CellRange): TrimWhitespaceResult;
   changeCase?(sheet: number, range: CellRange, mode: ChangeCaseMode): ChangeCaseResult;
@@ -1857,6 +1869,7 @@ export interface WasmWorkbookEngineStatic {
     peerId: number,
     delta: Uint8Array,
     nowMs: number,
+    roomTimezoneOffsetMinutes?: number,
   ): WasmWorkbookEngineInstance;
 }
 
@@ -1882,10 +1895,7 @@ export interface WasmModuleBinding {
   readonly isStale?: () => boolean;
 }
 
-export interface XlsDecodedSheet {
-  readonly name: string;
-  readonly tsv: string;
-}
+export type { XlsDecodedSheet };
 
 export type XlsLazyLoadResult =
   | { readonly kind: 'xlsx-bytes'; readonly bytes: Uint8Array }
@@ -2055,7 +2065,7 @@ export class WasmBackendAdapter implements SheetBackend {
   private lastAppliedTzOffset: number | null = null;
   private workbookInstanceId: string = allocateWorkbookInstanceId();
   /** Draws the blank grid until the engine is ready. Never receives edits. */
-  private readonly blank: StandaloneLightBackend;
+  private readonly blank: EmptyPlaceholderBackend;
   private readonly queuedEdits: (() => void)[] = [];
   private loadGeneration = 0;
 
@@ -2075,6 +2085,10 @@ export class WasmBackendAdapter implements SheetBackend {
   /** Engine answers asked for many times per frame. Emptied by every change. */
   private readonly cache = new Map<string, unknown>();
   private readonly fallbackViewFlags = new Map<number, { showGridlines: boolean; showFormulas: boolean }>();
+  private readonly localViewOverrides = new Map<
+    number,
+    { showGridlines?: boolean; showFormulas?: boolean }
+  >();
   private readonly fallbackFilterViews = new Map<
     number,
     { activeId: string | null; views: { id: string; name: string; range: CellRange; criteriaJson: string; criteriaCount: number; hiddenCount: number }[] }
@@ -2082,6 +2096,7 @@ export class WasmBackendAdapter implements SheetBackend {
   private contentVersion = 0;
   private overlayVersion = 0;
   private inRoom = false;
+  private roomTimezoneOffsetMinutes = 0;
   readonly subscribeEdits = reportEdits(this);
 
   constructor(options: WasmBackendAdapterOptions = {}) {
@@ -2090,7 +2105,7 @@ export class WasmBackendAdapter implements SheetBackend {
     this.xlsLoader = options.xlsLazyLoader ?? ((bytes) => defaultLoadXlsChunk(bytes, this.localeId));
     this.timezoneOffsetProvider = options.timezoneOffsetMinutes ?? defaultLocalTimezoneOffsetMinutes;
     this.clockProvider = options.clockUnixMs ?? (() => Date.now());
-    this.blank = new StandaloneLightBackend({ localeId: this.localeId });
+    this.blank = new EmptyPlaceholderBackend({ localeId: this.localeId });
 
     if (options.wasmModule && typeof options.wasmModule === 'object') {
       this.binding = options.wasmModule;
@@ -2190,7 +2205,7 @@ export class WasmBackendAdapter implements SheetBackend {
   }
 
   private resolveEffectiveTimezoneOffsetMinutes(): number {
-    if (this.inRoom) return 0;
+    if (this.inRoom) return this.roomTimezoneOffsetMinutes;
     const raw = Math.trunc(this.timezoneOffsetProvider());
     if (!Number.isFinite(raw)) return 0;
     const clamped = Math.max(-720, Math.min(840, raw));
@@ -2278,6 +2293,7 @@ export class WasmBackendAdapter implements SheetBackend {
     this.lastAppliedTzOffset = null;
     this.registeredFunctions.clear();
     this.fallbackViewFlags.clear();
+    this.localViewOverrides.clear();
     this.fallbackFilterViews.clear();
     this.invalidateCache();
     // Apply timezone BEFORE seeding clock so TimePeriod CF and volatile formulas use local TZ (or UTC in rooms).
@@ -2376,15 +2392,27 @@ export class WasmBackendAdapter implements SheetBackend {
     const generation = ++this.loadGeneration;
     await this.init();
     if (generation !== this.loadGeneration) return;
-    const { WorkbookEngine, WorkbookLoadSession } = this.binding!;
 
     let source = bytes;
     if (detectSpreadsheetFormat(bytes) === 'xls') {
       const converted = await this.xlsLoader(bytes);
       if (generation !== this.loadGeneration) return;
+      if (!this.binding || this.binding.isStale?.()) {
+        this.binding = null;
+        this.engine = null;
+        await this.init();
+        if (generation !== this.loadGeneration) return;
+      }
       source =
         converted.kind === 'xlsx-bytes' ? converted.bytes : this.xlsxFromTsvSheets(converted.sheets);
     }
+    if (!this.binding || this.binding.isStale?.()) {
+      this.binding = null;
+      this.engine = null;
+      await this.init();
+      if (generation !== this.loadGeneration) return;
+    }
+    const { WorkbookEngine, WorkbookLoadSession } = this.binding!;
     try {
       let next: WasmWorkbookEngineInstance;
       if (WorkbookLoadSession && typeof WorkbookLoadSession.start === 'function') {
@@ -2448,18 +2476,30 @@ export class WasmBackendAdapter implements SheetBackend {
       } else {
         next = WorkbookEngine.load_bytes(source, false);
       }
-      this.inRoom = false;
-      next.set_locale(this.localeId);
-      // Set timezone and live clock BEFORE optional recalculate so TODAY()/NOW() use local TZ.
-      const tzOffset = this.resolveEffectiveTimezoneOffsetMinutes();
-      if (typeof next.set_timezone_offset_minutes === 'function') {
-        next.set_timezone_offset_minutes(tzOffset);
+      let adopted = false;
+      try {
+        this.inRoom = false;
+        next.set_locale(this.localeId);
+        // Set timezone and live clock BEFORE optional recalculate so TODAY()/NOW() use local TZ.
+        const tzOffset = this.resolveEffectiveTimezoneOffsetMinutes();
+        if (typeof next.set_timezone_offset_minutes === 'function') {
+          next.set_timezone_offset_minutes(tzOffset);
+        }
+        if (typeof next.set_clock_unix_ms === 'function') {
+          next.set_clock_unix_ms(this.clockProvider());
+        }
+        if (recalculate) next.recalculate();
+        this.adoptEngine(next);
+        adopted = true;
+      } finally {
+        if (!adopted) {
+          try {
+            next.free();
+          } catch {
+            // Ignore cleanup failure if WASM trapped during initialization
+          }
+        }
       }
-      if (typeof next.set_clock_unix_ms === 'function') {
-        next.set_clock_unix_ms(this.clockProvider());
-      }
-      if (recalculate) next.recalculate();
-      this.adoptEngine(next);
     } catch (err) {
       this.resetIfWasmTrapped(err);
       throw err;
@@ -2925,22 +2965,52 @@ export class WasmBackendAdapter implements SheetBackend {
     return this.inRoom ? this.requireEngine().collab_state_vector() : new Uint8Array(0);
   }
 
-  collabJoin(peerId: number, workbook: Uint8Array | null, nowMs = Date.now()): void {
+  collabJoin(
+    peerId: number,
+    workbook: Uint8Array | null,
+    nowMs = Date.now(),
+    roomTimezoneOffsetMinutes = 0,
+  ): void {
     const engine = this.requireEngine();
-    // Canonical room timezone is UTC (0) so peers across timezones never diverge on TODAY()/NOW().
+    const rawTz = Math.trunc(roomTimezoneOffsetMinutes);
+    const clampedTz = Number.isFinite(rawTz) ? Math.max(-720, Math.min(840, rawTz)) : 0;
+    this.roomTimezoneOffsetMinutes = clampedTz === 0 ? 0 : clampedTz;
     this.inRoom = true;
     if (workbook) {
       const { WorkbookEngine } = this.binding!;
-      this.adoptEngine(WorkbookEngine.join_room(this.localeId, peerId, workbook, nowMs));
+      this.adoptEngine(
+        WorkbookEngine.join_room(
+          this.localeId,
+          peerId,
+          workbook,
+          nowMs,
+          this.roomTimezoneOffsetMinutes,
+        ),
+      );
     } else {
       engine.set_collab_peer_id(peerId);
       this.syncEngineTimezone(engine, nowMs, true);
     }
   }
 
+  setRoomTimezoneOffsetMinutes(offsetMinutes: number, nowMs = Date.now()): void {
+    const rawTz = Math.trunc(offsetMinutes);
+    const clampedTz = Number.isFinite(rawTz) ? Math.max(-720, Math.min(840, rawTz)) : 0;
+    const nextTz = clampedTz === 0 ? 0 : clampedTz;
+    if (this.inRoom && this.roomTimezoneOffsetMinutes === nextTz) {
+      return;
+    }
+    this.roomTimezoneOffsetMinutes = nextTz;
+    if (this.engine && this.inRoom) {
+      this.syncEngineTimezone(this.engine, nowMs, true);
+      this.invalidateCache();
+    }
+  }
+
   collabLeave(): void {
     if (!this.inRoom) return;
     this.inRoom = false;
+    this.roomTimezoneOffsetMinutes = 0;
     if (this.engine) {
       this.syncEngineTimezone(this.engine, this.clockProvider(), true);
     }
@@ -3115,7 +3185,39 @@ export class WasmBackendAdapter implements SheetBackend {
     }
     try {
       this.syncEngineTimezone(engine);
-      const byteLength = engine.render_viewport(sheet, scrollX, scrollY, vw, vh, dpr);
+      const localOverride = this.localViewOverrides.get(sheet);
+      let restoreGrid: boolean | null = null;
+      let restoreFormulas: boolean | null = null;
+      if (localOverride) {
+        const persisted = this.getPersistedSheetViewFlags(sheet);
+        if (
+          localOverride.showGridlines !== undefined &&
+          localOverride.showGridlines !== persisted.showGridlines &&
+          typeof engine.set_sheet_show_gridlines === 'function'
+        ) {
+          restoreGrid = persisted.showGridlines;
+          engine.set_sheet_show_gridlines(sheet, localOverride.showGridlines);
+        }
+        if (
+          localOverride.showFormulas !== undefined &&
+          localOverride.showFormulas !== persisted.showFormulas &&
+          typeof engine.set_sheet_show_formulas === 'function'
+        ) {
+          restoreFormulas = persisted.showFormulas;
+          engine.set_sheet_show_formulas(sheet, localOverride.showFormulas);
+        }
+      }
+      let byteLength = 0;
+      try {
+        byteLength = engine.render_viewport(sheet, scrollX, scrollY, vw, vh, dpr);
+      } finally {
+        if (restoreGrid !== null) {
+          engine.set_sheet_show_gridlines?.(sheet, restoreGrid);
+        }
+        if (restoreFormulas !== null) {
+          engine.set_sheet_show_formulas?.(sheet, restoreFormulas);
+        }
+      }
       // Read `memory.buffer` after rendering: growing WASM memory detaches the previous buffer.
       return new Uint8Array(
         this.binding.memory.buffer,
@@ -3715,7 +3817,7 @@ export class WasmBackendAdapter implements SheetBackend {
     this.invalidateCache();
   }
 
-  getSheetViewFlags(sheet: number): SheetViewFlags {
+  getPersistedSheetViewFlags(sheet: number): SheetViewFlags {
     const engine = this.liveEngine();
     if (engine && typeof engine.get_sheet_view_flags === 'function') {
       return this.cached(`view-flags:${sheet}`, () => {
@@ -3730,7 +3832,31 @@ export class WasmBackendAdapter implements SheetBackend {
     return existing ? { ...existing } : { showGridlines: true, showFormulas: false };
   }
 
-  setSheetShowGridlines(sheet: number, show: boolean): boolean {
+  getSheetViewFlags(sheet: number): SheetViewFlags {
+    const persisted = this.getPersistedSheetViewFlags(sheet);
+    const localOverride = this.localViewOverrides.get(sheet);
+    if (!localOverride) return persisted;
+    return {
+      showGridlines: localOverride.showGridlines ?? persisted.showGridlines,
+      showFormulas: localOverride.showFormulas ?? persisted.showFormulas,
+    };
+  }
+
+  setSheetShowGridlines(sheet: number, show: boolean, localOnly = false): boolean {
+    if (localOnly) {
+      const cur = this.getSheetViewFlags(sheet);
+      const next = Boolean(show);
+      if (cur.showGridlines === next) return false;
+      const entry = this.localViewOverrides.get(sheet) ?? {};
+      entry.showGridlines = next;
+      this.localViewOverrides.set(sheet, entry);
+      return true;
+    }
+    const entry = this.localViewOverrides.get(sheet);
+    if (entry) {
+      delete entry.showGridlines;
+      if (entry.showFormulas === undefined) this.localViewOverrides.delete(sheet);
+    }
     const engine = this.liveEngine();
     if (engine && typeof engine.set_sheet_show_gridlines === 'function') {
       return this.edit((e) => Boolean(e.set_sheet_show_gridlines!(sheet, show)), false);
@@ -3742,7 +3868,21 @@ export class WasmBackendAdapter implements SheetBackend {
     return changed;
   }
 
-  setSheetShowFormulas(sheet: number, show: boolean): boolean {
+  setSheetShowFormulas(sheet: number, show: boolean, localOnly = false): boolean {
+    if (localOnly) {
+      const cur = this.getSheetViewFlags(sheet);
+      const next = Boolean(show);
+      if (cur.showFormulas === next) return false;
+      const entry = this.localViewOverrides.get(sheet) ?? {};
+      entry.showFormulas = next;
+      this.localViewOverrides.set(sheet, entry);
+      return true;
+    }
+    const entry = this.localViewOverrides.get(sheet);
+    if (entry) {
+      delete entry.showFormulas;
+      if (entry.showGridlines === undefined) this.localViewOverrides.delete(sheet);
+    }
     const engine = this.liveEngine();
     if (engine && typeof engine.set_sheet_show_formulas === 'function') {
       return this.edit((e) => Boolean(e.set_sheet_show_formulas!(sheet, show)), false);
@@ -4308,9 +4448,24 @@ export class RemoteHostBackendAdapter implements SheetBackend {
     });
     return this.fallback.collabImportDelta(delta, nowMs);
   }
-  collabJoin(peerId: number, workbook: Uint8Array | null, nowMs = Date.now()): void {
-    this.transport.postCommand({ cmd: 'collab_join', payload: { peerId, nowMs } });
-    this.fallback.collabJoin(peerId, workbook, nowMs);
+  collabJoin(
+    peerId: number,
+    workbook: Uint8Array | null,
+    nowMs = Date.now(),
+    roomTimezoneOffsetMinutes = 0,
+  ): void {
+    this.transport.postCommand({
+      cmd: 'collab_join',
+      payload: { peerId, nowMs, roomTimezoneOffsetMinutes },
+    });
+    this.fallback.collabJoin(peerId, workbook, nowMs, roomTimezoneOffsetMinutes);
+  }
+  setRoomTimezoneOffsetMinutes(offsetMinutes: number, nowMs = Date.now()): void {
+    this.transport.postCommand({
+      cmd: 'set_room_timezone',
+      payload: { offsetMinutes, nowMs },
+    });
+    this.fallback.setRoomTimezoneOffsetMinutes?.(offsetMinutes, nowMs);
   }
   collabLeave(): void {
     this.transport.postCommand({ cmd: 'collab_leave', payload: {} });
@@ -4571,13 +4726,20 @@ export class RemoteHostBackendAdapter implements SheetBackend {
   getSheetViewFlags(sheet: number): SheetViewFlags {
     return this.fallback.getSheetViewFlags(sheet);
   }
-  setSheetShowGridlines(sheet: number, show: boolean): boolean {
-    this.transport.postCommand({ cmd: 'set_sheet_show_gridlines', payload: { sheet, show } });
-    return this.fallback.setSheetShowGridlines(sheet, show);
+  setSheetShowGridlines(sheet: number, show: boolean, localOnly = false): boolean {
+    if (!localOnly) {
+      this.transport.postCommand({ cmd: 'set_sheet_show_gridlines', payload: { sheet, show } });
+    }
+    return this.fallback.setSheetShowGridlines(sheet, show, localOnly);
   }
-  setSheetShowFormulas(sheet: number, show: boolean): boolean {
-    this.transport.postCommand({ cmd: 'set_sheet_show_formulas', payload: { sheet, show } });
-    return this.fallback.setSheetShowFormulas(sheet, show);
+  setSheetShowFormulas(sheet: number, show: boolean, localOnly = false): boolean {
+    if (!localOnly) {
+      this.transport.postCommand({ cmd: 'set_sheet_show_formulas', payload: { sheet, show } });
+    }
+    return this.fallback.setSheetShowFormulas(sheet, show, localOnly);
+  }
+  getPersistedSheetViewFlags(sheet: number): SheetViewFlags {
+    return this.fallback.getPersistedSheetViewFlags(sheet);
   }
   flashFill(sheet: number, range: CellRange): FlashFillResult {
     this.transport.postCommand({ cmd: 'flash_fill', payload: { sheet, range } });
@@ -4779,6 +4941,11 @@ export class StandaloneLightBackend implements SheetBackend {
   getWorkbookInstanceId(): string {
     return this.workbookInstanceId;
   }
+
+  private readonly localViewOverrides = new Map<
+    number,
+    { showGridlines?: boolean; showFormulas?: boolean }
+  >();
 
   constructor(options: StandaloneLightBackendOptions = {}) {
     this.localeId = options.localeId ?? 'vi-VN';
@@ -5876,7 +6043,8 @@ export class StandaloneLightBackend implements SheetBackend {
     if (this.displayMode === 'table') {
       viewportFlags |= Rsf1ViewportFlags.TableMode;
     }
-    if (!sheet.showGridlines) {
+    const effectiveViewFlags = this.getSheetViewFlags(sheetIdx);
+    if (!effectiveViewFlags.showGridlines) {
       viewportFlags |= Rsf1ViewportFlags.HideGridlines;
     }
 
@@ -6051,7 +6219,7 @@ export class StandaloneLightBackend implements SheetBackend {
               : 0;
           const paintedBgArgb = rawFillArgb !== 0 ? rawFillArgb : defaultBgArgb;
 
-          const showingFormula = sheet.showFormulas && Boolean(rec?.formula);
+          const showingFormula = effectiveViewFlags.showFormulas && Boolean(rec?.formula);
           const hasExplicitInk = Boolean(rec?.style.fgColor);
           const rawInkArgb = hasExplicitInk ? cssColorToArgb(rec!.style.fgColor!) : 0;
           const resolvedFgArgb =
@@ -6444,10 +6612,17 @@ export class StandaloneLightBackend implements SheetBackend {
     return utf8Encoder.encode(JSON.stringify(missing));
   }
 
-  collabJoin(_peerId: number, workbook: Uint8Array | null, nowMs = Date.now()): void {
+  collabJoin(
+    _peerId: number,
+    workbook: Uint8Array | null,
+    nowMs = Date.now(),
+    _roomTimezoneOffsetMinutes = 0,
+  ): void {
     if (workbook) this.collabImportDelta(workbook, nowMs);
     this.contentVersion++;
   }
+
+  setRoomTimezoneOffsetMinutes(_offsetMinutes: number, _nowMs?: number): void {}
 
   collabLeave(): void {}
 
@@ -7591,7 +7766,7 @@ export class StandaloneLightBackend implements SheetBackend {
    * Phase 2: View Flags, Flash Fill, Smart Data Cleanup, Column Stats & Local Filter Views
    * -------------------------------------------------------------------------- */
 
-  getSheetViewFlags(sheetIdx: number): SheetViewFlags {
+  getPersistedSheetViewFlags(sheetIdx: number): SheetViewFlags {
     const sheet = this.getSheet(sheetIdx);
     return {
       showGridlines: sheet.showGridlines,
@@ -7599,18 +7774,54 @@ export class StandaloneLightBackend implements SheetBackend {
     };
   }
 
-  setSheetShowGridlines(sheetIdx: number, show: boolean): boolean {
-    const sheet = this.getSheet(sheetIdx);
+  getSheetViewFlags(sheetIdx: number): SheetViewFlags {
+    const persisted = this.getPersistedSheetViewFlags(sheetIdx);
+    const localOverride = this.localViewOverrides.get(sheetIdx);
+    if (!localOverride) return persisted;
+    return {
+      showGridlines: localOverride.showGridlines ?? persisted.showGridlines,
+      showFormulas: localOverride.showFormulas ?? persisted.showFormulas,
+    };
+  }
+
+  setSheetShowGridlines(sheetIdx: number, show: boolean, localOnly = false): boolean {
     const next = Boolean(show);
+    if (localOnly) {
+      const cur = this.getSheetViewFlags(sheetIdx);
+      if (cur.showGridlines === next) return false;
+      const entry = this.localViewOverrides.get(sheetIdx) ?? {};
+      entry.showGridlines = next;
+      this.localViewOverrides.set(sheetIdx, entry);
+      return true;
+    }
+    const entry = this.localViewOverrides.get(sheetIdx);
+    if (entry) {
+      delete entry.showGridlines;
+      if (entry.showFormulas === undefined) this.localViewOverrides.delete(sheetIdx);
+    }
+    const sheet = this.getSheet(sheetIdx);
     if (sheet.showGridlines === next) return false;
     sheet.showGridlines = next;
     this.contentVersion++;
     return true;
   }
 
-  setSheetShowFormulas(sheetIdx: number, show: boolean): boolean {
-    const sheet = this.getSheet(sheetIdx);
+  setSheetShowFormulas(sheetIdx: number, show: boolean, localOnly = false): boolean {
     const next = Boolean(show);
+    if (localOnly) {
+      const cur = this.getSheetViewFlags(sheetIdx);
+      if (cur.showFormulas === next) return false;
+      const entry = this.localViewOverrides.get(sheetIdx) ?? {};
+      entry.showFormulas = next;
+      this.localViewOverrides.set(sheetIdx, entry);
+      return true;
+    }
+    const entry = this.localViewOverrides.get(sheetIdx);
+    if (entry) {
+      delete entry.showFormulas;
+      if (entry.showGridlines === undefined) this.localViewOverrides.delete(sheetIdx);
+    }
+    const sheet = this.getSheet(sheetIdx);
     if (sheet.showFormulas === next) return false;
     sheet.showFormulas = next;
     this.contentVersion++;

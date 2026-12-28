@@ -568,11 +568,13 @@ fn pasted_span(selected: u32, copied: u32) -> Option<u32> {
 }
 
 /// Calls `visit` for every reference in `ast`.
-fn for_each_reference(ast: &mut ExprAst, mut visit: impl FnMut(&mut ExprAst)) {
+pub(super) fn for_each_reference(ast: &mut ExprAst, mut visit: impl FnMut(&mut ExprAst)) {
     let mut stack = vec![ast];
     while let Some(node) = stack.pop() {
         match node {
-            ExprAst::CellRef { .. } | ExprAst::RangeRef { .. } => visit(node),
+            ExprAst::CellRef { .. }
+            | ExprAst::RangeRef { .. }
+            | ExprAst::StructuredRef { .. } => visit(node),
             ExprAst::UnaryOp { expr, .. } => stack.push(expr),
             ExprAst::BinaryOp { lhs, rhs, .. } => {
                 stack.push(lhs);
@@ -1997,7 +1999,9 @@ impl WorkbookEngine {
                 continue;
             };
             if kind == "growth" && open_ended {
-                let stop_val = stop.expect("checked above");
+                let Some(stop_val) = stop else {
+                    return Err(WasmEngineError::SeriesNeedsStop);
+                };
                 if first == 0.0 || step == 1.0 || step == -1.0 {
                     return Err(WasmEngineError::SeriesNeedsStop);
                 }

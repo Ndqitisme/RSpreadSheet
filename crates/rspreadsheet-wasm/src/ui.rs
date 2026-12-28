@@ -2255,7 +2255,10 @@ impl WorkbookEngine {
 
     #[cfg(not(feature = "collab"))]
     pub(crate) fn apply_edit(&mut self, edit: SheetEdit, _now: u64) -> Result<(), WasmEngineError> {
-        self.record_fallback_step();
+        // Freeze panes is a view setting, not an undoable edit step (matches `collab` mode).
+        if !matches!(edit, SheetEdit::Freeze(..)) {
+            self.record_fallback_step();
+        }
         let sheet_id = match &edit {
             SheetEdit::Style(at, _) | SheetEdit::Comment(at, _) | SheetEdit::Hyperlink(at, _) => {
                 at.sheet
@@ -2465,8 +2468,11 @@ impl WorkbookEngine {
                     json.key("unshiftedFormula").push_str("true");
                 }
             }
-            if self.calc.is_stale_external_cell(coord) {
+            if self.calc.is_stale_from_external(coord) {
                 json.key("staleExternalFormula").push_str("true");
+            }
+            if self.calc.is_stale_cached_cell(coord) {
+                json.key("staleCachedFormula").push_str("true");
             }
         }
         let kind = match view.value {

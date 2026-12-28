@@ -1038,4 +1038,122 @@ public sealed class RSpreadsheetControlTests
             Assert.Equal("orders.csv", exports[1].SuggestedFileName);
         });
     }
+
+    [Fact]
+    public async Task SaveWarningExceptionAlwaysResolvesCancel_DeferredCallbackExitsSyncFrame_AndExportXlsxAsyncPreservesSaveAs()
+    {
+        await RunOnWinFormsStaAsync(async form =>
+        {
+            var runtime = new FakeBridgeRuntime();
+            var resolvedDecisions = new List<(string WarningId, string Decision)>();
+            var clearedCount = 0;
+            byte[] sampleXlsx = new byte[] { 0x50, 0x4B, 0x03, 0x04, 0x14, 0x00 };
+
+            runtime.OnRequestAsync = (reqId, method, parameters) =>
+            {
+                if (method == "resolveSaveWarning")
+                {
+                    resolvedDecisions.Add((
+                        parameters.GetProperty("warningId").GetString() ?? "",
+                        parameters.GetProperty("decision").GetString() ?? ""));
+                    runtime.RespondOk(reqId, new { resolved = true });
+                    return Task.CompletedTask;
+                }
+
+                if (method == "getUnsupportedContent")
+                {
+                    runtime.RespondOk(reqId, new
+                    {
+                        hasUnsupported = true,
+                        controlCount = 1,
+                        controlSheets = new[] { "Sheet1" },
+                    });
+                    return Task.CompletedTask;
+                }
+
+                if (method == "clearUnsupportedContent")
+                {
+                    clearedCount++;
+                    runtime.RespondOk(reqId, new { cleared = true });
+                    return Task.CompletedTask;
+                }
+
+                if (method == "exportXlsx")
+                {
+                    runtime.RespondOk(reqId, new
+                    {
+                        base64 = Convert.ToBase64String(sampleXlsx),
+                        byteLength = sampleXlsx.Length,
+                    });
+                    return Task.CompletedTask;
+                }
+
+                runtime.RespondOk(reqId, new { activeSheetIndex = 0 });
+                return Task.CompletedTask;
+            };
+
+            using var control = new RSpreadsheetControl(runtime) { Culture = "vi-VN" };
+            form.Controls.Add(control);
+            await control.EnsureInitializedAsync();
+
+            var errors = new List<RSpreadsheetErrorEventArgs>();
+            control.ErrorOccurred += (_, e) => errors.Add(e);
+
+            // 1. Throwing SaveWarning handler must ALWAYS resolve "cancel" and emit ErrorOccurred
+            EventHandler<RSpreadsheetSaveWarningEventArgs> throwingHandler = (_, _) =>
+                throw new InvalidOperationException("Boom in SaveWarning handler");
+            control.SaveWarning += throwingHandler;
+            runtime.EmitEvent("rs-save-warning", new
+            {
+                warningId = "warn-throw",
+                format = "xlsx",
+                report = new { hasUnsupported = true, controlCount = 1, controlSheets = new[] { "Sheet1" } },
+            });
+            Assert.Contains(("warn-throw", "cancel"), resolvedDecisions);
+            Assert.Contains(errors, e => e.Code == "SAVE_WARNING_HANDLER_FAILED");
+            control.SaveWarning -= throwingHandler;
+
+            // 2. ExportXlsxAsync preserves SaveAsRequested = true without clearing unsupportedContent prematurely
+            EventHandler<RSpreadsheetSaveWarningEventArgs> saveAsHandler = (_, e) => e.SaveAsRequested = true;
+            control.SaveWarning += saveAsHandler;
+            RSpreadsheetXlsxExportResult exportResult = await control.ExportXlsxAsync();
+            Assert.Equal(sampleXlsx, exportResult.Bytes);
+            Assert.True(exportResult.SaveAsRequested);
+            Assert.True(exportResult.UnsupportedContent.HasUnsupported);
+            Assert.Equal(0, clearedCount);
+            control.SaveWarning -= saveAsHandler;
+
+            // 3. Explicit ClearUnsupportedContentAsync sends clearUnsupportedContent RPC
+            await control.ClearUnsupportedContentAsync();
+            Assert.Equal(1, clearedCount);
+
+            // 4. Fallback error message uses active Culture (vi-VN)
+            runtime.EmitEvent("rs-error", new { source = "element", code = "UNKNOWN" });
+            Assert.Contains(errors, e => e.Message.Contains("lỗi bảng tính", StringComparison.Ordinal));
+
+            // 5. Deferred UI callback mode pushes ExportRequested out of synchronous WebMessageReceived frame
+            control.DeferUiCallbacksForTesting = true;
+            var deferredTcs = new TaskCompletionSource<bool>();
+            bool insideEmit = false;
+            bool ranInsideEmit = false;
+            control.ExportRequested += (_, e) =>
+            {
+                ranInsideEmit = insideEmit;
+                e.Handled = true;
+                deferredTcs.TrySetResult(true);
+            };
+            insideEmit = true;
+            runtime.EmitEvent("rs-export", new
+            {
+                format = "xlsx",
+                base64 = Convert.ToBase64String(sampleXlsx),
+                byteLength = sampleXlsx.Length,
+                saveAs = false,
+                suggestedFileName = "deferred.xlsx",
+            });
+            insideEmit = false;
+            Assert.False(ranInsideEmit, "ExportRequested must execute asynchronously after WebMessageReceived returns");
+            Assert.True(await deferredTcs.Task.WaitAsync(TimeSpan.FromSeconds(3)));
+        });
+    }
 }

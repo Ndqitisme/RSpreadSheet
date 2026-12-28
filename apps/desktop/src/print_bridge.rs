@@ -262,7 +262,7 @@ impl fmt::Display for PrintBridgeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             Self::EmptyWorkbook => {
-                f.write_str("Sổ tính không có trang tính nào để tạo bản in.")
+                f.write_str("Bảng tính không có trang tính nào để tạo bản in.")
             }
             Self::SheetIndexOutOfRange { requested, count } => write!(
                 f,

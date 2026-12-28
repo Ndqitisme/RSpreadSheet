@@ -14,6 +14,7 @@ use std::collections::HashSet;
 
 use rspreadsheet_model::formula_refs::skip_structured_ref_brackets;
 use rspreadsheet_model::utf8::strip_ascii_prefix_ignore_case;
+use rspreadsheet_model::xlfn::openxml_function_prefix;
 
 #[inline]
 fn is_ident_start(ch: char) -> bool {
@@ -47,122 +48,6 @@ fn scan_formula_ident(src: &str, start: usize) -> usize {
         }
     }
     i
-}
-
-/// Functions mandated by `[MS-XLSX]` §2.3.2.1 to carry the compound `_xlfn._xlws.` prefix.
-/// Synchronized 1-to-1 with `rspreadsheet-calc::xlfn::openxml_function_prefix`.
-fn needs_xlfn_xlws_prefix(upper_name: &str) -> bool {
-    matches!(upper_name, "FILTER" | "SORT" | "PY")
-}
-
-/// Functions mandated by `[MS-XLSX]` §2.3.2 to carry the `_xlfn.` prefix.
-/// Synchronized 1-to-1 with `rspreadsheet-calc::xlfn::openxml_function_prefix` (`102` functions).
-fn needs_xlfn_prefix(upper_name: &str) -> bool {
-    matches!(
-        upper_name,
-        "XLOOKUP"
-            | "XMATCH"
-            | "SORTBY"
-            | "UNIQUE"
-            | "SEQUENCE"
-            | "RANDARRAY"
-            | "VSTACK"
-            | "HSTACK"
-            | "TOCOL"
-            | "TOROW"
-            | "WRAPROWS"
-            | "WRAPCOLS"
-            | "TAKE"
-            | "DROP"
-            | "CHOOSEROWS"
-            | "CHOOSECOLS"
-            | "EXPAND"
-            | "TRIMRANGE"
-            | "SINGLE"
-            | "ANCHORARRAY"
-            | "FORMULATEXT"
-            | "SHEET"
-            | "SHEETS"
-            | "LET"
-            | "LAMBDA"
-            | "MAP"
-            | "REDUCE"
-            | "SCAN"
-            | "MAKEARRAY"
-            | "BYROW"
-            | "BYCOL"
-            | "ISOMITTED"
-            | "GROUPBY"
-            | "PIVOTBY"
-            | "PERCENTOF"
-            | "TEXTSPLIT"
-            | "TEXTJOIN"
-            | "TEXTBEFORE"
-            | "TEXTAFTER"
-            | "CONCAT"
-            | "NUMBERVALUE"
-            | "UNICHAR"
-            | "UNICODE"
-            | "ARRAYTOTEXT"
-            | "VALUETOTEXT"
-            | "REGEXTEST"
-            | "REGEXEXTRACT"
-            | "REGEXREPLACE"
-            | "IFS"
-            | "SWITCH"
-            | "XOR"
-            | "IFNA"
-            | "ISFORMULA"
-            | "MINIFS"
-            | "MAXIFS"
-            | "MODE.SNGL"
-            | "MODE.MULT"
-            | "PERCENTILE.INC"
-            | "PERCENTILE.EXC"
-            | "QUARTILE.INC"
-            | "QUARTILE.EXC"
-            | "RANK.EQ"
-            | "RANK.AVG"
-            | "STDEV.S"
-            | "STDEV.P"
-            | "VAR.S"
-            | "VAR.P"
-            | "COVARIANCE.P"
-            | "COVARIANCE.S"
-            | "AGGREGATE"
-            | "CEILING.MATH"
-            | "CEILING.PRECISE"
-            | "FLOOR.MATH"
-            | "FLOOR.PRECISE"
-            | "COT"
-            | "COTH"
-            | "CSC"
-            | "CSCH"
-            | "SEC"
-            | "SECH"
-            | "ACOT"
-            | "ACOTH"
-            | "COMBINA"
-            | "PERMUTATIONA"
-            | "BASE"
-            | "DECIMAL"
-            | "BITAND"
-            | "BITOR"
-            | "BITXOR"
-            | "BITLSHIFT"
-            | "BITRSHIFT"
-            | "MUNIT"
-            | "ARABIC"
-            | "FORECAST.LINEAR"
-            | "NORM.S.DIST"
-            | "NORM.S.INV"
-            | "NORM.DIST"
-            | "NORM.INV"
-            | "DAYS"
-            | "ISOWEEKNUM"
-            | "PDURATION"
-            | "RRI"
-    )
 }
 
 /// Strips leading `'='` and removes `_xlfn.`, `_xlws.`, and `_xlpm.` identifier prefixes outside
@@ -546,10 +431,9 @@ fn is_3d_sheet_colon(rest: &str) -> bool {
 }
 
 fn prefix_function_ident(raw_ident: &str, bare: &str, bare_upper: &str) -> String {
-    if needs_xlfn_xlws_prefix(bare_upper) {
-        format!("_xlfn._xlws.{bare}")
-    } else if needs_xlfn_prefix(bare_upper) {
-        format!("_xlfn.{bare}")
+    let required_prefix = openxml_function_prefix(bare_upper);
+    if !required_prefix.is_empty() {
+        format!("{required_prefix}{bare}")
     } else {
         // Deduplicate any stacked `_xlfn.` / `_xlws.` prefixes on unrecognized future functions
         // while keeping standard ECMA-376 functions (`SUM`, `WORKDAY.INTL`, etc.) unprefixed.

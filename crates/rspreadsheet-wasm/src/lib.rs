@@ -11,13 +11,14 @@
 //! `[WASM_LEGACY_XLS]` so `WasmBackendAdapter` lazy-loads `@rspreadsheet/wasm-xls` on demand.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 #![cfg_attr(target_arch = "wasm32", allow(clippy::incompatible_msrv))]
 
 mod custom_functions;
 mod data_tools;
 pub mod error;
 mod filter;
-pub mod formula_codec;
+pub use rspreadsheet_calc::formula_codec;
 mod goal_seek;
 mod rules;
 mod smart_data;
@@ -50,10 +51,10 @@ use rspreadsheet_locale::{
 };
 use rspreadsheet_model::{
     CellCoord, CellError, CellStyle, CellValue, ColId, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, FormulaId,
-    RowId, SheetId, SheetStore, SheetVisibility, StringInterner, VisualRect, Workbook,
+    RowId, SheetId, SheetStore, SheetVisibility, VisualRect, Workbook,
 };
 use rspreadsheet_xlsx::{
-    DeferredFormula, ExternalLinkCache, FormulaExport, FormulaExportSource, LoadOptions,
+    DeferredFormula, FormulaExport, FormulaExportSource, LoadOptions,
     SpreadsheetFileFormat, UnsupportedContentReport, XlsxLoadPhase, XlsxStreamLoader,
     clear_unsupported_content, copy_preserved_sheet_protection, detect_format_magic,
     extract_external_link_count, extract_unsupported_content, extract_xf0_style,
@@ -169,33 +170,6 @@ pub(crate) struct VerbatimFormulaRecord {
     /// moved copy/paste where internal references inside this unparseable formula could not be
     /// shifted reliably.
     pub unshifted: bool,
-}
-
-/// Read-only `SheetReferenceResolver` backed by parsed `xl/externalLinks/externalLink*.xml` caches.
-struct CachedExternalResolver(ExternalLinkCache);
-
-impl SheetReferenceResolver for CachedExternalResolver {
-    fn resolve_sheet<'a>(&'a self, name: &str) -> Option<(&'a SheetStore, &'a StringInterner)> {
-        self.0.resolve_sheet(name)
-    }
-
-    fn has_cached_cell(&self, name: &str, visual_row: u32, visual_col: u32) -> bool {
-        self.0.has_cached_cell(name, visual_row, visual_col)
-    }
-
-    fn has_cached_range(
-        &self,
-        name: &str,
-        rect: VisualRect,
-        whole_cols: bool,
-        whole_rows: bool,
-    ) -> bool {
-        self.0.has_cached_range(name, rect, whole_cols, whole_rows)
-    }
-
-    fn resolve_external_defined_name(&self, book_or_sheet: &str, name: &str) -> Option<String> {
-        self.0.resolve_external_defined_name(book_or_sheet, name)
-    }
 }
 
 struct CalcFormulaExportAdapter<'a> {
@@ -969,12 +943,13 @@ impl WorkbookEngine {
         self.external_link_count
     }
 
-    /// Returns the number of formula cells currently flagged as stale because their external
-    /// workbook cache entry was missing from `xl/externalLinks/externalLink*.xml`.
+    /// Returns the number of formula cells currently flagged as showing outdated/stale cached values
+    /// (missing external workbook cache entries, unparseable/verbatim formulas, or downstream formulas
+    /// depending on them).
     #[must_use]
     pub fn stale_external_formula_count(&self) -> u32 {
         self.calc
-            .stale_external_cell_count()
+            .stale_cached_cell_count()
             .min(u32::MAX as usize) as u32
     }
 
@@ -1990,7 +1965,7 @@ impl WorkbookEngine {
             if ext_cache.is_empty() {
                 None
             } else {
-                Some(Arc::new(CachedExternalResolver(ext_cache)))
+                Some(Arc::new(ext_cache))
             };
         let mut calc = CalcGraph::with_culture(culture);
         calc.set_sheet_resolver(external_link_resolver.clone());
@@ -2181,6 +2156,7 @@ impl WorkbookEngine {
             if let Some(sheet) = wb.sheet_mut(coord.sheet) {
                 sheet.set_formula(coord.row, coord.col, Some(vrec.fid));
             }
+            calc.set_opaque_cached_cell(coord, true);
         }
         for sheet in &mut wb.sheets {
             let r = sheet.rows.len().max(MIN_VIEWPORT_GRID_ROWS);
@@ -2267,6 +2243,7 @@ impl WorkbookEngine {
         let encoder = FrameEncoder::with_palette(palette);
         // Saved results stay until a row is hidden or shown.
         let _ = calc.take_hidden_row_readers(&wb);
+        calc.refresh_stale_downstream_cells(&wb);
         let spatials = wb.sheets.iter().map(ViewportSpatialIndex::from_sheet).collect();
         let spatial_stamps = Self::capture_spatial_stamps(&wb);
         let formula_axis_stamps = Self::capture_formula_axis_stamps(&wb);
@@ -3406,6 +3383,8 @@ impl WorkbookEngine {
                 unshifted,
             },
         );
+        self.calc.set_opaque_cached_cell(coord, true);
+        self.calc.refresh_stale_downstream_cells(&self.wb);
         if unshifted {
             self.unshifted_warning_dismissed = false;
         }
@@ -3415,6 +3394,8 @@ impl WorkbookEngine {
     fn remove_verbatim_formula_entry(&mut self, coord: CellCoord) -> bool {
         if let Some(vrec) = self.verbatim_formulas.remove(&coord) {
             self.verbatim_fid_to_coord.remove(&vrec.fid);
+            self.calc.set_opaque_cached_cell(coord, false);
+            self.calc.refresh_stale_downstream_cells(&self.wb);
             if let Some(store) = self.wb.sheet_mut(coord.sheet) {
                 if store.get_formula(coord.row, coord.col) == Some(vrec.fid) {
                     store.set_formula(coord.row, coord.col, None);
@@ -3689,7 +3670,7 @@ impl WorkbookEngine {
         self.external_link_resolver = if ext_cache.is_empty() {
             None
         } else {
-            Some(Arc::new(CachedExternalResolver(ext_cache)))
+            Some(Arc::new(ext_cache))
         };
         self.calc
             .set_sheet_resolver(self.external_link_resolver.clone());

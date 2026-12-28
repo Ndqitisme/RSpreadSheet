@@ -50,6 +50,30 @@ pub struct ExternalCachedBook {
     pub sheet_scoped_names: HashMap<(String, String), String>,
 }
 
+impl rspreadsheet_model::SheetReferenceResolver for ExternalLinkCache {
+    fn resolve_sheet<'a>(&'a self, name: &str) -> Option<(&'a SheetStore, &'a StringInterner)> {
+        ExternalLinkCache::resolve_sheet(self, name)
+    }
+
+    fn has_cached_cell(&self, name: &str, visual_row: u32, visual_col: u32) -> bool {
+        ExternalLinkCache::has_cached_cell(self, name, visual_row, visual_col)
+    }
+
+    fn has_cached_range(
+        &self,
+        name: &str,
+        rect: VisualRect,
+        whole_cols: bool,
+        whole_rows: bool,
+    ) -> bool {
+        ExternalLinkCache::has_cached_range(self, name, rect, whole_cols, whole_rows)
+    }
+
+    fn resolve_external_defined_name(&self, book_or_sheet: &str, name: &str) -> Option<String> {
+        ExternalLinkCache::resolve_external_defined_name(self, book_or_sheet, name)
+    }
+}
+
 /// Read-only cache of all `xl/externalLinks/externalLink*.xml` parts in a workbook.
 #[derive(Clone, Debug, Default)]
 pub struct ExternalLinkCache {
@@ -240,6 +264,8 @@ pub fn parse_external_link_cache(wb: &Workbook) -> ExternalLinkCache {
         return cache;
     };
 
+    let mut total_axis_slots: u64 = 0;
+    let max_axis_slots = crate::DEFAULT_MAX_TOTAL_AXIS_SLOTS;
     for (idx0, rid) in rids.iter().enumerate() {
         let book_idx = (idx0 as u32).saturating_add(1);
         let Some(rel) = rels.iter().find(|r| r.id == *rid) else {
@@ -250,13 +276,113 @@ pub fn parse_external_link_cache(wb: &Workbook) -> ExternalLinkCache {
         else {
             continue;
         };
-        if let Some(book) = parse_single_external_link_xml(book_idx, xml_bytes, &mut cache.strings)
-        {
+        if let Some(book) = parse_single_external_link_xml(
+            book_idx,
+            xml_bytes,
+            &mut cache.strings,
+            &mut total_axis_slots,
+            max_axis_slots,
+        ) {
             cache.books.insert(book_idx, book);
         }
     }
 
     cache
+}
+
+/// Validates that cached external-link worksheet cell coordinates stored in `wb.unknown_parts`
+/// do not push total workbook + external-cache axis allocations past `max_total_axis_slots`.
+pub(crate) fn validate_external_link_axis_budget(
+    wb: &Workbook,
+    max_total_axis_slots: u64,
+) -> Result<(), crate::IoError> {
+    let rids = extract_external_ref_rids(wb);
+    if rids.is_empty() {
+        return Ok(());
+    }
+    let rels_bytes = if !wb.unknown_parts.preserved_workbook_rels.is_empty() {
+        Some(wb.unknown_parts.preserved_workbook_rels.as_slice())
+    } else {
+        find_raw_entry_ci(
+            &wb.unknown_parts.raw_zip_entries,
+            "xl/_rels/workbook.xml.rels",
+        )
+    };
+    let Some(rels_bytes) = rels_bytes else {
+        return Ok(());
+    };
+    let Ok(rels) = parse_rels_xml(rels_bytes) else {
+        return Ok(());
+    };
+
+    let mut total_slots: u64 = wb
+        .sheets
+        .iter()
+        .map(|s| u64::from(s.rows.len()).saturating_add(u64::from(s.cols.len())))
+        .fold(0u64, u64::saturating_add);
+
+    for rid in &rids {
+        let Some(rel) = rels.iter().find(|r| r.id == *rid) else {
+            continue;
+        };
+        let target_path = resolve_opc_target("xl", &rel.target);
+        let Some(xml_bytes) = find_raw_entry_ci(&wb.unknown_parts.raw_zip_entries, &target_path)
+        else {
+            continue;
+        };
+        let mut sheet_dims: HashMap<usize, (u32, u32)> = HashMap::new();
+        let mut reader = Reader::from_reader(xml_bytes);
+        reader.config_mut().trim_text(false);
+        let mut buf = Vec::new();
+        let mut active_sheet_idx: Option<usize> = None;
+        loop {
+            buf.clear();
+            match reader.read_event_into(&mut buf) {
+                Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
+                    let local = e.local_name();
+                    match local.as_ref() {
+                        "sheetData" => {
+                            active_sheet_idx = attr_local(e, "sheetId")
+                                .ok()
+                                .flatten()
+                                .and_then(|s| s.trim().parse::<usize>().ok());
+                        }
+                        "cell" | "c" => {
+                            if let Some(s_idx) = active_sheet_idx {
+                                if let Some((vr, vc, _, _)) = attr_local(e, "r")
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|r| parse_a1_cell(r.trim()))
+                                {
+                                    let entry = sheet_dims.entry(s_idx).or_insert((0, 0));
+                                    let next_rows = entry.0.max(vr.saturating_add(1));
+                                    let next_cols = entry.1.max(vc.saturating_add(1));
+                                    let added = u64::from(next_rows - entry.0)
+                                        .saturating_add(u64::from(next_cols - entry.1));
+                                    if added > 0 {
+                                        total_slots = total_slots.saturating_add(added);
+                                        if total_slots > max_total_axis_slots {
+                                            return Err(crate::IoError::Model(format!(
+                                                "workbook axis allocation budget exceeded ({total_slots} slots requested including external links, limit {max_total_axis_slots})"
+                                            )));
+                                        }
+                                        *entry = (next_rows, next_cols);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(Event::End(ref e)) if e.local_name().as_ref() == "sheetData" => {
+                    active_sheet_idx = None;
+                }
+                Ok(Event::Eof) | Err(_) => break,
+                _ => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 fn format_scoped_external_sheet_prefix(book_idx: u32, sheet_name: &str) -> String {
@@ -387,6 +513,8 @@ fn parse_single_external_link_xml(
     book_idx: u32,
     bytes: &[u8],
     strings: &mut StringInterner,
+    total_axis_slots: &mut u64,
+    max_axis_slots: u64,
 ) -> Option<ExternalCachedBook> {
     let mut reader = Reader::from_reader(bytes);
     reader.config_mut().trim_text(false);
@@ -453,7 +581,15 @@ fn parse_single_external_link_xml(
                                 &text,
                                 strings,
                             );
-                            insert_cached_cell(&mut book, s_idx, vr, vc, val);
+                            insert_cached_cell(
+                                &mut book,
+                                s_idx,
+                                vr,
+                                vc,
+                                val,
+                                total_axis_slots,
+                                max_axis_slots,
+                            );
                             active_cell_had_value = true;
                         }
                     }
@@ -497,7 +633,15 @@ fn parse_single_external_link_xml(
                                 }
                                 _ => CellValue::Empty,
                             };
-                            insert_cached_cell(&mut book, s_idx, vr, vc, val);
+                            insert_cached_cell(
+                                &mut book,
+                                s_idx,
+                                vr,
+                                vc,
+                                val,
+                                total_axis_slots,
+                                max_axis_slots,
+                            );
                         }
                     }
                     "v" if active_sheet_idx.is_some() && active_cell_pos.is_some() => {
@@ -507,7 +651,15 @@ fn parse_single_external_link_xml(
                                 "",
                                 strings,
                             );
-                            insert_cached_cell(&mut book, s_idx, vr, vc, val);
+                            insert_cached_cell(
+                                &mut book,
+                                s_idx,
+                                vr,
+                                vc,
+                                val,
+                                total_axis_slots,
+                                max_axis_slots,
+                            );
                             active_cell_had_value = true;
                         }
                     }
@@ -535,7 +687,15 @@ fn parse_single_external_link_xml(
                                     ),
                                     _ => CellValue::Empty,
                                 };
-                                insert_cached_cell(&mut book, s_idx, vr, vc, val);
+                                insert_cached_cell(
+                                    &mut book,
+                                    s_idx,
+                                    vr,
+                                    vc,
+                                    val,
+                                    total_axis_slots,
+                                    max_axis_slots,
+                                );
                             }
                         }
                         active_cell_pos = None;
@@ -613,6 +773,8 @@ fn insert_cached_cell(
     vr: u32,
     vc: u32,
     val: CellValue,
+    total_axis_slots: &mut u64,
+    max_axis_slots: u64,
 ) {
     let Some(sheet_name) = book.sheet_names.get(sheet_idx).cloned() else {
         return;
@@ -626,6 +788,19 @@ fn insert_cached_cell(
             present_cells: HashSet::new(),
         }
     });
+    let cur_rows = entry.store.rows.len();
+    let cur_cols = entry.store.cols.len();
+    let target_rows = cur_rows.max(vr.saturating_add(1));
+    let target_cols = cur_cols.max(vc.saturating_add(1));
+    let added =
+        u64::from(target_rows - cur_rows).saturating_add(u64::from(target_cols - cur_cols));
+    if added > 0 {
+        let projected = total_axis_slots.saturating_add(added);
+        if projected > max_axis_slots {
+            return;
+        }
+        *total_axis_slots = projected;
+    }
     if let Ok((rid, cid)) = entry.store.ensure_cell_ids(vr, vc) {
         entry.store.set_value(rid, cid, val);
         entry.present_cells.insert((vr, vc));

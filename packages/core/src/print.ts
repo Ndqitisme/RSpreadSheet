@@ -15,6 +15,7 @@
 import { LIGHT_CANVAS_TOKENS, argbToHex, cssColorToArgb, relativeLuminance } from '@rspreadsheet/theme';
 import type { CellRange } from '@rspreadsheet/plugin-sdk';
 import { colIndexToLetters, normalizeRange } from './clipboard.js';
+import { escapeHtml } from './html-escape.js';
 import type {
   MediaAsset,
   PrintCellSnapshot,
@@ -417,15 +418,6 @@ export interface GeneratePrintHtmlOptions {
   readonly printDateText?: string;
   /** Locale used for `<html lang="...">` and fallback default page footer when `footerTemplate` is omitted. */
   readonly locale?: string;
-}
-
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
 }
 
 function expandHeaderFooterTokens(

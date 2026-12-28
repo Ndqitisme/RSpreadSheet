@@ -43,7 +43,8 @@ const xlsxBytes = await backend.saveXlsx();
   - `compact-toolbar`: present or absent
   - `hide-app-actions`: present or absent (hides Open, Save, Print, LAN Share, and Theme toolbar actions for host shells)
   - `flat`: present or absent (removes outer border, border-radius, and shadow for full-bleed embeds)
-- **Events:** `rs-cell-change`, `rs-selection-change`, `rs-sheet-change`, `rs-hyperlink-open`, `rs-print-request`, `rs-export`, `rs-error`.
+- **Events:** `rs-cell-change`, `rs-selection-change`, `rs-sheet-change`, `rs-hyperlink-open`, `rs-print-request`, `rs-save-warning`, `rs-paste-notice`, `rs-view-change`, `rs-export`, `rs-error`.
+- **Imperative helpers:** `getUnsupportedContent()`, `clearUnsupportedContent()`, `resizeViewport()`, `openPrintPreview()`, `setAnimationsPaused(paused)`.
 
 ## Subpath Exports
 

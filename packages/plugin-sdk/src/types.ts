@@ -415,6 +415,12 @@ export interface SyncErrorPayload {
   readonly code: number | string;
   readonly message: string;
   readonly retryable: boolean;
+  readonly clientProtocolVersion?: number;
+  readonly serverProtocolVersion?: number;
+  readonly upgradeTarget?: 'client' | 'server' | 'unknown';
+  readonly rejectedSeq?: number;
+  readonly rejectedCount?: number;
+  readonly localChangeUnsynced?: boolean;
 }
 
 export interface SyncAdapterCallbacks {
@@ -424,6 +430,7 @@ export interface SyncAdapterCallbacks {
     readonly colorSlot: number;
     readonly missingDelta?: Uint8Array;
     readonly activePeers: readonly SyncPeerPresence[];
+    readonly roomTimezoneOffsetMinutes?: number;
   }): void;
   onDelta?(envelope: SyncDeltaEnvelope): void;
   onPresence?(peers: readonly SyncPeerPresence[]): void;
@@ -453,6 +460,12 @@ export interface SyncAdapterSession {
   subscribe(callbacks: SyncAdapterCallbacks): () => void;
   /** Tells the session what the workbook holds, so that a reconnect only asks for what is missing. */
   updateLocalStateVector?(stateVector: Uint8Array): void;
+  /** Returns the number of local edits quarantined after server rejection. */
+  getRejectedCount?(): Promise<number>;
+  /** Re-queues quarantined rejected edits for retry and returns how many were queued. */
+  requeueRejectedDeltas?(seqs?: readonly number[]): Promise<number>;
+  /** Explicitly discards quarantined rejected edits and returns how many were removed. */
+  discardRejectedDeltas?(seqs?: readonly number[]): Promise<number>;
   dispose?(): void | Promise<void>;
 }
 

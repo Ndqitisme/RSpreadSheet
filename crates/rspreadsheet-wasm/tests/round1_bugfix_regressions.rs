@@ -1055,56 +1055,60 @@ fn regression_62_1_reconcile_preserves_formula_when_cse_flag_toggles_same_src() 
     // 2. Two-peer sync: Peer 1 & Peer 2 start synced with the CSE workbook -> Peer 1 re-enters
     //    `=SUM(A1:A3*B1:B3)` (non-CSE, same `collab_src`) -> Peer 2 imports delta -> Peer 2 keeps
     //    the formula (as non-CSE), and when Peer 1 undoes & syncs, Peer 2 restores `t="array"`!
-    let mut p1 = WorkbookEngine::load_bytes_native(&input, true).unwrap();
-    let init_delta = p1.collab_export_delta_native(&[]).unwrap();
-    let mut p2 = WorkbookEngine::join_room_native("en-US", 8_102, &init_delta, NOW + 1.0).unwrap();
-    assert_eq!(
-        p2.get_cell_formula(0, 0, 2).as_deref(),
-        Some("=SUM(A1:A3*B1:B3)")
-    );
+    #[cfg(feature = "collab")]
+    {
+        let mut p1 = WorkbookEngine::load_bytes_native(&input, true).unwrap();
+        let init_delta = p1.collab_export_delta_native(&[]).unwrap();
+        let mut p2 = WorkbookEngine::join_room_native("en-US", 8_102, &init_delta, NOW + 1.0).unwrap();
+        assert_eq!(
+            p2.get_cell_formula(0, 0, 2).as_deref(),
+            Some("=SUM(A1:A3*B1:B3)")
+        );
 
-    let p2_sv_before = p2.collab_state_vector();
-    p1.set_cell_input_native(0, 0, 2, "=SUM(A1:A3*B1:B3)", NOW + 20.0)
-        .unwrap();
-    let delta_non_cse = p1.collab_export_delta_native(&p2_sv_before).unwrap();
-    p2.collab_import_delta_native(&delta_non_cse, NOW + 25.0)
-        .unwrap();
+        let p2_sv_before = p2.collab_state_vector();
+        p1.set_cell_input_native(0, 0, 2, "=SUM(A1:A3*B1:B3)", NOW + 20.0)
+            .unwrap();
+        let delta_non_cse = p1.collab_export_delta_native(&p2_sv_before).unwrap();
+        p2.collab_import_delta_native(&delta_non_cse, NOW + 25.0)
+            .unwrap();
 
-    assert_eq!(
-        p2.get_cell_formula(0, 0, 2).as_deref(),
-        Some("=SUM(A1:A3*B1:B3)"),
-        "peer 2 must not lose formula when remote op clears is_cse_array on same collab_src"
-    );
-    let saved_p2_plain = p2.save_xlsx_native().unwrap();
-    let zip_p2_plain = OpcArchive::read(&saved_p2_plain).unwrap();
-    let sh_p2_plain =
-        std::str::from_utf8(zip_p2_plain.get("xl/worksheets/sheet1.xml").unwrap()).unwrap();
-    assert!(
-        sh_p2_plain.contains("<f>SUM(A1:A3*B1:B3)</f>"),
-        "peer 2 must export non-CSE <f> formula after remote re-entry: {sh_p2_plain}"
-    );
+        assert_eq!(
+            p2.get_cell_formula(0, 0, 2).as_deref(),
+            Some("=SUM(A1:A3*B1:B3)"),
+            "peer 2 must not lose formula when remote op clears is_cse_array on same collab_src"
+        );
+        let saved_p2_plain = p2.save_xlsx_native().unwrap();
+        let zip_p2_plain = OpcArchive::read(&saved_p2_plain).unwrap();
+        let sh_p2_plain =
+            std::str::from_utf8(zip_p2_plain.get("xl/worksheets/sheet1.xml").unwrap()).unwrap();
+        assert!(
+            sh_p2_plain.contains("<f>SUM(A1:A3*B1:B3)</f>"),
+            "peer 2 must export non-CSE <f> formula after remote re-entry: {sh_p2_plain}"
+        );
 
-    let p2_sv_mid = p2.collab_state_vector();
-    assert!(p1.undo(NOW + 30.0));
-    let delta_undo = p1.collab_export_delta_native(&p2_sv_mid).unwrap();
-    p2.collab_import_delta_native(&delta_undo, NOW + 35.0)
-        .unwrap();
-    assert_eq!(
-        p2.get_cell_formula(0, 0, 2).as_deref(),
-        Some("=SUM(A1:A3*B1:B3)")
-    );
-    let saved_p2_cse = p2.save_xlsx_native().unwrap();
-    let zip_p2_cse = OpcArchive::read(&saved_p2_cse).unwrap();
-    let sh_p2_cse =
-        std::str::from_utf8(zip_p2_cse.get("xl/worksheets/sheet1.xml").unwrap()).unwrap();
-    assert!(
-        sh_p2_cse.contains(r#"<f t="array" ref="C1">SUM(A1:A3*B1:B3)</f>"#),
-        "peer 2 must restore CSE <f t=\"array\" ref=\"C1\"> after remote undo: {sh_p2_cse}"
-    );
+        let p2_sv_mid = p2.collab_state_vector();
+        assert!(p1.undo(NOW + 30.0));
+        let delta_undo = p1.collab_export_delta_native(&p2_sv_mid).unwrap();
+        p2.collab_import_delta_native(&delta_undo, NOW + 35.0)
+            .unwrap();
+        assert_eq!(
+            p2.get_cell_formula(0, 0, 2).as_deref(),
+            Some("=SUM(A1:A3*B1:B3)")
+        );
+        let saved_p2_cse = p2.save_xlsx_native().unwrap();
+        let zip_p2_cse = OpcArchive::read(&saved_p2_cse).unwrap();
+        let sh_p2_cse =
+            std::str::from_utf8(zip_p2_cse.get("xl/worksheets/sheet1.xml").unwrap()).unwrap();
+        assert!(
+            sh_p2_cse.contains(r#"<f t="array" ref="C1">SUM(A1:A3*B1:B3)</f>"#),
+            "peer 2 must restore CSE <f t=\"array\" ref=\"C1\"> after remote undo: {sh_p2_cse}"
+        );
+    }
 }
 
 /// #62 #4: `duplicate_sheet` in collab mode must keep `is_cse_array` on CSE formulas whose sheet
 /// references are rewritten by `follow_sheet_copy` (both locally and across 2-peer sync).
+#[cfg(feature = "collab")]
 #[test]
 fn regression_62_4_duplicate_sheet_collab_preserves_cse_array_with_self_sheet_ref() {
     let sheet = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>

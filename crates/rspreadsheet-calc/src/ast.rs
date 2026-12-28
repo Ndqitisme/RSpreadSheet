@@ -7,47 +7,16 @@ use std::sync::Arc;
 
 use rspreadsheet_locale::{NumberCulture, round_15_significant};
 use rspreadsheet_model::{
-    AxisIndex, CellError, CellValue, ColId, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, RowId, SheetId,
-    SheetStore, StableAxisId, StringInterner, VisualRect, Workbook, col_index_to_letters,
+    AxisIndex, CellCoord, CellError, CellValue, ColId, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, RowId,
+    SheetId, SheetStore, StableAxisId, TableDef, VisualRect, Workbook, col_index_to_letters,
     excel_names_eq_ignore_case, format_a1, quote_sheet_name,
 };
+pub use rspreadsheet_model::SheetReferenceResolver;
 
 use crate::functions::is_known_builtin;
 use crate::xlfn::{
     is_dynamic_array_function_name, is_volatile_function_name, openxml_function_prefix,
 };
-
-/// Resolves external or cross-workbook sheet names during formula evaluation
-/// (inheriting ReoGrid `NOTICE.md` 2026-10-21: missing sheets evaluate to `#REF!`,
-/// never silently falling back to the formula's own worksheet).
-pub trait SheetReferenceResolver: Send + Sync {
-    /// Looks up an external worksheet and its workbook string interner by unquoted sheet name.
-    fn resolve_sheet<'a>(&'a self, name: &str) -> Option<(&'a SheetStore, &'a StringInterner)>;
-
-    /// Returns `true` when `(visual_row, visual_col)` is explicitly present in cached external
-    /// sheet data. Defaults to `true` for live in-memory external workbooks; read-only
-    /// `xl/externalLinks/` caches return `false` for cells omitted from `<sheetData>`.
-    fn has_cached_cell(&self, _name: &str, _visual_row: u32, _visual_col: u32) -> bool {
-        true
-    }
-
-    /// Returns `true` when cached external sheet data exists and covers `rect`.
-    fn has_cached_range(
-        &self,
-        name: &str,
-        _rect: VisualRect,
-        _whole_cols: bool,
-        _whole_rows: bool,
-    ) -> bool {
-        self.resolve_sheet(name).is_some()
-    }
-
-    /// Resolves an external workbook defined name (e.g. `[1]!GlobalRate` or `[1]Sheet1!Rate`) to
-    /// its formula text scoped to that external workbook index.
-    fn resolve_external_defined_name(&self, _book_or_sheet: &str, _name: &str) -> Option<String> {
-        None
-    }
-}
 
 /// Parses a leading `[n]` numeric external workbook index from an unquoted `BoundSheet::External`
 /// string (e.g. `"[1]Sheet1"` -> `Some(1)`, `"[9]Sheet1"` -> `Some(9)`, `"[0]Sheet1"` -> `Some(0)`,
@@ -872,8 +841,6 @@ impl<Id> Hash for AxisSpanWitness<Id> {
 impl<Id: StableAxisId> AxisSpanWitness<Id> {
     /// Legacy window constant preserved for API compatibility.
     pub const CAP: usize = 2048;
-    /// Legacy span constant preserved for API compatibility.
-    pub const FULL_SPAN_CAP: usize = 4096;
 
     /// Captures all materialized `StableId`s across `[idx1.min(idx2) ..= idx1.max(idx2)]`.
     pub fn capture(axis: Option<&AxisIndex<Id>>, idx1: u32, idx2: u32) -> Self {
@@ -1377,6 +1344,42 @@ pub enum TrimRefMode {
     Both,
 }
 
+/// Bitmask of OpenXML structured-reference item specifiers (`#All`, `#Headers`, `#Data`, `#Totals`, `#This Row`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct StructuredItemSpec(pub u8);
+
+impl StructuredItemSpec {
+    /// Implicit `#Data` (e.g., `Bang1[Gia]` or `Bang1[]`).
+    pub const NONE: Self = Self(0);
+    /// `#All` (headers + data + totals).
+    pub const ALL: Self = Self(0x01);
+    /// `#Headers`.
+    pub const HEADERS: Self = Self(0x02);
+    /// `#Data` (explicit `[#Data]`).
+    pub const DATA: Self = Self(0x04);
+    /// `#Totals`.
+    pub const TOTALS: Self = Self(0x08);
+    /// `#This Row` / `@`.
+    pub const THIS_ROW: Self = Self(0x10);
+    /// Style bit combined with [`Self::THIS_ROW`] when parsed from `[#This Row]` instead of `@`.
+    pub const EXPLICIT_THIS_ROW: Self = Self(0x20);
+
+    #[inline]
+    pub const fn contains(self, flag: Self) -> bool {
+        (self.0 & flag.0) == flag.0
+    }
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[inline]
+    pub const fn semantic_bits(self) -> u8 {
+        self.0 & 0x1F
+    }
+}
+
 /// Stable-ID-anchored Excel Formula Abstract Syntax Tree.
 ///
 /// Implements iterative `Drop`, spine-iterative `Clone` and `PartialEq`, and heap-stack walkers
@@ -1414,6 +1417,25 @@ pub enum ExprAst {
     ExternalName {
         sheet: BoundSheet,
         name: Box<str>,
+    },
+    /// Structured Excel Table reference (`Bang1[Gia]`, `Bang1[[#This Row],[Gia]]`, `[@Gia]`, `Bang1[#Totals]`).
+    StructuredRef {
+        /// Target table name (`""` when unqualified inside the containing table, e.g. `[@Gia]`).
+        table_name: Box<str>,
+        /// Worksheet containing the bound table (if resolved at bind time).
+        table_sheet: Option<SheetId>,
+        /// Stable `TableDef::id` on `table_sheet` (if resolved at bind time).
+        table_id: Option<u32>,
+        /// Item specifier bitmask (`#All`, `#Headers`, `#Data`, `#Totals`, `#This Row` / `@`).
+        item_spec: StructuredItemSpec,
+        /// Start column name (unescaped) when a column or column range is referenced.
+        col_start_name: Option<Box<str>>,
+        /// Stable `ColId` of `col_start_name` if resolved at bind time.
+        col_start_id: Option<ColId>,
+        /// End column name (unescaped) for a multi-column span `[Col1]:[Col2]`.
+        col_end_name: Option<Box<str>>,
+        /// Stable `ColId` of `col_end_name` if resolved at bind time.
+        col_end_id: Option<ColId>,
     },
     /// Prefix/postfix unary operation (`+`, `-`, `%`, `@`).
     UnaryOp {
@@ -1549,6 +1571,25 @@ impl Clone for ExprAst {
                     Self::ExternalName { sheet, name } => vals.push(Self::ExternalName {
                         sheet: sheet.clone(),
                         name: name.clone(),
+                    }),
+                    Self::StructuredRef {
+                        table_name,
+                        table_sheet,
+                        table_id,
+                        item_spec,
+                        col_start_name,
+                        col_start_id,
+                        col_end_name,
+                        col_end_id,
+                    } => vals.push(Self::StructuredRef {
+                        table_name: table_name.clone(),
+                        table_sheet: *table_sheet,
+                        table_id: *table_id,
+                        item_spec: *item_spec,
+                        col_start_name: col_start_name.clone(),
+                        col_start_id: *col_start_id,
+                        col_end_name: col_end_name.clone(),
+                        col_end_id: *col_end_id,
                     }),
                     Self::UnaryOp { op, expr } => {
                         tasks.push(CloneTask::BuildUnary(*op));
@@ -1694,6 +1735,40 @@ impl PartialEq for ExprAst {
                     }
                 }
                 (
+                    Self::StructuredRef {
+                        table_name: tn1,
+                        table_sheet: ts1,
+                        table_id: ti1,
+                        item_spec: is1,
+                        col_start_name: csn1,
+                        col_start_id: csi1,
+                        col_end_name: cen1,
+                        col_end_id: cei1,
+                    },
+                    Self::StructuredRef {
+                        table_name: tn2,
+                        table_sheet: ts2,
+                        table_id: ti2,
+                        item_spec: is2,
+                        col_start_name: csn2,
+                        col_start_id: csi2,
+                        col_end_name: cen2,
+                        col_end_id: cei2,
+                    },
+                ) => {
+                    if tn1 != tn2
+                        || ts1 != ts2
+                        || ti1 != ti2
+                        || is1 != is2
+                        || csn1 != csn2
+                        || csi1 != csi2
+                        || cen1 != cen2
+                        || cei1 != cei2
+                    {
+                        return false;
+                    }
+                }
+                (
                     Self::UnaryOp { op: op1, expr: e1 },
                     Self::UnaryOp { op: op2, expr: e2 },
                 ) => {
@@ -1781,6 +1856,31 @@ pub struct FormulaExport {
 }
 
 impl ExprAst {
+    /// Returns `true` if any node in this AST is a structured Excel table reference (`Bang1[Gia]`, `[@Gia]`).
+    pub fn contains_structured_ref(&self) -> bool {
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            match node {
+                Self::StructuredRef { .. } => return true,
+                Self::UnaryOp { expr, .. } => stack.push(expr),
+                Self::BinaryOp { lhs, rhs, .. } => {
+                    stack.push(rhs);
+                    stack.push(lhs);
+                }
+                Self::FuncCall { func, args } => {
+                    if let BuiltinOrLambda::Callee(c) = func {
+                        stack.push(c);
+                    }
+                    for arg in args {
+                        stack.push(arg);
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// Returns `true` if any node in this AST references an external workbook (`[n]Sheet!A1`,
     /// `'[n]Sheet 1'!A1:B10`, `[1]!GlobalName`, `'C:\...\[Book.xlsx]Sheet1'!A1`).
     pub fn contains_external_workbook_ref(&self) -> bool {
@@ -1802,7 +1902,8 @@ impl ExprAst {
                 | Self::ArrayLiteral(_)
                 | Self::CellRef { .. }
                 | Self::RangeRef { .. }
-                | Self::NameRef(_) => {}
+                | Self::NameRef(_)
+                | Self::StructuredRef { .. } => {}
                 Self::UnaryOp { expr, .. } => stack.push(expr),
                 Self::BinaryOp { lhs, rhs, .. } => {
                     stack.push(rhs);
@@ -1884,7 +1985,8 @@ impl ExprAst {
                 | Self::CellRef { .. }
                 | Self::RangeRef { .. }
                 | Self::NameRef(_)
-                | Self::ExternalName { .. } => {}
+                | Self::ExternalName { .. }
+                | Self::StructuredRef { .. } => {}
                 Self::UnaryOp { expr, .. } => stack.push(expr),
                 Self::BinaryOp { lhs, rhs, .. } => {
                     stack.push(rhs);
@@ -1915,7 +2017,8 @@ impl ExprAst {
                 | Self::CellRef { .. }
                 | Self::RangeRef { .. }
                 | Self::NameRef(_)
-                | Self::ExternalName { .. } => {}
+                | Self::ExternalName { .. }
+                | Self::StructuredRef { .. } => {}
                 Self::UnaryOp { expr, .. } => stack.push(expr),
                 Self::BinaryOp { lhs, rhs, .. } => {
                     stack.push(rhs);
@@ -1958,7 +2061,7 @@ impl ExprAst {
                         return true;
                     }
                 }
-                Self::NameRef(_) => return true,
+                Self::NameRef(_) | Self::StructuredRef { .. } => return true,
                 Self::UnaryOp { expr, .. } => stack.push(expr),
                 Self::BinaryOp { lhs, rhs, .. } => {
                     stack.push(rhs);
@@ -2021,7 +2124,8 @@ impl ExprAst {
                 | Self::OmittedArg
                 | Self::RangeRef { .. }
                 | Self::NameRef(_)
-                | Self::ExternalName { .. } => {}
+                | Self::ExternalName { .. }
+                | Self::StructuredRef { .. } => {}
                 Self::UnaryOp { op, expr } => {
                     if *op != UnaryOp::ImplicitIntersection {
                         stack.push(expr);
@@ -2226,6 +2330,31 @@ fn fmt_step<'a>(
                 out.push_str(&prefix);
             }
             out.push_str(name);
+        }
+        ExprAst::StructuredRef {
+            table_name,
+            table_sheet,
+            table_id,
+            item_spec,
+            col_start_name,
+            col_start_id,
+            col_end_name,
+            col_end_id,
+        } => {
+            fmt_structured_ref(
+                wb,
+                owner_sheet,
+                openxml,
+                table_name,
+                *table_sheet,
+                *table_id,
+                *item_spec,
+                col_start_name.as_deref(),
+                *col_start_id,
+                col_end_name.as_deref(),
+                *col_end_id,
+                out,
+            );
         }
         ExprAst::UnaryOp { op, expr } => match op {
             UnaryOp::ImplicitIntersection => {
@@ -2694,4 +2823,555 @@ fn fmt_range_ref(
     out.push_str(&format_a1(top_r, left_c, top_abs, left_abs));
     out.push(':');
     out.push_str(&format_a1(bot_r, right_c, bot_abs, right_abs));
+}
+
+/// Resolves a [`TableDef`] to its current live `(VisualRect, effective_totals_row_count)` on `sheet`.
+/// Returns `None` if the header row (when `header_row_count > 0`) or all rows/columns were deleted.
+pub fn resolve_table_visual_rect(sheet: &SheetStore, table: &TableDef) -> Option<(VisualRect, u32)> {
+    let header_vr = if table.header_row_count > 0 {
+        Some(sheet.rows.index_of(table.range.start_row)?)
+    } else {
+        None
+    };
+
+    let (top_row, bottom_row) = match (
+        sheet.rows.index_of(table.range.start_row),
+        sheet.rows.index_of(table.range.end_row),
+    ) {
+        (Some(r1), Some(r2)) => (r1.min(r2), r1.max(r2)),
+        _ => {
+            let mut lo: Option<u32> = None;
+            let mut hi: Option<u32> = None;
+            for (vr, rid) in sheet.rows.iter() {
+                if rid.0 >= table.range.start_row.0 && rid.0 <= table.range.end_row.0 {
+                    lo = Some(lo.map_or(vr, |cur| cur.min(vr)));
+                    hi = Some(hi.map_or(vr, |cur| cur.max(vr)));
+                }
+            }
+            (lo?, hi?)
+        }
+    };
+    if let Some(h_vr) = header_vr {
+        if h_vr != top_row {
+            return None;
+        }
+    }
+
+    let totals_deleted =
+        table.totals_row_count > 0 && sheet.rows.index_of(table.range.end_row).is_none();
+    let effective_totals = if totals_deleted {
+        0
+    } else {
+        table.totals_row_count
+    };
+
+    let (left_col, right_col) = match (
+        sheet.cols.index_of(table.range.start_col),
+        sheet.cols.index_of(table.range.end_col),
+    ) {
+        (Some(c1), Some(c2)) => (c1.min(c2), c1.max(c2)),
+        _ => {
+            let mut lo: Option<u32> = None;
+            let mut hi: Option<u32> = None;
+            for col_def in &table.columns {
+                if let Some(vc) = sheet.cols.index_of(col_def.col) {
+                    lo = Some(lo.map_or(vc, |cur| cur.min(vc)));
+                    hi = Some(hi.map_or(vc, |cur| cur.max(vc)));
+                }
+            }
+            for (vc, cid) in sheet.cols.iter() {
+                if cid.0 >= table.range.start_col.0 && cid.0 <= table.range.end_col.0 {
+                    lo = Some(lo.map_or(vc, |cur| cur.min(vc)));
+                    hi = Some(hi.map_or(vc, |cur| cur.max(vc)));
+                }
+            }
+            (lo?, hi?)
+        }
+    };
+
+    Some((
+        VisualRect {
+            top_row,
+            left_col,
+            bottom_row,
+            right_col,
+        },
+        effective_totals,
+    ))
+}
+
+/// Extracts the live header text for a column at `(header_row, col_idx)` when `header_row_count > 0`.
+pub fn live_table_header_text(
+    wb: &Workbook,
+    sheet: &SheetStore,
+    header_row: u32,
+    col_idx: u32,
+) -> Option<String> {
+    match sheet.get_value_at(header_row, col_idx) {
+        CellValue::Text(sid) => {
+            let s = wb.strings.get(sid).trim();
+            if s.is_empty() {
+                None
+            } else {
+                Some(s.to_string())
+            }
+        }
+        CellValue::Number(n) if n.is_finite() => Some(format!("{}", round_15_significant(n))),
+        CellValue::Bool(b) => Some(if b { "TRUE" } else { "FALSE" }.to_string()),
+        _ => None,
+    }
+}
+
+/// Resolves the live unique name of a table column `col_id` (consistent across worksheet headers,
+/// `table*.xml`, and structured formula references).
+pub fn resolve_table_column_live_name(
+    wb: &Workbook,
+    sheet: &SheetStore,
+    table: &TableDef,
+    table_rect: VisualRect,
+    col_id: ColId,
+) -> Option<String> {
+    let vc = sheet.cols.index_of(col_id)?;
+    if vc < table_rect.left_col || vc > table_rect.right_col {
+        return None;
+    }
+    let resolved = rspreadsheet_model::resolve_table_column_names(
+        wb,
+        sheet,
+        table,
+        table_rect,
+        |n| format!("{}", round_15_significant(n)),
+    );
+    resolved
+        .into_iter()
+        .find(|&(_, cid, _)| cid == col_id)
+        .map(|(_, _, name)| name)
+}
+
+/// Finds a column's `(visual_col, ColId)` inside `table` by its canonical unique name
+/// (case-insensitive), falling back to stored `TableColumnDef::name` only when no live column
+/// matches.
+pub fn find_table_column_by_name(
+    wb: &Workbook,
+    sheet: &SheetStore,
+    table: &TableDef,
+    table_rect: VisualRect,
+    col_name: &str,
+) -> Option<(u32, ColId)> {
+    let resolved = rspreadsheet_model::resolve_table_column_names(
+        wb,
+        sheet,
+        table,
+        table_rect,
+        |n| format!("{}", round_15_significant(n)),
+    );
+    if let Some((vc, cid, _)) = resolved
+        .into_iter()
+        .find(|(_, _, name)| excel_names_eq_ignore_case(name, col_name))
+    {
+        return Some((vc, cid));
+    }
+    for col_def in &table.columns {
+        if excel_names_eq_ignore_case(&col_def.name, col_name) {
+            if let Some(vc) = sheet.cols.index_of(col_def.col) {
+                if vc >= table_rect.left_col && vc <= table_rect.right_col {
+                    return Some((vc, col_def.col));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Finds the target `(SheetStore, TableDef, VisualRect, effective_totals_row_count)` for a
+/// structured table reference.
+pub fn find_table_for_structured_ref<'a>(
+    wb: &'a Workbook,
+    owner_sheet: SheetId,
+    owner_vr_vc: Option<(u32, u32)>,
+    table_name: &str,
+    table_sheet: Option<SheetId>,
+    table_id: Option<u32>,
+) -> Option<(&'a SheetStore, &'a TableDef, VisualRect, u32)> {
+    if table_name.is_empty() {
+        let sh = wb.sheet(owner_sheet)?;
+        if let Some((vr, vc)) = owner_vr_vc {
+            for tbl in &sh.tables {
+                if let Some((rect, eff_tot)) = resolve_table_visual_rect(sh, tbl) {
+                    if rect.contains(vr, vc) {
+                        return Some((sh, tbl, rect, eff_tot));
+                    }
+                }
+            }
+            // An unqualified structured reference (`[@Col]` / `[Col]`) is only valid when the
+            // owning cell lies inside a table on this worksheet.
+            return None;
+        }
+        if let Some(tid) = table_id {
+            if let Some(tbl) = sh.tables.iter().find(|t| t.id == tid) {
+                let (rect, eff_tot) = resolve_table_visual_rect(sh, tbl)?;
+                return Some((sh, tbl, rect, eff_tot));
+            }
+            return None;
+        }
+        if sh.tables.len() == 1 {
+            let tbl = &sh.tables[0];
+            let (rect, eff_tot) = resolve_table_visual_rect(sh, tbl)?;
+            return Some((sh, tbl, rect, eff_tot));
+        }
+        return None;
+    }
+
+    if let (Some(sid), Some(tid)) = (table_sheet, table_id) {
+        if let Some(sh) = wb.sheet(sid) {
+            if let Some(tbl) = sh.tables.iter().find(|t| t.id == tid) {
+                let (rect, eff_tot) = resolve_table_visual_rect(sh, tbl)?;
+                return Some((sh, tbl, rect, eff_tot));
+            }
+        }
+    }
+
+    for sh in &wb.sheets {
+        for tbl in &sh.tables {
+            if excel_names_eq_ignore_case(&tbl.name, table_name)
+                || excel_names_eq_ignore_case(&tbl.display_name, table_name)
+            {
+                let (rect, eff_tot) = resolve_table_visual_rect(sh, tbl)?;
+                return Some((sh, tbl, rect, eff_tot));
+            }
+        }
+    }
+    None
+}
+
+/// Resolves an [`ExprAst::StructuredRef`] to `(target_sheet_id, VisualRect)` for evaluation or
+/// dependency registration.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_structured_ref_rect(
+    wb: &Workbook,
+    owner_coord: CellCoord,
+    table_name: &str,
+    table_sheet: Option<SheetId>,
+    table_id: Option<u32>,
+    item_spec: StructuredItemSpec,
+    col_start_name: Option<&str>,
+    col_start_id: Option<ColId>,
+    col_end_name: Option<&str>,
+    col_end_id: Option<ColId>,
+) -> Result<(SheetId, VisualRect), CellError> {
+    let owner_vr_vc = wb.sheet(owner_coord.sheet).and_then(|sh| {
+        Some((
+            sh.rows.index_of(owner_coord.row)?,
+            sh.cols.index_of(owner_coord.col)?,
+        ))
+    });
+    let Some((sheet, table, table_rect, eff_totals)) = find_table_for_structured_ref(
+        wb,
+        owner_coord.sheet,
+        owner_vr_vc,
+        table_name,
+        table_sheet,
+        table_id,
+    ) else {
+        if table_name.is_empty() && owner_vr_vc.is_some() {
+            let table_still_exists = table_id.is_some_and(|tid| {
+                wb.sheet(owner_coord.sheet)
+                    .is_some_and(|sh| sh.tables.iter().any(|t| t.id == tid))
+            });
+            if table_id.is_some() && !table_still_exists {
+                return Err(CellError::Ref);
+            }
+            return Err(CellError::Name);
+        }
+        return Err(if table_id.is_some() {
+            CellError::Ref
+        } else {
+            CellError::Name
+        });
+    };
+
+    let hdr_rows = table.header_row_count;
+    let tot_rows = eff_totals;
+    let data_top = table_rect.top_row.saturating_add(hdr_rows);
+    let data_bottom_excl = table_rect
+        .bottom_row
+        .saturating_add(1)
+        .saturating_sub(tot_rows);
+
+    let sem = item_spec.semantic_bits();
+    let (top_row, bottom_row) = if sem == StructuredItemSpec::NONE.0 || sem == StructuredItemSpec::DATA.0 {
+        if data_top >= data_bottom_excl {
+            return Err(CellError::Ref);
+        }
+        (data_top, data_bottom_excl - 1)
+    } else if sem == StructuredItemSpec::ALL.0 {
+        (table_rect.top_row, table_rect.bottom_row)
+    } else if sem == StructuredItemSpec::HEADERS.0 {
+        if hdr_rows == 0 {
+            return Err(CellError::Ref);
+        }
+        let h_end = table_rect
+            .top_row
+            .saturating_add(hdr_rows - 1)
+            .min(table_rect.bottom_row);
+        (table_rect.top_row, h_end)
+    } else if sem == StructuredItemSpec::TOTALS.0 {
+        if tot_rows == 0 {
+            return Err(CellError::Ref);
+        }
+        let t_start = table_rect
+            .bottom_row
+            .saturating_add(1)
+            .saturating_sub(tot_rows)
+            .max(table_rect.top_row);
+        (t_start, table_rect.bottom_row)
+    } else if sem == (StructuredItemSpec::HEADERS.0 | StructuredItemSpec::DATA.0) {
+        if data_bottom_excl <= table_rect.top_row {
+            return Err(CellError::Ref);
+        }
+        (table_rect.top_row, data_bottom_excl - 1)
+    } else if sem == (StructuredItemSpec::DATA.0 | StructuredItemSpec::TOTALS.0) {
+        if tot_rows == 0 {
+            return Err(CellError::Ref);
+        }
+        (data_top.min(table_rect.bottom_row), table_rect.bottom_row)
+    } else if sem == StructuredItemSpec::THIS_ROW.0 {
+        if owner_coord.sheet != sheet.id {
+            return Err(CellError::Value);
+        }
+        let Some((vr, _)) = owner_vr_vc else {
+            return Err(CellError::Value);
+        };
+        if vr < data_top || vr >= data_bottom_excl {
+            return Err(CellError::Value);
+        }
+        (vr, vr)
+    } else {
+        return Err(CellError::Ref);
+    };
+
+    let resolve_col = |cid_opt: Option<ColId>, cname_opt: Option<&str>| -> Result<u32, CellError> {
+        if let Some(cid) = cid_opt {
+            let vc = sheet.cols.index_of(cid).ok_or(CellError::Ref)?;
+            if vc < table_rect.left_col || vc > table_rect.right_col {
+                return Err(CellError::Ref);
+            }
+            return Ok(vc);
+        }
+        if let Some(cname) = cname_opt {
+            let (vc, _) = find_table_column_by_name(wb, sheet, table, table_rect, cname)
+                .ok_or(CellError::Ref)?;
+            return Ok(vc);
+        }
+        Err(CellError::Ref)
+    };
+
+    let (left_col, right_col) = match (
+        col_start_id.is_some() || col_start_name.is_some(),
+        col_end_id.is_some() || col_end_name.is_some(),
+    ) {
+        (false, false) => (table_rect.left_col, table_rect.right_col),
+        (true, false) => {
+            let c1 = resolve_col(col_start_id, col_start_name)?;
+            (c1, c1)
+        }
+        (true, true) => {
+            let c1 = resolve_col(col_start_id, col_start_name)?;
+            let c2 = resolve_col(col_end_id, col_end_name)?;
+            (c1.min(c2), c1.max(c2))
+        }
+        (false, true) => return Err(CellError::Ref),
+    };
+
+    Ok((
+        sheet.id,
+        VisualRect {
+            top_row,
+            left_col,
+            bottom_row,
+            right_col,
+        },
+    ))
+}
+
+fn escape_structured_ref_col_name(name: &str, out: &mut String) {
+    for ch in name.chars() {
+        if matches!(ch, '\'' | '[' | ']' | '#' | '@') {
+            out.push('\'');
+        }
+        out.push(ch);
+    }
+}
+
+fn needs_inner_brackets_after_at(name: &str) -> bool {
+    rspreadsheet_model::table_col_needs_inner_brackets_after_at(name)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fmt_structured_ref(
+    wb: &Workbook,
+    owner_sheet: SheetId,
+    openxml: bool,
+    table_name: &str,
+    table_sheet: Option<SheetId>,
+    table_id: Option<u32>,
+    item_spec: StructuredItemSpec,
+    col_start_name: Option<&str>,
+    col_start_id: Option<ColId>,
+    col_end_name: Option<&str>,
+    col_end_id: Option<ColId>,
+    out: &mut String,
+) {
+    let resolved_tbl =
+        find_table_for_structured_ref(wb, owner_sheet, None, table_name, table_sheet, table_id);
+
+    if table_id.is_some() && resolved_tbl.is_none() {
+        out.push_str("#REF!");
+        return;
+    }
+
+    let live_table_name: &str = if table_name.is_empty() {
+        ""
+    } else if let Some((_, tbl, _, _)) = resolved_tbl {
+        &tbl.name
+    } else {
+        table_name
+    };
+
+    let resolve_live_col_name = |cid_opt: Option<ColId>, fallback: Option<&str>| -> Option<String> {
+        if let Some(cid) = cid_opt {
+            if let Some((sh, tbl, rect, _)) = resolved_tbl {
+                return resolve_table_column_live_name(wb, sh, tbl, rect, cid);
+            }
+            return None;
+        }
+        fallback.map(str::to_string)
+    };
+
+    let c1_live = if col_start_id.is_some() || col_start_name.is_some() {
+        match resolve_live_col_name(col_start_id, col_start_name) {
+            Some(name) => Some(name),
+            None => {
+                out.push_str("#REF!");
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
+    let c2_live = if col_end_id.is_some() || col_end_name.is_some() {
+        match resolve_live_col_name(col_end_id, col_end_name) {
+            Some(name) => Some(name),
+            None => {
+                out.push_str("#REF!");
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
+    out.push_str(live_table_name);
+    let sem = item_spec.semantic_bits();
+
+    // Implicit #Data (no item specifier)
+    if sem == StructuredItemSpec::NONE.0 {
+        match (c1_live.as_deref(), c2_live.as_deref()) {
+            (None, None) => out.push_str("[]"),
+            (Some(c1), None) => {
+                out.push('[');
+                escape_structured_ref_col_name(c1, out);
+                out.push(']');
+            }
+            (Some(c1), Some(c2)) => {
+                out.push_str("[[");
+                escape_structured_ref_col_name(c1, out);
+                out.push_str("]:[");
+                escape_structured_ref_col_name(c2, out);
+                out.push_str("]]");
+            }
+            (None, Some(_)) => out.push_str("#REF!"),
+        }
+        return;
+    }
+
+    // Shorthand `@` syntax for `#This Row` is display-only in Excel; OpenXML `<f>` requires
+    // canonical `[#This Row]` / `[[#This Row],[Col]]` (Excel parses `@` inside `<f>` as `#REF!`).
+    if !openxml
+        && sem == StructuredItemSpec::THIS_ROW.0
+        && !item_spec.contains(StructuredItemSpec::EXPLICIT_THIS_ROW)
+    {
+        match (c1_live.as_deref(), c2_live.as_deref()) {
+            (None, None) => out.push_str("[@]"),
+            (Some(c1), None) => {
+                if needs_inner_brackets_after_at(c1) {
+                    out.push_str("[@[");
+                    escape_structured_ref_col_name(c1, out);
+                    out.push_str("]]");
+                } else {
+                    out.push_str("[@");
+                    out.push_str(c1);
+                    out.push(']');
+                }
+            }
+            (Some(c1), Some(c2)) => {
+                out.push_str("[@[");
+                escape_structured_ref_col_name(c1, out);
+                out.push_str("]:[");
+                escape_structured_ref_col_name(c2, out);
+                out.push_str("]]");
+            }
+            (None, Some(_)) => out.push_str("#REF!"),
+        }
+        return;
+    }
+
+    let mut tags: Vec<&'static str> = Vec::with_capacity(2);
+    if item_spec.contains(StructuredItemSpec::ALL) {
+        tags.push("#All");
+    }
+    if item_spec.contains(StructuredItemSpec::HEADERS) {
+        tags.push("#Headers");
+    }
+    if item_spec.contains(StructuredItemSpec::DATA) {
+        tags.push("#Data");
+    }
+    if item_spec.contains(StructuredItemSpec::TOTALS) {
+        tags.push("#Totals");
+    }
+    if item_spec.contains(StructuredItemSpec::THIS_ROW) {
+        tags.push("#This Row");
+    }
+
+    if tags.len() == 1 && c1_live.is_none() {
+        out.push('[');
+        out.push_str(tags[0]);
+        out.push(']');
+        return;
+    }
+
+    out.push('[');
+    for (idx, tag) in tags.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push('[');
+        out.push_str(tag);
+        out.push(']');
+    }
+    if let Some(c1) = c1_live.as_deref() {
+        if !tags.is_empty() {
+            out.push(',');
+        }
+        out.push('[');
+        escape_structured_ref_col_name(c1, out);
+        out.push(']');
+        if let Some(c2) = c2_live.as_deref() {
+            out.push_str(":[");
+            escape_structured_ref_col_name(c2, out);
+            out.push(']');
+        }
+    }
+    out.push(']');
 }

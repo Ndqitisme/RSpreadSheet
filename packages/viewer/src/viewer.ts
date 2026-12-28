@@ -26,6 +26,7 @@ import type {
   ViewerTheme,
 } from './types.js';
 import { getViewerStrings, resolveViewerLocale } from './i18n.js';
+import { resolveContainerElement } from './wasm-utils.js';
 import { CodedViewerError, normalizeViewerSource, sniffSpreadsheetBytes } from './sniff.js';
 import {
   initViewerWasm,
@@ -125,17 +126,7 @@ function ensureStylesInjected(container: HTMLElement): void {
 }
 
 function resolveContainer(container: string | HTMLElement): HTMLElement {
-  if (typeof container === 'string') {
-    const el = document.querySelector<HTMLElement>(container);
-    if (!el) {
-      throw new Error(`RSpreadsheetViewer: container "${container}" not found.`);
-    }
-    return el;
-  }
-  if (!container || typeof container.appendChild !== 'function') {
-    throw new Error('RSpreadsheetViewer: invalid container element.');
-  }
-  return container;
+  return resolveContainerElement(container, 'RSpreadsheetViewer');
 }
 
 function mapRustErrorCode(raw: string): ViewerErrorCode {
@@ -213,39 +204,40 @@ export function mount(
   };
 
   // DOM structure
-  const root = document.createElement('div');
+  const doc = host.ownerDocument ?? document;
+  const root = doc.createElement('div');
   root.className = 'rsv-root';
   root.dataset['theme'] = theme;
   root.tabIndex = 0;
 
-  const stage = document.createElement('div');
+  const stage = doc.createElement('div');
   stage.className = 'rsv-stage';
 
-  const canvas = document.createElement('canvas');
+  const canvas = doc.createElement('canvas');
   canvas.className = 'rsv-canvas';
   stage.appendChild(canvas);
 
   // Floating Find bar
-  const findBar = document.createElement('div');
+  const findBar = doc.createElement('div');
   findBar.className = 'rsv-find';
-  const findInput = document.createElement('input');
+  const findInput = doc.createElement('input');
   findInput.type = 'text';
   findInput.className = 'rsv-find-input';
-  const findCount = document.createElement('span');
+  const findCount = doc.createElement('span');
   findCount.className = 'rsv-find-count';
-  const findCaseBtn = document.createElement('button');
+  const findCaseBtn = doc.createElement('button');
   findCaseBtn.type = 'button';
   findCaseBtn.className = 'rsv-btn rsv-find-case';
   findCaseBtn.textContent = 'Aa';
-  const findPrevBtn = document.createElement('button');
+  const findPrevBtn = doc.createElement('button');
   findPrevBtn.type = 'button';
   findPrevBtn.className = 'rsv-btn';
   findPrevBtn.textContent = '▲';
-  const findNextBtn = document.createElement('button');
+  const findNextBtn = doc.createElement('button');
   findNextBtn.type = 'button';
   findNextBtn.className = 'rsv-btn';
   findNextBtn.textContent = '▼';
-  const findCloseBtn = document.createElement('button');
+  const findCloseBtn = doc.createElement('button');
   findCloseBtn.type = 'button';
   findCloseBtn.className = 'rsv-btn';
   findCloseBtn.textContent = '✕';
@@ -253,22 +245,22 @@ export function mount(
   stage.appendChild(findBar);
 
   // Right-click context menu (viewer-safe subset: Copy + Find)
-  const menu = document.createElement('div');
+  const menu = doc.createElement('div');
   menu.className = 'rsv-menu';
-  const menuCopyBtn = document.createElement('button');
+  const menuCopyBtn = doc.createElement('button');
   menuCopyBtn.type = 'button';
   menuCopyBtn.className = 'rsv-menu-item';
-  const menuCopyLabel = document.createElement('span');
-  const menuCopyKbd = document.createElement('span');
+  const menuCopyLabel = doc.createElement('span');
+  const menuCopyKbd = doc.createElement('span');
   menuCopyKbd.className = 'rsv-menu-kbd';
   menuCopyKbd.textContent = 'Ctrl+C';
   menuCopyBtn.append(menuCopyLabel, menuCopyKbd);
 
-  const menuFindBtn = document.createElement('button');
+  const menuFindBtn = doc.createElement('button');
   menuFindBtn.type = 'button';
   menuFindBtn.className = 'rsv-menu-item';
-  const menuFindLabel = document.createElement('span');
-  const menuFindKbd = document.createElement('span');
+  const menuFindLabel = doc.createElement('span');
+  const menuFindKbd = doc.createElement('span');
   menuFindKbd.className = 'rsv-menu-kbd';
   menuFindKbd.textContent = 'Ctrl+F';
   menuFindBtn.append(menuFindLabel, menuFindKbd);
@@ -276,36 +268,36 @@ export function mount(
   stage.appendChild(menu);
 
   // Loading / Error overlay
-  const overlay = document.createElement('div');
+  const overlay = doc.createElement('div');
   overlay.className = 'rsv-overlay';
-  const overlayCard = document.createElement('div');
+  const overlayCard = doc.createElement('div');
   overlayCard.className = 'rsv-card';
   overlay.appendChild(overlayCard);
   stage.appendChild(overlay);
 
   // Toast
-  const toastEl = document.createElement('div');
+  const toastEl = doc.createElement('div');
   toastEl.className = 'rsv-toast';
   stage.appendChild(toastEl);
 
   // Footer (Sheet Tabs + Find + Zoom)
-  const footer = document.createElement('div');
+  const footer = doc.createElement('div');
   footer.className = 'rsv-footer';
-  const tabsEl = document.createElement('div');
+  const tabsEl = doc.createElement('div');
   tabsEl.className = 'rsv-tabs';
-  const controls = document.createElement('div');
+  const controls = doc.createElement('div');
   controls.className = 'rsv-controls';
-  const findToggleBtn = document.createElement('button');
+  const findToggleBtn = doc.createElement('button');
   findToggleBtn.type = 'button';
   findToggleBtn.className = 'rsv-btn';
-  const zoomOutBtn = document.createElement('button');
+  const zoomOutBtn = doc.createElement('button');
   zoomOutBtn.type = 'button';
   zoomOutBtn.className = 'rsv-btn';
   zoomOutBtn.textContent = '−';
-  const zoomLabelBtn = document.createElement('button');
+  const zoomLabelBtn = doc.createElement('button');
   zoomLabelBtn.type = 'button';
   zoomLabelBtn.className = 'rsv-btn';
-  const zoomInBtn = document.createElement('button');
+  const zoomInBtn = doc.createElement('button');
   zoomInBtn.type = 'button';
   zoomInBtn.className = 'rsv-btn';
   zoomInBtn.textContent = '+';
@@ -349,6 +341,7 @@ export function mount(
     wasmUrl: options.wasmUrl,
     baseUrl: options.baseUrl,
     fetch: options.fetch,
+    pkgLoader: options.pkgLoader,
   });
   wasmInitPromise.catch(() => {
     // Handled cleanly when load() awaits wasmInitPromise
@@ -785,6 +778,7 @@ export function mount(
         wasmUrl: options.wasmUrl,
         baseUrl: options.baseUrl,
         fetch: options.fetch,
+        pkgLoader: options.pkgLoader,
       });
       binding = await wasmInitPromise;
     }
@@ -863,20 +857,24 @@ export function mount(
         }
       }
 
-      try {
-        syncViewerTimezone(ready.engine, true);
-        ready.engine.load_xlsx(xlsxBytes);
-      } catch (err) {
-        if (isWasmTrapError(err)) {
-          resetViewerWasmRuntime();
-          binding = null;
-          engine = null;
-          throw new CodedViewerError('WASM_TRAPPED', strings.errors.WASM_TRAPPED, err);
+      const loadBytesIntoViewer = (targetEngine: RawViewerEngine, bytes: Uint8Array): void => {
+        try {
+          syncViewerTimezone(targetEngine, true);
+          targetEngine.load_xlsx(bytes);
+        } catch (err) {
+          if (isWasmTrapError(err)) {
+            resetViewerWasmRuntime();
+            binding = null;
+            engine = null;
+            throw new CodedViewerError('WASM_TRAPPED', strings.errors.WASM_TRAPPED, err);
+          }
+          const msg = err instanceof Error ? err.message : String(err);
+          const code = mapRustErrorCode(msg);
+          throw new CodedViewerError(code, strings.errors[code], err);
         }
-        const msg = err instanceof Error ? err.message : String(err);
-        const code = mapRustErrorCode(msg);
-        throw new CodedViewerError(code, strings.errors[code], err);
-      }
+      };
+
+      loadBytesIntoViewer(ready.engine, xlsxBytes);
 
       // Lazy uncached-formula recalculation ONLY when `has_uncached_formulas()` is true!
       let recalculated = false;
@@ -897,8 +895,8 @@ export function mount(
           };
         }
         if (evaluated !== xlsxBytes) {
-          syncViewerTimezone(ready.engine, true);
-          ready.engine.load_xlsx(evaluated);
+          const activeReady = binding?.isStale?.() || !engine ? await ensureEngineReady() : ready;
+          loadBytesIntoViewer(activeReady.engine, evaluated);
           recalculated = true;
         }
       }
@@ -1120,9 +1118,19 @@ export function mount(
   });
 
   // Native `copy` event handler ensures Ctrl+C ALWAYS works even in strict HTTP iframes!
+  const isFindInputFocused = (ev?: Event): boolean => {
+    if (ev?.target === findInput) return true;
+    const rootNode = typeof root.getRootNode === 'function' ? root.getRootNode() : doc;
+    const active =
+      rootNode && 'activeElement' in rootNode
+        ? (rootNode as Document | ShadowRoot).activeElement
+        : doc.activeElement;
+    return active === findInput;
+  };
+
   listen(root, 'copy', (rawEv) => {
     const ev = rawEv as ClipboardEvent;
-    if (document.activeElement === findInput) return;
+    if (isFindInputFocused(ev)) return;
     const payload = getSelectionClipboardPayload();
     if (!payload || !ev.clipboardData) return;
     ev.preventDefault();
@@ -1150,7 +1158,7 @@ export function mount(
       }
       return;
     }
-    if (document.activeElement === findInput) return;
+    if (isFindInputFocused(ev)) return;
 
     if (mod && ev.key.toLowerCase() === 'c') {
       ev.preventDefault();
@@ -1241,7 +1249,7 @@ export function mount(
   listen(zoomOutBtn, 'click', () => setZoom(zoom - 0.1));
   listen(zoomInBtn, 'click', () => setZoom(zoom + 0.1));
   listen(zoomLabelBtn, 'click', () => setZoom(1));
-  listen(document, 'pointerdown', (rawEv) => {
+  listen(doc, 'pointerdown', (rawEv) => {
     if (!menu.contains(rawEv.target as Node | null)) closeMenu();
   });
 

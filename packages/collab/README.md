@@ -1,6 +1,6 @@
 # `@rspreadsheet/collab`
 
-Local-first LAN WebSocket collaboration client, `RSWS v1` binary frame codec, and IndexedDB/Memory offline operation store for **RSpreadsheet**.
+Local-first LAN WebSocket collaboration client, `RSWS v2` binary frame codec, and IndexedDB/Memory offline operation store for **RSpreadsheet**.
 
 Implements the `@rspreadsheet/plugin-sdk` `SyncAdapterSession` and `SyncAdapterPlugin` interfaces for connecting to `rspreadsheet-server`.
 
@@ -44,7 +44,7 @@ Or register as a `SyncAdapterPlugin` with `<r-spreadsheet>` / `<RSpreadsheet plu
 
 | Subpath | Contents |
 | --- | --- |
-| `@rspreadsheet/collab` | Full client, offline store, RSWS v1 protocol codec, and types |
+| `@rspreadsheet/collab` | Full client, offline store, RSWS v2 protocol codec, and types |
 | `@rspreadsheet/collab/client` | `LanCollabClient`, `createLanCollabPlugin`, `LAN_COLLAB_PROTOCOL_ID`, `LAN_COLLAB_PLUGIN_ID`, `MIN_PRESENCE_INTERVAL_MS`, `computeBackoffWithJitter` |
 | `@rspreadsheet/collab/storage` | `createOfflineOpStore`, `IndexedDbOpStore`, `MemoryOpStore`, `OfflineStoreError` |
 | `@rspreadsheet/collab/protocol` | `encodeRswsFrame`, `decodeRswsFrame`, `RSWS_PROTOCOL_VERSION`, `MAX_RSWS_FRAME_BYTES`, `RswsFrameType`, `RswsErrorCode`, `RswsProtocolError`, `isRetryableRswsErrorCode` |

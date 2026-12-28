@@ -10,13 +10,13 @@ Built with `rspreadsheet-viewer-wasm` (`[profile.viewer-wasm]` + `wasm-opt -Oz -
 
 | Startup Transfer Mode | Files Loaded Until First Cell | Measured Wire Size |
 |---|---|---|
-| **Uncompressed HTTP** (`DecompressionStream('gzip')`) | `rspreadsheet-viewer.iife.js` (`~68.2 KiB`) + `rspreadsheet_viewer_bg.wasm.gz` (`~301.4 KiB`) | **`~370 KiB`** (`378,515 B`) |
-| **Gzip-9 HTTP** | `gz9(rspreadsheet-viewer.iife.js)` (`~23.5 KiB`) + `rspreadsheet_viewer_bg.wasm.gz` (`~301.4 KiB`) | **`~325 KiB`** (`332,682 B`) |
-| **Uncompressed fallback** (no `DecompressionStream`) | `rspreadsheet-viewer.iife.js` (`~68.2 KiB`) + `rspreadsheet_viewer_bg.wasm` (`~692.7 KiB`) | **`~761 KiB`** (`779,203 B`) |
+| **Uncompressed HTTP** (`DecompressionStream('gzip')`) | `rspreadsheet-viewer.iife.js` (`72.3 KiB`) + `rspreadsheet_viewer_bg.wasm.gz` (`324.3 KiB`) | **`396.7 KiB`** (`406,171 B`) |
+| **Gzip-9 HTTP** | `gz9(rspreadsheet-viewer.iife.js)` (`25.2 KiB`) + `rspreadsheet_viewer_bg.wasm.gz` (`324.3 KiB`) | **`349.5 KiB`** (`357,925 B`) |
+| **Uncompressed fallback** (no `DecompressionStream`) | `rspreadsheet-viewer.iife.js` (`72.3 KiB`) + `rspreadsheet_viewer_bg.wasm` (`754.8 KiB`) | **`827.2 KiB`** (`847,007 B`) |
 
 Lazy sibling chunks incur **0 KB** on normal `.xlsx` startup and are fetched only when required:
-- Legacy `.xls` converter: `rspreadsheet-xls-loader.js` (`~5.2 KiB`) + `rspreadsheet_xls_bg.wasm.gz` (`~418.7 KiB`)
-- Uncached-formula recalculator: `rspreadsheet-full-loader.js` (`~34.0 KiB`) + `rspreadsheet_wasm_bg.wasm.gz` (`~1.03 MiB`)
+- Legacy `.xls` converter: `rspreadsheet-xls-loader.js` (`6.7 KiB`) + `rspreadsheet_xls_bg.wasm.gz` (`447.4 KiB`)
+- Uncached-formula recalculator: `rspreadsheet-full-loader.js` (`39.7 KiB`) + `rspreadsheet_wasm_bg.wasm.gz` (`1,181.4 KiB`)
 
 ## Features
 
@@ -165,6 +165,7 @@ For CDN Vue 3 without a bundler, load `vue.global.js`, `rspreadsheet-viewer.iife
 | `@rspreadsheet/viewer` | ESM runtime (`mount`, `preview`, `initViewerWasm`, `resetViewerWasmRuntime`, `isWasmTrapError`, `sniffSpreadsheetBytes`, `writeClipboardPayload`, `createVue2Component`, `createVue3Component`, and all TypeScript types) |
 | `@rspreadsheet/viewer/vue2` | `RSpreadsheetViewerVue2` component (runtime-only compatible) |
 | `@rspreadsheet/viewer/vue3` | `RSpreadsheetViewerVue3` component (runtime-only compatible) |
+| `@rspreadsheet/viewer/wasm-utils` | Shared low-level WASM URL resolution, gzip inflation, binary fetching, and trap-detection helpers |
 | `@rspreadsheet/viewer/iife` | Prebuilt single-`<script>` browser bundle (`dist/rspreadsheet-viewer.iife.js`) |
 | `@rspreadsheet/viewer/wasm` | Prebuilt raw viewer binary (`dist/rspreadsheet_viewer_bg.wasm`) |
 | `@rspreadsheet/viewer/wasm.gz` | Pre-compressed gzip-9 viewer binary (`dist/rspreadsheet_viewer_bg.wasm.gz`) |

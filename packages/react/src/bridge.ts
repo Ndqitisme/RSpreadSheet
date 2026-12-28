@@ -509,6 +509,8 @@ export function normalizeErrorEventDetail(
       message?: unknown;
       cause?: unknown;
       retryable?: unknown;
+      rejectedCount?: unknown;
+      localChangeUnsynced?: unknown;
     };
     const resolvedSource: RSpreadsheetErrorEvent['source'] = isValidErrorSource(rec.source)
       ? rec.source
@@ -517,6 +519,10 @@ export function normalizeErrorEventDetail(
       typeof rec.code === 'string' || typeof rec.code === 'number' ? rec.code : undefined;
     const resolvedRetryable =
       typeof rec.retryable === 'boolean' ? rec.retryable : undefined;
+    const resolvedRejectedCount =
+      typeof rec.rejectedCount === 'number' ? rec.rejectedCount : undefined;
+    const resolvedLocalUnsynced =
+      typeof rec.localChangeUnsynced === 'boolean' ? rec.localChangeUnsynced : undefined;
     const hasExplicitCause = 'cause' in rec && rec.cause !== undefined;
     const resolvedCause = hasExplicitCause ? rec.cause : detail;
     const resolvedMessage =
@@ -531,6 +537,10 @@ export function normalizeErrorEventDetail(
       cause: resolvedCause,
       ...(resolvedCode !== undefined ? { code: resolvedCode } : {}),
       ...(resolvedRetryable !== undefined ? { retryable: resolvedRetryable } : {}),
+      ...(resolvedRejectedCount !== undefined ? { rejectedCount: resolvedRejectedCount } : {}),
+      ...(resolvedLocalUnsynced !== undefined
+        ? { localChangeUnsynced: resolvedLocalUnsynced }
+        : {}),
     };
   }
   return normalizeError('element', detail ?? fallbackEvent);
@@ -553,7 +563,7 @@ function areRangesEqual(a: CellRange | null | undefined, b: CellRange | null | u
   );
 }
 
-export function areSelectionsEqual(a: SheetSelectionState, b: SheetSelectionState): boolean {
+function areSelectionsEqual(a: SheetSelectionState, b: SheetSelectionState): boolean {
   if (a === b) return true;
   if (
     a.sheetIndex !== b.sheetIndex ||
@@ -573,7 +583,7 @@ export function areSelectionsEqual(a: SheetSelectionState, b: SheetSelectionStat
   return true;
 }
 
-export function arePeerListsEqual(
+function arePeerListsEqual(
   a: readonly SyncPeerPresence[],
   b: readonly SyncPeerPresence[],
 ): boolean {

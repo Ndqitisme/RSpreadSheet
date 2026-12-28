@@ -15,7 +15,8 @@ use rspreadsheet_model::{
 
 use crate::ast::{
     AxisSpanWitness, BoundAxis, BoundSheet, BuiltinOrLambda, ExprAst, FormulaDialect,
-    FormulaExport, SheetReferenceResolver, format_expr_ast, resolve_range_axis_pair,
+    FormulaExport, SheetReferenceResolver, find_table_column_by_name, find_table_for_structured_ref,
+    format_expr_ast, resolve_range_axis_pair, resolve_structured_ref_rect,
 };
 use crate::eval::{
     DynamicDep, EvalSession, OverlaySheetIndex, ReadFormulaTracker, RecalcPassCaches,
@@ -589,6 +590,14 @@ pub struct CalcGraph {
     defined_name_asts: std::sync::RwLock<DefinedNameAstCache>,
     /// Formula coordinates whose latest evaluation encountered a missing external workbook cache entry.
     stale_external_cells: HashSet<CellCoord>,
+    /// Verbatim/unparseable formula cells tracked outside `CalcGraph` whose cached `<v>` cannot be recalculated.
+    opaque_cached_cells: HashSet<CellCoord>,
+    /// Formula coordinates whose latest evaluation encountered an unparseable local `DefinedName`.
+    stale_unparseable_dep_cells: HashSet<CellCoord>,
+    /// Bound formula coordinates transitively downstream of any stale external, opaque, or unparseable cell.
+    stale_downstream_cells: HashSet<CellCoord>,
+    /// Bound formula coordinates transitively downstream of a missing external workbook cache cell.
+    stale_external_downstream_cells: HashSet<CellCoord>,
 
     custom_fns: HashMap<String, Box<dyn CustomFunction>>,
     resolver: Option<Arc<dyn SheetReferenceResolver>>,
@@ -638,6 +647,10 @@ impl CalcGraph {
             watched_rects: std::sync::RwLock::new(HashMap::new()),
             defined_name_asts: std::sync::RwLock::new(DefinedNameAstCache::default()),
             stale_external_cells: HashSet::new(),
+            opaque_cached_cells: HashSet::new(),
+            stale_unparseable_dep_cells: HashSet::new(),
+            stale_downstream_cells: HashSet::new(),
+            stale_external_downstream_cells: HashSet::new(),
             custom_fns: HashMap::new(),
             resolver: None,
             empty_env: Arc::new(HashMap::new()),
@@ -754,10 +767,117 @@ impl CalcGraph {
         self.stale_external_cells.contains(&coord)
     }
 
-    /// Returns the total count of formula cells currently flagged as stale external formulas.
+    /// Registers or clears an opaque/verbatim formula cell whose cached `<v>` is preserved outside `CalcGraph`.
     #[inline]
-    pub fn stale_external_cell_count(&self) -> usize {
-        self.stale_external_cells.len()
+    pub fn set_opaque_cached_cell(&mut self, coord: CellCoord, opaque: bool) {
+        if opaque {
+            self.opaque_cached_cells.insert(coord);
+        } else {
+            self.opaque_cached_cells.remove(&coord);
+        }
+    }
+
+    /// Recomputes `stale_downstream_cells` and `stale_external_downstream_cells` by walking
+    /// direct and spill dependents from every stale external, opaque/verbatim, and unparseable cell.
+    pub fn refresh_stale_downstream_cells(&mut self, wb: &Workbook) {
+        self.stale_downstream_cells.clear();
+        self.stale_external_downstream_cells.clear();
+        if !self.stale_external_cells.is_empty() {
+            let mut ext_visited: HashSet<CellCoord> = HashSet::new();
+            let mut ext_q: VecDeque<CellCoord> = VecDeque::new();
+            for &c in &self.stale_external_cells {
+                if ext_visited.insert(c) {
+                    ext_q.push_back(c);
+                }
+            }
+            while let Some(cur) = ext_q.pop_front() {
+                self.collect_formula_output_dependents(wb, cur, &mut ext_q, &mut ext_visited);
+            }
+            for c in ext_visited {
+                if !self.stale_external_cells.contains(&c) {
+                    self.stale_external_downstream_cells.insert(c);
+                }
+            }
+        }
+        if self.stale_external_cells.is_empty()
+            && self.opaque_cached_cells.is_empty()
+            && self.stale_unparseable_dep_cells.is_empty()
+        {
+            return;
+        }
+        let mut visited: HashSet<CellCoord> = HashSet::new();
+        let mut q: VecDeque<CellCoord> = VecDeque::new();
+        for &c in self
+            .stale_external_cells
+            .iter()
+            .chain(self.opaque_cached_cells.iter())
+            .chain(self.stale_unparseable_dep_cells.iter())
+        {
+            if visited.insert(c) {
+                q.push_back(c);
+            }
+        }
+        while let Some(cur) = q.pop_front() {
+            self.collect_formula_output_dependents(wb, cur, &mut q, &mut visited);
+        }
+        for c in visited {
+            if !self.stale_external_cells.contains(&c)
+                && !self.opaque_cached_cells.contains(&c)
+                && !self.stale_unparseable_dep_cells.contains(&c)
+            {
+                self.stale_downstream_cells.insert(c);
+            }
+        }
+    }
+
+    /// Returns `true` when `coord` is stale specifically due to a missing external workbook cache
+    /// entry (either directly or transitively downstream of one).
+    #[inline]
+    pub fn is_stale_from_external(&self, coord: CellCoord) -> bool {
+        self.stale_external_cells.contains(&coord)
+            || self.stale_external_downstream_cells.contains(&coord)
+    }
+
+    /// Returns `true` when `coord` displays a cached value that could not be recalculated
+    /// (missing external cache, verbatim/unparseable formula, unparseable defined name, or
+    /// any formula transitively depending on one).
+    #[inline]
+    pub fn is_stale_cached_cell(&self, coord: CellCoord) -> bool {
+        self.stale_external_cells.contains(&coord)
+            || self.opaque_cached_cells.contains(&coord)
+            || self.stale_unparseable_dep_cells.contains(&coord)
+            || self.stale_downstream_cells.contains(&coord)
+    }
+
+    /// Returns the total count of distinct cells currently flagged as stale/outdated cached values.
+    #[inline]
+    pub fn stale_cached_cell_count(&self) -> usize {
+        if self.opaque_cached_cells.is_empty()
+            && self.stale_unparseable_dep_cells.is_empty()
+            && self.stale_downstream_cells.is_empty()
+        {
+            return self.stale_external_cells.len();
+        }
+        let mut total = self.stale_external_cells.len();
+        for c in &self.opaque_cached_cells {
+            if !self.stale_external_cells.contains(c) {
+                total += 1;
+            }
+        }
+        for c in &self.stale_unparseable_dep_cells {
+            if !self.stale_external_cells.contains(c) && !self.opaque_cached_cells.contains(c) {
+                total += 1;
+            }
+        }
+        for c in &self.stale_downstream_cells {
+            if !self.stale_external_cells.contains(c)
+                && !self.opaque_cached_cells.contains(c)
+                && !self.stale_unparseable_dep_cells.contains(c)
+            {
+                total += 1;
+            }
+        }
+        total
     }
 
     /// Returns `true` if `ast` directly references an external workbook OR transitively invokes a
@@ -1438,7 +1558,7 @@ impl CalcGraph {
         let mut sps = Vec::new();
         collect_static_precedents(
             wb,
-            old_entry.owner.sheet,
+            old_entry.owner,
             &new_ast,
             &mut pts,
             &mut rngs,
@@ -1587,6 +1707,9 @@ impl CalcGraph {
         self.volatiles.remove(&coord);
         self.hidden_row_readers.remove(&coord);
         self.stale_external_cells.remove(&coord);
+        self.stale_unparseable_dep_cells.remove(&coord);
+        self.stale_downstream_cells.remove(&coord);
+        self.stale_external_downstream_cells.remove(&coord);
         if let Some(sheet) = wb.sheet_mut(cell.0) {
             if sheet.get_formula(cell.1, cell.2).is_some() {
                 sheet.set_formula(cell.1, cell.2, None);
@@ -1595,7 +1718,8 @@ impl CalcGraph {
     }
 
     /// Binds an already parsed formula to `owner`; [`Self::parse_and_bind`] does both.
-    pub fn install_bound_ast(&mut self, wb: &Workbook, owner: CellCoord, ast: ExprAst) -> FormulaId {
+    pub fn install_bound_ast(&mut self, wb: &Workbook, owner: CellCoord, mut ast: ExprAst) -> FormulaId {
+        refine_unqualified_structured_refs(wb, owner, &mut ast);
         let fid = if let Some(&existing_fid) = self.cell_to_fid.get(&owner) {
             if let Some(old_entry) = self.formulas.remove(&existing_fid) {
                 self.detach_static_edges(&old_entry);
@@ -1630,7 +1754,7 @@ impl CalcGraph {
         let mut static_spills = Vec::new();
         collect_static_precedents(
             wb,
-            owner.sheet,
+            owner,
             &ast,
             &mut static_points,
             &mut static_ranges,
@@ -2042,7 +2166,7 @@ impl CalcGraph {
                     || had_deleted_sheet
                     || entry.is_layout_sensitive
                     || shifted_sheets.contains(&entry.owner.sheet)
-                    || ast_has_broken_ref(wb, entry.owner.sheet, &entry.ast))
+                    || ast_has_broken_ref(wb, entry.owner, &entry.ast))
                     && queued.insert(entry.owner)
                 {
                     worklist.push_back(entry.owner);
@@ -2103,6 +2227,7 @@ impl CalcGraph {
                 .any(|vc| !is_skipped_volatile(vc) && self.cell_to_fid.contains_key(vc));
         if worklist.is_empty() && !has_live_volatiles {
             self.populate_report_active_states(&HashSet::new(), &mut report);
+            self.refresh_stale_downstream_cells(wb);
             return report;
         }
 
@@ -2172,6 +2297,7 @@ impl CalcGraph {
         report.changed_cells = changed_vec;
 
         self.populate_report_active_states(&circular_set, &mut report);
+        self.refresh_stale_downstream_cells(wb);
         report
     }
 
@@ -2724,6 +2850,11 @@ impl CalcGraph {
                             } else {
                                 self.stale_external_cells.remove(&cell);
                             }
+                            if res1.unparseable_dep_miss {
+                                self.stale_unparseable_dep_cells.insert(cell);
+                            } else {
+                                self.stale_unparseable_dep_cells.remove(&cell);
+                            }
                             let cached = wb
                                 .sheet(cell.sheet)
                                 .map_or(CellValue::Empty, |s| s.get_value(cell.row, cell.col));
@@ -2737,6 +2868,7 @@ impl CalcGraph {
                             }
                         } else {
                             self.stale_external_cells.remove(&cell);
+                            self.stale_unparseable_dep_cells.remove(&cell);
                             classify_finalized_value(res1.val)
                         };
                         let popped = active_stack.pop();
@@ -2842,6 +2974,11 @@ impl CalcGraph {
                             } else {
                                 self.stale_external_cells.remove(&cell);
                             }
+                            if res2.unparseable_dep_miss {
+                                self.stale_unparseable_dep_cells.insert(cell);
+                            } else {
+                                self.stale_unparseable_dep_cells.remove(&cell);
+                            }
                             let cached = wb
                                 .sheet(cell.sheet)
                                 .map_or(CellValue::Empty, |s| s.get_value(cell.row, cell.col));
@@ -2855,6 +2992,7 @@ impl CalcGraph {
                             }
                         } else {
                             self.stale_external_cells.remove(&cell);
+                            self.stale_unparseable_dep_cells.remove(&cell);
                             classify_finalized_value(res2.val)
                         }
                     };
@@ -4551,7 +4689,8 @@ impl CalcGraph {
             }
         }
 
-        // Only inspect formulas that either have pending-tail/named-sheet refs OR watch a shifted sheet!
+        // Only inspect formulas that either have pending-tail/named-sheet refs, watch a shifted sheet,
+        // or contain structured table references whose resolved table slice may have shifted.
         let candidate_fids: Vec<FormulaId> = if shifted_sheets.is_empty() {
             self.pending_tail_fids.iter().copied().collect()
         } else {
@@ -4563,6 +4702,7 @@ impl CalcGraph {
                             .static_range_precedents
                             .iter()
                             .any(|(sid, _)| shifted_sheets.contains(sid))
+                        || ast_has_structured_ref(&entry.ast)
                     {
                         Some(fid)
                     } else {
@@ -4578,6 +4718,7 @@ impl CalcGraph {
                 continue;
             };
             let owner_sheet = entry_mut.owner.sheet;
+            let has_struct_ref = !shifted_sheets.is_empty() && ast_has_structured_ref(&entry_mut.ast);
             // Mutate in-place via `Arc::make_mut` without unconditionally cloning every AST!
             let ast_mut = Arc::make_mut(&mut entry_mut.ast);
             upgrade_ast_axes(wb, owner_sheet, ast_mut, &mut changed);
@@ -4587,12 +4728,105 @@ impl CalcGraph {
             } else {
                 self.pending_tail_fids.remove(&fid);
             }
-            if changed {
+            if changed || has_struct_ref {
                 let updated_ast = (*self.formulas[&fid].ast).clone();
                 self.replace_entry_ast_and_static_edges(wb, fid, updated_ast);
             }
         }
     }
+}
+
+/// Pins unqualified [`ExprAst::StructuredRef`] nodes to the exact `TableDef` containing `owner`
+/// (resolving `table_id` and `ColId`s even when multiple tables on the same sheet share column names).
+fn refine_unqualified_structured_refs(wb: &Workbook, owner: CellCoord, root_ast: &mut ExprAst) {
+    let owner_vr_vc = wb.sheet(owner.sheet).and_then(|sh| {
+        Some((sh.rows.index_of(owner.row)?, sh.cols.index_of(owner.col)?))
+    });
+    let mut stack = vec![root_ast];
+    while let Some(ast) = stack.pop() {
+        match ast {
+            ExprAst::StructuredRef {
+                table_name,
+                table_sheet,
+                table_id,
+                col_start_name,
+                col_start_id,
+                col_end_name,
+                col_end_id,
+                ..
+            } => {
+                if table_name.is_empty() && table_id.is_none() {
+                    if let Some((sh, tbl, rect, _)) = find_table_for_structured_ref(
+                        wb,
+                        owner.sheet,
+                        owner_vr_vc,
+                        "",
+                        *table_sheet,
+                        None,
+                    ) {
+                        *table_sheet = Some(sh.id);
+                        *table_id = Some(tbl.id);
+                        if col_start_id.is_none() {
+                            if let Some(cname) = col_start_name.as_deref() {
+                                if let Some((_, cid)) =
+                                    find_table_column_by_name(wb, sh, tbl, rect, cname)
+                                {
+                                    *col_start_id = Some(cid);
+                                }
+                            }
+                        }
+                        if col_end_id.is_none() {
+                            if let Some(cname) = col_end_name.as_deref() {
+                                if let Some((_, cid)) =
+                                    find_table_column_by_name(wb, sh, tbl, rect, cname)
+                                {
+                                    *col_end_id = Some(cid);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ExprAst::UnaryOp { expr, .. } => stack.push(expr),
+            ExprAst::BinaryOp { lhs, rhs, .. } => {
+                stack.push(rhs);
+                stack.push(lhs);
+            }
+            ExprAst::FuncCall { func, args } => {
+                if let BuiltinOrLambda::Callee(c) = func {
+                    stack.push(c);
+                }
+                for a in args {
+                    stack.push(a);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn ast_has_structured_ref(root_ast: &ExprAst) -> bool {
+    let mut stack = vec![root_ast];
+    while let Some(ast) = stack.pop() {
+        match ast {
+            ExprAst::StructuredRef { .. } => return true,
+            ExprAst::UnaryOp { expr, .. } => stack.push(expr),
+            ExprAst::BinaryOp { lhs, rhs, .. } => {
+                stack.push(rhs);
+                stack.push(lhs);
+            }
+            ExprAst::FuncCall { func, args } => {
+                if let BuiltinOrLambda::Callee(c) = func {
+                    stack.push(c);
+                }
+                for a in args {
+                    stack.push(a);
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn collect_ast_name_refs(root_ast: &ExprAst, owner_sheet: SheetId, out: &mut Vec<(SheetId, String)>) {
@@ -4723,12 +4957,13 @@ fn resolve_local_sheet_id(
 /// Iteratively collects static cell/range/spill precedents from `root_ast` (0 call-stack recursion).
 fn collect_static_precedents(
     wb: &Workbook,
-    root_owner_sheet: SheetId,
+    root_owner: CellCoord,
     root_ast: &ExprAst,
     points: &mut Vec<CellCoord>,
     ranges: &mut Vec<(SheetId, WatchedBoundRange)>,
     spills: &mut Vec<CellCoord>,
 ) {
+    let root_owner_sheet = root_owner.sheet;
     let mut owned_defs: Vec<ExprAst> = Vec::new();
     let mut visited_names: HashSet<(SheetId, String)> = HashSet::new();
     let mut stack: Vec<(SheetId, *const ExprAst)> = vec![(root_owner_sheet, root_ast as *const _)];
@@ -4814,6 +5049,86 @@ fn collect_static_precedents(
                                 col_witness: col_witness.clone(),
                             },
                         ));
+                    }
+                }
+                ExprAst::StructuredRef {
+                    table_name,
+                    table_sheet,
+                    table_id,
+                    item_spec,
+                    col_start_name,
+                    col_start_id,
+                    col_end_name,
+                    col_end_id,
+                } => {
+                    let eff_owner = if owner_sheet == root_owner.sheet {
+                        root_owner
+                    } else {
+                        CellCoord::new(owner_sheet, root_owner.row, root_owner.col)
+                    };
+                    if let Ok((sid, rect)) = resolve_structured_ref_rect(
+                        wb,
+                        eff_owner,
+                        table_name,
+                        *table_sheet,
+                        *table_id,
+                        *item_spec,
+                        col_start_name.as_deref(),
+                        *col_start_id,
+                        col_end_name.as_deref(),
+                        *col_end_id,
+                    ) {
+                        if let Some(st) = wb.sheet(sid) {
+                            if rect.is_single_cell() {
+                                if let Some((rid, cid)) = st.cell_ids_at(rect.top_row, rect.left_col)
+                                {
+                                    let c = CellCoord::new(sid, rid, cid);
+                                    if !points.contains(&c) {
+                                        points.push(c);
+                                    }
+                                }
+                            } else {
+                                ranges.push((
+                                    sid,
+                                    WatchedBoundRange {
+                                        r1: BoundAxis::bind_on_axis(
+                                            Some(&st.rows),
+                                            rect.top_row,
+                                            false,
+                                            EXCEL_MAX_ROWS,
+                                        ),
+                                        c1: BoundAxis::bind_on_axis(
+                                            Some(&st.cols),
+                                            rect.left_col,
+                                            false,
+                                            EXCEL_MAX_COLS,
+                                        ),
+                                        r2: BoundAxis::bind_on_axis(
+                                            Some(&st.rows),
+                                            rect.bottom_row,
+                                            false,
+                                            EXCEL_MAX_ROWS,
+                                        ),
+                                        c2: BoundAxis::bind_on_axis(
+                                            Some(&st.cols),
+                                            rect.right_col,
+                                            false,
+                                            EXCEL_MAX_COLS,
+                                        ),
+                                        row_witness: AxisSpanWitness::capture(
+                                            Some(&st.rows),
+                                            rect.top_row,
+                                            rect.bottom_row,
+                                        ),
+                                        col_witness: AxisSpanWitness::capture(
+                                            Some(&st.cols),
+                                            rect.left_col,
+                                            rect.right_col,
+                                        ),
+                                    },
+                                ));
+                            }
+                        }
                     }
                 }
                 ExprAst::UnaryOp { expr, .. } => nodes.push(expr),
@@ -5390,7 +5705,8 @@ fn shrink_ast_ranges_before_col_removal(
 }
 
 /// Iteratively checks whether any cell or range reference in `root_ast` is broken (`#REF!`) (0 call-stack recursion).
-fn ast_has_broken_ref(wb: &Workbook, owner_sheet: SheetId, root_ast: &ExprAst) -> bool {
+fn ast_has_broken_ref(wb: &Workbook, owner: CellCoord, root_ast: &ExprAst) -> bool {
+    let owner_sheet = owner.sheet;
     let mut stack = vec![root_ast];
     while let Some(ast) = stack.pop() {
         match ast {
@@ -5447,6 +5763,34 @@ fn ast_has_broken_ref(wb: &Workbook, owner_sheet: SheetId, root_ast: &ExprAst) -
                 .resolve(st)
                 .is_none()
                 {
+                    return true;
+                }
+            }
+            ExprAst::StructuredRef {
+                table_name,
+                table_sheet,
+                table_id,
+                item_spec,
+                col_start_name,
+                col_start_id,
+                col_end_name,
+                col_end_id,
+            } => {
+                if matches!(
+                    resolve_structured_ref_rect(
+                        wb,
+                        owner,
+                        table_name,
+                        *table_sheet,
+                        *table_id,
+                        *item_spec,
+                        col_start_name.as_deref(),
+                        *col_start_id,
+                        col_end_name.as_deref(),
+                        *col_end_id,
+                    ),
+                    Err(CellError::Ref)
+                ) {
                     return true;
                 }
             }

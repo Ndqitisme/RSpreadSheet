@@ -34,8 +34,8 @@ export const toggleGridlines: Feature = {
   isChecked: (host: FeatureHost) => host.backend.getSheetViewFlags?.(host.sheet)?.showGridlines ?? true,
   run(host) {
     const current = host.backend.getSheetViewFlags?.(host.sheet)?.showGridlines ?? true;
-    host.backend.setSheetShowGridlines?.(host.sheet, !current);
-    host.syncViewState?.();
+    host.backend.setSheetShowGridlines?.(host.sheet, !current, host.readOnly);
+    host.syncViewState?.(host.readOnly);
   },
 };
 
@@ -52,8 +52,8 @@ export const toggleShowFormulas: Feature = {
   isChecked: (host: FeatureHost) => host.backend.getSheetViewFlags?.(host.sheet)?.showFormulas ?? false,
   run(host) {
     const current = host.backend.getSheetViewFlags?.(host.sheet)?.showFormulas ?? false;
-    host.backend.setSheetShowFormulas?.(host.sheet, !current);
-    host.syncViewState?.();
+    host.backend.setSheetShowFormulas?.(host.sheet, !current, host.readOnly);
+    host.syncViewState?.(host.readOnly);
   },
 };
 

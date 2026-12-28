@@ -30,6 +30,7 @@ const NON_SECRET_VALUE_FLAGS: ReadonlySet<string> = new Set([
   '--xlsx',
   '--static-dir',
   '--save-interval-secs',
+  '--timezone',
   '--allowed-origin',
 ]);
 
@@ -68,6 +69,7 @@ function formatHelp(version: string): string {
     '  --hmac-secret <SECRET>        HMAC-SHA256 secret for signed rsws1.* tokens [env: RSPREADSHEET_HMAC_SECRET]',
     '  --static-dir <DIR>            Serve static web spreadsheet UI directory [env: RSPREADSHEET_STATIC_DIR]',
     '  --save-interval-secs <SECS>   Periodic atomic .xlsx save interval (0 = on exit) [env: RSPREADSHEET_SAVE_INTERVAL_SECS] (default: 30)',
+    '  --timezone <OFFSET>           Room timezone for TODAY()/NOW() (UTC, ±HH:MM, or minutes -720..=840) [env: RSPREADSHEET_TIMEZONE] (default: UTC)',
     '  --allowed-origin <ORIGIN>     Allow extra WebSocket browser origin (repeatable, exact scheme://host[:port], no *) [env: RSPREADSHEET_ALLOWED_ORIGINS]',
     '  -h, --help                    Print help instructions',
     '  -V, --version                 Print version',

@@ -88,6 +88,7 @@ async fn lan_share_default_off_pin_auth_ws_collab_and_clean_atomic_shutdown() {
         initial_formulas: Vec::new(),
         static_dir: None,
         save_interval_secs: 0,
+        room_timezone_offset_minutes: 0,
     };
     assert!(matches!(
         lan.start(bad_opts).await,
@@ -105,6 +106,7 @@ async fn lan_share_default_off_pin_auth_ws_collab_and_clean_atomic_shutdown() {
         initial_formulas: Vec::new(),
         static_dir: None,
         save_interval_secs: 0,
+        room_timezone_offset_minutes: 0,
     };
     let status = lan.start(opts).await.expect("DesktopLanShare must start");
     assert!(lan.is_running());

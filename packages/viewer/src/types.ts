@@ -156,6 +156,8 @@ export interface ViewerOptions {
   readonly recalculateXlsx?: (xlsxBytes: Uint8Array) => Promise<Uint8Array>;
   /** Optional custom `fetch` implementation for URL loading and asset fetches. */
   readonly fetch?: typeof fetch;
+  /** @internal Optional glue loader override for deterministic trap-recovery tests. */
+  readonly pkgLoader?: () => Promise<import('./wasm-loader.js').ViewerPkgGlue>;
   readonly onReady?: (payload: ViewerReadyPayload) => void;
   readonly onError?: (error: ViewerError) => void;
   readonly onSheetChange?: (payload: SheetChangePayload) => void;

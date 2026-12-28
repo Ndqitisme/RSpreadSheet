@@ -3948,10 +3948,14 @@ fn fn_bitshift(session: &mut EvalSession<'_>, args: &[EvalValue], left: bool) ->
         if num < 0.0 || num.fract() != 0.0 || (num as u64) > EXCEL_MAX_BIT48 {
             return Err(CellError::Num);
         }
-        let shift = shift_f.trunc() as i64;
-        if shift.abs() > 53 {
+        if !shift_f.is_finite() {
             return Err(CellError::Num);
         }
+        let shift_trunc = shift_f.trunc();
+        if shift_trunc.abs() > 53.0 {
+            return Err(CellError::Num);
+        }
+        let shift = shift_trunc as i64;
         let eff_left = if shift >= 0 { left } else { !left };
         let k = shift.unsigned_abs() as u32;
         let u = num as u64;

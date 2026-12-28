@@ -42,43 +42,13 @@ use rspreadsheet_xlsx::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
+mod common;
+
+use common::TempDirGuard;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-/// RAII temporary directory guard that deletes ONLY the directory created by this test.
-struct TempDirGuard {
-    path: PathBuf,
-}
-
-impl TempDirGuard {
-    fn new(prefix: &str) -> Result<Self, Box<dyn std::error::Error>> {
-        let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let now = unix_now_ms();
-        let dir = env::temp_dir().join(format!("rspreadsheet-srv-test-{prefix}-{pid}-{now}-{seq}"));
-        fs::create_dir_all(&dir)?;
-        Ok(Self { path: dir })
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        for attempt in 0..6 {
-            if !self.path.exists() || fs::remove_dir_all(&self.path).is_ok() {
-                return;
-            }
-            if attempt < 5 {
-                std::thread::sleep(Duration::from_millis(20 * (attempt + 1)));
-            }
-        }
-    }
-}
 
 /// RAII temporary file guard ensuring temporary Node script cleanup in `%TEMP%` even on test failure.
 struct TempFileGuard {
@@ -395,7 +365,7 @@ async fn test_auth_pin_token_hmac_readonly_and_bruteforce() -> Result<(), Box<dy
     );
     let health_json: serde_json::Value = serde_json::from_slice(&body_health)?;
     assert_eq!(health_json["status"], "ok");
-    assert_eq!(health_json["protocol"], "rsws-v1");
+    assert_eq!(health_json["protocol"], "rsws-v2");
 
     // 2. Unauthenticated HTTP room access -> 401 (does NOT burn brute-force attempts).
     let (st_no_auth, _, _) = raw_http_get(addr, "/api/rooms/finance/info", &[]).await?;
@@ -998,7 +968,7 @@ async fn test_16mib_oversized_frame_and_rate_limits_keep_server_alive()
     let addr = server.local_addr();
 
     // Healthy bystander client connected BEFORE the oversized attack.
-    let (mut ws_good, welcome_good) =
+    let (mut ws_good, _welcome_good) =
         handshake_rsws_client(addr, "stress", "135790", Vec::new(), "HealthyPeer").await?;
 
     // Offending client connects and sends a binary frame > 16 MiB (`16 MiB + 4,096` bytes).
@@ -1063,13 +1033,13 @@ async fn test_16mib_oversized_frame_and_rate_limits_keep_server_alive()
 
     // Verify `OP_DELTA` token-bucket rate limiter (`burst = 2`) emits `RATE_LIMITED (3001)` on 3rd burst packet,
     // while `HealthyPeer` still operates normally!
-    let mut wb_good = Workbook::empty();
-    let mut rep_good = CollabReplica::new(welcome_good.assigned_peer_id);
+    let mut wb_spam = Workbook::empty();
+    let mut rep_spam = CollabReplica::new(welcome_spam.assigned_peer_id);
     let now_ms = unix_now_ms();
-    rep_good.import_remote_delta(&mut wb_good, &welcome_good.missing_delta, now_ms)?;
-    let sv0 = rep_good.encode_state_vector();
-    rep_good.try_apply_local_mutation(
-        &mut wb_good,
+    rep_spam.import_remote_delta(&mut wb_spam, &welcome_spam.missing_delta, now_ms)?;
+    let sv0 = rep_spam.encode_state_vector();
+    rep_spam.try_apply_local_mutation(
+        &mut wb_spam,
         LocalMutation::InsertRows {
             sheet: SheetId(0),
             at_visual_idx: 0,
@@ -1077,7 +1047,7 @@ async fn test_16mib_oversized_frame_and_rate_limits_keep_server_alive()
         },
         now_ms + 1,
     )?;
-    let valid_delta = rep_good.export_delta_since(&sv0)?;
+    let valid_delta = rep_spam.export_delta_since(&sv0)?;
 
     for seq in 1..=3u64 {
         send_rsws(
@@ -2739,7 +2709,63 @@ async fn regression_62_2_room_manager_seeds_default_style_for_wasm_join_room()
             st_server.contains(r#"<font><sz val="12"/><name val="Times New Roman"/></font>"#),
             "{label}: server export lost Times New Roman 12pt font[0]: {st_server}"
         );
+        manager.close_all_wals().await;
     }
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_unedited_room_export_recalculates_volatile_today_under_room_timezone()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDirGuard::new("rspreadsheet_srv_tz_unedited_export")?;
+    let xlsx_path = tmp.path().join("today-stale-cache.xlsx");
+
+    // Seed an .xlsx whose A1 has `=TODAY()` with a stale cached value from year 2000 (serial 36526).
+    let mut seed_wb = Workbook::new();
+    let s0 = seed_wb.sheets[0].id;
+    seed_wb.sheets[0].ensure_grid_size(4, 4)?;
+    let r0 = seed_wb.sheets[0].rows.id_at(0).ok_or("missing r0")?;
+    let c0 = seed_wb.sheets[0].cols.id_at(0).ok_or("missing c0")?;
+    let fid = rspreadsheet_model::FormulaId(1);
+    seed_wb.sheets[0].set_formula(r0, c0, Some(fid));
+    seed_wb.sheets[0].set_value(r0, c0, CellValue::Number(36526.0));
+    let mut fsrc = rspreadsheet_xlsx::MapFormulaSource::new();
+    fsrc.insert_coord(
+        CellCoord::new(s0, r0, c0),
+        rspreadsheet_xlsx::FormulaExport {
+            xml_formula: "TODAY()".to_string(),
+            is_dynamic_array: false,
+            spill_ref: None,
+        },
+    );
+    let seed_bytes = write_xlsx_bytes(&seed_wb, &fsrc)?;
+    std::fs::write(&xlsx_path, seed_bytes)?;
+
+    // Open room with UTC+07:00 (+420 min) and export WITHOUT applying any user edits.
+    let manager = rspreadsheet_server::RoomManager::new(RoomManagerConfig {
+        data_dir: tmp.path().join("wal"),
+        fixed_room: Some(FixedRoomConfig {
+            room_id: "tz-unedited".to_string(),
+            xlsx_path,
+            initial_workbook: None,
+            initial_formulas: Vec::new(),
+        }),
+        auto_create_rooms: false,
+        room_timezone_offset_minutes: 420,
+        ..RoomManagerConfig::default()
+    })?;
+
+    let handle = manager.open_existing_room("tz-unedited").await?;
+    // 2026-03-01T20:00:00Z is 2026-03-02T03:00:00+07:00 -> Excel serial 46083 (vs UTC 46082!).
+    let utc_ms: u64 = 1_772_395_200_000;
+    let exported = handle.export_xlsx_bytes_at_unix_ms(Some(utc_ms)).await?;
+    let (parsed, _) = read_xlsx_bytes(&exported, &LoadOptions::default())?;
+    let serial = cell_number(&parsed, SheetId(0), 0, 0).ok_or("missing numeric A1")?;
+    assert_eq!(
+        serial, 46083.0,
+        "unedited room export must recalculate volatile TODAY() using room timezone (+07:00)"
+    );
+    manager.close_all_wals().await;
     Ok(())
 }

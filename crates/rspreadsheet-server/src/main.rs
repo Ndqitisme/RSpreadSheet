@@ -16,8 +16,8 @@ use std::process::ExitCode;
 
 use rspreadsheet_server::{
     AuthConfig, CollabServer, DEFAULT_SAVE_INTERVAL_SECS, FixedRoomConfig, RateLimitConfig,
-    RoomManagerConfig, ServerConfig, ServerError, StorageLimits, generate_csprng_pin,
-    validate_allowed_origin, validate_room_id,
+    RoomManagerConfig, ServerConfig, ServerError, StorageLimits, format_timezone_offset,
+    generate_csprng_pin, parse_timezone_offset_minutes, validate_allowed_origin, validate_room_id,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -34,6 +34,7 @@ struct CliOptions {
     hmac_secret: Option<String>,
     static_dir: Option<PathBuf>,
     save_interval_secs: u64,
+    timezone_offset_minutes: i32,
     allowed_origins: Vec<String>,
     shutdown_on_stdin_eof: bool,
     show_help: bool,
@@ -60,6 +61,7 @@ impl fmt::Debug for CliOptions {
             .field("hmac_secret", &redact_opt(self.hmac_secret.is_some()))
             .field("static_dir", &self.static_dir)
             .field("save_interval_secs", &self.save_interval_secs)
+            .field("timezone_offset_minutes", &self.timezone_offset_minutes)
             .field("allowed_origins", &self.allowed_origins)
             .field("shutdown_on_stdin_eof", &self.shutdown_on_stdin_eof)
             .field("show_help", &self.show_help)
@@ -82,6 +84,7 @@ impl Default for CliOptions {
             hmac_secret: None,
             static_dir: None,
             save_interval_secs: DEFAULT_SAVE_INTERVAL_SECS,
+            timezone_offset_minutes: 0,
             allowed_origins: Vec::new(),
             shutdown_on_stdin_eof: false,
             show_help: false,
@@ -110,6 +113,7 @@ fn print_help() {
         "  --hmac-secret <SECRET>        HMAC-SHA256 secret for signed rsws1.* tokens [env: RSPREADSHEET_HMAC_SECRET]\n",
         "  --static-dir <DIR>            Serve static web spreadsheet UI directory [env: RSPREADSHEET_STATIC_DIR]\n",
         "  --save-interval-secs <SECS>   Periodic atomic .xlsx save interval (0 = on exit) [env: RSPREADSHEET_SAVE_INTERVAL_SECS] (default: 30)\n",
+        "  --timezone <OFFSET>           Room timezone for TODAY()/NOW() (UTC, ±HH:MM, or minutes -720..=840) [env: RSPREADSHEET_TIMEZONE] (default: UTC)\n",
         "  --allowed-origin <ORIGIN>     Allow extra WebSocket browser origin (repeatable, exact scheme://host[:port], no *) [env: RSPREADSHEET_ALLOWED_ORIGINS]\n",
         "  --shutdown-on-stdin-eof       Flush WAL, save .xlsx atomically, and exit when stdin closes [env: RSPREADSHEET_SHUTDOWN_ON_STDIN_EOF]\n",
         "  -h, --help                    Print help instructions\n",
@@ -221,6 +225,13 @@ where
             })?;
         }
     }
+    if let Some(v) = get_env("RSPREADSHEET_TIMEZONE") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            opts.timezone_offset_minutes = parse_timezone_offset_minutes(trimmed)
+                .map_err(|e| format!("invalid RSPREADSHEET_TIMEZONE={trimmed:?}: {e}"))?;
+        }
+    }
     if let Some(v) = get_env("RSPREADSHEET_ALLOWED_ORIGINS") {
         let trimmed = v.trim();
         if !trimmed.is_empty() {
@@ -254,6 +265,15 @@ where
     let mut cli_allowed_origins: Vec<String> = Vec::new();
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
+        if let Some(eq_val) = arg.strip_prefix("--timezone=") {
+            let trimmed = eq_val.trim();
+            if trimmed.is_empty() {
+                return Err("missing value after --timezone=".to_string());
+            }
+            opts.timezone_offset_minutes = parse_timezone_offset_minutes(trimmed)
+                .map_err(|e| format!("invalid --timezone value {trimmed:?}: {e}"))?;
+            continue;
+        }
         if let Some(eq_val) = arg.strip_prefix("--allowed-origin=") {
             let trimmed = eq_val.trim();
             if trimmed.is_empty() {
@@ -314,6 +334,11 @@ where
                 opts.save_interval_secs = val.parse::<u64>().map_err(|e| {
                     format!("invalid --save-interval-secs value {val:?}: {e}")
                 })?;
+            }
+            "--timezone" => {
+                let val = next_value(&mut iter, "--timezone")?;
+                opts.timezone_offset_minutes = parse_timezone_offset_minutes(&val)
+                    .map_err(|e| format!("invalid --timezone value {val:?}: {e}"))?;
             }
             "--allowed-origin" => {
                 let val = next_value(&mut iter, "--allowed-origin")?;
@@ -443,6 +468,7 @@ fn build_server_config(opts: CliOptions) -> Result<(ServerConfig, String, bool),
         fixed_room,
         auto_create_rooms,
         storage_limits: StorageLimits::default(),
+        room_timezone_offset_minutes: opts.timezone_offset_minutes,
         ..RoomManagerConfig::default()
     };
 
@@ -502,6 +528,7 @@ async fn main() -> ExitCode {
     };
 
     let data_dir_display = config.rooms.data_dir.display().to_string();
+    let tz_display = format_timezone_offset(config.rooms.room_timezone_offset_minutes);
     let xlsx_display = config
         .rooms
         .fixed_room
@@ -528,6 +555,7 @@ async fn main() -> ExitCode {
         server.local_addr()
     );
     let _ = writeln!(io::stdout(), "  Data directory : {data_dir_display}");
+    let _ = writeln!(io::stdout(), "  Room timezone  : {tz_display}");
     if let Some(xlsx) = xlsx_display {
         let _ = writeln!(io::stdout(), "  Target .xlsx   : {xlsx}");
     }
@@ -781,5 +809,42 @@ mod tests {
             (k == "RSPREADSHEET_SHUTDOWN_ON_STDIN_EOF").then(|| "maybe".to_string())
         });
         assert!(env_invalid.is_err());
+    }
+
+    #[test]
+    fn cli_timezone_flag_and_env_precedence_and_validation() {
+        let default_opts = parse_cli_args_with_env(Vec::<String>::new(), |_| None);
+        assert_eq!(default_opts.map(|o| o.timezone_offset_minutes), Ok(0));
+
+        let from_env = parse_cli_args_with_env(Vec::<String>::new(), |k| {
+            (k == "RSPREADSHEET_TIMEZONE").then(|| "+07:00".to_string())
+        });
+        assert_eq!(from_env.map(|o| o.timezone_offset_minutes), Ok(420));
+
+        let cli_overrides_env = parse_cli_args_with_env(
+            vec!["--timezone".to_string(), "+08:00".to_string()],
+            |k| (k == "RSPREADSHEET_TIMEZONE").then(|| "+07:00".to_string()),
+        );
+        assert_eq!(cli_overrides_env.map(|o| o.timezone_offset_minutes), Ok(480));
+
+        let cli_eq = parse_cli_args_with_env(
+            vec!["--timezone=-05:00".to_string()],
+            |_| None,
+        );
+        assert_eq!(cli_eq.map(|o| o.timezone_offset_minutes), Ok(-300));
+
+        assert!(
+            parse_cli_args_with_env(
+                vec!["--timezone".to_string(), "+15:00".to_string()],
+                |_| None
+            )
+            .is_err()
+        );
+        assert!(
+            parse_cli_args_with_env(Vec::<String>::new(), |k| {
+                (k == "RSPREADSHEET_TIMEZONE").then(|| "invalid".to_string())
+            })
+            .is_err()
+        );
     }
 }

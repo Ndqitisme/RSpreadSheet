@@ -251,9 +251,9 @@ function installBackendObserver(el, nativeSeqByKind, isBridgeReady) {
 
       switch (prop) {
         case 'loadBytes':
-          return async (bytes, recalculate) => {
+          return async (...args) => {
             const seqBefore = nativeSeqByKind.load ?? 0;
-            await target.loadBytes(bytes, recalculate);
+            await target.loadBytes(...args);
             emitSheetIfNotNative('load', seqBefore);
           };
 
@@ -442,6 +442,10 @@ async function bootstrap() {
       code: d.code !== undefined ? String(d.code) : null,
       message: d.message || 'Spreadsheet error',
       retryable: Boolean(d.retryable),
+      ...(typeof d.rejectedCount === 'number' ? { rejectedCount: d.rejectedCount } : {}),
+      ...(typeof d.localChangeUnsynced === 'boolean'
+        ? { localChangeUnsynced: d.localChangeUnsynced }
+        : {}),
     });
   });
 
@@ -833,6 +837,12 @@ async function bootstrap() {
           return;
         }
 
+        case 'clearUnsupportedContent': {
+          el.clearUnsupportedContent?.();
+          postResponseOk(requestId, { cleared: true });
+          return;
+        }
+
         case 'exportCsv': {
           const sheetIdx =
             typeof params?.sheetIndex === 'number'
@@ -999,6 +1009,24 @@ async function bootstrap() {
                 code: String(syncErr.code),
                 message: syncErr.message,
                 retryable: Boolean(syncErr.retryable),
+                ...(syncErr.clientProtocolVersion !== undefined
+                  ? { clientProtocolVersion: syncErr.clientProtocolVersion }
+                  : {}),
+                ...(syncErr.serverProtocolVersion !== undefined
+                  ? { serverProtocolVersion: syncErr.serverProtocolVersion }
+                  : {}),
+                ...(syncErr.upgradeTarget !== undefined
+                  ? { upgradeTarget: syncErr.upgradeTarget }
+                  : {}),
+                ...(syncErr.rejectedSeq !== undefined
+                  ? { rejectedSeq: syncErr.rejectedSeq }
+                  : {}),
+                ...(syncErr.rejectedCount !== undefined
+                  ? { rejectedCount: syncErr.rejectedCount }
+                  : {}),
+                ...(syncErr.localChangeUnsynced !== undefined
+                  ? { localChangeUnsynced: Boolean(syncErr.localChangeUnsynced) }
+                  : {}),
               });
             },
           });

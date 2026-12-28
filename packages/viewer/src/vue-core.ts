@@ -20,6 +20,24 @@ export type ViewerMountFn = (
   options?: ViewerOptions,
 ) => ViewerInstance;
 
+interface ViewerGlobalScope {
+  RSpreadsheetViewer?: { mount?: ViewerMountFn };
+  RSpreadsheetViewerVue2?: unknown;
+  RSpreadsheetViewerVue3?: unknown;
+  Vue?: { h?: Vue3RenderH };
+}
+
+/** Resolves `globalThis.RSpreadsheetViewer.mount` for single-`<script>` Vue IIFE wrappers. */
+export function resolveGlobalViewerMount(wrapperName: string): ViewerMountFn {
+  const g = globalThis as ViewerGlobalScope;
+  if (!g.RSpreadsheetViewer?.mount) {
+    throw new Error(
+      `${wrapperName} requires rspreadsheet-viewer.iife.js to be loaded first.`,
+    );
+  }
+  return g.RSpreadsheetViewer.mount;
+}
+
 export interface VueComponentContext {
   $refs: Record<string, HTMLElement | undefined>;
   $emit(event: string, ...args: unknown[]): void;

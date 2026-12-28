@@ -193,11 +193,16 @@ impl WorkbookEngine {
             return spans.to_vec();
         }
         let mut beside = Vec::new();
-        for [first, last] in spans.as_chunks::<2>().0 {
-            let before = (0..*first).rev().take_while(is_hidden).last();
-            let after = (last + 1..len).take_while(is_hidden).last();
+        for &[first, last] in spans.as_chunks::<2>().0 {
+            if first >= len || first > last {
+                continue;
+            }
+            let last = last.min(len - 1);
+            let before = (0..first).rev().take_while(is_hidden).last();
+            let after_start = last.saturating_add(1);
+            let after = (after_start..len).take_while(is_hidden).last();
             beside.extend(before.into_iter().flat_map(|i| [i, first - 1]));
-            beside.extend(after.into_iter().flat_map(|i| [last + 1, i]));
+            beside.extend(after.into_iter().flat_map(|i| [after_start, i]));
         }
         beside
     }
@@ -460,7 +465,7 @@ impl WorkbookEngine {
                 kept + &suffix
             })
             .find(|name| self.wb.sheet_by_name(name).is_none())
-            .expect("fewer sheets than numbers")
+            .unwrap_or_else(|| format!("{base} (copy)"))
     }
 
     pub fn duplicate_sheet_native(
@@ -511,10 +516,50 @@ impl WorkbookEngine {
                 .map(|d| d.id.saturating_add(1))
                 .max()
                 .unwrap_or(1);
+            let next_table_id = self
+                .wb
+                .sheets
+                .iter()
+                .flat_map(|s| &s.tables)
+                .map(|t| t.id.saturating_add(1))
+                .max()
+                .unwrap_or(1);
+            let mut used_table_names_lower: Vec<String> = self
+                .wb
+                .sheets
+                .iter()
+                .flat_map(|s| &s.tables)
+                .map(|t| t.name.to_ascii_lowercase())
+                .collect();
+            let mut table_renames: Vec<(String, String)> = Vec::new();
             let mut copy = self.wb.sheets[sheet as usize].clone();
             (copy.id, copy.name) = (id, name.clone());
             copy.visible = SheetVisibility::Visible;
-            copy.tables.clear();
+            for (offset, table) in copy.tables.iter_mut().enumerate() {
+                let new_id = next_table_id.saturating_add(offset as u32);
+                let old_name = table.name.clone();
+                let new_name = rspreadsheet_model::allocate_unique_table_name(
+                    &old_name,
+                    new_id,
+                    &mut used_table_names_lower,
+                );
+                table.id = new_id;
+                table.name = new_name.clone();
+                table.display_name = new_name.clone();
+                for col in &mut table.columns {
+                    if let Some(ref mut f) = col.calculated_column_formula {
+                        *f = rspreadsheet_model::rewrite_table_name_in_formula(
+                            f, &old_name, &new_name,
+                        );
+                    }
+                    if let Some(ref mut f) = col.totals_row_formula {
+                        *f = rspreadsheet_model::rewrite_table_name_in_formula(
+                            f, &old_name, &new_name,
+                        );
+                    }
+                }
+                table_renames.push((old_name, new_name));
+            }
             for (offset, d) in copy.drawings.iter_mut().enumerate() {
                 d.id = next_drawing_id.saturating_add(offset as u32);
             }
@@ -555,7 +600,11 @@ impl WorkbookEngine {
             self.fallback_undo.record(snap);
             for (at, text, is_cse_array, loaded_da, loaded_rect) in formulas {
                 let coord = CellCoord::new(id, at.row, at.col);
-                let rewritten = rewrite_sheet_refs_in_formula(&text, &orig_name, &name);
+                let mut rewritten = rewrite_sheet_refs_in_formula(&text, &orig_name, &name);
+                for (old_tbl, new_tbl) in &table_renames {
+                    rewritten =
+                        rspreadsheet_model::rewrite_table_name_in_formula(&rewritten, old_tbl, new_tbl);
+                }
                 if let Ok(mut rec) = self.bind_formula_with_locale_fallback(coord, &rewritten, true)
                 {
                     rec.is_cse_array = is_cse_array;
@@ -581,7 +630,11 @@ impl WorkbookEngine {
                 verbatim_on_sheet
             {
                 let coord = CellCoord::new(id, at.row, at.col);
-                let rewritten = rewrite_sheet_refs_in_formula(&xml_formula, &orig_name, &name);
+                let mut rewritten = rewrite_sheet_refs_in_formula(&xml_formula, &orig_name, &name);
+                for (old_tbl, new_tbl) in &table_renames {
+                    rewritten =
+                        rspreadsheet_model::rewrite_table_name_in_formula(&rewritten, old_tbl, new_tbl);
+                }
                 self.register_verbatim_formula(
                     coord,
                     rewritten,
@@ -637,8 +690,142 @@ impl WorkbookEngine {
             .filter(|at| at.sheet == from)
             .map(|at| CellCoord::new(to, at.row, at.col))
             .collect();
+        self.remap_copied_sheet_table_formulas(from, to, &copied, now)?;
         self.reconcile_formulas_from_collab(&copied);
         self.follow_sheet_copy(from, to, now)
+    }
+
+    /// Remaps CRDT structured table references on a newly duplicated worksheet `to` so unqualified
+    /// (`[@Col]`) and qualified (`Bang1[Col]`) references bind to `to`'s copied table IDs/names
+    /// BEFORE `reconcile_formulas_from_collab` projects them (preventing `#REF!` on both local and
+    /// remote peers).
+    #[cfg(feature = "collab")]
+    fn remap_copied_sheet_table_formulas(
+        &mut self,
+        from: SheetId,
+        to: SheetId,
+        copied: &[CellCoord],
+        now: u64,
+    ) -> Result<(), WasmEngineError> {
+        let table_map: Vec<(u32, u32, String, String)> = match (
+            self.wb.sheet(from),
+            self.wb.sheet(to),
+        ) {
+            (Some(src), Some(dst)) => src
+                .tables
+                .iter()
+                .zip(dst.tables.iter())
+                .map(|(st, dt)| (st.id, dt.id, st.name.clone(), dt.name.clone()))
+                .collect(),
+            _ => Vec::new(),
+        };
+        if table_map.is_empty() {
+            return Ok(());
+        }
+
+        let mut updates: Vec<(CellCoord, CellValue, String, bool)> = Vec::new();
+        for &coord in copied {
+            let Some(raw_collab_src) = self.collab.cell_formula(coord).map(str::to_string) else {
+                continue;
+            };
+            let is_cse_array = self.collab.cell_is_cse_array(coord);
+            let cached_val = self
+                .wb
+                .sheet(coord.sheet)
+                .map(|s| s.get_value(coord.row, coord.col))
+                .unwrap_or(CellValue::Empty);
+            let (unwrapped, meta_is_da, meta_array_ref) =
+                rspreadsheet_model::formula_refs::decode_crdt_array_formula_meta(&raw_collab_src);
+            if is_encoded_crdt_formula(unwrapped) {
+                if let Some(mut anchored) = decode_anchored_formula(unwrapped) {
+                    let mut changed = false;
+                    super::clip::for_each_reference(&mut anchored, |node| {
+                        if let ExprAst::StructuredRef {
+                            table_name,
+                            table_sheet,
+                            table_id,
+                            ..
+                        } = node
+                        {
+                            let targets_from =
+                                table_sheet.is_none() || *table_sheet == Some(from);
+                            if !targets_from {
+                                return;
+                            }
+                            let matched = table_id
+                                .and_then(|tid| {
+                                    table_map.iter().find(|(old_id, _, _, _)| *old_id == tid)
+                                })
+                                .or_else(|| {
+                                    (!table_name.is_empty()).then(|| {
+                                        table_map.iter().find(|(_, _, old_nm, _)| {
+                                            rspreadsheet_model::excel_names_eq_ignore_case(
+                                                old_nm,
+                                                table_name.as_ref(),
+                                            )
+                                        })
+                                    })?
+                                });
+                            if let Some(&(_, new_id, _, ref new_name)) = matched {
+                                *table_id = Some(new_id);
+                                if *table_sheet == Some(from) {
+                                    *table_sheet = Some(to);
+                                }
+                                if !table_name.is_empty() {
+                                    *table_name = new_name.clone().into_boxed_str();
+                                }
+                                changed = true;
+                            }
+                        }
+                    });
+                    if changed {
+                        let reencoded = encode_anchored_formula(&self.wb, &anchored);
+                        let wrapped =
+                            rspreadsheet_model::formula_refs::encode_crdt_array_formula_meta(
+                                &reencoded,
+                                meta_is_da,
+                                meta_array_ref,
+                            );
+                        updates.push((coord, cached_val, wrapped, is_cse_array));
+                    }
+                }
+            } else {
+                let mut rewritten = unwrapped.to_string();
+                for (_, _, old_nm, new_nm) in &table_map {
+                    rewritten = rspreadsheet_model::rewrite_table_name_in_formula(
+                        &rewritten, old_nm, new_nm,
+                    );
+                }
+                if rewritten != unwrapped {
+                    let wrapped = rspreadsheet_model::formula_refs::encode_crdt_array_formula_meta(
+                        &rewritten,
+                        meta_is_da,
+                        meta_array_ref,
+                    );
+                    updates.push((coord, cached_val, wrapped, is_cse_array));
+                }
+            }
+        }
+
+        for (coord, cached_val, new_src, is_cse_array) in updates {
+            let crdt_val = CrdtValue::from_model(&cached_val, &self.wb);
+            self.collab.try_apply_local_mutation(
+                &mut self.wb,
+                LocalMutation::SetCellContent {
+                    sheet: coord.sheet,
+                    row: coord.row,
+                    col: coord.col,
+                    content: CellContent {
+                        value: crdt_val,
+                        formula: Some(new_src),
+                        is_cse_array,
+                    },
+                },
+                now,
+            )?;
+        }
+        self.collab.project_if_stale(&mut self.wb);
+        Ok(())
     }
 }
 

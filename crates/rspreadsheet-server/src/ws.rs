@@ -176,6 +176,7 @@ struct RoomInfoResponse {
     wal_bytes: u64,
     dirty_since_save: bool,
     role: &'static str,
+    room_timezone_offset_minutes: i32,
 }
 
 #[derive(Serialize)]
@@ -237,7 +238,7 @@ async fn handle_health(
 
     let body = HealthResponse {
         status: "ok",
-        protocol: "rsws-v1",
+        protocol: "rsws-v2",
         protocol_version: RSWS_PROTOCOL_VERSION,
         active_rooms: state.rooms.room_count(),
     };
@@ -288,6 +289,7 @@ async fn handle_room_info(
         wal_bytes: snap.wal_bytes,
         dirty_since_save: snap.dirty_since_save,
         role: grant.role.as_str(),
+        room_timezone_offset_minutes: snap.room_timezone_offset_minutes,
     };
     (StatusCode::OK, security_headers(), Json(body)).into_response()
 }
@@ -1435,11 +1437,13 @@ async fn run_rsws_connection<S: AsyncRead + AsyncWrite + Unpin>(
 
                         match frame {
                             RswsFrame::OpDelta(op_frame) => {
+                                let op_client_seq = op_frame.client_seq;
                                 if !op_bucket.try_acquire() {
-                                    if send_error_frame(
+                                    if send_error_frame_with_seq(
                                         &mut socket,
                                         rsws_error_code::RATE_LIMITED,
                                         "OP_DELTA rate limit exceeded; slow down and retry.",
+                                        op_client_seq,
                                     )
                                     .await
                                     .is_err()
@@ -1457,10 +1461,11 @@ async fn run_rsws_connection<S: AsyncRead + AsyncWrite + Unpin>(
                                         }
                                     }
                                     Err(OpDeltaReject::ForbiddenWrite) => {
-                                        if send_error_frame(
+                                        if send_error_frame_with_seq(
                                             &mut socket,
                                             rsws_error_code::FORBIDDEN_WRITE,
                                             "Read-only session is not permitted to modify the workbook.",
+                                            op_client_seq,
                                         )
                                         .await
                                         .is_err()
@@ -1469,10 +1474,11 @@ async fn run_rsws_connection<S: AsyncRead + AsyncWrite + Unpin>(
                                         }
                                     }
                                     Err(OpDeltaReject::MalformedDelta(reason)) => {
-                                        if send_error_frame(
+                                        if send_error_frame_with_seq(
                                             &mut socket,
                                             rsws_error_code::MALFORMED_FRAME,
                                             format!("Invalid RSOP delta payload: {reason}"),
+                                            op_client_seq,
                                         )
                                         .await
                                         .is_err()
@@ -1481,10 +1487,11 @@ async fn run_rsws_connection<S: AsyncRead + AsyncWrite + Unpin>(
                                         }
                                     }
                                     Err(OpDeltaReject::FrameTooLarge(reason)) => {
-                                        if send_error_frame(
+                                        if send_error_frame_with_seq(
                                             &mut socket,
                                             rsws_error_code::FRAME_TOO_LARGE,
                                             reason,
+                                            op_client_seq,
                                         )
                                         .await
                                         .is_err()
@@ -1497,10 +1504,11 @@ async fn run_rsws_connection<S: AsyncRead + AsyncWrite + Unpin>(
                                             StorageError::LimitExceeded { .. } => rsws_error_code::SERVER_BUSY,
                                             _ => rsws_error_code::INTERNAL_ERROR,
                                         };
-                                        if send_error_frame(
+                                        if send_error_frame_with_seq(
                                             &mut socket,
                                             code,
                                             storage_err.to_string(),
+                                            op_client_seq,
                                         )
                                         .await
                                         .is_err()
@@ -1556,7 +1564,7 @@ async fn run_rsws_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         let _ = send_error_and_close(
                             &mut socket,
                             rsws_error_code::MALFORMED_FRAME,
-                            "RSWS v1 requires binary WebSocket frames; text frames are not supported.",
+                            "RSWS requires binary WebSocket frames; text frames are not supported.",
                         )
                         .await;
                         break;
@@ -1647,7 +1655,7 @@ async fn wait_for_client_hello<S: AsyncRead + AsyncWrite + Unpin>(
                 let _ = send_error_and_close(
                     socket,
                     rsws_error_code::MALFORMED_FRAME,
-                    "RSWS v1 requires binary WebSocket frames; text frames are not supported.",
+                    "RSWS requires binary WebSocket frames; text frames are not supported.",
                 )
                 .await;
                 return Err(());
@@ -1692,6 +1700,15 @@ async fn send_error_frame<S: AsyncRead + AsyncWrite + Unpin>(
     error_code: u16,
     reason: impl Into<String>,
 ) -> Result<(), ()> {
+    send_error_frame_with_seq(socket, error_code, reason, None).await
+}
+
+async fn send_error_frame_with_seq<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: &mut ServerWsSocket<S>,
+    error_code: u16,
+    reason: impl Into<String>,
+    rejected_client_seq: Option<u64>,
+) -> Result<(), ()> {
     let mut reason_str = reason.into();
     if reason_str.len() > 4096 {
         // Truncate safely on a UTF-8 char boundary.
@@ -1704,6 +1721,7 @@ async fn send_error_frame<S: AsyncRead + AsyncWrite + Unpin>(
     let frame = RswsFrame::Error(ErrorFrame {
         error_code,
         reason: reason_str,
+        rejected_client_seq,
     });
     let Ok(bytes) = encode_rsws_frame(&frame) else {
         return Err(());

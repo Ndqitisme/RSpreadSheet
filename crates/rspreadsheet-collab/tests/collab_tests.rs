@@ -922,7 +922,7 @@ fn rsws_v1_matches_typescript_golden_wire_vectors_byte_for_byte() {
                 state_vector: vec![1, 2, 3, 255],
                 display_name: Some("Nguyễn Minh Anh".to_owned()),
             }),
-            "010101100070686f6e672d6b652d746f616e2d5134060034383239313004000000010203ff11004e677579e1bb856e204d696e6820416e68",
+            "010201100070686f6e672d6b652d746f616e2d5134060034383239313004000000010203ff11004e677579e1bb856e204d696e6820416e68",
         ),
         (
             "hello_min",
@@ -933,7 +933,7 @@ fn rsws_v1_matches_typescript_golden_wire_vectors_byte_for_byte() {
                 state_vector: Vec::new(),
                 display_name: None,
             }),
-            "0101000d006d696e696d616c2d68656c6c6f000000000000",
+            "0102000d006d696e696d616c2d68656c6c6f000000000000",
         ),
         (
             "welcome",
@@ -954,8 +954,20 @@ fn rsws_v1_matches_typescript_golden_wire_vectors_byte_for_byte() {
                     },
                     RswsPeerPresence::new(8, "Viewer", 5, SheetId(0)),
                 ],
+                room_timezone_offset_minutes: 0,
             }),
             "02040302010b0500000052534f50010200030700000000020012005472e1baa76e2048e1bbaf75204ce1bb9963000400000f0000000a00000001000000140000000500000000080000000500000600566965776572",
+        ),
+        (
+            "welcome_tz_plus7",
+            RswsFrame::ServerWelcome(ServerWelcomeFrame {
+                assigned_peer_id: 9,
+                color_slot: 2,
+                missing_delta: vec![1, 2],
+                active_peers: Vec::new(),
+                room_timezone_offset_minutes: 420,
+            }),
+            "080109000000020200000001020000a401",
         ),
         (
             "op_delta_full",
@@ -1048,6 +1060,7 @@ fn rsws_v1_matches_typescript_golden_wire_vectors_byte_for_byte() {
             RswsFrame::Error(ErrorFrame {
                 error_code: rsws_error_code::AUTH_FAILED,
                 reason: "Sai mã PIN phòng họp (thử lại sau)".to_owned(),
+                rejected_client_seq: None,
             }),
             "7fd1072a00536169206dc3a32050494e207068c3b26e672068e1bb8d7020287468e1bbad206ce1baa1692073617529",
         ),
@@ -1056,8 +1069,18 @@ fn rsws_v1_matches_typescript_golden_wire_vectors_byte_for_byte() {
             RswsFrame::Error(ErrorFrame {
                 error_code: 0x07d1,
                 reason: "PIN".to_owned(),
+                rejected_client_seq: None,
             }),
             "7fd107030050494e",
+        ),
+        (
+            "error_frame_with_rejected_seq",
+            RswsFrame::Error(ErrorFrame {
+                error_code: rsws_error_code::FORBIDDEN_WRITE,
+                reason: "RO".to_owned(),
+                rejected_client_seq: Some(42),
+            }),
+            "7d01d4070200524f2a00000000000000",
         ),
     ];
 
@@ -1214,14 +1237,14 @@ fn rsws_v1_enforces_16_mib_hard_ceiling_and_rejects_reserved_flags_and_corrupted
 
     // 4. Unsupported protocol version
     let mut bad_ver = encode_rsws_frame(&RswsFrame::ClientHello(ClientHelloFrame {
-        protocol_version: 1,
+        protocol_version: RSWS_PROTOCOL_VERSION,
         room_id: "r".to_owned(),
         auth_token_or_pin: String::new(),
         state_vector: Vec::new(),
         display_name: None,
     }))
     .unwrap();
-    bad_ver[1] = 2;
+    bad_ver[1] = 1;
     assert_eq!(
         decode_rsws_frame(&bad_ver).unwrap_err().kind,
         RswsErrorKind::UnsupportedProtocolVersion
@@ -1229,7 +1252,7 @@ fn rsws_v1_enforces_16_mib_hard_ceiling_and_rejects_reserved_flags_and_corrupted
 
     // 5. Reserved flag bits across all flag-bearing frames
     let mut bad_hello_flags = encode_rsws_frame(&RswsFrame::ClientHello(ClientHelloFrame {
-        protocol_version: 1,
+        protocol_version: RSWS_PROTOCOL_VERSION,
         room_id: "r".to_owned(),
         auth_token_or_pin: String::new(),
         state_vector: Vec::new(),
@@ -1290,6 +1313,7 @@ fn rsws_v1_enforces_16_mib_hard_ceiling_and_rejects_reserved_flags_and_corrupted
         color_slot: 0,
         missing_delta: Vec::new(),
         active_peers: Vec::new(),
+        room_timezone_offset_minutes: 0,
     }))
     .unwrap();
     bad_color[5] = 12;
@@ -3837,4 +3861,314 @@ fn b1_cell_protection_rsop_and_rssn_v2_roundtrip_and_backwards_compat() {
         decode_rsop_delta(&raw_delta),
         Err(CollabError::CorruptedPayload { .. })
     ));
+}
+
+#[test]
+fn chunked_attachments_are_idempotent_out_of_order_rollback_safe_and_recover_on_reconnect() {
+    use rspreadsheet_collab::oplog::{BaselineSyncChunk, CrdtOp, OpId, OpPayload};
+    use std::sync::Arc;
+
+    // 1. Build a host workbook carrying a multi-chunk raw ZIP part (12 KiB).
+    let mut host_wb = Workbook::new();
+    host_wb.sheets[0].ensure_grid_size(2, 2).unwrap();
+    let payload: Vec<u8> = (0..12_288).map(|i| ((i * 31) % 251) as u8).collect();
+    host_wb
+        .unknown_parts
+        .raw_zip_entries
+        .insert("xl/media/chunked_test.bin".to_string(), Arc::from(payload.as_slice()));
+
+    let mut host = CollabReplica::new(1);
+    host.bootstrap_from_workbook(&host_wb, 100);
+
+    let empty_sv = StateVector::default().encode();
+    let deltas = host.export_deltas_since(&empty_sv, 6 * 1024).unwrap();
+    assert!(
+        deltas.len() >= 3,
+        "expected multiple chunked deltas, got {}",
+        deltas.len()
+    );
+
+    // 2. Out-of-order delivery (reverse order!) + duplicate replay of every delta MUST succeed
+    //    idempotently and reconstruct the exact 12 KiB attachment.
+    let mut wb_ooo = Workbook::empty();
+    let mut peer_ooo = CollabReplica::new(2);
+    for d in deltas.iter().rev() {
+        peer_ooo.import_remote_delta(&mut wb_ooo, d, 200).unwrap();
+    }
+    for d in &deltas {
+        peer_ooo.import_remote_delta(&mut wb_ooo, d, 201).unwrap();
+    }
+    assert_eq!(
+        wb_ooo
+            .unknown_parts
+            .raw_zip_entries
+            .get("xl/media/chunked_test.bin")
+            .map(|b| b.as_ref()),
+        Some(payload.as_slice())
+    );
+
+    // 3. Batch rollback on error: chunk 0 followed by an overlapping chunk 1 in the same delta
+    //    batch must pass decode, fail inside the reassembler, and roll back chunk 0 cleanly so a
+    //    subsequent valid stream with a different total_len succeeds.
+    let bad_batch = encode_rsop_delta(&[
+        CrdtOp {
+            id: OpId::new(0, 1),
+            hlc: Hlc::ZERO,
+            payload: OpPayload::WorkbookBaselineSync(Box::new(
+                BaselineSyncChunk::RawZipEntryChunk {
+                    path: "xl/media/rollback.bin".to_string(),
+                    total_len: 100,
+                    offset: 0,
+                    bytes: Arc::from(vec![1u8; 50]),
+                },
+            )),
+        },
+        CrdtOp {
+            id: OpId::new(0, 1),
+            hlc: Hlc::ZERO,
+            payload: OpPayload::WorkbookBaselineSync(Box::new(
+                BaselineSyncChunk::RawZipEntryChunk {
+                    path: "xl/media/rollback.bin".to_string(),
+                    total_len: 100,
+                    offset: 25,
+                    bytes: Arc::from(vec![2u8; 50]), // overlaps [0..50) -> reassembler error + rollback
+                },
+            )),
+        },
+    ]);
+    let mut wb_rb = Workbook::new();
+    let mut peer_rb = CollabReplica::new(3);
+    peer_rb.bootstrap_from_workbook(&wb_rb, 250);
+    assert!(peer_rb.import_remote_delta(&mut wb_rb, &bad_batch, 300).is_err());
+    // Now deliver a clean 2-chunk stream for the same path with different total_len (60 bytes):
+    // must succeed because chunk 0 (total_len=100) was rolled back!
+    let good_stream = encode_rsop_delta(&[
+        CrdtOp {
+            id: OpId::new(0, 1),
+            hlc: Hlc::ZERO,
+            payload: OpPayload::WorkbookBaselineSync(Box::new(
+                BaselineSyncChunk::RawZipEntryChunk {
+                    path: "xl/media/rollback.bin".to_string(),
+                    total_len: 60,
+                    offset: 0,
+                    bytes: Arc::from(vec![7u8; 30]),
+                },
+            )),
+        },
+        CrdtOp {
+            id: OpId::new(0, 1),
+            hlc: Hlc::ZERO,
+            payload: OpPayload::WorkbookBaselineSync(Box::new(
+                BaselineSyncChunk::RawZipEntryChunk {
+                    path: "xl/media/rollback.bin".to_string(),
+                    total_len: 60,
+                    offset: 30,
+                    bytes: Arc::from(vec![8u8; 30]),
+                },
+            )),
+        },
+    ]);
+    peer_rb.import_remote_delta(&mut wb_rb, &good_stream, 301).unwrap();
+    assert_eq!(
+        wb_rb
+            .unknown_parts
+            .raw_zip_entries
+            .get("xl/media/rollback.bin")
+            .map(|b| b.len()),
+        Some(60)
+    );
+
+    // 4. Mid-catch-up disconnect & reconnect recovery: client receives chunk 0 AND one live edit
+    //    from peer 1 (so its StateVector is non-empty!) before disconnecting, then reconnects.
+    let s0 = host_wb.sheets[0].id;
+    let r0 = host_wb.sheets[0].rows.id_at(0).unwrap();
+    let c0 = host_wb.sheets[0].cols.id_at(0).unwrap();
+    host.apply_local_mutation(
+        &mut host_wb,
+        LocalMutation::SetCell {
+            sheet: s0,
+            row: r0,
+            col: c0,
+            value: CrdtValue::number(99.0),
+            formula: None,
+        },
+        400,
+    );
+    let live_edit_delta = host.export_delta_since(&host.encode_state_vector()).unwrap();
+    let _ = live_edit_delta;
+    let all_deltas = host.export_deltas_since(&empty_sv, 6 * 1024).unwrap();
+    let mut wb_reconn = Workbook::empty();
+    let mut peer_reconn = CollabReplica::new(4);
+    // Receive ONLY the first delta (partial attachment) + the last delta (which has peer 1's live edit)
+    peer_reconn
+        .import_remote_delta(&mut wb_reconn, &all_deltas[0], 410)
+        .unwrap();
+    let partial_sv_before = peer_reconn.encode_state_vector();
+    // Simulate a live op making remote_sv non-empty while bootstrap_watermark is NOT yet covered:
+    let mut live_only_sv = StateVector::default();
+    live_only_sv.mark_seen(OpId::new(99, 1));
+    let reconnect_deltas = host
+        .export_deltas_since(&live_only_sv.encode(), 6 * 1024)
+        .unwrap();
+    let _ = partial_sv_before;
+    for d in &reconnect_deltas {
+        peer_reconn
+            .import_remote_delta(&mut wb_reconn, d, 420)
+            .unwrap();
+    }
+    assert_eq!(
+        wb_reconn
+            .unknown_parts
+            .raw_zip_entries
+            .get("xl/media/chunked_test.bin")
+            .map(|b| b.as_ref()),
+        Some(payload.as_slice()),
+        "reconnecting with non-empty StateVector before bootstrap completion must finish attachment sync"
+    );
+}
+
+#[test]
+fn chunk_reassembler_resets_on_chunk_size_change_caps_chunk_count_and_rolls_back_mixed_batch() {
+    use std::sync::Arc;
+    use rspreadsheet_collab::CellContent;
+    use rspreadsheet_collab::oplog::{BaselineSyncChunk, CrdtOp, OpId, OpPayload};
+
+    let mut wb = Workbook::empty();
+    let s0 = SheetId(0);
+    wb.push_sheet(SheetStore::with_dimensions(s0, "Sheet1", 2, 2))
+        .unwrap();
+    let r0 = wb.sheets[0].rows.id_at(0).unwrap();
+    let c0 = wb.sheets[0].cols.id_at(0).unwrap();
+
+    let mut peer = CollabReplica::new(10);
+    peer.bootstrap_from_workbook(&wb, 1_000);
+
+    // 1. Reconnect with different chunk size: receive first 20 bytes of a 100-byte payload, then
+    //    reconnect and re-receive the same payload in 40+60 byte chunks starting at offset 0.
+    let expected: Vec<u8> = (0u8..100).collect();
+    let partial_old = encode_rsop_delta(&[CrdtOp {
+        id: OpId::new(0, 1),
+        hlc: Hlc::ZERO,
+        payload: OpPayload::WorkbookBaselineSync(Box::new(
+            BaselineSyncChunk::RawZipEntryChunk {
+                path: "xl/media/reconn_resize.bin".to_string(),
+                total_len: 100,
+                offset: 0,
+                bytes: Arc::from(&expected[..20]),
+            },
+        )),
+    }]);
+    peer.import_remote_delta(&mut wb, &partial_old, 1_010).unwrap();
+
+    let new_c0 = encode_rsop_delta(&[CrdtOp {
+        id: OpId::new(0, 1),
+        hlc: Hlc::ZERO,
+        payload: OpPayload::WorkbookBaselineSync(Box::new(
+            BaselineSyncChunk::RawZipEntryChunk {
+                path: "xl/media/reconn_resize.bin".to_string(),
+                total_len: 100,
+                offset: 0,
+                bytes: Arc::from(&expected[..40]),
+            },
+        )),
+    }]);
+    let new_c1 = encode_rsop_delta(&[CrdtOp {
+        id: OpId::new(0, 1),
+        hlc: Hlc::ZERO,
+        payload: OpPayload::WorkbookBaselineSync(Box::new(
+            BaselineSyncChunk::RawZipEntryChunk {
+                path: "xl/media/reconn_resize.bin".to_string(),
+                total_len: 100,
+                offset: 40,
+                bytes: Arc::from(&expected[40..]),
+            },
+        )),
+    }]);
+    peer.import_remote_delta(&mut wb, &new_c0, 1_020).unwrap();
+    peer.import_remote_delta(&mut wb, &new_c1, 1_030).unwrap();
+    assert_eq!(
+        wb.unknown_parts
+            .raw_zip_entries
+            .get("xl/media/reconn_resize.bin")
+            .map(|b| b.as_ref()),
+        Some(expected.as_slice()),
+        "reconnecting with a different chunk size at offset 0 must reset stale stream cleanly"
+    );
+
+    // 2. Mixed batch atomicity: a valid cell edit followed by an invalid overlapping chunk MUST
+    //    fail and leave wb, oplog, and StateVector completely unchanged.
+    let sv_before = peer.encode_state_vector();
+    let mixed_bad = encode_rsop_delta(&[
+        CrdtOp {
+            id: OpId::new(22, 1),
+            hlc: Hlc::new(1_040, 0, 22),
+            payload: OpPayload::SetCellContent {
+                coord: CellCoord::new(s0, r0, c0),
+                content: CellContent {
+                    value: CrdtValue::number(777.0),
+                    formula: None,
+                    is_cse_array: false,
+                },
+            },
+        },
+        CrdtOp {
+            id: OpId::new(0, 1),
+            hlc: Hlc::ZERO,
+            payload: OpPayload::WorkbookBaselineSync(Box::new(
+                BaselineSyncChunk::RawZipEntryChunk {
+                    path: "xl/media/atomic_bad.bin".to_string(),
+                    total_len: 50,
+                    offset: 0,
+                    bytes: Arc::from(vec![1u8; 25]),
+                },
+            )),
+        },
+        CrdtOp {
+            id: OpId::new(0, 1),
+            hlc: Hlc::ZERO,
+            payload: OpPayload::WorkbookBaselineSync(Box::new(
+                BaselineSyncChunk::RawZipEntryChunk {
+                    path: "xl/media/atomic_bad.bin".to_string(),
+                    total_len: 50,
+                    offset: 10,
+                    bytes: Arc::from(vec![2u8; 25]),
+                },
+            )),
+        },
+    ]);
+    assert!(
+        peer.import_remote_delta(&mut wb, &mixed_bad, 1_040).is_err(),
+        "mixed batch with overlapping chunk must fail"
+    );
+    assert_eq!(
+        peer.encode_state_vector(),
+        sv_before,
+        "StateVector must not advance when a mixed batch rolls back"
+    );
+    assert_eq!(
+        wb.sheets[0].get_value(r0, c0),
+        CellValue::Empty,
+        "cell mutation preceding a failing chunk in the same batch must not be committed"
+    );
+
+    // 3. Per-stream chunk count cap: >4096 tiny 1-byte chunks for one stream must be rejected.
+    let tiny_ops: Vec<CrdtOp> = (0u32..4097)
+        .map(|off| CrdtOp {
+            id: OpId::new(0, 1),
+            hlc: Hlc::ZERO,
+            payload: OpPayload::WorkbookBaselineSync(Box::new(
+                BaselineSyncChunk::RawZipEntryChunk {
+                    path: "xl/media/tiny_flood.bin".to_string(),
+                    total_len: 5000,
+                    offset: off,
+                    bytes: Arc::from(vec![0x41u8; 1]),
+                },
+            )),
+        })
+        .collect();
+    let tiny_delta = encode_rsop_delta(&tiny_ops);
+    assert!(
+        peer.import_remote_delta(&mut wb, &tiny_delta, 1_050).is_err(),
+        "stream exceeding 4096 chunks must be rejected"
+    );
 }

@@ -65,6 +65,11 @@ pub fn detect_format_magic(bytes: &[u8]) -> SpreadsheetFileFormat {
     }
 }
 
+/// Default workbook-wide ceiling on total materialized row + column axis slots across all sheets
+/// (`4,000,000` slots, allowing multiple large sheets while preventing multi-sheet sparse
+/// bottom-row allocation amplification).
+pub const DEFAULT_MAX_TOTAL_AXIS_SLOTS: u64 = 4_000_000;
+
 /// Configuration options controlling `.xlsx` and `.csv` import behavior.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct LoadOptions {
@@ -91,9 +96,19 @@ pub struct LoadOptions {
     ///   `max_uncompressed_bytes` when the caller explicitly configured a custom ceiling.
     /// - `Some(bytes)`: enforces `bytes` as the streamed XML ceiling (e.g. `256 MiB` on server).
     pub max_streamed_uncompressed_bytes: Option<u64>,
+    /// Optional workbook-wide ceiling on cumulative materialized row + column axis slots across all
+    /// worksheets (`None` defaults to [`DEFAULT_MAX_TOTAL_AXIS_SLOTS`]).
+    pub max_total_axis_slots: Option<u64>,
 }
 
 impl LoadOptions {
+    /// Resolves the effective workbook-wide materialized axis-slot ceiling.
+    #[inline]
+    pub(crate) fn effective_max_total_axis_slots(&self) -> u64 {
+        self.max_total_axis_slots
+            .unwrap_or(DEFAULT_MAX_TOTAL_AXIS_SLOTS)
+    }
+
     /// Resolves `(max_buffered_bytes, max_streamed_bytes, max_combined_bytes)` for
     /// `DecompressionBudget`.
     #[inline]
@@ -131,6 +146,7 @@ impl Default for LoadOptions {
             preserve_leading_zeros_in_csv: true,
             max_uncompressed_bytes: DEFAULT_MAX_UNCOMPRESSED_BYTES,
             max_streamed_uncompressed_bytes: None,
+            max_total_axis_slots: None,
         }
     }
 }

@@ -338,9 +338,6 @@ importers:
       '@rspreadsheet/plugin-sdk':
         specifier: workspace:*
         version: link:../plugin-sdk
-      '@rspreadsheet/theme':
-        specifier: workspace:*
-        version: link:../theme
     devDependencies:
       '@types/react':
         specifier: ^18.3.12

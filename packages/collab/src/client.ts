@@ -25,6 +25,7 @@ import {
 import {
   MemoryOpStore,
   type OfflineOpStore,
+  type RejectedDeltaRecord,
   type StoredSnapshotRecord,
 } from './storage.js';
 import type {
@@ -127,6 +128,61 @@ function isNonRetryableOpRejectionError(errorCode: number): boolean {
     errorCode === RswsErrorCode.FrameTooLarge ||
     errorCode === RswsErrorCode.MalformedFrame
   );
+}
+
+interface ProtocolMismatchMeta {
+  readonly clientProtocolVersion?: number;
+  readonly serverProtocolVersion?: number;
+  readonly upgradeTarget?: 'client' | 'server' | 'unknown';
+}
+
+function parseProtocolVersionMismatchMeta(
+  code: number | string,
+  reason: string,
+): ProtocolMismatchMeta {
+  const match = /Unsupported RSWS protocol version (\d+);\s*expected (\d+)/i.exec(reason);
+  if (match) {
+    const clientVer = Number(match[1]);
+    const serverVer = Number(match[2]);
+    const upgradeTarget: 'client' | 'server' | 'unknown' =
+      clientVer < serverVer ? 'client' : clientVer > serverVer ? 'server' : 'unknown';
+    return {
+      clientProtocolVersion: clientVer,
+      serverProtocolVersion: serverVer,
+      upgradeTarget,
+    };
+  }
+  if (
+    code === 'UNSUPPORTED_PROTOCOL_VERSION' ||
+    (code === RswsErrorCode.InvalidProtocol && /protocol version/i.test(reason))
+  ) {
+    return { upgradeTarget: 'unknown' };
+  }
+  return {};
+}
+
+function attachErrorMeta(error: Error, payload: SyncErrorPayload): Error {
+  const target = error as Error & {
+    code?: number | string;
+    retryable?: boolean;
+    clientProtocolVersion?: number;
+    serverProtocolVersion?: number;
+    upgradeTarget?: 'client' | 'server' | 'unknown';
+  };
+  if (target.code === undefined) {
+    target.code = payload.code;
+  }
+  target.retryable = payload.retryable;
+  if (payload.clientProtocolVersion !== undefined) {
+    target.clientProtocolVersion = payload.clientProtocolVersion;
+  }
+  if (payload.serverProtocolVersion !== undefined) {
+    target.serverProtocolVersion = payload.serverProtocolVersion;
+  }
+  if (payload.upgradeTarget !== undefined) {
+    target.upgradeTarget = payload.upgradeTarget;
+  }
+  return error;
 }
 
 /**
@@ -266,6 +322,40 @@ export class LanCollabClient implements SyncAdapterSession {
     return this.store.getPendingCount(this.config.roomId);
   }
 
+  /** Returns the number of local edits quarantined after server rejection. */
+  async getRejectedCount(): Promise<number> {
+    this.assertNotDisposed();
+    return (await this.store.getRejectedCount?.(this.config.roomId)) ?? 0;
+  }
+
+  /** Lists all local edits quarantined after server rejection without deleting them. */
+  async listRejectedDeltas(): Promise<readonly RejectedDeltaRecord[]> {
+    this.assertNotDisposed();
+    return (await this.store.listRejectedDeltas?.(this.config.roomId)) ?? [];
+  }
+
+  /** Explicitly discards quarantined rejected edits once the user exported or dismissed them. */
+  async discardRejectedDeltas(seqs?: readonly number[]): Promise<number> {
+    this.assertNotDisposed();
+    return this.runSerializedQueueOp(async () => {
+      this.assertNotDisposed();
+      return (await this.store.discardRejectedDeltas?.(this.config.roomId, seqs)) ?? 0;
+    });
+  }
+
+  /** Re-queues quarantined rejected edits (e.g. after permissions are restored) and flushes if connected. */
+  async requeueRejectedDeltas(seqs?: readonly number[]): Promise<number> {
+    this.assertNotDisposed();
+    return this.runSerializedQueueOp(async () => {
+      this.assertNotDisposed();
+      const moved = (await this.store.requeueRejectedDeltas?.(this.config.roomId, seqs)) ?? [];
+      if (moved.length > 0 && this.isReadyToSend()) {
+        await this.flushPendingDeltas(this.connectionGen);
+      }
+      return moved.length;
+    });
+  }
+
   subscribe(callbacks: SyncAdapterCallbacks): () => void {
     this.subscribers.add(callbacks);
     return () => {
@@ -362,6 +452,7 @@ export class LanCollabClient implements SyncAdapterSession {
           code: RswsErrorCode.FrameTooLarge,
           message: err.message,
           retryable: false,
+          localChangeUnsynced: true,
         });
       }
       throw err;
@@ -611,15 +702,21 @@ export class LanCollabClient implements SyncAdapterSession {
           : `WebSocket closed (code ${event?.code ?? 1006})`;
 
         // Proxy/transport-level 1009 (Message Too Big) without a preceding RSWS ERROR_FRAME(1003):
-        // evict the rejected in-flight delta so reconnect does not enter an infinite kick loop.
+        // quarantine the rejected in-flight delta so reconnect does not enter an infinite kick loop
+        // while preserving the rejected payload for inspection/export.
         if (
           event?.code === 1009 &&
           conn.welcomed &&
           !conn.receivedFrameTooLargeError &&
           conn.inFlightSeqs.length > 0
         ) {
-          void this.evictRejectedInFlightDelta(conn)
-            .then(() => {
+          void this.quarantineRejectedInFlightDelta(
+            conn,
+            undefined,
+            RswsErrorCode.FrameTooLarge,
+            event.reason || reason,
+          )
+            .then((q) => {
               if (gen !== this.connectionGen || this.disposed || this.manualDisconnect) {
                 return;
               }
@@ -627,6 +724,9 @@ export class LanCollabClient implements SyncAdapterSession {
                 code: RswsErrorCode.FrameTooLarge,
                 message: event.reason || reason,
                 retryable: false,
+                ...(q.rejectedSeq !== undefined ? { rejectedSeq: q.rejectedSeq } : {}),
+                ...(q.rejectedCount > 0 ? { rejectedCount: q.rejectedCount } : {}),
+                localChangeUnsynced: true,
               });
               if (gen !== this.connectionGen || this.disposed || this.manualDisconnect) {
                 return;
@@ -765,15 +865,27 @@ export class LanCollabClient implements SyncAdapterSession {
     } catch (err) {
       markSettled();
       const isTooLarge = err instanceof RswsProtocolError && err.code === 'FRAME_TOO_LARGE';
-      const code = isTooLarge ? RswsErrorCode.FrameTooLarge : RswsErrorCode.MalformedFrame;
+      const isUnsupportedVer =
+        err instanceof RswsProtocolError && err.code === 'UNSUPPORTED_PROTOCOL_VERSION';
+      const code = isTooLarge
+        ? RswsErrorCode.FrameTooLarge
+        : isUnsupportedVer
+          ? RswsErrorCode.InvalidProtocol
+          : RswsErrorCode.MalformedFrame;
       const message = err instanceof Error ? err.message : String(err);
+      const versionMeta = parseProtocolVersionMismatchMeta(code, message);
       const payload: SyncErrorPayload = {
         code,
         message,
         retryable: false,
+        ...versionMeta,
       };
       if (!conn.welcomed) {
-        this.failHandshakeProtocolError(payload, err instanceof Error ? err : new Error(message));
+        const rejectionErr = attachErrorMeta(
+          err instanceof Error ? err : new Error(message),
+          payload,
+        );
+        this.failHandshakeProtocolError(payload, rejectionErr);
         return;
       }
       this.emitError(payload);
@@ -870,6 +982,7 @@ export class LanCollabClient implements SyncAdapterSession {
       colorSlot: frame.colorSlot,
       ...(frame.missingDelta.byteLength > 0 ? { missingDelta: frame.missingDelta } : {}),
       activePeers: this.activePeers,
+      roomTimezoneOffsetMinutes: frame.roomTimezoneOffsetMinutes ?? 0,
     };
 
     for (const sub of [...this.subscribers]) {
@@ -1046,10 +1159,12 @@ export class LanCollabClient implements SyncAdapterSession {
         ? frame.reason
         : `Server returned error code ${frame.errorCode}.`;
 
+    const versionMeta = parseProtocolVersionMismatchMeta(frame.errorCode, reason);
     const payload: SyncErrorPayload = {
       code: frame.errorCode,
       message: reason,
       retryable,
+      ...versionMeta,
     };
 
     const isFatalSessionError =
@@ -1072,7 +1187,11 @@ export class LanCollabClient implements SyncAdapterSession {
       if (this.transitionAndClearPeers('error', fatalGen)) {
         this.emitError(payload);
       }
-      deferred?.reject(new Error(`[RSWS ${frame.errorCode}] ${reason}`));
+      const rejectionErr = attachErrorMeta(
+        new Error(`[RSWS ${frame.errorCode}] ${reason}`),
+        payload,
+      );
+      deferred?.reject(rejectionErr);
       return;
     }
 
@@ -1080,12 +1199,13 @@ export class LanCollabClient implements SyncAdapterSession {
     // - Retryable errors (RATE_LIMITED, SERVER_BUSY, INTERNAL_ERROR) keep the op in OfflineOpStore
     //   and defer resend until RESEND_DELAY_MS.
     // - Non-retryable op-rejection errors (FORBIDDEN_WRITE, FRAME_TOO_LARGE, MALFORMED_FRAME)
-    //   evict the rejected in-flight delta from OfflineOpStore so reconnect never loops on it.
+    //   quarantine the rejected in-flight delta into rejected_deltas so reconnect never loops on it
+    //   while preserving 100% of user edits for local export or recovery.
     // - Room-wide alerts like SAVE_FAILED (4001) leave pending deltas untouched.
+    let finalPayload: SyncErrorPayload = payload;
     if (retryable) {
-      const retrySeq = conn.inFlightSeqs.shift();
+      const retrySeq = this.takeInFlightSeq(conn, frame.rejectedClientSeq);
       if (retrySeq !== undefined) {
-        conn.inFlightSeqSet.delete(retrySeq);
         conn.deferredRetrySeqSet.add(retrySeq);
       }
       if (!conn.closed) {
@@ -1095,37 +1215,83 @@ export class LanCollabClient implements SyncAdapterSession {
       if (frame.errorCode === RswsErrorCode.FrameTooLarge) {
         conn.receivedFrameTooLargeError = true;
       }
-      await this.evictRejectedInFlightDelta(conn);
+      const q = await this.quarantineRejectedInFlightDelta(
+        conn,
+        frame.rejectedClientSeq,
+        frame.errorCode,
+        reason,
+      );
       if (gen !== this.connectionGen || this.disposed || this.manualDisconnect) {
         markSettled();
         return;
       }
+      finalPayload = {
+        ...payload,
+        ...(q.rejectedSeq !== undefined ? { rejectedSeq: q.rejectedSeq } : {}),
+        ...(q.rejectedCount > 0 ? { rejectedCount: q.rejectedCount } : {}),
+        localChangeUnsynced: true,
+      };
     }
 
     markSettled();
-    this.emitError(payload);
+    this.emitError(finalPayload);
   }
 
-  private async evictRejectedInFlightDelta(conn: ActiveConnectionState): Promise<void> {
+  private takeInFlightSeq(conn: ActiveConnectionState, exactSeq?: number): number | undefined {
+    if (exactSeq !== undefined) {
+      const idx = conn.inFlightSeqs.indexOf(exactSeq);
+      if (idx !== -1) {
+        conn.inFlightSeqs.splice(idx, 1);
+      }
+      conn.inFlightSeqSet.delete(exactSeq);
+      conn.deferredRetrySeqSet.delete(exactSeq);
+      return exactSeq;
+    }
+    const oldest = conn.inFlightSeqs.shift();
+    if (oldest !== undefined) {
+      conn.inFlightSeqSet.delete(oldest);
+      conn.deferredRetrySeqSet.delete(oldest);
+    }
+    return oldest;
+  }
+
+  private async quarantineRejectedInFlightDelta(
+    conn: ActiveConnectionState,
+    exactSeq: number | undefined,
+    errorCode: number | string,
+    reason: string,
+  ): Promise<{ readonly rejectedSeq?: number; readonly rejectedCount: number }> {
     const gen = conn.gen;
     try {
-      await this.runSerializedQueueOp(async () => {
+      return await this.runSerializedQueueOp(async () => {
         if (gen !== this.connectionGen || this.disposed || this.manualDisconnect) {
-          return;
+          return { rejectedCount: 0 };
         }
-        const rejectedSeq = conn.inFlightSeqs.shift();
-        if (rejectedSeq === undefined) {
-          return;
+        const rejectedSeq = this.takeInFlightSeq(conn, exactSeq);
+        if (rejectedSeq !== undefined) {
+          if (this.store.movePendingDeltaToRejected) {
+            await this.store.movePendingDeltaToRejected(
+              this.config.roomId,
+              rejectedSeq,
+              errorCode,
+              reason,
+            );
+          } else {
+            await this.store.removePendingDeltas(this.config.roomId, [rejectedSeq]);
+          }
         }
-        conn.inFlightSeqSet.delete(rejectedSeq);
-        conn.deferredRetrySeqSet.delete(rejectedSeq);
-        await this.store.removePendingDeltas(this.config.roomId, [rejectedSeq]);
+        const rejectedCount = (await this.store.getRejectedCount?.(this.config.roomId)) ?? 0;
+        return {
+          ...(rejectedSeq !== undefined ? { rejectedSeq } : {}),
+          rejectedCount,
+        };
       });
     } catch (err) {
       if (this.disposed) {
-        return;
+        return { rejectedCount: 0 };
       }
-      this.log?.('error', 'Failed to evict rejected OP_DELTA from OfflineOpStore', err);
+      this.log?.('error', 'Failed to quarantine rejected OP_DELTA in OfflineOpStore', err);
+      return { rejectedCount: 0 };
     }
   }
 
@@ -1195,13 +1361,32 @@ export class LanCollabClient implements SyncAdapterSession {
               { maxFrameBytes: this.maxFrameBytes },
             );
           } catch (err) {
-            if (err instanceof RswsProtocolError && err.code === 'FRAME_TOO_LARGE') {
-              await this.store.removePendingDeltas(this.config.roomId, [rec.seq]);
+            const errMsg = err instanceof Error ? err.message : String(err);
+            const errCode =
+              err instanceof RswsProtocolError && err.code === 'FRAME_TOO_LARGE'
+                ? RswsErrorCode.FrameTooLarge
+                : RswsErrorCode.MalformedFrame;
+            let rejectedCount = 0;
+            if (err instanceof RswsProtocolError) {
+              if (this.store.movePendingDeltaToRejected) {
+                await this.store.movePendingDeltaToRejected(
+                  this.config.roomId,
+                  rec.seq,
+                  errCode,
+                  errMsg,
+                );
+              } else {
+                await this.store.removePendingDeltas(this.config.roomId, [rec.seq]);
+              }
+              rejectedCount = (await this.store.getRejectedCount?.(this.config.roomId)) ?? 0;
             }
             this.emitError({
-              code: RswsErrorCode.FrameTooLarge,
-              message: err instanceof Error ? err.message : String(err),
+              code: errCode,
+              message: errMsg,
               retryable: false,
+              rejectedSeq: rec.seq,
+              ...(rejectedCount > 0 ? { rejectedCount } : {}),
+              localChangeUnsynced: true,
             });
             continue;
           }

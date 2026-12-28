@@ -27,14 +27,30 @@ use std::fmt;
 
 use rspreadsheet_model::{ColId, RowId, SheetId};
 
-/// Wire protocol version (`1`).
-pub const RSWS_PROTOCOL_VERSION: u8 = 1;
+/// Wire protocol version (`2`).
+pub const RSWS_PROTOCOL_VERSION: u8 = 2;
 
 /// Hard upper limit per RSWS binary WebSocket frame: `16 MiB` (`16,777,216` bytes).
 pub const MAX_RSWS_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum valid peer presence color slot index (`0..=11`, 12 slots total).
 pub const MAX_COLOR_SLOT: u8 = 11;
+
+/// Minimum allowed collaboration room timezone offset in minutes (`-12:00` = `-720`).
+pub const MIN_ROOM_TIMEZONE_OFFSET_MINUTES: i16 = -720;
+
+/// Maximum allowed collaboration room timezone offset in minutes (`+14:00` = `+840`).
+pub const MAX_ROOM_TIMEZONE_OFFSET_MINUTES: i16 = 840;
+
+/// Extended `SERVER_WELCOME` wire tag (`0x08`) carrying upfront `flags: u8` and optional
+/// room timezone offset (`i16` LE minutes), keeping `0x02` byte-identical for UTC rooms.
+pub const SERVER_WELCOME_EXT_TAG: u8 = 0x08;
+
+/// `SERVER_WELCOME` extended frame bit flags (`0x01`).
+pub mod server_welcome_ext_flags {
+    pub const HAS_TIMEZONE_OFFSET: u8 = 0x01;
+    pub const MASK: u8 = HAS_TIMEZONE_OFFSET;
+}
 
 /// JavaScript `Number.MAX_SAFE_INTEGER` (`2^53 - 1` = `9,007,199,254,740,991`), enforced on
 /// `client_seq`, `server_timestamp_ms`, and `acked_client_seq` for 100% JS interoperability.
@@ -67,6 +83,17 @@ pub mod ack_checkpoint_flags {
     pub const HAS_SERVER_TIMESTAMP: u8 = 0x01;
     pub const HAS_ACKED_CLIENT_SEQ: u8 = 0x02;
     pub const MASK: u8 = HAS_SERVER_TIMESTAMP | HAS_ACKED_CLIENT_SEQ;
+}
+
+/// Optional attributed `ERROR_FRAME` wire tag (`0x7D`) carrying upfront `flags: u8`
+/// (`[0x7D][flags: u8][error_code: u16][reason: u16str][rejected_client_seq: u64]`),
+/// preserving `0x7F` 100% wire-compatible with v1 handshake rejections AND strictly prefix-free.
+pub const ERROR_FRAME_ATTRIBUTED_TAG: u8 = 0x7D;
+
+/// `ERROR_FRAME` attributed extension bit flags (`0x01`).
+pub mod error_frame_ext_flags {
+    pub const HAS_REJECTED_CLIENT_SEQ: u8 = 0x01;
+    pub const MASK: u8 = HAS_REJECTED_CLIENT_SEQ;
 }
 
 /// Frame type discriminants matching `RswsFrameType` in `@rspreadsheet/collab`.
@@ -114,6 +141,9 @@ pub mod rsws_error_code {
     pub const SERVER_BUSY: u16 = 3002;
     /// Server failed to persist the room's `.xlsx` workbook to disk (non-fatal room notice).
     pub const SAVE_FAILED: u16 = 4001;
+    /// One or more oversized attachments were omitted from live catch-up sync while remaining
+    /// preserved on the server's saved `.xlsx` workbook (non-fatal room notice).
+    pub const ATTACHMENTS_OMITTED: u16 = 4002;
     pub const INTERNAL_ERROR: u16 = 5000;
 }
 
@@ -334,6 +364,8 @@ pub struct ServerWelcomeFrame {
     pub color_slot: u8,
     pub missing_delta: Vec<u8>,
     pub active_peers: Vec<RswsPeerPresence>,
+    /// Canonical room timezone offset in minutes relative to UTC (`-720..=840`; `0` = UTC).
+    pub room_timezone_offset_minutes: i16,
 }
 
 /// `0x03 OP_DELTA` frame.
@@ -364,6 +396,8 @@ pub struct AckCheckpointFrame {
 pub struct ErrorFrame {
     pub error_code: u16,
     pub reason: String,
+    /// Optional client sequence number (`OP_DELTA.client_seq`) identifying the exact rejected edit.
+    pub rejected_client_seq: Option<u64>,
 }
 
 /// Union of all 6 `RSWS v1` WebSocket binary frames.
@@ -451,26 +485,32 @@ pub fn decode_rsws_frame_with_options(
 
     let mut reader = BinaryReader::new(bytes);
     let tag = reader.read_u8()?;
-    let Some(frame_type) = RswsFrameType::from_tag(tag) else {
-        return Err(RswsProtocolError::new(
-            RswsErrorKind::UnknownFrameType,
-            format!("Unknown RSWS frame tag 0x{tag:02x}."),
-        ));
-    };
+    let frame = if tag == ERROR_FRAME_ATTRIBUTED_TAG {
+        RswsFrame::Error(decode_attributed_error_frame(&mut reader)?)
+    } else if tag == SERVER_WELCOME_EXT_TAG {
+        RswsFrame::ServerWelcome(decode_server_welcome_ext(&mut reader)?)
+    } else {
+        let Some(frame_type) = RswsFrameType::from_tag(tag) else {
+            return Err(RswsProtocolError::new(
+                RswsErrorKind::UnknownFrameType,
+                format!("Unknown RSWS frame tag 0x{tag:02x}."),
+            ));
+        };
 
-    let frame = match frame_type {
-        RswsFrameType::ClientHello => RswsFrame::ClientHello(decode_client_hello(&mut reader)?),
-        RswsFrameType::ServerWelcome => {
-            RswsFrame::ServerWelcome(decode_server_welcome(&mut reader)?)
+        match frame_type {
+            RswsFrameType::ClientHello => RswsFrame::ClientHello(decode_client_hello(&mut reader)?),
+            RswsFrameType::ServerWelcome => {
+                RswsFrame::ServerWelcome(decode_server_welcome(&mut reader)?)
+            }
+            RswsFrameType::OpDelta => RswsFrame::OpDelta(decode_op_delta(&mut reader)?),
+            RswsFrameType::PresenceUpdate => {
+                RswsFrame::PresenceUpdate(decode_presence_update(&mut reader)?)
+            }
+            RswsFrameType::AckCheckpoint => {
+                RswsFrame::AckCheckpoint(decode_ack_checkpoint(&mut reader)?)
+            }
+            RswsFrameType::ErrorFrame => RswsFrame::Error(decode_error_frame(&mut reader)?),
         }
-        RswsFrameType::OpDelta => RswsFrame::OpDelta(decode_op_delta(&mut reader)?),
-        RswsFrameType::PresenceUpdate => {
-            RswsFrame::PresenceUpdate(decode_presence_update(&mut reader)?)
-        }
-        RswsFrameType::AckCheckpoint => {
-            RswsFrame::AckCheckpoint(decode_ack_checkpoint(&mut reader)?)
-        }
-        RswsFrameType::ErrorFrame => RswsFrame::Error(decode_error_frame(&mut reader)?),
     };
 
     if reader.remaining() != 0 {
@@ -503,10 +543,15 @@ fn encode_client_hello(
         ));
     }
     if frame.protocol_version != RSWS_PROTOCOL_VERSION {
+        let guidance = if frame.protocol_version < RSWS_PROTOCOL_VERSION {
+            "client update required"
+        } else {
+            "server update required"
+        };
         return Err(RswsProtocolError::new(
             RswsErrorKind::UnsupportedProtocolVersion,
             format!(
-                "Unsupported RSWS protocol version {}; expected {}.",
+                "Unsupported RSWS protocol version {}; expected {} ({guidance}).",
                 frame.protocol_version, RSWS_PROTOCOL_VERSION
             ),
         ));
@@ -559,6 +604,19 @@ fn encode_server_welcome(
             ),
         ));
     }
+    if !(MIN_ROOM_TIMEZONE_OFFSET_MINUTES..=MAX_ROOM_TIMEZONE_OFFSET_MINUTES)
+        .contains(&frame.room_timezone_offset_minutes)
+    {
+        return Err(RswsProtocolError::new(
+            RswsErrorKind::InvalidField,
+            format!(
+                "Field \"roomTimezoneOffsetMinutes\" must be in {}..={}, got {}.",
+                MIN_ROOM_TIMEZONE_OFFSET_MINUTES,
+                MAX_ROOM_TIMEZONE_OFFSET_MINUTES,
+                frame.room_timezone_offset_minutes
+            ),
+        ));
+    }
     let Ok(peer_count_u16) = u16::try_from(frame.active_peers.len()) else {
         return Err(RswsProtocolError::new(
             RswsErrorKind::InvalidField,
@@ -578,14 +636,27 @@ fn encode_server_welcome(
         prepared_peers.push(prep);
     }
 
-    let mut total = 1usize + 4 + 1 + 4;
+    let has_non_utc_tz = frame.room_timezone_offset_minutes != 0;
+    let mut total = if has_non_utc_tz {
+        1usize + 1 + 4 + 1 + 4
+    } else {
+        1usize + 4 + 1 + 4
+    };
     total = checked_add_frame_size(total, frame.missing_delta.len(), max_bytes)?;
     total = checked_add_frame_size(total, 2, max_bytes)?;
     total = checked_add_frame_size(total, peers_byte_len, max_bytes)?;
+    if has_non_utc_tz {
+        total = checked_add_frame_size(total, 2, max_bytes)?;
+    }
     assert_frame_limit(total, max_bytes)?;
 
     let mut writer = BinaryWriter::with_capacity(total);
-    writer.write_u8(RswsFrameType::ServerWelcome.tag());
+    if has_non_utc_tz {
+        writer.write_u8(SERVER_WELCOME_EXT_TAG);
+        writer.write_u8(server_welcome_ext_flags::HAS_TIMEZONE_OFFSET);
+    } else {
+        writer.write_u8(RswsFrameType::ServerWelcome.tag());
+    }
     writer.write_u32(frame.assigned_peer_id);
     writer.write_u8(frame.color_slot);
     writer.write_u32(delta_len_u32);
@@ -593,6 +664,9 @@ fn encode_server_welcome(
     writer.write_u16(peer_count_u16);
     for prep in &prepared_peers {
         write_presence_record(&mut writer, prep);
+    }
+    if has_non_utc_tz {
+        writer.write_u16(frame.room_timezone_offset_minutes as u16);
     }
     debug_assert_eq!(writer.buf.len(), total);
     Ok(writer.buf)
@@ -696,6 +770,21 @@ fn encode_error_frame(
     max_bytes: usize,
 ) -> Result<Vec<u8>, RswsProtocolError> {
     let reason_bytes = validate_u16_str(&frame.reason, "reason")?;
+    if let Some(seq) = frame.rejected_client_seq {
+        assert_safe_js_u64(seq, "rejectedClientSeq")?;
+        let total = checked_add_frame_size(1 + 1 + 2 + 2 + 8, reason_bytes.len(), max_bytes)?;
+        assert_frame_limit(total, max_bytes)?;
+
+        let mut writer = BinaryWriter::with_capacity(total);
+        writer.write_u8(ERROR_FRAME_ATTRIBUTED_TAG);
+        writer.write_u8(error_frame_ext_flags::HAS_REJECTED_CLIENT_SEQ);
+        writer.write_u16(frame.error_code);
+        writer.write_u16_bytes(reason_bytes);
+        writer.write_u64(seq);
+        debug_assert_eq!(writer.buf.len(), total);
+        return Ok(writer.buf);
+    }
+
     let total = checked_add_frame_size(1 + 2 + 2, reason_bytes.len(), max_bytes)?;
     assert_frame_limit(total, max_bytes)?;
 
@@ -714,10 +803,15 @@ fn encode_error_frame(
 fn decode_client_hello(reader: &mut BinaryReader<'_>) -> Result<ClientHelloFrame, RswsProtocolError> {
     let protocol_version = reader.read_u8()?;
     if protocol_version != RSWS_PROTOCOL_VERSION {
+        let guidance = if protocol_version < RSWS_PROTOCOL_VERSION {
+            "client update required"
+        } else {
+            "server update required"
+        };
         return Err(RswsProtocolError::new(
             RswsErrorKind::UnsupportedProtocolVersion,
             format!(
-                "Unsupported RSWS protocol version {}; expected {}.",
+                "Unsupported RSWS protocol version {}; expected {} ({guidance}).",
                 protocol_version, RSWS_PROTOCOL_VERSION
             ),
         ));
@@ -786,7 +880,36 @@ fn decode_server_welcome(
         color_slot,
         missing_delta,
         active_peers,
+        room_timezone_offset_minutes: 0,
     })
+}
+
+fn decode_server_welcome_ext(
+    reader: &mut BinaryReader<'_>,
+) -> Result<ServerWelcomeFrame, RswsProtocolError> {
+    let flags = reader.read_u8()?;
+    if flags == 0 || (flags & !server_welcome_ext_flags::MASK) != 0 {
+        return Err(RswsProtocolError::new(
+            RswsErrorKind::InvalidField,
+            format!("Invalid extended SERVER_WELCOME flags 0x{flags:02x}."),
+        ));
+    }
+    let mut base = decode_server_welcome(reader)?;
+    if (flags & server_welcome_ext_flags::HAS_TIMEZONE_OFFSET) != 0 {
+        let offset = reader.read_u16()? as i16;
+        if !(MIN_ROOM_TIMEZONE_OFFSET_MINUTES..=MAX_ROOM_TIMEZONE_OFFSET_MINUTES).contains(&offset)
+        {
+            return Err(RswsProtocolError::new(
+                RswsErrorKind::InvalidField,
+                format!(
+                    "SERVER_WELCOME roomTimezoneOffsetMinutes {offset} out of range {}..={}.",
+                    MIN_ROOM_TIMEZONE_OFFSET_MINUTES, MAX_ROOM_TIMEZONE_OFFSET_MINUTES
+                ),
+            ));
+        }
+        base.room_timezone_offset_minutes = offset;
+    }
+    Ok(base)
 }
 
 fn decode_op_delta(reader: &mut BinaryReader<'_>) -> Result<OpDeltaFrame, RswsProtocolError> {
@@ -876,7 +999,42 @@ fn decode_ack_checkpoint(
 fn decode_error_frame(reader: &mut BinaryReader<'_>) -> Result<ErrorFrame, RswsProtocolError> {
     let error_code = reader.read_u16()?;
     let reason = reader.read_u16_string("reason")?;
-    Ok(ErrorFrame { error_code, reason })
+    Ok(ErrorFrame {
+        error_code,
+        reason,
+        rejected_client_seq: None,
+    })
+}
+
+fn decode_attributed_error_frame(
+    reader: &mut BinaryReader<'_>,
+) -> Result<ErrorFrame, RswsProtocolError> {
+    let flags = reader.read_u8()?;
+    if flags == 0 || (flags & !error_frame_ext_flags::MASK) != 0 {
+        return Err(RswsProtocolError::new(
+            RswsErrorKind::InvalidField,
+            format!("Invalid attributed ERROR_FRAME flags 0x{flags:02x}."),
+        ));
+    }
+    let error_code = reader.read_u16()?;
+    let reason = reader.read_u16_string("reason")?;
+    let rejected_client_seq = if (flags & error_frame_ext_flags::HAS_REJECTED_CLIENT_SEQ) != 0 {
+        let raw_seq = reader.read_u64()?;
+        if raw_seq > JS_MAX_SAFE_INTEGER {
+            return Err(RswsProtocolError::new(
+                RswsErrorKind::InvalidField,
+                format!("ERROR_FRAME rejectedClientSeq {raw_seq} exceeds JS MAX_SAFE_INTEGER."),
+            ));
+        }
+        Some(raw_seq)
+    } else {
+        None
+    };
+    Ok(ErrorFrame {
+        error_code,
+        reason,
+        rejected_client_seq,
+    })
 }
 
 /* ============================================================================
