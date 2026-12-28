@@ -7,6 +7,18 @@
 *.pdb
 *.wasm.map
 
+# Python & Native FFI Build Artifacts
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+bindings/**/*.dll
+bindings/**/*.so
+bindings/**/*.dylib
+bindings/**/*.lib
+bindings/**/*.a
+
 # Node / pnpm / Web
 node_modules/
 **/node_modules/

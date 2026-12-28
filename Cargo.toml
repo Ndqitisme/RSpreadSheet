@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/rspreadsheet",
     "crates/rspreadsheet-model",
     "crates/rspreadsheet-locale",
     "crates/rspreadsheet-calc",
@@ -12,6 +13,7 @@ members = [
     "crates/rspreadsheet-wasm",
     "crates/rspreadsheet-xls-wasm",
     "crates/rspreadsheet-viewer-wasm",
+    "apps/cli",
     "apps/desktop",
 ]
 

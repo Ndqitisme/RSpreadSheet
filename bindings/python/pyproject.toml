@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rspreadsheet"
+version = "0.1.0"
+description = "Zero-dependency Python headless spreadsheet SDK backed by RSpreadsheet's native Rust engine (C-ABI ctypes)."
+readme = "README.md"
+license = { text = "MIT OR Apache-2.0" }
+requires-python = ">=3.10"
+dependencies = []
+keywords = ["spreadsheet", "excel", "xlsx", "xls", "csv", "formula", "rspreadsheet"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Office/Business :: Financial :: Spreadsheet",
+    "Typing :: Typed",
+]
+
+[tool.setuptools.packages.find]
+include = ["rspreadsheet*"]
+
+[tool.setuptools.package-data]
+rspreadsheet = ["py.typed", "*.pyi"]

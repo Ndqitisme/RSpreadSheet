@@ -2101,6 +2101,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cab834c73d247e67f4fae452806d17d3c7501756d98c8808d7c9c7aa7d18f973"
 
 [[package]]
+name = "rspreadsheet"
+version = "0.1.0"
+dependencies = [
+ "rspreadsheet-calc",
+ "rspreadsheet-io-xls",
+ "rspreadsheet-locale",
+ "rspreadsheet-model",
+ "rspreadsheet-xlsx",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "rspreadsheet-calc"
 version = "0.1.0"
 dependencies = [
@@ -2108,6 +2121,15 @@ dependencies = [
  "rspreadsheet-collab",
  "rspreadsheet-locale",
  "rspreadsheet-model",
+]
+
+[[package]]
+name = "rspreadsheet-cli"
+version = "0.1.0"
+dependencies = [
+ "rspreadsheet",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

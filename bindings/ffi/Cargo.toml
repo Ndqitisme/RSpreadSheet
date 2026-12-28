@@ -1,0 +1,26 @@
+[workspace]
+
+[package]
+name = "rspreadsheet-ffi"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Ndqitisme/RSpreadSheet"
+description = "C-ABI native shared library (cdylib) exposing RSpreadsheet's headless Rust facade to Python ctypes, .NET P/Invoke, and C/C++ hosts."
+
+[lib]
+name = "rspreadsheet_ffi"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rspreadsheet = { path = "../../crates/rspreadsheet" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+strip = "debuginfo"
