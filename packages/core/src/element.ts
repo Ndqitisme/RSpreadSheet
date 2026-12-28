@@ -813,12 +813,14 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   private allSheetsBtnEl: HTMLButtonElement | null = null;
   private addSheetBtnEl: HTMLButtonElement | null = null;
   private statusRightEl: HTMLDivElement | null = null;
+  private statusStaleChipEl: HTMLSpanElement | null = null;
   private statusSyncChipEl: HTMLSpanElement | null = null;
   private statusPeerPillsEl: HTMLSpanElement | null = null;
   private statusAggGroupEl: HTMLSpanElement | null = null;
   private statusAggTextEl: HTMLSpanElement | null = null;
   private statusPluginWidgetsEl: HTMLSpanElement | null = null;
   private statusZoomSelectEl: HTMLSelectElement | null = null;
+  private lastStatusStaleText = '';
   private lastStatusSyncState = '';
   private lastStatusSyncText = '';
   private lastStatusPeersKey = '';
@@ -3879,6 +3881,12 @@ export class RSpreadsheetElement extends SafeHTMLElement {
 
     box.innerHTML = '';
 
+    const staleChip = document.createElement('span');
+    staleChip.className = 'rs-stale-chip';
+    staleChip.setAttribute('role', 'status');
+    staleChip.hidden = true;
+    this.statusStaleChipEl = staleChip;
+
     const syncChip = document.createElement('span');
     syncChip.className = 'rs-sync-chip';
     this.statusSyncChipEl = syncChip;
@@ -3920,13 +3928,14 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     });
     this.statusZoomSelectEl = zoomSel;
 
+    this.lastStatusStaleText = '';
     this.lastStatusSyncState = '';
     this.lastStatusSyncText = '';
     this.lastStatusPeersKey = '';
     this.lastStatusAggText = '';
     this.lastStatusPluginsKey = '';
 
-    box.append(syncChip, peerPills, aggGroup, pluginWidgets, zDiv, zoomSel);
+    box.append(staleChip, syncChip, peerPills, aggGroup, pluginWidgets, zDiv, zoomSel);
   }
 
   private updateStatusBar(): void {
@@ -3934,6 +3943,23 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     this.ensureStatusBarDom();
     const msg = this.controller.messages;
     const locale = this.controller.locale;
+
+    // 0. Workbook-level stale/outdated cached formula indicator (visible even when cursor is elsewhere)
+    if (this.statusStaleChipEl) {
+      const staleCount = this.backend.getStaleExternalFormulaCount?.() ?? 0;
+      const shouldHide = staleCount <= 0;
+      if (this.statusStaleChipEl.hidden !== shouldHide) {
+        this.statusStaleChipEl.hidden = shouldHide;
+      }
+      const nextStaleText = shouldHide
+        ? ''
+        : msg.staleCachedCellsBadge.replace('{0}', String(staleCount));
+      if (this.lastStatusStaleText !== nextStaleText) {
+        this.statusStaleChipEl.textContent = nextStaleText;
+        this.statusStaleChipEl.title = shouldHide ? '' : msg.staleExternalFormulaHint;
+        this.lastStatusStaleText = nextStaleText;
+      }
+    }
 
     // 1. LAN Collaboration Sync Chip + Active Viewer Badges (updated in-place!)
     const syncState = this.controller.syncState;

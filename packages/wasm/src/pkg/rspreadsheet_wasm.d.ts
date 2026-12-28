@@ -699,8 +699,9 @@ export class WorkbookEngine {
      */
     split_text(sheet: number, source: Uint32Array | number[], delimiters: string, merge: boolean, quote: string | null | undefined, breaks: Uint32Array | number[] | null | undefined, formats: string[], target: Uint32Array | number[], now_ms: number): void;
     /**
-     * Returns the number of formula cells currently flagged as stale because their external
-     * workbook cache entry was missing from `xl/externalLinks/externalLink*.xml`.
+     * Returns the number of formula cells currently flagged as showing outdated/stale cached values
+     * (missing external workbook cache entries, unparseable/verbatim formulas, or downstream formulas
+     * depending on them).
      */
     stale_external_formula_count(): number;
     /**

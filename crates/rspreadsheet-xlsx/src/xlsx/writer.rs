@@ -3793,8 +3793,107 @@ enum TableExportDecision {
 
 #[derive(Clone, Debug)]
 enum PlannedTableCol {
-    KeepOrig(usize),
-    Inserted { header_name: String },
+    KeepOrig {
+        orig_idx: usize,
+        synced_name: Option<String>,
+    },
+    Inserted {
+        header_name: String,
+    },
+}
+
+fn scan_orig_table_column_names(orig_xml: &[u8]) -> Result<Vec<String>, IoError> {
+    let mut scan = Reader::from_reader(orig_xml);
+    scan.config_mut().trim_text(false);
+    let mut sbuf = Vec::new();
+    let mut in_cols = false;
+    let mut names = Vec::new();
+    loop {
+        sbuf.clear();
+        match scan
+            .read_event_into(&mut sbuf)
+            .map_err(|e| IoError::Xml(e.to_string()))?
+        {
+            Event::Start(e) => {
+                if e.local_name().as_ref() == "tableColumns" {
+                    in_cols = true;
+                } else if in_cols && e.local_name().as_ref() == "tableColumn" {
+                    names.push(attr_local(&e, "name")?.unwrap_or_default());
+                }
+            }
+            Event::Empty(e) if in_cols && e.local_name().as_ref() == "tableColumn" => {
+                names.push(attr_local(&e, "name")?.unwrap_or_default());
+            }
+            Event::End(e) if e.local_name().as_ref() == "tableColumns" => break,
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(names)
+}
+
+fn rewrite_table_column_name_attr(raw_col: &[u8], new_name: &str) -> Result<Vec<u8>, IoError> {
+    let mut reader = Reader::from_reader(raw_col);
+    reader.config_mut().trim_text(false);
+    let mut writer = Writer::new(Vec::with_capacity(raw_col.len() + new_name.len() + 16));
+    let mut buf = Vec::new();
+    let mut patched_root = false;
+    let clean_nm = crate::xlsx::xml_util::strip_illegal_xml10_chars(new_name);
+    loop {
+        buf.clear();
+        let ev = reader
+            .read_event_into(&mut buf)
+            .map_err(|e| IoError::Xml(e.to_string()))?;
+        match &ev {
+            Event::Start(e) if !patched_root && e.local_name().as_ref() == "tableColumn" => {
+                patched_root = true;
+                let mut out = BytesStart::new(e.name().as_ref().to_string());
+                let mut saw_name = false;
+                for attr_res in e.attributes().with_checks(false) {
+                    let attr = attr_res.map_err(|err| IoError::Xml(err.to_string()))?;
+                    if attr.key.local_name().as_ref() == "name" {
+                        out.push_attribute((attr.key.as_ref(), clean_nm.as_ref()));
+                        saw_name = true;
+                    } else {
+                        out.push_attribute((attr.key.as_ref(), attr.value.as_ref()));
+                    }
+                }
+                if !saw_name {
+                    out.push_attribute(("name", clean_nm.as_ref()));
+                }
+                writer
+                    .write_event(Event::Start(out))
+                    .map_err(|err| IoError::Xml(err.to_string()))?;
+            }
+            Event::Empty(e) if !patched_root && e.local_name().as_ref() == "tableColumn" => {
+                patched_root = true;
+                let mut out = BytesStart::new(e.name().as_ref().to_string());
+                let mut saw_name = false;
+                for attr_res in e.attributes().with_checks(false) {
+                    let attr = attr_res.map_err(|err| IoError::Xml(err.to_string()))?;
+                    if attr.key.local_name().as_ref() == "name" {
+                        out.push_attribute((attr.key.as_ref(), clean_nm.as_ref()));
+                        saw_name = true;
+                    } else {
+                        out.push_attribute((attr.key.as_ref(), attr.value.as_ref()));
+                    }
+                }
+                if !saw_name {
+                    out.push_attribute(("name", clean_nm.as_ref()));
+                }
+                writer
+                    .write_event(Event::Empty(out))
+                    .map_err(|err| IoError::Xml(err.to_string()))?;
+            }
+            Event::Eof => break,
+            _ => {
+                writer
+                    .write_event(ev.borrow())
+                    .map_err(|err| IoError::Xml(err.to_string()))?;
+            }
+        }
+    }
+    Ok(writer.into_inner())
 }
 
 fn plan_preserved_table_export(
@@ -3880,9 +3979,16 @@ fn plan_preserved_table_export(
         return Ok(TableExportDecision::Detach);
     };
 
+    let orig_col_names = if anchor.header_row_count > 0 {
+        scan_orig_table_column_names(orig_table_xml)?
+    } else {
+        Vec::new()
+    };
     let mut col_plan: Vec<PlannedTableCol> =
         Vec::with_capacity((right_col - left_col + 1) as usize);
     let mut cols_identical_to_orig = ((right_col - left_col + 1) as usize) == orig_col_count;
+    let mut any_header_renamed = false;
+    let mut seen_synced_headers: Vec<String> = Vec::with_capacity((right_col - left_col + 1) as usize);
 
     for (offset, vc) in (left_col..=right_col).enumerate() {
         let Some(cid) = sh.cols.id_at(vc) else {
@@ -3893,7 +3999,37 @@ fn plan_preserved_table_export(
             if orig_idx != offset {
                 cols_identical_to_orig = false;
             }
-            col_plan.push(PlannedTableCol::KeepOrig(orig_idx));
+            let synced_name = if anchor.header_row_count > 0 {
+                let live_hdr = extract_non_empty_table_header_text(wb, sh, min_vr, vc);
+                let orig_nm = orig_col_names.get(orig_idx).map(String::as_str);
+                match (live_hdr, orig_nm) {
+                    (Some(live), Some(orig))
+                        if live != orig
+                            && !seen_synced_headers
+                                .iter()
+                                .any(|s| excel_names_eq_ignore_case(s, &live)) =>
+                    {
+                        any_header_renamed = true;
+                        seen_synced_headers.push(live.clone());
+                        Some(live)
+                    }
+                    (_, Some(orig)) => {
+                        seen_synced_headers.push(orig.to_string());
+                        None
+                    }
+                    (Some(live), None) => {
+                        seen_synced_headers.push(live);
+                        None
+                    }
+                    (None, None) => None,
+                }
+            } else {
+                None
+            };
+            col_plan.push(PlannedTableCol::KeepOrig {
+                orig_idx,
+                synced_name,
+            });
         } else {
             cols_identical_to_orig = false;
             if anchor.header_row_count > 0 {
@@ -3901,6 +4037,7 @@ fn plan_preserved_table_export(
                     // Blank inserted header cell inside a table triggers Excel File Repair -> detach cleanly.
                     return Ok(TableExportDecision::Detach);
                 };
+                seen_synced_headers.push(hdr_text.clone());
                 col_plan.push(PlannedTableCol::Inserted {
                     header_name: hdr_text,
                 });
@@ -3919,7 +4056,7 @@ fn plan_preserved_table_export(
         right_col,
     };
 
-    if cols_identical_to_orig && !totals_deleted && new_rect == anchor.initial_ref {
+    if cols_identical_to_orig && !any_header_renamed && !totals_deleted && new_rect == anchor.initial_ref {
         return Ok(TableExportDecision::Unchanged);
     }
 
@@ -3945,7 +4082,7 @@ fn plan_preserved_table_export(
         new_rect,
         new_af_rect,
         totals_deleted,
-        if cols_identical_to_orig {
+        if cols_identical_to_orig && !any_header_renamed {
             None
         } else {
             Some(&col_plan)
@@ -4202,12 +4339,23 @@ fn write_rewritten_table_columns(
 
     for item in plan {
         match item {
-            PlannedTableCol::KeepOrig(idx) => {
-                if let Some(raw_col) = orig_col_xmls.get(*idx) {
-                    writer
-                        .get_mut()
-                        .write_all(raw_col)
-                        .map_err(|e| IoError::Xml(e.to_string()))?;
+            PlannedTableCol::KeepOrig {
+                orig_idx,
+                synced_name,
+            } => {
+                if let Some(raw_col) = orig_col_xmls.get(*orig_idx) {
+                    if let Some(new_name) = synced_name {
+                        let patched = rewrite_table_column_name_attr(raw_col, new_name)?;
+                        writer
+                            .get_mut()
+                            .write_all(&patched)
+                            .map_err(|e| IoError::Xml(e.to_string()))?;
+                    } else {
+                        writer
+                            .get_mut()
+                            .write_all(raw_col)
+                            .map_err(|e| IoError::Xml(e.to_string()))?;
+                    }
                 }
             }
             PlannedTableCol::Inserted { header_name } => {

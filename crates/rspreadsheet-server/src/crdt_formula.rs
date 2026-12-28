@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use rspreadsheet_calc::{
     ArrayLiteralItem, AxisSpanWitness, BinaryOp, BoundAxis, BoundSheet, BuiltinOrLambda, ExprAst,
-    FormulaDialect, UnaryOp, format_expr_ast,
+    FormulaDialect, StructuredItemSpec, UnaryOp, format_expr_ast,
 };
 use rspreadsheet_collab::{
     AxisEntry, BOOTSTRAP_PEER_ID, CollabReplica, CompactedState, decode_compacted_state,
@@ -96,6 +96,25 @@ pub fn detach_ast_for_collab(wb: &Workbook, root: &ExprAst) -> ExprAst {
                 ExprAst::ExternalName { sheet, name } => vals.push(ExprAst::ExternalName {
                     sheet: sheet.clone(),
                     name: name.clone(),
+                }),
+                ExprAst::StructuredRef {
+                    table_name,
+                    table_sheet,
+                    table_id,
+                    item_spec,
+                    col_start_name,
+                    col_start_id,
+                    col_end_name,
+                    col_end_id,
+                } => vals.push(ExprAst::StructuredRef {
+                    table_name: table_name.clone(),
+                    table_sheet: *table_sheet,
+                    table_id: *table_id,
+                    item_spec: *item_spec,
+                    col_start_name: col_start_name.clone(),
+                    col_start_id: *col_start_id,
+                    col_end_name: col_end_name.clone(),
+                    col_end_id: *col_end_id,
                 }),
                 ExprAst::UnaryOp { op, expr } => {
                     tasks.push(DetachTask::BuildUnary(*op));
@@ -360,6 +379,43 @@ pub fn encode_anchored_formula(wb: &Workbook, root: &ExprAst) -> String {
                 out.push('Q');
                 encode_enc_sheet(&mut out, sheet);
                 out.push_str(&format!("{}:{name}", name.len()));
+            }
+            ExprAst::StructuredRef {
+                table_name,
+                table_sheet,
+                table_id,
+                item_spec,
+                col_start_name,
+                col_start_id,
+                col_end_name,
+                col_end_id,
+            } => {
+                push_enc_len_str(&mut out, 'T', table_name);
+                match table_sheet {
+                    Some(sid) => out.push_str(&format!("1{:x};", sid.0 as u64)),
+                    None => out.push('0'),
+                }
+                match table_id {
+                    Some(tid) => out.push_str(&format!("1{:x};", *tid as u64)),
+                    None => out.push('0'),
+                }
+                out.push_str(&format!("{:x};", item_spec.0 as u64));
+                match col_start_name.as_deref() {
+                    Some(s) => out.push_str(&format!("1{}:{s}", s.len())),
+                    None => out.push('0'),
+                }
+                match col_start_id {
+                    Some(cid) => out.push_str(&format!("1{:x};", cid.raw())),
+                    None => out.push('0'),
+                }
+                match col_end_name.as_deref() {
+                    Some(s) => out.push_str(&format!("1{}:{s}", s.len())),
+                    None => out.push('0'),
+                }
+                match col_end_id {
+                    Some(cid) => out.push_str(&format!("1{:x};", cid.raw())),
+                    None => out.push('0'),
+                }
             }
             ExprAst::UnaryOp { op, expr } => {
                 out.push('U');
@@ -808,6 +864,58 @@ pub fn decode_anchored_formula(encoded: &str) -> Option<ExprAst> {
                         vals.push(ExprAst::ExternalName {
                             sheet,
                             name: name.into(),
+                        });
+                    }
+                    b'T' => {
+                        let table_name = dec.read_len_prefixed_str()?;
+                        consume_budget(&mut remaining_str_bytes, table_name.len())?;
+                        let table_sheet = if dec.read_bool_flag()? {
+                            let raw = dec.read_hex_u64_until(b';')?;
+                            Some(SheetId(u16::try_from(raw).ok()?))
+                        } else {
+                            None
+                        };
+                        let table_id = if dec.read_bool_flag()? {
+                            let raw = dec.read_hex_u64_until(b';')?;
+                            Some(u32::try_from(raw).ok()?)
+                        } else {
+                            None
+                        };
+                        let item_spec_raw = dec.read_hex_u64_until(b';')?;
+                        let item_spec = StructuredItemSpec(u8::try_from(item_spec_raw).ok()?);
+                        let col_start_name = if dec.read_bool_flag()? {
+                            let s = dec.read_len_prefixed_str()?;
+                            consume_budget(&mut remaining_str_bytes, s.len())?;
+                            Some(s.into())
+                        } else {
+                            None
+                        };
+                        let col_start_id = if dec.read_bool_flag()? {
+                            Some(ColId(dec.read_hex_u64_until(b';')?))
+                        } else {
+                            None
+                        };
+                        let col_end_name = if dec.read_bool_flag()? {
+                            let s = dec.read_len_prefixed_str()?;
+                            consume_budget(&mut remaining_str_bytes, s.len())?;
+                            Some(s.into())
+                        } else {
+                            None
+                        };
+                        let col_end_id = if dec.read_bool_flag()? {
+                            Some(ColId(dec.read_hex_u64_until(b';')?))
+                        } else {
+                            None
+                        };
+                        vals.push(ExprAst::StructuredRef {
+                            table_name: table_name.into(),
+                            table_sheet,
+                            table_id,
+                            item_spec,
+                            col_start_name,
+                            col_start_id,
+                            col_end_name,
+                            col_end_id,
                         });
                     }
                     b'U' => {
@@ -1841,6 +1949,25 @@ impl<'a> ServerFormulaProjector<'a> {
                     ExprAst::ExternalName { sheet, name } => vals.push(ExprAst::ExternalName {
                         sheet: sheet.clone(),
                         name: name.clone(),
+                    }),
+                    ExprAst::StructuredRef {
+                        table_name,
+                        table_sheet,
+                        table_id,
+                        item_spec,
+                        col_start_name,
+                        col_start_id,
+                        col_end_name,
+                        col_end_id,
+                    } => vals.push(ExprAst::StructuredRef {
+                        table_name: table_name.clone(),
+                        table_sheet: *table_sheet,
+                        table_id: *table_id,
+                        item_spec: *item_spec,
+                        col_start_name: col_start_name.clone(),
+                        col_start_id: *col_start_id,
+                        col_end_name: col_end_name.clone(),
+                        col_end_id: *col_end_id,
                     }),
                     ExprAst::UnaryOp { op, expr } => {
                         tasks.push(MapTask::BuildUnary(*op));

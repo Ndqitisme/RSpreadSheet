@@ -203,6 +203,7 @@ export interface ChromeMessages {
   readonly invalidExternalLinkError: string;
   readonly externalFormulaPastedAsValuesNotice: string;
   readonly staleExternalFormulaHint: string;
+  readonly staleCachedCellsBadge: string;
   readonly unparseableFormulaHint: string;
   readonly unshiftedFormulaHint: string;
 }
@@ -392,6 +393,7 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
     'Đã dán giá trị cho {0} công thức tham chiếu tệp ngoài vì không thể chuyển liên kết tệp ngoài giữa hai bảng tính khác nhau.',
   staleExternalFormulaHint:
     'Giá trị cũ: thiếu bộ đệm tệp ngoài, công thức chưa tính lại',
+  staleCachedCellsBadge: '{0} ô dùng giá trị cũ',
   unparseableFormulaHint:
     'Công thức giữ nguyên bản gốc (chưa hỗ trợ tính toán trực tiếp)',
   unshiftedFormulaHint:
@@ -583,6 +585,7 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
     'Pasted cached values for {0} external workbook formula(s) because external workbook links cannot be transferred across workbooks.',
   staleExternalFormulaHint:
     'Cached value: external cache missing, formula not recalculated',
+  staleCachedCellsBadge: '{0} cached value(s)',
   unparseableFormulaHint:
     'Original formula preserved verbatim (not recalculated)',
   unshiftedFormulaHint:
@@ -774,6 +777,7 @@ export const ZH_CN_MESSAGES: ChromeMessages = Object.freeze({
     '已将 {0} 个外部工作簿公式按值粘贴，因为无法在不同工作簿之间转移外部链接。',
   staleExternalFormulaHint:
     '保留旧缓存值：缺少外部缓存，未重新计算',
+  staleCachedCellsBadge: '{0} 个单元格使用旧缓存值',
   unparseableFormulaHint:
     '已按原样保留公式（暂不支持直接计算）',
   unshiftedFormulaHint:
@@ -1537,6 +1541,32 @@ export function buildSpreadsheetShadowCss(): string {
 }
 
 .rs-formula-status-badge[hidden] {
+  display: none;
+}
+
+.rs-stale-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 4px;
+  border: 1px solid #d97706;
+  background: rgba(245, 158, 11, 0.12);
+  color: #92400e;
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+:host([theme="dark"]) .rs-stale-chip,
+.rs-root[data-rs-theme="dark"] .rs-stale-chip,
+.rs-root[data-theme="dark"] .rs-stale-chip {
+  border-color: #f59e0b;
+  background: rgba(245, 158, 11, 0.18);
+  color: #fcd34d;
+}
+
+.rs-stale-chip[hidden] {
   display: none;
 }
 

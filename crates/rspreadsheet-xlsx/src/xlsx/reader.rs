@@ -17,7 +17,8 @@ use rspreadsheet_model::{
     DataValidationRule, DefinedName, DxfStyle, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, FilterCondition,
     FormulaId, Hyperlink, IconSetKind, MergedRegion, PageOrder, PageOrientation, PaperSize,
     RichTextRun, RowId, RuleId, SheetId, SheetStore, SheetVisibility, SortOrder, SortSpec,
-    StableRange, StringId, StyleId, TextOperator, TimePeriod, ValidationErrorStyle, VisualRect,
+    StableRange, StringId, StyleId, TableColumnDef, TableDef, TableStyleInfo, TextOperator,
+    TimePeriod, TotalsRowFunction, ValidationErrorStyle, VisualRect,
     Workbook, col_letters_to_index, parse_a1_cell, unquote_sheet_name, validate_sheet_name,
 };
 
@@ -820,6 +821,31 @@ fn load_sheet_comments_and_drawings<B: AsRef<[u8]>>(
     Ok(())
 }
 
+struct RawTableCol {
+    id: u32,
+    name: String,
+    calculated_column_formula: Option<String>,
+    totals_row_label: Option<String>,
+    totals_row_function: Option<TotalsRowFunction>,
+    totals_row_formula: Option<String>,
+}
+
+fn parse_totals_row_function(raw: &str) -> Option<TotalsRowFunction> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "none" => Some(TotalsRowFunction::None),
+        "sum" => Some(TotalsRowFunction::Sum),
+        "average" => Some(TotalsRowFunction::Average),
+        "count" => Some(TotalsRowFunction::Count),
+        "countnums" => Some(TotalsRowFunction::CountNums),
+        "min" => Some(TotalsRowFunction::Min),
+        "max" => Some(TotalsRowFunction::Max),
+        "stddev" => Some(TotalsRowFunction::StdDev),
+        "var" => Some(TotalsRowFunction::Var),
+        "custom" => Some(TotalsRowFunction::Custom),
+        _ => None,
+    }
+}
+
 fn parse_preserved_table_anchor(
     zip_path: &str,
     rel_id: &str,
@@ -832,8 +858,15 @@ fn parse_preserved_table_anchor(
     let mut buf = Vec::new();
     let mut initial_ref: Option<VisualRect> = None;
     let mut initial_autofilter_ref: Option<VisualRect> = None;
+    let mut table_id: u32 = 1;
+    let mut table_name = String::new();
+    let mut table_display_name = String::new();
     let mut header_row_count: u32 = 1;
     let mut totals_row_count: u32 = 0;
+    let mut raw_cols: Vec<RawTableCol> = Vec::new();
+    let mut in_table_columns = false;
+    let mut active_col: Option<RawTableCol> = None;
+    let mut style_info = TableStyleInfo::default();
 
     loop {
         buf.clear();
@@ -841,8 +874,19 @@ fn parse_preserved_table_anchor(
             .read_event_into(&mut buf)
             .map_err(|e| IoError::Xml(e.to_string()))?
         {
-            Event::Start(e) | Event::Empty(e) => match e.local_name().as_ref() {
+            Event::Start(e) => match e.local_name().as_ref() {
                 "table" if initial_ref.is_none() => {
+                    if let Some(id_str) = attr_local(&e, "id")? {
+                        if let Ok(n) = id_str.trim().parse::<u32>() {
+                            table_id = n;
+                        }
+                    }
+                    if let Some(nm) = attr_local(&e, "name")? {
+                        table_name = nm;
+                    }
+                    if let Some(dn) = attr_local(&e, "displayName")? {
+                        table_display_name = dn;
+                    }
                     if let Some(r_str) = attr_local(&e, "ref")? {
                         initial_ref = parse_a1_range_or_cell(&r_str);
                     }
@@ -862,7 +906,143 @@ fn parse_preserved_table_anchor(
                         initial_autofilter_ref = parse_a1_range_or_cell(&af_str);
                     }
                 }
-                "tableColumns" => break,
+                "tableColumns" => {
+                    in_table_columns = true;
+                }
+                "tableColumn" if in_table_columns => {
+                    let col_id = attr_local(&e, "id")?
+                        .and_then(|s| s.trim().parse::<u32>().ok())
+                        .unwrap_or_else(|| (raw_cols.len() as u32).saturating_add(1));
+                    let col_name = attr_local(&e, "name")?.unwrap_or_default();
+                    let totals_row_label = attr_local(&e, "totalsRowLabel")?;
+                    let totals_row_function = attr_local(&e, "totalsRowFunction")?
+                        .as_deref()
+                        .and_then(parse_totals_row_function);
+                    active_col = Some(RawTableCol {
+                        id: col_id,
+                        name: col_name,
+                        calculated_column_formula: None,
+                        totals_row_label,
+                        totals_row_function,
+                        totals_row_formula: None,
+                    });
+                }
+                "calculatedColumnFormula" => {
+                    if let Some(ref mut col) = active_col {
+                        let txt = read_element_text(&mut reader, &e)?;
+                        if !txt.trim().is_empty() {
+                            col.calculated_column_formula = Some(txt);
+                        }
+                    }
+                }
+                "totalsRowFormula" => {
+                    if let Some(ref mut col) = active_col {
+                        let txt = read_element_text(&mut reader, &e)?;
+                        if !txt.trim().is_empty() {
+                            col.totals_row_formula = Some(txt);
+                        }
+                    }
+                }
+                "tableStyleInfo" => {
+                    style_info = TableStyleInfo {
+                        style_name: attr_local(&e, "name")?.filter(|s| !s.is_empty()),
+                        show_first_column: attr_local(&e, "showFirstColumn")?
+                            .as_deref()
+                            .is_some_and(parse_xml_bool),
+                        show_last_column: attr_local(&e, "showLastColumn")?
+                            .as_deref()
+                            .is_some_and(parse_xml_bool),
+                        show_row_stripes: attr_local(&e, "showRowStripes")?
+                            .as_deref()
+                            .is_some_and(parse_xml_bool),
+                        show_column_stripes: attr_local(&e, "showColumnStripes")?
+                            .as_deref()
+                            .is_some_and(parse_xml_bool),
+                    };
+                }
+                _ => {}
+            },
+            Event::Empty(e) => match e.local_name().as_ref() {
+                "table" if initial_ref.is_none() => {
+                    if let Some(id_str) = attr_local(&e, "id")? {
+                        if let Ok(n) = id_str.trim().parse::<u32>() {
+                            table_id = n;
+                        }
+                    }
+                    if let Some(nm) = attr_local(&e, "name")? {
+                        table_name = nm;
+                    }
+                    if let Some(dn) = attr_local(&e, "displayName")? {
+                        table_display_name = dn;
+                    }
+                    if let Some(r_str) = attr_local(&e, "ref")? {
+                        initial_ref = parse_a1_range_or_cell(&r_str);
+                    }
+                    if let Some(h_str) = attr_local(&e, "headerRowCount")? {
+                        if let Ok(n) = h_str.trim().parse::<u32>() {
+                            header_row_count = n;
+                        }
+                    }
+                    if let Some(t_str) = attr_local(&e, "totalsRowCount")? {
+                        if let Ok(n) = t_str.trim().parse::<u32>() {
+                            totals_row_count = n;
+                        }
+                    }
+                }
+                "autoFilter" if initial_autofilter_ref.is_none() => {
+                    if let Some(af_str) = attr_local(&e, "ref")? {
+                        initial_autofilter_ref = parse_a1_range_or_cell(&af_str);
+                    }
+                }
+                "tableColumn" if in_table_columns => {
+                    let col_id = attr_local(&e, "id")?
+                        .and_then(|s| s.trim().parse::<u32>().ok())
+                        .unwrap_or_else(|| (raw_cols.len() as u32).saturating_add(1));
+                    let col_name = attr_local(&e, "name")?.unwrap_or_default();
+                    let totals_row_label = attr_local(&e, "totalsRowLabel")?;
+                    let totals_row_function = attr_local(&e, "totalsRowFunction")?
+                        .as_deref()
+                        .and_then(parse_totals_row_function);
+                    raw_cols.push(RawTableCol {
+                        id: col_id,
+                        name: col_name,
+                        calculated_column_formula: None,
+                        totals_row_label,
+                        totals_row_function,
+                        totals_row_formula: None,
+                    });
+                }
+                "tableStyleInfo" => {
+                    style_info = TableStyleInfo {
+                        style_name: attr_local(&e, "name")?.filter(|s| !s.is_empty()),
+                        show_first_column: attr_local(&e, "showFirstColumn")?
+                            .as_deref()
+                            .is_some_and(parse_xml_bool),
+                        show_last_column: attr_local(&e, "showLastColumn")?
+                            .as_deref()
+                            .is_some_and(parse_xml_bool),
+                        show_row_stripes: attr_local(&e, "showRowStripes")?
+                            .as_deref()
+                            .is_some_and(parse_xml_bool),
+                        show_column_stripes: attr_local(&e, "showColumnStripes")?
+                            .as_deref()
+                            .is_some_and(parse_xml_bool),
+                    };
+                }
+                _ => {}
+            },
+            Event::End(e) => match e.local_name().as_ref() {
+                "tableColumn" => {
+                    if let Some(col) = active_col.take() {
+                        raw_cols.push(col);
+                    }
+                }
+                "tableColumns" => {
+                    if let Some(col) = active_col.take() {
+                        raw_cols.push(col);
+                    }
+                    in_table_columns = false;
+                }
                 _ => {}
             },
             Event::Eof => break,
@@ -894,6 +1074,75 @@ fn parse_preserved_table_anchor(
     ) else {
         return Ok(None);
     };
+
+    if table_name.is_empty() {
+        table_name = if !table_display_name.is_empty() {
+            table_display_name.clone()
+        } else {
+            format!("Table{table_id}")
+        };
+    }
+    if table_display_name.is_empty() {
+        table_display_name = table_name.clone();
+    }
+
+    let span_cols = rect.col_span() as usize;
+    let mut columns = Vec::with_capacity(raw_cols.len().max(span_cols));
+    for (idx, raw) in raw_cols.into_iter().enumerate() {
+        let vc = rect.left_col.saturating_add(idx as u32);
+        if vc > rect.right_col {
+            break;
+        }
+        if let Some(cid) = sheet.cols.id_at(vc) {
+            columns.push(TableColumnDef {
+                id: raw.id,
+                col: cid,
+                name: raw.name,
+                calculated_column_formula: raw.calculated_column_formula,
+                totals_row_label: raw.totals_row_label,
+                totals_row_function: raw.totals_row_function,
+                totals_row_formula: raw.totals_row_formula,
+            });
+        }
+    }
+
+    let auto_filter = initial_autofilter_ref.and_then(|af| {
+        if af.bottom_row >= EXCEL_MAX_ROWS || af.right_col >= EXCEL_MAX_COLS {
+            return None;
+        }
+        Some(AutoFilterState {
+            range: StableRange {
+                start_row: sheet.rows.id_at(af.top_row)?,
+                start_col: sheet.cols.id_at(af.left_col)?,
+                end_row: sheet.rows.id_at(af.bottom_row)?,
+                end_col: sheet.cols.id_at(af.right_col)?,
+            },
+            column_filters: Vec::new(),
+            sort_specs: Vec::new(),
+        })
+    });
+
+    if !sheet.tables.iter().any(|existing| {
+        existing.id == table_id
+            && existing.name.eq_ignore_ascii_case(&table_name)
+    }) {
+        sheet.tables.push(TableDef {
+            id: table_id,
+            name: table_name,
+            display_name: table_display_name,
+            range: StableRange {
+                start_row: start_row_id,
+                start_col: start_col_id,
+                end_row: end_row_id,
+                end_col: end_col_id,
+            },
+            header_row_count,
+            totals_row_count,
+            columns,
+            style_info,
+            auto_filter,
+        });
+    }
 
     Ok(Some(PreservedTableAnchor {
         sheet_id,

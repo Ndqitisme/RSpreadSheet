@@ -2465,7 +2465,7 @@ impl WorkbookEngine {
                     json.key("unshiftedFormula").push_str("true");
                 }
             }
-            if self.calc.is_stale_external_cell(coord) {
+            if self.calc.is_stale_cached_cell(coord) {
                 json.key("staleExternalFormula").push_str("true");
             }
         }

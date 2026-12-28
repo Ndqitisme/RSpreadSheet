@@ -589,7 +589,8 @@ fn for_each_reference(ast: &mut ExprAst, mut visit: impl FnMut(&mut ExprAst)) {
             | ExprAst::OmittedArg
             | ExprAst::ArrayLiteral(_)
             | ExprAst::NameRef(_)
-            | ExprAst::ExternalName { .. } => {}
+            | ExprAst::ExternalName { .. }
+            | ExprAst::StructuredRef { .. } => {}
         }
     }
 }

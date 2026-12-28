@@ -1848,6 +1848,37 @@ impl<'a> EvalSession<'a> {
                     col_witness,
                 );
             }
+            ExprAst::StructuredRef {
+                table_name,
+                table_sheet,
+                table_id,
+                item_spec,
+                col_start_name,
+                col_start_id,
+                col_end_name,
+                col_end_id,
+            } => {
+                return match crate::ast::resolve_structured_ref_rect(
+                    self.wb,
+                    self.caller,
+                    table_name,
+                    *table_sheet,
+                    *table_id,
+                    *item_spec,
+                    col_start_name.as_deref(),
+                    *col_start_id,
+                    col_end_name.as_deref(),
+                    *col_end_id,
+                ) {
+                    Ok((sid, rect)) => EvalValue::Reference(ResolvedRef::single(
+                        SheetTarget::Local(sid),
+                        rect,
+                        false,
+                        false,
+                    )),
+                    Err(err) => EvalValue::error(err),
+                };
+            }
             _ => {}
         }
 
@@ -2522,6 +2553,38 @@ impl<'a> EvalSession<'a> {
                             row_witness,
                             col_witness,
                         );
+                        vm.vals.push(v);
+                    }
+                    ExprAst::StructuredRef {
+                        table_name,
+                        table_sheet,
+                        table_id,
+                        item_spec,
+                        col_start_name,
+                        col_start_id,
+                        col_end_name,
+                        col_end_id,
+                    } => {
+                        let v = match crate::ast::resolve_structured_ref_rect(
+                            self.wb,
+                            self.caller,
+                            table_name,
+                            *table_sheet,
+                            *table_id,
+                            *item_spec,
+                            col_start_name.as_deref(),
+                            *col_start_id,
+                            col_end_name.as_deref(),
+                            *col_end_id,
+                        ) {
+                            Ok((sid, rect)) => EvalValue::Reference(ResolvedRef::single(
+                                SheetTarget::Local(sid),
+                                rect,
+                                false,
+                                false,
+                            )),
+                            Err(err) => EvalValue::error(err),
+                        };
                         vm.vals.push(v);
                     }
                     ExprAst::ExternalName {

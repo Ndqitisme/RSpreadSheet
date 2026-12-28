@@ -896,6 +896,17 @@ impl RoomState {
                     || is_excel365_dynamic_array_formula(&clean)
                     || calc_exp.as_ref().is_some_and(|e| e.is_dynamic_array);
                 let is_cse = !is_da && self.replica.cell_is_cse_array(coord);
+                let xml_formula = if calc
+                    .ast_of(fid)
+                    .is_some_and(rspreadsheet_calc::ExprAst::contains_structured_ref)
+                {
+                    calc_exp
+                        .as_ref()
+                        .map(|e| e.xml_formula.clone())
+                        .unwrap_or(clean)
+                } else {
+                    clean
+                };
                 let mut spill_ref = if any_needs_eval {
                     calc_exp.and_then(|e| e.spill_ref)
                 } else {
@@ -918,7 +929,7 @@ impl RoomState {
                 formula_src.insert_coord(
                     coord,
                     FormulaExport {
-                        xml_formula: clean,
+                        xml_formula,
                         is_dynamic_array: is_da,
                         spill_ref,
                     },

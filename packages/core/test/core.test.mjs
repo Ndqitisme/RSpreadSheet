@@ -9078,3 +9078,34 @@ test('Loop 4 Desktop Bridge (L4-2, L4-3, L4-4, L4-5, L4-7, L4-8): save-warning t
   assert.equal(rpcLog.filter((r) => r.method === 'lan.start').length, lanBeforeContinue + 1, 'L5-5: Continue must start LAN share');
   assert.equal(mockUnsupported.hasUnsupported, false, 'L5-5: Continue must clear acknowledged unsupported report');
 });
+
+test('status bar shows workbook-level outdated cached value indicator across all 3 locales', () => {
+  const dom = installPhase2DomMock();
+  try {
+    const el = dom.mountElement((elem) => {
+      elem.setAttribute('locale', 'vi-VN');
+    });
+    let staleCount = 3;
+    el.backend.getStaleExternalFormulaCount = () => staleCount;
+
+    for (const [loc, expectedSub] of [
+      ['vi-VN', '3 ô dùng giá trị cũ'],
+      ['en-US', '3 cached value(s)'],
+      ['zh-CN', '3 个单元格使用旧缓存值'],
+    ]) {
+      el.setAttribute('locale', loc);
+      el.updateStatusBar();
+      const chip = el.shadowRoot.querySelector('.rs-stale-chip');
+      assert.ok(chip && !chip.hidden, `${loc}: stale status chip must be visible`);
+      assert.equal(chip.textContent, expectedSub);
+    }
+
+    staleCount = 0;
+    el.updateStatusBar();
+    const chip = el.shadowRoot.querySelector('.rs-stale-chip');
+    assert.ok(chip && chip.hidden, 'stale status chip must hide once stale count reaches 0');
+    el.disconnectedCallback();
+  } finally {
+    dom.restore();
+  }
+});

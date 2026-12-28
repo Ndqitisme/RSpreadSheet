@@ -969,12 +969,13 @@ impl WorkbookEngine {
         self.external_link_count
     }
 
-    /// Returns the number of formula cells currently flagged as stale because their external
-    /// workbook cache entry was missing from `xl/externalLinks/externalLink*.xml`.
+    /// Returns the number of formula cells currently flagged as showing outdated/stale cached values
+    /// (missing external workbook cache entries, unparseable/verbatim formulas, or downstream formulas
+    /// depending on them).
     #[must_use]
     pub fn stale_external_formula_count(&self) -> u32 {
         self.calc
-            .stale_external_cell_count()
+            .stale_cached_cell_count()
             .min(u32::MAX as usize) as u32
     }
 
@@ -2181,6 +2182,7 @@ impl WorkbookEngine {
             if let Some(sheet) = wb.sheet_mut(coord.sheet) {
                 sheet.set_formula(coord.row, coord.col, Some(vrec.fid));
             }
+            calc.set_opaque_cached_cell(coord, true);
         }
         for sheet in &mut wb.sheets {
             let r = sheet.rows.len().max(MIN_VIEWPORT_GRID_ROWS);
@@ -2267,6 +2269,7 @@ impl WorkbookEngine {
         let encoder = FrameEncoder::with_palette(palette);
         // Saved results stay until a row is hidden or shown.
         let _ = calc.take_hidden_row_readers(&wb);
+        calc.refresh_stale_downstream_cells(&wb);
         let spatials = wb.sheets.iter().map(ViewportSpatialIndex::from_sheet).collect();
         let spatial_stamps = Self::capture_spatial_stamps(&wb);
         let formula_axis_stamps = Self::capture_formula_axis_stamps(&wb);
@@ -3406,6 +3409,8 @@ impl WorkbookEngine {
                 unshifted,
             },
         );
+        self.calc.set_opaque_cached_cell(coord, true);
+        self.calc.refresh_stale_downstream_cells(&self.wb);
         if unshifted {
             self.unshifted_warning_dismissed = false;
         }
@@ -3415,6 +3420,8 @@ impl WorkbookEngine {
     fn remove_verbatim_formula_entry(&mut self, coord: CellCoord) -> bool {
         if let Some(vrec) = self.verbatim_formulas.remove(&coord) {
             self.verbatim_fid_to_coord.remove(&vrec.fid);
+            self.calc.set_opaque_cached_cell(coord, false);
+            self.calc.refresh_stale_downstream_cells(&self.wb);
             if let Some(store) = self.wb.sheet_mut(coord.sheet) {
                 if store.get_formula(coord.row, coord.col) == Some(vrec.fid) {
                     store.set_formula(coord.row, coord.col, None);
