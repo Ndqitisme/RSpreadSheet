@@ -10,6 +10,7 @@
 pub mod database;
 pub mod date_fin;
 pub mod dynamic_array;
+pub mod fin_bonds;
 pub mod lambda_agg;
 pub mod logical_cond;
 pub mod lookup_ref;
@@ -28,12 +29,16 @@ use crate::value::EvalValue;
 /// Complete globally-sorted catalog of built-in uppercase Excel & Excel 365 functions implemented in `rspreadsheet-calc`.
 pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "ABS",
+    "ACCRINT",
+    "ACCRINTM",
     "ACOS",
     "ACOSH",
     "ACOT",
     "ACOTH",
     "ADDRESS",
     "AGGREGATE",
+    "AMORDEGRC",
+    "AMORLINC",
     "ANCHORARRAY",
     "AND",
     "ARABIC",
@@ -106,6 +111,12 @@ pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "COUNTIFS",
     "COUNTUNIQUE",
     "COUNTUNIQUEIFS",
+    "COUPDAYBS",
+    "COUPDAYS",
+    "COUPDAYSNC",
+    "COUPNCD",
+    "COUPNUM",
+    "COUPPCD",
     "COVAR",
     "COVARIANCE.P",
     "COVARIANCE.S",
@@ -129,6 +140,7 @@ pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "DEGREES",
     "DEVSQ",
     "DGET",
+    "DISC",
     "DMAX",
     "DMIN",
     "DOLLAR",
@@ -139,6 +151,7 @@ pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "DSTDEV",
     "DSTDEVP",
     "DSUM",
+    "DURATION",
     "DVAR",
     "DVARP",
     "ECMA.CEILING",
@@ -208,6 +221,7 @@ pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "INFO",
     "INT",
     "INTERCEPT",
+    "INTRATE",
     "IPMT",
     "IRR",
     "ISBLANK",
@@ -223,6 +237,7 @@ pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "ISODD",
     "ISOMITTED",
     "ISOWEEKNUM",
+    "ISPMT",
     "ISREF",
     "ISTEXT",
     "JOIN",
@@ -253,6 +268,7 @@ pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "MAXA",
     "MAXIFS",
     "MDETERM",
+    "MDURATION",
     "MEDIAN",
     "MID",
     "MIDB",
@@ -292,6 +308,10 @@ pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "NPV",
     "NUMBERVALUE",
     "ODD",
+    "ODDFPRICE",
+    "ODDFYIELD",
+    "ODDLPRICE",
+    "ODDLYIELD",
     "OFFSET",
     "OR",
     "PDURATION",
@@ -313,6 +333,9 @@ pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "POISSON.DIST",
     "POWER",
     "PPMT",
+    "PRICE",
+    "PRICEDISC",
+    "PRICEMAT",
     "PROB",
     "PRODUCT",
     "PROPER",
@@ -329,6 +352,7 @@ pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "RANK.AVG",
     "RANK.EQ",
     "RATE",
+    "RECEIVED",
     "REDUCE",
     "REGEXEXTRACT",
     "REGEXMATCH",
@@ -402,6 +426,9 @@ pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "TAKE",
     "TAN",
     "TANH",
+    "TBILLEQ",
+    "TBILLPRICE",
+    "TBILLYIELD",
     "TDIST",
     "TEXT",
     "TEXTAFTER",
@@ -435,6 +462,7 @@ pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "VARA",
     "VARP",
     "VARPA",
+    "VDB",
     "VLOOKUP",
     "VSTACK",
     "WEEKDAY",
@@ -452,6 +480,9 @@ pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "XOR",
     "YEAR",
     "YEARFRAC",
+    "YIELD",
+    "YIELDDISC",
+    "YIELDMAT",
     "Z.TEST",
     "ZTEST",
 ];
@@ -507,6 +538,9 @@ pub fn eval_eager_builtin(
         return res;
     }
     if let Some(res) = date_fin::try_eval_eager(session, upper_name, args) {
+        return res;
+    }
+    if let Some(res) = fin_bonds::try_eval_eager(session, upper_name, args) {
         return res;
     }
     EvalValue::error(CellError::Name)
