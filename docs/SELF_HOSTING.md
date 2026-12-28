@@ -165,6 +165,11 @@ rspreadsheet-server \
 - 1 tệp `.xlsx`: tối đa **`128 MiB`**
 - Tổng dung lượng `--data-dir`: tối đa **`2 GiB`**
 
+### Múi giờ chuẩn trong phòng cộng tác (`NOW()`, `TODAY()` và định dạng theo ngày)
+
+- Khi mở bảng tính cục bộ (không kết nối phòng cộng tác), `NOW()`, `TODAY()` và quy tắc định dạng có điều kiện theo thời gian (`TimePeriod`, ví dụ *Hôm nay*) luôn dùng **múi giờ cục bộ của trình duyệt/hệ điều hành** (tự cập nhật khi chuyển giờ mùa hè DST).
+- Khi kết nối vào một phòng cộng tác trên `rspreadsheet-server`, mọi thành viên tự động dùng chung **một múi giờ chuẩn duy nhất là UTC (`+00:00`)** khớp với lõi tính toán trên máy chủ, để các máy ở múi giờ khác nhau không bao giờ lệch kết quả công thức. Khi ngắt kết nối khỏi phòng và quay về chế độ cục bộ, múi giờ cục bộ của thiết bị được khôi phục lại ngay.
+
 ---
 
 ## 5. Danh mục HTTP & WebSocket Endpoints
