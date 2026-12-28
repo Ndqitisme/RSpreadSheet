@@ -11,8 +11,9 @@ use rspreadsheet_model::{
 
 use crate::error::CollabError;
 use crate::snapshot::{
-    decode_media_asset, decode_media_mime, decode_opt_auto_filter, decode_sheet_baseline_meta,
-    encode_media_asset, encode_media_mime, encode_opt_auto_filter, encode_sheet_baseline_meta,
+    decode_data_bar_exts, decode_media_asset, decode_media_mime, decode_opt_auto_filter,
+    decode_sheet_baseline_meta, encode_data_bar_exts, encode_media_asset, encode_media_mime,
+    encode_opt_auto_filter, encode_sheet_baseline_meta,
 };
 use crate::frackey::FracKey;
 use crate::hlc::Hlc;
@@ -1779,9 +1780,16 @@ fn encode_baseline_sync_chunk(w: &mut VarWriter, chunk: &BaselineSyncChunk) {
             encode_media_asset(w, asset);
         }
         BaselineSyncChunk::SheetBaseline { sheet, baseline } => {
-            w.write_u8(3);
-            w.write_u16_le(sheet.0);
-            encode_sheet_baseline_meta(w, baseline);
+            if baseline.data_bar_exts.is_empty() {
+                w.write_u8(3);
+                w.write_u16_le(sheet.0);
+                encode_sheet_baseline_meta(w, baseline);
+            } else {
+                w.write_u8(6);
+                w.write_u16_le(sheet.0);
+                encode_sheet_baseline_meta(w, baseline);
+                encode_data_bar_exts(w, &baseline.data_bar_exts);
+            }
         }
         BaselineSyncChunk::RawZipEntryChunk {
             path,
@@ -1859,6 +1867,15 @@ fn decode_baseline_sync_chunk(r: &mut VarReader<'_>) -> Result<BaselineSyncChunk
         3 => {
             let sheet = SheetId(r.read_u16_le("BaselineSyncChunk.sheet")?);
             let baseline = decode_sheet_baseline_meta(r)?;
+            Ok(BaselineSyncChunk::SheetBaseline {
+                sheet,
+                baseline: Box::new(baseline),
+            })
+        }
+        6 => {
+            let sheet = SheetId(r.read_u16_le("BaselineSyncChunk.sheet")?);
+            let mut baseline = decode_sheet_baseline_meta(r)?;
+            baseline.data_bar_exts = decode_data_bar_exts(r)?;
             Ok(BaselineSyncChunk::SheetBaseline {
                 sheet,
                 baseline: Box::new(baseline),

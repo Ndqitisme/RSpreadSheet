@@ -16,7 +16,7 @@ Built with `rspreadsheet-viewer-wasm` (`[profile.viewer-wasm]` + `wasm-opt -Oz -
 
 Lazy sibling chunks incur **0 KB** on normal `.xlsx` startup and are fetched only when required:
 - Legacy `.xls` converter: `rspreadsheet-xls-loader.js` (`6.7 KiB`) + `rspreadsheet_xls_bg.wasm.gz` (`464.6 KiB`)
-- Uncached-formula recalculator: `rspreadsheet-full-loader.js` (`39.7 KiB`) + `rspreadsheet_wasm_bg.wasm.gz` (`1,267.9 KiB`)
+- Uncached-formula recalculator: `rspreadsheet-full-loader.js` (`39.7 KiB`) + `rspreadsheet_wasm_bg.wasm.gz` (`1,273.7 KiB`)
 
 ## Features
 

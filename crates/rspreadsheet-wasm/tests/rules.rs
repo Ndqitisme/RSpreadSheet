@@ -364,3 +364,121 @@ fn two_users_edit_the_rules_of_one_room() {
     assert!(!b.conditional_formats(0, 0, 0).contains("của A"));
     has(&b.conditional_formats(0, 0, 0), &["của B"]);
 }
+
+#[test]
+fn x14_data_bar_metadata_survives_duplicate_sheet_and_roundtrip() {
+    use rspreadsheet_model::{
+        CfValueObject, ConditionalFormatKind, ConditionalFormatRule, DataBarAxisPosition,
+        DataBarDirection, DataBarExt, RuleId, SheetId, SheetStore, StableRange, Workbook,
+    };
+    use rspreadsheet_xlsx::{EmptyFormulaSource, LoadOptions, read_xlsx_bytes, write_xlsx_bytes};
+
+    let mut wb = Workbook::empty();
+    let mut sh = SheetStore::with_dimensions(SheetId(0), "Bars", 5, 3);
+    for (r, val) in [-20.0, 10.0, 50.0, 80.0].iter().enumerate() {
+        let (rid, cid) = sh.cell_ids_at(r as u32, 0).unwrap();
+        sh.set_value(rid, cid, rspreadsheet_model::CellValue::Number(*val));
+    }
+    let r0 = sh.rows.id_at(0).unwrap();
+    let r3 = sh.rows.id_at(3).unwrap();
+    let c0 = sh.cols.id_at(0).unwrap();
+    let rule_id = RuleId(1);
+    sh.conditional_formats.push(ConditionalFormatRule {
+        id: rule_id,
+        ranges: vec![StableRange {
+            start_row: r0,
+            start_col: c0,
+            end_row: r3,
+            end_col: c0,
+        }],
+        priority: 1,
+        stop_if_true: false,
+        kind: ConditionalFormatKind::DataBar {
+            min: CfValueObject::Min,
+            max: CfValueObject::Max,
+            fill_argb: 0xFF63_8EC6,
+            border_argb: Some(0xFF1F_4E79),
+            negative_fill_argb: Some(0xFFFF_0000),
+            show_value: true,
+        },
+    });
+    let expected_guid = "{11111111-2222-3333-4444-555555555555}".to_string();
+    sh.data_bar_exts.insert(
+        rule_id,
+        DataBarExt {
+            x14_id: Some(expected_guid.clone()),
+            gradient: false,
+            border: true,
+            negative_border_argb: Some(0xFF99_0000),
+            axis_argb: Some(0xFF22_2222),
+            axis_position: DataBarAxisPosition::Midpoint,
+            direction: DataBarDirection::LeftToRight,
+            min_length: 10,
+            max_length: 90,
+            auto_min: true,
+            auto_max: true,
+        },
+    );
+    wb.push_sheet(sh).unwrap();
+
+    let seed_xlsx = write_xlsx_bytes(&wb, &EmptyFormulaSource).unwrap();
+    let mut eng = WorkbookEngine::load_bytes_native(&seed_xlsx, true).unwrap();
+    // Duplicate sheet triggers CRDT project_to_workbook (with collab) or direct sheet clone (--no-default-features).
+    let dup_idx = eng.duplicate_sheet_native(0, NOW).unwrap();
+    assert_eq!(dup_idx, 1);
+
+    let saved = eng.save_xlsx_native().unwrap();
+    let reloaded = read_xlsx_bytes(&saved, &LoadOptions::default()).unwrap().0;
+    assert_eq!(reloaded.sheets.len(), 2);
+
+    let s0_rule = reloaded.sheets[0].conditional_formats[0].id;
+    let s0_ext = reloaded.sheets[0]
+        .data_bar_exts
+        .get(&s0_rule)
+        .expect("sheet 0 must preserve x14:dataBar extension");
+    assert_eq!(s0_ext.x14_id.as_deref(), Some(expected_guid.as_str()));
+    assert!(!s0_ext.gradient);
+    assert!(s0_ext.border);
+    assert_eq!(s0_ext.negative_border_argb, Some(0xFF99_0000));
+    assert_eq!(s0_ext.axis_argb, Some(0xFF22_2222));
+    assert_eq!(s0_ext.axis_position, DataBarAxisPosition::Midpoint);
+    assert_eq!(s0_ext.direction, DataBarDirection::LeftToRight);
+    assert_eq!(s0_ext.min_length, 10);
+    assert_eq!(s0_ext.max_length, 90);
+    assert!(s0_ext.auto_min && s0_ext.auto_max);
+
+    let s1_rule = reloaded.sheets[1].conditional_formats[0].id;
+    let s1_ext = reloaded.sheets[1]
+        .data_bar_exts
+        .get(&s1_rule)
+        .expect("duplicated sheet must preserve x14:dataBar extension");
+    assert!(s1_ext.x14_id.is_some());
+    assert_ne!(
+        s1_ext.x14_id, s0_ext.x14_id,
+        "duplicated sheet must receive a fresh unique x14 GUID"
+    );
+    assert!(!s1_ext.gradient);
+    assert!(s1_ext.border);
+    assert_eq!(s1_ext.negative_border_argb, Some(0xFF99_0000));
+    assert_eq!(s1_ext.axis_argb, Some(0xFF22_2222));
+    assert_eq!(s1_ext.axis_position, DataBarAxisPosition::Midpoint);
+    assert_eq!(s1_ext.direction, DataBarDirection::LeftToRight);
+    assert_eq!(s1_ext.min_length, 10);
+    assert_eq!(s1_ext.max_length, 90);
+    assert!(s1_ext.auto_min && s1_ext.auto_max);
+
+    // Under collab, also verify join_room preserves x14:dataBar end-to-end.
+    #[cfg(feature = "collab")]
+    {
+        let room_delta = eng.collab_export_delta_native(&[]).unwrap();
+        let peer = WorkbookEngine::join_room_native("vi-VN", 7_100, &room_delta, NOW + 5.0).unwrap();
+        let peer_saved = peer.save_xlsx_native().unwrap();
+        let peer_wb = read_xlsx_bytes(&peer_saved, &LoadOptions::default()).unwrap().0;
+        let peer_s0_rule = peer_wb.sheets[0].conditional_formats[0].id;
+        let peer_s0_ext = peer_wb.sheets[0]
+            .data_bar_exts
+            .get(&peer_s0_rule)
+            .expect("join_room peer must preserve x14:dataBar");
+        assert_eq!(peer_s0_ext, s0_ext);
+    }
+}

@@ -24,12 +24,17 @@ export interface NodeFsPromises {
   writeFile(path: string, data: Uint8Array): Promise<void>;
 }
 
+function dynamicImportRuntime(parts: readonly string[]): Promise<unknown> {
+  let specifier = '';
+  for (let i = 0; i < parts.length; i++) {
+    specifier += parts[i];
+  }
+  return import(/* @vite-ignore */ /* webpackIgnore: true */ specifier);
+}
+
 export async function loadNodeFs(): Promise<NodeFsPromises> {
-  const specifier = 'node:fs/promises';
   try {
-    return (await import(
-      /* @vite-ignore */ /* webpackIgnore: true */ specifier
-    )) as NodeFsPromises;
+    return (await dynamicImportRuntime(['node:', 'fs/promises'])) as NodeFsPromises;
   } catch (err) {
     throw new Error(
       'Filesystem I/O (openFile / saveFile) requires a Node.js-compatible runtime supporting node:fs/promises.',

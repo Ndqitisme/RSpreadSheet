@@ -564,6 +564,9 @@ impl WorkbookEngine {
                 d.id = next_drawing_id.saturating_add(offset as u32);
             }
             copy.raw_ext_lst = None;
+            for ext in copy.data_bar_exts.values_mut() {
+                ext.x14_id = None;
+            }
             let stale_formula_cells: Vec<(RowId, ColId)> = copy
                 .iter_populated_cells()
                 .into_iter()

@@ -4,16 +4,16 @@
 use std::collections::{BTreeMap, HashSet};
 
 use rspreadsheet_model::{
-    AutoFilterState, AxisMetric, BorderEdge, BorderStyle, CellBorders, CellComment, CellCoord,
-    CellExtra, CellStyle, CfValueObject, ColId, ColumnFilter, ColumnFilterKind, FilterCondition,
-    ComparisonOperator, ConditionalFormatKind, ConditionalFormatRule, DataValidationKind,
-    DataValidationRule, DefinedName, DrawingAnchor, DrawingEditAs, DrawingHAlign, DrawingKind,
-    DrawingVAlign, DxfStyle, HeaderFooterSetup, Hyperlink, IconSetKind, InitialAnchorCoords,
-    MediaAsset, MediaId, MediaMime, MediaPayload, MediaStore, PageMargins, PageOrder,
-    PageOrientation, PageSetup, PaperSize, RichTextRun, RowId, RuleId, SheetDrawing, SheetId,
-    SheetVisibility, SortOrder, SortSpec, StableRange, TableColumnDef, TableDef, TableStyleInfo,
-    TextOperator, TimePeriod, TotalsRowFunction, UnderlineStyle, UnknownPartsStore,
-    ValidationErrorStyle, AnchorPoint,
+    AnchorPoint, AutoFilterState, AxisMetric, BorderEdge, BorderStyle, CellBorders, CellComment,
+    CellCoord, CellExtra, CellStyle, CfValueObject, ColId, ColumnFilter, ColumnFilterKind,
+    ComparisonOperator, ConditionalFormatKind, ConditionalFormatRule, DataBarAxisPosition,
+    DataBarDirection, DataBarExt, DataValidationKind, DataValidationRule, DefinedName,
+    DrawingAnchor, DrawingEditAs, DrawingHAlign, DrawingKind, DrawingVAlign, DxfStyle,
+    FilterCondition, HeaderFooterSetup, Hyperlink, IconSetKind, InitialAnchorCoords, MediaAsset,
+    MediaId, MediaMime, MediaPayload, MediaStore, PageMargins, PageOrder, PageOrientation,
+    PageSetup, PaperSize, RichTextRun, RowId, RuleId, SheetDrawing, SheetId, SheetVisibility,
+    SortOrder, SortSpec, StableRange, TableColumnDef, TableDef, TableStyleInfo, TextOperator,
+    TimePeriod, TotalsRowFunction, UnderlineStyle, UnknownPartsStore, ValidationErrorStyle,
 };
 
 use crate::error::CollabError;
@@ -40,6 +40,8 @@ pub const RSSN_MAGIC: [u8; 5] = *b"RSSN\x02";
 const RSSN_V1_MAGIC: [u8; 5] = *b"RSSN\x01";
 /// Optional backwards-compatible `RSSN v2` trailer storing `wb_baseline.media` + per-sheet `drawings`.
 const RSSN_MEDIA_DRAWINGS_MAGIC: [u8; 5] = *b"RSMD\x01";
+/// Optional backwards-compatible `RSSN v2` trailer storing per-sheet `x14:dataBar` extension metadata.
+const RSSN_DATABAR_EXTS_MAGIC: [u8; 5] = *b"RSDB\x01";
 
 /// Compacted CRDT snapshot capturing the exact winning LWW register states, tombstones,
 /// [`StateVector`], maximum [`Hlc`], and baseline workbook metadata in $O(\text{cells + axes})$
@@ -115,6 +117,21 @@ pub fn encode_compacted_state(snap: &CompactedState) -> Vec<u8> {
         for (sid, drawings) in drawing_sheets {
             w.write_u16_le(sid.0);
             encode_sheet_drawings(&mut w, drawings);
+        }
+    }
+
+    let databar_sheets: Vec<(&SheetId, &BTreeMap<RuleId, DataBarExt>)> = snap
+        .sheets
+        .iter()
+        .filter(|(_, s)| !s.baseline.data_bar_exts.is_empty())
+        .map(|(id, s)| (id, &s.baseline.data_bar_exts))
+        .collect();
+    if !databar_sheets.is_empty() {
+        w.write_raw(&RSSN_DATABAR_EXTS_MAGIC);
+        w.write_var_u32(databar_sheets.len() as u32);
+        for (sid, exts) in databar_sheets {
+            w.write_u16_le(sid.0);
+            encode_data_bar_exts(&mut w, exts);
         }
     }
 
@@ -209,6 +226,23 @@ pub fn decode_compacted_state(bytes: &[u8]) -> Result<CompactedState, CollabErro
             let drawings = decode_sheet_drawings(&mut r)?;
             if let Some(sc) = sheets.get_mut(&sid) {
                 sc.baseline.drawings = drawings;
+            }
+        }
+    }
+
+    if !v1 && r.has_prefix(&RSSN_DATABAR_EXTS_MAGIC) {
+        r.expect_magic(&RSSN_DATABAR_EXTS_MAGIC, "RSDB v1")?;
+        let db_count = r.read_var_u32("RSDB.sheet_count")? as usize;
+        if db_count.saturating_mul(3) > r.remaining() {
+            return Err(CollabError::TruncatedBuffer {
+                context: "RSDB.sheets",
+            });
+        }
+        for _ in 0..db_count {
+            let sid = SheetId(r.read_u16_le("RSDB.sheet_id")?);
+            let exts = decode_data_bar_exts(&mut r)?;
+            if let Some(sc) = sheets.get_mut(&sid) {
+                sc.baseline.data_bar_exts = exts;
             }
         }
     }
@@ -632,6 +666,7 @@ fn decode_sheet_crdt(
             page_setup,
             raw_ext_lst,
             extras,
+            data_bar_exts: BTreeMap::new(),
         },
     })
 }
@@ -2670,5 +2705,105 @@ pub(crate) fn decode_sheet_baseline_meta(
         page_setup,
         raw_ext_lst,
         extras,
+        data_bar_exts: BTreeMap::new(),
     })
+}
+
+pub(crate) fn encode_data_bar_exts(w: &mut VarWriter, exts: &BTreeMap<RuleId, DataBarExt>) {
+    w.write_var_u32(exts.len() as u32);
+    for (&rule_id, ext) in exts {
+        w.write_u64_le(rule_id.0);
+        w.write_opt_str(ext.x14_id.as_deref());
+        let flags = (if ext.gradient { 0x01 } else { 0 })
+            | (if ext.border { 0x02 } else { 0 })
+            | (if ext.auto_min { 0x04 } else { 0 })
+            | (if ext.auto_max { 0x08 } else { 0 });
+        w.write_u8(flags);
+        w.write_opt_u32_le(ext.negative_border_argb);
+        w.write_opt_u32_le(ext.axis_argb);
+        let axis_pos = match ext.axis_position {
+            DataBarAxisPosition::Automatic => 0u8,
+            DataBarAxisPosition::Midpoint => 1u8,
+            DataBarAxisPosition::None => 2u8,
+        };
+        w.write_u8(axis_pos);
+        let dir = match ext.direction {
+            DataBarDirection::Context => 0u8,
+            DataBarDirection::LeftToRight => 1u8,
+            DataBarDirection::RightToLeft => 2u8,
+        };
+        w.write_u8(dir);
+        w.write_u8(ext.min_length.min(100));
+        w.write_u8(ext.max_length.min(100));
+    }
+}
+
+pub(crate) fn decode_data_bar_exts(
+    r: &mut VarReader<'_>,
+) -> Result<BTreeMap<RuleId, DataBarExt>, CollabError> {
+    let count = r.read_var_u32("DataBarExts.count")? as usize;
+    if count.saturating_mul(16) > r.remaining() {
+        return Err(CollabError::TruncatedBuffer {
+            context: "DataBarExts",
+        });
+    }
+    let mut out = BTreeMap::new();
+    for _ in 0..count {
+        let rule_id = RuleId(r.read_u64_le("DataBarExt.rule_id")?);
+        let x14_id = r.read_opt_str("DataBarExt.x14_id")?;
+        let flags = r.read_u8("DataBarExt.flags")?;
+        if (flags & !0x0F) != 0 {
+            return Err(CollabError::CorruptedPayload {
+                context: "DataBarExt.flags reserved bit",
+            });
+        }
+        let negative_border_argb = r.read_opt_u32_le("DataBarExt.negative_border_argb")?;
+        let axis_argb = r.read_opt_u32_le("DataBarExt.axis_argb")?;
+        let axis_position = match r.read_u8("DataBarExt.axis_position")? {
+            0 => DataBarAxisPosition::Automatic,
+            1 => DataBarAxisPosition::Midpoint,
+            2 => DataBarAxisPosition::None,
+            _ => {
+                return Err(CollabError::CorruptedPayload {
+                    context: "DataBarExt.axis_position",
+                });
+            }
+        };
+        let direction = match r.read_u8("DataBarExt.direction")? {
+            0 => DataBarDirection::Context,
+            1 => DataBarDirection::LeftToRight,
+            2 => DataBarDirection::RightToLeft,
+            _ => {
+                return Err(CollabError::CorruptedPayload {
+                    context: "DataBarExt.direction",
+                });
+            }
+        };
+        let min_length = r.read_u8("DataBarExt.min_length")?;
+        let max_length = r.read_u8("DataBarExt.max_length")?;
+        if min_length > 100 || max_length > 100 {
+            return Err(CollabError::CorruptedPayload {
+                context: "DataBarExt.length_bounds",
+            });
+        }
+        let ext = DataBarExt {
+            x14_id,
+            gradient: (flags & 0x01) != 0,
+            border: (flags & 0x02) != 0,
+            negative_border_argb,
+            axis_argb,
+            axis_position,
+            direction,
+            min_length,
+            max_length,
+            auto_min: (flags & 0x04) != 0,
+            auto_max: (flags & 0x08) != 0,
+        };
+        if out.insert(rule_id, ext).is_some() {
+            return Err(CollabError::CorruptedPayload {
+                context: "duplicate RuleId in DataBarExts",
+            });
+        }
+    }
+    Ok(out)
 }

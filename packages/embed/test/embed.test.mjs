@@ -1099,4 +1099,46 @@ describe('@rspreadsheet/embed — RSpreadsheetEditor API, multi-instance, lazy .
       dom.cleanup();
     }
   });
+
+  test('browser ESM minify bundle across wasm, wasm-xls, sdk, embed, and viewer/wasm-utils emits zero static node: imports', async () => {
+    const { loadEsbuild } = await import('../../../scripts/lib/build-common.mjs');
+    const esbuild = await loadEsbuild();
+    const cases = [
+      { label: '@rspreadsheet/wasm', contents: 'export * from "./packages/wasm/dist/index.js";' },
+      { label: '@rspreadsheet/wasm-xls', contents: 'export * from "./packages/wasm-xls/dist/index.js";' },
+      {
+        label: '@rspreadsheet/sdk (+ loadNodeFs)',
+        contents:
+          'export * from "./packages/sdk/dist/index.js"; export { loadNodeFs } from "./packages/sdk/dist/helpers.js";',
+      },
+      { label: '@rspreadsheet/embed', contents: 'export * from "./packages/embed/dist/index.js";' },
+      {
+        label: '@rspreadsheet/viewer/wasm-utils',
+        contents: 'export * from "./packages/viewer/dist/wasm-utils.js";',
+      },
+    ];
+    for (const c of cases) {
+      const result = await esbuild.build({
+        stdin: {
+          contents: c.contents,
+          resolveDir: REPO_ROOT,
+          loader: 'js',
+        },
+        bundle: true,
+        format: 'esm',
+        platform: 'browser',
+        treeShaking: true,
+        minify: true,
+        write: false,
+      });
+      const code = result.outputFiles[0]?.text ?? '';
+      assert.ok(code.length > 0, `${c.label} produced non-empty bundle`);
+      const staticNodeImport = /(?:import\s*\(\s*["']node:|from\s*["']node:)/;
+      assert.equal(
+        staticNodeImport.test(code),
+        false,
+        `${c.label} folded a static node:* import under browser ESM --minify`,
+      );
+    }
+  });
 });

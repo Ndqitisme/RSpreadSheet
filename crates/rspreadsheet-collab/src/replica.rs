@@ -9,11 +9,11 @@ use std::sync::Arc;
 
 use rspreadsheet_model::{
     AutoFilterState, AxisMetric, CellComment, CellCoord, CellError, CellExtra, CellStyle,
-    CellValue, ColId, DEFAULT_COL_WIDTH_PX, DEFAULT_ROW_HEIGHT_PX, EXCEL_MAX_COLS, EXCEL_MAX_ROWS,
-    Hyperlink, MAX_PEER_ID, MAX_SHEET_NAME_CHARS, MergeError, MergedRegion, PageSetup, RowId,
-    RuleId, SheetId, SheetStore, SheetVisibility, StableAxisId, StableRange, StyleId, TableDef,
-    UnknownPartsStore, VisualRect, Workbook, WorkbookError, excel_names_eq_ignore_case,
-    validate_sheet_name,
+    CellValue, ColId, DEFAULT_COL_WIDTH_PX, DEFAULT_ROW_HEIGHT_PX, DataBarExt, EXCEL_MAX_COLS,
+    EXCEL_MAX_ROWS, Hyperlink, MAX_PEER_ID, MAX_SHEET_NAME_CHARS, MergeError, MergedRegion,
+    PageSetup, RowId, RuleId, SheetId, SheetStore, SheetVisibility, StableAxisId, StableRange,
+    StyleId, TableDef, UnknownPartsStore, VisualRect, Workbook, WorkbookError,
+    excel_names_eq_ignore_case, validate_sheet_name,
 };
 
 use crate::error::CollabError;
@@ -806,6 +806,7 @@ pub struct SheetBaselineMeta {
     pub page_setup: PageSetup,
     pub raw_ext_lst: Option<Vec<u8>>,
     pub extras: BTreeMap<(RowId, ColId), CellExtra>,
+    pub data_bar_exts: BTreeMap<RuleId, DataBarExt>,
 }
 
 impl Default for SheetBaselineMeta {
@@ -818,6 +819,7 @@ impl Default for SheetBaselineMeta {
             page_setup: PageSetup::default(),
             raw_ext_lst: None,
             extras: BTreeMap::new(),
+            data_bar_exts: BTreeMap::new(),
         }
     }
 }
@@ -2065,6 +2067,9 @@ impl CrdtCoreState {
                 if let Some(source_sc) = self.sheets.get(from) {
                     let mut baseline = source_sc.baseline.clone();
                     baseline.raw_ext_lst = None;
+                    for ext in baseline.data_bar_exts.values_mut() {
+                        ext.x14_id = None;
+                    }
 
                     // Project source tables onto live `(FracKey, Id)` bounds BEFORE copying so
                     // inserted rows/cols remain inside the copied table even if an original
@@ -2446,6 +2451,12 @@ impl CrdtCoreState {
             store.drawings = sc.baseline.drawings.clone();
             store.page_setup = sc.baseline.page_setup.clone();
             store.raw_ext_lst = sc.baseline.raw_ext_lst.clone();
+            store.data_bar_exts = sc
+                .baseline
+                .data_bar_exts
+                .iter()
+                .map(|(&rid, ext)| (rid, ext.clone()))
+                .collect();
 
             // Live rows sorted by `(FracKey, RowId)`.
             let mut live_rows: Vec<&AxisEntry<RowId>> =
@@ -3025,6 +3036,11 @@ impl CollabReplica {
                     page_setup: sheet_store.page_setup.clone(),
                     raw_ext_lst: sheet_store.raw_ext_lst.clone(),
                     extras: BTreeMap::new(),
+                    data_bar_exts: sheet_store
+                        .data_bar_exts
+                        .iter()
+                        .map(|(&rid, ext)| (rid, ext.clone()))
+                        .collect(),
                 };
             }
 

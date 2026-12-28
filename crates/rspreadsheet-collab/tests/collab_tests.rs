@@ -4172,3 +4172,110 @@ fn chunk_reassembler_resets_on_chunk_size_change_caps_chunk_count_and_rolls_back
         "stream exceeding 4096 chunks must be rejected"
     );
 }
+
+#[test]
+fn data_bar_exts_survive_collab_sync_snapshot_and_sheet_copy() {
+    use rspreadsheet_model::{
+        CfValueObject, ConditionalFormatKind, ConditionalFormatRule, DataBarAxisPosition,
+        DataBarDirection, DataBarExt, RuleId, StableRange,
+    };
+
+    let s0 = SheetId(0);
+    let mut wb_a = Workbook::empty();
+    let mut sh0 = SheetStore::with_dimensions(s0, "Data", 10, 5);
+    let r0 = sh0.rows.id_at(0).unwrap();
+    let r4 = sh0.rows.id_at(4).unwrap();
+    let c0 = sh0.cols.id_at(0).unwrap();
+
+    let rule_id = RuleId(1);
+    sh0.conditional_formats.push(ConditionalFormatRule {
+        id: rule_id,
+        ranges: vec![StableRange {
+            start_row: r0,
+            start_col: c0,
+            end_row: r4,
+            end_col: c0,
+        }],
+        priority: 1,
+        stop_if_true: false,
+        kind: ConditionalFormatKind::DataBar {
+            min: CfValueObject::Min,
+            max: CfValueObject::Max,
+            fill_argb: 0xFF63_8EC6,
+            border_argb: Some(0xFF1F_4E79),
+            negative_fill_argb: Some(0xFFFF_0000),
+            show_value: true,
+        },
+    });
+    let orig_ext = DataBarExt {
+        x14_id: Some("{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}".to_string()),
+        gradient: false,
+        border: true,
+        negative_border_argb: Some(0xFF99_0000),
+        axis_argb: Some(0xFF22_2222),
+        axis_position: DataBarAxisPosition::Midpoint,
+        direction: DataBarDirection::LeftToRight,
+        min_length: 10,
+        max_length: 90,
+        auto_min: true,
+        auto_max: true,
+    };
+    sh0.data_bar_exts.insert(rule_id, orig_ext.clone());
+    wb_a.push_sheet(sh0).unwrap();
+
+    // 1. Bootstrap + delta sync (BaselineSyncChunk::SheetBaseline tag 6) delivers data_bar_exts to joining peer.
+    let mut rep_a = CollabReplica::new(1);
+    rep_a.bootstrap_from_workbook(&wb_a, 500);
+    let delta = rep_a.export_delta_since(&StateVector::new().encode()).unwrap();
+    let mut wb_b = Workbook::empty();
+    let mut rep_b = CollabReplica::new(2);
+    rep_b.import_remote_delta(&mut wb_b, &delta, 1_000).unwrap();
+    assert_eq!(wb_b.sheets[0].data_bar_exts.get(&rule_id), Some(&orig_ext));
+
+    // 2. Undo after edit triggers full project_to_workbook and must preserve data_bar_exts.
+    rep_a.apply_local_mutation(
+        &mut wb_a,
+        LocalMutation::set_cell_value(s0, r0, c0, 42.0),
+        1_050,
+    );
+    assert!(!rep_a.undo(&mut wb_a, 1_060).is_empty());
+    assert_eq!(wb_a.sheets[0].data_bar_exts.get(&rule_id), Some(&orig_ext));
+
+    // 3. Compacted RSSN v2 + RSDB trailer round-trips data_bar_exts and stays compatible when empty.
+    let snap_bytes = rep_a.export_compacted_snapshot(&wb_a);
+    let mut wb_snap = Workbook::empty();
+    let mut rep_snap = CollabReplica::new(3);
+    rep_snap.import_compacted_snapshot(&mut wb_snap, &snap_bytes).unwrap();
+    assert_eq!(wb_snap.sheets[0].data_bar_exts.get(&rule_id), Some(&orig_ext));
+
+    // 4. CopySheetContents copies all visual DataBarExt attributes while clearing x14_id GUID.
+    rep_a.apply_local_mutation(
+        &mut wb_a,
+        LocalMutation::AddSheet {
+            name: "Data (2)".to_string(),
+        },
+        1_100,
+    );
+    let s1 = wb_a.sheet_id_by_name("Data (2)").unwrap();
+    rep_a.apply_local_mutation(
+        &mut wb_a,
+        LocalMutation::CopySheetContents { from: s0, to: s1 },
+        1_101,
+    );
+    let copied_sh = wb_a.sheet(s1).unwrap();
+    let copied_ext = copied_sh
+        .data_bar_exts
+        .get(&rule_id)
+        .expect("copied sheet must preserve DataBarExt");
+    assert_eq!(copied_ext.x14_id, None, "copied sheet must clear x14_id GUID to prevent collisions");
+    assert!(!copied_ext.gradient);
+    assert!(copied_ext.border);
+    assert_eq!(copied_ext.negative_border_argb, Some(0xFF99_0000));
+    assert_eq!(copied_ext.axis_argb, Some(0xFF22_2222));
+    assert_eq!(copied_ext.axis_position, DataBarAxisPosition::Midpoint);
+    assert_eq!(copied_ext.direction, DataBarDirection::LeftToRight);
+    assert_eq!(copied_ext.min_length, 10);
+    assert_eq!(copied_ext.max_length, 90);
+    assert!(copied_ext.auto_min);
+    assert!(copied_ext.auto_max);
+}

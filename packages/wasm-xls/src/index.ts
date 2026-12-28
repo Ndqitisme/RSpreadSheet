@@ -67,11 +67,16 @@ function assertValidByteInput(bytes: Uint8Array): void {
   }
 }
 
+function dynamicImportRuntime(parts: readonly string[]): Promise<unknown> {
+  let specifier = '';
+  for (let i = 0; i < parts.length; i++) {
+    specifier += parts[i];
+  }
+  return import(/* @vite-ignore */ /* webpackIgnore: true */ specifier);
+}
+
 async function readLocalFileUrl(url: URL): Promise<Uint8Array> {
-  const fsSpecifier = 'node:fs/promises';
-  const fsMod = (await import(
-    /* @vite-ignore */ /* webpackIgnore: true */ fsSpecifier
-  )) as {
+  const fsMod = (await dynamicImportRuntime(['node:', 'fs/promises'])) as {
     readFile(path: URL): Promise<Uint8Array>;
   };
   return fsMod.readFile(url);
