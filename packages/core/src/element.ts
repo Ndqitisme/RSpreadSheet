@@ -6177,9 +6177,6 @@ export class RSpreadsheetElement extends SafeHTMLElement {
               saveAs = decision === 'save-as';
             }
             const bytes = await this.saveXlsx();
-            if (report.hasUnsupported && !saveAs) {
-              this.clearUnsupportedContent();
-            }
             this.dispatchEvent(
               new CustomEvent('rs-export', {
                 detail: {

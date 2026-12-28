@@ -9367,3 +9367,87 @@ test('WasmBackendAdapter adopts room timezone from SERVER_WELCOME and restores l
 
   backend.dispose();
 });
+
+test('toolbar export XLSX preserves unsupportedContent until host confirms save succeeded', async () => {
+  const dom = installPhase2DomMock();
+  try {
+    const el = dom.mountElement();
+    let clearCalls = 0;
+    let activeReport = {
+      hasUnsupported: true,
+      protectedSheets: [],
+      externalFormulaCount: 0,
+      externalFormulaSheets: [],
+      controlCount: 1,
+      controlSheets: ['Sheet1'],
+      oleObjectCount: 0,
+      oleObjectSheets: [],
+      unshiftedFormulaCount: 0,
+      unshiftedFormulaSheets: [],
+    };
+    el.backend.getUnsupportedContent = () => activeReport;
+    el.backend.clearUnsupportedContent = () => {
+      clearCalls += 1;
+      activeReport = { ...activeReport, hasUnsupported: false, controlCount: 0, controlSheets: [] };
+    };
+    el.saveXlsx = async () => new Uint8Array([0x50, 0x4b, 0x03, 0x04]);
+
+    // Host intercepts save warning and chooses 'continue'
+    el.addEventListener('rs-save-warning', (ev) => {
+      ev.preventDefault();
+      ev.detail.respondWith('continue');
+    });
+
+    let exportDetail = null;
+    let stillUnsupportedAtExportDispatch = false;
+    el.addEventListener('rs-export', (ev) => {
+      exportDetail = ev.detail;
+      stillUnsupportedAtExportDispatch = el.getUnsupportedContent().hasUnsupported;
+    });
+
+    // Trigger export menu and click XLSX export item
+    const allButtons = [];
+    const walkBtns = (node) => {
+      if (!node) return;
+      if (node.tagName === 'BUTTON') allButtons.push(node);
+      for (const ch of node.children ?? []) walkBtns(ch);
+    };
+    walkBtns(el.shadowRoot);
+    const exportBtn = allButtons.find(
+      (b) => b.getAttribute?.('aria-label') === el.controller.messages.exportXlsx,
+    );
+    assert.ok(exportBtn, 'export menu button must exist');
+    exportBtn.dispatchEvent(new globalThis.CustomEvent('click'));
+    const postClickButtons = [];
+    const walkPost = (node) => {
+      if (!node) return;
+      if (node.tagName === 'BUTTON') postClickButtons.push(node);
+      for (const ch of node.children ?? []) walkPost(ch);
+    };
+    walkPost(el.shadowRoot);
+    const menuItems = postClickButtons.filter((b) => !allButtons.includes(b));
+    assert.ok(menuItems.length > 0, 'export popover menu must contain XLSX export item');
+    menuItems[0].dispatchEvent(new globalThis.CustomEvent('click'));
+
+    // Wait for async confirmOverwriteSave + saveXlsx
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    assert.ok(exportDetail, 'rs-export event must be dispatched');
+    assert.equal(exportDetail.format, 'xlsx');
+    assert.equal(
+      stillUnsupportedAtExportDispatch,
+      true,
+      'unsupportedContent must NOT be cleared before host confirms save succeeded',
+    );
+    assert.equal(clearCalls, 0, 'element must not prematurely clear unsupportedContent');
+
+    // Once host confirms save succeeded, host explicitly calls clearUnsupportedContent()
+    el.clearUnsupportedContent();
+    assert.equal(clearCalls, 1);
+    assert.equal(el.getUnsupportedContent().hasUnsupported, false);
+
+    el.disconnectedCallback();
+  } finally {
+    dom.restore();
+  }
+});

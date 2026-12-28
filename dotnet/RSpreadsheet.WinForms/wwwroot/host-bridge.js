@@ -251,9 +251,9 @@ function installBackendObserver(el, nativeSeqByKind, isBridgeReady) {
 
       switch (prop) {
         case 'loadBytes':
-          return async (bytes, recalculate) => {
+          return async (...args) => {
             const seqBefore = nativeSeqByKind.load ?? 0;
-            await target.loadBytes(bytes, recalculate);
+            await target.loadBytes(...args);
             emitSheetIfNotNative('load', seqBefore);
           };
 
@@ -834,6 +834,12 @@ async function bootstrap() {
             unshiftedFormulaSheets: [],
           };
           postResponseOk(requestId, report);
+          return;
+        }
+
+        case 'clearUnsupportedContent': {
+          el.clearUnsupportedContent?.();
+          postResponseOk(requestId, { cleared: true });
           return;
         }
 

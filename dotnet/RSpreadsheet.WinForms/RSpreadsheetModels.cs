@@ -622,6 +622,33 @@ public sealed class RSpreadsheetSaveWarningEventArgs : CancelEventArgs
 }
 
 /// <summary>
+/// Structured result returned by <see cref="RSpreadsheetControl.ExportXlsxAsync"/>, preserving
+/// whether a <see cref="RSpreadsheetControl.SaveWarning"/> subscriber requested Save As instead of overwriting.
+/// </summary>
+public sealed class RSpreadsheetXlsxExportResult
+{
+    /// <summary>Initializes a new instance of <see cref="RSpreadsheetXlsxExportResult"/>.</summary>
+    public RSpreadsheetXlsxExportResult(
+        byte[] bytes,
+        bool saveAsRequested,
+        RSpreadsheetUnsupportedContentReport? unsupportedContent = null)
+    {
+        Bytes = bytes ?? Array.Empty<byte>();
+        SaveAsRequested = saveAsRequested;
+        UnsupportedContent = unsupportedContent ?? RSpreadsheetUnsupportedContentReport.Empty;
+    }
+
+    /// <summary>Gets the exported binary <c>.xlsx</c> bytes.</summary>
+    public byte[] Bytes { get; }
+
+    /// <summary>Gets a value indicating whether the <see cref="RSpreadsheetControl.SaveWarning"/> handler requested Save As instead of overwriting the original file.</summary>
+    public bool SaveAsRequested { get; }
+
+    /// <summary>Gets the unsupported-content report evaluated before exporting.</summary>
+    public RSpreadsheetUnsupportedContentReport UnsupportedContent { get; }
+}
+
+/// <summary>
 /// Event arguments raised when the user triggers toolbar Export XLSX or Export CSV (<c>rs-export</c>).
 /// Set <see cref="HandledEventArgs.Handled"/> to <see langword="true"/> after saving the bytes yourself;
 /// otherwise the control prompts with a standard WinForms <see cref="SaveFileDialog"/>.
