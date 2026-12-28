@@ -178,7 +178,17 @@ pub fn openxml_function_prefix(upper_name: &str) -> &'static str {
         | "DAYS"
         | "ISOWEEKNUM"
         | "PDURATION"
-        | "RRI" => "_xlfn.",
+        | "RRI"
+        | "ERF.PRECISE"
+        | "ERFC.PRECISE"
+        | "IMCOSH"
+        | "IMCOT"
+        | "IMCSC"
+        | "IMCSCH"
+        | "IMSEC"
+        | "IMSECH"
+        | "IMSINH"
+        | "IMTAN" => "_xlfn.",
 
         _ => "",
     }
