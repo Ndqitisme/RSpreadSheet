@@ -3676,4 +3676,173 @@ test('protocol version mismatch reports structured upgradeTarget for outdated cl
   }
 });
 
+test('rejected deltas are quarantined (not deleted) for ForbiddenWrite, FrameTooLarge, and MalformedFrame with exact seq matching', async (t) => {
+  // 1. Round-trip optional rejectedClientSeq on ERROR_FRAME while keeping base ERROR_FRAME unchanged.
+  const withSeq = encodeRswsFrame({
+    type: RswsFrameType.ErrorFrame,
+    errorCode: RswsErrorCode.MalformedFrame,
+    reason: 'Bad op',
+    rejectedClientSeq: 42,
+  });
+  const decodedWithSeq = decodeRswsFrame(withSeq);
+  assert.equal(decodedWithSeq.type, RswsFrameType.ErrorFrame);
+  assert.equal(decodedWithSeq.rejectedClientSeq, 42);
+
+  // 2. Test quarantine across BOTH MemoryOpStore and IndexedDbOpStore for all 3 non-retryable rejection codes.
+  for (const [storeLabel, store] of [
+    ['MemoryOpStore', new MemoryOpStore()],
+    ['IndexedDbOpStore', new IndexedDbOpStore({ indexedDB: createMockIndexedDbFactory() })],
+  ]) {
+    const sockets = [];
+    const receivedFrames = [];
+    const wsFactory = () => {
+      const ws = {
+        readyState: 0,
+        binaryType: 'arraybuffer',
+        onopen: null,
+        onmessage: null,
+        onerror: null,
+        onclose: null,
+        send(raw) {
+          const decoded = decodeRswsFrame(raw);
+          receivedFrames.push(decoded);
+          if (decoded.type === RswsFrameType.ClientHello) {
+            queueMicrotask(() => {
+              ws.onmessage?.({
+                data: encodeRswsFrame({
+                  type: RswsFrameType.ServerWelcome,
+                  assignedPeerId: 7,
+                  colorSlot: 1,
+                  missingDelta: new Uint8Array(0),
+                  activePeers: [],
+                }),
+              });
+            });
+          }
+        },
+        close() {
+          ws.readyState = 3;
+        },
+        deliver(frame) {
+          ws.onmessage?.({ data: encodeRswsFrame(frame) });
+        },
+      };
+      sockets.push(ws);
+      queueMicrotask(() => {
+        ws.readyState = 1;
+        ws.onopen?.({ type: 'open' });
+      });
+      return ws;
+    };
+
+    const client = new LanCollabClient(
+      { endpointUrl: 'ws://127.0.0.1:8787/ws/q', roomId: 'q-room', displayName: 'Quarantine' },
+      { store, webSocketFactory: wsFactory },
+    );
+    t.after(async () => {
+      await client.dispose();
+      await store.close();
+    });
+
+    const errors = [];
+    client.subscribe({ onError: (e) => errors.push(e) });
+    await client.connect(new Uint8Array(0));
+    const ws = sockets[0];
+
+    // Send 3 ops concurrently: op1 (valid), op2 (malformed), op3 (valid)
+    await client.sendDelta(utf8Enc.encode('op1-valid'));
+    await client.sendDelta(utf8Enc.encode('op2-malformed'));
+    await client.sendDelta(utf8Enc.encode('op3-valid'));
+
+    const sentOpSeqs = receivedFrames
+      .filter((f) => f.type === RswsFrameType.OpDelta)
+      .map((f) => f.clientSeq);
+    assert.deepEqual(sentOpSeqs, [1, 2, 3]);
+
+    // Server rejects seq=2 out-of-order BEFORE ACKing seq=1 and seq=3!
+    // Must quarantine ONLY seq=2 (NOT blind shift seq=1!).
+    ws.deliver({
+      type: RswsFrameType.ErrorFrame,
+      errorCode: RswsErrorCode.MalformedFrame,
+      reason: 'Op 2 malformed',
+      rejectedClientSeq: 2,
+    });
+    await waitUntil(() => errors.length === 1);
+    assert.equal(errors[0].code, RswsErrorCode.MalformedFrame);
+    assert.equal(errors[0].rejectedSeq, 2);
+    assert.equal(errors[0].rejectedCount, 1);
+    assert.equal(errors[0].localChangeUnsynced, true);
+
+    // Server ACKs seq=1 and seq=3 -> pending drops to 0, quarantined holds EXACTLY op2!
+    ws.deliver({
+      type: RswsFrameType.AckCheckpoint,
+      stateVector: new Uint8Array([1]),
+      ackedClientSeq: 1,
+    });
+    ws.deliver({
+      type: RswsFrameType.AckCheckpoint,
+      stateVector: new Uint8Array([1, 3]),
+      ackedClientSeq: 3,
+    });
+    await waitUntil(async () => (await client.getPendingDeltaCount()) === 0);
+
+    // Reject seq=4 with ForbiddenWrite and seq=5 with FrameTooLarge
+    await client.sendDelta(utf8Enc.encode('op4-forbidden'));
+    ws.deliver({
+      type: RswsFrameType.ErrorFrame,
+      errorCode: RswsErrorCode.ForbiddenWrite,
+      reason: 'Read only',
+      rejectedClientSeq: 4,
+    });
+    await waitUntil(() => errors.length === 2);
+
+    await client.sendDelta(utf8Enc.encode('op5-oversized'));
+    ws.deliver({
+      type: RswsFrameType.ErrorFrame,
+      errorCode: RswsErrorCode.FrameTooLarge,
+      reason: 'Exceeds 16 MiB',
+      rejectedClientSeq: 5,
+    });
+    await waitUntil(() => errors.length === 3);
+
+    // Subsequent valid edit still flows cleanly
+    await client.sendDelta(utf8Enc.encode('op6-after-reject'));
+    ws.deliver({
+      type: RswsFrameType.AckCheckpoint,
+      stateVector: new Uint8Array([1, 3, 6]),
+      ackedClientSeq: 6,
+    });
+    await waitUntil(async () => (await client.getPendingDeltaCount()) === 0);
+
+    // Verify all 3 rejected deltas are preserved intact in quarantined store (0 bytes lost)
+    assert.equal(await client.getRejectedCount(), 3, `${storeLabel}: all 3 rejected ops must be preserved`);
+    const rejected = await client.listRejectedDeltas();
+    assert.deepEqual(
+      rejected.map((r) => ({
+        seq: r.seq,
+        text: utf8Dec.decode(r.delta),
+        code: r.errorCode,
+      })),
+      [
+        { seq: 2, text: 'op2-malformed', code: RswsErrorCode.MalformedFrame },
+        { seq: 4, text: 'op4-forbidden', code: RswsErrorCode.ForbiddenWrite },
+        { seq: 5, text: 'op5-oversized', code: RswsErrorCode.FrameTooLarge },
+      ],
+    );
+
+    // Reconnect does NOT auto-replay quarantined ops
+    const beforeReconnectOps = receivedFrames.filter((f) => f.type === RswsFrameType.OpDelta).length;
+    await client.disconnect();
+    await client.connect(new Uint8Array(0));
+    await waitMs(30);
+    const afterReconnectOps = receivedFrames.filter((f) => f.type === RswsFrameType.OpDelta).length;
+    assert.equal(afterReconnectOps, beforeReconnectOps, `${storeLabel}: quarantined ops must never auto-resend`);
+
+    // Explicit discard works
+    const discarded = await client.discardRejectedDeltas([2]);
+    assert.equal(discarded, 1);
+    assert.equal(await client.getRejectedCount(), 2);
+  }
+});
+
 

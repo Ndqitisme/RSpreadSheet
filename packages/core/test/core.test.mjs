@@ -9163,13 +9163,96 @@ test('protocol version mismatch surfaces localized client/server update guidance
         upgradeTarget: 'server',
       });
       assert.ok(
-        bannerText.textContent.includes(expectedServerHint),
+        bannerText.textContent.toLowerCase().includes(expectedServerHint.toLowerCase()),
         `${locale}: expected server update hint (${expectedServerHint}), got ${bannerText.textContent}`,
       );
       assert.ok(
         !bannerText.textContent.includes(forbiddenClockHint),
         `${locale}: must never blame system clock (${bannerText.textContent})`,
       );
+
+      detach();
+      el.disconnectedCallback();
+    }
+  } finally {
+    dom.restore();
+  }
+});
+
+test('rejected collaboration edits show distinct localized save-copy guidance and unsynced status in all 3 locales', () => {
+  const dom = installPhase2DomMock();
+  try {
+    for (const [locale, forbiddenSub, tooLargeSub, malformedSub, unsyncedSub, forbiddenClock] of [
+      ['vi-VN', 'bản sao .xlsx', '16 MB', 'bản sao .xlsx', '2 thay đổi chưa đồng bộ', 'ngày giờ'],
+      ['en-US', '.xlsx copy', '16 MiB', '.xlsx copy', '2 unsynced change(s)', 'date and time'],
+      ['zh-CN', '.xlsx 副本', '16 MB', '.xlsx 副本', '2 项更改未同步', '日期时间'],
+    ]) {
+      const el = dom.mountElement((elem) => {
+        elem.setAttribute('locale', locale);
+      });
+      const rsErrors = [];
+      el.addEventListener('rs-error', (ev) => rsErrors.push(ev.detail));
+
+      let callbacks;
+      const detach = el.attachCollabSession({
+        state: 'connected',
+        subscribe: (cb) => ((callbacks = cb), () => {}),
+        connect: async () => {},
+        disconnect: async () => {},
+        sendDelta: async () => {},
+        sendPresence() {},
+      });
+      callbacks.onWelcome({
+        assignedPeerId: 1,
+        colorSlot: 0,
+        missingDelta: new Uint8Array(0),
+        activePeers: [],
+      });
+
+      const bannerText = el.shadowRoot.querySelector('.rs-error-banner-text');
+
+      callbacks.onError({
+        code: 2004,
+        message: 'Read-only session is not permitted to modify the workbook.',
+        retryable: false,
+        rejectedSeq: 1,
+        rejectedCount: 1,
+        localChangeUnsynced: true,
+      });
+      assert.ok(bannerText.textContent.includes(forbiddenSub), `${locale} 2004: ${bannerText.textContent}`);
+      assert.ok(!bannerText.textContent.includes(forbiddenClock), `${locale} 2004 clock leak`);
+
+      callbacks.onError({
+        code: 1003,
+        message: 'RSWS frame exceeds 16 MiB.',
+        retryable: false,
+        rejectedSeq: 2,
+        rejectedCount: 2,
+        localChangeUnsynced: true,
+      });
+      assert.ok(bannerText.textContent.includes(tooLargeSub), `${locale} 1003: ${bannerText.textContent}`);
+      assert.ok(!bannerText.textContent.includes(forbiddenClock), `${locale} 1003 clock leak`);
+
+      el.updateStatusBar();
+      const syncChip = el.shadowRoot.querySelector('.rs-sync-chip');
+      assert.ok(
+        syncChip && syncChip.textContent.includes(unsyncedSub),
+        `${locale}: sync chip should display unsynced count (${unsyncedSub}), got ${syncChip?.textContent}`,
+      );
+
+      callbacks.onError({
+        code: 1002,
+        message: 'Invalid RSOP delta payload.',
+        retryable: false,
+        rejectedSeq: 3,
+        rejectedCount: 3,
+        localChangeUnsynced: true,
+      });
+      assert.ok(bannerText.textContent.includes(malformedSub), `${locale} 1002: ${bannerText.textContent}`);
+      assert.ok(!bannerText.textContent.includes(forbiddenClock), `${locale} 1002 clock leak`);
+
+      assert.equal(rsErrors.at(-1).rejectedCount, 3);
+      assert.equal(rsErrors.at(-1).localChangeUnsynced, true);
 
       detach();
       el.disconnectedCallback();

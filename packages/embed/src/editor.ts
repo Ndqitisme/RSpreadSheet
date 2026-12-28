@@ -577,7 +577,17 @@ export function init(
   const onError = (ev: Event): void => {
     if (destroyed) return;
     const detail = (
-      ev as CustomEvent<{ source?: string; code?: string; message?: string; cause?: unknown } | undefined>
+      ev as CustomEvent<
+        | {
+            source?: string;
+            code?: string | number;
+            message?: string;
+            cause?: unknown;
+            rejectedCount?: number;
+            localChangeUnsynced?: boolean;
+          }
+        | undefined
+      >
     ).detail;
     // Recoverable user validation rejections (duplicate sheet name, sort across merged cells,
     // invalid external link) are already shown in `<r-spreadsheet>`'s dismissible `.rs-error-banner`
@@ -590,6 +600,10 @@ export function init(
       emit('error', {
         ...classified,
         message: detail.message,
+        ...(typeof detail.rejectedCount === 'number' ? { rejectedCount: detail.rejectedCount } : {}),
+        ...(typeof detail.localChangeUnsynced === 'boolean'
+          ? { localChangeUnsynced: detail.localChangeUnsynced }
+          : {}),
       });
       return;
     }

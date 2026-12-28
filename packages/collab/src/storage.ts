@@ -43,6 +43,17 @@ export interface PendingDeltaRecord {
   readonly createdAtMs: number;
 }
 
+export interface RejectedDeltaRecord {
+  /** Original sequence ID assigned when the edit was queued. */
+  readonly seq: number;
+  readonly roomId: string;
+  readonly delta: Uint8Array;
+  readonly errorCode: number | string;
+  readonly reason: string;
+  readonly createdAtMs: number;
+  readonly rejectedAtMs: number;
+}
+
 export interface OfflineOpStore {
   saveSnapshot(roomId: string, snapshot: Uint8Array, stateVector: Uint8Array): Promise<void>;
   loadSnapshot(roomId: string): Promise<StoredSnapshotRecord | null>;
@@ -51,6 +62,20 @@ export interface OfflineOpStore {
   ackPendingDeltasUpTo(roomId: string, maxSeqInclusive: number): Promise<number>;
   removePendingDeltas(roomId: string, seqs: readonly number[]): Promise<number>;
   getPendingCount(roomId: string): Promise<number>;
+  /** Moves a server-rejected pending delta to quarantine instead of deleting user work. */
+  movePendingDeltaToRejected?(
+    roomId: string,
+    seq: number,
+    errorCode: number | string,
+    reason: string,
+  ): Promise<RejectedDeltaRecord | null>;
+  listRejectedDeltas?(roomId: string): Promise<readonly RejectedDeltaRecord[]>;
+  getRejectedCount?(roomId: string): Promise<number>;
+  discardRejectedDeltas?(roomId: string, seqs?: readonly number[]): Promise<number>;
+  requeueRejectedDeltas?(
+    roomId: string,
+    seqs?: readonly number[],
+  ): Promise<readonly PendingDeltaRecord[]>;
   clearRoom(roomId: string): Promise<void>;
   close(): Promise<void>;
 }
@@ -69,6 +94,7 @@ export class MemoryOpStore implements OfflineOpStore {
   private readonly maxDeltaBytes: number;
   private readonly snapshots = new Map<string, StoredSnapshotRecord>();
   private readonly pendingByRoom = new Map<string, PendingDeltaRecord[]>();
+  private readonly rejectedByRoom = new Map<string, RejectedDeltaRecord[]>();
   private nextSeq = 1;
   private closed = false;
 
@@ -210,11 +236,134 @@ export class MemoryOpStore implements OfflineOpStore {
     return this.pendingByRoom.get(key)?.length ?? 0;
   }
 
+  async movePendingDeltaToRejected(
+    roomId: string,
+    seq: number,
+    errorCode: number | string,
+    reason: string,
+  ): Promise<RejectedDeltaRecord | null> {
+    this.assertOpen();
+    const key = normalizeRoomId(roomId);
+    const list = this.pendingByRoom.get(key);
+    if (!list || list.length === 0) {
+      return null;
+    }
+    const idx = list.findIndex((rec) => rec.seq === seq);
+    if (idx === -1) {
+      return null;
+    }
+    const [pending] = list.splice(idx, 1);
+    if (!pending) {
+      return null;
+    }
+    if (list.length === 0) {
+      this.pendingByRoom.delete(key);
+    }
+    const rejected: RejectedDeltaRecord = {
+      seq: pending.seq,
+      roomId: key,
+      delta: cloneBytes(pending.delta),
+      errorCode,
+      reason,
+      createdAtMs: pending.createdAtMs,
+      rejectedAtMs: this.now(),
+    };
+    let rejectedList = this.rejectedByRoom.get(key);
+    if (!rejectedList) {
+      rejectedList = [];
+      this.rejectedByRoom.set(key, rejectedList);
+    }
+    rejectedList.push(rejected);
+    return { ...rejected, delta: cloneBytes(rejected.delta) };
+  }
+
+  async listRejectedDeltas(roomId: string): Promise<readonly RejectedDeltaRecord[]> {
+    this.assertOpen();
+    const key = normalizeRoomId(roomId);
+    const list = this.rejectedByRoom.get(key);
+    if (!list || list.length === 0) {
+      return [];
+    }
+    return list.map((rec) => ({ ...rec, delta: cloneBytes(rec.delta) }));
+  }
+
+  async getRejectedCount(roomId: string): Promise<number> {
+    this.assertOpen();
+    const key = normalizeRoomId(roomId);
+    return this.rejectedByRoom.get(key)?.length ?? 0;
+  }
+
+  async discardRejectedDeltas(roomId: string, seqs?: readonly number[]): Promise<number> {
+    this.assertOpen();
+    const key = normalizeRoomId(roomId);
+    const list = this.rejectedByRoom.get(key);
+    if (!list || list.length === 0) {
+      return 0;
+    }
+    if (seqs === undefined) {
+      const removed = list.length;
+      this.rejectedByRoom.delete(key);
+      return removed;
+    }
+    if (seqs.length === 0) {
+      return 0;
+    }
+    const toRemove = new Set(seqs);
+    const remaining: RejectedDeltaRecord[] = [];
+    let removed = 0;
+    for (const rec of list) {
+      if (toRemove.has(rec.seq)) {
+        removed += 1;
+      } else {
+        remaining.push(rec);
+      }
+    }
+    if (remaining.length === 0) {
+      this.rejectedByRoom.delete(key);
+    } else {
+      this.rejectedByRoom.set(key, remaining);
+    }
+    return removed;
+  }
+
+  async requeueRejectedDeltas(
+    roomId: string,
+    seqs?: readonly number[],
+  ): Promise<readonly PendingDeltaRecord[]> {
+    this.assertOpen();
+    const key = normalizeRoomId(roomId);
+    const list = this.rejectedByRoom.get(key);
+    if (!list || list.length === 0) {
+      return [];
+    }
+    const selectedSet = seqs === undefined ? null : new Set(seqs);
+    const toRequeue: RejectedDeltaRecord[] = [];
+    const remaining: RejectedDeltaRecord[] = [];
+    for (const rec of list) {
+      if (selectedSet === null || selectedSet.has(rec.seq)) {
+        toRequeue.push(rec);
+      } else {
+        remaining.push(rec);
+      }
+    }
+    if (remaining.length === 0) {
+      this.rejectedByRoom.delete(key);
+    } else {
+      this.rejectedByRoom.set(key, remaining);
+    }
+    const requeued: PendingDeltaRecord[] = [];
+    for (const rec of toRequeue) {
+      requeued.push(await this.appendPendingDelta(key, rec.delta));
+    }
+    return requeued;
+  }
+
   async clearRoom(roomId: string): Promise<void> {
     this.assertOpen();
     const key = normalizeRoomId(roomId);
     this.snapshots.delete(key);
     this.pendingByRoom.delete(key);
+    this.rejectedByRoom.delete(key);
   }
 
   async close(): Promise<void> {
@@ -233,9 +382,10 @@ export class MemoryOpStore implements OfflineOpStore {
  * ============================================================================ */
 
 const DEFAULT_IDB_NAME = 'rspreadsheet-collab-v1';
-const IDB_SCHEMA_VERSION = 1;
+const IDB_SCHEMA_VERSION = 2;
 const STORE_SNAPSHOTS = 'snapshots';
 const STORE_PENDING_DELTAS = 'pending_deltas';
+const STORE_REJECTED_DELTAS = 'rejected_deltas';
 const INDEX_BY_ROOM = 'by_room';
 
 interface IdbSnapshotRow {
@@ -250,6 +400,16 @@ interface IdbPendingDeltaRow {
   readonly roomId: string;
   readonly delta: Uint8Array;
   readonly createdAtMs: number;
+}
+
+interface IdbRejectedDeltaRow {
+  readonly seq: number;
+  readonly roomId: string;
+  readonly delta: Uint8Array;
+  readonly errorCode: number | string;
+  readonly reason: string;
+  readonly createdAtMs: number;
+  readonly rejectedAtMs: number;
 }
 
 export interface IndexedDbOpStoreOptions {
@@ -452,22 +612,129 @@ export class IndexedDbOpStore implements OfflineOpStore {
     });
   }
 
-  async clearRoom(roomId: string): Promise<void> {
+  async movePendingDeltaToRejected(
+    roomId: string,
+    seq: number,
+    errorCode: number | string,
+    reason: string,
+  ): Promise<RejectedDeltaRecord | null> {
+    const key = normalizeRoomId(roomId);
+    const db = await this.openDb();
+    const rejectedAtMs = this.now();
+
+    return runTransaction(
+      db,
+      [STORE_PENDING_DELTAS, STORE_REJECTED_DELTAS],
+      'readwrite',
+      (tx) => {
+        const pendingStore = tx.objectStore(STORE_PENDING_DELTAS);
+        const rejectedStore = tx.objectStore(STORE_REJECTED_DELTAS);
+        const getReq = pendingStore.get(seq);
+        return new Promise<RejectedDeltaRecord | null>((resolve, reject) => {
+          getReq.onsuccess = () => {
+            try {
+              const row = getReq.result as IdbPendingDeltaRow | undefined;
+              if (!row || row.roomId !== key) {
+                resolve(null);
+                return;
+              }
+              const deltaBytes = toClonedUint8Array(row.delta);
+              const rejectedRow: IdbRejectedDeltaRow = {
+                seq,
+                roomId: key,
+                delta: deltaBytes,
+                errorCode,
+                reason,
+                createdAtMs: row.createdAtMs,
+                rejectedAtMs,
+              };
+              // Issue put/delete synchronously inside onsuccess so IndexedDB never auto-commits early.
+              rejectedStore.put(rejectedRow);
+              pendingStore.delete(seq);
+              resolve({
+                seq,
+                roomId: key,
+                delta: cloneBytes(deltaBytes),
+                errorCode,
+                reason,
+                createdAtMs: row.createdAtMs,
+                rejectedAtMs,
+              });
+            } catch (err) {
+              reject(err);
+            }
+          };
+          getReq.onerror = () =>
+            reject(
+              new OfflineStoreError(
+                'INDEXEDDB_ERROR',
+                getReq.error?.message ?? 'IndexedDB get failed.',
+                getReq.error,
+              ),
+            );
+        });
+      },
+    );
+  }
+
+  async listRejectedDeltas(roomId: string): Promise<readonly RejectedDeltaRecord[]> {
     const key = normalizeRoomId(roomId);
     const db = await this.openDb();
 
-    await runTransaction(db, [STORE_SNAPSHOTS, STORE_PENDING_DELTAS], 'readwrite', (tx) => {
-      tx.objectStore(STORE_SNAPSHOTS).delete(key);
-      const deltaStore = tx.objectStore(STORE_PENDING_DELTAS);
-      const index = deltaStore.index(INDEX_BY_ROOM);
+    return runTransaction(db, [STORE_REJECTED_DELTAS], 'readonly', (tx) => {
+      const index = tx.objectStore(STORE_REJECTED_DELTAS).index(INDEX_BY_ROOM);
+      const req = index.getAll(key);
+      return wrapRequest<IdbRejectedDeltaRow[]>(req).then((rows) => {
+        const mapped = rows.map((row) => ({
+          seq: Number(row.seq),
+          roomId: row.roomId,
+          delta: toClonedUint8Array(row.delta),
+          errorCode: row.errorCode,
+          reason: row.reason,
+          createdAtMs: row.createdAtMs,
+          rejectedAtMs: row.rejectedAtMs,
+        }));
+        mapped.sort((a, b) => a.seq - b.seq);
+        return mapped;
+      });
+    });
+  }
+
+  async getRejectedCount(roomId: string): Promise<number> {
+    const key = normalizeRoomId(roomId);
+    const db = await this.openDb();
+
+    return runTransaction(db, [STORE_REJECTED_DELTAS], 'readonly', (tx) => {
+      const index = tx.objectStore(STORE_REJECTED_DELTAS).index(INDEX_BY_ROOM);
+      const req = index.count(key);
+      return wrapRequest<number>(req);
+    });
+  }
+
+  async discardRejectedDeltas(roomId: string, seqs?: readonly number[]): Promise<number> {
+    const key = normalizeRoomId(roomId);
+    if (seqs !== undefined && seqs.length === 0) {
+      return 0;
+    }
+    const toRemove = seqs === undefined ? null : new Set(seqs);
+    const db = await this.openDb();
+
+    return runTransaction(db, [STORE_REJECTED_DELTAS], 'readwrite', (tx) => {
+      const store = tx.objectStore(STORE_REJECTED_DELTAS);
+      const index = store.index(INDEX_BY_ROOM);
       const req = index.getAllKeys(key);
-      return new Promise<void>((resolve, reject) => {
+      return new Promise<number>((resolve, reject) => {
         req.onsuccess = () => {
+          let removed = 0;
           try {
             for (const k of req.result) {
-              deltaStore.delete(k);
+              const seq = Number(k);
+              if (toRemove === null || toRemove.has(seq)) {
+                store.delete(k);
+                removed += 1;
+              }
             }
-            resolve();
+            resolve(removed);
           } catch (err) {
             reject(err);
           }
@@ -482,6 +749,134 @@ export class IndexedDbOpStore implements OfflineOpStore {
           );
       });
     });
+  }
+
+  async requeueRejectedDeltas(
+    roomId: string,
+    seqs?: readonly number[],
+  ): Promise<readonly PendingDeltaRecord[]> {
+    const key = normalizeRoomId(roomId);
+    if (seqs !== undefined && seqs.length === 0) {
+      return [];
+    }
+    const selectedSet = seqs === undefined ? null : new Set(seqs);
+    const db = await this.openDb();
+    const nowMs = this.now();
+
+    return runTransaction(
+      db,
+      [STORE_PENDING_DELTAS, STORE_REJECTED_DELTAS],
+      'readwrite',
+      (tx) => {
+        const pendingStore = tx.objectStore(STORE_PENDING_DELTAS);
+        const rejectedStore = tx.objectStore(STORE_REJECTED_DELTAS);
+        const req = rejectedStore.index(INDEX_BY_ROOM).getAll(key);
+        return new Promise<PendingDeltaRecord[]>((resolve, reject) => {
+          req.onsuccess = () => {
+            try {
+              const rows = req.result as IdbRejectedDeltaRow[];
+              const chosen = rows
+                .filter((r) => selectedSet === null || selectedSet.has(Number(r.seq)))
+                .sort((a, b) => Number(a.seq) - Number(b.seq));
+              if (chosen.length === 0) {
+                resolve([]);
+                return;
+              }
+              const requeued: PendingDeltaRecord[] = new Array(chosen.length);
+              let remaining = chosen.length;
+              let failed = false;
+              for (let i = 0; i < chosen.length; i += 1) {
+                const row = chosen[i]!;
+                const deltaBytes = toClonedUint8Array(row.delta);
+                // Issue all add/delete calls synchronously inside onsuccess while tx is active.
+                const addReq = pendingStore.add({
+                  roomId: key,
+                  delta: deltaBytes,
+                  createdAtMs: nowMs,
+                });
+                rejectedStore.delete(row.seq);
+                addReq.onsuccess = () => {
+                  if (failed) return;
+                  requeued[i] = {
+                    seq: Number(addReq.result),
+                    roomId: key,
+                    delta: cloneBytes(deltaBytes),
+                    createdAtMs: nowMs,
+                  };
+                  remaining -= 1;
+                  if (remaining === 0) {
+                    resolve(requeued);
+                  }
+                };
+                addReq.onerror = () => {
+                  if (failed) return;
+                  failed = true;
+                  reject(
+                    new OfflineStoreError(
+                      'INDEXEDDB_ERROR',
+                      addReq.error?.message ?? 'IndexedDB add failed.',
+                      addReq.error,
+                    ),
+                  );
+                };
+              }
+            } catch (err) {
+              reject(err);
+            }
+          };
+          req.onerror = () =>
+            reject(
+              new OfflineStoreError(
+                'INDEXEDDB_ERROR',
+                req.error?.message ?? 'IndexedDB getAll failed.',
+                req.error,
+              ),
+            );
+        });
+      },
+    );
+  }
+
+  async clearRoom(roomId: string): Promise<void> {
+    const key = normalizeRoomId(roomId);
+    const db = await this.openDb();
+
+    await runTransaction(
+      db,
+      [STORE_SNAPSHOTS, STORE_PENDING_DELTAS, STORE_REJECTED_DELTAS],
+      'readwrite',
+      (tx) => {
+        tx.objectStore(STORE_SNAPSHOTS).delete(key);
+        const clearByRoomIndex = (storeName: string) => {
+          const store = tx.objectStore(storeName);
+          const req = store.index(INDEX_BY_ROOM).getAllKeys(key);
+          return new Promise<void>((resolve, reject) => {
+            req.onsuccess = () => {
+              try {
+                for (const k of req.result) {
+                  store.delete(k);
+                }
+                resolve();
+              } catch (err) {
+                reject(err);
+              }
+            };
+            req.onerror = () =>
+              reject(
+                new OfflineStoreError(
+                  'INDEXEDDB_ERROR',
+                  req.error?.message ?? 'IndexedDB getAllKeys failed.',
+                  req.error,
+                ),
+              );
+          });
+        };
+        return Promise.all([
+          clearByRoomIndex(STORE_PENDING_DELTAS),
+          clearByRoomIndex(STORE_REJECTED_DELTAS),
+        ]).then(() => undefined);
+      },
+    );
   }
 
   async close(): Promise<void> {
@@ -558,6 +953,12 @@ export class IndexedDbOpStore implements OfflineOpStore {
           const store = db.createObjectStore(STORE_PENDING_DELTAS, {
             keyPath: 'seq',
             autoIncrement: true,
+          });
+          store.createIndex(INDEX_BY_ROOM, 'roomId', { unique: false });
+        }
+        if (!db.objectStoreNames.contains(STORE_REJECTED_DELTAS)) {
+          const store = db.createObjectStore(STORE_REJECTED_DELTAS, {
+            keyPath: 'seq',
           });
           store.createIndex(INDEX_BY_ROOM, 'roomId', { unique: false });
         }

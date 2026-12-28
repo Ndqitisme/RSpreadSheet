@@ -2393,6 +2393,7 @@ impl RoomHandle {
         let frame = RswsFrame::Error(ErrorFrame {
             error_code: rsws_error_code::SAVE_FAILED,
             reason: msg,
+            rejected_client_seq: None,
         });
         if let Ok(bytes) = encode_rsws_frame_with_options(&frame, hub.codec_opts) {
             hub.broadcast_encoded(None, &bytes, true, &self.active_peer_count);

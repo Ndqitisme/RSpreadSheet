@@ -6,6 +6,7 @@
 export {
   AckCheckpointFlags,
   ClientHelloFlags,
+  ErrorFrameExtFlags,
   MAX_COLOR_SLOT,
   MAX_RSWS_FRAME_BYTES,
   OpDeltaFlags,
@@ -41,6 +42,7 @@ export {
   type OfflineOpStore,
   type OfflineStoreErrorCode,
   type PendingDeltaRecord,
+  type RejectedDeltaRecord,
   type StoredSnapshotRecord,
 } from './storage.js';
 

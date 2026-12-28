@@ -110,6 +110,9 @@ export interface SyncErrorPayload {
   readonly clientProtocolVersion?: number;
   readonly serverProtocolVersion?: number;
   readonly upgradeTarget?: 'client' | 'server' | 'unknown';
+  readonly rejectedSeq?: number;
+  readonly rejectedCount?: number;
+  readonly localChangeUnsynced?: boolean;
 }
 
 export interface SyncAdapterCallbacks {

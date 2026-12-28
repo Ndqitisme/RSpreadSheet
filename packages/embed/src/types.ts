@@ -44,6 +44,8 @@ export interface EditorError {
   readonly code: EditorErrorCode;
   readonly message: string;
   readonly cause?: unknown;
+  readonly rejectedCount?: number;
+  readonly localChangeUnsynced?: boolean;
 }
 
 export interface EditorChangeEvent {

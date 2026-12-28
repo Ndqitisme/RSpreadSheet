@@ -88,6 +88,15 @@ export const AckCheckpointFlags = {
 const ACK_CHECKPOINT_FLAGS_MASK =
   AckCheckpointFlags.HasServerTimestamp | AckCheckpointFlags.HasAckedClientSeq;
 
+/** Prefix-free attributed ERROR_FRAME wire tag (`0x7D`) carrying upfront `flags: u8`. */
+const ERROR_FRAME_ATTRIBUTED_TAG = 0x7d;
+
+export const ErrorFrameExtFlags = {
+  HasRejectedClientSeq: 0x01,
+} as const;
+
+const ERROR_FRAME_EXT_FLAGS_MASK = ErrorFrameExtFlags.HasRejectedClientSeq;
+
 export const RswsFrameType = {
   ClientHello: 0x01,
   ServerWelcome: 0x02,
@@ -190,6 +199,8 @@ export interface ErrorFrame {
   readonly type: typeof RswsFrameType.ErrorFrame;
   readonly errorCode: number;
   readonly reason: string;
+  /** Optional `OP_DELTA.clientSeq` identifying the exact rejected edit. */
+  readonly rejectedClientSeq?: number;
 }
 
 export type RswsFrame =
@@ -308,6 +319,9 @@ export function decodeRswsFrame(
       break;
     case RswsFrameType.ErrorFrame:
       frame = decodeErrorFrame(reader);
+      break;
+    case ERROR_FRAME_ATTRIBUTED_TAG:
+      frame = decodeAttributedErrorFrame(reader);
       break;
     default:
       throw new RswsProtocolError(
@@ -494,6 +508,19 @@ function encodeAckCheckpoint(frame: AckCheckpointFrame, maxBytes: number): Uint8
 function encodeErrorFrame(frame: ErrorFrame, maxBytes: number): Uint8Array {
   assertUintRange(frame.errorCode, 0, MAX_U16, 'errorCode');
   const reasonBytes = encodeU16StringBytes(frame.reason, 'reason');
+  if (frame.rejectedClientSeq !== undefined) {
+    assertNonNegativeSafeInt(frame.rejectedClientSeq, 'rejectedClientSeq');
+    const totalBytes = 1 + 1 + 2 + 2 + reasonBytes.byteLength + 8;
+    assertFrameLimit(totalBytes, maxBytes);
+
+    const writer = new BinaryWriter(totalBytes);
+    writer.writeU8(ERROR_FRAME_ATTRIBUTED_TAG);
+    writer.writeU8(ErrorFrameExtFlags.HasRejectedClientSeq);
+    writer.writeU16(frame.errorCode);
+    writer.writeU16Bytes(reasonBytes);
+    writer.writeU64(BigInt(frame.rejectedClientSeq));
+    return writer.bytes;
+  }
 
   const totalBytes = 1 + 2 + 2 + reasonBytes.byteLength;
   assertFrameLimit(totalBytes, maxBytes);
@@ -668,6 +695,35 @@ function decodeErrorFrame(reader: BinaryReader): ErrorFrame {
     type: RswsFrameType.ErrorFrame,
     errorCode,
     reason,
+  };
+}
+
+function decodeAttributedErrorFrame(reader: BinaryReader): ErrorFrame {
+  const flags = reader.readU8();
+  if (flags === 0 || (flags & ~ERROR_FRAME_EXT_FLAGS_MASK) !== 0) {
+    throw new RswsProtocolError(
+      'INVALID_FIELD',
+      `Invalid attributed ERROR_FRAME flags 0x${flags.toString(16).padStart(2, '0')}.`,
+    );
+  }
+  const errorCode = reader.readU16();
+  const reason = reader.readU16String('reason');
+  let rejectedClientSeq: number | undefined;
+  if ((flags & ErrorFrameExtFlags.HasRejectedClientSeq) !== 0) {
+    const rawSeq = reader.readU64();
+    if (rawSeq > MAX_SAFE_BIGINT) {
+      throw new RswsProtocolError(
+        'INVALID_FIELD',
+        `ERROR_FRAME rejectedClientSeq ${rawSeq.toString()} exceeds JS MAX_SAFE_INTEGER.`,
+      );
+    }
+    rejectedClientSeq = Number(rawSeq);
+  }
+  return {
+    type: RswsFrameType.ErrorFrame,
+    errorCode,
+    reason,
+    ...(rejectedClientSeq !== undefined ? { rejectedClientSeq } : {}),
   };
 }
 
@@ -951,6 +1007,11 @@ class BinaryReader {
     const val = this.view.getUint8(this.offset);
     this.offset += 1;
     return val;
+  }
+
+  peekU8(): number {
+    this.ensure(1, 'u8');
+    return this.view.getUint8(this.offset);
   }
 
   readU16(): number {

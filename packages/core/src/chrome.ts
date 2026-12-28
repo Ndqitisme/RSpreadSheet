@@ -179,6 +179,9 @@ export interface ChromeMessages {
   readonly filterViewHidden: string;
   readonly exitFilterView: string;
   readonly syncRejected: string;
+  readonly syncFrameTooLarge: string;
+  readonly syncMalformedRejected: string;
+  readonly syncUnsyncedChip: string;
   readonly syncFailed: string;
   readonly syncVersionMismatchClient: string;
   readonly syncVersionMismatchServer: string;
@@ -355,14 +358,20 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
   filterViewBanner: 'Chế độ xem bộ lọc: {0}',
   filterViewHidden: 'ẩn {0} dòng',
   exitFilterView: 'Thoát chế độ xem',
-  syncRejected: 'Máy chủ từ chối thay đổi. Kiểm tra quyền chỉnh sửa, sau đó kết nối lại phiên.',
+  syncRejected:
+    'Máy chủ từ chối thay đổi do thiếu quyền ghi. Thay đổi cục bộ chưa được lưu lên phòng; lưu bản sao .xlsx để tránh mất dữ liệu.',
+  syncFrameTooLarge:
+    'Thay đổi vượt giới hạn 16 MB mỗi gói nên chưa được gửi lên phòng. Lưu bản sao .xlsx hoặc tách nhỏ thao tác, sau đó thử lại.',
+  syncMalformedRejected:
+    'Máy chủ từ chối gói thay đổi cục bộ. Dữ liệu trên màn hình chưa được lưu lên phòng; lưu bản sao .xlsx trước khi kết nối lại.',
+  syncUnsyncedChip: '{0} thay đổi chưa đồng bộ',
   syncFailed: 'Không đồng bộ được với phòng. Kiểm tra ngày giờ của máy, sau đó kết nối lại phiên.',
   syncVersionMismatchClient:
-    'Phiên bản ứng dụng ({0}) cũ hơn máy chủ cộng tác ({1}). Hãy tải lại trang hoặc cập nhật ứng dụng.',
+    'Phiên bản ứng dụng ({0}) cũ hơn máy chủ cộng tác ({1}). Tải lại trang hoặc cập nhật ứng dụng.',
   syncVersionMismatchServer:
-    'Phiên bản máy chủ cộng tác ({1}) cũ hơn ứng dụng ({0}). Hãy cập nhật máy chủ cộng tác.',
+    'Phiên bản máy chủ cộng tác ({1}) cũ hơn ứng dụng ({0}). Cập nhật máy chủ cộng tác.',
   syncVersionMismatchUnknown:
-    'Phiên bản giao thức cộng tác giữa ứng dụng và máy chủ không tương thích. Hãy cập nhật ứng dụng hoặc máy chủ lên cùng phiên bản.',
+    'Phiên bản giao thức cộng tác giữa ứng dụng và máy chủ không tương thích. Cập nhật ứng dụng hoặc máy chủ lên cùng phiên bản.',
   syncSaveFailed:
     'Máy chủ không lưu được tệp .xlsx. Kiểm tra dung lượng ổ đĩa hoặc quyền ghi trên máy chủ, hoặc xuất bản sao cục bộ.',
   lanReplaceNotice:
@@ -553,7 +562,13 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
   filterViewBanner: 'Filter view: {0}',
   filterViewHidden: '{0} rows hidden',
   exitFilterView: 'Exit view',
-  syncRejected: 'The server rejected the change. Check your edit permission, then connect again.',
+  syncRejected:
+    'The server rejected this edit due to missing write permission. Local changes are not saved to the room; export a local .xlsx copy to avoid losing work.',
+  syncFrameTooLarge:
+    'This change exceeds the 16 MiB frame limit and was not sent to the room. Export a local .xlsx copy or split the edit into smaller steps.',
+  syncMalformedRejected:
+    'The server rejected a local change payload. On-screen edits are not saved to the room; export a local .xlsx copy before reconnecting.',
+  syncUnsyncedChip: '{0} unsynced change(s)',
   syncFailed: 'Changes cannot be synchronized with the room. Check the date and time of this computer, then connect again.',
   syncVersionMismatchClient:
     'Client protocol version ({0}) is older than the collaboration server ({1}). Reload the page or update the application.',
@@ -751,7 +766,13 @@ export const ZH_CN_MESSAGES: ChromeMessages = Object.freeze({
   filterViewBanner: '筛选视图：{0}',
   filterViewHidden: '已隐藏 {0} 行',
   exitFilterView: '退出视图',
-  syncRejected: '服务器拒绝更改。请检查编辑权限后重新连接。',
+  syncRejected:
+    '由于缺少写入权限，服务器拒绝了此更改。本地更改尚未保存到房间；请导出本地 .xlsx 副本以免丢失数据。',
+  syncFrameTooLarge:
+    '此更改超出 16 MB 单帧上限，未发送至房间。请导出本地 .xlsx 副本或拆分操作后重试。',
+  syncMalformedRejected:
+    '服务器拒绝了本地更改数据包。屏幕上的修改尚未保存到房间；请在重新连接前导出本地 .xlsx 副本。',
+  syncUnsyncedChip: '{0} 项更改未同步',
   syncFailed: '无法与房间同步更改。请检查本机日期时间后重新连接。',
   syncVersionMismatchClient:
     '客户端协议版本（{0}）低于协作服务器（{1}）。请刷新页面或更新应用程序。',
@@ -945,6 +966,34 @@ export function formatCollabProtocolMismatchError(
   // or wording is present; other 1001 errors (bad roomId, timeout) fall through normally.
   if (parsed || code === 'UNSUPPORTED_PROTOCOL_VERSION' || /protocol version/i.test(rawMessage)) {
     return msg.syncVersionMismatchUnknown;
+  }
+  return null;
+}
+
+/**
+ * Formats server-rejected local collaboration edit errors (`FORBIDDEN_WRITE`,
+ * `FRAME_TOO_LARGE`, `MALFORMED_FRAME`) into actionable localized copy instructing
+ * the user to save a local `.xlsx` copy rather than misattributing to clock drift.
+ */
+export function formatCollabRejectedOpError(
+  err: unknown,
+  msg: ChromeMessages,
+): string | null {
+  const obj = err && typeof err === 'object' ? (err as Record<string, unknown>) : null;
+  const code = obj?.code;
+  if (code === 2004 || code === '2004' || code === 'FORBIDDEN_WRITE') {
+    return msg.syncRejected;
+  }
+  if (
+    code === 1003 ||
+    code === '1003' ||
+    code === 'FRAME_TOO_LARGE' ||
+    code === 'PAYLOAD_TOO_LARGE'
+  ) {
+    return msg.syncFrameTooLarge;
+  }
+  if (code === 1002 || code === '1002' || code === 'MALFORMED_FRAME') {
+    return msg.syncMalformedRejected;
   }
   return null;
 }

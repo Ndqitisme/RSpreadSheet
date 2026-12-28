@@ -442,6 +442,10 @@ async function bootstrap() {
       code: d.code !== undefined ? String(d.code) : null,
       message: d.message || 'Spreadsheet error',
       retryable: Boolean(d.retryable),
+      ...(typeof d.rejectedCount === 'number' ? { rejectedCount: d.rejectedCount } : {}),
+      ...(typeof d.localChangeUnsynced === 'boolean'
+        ? { localChangeUnsynced: d.localChangeUnsynced }
+        : {}),
     });
   });
 
@@ -1007,6 +1011,15 @@ async function bootstrap() {
                   : {}),
                 ...(syncErr.upgradeTarget !== undefined
                   ? { upgradeTarget: syncErr.upgradeTarget }
+                  : {}),
+                ...(syncErr.rejectedSeq !== undefined
+                  ? { rejectedSeq: syncErr.rejectedSeq }
+                  : {}),
+                ...(syncErr.rejectedCount !== undefined
+                  ? { rejectedCount: syncErr.rejectedCount }
+                  : {}),
+                ...(syncErr.localChangeUnsynced !== undefined
+                  ? { localChangeUnsynced: Boolean(syncErr.localChangeUnsynced) }
                   : {}),
               });
             },

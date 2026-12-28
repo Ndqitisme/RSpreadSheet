@@ -128,6 +128,8 @@ export interface RSpreadsheetErrorEvent {
   readonly message: string;
   readonly cause?: unknown;
   readonly retryable?: boolean;
+  readonly rejectedCount?: number;
+  readonly localChangeUnsynced?: boolean;
 }
 
 /** Reactive collaboration status returned by `useSheetCollabStatus`. */

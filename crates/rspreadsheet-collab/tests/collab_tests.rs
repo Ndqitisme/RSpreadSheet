@@ -1048,6 +1048,7 @@ fn rsws_v1_matches_typescript_golden_wire_vectors_byte_for_byte() {
             RswsFrame::Error(ErrorFrame {
                 error_code: rsws_error_code::AUTH_FAILED,
                 reason: "Sai mã PIN phòng họp (thử lại sau)".to_owned(),
+                rejected_client_seq: None,
             }),
             "7fd1072a00536169206dc3a32050494e207068c3b26e672068e1bb8d7020287468e1bbad206ce1baa1692073617529",
         ),
@@ -1056,8 +1057,18 @@ fn rsws_v1_matches_typescript_golden_wire_vectors_byte_for_byte() {
             RswsFrame::Error(ErrorFrame {
                 error_code: 0x07d1,
                 reason: "PIN".to_owned(),
+                rejected_client_seq: None,
             }),
             "7fd107030050494e",
+        ),
+        (
+            "error_frame_with_rejected_seq",
+            RswsFrame::Error(ErrorFrame {
+                error_code: rsws_error_code::FORBIDDEN_WRITE,
+                reason: "RO".to_owned(),
+                rejected_client_seq: Some(42),
+            }),
+            "7d01d4070200524f2a00000000000000",
         ),
     ];
 

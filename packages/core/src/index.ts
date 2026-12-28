@@ -220,6 +220,7 @@ export {
   buildSpreadsheetShadowCss,
   extractFormulaFunctionPrefix,
   formatCollabProtocolMismatchError,
+  formatCollabRejectedOpError,
   formatSheetNameList,
   formatUnsupportedContentItems,
   getChromeMessages,

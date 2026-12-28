@@ -1798,7 +1798,9 @@ public class RSpreadsheetControl : UserControl
             data?.Source ?? "element",
             data?.Code,
             data?.Message ?? "An unexpected spreadsheet error occurred.",
-            data?.Retryable ?? false);
+            data?.Retryable ?? false,
+            rejectedCount: data?.RejectedCount ?? 0,
+            localChangeUnsynced: data?.LocalChangeUnsynced ?? false);
 
         RaiseOnUiThread(() => ErrorOccurred?.Invoke(this, args));
     }
@@ -2174,6 +2176,12 @@ public class RSpreadsheetControl : UserControl
 
         [JsonPropertyName("retryable")]
         public bool Retryable { get; init; }
+
+        [JsonPropertyName("rejectedCount")]
+        public int RejectedCount { get; init; }
+
+        [JsonPropertyName("localChangeUnsynced")]
+        public bool LocalChangeUnsynced { get; init; }
     }
 
     #endregion

@@ -753,13 +753,17 @@ public sealed class RSpreadsheetErrorEventArgs : EventArgs
         string? code,
         string message,
         bool retryable = false,
-        Exception? exception = null)
+        Exception? exception = null,
+        int rejectedCount = 0,
+        bool localChangeUnsynced = false)
     {
         Source = source;
         Code = code;
         Message = message;
         Retryable = retryable;
         Exception = exception;
+        RejectedCount = rejectedCount;
+        LocalChangeUnsynced = localChangeUnsynced;
     }
 
     /// <summary>Gets the subsystem source (<c>data</c>, <c>plugin</c>, <c>collab</c>, <c>element</c>, <c>bridge</c>, <c>webview2</c>).</summary>
@@ -776,6 +780,12 @@ public sealed class RSpreadsheetErrorEventArgs : EventArgs
 
     /// <summary>Gets the optional managed exception that caused the error.</summary>
     public Exception? Exception { get; }
+
+    /// <summary>Gets the count of quarantined local collaboration edits that were not synced to the server.</summary>
+    public int RejectedCount { get; }
+
+    /// <summary>Gets a value indicating whether local workbook edits remain unsynced after server rejection.</summary>
+    public bool LocalChangeUnsynced { get; }
 }
 
 /// <summary>

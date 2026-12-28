@@ -95,6 +95,7 @@ import {
   buildSpreadsheetShadowCss,
   extractFormulaFunctionPrefix,
   formatCollabProtocolMismatchError,
+  formatCollabRejectedOpError,
   formatSheetNameList,
   formatUnsupportedContentItems,
   getChromeMessages,
@@ -115,6 +116,10 @@ import {
 const MAX_DELTA_BYTES = 4 * 1024 * 1024;
 /** Error code of the RSWS protocol for protocol/handshake incompatibility. */
 const INVALID_PROTOCOL = 1001;
+/** Error code of the RSWS protocol when an incoming op payload is malformed. */
+const MALFORMED_FRAME = 1002;
+/** Error code of the RSWS protocol when an incoming op exceeds the 16 MiB frame ceiling. */
+const FRAME_TOO_LARGE = 1003;
 /** Error code of the RSWS protocol for a change by someone who may only read. */
 const FORBIDDEN_WRITE = 2004;
 /** Error code of the RSWS protocol when the server fails to persist the room's `.xlsx` file. */
@@ -166,6 +171,7 @@ export class RSpreadsheetController {
   private backendUnsub: (() => void) | null = null;
   readOnly = false;
   private _syncState: SyncConnectionState = 'disconnected';
+  private _unsyncedRejectedCount = 0;
   private _activePeers: readonly SyncPeerPresence[] = [];
   private _localPeerId = 1;
   private _localColorSlot = 0;
@@ -317,6 +323,11 @@ export class RSpreadsheetController {
 
   get syncState(): SyncConnectionState {
     return this._syncState;
+  }
+
+  /** Number of local edits rejected by the collaboration server and quarantined unsynced. */
+  get unsyncedRejectedCount(): number {
+    return this._unsyncedRejectedCount;
   }
 
   get activePeers(): readonly SyncPeerPresence[] {
@@ -614,6 +625,13 @@ export class RSpreadsheetController {
         this.onUiInvalidate?.();
       },
       onError: (error) => {
+        if (typeof error.rejectedCount === 'number' && error.rejectedCount > 0) {
+          this._unsyncedRejectedCount = error.rejectedCount;
+          this.onUiInvalidate?.();
+        } else if (error.localChangeUnsynced) {
+          this._unsyncedRejectedCount += 1;
+          this.onUiInvalidate?.();
+        }
         const isPreWelcomeProtocolMismatch =
           !options.suppressHandshakeCollabError &&
           (error.code === INVALID_PROTOCOL || error.code === 'UNSUPPORTED_PROTOCOL_VERSION');
@@ -768,6 +786,7 @@ export class RSpreadsheetController {
     this.collabSession = null;
     this.ownsCollabSession = false;
     this._syncState = 'disconnected';
+    this._unsyncedRejectedCount = 0;
     this._activePeers = [];
     this._backend.setPeerPresences([]);
     this.onOverlayInvalidate?.();
@@ -934,9 +953,13 @@ export class RSpreadsheetElement extends SafeHTMLElement {
           ? 'syncVersionMismatchUnknown'
           : err.code === FORBIDDEN_WRITE
             ? 'syncRejected'
-            : err.code === SAVE_FAILED
-              ? 'syncSaveFailed'
-              : 'syncFailed';
+            : err.code === FRAME_TOO_LARGE
+              ? 'syncFrameTooLarge'
+              : err.code === MALFORMED_FRAME
+                ? 'syncMalformedRejected'
+                : err.code === SAVE_FAILED
+                  ? 'syncSaveFailed'
+                  : 'syncFailed';
         this.reportUiError('collab', err, fallbackKey);
       },
       onSheetChange: (ev) => {
@@ -2493,6 +2516,10 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     if (protocolMismatch) {
       return protocolMismatch;
     }
+    const rejectedOpMsg = formatCollabRejectedOpError(err, this.controller.messages);
+    if (rejectedOpMsg) {
+      return rejectedOpMsg;
+    }
 
     const obj = err && typeof err === 'object' ? (err as Record<string, unknown>) : null;
     const rawText = typeof obj?.message === 'string' ? obj.message.trim() : typeof err === 'string' ? err.trim() : '';
@@ -2782,11 +2809,21 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     }
 
     if (typeof CustomEvent !== 'undefined') {
+      const errRec = err && typeof err === 'object' ? (err as Record<string, unknown>) : null;
+      const rejectedSeq =
+        typeof errRec?.rejectedSeq === 'number' ? errRec.rejectedSeq : undefined;
+      const rejectedCount =
+        typeof errRec?.rejectedCount === 'number' ? errRec.rejectedCount : undefined;
+      const localChangeUnsynced =
+        typeof errRec?.localChangeUnsynced === 'boolean' ? errRec.localChangeUnsynced : undefined;
       this.dispatchEvent(
         new CustomEvent('rs-error', {
           detail: {
             source,
             ...(code !== undefined ? { code } : {}),
+            ...(rejectedSeq !== undefined ? { rejectedSeq } : {}),
+            ...(rejectedCount !== undefined ? { rejectedCount } : {}),
+            ...(localChangeUnsynced !== undefined ? { localChangeUnsynced } : {}),
             message,
             cause: err,
           },
@@ -3996,7 +4033,8 @@ export class RSpreadsheetElement extends SafeHTMLElement {
 
     // 1. LAN Collaboration Sync Chip + Active Viewer Badges (updated in-place!)
     const syncState = this.controller.syncState;
-    const syncText =
+    const unsyncedRejected = this.controller.unsyncedRejectedCount;
+    const baseSyncText =
       syncState === 'connected'
         ? msg.syncConnected
         : syncState === 'connecting' || syncState === 'reconnecting'
@@ -4004,10 +4042,15 @@ export class RSpreadsheetElement extends SafeHTMLElement {
           : syncState === 'error'
             ? msg.syncError
             : msg.syncOffline;
+    const syncText =
+      unsyncedRejected > 0
+        ? `${baseSyncText} · ${msg.syncUnsyncedChip.replace('{0}', String(unsyncedRejected))}`
+        : baseSyncText;
+    const effectiveChipState = unsyncedRejected > 0 ? 'error' : syncState;
     if (this.statusSyncChipEl) {
-      if (this.lastStatusSyncState !== syncState) {
-        this.statusSyncChipEl.dataset['state'] = syncState;
-        this.lastStatusSyncState = syncState;
+      if (this.lastStatusSyncState !== effectiveChipState) {
+        this.statusSyncChipEl.dataset['state'] = effectiveChipState;
+        this.lastStatusSyncState = effectiveChipState;
       }
       if (this.lastStatusSyncText !== syncText) {
         this.statusSyncChipEl.textContent = syncText;

@@ -69,6 +69,17 @@ pub mod ack_checkpoint_flags {
     pub const MASK: u8 = HAS_SERVER_TIMESTAMP | HAS_ACKED_CLIENT_SEQ;
 }
 
+/// Optional attributed `ERROR_FRAME` wire tag (`0x7D`) carrying upfront `flags: u8`
+/// (`[0x7D][flags: u8][error_code: u16][reason: u16str][rejected_client_seq: u64]`),
+/// preserving `0x7F` 100% wire-compatible with v1 handshake rejections AND strictly prefix-free.
+pub const ERROR_FRAME_ATTRIBUTED_TAG: u8 = 0x7D;
+
+/// `ERROR_FRAME` attributed extension bit flags (`0x01`).
+pub mod error_frame_ext_flags {
+    pub const HAS_REJECTED_CLIENT_SEQ: u8 = 0x01;
+    pub const MASK: u8 = HAS_REJECTED_CLIENT_SEQ;
+}
+
 /// Frame type discriminants matching `RswsFrameType` in `@rspreadsheet/collab`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[repr(u8)]
@@ -364,6 +375,8 @@ pub struct AckCheckpointFrame {
 pub struct ErrorFrame {
     pub error_code: u16,
     pub reason: String,
+    /// Optional client sequence number (`OP_DELTA.client_seq`) identifying the exact rejected edit.
+    pub rejected_client_seq: Option<u64>,
 }
 
 /// Union of all 6 `RSWS v1` WebSocket binary frames.
@@ -451,26 +464,30 @@ pub fn decode_rsws_frame_with_options(
 
     let mut reader = BinaryReader::new(bytes);
     let tag = reader.read_u8()?;
-    let Some(frame_type) = RswsFrameType::from_tag(tag) else {
-        return Err(RswsProtocolError::new(
-            RswsErrorKind::UnknownFrameType,
-            format!("Unknown RSWS frame tag 0x{tag:02x}."),
-        ));
-    };
+    let frame = if tag == ERROR_FRAME_ATTRIBUTED_TAG {
+        RswsFrame::Error(decode_attributed_error_frame(&mut reader)?)
+    } else {
+        let Some(frame_type) = RswsFrameType::from_tag(tag) else {
+            return Err(RswsProtocolError::new(
+                RswsErrorKind::UnknownFrameType,
+                format!("Unknown RSWS frame tag 0x{tag:02x}."),
+            ));
+        };
 
-    let frame = match frame_type {
-        RswsFrameType::ClientHello => RswsFrame::ClientHello(decode_client_hello(&mut reader)?),
-        RswsFrameType::ServerWelcome => {
-            RswsFrame::ServerWelcome(decode_server_welcome(&mut reader)?)
+        match frame_type {
+            RswsFrameType::ClientHello => RswsFrame::ClientHello(decode_client_hello(&mut reader)?),
+            RswsFrameType::ServerWelcome => {
+                RswsFrame::ServerWelcome(decode_server_welcome(&mut reader)?)
+            }
+            RswsFrameType::OpDelta => RswsFrame::OpDelta(decode_op_delta(&mut reader)?),
+            RswsFrameType::PresenceUpdate => {
+                RswsFrame::PresenceUpdate(decode_presence_update(&mut reader)?)
+            }
+            RswsFrameType::AckCheckpoint => {
+                RswsFrame::AckCheckpoint(decode_ack_checkpoint(&mut reader)?)
+            }
+            RswsFrameType::ErrorFrame => RswsFrame::Error(decode_error_frame(&mut reader)?),
         }
-        RswsFrameType::OpDelta => RswsFrame::OpDelta(decode_op_delta(&mut reader)?),
-        RswsFrameType::PresenceUpdate => {
-            RswsFrame::PresenceUpdate(decode_presence_update(&mut reader)?)
-        }
-        RswsFrameType::AckCheckpoint => {
-            RswsFrame::AckCheckpoint(decode_ack_checkpoint(&mut reader)?)
-        }
-        RswsFrameType::ErrorFrame => RswsFrame::Error(decode_error_frame(&mut reader)?),
     };
 
     if reader.remaining() != 0 {
@@ -701,6 +718,21 @@ fn encode_error_frame(
     max_bytes: usize,
 ) -> Result<Vec<u8>, RswsProtocolError> {
     let reason_bytes = validate_u16_str(&frame.reason, "reason")?;
+    if let Some(seq) = frame.rejected_client_seq {
+        assert_safe_js_u64(seq, "rejectedClientSeq")?;
+        let total = checked_add_frame_size(1 + 1 + 2 + 2 + 8, reason_bytes.len(), max_bytes)?;
+        assert_frame_limit(total, max_bytes)?;
+
+        let mut writer = BinaryWriter::with_capacity(total);
+        writer.write_u8(ERROR_FRAME_ATTRIBUTED_TAG);
+        writer.write_u8(error_frame_ext_flags::HAS_REJECTED_CLIENT_SEQ);
+        writer.write_u16(frame.error_code);
+        writer.write_u16_bytes(reason_bytes);
+        writer.write_u64(seq);
+        debug_assert_eq!(writer.buf.len(), total);
+        return Ok(writer.buf);
+    }
+
     let total = checked_add_frame_size(1 + 2 + 2, reason_bytes.len(), max_bytes)?;
     assert_frame_limit(total, max_bytes)?;
 
@@ -886,7 +918,42 @@ fn decode_ack_checkpoint(
 fn decode_error_frame(reader: &mut BinaryReader<'_>) -> Result<ErrorFrame, RswsProtocolError> {
     let error_code = reader.read_u16()?;
     let reason = reader.read_u16_string("reason")?;
-    Ok(ErrorFrame { error_code, reason })
+    Ok(ErrorFrame {
+        error_code,
+        reason,
+        rejected_client_seq: None,
+    })
+}
+
+fn decode_attributed_error_frame(
+    reader: &mut BinaryReader<'_>,
+) -> Result<ErrorFrame, RswsProtocolError> {
+    let flags = reader.read_u8()?;
+    if flags == 0 || (flags & !error_frame_ext_flags::MASK) != 0 {
+        return Err(RswsProtocolError::new(
+            RswsErrorKind::InvalidField,
+            format!("Invalid attributed ERROR_FRAME flags 0x{flags:02x}."),
+        ));
+    }
+    let error_code = reader.read_u16()?;
+    let reason = reader.read_u16_string("reason")?;
+    let rejected_client_seq = if (flags & error_frame_ext_flags::HAS_REJECTED_CLIENT_SEQ) != 0 {
+        let raw_seq = reader.read_u64()?;
+        if raw_seq > JS_MAX_SAFE_INTEGER {
+            return Err(RswsProtocolError::new(
+                RswsErrorKind::InvalidField,
+                format!("ERROR_FRAME rejectedClientSeq {raw_seq} exceeds JS MAX_SAFE_INTEGER."),
+            ));
+        }
+        Some(raw_seq)
+    } else {
+        None
+    };
+    Ok(ErrorFrame {
+        error_code,
+        reason,
+        rejected_client_seq,
+    })
 }
 
 /* ============================================================================
