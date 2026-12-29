@@ -406,19 +406,24 @@ fn incremental_journal_recovery_skips_80mb_xlsx_copy_and_detects_crc32_tampering
 
         let mut router_relaunch =
             IpcRouter::new(&app_data_ext, None, false).expect("relaunch router ext");
-        assert!(
-            router_relaunch
-                .docs
-                .list_recoverable_sessions()
-                .unwrap()
-                .is_empty(),
-            "B-L5: session whose original file changed on disk must not be offered as clean replay"
+        let ext_sessions = router_relaunch.docs.list_recoverable_sessions().unwrap();
+        assert_eq!(
+            ext_sessions.len(),
+            1,
+            "B-L5 / B9: session whose original file changed on disk must NOT vanish silently"
         );
-        let ext_err = router_relaunch
+        assert!(
+            ext_sessions[0].source_changed_on_disk,
+            "B-L5 / B9: manifest must flag source_changed_on_disk = true instead of clean in-place replay"
+        );
+        let restored_draft = router_relaunch
             .docs
             .restore_recovery_session(TabId(ext_mod_tab_id))
-            .expect_err("externally modified base file must reject stale journal replay");
-        assert!(matches!(ext_err, DocumentError::CorruptRecovery { .. }));
+            .expect("conflicted session restores safely as untitled Save-As draft");
+        assert!(
+            restored_draft.info.file_path.is_none() && restored_draft.info.requires_save_as,
+            "B-L5 / B9: conflicted session must detach from original file path and require Save As"
+        );
     }
 
     let _ = fs::remove_dir_all(&root);

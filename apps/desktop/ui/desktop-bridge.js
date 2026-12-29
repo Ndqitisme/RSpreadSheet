@@ -31,6 +31,23 @@ function normalizeDesktopLocale(raw) {
   return 'vi-VN';
 }
 
+function normalizeDesktopDisplayPath(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (/^[\\/]{2}[?.][\\/]unc[\\/]/i.test(s)) {
+    const tail = s.slice(8).replace(/^[\\/]+/, '').replace(/[\\/]+/g, '\\');
+    return tail ? `\\\\${tail}` : '';
+  }
+  if (/^[\\/]{2}\?[\\/]/.test(s)) {
+    return s.slice(4).replace(/[\\/]+/g, '\\');
+  }
+  if (/^[\\/]{2}[^?./\\]/.test(s)) {
+    const tail = s.slice(2).replace(/^[\\/]+/, '').replace(/[\\/]+/g, '\\');
+    return tail ? `\\\\${tail}` : '';
+  }
+  return s;
+}
+
 const DESKTOP_MESSAGES = {
   'vi-VN': {
     tabsAria: 'Các bảng tính đang mở',
@@ -56,6 +73,16 @@ const DESKTOP_MESSAGES = {
     recoveryDiscard: 'Bỏ qua',
     recoverySummary: (title, count) =>
       `"${title}" (${count} bản chưa lưu trong %LOCALAPPDATA%\\RSpreadsheet\\recovery).`,
+    recoveryConflictTitle: 'Xung đột bản sao khôi phục:',
+    recoveryConflictRestore: 'Khôi phục ra bản mới',
+    recoveryConflictDiscardOpen: 'Bỏ nháp & mở tệp trên đĩa',
+    recoveryConflictDiscardMissing: 'Bỏ bản nháp',
+    recoveryConflictSummary: (title, missing) =>
+      missing
+        ? `Tệp gốc của "${title}" không còn trên ổ đĩa sau sự cố. Khôi phục bản nháp sang thẻ mới để lưu riêng, hoặc bỏ bản nháp.`
+        : `Tệp gốc của "${title}" trên ổ đĩa đã thay đổi sau thời điểm sự cố. Khôi phục bản nháp sang thẻ mới để đối chiếu, hoặc bỏ bản nháp và mở tệp mới trên đĩa.`,
+    conflictRestoredToast: (title) =>
+      `Đã khôi phục bản nháp "${title}" sang thẻ mới. Chọn "Lưu thành..." để lưu tệp đối chiếu.`,
     lanRecoveryBannerAria: 'Khôi phục phiên cộng tác LAN',
     lanRecoveryTitle: 'Nhật ký phiên cộng tác LAN chưa đóng:',
     lanRecoveryDefault: 'Phát hiện nhật ký phiên cộng tác LAN còn sót từ lần chạy trước.',
@@ -144,8 +171,8 @@ const DESKTOP_MESSAGES = {
     errFormatGeneric: 'Không đọc được nội dung bảng tính. Kiểm tra định dạng tệp và thử lại.',
     errFileIo: (fileName) =>
       fileName
-        ? `Không đọc/ghi được tệp "${fileName}". Kiểm tra quyền truy cập hoặc đóng tệp ở ứng dụng khác rồi thử lại.`
-        : 'Không đọc/ghi được tệp. Kiểm tra quyền truy cập hoặc đóng tệp ở ứng dụng khác rồi thử lại.',
+        ? `Không đọc/ghi được tệp "${fileName}". Kiểm tra quyền truy cập hoặc đóng tệp ở ứng dụng khác, sau đó thử lại.`
+        : 'Không đọc/ghi được tệp. Kiểm tra quyền truy cập hoặc đóng tệp ở ứng dụng khác, sau đó thử lại.',
     errSaveAsRequired: (format) =>
       format === 'xls'
         ? 'Tệp .xls cổ điển không ghi đè trực tiếp được. Chọn "Lưu thành..." để lưu sang định dạng .xlsx.'
@@ -160,7 +187,7 @@ const DESKTOP_MESSAGES = {
       tabId
         ? `Bản sao phục hồi của thẻ #${tabId} bị hỏng. Mở lại tệp gốc để tiếp tục.`
         : 'Bản sao phục hồi bị hỏng. Mở lại tệp gốc để tiếp tục.',
-    errPrintBusy: 'Đang thực hiện thao tác in hoặc xuất PDF khác. Chờ hoàn tất rồi thử lại.',
+    errPrintBusy: 'Đang thực hiện thao tác in hoặc xuất PDF khác. Chờ tác vụ hiện tại hoàn tất, sau đó thử lại.',
     errDialogSpawn: 'Không mở được hộp thoại hệ thống. Thử lại sau.',
     errIpcOffline: 'Chế độ trình duyệt web không có kênh IPC Desktop gốc.',
     errIpcTimeout: (method) => `Quá thời gian phản hồi cho thao tác "${method}".`,
@@ -263,6 +290,16 @@ const DESKTOP_MESSAGES = {
     recoveryDiscard: 'Discard',
     recoverySummary: (title, count) =>
       `"${title}" (${count} unsaved recovery file(s) in %LOCALAPPDATA%\\RSpreadsheet\\recovery).`,
+    recoveryConflictTitle: 'Recovery copy conflict:',
+    recoveryConflictRestore: 'Restore as New Copy',
+    recoveryConflictDiscardOpen: 'Discard Draft & Open Disk File',
+    recoveryConflictDiscardMissing: 'Discard Draft',
+    recoveryConflictSummary: (title, missing) =>
+      missing
+        ? `The original file for "${title}" is no longer on disk after the crash. Restore the draft into a new tab to save separately, or discard the draft.`
+        : `The original file for "${title}" changed on disk after the crash. Restore the draft into a new tab for comparison, or discard the draft and open the updated disk file.`,
+    conflictRestoredToast: (title) =>
+      `Restored draft "${title}" into a new tab. Use "Save As..." to save a comparison copy.`,
     lanRecoveryBannerAria: 'LAN collaboration session recovery',
     lanRecoveryTitle: 'Unclosed LAN collaboration log:',
     lanRecoveryDefault: 'Leftover LAN collaboration logs were found from a previous run.',
@@ -470,6 +507,16 @@ const DESKTOP_MESSAGES = {
     recoveryDiscard: '忽略',
     recoverySummary: (title, count) =>
       `“${title}”（%LOCALAPPDATA%\\RSpreadsheet\\recovery 中有 ${count} 份未保存副本）。`,
+    recoveryConflictTitle: '自动恢复副本冲突：',
+    recoveryConflictRestore: '恢复为新副本',
+    recoveryConflictDiscardOpen: '放弃草稿并打开磁盘文件',
+    recoveryConflictDiscardMissing: '放弃草稿',
+    recoveryConflictSummary: (title, missing) =>
+      missing
+        ? `崩溃后磁盘上已找不到“${title}”的原文件。可将草稿恢复到新标签页另存，或放弃草稿。`
+        : `崩溃后磁盘上的“${title}”原文件已发生变化。可将草稿恢复到新标签页进行比对，或放弃草稿并打开磁盘上的最新文件。`,
+    conflictRestoredToast: (title) =>
+      `已将草稿“${title}”恢复到新标签页。请使用“另存为...”保存比对副本。`,
     lanRecoveryBannerAria: '局域网协作会话恢复',
     lanRecoveryTitle: '未关闭的局域网协作日志：',
     lanRecoveryDefault: '检测到上次运行遗留的局域网协作日志。',
@@ -895,8 +942,21 @@ async function bootstrap() {
   let currentTheme = 'light';
   let lastLanStatus = null;
   let tabs = [];
-  let activeTabId = null;
-  let loadedTabId = null;
+  /** Tab currently selected in the top tab bar (`DocumentManager.active_tab`). */
+  let selectedTabId = null;
+  /** Tab whose backend is ACTUALLY attached and fully hydrated on `<r-spreadsheet>`. */
+  let mountedTabId = null;
+  /** Latest tab targeted by an explicit user/host focus transition after initial boot. */
+  let desiredSelectedTabId = null;
+  let pendingSwitchTargetTabId = null;
+  let pendingSwitchGen = 0;
+  let hasExplicitSelectionAfterBoot = false;
+  const closingTabsInFlight = new Set();
+  /** Tab currently running async `loadBytes` / `loadSharedBufferChunks` hydration, if any. */
+  let hydratingTabId = null;
+  const activeHydrationByTab = new Map();
+  let hydrationLockedReadOnly = false;
+  let externalReadOnlyPreserved = Boolean(el?.hasAttribute?.('readonly'));
   let suppressDirtyDepth = 0;
   let tabTransitionChain = Promise.resolve();
   let tabLoadGeneration = 0;
@@ -909,6 +969,7 @@ async function bootstrap() {
   let lanPollTimer = null;
   let lanPollInFlight = false;
   let dialogInFlight = false;
+  const savingTabsInFlight = new Set();
   let hostWindowFocused = true;
   let inPrintMode = false;
   let activeCollabClient = null;
@@ -923,16 +984,178 @@ async function bootstrap() {
   let ipcToken = null;
   let lastExportMs = 0;
   const tabSavedContentVersion = new Map();
+  const tabEditSeq = new Map();
+  const tabSavedEditSeq = new Map();
+  const tabFlushedRecoveryEditSeq = new Map();
+  const tabNeedsFullRecoverySnapshot = new Set();
   const tabSnapshotSeq = new Map();
   const tabUnsupportedReports = new Map();
   const tabViewFlagsSnapshot = new Map();
   const tabStagedJournalOps = new Map();
-  /** Live per-tab `{ tabId, backend: WasmBackendAdapter, viewState }` registry (`< 5 ms` tab switch, 0 reload). */
+  /** Live per-tab `{ tabId, backend: WasmBackendAdapter, viewState, unsubEdits, hasDirectEditSub }` registry. */
   const tabSessions = new Map();
   let disposedTabEngineCount = 0;
   let activeSaveWarningReport = null;
   let activeSaveWarningCancel = null;
-  let inFlightRecoveryUpload = null; // { tabId, seq, versionAtExport, controller, promise }
+  let inFlightRecoveryUpload = null; // { tabId, seq, versionAtExport, editSeqAtExport, controller, promise }
+
+  function isStaleHostTabDelivery(incomingTabId) {
+    if (typeof incomingTabId !== 'number') return true;
+    if (closingTabsInFlight.has(incomingTabId)) return true;
+    if (!tabs.some((t) => t?.tabId === incomingTabId)) return true;
+    if (pendingSwitchTargetTabId !== null && incomingTabId !== pendingSwitchTargetTabId) {
+      return true;
+    }
+    if (
+      hasExplicitSelectionAfterBoot &&
+      desiredSelectedTabId !== null &&
+      incomingTabId !== desiredSelectedTabId
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function isTabHydrating() {
+    return Boolean(
+      hydratingTabId !== null ||
+        activeHydrationByTab.size > 0 ||
+        (selectedTabId !== null && mountedTabId !== selectedTabId),
+    );
+  }
+
+  function syncGridHydrationLock() {
+    if (!el) return;
+    const shouldLock = Boolean(
+      selectedTabId !== null &&
+        (mountedTabId !== selectedTabId ||
+          hydratingTabId !== null ||
+          activeHydrationByTab.has(selectedTabId)),
+    );
+    if (shouldLock) {
+      if (!hydrationLockedReadOnly) {
+        externalReadOnlyPreserved = Boolean(el.hasAttribute?.('readonly'));
+        hydrationLockedReadOnly = true;
+      }
+      if (!el.hasAttribute?.('readonly')) {
+        el.setAttribute?.('readonly', '');
+      }
+    } else if (hydrationLockedReadOnly) {
+      hydrationLockedReadOnly = false;
+      if (!externalReadOnlyPreserved) {
+        el.removeAttribute?.('readonly');
+      }
+    }
+  }
+
+  function trackTabHydration(tabId, promise) {
+    if (typeof tabId !== 'number') return promise;
+    hydratingTabId = tabId;
+    activeHydrationByTab.set(tabId, promise);
+    syncGridHydrationLock();
+    const cleanup = () => {
+      if (activeHydrationByTab.get(tabId) === promise) {
+        activeHydrationByTab.delete(tabId);
+      }
+      if (hydratingTabId === tabId) {
+        hydratingTabId = null;
+      }
+      syncGridHydrationLock();
+    };
+    promise.then(cleanup, cleanup);
+    return promise;
+  }
+
+  function isAnyModalDialogOpen() {
+    if (dialogInFlight) return true;
+    if (
+      lanDialog?.open ||
+      printDialog?.open ||
+      saveWarningDialog?.open ||
+      donateDialog?.open ||
+      document.getElementById('rs-join-lan-dialog')?.open
+    ) {
+      return true;
+    }
+    return Boolean(document.querySelector?.('dialog[open]'));
+  }
+
+  function focusMountedSpreadsheetGrid() {
+    if (
+      !el ||
+      startScreenOverlayOpen ||
+      inPrintMode ||
+      isAnyModalDialogOpen() ||
+      selectedTabId === null ||
+      mountedTabId !== selectedTabId ||
+      isTabHydrating()
+    ) {
+      return;
+    }
+    tryDesktopProbe(() => el.focus?.({ preventScroll: true }));
+    tryDesktopProbe(() => el.cellMirrorElement?.focus?.({ preventScroll: true }));
+  }
+
+  function tryCommitMountedGridEdit() {
+    if (mountedTabId === null || mountedTabId !== selectedTabId || isTabHydrating()) {
+      return true;
+    }
+    if (typeof el?.commitActiveEdit === 'function') {
+      return el.commitActiveEdit() !== false;
+    }
+    const ic = el?.inputController;
+    if (ic?.isEditing) {
+      ic.commitEdit?.();
+      return !ic.isEditing;
+    }
+    return true;
+  }
+
+  function findOwnerTabIdForBackend(backendInstance) {
+    if (!backendInstance) return null;
+    for (const [tid, session] of tabSessions.entries()) {
+      if (session?.backend === backendInstance) {
+        return tid;
+      }
+    }
+    return null;
+  }
+
+  function registerTabSession(tabId, backendInstance, viewState = null) {
+    const prev = tabSessions.get(tabId);
+    if (prev?.unsubEdits) {
+      tryDesktopProbe(() => prev.unsubEdits());
+    }
+    let unsubEdits = null;
+    let hasDirectEditSub = false;
+    if (backendInstance && typeof backendInstance.subscribeEdits === 'function') {
+      hasDirectEditSub = true;
+      unsubEdits = backendInstance.subscribeEdits((edit) => {
+        handleTabBackendEdit(tabId, backendInstance, edit);
+      });
+    }
+    tabSessions.set(tabId, {
+      tabId,
+      backend: backendInstance,
+      viewState,
+      unsubEdits,
+      hasDirectEditSub,
+    });
+    return prev;
+  }
+
+  function unmountGridTabImmediate(closingTabId) {
+    if (mountedTabId !== closingTabId) return;
+    tryDesktopProbe(() => el?.inputController?.cancelEdit?.());
+    mountedTabId = null;
+    const placeholder = createPlaceholderBackend(currentLocale);
+    if (placeholder) {
+      attachElementToBackend(placeholder, null);
+    } else if (el) {
+      el.backend = null;
+    }
+    syncGridHydrationLock();
+  }
 
   function canManagePerTabWasmSessions() {
     return (
@@ -951,16 +1174,21 @@ async function bootstrap() {
     return false;
   }
 
-  function getBackendForTab(tabId = activeTabId) {
-    if (typeof tabId === 'number') {
-      const session = tabSessions.get(tabId);
-      if (session?.backend) {
-        return session.backend;
-      }
+  function getBackendForTab(tabId = mountedTabId) {
+    if (typeof tabId !== 'number') {
+      return null;
     }
-    const mountedTabId = loadedTabId !== null ? loadedTabId : activeTabId;
-    if (tabId === null || tabId === mountedTabId || (tabSessions.size === 0 && tabId === activeTabId)) {
-      return el?.backend ?? null;
+    const session = tabSessions.get(tabId);
+    if (session?.backend && !session.backend.isDisposed) {
+      return session.backend;
+    }
+    if (
+      mountedTabId === tabId &&
+      tabSessions.size === 0 &&
+      el?.backend &&
+      el.backend.kind !== 'standalone-light'
+    ) {
+      return el.backend;
     }
     return null;
   }
@@ -981,7 +1209,7 @@ async function bootstrap() {
     }
   }
 
-  function saveActiveTabViewState(targetTabId = loadedTabId !== null ? loadedTabId : activeTabId) {
+  function saveActiveTabViewState(targetTabId = mountedTabId) {
     if (typeof targetTabId !== 'number') return;
     const session = tabSessions.get(targetTabId);
     if (!session || el?.backend !== session.backend) return;
@@ -1043,12 +1271,20 @@ async function bootstrap() {
   function disposeTabSession(targetTabId) {
     if (typeof targetTabId !== 'number') return;
     const session = tabSessions.get(targetTabId);
+    if (session?.unsubEdits) {
+      tryDesktopProbe(() => session.unsubEdits());
+    }
     tabSessions.delete(targetTabId);
     clearTabStagedOps(targetTabId);
     tabSavedContentVersion.delete(targetTabId);
+    tabEditSeq.delete(targetTabId);
+    tabSavedEditSeq.delete(targetTabId);
+    tabFlushedRecoveryEditSeq.delete(targetTabId);
+    tabNeedsFullRecoverySnapshot.delete(targetTabId);
     tabSnapshotSeq.delete(targetTabId);
     tabUnsupportedReports.delete(targetTabId);
     tabViewFlagsSnapshot.delete(targetTabId);
+    savingTabsInFlight.delete(targetTabId);
     if (session?.backend) {
       disposeBackendInstanceSafely(session.backend);
       scheduleHostMemoryReclaim();
@@ -1068,8 +1304,12 @@ async function bootstrap() {
   }
 
   window.__rsGetMultiTabDiagnostics = () => ({
-    activeTabId,
-    loadedTabId,
+    activeTabId: selectedTabId,
+    loadedTabId: mountedTabId,
+    selectedTabId,
+    mountedTabId,
+    hydratingTabId,
+    isHydrating: isTabHydrating(),
     liveSessionTabIds: [...tabSessions.keys()],
     liveSessionCount: tabSessions.size,
     disposedTabEngineCount,
@@ -1079,7 +1319,7 @@ async function bootstrap() {
   });
 
   function syncWorkspaceChromeState() {
-    const hasOpenTabs = tabs.length > 0 && activeTabId !== null;
+    const hasOpenTabs = tabs.length > 0 && selectedTabId !== null;
     if (!hasOpenTabs) {
       startScreenOverlayOpen = false;
     }
@@ -1128,6 +1368,7 @@ async function bootstrap() {
     const m = l10n();
 
     for (const entry of recentFiles) {
+      const cleanPath = normalizeDesktopDisplayPath(entry.path);
       const row = document.createElement('div');
       row.className = 'rs-recent-item';
       row.setAttribute?.('role', 'listitem');
@@ -1135,8 +1376,8 @@ async function bootstrap() {
       const openBtn = document.createElement('button');
       openBtn.type = 'button';
       openBtn.className = 'rs-recent-open-btn';
-      openBtn.dataset.recentPath = entry.path;
-      openBtn.title = entry.path;
+      openBtn.dataset.recentPath = cleanPath;
+      openBtn.title = cleanPath;
 
       const iconWrap = document.createElement('span');
       iconWrap.className = 'rs-recent-file-icon';
@@ -1158,24 +1399,24 @@ async function bootstrap() {
 
       const folderSpan = document.createElement('span');
       folderSpan.className = 'rs-recent-folder';
-      folderSpan.textContent = entry.folderDisplay || entry.path;
+      folderSpan.textContent = entry.folderDisplay || cleanPath;
       meta.append(nameRow, folderSpan);
       openBtn.append(iconWrap, meta);
       openBtn.addEventListener('click', () => {
-        if (!dialogInFlight) void handleOpenRecentFile(entry.path);
+        if (!dialogInFlight) void handleOpenRecentFile(cleanPath);
       });
 
       const removeBtn = document.createElement('button');
       removeBtn.type = 'button';
       removeBtn.className = 'rs-recent-remove-btn';
-      const rmLabel = m.recentRemoveAria(entry.title || entry.path);
+      const rmLabel = m.recentRemoveAria(entry.title || cleanPath);
       removeBtn.title = rmLabel;
       removeBtn.setAttribute?.('aria-label', rmLabel);
       removeBtn.innerHTML =
         '<svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>';
       removeBtn.addEventListener('click', (ev) => {
         ev.stopPropagation();
-        if (!dialogInFlight) void handleRemoveRecentFile(entry.path);
+        if (!dialogInFlight) void handleRemoveRecentFile(cleanPath);
       });
 
       row.append(openBtn, removeBtn);
@@ -1338,7 +1579,7 @@ async function bootstrap() {
     const live =
       targetBackend && typeof targetBackend.getUnsupportedContent === 'function'
         ? targetBackend.getUnsupportedContent()
-        : tabId === activeTabId
+        : tabId === mountedTabId
           ? el.getUnsupportedContent?.()
           : null;
     if (live?.hasUnsupported) {
@@ -1349,7 +1590,7 @@ async function bootstrap() {
     }
   }
 
-  function snapshotActiveViewFlags(tabId = activeTabId) {
+  function snapshotActiveViewFlags(tabId = mountedTabId) {
     try {
       const targetBackend = getBackendForTab(tabId);
       const sheets = targetBackend?.listSheets?.();
@@ -1375,10 +1616,14 @@ async function bootstrap() {
 
   window.__rsHostSetFocused = (focused) => {
     hostWindowFocused = Boolean(focused);
+    if (!hostWindowFocused) {
+      tryDesktopProbe(() => el?.cancelActivePointerInteraction?.());
+      tryDesktopProbe(() => el?.inputController?.cancelActivePointerInteraction?.());
+    }
     syncAnimationsPaused();
   };
 
-  function currentContentVersion(tabId = activeTabId) {
+  function currentContentVersion(tabId = mountedTabId) {
     const targetBackend = getBackendForTab(tabId);
     const v = targetBackend?.getContentVersion?.();
     return typeof v === 'number' && Number.isFinite(v) ? v : null;
@@ -1392,6 +1637,27 @@ async function bootstrap() {
     if (prev === undefined || version > prev) {
       tabSavedContentVersion.set(tabId, version);
     }
+  }
+
+  function advanceTabFlushedRecoverySeq(tabId, editSeq) {
+    if (typeof tabId !== 'number' || typeof editSeq !== 'number' || !Number.isFinite(editSeq)) {
+      return;
+    }
+    const prev = tabFlushedRecoveryEditSeq.get(tabId) || 0;
+    if (editSeq > prev) {
+      tabFlushedRecoveryEditSeq.set(tabId, editSeq);
+    }
+  }
+
+  function isTabDirtyByEditSeq(tabId) {
+    if (typeof tabId !== 'number') return false;
+    return (tabEditSeq.get(tabId) || 0) !== (tabSavedEditSeq.get(tabId) || 0);
+  }
+
+  function hasUnflushedRecoveryEditSeq(tabId) {
+    if (typeof tabId !== 'number') return false;
+    if (tabNeedsFullRecoverySnapshot.has(tabId)) return true;
+    return (tabFlushedRecoveryEditSeq.get(tabId) || 0) < (tabEditSeq.get(tabId) || 0);
   }
 
   function nextTabSnapshotSeq(tabId) {
@@ -1420,6 +1686,7 @@ async function bootstrap() {
   }
 
   function hasUnsavedVersionChange(tabId) {
+    if (hasUnflushedRecoveryEditSeq(tabId)) return true;
     const ver = currentContentVersion(tabId);
     if (ver === null) return true;
     return tabSavedContentVersion.get(tabId) !== ver;
@@ -1978,14 +2245,14 @@ async function bootstrap() {
     let activeBtn = null;
 
     for (const tab of tabs) {
-      const isSelected = tab.tabId === activeTabId;
+      const isSelected = tab.tabId === selectedTabId;
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'rs-doc-tab';
       btn.setAttribute('role', 'tab');
       btn.setAttribute('aria-selected', isSelected ? 'true' : 'false');
       btn.dataset.tabId = String(tab.tabId);
-      btn.title = tab.filePath || tab.title;
+      btn.title = tab.filePath ? normalizeDesktopDisplayPath(tab.filePath) : tab.title;
 
       const badge = document.createElement('span');
       badge.className = 'rs-tab-badge';
@@ -2028,8 +2295,10 @@ async function bootstrap() {
 
       btn.addEventListener('click', () => {
         if (dialogInFlight) return;
-        if (tab.tabId !== activeTabId) {
+        if (tab.tabId !== selectedTabId) {
           void switchToTab(tab.tabId);
+        } else {
+          focusMountedSpreadsheetGrid();
         }
       });
 
@@ -2043,16 +2312,19 @@ async function bootstrap() {
     activeBtn?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
   }
 
-  function canUseIncrementalJournal(tabId = activeTabId) {
+  function canUseIncrementalJournal(tabId = mountedTabId) {
     const targetBackend = getBackendForTab(tabId);
     return typeof targetBackend?.drainRecoveryJournal === 'function';
   }
 
-  function canUseHydratedRswbExport(tabId = activeTabId) {
+  function canUseHydratedRswbExport(tabId = mountedTabId) {
     const targetBackend = getBackendForTab(tabId);
     const hasExporter =
       typeof targetBackend?.exportRswb === 'function' ||
-      (tabId === activeTabId && typeof el.exportRswb === 'function');
+      (tabId === mountedTabId &&
+        tabSessions.size === 0 &&
+        el?.backend?.kind !== 'standalone-light' &&
+        typeof el.exportRswb === 'function');
     return Boolean(
       ipcToken &&
         typeof fetch === 'function' &&
@@ -2061,43 +2333,70 @@ async function bootstrap() {
     );
   }
 
-  async function exportCurrentXlsxBytes(tabId = activeTabId) {
-    const now =
-      typeof performance !== 'undefined' && typeof performance.now === 'function'
-        ? () => performance.now()
-        : () => Date.now();
-    const t0 = now();
-    const session = typeof tabId === 'number' ? tabSessions.get(tabId) : null;
-    const bytes =
-      session?.backend && typeof session.backend.saveXlsx === 'function'
-        ? await session.backend.saveXlsx()
-        : await el.saveXlsx();
-    lastExportMs = Math.max(0, now() - t0);
-    return bytes;
+  function createUnmountedTabExportError(tabId) {
+    const err = new Error(`Tab #${tabId ?? 'none'} is not hydrated on the grid yet.`);
+    err.code = 'TAB_HYDRATING';
+    return err;
   }
 
-  async function exportCurrentRswbOrXlsxBytes(tabId = activeTabId) {
+  async function exportCurrentXlsxBytes(tabId = mountedTabId) {
+    if (typeof tabId !== 'number') {
+      throw createUnmountedTabExportError(tabId);
+    }
     const now =
       typeof performance !== 'undefined' && typeof performance.now === 'function'
         ? () => performance.now()
         : () => Date.now();
     const t0 = now();
-    const session = typeof tabId === 'number' ? tabSessions.get(tabId) : null;
+    const targetBackend = getBackendForTab(tabId);
     let bytes;
-    if (session?.backend) {
-      bytes =
-        typeof session.backend.exportRswb === 'function'
-          ? await session.backend.exportRswb()
-          : await session.backend.saveXlsx();
+    if (targetBackend && typeof targetBackend.saveXlsx === 'function') {
+      bytes = await targetBackend.saveXlsx();
+    } else if (
+      mountedTabId === tabId &&
+      tabSessions.size === 0 &&
+      el?.backend?.kind !== 'standalone-light' &&
+      typeof el?.saveXlsx === 'function'
+    ) {
+      bytes = await el.saveXlsx();
     } else {
-      bytes =
-        typeof el.exportRswb === 'function' ? await el.exportRswb() : await el.saveXlsx();
+      throw createUnmountedTabExportError(tabId);
     }
     lastExportMs = Math.max(0, now() - t0);
     return bytes;
   }
 
-  async function exportCurrentXlsxBase64(tabId = activeTabId) {
+  async function exportCurrentRswbOrXlsxBytes(tabId = mountedTabId) {
+    if (typeof tabId !== 'number') {
+      throw createUnmountedTabExportError(tabId);
+    }
+    const now =
+      typeof performance !== 'undefined' && typeof performance.now === 'function'
+        ? () => performance.now()
+        : () => Date.now();
+    const t0 = now();
+    const targetBackend = getBackendForTab(tabId);
+    let bytes;
+    if (targetBackend && (typeof targetBackend.exportRswb === 'function' || typeof targetBackend.saveXlsx === 'function')) {
+      bytes =
+        typeof targetBackend.exportRswb === 'function'
+          ? await targetBackend.exportRswb()
+          : await targetBackend.saveXlsx();
+    } else if (
+      mountedTabId === tabId &&
+      tabSessions.size === 0 &&
+      el?.backend?.kind !== 'standalone-light'
+    ) {
+      bytes =
+        typeof el.exportRswb === 'function' ? await el.exportRswb() : await el.saveXlsx();
+    } else {
+      throw createUnmountedTabExportError(tabId);
+    }
+    lastExportMs = Math.max(0, now() - t0);
+    return bytes;
+  }
+
+  async function exportCurrentXlsxBase64(tabId = mountedTabId) {
     const bytes = await exportCurrentXlsxBytes(tabId);
     return uint8ToBase64(bytes);
   }
@@ -2130,8 +2429,13 @@ async function bootstrap() {
     return { xlsxBase64: await exportCurrentXlsxBase64(tabId) };
   }
 
+  function opsIncludeUndoOrRedo(ops) {
+    return Array.isArray(ops) && ops.some((op) => op?.m === 'undo' || op?.m === 'redo');
+  }
+
   async function flushIncrementalOrSnapshotRecovery(tabId, seq, versionAtExport = null) {
     const targetBackend = getBackendForTab(tabId);
+    const editSeqAtExport = tabEditSeq.get(tabId) || 0;
     if (!canUseIncrementalJournal(tabId) || !targetBackend) {
       const bytes = await exportCurrentXlsxBytes(tabId);
       if (seq < (tabSnapshotSeq.get(tabId) || 0)) {
@@ -2141,23 +2445,36 @@ async function bootstrap() {
     }
 
     const drained = targetBackend.drainRecoveryJournal();
-    if (!drained.complete) {
+    const stagedOps = getTabStagedOps(tabId);
+    if (drained.ops?.length > 0) {
+      stagedOps.push(...drained.ops);
+    }
+    // Undo/Redo cannot replay onto a cold post-crash WorkbookEngine (whose in-memory undo stack is empty);
+    // always persist a self-contained full RSWB/XLSX snapshot whenever Undo/Redo occurred!
+    const forceFullSnapshot =
+      !drained.complete ||
+      tabNeedsFullRecoverySnapshot.has(tabId) ||
+      opsIncludeUndoOrRedo(stagedOps);
+
+    if (forceFullSnapshot) {
       clearTabStagedOps(tabId);
       const bytes = await exportCurrentRswbOrXlsxBytes(tabId);
       if (seq < (tabSnapshotSeq.get(tabId) || 0)) {
+        tabNeedsFullRecoverySnapshot.add(tabId);
         return { staleIgnored: true };
       }
       const res = await uploadRecoveryBytes(tabId, bytes, seq, versionAtExport);
       if (!res?.staleIgnored) {
-        targetBackend.resetRecoveryJournal?.();
+        if ((tabEditSeq.get(tabId) || 0) === editSeqAtExport) {
+          tabNeedsFullRecoverySnapshot.delete(tabId);
+          targetBackend.resetRecoveryJournal?.();
+        }
+      } else {
+        tabNeedsFullRecoverySnapshot.add(tabId);
       }
       return res;
     }
 
-    const stagedOps = getTabStagedOps(tabId);
-    if (drained.ops.length > 0) {
-      stagedOps.push(...drained.ops);
-    }
     if (stagedOps.length === 0) {
       return { ok: true, staleIgnored: false, emptyIgnored: true };
     }
@@ -2182,7 +2499,14 @@ async function bootstrap() {
       throw err;
     });
 
-    const entry = { tabId, seq, versionAtExport, controller: null, promise: uploadPromise };
+    const entry = {
+      tabId,
+      seq,
+      versionAtExport,
+      editSeqAtExport,
+      controller: null,
+      promise: uploadPromise,
+    };
     inFlightRecoveryUpload = entry;
     try {
       return await uploadPromise;
@@ -2270,33 +2594,42 @@ async function bootstrap() {
   }
 
   async function flushActiveTabRecoveryIfChanged(targetTabId) {
-    if (!isNativeDesktopHost || targetTabId === null) return false;
+    if (!isNativeDesktopHost || targetTabId === null || !getBackendForTab(targetTabId)) {
+      return false;
+    }
     snapshotTabUnsupportedReport(targetTabId);
-    if (targetTabId === activeTabId) {
+    if (targetTabId === mountedTabId || targetTabId === selectedTabId) {
       cancelScheduledAutosave();
     }
     if (inFlightRecoveryUpload && inFlightRecoveryUpload.tabId === targetTabId) {
       const sameVersion =
         inFlightRecoveryUpload.versionAtExport !== null &&
-        inFlightRecoveryUpload.versionAtExport === currentContentVersion(targetTabId);
+        inFlightRecoveryUpload.versionAtExport === currentContentVersion(targetTabId) &&
+        inFlightRecoveryUpload.editSeqAtExport === (tabEditSeq.get(targetTabId) || 0);
       await settleInFlightRecoveryUpload({ tabId: targetTabId, abort: !sameVersion });
     }
     const tab = tabs.find((t) => t.tabId === targetTabId);
     const hasPendingStaged = (tabStagedJournalOps.get(targetTabId)?.length ?? 0) > 0;
-    if (!tab || (!tab.dirty && !hasPendingStaged) || (!hasUnsavedVersionChange(targetTabId) && !hasPendingStaged)) {
+    const isDirty = Boolean(tab?.dirty || isTabDirtyByEditSeq(targetTabId) || hasPendingStaged);
+    if (!tab || !isDirty || (!hasUnsavedVersionChange(targetTabId) && !hasPendingStaged)) {
       return false;
     }
     const versionAtExport = currentContentVersion(targetTabId);
+    const editSeqAtExport = tabEditSeq.get(targetTabId) || 0;
     const seq = nextTabSnapshotSeq(targetTabId);
     const res = await flushIncrementalOrSnapshotRecovery(targetTabId, seq, versionAtExport);
-    if (!res?.staleIgnored && versionAtExport !== null) {
-      advanceTabSavedContentVersion(targetTabId, versionAtExport);
+    if (!res?.staleIgnored) {
+      if (versionAtExport !== null) {
+        advanceTabSavedContentVersion(targetTabId, versionAtExport);
+      }
+      advanceTabFlushedRecoverySeq(targetTabId, editSeqAtExport);
     }
     return true;
   }
 
-  function applyLoadedTabPostState(tabId, journalOps) {
+  function applyLoadedTabPostState(tabId, journalOps, options = {}) {
     clearTabStagedOps(tabId);
+    tabNeedsFullRecoverySnapshot.delete(tabId);
     if (Array.isArray(journalOps) && journalOps.length > 0) {
       if (typeof el.replayRecoveryJournal === 'function') {
         el.replayRecoveryJournal(journalOps);
@@ -2308,8 +2641,17 @@ async function bootstrap() {
     }
     lastPersistentErrorPayload = null;
     if (typeof tabId === 'number') {
-      activeTabId = tabId;
-      loadedTabId = tabId;
+      selectedTabId = tabId;
+      if (pendingSwitchTargetTabId === null || pendingSwitchTargetTabId === tabId) {
+        desiredSelectedTabId = tabId;
+      }
+      mountedTabId = tabId;
+      hydratingTabId = null;
+      const tabInfo = tabs.find((t) => t.tabId === tabId);
+      const startsDirty = Boolean(options.startsDirty ?? tabInfo?.dirty);
+      tabEditSeq.set(tabId, startsDirty ? 1 : 0);
+      tabSavedEditSeq.set(tabId, 0);
+      tabFlushedRecoveryEditSeq.set(tabId, startsDirty && !options.needsInitialRecoverySeed ? 1 : 0);
       const ver = currentContentVersion(tabId);
       if (ver !== null) {
         tabSavedContentVersion.set(tabId, ver);
@@ -2317,6 +2659,7 @@ async function bootstrap() {
       snapshotTabUnsupportedReport(tabId);
       tabViewFlagsSnapshot.set(tabId, snapshotActiveViewFlags(tabId));
     }
+    syncGridHydrationLock();
     renderTabBar();
   }
 
@@ -2330,8 +2673,18 @@ async function bootstrap() {
         attachElementToBackend(session.backend, session.viewState);
       }
       lastPersistentErrorPayload = null;
-      activeTabId = nextTabId;
-      loadedTabId = nextTabId;
+      selectedTabId = nextTabId;
+      if (pendingSwitchTargetTabId === null || pendingSwitchTargetTabId === nextTabId) {
+        desiredSelectedTabId = nextTabId;
+      }
+      mountedTabId = nextTabId;
+      hydratingTabId = null;
+      if (!tabEditSeq.has(nextTabId)) {
+        const startsDirty = Boolean(tabs.find((t) => t.tabId === nextTabId)?.dirty);
+        tabEditSeq.set(nextTabId, startsDirty ? 1 : 0);
+        tabSavedEditSeq.set(nextTabId, 0);
+        tabFlushedRecoveryEditSeq.set(nextTabId, startsDirty ? 1 : 0);
+      }
       if (!tabSavedContentVersion.has(nextTabId)) {
         const ver = currentContentVersion(nextTabId);
         if (ver !== null) {
@@ -2341,10 +2694,41 @@ async function bootstrap() {
       if (!tabViewFlagsSnapshot.has(nextTabId)) {
         tabViewFlagsSnapshot.set(nextTabId, snapshotActiveViewFlags(nextTabId));
       }
+      syncGridHydrationLock();
       renderTabBar();
+      focusMountedSpreadsheetGrid();
       return true;
     } finally {
       suppressDirtyDepth = Math.max(0, suppressDirtyDepth - 1);
+    }
+  }
+
+  async function seedTemplateRecoveryCheckpoint(tabId) {
+    if (!isNativeDesktopHost || typeof tabId !== 'number') return;
+    const tab = tabs.find((t) => t.tabId === tabId);
+    if (tab) {
+      tab.dirty = true;
+      renderTabBar();
+    }
+    tabEditSeq.set(tabId, Math.max(1, tabEditSeq.get(tabId) || 0));
+    tabSavedEditSeq.set(tabId, 0);
+    try {
+      const editSeqAtSeed = tabEditSeq.get(tabId) || 1;
+      const ver = currentContentVersion(tabId);
+      const seq = nextTabSnapshotSeq(tabId);
+      const seedBytes = await exportCurrentRswbOrXlsxBytes(tabId);
+      const res = await uploadRecoveryBytes(tabId, seedBytes, seq, ver);
+      if (!res?.staleIgnored) {
+        if (ver !== null) {
+          advanceTabSavedContentVersion(tabId, ver);
+        }
+        advanceTabFlushedRecoverySeq(tabId, editSeqAtSeed);
+        if ((tabEditSeq.get(tabId) || 1) === editSeqAtSeed) {
+          getBackendForTab(tabId)?.resetRecoveryJournal?.();
+        }
+      }
+    } catch (err) {
+      console.warn('[desktop-bridge] immediate template recovery seed failed', err);
     }
   }
 
@@ -2353,16 +2737,12 @@ async function bootstrap() {
     if (typeof nextTabId !== 'number' || !canManagePerTabWasmSessions()) return false;
     const freshBackend = await createDesktopWasmBackend(currentLocale);
     if (!freshBackend) return false;
-    const prevSameTab = tabSessions.get(nextTabId);
-    tabSessions.set(nextTabId, {
-      tabId: nextTabId,
-      backend: freshBackend,
-      viewState: null,
-    });
+    const isTemplate = Boolean(templateId && templateId !== 'blank');
+    const prevSameTab = registerTabSession(nextTabId, freshBackend, null);
     suppressDirtyDepth += 1;
     try {
       let targetCell = null;
-      if (templateId && templateId !== 'blank' && typeof applyWorkbookTemplate === 'function') {
+      if (isTemplate && typeof applyWorkbookTemplate === 'function') {
         applyWorkbookTemplate(freshBackend, templateId, currentLocale);
         targetCell = freshBackend.getOverlayState?.()?.selection?.activeCell ?? null;
       }
@@ -2370,17 +2750,23 @@ async function bootstrap() {
       if (targetCell && (targetCell.row !== 0 || targetCell.col !== 0)) {
         el?.inputController?.selectCell?.(targetCell.row, targetCell.col);
       }
-      applyLoadedTabPostState(nextTabId, null);
+      applyLoadedTabPostState(nextTabId, null, {
+        startsDirty: isTemplate,
+        needsInitialRecoverySeed: isTemplate,
+      });
     } finally {
       suppressDirtyDepth = Math.max(0, suppressDirtyDepth - 1);
     }
     if (prevSameTab?.backend && prevSameTab.backend !== freshBackend) {
       disposeBackendInstanceSafely(prevSameTab.backend);
     }
+    if (isTemplate) {
+      await seedTemplateRecoveryCheckpoint(nextTabId);
+    }
     startScreenOverlayOpen = false;
     syncWorkspaceChromeState();
     pruneOrphanedTabSessions();
-    el?.focus?.();
+    focusMountedSpreadsheetGrid();
     return true;
   }
 
@@ -2388,11 +2774,11 @@ async function bootstrap() {
     if (
       activeSaveWarningCancel &&
       typeof tabId === 'number' &&
-      (tabId !== activeTabId || (loadedTabId !== null && tabId !== loadedTabId))
+      (tabId !== selectedTabId || (mountedTabId !== null && tabId !== mountedTabId))
     ) {
       activeSaveWarningCancel();
     }
-    const prevLoadedId = loadedTabId !== null ? loadedTabId : activeTabId;
+    const prevLoadedId = mountedTabId;
     if (prevLoadedId !== null && typeof tabId === 'number' && tabId !== prevLoadedId) {
       saveActiveTabViewState(prevLoadedId);
     }
@@ -2433,7 +2819,8 @@ async function bootstrap() {
     if (
       isNativeDesktopHost &&
       lanSharedSession &&
-      activeTabId === lanSharedSession.tabId &&
+      mountedTabId === lanSharedSession.tabId &&
+      selectedTabId === lanSharedSession.tabId &&
       !activeCollabClient &&
       lanSharedSession.localWsUrl &&
       lanSharedSession.roomId &&
@@ -2495,17 +2882,12 @@ async function bootstrap() {
             el.endLoadingIndicator?.(false);
           }
         }
-        if (expectedGen !== tabLoadGeneration) {
+        if (expectedGen !== tabLoadGeneration || isStaleHostTabDelivery(tabId)) {
           targetBackend.dispose?.();
           disposedTabEngineCount += 1;
           return;
         }
-        const prevSameTab = tabSessions.get(tabId);
-        tabSessions.set(tabId, {
-          tabId,
-          backend: targetBackend,
-          viewState: null,
-        });
+        const prevSameTab = registerTabSession(tabId, targetBackend, null);
         suppressDirtyDepth += 1;
         try {
           attachElementToBackend(targetBackend, null);
@@ -2519,6 +2901,7 @@ async function bootstrap() {
         pruneOrphanedTabSessions();
         startScreenOverlayOpen = false;
         syncWorkspaceChromeState();
+        focusMountedSpreadsheetGrid();
         await reconnectLanIfActiveSharedTab();
         return;
       }
@@ -2527,7 +2910,7 @@ async function bootstrap() {
     suppressDirtyDepth += 1;
     try {
       await el.loadBytes(bytes, false);
-      if (expectedGen !== tabLoadGeneration) {
+      if (expectedGen !== tabLoadGeneration || isStaleHostTabDelivery(tabId)) {
         return;
       }
       applyLoadedTabPostState(tabId, journalOps);
@@ -2537,6 +2920,7 @@ async function bootstrap() {
 
     startScreenOverlayOpen = false;
     syncWorkspaceChromeState();
+    focusMountedSpreadsheetGrid();
     await reconnectLanIfActiveSharedTab();
   }
 
@@ -2610,17 +2994,12 @@ async function bootstrap() {
               el.endLoadingIndicator?.(false);
             }
           }
-          if (expectedGen !== tabLoadGeneration) {
+          if (expectedGen !== tabLoadGeneration || isStaleHostTabDelivery(tabId)) {
             targetBackend.dispose?.();
             disposedTabEngineCount += 1;
             return;
           }
-          const prevSameTab = tabSessions.get(tabId);
-          tabSessions.set(tabId, {
-            tabId,
-            backend: targetBackend,
-            viewState: null,
-          });
+          const prevSameTab = registerTabSession(tabId, targetBackend, null);
           suppressDirtyDepth += 1;
           try {
             attachElementToBackend(targetBackend, null);
@@ -2634,6 +3013,7 @@ async function bootstrap() {
           pruneOrphanedTabSessions();
           startScreenOverlayOpen = false;
           syncWorkspaceChromeState();
+          focusMountedSpreadsheetGrid();
           await reconnectLanIfActiveSharedTab();
           return;
         }
@@ -2648,7 +3028,7 @@ async function bootstrap() {
         } finally {
           releaseOnce();
         }
-        if (expectedGen !== tabLoadGeneration) {
+        if (expectedGen !== tabLoadGeneration || isStaleHostTabDelivery(tabId)) {
           return;
         }
         applyLoadedTabPostState(tabId, journalOps);
@@ -2658,6 +3038,7 @@ async function bootstrap() {
 
       startScreenOverlayOpen = false;
       syncWorkspaceChromeState();
+      focusMountedSpreadsheetGrid();
       await reconnectLanIfActiveSharedTab();
     } finally {
       releaseOnce();
@@ -2666,31 +3047,43 @@ async function bootstrap() {
 
   function loadWorkbookBytesIntoGrid(bytes, tabId, journalOps = null) {
     const gen = ++tabLoadGeneration;
-    return enqueueTabTransition(() =>
-      performLoadWorkbookBytesIntoGrid(bytes, tabId, gen, journalOps),
+    return trackTabHydration(
+      tabId,
+      enqueueTabTransition(() =>
+        performLoadWorkbookBytesIntoGrid(bytes, tabId, gen, journalOps),
+      ),
     );
   }
 
   function loadSharedBufferIntoGrid(sharedBuf, byteLength, releaseOnce, tabId, journalOps = null) {
     const gen = ++tabLoadGeneration;
-    return enqueueTabTransition(() =>
-      performLoadSharedBufferIntoGrid(sharedBuf, byteLength, releaseOnce, tabId, gen, journalOps),
+    return trackTabHydration(
+      tabId,
+      enqueueTabTransition(() =>
+        performLoadSharedBufferIntoGrid(sharedBuf, byteLength, releaseOnce, tabId, gen, journalOps),
+      ),
     );
   }
 
   function switchToTab(nextTabId) {
     if (dialogInFlight) return Promise.resolve();
     const switchGen = ++tabLoadGeneration;
+    hasExplicitSelectionAfterBoot = true;
+    pendingSwitchTargetTabId = nextTabId;
+    pendingSwitchGen = switchGen;
+    desiredSelectedTabId = nextTabId;
     return enqueueTabTransition(async () => {
-      if (dialogInFlight || switchGen !== tabLoadGeneration) return;
       try {
-        const prevTabId = activeTabId;
+        if (dialogInFlight || switchGen !== tabLoadGeneration) return;
+        const prevTabId = mountedTabId !== null ? mountedTabId : selectedTabId;
         if (
-          prevTabId === nextTabId &&
+          selectedTabId === nextTabId &&
+          mountedTabId === nextTabId &&
           typeof nextTabId === 'number' &&
           tabSessions.has(nextTabId) &&
           el.backend === tabSessions.get(nextTabId)?.backend
         ) {
+          focusMountedSpreadsheetGrid();
           return;
         }
         if (prevTabId !== null && prevTabId !== nextTabId) {
@@ -2700,6 +3093,9 @@ async function bootstrap() {
             await flushActiveTabRecoveryIfChanged(prevTabId);
             await settleInFlightRecoveryUpload({ tabId: prevTabId, abort: false });
           } catch (flushErr) {
+            if (switchGen === tabLoadGeneration) {
+              desiredSelectedTabId = selectedTabId;
+            }
             console.warn('[desktop-bridge] recovery flush failed on tab switch; aborting switch', flushErr);
             presentDesktopError(flushErr, l10n().errSaveRecovery);
             return;
@@ -2735,39 +3131,130 @@ async function bootstrap() {
           return;
         }
         if (res.delivery === 'inline-base64' && res.xlsxBase64) {
-          await performLoadWorkbookBytesIntoGrid(
-            base64ToUint8(res.xlsxBase64),
+          await trackTabHydration(
             res.activeTabId,
-            switchGen,
-            res.journalOps,
+            performLoadWorkbookBytesIntoGrid(
+              base64ToUint8(res.xlsxBase64),
+              res.activeTabId,
+              switchGen,
+              res.journalOps,
+            ),
           );
         }
       } catch (err) {
+        if (switchGen === tabLoadGeneration) {
+          desiredSelectedTabId = selectedTabId;
+        }
         presentDesktopError(err, l10n().errSwitchTab);
+      } finally {
+        if (pendingSwitchGen === switchGen) {
+          pendingSwitchTargetTabId = null;
+        }
       }
     });
   }
 
+  async function applyTabCloseDeliveryOutcome(
+    res,
+    targetTabId,
+    closeGen,
+    prevSelectedTabId,
+    closingMounted,
+    closingSelected,
+  ) {
+    if (res.delivery === 'already-loaded' && typeof res.activeTabId === 'number') {
+      if (!closingMounted && !closingSelected && res.activeTabId === prevSelectedTabId) {
+        // Closed a background tab: keep active screen/scroll/edit 100% undisturbed (`0 ms`)!
+        disposeTabSession(targetTabId);
+      } else {
+        activateLiveTabSession(res.activeTabId);
+        disposeTabSession(targetTabId);
+        await reconnectLanIfActiveSharedTab();
+      }
+      pruneOrphanedTabSessions();
+      return;
+    }
+
+    if (res.delivery === 'no-tabs' || tabs.length === 0) {
+      selectedTabId = null;
+      desiredSelectedTabId = null;
+      mountedTabId = null;
+      hydratingTabId = null;
+      startScreenOverlayOpen = false;
+      const placeholder = createPlaceholderBackend(currentLocale);
+      if (placeholder) {
+        attachElementToBackend(placeholder, null);
+      } else if (el) {
+        el.backend = null;
+      }
+      disposeTabSession(targetTabId);
+      pruneOrphanedTabSessions();
+      syncGridHydrationLock();
+      syncWorkspaceChromeState();
+      document.getElementById('rs-template-card-blank')?.focus?.();
+      return;
+    }
+
+    if (res.delivery === 'client-blank' && typeof res.activeTabId === 'number') {
+      await attachFreshBlankTabSession(res.activeTabId);
+      disposeTabSession(targetTabId);
+      pruneOrphanedTabSessions();
+      return;
+    }
+
+    if (res.delivery === 'inline-base64' && res.xlsxBase64) {
+      await trackTabHydration(
+        res.activeTabId,
+        performLoadWorkbookBytesIntoGrid(
+          base64ToUint8(res.xlsxBase64),
+          res.activeTabId,
+          closeGen,
+          res.journalOps,
+        ),
+      );
+    }
+    disposeTabSession(targetTabId);
+    pruneOrphanedTabSessions();
+  }
+
   async function closeTab(targetTabId) {
     if (dialogInFlight) return;
+    if (targetTabId === mountedTabId && !tryCommitMountedGridEdit()) {
+      return;
+    }
     const tab = tabs.find((t) => t.tabId === targetTabId);
-    if (tab && tab.dirty) {
+    const tabIsDirty = Boolean(tab && (tab.dirty || isTabDirtyByEditSeq(targetTabId)));
+    if (tab && tabIsDirty) {
       const ok = window.confirm(l10n().confirmCloseTab(tab.title));
-      if (!ok) return;
+      if (!ok) {
+        focusMountedSpreadsheetGrid();
+        return;
+      }
     }
     const closeGen = ++tabLoadGeneration;
+    hasExplicitSelectionAfterBoot = true;
+    closingTabsInFlight.add(targetTabId);
+    pendingSwitchTargetTabId = null;
+    pendingSwitchGen = closeGen;
     return enqueueTabTransition(async () => {
-      if (dialogInFlight) return;
+      if (dialogInFlight) {
+        closingTabsInFlight.delete(targetTabId);
+        return;
+      }
       try {
-        const prevActiveTabId = activeTabId;
-        const closingActive = targetTabId === prevActiveTabId;
-        if (closingActive) {
+        const prevSelectedTabId = selectedTabId;
+        const closingSelected = targetTabId === prevSelectedTabId;
+        const closingMounted = targetTabId === mountedTabId;
+        if (closingSelected || closingMounted) {
           cancelScheduledAutosave();
         }
         clearTabStagedOps(targetTabId);
+        tabNeedsFullRecoverySnapshot.delete(targetTabId);
         await settleInFlightRecoveryUpload({ tabId: targetTabId, abort: true });
-        if (closingActive && loadedTabId === targetTabId) {
-          loadedTabId = null;
+        if (closingMounted) {
+          // Immediately sever closed tab C's backend from `<r-spreadsheet>` BEFORE awaiting IPC
+          // so `Ctrl+S` during Tab B hydration can NEVER export closed Tab C's grid bytes!
+          unmountGridTabImmediate(targetTabId);
         }
         const closingLanSharedTab =
           Boolean(lanSharedSession && lanSharedSession.tabId === targetTabId);
@@ -2776,130 +3263,109 @@ async function bootstrap() {
           await disconnectLocalCollabClient();
         }
         const loadedTabIds = [...tabSessions.keys()].filter((id) => id !== targetTabId);
-        const closeParams = {
-          tabId: targetTabId,
-          discardRecovery: true,
-        };
-        if (loadedTabIds.length > 0) {
-          closeParams.loadedTabIds = loadedTabIds;
-        }
-        if (canManagePerTabWasmSessions()) {
-          closeParams.clientCreatesBlankSession = true;
-        }
+        const closeParams = { tabId: targetTabId, discardRecovery: true };
+        if (loadedTabIds.length > 0) closeParams.loadedTabIds = loadedTabIds;
+        if (canManagePerTabWasmSessions()) closeParams.clientCreatesBlankSession = true;
+
         const res = await callHostRpc('tab.close', closeParams);
-        if (closingLanSharedTab) {
-          updateLanUi({ active: false });
-        }
+        if (closingLanSharedTab) updateLanUi({ active: false });
         syncTabStateFromResult(res, true);
-
-        if (res.delivery === 'already-loaded' && typeof res.activeTabId === 'number') {
-          if (!closingActive && res.activeTabId === prevActiveTabId) {
-            // Closed a background tab: keep active screen/scroll/edit 100% undisturbed (`0 ms`)!
-            disposeTabSession(targetTabId);
-          } else {
-            activateLiveTabSession(res.activeTabId);
-            disposeTabSession(targetTabId);
-            await reconnectLanIfActiveSharedTab();
-          }
-          pruneOrphanedTabSessions();
-          return;
-        }
-
-        if (res.delivery === 'no-tabs' || tabs.length === 0) {
-          activeTabId = null;
-          loadedTabId = null;
-          startScreenOverlayOpen = false;
-          const placeholder = createPlaceholderBackend(currentLocale);
-          if (placeholder) {
-            attachElementToBackend(placeholder, null);
-          } else if (el) {
-            el.backend = null;
-          }
-          disposeTabSession(targetTabId);
-          pruneOrphanedTabSessions();
-          syncWorkspaceChromeState();
-          document.getElementById('rs-template-card-blank')?.focus?.();
-          return;
-        }
-
-        if (res.delivery === 'client-blank' && typeof res.activeTabId === 'number') {
-          await attachFreshBlankTabSession(res.activeTabId);
-          disposeTabSession(targetTabId);
-          pruneOrphanedTabSessions();
-          return;
-        }
-
-        if (res.delivery === 'inline-base64' && res.xlsxBase64) {
-          await performLoadWorkbookBytesIntoGrid(
-            base64ToUint8(res.xlsxBase64),
-            res.activeTabId,
-            closeGen,
-            res.journalOps,
-          );
-        }
-        disposeTabSession(targetTabId);
-        pruneOrphanedTabSessions();
+        await applyTabCloseDeliveryOutcome(
+          res,
+          targetTabId,
+          closeGen,
+          prevSelectedTabId,
+          closingMounted,
+          closingSelected,
+        );
       } catch (err) {
         presentDesktopError(err, l10n().errCloseTab);
+      } finally {
+        closingTabsInFlight.delete(targetTabId);
       }
     });
   }
 
-  function syncTabStateFromResult(res, skipPrune = false) {
+  function syncTabStateFromResult(res, skipPrune = false, isInitialBoot = false) {
     if (!res || typeof res !== 'object') return;
-    const prevActive = activeTabId;
+    if (!isInitialBoot) {
+      hasExplicitSelectionAfterBoot = true;
+    }
+    const prevSelected = selectedTabId;
     if (Array.isArray(res.recentFiles)) {
       recentFiles = res.recentFiles;
       renderRecentFilesList();
     }
     if (Array.isArray(res.tabs)) {
+      for (const nextTab of res.tabs) {
+        if (typeof nextTab?.tabId === 'number' && isTabDirtyByEditSeq(nextTab.tabId)) {
+          nextTab.dirty = true;
+        }
+      }
       tabs = res.tabs;
     }
     if (res.activeTabId === null || tabs.length === 0) {
-      activeTabId = null;
+      selectedTabId = null;
     } else if (typeof res.activeTabId === 'number') {
-      activeTabId = res.activeTabId;
+      selectedTabId = res.activeTabId;
     } else if (res.tab && typeof res.tab.tabId === 'number') {
-      activeTabId = res.tab.tabId;
+      selectedTabId = res.tab.tabId;
     }
-    if (activeSaveWarningCancel && activeTabId !== prevActive) {
+    if (pendingSwitchTargetTabId === null || selectedTabId === pendingSwitchTargetTabId) {
+      desiredSelectedTabId = selectedTabId;
+    }
+    if (activeSaveWarningCancel && selectedTabId !== prevSelected) {
       activeSaveWarningCancel();
     }
     if (!skipPrune) {
       pruneOrphanedTabSessions();
     }
+    syncGridHydrationLock();
     renderTabBar();
     syncWorkspaceChromeState();
   }
 
-  function scheduleCrashRecoveryAutosave() {
-    if (!isNativeDesktopHost || activeTabId === null) return;
+  function scheduleCrashRecoveryAutosave(targetTabId = mountedTabId) {
+    if (!isNativeDesktopHost || typeof targetTabId !== 'number') return;
     cancelScheduledAutosave();
-    const scheduledTabId = activeTabId;
-    const delayMs = canUseIncrementalJournal()
+    const scheduledTabId = targetTabId;
+    const delayMs = canUseIncrementalJournal(scheduledTabId)
       ? 600
       : Math.min(10000, Math.max(1800, Math.round(lastExportMs * 25)));
     autosaveTimer = setTimeout(() => {
       autosaveTimer = null;
       const runCheckpoint = async () => {
         autosaveIdleId = null;
-        if (activeTabId !== scheduledTabId || closeInFlight || dialogInFlight) return;
+        if (closeInFlight || dialogInFlight || !tabs.some((t) => t.tabId === scheduledTabId)) {
+          return;
+        }
+        if (savingTabsInFlight.has(scheduledTabId)) {
+          scheduleCrashRecoveryAutosave(scheduledTabId);
+          return;
+        }
+        if (!getBackendForTab(scheduledTabId)) return;
         const pendingStagedLen = tabStagedJournalOps.get(scheduledTabId)?.length ?? 0;
         if (!hasUnsavedVersionChange(scheduledTabId) && pendingStagedLen === 0) {
           return;
         }
         try {
           const versionAtExport = currentContentVersion(scheduledTabId);
+          const editSeqAtExport = tabEditSeq.get(scheduledTabId) || 0;
           const seq = nextTabSnapshotSeq(scheduledTabId);
           if (!canUseIncrementalJournal(scheduledTabId)) {
             const bytes = await exportCurrentXlsxBytes(scheduledTabId);
-            if (activeTabId !== scheduledTabId || closeInFlight || dialogInFlight) return;
+            if (closeInFlight || dialogInFlight || !tabs.some((t) => t.tabId === scheduledTabId)) {
+              return;
+            }
             if (seq < (tabSnapshotSeq.get(scheduledTabId) || 0)) return;
             if (!hasUnsavedVersionChange(scheduledTabId)) return;
             const res = await uploadRecoveryBytes(scheduledTabId, bytes, seq, versionAtExport);
             consecutiveAutosaveFailures = 0;
-            if (!res?.staleIgnored && versionAtExport !== null) {
-              advanceTabSavedContentVersion(scheduledTabId, versionAtExport);
+            if (!res?.staleIgnored) {
+              if (versionAtExport !== null) {
+                advanceTabSavedContentVersion(scheduledTabId, versionAtExport);
+              }
+              advanceTabFlushedRecoverySeq(scheduledTabId, editSeqAtExport);
             }
             return;
           }
@@ -2909,11 +3375,19 @@ async function bootstrap() {
             versionAtExport,
           );
           consecutiveAutosaveFailures = 0;
-          if (!res?.staleIgnored && versionAtExport !== null) {
-            advanceTabSavedContentVersion(scheduledTabId, versionAtExport);
+          if (!res?.staleIgnored) {
+            if (versionAtExport !== null) {
+              advanceTabSavedContentVersion(scheduledTabId, versionAtExport);
+            }
+            advanceTabFlushedRecoverySeq(scheduledTabId, editSeqAtExport);
           }
         } catch (err) {
-          if (err && (err.name === 'AbortError' || err.code === 'TAB_NOT_FOUND')) {
+          if (
+            err &&
+            (err.name === 'AbortError' ||
+              err.code === 'TAB_NOT_FOUND' ||
+              err.code === 'TAB_HYDRATING')
+          ) {
             return;
           }
           consecutiveAutosaveFailures += 1;
@@ -2936,12 +3410,64 @@ async function bootstrap() {
     }, delayMs);
   }
 
+  async function buildActiveClosePrepareParams(closingTabId, activeIsDirty) {
+    const snapshotSeq = closingTabId !== null ? nextTabSnapshotSeq(closingTabId) : null;
+    const prepParams = { tabId: closingTabId, dirty: activeIsDirty };
+    if (snapshotSeq !== null) {
+      prepParams.snapshotSeq = snapshotSeq;
+    }
+    const closingBackend = closingTabId !== null ? getBackendForTab(closingTabId) : null;
+    if (!activeIsDirty || closingTabId === null || !closingBackend) {
+      prepParams.xlsxBase64 = null;
+      return prepParams;
+    }
+    if (!canUseIncrementalJournal(closingTabId)) {
+      try {
+        prepParams.xlsxBase64 = await exportCurrentXlsxBase64(closingTabId);
+      } catch {
+        prepParams.xlsxBase64 = null;
+      }
+      return prepParams;
+    }
+
+    const drained = closingBackend.drainRecoveryJournal();
+    const opsToClose = getTabStagedOps(closingTabId).concat(drained.ops || []);
+    const forceFull =
+      !drained.complete ||
+      tabNeedsFullRecoverySnapshot.has(closingTabId) ||
+      opsIncludeUndoOrRedo(opsToClose);
+    clearTabStagedOps(closingTabId);
+
+    if (!forceFull) {
+      if (opsToClose.length > 0) {
+        prepParams.journalOps = opsToClose;
+        prepParams.activeSheetIndex =
+          typeof closingBackend.getActiveSheetIndex === 'function'
+            ? closingBackend.getActiveSheetIndex()
+            : 0;
+      }
+      return prepParams;
+    }
+
+    try {
+      Object.assign(
+        prepParams,
+        await exportRpcWorkbookPayloadParams(closingTabId, snapshotSeq || 1),
+      );
+      tabNeedsFullRecoverySnapshot.delete(closingTabId);
+    } catch {
+      prepParams.xlsxBase64 = null;
+    }
+    return prepParams;
+  }
+
   async function handleHostCloseRequested() {
     if (!isNativeDesktopHost || closeInFlight) return;
     closeInFlight = true;
     try {
+      tryCommitMountedGridEdit();
       const hadPendingUpload = inFlightRecoveryUpload !== null;
-      const closingTabId = activeTabId;
+      const closingTabId = mountedTabId !== null ? mountedTabId : selectedTabId;
       const activeStagedLen =
         typeof closingTabId === 'number' ? (tabStagedJournalOps.get(closingTabId)?.length ?? 0) : 0;
       const hadPendingDebounce =
@@ -2952,7 +3478,6 @@ async function bootstrap() {
       cancelScheduledAutosave();
       await settleInFlightRecoveryUpload({ abort: true });
 
-      // Flush any background dirty tab sessions before building the final close handshake.
       for (const otherTabId of [...tabSessions.keys()]) {
         if (otherTabId !== closingTabId) {
           await tryAsyncBestEffort(() => flushActiveTabRecoveryIfChanged(otherTabId));
@@ -2960,52 +3485,11 @@ async function bootstrap() {
       }
 
       const currentTab = tabs.find((t) => t.tabId === closingTabId);
-      const activeIsDirty = Boolean((currentTab && currentTab.dirty) || hadPendingDebounce);
-      const snapshotSeq = closingTabId !== null ? nextTabSnapshotSeq(closingTabId) : null;
-      const prepParams = {
-        tabId: closingTabId,
-        dirty: activeIsDirty,
-      };
-      if (snapshotSeq !== null) {
-        prepParams.snapshotSeq = snapshotSeq;
-      }
-
-      if (activeIsDirty && closingTabId !== null) {
-        const closingBackend = getBackendForTab(closingTabId);
-        if (canUseIncrementalJournal(closingTabId) && closingBackend) {
-          const drained = closingBackend.drainRecoveryJournal();
-          if (drained.complete) {
-            const opsToClose = getTabStagedOps(closingTabId).concat(drained.ops);
-            clearTabStagedOps(closingTabId);
-            if (opsToClose.length > 0) {
-              prepParams.journalOps = opsToClose;
-              prepParams.activeSheetIndex =
-                typeof closingBackend.getActiveSheetIndex === 'function'
-                  ? closingBackend.getActiveSheetIndex()
-                  : 0;
-            }
-          } else {
-            clearTabStagedOps(closingTabId);
-            try {
-              Object.assign(
-                prepParams,
-                await exportRpcWorkbookPayloadParams(closingTabId, snapshotSeq || 1),
-              );
-            } catch {
-              prepParams.xlsxBase64 = null;
-            }
-          }
-        } else {
-          try {
-            prepParams.xlsxBase64 = await exportCurrentXlsxBase64(closingTabId);
-          } catch {
-            prepParams.xlsxBase64 = null;
-          }
-        }
-      } else {
-        prepParams.xlsxBase64 = null;
-      }
-
+      const activeIsDirty = Boolean(
+        (currentTab && (currentTab.dirty || isTabDirtyByEditSeq(closingTabId))) ||
+          hadPendingDebounce,
+      );
+      const prepParams = await buildActiveClosePrepareParams(closingTabId, activeIsDirty);
       const prep = await callHostRpc('app.prepareClose', prepParams);
 
       if (prep?.canCloseImmediately) {
@@ -3015,7 +3499,7 @@ async function bootstrap() {
 
       const dirtyList = Array.isArray(prep?.dirtyTabs)
         ? prep.dirtyTabs
-        : tabs.filter((t) => t.dirty);
+        : tabs.filter((t) => t.dirty || isTabDirtyByEditSeq(t.tabId));
       const previewNames = dirtyList
         .slice(0, 3)
         .map((t) => `"${t.title}"`)
@@ -3029,9 +3513,12 @@ async function bootstrap() {
         confirm: Boolean(confirmed),
         discardRecovery: false,
       });
+      if (!confirmed) {
+        focusMountedSpreadsheetGrid();
+      }
     } catch {
       await tryAsyncBestEffort(async () => {
-        const anyDirty = tabs.some((t) => t.dirty);
+        const anyDirty = tabs.some((t) => t.dirty || isTabDirtyByEditSeq(t.tabId));
         const ok = !anyDirty || window.confirm(l10n().confirmCloseFallback);
         await callHostRpc('app.confirmClose', {
           confirm: Boolean(ok),
@@ -3043,49 +3530,76 @@ async function bootstrap() {
     }
   }
 
-  function markActiveTabDirty() {
-    if (isSuppressingDirty() || !isNativeDesktopHost || activeTabId === null) return;
-    const current = tabs.find((t) => t.tabId === activeTabId);
-    if (current && !current.dirty) {
-      current.dirty = true;
+  function recordTabMutationAndMarkDirty(ownerTabId, ownerBackend = null) {
+    if (isSuppressingDirty() || !isNativeDesktopHost || typeof ownerTabId !== 'number') return;
+    const ownerTab = tabs.find((t) => t.tabId === ownerTabId);
+    if (!ownerTab) return;
+    const nextEditSeq = (tabEditSeq.get(ownerTabId) || 0) + 1;
+    tabEditSeq.set(ownerTabId, nextEditSeq);
+
+    const backendRef = ownerBackend || getBackendForTab(ownerTabId);
+    const activeSheetIndex =
+      typeof backendRef?.getActiveSheetIndex === 'function'
+        ? backendRef.getActiveSheetIndex()
+        : 0;
+    if (!ownerTab.dirty) {
+      ownerTab.dirty = true;
       renderTabBar();
+      const markSeq = nextTabSnapshotSeq(ownerTabId);
       void callHostRpc('tab.markDirty', {
-        tabId: activeTabId,
+        tabId: ownerTabId,
         dirty: true,
-        activeSheetIndex: el.backend.getActiveSheetIndex(),
+        snapshotSeq: markSeq,
+        activeSheetIndex,
       }).catch(() => {});
     }
-    scheduleCrashRecoveryAutosave();
+    scheduleCrashRecoveryAutosave(ownerTabId);
   }
 
-  // Mark active tab dirty & schedule %LOCALAPPDATA%\RSpreadsheet\recovery checkpoint on user edits
-  el.addEventListener('rs-cell-change', (ev) => {
-    if (isSuppressingDirty() || !isNativeDesktopHost || activeTabId === null) return;
-    if (ev.detail?.kind === 'load') return;
-    if (
-      ev.detail?.kind === 'sheet' ||
-      ev.detail?.kind === 'undo' ||
-      ev.detail?.kind === 'redo' ||
-      ev.detail?.kind === 'remote-delta'
-    ) {
-      tabViewFlagsSnapshot.set(activeTabId, snapshotActiveViewFlags());
+  function handleTabBackendEdit(ownerTabId, ownerBackend, detail) {
+    if (isSuppressingDirty() || !isNativeDesktopHost || typeof ownerTabId !== 'number') return;
+    if (detail?.kind === 'load') return;
+    if (detail?.kind === 'undo' || detail?.kind === 'redo') {
+      tabNeedsFullRecoverySnapshot.add(ownerTabId);
     }
-    markActiveTabDirty();
+    if (
+      detail?.kind === 'sheet' ||
+      detail?.kind === 'undo' ||
+      detail?.kind === 'redo' ||
+      detail?.kind === 'remote-delta'
+    ) {
+      tabViewFlagsSnapshot.set(ownerTabId, snapshotActiveViewFlags(ownerTabId));
+    }
+    recordTabMutationAndMarkDirty(ownerTabId, ownerBackend);
+  }
+
+  // Fallback edit listener for single-element/mocked backends without direct `subscribeEdits`
+  el.addEventListener('rs-cell-change', (ev) => {
+    if (isSuppressingDirty() || !isNativeDesktopHost) return;
+    const directOwnerId = findOwnerTabIdForBackend(el?.backend);
+    if (directOwnerId !== null && tabSessions.get(directOwnerId)?.hasDirectEditSub) {
+      return;
+    }
+    const ownerTabId = directOwnerId ?? mountedTabId;
+    if (ownerTabId === null || el?.backend?.kind === 'standalone-light') return;
+    handleTabBackendEdit(ownerTabId, el?.backend, ev.detail);
   });
 
-  // Persisted sheet view flags (`showGridlines`, `showFormulas`) also mark the tab dirty & autosave
+  // Persisted sheet view flags (`showGridlines`, `showFormulas`) also mark the owning tab dirty & autosave
   el.addEventListener('rs-view-change', () => {
-    if (isSuppressingDirty() || !isNativeDesktopHost || activeTabId === null) return;
-    const nextSnap = snapshotActiveViewFlags();
-    const prevSnap = tabViewFlagsSnapshot.get(activeTabId);
+    if (isSuppressingDirty() || !isNativeDesktopHost) return;
+    const ownerTabId = findOwnerTabIdForBackend(el?.backend) ?? mountedTabId;
+    if (ownerTabId === null || el?.backend?.kind === 'standalone-light') return;
+    const nextSnap = snapshotActiveViewFlags(ownerTabId);
+    const prevSnap = tabViewFlagsSnapshot.get(ownerTabId);
     if (prevSnap === undefined || nextSnap === prevSnap) return;
-    tabViewFlagsSnapshot.set(activeTabId, nextSnap);
-    markActiveTabDirty();
+    tabViewFlagsSnapshot.set(ownerTabId, nextSnap);
+    recordTabMutationAndMarkDirty(ownerTabId, el?.backend);
   });
 
   /* --- File Operations --- */
 
-  async function applyInlineTemplateFallbackIfNeeded(templateId) {
+  async function applyInlineTemplateFallbackIfNeeded(templateId, targetTabId = mountedTabId) {
     if (templateId === 'blank' || typeof applyWorkbookTemplate !== 'function' || !el?.backend) {
       return;
     }
@@ -3095,13 +3609,16 @@ async function bootstrap() {
     } finally {
       suppressDirtyDepth = Math.max(0, suppressDirtyDepth - 1);
     }
+    if (typeof targetTabId === 'number') {
+      await seedTemplateRecoveryCheckpoint(targetTabId);
+    }
   }
 
   async function executeCreateFromTemplate(templateId, newGen) {
     if (dialogInFlight || newGen !== tabLoadGeneration) return;
-    if (activeTabId !== null) {
-      saveActiveTabViewState(activeTabId);
-      await flushActiveTabRecoveryIfChanged(activeTabId);
+    if (mountedTabId !== null) {
+      saveActiveTabViewState(mountedTabId);
+      await flushActiveTabRecoveryIfChanged(mountedTabId);
     }
     if (lanSharedSession && activeCollabClient) {
       await disconnectLocalCollabClient();
@@ -3121,6 +3638,14 @@ async function bootstrap() {
     }
     const res = await callHostRpc('tab.new', newParams);
     if (newGen !== tabLoadGeneration) return;
+    if (typeof res?.activeTabId === 'number') {
+      desiredSelectedTabId = res.activeTabId;
+      if (pendingSwitchGen === newGen) {
+        pendingSwitchTargetTabId = res.activeTabId;
+      }
+    } else if (pendingSwitchGen === newGen) {
+      pendingSwitchTargetTabId = null;
+    }
     startScreenOverlayOpen = false;
     syncTabStateFromResult(res);
     if (res.delivery === 'client-blank' && typeof res.activeTabId === 'number') {
@@ -3128,13 +3653,16 @@ async function bootstrap() {
       return;
     }
     if (res.delivery === 'inline-base64' && res.xlsxBase64) {
-      await performLoadWorkbookBytesIntoGrid(
-        base64ToUint8(res.xlsxBase64),
+      await trackTabHydration(
         res.activeTabId,
-        newGen,
-        res.journalOps,
+        performLoadWorkbookBytesIntoGrid(
+          base64ToUint8(res.xlsxBase64),
+          res.activeTabId,
+          newGen,
+          res.journalOps,
+        ),
       );
-      await applyInlineTemplateFallbackIfNeeded(templateId);
+      await applyInlineTemplateFallbackIfNeeded(templateId, res.activeTabId);
     }
   }
 
@@ -3142,15 +3670,24 @@ async function bootstrap() {
     if (dialogInFlight || templateCreationBusy) return;
     templateCreationBusy = true;
     const newGen = ++tabLoadGeneration;
+    hasExplicitSelectionAfterBoot = true;
+    pendingSwitchTargetTabId = -1;
+    pendingSwitchGen = newGen;
     try {
       await enqueueTabTransition(async () => {
         try {
           await executeCreateFromTemplate(templateId, newGen);
         } catch (err) {
+          if (newGen === tabLoadGeneration) {
+            desiredSelectedTabId = selectedTabId;
+          }
           presentDesktopError(err, l10n().errNewTab);
         }
       });
     } finally {
+      if (pendingSwitchGen === newGen) {
+        pendingSwitchTargetTabId = null;
+      }
       templateCreationBusy = false;
     }
   }
@@ -3200,24 +3737,99 @@ async function bootstrap() {
     dialogInFlight = true;
     syncAnimationsPaused();
     try {
+      await ensurePerTabWasmSupport();
       const res = await callHostRpc('file.openDialog', {}, 0);
-      if (!res.cancelled) {
+      if (!res?.cancelled) {
         startScreenOverlayOpen = false;
         syncTabStateFromResult(res);
+        if (res?.delivery === 'inline-base64' && res.xlsxBase64) {
+          await loadWorkbookBytesIntoGrid(
+            base64ToUint8(res.xlsxBase64),
+            res.activeTabId,
+            res.journalOps,
+          );
+        }
       }
     } catch (err) {
       presentDesktopError(err, l10n().errOpenFile);
     } finally {
       dialogInFlight = false;
       syncAnimationsPaused();
+      focusMountedSpreadsheetGrid();
     }
   }
 
-  async function handleSave(forceSaveAs = false, explicitTabId = null) {
-    if (!isNativeDesktopHost || dialogInFlight) return false;
-    const savingTabId = typeof explicitTabId === 'number' ? explicitTabId : activeTabId;
-    if (savingTabId === null || savingTabId !== activeTabId) return false;
-    if (loadedTabId !== null && loadedTabId !== savingTabId) return false;
+  function drainPreSaveJournalOps(savingTabId, savingBackend) {
+    if (!canUseIncrementalJournal(savingTabId) || !savingBackend) {
+      return null;
+    }
+    const drained = savingBackend.drainRecoveryJournal();
+    const ops = getTabStagedOps(savingTabId).concat(drained?.ops || []);
+    clearTabStagedOps(savingTabId);
+    return { complete: Boolean(drained?.complete), ops };
+  }
+
+  function restorePreSaveJournalOps(savingTabId, drainedState) {
+    if (!drainedState) return;
+    if (!drainedState.complete) {
+      tabNeedsFullRecoverySnapshot.add(savingTabId);
+    } else if (drainedState.ops.length > 0) {
+      tabStagedJournalOps.set(
+        savingTabId,
+        drainedState.ops.concat(getTabStagedOps(savingTabId)),
+      );
+    }
+  }
+
+  async function applyCompletedSaveState(
+    savingTabId,
+    savingBackend,
+    savingEditSeq,
+    versionAtExport,
+    hadUndoSnapshotFlag,
+    res,
+  ) {
+    tabSavedEditSeq.set(savingTabId, savingEditSeq);
+    advanceTabFlushedRecoverySeq(savingTabId, savingEditSeq);
+    if (versionAtExport !== null) {
+      advanceTabSavedContentVersion(savingTabId, versionAtExport);
+    }
+    el.clearUnsupportedContent?.();
+    tabUnsupportedReports.delete(savingTabId);
+
+    const currentEditSeq = tabEditSeq.get(savingTabId) || 0;
+    const concurrentEditsOccurred = currentEditSeq !== savingEditSeq;
+    if (!concurrentEditsOccurred) {
+      clearTabStagedOps(savingTabId);
+      savingBackend?.resetRecoveryJournal?.();
+      if (hadUndoSnapshotFlag) {
+        tabNeedsFullRecoverySnapshot.delete(savingTabId);
+      }
+      tabViewFlagsSnapshot.set(savingTabId, snapshotActiveViewFlags(savingTabId));
+    }
+    syncTabStateFromResult(res);
+    if (concurrentEditsOccurred) {
+      const liveTab = tabs.find((t) => t.tabId === savingTabId);
+      if (liveTab && !liveTab.dirty) {
+        liveTab.dirty = true;
+        renderTabBar();
+      }
+      await tryAsyncBestEffort(() =>
+        callHostRpc('tab.markDirty', {
+          tabId: savingTabId,
+          dirty: true,
+          snapshotSeq: nextTabSnapshotSeq(savingTabId),
+          activeSheetIndex:
+            typeof savingBackend?.getActiveSheetIndex === 'function'
+              ? savingBackend.getActiveSheetIndex()
+              : 0,
+        }),
+      );
+      scheduleCrashRecoveryAutosave(savingTabId);
+    }
+  }
+
+  async function confirmOverwriteUnsupportedIfNeeded(savingTabId, forceSaveAs) {
     const currentTab = tabs.find((t) => t.tabId === savingTabId);
     const liveReport = el.getUnsupportedContent?.();
     const unsupportedReport = mergeUnsupportedReports(
@@ -3228,46 +3840,83 @@ async function bootstrap() {
       !forceSaveAs &&
       Boolean(currentTab?.filePath) &&
       (currentTab?.formatBadge === 'XLSX' || /\.xls[xm]$/i.test(String(currentTab?.filePath || '')));
-
-    if (isOverwriteXlsx && unsupportedReport?.hasUnsupported) {
-      dialogInFlight = true;
-      syncAnimationsPaused();
-      let decision = 'cancel';
-      try {
-        decision = await promptDesktopSaveWarning(unsupportedReport);
-      } finally {
-        dialogInFlight = false;
-        syncAnimationsPaused();
-      }
-      if (
-        decision === 'cancel' ||
-        activeTabId !== savingTabId ||
-        (loadedTabId !== null && loadedTabId !== savingTabId)
-      ) {
-        return false;
-      }
-      if (decision === 'save-as') {
-        return handleSave(true, savingTabId);
-      }
+    if (!isOverwriteXlsx || !unsupportedReport?.hasUnsupported) {
+      return 'continue';
     }
+    dialogInFlight = true;
+    syncAnimationsPaused();
+    try {
+      return await promptDesktopSaveWarning(unsupportedReport);
+    } finally {
+      dialogInFlight = false;
+      syncAnimationsPaused();
+    }
+  }
 
-    if (activeTabId !== savingTabId || (loadedTabId !== null && loadedTabId !== savingTabId)) {
+  async function handleSave(forceSaveAs = false, explicitTabId = null) {
+    if (!isNativeDesktopHost || dialogInFlight) return false;
+    const savingTabId = typeof explicitTabId === 'number' ? explicitTabId : selectedTabId;
+    if (savingTabId === null || savingTabsInFlight.has(savingTabId)) return false;
+
+    const pendingHydration = activeHydrationByTab.get(savingTabId);
+    if (pendingHydration) {
+      await tryAsyncBestEffort(() => pendingHydration);
+    }
+    if (
+      selectedTabId !== savingTabId ||
+      mountedTabId !== savingTabId ||
+      !getBackendForTab(savingTabId) ||
+      !tryCommitMountedGridEdit()
+    ) {
       return false;
     }
 
-    dialogInFlight = true;
-    syncAnimationsPaused();
+    const decision = await confirmOverwriteUnsupportedIfNeeded(savingTabId, forceSaveAs);
+    if (decision === 'cancel' || selectedTabId !== savingTabId || mountedTabId !== savingTabId) {
+      focusMountedSpreadsheetGrid();
+      return false;
+    }
+    if (decision === 'save-as') {
+      return handleSave(true, savingTabId);
+    }
+    if (!getBackendForTab(savingTabId)) return false;
+
+    const currentTab = tabs.find((t) => t.tabId === savingTabId);
+    const opensSystemSaveDialog =
+      forceSaveAs ||
+      !currentTab?.filePath ||
+      Boolean(currentTab?.requiresSaveAs) ||
+      currentTab?.format === 'xls' ||
+      currentTab?.formatBadge === 'XLS';
+
+    savingTabsInFlight.add(savingTabId);
+    if (opensSystemSaveDialog) {
+      dialogInFlight = true;
+      syncAnimationsPaused();
+    }
     let didSave = false;
+    let drainedPreSave = null;
     try {
       cancelScheduledAutosave();
       await settleInFlightRecoveryUpload({ tabId: savingTabId, abort: true });
-      if (activeTabId !== savingTabId || (loadedTabId !== null && loadedTabId !== savingTabId)) {
+      if (
+        selectedTabId !== savingTabId ||
+        mountedTabId !== savingTabId ||
+        !getBackendForTab(savingTabId) ||
+        !tryCommitMountedGridEdit()
+      ) {
         return false;
       }
-      const versionAtExport = currentContentVersion();
+
+      const savingBackend = getBackendForTab(savingTabId);
+      const savingEditSeq = tabEditSeq.get(savingTabId) || 0;
+      const hadUndoSnapshotFlag = tabNeedsFullRecoverySnapshot.has(savingTabId);
+      const versionAtExport = currentContentVersion(savingTabId);
       const snapshotSeq = nextTabSnapshotSeq(savingTabId);
+      drainedPreSave = drainPreSaveJournalOps(savingTabId, savingBackend);
+
       const payloadParams = await exportRpcWorkbookPayloadParams(savingTabId, snapshotSeq);
-      if (activeTabId !== savingTabId || (loadedTabId !== null && loadedTabId !== savingTabId)) {
+      if (!tabs.some((t) => t.tabId === savingTabId)) {
         return false;
       }
       const method = forceSaveAs ? 'file.saveAs' : 'file.save';
@@ -3277,49 +3926,73 @@ async function bootstrap() {
       const res = await callHostRpc(method, params, 0);
       if (res && res.saved) {
         didSave = true;
-        clearTabStagedOps(savingTabId);
-        getBackendForTab(savingTabId)?.resetRecoveryJournal?.();
-        el.clearUnsupportedContent?.();
-        tabUnsupportedReports.delete(savingTabId);
-        tabViewFlagsSnapshot.set(savingTabId, snapshotActiveViewFlags(savingTabId));
-        if (versionAtExport !== null) {
-          advanceTabSavedContentVersion(savingTabId, versionAtExport);
-        }
-        syncTabStateFromResult(res);
+        drainedPreSave = null;
+        await applyCompletedSaveState(
+          savingTabId,
+          savingBackend,
+          savingEditSeq,
+          versionAtExport,
+          hadUndoSnapshotFlag,
+          res,
+        );
         showToast(l10n().savedToast(res.tab?.title || l10n().defaultWorkbookName), 'success');
+      } else {
+        restorePreSaveJournalOps(savingTabId, drainedPreSave);
+        drainedPreSave = null;
       }
     } catch (err) {
+      restorePreSaveJournalOps(savingTabId, drainedPreSave);
       presentDesktopError(err, l10n().errSaveFile);
     } finally {
-      dialogInFlight = false;
-      syncAnimationsPaused();
+      savingTabsInFlight.delete(savingTabId);
+      if (opensSystemSaveDialog) {
+        dialogInFlight = false;
+        syncAnimationsPaused();
+      }
+      focusMountedSpreadsheetGrid();
     }
     return didSave;
   }
 
   window.__rsSaveActiveTabAsPath = async (destPath) => {
-    if (!isNativeDesktopHost || activeTabId === null || !destPath) return false;
-    const savingTabId = activeTabId;
+    if (!isNativeDesktopHost || selectedTabId === null || mountedTabId !== selectedTabId || !destPath) {
+      return false;
+    }
+    if (!tryCommitMountedGridEdit()) return false;
+    const savingTabId = mountedTabId;
     cancelScheduledAutosave();
     await settleInFlightRecoveryUpload({ tabId: savingTabId, abort: true });
-    const versionAtExport = currentContentVersion();
+    const savingBackend = getBackendForTab(savingTabId);
+    const savingEditSeq = tabEditSeq.get(savingTabId) || 0;
+    const hadUndoSnapshotFlag = tabNeedsFullRecoverySnapshot.has(savingTabId);
+    const versionAtExport = currentContentVersion(savingTabId);
     const snapshotSeq = nextTabSnapshotSeq(savingTabId);
-    const payloadParams = await exportRpcWorkbookPayloadParams(savingTabId, snapshotSeq);
-    const res = await callHostRpc(
-      'file.saveAs',
-      { tabId: savingTabId, path: destPath, ...payloadParams, snapshotSeq },
-      0,
-    );
-    if (res && res.saved) {
-      clearTabStagedOps(savingTabId);
-      getBackendForTab(savingTabId)?.resetRecoveryJournal?.();
-      if (versionAtExport !== null) {
-        advanceTabSavedContentVersion(savingTabId, versionAtExport);
+    let drainedPreSave = drainPreSaveJournalOps(savingTabId, savingBackend);
+    try {
+      const payloadParams = await exportRpcWorkbookPayloadParams(savingTabId, snapshotSeq);
+      const res = await callHostRpc(
+        'file.saveAs',
+        { tabId: savingTabId, path: destPath, ...payloadParams, snapshotSeq },
+        0,
+      );
+      if (res && res.saved) {
+        drainedPreSave = null;
+        await applyCompletedSaveState(
+          savingTabId,
+          savingBackend,
+          savingEditSeq,
+          versionAtExport,
+          hadUndoSnapshotFlag,
+          res,
+        );
+        return true;
       }
-      syncTabStateFromResult(res);
-      return true;
+      restorePreSaveJournalOps(savingTabId, drainedPreSave);
+      return false;
+    } catch (err) {
+      restorePreSaveJournalOps(savingTabId, drainedPreSave);
+      throw err;
     }
-    return false;
   };
 
   /* --- Vector Print Preview & Light-Paper PDF Export --- */
@@ -3357,7 +4030,7 @@ async function bootstrap() {
 
   function renderCurrentPrintHtml() {
     const setup = readPrintSetupControls();
-    const activeTab = tabs.find((t) => t.tabId === activeTabId);
+    const activeTab = tabs.find((t) => t.tabId === selectedTabId);
     const title = activeTab?.title || 'RSpreadsheet';
     return {
       setup,
@@ -3430,6 +4103,7 @@ async function bootstrap() {
     }
     inPrintMode = false;
     syncAnimationsPaused();
+    focusMountedSpreadsheetGrid();
   }
 
   window.addEventListener(
@@ -3487,7 +4161,7 @@ async function bootstrap() {
       // Allow 1 layout frame so WebView2 renders the Light-Paper vector table before PrintToPdf
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
       const res = await callHostRpc('print.exportPdf', {
-        tabId: activeTabId,
+        tabId: selectedTabId,
         setup,
       }, 0);
       if (res?.exported) {
@@ -3634,8 +4308,11 @@ async function bootstrap() {
 
   async function handleLanStart() {
     if (!isNativeDesktopHost || dialogInFlight) return;
-    const sharedTabId = activeTabId;
-    if (sharedTabId === null || (loadedTabId !== null && loadedTabId !== sharedTabId)) return;
+    const sharedTabId = selectedTabId;
+    if (sharedTabId === null || mountedTabId !== sharedTabId || !getBackendForTab(sharedTabId)) {
+      return;
+    }
+    if (!tryCommitMountedGridEdit()) return;
     const startBtn = document.getElementById('btn-lan-start');
     if (startBtn) startBtn.disabled = true;
     try {
@@ -3661,8 +4338,8 @@ async function bootstrap() {
         }
         if (
           decision === 'cancel' ||
-          activeTabId !== sharedTabId ||
-          (loadedTabId !== null && loadedTabId !== sharedTabId)
+          selectedTabId !== sharedTabId ||
+          mountedTabId !== sharedTabId
         ) {
           return;
         }
@@ -3670,8 +4347,8 @@ async function bootstrap() {
           const savedAs = await handleSave(true, sharedTabId);
           if (
             !savedAs ||
-            activeTabId !== sharedTabId ||
-            (loadedTabId !== null && loadedTabId !== sharedTabId)
+            selectedTabId !== sharedTabId ||
+            mountedTabId !== sharedTabId
           ) {
             return;
           }
@@ -3682,18 +4359,18 @@ async function bootstrap() {
         }
       }
 
-      if (activeTabId !== sharedTabId || (loadedTabId !== null && loadedTabId !== sharedTabId)) {
+      if (selectedTabId !== sharedTabId || mountedTabId !== sharedTabId) {
         return;
       }
 
       cancelScheduledAutosave();
       await settleInFlightRecoveryUpload({ tabId: sharedTabId, abort: true });
-      if (activeTabId !== sharedTabId || (loadedTabId !== null && loadedTabId !== sharedTabId)) {
+      if (selectedTabId !== sharedTabId || mountedTabId !== sharedTabId) {
         return;
       }
       const snapshotSeq = nextTabSnapshotSeq(sharedTabId);
       const payloadParams = await exportRpcWorkbookPayloadParams(sharedTabId, snapshotSeq);
-      if (activeTabId !== sharedTabId || (loadedTabId !== null && loadedTabId !== sharedTabId)) {
+      if (selectedTabId !== sharedTabId || mountedTabId !== sharedTabId) {
         return;
       }
       const lanParams = {
@@ -3753,7 +4430,7 @@ async function bootstrap() {
       syncTabStateFromResult(res);
       if (
         typeof prevLanTabId === 'number' &&
-        prevLanTabId !== activeTabId &&
+        prevLanTabId !== selectedTabId &&
         tabSessions.has(prevLanTabId)
       ) {
         // LAN session stopped while viewing another tab: drop the background tab's pre-stop
@@ -3815,21 +4492,22 @@ async function bootstrap() {
           break;
         case 'desktop-tab-bytes': {
           const fromAsyncOpen = msg.payload?.fromAsyncOpen === true;
-          if (msg.payload?.xlsxBase64) {
-            void loadWorkbookBytesIntoGrid(
-              base64ToUint8(msg.payload.xlsxBase64),
-              msg.payload.tabId,
-              msg.payload.journalOps,
-            )
-              .catch((err) => {
-                presentDesktopError(err, l10n().errOpenFile);
-              })
-              .finally(() => {
-                if (fromAsyncOpen) releaseHostLoadingIndicator(false);
-              });
-          } else if (fromAsyncOpen) {
-            releaseHostLoadingIndicator(false);
+          const incomingTabId = msg.payload?.tabId;
+          if (!msg.payload?.xlsxBase64 || isStaleHostTabDelivery(incomingTabId)) {
+            if (fromAsyncOpen) releaseHostLoadingIndicator(false);
+            break;
           }
+          void loadWorkbookBytesIntoGrid(
+            base64ToUint8(msg.payload.xlsxBase64),
+            incomingTabId,
+            msg.payload.journalOps,
+          )
+            .catch((err) => {
+              presentDesktopError(err, l10n().errOpenFile);
+            })
+            .finally(() => {
+              if (fromAsyncOpen) releaseHostLoadingIndicator(false);
+            });
           break;
         }
         case 'desktop-error': {
@@ -3866,7 +4544,7 @@ async function bootstrap() {
         }
       }
       const transferId = typeof meta?.transferId === 'string' ? meta.transferId : '';
-      const tabId = typeof meta?.tabId === 'number' ? meta.tabId : activeTabId;
+      const tabId = typeof meta?.tabId === 'number' ? meta.tabId : selectedTabId;
       const fromAsyncOpen = meta?.fromAsyncOpen === true;
       const journalOps = Array.isArray(meta?.journalOps) ? meta.journalOps : null;
       let sharedBuf = ev.getBuffer();
@@ -3889,7 +4567,7 @@ async function bootstrap() {
         }
       };
 
-      if (len <= 0) {
+      if (len <= 0 || isStaleHostTabDelivery(tabId)) {
         releaseOnce();
         if (fromAsyncOpen) releaseHostLoadingIndicator(false);
         return;
@@ -3952,7 +4630,7 @@ async function bootstrap() {
   });
   templateTriggerBtn?.addEventListener('click', () => {
     if (dialogInFlight) return;
-    if (tabs.length === 0 || activeTabId === null) {
+    if (tabs.length === 0 || selectedTabId === null) {
       document.getElementById('rs-template-card-blank')?.focus?.();
       return;
     }
@@ -3961,14 +4639,14 @@ async function bootstrap() {
     if (startScreenOverlayOpen) {
       document.getElementById('rs-template-card-blank')?.focus?.();
     } else {
-      el?.focus?.();
+      focusMountedSpreadsheetGrid();
     }
   });
   startBackBtn?.addEventListener('click', () => {
-    if (tabs.length > 0 && activeTabId !== null) {
+    if (tabs.length > 0 && selectedTabId !== null) {
       startScreenOverlayOpen = false;
       syncWorkspaceChromeState();
-      el?.focus?.();
+      focusMountedSpreadsheetGrid();
     }
   });
   templateGridEl?.addEventListener('keydown', (ev) => {
@@ -3999,13 +4677,31 @@ async function bootstrap() {
   document.getElementById('btn-save-as')?.addEventListener('click', () => void handleSave(true));
   document.getElementById('btn-print-pdf')?.addEventListener('click', () => openPrintDialog());
   document.getElementById('btn-share-lan')?.addEventListener('click', () => lanDialog?.showModal());
-  document.getElementById('btn-toggle-theme')?.addEventListener('click', () => {
+  document.getElementById('btn-toggle-theme')?.addEventListener('click', (ev) => {
     applyTheme(currentTheme === 'dark' ? 'light' : 'dark', true);
+    ev?.currentTarget?.blur?.();
+    focusMountedSpreadsheetGrid();
   });
   localeSelectEl?.addEventListener('change', (ev) => {
     const next = ev?.target?.value;
     if (next) applyLocale(next, true);
+    localeSelectEl?.blur?.();
+    focusMountedSpreadsheetGrid();
   });
+
+  for (const modalEl of [
+    lanDialog,
+    printDialog,
+    saveWarningDialog,
+    donateDialog,
+    document.getElementById('rs-join-lan-dialog'),
+  ]) {
+    modalEl?.addEventListener?.('close', () => {
+      queueMicrotask(() => {
+        focusMountedSpreadsheetGrid();
+      });
+    });
+  }
 
   document.getElementById('btn-lan-start')?.addEventListener('click', () => void handleLanStart());
   document.getElementById('btn-lan-stop')?.addEventListener('click', () => void handleLanStop());
@@ -4094,11 +4790,19 @@ async function bootstrap() {
     });
   }
 
+  let recoveryActionBusy = false;
+
   document.getElementById('btn-recovery-restore')?.addEventListener('click', async () => {
+    if (recoveryActionBusy) return;
     const first = recoverableSessions[0];
     if (!first) return;
+    const isConflict = Boolean(first.sourceChangedOnDisk || first.sourceMissingOnDisk);
+    recoveryActionBusy = true;
     try {
-      const res = await callHostRpc('recovery.restore', { tabId: first.tabId });
+      const res = await callHostRpc(
+        'recovery.restore',
+        isConflict ? { tabId: first.tabId, restoreAsNew: true } : { tabId: first.tabId },
+      );
       syncTabStateFromResult(res);
       if (res.delivery === 'inline-base64' && res.xlsxBase64) {
         await loadWorkbookBytesIntoGrid(
@@ -4107,20 +4811,40 @@ async function bootstrap() {
           res.journalOps,
         );
       }
-      recoverableSessions.shift();
+      recoverableSessions = recoverableSessions.filter((s) => s.tabId !== first.tabId);
       updateRecoveryBanner();
-      showToast(l10n().restoredToast(first.title), 'success');
+      showToast(
+        isConflict
+          ? l10n().conflictRestoredToast(first.title)
+          : l10n().restoredToast(first.title),
+        'success',
+      );
+      focusMountedSpreadsheetGrid();
     } catch (err) {
       presentDesktopError(err, l10n().errRestore);
+    } finally {
+      recoveryActionBusy = false;
     }
   });
 
   document.getElementById('btn-recovery-discard')?.addEventListener('click', async () => {
-    for (const s of recoverableSessions) {
-      await tryAsyncBestEffort(() => callHostRpc('recovery.discard', { tabId: s.tabId }));
+    if (recoveryActionBusy) return;
+    const first = recoverableSessions[0];
+    if (!first) return;
+    const isConflict = Boolean(first.sourceChangedOnDisk || first.sourceMissingOnDisk);
+    recoveryActionBusy = true;
+    try {
+      await tryAsyncBestEffort(() => callHostRpc('recovery.discard', { tabId: first.tabId }));
+      recoverableSessions = recoverableSessions.filter((s) => s.tabId !== first.tabId);
+      updateRecoveryBanner();
+      if (isConflict && !first.sourceMissingOnDisk && first.originalPath) {
+        await handleOpenRecentFile(first.originalPath);
+      } else {
+        focusMountedSpreadsheetGrid();
+      }
+    } finally {
+      recoveryActionBusy = false;
     }
-    recoverableSessions = [];
-    updateRecoveryBanner();
   });
 
   function updateRecoveryBanner() {
@@ -4129,8 +4853,33 @@ async function bootstrap() {
       recoveryBanner.hidden = true;
       return;
     }
+    const m = l10n();
     const first = recoverableSessions[0];
-    recoverySummary.textContent = l10n().recoverySummary(first.title, recoverableSessions.length);
+    const isConflict = Boolean(first.sourceChangedOnDisk || first.sourceMissingOnDisk);
+    const recoveryStrong = recoveryBanner.querySelector?.('strong');
+    if (recoveryStrong) {
+      recoveryStrong.textContent = isConflict ? m.recoveryConflictTitle : m.recoveryTitle;
+    }
+    if (recoveryBanner.dataset) {
+      recoveryBanner.dataset.conflict = isConflict ? 'true' : 'false';
+    }
+    if (isConflict) {
+      recoverySummary.textContent = m.recoveryConflictSummary(
+        first.title,
+        Boolean(first.sourceMissingOnDisk),
+      );
+      setElementText('btn-recovery-restore', m.recoveryConflictRestore);
+      setElementText(
+        'btn-recovery-discard',
+        first.sourceMissingOnDisk || !first.originalPath
+          ? m.recoveryConflictDiscardMissing
+          : m.recoveryConflictDiscardOpen,
+      );
+    } else {
+      recoverySummary.textContent = m.recoverySummary(first.title, recoverableSessions.length);
+      setElementText('btn-recovery-restore', m.recoveryRestore);
+      setElementText('btn-recovery-discard', m.recoveryDiscard);
+    }
     recoveryBanner.hidden = false;
   }
 
@@ -4218,7 +4967,7 @@ async function bootstrap() {
     const action = ev?.detail?.action;
     if (!action) return;
     ev.preventDefault?.();
-    if (dialogInFlight) return;
+    if (isAnyModalDialogOpen()) return;
     if (action === 'new-workbook') {
       void handleNewTab();
     } else if (action === 'open-templates') {
@@ -4228,13 +4977,13 @@ async function bootstrap() {
     } else if (action === 'open-file') {
       void handleOpenDialog();
     } else if (action === 'save-file') {
-      if (activeTabId !== null) void handleSave(false);
+      if (selectedTabId !== null) void handleSave(false);
     } else if (action === 'save-as') {
-      if (activeTabId !== null) void handleSave(true);
+      if (selectedTabId !== null) void handleSave(true);
     } else if (action === 'print') {
-      if (activeTabId !== null) openPrintDialog();
+      if (selectedTabId !== null) openPrintDialog();
     } else if (action === 'share-lan') {
-      if (activeTabId !== null) lanDialog?.showModal();
+      if (selectedTabId !== null) lanDialog?.showModal();
     } else if (action === 'about-donate') {
       openDonateDialog();
     }
@@ -4244,42 +4993,57 @@ async function bootstrap() {
   window.addEventListener('keydown', (ev) => {
     if (
       ev.key === 'Escape' &&
-      !dialogInFlight &&
+      !isAnyModalDialogOpen() &&
       startScreenOverlayOpen &&
       tabs.length > 0 &&
-      activeTabId !== null &&
+      selectedTabId !== null &&
       !document.documentElement.classList.contains('rs-print-mode')
     ) {
       ev.preventDefault();
       startScreenOverlayOpen = false;
       syncWorkspaceChromeState();
-      el?.focus?.();
+      focusMountedSpreadsheetGrid();
       return;
     }
     const ctrl = ev.ctrlKey || ev.metaKey;
-    if (!ctrl || dialogInFlight) return;
+    if (!ctrl) return;
     const key = ev.key.toLowerCase();
+    if (isAnyModalDialogOpen()) {
+      // Suppress global Desktop & Chromium browser accelerators while a modal <dialog> is open,
+      // while leaving standard text-input clipboard/selection shortcuts (Ctrl+A/C/V/X/Z) intact.
+      if (
+        key === 'o' ||
+        key === 's' ||
+        key === 'n' ||
+        key === 'p' ||
+        key === 'w' ||
+        ev.key === 'Tab'
+      ) {
+        ev.preventDefault();
+      }
+      return;
+    }
 
     if (key === 'o' && isNativeDesktopHost) {
       ev.preventDefault();
       void handleOpenDialog();
-    } else if (key === 's' && isNativeDesktopHost && activeTabId !== null) {
+    } else if (key === 's' && isNativeDesktopHost && selectedTabId !== null) {
       ev.preventDefault();
       void handleSave(ev.shiftKey);
     } else if (key === 'n' && isNativeDesktopHost) {
       ev.preventDefault();
       void handleNewTab();
-    } else if (key === 'p' && activeTabId !== null) {
+    } else if (key === 'p' && selectedTabId !== null) {
       ev.preventDefault();
       if (!printDialog?.open) {
         openPrintDialog();
       }
-    } else if (key === 'w' && isNativeDesktopHost && activeTabId !== null) {
+    } else if (key === 'w' && isNativeDesktopHost && selectedTabId !== null) {
       ev.preventDefault();
-      void closeTab(activeTabId);
+      void closeTab(selectedTabId);
     } else if (ev.key === 'Tab' && isNativeDesktopHost && tabs.length > 1) {
       ev.preventDefault();
-      const idx = tabs.findIndex((t) => t.tabId === activeTabId);
+      const idx = tabs.findIndex((t) => t.tabId === selectedTabId);
       const step = ev.shiftKey ? -1 : 1;
       const next = tabs[(idx + step + tabs.length) % tabs.length];
       if (next) {
@@ -4311,23 +5075,36 @@ async function bootstrap() {
       void callHostRpc('app.setLocale', { locale: currentLocale }, 0).catch(() => {});
     }
     applyTheme(envInfo.theme || 'light', false);
-    syncTabStateFromResult(envInfo);
-    if (tabs.length > 0 && typeof activeTabId === 'number' && !tabSessions.has(activeTabId)) {
+    syncTabStateFromResult(envInfo, false, true);
+    desiredSelectedTabId = selectedTabId;
+    if (tabs.length > 0 && typeof selectedTabId === 'number' && !tabSessions.has(selectedTabId)) {
       const initWasmBackend = await createDesktopWasmBackend(currentLocale);
       if (initWasmBackend) {
         el.backend = initWasmBackend;
-        tabSessions.set(activeTabId, {
-          tabId: activeTabId,
-          backend: initWasmBackend,
-          viewState: null,
-        });
-        loadedTabId = activeTabId;
-        const initVer = currentContentVersion(activeTabId);
+        registerTabSession(selectedTabId, initWasmBackend, null);
+        mountedTabId = selectedTabId;
+        const startsDirty = Boolean(tabs.find((t) => t.tabId === selectedTabId)?.dirty);
+        tabEditSeq.set(selectedTabId, startsDirty ? 1 : 0);
+        tabSavedEditSeq.set(selectedTabId, 0);
+        tabFlushedRecoveryEditSeq.set(selectedTabId, startsDirty ? 1 : 0);
+        const initVer = currentContentVersion(selectedTabId);
         if (initVer !== null) {
-          tabSavedContentVersion.set(activeTabId, initVer);
+          tabSavedContentVersion.set(selectedTabId, initVer);
         }
-        tabViewFlagsSnapshot.set(activeTabId, snapshotActiveViewFlags(activeTabId));
+        tabViewFlagsSnapshot.set(selectedTabId, snapshotActiveViewFlags(selectedTabId));
+      } else if (el?.backend && el.backend.kind !== 'standalone-light') {
+        mountedTabId = selectedTabId;
+        const startsDirty = Boolean(tabs.find((t) => t.tabId === selectedTabId)?.dirty);
+        tabEditSeq.set(selectedTabId, startsDirty ? 1 : 0);
+        tabSavedEditSeq.set(selectedTabId, 0);
+        tabFlushedRecoveryEditSeq.set(selectedTabId, startsDirty ? 1 : 0);
+        const initVer = currentContentVersion(selectedTabId);
+        if (initVer !== null) {
+          tabSavedContentVersion.set(selectedTabId, initVer);
+        }
+        tabViewFlagsSnapshot.set(selectedTabId, snapshotActiveViewFlags(selectedTabId));
       }
+      syncGridHydrationLock();
     }
     recoverableSessions = Array.isArray(envInfo.recoverableSessions)
       ? envInfo.recoverableSessions
@@ -4367,9 +5144,12 @@ async function bootstrap() {
     const colleagueWasmBackend = await createDesktopWasmBackend(currentLocale);
     if (colleagueWasmBackend) {
       el.backend = colleagueWasmBackend;
+      registerTabSession(1, colleagueWasmBackend, null);
     }
     tabs = [{ tabId: 1, title: l10n().lanRoomTitle(roomId), formatBadge: 'LAN', dirty: false }];
-    activeTabId = 1;
+    selectedTabId = 1;
+    mountedTabId = 1;
+    syncGridHydrationLock();
     startScreenOverlayOpen = false;
     renderTabBar();
     syncWorkspaceChromeState();

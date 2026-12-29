@@ -75,7 +75,10 @@ impl DocumentFormat {
         let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
         if ext.eq_ignore_ascii_case("xls") {
             Self::Xls
-        } else if ext.eq_ignore_ascii_case("csv") || ext.eq_ignore_ascii_case("tsv") {
+        } else if ext.eq_ignore_ascii_case("csv")
+            || ext.eq_ignore_ascii_case("tsv")
+            || ext.eq_ignore_ascii_case("txt")
+        {
             Self::Csv
         } else {
             Self::Xlsx
@@ -301,6 +304,14 @@ pub struct RecentFileEntry {
     pub last_opened_unix_ms: u64,
 }
 
+fn default_csv_delimiter() -> u8 {
+    b','
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
 /// Verified crash-recovery manifest stored alongside `<tab_id>.recovery.xlsx` / `<tab_id>.recovery.journal`
 /// in `%LOCALAPPDATA%\RSpreadsheet\recovery\`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -320,9 +331,19 @@ pub struct RecoveryManifest {
     #[serde(default)]
     pub source_mtime_ms: u64,
     #[serde(default)]
+    pub source_crc32: u32,
+    #[serde(default)]
     pub journal_byte_len: usize,
     #[serde(default)]
     pub journal_crc32: u32,
+    #[serde(default = "default_csv_delimiter")]
+    pub csv_delimiter: u8,
+    #[serde(default = "default_true_bool")]
+    pub csv_include_bom: bool,
+    #[serde(default)]
+    pub source_changed_on_disk: bool,
+    #[serde(default)]
+    pub source_missing_on_disk: bool,
 }
 
 /// Actionable user-facing errors returned by [`DocumentManager`].
@@ -429,8 +450,11 @@ pub struct PreparedFileOpen {
     active_sheet_index: usize,
     transfer_xlsx_bytes: Vec<u8>,
     source_byte_len: usize,
+    disk_source_byte_len: u64,
     source_mtime_ms: Option<u64>,
+    source_crc32: Option<u32>,
     csv_delimiter: u8,
+    csv_include_bom: bool,
 }
 
 impl fmt::Debug for PreparedFileOpen {
@@ -472,13 +496,17 @@ pub fn prepare_file_for_open(path: &Path) -> Result<PreparedFileOpen, DocumentEr
         path: abs_path.clone(),
         detail: e.to_string(),
     })?;
+    let disk_len = raw_bytes.len() as u64;
+    let disk_crc32 = crc32fast::hash(&raw_bytes);
     let title = abs_path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "Workbook.xlsx".to_string());
 
     let mut prepared = prepare_bytes_for_open(Some(abs_path), title, &raw_bytes)?;
+    prepared.disk_source_byte_len = disk_len;
     prepared.source_mtime_ms = source_mtime_ms;
+    prepared.source_crc32 = Some(disk_crc32);
     Ok(prepared)
 }
 
@@ -516,12 +544,17 @@ pub fn prepare_file_for_open_hydrated(path: &Path) -> Result<PreparedFileOpen, D
     }
 
     if detect_format_magic(&raw_bytes) != SpreadsheetFileFormat::Xlsx {
+        let disk_len = raw_bytes.len() as u64;
+        let disk_crc32 = crc32fast::hash(&raw_bytes);
         let mut prepared = prepare_bytes_for_open(Some(abs_path), title, &raw_bytes)?;
+        prepared.disk_source_byte_len = disk_len;
         prepared.source_mtime_ms = source_mtime_ms;
+        prepared.source_crc32 = Some(disk_crc32);
         return Ok(prepared);
     }
 
     let source_byte_len = raw_bytes.len();
+    let disk_crc32 = crc32fast::hash(&raw_bytes);
     let meta_info = inspect_xlsx_metadata(&raw_bytes).map_err(|e| match e {
         IoError::Zip(OpcError::DecompressionLimitExceeded { limit_bytes, .. }) => {
             DocumentError::DecompressionLimitExceeded {
@@ -581,8 +614,11 @@ pub fn prepare_file_for_open_hydrated(path: &Path) -> Result<PreparedFileOpen, D
         active_sheet_index: meta_info.active_sheet_index,
         transfer_xlsx_bytes: rswb_bytes,
         source_byte_len,
+        disk_source_byte_len: source_byte_len as u64,
         source_mtime_ms,
+        source_crc32: Some(disk_crc32),
         csv_delimiter: b',',
+        csv_include_bom: true,
     })
 }
 
@@ -615,6 +651,7 @@ fn prepare_bytes_for_open(
         active_sheet_index,
         transfer_xlsx_bytes,
         csv_delim,
+        csv_include_bom,
     ) = match detected {
         SpreadsheetFileFormat::Xlsx => {
             let meta = inspect_xlsx_metadata(raw_bytes).map_err(|e| match e {
@@ -636,6 +673,7 @@ fn prepare_bytes_for_open(
                 meta.active_sheet_index,
                 raw_bytes.to_vec(),
                 b',',
+                true,
             )
         }
         SpreadsheetFileFormat::Xls => {
@@ -657,17 +695,39 @@ fn prepare_bytes_for_open(
                 active_idx,
                 converted_xlsx,
                 b',',
+                true,
             )
         }
         SpreadsheetFileFormat::Csv => {
+            let had_bom = raw_bytes.starts_with(&[0xEF, 0xBB, 0xBF])
+                || raw_bytes.starts_with(&[0xFF, 0xFE])
+                || raw_bytes.starts_with(&[0xFE, 0xFF]);
+            let ext_lower = file_path
+                .as_deref()
+                .unwrap_or_else(|| Path::new(&title))
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
             let utf8_csv = normalize_csv_encoding_to_utf8(raw_bytes);
-            let delimiter = rspreadsheet_xlsx::detect_csv_delimiter(&utf8_csv);
+            let detected_delim = rspreadsheet_xlsx::detect_csv_delimiter(&utf8_csv);
+            let delimiter = if ext_lower == "tsv"
+                && detected_delim == b','
+                && !utf8_csv.contains(&b',')
+            {
+                b'\t'
+            } else {
+                detected_delim
+            };
+            let include_bom_on_save = had_bom || ext_lower == "csv" || ext_lower.is_empty();
+            let mut csv_opts = load_opts.clone();
+            csv_opts.csv_delimiter_override = Some(delimiter);
             let sheet_name = Path::new(&title)
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "Sheet1".to_string());
-            let mut wb = read_csv_streaming(&utf8_csv, &load_opts).map_err(|e| {
+            let mut wb = read_csv_streaming(&utf8_csv, &csv_opts).map_err(|e| {
                 DocumentError::Format {
                     detail: e.to_string(),
                 }
@@ -699,11 +759,13 @@ fn prepare_bytes_for_open(
                 active_idx,
                 xlsx_bytes,
                 delimiter,
+                include_bom_on_save,
             )
         }
     };
 
     let source_byte_len = transfer_xlsx_bytes.len();
+    let disk_crc32 = file_path.as_ref().map(|_| crc32fast::hash(raw_bytes));
     Ok(PreparedFileOpen {
         file_path,
         title,
@@ -714,8 +776,11 @@ fn prepare_bytes_for_open(
         active_sheet_index,
         transfer_xlsx_bytes,
         source_byte_len,
+        disk_source_byte_len: raw_bytes.len() as u64,
         source_mtime_ms: None,
+        source_crc32: disk_crc32,
         csv_delimiter: csv_delim,
+        csv_include_bom,
     })
 }
 
@@ -789,11 +854,19 @@ pub fn validate_persistent_app_dir(path: &Path) -> Result<PathBuf, DocumentError
 
     let abs_candidate = make_absolute_best_effort(path)?;
     let norm_candidate = normalize_path_for_compare(&abs_candidate);
+    let norm_canon_candidate = dunce::canonicalize(path)
+        .ok()
+        .map(|p| normalize_path_for_compare(&p));
 
-    // 1. Check against all OS & environment temporary roots (both raw and canonicalized for 8.3 short paths).
+    // 1. Check against all OS & environment temporary roots (both raw and canonicalized for 8.3 short paths / mapped drives).
     for temp_root in collect_forbidden_temp_roots() {
         let norm_temp = normalize_path_for_compare(&temp_root);
-        if !norm_temp.is_empty() && is_norm_equal_or_child(&norm_candidate, &norm_temp) {
+        if !norm_temp.is_empty()
+            && (is_norm_equal_or_child(&norm_candidate, &norm_temp)
+                || norm_canon_candidate
+                    .as_deref()
+                    .is_some_and(|c| is_norm_equal_or_child(c, &norm_temp)))
+        {
             return Err(DocumentError::ForbiddenTempDirectory {
                 path: abs_candidate,
                 reason: format!("nằm trong thư mục tạm hệ thống {:?}", temp_root),
@@ -867,42 +940,89 @@ fn collect_forbidden_temp_roots() -> Vec<PathBuf> {
 
 fn make_absolute_best_effort(path: &Path) -> Result<PathBuf, DocumentError> {
     // Walk up until an existing ancestor is found so we can resolve 8.3 short names (e.g. RUNNER~1)
-    // even before subdirectories are created!
+    // even before subdirectories are created! Skip SMB filesystem probing for UNC network shares
+    // (`\\server\share\...`) so unreachable/offline network paths normalize in 0 ms without blocking.
     let full = if path.is_absolute() {
         path.to_path_buf()
     } else {
-        env::current_dir()
-            .map_err(|e| DocumentError::Io {
-                path: path.to_path_buf(),
-                detail: e.to_string(),
-            })?
-            .join(path)
+        let raw_lossy = path.to_string_lossy();
+        let cleaned_raw = clean_windows_path_string(&raw_lossy);
+        if cleaned_raw.starts_with(r"\\")
+            || (cleaned_raw.len() >= 2
+                && cleaned_raw.as_bytes()[0].is_ascii_alphabetic()
+                && cleaned_raw.as_bytes()[1] == b':')
+        {
+            PathBuf::from(cleaned_raw)
+        } else {
+            env::current_dir()
+                .map_err(|e| DocumentError::Io {
+                    path: path.to_path_buf(),
+                    detail: e.to_string(),
+                })?
+                .join(path)
+        }
     };
 
-    let mut missing_tail: Vec<std::ffi::OsString> = Vec::new();
-    let mut cursor: &Path = &full;
-    loop {
-        if cursor.exists() {
-            if let Ok(canon_base) = dunce::canonicalize(cursor) {
-                let mut rebuilt = canon_base;
-                for part in missing_tail.into_iter().rev() {
-                    rebuilt.push(part);
+    let cleaned_full = clean_windows_path_string(&full.to_string_lossy());
+    let had_drive_letter = cleaned_full.len() >= 2
+        && cleaned_full.as_bytes()[0].is_ascii_alphabetic()
+        && cleaned_full.as_bytes()[1] == b':';
+    if !cleaned_full.starts_with(r"\\") {
+        let mut missing_tail: Vec<std::ffi::OsString> = Vec::new();
+        let mut cursor: &Path = &full;
+        loop {
+            if cursor.exists() {
+                if let Ok(canon_base) = dunce::canonicalize(cursor) {
+                    let mut rebuilt = canon_base;
+                    for part in missing_tail.into_iter().rev() {
+                        rebuilt.push(part);
+                    }
+                    let cleaned = clean_windows_path_string(&rebuilt.to_string_lossy());
+                    // Preserve mapped network drive letters (e.g. `Z:\...`) instead of letting
+                    // `GetFinalPathNameByHandleW` rewrite `Z:\` into raw UNC `\\192.168.x.y\share\...`.
+                    if !(had_drive_letter && cleaned.starts_with(r"\\")) {
+                        return Ok(if cleaned.is_empty() {
+                            rebuilt
+                        } else {
+                            PathBuf::from(cleaned)
+                        });
+                    }
                 }
-                return Ok(rebuilt);
+                break;
+            }
+            if let Some(name) = cursor.file_name() {
+                missing_tail.push(name.to_os_string());
+                if let Some(parent) = cursor.parent() {
+                    cursor = parent;
+                    continue;
+                }
             }
             break;
         }
-        if let Some(name) = cursor.file_name() {
-            missing_tail.push(name.to_os_string());
-            if let Some(parent) = cursor.parent() {
-                cursor = parent;
-                continue;
-            }
-        }
-        break;
     }
 
-    // Lexically normalize `.` and `..` when no ancestor could be canonicalized.
+    // Lexically normalize `.` and `..` when no local ancestor could be canonicalized (or for UNC paths).
+    if let Some(unc_tail) = cleaned_full.strip_prefix(r"\\") {
+        let parts: Vec<&str> = unc_tail
+            .split(['\\', '/'])
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect();
+        let mut norm_parts: Vec<&str> = Vec::with_capacity(parts.len());
+        for seg in parts {
+            if seg == ".." {
+                // Never pop `server` or `share` root components of a UNC share
+                if norm_parts.len() > 2 {
+                    norm_parts.pop();
+                }
+            } else {
+                norm_parts.push(seg);
+            }
+        }
+        if !norm_parts.is_empty() {
+            return Ok(PathBuf::from(format!(r"\\{}", norm_parts.join(r"\"))));
+        }
+    }
+
     let mut lexical = PathBuf::new();
     for comp in full.components() {
         match comp {
@@ -913,21 +1033,148 @@ fn make_absolute_best_effort(path: &Path) -> Result<PathBuf, DocumentError> {
             other => lexical.push(other.as_os_str()),
         }
     }
-    Ok(lexical)
+    let cleaned = clean_windows_path_string(&lexical.to_string_lossy());
+    Ok(if cleaned.is_empty() {
+        lexical
+    } else {
+        PathBuf::from(cleaned)
+    })
+}
+
+/// Normalizes a Windows local, verbatim (`\\?\...`, `\\?\UNC\...`), or UNC (`\\server\share\...`,
+/// `//server/share/...`) path string into canonical user-facing display form.
+#[inline]
+pub fn clean_display_path_str(raw: &str) -> String {
+    clean_windows_path_string(raw)
+}
+
+fn is_win_sep(b: u8) -> bool {
+    b == b'\\' || b == b'/'
+}
+
+/// Normalizes Windows verbatim (`\\?\C:\...`, `\\?\UNC\server\share\...`, `//?/UNC/...`) and
+/// network UNC (`\\server\share\...`, `//server/share/...`) paths into canonical display form,
+/// preserving the leading `\\` of UNC shares while collapsing duplicate interior separators.
+fn clean_windows_path_string(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let bytes = trimmed.as_bytes();
+    let mut is_unc = false;
+    let body_slice: &str;
+
+    if bytes.len() >= 8
+        && is_win_sep(bytes[0])
+        && is_win_sep(bytes[1])
+        && (bytes[2] == b'?' || bytes[2] == b'.')
+        && is_win_sep(bytes[3])
+        && bytes[4].eq_ignore_ascii_case(&b'u')
+        && bytes[5].eq_ignore_ascii_case(&b'n')
+        && bytes[6].eq_ignore_ascii_case(&b'c')
+        && is_win_sep(bytes[7])
+    {
+        is_unc = true;
+        body_slice = trimmed[8..].trim_start_matches(['\\', '/']);
+    } else if bytes.len() >= 4
+        && is_win_sep(bytes[0])
+        && is_win_sep(bytes[1])
+        && bytes[2] == b'?'
+        && is_win_sep(bytes[3])
+    {
+        body_slice = &trimmed[4..];
+    } else if bytes.len() >= 3
+        && is_win_sep(bytes[0])
+        && is_win_sep(bytes[1])
+        && bytes[2] != b'?'
+        && bytes[2] != b'.'
+    {
+        is_unc = true;
+        body_slice = trimmed[2..].trim_start_matches(['\\', '/']);
+    } else {
+        let has_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+        if !cfg!(windows) && !has_drive {
+            return trimmed.to_string();
+        }
+        body_slice = trimmed;
+    }
+
+    let sep = if cfg!(windows) || is_unc || body_slice.contains('\\') {
+        '\\'
+    } else {
+        '/'
+    };
+    let mut out = String::with_capacity(trimmed.len() + 2);
+    if is_unc {
+        out.push(sep);
+        out.push(sep);
+    }
+    let mut prev_was_sep = false;
+    for ch in body_slice.chars() {
+        if ch == '\\' || ch == '/' {
+            if !prev_was_sep && (!is_unc || out.len() > 2) {
+                out.push(sep);
+                prev_was_sep = true;
+            }
+        } else {
+            out.push(ch);
+            prev_was_sep = false;
+        }
+    }
+    let min_len = if is_unc {
+        2
+    } else if out.as_bytes().get(1) == Some(&b':') {
+        3
+    } else {
+        1
+    };
+    while out.len() > min_len && (out.ends_with('\\') || out.ends_with('/')) {
+        out.pop();
+    }
+    out
 }
 
 fn normalize_path_for_compare(path: &Path) -> String {
-    let mut s = path.to_string_lossy().replace('\\', "/");
-    if let Some(stripped) = s.strip_prefix("//?/") {
-        s = stripped.to_string();
-    }
-    while s.len() > 1 && s.ends_with('/') {
-        s.pop();
-    }
-    if cfg!(windows) {
-        s.to_ascii_lowercase()
+    let cleaned = clean_windows_path_string(&path.to_string_lossy());
+    let raw = if cleaned.is_empty() {
+        path.to_string_lossy().into_owned()
     } else {
-        s
+        cleaned
+    };
+    let slashed = raw.replace('\\', "/");
+    let is_unc = slashed.starts_with("//") && !slashed.starts_with("//?/");
+    let body = if is_unc {
+        slashed.trim_start_matches('/')
+    } else if let Some(stripped) = slashed.strip_prefix("//?/") {
+        stripped
+    } else {
+        slashed.as_str()
+    };
+
+    let mut collapsed = String::with_capacity(slashed.len());
+    if is_unc {
+        collapsed.push_str("//");
+    }
+    let mut prev_slash = false;
+    for ch in body.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                collapsed.push('/');
+                prev_slash = true;
+            }
+        } else {
+            collapsed.push(ch);
+            prev_slash = false;
+        }
+    }
+    let min_len = if is_unc { 2 } else { 1 };
+    while collapsed.len() > min_len && collapsed.ends_with('/') {
+        collapsed.pop();
+    }
+    if cfg!(windows) || is_unc || (collapsed.len() >= 2 && collapsed.as_bytes()[1] == b':') {
+        collapsed.to_ascii_lowercase()
+    } else {
+        collapsed
     }
 }
 
@@ -1156,6 +1403,12 @@ impl PendingRecoveryWrite {
     }
 }
 
+#[derive(Clone, Debug)]
+struct SequencedJournalOp {
+    seq: u64,
+    op: serde_json::Value,
+}
+
 struct OpenTabEntry {
     tab_id: TabId,
     title: String,
@@ -1170,13 +1423,36 @@ struct OpenTabEntry {
     /// Unpinned (`Vec::new()`) for disk-backed `.xlsx` tabs so 80 MB files consume 0 B duplicate Host RAM!
     cached_xlsx_bytes: Vec<u8>,
     source_byte_len: usize,
+    disk_source_byte_len: u64,
     source_mtime_ms: Option<u64>,
-    journal_ops: Vec<serde_json::Value>,
+    source_crc32: Option<u32>,
+    journal_entries: Vec<SequencedJournalOp>,
+    latest_mutation_seq: u64,
+    saved_mutation_seq: u64,
+    cached_snapshot_seq: u64,
     active_sheet_index: usize,
     csv_delimiter: u8,
+    csv_include_bom: bool,
 }
 
 impl OpenTabEntry {
+    #[inline]
+    fn raw_journal_ops(&self) -> Vec<serde_json::Value> {
+        self.journal_entries.iter().map(|item| item.op.clone()).collect()
+    }
+
+    fn advance_mutation_seq(&mut self, explicit_seq: Option<u64>) -> u64 {
+        let next = match explicit_seq.filter(|&s| s > 0) {
+            Some(s) if s > self.latest_mutation_seq => s,
+            Some(s) => s.max(self.latest_mutation_seq.saturating_add(1)),
+            None => self.latest_mutation_seq.saturating_add(1),
+        };
+        if next > self.latest_mutation_seq {
+            self.latest_mutation_seq = next;
+        }
+        next
+    }
+
     fn load_xlsx_snapshot_bytes(&self) -> Result<Vec<u8>, DocumentError> {
         if !self.cached_xlsx_bytes.is_empty() {
             return Ok(self.cached_xlsx_bytes.clone());
@@ -1434,8 +1710,17 @@ impl DocumentManager {
     /// Records `path` at the top of `recent-files.json` (deduplicated case-insensitively on Windows,
     /// capped at [`MAX_RECENT_FILES`]) and persists atomically.
     pub fn record_recent_file(&mut self, path: &Path) {
+        self.record_recent_file_with_format(path, None);
+    }
+
+    /// Records `path` at the top of `recent-files.json` with an optional explicit [`DocumentFormat`].
+    pub fn record_recent_file_with_format(
+        &mut self,
+        path: &Path,
+        explicit_format: Option<DocumentFormat>,
+    ) {
         let abs = make_absolute_best_effort(path).unwrap_or_else(|_| path.to_path_buf());
-        let raw_clean = strip_verbatim_win_prefix(&abs.to_string_lossy()).to_string();
+        let raw_clean = clean_windows_path_string(&abs.to_string_lossy());
         if raw_clean.trim().is_empty() {
             return;
         }
@@ -1443,18 +1728,13 @@ impl DocumentManager {
         let norm_target = normalize_path_for_compare(&clean_path);
         self.recent_files
             .retain(|item| normalize_path_for_compare(Path::new(&item.path)) != norm_target);
-        let title = clean_path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| raw_clean.clone());
+        let title = extract_display_file_name(&raw_clean);
+        let fmt = explicit_format.unwrap_or_else(|| DocumentFormat::from_path_extension(&clean_path));
         let entry = RecentFileEntry {
             path: raw_clean,
             title,
             folder_display: format_recent_folder_display(&clean_path),
-            format_badge: DocumentFormat::from_path_extension(&clean_path)
-                .badge_label()
-                .to_string(),
+            format_badge: fmt.badge_label().to_string(),
             last_opened_unix_ms: now_unix_ms(),
         };
         self.recent_files.insert(0, entry);
@@ -1466,8 +1746,11 @@ impl DocumentManager {
 
     /// Removes `path_str` from `recent-files.json` and returns the updated list.
     pub fn remove_recent_file(&mut self, path_str: &str) -> Vec<RecentFileEntry> {
-        let trimmed = strip_verbatim_win_prefix(path_str.trim());
-        let norm_target = normalize_path_for_compare(Path::new(trimmed));
+        let trimmed = clean_windows_path_string(path_str);
+        if trimmed.is_empty() {
+            return self.recent_files.clone();
+        }
+        let norm_target = normalize_path_for_compare(Path::new(&trimmed));
         let prev_len = self.recent_files.len();
         self.recent_files.retain(|item| {
             item.path != trimmed
@@ -1538,10 +1821,16 @@ impl DocumentManager {
             cached_sheet_names: sheet_names,
             cached_xlsx_bytes: xlsx_bytes.clone(),
             source_byte_len,
+            disk_source_byte_len: 0,
             source_mtime_ms: None,
-            journal_ops: Vec::new(),
+            source_crc32: None,
+            journal_entries: Vec::new(),
+            latest_mutation_seq: 0,
+            saved_mutation_seq: 0,
+            cached_snapshot_seq: 0,
             active_sheet_index: 0,
             csv_delimiter: b',',
+            csv_include_bom: true,
         };
         let info = entry.to_info();
         self.tabs.insert(tab_id, entry);
@@ -1570,15 +1859,16 @@ impl DocumentManager {
                 .unwrap_or(false)
         }) {
             self.active_tab = Some(existing_id);
-            let (info, transfer_xlsx_bytes, journal_ops) = {
+            let (info, transfer_xlsx_bytes, journal_ops, fmt) = {
                 let entry = &self.tabs[&existing_id];
                 (
                     entry.to_info(),
                     entry.load_xlsx_snapshot_bytes()?,
-                    entry.journal_ops.clone(),
+                    entry.raw_journal_ops(),
+                    entry.format,
                 )
             };
-            self.record_recent_file(&abs_path);
+            self.record_recent_file_with_format(&abs_path, Some(fmt));
             return Ok(OpenedTabPayload {
                 info,
                 transfer_xlsx_bytes,
@@ -1634,15 +1924,18 @@ impl DocumentManager {
                 if activate || self.active_tab.is_none() {
                     self.active_tab = Some(existing_id);
                 }
-                let payload = {
+                let (payload, fmt) = {
                     let entry = &self.tabs[&existing_id];
-                    OpenedTabPayload {
-                        info: entry.to_info(),
-                        transfer_xlsx_bytes: entry.load_xlsx_snapshot_bytes().unwrap_or_default(),
-                        journal_ops: entry.journal_ops.clone(),
-                    }
+                    (
+                        OpenedTabPayload {
+                            info: entry.to_info(),
+                            transfer_xlsx_bytes: entry.load_xlsx_snapshot_bytes().unwrap_or_default(),
+                            journal_ops: entry.raw_journal_ops(),
+                        },
+                        entry.format,
+                    )
                 };
-                self.record_recent_file(abs_path);
+                self.record_recent_file_with_format(abs_path, Some(fmt));
                 return payload;
             }
         }
@@ -1671,6 +1964,7 @@ impl DocumentManager {
             transfer_xlsx_bytes.clone()
         };
         let recorded_disk_path = prepared.file_path.clone();
+        let recorded_format = prepared.format;
         let entry = OpenTabEntry {
             tab_id,
             title: prepared.title,
@@ -1682,10 +1976,16 @@ impl DocumentManager {
             cached_sheet_names: prepared.sheet_names,
             cached_xlsx_bytes,
             source_byte_len: prepared.source_byte_len,
+            disk_source_byte_len: prepared.disk_source_byte_len,
             source_mtime_ms: prepared.source_mtime_ms,
-            journal_ops: Vec::new(),
+            source_crc32: prepared.source_crc32,
+            journal_entries: Vec::new(),
+            latest_mutation_seq: 0,
+            saved_mutation_seq: 0,
+            cached_snapshot_seq: 0,
             active_sheet_index: prepared.active_sheet_index,
             csv_delimiter: prepared.csv_delimiter,
+            csv_include_bom: prepared.csv_include_bom,
         };
         let info = entry.to_info();
         self.tabs.insert(tab_id, entry);
@@ -1694,7 +1994,7 @@ impl DocumentManager {
             self.active_tab = Some(tab_id);
         }
         if let Some(ref disk_path) = recorded_disk_path {
-            self.record_recent_file(disk_path);
+            self.record_recent_file_with_format(disk_path, Some(recorded_format));
         }
 
         OpenedTabPayload {
@@ -1736,7 +2036,7 @@ impl DocumentManager {
             (
                 entry.to_info(),
                 entry.load_xlsx_snapshot_bytes()?,
-                entry.journal_ops.clone(),
+                entry.raw_journal_ops(),
             )
         };
         self.active_tab = Some(tab_id);
@@ -1758,7 +2058,7 @@ impl DocumentManager {
             (
                 entry.to_info(),
                 entry.load_hydrated_or_xlsx_transfer_bytes()?,
-                entry.journal_ops.clone(),
+                entry.raw_journal_ops(),
             )
         };
         self.active_tab = Some(tab_id);
@@ -1776,11 +2076,40 @@ impl DocumentManager {
         dirty: bool,
         active_sheet_index: Option<usize>,
     ) -> Result<TabDocumentInfo, DocumentError> {
+        self.set_tab_dirty_with_seq(tab_id, dirty, active_sheet_index, None)
+    }
+
+    /// Sequenced variant of [`DocumentManager::set_tab_dirty`]: clearing `dirty = false` only
+    /// takes effect when no newer mutation generation has already been recorded for `tab_id`.
+    pub fn set_tab_dirty_with_seq(
+        &mut self,
+        tab_id: TabId,
+        dirty: bool,
+        active_sheet_index: Option<usize>,
+        mutation_seq: Option<u64>,
+    ) -> Result<TabDocumentInfo, DocumentError> {
         let entry = self
             .tabs
             .get_mut(&tab_id)
             .ok_or(DocumentError::TabNotFound(tab_id.0))?;
-        entry.dirty = dirty;
+        if dirty {
+            if let Some(seq) = mutation_seq.filter(|&s| s > 0) {
+                if seq > entry.saved_mutation_seq {
+                    if seq > entry.latest_mutation_seq {
+                        entry.latest_mutation_seq = seq;
+                    }
+                    entry.dirty = true;
+                }
+            } else {
+                let _ = entry.advance_mutation_seq(None);
+                entry.dirty = true;
+            }
+        } else if mutation_seq.is_none_or(|seq| entry.latest_mutation_seq <= seq)
+            && entry.journal_entries.is_empty()
+        {
+            entry.saved_mutation_seq = entry.latest_mutation_seq;
+            entry.dirty = false;
+        }
         if let Some(idx) = active_sheet_index {
             if entry.cached_sheet_names.is_empty() || idx < entry.cached_sheet_names.len() {
                 entry.active_sheet_index = idx;
@@ -1839,7 +2168,8 @@ impl DocumentManager {
         entry.active_sheet_index = norm.active_sheet_index;
         entry.source_byte_len = norm.xlsx_bytes.len();
         entry.cached_xlsx_bytes = norm.xlsx_bytes;
-        entry.journal_ops.clear();
+        entry.cached_snapshot_seq = entry.latest_mutation_seq;
+        entry.journal_entries.clear();
         Ok(entry.to_info())
     }
 
@@ -1850,12 +2180,23 @@ impl DocumentManager {
         tab_id: TabId,
         payload_bytes: &[u8],
     ) -> Result<PendingRecoveryWrite, DocumentError> {
+        self.stage_tab_snapshot_and_recovery_with_seq(tab_id, payload_bytes, None)
+    }
+
+    /// Sequenced variant of [`DocumentManager::stage_tab_snapshot_and_recovery`].
+    pub fn stage_tab_snapshot_and_recovery_with_seq(
+        &mut self,
+        tab_id: TabId,
+        payload_bytes: &[u8],
+        mutation_seq: Option<u64>,
+    ) -> Result<PendingRecoveryWrite, DocumentError> {
         let norm = normalize_payload_to_xlsx(payload_bytes)?;
 
         let entry = self
             .tabs
             .get_mut(&tab_id)
             .ok_or(DocumentError::TabNotFound(tab_id.0))?;
+        let seq = entry.advance_mutation_seq(mutation_seq);
         // Never keep a duplicate 250+ MB `ParsedWorkbookCache` pinned alongside `cached_xlsx_bytes`;
         // print/LAN share lazily re-parses on demand if needed.
         entry.invalidate_parsed();
@@ -1863,7 +2204,8 @@ impl DocumentManager {
         entry.active_sheet_index = norm.active_sheet_index;
         entry.source_byte_len = norm.xlsx_bytes.len();
         entry.cached_xlsx_bytes = norm.xlsx_bytes;
-        entry.journal_ops.clear();
+        entry.cached_snapshot_seq = seq;
+        entry.journal_entries.clear();
         entry.dirty = true;
 
         self.stage_recovery_write(tab_id)
@@ -1877,6 +2219,19 @@ impl DocumentManager {
         tab_id: TabId,
         new_ops: Vec<serde_json::Value>,
         active_sheet_index: Option<usize>,
+    ) -> Result<PendingRecoveryWrite, DocumentError> {
+        self.stage_tab_journal_append_with_seq(tab_id, new_ops, active_sheet_index, None)
+    }
+
+    /// Sequenced variant of [`DocumentManager::stage_tab_journal_append`] tagging each appended WAL/journal
+    /// entry with its monotonic mutation sequence so an overlapping `commit_completed_disk_save`
+    /// prunes ONLY entries `<= saved_mutation_seq` and retains concurrent edits typed during save.
+    pub fn stage_tab_journal_append_with_seq(
+        &mut self,
+        tab_id: TabId,
+        new_ops: Vec<serde_json::Value>,
+        active_sheet_index: Option<usize>,
+        mutation_seq: Option<u64>,
     ) -> Result<PendingRecoveryWrite, DocumentError> {
         if self
             .inherited_recovery_ids
@@ -1899,13 +2254,18 @@ impl DocumentManager {
                 .tabs
                 .get_mut(&tab_id)
                 .ok_or(DocumentError::TabNotFound(tab_id.0))?;
+            let seq = entry.advance_mutation_seq(mutation_seq);
             entry.dirty = true;
             if let Some(idx) = active_sheet_index {
                 if entry.cached_sheet_names.is_empty() || idx < entry.cached_sheet_names.len() {
                     entry.active_sheet_index = idx;
                 }
             }
-            entry.journal_ops.extend(new_ops);
+            entry.journal_entries.extend(
+                new_ops
+                    .into_iter()
+                    .map(|op| SequencedJournalOp { seq, op }),
+            );
         }
 
         self.stage_recovery_write(tab_id)
@@ -1940,10 +2300,26 @@ impl DocumentManager {
 
         let (xlsx_path, json_path) = self.recovery_paths(tab_id);
         let journal_path = self.recovery_journal_path(tab_id);
+        let tracked_source_len = if entry.file_path.is_some() {
+            entry.disk_source_byte_len
+        } else {
+            0
+        };
+        let tracked_source_mtime = if entry.file_path.is_some() {
+            entry.source_mtime_ms.unwrap_or(0)
+        } else {
+            0
+        };
+        let tracked_source_crc32 = if entry.file_path.is_some() {
+            entry.source_crc32.unwrap_or(0)
+        } else {
+            0
+        };
 
-        if !entry.journal_ops.is_empty() {
+        if !entry.journal_entries.is_empty() {
+            let raw_ops = entry.raw_journal_ops();
             let journal_bytes =
-                serde_json::to_vec(&entry.journal_ops).map_err(|e| DocumentError::Format {
+                serde_json::to_vec(&raw_ops).map_err(|e| DocumentError::Format {
                     detail: e.to_string(),
                 })?;
             let journal_crc32 = crc32fast::hash(&journal_bytes);
@@ -1959,8 +2335,12 @@ impl DocumentManager {
                     }
                     let disk_len = meta.len();
                     let disk_mtime = metadata_mtime_unix_ms(&meta).unwrap_or(0);
-                    let len_matches =
-                        entry.source_byte_len == 0 || disk_len == entry.source_byte_len as u64;
+                    let expected_len = if entry.disk_source_byte_len > 0 {
+                        entry.disk_source_byte_len
+                    } else {
+                        entry.source_byte_len as u64
+                    };
+                    let len_matches = expected_len == 0 || disk_len == expected_len;
                     let mtime_matches = match entry.source_mtime_ms {
                         Some(expected) if expected > 0 && disk_mtime > 0 => disk_mtime == expected,
                         _ => true,
@@ -1984,7 +2364,14 @@ impl DocumentManager {
                     }
                     let len = base_bytes.len();
                     let crc = crc32fast::hash(&base_bytes);
-                    (false, 0, 0, base_bytes, len, crc)
+                    (
+                        false,
+                        tracked_source_len,
+                        tracked_source_mtime,
+                        base_bytes,
+                        len,
+                        crc,
+                    )
                 };
 
             let manifest = RecoveryManifest {
@@ -2001,8 +2388,13 @@ impl DocumentManager {
                 base_is_original_path: base_is_original,
                 source_byte_len,
                 source_mtime_ms,
+                source_crc32: tracked_source_crc32,
                 journal_byte_len,
                 journal_crc32,
+                csv_delimiter: entry.csv_delimiter,
+                csv_include_bom: entry.csv_include_bom,
+                source_changed_on_disk: false,
+                source_missing_on_disk: false,
             };
 
             let json_bytes =
@@ -2048,10 +2440,15 @@ impl DocumentManager {
             xlsx_byte_len: snapshot_bytes.len(),
             xlsx_crc32: crc,
             base_is_original_path: false,
-            source_byte_len: 0,
-            source_mtime_ms: 0,
+            source_byte_len: tracked_source_len,
+            source_mtime_ms: tracked_source_mtime,
+            source_crc32: tracked_source_crc32,
             journal_byte_len: 0,
             journal_crc32: 0,
+            csv_delimiter: entry.csv_delimiter,
+            csv_include_bom: entry.csv_include_bom,
+            source_changed_on_disk: false,
+            source_missing_on_disk: false,
         };
 
         let json_bytes =
@@ -2106,27 +2503,40 @@ impl DocumentManager {
         tab_id: TabId,
         latest_xlsx_bytes: Option<&[u8]>,
     ) -> Result<PendingDiskSavePlan, DocumentError> {
-        let (target_path, format, requires_save_as, title) = {
-            let entry = self
-                .tabs
-                .get(&tab_id)
-                .ok_or(DocumentError::TabNotFound(tab_id.0))?;
-            (
-                entry.file_path.clone(),
-                entry.format,
-                entry.requires_save_as,
-                entry.title.clone(),
-            )
-        };
+        self.prepare_save_tab_with_seq(tab_id, latest_xlsx_bytes, None)
+    }
 
-        if requires_save_as || format == DocumentFormat::Xls {
-            let suggested = Path::new(&title)
-                .with_extension("xlsx")
+    /// Sequenced variant of [`DocumentManager::prepare_save_tab`] preserving the tab's exact opened
+    /// container format (e.g. `.txt`/`.csv`/`.tsv` as `DocumentFormat::Csv`), original delimiter,
+    /// BOM preference, and `saved_mutation_seq`.
+    pub fn prepare_save_tab_with_seq(
+        &self,
+        tab_id: TabId,
+        latest_xlsx_bytes: Option<&[u8]>,
+        saved_seq: Option<u64>,
+    ) -> Result<PendingDiskSavePlan, DocumentError> {
+        let entry = self
+            .tabs
+            .get(&tab_id)
+            .ok_or(DocumentError::TabNotFound(tab_id.0))?;
+
+        if entry.requires_save_as || entry.format == DocumentFormat::Xls {
+            let suggested_ext = if entry.format == DocumentFormat::Csv {
+                Path::new(&entry.title)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .filter(|e| !e.is_empty())
+                    .unwrap_or("csv")
+            } else {
+                "xlsx"
+            };
+            let suggested = Path::new(&entry.title)
+                .with_extension(suggested_ext)
                 .to_string_lossy()
                 .into_owned();
             return Err(DocumentError::SaveAsRequired {
                 tab_id: tab_id.0,
-                reason: if format == DocumentFormat::Xls {
+                reason: if entry.format == DocumentFormat::Xls {
                     format!(
                         "Tệp gốc định dạng .xls cũ (97-2003). Chọn \"Lưu thành...\" ({suggested}) để nâng cấp sang .xlsx và giữ nguyên tệp .xls gốc."
                     )
@@ -2138,7 +2548,7 @@ impl DocumentManager {
             });
         }
 
-        let Some(dest_path) = target_path else {
+        let Some(ref dest_path) = entry.file_path else {
             return Err(DocumentError::SaveAsRequired {
                 tab_id: tab_id.0,
                 reason: "Bảng tính chưa có đường dẫn lưu. Chọn \"Lưu thành...\" để lưu tệp."
@@ -2146,7 +2556,26 @@ impl DocumentManager {
             });
         };
 
-        self.prepare_save_tab_as(tab_id, &dest_path, latest_xlsx_bytes)
+        let abs_dest = make_absolute_best_effort(dest_path)?;
+        let (xlsx_bytes, has_updated_xlsx) = match latest_xlsx_bytes {
+            Some(new_bytes) => (new_bytes.to_vec(), true),
+            None => (entry.load_xlsx_snapshot_bytes()?, false),
+        };
+        let saved_mutation_seq = saved_seq
+            .filter(|&s| s > 0)
+            .unwrap_or(entry.latest_mutation_seq);
+
+        Ok(PendingDiskSavePlan {
+            tab_id,
+            abs_dest,
+            target_format: entry.format,
+            csv_delimiter: entry.csv_delimiter,
+            csv_include_bom: entry.csv_include_bom,
+            active_sheet_index: entry.active_sheet_index,
+            xlsx_bytes,
+            has_updated_xlsx,
+            saved_mutation_seq,
+        })
     }
 
     /// Prepares a validated Save As plan for `tab_id` without performing blocking disk writes.
@@ -2155,6 +2584,17 @@ impl DocumentManager {
         tab_id: TabId,
         dest_path: &Path,
         latest_xlsx_bytes: Option<&[u8]>,
+    ) -> Result<PendingDiskSavePlan, DocumentError> {
+        self.prepare_save_tab_as_with_seq(tab_id, dest_path, latest_xlsx_bytes, None)
+    }
+
+    /// Sequenced variant of [`DocumentManager::prepare_save_tab_as`].
+    pub fn prepare_save_tab_as_with_seq(
+        &self,
+        tab_id: TabId,
+        dest_path: &Path,
+        latest_xlsx_bytes: Option<&[u8]>,
+        saved_seq: Option<u64>,
     ) -> Result<PendingDiskSavePlan, DocumentError> {
         let abs_dest = make_absolute_best_effort(dest_path)?;
         let ext = abs_dest
@@ -2175,67 +2615,107 @@ impl DocumentManager {
             .get(&tab_id)
             .ok_or(DocumentError::TabNotFound(tab_id.0))?;
 
-        let target_format = if ext == "csv" || ext == "tsv" {
+        let target_format = if ext == "csv" || ext == "tsv" || ext == "txt" {
             DocumentFormat::Csv
         } else {
             DocumentFormat::Xlsx
         };
         let csv_delimiter = if ext == "tsv" {
             b'\t'
-        } else {
+        } else if entry.format == DocumentFormat::Csv {
             entry.csv_delimiter
+        } else {
+            b','
+        };
+        let orig_ext = entry
+            .file_path
+            .as_deref()
+            .unwrap_or_else(|| Path::new(&entry.title))
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let csv_include_bom = if entry.format == DocumentFormat::Csv && orig_ext == ext {
+            entry.csv_include_bom
+        } else {
+            ext == "csv"
         };
 
         let (xlsx_bytes, has_updated_xlsx) = match latest_xlsx_bytes {
             Some(new_bytes) => (new_bytes.to_vec(), true),
             None => (entry.load_xlsx_snapshot_bytes()?, false),
         };
+        let saved_mutation_seq = saved_seq
+            .filter(|&s| s > 0)
+            .unwrap_or(entry.latest_mutation_seq);
 
         Ok(PendingDiskSavePlan {
             tab_id,
             abs_dest,
             target_format,
             csv_delimiter,
+            csv_include_bom,
             active_sheet_index: entry.active_sheet_index,
             xlsx_bytes,
             has_updated_xlsx,
+            saved_mutation_seq,
         })
     }
 
-    /// Commits a completed off-thread disk save into `DocumentManager` metadata and clears recovery.
+    /// Commits a completed off-thread disk save into `DocumentManager` metadata, pruning ONLY
+    /// WAL/journal entries `<= saved_mutation_seq` and keeping `dirty = true` + refreshed recovery
+    /// whenever concurrent edits arrived while the disk save was in flight.
     pub fn commit_completed_disk_save(
         &mut self,
         completed: CompletedDiskSave,
     ) -> Result<TabDocumentInfo, DocumentError> {
         let tab_id = completed.tab_id;
-        let info = {
+        let (info, has_unsaved_mutations) = {
             let entry = self
                 .tabs
                 .get_mut(&tab_id)
                 .ok_or(DocumentError::TabNotFound(tab_id.0))?;
-            if let Some((new_xlsx, sheet_names, active_idx, saved_byte_len)) = completed.updated_xlsx
-            {
-                entry.invalidate_parsed();
-                entry.cached_sheet_names = sheet_names;
-                entry.active_sheet_index = active_idx;
-                entry.source_byte_len = saved_byte_len;
-                // Unpin duplicate `.xlsx` bytes in RAM once atomically saved to disk as `.xlsx`!
-                if completed.target_format == DocumentFormat::Xlsx {
+            let newer_snapshot_cached = entry.cached_snapshot_seq > completed.saved_mutation_seq
+                && !entry.cached_xlsx_bytes.is_empty();
+            if !newer_snapshot_cached {
+                if let Some((new_xlsx, sheet_names, active_idx, saved_byte_len)) =
+                    completed.updated_xlsx
+                {
+                    entry.invalidate_parsed();
+                    entry.cached_sheet_names = sheet_names;
+                    entry.active_sheet_index = active_idx;
+                    entry.source_byte_len = saved_byte_len;
+                    // Unpin duplicate `.xlsx` bytes in RAM once atomically saved to disk as `.xlsx`!
+                    if completed.target_format == DocumentFormat::Xlsx {
+                        entry.cached_xlsx_bytes = Vec::new();
+                    } else {
+                        entry.cached_xlsx_bytes = new_xlsx;
+                    }
+                } else if completed.target_format == DocumentFormat::Xlsx
+                    && !entry.cached_xlsx_bytes.is_empty()
+                {
+                    entry.source_byte_len = entry.cached_xlsx_bytes.len();
                     entry.cached_xlsx_bytes = Vec::new();
-                } else {
-                    entry.cached_xlsx_bytes = new_xlsx;
                 }
-            } else if completed.target_format == DocumentFormat::Xlsx
-                && !entry.cached_xlsx_bytes.is_empty()
-            {
-                entry.source_byte_len = entry.cached_xlsx_bytes.len();
-                entry.cached_xlsx_bytes = Vec::new();
             }
-            entry.journal_ops.clear();
-            entry.source_mtime_ms = fs::metadata(&completed.abs_dest)
-                .ok()
-                .as_ref()
-                .and_then(metadata_mtime_unix_ms);
+
+            if completed.saved_mutation_seq > entry.saved_mutation_seq {
+                entry.saved_mutation_seq = completed.saved_mutation_seq;
+            }
+            if completed.saved_mutation_seq > entry.latest_mutation_seq {
+                entry.latest_mutation_seq = completed.saved_mutation_seq;
+            }
+            let cutoff = entry.saved_mutation_seq;
+            entry.journal_entries.retain(|item| item.seq > cutoff);
+
+            entry.disk_source_byte_len = completed.saved_disk_byte_len;
+            entry.source_mtime_ms = completed.saved_disk_mtime_ms.or_else(|| {
+                fs::metadata(&completed.abs_dest)
+                    .ok()
+                    .as_ref()
+                    .and_then(metadata_mtime_unix_ms)
+            });
+            entry.source_crc32 = Some(completed.saved_disk_crc32);
             entry.file_path = Some(completed.abs_dest.clone());
             entry.title = completed
                 .abs_dest
@@ -2243,13 +2723,24 @@ impl DocumentManager {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| entry.title.clone());
             entry.format = completed.target_format;
+            if completed.target_format == DocumentFormat::Csv {
+                entry.csv_delimiter = completed.csv_delimiter;
+                entry.csv_include_bom = completed.csv_include_bom;
+            }
             entry.requires_save_as = false;
-            entry.dirty = false;
-            entry.to_info()
+
+            let still_dirty = !entry.journal_entries.is_empty()
+                || entry.latest_mutation_seq > entry.saved_mutation_seq;
+            entry.dirty = still_dirty;
+            (entry.to_info(), still_dirty)
         };
 
-        self.discard_owned_tab_recovery(tab_id);
-        self.record_recent_file(&completed.abs_dest);
+        if has_unsaved_mutations {
+            let _ = self.write_recovery_for_tab(tab_id);
+        } else {
+            self.discard_owned_tab_recovery(tab_id);
+        }
+        self.record_recent_file_with_format(&completed.abs_dest, Some(completed.target_format));
         Ok(info)
     }
 
@@ -2260,19 +2751,40 @@ impl DocumentManager {
         tab_id: TabId,
         latest_xlsx_bytes: Option<&[u8]>,
     ) -> Result<TabDocumentInfo, DocumentError> {
-        let plan = self.prepare_save_tab(tab_id, latest_xlsx_bytes)?;
+        self.save_tab_with_seq(tab_id, latest_xlsx_bytes, None)
+    }
+
+    /// Sequenced variant of [`DocumentManager::save_tab`].
+    pub fn save_tab_with_seq(
+        &mut self,
+        tab_id: TabId,
+        latest_xlsx_bytes: Option<&[u8]>,
+        saved_seq: Option<u64>,
+    ) -> Result<TabDocumentInfo, DocumentError> {
+        let plan = self.prepare_save_tab_with_seq(tab_id, latest_xlsx_bytes, saved_seq)?;
         let completed = execute_disk_save(plan)?;
         self.commit_completed_disk_save(completed)
     }
 
-    /// Saves `tab_id` to `dest_path` (`.xlsx` or `.csv`) atomically and clears its crash-recovery checkpoint.
+    /// Saves `tab_id` to `dest_path` (`.xlsx` or `.csv`/`.tsv`/`.txt`) atomically and updates recovery state.
     pub fn save_tab_as(
         &mut self,
         tab_id: TabId,
         dest_path: &Path,
         latest_xlsx_bytes: Option<&[u8]>,
     ) -> Result<TabDocumentInfo, DocumentError> {
-        let plan = self.prepare_save_tab_as(tab_id, dest_path, latest_xlsx_bytes)?;
+        self.save_tab_as_with_seq(tab_id, dest_path, latest_xlsx_bytes, None)
+    }
+
+    /// Sequenced variant of [`DocumentManager::save_tab_as`].
+    pub fn save_tab_as_with_seq(
+        &mut self,
+        tab_id: TabId,
+        dest_path: &Path,
+        latest_xlsx_bytes: Option<&[u8]>,
+        saved_seq: Option<u64>,
+    ) -> Result<TabDocumentInfo, DocumentError> {
+        let plan = self.prepare_save_tab_as_with_seq(tab_id, dest_path, latest_xlsx_bytes, saved_seq)?;
         let completed = execute_disk_save(plan)?;
         self.commit_completed_disk_save(completed)
     }
@@ -2321,7 +2833,7 @@ impl DocumentManager {
             Ok(TabCloseOutcome::NeedsLoad(OpenedTabPayload {
                 info,
                 transfer_xlsx_bytes,
-                journal_ops: entry.journal_ops.clone(),
+                journal_ops: entry.raw_journal_ops(),
             }))
         } else {
             Ok(TabCloseOutcome::NoTabsRemaining)
@@ -2345,6 +2857,9 @@ impl DocumentManager {
 
     /// Scans `recovery/` and returns all crash-recovery manifests whose companion `.recovery.xlsx`
     /// and/or `.recovery.journal` files pass full size + CRC-32 + structural verification.
+    /// Never silently drops a recovery session when the original disk file changed or went missing
+    /// after crash; instead flags `source_changed_on_disk` / `source_missing_on_disk` so the user
+    /// can choose whether to restore the draft as a new workbook or discard it and open disk.
     pub fn list_recoverable_sessions(&self) -> Result<Vec<RecoveryManifest>, DocumentError> {
         let mut sessions = Vec::new();
         let entries = fs::read_dir(&self.recovery_dir).map_err(|e| DocumentError::Io {
@@ -2363,29 +2878,13 @@ impl DocumentManager {
             let Ok(json_bytes) = fs::read(&path) else {
                 continue;
             };
-            let Ok(manifest) = serde_json::from_slice::<RecoveryManifest>(&json_bytes) else {
+            let Ok(mut manifest) = serde_json::from_slice::<RecoveryManifest>(&json_bytes) else {
                 continue;
             };
             let rec_id = TabId(manifest.tab_id);
             if manifest.base_is_original_path {
-                let Some(ref orig) = manifest.original_path else {
+                if manifest.original_path.is_none() || manifest.journal_byte_len == 0 {
                     continue;
-                };
-                let orig_path = Path::new(orig);
-                let Ok(orig_meta) = fs::metadata(orig_path) else {
-                    continue;
-                };
-                if !orig_meta.is_file() || manifest.journal_byte_len == 0 {
-                    continue;
-                }
-                if manifest.source_byte_len > 0 && orig_meta.len() != manifest.source_byte_len {
-                    continue;
-                }
-                if manifest.source_mtime_ms > 0 {
-                    let cur_mtime = metadata_mtime_unix_ms(&orig_meta).unwrap_or(0);
-                    if cur_mtime > 0 && cur_mtime != manifest.source_mtime_ms {
-                        continue;
-                    }
                 }
             } else {
                 let (xlsx_path, _) = self.recovery_paths(rec_id);
@@ -2418,6 +2917,10 @@ impl DocumentManager {
                     continue;
                 }
             }
+
+            let (changed_on_disk, missing_on_disk) = inspect_recovery_source_status(&manifest);
+            manifest.source_changed_on_disk = changed_on_disk;
+            manifest.source_missing_on_disk = missing_on_disk;
             sessions.push(manifest);
         }
 
@@ -2429,6 +2932,17 @@ impl DocumentManager {
     pub fn restore_recovery_session(
         &mut self,
         recovery_tab_id: TabId,
+    ) -> Result<OpenedTabPayload, DocumentError> {
+        self.restore_recovery_session_with_options(recovery_tab_id, false)
+    }
+
+    /// Restores a verified crash-recovery session (`recovery_tab_id`), detaching into an untitled
+    /// Save-As draft whenever `restore_as_new` is `true` or the backing disk file changed/disappeared
+    /// after crash so pressing `Ctrl+S` can never overwrite an externally updated disk file.
+    pub fn restore_recovery_session_with_options(
+        &mut self,
+        recovery_tab_id: TabId,
+        restore_as_new: bool,
     ) -> Result<OpenedTabPayload, DocumentError> {
         let (xlsx_path, json_path) = self.recovery_paths(recovery_tab_id);
         let journal_path = self.recovery_journal_path(recovery_tab_id);
@@ -2476,15 +2990,33 @@ impl DocumentManager {
             Vec::new()
         };
 
+        let (source_changed, source_missing) = inspect_recovery_source_status(&manifest);
+        let detach_as_draft = restore_as_new || source_changed || source_missing;
         let orig_path = manifest.original_path.as_ref().map(PathBuf::from);
+        let target_file_path = if detach_as_draft {
+            None
+        } else {
+            orig_path.clone()
+        };
         let requires_save_as =
-            orig_path.is_none() || manifest.original_format == DocumentFormat::Xls;
+            target_file_path.is_none() || manifest.original_format == DocumentFormat::Xls;
+        let restored_title = if detach_as_draft && orig_path.is_some() {
+            if manifest.title.starts_with("Khôi phục - ") {
+                manifest.title.clone()
+            } else {
+                format!("Khôi phục - {}", manifest.title)
+            }
+        } else {
+            manifest.title.clone()
+        };
 
         let (
             transfer_xlsx_bytes,
             cached_xlsx_bytes,
             source_byte_len,
+            disk_source_byte_len,
             source_mtime_ms,
+            source_crc32,
             parsed_cache,
             sheet_names,
             active_sheet_index,
@@ -2495,51 +3027,76 @@ impl DocumentManager {
                     detail: "thiếu đường dẫn tệp gốc cho nhật ký phục hồi".to_string(),
                 });
             };
-            let orig_meta =
-                fs::metadata(orig_file).map_err(|e| DocumentError::CorruptRecovery {
-                    tab_id: recovery_tab_id.0,
-                    detail: format!("không tìm thấy tệp gốc để phát lại nhật ký: {e}"),
-                })?;
-            if !orig_meta.is_file() {
-                return Err(DocumentError::CorruptRecovery {
-                    tab_id: recovery_tab_id.0,
-                    detail: "đường dẫn tệp gốc phục hồi không phải là tệp hợp lệ".to_string(),
-                });
-            }
-            if manifest.source_byte_len > 0 && orig_meta.len() != manifest.source_byte_len {
-                return Err(DocumentError::CorruptRecovery {
-                    tab_id: recovery_tab_id.0,
-                    detail: format!(
-                        "tệp gốc đã bị sửa ngoài ứng dụng (kích thước {} != {})",
-                        orig_meta.len(),
-                        manifest.source_byte_len
-                    ),
-                });
-            }
-            if manifest.source_mtime_ms > 0 {
-                let cur_mtime = metadata_mtime_unix_ms(&orig_meta).unwrap_or(0);
-                if cur_mtime > 0 && cur_mtime != manifest.source_mtime_ms {
+            match prepare_file_for_open(orig_file) {
+                Ok(prepared) => {
+                    let cached_bytes = if detach_as_draft {
+                        prepared.transfer_xlsx_bytes.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    (
+                        prepared.transfer_xlsx_bytes,
+                        cached_bytes,
+                        prepared.source_byte_len,
+                        if detach_as_draft {
+                            0
+                        } else {
+                            prepared.disk_source_byte_len
+                        },
+                        if detach_as_draft {
+                            None
+                        } else {
+                            prepared.source_mtime_ms
+                        },
+                        if detach_as_draft {
+                            None
+                        } else {
+                            prepared.source_crc32
+                        },
+                        prepared.parsed,
+                        prepared.sheet_names,
+                        prepared.active_sheet_index,
+                    )
+                }
+                Err(_) if detach_as_draft => {
+                    // Original disk file was deleted or corrupted externally after crash:
+                    // build a clean 1-sheet base workbook so the user's journal edits still replay!
+                    let mut fallback_wb = Workbook::empty();
+                    let _ = fallback_wb.push_sheet(rspreadsheet_model::SheetStore::with_dimensions(
+                        rspreadsheet_model::SheetId(0),
+                        "Sheet1",
+                        rspreadsheet_server::DEFAULT_NEW_ROOM_ROWS,
+                        rspreadsheet_server::DEFAULT_NEW_ROOM_COLS,
+                    ));
+                    let blank_bytes = write_xlsx_bytes(&fallback_wb, &EmptyFormulaSource).map_err(
+                        |e| DocumentError::CorruptRecovery {
+                            tab_id: recovery_tab_id.0,
+                            detail: e.to_string(),
+                        },
+                    )?;
+                    let len = blank_bytes.len();
+                    (
+                        blank_bytes.clone(),
+                        blank_bytes,
+                        len,
+                        0,
+                        None,
+                        None,
+                        Some(ParsedWorkbookCache {
+                            workbook: fallback_wb,
+                            formulas: Vec::new(),
+                        }),
+                        vec!["Sheet1".to_string()],
+                        0,
+                    )
+                }
+                Err(e) => {
                     return Err(DocumentError::CorruptRecovery {
                         tab_id: recovery_tab_id.0,
-                        detail: "tệp gốc đã bị thay đổi bên ngoài ứng dụng sau thời điểm ghi nhật ký"
-                            .to_string(),
+                        detail: format!("không đọc được tệp gốc phục hồi: {e}"),
                     });
                 }
             }
-            let prepared =
-                prepare_file_for_open(orig_file).map_err(|e| DocumentError::CorruptRecovery {
-                    tab_id: recovery_tab_id.0,
-                    detail: format!("không đọc được tệp gốc phục hồi: {e}"),
-                })?;
-            (
-                prepared.transfer_xlsx_bytes,
-                Vec::new(),
-                prepared.source_byte_len,
-                prepared.source_mtime_ms,
-                prepared.parsed,
-                prepared.sheet_names,
-                prepared.active_sheet_index,
-            )
         } else {
             let xlsx_bytes =
                 fs::read(&xlsx_path).map_err(|e| DocumentError::CorruptRecovery {
@@ -2579,7 +3136,21 @@ impl DocumentManager {
                 xlsx_bytes.clone(),
                 xlsx_bytes,
                 len,
-                None,
+                if detach_as_draft {
+                    0
+                } else {
+                    manifest.source_byte_len
+                },
+                if detach_as_draft || manifest.source_mtime_ms == 0 {
+                    None
+                } else {
+                    Some(manifest.source_mtime_ms)
+                },
+                if detach_as_draft || manifest.source_crc32 == 0 {
+                    None
+                } else {
+                    Some(manifest.source_crc32)
+                },
                 None,
                 meta.sheet_names,
                 meta.active_sheet_index,
@@ -2587,10 +3158,19 @@ impl DocumentManager {
         };
 
         let new_tab_id = self.alloc_tab_id();
+        let initial_seq = u64::from(!journal_ops.is_empty()) + 1;
+        let sequenced_ops: Vec<SequencedJournalOp> = journal_ops
+            .iter()
+            .cloned()
+            .map(|op| SequencedJournalOp {
+                seq: initial_seq,
+                op,
+            })
+            .collect();
         let entry = OpenTabEntry {
             tab_id: new_tab_id,
-            title: manifest.title,
-            file_path: orig_path,
+            title: restored_title,
+            file_path: target_file_path,
             format: manifest.original_format,
             dirty: true,
             requires_save_as,
@@ -2598,10 +3178,16 @@ impl DocumentManager {
             cached_sheet_names: sheet_names,
             cached_xlsx_bytes,
             source_byte_len,
+            disk_source_byte_len,
             source_mtime_ms,
-            journal_ops: journal_ops.clone(),
+            source_crc32,
+            journal_entries: sequenced_ops,
+            latest_mutation_seq: initial_seq,
+            saved_mutation_seq: 0,
+            cached_snapshot_seq: 1,
             active_sheet_index,
-            csv_delimiter: b',',
+            csv_delimiter: manifest.csv_delimiter,
+            csv_include_bom: manifest.csv_include_bom,
         };
         let info = entry.to_info();
         self.tabs.insert(new_tab_id, entry);
@@ -2835,10 +3421,16 @@ impl DocumentManager {
             cached_sheet_names: completed.sheet_names,
             cached_xlsx_bytes: completed.xlsx_bytes.clone(),
             source_byte_len,
+            disk_source_byte_len: 0,
             source_mtime_ms: None,
-            journal_ops: Vec::new(),
+            source_crc32: None,
+            journal_entries: Vec::new(),
+            latest_mutation_seq: 1,
+            saved_mutation_seq: 0,
+            cached_snapshot_seq: 1,
             active_sheet_index: completed.active_sheet_index,
             csv_delimiter: b',',
+            csv_include_bom: true,
         };
         let info = entry.to_info();
         self.tabs.insert(new_tab_id, entry);
@@ -2978,21 +3570,26 @@ impl DocumentManager {
             entry.cached_sheet_names = wb.sheets.iter().map(|s| s.name.clone()).collect();
             entry.set_parsed(wb, formulas);
             entry.source_byte_len = xlsx_bytes.len();
+            entry.disk_source_byte_len = xlsx_bytes.len() as u64;
             entry.source_mtime_ms = fs::metadata(&abs_saved)
                 .ok()
                 .as_ref()
                 .and_then(metadata_mtime_unix_ms);
-            entry.journal_ops.clear();
+            entry.source_crc32 = Some(crc32fast::hash(&xlsx_bytes));
+            entry.journal_entries.clear();
+            let reload_seq = entry.advance_mutation_seq(None);
             if entry.active_sheet_index >= sheet_count {
                 entry.active_sheet_index = 0;
             }
             if is_in_place_xlsx {
                 entry.cached_xlsx_bytes = Vec::new();
+                entry.saved_mutation_seq = reload_seq;
                 entry.dirty = false;
             } else {
                 // Untitled, `.csv`, or `.xls` tabs used a temporary `lan-tab-<id>.xlsx` staging file;
                 // keep the merged colleague edits marked `dirty` in the tab until the user saves to target file!
                 entry.cached_xlsx_bytes = xlsx_bytes.clone();
+                entry.cached_snapshot_seq = reload_seq;
                 entry.dirty = true;
             }
             entry.to_info()
@@ -3039,7 +3636,7 @@ impl DocumentManager {
             .ok_or(DocumentError::TabNotFound(tab_id.0))?;
         if entry.format == DocumentFormat::Xlsx {
             if let Some(ref existing) = entry.file_path {
-                if existing.is_file() && entry.cached_xlsx_bytes.is_empty() && entry.journal_ops.is_empty() {
+                if existing.is_file() && entry.cached_xlsx_bytes.is_empty() && entry.journal_entries.is_empty() {
                     return Ok(existing.clone());
                 }
             }
@@ -3232,9 +3829,11 @@ pub struct PendingDiskSavePlan {
     pub abs_dest: PathBuf,
     pub target_format: DocumentFormat,
     pub csv_delimiter: u8,
+    pub csv_include_bom: bool,
     pub active_sheet_index: usize,
     pub xlsx_bytes: Vec<u8>,
     pub has_updated_xlsx: bool,
+    pub saved_mutation_seq: u64,
 }
 
 /// Completed off-thread disk save ready to commit back into [`DocumentManager`] on the UI thread.
@@ -3243,6 +3842,12 @@ pub struct CompletedDiskSave {
     pub tab_id: TabId,
     pub abs_dest: PathBuf,
     pub target_format: DocumentFormat,
+    pub csv_delimiter: u8,
+    pub csv_include_bom: bool,
+    pub saved_mutation_seq: u64,
+    pub saved_disk_byte_len: u64,
+    pub saved_disk_mtime_ms: Option<u64>,
+    pub saved_disk_crc32: u32,
     /// `(xlsx_bytes_if_needed_in_ram, sheet_names, active_sheet_index, saved_xlsx_byte_len)`
     pub updated_xlsx: Option<(Vec<u8>, Vec<String>, usize, usize)>,
 }
@@ -3279,14 +3884,25 @@ pub fn execute_disk_save(plan: PendingDiskSavePlan) -> Result<CompletedDiskSave,
                 drop(wb);
                 drop(deferred);
                 let saved_len = out_xlsx.len();
+                let disk_crc32 = crc32fast::hash(&out_xlsx);
                 atomic_write_file(&plan.abs_dest, &out_xlsx)?;
                 // `plan.abs_dest` is now on disk as `.xlsx`; drop `out_xlsx` so 0 B stays pinned in RAM!
                 drop(out_xlsx);
+                let disk_mtime = fs::metadata(&plan.abs_dest)
+                    .ok()
+                    .as_ref()
+                    .and_then(metadata_mtime_unix_ms);
                 crate::win_webview2::trim_host_process_memory();
                 Ok(CompletedDiskSave {
                     tab_id: plan.tab_id,
                     abs_dest: plan.abs_dest,
                     target_format: DocumentFormat::Xlsx,
+                    csv_delimiter: plan.csv_delimiter,
+                    csv_include_bom: plan.csv_include_bom,
+                    saved_mutation_seq: plan.saved_mutation_seq,
+                    saved_disk_byte_len: saved_len as u64,
+                    saved_disk_mtime_ms: disk_mtime,
+                    saved_disk_crc32: disk_crc32,
                     updated_xlsx: Some((Vec::new(), sheet_names, active_idx, saved_len)),
                 })
             }
@@ -3298,8 +3914,19 @@ pub fn execute_disk_save(plan: PendingDiskSavePlan) -> Result<CompletedDiskSave,
                     .ok_or_else(|| DocumentError::Format {
                         detail: "Bảng tính không có trang tính nào để xuất CSV.".to_string(),
                     })?;
-                let csv_bytes = write_csv_bytes(&wb, active_sheet.id, plan.csv_delimiter, true);
+                let csv_bytes = write_csv_bytes(
+                    &wb,
+                    active_sheet.id,
+                    plan.csv_delimiter,
+                    plan.csv_include_bom,
+                );
+                let saved_disk_len = csv_bytes.len() as u64;
+                let disk_crc32 = crc32fast::hash(&csv_bytes);
                 atomic_write_file(&plan.abs_dest, &csv_bytes)?;
+                let disk_mtime = fs::metadata(&plan.abs_dest)
+                    .ok()
+                    .as_ref()
+                    .and_then(metadata_mtime_unix_ms);
                 let updated = if plan.has_updated_xlsx {
                     let src = MapFormulaSource::from_deferred(&deferred);
                     let backing_xlsx =
@@ -3317,6 +3944,12 @@ pub fn execute_disk_save(plan: PendingDiskSavePlan) -> Result<CompletedDiskSave,
                     tab_id: plan.tab_id,
                     abs_dest: plan.abs_dest,
                     target_format: DocumentFormat::Csv,
+                    csv_delimiter: plan.csv_delimiter,
+                    csv_include_bom: plan.csv_include_bom,
+                    saved_mutation_seq: plan.saved_mutation_seq,
+                    saved_disk_byte_len: saved_disk_len,
+                    saved_disk_mtime_ms: disk_mtime,
+                    saved_disk_crc32: disk_crc32,
                     updated_xlsx: updated,
                 })
             }
@@ -3342,9 +3975,11 @@ pub fn execute_disk_save(plan: PendingDiskSavePlan) -> Result<CompletedDiskSave,
         .unwrap_or(plan.active_sheet_index);
     let saved_len = plan.xlsx_bytes.len();
 
-    match plan.target_format {
+    let (saved_disk_byte_len, saved_disk_crc32) = match plan.target_format {
         DocumentFormat::Xlsx => {
+            let crc = crc32fast::hash(&plan.xlsx_bytes);
             atomic_write_file(&plan.abs_dest, &plan.xlsx_bytes)?;
+            (saved_len as u64, crc)
         }
         DocumentFormat::Csv => {
             let (wb, _) = read_xlsx_bytes(&plan.xlsx_bytes, &LoadOptions::default()).map_err(|e| {
@@ -3359,9 +3994,16 @@ pub fn execute_disk_save(plan: PendingDiskSavePlan) -> Result<CompletedDiskSave,
                 .ok_or_else(|| DocumentError::Format {
                     detail: "Bảng tính không có trang tính nào để xuất CSV.".to_string(),
                 })?;
-            // Include UTF-8 BOM (`true`) so Excel on Windows opens Vietnamese diacritics cleanly.
-            let csv_bytes = write_csv_bytes(&wb, active_sheet.id, plan.csv_delimiter, true);
+            let csv_bytes = write_csv_bytes(
+                &wb,
+                active_sheet.id,
+                plan.csv_delimiter,
+                plan.csv_include_bom,
+            );
+            let len = csv_bytes.len() as u64;
+            let crc = crc32fast::hash(&csv_bytes);
             atomic_write_file(&plan.abs_dest, &csv_bytes)?;
+            (len, crc)
         }
         DocumentFormat::Xls => {
             return Err(DocumentError::Format {
@@ -3369,7 +4011,11 @@ pub fn execute_disk_save(plan: PendingDiskSavePlan) -> Result<CompletedDiskSave,
                     .to_string(),
             });
         }
-    }
+    };
+    let saved_disk_mtime_ms = fs::metadata(&plan.abs_dest)
+        .ok()
+        .as_ref()
+        .and_then(metadata_mtime_unix_ms);
 
     let cached_after = if plan.target_format == DocumentFormat::Xlsx {
         Vec::new()
@@ -3381,6 +4027,12 @@ pub fn execute_disk_save(plan: PendingDiskSavePlan) -> Result<CompletedDiskSave,
         tab_id: plan.tab_id,
         abs_dest: plan.abs_dest,
         target_format: plan.target_format,
+        csv_delimiter: plan.csv_delimiter,
+        csv_include_bom: plan.csv_include_bom,
+        saved_mutation_seq: plan.saved_mutation_seq,
+        saved_disk_byte_len,
+        saved_disk_mtime_ms,
+        saved_disk_crc32,
         updated_xlsx: updated_xlsx.map(|(names, idx)| (cached_after, names, idx, saved_len)),
     })
 }
@@ -3533,19 +4185,72 @@ pub fn prepare_lan_reload_from_disk(saved_xlsx_path: &Path) -> Result<PreparedLa
     })
 }
 
-fn strip_verbatim_win_prefix(raw: &str) -> &str {
-    raw.strip_prefix(r"\\?\UNC\")
-        .or_else(|| raw.strip_prefix(r"\\?\"))
-        .unwrap_or(raw)
+const MAX_INLINE_RECOVERY_SOURCE_CRC_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Checks whether a recovery session's backing `original_path` on disk changed (`size`, `mtime`,
+/// or `CRC-32`) or went missing since the recovery checkpoint was recorded.
+fn inspect_recovery_source_status(manifest: &RecoveryManifest) -> (bool, bool) {
+    let Some(ref orig_str) = manifest.original_path else {
+        return (false, false);
+    };
+    let orig_path = Path::new(orig_str);
+    let Ok(meta) = fs::metadata(orig_path) else {
+        return (true, true);
+    };
+    if !meta.is_file() {
+        return (true, true);
+    }
+    if manifest.source_byte_len > 0 && meta.len() != manifest.source_byte_len {
+        return (true, false);
+    }
+    if manifest.source_mtime_ms > 0 {
+        let cur_mtime = metadata_mtime_unix_ms(&meta).unwrap_or(0);
+        if cur_mtime > 0 && cur_mtime != manifest.source_mtime_ms {
+            return (true, false);
+        }
+    }
+    if manifest.source_crc32 != 0 && meta.len() <= MAX_INLINE_RECOVERY_SOURCE_CRC_BYTES {
+        if let Ok(bytes) = fs::read(orig_path) {
+            if crc32fast::hash(&bytes) != manifest.source_crc32 {
+                return (true, false);
+            }
+        }
+    }
+    (false, false)
+}
+
+fn extract_display_file_name(cleaned_path: &str) -> String {
+    cleaned_path
+        .rsplit(['\\', '/'])
+        .find(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| cleaned_path.to_string())
 }
 
 fn path_segments_for_display(path: &Path) -> Vec<String> {
-    use std::path::Component;
+    let cleaned = clean_windows_path_string(&path.to_string_lossy());
+    if let Some(unc_tail) = cleaned.strip_prefix(r"\\") {
+        let parts: Vec<&str> = unc_tail.split('\\').filter(|s| !s.is_empty()).collect();
+        if parts.len() >= 2 {
+            let mut segs = Vec::with_capacity(parts.len() - 1);
+            segs.push(format!(r"\\{}\{}", parts[0], parts[1]));
+            for seg in &parts[2..] {
+                segs.push((*seg).to_string());
+            }
+            return segs;
+        }
+    }
     let mut segs = Vec::new();
-    for comp in path.components() {
+    for comp in Path::new(if cleaned.is_empty() {
+        path.to_str().unwrap_or("")
+    } else {
+        cleaned.as_str()
+    })
+    .components()
+    {
         match comp {
             Component::Prefix(p) => {
-                let s = strip_verbatim_win_prefix(&p.as_os_str().to_string_lossy()).to_string();
+                let s = clean_windows_path_string(&p.as_os_str().to_string_lossy());
                 if !s.is_empty() {
                     segs.push(s);
                 }
@@ -3563,10 +4268,29 @@ fn path_segments_for_display(path: &Path) -> Vec<String> {
 }
 
 fn format_recent_folder_display(file_path: &Path) -> String {
-    let Some(parent) = file_path.parent() else {
-        return String::new();
+    let cleaned = clean_windows_path_string(&file_path.to_string_lossy());
+    let mut segs = if let Some(unc_tail) = cleaned.strip_prefix(r"\\") {
+        let parts: Vec<&str> = unc_tail.split('\\').filter(|s| !s.is_empty()).collect();
+        if parts.len() < 3 {
+            return if parts.len() == 2 {
+                format!(r"\\{}\{}", parts[0], parts[1])
+            } else {
+                String::new()
+            };
+        }
+        let mut s = Vec::with_capacity(parts.len() - 2);
+        s.push(format!(r"\\{}\{}", parts[0], parts[1]));
+        for dir_seg in &parts[2..parts.len() - 1] {
+            s.push((*dir_seg).to_string());
+        }
+        s
+    } else {
+        let Some(parent) = file_path.parent() else {
+            return String::new();
+        };
+        path_segments_for_display(parent)
     };
-    let mut segs = path_segments_for_display(parent);
+
     if let Some(home_os) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
         let home_segs = path_segments_for_display(Path::new(&home_os));
         if !home_segs.is_empty() && segs.len() > home_segs.len() {
@@ -3608,7 +4332,8 @@ fn load_persisted_recent_files(json_path: &Path) -> Vec<RecentFileEntry> {
     let mut deduped = Vec::with_capacity(parsed.len().min(MAX_RECENT_FILES));
     let mut seen = BTreeSet::new();
     for mut item in parsed {
-        let clean_str = strip_verbatim_win_prefix(item.path.trim()).to_string();
+        let raw_trimmed = item.path.trim();
+        let clean_str = clean_windows_path_string(raw_trimmed);
         if clean_str.is_empty() {
             continue;
         }
@@ -3616,8 +4341,14 @@ fn load_persisted_recent_files(json_path: &Path) -> Vec<RecentFileEntry> {
         if !seen.insert(norm) {
             continue;
         }
-        if item.folder_display.trim().is_empty() {
+        let needs_folder_heal = item.folder_display.trim().is_empty()
+            || clean_str != raw_trimmed
+            || (clean_str.starts_with(r"\\") && !item.folder_display.starts_with(r"\\"));
+        if needs_folder_heal {
             item.folder_display = format_recent_folder_display(Path::new(&clean_str));
+        }
+        if item.title.trim().is_empty() {
+            item.title = extract_display_file_name(&clean_str);
         }
         item.path = clean_str;
         deduped.push(item);

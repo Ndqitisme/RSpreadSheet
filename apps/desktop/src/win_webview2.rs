@@ -605,6 +605,8 @@ pub struct DialogLocaleStrings {
     pub filter_xlsx: &'static str,
     pub filter_xls: &'static str,
     pub filter_csv: &'static str,
+    pub filter_tsv: &'static str,
+    pub filter_txt: &'static str,
     pub filter_all: &'static str,
     pub filter_pdf: &'static str,
 }
@@ -617,10 +619,12 @@ pub fn dialog_strings_for_locale(locale: &str) -> DialogLocaleStrings {
             open_title: "打开工作簿 — RSpreadsheet",
             save_title: "保存工作簿 — RSpreadsheet",
             export_pdf_title: "导出矢量 PDF — RSpreadsheet",
-            filter_spreadsheets: "电子表格 (*.xlsx;*.xls;*.csv)",
+            filter_spreadsheets: "电子表格 (*.xlsx;*.xls;*.csv;*.tsv;*.txt)",
             filter_xlsx: "Excel OpenXML (*.xlsx)",
             filter_xls: "Excel 97-2003 (*.xls)",
             filter_csv: "CSV UTF-8 (*.csv)",
+            filter_tsv: "TSV 制表符分隔 (*.tsv)",
+            filter_txt: "分隔文本 (*.txt)",
             filter_all: "所有文件 (*.*)",
             filter_pdf: "矢量 PDF 文档 (*.pdf)",
         }
@@ -629,10 +633,12 @@ pub fn dialog_strings_for_locale(locale: &str) -> DialogLocaleStrings {
             open_title: "Open Spreadsheet — RSpreadsheet",
             save_title: "Save Spreadsheet — RSpreadsheet",
             export_pdf_title: "Export Vector PDF — RSpreadsheet",
-            filter_spreadsheets: "Spreadsheets (*.xlsx;*.xls;*.csv)",
+            filter_spreadsheets: "Spreadsheets (*.xlsx;*.xls;*.csv;*.tsv;*.txt)",
             filter_xlsx: "Excel OpenXML (*.xlsx)",
             filter_xls: "Excel 97-2003 (*.xls)",
             filter_csv: "CSV UTF-8 (*.csv)",
+            filter_tsv: "TSV Tab-Delimited (*.tsv)",
+            filter_txt: "Delimited Text (*.txt)",
             filter_all: "All Files (*.*)",
             filter_pdf: "Vector PDF Document (*.pdf)",
         }
@@ -641,10 +647,12 @@ pub fn dialog_strings_for_locale(locale: &str) -> DialogLocaleStrings {
             open_title: "Mở bảng tính — RSpreadsheet",
             save_title: "Lưu bảng tính — RSpreadsheet",
             export_pdf_title: "Xuất PDF Vector — RSpreadsheet",
-            filter_spreadsheets: "Bảng tính (*.xlsx;*.xls;*.csv)",
+            filter_spreadsheets: "Bảng tính (*.xlsx;*.xls;*.csv;*.tsv;*.txt)",
             filter_xlsx: "Excel OpenXML (*.xlsx)",
             filter_xls: "Excel 97-2003 (*.xls)",
             filter_csv: "CSV UTF-8 (*.csv)",
+            filter_tsv: "TSV phân tách Tab (*.tsv)",
+            filter_txt: "Văn bản phân tách cột (*.txt)",
             filter_all: "Tất cả tệp (*.*)",
             filter_pdf: "Tài liệu PDF Vector (*.pdf)",
         }
@@ -852,11 +860,13 @@ mod win32_dialogs {
             let filters_owned: Vec<(HSTRING, HSTRING)> = vec![
                 (
                     HSTRING::from(strings.filter_spreadsheets),
-                    HSTRING::from("*.xlsx;*.xls;*.csv"),
+                    HSTRING::from("*.xlsx;*.xls;*.csv;*.tsv;*.txt"),
                 ),
                 (HSTRING::from(strings.filter_xlsx), HSTRING::from("*.xlsx")),
                 (HSTRING::from(strings.filter_xls), HSTRING::from("*.xls")),
                 (HSTRING::from(strings.filter_csv), HSTRING::from("*.csv")),
+                (HSTRING::from(strings.filter_tsv), HSTRING::from("*.tsv")),
+                (HSTRING::from(strings.filter_txt), HSTRING::from("*.txt")),
                 (HSTRING::from(strings.filter_all), HSTRING::from("*.*")),
             ];
             let specs: Vec<COMDLG_FILTERSPEC> = filters_owned
@@ -928,15 +938,26 @@ mod win32_dialogs {
                     "pdf",
                 )
             } else {
-                let is_csv_suggested = suggested_file_name.to_ascii_lowercase().ends_with(".csv");
+                let lower = suggested_file_name.to_ascii_lowercase();
+                let (idx, ext) = if lower.ends_with(".csv") {
+                    (2, "csv")
+                } else if lower.ends_with(".tsv") {
+                    (3, "tsv")
+                } else if lower.ends_with(".txt") {
+                    (4, "txt")
+                } else {
+                    (1, "xlsx")
+                };
                 (
                     vec![
                         (HSTRING::from(strings.filter_xlsx), HSTRING::from("*.xlsx")),
                         (HSTRING::from(strings.filter_csv), HSTRING::from("*.csv")),
+                        (HSTRING::from(strings.filter_tsv), HSTRING::from("*.tsv")),
+                        (HSTRING::from(strings.filter_txt), HSTRING::from("*.txt")),
                     ],
                     strings.save_title,
-                    if is_csv_suggested { 2 } else { 1 },
-                    if is_csv_suggested { "csv" } else { "xlsx" },
+                    idx,
+                    ext,
                 )
             };
 

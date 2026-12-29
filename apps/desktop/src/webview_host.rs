@@ -2952,10 +2952,11 @@ fn handle_completed_file_dialog(
                 return;
             };
             router_rc.borrow_mut().drain_pending_recovery_writes();
-            let plan_res = router_rc.borrow().docs.prepare_save_tab_as(
+            let plan_res = router_rc.borrow().docs.prepare_save_tab_as_with_seq(
                 TabId(tab_id),
                 &dest_path,
                 xlsx_bytes.as_deref(),
+                snapshot_seq,
             );
             match plan_res {
                 Ok(plan) => {
@@ -3192,12 +3193,17 @@ fn handle_async_host_op_completed(
             from_save_dialog,
             result,
         } => {
+            router_rc.borrow_mut().drain_pending_recovery_writes();
             let resp = match result.and_then(|c| router_rc.borrow_mut().docs.commit_completed_disk_save(c)) {
                 Ok(info) => {
                     {
                         let mut r = router_rc.borrow_mut();
                         r.clear_recovery_write_error(TabId(tab_id));
-                        r.record_tab_snapshot_commit(TabId(tab_id), snapshot_seq);
+                        if info.dirty {
+                            r.bump_client_snapshot_seq(TabId(tab_id), snapshot_seq);
+                        } else {
+                            r.record_tab_snapshot_commit(TabId(tab_id), snapshot_seq);
+                        }
                     }
                     window.set_title(&format!("{} — RSpreadsheet", info.title));
                     let (tabs, recent_files) = {

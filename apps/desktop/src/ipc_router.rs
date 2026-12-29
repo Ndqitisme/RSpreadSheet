@@ -12,9 +12,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::document_manager::{
-    DocumentError, DocumentManager, LanSessionMetadata, OpenedTabPayload, PendingDiskSavePlan,
-    PendingRecoveryWrite, PreparedLanRecoveryPlan, RecoveryManifest, TabCloseOutcome, TabId,
-    convert_xls_to_xlsx_bytes,
+    DocumentError, DocumentFormat, DocumentManager, LanSessionMetadata, OpenedTabPayload,
+    PendingDiskSavePlan, PendingRecoveryWrite, PreparedLanRecoveryPlan, RecoveryManifest,
+    TabCloseOutcome, TabDocumentInfo, TabId, clean_display_path_str, convert_xls_to_xlsx_bytes,
 };
 use crate::file_assoc::{
     RegistryBackend, register_current_user_file_associations,
@@ -721,7 +721,7 @@ impl IpcRouter {
             .filter(|&latest| seq <= latest)
     }
 
-    fn bump_client_snapshot_seq(&mut self, tab_id: TabId, snapshot_seq: Option<u64>) {
+    pub(crate) fn bump_client_snapshot_seq(&mut self, tab_id: TabId, snapshot_seq: Option<u64>) {
         if let Some(seq) = snapshot_seq.filter(|&s| s > 0) {
             let entry = self.latest_snapshot_seq_by_tab.entry(tab_id).or_insert(0);
             if seq > *entry {
@@ -772,7 +772,9 @@ impl IpcRouter {
             });
         }
 
-        let pending = self.docs.stage_tab_snapshot_and_recovery(tab_id, xlsx_bytes)?;
+        let pending = self
+            .docs
+            .stage_tab_snapshot_and_recovery_with_seq(tab_id, xlsx_bytes, client_seq)?;
         let manifest = pending.manifest.clone();
         self.enqueue_async_recovery_write(pending)?;
         self.bump_client_snapshot_seq(tab_id, client_seq);
@@ -1175,7 +1177,12 @@ impl IpcRouter {
                         let tab_already_dirty =
                             self.docs.tab_info(tid).map(|t| t.dirty).unwrap_or(false);
                         if mark_dirty || tab_already_dirty {
-                            match self.docs.stage_tab_journal_append(tid, ops, active_sheet) {
+                            match self.docs.stage_tab_journal_append_with_seq(
+                                tid,
+                                ops,
+                                active_sheet,
+                                snapshot_seq,
+                            ) {
                                 Ok(pending) => {
                                     if let Err(err) = pending.commit_to_disk() {
                                         return self.map_doc_error(rid, err);
@@ -1195,12 +1202,19 @@ impl IpcRouter {
                                     .map(|t| t.dirty)
                                     .unwrap_or(false);
                                 if mark_dirty || tab_already_dirty {
-                                    if let Err(err) =
-                                        self.docs.sync_tab_snapshot_and_autosave(tid, &bytes)
-                                    {
-                                        return self.map_doc_error(rid, err);
+                                    match self.docs.stage_tab_snapshot_and_recovery_with_seq(
+                                        tid,
+                                        &bytes,
+                                        snapshot_seq,
+                                    ) {
+                                        Ok(pending) => {
+                                            if let Err(err) = pending.commit_to_disk() {
+                                                return self.map_doc_error(rid, err);
+                                            }
+                                            self.recovery_queue.clear_error_for_tab(tid);
+                                        }
+                                        Err(err) => return self.map_doc_error(rid, err),
                                     }
-                                    self.recovery_queue.clear_error_for_tab(tid);
                                 } else {
                                     let _ = self.docs.refresh_clean_tab_snapshot(tid, &bytes);
                                 }
@@ -1338,7 +1352,11 @@ impl IpcRouter {
                             .filter(|b| !b.is_empty())
                             .and_then(|prev_bytes| {
                                 self.docs
-                                    .stage_tab_snapshot_and_recovery(prev_id, &prev_bytes)
+                                    .stage_tab_snapshot_and_recovery_with_seq(
+                                        prev_id,
+                                        &prev_bytes,
+                                        prev_seq,
+                                    )
                                     .ok()
                             });
                         if let Some(pending) = staged {
@@ -1449,14 +1467,38 @@ impl IpcRouter {
                     .get("activeSheetIndex")
                     .and_then(Value::as_u64)
                     .map(|n| n as usize);
-                match self.docs.set_tab_dirty(tab_id, dirty, active_sheet) {
-                    Ok(info) => IpcDispatchOutcome::respond(IpcResponse::ok(
-                        rid,
-                        json!({
-                            "tab": info,
-                            "tabs": self.docs.list_tabs(),
-                        }),
-                    )),
+                let snapshot_seq = extract_snapshot_seq(&req.params);
+                if dirty {
+                    if let Some(seq) = snapshot_seq {
+                        if self.stale_snapshot_seq(tab_id, seq).is_some() {
+                            return match self.docs.tab_info(tab_id) {
+                                Ok(info) => IpcDispatchOutcome::respond(IpcResponse::ok(
+                                    rid,
+                                    json!({
+                                        "tab": info,
+                                        "tabs": self.docs.list_tabs(),
+                                        "staleIgnored": true,
+                                    }),
+                                )),
+                                Err(err) => self.map_doc_error(rid, err),
+                            };
+                        }
+                    }
+                }
+                match self
+                    .docs
+                    .set_tab_dirty_with_seq(tab_id, dirty, active_sheet, snapshot_seq)
+                {
+                    Ok(info) => {
+                        self.bump_client_snapshot_seq(tab_id, snapshot_seq);
+                        IpcDispatchOutcome::respond(IpcResponse::ok(
+                            rid,
+                            json!({
+                                "tab": info,
+                                "tabs": self.docs.list_tabs(),
+                            }),
+                        ))
+                    }
                     Err(err) => self.map_doc_error(rid, err),
                 }
             }
@@ -1492,22 +1534,58 @@ impl IpcRouter {
                 let Some(path_str) = req.params.get("path").and_then(Value::as_str) else {
                     return missing_param_outcome(rid, "path");
                 };
-                let target_path = Path::new(path_str);
-                if !target_path.is_file() {
-                    let updated = self.docs.remove_recent_file(path_str);
-                    return IpcDispatchOutcome::respond(IpcResponse::err_with_details(
-                        rid,
-                        "RECENT_FILE_MISSING",
-                        format!(
-                            "Không tìm thấy tệp {:?} trên ổ đĩa. Mục này đã được xóa khỏi danh sách Gần đây.",
-                            path_str
-                        ),
-                        false,
-                        Some(json!({
-                            "path": path_str,
-                            "recentFiles": updated,
-                        })),
-                    ));
+                let cleaned_path_str = clean_display_path_str(path_str);
+                let effective_str = if cleaned_path_str.is_empty() {
+                    path_str
+                } else {
+                    cleaned_path_str.as_str()
+                };
+                let target_path = Path::new(effective_str);
+                match std::fs::metadata(target_path) {
+                    Ok(meta) if meta.is_file() => {}
+                    Ok(_) => {
+                        let updated = self.docs.remove_recent_file(effective_str);
+                        return IpcDispatchOutcome::respond(IpcResponse::err_with_details(
+                            rid,
+                            "RECENT_FILE_MISSING",
+                            format!(
+                                "Không tìm thấy tệp {:?} trên ổ đĩa. Mục này đã được xóa khỏi danh sách Gần đây.",
+                                effective_str
+                            ),
+                            false,
+                            Some(json!({
+                                "path": effective_str,
+                                "recentFiles": updated,
+                            })),
+                        ));
+                    }
+                    Err(err) => {
+                        let is_temp_net_unavailable =
+                            matches!(err.raw_os_error(), Some(53 | 64 | 67 | 1222 | 1231));
+                        if is_temp_net_unavailable {
+                            return self.map_doc_error(
+                                rid,
+                                DocumentError::Io {
+                                    path: target_path.to_path_buf(),
+                                    detail: err.to_string(),
+                                },
+                            );
+                        }
+                        let updated = self.docs.remove_recent_file(effective_str);
+                        return IpcDispatchOutcome::respond(IpcResponse::err_with_details(
+                            rid,
+                            "RECENT_FILE_MISSING",
+                            format!(
+                                "Không tìm thấy tệp {:?} trên ổ đĩa. Mục này đã được xóa khỏi danh sách Gần đây.",
+                                effective_str
+                            ),
+                            false,
+                            Some(json!({
+                                "path": effective_str,
+                                "recentFiles": updated,
+                            })),
+                        ));
+                    }
                 }
                 if self.async_file_open {
                     return IpcDispatchOutcome::defer_to_host(HostSideEffect::OpenFilePathAsync {
@@ -1605,7 +1683,10 @@ impl IpcRouter {
                     };
 
                 if self.async_file_open {
-                    match self.docs.prepare_save_tab(tab_id, latest_bytes.as_deref()) {
+                    match self
+                        .docs
+                        .prepare_save_tab_with_seq(tab_id, latest_bytes.as_deref(), snapshot_seq)
+                    {
                         Ok(plan) => {
                             return IpcDispatchOutcome::defer_to_host(HostSideEffect::FileSaveAsync {
                                 request_id: rid,
@@ -1626,12 +1707,7 @@ impl IpcRouter {
                                 let suggested = self
                                     .docs
                                     .tab_info(tab_id)
-                                    .map(|t| {
-                                        Path::new(&t.title)
-                                            .with_extension("xlsx")
-                                            .to_string_lossy()
-                                            .into_owned()
-                                    })
+                                    .map(|t| suggested_save_as_filename(&t))
                                     .unwrap_or_else(|_| "Workbook.xlsx".to_string());
                                 return IpcDispatchOutcome::defer_to_host(
                                     HostSideEffect::SaveFileDialog {
@@ -1656,10 +1732,17 @@ impl IpcRouter {
                     }
                 }
 
-                match self.docs.save_tab(tab_id, latest_bytes.as_deref()) {
+                match self
+                    .docs
+                    .save_tab_with_seq(tab_id, latest_bytes.as_deref(), snapshot_seq)
+                {
                     Ok(info) => {
                         self.recovery_queue.clear_error_for_tab(tab_id);
-                        self.record_tab_snapshot_commit(tab_id, snapshot_seq);
+                        if info.dirty {
+                            self.bump_client_snapshot_seq(tab_id, snapshot_seq);
+                        } else {
+                            self.record_tab_snapshot_commit(tab_id, snapshot_seq);
+                        }
                         IpcDispatchOutcome::respond(IpcResponse::ok(
                             rid,
                             json!({
@@ -1680,12 +1763,7 @@ impl IpcRouter {
                             let suggested = self
                                 .docs
                                 .tab_info(tab_id)
-                                .map(|t| {
-                                    Path::new(&t.title)
-                                        .with_extension("xlsx")
-                                        .to_string_lossy()
-                                        .into_owned()
-                                })
+                                .map(|t| suggested_save_as_filename(&t))
                                 .unwrap_or_else(|_| "Workbook.xlsx".to_string());
                             IpcDispatchOutcome::defer_to_host(HostSideEffect::SaveFileDialog {
                                 request_id: rid,
@@ -1731,10 +1809,11 @@ impl IpcRouter {
 
                 if let Some(dest_str) = req.params.get("path").and_then(Value::as_str) {
                     if self.async_file_open {
-                        return match self.docs.prepare_save_tab_as(
+                        return match self.docs.prepare_save_tab_as_with_seq(
                             tab_id,
                             Path::new(dest_str),
                             latest_bytes.as_deref(),
+                            snapshot_seq,
                         ) {
                             Ok(plan) => {
                                 IpcDispatchOutcome::defer_to_host(HostSideEffect::FileSaveAsync {
@@ -1746,20 +1825,26 @@ impl IpcRouter {
                             Err(err) => self.map_doc_error(rid, err),
                         };
                     }
-                    match self.docs.save_tab_as(
+                    match self.docs.save_tab_as_with_seq(
                         tab_id,
                         Path::new(dest_str),
                         latest_bytes.as_deref(),
+                        snapshot_seq,
                     ) {
                         Ok(info) => {
                             self.recovery_queue.clear_error_for_tab(tab_id);
-                            self.record_tab_snapshot_commit(tab_id, snapshot_seq);
+                            if info.dirty {
+                                self.bump_client_snapshot_seq(tab_id, snapshot_seq);
+                            } else {
+                                self.record_tab_snapshot_commit(tab_id, snapshot_seq);
+                            }
                             IpcDispatchOutcome::respond(IpcResponse::ok(
                                 rid,
                                 json!({
                                     "saved": true,
                                     "tab": info,
                                     "tabs": self.docs.list_tabs(),
+                                    "recentFiles": self.docs.list_recent_files(),
                                 }),
                             ))
                         }
@@ -1769,12 +1854,7 @@ impl IpcRouter {
                     let suggested = self
                         .docs
                         .tab_info(tab_id)
-                        .map(|t| {
-                            Path::new(&t.title)
-                                .with_extension("xlsx")
-                                .to_string_lossy()
-                                .into_owned()
-                        })
+                        .map(|t| suggested_save_as_filename(&t))
                         .unwrap_or_else(|_| "Workbook.xlsx".to_string());
                     IpcDispatchOutcome::defer_to_host(HostSideEffect::SaveFileDialog {
                         request_id: rid,
@@ -1812,7 +1892,9 @@ impl IpcRouter {
                 }
                 let staged =
                     match self.take_request_payload_bytes(tab_id, &req.params, "xlsxBase64") {
-                        Ok(Some(bytes)) => self.docs.stage_tab_snapshot_and_recovery(tab_id, &bytes),
+                        Ok(Some(bytes)) => self
+                            .docs
+                            .stage_tab_snapshot_and_recovery_with_seq(tab_id, &bytes, snapshot_seq),
                         Ok(None) => self.docs.stage_recovery_write(tab_id),
                         Err(msg) => {
                             return IpcDispatchOutcome::respond(IpcResponse::err(
@@ -1887,10 +1969,12 @@ impl IpcRouter {
                         }),
                     ));
                 }
-                match self
-                    .docs
-                    .stage_tab_journal_append(tab_id, ops.clone(), active_sheet)
-                {
+                match self.docs.stage_tab_journal_append_with_seq(
+                    tab_id,
+                    ops.clone(),
+                    active_sheet,
+                    snapshot_seq,
+                ) {
                     Ok(pending) => {
                         let manifest = pending.manifest.clone();
                         match self.enqueue_async_recovery_write(pending) {
@@ -1932,7 +2016,15 @@ impl IpcRouter {
                 let Some(tab_id) = extract_tab_id(&req.params) else {
                     return missing_param_outcome(rid, "tabId");
                 };
-                match self.docs.restore_recovery_session(tab_id) {
+                let restore_as_new = req
+                    .params
+                    .get("restoreAsNew")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                match self
+                    .docs
+                    .restore_recovery_session_with_options(tab_id, restore_as_new)
+                {
                     Ok(opened) => self.build_opened_tab_outcome(rid, opened),
                     Err(err) => self.map_doc_error(rid, err),
                 }
@@ -2459,6 +2551,22 @@ impl Drop for IpcRouter {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+fn suggested_save_as_filename(tab: &TabDocumentInfo) -> String {
+    let ext = if tab.format == DocumentFormat::Csv {
+        Path::new(&tab.title)
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| !e.is_empty())
+            .unwrap_or("csv")
+    } else {
+        "xlsx"
+    };
+    Path::new(&tab.title)
+        .with_extension(ext)
+        .to_string_lossy()
+        .into_owned()
 }
 
 fn extract_tab_id(params: &Value) -> Option<TabId> {
