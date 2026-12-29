@@ -17,7 +17,7 @@ const WASM_MAGIC = [0x00, 0x61, 0x73, 0x6d] as const;
  * while remaining 100% CSP-compliant (no `eval` or `new Function`).
  */
 // hygiene-ignore: HYG-DUP-FUNC -- gói lá zero-dependency độc lập không kéo chéo runtime @rspreadsheet/wasm
-function dynamicImportRuntime(parts: readonly string[]): Promise<unknown> {
+export function dynamicImportRuntime(parts: readonly string[]): Promise<unknown> {
   let specifier = '';
   for (let i = 0; i < parts.length; i++) {
     specifier += parts[i];
@@ -56,21 +56,8 @@ export function resolveScriptBaseUrl(
     return resolveUrlAgainstPage(withSlash);
   }
   if (defaultBaseUrl) return defaultBaseUrl;
-  if (typeof document !== 'undefined') {
-    const cur = document.currentScript as HTMLScriptElement | null;
-    if (cur?.src) {
-      const resolved = tryResolveUrlHref('./', cur.src);
-      if (resolved !== null) return resolved;
-    }
-    const scripts = document.scripts;
-    for (let i = scripts.length - 1; i >= 0; i--) {
-      const src = scripts[i]?.src;
-      if (src && scriptSrcPattern.test(src)) {
-        const resolved = tryResolveUrlHref('./', src);
-        if (resolved !== null) return resolved;
-      }
-    }
-  }
+  const scriptBase = captureCurrentScriptBaseUrl(scriptSrcPattern);
+  if (scriptBase) return scriptBase;
   if (typeof location !== 'undefined' && location.href) {
     const resolved = tryResolveUrlHref('./', location.href);
     if (resolved !== null) return resolved;
@@ -316,7 +303,7 @@ export async function lazyConvertXlsToXlsxShared(params: {
   let converter = getCached();
   if (!converter) {
     try {
-      const mod = (await import(/* @vite-ignore */ loaderUrl)) as {
+      const mod = (await dynamicImportRuntime([loaderUrl])) as {
         convertXlsToXlsx?: (bytes: Uint8Array) => Promise<Uint8Array>;
       };
       if (typeof mod.convertXlsToXlsx === 'function') {

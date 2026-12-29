@@ -7,6 +7,7 @@
 import type { WasmBinaryInput } from './types.js';
 import { CodedViewerError } from './sniff.js';
 import {
+  dynamicImportRuntime,
   fetchWasmBinaryWithFallback,
   inflateGzipBytes as inflateGzipBytesShared,
   isGzipBytes,
@@ -119,6 +120,8 @@ export interface LoadViewerWasmOptions {
 }
 
 let defaultBaseUrl = '';
+let defaultWasmGzUrl = '';
+let defaultWasmRawUrl = '';
 let registeredPkgLoader: (() => Promise<ViewerPkgGlue>) | null = null;
 
 let viewerRuntimeGeneration = 0;
@@ -129,6 +132,12 @@ let activePkg: ViewerPkgGlue | null = null;
 /** Registers the synchronously captured script base URL (called by IIFE/ESM entry at load time). */
 export function setDefaultAssetBaseUrl(url: string): void {
   if (url) defaultBaseUrl = url;
+}
+
+/** Registers bundler-resolvable default `.wasm.gz` and `.wasm` asset URLs (Vite / Webpack / Rollup). */
+export function setDefaultWasmAssetUrls(gzUrl: string, rawUrl: string): void {
+  if (gzUrl) defaultWasmGzUrl = gzUrl;
+  if (rawUrl) defaultWasmRawUrl = rawUrl;
 }
 
 /** Registers the viewer WASM JS glue provider (inlined in IIFE or relative import in ESM). */
@@ -166,11 +175,21 @@ export function fetchWasmBinary(
 async function resolveWasmModuleSource(
   options: LoadViewerWasmOptions,
 ): Promise<Uint8Array | WebAssembly.Module> {
-  const base = resolveAssetBaseUrl(options.baseUrl);
+  const useBundlerAssetUrls =
+    !options.baseUrl && (defaultWasmGzUrl.length > 0 || defaultWasmRawUrl.length > 0);
+  const base = useBundlerAssetUrls ? '' : resolveAssetBaseUrl(options.baseUrl);
+  const defaultGzUrl =
+    useBundlerAssetUrls && defaultWasmGzUrl
+      ? defaultWasmGzUrl
+      : `${base}${VIEWER_WASM_GZ_NAME}`;
+  const defaultRawUrl =
+    useBundlerAssetUrls && defaultWasmRawUrl
+      ? defaultWasmRawUrl
+      : `${base}${VIEWER_WASM_RAW_NAME}`;
   return resolveWasmBinaryInput({
     input: options.wasmUrl,
-    defaultGzUrl: `${base}${VIEWER_WASM_GZ_NAME}`,
-    defaultRawUrl: `${base}${VIEWER_WASM_RAW_NAME}`,
+    defaultGzUrl,
+    defaultRawUrl,
     fetchImpl: options.fetch,
     createError: viewerLoadError,
   });
@@ -366,7 +385,7 @@ export async function lazyRecalculateUncachedXlsx(
       ? resolveUrlAgainstPage(options.fullLoaderUrl)
       : `${base}${FULL_LOADER_JS_NAME}`;
     try {
-      const mod = (await import(/* @vite-ignore */ loaderUrl)) as {
+      const mod = (await dynamicImportRuntime([loaderUrl])) as {
         recalculateXlsx?: (bytes: Uint8Array) => Promise<Uint8Array>;
       };
       if (typeof mod.recalculateXlsx === 'function') {
@@ -379,8 +398,7 @@ export async function lazyRecalculateUncachedXlsx(
       }
       // Fallback for ESM/Node environments with workspace package `@rspreadsheet/wasm`
       try {
-        const pkgName = '@rspreadsheet/wasm';
-        const mod = (await import(/* @vite-ignore */ pkgName)) as {
+        const mod = (await dynamicImportRuntime(['@rspreadsheet/', 'wasm'])) as {
           initWasm: () => Promise<{
             WorkbookEngine: {
               load_bytes(bytes: Uint8Array, recalc: boolean): {

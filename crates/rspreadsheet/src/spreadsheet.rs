@@ -570,10 +570,10 @@ impl Spreadsheet {
         Ok(bytes)
     }
 
-    /// Saves this workbook to an `.xlsx` file on disk.
+    /// Saves this workbook to an `.xlsx` file on disk atomically (sibling temp file + `fsync` + rename).
     pub fn save_xlsx(&self, path: impl AsRef<Path>) -> Result<(), SpreadsheetError> {
         let bytes = self.to_xlsx_bytes()?;
-        fs::write(path, bytes)?;
+        crate::atomic_io::atomic_write_file(path, &bytes)?;
         Ok(())
     }
 
@@ -589,7 +589,7 @@ impl Spreadsheet {
         Ok(write_csv_bytes(&self.wb, sid, sep, utf8_bom))
     }
 
-    /// Saves worksheet `sheet` to a `.csv` / `.tsv` file on disk.
+    /// Saves worksheet `sheet` to a `.csv` / `.tsv` file on disk atomically (sibling temp file + `fsync` + rename).
     pub fn save_csv(
         &self,
         sheet: usize,
@@ -598,7 +598,7 @@ impl Spreadsheet {
         utf8_bom: bool,
     ) -> Result<(), SpreadsheetError> {
         let bytes = self.to_csv_bytes(sheet, delimiter, utf8_bom)?;
-        fs::write(path, bytes)?;
+        crate::atomic_io::atomic_write_file(path, &bytes)?;
         Ok(())
     }
 

@@ -6,6 +6,7 @@
  */
 
 import type {
+  SheetChangePayload,
   ViewerError,
   ViewerInstance,
   ViewerLocale,
@@ -51,32 +52,39 @@ export interface VueComponentContext {
   _rsvLoad(src: ViewerSource | null | undefined): Promise<void>;
 }
 
+export type ViewerVuePropType<T> =
+  | { new (...args: never[]): T & object }
+  | { (): T }
+  | ReadonlyArray<{ new (...args: never[]): T & object } | { (): T }>;
+
 const SHARED_PROPS = {
   src: {
-    type: [String, Object, ArrayBuffer, Uint8Array] as unknown,
-    default: null,
+    type: [String, Object, ArrayBuffer, Uint8Array] as ViewerVuePropType<ViewerSource | null>,
+    default: null as ViewerSource | null,
   },
   locale: {
-    type: String,
-    default: 'vi-VN',
+    type: String as ViewerVuePropType<ViewerLocale>,
+    default: 'vi-VN' as ViewerLocale,
   },
   theme: {
-    type: String,
-    default: 'light',
+    type: String as ViewerVuePropType<ViewerTheme>,
+    default: 'light' as ViewerTheme,
   },
   zoom: {
-    type: Number,
+    type: Number as ViewerVuePropType<number>,
     default: 1,
   },
   wasmUrl: {
-    type: [String, Object] as unknown,
-    default: undefined,
+    type: [String, Object] as ViewerVuePropType<ViewerOptions['wasmUrl']>,
+    default: undefined as ViewerOptions['wasmUrl'],
   },
   options: {
-    type: Object,
-    default: undefined,
+    type: Object as ViewerVuePropType<ViewerOptions | undefined>,
+    default: undefined as ViewerOptions | undefined,
   },
 };
+
+const VUE3_EMITS = ['rendered', 'ready', 'error', 'sheet-change', 'sheetChange'] as const;
 
 function mountViewerOnVueInstance(vm: VueComponentContext, mountFn: ViewerMountFn): void {
   const host = vm.$refs['host'];
@@ -204,6 +212,34 @@ export type Vue3RenderH = (
   children?: unknown,
 ) => unknown;
 
+export interface Vue3ViewerPublicProps {
+  src?: ViewerSource | null;
+  locale?: ViewerLocale;
+  theme?: ViewerTheme;
+  zoom?: number;
+  wasmUrl?: ViewerOptions['wasmUrl'];
+  options?: ViewerOptions;
+  onRendered?: (payload: ViewerReadyPayload) => void;
+  onReady?: (payload: ViewerReadyPayload) => void;
+  onError?: (err: ViewerError) => void;
+  'onSheet-change'?: (payload: SheetChangePayload) => void;
+  onSheetChange?: (payload: SheetChangePayload) => void;
+  [key: string]: unknown;
+}
+
+export interface Vue3ViewerPublicInstance {
+  readonly $props: Vue3ViewerPublicProps;
+  $emit: {
+    (event: 'rendered' | 'ready', payload: ViewerReadyPayload): void;
+    (event: 'error', err: ViewerError): void;
+    (event: 'sheet-change' | 'sheetChange', payload: SheetChangePayload): void;
+  };
+  getViewer(): ViewerInstance | null;
+  selectSheet(index: number): void;
+  openFind(): void;
+  copySelection(): Promise<boolean>;
+}
+
 export interface Vue3ViewerComponent {
   readonly name: string;
   readonly props: typeof SHARED_PROPS;
@@ -216,6 +252,9 @@ export interface Vue3ViewerComponent {
   install(app: { component(name: string, comp: unknown): unknown }): void;
 }
 
+export type Vue3ViewerDefinedComponent = Vue3ViewerComponent &
+  (new () => Vue3ViewerPublicInstance);
+
 /** Creates a Vue 3 component definition (runtime-only compatible via Vue 3 `h`). */
 export function createVue3Component(
   hFn: Vue3RenderH,
@@ -224,7 +263,7 @@ export function createVue3Component(
   const component: Vue3ViewerComponent = {
     name: 'RSpreadsheetViewer',
     props: SHARED_PROPS,
-    emits: ['rendered', 'ready', 'error', 'sheet-change', 'sheetChange'],
+    emits: VUE3_EMITS,
     mounted(this: VueComponentContext) {
       mountViewerOnVueInstance(this, mountFn);
     },

@@ -3,6 +3,7 @@
 import initWasm, { WorkbookEngine } from '@rspreadsheet/wasm';
 import { formatA1, parseCellAddress, parseRangeAddress, quoteSheetName } from './address.js';
 import {
+  atomicWriteNodeFile,
   buildObjectsFromSnapshots,
   decodeRawCellValue,
   escapeTsvField,
@@ -276,8 +277,7 @@ export class Spreadsheet {
 
   async saveFile(filePath: string): Promise<void> {
     const bytes = this.toXlsxBytes();
-    const fs = await loadNodeFs();
-    await fs.writeFile(filePath, bytes);
+    await atomicWriteNodeFile(filePath, bytes);
   }
 
   toCsvBytes(

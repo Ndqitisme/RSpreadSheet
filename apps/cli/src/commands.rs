@@ -1,10 +1,9 @@
 //! Subcommand implementations for `rspreadsheet-cli`.
 
 use std::collections::HashMap;
-use std::fs;
 use std::path::Path;
 
-use rspreadsheet::{CellData, LocaleId, OpenOptions, Spreadsheet};
+use rspreadsheet::{CellData, LocaleId, OpenOptions, Spreadsheet, atomic_write_file};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -290,7 +289,7 @@ pub(crate) fn run_convert(args: &ConvertArgs) -> Result<u8, String> {
             let objects = sheet_to_json_objects(&wb, sheet_idx)?;
             let encoded = serde_json::to_string_pretty(&objects)
                 .map_err(|err| format!("failed to encode JSON: {err}"))?;
-            fs::write(&args.output, encoded)
+            atomic_write_file(&args.output, encoded.as_bytes())
                 .map_err(|err| format!("failed to write {:?}: {err}", args.output))?;
         }
         _ => {

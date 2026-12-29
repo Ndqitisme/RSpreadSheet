@@ -21,6 +21,7 @@
 //!    it as `<file>.xlsx.bak` (never overwriting a good backup with an empty/corrupt file).
 //! 5. Atomically replace `<file>.xlsx.tmp` -> `<file>.xlsx` (supporting Windows destination overwrite).
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -197,6 +198,7 @@ pub struct WalFile {
     created_unix_ms: u64,
     limits: StorageLimits,
     fail_next_writes: u32,
+    fail_next_compactions: u32,
 }
 
 impl std::fmt::Debug for WalFile {
@@ -251,6 +253,7 @@ impl WalFile {
                 created_unix_ms: now_ms,
                 limits,
                 fail_next_writes: 0,
+                fail_next_compactions: 0,
             };
             let rec = WalRecovery {
                 entries: Vec::new(),
@@ -289,6 +292,7 @@ impl WalFile {
                     created_unix_ms: now_ms,
                     limits,
                     fail_next_writes: 0,
+                    fail_next_compactions: 0,
                 };
                 let rec = WalRecovery {
                     entries: Vec::new(),
@@ -403,7 +407,7 @@ impl WalFile {
         let truncated_tail_bytes = initial_len.saturating_sub(valid_end_offset);
         let backup_path = if truncated_tail_bytes > 0 {
             let can_write_corrupt_bak = match path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                Some(dir) => compute_dir_bytes(dir)
+                Some(dir) => compute_managed_dir_bytes(dir, None)
                     .map(|used| used.saturating_add(initial_len) <= limits.max_data_dir_bytes)
                     .unwrap_or(false),
                 None => true,
@@ -445,6 +449,7 @@ impl WalFile {
             created_unix_ms,
             limits,
             fail_next_writes: 0,
+            fail_next_compactions: 0,
         };
         let recovery = WalRecovery {
             entries,
@@ -503,7 +508,7 @@ impl WalFile {
             });
         }
         if let Some(dir) = data_dir {
-            let used = compute_dir_bytes(dir)?;
+            let used = compute_managed_dir_bytes(dir, None)?;
             let projected_dir = used.saturating_add(rec_bytes);
             if projected_dir > self.limits.max_data_dir_bytes {
                 return Err(StorageError::LimitExceeded {
@@ -586,6 +591,13 @@ impl WalFile {
         self.fail_next_writes = count;
     }
 
+    /// Injects deterministic transient WAL compaction I/O failures (leaving a partial `.compact.tmp`
+    /// file before rename) for crash-recovery regression testing.
+    #[doc(hidden)]
+    pub fn set_simulated_compaction_failures(&mut self, count: u32) {
+        self.fail_next_compactions = count;
+    }
+
     /// Explicitly flushes and syncs all WAL metadata and data to stable storage.
     pub fn flush_and_sync(&mut self) -> Result<(), StorageError> {
         let file = self.file.as_mut().ok_or_else(|| {
@@ -663,7 +675,7 @@ impl WalFile {
         }
         let quota_dir = data_dir.or_else(|| self.path.parent().filter(|p| !p.as_os_str().is_empty()));
         if let Some(dir) = quota_dir {
-            let dir_used = compute_dir_bytes(dir)?;
+            let dir_used = compute_managed_dir_bytes(dir, None)?;
             let projected_dir = dir_used
                 .saturating_sub(self.current_len)
                 .saturating_add(projected_wal);
@@ -677,6 +689,16 @@ impl WalFile {
         }
 
         let tmp_path = append_file_suffix(&self.path, ".compact.tmp");
+        if self.fail_next_compactions > 0 {
+            self.fail_next_compactions -= 1;
+            // Simulate a mid-compaction disk failure after partially writing `.compact.tmp` and
+            // before replacing `.rswal`, leaving the live `.rswal` untouched.
+            let _ = fs::write(&tmp_path, RSWAL_MAGIC);
+            return Err(StorageError::io(
+                format!("failed to compact WAL {:?}", self.path),
+                std::io::Error::other("simulated physical disk I/O failure during WAL compaction"),
+            ));
+        }
         let kind_tag = WalRecordKind::CompactedSnapshot as u8;
         let crc = compute_record_crc32(kind_tag, now_ms, len_u32, compacted_snapshot_rssn);
         let mut hdr = [0u8; WAL_RECORD_HEADER_BYTES];
@@ -778,13 +800,14 @@ impl WalFile {
                 return Err(rename_err);
             }
 
+            self.current_len = projected_wal;
+            self.created_unix_ms = now_ms;
             let mut reopened = open_wal_exclusive_with_retry(&self.path)?;
             let new_len = reopened
                 .seek(SeekFrom::End(0))
                 .map_err(|e| StorageError::io("failed to seek compacted WAL to end", e))?;
             self.file = Some(reopened);
             self.current_len = new_len;
-            self.created_unix_ms = now_ms;
             Ok(())
         }
     }
@@ -826,6 +849,22 @@ pub fn atomic_save_xlsx_with_xf0(
     xf0_override: Option<&CellStyle>,
     limits: &StorageLimits,
 ) -> Result<AtomicSaveReport, StorageError> {
+    atomic_save_xlsx_for_room(target_path, None, wb, formulas, xf0_override, limits, None)
+}
+
+/// Room-aware atomic `.xlsx` persistence enforcing `max_data_dir_bytes` strictly across files
+/// managed by the server/room (never counting unrelated foreign files in `target_path.parent()`
+/// or `data_dir`), and committing an optional content-addressed `.rscp` checkpoint watermark
+/// BEFORE replacing `target_path`.
+pub(crate) fn atomic_save_xlsx_for_room(
+    target_path: &Path,
+    data_dir: Option<&Path>,
+    wb: &Workbook,
+    formulas: &dyn FormulaExportSource,
+    xf0_override: Option<&CellStyle>,
+    limits: &StorageLimits,
+    checkpoint_draft: Option<crate::checkpoint::RoomCheckpointDraft>,
+) -> Result<AtomicSaveReport, StorageError> {
     if wb.sheets.is_empty() {
         return Err(StorageError::VerificationFailed {
             path: target_path.display().to_string(),
@@ -861,33 +900,44 @@ pub fn atomic_save_xlsx_with_xf0(
         });
     }
 
+    let prepared_rscp = match checkpoint_draft {
+        Some(draft) => Some(draft.prepare_for_serialized_xlsx(&serialized)?),
+        None => None,
+    };
+
     let tmp_path = append_file_suffix(target_path, ".tmp");
     let bak_path = append_file_suffix(target_path, ".bak");
 
-    if let Some(parent) = target_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            let dir_used = compute_dir_bytes(parent)?;
-            let existing_len = fs::metadata(target_path).map(|m| m.len()).unwrap_or(0);
-            let existing_bak_len = fs::metadata(&bak_path).map(|m| m.len()).unwrap_or(0);
-            // When `existing_len > 0`, Step 3 preserves the prior `target_path` (`existing_len`)
-            // as `<file>.xlsx.bak` (replacing `existing_bak_len`), while Step 4 writes `serialized_len`
-            // to `target_path`. Accounting for `.bak` guarantees a permitted save never pushes
-            // `data_dir` permanently over `max_data_dir_bytes` and wedges future WAL appends/saves.
-            let projected = if existing_len > 0 {
-                dir_used
-                    .saturating_sub(existing_bak_len)
-                    .saturating_add(serialized_len)
-            } else {
-                dir_used.saturating_add(serialized_len)
-            };
-            if projected > limits.max_data_dir_bytes {
-                return Err(StorageError::LimitExceeded {
-                    resource: "data directory",
-                    requested_bytes: projected,
-                    max_bytes: limits.max_data_dir_bytes,
-                });
-            }
-        }
+    let existing_len = fs::metadata(target_path).map(|m| m.len()).unwrap_or(0);
+    let existing_bak_len = fs::metadata(&bak_path).map(|m| m.len()).unwrap_or(0);
+    // When `existing_len > 0`, Step 3 preserves the prior `target_path` (`existing_len`) as
+    // `<file>.xlsx.bak` (replacing `existing_bak_len`), while Step 4 writes `serialized_len` to
+    // `target_path`. Accounting only for this workbook family + server-managed `.rswal`/`.rscp`
+    // files guarantees foreign files in the same folder never block saves while still keeping
+    // managed server storage strictly within `max_data_dir_bytes`.
+    let target_family_projected = if existing_len > 0 {
+        existing_len.saturating_add(serialized_len)
+    } else {
+        existing_bak_len.saturating_add(serialized_len)
+    };
+    let quota_dir = data_dir.or_else(|| target_path.parent().filter(|p| !p.as_os_str().is_empty()));
+    let mut other_managed = match quota_dir {
+        Some(dir) => compute_managed_dir_bytes(dir, Some(target_path))?,
+        None => 0,
+    };
+    if let Some(ref rscp) = prepared_rscp {
+        let existing_rscp_len = fs::metadata(&rscp.path).map(|m| m.len()).unwrap_or(0);
+        other_managed = other_managed
+            .saturating_sub(existing_rscp_len)
+            .saturating_add(rscp.bytes.len() as u64);
+    }
+    let projected = other_managed.saturating_add(target_family_projected);
+    if projected > limits.max_data_dir_bytes {
+        return Err(StorageError::LimitExceeded {
+            resource: "data directory",
+            requested_bytes: projected,
+            max_bytes: limits.max_data_dir_bytes,
+        });
     }
 
     // Step 1: Write `<file>.xlsx.tmp` and fsync to physical media.
@@ -984,6 +1034,15 @@ pub fn atomic_save_xlsx_with_xf0(
         }
         if backup_created.is_none() && bak_path.exists() {
             backup_created = Some(bak_path);
+        }
+    }
+
+    // Step 3b: Persist content-addressed `.rscp` checkpoint watermark BEFORE replacing `target_path`
+    // so `target_path` can NEVER advance ahead of `.rswal` without a durable recovery watermark.
+    if let Some(ref rscp) = prepared_rscp {
+        if let Err(err) = rscp.commit() {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
         }
     }
 
@@ -1480,6 +1539,10 @@ fn is_retryable_fs_lock_error(err: &std::io::Error) -> bool {
     }
 }
 
+pub(crate) fn atomic_rename_for_server(from: &Path, to: &Path) -> Result<(), StorageError> {
+    atomic_rename_with_retry(from, to)
+}
+
 fn atomic_rename_with_retry(from: &Path, to: &Path) -> Result<(), StorageError> {
     const MAX_ATTEMPTS: usize = 8;
     let mut last_err: Option<std::io::Error> = None;
@@ -1505,23 +1568,120 @@ fn atomic_rename_with_retry(from: &Path, to: &Path) -> Result<(), StorageError> 
     ))
 }
 
-fn compute_dir_bytes(dir: &Path) -> Result<u64, StorageError> {
+/// Computes total bytes occupied inside `dir` strictly by server/room-managed persistence files:
+/// - WAL & checkpoint state files (`<room>.rswal`, `<room>.rswal.compact.tmp`,
+///   `<room>.rswal.corrupt-*.bak`, `<room>.rscp`, `<room>.rscp.tmp`) for valid `room_id`s.
+/// - Managed room workbook files (`<room>.xlsx`, `<room>.xlsx.bak`, `<room>.xlsx.tmp`,
+///   `<room>.xlsx.bak.tmp`) ONLY for `<room>`s that have an authoritative `.rswal`/`.rscp` room
+///   artifact in `dir` (ignoring foreign `.mp4`/`.iso` files and unrelated `.xlsx` files).
+/// - Optionally excludes `exclude_target_xlsx`'s 4-file `.xlsx` family so `atomic_save_xlsx_for_room`
+///   can account for the target workbook's projected `.xlsx` + `.xlsx.bak` footprint without double-counting.
+pub(crate) fn compute_managed_dir_bytes(
+    dir: &Path,
+    exclude_target_xlsx: Option<&Path>,
+) -> Result<u64, StorageError> {
     if !dir.exists() {
         return Ok(0);
     }
+
+    let excluded_names: Option<[String; 4]> = exclude_target_xlsx.and_then(|excl| {
+        let excl_parent = excl.parent().filter(|p| !p.as_os_str().is_empty());
+        let same_dir = match excl_parent {
+            Some(parent) => {
+                parent == dir
+                    || match (fs::canonicalize(parent), fs::canonicalize(dir)) {
+                        (Ok(a), Ok(b)) => a == b,
+                        _ => false,
+                    }
+            }
+            None => false,
+        };
+        if !same_dir {
+            return None;
+        }
+        let base = excl.file_name()?.to_str()?;
+        Some([
+            base.to_owned(),
+            format!("{base}.bak"),
+            format!("{base}.tmp"),
+            format!("{base}.bak.tmp"),
+        ])
+    });
+
     let rd = fs::read_dir(dir)
         .map_err(|e| StorageError::io(format!("failed reading directory {:?}", dir), e))?;
     let mut total = 0u64;
+    let mut managed_rooms: HashSet<String> = HashSet::new();
+    let mut candidate_xlsx_files: Vec<(String, u64)> = Vec::new();
+
     for entry_res in rd {
         let entry = entry_res
             .map_err(|e| StorageError::io(format!("failed reading entry in {:?}", dir), e))?;
-        if let Ok(meta) = entry.metadata() {
-            if meta.is_file() {
-                total = total.saturating_add(meta.len());
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let raw_name = entry.file_name();
+        let Some(name) = raw_name.to_str() else {
+            continue;
+        };
+
+        if let Some(ref excl_set) = excluded_names {
+            let is_excluded = excl_set.iter().any(|cand| {
+                if cfg!(windows) {
+                    cand.eq_ignore_ascii_case(name)
+                } else {
+                    cand == name
+                }
+            });
+            if is_excluded {
+                continue;
             }
         }
+
+        if let Some(room) = classify_server_state_filename(name) {
+            total = total.saturating_add(meta.len());
+            managed_rooms.insert(room.to_ascii_lowercase());
+        } else if let Some(room) = classify_candidate_xlsx_filename(name) {
+            candidate_xlsx_files.push((room.to_ascii_lowercase(), meta.len()));
+        }
     }
+
+    for (room_lower, len) in candidate_xlsx_files {
+        if managed_rooms.contains(&room_lower) {
+            total = total.saturating_add(len);
+        }
+    }
+
     Ok(total)
+}
+
+fn classify_server_state_filename(name: &str) -> Option<&str> {
+    let room = if let Some(r) = name.strip_suffix(".rswal.compact.tmp") {
+        Some(r)
+    } else if let Some(r) = name.strip_suffix(".rswal") {
+        Some(r)
+    } else if let Some(r) = name.strip_suffix(".rscp.tmp") {
+        Some(r)
+    } else if let Some(r) = name.strip_suffix(".rscp") {
+        Some(r)
+    } else if let Some((r, tail)) = name.split_once(".rswal.corrupt-") {
+        (tail.len() > ".bak".len() && tail.ends_with(".bak")).then_some(r)
+    } else {
+        None
+    }?;
+    validate_room_id(room).ok().map(|()| room)
+}
+
+fn classify_candidate_xlsx_filename(name: &str) -> Option<&str> {
+    let room = name
+        .strip_suffix(".xlsx.bak.tmp")
+        .or_else(|| name.strip_suffix(".xlsx.bak"))
+        .or_else(|| name.strip_suffix(".xlsx.tmp"))
+        .or_else(|| name.strip_suffix(".xlsx"))?;
+    validate_room_id(room).ok().map(|()| room)
 }
 
 #[cfg(test)]

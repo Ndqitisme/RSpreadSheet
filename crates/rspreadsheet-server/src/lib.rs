@@ -24,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 pub mod auth;
+pub(crate) mod checkpoint;
 pub use rspreadsheet_calc::formula_codec as crdt_formula;
 pub mod error;
 pub mod room;

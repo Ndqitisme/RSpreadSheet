@@ -388,3 +388,158 @@ fn xlsx_and_csv_round_trip_with_formulas_styles_and_spills() {
         CellData::Text("Sản phẩm".to_string())
     );
 }
+
+#[test]
+fn b10_atomic_save_xlsx_and_csv_preserve_existing_file_on_lock_and_support_hidden_and_long_names() {
+    let dir = unique_temp_path("b10_atomic_dir");
+    fs::create_dir_all(&dir).expect("create temp dir");
+
+    let mut wb1 = Spreadsheet::with_locale(LocaleId::EnUs);
+    wb1.set_value_a1("Sheet1!A1", "INITIAL-SAFE-VERSION")
+        .expect("set A1");
+    let initial_xlsx_bytes = wb1.to_xlsx_bytes().expect("to_xlsx_bytes");
+
+    let mut wb2 = Spreadsheet::with_locale(LocaleId::EnUs);
+    wb2.set_value_a1("Sheet1!A1", "UPDATED-ATOMIC-VERSION")
+        .expect("set updated A1");
+
+    // 1. Long filename near NTFS 255-char component ceiling + missing nested parent dir auto-created
+    let long_name = format!("{}_report.xlsx", "a".repeat(200));
+    let long_target = dir.join("nested").join(&long_name);
+    wb1.save_xlsx(&long_target).expect("save long target");
+    wb2.save_xlsx(&long_target).expect("overwrite long target");
+    let reloaded_long = Spreadsheet::from_xlsx_file(&long_target).expect("reload long target");
+    assert_eq!(
+        reloaded_long.get_value_a1("Sheet1!A1").expect("A1"),
+        CellData::Text("UPDATED-ATOMIC-VERSION".to_string())
+    );
+
+    // 2. Hidden destination file on Windows: direct `fs::write` fails with ERROR_ACCESS_DENIED (5),
+    //    whereas atomic sibling write + rename succeeds AND preserves FILE_ATTRIBUTE_HIDDEN.
+    let hidden_xlsx = dir.join("hidden_budget.xlsx");
+    let hidden_csv = dir.join("hidden_budget.csv");
+    fs::write(&hidden_xlsx, &initial_xlsx_bytes).expect("seed hidden xlsx");
+    fs::write(&hidden_csv, b"col\nold\n").expect("seed hidden csv");
+
+    let obs_xlsx = dir.join("observer_old.xlsx");
+    let obs_csv = dir.join("observer_old.csv");
+    fs::hard_link(&hidden_xlsx, &obs_xlsx).expect("hard_link xlsx");
+    fs::hard_link(&hidden_csv, &obs_csv).expect("hard_link csv");
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use std::process::Command;
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+
+        let st1 = Command::new("attrib")
+            .args(["+H", hidden_xlsx.to_str().expect("utf8 path")])
+            .status()
+            .expect("attrib +H xlsx");
+        assert!(st1.success());
+        let st2 = Command::new("attrib")
+            .args(["+H", hidden_csv.to_str().expect("utf8 path")])
+            .status()
+            .expect("attrib +H csv");
+        assert!(st2.success());
+
+        wb2.save_xlsx(&hidden_xlsx)
+            .expect("atomic save_xlsx over hidden target must succeed");
+        wb2.save_csv(0, &hidden_csv, b',', false)
+            .expect("atomic save_csv over hidden target must succeed");
+
+        let xlsx_attrs = fs::metadata(&hidden_xlsx)
+            .expect("stat hidden xlsx")
+            .file_attributes();
+        assert_ne!(
+            xlsx_attrs & FILE_ATTRIBUTE_HIDDEN,
+            0,
+            "atomic save_xlsx must preserve FILE_ATTRIBUTE_HIDDEN (attrs={xlsx_attrs:#x})"
+        );
+        let csv_attrs = fs::metadata(&hidden_csv)
+            .expect("stat hidden csv")
+            .file_attributes();
+        assert_ne!(
+            csv_attrs & FILE_ATTRIBUTE_HIDDEN,
+            0,
+            "atomic save_csv must preserve FILE_ATTRIBUTE_HIDDEN (attrs={csv_attrs:#x})"
+        );
+
+        // Normal (non-hidden) target must NOT become hidden!
+        let normal_attrs = fs::metadata(&long_target)
+            .expect("stat normal xlsx")
+            .file_attributes();
+        assert_eq!(
+            normal_attrs & FILE_ATTRIBUTE_HIDDEN,
+            0,
+            "normal target file must NOT become hidden after atomic save"
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        wb2.save_xlsx(&hidden_xlsx).expect("atomic save_xlsx");
+        wb2.save_csv(0, &hidden_csv, b',', false)
+            .expect("atomic save_csv");
+    }
+
+    let reloaded_hidden = Spreadsheet::from_xlsx_file(&hidden_xlsx).expect("reload hidden xlsx");
+    assert_eq!(
+        reloaded_hidden.get_value_a1("Sheet1!A1").expect("A1"),
+        CellData::Text("UPDATED-ATOMIC-VERSION".to_string())
+    );
+    assert!(
+        fs::read_to_string(&hidden_csv)
+            .expect("read hidden csv")
+            .contains("UPDATED-ATOMIC-VERSION")
+    );
+    assert_eq!(
+        fs::read(&obs_xlsx).expect("read obs_xlsx"),
+        initial_xlsx_bytes,
+        "save_xlsx must replace via new sibling inode instead of truncating existing file in-place"
+    );
+    assert_eq!(
+        fs::read(&obs_csv).expect("read obs_csv"),
+        b"col\nold\n",
+        "save_csv must replace via new sibling inode instead of truncating existing file in-place"
+    );
+
+    // 3. Exclusive lock on existing destination file on Windows: save fails cleanly, original
+    //    bytes stay 100% intact, and zero temporary sibling files leak in `dir`!
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let locked_dir = dir.join("locked");
+        fs::create_dir_all(&locked_dir).expect("create locked_dir");
+        let locked_xlsx = locked_dir.join("locked.xlsx");
+        fs::write(&locked_xlsx, &initial_xlsx_bytes).expect("seed locked xlsx");
+
+        {
+            let _exclusive_guard = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&locked_xlsx)
+                .expect("acquire exclusive lock");
+            let err = wb2.save_xlsx(&locked_xlsx);
+            assert!(err.is_err(), "save_xlsx onto exclusively locked target must fail");
+        }
+
+        assert_eq!(
+            fs::read(&locked_xlsx).expect("read locked xlsx after failed save"),
+            initial_xlsx_bytes,
+            "original file bytes must remain 100% intact when atomic replace fails"
+        );
+        let entries: Vec<_> = fs::read_dir(&locked_dir)
+            .expect("read locked_dir")
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            entries,
+            vec!["locked.xlsx".to_string()],
+            "failed atomic save must remove temporary sibling file: {entries:?}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

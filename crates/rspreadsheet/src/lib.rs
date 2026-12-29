@@ -45,6 +45,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, missing_docs)]
 
 pub mod address;
+pub mod atomic_io;
 pub mod error;
 mod input;
 pub mod spreadsheet;
@@ -54,6 +55,7 @@ pub use address::{
     CellAddress, RangeAddress, col_index_to_letters, col_letters_to_index, format_a1,
     parse_cell_address, parse_range_address, quote_sheet_name, unquote_sheet_name,
 };
+pub use atomic_io::atomic_write_file;
 pub use error::SpreadsheetError;
 pub use rspreadsheet_calc::{CustomEvalContext, CustomFunction, EvalScalar, EvalValue, RecalcReport};
 pub use rspreadsheet_locale::{FormattedText, LocaleId, NumberCulture};

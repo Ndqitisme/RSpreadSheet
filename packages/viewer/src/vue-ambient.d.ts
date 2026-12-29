@@ -6,4 +6,7 @@ declare module 'vue' {
     props?: Record<string, unknown> | null,
     children?: unknown,
   ): unknown;
+  export function defineComponent<T extends object>(
+    options: T,
+  ): T & (new () => import('./vue-core.js').Vue3ViewerPublicInstance);
 }

@@ -44,13 +44,17 @@ use rspreadsheet_xlsx::{
 use tokio::sync::{Mutex, mpsc};
 
 use crate::auth::RoomRole;
+use crate::checkpoint::{
+    RoomCheckpointDraft, RoomCheckpointSlot, apply_checkpoint_to_bootstrapped_replica,
+    find_matching_room_checkpoint, remap_workbook_to_checkpoint, remove_room_checkpoint_if_exists,
+};
 use crate::crdt_formula::{
     ServerFormulaProjector, decode_anchored_formula, is_encoded_crdt_dynamic_array_formula,
     is_encoded_crdt_formula,
 };
 use crate::error::{ServerError, StorageError};
 use crate::storage::{
-    AtomicSaveReport, StorageLimits, WalEntry, WalFile, WalRecordKind, atomic_save_xlsx_with_xf0,
+    AtomicSaveReport, StorageLimits, WalEntry, WalFile, WalRecordKind, atomic_save_xlsx_for_room,
     room_storage_paths, validate_room_id,
 };
 
@@ -438,6 +442,7 @@ impl RoomState {
         let mut formula_coords = HashSet::new();
         let mut dynamic_array_coords = HashSet::new();
 
+        let mut matched_checkpoint: Option<RoomCheckpointSlot> = None;
         let replay_start_idx = if let Some(snap_idx) = last_snapshot_idx {
             wb = Workbook::empty();
             let snap_payload = &recovery.entries[snap_idx].payload;
@@ -451,7 +456,7 @@ impl RoomState {
             replica.import_compacted_snapshot(&mut wb, snap_payload)?;
             snap_idx + 1
         } else {
-            let (loaded_wb, deferred) = if let Some(mem_wb) = initial_wb {
+            let (mut loaded_wb, mut deferred) = if let Some(mem_wb) = initial_wb {
                 (mem_wb, initial_formulas)
             } else if xlsx_path.exists() {
                 let bytes = fs::read(&xlsx_path)?;
@@ -461,10 +466,19 @@ impl RoomState {
                     max_streamed_uncompressed_bytes: Some(DEFAULT_MAX_UNCOMPRESSED_BYTES as u64),
                     ..LoadOptions::default()
                 };
-                read_xlsx_bytes(&bytes, &server_opts)?
+                let parsed = read_xlsx_bytes(&bytes, &server_opts)?;
+                matched_checkpoint = find_matching_room_checkpoint(&data_dir, &room_id, &bytes);
+                parsed
             } else {
                 (default_new_room_workbook(), Vec::new())
             };
+
+            if let Some(ref cp) = matched_checkpoint {
+                if !remap_workbook_to_checkpoint(&mut loaded_wb, &mut deferred, cp) {
+                    matched_checkpoint = None;
+                }
+            }
+
             wb = loaded_wb;
             let xf0_style = extract_xf0_style(&wb);
             capture_xf0_style_sidecar(&mut wb);
@@ -477,10 +491,20 @@ impl RoomState {
                 &mut dynamic_array_coords,
                 now_ms,
             )?;
+
+            if let Some(ref cp) = matched_checkpoint {
+                apply_checkpoint_to_bootstrapped_replica(
+                    &mut replica,
+                    &mut wb,
+                    cp,
+                    &recovery.entries,
+                )?;
+            }
             0
         };
 
         // 2. Replay any trailing WAL records committed after the base state / checkpoint in order.
+        let mut has_post_checkpoint_wal_ops = false;
         for WalEntry {
             kind,
             timestamp_ms,
@@ -491,15 +515,33 @@ impl RoomState {
             match kind {
                 WalRecordKind::RsopDelta => {
                     let ops = decode_rsop_delta(payload)?;
-                    replica.import_remote_delta(&mut wb, payload, replay_ts)?;
-                    sync_formula_coords_after_delta(
-                        &replica,
-                        &ops,
-                        &mut formula_coords,
-                        &mut dynamic_array_coords,
-                    );
+                    if let Some(ref cp) = matched_checkpoint {
+                        let unseen_ops: Vec<CrdtOp> = ops
+                            .into_iter()
+                            .filter(|op| !cp.state_vector.has_seen(op.id))
+                            .collect();
+                        if !unseen_ops.is_empty() {
+                            has_post_checkpoint_wal_ops = true;
+                            replica.import_remote_delta(&mut wb, payload, replay_ts)?;
+                            sync_formula_coords_after_delta(
+                                &replica,
+                                &unseen_ops,
+                                &mut formula_coords,
+                                &mut dynamic_array_coords,
+                            );
+                        }
+                    } else {
+                        replica.import_remote_delta(&mut wb, payload, replay_ts)?;
+                        sync_formula_coords_after_delta(
+                            &replica,
+                            &ops,
+                            &mut formula_coords,
+                            &mut dynamic_array_coords,
+                        );
+                    }
                 }
                 WalRecordKind::CompactedSnapshot => {
+                    has_post_checkpoint_wal_ops = true;
                     let snap = decode_compacted_state(payload)?;
                     sync_formula_coords_from_compacted_state(&snap, &mut formula_coords);
                     sync_dynamic_array_coords_from_compacted_state(
@@ -521,8 +563,11 @@ impl RoomState {
             .into_keys()
             .collect();
 
-        let dirty_since_save =
-            recovered_wal_records > 0 || (fixed_target_xlsx && !xlsx_path.exists());
+        let dirty_since_save = if matched_checkpoint.is_some() {
+            has_post_checkpoint_wal_ops || (fixed_target_xlsx && !xlsx_path.exists())
+        } else {
+            recovered_wal_records > 0 || (fixed_target_xlsx && !xlsx_path.exists())
+        };
 
         Ok(Self {
             room_id,
@@ -2509,6 +2554,15 @@ impl RoomHandle {
         }
     }
 
+    /// Injects deterministic transient WAL compaction I/O failures for crash-recovery regression testing.
+    #[doc(hidden)]
+    pub async fn set_simulated_wal_compaction_failures(&self, count: u32) {
+        let mut guard = self.inner.lock().await;
+        if let Some(ref mut wal) = guard.wal {
+            wal.set_simulated_compaction_failures(count);
+        }
+    }
+
     /// Serializes the room's current converged [`Workbook`] into OpenXML `.xlsx` bytes on Tokio's
     /// blocking pool without holding the room mutex across ZIP compression.
     pub async fn export_xlsx_bytes(&self) -> Result<Vec<u8>, ServerError> {
@@ -3007,27 +3061,68 @@ impl RoomHandle {
 
                 let limits = guard.wal_limits().unwrap_or_default();
                 let target = guard.xlsx_path.clone();
+                let data_dir = guard.data_dir.clone();
+                let room_id = guard.room_id.clone();
+                let wal_is_clean = guard.wal_is_clean_snapshot;
+                let checkpoint_draft = if wal_is_clean {
+                    None
+                } else {
+                    Some(RoomCheckpointDraft::capture(
+                        &guard.room_id,
+                        &guard.data_dir,
+                        &guard.wb,
+                        &guard.replica,
+                    )?)
+                };
                 let gen_at_snap = guard.mutation_gen;
                 let (export_wb, formula_src) = guard.build_export_workbook();
                 let xf0_override = guard.replica.default_style().cloned();
-                Some((target, export_wb, formula_src, xf0_override, limits, gen_at_snap))
+                Some((
+                    target,
+                    data_dir,
+                    room_id,
+                    wal_is_clean,
+                    checkpoint_draft,
+                    export_wb,
+                    formula_src,
+                    xf0_override,
+                    limits,
+                    gen_at_snap,
+                ))
             }
         };
 
-        let Some((target, export_wb, formula_src, xf0_override, limits, gen_at_snap)) = snapshot_opt
+        let Some((
+            target,
+            data_dir,
+            room_id,
+            wal_is_clean,
+            checkpoint_draft,
+            export_wb,
+            formula_src,
+            xf0_override,
+            limits,
+            gen_at_snap,
+        )) = snapshot_opt
         else {
             return Ok(None);
         };
 
         let target_for_log = target.clone();
         let save_res = tokio::task::spawn_blocking(move || {
-            atomic_save_xlsx_with_xf0(
+            let res = atomic_save_xlsx_for_room(
                 &target,
+                Some(&data_dir),
                 &export_wb,
                 &formula_src,
                 xf0_override.as_ref(),
                 &limits,
-            )
+                checkpoint_draft,
+            );
+            if res.is_ok() && wal_is_clean {
+                remove_room_checkpoint_if_exists(&data_dir, &room_id);
+            }
+            res
         })
         .await
         .map_err(|e| {
@@ -3451,16 +3546,36 @@ impl RoomManager {
             if needs_save {
                 let limits = state_guard.wal_limits().unwrap_or_default();
                 let target = state_guard.xlsx_path.clone();
+                let data_dir = state_guard.data_dir.clone();
+                let room_id = state_guard.room_id.clone();
+                let wal_is_clean = state_guard.wal_is_clean_snapshot;
+                let checkpoint_draft = if wal_is_clean {
+                    None
+                } else {
+                    RoomCheckpointDraft::capture(
+                        &state_guard.room_id,
+                        &state_guard.data_dir,
+                        &state_guard.wb,
+                        &state_guard.replica,
+                    )
+                    .ok()
+                };
                 let (export_wb, formula_src) = state_guard.build_export_workbook();
                 let xf0_override = state_guard.replica.default_style().cloned();
                 let save_res = tokio::task::spawn_blocking(move || {
-                    atomic_save_xlsx_with_xf0(
+                    let res = atomic_save_xlsx_for_room(
                         &target,
+                        Some(&data_dir),
                         &export_wb,
                         &formula_src,
                         xf0_override.as_ref(),
                         &limits,
-                    )
+                        checkpoint_draft,
+                    );
+                    if res.is_ok() && wal_is_clean {
+                        remove_room_checkpoint_if_exists(&data_dir, &room_id);
+                    }
+                    res
                 })
                 .await
                 .map_err(|e| {

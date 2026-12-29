@@ -7,11 +7,24 @@ import * as viewerPkg from './pkg/rspreadsheet_viewer.js';
 import {
   registerViewerPkgLoader,
   setDefaultAssetBaseUrl,
+  setDefaultWasmAssetUrls,
 } from './wasm-loader.js';
 
 try {
-  if (typeof import.meta !== 'undefined' && import.meta.url) {
-    setDefaultAssetBaseUrl(new URL('./', import.meta.url).href);
+  const metaUrl = typeof import.meta !== 'undefined' ? import.meta.url : '';
+  if (metaUrl) {
+    setDefaultAssetBaseUrl(new URL('./', metaUrl).href);
+    const gzUrl = new URL('./rspreadsheet_viewer_bg.wasm.gz', import.meta.url);
+    gzUrl.pathname = gzUrl.pathname.replace(
+      '/node_modules/.vite/deps/',
+      '/node_modules/@rspreadsheet/viewer/dist/',
+    );
+    const rawUrl = new URL('./rspreadsheet_viewer_bg.wasm', import.meta.url);
+    rawUrl.pathname = rawUrl.pathname.replace(
+      '/node_modules/.vite/deps/',
+      '/node_modules/@rspreadsheet/viewer/dist/',
+    );
+    setDefaultWasmAssetUrls(gzUrl.href, rawUrl.href);
   }
 } catch { // hygiene-ignore: HYG-EMPTY-CATCH -- một số bộ nạp module nhúng không cung cấp import.meta.url dạng URL hợp lệ
   // Resolved lazily via resolveScriptBaseUrl.

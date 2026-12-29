@@ -122,3 +122,64 @@ test('4. Spreadsheet.fromXlsx works directly on in-memory Uint8Array bytes', asy
     assert.equal(csvWb.getValue('B2'), 99);
   }
 });
+
+test('5. B10: saveFile writes atomically via fsynced sibling temp file, supports hidden/long names, and cleans temp on failure', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const rawFs = await import('node:fs');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'rspreadsheet-sdk-atomic-'));
+  try {
+    using wb1 = await Spreadsheet.create({ locale: 'en-US', sheetName: 'Data' });
+    wb1.set('A1', 'ORIGINAL-SAFE');
+    const originalBytes = wb1.toXlsxBytes();
+
+    using wb2 = await Spreadsheet.create({ locale: 'en-US', sheetName: 'Data' });
+    wb2.set('A1', 'UPDATED-ATOMIC');
+
+    // 1. Nested directory auto-creation + long filename near 255-char NTFS limit
+    const longTarget = path.join(tmpDir, 'nested', `${'x'.repeat(190)}_book.xlsx`);
+    await saveSpreadsheetFile(wb1, longTarget);
+    await saveSpreadsheetFile(wb2, longTarget);
+    {
+      using reloaded = await openSpreadsheetFile(longTarget, { locale: 'en-US' });
+      assert.equal(reloaded.getValue('Data!A1'), 'UPDATED-ATOMIC');
+    }
+
+    // 2. Hidden target file + hard-link inode observer proving atomic sibling write + rename (never in-place O_TRUNC)
+    const hiddenTarget = path.join(tmpDir, 'hidden-report.xlsx');
+    const inodeObserver = path.join(tmpDir, 'inode-observer.xlsx');
+    await fs.writeFile(hiddenTarget, originalBytes);
+    await fs.link(hiddenTarget, inodeObserver);
+    if (process.platform === 'win32') {
+      execFileSync('attrib', ['+H', hiddenTarget]);
+    }
+    await saveSpreadsheetFile(wb2, hiddenTarget);
+    {
+      using reloadedHidden = await openSpreadsheetFile(hiddenTarget, { locale: 'en-US' });
+      assert.equal(reloadedHidden.getValue('Data!A1'), 'UPDATED-ATOMIC');
+      const observerBytes = new Uint8Array(await fs.readFile(inodeObserver));
+      assert.deepEqual(
+        observerBytes,
+        originalBytes,
+        'saveFile must replace via atomic rename instead of truncating existing inode in-place',
+      );
+    }
+
+    // 3. Read-only target file: atomic save rejects without corrupting original bytes and leaves 0 temp files
+    const roDir = path.join(tmpDir, 'readonly');
+    await fs.mkdir(roDir, { recursive: true });
+    const roTarget = path.join(roDir, 'protected.xlsx');
+    await fs.writeFile(roTarget, originalBytes);
+    await fs.chmod(roTarget, 0o444);
+    try {
+      await assert.rejects(() => saveSpreadsheetFile(wb2, roTarget));
+      const afterBytes = new Uint8Array(rawFs.readFileSync(roTarget));
+      assert.deepEqual(afterBytes, originalBytes);
+      const remaining = await fs.readdir(roDir);
+      assert.deepEqual(remaining, ['protected.xlsx']);
+    } finally {
+      await fs.chmod(roTarget, 0o666).catch(() => {});
+    }
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});

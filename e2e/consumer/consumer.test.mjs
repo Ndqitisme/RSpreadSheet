@@ -44,10 +44,12 @@ before(async () => {
         ...Object.fromEntries(tarballs.map((f) => [`@rspreadsheet/${f.slice(13).replace(/-\d.*/, '')}`, `file:./${f}`])),
         react: '^19.0.0',
         'react-dom': '^19.0.0',
+        vue: '^3.5.0',
       },
       devDependencies: {
         '@types/react': '^19.0.0',
         '@types/react-dom': '^19.0.0',
+        '@vitejs/plugin-vue': '^5.2.0',
         typescript: '^5.8.3',
         vite: '^6.2.0',
         webpack: '^5.100.0',
