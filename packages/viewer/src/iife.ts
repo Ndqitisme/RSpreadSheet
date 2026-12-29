@@ -1,16 +1,7 @@
 /**
  * `@rspreadsheet/viewer` — Single-`<script>` IIFE Bundle Entry (`window.RSpreadsheetViewer`).
- *
- * Usage:
- * ```html
- * <script src="/lib/rspreadsheet-viewer.iife.js"></script>
- * <script>
- *   RSpreadsheetViewer.preview('#box', fileOrBlobOrUrl, { locale: 'zh-CN' });
- * </script>
- * ```
- * Captures `document.currentScript.src` synchronously at parse time to auto-resolve sibling
- * `rspreadsheet_viewer_bg.wasm.gz` (inflated via native `DecompressionStream('gzip')`) and
- * on-demand lazy `.xls` / uncached-formula loaders with ZERO configuration.
+ * Captures `document.currentScript.src` synchronously at parse time to resolve sibling
+ * `rspreadsheet_viewer_bg.wasm.gz` and lazy `.xls` / uncached-formula loaders automatically.
  * Licensed under MIT OR Apache-2.0.
  */
 

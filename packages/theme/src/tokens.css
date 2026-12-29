@@ -8,10 +8,10 @@
 [data-rs-theme="light"] {
   color-scheme: light;
 
-  /* Typography — Vietnamese diacritics verified (Inter, Be Vietnam Pro, JetBrains Mono + CJK fallback) */
-  --rs-font-ui: 'Inter', 'Be Vietnam Pro', 'Segoe UI', system-ui, -apple-system, 'Microsoft YaHei UI', 'PingFang SC', 'Noto Sans SC', sans-serif;
+  /* Typography — Crisp Windows ClearType & Vietnamese diacritics verified (Segoe UI, Inter, Be Vietnam Pro, JetBrains Mono + vector CJK fallback) */
+  --rs-font-ui: 'Segoe UI', 'Inter', 'Be Vietnam Pro', system-ui, -apple-system, 'Arial', 'Microsoft YaHei UI', 'Microsoft YaHei', 'PingFang SC', 'Noto Sans SC', sans-serif;
   --rs-font-mono: 'JetBrains Mono', 'Cascadia Mono', 'Consolas', ui-monospace, monospace;
-  --rs-font-cjk: 'Microsoft YaHei UI', 'PingFang SC', 'Noto Sans SC', 'Hiragino Sans GB', 'Microsoft JhengHei', sans-serif;
+  --rs-font-cjk: 'Microsoft YaHei UI', 'Microsoft YaHei', 'PingFang SC', 'Noto Sans SC', 'Hiragino Sans GB', 'Microsoft JhengHei', sans-serif;
 
   /* Type scale (6 sizes, 3 weights: 400 / 600 / 700, line-height >= 1.45 on small sizes for Vietnamese stacked diacritics) */
   --rs-text-xs: 11px;
@@ -69,56 +69,60 @@
   --rs-hit-target-mouse: 24px;
   --rs-hit-target-touch: 44px;
 
-  /* Surfaces (Warm Stone Light) */
-  --rs-bg-page: #FAF8F5;
+  /* Surfaces (Crisp Neutral Studio Light — Google Sheets / Excel clarity) */
+  --rs-bg-page: #F8F9FA;
   --rs-bg-surface: #FFFFFF;
-  --rs-bg-header: #F6F3EF;
-  --rs-bg-subtle: #FBFAF8;
-  --rs-bg-hover: #F4F1EC;
-  --rs-bg-active: #EDE9E2;
+  --rs-bg-header: #F8F9FA;
+  --rs-bg-subtle: #F8F9FA;
+  --rs-bg-hover: #EDF2FA;
+  --rs-bg-active: #E4E7EB;
 
   /* Text */
-  --rs-text-primary: #22252A;
-  --rs-text-label: #4A4F56;
-  --rs-text-secondary: #565B62;
-  --rs-text-muted: #6B6F76;
-  --rs-text-disabled: #A3A7AD;
+  --rs-text-primary: #1F1F1F;
+  --rs-text-label: #30343A;
+  --rs-text-secondary: #444746;
+  --rs-text-muted: #3C4043;
+  --rs-text-disabled: #80868B;
 
   /* Gridlines & Borders */
-  --rs-gridline: #EFECE7;
-  --rs-border: #E8E4DE;
-  --rs-border-strong: #D8D2C9;
-  --rs-border-control: #8F8980;
-  --rs-separator: #EFEBE4;
+  --rs-gridline: #DCDFE4;
+  --rs-border: #C7CBD1;
+  --rs-border-strong: #B8BEC6;
+  --rs-border-control: #747775;
+  --rs-separator: #E1E3E6;
 
   /* Single Accent */
-  --rs-accent: #4295F5;
-  --rs-accent-strong: #1D6AD0;
-  --rs-accent-strong-hover: #1757B0;
-  --rs-accent-text: #306EC3;
-  --rs-accent-indicator: #2E7DE0;
-  --rs-accent-soft: #EAF3FE;
+  --rs-accent: #1A73E8;
+  --rs-accent-strong: #1557B0;
+  --rs-accent-strong-hover: #174EA6;
+  --rs-accent-text: #0B57D0;
+  --rs-accent-indicator: #1A73E8;
+  --rs-accent-soft: #D3E3FD;
   --rs-on-accent: #FFFFFF;
 
   /* Semantic Status */
-  --rs-success: #1F7A48;
-  --rs-success-soft: #E3F3E9;
+  --rs-success: #137333;
+  --rs-success-soft: #E6F4EA;
   --rs-warning: #8C5E08;
-  --rs-warning-soft: #F9F0DB;
-  --rs-error: #BE3B3B;
-  --rs-error-soft: #FAE8E8;
+  --rs-warning-soft: #FEF7E0;
+  --rs-error: #C5221F;
+  --rs-error-soft: #FCE8E6;
   --rs-highlight-bg: #FEF3C7;
   --rs-highlight-text: #92400E;
 
   /* Spreadsheet Canvas Specific */
-  --rs-selection-fill: rgba(66, 149, 245, 0.10);
+  --rs-selection-fill: rgba(26, 115, 232, 0.11);
   --rs-fill-handle-border: #FFFFFF;
-  --rs-marching-ants: #22252A;
+  --rs-marching-ants: #1F1F1F;
   --rs-marching-ants-gap: #FFFFFF;
-  --rs-frozen-shadow: rgba(34, 30, 26, 0.14);
-  --rs-scroll-thumb: #D6D0C8;
-  --rs-scroll-thumb-hover: #B8B1A7;
-  --rs-lead-triangle: #CFC8BF;
+  --rs-frozen-shadow: rgba(31, 31, 31, 0.14);
+  --rs-scrollbar-gutter: 14px;
+  --rs-scroll-track: #F8F9FA;
+  --rs-scroll-track-border: #E1E3E1;
+  --rs-scroll-thumb: #C4C7C5;
+  --rs-scroll-thumb-hover: #9AA0A6;
+  --rs-scroll-thumb-active: #80868B;
+  --rs-lead-triangle: #B8BEC6;
   --rs-find-match-wash: rgba(245, 158, 11, 0.19);
   --rs-find-match-active-wash: rgba(245, 158, 11, 0.34);
   --rs-find-match-border: #D97706;
@@ -182,59 +186,63 @@
 [data-rs-theme="dark"] {
   color-scheme: dark;
 
-  /* Surfaces (Warm Stone Dark — designed independently, never inverted) */
-  --rs-bg-page: #221F1C;
-  --rs-bg-surface: #2B2724;
-  --rs-bg-header: #322E29;
-  --rs-bg-subtle: #262320;
-  --rs-bg-hover: #332E2A;
-  --rs-bg-active: #3B362F;
+  /* Surfaces (Crisp Neutral Charcoal Dark — designed independently, never inverted) */
+  --rs-bg-page: #181A1D;
+  --rs-bg-surface: #1E2024;
+  --rs-bg-header: #26292E;
+  --rs-bg-subtle: #1B1D21;
+  --rs-bg-hover: #2A2E35;
+  --rs-bg-active: #32363E;
 
   /* Text */
-  --rs-text-primary: #EDE9E4;
-  --rs-text-label: #C5BFB6;
-  --rs-text-secondary: #B3ACA3;
-  --rs-text-muted: #A49E96;
-  --rs-text-disabled: #6E6961;
+  --rs-text-primary: #F1F3F5;
+  --rs-text-label: #D5D8DF;
+  --rs-text-secondary: #B8BCC4;
+  --rs-text-muted: #C4C7CE;
+  --rs-text-disabled: #6E737D;
 
   /* Gridlines & Borders */
-  --rs-gridline: #3B362F;
-  --rs-border: #3B362F;
-  --rs-border-strong: #4A443C;
-  --rs-border-control: #7A736A;
-  --rs-separator: #37322B;
+  --rs-gridline: #32363E;
+  --rs-border: #383D47;
+  --rs-border-strong: #484E5A;
+  --rs-border-control: #828894;
+  --rs-separator: #2F333B;
 
   /* Single Accent */
-  --rs-accent: #4295F5;
-  --rs-accent-strong: #1D6AD0;
-  --rs-accent-strong-hover: #1757B0;
-  --rs-accent-text: #6EB0F8;
-  --rs-accent-indicator: #4295F5;
-  --rs-accent-soft: #303D4E;
+  --rs-accent: #4C8DF6;
+  --rs-accent-strong: #1557B0;
+  --rs-accent-strong-hover: #174EA6;
+  --rs-accent-text: #8AB4F8;
+  --rs-accent-indicator: #669DF6;
+  --rs-accent-soft: #1F3047;
   --rs-on-accent: #FFFFFF;
 
   /* Semantic Status */
   --rs-success: #4CC38A;
-  --rs-success-soft: #1F3328;
+  --rs-success-soft: #162B21;
   --rs-warning: #E2B93B;
-  --rs-warning-soft: #383020;
-  --rs-error: #E5766B;
-  --rs-error-soft: #3A2626;
-  --rs-highlight-bg: #40331C;
-  --rs-highlight-text: #F3BC63;
+  --rs-warning-soft: #2E2617;
+  --rs-error: #F28B82;
+  --rs-error-soft: #362122;
+  --rs-highlight-bg: #3A2E18;
+  --rs-highlight-text: #FDD663;
 
   /* Spreadsheet Canvas Specific */
-  --rs-selection-fill: rgba(66, 149, 245, 0.16);
-  --rs-fill-handle-border: #2B2724;
-  --rs-marching-ants: #EDE9E4;
-  --rs-marching-ants-gap: #2B2724;
-  --rs-frozen-shadow: rgba(0, 0, 0, 0.42);
-  --rs-scroll-thumb: #4A443D;
-  --rs-scroll-thumb-hover: #6E675E;
-  --rs-lead-triangle: #4A443D;
-  --rs-find-match-wash: rgba(243, 188, 99, 0.22);
-  --rs-find-match-active-wash: rgba(243, 188, 99, 0.38);
-  --rs-find-match-border: #F3BC63;
+  --rs-selection-fill: rgba(76, 141, 246, 0.18);
+  --rs-fill-handle-border: #1E2024;
+  --rs-marching-ants: #F1F3F5;
+  --rs-marching-ants-gap: #1E2024;
+  --rs-frozen-shadow: rgba(0, 0, 0, 0.44);
+  --rs-scrollbar-gutter: 14px;
+  --rs-scroll-track: #1B1F24;
+  --rs-scroll-track-border: #2D333B;
+  --rs-scroll-thumb: #5F6368;
+  --rs-scroll-thumb-hover: #80868B;
+  --rs-scroll-thumb-active: #BDC1C6;
+  --rs-lead-triangle: #484E5A;
+  --rs-find-match-wash: rgba(253, 214, 99, 0.22);
+  --rs-find-match-active-wash: rgba(253, 214, 99, 0.38);
+  --rs-find-match-border: #FDD663;
 
   /* Peer Presence Dark Borders (>= 3.50:1 on #2B2724) */
   --rs-peer-0: #E53935;

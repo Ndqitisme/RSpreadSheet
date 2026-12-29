@@ -20,6 +20,11 @@ export class ViewerEngine {
      */
     copy_range_tsv_html(sheet: number, r1: number, c1: number, r2: number, c2: number): string;
     /**
+     * Expands virtual scrollable grid dimensions on `sheet` to at least `(rows, cols)` (clamped to
+     * `EXCEL_MAX_ROWS` × `EXCEL_MAX_COLS`) for elastic Google-Sheets-like viewport scrolling.
+     */
+    ensure_grid(sheet: number, rows: number, cols: number): boolean;
+    /**
      * Finds visible cells on `sheet` whose displayed text contains `query`, returning JSON
      * `[{"row":r,"col":c,"text":"..."},...]`.
      */
@@ -136,6 +141,7 @@ export interface InitOutput {
     readonly viewerengine_active_sheet_index: (a: number) => number;
     readonly viewerengine_cell_rect: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly viewerengine_copy_range_tsv_html: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;
+    readonly viewerengine_ensure_grid: (a: number, b: number, c: number, d: number) => number;
     readonly viewerengine_find_matches_json: (a: number, b: number, c: number, d: number, e: number, f: number) => void;
     readonly viewerengine_get_cell_display: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly viewerengine_get_locale: (a: number, b: number) => void;

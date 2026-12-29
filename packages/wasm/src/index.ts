@@ -16,6 +16,9 @@ import type {
 /** Maximum accepted raw `.xlsx` / `.csv` / CRDT delta buffer size (`128 MiB`). */
 export const MAX_WASM_INPUT_BYTES = 128 * 1024 * 1024;
 
+/** Maximum accepted flat hydrated `RSWB\x01` bundle size (`768 MiB`). */
+export const MAX_RSWB_INPUT_BYTES = 768 * 1024 * 1024;
+
 /** Number of built-in Excel & Excel 365 functions compiled into `rspreadsheet-calc`. */
 export const SUPPORTED_EXCEL_FUNCTION_COUNT = 506;
 
@@ -40,12 +43,15 @@ export interface WasmWorkbookLoadSessionInstance {
   total_bytes(): number;
   progress(): number;
   phase(): string;
+  push_chunk?(chunk: Uint8Array): void;
+  finish_chunks?(): void;
   finish(): WorkbookEngine;
   free(): void;
 }
 
 export interface WasmWorkbookLoadSessionStatic {
   start(bytes: Uint8Array, recalculate?: boolean): WasmWorkbookLoadSessionInstance;
+  begin_chunked?(expectedBytes: number, recalculate?: boolean): WasmWorkbookLoadSessionInstance;
 }
 
 /**
@@ -55,6 +61,8 @@ export interface WasmModuleBinding {
   readonly WorkbookEngine: WasmWorkbookEngineStatic;
   readonly WorkbookLoadSession?: WasmWorkbookLoadSessionStatic;
   readonly memory: WebAssembly.Memory;
+  readonly isStale?: () => boolean;
+  readonly dispose?: () => void;
 }
 
 /** Structured error thrown by `@rspreadsheet/wasm` initialization and FFI calls. */
@@ -90,7 +98,16 @@ interface RawWasmPkgModule {
   };
   readonly WorkbookLoadSession?: {
     start(bytes: Uint8Array, recalculate: boolean): RawWorkbookLoadSession;
+    begin_chunked?(expected_bytes: number, recalculate: boolean): RawWorkbookLoadSession;
   };
+  readonly __rspreadsheet_reset?: () => void;
+}
+
+interface IsolatedRuntimeCtx {
+  pkg: RawWasmPkgModule | null;
+  memory: WebAssembly.Memory | null;
+  disposed: boolean;
+  reusableGlue: boolean;
 }
 
 const ERROR_CODE_RE = /^\[(WASM_[A-Z0-9_]+)\]\s*/;
@@ -100,8 +117,13 @@ let loadedMemory: WebAssembly.Memory | null = null;
 let loadedBinding: WasmModuleBinding | null = null;
 let initPromise: Promise<WasmModuleBinding> | null = null;
 let pendingRawInstance: RawWorkbookEngine | null = null;
+let pendingIsolatedCtx: IsolatedRuntimeCtx | null = null;
 let runtimeGeneration = 0;
 let lastReusableInput: WasmInitInput | undefined = undefined;
+let cachedCompiledModule: WebAssembly.Module | null = null;
+let compiledModulePromise: Promise<WebAssembly.Module> | null = null;
+let nextIsolatedGlueSeq = 1;
+const recycledIsolatedGluePool: RawWasmPkgModule[] = [];
 
 /**
  * Live ES module binding populated once `initWasm()` / `loadWasmModule()` resolves
@@ -135,6 +157,7 @@ export function resetWasmRuntime(): void {
   loadedBinding = null;
   initPromise = null;
   pendingRawInstance = null;
+  pendingIsolatedCtx = null;
   memory = undefined;
 }
 
@@ -164,12 +187,43 @@ function toWasmEngineError(err: unknown, fallbackCode = 'WASM_ENGINE_ERROR'): Wa
   return new WasmEngineError(code, raw);
 }
 
-function handleWasmCallError(err: unknown, fallbackCode = 'WASM_ENGINE_ERROR'): WasmEngineError {
+function disposeIsolatedCtx(ctx: IsolatedRuntimeCtx): void {
+  if (ctx.disposed) return;
+  ctx.disposed = true;
+  const pkg = ctx.pkg;
+  ctx.pkg = null;
+  ctx.memory = null;
+  if (pkg) {
+    try {
+      pkg.__rspreadsheet_reset?.();
+    } catch {
+      ctx.reusableGlue = false;
+    }
+    if (
+      ctx.reusableGlue &&
+      typeof pkg.__rspreadsheet_reset === 'function' &&
+      recycledIsolatedGluePool.length < 16
+    ) {
+      recycledIsolatedGluePool.push(pkg);
+    }
+  }
+}
+
+function handleWasmCallError(
+  err: unknown,
+  fallbackCode = 'WASM_ENGINE_ERROR',
+  isolatedCtx: IsolatedRuntimeCtx | null = null,
+): WasmEngineError {
   if (err instanceof WasmEngineError) {
     return err;
   }
   if (isWasmTrapError(err)) {
-    resetWasmRuntime();
+    if (isolatedCtx !== null) {
+      isolatedCtx.reusableGlue = false;
+      disposeIsolatedCtx(isolatedCtx);
+    } else {
+      resetWasmRuntime();
+    }
     const detail = err instanceof Error ? err.message : String(err);
     return new WasmEngineError(
       'WASM_RUNTIME_TRAP',
@@ -178,6 +232,16 @@ function handleWasmCallError(err: unknown, fallbackCode = 'WASM_ENGINE_ERROR'): 
     );
   }
   return toWasmEngineError(err, fallbackCode);
+}
+
+function requireLiveIsolatedPkg(ctx: IsolatedRuntimeCtx): RawWasmPkgModule {
+  if (ctx.disposed || ctx.pkg === null || ctx.memory === null) {
+    throw new WasmEngineError(
+      'WASM_ENGINE_FREED',
+      '[WASM_ENGINE_FREED] Phiên WebAssembly cô lập của thẻ đã được giải phóng / Isolated WebAssembly tab runtime has been disposed.',
+    );
+  }
+  return ctx.pkg;
 }
 
 function requireInitializedPkg(): RawWasmPkgModule {
@@ -190,6 +254,17 @@ function requireInitializedPkg(): RawWasmPkgModule {
   return loadedPkg;
 }
 
+function isHydratedRswbMagic(bytes: Uint8Array): boolean {
+  return (
+    bytes.byteLength >= 5 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x53 &&
+    bytes[2] === 0x57 &&
+    bytes[3] === 0x42 &&
+    bytes[4] === 0x01
+  );
+}
+
 function assertValidWasmBytes(bytes: Uint8Array, label: string): void {
   if (!(bytes instanceof Uint8Array)) {
     throw new WasmEngineError(
@@ -197,10 +272,12 @@ function assertValidWasmBytes(bytes: Uint8Array, label: string): void {
       `[WASM_INVALID_INPUT] Đầu vào ${label} phải là Uint8Array / Input ${label} must be a Uint8Array.`,
     );
   }
-  if (bytes.byteLength > MAX_WASM_INPUT_BYTES) {
+  const maxBytes = isHydratedRswbMagic(bytes) ? MAX_RSWB_INPUT_BYTES : MAX_WASM_INPUT_BYTES;
+  if (bytes.byteLength > maxBytes) {
+    const maxMib = Math.round(maxBytes / (1024 * 1024));
     throw new WasmEngineError(
       'WASM_INPUT_TOO_LARGE',
-      `[WASM_INPUT_TOO_LARGE] Kích thước dữ liệu ${label} (${bytes.byteLength} byte) vượt giới hạn bộ nhớ an toàn WASM (${MAX_WASM_INPUT_BYTES} byte = 128 MiB) / Input ${label} (${bytes.byteLength} bytes) exceeds safe WASM memory limit (${MAX_WASM_INPUT_BYTES} bytes).`,
+      `[WASM_INPUT_TOO_LARGE] Kích thước dữ liệu ${label} (${bytes.byteLength} byte) vượt giới hạn bộ nhớ an toàn WASM (${maxBytes} byte = ${maxMib} MiB) / Input ${label} (${bytes.byteLength} bytes) exceeds safe WASM memory limit (${maxBytes} bytes).`,
     );
   }
 }
@@ -233,9 +310,15 @@ function applyInitialTimezoneAndClock(
  * initialization guards, structured `WasmEngineError` diagnostics, automatic trap reset,
  * and idempotent `free()`.
  */
+/** Threshold above which inputs stream into WASM in bounded chunks to avoid 2x linear-memory spikes. */
+const CHUNKED_WASM_INGEST_THRESHOLD_BYTES = 1024 * 1024;
+/** Chunk size (`2 MiB`) used when streaming large buffers across the JS -> WASM boundary. */
+const WASM_INGEST_CHUNK_BYTES = 2 * 1024 * 1024;
+
 export class WorkbookEngine {
   #inner: RawWorkbookEngine | null;
   #generation: number;
+  #isolatedCtx: IsolatedRuntimeCtx | null;
 
   /**
    * Adds every engine method that is not declared below, with the same checks. Runs once, when the
@@ -249,14 +332,15 @@ export class WorkbookEngine {
       Object.defineProperty(WorkbookEngine.prototype, name, {
         configurable: true,
         value(this: WorkbookEngine, ...args: unknown[]): unknown {
-          const live = this.#requireLive() as unknown as Record<
-            string,
-            (...callArgs: unknown[]) => unknown
-          >;
+          const live = this.#requireLive();
+          const fn: unknown = Reflect.get(live, name);
+          if (typeof fn !== 'function') {
+            return undefined;
+          }
           try {
-            return live[name]!(...args);
+            return fn.apply(live, args);
           } catch (err) {
-            throw handleWasmCallError(err);
+            throw handleWasmCallError(err, 'WASM_ENGINE_ERROR', this.#isolatedCtx);
           }
         },
       });
@@ -270,9 +354,27 @@ export class WorkbookEngine {
   constructor(localeId: string = 'vi-VN') {
     if (pendingRawInstance !== null) {
       this.#inner = pendingRawInstance;
-      this.#generation = runtimeGeneration;
+      this.#isolatedCtx = pendingIsolatedCtx;
+      this.#generation = pendingIsolatedCtx !== null ? -1 : runtimeGeneration;
       pendingRawInstance = null;
+      pendingIsolatedCtx = null;
       return;
+    }
+    const isoCtx = pendingIsolatedCtx;
+    pendingIsolatedCtx = null;
+    if (isoCtx !== null) {
+      const isoPkg = requireLiveIsolatedPkg(isoCtx);
+      try {
+        forwardEngineMethods(isoPkg.WorkbookEngine.prototype);
+        const raw = new isoPkg.WorkbookEngine(localeId);
+        applyInitialTimezoneAndClock(raw, localTimezoneOffsetMinutes(), Date.now());
+        this.#inner = raw;
+        this.#isolatedCtx = isoCtx;
+        this.#generation = -1;
+        return;
+      } catch (err) {
+        throw handleWasmCallError(err, 'WASM_ENGINE_ERROR', isoCtx);
+      }
     }
     const pkg = requireInitializedPkg();
     const gen = runtimeGeneration;
@@ -280,6 +382,7 @@ export class WorkbookEngine {
       const raw = new pkg.WorkbookEngine(localeId);
       applyInitialTimezoneAndClock(raw, localTimezoneOffsetMinutes(), Date.now());
       this.#inner = raw;
+      this.#isolatedCtx = null;
       this.#generation = gen;
     } catch (err) {
       throw handleWasmCallError(err);
@@ -292,6 +395,16 @@ export class WorkbookEngine {
         'WASM_ENGINE_FREED',
         '[WASM_ENGINE_FREED] Đối tượng WorkbookEngine đã được giải phóng (free) / WorkbookEngine instance has already been freed.',
       );
+    }
+    if (this.#isolatedCtx !== null) {
+      if (this.#isolatedCtx.disposed) {
+        this.#inner = null;
+        throw new WasmEngineError(
+          'WASM_ENGINE_FREED',
+          '[WASM_ENGINE_FREED] Phiên WebAssembly cô lập của thẻ đã được giải phóng / Isolated WebAssembly tab runtime has been disposed.',
+        );
+      }
+      return this.#inner;
     }
     if (this.#generation !== runtimeGeneration) {
       this.#inner = null;
@@ -308,18 +421,35 @@ export class WorkbookEngine {
     try {
       return fn(live);
     } catch (err) {
-      throw handleWasmCallError(err);
+      throw handleWasmCallError(err, 'WASM_ENGINE_ERROR', this.#isolatedCtx);
     }
   }
 
   /**
-   * Loads an `.xlsx` (`PK\x03\x04`) or `.csv`/`.tsv` buffer into a new `WorkbookEngine`.
+   * Loads an `.xlsx` (`PK\x03\x04`), hydrated `RSWB\x01`, or `.csv`/`.tsv` buffer into a new `WorkbookEngine`.
    * Rejects legacy `.xls` (`OLE2`) with code `WASM_LEGACY_XLS` and payloads `> 128 MiB` with `WASM_INPUT_TOO_LARGE`.
    */
   static load_bytes(bytes: Uint8Array, recalculate = false): WorkbookEngine {
     assertValidWasmBytes(bytes, 'load_bytes');
-    return WorkbookEngine.#wrap((pkg) => {
-      const raw = pkg.WorkbookEngine.load_bytes(bytes, false);
+    const pkg = requireInitializedPkg();
+    if (
+      bytes.byteLength > CHUNKED_WASM_INGEST_THRESHOLD_BYTES &&
+      pkg.WorkbookLoadSession &&
+      typeof pkg.WorkbookLoadSession.begin_chunked === 'function'
+    ) {
+      const session = WorkbookLoadSession.start(bytes, recalculate);
+      try {
+        while (!session.step(65536)) {
+          // Step synchronously for blocking `load_bytes` callers without double-buffering `bytes`.
+        }
+        return session.finish();
+      } catch (err) {
+        session.free();
+        throw handleWasmCallError(err);
+      }
+    }
+    return WorkbookEngine.#wrap((livePkg) => {
+      const raw = livePkg.WorkbookEngine.load_bytes(bytes, false);
       applyInitialTimezoneAndClock(raw, localTimezoneOffsetMinutes(), Date.now());
       if (recalculate) {
         raw.recalculate();
@@ -359,18 +489,20 @@ export class WorkbookEngine {
     return WorkbookEngine.#adoptRaw(raw);
   }
 
-  static #adoptRaw(raw: RawWorkbookEngine): WorkbookEngine {
+  static #adoptRaw(raw: RawWorkbookEngine, isolatedCtx: IsolatedRuntimeCtx | null = null): WorkbookEngine {
     pendingRawInstance = raw;
+    pendingIsolatedCtx = isolatedCtx;
     try {
       return new WorkbookEngine('vi-VN');
     } finally {
       pendingRawInstance = null;
+      pendingIsolatedCtx = null;
     }
   }
 
-  /** @internal Wraps a raw `WorkbookEngine` created by `WorkbookLoadSession.finish()`. */
-  static _fromRawForSession(raw: RawWorkbookEngine): WorkbookEngine {
-    return WorkbookEngine.#adoptRaw(raw);
+  /** @internal Wraps a raw `WorkbookEngine` created by `WorkbookLoadSession.finish()` or isolated loaders. */
+  static _fromRawForSession(raw: RawWorkbookEngine, isolatedCtx: IsolatedRuntimeCtx | null = null): WorkbookEngine {
+    return WorkbookEngine.#adoptRaw(raw, isolatedCtx);
   }
 
   /** Total number of built-in Excel & Excel 365 functions supported by the engine (`506`). */
@@ -387,6 +519,10 @@ export class WorkbookEngine {
 
   save_xlsx(): Uint8Array {
     return this.#call((live) => live.save_xlsx());
+  }
+
+  export_rswb(): Uint8Array {
+    return this.#call((live) => live.export_rswb());
   }
 
   unsupported_content_json(): string {
@@ -502,7 +638,7 @@ export class WorkbookEngine {
     try {
       return live.collab_export_delta(remoteSv);
     } catch (err) {
-      throw handleWasmCallError(err);
+      throw handleWasmCallError(err, 'WASM_ENGINE_ERROR', this.#isolatedCtx);
     }
   }
 
@@ -512,7 +648,7 @@ export class WorkbookEngine {
     try {
       return live.collab_export_deltas(remoteSv, maxBytes);
     } catch (err) {
-      throw handleWasmCallError(err);
+      throw handleWasmCallError(err, 'WASM_ENGINE_ERROR', this.#isolatedCtx);
     }
   }
 
@@ -522,7 +658,7 @@ export class WorkbookEngine {
     try {
       return live.collab_import_delta(delta, nowMs);
     } catch (err) {
-      throw handleWasmCallError(err);
+      throw handleWasmCallError(err, 'WASM_ENGINE_ERROR', this.#isolatedCtx);
     }
   }
 
@@ -557,23 +693,39 @@ export class WorkbookEngine {
   /** Idempotent destructor releasing the underlying Rust `WorkbookEngine` allocation. */
   free(): void {
     const inner = this.#inner;
-    if (inner !== null) {
-      const gen = this.#generation;
-      this.#inner = null;
-      if (gen === runtimeGeneration) {
-        try {
-          inner.free();
-        } catch (err) {
-          if (isWasmTrapError(err)) {
-            resetWasmRuntime();
-          }
+    if (inner === null) return;
+    const gen = this.#generation;
+    const isoCtx = this.#isolatedCtx;
+    this.#inner = null;
+    this.#isolatedCtx = null;
+    if (isoCtx !== null) {
+      if (isoCtx.disposed) return;
+      try {
+        inner.free();
+      } catch (err) {
+        if (isWasmTrapError(err)) {
+          isoCtx.reusableGlue = false;
+          disposeIsolatedCtx(isoCtx);
         }
+      }
+      return;
+    }
+    if (gen !== runtimeGeneration) return;
+    try {
+      inner.free();
+    } catch (err) {
+      if (isWasmTrapError(err)) {
+        resetWasmRuntime();
       }
     }
   }
 }
 
-function dynamicImportRuntime(parts: readonly string[]): Promise<unknown> {
+/**
+ * Runtime-computed dynamic import helper that prevents bundler constant-folding of Node-only
+ * specifiers (`node:fs/promises`) into browser bundles while remaining CSP-safe.
+ */
+export function dynamicImportRuntime(parts: readonly string[]): Promise<unknown> {
   let specifier = '';
   for (let i = 0; i < parts.length; i++) {
     specifier += parts[i];
@@ -581,7 +733,7 @@ function dynamicImportRuntime(parts: readonly string[]): Promise<unknown> {
   return import(/* @vite-ignore */ /* webpackIgnore: true */ specifier);
 }
 
-async function readLocalFileUrl(url: URL): Promise<Uint8Array> {
+export async function readLocalFileUrl(url: URL): Promise<Uint8Array> {
   const fsMod = (await dynamicImportRuntime(['node:', 'fs/promises'])) as {
     readFile(path: URL): Promise<Uint8Array>;
   };
@@ -709,28 +861,162 @@ export class WorkbookLoadSession implements WasmWorkbookLoadSessionInstance {
   #inner: RawWorkbookLoadSession | null;
   #generation: number;
   #recalculate: boolean;
+  #isolatedCtx: IsolatedRuntimeCtx | null;
 
-  private constructor(raw: RawWorkbookLoadSession, generation: number, recalculate: boolean) {
+  private constructor(
+    raw: RawWorkbookLoadSession,
+    generation: number,
+    recalculate: boolean,
+    isolatedCtx: IsolatedRuntimeCtx | null = null,
+  ) {
     this.#inner = raw;
     this.#generation = generation;
     this.#recalculate = recalculate;
+    this.#isolatedCtx = isolatedCtx;
   }
 
-  static start(bytes: Uint8Array, recalculate = false): WorkbookLoadSession {
+  private static createFromPkg(
+    pkg: RawWasmPkgModule,
+    gen: number,
+    ctx: IsolatedRuntimeCtx | undefined,
+    bytes: Uint8Array,
+    recalculate: boolean,
+  ): WorkbookLoadSession {
     assertValidWasmBytes(bytes, 'WorkbookLoadSession.start');
-    const pkg = requireInitializedPkg();
     if (!pkg.WorkbookLoadSession) {
       throw new WasmEngineError(
         'WASM_SESSION_UNSUPPORTED',
         '[WASM_SESSION_UNSUPPORTED] Phiên bản WASM không hỗ trợ nạp từng phần / WASM build does not expose WorkbookLoadSession.',
       );
     }
-    const gen = runtimeGeneration;
+    if (
+      bytes.byteLength > CHUNKED_WASM_INGEST_THRESHOLD_BYTES &&
+      typeof pkg.WorkbookLoadSession.begin_chunked === 'function'
+    ) {
+      const session = WorkbookLoadSession.createChunkedFromPkg(
+        pkg,
+        gen,
+        ctx,
+        bytes.byteLength,
+        recalculate,
+      );
+      try {
+        for (let offset = 0; offset < bytes.byteLength; offset += WASM_INGEST_CHUNK_BYTES) {
+          const end = Math.min(bytes.byteLength, offset + WASM_INGEST_CHUNK_BYTES);
+          session.push_chunk(bytes.subarray(offset, end));
+        }
+        session.finish_chunks();
+        return session;
+      } catch (err) {
+        session.free();
+        throw handleWasmCallError(err, 'WASM_ENGINE_ERROR', ctx);
+      }
+    }
     try {
       const raw = pkg.WorkbookLoadSession.start(bytes, false);
-      return new WorkbookLoadSession(raw, gen, recalculate);
+      return new WorkbookLoadSession(raw, gen, recalculate, ctx);
     } catch (err) {
-      throw handleWasmCallError(err);
+      throw handleWasmCallError(err, 'WASM_ENGINE_ERROR', ctx);
+    }
+  }
+
+  private static createChunkedFromPkg(
+    pkg: RawWasmPkgModule,
+    gen: number,
+    ctx: IsolatedRuntimeCtx | undefined,
+    expectedBytes: number,
+    recalculate: boolean,
+  ): WorkbookLoadSession {
+    if (!Number.isFinite(expectedBytes) || expectedBytes < 0) {
+      throw new WasmEngineError(
+        'WASM_INVALID_INPUT',
+        '[WASM_INVALID_INPUT] Kích thước tệp dự kiến không hợp lệ / Invalid expectedBytes for begin_chunked.',
+      );
+    }
+    if (expectedBytes > MAX_RSWB_INPUT_BYTES) {
+      throw new WasmEngineError(
+        'WASM_INPUT_TOO_LARGE',
+        `[WASM_INPUT_TOO_LARGE] Kích thước dữ liệu begin_chunked (${expectedBytes} byte) vượt giới hạn bộ nhớ an toàn WASM (${MAX_RSWB_INPUT_BYTES} byte = 768 MiB) / Input (${expectedBytes} bytes) exceeds safe WASM memory limit (${MAX_RSWB_INPUT_BYTES} bytes).`,
+      );
+    }
+    if (!pkg.WorkbookLoadSession || typeof pkg.WorkbookLoadSession.begin_chunked !== 'function') {
+      throw new WasmEngineError(
+        'WASM_SESSION_UNSUPPORTED',
+        '[WASM_SESSION_UNSUPPORTED] Phiên bản WASM không hỗ trợ nạp theo khối / WASM build does not expose WorkbookLoadSession.begin_chunked.',
+      );
+    }
+    try {
+      const raw = pkg.WorkbookLoadSession.begin_chunked(Math.trunc(expectedBytes), false);
+      return new WorkbookLoadSession(raw, gen, recalculate, ctx);
+    } catch (err) {
+      throw handleWasmCallError(err, 'WASM_ENGINE_ERROR', ctx);
+    }
+  }
+
+  /** @internal Creates a load session bound to an isolated per-tab `IsolatedRuntimeCtx`. */
+  static _startForCtx(
+    ctx: IsolatedRuntimeCtx,
+    bytes: Uint8Array,
+    recalculate = false,
+  ): WorkbookLoadSession {
+    return WorkbookLoadSession.createFromPkg(requireLiveIsolatedPkg(ctx), -1, ctx, bytes, recalculate);
+  }
+
+  /** @internal Creates a chunked load session bound to an isolated per-tab `IsolatedRuntimeCtx`. */
+  static _beginChunkedForCtx(
+    ctx: IsolatedRuntimeCtx,
+    expectedBytes: number,
+    recalculate = false,
+  ): WorkbookLoadSession {
+    return WorkbookLoadSession.createChunkedFromPkg(
+      requireLiveIsolatedPkg(ctx),
+      -1,
+      ctx,
+      expectedBytes,
+      recalculate,
+    );
+  }
+
+  static start(bytes: Uint8Array, recalculate = false): WorkbookLoadSession {
+    return WorkbookLoadSession.createFromPkg(
+      requireInitializedPkg(),
+      runtimeGeneration,
+      undefined,
+      bytes,
+      recalculate,
+    );
+  }
+
+  static begin_chunked(expectedBytes: number, recalculate = false): WorkbookLoadSession {
+    return WorkbookLoadSession.createChunkedFromPkg(
+      requireInitializedPkg(),
+      runtimeGeneration,
+      undefined,
+      expectedBytes,
+      recalculate,
+    );
+  }
+
+  push_chunk(chunk: Uint8Array): void {
+    assertValidWasmBytes(chunk, 'WorkbookLoadSession.push_chunk');
+    const live = this.#requireLive() as RawWorkbookLoadSession & {
+      push_chunk: (data: Uint8Array) => void;
+    };
+    try {
+      live.push_chunk(chunk);
+    } catch (err) {
+      throw handleWasmCallError(err, 'WASM_ENGINE_ERROR', this.#isolatedCtx);
+    }
+  }
+
+  finish_chunks(): void {
+    const live = this.#requireLive() as RawWorkbookLoadSession & {
+      finish_chunks: () => void;
+    };
+    try {
+      live.finish_chunks();
+    } catch (err) {
+      throw handleWasmCallError(err, 'WASM_ENGINE_ERROR', this.#isolatedCtx);
     }
   }
 
@@ -740,6 +1026,16 @@ export class WorkbookLoadSession implements WasmWorkbookLoadSessionInstance {
         'WASM_ENGINE_FREED',
         '[WASM_ENGINE_FREED] Phiên nạp bảng tính đã kết thúc hoặc được giải phóng / WorkbookLoadSession has already been finished or freed.',
       );
+    }
+    if (this.#isolatedCtx !== null) {
+      if (this.#isolatedCtx.disposed) {
+        this.#inner = null;
+        throw new WasmEngineError(
+          'WASM_ENGINE_FREED',
+          '[WASM_ENGINE_FREED] Phiên WebAssembly cô lập của thẻ đã được giải phóng / Isolated WebAssembly tab runtime has been disposed.',
+        );
+      }
+      return this.#inner;
     }
     if (this.#generation !== runtimeGeneration) {
       this.#inner = null;
@@ -756,7 +1052,7 @@ export class WorkbookLoadSession implements WasmWorkbookLoadSessionInstance {
     try {
       return live.step(maxItems);
     } catch (err) {
-      throw handleWasmCallError(err);
+      throw handleWasmCallError(err, 'WASM_ENGINE_ERROR', this.#isolatedCtx);
     }
   }
 
@@ -765,7 +1061,7 @@ export class WorkbookLoadSession implements WasmWorkbookLoadSessionInstance {
     try {
       return live.processed_bytes();
     } catch (err) {
-      throw handleWasmCallError(err);
+      throw handleWasmCallError(err, 'WASM_ENGINE_ERROR', this.#isolatedCtx);
     }
   }
 
@@ -774,7 +1070,7 @@ export class WorkbookLoadSession implements WasmWorkbookLoadSessionInstance {
     try {
       return live.total_bytes();
     } catch (err) {
-      throw handleWasmCallError(err);
+      throw handleWasmCallError(err, 'WASM_ENGINE_ERROR', this.#isolatedCtx);
     }
   }
 
@@ -783,7 +1079,7 @@ export class WorkbookLoadSession implements WasmWorkbookLoadSessionInstance {
     try {
       return live.progress();
     } catch (err) {
-      throw handleWasmCallError(err);
+      throw handleWasmCallError(err, 'WASM_ENGINE_ERROR', this.#isolatedCtx);
     }
   }
 
@@ -792,12 +1088,13 @@ export class WorkbookLoadSession implements WasmWorkbookLoadSessionInstance {
     try {
       return live.phase();
     } catch (err) {
-      throw handleWasmCallError(err);
+      throw handleWasmCallError(err, 'WASM_ENGINE_ERROR', this.#isolatedCtx);
     }
   }
 
   finish(): WorkbookEngine {
     const live = this.#requireLive();
+    const isoCtx = this.#isolatedCtx;
     this.#inner = null;
     try {
       const rawEngine = live.finish();
@@ -805,22 +1102,239 @@ export class WorkbookLoadSession implements WasmWorkbookLoadSessionInstance {
       if (this.#recalculate) {
         rawEngine.recalculate();
       }
-      return WorkbookEngine._fromRawForSession(rawEngine);
+      return WorkbookEngine._fromRawForSession(rawEngine, isoCtx);
     } catch (err) {
-      throw handleWasmCallError(err);
+      throw handleWasmCallError(err, 'WASM_ENGINE_ERROR', isoCtx);
     }
   }
 
   free(): void {
     const live = this.#inner;
+    const isoCtx = this.#isolatedCtx;
     this.#inner = null;
-    if (live !== null && this.#generation === runtimeGeneration) {
-      try {
-        live.free();
-      } catch {
-        // Ignore teardown errors on freed sessions
+    this.#isolatedCtx = null;
+    if (live === null) return;
+    const canFree = isoCtx !== null ? !isoCtx.disposed : this.#generation === runtimeGeneration;
+    if (!canFree) return;
+    try {
+      live.free();
+    } catch { // hygiene-ignore: HYG-EMPTY-CATCH -- giải phóng phiên nạp WASM là thao tác hủy idempotent không được ném lỗi thứ cấp
+      // Session handle already freed or runtime generation reset.
+    }
+  }
+}
+
+async function compileWasmFromResolvedInput(resolved: WasmInitInput): Promise<WebAssembly.Module> {
+  if (typeof WebAssembly !== 'undefined' && resolved instanceof WebAssembly.Module) {
+    return resolved;
+  }
+  if (resolved instanceof ArrayBuffer || ArrayBuffer.isView(resolved)) {
+    return WebAssembly.compile(resolved as BufferSource);
+  }
+  const resp =
+    typeof Response === 'function' && resolved instanceof Response
+      ? resolved
+      : await fetch(resolved as RequestInfo | URL);
+  if (!resp.ok) {
+    throw new Error(`failed to fetch Wasm: ${resp.status} ${resp.statusText} fetching '${resp.url}'`);
+  }
+  if (typeof WebAssembly.compileStreaming === 'function') {
+    try {
+      return await WebAssembly.compileStreaming(resp.clone());
+    } catch {
+      return WebAssembly.compile(await resp.arrayBuffer());
+    }
+  }
+  return WebAssembly.compile(await resp.arrayBuffer());
+}
+
+/**
+ * Compiles `rspreadsheet_wasm_bg.wasm` once into a reusable `WebAssembly.Module` (`~0 ms` on
+ * subsequent calls) so multi-tab hosts can instantiate independent `WebAssembly.Instance`s per tab.
+ */
+export async function compileSharedWasmModule(input?: WasmInitInput): Promise<WebAssembly.Module> {
+  if (input !== undefined) {
+    if (input instanceof WebAssembly.Module) {
+      cachedCompiledModule ??= input;
+      return input;
+    }
+    const resolved = await resolveWasmInput(input);
+    const mod = await compileWasmFromResolvedInput(resolved);
+    if (isReusableInitInput(input)) {
+      lastReusableInput = input;
+      cachedCompiledModule = mod;
+    }
+    return mod;
+  }
+  if (cachedCompiledModule !== null) {
+    return cachedCompiledModule;
+  }
+  if (compiledModulePromise !== null) {
+    return compiledModulePromise;
+  }
+  const pending = (async (): Promise<WebAssembly.Module> => {
+    const resolved = await resolveWasmInput(lastReusableInput);
+    const mod = await compileWasmFromResolvedInput(resolved);
+    cachedCompiledModule = mod;
+    return mod;
+  })();
+  const tracked = pending.catch((err: unknown) => {
+    if (compiledModulePromise === tracked) {
+      compiledModulePromise = null;
+    }
+    throw toWasmEngineError(err, 'WASM_LOAD_FAILED');
+  });
+  compiledModulePromise = tracked;
+  return tracked;
+}
+
+async function acquireIsolatedGluePkg(): Promise<RawWasmPkgModule> {
+  const recycled = recycledIsolatedGluePool.pop();
+  if (recycled) {
+    return recycled;
+  }
+  const isoId = `iso_${nextIsolatedGlueSeq++}`;
+  const freshUrl = new URL('./pkg/rspreadsheet_wasm.js', import.meta.url);
+  freshUrl.pathname = freshUrl.pathname.replace(
+    '/node_modules/.vite/deps/pkg/',
+    '/node_modules/@rspreadsheet/wasm/dist/pkg/',
+  );
+  freshUrl.searchParams.set('rspreadsheet_gen', isoId);
+  return (await import(
+    /* @vite-ignore */ /* webpackIgnore: true */ freshUrl.href
+  )) as RawWasmPkgModule;
+}
+
+/**
+ * Instantiates a brand-new isolated `WebAssembly.Instance` and linear `WebAssembly.Memory` from a
+ * single shared compiled `WebAssembly.Module` (`~2–5 ms` per tab).
+ *
+ * Calling `binding.dispose()` resets the isolated glue closures (`__rspreadsheet_reset()`) and
+ * releases all references to that tab's `WebAssembly.Instance` and `WebAssembly.Memory` so V8
+ * immediately `VirtualFree`s 100% of the tab's linear-memory pages back to the OS on tab close.
+ */
+export async function createIsolatedWasmModule(input?: WasmInitInput): Promise<WasmModuleBinding> {
+  try {
+    const [compiledMod, pkg] = await Promise.all([
+      compileSharedWasmModule(input),
+      acquireIsolatedGluePkg(),
+    ]);
+    let out: { readonly memory: WebAssembly.Memory };
+    try {
+      out = await pkg.default({ module_or_path: compiledMod });
+    } catch (initErr) {
+      pkg.__rspreadsheet_reset?.();
+      throw initErr;
+    }
+    forwardEngineMethods(pkg.WorkbookEngine.prototype);
+
+    const ctx: IsolatedRuntimeCtx = {
+      pkg,
+      memory: out.memory,
+      disposed: false,
+      reusableGlue: true,
+    };
+
+    class IsolatedWorkbookEngine extends WorkbookEngine {
+      constructor(localeId: string = 'vi-VN') {
+        pendingIsolatedCtx = ctx;
+        try {
+          super(localeId);
+        } finally {
+          pendingIsolatedCtx = null;
+        }
+      }
+
+      static override load_bytes(bytes: Uint8Array, recalculate = false): WorkbookEngine {
+        assertValidWasmBytes(bytes, 'load_bytes');
+        const isoPkg = requireLiveIsolatedPkg(ctx);
+        if (
+          bytes.byteLength > CHUNKED_WASM_INGEST_THRESHOLD_BYTES &&
+          isoPkg.WorkbookLoadSession &&
+          typeof isoPkg.WorkbookLoadSession.begin_chunked === 'function'
+        ) {
+          const session = WorkbookLoadSession._startForCtx(ctx, bytes, recalculate);
+          try {
+            while (!session.step(65536)) {
+              // Step synchronously without double-buffering `bytes`
+            }
+            return session.finish();
+          } catch (err) {
+            session.free();
+            throw handleWasmCallError(err, 'WASM_ENGINE_ERROR', ctx);
+          }
+        }
+        try {
+          const raw = isoPkg.WorkbookEngine.load_bytes(bytes, false);
+          applyInitialTimezoneAndClock(raw, localTimezoneOffsetMinutes(), Date.now());
+          if (recalculate) {
+            raw.recalculate();
+          }
+          return WorkbookEngine._fromRawForSession(raw, ctx);
+        } catch (err) {
+          throw handleWasmCallError(err, 'WASM_ENGINE_ERROR', ctx);
+        }
+      }
+
+      static override join_room(
+        localeId: string,
+        peerId: number,
+        delta: Uint8Array,
+        nowMs = Date.now(),
+        roomTimezoneOffsetMinutes = 0,
+      ): WorkbookEngine {
+        assertValidWasmBytes(delta, 'join_room');
+        const isoPkg = requireLiveIsolatedPkg(ctx);
+        const clampedTz = Number.isFinite(roomTimezoneOffsetMinutes)
+          ? Math.max(-720, Math.min(840, Math.trunc(roomTimezoneOffsetMinutes)))
+          : 0;
+        try {
+          const raw = isoPkg.WorkbookEngine.join_room(localeId, peerId, delta, nowMs);
+          applyInitialTimezoneAndClock(raw, clampedTz === 0 ? 0 : clampedTz, nowMs);
+          return WorkbookEngine._fromRawForSession(raw, ctx);
+        } catch (err) {
+          throw handleWasmCallError(err, 'WASM_ENGINE_ERROR', ctx);
+        }
+      }
+
+      static override supported_function_count(): number {
+        if (!ctx.disposed && ctx.pkg !== null) {
+          try {
+            return ctx.pkg.WorkbookEngine.supported_function_count();
+          } catch (err) {
+            throw handleWasmCallError(err, 'WASM_ENGINE_ERROR', ctx);
+          }
+        }
+        return SUPPORTED_EXCEL_FUNCTION_COUNT;
       }
     }
+
+    const isolatedSessionStatic: WasmWorkbookLoadSessionStatic = Object.freeze({
+      start(bytes: Uint8Array, recalculate = false): WasmWorkbookLoadSessionInstance {
+        return WorkbookLoadSession._startForCtx(ctx, bytes, recalculate);
+      },
+      begin_chunked(expectedBytes: number, recalculate = false): WasmWorkbookLoadSessionInstance {
+        return WorkbookLoadSession._beginChunkedForCtx(ctx, expectedBytes, recalculate);
+      },
+    });
+
+    return Object.freeze({
+      WorkbookEngine: IsolatedWorkbookEngine,
+      WorkbookLoadSession: isolatedSessionStatic,
+      isStale: () => ctx.disposed,
+      dispose: () => disposeIsolatedCtx(ctx),
+      get memory(): WebAssembly.Memory {
+        if (ctx.disposed || ctx.memory === null) {
+          throw new WasmEngineError(
+            'WASM_ENGINE_FREED',
+            '[WASM_ENGINE_FREED] Bộ nhớ WASM cô lập của thẻ đã được giải phóng / Isolated tab WASM memory has been disposed.',
+          );
+        }
+        return ctx.memory;
+      },
+    });
+  } catch (err) {
+    throw toWasmEngineError(err, 'WASM_LOAD_FAILED');
   }
 }
 

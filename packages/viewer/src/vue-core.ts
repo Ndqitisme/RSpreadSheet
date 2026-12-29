@@ -135,8 +135,8 @@ const SHARED_METHODS = {
     if (!this._rsvInstance || source === null || source === undefined || source === '') return;
     try {
       await this._rsvInstance.load(source);
-    } catch {
-      // Already emitted via `error` event listener on mount
+    } catch { // hygiene-ignore: HYG-EMPTY-CATCH -- lỗi nạp tệp đã được phát qua sự kiện error của component khi khởi tạo
+      // Already emitted via `error` event listener on mount.
     }
   },
   getViewer(this: VueComponentContext): ViewerInstance | null {

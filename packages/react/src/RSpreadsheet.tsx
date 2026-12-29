@@ -10,12 +10,12 @@
  */
 
 import {
+  createElement,
   forwardRef,
   useEffect,
   useImperativeHandle,
   useMemo,
   useRef,
-  type ElementType,
   type ForwardedRef,
 } from 'react';
 import {
@@ -58,8 +58,6 @@ import type {
   SelectionChangeEvent,
   SheetChangeEvent,
 } from './types.js';
-
-const RSpreadsheetTag = 'r-spreadsheet' as unknown as ElementType;
 
 const DEFAULT_LAN_PROTOCOL_ID = 'rsws-lan';
 
@@ -392,8 +390,8 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
       ) {
         try {
           customElements.upgrade(el);
-        } catch {
-          // Ignore upgrade errors in mock/custom DOM shims where element is already instantiated.
+        } catch { // hygiene-ignore: HYG-EMPTY-CATCH -- DOM shim thử nghiệm có thể ném lỗi khi phần tử đã được khởi tạo trước customElements.upgrade
+          // Element already upgraded in custom DOM shim.
         }
       }
 
@@ -1043,7 +1041,7 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
     if (hideAppActions) hostProps['hide-app-actions'] = '';
     if (flat) hostProps['flat'] = '';
 
-    return <RSpreadsheetTag {...hostProps} />;
+    return createElement('r-spreadsheet', hostProps);
   },
 );
 

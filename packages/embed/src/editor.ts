@@ -88,10 +88,6 @@ function normalizeTheme(raw?: EditorTheme): EditorTheme {
   return 'light';
 }
 
-function resolveContainer(container: string | HTMLElement): HTMLElement {
-  return resolveContainerElement(container, 'RSpreadsheetEditor');
-}
-
 function indexOfBytes(haystack: Uint8Array, needle: readonly number[]): number {
   const limit = haystack.byteLength - needle.length;
   if (limit < 0 || needle.length === 0) return -1;
@@ -388,7 +384,7 @@ export function init(
   container: string | HTMLElement,
   options: EditorOptions = {},
 ): EditorInstance {
-  const hostContainer = resolveContainer(container);
+  const hostContainer = resolveContainerElement(container, 'RSpreadsheetEditor');
   defineSpreadsheetElement('r-spreadsheet');
 
   let locale: SupportedLocaleId = normalizeLocaleId(options.locale);
@@ -436,13 +432,18 @@ export function init(
   if (options.onError) listeners.error.add(options.onError);
   if (options.onSaveWarning) listeners.saveWarning.add(options.onSaveWarning);
 
+  const invokeHostListener = <T>(fn: (payload: T) => void, payload: T): boolean => {
+    try {
+      fn(payload);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
   const emit = <K extends keyof EditorEventMap>(event: K, payload: EditorEventMap[K]): void => {
     for (const fn of [...listeners[event]]) {
-      try {
-        fn(payload);
-      } catch {
-        // Isolate host listener exceptions from editor runtime
-      }
+      invokeHostListener(fn, payload);
     }
   };
 
@@ -710,11 +711,7 @@ export function init(
 
     if (listeners.saveWarning.size > 0) {
       for (const fn of [...listeners.saveWarning]) {
-        try {
-          fn(warningEvent);
-        } catch {
-          // Isolate host listener exceptions from editor runtime
-        }
+        invokeHostListener(fn, warningEvent);
       }
     }
 
@@ -896,11 +893,7 @@ export function init(
       listeners.change.clear();
       listeners.error.clear();
       listeners.saveWarning.clear();
-      try {
-        backend.dispose();
-      } catch {
-        // Ignore teardown error on trapped engine
-      }
+      invokeHostListener(() => backend.dispose(), undefined);
       el.remove();
     },
   };

@@ -66,8 +66,8 @@ export function writeClipboardSyncFallback(
     if (prevFocus && typeof prevFocus.focus === 'function') {
       try {
         prevFocus.focus({ preventScroll: true });
-      } catch {
-        // ignore focus restore failure
+      } catch { // hygiene-ignore: HYG-EMPTY-CATCH -- khôi phục tiêu điểm DOM sau sao chép clipboard không được phá vỡ kết quả sao chép
+        // Ignore focus restore failure on detached elements.
       }
     }
   }

@@ -5,7 +5,10 @@
     "outDir": "dist/types",
     "emitDeclarationOnly": true,
     "declaration": true,
-    "lib": ["ES2022", "DOM", "DOM.Iterable"]
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "paths": {
+      "@rspreadsheet/theme": ["../theme/dist/index.d.ts", "../theme/dist/index.js"]
+    }
   },
   "include": ["src/**/*.ts", "src/**/*.d.ts"],
   "exclude": ["src/xls-loader.ts", "src/full-loader.ts"]

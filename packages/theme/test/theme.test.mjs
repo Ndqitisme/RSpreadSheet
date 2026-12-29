@@ -176,19 +176,19 @@ test('Hex <-> ARGB u32 conversion matches Rust CellInkMap/FrameEncoder 0xAARRGGB
   assert.deepEqual(toRustThemeArgs(LIGHT_CANVAS_TOKENS), {
     darkMode: false,
     cellBack: 0xffffffff,
-    cellText: 0xff22252a,
-    darkInk: 0xff22252a,
-    lightInk: 0xffede9e4,
-    gridLine: 0xffefece7,
+    cellText: 0xff1f1f1f,
+    darkInk: 0xff1f1f1f,
+    lightInk: 0xfff1f3f5,
+    gridLine: 0xffdcdfe4,
   });
 
   assert.deepEqual(toRustThemeArgs(DARK_CANVAS_TOKENS), {
     darkMode: true,
-    cellBack: 0xff2b2724,
-    cellText: 0xffede9e4,
-    darkInk: 0xff22252a,
-    lightInk: 0xffede9e4,
-    gridLine: 0xff3b362f,
+    cellBack: 0xff1e2024,
+    cellText: 0xfff1f3f5,
+    darkInk: 0xff1f1f1f,
+    lightInk: 0xfff1f3f5,
+    gridLine: 0xff32363e,
   });
 });
 
@@ -196,13 +196,14 @@ test('WCAG luminance and alpha-composited contrast math matches W3C reference va
   assert.equal(relativeLuminance('#000000'), 0);
   assert.equal(relativeLuminance('#FFFFFF'), 1);
   assert.equal(Number(wcagContrastRatio('#000000', '#FFFFFF').toFixed(2)), 21.0);
+  assert.equal(Number(wcagContrastRatio('#22252A', '#FFFFFF').toFixed(2)), 15.37);
   assert.equal(
     Number(wcagContrastRatio(LIGHT_CANVAS_TOKENS.cellText, LIGHT_CANVAS_TOKENS.cellBg).toFixed(2)),
-    15.37,
+    16.48,
   );
   assert.equal(
     Number(wcagContrastRatio(DARK_CANVAS_TOKENS.cellText, DARK_CANVAS_TOKENS.cellBg).toFixed(2)),
-    12.25,
+    14.67,
   );
   // Translucent black (50%) over white composites to ~#808080 -> ~3.95:1
   const semiBlackRatio = wcagContrastRatio('rgba(0, 0, 0, 0.5)', '#FFFFFF');
@@ -217,8 +218,8 @@ test('resolveThemeTokens merges overrides cleanly without mutating presets', () 
   assert.equal(custom.mode, 'dark');
   assert.equal(custom.accent, '#58A6FF');
   assert.equal(custom.cellBg, '#282421');
-  assert.equal(DARK_CANVAS_TOKENS.accent, '#4295F5');
-  assert.equal(DARK_CANVAS_TOKENS.cellBg, '#2B2724');
+  assert.equal(DARK_CANVAS_TOKENS.accent, '#4C8DF6');
+  assert.equal(DARK_CANVAS_TOKENS.cellBg, '#1E2024');
 });
 
 test('getPeerPresenceColor wraps slots and hashes identities deterministically', () => {
@@ -277,6 +278,11 @@ test('dist/tokens.css mirrors LIGHT/DARK tokens, Vietnamese font stack, tabular-
     ['--rs-highlight-text', LIGHT_CANVAS_TOKENS.highlightText, DARK_CANVAS_TOKENS.highlightText],
     ['--rs-marching-ants', LIGHT_CANVAS_TOKENS.marchingAnts, DARK_CANVAS_TOKENS.marchingAnts],
     ['--rs-marching-ants-gap', LIGHT_CANVAS_TOKENS.marchingAntsGap, DARK_CANVAS_TOKENS.marchingAntsGap],
+    ['--rs-scroll-track', LIGHT_CANVAS_TOKENS.scrollTrack, DARK_CANVAS_TOKENS.scrollTrack],
+    ['--rs-scroll-track-border', LIGHT_CANVAS_TOKENS.scrollTrackBorder, DARK_CANVAS_TOKENS.scrollTrackBorder],
+    ['--rs-scroll-thumb', LIGHT_CANVAS_TOKENS.scrollThumb, DARK_CANVAS_TOKENS.scrollThumb],
+    ['--rs-scroll-thumb-hover', LIGHT_CANVAS_TOKENS.scrollThumbHover, DARK_CANVAS_TOKENS.scrollThumbHover],
+    ['--rs-scroll-thumb-active', LIGHT_CANVAS_TOKENS.scrollThumbActive, DARK_CANVAS_TOKENS.scrollThumbActive],
   ];
 
   for (const [cssVar, lightVal, darkVal] of checks) {
@@ -346,10 +352,39 @@ test('All 52 required Lucide SVG icons exist with valid path syntax and safe SVG
     'unlink',
     'external-link',
     'tag',
+    'menu',
+    'save',
+    'folder-open',
+    'layout-template',
+    'chevron-up',
+    'a-arrow-up',
+    'a-arrow-down',
+    'valign-top',
+    'valign-middle',
+    'valign-bottom',
+    'indent-increase',
+    'indent-decrease',
+    'currency',
+    'percent',
+    'hash',
+    'decimal-inc',
+    'decimal-dec',
+    'eraser',
+    'check-square',
+    'file-spreadsheet',
+    'grid-3x3',
+    'crosshair',
+    'calculator',
+    'sparkles',
+    'columns-2',
+    'layers',
+    'zoom-in',
+    'copy-x',
+    'heart',
   ];
 
-  assert.equal(requiredIcons.length, 52);
-  assert.equal(ICON_NAMES.length, 52);
+  assert.equal(requiredIcons.length, 81);
+  assert.equal(ICON_NAMES.length, 81);
 
   for (const name of requiredIcons) {
     assert.equal(hasIcon(name), true, `Missing required icon "${name}"`);

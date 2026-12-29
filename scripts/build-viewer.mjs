@@ -254,6 +254,7 @@ async function buildViewerJs() {
   // 4. Vue 3 ESM & IIFE
   await esbuild.build({
     ...common,
+    target: ['es2022'],
     entryPoints: [path.join(VIEWER_PKG_DIR, 'src', 'vue3.ts')],
     outfile: path.join(VIEWER_DIST_DIR, 'vue3.js'),
     format: 'esm',

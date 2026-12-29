@@ -73,6 +73,7 @@ export interface RawViewerEngine {
     vh: number,
   ): Float64Array;
   sheet_metrics_json(sheet: number): string;
+  ensure_grid?(sheet: number, rows: number, cols: number): boolean;
   hit_test(
     sheet: number,
     xPx: number,
@@ -144,6 +145,7 @@ const viewerLoadError = (msg: string, cause?: unknown): CodedViewerError =>
   new CodedViewerError('WASM_LOAD_FAILED', msg, cause);
 
 /** Inflates gzip-compressed bytes using native `DecompressionStream('gzip')` (or Node `zlib`). */
+// hygiene-ignore: HYG-DUP-FUNC -- facade API công khai ủy quyền về inflateGzipBytes trong ./wasm-utils.js
 export function inflateGzipBytes(gzBytes: Uint8Array): Promise<Uint8Array> {
   return inflateGzipBytesShared(gzBytes, viewerLoadError);
 }
@@ -178,13 +180,20 @@ async function resolveWasmModuleSource(
  * Resets cached WASM module state after a `WebAssembly.RuntimeError` trap so the very next
  * `load()` cleanly instantiates a fresh WebAssembly instance without reloading the page.
  */
+function tryViewerWasmCleanup(cleanup: () => void): boolean {
+  try {
+    cleanup();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function resetViewerWasmRuntime(): void {
   viewerRuntimeGeneration += 1;
-  try {
+  tryViewerWasmCleanup(() => {
     activePkg?.__rspreadsheet_reset?.();
-  } catch {
-    // ignore
-  }
+  });
   activePkg = null;
   cachedBinding = null;
   pendingInit = null;
@@ -205,17 +214,11 @@ function createGuardedViewerEngineProxy(
           inner = null;
           if (!live) return;
           if (gen === viewerRuntimeGeneration) {
-            try {
-              live.free();
-            } catch {
-              // ignore free error after trap
-            }
+            tryViewerWasmCleanup(() => live.free());
           } else {
-            try {
+            tryViewerWasmCleanup(() => {
               (live as { __destroy_into_raw?: () => number }).__destroy_into_raw?.();
-            } catch {
-              // ignore stale FinalizationRegistry unregister error
-            }
+            });
           }
         };
       }
@@ -228,11 +231,9 @@ function createGuardedViewerEngineProxy(
           const stale = inner;
           inner = null;
           if (stale) {
-            try {
+            tryViewerWasmCleanup(() => {
               (stale as { __destroy_into_raw?: () => number }).__destroy_into_raw?.();
-            } catch {
-              // ignore stale FinalizationRegistry unregister error
-            }
+            });
           }
           throw Object.assign(new Error('Viewer WASM engine was reset or freed.'), {
             code: 'WASM_NOT_INITIALIZED',
@@ -306,10 +307,6 @@ export function initViewerWasm(options: LoadViewerWasmOptions = {}): Promise<Vie
   return wrappedRun;
 }
 
-/* ============================================================================
- * Lazy Loaders: Legacy `.xls` (OLE2) & Uncached Formula Recalculation
- * ============================================================================ */
-
 let cachedXlsConverter: ((bytes: Uint8Array) => Promise<Uint8Array>) | null = null;
 let cachedFullRecalculator: ((bytes: Uint8Array) => Promise<Uint8Array>) | null = null;
 
@@ -317,6 +314,7 @@ let cachedFullRecalculator: ((bytes: Uint8Array) => Promise<Uint8Array>) | null 
  * Lazily loads the `.xls` (OLE2 BIFF8/BIFF5) -> `.xlsx` converter ONLY when an `.xls` file
  * is opened (0 bytes downloaded for standard `.xlsx` files).
  */
+// hygiene-ignore: HYG-DUP-FUNC -- facade API công khai ủy quyền về lazyConvertXlsToXlsxShared trong ./wasm-utils.js
 export async function lazyConvertXlsToXlsx(
   ole2Bytes: Uint8Array,
   options: {

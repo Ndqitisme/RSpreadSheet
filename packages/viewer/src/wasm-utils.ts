@@ -16,6 +16,7 @@ const WASM_MAGIC = [0x00, 0x61, 0x73, 0x6d] as const;
  * constant-folding optional Node-only or lazy peer specifiers into static browser import graphs
  * while remaining 100% CSP-compliant (no `eval` or `new Function`).
  */
+// hygiene-ignore: HYG-DUP-FUNC -- gói lá zero-dependency độc lập không kéo chéo runtime @rspreadsheet/wasm
 function dynamicImportRuntime(parts: readonly string[]): Promise<unknown> {
   let specifier = '';
   for (let i = 0; i < parts.length; i++) {
@@ -24,17 +25,22 @@ function dynamicImportRuntime(parts: readonly string[]): Promise<unknown> {
   return import(/* @vite-ignore */ specifier);
 }
 
+function tryResolveUrlHref(rawUrl: string, base?: string): string | null {
+  try {
+    return base !== undefined ? new URL(rawUrl, base).href : new URL(rawUrl).href;
+  } catch {
+    return null;
+  }
+}
+
 export function resolveUrlAgainstPage(rawUrl: string): string {
   const baseRef =
     (typeof document !== 'undefined' && document.baseURI) ||
     (typeof location !== 'undefined' && location.href) ||
     '';
   if (baseRef) {
-    try {
-      return new URL(rawUrl, baseRef).href;
-    } catch {
-      // Fall through to rawUrl when baseURI is non-hierarchical (e.g. about:blank)
-    }
+    const resolved = tryResolveUrlHref(rawUrl, baseRef);
+    if (resolved !== null) return resolved;
   }
   return rawUrl;
 }
@@ -53,30 +59,21 @@ export function resolveScriptBaseUrl(
   if (typeof document !== 'undefined') {
     const cur = document.currentScript as HTMLScriptElement | null;
     if (cur?.src) {
-      try {
-        return new URL('./', cur.src).href;
-      } catch {
-        // Ignore non-URL script sources
-      }
+      const resolved = tryResolveUrlHref('./', cur.src);
+      if (resolved !== null) return resolved;
     }
     const scripts = document.scripts;
     for (let i = scripts.length - 1; i >= 0; i--) {
       const src = scripts[i]?.src;
       if (src && scriptSrcPattern.test(src)) {
-        try {
-          return new URL('./', src).href;
-        } catch {
-          // Ignore malformed sibling script src
-        }
+        const resolved = tryResolveUrlHref('./', src);
+        if (resolved !== null) return resolved;
       }
     }
   }
   if (typeof location !== 'undefined' && location.href) {
-    try {
-      return new URL('./', location.href).href;
-    } catch {
-      // Ignore non-hierarchical location.href
-    }
+    const resolved = tryResolveUrlHref('./', location.href);
+    if (resolved !== null) return resolved;
   }
   return '';
 }
@@ -123,6 +120,7 @@ export async function inflateGzipBytes(
   throw createError('DecompressionStream("gzip") is unavailable in this browser.');
 }
 
+// hygiene-ignore: HYG-DUP-FUNC -- gói lá zero-dependency độc lập không kéo chéo runtime @rspreadsheet/wasm
 export async function readLocalFileUrl(
   url: URL,
   createError: (message: string, cause?: unknown) => Error = (m) => new Error(m),
@@ -198,6 +196,7 @@ export async function fetchWasmBinaryWithFallback(
  * Detects `WebAssembly.RuntimeError` (e.g. `unreachable` / OOB trap) which poisons a WASM
  * instance's linear memory / stack pointer and requires fresh re-instantiation.
  */
+// hygiene-ignore: HYG-DUP-FUNC -- gói lá zero-dependency độc lập không kéo chéo runtime @rspreadsheet/wasm
 export function isWasmTrapError(err: unknown): boolean {
   if (typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError) {
     return true;
@@ -222,22 +221,20 @@ export function isWasmTrapError(err: unknown): boolean {
 
 /** Captures the base directory of the currently executing `<script>` synchronously at load time. */
 export function captureCurrentScriptBaseUrl(scriptSrcPattern: RegExp): string {
-  try {
-    if (typeof document !== 'undefined') {
-      const cur = document.currentScript as HTMLScriptElement | null;
-      if (cur?.src) {
-        return new URL('./', cur.src).href;
-      }
-      const scripts = document.scripts;
-      for (let i = scripts.length - 1; i >= 0; i--) {
-        const src = scripts[i]?.src;
-        if (src && scriptSrcPattern.test(src)) {
-          return new URL('./', src).href;
-        }
+  if (typeof document !== 'undefined') {
+    const cur = document.currentScript as HTMLScriptElement | null;
+    if (cur?.src) {
+      const resolved = tryResolveUrlHref('./', cur.src);
+      if (resolved !== null) return resolved;
+    }
+    const scripts = document.scripts;
+    for (let i = scripts.length - 1; i >= 0; i--) {
+      const src = scripts[i]?.src;
+      if (src && scriptSrcPattern.test(src)) {
+        const resolved = tryResolveUrlHref('./', src);
+        if (resolved !== null) return resolved;
       }
     }
-  } catch {
-    // Fallback resolved lazily via resolveScriptBaseUrl
   }
   return '';
 }

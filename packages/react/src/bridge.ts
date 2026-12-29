@@ -148,10 +148,6 @@ export class InternalSpreadsheetStore {
   }
 }
 
-/* ============================================================================
- * WeakMap Registries linking Handles & Refs to Internal Reactive Stores
- * ============================================================================ */
-
 const HANDLE_STORES = new WeakMap<RSpreadsheetHandle, InternalSpreadsheetStore>();
 const API_PROXY_REFS = new WeakMap<
   RSpreadsheetHandle,
@@ -204,20 +200,13 @@ export function getRefMountHub(refObj: object | null | undefined): RefMountHub |
   return REF_MOUNT_HUBS.get(refObj) ?? null;
 }
 
-/* ============================================================================
- * Transparent SheetBackend Observer Proxy (Never Double-Wraps, Restores Cleanly)
- * ============================================================================ */
-
 const RAW_BACKEND_SYM = Symbol('rspreadsheet.react.rawBackend');
-
-interface ObservedBackendCarrier {
-  readonly [RAW_BACKEND_SYM]?: SheetBackend;
-}
+const OBSERVED_TO_RAW = new WeakMap<SheetBackend, SheetBackend>();
 
 export function unwrapObservedBackend(backend: SheetBackend): SheetBackend {
   let current: SheetBackend = backend;
   for (let depth = 0; depth < 8; depth++) {
-    const raw = (current as unknown as ObservedBackendCarrier)[RAW_BACKEND_SYM];
+    const raw = OBSERVED_TO_RAW.get(current);
     if (!raw || raw === current) {
       break;
     }
@@ -391,7 +380,7 @@ export function createObservedBackendProxy(
     observer.onPresenceChange(peers);
   };
 
-  return new Proxy(unwrapped, {
+  const proxy = new Proxy(unwrapped, {
     get(target, prop, _receiver) {
       if (prop === RAW_BACKEND_SYM) {
         return target;
@@ -431,11 +420,9 @@ export function createObservedBackendProxy(
       }
     },
   });
+  OBSERVED_TO_RAW.set(proxy, unwrapped);
+  return proxy;
 }
-
-/* ============================================================================
- * Helpers & Structural Comparators
- * ============================================================================ */
 
 export function isSyncAdapterPlugin(
   value: LanCollabOptions | SyncAdapterPlugin | undefined,

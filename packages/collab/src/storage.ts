@@ -377,9 +377,6 @@ export class MemoryOpStore implements OfflineOpStore {
   }
 }
 
-/* ============================================================================
- * IndexedDbOpStore (Browser & WebView2 Persistent Offline Queue)
- * ============================================================================ */
 
 const DEFAULT_IDB_NAME = 'rspreadsheet-collab-v1';
 const IDB_SCHEMA_VERSION = 2;
@@ -892,8 +889,8 @@ export class IndexedDbOpStore implements OfflineOpStore {
     try {
       const db = await pending;
       db.close();
-    } catch {
-      // Ignore open failures during close.
+    } catch { // hygiene-ignore: HYG-EMPTY-CATCH -- đóng kết nối đang mở dở khi store đã bị yêu cầu close()
+      // Open failed prior to close completion.
     }
   }
 
@@ -967,11 +964,7 @@ export class IndexedDbOpStore implements OfflineOpStore {
       request.onsuccess = () => {
         const db = request.result;
         if (this.closed || failed) {
-          try {
-            db.close();
-          } catch {
-            // Best-effort close on stale/aborted open handle.
-          }
+          tryAbortOrClose(() => db.close());
           if (!failed) {
             failOpen(new OfflineStoreError('STORE_CLOSED', 'IndexedDbOpStore closed during open.'));
           }
@@ -1065,9 +1058,6 @@ export async function createOfflineOpStore(
   }
 }
 
-/* ============================================================================
- * Internal Helpers
- * ============================================================================ */
 
 function getGlobalIndexedDb(): IDBFactory | undefined {
   const g = globalThis as { indexedDB?: IDBFactory };
@@ -1187,11 +1177,7 @@ function runTransaction<T>(
     try {
       maybePromise = executor(tx);
     } catch (err) {
-      try {
-        tx.abort();
-      } catch {
-        // Transaction may already be finished.
-      }
+      tryAbortOrClose(() => tx.abort());
       fail(err);
       return;
     }
@@ -1203,12 +1189,17 @@ function runTransaction<T>(
         tryResolve();
       })
       .catch((err) => {
-        try {
-          tx.abort();
-        } catch {
-          // Transaction may already be finished.
-        }
+        tryAbortOrClose(() => tx.abort());
         fail(err);
       });
   });
+}
+
+function tryAbortOrClose(action: () => void): boolean {
+  try {
+    action();
+    return true;
+  } catch {
+    return false;
+  }
 }

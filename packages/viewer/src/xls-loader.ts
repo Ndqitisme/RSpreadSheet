@@ -29,8 +29,8 @@ function resetXlsRuntime(): void {
   initPromise = null;
   try {
     (xlsPkg as ResettableWasmPkg).__rspreadsheet_reset?.();
-  } catch {
-    // ignore post-trap reset error
+  } catch { // hygiene-ignore: HYG-EMPTY-CATCH -- đặt lại trạng thái glue WASM .xls sau sự cố trap không được ném lỗi thứ cấp
+    // Ignore post-trap reset error.
   }
 }
 
@@ -54,6 +54,7 @@ async function ensureXlsReady(): Promise<void> {
   return initPromise;
 }
 
+// hygiene-ignore: HYG-DUP-FUNC -- chunk nạp lười trình duyệt độc lập cho IIFE viewer không kéo gói Node/ESM @rspreadsheet/wasm-xls
 export async function convertXlsToXlsx(ole2Bytes: Uint8Array): Promise<Uint8Array> {
   await ensureXlsReady();
   try {

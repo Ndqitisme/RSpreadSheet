@@ -67,6 +67,7 @@ function assertValidByteInput(bytes: Uint8Array): void {
   }
 }
 
+// hygiene-ignore: HYG-DUP-FUNC -- gói lá zero-dependency độc lập chỉ đóng gói trình chuyển đổi .xls WASM
 function dynamicImportRuntime(parts: readonly string[]): Promise<unknown> {
   let specifier = '';
   for (let i = 0; i < parts.length; i++) {
@@ -75,6 +76,7 @@ function dynamicImportRuntime(parts: readonly string[]): Promise<unknown> {
   return import(/* @vite-ignore */ /* webpackIgnore: true */ specifier);
 }
 
+// hygiene-ignore: HYG-DUP-FUNC -- gói lá zero-dependency độc lập chỉ đóng gói trình chuyển đổi .xls WASM
 async function readLocalFileUrl(url: URL): Promise<Uint8Array> {
   const fsMod = (await dynamicImportRuntime(['node:', 'fs/promises'])) as {
     readFile(path: URL): Promise<Uint8Array>;
@@ -82,6 +84,7 @@ async function readLocalFileUrl(url: URL): Promise<Uint8Array> {
   return fsMod.readFile(url);
 }
 
+// hygiene-ignore: HYG-DUP-FUNC -- gói lá zero-dependency độc lập chỉ đóng gói trình chuyển đổi .xls WASM
 async function resolveWasmInput(input?: XlsWasmInitInput): Promise<XlsWasmInitInput> {
   if (input !== undefined) {
     if (input instanceof URL && input.protocol === 'file:') {

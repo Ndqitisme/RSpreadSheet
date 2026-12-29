@@ -394,7 +394,7 @@ test('the grid keeps growing past the data and scrolls to it', async () => {
   const book = await open();
   assert.deepEqual(
     [book.getSheetMetrics(0).rowCount, book.getSheetMetrics(0).colCount],
-    [1000, 52],
+    [1000, 26],
   );
   book.setCellInput(0, 4999, 120, 'xa');
   const m = book.getSheetMetrics(0);

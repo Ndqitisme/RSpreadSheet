@@ -81,6 +81,18 @@ export class ViewerEngine {
         }
     }
     /**
+     * Expands virtual scrollable grid dimensions on `sheet` to at least `(rows, cols)` (clamped to
+     * `EXCEL_MAX_ROWS` × `EXCEL_MAX_COLS`) for elastic Google-Sheets-like viewport scrolling.
+     * @param {number} sheet
+     * @param {number} rows
+     * @param {number} cols
+     * @returns {boolean}
+     */
+    ensure_grid(sheet, rows, cols) {
+        const ret = wasm.viewerengine_ensure_grid(this.__wbg_ptr, sheet, rows, cols);
+        return ret !== 0;
+    }
+    /**
      * Finds visible cells on `sheet` whose displayed text contains `query`, returning JSON
      * `[{"row":r,"col":c,"text":"..."},...]`.
      * @param {number} sheet

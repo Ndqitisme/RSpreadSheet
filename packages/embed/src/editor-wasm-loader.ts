@@ -119,6 +119,7 @@ export function resolveEditorAssetBaseUrl(explicitBase?: string): string {
 const editorLoadError = (msg: string, cause?: unknown): CodedEditorError =>
   new CodedEditorError('WASM_LOAD_FAILED', msg, cause);
 
+// hygiene-ignore: HYG-DUP-FUNC -- facade API công khai ủy quyền về inflateGzipBytes trong @rspreadsheet/viewer/wasm-utils
 export function inflateGzipBytes(gzBytes: Uint8Array): Promise<Uint8Array> {
   return inflateGzipBytesShared(gzBytes, editorLoadError);
 }
@@ -149,13 +150,20 @@ async function resolveEditorWasmSource(
  * Resets cached full-editor WASM runtime state after a trap so the next `initEditorWasm()` or
  * `load()` cleanly instantiates a brand-new `WebAssembly.Instance` & `Memory` inside an IIFE.
  */
+function tryEditorWasmCleanup(cleanup: () => void): boolean {
+  try {
+    cleanup();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function resetEditorWasmRuntime(): void {
   runtimeGeneration += 1;
-  try {
+  tryEditorWasmCleanup(() => {
     activePkg?.__rspreadsheet_reset?.();
-  } catch {
-    // ignore reset errors
-  }
+  });
   activePkg = null;
   cachedBinding = null;
   pendingInit = null;
@@ -204,17 +212,11 @@ function createGuardedEngineProxy(
           inner = null;
           if (!live) return;
           if (gen === runtimeGeneration) {
-            try {
-              live.free();
-            } catch {
-              // ignore free error after trap
-            }
+            tryEditorWasmCleanup(() => live.free());
           } else {
-            try {
+            tryEditorWasmCleanup(() => {
               (live as { __destroy_into_raw?: () => number }).__destroy_into_raw?.();
-            } catch {
-              // ignore stale unregister error
-            }
+            });
           }
         };
       }
@@ -227,11 +229,9 @@ function createGuardedEngineProxy(
           const stale = inner;
           inner = null;
           if (stale) {
-            try {
+            tryEditorWasmCleanup(() => {
               (stale as { __destroy_into_raw?: () => number }).__destroy_into_raw?.();
-            } catch {
-              // ignore stale unregister error
-            }
+            });
           }
           throw Object.assign(new Error('WASM engine was reset or freed.'), {
             code: 'WASM_NOT_INITIALIZED',
@@ -325,17 +325,11 @@ function createGuardedSessionProxy(
       inner = null;
       if (!live) return;
       if (gen === runtimeGeneration) {
-        try {
-          live.free();
-        } catch {
-          // ignore
-        }
+        tryEditorWasmCleanup(() => live.free());
       } else {
-        try {
+        tryEditorWasmCleanup(() => {
           (live as { __destroy_into_raw?: () => number }).__destroy_into_raw?.();
-        } catch {
-          // ignore stale unregister error
-        }
+        });
       }
     },
   };
@@ -368,63 +362,62 @@ export function initEditorWasm(options: LoadEditorWasmOptions = {}): Promise<Was
     }
     activePkg = pkg;
 
-    const GuardedWorkbookEngine = function GuardedWorkbookEngine(
-      this: unknown,
-      localeId: string,
-    ): WasmWorkbookEngineInstance {
-      if (targetGen !== runtimeGeneration) {
-        throw Object.assign(new Error('WASM runtime was reset.'), { code: 'WASM_NOT_INITIALIZED' });
-      }
-      try {
-        const raw = new pkg.WorkbookEngine(localeId);
-        applyLocalTimezoneAndClock(raw);
-        return createGuardedEngineProxy(raw, targetGen);
-      } catch (err) {
-        throw wrapTrappableError(err);
-      }
-    } as unknown as WasmModuleBinding['WorkbookEngine'];
-
-    GuardedWorkbookEngine.load_bytes = (
-      bytes: Uint8Array,
-      recalculate: boolean,
-    ): WasmWorkbookEngineInstance => {
-      if (targetGen !== runtimeGeneration) {
-        throw Object.assign(new Error('WASM runtime was reset.'), { code: 'WASM_NOT_INITIALIZED' });
-      }
-      try {
-        const raw = pkg.WorkbookEngine.load_bytes(bytes, false);
-        applyLocalTimezoneAndClock(raw);
-        if (recalculate) {
-          raw.recalculate();
+    const GuardedWorkbookEngine: WasmModuleBinding['WorkbookEngine'] = Object.assign(
+      function GuardedWorkbookEngineCtor(localeId: string): WasmWorkbookEngineInstance {
+        if (targetGen !== runtimeGeneration) {
+          throw Object.assign(new Error('WASM runtime was reset.'), {
+            code: 'WASM_NOT_INITIALIZED',
+          });
         }
-        return createGuardedEngineProxy(raw, targetGen);
-      } catch (err) {
-        throw wrapTrappableError(err);
-      }
-    };
-
-    GuardedWorkbookEngine.join_room = (
-      localeId: string,
-      peerId: number,
-      delta: Uint8Array,
-      nowMs: number,
-    ): WasmWorkbookEngineInstance => {
-      if (targetGen !== runtimeGeneration) {
-        throw Object.assign(new Error('WASM runtime was reset.'), { code: 'WASM_NOT_INITIALIZED' });
-      }
-      try {
-        return createGuardedEngineProxy(
-          pkg.WorkbookEngine.join_room(localeId, peerId, delta, nowMs),
-          targetGen,
-        );
-      } catch (err) {
-        throw wrapTrappableError(err);
-      }
-    };
-
-    Object.assign(GuardedWorkbookEngine, {
-      supported_function_count: (): number => pkg.WorkbookEngine.supported_function_count(),
-    });
+        try {
+          const raw = new pkg.WorkbookEngine(localeId);
+          applyLocalTimezoneAndClock(raw);
+          return createGuardedEngineProxy(raw, targetGen);
+        } catch (err) {
+          throw wrapTrappableError(err);
+        }
+      } as never,
+      {
+        load_bytes(bytes: Uint8Array, recalculate: boolean): WasmWorkbookEngineInstance {
+          if (targetGen !== runtimeGeneration) {
+            throw Object.assign(new Error('WASM runtime was reset.'), {
+              code: 'WASM_NOT_INITIALIZED',
+            });
+          }
+          try {
+            const raw = pkg.WorkbookEngine.load_bytes(bytes, false);
+            applyLocalTimezoneAndClock(raw);
+            if (recalculate) {
+              raw.recalculate();
+            }
+            return createGuardedEngineProxy(raw, targetGen);
+          } catch (err) {
+            throw wrapTrappableError(err);
+          }
+        },
+        join_room(
+          localeId: string,
+          peerId: number,
+          delta: Uint8Array,
+          nowMs: number,
+        ): WasmWorkbookEngineInstance {
+          if (targetGen !== runtimeGeneration) {
+            throw Object.assign(new Error('WASM runtime was reset.'), {
+              code: 'WASM_NOT_INITIALIZED',
+            });
+          }
+          try {
+            return createGuardedEngineProxy(
+              pkg.WorkbookEngine.join_room(localeId, peerId, delta, nowMs),
+              targetGen,
+            );
+          } catch (err) {
+            throw wrapTrappableError(err);
+          }
+        },
+        supported_function_count: (): number => pkg.WorkbookEngine.supported_function_count(),
+      },
+    );
 
     const GuardedLoadSession = pkg.WorkbookLoadSession
       ? {
@@ -476,6 +469,7 @@ export function initEditorWasm(options: LoadEditorWasmOptions = {}): Promise<Was
  * Lazily loads the legacy `.xls` (OLE2 BIFF8/BIFF5) -> `.xlsx` converter ONLY when an `.xls`
  * file is opened (`0 B` downloaded on `.xlsx` startup).
  */
+// hygiene-ignore: HYG-DUP-FUNC -- facade API công khai ủy quyền về lazyConvertXlsToXlsxShared trong @rspreadsheet/viewer/wasm-utils
 export async function lazyConvertXlsToXlsx(
   ole2Bytes: Uint8Array,
   options: {

@@ -44,7 +44,7 @@ assert.throws(
 function createValidSampleXlsx() {
   const src = new WorkbookEngine('vi-VN');
   try {
-    src.set_cell_input(0, 0, 0, 'Đơn hàng nhãn mác — 中文测试 📊', 1000);
+    src.set_cell_input(0, 0, 0, 'Đơn hàng nhãn mác — 中文测试 𠀀', 1000);
     src.set_cell_input(0, 1, 0, '125', 1001);
     src.set_cell_input(0, 2, 0, '=A2 * 4', 1002);
     return src.save_xlsx();
@@ -95,7 +95,7 @@ test('1. Explicit resetWasmRuntime() re-instantiates a brand-new WebAssembly.Ins
 
   const reloaded = WorkbookEngine.load_bytes(validXlsx, true);
   try {
-    assert.equal(reloaded.get_cell_display(0, 0, 0), 'Đơn hàng nhãn mác — 中文测试 📊');
+    assert.equal(reloaded.get_cell_display(0, 0, 0), 'Đơn hàng nhãn mác — 中文测试 𠀀');
     assert.equal(reloaded.get_cell_display(0, 2, 0), '500');
   } finally {
     reloaded.free();
@@ -143,7 +143,7 @@ test('2. Automatic recovery when a real WebAssembly.RuntimeError fires during Wo
   assert.notEqual(bAfter.memory, memBefore);
   const next = WorkbookEngine.load_bytes(validXlsx, true);
   try {
-    assert.equal(next.get_cell_display(0, 0, 0), 'Đơn hàng nhãn mác — 中文测试 📊');
+    assert.equal(next.get_cell_display(0, 0, 0), 'Đơn hàng nhãn mác — 中文测试 𠀀');
     assert.equal(next.get_cell_display(0, 2, 0), '500');
     const len = next.render_viewport(0, 0, 0, 640, 360, 1);
     assert.ok(len >= 32, 'Fresh WASM instance renders valid RSF1 viewport frame');

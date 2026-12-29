@@ -16,6 +16,234 @@ import {
 } from './rsf1-lite.js';
 import type { ViewerDrawingLayer } from './drawings-lite.js';
 
+export const SCROLLBAR_GUTTER_PX = 14;
+export const SCROLLBAR_TRACK_END_PAD_PX = 2;
+export const SCROLLBAR_THUMB_IDLE_PX = 8;
+export const SCROLLBAR_THUMB_ACTIVE_PX = 10;
+export const SCROLLBAR_MIN_THUMB_V_PX = 40;
+export const SCROLLBAR_MIN_THUMB_H_PX = 48;
+export const SCROLLBAR_PAGE_STEP_RATIO = 0.9;
+export const SCROLLBAR_REPEAT_DELAY_MS = 350;
+export const SCROLLBAR_REPEAT_INTERVAL_MS = 60;
+
+export type ViewerScrollAxis = 'x' | 'y';
+
+export interface ViewerScrollbarAxisLayout {
+  readonly axis: ViewerScrollAxis;
+  readonly gutterX: number;
+  readonly gutterY: number;
+  readonly gutterW: number;
+  readonly gutterH: number;
+  readonly trackStart: number;
+  readonly trackLen: number;
+  readonly visibleContentPx: number;
+  readonly scrollableContentPx: number;
+  readonly maxScrollPx: number;
+  readonly hasThumb: boolean;
+  readonly thumbStart: number;
+  readonly thumbLen: number;
+  readonly thumbX: number;
+  readonly thumbY: number;
+  readonly thumbW: number;
+  readonly thumbH: number;
+  readonly thumbRadius: number;
+}
+
+export interface ViewerScrollbarLayout {
+  readonly cssW: number;
+  readonly cssH: number;
+  readonly zoom: number;
+  readonly gutterCss: number;
+  readonly headerWCss: number;
+  readonly headerHCss: number;
+  readonly gridVwCss: number;
+  readonly gridVhCss: number;
+  readonly gridLogicalW: number;
+  readonly gridLogicalH: number;
+  readonly vertical: ViewerScrollbarAxisLayout;
+  readonly horizontal: ViewerScrollbarAxisLayout;
+}
+
+export type ViewerScrollbarHit =
+  | {
+      readonly zone: 'thumb';
+      readonly axis: ViewerScrollAxis;
+      readonly grabOffsetCss: number;
+      readonly axisLayout: ViewerScrollbarAxisLayout;
+    }
+  | {
+      readonly zone: 'track';
+      readonly axis: ViewerScrollAxis;
+      readonly direction: -1 | 1;
+      readonly pointerPosCss: number;
+      readonly axisLayout: ViewerScrollbarAxisLayout;
+    }
+  | { readonly zone: 'track-disabled'; readonly axis: ViewerScrollAxis }
+  | { readonly zone: 'corner' | 'header-cap'; readonly axis: null };
+
+export function computeViewerScrollbarLayout(
+  cssW: number,
+  cssH: number,
+  zoom: number,
+  scrollX: number,
+  scrollY: number,
+  metrics: SheetMetrics,
+  hoverAxis: ViewerScrollAxis | null = null,
+  activeAxis: ViewerScrollAxis | null = null,
+): ViewerScrollbarLayout {
+  const z = Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
+  const vwCss = Math.max(1, cssW);
+  const vhCss = Math.max(1, cssH);
+  const gutterCss = SCROLLBAR_GUTTER_PX;
+  const gridVwCss = Math.max(1, vwCss - gutterCss);
+  const gridVhCss = Math.max(1, vhCss - gutterCss);
+  const gridLogicalW = gridVwCss / z;
+  const gridLogicalH = gridVhCss / z;
+
+  const hw = metrics.rowHeaderWidthPx;
+  const hh = metrics.colHeaderHeightPx;
+  const headerWCss = hw * z;
+  const headerHCss = hh * z;
+  const frozenX = Math.max(hw, hw + metrics.frozenWidthPx);
+  const frozenY = Math.max(hh, hh + metrics.frozenHeightPx);
+
+  const visibleH = Math.max(1, gridLogicalH - frozenY);
+  const scrollableH = Math.max(0, metrics.totalHeight - metrics.frozenHeightPx);
+  const maxScrollY = Math.max(0, scrollableH - visibleH);
+  const vGutterX = Math.max(0, vwCss - gutterCss);
+  const vGutterY = headerHCss;
+  const vGutterH = Math.max(0, gridVhCss - headerHCss);
+  const vPad = vGutterH > SCROLLBAR_TRACK_END_PAD_PX * 2 ? SCROLLBAR_TRACK_END_PAD_PX : 0;
+  const vTrackStart = vGutterY + vPad;
+  const vTrackLen = Math.max(0, vGutterH - vPad * 2);
+  const vThick =
+    activeAxis === 'y' || hoverAxis === 'y' ? SCROLLBAR_THUMB_ACTIVE_PX : SCROLLBAR_THUMB_IDLE_PX;
+  const vInset = (gutterCss - vThick) / 2;
+  const hasV = maxScrollY > 0 && vTrackLen > 0;
+  const vThumbLen = hasV
+    ? Math.max(
+        Math.min(vTrackLen, SCROLLBAR_MIN_THUMB_V_PX),
+        Math.min(vTrackLen, (visibleH / Math.max(1, scrollableH)) * vTrackLen),
+      )
+    : 0;
+  const vRatio = hasV ? Math.min(1, Math.max(0, scrollY / maxScrollY)) : 0;
+  const vThumbStart = vTrackStart + vRatio * Math.max(0, vTrackLen - vThumbLen);
+
+  const visibleW = Math.max(1, gridLogicalW - frozenX);
+  const scrollableW = Math.max(0, metrics.totalWidth - metrics.frozenWidthPx);
+  const maxScrollX = Math.max(0, scrollableW - visibleW);
+  const hGutterX = headerWCss;
+  const hGutterY = Math.max(0, vhCss - gutterCss);
+  const hGutterW = Math.max(0, gridVwCss - headerWCss);
+  const hPad = hGutterW > SCROLLBAR_TRACK_END_PAD_PX * 2 ? SCROLLBAR_TRACK_END_PAD_PX : 0;
+  const hTrackStart = hGutterX + hPad;
+  const hTrackLen = Math.max(0, hGutterW - hPad * 2);
+  const hThick =
+    activeAxis === 'x' || hoverAxis === 'x' ? SCROLLBAR_THUMB_ACTIVE_PX : SCROLLBAR_THUMB_IDLE_PX;
+  const hInset = (gutterCss - hThick) / 2;
+  const hasH = maxScrollX > 0 && hTrackLen > 0;
+  const hThumbLen = hasH
+    ? Math.max(
+        Math.min(hTrackLen, SCROLLBAR_MIN_THUMB_H_PX),
+        Math.min(hTrackLen, (visibleW / Math.max(1, scrollableW)) * hTrackLen),
+      )
+    : 0;
+  const hRatio = hasH ? Math.min(1, Math.max(0, scrollX / maxScrollX)) : 0;
+  const hThumbStart = hTrackStart + hRatio * Math.max(0, hTrackLen - hThumbLen);
+
+  return {
+    cssW: vwCss,
+    cssH: vhCss,
+    zoom: z,
+    gutterCss,
+    headerWCss,
+    headerHCss,
+    gridVwCss,
+    gridVhCss,
+    gridLogicalW,
+    gridLogicalH,
+    vertical: {
+      axis: 'y',
+      gutterX: vGutterX,
+      gutterY: vGutterY,
+      gutterW: gutterCss,
+      gutterH: vGutterH,
+      trackStart: vTrackStart,
+      trackLen: vTrackLen,
+      visibleContentPx: visibleH,
+      scrollableContentPx: scrollableH,
+      maxScrollPx: maxScrollY,
+      hasThumb: hasV,
+      thumbStart: vThumbStart,
+      thumbLen: vThumbLen,
+      thumbX: vGutterX + vInset,
+      thumbY: vThumbStart,
+      thumbW: vThick,
+      thumbH: vThumbLen,
+      thumbRadius: vThick / 2,
+    },
+    horizontal: {
+      axis: 'x',
+      gutterX: hGutterX,
+      gutterY: hGutterY,
+      gutterW: hGutterW,
+      gutterH: gutterCss,
+      trackStart: hTrackStart,
+      trackLen: hTrackLen,
+      visibleContentPx: visibleW,
+      scrollableContentPx: scrollableW,
+      maxScrollPx: maxScrollX,
+      hasThumb: hasH,
+      thumbStart: hThumbStart,
+      thumbLen: hThumbLen,
+      thumbX: hThumbStart,
+      thumbY: hGutterY + hInset,
+      thumbW: hThumbLen,
+      thumbH: hThick,
+      thumbRadius: hThick / 2,
+    },
+  };
+}
+
+export function hitTestViewerScrollbar(
+  sb: ViewerScrollbarLayout,
+  xCss: number,
+  yCss: number,
+): ViewerScrollbarHit | null {
+  const inRight = xCss >= sb.gridVwCss;
+  const inBottom = yCss >= sb.gridVhCss;
+  if (!inRight && !inBottom) return null;
+  if (inRight && inBottom) return { zone: 'corner', axis: null };
+  if (inRight) {
+    if (yCss < sb.headerHCss) return { zone: 'header-cap', axis: null };
+    const v = sb.vertical;
+    if (!v.hasThumb) return { zone: 'track-disabled', axis: 'y' };
+    if (yCss >= v.thumbStart && yCss <= v.thumbStart + v.thumbLen) {
+      return { zone: 'thumb', axis: 'y', grabOffsetCss: yCss - v.thumbStart, axisLayout: v };
+    }
+    return {
+      zone: 'track',
+      axis: 'y',
+      direction: yCss < v.thumbStart ? -1 : 1,
+      pointerPosCss: yCss,
+      axisLayout: v,
+    };
+  }
+  if (xCss < sb.headerWCss) return { zone: 'header-cap', axis: null };
+  const h = sb.horizontal;
+  if (!h.hasThumb) return { zone: 'track-disabled', axis: 'x' };
+  if (xCss >= h.thumbStart && xCss <= h.thumbStart + h.thumbLen) {
+    return { zone: 'thumb', axis: 'x', grabOffsetCss: xCss - h.thumbStart, axisLayout: h };
+  }
+  return {
+    zone: 'track',
+    axis: 'x',
+    direction: xCss < h.thumbStart ? -1 : 1,
+    pointerPosCss: xCss,
+    axisLayout: h,
+  };
+}
+
 export interface ViewerPalette {
   readonly cellBg: string;
   readonly headerBg: string;
@@ -35,66 +263,90 @@ export interface ViewerPalette {
   readonly findBorder: string;
   readonly warning: string;
   readonly frozenShadow: string;
+  readonly scrollTrack: string;
+  readonly scrollTrackBorder: string;
   readonly scrollThumb: string;
+  readonly scrollThumbHover: string;
+  readonly scrollThumbActive: string;
   readonly leadTriangle: string;
   readonly defaultBgArgb: number;
 }
 
 export const LIGHT_PALETTE: ViewerPalette = {
   cellBg: '#FFFFFF',
-  headerBg: '#F6F3EF',
-  cellText: '#22252A',
-  headerText: '#6B6F76',
-  labelText: '#4A4F56',
-  gridLine: '#EFECE7',
-  headBorder: '#E8E4DE',
-  borderStrong: '#D8D2C9',
-  accent: '#4295F5',
-  accentStrong: '#1D6AD0',
-  accentText: '#306EC3',
-  selectedHeaderBg: '#EAF3FE',
-  selectionFill: 'rgba(66, 149, 245, 0.11)',
+  headerBg: '#F8F9FA',
+  cellText: '#1F1F1F',
+  headerText: '#3C4043',
+  labelText: '#30343A',
+  gridLine: '#DCDFE4',
+  headBorder: '#C7CBD1',
+  borderStrong: '#B8BEC6',
+  accent: '#1A73E8',
+  accentStrong: '#1557B0',
+  accentText: '#0B57D0',
+  selectedHeaderBg: '#D3E3FD',
+  selectionFill: 'rgba(26, 115, 232, 0.11)',
   findWash: 'rgba(245, 158, 11, 0.22)',
   findActiveWash: 'rgba(245, 158, 11, 0.42)',
   findBorder: '#D97706',
   warning: '#8C5E08',
-  frozenShadow: 'rgba(34, 30, 26, 0.14)',
-  scrollThumb: 'rgba(143, 137, 128, 0.48)',
-  leadTriangle: '#CFC8BF',
+  frozenShadow: 'rgba(31, 31, 31, 0.14)',
+  scrollTrack: '#F8F9FA',
+  scrollTrackBorder: '#E1E3E1',
+  scrollThumb: '#C4C7C5',
+  scrollThumbHover: '#9AA0A6',
+  scrollThumbActive: '#80868B',
+  leadTriangle: '#B8BEC6',
   defaultBgArgb: 0xffffffff,
 };
 
 export const DARK_PALETTE: ViewerPalette = {
-  cellBg: '#2B2724',
-  headerBg: '#322E29',
-  cellText: '#EDE9E4',
-  headerText: '#A49E96',
-  labelText: '#C5BFB6',
-  gridLine: '#3B362F',
-  headBorder: '#3B362F',
-  borderStrong: '#4A443C',
-  accent: '#4295F5',
-  accentStrong: '#1D6AD0',
-  accentText: '#6EB0F8',
-  selectedHeaderBg: '#303D4E',
-  selectionFill: 'rgba(66, 149, 245, 0.18)',
-  findWash: 'rgba(243, 188, 99, 0.24)',
-  findActiveWash: 'rgba(243, 188, 99, 0.44)',
-  findBorder: '#F3BC63',
+  cellBg: '#1E2024',
+  headerBg: '#26292E',
+  cellText: '#F1F3F5',
+  headerText: '#C4C7CE',
+  labelText: '#D5D8DF',
+  gridLine: '#32363E',
+  headBorder: '#383D47',
+  borderStrong: '#484E5A',
+  accent: '#4C8DF6',
+  accentStrong: '#1557B0',
+  accentText: '#8AB4F8',
+  selectedHeaderBg: '#1F3047',
+  selectionFill: 'rgba(76, 141, 246, 0.18)',
+  findWash: 'rgba(253, 214, 99, 0.24)',
+  findActiveWash: 'rgba(253, 214, 99, 0.44)',
+  findBorder: '#FDD663',
   warning: '#E2B93B',
-  frozenShadow: 'rgba(0, 0, 0, 0.42)',
-  scrollThumb: 'rgba(164, 158, 150, 0.42)',
-  leadTriangle: '#4A443D',
-  defaultBgArgb: 0xff2b2724,
+  frozenShadow: 'rgba(0, 0, 0, 0.44)',
+  scrollTrack: '#1B1F24',
+  scrollTrackBorder: '#2D333B',
+  scrollThumb: '#5F6368',
+  scrollThumbHover: '#80868B',
+  scrollThumbActive: '#BDC1C6',
+  leadTriangle: '#484E5A',
+  defaultBgArgb: 0xff1e2024,
 };
 
-const UI_FONT =
-  "'Inter','Be Vietnam Pro','Segoe UI',system-ui,-apple-system,'Microsoft YaHei UI','PingFang SC','Noto Sans SC',sans-serif";
-const CJK_FONT =
-  "'Microsoft YaHei UI','PingFang SC','Noto Sans SC','Hiragino Sans GB','Microsoft JhengHei',sans-serif";
+import {
+  CJK_FONT_STACK as CJK_FONT,
+  UI_FONT_STACK as UI_FONT,
+  crispLine as crisp,
+  normalizeDisplayFontFamily as normalizeViewerFontFamily,
+  snapTextCoord as snapText,
+} from '@rspreadsheet/theme';
 const CJK_RE =
   /[\u2E80-\u2EFF\u3000-\u303F\u3040-\u30FF\u3100-\u312F\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF]/;
-const PX_PER_PT = 12 / 11;
+const PX_PER_PT = 4 / 3;
+const DEFAULT_FONT_SIZE_PX = 13.5;
+
+function resolveViewerFontSizePx(ptTimes100: number): number {
+  const pt = ptTimes100 / 100;
+  if (!Number.isFinite(pt) || pt <= 0) return DEFAULT_FONT_SIZE_PX;
+  if (pt >= 9.5 && pt <= 10.3) return 13.5;
+  if (pt > 10.3 && pt <= 11.3) return 14;
+  return Math.max(11, Math.round(pt * PX_PER_PT * 2) / 2);
+}
 
 const rgbaCache = new Map<number, string>();
 function argbToCss(argb: number): string {
@@ -125,10 +377,6 @@ function colToLetters(col: number): string {
   return s;
 }
 
-function crisp(coord: number, scale: number): number {
-  return (Math.round(coord * scale) + 0.5) / scale;
-}
-
 export interface ViewerSelectionRect {
   readonly r1: number;
   readonly c1: number;
@@ -140,8 +388,14 @@ export interface PaintFrameParams {
   readonly ctx: CanvasRenderingContext2D;
   readonly canvasW: number;
   readonly canvasH: number;
+  readonly cssW?: number;
+  readonly cssH?: number;
+  readonly dpr?: number;
+  readonly zoom?: number;
   readonly logicalW: number;
   readonly logicalH: number;
+  readonly gridLogicalW?: number;
+  readonly gridLogicalH?: number;
   readonly effScale: number;
   readonly frame: Rsf1LiteView;
   readonly metrics: SheetMetrics;
@@ -153,6 +407,8 @@ export interface PaintFrameParams {
   readonly drawings: readonly SheetDrawingItem[];
   readonly drawingLayer: ViewerDrawingLayer;
   readonly chartFallbackLabel: string;
+  readonly hoverScrollAxis?: ViewerScrollAxis | null;
+  readonly activeScrollAxis?: ViewerScrollAxis | null;
 }
 
 const cellScratch: Rsf1CellScratch = {
@@ -200,6 +456,13 @@ export function paintViewerFrame(params: PaintFrameParams): void {
     chartFallbackLabel,
   } = params;
 
+  const zoom = params.zoom ?? 1;
+  const dpr = params.dpr ?? effScale / zoom;
+  const cssW = params.cssW ?? logicalW * zoom;
+  const cssH = params.cssH ?? logicalH * zoom;
+  const gridLogicalW = params.gridLogicalW ?? Math.max(1, (cssW - SCROLLBAR_GUTTER_PX) / zoom);
+  const gridLogicalH = params.gridLogicalH ?? Math.max(1, (cssH - SCROLLBAR_GUTTER_PX) / zoom);
+
   const pal = theme === 'dark' ? DARK_PALETTE : LIGHT_PALETTE;
   const headerW = metrics.rowHeaderWidthPx;
   const headerH = metrics.colHeaderHeightPx;
@@ -207,7 +470,7 @@ export function paintViewerFrame(params: PaintFrameParams): void {
   const frozenY = Math.max(headerH, frame.header.frozenYPx);
   const hairline = 1 / effScale;
 
-  // 1. Clear full backing store at identity transform (eliminates HiDPI 1.25x seam)
+  // 1. Clear full backing store at identity transform (eliminates HiDPI 1.25x seam & keeps opaque ClearType surface)
   ctx.save();
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.fillStyle = pal.cellBg;
@@ -226,7 +489,7 @@ export function paintViewerFrame(params: PaintFrameParams): void {
       paneSlices.push({ pane: ov.pane, start: ov.colorArgb, count: ov.strOffset });
     } else if (ov.kind === Rsf1Overlay.CellFont) {
       cellFonts.set(ov.aux, {
-        sizePx: (ov.colorArgb / 100) * PX_PER_PT,
+        sizePx: resolveViewerFontSizePx(ov.colorArgb),
         family: ov.label.replace(/["\\]/g, ''),
       });
     } else if (ov.kind === Rsf1Overlay.CellCoordTag) {
@@ -260,26 +523,26 @@ export function paintViewerFrame(params: PaintFrameParams): void {
     [Rsf1Pane.TopLeft]: {
       x: headerW,
       y: headerH,
-      w: Math.max(0, frozenX - headerW),
-      h: Math.max(0, frozenY - headerH),
+      w: Math.max(0, Math.min(gridLogicalW, frozenX) - headerW),
+      h: Math.max(0, Math.min(gridLogicalH, frozenY) - headerH),
     },
     [Rsf1Pane.TopRight]: {
       x: frozenX,
       y: headerH,
-      w: Math.max(0, logicalW - frozenX),
-      h: Math.max(0, frozenY - headerH),
+      w: Math.max(0, gridLogicalW - frozenX),
+      h: Math.max(0, Math.min(gridLogicalH, frozenY) - headerH),
     },
     [Rsf1Pane.BottomLeft]: {
       x: headerW,
       y: frozenY,
-      w: Math.max(0, frozenX - headerW),
-      h: Math.max(0, logicalH - frozenY),
+      w: Math.max(0, Math.min(gridLogicalW, frozenX) - headerW),
+      h: Math.max(0, gridLogicalH - frozenY),
     },
     [Rsf1Pane.BottomRight]: {
       x: frozenX,
       y: frozenY,
-      w: Math.max(0, logicalW - frozenX),
-      h: Math.max(0, logicalH - frozenY),
+      w: Math.max(0, gridLogicalW - frozenX),
+      h: Math.max(0, gridLogicalH - frozenY),
     },
   };
 
@@ -412,6 +675,7 @@ export function paintViewerFrame(params: PaintFrameParams): void {
         cellFonts.get(i),
         lastFont,
         lastFill,
+        effScale,
       );
       lastFont = state.lastFont;
       lastFill = state.lastFill;
@@ -515,20 +779,20 @@ export function paintViewerFrame(params: PaintFrameParams): void {
     }
   }
 
-  // 4. Frozen Edge Shadows
+  // 4. Frozen Edge Shadows (clipped to usable grid excluding 14px docked scrollbars)
   if (frame.header.showFrozenRowShadow && frozenY > headerH) {
     const grad = ctx.createLinearGradient(0, frozenY, 0, frozenY + 6);
     grad.addColorStop(0, pal.frozenShadow);
     grad.addColorStop(1, 'rgba(0,0,0,0)');
     ctx.fillStyle = grad;
-    ctx.fillRect(headerW, frozenY, Math.max(0, logicalW - headerW), 6);
+    ctx.fillRect(headerW, frozenY, Math.max(0, gridLogicalW - headerW), 6);
   }
   if (frame.header.showFrozenColShadow && frozenX > headerW) {
     const grad = ctx.createLinearGradient(frozenX, 0, frozenX + 6, 0);
     grad.addColorStop(0, pal.frozenShadow);
     grad.addColorStop(1, 'rgba(0,0,0,0)');
     ctx.fillStyle = grad;
-    ctx.fillRect(frozenX, headerH, 6, Math.max(0, logicalH - headerH));
+    ctx.fillRect(frozenX, headerH, 6, Math.max(0, gridLogicalH - headerH));
   }
 
   // 5. Row & Column Headers (from 1-FFI-call visible_axis_layout)
@@ -538,6 +802,8 @@ export function paintViewerFrame(params: PaintFrameParams): void {
     metrics,
     logicalW,
     logicalH,
+    gridLogicalW,
+    gridLogicalH,
     frozenX,
     frozenY,
     scrollX,
@@ -548,8 +814,25 @@ export function paintViewerFrame(params: PaintFrameParams): void {
     hairline,
   );
 
-  // 6. Floating Scrollbar Thumbs
-  paintScrollbars(ctx, metrics, logicalW, logicalH, scrollX, scrollY, pal);
+  // 6. Dedicated 14px Google Sheets Docked Scrollbar Gutters & Rounded Pill Thumbs
+  const sb = computeViewerScrollbarLayout(
+    cssW,
+    cssH,
+    zoom,
+    scrollX,
+    scrollY,
+    metrics,
+    params.hoverScrollAxis ?? null,
+    params.activeScrollAxis ?? null,
+  );
+  paintDockedScrollbars(
+    ctx,
+    sb,
+    dpr,
+    pal,
+    params.hoverScrollAxis ?? null,
+    params.activeScrollAxis ?? null,
+  );
 
   ctx.restore();
 }
@@ -598,6 +881,26 @@ function paintBorders(
   ctx.restore();
 }
 
+function splitViewerCjkRuns(text: string): Array<{ text: string; isCjk: boolean }> {
+  if (!text) return [];
+  if (!CJK_RE.test(text)) return [{ text, isCjk: false }];
+  const out: Array<{ text: string; isCjk: boolean }> = [];
+  let cur = '';
+  let curCjk = CJK_RE.test(text[0]!);
+  for (const ch of text) {
+    const isCjk = CJK_RE.test(ch);
+    if (isCjk !== curCjk && cur) {
+      out.push({ text: cur, isCjk: curCjk });
+      cur = ch;
+      curCjk = isCjk;
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur) out.push({ text: cur, isCjk: curCjk });
+  return out;
+}
+
 function paintCellText(
   ctx: CanvasRenderingContext2D,
   cell: Rsf1CellScratch,
@@ -605,6 +908,7 @@ function paintCellText(
   cellFont: { sizePx: number; family: string } | undefined,
   lastFont: string,
   lastFill: string,
+  scale: number,
 ): { lastFont: string; lastFill: string } {
   const f = cell.styleFlags;
   const hAlign = f & 3;
@@ -623,17 +927,20 @@ function paintCellText(
   const boxW = Math.max(0, cell.wPx - padX * 2 - indent * 10 - filterPad);
   if (boxW <= 1) return { lastFont, lastFill };
 
-  const sizePx = cellFont?.sizePx ?? 12;
-  const lineH = sizePx * 1.48;
-  const familyPrefix = cellFont?.family ? `"${cellFont.family}",` : '';
-  const fontSpec = `${italic ? 'italic ' : ''}${bold ? '600' : '400'} ${sizePx}px ${familyPrefix}${
-    CJK_RE.test(text) ? `${CJK_FONT},${UI_FONT}` : UI_FONT
-  }`;
+  const sizePx = cellFont?.sizePx ?? DEFAULT_FONT_SIZE_PX;
+  const lineH = sizePx <= 14 ? 18 : Math.round(sizePx * 1.4);
+  const cleanUiFam = normalizeViewerFontFamily(cellFont?.family, false);
+  const cleanCjkFam = normalizeViewerFontFamily(cellFont?.family, true);
+  const uiPrefix = cleanUiFam ? `"${cleanUiFam}",` : '';
+  const cjkPrefix = cleanCjkFam ? `"${cleanCjkFam}",` : '';
+  const stylePre = `${italic ? 'italic ' : ''}${bold ? '600' : '400'} ${sizePx}px `;
+  const uiFontSpec = `${stylePre}${uiPrefix}${UI_FONT}`;
+  const cjkFontSpec = `${stylePre}${cjkPrefix}${CJK_FONT},${UI_FONT}`;
   const fgCss = argbToCss(cell.fgArgb);
 
-  if (fontSpec !== lastFont) {
-    ctx.font = fontSpec;
-    lastFont = fontSpec;
+  if (uiFontSpec !== lastFont) {
+    ctx.font = uiFontSpec;
+    lastFont = uiFontSpec;
   }
   if (fgCss !== lastFill) {
     ctx.fillStyle = fgCss;
@@ -654,7 +961,27 @@ function paintCellText(
   else if (vAlign === 2) startY = cell.yPx + cell.hPx - vPad - totalH + lineH / 2;
   else startY = cell.yPx + (cell.hPx - totalH) / 2 + lineH / 2;
 
-  const firstW = lines.length === 1 ? ctx.measureText(lines[0]!).width : boxW + 1;
+  const measureRuns = (
+    ln: string,
+  ): { runs: Array<{ text: string; isCjk: boolean }>; widths: number[]; total: number } => {
+    const runs = splitViewerCjkRuns(ln);
+    const widths: number[] = [];
+    let total = 0;
+    for (const r of runs) {
+      const fSpec = r.isCjk ? cjkFontSpec : uiFontSpec;
+      if (fSpec !== lastFont) {
+        ctx.font = fSpec;
+        lastFont = fSpec;
+      }
+      const w = ctx.measureText(r.text).width;
+      widths.push(w);
+      total += w;
+    }
+    return { runs, widths, total };
+  };
+
+  const firstMeasured = lines.length === 1 ? measureRuns(lines[0]!) : null;
+  const firstW = firstMeasured ? firstMeasured.total : boxW + 1;
   const needsClip =
     lines.length > 1 ||
     firstW > boxW ||
@@ -669,13 +996,23 @@ function paintCellText(
   }
 
   for (let i = 0; i < lines.length; i++) {
-    const ln = lines[i]!;
-    const lw = lines.length === 1 ? firstW : ctx.measureText(ln).width;
+    const m = i === 0 && firstMeasured ? firstMeasured : measureRuns(lines[i]!);
+    const lw = m.total;
     let dx = boxX;
     if (hAlign === 1) dx = boxX + Math.max(0, (boxW - lw) / 2);
     else if (hAlign === 2) dx = boxX + Math.max(0, boxW - lw);
-    const cy = startY + i * lineH;
-    ctx.fillText(ln, dx, cy);
+    const cy = snapText(startY + i * lineH, scale);
+    let curX = dx;
+    for (let rIdx = 0; rIdx < m.runs.length; rIdx++) {
+      const r = m.runs[rIdx]!;
+      const fSpec = r.isCjk ? cjkFontSpec : uiFontSpec;
+      if (fSpec !== lastFont) {
+        ctx.font = fSpec;
+        lastFont = fSpec;
+      }
+      ctx.fillText(r.text, snapText(curX, scale), cy);
+      curX += m.widths[rIdx]!;
+    }
     if (underline || strike) {
       ctx.strokeStyle = fgCss;
       ctx.lineWidth = 1;
@@ -709,7 +1046,7 @@ function wrapCellLines(ctx: CanvasRenderingContext2D, raw: string, maxW: number)
       out.push('');
       continue;
     }
-    // Split on spaces (keeps words intact — Criterion #12: never break mid-word unless single word exceeds box)
+    // Split on whitespace so words wrap intact unless a single token exceeds the cell width.
     const tokens = para.split(/(\s+)/);
     let cur = '';
     for (const tok of tokens) {
@@ -764,8 +1101,10 @@ function paintHeaders(
   ctx: CanvasRenderingContext2D,
   axis: Float64Array,
   metrics: SheetMetrics,
-  vw: number,
-  vh: number,
+  fullVw: number,
+  fullVh: number,
+  gridVw: number,
+  gridVh: number,
   frozenX: number,
   frozenY: number,
   scrollX: number,
@@ -778,10 +1117,10 @@ function paintHeaders(
   const hw = metrics.rowHeaderWidthPx;
   const hh = metrics.colHeaderHeightPx;
 
-  // Header strip backgrounds
+  // Header strip backgrounds (+2 logical px pad eliminates HiDPI 1.25x seam)
   ctx.fillStyle = pal.headerBg;
-  ctx.fillRect(0, 0, vw, hh);
-  ctx.fillRect(0, hh, hw, Math.max(0, vh - hh));
+  ctx.fillRect(0, 0, fullVw + 2, hh);
+  ctx.fillRect(0, hh, hw, Math.max(0, fullVh - hh + 2));
 
   if (axis.length >= 4) {
     const fc = Math.trunc(axis[0]!);
@@ -789,7 +1128,6 @@ function paintHeaders(
     const fr = Math.trunc(axis[2]!);
     const sr = Math.trunc(axis[3]!);
 
-    ctx.font = `500 11px ${UI_FONT}`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.strokeStyle = pal.headBorder;
@@ -805,6 +1143,8 @@ function paintHeaders(
       ctx.beginPath();
       ctx.rect(clipX, 0, clipW, hh);
       ctx.clip();
+      ctx.font = `600 12px ${UI_FONT}`;
+      const colY = snapText(hh / 2, scale);
       for (let i = 0; i < count; i++) {
         const idx = axis[p++]!;
         const x = hw + axis[p++]! - offX;
@@ -813,9 +1153,11 @@ function paintHeaders(
         if (selected) {
           ctx.fillStyle = pal.selectedHeaderBg;
           ctx.fillRect(x, 0, w, hh);
+          ctx.fillStyle = pal.accent;
+          ctx.fillRect(x, hh - 2, w, 2);
         }
         ctx.fillStyle = selected ? pal.accentText : pal.headerText;
-        ctx.fillText(colToLetters(idx), x + w / 2, hh / 2 + 0.5);
+        ctx.fillText(colToLetters(idx), snapText(x + w / 2, scale), colY);
         const rx = crisp(x + w, scale);
         ctx.beginPath();
         ctx.moveTo(rx, 0);
@@ -834,6 +1176,8 @@ function paintHeaders(
       ctx.beginPath();
       ctx.rect(0, clipY, hw, clipH);
       ctx.clip();
+      ctx.font = `600 11.5px ${UI_FONT}`;
+      const rowX = snapText(hw / 2, scale);
       for (let i = 0; i < count; i++) {
         const idx = axis[p++]!;
         const y = hh + axis[p++]! - offY;
@@ -842,9 +1186,11 @@ function paintHeaders(
         if (selected) {
           ctx.fillStyle = pal.selectedHeaderBg;
           ctx.fillRect(0, y, hw, h);
+          ctx.fillStyle = pal.accent;
+          ctx.fillRect(hw - 2, y, 2, h);
         }
         ctx.fillStyle = selected ? pal.accentText : pal.headerText;
-        ctx.fillText(String(idx + 1), hw / 2, y + h / 2 + 0.5);
+        ctx.fillText(String(idx + 1), rowX, snapText(y + h / 2, scale));
         const by = crisp(y + h, scale);
         ctx.beginPath();
         ctx.moveTo(0, by);
@@ -854,10 +1200,10 @@ function paintHeaders(
       ctx.restore();
     };
 
-    drawColStrip(fc, 0, hw, Math.max(0, frozenX - hw));
-    drawColStrip(sc, scrollX, frozenX, Math.max(0, vw - frozenX));
-    drawRowStrip(fr, 0, hh, Math.max(0, frozenY - hh));
-    drawRowStrip(sr, scrollY, frozenY, Math.max(0, vh - frozenY));
+    drawColStrip(fc, 0, hw, Math.max(0, Math.min(gridVw, frozenX) - hw));
+    drawColStrip(sc, scrollX, frozenX, Math.max(0, gridVw - frozenX));
+    drawRowStrip(fr, 0, hh, Math.max(0, Math.min(gridVh, frozenY) - hh));
+    drawRowStrip(sr, scrollY, frozenY, Math.max(0, gridVh - frozenY));
   }
 
   // Lead corner box
@@ -872,51 +1218,108 @@ function paintHeaders(
   ctx.fill();
 
   // Crisp header separator lines
-  ctx.strokeStyle = pal.borderStrong;
+  ctx.strokeStyle = pal.headBorder;
   ctx.lineWidth = hairline;
   ctx.beginPath();
   const hby = crisp(hh, scale);
   const hrx = crisp(hw, scale);
   ctx.moveTo(0, hby);
-  ctx.lineTo(vw, hby);
+  ctx.lineTo(fullVw + 2, hby);
   ctx.moveTo(hrx, 0);
-  ctx.lineTo(hrx, vh);
+  ctx.lineTo(hrx, fullVh + 2);
   ctx.stroke();
 }
 
-function paintScrollbars(
+function paintDockedScrollbars(
   ctx: CanvasRenderingContext2D,
-  metrics: SheetMetrics,
-  vw: number,
-  vh: number,
-  scrollX: number,
-  scrollY: number,
+  sb: ViewerScrollbarLayout,
+  dpr: number,
   pal: ViewerPalette,
+  hoverAxis: ViewerScrollAxis | null,
+  activeAxis: ViewerScrollAxis | null,
 ): void {
-  const hw = metrics.rowHeaderWidthPx;
-  const hh = metrics.colHeaderHeightPx;
-  const viewW = Math.max(1, vw - hw - metrics.frozenWidthPx);
-  const viewH = Math.max(1, vh - hh - metrics.frozenHeightPx);
-  const scrollW = Math.max(0, metrics.totalWidth - metrics.frozenWidthPx);
-  const scrollH = Math.max(0, metrics.totalHeight - metrics.frozenHeightPx);
+  const safeDpr = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+  const hairline = 1 / safeDpr;
 
-  ctx.fillStyle = pal.scrollThumb;
-  if (scrollH > viewH) {
-    const trackH = Math.max(1, vh - hh - 14);
-    const thumbH = Math.max(24, Math.min(trackH, (viewH / scrollH) * trackH));
-    const maxS = Math.max(1, scrollH - viewH);
-    const ratio = Math.min(1, Math.max(0, scrollY / maxS));
-    const y = hh + 3 + ratio * (trackH - thumbH);
-    roundRectFill(ctx, vw - 9, y, 6, thumbH, 3);
+  ctx.save();
+  ctx.setTransform(safeDpr, 0, 0, safeDpr, 0, 0);
+
+  if (sb.vertical.gutterH > 0) {
+    ctx.fillStyle = pal.scrollTrack;
+    ctx.fillRect(sb.vertical.gutterX, sb.vertical.gutterY, sb.vertical.gutterW + 1, sb.vertical.gutterH);
   }
-  if (scrollW > viewW) {
-    const trackW = Math.max(1, vw - hw - 14);
-    const thumbW = Math.max(24, Math.min(trackW, (viewW / scrollW) * trackW));
-    const maxS = Math.max(1, scrollW - viewW);
-    const ratio = Math.min(1, Math.max(0, scrollX / maxS));
-    const x = hw + 3 + ratio * (trackW - thumbW);
-    roundRectFill(ctx, x, vh - 9, thumbW, 6, 3);
+  if (sb.horizontal.gutterW > 0) {
+    ctx.fillStyle = pal.scrollTrack;
+    ctx.fillRect(sb.horizontal.gutterX, sb.horizontal.gutterY, sb.horizontal.gutterW, sb.horizontal.gutterH + 1);
   }
+  ctx.fillStyle = pal.scrollTrack;
+  ctx.fillRect(sb.gridVwCss, sb.gridVhCss, sb.gutterCss + 1, sb.gutterCss + 1);
+
+  if (sb.headerWCss > 0) {
+    ctx.fillStyle = pal.headerBg;
+    ctx.fillRect(0, sb.gridVhCss, sb.headerWCss, sb.gutterCss + 1);
+    ctx.strokeStyle = pal.headBorder;
+    ctx.lineWidth = hairline;
+    ctx.beginPath();
+    const capTopY = crisp(sb.gridVhCss, safeDpr);
+    const capRightX = crisp(sb.headerWCss, safeDpr);
+    ctx.moveTo(0, capTopY);
+    ctx.lineTo(sb.headerWCss, capTopY);
+    ctx.moveTo(capRightX, sb.gridVhCss);
+    ctx.lineTo(capRightX, sb.cssH + 1);
+    ctx.stroke();
+  }
+
+  ctx.strokeStyle = pal.scrollTrackBorder;
+  ctx.lineWidth = hairline;
+  ctx.beginPath();
+  if (sb.vertical.gutterH > 0) {
+    const vx = crisp(sb.gridVwCss, safeDpr);
+    ctx.moveTo(vx, sb.headerHCss);
+    ctx.lineTo(vx, sb.cssH + 1);
+  }
+  if (sb.horizontal.gutterW > 0) {
+    const hy = crisp(sb.gridVhCss, safeDpr);
+    ctx.moveTo(sb.headerWCss, hy);
+    ctx.lineTo(sb.cssW + 1, hy);
+  }
+  ctx.stroke();
+
+  if (sb.vertical.hasThumb && sb.vertical.thumbH > 0) {
+    ctx.fillStyle =
+      activeAxis === 'y'
+        ? pal.scrollThumbActive
+        : hoverAxis === 'y'
+          ? pal.scrollThumbHover
+          : pal.scrollThumb;
+    roundRectFill(
+      ctx,
+      sb.vertical.thumbX,
+      sb.vertical.thumbY,
+      sb.vertical.thumbW,
+      sb.vertical.thumbH,
+      sb.vertical.thumbRadius,
+    );
+  }
+
+  if (sb.horizontal.hasThumb && sb.horizontal.thumbW > 0) {
+    ctx.fillStyle =
+      activeAxis === 'x'
+        ? pal.scrollThumbActive
+        : hoverAxis === 'x'
+          ? pal.scrollThumbHover
+          : pal.scrollThumb;
+    roundRectFill(
+      ctx,
+      sb.horizontal.thumbX,
+      sb.horizontal.thumbY,
+      sb.horizontal.thumbW,
+      sb.horizontal.thumbH,
+      sb.horizontal.thumbRadius,
+    );
+  }
+
+  ctx.restore();
 }
 
 function roundRectFill(
@@ -927,12 +1330,17 @@ function roundRectFill(
   h: number,
   r: number,
 ): void {
+  const rr = Math.max(0, Math.min(r, w / 2, h / 2));
   ctx.beginPath();
-  ctx.moveTo(x + r, y);
-  ctx.arcTo(x + w, y, x + w, y + h, r);
-  ctx.arcTo(x + w, y + h, x, y + h, r);
-  ctx.arcTo(x, y + h, x, y, r);
-  ctx.arcTo(x, y, x + w, y, r);
+  ctx.moveTo(x + rr, y);
+  ctx.lineTo(x + w - rr, y);
+  if (rr > 0) ctx.quadraticCurveTo(x + w, y, x + w, y + rr);
+  ctx.lineTo(x + w, y + h - rr);
+  if (rr > 0) ctx.quadraticCurveTo(x + w, y + h, x + w - rr, y + h);
+  ctx.lineTo(x + rr, y + h);
+  if (rr > 0) ctx.quadraticCurveTo(x, y + h, x, y + h - rr);
+  ctx.lineTo(x, y + rr);
+  if (rr > 0) ctx.quadraticCurveTo(x, y, x + rr, y);
   ctx.closePath();
   ctx.fill();
 }

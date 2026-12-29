@@ -1,3 +1,4 @@
+import { dynamicImportRuntime } from '@rspreadsheet/wasm';
 import type { CellInput, CellStyleInfo, CellValue, Rect } from './types.js';
 
 export interface RawCellSnapshotJson {
@@ -22,14 +23,6 @@ export interface RawUnsupportedJson {
 export interface NodeFsPromises {
   readFile(path: string): Promise<Uint8Array>;
   writeFile(path: string, data: Uint8Array): Promise<void>;
-}
-
-function dynamicImportRuntime(parts: readonly string[]): Promise<unknown> {
-  let specifier = '';
-  for (let i = 0; i < parts.length; i++) {
-    specifier += parts[i];
-  }
-  return import(/* @vite-ignore */ /* webpackIgnore: true */ specifier);
 }
 
 export async function loadNodeFs(): Promise<NodeFsPromises> {
@@ -88,6 +81,7 @@ export function formatInputForEngine(value: CellInput, commaDecimal: boolean): s
   return value;
 }
 
+// hygiene-ignore: HYG-DUP-FUNC -- gói SDK dữ liệu thuần độc lập không kéo gói giao diện DOM @rspreadsheet/core
 export function escapeTsvField(field: string): string {
   if (field.includes('\t') || field.includes('\n') || field.includes('\r') || field.includes('"')) {
     return `"${field.replaceAll('"', '""')}"`;

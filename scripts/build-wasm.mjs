@@ -79,8 +79,11 @@ function verifyZeroDevPathsInBinary(filePath, { forbidXlsDeps = false } = {}) {
       forbiddenLiterals.add(`/Users/${username}`);
       forbiddenLiterals.add(`/home/${username}`);
     }
-  } catch {
+  } catch (err) {
     // Container environments without /etc/passwd entry are still covered by homeCandidates/repoRoot
+    if (process.env.RS_BUILD_DEBUG) {
+      console.debug('[build-wasm] os.userInfo() unavailable:', err);
+    }
   }
 
   const failures = [];

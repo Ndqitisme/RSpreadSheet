@@ -58,19 +58,19 @@ export class ViewerDrawingLayer {
   }
 
   private releaseEntry(entry: DecodedEntry): void {
-    if (entry.bitmap && typeof entry.bitmap.close === 'function') {
+    const tryRelease = (fn: () => void): boolean => {
       try {
-        entry.bitmap.close();
+        fn();
+        return true;
       } catch {
-        // ignore double-close
+        return false;
       }
+    };
+    if (entry.bitmap && typeof entry.bitmap.close === 'function') {
+      tryRelease(() => entry.bitmap!.close!());
     }
     if (entry.objectUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
-      try {
-        URL.revokeObjectURL(entry.objectUrl);
-      } catch {
-        // ignore
-      }
+      tryRelease(() => URL.revokeObjectURL(entry.objectUrl!));
     }
   }
 
@@ -159,8 +159,8 @@ export class ViewerDrawingLayer {
         });
         this.onDecoded?.();
         return;
-      } catch {
-        // Fall through to HTMLImageElement fallback or mark unsupported
+      } catch { // hygiene-ignore: HYG-EMPTY-CATCH -- rơi xuống nhánh dự phòng HTMLImageElement khi createImageBitmap từ chối định dạng ảnh
+        // Fall through to HTMLImageElement decode fallback.
       }
     }
 

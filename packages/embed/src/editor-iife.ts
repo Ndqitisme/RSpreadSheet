@@ -1,18 +1,7 @@
 /**
  * `@rspreadsheet/embed` — Single-`<script>` IIFE Bundle Entry (`window.RSpreadsheetEditor`).
- *
- * Usage:
- * ```html
- * <script src="/lib/rspreadsheet/rspreadsheet-editor.iife.js"></script>
- * <script>
- *   var editor = RSpreadsheetEditor.init('#editor-box', { locale: 'zh-CN', theme: 'light' });
- *   await editor.load(fileBlob);
- *   var outBlob = await editor.saveBlob();
- * </script>
- * ```
- * Captures `document.currentScript.src` synchronously at parse time to auto-resolve sibling
- * content-hashed `rspreadsheet_wasm_bg.<hash>.wasm.gz` (inflated via `DecompressionStream`)
- * and lazy `.xls` loader with zero external CSS `<link>` and zero bundler requirements.
+ * Captures `document.currentScript.src` synchronously at parse time to resolve sibling
+ * `rspreadsheet_wasm_bg.<hash>.wasm.gz` and the lazy `.xls` converter without external CSS links.
  *
  * Licensed under MIT OR Apache-2.0.
  */

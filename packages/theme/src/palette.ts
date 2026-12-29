@@ -5,6 +5,17 @@
 
 export type ThemeMode = 'light' | 'dark';
 
+/** Dedicated Google Sheets docked scrollbar gutter width/height in CSS pixels (`14px`). */
+export const SCROLLBAR_GUTTER_PX = 14;
+/** Minimum vertical pill thumb length in CSS pixels (`40px`, clamped to track length). */
+export const SCROLLBAR_MIN_THUMB_V_PX = 40;
+/** Minimum horizontal pill thumb length in CSS pixels (`48px`, clamped to track length). */
+export const SCROLLBAR_MIN_THUMB_H_PX = 48;
+/** Idle pill thumb thickness in CSS pixels (`8px`, `3px` inset inside `14px` gutter). */
+export const SCROLLBAR_THUMB_IDLE_PX = 8;
+/** Hover / active-drag pill thumb thickness in CSS pixels (`10px`, `2px` inset inside `14px` gutter). */
+export const SCROLLBAR_THUMB_ACTIVE_PX = 10;
+
 export interface CanvasThemeTokens {
   readonly mode: ThemeMode;
   readonly pageBg: string;
@@ -44,8 +55,11 @@ export interface CanvasThemeTokens {
   readonly marchingAnts: string;
   readonly marchingAntsGap: string;
   readonly frozenShadow: string;
+  readonly scrollTrack: string;
+  readonly scrollTrackBorder: string;
   readonly scrollThumb: string;
   readonly scrollThumbHover: string;
+  readonly scrollThumbActive: string;
   readonly inkOnLightFill: string;
   readonly inkOnDarkFill: string;
   readonly findMatchWash: string;
@@ -90,102 +104,108 @@ export interface RustThemeArgs {
 
 export type WcagLevel = 'normal-text' | 'large-text' | 'ui-component';
 
-/** Warm Stone Light palette (exact mirror of docs/DESIGN.md). */
+/** Crisp Neutral Studio Light palette (Google Sheets / Excel high-contrast clarity — exact mirror of docs/DESIGN.md). */
 export const LIGHT_CANVAS_TOKENS: Readonly<CanvasThemeTokens> = Object.freeze({
   mode: 'light',
-  pageBg: '#FAF8F5',
+  pageBg: '#F8F9FA',
   cellBg: '#FFFFFF',
-  headerBg: '#F6F3EF',
-  footerBg: '#FBFAF8',
-  hoverBg: '#F4F1EC',
-  pressedBg: '#EDE9E2',
-  cellText: '#22252A',
-  labelText: '#4A4F56',
-  secondaryText: '#565B62',
-  headerText: '#6B6F76',
-  disabledText: '#A3A7AD',
-  gridLine: '#EFECE7',
-  headBorder: '#E8E4DE',
-  borderStrong: '#D8D2C9',
-  controlBorder: '#8F8980',
-  separator: '#EFEBE4',
-  accent: '#4295F5',
-  accentStrong: '#1D6AD0',
-  accentStrongHover: '#1757B0',
-  accentText: '#306EC3',
-  accentIndicator: '#2E7DE0',
-  selectedHeaderBg: '#EAF3FE',
+  headerBg: '#F8F9FA',
+  footerBg: '#F8F9FA',
+  hoverBg: '#EDF2FA',
+  pressedBg: '#E4E7EB',
+  cellText: '#1F1F1F',
+  labelText: '#30343A',
+  secondaryText: '#444746',
+  headerText: '#3C4043',
+  disabledText: '#80868B',
+  gridLine: '#DCDFE4',
+  headBorder: '#C7CBD1',
+  borderStrong: '#B8BEC6',
+  controlBorder: '#747775',
+  separator: '#E1E3E6',
+  accent: '#1A73E8',
+  accentStrong: '#1557B0',
+  accentStrongHover: '#174EA6',
+  accentText: '#0B57D0',
+  accentIndicator: '#1A73E8',
+  selectedHeaderBg: '#D3E3FD',
   onAccent: '#FFFFFF',
-  success: '#1F7A48',
-  successSoft: '#E3F3E9',
+  success: '#137333',
+  successSoft: '#E6F4EA',
   warning: '#8C5E08',
-  warningSoft: '#F9F0DB',
-  error: '#BE3B3B',
-  errorSoft: '#FAE8E8',
+  warningSoft: '#FEF7E0',
+  error: '#C5221F',
+  errorSoft: '#FCE8E6',
   highlightBg: '#FEF3C7',
   highlightText: '#92400E',
-  selectionFill: 'rgba(66, 149, 245, 0.10)',
+  selectionFill: 'rgba(26, 115, 232, 0.11)',
   fillHandleBorder: '#FFFFFF',
-  leadTriangle: '#CFC8BF',
-  marchingAnts: '#22252A',
+  leadTriangle: '#B8BEC6',
+  marchingAnts: '#1F1F1F',
   marchingAntsGap: '#FFFFFF',
-  frozenShadow: 'rgba(34, 30, 26, 0.14)',
-  scrollThumb: '#D6D0C8',
-  scrollThumbHover: '#B8B1A7',
-  inkOnLightFill: '#22252A',
-  inkOnDarkFill: '#EDE9E4',
+  frozenShadow: 'rgba(31, 31, 31, 0.14)',
+  scrollTrack: '#F8F9FA',
+  scrollTrackBorder: '#E1E3E1',
+  scrollThumb: '#C4C7C5',
+  scrollThumbHover: '#9AA0A6',
+  scrollThumbActive: '#80868B',
+  inkOnLightFill: '#1F1F1F',
+  inkOnDarkFill: '#F1F3F5',
   findMatchWash: 'rgba(245, 158, 11, 0.19)',
   findMatchActiveWash: 'rgba(245, 158, 11, 0.34)',
   findMatchBorder: '#D97706',
 });
 
-/** Warm Stone Dark palette (designed independently — exact mirror of docs/DESIGN.md). */
+/** Crisp Neutral Charcoal Dark palette (designed independently — exact mirror of docs/DESIGN.md). */
 export const DARK_CANVAS_TOKENS: Readonly<CanvasThemeTokens> = Object.freeze({
   mode: 'dark',
-  pageBg: '#221F1C',
-  cellBg: '#2B2724',
-  headerBg: '#322E29',
-  footerBg: '#262320',
-  hoverBg: '#332E2A',
-  pressedBg: '#3B362F',
-  cellText: '#EDE9E4',
-  labelText: '#C5BFB6',
-  secondaryText: '#B3ACA3',
-  headerText: '#A49E96',
-  disabledText: '#6E6961',
-  gridLine: '#3B362F',
-  headBorder: '#3B362F',
-  borderStrong: '#4A443C',
-  controlBorder: '#7A736A',
-  separator: '#37322B',
-  accent: '#4295F5',
-  accentStrong: '#1D6AD0',
-  accentStrongHover: '#1757B0',
-  accentText: '#6EB0F8',
-  accentIndicator: '#4295F5',
-  selectedHeaderBg: '#303D4E',
+  pageBg: '#181A1D',
+  cellBg: '#1E2024',
+  headerBg: '#26292E',
+  footerBg: '#1B1D21',
+  hoverBg: '#2A2E35',
+  pressedBg: '#32363E',
+  cellText: '#F1F3F5',
+  labelText: '#D5D8DF',
+  secondaryText: '#B8BCC4',
+  headerText: '#C4C7CE',
+  disabledText: '#6E737D',
+  gridLine: '#32363E',
+  headBorder: '#383D47',
+  borderStrong: '#484E5A',
+  controlBorder: '#828894',
+  separator: '#2F333B',
+  accent: '#4C8DF6',
+  accentStrong: '#1557B0',
+  accentStrongHover: '#174EA6',
+  accentText: '#8AB4F8',
+  accentIndicator: '#669DF6',
+  selectedHeaderBg: '#1F3047',
   onAccent: '#FFFFFF',
   success: '#4CC38A',
-  successSoft: '#1F3328',
+  successSoft: '#162B21',
   warning: '#E2B93B',
-  warningSoft: '#383020',
-  error: '#E5766B',
-  errorSoft: '#3A2626',
-  highlightBg: '#40331C',
-  highlightText: '#F3BC63',
-  selectionFill: 'rgba(66, 149, 245, 0.16)',
-  fillHandleBorder: '#2B2724',
-  leadTriangle: '#4A443D',
-  marchingAnts: '#EDE9E4',
-  marchingAntsGap: '#2B2724',
-  frozenShadow: 'rgba(0, 0, 0, 0.42)',
-  scrollThumb: '#4A443D',
-  scrollThumbHover: '#6E675E',
-  inkOnLightFill: '#22252A',
-  inkOnDarkFill: '#EDE9E4',
-  findMatchWash: 'rgba(243, 188, 99, 0.22)',
-  findMatchActiveWash: 'rgba(243, 188, 99, 0.38)',
-  findMatchBorder: '#F3BC63',
+  warningSoft: '#2E2617',
+  error: '#F28B82',
+  errorSoft: '#362122',
+  highlightBg: '#3A2E18',
+  highlightText: '#FDD663',
+  selectionFill: 'rgba(76, 141, 246, 0.18)',
+  fillHandleBorder: '#1E2024',
+  leadTriangle: '#484E5A',
+  marchingAnts: '#F1F3F5',
+  marchingAntsGap: '#1E2024',
+  frozenShadow: 'rgba(0, 0, 0, 0.44)',
+  scrollTrack: '#1B1F24',
+  scrollTrackBorder: '#2D333B',
+  scrollThumb: '#5F6368',
+  scrollThumbHover: '#80868B',
+  scrollThumbActive: '#BDC1C6',
+  inkOnLightFill: '#1F1F1F',
+  inkOnDarkFill: '#F1F3F5',
+  findMatchWash: 'rgba(253, 214, 99, 0.22)',
+  findMatchActiveWash: 'rgba(253, 214, 99, 0.38)',
+  findMatchBorder: '#FDD663',
 });
 
 /** 12 Peer Presence colors (slots 0..11, exact mirror of docs/DESIGN.md Section 3.5). */
@@ -555,6 +575,60 @@ export function meetsWcagAA(
 ): boolean {
   const threshold = level === 'normal-text' ? 4.5 : 3.0;
   return wcagContrastRatio(foreground, background) >= threshold;
+}
+
+export const UI_FONT_STACK =
+  "'Segoe UI', 'Inter', 'Be Vietnam Pro', system-ui, -apple-system, 'Arial', 'Microsoft YaHei UI', 'Microsoft YaHei', 'PingFang SC', 'Noto Sans SC', sans-serif";
+
+export const CJK_FONT_STACK =
+  "'Microsoft YaHei UI', 'Microsoft YaHei', 'PingFang SC', 'Noto Sans SC', 'Hiragino Sans GB', 'Microsoft JhengHei', sans-serif";
+
+export const MONO_FONT_STACK =
+  "'JetBrains Mono', 'Cascadia Mono', 'Consolas', ui-monospace, monospace";
+
+export const LEGACY_CJK_BITMAP_FONT_RE =
+  /^(?:宋体|simsun(?:[-_]?(?:ext[bg]|18030))?|新宋体|nsimsun(?:[-_]?18030)?|細明體|细明体|新細明體|新细明体|pmingliu(?:-extb)?|mingliu(?:[-_]?(?:extb|hkscs(?:-extb)?))?|fangsong(?:_gb2312)?|仿宋(?:_gb2312)?|kaiti(?:_gb2312)?|楷体(?:_gb2312)?|dfkai-sb|標楷體)$/i;
+
+export const CJK_NAMED_FONT_RE =
+  /[\u2E80-\u9FFF\uF900-\uFAFF]|^(?:microsoft\s+yahei|microsoft\s+jhenghei|pingfang|noto\s+sans\s+(?:cjk|sc|tc|jp|kr)|hiragino|heiti|simhei|黑体|微软雅黑)/i;
+
+/**
+ * Normalizes spreadsheet cell font names strictly at display time while keeping the persisted
+ * `CellStyle.font_name` (such as `"宋体"`) untouched in the workbook model and `.xlsx` export:
+ * legacy 1990s bitmap/serif CJK fonts fall back to ClearType vector sans-serif, and CJK-specific
+ * primary families are stripped on Latin/Vietnamese runs so stacked diacritics render in `Segoe UI`.
+ */
+export function normalizeDisplayFontFamily(
+  rawFamily: string | null | undefined,
+  forCjkRun = false,
+): string {
+  if (!rawFamily) return '';
+  const trimmed = rawFamily.replace(/["'\\]/g, '').trim();
+  if (!trimmed || LEGACY_CJK_BITMAP_FONT_RE.test(trimmed)) {
+    return '';
+  }
+  if (!forCjkRun && CJK_NAMED_FONT_RE.test(trimmed)) {
+    return '';
+  }
+  return trimmed;
+}
+
+/**
+ * Snaps a logical text anchor coordinate to a physical device pixel boundary (`Math.round(px * dpr) / dpr`)
+ * so DirectWrite/Skia ClearType glyphs never straddle fractional physical pixel rows across DPIs.
+ */
+export function snapTextCoord(coordPx: number, dpr: number): number {
+  const safeDpr = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+  return Math.round(coordPx * safeDpr) / safeDpr;
+}
+
+/**
+ * Snaps a logical CSS coordinate to the center of a physical device pixel (`(Math.round(px * dpr) + 0.5) / dpr`)
+ * so 1px hairline grid strokes render without multi-pixel anti-aliasing blur across fractional DPIs.
+ */
+export function crispLine(coordPx: number, dpr: number): number {
+  const safeDpr = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+  return (Math.round(coordPx * safeDpr) + 0.5) / safeDpr;
 }
 
 function clampByte(n: number): number {

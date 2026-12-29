@@ -358,7 +358,7 @@ test('UiSlotPlugin, LocaleThemePlugin, and SyncAdapterPlugin register, execute, 
       },
       {
         id: 'cm.hide-row',
-        label: 'Ẩn hàng',
+        label: 'Ẩn dòng',
         target: 'row-header',
         onExecute() {},
       },

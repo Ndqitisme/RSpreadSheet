@@ -54,9 +54,6 @@ export interface BasePlugin extends PluginManifest, PluginLifecycle {
   readonly kind: PluginKind;
 }
 
-/* ============================================================================
- * 1. CustomFunctionPlugin — Sync & Async Spreadsheet Functions + Autocomplete
- * ============================================================================ */
 
 export type CellErrorCode =
   | '#NULL!'
@@ -144,9 +141,6 @@ export interface CustomFunctionPlugin extends BasePlugin {
   readonly functions: readonly CustomFunctionSpec[];
 }
 
-/* ============================================================================
- * 2. CellDecoratorPlugin — View-only cell look & decoration (ICellLookProvider)
- * ============================================================================ */
 
 export interface CellFontStyleFlags {
   readonly bold?: boolean;
@@ -241,9 +235,6 @@ export interface CellDecoratorPlugin extends BasePlugin {
   ): void;
 }
 
-/* ============================================================================
- * 3. UiSlotPlugin — Toolbar, Context Menu, Side Panels & Status Bar Widgets
- * ============================================================================ */
 
 export interface CellCoord {
   readonly row: number;
@@ -329,9 +320,6 @@ export interface UiSlotPlugin extends BasePlugin {
   readonly statusBarWidgets?: readonly StatusBarSlotWidget[];
 }
 
-/* ============================================================================
- * 4. LocaleThemePlugin — Custom Locale / Number Formats + Theme Overrides
- * ============================================================================ */
 
 export interface CustomNumberFormatRule {
   readonly id: string;
@@ -372,9 +360,6 @@ export interface LocaleThemePlugin extends BasePlugin {
   readonly themes?: readonly ThemeOverrideSpec[];
 }
 
-/* ============================================================================
- * 5. SyncAdapterPlugin — Transport Interface (WebSocket LAN, SignalR, Custom)
- * ============================================================================ */
 
 export type SyncConnectionState =
   | 'disconnected'
@@ -477,9 +462,6 @@ export interface SyncAdapterPlugin extends BasePlugin {
   createSession(config: SyncSessionConfig): SyncAdapterSession;
 }
 
-/* ============================================================================
- * Union & Registry Diagnostics Types
- * ============================================================================ */
 
 export type RSpreadsheetPlugin =
   | CustomFunctionPlugin

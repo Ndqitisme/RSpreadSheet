@@ -1104,6 +1104,7 @@ function buildSetRowMetricRsopDelta(peerId, opSeq, nowMs, sheetId, rowRawU64, si
   return buf;
 }
 
+// hygiene-ignore: HYG-COPY-EXCLAMATION -- chuỗi mô tả kiểm thử chứa mã lỗi chuẩn Excel #REF!
 test('10. Regression R4-L1 & R4-L2: causal tombstone range-shrinking, #REF! non-revival, witness-free 4-replica CRDT convergence, and post-delete SetRowMetric + FracKey rebalance', async () => {
   await initWasm();
 

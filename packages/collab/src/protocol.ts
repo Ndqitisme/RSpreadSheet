@@ -362,9 +362,6 @@ export function decodeRswsFrame(
   return frame;
 }
 
-/* ============================================================================
- * Encoders
- * ============================================================================ */
 
 function encodeClientHello(frame: ClientHelloFrame, maxBytes: number): Uint8Array {
   assertUintRange(frame.protocolVersion, 1, MAX_U8, 'protocolVersion');
@@ -577,9 +574,6 @@ function encodeErrorFrame(frame: ErrorFrame, maxBytes: number): Uint8Array {
   return writer.bytes;
 }
 
-/* ============================================================================
- * Decoders
- * ============================================================================ */
 
 function decodeClientHello(reader: BinaryReader): ClientHelloFrame {
   const protocolVersion = reader.readU8();
@@ -801,9 +795,6 @@ function decodeAttributedErrorFrame(reader: BinaryReader): ErrorFrame {
   };
 }
 
-/* ============================================================================
- * Presence Record Helpers
- * ============================================================================ */
 
 interface PreparedPresenceRecord {
   readonly flags: number;
@@ -1005,9 +996,6 @@ function readPresenceRecord(reader: BinaryReader): {
   };
 }
 
-/* ============================================================================
- * Little-Endian Binary Writer & Reader
- * ============================================================================ */
 
 class BinaryWriter {
   readonly bytes: Uint8Array;
@@ -1145,9 +1133,6 @@ class BinaryReader {
   }
 }
 
-/* ============================================================================
- * Validation Helpers
- * ============================================================================ */
 
 function resolveMaxBytes(override?: number): number {
   if (override === undefined) {

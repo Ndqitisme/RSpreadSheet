@@ -13,8 +13,8 @@ try {
   if (typeof import.meta !== 'undefined' && import.meta.url) {
     setDefaultAssetBaseUrl(new URL('./', import.meta.url).href);
   }
-} catch {
-  // ignore in non-URL module loaders
+} catch { // hygiene-ignore: HYG-EMPTY-CATCH -- một số bộ nạp module nhúng không cung cấp import.meta.url dạng URL hợp lệ
+  // Resolved lazily via resolveScriptBaseUrl.
 }
 
 registerViewerPkgLoader(() => Promise.resolve(viewerPkg));

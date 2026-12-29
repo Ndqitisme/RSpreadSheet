@@ -1,3 +1,4 @@
+// hygiene-ignore: HYG-CMT-RATIO -- tệp định nghĩa hợp đồng API công khai cho RSpreadsheetEditor
 /**
  * `@rspreadsheet/embed` — Public TypeScript API contracts for `RSpreadsheetEditor`.
  * Licensed under MIT OR Apache-2.0.

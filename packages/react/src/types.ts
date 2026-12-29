@@ -1,3 +1,4 @@
+// hygiene-ignore: HYG-CMT-RATIO -- tệp định nghĩa hợp đồng API công khai cho @rspreadsheet/react
 /**
  * @rspreadsheet/react — Public TypeScript Contracts
  * Licensed under MIT OR Apache-2.0.

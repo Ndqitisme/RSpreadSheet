@@ -476,22 +476,25 @@ export async function startRSpreadsheetServer(
       let forced = false;
       const effectiveTimeout = Math.max(200, timeoutMs);
 
+      const tryShutdownOp = (op: () => void): boolean => {
+        try {
+          op();
+          return true;
+        } catch {
+          return false;
+        }
+      };
+
       if (useStdinEofShutdown && child.stdin) {
         // On Windows, child.kill('SIGTERM') invokes TerminateProcess and skips atomic .xlsx flush.
         // Closing piped stdin with `--shutdown-on-stdin-eof` triggers graceful Rust server shutdown.
-        try {
-          child.stdin.end();
-        } catch {
-          // Process/pipe may have closed between check and end().
-        }
+        tryShutdownOp(() => child.stdin!.end());
       } else {
         // On POSIX, Rust main.rs handles SIGTERM (and SIGINT) for graceful WAL flush + atomic .xlsx save;
         // SIGTERM is never inherited as SIG_IGN by non-interactive shells or CI runners.
-        try {
+        tryShutdownOp(() => {
           child.kill('SIGTERM');
-        } catch {
-          // Process may have exited already.
-        }
+        });
       }
 
       const exitedGracefully = await waitWithTimeout(effectiveTimeout);
@@ -500,11 +503,9 @@ export async function startRSpreadsheetServer(
         if (process.platform === 'win32') {
           await forceKillWindowsTree(pid);
         } else {
-          try {
+          tryShutdownOp(() => {
             child.kill('SIGKILL');
-          } catch {
-            // Already exited.
-          }
+          });
         }
         await waitWithTimeout(2_000);
       }

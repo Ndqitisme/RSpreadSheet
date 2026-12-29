@@ -6,6 +6,7 @@ export const EXCEL_MAX_COLS = 16_384;
 const SIMPLE_SHEET_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const A1_TOKEN_RE = /^\$?([A-Za-z]{1,3})\$?([1-9][0-9]*)$/;
 
+// hygiene-ignore: HYG-DUP-FUNC -- gói SDK dữ liệu thuần độc lập không kéo gói giao diện DOM @rspreadsheet/core
 export function colIndexToLetters(col: number): string {
   if (!Number.isInteger(col) || col < 0 || col >= EXCEL_MAX_COLS) {
     throw new RangeError(`Column index out of range: ${col}`);
@@ -125,12 +126,14 @@ function parseSingleCellToken(token: string, raw: string): { readonly row: numbe
   return { row, col };
 }
 
+// hygiene-ignore: HYG-DUP-FUNC -- gói SDK dữ liệu thuần độc lập không kéo gói giao diện DOM @rspreadsheet/core
 export function parseCellAddress(address: string): CellAddress {
   const { sheet, body } = splitSheetPrefix(address);
   const { row, col } = parseSingleCellToken(body, address);
   return sheet !== undefined ? { sheet, row, col } : { row, col };
 }
 
+// hygiene-ignore: HYG-DUP-FUNC -- gói SDK dữ liệu thuần độc lập không kéo gói giao diện DOM @rspreadsheet/core
 export function parseRangeAddress(address: string): RangeAddress {
   const { sheet, body } = splitSheetPrefix(address);
   const colon = body.indexOf(':');

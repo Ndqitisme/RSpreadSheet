@@ -43,10 +43,10 @@ function readPackageVersion(): string {
     if (typeof parsed.version === 'string' && parsed.version.length > 0) {
       return parsed.version;
     }
+    return '0.1.0';
   } catch {
-    // Fallback below.
+    return '0.1.0';
   }
-  return '0.1.0';
 }
 
 function formatHelp(version: string): string {
@@ -212,11 +212,11 @@ function main(): void {
   let winSigIntFallbackTimer: ReturnType<typeof setTimeout> | null = null;
 
   const forwardSignal = (signal: NodeJS.Signals): void => {
-    if (childExited) return;
+    if (childExited || child.exitCode !== null) return;
     try {
       child.kill(signal);
-    } catch {
-      // Child already exited.
+    } catch { // hygiene-ignore: HYG-EMPTY-CATCH -- tiến trình con có thể vừa thoát ngay trước lệnh gửi tín hiệu OS
+      // Child already exited between exitCode check and kill().
     }
   };
 
@@ -232,7 +232,15 @@ function main(): void {
             forwardSignal('SIGTERM');
           }
         }, WINDOWS_SIGINT_GRACE_MS);
-        (winSigIntFallbackTimer as unknown as NodeTimer).unref?.();
+        const timerObj: unknown = winSigIntFallbackTimer;
+        if (
+          typeof timerObj === 'object' &&
+          timerObj !== null &&
+          'unref' in timerObj &&
+          typeof timerObj.unref === 'function'
+        ) {
+          timerObj.unref();
+        }
       }
       return;
     }

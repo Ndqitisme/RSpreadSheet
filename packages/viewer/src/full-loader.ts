@@ -29,8 +29,8 @@ function resetFullRuntime(): void {
   initPromise = null;
   try {
     (fullPkg as ResettableWasmPkg).__rspreadsheet_reset?.();
-  } catch {
-    // ignore post-trap reset error
+  } catch { // hygiene-ignore: HYG-EMPTY-CATCH -- đặt lại trạng thái glue WASM sau sự cố trap không được ném lỗi thứ cấp
+    // Ignore post-trap reset error.
   }
 }
 

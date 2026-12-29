@@ -249,7 +249,9 @@ function installMinimalMockDom() {
         ops.push({ op: 'stroke', strokeStyle: String(ctx.strokeStyle).toLowerCase(), lineWidth: ctx.lineWidth });
       },
       setLineDash() {},
-      fillText() {},
+      fillText(text, x, y) {
+        ops.push({ op: 'fillText', text: String(text), x, y, font: String(ctx.font) });
+      },
       measureText(t) {
         return { width: String(t).length * 7 };
       },
@@ -1328,6 +1330,180 @@ describe('Criterion #4 drawings parity: horizontal/vertical connectors & arrow/p
       assert.equal(stoppedIdle, false, 'Idle Escape with no open Find/menu should bubble normally');
 
       viewer.destroy();
+    } finally {
+      dom.cleanup();
+    }
+  });
+
+  test('Bug 3 & Bug 4 (T1b + T1c): 14px Google Sheets Docked Scrollbars, 1000x26 Default Grid, Off-Track Thumb Drag Without Selection Change, Track Page-Scroll, Elastic Shift+Wheel & SimSun Display Normalization', async () => {
+    const dom = installMinimalMockDom();
+    try {
+      resetViewerWasmRuntime();
+      const gzBytes = new Uint8Array(fs.readFileSync(path.join(DIST_DIR, 'rspreadsheet_viewer_bg.wasm.gz')));
+      // Build synthetic .xlsx with explicit 10pt SimSun (`宋体`) Normal font + mixed Chinese & Vietnamese cell
+      const simSunXlsx = buildStoredZip([
+        [
+          '[Content_Types].xml',
+          `<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>`,
+        ],
+        [
+          '_rels/.rels',
+          `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>`,
+        ],
+        [
+          'xl/workbook.xml',
+          `<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="ERP" sheetId="1" r:id="rId1"/></sheets>
+</workbook>`,
+        ],
+        [
+          'xl/_rels/workbook.xml.rels',
+          `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+</Relationships>`,
+        ],
+        [
+          'xl/styles.xml',
+          `<?xml version="1.0" encoding="UTF-8"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <fonts count="1"><font><sz val="10"/><name val="宋体"/></font></fonts>
+  <fills count="1"><fill><patternFill patternType="none"/></fill></fills>
+  <borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
+  <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+  <cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs>
+</styleSheet>`,
+        ],
+        [
+          'xl/worksheets/sheet1.xml',
+          `<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1" s="0" t="inlineStr"><is><t>订单 SO261130 — Thành phẩm ệộữẳ</t></is></c>
+      <c r="B1" s="0" t="inlineStr"><is><t>B1Val</t></is></c>
+    </row>
+  </sheetData>
+</worksheet>`,
+        ],
+      ]);
+
+      const host = dom.createHost();
+      const flushFrame = () => new Promise((resolve) => setTimeout(resolve, 5));
+      const viewer = await preview(host, simSunXlsx, { wasmUrl: gzBytes, locale: 'vi-VN' });
+      try {
+        const findByClass = (node, cls) => {
+          if (!node) return null;
+          if (typeof node.className === 'string' && node.className.split(/\s+/).includes(cls)) return node;
+          for (const c of node.children ?? []) {
+            const hit = findByClass(c, cls);
+            if (hit) return hit;
+          }
+          return null;
+        };
+        const rootEl = findByClass(host, 'rsv-root');
+        const canvas = findByClass(host, 'rsv-canvas');
+        assert.ok(rootEl && canvas);
+        const ops = dom.canvasOps[0];
+
+        // 1. Verify SimSun (`宋体`) was stripped on BOTH CJK and Vietnamese runs, upgraded to 13.5px,
+        //    and BOTH horizontal & vertical idle pill thumbs (#c4c7c5) rendered on the 1,000 x 26 sheet!
+        const cjkText = ops.find((o) => o.op === 'fillText' && o.text === '订单');
+        const viText = ops.find((o) => o.op === 'fillText' && o.text.includes('Thành phẩm ệộữẳ'));
+        assert.ok(cjkText && viText, 'mixed Chinese + Vietnamese cell must render split runs');
+        assert.equal(cjkText.font.includes('宋体'), false, 'SimSun must be stripped from CJK display font');
+        assert.equal(viText.font.includes('宋体'), false, 'SimSun must be stripped from Vietnamese display font');
+        assert.ok(viText.font.includes('13.5px'), `10pt must render at crisp 13.5px (got ${viText.font})`);
+
+        const idleThumbFills = ops.filter((o) => o.op === 'fill' && o.fillStyle === '#c4c7c5');
+        assert.equal(idleThumbFills.length, 2, '1,000x26 sheet must paint BOTH vertical and horizontal #c4c7c5 pill thumbs');
+
+        // Helper to read active selection via native `copy` event TSV
+        const readSelectedTsv = () => {
+          let tsv = '';
+          rootEl.dispatchEvent({
+            type: 'copy',
+            preventDefault() {},
+            clipboardData: {
+              setData(mime, val) {
+                if (mime === 'text/plain') tsv = val;
+              },
+            },
+          });
+          return tsv;
+        };
+        assert.equal(readSelectedTsv(), '订单 SO261130 — Thành phẩm ệộữẳ', 'initial selection is A1');
+
+        // 2. Hover over vertical scrollbar gutter (x = 793, y = 40) -> cursor becomes 'default' & hover fill '#9aa0a6'
+        ops.length = 0;
+        canvas.dispatchEvent({ type: 'pointermove', clientX: 793, clientY: 40 });
+        await flushFrame();
+        assert.equal(canvas.style.cursor, 'default', 'cursor over 14px vertical gutter must be default');
+        assert.ok(ops.some((o) => o.op === 'fill' && o.fillStyle === '#9aa0a6'), 'hovered pill must tint #9aa0a6');
+
+        // 3. Grab vertical thumb at y=40, drag off-axis (clientX = 120) to bottom (clientY = 900) -> row '1000' visible,
+        //    active thumb tints '#80868b', and selection A1 NEVER changes!
+        ops.length = 0;
+        canvas.dispatchEvent({ type: 'pointerdown', button: 0, pointerId: 1, clientX: 793, clientY: 40, preventDefault() {} });
+        await flushFrame();
+        assert.ok(ops.some((o) => o.op === 'fill' && o.fillStyle === '#80868b'), 'active-drag pill must tint #80868b');
+
+        ops.length = 0;
+        canvas.dispatchEvent({ type: 'pointermove', clientX: 120, clientY: 900 });
+        await flushFrame();
+        assert.ok(
+          ops.some((o) => o.op === 'fillText' && o.text === '1000'),
+          'dragging vertical thumb to bottom must scroll smoothly to row 1000 even when pointer drifts 670px off-track',
+        );
+        canvas.dispatchEvent({ type: 'pointerup', clientX: 793, clientY: 450 });
+        await flushFrame();
+        assert.equal(readSelectedTsv(), '订单 SO261130 — Thành phẩm ệộữẳ', 'thumb drag MUST NOT alter cell selection');
+
+        // 4. Empty track click near top (clientY = 45 while thumb is at bottom) -> page-scrolls up without changing selection!
+        ops.length = 0;
+        canvas.dispatchEvent({ type: 'pointerdown', button: 0, pointerId: 2, clientX: 793, clientY: 45, preventDefault() {} });
+        await flushFrame();
+        canvas.dispatchEvent({ type: 'pointerup', clientX: 793, clientY: 45 });
+        await flushFrame();
+        assert.equal(
+          ops.some((o) => o.op === 'fillText' && o.text === '1000'),
+          false,
+          'clicking empty track above thumb must page-scroll upward by 0.9 * visibleContentH',
+        );
+        assert.equal(readSelectedTsv(), '订单 SO261130 — Thành phẩm ệộữẳ', 'track page-scroll MUST NOT alter cell selection');
+
+        // 5. Elastic wheel scroll past row 1000 + Shift+Wheel past col Z expands virtual grid smoothly!
+        canvas.dispatchEvent({ type: 'wheel', deltaX: 0, deltaY: 50_000, shiftKey: false, preventDefault() {} });
+        await flushFrame();
+        ops.length = 0;
+        canvas.dispatchEvent({ type: 'wheel', deltaX: 0, deltaY: 600, shiftKey: false, preventDefault() {} });
+        await flushFrame();
+        assert.ok(
+          ops.some((o) => o.op === 'fillText' && Number(o.text) > 1000),
+          'wheeling past bottom boundary must elastically expand virtual rows beyond 1000',
+        );
+
+        canvas.dispatchEvent({ type: 'wheel', deltaX: 0, deltaY: 2_400, shiftKey: true, preventDefault() {} });
+        await flushFrame();
+        assert.ok(
+          ops.some((o) => o.op === 'fillText' && /^[A-Z]{2}$/.test(o.text)),
+          'Shift+Wheel past right boundary must elastically expand virtual columns beyond Z (AA..)',
+        );
+      } finally {
+        viewer.destroy();
+      }
     } finally {
       dom.cleanup();
     }

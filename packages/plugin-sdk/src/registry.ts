@@ -990,7 +990,7 @@ export class PluginRegistry {
       log: (level, message, details) => {
         try {
           this.options.onLog?.(pluginId, level, message, details);
-        } catch {
+        } catch { // hygiene-ignore: HYG-EMPTY-CATCH -- chắn đệ quy lỗi ngược về plugin khi chính callback ghi log của host ném ngoại lệ
           // Host logger failures never propagate back to plugins.
         }
       },
@@ -1029,7 +1029,7 @@ export class PluginRegistry {
     }
     try {
       this.options.onError?.(event);
-    } catch {
+    } catch { // hygiene-ignore: HYG-EMPTY-CATCH -- chắn đệ quy vô hạn khi chính callback quan sát lỗi onError ném ngoại lệ
       // Never let error observer crash the host.
     }
     this.emit('error', event);
@@ -1043,7 +1043,7 @@ export class PluginRegistry {
     for (const listener of [...this.listeners[event]]) {
       try {
         swallowRejection(listener(payload));
-      } catch {
+      } catch { // hygiene-ignore: HYG-EMPTY-CATCH -- cô lập lỗi của từng subscriber để không làm gãy các subscriber còn lại
         // Isolate subscriber faults from registry stability.
       }
     }
@@ -1108,7 +1108,7 @@ function swallowRejection(value: unknown): void {
       value.then(undefined, () => {
         // Suppress UnhandledPromiseRejection on rejected discarded promises.
       });
-    } catch {
+    } catch { // hygiene-ignore: HYG-EMPTY-CATCH -- chặn lỗi đồng bộ từ đối tượng thenable tùy biến không chuẩn
       // Ignore faulty custom thenables.
     }
   }

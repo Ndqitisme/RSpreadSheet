@@ -1,11 +1,11 @@
 /**
  * `@rspreadsheet/viewer` — Mountable Ultra-Light Spreadsheet Viewer (`mount` & `preview`).
  *
- * - Chromeless full-grid layout (NO toolbar, NO formula bar — Criterion #13).
- * - Sheet tabs (hiding hidden sheets — Criterion #12), zoom controls, Ctrl+F find bar,
- *   Ctrl+C + right-click Copy over HTTP LAN/iframe (Criterion #5), full `vi-VN`/`en-US`/`zh-CN`
- *   localization (Criterion #14), auto `.xls` OLE2 detection (Criterion #16), uncached-formula
- *   lazy recalculation, WASM trap recovery, and clean error banners (Criterion #17).
+ * - Chromeless full-grid layout (without toolbar or formula bar).
+ * - Sheet tabs (filtering out hidden sheets), zoom controls, Ctrl+F find bar,
+ *   Ctrl+C + right-click Copy over HTTP LAN/iframe, full `vi-VN`/`en-US`/`zh-CN`
+ *   localization, automatic `.xls` OLE2 detection, uncached-formula
+ *   lazy recalculation, WASM trap recovery, and structured error banners.
  * Licensed under MIT OR Apache-2.0.
  */
 
@@ -42,59 +42,69 @@ import { ViewerDrawingLayer } from './drawings-lite.js';
 import {
   DARK_PALETTE,
   LIGHT_PALETTE,
+  SCROLLBAR_PAGE_STEP_RATIO,
+  SCROLLBAR_REPEAT_DELAY_MS,
+  SCROLLBAR_REPEAT_INTERVAL_MS,
+  computeViewerScrollbarLayout,
+  hitTestViewerScrollbar,
   paintViewerFrame,
+  type ViewerScrollAxis,
+  type ViewerScrollbarLayout,
   type ViewerSelectionRect,
 } from './renderer-lite.js';
 import { writeClipboardPayload, type ClipboardPayload } from './clipboard-http.js';
 
+const EXCEL_MAX_ROWS = 1_048_576;
+const EXCEL_MAX_COLS = 16_384;
+
 const STYLE_ID = 'rspreadsheet-viewer-styles';
 const VIEWER_CSS = `
-.rsv-root{position:relative;display:flex;flex-direction:column;width:100%;height:100%;min-height:160px;overflow:hidden;box-sizing:border-box;font-family:'Inter','Be Vietnam Pro','Segoe UI',system-ui,-apple-system,'Microsoft YaHei UI','PingFang SC','Noto Sans SC',sans-serif;font-size:12px;line-height:1.4;text-align:left;letter-spacing:normal;user-select:none;-webkit-user-select:none;outline:none;background:#FAF8F5;color:#22252A}
+.rsv-root{position:relative;display:flex;flex-direction:column;width:100%;height:100%;min-height:160px;overflow:hidden;box-sizing:border-box;font-family:'Segoe UI','Inter','Be Vietnam Pro',system-ui,-apple-system,'Arial','Microsoft YaHei UI','Microsoft YaHei','PingFang SC','Noto Sans SC',sans-serif;font-size:12.5px;font-weight:500;line-height:1.4;text-align:left;letter-spacing:normal;user-select:none;-webkit-user-select:none;outline:none;background:#F8F9FA;color:#1F1F1F;-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale;text-rendering:optimizeLegibility}
 .rsv-root *{box-sizing:border-box}
-.rsv-root[data-theme="dark"]{background:#221F1C;color:#EDE9E4}
+.rsv-root[data-theme="dark"]{background:#181A1D;color:#F1F3F5}
 .rsv-stage{position:relative;flex:1 1 auto;min-height:0;overflow:hidden}
 .rsv-canvas{display:block;width:100%;height:100%;cursor:cell;touch-action:none}
-.rsv-footer{display:flex;align-items:center;justify-content:space-between;gap:8px;height:32px;padding:0 8px;border-top:1px solid #E8E4DE;background:#FBFAF8;flex:0 0 auto}
-.rsv-root[data-theme="dark"] .rsv-footer{border-top-color:#3B362F;background:#262320}
+.rsv-footer{display:flex;align-items:center;justify-content:space-between;gap:8px;height:32px;padding:0 8px;border-top:1px solid #C7CBD1;background:#F8F9FA;flex:0 0 auto}
+.rsv-root[data-theme="dark"] .rsv-footer{border-top-color:#383D47;background:#1B1D21}
 .rsv-tabs{display:flex;align-items:stretch;gap:2px;overflow-x:auto;overflow-y:hidden;height:100%;flex:1 1 auto;scrollbar-width:none}
 .rsv-tabs::-webkit-scrollbar{display:none}
-.rsv-tab{position:relative;display:inline-flex;align-items:center;padding:0 12px;border:none;border-bottom:2px solid transparent;background:transparent;color:#565B62;font:500 12px/1 inherit;cursor:pointer;white-space:nowrap;border-radius:4px 4px 0 0;transition:background .12s,color .12s}
-.rsv-tab:hover{background:#F4F1EC;color:#22252A}
-.rsv-tab[data-active="true"]{background:#FFFFFF;color:#1D6AD0;border-bottom-color:#2E7DE0;font-weight:600}
-.rsv-root[data-theme="dark"] .rsv-tab{color:#B3ACA3}
-.rsv-root[data-theme="dark"] .rsv-tab:hover{background:#332E2A;color:#EDE9E4}
-.rsv-root[data-theme="dark"] .rsv-tab[data-active="true"]{background:#2B2724;color:#6EB0F8;border-bottom-color:#4295F5}
+.rsv-tab{position:relative;display:inline-flex;align-items:center;padding:0 12px;border:none;border-bottom:2px solid transparent;background:transparent;color:#444746;font:500 12px/1 inherit;cursor:pointer;white-space:nowrap;border-radius:4px 4px 0 0;transition:background .12s,color .12s}
+.rsv-tab:hover{background:#EDF2FA;color:#1F1F1F}
+.rsv-tab[data-active="true"]{background:#FFFFFF;color:#0B57D0;border-bottom-color:#1A73E8;font-weight:600}
+.rsv-root[data-theme="dark"] .rsv-tab{color:#B8BCC4}
+.rsv-root[data-theme="dark"] .rsv-tab:hover{background:#2A2E35;color:#F1F3F5}
+.rsv-root[data-theme="dark"] .rsv-tab[data-active="true"]{background:#1E2024;color:#8AB4F8;border-bottom-color:#4C8DF6}
 .rsv-controls{display:flex;align-items:center;gap:4px;flex:0 0 auto}
-.rsv-btn{display:inline-flex;align-items:center;justify-content:center;height:22px;min-width:24px;padding:0 6px;border:1px solid transparent;border-radius:4px;background:transparent;color:inherit;font:500 11px/1 inherit;cursor:pointer}
-.rsv-btn:hover{background:#EDE9E2}
-.rsv-root[data-theme="dark"] .rsv-btn:hover{background:#3B362F}
-.rsv-find{position:absolute;top:8px;right:14px;z-index:20;display:none;align-items:center;gap:4px;padding:5px 7px;border:1px solid #D8D2C9;border-radius:6px;background:#FFFFFF;box-shadow:0 4px 14px rgba(0,0,0,.12)}
-.rsv-root[data-theme="dark"] .rsv-find{border-color:#4A443C;background:#2B2724;box-shadow:0 4px 16px rgba(0,0,0,.4)}
+.rsv-btn{display:inline-flex;align-items:center;justify-content:center;height:22px;min-width:24px;padding:0 6px;border:1px solid transparent;border-radius:4px;background:transparent;color:inherit;font:600 11.5px/1 inherit;cursor:pointer}
+.rsv-btn:hover{background:#E4E7EB}
+.rsv-root[data-theme="dark"] .rsv-btn:hover{background:#32363E}
+.rsv-find{position:absolute;top:8px;right:22px;z-index:20;display:none;align-items:center;gap:4px;padding:5px 7px;border:1px solid #B8BEC6;border-radius:6px;background:#FFFFFF;box-shadow:0 4px 14px rgba(0,0,0,.12)}
+.rsv-root[data-theme="dark"] .rsv-find{border-color:#484E5A;background:#1E2024;box-shadow:0 4px 16px rgba(0,0,0,.4)}
 .rsv-find[data-open="true"]{display:flex}
-.rsv-find-input{width:170px;height:24px;padding:0 6px;border:1px solid #D8D2C9;border-radius:4px;background:transparent;color:inherit;font:400 12px/1 inherit;outline:none}
-.rsv-find-input:focus{border-color:#4295F5}
-.rsv-root[data-theme="dark"] .rsv-find-input{border-color:#4A443C}
-.rsv-find-count{min-width:34px;text-align:center;color:#6B6F76;font-variant-numeric:tabular-nums}
-.rsv-root[data-theme="dark"] .rsv-find-count{color:#A49E96}
-.rsv-find-case[data-on="true"]{background:#EAF3FE;color:#1D6AD0;border-color:#4295F5}
-.rsv-root[data-theme="dark"] .rsv-find-case[data-on="true"]{background:#303D4E;color:#6EB0F8;border-color:#4295F5}
-.rsv-menu{position:absolute;z-index:30;display:none;min-width:144px;padding:4px;border:1px solid #D8D2C9;border-radius:6px;background:#FFFFFF;box-shadow:0 6px 20px rgba(0,0,0,.14)}
-.rsv-root[data-theme="dark"] .rsv-menu{border-color:#4A443C;background:#2B2724;box-shadow:0 6px 20px rgba(0,0,0,.45)}
+.rsv-find-input{width:170px;height:24px;padding:0 6px;border:1px solid #747775;border-radius:4px;background:transparent;color:inherit;font:500 12.5px/1 inherit;outline:none}
+.rsv-find-input:focus{border-color:#1A73E8}
+.rsv-root[data-theme="dark"] .rsv-find-input{border-color:#828894}
+.rsv-find-count{min-width:34px;text-align:center;color:#3C4043;font-variant-numeric:tabular-nums}
+.rsv-root[data-theme="dark"] .rsv-find-count{color:#C4C7CE}
+.rsv-find-case[data-on="true"]{background:#D3E3FD;color:#0B57D0;border-color:#1A73E8}
+.rsv-root[data-theme="dark"] .rsv-find-case[data-on="true"]{background:#1F3047;color:#8AB4F8;border-color:#4C8DF6}
+.rsv-menu{position:absolute;z-index:30;display:none;min-width:144px;padding:4px;border:1px solid #B8BEC6;border-radius:6px;background:#FFFFFF;box-shadow:0 6px 20px rgba(0,0,0,.14)}
+.rsv-root[data-theme="dark"] .rsv-menu{border-color:#484E5A;background:#1E2024;box-shadow:0 6px 20px rgba(0,0,0,.45)}
 .rsv-menu[data-open="true"]{display:block}
-.rsv-menu-item{display:flex;align-items:center;justify-content:space-between;width:100%;padding:6px 10px;border:none;border-radius:4px;background:transparent;color:inherit;font:400 12px/1.2 inherit;cursor:pointer;text-align:left}
-.rsv-menu-item:hover{background:#F4F1EC}
-.rsv-root[data-theme="dark"] .rsv-menu-item:hover{background:#3B362F}
-.rsv-menu-kbd{font-size:11px;color:#6B6F76}
-.rsv-root[data-theme="dark"] .rsv-menu-kbd{color:#A49E96}
-.rsv-overlay{position:absolute;inset:0;z-index:15;display:none;align-items:center;justify-content:center;padding:24px;background:rgba(250,248,245,.92);text-align:center}
-.rsv-root[data-theme="dark"] .rsv-overlay{background:rgba(34,31,28,.92)}
+.rsv-menu-item{display:flex;align-items:center;justify-content:space-between;width:100%;padding:6px 10px;border:none;border-radius:4px;background:transparent;color:inherit;font:500 12px/1.2 inherit;cursor:pointer;text-align:left}
+.rsv-menu-item:hover{background:#EDF2FA}
+.rsv-root[data-theme="dark"] .rsv-menu-item:hover{background:#32363E}
+.rsv-menu-kbd{font-size:11px;color:#3C4043}
+.rsv-root[data-theme="dark"] .rsv-menu-kbd{color:#C4C7CE}
+.rsv-overlay{position:absolute;inset:0;z-index:15;display:none;align-items:center;justify-content:center;padding:24px;background:rgba(248,249,250,.92);text-align:center}
+.rsv-root[data-theme="dark"] .rsv-overlay{background:rgba(24,26,29,.92)}
 .rsv-overlay[data-open="true"]{display:flex}
-.rsv-card{max-width:420px;padding:16px 20px;border:1px solid #D8D2C9;border-radius:8px;background:#FFFFFF;box-shadow:0 2px 10px rgba(0,0,0,.06)}
-.rsv-root[data-theme="dark"] .rsv-card{border-color:#4A443C;background:#2B2724}
-.rsv-card[data-kind="error"]{border-color:#BE3B3B;background:#FAE8E8;color:#7F1D1D}
-.rsv-root[data-theme="dark"] .rsv-card[data-kind="error"]{border-color:#E5766B;background:#3A2626;color:#FCA5A5}
-.rsv-toast{position:absolute;bottom:42px;left:50%;transform:translateX(-50%);z-index:25;display:none;padding:6px 12px;border-radius:6px;background:#22252A;color:#FFFFFF;font-size:12px;box-shadow:0 4px 12px rgba(0,0,0,.2)}
-.rsv-toast[data-kind="error"]{background:#BE3B3B}
+.rsv-card{max-width:420px;padding:16px 20px;border:1px solid #B8BEC6;border-radius:8px;background:#FFFFFF;box-shadow:0 2px 10px rgba(0,0,0,.06)}
+.rsv-root[data-theme="dark"] .rsv-card{border-color:#484E5A;background:#1E2024}
+.rsv-card[data-kind="error"]{border-color:#C5221F;background:#FCE8E6;color:#7F1D1D}
+.rsv-root[data-theme="dark"] .rsv-card[data-kind="error"]{border-color:#F28B82;background:#362122;color:#FCA5A5}
+.rsv-toast{position:absolute;bottom:42px;left:50%;transform:translateX(-50%);z-index:25;display:none;padding:6px 12px;border-radius:6px;background:#1F1F1F;color:#FFFFFF;font-size:12px;box-shadow:0 4px 12px rgba(0,0,0,.2)}
+.rsv-toast[data-kind="error"]{background:#C5221F}
 .rsv-toast[data-open="true"]{display:block}
 `;
 
@@ -125,8 +135,13 @@ function ensureStylesInjected(container: HTMLElement): void {
   }
 }
 
-function resolveContainer(container: string | HTMLElement): HTMLElement {
-  return resolveContainerElement(container, 'RSpreadsheetViewer');
+function tryViewerOp(op: () => void): boolean {
+  try {
+    op();
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function mapRustErrorCode(raw: string): ViewerErrorCode {
@@ -149,7 +164,7 @@ function mapRustErrorCode(raw: string): ViewerErrorCode {
 }
 
 const DEFAULT_METRICS: SheetMetrics = {
-  rowCount: 100,
+  rowCount: 1_000,
   colCount: 26,
   defaultRowHeightPx: 24,
   defaultColWidthPx: 100,
@@ -159,8 +174,8 @@ const DEFAULT_METRICS: SheetMetrics = {
   frozenCols: 0,
   frozenWidthPx: 0,
   frozenHeightPx: 0,
-  totalWidth: 2600,
-  totalHeight: 2400,
+  totalWidth: 2_600,
+  totalHeight: 24_000,
   showGridlines: true,
   showFormulas: false,
 };
@@ -172,7 +187,7 @@ export function mount(
   container: string | HTMLElement,
   options: ViewerOptions = {},
 ): ViewerInstance {
-  const host = resolveContainer(container);
+  const host = resolveContainerElement(container, 'RSpreadsheetViewer');
   ensureStylesInjected(host);
 
   let locale: ViewerLocale = resolveViewerLocale(options.locale);
@@ -197,8 +212,8 @@ export function mount(
     for (const fn of listeners[event] as Set<(p: ViewerEventMap[K]) => void>) {
       try {
         fn(payload);
-      } catch {
-        // Isolate user listener errors
+      } catch { // hygiene-ignore: HYG-EMPTY-CATCH -- cô lập ngoại lệ từ callback người dùng để không làm hỏng chu trình dựng khung lưới
+        // Isolate user listener errors.
       }
     }
   };
@@ -324,9 +339,25 @@ export function mount(
   let anchorCell: { row: number; col: number } | null = null;
   let selection: ViewerSelectionRect | null = null;
   let dragging = false;
-  let dragScrollAxis: 'x' | 'y' | null = null;
-  let dragScrollStartPos = 0;
-  let dragScrollStartVal = 0;
+  let hoverScrollAxis: ViewerScrollAxis | null = null;
+  let activeScrollAxis: ViewerScrollAxis | null = null;
+  let thumbDragState: {
+    axis: ViewerScrollAxis;
+    grabOffsetCss: number;
+    trackStartCss: number;
+    trackLenCss: number;
+    thumbLenCss: number;
+    maxScrollPx: number;
+    startPosCss: number;
+    readonly startedAtEnd: boolean;
+  } | null = null;
+  let trackDragState: {
+    axis: ViewerScrollAxis;
+    direction: -1 | 1;
+    pointerPosCss: number;
+  } | null = null;
+  let trackRepeatDelayTimer: ReturnType<typeof setTimeout> | null = null;
+  let trackRepeatIntervalTimer: ReturnType<typeof setInterval> | null = null;
 
   let findOpen = false;
   let findMatchCase = false;
@@ -398,16 +429,35 @@ export function mount(
     };
   }
 
-  function clampScroll(): void {
+  function getScrollbarLayout(): ViewerScrollbarLayout {
     const { width, height } = getStageRect();
-    const logicalW = width / zoom;
-    const logicalH = height / zoom;
-    const viewW = Math.max(1, logicalW - metrics.rowHeaderWidthPx - metrics.frozenWidthPx);
-    const viewH = Math.max(1, logicalH - metrics.colHeaderHeightPx - metrics.frozenHeightPx);
-    const maxX = Math.max(0, metrics.totalWidth - metrics.frozenWidthPx - viewW);
-    const maxY = Math.max(0, metrics.totalHeight - metrics.frozenHeightPx - viewH);
-    scrollX = Math.max(0, Math.min(maxX, scrollX));
-    scrollY = Math.max(0, Math.min(maxY, scrollY));
+    return computeViewerScrollbarLayout(
+      width,
+      height,
+      zoom,
+      scrollX,
+      scrollY,
+      metrics,
+      hoverScrollAxis,
+      activeScrollAxis,
+    );
+  }
+
+  function clearTrackRepeatTimers(): void {
+    if (trackRepeatDelayTimer !== null) {
+      clearTimeout(trackRepeatDelayTimer);
+      trackRepeatDelayTimer = null;
+    }
+    if (trackRepeatIntervalTimer !== null) {
+      clearInterval(trackRepeatIntervalTimer);
+      trackRepeatIntervalTimer = null;
+    }
+  }
+
+  function clampScroll(): void {
+    const sb = getScrollbarLayout();
+    scrollX = Math.max(0, Math.min(sb.horizontal.maxScrollPx, scrollX));
+    scrollY = Math.max(0, Math.min(sb.vertical.maxScrollPx, scrollY));
   }
 
   function syncEngineSelection(): void {
@@ -430,8 +480,8 @@ export function mount(
       engine.set_theme_tokens(
         theme === 'dark',
         pal.defaultBgArgb,
-        theme === 'dark' ? 0xffede9e4 : 0xff22252a,
-        theme === 'dark' ? 0xff3b362f : 0xffefece7,
+        theme === 'dark' ? 0xfff1f3f5 : 0xff1f1f1f,
+        theme === 'dark' ? 0xff32363e : 0xffdcdfe4,
       );
     } catch (err) {
       handlePossibleTrap(err);
@@ -466,7 +516,7 @@ export function mount(
   function renderNow(): void {
     if (destroyed || !ctx || !engine || !binding) return;
     const { width, height } = getStageRect();
-    const dpr = Math.max(1, window.devicePixelRatio || 1);
+    const dpr = Math.max(1, (typeof window !== 'undefined' ? window.devicePixelRatio : 1) || 1);
     const backingW = Math.max(1, Math.round(width * dpr));
     const backingH = Math.max(1, Math.round(height * dpr));
     if (canvas.width !== backingW || canvas.height !== backingH) {
@@ -475,14 +525,29 @@ export function mount(
     }
 
     clampScroll();
+    const sb = getScrollbarLayout();
     const logicalW = width / zoom;
     const logicalH = height / zoom;
     const effScale = dpr * zoom;
 
     try {
       // Prefetch axis layout BEFORE taking zero-copy linear memory view so memory.grow() cannot detach it!
-      const axisLayout = engine.visible_axis_layout(activeSheet, scrollX, scrollY, logicalW, logicalH);
-      const byteLen = engine.render_viewport(activeSheet, scrollX, scrollY, width, height, dpr, zoom);
+      const axisLayout = engine.visible_axis_layout(
+        activeSheet,
+        scrollX,
+        scrollY,
+        sb.gridLogicalW,
+        sb.gridLogicalH,
+      );
+      const byteLen = engine.render_viewport(
+        activeSheet,
+        scrollX,
+        scrollY,
+        sb.gridVwCss,
+        sb.gridVhCss,
+        dpr,
+        zoom,
+      );
       const ptr = engine.render_buffer_ptr();
       const viewBytes = new Uint8Array(binding.memory.buffer, ptr, byteLen);
       const frame = new Rsf1LiteView(viewBytes);
@@ -492,8 +557,14 @@ export function mount(
         ctx,
         canvasW: backingW,
         canvasH: backingH,
+        cssW: width,
+        cssH: height,
+        dpr,
+        zoom,
         logicalW,
         logicalH,
+        gridLogicalW: sb.gridLogicalW,
+        gridLogicalH: sb.gridLogicalH,
         effScale,
         frame,
         metrics,
@@ -505,6 +576,8 @@ export function mount(
         drawings: sheetDrawings,
         drawingLayer,
         chartFallbackLabel: strings.chartLabel,
+        hoverScrollAxis,
+        activeScrollAxis,
       });
     } catch (err) {
       handlePossibleTrap(err);
@@ -554,11 +627,9 @@ export function mount(
     const cy = rectArr[1]!;
     const cw = rectArr[2]!;
     const ch = rectArr[3]!;
-    const { width, height } = getStageRect();
-    const logicalW = width / zoom;
-    const logicalH = height / zoom;
-    const viewW = Math.max(1, logicalW - metrics.rowHeaderWidthPx - metrics.frozenWidthPx);
-    const viewH = Math.max(1, logicalH - metrics.colHeaderHeightPx - metrics.frozenHeightPx);
+    const sb = getScrollbarLayout();
+    const viewW = Math.max(1, sb.gridLogicalW - metrics.rowHeaderWidthPx - metrics.frozenWidthPx);
+    const viewH = Math.max(1, sb.gridLogicalH - metrics.colHeaderHeightPx - metrics.frozenHeightPx);
 
     if (col >= metrics.frozenCols) {
       const relX = cx - metrics.frozenWidthPx;
@@ -950,9 +1021,6 @@ export function mount(
     }
   }
 
-  /* ============================================================================
-   * DOM Event Wiring (Selection, Scroll, Zoom, Context Menu, Ctrl+C, Ctrl+F)
-   * ============================================================================ */
 
   const cleanups: Array<() => void> = [];
   const listen = <T extends EventTarget>(
@@ -965,12 +1033,89 @@ export function mount(
     cleanups.push(() => target.removeEventListener(type, fn, opts));
   };
 
-  function pointerToLogical(ev: MouseEvent | PointerEvent): { x: number; y: number } {
+  function pointerToCss(ev: MouseEvent | PointerEvent): { xCss: number; yCss: number } {
+    const anyEv = ev as { offsetX?: number; offsetY?: number; clientX?: number; clientY?: number };
     const rect = canvas.getBoundingClientRect();
+    if (typeof anyEv.clientX === 'number' && typeof anyEv.clientY === 'number') {
+      return {
+        xCss: anyEv.clientX - rect.left,
+        yCss: anyEv.clientY - rect.top,
+      };
+    }
     return {
-      x: (ev.clientX - rect.left) / zoom,
-      y: (ev.clientY - rect.top) / zoom,
+      xCss: typeof anyEv.offsetX === 'number' ? anyEv.offsetX : 0,
+      yCss: typeof anyEv.offsetY === 'number' ? anyEv.offsetY : 0,
     };
+  }
+
+  function pointerToLogical(ev: MouseEvent | PointerEvent): { x: number; y: number } {
+    const { xCss, yCss } = pointerToCss(ev);
+    return { x: xCss / zoom, y: yCss / zoom };
+  }
+
+  function tryExpandGrid(minRows: number, minCols: number): boolean {
+    if (!engine || typeof engine.ensure_grid !== 'function') return false;
+    try {
+      const targetR = Math.min(EXCEL_MAX_ROWS, Math.max(metrics.rowCount, Math.trunc(minRows)));
+      const targetC = Math.min(EXCEL_MAX_COLS, Math.max(metrics.colCount, Math.trunc(minCols)));
+      if (targetR <= metrics.rowCount && targetC <= metrics.colCount) return false;
+      const grew = engine.ensure_grid(activeSheet, targetR, targetC);
+      if (grew) {
+        const mRaw = engine.sheet_metrics_json(activeSheet);
+        metrics = { ...DEFAULT_METRICS, ...(JSON.parse(mRaw) as Partial<SheetMetrics>) };
+      }
+      return grew;
+    } catch (err) {
+      handlePossibleTrap(err);
+      return false;
+    }
+  }
+
+  function stepTrackPage(axis: ViewerScrollAxis, direction: -1 | 1, pointerPosCss: number): boolean {
+    const sb = getScrollbarLayout();
+    const al = axis === 'y' ? sb.vertical : sb.horizontal;
+    if (!al.hasThumb || al.maxScrollPx <= 0) return false;
+    if (
+      (direction < 0 && pointerPosCss >= al.thumbStart) ||
+      (direction > 0 && pointerPosCss <= al.thumbStart + al.thumbLen)
+    ) {
+      return false;
+    }
+    const cur = axis === 'y' ? scrollY : scrollX;
+    const next = Math.max(0, Math.min(al.maxScrollPx, cur + direction * SCROLLBAR_PAGE_STEP_RATIO * al.visibleContentPx));
+    if (Math.abs(next - cur) < 0.01) return false;
+    if (axis === 'y') scrollY = next;
+    else scrollX = next;
+    scheduleRender();
+    const after = axis === 'y' ? getScrollbarLayout().vertical : getScrollbarLayout().horizontal;
+    if (!after.hasThumb) return false;
+    if (
+      (direction < 0 && pointerPosCss >= after.thumbStart) ||
+      (direction > 0 && pointerPosCss <= after.thumbStart + after.thumbLen)
+    ) {
+      return false;
+    }
+    return direction < 0 ? next > 0 : next < after.maxScrollPx;
+  }
+
+  function startTrackRepeatTimers(): void {
+    clearTrackRepeatTimers();
+    trackRepeatDelayTimer = setTimeout(() => {
+      trackRepeatDelayTimer = null;
+      if (!trackDragState) return;
+      trackRepeatIntervalTimer = setInterval(() => {
+        if (!trackDragState) {
+          clearTrackRepeatTimers();
+          return;
+        }
+        const cont = stepTrackPage(
+          trackDragState.axis,
+          trackDragState.direction,
+          trackDragState.pointerPosCss,
+        );
+        if (!cont) clearTrackRepeatTimers();
+      }, SCROLLBAR_REPEAT_INTERVAL_MS);
+    }, SCROLLBAR_REPEAT_DELAY_MS);
   }
 
   listen(canvas, 'pointerdown', (rawEv) => {
@@ -978,28 +1123,53 @@ export function mount(
     closeMenu();
     root.focus({ preventScroll: true });
     if (!engine) return;
+    const { xCss, yCss } = pointerToCss(ev);
+    const sb = getScrollbarLayout();
+    const sbHit = hitTestViewerScrollbar(sb, xCss, yCss);
+
+    // 0. Dedicated 14px Google Sheets Docked Scrollbar Hit-Test (blocks cell selection completely!)
+    if (sbHit !== null) {
+      ev.preventDefault?.();
+      clearTrackRepeatTimers();
+      if ((ev.button ?? 0) !== 0) return;
+      if (sbHit.zone === 'thumb') {
+        const axis = sbHit.axis;
+        const al = sbHit.axisLayout;
+        const cur = axis === 'y' ? scrollY : scrollX;
+        thumbDragState = {
+          axis,
+          grabOffsetCss: sbHit.grabOffsetCss,
+          trackStartCss: al.trackStart,
+          trackLenCss: al.trackLen,
+          thumbLenCss: al.thumbLen,
+          maxScrollPx: al.maxScrollPx,
+          startPosCss: axis === 'y' ? yCss : xCss,
+          startedAtEnd: al.maxScrollPx > 0 && cur >= al.maxScrollPx - 0.5,
+        };
+        hoverScrollAxis = axis;
+        activeScrollAxis = axis;
+        tryViewerOp(() => canvas.setPointerCapture?.(ev.pointerId));
+        scheduleRender();
+        return;
+      }
+      if (sbHit.zone === 'track') {
+        trackDragState = {
+          axis: sbHit.axis,
+          direction: sbHit.direction,
+          pointerPosCss: sbHit.pointerPosCss,
+        };
+        hoverScrollAxis = sbHit.axis;
+        tryViewerOp(() => canvas.setPointerCapture?.(ev.pointerId));
+        if (stepTrackPage(sbHit.axis, sbHit.direction, sbHit.pointerPosCss)) {
+          startTrackRepeatTimers();
+        }
+        return;
+      }
+      return;
+    }
+
     const pt = pointerToLogical(ev);
-    const { width, height } = getStageRect();
-    const logicalW = width / zoom;
-    const logicalH = height / zoom;
-
-    // Check floating scrollbar thumb drag
-    if (ev.button === 0 && pt.x >= logicalW - 12 && pt.y >= metrics.colHeaderHeightPx) {
-      dragScrollAxis = 'y';
-      dragScrollStartPos = ev.clientY;
-      dragScrollStartVal = scrollY;
-      canvas.setPointerCapture?.(ev.pointerId);
-      return;
-    }
-    if (ev.button === 0 && pt.y >= logicalH - 12 && pt.x >= metrics.rowHeaderWidthPx) {
-      dragScrollAxis = 'x';
-      dragScrollStartPos = ev.clientX;
-      dragScrollStartVal = scrollX;
-      canvas.setPointerCapture?.(ev.pointerId);
-      return;
-    }
-
-    const hit = engine.hit_test(activeSheet, pt.x, pt.y, scrollX, scrollY, logicalW, logicalH);
+    const hit = engine.hit_test(activeSheet, pt.x, pt.y, scrollX, scrollY, sb.gridLogicalW, sb.gridLogicalH);
     const kind = hit[0] ?? -1;
     const r = hit[1] ?? -1;
     const c = hit[2] ?? -1;
@@ -1049,59 +1219,138 @@ export function mount(
   listen(canvas, 'pointermove', (rawEv) => {
     const ev = rawEv as PointerEvent;
     if (!engine) return;
-    if (dragScrollAxis) {
-      const { width, height } = getStageRect();
-      const logicalW = width / zoom;
-      const logicalH = height / zoom;
-      if (dragScrollAxis === 'y') {
-        const viewH = Math.max(1, logicalH - metrics.colHeaderHeightPx - metrics.frozenHeightPx);
-        const scrollH = Math.max(1, metrics.totalHeight - metrics.frozenHeightPx);
-        const trackH = Math.max(1, logicalH - metrics.colHeaderHeightPx - 14);
-        const dy = (ev.clientY - dragScrollStartPos) / zoom;
-        scrollY = dragScrollStartVal + (dy / trackH) * Math.max(1, scrollH - viewH);
-      } else {
-        const viewW = Math.max(1, logicalW - metrics.rowHeaderWidthPx - metrics.frozenWidthPx);
-        const scrollW = Math.max(1, metrics.totalWidth - metrics.frozenWidthPx);
-        const trackW = Math.max(1, logicalW - metrics.rowHeaderWidthPx - 14);
-        const dx = (ev.clientX - dragScrollStartPos) / zoom;
-        scrollX = dragScrollStartVal + (dx / trackW) * Math.max(1, scrollW - viewW);
+    const { xCss, yCss } = pointerToCss(ev);
+
+    if (thumbDragState) {
+      const d = thumbDragState;
+      const posCss = d.axis === 'y' ? yCss : xCss;
+      if (d.startedAtEnd && posCss - d.startPosCss > 8) {
+        const grew =
+          d.axis === 'y'
+            ? tryExpandGrid(metrics.rowCount + 100, metrics.colCount)
+            : tryExpandGrid(metrics.rowCount, metrics.colCount + 10);
+        if (grew) {
+          const al2 = d.axis === 'y' ? getScrollbarLayout().vertical : getScrollbarLayout().horizontal;
+          d.maxScrollPx = al2.maxScrollPx;
+          d.trackStartCss = al2.trackStart;
+          d.trackLenCss = al2.trackLen;
+          d.thumbLenCss = al2.thumbLen;
+          d.grabOffsetCss = posCss - al2.thumbStart;
+          d.startPosCss = posCss;
+        }
       }
+      const travel = Math.max(1, d.trackLenCss - d.thumbLenCss);
+      const ratio = Math.min(1, Math.max(0, (posCss - d.grabOffsetCss - d.trackStartCss) / travel));
+      if (d.axis === 'y') scrollY = ratio * d.maxScrollPx;
+      else scrollX = ratio * d.maxScrollPx;
       clampScroll();
+      if (canvas.style) canvas.style.cursor = 'default';
       scheduleRender();
       return;
     }
-    if (!dragging) return;
+
+    if (trackDragState) {
+      trackDragState.pointerPosCss = trackDragState.axis === 'y' ? yCss : xCss;
+      if (canvas.style) canvas.style.cursor = 'default';
+      return;
+    }
+
+    if (!dragging) {
+      const sb = getScrollbarLayout();
+      const sbHit = hitTestViewerScrollbar(sb, xCss, yCss);
+      const nextHover =
+        sbHit && (sbHit.zone === 'thumb' || sbHit.zone === 'track') ? sbHit.axis : null;
+      if (canvas.style) {
+        canvas.style.cursor = sbHit ? 'default' : 'cell';
+      }
+      if (nextHover !== hoverScrollAxis) {
+        hoverScrollAxis = nextHover;
+        scheduleRender();
+      }
+      return;
+    }
+
     const pt = pointerToLogical(ev);
-    const { width, height } = getStageRect();
-    const hit = engine.hit_test(activeSheet, pt.x, pt.y, scrollX, scrollY, width / zoom, height / zoom);
+    const sb = getScrollbarLayout();
+    const hit = engine.hit_test(activeSheet, pt.x, pt.y, scrollX, scrollY, sb.gridLogicalW, sb.gridLogicalH);
     if (hit[0] === 0 && hit[1]! >= 0 && hit[2]! >= 0) {
       extendSelectionTo(hit[1]!, hit[2]!);
     }
   });
 
-  const endDrag = (): void => {
+  const endDrag = (rawEv?: Event): void => {
+    clearTrackRepeatTimers();
+    const wasScrollInteraction = thumbDragState !== null || trackDragState !== null;
     dragging = false;
-    dragScrollAxis = null;
+    thumbDragState = null;
+    trackDragState = null;
+    if (activeScrollAxis !== null) {
+      activeScrollAxis = null;
+      scheduleRender();
+    }
+    if (wasScrollInteraction && rawEv) {
+      const { xCss, yCss } = pointerToCss(rawEv as PointerEvent);
+      const sbHit = hitTestViewerScrollbar(getScrollbarLayout(), xCss, yCss);
+      const nextHover =
+        sbHit && (sbHit.zone === 'thumb' || sbHit.zone === 'track') ? sbHit.axis : null;
+      if (canvas.style) canvas.style.cursor = sbHit ? 'default' : 'cell';
+      if (nextHover !== hoverScrollAxis) {
+        hoverScrollAxis = nextHover;
+        scheduleRender();
+      }
+    }
   };
   listen(canvas, 'pointerup', endDrag);
   listen(canvas, 'pointercancel', endDrag);
+  listen(canvas, 'lostpointercapture', endDrag);
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    listen(window, 'blur', () => endDrag());
+  }
+  listen(canvas, 'pointerleave', () => {
+    if (!thumbDragState && !trackDragState) {
+      if (canvas.style) canvas.style.cursor = 'cell';
+      if (hoverScrollAxis !== null) {
+        hoverScrollAxis = null;
+        scheduleRender();
+      }
+    }
+  });
 
   listen(
     canvas,
     'wheel',
     (rawEv) => {
       const ev = rawEv as WheelEvent;
-      ev.preventDefault();
       if (ev.ctrlKey || ev.metaKey) {
+        ev.preventDefault();
         setZoom(zoom + (ev.deltaY < 0 ? 0.1 : -0.1));
         return;
       }
-      const dx = ev.shiftKey && ev.deltaX === 0 ? ev.deltaY : ev.deltaX;
-      const dy = ev.shiftKey && ev.deltaX === 0 ? 0 : ev.deltaY;
-      scrollX += dx / zoom;
-      scrollY += dy / zoom;
-      clampScroll();
-      scheduleRender();
+      const sideways = ev.shiftKey && ev.deltaX === 0;
+      const dx = (sideways ? ev.deltaY : ev.deltaX) / zoom;
+      const dy = (sideways ? 0 : ev.deltaY) / zoom;
+      let sb = getScrollbarLayout();
+      const pushRight = dx > 0 && scrollX + dx > sb.horizontal.maxScrollPx && metrics.colCount < EXCEL_MAX_COLS;
+      const pushBottom = dy > 0 && scrollY + dy > sb.vertical.maxScrollPx && metrics.rowCount < EXCEL_MAX_ROWS;
+      if (pushRight || pushBottom) {
+        const extraR = pushBottom
+          ? Math.max(40, Math.ceil((scrollY + dy - sb.vertical.maxScrollPx) / Math.max(1, metrics.defaultRowHeightPx)) + 20)
+          : 0;
+        const extraC = pushRight
+          ? Math.max(6, Math.ceil((scrollX + dx - sb.horizontal.maxScrollPx) / Math.max(1, metrics.defaultColWidthPx)) + 4)
+          : 0;
+        if (tryExpandGrid(metrics.rowCount + extraR, metrics.colCount + extraC)) {
+          sb = getScrollbarLayout();
+        }
+      }
+      const prevX = scrollX;
+      const prevY = scrollY;
+      scrollX = Math.max(0, Math.min(sb.horizontal.maxScrollPx, scrollX + dx));
+      scrollY = Math.max(0, Math.min(sb.vertical.maxScrollPx, scrollY + dy));
+      if (scrollX !== prevX || scrollY !== prevY) {
+        ev.preventDefault();
+        scheduleRender();
+      }
     },
     { passive: false },
   );
@@ -1109,6 +1358,10 @@ export function mount(
   listen(canvas, 'contextmenu', (rawEv) => {
     const ev = rawEv as MouseEvent;
     ev.preventDefault();
+    const { xCss, yCss } = pointerToCss(ev);
+    if (hitTestViewerScrollbar(getScrollbarLayout(), xCss, yCss) !== null) {
+      return;
+    }
     const rect = stage.getBoundingClientRect();
     const x = Math.min(Math.max(4, ev.clientX - rect.left), Math.max(4, rect.width - 156));
     const y = Math.min(Math.max(4, ev.clientY - rect.top), Math.max(4, rect.height - 76));
@@ -1319,6 +1572,7 @@ export function mount(
       if (destroyed) return;
       destroyed = true;
       loadToken += 1;
+      clearTrackRepeatTimers();
       if (rafId !== null) {
         cancelAnimationFrame(rafId);
         rafId = null;
@@ -1331,11 +1585,7 @@ export function mount(
       for (const fn of cleanups) fn();
       cleanups.length = 0;
       drawingLayer.clear();
-      try {
-        engine?.free();
-      } catch {
-        // ignore trap on free
-      }
+      tryViewerOp(() => engine?.free());
       engine = null;
       root.remove();
       listeners.ready.clear();

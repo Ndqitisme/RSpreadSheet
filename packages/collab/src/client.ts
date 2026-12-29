@@ -62,6 +62,15 @@ const RESEND_DELAY_MS = 1_000;
 export const LAN_COLLAB_PROTOCOL_ID = 'rsws-lan';
 export const LAN_COLLAB_PLUGIN_ID = 'rspreadsheet.collab-lan';
 
+function trySocketCleanup(action: () => void): boolean {
+  try {
+    action();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export interface LanCollabClientOptions {
   /** Custom `OfflineOpStore` (defaults to `MemoryOpStore`). */
   readonly store?: OfflineOpStore;
@@ -416,9 +425,10 @@ export class LanCollabClient implements SyncAdapterSession {
           },
           { maxFrameBytes: this.maxFrameBytes },
         );
-        prevSocket.send(leaveFrame);
+        trySocketCleanup(() => prevSocket.send(leaveFrame));
       } catch {
-        // Best-effort leave notification on disconnect.
+        // Ignore encoding error if leave presence exceeded maxFrameBytes on disconnect.
+        prevSocket.onclose = null;
       }
     }
 
@@ -527,19 +537,17 @@ export class LanCollabClient implements SyncAdapterSession {
     }
     this.clearPresenceTimer();
     this.queuedPresence = null;
-    try {
+    trySocketCleanup(() => {
       const frame = encodeRswsFrame(
         {
           type: RswsFrameType.PresenceUpdate,
-          presence: this.lastLocalPresence,
+          presence: this.lastLocalPresence!,
           leaving: true,
         },
         { maxFrameBytes: this.maxFrameBytes },
       );
       this.socket?.send(frame);
-    } catch {
-      // Ignore send errors on best-effort leave.
-    }
+    });
   }
 
   async dispose(): Promise<void> {
@@ -554,9 +562,6 @@ export class LanCollabClient implements SyncAdapterSession {
     }
   }
 
-  /* ============================================================================
-   * Connection Lifecycle & Wire Handling
-   * ============================================================================ */
 
   private openConnection(isReconnect: boolean): void {
     if (this.disposed || this.manualDisconnect) {
@@ -601,7 +606,7 @@ export class LanCollabClient implements SyncAdapterSession {
     }
 
     if (gen !== this.connectionGen || this.disposed || this.manualDisconnect) {
-      try {
+      trySocketCleanup(() => {
         ws.onopen = null;
         ws.onmessage = null;
         ws.onerror = null;
@@ -609,9 +614,7 @@ export class LanCollabClient implements SyncAdapterSession {
         if (ws.readyState !== WS_CLOSING && ws.readyState !== WS_CLOSED) {
           ws.close(1000, 'Connection aborted');
         }
-      } catch {
-        // Ignore close errors on aborted socket.
-      }
+      });
       return;
     }
 
@@ -1295,9 +1298,6 @@ export class LanCollabClient implements SyncAdapterSession {
     }
   }
 
-  /* ============================================================================
-   * Offline Queue Flush & Backoff Reconnect
-   * ============================================================================ */
 
   private runSerializedQueueOp<T>(fn: () => Promise<T>): Promise<T> {
     const next = this.queueMutex.then(fn, fn);
@@ -1530,9 +1530,6 @@ export class LanCollabClient implements SyncAdapterSession {
     }, delayMs);
   }
 
-  /* ============================================================================
-   * Timers, Cleanup & Event Emitters
-   * ============================================================================ */
 
   private startHandshakeTimer(gen: number): void {
     this.clearHandshakeTimer();
@@ -1591,11 +1588,9 @@ export class LanCollabClient implements SyncAdapterSession {
     ws.onerror = null;
     ws.onclose = null;
     if (sendClose && ws.readyState !== WS_CLOSING && ws.readyState !== WS_CLOSED) {
-      try {
+      trySocketCleanup(() => {
         ws.close(1000, 'Client disconnected');
-      } catch {
-        // Ignore close errors on already-broken sockets.
-      }
+      });
     }
   }
 
@@ -1735,9 +1730,6 @@ export class LanCollabClient implements SyncAdapterSession {
   }
 }
 
-/* ============================================================================
- * SyncAdapterPlugin Factory
- * ============================================================================ */
 
 export interface LanCollabPluginOptions extends Omit<LanCollabClientOptions, 'store'> {
   /** Optional plugin manifest id override. Default: `'rspreadsheet.collab-lan'`. */
@@ -1801,9 +1793,6 @@ export function createLanCollabPlugin(options: LanCollabPluginOptions = {}): Syn
   };
 }
 
-/* ============================================================================
- * Pure Utility Helpers
- * ============================================================================ */
 
 export function computeBackoffWithJitter(
   attempt: number,

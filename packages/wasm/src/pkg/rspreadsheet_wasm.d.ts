@@ -25,6 +25,8 @@ export class WorkbookEngine {
     add_subtotals(sheet: number, range: Uint32Array | number[], group_col: number, _function: number, cols: Uint32Array | number[], replace: boolean, labels: string[], now_ms: number): void;
     /**
      * `[filled, numeric, sum, min, max]` over the union of `ranges`.
+     * Skips rows hidden by `AutoFilter`, `LocalFilterView`, or manual row hiding so Status Bar
+     * aggregates match Excel and `SUBTOTAL(109)` / `SUBTOTAL(103)` 1:1.
      */
     aggregates(sheet: number, ranges: Uint32Array | number[]): Float64Array;
     /**
@@ -204,6 +206,12 @@ export class WorkbookEngine {
      */
     exit_local_filter_view(sheet: number): boolean;
     /**
+     * Exports the live workbook, formulas, and `xf0` default style as a flat little-endian
+     * `RSWB\x01` binary bundle (`0` XML formatting and `0` DEFLATE compression in WASM32) so
+     * native hosts can serialize `.xlsx` on a background thread.
+     */
+    export_rswb(): Uint8Array;
+    /**
      * Returns the number of `<externalReference>` workbook links (`1..=N` valid `[n]` indices).
      */
     external_link_count(): number;
@@ -354,7 +362,7 @@ export class WorkbookEngine {
      */
     list_filter_views(sheet: number): string;
     /**
-     * Loads an `.xlsx` (OPC ZIP `PK\x03\x04`) or `.csv`/`.tsv` byte buffer into a new `WorkbookEngine`.
+     * Loads an `.xlsx` (OPC ZIP `PK\x03\x04`), flat hydrated `RSWB\x01`, or `.csv`/`.tsv` byte buffer into a new `WorkbookEngine`.
      *
      * - Rejects payloads exceeding `128 MiB` (`[WASM_INPUT_TOO_LARGE]`) to prevent WASM OOM.
      * - Rejects legacy `.xls` (`OLE2` `D0 CF 11 E0 A1 B1 1A E1`) with `[WASM_LEGACY_XLS]` so
@@ -760,18 +768,29 @@ export class WorkbookEngine {
 }
 
 /**
- * Incremental, resumable `.xlsx`/`.csv` load session exported to WebAssembly so browser and
- * Desktop UI threads can step parsing in ~16–24 ms slices, report exact byte progress, and
- * remain 100% interactive without freezing or duplicating WASM linear memory.
+ * Incremental, resumable `.xlsx`/`.csv`/`RSWB` load session exported to WebAssembly so browser
+ * and Desktop UI threads can stream input in bounded chunks (`0` `160 MiB` double-buffering!),
+ * step parsing in ~16–24 ms slices, report exact byte progress, and remain 100% interactive.
  */
 export class WorkbookLoadSession {
     private constructor();
     free(): void;
     [Symbol.dispose](): void;
     /**
+     * Pre-allocates a single contiguous WASM buffer of `expected_bytes` so callers can stream
+     * `2–4 MiB` slices via [`Self::push_chunk`] + [`Self::finish_chunks`] without ever holding
+     * two full-file copies simultaneously in WASM32 linear memory.
+     */
+    static begin_chunked(expected_bytes: number, recalculate: boolean): WorkbookLoadSession;
+    /**
      * Consumes the completed session and returns the ready [`WorkbookEngine`].
      */
     finish(): WorkbookEngine;
+    /**
+     * Finalizes chunk ingestion without cloning the accumulated buffer and transitions the
+     * session into `RSWB`, `.xlsx`, or `.csv` decoding.
+     */
+    finish_chunks(): void;
     /**
      * Current loading phase (`"sharedStrings"`, `"worksheets"`, `"finalizing"`, or `"done"`).
      */
@@ -784,6 +803,10 @@ export class WorkbookLoadSession {
      * Normalized progress ratio in `[0.0, 1.0]`.
      */
     progress(): number;
+    /**
+     * Appends a slice (`<= MAX_WASM_INPUT_BYTES` total) into a chunked load session.
+     */
+    push_chunk(chunk: Uint8Array | number[]): void;
     /**
      * Validates headers and initializes an incremental load session for `bytes`.
      */
@@ -849,6 +872,7 @@ export interface InitOutput {
     readonly workbookengine_end_edit_group: (a: number) => void;
     readonly workbookengine_ensure_grid: (a: number, b: number, c: number, d: number) => void;
     readonly workbookengine_exit_local_filter_view: (a: number, b: number) => number;
+    readonly workbookengine_export_rswb: (a: number) => [number, number];
     readonly workbookengine_external_link_count: (a: number) => number;
     readonly workbookengine_fill_down: (a: number, b: number, c: number, d: number, e: number, f: number) => number;
     readonly workbookengine_fill_down_end: (a: number, b: number, c: number, d: number) => number;
@@ -964,10 +988,13 @@ export interface InitOutput {
     readonly workbookengine_validate_input: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
     readonly workbookengine_validation_list: (a: number, b: number, c: number, d: number) => [number, number];
     readonly workbookengine_visible_axis_layout: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
+    readonly workbookloadsession_begin_chunked: (a: number, b: number) => [number, number, number];
     readonly workbookloadsession_finish: (a: number) => [number, number, number];
+    readonly workbookloadsession_finish_chunks: (a: number) => [number, number];
     readonly workbookloadsession_phase: (a: number) => [number, number];
     readonly workbookloadsession_processed_bytes: (a: number) => number;
     readonly workbookloadsession_progress: (a: number) => number;
+    readonly workbookloadsession_push_chunk: (a: number, b: number, c: number) => [number, number];
     readonly workbookloadsession_start: (a: number, b: number, c: number) => [number, number, number];
     readonly workbookloadsession_step: (a: number, b: number) => [number, number, number];
     readonly workbookloadsession_total_bytes: (a: number) => number;
