@@ -64,9 +64,9 @@ pub const TABLE_ROW_HEADER_WIDTH_PX: u16 = 40;
 
 /// Tracks row/column pixel dimension, explicit user sizing state, visibility, and outline grouping.
 ///
-/// Following ReoGrid `NOTICE.md` (2026-10-16): entries with `explicitly_sized == false` continue
-/// tracking [`AxisIndex::default_size_px`] across DPI or look-mode changes, and an Undo restoring
-/// `explicitly_sized == false` returns the entry to the *current* default size.
+/// Entries with `explicitly_sized == false` continue tracking [`AxisIndex::default_size_px`] across
+/// DPI or look-mode changes, and an Undo restoring `explicitly_sized == false` returns the entry
+/// to the *current* default size.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct AxisMetric {
     pub size_px: u16,
@@ -384,6 +384,38 @@ impl<Id: StableAxisId> AxisIndex<Id> {
     pub fn try_with_len(default_size_px: u16, initial_len: u32) -> Result<Self, AxisError> {
         let mut axis = Self::new(default_size_px);
         axis.try_ensure_len(initial_len)?;
+        Ok(axis)
+    }
+
+    /// Reconstructs an [`AxisIndex`] directly from a known ordered `Vec<Id>` in `O(len)`,
+    /// validating uniqueness and advancing per-peer sequence watermarks so future allocations
+    /// never collide (used by fast binary codecs such as `RSWB`).
+    pub fn try_from_raw_order(default_size_px: u16, order: Vec<Id>) -> Result<Self, AxisError> {
+        if order.len() > u32::MAX as usize {
+            return Err(AxisError::LengthOverflow {
+                requested: order.len() as u64,
+            });
+        }
+        let mut pos_of = CoordHashMap::with_capacity_and_hasher(order.len(), Default::default());
+        let mut axis = Self {
+            order: Vec::new(),
+            pos_of: CoordHashMap::default(),
+            metrics: CoordHashMap::default(),
+            default_size_px,
+            next_seq_by_peer: CoordHashMap::default(),
+            layout_epoch: 1,
+            metric_epoch: 1,
+        };
+        for (idx, &id) in order.iter().enumerate() {
+            if pos_of.insert(id, idx as u32).is_some() {
+                return Err(AxisError::LengthOverflow {
+                    requested: idx as u64,
+                });
+            }
+            axis.observe_id(id);
+        }
+        axis.order = order;
+        axis.pos_of = pos_of;
         Ok(axis)
     }
 

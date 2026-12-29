@@ -12,11 +12,11 @@ use crate::features::{
 };
 use crate::hash::CoordHashMap;
 use crate::ids::{
-    ColId, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, FormulaId, RowId, SheetId, StableRange, StyleId,
-    VisualRect,
+    ColId, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, FormulaId, RowId, SheetId, StableRange, StringId,
+    StyleId, VisualRect,
 };
 use crate::style::RichTextRun;
-use crate::value::CellValue;
+use crate::value::{CellError, CellValue};
 
 /// Number of row slots grouped into a single sparse allocation block.
 pub const CHUNK_ROWS: usize = 64;
@@ -338,6 +338,11 @@ impl DenseNumericRow {
     }
 
     #[inline]
+    pub fn start_visual_col(&self) -> u32 {
+        self.start_visual_col
+    }
+
+    #[inline]
     pub fn len(&self) -> usize {
         self.values.len()
     }
@@ -625,6 +630,706 @@ impl DenseNumericRow {
     }
 }
 
+/// Legacy uncompressed slot tag constants for [`SheetStore::try_bulk_load_row_mixed_raw`].
+pub const DENSE_MIXED_TAG_ABSENT: u8 = 0;
+pub const DENSE_MIXED_TAG_EMPTY: u8 = 1;
+pub const DENSE_MIXED_TAG_NUMBER: u8 = 2;
+pub const DENSE_MIXED_TAG_BOOL: u8 = 3;
+pub const DENSE_MIXED_TAG_TEXT: u8 = 4;
+pub const DENSE_MIXED_TAG_ERROR: u8 = 5;
+
+/// Packed 32-bit word layout constants for [`DenseMixedRow`] (`3-bit tag | 29-bit payload`).
+pub const DENSE_MIXED_WORD_TAG_SHIFT: u32 = 29;
+pub const DENSE_MIXED_WORD_PAYLOAD_MASK: u32 = (1u32 << DENSE_MIXED_WORD_TAG_SHIFT) - 1;
+pub const DENSE_MIXED_PACKED_ABSENT: u32 = 0;
+pub const DENSE_MIXED_PACKED_EMPTY: u32 = 1;
+pub const DENSE_MIXED_PACKED_BOOL: u32 = 2;
+pub const DENSE_MIXED_PACKED_ERROR: u32 = 3;
+pub const DENSE_MIXED_PACKED_TEXT: u32 = 4;
+pub const DENSE_MIXED_PACKED_INLINE_INT: u32 = 5;
+pub const DENSE_MIXED_PACKED_SCALED_100: u32 = 6;
+pub const DENSE_MIXED_PACKED_FLOAT_POOL: u32 = 7;
+
+const DENSE_MIXED_WORD_ABSENT: u32 = 0;
+const DENSE_MIXED_WORD_EMPTY: u32 = DENSE_MIXED_PACKED_EMPTY << DENSE_MIXED_WORD_TAG_SHIFT;
+const I29_MIN: i64 = -(1i64 << 28);
+const I29_MAX: i64 = (1i64 << 28) - 1;
+
+#[inline]
+const fn packed_word_tag(word: u32) -> u32 {
+    word >> DENSE_MIXED_WORD_TAG_SHIFT
+}
+
+#[inline]
+const fn packed_word_payload(word: u32) -> u32 {
+    word & DENSE_MIXED_WORD_PAYLOAD_MASK
+}
+
+#[inline]
+const fn make_packed_word(tag: u32, payload: u32) -> u32 {
+    (tag << DENSE_MIXED_WORD_TAG_SHIFT) | (payload & DENSE_MIXED_WORD_PAYLOAD_MASK)
+}
+
+#[inline]
+const fn pack_i29(val: i32) -> u32 {
+    (val as u32) & DENSE_MIXED_WORD_PAYLOAD_MASK
+}
+
+#[inline]
+const fn unpack_i29(payload: u32) -> i32 {
+    ((payload << 3) as i32) >> 3
+}
+
+#[inline]
+fn try_pack_inline_number(raw_n: f64) -> Option<u32> {
+    let n = if raw_n == 0.0 { 0.0 } else { raw_n };
+    if (I29_MIN as f64..=I29_MAX as f64).contains(&n) {
+        let i = n as i32;
+        if (i as f64).to_bits() == n.to_bits() {
+            return Some(make_packed_word(DENSE_MIXED_PACKED_INLINE_INT, pack_i29(i)));
+        }
+        let scaled = (n * 100.0).round();
+        if (I29_MIN as f64..=I29_MAX as f64).contains(&scaled) {
+            let s = scaled as i32;
+            if (f64::from(s) / 100.0).to_bits() == n.to_bits() {
+                return Some(make_packed_word(DENSE_MIXED_PACKED_SCALED_100, pack_i29(s)));
+            }
+        }
+    }
+    None
+}
+
+#[inline]
+fn try_pack_mixed_value(
+    value: &CellValue,
+    floats: &mut Vec<f64>,
+    reuse_float_slot: Option<usize>,
+) -> Result<u32, ()> {
+    match *value {
+        CellValue::Empty => Ok(DENSE_MIXED_WORD_EMPTY),
+        CellValue::Bool(b) => Ok(make_packed_word(DENSE_MIXED_PACKED_BOOL, u32::from(b))),
+        CellValue::Error(err) => Ok(make_packed_word(
+            DENSE_MIXED_PACKED_ERROR,
+            u32::from(err.code()),
+        )),
+        CellValue::Text(sid) => {
+            if sid.0 > DENSE_MIXED_WORD_PAYLOAD_MASK {
+                return Err(());
+            }
+            Ok(make_packed_word(DENSE_MIXED_PACKED_TEXT, sid.0))
+        }
+        CellValue::Number(raw_n) => {
+            let n = if raw_n == 0.0 { 0.0 } else { raw_n };
+            if let Some(word) = try_pack_inline_number(n) {
+                return Ok(word);
+            }
+            if let Some(slot) = reuse_float_slot {
+                if slot < floats.len() {
+                    floats[slot] = n;
+                    return Ok(make_packed_word(DENSE_MIXED_PACKED_FLOAT_POOL, slot as u32));
+                }
+            }
+            let idx = floats.len();
+            if idx > DENSE_MIXED_WORD_PAYLOAD_MASK as usize {
+                return Err(());
+            }
+            floats.push(n);
+            Ok(make_packed_word(DENSE_MIXED_PACKED_FLOAT_POOL, idx as u32))
+        }
+    }
+}
+
+#[inline]
+fn decode_packed_word(word: u32, floats: &[f64]) -> CellValue {
+    match packed_word_tag(word) {
+        DENSE_MIXED_PACKED_BOOL => CellValue::Bool(packed_word_payload(word) != 0),
+        DENSE_MIXED_PACKED_ERROR => CellValue::Error(
+            CellError::from_code(packed_word_payload(word) as u8).unwrap_or(CellError::Value),
+        ),
+        DENSE_MIXED_PACKED_TEXT => CellValue::Text(StringId(packed_word_payload(word))),
+        DENSE_MIXED_PACKED_INLINE_INT => {
+            CellValue::Number(f64::from(unpack_i29(packed_word_payload(word))))
+        }
+        DENSE_MIXED_PACKED_SCALED_100 => {
+            CellValue::Number(f64::from(unpack_i29(packed_word_payload(word))) / 100.0)
+        }
+        DENSE_MIXED_PACKED_FLOAT_POOL => {
+            let idx = packed_word_payload(word) as usize;
+            CellValue::Number(floats.get(idx).copied().unwrap_or(0.0))
+        }
+        _ => CellValue::Empty,
+    }
+}
+
+/// Contiguous mixed-type row storage (`4 B` tagged `u32` word per slot + compact overflow
+/// `Box<[f64]>` float pool + shared `Arc<[ColId]>` + Boyer-Moore majority [`StyleId`] + sorted
+/// style exceptions + sorted sparse formula slice).
+///
+/// Packs text (`StringId`), booleans, errors, empty cells, 29-bit signed integers
+/// (`-268,435,456..=268,435,455`), and 2-decimal currency values (`±2,684,354.55`) inline at
+/// **4 bytes/slot** (vs `32 B/cell` in `SparseRow` and `9 B/slot` in the legacy tag+u64 layout),
+/// while storing arbitrary non-inline `f64` values out-of-line in `floats`.
+#[derive(Clone, Debug)]
+pub struct DenseMixedRow {
+    start_visual_col: u32,
+    cols_epoch: u64,
+    col_ids: Arc<[ColId]>,
+    col_ids_sorted: bool,
+    contiguous_base: Option<u64>,
+    words: Box<[u32]>,
+    floats: Box<[f64]>,
+    populated_count: u32,
+    default_style: StyleId,
+    other_styles: Box<[(u32, StyleId)]>,
+    formulas: Box<[(u32, FormulaId)]>,
+}
+
+impl PartialEq for DenseMixedRow {
+    fn eq(&self, other: &Self) -> bool {
+        if self.start_visual_col != other.start_visual_col
+            || self.cols_epoch != other.cols_epoch
+            || self.col_ids != other.col_ids
+            || self.populated_count != other.populated_count
+            || self.default_style != other.default_style
+            || self.other_styles != other.other_styles
+            || self.formulas != other.formulas
+            || self.words.len() != other.words.len()
+        {
+            return false;
+        }
+        for i in 0..self.words.len() {
+            let wa = self.words[i];
+            let wb = other.words[i];
+            let ta = packed_word_tag(wa);
+            let tb = packed_word_tag(wb);
+            if (ta == DENSE_MIXED_PACKED_ABSENT) != (tb == DENSE_MIXED_PACKED_ABSENT) {
+                return false;
+            }
+            if wa == wb && ta != DENSE_MIXED_PACKED_FLOAT_POOL {
+                continue;
+            }
+            if decode_packed_word(wa, &self.floats) != decode_packed_word(wb, &other.floats) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+impl DenseMixedRow {
+    #[allow(clippy::too_many_arguments)]
+    fn from_packed_parts(
+        start_visual_col: u32,
+        cols_epoch: u64,
+        col_ids: Arc<[ColId]>,
+        words: Box<[u32]>,
+        floats: Box<[f64]>,
+        default_style: StyleId,
+        other_styles: Box<[(u32, StyleId)]>,
+        formulas: Box<[(u32, FormulaId)]>,
+    ) -> Self {
+        debug_assert_eq!(col_ids.len(), words.len());
+        let col_ids_sorted = col_ids.windows(2).all(|w| w[0] < w[1]);
+        let contiguous_base = DenseNumericRow::detect_contiguous_base(&col_ids);
+        let populated_count = words
+            .iter()
+            .filter(|&&w| packed_word_tag(w) != DENSE_MIXED_PACKED_ABSENT)
+            .count() as u32;
+        Self {
+            start_visual_col,
+            cols_epoch,
+            col_ids,
+            col_ids_sorted,
+            contiguous_base,
+            words,
+            floats,
+            populated_count,
+            default_style,
+            other_styles,
+            formulas,
+        }
+    }
+
+    #[inline]
+    pub fn start_visual_col(&self) -> u32 {
+        self.start_visual_col
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.words.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.populated_count == 0
+    }
+
+    #[inline]
+    pub fn populated_count(&self) -> u32 {
+        self.populated_count
+    }
+
+    #[inline]
+    pub fn col_ids(&self) -> &[ColId] {
+        &self.col_ids
+    }
+
+    /// Packed 32-bit slot words (`3-bit tag | 29-bit payload`).
+    #[inline]
+    pub fn words(&self) -> &[u32] {
+        &self.words
+    }
+
+    /// Overflow `f64` pool referenced by [`DENSE_MIXED_PACKED_FLOAT_POOL`] words.
+    #[inline]
+    pub fn floats(&self) -> &[f64] {
+        &self.floats
+    }
+
+    #[inline]
+    pub fn default_style(&self) -> StyleId {
+        self.default_style
+    }
+
+    #[inline]
+    pub fn other_styles(&self) -> &[(u32, StyleId)] {
+        &self.other_styles
+    }
+
+    #[inline]
+    pub fn formulas(&self) -> &[(u32, FormulaId)] {
+        &self.formulas
+    }
+
+    #[inline]
+    pub fn contiguous_base(&self) -> Option<u64> {
+        self.contiguous_base
+    }
+
+    /// Estimated per-row heap allocation in bytes (excluding the shared `Arc<[ColId]>`).
+    #[inline]
+    pub fn heap_bytes_estimate(&self) -> usize {
+        self.words.len() * std::mem::size_of::<u32>()
+            + self.floats.len() * std::mem::size_of::<f64>()
+            + self.other_styles.len() * std::mem::size_of::<(u32, StyleId)>()
+            + self.formulas.len() * std::mem::size_of::<(u32, FormulaId)>()
+    }
+
+    #[inline]
+    pub fn is_present_at(&self, offset: usize) -> bool {
+        offset < self.words.len()
+            && packed_word_tag(self.words[offset]) != DENSE_MIXED_PACKED_ABSENT
+    }
+
+    #[inline]
+    pub fn value_at(&self, offset: usize) -> CellValue {
+        if offset >= self.words.len() {
+            return CellValue::Empty;
+        }
+        decode_packed_word(self.words[offset], &self.floats)
+    }
+
+    #[inline]
+    fn style_at_present(&self, offset: usize) -> StyleId {
+        if self.other_styles.is_empty() {
+            return self.default_style;
+        }
+        match self
+            .other_styles
+            .binary_search_by_key(&(offset as u32), |&(at, _)| at)
+        {
+            Ok(idx) => self.other_styles[idx].1,
+            Err(_) => self.default_style,
+        }
+    }
+
+    #[inline]
+    pub fn style_at(&self, offset: usize) -> StyleId {
+        if !self.is_present_at(offset) {
+            return StyleId::DEFAULT;
+        }
+        self.style_at_present(offset)
+    }
+
+    #[inline]
+    pub fn formula_at(&self, offset: usize) -> Option<FormulaId> {
+        if self.formulas.is_empty() {
+            return None;
+        }
+        match self
+            .formulas
+            .binary_search_by_key(&(offset as u32), |&(at, _)| at)
+        {
+            Ok(idx) => Some(self.formulas[idx].1),
+            Err(_) => None,
+        }
+    }
+
+    fn set_style_override_at(&mut self, offset: usize, style: StyleId) {
+        let key = offset as u32;
+        if style == self.default_style {
+            self.remove_style_override_at(offset);
+            return;
+        }
+        match self.other_styles.binary_search_by_key(&key, |&(at, _)| at) {
+            Ok(idx) => self.other_styles[idx].1 = style,
+            Err(idx) => {
+                let mut vec = std::mem::take(&mut self.other_styles).into_vec();
+                vec.insert(idx, (key, style));
+                self.other_styles = vec.into_boxed_slice();
+            }
+        }
+    }
+
+    fn remove_style_override_at(&mut self, offset: usize) {
+        if self.other_styles.is_empty() {
+            return;
+        }
+        let key = offset as u32;
+        if let Ok(idx) = self.other_styles.binary_search_by_key(&key, |&(at, _)| at) {
+            let mut vec = std::mem::take(&mut self.other_styles).into_vec();
+            vec.remove(idx);
+            self.other_styles = vec.into_boxed_slice();
+        }
+    }
+
+    fn set_formula_at(&mut self, offset: usize, fid: FormulaId) {
+        assert!(fid.0 != NO_FORMULA_RAW, "FormulaId(u32::MAX) is reserved");
+        let key = offset as u32;
+        match self.formulas.binary_search_by_key(&key, |&(at, _)| at) {
+            Ok(idx) => self.formulas[idx].1 = fid,
+            Err(idx) => {
+                let mut vec = std::mem::take(&mut self.formulas).into_vec();
+                vec.insert(idx, (key, fid));
+                self.formulas = vec.into_boxed_slice();
+            }
+        }
+    }
+
+    fn remove_formula_at(&mut self, offset: usize) -> bool {
+        if self.formulas.is_empty() {
+            return false;
+        }
+        let key = offset as u32;
+        if let Ok(idx) = self.formulas.binary_search_by_key(&key, |&(at, _)| at) {
+            let mut vec = std::mem::take(&mut self.formulas).into_vec();
+            vec.remove(idx);
+            self.formulas = vec.into_boxed_slice();
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    fn cleanup_if_trivially_empty(&mut self, offset: usize) {
+        if packed_word_tag(self.words[offset]) == DENSE_MIXED_PACKED_EMPTY
+            && self.style_at_present(offset).is_default()
+            && self.formula_at(offset).is_none()
+        {
+            self.words[offset] = DENSE_MIXED_WORD_ABSENT;
+            self.populated_count -= 1;
+            self.remove_style_override_at(offset);
+        }
+    }
+
+    /// Rebuilds `self.floats` keeping only slots still referenced by `DENSE_MIXED_PACKED_FLOAT_POOL`
+    /// words and remaps their 29-bit indices, guaranteeing `self.floats.len() <= self.words.len()`.
+    fn compact_floats(&mut self) {
+        let mut compacted = Vec::new();
+        for w in &mut self.words {
+            if packed_word_tag(*w) == DENSE_MIXED_PACKED_FLOAT_POOL {
+                let old_idx = packed_word_payload(*w) as usize;
+                let new_idx = compacted.len() as u32;
+                compacted.push(self.floats[old_idx]);
+                *w = make_packed_word(DENSE_MIXED_PACKED_FLOAT_POOL, new_idx);
+            }
+        }
+        self.floats = compacted.into_boxed_slice();
+    }
+
+    fn write_word_value_in_place(&mut self, off: usize, value: &CellValue) -> Result<(), ()> {
+        let old_word = self.words[off];
+        let reuse_float_slot = (packed_word_tag(old_word) == DENSE_MIXED_PACKED_FLOAT_POOL)
+            .then_some(packed_word_payload(old_word) as usize);
+        match *value {
+            CellValue::Empty => {
+                self.words[off] = DENSE_MIXED_WORD_EMPTY;
+                Ok(())
+            }
+            CellValue::Bool(b) => {
+                self.words[off] = make_packed_word(DENSE_MIXED_PACKED_BOOL, u32::from(b));
+                Ok(())
+            }
+            CellValue::Error(err) => {
+                self.words[off] =
+                    make_packed_word(DENSE_MIXED_PACKED_ERROR, u32::from(err.code()));
+                Ok(())
+            }
+            CellValue::Text(sid) => {
+                if sid.0 > DENSE_MIXED_WORD_PAYLOAD_MASK {
+                    return Err(());
+                }
+                self.words[off] = make_packed_word(DENSE_MIXED_PACKED_TEXT, sid.0);
+                Ok(())
+            }
+            CellValue::Number(raw_n) => {
+                let n = if raw_n == 0.0 { 0.0 } else { raw_n };
+                if let Some(word) = try_pack_inline_number(n) {
+                    self.words[off] = word;
+                    return Ok(());
+                }
+                if let Some(slot) = reuse_float_slot {
+                    if slot < self.floats.len() {
+                        self.floats[slot] = n;
+                        self.words[off] =
+                            make_packed_word(DENSE_MIXED_PACKED_FLOAT_POOL, slot as u32);
+                        return Ok(());
+                    }
+                }
+                if self.floats.len() >= self.words.len() {
+                    self.compact_floats();
+                }
+                let idx = self.floats.len();
+                if idx > DENSE_MIXED_WORD_PAYLOAD_MASK as usize {
+                    return Err(());
+                }
+                let mut vec = std::mem::take(&mut self.floats).into_vec();
+                vec.push(n);
+                self.floats = vec.into_boxed_slice();
+                self.words[off] = make_packed_word(DENSE_MIXED_PACKED_FLOAT_POOL, idx as u32);
+                Ok(())
+            }
+        }
+    }
+
+    #[inline]
+    fn offset_of(&self, col: ColId, cols: &AxisIndex<ColId>) -> Option<usize> {
+        if let Some(base) = self.contiguous_base {
+            let diff = col.0.checked_sub(base)?;
+            let rel = usize::try_from(diff).ok()?;
+            return (rel < self.col_ids.len()).then_some(rel);
+        }
+        if self.cols_epoch == cols.layout_epoch() {
+            let v_col = cols.index_of(col)?;
+            let rel = v_col.checked_sub(self.start_visual_col)? as usize;
+            if rel < self.col_ids.len() && self.col_ids[rel] == col {
+                return Some(rel);
+            }
+            None
+        } else if self.col_ids_sorted {
+            self.col_ids.binary_search(&col).ok()
+        } else {
+            self.col_ids.iter().position(|&c| c == col)
+        }
+    }
+
+    #[inline]
+    fn get_value(&self, col: ColId, cols: &AxisIndex<ColId>) -> CellValue {
+        let Some(off) = self.offset_of(col, cols) else {
+            return CellValue::Empty;
+        };
+        self.value_at(off)
+    }
+
+    #[inline]
+    fn get_formula(&self, col: ColId, cols: &AxisIndex<ColId>) -> Option<FormulaId> {
+        if self.formulas.is_empty() {
+            return None;
+        }
+        let off = self.offset_of(col, cols)?;
+        self.formula_at(off)
+    }
+
+    #[inline]
+    fn get_style(&self, col: ColId, cols: &AxisIndex<ColId>) -> StyleId {
+        let Some(off) = self.offset_of(col, cols) else {
+            return StyleId::DEFAULT;
+        };
+        self.style_at(off)
+    }
+
+    #[inline]
+    fn get_cell_tuple(
+        &self,
+        col: ColId,
+        cols: &AxisIndex<ColId>,
+    ) -> Option<(CellValue, Option<FormulaId>, StyleId)> {
+        let off = self.offset_of(col, cols)?;
+        if !self.is_present_at(off) {
+            return None;
+        }
+        Some((
+            self.value_at(off),
+            self.formula_at(off),
+            self.style_at_present(off),
+        ))
+    }
+
+    fn try_set_value_in_place(
+        &mut self,
+        col: ColId,
+        cols: &AxisIndex<ColId>,
+        value: CellValue,
+    ) -> Result<(), ()> {
+        let Some(off) = self.offset_of(col, cols) else {
+            return if value.is_empty() { Ok(()) } else { Err(()) };
+        };
+        let was_absent = packed_word_tag(self.words[off]) == DENSE_MIXED_PACKED_ABSENT;
+        if value.is_empty() {
+            if was_absent {
+                return Ok(());
+            }
+            self.words[off] = DENSE_MIXED_WORD_EMPTY;
+            self.cleanup_if_trivially_empty(off);
+            return Ok(());
+        }
+        self.write_word_value_in_place(off, &value)?;
+        if was_absent {
+            self.populated_count += 1;
+            if !self.default_style.is_default() {
+                self.set_style_override_at(off, StyleId::DEFAULT);
+            }
+        }
+        Ok(())
+    }
+
+    fn try_set_style_in_place(
+        &mut self,
+        col: ColId,
+        cols: &AxisIndex<ColId>,
+        style: StyleId,
+    ) -> Result<(), ()> {
+        let Some(off) = self.offset_of(col, cols) else {
+            return if style.is_default() { Ok(()) } else { Err(()) };
+        };
+        let was_absent = packed_word_tag(self.words[off]) == DENSE_MIXED_PACKED_ABSENT;
+        if was_absent {
+            if style.is_default() {
+                return Ok(());
+            }
+            self.words[off] = DENSE_MIXED_WORD_EMPTY;
+            self.populated_count += 1;
+            self.set_style_override_at(off, style);
+            return Ok(());
+        }
+        self.set_style_override_at(off, style);
+        self.cleanup_if_trivially_empty(off);
+        Ok(())
+    }
+
+    fn try_set_formula_in_place(
+        &mut self,
+        col: ColId,
+        cols: &AxisIndex<ColId>,
+        formula: Option<FormulaId>,
+    ) -> Result<bool, ()> {
+        let Some(off) = self.offset_of(col, cols) else {
+            return if formula.is_none() {
+                Ok(false)
+            } else {
+                Err(())
+            };
+        };
+        let prev = self.formula_at(off);
+        let cleared_existing = prev.is_some() && prev != formula;
+        let was_absent = packed_word_tag(self.words[off]) == DENSE_MIXED_PACKED_ABSENT;
+        match formula {
+            Some(fid) => {
+                if was_absent {
+                    self.words[off] = DENSE_MIXED_WORD_EMPTY;
+                    self.populated_count += 1;
+                    if !self.default_style.is_default() {
+                        self.set_style_override_at(off, StyleId::DEFAULT);
+                    }
+                }
+                self.set_formula_at(off, fid);
+            }
+            None => {
+                if !was_absent {
+                    self.remove_formula_at(off);
+                    self.cleanup_if_trivially_empty(off);
+                }
+            }
+        }
+        Ok(cleared_existing)
+    }
+
+    fn try_set_cell_in_place(
+        &mut self,
+        col: ColId,
+        cols: &AxisIndex<ColId>,
+        value: CellValue,
+        formula: Option<FormulaId>,
+        style: StyleId,
+    ) -> Result<bool, ()> {
+        let Some(off) = self.offset_of(col, cols) else {
+            return if value.is_empty() && formula.is_none() && style.is_default() {
+                Ok(false)
+            } else {
+                Err(())
+            };
+        };
+        let prev_f = self.formula_at(off);
+        let cleared_existing = prev_f.is_some() && prev_f != formula;
+        let was_absent = packed_word_tag(self.words[off]) == DENSE_MIXED_PACKED_ABSENT;
+        if value.is_empty() && formula.is_none() && style.is_default() {
+            if !was_absent {
+                self.words[off] = DENSE_MIXED_WORD_ABSENT;
+                self.populated_count -= 1;
+                self.remove_style_override_at(off);
+                self.remove_formula_at(off);
+            }
+            return Ok(cleared_existing);
+        }
+        self.write_word_value_in_place(off, &value)?;
+        if was_absent {
+            self.populated_count += 1;
+        }
+        self.set_style_override_at(off, style);
+        match formula {
+            Some(fid) => self.set_formula_at(off, fid),
+            None => {
+                self.remove_formula_at(off);
+            }
+        }
+        Ok(cleared_existing)
+    }
+
+    fn clear_cell_in_place(&mut self, col: ColId, cols: &AxisIndex<ColId>) -> bool {
+        let Some(off) = self.offset_of(col, cols) else {
+            return false;
+        };
+        if packed_word_tag(self.words[off]) == DENSE_MIXED_PACKED_ABSENT {
+            return false;
+        }
+        let had_formula = self.remove_formula_at(off);
+        self.words[off] = DENSE_MIXED_WORD_ABSENT;
+        self.populated_count -= 1;
+        self.remove_style_override_at(off);
+        had_formula
+    }
+
+    fn to_sparse(&self) -> SparseRow {
+        let mut cells = Vec::with_capacity(self.populated_count as usize);
+        for (i, &col_id) in self.col_ids.iter().enumerate() {
+            if self.is_present_at(i) {
+                cells.push((
+                    col_id,
+                    CompactCell::new(
+                        self.value_at(i),
+                        self.formula_at(i),
+                        self.style_at_present(i),
+                    ),
+                ));
+            }
+        }
+        cells.sort_unstable_by_key(|(cid, _)| *cid);
+        SparseRow { cells }
+    }
+}
+
 /// Cache-friendly sorted vector of `(ColId, CompactCell)` for general mixed-type rows.
 #[derive(Clone, PartialEq, Debug, Default)]
 struct SparseRow {
@@ -685,6 +1390,7 @@ enum RowStorage {
     #[default]
     Empty,
     DenseNumeric(DenseNumericRow),
+    DenseMixed(DenseMixedRow),
     Sparse(SparseRow),
 }
 
@@ -694,6 +1400,7 @@ impl RowStorage {
         match self {
             Self::Empty => true,
             Self::DenseNumeric(d) => d.is_empty(),
+            Self::DenseMixed(m) => m.is_empty(),
             Self::Sparse(s) => s.is_empty(),
         }
     }
@@ -785,6 +1492,20 @@ impl<'a> RowView<'a> {
                     has_extra,
                 },
             },
+            Some(RowStorage::DenseMixed(mixed)) => match mixed.get_cell_tuple(col, self.cols) {
+                Some((value, formula, style)) => CellView {
+                    value,
+                    formula,
+                    style,
+                    has_extra,
+                },
+                None => CellView {
+                    value: CellValue::Empty,
+                    formula: None,
+                    style: StyleId::DEFAULT,
+                    has_extra,
+                },
+            },
             Some(RowStorage::Sparse(sparse)) => match sparse.get(col) {
                 Some(c) => CellView {
                     value: c.value.clone(),
@@ -810,6 +1531,7 @@ impl<'a> RowView<'a> {
             Some(RowStorage::DenseNumeric(dense)) => dense
                 .get_number(col, self.cols)
                 .map_or(CellValue::Empty, CellValue::Number),
+            Some(RowStorage::DenseMixed(mixed)) => mixed.get_value(col, self.cols),
             Some(RowStorage::Sparse(sparse)) => sparse
                 .get(col)
                 .map_or(CellValue::Empty, |c| c.value.clone()),
@@ -820,6 +1542,7 @@ impl<'a> RowView<'a> {
     #[inline]
     pub fn get_formula(&self, col: ColId) -> Option<FormulaId> {
         match self.storage {
+            Some(RowStorage::DenseMixed(mixed)) => mixed.get_formula(col, self.cols),
             Some(RowStorage::Sparse(sparse)) => sparse.get(col).and_then(CompactCell::formula),
             _ => None,
         }
@@ -1383,6 +2106,8 @@ impl SheetStore {
         cells: &mut [(u32, CellValue, Option<FormulaId>, StyleId)],
     ) -> Result<(), GridBoundsError> {
         let mut max_col_plus_one: u32 = 0;
+        let mut min_populated_col: u32 = u32::MAX;
+        let mut max_populated_col: u32 = 0;
         let mut strictly_monotonic_cols = true;
         let mut prev_vcol: Option<u32> = None;
         let mut non_empty_count: usize = 0;
@@ -1403,13 +2128,16 @@ impl SheetStore {
             max_col_plus_one = max_col_plus_one.max(*v_col + 1);
             if !value.is_empty() || formula.is_some() || !style.is_default() {
                 non_empty_count += 1;
+                min_populated_col = min_populated_col.min(*v_col);
+                max_populated_col = max_populated_col.max(*v_col);
             }
         }
 
-        let had_formula = matches!(
-            self.row_storage(row),
-            Some(RowStorage::Sparse(sp)) if sp.cells.iter().any(|(_, c)| c.formula().is_some())
-        );
+        let had_formula = match self.row_storage(row) {
+            Some(RowStorage::Sparse(sp)) => sp.cells.iter().any(|(_, c)| c.formula().is_some()),
+            Some(RowStorage::DenseMixed(m)) => !m.formulas.is_empty(),
+            _ => false,
+        };
 
         if cells.is_empty() || (strictly_monotonic_cols && non_empty_count == 0) {
             self.release_row_slot(row);
@@ -1420,6 +2148,134 @@ impl SheetStore {
         }
 
         self.cols.try_ensure_len(max_col_plus_one)?;
+
+        let dense_span = if non_empty_count > 0 && min_populated_col <= max_populated_col {
+            (max_populated_col - min_populated_col + 1) as usize
+        } else {
+            0
+        };
+        let all_packable_strings = cells.iter().all(|(_, value, _, _)| match value {
+            CellValue::Text(sid) => sid.0 <= DENSE_MIXED_WORD_PAYLOAD_MASK,
+            _ => true,
+        });
+        let qualify_dense_mixed = all_packable_strings
+            && non_empty_count >= 4
+            && dense_span > 0
+            && dense_span <= EXCEL_MAX_COLS as usize
+            && non_empty_count.saturating_mul(32) > dense_span.saturating_mul(5).saturating_add(64);
+
+        if qualify_dense_mixed {
+            let start_visual_col = min_populated_col;
+            let col_ids = self.shared_col_span(start_visual_col, dense_span)?;
+            let epoch = self.cols.layout_epoch();
+            let mut words = vec![DENSE_MIXED_WORD_ABSENT; dense_span].into_boxed_slice();
+            let mut floats: Vec<f64> = Vec::new();
+            let mut slot_styles = vec![StyleId::DEFAULT; dense_span];
+            let mut formula_map: Vec<(u32, FormulaId)> = Vec::new();
+            let mut has_duplicate_formula_cols = false;
+
+            for (v_col, value, formula, style) in cells.iter_mut() {
+                if *v_col < start_visual_col {
+                    continue;
+                }
+                let off = (*v_col - start_visual_col) as usize;
+                if off >= dense_span {
+                    continue;
+                }
+                let norm_val = std::mem::take(value).normalized();
+                if norm_val.is_empty() && formula.is_none() && style.is_default() {
+                    if packed_word_tag(words[off]) != DENSE_MIXED_PACKED_ABSENT {
+                        words[off] = DENSE_MIXED_WORD_ABSENT;
+                        slot_styles[off] = StyleId::DEFAULT;
+                        if !formula_map.is_empty() {
+                            has_duplicate_formula_cols = true;
+                            formula_map.retain(|&(at, _)| at != off as u32);
+                        }
+                    }
+                    continue;
+                }
+                let prev_word = words[off];
+                let prev_present = packed_word_tag(prev_word) != DENSE_MIXED_PACKED_ABSENT;
+                let reuse_slot = (packed_word_tag(prev_word) == DENSE_MIXED_PACKED_FLOAT_POOL)
+                    .then_some(packed_word_payload(prev_word) as usize);
+                let packed = try_pack_mixed_value(&norm_val, &mut floats, reuse_slot)
+                    .expect("all_packable_strings verified and row width <= EXCEL_MAX_COLS");
+                words[off] = packed;
+                slot_styles[off] = *style;
+                if let Some(fid) = *formula {
+                    assert!(fid.0 != NO_FORMULA_RAW, "FormulaId(u32::MAX) is reserved");
+                    if prev_present && !formula_map.is_empty() {
+                        has_duplicate_formula_cols = true;
+                        formula_map.retain(|&(at, _)| at != off as u32);
+                    }
+                    formula_map.push((off as u32, fid));
+                } else if prev_present && !formula_map.is_empty() {
+                    has_duplicate_formula_cols = true;
+                    formula_map.retain(|&(at, _)| at != off as u32);
+                }
+            }
+
+            let populated = words
+                .iter()
+                .filter(|&&w| packed_word_tag(w) != DENSE_MIXED_PACKED_ABSENT)
+                .count();
+            if floats.len() > words.len() {
+                let mut compacted = Vec::with_capacity(words.len());
+                for w in &mut words {
+                    if packed_word_tag(*w) == DENSE_MIXED_PACKED_FLOAT_POOL {
+                        let old_idx = packed_word_payload(*w) as usize;
+                        let new_idx = compacted.len() as u32;
+                        compacted.push(floats[old_idx]);
+                        *w = make_packed_word(DENSE_MIXED_PACKED_FLOAT_POOL, new_idx);
+                    }
+                }
+                floats = compacted;
+            }
+            if had_formula {
+                self.formula_clear_epoch = self.formula_clear_epoch.wrapping_add(1);
+            }
+            if populated == 0 {
+                self.release_row_slot(row);
+                return Ok(());
+            }
+
+            let default_style = boyer_moore_majority_style(words.iter().enumerate().filter_map(
+                |(i, &w)| {
+                    (packed_word_tag(w) != DENSE_MIXED_PACKED_ABSENT).then_some(slot_styles[i])
+                },
+            ));
+            let other_styles: Box<[(u32, StyleId)]> = words
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &w)| {
+                    if packed_word_tag(w) != DENSE_MIXED_PACKED_ABSENT
+                        && slot_styles[i] != default_style
+                    {
+                        Some((i as u32, slot_styles[i]))
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice();
+
+            if !strictly_monotonic_cols || has_duplicate_formula_cols {
+                formula_map.sort_unstable_by_key(|&(at, _)| at);
+            }
+            let formulas = formula_map.into_boxed_slice();
+            let mixed = DenseMixedRow::from_packed_parts(
+                start_visual_col,
+                epoch,
+                col_ids,
+                words,
+                floats.into_boxed_slice(),
+                default_style,
+                other_styles,
+                formulas,
+            );
+            self.write_row_storage(row, RowStorage::DenseMixed(mixed));
+            return Ok(());
+        }
 
         let mut sparse_cells: Vec<(ColId, CompactCell)> = Vec::with_capacity(if strictly_monotonic_cols {
             non_empty_count
@@ -1496,6 +2352,403 @@ impl SheetStore {
         }
     }
 
+    /// Returns `true` if `row` is currently stored using the [`DenseMixedRow`] representation.
+    #[inline]
+    pub fn is_row_dense_mixed(&self, row: RowId) -> bool {
+        matches!(self.row_storage(row), Some(RowStorage::DenseMixed(_)))
+    }
+
+    /// Direct zero-copy access to `row`'s [`DenseMixedRow`] if stored in dense mixed mode.
+    #[inline]
+    pub fn dense_mixed_row(&self, row: RowId) -> Option<&DenseMixedRow> {
+        match self.row_storage(row) {
+            Some(RowStorage::DenseMixed(m)) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// Direct zero-copy access to `row`'s sparse `(ColId, CompactCell)` slice if stored sparsely.
+    #[inline]
+    pub fn sparse_row_cells(&self, row: RowId) -> Option<&[(ColId, CompactCell)]> {
+        match self.row_storage(row) {
+            Some(RowStorage::Sparse(s)) => Some(&s.cells),
+            _ => None,
+        }
+    }
+
+    /// Iterates over all [`RowId`]s that currently hold cell storage (in arbitrary order).
+    #[inline]
+    pub fn iter_stored_row_ids(&self) -> impl Iterator<Item = RowId> + '_ {
+        self.row_slots.keys().copied()
+    }
+
+    /// Number of rows currently holding cell storage.
+    #[inline]
+    pub fn stored_row_count(&self) -> usize {
+        self.row_slots.len()
+    }
+
+    /// Direct raw-slice loader for [`DenseNumericRow`] (used by fast binary codecs such as `RSWB`).
+    ///
+    /// Defensively normalizes `-0.0 -> 0.0`, converts any non-finite (`NaN`/`±Inf`) valid numbers
+    /// to `#NUM!` via sparse fallback, and sanitizes `other_styles` offsets to stay in-bounds and
+    /// strictly sorted so `binary_search` invariants always hold.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_bulk_load_row_numeric_raw(
+        &mut self,
+        row: RowId,
+        start_visual_col: u32,
+        mut values: Vec<f64>,
+        valid_bits: Vec<u64>,
+        default_style: StyleId,
+        other_styles: Box<[(u32, StyleId)]>,
+    ) -> Result<(), GridBoundsError> {
+        let len = values.len();
+        if len == 0 {
+            self.release_row_slot(row);
+            return Ok(());
+        }
+        let col_ids = self.shared_col_span(start_visual_col, len)?;
+        let epoch = self.cols.layout_epoch();
+        let col_ids_sorted = col_ids.windows(2).all(|w| w[0] < w[1]);
+        let contiguous_base = DenseNumericRow::detect_contiguous_base(&col_ids);
+        let expected_words = len.div_ceil(64);
+        let mut bits = valid_bits;
+        bits.resize(expected_words, 0);
+        let rem = len % 64;
+        if rem != 0 {
+            if let Some(last) = bits.last_mut() {
+                *last &= (1u64 << rem) - 1;
+            }
+        }
+
+        // Sanitize other_styles: keep in-bounds valid offsets, strictly ascending.
+        let other_styles_ok = other_styles.iter().enumerate().all(|(idx, &(off, _))| {
+            let o = off as usize;
+            o < len
+                && (bits[o / 64] & (1u64 << (o % 64))) != 0
+                && (idx == 0 || other_styles[idx - 1].0 < off)
+        });
+        let clean_other_styles = if other_styles_ok {
+            other_styles
+        } else {
+            let mut v: Vec<(u32, StyleId)> = other_styles
+                .into_vec()
+                .into_iter()
+                .filter(|&(off, _)| {
+                    let o = off as usize;
+                    o < len && (bits[o / 64] & (1u64 << (o % 64))) != 0
+                })
+                .collect();
+            v.sort_by_key(|&(off, _)| off);
+            v.dedup_by(|a, b| {
+                if a.0 == b.0 {
+                    b.1 = a.1;
+                    true
+                } else {
+                    false
+                }
+            });
+            v.into_boxed_slice()
+        };
+
+        let mut any_non_finite = false;
+        for (i, val) in values.iter_mut().enumerate() {
+            if (bits[i / 64] & (1u64 << (i % 64))) != 0 {
+                if !val.is_finite() {
+                    any_non_finite = true;
+                } else if *val == 0.0 {
+                    *val = 0.0;
+                }
+            } else {
+                *val = 0.0;
+            }
+        }
+
+        let valid_count: u32 = bits.iter().map(|w| w.count_ones()).sum();
+        if valid_count == 0 {
+            self.release_row_slot(row);
+            return Ok(());
+        }
+        if any_non_finite {
+            let mut cells = Vec::with_capacity(valid_count as usize);
+            for (i, (&cid, &v)) in col_ids.iter().zip(values.iter()).enumerate() {
+                if (bits[i / 64] & (1u64 << (i % 64))) != 0 {
+                    let st = clean_other_styles
+                        .binary_search_by_key(&(i as u32), |&(at, _)| at)
+                        .map_or(default_style, |idx| clean_other_styles[idx].1);
+                    cells.push((cid, CompactCell::new(CellValue::from_f64(v), None, st)));
+                }
+            }
+            cells.sort_unstable_by_key(|(cid, _)| *cid);
+            self.write_row_storage(row, RowStorage::Sparse(SparseRow { cells }));
+            return Ok(());
+        }
+
+        let dense = DenseNumericRow {
+            start_visual_col,
+            cols_epoch: epoch,
+            col_ids,
+            col_ids_sorted,
+            contiguous_base,
+            values,
+            valid_bits: bits,
+            valid_count,
+            default_style,
+            other_styles: clean_other_styles,
+        };
+        self.write_row_storage(row, RowStorage::DenseNumeric(dense));
+        Ok(())
+    }
+
+    /// Direct packed 32-bit word loader for [`DenseMixedRow`] (zero-repack fast path for `RSWB`).
+    ///
+    /// Defensively sanitizes packed word tags (`0..=7`), bounds-checks [`DENSE_MIXED_PACKED_FLOAT_POOL`]
+    /// indices, converts non-finite `floats` (`NaN`/`±Inf`) to `#NUM!` and `-0.0` to `0.0`, rejects
+    /// reserved `FormulaId(u32::MAX)`, and guarantees `other_styles` and `formulas` are in-bounds
+    /// and strictly ascending by offset.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_bulk_load_row_mixed_packed(
+        &mut self,
+        row: RowId,
+        start_visual_col: u32,
+        mut words: Box<[u32]>,
+        mut floats: Box<[f64]>,
+        default_style: StyleId,
+        other_styles: Box<[(u32, StyleId)]>,
+        formulas: Box<[(u32, FormulaId)]>,
+    ) -> Result<(), GridBoundsError> {
+        let len = words.len();
+        if len == 0 {
+            self.release_row_slot(row);
+            return Ok(());
+        }
+        let col_ids = self.shared_col_span(start_visual_col, len)?;
+        let epoch = self.cols.layout_epoch();
+
+        for f in floats.iter_mut() {
+            if *f == 0.0 {
+                *f = 0.0;
+            }
+        }
+
+        for word in words.iter_mut() {
+            let tag = packed_word_tag(*word);
+            let payload = packed_word_payload(*word);
+            match tag {
+                DENSE_MIXED_PACKED_ABSENT => *word = DENSE_MIXED_WORD_ABSENT,
+                DENSE_MIXED_PACKED_EMPTY => *word = DENSE_MIXED_WORD_EMPTY,
+                DENSE_MIXED_PACKED_BOOL => {
+                    *word = make_packed_word(DENSE_MIXED_PACKED_BOOL, u32::from(payload != 0));
+                }
+                DENSE_MIXED_PACKED_ERROR => {
+                    let valid = CellError::from_code(payload as u8).unwrap_or(CellError::Value);
+                    *word = make_packed_word(DENSE_MIXED_PACKED_ERROR, u32::from(valid.code()));
+                }
+                DENSE_MIXED_PACKED_TEXT
+                | DENSE_MIXED_PACKED_INLINE_INT
+                | DENSE_MIXED_PACKED_SCALED_100 => {}
+                DENSE_MIXED_PACKED_FLOAT_POOL => {
+                    let idx = payload as usize;
+                    match floats.get(idx).copied() {
+                        Some(n) if n.is_finite() => {}
+                        _ => {
+                            *word = make_packed_word(
+                                DENSE_MIXED_PACKED_ERROR,
+                                u32::from(CellError::Num.code()),
+                            );
+                        }
+                    }
+                }
+                _ => *word = DENSE_MIXED_WORD_ABSENT,
+            }
+        }
+
+        let styles_ok = other_styles.iter().enumerate().all(|(idx, &(off, _))| {
+            let o = off as usize;
+            o < len
+                && packed_word_tag(words[o]) != DENSE_MIXED_PACKED_ABSENT
+                && (idx == 0 || other_styles[idx - 1].0 < off)
+        });
+        let clean_styles = if styles_ok {
+            other_styles
+        } else {
+            let mut v: Vec<(u32, StyleId)> = other_styles
+                .into_vec()
+                .into_iter()
+                .filter(|&(off, _)| {
+                    let o = off as usize;
+                    o < len && packed_word_tag(words[o]) != DENSE_MIXED_PACKED_ABSENT
+                })
+                .collect();
+            v.sort_by_key(|&(off, _)| off);
+            v.dedup_by(|a, b| {
+                if a.0 == b.0 {
+                    b.1 = a.1;
+                    true
+                } else {
+                    false
+                }
+            });
+            v.into_boxed_slice()
+        };
+
+        let formulas_ok = formulas.iter().enumerate().all(|(idx, &(off, fid))| {
+            let o = off as usize;
+            o < len
+                && packed_word_tag(words[o]) != DENSE_MIXED_PACKED_ABSENT
+                && fid.0 != NO_FORMULA_RAW
+                && (idx == 0 || formulas[idx - 1].0 < off)
+        });
+        let clean_formulas = if formulas_ok {
+            formulas
+        } else {
+            let mut v: Vec<(u32, FormulaId)> = formulas
+                .into_vec()
+                .into_iter()
+                .filter(|&(off, fid)| {
+                    let o = off as usize;
+                    o < len
+                        && packed_word_tag(words[o]) != DENSE_MIXED_PACKED_ABSENT
+                        && fid.0 != NO_FORMULA_RAW
+                })
+                .collect();
+            v.sort_by_key(|&(off, _)| off);
+            v.dedup_by(|a, b| {
+                if a.0 == b.0 {
+                    b.1 = a.1;
+                    true
+                } else {
+                    false
+                }
+            });
+            v.into_boxed_slice()
+        };
+
+        let mixed = DenseMixedRow::from_packed_parts(
+            start_visual_col,
+            epoch,
+            col_ids,
+            words,
+            floats,
+            default_style,
+            clean_styles,
+            clean_formulas,
+        );
+        self.write_row_storage(row, RowStorage::DenseMixed(mixed));
+        Ok(())
+    }
+
+    /// Direct raw-slice loader for [`DenseMixedRow`] (accepting legacy `u8` tags + `u64` payloads
+    /// and packing them into the 4 B/slot representation).
+    ///
+    /// Defensively sanitizes slot tags (`0..=5`), normalizes `NaN`/`±Inf` -> `#NUM!` and
+    /// `-0.0` -> `0.0`, rejects reserved `FormulaId(u32::MAX)`, and guarantees `other_styles` and
+    /// `formulas` are in-bounds and strictly ascending by offset.
+    #[allow(clippy::too_many_arguments, clippy::boxed_local)]
+    pub fn try_bulk_load_row_mixed_raw(
+        &mut self,
+        row: RowId,
+        start_visual_col: u32,
+        tags: Box<[u8]>,
+        payloads: Box<[u64]>,
+        default_style: StyleId,
+        other_styles: Box<[(u32, StyleId)]>,
+        formulas: Box<[(u32, FormulaId)]>,
+    ) -> Result<(), GridBoundsError> {
+        let len = tags.len();
+        if len == 0 || len != payloads.len() {
+            self.release_row_slot(row);
+            return Ok(());
+        }
+        let mut words = Vec::with_capacity(len);
+        let mut floats = Vec::new();
+        for i in 0..len {
+            let word = match tags[i] {
+                DENSE_MIXED_TAG_ABSENT => DENSE_MIXED_WORD_ABSENT,
+                DENSE_MIXED_TAG_EMPTY => DENSE_MIXED_WORD_EMPTY,
+                DENSE_MIXED_TAG_NUMBER => {
+                    let n = f64::from_bits(payloads[i]);
+                    if !n.is_finite() {
+                        make_packed_word(
+                            DENSE_MIXED_PACKED_ERROR,
+                            u32::from(CellError::Num.code()),
+                        )
+                    } else {
+                        try_pack_mixed_value(&CellValue::Number(n), &mut floats, None)
+                            .unwrap_or_else(|()| {
+                                make_packed_word(
+                                    DENSE_MIXED_PACKED_ERROR,
+                                    u32::from(CellError::Num.code()),
+                                )
+                            })
+                    }
+                }
+                DENSE_MIXED_TAG_BOOL => {
+                    make_packed_word(DENSE_MIXED_PACKED_BOOL, u32::from(payloads[i] != 0))
+                }
+                DENSE_MIXED_TAG_TEXT => {
+                    let sid = payloads[i] as u32;
+                    if sid > DENSE_MIXED_WORD_PAYLOAD_MASK {
+                        // Overflow beyond 29-bit StringId: fall back to sparse storage cleanly.
+                        let col_ids = self.shared_col_span(start_visual_col, len)?;
+                        let mut cells = Vec::new();
+                        for (j, &cid) in col_ids.iter().enumerate() {
+                            if tags[j] == DENSE_MIXED_TAG_ABSENT {
+                                continue;
+                            }
+                            let val = match tags[j] {
+                                DENSE_MIXED_TAG_EMPTY => CellValue::Empty,
+                                DENSE_MIXED_TAG_NUMBER => {
+                                    CellValue::from_f64(f64::from_bits(payloads[j]))
+                                }
+                                DENSE_MIXED_TAG_BOOL => CellValue::Bool(payloads[j] != 0),
+                                DENSE_MIXED_TAG_TEXT => {
+                                    CellValue::Text(StringId(payloads[j] as u32))
+                                }
+                                DENSE_MIXED_TAG_ERROR => CellValue::Error(
+                                    CellError::from_code(payloads[j] as u8)
+                                        .unwrap_or(CellError::Value),
+                                ),
+                                _ => continue,
+                            };
+                            let st = other_styles
+                                .binary_search_by_key(&(j as u32), |&(at, _)| at)
+                                .map_or(default_style, |idx| other_styles[idx].1);
+                            let fid = formulas
+                                .binary_search_by_key(&(j as u32), |&(at, _)| at)
+                                .ok()
+                                .map(|idx| formulas[idx].1)
+                                .filter(|f| f.0 != NO_FORMULA_RAW);
+                            cells.push((cid, CompactCell::new(val, fid, st)));
+                        }
+                        cells.sort_unstable_by_key(|(cid, _)| *cid);
+                        self.write_row_storage(row, RowStorage::Sparse(SparseRow { cells }));
+                        return Ok(());
+                    }
+                    make_packed_word(DENSE_MIXED_PACKED_TEXT, sid)
+                }
+                DENSE_MIXED_TAG_ERROR => {
+                    let valid =
+                        CellError::from_code(payloads[i] as u8).unwrap_or(CellError::Value);
+                    make_packed_word(DENSE_MIXED_PACKED_ERROR, u32::from(valid.code()))
+                }
+                _ => DENSE_MIXED_WORD_ABSENT,
+            };
+            words.push(word);
+        }
+
+        self.try_bulk_load_row_mixed_packed(
+            row,
+            start_visual_col,
+            words.into_boxed_slice(),
+            floats.into_boxed_slice(),
+            default_style,
+            other_styles,
+            formulas,
+        )
+    }
+
     /// Number of allocated 64-row chunks currently active in memory.
     pub fn allocated_chunk_count(&self) -> usize {
         self.chunks.iter().filter(|c| c.is_some()).count()
@@ -1508,6 +2761,7 @@ impl SheetStore {
             Some(RowStorage::DenseNumeric(dense)) => dense
                 .get_number(col, &self.cols)
                 .map_or(CellValue::Empty, CellValue::Number),
+            Some(RowStorage::DenseMixed(mixed)) => mixed.get_value(col, &self.cols),
             Some(RowStorage::Sparse(sparse)) => sparse
                 .get(col)
                 .map_or(CellValue::Empty, |c| c.value.clone()),
@@ -1526,6 +2780,7 @@ impl SheetStore {
     /// Reads the optional [`FormulaId`] attached to `(row, col)`.
     pub fn get_formula(&self, row: RowId, col: ColId) -> Option<FormulaId> {
         match self.row_storage(row) {
+            Some(RowStorage::DenseMixed(mixed)) => mixed.get_formula(col, &self.cols),
             Some(RowStorage::Sparse(sparse)) => sparse.get(col).and_then(CompactCell::formula),
             _ => None,
         }
@@ -1535,6 +2790,7 @@ impl SheetStore {
     pub fn get_style(&self, row: RowId, col: ColId) -> StyleId {
         match self.row_storage(row) {
             Some(RowStorage::DenseNumeric(dense)) => dense.get_style(col, &self.cols),
+            Some(RowStorage::DenseMixed(mixed)) => mixed.get_style(col, &self.cols),
             Some(RowStorage::Sparse(sparse)) => {
                 sparse.get(col).map_or(StyleId::DEFAULT, |c| c.style)
             }
@@ -1589,6 +2845,20 @@ impl SheetStore {
                     },
                 }
             }
+            Some(RowStorage::DenseMixed(mixed)) => match mixed.get_cell_tuple(col, &self.cols) {
+                Some((value, formula, style)) => CellView {
+                    value,
+                    formula,
+                    style,
+                    has_extra,
+                },
+                None => CellView {
+                    value: CellValue::Empty,
+                    formula: None,
+                    style: StyleId::DEFAULT,
+                    has_extra,
+                },
+            },
             Some(RowStorage::Sparse(sparse)) => match sparse.get(col) {
                 Some(c) => CellView {
                     value: c.value.clone(),
@@ -1626,6 +2896,7 @@ impl SheetStore {
 
         let promoted = match &chunk.rows[in_chunk] {
             RowStorage::DenseNumeric(dense) => Some(dense.to_sparse()),
+            RowStorage::DenseMixed(mixed) => Some(mixed.to_sparse()),
             _ => None,
         };
         if let Some(sparse) = promoted {
@@ -1665,8 +2936,8 @@ impl SheetStore {
             let chunk_idx = slot as usize / CHUNK_ROWS;
             let in_chunk = slot as usize % CHUNK_ROWS;
             if let Some(Some(chunk)) = self.chunks.get_mut(chunk_idx) {
-                if let RowStorage::DenseNumeric(ref mut dense) = chunk.rows[in_chunk] {
-                    match &value {
+                match &mut chunk.rows[in_chunk] {
+                    RowStorage::DenseNumeric(dense) => match &value {
                         CellValue::Empty => {
                             if dense.try_set_value_in_place(col, &self.cols, None).is_ok() {
                                 if dense.is_empty() {
@@ -1683,7 +2954,19 @@ impl SheetStore {
                             return;
                         }
                         _ => {}
+                    },
+                    RowStorage::DenseMixed(mixed) => {
+                        if mixed
+                            .try_set_value_in_place(col, &self.cols, value.clone())
+                            .is_ok()
+                        {
+                            if mixed.is_empty() {
+                                self.release_row_slot(row);
+                            }
+                            return;
+                        }
                     }
+                    _ => {}
                 }
             }
         }
@@ -1723,7 +3006,31 @@ impl SheetStore {
 
     /// Sets or clears the [`FormulaId`] of `(row, col)`.
     pub fn set_formula(&mut self, row: RowId, col: ColId, formula: Option<FormulaId>) {
-        if formula.is_none() && !matches!(self.row_storage(row), Some(RowStorage::Sparse(_))) {
+        if let Some(&slot) = self.row_slots.get(&row) {
+            let chunk_idx = slot as usize / CHUNK_ROWS;
+            let in_chunk = slot as usize % CHUNK_ROWS;
+            if let Some(Some(chunk)) = self.chunks.get_mut(chunk_idx) {
+                if let RowStorage::DenseMixed(ref mut mixed) = chunk.rows[in_chunk] {
+                    if let Ok(cleared_existing) =
+                        mixed.try_set_formula_in_place(col, &self.cols, formula)
+                    {
+                        if mixed.is_empty() {
+                            self.release_row_slot(row);
+                        }
+                        if cleared_existing {
+                            self.formula_clear_epoch = self.formula_clear_epoch.wrapping_add(1);
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+        if formula.is_none()
+            && !matches!(
+                self.row_storage(row),
+                Some(RowStorage::Sparse(_) | RowStorage::DenseMixed(_))
+            )
+        {
             return;
         }
         let mut cleared_existing = false;
@@ -1746,10 +3053,21 @@ impl SheetStore {
             let chunk_idx = slot as usize / CHUNK_ROWS;
             let in_chunk = slot as usize % CHUNK_ROWS;
             if let Some(Some(chunk)) = self.chunks.get_mut(chunk_idx) {
-                if let RowStorage::DenseNumeric(ref mut dense) = chunk.rows[in_chunk] {
-                    if dense.try_set_style_in_place(col, &self.cols, style).is_ok() {
-                        return;
+                match &mut chunk.rows[in_chunk] {
+                    RowStorage::DenseNumeric(dense) => {
+                        if dense.try_set_style_in_place(col, &self.cols, style).is_ok() {
+                            return;
+                        }
                     }
+                    RowStorage::DenseMixed(mixed) => {
+                        if mixed.try_set_style_in_place(col, &self.cols, style).is_ok() {
+                            if mixed.is_empty() {
+                                self.release_row_slot(row);
+                            }
+                            return;
+                        }
+                    }
+                    _ => {}
                 }
             }
         } else if style.is_default() {
@@ -1772,35 +3090,52 @@ impl SheetStore {
         style: StyleId,
     ) {
         let value = value.normalized();
-        if formula.is_none() {
-            if let Some(&slot) = self.row_slots.get(&row) {
-                let chunk_idx = slot as usize / CHUNK_ROWS;
-                let in_chunk = slot as usize % CHUNK_ROWS;
-                if let Some(Some(chunk)) = self.chunks.get_mut(chunk_idx) {
-                    if let RowStorage::DenseNumeric(ref mut dense) = chunk.rows[in_chunk] {
-                        match &value {
-                            CellValue::Empty if style.is_default() => {
-                                dense.clear_cell_in_place(col, &self.cols);
-                                if dense.is_empty() {
-                                    self.release_row_slot(row);
-                                }
-                                return;
+        if let Some(&slot) = self.row_slots.get(&row) {
+            let chunk_idx = slot as usize / CHUNK_ROWS;
+            let in_chunk = slot as usize % CHUNK_ROWS;
+            if let Some(Some(chunk)) = self.chunks.get_mut(chunk_idx) {
+                match &mut chunk.rows[in_chunk] {
+                    RowStorage::DenseNumeric(dense) if formula.is_none() => match &value {
+                        CellValue::Empty if style.is_default() => {
+                            dense.clear_cell_in_place(col, &self.cols);
+                            if dense.is_empty() {
+                                self.release_row_slot(row);
                             }
-                            CellValue::Number(n)
-                                if dense
-                                    .try_set_number_and_style_in_place(col, &self.cols, *n, style)
-                                    .is_ok() =>
-                            {
-                                return;
+                            return;
+                        }
+                        CellValue::Number(n)
+                            if dense
+                                .try_set_number_and_style_in_place(col, &self.cols, *n, style)
+                                .is_ok() =>
+                        {
+                            return;
+                        }
+                        _ => {}
+                    },
+                    RowStorage::DenseMixed(mixed) => {
+                        if let Ok(cleared_existing) = mixed.try_set_cell_in_place(
+                            col,
+                            &self.cols,
+                            value.clone(),
+                            formula,
+                            style,
+                        ) {
+                            if mixed.is_empty() {
+                                self.release_row_slot(row);
                             }
-                            _ => {}
+                            if cleared_existing {
+                                self.formula_clear_epoch =
+                                    self.formula_clear_epoch.wrapping_add(1);
+                            }
+                            return;
                         }
                     }
+                    _ => {}
                 }
-            } else if style.is_default() {
-                self.set_value(row, col, value);
-                return;
             }
+        } else if formula.is_none() && style.is_default() {
+            self.set_value(row, col, value);
+            return;
         }
         if value.is_empty() && formula.is_none() && style.is_default() {
             let mut cleared_existing = false;
@@ -1875,12 +3210,25 @@ impl SheetStore {
             let chunk_idx = slot as usize / CHUNK_ROWS;
             let in_chunk = slot as usize % CHUNK_ROWS;
             if let Some(Some(chunk)) = self.chunks.get_mut(chunk_idx) {
-                if let RowStorage::DenseNumeric(ref mut dense) = chunk.rows[in_chunk] {
-                    dense.clear_cell_in_place(col, &self.cols);
-                    if dense.is_empty() {
-                        self.release_row_slot(row);
+                match &mut chunk.rows[in_chunk] {
+                    RowStorage::DenseNumeric(dense) => {
+                        dense.clear_cell_in_place(col, &self.cols);
+                        if dense.is_empty() {
+                            self.release_row_slot(row);
+                        }
+                        return;
                     }
-                    return;
+                    RowStorage::DenseMixed(mixed) => {
+                        let had_formula = mixed.clear_cell_in_place(col, &self.cols);
+                        if mixed.is_empty() {
+                            self.release_row_slot(row);
+                        }
+                        if had_formula {
+                            self.formula_clear_epoch = self.formula_clear_epoch.wrapping_add(1);
+                        }
+                        return;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1900,10 +3248,11 @@ impl SheetStore {
 
     /// Clears all cell data and attachments stored on `row` in `O(extras_on_row)`.
     pub fn clear_row_data(&mut self, row: RowId) {
-        let had_formula = matches!(
-            self.row_storage(row),
-            Some(RowStorage::Sparse(sp)) if sp.cells.iter().any(|(_, c)| c.formula().is_some())
-        );
+        let had_formula = match self.row_storage(row) {
+            Some(RowStorage::Sparse(sp)) => sp.cells.iter().any(|(_, c)| c.formula().is_some()),
+            Some(RowStorage::DenseMixed(m)) => !m.formulas.is_empty(),
+            _ => false,
+        };
         self.release_row_slot(row);
         if had_formula {
             self.formula_clear_epoch = self.formula_clear_epoch.wrapping_add(1);
@@ -2007,6 +3356,20 @@ impl SheetStore {
             return None;
         }
         self.extras.get(&(row, col))
+    }
+
+    /// Iterates over all `(RowId, ColId, &CellExtra)` entries stored on this sheet.
+    #[inline]
+    pub fn iter_extras(&self) -> impl Iterator<Item = (RowId, ColId, &CellExtra)> {
+        self.extras
+            .iter()
+            .map(|(&(row, col), extra)| (row, col, extra))
+    }
+
+    /// Number of cells currently carrying a [`CellExtra`] attachment.
+    #[inline]
+    pub fn extras_count(&self) -> usize {
+        self.extras.len()
     }
 
     /// Validates whether `region` can be added without missing anchors, 1x1 degeneracy, or overlapping an existing merge.
@@ -2861,6 +4224,100 @@ impl SheetStore {
                     }
                 }
             }
+            Some(RowStorage::DenseMixed(mixed)) => {
+                if !row_has_extras && mixed.cols_epoch == self.cols.layout_epoch() {
+                    let d_start = mixed.start_visual_col;
+                    let d_end_excl = d_start.saturating_add(mixed.len() as u32);
+                    let ov_start = c_start.max(d_start);
+                    let ov_end_excl = c_end.saturating_add(1).min(d_end_excl);
+                    if ov_start >= ov_end_excl {
+                        return;
+                    }
+                    for v_col in ov_start..ov_end_excl {
+                        let off = (v_col - d_start) as usize;
+                        if mixed.is_present_at(off) {
+                            let cid = mixed.col_ids[off];
+                            f(
+                                v_row,
+                                v_col,
+                                rid,
+                                cid,
+                                CellView {
+                                    value: mixed.value_at(off),
+                                    formula: mixed.formula_at(off),
+                                    style: mixed.style_at_present(off),
+                                    has_extra: false,
+                                },
+                            );
+                        }
+                    }
+                    return;
+                }
+
+                if !row_has_extras && mixed.len() <= 32 && col_span > mixed.len().saturating_mul(4)
+                {
+                    let mut hits = [(0u32, 0usize); 32];
+                    let mut hlen = 0usize;
+                    for (off, &cid) in mixed.col_ids.iter().enumerate() {
+                        if mixed.is_present_at(off) {
+                            if let Some(vc) = self.cols.index_of(cid) {
+                                if vc >= c_start && vc <= c_end {
+                                    hits[hlen] = (vc, off);
+                                    hlen += 1;
+                                }
+                            }
+                        }
+                    }
+                    hits[..hlen].sort_unstable_by_key(|&(vc, _)| vc);
+                    for &(vc, off) in &hits[..hlen] {
+                        f(
+                            v_row,
+                            vc,
+                            rid,
+                            mixed.col_ids[off],
+                            CellView {
+                                value: mixed.value_at(off),
+                                formula: mixed.formula_at(off),
+                                style: mixed.style_at_present(off),
+                                has_extra: false,
+                            },
+                        );
+                    }
+                    return;
+                }
+
+                for v_col in c_start..=c_end {
+                    let cid = col_slice[v_col as usize];
+                    let has_extra = row_has_extras && self.extras.contains_key(&(rid, cid));
+                    if let Some((value, formula, style)) = mixed.get_cell_tuple(cid, &self.cols) {
+                        f(
+                            v_row,
+                            v_col,
+                            rid,
+                            cid,
+                            CellView {
+                                value,
+                                formula,
+                                style,
+                                has_extra,
+                            },
+                        );
+                    } else if has_extra {
+                        f(
+                            v_row,
+                            v_col,
+                            rid,
+                            cid,
+                            CellView {
+                                value: CellValue::Empty,
+                                formula: None,
+                                style: StyleId::DEFAULT,
+                                has_extra: true,
+                            },
+                        );
+                    }
+                }
+            }
             Some(RowStorage::Sparse(sparse)) => {
                 if !row_has_extras
                     && sparse.cells.len() <= 32
@@ -2958,6 +4415,25 @@ impl SheetStore {
                     }
                 }
             }
+            Some(RowStorage::DenseMixed(mixed)) => {
+                for (i, &cid) in mixed.col_ids().iter().enumerate() {
+                    if mixed.is_present_at(i) {
+                        if let Some(v_col) = self.cols.index_of(cid) {
+                            f(
+                                v_col,
+                                cid,
+                                CellView {
+                                    value: mixed.value_at(i),
+                                    formula: mixed.formula_at(i),
+                                    style: mixed.style_at_present(i),
+                                    has_extra: row_has_extras
+                                        && self.extras.contains_key(&(row, cid)),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
             Some(RowStorage::Sparse(sparse)) => {
                 for &(cid, ref cell) in &sparse.cells {
                     if let Some(v_col) = self.cols.index_of(cid) {
@@ -2998,6 +4474,7 @@ impl SheetStore {
             let already_included = match self.row_storage(rid) {
                 None | Some(RowStorage::Empty) => false,
                 Some(RowStorage::DenseNumeric(d)) => d.get_number(cid, &self.cols).is_some(),
+                Some(RowStorage::DenseMixed(m)) => m.get_cell_tuple(cid, &self.cols).is_some(),
                 Some(RowStorage::Sparse(s)) => s.get(cid).is_some(),
             };
             if !already_included {
@@ -3044,6 +4521,27 @@ impl SheetStore {
                                         value: CellValue::Number(dense.values()[i]),
                                         formula: None,
                                         style: dense.style_at_valid(i),
+                                        has_extra: row_has_extras
+                                            && self.extras.contains_key(&(rid, cid)),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                Some(RowStorage::DenseMixed(mixed)) => {
+                    for (i, &cid) in mixed.col_ids().iter().enumerate() {
+                        if mixed.is_present_at(i) {
+                            if let Some(v_col) = self.cols.index_of(cid) {
+                                f(
+                                    v_row,
+                                    v_col,
+                                    rid,
+                                    cid,
+                                    CellView {
+                                        value: mixed.value_at(i),
+                                        formula: mixed.formula_at(i),
+                                        style: mixed.style_at_present(i),
                                         has_extra: row_has_extras
                                             && self.extras.contains_key(&(rid, cid)),
                                     },
@@ -3104,6 +4602,7 @@ impl SheetStore {
                 let already_included = match self.row_storage(rid) {
                     None | Some(RowStorage::Empty) => false,
                     Some(RowStorage::DenseNumeric(d)) => d.get_number(cid, &self.cols).is_some(),
+                    Some(RowStorage::DenseMixed(m)) => m.get_cell_tuple(cid, &self.cols).is_some(),
                     Some(RowStorage::Sparse(s)) => s.get(cid).is_some(),
                 };
                 if !already_included {
@@ -3178,6 +4677,39 @@ impl SheetStore {
                 } else {
                     for (i, &cid) in dense.col_ids().iter().enumerate() {
                         if dense.is_valid_at(i) {
+                            if let Some(v_col) = self.cols.index_of(cid) {
+                                min_r = min_r.min(v_row);
+                                max_r = max_r.max(v_row);
+                                min_c = min_c.min(v_col);
+                                max_c = max_c.max(v_col);
+                                any = true;
+                            }
+                        }
+                    }
+                }
+            }
+            Some(RowStorage::DenseMixed(mixed)) => {
+                if mixed.cols_epoch == self.cols.layout_epoch() && !mixed.is_empty() {
+                    let first_off = mixed
+                        .words
+                        .iter()
+                        .position(|&w| packed_word_tag(w) != DENSE_MIXED_PACKED_ABSENT);
+                    let last_off = mixed
+                        .words
+                        .iter()
+                        .rposition(|&w| packed_word_tag(w) != DENSE_MIXED_PACKED_ABSENT);
+                    if let (Some(lo), Some(hi)) = (first_off, last_off) {
+                        let c_lo = mixed.start_visual_col + lo as u32;
+                        let c_hi = mixed.start_visual_col + hi as u32;
+                        min_r = min_r.min(v_row);
+                        max_r = max_r.max(v_row);
+                        min_c = min_c.min(c_lo);
+                        max_c = max_c.max(c_hi);
+                        any = true;
+                    }
+                } else {
+                    for (i, &cid) in mixed.col_ids().iter().enumerate() {
+                        if mixed.is_present_at(i) {
                             if let Some(v_col) = self.cols.index_of(cid) {
                                 min_r = min_r.min(v_row);
                                 max_r = max_r.max(v_row);

@@ -44,66 +44,66 @@ pub struct ThemePalette {
 }
 
 impl ThemePalette {
-    /// Default Warm Stone Light Mode palette (`docs/DESIGN.md` §3.1 & §3.3).
+    /// Default Crisp Neutral Studio Light Mode palette (`docs/DESIGN.md` §3.1 & §3.3).
     pub const LIGHT: Self = Self {
         dark_mode: false,
-        page_bg: 0xFFFA_F8F5,
+        page_bg: 0xFFF8_F9FA,
         cell_back: 0xFFFF_FFFF,
-        header_bg: 0xFFF6_F3EF,
-        footer_bg: 0xFFFB_FAF8,
-        cell_text: 0xFF22_252A,
-        header_text: 0xFF6B_6F76,
-        grid_line: 0xFFEF_ECE7,
-        head_border: 0xFFE8_E4DE,
-        border_strong: 0xFFD8_D2C9,
-        control_border: 0xFF8F_8980,
-        accent: 0xFF42_95F5,
-        accent_strong: 0xFF1D_6AD0,
-        accent_text: 0xFF30_6EC3,
-        selected_header_bg: 0xFFEA_F3FE,
-        selection_fill: 0x1A42_95F5, // rgba(66, 149, 245, 0.10)
+        header_bg: 0xFFF8_F9FA,
+        footer_bg: 0xFFF8_F9FA,
+        cell_text: 0xFF1F_1F1F,
+        header_text: 0xFF3C_4043,
+        grid_line: 0xFFDC_DFE4,
+        head_border: 0xFFC7_CBD1,
+        border_strong: 0xFFB8_BEC6,
+        control_border: 0xFF74_7775,
+        accent: 0xFF1A_73E8,
+        accent_strong: 0xFF15_57B0,
+        accent_text: 0xFF0B_57D0,
+        selected_header_bg: 0xFFD3_E3FD,
+        selection_fill: 0x1C1A_73E8, // rgba(26, 115, 232, 0.11)
         fill_handle_border: 0xFFFF_FFFF,
-        marching_ants: 0xFF22_252A,
+        marching_ants: 0xFF1F_1F1F,
         marching_ants_gap: 0xFFFF_FFFF,
-        frozen_shadow: 0x2422_1E1A, // rgba(34, 30, 26, 0.14)
-        error_ink: 0xFFBE_3B3B,
+        frozen_shadow: 0x241F_1F1F, // rgba(31, 31, 31, 0.14)
+        error_ink: 0xFFC5_221F,
         warning_ink: 0xFF8C_5E08,
         find_match_wash: 0x30F5_9E0B,
         find_match_active_wash: 0x57F5_9E0B,
         find_match_border: 0xFFD9_7706,
-        ink_on_light_fill: 0xFF22_252A,
-        ink_on_dark_fill: 0xFFED_E9E4,
+        ink_on_light_fill: 0xFF1F_1F1F,
+        ink_on_dark_fill: 0xFFF1_F3F5,
     };
 
-    /// Default Warm Stone Dark Mode palette (`docs/DESIGN.md` §3.1 & §3.3).
+    /// Default Crisp Neutral Charcoal Dark Mode palette (`docs/DESIGN.md` §3.1 & §3.3).
     pub const DARK: Self = Self {
         dark_mode: true,
-        page_bg: 0xFF22_1F1C,
-        cell_back: 0xFF2B_2724,
-        header_bg: 0xFF32_2E29,
-        footer_bg: 0xFF26_2320,
-        cell_text: 0xFFED_E9E4,
-        header_text: 0xFFA4_9E96,
-        grid_line: 0xFF3B_362F,
-        head_border: 0xFF3B_362F,
-        border_strong: 0xFF4A_443C,
-        control_border: 0xFF7A_736A,
-        accent: 0xFF42_95F5,
-        accent_strong: 0xFF1D_6AD0,
-        accent_text: 0xFF6E_B0F8,
-        selected_header_bg: 0xFF30_3D4E,
-        selection_fill: 0x2942_95F5, // rgba(66, 149, 245, 0.16)
-        fill_handle_border: 0xFF2B_2724,
-        marching_ants: 0xFFED_E9E4,
-        marching_ants_gap: 0xFF2B_2724,
-        frozen_shadow: 0x6B00_0000, // rgba(0, 0, 0, 0.42)
-        error_ink: 0xFFE5_766B,
+        page_bg: 0xFF18_1A1D,
+        cell_back: 0xFF1E_2024,
+        header_bg: 0xFF26_292E,
+        footer_bg: 0xFF1B_1D21,
+        cell_text: 0xFFF1_F3F5,
+        header_text: 0xFFC4_C7CE,
+        grid_line: 0xFF32_363E,
+        head_border: 0xFF38_3D47,
+        border_strong: 0xFF48_4E5A,
+        control_border: 0xFF82_8894,
+        accent: 0xFF4C_8DF6,
+        accent_strong: 0xFF15_57B0,
+        accent_text: 0xFF8A_B4F8,
+        selected_header_bg: 0xFF1F_3047,
+        selection_fill: 0x2E4C_8DF6, // rgba(76, 141, 246, 0.18)
+        fill_handle_border: 0xFF1E_2024,
+        marching_ants: 0xFFF1_F3F5,
+        marching_ants_gap: 0xFF1E_2024,
+        frozen_shadow: 0x7000_0000, // rgba(0, 0, 0, 0.44)
+        error_ink: 0xFFF2_8B82,
         warning_ink: 0xFFE2_B93B,
-        find_match_wash: 0x38F3_BC63,
-        find_match_active_wash: 0x61F3_BC63,
-        find_match_border: 0xFFF3_BC63,
-        ink_on_light_fill: 0xFF22_252A,
-        ink_on_dark_fill: 0xFFED_E9E4,
+        find_match_wash: 0x38FD_D663,
+        find_match_active_wash: 0x61FD_D663,
+        find_match_border: 0xFFFD_D663,
+        ink_on_light_fill: 0xFF1F_1F1F,
+        ink_on_dark_fill: 0xFFF1_F3F5,
     };
 
     /// Selects [`Self::DARK`] when `dark_mode` is `true`, otherwise [`Self::LIGHT`].

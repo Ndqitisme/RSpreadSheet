@@ -246,11 +246,9 @@ pub fn parse_hex_argb(hex: &str) -> Option<u32> {
     }
 }
 
-/// Applies ECMA-376 Part 1 §18.8.19 HSL luminance tint (`-1.0 ..= 1.0`) to an `0xAARRGGBB` color.
-pub fn apply_openxml_tint(argb: u32, tint: f64) -> u32 {
-    if !tint.is_finite() || tint == 0.0 {
-        return argb;
-    }
+/// Applies an HSL lightness transform `map_l` to an `0xAARRGGBB` color, preserving alpha, hue,
+/// and saturation (shared by OpenXML cell `tint` and DrawingML `lumMod`/`lumOff`).
+pub(super) fn transform_argb_lightness(argb: u32, map_l: impl FnOnce(f64) -> f64) -> u32 {
     let a = (argb >> 24) & 0xFF;
     let r = ((argb >> 16) & 0xFF) as f64 / 255.0;
     let g = ((argb >> 8) & 0xFF) as f64 / 255.0;
@@ -283,13 +281,7 @@ pub fn apply_openxml_tint(argb: u32, tint: f64) -> u32 {
         (h, s)
     };
 
-    let t = tint.clamp(-1.0, 1.0);
-    l = if t < 0.0 {
-        l * (1.0 + t)
-    } else {
-        l * (1.0 - t) + t
-    };
-    l = l.clamp(0.0, 1.0);
+    l = map_l(l).clamp(0.0, 1.0);
 
     let (nr, ng, nb) = if s == 0.0 {
         (l, l, l)
@@ -311,6 +303,21 @@ pub fn apply_openxml_tint(argb: u32, tint: f64) -> u32 {
     let gi = (ng * 255.0).round().clamp(0.0, 255.0) as u32;
     let bi = (nb * 255.0).round().clamp(0.0, 255.0) as u32;
     (a << 24) | (ri << 16) | (gi << 8) | bi
+}
+
+/// Applies ECMA-376 Part 1 §18.8.19 HSL luminance tint (`-1.0 ..= 1.0`) to an `0xAARRGGBB` color.
+pub fn apply_openxml_tint(argb: u32, tint: f64) -> u32 {
+    if !tint.is_finite() || tint == 0.0 {
+        return argb;
+    }
+    let t = tint.clamp(-1.0, 1.0);
+    transform_argb_lightness(argb, |l| {
+        if t < 0.0 {
+            l * (1.0 + t)
+        } else {
+            l * (1.0 - t) + t
+        }
+    })
 }
 
 fn hue_to_rgb(p: f64, q: f64, mut t: f64) -> f64 {
@@ -552,9 +559,9 @@ fn parse_single_font<R: BufRead>(
     Ok(f)
 }
 
-/// Shared property parser for `<font>` in `styles.xml` AND `<rPr>` in Rich Text runs (`sharedStrings.xml` / `inlineStr`).
+/// Shared property parser for `<font>` in `styles.xml` and `<rPr>` in Rich Text runs (`sharedStrings.xml` / `inlineStr`).
 ///
-/// Per ReoGrid `NOTICE.md` (2026-12-22), missing `<sz>` leaves `size_pt: None` cleanly without error!
+/// Missing `<sz>` intentionally leaves `size_pt: None` so the run inherits its cell's font size.
 pub(crate) fn parse_rich_run_props<R: BufRead>(
     reader: &mut Reader<R>,
     palette: &ColorPalette,
@@ -1112,10 +1119,10 @@ fn build_cell_style_from_xf_attrs(
     }
 
     if let Some(f) = fonts.get(font_id) {
-        // Keep `xf[0]` mapped to `StyleId::DEFAULT` ONLY when `font[0]` is a standard unformatted
-        // default font (`Calibri` 11pt, matching the writer's `"Calibri"` default) so unformatted
-        // numeric rows take the `DenseNumericRow` fast-path without losing other default fonts like
-        // `"Times New Roman"`, `"Arial"`, or `"Aptos Narrow"` (`V4`)!
+        // Keep `xf[0]` mapped to `StyleId::DEFAULT` only when `font[0]` is a standard unformatted
+        // default font (`Calibri` 11pt, matching the writer's default) so unformatted numeric rows
+        // take the `DenseNumericRow` fast-path without losing non-default workbook fonts such as
+        // `"Times New Roman"`, `"Arial"`, or `"Aptos Narrow"`.
         let is_plain_default_font = is_xf_zero
             && is_standard_excel_default_font(f.family.as_deref())
             && !f.bold

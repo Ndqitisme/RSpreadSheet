@@ -10,10 +10,15 @@ use std::fmt;
 use rspreadsheet_model::{CellCoord, FormulaId, VisualRect};
 
 pub mod csv;
+pub mod hydrated;
 pub mod opc;
 pub mod xlsx;
 
 pub use csv::{detect_csv_delimiter, read_csv_streaming, write_csv_bytes};
+pub use hydrated::{
+    RSWB_MAGIC, RswbStreamDecoder, decode_hydrated_xlsx_bundle, encode_hydrated_xlsx_bundle,
+    encode_hydrated_xlsx_bundle_into,
+};
 pub use opc::{
     DEFAULT_MAX_STREAMED_UNCOMPRESSED_BYTES, DEFAULT_MAX_UNCOMPRESSED_BYTES,
     LAZY_MEDIA_DEFLATE_THRESHOLD, MAX_ZIP_ENTRIES, OpcArchive, OpcError, OpcWriter,
@@ -73,9 +78,8 @@ pub const DEFAULT_MAX_TOTAL_AXIS_SLOTS: u64 = 4_000_000;
 /// Configuration options controlling `.xlsx` and `.csv` import behavior.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct LoadOptions {
-    /// Per ReoGrid `NOTICE.md` (2026-12-02):
-    /// defaults to `false` so valid cached Excel `<v>` values render immediately (`First-Paint < 50 ms`)
-    /// without redundant mid-load recalculation.
+    /// Defaults to `false` so valid cached Excel `<v>` values render immediately without
+    /// redundant mid-load recalculation.
     pub recalculate_on_load: bool,
     /// Optional explicit CSV delimiter byte (`Some(b',')`, `Some(b';')`, `Some(b'\t')`).
     /// When `None`, auto-detects across the first 8 KiB / 16 logical records outside quotes.

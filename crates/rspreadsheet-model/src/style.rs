@@ -40,7 +40,7 @@ pub enum HorizontalAlign {
     Distributed = 7,
 }
 
-/// Vertical text alignment inside a cell (`Middle` by default per `docs/DESIGN.md` & ReoGrid `NOTICE.md`).
+/// Vertical text alignment inside a cell (`Middle` by default per `docs/DESIGN.md`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 #[repr(u8)]
 pub enum VerticalAlign {
@@ -391,8 +391,7 @@ impl StyleTable {
 
 /// Inline rich-text run inside a cell.
 ///
-/// Per ReoGrid `NOTICE.md` (2026-12-22):
-/// - `font_size_pt` is optional (`None` inherits the cell's font size, valid in `.xlsx`).
+/// - `font_size_pt` is optional (`None` inherits the cell's font size, matching OpenXML `<rPr>`).
 /// - Runs never inject synthetic trailing paragraph newlines.
 #[derive(Clone, Debug, Default)]
 pub struct RichTextRun {

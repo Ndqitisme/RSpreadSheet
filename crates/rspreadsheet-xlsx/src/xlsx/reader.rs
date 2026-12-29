@@ -7,6 +7,151 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::sync::Arc;
 
+#[cfg(not(target_arch = "wasm32"))]
+const PIPELINE_MIN_COMPRESSED_BYTES: usize = 128 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
+const PIPELINE_CHUNK_BYTES: usize = 256 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
+const PIPELINE_RING_SLOTS: usize = 6;
+
+/// Zero-copy `BufRead` backed by recycled `256 KiB` chunks filled concurrently on a scoped
+/// producer thread (overlapping SIMD `zlib-rs` DEFLATE + `crc32fast` with `quick-xml` parsing).
+#[cfg(not(target_arch = "wasm32"))]
+struct ChannelBufReader {
+    data_rx: std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    recycle_tx: std::sync::mpsc::SyncSender<Vec<u8>>,
+    cur: Vec<u8>,
+    pos: usize,
+    eof: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ChannelBufReader {
+    fn recycle_current(&mut self) {
+        if self.cur.capacity() > 0 {
+            let mut old = std::mem::take(&mut self.cur);
+            old.clear();
+            let _ = self.recycle_tx.try_send(old);
+        }
+        self.pos = 0;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for ChannelBufReader {
+    fn drop(&mut self) {
+        self.recycle_current();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::io::Read for ChannelBufReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let avail = self.fill_buf()?;
+        let n = avail.len().min(buf.len());
+        buf[..n].copy_from_slice(&avail[..n]);
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl BufRead for ChannelBufReader {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        if self.pos < self.cur.len() {
+            return Ok(&self.cur[self.pos..]);
+        }
+        if self.eof {
+            return Ok(&[]);
+        }
+        self.recycle_current();
+        loop {
+            match self.data_rx.recv() {
+                Ok(Ok(chunk)) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    self.cur = chunk;
+                    self.pos = 0;
+                    return Ok(&self.cur);
+                }
+                Ok(Err(io_err)) => {
+                    self.eof = true;
+                    return Err(io_err);
+                }
+                Err(_) => {
+                    self.eof = true;
+                    return Ok(&[]);
+                }
+            }
+        }
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.pos = (self.pos + amt).min(self.cur.len());
+    }
+}
+
+/// Runs `parse` over `stream`, automatically pipelining DEFLATE decompression on a scoped native
+/// thread for compressed XML parts `>= 128 KiB` while keeping zero-overhead single-threaded
+/// buffering for small parts and `wasm32`.
+fn with_xml_stream_reader<B, T, F>(
+    #[allow(unused_mut)] mut stream: OpcEntryStream<B>,
+    parse: F,
+) -> (Result<T, IoError>, OpcEntryStream<B>)
+where
+    B: AsRef<[u8]> + Send,
+    F: FnOnce(&mut dyn BufRead) -> Result<T, IoError>,
+{
+    #[cfg(not(target_arch = "wasm32"))]
+    if stream.compressed_len() >= PIPELINE_MIN_COMPRESSED_BYTES {
+        let (data_tx, data_rx) =
+            std::sync::mpsc::sync_channel::<std::io::Result<Vec<u8>>>(PIPELINE_RING_SLOTS);
+        let (recycle_tx, recycle_rx) =
+            std::sync::mpsc::sync_channel::<Vec<u8>>(PIPELINE_RING_SLOTS + 1);
+        for _ in 0..PIPELINE_RING_SLOTS {
+            let _ = recycle_tx.try_send(Vec::with_capacity(PIPELINE_CHUNK_BYTES));
+        }
+
+        let res = std::thread::scope(|scope| {
+            let stream_ref = &mut stream;
+            scope.spawn(move || {
+                use std::io::Read;
+                while let Ok(mut buf) = recycle_rx.recv() {
+                    buf.resize(PIPELINE_CHUNK_BYTES, 0);
+                    match stream_ref.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            buf.truncate(n);
+                            if data_tx.send(Ok(buf)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = data_tx.send(Err(e));
+                            break;
+                        }
+                    }
+                }
+            });
+
+            let mut reader = ChannelBufReader {
+                data_rx,
+                recycle_tx,
+                cur: Vec::new(),
+                pos: 0,
+                eof: false,
+            };
+            parse(&mut reader)
+        });
+        return (res, stream);
+    }
+
+    let mut buf_reader = BufReader::with_capacity(64 * 1024, stream);
+    let res = parse(&mut buf_reader);
+    (res, buf_reader.into_inner())
+}
+
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use rspreadsheet_locale::parse_date_input;
@@ -389,13 +534,9 @@ pub fn read_xlsx_bytes(
         .map_err(map_opc_err)?
     {
         Some(stream) => {
-            let mut buf_reader = BufReader::with_capacity(64 * 1024, stream);
-            let res = parse_shared_strings_xml_reader(
-                &mut buf_reader,
-                &stylesheet.palette,
-                &mut wb,
-            );
-            let mut stream = buf_reader.into_inner();
+            let (res, mut stream) = with_xml_stream_reader(stream, |reader| {
+                parse_shared_strings_xml_reader(reader, &stylesheet.palette, &mut wb)
+            });
             if let Some(opc_err) = stream.take_error() {
                 return Err(map_opc_err(opc_err));
             }
@@ -552,24 +693,25 @@ pub fn read_xlsx_bytes(
         else {
             return Err(IoError::MissingRequiredPart(target_path));
         };
-        let mut sheet_buf_reader = BufReader::with_capacity(64 * 1024, sheet_stream);
-        let parse_res = parse_worksheet_xml_reader(
-            &mut sheet_buf_reader,
-            &sheet_rels,
-            &parent_dir(&target_path),
-            &mut wb,
-            sid,
-            &sst,
-            &stylesheet,
-            &meta_info,
-            opts,
-            &mut next_formula_id,
-            &mut all_formulas,
-            &mut sidecar.cell_meta,
-            &mut sidecar.sheet_protections,
-            &mut sidecar.unsupported,
-        );
-        let mut sheet_stream = sheet_buf_reader.into_inner();
+        let sheet_dir = parent_dir(&target_path);
+        let (parse_res, mut sheet_stream) = with_xml_stream_reader(sheet_stream, |reader| {
+            parse_worksheet_xml_reader(
+                reader,
+                &sheet_rels,
+                &sheet_dir,
+                &mut wb,
+                sid,
+                &sst,
+                &stylesheet,
+                &meta_info,
+                opts,
+                &mut next_formula_id,
+                &mut all_formulas,
+                &mut sidecar.cell_meta,
+                &mut sidecar.sheet_protections,
+                &mut sidecar.unsupported,
+            )
+        });
         if let Some(opc_err) = sheet_stream.take_error() {
             return Err(map_opc_err(opc_err));
         }
@@ -2608,11 +2750,11 @@ fn truncate_utf16(s: &str, max_units: usize) -> String {
     out
 }
 
-/// Parses `xl/sharedStrings.xml` following ReoGrid `NOTICE.md` (2026-12-22):
-/// - Direct concatenation of `<r><t>` runs with **NO synthetic trailing newline**.
-/// - Missing `<sz>` in `<rPr>` leaves `font_size_pt: None` cleanly without panic.
-/// - Skips `<rPh>` (phonetic furigana) and `<phoneticPr>` completely.
-/// - Interns each `<si>` ONCE into `strings` so millions of `t="s"` cells perform an `O(1)` lookup.
+/// Parses `xl/sharedStrings.xml`:
+/// - Concatenates `<r><t>` runs directly with no synthetic trailing newline.
+/// - Leaves `font_size_pt: None` when `<sz>` is omitted in `<rPr>`.
+/// - Skips `<rPh>` (phonetic furigana) and `<phoneticPr>`.
+/// - Interns each `<si>` once into `strings` so `t="s"` cells resolve in `O(1)`.
 fn parse_shared_strings_xml_reader<R: BufRead>(
     src: R,
     palette: &ColorPalette,
@@ -3034,10 +3176,9 @@ fn finalize_worksheet_post_xml(
     raw_row_breaks: Vec<u32>,
     raw_col_breaks: Vec<u32>,
 ) -> Result<(), IoError> {
-    // Resolve all deferred shared-formula slaves AFTER scanning the entire `<sheetData>`!
-    // Per ReoGrid `NOTICE.md` (2026-12-02): works seamlessly even when a slave cell appeared
-    // BEFORE its master cell in XML, and never panics or overwrites cached `<v>` if the master
-    // is missing or empty!
+    // Resolve all deferred shared-formula slaves after scanning the entire `<sheetData>` so slave
+    // cells that appear before their master in XML still resolve, and a missing/empty master
+    // preserves the cached `<v>` without panicking.
     for slave in pending_slaves {
         let Some(master) = shared_masters.get(&slave.shared_index) else {
             continue;
@@ -4108,10 +4249,8 @@ fn parse_single_cell<R: BufRead>(
         }
     }
 
-    // Decode cell value according to `t` attribute:
-    // CRITICAL RULE #4 & ReoGrid `NOTICE.md` (2026-12-23):
-    // `t="str"` and `t="inlineStr"` / `t="s"` MUST NEVER be coerced through a number parser!
-    // Strings with leading zeros such as `"0518431563"` stay `CellValue::Text` verbatim!
+    // `t="str"`, `t="inlineStr"`, and `t="s"` cells must never be coerced through a numeric parser
+    // so strings with leading zeros (e.g. `"0518431563"`) remain verbatim `CellValue::Text`.
     let mut rich_runs = None;
     let mut had_cached_value = false;
 

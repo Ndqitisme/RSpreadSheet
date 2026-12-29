@@ -19,9 +19,151 @@ use std::io::{self, Read, Write};
 use miniz_oxide::deflate::compress_to_vec;
 use miniz_oxide::deflate::core::{CompressorOxide, create_comp_flags_from_zip_params};
 use miniz_oxide::deflate::stream::deflate as stream_deflate;
+#[cfg(target_arch = "wasm32")]
 use miniz_oxide::inflate::stream::{InflateState, inflate as stream_inflate};
+#[cfg(target_arch = "wasm32")]
 use miniz_oxide::inflate::{TINFLStatus, decompress_to_vec_with_limit};
-use miniz_oxide::{DataFormat, MZFlush, MZStatus};
+#[cfg(target_arch = "wasm32")]
+use miniz_oxide::DataFormat;
+use miniz_oxide::{MZFlush, MZStatus};
+
+#[cfg(not(target_arch = "wasm32"))]
+struct RawInflateEngine(flate2::Decompress);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl RawInflateEngine {
+    #[inline]
+    fn new() -> Self {
+        Self(flate2::Decompress::new(false))
+    }
+
+    #[inline]
+    fn step(&mut self, input: &[u8], output: &mut [u8]) -> Result<(usize, usize, bool), String> {
+        let in_before = self.0.total_in();
+        let out_before = self.0.total_out();
+        match self
+            .0
+            .decompress(input, output, flate2::FlushDecompress::None)
+        {
+            Ok(flate2::Status::Ok) => Ok((
+                (self.0.total_in() - in_before) as usize,
+                (self.0.total_out() - out_before) as usize,
+                false,
+            )),
+            Ok(flate2::Status::StreamEnd) => Ok((
+                (self.0.total_in() - in_before) as usize,
+                (self.0.total_out() - out_before) as usize,
+                true,
+            )),
+            Ok(flate2::Status::BufError) => {
+                let consumed = (self.0.total_in() - in_before) as usize;
+                let written = (self.0.total_out() - out_before) as usize;
+                if consumed == 0 && written == 0 {
+                    Err("truncated or stalled DEFLATE stream".to_string())
+                } else {
+                    Ok((consumed, written, false))
+                }
+            }
+            Err(err) => Err(err.to_string()),
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+struct RawInflateEngine(Box<InflateState>);
+
+#[cfg(target_arch = "wasm32")]
+impl RawInflateEngine {
+    #[inline]
+    fn new() -> Self {
+        Self(InflateState::new_boxed(DataFormat::Raw))
+    }
+
+    #[inline]
+    fn step(&mut self, input: &[u8], output: &mut [u8]) -> Result<(usize, usize, bool), String> {
+        let res = stream_inflate(&mut self.0, input, output, MZFlush::None);
+        match res.status {
+            Ok(MZStatus::Ok) => {
+                if res.bytes_written == 0 && res.bytes_consumed == 0 {
+                    Err("truncated or stalled DEFLATE stream".to_string())
+                } else {
+                    Ok((res.bytes_consumed, res.bytes_written, false))
+                }
+            }
+            Ok(MZStatus::StreamEnd) => Ok((res.bytes_consumed, res.bytes_written, true)),
+            Ok(MZStatus::NeedDict) => {
+                Err("unexpected preset dictionary in raw DEFLATE".to_string())
+            }
+            Err(err) => Err(format!("{err:?}")),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn decompress_raw_deflate_with_limit(
+    entry: &str,
+    comp_slice: &[u8],
+    max_output: usize,
+    limit_bytes: usize,
+) -> Result<Vec<u8>, OpcError> {
+    let mut engine = RawInflateEngine::new();
+    let mut out = Vec::with_capacity(max_output.min(64 * 1024));
+    let mut in_pos = 0usize;
+    let mut scratch = [0u8; 64 * 1024];
+    loop {
+        let remaining_cap = max_output.saturating_sub(out.len());
+        let chunk_len = if remaining_cap == 0 {
+            1
+        } else {
+            remaining_cap.min(scratch.len())
+        };
+        let (consumed, written, ended) = engine
+            .step(&comp_slice[in_pos..], &mut scratch[..chunk_len])
+            .map_err(|detail| OpcError::DecompressionFailed {
+                entry: entry.to_string(),
+                detail,
+            })?;
+        in_pos += consumed;
+        if remaining_cap == 0 && written > 0 {
+            return Err(OpcError::DecompressionLimitExceeded {
+                entry: entry.to_string(),
+                limit_bytes,
+            });
+        }
+        out.extend_from_slice(&scratch[..written]);
+        if ended {
+            return Ok(out);
+        }
+        if consumed == 0 && written == 0 {
+            return Err(OpcError::DecompressionFailed {
+                entry: entry.to_string(),
+                detail: "truncated or stalled DEFLATE stream".to_string(),
+            });
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn decompress_raw_deflate_with_limit(
+    entry: &str,
+    comp_slice: &[u8],
+    max_output: usize,
+    limit_bytes: usize,
+) -> Result<Vec<u8>, OpcError> {
+    match decompress_to_vec_with_limit(comp_slice, max_output) {
+        Ok(vec) => Ok(vec),
+        Err(err) if err.status == TINFLStatus::HasMoreOutput => {
+            Err(OpcError::DecompressionLimitExceeded {
+                entry: entry.to_string(),
+                limit_bytes,
+            })
+        }
+        Err(err) => Err(OpcError::DecompressionFailed {
+            entry: entry.to_string(),
+            detail: err.to_string(),
+        }),
+    }
+}
 
 /// Default archive-wide decompression ceiling (`256 MiB`) protecting 32-bit WASM linear memory
 /// for buffered (non-streamed) OPC entries.
@@ -463,21 +605,12 @@ impl OpcArchive {
                     }
                     comp_slice.to_vec()
                 }
-                METHOD_DEFLATE => match decompress_to_vec_with_limit(comp_slice, max_output) {
-                    Ok(vec) => vec,
-                    Err(err) if err.status == TINFLStatus::HasMoreOutput => {
-                        return Err(OpcError::DecompressionLimitExceeded {
-                            entry: clean_path,
-                            limit_bytes: max_total_uncompressed,
-                        });
-                    }
-                    Err(err) => {
-                        return Err(OpcError::DecompressionFailed {
-                            entry: clean_path,
-                            detail: err.to_string(),
-                        });
-                    }
-                },
+                METHOD_DEFLATE => decompress_raw_deflate_with_limit(
+                    &clean_path,
+                    comp_slice,
+                    max_output,
+                    max_total_uncompressed,
+                )?,
                 other => {
                     return Err(OpcError::UnsupportedCompressionMethod {
                         entry: clean_path,
@@ -1049,21 +1182,12 @@ impl<B: AsRef<[u8]>> OpcPackage<B> {
                 }
                 comp_slice.to_vec()
             }
-            METHOD_DEFLATE => match decompress_to_vec_with_limit(comp_slice, max_output) {
-                Ok(vec) => vec,
-                Err(err) if err.status == TINFLStatus::HasMoreOutput => {
-                    return Err(OpcError::DecompressionLimitExceeded {
-                        entry: key.to_string(),
-                        limit_bytes: budget.buffered_limit_usize(),
-                    });
-                }
-                Err(err) => {
-                    return Err(OpcError::DecompressionFailed {
-                        entry: key.to_string(),
-                        detail: err.to_string(),
-                    });
-                }
-            },
+            METHOD_DEFLATE => decompress_raw_deflate_with_limit(
+                key,
+                comp_slice,
+                max_output,
+                budget.buffered_limit_usize(),
+            )?,
             other => {
                 return Err(OpcError::UnsupportedCompressionMethod {
                     entry: key.to_string(),
@@ -1128,38 +1252,21 @@ impl<B: AsRef<[u8]>> OpcPackage<B> {
 
         // Inflate ONLY the leading 64 bytes to sniff magic headers (PNG/JPEG/BMP/GIF/WebP/EMF/WMF)
         // without materializing multi-megabyte uncompressed bitmaps during open!
-        let mut state = InflateState::new_boxed(DataFormat::Raw);
+        let mut engine = RawInflateEngine::new();
         let mut header_preview = [0u8; 64];
         let mut out_pos = 0usize;
         let mut in_pos = 0usize;
         while out_pos < header_preview.len() && in_pos <= comp_slice.len() {
-            let res = stream_inflate(
-                &mut state,
-                &comp_slice[in_pos..],
-                &mut header_preview[out_pos..],
-                MZFlush::None,
-            );
-            in_pos += res.bytes_consumed;
-            out_pos += res.bytes_written;
-            match res.status {
-                Ok(MZStatus::StreamEnd) => break,
-                Ok(MZStatus::Ok) => {
-                    if res.bytes_consumed == 0 && res.bytes_written == 0 {
-                        break;
-                    }
-                }
-                Ok(MZStatus::NeedDict) => {
-                    return Err(OpcError::DecompressionFailed {
-                        entry: key.to_string(),
-                        detail: "unexpected preset dictionary in raw DEFLATE".to_string(),
-                    });
-                }
-                Err(err) => {
-                    return Err(OpcError::DecompressionFailed {
-                        entry: key.to_string(),
-                        detail: format!("{err:?}"),
-                    });
-                }
+            let (consumed, written, ended) = engine
+                .step(&comp_slice[in_pos..], &mut header_preview[out_pos..])
+                .map_err(|detail| OpcError::DecompressionFailed {
+                    entry: key.to_string(),
+                    detail,
+                })?;
+            in_pos += consumed;
+            out_pos += written;
+            if ended || (consumed == 0 && written == 0) {
+                break;
             }
         }
 
@@ -1210,7 +1317,7 @@ impl<B: AsRef<[u8]>> OpcPackage<B> {
                 StreamMode::Stored { pos: 0 }
             }
             METHOD_DEFLATE => StreamMode::Deflate {
-                state: InflateState::new_boxed(DataFormat::Raw),
+                engine: RawInflateEngine::new(),
                 in_pos: 0,
             },
             other => {
@@ -1242,7 +1349,7 @@ enum StreamMode {
         pos: usize,
     },
     Deflate {
-        state: Box<InflateState>,
+        engine: RawInflateEngine,
         in_pos: usize,
     },
 }
@@ -1267,6 +1374,12 @@ impl<B: AsRef<[u8]>> OpcEntryStream<B> {
     #[inline]
     pub fn emitted_bytes(&self) -> u64 {
         self.emitted
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub fn compressed_len(&self) -> usize {
+        self.data_end.saturating_sub(self.data_start)
     }
 
     pub fn take_error(&mut self) -> Option<OpcError> {
@@ -1352,41 +1465,29 @@ impl<B: AsRef<[u8]>> Read for OpcEntryStream<B> {
                 *pos += n;
                 (n, *pos >= comp_slice.len())
             }
-            StreamMode::Deflate { state, in_pos } => {
+            StreamMode::Deflate { engine, in_pos } => {
                 let mut total_written = 0usize;
                 let mut ended = false;
                 while total_written == 0 {
-                    let res = stream_inflate(
-                        state,
-                        &comp_slice[*in_pos..],
-                        buf,
-                        MZFlush::None,
-                    );
-                    *in_pos += res.bytes_consumed;
-                    total_written += res.bytes_written;
-                    match res.status {
-                        Ok(MZStatus::Ok) => {
-                            if res.bytes_written == 0 && res.bytes_consumed == 0 {
+                    match engine.step(&comp_slice[*in_pos..], buf) {
+                        Ok((consumed, written, is_end)) => {
+                            *in_pos += consumed;
+                            total_written += written;
+                            if is_end {
+                                ended = true;
+                                break;
+                            }
+                            if written == 0 && consumed == 0 {
                                 return Err(self.fail(OpcError::DecompressionFailed {
                                     entry: self.entry.clone(),
                                     detail: "truncated or stalled DEFLATE stream".to_string(),
                                 }));
                             }
                         }
-                        Ok(MZStatus::StreamEnd) => {
-                            ended = true;
-                            break;
-                        }
-                        Ok(MZStatus::NeedDict) => {
+                        Err(detail) => {
                             return Err(self.fail(OpcError::DecompressionFailed {
                                 entry: self.entry.clone(),
-                                detail: "unexpected preset dictionary in raw DEFLATE".to_string(),
-                            }));
-                        }
-                        Err(err) => {
-                            return Err(self.fail(OpcError::DecompressionFailed {
-                                entry: self.entry.clone(),
-                                detail: format!("{err:?}"),
+                                detail,
                             }));
                         }
                     }

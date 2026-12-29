@@ -733,9 +733,7 @@ fn normalize_segments(path: &str) -> String {
     stack.join("/")
 }
 
-// ---------------------------------------------------------------------------
 // Internal Round-Trip Binding Sidecar (SheetId <-> OPC Target, Chartsheets, Rich Data cm/vm, xf[0])
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PreservedWorkbookTab {

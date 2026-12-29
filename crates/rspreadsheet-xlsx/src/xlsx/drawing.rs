@@ -2276,72 +2276,7 @@ fn resolve_preset_color(name: &str) -> Option<u32> {
 }
 
 fn apply_lum_mod_off(argb: u32, lum_mod: f64, lum_off: f64) -> u32 {
-    let a = (argb >> 24) & 0xFF;
-    let r = ((argb >> 16) & 0xFF) as f64 / 255.0;
-    let g = ((argb >> 8) & 0xFF) as f64 / 255.0;
-    let b = (argb & 0xFF) as f64 / 255.0;
-
-    let max = r.max(g).max(b);
-    let min = r.min(g).min(b);
-    let mut l = (max + min) * 0.5;
-    let (h, s) = if (max - min).abs() < 1e-12 {
-        (0.0, 0.0)
-    } else {
-        let d = max - min;
-        let s = if l > 0.5 {
-            d / (2.0 - max - min)
-        } else {
-            d / (max + min)
-        };
-        let h = if (max - r).abs() < 1e-12 {
-            let mut hh = (g - b) / d;
-            if g < b {
-                hh += 6.0;
-            }
-            hh / 6.0
-        } else if (max - g).abs() < 1e-12 {
-            ((b - r) / d + 2.0) / 6.0
-        } else {
-            ((r - g) / d + 4.0) / 6.0
-        };
-        (h, s)
-    };
-
-    l = (l * lum_mod + lum_off).clamp(0.0, 1.0);
-    let (nr, ng, nb) = if s == 0.0 {
-        (l, l, l)
-    } else {
-        let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s };
-        let p = 2.0 * l - q;
-        (
-            hue_to_rgb(p, q, h + 1.0 / 3.0),
-            hue_to_rgb(p, q, h),
-            hue_to_rgb(p, q, h - 1.0 / 3.0),
-        )
-    };
-
-    let ri = (nr * 255.0).round().clamp(0.0, 255.0) as u32;
-    let gi = (ng * 255.0).round().clamp(0.0, 255.0) as u32;
-    let bi = (nb * 255.0).round().clamp(0.0, 255.0) as u32;
-    (a << 24) | (ri << 16) | (gi << 8) | bi
-}
-
-fn hue_to_rgb(p: f64, q: f64, mut t: f64) -> f64 {
-    if t < 0.0 {
-        t += 1.0;
-    }
-    if t > 1.0 {
-        t -= 1.0;
-    }
-    if t < 1.0 / 6.0 {
-        p + (q - p) * 6.0 * t
-    } else if t < 0.5 {
-        q
-    } else if t < 2.0 / 3.0 {
-        p + (q - p) * (2.0 / 3.0 - t) * 6.0
-    } else {
-        p
-    }
+    super::styles::transform_argb_lightness(argb, |l| l * lum_mod + lum_off)
 }
 
 #[inline]

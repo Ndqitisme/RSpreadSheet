@@ -48,8 +48,13 @@ pub use ids::{
 };
 pub use intern::{StringInterner, StringInternerError};
 pub use sheet::{
-    CHUNK_ROWS, CellExtra, CellView, CompactCell, DenseNumericRow, GridBoundsError, RowView,
-    SheetStore, SheetVisibility,
+    CHUNK_ROWS, CellExtra, CellView, CompactCell, DENSE_MIXED_PACKED_ABSENT,
+    DENSE_MIXED_PACKED_BOOL, DENSE_MIXED_PACKED_EMPTY, DENSE_MIXED_PACKED_ERROR,
+    DENSE_MIXED_PACKED_FLOAT_POOL, DENSE_MIXED_PACKED_INLINE_INT, DENSE_MIXED_PACKED_SCALED_100,
+    DENSE_MIXED_PACKED_TEXT, DENSE_MIXED_TAG_ABSENT, DENSE_MIXED_TAG_BOOL, DENSE_MIXED_TAG_EMPTY,
+    DENSE_MIXED_TAG_ERROR, DENSE_MIXED_TAG_NUMBER, DENSE_MIXED_TAG_TEXT,
+    DENSE_MIXED_WORD_PAYLOAD_MASK, DENSE_MIXED_WORD_TAG_SHIFT, DenseMixedRow, DenseNumericRow,
+    GridBoundsError, RowView, SheetStore, SheetVisibility,
 };
 pub use style::{
     BorderEdge, BorderStyle, CellBorders, CellProtection, CellStyle, HorizontalAlign, RichTextRun,
@@ -61,9 +66,8 @@ pub use workbook::{
     excel_names_eq_ignore_case, validate_sheet_name,
 };
 
-/// Resolves external or cross-workbook sheet names during formula evaluation
-/// (inheriting ReoGrid `NOTICE.md` 2026-10-21: missing sheets evaluate to `#REF!`,
-/// never silently falling back to the formula's own worksheet).
+/// Resolves external or cross-workbook sheet names during formula evaluation.
+/// Missing sheets must evaluate to `#REF!`, never silently falling back to the formula's own sheet.
 pub trait SheetReferenceResolver: Send + Sync {
     /// Looks up an external worksheet and its workbook string interner by unquoted sheet name.
     fn resolve_sheet<'a>(&'a self, name: &str) -> Option<(&'a SheetStore, &'a StringInterner)>;
