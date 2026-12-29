@@ -856,7 +856,6 @@ impl WorkbookEngine {
                 let style = engine.wb.sheets[sheet as usize].get_style(coord.row, coord.col);
                 let mut style = engine.wb.styles.get(style).clone();
                 let value = engine.split_value(format, &part, &mut style);
-                engine.retire_formula_if_present(coord);
                 engine.write_plain_cell_value(coord, value, Some(style), now)?;
                 touched.push(coord);
             }

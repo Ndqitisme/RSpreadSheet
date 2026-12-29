@@ -517,11 +517,42 @@ fn apply_style_key(style: &mut CellStyle, key: &str, value: &str, vietnamese: bo
 }
 
 fn apply_style_key_for_locale(style: &mut CellStyle, key: &str, value: &str, locale: LocaleId) {
+    apply_style_key_with_default(style, &CellStyle::default(), key, value, locale);
+}
+
+fn apply_style_key_with_default(
+    style: &mut CellStyle,
+    default_style: &CellStyle,
+    key: &str,
+    value: &str,
+    locale: LocaleId,
+) {
     let on = value == "1";
     match key {
-        "font" => style.font_family = (!value.is_empty()).then(|| value.to_string()),
+        "reset" | "clear" => {
+            if on {
+                *style = default_style.clone();
+            }
+        }
+        "font" => {
+            style.font_family = if value.is_empty()
+                || value.eq_ignore_ascii_case("null")
+                || value.eq_ignore_ascii_case("default")
+            {
+                default_style.font_family.clone()
+            } else {
+                Some(value.to_string())
+            };
+        }
         "size" => {
-            if let Some(pt) = value.parse::<f32>().ok().filter(|v| v.is_finite()) {
+            if value.is_empty()
+                || value == "0"
+                || value.eq_ignore_ascii_case("null")
+                || value.eq_ignore_ascii_case("default")
+            {
+                style.font_size_pt = default_style.font_size_pt;
+            } else if let Some(pt) = value.parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0)
+            {
                 style.font_size_pt = pt.clamp(1.0, 409.0);
             }
         }
@@ -1989,6 +2020,18 @@ impl WorkbookEngine {
             .map_err(js_err)
     }
 
+    /// Resets cell formatting in `range` back to the workbook's default `Normal` style (`xf[0]`),
+    /// preserving cell values, formulas, comments, and hyperlinks.
+    pub fn clear_formats(
+        &mut self,
+        sheet: u16,
+        range: &[u32],
+        now_ms: f64,
+    ) -> Result<(), JsValue> {
+        self.clear_formats_native(sheet, range, now_ms)
+            .map_err(js_err)
+    }
+
     /// Applies formatting. Each line of `patches` is `top left bottom right` followed by
     /// tab-separated `key=value` pairs (see `encodeStylePatch` in `backend.ts`).
     pub fn apply_styles(&mut self, sheet: u16, patches: &str, now_ms: f64) -> Result<(), JsValue> {
@@ -2711,7 +2754,6 @@ impl WorkbookEngine {
                 )?;
             }
         } else {
-            self.retire_formula_if_present(coord);
             self.write_plain_cell_value(coord, rec.value.clone(), None, now)?;
         }
         let current = self.wb.sheets[sheet as usize].get_style(coord.row, coord.col);
@@ -2761,7 +2803,6 @@ impl WorkbookEngine {
         }
         self.edit_cells(now_ms, |engine, now| {
             for &coord in &cells {
-                engine.retire_formula_if_present(coord);
                 engine.write_plain_cell_value(coord, CellValue::Empty, None, now)?;
             }
             for coord in linked {
@@ -2769,6 +2810,35 @@ impl WorkbookEngine {
             }
             Ok(cells)
         })
+    }
+
+    pub fn clear_formats_native(
+        &mut self,
+        sheet: u16,
+        range: &[u32],
+        now_ms: f64,
+    ) -> Result<(), WasmEngineError> {
+        let sheet_id = self.require_sheet_id(sheet)?;
+        let Some(rect) = rect_from(range) else {
+            return Ok(());
+        };
+        let default_style = self.effective_cell_style(StyleId::DEFAULT).clone();
+        let store = &self.wb.sheets[sheet as usize];
+        let mut edits = Vec::new();
+        store.for_each_cell_in_visual_rect(rect, |_, _, r, c, view| {
+            if view.style != StyleId::DEFAULT
+                && *self.effective_cell_style(view.style) != default_style
+            {
+                edits.push(SheetEdit::Style(
+                    CellCoord::new(sheet_id, r, c),
+                    default_style.clone(),
+                ));
+            }
+        });
+        if edits.is_empty() {
+            return Ok(());
+        }
+        self.apply_edits(edits, now_ms)
     }
 
     pub fn apply_styles_native(
@@ -2779,6 +2849,7 @@ impl WorkbookEngine {
     ) -> Result<(), WasmEngineError> {
         self.require_sheet_id(sheet)?;
         let locale = LocaleId::from_locale_tag_lossy(&self.locale_id);
+        let default_style = self.effective_cell_style(StyleId::DEFAULT).clone();
         let used = self.wb.sheets[sheet as usize].used_visual_bounds();
         let mut styles: BTreeMap<(u32, u32), CellStyle> = BTreeMap::new();
         let mut new_checkboxes = Vec::new();
@@ -2813,7 +2884,7 @@ impl WorkbookEngine {
                         .entry((row, col))
                         .or_insert_with(|| self.effective_cell_style(view.style).clone());
                     for (key, value) in &keys {
-                        apply_style_key_for_locale(style, key, value, locale);
+                        apply_style_key_with_default(style, &default_style, key, value, locale);
                     }
                     if checks && view.value.is_empty() && view.formula.is_none() {
                         new_checkboxes.push((row, col));

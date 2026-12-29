@@ -1579,10 +1579,11 @@ fn extract_all_named_sheet_initial_axes_from_snap(
 
 /// Pure [`CompactedState`] causal predicate for live candidates after a tombstoned lower
 /// range boundary `lo_id`:
-/// - `cand.alive.hlc <= lo.alive.hlc`: continuously alive since at or before `lo`'s deletion
-///   (`SetRowMetric`/`SetColMetric` and `FracKey` rebalancing never touch `alive.hlc`).
-/// - Natural `peer_id == 0` grid axes lazily materialized after `lo`'s deletion remain valid
-///   when `lo_seq < cand_seq <= hi_p0_bound`.
+/// - `cand.alive.hlc <= lo.alive.hlc`: existed at or before `lo`'s deletion.
+/// - Initial worksheet grid axes (natural `peer_id == 0` axes or the initial grid axes of an
+///   `add_sheet` worksheet) exist since worksheet creation even when lazily materialized or
+///   restored via `Undo` after `t_lo`, provided their natural/initial index lies in
+///   `(lo_bound, hi_bound]`.
 #[cfg(feature = "collab")]
 fn is_valid_after_dead_lo<Id: StableAxisId>(
     cand_id: Id,
@@ -1590,54 +1591,84 @@ fn is_valid_after_dead_lo<Id: StableAxisId>(
     lo_id: Id,
     lo_entry: Option<&AxisEntry<Id>>,
     hi_p0_bound: Option<u64>,
+    init_axes: Option<&[Id]>,
+    hi_init_bound: Option<usize>,
 ) -> bool {
     let (Some(cand_e), Some(lo_e)) = (cand_entry, lo_entry) else {
         return false;
     };
-    let t_lo = lo_e.alive.hlc;
-    if cand_e.alive.hlc <= t_lo {
+    if cand_e.alive.hlc <= lo_e.alive.hlc {
         return true;
     }
-    // Lazy natural `peer_id == 0` grid axes conceptually exist since worksheet creation even when
-    // materialized into `CollabReplica` after `t_lo`, provided their natural sequence lies after
-    // `lo_id` (when `lo_id` is `peer_id == 0`) and does not exceed `hi_p0_bound`.
     let (cand_owner, cand_seq) = axis_owner_peer32(cand_id);
-    if cand_owner != BOOTSTRAP_PEER_ID {
-        return false;
+    if cand_owner == BOOTSTRAP_PEER_ID {
+        let Some(max_p0_seq) = hi_p0_bound else {
+            return false;
+        };
+        if cand_seq > max_p0_seq {
+            return false;
+        }
+        let (lo_owner, lo_seq) = axis_owner_peer32(lo_id);
+        return !(lo_owner == BOOTSTRAP_PEER_ID && cand_seq <= lo_seq);
     }
-    let Some(max_p0_seq) = hi_p0_bound else {
-        return false;
-    };
-    if cand_seq > max_p0_seq {
-        return false;
+    if let (Some(axes), Some(max_init_idx)) = (init_axes, hi_init_bound) {
+        if let Some(cand_idx) = axes.iter().position(|&x| x == cand_id) {
+            if cand_idx > max_init_idx {
+                return false;
+            }
+            let lo_init_idx = axes.iter().position(|&x| x == lo_id);
+            return lo_init_idx.map_or(true, |li| cand_idx > li);
+        }
     }
-    let (lo_owner, lo_seq) = axis_owner_peer32(lo_id);
-    !(lo_owner == BOOTSTRAP_PEER_ID && cand_seq <= lo_seq)
+    false
 }
 
 /// Pure [`CompactedState`] causal predicate for live candidates before a tombstoned upper
-/// range boundary `hi_id`: valid iff `cand.alive.hlc <= hi.alive.hlc` and not an unmoved natural
-/// `peer_id == 0` axis strictly beyond `hi_id`.
+/// range boundary `hi_id`:
+/// - `cand.alive.hlc <= hi.alive.hlc` (excluding unmoved lazy `peer_id == 0` axes strictly beyond
+///   `hi_id`), OR
+/// - An initial worksheet grid axis (natural `peer_id == 0` axis or initial grid axis of an
+///   `add_sheet` worksheet) lying strictly inside `(lo_bound, hi_bound)` that was deleted after
+///   `hi_id` and subsequently restored via `Undo`.
 #[cfg(feature = "collab")]
 fn is_valid_before_dead_hi<Id: StableAxisId>(
     cand_id: Id,
     cand_entry: Option<&AxisEntry<Id>>,
     hi_id: Id,
     hi_entry: Option<&AxisEntry<Id>>,
+    lo_p0_bound: Option<u64>,
+    init_axes: Option<&[Id]>,
+    lo_init_bound: Option<usize>,
 ) -> bool {
     let (Some(cand_e), Some(hi_e)) = (cand_entry, hi_entry) else {
         return false;
     };
-    let t_hi = hi_e.alive.hlc;
-    if cand_e.alive.hlc > t_hi {
-        return false;
-    }
     let (cand_owner, cand_seq) = axis_owner_peer32(cand_id);
     let (hi_owner, hi_seq) = axis_owner_peer32(hi_id);
-    !(cand_owner == BOOTSTRAP_PEER_ID
-        && hi_owner == BOOTSTRAP_PEER_ID
-        && cand_e.pos.hlc == cand_e.alive.hlc
-        && cand_seq > hi_seq)
+    if cand_e.alive.hlc <= hi_e.alive.hlc {
+        return !(cand_owner == BOOTSTRAP_PEER_ID
+            && hi_owner == BOOTSTRAP_PEER_ID
+            && cand_e.pos.hlc == cand_e.alive.hlc
+            && cand_seq > hi_seq);
+    }
+    if cand_owner == BOOTSTRAP_PEER_ID {
+        if hi_owner != BOOTSTRAP_PEER_ID || cand_seq >= hi_seq {
+            return false;
+        }
+        return lo_p0_bound.map_or(true, |min_p0| cand_seq > min_p0);
+    }
+    if let Some(axes) = init_axes {
+        if let (Some(cand_idx), Some(hi_idx)) = (
+            axes.iter().position(|&x| x == cand_id),
+            axes.iter().position(|&x| x == hi_id),
+        ) {
+            if cand_idx >= hi_idx {
+                return false;
+            }
+            return lo_init_bound.map_or(true, |min_idx| cand_idx > min_idx);
+        }
+    }
+    false
 }
 
 #[cfg(feature = "collab")]
@@ -1645,6 +1676,7 @@ fn is_valid_before_dead_hi<Id: StableAxisId>(
 fn shrink_dead_row_range_via_collab(
     collab: &CollabReplica,
     snap: Option<&CompactedState>,
+    init_rows: Option<&[RowId]>,
     st: &SheetStore,
     sheet_id: SheetId,
     reg_live_len: usize,
@@ -1694,8 +1726,12 @@ fn shrink_dead_row_range_via_collab(
             let hi_alive = st.rows.contains(hi_id);
             let lo_entry = sheet_crdt.and_then(|sc| sc.rows.get(&lo_id));
             let hi_entry = sheet_crdt.and_then(|sc| sc.rows.get(&hi_id));
+            let (lo_owner, lo_seq) = axis_owner_peer32(lo_id);
+            let lo_p0_bound = (lo_owner == BOOTSTRAP_PEER_ID).then_some(lo_seq);
             let (hi_owner, hi_seq) = axis_owner_peer32(hi_id);
             let hi_p0_bound = (hi_owner == BOOTSTRAP_PEER_ID).then_some(hi_seq);
+            let lo_init_bound = init_rows.and_then(|axes| axes.iter().position(|&x| x == lo_id));
+            let hi_init_bound = init_rows.and_then(|axes| axes.iter().position(|&x| x == hi_id));
 
             let is_valid_survivor = |rid: RowId| -> bool {
                 if (lo_alive && rid == lo_id) || (hi_alive && rid == hi_id) {
@@ -1703,11 +1739,28 @@ fn shrink_dead_row_range_via_collab(
                 }
                 let cand_entry = sheet_crdt.and_then(|sc| sc.rows.get(&rid));
                 if !lo_alive
-                    && !is_valid_after_dead_lo(rid, cand_entry, lo_id, lo_entry, hi_p0_bound)
+                    && !is_valid_after_dead_lo(
+                        rid,
+                        cand_entry,
+                        lo_id,
+                        lo_entry,
+                        hi_p0_bound,
+                        init_rows,
+                        hi_init_bound,
+                    )
                 {
                     return false;
                 }
-                hi_alive || is_valid_before_dead_hi(rid, cand_entry, hi_id, hi_entry)
+                hi_alive
+                    || is_valid_before_dead_hi(
+                        rid,
+                        cand_entry,
+                        hi_id,
+                        hi_entry,
+                        lo_p0_bound,
+                        init_rows,
+                        lo_init_bound,
+                    )
             };
 
             let first_pos = candidates.iter().position(|&rid| is_valid_survivor(rid));
@@ -1762,6 +1815,8 @@ fn shrink_dead_row_range_via_collab(
                         dead_id,
                         dead_entry,
                         Some(u64::MAX),
+                        init_rows,
+                        Some(usize::MAX),
                     ) {
                         chosen_idx = start + offset;
                         break;
@@ -1786,6 +1841,7 @@ fn shrink_dead_row_range_via_collab(
 fn shrink_dead_col_range_via_collab(
     collab: &CollabReplica,
     snap: Option<&CompactedState>,
+    init_cols: Option<&[ColId]>,
     st: &SheetStore,
     sheet_id: SheetId,
     reg_live_len: usize,
@@ -1835,8 +1891,12 @@ fn shrink_dead_col_range_via_collab(
             let hi_alive = st.cols.contains(hi_id);
             let lo_entry = sheet_crdt.and_then(|sc| sc.cols.get(&lo_id));
             let hi_entry = sheet_crdt.and_then(|sc| sc.cols.get(&hi_id));
+            let (lo_owner, lo_seq) = axis_owner_peer32(lo_id);
+            let lo_p0_bound = (lo_owner == BOOTSTRAP_PEER_ID).then_some(lo_seq);
             let (hi_owner, hi_seq) = axis_owner_peer32(hi_id);
             let hi_p0_bound = (hi_owner == BOOTSTRAP_PEER_ID).then_some(hi_seq);
+            let lo_init_bound = init_cols.and_then(|axes| axes.iter().position(|&x| x == lo_id));
+            let hi_init_bound = init_cols.and_then(|axes| axes.iter().position(|&x| x == hi_id));
 
             let is_valid_survivor = |cid: ColId| -> bool {
                 if (lo_alive && cid == lo_id) || (hi_alive && cid == hi_id) {
@@ -1844,11 +1904,28 @@ fn shrink_dead_col_range_via_collab(
                 }
                 let cand_entry = sheet_crdt.and_then(|sc| sc.cols.get(&cid));
                 if !lo_alive
-                    && !is_valid_after_dead_lo(cid, cand_entry, lo_id, lo_entry, hi_p0_bound)
+                    && !is_valid_after_dead_lo(
+                        cid,
+                        cand_entry,
+                        lo_id,
+                        lo_entry,
+                        hi_p0_bound,
+                        init_cols,
+                        hi_init_bound,
+                    )
                 {
                     return false;
                 }
-                hi_alive || is_valid_before_dead_hi(cid, cand_entry, hi_id, hi_entry)
+                hi_alive
+                    || is_valid_before_dead_hi(
+                        cid,
+                        cand_entry,
+                        hi_id,
+                        hi_entry,
+                        lo_p0_bound,
+                        init_cols,
+                        lo_init_bound,
+                    )
             };
 
             let first_pos = candidates.iter().position(|&cid| is_valid_survivor(cid));
@@ -1903,6 +1980,8 @@ fn shrink_dead_col_range_via_collab(
                         dead_id,
                         dead_entry,
                         Some(u64::MAX),
+                        init_cols,
+                        Some(usize::MAX),
                     ) {
                         chosen_idx = start + offset;
                         break;
@@ -1980,13 +2059,6 @@ impl<'a> CollabProjectionCtx<'a> {
         let meta = (reg_len, max_p0);
         self.col_meta.insert(sid, meta);
         meta
-    }
-
-    fn ensure_compacted_state(&mut self, rep: &CollabReplica) {
-        if self.compacted_state.is_none() {
-            let snap_bytes = rep.export_compacted_snapshot(self.wb);
-            self.compacted_state = decode_compacted_state(&snap_bytes).ok();
-        }
     }
 
     fn ensure_named_initial_axes(&mut self, rep: &CollabReplica) -> &NamedSheetInitialAxesMap {
@@ -2182,10 +2254,17 @@ impl<'a> CollabProjectionCtx<'a> {
                                             .is_none())
                                 {
                                     let (reg_r_len, _) = self.sheet_row_meta(rep, st, target_sid);
-                                    self.ensure_compacted_state(rep);
+                                    let _ = self.ensure_named_initial_axes(rep);
+                                    let init_rows = self
+                                        .named_initial_axes
+                                        .as_ref()
+                                        .and_then(|m| m.get(&target_sid))
+                                        .map(|(r, _)| r.as_slice())
+                                        .filter(|s| !s.is_empty());
                                     if let Some((sr1, sr2)) = shrink_dead_row_range_via_collab(
                                         rep,
                                         self.compacted_state.as_ref(),
+                                        init_rows,
                                         st,
                                         target_sid,
                                         reg_r_len,
@@ -2206,10 +2285,17 @@ impl<'a> CollabProjectionCtx<'a> {
                                             .is_none())
                                 {
                                     let (reg_c_len, _) = self.sheet_col_meta(rep, st, target_sid);
-                                    self.ensure_compacted_state(rep);
+                                    let _ = self.ensure_named_initial_axes(rep);
+                                    let init_cols = self
+                                        .named_initial_axes
+                                        .as_ref()
+                                        .and_then(|m| m.get(&target_sid))
+                                        .map(|(_, c)| c.as_slice())
+                                        .filter(|s| !s.is_empty());
                                     if let Some((sc1, sc2)) = shrink_dead_col_range_via_collab(
                                         rep,
                                         self.compacted_state.as_ref(),
+                                        init_cols,
                                         st,
                                         target_sid,
                                         reg_c_len,

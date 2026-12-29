@@ -3180,14 +3180,16 @@ impl WorkbookEngine {
             let mut example_rows: Vec<(u32, Vec<String>, String)> = Vec::new();
             let mut unfilled_vrows: Vec<u32> = Vec::new();
             for r in b_top..=b_bot {
-                if is_merged_slave(r, target_col) || !row_has_any_fast(store, r, &source_cols) {
+                if is_protected_target(store, r, target_col)
+                    || !row_has_any_fast(store, r, &source_cols)
+                {
                     continue;
                 }
                 if cell_non_empty_fast(store, r, target_col) {
                     if example_rows.len() < 64 {
                         example_rows.push((r, read_sources(store, r), cell_text(store, r, target_col)));
                     }
-                } else if !is_protected_target(store, r, target_col) {
+                } else {
                     unfilled_vrows.push(r);
                 }
             }
@@ -3508,7 +3510,6 @@ impl WorkbookEngine {
             let mut touched = Vec::with_capacity(to_fill.len());
             for (row, text) in &to_fill {
                 let coord = engine.coord_at(sheet_u16, *row, target_col)?;
-                engine.retire_formula_if_present(coord);
                 let cell_val = if examples_are_numeric && !text.starts_with('=') {
                     if let Some((num, ParsedTextNumberKind::Plain)) =
                         parse_text_as_number(text, &engine.culture)

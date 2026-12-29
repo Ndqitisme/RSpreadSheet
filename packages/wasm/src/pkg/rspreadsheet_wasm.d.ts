@@ -80,6 +80,11 @@ export class WorkbookEngine {
      */
     clear_filters(sheet: number, now_ms: number): void;
     /**
+     * Resets cell formatting in `range` back to the workbook's default `Normal` style (`xf[0]`),
+     * preserving cell values, formulas, comments, and hyperlinks.
+     */
+    clear_formats(sheet: number, range: Uint32Array | number[], now_ms: number): void;
+    /**
      * Clears values and formulas in `range`, keeping formatting.
      */
     clear_range(sheet: number, range: Uint32Array | number[], now_ms: number): void;
@@ -843,6 +848,7 @@ export interface InitOutput {
     readonly workbookengine_change_case: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number];
     readonly workbookengine_clear_conditional_formats: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly workbookengine_clear_filters: (a: number, b: number, c: number) => [number, number];
+    readonly workbookengine_clear_formats: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly workbookengine_clear_range: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly workbookengine_clear_unsupported_content: (a: number) => void;
     readonly workbookengine_col_at: (a: number, b: number, c: number) => number;

@@ -435,6 +435,10 @@ pub struct EvalSession<'a> {
     pub active_cells: &'a [CellCoord],
     pub(crate) active_set: Option<&'a HashSet<CellCoord>>,
     pub(crate) evaluated_cells: Option<&'a HashSet<CellCoord>>,
+    /// Populated when evaluating a formula with lazy conditional branches (`IF`/`IFS`/`SWITCH`/
+    /// `CHOOSE`/`IFERROR`/`IFNA`) so dirty branch precedents skipped by `ForcePrecs` are evaluated
+    /// on-demand via `AfterLateDirty` only when their branch is actually taken.
+    pub(crate) queued_cells: Option<&'a HashSet<CellCoord>>,
     pub(crate) include_evaluated_reads: bool,
     /// True only when at least one cell on `active_cells` has downstream dependents (so clean
     /// formula reads by leaf formulas skip `read_formulas` tracking and forward BFS completely).
@@ -486,7 +490,16 @@ impl<'a> EvalSession<'a> {
 
     #[inline]
     pub(crate) fn record_unevaluated_formula_read(&self, coord: CellCoord) {
-        if !self.track_uneval_reads || coord == self.caller || self.is_active_cell(coord) {
+        if coord == self.caller || self.is_active_cell(coord) {
+            return;
+        }
+        if self.queued_cells.is_some_and(|q| q.contains(&coord))
+            && !self.evaluated_cells.is_some_and(|ev| ev.contains(&coord))
+        {
+            self.read_formulas.borrow_mut().record(coord);
+            return;
+        }
+        if !self.track_uneval_reads {
             return;
         }
         if !self.include_evaluated_reads
@@ -540,9 +553,15 @@ impl<'a> EvalSession<'a> {
                     if self.is_active_cell(owner) {
                         self.record_cycle_hit(owner);
                         hit = true;
-                    } else if self.track_uneval_reads {
+                    } else if self.track_uneval_reads || self.queued_cells.is_some() {
                         self.record_unevaluated_formula_read(owner);
                     }
+                });
+        }
+        if !hit && self.queued_cells.is_some() {
+            self.graph
+                .record_queued_formulas_in_rect(self.wb, sheet, rect, |fc| {
+                    self.record_unevaluated_formula_read(fc);
                 });
         }
         hit
@@ -1748,7 +1767,8 @@ impl<'a> EvalSession<'a> {
                     });
             }
         }
-        let need_observe = is_local_sheet && (active_in_rect || self.track_uneval_reads);
+        let observe_reads = self.track_uneval_reads || self.queued_cells.is_some();
+        let need_observe = is_local_sheet && (active_in_rect || observe_reads);
         let has_unattached = need_observe && self.graph.has_unattached_formulas();
         let has_spills = need_observe && self.graph.has_any_spills();
         let mut observe_and_call = |vr: u32, vc: u32, rid: RowId, cid: ColId, view: CellView| {
@@ -1761,7 +1781,7 @@ impl<'a> EvalSession<'a> {
                         return;
                     }
                 }
-                if self.track_uneval_reads {
+                if observe_reads {
                     if view.formula.is_some()
                         || (has_unattached && self.graph.has_formula_coord(coord))
                     {
@@ -1989,9 +2009,10 @@ impl<'a> EvalSession<'a> {
                         return EvalScalar::Error(CellError::Calc);
                     }
                 }
+                let observe_reads = self.track_uneval_reads || self.queued_cells.is_some();
                 let cell_view = if !self.overlay_values.is_empty() {
                     if let Some(ov) = self.overlay_values.get(&coord) {
-                        if self.track_uneval_reads {
+                        if observe_reads {
                             if sheet.get_formula(rid, cid).is_some()
                                 || (self.graph.has_unattached_formulas()
                                     && self.graph.has_formula_coord(coord))
@@ -2011,7 +2032,7 @@ impl<'a> EvalSession<'a> {
                 } else {
                     sheet.get_cell(rid, cid)
                 };
-                if self.track_uneval_reads {
+                if observe_reads {
                     if cell_view.formula.is_some()
                         || (self.graph.has_unattached_formulas()
                             && self.graph.has_formula_coord(coord))
@@ -2051,9 +2072,10 @@ impl<'a> EvalSession<'a> {
                         return (EvalScalar::Error(CellError::Calc), Some(hit));
                     }
                 }
+                let observe_reads = self.track_uneval_reads || self.queued_cells.is_some();
                 if !self.overlay_values.is_empty() {
                     if let Some(ov) = self.overlay_values.get(&coord) {
-                        if self.track_uneval_reads {
+                        if observe_reads {
                             if sheet.get_formula(rid, cid).is_some()
                                 || (self.graph.has_unattached_formulas()
                                     && self.graph.has_formula_coord(coord))
@@ -2071,7 +2093,7 @@ impl<'a> EvalSession<'a> {
                     }
                 }
                 let cell_view = sheet.get_cell(rid, cid);
-                if self.track_uneval_reads {
+                if observe_reads {
                     if cell_view.formula.is_some()
                         || (self.graph.has_unattached_formulas()
                             && self.graph.has_formula_coord(coord))
@@ -4793,10 +4815,68 @@ impl<'a> EvalSession<'a> {
 #[inline]
 fn builtin_arg_forces_array_context(upper: &str, arg_idx: usize) -> bool {
     match upper {
-        "INDEX" => arg_idx == 0,
-        "LOOKUP" => arg_idx >= 1,
-        "AGGREGATE" => arg_idx == 2,
-        "SUMPRODUCT"
+        "INDEX"
+        | "LARGE"
+        | "SMALL"
+        | "PERCENTILE"
+        | "PERCENTILE.INC"
+        | "PERCENTILE.EXC"
+        | "QUARTILE"
+        | "QUARTILE.INC"
+        | "QUARTILE.EXC"
+        | "PERCENTRANK"
+        | "PERCENTRANK.INC"
+        | "PERCENTRANK.EXC"
+        | "Z.TEST"
+        | "ZTEST"
+        | "TRIMMEAN"
+        | "ARRAYTOTEXT"
+        | "IRR"
+        | "MIRR" => arg_idx == 0,
+        "MATCH" | "RANK" | "RANK.EQ" | "RANK.AVG" | "VLOOKUP" | "HLOOKUP" => arg_idx == 1,
+        "XIRR" => arg_idx <= 1,
+        "LOOKUP" | "NPV" | "XNPV" | "FORECAST" | "FORECAST.LINEAR" => arg_idx >= 1,
+        "TEXTJOIN" | "AGGREGATE" => arg_idx >= 2,
+        "SERIESSUM" => arg_idx == 3,
+        "SUM"
+        | "SUMSQ"
+        | "PRODUCT"
+        | "AVERAGE"
+        | "AVERAGEA"
+        | "MIN"
+        | "MINA"
+        | "MAX"
+        | "MAXA"
+        | "MEDIAN"
+        | "COUNT"
+        | "COUNTA"
+        | "STDEV"
+        | "STDEV.S"
+        | "STDEVP"
+        | "STDEV.P"
+        | "STDEVA"
+        | "STDEVPA"
+        | "VAR"
+        | "VAR.S"
+        | "VARP"
+        | "VAR.P"
+        | "VARA"
+        | "VARPA"
+        | "AVEDEV"
+        | "DEVSQ"
+        | "GEOMEAN"
+        | "HARMEAN"
+        | "KURT"
+        | "SKEW"
+        | "SKEW.P"
+        | "MODE"
+        | "MODE.SNGL"
+        | "MODE.MULT"
+        | "AND"
+        | "OR"
+        | "XOR"
+        | "CONCAT"
+        | "SUMPRODUCT"
         | "FREQUENCY"
         | "MMULT"
         | "MDETERM"
@@ -4818,8 +4898,6 @@ fn builtin_arg_forces_array_context(upper: &str, arg_idx: usize) -> bool {
         | "SLOPE"
         | "INTERCEPT"
         | "STEYX"
-        | "FORECAST"
-        | "FORECAST.LINEAR"
         | "CHISQ.TEST"
         | "CHITEST"
         | "F.TEST"
@@ -4827,12 +4905,6 @@ fn builtin_arg_forces_array_context(upper: &str, arg_idx: usize) -> bool {
         | "T.TEST"
         | "TTEST"
         | "PROB"
-        | "SERIESSUM"
-        | "NPV"
-        | "XNPV"
-        | "IRR"
-        | "XIRR"
-        | "MIRR"
         | "FILTER"
         | "SORT"
         | "SORTBY"

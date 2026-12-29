@@ -566,3 +566,212 @@ fn custom_function_plugin_and_defined_names() {
     assert_eq!(num_at(&wb, s0, 0, 1), 108.0);
     assert_eq!(num_at(&wb, s0, 0, 2), 70.0); // (10*2+5) + (20*2+5) = 25 + 45 = 70
 }
+
+#[test]
+fn regression_b2_circular_and_conditional_if_formulas_are_100_percent_entry_order_independent() {
+    let perms_2: &[[usize; 2]] = &[[0, 1], [1, 0]];
+    let perms_3: &[[usize; 3]] = &[
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+
+    // 1. 2-cell latent IF cycle (and coordinate-swapped mirror) + toggle active/inactive:
+    //    C1 = 0, A1 = `=IF(C1=1, B1, 10)`, B1 = `=A1+1` -> A1=10, B1=11 regardless of entry order!
+    for swap_ab in [false, true] {
+        for perm in perms_2 {
+            let mut wb = Workbook::new();
+            let s0 = wb.active_sheet;
+            let mut calc = CalcGraph::new();
+            let c1 = set_num(&mut wb, s0, 0, 2, 0.0);
+
+            let specs: [(u32, u32, &str); 2] = if !swap_ab {
+                [(0, 0, "=IF(C1=1, B1, 10)"), (0, 1, "=A1+1")]
+            } else {
+                [(0, 0, "=B1+1"), (0, 1, "=IF(C1=1, A1, 10)")]
+            };
+            let mut last_rep = Default::default();
+            for &idx in perm {
+                let (r, c, f) = specs[idx];
+                let (_, seed) = set_formula(&mut wb, &mut calc, s0, r, c, f);
+                last_rep = calc.recalculate_dirty(&mut wb, &[seed]);
+            }
+
+            let (exp_a1, exp_b1) = if !swap_ab { (10.0, 11.0) } else { (11.0, 10.0) };
+            assert_eq!(
+                val_at(&wb, s0, 0, 0),
+                CellValue::Number(exp_a1),
+                "swap={swap_ab}, perm={perm:?}: A1 mismatch after incremental entry"
+            );
+            assert_eq!(
+                val_at(&wb, s0, 0, 1),
+                CellValue::Number(exp_b1),
+                "swap={swap_ab}, perm={perm:?}: B1 mismatch after incremental entry"
+            );
+            assert!(
+                last_rep.circular_cells.is_empty(),
+                "swap={swap_ab}, perm={perm:?}: untaken IF branch must not report circular_cells"
+            );
+
+            // `recalculate_all` must also produce identical results!
+            let rep_all = calc.recalculate_all(&mut wb);
+            assert_eq!(val_at(&wb, s0, 0, 0), CellValue::Number(exp_a1));
+            assert_eq!(val_at(&wb, s0, 0, 1), CellValue::Number(exp_b1));
+            assert!(rep_all.circular_cells.is_empty());
+
+            // Toggling C1 -> 1 activates the real cycle -> BOTH cells must become #CALC!
+            wb.sheet_mut(s0)
+                .unwrap()
+                .set_value(c1.1, c1.2, CellValue::Number(1.0));
+            let rep_active = calc.recalculate_dirty(&mut wb, &[c1]);
+            assert_eq!(val_at(&wb, s0, 0, 0), CellValue::Error(CellError::Calc));
+            assert_eq!(val_at(&wb, s0, 0, 1), CellValue::Error(CellError::Calc));
+            assert_eq!(rep_active.circular_cells.len(), 2);
+
+            // Toggling C1 -> 0 breaks the cycle -> BOTH cells must recover to (exp_a1, exp_b1)!
+            wb.sheet_mut(s0)
+                .unwrap()
+                .set_value(c1.1, c1.2, CellValue::Number(0.0));
+            let rep_recovered = calc.recalculate_dirty(&mut wb, &[c1]);
+            assert_eq!(val_at(&wb, s0, 0, 0), CellValue::Number(exp_a1));
+            assert_eq!(val_at(&wb, s0, 0, 1), CellValue::Number(exp_b1));
+            assert!(rep_recovered.circular_cells.is_empty());
+        }
+    }
+
+    // 2. 3-cell conditional chain across ALL 6 entry permutations (D1=0 inactive DAG vs D1=1 active 3-cycle):
+    for d1_val in [0.0, 1.0] {
+        for perm in perms_3 {
+            let mut wb = Workbook::new();
+            let s0 = wb.active_sheet;
+            let mut calc = CalcGraph::new();
+            set_num(&mut wb, s0, 0, 3, d1_val); // D1
+
+            let specs = [
+                (0u32, 0u32, "=IF(D1=1, C1, 10)"),
+                (0u32, 1u32, "=A1+1"),
+                (0u32, 2u32, "=B1+1"),
+            ];
+            let mut rep = Default::default();
+            for &idx in perm {
+                let (r, c, f) = specs[idx];
+                let (_, seed) = set_formula(&mut wb, &mut calc, s0, r, c, f);
+                rep = calc.recalculate_dirty(&mut wb, &[seed]);
+            }
+
+            if d1_val == 0.0 {
+                assert_eq!(
+                    (
+                        val_at(&wb, s0, 0, 0),
+                        val_at(&wb, s0, 0, 1),
+                        val_at(&wb, s0, 0, 2)
+                    ),
+                    (
+                        CellValue::Number(10.0),
+                        CellValue::Number(11.0),
+                        CellValue::Number(12.0)
+                    ),
+                    "3-cell D1=0 perm={perm:?} must evaluate to (10, 11, 12)"
+                );
+                assert!(rep.circular_cells.is_empty());
+            } else {
+                assert_eq!(
+                    (
+                        val_at(&wb, s0, 0, 0),
+                        val_at(&wb, s0, 0, 1),
+                        val_at(&wb, s0, 0, 2)
+                    ),
+                    (
+                        CellValue::Error(CellError::Calc),
+                        CellValue::Error(CellError::Calc),
+                        CellValue::Error(CellError::Calc)
+                    ),
+                    "3-cell D1=1 perm={perm:?} must evaluate all 3 cycle members to #CALC!"
+                );
+                assert_eq!(rep.circular_cells.len(), 3);
+            }
+        }
+    }
+
+    // 3. Mutual conditional DAG (`A1 = IF(C1=0, B1+5, 10)`, `B1 = IF(C1=1, A1+5, 20)`):
+    for (c1_val, exp_a1, exp_b1) in [(0.0, 25.0, 20.0), (1.0, 10.0, 15.0)] {
+        for perm in perms_2 {
+            let mut wb = Workbook::new();
+            let s0 = wb.active_sheet;
+            let mut calc = CalcGraph::new();
+            set_num(&mut wb, s0, 0, 2, c1_val);
+            let specs = [
+                (0u32, 0u32, "=IF(C1=0, B1+5, 10)"),
+                (0u32, 1u32, "=IF(C1=1, A1+5, 20)"),
+            ];
+            let mut rep = Default::default();
+            for &idx in perm {
+                let (r, c, f) = specs[idx];
+                let (_, seed) = set_formula(&mut wb, &mut calc, s0, r, c, f);
+                rep = calc.recalculate_dirty(&mut wb, &[seed]);
+            }
+            assert_eq!(
+                (val_at(&wb, s0, 0, 0), val_at(&wb, s0, 0, 1)),
+                (CellValue::Number(exp_a1), CellValue::Number(exp_b1)),
+                "mutual conditional DAG C1={c1_val} perm={perm:?} mismatch"
+            );
+            assert!(rep.circular_cells.is_empty());
+        }
+    }
+
+    // 4. `IFERROR` downstream observer of a real 2-cycle + `CHOOSE` / `IFS` / `SWITCH` latent branches + Cross-sheet:
+    for perm in perms_3 {
+        let mut wb = Workbook::new();
+        let s0 = wb.active_sheet;
+        let mut calc = CalcGraph::new();
+        let specs = [
+            (0u32, 0u32, "=IFERROR(B1, 99)"),
+            (0u32, 1u32, "=C1+1"),
+            (0u32, 2u32, "=B1+1"),
+        ];
+        let mut rep = Default::default();
+        for &idx in perm {
+            let (r, c, f) = specs[idx];
+            let (_, seed) = set_formula(&mut wb, &mut calc, s0, r, c, f);
+            rep = calc.recalculate_dirty(&mut wb, &[seed]);
+        }
+        assert_eq!(
+            (
+                val_at(&wb, s0, 0, 0),
+                val_at(&wb, s0, 0, 1),
+                val_at(&wb, s0, 0, 2)
+            ),
+            (
+                CellValue::Number(99.0),
+                CellValue::Error(CellError::Calc),
+                CellValue::Error(CellError::Calc)
+            ),
+            "IFERROR observer perm={perm:?} mismatch"
+        );
+        assert_eq!(rep.circular_cells.len(), 2);
+    }
+
+    for perm in perms_2 {
+        let mut wb = Workbook::new();
+        let s0 = wb.active_sheet;
+        let s1 = wb.add_sheet("Sheet2").unwrap();
+        let mut calc = CalcGraph::new();
+        set_num(&mut wb, s0, 0, 2, 2.0); // Sheet1!C1 = 2
+        let specs = [
+            (s0, 0u32, 0u32, "=CHOOSE(C1, Sheet2!A1, 50)"),
+            (s1, 0u32, 0u32, "=Sheet1!A1*2"),
+        ];
+        let mut rep = Default::default();
+        for &idx in perm {
+            let (sid, r, c, f) = specs[idx];
+            let (_, seed) = set_formula(&mut wb, &mut calc, sid, r, c, f);
+            rep = calc.recalculate_dirty(&mut wb, &[seed]);
+        }
+        assert_eq!(val_at(&wb, s0, 0, 0), CellValue::Number(50.0));
+        assert_eq!(val_at(&wb, s1, 0, 0), CellValue::Number(100.0));
+        assert!(rep.circular_cells.is_empty());
+    }
+}

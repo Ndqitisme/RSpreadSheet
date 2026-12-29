@@ -412,6 +412,7 @@ fn t2_d3_rswb_stream_decoder_load_session_handles_1byte_magic_splits_and_rejects
     );
 }
 
+#[cfg(feature = "collab")]
 #[test]
 fn pr_review_3_collab_preserves_legacy_implicit_and_modern_dynamic_array_flags() {
     use rspreadsheet_model::{CellCoord, CellValue, FormulaId, Workbook};
@@ -517,4 +518,885 @@ fn pr_review_3_collab_preserves_legacy_implicit_and_modern_dynamic_array_flags()
         b2_snippet.contains("<f>A1:A3*10</f>") && !b2_snippet.contains("t=\"array\""),
         "legacy B2 must export without t=\"array\", got: {b2_snippet}"
     );
+}
+
+#[test]
+fn regression_a1_loaded_workbook_overwrites_preserve_formulas_on_undo() {
+    use rspreadsheet_model::{CellCoord, CellValue, FormulaId, Workbook};
+    use rspreadsheet_xlsx::FormulaExport;
+
+    // Build a workbook with:
+    // - A1 = 1, B1 = `=A1*2` (cached 2)
+    // - A2 = 10, B2 = `=A2*3` (cached 30)
+    // - A3 = "Nguyen Van", C1 = "An", C2 = "Binh", D1 = "Nguyen Van An", D2 = `=A1*2` (cached 2, overwritten by flash_fill)
+    // - A4 = "Nguyen Thi" (for flash_fill context)
+    // - E1 = "Alpha,Beta", F1 = `=A1*2` (cached 2, overwritten by split_text)
+    // - G1 = unparseable verbatim formula `_xlfn.FUTURE_VENDOR_OP(A1;;)` with cached 42
+    // - Rows 6..=9 (indices 5..=8) in cols H..I (7..=8) for sort / remove_duplicates / remove_blank_rows / randomize_range
+    let mut wb = Workbook::new();
+    let s0 = wb.active_sheet;
+    let sh = wb.sheet_mut(s0).unwrap();
+    sh.ensure_grid_size(20, 14).unwrap();
+    let mut fsrc = MapFormulaSource::default();
+    let put_num = |sh: &mut rspreadsheet_model::SheetStore, r: u32, c: u32, v: f64| {
+        let (rid, cid) = sh.cell_ids_at(r, c).unwrap();
+        sh.set_value(rid, cid, CellValue::Number(v));
+    };
+    let put_txt = |wb: &mut Workbook, r: u32, c: u32, s: &str| {
+        let sid = wb.strings.intern(s);
+        let sh = wb.sheet_mut(s0).unwrap();
+        let (rid, cid) = sh.cell_ids_at(r, c).unwrap();
+        sh.set_value(rid, cid, CellValue::Text(sid));
+    };
+    let mut next_fid = 1u32;
+    let mut put_fmla =
+        |wb: &mut Workbook, fsrc: &mut MapFormulaSource, r: u32, c: u32, xml: &str, cached: f64| {
+            let sh = wb.sheet_mut(s0).unwrap();
+            let (rid, cid) = sh.cell_ids_at(r, c).unwrap();
+            sh.set_value(rid, cid, CellValue::Number(cached));
+            sh.set_formula(rid, cid, Some(FormulaId(next_fid)));
+            next_fid += 1;
+            fsrc.insert_coord(
+                CellCoord::new(s0, rid, cid),
+                FormulaExport {
+                    xml_formula: xml.to_string(),
+                    is_dynamic_array: false,
+                    spill_ref: None,
+                },
+            );
+        };
+
+    {
+        let sh = wb.sheet_mut(s0).unwrap();
+        put_num(sh, 0, 0, 1.0); // A1 = 1
+        put_num(sh, 1, 0, 10.0); // A2 = 10
+    }
+    put_fmla(&mut wb, &mut fsrc, 0, 1, "A1*2", 2.0); // B1 = =A1*2 -> 2
+    put_fmla(&mut wb, &mut fsrc, 1, 1, "A2*3", 30.0); // B2 = =A2*3 -> 30
+    put_txt(&mut wb, 12, 0, "Nguyen An"); // A13
+    put_txt(&mut wb, 13, 0, "Tran Binh"); // A14
+    put_txt(&mut wb, 14, 0, "Le Cuong"); // A15
+    put_txt(&mut wb, 12, 1, "An"); // B13 seed for flash_fill (B14 blank, B15 formula =A1*2)
+    put_fmla(&mut wb, &mut fsrc, 14, 1, "A1*2", 2.0); // B15 = =A1*2 -> 2
+    put_txt(&mut wb, 0, 8, "Alpha,Beta"); // I1 (separated by >=2 blank cols from D!)
+    put_fmla(&mut wb, &mut fsrc, 0, 9, "A1*2", 2.0); // J1 = =A1*2 -> 2
+    put_fmla(&mut wb, &mut fsrc, 0, 10, "FUTURE_BAD_SYNTAX((A1)", 42.0); // K1 verbatim -> 42
+
+    // Data block H6:I9 (rows 5..=8, cols 7..=8):
+    // Row 5: H6="Dup", I6=100
+    // Row 6: H7="Dup", I7=`=A1*2` (removed by remove_duplicates!)
+    // Row 7: blank (H8="", I8="")
+    // Row 8: H9="Unique", I9=`=A1*2` (compacted up over blank row 7 by remove_blank_rows!)
+    put_txt(&mut wb, 5, 7, "Dup");
+    {
+        let sh = wb.sheet_mut(s0).unwrap();
+        put_num(sh, 5, 8, 100.0);
+    }
+    put_txt(&mut wb, 6, 7, "Dup");
+    put_fmla(&mut wb, &mut fsrc, 6, 8, "A1*2", 2.0);
+    put_txt(&mut wb, 8, 7, "Unique");
+    put_fmla(&mut wb, &mut fsrc, 8, 8, "A1*2", 2.0);
+
+    let xlsx_bytes = write_xlsx_bytes_with_xf0(&wb, &fsrc, None).unwrap();
+    let seed_for_rswb = WorkbookEngine::load_bytes_native(&xlsx_bytes, false).unwrap();
+    let rswb_bytes = seed_for_rswb.export_rswb_native();
+
+    let load_via = |use_rswb: bool| -> WorkbookEngine {
+        let mut eng = if use_rswb {
+            let mut sess =
+                WorkbookLoadSession::begin_chunked_native(rswb_bytes.len(), false).unwrap();
+            for ch in rswb_bytes.chunks(97) {
+                sess.push_chunk_native(ch).unwrap();
+            }
+            sess.finish_chunks_native().unwrap();
+            while !sess.step_native(64).unwrap() {}
+            sess.finish_native().unwrap()
+        } else {
+            WorkbookEngine::load_bytes_native(&xlsx_bytes, false).unwrap()
+        };
+        eng.set_locale("en-US");
+        assert!(!eng.is_collab_bootstrapped());
+        eng
+    };
+
+    let assert_b1_live_formula = |eng: &mut WorkbookEngine, ctx: &str| {
+        assert_eq!(
+            eng.get_cell_formula(0, 0, 1).as_deref(),
+            Some("=A1*2"),
+            "{ctx}: B1 must keep formula =A1*2 after undo"
+        );
+        assert_eq!(
+            eng.get_cell_display(0, 0, 1),
+            "2",
+            "{ctx}: B1 must display 2 after undo"
+        );
+        // Prove B1 is genuinely bound in CalcGraph by mutating A1 -> 5 and undoing back to 1!
+        eng.set_cell_input_native(0, 0, 0, "5", 9000.0).unwrap();
+        assert_eq!(
+            eng.get_cell_display(0, 0, 1),
+            "10",
+            "{ctx}: B1 formula must recalculate dynamically when A1 changes"
+        );
+        assert!(eng.undo(9001.0));
+        assert_eq!(eng.get_cell_display(0, 0, 1), "2");
+    };
+
+    for use_rswb in [false, true] {
+        let tag = if use_rswb { "RSWB" } else { "XLSX" };
+
+        // 1. clear_range_native (Delete key) + undo + redo + undo
+        {
+            let mut eng = load_via(use_rswb);
+            eng.clear_range_native(0, &[0, 1, 0, 1], 100.0).unwrap();
+            assert_eq!(eng.get_cell_display(0, 0, 1), "");
+            assert_eq!(eng.get_cell_formula(0, 0, 1), None);
+            assert!(eng.undo(101.0));
+            assert!(!eng.is_collab_bootstrapped());
+            assert_b1_live_formula(&mut eng, &format!("{tag}/clear_range"));
+            // Redo clear, then undo again
+            eng.clear_range_native(0, &[0, 1, 0, 1], 102.0).unwrap();
+            assert!(eng.undo(103.0));
+            assert!(eng.redo(104.0));
+            assert_eq!(eng.get_cell_formula(0, 0, 1), None);
+            assert!(eng.undo(105.0));
+            assert_b1_live_formula(&mut eng, &format!("{tag}/clear_range_redo_undo"));
+        }
+
+        // 2. Direct manual overwrite (ungrouped & grouped: empty, number, auto-date, forced-text)
+        for input in ["", "99", "2026-12-29", "'0123"] {
+            let mut eng = load_via(use_rswb);
+            eng.set_cell_input_native(0, 0, 1, input, 200.0).unwrap();
+            assert_eq!(eng.get_cell_formula(0, 0, 1), None);
+            assert!(
+                eng.undo(201.0),
+                "{tag}/set_cell_input({input}) must undo in 1 step"
+            );
+            assert_b1_live_formula(&mut eng, &format!("{tag}/set_cell_input_ungrouped({input})"));
+
+            eng.begin_edit_group();
+            eng.set_cell_input_native(0, 0, 1, input, 202.0).unwrap();
+            eng.end_edit_group();
+            assert!(eng.undo(203.0));
+            assert_b1_live_formula(&mut eng, &format!("{tag}/set_cell_input_grouped({input})"));
+        }
+
+        // 3. apply_batch_tsv_native overwriting B1:B2
+        {
+            let mut eng = load_via(use_rswb);
+            eng.apply_batch_tsv_native(0, 0, 1, "777\n888", 300.0)
+                .unwrap();
+            assert_eq!(eng.get_cell_formula(0, 0, 1), None);
+            assert_eq!(eng.get_cell_formula(0, 1, 1), None);
+            assert!(eng.undo(301.0));
+            assert_b1_live_formula(&mut eng, &format!("{tag}/apply_batch_tsv"));
+            assert_eq!(eng.get_cell_formula(0, 1, 1).as_deref(), Some("=A2*3"));
+        }
+
+        // 4. Copy + Paste ("all" & "values") and external paste_cells_native overwriting B1
+        for mode in ["all", "values"] {
+            let mut eng = load_via(use_rswb);
+            eng.copy_range(0, &[0, 0, 0, 0], false); // copy plain A1=1
+            eng.paste_native(0, &[0, 1, 0, 1], mode, "none", false, false, 400.0)
+                .unwrap();
+            assert_eq!(eng.get_cell_formula(0, 0, 1), None);
+            assert!(eng.undo(401.0));
+            assert_b1_live_formula(&mut eng, &format!("{tag}/paste({mode})"));
+        }
+        {
+            let mut eng = load_via(use_rswb);
+            eng.paste_cells_native(
+                0,
+                &[0, 1, 0, 1],
+                &[],
+                "555",
+                None,
+                "",
+                &[],
+                "all",
+                "none",
+                false,
+                false,
+                410.0,
+            )
+            .unwrap();
+            assert_eq!(eng.get_cell_formula(0, 0, 1), None);
+            assert!(eng.undo(411.0));
+            assert_b1_live_formula(&mut eng, &format!("{tag}/paste_cells"));
+        }
+
+        // 5. Fill / Series: fill_range ("copy" & "series"), fill_right, fill_down, fill_steps
+        for fill_mode in ["copy", "series"] {
+            let mut eng = load_via(use_rswb);
+            // Drag fill horizontally from A1 (plain 1) over B1 (=A1*2)
+            eng.fill_range_native(0, &[0, 0, 0, 0], &[0, 0, 0, 1], fill_mode, 500.0)
+                .unwrap();
+            assert_eq!(eng.get_cell_formula(0, 0, 1), None);
+            assert!(eng.undo(501.0));
+            assert_b1_live_formula(&mut eng, &format!("{tag}/fill_range({fill_mode})"));
+        }
+        {
+            let mut eng = load_via(use_rswb);
+            assert_eq!(eng.fill_right(0, 0, 0, 0, 1), 1);
+            assert_eq!(eng.get_cell_formula(0, 0, 1), None);
+            assert!(eng.undo(510.0));
+            assert_b1_live_formula(&mut eng, &format!("{tag}/fill_right"));
+        }
+        {
+            let mut eng = load_via(use_rswb);
+            // Copy plain B13="An" down over B14..B15 (`B15` has `=A1*2`) via fill_down!
+            assert_eq!(eng.fill_down(0, 12, 1, 14, 1), 2);
+            assert_eq!(eng.get_cell_formula(0, 14, 1), None);
+            assert!(eng.undo(520.0));
+            assert_eq!(eng.get_cell_formula(0, 14, 1).as_deref(), Some("=A1*2"));
+            assert_eq!(eng.get_cell_display(0, 14, 1), "2");
+        }
+        {
+            let mut eng = load_via(use_rswb);
+            eng.fill_steps_native(0, &[0, 0, 0, 1], true, "linear", "10", "", 530.0)
+                .unwrap();
+            assert_eq!(eng.get_cell_formula(0, 0, 1), None);
+            assert!(eng.undo(531.0));
+            assert_b1_live_formula(&mut eng, &format!("{tag}/fill_steps"));
+        }
+
+        // 6. Smart Data & Goal Seek: flash_fill (fills B14 while protecting formula B15), randomize_range, goal_seek
+        {
+            let mut eng = load_via(use_rswb);
+            let ff_json = eng.flash_fill(0, 12, 1, 14, 1);
+            assert!(
+                ff_json.contains("\"filled\":1"),
+                "flash_fill expected 1 filled cell (B14, protecting formula B15), got {ff_json}"
+            );
+            assert_eq!(eng.get_cell_display(0, 13, 1), "Binh");
+            assert_eq!(eng.get_cell_formula(0, 14, 1).as_deref(), Some("=A1*2"));
+            assert!(eng.undo(600.0));
+            assert_eq!(eng.get_cell_display(0, 13, 1), "");
+            assert_eq!(eng.get_cell_formula(0, 14, 1).as_deref(), Some("=A1*2"));
+
+            // randomize_range over B13:B15 (shuffles plain B13="An", blank B14, and formula B15=`=A1*2`) + undo
+            let rnd_json = eng.randomize_range(0, 12, 1, 14, 1, 1.0);
+            assert!(rnd_json.contains("\"shuffledRows\":3"));
+            assert!(eng.undo(605.0));
+            assert_eq!(eng.get_cell_display(0, 12, 1), "An");
+            assert_eq!(eng.get_cell_display(0, 13, 1), "");
+            assert_eq!(
+                eng.get_cell_formula(0, 14, 1).as_deref(),
+                Some("=A1*2"),
+                "{tag}/randomize_range: B15 formula must survive undo"
+            );
+            assert_eq!(eng.get_cell_display(0, 14, 1), "2");
+
+            // goal_seek_native on A1 -> B1=20, plus undo
+            let gs = eng.goal_seek_native(0, (0, 1), 20.0, (0, 0), 610.0).unwrap();
+            assert!(gs.is_some());
+            assert_eq!(eng.get_cell_display(0, 0, 1), "20");
+            assert!(eng.undo(611.0));
+            assert_b1_live_formula(&mut eng, &format!("{tag}/goal_seek"));
+        }
+
+        // 7. Data Tools: split_text overwriting J1 (`=A1*2`), remove_duplicates, remove_blank_rows, sort_range
+        {
+            let mut eng = load_via(use_rswb);
+            eng.split_text_with_options_native(
+                0,
+                &[0, 8, 0, 8],
+                ",",
+                false,
+                None,
+                None,
+                &[],
+                &[0, 8],
+                700.0,
+            )
+            .unwrap();
+            assert_eq!(eng.get_cell_display(0, 0, 9), "Beta");
+            assert_eq!(eng.get_cell_formula(0, 0, 9), None);
+            assert!(eng.undo(701.0));
+            assert_eq!(
+                eng.get_cell_formula(0, 0, 9).as_deref(),
+                Some("=A1*2"),
+                "{tag}/split_text: J1 formula must survive undo"
+            );
+            assert_eq!(eng.get_cell_display(0, 0, 9), "2");
+        }
+        {
+            let mut eng = load_via(use_rswb);
+            let removed = eng
+                .remove_duplicates_native(0, &[5, 7, 8, 8], &[7], 710.0)
+                .unwrap();
+            assert_eq!(removed, 1);
+            assert!(eng.undo(711.0));
+            assert_eq!(
+                eng.get_cell_formula(0, 6, 8).as_deref(),
+                Some("=A1*2"),
+                "{tag}/remove_duplicates: I7 formula must survive undo"
+            );
+            assert_eq!(eng.get_cell_formula(0, 8, 8).as_deref(), Some("=A1*2"));
+        }
+        {
+            let mut eng = load_via(use_rswb);
+            let rb_json = eng.remove_blank_rows(0, 5, 7, 8, 8);
+            assert_eq!(rb_json, "{\"removedRows\":1}");
+            assert!(eng.undo(720.0));
+            assert_eq!(
+                eng.get_cell_formula(0, 6, 8).as_deref(),
+                Some("=A1*2"),
+                "{tag}/remove_blank_rows: I7 formula must survive undo"
+            );
+            assert_eq!(
+                eng.get_cell_formula(0, 8, 8).as_deref(),
+                Some("=A1*2"),
+                "{tag}/remove_blank_rows: I9 formula must survive undo"
+            );
+        }
+        {
+            let mut eng = load_via(use_rswb);
+            // Sort A1:B2 descending by col 0 -> plain/formula rows swap over loaded formula cells
+            eng.sort_range_native(0, &[0, 0, 1, 1], &[0, 0, 1, 0], &[], 730.0)
+                .unwrap();
+            assert!(eng.undo(731.0));
+            assert_b1_live_formula(&mut eng, &format!("{tag}/sort_range"));
+            assert_eq!(eng.get_cell_formula(0, 1, 1).as_deref(), Some("=A2*3"));
+        }
+
+        // 8. Verbatim unparseable formula K1 (`=FUTURE_BAD_SYNTAX((A1)` cached 42) survives clear + undo
+        {
+            let mut eng = load_via(use_rswb);
+            assert_eq!(
+                eng.get_cell_formula(0, 0, 10).as_deref(),
+                Some("=FUTURE_BAD_SYNTAX((A1)")
+            );
+            assert_eq!(eng.get_cell_display(0, 0, 10), "42");
+            eng.clear_range_native(0, &[0, 10, 0, 10], 800.0).unwrap();
+            assert_eq!(eng.get_cell_formula(0, 0, 10), None);
+            assert!(eng.undo(801.0));
+            assert_eq!(
+                eng.get_cell_formula(0, 0, 10).as_deref(),
+                Some("=FUTURE_BAD_SYNTAX((A1)"),
+                "{tag}/verbatim_clear: K1 verbatim formula must survive undo"
+            );
+            assert_eq!(eng.get_cell_display(0, 0, 10), "42");
+
+            // Also verify post-undo LAN sync replicates restored formulas cleanly!
+            #[cfg(feature = "collab")]
+            {
+                let delta = eng.collab_export_delta_native(&[]).unwrap();
+                let peer = WorkbookEngine::join_room_native("en-US", 88, &delta, 810.0).unwrap();
+                assert_eq!(peer.get_cell_formula(0, 0, 1).as_deref(), Some("=A1*2"));
+                assert_eq!(peer.get_cell_display(0, 0, 1), "2");
+                assert_eq!(
+                    peer.get_cell_formula(0, 0, 10).as_deref(),
+                    Some("=FUTURE_BAD_SYNTAX((A1)")
+                );
+                assert_eq!(peer.get_cell_display(0, 0, 10), "42");
+            }
+        }
+    }
+}
+
+#[test]
+fn regression_a2_all_14_array_formulas_survive_xlsx_and_rswb_save_reopen_and_edit() {
+    use rspreadsheet_model::{CellCoord, CellValue, FormulaId, Workbook};
+    use rspreadsheet_xlsx::FormulaExport;
+
+    let mut author = WorkbookEngine::new("en-US");
+    // A1:A5 = [10, 20, 30, 40, 50]
+    for (r, v) in ["10", "20", "30", "40", "50"].into_iter().enumerate() {
+        author
+            .set_cell_input_native(0, r as u32, 0, v, 10.0 + r as f64)
+            .unwrap();
+    }
+    // B1:B5 = [2, 3, 4, 5, 6]
+    for (r, v) in ["2", "3", "4", "5", "6"].into_iter().enumerate() {
+        author
+            .set_cell_input_native(0, r as u32, 1, v, 20.0 + r as f64)
+            .unwrap();
+    }
+    // C1:C5 = ["Táo", "Cam", "Táo", "Xoài", "Táo"]
+    for (r, v) in ["Táo", "Cam", "Táo", "Xoài", "Táo"].into_iter().enumerate() {
+        author
+            .set_cell_input_native(0, r as u32, 2, v, 30.0 + r as f64)
+            .unwrap();
+    }
+    // D1:D5 = ["Loại 1", "Loại 1", "Loại 2", "Loại 1", "Loại 1"]
+    for (r, v) in ["Loại 1", "Loại 1", "Loại 2", "Loại 1", "Loại 1"]
+        .into_iter()
+        .enumerate()
+    {
+        author
+            .set_cell_input_native(0, r as u32, 3, v, 40.0 + r as f64)
+            .unwrap();
+    }
+    // E1:E5 = ["KHO-100", "KHO-200", "KHO-300", "KHO-400", "KHO-500"]
+    for (r, v) in ["KHO-100", "KHO-200", "KHO-300", "KHO-400", "KHO-500"]
+        .into_iter()
+        .enumerate()
+    {
+        author
+            .set_cell_input_native(0, r as u32, 4, v, 50.0 + r as f64)
+            .unwrap();
+    }
+    // F1 = 0 (starts at 0 so the array branch of I3 is initially untaken at save time!)
+    author.set_cell_input_native(0, 0, 5, "0", 60.0).unwrap();
+
+    // 14 array formula patterns (+ untaken IF branch + multi-cell TRANSPOSE spill):
+    // Pattern 1 deliberately sits on row 1 (G2) where implicit intersection on A1:A3*2 gives A2*2 = 40 instead of 120!
+    // Patterns 2..14 sit on rows 6..18 outside A1:E5 where implicit intersection gives #VALUE!!
+    let cases: &[(u32, u32, &str, &str, &str)] = &[
+        // (row, col, formula, expected_initial_A1_10, expected_after_A1_15)
+        (1, 6, "=SUM(A1:A3*2)", "120", "130"),
+        (6, 6, "=SUM(A1:A5*B1:B5)", "700", "710"),
+        (7, 6, "=SUM((C1:C5=\"Táo\")*A1:A5)", "90", "95"),
+        (8, 6, "=SUMPRODUCT((C1:C5=\"Táo\")*(B1:B5>=4)*A1:A5)", "80", "80"),
+        (9, 6, "=AVERAGE(IF(C1:C5=\"Táo\",A1:A5))", "30", "31.6666666666667"),
+        (10, 6, "=MIN(IF(C1:C5=\"Táo\",A1:A5))", "10", "15"),
+        (11, 6, "=MAX(IF(C1:C5=\"Táo\",A1:A5))", "50", "50"),
+        (12, 6, "=MEDIAN(IF(C1:C5=\"Táo\",A1:A5))", "30", "30"),
+        (13, 6, "=LARGE(IF(C1:C5=\"Táo\",A1:A5),2)", "30", "30"),
+        (14, 6, "=COUNT(IF(A1:A5>=15,B1:B5))", "4", "5"),
+        (
+            15,
+            6,
+            "=INDEX(E1:E5,MATCH(1,(C1:C5=\"Táo\")*(D1:D5=\"Loại 2\"),0))",
+            "KHO-300",
+            "KHO-300",
+        ),
+        (16, 6, "=MMULT(TRANSPOSE(A1:A3),B1:B3)", "200", "210"),
+        (
+            17,
+            6,
+            "=SUM(IF(C1:C5=\"Táo\",IF(B1:B5>=2,A1:A5*2,0),0))",
+            "180",
+            "190",
+        ),
+        (18, 6, "=SUM(LEN(E1:E5))", "35", "35"),
+        (
+            19,
+            6,
+            "=LOOKUP(2,1/((C1:C5=\"Táo\")*(D1:D5=\"Loại 2\")),E1:E5)",
+            "KHO-300",
+            "KHO-300",
+        ),
+        (
+            20,
+            6,
+            "=VLOOKUP(\"KHO-300\",IF({1,0},E1:E5,A1:A5),2,0)",
+            "30",
+            "30",
+        ),
+    ];
+
+    for (idx, &(r, c, fmla, exp_init, _)) in cases.iter().enumerate() {
+        author
+            .set_cell_input_native(0, r, c, fmla, 100.0 + idx as f64)
+            .unwrap();
+        assert_eq!(
+            author.get_cell_display(0, r, c),
+            exp_init,
+            "initial eval mismatch for pattern #{}: {fmla}",
+            idx + 1
+        );
+    }
+    // Multi-cell TRANSPOSE spill I1:K1 + untaken conditional array branch I3
+    author
+        .set_cell_input_native(0, 0, 8, "=TRANSPOSE(A1:A3)", 200.0)
+        .unwrap();
+    author
+        .set_cell_input_native(0, 2, 8, "=IF(F1=1,SUM(A1:A3*2),0)", 201.0)
+        .unwrap();
+    assert_eq!(author.get_cell_display(0, 0, 8), "10");
+    assert_eq!(author.get_cell_display(0, 0, 9), "20");
+    assert_eq!(author.get_cell_display(0, 0, 10), "30");
+    assert_eq!(author.get_cell_display(0, 2, 8), "0");
+
+    let saved_xlsx = author.save_xlsx_native().unwrap();
+    let saved_rswb = author.export_rswb_native();
+
+    // Test reopen across: (1) .xlsx recalc=false, (2) .xlsx recalc=true, (3) RSWB chunked recalc=false, (4) RSWB chunked recalc=true
+    for (label, use_rswb, recalc_on_load) in [
+        ("xlsx/cached", false, false),
+        ("xlsx/recalc", false, true),
+        ("rswb/cached", true, false),
+        ("rswb/recalc", true, true),
+    ] {
+        let mut reopened = if use_rswb {
+            let mut sess =
+                WorkbookLoadSession::begin_chunked_native(saved_rswb.len(), recalc_on_load)
+                    .unwrap();
+            for ch in saved_rswb.chunks(113) {
+                sess.push_chunk_native(ch).unwrap();
+            }
+            sess.finish_chunks_native().unwrap();
+            while !sess.step_native(128).unwrap() {}
+            sess.finish_native().unwrap()
+        } else {
+            WorkbookEngine::load_bytes_native(&saved_xlsx, recalc_on_load).unwrap()
+        };
+        reopened.set_locale("en-US");
+
+        for (idx, &(r, c, fmla, exp_init, _)) in cases.iter().enumerate() {
+            assert_eq!(
+                reopened.get_cell_display(0, r, c),
+                exp_init,
+                "{label} before edit: pattern #{} ({fmla}) mismatch",
+                idx + 1
+            );
+        }
+
+        // Edit dependent cell A1: 10 -> 15 and F1: 0 -> 1!
+        reopened
+            .set_cell_input_native(0, 0, 0, "15", 500.0)
+            .unwrap();
+        reopened.set_cell_input_native(0, 0, 5, "1", 501.0).unwrap();
+
+        for (idx, &(r, c, fmla, _, exp_after)) in cases.iter().enumerate() {
+            assert_eq!(
+                reopened.get_cell_display(0, r, c),
+                exp_after,
+                "{label} after editing A1=15: pattern #{} ({fmla}) mismatch",
+                idx + 1
+            );
+        }
+        assert_eq!(reopened.get_cell_display(0, 0, 8), "15");
+        assert_eq!(reopened.get_cell_display(0, 0, 9), "20");
+        assert_eq!(reopened.get_cell_display(0, 0, 10), "30");
+        assert_eq!(
+            reopened.get_cell_display(0, 2, 8),
+            "130",
+            "{label}: untaken IF branch containing SUM(A1:A3*2) must evaluate as array after F1=1"
+        );
+    }
+
+    // Also verify an external / pre-existing .xlsx saved WITHOUT `cm="1"` / `t="array"` (e.g. openpyxl / older save)
+    // evaluates `=SUM(A1:A3*2)`, `=MAX(IF(...))`, `=INDEX(..., MATCH(1, (...)*(...), 0))` accurately on dependent edit!
+    let mut ext_wb = Workbook::new();
+    let s0 = ext_wb.active_sheet;
+    {
+        let sh = ext_wb.sheet_mut(s0).unwrap();
+        sh.ensure_grid_size(12, 8).unwrap();
+        for (r, v) in [10.0, 20.0, 30.0].into_iter().enumerate() {
+            let (rid, cid) = sh.cell_ids_at(r as u32, 0).unwrap();
+            sh.set_value(rid, cid, CellValue::Number(v));
+        }
+    }
+    let mut ext_fsrc = MapFormulaSource::default();
+    {
+        let sh = ext_wb.sheet_mut(s0).unwrap();
+        let (rid, cid) = sh.cell_ids_at(1, 1).unwrap(); // B2 (row 1, col 1)
+        sh.set_value(rid, cid, CellValue::Number(120.0));
+        sh.set_formula(rid, cid, Some(FormulaId(1)));
+        ext_fsrc.insert_coord(
+            CellCoord::new(s0, rid, cid),
+            FormulaExport {
+                xml_formula: "SUM(A1:A3*2)".to_string(),
+                is_dynamic_array: false,
+                spill_ref: None,
+            },
+        );
+    }
+    let ext_xlsx = write_xlsx_bytes_with_xf0(&ext_wb, &ext_fsrc, None).unwrap();
+    let mut ext_eng = WorkbookEngine::load_bytes_native(&ext_xlsx, false).unwrap();
+    ext_eng.set_locale("en-US");
+    assert_eq!(ext_eng.get_cell_display(0, 1, 1), "120");
+    ext_eng.set_cell_input_native(0, 0, 0, "15", 600.0).unwrap();
+    assert_eq!(
+        ext_eng.get_cell_display(0, 1, 1),
+        "130",
+        "external .xlsx without cm=1 must evaluate =SUM(A1:A3*2) as 130 (not 40!) after editing A1"
+    );
+}
+
+#[test]
+fn regression_b1_consecutive_and_multi_row_col_delete_undo_preserves_full_formula_ranges() {
+    // 1. Fresh workbook (peer_id == 0 bootstrap axes): A1..A4 = 1,2,3,4; B10 = =SUM(A1:A4) = 10
+    let mut eng = WorkbookEngine::new("en-US");
+    for (r, v) in ["1", "2", "3", "4"].into_iter().enumerate() {
+        eng.set_cell_input_native(0, r as u32, 0, v, 10.0 + r as f64)
+            .unwrap();
+    }
+    eng.set_cell_input_native(0, 9, 1, "=SUM(A1:A4)", 20.0)
+        .unwrap();
+    assert_eq!(eng.get_cell_display(0, 9, 1), "10");
+
+    // Consecutive bottom deletes: Row 4 (val 4) then Row 3 (val 3), then Undo 1 step -> must be 6 (1+2+3), NOT 3!
+    eng.delete_rows(0, 3, 1, 30.0); // deletes A4=4 -> B9 is now at row 8
+    assert_eq!(eng.get_cell_display(0, 8, 1), "6");
+    assert_eq!(eng.get_cell_formula(0, 8, 1).as_deref(), Some("=SUM(A1:A3)"));
+
+    eng.delete_rows(0, 2, 1, 31.0); // deletes A3=3 -> B9 moves to row 7
+    assert_eq!(eng.get_cell_display(0, 7, 1), "3");
+    assert_eq!(eng.get_cell_formula(0, 7, 1).as_deref(), Some("=SUM(A1:A2)"));
+
+    assert!(eng.undo(32.0)); // Undoes deletion of A3=3 -> formula moves back to row 8 and MUST include A3!
+    assert_eq!(
+        eng.get_cell_formula(0, 8, 1).as_deref(),
+        Some("=SUM(A1:A3)"),
+        "B1 bottom consecutive delete + 1 undo must restore A3 into SUM(A1:A3)"
+    );
+    assert_eq!(
+        eng.get_cell_display(0, 8, 1),
+        "6",
+        "B1 bottom consecutive delete + 1 undo must sum 1+2+3 = 6"
+    );
+
+    assert!(eng.undo(33.0)); // 2nd undo restores A4=4 -> 1+2+3+4 = 10
+    assert_eq!(eng.get_cell_formula(0, 9, 1).as_deref(), Some("=SUM(A1:A4)"));
+    assert_eq!(eng.get_cell_display(0, 9, 1), "10");
+
+    // Redo x2 and Undo x2 cycle
+    assert!(eng.redo(34.0));
+    assert_eq!(eng.get_cell_display(0, 8, 1), "6");
+    assert!(eng.redo(35.0));
+    assert_eq!(eng.get_cell_display(0, 7, 1), "3");
+    assert!(eng.undo(36.0));
+    assert_eq!(eng.get_cell_display(0, 8, 1), "6");
+    assert!(eng.undo(37.0));
+    assert_eq!(eng.get_cell_display(0, 9, 1), "10");
+
+    // Single-step 2-row deletion (`delete_rows(count = 2)`) at bottom, middle, and top + 1 undo -> 10!
+    for (at_row, expected_after_del) in [(2u32, "3"), (1u32, "5"), (0u32, "7")] {
+        eng.delete_rows(0, at_row, 2, 40.0 + at_row as f64);
+        assert_eq!(eng.get_cell_display(0, 7, 1), expected_after_del);
+        assert!(eng.undo(50.0 + at_row as f64));
+        assert_eq!(
+            eng.get_cell_display(0, 9, 1),
+            "10",
+            "single-step 2-row delete at {at_row} + 1 undo must restore 10"
+        );
+        assert_eq!(eng.get_cell_formula(0, 9, 1).as_deref(), Some("=SUM(A1:A4)"));
+    }
+
+    // Adversarial causal guard: brand-new row inserted AFTER deleting Row 4 must NOT be absorbed into shrunk SUM(A1:A3)!
+    eng.delete_rows(0, 3, 1, 60.0);
+    assert_eq!(eng.get_cell_display(0, 8, 1), "6");
+    eng.insert_rows(0, 3, 1, 61.0);
+    eng.set_cell_input_native(0, 3, 0, "999", 62.0).unwrap();
+    assert_eq!(
+        eng.get_cell_formula(0, 9, 1).as_deref(),
+        Some("=SUM(A1:A3)"),
+        "newly inserted post-deletion row at dead boundary must not expand shrunk range"
+    );
+    assert_eq!(eng.get_cell_display(0, 9, 1), "6");
+    assert!(eng.undo(63.0)); // undo 999
+    assert!(eng.undo(64.0)); // undo insert_rows
+    assert!(eng.undo(65.0)); // undo delete_rows -> back to 10!
+    assert_eq!(eng.get_cell_display(0, 9, 1), "10");
+
+    // 2. Added sheet initial grid (`add_sheet`, peer_id != 0 initial 100x26 axes):
+    //    test BOTH top (lo) and bottom (hi) consecutive row deletes + 1 undo, AND left/right col deletes + 1 undo!
+    let s1 = eng.add_sheet(Some(String::from("Added")));
+    for (r, v) in ["1", "2", "3", "4"].into_iter().enumerate() {
+        eng.set_cell_input_native(s1, r as u32, 0, v, 72.0 + r as f64)
+            .unwrap();
+    }
+    eng.set_cell_input_native(s1, 8, 1, "=SUM(A1:A4)", 78.0)
+        .unwrap();
+    assert_eq!(eng.get_cell_display(s1, 8, 1), "10");
+
+    // Top consecutive deletes on Added sheet initial rows: delete Row 1 (val 1 -> 9), delete new Row 1 (val 2 -> 7), Undo 1 step -> MUST be 9!
+    eng.delete_rows(s1, 0, 1, 80.0);
+    assert_eq!(eng.get_cell_display(s1, 7, 1), "9");
+    eng.delete_rows(s1, 0, 1, 81.0);
+    assert_eq!(eng.get_cell_display(s1, 6, 1), "7");
+    assert!(eng.undo(82.0));
+    assert_eq!(
+        eng.get_cell_display(s1, 7, 1),
+        "9",
+        "B1 top consecutive delete on Added sheet rows + 1 undo must restore row 2 (2+3+4 = 9)"
+    );
+    assert_eq!(
+        eng.get_cell_formula(s1, 7, 1).as_deref(),
+        Some("=SUM(A1:A3)")
+    );
+    assert!(eng.undo(83.0));
+    assert_eq!(eng.get_cell_display(s1, 8, 1), "10");
+
+    // Bottom consecutive deletes on Added sheet initial rows: delete Row 4 (val 4 -> 6), delete Row 3 (val 3 -> 3), Undo 1 step -> MUST be 6!
+    eng.delete_rows(s1, 3, 1, 84.0);
+    assert_eq!(eng.get_cell_display(s1, 7, 1), "6");
+    eng.delete_rows(s1, 2, 1, 85.0);
+    assert_eq!(eng.get_cell_display(s1, 6, 1), "3");
+    assert!(eng.undo(86.0));
+    assert_eq!(
+        eng.get_cell_display(s1, 7, 1),
+        "6",
+        "B1 bottom consecutive delete on Added sheet rows + 1 undo must restore row 3 (1+2+3 = 6)"
+    );
+    assert!(eng.undo(87.0));
+    assert_eq!(eng.get_cell_display(s1, 8, 1), "10");
+
+    // 3. Columns (`delete_cols`) on both Sheet 0 and Added sheet: C1..F1 (cols 2..=5) = 1,2,3,4; A10 = =SUM(C1:F1) = 10
+    for target_sheet in [0u16, s1] {
+        for (offset, v) in ["1", "2", "3", "4"].into_iter().enumerate() {
+            eng.set_cell_input_native(target_sheet, 0, (2 + offset) as u32, v, 91.0 + offset as f64)
+                .unwrap();
+        }
+        eng.set_cell_input_native(target_sheet, 9, 0, "=SUM(C1:F1)", 96.0)
+            .unwrap();
+        assert_eq!(eng.get_cell_display(target_sheet, 9, 0), "10");
+
+        // Multi-col delete (2 cols at right, middle, left) + 1 undo -> 10
+        for (at_col, expected_after_del) in [(4u32, "3"), (3u32, "5"), (2u32, "7")] {
+            eng.delete_cols(target_sheet, at_col, 2, 96.5);
+            assert_eq!(eng.get_cell_display(target_sheet, 9, 0), expected_after_del);
+            assert!(eng.undo(96.8));
+            assert_eq!(eng.get_cell_display(target_sheet, 9, 0), "10");
+        }
+
+        // Consecutive right-boundary col deletes + 1 undo -> 6, 2nd undo -> 10
+        eng.delete_cols(target_sheet, 5, 1, 97.0);
+        assert_eq!(eng.get_cell_display(target_sheet, 9, 0), "6");
+        eng.delete_cols(target_sheet, 4, 1, 98.0);
+        assert_eq!(eng.get_cell_display(target_sheet, 9, 0), "3");
+        assert!(eng.undo(99.0));
+        assert_eq!(
+            eng.get_cell_display(target_sheet, 9, 0),
+            "6",
+            "B1 right-boundary consecutive col delete + 1 undo on sheet {target_sheet} must restore col E (1+2+3 = 6)"
+        );
+        assert!(eng.undo(100.0));
+        assert_eq!(eng.get_cell_display(target_sheet, 9, 0), "10");
+
+        // Consecutive left-boundary col deletes + 1 undo -> 9, 2nd undo -> 10
+        eng.delete_cols(target_sheet, 2, 1, 101.0);
+        assert_eq!(eng.get_cell_display(target_sheet, 9, 0), "9");
+        eng.delete_cols(target_sheet, 2, 1, 102.0);
+        assert_eq!(eng.get_cell_display(target_sheet, 9, 0), "7");
+        assert!(eng.undo(103.0));
+        assert_eq!(
+            eng.get_cell_display(target_sheet, 9, 0),
+            "9",
+            "B1 left-boundary consecutive col delete + 1 undo on sheet {target_sheet} must restore col D (2+3+4 = 9)"
+        );
+        assert!(eng.undo(104.0));
+        assert_eq!(eng.get_cell_display(target_sheet, 9, 0), "10");
+    }
+
+    // 4. Loaded `.xlsx` & `RSWB` workbooks (transitioning from unbootstrapped LocalDeltaUndo into CollabReplica on delete_rows)
+    let saved_xlsx = eng.save_xlsx_native().unwrap();
+    let saved_rswb = eng.export_rswb_native();
+    for bytes in [&saved_xlsx, &saved_rswb] {
+        let mut loaded = WorkbookEngine::load_bytes_native(bytes, false).unwrap();
+        loaded.set_locale("en-US");
+        assert!(!loaded.is_collab_bootstrapped());
+        // Perform a pre-delete local edit so `build_replica_from_baseline_and_local_edits` is exercised!
+        loaded
+            .set_cell_input_native(0, 15, 0, "local-note", 200.0)
+            .unwrap();
+        assert!(!loaded.is_collab_bootstrapped());
+
+        loaded.delete_rows(0, 2, 2, 201.0); // single-step 2-row delete
+        assert_eq!(loaded.get_cell_display(0, 7, 1), "3");
+        assert!(loaded.undo(202.0));
+        assert_eq!(loaded.get_cell_display(0, 9, 1), "10");
+
+        loaded.delete_rows(0, 3, 1, 203.0); // consecutive 2x 1-row delete
+        loaded.delete_rows(0, 2, 1, 204.0);
+        assert_eq!(loaded.get_cell_display(0, 7, 1), "3");
+        assert!(loaded.undo(205.0));
+        assert_eq!(loaded.get_cell_display(0, 8, 1), "6");
+        assert!(loaded.undo(206.0));
+        assert_eq!(loaded.get_cell_display(0, 9, 1), "10");
+    }
+}
+
+#[test]
+fn regression_c3_style_reset_clears_font_family_and_font_size_to_workbook_default() {
+    use rspreadsheet_model::{CellStyle, Workbook};
+
+    // 1. Blank workbook (default font: None / UI default, size: 11pt):
+    let mut eng = WorkbookEngine::new("vi-VN");
+    eng.set_cell_input_native(0, 0, 0, "Doanh thu", 10.0)
+        .unwrap();
+    eng.apply_styles_native(
+        0,
+        "0 0 0 0\tfont=Georgia\tsize=24\tb=1\ti=1\tu=1\ts=1\tfg=FFFF0000\tbg=FFFFFF00",
+        11.0,
+    )
+    .unwrap();
+    let styled_snap = eng.cell_snapshot(0, 0, 0);
+    assert!(
+        styled_snap.contains("\"fontFamily\":\"Georgia\"")
+            && styled_snap.contains("\"fontSizePt\":24")
+            && styled_snap.contains("\"bold\":true"),
+        "expected Georgia 24pt bold in snapshot, got: {styled_snap}"
+    );
+
+    // Apply empty `font=` and `size=` reset patch (as emitted by Clear Formats):
+    eng.apply_styles_native(
+        0,
+        "0 0 0 0\tfont=\tsize=\tb=0\ti=0\tu=0\ts=0\tfg=\tbg=\tha=general\tva=middle\tindent=0\tfmt=general\tbt=none:\tbr=none:\tbb=none:\tbl=none:",
+        12.0,
+    )
+    .unwrap();
+    let reset_snap = eng.cell_snapshot(0, 0, 0);
+    assert!(
+        !reset_snap.contains("fontFamily")
+            && !reset_snap.contains("fontSizePt")
+            && !reset_snap.contains("\"bold\":true"),
+        "C3: empty font= and size= must reset font family and size back to 11pt default, got: {reset_snap}"
+    );
+    assert_eq!(eng.get_cell_display(0, 0, 0), "Doanh thu");
+
+    // Undo restores Georgia 24pt bold; Redo clears back to default!
+    assert!(eng.undo(13.0));
+    let undone_snap = eng.cell_snapshot(0, 0, 0);
+    assert!(
+        undone_snap.contains("\"fontFamily\":\"Georgia\"")
+            && undone_snap.contains("\"fontSizePt\":24")
+    );
+    assert!(eng.redo(14.0));
+    let redone_snap = eng.cell_snapshot(0, 0, 0);
+    assert!(!redone_snap.contains("fontFamily") && !redone_snap.contains("fontSizePt"));
+
+    // 2. Loaded `.xlsx` with custom workbook Normal style (`xf[0]` = Times New Roman, 13pt):
+    let wb = Workbook::new();
+    let xf0 = CellStyle {
+        font_family: Some(String::from("Times New Roman")),
+        font_size_pt: 13.0,
+        ..CellStyle::default()
+    };
+    let xlsx_with_xf0 =
+        write_xlsx_bytes_with_xf0(&wb, &MapFormulaSource::default(), Some(&xf0)).unwrap();
+    let mut loaded = WorkbookEngine::load_bytes_native(&xlsx_with_xf0, false).unwrap();
+    loaded
+        .set_cell_input_native(0, 1, 1, "Báo cáo", 20.0)
+        .unwrap();
+    loaded
+        .apply_styles_native(0, "1 1 1 1\tfont=Courier New\tsize=28\tb=1", 21.0)
+        .unwrap();
+    let custom_snap = loaded.cell_snapshot(0, 1, 1);
+    assert!(
+        custom_snap.contains("\"fontFamily\":\"Courier New\"")
+            && custom_snap.contains("\"fontSizePt\":28")
+    );
+
+    // Resetting via `font=\tsize=\tb=0` on a custom-xf0 workbook must restore `xf0` (Times New Roman 13pt)!
+    loaded
+        .apply_styles_native(0, "1 1 1 1\tfont=\tsize=\tb=0", 22.0)
+        .unwrap();
+    let xf0_reset_snap = loaded.cell_snapshot(0, 1, 1);
+    assert!(
+        xf0_reset_snap.contains("\"fontFamily\":\"Times New Roman\"")
+            && xf0_reset_snap.contains("\"fontSizePt\":13")
+            && !xf0_reset_snap.contains("\"bold\":true"),
+        "C3: resetting font=/size= on custom-xf0 workbook must restore xf0 Times New Roman 13pt, got: {xf0_reset_snap}"
+    );
+
+    // Also verify `clear_formats_native` and `reset=1` over huge open-ended range `[0, 0, 1000000, 25]`
+    loaded
+        .apply_styles_native(0, "1 1 1 1\tfont=Impact\tsize=36\ti=1\tbg=FF00FF00", 23.0)
+        .unwrap();
+    loaded
+        .clear_formats_native(0, &[0, 0, 1_000_000, 25], 24.0)
+        .unwrap();
+    let cleared_snap = loaded.cell_snapshot(0, 1, 1);
+    assert!(
+        cleared_snap.contains("\"fontFamily\":\"Times New Roman\"")
+            && cleared_snap.contains("\"fontSizePt\":13")
+            && !cleared_snap.contains("\"italic\":true")
+            && !cleared_snap.contains("bgColor"),
+        "C3: clear_formats_native must restore workbook xf0 style cleanly, got: {cleared_snap}"
+    );
+    assert_eq!(loaded.get_cell_display(0, 1, 1), "Báo cáo");
 }

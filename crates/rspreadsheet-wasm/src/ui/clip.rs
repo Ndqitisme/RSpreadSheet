@@ -1241,7 +1241,6 @@ impl WorkbookEngine {
         if value.is_empty() && was_blank && !had_formula {
             return Ok(false);
         }
-        self.retire_formula_if_present(coord);
         self.write_plain_cell_value(coord, value, None, now)?;
         Ok(true)
     }

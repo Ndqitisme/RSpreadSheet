@@ -292,6 +292,7 @@ struct CalcFormulaExportAdapter<'a> {
     calc: &'a CalcGraph,
     bound_formulas: &'a HashMap<CellCoord, BoundFormulaRecord>,
     verbatim_formulas: &'a HashMap<CellCoord, VerbatimFormulaRecord>,
+    pending_loaded_spill_owners: &'a HashMap<CellCoord, CellCoord>,
 }
 
 impl FormulaExportSource for CalcFormulaExportAdapter<'_> {
@@ -324,21 +325,44 @@ impl FormulaExportSource for CalcFormulaExportAdapter<'_> {
 
         let mut exp = self.calc.formula_export(self.wb, formula_id)?;
         if let Some(rec) = self.bound_formulas.get(&coord) {
-            if rec.loaded_is_dynamic_array {
+            if rec.is_cse_array && !rec.loaded_is_dynamic_array {
+                exp.is_dynamic_array = false;
+            } else if rec.loaded_is_dynamic_array {
                 exp.is_dynamic_array = true;
             }
-            if exp.spill_ref.is_none() {
+            let has_live_spill = self
+                .calc
+                .spill_rect_of(self.wb, (coord.sheet, coord.row, coord.col))
+                .is_some();
+            if !has_live_spill {
                 if let Some(rect) = rec.loaded_array_ref {
-                    let a =
-                        rspreadsheet_model::format_a1(rect.top_row, rect.left_col, false, false);
-                    let b = rspreadsheet_model::format_a1(
-                        rect.bottom_row,
-                        rect.right_col,
-                        false,
-                        false,
-                    );
-                    exp.spill_ref = Some(if a == b { a } else { format!("{a}:{b}") });
-                } else if !exp.is_dynamic_array && rec.is_cse_array {
+                    let preserve_loaded_rect = exp.spill_ref.is_none()
+                        || rec.is_cse_array
+                        || (!self.pending_loaded_spill_owners.is_empty()
+                            && self
+                                .pending_loaded_spill_owners
+                                .values()
+                                .any(|&owner| owner == coord))
+                        || self.calc.ast_of(formula_id).is_some_and(|ast| {
+                            self.calc
+                                .ast_has_uncached_or_unparseable_dep(self.wb, coord.sheet, ast)
+                        });
+                    if preserve_loaded_rect {
+                        let a = rspreadsheet_model::format_a1(
+                            rect.top_row,
+                            rect.left_col,
+                            false,
+                            false,
+                        );
+                        let b = rspreadsheet_model::format_a1(
+                            rect.bottom_row,
+                            rect.right_col,
+                            false,
+                            false,
+                        );
+                        exp.spill_ref = Some(if a == b { a } else { format!("{a}:{b}") });
+                    }
+                } else if exp.spill_ref.is_none() && !exp.is_dynamic_array && rec.is_cse_array {
                     if let Some(sheet) = self.wb.sheet(coord.sheet) {
                         if let (Some(vr), Some(vc)) = (
                             sheet.rows.index_of(coord.row),
@@ -3795,6 +3819,7 @@ impl WorkbookEngine {
             calc: &self.calc,
             bound_formulas: &self.bound_formulas,
             verbatim_formulas: &self.verbatim_formulas,
+            pending_loaded_spill_owners: &self.pending_loaded_spill_owners,
         };
         let bytes = write_xlsx_bytes_with_xf0(&self.wb, &adapter, self.xf0_style.as_ref())?;
         Ok(bytes)
@@ -3809,6 +3834,7 @@ impl WorkbookEngine {
             calc: &self.calc,
             bound_formulas: &self.bound_formulas,
             verbatim_formulas: &self.verbatim_formulas,
+            pending_loaded_spill_owners: &self.pending_loaded_spill_owners,
         };
         let mut coords: Vec<(CellCoord, FormulaId)> = Vec::with_capacity(
             self.bound_formulas.len() + self.verbatim_formulas.len(),
@@ -4441,14 +4467,6 @@ impl WorkbookEngine {
                         }
                     }
                     Err(_) if fallback_bad_formula_to_text => {
-                        #[cfg(feature = "collab")]
-                        if !self.collab_bootstrapped {
-                            if let Some(prev) = pending_prev {
-                                self.local_undo
-                                    .record_entry(LocalUndoEntry::CellContent { coord, prev });
-                            }
-                        }
-                        self.retire_formula_if_present(coord);
                         let sid = self.wb.strings.intern(&raw_formula);
                         self.write_plain_cell_value(
                             coord,
@@ -4461,18 +4479,12 @@ impl WorkbookEngine {
                 }
             }
             ClassifiedCellInput::Empty => {
-                #[cfg(feature = "collab")]
-                self.record_local_undo_cell_content_if_unbootstrapped(coord);
-                self.retire_formula_if_present(coord);
                 self.write_plain_cell_value(coord, CellValue::Empty, None, now_u64)?;
             }
             ClassifiedCellInput::Number {
                 value,
                 auto_format,
             } => {
-                #[cfg(feature = "collab")]
-                self.record_local_undo_cell_content_if_unbootstrapped(coord);
-                self.retire_formula_if_present(coord);
                 let style_override = if let Some((fmt_id, code)) = auto_format {
                     if cur_style.num_fmt_id == 0 && cur_style.num_fmt_code.is_none() {
                         let mut next = cur_style;
@@ -4493,24 +4505,15 @@ impl WorkbookEngine {
                 )?;
             }
             ClassifiedCellInput::Bool(b) => {
-                #[cfg(feature = "collab")]
-                self.record_local_undo_cell_content_if_unbootstrapped(coord);
-                self.retire_formula_if_present(coord);
                 self.write_plain_cell_value(coord, CellValue::Bool(b), None, now_u64)?;
             }
             ClassifiedCellInput::Error(err) => {
-                #[cfg(feature = "collab")]
-                self.record_local_undo_cell_content_if_unbootstrapped(coord);
-                self.retire_formula_if_present(coord);
                 self.write_plain_cell_value(coord, CellValue::Error(err), None, now_u64)?;
             }
             ClassifiedCellInput::Text {
                 text,
                 force_text_format,
             } => {
-                #[cfg(feature = "collab")]
-                self.record_local_undo_cell_content_if_unbootstrapped(coord);
-                self.retire_formula_if_present(coord);
                 let style_override = if force_text_format && !is_text_cell {
                     let mut next = cur_style;
                     next.num_fmt_id = 49;
@@ -4537,6 +4540,7 @@ impl WorkbookEngine {
         #[cfg(feature = "collab")]
         {
             if self.use_collab_for_mutation() {
+                self.retire_formula_if_present(coord);
                 let crdt_val = CrdtValue::from_model(&value, &self.wb);
                 self.collab.try_apply_local_mutation(
                     &mut self.wb,
@@ -4562,10 +4566,15 @@ impl WorkbookEngine {
                     )?;
                 }
             } else {
+                if style_override.is_some() {
+                    self.local_undo.begin_group();
+                }
                 self.record_local_undo_cell_content_if_unbootstrapped(coord);
                 if style_override.is_some() {
                     self.record_local_undo_cell_style_if_unbootstrapped(coord);
+                    self.local_undo.end_group();
                 }
+                self.retire_formula_if_present(coord);
                 let new_style_id = style_override.map(|st| self.wb.styles.intern(st));
                 if let Some(store) = self.wb.sheet_mut(coord.sheet) {
                     let st_id =
@@ -4578,6 +4587,7 @@ impl WorkbookEngine {
         #[cfg(not(feature = "collab"))]
         {
             let _ = now_u64;
+            self.retire_formula_if_present(coord);
             let new_style_id = style_override.map(|st| self.wb.styles.intern(st));
             if let Some(store) = self.wb.sheet_mut(coord.sheet) {
                 let st_id = new_style_id.unwrap_or_else(|| store.get_style(coord.row, coord.col));
@@ -4941,13 +4951,6 @@ impl WorkbookEngine {
                 }
             }
             Err(_) => {
-                #[cfg(feature = "collab")]
-                if !self.collab_bootstrapped {
-                    if let Some(prev) = pending_prev {
-                        self.local_undo
-                            .record_entry(LocalUndoEntry::CellContent { coord, prev });
-                    }
-                }
                 self.write_verbatim_formula_cell_with_meta(
                     coord,
                     formula_src,

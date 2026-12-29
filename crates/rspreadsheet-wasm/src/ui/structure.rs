@@ -496,7 +496,7 @@ impl WorkbookEngine {
             let formulas: Vec<_> = snap
                 .formulas
                 .iter()
-                .filter(|(at, _, _, _, _)| at.sheet == from)
+                .filter(|(at, ..)| at.sheet == from)
                 .cloned()
                 .collect();
             let verbatim_on_sheet: Vec<_> = snap
@@ -600,7 +600,7 @@ impl WorkbookEngine {
                 self.wb.set_defined_name(dn);
             }
             self.fallback_undo.record(snap);
-            for (at, text, is_cse_array, loaded_da, loaded_rect) in formulas {
+            for (at, text, is_cse_array, is_legacy_implicit, loaded_da, loaded_rect) in formulas {
                 let coord = CellCoord::new(id, at.row, at.col);
                 let mut rewritten = rewrite_sheet_refs_in_formula(&text, &orig_name, &name);
                 for (old_tbl, new_tbl) in &table_renames {
@@ -610,9 +610,12 @@ impl WorkbookEngine {
                 if let Ok(mut rec) = self.bind_formula_with_locale_fallback(coord, &rewritten, true)
                 {
                     rec.is_cse_array = is_cse_array;
+                    rec.is_legacy_implicit = is_legacy_implicit;
                     rec.loaded_is_dynamic_array = loaded_da;
                     rec.loaded_array_ref = loaded_rect;
                     let fid = rec.fid;
+                    self.calc
+                        .set_legacy_implicit_intersection(fid, is_legacy_implicit);
                     self.bound_formulas.insert(coord, rec);
                     if let Some(store) = self.wb.sheet_mut(id) {
                         store.set_formula(at.row, at.col, Some(fid));
