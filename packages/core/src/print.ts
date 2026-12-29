@@ -407,9 +407,6 @@ export function paginateSheetForPrint(
   };
 }
 
-/* ============================================================================
- * Vector HTML / SVG Print Document Generator (Always Light Paper — Never Dark Mode!)
- * ============================================================================ */
 
 export interface GeneratePrintHtmlOptions {
   /** Ambient UI theme passed in to verify that Dark Mode is ALWAYS ignored for printing. */
@@ -1451,10 +1448,8 @@ export function printVectorHtmlInIframe(
 
   const cleanup = (): void => {
     setTimeout(() => {
-      try {
-        iframe.remove();
-      } catch {
-        // Ignore already-removed iframe
+      if (iframe.parentNode) {
+        iframe.parentNode.removeChild(iframe);
       }
     }, 1_000);
   };

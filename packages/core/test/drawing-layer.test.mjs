@@ -437,7 +437,7 @@ test('DrawingLayer: viewport culling + 1.5x prefetch margin + concurrency cap + 
   assert.deepEqual(
     decodedOrder,
     [0, 1, 2, 3, 4],
-    'ONLY visible (0..3) + 1.5x prefetch (4) decoded; offscreen 5..49 completely untouched!',
+    'ONLY visible (0..3) + 1.5x prefetch (4) decoded; offscreen 5..49 completely untouched',
   );
   assert.equal(decodeCallbacks, 5);
   // maxCacheEntries = 4 -> 5th decoded item must have evicted LRU entry #0 and called bitmap.close()!
@@ -687,14 +687,14 @@ test('CanvasViewportRenderer: paints drawings AFTER fgLayer and BEFORE Pass G + 
   assert.equal(
     getRenderViewportCalls(),
     1,
-    'overlay repaint after image decode MUST NOT re-run WASM renderViewportFrame!',
+    'overlay repaint after image decode MUST NOT re-run WASM renderViewportFrame',
   );
   assert.equal(renderer.lastRenderUsedGridCache, true);
   assert.equal(renderer.drawingCacheCount, 1);
 
   // Verify exact composite paint order:
-  // baseLayer blit -> fgLayer blit -> Z10 Shape -> Z20 Picture (cropped + rotated + flipped) -> ActiveCell 2px inner ring!
-  const fgBlitIdx = ops.findIndex((o) => o.op === 'drawImage' && o.args[0] === offscreens[1].canvas);
+  // single opaque baseLayer blit -> Z10 Shape -> Z20 Picture (cropped + rotated + flipped) -> ActiveCell 2px inner ring!
+  const baseBlitIdx = ops.findIndex((o) => o.op === 'drawImage' && o.args[0] === offscreens[0].canvas);
   const shapeIdx = ops.findIndex((o) => o.op === 'fillText' && o.text === 'Z10 Shape');
   const picDrawIdx = ops.findIndex((o) => o.op === 'drawImage' && o.args[0]?.kind === 'decoded-pic-7');
   const activeRingIdx = ops.findIndex(
@@ -704,8 +704,8 @@ test('CanvasViewportRenderer: paints drawings AFTER fgLayer and BEFORE Pass G + 
       o.strokeStyle === LIGHT_CANVAS_TOKENS.accent,
   );
 
-  assert.ok(fgBlitIdx >= 0, 'fgLayer must blit first');
-  assert.ok(shapeIdx > fgBlitIdx, 'drawings must paint AFTER fgLayer');
+  assert.ok(baseBlitIdx >= 0, 'opaque baseLayer must blit first');
+  assert.ok(shapeIdx > baseBlitIdx, 'drawings must paint AFTER baseLayer');
   assert.ok(picDrawIdx > shapeIdx, 'zOrder=20 picture must paint AFTER zOrder=10 shape');
   assert.ok(activeRingIdx > picDrawIdx, 'Pass G ActiveCell selection ring must paint ON TOP of drawings');
 
@@ -837,7 +837,7 @@ test('CanvasViewportRenderer: 4-viewport freeze-pane clipping, empty-cell sheet 
  * 4. EMF / WMF / Chart / Decode-Failure Industrial Placeholders (Light & Dark)
  * ============================================================================ */
 
-test('DrawingLayer: EMF, WMF, Chart & decode-failure render dashed placeholders in Light & Dark themes (zero blank!)', async () => {
+test('DrawingLayer: EMF, WMF, Chart & decode-failure render dashed placeholders in Light & Dark themes (zero blank)', async () => {
   const drawings = [
     {
       id: 1,

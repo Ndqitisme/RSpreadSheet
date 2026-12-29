@@ -32,7 +32,7 @@ const DEFAULT_COL_WIDTH_PX = 120;
 const DEFAULT_ROW_HEADER_WIDTH_PX = 54;
 const DEFAULT_COL_HEADER_HEIGHT_PX = 30;
 const DEFAULT_ROW_COUNT = 1_000;
-const DEFAULT_COL_COUNT = 52;
+const DEFAULT_COL_COUNT = 26;
 const EMPTY_STYLE = Object.freeze({});
 const EMPTY_CELL_SNAPSHOT: CellSnapshot = Object.freeze({
   row: 0,
@@ -102,6 +102,9 @@ export class EmptyPlaceholderBackend implements SheetBackend {
   deleteRows(): void {}
   insertCols(): void {}
   deleteCols(): void {}
+  ensureGridSize(): boolean {
+    return false;
+  }
   setThemeTokens(darkMode: boolean, _cellBack?: number, _cellText?: number, _gridLine?: number): void {
     this.darkMode = darkMode;
   }
@@ -333,6 +336,7 @@ export class EmptyPlaceholderBackend implements SheetBackend {
   }
 }
 
+// hygiene-ignore: HYG-DUP-FUNC -- bản thay thế compile-time của default-backend.ts cho gói IIFE @rspreadsheet/embed
 export function createDefaultSheetBackend(options: {
   readonly localeId: SupportedLocaleId;
   readonly mode: GridDisplayMode;

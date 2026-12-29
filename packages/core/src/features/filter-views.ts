@@ -110,10 +110,11 @@ export function openFilterViewsDialog(host: FeatureHost): void {
         );
         backend.applyLocalFilterView!(sheet, saved.id);
         host.syncViewState?.();
+        const nextViewIndex = (backend.listFilterViews?.(sheet).length ?? 0) + 1;
         nameInput.value = t(
-          `Chế độ xem ${backend.listFilterViews!(sheet).length + 1}`,
-          `Filter view ${backend.listFilterViews!(sheet).length + 1}`,
-          `筛选视图 ${backend.listFilterViews!(sheet).length + 1}`,
+          `Chế độ xem ${nextViewIndex}`,
+          `Filter view ${nextViewIndex}`,
+          `筛选视图 ${nextViewIndex}`,
         );
         valueInput.value = '';
         redrawList();

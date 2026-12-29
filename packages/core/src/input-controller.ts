@@ -19,6 +19,7 @@
 
 import type { CellCoord, CellRange } from '@rspreadsheet/plugin-sdk';
 import {
+  EXCEL_MAX_COLS,
   EXCEL_MAX_ROWS,
   formatCellAddress,
   formatRangeAddress,
@@ -37,16 +38,32 @@ import {
   insertOrReplaceFormulaReference,
 } from './formula-refs.js';
 import type { ValidationAlert } from './rules.js';
+import {
+  SCROLLBAR_GUTTER_PX,
+  SCROLLBAR_PAGE_STEP_RATIO,
+  SCROLLBAR_REPEAT_DELAY_MS,
+  SCROLLBAR_REPEAT_INTERVAL_MS,
+  computeDockedScrollbarLayout,
+  computeThumbDragScrollPx,
+  hitTestDockedScrollbar,
+  type DockedScrollbarLayout,
+  type ScrollbarAxis,
+} from './scrollbar.js';
 
-/* ============================================================================
- * 1. F4 Formula Reference Lock Toggle (`A1` -> `$A$1` -> `A$1` -> `$A1` -> `A1`)
- * ============================================================================ */
 
 export interface FormulaLockToggleResult {
   readonly text: string;
   readonly selectionStart: number;
   readonly selectionEnd: number;
   readonly changed: boolean;
+}
+
+/** Formats current local date (`YYYY-MM-DD` for `Ctrl+;`) or current local time (`HH:MM` for `Ctrl+Shift+;`). */
+export function formatExcelQuickDateOrTime(isTime: boolean, now: Date = new Date()): string {
+  if (isTime) {
+    return `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+  }
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
 }
 
 const FORMULA_REF_TOKEN_RE =
@@ -219,9 +236,6 @@ export function toggleFormulaReferenceLock(
   };
 }
 
-/* ============================================================================
- * 2. Structural DOM / Event Contracts (100% Testable in Browser & Headless Node)
- * ============================================================================ */
 
 /** The closest visible worksheet before (`-1`) or after (`1`) one, by default the active one. */
 export function neighbourSheet(
@@ -298,6 +312,27 @@ export interface FillAction {
   readonly sheet: number;
   readonly source: CellRange;
   readonly target: CellRange;
+}
+
+/** Portable per-tab snapshot of selection, multi-ranges, and any uncommitted in-progress cell edit. */
+export interface InputSelectionAndEditSnapshot {
+  readonly activeCell: CellCoord | null;
+  readonly selectionAnchor: CellCoord | null;
+  readonly selectionEnd: CellCoord | null;
+  readonly selectionScope: SelectionAxisScope;
+  readonly extraRanges: readonly CellRange[];
+  readonly editing: {
+    readonly coord: CellCoord;
+    readonly sheetIdx: number;
+    readonly source: 'mirror' | 'formula-bar';
+    readonly openingText: string;
+    readonly openedByTyping: boolean;
+    readonly dirty: boolean;
+    readonly needsWrap: boolean;
+    readonly draftText: string;
+    readonly selectionStart: number;
+    readonly selectionEnd: number;
+  } | null;
 }
 
 /** Keys that run a command from `features/`. */
@@ -398,9 +433,6 @@ export interface InputControllerOptions {
   readonly callbacks?: InputControllerCallbacks;
 }
 
-/* ============================================================================
- * 3. SpreadsheetInputController
- * ============================================================================ */
 
 export class SpreadsheetInputController {
   private backend: SheetBackend;
@@ -474,7 +506,27 @@ export class SpreadsheetInputController {
         replaceEnd: number;
         readonly sheetIdx: number;
         readonly source: 'mirror' | 'formula-bar';
+      }
+    | {
+        readonly kind: 'scrollbar-thumb';
+        readonly axis: ScrollbarAxis;
+        grabOffsetCss: number;
+        trackStartCss: number;
+        trackLenCss: number;
+        thumbLenCss: number;
+        maxScrollPx: number;
+        startPosCss: number;
+        readonly startedAtEnd: boolean;
+      }
+    | {
+        readonly kind: 'scrollbar-track';
+        readonly axis: ScrollbarAxis;
+        readonly direction: -1 | 1;
+        pointerPosCss: number;
       } = null;
+
+  private trackRepeatDelayTimer: ReturnType<typeof setTimeout> | null = null;
+  private trackRepeatIntervalTimer: ReturnType<typeof setInterval> | null = null;
 
   private readonly boundHandlers: { readonly type: string; readonly fn: (e: unknown) => void }[] =
     [];
@@ -560,10 +612,153 @@ export class SpreadsheetInputController {
     this.repositionTextareaMirror();
   }
 
-  setBackend(backend: SheetBackend): void {
+  setBackend(backend: SheetBackend, syncSelection = true): void {
     this.backend = backend;
+    if (syncSelection) {
+      this.syncSelectionToBackend();
+    }
+    this.repositionTextareaMirror();
+  }
+
+  /** Captures selection + uncommitted cell edit draft without committing or discarding it. */
+  captureStateSnapshot(): InputSelectionAndEditSnapshot {
+    let editingSnap: InputSelectionAndEditSnapshot['editing'] = null;
+    if (this.editing && this.editCoord) {
+      const fb = this.callbacks.getFormulaBarState?.() ?? null;
+      const useFb = Boolean(fb && (fb.focused || this.lastEditSource === 'formula-bar'));
+      const draftText = useFb ? fb!.value : this.textarea.value;
+      const selectionStart = useFb
+        ? fb!.selectionStart
+        : (this.textarea.selectionStart ?? draftText.length);
+      const selectionEnd = useFb
+        ? fb!.selectionEnd
+        : (this.textarea.selectionEnd ?? draftText.length);
+      editingSnap = {
+        coord: { row: this.editCoord.row, col: this.editCoord.col },
+        sheetIdx: this.editSheetIdx,
+        source: useFb ? 'formula-bar' : this.lastEditSource,
+        openingText: this.editOpeningText,
+        openedByTyping: this.editOpenedByTyping,
+        dirty: this.editDirty,
+        needsWrap: this.editNeedsWrap,
+        draftText,
+        selectionStart,
+        selectionEnd,
+      };
+    }
+    return {
+      activeCell: this.activeCell ? { row: this.activeCell.row, col: this.activeCell.col } : null,
+      selectionAnchor: this.selectionAnchor
+        ? { row: this.selectionAnchor.row, col: this.selectionAnchor.col }
+        : null,
+      selectionEnd: this.selectionEnd
+        ? { row: this.selectionEnd.row, col: this.selectionEnd.col }
+        : null,
+      selectionScope: this.selectionScope,
+      extraRanges: this.extraRanges.map((r) => ({
+        startRow: r.startRow,
+        startCol: r.startCol,
+        endRow: r.endRow,
+        endCol: r.endCol,
+      })),
+      editing: editingSnap,
+    };
+  }
+
+  /** Restores a captured tab selection & in-progress cell edit onto the active backend without scrolling. */
+  restoreStateSnapshot(snapshot: InputSelectionAndEditSnapshot | null | undefined): void {
+    this.clearTrackRepeatTimers();
+    this.renderer?.setActiveScrollbar(null);
+    this.renderer?.setHoveredScrollbar(null);
+    this.composing = false;
+    this.compositionJustEnded = false;
+    this.pointModeSpan = null;
+    this.dragMode = null;
+    this.pendingCheckboxClick = null;
+    this.tabRun = null;
+    this.stopFormatPainter();
+
+    const sheetCount = Math.max(1, this.backend.listSheets().length);
+    const sheetIdx = clamp(this.backend.getActiveSheetIndex(), 0, sheetCount - 1);
+    const metrics = this.backend.getSheetMetrics(sheetIdx);
+    const maxR = Math.max(0, metrics.rowCount - 1);
+    const maxC = Math.max(0, metrics.colCount - 1);
+    const clampCoord = (c: CellCoord | null): CellCoord | null =>
+      c ? { row: clamp(c.row, 0, maxR), col: clamp(c.col, 0, maxC) } : null;
+
+    if (!snapshot) {
+      this.editing = false;
+      this.editCoord = null;
+      this.editDirty = false;
+      this.editOpenedByTyping = false;
+      this.editNeedsWrap = false;
+      this.textarea.value = '';
+      const merge0 = this.backend.getMergedRegionAt(sheetIdx, 0, 0);
+      this.activeCell = merge0
+        ? { row: merge0.startRow, col: merge0.startCol }
+        : { row: 0, col: 0 };
+      this.selectionAnchor = { ...this.activeCell };
+      this.selectionEnd = merge0
+        ? { row: merge0.endRow, col: merge0.endCol }
+        : { row: 0, col: 0 };
+      this.selectionScope = 'cells';
+      this.extraRanges = [];
+      this.callbacks.onEditDraftChange?.('', false);
+      this.syncSelectionToBackend();
+      this.repositionTextareaMirror();
+      this.updateAriaAnnouncement();
+      return;
+    }
+
+    this.activeCell = clampCoord(snapshot.activeCell);
+    this.selectionAnchor = clampCoord(snapshot.selectionAnchor);
+    this.selectionEnd = clampCoord(snapshot.selectionEnd);
+    this.selectionScope = snapshot.selectionScope;
+    this.extraRanges = snapshot.extraRanges.map((r) => ({
+      startRow: clamp(r.startRow, 0, maxR),
+      startCol: clamp(r.startCol, 0, maxC),
+      endRow: clamp(r.endRow, 0, maxR),
+      endCol: clamp(r.endCol, 0, maxC),
+    }));
+
+    if (snapshot.editing && !this.readOnly) {
+      const ed = snapshot.editing;
+      this.editing = true;
+      this.editCoord = {
+        row: clamp(ed.coord.row, 0, maxR),
+        col: clamp(ed.coord.col, 0, maxC),
+      };
+      this.editSheetIdx = clamp(ed.sheetIdx, 0, sheetCount - 1);
+      this.lastEditSource = ed.source;
+      this.editOpeningText = ed.openingText;
+      this.editOpenedByTyping = ed.openedByTyping;
+      this.editDirty = ed.dirty;
+      this.editNeedsWrap = ed.needsWrap;
+      this.textarea.value = ed.draftText;
+      try {
+        if (typeof this.textarea.setSelectionRange === 'function') {
+          this.textarea.setSelectionRange(ed.selectionStart, ed.selectionEnd);
+        } else {
+          this.textarea.selectionStart = ed.selectionStart;
+          this.textarea.selectionEnd = ed.selectionEnd;
+        }
+      } catch { // hygiene-ignore: HYG-EMPTY-CATCH -- mock textarea trong môi trường kiểm thử headless không cài đặt vùng chọn DOM
+        // Headless mock textarea does not implement selection ranges.
+      }
+      this.callbacks.onEditDraftChange?.(ed.draftText, true, ed.selectionEnd);
+    } else {
+      this.editing = false;
+      this.editCoord = null;
+      this.editDirty = false;
+      this.editOpenedByTyping = false;
+      this.editNeedsWrap = false;
+      this.textarea.value = '';
+      this.callbacks.onEditDraftChange?.('', false);
+    }
+
     this.syncSelectionToBackend();
     this.repositionTextareaMirror();
+    this.updateAriaAnnouncement();
   }
 
   /** Refreshes locale-sensitive ARIA announcements and empty selection labels after a dynamic locale change. */
@@ -1100,11 +1295,13 @@ export class SpreadsheetInputController {
     cellW *= zoom;
     cellH *= zoom;
 
-    // Clamp mirror inside visible viewport bounds so OS IME candidate popup stays on-screen
+    // Clamp mirror inside visible usable grid bounds (excluding 14px docked scrollbars) so OS IME candidate popup stays on-screen
     const minX = metrics.rowHeaderWidthPx * zoom;
     const minY = metrics.colHeaderHeightPx * zoom;
-    const clampedX = clamp(rawX, minX, Math.max(minX, vp.viewportWidth - 24));
-    const clampedY = clamp(rawY, minY, Math.max(minY, vp.viewportHeight - 20));
+    const gridVwCss = Math.max(minX + 24, vp.viewportWidth - SCROLLBAR_GUTTER_PX);
+    const gridVhCss = Math.max(minY + 20, vp.viewportHeight - SCROLLBAR_GUTTER_PX);
+    const clampedX = clamp(rawX, minX, Math.max(minX, gridVwCss - 24));
+    const clampedY = clamp(rawY, minY, Math.max(minY, gridVhCss - 20));
     const baseHeight = Math.max(22, Math.round(cellH));
 
     st['position'] = 'absolute';
@@ -1116,18 +1313,18 @@ export class SpreadsheetInputController {
 
     if (this.editing && sheetIdx === this.editSheetIdx) {
       const tokens = this.renderer?.themeTokens;
-      const lineHeightPx = Math.max(16, Math.round(18 * zoom));
+      const lineHeightPx = Math.max(18, Math.round(19 * zoom));
       const padV = Math.max(2, Math.round(3 * zoom));
       const padH = Math.max(4, Math.round(6 * zoom));
       st['opacity'] = '1';
       st['pointerEvents'] = 'auto';
       st['zIndex'] = '20';
       st['background'] = tokens ? tokens.cellBg : 'var(--rs-bg-surface, #FFFFFF)';
-      st['color'] = tokens ? tokens.cellText : 'var(--rs-text-primary, #22252A)';
+      st['color'] = tokens ? tokens.cellText : 'var(--rs-text-primary, #1F1F1F)';
       st['caretColor'] = tokens ? tokens.cellText : 'auto';
-      st['border'] = `2px solid ${tokens ? tokens.accent : 'var(--rs-accent, #4295F5)'}`;
+      st['border'] = `2px solid ${tokens ? tokens.accent : 'var(--rs-accent, #1A73E8)'}`;
       st['outline'] = 'none';
-      st['fontSize'] = `${Math.round(12 * zoom * 10) / 10}px`;
+      st['fontSize'] = `${Math.round(13.5 * zoom * 10) / 10}px`;
       st['lineHeight'] = `${lineHeightPx}px`;
       st['padding'] = `${padV}px ${padH}px`;
       st['resize'] = 'none';
@@ -1141,7 +1338,7 @@ export class SpreadsheetInputController {
         minLinesH,
         typeof scrollH === 'number' && scrollH > 0 ? scrollH + 4 : 0,
       );
-      const maxAvailableH = Math.max(baseHeight, Math.floor(vp.viewportHeight - clampedY - 4));
+      const maxAvailableH = Math.max(baseHeight, Math.floor(gridVhCss - clampedY - 4));
       if (desiredH > maxAvailableH) {
         st['height'] = `${maxAvailableH}px`;
         st['overflow'] = 'auto';
@@ -1242,6 +1439,28 @@ export class SpreadsheetInputController {
         this.editNeedsWrap = true;
         this.repositionTextareaMirror();
         this.callbacks.onEditDraftChange?.(this.textarea.value, true);
+        return true;
+      }
+      if (
+        !this.readOnly &&
+        ctrl &&
+        !alt &&
+        (ev.code === 'Semicolon' || key === ';' || (shift && key === ':'))
+      ) {
+        ev.preventDefault?.();
+        const stamp = formatExcelQuickDateOrTime(shift || key === ':');
+        const pos = this.textarea.selectionStart;
+        const end = this.textarea.selectionEnd;
+        const cur = this.textarea.value;
+        const nextCaret = pos + stamp.length;
+        this.textarea.value = `${cur.slice(0, pos)}${stamp}${cur.slice(end)}`;
+        this.textarea.selectionStart = nextCaret;
+        this.textarea.selectionEnd = nextCaret;
+        this.textarea.setSelectionRange?.(nextCaret, nextCaret);
+        this.editDirty = true;
+        this.pointModeSpan = null;
+        this.repositionTextareaMirror();
+        this.callbacks.onEditDraftChange?.(this.textarea.value, true, nextCaret);
         return true;
       }
       if (key === 'Enter' && !ctrl && !alt) {
@@ -1347,6 +1566,24 @@ export class SpreadsheetInputController {
       if (lower === 'a') {
         ev.preventDefault?.();
         this.selectAll();
+        return true;
+      }
+      if (
+        !this.readOnly &&
+        this.activeCell &&
+        (ev.code === 'Semicolon' || key === ';' || (shift && key === ':'))
+      ) {
+        ev.preventDefault?.();
+        const stamp = formatExcelQuickDateOrTime(shift || key === ':');
+        const coord = this.activeCell;
+        const sheetIdx = this.backend.getActiveSheetIndex();
+        this.edit((b) =>
+          b.batch(() => {
+            b.setCellInput(sheetIdx, coord.row, coord.col, stamp, Date.now());
+            this.callbacks.onCommitCell?.(coord, stamp);
+          }),
+        );
+        this.updateAriaAnnouncement();
         return true;
       }
     }
@@ -1871,7 +2108,10 @@ export class SpreadsheetInputController {
     const { rowCount, frozenHeightPx, colHeaderHeightPx } = this.backend.getSheetMetrics(sheetIdx);
     const from = (extend ? this.selectionEnd : null) ?? this.activeCell ?? this.getTopLeftVisibleCell();
     const vp = this.renderer?.viewport;
-    const page = (vp ? vp.viewportHeight / (vp.zoom ?? 1) : 500) - colHeaderHeightPx - frozenHeightPx;
+    const gridLogicalH = vp
+      ? Math.max(1, vp.viewportHeight - SCROLLBAR_GUTTER_PX) / (vp.zoom ?? 1)
+      : 500 - SCROLLBAR_GUTTER_PX;
+    const page = gridLogicalH - colHeaderHeightPx - frozenHeightPx;
     const target = this.backend.getRowOffsetPx(sheetIdx, from.row) + direction * Math.max(0, page);
     const { row } = this.backend.rowAtContentY(sheetIdx, Math.max(0, target));
     const targetRow = clamp(row === from.row ? row + direction : row, 0, rowCount - 1);
@@ -1883,7 +2123,120 @@ export class SpreadsheetInputController {
   }
 
   /* --------------------------------------------------------------------------
-   * Pointer Hit-Testing (Cells, Headers, Resize Handles, Checkboxes, Filter, Fill Handle)
+   * Docked Scrollbar Geometry & Track Auto-Repeat Helpers
+   * -------------------------------------------------------------------------- */
+
+  private getCurrentScrollbarLayout(
+    metrics?: ReturnType<SheetBackend['getSheetMetrics']>,
+  ): DockedScrollbarLayout {
+    if (this.renderer) {
+      return this.renderer.getScrollbarLayout(metrics);
+    }
+    const resolved = metrics ?? this.backend.getSheetMetrics(this.backend.getActiveSheetIndex());
+    return computeDockedScrollbarLayout({
+      viewportWidthCss: 800,
+      viewportHeightCss: 500,
+      zoom: 1,
+      scrollX: 0,
+      scrollY: 0,
+      metrics: resolved,
+    });
+  }
+
+  private clearTrackRepeatTimers(): void {
+    if (this.trackRepeatDelayTimer !== null) {
+      clearTimeout(this.trackRepeatDelayTimer);
+      this.trackRepeatDelayTimer = null;
+    }
+    if (this.trackRepeatIntervalTimer !== null) {
+      clearInterval(this.trackRepeatIntervalTimer);
+      this.trackRepeatIntervalTimer = null;
+    }
+  }
+
+  /**
+   * Advances `scrollX` or `scrollY` by one page (`±0.9 * visibleContentPx`) toward `pointerPosCss`
+   * and returns `true` if further auto-repeat steps remain before the thumb reaches `pointerPosCss`.
+   */
+  private stepScrollbarTrackPage(
+    axis: ScrollbarAxis,
+    direction: -1 | 1,
+    pointerPosCss: number,
+  ): boolean {
+    if (!this.renderer) return false;
+    const sb = this.getCurrentScrollbarLayout();
+    const al = axis === 'y' ? sb.vertical : sb.horizontal;
+    if (!al.hasThumb || al.maxScrollPx <= 0) return false;
+
+    if (
+      (direction < 0 && pointerPosCss >= al.thumbStart) ||
+      (direction > 0 && pointerPosCss <= al.thumbStart + al.thumbLen)
+    ) {
+      return false;
+    }
+
+    const cur = axis === 'y' ? this.renderer.viewport.scrollY : this.renderer.viewport.scrollX;
+    const delta = direction * SCROLLBAR_PAGE_STEP_RATIO * al.visibleContentPx;
+    const next = clamp(cur + delta, 0, al.maxScrollPx);
+    if (Math.abs(next - cur) < 0.01) {
+      return false;
+    }
+
+    this.renderer.setViewport(axis === 'y' ? { scrollY: next } : { scrollX: next });
+    this.repositionTextareaMirror();
+
+    const updated = this.getCurrentScrollbarLayout();
+    const after = axis === 'y' ? updated.vertical : updated.horizontal;
+    if (!after.hasThumb) return false;
+    if (
+      (direction < 0 && pointerPosCss >= after.thumbStart) ||
+      (direction > 0 && pointerPosCss <= after.thumbStart + after.thumbLen)
+    ) {
+      return false;
+    }
+    return direction < 0 ? next > 0 : next < after.maxScrollPx;
+  }
+
+  private startTrackRepeatTimers(): void {
+    this.clearTrackRepeatTimers();
+    this.trackRepeatDelayTimer = setTimeout(() => {
+      this.trackRepeatDelayTimer = null;
+      if (!this.dragMode || this.dragMode.kind !== 'scrollbar-track') return;
+      this.trackRepeatIntervalTimer = setInterval(() => {
+        if (!this.dragMode || this.dragMode.kind !== 'scrollbar-track') {
+          this.clearTrackRepeatTimers();
+          return;
+        }
+        const keepGoing = this.stepScrollbarTrackPage(
+          this.dragMode.axis,
+          this.dragMode.direction,
+          this.dragMode.pointerPosCss,
+        );
+        if (!keepGoing) {
+          this.clearTrackRepeatTimers();
+        }
+      }, SCROLLBAR_REPEAT_INTERVAL_MS);
+    }, SCROLLBAR_REPEAT_DELAY_MS);
+  }
+
+  /** Cancels any in-progress pointer drag or track auto-repeat timer (e.g. on tab switch or unmount). */
+  cancelActivePointerInteraction(): void {
+    this.clearTrackRepeatTimers();
+    this.dragMode = null;
+    this.resizedTo = null;
+    this.pendingCheckboxClick = null;
+    this.renderer?.setActiveScrollbar(null);
+    this.renderer?.setHoveredScrollbar(null);
+  }
+
+  handlePointerLeave(): void {
+    if (!this.dragMode) {
+      this.renderer?.setHoveredScrollbar(null);
+    }
+  }
+
+  /* --------------------------------------------------------------------------
+   * Pointer Hit-Testing (Scrollbars, Cells, Headers, Resize Handles, Checkboxes, Filter, Fill Handle)
    * -------------------------------------------------------------------------- */
 
   /** The column edge, row edge or fill handle at a point, in unzoomed pixels. */
@@ -1891,6 +2244,8 @@ export class SpreadsheetInputController {
     if (this.readOnly) return null;
     const sheetIdx = this.backend.getActiveSheetIndex();
     const m = this.backend.getSheetMetrics(sheetIdx);
+    const sb = this.getCurrentScrollbarLayout(m);
+    if (x >= sb.gridLogicalW || y >= sb.gridLogicalH) return null;
     const { scrollX, scrollY } = this.renderer?.viewport ?? { scrollX: 0, scrollY: 0 };
     const headerW = m.rowHeaderWidthPx;
     const headerH = m.colHeaderHeightPx;
@@ -1920,8 +2275,15 @@ export class SpreadsheetInputController {
     return Math.abs(x - right) <= 6 && Math.abs(y - bottom) <= 6 ? { kind: 'fill', range } : null;
   }
 
-  /** CSS cursor for the pointer over the grid. */
+  /** CSS cursor for the pointer over the grid (`'default'` over docked scrollbars/caps/corner). */
   cursorAt(ev: GridPointerEventLike): string {
+    if (this.dragMode?.kind === 'scrollbar-thumb' || this.dragMode?.kind === 'scrollbar-track') {
+      return 'default';
+    }
+    const sb = this.getCurrentScrollbarLayout();
+    if (ev.offsetX >= sb.gridVwCss || ev.offsetY >= sb.gridVhCss) {
+      return 'default';
+    }
     if (this.dragMode) return '';
     if (this.formatPainter) return 'copy';
     const zoom = this.renderer?.viewport.zoom ?? 1;
@@ -1929,10 +2291,12 @@ export class SpreadsheetInputController {
     return handle ? { 'col-edge': 'col-resize', 'row-edge': 'row-resize', fill: 'crosshair' }[handle.kind] : '';
   }
 
-  /** The cell under the pointer, `null` over the headers. */
+  /** The cell under the pointer, `null` over the headers or docked `14px` scrollbars. */
   cellAt(ev: GridPointerEventLike): CellCoord | null {
     const sheetIdx = this.backend.getActiveSheetIndex();
     const metrics = this.backend.getSheetMetrics(sheetIdx);
+    const sb = this.getCurrentScrollbarLayout(metrics);
+    if (ev.offsetX >= sb.gridVwCss || ev.offsetY >= sb.gridVhCss) return null;
     const { scrollX, scrollY, zoom = 1 } = this.renderer?.viewport ?? { scrollX: 0, scrollY: 0 };
     const [x, y] = [ev.offsetX / zoom, ev.offsetY / zoom];
     if (x < metrics.rowHeaderWidthPx || y < metrics.colHeaderHeightPx) return null;
@@ -1955,6 +2319,55 @@ export class SpreadsheetInputController {
   handlePointerDown(ev: GridPointerEventLike): void {
     // Read now: the offsets of an event change once it has been handled.
     const { offsetX, offsetY, button, ctrlKey, metaKey, shiftKey, detail } = ev;
+
+    // 0. Dedicated 14px Google Sheets Docked Scrollbar Hit-Test (blocks cell selection completely!)
+    const sb = this.getCurrentScrollbarLayout();
+    const sbHit = hitTestDockedScrollbar(sb, offsetX, offsetY);
+    if (sbHit !== null) {
+      ev.preventDefault?.();
+      this.clearTrackRepeatTimers();
+      if ((button ?? 0) !== 0) {
+        return;
+      }
+      if (sbHit.zone === 'thumb') {
+        const axis = sbHit.axis;
+        const al = sbHit.axisLayout;
+        const curScroll =
+          axis === 'y'
+            ? (this.renderer?.viewport.scrollY ?? 0)
+            : (this.renderer?.viewport.scrollX ?? 0);
+        this.dragMode = {
+          kind: 'scrollbar-thumb',
+          axis,
+          grabOffsetCss: sbHit.grabOffsetCss,
+          trackStartCss: al.trackStart,
+          trackLenCss: al.trackLen,
+          thumbLenCss: al.thumbLen,
+          maxScrollPx: al.maxScrollPx,
+          startPosCss: axis === 'y' ? offsetY : offsetX,
+          startedAtEnd: al.maxScrollPx > 0 && curScroll >= al.maxScrollPx - 0.5,
+        };
+        this.renderer?.setHoveredScrollbar(axis);
+        this.renderer?.setActiveScrollbar(axis);
+        return;
+      }
+      if (sbHit.zone === 'track') {
+        const axis = sbHit.axis;
+        this.dragMode = {
+          kind: 'scrollbar-track',
+          axis,
+          direction: sbHit.direction,
+          pointerPosCss: sbHit.pointerPosCss,
+        };
+        this.renderer?.setHoveredScrollbar(axis);
+        const keepRepeating = this.stepScrollbarTrackPage(axis, sbHit.direction, sbHit.pointerPosCss);
+        if (keepRepeating) {
+          this.startTrackRepeatTimers();
+        }
+        return;
+      }
+      return;
+    }
 
     // Point Mode: clicking/dragging grid cells while editing a formula after an operator/delimiter
     // inserts or replaces a cell/range reference at the caret instead of committing the edit!
@@ -2273,7 +2686,64 @@ export class SpreadsheetInputController {
   }
 
   handlePointerMove(ev: GridPointerEventLike): void {
-    if (!this.dragMode) return;
+    if (this.dragMode?.kind === 'scrollbar-thumb') {
+      const d = this.dragMode;
+      const posCss = d.axis === 'y' ? ev.offsetY : ev.offsetX;
+      if (d.startedAtEnd && posCss - d.startPosCss > 8) {
+        const sheetIdx = this.backend.getActiveSheetIndex();
+        const m = this.backend.getSheetMetrics(sheetIdx);
+        const expanded =
+          d.axis === 'y'
+            ? (this.backend.ensureGridSize?.(
+                sheetIdx,
+                Math.min(EXCEL_MAX_ROWS, m.rowCount + 100),
+                m.colCount,
+              ) ?? false)
+            : (this.backend.ensureGridSize?.(
+                sheetIdx,
+                m.rowCount,
+                Math.min(EXCEL_MAX_COLS, m.colCount + 10),
+              ) ?? false);
+        if (expanded) {
+          const sb2 = this.getCurrentScrollbarLayout();
+          const al2 = d.axis === 'y' ? sb2.vertical : sb2.horizontal;
+          d.maxScrollPx = al2.maxScrollPx;
+          d.trackStartCss = al2.trackStart;
+          d.trackLenCss = al2.trackLen;
+          d.thumbLenCss = al2.thumbLen;
+          d.grabOffsetCss = posCss - al2.thumbStart;
+          d.startPosCss = posCss;
+        }
+      }
+      const nextScroll = computeThumbDragScrollPx(
+        posCss,
+        d.grabOffsetCss,
+        d.trackStartCss,
+        d.trackLenCss,
+        d.thumbLenCss,
+        d.maxScrollPx,
+      );
+      this.renderer?.setViewport(
+        d.axis === 'y' ? { scrollY: nextScroll } : { scrollX: nextScroll },
+      );
+      this.repositionTextareaMirror();
+      return;
+    }
+
+    if (this.dragMode?.kind === 'scrollbar-track') {
+      this.dragMode.pointerPosCss =
+        this.dragMode.axis === 'y' ? ev.offsetY : ev.offsetX;
+      return;
+    }
+
+    if (!this.dragMode) {
+      const sb = this.getCurrentScrollbarLayout();
+      const sbHit = hitTestDockedScrollbar(sb, ev.offsetX, ev.offsetY);
+      const hoverAxis =
+        sbHit && (sbHit.zone === 'thumb' || sbHit.zone === 'track') ? sbHit.axis : null;
+      this.renderer?.setHoveredScrollbar(hoverAxis);
+      return;
+    }
     const sheetIdx = this.backend.getActiveSheetIndex();
     const metrics = this.backend.getSheetMetrics(sheetIdx);
     const vp = this.renderer?.viewport ?? {
@@ -2375,7 +2845,9 @@ export class SpreadsheetInputController {
     }
   }
 
-  handlePointerUp(ev?: { readonly ctrlKey?: boolean }): void {
+  handlePointerUp(ev?: { readonly ctrlKey?: boolean; readonly offsetX?: number; readonly offsetY?: number }): void {
+    this.clearTrackRepeatTimers();
+    this.renderer?.setActiveScrollbar(null);
     const pendingCb = this.pendingCheckboxClick;
     this.pendingCheckboxClick = null;
     if (!this.dragMode) return;
@@ -2383,6 +2855,18 @@ export class SpreadsheetInputController {
     const size = this.resizedTo;
     this.dragMode = null;
     this.resizedTo = null;
+    if (drag.kind === 'scrollbar-thumb' || drag.kind === 'scrollbar-track') {
+      if (typeof ev?.offsetX === 'number' && typeof ev?.offsetY === 'number') {
+        const sb = this.getCurrentScrollbarLayout();
+        const sbHit = hitTestDockedScrollbar(sb, ev.offsetX, ev.offsetY);
+        const hoverAxis =
+          sbHit && (sbHit.zone === 'thumb' || sbHit.zone === 'track') ? sbHit.axis : null;
+        this.renderer?.setHoveredScrollbar(hoverAxis);
+      } else {
+        this.renderer?.setHoveredScrollbar(null);
+      }
+      return;
+    }
     const sheetIdx = this.backend.getActiveSheetIndex();
     if (drag.kind === 'point-mode') {
       return;
@@ -2711,8 +3195,8 @@ export class SpreadsheetInputController {
     const metrics = this.backend.getSheetMetrics(sheetIdx);
     const vp = this.renderer.viewport;
     const zoom = vp.zoom ?? 1;
-    const vw = vp.viewportWidth / zoom;
-    const vh = vp.viewportHeight / zoom;
+    const vw = Math.max(1, vp.viewportWidth - SCROLLBAR_GUTTER_PX) / zoom;
+    const vh = Math.max(1, vp.viewportHeight - SCROLLBAR_GUTTER_PX) / zoom;
 
     let nextScrollX = vp.scrollX;
     let nextScrollY = vp.scrollY;
@@ -2828,6 +3312,9 @@ export class SpreadsheetInputController {
   }
 
   dispose(): void {
+    this.clearTrackRepeatTimers();
+    this.renderer?.setActiveScrollbar(null);
+    this.renderer?.setHoveredScrollbar(null);
     if (this.textarea.removeEventListener) {
       for (const h of this.boundHandlers) {
         this.textarea.removeEventListener(h.type, h.fn);

@@ -16,9 +16,6 @@ import { argbToHex, cssColorToArgb } from '@rspreadsheet/theme';
 import type { CellCoord, CellRange } from '@rspreadsheet/plugin-sdk';
 import { escapeHtml } from './html-escape.js';
 
-/* ============================================================================
- * 1. Excel Bounds & A1 Coordinate Utilities
- * ============================================================================ */
 
 export const EXCEL_MAX_ROWS = 1_048_576;
 export const EXCEL_MAX_COLS = 16_384; // XFD
@@ -264,9 +261,6 @@ export function rangesIntersect(a: CellRange, b: CellRange): boolean {
   );
 }
 
-/* ============================================================================
- * 2. NumberCulture (1:1 Port of ReoGrid NumberCulture.cs & rspreadsheet-locale)
- * ============================================================================ */
 
 export type SupportedLocaleId = 'vi-VN' | 'en-US' | 'zh-CN' | (string & {});
 
@@ -575,9 +569,6 @@ export function convertFormattedNumberSeparators(
   return out;
 }
 
-/* ============================================================================
- * 3. Clipboard Cell & Merge Data Contracts
- * ============================================================================ */
 
 export interface ClipboardBorderEdge {
   readonly style: 'none' | 'thin' | 'medium' | 'thick' | 'dashed' | 'dotted' | 'double';
@@ -728,9 +719,6 @@ export function stripCrossWorkbookExternalFormulas(parsed: ParsedClipboardGrid):
   };
 }
 
-/* ============================================================================
- * 4. Clipboard Serializer (RSpreadsheet -> Excel HTML + Locale-Aware TSV)
- * ============================================================================ */
 
 /** Escapes double-quoted HTML attribute values while keeping single quotes literal (required by Excel `mso-number-format:'\@'`). */
 function escapeDoubleQuotedAttr(text: string): string {
@@ -1026,9 +1014,6 @@ export function serializeClipboardData(
   return { html, plainText };
 }
 
-/* ============================================================================
- * 5. Clipboard Parser (Excel / Web HTML + RFC-Quoted TSV -> Normalized Grid)
- * ============================================================================ */
 
 const HTML_ENTITY_MAP: Readonly<Record<string, string>> = Object.freeze({
   amp: '&',

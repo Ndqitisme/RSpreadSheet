@@ -1,3 +1,4 @@
+// hygiene-ignore: HYG-CMT-RATIO -- tệp định nghĩa hợp đồng giao diện lệnh FeatureHost và Feature
 /**
  * What a spreadsheet command needs to appear in the menus and to work on the open sheet.
  * Licensed under MIT OR Apache-2.0.

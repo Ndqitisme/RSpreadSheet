@@ -117,7 +117,7 @@ test('the manager: order, stop if true, edit, delete, each one Undo step', async
   await press(s, 'Đóng');
   assert.deepEqual(await filled(s, 0, 3), [1, 2]);
   assert.deepEqual(await filled(s, 0, 3, YELLOW), [0]);
-  const bold = async () => (await s.drawn()).filter((d) => d.x > 60 && /^600 12px/.test(d.font)).map((d) => d.text);
+  const bold = async () => (await s.drawn()).filter((d) => d.x > 60 && d.y > 28 && /^600 /.test(d.font)).map((d) => d.text);
   assert.ok((await bold()).includes('5'), 'the lower rule adds what the upper one leaves open');
 
   await command(s, 'Quản lý quy tắc');

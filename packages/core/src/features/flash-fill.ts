@@ -44,6 +44,18 @@ export function localizeFlashFillPattern(pattern: string | undefined, host: Feat
   if (lower === 'digits' || lower.includes('digit')) {
     return host.say({ vi: 'trích chữ số', en: 'extract digits', zh: '提取数字' });
   }
+  if (lower === 'date-reformat' || lower.includes('date')) {
+    return host.say({ vi: 'định dạng ngày', en: 'reformat date', zh: '重排日期格式' });
+  }
+  if (lower === 'number-format' || lower === 'pad' || lower === 'unpad') {
+    return host.say({ vi: 'định dạng số', en: 'format number', zh: '格式化数字' });
+  }
+  if (lower === 'between' || lower.includes('bracket')) {
+    return host.say({ vi: 'trích trong ngoặc', en: 'extract delimited', zh: '提取括号内容' });
+  }
+  if (lower === 'letters' || lower === 'alpha') {
+    return host.say({ vi: 'trích chữ cái', en: 'extract letters', zh: '提取字母' });
+  }
   if (lower === 'wrap' || lower.startsWith('wrap(')) {
     return host.say({ vi: 'thêm tiền tố/hậu tố', en: 'add prefix/suffix', zh: '添加前后缀' });
   }

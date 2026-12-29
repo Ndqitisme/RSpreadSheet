@@ -35,9 +35,6 @@ export {
   queryFormulaAutocomplete,
 };
 
-/* ============================================================================
- * 1. Industrial 3-Language UI Copy (`vi-VN`, `en-US`, `zh-CN`)
- * ============================================================================ */
 
 export interface ChromeMessages {
   readonly undo: string;
@@ -218,6 +215,83 @@ export interface ChromeMessages {
   readonly staleCachedCellsTooltip: string;
   readonly unparseableFormulaHint: string;
   readonly unshiftedFormulaHint: string;
+  readonly ribbonCategoriesLabel: string;
+  readonly ribbonHome: string;
+  readonly ribbonInsert: string;
+  readonly ribbonPageLayout: string;
+  readonly ribbonFormulas: string;
+  readonly ribbonData: string;
+  readonly ribbonView: string;
+  readonly fileMenu: string;
+  readonly fileMenuTitle: string;
+  readonly newWorkbook: string;
+  readonly templateGallery: string;
+  readonly openFile: string;
+  readonly saveFile: string;
+  readonly saveAsFile: string;
+  readonly lanShareCta: string;
+  readonly lanSharingActive: string;
+  readonly lanSharingPeers: string;
+  readonly collapseRibbon: string;
+  readonly expandRibbon: string;
+  readonly tilePaste: string;
+  readonly tileWrap: string;
+  readonly tileMerge: string;
+  readonly tileAutoSum: string;
+  readonly tileFilter: string;
+  readonly fontGrow: string;
+  readonly fontShrink: string;
+  readonly vAlignTop: string;
+  readonly vAlignMiddle: string;
+  readonly vAlignBottom: string;
+  readonly indentDec: string;
+  readonly indentInc: string;
+  readonly quickCurrency: string;
+  readonly quickPercent: string;
+  readonly quickThousands: string;
+  readonly decimalInc: string;
+  readonly decimalDec: string;
+  readonly fillMenuTitle: string;
+  readonly clearMenuTitle: string;
+  readonly clearAll: string;
+  readonly clearFormats: string;
+  readonly tilePivot: string;
+  readonly tileCheckbox: string;
+  readonly tileInsertRow: string;
+  readonly tileInsertCol: string;
+  readonly btnDeleteRow: string;
+  readonly btnDeleteCol: string;
+  readonly tileLink: string;
+  readonly tileNote: string;
+  readonly tileNewSheet: string;
+  readonly tileDuplicateSheet: string;
+  readonly tilePrintSetup: string;
+  readonly tileGridlines: string;
+  readonly tilePrintGridlines: string;
+  readonly tileTabColor: string;
+  readonly btnRowHeight: string;
+  readonly btnFitRows: string;
+  readonly btnColWidth: string;
+  readonly btnFitCols: string;
+  readonly tileNameManager: string;
+  readonly tileShowFormulas: string;
+  readonly tileGoalSeek: string;
+  readonly insertFuncTip: string;
+  readonly tileCustomSort: string;
+  readonly btnClearFilter: string;
+  readonly btnFilterViews: string;
+  readonly tileTextToCols: string;
+  readonly tileFlashFill: string;
+  readonly tileRemoveDups: string;
+  readonly tileValidation: string;
+  readonly tileCleanup: string;
+  readonly btnTrimSpace: string;
+  readonly btnTextToNum: string;
+  readonly tileColStats: string;
+  readonly tileSubtotal: string;
+  readonly tileFreeze: string;
+  readonly tileCrosshair: string;
+  readonly tileZoom100: string;
 }
 
 export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
@@ -432,6 +506,83 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
     'Công thức giữ nguyên bản gốc (chưa hỗ trợ tính toán trực tiếp)',
   unshiftedFormulaHint:
     'Tham chiếu công thức chưa tự cập nhật sau khi chèn/xóa dòng hoặc cột',
+  ribbonCategoriesLabel: 'Nhóm thanh công cụ',
+  ribbonHome: 'Trang đầu',
+  ribbonInsert: 'Chèn',
+  ribbonPageLayout: 'Bố cục trang',
+  ribbonFormulas: 'Công thức',
+  ribbonData: 'Dữ liệu',
+  ribbonView: 'Xem',
+  fileMenu: 'Tệp',
+  fileMenuTitle: 'Tệp và xuất bảng tính',
+  newWorkbook: 'Tạo bảng tính mới',
+  templateGallery: 'Mẫu mới…',
+  openFile: 'Mở tệp…',
+  saveFile: 'Lưu (Ctrl+S)',
+  saveAsFile: 'Lưu thành… (Ctrl+Shift+S)',
+  lanShareCta: 'Chia sẻ LAN',
+  lanSharingActive: 'Đang chia sẻ',
+  lanSharingPeers: 'Đang chia sẻ ({0})',
+  collapseRibbon: 'Thu gọn thanh công cụ',
+  expandRibbon: 'Mở rộng thanh công cụ',
+  tilePaste: 'Dán',
+  tileWrap: 'Ngắt dòng',
+  tileMerge: 'Gộp ô',
+  tileAutoSum: 'Tự động',
+  tileFilter: 'Bộ lọc',
+  fontGrow: 'Phóng chữ lớn',
+  fontShrink: 'Thu chữ nhỏ',
+  vAlignTop: 'Căn đỉnh ô',
+  vAlignMiddle: 'Căn tâm dọc',
+  vAlignBottom: 'Căn đáy ô',
+  indentDec: 'Giảm thụt lề',
+  indentInc: 'Tăng thụt lề',
+  quickCurrency: 'Định dạng tiền tệ',
+  quickPercent: 'Định dạng phần trăm',
+  quickThousands: 'Định dạng phân nhóm số',
+  decimalInc: 'Tăng chữ số thập phân',
+  decimalDec: 'Giảm chữ số thập phân',
+  fillMenuTitle: 'Điền nhanh ô',
+  clearMenuTitle: 'Xóa nội dung hoặc định dạng',
+  clearAll: 'Xóa tất cả',
+  clearFormats: 'Xóa định dạng',
+  tilePivot: 'Bảng tổng hợp',
+  tileCheckbox: 'Hộp kiểm',
+  tileInsertRow: 'Chèn dòng',
+  tileInsertCol: 'Chèn cột',
+  btnDeleteRow: 'Xóa dòng',
+  btnDeleteCol: 'Xóa cột',
+  tileLink: 'Liên kết',
+  tileNote: 'Ghi chú',
+  tileNewSheet: 'Trang mới',
+  tileDuplicateSheet: 'Nhân bản',
+  tilePrintSetup: 'In & PDF',
+  tileGridlines: 'Đường lưới',
+  tilePrintGridlines: 'In lưới',
+  tileTabColor: 'Màu thẻ',
+  btnRowHeight: 'Chiều cao dòng…',
+  btnFitRows: 'Tự khớp dòng',
+  btnColWidth: 'Độ rộng cột…',
+  btnFitCols: 'Tự khớp cột',
+  tileNameManager: 'Quản lý tên',
+  tileShowFormulas: 'Hiện CT',
+  tileGoalSeek: 'Tìm mục tiêu',
+  insertFuncTip: 'Chèn hàm {0}',
+  tileCustomSort: 'Sắp xếp…',
+  btnClearFilter: 'Xóa lọc',
+  btnFilterViews: 'Chế độ lọc…',
+  tileTextToCols: 'Tách cột',
+  tileFlashFill: 'Điền nhanh',
+  tileRemoveDups: 'Xóa trùng',
+  tileValidation: 'Xác thực DL',
+  tileCleanup: 'Làm sạch',
+  btnTrimSpace: 'Cắt khoảng trắng',
+  btnTextToNum: 'Chuyển sang số',
+  tileColStats: 'Thống kê cột',
+  tileSubtotal: 'Tổng nhóm',
+  tileFreeze: 'Cố định ô',
+  tileCrosshair: 'Tâm điểm ô',
+  tileZoom100: '100%',
 });
 
 export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
@@ -646,6 +797,83 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
     'Original formula preserved verbatim (not recalculated)',
   unshiftedFormulaHint:
     'Formula references were not shifted after row/column edit',
+  ribbonCategoriesLabel: 'Ribbon Categories',
+  ribbonHome: 'Home',
+  ribbonInsert: 'Insert',
+  ribbonPageLayout: 'Page Layout',
+  ribbonFormulas: 'Formulas',
+  ribbonData: 'Data',
+  ribbonView: 'View',
+  fileMenu: 'File',
+  fileMenuTitle: 'File and Export',
+  newWorkbook: 'New Workbook',
+  templateGallery: 'Templates…',
+  openFile: 'Open File…',
+  saveFile: 'Save (Ctrl+S)',
+  saveAsFile: 'Save As… (Ctrl+Shift+S)',
+  lanShareCta: 'LAN Share',
+  lanSharingActive: 'Sharing',
+  lanSharingPeers: 'Sharing ({0})',
+  collapseRibbon: 'Collapse Ribbon',
+  expandRibbon: 'Expand Ribbon',
+  tilePaste: 'Paste',
+  tileWrap: 'Wrap',
+  tileMerge: 'Merge',
+  tileAutoSum: 'AutoSum',
+  tileFilter: 'Filter',
+  fontGrow: 'Grow Text',
+  fontShrink: 'Shrink Text',
+  vAlignTop: 'Align Top',
+  vAlignMiddle: 'Align Vertical Middle',
+  vAlignBottom: 'Align Bottom',
+  indentDec: 'Decrease Indent',
+  indentInc: 'Increase Indent',
+  quickCurrency: 'Currency Format',
+  quickPercent: 'Percent Format',
+  quickThousands: 'Number Grouping Format',
+  decimalInc: 'Increase Decimal',
+  decimalDec: 'Decrease Decimal',
+  fillMenuTitle: 'Quick Fill',
+  clearMenuTitle: 'Clear Cells or Formatting',
+  clearAll: 'Clear All',
+  clearFormats: 'Clear Formats',
+  tilePivot: 'Pivot Table',
+  tileCheckbox: 'Checkbox',
+  tileInsertRow: 'Insert Row',
+  tileInsertCol: 'Insert Column',
+  btnDeleteRow: 'Delete Row',
+  btnDeleteCol: 'Delete Column',
+  tileLink: 'Link',
+  tileNote: 'Note',
+  tileNewSheet: 'New Sheet',
+  tileDuplicateSheet: 'Duplicate',
+  tilePrintSetup: 'Print & PDF',
+  tileGridlines: 'Gridlines',
+  tilePrintGridlines: 'Print Grid',
+  tileTabColor: 'Tab Color',
+  btnRowHeight: 'Row Height…',
+  btnFitRows: 'AutoFit Rows',
+  btnColWidth: 'Column Width…',
+  btnFitCols: 'AutoFit Cols',
+  tileNameManager: 'Name Manager',
+  tileShowFormulas: 'Formulas',
+  tileGoalSeek: 'Goal Seek',
+  insertFuncTip: 'Insert {0} function',
+  tileCustomSort: 'Custom Sort…',
+  btnClearFilter: 'Clear Filter',
+  btnFilterViews: 'Filter Views…',
+  tileTextToCols: 'Split Text',
+  tileFlashFill: 'Flash Fill',
+  tileRemoveDups: 'Duplicates',
+  tileValidation: 'Validation',
+  tileCleanup: 'Cleanup',
+  btnTrimSpace: 'Trim Spaces',
+  btnTextToNum: 'Text to Number',
+  tileColStats: 'Column Stats',
+  tileSubtotal: 'Subtotal',
+  tileFreeze: 'Freeze Panes',
+  tileCrosshair: 'Crosshair',
+  tileZoom100: '100%',
 });
 
 export const ZH_CN_MESSAGES: ChromeMessages = Object.freeze({
@@ -860,6 +1088,83 @@ export const ZH_CN_MESSAGES: ChromeMessages = Object.freeze({
     '已按原样保留公式（暂不支持直接计算）',
   unshiftedFormulaHint:
     '插入/删除行或列后该公式引用未自动调整',
+  ribbonCategoriesLabel: '功能区选项卡',
+  ribbonHome: '开始',
+  ribbonInsert: '插入',
+  ribbonPageLayout: '页面布局',
+  ribbonFormulas: '公式',
+  ribbonData: '数据',
+  ribbonView: '视图',
+  fileMenu: '文件',
+  fileMenuTitle: '文件与导出',
+  newWorkbook: '新建工作簿',
+  templateGallery: '新建模板…',
+  openFile: '打开文件…',
+  saveFile: '保存 (Ctrl+S)',
+  saveAsFile: '另存为… (Ctrl+Shift+S)',
+  lanShareCta: '局域网协作',
+  lanSharingActive: '协作中',
+  lanSharingPeers: '协作中 ({0})',
+  collapseRibbon: '折叠功能区',
+  expandRibbon: '展开功能区',
+  tilePaste: '粘贴',
+  tileWrap: '换行',
+  tileMerge: '合并',
+  tileAutoSum: '自动求和',
+  tileFilter: '筛选',
+  fontGrow: '放大文字',
+  fontShrink: '缩小文字',
+  vAlignTop: '顶端对齐',
+  vAlignMiddle: '垂直居中',
+  vAlignBottom: '底端对齐',
+  indentDec: '减少缩进',
+  indentInc: '增加缩进',
+  quickCurrency: '货币格式',
+  quickPercent: '百分比格式',
+  quickThousands: '千位分隔样式',
+  decimalInc: '增加小数位数',
+  decimalDec: '减少小数位数',
+  fillMenuTitle: '快速填充',
+  clearMenuTitle: '清除内容或格式',
+  clearAll: '全部清除',
+  clearFormats: '清除格式',
+  tilePivot: '数据透视表',
+  tileCheckbox: '复选框',
+  tileInsertRow: '插入行',
+  tileInsertCol: '插入列',
+  btnDeleteRow: '删除行',
+  btnDeleteCol: '删除列',
+  tileLink: '链接',
+  tileNote: '批注',
+  tileNewSheet: '新建工作表',
+  tileDuplicateSheet: '复制工作表',
+  tilePrintSetup: '打印与 PDF',
+  tileGridlines: '网格线',
+  tilePrintGridlines: '打印网格线',
+  tileTabColor: '标签颜色',
+  btnRowHeight: '行高…',
+  btnFitRows: '自动行高',
+  btnColWidth: '列宽…',
+  btnFitCols: '自动列宽',
+  tileNameManager: '名称管理器',
+  tileShowFormulas: '显示公式',
+  tileGoalSeek: '单变量求解',
+  insertFuncTip: '插入 {0} 函数',
+  tileCustomSort: '自定义排序…',
+  btnClearFilter: '清除筛选',
+  btnFilterViews: '筛选视图…',
+  tileTextToCols: '分列',
+  tileFlashFill: '智能填充',
+  tileRemoveDups: '删除重复项',
+  tileValidation: '数据验证',
+  tileCleanup: '数据清理',
+  btnTrimSpace: '清除空格',
+  btnTextToNum: '文本转数值',
+  tileColStats: '列统计',
+  tileSubtotal: '分类汇总',
+  tileFreeze: '冻结窗格',
+  tileCrosshair: '焦点十字线',
+  tileZoom100: '原始 100%',
 });
 
 /** Formats a list of sheet names compactly for warning dialogs. */
@@ -1069,9 +1374,6 @@ export function safeRenderIcon(iconNameOrText: string | undefined, size = 16): s
   return renderIconSvg('settings', { size, strokeWidth: 1.5 });
 }
 
-/* ============================================================================
- * 3. Shadow DOM CSS Stylesheet Generator (Derived 100% from `@rspreadsheet/theme`)
- * ============================================================================ */
 
 function emitThemeTokenVars(tokens: CanvasThemeTokens, isDark: boolean): string {
   const peerLines = PEER_PRESENCE_PALETTE.map((p) => {
@@ -1127,8 +1429,12 @@ function emitThemeTokenVars(tokens: CanvasThemeTokens, isDark: boolean): string 
     `--rs-marching-ants:${tokens.marchingAnts};` +
     `--rs-marching-ants-gap:${tokens.marchingAntsGap};` +
     `--rs-frozen-shadow:${tokens.frozenShadow};` +
+    `--rs-scrollbar-gutter:14px;` +
+    `--rs-scroll-track:${tokens.scrollTrack};` +
+    `--rs-scroll-track-border:${tokens.scrollTrackBorder};` +
     `--rs-scroll-thumb:${tokens.scrollThumb};` +
     `--rs-scroll-thumb-hover:${tokens.scrollThumbHover};` +
+    `--rs-scroll-thumb-active:${tokens.scrollThumbActive};` +
     `--rs-lead-triangle:${tokens.leadTriangle};` +
     `--rs-shadow-e1:${shadowE1};` +
     `--rs-shadow-e2:${shadowE2};` +
@@ -1151,7 +1457,7 @@ export function buildSpreadsheetShadowCss(): string {
   height: 100%;
   min-height: 320px;
   box-sizing: border-box;
-  --rs-font-ui: 'Inter', 'Be Vietnam Pro', 'Segoe UI', system-ui, -apple-system, 'Microsoft YaHei UI', 'PingFang SC', 'Noto Sans SC', sans-serif;
+  --rs-font-ui: 'Segoe UI', 'Inter', 'Be Vietnam Pro', system-ui, -apple-system, 'Arial', 'Microsoft YaHei UI', 'Microsoft YaHei', 'PingFang SC', 'Noto Sans SC', sans-serif;
   --rs-font-mono: 'JetBrains Mono', 'Cascadia Mono', 'Consolas', ui-monospace, monospace;
   --rs-radius-sm: 6px;
   --rs-radius-md: 8px;
@@ -1187,8 +1493,12 @@ export function buildSpreadsheetShadowCss(): string {
   background: var(--rs-bg-surface);
   color: var(--rs-text-primary);
   font-family: var(--rs-font-ui);
-  font-size: 12px;
+  font-size: 12.5px;
+  font-weight: 500;
   line-height: 18px;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
   border: 1px solid var(--rs-border);
   border-radius: var(--rs-radius-lg);
   box-shadow: var(--rs-shadow-e1);
@@ -1236,29 +1546,389 @@ export function buildSpreadsheetShadowCss(): string {
   outline-offset: 1px;
 }
 
-/* Toolbar (40px compact or wrapped multi-group Mac ribbon) */
+/* Toolbar: Full 2-tier Ribbon (Tier 2 .rs-ribbon-bar + Tier 3 .rs-ribbon-card) or 1-row 40px compact mode */
 .rs-toolbar {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px;
-  min-height: 40px;
-  padding: 6px 12px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0;
+  min-height: 0;
+  padding: 0;
   background: var(--rs-bg-subtle);
-  border-bottom: 1px solid var(--rs-border);
+  border-bottom: none;
 }
 
 .rs-root[data-compact="true"] .rs-toolbar {
+  flex-direction: row;
   flex-wrap: nowrap;
+  align-items: center;
+  gap: 4px;
   height: 40px;
+  min-height: 40px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--rs-border);
   overflow-x: auto;
+  overflow-y: hidden;
   scrollbar-width: none;
+}
+
+.rs-root[data-compact="true"] .rs-toolbar::-webkit-scrollbar {
+  display: none;
+}
+
+.rs-ribbon-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  min-height: 36px;
+  padding: 0 12px;
+  background: var(--rs-bg-subtle);
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+.rs-ribbon-bar::-webkit-scrollbar {
+  display: none;
+}
+
+.rs-root[data-ribbon-collapsed="true"] .rs-ribbon-bar {
+  border-bottom: 1px solid var(--rs-border);
+}
+
+.rs-root[data-ribbon-collapsed="true"] .rs-ribbon-tab[aria-checked="true"] {
+  color: var(--rs-text-secondary);
+}
+
+.rs-root[data-ribbon-collapsed="true"] .rs-ribbon-tab[aria-checked="true"]:hover {
+  color: var(--rs-text-primary);
+}
+
+.rs-root[data-ribbon-collapsed="true"] .rs-ribbon-tab[aria-checked="true"]::after {
+  display: none;
+}
+
+.rs-qat {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
+}
+
+.rs-btn.rs-qat-file-btn {
+  height: 28px;
+  padding: 0 10px 0 8px;
+  gap: 5px;
+  border-radius: var(--rs-radius-sm);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--rs-text-primary);
+}
+
+.rs-qat-sep {
+  width: 1px;
+  height: 16px;
+  margin: 0 4px;
+  background: var(--rs-separator);
+  flex: 0 0 auto;
+}
+
+.rs-ribbon-tabs {
+  position: relative;
+  display: inline-flex;
+  align-items: stretch;
+  gap: 2px;
+  height: 36px;
+  margin-left: 4px;
+  flex: 0 0 auto;
+}
+
+.rs-ribbon-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 36px;
+  padding: 0 11px;
+  color: var(--rs-text-secondary);
+  font-family: var(--rs-font-ui);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 20px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color var(--rs-duration-hover) var(--rs-ease-out),
+              background-color var(--rs-duration-hover) var(--rs-ease-out);
+}
+
+.rs-ribbon-tab:hover {
+  color: var(--rs-text-primary);
+}
+
+.rs-ribbon-tab[aria-checked="true"],
+.rs-ribbon-tab[aria-selected="true"] {
+  color: var(--rs-accent-text);
+}
+
+.rs-ribbon-tab[aria-checked="true"]::after,
+.rs-ribbon-tab[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 0;
+  height: 2px;
+  border-radius: 2px 2px 0 0;
+  background: var(--rs-accent);
+}
+
+.rs-ribbon-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  flex: 0 0 auto;
+}
+
+.rs-lan-cta-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 12px;
+  border: 1px solid var(--rs-accent-strong);
+  border-radius: var(--rs-radius-sm);
+  background: var(--rs-accent-strong);
+  color: var(--rs-on-accent);
+  font-family: var(--rs-font-ui);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 18px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--rs-duration-hover) var(--rs-ease-out),
+              border-color var(--rs-duration-hover) var(--rs-ease-out),
+              transform var(--rs-duration-press) var(--rs-ease-out);
+}
+
+.rs-lan-cta-btn:hover:not(:disabled) {
+  background: var(--rs-accent-strong-hover);
+  border-color: var(--rs-accent-strong-hover);
+  color: var(--rs-on-accent);
+}
+
+.rs-lan-cta-btn:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.rs-lan-cta-btn[data-lan-active="true"] {
+  background: var(--rs-success-soft);
+  border-color: var(--rs-success);
+  color: var(--rs-success);
+}
+
+.rs-lan-cta-btn[data-lan-active="true"]:hover:not(:disabled) {
+  background: var(--rs-success-soft);
+  border-color: var(--rs-success);
+  color: var(--rs-success);
+}
+
+.rs-lan-cta-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--rs-success);
+  flex: 0 0 auto;
+}
+
+.rs-lan-cta-dot[hidden] {
+  display: none;
+}
+
+.rs-btn.rs-ribbon-collapse-btn {
+  width: 28px;
+  min-width: 28px;
+  height: 28px;
+  padding: 0;
+  flex: 0 0 auto;
+}
+
+.rs-ribbon-bar .rs-btn.rs-ribbon-collapse-btn,
+.rs-root[data-compact="true"] .rs-btn.rs-ribbon-collapse-btn {
+  position: sticky;
+  right: 0;
+  z-index: 2;
+  background: var(--rs-bg-subtle);
+  box-shadow: -8px 0 8px var(--rs-bg-subtle);
+}
+
+.rs-compact-spacer {
+  flex: 1 1 auto;
+  min-width: 4px;
+}
+
+.rs-ribbon-card {
+  display: flex;
+  align-items: center;
+  gap: 0;
+  min-height: 78px;
+  margin: 0 12px 6px 12px;
+  padding: 8px 12px;
+  background: var(--rs-bg-surface);
+  border: 1px solid var(--rs-border);
+  border-radius: var(--rs-radius-md);
+  box-shadow: var(--rs-shadow-e1);
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+.rs-ribbon-card::-webkit-scrollbar {
+  display: none;
+}
+
+.rs-ribbon-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 60px;
+  flex: 0 0 auto;
+}
+
+.rs-rb-sep {
+  width: 1px;
+  height: 48px;
+  margin: 0 12px;
+  background: var(--rs-separator);
+  flex: 0 0 auto;
+  align-self: center;
+}
+
+.rs-btn.rs-rb-tile {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 52px;
+  height: 60px;
+  padding: 6px 8px;
+  border-radius: var(--rs-radius-sm);
+  flex: 0 0 auto;
+}
+
+.rs-rb-tile-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  flex: 0 0 auto;
+}
+
+.rs-rb-tile-label {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 14px;
+  white-space: nowrap;
+}
+
+.rs-rb-matrix {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 4px;
+  height: 60px;
+  flex: 0 0 auto;
+}
+
+.rs-rb-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  flex: 0 0 auto;
+}
+
+.rs-btn.rs-rb-icon-cell {
+  width: 28px;
+  min-width: 28px;
+  height: 28px;
+  padding: 0;
+  flex: 0 0 auto;
+}
+
+.rs-btn.rs-rb-swatch {
+  width: 32px;
+  min-width: 32px;
+  height: 28px;
+  padding: 2px 4px;
+  flex: 0 0 auto;
+}
+
+.rs-select.rs-rb-font-family {
+  width: 112px;
+}
+
+.rs-select.rs-rb-font-size {
+  width: 48px;
+  padding: 0 4px;
+}
+
+.rs-select.rs-rb-num-format {
+  width: 156px;
+}
+
+.rs-btn.rs-rb-pill-sm {
+  width: 88px;
+  height: 28px;
+  justify-content: flex-start;
+  padding: 0 8px;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.rs-btn.rs-rb-pill-md {
+  width: 132px;
+  height: 28px;
+  justify-content: flex-start;
+  padding: 0 8px;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.rs-btn.rs-rb-pill-lg {
+  width: 148px;
+  height: 28px;
+  justify-content: flex-start;
+  padding: 0 8px;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.rs-select.rs-rb-page-sel-a {
+  width: 148px;
+}
+
+.rs-select.rs-rb-page-sel-b {
+  width: 168px;
+}
+
+.rs-select.rs-rb-zoom-select {
+  width: 132px;
 }
 
 .rs-tb-group {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  flex: 0 0 auto;
 }
 
 .rs-tb-sep {
@@ -1354,6 +2024,7 @@ export function buildSpreadsheetShadowCss(): string {
   color: var(--rs-text-primary);
   font-family: var(--rs-font-ui);
   font-size: 12px;
+  font-weight: 500;
   line-height: 18px;
   cursor: pointer;
   flex: 0 0 auto;
@@ -1511,43 +2182,68 @@ export function buildSpreadsheetShadowCss(): string {
   padding: 2px 6px;
 }
 
-/* Formula Bar (48px base, resizable 1-3 lines — docs/DESIGN.md §4.2) */
+/* Tier 4 Formula Bar (36px compact capsule aligned to exact 12px horizontal axis of .rs-ribbon-card) */
 .rs-formula-bar {
   position: relative;
   display: flex;
   align-items: flex-start;
   gap: 8px;
-  min-height: 48px;
-  padding: 8px 16px;
-  background: var(--rs-bg-surface);
+  min-height: 36px;
+  padding: 0 12px 6px 12px;
+  background: var(--rs-bg-subtle);
   border-bottom: 1px solid var(--rs-border);
 }
 
+.rs-root[data-compact="true"] .rs-formula-bar,
+.rs-root[data-ribbon-collapsed="true"] .rs-formula-bar {
+  padding-top: 6px;
+}
+
 .rs-name-box {
-  width: 88px;
-  height: 32px;
+  width: 96px;
+  height: 30px;
   padding: 0 8px;
   border: 1px solid var(--rs-border-control);
-  border-radius: var(--rs-radius-md);
-  background: var(--rs-bg-subtle);
+  border-radius: var(--rs-radius-sm);
+  background: var(--rs-bg-surface);
   color: var(--rs-text-primary);
   font-family: var(--rs-font-mono);
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 600;
   line-height: 20px;
   text-align: center;
   flex: 0 0 auto;
 }
 
+.rs-formula-capsule {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 30px;
+  display: flex;
+  align-items: stretch;
+  border: 1px solid var(--rs-border-control);
+  border-radius: var(--rs-radius-sm);
+  background: var(--rs-bg-surface);
+  transition: border-color var(--rs-duration-hover) var(--rs-ease-out),
+              box-shadow var(--rs-duration-hover) var(--rs-ease-out);
+}
+
+.rs-formula-capsule:focus-within {
+  border-color: var(--rs-accent);
+  box-shadow: 0 0 0 2px var(--rs-accent-soft);
+}
+
 .rs-fx-badge {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 28px;
-  height: 32px;
+  width: 30px;
+  min-height: 28px;
+  border-right: 1px solid var(--rs-separator);
   color: var(--rs-text-muted);
   font-family: var(--rs-font-mono);
-  font-size: 15px;
+  font-size: 13.5px;
   font-style: italic;
   font-weight: 600;
   flex: 0 0 auto;
@@ -1556,22 +2252,28 @@ export function buildSpreadsheetShadowCss(): string {
 .rs-formula-input-wrap {
   position: relative;
   flex: 1 1 auto;
+  min-width: 0;
   display: flex;
 }
 
 .rs-formula-input {
   width: 100%;
-  min-height: 32px;
+  min-height: 28px;
   max-height: 76px;
-  padding: 5px 10px;
-  border: 1px solid var(--rs-border-control);
-  border-radius: var(--rs-radius-md);
-  background: var(--rs-bg-surface);
+  padding: 4px 10px;
+  border: 0;
+  border-radius: 0 var(--rs-radius-sm) var(--rs-radius-sm) 0;
+  background: transparent;
   color: var(--rs-text-primary);
   font-family: var(--rs-font-mono);
   font-size: 13px;
+  font-weight: 500;
   line-height: 20px;
   resize: none;
+}
+
+.rs-root .rs-formula-input:focus-visible {
+  outline: none;
 }
 
 .rs-formula-resizer {
@@ -1579,7 +2281,7 @@ export function buildSpreadsheetShadowCss(): string {
   left: 0;
   right: 0;
   bottom: 0;
-  height: 6px;
+  height: 5px;
   cursor: ns-resize;
 }
 
@@ -1686,7 +2388,7 @@ export function buildSpreadsheetShadowCss(): string {
 
 .rs-formula-refs-bar {
   position: absolute;
-  left: 132px;
+  left: 116px;
   top: 100%;
   z-index: 58;
   display: flex;
@@ -1694,7 +2396,7 @@ export function buildSpreadsheetShadowCss(): string {
   align-items: center;
   gap: 4px;
   width: fit-content;
-  max-width: calc(100% - 148px);
+  max-width: calc(100% - 132px);
   padding: 2px 8px 3px;
   background: var(--rs-bg-surface);
   border: 1px solid var(--rs-border);
@@ -1710,10 +2412,11 @@ export function buildSpreadsheetShadowCss(): string {
 .rs-formula-status-badge {
   display: inline-flex;
   align-items: center;
+  align-self: center;
   flex-shrink: 0;
   max-width: 320px;
-  height: 24px;
-  margin-top: 4px;
+  height: 22px;
+  margin: 2px 6px 2px 0;
   padding: 0 8px;
   border-radius: 4px;
   border: 1px solid #d97706;
@@ -1828,7 +2531,7 @@ export function buildSpreadsheetShadowCss(): string {
 .rs-find-bar {
   position: absolute;
   top: 8px;
-  right: 12px;
+  right: 22px;
   z-index: 55;
   display: flex;
   flex-wrap: wrap;
@@ -1885,8 +2588,8 @@ export function buildSpreadsheetShadowCss(): string {
 
 .rs-cell-mirror {
   font-family: var(--rs-font-ui);
-  font-size: 12px;
-  line-height: 18px;
+  font-size: 13.5px;
+  line-height: 20px;
   border-radius: 2px;
   caret-color: transparent;
 }
@@ -1945,7 +2648,7 @@ export function buildSpreadsheetShadowCss(): string {
   color: var(--rs-text-secondary);
   font-family: var(--rs-font-ui);
   font-size: 12px;
-  font-weight: 400;
+  font-weight: 500;
   line-height: 18px;
   white-space: nowrap;
   overflow: hidden;
@@ -2033,6 +2736,7 @@ export function buildSpreadsheetShadowCss(): string {
   flex: 0 1 auto;
   min-width: 0;
   font-size: 12px;
+  font-weight: 500;
   color: var(--rs-text-secondary);
 }
 
@@ -3283,6 +3987,25 @@ export function buildSpreadsheetShadowCss(): string {
   }
 }
 
+/* 1280px..1360px compact density preserving exact Row 1 == Row 2 matrix parity (220px == 220px) */
+@media (max-width: 1360px) {
+  .rs-rb-sep {
+    margin: 0 6px;
+  }
+  .rs-btn.rs-rb-tile {
+    min-width: 46px;
+    padding: 6px 5px;
+  }
+  .rs-select.rs-rb-font-family {
+    width: 104px;
+  }
+  .rs-btn.rs-rb-swatch {
+    width: 28px;
+    min-width: 28px;
+    padding: 2px 3px;
+  }
+}
+
 /* Touch targets & iOS Safari zoom prevention (Mobile 44x44px hit targets) */
 @media (pointer: coarse) {
   .rs-btn,
@@ -3315,7 +4038,15 @@ export function buildSpreadsheetShadowCss(): string {
 }
 
 @media (max-width: 640px) {
-  .rs-toolbar,
+  .rs-ribbon-bar {
+    height: 44px;
+    min-height: 44px;
+    padding: 0 8px;
+  }
+  .rs-ribbon-card {
+    margin: 0 8px 4px 8px;
+    padding: 6px 8px;
+  }
   .rs-root[data-compact="true"] .rs-toolbar {
     flex-wrap: nowrap;
     height: 52px;
@@ -3332,13 +4063,13 @@ export function buildSpreadsheetShadowCss(): string {
   .rs-tb-group {
     flex: 0 0 auto;
   }
-  .rs-btn {
+  .rs-root[data-compact="true"] .rs-btn {
     min-width: 44px;
     min-height: 44px;
     height: 44px;
     flex: 0 0 auto;
   }
-  .rs-select,
+  .rs-root[data-compact="true"] .rs-select,
   .rs-zoom-select {
     min-width: 44px;
     min-height: 44px;

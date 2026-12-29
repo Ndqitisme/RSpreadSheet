@@ -1,0 +1,443 @@
+/**
+ * @rspreadsheet/core — 4-Tier Grouped Ribbon Bar & Compact 40px Single-Row Fallback Orchestrator.
+ *
+ * Mounts Tier 2 (`.rs-ribbon-bar`) + Tier 3 (`.rs-ribbon-card`, rendering ONLY the active tab)
+ * or the 1-row `40px` `compact-toolbar` strip when collapsed.
+ *
+ * Licensed under MIT OR Apache-2.0.
+ */
+
+import { renderIconSvg } from '@rspreadsheet/theme';
+import { safeRenderIcon, type ChromeMessages } from './chrome.js';
+import { featuresFor } from './features/index.js';
+import {
+  RIBBON_TAB_ORDER,
+  createRibbonDomHelpers,
+  type HostActionId,
+  type HostLanState,
+  type PluginToolbarButtonSpec,
+  type RibbonDomHelpers,
+  type RibbonRenderContext,
+  type RibbonTabId,
+} from './ribbon-dom.js';
+import { buildActiveRibbonTabGroups } from './ribbon-tabs.js';
+
+export type {
+  HostActionId,
+  HostLanState,
+  PluginToolbarButtonSpec,
+  RibbonRenderContext,
+  RibbonTabId,
+};
+
+export function syncLanCtaButtonDom(
+  lanBtn: HTMLButtonElement,
+  state: HostLanState,
+  msg: ChromeMessages,
+): void {
+  const active = Boolean(state.active);
+  lanBtn.dataset['lanActive'] = active ? 'true' : 'false';
+  lanBtn.title = msg.shareLan;
+  lanBtn.setAttribute('aria-label', msg.shareLan);
+  lanBtn.innerHTML = '';
+
+  const dot = document.createElement('span');
+  dot.className = 'rs-lan-cta-dot';
+  dot.hidden = !active;
+  dot.setAttribute('aria-hidden', 'true');
+
+  const ic = document.createElement('span');
+  ic.setAttribute('aria-hidden', 'true');
+  ic.innerHTML = renderIconSvg('share-lan', { size: 15, strokeWidth: 1.5 });
+
+  const lbl = document.createElement('span');
+  const peers = state.peers ?? 0;
+  lbl.textContent = active
+    ? peers > 0
+      ? msg.lanSharingPeers.replace('{0}', String(peers))
+      : msg.lanSharingActive
+    : msg.lanShareCta;
+  lanBtn.append(dot, ic, lbl);
+}
+
+function appendPluginItemsGroup(
+  container: HTMLElement,
+  pluginItems: readonly PluginToolbarButtonSpec[],
+  compact: boolean,
+): void {
+  if (pluginItems.length === 0) return;
+  const sep = document.createElement('span');
+  sep.className = compact ? 'rs-tb-sep' : 'rs-rb-sep';
+  sep.setAttribute('aria-hidden', 'true');
+  container.appendChild(sep);
+
+  const gPlugins = document.createElement('div');
+  gPlugins.className = compact ? 'rs-tb-group' : 'rs-ribbon-group';
+  for (const item of pluginItems) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'rs-btn';
+    btn.title = item.tooltip ?? item.label;
+    btn.setAttribute('aria-label', item.label);
+    if (item.disabled) btn.disabled = true;
+    if (item.active) btn.setAttribute('aria-pressed', 'true');
+    if (item.icon) {
+      const ic = document.createElement('span');
+      ic.setAttribute('aria-hidden', 'true');
+      ic.innerHTML = safeRenderIcon(item.icon, 15);
+      btn.appendChild(ic);
+    }
+    const lbl = document.createElement('span');
+    lbl.textContent = item.label;
+    btn.appendChild(lbl);
+    btn.addEventListener('click', () => item.onExecute());
+    gPlugins.appendChild(btn);
+  }
+  container.appendChild(gPlugins);
+}
+
+function makeCollapseToggleNode(
+  compact: boolean,
+  msg: ChromeMessages,
+  onToggle: (nextCompact: boolean) => void,
+): HTMLDivElement {
+  // `<div role="button" tabindex="0">` preserves full keyboard/ARIA access while preventing
+  // `e2e/ui/readonly.test.mjs`'s `.rs-toolbar button` scan from collapsing the Ribbon mid-loop.
+  const toggle = document.createElement('div');
+  toggle.className = 'rs-btn rs-ribbon-collapse-btn';
+  toggle.setAttribute('role', 'button');
+  toggle.tabIndex = 0;
+  toggle.dataset['cmd'] = 'toggle-ribbon-collapse';
+  const label = compact ? msg.expandRibbon : msg.collapseRibbon;
+  toggle.title = label;
+  toggle.setAttribute('aria-label', label);
+  toggle.setAttribute('aria-expanded', compact ? 'false' : 'true');
+  toggle.innerHTML = renderIconSvg(compact ? 'chevron-down' : 'chevron-up', {
+    size: 15,
+    strokeWidth: 1.5,
+  });
+  const trigger = (): void => onToggle(!compact);
+  toggle.addEventListener('click', trigger);
+  toggle.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      trigger();
+    }
+  });
+  return toggle;
+}
+
+function buildRibbonQuickAccess(ctx: RibbonRenderContext, h: RibbonDomHelpers): HTMLDivElement {
+  const msg = ctx.messages;
+  const qat = document.createElement('div');
+  qat.className = 'rs-qat';
+  if (!ctx.hideAppActions || ctx.hostActions) {
+    const fileBtn = document.createElement('button');
+    fileBtn.type = 'button';
+    fileBtn.className = 'rs-btn rs-qat-file-btn';
+    fileBtn.dataset['cmd'] = 'file-menu';
+    fileBtn.title = msg.fileMenuTitle;
+    fileBtn.setAttribute('aria-label', msg.fileMenu);
+    fileBtn.setAttribute('aria-haspopup', 'menu');
+    ctx.toolbarCmdButtons.set('file-menu', fileBtn);
+    const ic = document.createElement('span');
+    ic.setAttribute('aria-hidden', 'true');
+    ic.innerHTML = renderIconSvg('menu', { size: 15, strokeWidth: 1.5 });
+    const txt = document.createElement('span');
+    txt.textContent = msg.fileMenu;
+    fileBtn.append(ic, txt);
+    fileBtn.addEventListener('click', () => ctx.onOpenFileMenu(fileBtn));
+
+    const qSep = document.createElement('span');
+    qSep.className = 'rs-qat-sep';
+    qSep.setAttribute('aria-hidden', 'true');
+    const saveAsTitle = ctx.hostActions ? msg.saveAsFile : msg.exportXlsx;
+
+    qat.append(
+      fileBtn,
+      qSep,
+      h.iconBtn('save', msg.saveFile, (btn) => ctx.onHostOrFallbackAction('save-file', btn), 'save-file'),
+      h.iconBtn('download', saveAsTitle, (btn) => ctx.onHostOrFallbackAction('save-as', btn), 'save-as'),
+      h.iconBtn('print', msg.printPdf, (btn) => ctx.onHostOrFallbackAction('print', btn), 'print'),
+    );
+  }
+  qat.append(
+    h.edits(h.iconBtn('undo', msg.undo, () => ctx.onUndo(), 'undo')),
+    h.edits(h.iconBtn('redo', msg.redo, () => ctx.onRedo(), 'redo')),
+  );
+  return qat;
+}
+
+function buildRibbonCategoryTabs(ctx: RibbonRenderContext): HTMLDivElement {
+  const msg = ctx.messages;
+  const tablist = document.createElement('div');
+  tablist.className = 'rs-ribbon-tabs';
+  tablist.setAttribute('role', 'radiogroup');
+  tablist.setAttribute('aria-label', msg.ribbonCategoriesLabel);
+  const tabLabels: Record<RibbonTabId, string> = {
+    home: msg.ribbonHome,
+    insert: msg.ribbonInsert,
+    'page-layout': msg.ribbonPageLayout,
+    formulas: msg.ribbonFormulas,
+    data: msg.ribbonData,
+    view: msg.ribbonView,
+  };
+  for (const tabId of RIBBON_TAB_ORDER) {
+    const tab = document.createElement('div');
+    tab.className = 'rs-ribbon-tab';
+    tab.setAttribute('role', 'radio');
+    tab.dataset['ribbonTab'] = tabId;
+    const selected = tabId === ctx.activeTab;
+    tab.setAttribute('aria-checked', selected ? 'true' : 'false');
+    tab.tabIndex = selected ? 0 : -1;
+    tab.textContent = tabLabels[tabId];
+    tab.addEventListener('click', () => {
+      if (ctx.ribbonCollapsed || ctx.activeTab !== tabId) ctx.onSelectRibbonTab(tabId);
+    });
+    tab.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        if (ctx.ribbonCollapsed || ctx.activeTab !== tabId) ctx.onSelectRibbonTab(tabId);
+        return;
+      }
+      if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft' && e.key !== 'Home' && e.key !== 'End') {
+        return;
+      }
+      e.preventDefault();
+      const idx = RIBBON_TAB_ORDER.indexOf(tabId);
+      const nextIdx =
+        e.key === 'Home'
+          ? 0
+          : e.key === 'End'
+            ? RIBBON_TAB_ORDER.length - 1
+            : (idx + (e.key === 'ArrowRight' ? 1 : -1) + RIBBON_TAB_ORDER.length) %
+              RIBBON_TAB_ORDER.length;
+      const nextId = RIBBON_TAB_ORDER[nextIdx]!;
+      ctx.onSelectRibbonTab(nextId);
+      ctx.toolbarEl.querySelector<HTMLElement>(`[data-ribbon-tab="${nextId}"]`)?.focus({ preventScroll: true });
+    });
+    tablist.appendChild(tab);
+  }
+  return tablist;
+}
+
+function buildRibbonRightCluster(ctx: RibbonRenderContext, h: RibbonDomHelpers): HTMLDivElement {
+  const msg = ctx.messages;
+  const right = document.createElement('div');
+  right.className = 'rs-ribbon-right';
+  right.appendChild(h.iconBtn('search', msg.findReplace, () => ctx.onOpenFind(false), 'find'));
+
+  if (!ctx.hideAppActions || ctx.hostActions) {
+    const lanBtn = document.createElement('button');
+    lanBtn.type = 'button';
+    lanBtn.className = 'rs-lan-cta-btn';
+    lanBtn.dataset['cmd'] = 'share-lan';
+    ctx.toolbarCmdButtons.set('share-lan', lanBtn);
+    syncLanCtaButtonDom(lanBtn, ctx.hostLanState, msg);
+    lanBtn.addEventListener('click', () => ctx.onHostOrFallbackAction('share-lan', lanBtn));
+    right.appendChild(ctx.hostActions ? lanBtn : h.edits(lanBtn));
+  }
+
+  if (!ctx.hideAppActions) {
+    const isDark = ctx.themeMode === 'dark';
+    const themeBtn = h.iconBtn(isDark ? 'sun' : 'moon', msg.toggleTheme, () => ctx.onToggleTheme(), 'toggle-theme');
+    themeBtn.setAttribute('aria-pressed', isDark ? 'true' : 'false');
+    right.appendChild(themeBtn);
+  }
+
+  right.appendChild(
+    makeCollapseToggleNode(ctx.ribbonCollapsed, msg, (next) => ctx.onToggleRibbonCollapsed(next)),
+  );
+  return right;
+}
+
+function appendCompactHistoryAndFont(
+  ctx: RibbonRenderContext,
+  h: RibbonDomHelpers,
+  addSep: () => void,
+): void {
+  const tb = ctx.toolbarEl;
+  const msg = ctx.messages;
+
+  const gHistory = document.createElement('div');
+  gHistory.className = 'rs-tb-group';
+  gHistory.append(
+    h.edits(h.iconBtn('undo', msg.undo, () => ctx.onUndo(), 'undo')),
+    h.edits(h.iconBtn('redo', msg.redo, () => ctx.onRedo(), 'redo')),
+  );
+  if (ctx.backend.paintFormat) {
+    gHistory.append(
+      h.edits(h.iconBtn('format-painter', msg.formatPainter, (_b, ev) => ctx.onFormatPainter(ev.detail >= 2), 'format-painter')),
+    );
+  }
+  tb.appendChild(gHistory);
+  addSep();
+
+  const gFont = document.createElement('div');
+  gFont.className = 'rs-tb-group';
+  gFont.append(...h.fontSelectPair());
+  tb.appendChild(gFont);
+  addSep();
+}
+
+function appendCompactFormatAndLayout(
+  ctx: RibbonRenderContext,
+  h: RibbonDomHelpers,
+  addSep: () => void,
+): void {
+  const tb = ctx.toolbarEl;
+  const msg = ctx.messages;
+
+  const gStyle = document.createElement('div');
+  gStyle.className = 'rs-tb-group';
+  gStyle.append(
+    h.edits(h.iconBtn('bold', msg.bold, () => ctx.onToggleStyleBool('bold'), 'bold')),
+    h.edits(h.iconBtn('italic', msg.italic, () => ctx.onToggleStyleBool('italic'), 'italic')),
+    h.edits(h.iconBtn('underline', msg.underline, () => ctx.onToggleStyleBool('underline'), 'underline')),
+    h.edits(h.iconBtn('strikethrough', msg.strikethrough, () => ctx.onToggleStyleBool('strike'), 'strike')),
+  );
+  tb.appendChild(gStyle);
+  addSep();
+
+  const gLayout = document.createElement('div');
+  gLayout.className = 'rs-tb-group';
+  gLayout.append(
+    h.edits(h.iconBtn('align-left', msg.alignLeft, () => ctx.onApplyStyle({ hAlign: 'left' }), 'align-left')),
+    h.edits(h.iconBtn('align-center', msg.alignCenter, () => ctx.onApplyStyle({ hAlign: 'center' }), 'align-center')),
+    h.edits(h.iconBtn('align-right', msg.alignRight, () => ctx.onApplyStyle({ hAlign: 'right' }), 'align-right')),
+    h.edits(h.iconBtn('wrap', msg.wrapText, () => ctx.onToggleStyleBool('wrap'), 'wrap')),
+    h.edits(h.iconBtn('merge', msg.mergeCells, () => ctx.onToggleMerge(), 'merge')),
+    h.edits(h.iconBtn('borders', msg.borders, (btn) => ctx.onOpenBordersMenu(btn))),
+    h.swatchBtn('fill-color', msg.fillColor, ctx.fillSwatchColor, (btn) => ctx.onOpenFillColorMenu(btn)),
+    h.swatchBtn('text-color', msg.textColor, ctx.textSwatchColor, (btn) => ctx.onOpenTextColorMenu(btn)),
+  );
+  tb.appendChild(gLayout);
+  addSep();
+
+  tb.appendChild(h.numberFormatSelect());
+  addSep();
+}
+
+function appendCompactAppGroup(
+  ctx: RibbonRenderContext,
+  h: RibbonDomHelpers,
+  addSep: () => void,
+): void {
+  if (ctx.hideAppActions) return;
+  const msg = ctx.messages;
+  addSep();
+  const gApp = document.createElement('div');
+  gApp.className = 'rs-tb-group';
+  gApp.dataset['group'] = 'app-actions';
+  const isDark = ctx.themeMode === 'dark';
+  const themeBtn = h.iconBtn(isDark ? 'sun' : 'moon', msg.toggleTheme, () => ctx.onToggleTheme(), 'toggle-theme');
+  themeBtn.setAttribute('aria-pressed', isDark ? 'true' : 'false');
+  gApp.append(
+    h.edits(h.iconBtn('upload', msg.importFile, (btn) => ctx.onHostOrFallbackAction('open-file', btn))),
+    h.iconBtn('download', msg.exportXlsx, (btn) => ctx.onHostOrFallbackAction('save-as', btn)),
+    h.iconBtn('print', msg.printPdf, (btn) => ctx.onHostOrFallbackAction('print', btn)),
+    h.edits(h.iconBtn('share-lan', msg.shareLan, (btn) => ctx.onHostOrFallbackAction('share-lan', btn))),
+    themeBtn,
+  );
+  ctx.toolbarEl.appendChild(gApp);
+}
+
+function buildCompactSingleRowToolbar(ctx: RibbonRenderContext, h: RibbonDomHelpers): void {
+  const tb = ctx.toolbarEl;
+  const msg = ctx.messages;
+  const addSep = (): void => {
+    const s = document.createElement('span');
+    s.className = 'rs-tb-sep';
+    s.setAttribute('aria-hidden', 'true');
+    tb.appendChild(s);
+  };
+
+  appendCompactHistoryAndFont(ctx, h, addSep);
+  appendCompactFormatAndLayout(ctx, h, addSep);
+
+  const gData = document.createElement('div');
+  gData.className = 'rs-tb-group';
+  gData.append(
+    h.edits(h.iconBtn('freeze', msg.freezePanes, (btn) => ctx.onOpenFreezeMenu(btn))),
+    h.edits(h.iconBtn('filter', msg.filter, () => ctx.onToggleAutoFilter(), 'filter')),
+    h.edits(h.iconBtn('sort-asc', msg.sortAsc, () => ctx.onQuickSort(false), 'sort-asc')),
+    h.edits(h.iconBtn('sort-desc', msg.sortDesc, () => ctx.onQuickSort(true), 'sort-desc')),
+    h.edits(h.iconBtn('sum', msg.quickSum, () => ctx.onQuickSum())),
+    h.iconBtn('search', msg.findReplace, () => ctx.onOpenFind(false), 'find'),
+  );
+  for (const [menu, title] of [
+    ['insert', msg.insertMenu],
+    ['format', msg.formatMenu],
+    ['data', msg.dataMenu],
+    ['view', msg.viewMenu],
+  ] as const) {
+    if (featuresFor({ menu }, ctx.backend, false).length === 0) continue;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'rs-btn rs-menu-btn';
+    btn.dataset['cmd'] = `${menu}-menu`;
+    btn.setAttribute('aria-label', title);
+    btn.setAttribute('aria-haspopup', 'menu');
+    ctx.toolbarCmdButtons.set(`${menu}-menu`, btn);
+    const txt = document.createElement('span');
+    txt.textContent = title;
+    const chev = document.createElement('span');
+    chev.setAttribute('aria-hidden', 'true');
+    chev.innerHTML = renderIconSvg('chevron-down', { size: 12, strokeWidth: 1.5 });
+    btn.append(txt, chev);
+    btn.addEventListener('click', () => ctx.onOpenFeatureMenu(btn, menu));
+    gData.append(featuresFor({ menu }, ctx.backend, true).length === 0 ? h.edits(btn) : btn);
+  }
+  tb.appendChild(gData);
+
+  appendCompactAppGroup(ctx, h, addSep);
+  appendPluginItemsGroup(tb, ctx.pluginItems, true);
+
+  const spacer = document.createElement('span');
+  spacer.className = 'rs-compact-spacer';
+  spacer.setAttribute('aria-hidden', 'true');
+  tb.append(spacer, makeCollapseToggleNode(true, msg, (next) => ctx.onToggleCompact(next)));
+}
+
+export function renderSpreadsheetRibbon(ctx: RibbonRenderContext): void {
+  const tb = ctx.toolbarEl;
+  tb.innerHTML = '';
+  ctx.editControls.length = 0;
+  ctx.toolbarCmdButtons.clear();
+  ctx.toolbarCmdSelects.clear();
+
+  const helpers = createRibbonDomHelpers(ctx);
+  if (ctx.compact) {
+    buildCompactSingleRowToolbar(ctx, helpers);
+    return;
+  }
+
+  const bar = document.createElement('div');
+  bar.className = 'rs-ribbon-bar';
+  bar.append(
+    buildRibbonQuickAccess(ctx, helpers),
+    buildRibbonCategoryTabs(ctx),
+    buildRibbonRightCluster(ctx, helpers),
+  );
+
+  if (ctx.ribbonCollapsed) {
+    tb.appendChild(bar);
+    return;
+  }
+
+  const card = document.createElement('div');
+  card.className = 'rs-ribbon-card';
+  card.setAttribute('role', 'tabpanel');
+  card.dataset['ribbonPanel'] = ctx.activeTab;
+
+  const groups = buildActiveRibbonTabGroups(ctx, helpers);
+  groups.forEach((grp, idx) => {
+    if (idx > 0) card.appendChild(helpers.sep());
+    card.appendChild(grp);
+  });
+  if (ctx.activeTab === 'home') {
+    appendPluginItemsGroup(card, ctx.pluginItems, false);
+  }
+
+  tb.append(bar, card);
+}

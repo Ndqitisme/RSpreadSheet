@@ -70,9 +70,6 @@ function splitDrawingCjkRuns(
   return runs;
 }
 
-/* ============================================================================
- * Public Drawing Layer Types (re-exports backend.ts SheetDrawing* contract)
- * ============================================================================ */
 
 export interface DecodedDrawingImage {
   readonly image: unknown;
@@ -147,9 +144,6 @@ export interface ComputedPictureCrop {
   readonly hasCrop: boolean;
 }
 
-/* ============================================================================
- * Constants & Pure Geometry / MIME Helpers
- * ============================================================================ */
 
 export const DEFAULT_MAX_CACHE_ENTRIES = 32;
 export const DEFAULT_MAX_CACHE_BYTES = 48 * 1024 * 1024;
@@ -521,9 +515,6 @@ function resolveContrastTextOnFill(fillCss: string, fallback: string): string {
   }
 }
 
-/* ============================================================================
- * Default Async Browser Image Decoder (`createImageBitmap` + `Image` fallback)
- * ============================================================================ */
 
 async function defaultDecodeImage(
   bytes: Uint8Array,
@@ -536,6 +527,15 @@ async function defaultDecodeImage(
       ? (bytes as Uint8Array<ArrayBuffer>)
       : new Uint8Array(bytes);
   const blob = new Blob([safeBytes], { type: mime || 'application/octet-stream' });
+
+function tryReleaseImageResource(release: () => void): boolean {
+  try {
+    release();
+    return true;
+  } catch {
+    return false;
+  }
+}
 
   if (typeof createImageBitmap === 'function') {
     const bitmap = await createImageBitmap(blob);
@@ -550,11 +550,7 @@ async function defaultDecodeImage(
       close() {
         if (!closed) {
           closed = true;
-          try {
-            bitmap.close();
-          } catch {
-            // Ignore double-close
-          }
+          tryReleaseImageResource(() => bitmap.close());
         }
       },
     };
@@ -589,20 +585,12 @@ async function defaultDecodeImage(
         close() {
           if (!revoked) {
             revoked = true;
-            try {
-              URL.revokeObjectURL(url);
-            } catch {
-              // Ignore
-            }
+            tryReleaseImageResource(() => URL.revokeObjectURL(url));
           }
         },
       };
     } catch (err) {
-      try {
-        URL.revokeObjectURL(url);
-      } catch {
-        // Ignore
-      }
+      tryReleaseImageResource(() => URL.revokeObjectURL(url));
       throw err;
     }
   }
@@ -610,9 +598,6 @@ async function defaultDecodeImage(
   throw new Error('No image decoder available (createImageBitmap / HTMLImageElement missing)');
 }
 
-/* ============================================================================
- * DrawingLayer — Viewport-Bounded LRU Decode Cache & Multi-Pane Canvas Painter
- * ============================================================================ */
 
 interface PreparedPaneDrawings {
   readonly spec: DrawingPaneSpec;
@@ -933,9 +918,6 @@ export class DrawingLayer {
     this.pumpDecodeQueue();
   }
 
-  /* ==========================================================================
-   * LRU Cache & Priority Async Decode Scheduler
-   * ========================================================================== */
 
   private touchLru(mediaId: number): DecodedDrawingImage | undefined {
     const hit = this.cache.get(mediaId);
@@ -1109,9 +1091,6 @@ export class DrawingLayer {
     }
   }
 
-  /* ==========================================================================
-   * Per-Pane Drawing Dispatch & Item Renderers
-   * ========================================================================== */
 
   private paintPreparedPane(
     ctx: Canvas2DContextLike,
@@ -1839,9 +1818,6 @@ export class DrawingLayer {
     ctx.restore();
   }
 
-  /* ==========================================================================
-   * Text Wrapping, Ellipsis & Rounded Rect Helpers
-   * ========================================================================== */
 
   private measureMixedLine(
     ctx: Canvas2DContextLike,

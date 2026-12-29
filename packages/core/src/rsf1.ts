@@ -863,9 +863,6 @@ export function decodeRsf1Frame(
   return new Rsf1FrameView(source, options);
 }
 
-/* ============================================================================
- * Rsf1Encoder — Compact Little-Endian Frame Builder (used by StandaloneLightBackend & tests)
- * ============================================================================ */
 
 export interface Rsf1CellInput {
   readonly xPx: number;

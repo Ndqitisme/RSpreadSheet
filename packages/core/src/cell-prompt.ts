@@ -6,6 +6,7 @@
 
 import { renderIconSvg, type ThemeMode } from '@rspreadsheet/theme';
 import type { CellCoord } from '@rspreadsheet/plugin-sdk';
+import { SCROLLBAR_GUTTER_PX } from './scrollbar.js';
 import type { SheetBackend } from './backend.js';
 import type { ViewportScrollState } from './canvas-renderer.js';
 import {
@@ -21,7 +22,7 @@ const GAP_PX = 4;
 export interface CellPromptHost {
   readonly backend: SheetBackend;
   readonly viewport: ViewportScrollState;
-  /** Cached stage dimensions updated by ResizeObserver so hot wheel ticks avoid forced layout reflow. */
+  /** Cached stage dimensions populated from ResizeObserver so wheel ticks avoid layout reflow. */
   readonly stageSize?: { readonly width: number; readonly height: number };
   /** `null` while nothing may be entered. */
   readonly activeCell: CellCoord | null;
@@ -371,7 +372,9 @@ export class CellPrompt {
     const bottom = top + backend.getRowOffsetPx(sheet, endRow) - backend.getRowOffsetPx(sheet, startRow) + backend.getRowHeightPx(sheet, endRow);
     const minX = metrics.rowHeaderWidthPx + (frozenCol ? 0 : metrics.frozenWidthPx);
     const minY = metrics.colHeaderHeightPx + (frozenRow ? 0 : metrics.frozenHeightPx);
-    if (right <= minX || bottom <= minY || left * zoom >= stageW || top * zoom >= stageH) {
+    const usableW = Math.max(1, stageW - SCROLLBAR_GUTTER_PX);
+    const usableH = Math.max(1, stageH - SCROLLBAR_GUTTER_PX);
+    if (right <= minX || bottom <= minY || left * zoom >= usableW || top * zoom >= usableH) {
       return null;
     }
     return { x: left * zoom, y: top * zoom, width: (right - left) * zoom, height: (bottom - top) * zoom };

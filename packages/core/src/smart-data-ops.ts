@@ -342,6 +342,55 @@ export function fallbackRandomizeRange(
   return { shuffledRows: rowCount };
 }
 
+function classifyTextCleanupCell(params: {
+  readonly raw: string;
+  readonly col: number;
+  readonly isProbableHeader: boolean;
+  readonly locale: string;
+  readonly isVi: boolean;
+  readonly colCaseMap: Map<number, Map<string, Set<string>>>;
+  readonly colCaseStyles: Map<number, number>;
+}): { readonly hasExtraWhitespace: boolean; readonly isTextNumber: boolean } {
+  const { raw, col, isProbableHeader, locale, isVi, colCaseMap, colCaseStyles } = params;
+  const trimmed = raw
+    .split(/\r?\n/)
+    .map((line) => line.replace(/[ \t\u00A0]+/g, ' ').trim())
+    .join('\n');
+  const hasExtraWhitespace = trimmed !== raw;
+  const stripped = raw.trim();
+  const isTextNumber = stripped.length > 0 && tryParseLocaleNumber(stripped, locale, isVi) !== null;
+
+  if (stripped.length > 0 && /\p{L}/u.test(stripped)) {
+    let byLower = colCaseMap.get(col);
+    if (!byLower) {
+      byLower = new Map();
+      colCaseMap.set(col, byLower);
+    }
+    const lowerKey = stripped.toLocaleLowerCase(locale);
+    let variants = byLower.get(lowerKey);
+    if (!variants) {
+      variants = new Set();
+      byLower.set(lowerKey, variants);
+    }
+    variants.add(stripped);
+
+    if (!isProbableHeader && !/\d/.test(stripped)) {
+      const letters = stripped.match(/\p{L}/gu);
+      if (letters && letters.length >= 2) {
+        const allLower = stripped === lowerKey;
+        const allUpper = stripped === stripped.toLocaleUpperCase(locale);
+        const firstUpper = letters[0] === letters[0]!.toLocaleUpperCase(locale);
+        const bit = allLower ? 1 : allUpper ? 2 : firstUpper ? 4 : 0;
+        if (bit !== 0) {
+          colCaseStyles.set(col, (colCaseStyles.get(col) ?? 0) | bit);
+        }
+      }
+    }
+  }
+
+  return { hasExtraWhitespace, isTextNumber };
+}
+
 export function fallbackInspectCleanupSuggestions(
   backend: SheetBackend,
   sheet: number,
@@ -364,6 +413,7 @@ export function fallbackInspectCleanupSuggestions(
   for (let r = norm.startRow; r <= norm.endRow; r++) {
     let rowBlank = true;
     const rowParts: string[] = [];
+    const isProbableHeader = r === norm.startRow && scannedRows >= 2;
     for (let c = norm.startCol; c <= norm.endCol; c++) {
       const snap = backend.getCellSnapshot(sheet, r, c);
       rowParts.push(snap.displayText);
@@ -371,47 +421,17 @@ export function fallbackInspectCleanupSuggestions(
         rowBlank = false;
       }
       if (!snap.formula && snap.valueKind === 'text') {
-        const raw = String(snap.rawValue ?? '');
-        const trimmed = raw
-          .split(/\r?\n/)
-          .map((line) => line.replace(/[ \t\u00A0]+/g, ' ').trim())
-          .join('\n');
-        if (trimmed !== raw) whitespaceCells++;
-
-        const stripped = raw.trim();
-        if (stripped.length > 0 && tryParseLocaleNumber(stripped, locale, isVi) !== null) {
-          textNumberCells++;
-        }
-
-        if (stripped.length > 0 && /\p{L}/u.test(stripped)) {
-          let byLower = colCaseMap.get(c);
-          if (!byLower) {
-            byLower = new Map();
-            colCaseMap.set(c, byLower);
-          }
-          const lowerKey = stripped.toLocaleLowerCase(locale);
-          let variants = byLower.get(lowerKey);
-          if (!variants) {
-            variants = new Set();
-            byLower.set(lowerKey, variants);
-          }
-          variants.add(stripped);
-
-          // Also classify alphabetic case style (skipping row 0 header & numeric codes like SP01)
-          const isProbableHeader = r === norm.startRow && scannedRows >= 2;
-          if (!isProbableHeader && !/\d/.test(stripped)) {
-            const letters = stripped.match(/\p{L}/gu);
-            if (letters && letters.length >= 2) {
-              const allLower = stripped === lowerKey;
-              const allUpper = stripped === stripped.toLocaleUpperCase(locale);
-              const firstUpper = letters[0] === letters[0]!.toLocaleUpperCase(locale);
-              const bit = allLower ? 1 : allUpper ? 2 : firstUpper ? 4 : 0;
-              if (bit !== 0) {
-                colCaseStyles.set(c, (colCaseStyles.get(c) ?? 0) | bit);
-              }
-            }
-          }
-        }
+        const info = classifyTextCleanupCell({
+          raw: String(snap.rawValue ?? ''),
+          col: c,
+          isProbableHeader,
+          locale,
+          isVi,
+          colCaseMap,
+          colCaseStyles,
+        });
+        if (info.hasExtraWhitespace) whitespaceCells++;
+        if (info.isTextNumber) textNumberCells++;
       }
     }
     if (rowBlank) {
@@ -557,6 +577,56 @@ interface FlashFillRule {
   readonly apply: (sources: readonly string[]) => string;
 }
 
+type FallbackDateOrder = 'iso' | 'dmy' | 'mdy';
+
+function parseFallbackDate(raw: string, order: FallbackDateOrder): readonly [number, number, number] | null {
+  const datePart = raw.trim().split(/[ T]/)[0] ?? '';
+  const sep = datePart.includes('-') ? '-' : datePart.includes('/') ? '/' : datePart.includes('.') ? '.' : '';
+  if (!sep) return null;
+  const parts = datePart.split(sep);
+  if (parts.length !== 3 || parts.some((p) => !/^\d+$/.test(p))) return null;
+  const [p0, p1, p2] = parts as [string, string, string];
+  const a = Number(p0);
+  const b = Number(p1);
+  const c = Number(p2);
+  let y = 0;
+  let m = 0;
+  let d = 0;
+  if (order === 'iso') {
+    if (p0.length !== 4) return null;
+    [y, m, d] = [a, b, c];
+  } else if (order === 'dmy') {
+    if (p2.length !== 4) return null;
+    [y, m, d] = [c, b, a];
+  } else {
+    if (p2.length !== 4) return null;
+    [y, m, d] = [c, a, b];
+  }
+  if (y < 1900 || y > 2999 || m < 1 || m > 12 || d < 1 || d > 31) return null;
+  return [y, m, d];
+}
+
+function formatFallbackDate(kind: string, y: number, m: number, d: number): string {
+  const yyyy = String(y).padStart(4, '0');
+  const yy = String(y % 100).padStart(2, '0');
+  const mm = String(m).padStart(2, '0');
+  const dd = String(d).padStart(2, '0');
+  switch (kind) {
+    case 'YYMMDD': return `${yy}${mm}${dd}`;
+    case 'YYYYMMDD': return `${yyyy}${mm}${dd}`;
+    case 'YYYY-MM-DD': return `${yyyy}-${mm}-${dd}`;
+    case 'YYYY/MM/DD': return `${yyyy}/${mm}/${dd}`;
+    case 'DD/MM/YYYY': return `${dd}/${mm}/${yyyy}`;
+    case 'DD-MM-YYYY': return `${dd}-${mm}-${yyyy}`;
+    case 'MM/DD/YYYY': return `${mm}/${dd}/${yyyy}`;
+    case 'YYYY-MM': return `${yyyy}-${mm}`;
+    case 'MM/YYYY': return `${mm}/${yyyy}`;
+    case 'YYYY': return yyyy;
+    case 'YY': return yy;
+    default: return '';
+  }
+}
+
 /** Infers a clean deterministic transformation from example rows `(sources -> target)`. */
 function inferFlashFillRule(
   examples: readonly { readonly sources: readonly string[]; readonly target: string }[],
@@ -587,6 +657,24 @@ function inferFlashFillRule(
       });
     }
 
+    // Date reformat (e.g. "2026-11-30" -> "261130", "30/11/2026", "20261130")
+    for (const order of ['iso', 'dmy', 'mdy'] as const) {
+      if (examples.every((ex) => parseFallbackDate(ex.sources[colIdx] ?? '', order) !== null)) {
+        for (const fmt of [
+          'YYMMDD', 'YYYYMMDD', 'YYYY-MM-DD', 'YYYY/MM/DD', 'DD/MM/YYYY',
+          'DD-MM-YYYY', 'MM/DD/YYYY', 'YYYY-MM', 'MM/YYYY', 'YYYY', 'YY',
+        ]) {
+          candidates.push({
+            name: 'date-reformat',
+            apply: (s) => {
+              const p = parseFallbackDate(s[colIdx] ?? '', order);
+              return p ? formatFallbackDate(fmt, p[0], p[1], p[2]) : '';
+            },
+          });
+        }
+      }
+    }
+
     // Delimiter split (space, comma, dash, underscore, @, /, .)
     for (const delim of [' ', '-', '_', ',', '@', '.', '/', ':']) {
       const parts = src0.split(delim).filter((p) => p.length > 0);
@@ -599,13 +687,29 @@ function inferFlashFillRule(
             return segs[pIdx] ?? '';
           },
         });
-        // Negative index from end (last word / domain / surname)
         const neg = parts.length - pIdx;
         candidates.push({
           name: delim === '@' && neg === 1 ? 'email-domain' : 'split',
           apply: (s) => {
             const segs = (s[colIdx] ?? '').split(delim).filter((p) => p.length > 0);
             return segs[segs.length - neg] ?? '';
+          },
+        });
+      }
+    }
+
+    // Between bracket/delimiter pairs: (), [], <>, {}, ""
+    for (const [open, close] of [['(', ')'], ['[', ']'], ['<', '>'], ['{', '}'], ['"', '"']] as const) {
+      const i0 = src0.indexOf(open);
+      const i1 = i0 >= 0 ? src0.indexOf(close, i0 + 1) : -1;
+      if (i0 >= 0 && i1 > i0 + 1) {
+        candidates.push({
+          name: 'between',
+          apply: (s) => {
+            const v = s[colIdx] ?? '';
+            const a = v.indexOf(open);
+            const b = a >= 0 ? v.indexOf(close, a + 1) : -1;
+            return a >= 0 && b > a + 1 ? v.slice(a + 1, b).trim() : '';
           },
         });
       }
@@ -622,7 +726,7 @@ function inferFlashFillRule(
       });
     }
 
-    // Initials (e.g. "Nguyễn Đức Quý" -> "NĐQ" or "N.Đ.Q")
+    // Initials (e.g. "Nguyễn Đức Quý" -> "NĐQ")
     candidates.push({
       name: 'initials',
       apply: (s) =>
@@ -635,29 +739,91 @@ function inferFlashFillRule(
           .toLocaleUpperCase(locale),
     });
 
-    // Digits extraction
+    // Digits extraction & digit-run slice (e.g. "SO26113000375" -> "261130")
     candidates.push({
       name: 'digits',
       apply: (s) => (s[colIdx] ?? '').replace(/\D+/g, ''),
     });
-
-    // Fixed substring left/right length
-    if (ex0.target.length > 0 && src0.startsWith(ex0.target)) {
-      const len = ex0.target.length;
-      candidates.push({
-        name: 'extract',
-        apply: (s) => Array.from(s[colIdx] ?? '').slice(0, len).join(''),
-      });
+    if (/^\d+$/.test(ex0.target)) {
+      const runs0 = src0.match(/\d+/g) ?? [];
+      for (let rIdx = 0; rIdx < runs0.length; rIdx++) {
+        const run0 = runs0[rIdx]!;
+        const tLen = ex0.target.length;
+        if (run0 === ex0.target) {
+          candidates.push({
+            name: 'digits',
+            apply: (s) => ((s[colIdx] ?? '').match(/\d+/g) ?? [])[rIdx] ?? '',
+          });
+        } else if (tLen < run0.length) {
+          const pos = run0.indexOf(ex0.target);
+          if (pos >= 0 && (examples.length >= 2 || pos === 0 || pos + tLen === run0.length || tLen >= 2)) {
+            candidates.push({
+              name: 'digits',
+              apply: (s) => {
+                const r = ((s[colIdx] ?? '').match(/\d+/g) ?? [])[rIdx] ?? '';
+                return r.length >= pos + tLen ? r.slice(pos, pos + tLen) : '';
+              },
+            });
+          }
+        }
+      }
+      // Numeric zero-pad / unpad ("0001" -> "1" or "1" -> "0001")
+      if (/^\d+$/.test(src0.trim())) {
+        candidates.push({
+          name: 'number-format',
+          apply: (s) => {
+            const t = (s[colIdx] ?? '').trim();
+            return /^\d+$/.test(t) ? (t.replace(/^0+/, '') || '0') : '';
+          },
+        });
+        if (ex0.target.length >= 2) {
+          const padW = ex0.target.length;
+          candidates.push({
+            name: 'number-format',
+            apply: (s) => {
+              const t = (s[colIdx] ?? '').trim();
+              if (!/^\d+$/.test(t)) return '';
+              const c = t.replace(/^0+/, '') || '0';
+              return c.padStart(padW, '0');
+            },
+          });
+        }
+      }
     }
-    if (ex0.target.length > 0 && src0.endsWith(ex0.target)) {
-      const len = ex0.target.length;
-      candidates.push({
-        name: 'extract',
-        apply: (s) => {
-          const chars = Array.from(s[colIdx] ?? '');
-          return chars.slice(Math.max(0, chars.length - len)).join('');
-        },
-      });
+
+    // Fixed substring slice: left, right, or interior (e.g. "SO26113000375"[2..8] -> "261130")
+    const srcChars0 = Array.from(src0);
+    const tgtChars0 = Array.from(ex0.target);
+    if (tgtChars0.length > 0 && tgtChars0.length < srcChars0.length) {
+      const len = tgtChars0.length;
+      if (src0.startsWith(ex0.target)) {
+        candidates.push({
+          name: 'extract',
+          apply: (s) => Array.from(s[colIdx] ?? '').slice(0, len).join(''),
+        });
+      }
+      if (src0.endsWith(ex0.target)) {
+        candidates.push({
+          name: 'extract',
+          apply: (s) => {
+            const chars = Array.from(s[colIdx] ?? '');
+            return chars.slice(Math.max(0, chars.length - len)).join('');
+          },
+        });
+      }
+      if (examples.length >= 2 || len >= 2) {
+        const subIdx = src0.indexOf(ex0.target);
+        if (subIdx > 0) {
+          const charStart = Array.from(src0.slice(0, subIdx)).length;
+          candidates.push({
+            name: 'extract',
+            apply: (s) => {
+              const chars = Array.from(s[colIdx] ?? '');
+              return chars.length >= charStart + len ? chars.slice(charStart, charStart + len).join('') : '';
+            },
+          });
+        }
+      }
     }
   }
 
@@ -692,6 +858,34 @@ function inferFlashFillRule(
   return null;
 }
 
+function inferFlashFillOverwritePlan(
+  populatedRows: readonly { readonly row: number; readonly sources: string[]; readonly target: string }[],
+  locale: string,
+): { readonly rule: FlashFillRule; readonly rows: { readonly row: number; readonly sources: string[] }[] } | null {
+  const maxOffset = populatedRows.length >= 3 ? 1 : 0;
+  for (let offset = 0; offset <= maxOffset; offset++) {
+    const slice = populatedRows.slice(offset);
+    const maxK = Math.min(16, slice.length - 1);
+    for (let k = maxK; k >= 1; k--) {
+      const cand = inferFlashFillRule(slice.slice(0, k), locale);
+      if (!cand) continue;
+      const rest = slice.slice(k);
+      const diffs = rest.filter((item) => {
+        const out = cand.apply(item.sources);
+        return out.length > 0 && out !== item.target;
+      });
+      const distinctCount = new Set(rest.map((x) => cand.apply(x.sources))).size;
+      if (diffs.length > 0 && (k >= 2 || distinctCount >= 2 || rest.length === 1)) {
+        return {
+          rule: cand,
+          rows: rest.map(({ row, sources }) => ({ row, sources })),
+        };
+      }
+    }
+  }
+  return null;
+}
+
 export function fallbackFlashFill(
   backend: SheetBackend,
   sheet: number,
@@ -704,8 +898,9 @@ export function fallbackFlashFill(
   const scanBot = Math.min(Math.max(norm.endRow, lastUsed.row), Math.max(norm.startRow, lastUsed.row));
 
   const countNonEmptyInCol = (col: number, r1: number, r2: number): number => {
+    const end = Math.min(r2, r1 + 256);
     let n = 0;
-    for (let r = r1; r <= r2; r++) {
+    for (let r = r1; r <= end; r++) {
       if (backend.getCellSnapshot(sheet, r, col).displayText.trim().length > 0) n++;
     }
     return n;
@@ -715,7 +910,6 @@ export function fallbackFlashFill(
   const sourceCols: number[] = [];
 
   if (norm.endCol > norm.startCol) {
-    // Match Rust `flash_fill` sparser-column target detection across multi-column selection (e.g. A1:B5 -> B is target)
     const probeBot = norm.endRow > norm.startRow ? norm.endRow : scanBot;
     const counts: { readonly col: number; readonly count: number }[] = [];
     let maxCount = 0;
@@ -724,7 +918,6 @@ export function fallbackFlashFill(
       counts.push({ col: c, count: cnt });
       if (cnt > maxCount) maxCount = cnt;
     }
-    // Prefer the rightmost column that has examples (> 0) and unfilled cells (< maxCount)
     let chosenTarget: number | null = null;
     for (let i = counts.length - 1; i >= 0; i--) {
       const entry = counts[i]!;
@@ -741,26 +934,42 @@ export function fallbackFlashFill(
     }
   }
 
-  // Discover contiguous source columns immediately left of targetCol (or right if none on left)
-  if (sourceCols.length === 0 && targetCol > 0) {
-    for (let c = targetCol - 1; c >= Math.max(0, targetCol - 4); c--) {
-      if (countNonEmptyInCol(c, scanTop, scanBot) > 0) sourceCols.unshift(c);
-      else break;
+  // Discover source columns on BOTH left & right of targetCol (stepping over <= 1 blank col), interleaved by distance
+  const probeTop = Math.max(0, scanTop - 1);
+  const probeBot = Math.min(lastUsed.row, Math.max(norm.endRow, scanTop + 64));
+  const leftCols: number[] = [];
+  for (let c = targetCol - 1, blanks = 0; c >= 0 && leftCols.length < 6; c--) {
+    if (countNonEmptyInCol(c, probeTop, probeBot) > 0) {
+      leftCols.push(c);
+      blanks = 0;
+    } else if (++blanks > 1) {
+      break;
     }
   }
-  if (sourceCols.length === 0) {
-    for (let c = targetCol + 1; c <= Math.min(lastUsed.col, targetCol + 4); c++) {
-      if (countNonEmptyInCol(c, scanTop, scanBot) > 0) sourceCols.push(c);
-      else break;
+  const rightCols: number[] = [];
+  for (let c = targetCol + 1, blanks = 0; c <= lastUsed.col && rightCols.length < 6; c++) {
+    if (countNonEmptyInCol(c, probeTop, probeBot) > 0) {
+      rightCols.push(c);
+      blanks = 0;
+    } else if (++blanks > 1) {
+      break;
     }
+  }
+  const maxSide = Math.max(leftCols.length, rightCols.length);
+  for (let i = 0; i < maxSide; i++) {
+    const lc = leftCols[i];
+    if (lc !== undefined && !sourceCols.includes(lc) && sourceCols.length < 10) sourceCols.push(lc);
+    const rc = rightCols[i];
+    if (rc !== undefined && !sourceCols.includes(rc) && sourceCols.length < 10) sourceCols.push(rc);
   }
   if (sourceCols.length === 0) {
     return { filled: 0, pattern: '', appliedRange: null };
   }
 
-  // Expand row window around selection along contiguous non-empty source rows
   const rowHasSource = (r: number): boolean =>
     sourceCols.some((c) => backend.getCellSnapshot(sheet, r, c).displayText.trim().length > 0);
+  const readSources = (r: number): string[] =>
+    sourceCols.map((c) => backend.getCellSnapshot(sheet, r, c).displayText);
 
   let topRow = norm.startRow;
   let botRow = Math.max(norm.endRow, norm.startRow);
@@ -771,29 +980,61 @@ export function fallbackFlashFill(
 
   const examples: { readonly sources: string[]; readonly target: string }[] = [];
   const fillRows: { readonly row: number; readonly sources: string[] }[] = [];
+  const populatedRows: { readonly row: number; readonly sources: string[]; readonly target: string }[] = [];
 
   for (let r = topRow; r <= botRow; r++) {
-    const sources = sourceCols.map((c) => backend.getCellSnapshot(sheet, r, c).displayText);
+    const sources = readSources(r);
     if (!sources.some((s) => s.trim().length > 0)) continue;
     const targetSnap = backend.getCellSnapshot(sheet, r, targetCol);
+    if (targetSnap.formula) continue;
     if (targetSnap.valueKind !== 'empty' && targetSnap.displayText.length > 0) {
       examples.push({ sources, target: targetSnap.displayText });
+      populatedRows.push({ row: r, sources, target: targetSnap.displayText });
     } else {
       fillRows.push({ row: r, sources });
     }
   }
 
-  if (examples.length === 0 || fillRows.length === 0) {
-    return { filled: 0, pattern: '', appliedRange: null };
+  let rule: FlashFillRule | null = null;
+  let targetFillRows = fillRows;
+
+  if (examples.length > 0 && fillRows.length > 0) {
+    rule = inferFlashFillRule(examples, locale);
+    if (!rule && examples.length >= 2) {
+      rule = inferFlashFillRule(examples.slice(1), locale);
+    }
+  } else if (populatedRows.length >= 2) {
+    const overwritePlan = inferFlashFillOverwritePlan(populatedRows, locale);
+    if (overwritePlan) {
+      rule = overwritePlan.rule;
+      targetFillRows = overwritePlan.rows;
+    }
+    // If all selected rows already match one rule (user selected only H2:H4), expand downward!
+    if (!rule && norm.endRow > norm.startRow) {
+      let extBot = botRow;
+      while (extBot < lastUsed.row && rowHasSource(extBot + 1)) extBot++;
+      if (extBot > botRow) {
+        const cand = inferFlashFillRule(populatedRows, locale);
+        if (cand) {
+          const extra: { readonly row: number; readonly sources: string[] }[] = [];
+          for (let r = botRow + 1; r <= extBot; r++) {
+            const snap = backend.getCellSnapshot(sheet, r, targetCol);
+            if (snap.formula) continue;
+            const sources = readSources(r);
+            if (sources.some((s) => s.trim().length > 0)) {
+              extra.push({ row: r, sources });
+            }
+          }
+          if (extra.length > 0) {
+            rule = cand;
+            targetFillRows = extra;
+          }
+        }
+      }
+    }
   }
 
-  // If the top row looks like a header (first row has non-empty target AND at least 2 examples),
-  // try inferring from all examples first, then skipping row 0 header if needed.
-  let rule = inferFlashFillRule(examples, locale);
-  if (!rule && examples.length >= 2) {
-    rule = inferFlashFillRule(examples.slice(1), locale);
-  }
-  if (!rule) {
+  if (!rule || targetFillRows.length === 0) {
     return { filled: 0, pattern: '', appliedRange: null };
   }
 
@@ -801,8 +1042,9 @@ export function fallbackFlashFill(
   let minRow = Number.POSITIVE_INFINITY;
   let maxRow = -1;
   backend.batch(() => {
-    for (const item of fillRows) {
+    for (const item of targetFillRows) {
       const value = rule!.apply(item.sources);
+      if (!value) continue;
       backend.setCellInput(sheet, item.row, targetCol, value, Date.now());
       filled++;
       if (item.row < minRow) minRow = item.row;

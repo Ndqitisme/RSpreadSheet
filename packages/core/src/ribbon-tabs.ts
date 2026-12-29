@@ -1,0 +1,360 @@
+/**
+ * @rspreadsheet/core — Tier 3 Grouped Ribbon Tab Builders (`Trang đầu`, `Chèn`, `Bố cục trang`, `Công thức`, `Dữ liệu`, `Xem`).
+ *
+ * Enforces the 60px Golden Symmetry Law (`60px` vertical tiles paired with `28px + 4px + 28px = 60px`
+ * 2-row matrices with exact Row 1 == Row 2 width parity) and renders ONLY the active category tab.
+ *
+ * Licensed under MIT OR Apache-2.0.
+ */
+
+import type { IconName } from '@rspreadsheet/theme';
+import { featuresFor } from './features/index.js';
+import type { PrintFitMode, PrintOrientation, PrintPaperSize } from './print.js';
+import type { RibbonDomHelpers, RibbonRenderContext } from './ribbon-dom.js';
+
+function buildHomeClipboardAndFontGroups(
+  ctx: RibbonRenderContext,
+  h: RibbonDomHelpers,
+): HTMLDivElement[] {
+  const msg = ctx.messages;
+  const painterBtn = h.edits(
+    h.iconBtn('format-painter', msg.formatPainter, (_b, ev) => ctx.onFormatPainter(ev.detail >= 2), 'format-painter', 'rs-rb-icon-cell'),
+  );
+  if (!ctx.backend.paintFormat) painterBtn.disabled = true;
+
+  const clipboardGroup = h.group([
+    h.edits(h.tileBtn({ icon: 'paste', caption: msg.tilePaste, ariaLabel: msg.paste, onClick: () => ctx.onPaste() })),
+    h.matrix([
+      [
+        h.edits(h.iconBtn('cut', msg.cut, () => ctx.onCopy(true), undefined, 'rs-rb-icon-cell')),
+        h.iconBtn('copy', msg.copy, () => ctx.onCopy(false), undefined, 'rs-rb-icon-cell'),
+      ],
+      [
+        painterBtn,
+        h.edits(h.iconBtn('paste', `${msg.tilePaste} (Ctrl+Alt+V)`, () => ctx.onRunFeature('paste-special'), undefined, 'rs-rb-icon-cell')),
+      ],
+    ]),
+  ]);
+
+  const [fontSel, sizeSel] = h.fontSelectPair('rs-rb-font-family', 'rs-rb-font-size');
+  const fontGroup = h.group([
+    h.matrix([
+      [
+        fontSel,
+        sizeSel,
+        h.edits(h.iconBtn('a-arrow-up', msg.fontGrow, () => ctx.onStepFontSize(1), undefined, 'rs-rb-icon-cell')),
+        h.edits(h.iconBtn('a-arrow-down', msg.fontShrink, () => ctx.onStepFontSize(-1), undefined, 'rs-rb-icon-cell')),
+      ],
+      [
+        h.edits(h.iconBtn('bold', msg.bold, () => ctx.onToggleStyleBool('bold'), 'bold', 'rs-rb-icon-cell')),
+        h.edits(h.iconBtn('italic', msg.italic, () => ctx.onToggleStyleBool('italic'), 'italic', 'rs-rb-icon-cell')),
+        h.edits(h.iconBtn('underline', msg.underline, () => ctx.onToggleStyleBool('underline'), 'underline', 'rs-rb-icon-cell')),
+        h.edits(h.iconBtn('strikethrough', msg.strikethrough, () => ctx.onToggleStyleBool('strike'), 'strike', 'rs-rb-icon-cell')),
+        h.edits(h.iconBtn('borders', msg.borders, (btn) => ctx.onOpenBordersMenu(btn), undefined, 'rs-rb-icon-cell')),
+        h.swatchBtn('fill-color', msg.fillColor, ctx.fillSwatchColor, (btn) => ctx.onOpenFillColorMenu(btn), 'rs-rb-swatch'),
+        h.swatchBtn('text-color', msg.textColor, ctx.textSwatchColor, (btn) => ctx.onOpenTextColorMenu(btn), 'rs-rb-swatch'),
+      ],
+    ]),
+  ]);
+
+  return [clipboardGroup, fontGroup];
+}
+
+function buildHomeAlignAndNumberGroups(
+  ctx: RibbonRenderContext,
+  h: RibbonDomHelpers,
+): HTMLDivElement[] {
+  const msg = ctx.messages;
+  const alignGroup = h.group([
+    h.matrix([
+      [
+        h.edits(h.iconBtn('valign-top', msg.vAlignTop, () => ctx.onApplyStyle({ vAlign: 'top' }), 'valign-top', 'rs-rb-icon-cell')),
+        h.edits(h.iconBtn('valign-middle', msg.vAlignMiddle, () => ctx.onApplyStyle({ vAlign: 'middle' }), 'valign-middle', 'rs-rb-icon-cell')),
+        h.edits(h.iconBtn('valign-bottom', msg.vAlignBottom, () => ctx.onApplyStyle({ vAlign: 'bottom' }), 'valign-bottom', 'rs-rb-icon-cell')),
+        h.edits(h.iconBtn('indent-decrease', msg.indentDec, () => ctx.onStepIndent(-1), undefined, 'rs-rb-icon-cell')),
+      ],
+      [
+        h.edits(h.iconBtn('align-left', msg.alignLeft, () => ctx.onApplyStyle({ hAlign: 'left' }), 'align-left', 'rs-rb-icon-cell')),
+        h.edits(h.iconBtn('align-center', msg.alignCenter, () => ctx.onApplyStyle({ hAlign: 'center' }), 'align-center', 'rs-rb-icon-cell')),
+        h.edits(h.iconBtn('align-right', msg.alignRight, () => ctx.onApplyStyle({ hAlign: 'right' }), 'align-right', 'rs-rb-icon-cell')),
+        h.edits(h.iconBtn('indent-increase', msg.indentInc, () => ctx.onStepIndent(1), undefined, 'rs-rb-icon-cell')),
+      ],
+    ]),
+    h.edits(h.tileBtn({ icon: 'wrap', caption: msg.tileWrap, ariaLabel: msg.wrapText, cmdId: 'wrap', onClick: () => ctx.onToggleStyleBool('wrap') })),
+    h.edits(h.tileBtn({ icon: 'merge', caption: msg.tileMerge, ariaLabel: msg.mergeCells, cmdId: 'merge', onClick: () => ctx.onToggleMerge() })),
+  ]);
+
+  const numberGroup = h.group([
+    h.matrix([
+      [h.numberFormatSelect('rs-rb-num-format')],
+      [
+        h.edits(h.iconBtn('currency', msg.quickCurrency, () => ctx.onApplyStyle({ checkbox: false, numberFormat: 'currency' }), undefined, 'rs-rb-icon-cell')),
+        h.edits(h.iconBtn('percent', msg.quickPercent, () => ctx.onApplyStyle({ checkbox: false, numberFormat: 'percent' }), undefined, 'rs-rb-icon-cell')),
+        h.edits(h.iconBtn('hash', msg.quickThousands, () => ctx.onApplyStyle({ checkbox: false, numberFormat: 'number' }), undefined, 'rs-rb-icon-cell')),
+        h.edits(h.iconBtn('decimal-inc', msg.decimalInc, () => ctx.onStepDecimals(1), undefined, 'rs-rb-icon-cell')),
+        h.edits(h.iconBtn('decimal-dec', msg.decimalDec, () => ctx.onStepDecimals(-1), undefined, 'rs-rb-icon-cell')),
+      ],
+    ]),
+  ]);
+
+  return [alignGroup, numberGroup];
+}
+
+function buildHomeEditingGroup(ctx: RibbonRenderContext, h: RibbonDomHelpers): HTMLDivElement {
+  const msg = ctx.messages;
+  const editChildren: HTMLElement[] = [
+    h.edits(h.tileBtn({ icon: 'sum', caption: msg.tileAutoSum, ariaLabel: msg.quickSum, onClick: () => ctx.onQuickSum() })),
+    h.edits(h.tileBtn({ icon: 'filter', caption: msg.tileFilter, ariaLabel: msg.filter, cmdId: 'filter', onClick: () => ctx.onToggleAutoFilter() })),
+    h.matrix([
+      [
+        h.edits(h.iconBtn('sort-asc', msg.sortAsc, () => ctx.onQuickSort(false), 'sort-asc', 'rs-rb-icon-cell')),
+        h.edits(h.iconBtn('sort-desc', msg.sortDesc, () => ctx.onQuickSort(true), 'sort-desc', 'rs-rb-icon-cell')),
+      ],
+      [
+        h.edits(h.iconBtn('freeze', msg.freezePanes, (btn) => ctx.onOpenFreezeMenu(btn), 'freeze', 'rs-rb-icon-cell')),
+        h.edits(h.iconBtn('eraser', msg.clearMenuTitle, (btn) => ctx.onOpenClearMenu(btn), undefined, 'rs-rb-icon-cell')),
+      ],
+    ]),
+  ];
+
+  const menuDefs: readonly [menu: 'insert' | 'format' | 'data' | 'view', icon: IconName, title: string][] = [
+    ['insert', 'plus', msg.insertMenu],
+    ['format', 'sparkles', msg.formatMenu],
+    ['data', 'layers', msg.dataMenu],
+    ['view', 'eye', msg.viewMenu],
+  ];
+  for (const [menu, icon, title] of menuDefs) {
+    if (featuresFor({ menu }, ctx.backend, false).length === 0) continue;
+    const tile = h.tileBtn({
+      icon,
+      caption: title,
+      ariaLabel: title,
+      cmdId: `${menu}-menu`,
+      hasPopup: true,
+      extraClass: 'rs-menu-btn',
+      onClick: (btn) => ctx.onOpenFeatureMenu(btn, menu),
+    });
+    editChildren.push(featuresFor({ menu }, ctx.backend, true).length === 0 ? h.edits(tile) : tile);
+  }
+  return h.group(editChildren);
+}
+
+function buildInsertTabGroups(ctx: RibbonRenderContext, h: RibbonDomHelpers): HTMLDivElement[] {
+  const msg = ctx.messages;
+  return [
+    h.group([
+      h.edits(h.tileBtn({ icon: 'table', caption: msg.tilePivot, ariaLabel: msg.tilePivot, onClick: () => ctx.onRunFeature('pivot') })),
+      h.edits(h.tileBtn({ icon: 'check-square', caption: msg.tileCheckbox, ariaLabel: msg.toggleCheckbox, cmdId: 'checkbox', onClick: () => ctx.onToggleStyleBool('checkbox') })),
+    ]),
+    h.group([
+      h.edits(h.tileBtn({ icon: 'insert-row', caption: msg.tileInsertRow, ariaLabel: msg.insertRowAbove, onClick: () => ctx.onInsertRows() })),
+      h.edits(h.tileBtn({ icon: 'insert-col', caption: msg.tileInsertCol, ariaLabel: msg.insertColLeft, onClick: () => ctx.onInsertCols() })),
+      h.matrix([
+        [h.edits(h.pillBtn({ icon: 'delete', label: msg.btnDeleteRow, title: msg.deleteRow, sizeClass: 'rs-rb-pill-md', onClick: () => ctx.onDeleteRows() }))],
+        [h.edits(h.pillBtn({ icon: 'delete', label: msg.btnDeleteCol, title: msg.deleteCol, sizeClass: 'rs-rb-pill-md', onClick: () => ctx.onDeleteCols() }))],
+      ]),
+    ]),
+    h.group([
+      h.edits(h.tileBtn({ icon: 'link', caption: msg.tileLink, ariaLabel: msg.tileLink, onClick: () => ctx.onRunFeature('edit-link') })),
+      h.edits(h.tileBtn({ icon: 'comment', caption: msg.tileNote, ariaLabel: msg.tileNote, onClick: () => ctx.onRunFeature('edit-note') })),
+    ]),
+    h.group([
+      h.edits(h.tileBtn({ icon: 'file-spreadsheet', caption: msg.tileNewSheet, ariaLabel: msg.addSheet, onClick: () => ctx.onAddSheet() })),
+      h.edits(h.tileBtn({ icon: 'copy', caption: msg.tileDuplicateSheet, ariaLabel: msg.tileDuplicateSheet, onClick: () => ctx.onRunFeature('duplicate-sheet') })),
+    ]),
+  ];
+}
+
+function buildPageSetupMatrix(ctx: RibbonRenderContext, h: RibbonDomHelpers): HTMLDivElement {
+  const msg = ctx.messages;
+  const setup = ctx.printSetup;
+  return h.matrix([
+    [
+      h.selectEl(
+        msg.paperSize,
+        [['A4', 'A4 (210 × 297 mm)'], ['Letter', 'Letter (8.5 × 11 in)'], ['A3', 'A3 (297 × 420 mm)']],
+        setup.paperSize,
+        (val) => ctx.onUpdatePrintSetup({ paperSize: val as PrintPaperSize }),
+        undefined,
+        'rs-rb-page-sel-a',
+      ),
+      h.selectEl(
+        msg.orientation,
+        [['portrait', msg.portrait], ['landscape', msg.landscape]],
+        setup.orientation,
+        (val) => ctx.onUpdatePrintSetup({ orientation: val as PrintOrientation }),
+        undefined,
+        'rs-rb-page-sel-b',
+      ),
+    ],
+    [
+      h.selectEl(
+        msg.fitMode,
+        [['fit-columns', msg.fitColumns], ['fit-sheet', msg.fitSheet], ['actual', msg.actualSize]],
+        setup.fitMode,
+        (val) => ctx.onUpdatePrintSetup({ fitMode: val as PrintFitMode }),
+        undefined,
+        'rs-rb-page-sel-a',
+      ),
+      h.selectEl(
+        msg.repeatRows,
+        [['0', `${msg.repeatRows}: 0`], ['1', `${msg.repeatRows}: 1`], ['2', `${msg.repeatRows}: 1–2`]],
+        String(setup.repeatHeaderRows),
+        (val) => ctx.onUpdatePrintSetup({ repeatHeaderRows: Number(val) }),
+        undefined,
+        'rs-rb-page-sel-b',
+      ),
+    ],
+  ]);
+}
+
+function buildPageLayoutTabGroups(ctx: RibbonRenderContext, h: RibbonDomHelpers): HTMLDivElement[] {
+  const msg = ctx.messages;
+  return [
+    h.group([
+      h.tileBtn({ icon: 'print', caption: msg.tilePrintSetup, ariaLabel: msg.printPdf, onClick: (btn) => ctx.onHostOrFallbackAction('print', btn) }),
+      buildPageSetupMatrix(ctx, h),
+    ]),
+    h.group([
+      h.tileBtn({ icon: 'grid-3x3', caption: msg.tileGridlines, ariaLabel: msg.tileGridlines, cmdId: 'toggle-gridlines', onClick: () => ctx.onRunFeature('toggle-gridlines') }),
+      h.tileBtn({ icon: 'borders', caption: msg.tilePrintGridlines, ariaLabel: msg.showGridlines, cmdId: 'print-gridlines', onClick: () => ctx.onTogglePrintGridlines() }),
+      h.edits(h.tileBtn({ icon: 'fill-color', caption: msg.tileTabColor, ariaLabel: msg.tileTabColor, onClick: () => ctx.onRunFeature('sheet-color') })),
+    ]),
+    h.group([
+      h.matrix([
+        [
+          h.edits(h.pillBtn({ icon: 'insert-row', label: msg.btnRowHeight, title: msg.btnRowHeight, sizeClass: 'rs-rb-pill-lg', onClick: () => ctx.onRunFeature('row-height') })),
+          h.edits(h.pillBtn({ icon: 'wrap', label: msg.btnFitRows, title: msg.btnFitRows, sizeClass: 'rs-rb-pill-lg', onClick: () => ctx.onRunFeature('fit-rows') })),
+        ],
+        [
+          h.edits(h.pillBtn({ icon: 'insert-col', label: msg.btnColWidth, title: msg.btnColWidth, sizeClass: 'rs-rb-pill-lg', onClick: () => ctx.onRunFeature('col-width') })),
+          h.edits(h.pillBtn({ icon: 'wrap', label: msg.btnFitCols, title: msg.btnFitCols, sizeClass: 'rs-rb-pill-lg', onClick: () => ctx.onRunFeature('fit-cols') })),
+        ],
+      ]),
+    ]),
+  ];
+}
+
+function buildFormulasTabGroups(ctx: RibbonRenderContext, h: RibbonDomHelpers): HTMLDivElement[] {
+  const msg = ctx.messages;
+  const fnPill = (fnName: string): HTMLButtonElement =>
+    h.edits(
+      h.pillBtn({
+        icon: 'calculator',
+        label: fnName,
+        title: msg.insertFuncTip.replace('{0}', fnName),
+        sizeClass: 'rs-rb-pill-sm',
+        onClick: () => ctx.onBeginFormulaFunction(fnName),
+      }),
+    );
+
+  return [
+    h.group([
+      h.edits(h.tileBtn({ icon: 'sum', caption: msg.tileAutoSum, ariaLabel: msg.quickSum, onClick: () => ctx.onQuickSum() })),
+      h.matrix([
+        [fnPill('AVERAGE'), fnPill('COUNT')],
+        [fnPill('IF'), fnPill('XLOOKUP')],
+      ]),
+    ]),
+    h.group([
+      h.edits(h.tileBtn({ icon: 'layers', caption: msg.tileNameManager, ariaLabel: msg.tileNameManager, onClick: () => ctx.onRunFeature('names') })),
+    ]),
+    h.group([
+      h.tileBtn({ icon: 'eye', caption: msg.tileShowFormulas, ariaLabel: msg.tileShowFormulas, cmdId: 'toggle-show-formulas', onClick: () => ctx.onRunFeature('toggle-show-formulas') }),
+      h.edits(h.tileBtn({ icon: 'calculator', caption: msg.tileGoalSeek, ariaLabel: msg.tileGoalSeek, onClick: () => ctx.onRunFeature('goal-seek') })),
+    ]),
+  ];
+}
+
+function buildDataTabGroups(ctx: RibbonRenderContext, h: RibbonDomHelpers): HTMLDivElement[] {
+  const msg = ctx.messages;
+  return [
+    h.group([
+      h.edits(h.tileBtn({ icon: 'filter', caption: msg.tileFilter, ariaLabel: msg.filter, cmdId: 'filter', onClick: () => ctx.onToggleAutoFilter() })),
+      h.edits(h.tileBtn({ icon: 'sort-asc', caption: msg.tileCustomSort, ariaLabel: msg.tileCustomSort, onClick: () => ctx.onRunFeature('custom-sort') })),
+      h.matrix([
+        [
+          h.edits(h.pillBtn({ icon: 'sort-asc', label: 'A → Z', title: msg.sortAsc, sizeClass: 'rs-rb-pill-md', cmdId: 'sort-asc', onClick: () => ctx.onQuickSort(false) })),
+          h.edits(h.pillBtn({ icon: 'sort-desc', label: 'Z → A', title: msg.sortDesc, sizeClass: 'rs-rb-pill-md', cmdId: 'sort-desc', onClick: () => ctx.onQuickSort(true) })),
+        ],
+        [
+          h.edits(h.pillBtn({ icon: 'x', label: msg.btnClearFilter, title: msg.clearFilter, sizeClass: 'rs-rb-pill-md', onClick: () => ctx.onRunFeature('clear-filters') })),
+          h.pillBtn({ icon: 'filter', label: msg.btnFilterViews, title: msg.btnFilterViews, sizeClass: 'rs-rb-pill-md', onClick: () => ctx.onRunFeature('filter-views') }),
+        ],
+      ]),
+    ]),
+    h.group([
+      h.edits(h.tileBtn({ icon: 'columns-2', caption: msg.tileTextToCols, ariaLabel: msg.tileTextToCols, onClick: () => ctx.onRunFeature('text-to-columns') })),
+      h.edits(h.tileBtn({ icon: 'sparkles', caption: msg.tileFlashFill, ariaLabel: msg.tileFlashFill, onClick: () => ctx.onRunFeature('flash-fill') })),
+      h.edits(h.tileBtn({ icon: 'copy-x', caption: msg.tileRemoveDups, ariaLabel: msg.tileRemoveDups, onClick: () => ctx.onRunFeature('remove-duplicates') })),
+      h.edits(h.tileBtn({ icon: 'check-square', caption: msg.tileValidation, ariaLabel: msg.tileValidation, onClick: () => ctx.onRunFeature('data-validation') })),
+    ]),
+    h.group([
+      h.edits(h.tileBtn({ icon: 'sparkles', caption: msg.tileCleanup, ariaLabel: msg.tileCleanup, onClick: () => ctx.onRunFeature('cleanup-suggestions') })),
+      h.matrix([
+        [h.edits(h.pillBtn({ icon: 'eraser', label: msg.btnTrimSpace, title: msg.btnTrimSpace, sizeClass: 'rs-rb-pill-lg', onClick: () => ctx.onRunFeature('trim-whitespace') }))],
+        [h.edits(h.pillBtn({ icon: 'hash', label: msg.btnTextToNum, title: msg.btnTextToNum, sizeClass: 'rs-rb-pill-lg', onClick: () => ctx.onRunFeature('convert-text-to-numbers') }))],
+      ]),
+      h.tileBtn({ icon: 'calculator', caption: msg.tileColStats, ariaLabel: msg.tileColStats, onClick: () => ctx.onRunFeature('column-stats') }),
+      h.edits(h.tileBtn({ icon: 'layers', caption: msg.tileSubtotal, ariaLabel: msg.tileSubtotal, onClick: () => ctx.onRunFeature('subtotal') })),
+    ]),
+  ];
+}
+
+function buildViewTabGroups(ctx: RibbonRenderContext, h: RibbonDomHelpers): HTMLDivElement[] {
+  const msg = ctx.messages;
+  const zoomPcts = [50, 75, 100, 125, 150, 200] as const;
+  return [
+    h.group([
+      h.edits(h.tileBtn({ icon: 'freeze', caption: msg.tileFreeze, ariaLabel: msg.freezePanes, hasPopup: true, onClick: (btn) => ctx.onOpenFreezeMenu(btn) })),
+      h.tileBtn({ icon: 'grid-3x3', caption: msg.tileGridlines, ariaLabel: msg.tileGridlines, cmdId: 'toggle-gridlines', onClick: () => ctx.onRunFeature('toggle-gridlines') }),
+      h.tileBtn({ icon: 'eye', caption: msg.tileShowFormulas, ariaLabel: msg.tileShowFormulas, cmdId: 'toggle-show-formulas', onClick: () => ctx.onRunFeature('toggle-show-formulas') }),
+      h.tileBtn({ icon: 'crosshair', caption: msg.tileCrosshair, ariaLabel: msg.tileCrosshair, cmdId: 'toggle-focus-crosshair', onClick: () => ctx.onRunFeature('toggle-focus-crosshair') }),
+    ]),
+    h.group([
+      h.tileBtn({ icon: 'zoom-in', caption: msg.tileZoom100, ariaLabel: `${msg.zoomLabel} 100%`, onClick: () => ctx.onSetZoomPercent(100) }),
+      h.matrix([
+        [
+          h.selectEl(
+            msg.zoomLabel,
+            zoomPcts.map((p) => [String(p), `${p}%`] as const),
+            String(ctx.zoomPercent),
+            (val) => ctx.onSetZoomPercent(Number(val)),
+            'ribbon-zoom',
+            'rs-rb-zoom-select rs-tabular-nums',
+          ),
+        ],
+        [
+          h.pillBtn({ icon: 'filter', label: msg.btnFilterViews, title: msg.btnFilterViews, sizeClass: 'rs-rb-pill-md', onClick: () => ctx.onRunFeature('filter-views') }),
+        ],
+      ]),
+    ]),
+    h.group([
+      h.tileBtn({ icon: 'search', caption: msg.findOnly, ariaLabel: msg.findReplace, onClick: () => ctx.onOpenFind(!ctx.readOnly) }),
+    ]),
+  ];
+}
+
+export function buildActiveRibbonTabGroups(
+  ctx: RibbonRenderContext,
+  helpers: RibbonDomHelpers,
+): HTMLDivElement[] {
+  switch (ctx.activeTab) {
+    case 'home':
+      return [
+        ...buildHomeClipboardAndFontGroups(ctx, helpers),
+        ...buildHomeAlignAndNumberGroups(ctx, helpers),
+        buildHomeEditingGroup(ctx, helpers),
+      ];
+    case 'insert':
+      return buildInsertTabGroups(ctx, helpers);
+    case 'page-layout':
+      return buildPageLayoutTabGroups(ctx, helpers);
+    case 'formulas':
+      return buildFormulasTabGroups(ctx, helpers);
+    case 'data':
+      return buildDataTabGroups(ctx, helpers);
+    case 'view':
+      return buildViewTabGroups(ctx, helpers);
+  }
+}

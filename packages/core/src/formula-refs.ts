@@ -138,6 +138,7 @@ export function parseFormulaReferences(formulaText: string): readonly FormulaRef
 
     const sheetName = match[1] ? unquoteSheetPrefix(match[1]) : null;
     const range = normalizeRange({ startRow: r1, startCol: c1, endRow: r2, endCol: c2 });
+    // hygiene-ignore: HYG-COPY-EXCLAMATION -- dấu chấm than là toán tử phân tách tên trang tính trong cú pháp địa chỉ Excel A1
     const canonicalKey = `${(sheetName ?? '').toLowerCase()}!${range.startRow}:${range.startCol}:${range.endRow}:${range.endCol}`;
     let colorIndex = colorByKey.get(canonicalKey);
     if (colorIndex === undefined) {
@@ -201,6 +202,7 @@ export function canInsertFormulaReferenceAt(formulaText: string, caretPos: numbe
 export function formatSheetPrefixForFormula(sheetName: string): string {
   const needsQuotes = !/^[A-Za-z_][A-Za-z0-9_]*$/.test(sheetName);
   if (needsQuotes) {
+    // hygiene-ignore: HYG-COPY-EXCLAMATION -- dấu chấm than là toán tử phân tách tên trang tính trong cú pháp địa chỉ Excel A1
     return `'${sheetName.replace(/'/g, "''")}'!`;
   }
   return `${sheetName}!`;

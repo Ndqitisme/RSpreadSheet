@@ -227,7 +227,8 @@ function openTextToColumns(host: FeatureHost): void {
           zh: '请输入目标单元格地址，例如 C2。',
         });
       }
-      if (split.formats.every((format) => format === 'skip')) {
+      const fmts = split.formats ?? [];
+      if (fmts.length > 0 && fmts.every((format) => format === 'skip')) {
         return host.say({ vi: 'Giữ lại ít nhất một cột.', en: 'Keep at least one column.', zh: '请至少保留一列。' });
       }
       editFromDialog(host, (b) => b.splitText!(sheet, source, split, { row: target.startRow, col: target.startCol }));

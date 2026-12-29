@@ -102,6 +102,8 @@ export {
   type PrintCellSnapshot,
   type PrintSheetSnapshot,
   type RandomizeRangeResult,
+  type RecoveryJournalDrainResult,
+  type RecoveryJournalOp,
   type RemoveBlankRowsResult,
   type SelectionAggregates,
   type SelectionRenderState,
@@ -137,6 +139,8 @@ export {
   UI_FONT_STACK,
   cachedArgbToRgba,
   crispLine,
+  normalizeDisplayFontFamily,
+  snapTextCoord,
   splitCjkTextRuns,
   type Canvas2DContextLike,
   type CanvasElementLike,
@@ -146,6 +150,27 @@ export {
   type ViewportScrollState,
   type VisibilityDocumentLike,
 } from './canvas-renderer.js';
+
+export {
+  SCROLLBAR_GUTTER_PX,
+  SCROLLBAR_MIN_THUMB_H_PX,
+  SCROLLBAR_MIN_THUMB_V_PX,
+  SCROLLBAR_PAGE_STEP_RATIO,
+  SCROLLBAR_REPEAT_DELAY_MS,
+  SCROLLBAR_REPEAT_INTERVAL_MS,
+  SCROLLBAR_THUMB_ACTIVE_PX,
+  SCROLLBAR_THUMB_IDLE_PX,
+  SCROLLBAR_TRACK_END_PAD_PX,
+  computeDockedScrollbarLayout,
+  computeThumbDragScrollPx,
+  hitTestDockedScrollbar,
+  type ComputeDockedScrollbarInput,
+  type DockedScrollbarHit,
+  type DockedScrollbarLayout,
+  type DockedScrollbarMetricsInput,
+  type ScrollbarAxis,
+  type ScrollbarAxisLayout,
+} from './scrollbar.js';
 
 export {
   SpreadsheetInputController,
@@ -158,6 +183,7 @@ export {
   type GridPointerEventLike,
   type InputControllerCallbacks,
   type InputControllerOptions,
+  type InputSelectionAndEditSnapshot,
   type SelectionAxisScope,
   type TextareaMirrorLike,
 } from './input-controller.js';
@@ -295,8 +321,17 @@ export {
   defineSpreadsheetElement,
   type ElementDisplayMode,
   type RSpreadsheetControllerOptions,
+  type SpreadsheetViewState,
   type ThemePreference,
 } from './element.js';
+
+export type {
+  HostActionId,
+  HostLanState,
+  RibbonTabId,
+} from './ribbon-builder.js';
+
+export type { HostFileMenuItem } from './ribbon-dom.js';
 
 export type {
   CellHyperlink,
@@ -314,3 +349,18 @@ export type {
   ValidationAlert,
   ValidationListItem,
 } from './rules.js';
+
+export { EmptyPlaceholderBackend } from './empty-placeholder-backend.js';
+
+export {
+  WORKBOOK_TEMPLATES,
+  applyWorkbookTemplate,
+  getWorkbookTemplate,
+  normalizeTemplateLocale,
+  pickLocalizedTemplateText,
+  type LocalizedTemplateText,
+  type TemplateMiniGridPreview,
+  type TemplatePreviewCell,
+  type WorkbookTemplateId,
+  type WorkbookTemplateSpec,
+} from './templates.js';

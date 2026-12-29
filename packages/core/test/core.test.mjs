@@ -556,9 +556,9 @@ test('CellInkMap: lifts low-contrast dark inks in Dark Mode to WCAG >= 4.5:1 wit
   const liftedBlue = darkMap.resolveTextArgb(0, true, cssColorToArgb('#102A70'));
   assert.ok(wcagContrastRatio(liftedBlue, darkSurfaceArgb) >= 4.5);
 
-  // Light conditional pink fill (#FFC7CE) without explicit ink keeps dark ink (#22252A) in Dark Mode!
+  // Light conditional pink fill (#FFC7CE) without explicit ink keeps dark ink (inkOnLightFill) in Dark Mode!
   const autoOnLightPink = darkMap.resolveTextArgb(cssColorToArgb('#FFC7CE'), false, 0);
-  assert.equal(autoOnLightPink, cssColorToArgb('#22252A'));
+  assert.equal(autoOnLightPink, cssColorToArgb(DARK_CANVAS_TOKENS.inkOnLightFill));
   assert.ok(meetsWcagAA(autoOnLightPink, cssColorToArgb('#FFC7CE'), 'normal-text'));
 });
 
@@ -566,6 +566,7 @@ test('CellInkMap: lifts low-contrast dark inks in Dark Mode to WCAG >= 4.5:1 wit
  * 3. Canvas 4-Viewport 60 FPS Renderer Tests
  * ============================================================================ */
 
+// hygiene-ignore: HYG-COPY-EXCLAMATION -- chuỗi mô tả kiểm thử chứa mã lỗi chuẩn Excel #SPILL!
 test('CanvasViewportRenderer: crispLine HiDPI, 4-pane clips, 6px FrozenEdgeShadow, MarchingAnts 4px gap, 12 Peer colors, #SPILL! & CellDecoratorPlugin', () => {
   assert.equal(crispLine(120, 1), 120.5);
   assert.equal(crispLine(120, 2), 120.25);
@@ -957,6 +958,7 @@ test('InputController: Vietnamese Telex/VNI IME composition, inline mirror != -9
   assert.equal(r4.text, '=SUM(A1:B5)');
 
   const quotedToggle = toggleFormulaReferenceLock("='Kho hàng'!C12+10", 13, 13);
+  // hygiene-ignore: HYG-COPY-EXCLAMATION -- cú pháp tham chiếu tên trang tính Excel A1
   assert.equal(quotedToggle.text, "='Kho hàng'!$C$12+10");
 
   // 7. Multi-range selection (`Ctrl+Click`)
@@ -1027,7 +1029,7 @@ test('Print: always bypasses Dark Mode (#FFFFFF paper, #22252A ink), emits @page
   assert.equal(
     html.toUpperCase().includes(DARK_CANVAS_TOKENS.cellBg.toUpperCase()),
     false,
-    'Dark Mode surface #2B2724 must NEVER leak into print HTML!',
+    'Dark Mode surface #2B2724 must NEVER leak into print HTML',
   );
 });
 
@@ -2745,11 +2747,11 @@ test('P1: Two-layer Offscreen Grid Cache skips WASM renderViewportFrame & header
     },
   });
 
-  // 1. Initial full frame builds offscreen layers
+  // 1. Initial full frame builds single opaque ClearType offscreen layer (`alpha: false`)
   renderer.setViewport({ viewportWidth: 640, viewportHeight: 400, dpr: 1 }, true);
   assert.equal(renderer.lastRenderUsedGridCache, false);
   assert.equal(renderViewportCalls, 1);
-  assert.ok(ops.filter((o) => o.op === 'drawImage').length === 2, 'full render composites base + fg offscreen layers');
+  assert.equal(ops.filter((o) => o.op === 'drawImage').length, 1, 'full render blits single opaque ClearType base layer');
 
   // 2. Scrollbar hover -> overlay-only cache HIT (0 renderViewportFrame, 0 header colWidth FFI!)
   ops.length = 0;
@@ -2759,7 +2761,7 @@ test('P1: Two-layer Offscreen Grid Cache skips WASM renderViewportFrame & header
   assert.equal(renderer.lastRenderUsedGridCache, true, 'scrollbar hover must hit grid layer cache');
   assert.equal(renderViewportCalls, 1, 'scrollbar hover must NOT call renderViewportFrame');
   assert.equal(colWidthCalls, colWBeforeHover, 'scrollbar hover must reuse cached header axis layout');
-  assert.equal(ops.filter((o) => o.op === 'drawImage').length, 2);
+  assert.equal(ops.filter((o) => o.op === 'drawImage').length, 1);
 
   // 3. Pure selection move -> overlay-only cache HIT via invalidateOverlay() (0 renderViewportFrame!)
   ops.length = 0;
@@ -3202,7 +3204,7 @@ test('P1/P2 DOM: updateStatusBar preserves Zoom <select> node, renderSheetTabs d
     assert.equal(toolbar._querySelectorCalls, 0, 'syncToolbarActiveStates must use cached button/select maps with 0 querySelector calls');
 
     const zoomAfter = el.shadowRoot.querySelector('.rs-zoom-select');
-    assert.strictEqual(zoomAfter, zoomBefore, 'updateStatusBar must reuse the exact Zoom <select> DOM node (no innerHTML teardown!)');
+    assert.strictEqual(zoomAfter, zoomBefore, 'updateStatusBar must reuse the exact Zoom <select> DOM node (no innerHTML teardown)');
     const tabsAfter = el.shadowRoot.querySelectorAll('.rs-sheet-tab');
     assert.strictEqual(tabsAfter[0], firstTabBefore, 'renderSheetTabs must reuse unchanged .rs-sheet-tab DOM nodes');
 
@@ -5326,8 +5328,8 @@ function installPhase2DomMock(options = {}) {
       for (const el of mountedElements) {
         try {
           el.disconnectedCallback();
-        } catch {
-          // ignore double disconnect
+        } catch { // hygiene-ignore: HYG-EMPTY-CATCH -- dọn dẹp phần tử thử nghiệm khi bài kiểm đã tự gọi disconnectedCallback trước đó
+          // Element already disconnected by test case.
         }
       }
       mountedElements.length = 0;
@@ -6551,10 +6553,12 @@ test('Phase 3 Canvas & Smart Data Fixes: DV chip narrow/error fallback & batchin
   assert.equal(
     ops.some((o) => o.op === 'fill' && o.fillStyle === errChipColor.bg),
     false,
+    // hygiene-ignore: HYG-COPY-EXCLAMATION -- mã lỗi công thức chuẩn Excel #DIV/0!
     'formula error #DIV/0! must not render as a DV colored chip',
   );
   assert.ok(
     ops.some((o) => o.op === 'fillText' && o.text === '#DIV/0!'),
+    // hygiene-ignore: HYG-COPY-EXCLAMATION -- mã lỗi công thức chuẩn Excel #DIV/0!
     'formula error #DIV/0! must still render plain error text',
   );
   // Narrow col 1 (18px) must fall back to clipped text (at least 2 fillText calls for "Hoàn thành" / ellipsized)
@@ -6724,6 +6728,27 @@ test('Phase 3 Canvas & Smart Data Fixes: DV chip narrow/error fallback & batchin
   assert.equal(ffRes.filled, 2, 'multi-col Flash Fill must detect sparser col B and clamp 1M rows');
   assert.equal(ffLight.getCellSnapshot(0, 1, 1).displayText, 'Bình');
   assert.equal(ffLight.getCellSnapshot(0, 2, 1).displayText, 'Chi');
+
+  // Flash Fill overwrite mode on populated column ("0001") + interior slice ("SO26113000375" -> "261130") + date reformat
+  const ffOverwrite = new StandaloneLightBackend({ localeId: 'vi-VN' });
+  const ovRows = [
+    ['2026-11-30', 'SO26113000375', '261130'],
+    ['2026-11-25', 'SO26112500489', '261125'],
+    ['2026-11-27', 'SO26112700159', '261127'],
+    ['2026-11-16', 'SO26111600183', "'0001"],
+    ['2026-11-30', 'SO26113000297', "'0001"],
+    ['2026-11-19', 'SO26111900773', "'0001"],
+  ];
+  ovRows.forEach(([dt, so, tgt], r) => {
+    ffOverwrite.setCellInput(0, r, 0, dt);
+    ffOverwrite.setCellInput(0, r, 1, so);
+    ffOverwrite.setCellInput(0, r, 2, tgt);
+  });
+  const ovRes = ffOverwrite.flashFill(0, { startRow: 0, startCol: 2, endRow: 4, endCol: 2 });
+  assert.equal(ovRes.filled, 2, 'fallbackFlashFill must overwrite H5:H6 inside selection and stop at endRow=4');
+  assert.equal(ffOverwrite.getCellSnapshot(0, 3, 2).displayText, '261116');
+  assert.equal(ffOverwrite.getCellSnapshot(0, 4, 2).displayText, '261130');
+  assert.equal(ffOverwrite.getCellSnapshot(0, 5, 2).displayText, '0001', 'row outside selection must remain untouched');
 
   // Sparse getSelectionAggregates on far-tail 2-cell sheet completes instantaneously
   const sparseLight = new StandaloneLightBackend({ localeId: 'vi-VN' });
@@ -8565,7 +8590,7 @@ test('Loop 4 Desktop Bridge (L4-2, L4-3, L4-4, L4-5, L4-7, L4-8): save-warning t
   const bridgeSrc = fs.readFileSync(path.join(repoRoot, 'apps', 'desktop', 'ui', 'desktop-bridge.js'), 'utf8');
   const indexHtml = fs.readFileSync(path.join(repoRoot, 'apps', 'desktop', 'ui', 'index.html'), 'utf8');
 
-  // Verify index.html declares all close-dialog / region IDs updated by applyLocale()
+  // Verify index.html declares all close-dialog / region IDs localized via applyLocale()
   for (const id of [
     'rs-desktop-actions',
     'btn-lan-inactive-close',
