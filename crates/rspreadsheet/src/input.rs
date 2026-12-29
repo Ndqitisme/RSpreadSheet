@@ -1,7 +1,8 @@
 //! Locale-aware user cell input classification matching RSpreadsheet's Web/WASM engine.
 
 use rspreadsheet_locale::{
-    NumberCulture, parse_date_input, round_15_significant, try_read_strict,
+    NumberCulture, has_significant_leading_zero, parse_date_input, round_15_significant,
+    try_read_strict,
 };
 use rspreadsheet_model::{CellError, CellStyle};
 
@@ -21,17 +22,6 @@ pub(crate) enum ClassifiedInput {
         text: String,
         force_text_format: bool,
     },
-}
-
-#[inline]
-fn has_significant_leading_zero(s: &str) -> bool {
-    let trimmed = s.trim();
-    let bytes = trimmed.as_bytes();
-    let digits = match bytes.first() {
-        Some(b'+' | b'-') => &bytes[1..],
-        _ => bytes,
-    };
-    digits.len() >= 2 && digits[0] == b'0' && digits.iter().all(u8::is_ascii_digit)
 }
 
 #[inline]

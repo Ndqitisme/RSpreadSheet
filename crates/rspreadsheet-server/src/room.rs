@@ -1,6 +1,6 @@
 //! Multi-room and single-workbook (Desktop LAN Share) collaboration room manager.
 //!
-//! Concurrency & lock-order invariant (`may-chu-du-lieu.md` §2 — zero deadlocks):
+//! Concurrency & lock-order invariant (zero deadlocks):
 //! - Lock order is a strict one-way DAG:
 //!   `per_room_loading_mutex` -> `RoomHandle::save_mutex` -> `RoomHandle::inner` ->
 //!   `RoomHandle::peers` / `RoomManager::registry` (short-lived synchronous leaf locks, NEVER held across I/O or `.await`).
@@ -3524,7 +3524,7 @@ impl RoomManager {
     }
 
     /// Asynchronously looks up an existing room (already in RAM or persisted on disk as `.rswal` /
-    /// `.xlsx`) WITHOUT creating brand-new empty rooms (`#7` — safe for HTTP `GET` & `ReadOnly`).
+    /// `.xlsx`) WITHOUT creating brand-new empty rooms (safe for HTTP `GET` & `ReadOnly`).
     pub async fn open_existing_room(&self, room_id: &str) -> Result<RoomHandle, ServerError> {
         self.open_room_async(room_id, false).await
     }

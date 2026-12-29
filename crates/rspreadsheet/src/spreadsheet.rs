@@ -528,6 +528,7 @@ impl Spreadsheet {
                     (kept_ghosts, kept_owners)
                 }
             } else {
+                calc.mark_all_loaded_formulas_cached(&wb);
                 for (g, val) in saved_ghost_values {
                     if let Some(sheet) = wb.sheet_mut(g.sheet) {
                         sheet.set_value(g.row, g.col, val);
@@ -601,10 +602,6 @@ impl Spreadsheet {
         Ok(())
     }
 
-    // -------------------------------------------------------------------------
-    // Locale, clock, and settings
-    // -------------------------------------------------------------------------
-
     /// Returns the active display and input-parsing [`LocaleId`].
     #[inline]
     #[must_use]
@@ -664,10 +661,6 @@ impl Spreadsheet {
     pub fn set_defined_name(&mut self, def: DefinedName) {
         self.wb.set_defined_name(def);
     }
-
-    // -------------------------------------------------------------------------
-    // Worksheet management
-    // -------------------------------------------------------------------------
 
     /// Returns the number of worksheets in the workbook.
     #[inline]
@@ -788,10 +781,6 @@ impl Spreadsheet {
         Ok(self.wb.sheet(sid).and_then(SheetStore::used_visual_bounds))
     }
 
-    // -------------------------------------------------------------------------
-    // Recalculation & batch control
-    // -------------------------------------------------------------------------
-
     /// Pauses automatic recalculation after cell mutations until [`Self::resume_recalc`] is called.
     #[inline]
     pub fn pause_recalc(&mut self) {
@@ -899,10 +888,6 @@ impl Spreadsheet {
         }
         self.unshifted_warning_dismissed = false;
     }
-
-    // -------------------------------------------------------------------------
-    // Cell mutation & reads (0-based coordinates and A1 addresses)
-    // -------------------------------------------------------------------------
 
     /// Writes a typed [`CellData`] value to `(sheet, row, col)` (0-based), replacing any formula
     /// previously bound to that cell.
@@ -1270,10 +1255,6 @@ impl Spreadsheet {
         self.get_style(sheet, parsed.row, parsed.col)
     }
 
-    // -------------------------------------------------------------------------
-    // Styling, 10-mode borders, merges, and structural operations
-    // -------------------------------------------------------------------------
-
     /// Applies `patch` across every cell in `rect` on worksheet `sheet`.
     pub fn set_range_style(
         &mut self,
@@ -1630,10 +1611,6 @@ impl Spreadsheet {
         Ok(())
     }
 
-    // -------------------------------------------------------------------------
-    // Auditing, diagnostics, save warnings, and escape hatches
-    // -------------------------------------------------------------------------
-
     /// Scans all worksheets and returns every cell currently holding an Excel error value.
     #[must_use]
     pub fn find_errors(&self) -> Vec<CellErrorLocation> {
@@ -1793,10 +1770,6 @@ impl Spreadsheet {
     pub const fn calc_graph(&self) -> &CalcGraph {
         &self.calc
     }
-
-    // -------------------------------------------------------------------------
-    // Internal helpers
-    // -------------------------------------------------------------------------
 
     fn require_sheet_id(&self, sheet: usize) -> Result<SheetId, SpreadsheetError> {
         self.wb

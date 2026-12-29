@@ -274,7 +274,7 @@ async fn handle_room_info(
         Err(denial) => return auth_denial_http_response(&denial),
     };
 
-    // HTTP `GET /info` is strictly side-effect-free (`#7`): never creates brand-new rooms on disk!
+    // HTTP `GET /info` is strictly side-effect-free and never creates brand-new rooms on disk.
     let room = match state.rooms.open_existing_room(&room_id).await {
         Ok(r) => r,
         Err(err) => return server_error_http_response(err),
@@ -321,7 +321,7 @@ async fn handle_room_export_xlsx(
         return auth_denial_http_response(&denial);
     }
 
-    // HTTP `GET /export.xlsx` is strictly side-effect-free (`#7`): never creates brand-new rooms!
+    // HTTP `GET /export.xlsx` is strictly side-effect-free and never creates brand-new rooms.
     let room = match state.rooms.open_existing_room(&room_id).await {
         Ok(r) => r,
         Err(err) => return server_error_http_response(err),
@@ -943,7 +943,7 @@ fn upgrade_rsws_websocket(
         return resp;
     }
 
-    // 2. Check per-IP brute-force lockout & validate any HTTP header/query credential FIRST (#6).
+    // Check per-IP brute-force lockout and validate any HTTP header/query credential before upgrade.
     let now_ms = unix_now_ms();
     let http_cred = extract_http_credential(request.headers(), query.credential());
     if let Err(denial) = state.auth.verify_room_access(
@@ -971,7 +971,7 @@ fn upgrade_rsws_websocket(
         );
     };
 
-    // 4. Enforce global connection & pre-auth handshake Semaphores (#6 DoS protection).
+    // Enforce global connection and pre-auth handshake Semaphores for DoS protection.
     let Ok(conn_permit) = Arc::clone(&state.ws_conn_semaphore).try_acquire_owned() else {
         return json_error_response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1124,9 +1124,7 @@ async fn run_rsws_connection<S: AsyncRead + AsyncWrite + Unpin>(
         max_frame_bytes: Some(max_frame_bytes),
     };
 
-    // =========================================================================
-    // Phase 1: Timed `CLIENT_HELLO` Handshake Sandbox (small pre-auth frame cap!)
-    // =========================================================================
+    // Timed `CLIENT_HELLO` handshake sandbox with strict pre-auth frame cap.
     let hello_wait = Duration::from_millis(rate_cfg.handshake_timeout_ms);
     let hello_frame = tokio::select! {
         biased;
@@ -1189,10 +1187,10 @@ async fn run_rsws_connection<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
 
-    // CRITICAL (#1): ALWAYS evaluate `verify_room_access` at `CLIENT_HELLO` time
-    // against `EndpointScope::RoomClientHello { room_id: &hello_frame.room_id }` and current
-    // `now_ms`, using `CLIENT_HELLO.auth_token_or_pin` if non-empty or falling back to the raw
-    // `http_upgrade_cred`. NEVER bypass target-room or expiration checks via a pre-verified grant!
+    // Always evaluate `verify_room_access` at `CLIENT_HELLO` time against
+    // `EndpointScope::RoomClientHello { room_id: &hello_frame.room_id }` and current `now_ms`,
+    // using `CLIENT_HELLO.auth_token_or_pin` if non-empty or falling back to `http_upgrade_cred`.
+    // Never bypass target-room or expiration checks via a pre-verified grant.
     let now_ms = unix_now_ms();
     let effective_cred = if hello_frame.auth_token_or_pin.trim().is_empty() {
         http_upgrade_cred.as_deref()
@@ -1237,8 +1235,8 @@ async fn run_rsws_connection<S: AsyncRead + AsyncWrite + Unpin>(
         return;
     }
 
-    // Open or join target room (`#7`: `ReadOnly` viewers can join existing rooms on RAM/disk,
-    // NEVER auto-create empty rooms). Retry once if the room handle raced with idle eviction.
+    // Open or join target room (`ReadOnly` viewers can join existing rooms on RAM/disk,
+    // never auto-create empty rooms). Retry once if the room handle raced with idle eviction.
     let mut join_result: Option<(RoomHandle, JoinedPeerSession)> = None;
     for _attempt in 0..2 {
         let open_res = if verified_access.role.can_write() {
@@ -1349,9 +1347,7 @@ async fn run_rsws_connection<S: AsyncRead + AsyncWrite + Unpin>(
         return;
     }
 
-    // =========================================================================
-    // Phase 2: Authenticated Bi-Directional `RSWS v1` Event Loop
-    // =========================================================================
+    // Authenticated bi-directional `RSWS v1` event loop.
     let mut op_bucket = TokenBucket::new(rate_cfg.op_delta_per_sec, rate_cfg.op_delta_burst);
     let presence_min_gap = Duration::from_millis(rate_cfg.presence_min_interval_ms);
     let mut last_presence_accepted: Option<Instant> = None;
@@ -1521,9 +1517,9 @@ async fn run_rsws_connection<S: AsyncRead + AsyncWrite + Unpin>(
                             }
                             RswsFrame::PresenceUpdate(presence_frame) => {
                                 if presence_frame.leaving {
-                                    // Graceful client departure (`#8`): broadcast `leaving = true`,
+                                    // Graceful client departure: broadcast `leaving = true`,
                                     // send normal WebSocket Close (1000), and exit loop immediately
-                                    // so `outbound_rx.recv() == None` is NEVER mistaken for `3002 SERVER_BUSY`!
+                                    // so `outbound_rx.recv() == None` is never mistaken for `3002 SERVER_BUSY`.
                                     room.handle_presence_update(peer_id, presence_frame).await;
                                     let _ = send_close_frame(&mut socket, 1000, "Peer left room").await;
                                     break;

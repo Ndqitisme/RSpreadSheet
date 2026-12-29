@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 
 use rspreadsheet_locale::{
     NumberCulture, builtin_num_fmt_code, format_excel_text, format_excel_value,
+    has_significant_leading_zero,
 };
 use rspreadsheet_model::{
     BorderEdge, BorderStyle, CellExtra, CellStyle, CellValue, CellView, HorizontalAlign,
@@ -84,11 +85,6 @@ fn push_html_escaped(out: &mut String, text: &str) {
             c => out.push(c),
         }
     }
-}
-
-fn has_significant_leading_zero(text: &str) -> bool {
-    let t = text.trim();
-    t.len() >= 2 && t.starts_with('0') && t.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn push_border_css(out: &mut String, side: &str, edge: BorderEdge) {

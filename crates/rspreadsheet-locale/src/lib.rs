@@ -9,7 +9,9 @@ pub mod date;
 pub mod math;
 pub mod ssf;
 
-pub use culture::{CellFormatKind, LocaleId, NumberCulture, try_read_strict};
+pub use culture::{
+    CellFormatKind, LocaleId, NumberCulture, has_significant_leading_zero, try_read_strict,
+};
 pub use date::{
     gregorian_days_in_month, is_gregorian_leap_year, parse_date_input, serial_to_ymdhms,
     ymd_to_serial, ymdhms_to_serial,

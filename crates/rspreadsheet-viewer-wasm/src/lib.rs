@@ -36,7 +36,7 @@ use crate::clipboard::{cell_display_text, serialize_range_json};
 pub use crate::error::{MAX_VIEWER_INPUT_BYTES, ViewerError};
 use crate::json::{push_css_hex, push_json_f64, push_json_str};
 
-const MIN_VIEWPORT_GRID_ROWS: u32 = 100;
+const MIN_VIEWPORT_GRID_ROWS: u32 = 1_000;
 const MIN_VIEWPORT_GRID_COLS: u32 = 26;
 const DEFAULT_FONT_SIZE_PT: f32 = 11.0;
 const MAX_FIND_MATCHES: usize = 50_000;
@@ -552,6 +552,29 @@ impl ViewerEngine {
         out[2] = frozen_r as f64;
         out[3] = scroll_r as f64;
         out
+    }
+
+    /// Expands virtual scrollable grid dimensions on `sheet` to at least `(rows, cols)` (clamped to
+    /// `EXCEL_MAX_ROWS` × `EXCEL_MAX_COLS`) for elastic Google-Sheets-like viewport scrolling.
+    pub fn ensure_grid(&mut self, sheet: u32, rows: u32, cols: u32) -> bool {
+        let idx = sheet as usize;
+        let Some(store) = self.wb.sheets.get_mut(idx) else {
+            return false;
+        };
+        let cur_r = store.rows.len();
+        let cur_c = store.cols.len();
+        let next_r = cur_r.max(rows.min(EXCEL_MAX_ROWS));
+        let next_c = cur_c.max(cols.min(EXCEL_MAX_COLS));
+        if next_r == cur_r && next_c == cur_c {
+            return false;
+        }
+        if store.ensure_grid_size(next_r, next_c).is_err() {
+            return false;
+        }
+        if let Some(sp) = self.spatials.get_mut(idx) {
+            *sp = ViewportSpatialIndex::from_sheet(store);
+        }
+        true
     }
 
     /// Returns layout metrics and view flags for `sheet` as a JSON object.

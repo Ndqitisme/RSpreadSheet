@@ -380,6 +380,7 @@ name = "rspreadsheet-xlsx"
 version = "0.1.0"
 dependencies = [
  "crc32fast",
+ "flate2",
  "memchr",
  "miniz_oxide",
  "quick-xml 0.43.0",

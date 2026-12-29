@@ -20,14 +20,21 @@ use crate::error::CollabError;
 use crate::frackey::{FracKey, REBALANCE_TARGET_LEN, rebalance_around_index};
 use crate::hlc::{Hlc, HlcClock};
 use crate::oplog::{
-    CellContent, CrdtOp, CrdtValue, FreezePanes, OpId, OpPayload, StateVector, decode_rsop_delta,
-    encode_rsop_delta, encode_rsop_deltas,
+    BorrowedCrdtValue, CellContent, CrdtOp, CrdtValue, FreezePanes, OpId, OpPayload,
+    RsopStreamWriter, StateVector, decode_rsop_delta, encode_axis_metric,
+    encode_borrowed_cell_content, encode_cell_style, encode_coord, encode_frackey, encode_freeze,
+    encode_hlc, encode_merged_region, encode_op_header, encode_op_id, encode_opt_cell_style,
+    encode_opt_comment, encode_visibility,
 };
 use crate::records::{
-    Record, RecordKey, Records, UsedAxes, anchor_record, project_rules, retarget_record_sheet,
+    Record, RecordKey, Records, UsedAxes, anchor_record, encode_opt_record, encode_record_key,
+    project_rules, retarget_record_sheet,
 };
 use crate::rsws::{RswsPeerPresence, StableCellCoord, StableCellRange};
-use crate::snapshot::{CompactedState, decode_compacted_state, encode_compacted_state};
+use crate::snapshot::{
+    CompactedState, decode_compacted_state, encode_compacted_state_streaming,
+    encode_opt_auto_filter,
+};
 use crate::undo::{PeerUndoManager, Relinks, UndoTarget, UndoTransition};
 
 /// Reserved origin peer ID (`0`) used for deterministic initial workbook bootstrapping.
@@ -975,8 +982,31 @@ impl CellPools {
         id
     }
 
+    /// Interns a pre-allocated `Arc<str>` (e.g. from `Workbook::strings.get_arc(sid)`) without
+    /// duplicating the underlying UTF-8 heap allocation.
+    fn intern_arc_str(&mut self, arc: Arc<str>) -> u32 {
+        if let Some(&id) = self.string_to_id.get(&*arc) {
+            return id;
+        }
+        let id = self.strings.len() as u32;
+        self.strings.push(Arc::clone(&arc));
+        self.string_to_id.insert(arc, id);
+        id
+    }
+
     fn str_of(&self, id: u32) -> &str {
         self.strings.get(id as usize).map_or("", Arc::as_ref)
+    }
+
+    #[inline]
+    fn borrow_value(&self, val: CompactValue) -> BorrowedCrdtValue<'_> {
+        match val {
+            CompactValue::Empty => BorrowedCrdtValue::Empty,
+            CompactValue::NumberBits(b) => BorrowedCrdtValue::NumberBits(b),
+            CompactValue::Bool(b) => BorrowedCrdtValue::Bool(b),
+            CompactValue::Text(id) => BorrowedCrdtValue::Text(self.str_of(id)),
+            CompactValue::Error(e) => BorrowedCrdtValue::Error(e),
+        }
     }
 
     fn intern_value(&mut self, val: &CrdtValue) -> CompactValue {
@@ -1320,6 +1350,7 @@ impl CompactCellReg {
         }
     }
 
+    #[cfg(test)]
     fn to_cell_register(&self, pools: &CellPools) -> CellRegister {
         CellRegister {
             content: LwwReg {
@@ -1522,6 +1553,7 @@ impl CrdtCoreState {
         core
     }
 
+    #[cfg(test)]
     fn to_compacted(&self, max_hlc: Hlc, state_vector: StateVector) -> CompactedState {
         let mut cells = BTreeMap::new();
         for (&(sheet, row), row_vec) in &self.cells {
@@ -3181,7 +3213,7 @@ impl CollabReplica {
                             let pool_id = match str_id_map[sidx] {
                                 Some(id) => id,
                                 None => {
-                                    let id = core.pools.intern_str(wb.strings.get(sid));
+                                    let id = core.pools.intern_arc_str(wb.strings.get_arc(sid));
                                     str_id_map[sidx] = Some(id);
                                     id
                                 }
@@ -4813,7 +4845,17 @@ impl CollabReplica {
     /// alongside a causal compaction watermark so the receiver's [`StateVector`] never retains
     /// permanent `out_of_order` gaps for garbage-collected superseded operations.
     pub fn export_delta_since(&self, remote_state_vector: &[u8]) -> Result<Vec<u8>, CollabError> {
-        Ok(encode_rsop_delta(&self.ops_since(remote_state_vector, None)?))
+        let est_cells: usize = self.state.cells.values().map(Vec::len).sum();
+        let mut writer = RsopStreamWriter::new_single(
+            64 + self.oplog.len().saturating_mul(24)
+                + if remote_state_vector.is_empty() {
+                    est_cells.saturating_mul(28)
+                } else {
+                    0
+                },
+        );
+        self.stream_ops_since(remote_state_vector, None, false, &mut writer)?;
+        Ok(writer.finish_single())
     }
 
     /// Exports the same operations as [`Self::export_delta_since`] in deltas of up to `max_bytes`,
@@ -4826,10 +4868,14 @@ impl CollabReplica {
     ) -> Result<Vec<Vec<u8>>, CollabError> {
         // Reserve comfortable headroom for RSOP/op/path/mime framing so every chunk stays <= max_bytes.
         let chunk_payload_limit = max_bytes.saturating_sub(4096).max(512);
-        Ok(encode_rsop_deltas(
-            &self.ops_since(remote_state_vector, Some(chunk_payload_limit))?,
-            max_bytes,
-        ))
+        let mut writer = RsopStreamWriter::new_chunked(max_bytes);
+        self.stream_ops_since(
+            remote_state_vector,
+            Some(chunk_payload_limit),
+            false,
+            &mut writer,
+        )?;
+        Ok(writer.finish_chunked())
     }
 
     /// Like [`Self::export_deltas_since`], omitting preserved `.xlsx` attachment parts, media, and
@@ -4840,46 +4886,21 @@ impl CollabReplica {
         remote_state_vector: &[u8],
         max_bytes: usize,
     ) -> Result<Vec<Vec<u8>>, CollabError> {
-        use crate::oplog::BaselineSyncChunk;
-        let mut ops = self.ops_since(remote_state_vector, None)?;
-        ops.retain_mut(|op| match &mut op.payload {
-            OpPayload::WorkbookBaselineSync(chunk) => match &mut **chunk {
-                BaselineSyncChunk::WorkbookCore {
-                    workbook_ext_lst,
-                    preserved_content_types,
-                    preserved_workbook_rels,
-                    ..
-                } => {
-                    *workbook_ext_lst = None;
-                    preserved_content_types.clear();
-                    preserved_workbook_rels.clear();
-                    true
-                }
-                BaselineSyncChunk::SheetBaseline { baseline, .. } => {
-                    // Drawings reference stripped `MediaEntry` assets and `raw_ext_lst` may hold
-                    // external part references, so clear only those while keeping `tables`,
-                    // `page_setup`, `default_row_px`, `default_col_px`, and `extras`.
-                    baseline.drawings.clear();
-                    baseline.raw_ext_lst = None;
-                    true
-                }
-                BaselineSyncChunk::RawZipEntry { .. }
-                | BaselineSyncChunk::RawZipEntryChunk { .. }
-                | BaselineSyncChunk::MediaEntry(_)
-                | BaselineSyncChunk::MediaEntryChunk { .. } => false,
-            },
-            _ => true,
-        });
-        Ok(encode_rsop_deltas(&ops, max_bytes))
+        let mut writer = RsopStreamWriter::new_chunked(max_bytes);
+        self.stream_ops_since(remote_state_vector, None, true, &mut writer)?;
+        Ok(writer.finish_chunked())
     }
 
-    fn ops_since(
+    fn stream_ops_since(
         &self,
         remote_state_vector: &[u8],
         chunk_payload_limit: Option<usize>,
-    ) -> Result<Vec<CrdtOp>, CollabError> {
+        strip_attachments: bool,
+        writer: &mut RsopStreamWriter,
+    ) -> Result<(), CollabError> {
+        use crate::oplog::BaselineSyncChunk;
+
         let remote_sv = StateVector::decode(remote_state_vector)?;
-        let mut out_ops = Vec::new();
 
         let needs_baseline_sync = remote_sv.is_empty()
             || match self.compacted_base {
@@ -4894,44 +4915,70 @@ impl CollabReplica {
                 Some(ref base) => &base.core,
                 None => &self.state,
             };
-            out_ops.extend(baseline_src.synthesize_baseline_sync_ops(chunk_payload_limit));
+            for mut op in baseline_src.synthesize_baseline_sync_ops(chunk_payload_limit) {
+                if strip_attachments {
+                    if let OpPayload::WorkbookBaselineSync(ref mut chunk) = op.payload {
+                        match &mut **chunk {
+                            BaselineSyncChunk::WorkbookCore {
+                                workbook_ext_lst,
+                                preserved_content_types,
+                                preserved_workbook_rels,
+                                ..
+                            } => {
+                                *workbook_ext_lst = None;
+                                preserved_content_types.clear();
+                                preserved_workbook_rels.clear();
+                            }
+                            BaselineSyncChunk::SheetBaseline { baseline, .. } => {
+                                baseline.drawings.clear();
+                                baseline.raw_ext_lst = None;
+                            }
+                            BaselineSyncChunk::RawZipEntry { .. }
+                            | BaselineSyncChunk::RawZipEntryChunk { .. }
+                            | BaselineSyncChunk::MediaEntry(_)
+                            | BaselineSyncChunk::MediaEntryChunk { .. } => continue,
+                        }
+                    }
+                }
+                writer.emit_op(&op);
+            }
         }
 
         if let Some(ref base) = self.compacted_base {
             if !remote_sv.covers(&base.state_vector) {
-                for op in synthesize_ops_from_core(&base.core, false) {
-                    if !remote_sv.has_seen(op.id) {
-                        out_ops.push(op);
-                    }
-                }
+                stream_core_ops_into(&base.core, false, &remote_sv, None, writer);
             }
         } else if !self.bootstrap_watermark.is_empty()
             && !remote_sv.covers(&self.bootstrap_watermark)
         {
-            for op in self.reconstruct_bootstrap_ops() {
+            for op in self.bootstrap_overwritten.values() {
                 if !remote_sv.has_seen(op.id) {
-                    out_ops.push(op);
+                    writer.emit_op(op);
                 }
             }
+            stream_core_ops_into(
+                &self.state,
+                true,
+                &remote_sv,
+                Some(&self.bootstrap_overwritten),
+                writer,
+            );
         }
 
         for op in &self.oplog {
             if !remote_sv.has_seen(op.id) {
-                out_ops.push(op.clone());
+                writer.emit_op(op);
             }
         }
 
         if !self.compacted_watermark.is_empty() && !remote_sv.covers(&self.compacted_watermark) {
-            out_ops.push(CrdtOp {
-                id: OpId::new(BOOTSTRAP_PEER_ID, 1),
-                hlc: Hlc::ZERO,
-                payload: OpPayload::CompactedWatermark {
-                    state_vector: self.compacted_watermark.clone(),
-                },
+            writer.emit_with(|w| {
+                encode_op_header(w, OpId::new(BOOTSTRAP_PEER_ID, 1), Hlc::ZERO, 0x7F);
+                self.compacted_watermark.encode_body(w);
             });
         }
 
-        Ok(out_ops)
+        Ok(())
     }
 
     fn reconstruct_bootstrap_ops(&self) -> Vec<CrdtOp> {
@@ -5231,10 +5278,37 @@ impl CollabReplica {
     }
 
     /// Exports a compacted binary snapshot (`RSSN v2`) of the current winning CRDT state
-    /// without historical op-log overhead.
+    /// without historical op-log overhead or intermediate `CompactedState::cells` cloning.
     pub fn export_compacted_snapshot(&self, _wb: &Workbook) -> Vec<u8> {
-        let snap = self.build_compacted_state();
-        encode_compacted_state(&snap)
+        let max_hlc = self.compute_max_hlc();
+        let cell_count: usize = self.state.cells.values().map(Vec::len).sum();
+        encode_compacted_state_streaming(
+            max_hlc,
+            &self.state_vector,
+            &self.state.wb_baseline,
+            &self.state.default_style,
+            &self.state.sheets,
+            &self.state.records,
+            cell_count,
+            |w| {
+                for (&(sheet, row), row_vec) in &self.state.cells {
+                    for &(col, ref reg) in row_vec {
+                        encode_coord(w, CellCoord::new(sheet, row, col));
+                        encode_hlc(w, reg.content_hlc());
+                        encode_op_id(w, reg.content_op());
+                        encode_borrowed_cell_content(
+                            w,
+                            self.state.pools.borrow_value(reg.content_value()),
+                            reg.content_formula().map(|id| self.state.pools.str_of(id)),
+                            reg.content_is_cse_array(),
+                        );
+                        encode_hlc(w, reg.style_hlc());
+                        encode_op_id(w, reg.style_op());
+                        encode_cell_style(w, self.state.pools.style_of(reg.style_id()));
+                    }
+                }
+            },
+        )
     }
 
     /// Loads a compacted binary snapshot (`RSSN v2`) into this replica and synchronizes `wb`,
@@ -5379,6 +5453,7 @@ impl CollabReplica {
         max_hlc
     }
 
+    #[cfg(test)]
     fn build_compacted_state(&self) -> CompactedState {
         let max_hlc = self.compute_max_hlc();
         self.state.to_compacted(max_hlc, self.state_vector.clone())
@@ -7599,6 +7674,310 @@ fn plan_safe_axis_rebalance<Id: Copy>(
     rebalance_around_index(&keys, bad_idx, REBALANCE_TARGET_LEN)
 }
 
+/// Stream-encodes operations directly from [`CrdtCoreState`] into an [`RsopStreamWriter`]
+/// without allocating intermediate `BTreeMap<OpId, CrdtOp>`, `Vec<CrdtOp>`, or cloning cell
+/// `String`s / `CellStyle`s — avoiding multi-gigabyte OOM on 2M+ cell workbooks.
+fn stream_core_ops_into(
+    base: &CrdtCoreState,
+    only_bootstrap: bool,
+    remote_sv: &StateVector,
+    skip_ids: Option<&BTreeMap<OpId, CrdtOp>>,
+    writer: &mut RsopStreamWriter,
+) {
+    let keep = |id: OpId, hlc: Hlc| -> bool {
+        id.seq > 0
+            && (!only_bootstrap || (hlc == Hlc::BOOTSTRAP && id.peer_id == BOOTSTRAP_PEER_ID))
+            && !remote_sv.has_seen(id)
+            && !skip_ids.is_some_and(|m| m.contains_key(&id))
+    };
+
+    for sc in base.sheets.values() {
+        let (created, created_hlc) = sc.created_by();
+        if keep(created, created_hlc) {
+            writer.emit_with(|w| {
+                encode_op_header(w, created, created_hlc, 0x01);
+                w.write_u16_le(sc.id.0);
+                w.write_str(&sc.name.value);
+                encode_frackey(w, &sc.pos.value);
+                encode_visibility(w, sc.visible.value);
+                w.write_opt_u32_le(sc.tab_color_argb.value);
+            });
+        }
+        if keep(sc.pos.origin_op, sc.pos.hlc) && sc.pos.origin_op != created {
+            writer.emit_with(|w| {
+                encode_op_header(w, sc.pos.origin_op, sc.pos.hlc, 0x04);
+                w.write_u16_le(sc.id.0);
+                encode_frackey(w, &sc.pos.value);
+            });
+        }
+        if keep(sc.name.origin_op, sc.name.hlc) && sc.name.origin_op != created {
+            writer.emit_with(|w| {
+                encode_op_header(w, sc.name.origin_op, sc.name.hlc, 0x03);
+                w.write_u16_le(sc.id.0);
+                w.write_str(&sc.name.value);
+            });
+        }
+        if keep(sc.alive.origin_op, sc.alive.hlc) && sc.alive.origin_op != created {
+            writer.emit_with(|w| {
+                encode_op_header(w, sc.alive.origin_op, sc.alive.hlc, 0x02);
+                w.write_u16_le(sc.id.0);
+                w.write_bool(sc.alive.value);
+            });
+        }
+        if keep(sc.visible.origin_op, sc.visible.hlc) && sc.visible.origin_op != created {
+            writer.emit_with(|w| {
+                encode_op_header(w, sc.visible.origin_op, sc.visible.hlc, 0x07);
+                w.write_u16_le(sc.id.0);
+                encode_visibility(w, sc.visible.value);
+            });
+        }
+        if keep(sc.tab_color_argb.origin_op, sc.tab_color_argb.hlc)
+            && sc.tab_color_argb.origin_op != created
+        {
+            writer.emit_with(|w| {
+                encode_op_header(w, sc.tab_color_argb.origin_op, sc.tab_color_argb.hlc, 0x08);
+                w.write_u16_le(sc.id.0);
+                w.write_opt_u32_le(sc.tab_color_argb.value);
+            });
+        }
+
+        for re in sc.rows.values() {
+            let shared_upsert = if re.alive.value
+                && re.alive.origin_op.seq > 0
+                && (re.alive.origin_op == re.pos.origin_op
+                    || re.alive.origin_op == re.metric.origin_op)
+            {
+                Some((re.alive.origin_op, re.alive.hlc))
+            } else if re.pos.origin_op.seq > 0 && re.pos.origin_op == re.metric.origin_op {
+                Some((re.pos.origin_op, re.pos.hlc))
+            } else {
+                None
+            };
+
+            if let Some((uid, uhlc)) = shared_upsert {
+                if keep(uid, uhlc) {
+                    writer.emit_with(|w| {
+                        encode_op_header(w, uid, uhlc, 0x10);
+                        w.write_u16_le(sc.id.0);
+                        w.write_u64_le(re.id.0);
+                        encode_frackey(w, &re.pos.value);
+                        encode_axis_metric(w, re.metric.value);
+                    });
+                }
+                if keep(re.pos.origin_op, re.pos.hlc) && re.pos.origin_op != uid {
+                    writer.emit_with(|w| {
+                        encode_op_header(w, re.pos.origin_op, re.pos.hlc, 0x12);
+                        w.write_u16_le(sc.id.0);
+                        w.write_u64_le(re.id.0);
+                        encode_frackey(w, &re.pos.value);
+                    });
+                }
+                if keep(re.metric.origin_op, re.metric.hlc) && re.metric.origin_op != uid {
+                    writer.emit_with(|w| {
+                        encode_op_header(w, re.metric.origin_op, re.metric.hlc, 0x13);
+                        w.write_u16_le(sc.id.0);
+                        w.write_u64_le(re.id.0);
+                        encode_axis_metric(w, re.metric.value);
+                    });
+                }
+                if keep(re.alive.origin_op, re.alive.hlc) && re.alive.origin_op != uid {
+                    writer.emit_with(|w| {
+                        encode_op_header(w, re.alive.origin_op, re.alive.hlc, 0x11);
+                        w.write_u16_le(sc.id.0);
+                        w.write_u64_le(re.id.0);
+                        w.write_bool(re.alive.value);
+                    });
+                }
+            } else {
+                if keep(re.pos.origin_op, re.pos.hlc) {
+                    writer.emit_with(|w| {
+                        encode_op_header(w, re.pos.origin_op, re.pos.hlc, 0x12);
+                        w.write_u16_le(sc.id.0);
+                        w.write_u64_le(re.id.0);
+                        encode_frackey(w, &re.pos.value);
+                    });
+                }
+                if keep(re.metric.origin_op, re.metric.hlc) {
+                    writer.emit_with(|w| {
+                        encode_op_header(w, re.metric.origin_op, re.metric.hlc, 0x13);
+                        w.write_u16_le(sc.id.0);
+                        w.write_u64_le(re.id.0);
+                        encode_axis_metric(w, re.metric.value);
+                    });
+                }
+                if keep(re.alive.origin_op, re.alive.hlc) {
+                    writer.emit_with(|w| {
+                        encode_op_header(w, re.alive.origin_op, re.alive.hlc, 0x11);
+                        w.write_u16_le(sc.id.0);
+                        w.write_u64_le(re.id.0);
+                        w.write_bool(re.alive.value);
+                    });
+                }
+            }
+        }
+
+        for ce in sc.cols.values() {
+            let shared_upsert = if ce.alive.value
+                && ce.alive.origin_op.seq > 0
+                && (ce.alive.origin_op == ce.pos.origin_op
+                    || ce.alive.origin_op == ce.metric.origin_op)
+            {
+                Some((ce.alive.origin_op, ce.alive.hlc))
+            } else if ce.pos.origin_op.seq > 0 && ce.pos.origin_op == ce.metric.origin_op {
+                Some((ce.pos.origin_op, ce.pos.hlc))
+            } else {
+                None
+            };
+
+            if let Some((uid, uhlc)) = shared_upsert {
+                if keep(uid, uhlc) {
+                    writer.emit_with(|w| {
+                        encode_op_header(w, uid, uhlc, 0x20);
+                        w.write_u16_le(sc.id.0);
+                        w.write_u64_le(ce.id.0);
+                        encode_frackey(w, &ce.pos.value);
+                        encode_axis_metric(w, ce.metric.value);
+                    });
+                }
+                if keep(ce.pos.origin_op, ce.pos.hlc) && ce.pos.origin_op != uid {
+                    writer.emit_with(|w| {
+                        encode_op_header(w, ce.pos.origin_op, ce.pos.hlc, 0x22);
+                        w.write_u16_le(sc.id.0);
+                        w.write_u64_le(ce.id.0);
+                        encode_frackey(w, &ce.pos.value);
+                    });
+                }
+                if keep(ce.metric.origin_op, ce.metric.hlc) && ce.metric.origin_op != uid {
+                    writer.emit_with(|w| {
+                        encode_op_header(w, ce.metric.origin_op, ce.metric.hlc, 0x23);
+                        w.write_u16_le(sc.id.0);
+                        w.write_u64_le(ce.id.0);
+                        encode_axis_metric(w, ce.metric.value);
+                    });
+                }
+                if keep(ce.alive.origin_op, ce.alive.hlc) && ce.alive.origin_op != uid {
+                    writer.emit_with(|w| {
+                        encode_op_header(w, ce.alive.origin_op, ce.alive.hlc, 0x21);
+                        w.write_u16_le(sc.id.0);
+                        w.write_u64_le(ce.id.0);
+                        w.write_bool(ce.alive.value);
+                    });
+                }
+            } else {
+                if keep(ce.pos.origin_op, ce.pos.hlc) {
+                    writer.emit_with(|w| {
+                        encode_op_header(w, ce.pos.origin_op, ce.pos.hlc, 0x22);
+                        w.write_u16_le(sc.id.0);
+                        w.write_u64_le(ce.id.0);
+                        encode_frackey(w, &ce.pos.value);
+                    });
+                }
+                if keep(ce.metric.origin_op, ce.metric.hlc) {
+                    writer.emit_with(|w| {
+                        encode_op_header(w, ce.metric.origin_op, ce.metric.hlc, 0x23);
+                        w.write_u16_le(sc.id.0);
+                        w.write_u64_le(ce.id.0);
+                        encode_axis_metric(w, ce.metric.value);
+                    });
+                }
+                if keep(ce.alive.origin_op, ce.alive.hlc) {
+                    writer.emit_with(|w| {
+                        encode_op_header(w, ce.alive.origin_op, ce.alive.hlc, 0x21);
+                        w.write_u16_le(sc.id.0);
+                        w.write_u64_le(ce.id.0);
+                        w.write_bool(ce.alive.value);
+                    });
+                }
+            }
+        }
+
+        if keep(sc.freeze.origin_op, sc.freeze.hlc) {
+            writer.emit_with(|w| {
+                encode_op_header(w, sc.freeze.origin_op, sc.freeze.hlc, 0x05);
+                w.write_u16_le(sc.id.0);
+                encode_freeze(w, sc.freeze.value);
+            });
+        }
+        if keep(sc.auto_filter.origin_op, sc.auto_filter.hlc) {
+            writer.emit_with(|w| {
+                encode_op_header(w, sc.auto_filter.origin_op, sc.auto_filter.hlc, 0x06);
+                w.write_u16_le(sc.id.0);
+                encode_opt_auto_filter(w, sc.auto_filter.value.as_ref());
+            });
+        }
+        for (&(row, col), reg) in &sc.comments {
+            if keep(reg.origin_op, reg.hlc) {
+                writer.emit_with(|w| {
+                    encode_op_header(w, reg.origin_op, reg.hlc, 0x32);
+                    encode_coord(w, CellCoord::new(sc.id, row, col));
+                    encode_opt_comment(w, reg.value.as_ref());
+                });
+            }
+        }
+        for (&mkey, reg) in &sc.merges {
+            if keep(reg.origin_op, reg.hlc) {
+                writer.emit_with(|w| {
+                    encode_op_header(w, reg.origin_op, reg.hlc, 0x40);
+                    w.write_u16_le(sc.id.0);
+                    encode_merged_region(w, MergedRegion::from(mkey));
+                    w.write_bool(reg.value);
+                });
+            }
+        }
+    }
+
+    for (&(sheet, row), row_vec) in &base.cells {
+        for &(col, ref reg) in row_vec {
+            let coord = CellCoord::new(sheet, row, col);
+            let c_op = reg.content_op();
+            let c_hlc = reg.content_hlc();
+            if keep(c_op, c_hlc) {
+                writer.emit_with(|w| {
+                    encode_op_header(w, c_op, c_hlc, 0x30);
+                    encode_coord(w, coord);
+                    encode_borrowed_cell_content(
+                        w,
+                        base.pools.borrow_value(reg.content_value()),
+                        reg.content_formula().map(|id| base.pools.str_of(id)),
+                        reg.content_is_cse_array(),
+                    );
+                });
+            }
+            let s_op = reg.style_op();
+            let s_hlc = reg.style_hlc();
+            if keep(s_op, s_hlc) {
+                writer.emit_with(|w| {
+                    encode_op_header(w, s_op, s_hlc, 0x31);
+                    encode_coord(w, coord);
+                    encode_cell_style(w, base.pools.style_of(reg.style_id()));
+                });
+            }
+        }
+    }
+
+    for (key, reg) in &base.records {
+        if keep(reg.origin_op, reg.hlc) {
+            writer.emit_with(|w| {
+                encode_op_header(w, reg.origin_op, reg.hlc, 0x50);
+                encode_record_key(w, key);
+                encode_opt_record(w, reg.value.as_ref());
+            });
+        }
+    }
+
+    if keep(base.default_style.origin_op, base.default_style.hlc) {
+        writer.emit_with(|w| {
+            encode_op_header(
+                w,
+                base.default_style.origin_op,
+                base.default_style.hlc,
+                0x09,
+            );
+            encode_opt_cell_style(w, base.default_style.value.as_ref());
+        });
+    }
+}
+
 /// Synthesizes strictly unique-`OpId` [`CrdtOp`]s from a [`CrdtCoreState`] so even a brand-new
 /// peer connecting via `RSOP` delta sync after compaction or bootstrap converges 100%.
 ///
@@ -8222,5 +8601,109 @@ mod tests {
         );
         let mat_a1 = rep_a1.state.materialize_workbook();
         assert!(mat_a1.styles.len() <= StyleTable::MAX_CAPACITY);
+    }
+
+    #[test]
+    fn bootstrap_shares_arc_str_and_streaming_export_matches_snapshot_and_deltas() {
+        use crate::snapshot::encode_compacted_state;
+
+        let mut wb = Workbook::empty();
+        let bold = wb.styles.intern(CellStyle {
+            bold: true,
+            bg_argb: Some(0xFFDD_EEFF),
+            ..CellStyle::default()
+        });
+        let s1 = wb.strings.intern("Công ty cổ phần ABC");
+        let s2 = wb.strings.intern("Sản phẩm 001");
+        let mut sheet = SheetStore::with_dimensions(SheetId(0), "Trang 1", 64, 8);
+        for r in 0..64u32 {
+            let rid = sheet.rows.id_at(r).unwrap();
+            let mut row_cells = vec![
+                (0, CellValue::Text(s1), None, bold),
+                (1, CellValue::Text(s2), None, StyleId::DEFAULT),
+                (2, CellValue::Number(f64::from(r) * 1.5), None, bold),
+                (3, CellValue::Bool(r % 2 == 0), None, StyleId::DEFAULT),
+            ];
+            sheet.try_bulk_load_row_cells(rid, &mut row_cells).unwrap();
+        }
+        wb.push_sheet(sheet).unwrap();
+
+        let mut rep_a = CollabReplica::new(1);
+        rep_a.bootstrap_from_workbook(&wb, 1_700_000_000_000);
+
+        // 1. Verify Arc<str> pointer sharing between Workbook::strings and CollabReplica pools.
+        let wb_arc = wb.strings.get_arc(s1);
+        let pool_id = *rep_a.state.pools.string_to_id.get(&*wb_arc).unwrap();
+        assert!(Arc::ptr_eq(&wb_arc, &rep_a.state.pools.strings[pool_id as usize]));
+
+        // 2. Post-bootstrap edit (triggers bootstrap_overwritten) + streaming snapshot bit-for-bit parity.
+        let r0 = wb.sheets[0].rows.id_at(0).unwrap();
+        let c0 = wb.sheets[0].cols.id_at(0).unwrap();
+        let _ = rep_a.apply_local_mutation(
+            &mut wb,
+            LocalMutation::SetCellContent {
+                sheet: SheetId(0),
+                row: r0,
+                col: c0,
+                content: CellContent {
+                    value: CrdtValue::Text("Đã cập nhật".to_string()),
+                    formula: None,
+                    is_cse_array: false,
+                },
+            },
+            1_700_000_001_000,
+        );
+
+        let streamed_snap = rep_a.export_compacted_snapshot(&wb);
+        let legacy_snap = encode_compacted_state(&rep_a.build_compacted_state());
+        assert_eq!(streamed_snap, legacy_snap);
+
+        // 3. Streaming single delta + chunked deltas + without-attachments convergence.
+        let delta_all = rep_a.export_delta_since(&[]).unwrap();
+        let mut wb_b = Workbook::empty();
+        let mut rep_b = CollabReplica::new(2);
+        rep_b
+            .import_remote_delta(&mut wb_b, &delta_all, 1_700_000_002_000)
+            .unwrap();
+        let text_at = |book: &Workbook, r: u32, c: u32| match book.sheets[0].get_value_at(r, c) {
+            CellValue::Text(sid) => book.strings.get(sid).to_owned(),
+            other => panic!("expected Text, got {other:?}"),
+        };
+        assert_eq!(text_at(&wb_b, 0, 0), "Đã cập nhật");
+        assert_eq!(text_at(&wb_b, 1, 0), "Công ty cổ phần ABC");
+        assert_eq!(wb_b.sheets[0].get_value_at(63, 2), CellValue::Number(63.0 * 1.5));
+
+        let chunks = rep_a.export_deltas_since(&[], 4096).unwrap();
+        assert!(chunks.len() >= 2);
+        let mut wb_c = Workbook::empty();
+        let mut rep_c = CollabReplica::new(3);
+        for chunk in &chunks {
+            assert!(chunk.len() <= 4096);
+            rep_c
+                .import_remote_delta(&mut wb_c, chunk, 1_700_000_003_000)
+                .unwrap();
+        }
+        assert_eq!(
+            rep_c.state.materialize_workbook(),
+            rep_b.state.materialize_workbook()
+        );
+        let dec_b = decode_compacted_state(&rep_b.export_compacted_snapshot(&wb_b)).unwrap();
+        let dec_c = decode_compacted_state(&rep_c.export_compacted_snapshot(&wb_c)).unwrap();
+        assert_eq!(dec_c.state_vector, dec_b.state_vector);
+        assert_eq!(dec_c.cells, dec_b.cells);
+        assert_eq!(dec_c.sheets, dec_b.sheets);
+
+        // 4. Compacted-base streaming delta convergence.
+        rep_a.compact_oplog();
+        let delta_compacted = rep_a.export_delta_since(&[]).unwrap();
+        let mut wb_d = Workbook::empty();
+        let mut rep_d = CollabReplica::new(4);
+        rep_d
+            .import_remote_delta(&mut wb_d, &delta_compacted, 1_700_000_004_000)
+            .unwrap();
+        assert_eq!(
+            rep_d.state.materialize_workbook(),
+            rep_b.state.materialize_workbook()
+        );
     }
 }

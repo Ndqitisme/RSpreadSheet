@@ -73,42 +73,71 @@ impl Default for CompactedState {
 
 /// Encodes a [`CompactedState`] into `RSSN v2` binary format.
 pub fn encode_compacted_state(snap: &CompactedState) -> Vec<u8> {
-    let mut w = VarWriter::with_capacity(64 + snap.cells.len() * 32);
+    encode_compacted_state_streaming(
+        snap.max_hlc,
+        &snap.state_vector,
+        &snap.wb_baseline,
+        &snap.default_style,
+        &snap.sheets,
+        &snap.records,
+        snap.cells.len(),
+        |w| {
+            for (&coord, reg) in &snap.cells {
+                encode_coord(w, coord);
+                encode_lww(w, &reg.content, encode_cell_content);
+                encode_lww(w, &reg.style, encode_cell_style);
+            }
+        },
+    )
+}
+
+/// Streams a compacted snapshot (`RSSN v2`) directly into a single wire buffer without
+/// materializing an intermediate `CompactedState::cells: BTreeMap<CellCoord, CellRegister>`.
+///
+/// The caller must emit exactly `cell_count` cells inside `emit_cells` in strictly ascending
+/// `CellCoord` order, matching `encode_compacted_state` bit-for-bit.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_compacted_state_streaming<F>(
+    max_hlc: Hlc,
+    state_vector: &StateVector,
+    wb_baseline: &WorkbookBaseline,
+    default_style: &LwwReg<Option<CellStyle>>,
+    sheets: &BTreeMap<SheetId, SheetCrdt>,
+    records: &Records,
+    cell_count: usize,
+    emit_cells: F,
+) -> Vec<u8>
+where
+    F: FnOnce(&mut VarWriter),
+{
+    let mut w = VarWriter::with_capacity(64 + cell_count.saturating_mul(24));
     w.write_raw(&RSSN_MAGIC);
-    encode_hlc(&mut w, snap.max_hlc);
-    snap.state_vector.encode_body(&mut w);
-    encode_workbook_baseline(&mut w, &snap.wb_baseline);
-    encode_lww(&mut w, &snap.default_style, |w, st| {
+    encode_hlc(&mut w, max_hlc);
+    state_vector.encode_body(&mut w);
+    encode_workbook_baseline(&mut w, wb_baseline);
+    encode_lww(&mut w, default_style, |w, st| {
         encode_opt_cell_style(w, st.as_ref());
     });
 
-    w.write_var_u32(snap.sheets.len() as u32);
-    for sheet in snap.sheets.values() {
+    w.write_var_u32(sheets.len() as u32);
+    for sheet in sheets.values() {
         encode_sheet_crdt(&mut w, sheet);
     }
 
-    w.write_var_u32(snap.cells.len() as u32);
-    for (&coord, reg) in &snap.cells {
-        encode_coord(&mut w, coord);
-        encode_lww(&mut w, &reg.content, encode_cell_content);
-        encode_lww(&mut w, &reg.style, encode_cell_style);
-    }
+    w.write_var_u32(cell_count as u32);
+    emit_cells(&mut w);
 
-    w.write_var_u32(snap.records.len() as u32);
-    for (key, reg) in &snap.records {
+    w.write_var_u32(records.len() as u32);
+    for (key, reg) in records {
         encode_record_key(&mut w, key);
         encode_lww(&mut w, reg, |w, record| encode_opt_record(w, record.as_ref()));
     }
 
-    let has_drawings = snap
-        .sheets
-        .values()
-        .any(|s| !s.baseline.drawings.is_empty());
-    if !snap.wb_baseline.media.is_empty() || has_drawings {
+    let has_drawings = sheets.values().any(|s| !s.baseline.drawings.is_empty());
+    if !wb_baseline.media.is_empty() || has_drawings {
         w.write_raw(&RSSN_MEDIA_DRAWINGS_MAGIC);
-        encode_media_store(&mut w, &snap.wb_baseline.media);
-        let drawing_sheets: Vec<(&SheetId, &Vec<SheetDrawing>)> = snap
-            .sheets
+        encode_media_store(&mut w, &wb_baseline.media);
+        let drawing_sheets: Vec<(&SheetId, &Vec<SheetDrawing>)> = sheets
             .iter()
             .filter(|(_, s)| !s.baseline.drawings.is_empty())
             .map(|(id, s)| (id, &s.baseline.drawings))
@@ -120,8 +149,7 @@ pub fn encode_compacted_state(snap: &CompactedState) -> Vec<u8> {
         }
     }
 
-    let databar_sheets: Vec<(&SheetId, &BTreeMap<RuleId, DataBarExt>)> = snap
-        .sheets
+    let databar_sheets: Vec<(&SheetId, &BTreeMap<RuleId, DataBarExt>)> = sheets
         .iter()
         .filter(|(_, s)| !s.baseline.data_bar_exts.is_empty())
         .map(|(id, s)| (id, &s.baseline.data_bar_exts))

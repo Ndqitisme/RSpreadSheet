@@ -679,29 +679,156 @@ pub fn encode_rsop_delta(ops: &[CrdtOp]) -> Vec<u8> {
 /// Like [`encode_rsop_delta`], split so that each delta stays below `max_bytes`. Only a single
 /// operation larger than that makes one that does not.
 pub fn encode_rsop_deltas(ops: &[CrdtOp], max_bytes: usize) -> Vec<Vec<u8>> {
-    let mut deltas = Vec::new();
-    let mut body = VarWriter::with_capacity(ops.len() * 24);
-    let (mut count, mut start) = (0u32, 0usize);
-    let mut finish = |count: u32, body: &[u8]| {
-        let mut w = VarWriter::with_capacity(body.len() + 10);
-        w.write_raw(&RSOP_MAGIC);
-        w.write_var_u32(count);
-        w.write_raw(body);
-        deltas.push(w.into_bytes());
-    };
+    let mut writer = RsopStreamWriter::new_chunked(max_bytes);
     for op in ops {
-        let before = body.buf.len();
-        encode_crdt_op(&mut body, op);
-        if count > 0 && body.buf.len() - start + 10 > max_bytes {
-            finish(count, &body.buf[start..before]);
-            (count, start) = (0, before);
+        writer.emit_op(op);
+    }
+    writer.finish_chunked()
+}
+
+/// Borrowed view of [`CrdtValue`] for zero-allocation streaming wire encoding directly from
+/// [`CellPools`](crate::replica) without cloning heap `String`s.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum BorrowedCrdtValue<'a> {
+    Empty,
+    NumberBits(u64),
+    Bool(bool),
+    Text(&'a str),
+    Error(CellError),
+}
+
+#[inline]
+pub(crate) fn encode_op_header(w: &mut VarWriter, id: OpId, hlc: Hlc, tag: u8) {
+    w.write_var_u32(id.peer_id);
+    w.write_var_u64(id.seq);
+    encode_hlc(w, hlc);
+    w.write_u8(tag);
+}
+
+#[inline]
+pub(crate) fn encode_borrowed_cell_content(
+    w: &mut VarWriter,
+    val: BorrowedCrdtValue<'_>,
+    formula: Option<&str>,
+    is_cse_array: bool,
+) {
+    match val {
+        BorrowedCrdtValue::Empty => w.write_u8(0),
+        BorrowedCrdtValue::NumberBits(bits) => {
+            w.write_u8(1);
+            w.write_u64_le(bits);
         }
-        count += 1;
+        BorrowedCrdtValue::Bool(b) => {
+            w.write_u8(2);
+            w.write_bool(b);
+        }
+        BorrowedCrdtValue::Text(s) => {
+            w.write_u8(3);
+            w.write_str(s);
+        }
+        BorrowedCrdtValue::Error(err) => {
+            w.write_u8(4);
+            w.write_u8(err.code());
+        }
     }
-    if count > 0 {
-        finish(count, &body.buf[start..]);
+    match formula {
+        None => w.write_u8(0),
+        Some(f) => {
+            w.write_u8(if is_cse_array { 2 } else { 1 });
+            w.write_str(f);
+        }
     }
-    deltas
+}
+
+/// Streaming `RSOP v1` encoder that writes operations directly into either a single wire buffer
+/// (`new_single`) or bounded-size chunks (`new_chunked`) without intermediate `Vec<CrdtOp>` or
+/// `BTreeMap<OpId, CrdtOp>` materialization.
+pub(crate) struct RsopStreamWriter {
+    body: VarWriter,
+    count: u32,
+    max_bytes: Option<usize>,
+    deltas: Vec<Vec<u8>>,
+}
+
+impl RsopStreamWriter {
+    const SINGLE_PREFIX_PAD: usize = 10;
+
+    pub(crate) fn new_single(estimated_bytes: usize) -> Self {
+        let mut body = VarWriter::with_capacity(estimated_bytes.saturating_add(Self::SINGLE_PREFIX_PAD));
+        body.buf.resize(Self::SINGLE_PREFIX_PAD, 0);
+        Self {
+            body,
+            count: 0,
+            max_bytes: None,
+            deltas: Vec::new(),
+        }
+    }
+
+    pub(crate) fn new_chunked(max_bytes: usize) -> Self {
+        let cap = max_bytes.min(1024 * 1024).saturating_add(256);
+        Self {
+            body: VarWriter::with_capacity(cap),
+            count: 0,
+            max_bytes: Some(max_bytes),
+            deltas: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn emit_with<F>(&mut self, encode_fn: F)
+    where
+        F: FnOnce(&mut VarWriter),
+    {
+        if let Some(max_bytes) = self.max_bytes {
+            let before = self.body.buf.len();
+            encode_fn(&mut self.body);
+            if self.count > 0 && self.body.buf.len().saturating_add(10) > max_bytes {
+                let mut w = VarWriter::with_capacity(before.saturating_add(10));
+                w.write_raw(&RSOP_MAGIC);
+                w.write_var_u32(self.count);
+                w.write_raw(&self.body.buf[..before]);
+                self.deltas.push(w.into_bytes());
+                self.body.buf.drain(..before);
+                self.count = 1;
+            } else {
+                self.count = self.count.saturating_add(1);
+            }
+        } else {
+            encode_fn(&mut self.body);
+            self.count = self.count.saturating_add(1);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn emit_op(&mut self, op: &CrdtOp) {
+        self.emit_with(|w| encode_crdt_op(w, op));
+    }
+
+    pub(crate) fn finish_single(mut self) -> Vec<u8> {
+        debug_assert!(self.max_bytes.is_none());
+        let mut hdr = VarWriter::with_capacity(Self::SINGLE_PREFIX_PAD);
+        hdr.write_raw(&RSOP_MAGIC);
+        hdr.write_var_u32(self.count);
+        let hdr_bytes = hdr.into_bytes();
+        let start = Self::SINGLE_PREFIX_PAD - hdr_bytes.len();
+        self.body.buf[start..Self::SINGLE_PREFIX_PAD].copy_from_slice(&hdr_bytes);
+        if start > 0 {
+            self.body.buf.drain(..start);
+        }
+        self.body.into_bytes()
+    }
+
+    pub(crate) fn finish_chunked(mut self) -> Vec<Vec<u8>> {
+        debug_assert!(self.max_bytes.is_some());
+        if self.count > 0 {
+            let mut w = VarWriter::with_capacity(self.body.buf.len().saturating_add(10));
+            w.write_raw(&RSOP_MAGIC);
+            w.write_var_u32(self.count);
+            w.write_raw(&self.body.buf);
+            self.deltas.push(w.into_bytes());
+        }
+        self.deltas
+    }
 }
 
 /// Decodes and validates a complete `RSOP v1` binary delta payload without mutating any state.

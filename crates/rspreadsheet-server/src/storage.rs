@@ -61,7 +61,7 @@ pub const DEFAULT_MAX_XLSX_FILE_BYTES: u64 = 128 * 1024 * 1024;
 /// Default maximum total size of `--data-dir` (`2 GiB`).
 pub const DEFAULT_MAX_DATA_DIR_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
-/// Explicit storage size ceilings protecting disk and memory (`may-chu-du-lieu.md` §2).
+/// Explicit storage size ceilings protecting disk and memory.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct StorageLimits {
     /// Maximum payload bytes in a single incremental `RsopDelta` WAL record (default `16 MiB` matching `MAX_RSWS_FRAME_BYTES`).

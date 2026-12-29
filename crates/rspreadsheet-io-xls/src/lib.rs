@@ -230,7 +230,6 @@ pub fn read_xls_bytes_with_axis_budget(
     let mut wb = Workbook::empty();
     wb.date_system_1904 = xls.has_1904_epoch();
 
-    // Pre-collect defined names from the workbook stream.
     let raw_defined_names: Vec<(String, String)> = xls.defined_names().to_vec();
 
     // IMPORTANT: iterate `sheets_metadata()` (workbook tab order!), NEVER `xls.worksheets()`
@@ -406,7 +405,6 @@ pub fn read_xls_bytes_with_axis_budget(
                     }
                 }
 
-                // General mixed-type row path.
                 let mut staged: Vec<(u32, CellValue, StyleId)> = Vec::with_capacity(active.len());
                 for (rel_c, cell_data) in active.iter().enumerate() {
                     let v_col = start_col + (rel_c as u32);
@@ -473,7 +471,6 @@ pub fn read_xls_bytes_with_axis_budget(
             }
         }
 
-        // Attach merged regions.
         if !merges.is_empty() {
             for dim in merges {
                 let (r1, c1) = dim.start;
@@ -523,7 +520,6 @@ pub fn read_xls_bytes_with_axis_budget(
         }
     }
 
-    // Ensure first visible sheet is active.
     if let Some(first_vis) = wb
         .sheets
         .iter()

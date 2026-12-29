@@ -213,7 +213,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8787),
-            // Never ship a hardcoded predictable default PIN (`#12`): embedding callers must
+            // Never ship a hardcoded predictable default PIN: embedding callers must
             // configure explicit credentials (or call `ServerConfig::with_generated_pin()`).
             auth: AuthConfig::default(),
             rooms: RoomManagerConfig::default(),
@@ -272,7 +272,7 @@ impl CollabServer {
         };
 
         // Enforce strict isolation between `--static-dir` and `--data-dir` / `--xlsx` BEFORE
-        // creating or touching any room storage files on disk (`#10`).
+        // creating or touching any room storage files on disk.
         if let Some(ref static_srv) = static_server {
             let fixed_xlsx = config
                 .rooms

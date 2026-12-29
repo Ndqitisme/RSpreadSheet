@@ -283,7 +283,6 @@ impl NumberCulture {
         }
         let mut s = format_invariant_plain_or_exp(clean);
         if let Some(dot_idx) = s.find('.') {
-            // Safe UTF-8 replacement: '.' and ',' are both single-byte ASCII? Wait: ',' is 1 byte ASCII (0x2C)!
             s.replace_range(dot_idx..dot_idx + 1, ",");
         }
         s
@@ -578,4 +577,17 @@ fn try_read_mantissa(m: &str, dec: char, grp: char) -> Option<String> {
 #[inline]
 fn all_ascii_digits(s: &str) -> bool {
     s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Returns `true` when `s` is a signed or unsigned ASCII digit sequence with a significant leading
+/// zero (such as `"0518431563"`, `"00123"`, `"00"`), whereas `"0"`, `"0,5"`, and `"0.5"` return `false`.
+#[inline]
+pub fn has_significant_leading_zero(s: &str) -> bool {
+    let trimmed = s.trim();
+    let bytes = trimmed.as_bytes();
+    let digits = match bytes.first() {
+        Some(b'+' | b'-') => &bytes[1..],
+        _ => bytes,
+    };
+    digits.len() >= 2 && digits[0] == b'0' && digits.iter().all(u8::is_ascii_digit)
 }

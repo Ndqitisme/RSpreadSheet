@@ -2,7 +2,7 @@
 //!
 //! Supports explicit CLI flags and `RSPREADSHEET_*` environment variables. Prints the LAN share URL
 //! and 6-digit PIN directly to the interactive console while NEVER writing PINs, tokens, or HMAC
-//! secrets to any persistent log file (`may-chu-du-lieu.md` §3).
+//! secrets to any persistent log file.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used)]
