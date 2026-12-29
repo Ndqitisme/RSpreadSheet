@@ -122,11 +122,19 @@ import {
   type HostLanState,
   type PluginToolbarButtonSpec,
   type RibbonTabId,
+  type ScrollableStripBinding,
 } from './ribbon-builder.js';
+import {
+  resolveRibbonDensityTier,
+} from './ribbon-overflow.js';
 import {
   FONT_SIZE_STEPS,
   type HostFileMenuItem,
 } from './ribbon-dom.js';
+import {
+  stepExcelFontSizePt,
+  stepExcelNumberFormatDecimals,
+} from './number-format-step.js';
 
 /** Well below the largest frame a collaboration server accepts (16 MiB). */
 const MAX_DELTA_BYTES = 4 * 1024 * 1024;
@@ -142,6 +150,43 @@ const FORBIDDEN_WRITE = 2004;
 const SAVE_FAILED = 4001;
 /** Error code of the RSWS protocol when oversized attachments are omitted from live room sync. */
 const ATTACHMENTS_OMITTED = 4002;
+
+/**
+ * Synchronizes a Zoom `<select>` (`statusZoomSelectEl` or `ribbon-zoom`) to `pct` without ever
+ * leaving `selectedIndex === -1` (blank select) or accumulating duplicate custom `<option>` nodes.
+ */
+function syncZoomSelectValue(select: HTMLSelectElement | null | undefined, pct: number): void {
+  if (!select) return;
+  const val = String(pct);
+  const customOpt = select.querySelector<HTMLOptionElement>('option[data-custom-zoom="true"]');
+  let hasStandard = false;
+  for (let i = 0; i < select.options.length; i++) {
+    const opt = select.options[i]!;
+    if (opt !== customOpt && opt.value === val) {
+      hasStandard = true;
+      break;
+    }
+  }
+  if (hasStandard) {
+    customOpt?.remove();
+  } else if (customOpt) {
+    customOpt.value = val;
+    customOpt.textContent = `${val}%`;
+  } else {
+    const doc = select.ownerDocument ?? (typeof document !== 'undefined' ? document : null);
+    if (doc) {
+      const opt = doc.createElement('option');
+      opt.value = val;
+      opt.textContent = `${val}%`;
+      opt.dataset['customZoom'] = 'true';
+      opt.setAttribute('data-custom-zoom', 'true');
+      select.appendChild(opt);
+    }
+  }
+  if (select.value !== val) {
+    select.value = val;
+  }
+}
 
 export type ThemePreference = 'light' | 'dark' | 'auto';
 export type ElementDisplayMode = GridDisplayMode | 'viewer';
@@ -993,11 +1038,13 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   private fileInputEl: HTMLInputElement | null = null;
 
   private resizeObserver: ResizeObserver | null = null;
+  private ribbonOverflowHandle: ScrollableStripBinding | null = null;
   private darkMediaQuery: MediaQueryList | null = null;
   private reducedMotionQuery: MediaQueryList | null = null;
   private readonly cleanupFns: (() => void)[] = [];
   private activeFormulaResizeCleanup: (() => void) | null = null;
   private activeTabDragCleanup: (() => void) | null = null;
+  private activeCanvasDragCleanup: (() => void) | null = null;
   private cachedStageWidth = 0;
   private cachedStageHeight = 0;
   private animationsPaused = false;
@@ -1382,9 +1429,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       },
       false,
     );
-    if (this.statusZoomSelectEl) {
-      this.statusZoomSelectEl.value = String(Math.round(targetZoom * 100));
-    }
+    syncZoomSelectValue(this.statusZoomSelectEl, Math.round(targetZoom * 100));
 
     this.reportedSelection = '';
     this.inputController?.setBackend(next, false);
@@ -1414,6 +1459,42 @@ export class RSpreadsheetElement extends SafeHTMLElement {
 
   get cellMirrorElement(): HTMLTextAreaElement | null {
     return this.mirrorEl;
+  }
+
+  /** Delegates programmatic `el.focus()` directly to the active grid cell mirror inside Shadow DOM. */
+  override focus(options?: FocusOptions): void {
+    if (
+      this.inputController?.isEditing &&
+      this.formulaInputEl &&
+      this.shadowRoot?.activeElement === this.formulaInputEl
+    ) {
+      return;
+    }
+    this.mirrorEl?.focus(options ?? { preventScroll: true });
+  }
+
+  /**
+   * Commits any active inline cell or Formula Bar edit before saving/closing.
+   * Returns `true` when idle or committed cleanly, `false` when Data Validation blocked commit.
+   */
+  commitActiveEdit(): boolean {
+    if (!this.inputController?.isEditing) return true;
+    if (
+      this.formulaInputEl &&
+      this.shadowRoot?.activeElement === this.formulaInputEl
+    ) {
+      this.inputController.setDraftFromFormulaBar(this.formulaInputEl.value);
+    }
+    this.hideAutocomplete();
+    this.inputController.commitEdit();
+    return !this.inputController.isEditing;
+  }
+
+  /** Immediately halts and reverts any active pointer drag, scrollbar drag, or header resize. */
+  cancelActivePointerInteraction(): void {
+    this.activeCanvasDragCleanup?.();
+    this.activeCanvasDragCleanup = null;
+    this.inputController?.cancelActivePointerInteraction();
   }
 
   get ariaLiveElement(): HTMLDivElement | null {
@@ -1546,6 +1627,8 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   disconnectedCallback(): void {
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
+    this.ribbonOverflowHandle?.dispose();
+    this.ribbonOverflowHandle = null;
     if (this.resizeRafId !== null && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(this.resizeRafId);
       this.resizeRafId = null;
@@ -1566,6 +1649,8 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     this.activeFormulaResizeCleanup = null;
     this.activeTabDragCleanup?.();
     this.activeTabDragCleanup = null;
+    this.activeCanvasDragCleanup?.();
+    this.activeCanvasDragCleanup = null;
     this.lastTabsStructureKey = '';
     this.lastTabsActiveIdx = -1;
     this.lastTabsPeersKey = '';
@@ -2218,12 +2303,28 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     nameBox.className = 'rs-name-box';
     nameBox.value = 'A1';
     nameBox.setAttribute('aria-label', this.controller.messages.nameBoxLabel);
+    nameBox.addEventListener('focus', () => {
+      nameBox.select?.();
+    });
     nameBox.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
         e.preventDefault();
-        const place = findPlace(this.backend, nameBox.value);
+        const rawText = nameBox.value.trim();
+        const place = findPlace(this.backend, rawText);
         if (place) {
           this.goTo(place);
+          this.mirrorEl?.focus({ preventScroll: true });
+        } else {
+          nameBox.value = this.lastAddressLabel;
+          if (rawText.length > 0) {
+            this.showNotice(
+              this.isVietnamese
+                ? `Tham chiếu "${rawText}" không hợp lệ.`
+                : this.isChinese
+                  ? `引用“${rawText}”无效。`
+                  : `Reference "${rawText}" is not valid.`,
+            );
+          }
           this.mirrorEl?.focus({ preventScroll: true });
         }
       } else if (e.key === 'Escape') {
@@ -2474,6 +2575,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
 
     const mirror = document.createElement('textarea');
     mirror.className = 'rs-cell-mirror';
+    mirror.rows = 1;
     mirror.setAttribute('autocomplete', 'off');
     mirror.setAttribute('autocorrect', 'off');
     mirror.setAttribute('autocapitalize', 'off');
@@ -2758,7 +2860,13 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         },
         onInvalidInput: (alert, answers) => {
           this.openDialog(
-            validationAlertDialog(this.featureHost(), alert, { ...answers, retry: () => mirror.select() }),
+            validationAlertDialog(this.featureHost(), alert, {
+              ...answers,
+              retry: () => {
+                if (answers.retry) answers.retry();
+                else mirror.select();
+              },
+            }),
           );
         },
         onActiveCellPlaced: () => this.cellPrompt?.update(),
@@ -2860,7 +2968,11 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       closePopup: () => element.closeFloatingMenus(true),
       enter: ({ row, col }, input) => {
         element.inputController?.cancelEdit();
-        element.edit((b) => b.setCellInput(b.getActiveSheetIndex(), row, col, input, Date.now()));
+        element.inputController?.writeValidatedCell(
+          element.backend.getActiveSheetIndex(),
+          { row, col },
+          input,
+        );
       },
     });
   }
@@ -3234,32 +3346,120 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         return false;
       }
     };
+    const toCanvasPointerEvent = (e: MouseEvent | PointerEvent): {
+      readonly offsetX: number;
+      readonly offsetY: number;
+      readonly button: number;
+      readonly buttons: number | undefined;
+      readonly ctrlKey: boolean;
+      readonly metaKey: boolean;
+      readonly shiftKey: boolean;
+      readonly detail: number;
+      preventDefault(): void;
+    } => {
+      const rect = canvas.getBoundingClientRect?.();
+      const useClient =
+        Boolean(rect && rect.width > 0 && rect.height > 0) &&
+        typeof e.clientX === 'number' &&
+        typeof e.clientY === 'number' &&
+        (e.clientX !== 0 || e.clientY !== 0 || e.target !== canvas);
+      return {
+        offsetX: useClient && rect ? e.clientX - rect.left : e.offsetX,
+        offsetY: useClient && rect ? e.clientY - rect.top : e.offsetY,
+        button: e.button,
+        buttons: typeof e.buttons === 'number' ? e.buttons : undefined,
+        ctrlKey: e.ctrlKey,
+        metaKey: e.metaKey,
+        shiftKey: e.shiftKey,
+        detail: e.detail,
+        preventDefault: () => e.preventDefault(),
+      };
+    };
+
     let pressed: CellCoord | null = null;
+    let primaryDragging = false;
+    const detachWindowDragListeners = (): void => {
+      this.activeCanvasDragCleanup?.();
+      this.activeCanvasDragCleanup = null;
+    };
+
+    const onPointerEnd = (e: PointerEvent | MouseEvent): void => {
+      primaryDragging = false;
+      detachWindowDragListeners();
+      if ('pointerId' in e && typeof e.pointerId === 'number') {
+        const pid = e.pointerId;
+        tryPointerCaptureOp(() => {
+          if (canvas.hasPointerCapture(pid)) {
+            canvas.releasePointerCapture(pid);
+          }
+        });
+      }
+      this.inputController?.handlePointerUp(toCanvasPointerEvent(e));
+    };
+
     canvas.addEventListener('pointerdown', (e) => {
       this.closeFloatingMenus();
+      const pev = toCanvasPointerEvent(e);
       if (e.button === 0) {
         e.preventDefault();
+        primaryDragging = true;
         tryPointerCaptureOp(() => canvas.setPointerCapture(e.pointerId));
+        detachWindowDragListeners();
+        if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+          const isFromCanvas = (we: Event): boolean => {
+            if (we.target === canvas) return true;
+            const path = typeof we.composedPath === 'function' ? we.composedPath() : null;
+            return Boolean(path && path.length > 0 && path[0] === canvas);
+          };
+          const onWinMove = (we: PointerEvent | MouseEvent): void => {
+            if (!primaryDragging || isFromCanvas(we)) return;
+            this.inputController?.handlePointerMove(toCanvasPointerEvent(we));
+          };
+          const onWinEnd = (we: PointerEvent | MouseEvent): void => {
+            if (!primaryDragging) return;
+            onPointerEnd(we);
+          };
+          const supportsPointer = typeof PointerEvent !== 'undefined';
+          if (supportsPointer) {
+            window.addEventListener('pointermove', onWinMove);
+            window.addEventListener('pointerup', onWinEnd);
+            window.addEventListener('pointercancel', onWinEnd);
+          } else {
+            window.addEventListener('mousemove', onWinMove);
+            window.addEventListener('mouseup', onWinEnd);
+          }
+          this.activeCanvasDragCleanup = () => {
+            if (supportsPointer) {
+              window.removeEventListener('pointermove', onWinMove);
+              window.removeEventListener('pointerup', onWinEnd);
+              window.removeEventListener('pointercancel', onWinEnd);
+            } else {
+              window.removeEventListener('mousemove', onWinMove);
+              window.removeEventListener('mouseup', onWinEnd);
+            }
+          };
+        }
       }
-      pressed = this.inputController?.cellAt(e) ?? null;
+      pressed = this.inputController?.cellAt(pev) ?? null;
       // Ctrl on a link opens it instead of adding the cell to the selection.
       if (e.button === 0 && (e.ctrlKey || e.metaKey) && linkAt(pressed)) return;
-      this.inputController?.handlePointerDown(e);
+      this.inputController?.handlePointerDown(pev);
     });
     canvas.addEventListener('click', (e) => {
-      const cell = this.inputController?.cellAt(e) ?? null;
+      const cell = this.inputController?.cellAt(toCanvasPointerEvent(e)) ?? null;
       const link = opensLink(e) && sameCell(cell, pressed) ? linkAt(cell) : null;
       if (cell && link) this.openLink(link, cell);
     });
     canvas.addEventListener('pointermove', (e) => {
-      this.inputController?.handlePointerMove(e);
-      const cell = this.inputController?.cellAt(e) ?? null;
+      const pev = toCanvasPointerEvent(e);
+      this.inputController?.handlePointerMove(pev);
+      const cell = this.inputController?.cellAt(pev) ?? null;
       if (!sameCell(cell, this.hoveredCell)) {
         this.hoveredCell = cell;
         this.hoveredLink = linkAt(cell);
         this.syncNote();
       }
-      const cursor = this.inputController?.cursorAt(e) ?? '';
+      const cursor = this.inputController?.cursorAt(pev) ?? '';
       canvas.style.cursor = cursor || (this.hoveredLink && opensLink(e) ? 'pointer' : '');
     });
     canvas.addEventListener('pointerleave', () => {
@@ -3268,22 +3468,29 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       canvas.style.cursor = '';
       this.syncNote();
     });
-    const onPointerEnd = (e: PointerEvent): void => {
-      tryPointerCaptureOp(() => {
-        if (canvas.hasPointerCapture(e.pointerId)) {
-          canvas.releasePointerCapture(e.pointerId);
-        }
-      });
-      this.inputController?.handlePointerUp(e);
-    };
     canvas.addEventListener('pointerup', onPointerEnd);
     canvas.addEventListener('pointercancel', onPointerEnd);
-    canvas.addEventListener('lostpointercapture', onPointerEnd);
+    canvas.addEventListener('lostpointercapture', (e) => {
+      if (!primaryDragging) {
+        this.inputController?.handlePointerUp();
+        return;
+      }
+      onPointerEnd(e);
+    });
 
     stage.addEventListener(
       'wheel',
       (e) => {
         if (!this.renderer) return;
+        if (e.ctrlKey || e.metaKey) {
+          e.preventDefault();
+          if (e.deltaY !== 0) {
+            const curPct = Math.round((this.renderer.viewport.zoom ?? 1) * 100);
+            const deltaPct = e.deltaY < 0 ? 10 : -10;
+            this.setZoomPercent(Math.round((curPct + deltaPct) / 10) * 10);
+          }
+          return;
+        }
         const vp = this.renderer.viewport;
         const zoom = vp.zoom ?? 1;
         // Firefox reports lines for a mouse wheel, everyone else pixels.
@@ -3293,9 +3500,9 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         const sideways = e.shiftKey && e.deltaX === 0;
         const dx = ((sideways ? e.deltaY : e.deltaX) * unit) / zoom;
         const dy = ((sideways ? 0 : e.deltaY) * unit) / zoom;
-        let sb = this.renderer.getScrollbarLayout(metrics);
-        let maxScrollX = sb.horizontal.maxScrollPx;
-        let maxScrollY = sb.vertical.maxScrollPx;
+        let boundary = this.renderer.getSheetBoundaryMaxScroll(metrics);
+        let maxScrollX = boundary.maxScrollX;
+        let maxScrollY = boundary.maxScrollY;
 
         // Google Sheets elastic virtual scroll-space expansion when wheeling past bottom/right boundary
         // (only expands once the viewport has already reached the current sheet boundary).
@@ -3330,9 +3537,9 @@ export class RSpreadsheetElement extends SafeHTMLElement {
             )
           ) {
             metrics = this.backend.getSheetMetrics(sheetIdx);
-            sb = this.renderer.getScrollbarLayout(metrics);
-            maxScrollX = sb.horizontal.maxScrollPx;
-            maxScrollY = sb.vertical.maxScrollPx;
+            boundary = this.renderer.getSheetBoundaryMaxScroll(metrics);
+            maxScrollX = boundary.maxScrollX;
+            maxScrollY = boundary.maxScrollY;
           }
         }
 
@@ -3371,18 +3578,31 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       this.closeFloatingMenus(false);
     });
 
-    // After a mouse command the keyboard goes back to the grid, so Ctrl+Z and typing keep working.
-    const returnToGrid = (): void => {
-      const active = this.shadowRoot?.activeElement;
-      const onCommand = active?.matches('button, select') && !active.matches(':focus-visible');
-      if (this.overlayLayerEl?.childElementCount === 0 && (!active || onCommand)) {
+    // After a mouse command or `<select>` change, keyboard focus returns immediately to the grid.
+    const returnToGrid = (forceFromSelectOrPointer = false): void => {
+      if ((this.overlayLayerEl?.childElementCount ?? 0) > 0) return;
+      const active = this.shadowRoot?.activeElement as HTMLElement | null;
+      if (active === this.formulaInputEl || active === this.nameBoxEl) return;
+      if (active && this.activeTabRename && active === this.activeTabRename.inputEl) return;
+      const isCommandControl = Boolean(
+        active?.matches?.('button, select, [role="radio"], [role="button"]'),
+      );
+      const notKeyboardFocusRing = !active?.matches?.(':focus-visible');
+      if (!active || (isCommandControl && (forceFromSelectOrPointer || notKeyboardFocusRing))) {
         this.mirrorEl?.focus({ preventScroll: true });
       }
     };
     this.rootEl?.addEventListener('click', (e) => {
-      if ((e.target as Element).tagName !== 'SELECT') returnToGrid();
+      const tag = (e.target as Element | null)?.tagName;
+      if (tag !== 'SELECT') {
+        const fromPointer = typeof (e as MouseEvent).detail === 'number' && (e as MouseEvent).detail > 0;
+        returnToGrid(fromPointer);
+      }
     });
-    this.rootEl?.addEventListener('change', returnToGrid);
+    this.rootEl?.addEventListener('change', (e) => {
+      const tag = (e.target as Element | null)?.tagName;
+      returnToGrid(tag === 'SELECT');
+    });
 
     // Root-level sheet switch shortcut (`Ctrl+PageUp/Down` & `Alt+PageUp/Down`) works from any non-modal focus inside `<r-spreadsheet>`
     this.rootEl?.addEventListener('keydown', (e: KeyboardEvent) => {
@@ -3441,7 +3661,25 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     this.cachedStageWidth = w;
     this.cachedStageHeight = h;
     this.renderer.setViewport({ viewportWidth: w, viewportHeight: h, dpr }, true);
+    this.syncRibbonResponsiveLayout(w);
     this.renderer.renderNow();
+  }
+
+  private syncRibbonResponsiveLayout(fallbackWidthPx?: number): void {
+    if (!this.toolbarEl) return;
+    const rectW = this.toolbarEl.getBoundingClientRect?.().width ?? 0;
+    const width = Math.round(rectW > 0 ? rectW : (fallbackWidthPx ?? this.cachedStageWidth));
+    if (width > 0) {
+      const nextDensity = resolveRibbonDensityTier(width);
+      if (this.toolbarEl.dataset['ribbonDensity'] !== nextDensity) {
+        this.toolbarEl.dataset['ribbonDensity'] = nextDensity;
+      }
+      const nextNarrow = width < 640 ? 'true' : 'false';
+      if (this.toolbarEl.dataset['ribbonNarrow'] !== nextNarrow) {
+        this.toolbarEl.dataset['ribbonNarrow'] = nextNarrow;
+      }
+    }
+    this.ribbonOverflowHandle?.sync();
   }
 
   private setupMediaAndResizeObservers(): void {
@@ -3461,7 +3699,20 @@ export class RSpreadsheetElement extends SafeHTMLElement {
 
     if (typeof ResizeObserver !== 'undefined' && this.canvasStageEl) {
       this.resizeObserver = new ResizeObserver((entries) => {
-        const entry = entries[0];
+        for (const item of entries) {
+          if (this.toolbarEl && item.target === this.toolbarEl) {
+            const tw = item.contentRect.width;
+            if (tw > 0) {
+              if (typeof requestAnimationFrame === 'function') {
+                requestAnimationFrame(() => this.syncRibbonResponsiveLayout(tw));
+              } else {
+                this.syncRibbonResponsiveLayout(tw);
+              }
+            }
+          }
+        }
+        const entry =
+          entries.find((it) => !it.target || it.target === this.canvasStageEl) ?? null;
         if (!entry || !this.renderer) return;
         if (entry.contentRect.width <= 0 || entry.contentRect.height <= 0) {
           this.cachedStageWidth = 0;
@@ -3474,6 +3725,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         const dpr = window.devicePixelRatio || 1;
         this.cachedStageWidth = w;
         this.cachedStageHeight = h;
+        this.syncRibbonResponsiveLayout(w);
         const cur = this.renderer.viewport;
         if (!wasHidden && cur.viewportWidth === w && cur.viewportHeight === h && cur.dpr === dpr) {
           return;
@@ -3488,6 +3740,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
             if (!this.renderer) return;
             this.renderer.setViewport({ viewportWidth: w, viewportHeight: h, dpr }, true);
             this.inputController?.repositionTextareaMirror();
+            this.syncRibbonResponsiveLayout(w);
           });
         } else {
           this.renderer.setViewport({ viewportWidth: w, viewportHeight: h, dpr }, true);
@@ -3495,7 +3748,11 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         }
       });
       this.resizeObserver.observe(this.canvasStageEl);
+      if (this.toolbarEl) {
+        this.resizeObserver.observe(this.toolbarEl);
+      }
     }
+    this.syncRibbonResponsiveLayout();
 
     const onWindowFocus = (): void => {
       const before = this.backend.getTimezoneOffsetMinutes?.();
@@ -3513,6 +3770,12 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     };
     window.addEventListener('blur', onWindowBlur);
     this.cleanupFns.push(() => window.removeEventListener('blur', onWindowBlur));
+
+    const onWindowResize = (): void => {
+      this.syncRibbonResponsiveLayout();
+    };
+    window.addEventListener('resize', onWindowResize);
+    this.cleanupFns.push(() => window.removeEventListener('resize', onWindowResize));
 
     if (typeof window.matchMedia === 'function') {
       this.darkMediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
@@ -3797,13 +4060,11 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   private stepSelectionFontSize(deltaSteps: 1 | -1): void {
     const ac = this.inputController?.currentActiveCell;
     if (!ac) return;
-    const cur = this.backend.getCellSnapshot(this.backend.getActiveSheetIndex(), ac.row, ac.col).style.fontSizePt ?? 11;
-    let bestIdx = 0;
-    for (let i = 0; i < FONT_SIZE_STEPS.length; i++) {
-      if (FONT_SIZE_STEPS[i]! <= cur) bestIdx = i;
-    }
-    const nextIdx = Math.max(0, Math.min(FONT_SIZE_STEPS.length - 1, bestIdx + deltaSteps));
-    this.applyStyleToSelection({ fontSizePt: FONT_SIZE_STEPS[nextIdx]! });
+    const cur =
+      this.backend.getCellSnapshot(this.backend.getActiveSheetIndex(), ac.row, ac.col).style
+        .fontSizePt ?? 11;
+    const nextPt = stepExcelFontSizePt(cur, deltaSteps, FONT_SIZE_STEPS);
+    this.applyStyleToSelection({ fontSizePt: nextPt });
   }
 
   private stepSelectionIndent(delta: 1 | -1): void {
@@ -3816,20 +4077,19 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   private stepSelectionDecimals(delta: 1 | -1): void {
     const ac = this.inputController?.currentActiveCell;
     if (!ac) return;
-    const style = this.backend.getCellSnapshot(this.backend.getActiveSheetIndex(), ac.row, ac.col).style;
-    const code = style.numberFormatCode ?? '';
-    const dotMatch = /\.(0+)/.exec(code);
-    const isPct = style.numberFormat === 'percent' || code.includes('%');
-    const curDecimals = dotMatch
-      ? dotMatch[1]!.length
-      : isPct
-        ? 1
-        : style.numberFormat === 'currency' && this.isVietnamese
-          ? 0
-          : 2;
-    const nextDecimals = Math.max(0, Math.min(8, curDecimals + delta));
-    const frac = nextDecimals > 0 ? `.${'0'.repeat(nextDecimals)}` : '';
-    const nextCode = isPct ? `0${frac}%` : `#,##0${frac}`;
+    const snap = this.backend.getCellSnapshot(
+      this.backend.getActiveSheetIndex(),
+      ac.row,
+      ac.col,
+    );
+    const nextCode = stepExcelNumberFormatDecimals({
+      style: snap.style,
+      rawValue: snap.rawValue,
+      displayText: snap.displayText,
+      localeId: this.controller.locale,
+      delta,
+    });
+    if (!nextCode) return;
     this.applyStyleToSelection({ checkbox: false, numberFormatCode: nextCode });
   }
 
@@ -3848,6 +4108,8 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     const msg = this.controller.messages;
     const sheetIdx = this.backend.getActiveSheetIndex();
     const resetPatch: CellStylePatch = {
+      fontFamily: null,
+      fontSizePt: 11,
       bold: false,
       italic: false,
       underline: false,
@@ -3905,9 +4167,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     const clamped = Math.max(25, Math.min(400, pct));
     this.renderer?.setViewport({ zoom: clamped / 100 }, true);
     this.inputController?.repositionTextareaMirror();
-    if (this.statusZoomSelectEl) {
-      this.statusZoomSelectEl.value = String(clamped);
-    }
+    syncZoomSelectValue(this.statusZoomSelectEl, clamped);
     this.syncToolbarActiveStates();
   }
 
@@ -3952,7 +4212,8 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       };
     };
 
-    renderSpreadsheetRibbon({
+    this.ribbonOverflowHandle?.dispose();
+    this.ribbonOverflowHandle = renderSpreadsheetRibbon({
       toolbarEl: this.toolbarEl,
       backend: this.backend,
       messages: msg,
@@ -4077,6 +4338,10 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     });
 
     this.syncToolbarActiveStates();
+    this.syncRibbonResponsiveLayout();
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => this.syncRibbonResponsiveLayout());
+    }
   }
 
   private syncToolbarActiveStates(): void {
@@ -4134,10 +4399,19 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       }
       select.value = value;
     };
-    show('font-family', snap.style.fontFamily ?? 'Inter');
+    const cleanFont =
+      (snap.style.fontFamily ?? '').replace(/^['"]+|['"]+$/g, '').trim() || 'Inter';
+    show('font-family', cleanFont);
+    const fontSelEl = this.toolbarCmdSelects.get('font-family');
+    if (fontSelEl) {
+      fontSelEl.title = `${this.controller.messages.fontFamily}: ${cleanFont}`;
+    }
     show('font-size', String(snap.style.fontSizePt ?? 11));
     show('number-format', snap.style.checkbox ? 'checkbox' : (snap.style.numberFormat ?? 'general'));
-    show('ribbon-zoom', String(Math.round((this.renderer?.viewport.zoom ?? 1) * 100)));
+    syncZoomSelectValue(
+      this.toolbarCmdSelects.get('ribbon-zoom'),
+      Math.round((this.renderer?.viewport.zoom ?? 1) * 100),
+    );
   }
 
   /* --------------------------------------------------------------------------
@@ -4757,10 +5031,10 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       if (this.statusZoomSelectEl.getAttribute('aria-label') !== msg.zoomLabel) {
         this.statusZoomSelectEl.setAttribute('aria-label', msg.zoomLabel);
       }
-      const curZoomStr = String(Math.round((this.renderer?.viewport.zoom ?? 1) * 100));
-      if (this.statusZoomSelectEl.value !== curZoomStr) {
-        this.statusZoomSelectEl.value = curZoomStr;
-      }
+      syncZoomSelectValue(
+        this.statusZoomSelectEl,
+        Math.round((this.renderer?.viewport.zoom ?? 1) * 100),
+      );
     }
   }
 
@@ -5251,11 +5525,58 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       return;
     }
 
-    if (e.key === 'Enter' && !e.altKey) {
+    if (e.key === 'Enter' && e.altKey && !e.ctrlKey && !e.metaKey) {
+      if (this.readOnly) return;
+      e.preventDefault();
+      const pos = this.formulaInputEl.selectionStart ?? this.formulaInputEl.value.length;
+      const end = this.formulaInputEl.selectionEnd ?? pos;
+      const cur = this.formulaInputEl.value;
+      const nextText = `${cur.slice(0, pos)}\n${cur.slice(end)}`;
+      const nextCaret = pos + 1;
+      this.formulaInputEl.value = nextText;
+      this.formulaInputEl.setSelectionRange(nextCaret, nextCaret);
+      const linesCount = Math.min(3, nextText.split('\n').length);
+      this.formulaInputEl.style.height = `${Math.max(32, Math.min(76, 14 + linesCount * 19))}px`;
+      this.inputController?.setDraftFromFormulaBar(nextText, nextCaret, true);
+      this.refreshFormulaAssist(nextText, nextCaret, true);
+      this.positionFormulaPopups();
+      return;
+    }
+
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey) {
       e.preventDefault();
       this.hideAutocomplete();
       this.inputController?.setDraftFromFormulaBar(this.formulaInputEl.value);
-      this.afterEdit(() => this.mirrorEl?.focus({ preventScroll: true }));
+      this.inputController?.commitEditToSelection(() => {
+        this.mirrorEl?.focus({ preventScroll: true });
+      });
+      if (!this.inputController?.isEditing) {
+        this.mirrorEl?.focus({ preventScroll: true });
+      }
+      return;
+    }
+
+    if (e.key === 'Enter' && !e.altKey && !e.ctrlKey && !e.metaKey) {
+      e.preventDefault();
+      const dr = e.shiftKey ? -1 : 1;
+      this.hideAutocomplete();
+      this.inputController?.setDraftFromFormulaBar(this.formulaInputEl.value);
+      this.afterEdit(() => {
+        this.inputController?.moveByTabOrEnter(dr, 0);
+        this.mirrorEl?.focus({ preventScroll: true });
+      });
+      return;
+    }
+
+    if (e.key === 'Tab' && !e.altKey && !e.ctrlKey && !e.metaKey) {
+      e.preventDefault();
+      const dc = e.shiftKey ? -1 : 1;
+      this.hideAutocomplete();
+      this.inputController?.setDraftFromFormulaBar(this.formulaInputEl.value);
+      this.afterEdit(() => {
+        this.inputController?.moveByTabOrEnter(0, dc);
+        this.mirrorEl?.focus({ preventScroll: true });
+      });
       return;
     }
 
@@ -5265,6 +5586,11 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       this.hideAutocomplete();
       this.inputController?.cancelEdit();
       this.mirrorEl?.focus({ preventScroll: true });
+      return;
+    }
+
+    if (this.inputController?.handleFormulaBarEditKey(e)) {
+      return;
     }
   }
 
@@ -5279,11 +5605,14 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     if (this.overlayLayerEl) {
       this.overlayLayerEl.innerHTML = '';
     }
-    const trigger = this.lastPopupTrigger;
     this.lastPopupTrigger = null;
     if (restoreFocus) {
-      if (trigger && trigger.isConnected) {
-        trigger.focus({ preventScroll: true });
+      if (
+        this.inputController?.isEditing &&
+        this.formulaInputEl &&
+        this.shadowRoot?.activeElement === this.formulaInputEl
+      ) {
+        this.formulaInputEl.focus({ preventScroll: true });
       } else {
         this.mirrorEl?.focus({ preventScroll: true });
       }
@@ -6571,9 +6900,18 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     };
   }
 
-  private goTo({ sheet, range }: Place): void {
-    if (sheet !== this.backend.getActiveSheetIndex()) this.backend.setActiveSheetIndex(sheet);
-    this.inputController?.selectRange(range);
+  private goTo({ sheet, range, axisScope }: Place): void {
+    if (sheet !== this.backend.getActiveSheetIndex()) {
+      this.backend.setActiveSheetIndex(sheet);
+      this.syncDomChrome();
+    }
+    if (axisScope === 'whole-cols') {
+      this.inputController?.selectWholeCols(range.startCol, range.endCol, false);
+    } else if (axisScope === 'whole-rows') {
+      this.inputController?.selectWholeRows(range.startRow, range.endRow, false);
+    } else {
+      this.inputController?.selectRange(range);
+    }
   }
 
   /** The page can handle a link itself by cancelling `rs-hyperlink-open`. */
@@ -6769,6 +7107,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   }
 
   private async exportWorkbookBytes(format: 'xlsx' | 'csv'): Promise<void> {
+    if (!this.commitActiveEdit()) return;
     try {
       if (format === 'xlsx') {
         const report = this.getUnsupportedContent();
@@ -6885,11 +7224,19 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     if (ac.row > 0) {
       const topAddr = `${indexToCol(ac.col)}${startRow + 1}`;
       const botAddr = `${indexToCol(ac.col)}${ac.row}`;
-      this.edit((b) =>
-        b.setCellInput(sheetIdx, ac.row, ac.col, `=SUM(${topAddr}:${botAddr})`, Date.now()),
-      );
-      this.renderer?.invalidate();
-      this.syncDomChrome();
+      const formula = `=SUM(${topAddr}:${botAddr})`;
+      const wrote = this.inputController
+        ? this.inputController.writeValidatedCell(sheetIdx, ac, formula, {
+            onCommitted: () => {
+              this.renderer?.invalidate();
+              this.syncDomChrome();
+            },
+          })
+        : false;
+      if (wrote) {
+        this.renderer?.invalidate();
+        this.syncDomChrome();
+      }
     }
   }
 

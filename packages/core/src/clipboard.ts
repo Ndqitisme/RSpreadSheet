@@ -2752,10 +2752,20 @@ export function parseTsvClipboard(
  * Unified two-way clipboard parser: prefers rich `text/html` when a valid `<table>`
  * is present, falling back seamlessly to `text/plain` TSV.
  */
+const LARGE_HTML_FAST_TSV_THRESHOLD_BYTES = 4 * 1024 * 1024;
+
 export function parseClipboardData(
   input: { readonly html?: string; readonly plainText?: string },
   options: ClipboardParseOptions = {},
 ): ParsedClipboardGrid {
+  if (
+    input.html &&
+    input.html.length > LARGE_HTML_FAST_TSV_THRESHOLD_BYTES &&
+    input.plainText &&
+    input.plainText.length > 0
+  ) {
+    return parseTsvClipboard(input.plainText, options);
+  }
   if (input.html && input.html.trim().length > 0) {
     const parsedHtml = parseHtmlClipboard(input.html, options);
     if (parsedHtml && parsedHtml.rowCount > 0 && parsedHtml.colCount > 0) {

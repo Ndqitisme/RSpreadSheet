@@ -98,8 +98,11 @@ import { RULE_ICON_SETS, paintRuleIcon } from './rule-icons.js';
 import {
   SCROLLBAR_GUTTER_PX,
   computeDockedScrollbarLayout,
+  computeSmartEffectiveScrollMetrics,
+  measureSmartUsedSpanOffsets,
   type DockedScrollbarLayout,
   type ScrollbarAxis,
+  type SmartUsedSpanOffsets,
 } from './scrollbar.js';
 
 export {
@@ -495,6 +498,9 @@ export class CanvasViewportRenderer {
   private gridCache: GridLayerCacheState | null = null;
   private pendingOverlayOnly = false;
   private _lastRenderUsedGridCache = false;
+  private lockedHorizonWidthPx: number | null = null;
+  private lockedHorizonHeightPx: number | null = null;
+  private usedSpanCache: { readonly key: string; readonly offsets: SmartUsedSpanOffsets } | null = null;
 
   // Reusable scratch objects (0 per-cell GC allocations during 60 FPS scrolling)
   private readonly cellScratch = createEmptyCellCmd();
@@ -625,6 +631,9 @@ export class CanvasViewportRenderer {
 
   setBackend(backend: SheetBackend): void {
     this.backend = backend;
+    this.lockedHorizonWidthPx = null;
+    this.lockedHorizonHeightPx = null;
+    this.usedSpanCache = null;
     this.listDvCache = null;
     this.lastDrawingSheetIdx = -1;
     this.sheetDrawingsCache = null;
@@ -677,20 +686,85 @@ export class CanvasViewportRenderer {
     }
   }
 
+  /** Locks the effective scrollable content span on `axis` during an active thumb drag to prevent mid-drag thumb jumps. */
+  lockScrollbarHorizon(axis: ScrollbarAxis, totalContentSpanPx: number): void {
+    if (!Number.isFinite(totalContentSpanPx) || totalContentSpanPx <= 0) return;
+    if (axis === 'y') this.lockedHorizonHeightPx = totalContentSpanPx;
+    else this.lockedHorizonWidthPx = totalContentSpanPx;
+  }
+
+  /** Releases any temporary thumb-drag horizon lock so effective scroll range settles back to usedRange + buffer. */
+  unlockScrollbarHorizon(): void {
+    if (this.lockedHorizonWidthPx !== null || this.lockedHorizonHeightPx !== null) {
+      this.lockedHorizonWidthPx = null;
+      this.lockedHorizonHeightPx = null;
+      this.invalidateOverlay();
+    }
+  }
+
   /** Computes exact `14 CSS px` Google Sheets docked scrollbar geometry for the active sheet. */
   getScrollbarLayout(metrics?: SheetLayoutMetrics): DockedScrollbarLayout {
-    const resolvedMetrics =
-      metrics ?? this.backend.getSheetMetrics(this.backend.getActiveSheetIndex());
+    const sheetIdx = this.backend.getActiveSheetIndex();
+    const resolvedMetrics = metrics ?? this.backend.getSheetMetrics(sheetIdx);
+    let cachedUsedOffsets: SmartUsedSpanOffsets | null = null;
+    if (!this.backend.hasExplicitFixedScrollFloor?.()) {
+      const cacheKey = `${this.backend.getContentVersion?.() ?? 0}|${sheetIdx}|${resolvedMetrics.rowCount}|${resolvedMetrics.colCount}|${resolvedMetrics.frozenRows}|${resolvedMetrics.frozenCols}|${resolvedMetrics.totalContentWidthPx}|${resolvedMetrics.totalContentHeightPx}`;
+      if (this.usedSpanCache && this.usedSpanCache.key === cacheKey) {
+        cachedUsedOffsets = this.usedSpanCache.offsets;
+      } else {
+        cachedUsedOffsets = measureSmartUsedSpanOffsets(this.backend, sheetIdx, resolvedMetrics);
+        this.usedSpanCache = { key: cacheKey, offsets: cachedUsedOffsets };
+      }
+    }
+    const effectiveMetrics = computeSmartEffectiveScrollMetrics({
+      backend: this.backend,
+      sheetIdx,
+      metrics: resolvedMetrics,
+      viewportWidthCss: this.viewportWidth,
+      viewportHeightCss: this.viewportHeight,
+      zoom: this.zoom,
+      scrollX: this.scrollX,
+      scrollY: this.scrollY,
+      cachedUsedOffsets,
+      lockedWidthPx: this.lockedHorizonWidthPx,
+      lockedHeightPx: this.lockedHorizonHeightPx,
+    });
     return computeDockedScrollbarLayout({
       viewportWidthCss: this.viewportWidth,
       viewportHeightCss: this.viewportHeight,
       zoom: this.zoom,
       scrollX: this.scrollX,
       scrollY: this.scrollY,
-      metrics: resolvedMetrics,
+      metrics: effectiveMetrics,
       hoverAxis: this.hoverScrollAxis,
       activeAxis: this.activeScrollAxis,
     });
+  }
+
+  /**
+   * Computes raw scroll limits against the sheet's full allocated `rowCount` / `colCount`
+   * so wheel / touchpad scrolling can glide smoothly past `usedRange + buffer` up to the sheet end
+   * while expanding the dynamic scrollbar horizon along the way.
+   */
+  getSheetBoundaryMaxScroll(
+    metrics?: SheetLayoutMetrics,
+  ): { readonly maxScrollX: number; readonly maxScrollY: number } {
+    const resolvedMetrics =
+      metrics ?? this.backend.getSheetMetrics(this.backend.getActiveSheetIndex());
+    const fullLayout = computeDockedScrollbarLayout({
+      viewportWidthCss: this.viewportWidth,
+      viewportHeightCss: this.viewportHeight,
+      zoom: this.zoom,
+      scrollX: this.scrollX,
+      scrollY: this.scrollY,
+      metrics: resolvedMetrics,
+      hoverAxis: null,
+      activeAxis: null,
+    });
+    return {
+      maxScrollX: fullLayout.horizontal.maxScrollPx,
+      maxScrollY: fullLayout.vertical.maxScrollPx,
+    };
   }
 
   /** Whether the soft row + column Focus Crosshair highlight is enabled. */
@@ -776,6 +850,7 @@ export class CanvasViewportRenderer {
     this.gridCache = null;
     this.colAxisCache = null;
     this.rowAxisCache = null;
+    this.usedSpanCache = null;
     this.sheetDrawingsCache = null;
   }
 
@@ -883,6 +958,8 @@ export class CanvasViewportRenderer {
     if (typeof this.backend.subscribeSheetChanges !== 'function') return;
     this.sheetChangeUnsub = this.backend.subscribeSheetChanges((ev) => {
       if (ev.kind === 'load' || ev.kind === 'switch' || ev.kind === 'delete') {
+        this.lockedHorizonWidthPx = null;
+        this.lockedHorizonHeightPx = null;
         this.drawingLayer.clear();
         this.sheetDrawingsCache = null;
       }
@@ -3267,9 +3344,9 @@ export class CanvasViewportRenderer {
     const isStrike = cell.strike || Boolean(look?.addFontStyles?.strikethrough);
 
     const fontSizePx = font.sizePx;
-    // Keeps 18px line-height for 10pt-11pt (13.5px-14px) body text so 20px Excel rows fit without clipping
+    // Keeps 18px line-height for 10pt-11pt (13.3px-14.67px) body text so 20px Excel rows fit without clipping
     // and Vietnamese stacked diacritics (`Ấ`, `Ể`, `Ỡ`, `ệ`) stay crisp and unclipped!
-    const lineHeightPx = fontSizePx <= 14 ? 18 : Math.round(fontSizePx * 1.4);
+    const lineHeightPx = fontSizePx <= 15 ? 18 : Math.round(fontSizePx * 1.4);
     const scale = fontSizePx / DEFAULT_FONT.sizePx;
     const cleanUiFamily = normalizeDisplayFontFamily(font.family, false);
     const cleanCjkFamily = normalizeDisplayFontFamily(font.family, true);
@@ -3356,13 +3433,14 @@ export class CanvasViewportRenderer {
     if (!fitsWithoutClip) {
       savedFont = state.lastFont;
       savedFill = state.lastFillStyle;
+      const clipPadY = isSingleLine && cell.hPx <= 22 ? 0 : 1;
       ctx.save();
       ctx.beginPath();
       ctx.rect(
         cell.xPx + 1,
-        cell.yPx + 1,
+        cell.yPx + clipPadY,
         Math.max(0, cell.wPx - 2 - filterRightPad),
-        Math.max(0, cell.hPx - 2),
+        Math.max(0, cell.hPx - clipPadY * 2),
       );
       ctx.clip();
     }

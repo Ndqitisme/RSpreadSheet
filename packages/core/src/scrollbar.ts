@@ -15,6 +15,8 @@ import {
   SCROLLBAR_THUMB_ACTIVE_PX,
   SCROLLBAR_THUMB_IDLE_PX,
 } from '@rspreadsheet/theme';
+import type { SheetBackend, SheetLayoutMetrics } from './backend.js';
+import { EXCEL_MAX_COLS, EXCEL_MAX_ROWS } from './clipboard.js';
 
 export {
   SCROLLBAR_GUTTER_PX,
@@ -361,4 +363,145 @@ export function computeThumbDragScrollPx(
   if (travel <= 0) return 0;
   const ratio = Math.min(1, Math.max(0, (posCss - grabOffsetCss - trackStartCss) / travel));
   return ratio * maxScrollPx;
+}
+
+const SMART_SCROLL_ROW_BUFFER = 16;
+const SMART_SCROLL_COL_BUFFER = 6;
+const SMART_BLANK_ROW_PAD = 12;
+const SMART_BLANK_COL_PAD = 4;
+const SMART_VIEWPORT_PEEK_ROWS = 4;
+const SMART_VIEWPORT_PEEK_COLS = 2;
+
+export interface SmartUsedSpanOffsets {
+  readonly hasUsed: boolean;
+  readonly usedBottomPx: number;
+  readonly usedRightPx: number;
+}
+
+export function measureSmartUsedSpanOffsets(
+  backend: SheetBackend,
+  sheetIdx: number,
+  metrics: SheetLayoutMetrics,
+): SmartUsedSpanOffsets {
+  const defRowH = Math.max(20, metrics.defaultRowHeightPx || 24);
+  const defColW = Math.max(48, metrics.defaultColWidthPx || 100);
+  const used =
+    typeof backend.getUsedVisualBounds === 'function'
+      ? backend.getUsedVisualBounds(sheetIdx)
+      : (() => {
+          const last = backend.getLastUsedCell(sheetIdx);
+          return last.row > 0 || last.col > 0
+            ? { startRow: 0, startCol: 0, endRow: last.row, endCol: last.col }
+            : null;
+        })();
+  if (!used) {
+    return { hasUsed: false, usedBottomPx: 0, usedRightPx: 0 };
+  }
+  const targetRow = Math.min(
+    EXCEL_MAX_ROWS - 1,
+    Math.max(metrics.frozenRows, used.endRow) + SMART_SCROLL_ROW_BUFFER,
+  );
+  const usedBottomPx =
+    targetRow < metrics.rowCount
+      ? backend.getRowOffsetPx(sheetIdx, targetRow) + backend.getRowHeightPx(sheetIdx, targetRow)
+      : metrics.totalContentHeightPx + (targetRow - metrics.rowCount + 1) * defRowH;
+
+  const targetCol = Math.min(
+    EXCEL_MAX_COLS - 1,
+    Math.max(metrics.frozenCols, used.endCol) + SMART_SCROLL_COL_BUFFER,
+  );
+  const usedRightPx =
+    targetCol < metrics.colCount
+      ? backend.getColOffsetPx(sheetIdx, targetCol) + backend.getColWidthPx(sheetIdx, targetCol)
+      : metrics.totalContentWidthPx + (targetCol - metrics.colCount + 1) * defColW;
+
+  return { hasUsed: true, usedBottomPx, usedRightPx };
+}
+
+export interface SmartEffectiveScrollSpanInput {
+  readonly backend: SheetBackend;
+  readonly sheetIdx: number;
+  readonly metrics: SheetLayoutMetrics;
+  readonly viewportWidthCss: number;
+  readonly viewportHeightCss: number;
+  readonly zoom: number;
+  readonly scrollX: number;
+  readonly scrollY: number;
+  readonly cachedUsedOffsets?: SmartUsedSpanOffsets | null;
+  readonly lockedWidthPx?: number | null;
+  readonly lockedHeightPx?: number | null;
+}
+
+/**
+ * Computes Excel / Google Sheets adaptive effective content span `(totalContentWidthPx, totalContentHeightPx)`
+ * bounded to actual used cells/styles/merges/drawings + comfortable breathing buffer, expanding dynamically
+ * with live `scrollX`/`scrollY` and contracting cleanly when data is deleted or scrolled back to origin.
+ */
+export function computeSmartEffectiveScrollMetrics(
+  input: SmartEffectiveScrollSpanInput,
+): DockedScrollbarMetricsInput {
+  const { backend, sheetIdx, metrics } = input;
+  if (backend.hasExplicitFixedScrollFloor?.()) {
+    return metrics;
+  }
+
+  const zoom = Number.isFinite(input.zoom) && input.zoom > 0 ? input.zoom : 1;
+  const gridLogicalW = Math.max(1, input.viewportWidthCss - SCROLLBAR_GUTTER_PX) / zoom;
+  const gridLogicalH = Math.max(1, input.viewportHeightCss - SCROLLBAR_GUTTER_PX) / zoom;
+  const frozenX = Math.max(metrics.rowHeaderWidthPx, metrics.rowHeaderWidthPx + metrics.frozenWidthPx);
+  const frozenY = Math.max(metrics.colHeaderHeightPx, metrics.colHeaderHeightPx + metrics.frozenHeightPx);
+  const visibleContentW = Math.max(1, gridLogicalW - frozenX);
+  const visibleContentH = Math.max(1, gridLogicalH - frozenY);
+
+  const defRowH = Math.max(20, metrics.defaultRowHeightPx || 24);
+  const defColW = Math.max(48, metrics.defaultColWidthPx || 100);
+  const offsets = input.cachedUsedOffsets ?? measureSmartUsedSpanOffsets(backend, sheetIdx, metrics);
+
+  const baseHeightPx = !offsets.hasUsed
+    ? metrics.frozenHeightPx + visibleContentH + SMART_BLANK_ROW_PAD * defRowH
+    : Math.max(
+        metrics.frozenHeightPx + visibleContentH + 6 * defRowH,
+        offsets.usedBottomPx,
+      );
+
+  const baseWidthPx = !offsets.hasUsed
+    ? metrics.frozenWidthPx + visibleContentW + SMART_BLANK_COL_PAD * defColW
+    : Math.max(
+        metrics.frozenWidthPx + visibleContentW + 2 * defColW,
+        offsets.usedRightPx,
+      );
+
+  const liveHeightPx =
+    metrics.frozenHeightPx +
+    input.scrollY +
+    visibleContentH +
+    (input.scrollY > 0.5 ? SMART_VIEWPORT_PEEK_ROWS * defRowH : 0);
+  const liveWidthPx =
+    metrics.frozenWidthPx +
+    input.scrollX +
+    visibleContentW +
+    (input.scrollX > 0.5 ? SMART_VIEWPORT_PEEK_COLS * defColW : 0);
+
+  const maxGridHeightPx =
+    metrics.totalContentHeightPx + Math.max(0, EXCEL_MAX_ROWS - metrics.rowCount) * defRowH;
+  const maxGridWidthPx =
+    metrics.totalContentWidthPx + Math.max(0, EXCEL_MAX_COLS - metrics.colCount) * defColW;
+
+  const effectiveHeightPx = Math.min(
+    maxGridHeightPx,
+    Math.max(baseHeightPx, liveHeightPx, input.lockedHeightPx ?? 0),
+  );
+  const effectiveWidthPx = Math.min(
+    maxGridWidthPx,
+    Math.max(baseWidthPx, liveWidthPx, input.lockedWidthPx ?? 0),
+  );
+
+  return {
+    rowHeaderWidthPx: metrics.rowHeaderWidthPx,
+    colHeaderHeightPx: metrics.colHeaderHeightPx,
+    frozenWidthPx: metrics.frozenWidthPx,
+    frozenHeightPx: metrics.frozenHeightPx,
+    totalContentWidthPx: effectiveWidthPx,
+    totalContentHeightPx: effectiveHeightPx,
+  };
 }

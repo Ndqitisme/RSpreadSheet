@@ -64,6 +64,7 @@ import {
   type ValidationAlert,
   type ValidationListItem,
 } from './rules.js';
+import { splitExcelFormatSections } from './number-format-step.js';
 import {
   Rsf1BorderLineStyle,
   Rsf1CheckboxOverlayFlags,
@@ -1072,6 +1073,13 @@ export interface SheetBackend {
   getSheetMetrics(sheet: number): SheetLayoutMetrics;
   /** Bottom right corner of the cells in use. */
   getLastUsedCell(sheet: number): CellCoord;
+  /**
+   * Bounding range `{ startRow: 0, startCol: 0, endRow, endCol }` of actual data, styles, merges,
+   * and visible drawings on `sheet`, or `null` when the sheet is completely blank.
+   */
+  getUsedVisualBounds?(sheet: number): CellRange | null;
+  /** `true` only on synthetic unmutated fixed-dimension mocks (`new StandaloneLightBackend({ initialRowCount })`). */
+  hasExplicitFixedScrollFloor?(): boolean;
   getRowOffsetPx(sheet: number, row: number): number;
   getRowHeightPx(sheet: number, row: number): number;
   getColOffsetPx(sheet: number, col: number): number;
@@ -3993,7 +4001,7 @@ export class WasmBackendAdapter implements SheetBackend {
 
   listMergedRegions(sheet: number): readonly CellRange[] {
     const engine = this.liveEngine();
-    if (!engine) return [];
+    if (!engine || typeof engine.merges !== 'function') return [];
     return this.cached(`merges:${sheet}`, () => rangesFromFlat(engine.merges(sheet)));
   }
 
@@ -4070,6 +4078,33 @@ export class WasmBackendAdapter implements SheetBackend {
   getLastUsedCell(sheet: number): CellCoord {
     const used = this.liveEngine()?.used_bounds(sheet) ?? [];
     return { row: used[2] ?? 0, col: used[3] ?? 0 };
+  }
+
+  getUsedVisualBounds(sheet: number): CellRange | null {
+    const engine = this.liveEngine();
+    if (!engine || typeof engine.used_bounds !== 'function') return null;
+    return this.cached(`used-visual:${sheet}`, () => {
+      const used = engine.used_bounds(sheet);
+      const merges = typeof engine.merges === 'function' ? this.listMergedRegions(sheet) : [];
+      const drawings = this.getSheetDrawings(sheet);
+      let hasAny = used.length >= 4;
+      let endRow = used[2] ?? 0;
+      let endCol = used[3] ?? 0;
+      for (const m of merges) {
+        hasAny = true;
+        if (m.endRow > endRow) endRow = m.endRow;
+        if (m.endCol > endCol) endCol = m.endCol;
+      }
+      for (const d of drawings) {
+        if (d.hidden) continue;
+        hasAny = true;
+        const dRow = d.toRow ?? d.fromRow;
+        const dCol = d.toCol ?? d.fromCol;
+        if (dRow > endRow && dRow < EXCEL_MAX_ROWS) endRow = dRow;
+        if (dCol > endCol && dCol < EXCEL_MAX_COLS) endCol = dCol;
+      }
+      return hasAny ? { startRow: 0, startCol: 0, endRow, endCol } : null;
+    });
   }
 
   /* ------------------------------------------------------------------------
@@ -4972,6 +5007,9 @@ export class RemoteHostBackendAdapter implements SheetBackend {
   getLastUsedCell(sheet: number): CellCoord {
     return this.fallback.getLastUsedCell(sheet);
   }
+  getUsedVisualBounds(sheet: number): CellRange | null {
+    return this.fallback.getUsedVisualBounds(sheet);
+  }
   getRowOffsetPx(sheet: number, row: number): number {
     return this.fallback.getRowOffsetPx(sheet, row);
   }
@@ -5269,6 +5307,7 @@ interface LightCellRecord {
     wrap?: boolean;
     indent?: number;
     numberFormat?: 'general' | 'number' | 'percent' | 'currency' | 'date' | 'text';
+    numberFormatCode?: string;
     checkbox?: boolean;
     borders?: {
       top?: ClipboardBorderEdge;
@@ -5306,6 +5345,8 @@ interface LightSheetData {
   cells: Map<string, LightCellRecord>;
   maxUsedRow: number;
   maxUsedCol: number;
+  hasUsedContent: boolean;
+  usedBoundsDirty: boolean;
   autoFilterRange: CellRange | null;
   columnFilters: Map<number, Set<string>>;
   columnColorFilters: Map<number, ActiveColorFilter>;
@@ -5381,9 +5422,15 @@ export class StandaloneLightBackend implements SheetBackend {
     this.contentVersion++;
   });
   private workbookInstanceId: string = allocateWorkbookInstanceId();
+  private readonly explicitInitialDimensions: boolean;
+  private hadCellMutations = false;
 
   getWorkbookInstanceId(): string {
     return this.workbookInstanceId;
+  }
+
+  hasExplicitFixedScrollFloor(): boolean {
+    return this.explicitInitialDimensions && !this.hadCellMutations;
   }
 
   private readonly localViewOverrides = new Map<
@@ -5394,6 +5441,8 @@ export class StandaloneLightBackend implements SheetBackend {
   constructor(options: StandaloneLightBackendOptions = {}) {
     this.localeId = options.localeId ?? 'vi-VN';
     this.displayMode = options.mode ?? 'sheet';
+    this.explicitInitialDimensions =
+      options.initialRowCount !== undefined || options.initialColCount !== undefined;
     const rowCount = Math.min(EXCEL_MAX_ROWS, Math.max(50, options.initialRowCount ?? 1_000));
     const colCount = Math.min(EXCEL_MAX_COLS, Math.max(10, options.initialColCount ?? 52));
     const lc = this.localeId.toLowerCase();
@@ -5423,6 +5472,8 @@ export class StandaloneLightBackend implements SheetBackend {
       cells: new Map(),
       maxUsedRow: 0,
       maxUsedCol: 0,
+      hasUsedContent: false,
+      usedBoundsDirty: false,
       autoFilterRange: null,
       columnFilters: new Map(),
       columnColorFilters: new Map(),
@@ -5571,6 +5622,8 @@ export class StandaloneLightBackend implements SheetBackend {
       cells: new Map(s.cells),
       maxUsedRow: s.maxUsedRow,
       maxUsedCol: s.maxUsedCol,
+      hasUsedContent: false,
+      usedBoundsDirty: true,
       autoFilterRange: null,
       columnFilters: new Map(),
       columnColorFilters: new Map(),
@@ -5762,6 +5815,7 @@ export class StandaloneLightBackend implements SheetBackend {
     preserveExistingStyle: boolean,
   ): void {
     if (row < 0 || col < 0 || row >= EXCEL_MAX_ROWS || col >= EXCEL_MAX_COLS) return;
+    this.hadCellMutations = true;
     const sheet = this.getSheet(sheetIdx);
     if (row >= sheet.rowCount) sheet.rowCount = Math.min(EXCEL_MAX_ROWS, row + 100);
     if (col >= sheet.colCount) sheet.colCount = Math.min(EXCEL_MAX_COLS, col + 16);
@@ -5774,8 +5828,8 @@ export class StandaloneLightBackend implements SheetBackend {
     const baseStyle = preserveExistingStyle && existing ? { ...existing.style } : {};
 
     if (input.length === 0) {
-      if (Object.keys(baseStyle).length === 0 && !existing?.comment) {
-        sheet.cells.delete(key);
+      if (!this.hasNonDefaultLightStyle(baseStyle) && !existing?.comment) {
+        if (sheet.cells.delete(key)) sheet.usedBoundsDirty = true;
       } else {
         sheet.cells.set(key, {
           rawInput: '',
@@ -5788,6 +5842,7 @@ export class StandaloneLightBackend implements SheetBackend {
       return;
     }
 
+    sheet.hasUsedContent = true;
     if (row > sheet.maxUsedRow) sheet.maxUsedRow = row;
     if (col > sheet.maxUsedCol) sheet.maxUsedCol = col;
 
@@ -7449,6 +7504,35 @@ export class StandaloneLightBackend implements SheetBackend {
     if (rec.valueKind === 'error' || rec.valueKind === 'text') return String(rec.rawValue);
     if (typeof rec.rawValue !== 'number') return String(rec.rawValue);
 
+    const customCode = rec.style.numberFormatCode;
+    if (customCode && customCode.trim().length > 0 && customCode.toLowerCase() !== 'general') {
+      const sections = splitExcelFormatSections(customCode);
+      const isNegativeWithBranch = rec.rawValue < 0 && sections.length >= 2;
+      const activeSection = isNegativeWithBranch ? sections[1]! : (sections[0] ?? customCode);
+      const dotMatch = /\.(0+)/.exec(activeSection);
+      const fracDigits = dotMatch ? dotMatch[1]!.length : 0;
+      const isPct = activeSection.includes('%');
+      const useGroup = activeSection.includes(',');
+      const symMatch = /[₫¥$€£]/.exec(activeSection);
+      const sym = symMatch ? symMatch[0] : undefined;
+      const numVal = isNegativeWithBranch ? Math.abs(rec.rawValue) : rec.rawValue;
+      const formatted = formatNumberForLocale(numVal, this.localeId, {
+        isPercent: isPct,
+        useGrouping: useGroup,
+        minFractionDigits: fracDigits,
+        maxFractionDigits: fracDigits,
+        ...(sym ? { currencySymbol: sym } : {}),
+      });
+      if (isNegativeWithBranch) {
+        return activeSection.includes('(') && activeSection.includes(')')
+          ? `(${formatted})`
+          : activeSection.includes('-')
+            ? `-${formatted}`
+            : formatted;
+      }
+      return formatted;
+    }
+
     const fmt = rec.style.numberFormat ?? 'general';
     switch (fmt) {
       case 'number':
@@ -7495,13 +7579,101 @@ export class StandaloneLightBackend implements SheetBackend {
 
   clearRangeContents(sheetIdx: number, range: CellRange, _nowMs = Date.now()): void {
     this.pushUndoSnapshot();
+    const sheet = this.getSheet(sheetIdx);
     const r = normalizeRange(range);
-    for (let row = r.startRow; row <= r.endRow; row++) {
-      for (let col = r.startCol; col <= r.endCol; col++) {
-        this.writeCellInternal(sheetIdx, row, col, '', true);
+    const area = (r.endRow - r.startRow + 1) * (r.endCol - r.startCol + 1);
+    if (area > sheet.cells.size * 2) {
+      for (const key of Array.from(sheet.cells.keys())) {
+        const sep = key.indexOf(':');
+        const row = Number(key.slice(0, sep));
+        const col = Number(key.slice(sep + 1));
+        if (cellInRange(row, col, r)) {
+          this.writeCellInternal(sheetIdx, row, col, '', true);
+        }
+      }
+    } else {
+      for (let row = r.startRow; row <= r.endRow; row++) {
+        for (let col = r.startCol; col <= r.endCol; col++) {
+          this.writeCellInternal(sheetIdx, row, col, '', true);
+        }
       }
     }
+    sheet.usedBoundsDirty = true;
     this.recalculateAll();
+  }
+
+  private hasNonDefaultLightStyle(st: LightCellRecord['style']): boolean {
+    if (st.fontFamily) return true;
+    if (st.fontSizePt !== undefined && st.fontSizePt !== 11) return true;
+    if (st.bold || st.italic || st.underline || st.strike || st.wrap || st.checkbox) return true;
+    if (st.fgColor || st.bgColor) return true;
+    if (st.hAlign && st.hAlign !== 'general') return true;
+    if (st.vAlign && st.vAlign !== 'middle') return true;
+    if ((st.indent ?? 0) > 0) return true;
+    if (st.numberFormat && st.numberFormat !== 'general') return true;
+    if (st.numberFormatCode && st.numberFormatCode.toLowerCase() !== 'general') return true;
+    if (st.borders && (st.borders.top || st.borders.right || st.borders.bottom || st.borders.left)) {
+      return true;
+    }
+    return false;
+  }
+
+  private ensureLightUsedBounds(sheet: LightSheetData): void {
+    if (!sheet.usedBoundsDirty) return;
+    let hasAny = false;
+    let maxR = 0;
+    let maxC = 0;
+    for (const [key, rec] of sheet.cells.entries()) {
+      if (
+        rec.valueKind === 'empty' &&
+        !rec.comment &&
+        !this.hasNonDefaultLightStyle(rec.style)
+      ) {
+        continue;
+      }
+      const sep = key.indexOf(':');
+      const row = Number(key.slice(0, sep));
+      const col = Number(key.slice(sep + 1));
+      hasAny = true;
+      if (row > maxR) maxR = row;
+      if (col > maxC) maxC = col;
+    }
+    for (const m of sheet.merges) {
+      hasAny = true;
+      if (m.endRow > maxR) maxR = m.endRow;
+      if (m.endCol > maxC) maxC = m.endCol;
+    }
+    sheet.hasUsedContent = hasAny;
+    sheet.maxUsedRow = hasAny ? maxR : 0;
+    sheet.maxUsedCol = hasAny ? maxC : 0;
+    sheet.usedBoundsDirty = false;
+  }
+
+  private patchAddsNonDefaultLightStyle(patch: CellStylePatch): boolean {
+    if (patch.fontFamily) return true;
+    if (patch.fontSizePt !== undefined && patch.fontSizePt !== 11) return true;
+    if (patch.bold || patch.italic || patch.underline || patch.strike || patch.wrap || patch.checkbox) {
+      return true;
+    }
+    if (patch.fgColor || patch.bgColor) return true;
+    if (patch.hAlign !== undefined && patch.hAlign !== 'general') return true;
+    if (patch.vAlign !== undefined && patch.vAlign !== 'middle') return true;
+    if ((patch.indent ?? 0) > 0) return true;
+    if (patch.numberFormat !== undefined && patch.numberFormat !== 'general') return true;
+    if (
+      patch.numberFormatCode !== undefined &&
+      patch.numberFormatCode.trim().length > 0 &&
+      patch.numberFormatCode.trim().toLowerCase() !== 'general'
+    ) {
+      return true;
+    }
+    if (
+      patch.borders &&
+      (patch.borders.top || patch.borders.right || patch.borders.bottom || patch.borders.left)
+    ) {
+      return true;
+    }
+    return false;
   }
 
   setRangeStyle(
@@ -7510,78 +7682,139 @@ export class StandaloneLightBackend implements SheetBackend {
     patch: CellStylePatch,
     _nowMs = Date.now(),
   ): void {
+    this.hadCellMutations = true;
     this.pushUndoSnapshot();
     const sheet = this.getSheet(sheetIdx);
     const r = normalizeRange(range);
-    for (let row = r.startRow; row <= r.endRow; row++) {
-      for (let col = r.startCol; col <= r.endCol; col++) {
-        const key = `${row}:${col}`;
-        let rec = sheet.cells.get(key);
-        if (!rec) {
-          rec = {
-            rawInput: '',
-            valueKind: 'empty',
-            rawValue: null,
-            style: {},
-          };
-          sheet.cells.set(key, rec);
-        }
+    const area = (r.endRow - r.startRow + 1) * (r.endCol - r.startCol + 1);
+    const addsNonDefault = this.patchAddsNonDefaultLightStyle(patch);
+
+    const applyToCoord = (row: number, col: number): void => {
+      const key = `${row}:${col}`;
+      let rec = sheet.cells.get(key);
+      if (!rec) {
+        if (!addsNonDefault) return;
+        rec = {
+          rawInput: '',
+          valueKind: 'empty',
+          rawValue: null,
+          style: {},
+        };
+        sheet.cells.set(key, rec);
+      }
+      if (addsNonDefault) {
         if (row > sheet.maxUsedRow) sheet.maxUsedRow = row;
         if (col > sheet.maxUsedCol) sheet.maxUsedCol = col;
+      }
 
-        const st = rec.style;
-        if (patch.fontFamily !== undefined) {
-          if (patch.fontFamily === null) delete st.fontFamily;
-          else st.fontFamily = patch.fontFamily;
+      const st = rec.style;
+      if (patch.fontFamily !== undefined) {
+        if (patch.fontFamily === null) delete st.fontFamily;
+        else st.fontFamily = patch.fontFamily;
+      }
+      if (patch.fontSizePt !== undefined) {
+        if (patch.fontSizePt === 11) delete st.fontSizePt;
+        else st.fontSizePt = patch.fontSizePt;
+      }
+      if (patch.bold !== undefined) st.bold = patch.bold;
+      if (patch.italic !== undefined) st.italic = patch.italic;
+      if (patch.underline !== undefined) st.underline = patch.underline;
+      if (patch.strike !== undefined) st.strike = patch.strike;
+      if (patch.fgColor !== undefined) {
+        if (patch.fgColor === null) delete st.fgColor;
+        else st.fgColor = patch.fgColor;
+      }
+      if (patch.bgColor !== undefined) {
+        if (patch.bgColor === null) delete st.bgColor;
+        else st.bgColor = patch.bgColor;
+      }
+      if (patch.hAlign !== undefined) st.hAlign = patch.hAlign;
+      if (patch.vAlign !== undefined) st.vAlign = patch.vAlign;
+      if (patch.wrap !== undefined) st.wrap = patch.wrap;
+      if (patch.indent !== undefined) st.indent = Math.max(0, Math.min(15, patch.indent));
+      if (patch.numberFormatCode !== undefined) {
+        const trimmed = patch.numberFormatCode.trim();
+        if (!trimmed || trimmed.toLowerCase() === 'general') {
+          st.numberFormat = 'general';
+          delete st.numberFormatCode;
+        } else {
+          st.numberFormatCode = trimmed;
+          st.numberFormat =
+            trimmed === '@'
+              ? 'text'
+              : trimmed.includes('%')
+                ? 'percent'
+                : /[₫$€£¥]/.test(trimmed)
+                  ? 'currency'
+                  : 'number';
         }
-        if (patch.fontSizePt !== undefined) st.fontSizePt = patch.fontSizePt;
-        if (patch.bold !== undefined) st.bold = patch.bold;
-        if (patch.italic !== undefined) st.italic = patch.italic;
-        if (patch.underline !== undefined) st.underline = patch.underline;
-        if (patch.strike !== undefined) st.strike = patch.strike;
-        if (patch.fgColor !== undefined) {
-          if (patch.fgColor === null) delete st.fgColor;
-          else st.fgColor = patch.fgColor;
+      } else if (patch.numberFormat !== undefined) {
+        st.numberFormat = patch.numberFormat;
+        delete st.numberFormatCode;
+      }
+      if (patch.checkbox !== undefined) {
+        st.checkbox = patch.checkbox;
+        if (patch.checkbox && rec.valueKind === 'empty') {
+          rec.valueKind = 'boolean';
+          rec.rawValue = false;
+          rec.rawInput = 'FALSE';
         }
-        if (patch.bgColor !== undefined) {
-          if (patch.bgColor === null) delete st.bgColor;
-          else st.bgColor = patch.bgColor;
+      }
+      if (patch.borders !== undefined) {
+        const nextBorders: NonNullable<LightCellRecord['style']['borders']> = {
+          ...(st.borders ?? {}),
+        };
+        if (patch.borders.top !== undefined) {
+          if (patch.borders.top === null) delete nextBorders.top;
+          else nextBorders.top = patch.borders.top;
         }
-        if (patch.hAlign !== undefined) st.hAlign = patch.hAlign;
-        if (patch.vAlign !== undefined) st.vAlign = patch.vAlign;
-        if (patch.wrap !== undefined) st.wrap = patch.wrap;
-        if (patch.indent !== undefined) st.indent = Math.max(0, Math.min(15, patch.indent));
-        if (patch.numberFormat !== undefined) st.numberFormat = patch.numberFormat;
-        if (patch.checkbox !== undefined) {
-          st.checkbox = patch.checkbox;
-          if (patch.checkbox && rec.valueKind === 'empty') {
-            rec.valueKind = 'boolean';
-            rec.rawValue = false;
-            rec.rawInput = 'FALSE';
-          }
+        if (patch.borders.right !== undefined) {
+          if (patch.borders.right === null) delete nextBorders.right;
+          else nextBorders.right = patch.borders.right;
         }
-        if (patch.borders !== undefined) {
-          const nextBorders: NonNullable<LightCellRecord['style']['borders']> = {
-            ...(st.borders ?? {}),
-          };
-          if (patch.borders.top !== undefined) {
-            if (patch.borders.top === null) delete nextBorders.top;
-            else nextBorders.top = patch.borders.top;
-          }
-          if (patch.borders.right !== undefined) {
-            if (patch.borders.right === null) delete nextBorders.right;
-            else nextBorders.right = patch.borders.right;
-          }
-          if (patch.borders.bottom !== undefined) {
-            if (patch.borders.bottom === null) delete nextBorders.bottom;
-            else nextBorders.bottom = patch.borders.bottom;
-          }
-          if (patch.borders.left !== undefined) {
-            if (patch.borders.left === null) delete nextBorders.left;
-            else nextBorders.left = patch.borders.left;
-          }
+        if (patch.borders.bottom !== undefined) {
+          if (patch.borders.bottom === null) delete nextBorders.bottom;
+          else nextBorders.bottom = patch.borders.bottom;
+        }
+        if (patch.borders.left !== undefined) {
+          if (patch.borders.left === null) delete nextBorders.left;
+          else nextBorders.left = patch.borders.left;
+        }
+        if (
+          !nextBorders.top &&
+          !nextBorders.right &&
+          !nextBorders.bottom &&
+          !nextBorders.left
+        ) {
+          delete st.borders;
+        } else {
           st.borders = nextBorders;
         }
+      }
+      if (rec.valueKind === 'empty' && !rec.comment && !this.hasNonDefaultLightStyle(st)) {
+        sheet.cells.delete(key);
+        sheet.usedBoundsDirty = true;
+      } else {
+        sheet.hasUsedContent = true;
+      }
+    };
+
+    if (!addsNonDefault && area > sheet.cells.size * 2) {
+      for (const key of Array.from(sheet.cells.keys())) {
+        const sep = key.indexOf(':');
+        const row = Number(key.slice(0, sep));
+        const col = Number(key.slice(sep + 1));
+        if (cellInRange(row, col, r)) {
+          applyToCoord(row, col);
+        }
+      }
+      sheet.usedBoundsDirty = true;
+      return;
+    }
+
+    for (let row = r.startRow; row <= r.endRow; row++) {
+      for (let col = r.startCol; col <= r.endCol; col++) {
+        applyToCoord(row, col);
       }
     }
   }
@@ -8153,8 +8386,21 @@ export class StandaloneLightBackend implements SheetBackend {
    * -------------------------------------------------------------------------- */
 
   getLastUsedCell(sheetIdx: number): CellCoord {
-    const { maxUsedRow, maxUsedCol } = this.getSheet(sheetIdx);
-    return { row: Math.max(0, maxUsedRow), col: Math.max(0, maxUsedCol) };
+    const sheet = this.getSheet(sheetIdx);
+    this.ensureLightUsedBounds(sheet);
+    return { row: Math.max(0, sheet.maxUsedRow), col: Math.max(0, sheet.maxUsedCol) };
+  }
+
+  getUsedVisualBounds(sheetIdx: number): CellRange | null {
+    const sheet = this.getSheet(sheetIdx);
+    this.ensureLightUsedBounds(sheet);
+    if (!sheet.hasUsedContent) return null;
+    return {
+      startRow: 0,
+      startCol: 0,
+      endRow: Math.max(0, sheet.maxUsedRow),
+      endCol: Math.max(0, sheet.maxUsedCol),
+    };
   }
 
   getPrintSheetSnapshot(sheetIdx: number, workbookTitle = 'RSpreadsheet'): PrintSheetSnapshot {
@@ -8382,8 +8628,12 @@ export class StandaloneLightBackend implements SheetBackend {
     const hidden = new Set<number>();
     if (criteria.length === 0) return hidden;
     const sheet = this.getSheet(sheetIdx);
+    this.ensureLightUsedBounds(sheet);
     const norm = normalizeRange(range);
-    const endRow = Math.min(norm.endRow, sheet.maxUsedRow);
+    const endRow =
+      norm.endRow >= sheet.rowCount - 1
+        ? Math.max(norm.startRow, sheet.maxUsedRow)
+        : norm.endRow;
     for (let r = norm.startRow + 1; r <= endRow; r++) {
       for (const crit of criteria) {
         const snap = this.getCellSnapshot(sheetIdx, r, crit.col);

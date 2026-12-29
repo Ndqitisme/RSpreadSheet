@@ -17,7 +17,7 @@ import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import zlib from 'node:zlib';
 
 import {
@@ -35,13 +35,6 @@ const EMBED_PKG_DIR = path.join(REPO_ROOT, 'packages', 'embed');
 const EMBED_DIST_DIR = path.join(EMBED_PKG_DIR, 'dist');
 const VIEWER_PKG_DIR = path.join(REPO_ROOT, 'packages', 'viewer');
 const ARTIFACT_OUT_DIR = path.join(REPO_ROOT, 'artifacts', 'embed', 'rspreadsheet');
-const CORE_EMPTY_BACKEND_PATH = path.join(
-  REPO_ROOT,
-  'packages',
-  'core',
-  'src',
-  'empty-placeholder-backend.ts',
-);
 
 function shortHash(buf) {
   return crypto.createHash('sha256').update(buf).digest('hex').slice(0, 8);
@@ -82,7 +75,67 @@ export function readGitVersionInfo(cwd = REPO_ROOT) {
  *    `@rspreadsheet/collab`, `node:fs/promises`, `node:zlib`) with zero-byte runtime stubs so
  *    esbuild produces 100% self-contained browser bundles with 0 B collab/xls startup weight.
  */
-function createBrowserIifePlugin({ stripStandaloneBackend = false } = {}) {
+async function packCoreChromeModule(filePath, esbuild) {
+  let src = fs.readFileSync(filePath, 'utf8');
+  const chromeMod = await import(pathToFileURL(filePath).href);
+  const keys = Object.keys(chromeMod.VI_VN_MESSAGES);
+  const enKeys = Object.keys(chromeMod.EN_US_MESSAGES);
+  const zhKeys = Object.keys(chromeMod.ZH_CN_MESSAGES);
+  const mStart = src.indexOf('export const VI_VN_MESSAGES');
+  const mEnd = src.indexOf('export function formatSheetNameList');
+  const symmetric =
+    mStart >= 0 &&
+    mEnd > mStart &&
+    keys.length === enKeys.length &&
+    keys.length === zhKeys.length &&
+    keys.every((k, idx) => k === enKeys[idx] && k === zhKeys[idx] && !k.includes('|'));
+  if (symmetric) {
+    const viVals = keys.map((k) => chromeMod.VI_VN_MESSAGES[k]);
+    const enVals = keys.map((k) => chromeMod.EN_US_MESSAGES[k]);
+    const zhVals = keys.map((k) => chromeMod.ZH_CN_MESSAGES[k]);
+    const packed =
+      `const _K=${JSON.stringify(keys.join('|'))}.split('|');` +
+      `const _M=(v)=>Object.freeze(Object.fromEntries(_K.map((k,i)=>[k,v[i]])));` +
+      `export const VI_VN_MESSAGES=_M(${JSON.stringify(viVals)});` +
+      `export const EN_US_MESSAGES=_M(${JSON.stringify(enVals)});` +
+      `export const ZH_CN_MESSAGES=_M(${JSON.stringify(zhVals)});\n`;
+    src = src.slice(0, mStart) + packed + src.slice(mEnd);
+  }
+  const cssIdx = src.indexOf('export function buildSpreadsheetShadowCss()');
+  if (cssIdx >= 0) {
+    const minCss = (
+      await esbuild.transform(chromeMod.buildSpreadsheetShadowCss(), { loader: 'css', minify: true })
+    ).code.trim();
+    src = src.slice(0, cssIdx) + `export function buildSpreadsheetShadowCss(){return ${JSON.stringify(minCss)};}\n`;
+  }
+  return { contents: src, loader: 'js' };
+}
+
+function packFormulaCatalogModule(filePath) {
+  let src = fs.readFileSync(filePath, 'utf8').replace(/\r\n/g, '\n');
+  const m = src.match(/const RAW_FUNCTIONS = \[([\s\S]*?)\n\];/);
+  if (m) {
+    const rows = Function(`return [${m[1]}]`)();
+    const safe = rows.every(
+      (r) =>
+        Array.isArray(r) &&
+        r.length === 6 &&
+        r.every((c) => typeof c === 'string' && !c.includes('\t') && !c.includes('\n')),
+    );
+    if (safe) {
+      const cats = [...new Set(rows.map((r) => r[1]))];
+      const table = rows.map((r) => `${r[0]}\t${cats.indexOf(r[1])}\t${r[2]}\t${r[3]}\t${r[4]}\t${r[5]}`).join('\n');
+      const repl =
+        `const _C=${JSON.stringify(cats)};` +
+        `const RAW_FUNCTIONS=${JSON.stringify(table)}.split('\\n').map((l)=>{` +
+        `const p=l.split('\\t');return[p[0],_C[+p[1]],p[2],p[3],p[4],p[5]];});`;
+      src = src.replace(m[0], repl);
+    }
+  }
+  return { contents: src, loader: 'js' };
+}
+
+function createBrowserIifePlugin({ stripStandaloneBackend = false, esbuild = null } = {}) {
   const stubbedSpecifiers = new Set([
     '@rspreadsheet/wasm',
     '@rspreadsheet/wasm-xls',
@@ -96,10 +149,34 @@ function createBrowserIifePlugin({ stripStandaloneBackend = false } = {}) {
       if (stripStandaloneBackend) {
         build.onResolve({ filter: /^\.\/default-backend\.js$/ }, (args) => {
           if (args.importer && /[\\/]packages[\\/]core[\\/](src|dist)[\\/]/.test(args.importer)) {
-            return { path: CORE_EMPTY_BACKEND_PATH };
+            const dir = path.dirname(args.importer);
+            const jsCand = path.join(dir, 'empty-placeholder-backend.js');
+            return { path: fs.existsSync(jsCand) ? jsCand : path.join(dir, 'empty-placeholder-backend.ts') };
           }
           return null;
         });
+        build.onResolve({ filter: /^\.\/smart-data-ops\.js$/ }, (args) => {
+          if (args.importer && /[\\/]packages[\\/]core[\\/](src|dist)[\\/]/.test(args.importer)) {
+            return { path: args.path, namespace: 'rs-iife-wasm-smart-stub' };
+          }
+          return null;
+        });
+        build.onLoad({ filter: /.*/, namespace: 'rs-iife-wasm-smart-stub' }, () => ({
+          contents:
+            'const w=()=>{throw new Error("WASM engine required")};' +
+            'export {w as fallbackChangeCase,w as fallbackColumnStats,w as fallbackConvertTextToNumbers,' +
+            'w as fallbackFlashFill,w as fallbackInspectCleanupSuggestions,w as fallbackRandomizeRange,' +
+            'w as fallbackRemoveBlankRows,w as fallbackTrimWhitespace};',
+          loader: 'js',
+        }));
+        if (esbuild) {
+          build.onLoad({ filter: /[\\/]packages[\\/]core[\\/]dist[\\/]chrome\.js$/ }, (args) =>
+            packCoreChromeModule(args.path, esbuild),
+          );
+          build.onLoad({ filter: /[\\/]packages[\\/]core[\\/]dist[\\/]formula-catalog\.js$/ }, (args) =>
+            packFormulaCatalogModule(args.path),
+          );
+        }
       }
       build.onResolve(
         { filter: /^(@rspreadsheet\/(wasm|wasm-xls|collab)|node:(fs\/promises|zlib))$/ },
@@ -341,7 +418,7 @@ async function buildSelfContainedEmbedDist(esbuild, { requireReadme }) {
       __RS_EDITOR_WASM_RAW__: JSON.stringify(editorWasm.rawName),
       __RS_XLS_LOADER_JS__: JSON.stringify(xlsLoaderName),
     },
-    plugins: [createBrowserIifePlugin({ stripStandaloneBackend: true })],
+    plugins: [createBrowserIifePlugin({ stripStandaloneBackend: true, esbuild })],
   });
 
   // 9. Verify emitted IIFE scripts contain zero unresolved `import.meta.url` or bare `@rspreadsheet/` imports

@@ -27,6 +27,7 @@ import {
   normalizeRange,
   parseClipboardData,
   serializeClipboardData,
+  shiftFormula,
   stripCrossWorkbookExternalFormulas,
   type ClipboardSerializedPayload,
   type SupportedLocaleId,
@@ -37,6 +38,14 @@ import {
   canInsertFormulaReferenceAt,
   insertOrReplaceFormulaReference,
 } from './formula-refs.js';
+import {
+  computeDragEdgeAutoScrollStep,
+  expandRangeToMergedClosure,
+  resolveMergedMasterCoord,
+  snapToNearestVisibleRow,
+  stepInsideMultiCellSelection,
+  stepVisibleGridAxis,
+} from './grid-selection-utils.js';
 import type { ValidationAlert } from './rules.js';
 import {
   SCROLLBAR_GUTTER_PX,
@@ -300,6 +309,7 @@ export interface GridPointerEventLike {
   /** Y coordinate relative to canvas top-left in CSS px. */
   readonly offsetY: number;
   readonly button?: number;
+  readonly buttons?: number;
   readonly ctrlKey?: boolean;
   readonly metaKey?: boolean;
   readonly shiftKey?: boolean;
@@ -415,7 +425,7 @@ export interface InputControllerCallbacks {
    */
   onInvalidInput?(
     alert: ValidationAlert,
-    answers: { readonly accept: () => void; readonly cancel: () => void },
+    answers: { readonly accept: () => void; readonly cancel: () => void; readonly retry?: () => void },
   ): void;
   /** The active cell, its place or its contents changed. */
   onActiveCellPlaced?(): void;
@@ -431,6 +441,8 @@ export interface InputControllerOptions {
   readonly ariaActiveCellNode?: AriaLiveElementLike | null;
   readonly readOnly?: boolean;
   readonly callbacks?: InputControllerCallbacks;
+  readonly requestFrame?: (cb: (timestampMs: number) => void) => number;
+  readonly cancelFrame?: (id: number) => void;
 }
 
 
@@ -443,6 +455,8 @@ export class SpreadsheetInputController {
   private readOnly: boolean;
   private resizedTo: number | null = null;
   private readonly callbacks: InputControllerCallbacks;
+  private readonly reqFrame: (cb: (timestampMs: number) => void) => number;
+  private readonly canFrame: (id: number) => void;
 
   // Selection state (supports ClearSelection null state, ArrowOrigin, and Ctrl+Click multi-ranges)
   private activeCell: CellCoord | null = { row: 0, col: 0 };
@@ -470,6 +484,7 @@ export class SpreadsheetInputController {
   private lastEditSource: 'mirror' | 'formula-bar' = 'mirror';
   private editOpeningText = '';
   private editOpenedByTyping = false;
+  private editNavigationMode: 'enter' | 'edit' = 'edit';
   private editDirty = false;
   private editNeedsWrap = false;
   private composing = false;
@@ -480,6 +495,8 @@ export class SpreadsheetInputController {
     readonly sheetIdx: number;
     readonly source: 'mirror' | 'formula-bar';
   } | null = null;
+  private pointModeAnchor: CellCoord | null = null;
+  private pointModeCursor: CellCoord | null = null;
   private pendingCheckboxClick: {
     readonly sheetIdx: number;
     readonly row: number;
@@ -515,8 +532,8 @@ export class SpreadsheetInputController {
         trackLenCss: number;
         thumbLenCss: number;
         maxScrollPx: number;
-        startPosCss: number;
-        readonly startedAtEnd: boolean;
+        readonly initialScrollPx: number;
+        lastPosCss: number;
       }
     | {
         readonly kind: 'scrollbar-track';
@@ -526,7 +543,13 @@ export class SpreadsheetInputController {
       } = null;
 
   private trackRepeatDelayTimer: ReturnType<typeof setTimeout> | null = null;
+  private rawSelectionLead: CellCoord | null = null;
   private trackRepeatIntervalTimer: ReturnType<typeof setInterval> | null = null;
+  private autoScrollRafId: number | null = null;
+  private thumbExpandRafId: number | null = null;
+  private lastDragPointerCss: { readonly x: number; readonly y: number } | null = null;
+  private downPointerCss: { readonly x: number; readonly y: number } | null = null;
+  private hasDraggedMove = false;
 
   private readonly boundHandlers: { readonly type: string; readonly fn: (e: unknown) => void }[] =
     [];
@@ -542,6 +565,16 @@ export class SpreadsheetInputController {
     this.ariaCellNode = options.ariaActiveCellNode ?? null;
     this.readOnly = Boolean(options.readOnly);
     this.callbacks = options.callbacks ?? {};
+    this.reqFrame =
+      options.requestFrame ??
+      (typeof requestAnimationFrame === 'function'
+        ? (cb) => requestAnimationFrame(cb)
+        : (cb) => Number(setTimeout(() => cb(Date.now()), 16)));
+    this.canFrame =
+      options.cancelFrame ??
+      (typeof cancelAnimationFrame === 'function'
+        ? (id) => cancelAnimationFrame(id)
+        : (id) => clearTimeout(id));
 
     this.bindTextareaEvents();
     this.syncSelectionToBackend();
@@ -673,6 +706,7 @@ export class SpreadsheetInputController {
     this.composing = false;
     this.compositionJustEnded = false;
     this.pointModeSpan = null;
+    this.rawSelectionLead = null;
     this.dragMode = null;
     this.pendingCheckboxClick = null;
     this.tabRun = null;
@@ -779,6 +813,7 @@ export class SpreadsheetInputController {
     this.activeCell = null;
     this.selectionAnchor = null;
     this.selectionEnd = null;
+    this.rawSelectionLead = null;
     this.selectionScope = 'cells';
     this.extraRanges = [];
     this.syncSelectionToBackend();
@@ -810,6 +845,7 @@ export class SpreadsheetInputController {
       this.selectionEnd = { row: r, col: c };
     }
     this.selectionScope = 'cells';
+    this.rawSelectionLead = null;
     this.ensureCellVisible(r, c);
     this.syncSelectionToBackend();
     this.repositionTextareaMirror();
@@ -820,7 +856,7 @@ export class SpreadsheetInputController {
     if (!this.leaveEdit(() => this.selectRange(range, focusCell, appendMultiRange))) return;
     const sheetIdx = this.backend.getActiveSheetIndex();
     const metrics = this.backend.getSheetMetrics(sheetIdx);
-    const norm = normalizeRange(range);
+    const norm = expandRangeToMergedClosure(sheetIdx >= 0 ? this.backend : this.backend, sheetIdx, range);
     const r1 = clamp(norm.startRow, 0, metrics.rowCount - 1);
     const c1 = clamp(norm.startCol, 0, metrics.colCount - 1);
     const r2 = clamp(norm.endRow, 0, metrics.rowCount - 1);
@@ -834,10 +870,15 @@ export class SpreadsheetInputController {
 
     this.selectionAnchor = { row: r1, col: c1 };
     this.selectionEnd = { row: r2, col: c2 };
-    this.activeCell = focusCell
-      ? { row: clamp(focusCell.row, r1, r2), col: clamp(focusCell.col, c1, c2) }
-      : { row: r1, col: c1 };
+    const resolvedFocus = focusCell
+      ? resolveMergedMasterCoord(this.backend, sheetIdx, {
+          row: clamp(focusCell.row, r1, r2),
+          col: clamp(focusCell.col, c1, c2),
+        })
+      : resolveMergedMasterCoord(this.backend, sheetIdx, { row: r1, col: c1 });
+    this.activeCell = resolvedFocus;
     this.selectionScope = 'cells';
+    this.rawSelectionLead = null;
     this.ensureCellVisible(this.activeCell.row, this.activeCell.col);
     this.syncSelectionToBackend();
     this.repositionTextareaMirror();
@@ -972,9 +1013,12 @@ export class SpreadsheetInputController {
     this.editSheetIdx = sheetIdx;
     this.lastEditSource = shouldFocusMirror ? 'mirror' : 'formula-bar';
     this.editOpenedByTyping = Boolean(options.byTyping);
+    this.editNavigationMode = options.byTyping ? 'enter' : 'edit';
     this.editOpeningText = snap.editText;
     this.editDirty = Boolean(options.byTyping);
     this.editNeedsWrap = false;
+    this.pointModeAnchor = null;
+    this.pointModeCursor = null;
 
     if (options.initialText !== undefined) {
       this.textarea.value = options.initialText;
@@ -1044,21 +1088,28 @@ export class SpreadsheetInputController {
   }
 
   /** Syncs Formula Bar text directly into the active edit buffer. */
-  setDraftFromFormulaBar(nextText: string, caretPos?: number): void {
+  setDraftFromFormulaBar(nextText: string, caretPos?: number, needsWrap = false): void {
     if (this.readOnly) return;
     this.pointModeSpan = null;
+    this.pointModeAnchor = null;
+    this.pointModeCursor = null;
     this.lastEditSource = 'formula-bar';
     const clamped = clamp(caretPos ?? nextText.length, 0, nextText.length);
     if (!this.editing) {
-      this.startEdit({ initialText: nextText, byTyping: false, focusMirror: false });
+      const sheetIdx = this.backend.getActiveSheetIndex();
+      const ac = this.activeCell ?? this.getTopLeftVisibleCell();
+      const wasBlank = this.backend.getCellSnapshot(sheetIdx, ac.row, ac.col).editText === '';
+      this.startEdit({ initialText: nextText, byTyping: wasBlank, focusMirror: false });
       this.textarea.selectionStart = clamped;
       this.textarea.selectionEnd = clamped;
       this.editDirty = true;
+      if (needsWrap) this.editNeedsWrap = true;
     } else {
       this.textarea.value = nextText;
       this.textarea.selectionStart = clamped;
       this.textarea.selectionEnd = clamped;
       this.editDirty = true;
+      if (needsWrap) this.editNeedsWrap = true;
       this.repositionTextareaMirror();
       this.callbacks.onEditDraftChange?.(this.textarea.value, true, clamped);
     }
@@ -1098,6 +1149,118 @@ export class SpreadsheetInputController {
     return !this.editing;
   }
 
+  /**
+   * Excel `Ctrl+Enter`: fills every selected master cell across `allSelectedRanges` with the current
+   * edit draft (shifting relative formula references from `editCoord`) in a single Undo batch while
+   * keeping the multi-cell selection intact.
+   */
+  commitEditToSelection(then?: () => void): boolean {
+    if (!this.editing || !this.editCoord) return false;
+    const origin = this.editCoord;
+    const sheetIdx = this.editSheetIdx;
+    const rawDraft = this.textarea.value;
+    const isFormulaDraft = rawDraft.trimStart().startsWith('=');
+    const ranges = this.allSelectedRanges;
+    const metrics = this.backend.getSheetMetrics(sheetIdx);
+    const lastUsed = this.backend.getLastUsedCell(sheetIdx);
+    const seen = new Set<string>();
+    const targets: { readonly row: number; readonly col: number; readonly value: string }[] = [];
+
+    for (const rawRange of ranges) {
+      const r = normalizeRange(rawRange);
+      const endRow =
+        r.endRow >= metrics.rowCount - 1 ? Math.max(r.startRow, lastUsed.row) : r.endRow;
+      const endCol =
+        r.endCol >= metrics.colCount - 1 ? Math.max(r.startCol, lastUsed.col) : r.endCol;
+      for (let row = r.startRow; row <= endRow; row++) {
+        for (let col = r.startCol; col <= endCol; col++) {
+          const merge = this.backend.getMergedRegionAt(sheetIdx, row, col);
+          if (merge && (merge.startRow !== row || merge.startCol !== col)) continue;
+          const key = `${row}:${col}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          const value = isFormulaDraft
+            ? shiftFormula(rawDraft, row - origin.row, col - origin.col)
+            : rawDraft;
+          targets.push({ row, col, value });
+        }
+      }
+    }
+
+    const { onInvalidInput } = this.callbacks;
+    if (this.backend.validateInput) {
+      let firstAlert: ValidationAlert | null = null;
+      for (const t of targets) {
+        const alert = this.backend.validateInput(sheetIdx, t.row, t.col, t.value);
+        if (alert) {
+          firstAlert = alert;
+          if (alert.style === 'stop') break;
+        }
+      }
+      if (firstAlert) {
+        if (onInvalidInput) {
+          const captured = firstAlert;
+          onInvalidInput(captured, {
+            accept: () => {
+              if (captured.style !== 'stop') {
+                this.finishFillEditTargets(sheetIdx, targets);
+                then?.();
+              }
+            },
+            cancel: () => this.cancelEdit(),
+          });
+        }
+        return false;
+      }
+    }
+
+    this.finishFillEditTargets(sheetIdx, targets);
+    then?.();
+    return true;
+  }
+
+  private finishFillEditTargets(
+    sheetIdx: number,
+    targets: readonly { readonly row: number; readonly col: number; readonly value: string }[],
+  ): void {
+    const needsWrap = this.editNeedsWrap;
+    this.editing = false;
+    this.editCoord = null;
+    this.editDirty = false;
+    this.editOpenedByTyping = false;
+    this.editNeedsWrap = false;
+    this.pointModeSpan = null;
+    this.pointModeAnchor = null;
+    this.pointModeCursor = null;
+    this.textarea.value = '';
+
+    const now = Date.now();
+    this.edit((b) =>
+      b.batch(() => {
+        for (const t of targets) {
+          b.setCellInput(sheetIdx, t.row, t.col, t.value, now);
+          if (needsWrap || t.value.includes('\n')) {
+            b.setRangeStyle(
+              sheetIdx,
+              { startRow: t.row, startCol: t.col, endRow: t.row, endCol: t.col },
+              { wrap: true },
+              now,
+            );
+          }
+          this.callbacks.onCommitCell?.({ row: t.row, col: t.col }, t.value);
+        }
+      }),
+    );
+    if (this.backend.getActiveSheetIndex() !== sheetIdx) {
+      this.backend.setActiveSheetIndex(sheetIdx);
+      this.callbacks.onSheetSwitched?.(sheetIdx);
+    }
+    this.syncSelectionToBackend();
+    this.repositionTextareaMirror();
+    this.callbacks.onEditDraftChange?.('', false);
+    this.updateAriaAnnouncement();
+  }
+
   /** Whether the open edit has something to write. */
   private get hasDraft(): boolean {
     return this.editOpenedByTyping || this.editDirty || this.textarea.value !== this.editOpeningText;
@@ -1121,6 +1284,8 @@ export class SpreadsheetInputController {
     this.editOpenedByTyping = false;
     this.editNeedsWrap = false;
     this.pointModeSpan = null;
+    this.pointModeAnchor = null;
+    this.pointModeCursor = null;
     this.textarea.value = '';
 
     if (shouldWrite) {
@@ -1160,6 +1325,8 @@ export class SpreadsheetInputController {
     this.editOpenedByTyping = false;
     this.editNeedsWrap = false;
     this.pointModeSpan = null;
+    this.pointModeAnchor = null;
+    this.pointModeCursor = null;
     this.textarea.value = '';
     if (this.backend.getActiveSheetIndex() !== returnSheetIdx) {
       this.backend.setActiveSheetIndex(returnSheetIdx);
@@ -1313,8 +1480,12 @@ export class SpreadsheetInputController {
 
     if (this.editing && sheetIdx === this.editSheetIdx) {
       const tokens = this.renderer?.themeTokens;
-      const lineHeightPx = Math.max(18, Math.round(19 * zoom));
-      const padV = Math.max(2, Math.round(3 * zoom));
+      const editCell = this.editCoord ?? ac;
+      const cellPt = this.backend.getCellSnapshot(sheetIdx, editCell.row, editCell.col).style.fontSizePt ?? 11;
+      const baseFontPx = Math.max(13.5, Math.min(48, Math.round(((cellPt * 4) / 3) * 2) / 2));
+      const fontPx = Math.round(baseFontPx * zoom * 10) / 10;
+      const lineHeightPx = Math.max(18, Math.ceil(fontPx * 1.36));
+      const padV = Math.max(2, Math.round(2.5 * zoom));
       const padH = Math.max(4, Math.round(6 * zoom));
       st['opacity'] = '1';
       st['pointerEvents'] = 'auto';
@@ -1324,21 +1495,38 @@ export class SpreadsheetInputController {
       st['caretColor'] = tokens ? tokens.cellText : 'auto';
       st['border'] = `2px solid ${tokens ? tokens.accent : 'var(--rs-accent, #1A73E8)'}`;
       st['outline'] = 'none';
-      st['fontSize'] = `${Math.round(13.5 * zoom * 10) / 10}px`;
+      st['fontSize'] = `${fontPx}px`;
       st['lineHeight'] = `${lineHeightPx}px`;
       st['padding'] = `${padV}px ${padH}px`;
       st['resize'] = 'none';
 
-      const lineCount = this.textarea.value.split('\n').length;
+      const textLines = this.textarea.value.split('\n');
+      let maxLineChars = 0;
+      for (const ln of textLines) {
+        if (ln.length > maxLineChars) maxLineChars = ln.length;
+      }
+      const maxAvailableW = Math.max(48, Math.floor(gridVwCss - clampedX - 4));
+      const estCharW = fontPx * 0.62;
+      const desiredW = Math.max(
+        48,
+        Math.round(cellW),
+        Math.ceil((maxLineChars + 2) * estCharW + padH * 2 + 12),
+      );
+      st['width'] = `${Math.min(maxAvailableW, desiredW)}px`;
+
+      const minSingleLineH = lineHeightPx + padV * 2 + 4;
+      const lineCount = textLines.length;
       const minLinesH =
-        lineCount > 1 ? lineCount * lineHeightPx + padV * 2 + 4 : baseHeight;
+        lineCount > 1
+          ? lineCount * lineHeightPx + padV * 2 + 4
+          : Math.max(baseHeight, minSingleLineH);
       const scrollH = (this.textarea as { readonly scrollHeight?: number }).scrollHeight;
       const desiredH = Math.max(
         baseHeight,
         minLinesH,
         typeof scrollH === 'number' && scrollH > 0 ? scrollH + 4 : 0,
       );
-      const maxAvailableH = Math.max(baseHeight, Math.floor(gridVhCss - clampedY - 4));
+      const maxAvailableH = Math.max(minSingleLineH, Math.floor(gridVhCss - clampedY - 4));
       if (desiredH > maxAvailableH) {
         st['height'] = `${maxAvailableH}px`;
         st['overflow'] = 'auto';
@@ -1463,6 +1651,29 @@ export class SpreadsheetInputController {
         this.callbacks.onEditDraftChange?.(this.textarea.value, true, nextCaret);
         return true;
       }
+      if (key === 'F2' && !ctrl && !alt && !shift) {
+        ev.preventDefault?.();
+        this.editNavigationMode = this.editNavigationMode === 'enter' ? 'edit' : 'enter';
+        this.pointModeSpan = null;
+        this.pointModeAnchor = null;
+        this.pointModeCursor = null;
+        return true;
+      }
+      if (
+        (key === 'ArrowUp' || key === 'ArrowDown' || key === 'ArrowLeft' || key === 'ArrowRight') &&
+        !alt
+      ) {
+        const dr = key === 'ArrowDown' ? 1 : key === 'ArrowUp' ? -1 : 0;
+        const dc = key === 'ArrowRight' ? 1 : key === 'ArrowLeft' ? -1 : 0;
+        if (this.tryHandleEditArrowPointOrCommit(ev, dr, dc, shift, ctrl)) {
+          return true;
+        }
+      }
+      if (key === 'Enter' && ctrl && !alt && !shift) {
+        ev.preventDefault?.();
+        this.commitEditToSelection();
+        return true;
+      }
       if (key === 'Enter' && !ctrl && !alt) {
         ev.preventDefault?.();
         const move = (): void => this.moveByTabOrEnter(shift ? -1 : 1, 0);
@@ -1563,6 +1774,34 @@ export class SpreadsheetInputController {
         this.selectRange(this.backend.getCurrentRegion(this.backend.getActiveSheetIndex(), row, col));
         return true;
       }
+      if (lower === 'a' && !shift) {
+        ev.preventDefault?.();
+        const sheetIdx = this.backend.getActiveSheetIndex();
+        const ac = this.activeCell;
+        if (this.selectionScope !== 'all' && ac && this.backend.getCurrentRegion) {
+          const region = expandRangeToMergedClosure(
+            this.backend,
+            sheetIdx,
+            this.backend.getCurrentRegion(sheetIdx, ac.row, ac.col),
+          );
+          const hasRegionBlock =
+            region.endRow > region.startRow || region.endCol > region.startCol;
+          const cur = this.currentPrimaryRange;
+          const alreadyCoversRegion =
+            cur !== null &&
+            this.extraRanges.length === 0 &&
+            cur.startRow === region.startRow &&
+            cur.endRow === region.endRow &&
+            cur.startCol === region.startCol &&
+            cur.endCol === region.endCol;
+          if (hasRegionBlock && !alreadyCoversRegion) {
+            this.selectRange(region, ac, false);
+            return true;
+          }
+        }
+        this.selectAll();
+        return true;
+      }
       if (lower === 'a') {
         ev.preventDefault?.();
         this.selectAll();
@@ -1577,13 +1816,13 @@ export class SpreadsheetInputController {
         const stamp = formatExcelQuickDateOrTime(shift || key === ':');
         const coord = this.activeCell;
         const sheetIdx = this.backend.getActiveSheetIndex();
-        this.edit((b) =>
-          b.batch(() => {
-            b.setCellInput(sheetIdx, coord.row, coord.col, stamp, Date.now());
-            this.callbacks.onCommitCell?.(coord, stamp);
-          }),
-        );
-        this.updateAriaAnnouncement();
+        this.writeValidatedCell(sheetIdx, coord, stamp, {
+          onRetry: () => {
+            this.selectCell(coord.row, coord.col, false);
+            this.startEdit({ initialText: stamp, byTyping: true, focusMirror: true });
+            this.textarea.select?.();
+          },
+        });
         return true;
       }
     }
@@ -1691,6 +1930,12 @@ export class SpreadsheetInputController {
     }
 
     if (key === 'Escape') {
+      if (this.dragMode) {
+        ev.preventDefault?.();
+        ev.stopPropagation?.();
+        this.abortActiveDragWithRevert();
+        return true;
+      }
       if (this.formatPainter) {
         ev.preventDefault?.();
         ev.stopPropagation?.();
@@ -1827,24 +2072,45 @@ export class SpreadsheetInputController {
 
         if (checkboxes.length > 0) {
           ev.preventDefault?.();
-          // Atomic multi-checkbox rule: if ANY unchecked -> check all, else uncheck all
           const nextChecked = checkboxes.some((cb) => !cb.checked);
           const val = nextChecked ? 'TRUE' : 'FALSE';
-          const now = Date.now();
-          this.edit((b) =>
-            b.batch(() => {
-              for (const cb of checkboxes) {
-                b.setCellInput(sheetIdx, cb.row, cb.col, val, now);
-              }
-            }),
+          const firstBlocked = checkboxes.find(
+            (cb) => (this.backend.validateInput?.(sheetIdx, cb.row, cb.col, val) ?? null) !== null,
           );
-          this.updateAriaAnnouncement();
+          const performToggle = (): void => {
+            const now = Date.now();
+            this.edit((b) =>
+              b.batch(() => {
+                for (const cb of checkboxes) {
+                  b.setCellInput(sheetIdx, cb.row, cb.col, val, now);
+                }
+              }),
+            );
+            this.updateAriaAnnouncement();
+          };
+          if (firstBlocked) {
+            const alert = this.backend.validateInput!(sheetIdx, firstBlocked.row, firstBlocked.col, val)!;
+            this.callbacks.onInvalidInput?.(alert, {
+              accept: () => {
+                if (alert.style !== 'stop') performToggle();
+              },
+              cancel: () => {},
+            });
+            return true;
+          }
+          performToggle();
           return true;
         }
       }
     }
 
-    if ((key === 'Delete' || key === 'Backspace') && !ctrl && !alt && !this.readOnly) {
+    if (key === 'Backspace' && !ctrl && !alt && !this.readOnly) {
+      ev.preventDefault?.();
+      this.startEdit({ initialText: '', byTyping: true, focusMirror: true });
+      return true;
+    }
+
+    if (key === 'Delete' && !ctrl && !alt && !this.readOnly) {
       ev.preventDefault?.();
       const sheetIdx = this.backend.getActiveSheetIndex();
       const ranges = this.allSelectedRanges;
@@ -1873,17 +2139,204 @@ export class SpreadsheetInputController {
     return false;
   }
 
+  /**
+   * Validates `value` against Data Validation at `(sheetIdx, coord)` before writing:
+   * - `stop` rules never write (even if `accept()` is invoked).
+   * - `warning` / `information` rules wait for `onInvalidInput` confirmation when attached.
+   */
+  writeValidatedCell(
+    sheetIdx: number,
+    coord: CellCoord,
+    value: string,
+    opts?: { readonly onCommitted?: () => void; readonly onRetry?: () => void },
+  ): boolean {
+    const commitNow = (): void => {
+      this.edit((b) =>
+        b.batch(() => {
+          b.setCellInput(sheetIdx, coord.row, coord.col, value, Date.now());
+          this.callbacks.onCommitCell?.(coord, value);
+        }),
+      );
+      this.updateAriaAnnouncement();
+      opts?.onCommitted?.();
+    };
+    const alert = this.backend.validateInput?.(sheetIdx, coord.row, coord.col, value) ?? null;
+    if (!alert) {
+      commitNow();
+      return true;
+    }
+    const { onInvalidInput } = this.callbacks;
+    if (onInvalidInput) {
+      onInvalidInput(alert, {
+        accept: () => {
+          if (alert.style !== 'stop') commitNow();
+        },
+        cancel: () => {},
+        ...(opts?.onRetry ? { retry: opts.onRetry } : {}),
+      });
+    }
+    return false;
+  }
+
+  /**
+   * Handles Excel `F2` (`Enter` <-> `Edit` mode toggle) and `Arrow` / `Shift+Arrow` Point Mode
+   * cell/range reference insertion when focus is inside the Formula Bar (`fx`).
+   */
+  handleFormulaBarEditKey(ev: GridKeyEventLike): boolean {
+    if (this.readOnly) return false;
+    const ctrl = Boolean(ev.ctrlKey || ev.metaKey);
+    const alt = Boolean(ev.altKey);
+    const shift = Boolean(ev.shiftKey);
+
+    if (ev.key === 'F2' && !ctrl && !alt && !shift) {
+      ev.preventDefault?.();
+      if (!this.editing) {
+        this.startEdit({ byTyping: false, focusMirror: false });
+      } else {
+        this.editNavigationMode = this.editNavigationMode === 'enter' ? 'edit' : 'enter';
+        this.pointModeSpan = null;
+        this.pointModeAnchor = null;
+        this.pointModeCursor = null;
+      }
+      this.lastEditSource = 'formula-bar';
+      return true;
+    }
+
+    if (
+      !alt &&
+      (ev.key === 'ArrowUp' ||
+        ev.key === 'ArrowDown' ||
+        ev.key === 'ArrowLeft' ||
+        ev.key === 'ArrowRight')
+    ) {
+      if (!this.editing) {
+        const fb = this.callbacks.getFormulaBarState?.();
+        if (!fb || !fb.value.trimStart().startsWith('=')) return false;
+        this.setDraftFromFormulaBar(fb.value, fb.selectionStart);
+      }
+      if (this.pointModeSpan === null && this.editNavigationMode !== 'enter') {
+        return false;
+      }
+      this.lastEditSource = 'formula-bar';
+      const dr = ev.key === 'ArrowDown' ? 1 : ev.key === 'ArrowUp' ? -1 : 0;
+      const dc = ev.key === 'ArrowRight' ? 1 : ev.key === 'ArrowLeft' ? -1 : 0;
+      return this.tryHandleEditArrowPointOrCommit(ev, dr, dc, shift, ctrl);
+    }
+
+    return false;
+  }
+
+  private tryHandleEditArrowPointOrCommit(
+    ev: GridKeyEventLike,
+    dr: number,
+    dc: number,
+    shift: boolean,
+    ctrl: boolean,
+  ): boolean {
+    const fbState = this.callbacks.getFormulaBarState?.() ?? null;
+    const source: 'mirror' | 'formula-bar' =
+      fbState?.focused || (this.lastEditSource === 'formula-bar' && fbState !== null)
+        ? 'formula-bar'
+        : 'mirror';
+    const draft = source === 'formula-bar' && fbState ? fbState.value : this.textarea.value;
+    const selStart =
+      source === 'formula-bar' && fbState ? fbState.selectionStart : this.textarea.selectionStart;
+    const selEnd =
+      source === 'formula-bar' && fbState ? fbState.selectionEnd : this.textarea.selectionEnd;
+
+    const continuingSpan =
+      this.pointModeSpan !== null &&
+      selStart === this.pointModeSpan.end &&
+      selEnd === this.pointModeSpan.end &&
+      this.pointModeSpan.end <= draft.length;
+
+    if (
+      draft.trimStart().startsWith('=') &&
+      (continuingSpan || (this.editNavigationMode === 'enter' && canInsertFormulaReferenceAt(draft, selStart)))
+    ) {
+      ev.preventDefault?.();
+      const sheetIdx = this.backend.getActiveSheetIndex();
+      const metrics = this.backend.getSheetMetrics(sheetIdx);
+      const originBase =
+        sheetIdx === this.editSheetIdx && this.editCoord
+          ? this.editCoord
+          : (this.activeCell ?? { row: 0, col: 0 });
+      const stepFrom = continuingSpan ? (this.pointModeCursor ?? originBase) : originBase;
+      const stepped = ctrl
+        ? this.computeCtrlArrowTarget(sheetIdx, stepFrom.row, stepFrom.col, dr, dc, metrics.rowCount, metrics.colCount)
+        : this.stepVisibleAxis(sheetIdx, stepFrom.row, stepFrom.col, dr, dc, metrics.rowCount, metrics.colCount);
+      const nextCursor = resolveMergedMasterCoord(this.backend, sheetIdx, stepped);
+      const anchor =
+        continuingSpan && shift ? (this.pointModeAnchor ?? nextCursor) : nextCursor;
+      this.pointModeAnchor = anchor;
+      this.pointModeCursor = nextCursor;
+
+      const refRange =
+        anchor.row === nextCursor.row && anchor.col === nextCursor.col
+          ? { startRow: nextCursor.row, startCol: nextCursor.col, endRow: nextCursor.row, endCol: nextCursor.col }
+          : expandRangeToMergedClosure(this.backend, sheetIdx, {
+              startRow: anchor.row,
+              startCol: anchor.col,
+              endRow: nextCursor.row,
+              endCol: nextCursor.col,
+            });
+      const replaceStart = continuingSpan ? this.pointModeSpan!.start : selStart;
+      const replaceEnd = continuingSpan ? this.pointModeSpan!.end : selEnd;
+      const targetSheetName =
+        sheetIdx !== this.editSheetIdx ? (this.backend.listSheets()[sheetIdx]?.name ?? null) : null;
+      const inserted = insertOrReplaceFormulaReference(
+        draft,
+        replaceStart,
+        replaceEnd,
+        refRange,
+        this.backend.getLocale(),
+        targetSheetName,
+      );
+      this.applyPointModeInsert(inserted.text, inserted.tokenStart, inserted.tokenEnd, sheetIdx, source);
+      this.ensureCellVisible(nextCursor.row, nextCursor.col);
+      return true;
+    }
+
+    if (this.editNavigationMode === 'enter' && source === 'mirror' && !shift) {
+      ev.preventDefault?.();
+      const move = (): void => this.navigateByArrow(dr, dc, false, ctrl);
+      if (this.leaveEdit(move)) move();
+      return true;
+    }
+    return false;
+  }
+
+  private applyClosedCellSelection(sheetIdx: number, anchor: CellCoord, rawEnd: CellCoord): void {
+    const ac = this.activeCell ?? anchor;
+    const closed = expandRangeToMergedClosure(this.backend, sheetIdx, {
+      startRow: anchor.row,
+      startCol: anchor.col,
+      endRow: rawEnd.row,
+      endCol: rawEnd.col,
+    });
+    const down = rawEnd.row >= ac.row;
+    const right = rawEnd.col >= ac.col;
+    this.selectionAnchor = {
+      row: down ? closed.startRow : closed.endRow,
+      col: right ? closed.startCol : closed.endCol,
+    };
+    this.selectionEnd = {
+      row: down ? closed.endRow : closed.startRow,
+      col: right ? closed.endCol : closed.startCol,
+    };
+  }
+
   private extendSelectionTo(row: number, col: number): void {
     const sheetIdx = this.backend.getActiveSheetIndex();
     const metrics = this.backend.getSheetMetrics(sheetIdx);
     const r = clamp(row, 0, metrics.rowCount - 1);
     const c = clamp(col, 0, metrics.colCount - 1);
     const ac = this.activeCell ?? this.getTopLeftVisibleCell();
-    const anchor = this.selectionAnchor ?? ac;
+    const origin = resolveMergedMasterCoord(this.backend, sheetIdx, ac);
 
     this.selectionScope = 'cells';
-    this.selectionAnchor = anchor;
-    this.selectionEnd = { row: r, col: c };
+    this.rawSelectionLead = { row: r, col: c };
+    this.applyClosedCellSelection(sheetIdx, origin, this.rawSelectionLead);
     this.ensureCellVisible(r, c);
     this.syncSelectionToBackend();
     this.updateAriaAnnouncement();
@@ -1895,15 +2348,14 @@ export class SpreadsheetInputController {
     const ac = this.activeCell ?? this.getTopLeftVisibleCell();
 
     if (!extendSelection) {
-      // Plain Arrow key:
-      // Per ReoGrid NOTICE.md (2026-10-30), ALWAYS move from `activeCell` (`ArrowOrigin`),
-      // even after a whole-row (`endCol = maxCols - 1`) or whole-column (`endRow = maxRows - 1`) selection!
       let baseRow = ac.row;
       let baseCol = ac.col;
       const merge = this.backend.getMergedRegionAt(sheetIdx, baseRow, baseCol);
       if (merge && !jumpEdge) {
         if (dr > 0) baseRow = merge.endRow;
+        if (dr < 0) baseRow = merge.startRow;
         if (dc > 0) baseCol = merge.endCol;
+        if (dc < 0) baseCol = merge.startCol;
       }
 
       const target = jumpEdge
@@ -1914,7 +2366,7 @@ export class SpreadsheetInputController {
       return;
     }
 
-    // Shift+Arrow: extends from the moving end (`selectionEnd`), leaving `selectionAnchor` and `activeCell` intact!
+    const origin = resolveMergedMasterCoord(this.backend, sheetIdx, ac);
     const anchor = this.selectionAnchor ?? ac;
     const moving = this.selectionEnd ?? ac;
 
@@ -1924,20 +2376,36 @@ export class SpreadsheetInputController {
         ? this.computeCtrlArrowTarget(sheetIdx, moving.row, ac.col, dr, 0, metrics.rowCount, metrics.colCount)
         : this.stepVisibleAxis(sheetIdx, moving.row, ac.col, dr, 0, metrics.rowCount, metrics.colCount);
       nextEnd = { row: target.row, col: metrics.colCount - 1 };
+      this.selectionAnchor = anchor;
+      this.selectionEnd = nextEnd;
     } else if (this.selectionScope === 'whole-cols' && dr === 0) {
       const target = jumpEdge
         ? this.computeCtrlArrowTarget(sheetIdx, ac.row, moving.col, 0, dc, metrics.rowCount, metrics.colCount)
         : this.stepVisibleAxis(sheetIdx, ac.row, moving.col, 0, dc, metrics.rowCount, metrics.colCount);
       nextEnd = { row: metrics.rowCount - 1, col: target.col };
+      this.selectionAnchor = anchor;
+      this.selectionEnd = nextEnd;
     } else {
       this.selectionScope = 'cells';
+      const lead = this.rawSelectionLead ?? origin;
+      let stepRow = lead.row;
+      let stepCol = lead.col;
+      if (!jumpEdge) {
+        const leadMerge = this.backend.getMergedRegionAt(sheetIdx, lead.row, lead.col);
+        if (leadMerge) {
+          if (dr < 0) stepRow = leadMerge.startRow;
+          else if (dr > 0) stepRow = leadMerge.endRow;
+          if (dc < 0) stepCol = leadMerge.startCol;
+          else if (dc > 0) stepCol = leadMerge.endCol;
+        }
+      }
       nextEnd = jumpEdge
-        ? this.computeCtrlArrowTarget(sheetIdx, moving.row, moving.col, dr, dc, metrics.rowCount, metrics.colCount)
-        : this.stepVisibleAxis(sheetIdx, moving.row, moving.col, dr, dc, metrics.rowCount, metrics.colCount);
+        ? this.computeCtrlArrowTarget(sheetIdx, stepRow, stepCol, dr, dc, metrics.rowCount, metrics.colCount)
+        : this.stepVisibleAxis(sheetIdx, stepRow, stepCol, dr, dc, metrics.rowCount, metrics.colCount);
+      this.rawSelectionLead = nextEnd;
+      this.applyClosedCellSelection(sheetIdx, origin, nextEnd);
     }
 
-    this.selectionAnchor = anchor;
-    this.selectionEnd = nextEnd;
     this.ensureCellVisible(
       this.selectionScope === 'whole-cols' ? ac.row : nextEnd.row,
       this.selectionScope === 'whole-rows' ? ac.col : nextEnd.col,
@@ -1955,15 +2423,7 @@ export class SpreadsheetInputController {
     rowCount: number,
     colCount: number,
   ): CellCoord {
-    let nr = clamp(row + dr, 0, rowCount - 1);
-    let nc = clamp(col + dc, 0, colCount - 1);
-    while (dr !== 0 && nr > 0 && nr < rowCount - 1 && this.backend.isRowHidden(sheetIdx, nr)) {
-      nr += dr;
-    }
-    while (dc !== 0 && nc > 0 && nc < colCount - 1 && this.backend.isColHidden(sheetIdx, nc)) {
-      nc += dc;
-    }
-    return { row: clamp(nr, 0, rowCount - 1), col: clamp(nc, 0, colCount - 1) };
+    return stepVisibleGridAxis(this.backend, sheetIdx, row, col, dr, dc, rowCount, colCount);
   }
 
   private computeCtrlArrowTarget(
@@ -1975,113 +2435,98 @@ export class SpreadsheetInputController {
     rowCount: number,
     colCount: number,
   ): CellCoord {
-    const isOccupied = (r: number, c: number): boolean =>
-      this.backend.getCellSnapshot(sheetIdx, r, c).valueKind !== 'empty';
+    const isOccupied = (r: number, c: number): boolean => {
+      const m = this.backend.getMergedRegionAt(sheetIdx, r, c);
+      const mr = m ? m.startRow : r;
+      const mc = m ? m.startCol : c;
+      return this.backend.getCellSnapshot(sheetIdx, mr, mc).valueKind !== 'empty';
+    };
 
-    const inBounds = (r: number, c: number): boolean =>
-      r >= 0 && r < rowCount && c >= 0 && c < colCount;
+    const startMerge = this.backend.getMergedRegionAt(sheetIdx, row, col);
+    const originR = startMerge ? (dr > 0 ? startMerge.endRow : dr < 0 ? startMerge.startRow : row) : row;
+    const originC = startMerge ? (dc > 0 ? startMerge.endCol : dc < 0 ? startMerge.startCol : col) : col;
 
-    const nextR = row + dr;
-    const nextC = col + dc;
-    if (!inBounds(nextR, nextC)) {
+    const firstStep = this.stepVisibleAxis(sheetIdx, originR, originC, dr, dc, rowCount, colCount);
+    if (firstStep.row === originR && firstStep.col === originC) {
       return { row, col };
     }
+
+    const edgeFallback = (): CellCoord => {
+      if (dr > 0) return this.stepVisibleAxis(sheetIdx, rowCount, col, -1, 0, rowCount, colCount);
+      if (dr < 0) return this.stepVisibleAxis(sheetIdx, -1, col, 1, 0, rowCount, colCount);
+      if (dc > 0) return this.stepVisibleAxis(sheetIdx, row, colCount, 0, -1, rowCount, colCount);
+      return this.stepVisibleAxis(sheetIdx, row, -1, 0, 1, rowCount, colCount);
+    };
 
     const last = this.backend.getLastUsedCell(sheetIdx);
     const maxDataRow = Math.min(rowCount - 1, Math.max(0, last.row));
     const maxDataCol = Math.min(colCount - 1, Math.max(0, last.col));
 
-    // O(1) jump to sheet boundary when moving away from all used cells
-    if (dr > 0 && nextR > maxDataRow) return { row: rowCount - 1, col };
-    if (dc > 0 && nextC > maxDataCol) return { row, col: colCount - 1 };
+    if (dr > 0 && firstStep.row > maxDataRow) return edgeFallback();
+    if (dc > 0 && firstStep.col > maxDataCol) return edgeFallback();
 
     const curHas = isOccupied(row, col);
-    const nextHas = isOccupied(nextR, nextC);
-    let r = nextR;
-    let c = nextC;
+    const nextHas = isOccupied(firstStep.row, firstStep.col);
+    let r = firstStep.row;
+    let c = firstStep.col;
 
     if (curHas && nextHas) {
-      // Walk to the last consecutive non-empty cell within the true used bounds
-      while (
-        inBounds(r + dr, c + dc) &&
-        (dr <= 0 || r + dr <= maxDataRow) &&
-        (dc <= 0 || c + dc <= maxDataCol) &&
-        isOccupied(r + dr, c + dc)
-      ) {
-        r += dr;
-        c += dc;
+      while (true) {
+        const cand = this.stepVisibleAxis(sheetIdx, r, c, dr, dc, rowCount, colCount);
+        if (cand.row === r && cand.col === c) break;
+        if ((dr > 0 && cand.row > maxDataRow) || (dc > 0 && cand.col > maxDataCol)) break;
+        if (!isOccupied(cand.row, cand.col)) break;
+        r = cand.row;
+        c = cand.col;
       }
       return { row: r, col: c };
     }
 
-    // Skip any empty tail past the last used row/col in O(1) when moving back toward origin
-    if (dr < 0 && r > maxDataRow) r = maxDataRow;
-    if (dc < 0 && c > maxDataCol) c = maxDataCol;
-
-    // Walk across empty gap until the first non-empty cell or true data boundary
-    while (
-      inBounds(r, c) &&
-      (dr <= 0 || r <= maxDataRow) &&
-      (dc <= 0 || c <= maxDataCol) &&
-      !isOccupied(r, c)
-    ) {
-      const nr = r + dr;
-      const nc = c + dc;
-      if (
-        !inBounds(nr, nc) ||
-        (dr > 0 && nr > maxDataRow) ||
-        (dc > 0 && nc > maxDataCol)
-      ) {
-        return {
-          row: dr > 0 ? rowCount - 1 : dr < 0 ? 0 : row,
-          col: dc > 0 ? colCount - 1 : dc < 0 ? 0 : col,
-        };
-      }
-      r = nr;
-      c = nc;
+    if (dr < 0 && r > maxDataRow) {
+      r = snapToNearestVisibleRow(this.backend, sheetIdx, maxDataRow, -1, r, rowCount);
     }
-    if (!inBounds(r, c) || !isOccupied(r, c)) {
-      return {
-        row: dr > 0 ? rowCount - 1 : dr < 0 ? 0 : row,
-        col: dc > 0 ? colCount - 1 : dc < 0 ? 0 : col,
-      };
+    if (dc < 0 && c > maxDataCol) {
+      let cc = maxDataCol;
+      while (cc > 0 && this.backend.isColHidden(sheetIdx, cc)) cc--;
+      c = cc;
+    }
+
+    while (!isOccupied(r, c)) {
+      const cand = this.stepVisibleAxis(sheetIdx, r, c, dr, dc, rowCount, colCount);
+      if (cand.row === r && cand.col === c) return edgeFallback();
+      if ((dr > 0 && cand.row > maxDataRow) || (dc > 0 && cand.col > maxDataCol)) {
+        return edgeFallback();
+      }
+      r = cand.row;
+      c = cand.col;
     }
     return { row: r, col: c };
   }
 
-  private moveByTabOrEnter(dr: number, dc: number): void {
+  moveByTabOrEnter(dr: number, dc: number): void {
     const sheetIdx = this.backend.getActiveSheetIndex();
     const metrics = this.backend.getSheetMetrics(sheetIdx);
     const ac = this.activeCell ?? this.getTopLeftVisibleCell();
     const range = this.currentPrimaryRange;
+    const activeMerge = this.backend.getMergedRegionAt(sheetIdx, ac.row, ac.col);
+    const isSingleMerge =
+      activeMerge !== null &&
+      range !== null &&
+      range.startRow === activeMerge.startRow &&
+      range.endRow === activeMerge.endRow &&
+      range.startCol === activeMerge.startCol &&
+      range.endCol === activeMerge.endCol;
 
     const isMultiCell =
+      !isSingleMerge &&
       range !== null &&
       this.selectionScope === 'cells' &&
       (range.endRow > range.startRow || range.endCol > range.startCol);
 
     if (isMultiCell && range) {
-      let nr = ac.row + dr;
-      let nc = ac.col + dc;
-      if (dc !== 0) {
-        if (nc > range.endCol) {
-          nc = range.startCol;
-          nr = nr + 1 > range.endRow ? range.startRow : nr + 1;
-        } else if (nc < range.startCol) {
-          nc = range.endCol;
-          nr = nr - 1 < range.startRow ? range.endRow : nr - 1;
-        }
-      } else if (dr !== 0) {
-        if (nr > range.endRow) {
-          nr = range.startRow;
-          nc = nc + 1 > range.endCol ? range.startCol : nc + 1;
-        } else if (nr < range.startRow) {
-          nr = range.endRow;
-          nc = nc - 1 < range.startCol ? range.endCol : nc - 1;
-        }
-      }
-      this.activeCell = { row: nr, col: nc };
-      this.ensureCellVisible(nr, nc);
+      const nextInside = stepInsideMultiCellSelection(this.backend, sheetIdx, range, ac, dr, dc);
+      this.activeCell = nextInside;
+      this.ensureCellVisible(nextInside.row, nextInside.col);
       this.syncSelectionToBackend();
       this.repositionTextareaMirror();
       this.updateAriaAnnouncement();
@@ -2090,10 +2535,20 @@ export class SpreadsheetInputController {
 
     const inTabRun = this.tabRun?.row === ac.row && this.tabRun.col === ac.col;
     const startCol = inTabRun ? this.tabRun!.startCol : ac.col;
+    const stepFromRow =
+      activeMerge && dr !== 0 ? (dr > 0 ? activeMerge.endRow : activeMerge.startRow) : ac.row;
+    const stepFromCol =
+      dr !== 0
+        ? startCol
+        : activeMerge && dc !== 0
+          ? dc > 0
+            ? activeMerge.endCol
+            : activeMerge.startCol
+          : ac.col;
     const next = this.stepVisibleAxis(
       sheetIdx,
-      ac.row,
-      dr !== 0 ? startCol : ac.col,
+      stepFromRow,
+      stepFromCol,
       dr,
       dc,
       metrics.rowCount,
@@ -2114,7 +2569,15 @@ export class SpreadsheetInputController {
     const page = gridLogicalH - colHeaderHeightPx - frozenHeightPx;
     const target = this.backend.getRowOffsetPx(sheetIdx, from.row) + direction * Math.max(0, page);
     const { row } = this.backend.rowAtContentY(sheetIdx, Math.max(0, target));
-    const targetRow = clamp(row === from.row ? row + direction : row, 0, rowCount - 1);
+    const rawTargetRow = clamp(row === from.row ? row + direction : row, 0, rowCount - 1);
+    const targetRow = snapToNearestVisibleRow(
+      this.backend,
+      sheetIdx,
+      rawTargetRow,
+      direction,
+      from.row,
+      rowCount,
+    );
     if (extend) {
       this.extendSelectionTo(targetRow, from.col);
     } else {
@@ -2219,14 +2682,56 @@ export class SpreadsheetInputController {
     }, SCROLLBAR_REPEAT_DELAY_MS);
   }
 
-  /** Cancels any in-progress pointer drag or track auto-repeat timer (e.g. on tab switch or unmount). */
-  cancelActivePointerInteraction(): void {
+  private stopDragAnimationLoops(): void {
+    if (this.autoScrollRafId !== null) {
+      this.canFrame(this.autoScrollRafId);
+      this.autoScrollRafId = null;
+    }
+    if (this.thumbExpandRafId !== null) {
+      this.canFrame(this.thumbExpandRafId);
+      this.thumbExpandRafId = null;
+    }
+  }
+
+  private abortActiveDragWithRevert(): void {
+    const drag = this.dragMode;
     this.clearTrackRepeatTimers();
+    this.stopDragAnimationLoops();
     this.dragMode = null;
     this.resizedTo = null;
     this.pendingCheckboxClick = null;
+    this.lastDragPointerCss = null;
+    this.downPointerCss = null;
+    this.hasDraggedMove = false;
+    this.renderer?.unlockScrollbarHorizon();
     this.renderer?.setActiveScrollbar(null);
     this.renderer?.setHoveredScrollbar(null);
+    if (!drag) return;
+
+    const sheetIdx = this.backend.getActiveSheetIndex();
+    if (drag.kind === 'resize-col') {
+      this.backend.previewColWidth(sheetIdx, drag.col, drag.startW);
+      this.repositionTextareaMirror();
+      this.renderer?.invalidate();
+    } else if (drag.kind === 'resize-row') {
+      this.backend.previewRowHeight(sheetIdx, drag.row, drag.startH);
+      this.repositionTextareaMirror();
+      this.renderer?.invalidate();
+    } else if (drag.kind === 'fill-handle') {
+      this.selectionAnchor = { row: drag.sourceRange.startRow, col: drag.sourceRange.startCol };
+      this.selectionEnd = { row: drag.sourceRange.endRow, col: drag.sourceRange.endCol };
+      this.syncSelectionToBackend();
+    } else if (drag.kind === 'scrollbar-thumb') {
+      this.renderer?.setViewport(
+        drag.axis === 'y' ? { scrollY: drag.initialScrollPx } : { scrollX: drag.initialScrollPx },
+      );
+      this.repositionTextareaMirror();
+    }
+  }
+
+  /** Cancels any in-progress pointer drag or track auto-repeat timer (e.g. on tab switch, window blur, or unmount). */
+  cancelActivePointerInteraction(): void {
+    this.abortActiveDragWithRevert();
   }
 
   handlePointerLeave(): void {
@@ -2258,7 +2763,8 @@ export class SpreadsheetInputController {
     if (x < headerW && y >= headerH) {
       const contentY = y - headerH + (y < headerH + m.frozenHeightPx ? 0 : scrollY);
       const { row, offsetPx } = this.backend.rowAtContentY(sheetIdx, contentY);
-      return this.backend.getRowHeightPx(sheetIdx, row) - offsetPx <= 4 ? { kind: 'row-edge', row } : null;
+      if (this.backend.getRowHeightPx(sheetIdx, row) - offsetPx <= 4) return { kind: 'row-edge', row };
+      return offsetPx <= 4 && row > 0 ? { kind: 'row-edge', row: row - 1 } : null;
     }
     const range = this.currentPrimaryRange;
     if (!range || x < headerW) return null;
@@ -2332,10 +2838,14 @@ export class SpreadsheetInputController {
       if (sbHit.zone === 'thumb') {
         const axis = sbHit.axis;
         const al = sbHit.axisLayout;
+        const sheetIdx = this.backend.getActiveSheetIndex();
+        const m = this.backend.getSheetMetrics(sheetIdx);
         const curScroll =
           axis === 'y'
             ? (this.renderer?.viewport.scrollY ?? 0)
             : (this.renderer?.viewport.scrollX ?? 0);
+        const frozenSpan = axis === 'y' ? m.frozenHeightPx : m.frozenWidthPx;
+        this.renderer?.lockScrollbarHorizon(axis, al.scrollableContentPx + frozenSpan);
         this.dragMode = {
           kind: 'scrollbar-thumb',
           axis,
@@ -2344,8 +2854,8 @@ export class SpreadsheetInputController {
           trackLenCss: al.trackLen,
           thumbLenCss: al.thumbLen,
           maxScrollPx: al.maxScrollPx,
-          startPosCss: axis === 'y' ? offsetY : offsetX,
-          startedAtEnd: al.maxScrollPx > 0 && curScroll >= al.maxScrollPx - 0.5,
+          initialScrollPx: curScroll,
+          lastPosCss: axis === 'y' ? offsetY : offsetX,
         };
         this.renderer?.setHoveredScrollbar(axis);
         this.renderer?.setActiveScrollbar(axis);
@@ -2405,7 +2915,8 @@ export class SpreadsheetInputController {
 
       if (inCellBody && (canInsertFormulaReferenceAt(draft, selStart) || continuingSpan)) {
         ev.preventDefault?.();
-        const hit = this.hitTestGridCoord(sheetIdx, metrics, x, y, vp.scrollX, vp.scrollY);
+        const rawHit = this.hitTestGridCoord(sheetIdx, metrics, x, y, vp.scrollX, vp.scrollY);
+        const hit = resolveMergedMasterCoord(this.backend, sheetIdx, rawHit);
         const replaceStart = continuingSpan ? this.pointModeSpan!.start : selStart;
         const replaceEnd = continuingSpan ? this.pointModeSpan!.end : selEnd;
         const targetSheetName =
@@ -2418,7 +2929,12 @@ export class SpreadsheetInputController {
           this.backend.getLocale(),
           targetSheetName,
         );
+        this.pointModeAnchor = hit;
+        this.pointModeCursor = hit;
         this.applyPointModeInsert(inserted.text, inserted.tokenStart, inserted.tokenEnd, sheetIdx, source);
+        this.downPointerCss = { x: offsetX, y: offsetY };
+        this.lastDragPointerCss = { x: offsetX, y: offsetY };
+        this.hasDraggedMove = false;
         this.dragMode = {
           kind: 'point-mode',
           anchor: hit,
@@ -2561,6 +3077,9 @@ export class SpreadsheetInputController {
       } else {
         this.selectWholeCols(colHit.col, colHit.col, ctrl);
       }
+      this.downPointerCss = { x: offsetX, y: offsetY };
+      this.lastDragPointerCss = { x: offsetX, y: offsetY };
+      this.hasDraggedMove = false;
       this.dragMode = { kind: 'cols', anchorCol: colHit.col };
       this.textarea.focus({ preventScroll: true });
       return;
@@ -2594,6 +3113,9 @@ export class SpreadsheetInputController {
       } else {
         this.selectWholeRows(rowHit.row, rowHit.row, ctrl);
       }
+      this.downPointerCss = { x: offsetX, y: offsetY };
+      this.lastDragPointerCss = { x: offsetX, y: offsetY };
+      this.hasDraggedMove = false;
       this.dragMode = { kind: 'rows', anchorRow: rowHit.row };
       this.textarea.focus({ preventScroll: true });
       return;
@@ -2610,6 +3132,9 @@ export class SpreadsheetInputController {
         this.fill(handle.range, target, 'auto');
         return;
       }
+      this.downPointerCss = { x: offsetX, y: offsetY };
+      this.lastDragPointerCss = { x: offsetX, y: offsetY };
+      this.hasDraggedMove = false;
       this.dragMode = { kind: 'fill-handle', sourceRange: handle.range };
       return;
     }
@@ -2672,49 +3197,272 @@ export class SpreadsheetInputController {
       return;
     }
 
-    if (ev.shiftKey && this.selectionAnchor) {
-      this.selectionEnd = { row: hit.row, col: hit.col };
+    if (ev.shiftKey && (this.activeCell || this.selectionAnchor)) {
+      const origin = resolveMergedMasterCoord(
+        this.backend,
+        sheetIdx,
+        this.activeCell ?? this.selectionAnchor!,
+      );
       this.selectionScope = 'cells';
+      this.rawSelectionLead = hit;
+      this.applyClosedCellSelection(sheetIdx, origin, hit);
       this.syncSelectionToBackend();
       this.updateAriaAnnouncement();
     } else {
       this.selectCell(hit.row, hit.col, ctrl);
     }
 
+    this.downPointerCss = { x: offsetX, y: offsetY };
+    this.lastDragPointerCss = { x: offsetX, y: offsetY };
+    this.hasDraggedMove = false;
     this.dragMode = { kind: 'cells' };
     this.textarea.focus({ preventScroll: true });
   }
 
+  private ensureThumbHorizonExpandLoop(): void {
+    if (this.thumbExpandRafId !== null || !this.renderer) return;
+    const tick = (): void => {
+      this.thumbExpandRafId = null;
+      if (!this.renderer || !this.dragMode || this.dragMode.kind !== 'scrollbar-thumb') return;
+      if (this.backend.hasExplicitFixedScrollFloor?.()) return;
+      const d = this.dragMode;
+      const travel = Math.max(1, d.trackLenCss - d.thumbLenCss);
+      const rawRatio = (d.lastPosCss - d.grabOffsetCss - d.trackStartCss) / travel;
+      if (rawRatio < 0.985) return;
+
+      const sheetIdx = this.backend.getActiveSheetIndex();
+      let metrics = this.backend.getSheetMetrics(sheetIdx);
+      const sbCur = this.getCurrentScrollbarLayout(metrics);
+      const alCur = d.axis === 'y' ? sbCur.vertical : sbCur.horizontal;
+      const overshootCss = Math.max(0, d.lastPosCss - d.grabOffsetCss - (d.trackStartCss + travel));
+      const stepLogical = Math.min(alCur.visibleContentPx * 1.4, 24 + overshootCss * 2.2);
+
+      if (d.axis === 'y') {
+        const nextTotalH = metrics.frozenHeightPx + d.maxScrollPx + alCur.visibleContentPx + stepLogical;
+        if (nextTotalH > metrics.totalContentHeightPx - 4 * Math.max(20, metrics.defaultRowHeightPx)) {
+          const addRows = Math.max(60, Math.ceil(stepLogical / Math.max(1, metrics.defaultRowHeightPx)) + 40);
+          this.backend.ensureGridSize?.(sheetIdx, Math.min(EXCEL_MAX_ROWS, metrics.rowCount + addRows), metrics.colCount);
+          metrics = this.backend.getSheetMetrics(sheetIdx);
+        }
+        this.renderer.lockScrollbarHorizon('y', nextTotalH);
+      } else {
+        const nextTotalW = metrics.frozenWidthPx + d.maxScrollPx + alCur.visibleContentPx + stepLogical;
+        if (nextTotalW > metrics.totalContentWidthPx - 2 * Math.max(48, metrics.defaultColWidthPx)) {
+          const addCols = Math.max(8, Math.ceil(stepLogical / Math.max(1, metrics.defaultColWidthPx)) + 6);
+          this.backend.ensureGridSize?.(sheetIdx, metrics.rowCount, Math.min(EXCEL_MAX_COLS, metrics.colCount + addCols));
+          metrics = this.backend.getSheetMetrics(sheetIdx);
+        }
+        this.renderer.lockScrollbarHorizon('x', nextTotalW);
+      }
+
+      const sbNew = this.getCurrentScrollbarLayout(metrics);
+      const alNew = d.axis === 'y' ? sbNew.vertical : sbNew.horizontal;
+      if (alNew.maxScrollPx > d.maxScrollPx + 0.1) {
+        this.renderer.setViewport(
+          d.axis === 'y' ? { scrollY: alNew.maxScrollPx } : { scrollX: alNew.maxScrollPx },
+        );
+        const sbPinned = this.getCurrentScrollbarLayout(metrics);
+        const alPinned = d.axis === 'y' ? sbPinned.vertical : sbPinned.horizontal;
+        d.maxScrollPx = alPinned.maxScrollPx;
+        d.trackStartCss = alPinned.trackStart;
+        d.trackLenCss = alPinned.trackLen;
+        d.thumbLenCss = alPinned.thumbLen;
+        d.grabOffsetCss = clamp(d.lastPosCss - alPinned.thumbStart, 0, alPinned.thumbLen);
+        this.repositionTextareaMirror();
+        this.thumbExpandRafId = this.reqFrame(tick);
+      }
+    };
+    this.thumbExpandRafId = this.reqFrame(tick);
+  }
+
+  private applyDragTargetAtLogical(
+    sheetIdx: number,
+    metrics: ReturnType<SheetBackend['getSheetMetrics']>,
+    logicalX: number,
+    logicalY: number,
+    scrollX: number,
+    scrollY: number,
+  ): void {
+    if (!this.dragMode) return;
+    const hit = this.hitTestGridCoord(sheetIdx, metrics, logicalX, logicalY, scrollX, scrollY);
+
+    if (this.dragMode.kind === 'point-mode') {
+      const fbState = this.callbacks.getFormulaBarState?.() ?? null;
+      const draft =
+        this.dragMode.source === 'formula-bar' && fbState ? fbState.value : this.textarea.value;
+      const targetSheetName =
+        this.dragMode.sheetIdx !== this.editSheetIdx
+          ? (this.backend.listSheets()[this.dragMode.sheetIdx]?.name ?? null)
+          : null;
+      const anchorMaster = resolveMergedMasterCoord(this.backend, sheetIdx, this.dragMode.anchor);
+      const hitMaster = resolveMergedMasterCoord(this.backend, sheetIdx, hit);
+      const refRange =
+        anchorMaster.row === hitMaster.row && anchorMaster.col === hitMaster.col
+          ? { startRow: hitMaster.row, startCol: hitMaster.col, endRow: hitMaster.row, endCol: hitMaster.col }
+          : expandRangeToMergedClosure(this.backend, sheetIdx, {
+              startRow: anchorMaster.row,
+              startCol: anchorMaster.col,
+              endRow: hit.row,
+              endCol: hit.col,
+            });
+      const inserted = insertOrReplaceFormulaReference(
+        draft,
+        this.dragMode.replaceStart,
+        this.dragMode.replaceEnd,
+        refRange,
+        this.backend.getLocale(),
+        targetSheetName,
+      );
+      this.dragMode.replaceEnd = inserted.tokenEnd;
+      this.pointModeCursor = hitMaster;
+      this.applyPointModeInsert(
+        inserted.text,
+        inserted.tokenStart,
+        inserted.tokenEnd,
+        this.dragMode.sheetIdx,
+        this.dragMode.source,
+      );
+      return;
+    }
+
+    if (this.dragMode.kind === 'rows') {
+      this.selectionEnd = { row: hit.row, col: metrics.colCount - 1 };
+      this.syncSelectionToBackend();
+    } else if (this.dragMode.kind === 'cols') {
+      this.selectionEnd = { row: metrics.rowCount - 1, col: hit.col };
+      this.syncSelectionToBackend();
+    } else if (this.dragMode.kind === 'cells') {
+      if (
+        this.pendingCheckboxClick &&
+        !this.pendingCheckboxClick.cancelled &&
+        (hit.row !== this.pendingCheckboxClick.row || hit.col !== this.pendingCheckboxClick.col)
+      ) {
+        this.pendingCheckboxClick.cancelled = true;
+      }
+      const origin = resolveMergedMasterCoord(
+        this.backend,
+        sheetIdx,
+        this.activeCell ?? this.selectionAnchor ?? hit,
+      );
+      this.rawSelectionLead = hit;
+      this.applyClosedCellSelection(sheetIdx, origin, hit);
+      this.syncSelectionToBackend();
+    } else if (this.dragMode.kind === 'fill-handle') {
+      const src = this.dragMode.sourceRange;
+      const down = Math.max(hit.row - src.endRow, src.startRow - hit.row, 0);
+      const across = Math.max(hit.col - src.endCol, src.startCol - hit.col, 0);
+      const vertical = down * metrics.defaultRowHeightPx >= across * metrics.defaultColWidthPx;
+      const { row, col } = vertical ? { row: hit.row, col: src.startCol } : { row: src.startRow, col: hit.col };
+      this.selectionAnchor = { row: Math.min(src.startRow, row), col: Math.min(src.startCol, col) };
+      this.selectionEnd = { row: Math.max(src.endRow, row), col: Math.max(src.endCol, col) };
+      this.syncSelectionToBackend();
+    }
+  }
+
+  private ensureDragEdgeAutoScrollLoop(): void {
+    if (this.autoScrollRafId !== null || !this.renderer || !this.hasDraggedMove) return;
+    const kind = this.dragMode?.kind;
+    if (
+      kind !== 'cells' &&
+      kind !== 'rows' &&
+      kind !== 'cols' &&
+      kind !== 'point-mode' &&
+      kind !== 'fill-handle'
+    ) {
+      return;
+    }
+
+    const tick = (): void => {
+      this.autoScrollRafId = null;
+      if (!this.renderer || !this.lastDragPointerCss || !this.dragMode) return;
+      const curKind = this.dragMode.kind;
+      if (
+        curKind !== 'cells' &&
+        curKind !== 'rows' &&
+        curKind !== 'cols' &&
+        curKind !== 'point-mode' &&
+        curKind !== 'fill-handle'
+      ) {
+        return;
+      }
+      const sheetIdx = this.backend.getActiveSheetIndex();
+      let metrics = this.backend.getSheetMetrics(sheetIdx);
+      let sb = this.getCurrentScrollbarLayout(metrics);
+      const vp = this.renderer.viewport;
+      const step = computeDragEdgeAutoScrollStep({
+        pointerXCss: this.lastDragPointerCss.x,
+        pointerYCss: this.lastDragPointerCss.y,
+        dragKind: curKind,
+        metrics,
+        sb,
+        scrollX: vp.scrollX,
+        scrollY: vp.scrollY,
+      });
+
+      if (Math.abs(step.deltaScrollX) < 0.05 && Math.abs(step.deltaScrollY) < 0.05) {
+        return;
+      }
+
+      let targetScrollX = Math.max(0, vp.scrollX + step.deltaScrollX);
+      let targetScrollY = Math.max(0, vp.scrollY + step.deltaScrollY);
+      const needGrowX =
+        step.deltaScrollX > 0 &&
+        targetScrollX + sb.horizontal.visibleContentPx > metrics.totalContentWidthPx - 2 * Math.max(48, metrics.defaultColWidthPx) &&
+        metrics.colCount < EXCEL_MAX_COLS;
+      const needGrowY =
+        step.deltaScrollY > 0 &&
+        targetScrollY + sb.vertical.visibleContentPx > metrics.totalContentHeightPx - 4 * Math.max(20, metrics.defaultRowHeightPx) &&
+        metrics.rowCount < EXCEL_MAX_ROWS;
+      if ((needGrowX || needGrowY) && this.backend.ensureGridSize) {
+        const extraRows = needGrowY ? 60 : 0;
+        const extraCols = needGrowX ? 10 : 0;
+        if (
+          this.backend.ensureGridSize(
+            sheetIdx,
+            Math.min(EXCEL_MAX_ROWS, metrics.rowCount + extraRows),
+            Math.min(EXCEL_MAX_COLS, metrics.colCount + extraCols),
+          )
+        ) {
+          metrics = this.backend.getSheetMetrics(sheetIdx);
+          sb = this.getCurrentScrollbarLayout(metrics);
+        }
+      }
+
+      const hardMaxX = Math.max(0, metrics.totalContentWidthPx - metrics.frozenWidthPx - sb.horizontal.visibleContentPx);
+      const hardMaxY = Math.max(0, metrics.totalContentHeightPx - metrics.frozenHeightPx - sb.vertical.visibleContentPx);
+      targetScrollX = Math.min(hardMaxX, targetScrollX);
+      targetScrollY = Math.min(hardMaxY, targetScrollY);
+
+      if (Math.abs(targetScrollX - vp.scrollX) < 0.05 && Math.abs(targetScrollY - vp.scrollY) < 0.05) {
+        return;
+      }
+
+      this.renderer.setViewport({ scrollX: targetScrollX, scrollY: targetScrollY });
+      this.repositionTextareaMirror();
+      this.applyDragTargetAtLogical(
+        sheetIdx,
+        metrics,
+        step.hitLogicalX,
+        step.hitLogicalY,
+        targetScrollX,
+        targetScrollY,
+      );
+      this.autoScrollRafId = this.reqFrame(tick);
+    };
+
+    this.autoScrollRafId = this.reqFrame(tick);
+  }
+
   handlePointerMove(ev: GridPointerEventLike): void {
+    if (this.dragMode && typeof ev.buttons === 'number' && (ev.buttons & 1) === 0) {
+      this.handlePointerUp(ev);
+      return;
+    }
+
     if (this.dragMode?.kind === 'scrollbar-thumb') {
       const d = this.dragMode;
       const posCss = d.axis === 'y' ? ev.offsetY : ev.offsetX;
-      if (d.startedAtEnd && posCss - d.startPosCss > 8) {
-        const sheetIdx = this.backend.getActiveSheetIndex();
-        const m = this.backend.getSheetMetrics(sheetIdx);
-        const expanded =
-          d.axis === 'y'
-            ? (this.backend.ensureGridSize?.(
-                sheetIdx,
-                Math.min(EXCEL_MAX_ROWS, m.rowCount + 100),
-                m.colCount,
-              ) ?? false)
-            : (this.backend.ensureGridSize?.(
-                sheetIdx,
-                m.rowCount,
-                Math.min(EXCEL_MAX_COLS, m.colCount + 10),
-              ) ?? false);
-        if (expanded) {
-          const sb2 = this.getCurrentScrollbarLayout();
-          const al2 = d.axis === 'y' ? sb2.vertical : sb2.horizontal;
-          d.maxScrollPx = al2.maxScrollPx;
-          d.trackStartCss = al2.trackStart;
-          d.trackLenCss = al2.trackLen;
-          d.thumbLenCss = al2.thumbLen;
-          d.grabOffsetCss = posCss - al2.thumbStart;
-          d.startPosCss = posCss;
-        }
-      }
+      d.lastPosCss = posCss;
       const nextScroll = computeThumbDragScrollPx(
         posCss,
         d.grabOffsetCss,
@@ -2727,6 +3475,14 @@ export class SpreadsheetInputController {
         d.axis === 'y' ? { scrollY: nextScroll } : { scrollX: nextScroll },
       );
       this.repositionTextareaMirror();
+      const travel = Math.max(1, d.trackLenCss - d.thumbLenCss);
+      const rawRatio = (posCss - d.grabOffsetCss - d.trackStartCss) / travel;
+      if (rawRatio >= 0.99 && !this.backend.hasExplicitFixedScrollFloor?.()) {
+        this.ensureThumbHorizonExpandLoop();
+      } else if (rawRatio < 0.98 && this.thumbExpandRafId !== null) {
+        this.canFrame(this.thumbExpandRafId);
+        this.thumbExpandRafId = null;
+      }
       return;
     }
 
@@ -2744,6 +3500,16 @@ export class SpreadsheetInputController {
       this.renderer?.setHoveredScrollbar(hoverAxis);
       return;
     }
+
+    this.lastDragPointerCss = { x: ev.offsetX, y: ev.offsetY };
+    if (
+      !this.hasDraggedMove &&
+      this.downPointerCss &&
+      Math.hypot(ev.offsetX - this.downPointerCss.x, ev.offsetY - this.downPointerCss.y) > 3
+    ) {
+      this.hasDraggedMove = true;
+    }
+
     const sheetIdx = this.backend.getActiveSheetIndex();
     const metrics = this.backend.getSheetMetrics(sheetIdx);
     const vp = this.renderer?.viewport ?? {
@@ -2784,69 +3550,39 @@ export class SpreadsheetInputController {
       return;
     }
 
-    const hit = this.hitTestGridCoord(sheetIdx, metrics, x, y, vp.scrollX, vp.scrollY);
-    if (this.dragMode.kind === 'point-mode') {
-      const fbState = this.callbacks.getFormulaBarState?.() ?? null;
-      const draft =
-        this.dragMode.source === 'formula-bar' && fbState ? fbState.value : this.textarea.value;
-      const targetSheetName =
-        this.dragMode.sheetIdx !== this.editSheetIdx
-          ? (this.backend.listSheets()[this.dragMode.sheetIdx]?.name ?? null)
-          : null;
-      const inserted = insertOrReplaceFormulaReference(
-        draft,
-        this.dragMode.replaceStart,
-        this.dragMode.replaceEnd,
-        {
-          startRow: this.dragMode.anchor.row,
-          startCol: this.dragMode.anchor.col,
-          endRow: hit.row,
-          endCol: hit.col,
-        },
-        this.backend.getLocale(),
-        targetSheetName,
-      );
-      this.dragMode.replaceEnd = inserted.tokenEnd;
-      this.applyPointModeInsert(
-        inserted.text,
-        inserted.tokenStart,
-        inserted.tokenEnd,
-        this.dragMode.sheetIdx,
-        this.dragMode.source,
-      );
-      return;
-    }
-    if (this.dragMode.kind === 'rows') {
-      this.selectionEnd = { row: hit.row, col: metrics.colCount - 1 };
-      this.syncSelectionToBackend();
-    } else if (this.dragMode.kind === 'cols') {
-      this.selectionEnd = { row: metrics.rowCount - 1, col: hit.col };
-      this.syncSelectionToBackend();
-    } else if (this.dragMode.kind === 'cells') {
-      if (
-        this.pendingCheckboxClick &&
-        !this.pendingCheckboxClick.cancelled &&
-        (hit.row !== this.pendingCheckboxClick.row || hit.col !== this.pendingCheckboxClick.col)
-      ) {
-        this.pendingCheckboxClick.cancelled = true;
-      }
-      this.selectionEnd = { row: hit.row, col: hit.col };
-      this.syncSelectionToBackend();
-    } else if (this.dragMode.kind === 'fill-handle') {
-      const src = this.dragMode.sourceRange;
-      // One direction at a time: the one the pointer has gone further in.
-      const down = Math.max(hit.row - src.endRow, src.startRow - hit.row, 0);
-      const across = Math.max(hit.col - src.endCol, src.startCol - hit.col, 0);
-      const vertical = down * metrics.defaultRowHeightPx >= across * metrics.defaultColWidthPx;
-      const { row, col } = vertical ? { row: hit.row, col: src.startCol } : { row: src.startRow, col: hit.col };
-      this.selectionAnchor = { row: Math.min(src.startRow, row), col: Math.min(src.startCol, col) };
-      this.selectionEnd = { row: Math.max(src.endRow, row), col: Math.max(src.endCol, col) };
-      this.syncSelectionToBackend();
+    const sb = this.getCurrentScrollbarLayout(metrics);
+    const step = computeDragEdgeAutoScrollStep({
+      pointerXCss: ev.offsetX,
+      pointerYCss: ev.offsetY,
+      dragKind: this.dragMode.kind,
+      metrics,
+      sb,
+      scrollX: vp.scrollX,
+      scrollY: vp.scrollY,
+    });
+    this.applyDragTargetAtLogical(
+      sheetIdx,
+      metrics,
+      step.hitLogicalX,
+      step.hitLogicalY,
+      vp.scrollX,
+      vp.scrollY,
+    );
+    if (Math.abs(step.deltaScrollX) >= 0.05 || Math.abs(step.deltaScrollY) >= 0.05) {
+      this.ensureDragEdgeAutoScrollLoop();
+    } else if (this.autoScrollRafId !== null) {
+      this.canFrame(this.autoScrollRafId);
+      this.autoScrollRafId = null;
     }
   }
 
   handlePointerUp(ev?: { readonly ctrlKey?: boolean; readonly offsetX?: number; readonly offsetY?: number }): void {
     this.clearTrackRepeatTimers();
+    this.stopDragAnimationLoops();
+    this.lastDragPointerCss = null;
+    this.downPointerCss = null;
+    this.hasDraggedMove = false;
+    this.renderer?.unlockScrollbarHorizon();
     this.renderer?.setActiveScrollbar(null);
     const pendingCb = this.pendingCheckboxClick;
     this.pendingCheckboxClick = null;
@@ -2881,14 +3617,10 @@ export class SpreadsheetInputController {
       this.selectionEnd?.row === pendingCb.row &&
       this.selectionEnd?.col === pendingCb.col
     ) {
-      this.edit((b) =>
-        b.setCellInput(
-          pendingCb.sheetIdx,
-          pendingCb.row,
-          pendingCb.col,
-          pendingCb.nextVal ? 'TRUE' : 'FALSE',
-          Date.now(),
-        ),
+      this.writeValidatedCell(
+        pendingCb.sheetIdx,
+        { row: pendingCb.row, col: pendingCb.col },
+        pendingCb.nextVal ? 'TRUE' : 'FALSE',
       );
       this.textarea.focus({ preventScroll: true });
       return;
@@ -3045,10 +3777,17 @@ export class SpreadsheetInputController {
       currentWbId === undefined ||
       this.copyWorkbookId === currentWbId;
     const isOwn = own !== null && sameOwnWorkbook && lines(own.plainText) === lines(input.plainText ?? '');
-    const parsedRaw = parseClipboardData(isOwn ? own : input, {
-      sourceLocale: sourceLocale ?? targetLocale,
-      targetLocale,
-    });
+    const fastPlainOnly =
+      !isOwn &&
+      options.what === 'values' &&
+      Boolean(input.plainText && input.plainText.length > 0);
+    const parsedRaw = parseClipboardData(
+      isOwn ? own : fastPlainOnly ? { plainText: input.plainText } : input,
+      {
+        sourceLocale: sourceLocale ?? targetLocale,
+        targetLocale,
+      },
+    );
     if (parsedRaw.rowCount === 0 || parsedRaw.colCount === 0) return null;
 
     const isSameWorkbook =
@@ -3313,6 +4052,8 @@ export class SpreadsheetInputController {
 
   dispose(): void {
     this.clearTrackRepeatTimers();
+    this.stopDragAnimationLoops();
+    this.renderer?.unlockScrollbarHorizon();
     this.renderer?.setActiveScrollbar(null);
     this.renderer?.setHoveredScrollbar(null);
     if (this.textarea.removeEventListener) {

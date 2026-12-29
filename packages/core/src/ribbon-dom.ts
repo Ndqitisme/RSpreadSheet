@@ -11,6 +11,7 @@ import { renderIconSvg, type IconName, type ThemeMode } from '@rspreadsheet/them
 import type { CellStylePatch, SheetBackend } from './backend.js';
 import type { ChromeMessages } from './chrome.js';
 import type { FeatureMenu } from './features/index.js';
+import { EXCEL_FONT_SIZE_STEPS } from './number-format-step.js';
 import type { PrintPageSetup } from './print.js';
 
 export type RibbonTabId = 'home' | 'insert' | 'page-layout' | 'formulas' | 'data' | 'view';
@@ -65,7 +66,7 @@ export const FONT_FAMILIES = [
   'JetBrains Mono',
 ] as const;
 
-export const FONT_SIZE_STEPS = [9, 10, 11, 12, 13, 14, 16, 18, 20, 24, 28, 36] as const;
+export const FONT_SIZE_STEPS = EXCEL_FONT_SIZE_STEPS;
 
 export interface RibbonRenderContext {
   readonly toolbarEl: HTMLDivElement;
@@ -145,6 +146,13 @@ export interface PillBtnOptions {
   readonly cmdId?: string;
 }
 
+export interface MenuPillBtnOptions {
+  readonly icon: IconName;
+  readonly label: string;
+  readonly cmdId: string;
+  readonly onClick: (btn: HTMLButtonElement, event: MouseEvent) => void;
+}
+
 export interface RibbonDomHelpers {
   edits<T extends HTMLButtonElement | HTMLSelectElement>(control: T): T;
   iconBtn(
@@ -156,6 +164,8 @@ export interface RibbonDomHelpers {
   ): HTMLButtonElement;
   tileBtn(opts: TileBtnOptions): HTMLButtonElement;
   pillBtn(opts: PillBtnOptions): HTMLButtonElement;
+  menuPillBtn(opts: MenuPillBtnOptions): HTMLButtonElement;
+  pairStack(first: HTMLElement, second: HTMLElement): HTMLDivElement;
   swatchBtn(
     icon: IconName,
     title: string,
@@ -251,8 +261,40 @@ function buildPillBtn(ctx: RibbonRenderContext, opts: PillBtnOptions): HTMLButto
     btn.appendChild(ic);
   }
   const lbl = document.createElement('span');
+  lbl.className = 'rs-rb-pill-text';
   lbl.textContent = opts.label;
   btn.appendChild(lbl);
+  btn.addEventListener('click', (ev) => opts.onClick(btn, ev));
+  return btn;
+}
+
+function buildMenuPillBtn(
+  ctx: RibbonRenderContext,
+  opts: MenuPillBtnOptions,
+): HTMLButtonElement {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'rs-btn rs-menu-btn rs-rb-menu-pill';
+  btn.title = opts.label;
+  btn.setAttribute('aria-label', opts.label);
+  btn.setAttribute('aria-haspopup', 'menu');
+  registerCmdBtn(ctx, opts.cmdId, btn);
+
+  const ic = document.createElement('span');
+  ic.className = 'rs-rb-menu-pill-icon';
+  ic.setAttribute('aria-hidden', 'true');
+  ic.innerHTML = renderIconSvg(opts.icon, { size: 14, strokeWidth: 1.5 });
+
+  const lbl = document.createElement('span');
+  lbl.className = 'rs-rb-menu-pill-text';
+  lbl.textContent = opts.label;
+
+  const chev = document.createElement('span');
+  chev.className = 'rs-rb-menu-pill-chev';
+  chev.setAttribute('aria-hidden', 'true');
+  chev.innerHTML = renderIconSvg('chevron-down', { size: 11, strokeWidth: 1.5 });
+
+  btn.append(ic, lbl, chev);
   btn.addEventListener('click', (ev) => opts.onClick(btn, ev));
   return btn;
 }
@@ -399,6 +441,13 @@ export function createRibbonDomHelpers(ctx: RibbonRenderContext): RibbonDomHelpe
       buildIconBtn(ctx, icon, title, onClick, cmdId, extra),
     tileBtn: (opts) => buildTileBtn(ctx, opts),
     pillBtn: (opts) => buildPillBtn(ctx, opts),
+    menuPillBtn: (opts) => buildMenuPillBtn(ctx, opts),
+    pairStack: (first, second) => {
+      const pair = document.createElement('div');
+      pair.className = 'rs-rb-pair-stack';
+      pair.append(first, second);
+      return pair;
+    },
     swatchBtn: (icon, title, color, onOpen, extra) =>
       edits(buildSwatchBtn(icon, title, color, onOpen, extra)),
     selectEl: (title, opts, init, onChange, cmdId, extra) =>

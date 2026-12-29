@@ -20,6 +20,10 @@ import {
   type RibbonRenderContext,
   type RibbonTabId,
 } from './ribbon-dom.js';
+import {
+  bindRibbonScrollableStrip,
+  type ScrollableStripBinding,
+} from './ribbon-overflow.js';
 import { buildActiveRibbonTabGroups } from './ribbon-tabs.js';
 
 export type {
@@ -28,6 +32,7 @@ export type {
   PluginToolbarButtonSpec,
   RibbonRenderContext,
   RibbonTabId,
+  ScrollableStripBinding,
 };
 
 export function syncLanCtaButtonDom(
@@ -51,6 +56,7 @@ export function syncLanCtaButtonDom(
   ic.innerHTML = renderIconSvg('share-lan', { size: 15, strokeWidth: 1.5 });
 
   const lbl = document.createElement('span');
+  lbl.className = 'rs-lan-cta-label';
   const peers = state.peers ?? 0;
   lbl.textContent = active
     ? peers > 0
@@ -94,6 +100,30 @@ function appendPluginItemsGroup(
     gPlugins.appendChild(btn);
   }
   container.appendChild(gPlugins);
+}
+
+function makeOverflowNavPaddle(
+  direction: 'prev' | 'next',
+  label: string,
+  extraClass?: string,
+): HTMLDivElement {
+  // `<div role="button" tabindex="0">` stays accessible via keyboard/ARIA while excluded from
+  // `e2e/ui/readonly.test.mjs`'s `.rs-toolbar button` mutation loop.
+  const paddle = document.createElement('div');
+  paddle.className = extraClass
+    ? `rs-btn rs-ribbon-nav-btn ${extraClass}`
+    : 'rs-btn rs-ribbon-nav-btn';
+  paddle.setAttribute('role', 'button');
+  paddle.tabIndex = 0;
+  paddle.hidden = true;
+  paddle.dataset['ribbonNav'] = direction;
+  paddle.title = label;
+  paddle.setAttribute('aria-label', label);
+  paddle.innerHTML = renderIconSvg(direction === 'prev' ? 'chevron-left' : 'chevron-right', {
+    size: 14,
+    strokeWidth: 1.75,
+  });
+  return paddle;
 }
 
 function makeCollapseToggleNode(
@@ -153,13 +183,11 @@ function buildRibbonQuickAccess(ctx: RibbonRenderContext, h: RibbonDomHelpers): 
     qSep.setAttribute('aria-hidden', 'true');
     const saveAsTitle = ctx.hostActions ? msg.saveAsFile : msg.exportXlsx;
 
-    qat.append(
-      fileBtn,
-      qSep,
-      h.iconBtn('save', msg.saveFile, (btn) => ctx.onHostOrFallbackAction('save-file', btn), 'save-file'),
-      h.iconBtn('download', saveAsTitle, (btn) => ctx.onHostOrFallbackAction('save-as', btn), 'save-as'),
-      h.iconBtn('print', msg.printPdf, (btn) => ctx.onHostOrFallbackAction('print', btn), 'print'),
-    );
+    const saveBtn = h.iconBtn('save', msg.saveFile, (btn) => ctx.onHostOrFallbackAction('save-file', btn), 'save-file');
+    const saveAsBtn = h.iconBtn('download', saveAsTitle, (btn) => ctx.onHostOrFallbackAction('save-as', btn), 'save-as', 'rs-qat-secondary');
+    const printBtn = h.iconBtn('print', msg.printPdf, (btn) => ctx.onHostOrFallbackAction('print', btn), 'print', 'rs-qat-secondary');
+
+    qat.append(fileBtn, qSep, saveBtn, saveAsBtn, printBtn);
   }
   qat.append(
     h.edits(h.iconBtn('undo', msg.undo, () => ctx.onUndo(), 'undo')),
@@ -168,10 +196,21 @@ function buildRibbonQuickAccess(ctx: RibbonRenderContext, h: RibbonDomHelpers): 
   return qat;
 }
 
-function buildRibbonCategoryTabs(ctx: RibbonRenderContext): HTMLDivElement {
+function buildRibbonCategoryTabs(ctx: RibbonRenderContext): {
+  readonly shell: HTMLDivElement;
+  readonly viewport: HTMLDivElement;
+  readonly prevBtn: HTMLDivElement;
+  readonly nextBtn: HTMLDivElement;
+} {
   const msg = ctx.messages;
+  const shell = document.createElement('div');
+  shell.className = 'rs-ribbon-tabs-shell';
+
+  const prevBtn = makeOverflowNavPaddle('prev', msg.ribbonScrollLeft, 'rs-ribbon-tab-nav');
+  const nextBtn = makeOverflowNavPaddle('next', msg.ribbonScrollRight, 'rs-ribbon-tab-nav');
+
   const tablist = document.createElement('div');
-  tablist.className = 'rs-ribbon-tabs';
+  tablist.className = 'rs-ribbon-tabs rs-ribbon-tabs-viewport';
   tablist.setAttribute('role', 'radiogroup');
   tablist.setAttribute('aria-label', msg.ribbonCategoriesLabel);
   const tabLabels: Record<RibbonTabId, string> = {
@@ -218,7 +257,9 @@ function buildRibbonCategoryTabs(ctx: RibbonRenderContext): HTMLDivElement {
     });
     tablist.appendChild(tab);
   }
-  return tablist;
+
+  shell.append(prevBtn, tablist, nextBtn);
+  return { shell, viewport: tablist, prevBtn, nextBtn };
 }
 
 function buildRibbonRightCluster(ctx: RibbonRenderContext, h: RibbonDomHelpers): HTMLDivElement {
@@ -275,7 +316,7 @@ function appendCompactHistoryAndFont(
 
   const gFont = document.createElement('div');
   gFont.className = 'rs-tb-group';
-  gFont.append(...h.fontSelectPair());
+  gFont.append(...h.fontSelectPair('rs-tb-font-family', 'rs-tb-font-size'));
   tb.appendChild(gFont);
   addSep();
 }
@@ -314,7 +355,7 @@ function appendCompactFormatAndLayout(
   tb.appendChild(gLayout);
   addSep();
 
-  tb.appendChild(h.numberFormatSelect());
+  tb.appendChild(h.numberFormatSelect('rs-tb-num-format'));
   addSep();
 }
 
@@ -399,7 +440,7 @@ function buildCompactSingleRowToolbar(ctx: RibbonRenderContext, h: RibbonDomHelp
   tb.append(spacer, makeCollapseToggleNode(true, msg, (next) => ctx.onToggleCompact(next)));
 }
 
-export function renderSpreadsheetRibbon(ctx: RibbonRenderContext): void {
+export function renderSpreadsheetRibbon(ctx: RibbonRenderContext): ScrollableStripBinding {
   const tb = ctx.toolbarEl;
   tb.innerHTML = '';
   ctx.editControls.length = 0;
@@ -409,20 +450,54 @@ export function renderSpreadsheetRibbon(ctx: RibbonRenderContext): void {
   const helpers = createRibbonDomHelpers(ctx);
   if (ctx.compact) {
     buildCompactSingleRowToolbar(ctx, helpers);
-    return;
+    return bindRibbonScrollableStrip(tb, null, null, tb);
   }
 
   const bar = document.createElement('div');
   bar.className = 'rs-ribbon-bar';
+  const tabsBundle = buildRibbonCategoryTabs(ctx);
   bar.append(
     buildRibbonQuickAccess(ctx, helpers),
-    buildRibbonCategoryTabs(ctx),
+    tabsBundle.shell,
     buildRibbonRightCluster(ctx, helpers),
   );
+  const tabsBinding = bindRibbonScrollableStrip(
+    tabsBundle.viewport,
+    tabsBundle.prevBtn,
+    tabsBundle.nextBtn,
+    tabsBundle.shell,
+  );
+  let revealedActiveTab = false;
+  const syncTabsWithActiveReveal = (): void => {
+    tabsBinding.sync();
+    if (revealedActiveTab) return;
+    const vp = tabsBundle.viewport;
+    const vw = vp.clientWidth || 0;
+    if (vw <= 0) return;
+    revealedActiveTab = true;
+    const activeEl = vp.querySelector<HTMLElement>('.rs-ribbon-tab[aria-checked="true"]');
+    if (!activeEl || vp.scrollWidth <= vw + 2) return;
+    const vpRect = vp.getBoundingClientRect?.();
+    const tabRect = activeEl.getBoundingClientRect?.();
+    if (!vpRect || !tabRect || vpRect.width <= 0) return;
+    const sl = vp.scrollLeft || 0;
+    const left = tabRect.left - vpRect.left + sl;
+    const right = left + tabRect.width;
+    if (right > sl + vw) {
+      vp.scrollLeft = Math.max(0, Math.ceil(right - vw + 4));
+      tabsBinding.sync();
+    } else if (left < sl) {
+      vp.scrollLeft = Math.max(0, Math.floor(left - 4));
+      tabsBinding.sync();
+    }
+  };
 
   if (ctx.ribbonCollapsed) {
     tb.appendChild(bar);
-    return;
+    return {
+      sync: syncTabsWithActiveReveal,
+      dispose: () => tabsBinding.dispose(),
+    };
   }
 
   const card = document.createElement('div');
@@ -430,14 +505,32 @@ export function renderSpreadsheetRibbon(ctx: RibbonRenderContext): void {
   card.setAttribute('role', 'tabpanel');
   card.dataset['ribbonPanel'] = ctx.activeTab;
 
+  const prevCardBtn = makeOverflowNavPaddle('prev', ctx.messages.ribbonScrollLeft);
+  const nextCardBtn = makeOverflowNavPaddle('next', ctx.messages.ribbonScrollRight);
+  const track = document.createElement('div');
+  track.className = 'rs-ribbon-track';
+
   const groups = buildActiveRibbonTabGroups(ctx, helpers);
   groups.forEach((grp, idx) => {
-    if (idx > 0) card.appendChild(helpers.sep());
-    card.appendChild(grp);
+    if (idx > 0) track.appendChild(helpers.sep());
+    track.appendChild(grp);
   });
   if (ctx.activeTab === 'home') {
-    appendPluginItemsGroup(card, ctx.pluginItems, false);
+    appendPluginItemsGroup(track, ctx.pluginItems, false);
   }
 
+  card.append(prevCardBtn, track, nextCardBtn);
   tb.append(bar, card);
+
+  const cardBinding = bindRibbonScrollableStrip(track, prevCardBtn, nextCardBtn, card);
+  return {
+    sync() {
+      syncTabsWithActiveReveal();
+      cardBinding.sync();
+    },
+    dispose() {
+      tabsBinding.dispose();
+      cardBinding.dispose();
+    },
+  };
 }

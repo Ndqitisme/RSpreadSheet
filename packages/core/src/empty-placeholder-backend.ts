@@ -25,7 +25,7 @@ import type {
   UnsupportedContentReport,
 } from './backend.js';
 import type { ClipboardGridBlock, ParsedClipboardGrid, SupportedLocaleId } from './clipboard.js';
-import { Rsf1ViewportFlags, encodeRsf1Frame } from './rsf1.js';
+import { RSF1_HEADER_BYTES, RSF1_MAGIC, Rsf1ViewportFlags } from './rsf1.js';
 
 const DEFAULT_ROW_HEIGHT_PX = 30;
 const DEFAULT_COL_WIDTH_PX = 120;
@@ -120,15 +120,13 @@ export class EmptyPlaceholderBackend implements SheetBackend {
     if (this.darkMode) viewportFlags |= Rsf1ViewportFlags.DarkMode;
     if (this.mode === 'table') viewportFlags |= Rsf1ViewportFlags.TableMode;
     if (!this.showGridlines) viewportFlags |= Rsf1ViewportFlags.HideGridlines;
-    return encodeRsf1Frame({
-      viewportFlags,
-      paneCount: 1,
-      frozenXPx: 0,
-      frozenYPx: 0,
-      cells: [],
-      borders: [],
-      overlays: [],
-    });
+    const out = new Uint8Array(RSF1_HEADER_BYTES);
+    const view = new DataView(out.buffer);
+    view.setUint32(0, RSF1_MAGIC, true);
+    view.setUint16(4, viewportFlags & 0xffff, true);
+    view.setUint16(6, 1, true);
+    view.setUint32(28, RSF1_HEADER_BYTES, true);
+    return out;
   }
   undo(): boolean {
     return false;
@@ -197,6 +195,9 @@ export class EmptyPlaceholderBackend implements SheetBackend {
   }
   getLastUsedCell(): CellCoord {
     return { row: 0, col: 0 };
+  }
+  getUsedVisualBounds(): CellRange | null {
+    return null;
   }
   getRowOffsetPx(_sheet: number, row: number): number {
     return Math.max(0, row) * DEFAULT_ROW_HEIGHT_PX;

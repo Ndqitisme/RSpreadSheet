@@ -234,6 +234,8 @@ export interface ChromeMessages {
   readonly lanSharingPeers: string;
   readonly collapseRibbon: string;
   readonly expandRibbon: string;
+  readonly ribbonScrollLeft: string;
+  readonly ribbonScrollRight: string;
   readonly tilePaste: string;
   readonly tileWrap: string;
   readonly tileMerge: string;
@@ -525,10 +527,12 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
   lanSharingPeers: 'Đang chia sẻ ({0})',
   collapseRibbon: 'Thu gọn thanh công cụ',
   expandRibbon: 'Mở rộng thanh công cụ',
+  ribbonScrollLeft: 'Cuộn thanh công cụ sang trái',
+  ribbonScrollRight: 'Cuộn thanh công cụ sang phải',
   tilePaste: 'Dán',
   tileWrap: 'Ngắt dòng',
   tileMerge: 'Gộp ô',
-  tileAutoSum: 'Tự động',
+  tileAutoSum: 'Tổng nhanh',
   tileFilter: 'Bộ lọc',
   fontGrow: 'Phóng chữ lớn',
   fontShrink: 'Thu chữ nhỏ',
@@ -816,6 +820,8 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
   lanSharingPeers: 'Sharing ({0})',
   collapseRibbon: 'Collapse Ribbon',
   expandRibbon: 'Expand Ribbon',
+  ribbonScrollLeft: 'Scroll Ribbon Left',
+  ribbonScrollRight: 'Scroll Ribbon Right',
   tilePaste: 'Paste',
   tileWrap: 'Wrap',
   tileMerge: 'Merge',
@@ -1107,6 +1113,8 @@ export const ZH_CN_MESSAGES: ChromeMessages = Object.freeze({
   lanSharingPeers: '协作中 ({0})',
   collapseRibbon: '折叠功能区',
   expandRibbon: '展开功能区',
+  ribbonScrollLeft: '向左滚动功能区',
+  ribbonScrollRight: '向右滚动功能区',
   tilePaste: '粘贴',
   tileWrap: '换行',
   tileMerge: '合并',
@@ -1395,6 +1403,7 @@ function emitThemeTokenVars(tokens: CanvasThemeTokens, isDark: boolean): string 
     `color-scheme:${tokens.mode};` +
     `--rs-bg-page:${tokens.pageBg};` +
     `--rs-bg-surface:${tokens.cellBg};` +
+    `--rs-surface:${tokens.cellBg};` +
     `--rs-bg-header:${tokens.headerBg};` +
     `--rs-bg-subtle:${tokens.footerBg};` +
     `--rs-bg-hover:${tokens.hoverBg};` +
@@ -1579,14 +1588,12 @@ export function buildSpreadsheetShadowCss(): string {
 .rs-ribbon-bar {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   height: 36px;
   min-height: 36px;
   padding: 0 12px;
   background: var(--rs-bg-subtle);
-  overflow-x: auto;
-  overflow-y: hidden;
-  scrollbar-width: none;
+  overflow: hidden;
 }
 
 .rs-ribbon-bar::-webkit-scrollbar {
@@ -1634,14 +1641,31 @@ export function buildSpreadsheetShadowCss(): string {
   flex: 0 0 auto;
 }
 
+.rs-ribbon-tabs-shell {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 36px;
+}
+
 .rs-ribbon-tabs {
   position: relative;
-  display: inline-flex;
+  display: flex;
   align-items: stretch;
   gap: 2px;
   height: 36px;
-  margin-left: 4px;
-  flex: 0 0 auto;
+  margin-left: 2px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+.rs-ribbon-tabs::-webkit-scrollbar {
+  display: none;
 }
 
 .rs-ribbon-tab {
@@ -1772,21 +1796,58 @@ export function buildSpreadsheetShadowCss(): string {
 .rs-ribbon-card {
   display: flex;
   align-items: center;
-  gap: 0;
-  min-height: 78px;
-  margin: 0 12px 6px 12px;
-  padding: 8px 12px;
+  gap: 4px;
+  min-height: 76px;
+  margin: 0 10px 6px 10px;
+  padding: 8px 10px;
   background: var(--rs-bg-surface);
   border: 1px solid var(--rs-border);
   border-radius: var(--rs-radius-md);
   box-shadow: var(--rs-shadow-e1);
+  overflow: hidden;
+}
+
+.rs-ribbon-track {
+  display: flex;
+  align-items: center;
+  gap: 0;
+  flex: 1 1 auto;
+  min-width: 0;
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: none;
 }
 
-.rs-ribbon-card::-webkit-scrollbar {
+.rs-ribbon-track::-webkit-scrollbar {
   display: none;
+}
+
+.rs-btn.rs-ribbon-nav-btn {
+  width: 22px;
+  min-width: 22px;
+  height: 52px;
+  padding: 0;
+  flex: 0 0 auto;
+  border: 1px solid var(--rs-border);
+  background: var(--rs-bg-subtle);
+  color: var(--rs-text-secondary);
+}
+
+.rs-btn.rs-ribbon-nav-btn.rs-ribbon-tab-nav {
+  width: 20px;
+  min-width: 20px;
+  height: 26px;
+  border-color: transparent;
+}
+
+.rs-btn.rs-ribbon-nav-btn[hidden] {
+  display: none;
+}
+
+.rs-btn.rs-ribbon-nav-btn[data-disabled="true"] {
+  opacity: 0.35;
+  cursor: default;
+  pointer-events: none;
 }
 
 .rs-ribbon-group {
@@ -1797,10 +1858,19 @@ export function buildSpreadsheetShadowCss(): string {
   flex: 0 0 auto;
 }
 
+.rs-rb-pair-stack {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+  height: 60px;
+  flex: 0 0 auto;
+}
+
 .rs-rb-sep {
   width: 1px;
   height: 48px;
-  margin: 0 12px;
+  margin: 0 8px;
   background: var(--rs-separator);
   flex: 0 0 auto;
   align-self: center;
@@ -1812,9 +1882,9 @@ export function buildSpreadsheetShadowCss(): string {
   align-items: center;
   justify-content: center;
   gap: 4px;
-  min-width: 52px;
+  min-width: 48px;
   height: 60px;
-  padding: 6px 8px;
+  padding: 5px 6px;
   border-radius: var(--rs-radius-sm);
   flex: 0 0 auto;
 }
@@ -1877,12 +1947,242 @@ export function buildSpreadsheetShadowCss(): string {
 }
 
 .rs-select.rs-rb-font-size {
-  width: 48px;
-  padding: 0 4px;
+  width: 54px;
+  padding: 0 18px 0 7px;
 }
 
 .rs-select.rs-rb-num-format {
   width: 156px;
+}
+
+.rs-select.rs-tb-font-family {
+  width: 110px;
+}
+
+.rs-select.rs-tb-font-size {
+  width: 54px;
+  padding: 0 18px 0 7px;
+}
+
+.rs-select.rs-tb-num-format {
+  width: 132px;
+}
+
+.rs-rb-menu-grid {
+  display: grid;
+  grid-template-columns: repeat(2, max-content);
+  gap: 4px;
+  align-content: center;
+}
+
+.rs-btn.rs-rb-menu-pill {
+  width: 100%;
+  min-width: 82px;
+  height: 28px;
+  justify-content: flex-start;
+  padding: 0 7px;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.rs-rb-menu-pill-icon {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+}
+
+.rs-rb-menu-pill-text,
+.rs-rb-pill-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+}
+
+.rs-rb-menu-pill-chev {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  opacity: 0.72;
+}
+
+/* Adaptive Ribbon Density Tiers (medium < 1200px, compact < 890px) */
+.rs-toolbar[data-ribbon-density="medium"] .rs-ribbon-card {
+  margin: 0 8px 6px 8px;
+  padding: 6px 8px;
+}
+
+.rs-toolbar[data-ribbon-density="medium"] .rs-rb-sep,
+.rs-toolbar[data-ribbon-density="compact"] .rs-rb-sep {
+  margin: 0 4px;
+}
+
+.rs-toolbar[data-ribbon-density="medium"] .rs-rb-matrix,
+.rs-toolbar[data-ribbon-density="medium"] .rs-rb-matrix-row,
+.rs-toolbar[data-ribbon-density="compact"] .rs-rb-matrix,
+.rs-toolbar[data-ribbon-density="compact"] .rs-rb-matrix-row {
+  gap: 2px;
+}
+
+.rs-toolbar[data-ribbon-density="medium"] .rs-btn.rs-rb-icon-cell,
+.rs-toolbar[data-ribbon-density="compact"] .rs-btn.rs-rb-icon-cell {
+  width: 26px;
+  height: 26px;
+  min-width: 26px;
+}
+
+.rs-toolbar[data-ribbon-density="medium"] .rs-rb-pair-stack,
+.rs-toolbar[data-ribbon-density="compact"] .rs-rb-pair-stack {
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  gap: 2px;
+  height: 56px;
+}
+
+.rs-toolbar[data-ribbon-density="medium"] .rs-rb-pair-stack > .rs-btn.rs-rb-tile,
+.rs-toolbar[data-ribbon-density="compact"] .rs-rb-pair-stack > .rs-btn.rs-rb-tile {
+  flex-direction: row;
+  justify-content: center;
+  width: 28px;
+  height: 26px;
+  min-width: 28px;
+  padding: 0;
+  gap: 0;
+}
+
+.rs-toolbar[data-ribbon-density="medium"] .rs-rb-pair-stack > .rs-btn.rs-rb-tile .rs-rb-tile-label,
+.rs-toolbar[data-ribbon-density="compact"] .rs-rb-pair-stack > .rs-btn.rs-rb-tile .rs-rb-tile-label {
+  display: none;
+}
+
+.rs-toolbar[data-ribbon-density="medium"] .rs-rb-pair-stack > .rs-btn.rs-rb-tile .rs-rb-tile-icon,
+.rs-toolbar[data-ribbon-density="compact"] .rs-rb-pair-stack > .rs-btn.rs-rb-tile .rs-rb-tile-icon {
+  width: 16px;
+  height: 16px;
+}
+
+.rs-toolbar[data-ribbon-density="medium"] .rs-rb-pair-stack > .rs-btn.rs-rb-tile .rs-rb-tile-icon svg,
+.rs-toolbar[data-ribbon-density="compact"] .rs-rb-pair-stack > .rs-btn.rs-rb-tile .rs-rb-tile-icon svg {
+  width: 16px;
+  height: 16px;
+}
+
+.rs-toolbar[data-ribbon-density="medium"] .rs-select.rs-rb-font-family {
+  width: 88px;
+}
+
+.rs-toolbar[data-ribbon-density="medium"] .rs-select.rs-rb-font-size {
+  width: 50px;
+  padding: 0 16px 0 6px;
+}
+
+.rs-toolbar[data-ribbon-density="medium"] .rs-select.rs-rb-num-format {
+  width: 138px;
+}
+
+.rs-toolbar[data-ribbon-density="medium"] .rs-rb-menu-grid,
+.rs-toolbar[data-ribbon-density="compact"] .rs-rb-menu-grid {
+  gap: 2px 4px;
+}
+
+.rs-toolbar[data-ribbon-density="medium"] .rs-btn.rs-rb-menu-pill {
+  min-width: 76px;
+  height: 26px;
+  padding: 0 6px;
+  gap: 4px;
+}
+
+.rs-toolbar[data-ribbon-density="medium"] .rs-select.rs-rb-page-sel-a {
+  width: 120px;
+}
+
+.rs-toolbar[data-ribbon-density="medium"] .rs-select.rs-rb-page-sel-b {
+  width: 132px;
+}
+
+.rs-toolbar[data-ribbon-density="medium"] .rs-btn.rs-rb-pill-lg {
+  width: 124px;
+}
+
+.rs-toolbar[data-ribbon-density="compact"] .rs-qat-secondary {
+  display: none;
+}
+
+.rs-toolbar[data-ribbon-density="compact"] .rs-lan-cta-btn {
+  padding: 0 8px;
+}
+
+.rs-toolbar[data-ribbon-density="compact"] .rs-lan-cta-label {
+  display: none;
+}
+
+.rs-toolbar[data-ribbon-density="compact"] .rs-ribbon-tab {
+  padding: 0 8px;
+  font-size: 12px;
+}
+
+.rs-toolbar[data-ribbon-density="compact"] .rs-ribbon-card {
+  margin: 0 8px 6px 8px;
+  padding: 6px 6px;
+}
+
+.rs-toolbar[data-ribbon-density="compact"] .rs-select.rs-rb-font-family {
+  width: 88px;
+}
+
+.rs-toolbar[data-ribbon-density="compact"] .rs-select.rs-rb-font-size {
+  width: 50px;
+  padding: 0 16px 0 6px;
+}
+
+.rs-toolbar[data-ribbon-density="compact"] .rs-btn.rs-rb-menu-pill {
+  min-width: 74px;
+  height: 26px;
+  padding: 0 6px;
+  gap: 4px;
+}
+
+.rs-toolbar[data-ribbon-density="compact"] .rs-btn.rs-rb-pill-md {
+  width: 100px;
+}
+
+.rs-toolbar[data-ribbon-density="compact"] .rs-btn.rs-rb-pill-lg {
+  width: 112px;
+}
+
+.rs-toolbar[data-ribbon-density="compact"] .rs-select.rs-rb-page-sel-a {
+  width: 88px;
+}
+
+.rs-toolbar[data-ribbon-density="compact"] .rs-select.rs-rb-page-sel-b {
+  width: 96px;
+}
+
+.rs-toolbar[data-ribbon-narrow="true"] .rs-ribbon-bar {
+  flex-wrap: wrap;
+  height: auto;
+  min-height: 66px;
+  padding: 2px 8px 0 8px;
+  row-gap: 2px;
+}
+
+.rs-toolbar[data-ribbon-narrow="true"] .rs-ribbon-right {
+  margin-left: auto;
+}
+
+.rs-toolbar[data-ribbon-narrow="true"] .rs-ribbon-tabs-shell {
+  order: 3;
+  flex: 1 0 100%;
+  width: 100%;
+  height: 32px;
+  border-top: 1px solid var(--rs-border);
+}
+
+.rs-toolbar[data-ribbon-narrow="true"] .rs-ribbon-tabs {
+  height: 32px;
 }
 
 .rs-btn.rs-rb-pill-sm {
@@ -2017,17 +2317,31 @@ export function buildSpreadsheetShadowCss(): string {
 
 .rs-select {
   height: 28px;
-  padding: 0 8px;
+  padding: 0 22px 0 8px;
   border: 1px solid var(--rs-border-control);
   border-radius: var(--rs-radius-sm);
-  background: var(--rs-bg-surface);
+  background-color: var(--rs-bg-surface);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%236B7280' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 6px center;
+  background-size: 12px 12px;
+  appearance: none;
+  -webkit-appearance: none;
   color: var(--rs-text-primary);
   font-family: var(--rs-font-ui);
   font-size: 12px;
   font-weight: 500;
   line-height: 18px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   cursor: pointer;
   flex: 0 0 auto;
+}
+
+:host([theme="dark"]) .rs-select,
+.rs-root[data-rs-theme="dark"] .rs-select {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%239CA3AF' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
 }
 
 .rs-zoom-select {
@@ -2455,8 +2769,7 @@ export function buildSpreadsheetShadowCss(): string {
 }
 
 :host([theme="dark"]) .rs-stale-chip,
-.rs-root[data-rs-theme="dark"] .rs-stale-chip,
-.rs-root[data-theme="dark"] .rs-stale-chip {
+.rs-root[data-rs-theme="dark"] .rs-stale-chip {
   border-color: #f59e0b;
   background: rgba(245, 158, 11, 0.18);
   color: #fcd34d;

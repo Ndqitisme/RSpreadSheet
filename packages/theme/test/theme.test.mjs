@@ -335,6 +335,8 @@ test('All 52 required Lucide SVG icons exist with valid path syntax and safe SVG
     'moon',
     'plus',
     'chevron-down',
+    'chevron-left',
+    'chevron-right',
     'x',
     'check',
     'lock',
@@ -383,8 +385,8 @@ test('All 52 required Lucide SVG icons exist with valid path syntax and safe SVG
     'heart',
   ];
 
-  assert.equal(requiredIcons.length, 81);
-  assert.equal(ICON_NAMES.length, 81);
+  assert.equal(requiredIcons.length, 83);
+  assert.equal(ICON_NAMES.length, 83);
 
   for (const name of requiredIcons) {
     assert.equal(hasIcon(name), true, `Missing required icon "${name}"`);

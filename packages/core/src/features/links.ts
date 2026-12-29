@@ -2,7 +2,7 @@
 
 import type { CellRange } from '@rspreadsheet/plugin-sdk';
 import type { SheetBackend } from '../backend.js';
-import { parseRangeAddress } from '../clipboard.js';
+import { lettersToColIndex, parseRangeAddress } from '../clipboard.js';
 import type { HyperlinkTarget } from '../rules.js';
 import { editOrThrow, type Feature, type FeatureHost } from './feature.js';
 
@@ -11,27 +11,74 @@ const LINK_COLOR = '#0563C1';
 export interface Place {
   readonly sheet: number;
   readonly range: CellRange;
+  readonly axisScope?: 'whole-cols' | 'whole-rows';
 }
 
 export const quoteSheet = (name: string): string => `'${name.replaceAll("'", "''")}'`;
 
-/** Finds `A1:B2`, `'Sheet 2'!A1` or a defined name. */
+function parseWholeAxisRange(backend: SheetBackend, sheet: number, cleanAddr: string): Place | null {
+  const colMatch = /^([A-Za-z]{1,3}):([A-Za-z]{1,3})$/.exec(cleanAddr);
+  if (colMatch) {
+    const c1 = lettersToColIndex(colMatch[1]!);
+    const c2 = lettersToColIndex(colMatch[2]!);
+    if (c1 !== null && c2 !== null) {
+      const { rowCount, colCount } = backend.getSheetMetrics(sheet);
+      const lo = Math.max(0, Math.min(c1, c2, colCount - 1));
+      const hi = Math.max(0, Math.min(Math.max(c1, c2), colCount - 1));
+      return {
+        sheet,
+        range: { startRow: 0, startCol: lo, endRow: Math.max(0, rowCount - 1), endCol: hi },
+        axisScope: 'whole-cols',
+      };
+    }
+  }
+  const rowMatch = /^(\d+):(\d+)$/.exec(cleanAddr);
+  if (rowMatch) {
+    const r1 = Number(rowMatch[1]) - 1;
+    const r2 = Number(rowMatch[2]) - 1;
+    if (Number.isInteger(r1) && Number.isInteger(r2) && r1 >= 0 && r2 >= 0) {
+      const { rowCount, colCount } = backend.getSheetMetrics(sheet);
+      if (Math.max(r1, r2) >= rowCount) {
+        backend.ensureGridSize?.(sheet, Math.max(r1, r2) + 20, colCount);
+      }
+      const updated = backend.getSheetMetrics(sheet);
+      const lo = Math.max(0, Math.min(r1, r2, updated.rowCount - 1));
+      const hi = Math.max(0, Math.min(Math.max(r1, r2), updated.rowCount - 1));
+      return {
+        sheet,
+        range: { startRow: lo, startCol: 0, endRow: hi, endCol: Math.max(0, updated.colCount - 1) },
+        axisScope: 'whole-rows',
+      };
+    }
+  }
+  return null;
+}
+
+/** Finds `A1:B2`, `B:D`, `3:5`, `'Sheet 2'!A1` or a defined name. */
 export function findPlace(backend: SheetBackend, text: string): Place | null {
   const active = backend.getActiveSheetIndex();
   const [, quoted, plain, address] = /^=?(?:(?:'((?:[^']|'')+)'|([^'!]+))!)?(.+)$/.exec(text.trim()) ?? [];
   if (!address) return null;
-  const range = parseRangeAddress(address.replaceAll('$', ''));
+  const cleanAddr = address.replaceAll('$', '').trim();
   const sheetName = (quoted?.replaceAll("''", "'") ?? plain)?.toLowerCase();
+  const targetSheet =
+    sheetName === undefined ? active : backend.listSheets().findIndex((s) => s.name.toLowerCase() === sheetName);
+  if (sheetName !== undefined && targetSheet < 0) return null;
+
+  const axisPlace = parseWholeAxisRange(backend, targetSheet, cleanAddr);
+  if (axisPlace) return axisPlace;
+
+  const range = parseRangeAddress(cleanAddr);
   if (range) {
-    const sheet =
-      sheetName === undefined ? active : backend.listSheets().findIndex((s) => s.name.toLowerCase() === sheetName);
-    return sheet < 0 ? null : { sheet, range };
+    return { sheet: targetSheet, range };
   }
   if (sheetName !== undefined) return null;
   const named = (backend.listDefinedNames?.() ?? []).filter((n) => n.name.toLowerCase() === address.toLowerCase());
   const name = named.find((n) => n.sheet === active) ?? named.find((n) => n.sheet === null);
   // A name can also stand for a value or a calculation, which is no place.
-  return name && /!\$?[A-Z]+\$?\d+(:\$?[A-Z]+\$?\d+)?$/i.test(name.formula) ? findPlace(backend, name.formula) : null;
+  return name && /!(?:\$?[A-Z]+\$?\d+(?::\$?[A-Z]+\$?\d+)?|\$?[A-Z]{1,3}:\$?[A-Z]{1,3}|\$?\d+:\$?\d+)$/i.test(name.formula)
+    ? findPlace(backend, name.formula)
+    : null;
 }
 
 /** The address with the scheme people leave out. */

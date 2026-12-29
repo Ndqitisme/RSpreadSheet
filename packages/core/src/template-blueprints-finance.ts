@@ -175,20 +175,30 @@ export function buildExpenseBlueprint(): TemplateBlueprint {
   };
 }
 
+const LOAN_MAX_PERIODS = 360;
+const LOAN_FIRST_DATA_ROW_1 = 10;
+const LOAN_LAST_DATA_ROW_1 = LOAN_FIRST_DATA_ROW_1 + LOAN_MAX_PERIODS - 1;
+const LOAN_TOTAL_ROW_0 = 9 + LOAN_MAX_PERIODS;
+
 function buildLoanCells(): TemplateCellSpec[] {
-  const scheduleMatrix = Array.from({ length: 12 }, (_, idx) => {
+  const scheduleMatrix = Array.from({ length: LOAN_MAX_PERIODS }, (_, idx) => {
     const period = idx + 1;
-    const er = 10 + idx;
+    const er = LOAN_FIRST_DATA_ROW_1 + idx;
+    const guard = `${period}<=$B$5`;
     return [
-      period,
-      `=EDATE($B$6,A${er})`,
-      period === 1 ? '=$B$3' : `=G${er - 1}`,
-      '=PMT($B$4/12,$B$5,-$B$3)',
-      `=PPMT($B$4/12,A${er},$B$5,-$B$3)`,
-      `=IPMT($B$4/12,A${er},$B$5,-$B$3)`,
-      `=MAX(0,C${er}-E${er})`,
+      `=IF(${guard},${period},"")`,
+      `=IF(${guard},EDATE($B$6,${period}),"")`,
+      period === 1 ? `=IF(${guard},$B$3,"")` : `=IF(${guard},G${er - 1},"")`,
+      `=IF(${guard},PMT($B$4/12,$B$5,-$B$3),"")`,
+      `=IF(${guard},PPMT($B$4/12,${period},$B$5,-$B$3),"")`,
+      `=IF(${guard},IPMT($B$4/12,${period},$B$5,-$B$3),"")`,
+      `=IF(${guard},MAX(0,ROUND(C${er}-E${er},6)),"")`,
     ] as const;
   });
+  const dSpan = `D${LOAN_FIRST_DATA_ROW_1}:D${LOAN_LAST_DATA_ROW_1}`;
+  const eSpan = `E${LOAN_FIRST_DATA_ROW_1}:E${LOAN_LAST_DATA_ROW_1}`;
+  const fSpan = `F${LOAN_FIRST_DATA_ROW_1}:F${LOAN_LAST_DATA_ROW_1}`;
+  const totalPrincipalRef = `E${LOAN_TOTAL_ROW_0 + 1}`;
   return [
     ...docBannerCells(
       loc('LỊCH TRẢ NỢ VAY ĐỊNH KỲ (DƯ NỢ GIẢM DẦN)', 'LOAN AMORTIZATION SCHEDULE', '等额本息贷款摊销进度表'),
@@ -198,13 +208,16 @@ function buildLoanCells(): TemplateCellSpec[] {
     ...kvPairCells(3, 0, loc('Lãi suất năm', 'Annual Rate', '年利率'), 0.09, STYLE_PARAM_PCT),
     ...kvPairCells(4, 0, loc('Kỳ hạn (tháng)', 'Term (months)', '期限（月）'), 12, STYLE_PARAM_INT),
     ...kvPairCells(5, 0, loc('Ngày giải ngân', 'Start Date', '起息日期'), '2026-01-15', STYLE_PARAM_DATE),
-    ...kvPairCells(2, 4, loc('Trả hằng tháng', 'Monthly Payment', '每期还款额'), '=PMT(B4/12,B5,-B3)', STYLE_PARAM_NUM),
-    ...kvPairCells(3, 4, loc('Tổng tiền lãi', 'Total Interest', '累计利息'), '=SUM(F10:F21)', STYLE_PARAM_NUM),
-    ...kvPairCells(4, 4, loc('Tổng gốc & lãi', 'Total Cost', '本息合计'), '=SUM(D10:D21)', STYLE_PARAM_NUM),
+    ...kvPairCells(2, 4, loc('Trả hằng tháng', 'Monthly Payment', '每期还款额'), '=IF(B5>0,PMT(B4/12,B5,-B3),0)', STYLE_PARAM_NUM),
+    ...kvPairCells(3, 4, loc('Tổng tiền lãi', 'Total Interest', '累计利息'), `=SUM(${fSpan})`, STYLE_PARAM_NUM),
+    ...kvPairCells(4, 4, loc('Tổng gốc & lãi', 'Total Cost', '本息合计'), `=SUM(${dSpan})`, STYLE_PARAM_NUM),
+    ...kvPairCells(5, 4, loc('Tổng tiền gốc', 'Total Principal', '累计本金'), `=SUM(${eSpan})`, STYLE_PARAM_NUM),
+    { row: 6, col: 4, value: loc('Dư nợ cuối', 'Ending Balance', '期末结余'), style: STYLE_TOTAL_LABEL },
+    { row: 6, col: 5, value: '=MAX(0,ROUND(B3-F6,6))', formula: true, style: STYLE_TOTAL_MONEY },
     ...rowCells(8, 0, [loc('Kỳ', 'Period', '期数'), loc('Ngày đến hạn', 'Payment Date', '还款日期'), loc('Dư nợ đầu kỳ', 'Beginning Bal.', '期初余额'), loc('Khoản trả kỳ', 'Payment', '本期还款'), loc('Tiền gốc', 'Principal', '偿还本金'), loc('Tiền lãi', 'Interest', '本期利息'), loc('Dư nợ cuối kỳ', 'Ending Bal.', '期末余额')]),
     ...matrixCells(9, 0, scheduleMatrix),
-    { row: 21, col: 2, value: loc('Tổng cộng', 'Total', '合计'), style: STYLE_TOTAL_LABEL },
-    ...rowCells(21, 3, ['=SUM(D10:D21)', '=SUM(E10:E21)', '=SUM(F10:F21)', '=G21'], STYLE_TOTAL_MONEY),
+    { row: LOAN_TOTAL_ROW_0, col: 2, value: loc('Tổng cộng', 'Total', '合计'), style: STYLE_TOTAL_LABEL },
+    ...rowCells(LOAN_TOTAL_ROW_0, 3, [`=SUM(${dSpan})`, `=SUM(${eSpan})`, `=SUM(${fSpan})`, `=MAX(0,ROUND($B$3-${totalPrincipalRef},6))`], STYLE_TOTAL_MONEY),
   ];
 }
 
@@ -230,7 +243,7 @@ export function buildLoanBlueprint(): TemplateBlueprint {
     rowHeights: { 0: 36, 8: 30 },
     frozenRows: 9,
     merges: [[0, 0, 0, 6], [1, 0, 1, 6]],
-    rangeStyles: makeColumnStyleRanges(8, 20, '#7C2D12', [STYLE_GRID_CENTER, STYLE_PARAM_DATE, STYLE_GRID_MONEY, STYLE_GRID_MONEY, STYLE_GRID_MONEY, STYLE_GRID_MONEY, STYLE_GRID_MONEY]),
+    rangeStyles: makeColumnStyleRanges(8, LOAN_TOTAL_ROW_0 - 1, '#7C2D12', [STYLE_GRID_CENTER, STYLE_PARAM_DATE, STYLE_GRID_MONEY, STYLE_GRID_MONEY, STYLE_GRID_MONEY, STYLE_GRID_MONEY, STYLE_GRID_MONEY]),
     cells: buildLoanCells(),
     initialSelection: [2, 1],
   };

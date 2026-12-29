@@ -43,6 +43,8 @@ export const ICONS = Object.freeze({
   moon: 'M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z',
   plus: 'M5 12h14 M12 5v14',
   'chevron-down': 'M6 9l6 6 6-6',
+  'chevron-left': 'm15 18-6-6 6-6',
+  'chevron-right': 'm9 18 6-6-6-6',
   x: 'M18 6 6 18 M6 6l12 12',
   check: 'M20 6 9 17l-5-5',
   lock: 'M5 11h14a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2Z M7 11V7a5 5 0 0 1 10 0v4',
