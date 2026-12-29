@@ -856,32 +856,109 @@ fn line_height_px(font_pt: f32) -> u16 {
 }
 
 /// Gives rows without a saved height enough room for their largest font, as Excel does on opening.
+///
+/// Inspects row-level Boyer-Moore `default_style` + `other_styles` directly on [`DenseNumericRow`]
+/// and [`DenseMixedRow`] (`O(stored_rows)` instead of `O(all_cells)`), skipping explicitly sized
+/// rows and leaving uniform default-font rows untouched so Fenwick trees stay on their fast path.
 pub(crate) fn fit_rows_to_fonts(wb: &mut Workbook) {
     let Workbook { sheets, styles, .. } = wb;
-    let has_tall_font = (0..styles.len()).any(|idx| {
-        u16::try_from(idx)
+    let mut tall_px_by_style: Vec<u16> = Vec::with_capacity(styles.len());
+    let mut any_tall = false;
+    for idx in 0..styles.len() {
+        let px = u16::try_from(idx)
             .ok()
-            .is_some_and(|id| styles.get(StyleId(id)).font_size_pt > DEFAULT_FONT_SIZE_PT)
-    });
-    if !has_tall_font {
+            .map(|id| styles.get(StyleId(id)).font_size_pt)
+            .filter(|&pt| pt > DEFAULT_FONT_SIZE_PT)
+            .map_or(0, line_height_px);
+        if px > 0 {
+            any_tall = true;
+        }
+        tall_px_by_style.push(px);
+    }
+    if !any_tall {
         return;
     }
+
     for sheet in sheets {
-        let mut tallest: HashMap<RowId, f32> = HashMap::new();
-        sheet.for_each_populated_cell(|_, _, rid, _, view| {
-            let pt = styles.get(view.style).font_size_pt;
-            if pt > DEFAULT_FONT_SIZE_PT {
-                let max = tallest.entry(rid).or_insert(pt);
-                *max = max.max(pt);
+        let mut to_resize: Vec<(RowId, u16)> = Vec::new();
+        for rid in sheet.iter_stored_row_ids() {
+            let metric = sheet.rows.metric_of(rid);
+            if metric.explicitly_sized {
+                continue;
             }
-        });
-        for (rid, pt) in tallest {
+            let mut max_px = 0u16;
+            if let Some(dense) = sheet.dense_numeric_row(rid) {
+                let pop = dense.valid_count();
+                if pop == 0 {
+                    continue;
+                }
+                let def_style = dense.default_style();
+                let def_px = tall_px_by_style
+                    .get(def_style.0 as usize)
+                    .copied()
+                    .unwrap_or(0);
+                let others = dense.other_styles();
+                if def_px > 0 {
+                    let def_used = (pop as usize) > others.len()
+                        || (0..dense.values().len())
+                            .any(|i| dense.is_valid_at(i) && dense.style_at(i) == def_style);
+                    if def_used {
+                        max_px = def_px;
+                    }
+                }
+                for &(off, st) in others {
+                    let px = tall_px_by_style.get(st.0 as usize).copied().unwrap_or(0);
+                    if px > max_px && dense.is_valid_at(off as usize) {
+                        max_px = px;
+                    }
+                }
+            } else if let Some(mixed) = sheet.dense_mixed_row(rid) {
+                let pop = mixed.populated_count();
+                if pop == 0 {
+                    continue;
+                }
+                let def_style = mixed.default_style();
+                let def_px = tall_px_by_style
+                    .get(def_style.0 as usize)
+                    .copied()
+                    .unwrap_or(0);
+                let others = mixed.other_styles();
+                if def_px > 0 {
+                    let def_used = pop > others.len() as u32
+                        || (0..mixed.len())
+                            .any(|i| mixed.is_present_at(i) && mixed.style_at(i) == def_style);
+                    if def_used {
+                        max_px = def_px;
+                    }
+                }
+                for &(off, st) in others {
+                    let px = tall_px_by_style.get(st.0 as usize).copied().unwrap_or(0);
+                    if px > max_px && mixed.is_present_at(off as usize) {
+                        max_px = px;
+                    }
+                }
+            } else if let Some(vr) = sheet.rows.index_of(rid) {
+                let last_col = sheet.cols.len().saturating_sub(1);
+                let rect = VisualRect::normalized(vr, 0, vr, last_col);
+                sheet.for_each_cell_in_visual_rect(rect, |_, _, _, _, view| {
+                    let px = tall_px_by_style
+                        .get(view.style.0 as usize)
+                        .copied()
+                        .unwrap_or(0);
+                    if px > max_px {
+                        max_px = px;
+                    }
+                });
+            }
+            if max_px > metric.size_px {
+                to_resize.push((rid, max_px));
+            }
+        }
+        for (rid, px) in to_resize {
             let mut metric = sheet.rows.metric_of(rid);
-            if !metric.explicitly_sized && metric.size_px < line_height_px(pt) {
-                metric.size_px = line_height_px(pt);
-                metric.explicitly_sized = true;
-                sheet.rows.set_metric(rid, metric);
-            }
+            metric.size_px = px;
+            metric.explicitly_sized = true;
+            sheet.rows.set_metric(rid, metric);
         }
     }
 }
@@ -1144,7 +1221,6 @@ fn resolve_drawing_geometry(
 
 #[wasm_bindgen]
 impl WorkbookEngine {
-    /* ---------------------------------------------------------------- view state */
 
     /// Switches between the spreadsheet (`false`) and table (`true`) look.
     pub fn set_table_mode(&mut self, table_mode: bool) {
@@ -1478,7 +1554,6 @@ impl WorkbookEngine {
             .collect();
     }
 
-    /* ---------------------------------------------------------------- layout */
 
     /// Makes at least `rows` × `cols` cells available for scrolling and editing. Blank rows and
     /// columns added this way are not saved to the file.
@@ -1778,7 +1853,6 @@ impl WorkbookEngine {
             .map_err(js_err)
     }
 
-    /* ---------------------------------------------------------------- sheets & cells */
 
     /// The sheet that was open when the workbook was saved.
     pub fn active_sheet(&self) -> u16 {
@@ -1857,15 +1931,21 @@ impl WorkbookEngine {
     }
 
     /// `[filled, numeric, sum, min, max]` over the union of `ranges`.
+    /// Skips rows hidden by `AutoFilter`, `LocalFilterView`, or manual row hiding so Status Bar
+    /// aggregates match Excel and `SUBTOTAL(109)` / `SUBTOTAL(103)` 1:1.
     #[must_use]
     pub fn aggregates(&self, sheet: u16, ranges: &[u32]) -> Vec<f64> {
         let rects = rects_from(ranges);
         let mut seen = HashSet::new();
         let (mut filled, mut numeric, mut sum) = (0.0, 0.0, 0.0);
         let (mut min, mut max) = (f64::INFINITY, f64::NEG_INFINITY);
+        let sp = self.spatials.get(sheet as usize);
         if let Some(store) = self.wb.sheets.get(sheet as usize) {
             for &rect in &rects {
-                store.for_each_cell_in_visual_rect(rect, |r, c, _, _, view| {
+                store.for_each_cell_in_visual_rect(rect, |r, c, rid, _, view| {
+                    if sp.is_some_and(|s| s.is_row_hidden(r)) || store.rows.metric_of(rid).hidden {
+                        return;
+                    }
                     if view.value.is_empty() || (rects.len() > 1 && !seen.insert((r, c))) {
                         return;
                     }
@@ -1882,15 +1962,17 @@ impl WorkbookEngine {
         vec![filled, numeric, round_15_significant(sum), min, max]
     }
 
-    /* ---------------------------------------------------------------- editing */
 
     /// Groups the edits made until [`Self::end_edit_group`] into one Undo step.
     pub fn begin_edit_group(&mut self) {
         #[cfg(feature = "collab")]
         {
-            self.ensure_collab_bootstrapped();
-            self.collab.begin_transaction();
-            self.collab.defer_projection();
+            if self.use_collab_for_mutation() {
+                self.collab.begin_transaction();
+                self.collab.defer_projection();
+            } else {
+                self.local_undo.begin_group();
+            }
         }
         #[cfg(not(feature = "collab"))]
         self.fallback_undo.begin_group();
@@ -1968,7 +2050,6 @@ impl WorkbookEngine {
             })
     }
 
-    /* ---------------------------------------------------------------- filter, sort, find */
 
     /// Turns the filter on for `range` (first row is the header), or off when `range` is empty.
     pub fn set_auto_filter(
@@ -2159,8 +2240,12 @@ impl WorkbookEngine {
     pub(crate) fn close_edit_group(&mut self) {
         #[cfg(feature = "collab")]
         {
-            self.collab.commit_transaction();
-            self.collab.flush_projection(&mut self.wb);
+            if self.collab_bootstrapped {
+                self.collab.commit_transaction();
+                self.collab.flush_projection(&mut self.wb);
+            } else {
+                self.local_undo.end_group();
+            }
         }
         #[cfg(not(feature = "collab"))]
         self.fallback_undo.end_group();
@@ -2169,7 +2254,9 @@ impl WorkbookEngine {
     /// Brings formulas, blank rows and layout back in line after a batch of edits.
     fn settle_after_edits(&mut self) {
         #[cfg(feature = "collab")]
-        self.reconcile_formulas_if_rematerialized();
+        if self.collab_bootstrapped {
+            self.reconcile_formulas_if_rematerialized();
+        }
         self.ensure_min_grid();
         self.ensure_spatials_synced();
     }
@@ -2190,7 +2277,9 @@ impl WorkbookEngine {
 
     #[cfg(feature = "collab")]
     pub(crate) fn apply_edit(&mut self, edit: SheetEdit, now: u64) -> Result<(), WasmEngineError> {
-        self.ensure_collab_bootstrapped();
+        if !self.use_collab_for_mutation() {
+            return self.apply_edit_local_unbootstrapped(edit);
+        }
         let touched_sheet = match &edit {
             SheetEdit::Style(at, _) | SheetEdit::Comment(at, _) | SheetEdit::Hyperlink(at, _) => {
                 Some(at.sheet)
@@ -2357,8 +2446,7 @@ impl WorkbookEngine {
     ) -> Result<(), WasmEngineError> {
         let corner = self.coord_at(sheet, area.bottom_row, area.right_col)?;
         #[cfg(feature = "collab")]
-        {
-            self.ensure_collab_bootstrapped();
+        if self.use_collab_for_mutation() {
             self.collab
                 .register_axes(&self.wb, corner, sanitize_now_ms(now_ms))?;
         }
@@ -2367,7 +2455,6 @@ impl WorkbookEngine {
         Ok(())
     }
 
-    /* ---------------------------------------------------------------- reading */
 
     pub(crate) fn display_text(&self, view: &CellView, extra: Option<&CellExtra>) -> String {
         shown_text(&self.wb, &self.culture, view, extra)
@@ -2548,7 +2635,6 @@ impl WorkbookEngine {
         }
     }
 
-    /* ---------------------------------------------------------------- writing */
 
     /// Runs `write` as one Undo step and recalculates the cells it returns.
     pub(crate) fn edit_cells(
@@ -2841,7 +2927,6 @@ impl WorkbookEngine {
         Ok(found)
     }
 
-    /* ---------------------------------------------------------------- filter, sort, find */
 
     pub(crate) fn filter_rect(&self, sheet: u16) -> Option<VisualRect> {
         let store = self.wb.sheets.get(sheet as usize)?;

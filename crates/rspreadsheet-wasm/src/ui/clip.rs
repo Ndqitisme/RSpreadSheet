@@ -572,9 +572,7 @@ pub(super) fn for_each_reference(ast: &mut ExprAst, mut visit: impl FnMut(&mut E
     let mut stack = vec![ast];
     while let Some(node) = stack.pop() {
         match node {
-            ExprAst::CellRef { .. }
-            | ExprAst::RangeRef { .. }
-            | ExprAst::StructuredRef { .. } => visit(node),
+            ExprAst::CellRef(_) | ExprAst::RangeRef(_) | ExprAst::StructuredRef(_) => visit(node),
             ExprAst::UnaryOp { expr, .. } => stack.push(expr),
             ExprAst::BinaryOp { lhs, rhs, .. } => {
                 stack.push(lhs);
@@ -1316,7 +1314,6 @@ impl WorkbookEngine {
         })
     }
 
-    /* ---------------------------------------------------------------- moving */
 
     /// Moves the cells of `range`. References to them follow, wherever they are.
     fn move_cells(
@@ -1517,7 +1514,8 @@ impl WorkbookEngine {
             let mut changed = moves;
             for_each_reference(&mut ast, |node| {
                 let sheet = match node {
-                    ExprAst::CellRef { sheet, .. } | ExprAst::RangeRef { sheet, .. } => sheet,
+                    ExprAst::CellRef(cr) => &mut cr.sheet,
+                    ExprAst::RangeRef(rr) => &mut rr.sheet,
                     _ => return,
                 };
                 let refers_to = match sheet {
@@ -1535,14 +1533,21 @@ impl WorkbookEngine {
                 };
                 if refers_to == Some(moved.from) && move_reference(node, moved, source, target) {
                     changed = true;
-                    if let ExprAst::CellRef { sheet, .. } | ExprAst::RangeRef { sheet, .. } = node {
-                        *sheet = name_for(moved.to);
+                    match node {
+                        ExprAst::CellRef(cr) => cr.sheet = name_for(moved.to),
+                        ExprAst::RangeRef(rr) => rr.sheet = name_for(moved.to),
+                        _ => {}
                     }
-                } else if let ExprAst::CellRef { sheet, .. } | ExprAst::RangeRef { sheet, .. } =
-                    node
-                {
-                    if *sheet == BoundSheet::Current && owner != coord.sheet {
-                        *sheet = BoundSheet::Local(coord.sheet);
+                } else {
+                    let sheet = match node {
+                        ExprAst::CellRef(cr) => Some(&mut cr.sheet),
+                        ExprAst::RangeRef(rr) => Some(&mut rr.sheet),
+                        _ => None,
+                    };
+                    if let Some(sheet) = sheet {
+                        if *sheet == BoundSheet::Current && owner != coord.sheet {
+                            *sheet = BoundSheet::Local(coord.sheet);
+                        }
                     }
                 }
             });
@@ -1607,7 +1612,8 @@ impl WorkbookEngine {
             let mut changed = false;
             for_each_reference(&mut ast, |node| {
                 let sheet = match node {
-                    ExprAst::CellRef { sheet, .. } | ExprAst::RangeRef { sheet, .. } => &*sheet,
+                    ExprAst::CellRef(cr) => &cr.sheet,
+                    ExprAst::RangeRef(rr) => &rr.sheet,
                     _ => return,
                 };
                 let refers_to = match sheet {
@@ -1618,8 +1624,10 @@ impl WorkbookEngine {
                 };
                 if refers_to == Some(moved.from) && move_reference(node, moved, source, target) {
                     changed = true;
-                    if let ExprAst::CellRef { sheet, .. } | ExprAst::RangeRef { sheet, .. } = node {
-                        *sheet = BoundSheet::Local(moved.to);
+                    match node {
+                        ExprAst::CellRef(cr) => cr.sheet = BoundSheet::Local(moved.to),
+                        ExprAst::RangeRef(rr) => rr.sheet = BoundSheet::Local(moved.to),
+                        _ => {}
                     }
                 }
             });
@@ -1655,7 +1663,12 @@ impl WorkbookEngine {
             };
             let mut changed = false;
             for_each_reference(&mut ast, |node| {
-                if let ExprAst::CellRef { sheet, .. } | ExprAst::RangeRef { sheet, .. } = node {
+                let sheet = match node {
+                    ExprAst::CellRef(cr) => Some(&mut cr.sheet),
+                    ExprAst::RangeRef(rr) => Some(&mut rr.sheet),
+                    _ => None,
+                };
+                if let Some(sheet) = sheet {
                     if *sheet == BoundSheet::Local(from) {
                         *sheet = BoundSheet::Current;
                         changed = true;
@@ -1742,7 +1755,6 @@ impl WorkbookEngine {
         Ok(())
     }
 
-    /* ---------------------------------------------------------------- filling */
 
     pub fn fill_range_native(
         &mut self,
@@ -2142,21 +2154,28 @@ fn move_reference(
         ))
     };
     match node {
-        ExprAst::CellRef { row, col, .. } => {
-            let Some((r, c)) = row_of(row).zip(col_of(col)).and_then(|(r, c)| place(r, c)) else {
+        ExprAst::CellRef(cr) => {
+            let Some((r, c)) = row_of(&cr.row)
+                .zip(col_of(&cr.col))
+                .and_then(|(r, c)| place(r, c))
+            else {
                 return false;
             };
-            (*row, *col) = (r, c);
+            (cr.row, cr.col) = (r, c);
             true
         }
-        ExprAst::RangeRef { r1, c1, r2, c2, .. } => {
-            let first = row_of(r1).zip(col_of(c1)).and_then(|(r, c)| place(r, c));
-            let last = row_of(r2).zip(col_of(c2)).and_then(|(r, c)| place(r, c));
+        ExprAst::RangeRef(rr) => {
+            let first = row_of(&rr.r1)
+                .zip(col_of(&rr.c1))
+                .and_then(|(r, c)| place(r, c));
+            let last = row_of(&rr.r2)
+                .zip(col_of(&rr.c2))
+                .and_then(|(r, c)| place(r, c));
             let Some((first, last)) = first.zip(last) else {
                 return false;
             };
-            (*r1, *c1) = first;
-            (*r2, *c2) = last;
+            (rr.r1, rr.c1) = first;
+            (rr.r2, rr.c2) = last;
             true
         }
         _ => false,

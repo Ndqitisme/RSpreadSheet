@@ -9,8 +9,12 @@ use rspreadsheet_model::{EXCEL_MAX_COLS, EXCEL_MAX_ROWS, GridBoundsError, Workbo
 use rspreadsheet_xlsx::{IoError, OpcError, SpreadsheetFileFormat};
 
 /// Maximum accepted raw input buffer size (`128 MiB`) to protect 32-bit WebAssembly linear memory
-/// against out-of-memory exhaustion from oversized or adversarial payloads.
+/// against out-of-memory exhaustion from oversized or adversarial external `.xlsx`/`.xls`/`.csv` payloads.
 pub const MAX_WASM_INPUT_BYTES: usize = 128 * 1024 * 1024;
+
+/// Maximum accepted size (`768 MiB`) for pre-validated internal flat hydrated `RSWB\x01` bundles
+/// delivered by the native 64-bit Desktop host over `SharedBuffer`.
+pub const MAX_RSWB_INPUT_BYTES: usize = 768 * 1024 * 1024;
 
 /// Actionable error type returned by fallible `WorkbookEngine` operations.
 #[derive(Clone, PartialEq, Eq, Debug)]

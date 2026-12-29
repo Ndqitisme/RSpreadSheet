@@ -277,7 +277,6 @@ fn is_valid_name(name: &str) -> bool {
 
 #[wasm_bindgen]
 impl WorkbookEngine {
-    /* ---------------------------------------------------------------- data validation */
 
     /// Validation rules of a sheet as JSON `DataValidation[]`. Their formulas are written for the
     /// active cell `(row, col)` where it belongs to the rule, else for the first cell of the rule.
@@ -353,7 +352,6 @@ impl WorkbookEngine {
         Some(out)
     }
 
-    /* ---------------------------------------------------------------- conditional formatting */
 
     /// Conditional formats of a sheet as JSON `ConditionalFormat[]`, the one applied first at the
     /// start. Formulas are written as in [`Self::data_validations`].
@@ -421,7 +419,6 @@ impl WorkbookEngine {
             .map_err(js_err)
     }
 
-    /* ---------------------------------------------------------------- hyperlinks */
 
     /// Hyperlinks of a sheet as JSON `CellHyperlink[]`.
     #[must_use]
@@ -472,7 +469,6 @@ impl WorkbookEngine {
             .map_err(js_err)
     }
 
-    /* ---------------------------------------------------------------- defined names */
 
     /// Defined names of the workbook as JSON `DefinedName[]`.
     #[must_use]
@@ -589,7 +585,6 @@ fn push_place_json(
 }
 
 impl WorkbookEngine {
-    /* ---------------------------------------------------------------- values and formulas */
 
     /// Localized form of an OpenXML formula, with its `=`.
     fn formula_out(&self, sheet: SheetId, formula: &str) -> String {
@@ -720,7 +715,6 @@ impl WorkbookEngine {
         }
     }
 
-    /* ---------------------------------------------------------------- places */
 
     /// Anchors `ranges` on stable rows and columns, adding blank ones where the grid is too small.
     pub(crate) fn rule_ranges(
@@ -773,8 +767,14 @@ impl WorkbookEngine {
     }
 
     #[cfg(feature = "collab")]
-    pub(crate) fn next_rule_id(&self, _sheet: &SheetStore) -> RuleId {
-        self.with_collab_readonly(|c| c.next_rule_id())
+    pub(crate) fn next_rule_id(&self, sheet: &SheetStore) -> RuleId {
+        if self.collab_bootstrapped {
+            self.collab.next_rule_id()
+        } else {
+            let formats = sheet.conditional_formats.iter().map(|r| r.id.0);
+            let validations = sheet.data_validations.iter().map(|r| r.id.0);
+            RuleId(formats.chain(validations).max().unwrap_or(0).saturating_add(1))
+        }
     }
 
     #[cfg(not(feature = "collab"))]
@@ -792,7 +792,6 @@ impl WorkbookEngine {
         }
     }
 
-    /* ---------------------------------------------------------------- data validation */
 
     fn validation_at(&self, sheet: u16, row: u32, col: u32) -> Option<&DataValidationRule> {
         let store = self.wb.sheets.get(sheet as usize)?;
@@ -1281,7 +1280,6 @@ impl WorkbookEngine {
         }
     }
 
-    /* ---------------------------------------------------------------- conditional formatting */
 
     fn push_format_json(
         &self,
@@ -1762,7 +1760,6 @@ impl WorkbookEngine {
         self.apply_edits(edits, now_ms)
     }
 
-    /* ---------------------------------------------------------------- hyperlinks and names */
 
     /// Address given to `HYPERLINK`. One that starts with `#` is a place in this workbook.
     fn formula_link(&self, at: CellCoord) -> Option<Hyperlink> {

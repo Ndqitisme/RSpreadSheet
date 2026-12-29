@@ -333,7 +333,6 @@ impl WorkbookEngine {
         heights
     }
 
-    /* ---------------------------------------------------------------- sheets */
 
     /// Applies a change to the list of sheets and brings formulas and layout in line with it.
     #[cfg(feature = "collab")]
@@ -737,45 +736,40 @@ impl WorkbookEngine {
                 .sheet(coord.sheet)
                 .map(|s| s.get_value(coord.row, coord.col))
                 .unwrap_or(CellValue::Empty);
-            let (unwrapped, meta_is_da, meta_array_ref) =
-                rspreadsheet_model::formula_refs::decode_crdt_array_formula_meta(&raw_collab_src);
+            let (unwrapped, meta_is_da, meta_array_ref, meta_is_legacy_implicit) =
+                crate::decode_crdt_formula_envelope(&raw_collab_src);
             if is_encoded_crdt_formula(unwrapped) {
                 if let Some(mut anchored) = decode_anchored_formula(unwrapped) {
                     let mut changed = false;
                     super::clip::for_each_reference(&mut anchored, |node| {
-                        if let ExprAst::StructuredRef {
-                            table_name,
-                            table_sheet,
-                            table_id,
-                            ..
-                        } = node
-                        {
+                        if let ExprAst::StructuredRef(sr) = node {
                             let targets_from =
-                                table_sheet.is_none() || *table_sheet == Some(from);
+                                sr.table_sheet.is_none() || sr.table_sheet == Some(from);
                             if !targets_from {
                                 return;
                             }
-                            let matched = table_id
+                            let matched = sr
+                                .table_id
                                 .and_then(|tid| {
                                     table_map.iter().find(|(old_id, _, _, _)| *old_id == tid)
                                 })
                                 .or_else(|| {
-                                    (!table_name.is_empty()).then(|| {
+                                    (!sr.table_name.is_empty()).then(|| {
                                         table_map.iter().find(|(_, _, old_nm, _)| {
                                             rspreadsheet_model::excel_names_eq_ignore_case(
                                                 old_nm,
-                                                table_name.as_ref(),
+                                                sr.table_name.as_ref(),
                                             )
                                         })
                                     })?
                                 });
                             if let Some(&(_, new_id, _, ref new_name)) = matched {
-                                *table_id = Some(new_id);
-                                if *table_sheet == Some(from) {
-                                    *table_sheet = Some(to);
+                                sr.table_id = Some(new_id);
+                                if sr.table_sheet == Some(from) {
+                                    sr.table_sheet = Some(to);
                                 }
-                                if !table_name.is_empty() {
-                                    *table_name = new_name.clone().into_boxed_str();
+                                if !sr.table_name.is_empty() {
+                                    sr.table_name = new_name.clone().into_boxed_str();
                                 }
                                 changed = true;
                             }
@@ -783,12 +777,12 @@ impl WorkbookEngine {
                     });
                     if changed {
                         let reencoded = encode_anchored_formula(&self.wb, &anchored);
-                        let wrapped =
-                            rspreadsheet_model::formula_refs::encode_crdt_array_formula_meta(
-                                &reencoded,
-                                meta_is_da,
-                                meta_array_ref,
-                            );
+                        let wrapped = crate::encode_crdt_formula_envelope(
+                            &reencoded,
+                            meta_is_da,
+                            meta_array_ref,
+                            meta_is_legacy_implicit,
+                        );
                         updates.push((coord, cached_val, wrapped, is_cse_array));
                     }
                 }
@@ -800,10 +794,11 @@ impl WorkbookEngine {
                     );
                 }
                 if rewritten != unwrapped {
-                    let wrapped = rspreadsheet_model::formula_refs::encode_crdt_array_formula_meta(
+                    let wrapped = crate::encode_crdt_formula_envelope(
                         &rewritten,
                         meta_is_da,
                         meta_array_ref,
+                        meta_is_legacy_implicit,
                     );
                     updates.push((coord, cached_val, wrapped, is_cse_array));
                 }

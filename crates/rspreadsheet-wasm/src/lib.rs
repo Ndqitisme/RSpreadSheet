@@ -20,6 +20,8 @@ pub mod error;
 mod filter;
 pub use rspreadsheet_calc::formula_codec;
 mod goal_seek;
+#[cfg(feature = "collab")]
+mod local_undo;
 mod rules;
 mod smart_data;
 pub mod tsv;
@@ -38,8 +40,8 @@ use rspreadsheet_calc::{
 };
 #[cfg(feature = "collab")]
 use rspreadsheet_collab::{
-    BOOTSTRAP_PEER_ID, CellContent, CollabReplica, CrdtOp, CrdtValue, Hlc, LocalMutation, OpId,
-    OpPayload, StateVector,
+    BOOTSTRAP_PEER_ID, CellContent, CollabReplica, CrdtOp, CrdtValue, FreezePanes, Hlc,
+    LocalMutation, OpId, OpPayload, Record, RecordKey, StateVector,
 };
 use rspreadsheet_layout::{
     CellInkMap, FrameEncoder, RenderFrameInput, SpillOverlayInput, ThemePalette,
@@ -53,43 +55,54 @@ use rspreadsheet_model::{
     CellCoord, CellError, CellStyle, CellValue, ColId, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, FormulaId,
     RowId, SheetId, SheetStore, SheetVisibility, VisualRect, Workbook,
 };
+#[cfg(feature = "collab")]
+use rspreadsheet_model::{StableRange, StyleId, resolve_stable_range};
 use rspreadsheet_xlsx::{
-    DeferredFormula, FormulaExport, FormulaExportSource, LoadOptions,
-    SpreadsheetFileFormat, UnsupportedContentReport, XlsxLoadPhase, XlsxStreamLoader,
-    clear_unsupported_content, copy_preserved_sheet_protection, detect_format_magic,
+    DeferredFormula, FormulaExport, FormulaExportSource, LoadOptions, RSWB_MAGIC,
+    RswbStreamDecoder, SpreadsheetFileFormat, UnsupportedContentReport, XlsxLoadPhase,
+    XlsxStreamLoader, clear_unsupported_content, copy_preserved_sheet_protection,
+    decode_hydrated_xlsx_bundle, detect_format_magic, encode_hydrated_xlsx_bundle,
     extract_external_link_count, extract_unsupported_content, extract_xf0_style,
     parse_external_link_cache, read_csv_streaming, read_xlsx_bytes, write_csv_bytes,
     write_xlsx_bytes_with_xf0,
 };
 use wasm_bindgen::prelude::*;
 
-pub use error::{MAX_WASM_INPUT_BYTES, WasmEngineError};
+pub use error::{MAX_RSWB_INPUT_BYTES, MAX_WASM_INPUT_BYTES, WasmEngineError};
 use formula_codec::{
-    collect_pending_tail_grid_expansion, encode_anchored_formula, is_encoded_crdt_formula,
+    collect_pending_tail_grid_expansion, is_encoded_crdt_formula, project_anchored_ast,
+    upgrade_anchored_ast_pending_tails,
 };
 #[cfg(not(feature = "collab"))]
-use formula_codec::{
-    detach_ast_strings, project_anchored_ast, upgrade_anchored_ast_pending_tails,
-};
+use formula_codec::detach_ast_strings;
 #[cfg(feature = "collab")]
 use formula_codec::{
-    CollabProjectionCtx, decode_anchored_formula, detach_ast_for_collab,
+    CollabProjectionCtx, decode_anchored_formula, detach_ast_for_collab, encode_anchored_formula,
     find_unregistered_live_axes, sync_wb_axis_watermarks_with_collab,
 };
+#[cfg(feature = "collab")]
+use local_undo::{LocalDeltaUndo, LocalUndoEntry, LocalUndoTx, SavedCellContent};
 pub use tsv::parse_tsv_rows;
 
 /// Active formula binding tracked by [`WorkbookEngine`]: retains the original un-shrunk
 /// `StableId`-anchored [`ExprAst`] alongside its CRDT wire representation and currently installed
-/// `CalcGraph` handle so concurrent CRDT structural shifts (`L1`), far-tail/forward-sheet pure CRDT
-/// projection (`R3-L1`), and `delete_rows` / `delete_cols` + `undo()` / `redo()` (`L2`) converge
+/// `CalcGraph` handle so concurrent CRDT structural shifts, far-tail/forward-sheet pure CRDT
+/// projection, and `delete_rows` / `delete_cols` + `undo()` / `redo()` converge
 /// and restore 100% of formula references.
 struct BoundFormulaRecord {
     fid: FormulaId,
-    collab_src: String,
-    anchored_ast: ExprAst,
-    installed_a1: String,
+    /// Lazily formatted CRDT `StableId`-anchored wire string (`None` on initial file load so opening
+    /// a 118,930-formula workbook skips 118,930 AST formatting passes and `String` allocations).
+    collab_src: Option<String>,
+    /// Lazily detached `StableId`-anchored AST (`None` on initial file load so `CalcGraph`'s own
+    /// AST is not duplicated 118,930 times in WASM32 linear memory until structural/CRDT ops need it).
+    anchored_ast: Option<ExprAst>,
+    /// Lazily formatted canonical A1 fallback string (`None` on initial file load).
+    installed_a1: Option<String>,
     /// Preserves legacy single-cell CSE (`<f t="array" ref="C10">` without `XLDAPR`) across export.
     is_cse_array: bool,
+    /// Preserves legacy pre-`XLDAPR` Excel scalar implicit-intersection semantics across recalc/undo.
+    is_legacy_implicit: bool,
     /// Preserves loaded OpenXML `XLDAPR` (`cm="1"`) flag when an array formula retains cached
     /// values without live spilling (e.g. uncached external array formula).
     loaded_is_dynamic_array: bool,
@@ -98,8 +111,110 @@ struct BoundFormulaRecord {
     loaded_array_ref: Option<VisualRect>,
 }
 
-/// Minimum pre-materialized row count per worksheet so empty/small sheets render a complete
-/// initial viewport grid without emitting trailing blank rows in `.xlsx` or `.csv` exports.
+/// Wire-compatible CRDT formula prefix explicitly marking a loaded pre-`XLDAPR` legacy Excel
+/// formula (`is_legacy_implicit = true`) without altering `RSOP v1` / `RSSN v2` / `RSF1` tags.
+/// Its absence always implies modern Excel 365 dynamic-array semantics (`is_legacy_implicit = false`),
+/// keeping existing `RSF1` / `RSV1` CRDT payloads 100% backwards-compatible.
+#[cfg(feature = "collab")]
+const CRDT_LEGACY_IMPLICIT_PREFIX: &str = "\x1fRSL1:";
+
+#[cfg(feature = "collab")]
+#[inline]
+pub(crate) fn encode_crdt_formula_envelope(
+    inner: &str,
+    is_dynamic_array: bool,
+    array_ref: Option<VisualRect>,
+    is_legacy_implicit: bool,
+) -> String {
+    let with_array = rspreadsheet_model::formula_refs::encode_crdt_array_formula_meta(
+        inner,
+        is_dynamic_array,
+        array_ref,
+    );
+    if is_legacy_implicit {
+        format!("{CRDT_LEGACY_IMPLICIT_PREFIX}{with_array}")
+    } else {
+        with_array
+    }
+}
+
+#[cfg(feature = "collab")]
+#[inline]
+pub(crate) fn decode_crdt_formula_envelope(stored: &str) -> (&str, bool, Option<VisualRect>, bool) {
+    let (rest, is_legacy_implicit) = match stored.strip_prefix(CRDT_LEGACY_IMPLICIT_PREFIX) {
+        Some(inner) => (inner, true),
+        None => (stored, false),
+    };
+    let (decoded_src, is_da, array_ref) =
+        rspreadsheet_model::formula_refs::decode_crdt_array_formula_meta(rest);
+    (decoded_src, is_da, array_ref, is_legacy_implicit)
+}
+
+impl BoundFormulaRecord {
+    #[inline]
+    fn ensure_anchored_ast(&mut self, wb: &Workbook, calc: &CalcGraph) -> &mut ExprAst {
+        let fid = self.fid;
+        self.anchored_ast.get_or_insert_with(|| {
+            #[cfg(feature = "collab")]
+            {
+                calc.ast_of(fid)
+                    .map(|ast| detach_ast_for_collab(wb, ast))
+                    .unwrap_or(ExprAst::OmittedArg)
+            }
+            #[cfg(not(feature = "collab"))]
+            {
+                calc.ast_of(fid)
+                    .map(|ast| detach_ast_strings(wb, ast))
+                    .unwrap_or(ExprAst::OmittedArg)
+            }
+        })
+    }
+
+    #[cfg(feature = "collab")]
+    #[inline]
+    fn resolved_collab_src(&self, wb: &Workbook, calc: &CalcGraph) -> String {
+        if let Some(s) = &self.collab_src {
+            return s.clone();
+        }
+        let raw = if let Some(ast) = &self.anchored_ast {
+            encode_anchored_formula(wb, ast)
+        } else {
+            let detached = calc
+                .ast_of(self.fid)
+                .map(|ast| detach_ast_for_collab(wb, ast))
+                .unwrap_or(ExprAst::OmittedArg);
+            encode_anchored_formula(wb, &detached)
+        };
+        encode_crdt_formula_envelope(
+            &raw,
+            self.loaded_is_dynamic_array,
+            self.loaded_array_ref,
+            self.is_legacy_implicit,
+        )
+    }
+
+    #[cfg(feature = "collab")]
+    #[inline]
+    fn ensure_collab_src(&mut self, wb: &Workbook, calc: &CalcGraph) -> &str {
+        if self.collab_src.is_none() {
+            let _ = self.ensure_anchored_ast(wb, calc);
+            if let Some(ast) = &self.anchored_ast {
+                let raw = encode_anchored_formula(wb, ast);
+                self.collab_src = Some(encode_crdt_formula_envelope(
+                    &raw,
+                    self.loaded_is_dynamic_array,
+                    self.loaded_array_ref,
+                    self.is_legacy_implicit,
+                ));
+            }
+        }
+        self.collab_src.as_deref().unwrap_or("")
+    }
+}
+
+/// Initial pre-materialized CRDT/engine row floor per worksheet (`100` rows; `WasmBackendAdapter`
+/// calls `ensure_grid(sheet, 1_000, 26)` on top for the Google Sheets `1,000 × 26` viewport floor
+/// without emitting trailing blank rows in `.xlsx` or `.csv` exports).
 const MIN_VIEWPORT_GRID_ROWS: u32 = 100;
 /// Minimum pre-materialized column count per worksheet (`A..Z`).
 const MIN_VIEWPORT_GRID_COLS: u32 = 26;
@@ -250,7 +365,7 @@ impl FormulaExportSource for CalcFormulaExportAdapter<'_> {
 #[derive(Clone)]
 struct FallbackSnapshot {
     wb: Workbook,
-    formulas: Vec<(CellCoord, String, bool, bool, Option<VisualRect>)>,
+    formulas: Vec<(CellCoord, String, bool, bool, bool, Option<VisualRect>)>,
     verbatim_formulas: Vec<(CellCoord, String, bool, bool, Option<VisualRect>, bool)>,
 }
 
@@ -688,6 +803,9 @@ pub struct WorkbookEngine {
     view: ui::ViewState,
     /// Strictly local per-viewer filter views (never emitted as CRDT ops).
     filter_views: smart_data::LocalFilterViewsState,
+    /// Tracks cells recently typed manually per `(SheetId, ColId)` so Flash Fill (`Ctrl+E`)
+    /// knows which rows are user examples even when overwriting an already-populated column.
+    recent_flash_seeds: smart_data::RecentFlashSeeds,
     /// Last non-zero physical clock timestamp seen by the engine (used for clockless batch ops).
     last_now_ms: f64,
     /// Cells copied last, see `copy_range`.
@@ -728,17 +846,16 @@ pub struct WorkbookEngine {
     preserved_cached_volatiles: HashSet<CellCoord>,
     #[cfg(feature = "collab")]
     collab: CollabReplica,
-    /// `false` right after `.xlsx`/`.csv` import so large workbooks defer the `O(cells)` CRDT
-    /// replica bootstrap until the first local edit, undo/redo, or collaboration sync call.
+    /// `false` right after `.xlsx`/`.csv`/`RSWB` import so large workbooks defer the `O(cells)` CRDT
+    /// replica bootstrap until collaboration sync or a complex structural operation runs.
     #[cfg(feature = "collab")]
     collab_bootstrapped: bool,
-    /// Ordered formula cell coordinates captured at import time for deterministic lazy CRDT
-    /// formula seeding when [`Self::ensure_collab_bootstrapped`] runs.
+    /// Lightweight delta-based Undo/Redo stack active while `!collab_bootstrapped`.
     #[cfg(feature = "collab")]
-    pending_bootstrap_formula_coords: Vec<CellCoord>,
+    local_undo: LocalDeltaUndo,
     /// Lazy cache populated only when a `&self` CRDT reader (`collab_state_vector`,
     /// `collab_export_delta`) executes before any `&mut self` mutation; moved directly into
-    /// `self.collab` on the first mutation with zero duplicate work.
+    /// `self.collab` on the first CRDT mutation with zero duplicate work.
     #[cfg(feature = "collab")]
     lazy_collab_cache: RefCell<Option<CollabReplica>>,
     /// [`CollabReplica::projection_epoch`] that `bound_formulas` was last attached to.
@@ -805,6 +922,7 @@ impl WorkbookEngine {
             locale_id: normalized_locale,
             view: ui::ViewState::default(),
             filter_views: smart_data::LocalFilterViewsState::default(),
+            recent_flash_seeds: smart_data::RecentFlashSeeds::default(),
             last_now_ms: 0.0,
             clip: None,
             js_callbacks: custom_functions::CallbackHandles::default(),
@@ -827,7 +945,7 @@ impl WorkbookEngine {
             #[cfg(feature = "collab")]
             collab_bootstrapped: true,
             #[cfg(feature = "collab")]
-            pending_bootstrap_formula_coords: Vec::new(),
+            local_undo: LocalDeltaUndo::default(),
             #[cfg(feature = "collab")]
             lazy_collab_cache: RefCell::new(None),
             #[cfg(feature = "collab")]
@@ -839,7 +957,7 @@ impl WorkbookEngine {
         }
     }
 
-    /// Loads an `.xlsx` (OPC ZIP `PK\x03\x04`) or `.csv`/`.tsv` byte buffer into a new `WorkbookEngine`.
+    /// Loads an `.xlsx` (OPC ZIP `PK\x03\x04`), flat hydrated `RSWB\x01`, or `.csv`/`.tsv` byte buffer into a new `WorkbookEngine`.
     ///
     /// - Rejects payloads exceeding `128 MiB` (`[WASM_INPUT_TOO_LARGE]`) to prevent WASM OOM.
     /// - Rejects legacy `.xls` (`OLE2` `D0 CF 11 E0 A1 B1 1A E1`) with `[WASM_LEGACY_XLS]` so
@@ -854,6 +972,14 @@ impl WorkbookEngine {
     pub fn save_xlsx(&self) -> Result<Vec<u8>, JsValue> {
         self.save_xlsx_native()
             .map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    /// Exports the live workbook, formulas, and `xf0` default style as a flat little-endian
+    /// `RSWB\x01` binary bundle (`0` XML formatting and `0` DEFLATE compression in WASM32) so
+    /// native hosts can serialize `.xlsx` on a background thread.
+    #[must_use]
+    pub fn export_rswb(&self) -> Vec<u8> {
+        self.export_rswb_native()
     }
 
     /// Returns a JSON summary of unsupported `.xlsx` content detected when this workbook was
@@ -1498,8 +1624,13 @@ impl WorkbookEngine {
 
         #[cfg(feature = "collab")]
         {
-            if !self.collab_bootstrapped {
-                return false;
+            if !self.use_collab_for_mutation() {
+                let Some(tx) = self.local_undo.pop_undo() else {
+                    return false;
+                };
+                let inverse = self.apply_local_undo_tx(tx);
+                self.local_undo.push_redo(inverse);
+                return true;
             }
             if !self.collab.undo_manager().can_undo() {
                 return false;
@@ -1509,6 +1640,9 @@ impl WorkbookEngine {
             let dirty = self.collab.undo(&mut self.wb, now_u64);
             let changed = self.collab.oplog_len() > oplog_before || !dirty.is_empty();
             if changed {
+                for &coord in &dirty {
+                    self.recent_flash_seeds.remove(coord);
+                }
                 self.reconcile_formulas_from_collab(&dirty);
             }
             changed
@@ -1522,6 +1656,7 @@ impl WorkbookEngine {
             let cur = self.capture_fallback_snapshot();
             self.fallback_undo.redo_stack.push(cur);
             self.restore_fallback_snapshot(prev);
+            self.recent_flash_seeds.clear_all();
             true
         }
     }
@@ -1532,8 +1667,13 @@ impl WorkbookEngine {
 
         #[cfg(feature = "collab")]
         {
-            if !self.collab_bootstrapped {
-                return false;
+            if !self.use_collab_for_mutation() {
+                let Some(tx) = self.local_undo.pop_redo() else {
+                    return false;
+                };
+                let inverse = self.apply_local_undo_tx(tx);
+                self.local_undo.push_undo_from_redo(inverse);
+                return true;
             }
             if !self.collab.undo_manager().can_redo() {
                 return false;
@@ -1706,6 +1846,7 @@ impl WorkbookEngine {
 
         self.mark_verbatim_formulas_unshifted_for_sheet_change(&old_sheet_name, sheet_id);
         self.filter_views.remove_sheet(sheet_id);
+        self.recent_flash_seeds.clear_sheet(sheet_id);
         self.view.sheet_view_flags.remove(&sheet_id);
         self.rebuild_all_spatials();
         true
@@ -1908,11 +2049,22 @@ impl WorkbookEngine {
         if bytes.is_empty() {
             return Err(WasmEngineError::EmptyInput);
         }
-        if bytes.len() > MAX_WASM_INPUT_BYTES {
+        let is_rswb = bytes.starts_with(&RSWB_MAGIC);
+        let max_allowed = if is_rswb {
+            MAX_RSWB_INPUT_BYTES
+        } else {
+            MAX_WASM_INPUT_BYTES
+        };
+        if bytes.len() > max_allowed {
             return Err(WasmEngineError::InputTooLarge {
                 size: bytes.len(),
-                max: MAX_WASM_INPUT_BYTES,
+                max: max_allowed,
             });
+        }
+
+        if is_rswb {
+            let (wb, deferred, xf0_style) = decode_hydrated_xlsx_bundle(bytes)?;
+            return Self::finalize_loaded_xlsx_with_xf0(wb, deferred, recalculate, xf0_style);
         }
 
         match detect_format_magic(bytes) {
@@ -1935,9 +2087,18 @@ impl WorkbookEngine {
     }
 
     fn finalize_loaded_xlsx(
+        wb: Workbook,
+        deferred_formulas: Vec<DeferredFormula>,
+        recalculate: bool,
+    ) -> Result<WorkbookEngine, WasmEngineError> {
+        Self::finalize_loaded_xlsx_with_xf0(wb, deferred_formulas, recalculate, None)
+    }
+
+    fn finalize_loaded_xlsx_with_xf0(
         mut wb: Workbook,
         deferred_formulas: Vec<DeferredFormula>,
         recalculate: bool,
+        xf0_override: Option<CellStyle>,
     ) -> Result<WorkbookEngine, WasmEngineError> {
         // Capture per-sheet view flags (`showGridLines`, `showFormulas`) before CRDT bootstrap
         // rematerialization so they survive edits, undo, and `.xlsx` export.
@@ -1949,7 +2110,7 @@ impl WorkbookEngine {
         }
         // Capture `cellXfs[0]` (`Normal`) style BEFORE CRDT bootstrap/rematerialization can
         // re-index `wb.styles` and invalidate `xf0StyleId`.
-        let xf0_style = extract_xf0_style(&wb);
+        let xf0_style = xf0_override.or_else(|| extract_xf0_style(&wb));
         ui::fit_rows_to_fonts(&mut wb);
         for sheet in &mut wb.sheets {
             let r = sheet.rows.len().max(MIN_VIEWPORT_GRID_ROWS);
@@ -1969,13 +2130,25 @@ impl WorkbookEngine {
             };
         let mut calc = CalcGraph::with_culture(culture);
         calc.set_sheet_resolver(external_link_resolver.clone());
+        calc.reserve_formulas(deferred_formulas.len());
         let mut bound_formulas = HashMap::with_capacity(deferred_formulas.len());
         let mut verbatim_formulas: HashMap<CellCoord, VerbatimFormulaRecord> = HashMap::new();
         let mut verbatim_fid_to_coord: HashMap<FormulaId, CellCoord> = HashMap::new();
         let mut next_verbatim_fid: u32 = VERBATIM_FORMULA_ID_BASE;
-        let mut formula_seeds = Vec::with_capacity(deferred_formulas.len());
-        let formula_coord_set: HashSet<CellCoord> =
-            deferred_formulas.iter().map(|df| df.coord).collect();
+        let recalculate_requested = recalculate;
+        let mut formula_seeds = if recalculate_requested {
+            Vec::with_capacity(deferred_formulas.len())
+        } else {
+            Vec::new()
+        };
+        let has_multi_cell_array = deferred_formulas
+            .iter()
+            .any(|df| df.array_ref.is_some_and(|r| !r.is_single_cell()));
+        let formula_coord_set: HashSet<CellCoord> = if has_multi_cell_array {
+            deferred_formulas.iter().map(|df| df.coord).collect()
+        } else {
+            HashSet::new()
+        };
 
         // Clear every temporary reader `FormulaId(0..N)` from `SheetStore`
         // BEFORE binding into `CalcGraph` so an unparseable formula can NEVER retain a temporary
@@ -1992,9 +2165,18 @@ impl WorkbookEngine {
         // formulas retain their non-anchor cached `<v>` results untouched!
         let mut loaded_spill_ghosts: HashSet<CellCoord> = HashSet::new();
         let mut loaded_spill_owners: HashMap<CellCoord, CellCoord> = HashMap::new();
+        let mut uncached_coords: HashSet<CellCoord> = HashSet::new();
 
-        for df in &deferred_formulas {
+        // Consume `deferred_formulas` by value so every `DeferredFormula` string pair is freed
+        // incrementally as `CalcGraph` and `bound_formulas` populate (`0` duplicate formula buffer peak!).
+        for df in deferred_formulas {
+            if df.needs_recalc {
+                uncached_coords.insert(df.coord);
+            } else if !uncached_coords.is_empty() {
+                uncached_coords.remove(&df.coord);
+            }
             let cell_tuple = (df.coord.sheet, df.coord.row, df.coord.col);
+            let is_legacy_implicit = !df.is_dynamic_array && df.array_ref.is_none();
             if let Ok(mut fid) = calc.parse_and_bind(&wb, cell_tuple, &df.formula) {
                 let expansions = calc
                     .ast_of(fid)
@@ -2012,6 +2194,7 @@ impl WorkbookEngine {
                         fid = rebound_fid;
                     }
                 }
+                calc.set_legacy_implicit_intersection(fid, is_legacy_implicit);
                 let can_recompute_spill = calc.ast_of(fid).is_some_and(|ast| {
                     !calc.ast_has_uncached_or_unparseable_dep(&wb, df.coord.sheet, ast)
                 });
@@ -2037,33 +2220,22 @@ impl WorkbookEngine {
                 if let Some(sheet) = wb.sheet_mut(df.coord.sheet) {
                     sheet.set_formula(df.coord.row, df.coord.col, Some(fid));
                 }
-                #[cfg(feature = "collab")]
-                let anchored_ast = calc
-                    .ast_of(fid)
-                    .map(|ast| detach_ast_for_collab(&wb, ast))
-                    .unwrap_or(ExprAst::OmittedArg);
-                #[cfg(not(feature = "collab"))]
-                let anchored_ast = calc
-                    .ast_of(fid)
-                    .map(|ast| detach_ast_strings(&wb, ast))
-                    .unwrap_or(ExprAst::OmittedArg);
-                let collab_src = encode_anchored_formula(&wb, &anchored_ast);
-                let installed_a1 =
-                    Self::canonical_formula_from_calc(&calc, &wb, df.coord.sheet, fid)
-                        .unwrap_or_else(|| format!("={}", df.formula));
                 bound_formulas.insert(
                     df.coord,
                     BoundFormulaRecord {
                         fid,
-                        collab_src,
-                        anchored_ast,
-                        installed_a1,
+                        collab_src: None,
+                        anchored_ast: None,
+                        installed_a1: None,
                         is_cse_array: !df.is_dynamic_array && df.array_ref.is_some(),
+                        is_legacy_implicit,
                         loaded_is_dynamic_array: df.is_dynamic_array,
                         loaded_array_ref: df.array_ref,
                     },
                 );
-                formula_seeds.push(cell_tuple);
+                if recalculate_requested {
+                    formula_seeds.push(cell_tuple);
+                }
             } else {
                 // Preserve unparseable formula verbatim under a disjoint high-bit `FormulaId`,
                 // keeping its cached `<v>` (`Number`/`Text`/`Bool`/`Error`) completely untouched.
@@ -2093,48 +2265,16 @@ impl WorkbookEngine {
                 }
             }
         }
+        drop(formula_coord_set);
 
         ui::mark_rows_hidden_by_hand(&mut wb, &culture);
 
-        // Defer the `O(cells)` CRDT replica bootstrap whenever there are no cached dynamic-array
-        // spill ghosts that require stripping before CRDT seeding — saving >700 MiB WASM linear
-        // memory and >2 minutes on 20M-cell workbooks while staying 100% transparent on first edit!
-        #[cfg(feature = "collab")]
-        let deferred_formula_coords: Vec<CellCoord> =
-            deferred_formulas.iter().map(|df| df.coord).collect();
-        #[cfg(feature = "collab")]
-        let eager_collab = !loaded_spill_ghosts.is_empty();
-
+        // Always keep `CollabReplica` unbootstrapped (`collab_bootstrapped = false`) on load:
+        // single-user edits and Undo/Redo run directly through `LocalDeltaUndo` in `< 1 ms` and
+        // `~64-128 B/cell`, deferring `O(cells)` CRDT bootstrap until LAN collaboration or a
+        // complex structural operation explicitly needs it.
         let mut saved_ghost_values: Vec<(CellCoord, CellValue)> =
             Vec::with_capacity(loaded_spill_ghosts.len());
-        #[cfg(feature = "collab")]
-        let (collab, collab_bootstrapped, pending_bootstrap_formula_coords) = if eager_collab {
-            for &g in &loaded_spill_ghosts {
-                if let Some(sheet) = wb.sheet_mut(g.sheet) {
-                    let prev = sheet.get_value(g.row, g.col);
-                    if !prev.is_empty() {
-                        saved_ghost_values.push((g, prev));
-                        sheet.set_value(g.row, g.col, CellValue::Empty);
-                    }
-                }
-            }
-            let c = Self::build_collab_replica_from_wb(
-                &wb,
-                alloc_distinct_peer_id(),
-                &deferred_formula_coords,
-                &bound_formulas,
-                &verbatim_formulas,
-                xf0_style.as_ref(),
-            )?;
-            (c, true, Vec::new())
-        } else {
-            (
-                CollabReplica::new(alloc_distinct_peer_id()),
-                false,
-                deferred_formula_coords,
-            )
-        };
-        #[cfg(not(feature = "collab"))]
         for &g in &loaded_spill_ghosts {
             if let Some(sheet) = wb.sheet_mut(g.sheet) {
                 let prev = sheet.get_value(g.row, g.col);
@@ -2144,6 +2284,10 @@ impl WorkbookEngine {
                 }
             }
         }
+        #[cfg(feature = "collab")]
+        let collab = CollabReplica::new(alloc_distinct_peer_id());
+        #[cfg(feature = "collab")]
+        let collab_bootstrapped = false;
 
         // Re-attach `FormulaId`s (both `CalcGraph` and high-bit verbatim handles) and either
         // recalculate immediately or restore cached `<v>` spill ghosts.
@@ -2170,35 +2314,32 @@ impl WorkbookEngine {
 
         // Files written by libraries often carry formulas without results; showing them blank would
         // look like data loss, so compute them even when the caller asked for the saved values.
-        let recalculate_requested = recalculate;
         let preserved_cached_volatiles: HashSet<CellCoord> = if recalculate_requested {
             HashSet::new()
         } else {
-            deferred_formulas
-                .iter()
-                .filter(|df| !df.needs_recalc && calc.is_volatile_coord(df.coord))
-                .map(|df| df.coord)
+            bound_formulas
+                .keys()
+                .copied()
+                .filter(|&coord| !uncached_coords.contains(&coord) && calc.is_volatile_coord(coord))
                 .collect()
         };
-        let any_uncached_on_load = deferred_formulas.iter().any(|f| f.needs_recalc);
+        let any_uncached_on_load = !uncached_coords.is_empty();
         let should_eval_on_load = recalculate_requested || any_uncached_on_load;
         let (
             pending_loaded_spill_ghosts,
             pending_loaded_spill_owners,
             has_uncached_formulas,
-        ) = if should_eval_on_load && !formula_seeds.is_empty() {
+        ) = if should_eval_on_load && !bound_formulas.is_empty() {
             let (pending_ghosts, pending_owners) = if recalculate_requested {
                 let _ = calc.recalculate_dirty(&mut wb, &formula_seeds);
                 (HashSet::new(), HashMap::new())
             } else {
-                let mut uncached_seeds = Vec::new();
-                for df in &deferred_formulas {
-                    if df.needs_recalc {
-                        if bound_formulas.contains_key(&df.coord) {
-                            uncached_seeds.push((df.coord.sheet, df.coord.row, df.coord.col));
-                        }
-                    } else if bound_formulas.contains_key(&df.coord) {
-                        calc.mark_loaded_formula_cached(df.coord);
+                let mut uncached_seeds = Vec::with_capacity(uncached_coords.len());
+                for &coord in bound_formulas.keys() {
+                    if uncached_coords.contains(&coord) {
+                        uncached_seeds.push((coord.sheet, coord.row, coord.col));
+                    } else {
+                        calc.mark_loaded_formula_cached(coord);
                     }
                 }
                 let _ = calc.recalculate_dirty_excluding_volatiles(
@@ -2224,11 +2365,14 @@ impl WorkbookEngine {
                 (kept_ghosts, kept_owners)
             };
             // Any formula with `needs_recalc` that failed to bind wasn't evaluated.
-            let still_uncached = deferred_formulas
+            let still_uncached = uncached_coords
                 .iter()
-                .any(|f| f.needs_recalc && !bound_formulas.contains_key(&f.coord));
+                .any(|c| !bound_formulas.contains_key(c));
+            drop(uncached_coords);
             (pending_ghosts, pending_owners, still_uncached)
         } else {
+            drop(uncached_coords);
+            calc.mark_all_loaded_formulas_cached(&wb);
             for (g, val) in saved_ghost_values {
                 if let Some(sheet) = wb.sheet_mut(g.sheet) {
                     sheet.set_value(g.row, g.col, val);
@@ -2236,6 +2380,7 @@ impl WorkbookEngine {
             }
             (loaded_spill_ghosts, loaded_spill_owners, any_uncached_on_load)
         };
+        drop(formula_seeds);
 
         let theme = ThemeState::default();
         let palette = theme.to_palette();
@@ -2269,6 +2414,7 @@ impl WorkbookEngine {
             locale_id,
             view,
             filter_views: smart_data::LocalFilterViewsState::default(),
+            recent_flash_seeds: smart_data::RecentFlashSeeds::default(),
             last_now_ms: 0.0,
             clip: None,
             js_callbacks: custom_functions::CallbackHandles::default(),
@@ -2291,7 +2437,7 @@ impl WorkbookEngine {
             #[cfg(feature = "collab")]
             collab_bootstrapped,
             #[cfg(feature = "collab")]
-            pending_bootstrap_formula_coords,
+            local_undo: LocalDeltaUndo::default(),
             #[cfg(feature = "collab")]
             lazy_collab_cache: RefCell::new(None),
             #[cfg(feature = "collab")]
@@ -2345,6 +2491,7 @@ impl WorkbookEngine {
             locale_id,
             view: ui::ViewState::default(),
             filter_views: smart_data::LocalFilterViewsState::default(),
+            recent_flash_seeds: smart_data::RecentFlashSeeds::default(),
             last_now_ms: 0.0,
             clip: None,
             js_callbacks: custom_functions::CallbackHandles::default(),
@@ -2367,7 +2514,7 @@ impl WorkbookEngine {
             #[cfg(feature = "collab")]
             collab_bootstrapped: false,
             #[cfg(feature = "collab")]
-            pending_bootstrap_formula_coords: Vec::new(),
+            local_undo: LocalDeltaUndo::default(),
             #[cfg(feature = "collab")]
             lazy_collab_cache: RefCell::new(None),
             #[cfg(feature = "collab")]
@@ -2382,6 +2529,7 @@ impl WorkbookEngine {
     #[cfg(feature = "collab")]
     fn build_collab_replica_from_wb(
         wb: &Workbook,
+        calc: &CalcGraph,
         peer_id: u32,
         formula_coords: &[CellCoord],
         bound_formulas: &HashMap<CellCoord, BoundFormulaRecord>,
@@ -2416,7 +2564,7 @@ impl WorkbookEngine {
 
             for &coord in formula_coords {
                 let (formula_src, is_cse_array) = if let Some(rec) = bound_formulas.get(&coord) {
-                    (rec.collab_src.clone(), rec.is_cse_array)
+                    (rec.resolved_collab_src(wb, calc), rec.is_cse_array)
                 } else if let Some(vrec) = verbatim_formulas.get(&coord) {
                     (
                         rspreadsheet_model::formula_refs::encode_crdt_array_formula_meta(
@@ -2457,20 +2605,789 @@ impl WorkbookEngine {
         Ok(collab)
     }
 
-    #[cfg(feature = "collab")]
-    pub(crate) fn ensure_collab_bootstrapped(&mut self) {
-        if self.collab_bootstrapped {
-            return;
+    /// Returns `true` when the internal CRDT [`CollabReplica`] has been bootstrapped.
+    #[must_use]
+    pub fn is_collab_bootstrapped(&self) -> bool {
+        #[cfg(feature = "collab")]
+        {
+            self.collab_bootstrapped
         }
-        let cached = self.lazy_collab_cache.get_mut().take();
+        #[cfg(not(feature = "collab"))]
+        {
+            false
+        }
+    }
+
+    #[cfg(feature = "collab")]
+    fn sorted_live_formula_coords(&self) -> Vec<CellCoord> {
+        let mut sheet_order: HashMap<SheetId, usize> = HashMap::with_capacity(self.wb.sheets.len());
+        for (idx, sh) in self.wb.sheets.iter().enumerate() {
+            sheet_order.insert(sh.id, idx);
+        }
+        let mut coords: Vec<CellCoord> = Vec::with_capacity(
+            self.bound_formulas.len() + self.verbatim_formulas.len(),
+        );
+        coords.extend(self.bound_formulas.keys().copied());
+        for &c in self.verbatim_formulas.keys() {
+            if !self.bound_formulas.contains_key(&c) {
+                coords.push(c);
+            }
+        }
+        coords.sort_unstable_by_key(|c| {
+            let s_pos = sheet_order.get(&c.sheet).copied().unwrap_or(usize::MAX);
+            let (r_pos, c_pos) = self
+                .wb
+                .sheet(c.sheet)
+                .map(|sh| {
+                    (
+                        sh.rows.index_of(c.row).unwrap_or(u32::MAX),
+                        sh.cols.index_of(c.col).unwrap_or(u32::MAX),
+                    )
+                })
+                .unwrap_or((u32::MAX, u32::MAX));
+            (s_pos, r_pos, c_pos, c.sheet.0, c.row.0, c.col.0)
+        });
+        coords
+    }
+
+    #[cfg(feature = "collab")]
+    fn collect_live_spill_ghost_coords(&self) -> Vec<CellCoord> {
+        let mut ghosts: HashSet<CellCoord> = self.pending_loaded_spill_ghosts.clone();
+        for sh in &self.wb.sheets {
+            for anchor in self.calc.spill_anchors_on_sheet(sh.id) {
+                let tuple = (anchor.sheet, anchor.row, anchor.col);
+                if let Some(rect) = self.calc.spill_rect_of(&self.wb, tuple) {
+                    if !rect.is_single_cell() {
+                        for vr in rect.top_row..=rect.bottom_row {
+                            for vc in rect.left_col..=rect.right_col {
+                                if let Some((rid, cid)) = sh.cell_ids_at(vr, vc) {
+                                    let c = CellCoord::new(sh.id, rid, cid);
+                                    if c != anchor
+                                        && !self.bound_formulas.contains_key(&c)
+                                        && !self.verbatim_formulas.contains_key(&c)
+                                    {
+                                        ghosts.insert(c);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ghosts.into_iter().collect()
+    }
+
+    /// Returns `true` when mutations should route through [`CollabReplica`], promoting an already
+    /// populated `lazy_collab_cache` (created by an earlier `collab_export_delta` or
+    /// `collab_state_vector` call) in `O(1)` without re-bootstrapping.
+    #[cfg(feature = "collab")]
+    #[inline]
+    pub(crate) fn use_collab_for_mutation(&mut self) -> bool {
+        if !self.collab_bootstrapped
+            && (self.lazy_collab_cache.get_mut().is_some()
+                || self.local_undo.should_promote_to_collab())
+        {
+            self.ensure_collab_bootstrapped();
+        }
+        self.collab_bootstrapped
+    }
+
+    #[cfg(feature = "collab")]
+    fn capture_forward_op_from_cursor(
+        &self,
+        entry: &LocalUndoEntry,
+        wb_cursor: &Workbook,
+        cur_bound: &HashMap<CellCoord, BoundFormulaRecord>,
+        cur_verbatim: &HashMap<CellCoord, VerbatimFormulaRecord>,
+    ) -> LocalUndoEntry {
+        match entry {
+            LocalUndoEntry::CellContent { coord, .. } => {
+                let next_content = if let Some(rec) = cur_bound.get(coord) {
+                    let cached_value = wb_cursor
+                        .sheet(coord.sheet)
+                        .map_or(CellValue::Empty, |s| s.get_value(coord.row, coord.col));
+                    let formula_a1 = match &rec.installed_a1 {
+                        Some(s) => s.clone(),
+                        None => Self::canonical_formula_from_calc(
+                            &self.calc,
+                            wb_cursor,
+                            coord.sheet,
+                            rec.fid,
+                        )
+                        .unwrap_or_default(),
+                    };
+                    SavedCellContent::BoundFormula {
+                        formula_a1,
+                        cached_value,
+                        is_cse_array: rec.is_cse_array,
+                        is_legacy_implicit: rec.is_legacy_implicit,
+                        loaded_is_dynamic_array: rec.loaded_is_dynamic_array,
+                        loaded_array_ref: rec.loaded_array_ref,
+                    }
+                } else if let Some(vrec) = cur_verbatim.get(coord) {
+                    let cached_value = wb_cursor
+                        .sheet(coord.sheet)
+                        .map_or(CellValue::Empty, |s| s.get_value(coord.row, coord.col));
+                    SavedCellContent::VerbatimFormula {
+                        display_formula: vrec.display_formula.clone(),
+                        cached_value,
+                        is_dynamic_array: vrec.is_dynamic_array,
+                        is_cse_array: vrec.is_cse_array,
+                        array_ref: vrec.array_ref,
+                        unshifted: vrec.unshifted,
+                    }
+                } else {
+                    let val = wb_cursor
+                        .sheet(coord.sheet)
+                        .map_or(CellValue::Empty, |s| s.get_value(coord.row, coord.col));
+                    SavedCellContent::Plain(val)
+                };
+                LocalUndoEntry::CellContent {
+                    coord: *coord,
+                    prev: next_content,
+                }
+            }
+            LocalUndoEntry::CellStyle { coord, .. } => {
+                let st = wb_cursor
+                    .sheet(coord.sheet)
+                    .map_or(StyleId::DEFAULT, |s| s.get_style(coord.row, coord.col));
+                LocalUndoEntry::CellStyle {
+                    coord: *coord,
+                    prev_style: st,
+                }
+            }
+            LocalUndoEntry::CellComment { coord, .. } => {
+                let c = wb_cursor
+                    .sheet(coord.sheet)
+                    .and_then(|s| s.get_comment(coord.row, coord.col).cloned());
+                LocalUndoEntry::CellComment {
+                    coord: *coord,
+                    prev_comment: c,
+                }
+            }
+            LocalUndoEntry::CellHyperlink { coord, .. } => {
+                let h = wb_cursor
+                    .sheet(coord.sheet)
+                    .and_then(|s| s.get_hyperlink(coord.row, coord.col).cloned());
+                LocalUndoEntry::CellHyperlink {
+                    coord: *coord,
+                    prev_link: h,
+                }
+            }
+            LocalUndoEntry::RowMetric { sheet, row, .. } => {
+                let m = wb_cursor
+                    .sheet(*sheet)
+                    .map_or_else(Default::default, |s| s.rows.metric_of(*row));
+                LocalUndoEntry::RowMetric {
+                    sheet: *sheet,
+                    row: *row,
+                    prev_metric: m,
+                }
+            }
+            LocalUndoEntry::ColMetric { sheet, col, .. } => {
+                let m = wb_cursor
+                    .sheet(*sheet)
+                    .map_or_else(Default::default, |s| s.cols.metric_of(*col));
+                LocalUndoEntry::ColMetric {
+                    sheet: *sheet,
+                    col: *col,
+                    prev_metric: m,
+                }
+            }
+            LocalUndoEntry::AutoFilter { sheet, .. } => {
+                let f = wb_cursor.sheet(*sheet).and_then(|s| s.auto_filter.clone());
+                LocalUndoEntry::AutoFilter {
+                    sheet: *sheet,
+                    prev_filter: f,
+                }
+            }
+            LocalUndoEntry::SheetMerges { sheet, .. } => {
+                let m = wb_cursor
+                    .sheet(*sheet)
+                    .map_or_else(Vec::new, |s| s.merges.clone());
+                LocalUndoEntry::SheetMerges {
+                    sheet: *sheet,
+                    prev_merges: m,
+                }
+            }
+            LocalUndoEntry::ConditionalFormat { sheet, id, .. } => {
+                let r = wb_cursor.sheet(*sheet).and_then(|s| {
+                    s.conditional_formats
+                        .iter()
+                        .enumerate()
+                        .find(|(_, rule)| rule.id == *id)
+                        .map(|(idx, rule)| (idx, rule.clone()))
+                });
+                LocalUndoEntry::ConditionalFormat {
+                    sheet: *sheet,
+                    id: *id,
+                    prev_rule: r,
+                }
+            }
+            LocalUndoEntry::DataValidation { sheet, id, .. } => {
+                let r = wb_cursor.sheet(*sheet).and_then(|s| {
+                    s.data_validations
+                        .iter()
+                        .enumerate()
+                        .find(|(_, rule)| rule.id == *id)
+                        .map(|(idx, rule)| (idx, rule.clone()))
+                });
+                LocalUndoEntry::DataValidation {
+                    sheet: *sheet,
+                    id: *id,
+                    prev_rule: r,
+                }
+            }
+            LocalUndoEntry::DefinedName {
+                scope, lower_name, ..
+            } => {
+                let d = wb_cursor
+                    .defined_names
+                    .iter()
+                    .enumerate()
+                    .find(|(_, n)| n.scope == *scope && n.name.to_lowercase() == *lower_name)
+                    .map(|(idx, n)| (idx, n.clone()));
+                LocalUndoEntry::DefinedName {
+                    scope: *scope,
+                    lower_name: lower_name.clone(),
+                    prev_defined: d,
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "collab")]
+    fn rollback_entry_on_cursor(
+        &self,
+        entry: &LocalUndoEntry,
+        wb_cursor: &mut Workbook,
+        cur_bound: &mut HashMap<CellCoord, BoundFormulaRecord>,
+        cur_verbatim: &mut HashMap<CellCoord, VerbatimFormulaRecord>,
+        next_vfid: &mut u32,
+    ) {
+        match entry {
+            LocalUndoEntry::CellContent { coord, prev } => {
+                cur_bound.remove(coord);
+                cur_verbatim.remove(coord);
+                match prev {
+                    SavedCellContent::Plain(val) => {
+                        if let Some(store) = wb_cursor.sheet_mut(coord.sheet) {
+                            let st = store.get_style(coord.row, coord.col);
+                            store.set_cell(coord.row, coord.col, val.clone(), None, st);
+                        }
+                    }
+                    SavedCellContent::BoundFormula {
+                        formula_a1,
+                        cached_value,
+                        is_cse_array,
+                        is_legacy_implicit,
+                        loaded_is_dynamic_array,
+                        loaded_array_ref,
+                    } => {
+                        if let Ok(ast) =
+                            parse_formula_with_culture(wb_cursor, coord.sheet, formula_a1, &self.culture)
+                                .or_else(|_| parse_formula(wb_cursor, coord.sheet, formula_a1))
+                        {
+                            let mut anchored_ast = detach_ast_for_collab(wb_cursor, &ast);
+                            let _ = upgrade_anchored_ast_pending_tails(
+                                wb_cursor,
+                                None,
+                                coord.sheet,
+                                &mut anchored_ast,
+                            );
+                            cur_bound.insert(
+                                *coord,
+                                BoundFormulaRecord {
+                                    fid: FormulaId(1),
+                                    collab_src: None,
+                                    anchored_ast: Some(anchored_ast),
+                                    installed_a1: Some(formula_a1.clone()),
+                                    is_cse_array: *is_cse_array,
+                                    is_legacy_implicit: *is_legacy_implicit,
+                                    loaded_is_dynamic_array: *loaded_is_dynamic_array,
+                                    loaded_array_ref: *loaded_array_ref,
+                                },
+                            );
+                            if let Some(store) = wb_cursor.sheet_mut(coord.sheet) {
+                                let st = store.get_style(coord.row, coord.col);
+                                store.set_cell(
+                                    coord.row,
+                                    coord.col,
+                                    cached_value.clone(),
+                                    Some(FormulaId(1)),
+                                    st,
+                                );
+                            }
+                        }
+                    }
+                    SavedCellContent::VerbatimFormula {
+                        display_formula,
+                        cached_value,
+                        is_dynamic_array,
+                        is_cse_array,
+                        array_ref,
+                        unshifted,
+                    } => {
+                        let vfid = FormulaId(*next_vfid);
+                        *next_vfid = next_vfid.saturating_add(1);
+                        let trimmed = display_formula.trim();
+                        let xml_formula = trimmed.strip_prefix('=').unwrap_or(trimmed).to_string();
+                        cur_verbatim.insert(
+                            *coord,
+                            VerbatimFormulaRecord {
+                                fid: vfid,
+                                xml_formula,
+                                display_formula: display_formula.clone(),
+                                is_dynamic_array: *is_dynamic_array,
+                                is_cse_array: *is_cse_array,
+                                array_ref: *array_ref,
+                                unshifted: *unshifted,
+                            },
+                        );
+                        if let Some(store) = wb_cursor.sheet_mut(coord.sheet) {
+                            let st = store.get_style(coord.row, coord.col);
+                            store.set_cell(
+                                coord.row,
+                                coord.col,
+                                cached_value.clone(),
+                                Some(vfid),
+                                st,
+                            );
+                        }
+                    }
+                }
+            }
+            LocalUndoEntry::CellStyle { coord, prev_style } => {
+                if let Some(store) = wb_cursor.sheet_mut(coord.sheet) {
+                    store.set_style(coord.row, coord.col, *prev_style);
+                }
+            }
+            LocalUndoEntry::CellComment {
+                coord,
+                prev_comment,
+            } => {
+                if let Some(store) = wb_cursor.sheet_mut(coord.sheet) {
+                    store.set_comment(coord.row, coord.col, prev_comment.clone());
+                }
+            }
+            LocalUndoEntry::CellHyperlink { coord, prev_link } => {
+                if let Some(store) = wb_cursor.sheet_mut(coord.sheet) {
+                    store.set_hyperlink(coord.row, coord.col, prev_link.clone());
+                }
+            }
+            LocalUndoEntry::RowMetric {
+                sheet,
+                row,
+                prev_metric,
+            } => {
+                if let Some(store) = wb_cursor.sheet_mut(*sheet) {
+                    store.rows.set_metric(*row, *prev_metric);
+                }
+            }
+            LocalUndoEntry::ColMetric {
+                sheet,
+                col,
+                prev_metric,
+            } => {
+                if let Some(store) = wb_cursor.sheet_mut(*sheet) {
+                    store.cols.set_metric(*col, *prev_metric);
+                }
+            }
+            LocalUndoEntry::AutoFilter { sheet, prev_filter } => {
+                if let Some(store) = wb_cursor.sheet_mut(*sheet) {
+                    store.auto_filter = prev_filter.clone();
+                }
+            }
+            LocalUndoEntry::SheetMerges { sheet, prev_merges } => {
+                if let Some(store) = wb_cursor.sheet_mut(*sheet) {
+                    store.merges = prev_merges.clone();
+                }
+            }
+            LocalUndoEntry::ConditionalFormat {
+                sheet,
+                id,
+                prev_rule,
+            } => {
+                if let Some(store) = wb_cursor.sheet_mut(*sheet) {
+                    store.conditional_formats.retain(|r| r.id != *id);
+                    if let Some((idx, rule)) = prev_rule {
+                        let pos = (*idx).min(store.conditional_formats.len());
+                        store.conditional_formats.insert(pos, rule.clone());
+                    }
+                }
+            }
+            LocalUndoEntry::DataValidation {
+                sheet,
+                id,
+                prev_rule,
+            } => {
+                if let Some(store) = wb_cursor.sheet_mut(*sheet) {
+                    store.data_validations.retain(|r| r.id != *id);
+                    if let Some((idx, rule)) = prev_rule {
+                        let pos = (*idx).min(store.data_validations.len());
+                        store.data_validations.insert(pos, rule.clone());
+                    }
+                }
+            }
+            LocalUndoEntry::DefinedName {
+                scope,
+                lower_name,
+                prev_defined,
+            } => {
+                wb_cursor
+                    .defined_names
+                    .retain(|n| n.scope != *scope || n.name.to_lowercase() != *lower_name);
+                if let Some((idx, dn)) = prev_defined {
+                    let pos = (*idx).min(wb_cursor.defined_names.len());
+                    wb_cursor.defined_names.insert(pos, dn.clone());
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "collab")]
+    fn apply_forward_op_to_replica(
+        &self,
+        replica: &mut CollabReplica,
+        wb_base: &mut Workbook,
+        target_state: &LocalUndoEntry,
+        before_merges_opt: Option<&[rspreadsheet_model::MergedRegion]>,
+        now_u64: u64,
+    ) {
+        match target_state {
+            LocalUndoEntry::CellContent { coord, prev } => {
+                let _ = replica.register_axes(&self.wb, *coord, now_u64);
+                match prev {
+                    SavedCellContent::Plain(val) => {
+                        let crdt_val = CrdtValue::from_model(val, &self.wb);
+                        let _ = replica.try_apply_local_mutation(
+                            wb_base,
+                            LocalMutation::SetCell {
+                                sheet: coord.sheet,
+                                row: coord.row,
+                                col: coord.col,
+                                value: crdt_val,
+                                formula: None,
+                            },
+                            now_u64,
+                        );
+                    }
+                    SavedCellContent::BoundFormula {
+                        formula_a1,
+                        is_cse_array,
+                        is_legacy_implicit,
+                        loaded_is_dynamic_array,
+                        loaded_array_ref,
+                        ..
+                    } => {
+                        let parsed_opt = parse_formula_with_culture(
+                            &self.wb,
+                            coord.sheet,
+                            formula_a1,
+                            &self.culture,
+                        )
+                        .or_else(|_| parse_formula(&self.wb, coord.sheet, formula_a1))
+                        .ok();
+                        if let Some(ast) = parsed_opt {
+                            let mut anchored_ast = detach_ast_for_collab(&self.wb, &ast);
+                            let _ = upgrade_anchored_ast_pending_tails(
+                                &self.wb,
+                                Some(replica),
+                                coord.sheet,
+                                &mut anchored_ast,
+                            );
+                            let unreg = find_unregistered_live_axes(
+                                &self.wb,
+                                replica,
+                                coord.sheet,
+                                &anchored_ast,
+                            );
+                            for (ref_sid, miss_r, miss_c) in unreg {
+                                if let Some(r_u) = miss_r {
+                                    if let Some(m) =
+                                        self.wb.sheet(ref_sid).map(|s| s.rows.metric_of(r_u))
+                                    {
+                                        let _ = replica.try_apply_local_mutation(
+                                            wb_base,
+                                            LocalMutation::SetRowMetric {
+                                                sheet: ref_sid,
+                                                row: r_u,
+                                                metric: m,
+                                            },
+                                            now_u64,
+                                        );
+                                    }
+                                }
+                                if let Some(c_u) = miss_c {
+                                    if let Some(m) =
+                                        self.wb.sheet(ref_sid).map(|s| s.cols.metric_of(c_u))
+                                    {
+                                        let _ = replica.try_apply_local_mutation(
+                                            wb_base,
+                                            LocalMutation::SetColMetric {
+                                                sheet: ref_sid,
+                                                col: c_u,
+                                                metric: m,
+                                            },
+                                            now_u64,
+                                        );
+                                    }
+                                }
+                            }
+                            let raw_collab_src = encode_anchored_formula(&self.wb, &anchored_ast);
+                            let collab_src = encode_crdt_formula_envelope(
+                                &raw_collab_src,
+                                *loaded_is_dynamic_array,
+                                *loaded_array_ref,
+                                *is_legacy_implicit,
+                            );
+                            let mutation = if *is_cse_array {
+                                LocalMutation::SetCellContent {
+                                    sheet: coord.sheet,
+                                    row: coord.row,
+                                    col: coord.col,
+                                    content: CellContent {
+                                        value: CrdtValue::Empty,
+                                        formula: Some(collab_src),
+                                        is_cse_array: true,
+                                    },
+                                }
+                            } else {
+                                LocalMutation::SetCell {
+                                    sheet: coord.sheet,
+                                    row: coord.row,
+                                    col: coord.col,
+                                    value: CrdtValue::Empty,
+                                    formula: Some(collab_src),
+                                }
+                            };
+                            let _ = replica.try_apply_local_mutation(wb_base, mutation, now_u64);
+                        }
+                    }
+                    SavedCellContent::VerbatimFormula {
+                        display_formula,
+                        cached_value,
+                        is_dynamic_array,
+                        is_cse_array,
+                        array_ref,
+                        ..
+                    } => {
+                        let crdt_val = CrdtValue::from_model(cached_value, &self.wb);
+                        let encoded =
+                            rspreadsheet_model::formula_refs::encode_crdt_array_formula_meta(
+                                display_formula,
+                                *is_dynamic_array,
+                                *array_ref,
+                            );
+                        let mutation = if *is_cse_array {
+                            LocalMutation::SetCellContent {
+                                sheet: coord.sheet,
+                                row: coord.row,
+                                col: coord.col,
+                                content: CellContent {
+                                    value: crdt_val,
+                                    formula: Some(encoded),
+                                    is_cse_array: true,
+                                },
+                            }
+                        } else {
+                            LocalMutation::SetCell {
+                                sheet: coord.sheet,
+                                row: coord.row,
+                                col: coord.col,
+                                value: crdt_val,
+                                formula: Some(encoded),
+                            }
+                        };
+                        let _ = replica.try_apply_local_mutation(wb_base, mutation, now_u64);
+                    }
+                }
+            }
+            LocalUndoEntry::CellStyle { coord, prev_style } => {
+                let _ = replica.register_axes(&self.wb, *coord, now_u64);
+                let st = self.wb.styles.get(*prev_style).clone();
+                let _ = replica.try_apply_local_mutation(
+                    wb_base,
+                    LocalMutation::SetStyle {
+                        sheet: coord.sheet,
+                        row: coord.row,
+                        col: coord.col,
+                        style: st,
+                    },
+                    now_u64,
+                );
+            }
+            LocalUndoEntry::CellComment {
+                coord,
+                prev_comment,
+            } => {
+                let _ = replica.register_axes(&self.wb, *coord, now_u64);
+                let _ = replica.try_apply_local_mutation(
+                    wb_base,
+                    LocalMutation::SetComment {
+                        sheet: coord.sheet,
+                        row: coord.row,
+                        col: coord.col,
+                        comment: prev_comment.clone(),
+                    },
+                    now_u64,
+                );
+            }
+            LocalUndoEntry::CellHyperlink { coord, prev_link } => {
+                let _ = replica.register_axes(&self.wb, *coord, now_u64);
+                let _ = replica.try_apply_local_mutation(
+                    wb_base,
+                    LocalMutation::SetRecord {
+                        key: RecordKey::Hyperlink(*coord),
+                        record: prev_link.clone().map(Record::Hyperlink),
+                    },
+                    now_u64,
+                );
+            }
+            LocalUndoEntry::RowMetric {
+                sheet,
+                row,
+                prev_metric,
+            } => {
+                let _ = replica.try_apply_local_mutation(
+                    wb_base,
+                    LocalMutation::SetRowMetric {
+                        sheet: *sheet,
+                        row: *row,
+                        metric: *prev_metric,
+                    },
+                    now_u64,
+                );
+            }
+            LocalUndoEntry::ColMetric {
+                sheet,
+                col,
+                prev_metric,
+            } => {
+                let _ = replica.try_apply_local_mutation(
+                    wb_base,
+                    LocalMutation::SetColMetric {
+                        sheet: *sheet,
+                        col: *col,
+                        metric: *prev_metric,
+                    },
+                    now_u64,
+                );
+            }
+            LocalUndoEntry::AutoFilter { sheet, prev_filter } => {
+                let _ = replica.try_apply_local_mutation(
+                    wb_base,
+                    LocalMutation::SetAutoFilter {
+                        sheet: *sheet,
+                        filter: prev_filter.clone(),
+                    },
+                    now_u64,
+                );
+            }
+            LocalUndoEntry::SheetMerges {
+                sheet,
+                prev_merges: after_merges,
+            } => {
+                let cur_in_base: Vec<rspreadsheet_model::MergedRegion> = match before_merges_opt {
+                    Some(b) => b.to_vec(),
+                    None => wb_base
+                        .sheet(*sheet)
+                        .map_or_else(Vec::new, |s| s.merges.clone()),
+                };
+                for old_m in &cur_in_base {
+                    if !after_merges.contains(old_m) {
+                        let _ = replica.try_apply_local_mutation(
+                            wb_base,
+                            LocalMutation::RemoveMerge {
+                                sheet: *sheet,
+                                region: *old_m,
+                            },
+                            now_u64,
+                        );
+                    }
+                }
+                for new_m in after_merges {
+                    if !cur_in_base.contains(new_m) {
+                        let _ = replica.try_apply_local_mutation(
+                            wb_base,
+                            LocalMutation::AddMerge {
+                                sheet: *sheet,
+                                region: *new_m,
+                            },
+                            now_u64,
+                        );
+                    }
+                }
+            }
+            LocalUndoEntry::ConditionalFormat {
+                sheet,
+                id,
+                prev_rule,
+            } => {
+                let _ = replica.try_apply_local_mutation(
+                    wb_base,
+                    LocalMutation::SetRecord {
+                        key: RecordKey::ConditionalFormat(*sheet, *id),
+                        record: prev_rule
+                            .as_ref()
+                            .map(|(_, rule)| Record::ConditionalFormat(rule.clone())),
+                    },
+                    now_u64,
+                );
+            }
+            LocalUndoEntry::DataValidation {
+                sheet,
+                id,
+                prev_rule,
+            } => {
+                let _ = replica.try_apply_local_mutation(
+                    wb_base,
+                    LocalMutation::SetRecord {
+                        key: RecordKey::DataValidation(*sheet, *id),
+                        record: prev_rule
+                            .as_ref()
+                            .map(|(_, rule)| Record::DataValidation(rule.clone())),
+                    },
+                    now_u64,
+                );
+            }
+            LocalUndoEntry::DefinedName {
+                scope,
+                lower_name,
+                prev_defined,
+            } => {
+                let name_str = prev_defined
+                    .as_ref()
+                    .map_or_else(|| lower_name.clone(), |(_, dn)| dn.name.clone());
+                let _ = replica.try_apply_local_mutation(
+                    wb_base,
+                    LocalMutation::SetRecord {
+                        key: RecordKey::defined_name(*scope, &name_str),
+                        record: prev_defined
+                            .as_ref()
+                            .map(|(_, dn)| Record::DefinedName(dn.clone())),
+                    },
+                    now_u64,
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "collab")]
+    fn build_replica_from_baseline_and_local_edits(&self) -> CollabReplica {
         let peer_id = self.collab.peer_id();
         let unbounded_drift = self.collab.max_drift_ms() == u64::MAX;
-        let mut built = match cached {
-            Some(c) => c,
-            None => Self::build_collab_replica_from_wb(
+        let has_changes = self.local_undo.has_local_changes();
+        let ghost_coords = self.collect_live_spill_ghost_coords();
+
+        let mut built = if !has_changes && ghost_coords.is_empty() {
+            let formula_coords = self.sorted_live_formula_coords();
+            Self::build_collab_replica_from_wb(
                 &self.wb,
+                &self.calc,
                 peer_id,
-                &self.pending_bootstrap_formula_coords,
+                &formula_coords,
                 &self.bound_formulas,
                 &self.verbatim_formulas,
                 self.xf0_style.as_ref(),
@@ -2479,13 +3396,358 @@ impl WorkbookEngine {
                 let mut fallback = CollabReplica::new(peer_id);
                 fallback.bootstrap_from_workbook(&self.wb, 0);
                 fallback
-            }),
+            })
+        } else if !has_changes {
+            let mut wb_clean = self.wb.clone();
+            for g in ghost_coords {
+                if let Some(sheet) = wb_clean.sheet_mut(g.sheet) {
+                    sheet.set_value(g.row, g.col, CellValue::Empty);
+                }
+            }
+            let formula_coords = self.sorted_live_formula_coords();
+            Self::build_collab_replica_from_wb(
+                &wb_clean,
+                &self.calc,
+                peer_id,
+                &formula_coords,
+                &self.bound_formulas,
+                &self.verbatim_formulas,
+                self.xf0_style.as_ref(),
+            )
+            .unwrap_or_else(|_| {
+                let mut fallback = CollabReplica::new(peer_id);
+                fallback.bootstrap_from_workbook(&wb_clean, 0);
+                fallback
+            })
+        } else {
+            // Walk backwards from live state through `active_tx` + `undo_stack` to capture exact
+            // per-step forward mutations (preserving 1:1 Undo granularity after LAN activation!),
+            // then roll back any remaining baseline entries & baseline freeze panes to reconstruct
+            // exact load-time `BOOTSTRAP_PEER_ID = 0` parity.
+            let mut wb_base = self.wb.clone();
+            for g in &ghost_coords {
+                if let Some(sheet) = wb_base.sheet_mut(g.sheet) {
+                    sheet.set_value(g.row, g.col, CellValue::Empty);
+                }
+            }
+            let mut base_bound: HashMap<CellCoord, BoundFormulaRecord> = self
+                .bound_formulas
+                .iter()
+                .map(|(&c, r)| {
+                    (
+                        c,
+                        BoundFormulaRecord {
+                            fid: r.fid,
+                            collab_src: r.collab_src.clone(),
+                            anchored_ast: r.anchored_ast.clone(),
+                            installed_a1: r.installed_a1.clone(),
+                            is_cse_array: r.is_cse_array,
+                            is_legacy_implicit: r.is_legacy_implicit,
+                            loaded_is_dynamic_array: r.loaded_is_dynamic_array,
+                            loaded_array_ref: r.loaded_array_ref,
+                        },
+                    )
+                })
+                .collect();
+            let mut base_verbatim = self.verbatim_formulas.clone();
+            let mut next_vfid = self.next_verbatim_fid;
+
+            type ForwardItem = (LocalUndoEntry, Option<Vec<rspreadsheet_model::MergedRegion>>);
+            let mut active_forward_step: Vec<ForwardItem> = Vec::new();
+            if !self.local_undo.active_tx().is_empty() {
+                for entry in self.local_undo.active_tx().entries.iter().rev() {
+                    let after = self.capture_forward_op_from_cursor(
+                        entry,
+                        &wb_base,
+                        &base_bound,
+                        &base_verbatim,
+                    );
+                    let before_merges = match entry {
+                        LocalUndoEntry::SheetMerges { prev_merges, .. } => {
+                            Some(prev_merges.clone())
+                        }
+                        _ => None,
+                    };
+                    self.rollback_entry_on_cursor(
+                        entry,
+                        &mut wb_base,
+                        &mut base_bound,
+                        &mut base_verbatim,
+                        &mut next_vfid,
+                    );
+                    active_forward_step.push((after, before_merges));
+                }
+                active_forward_step.reverse();
+            }
+
+            let undo_txs = self.local_undo.undo_stack();
+            let mut forward_steps: Vec<Vec<ForwardItem>> = Vec::with_capacity(undo_txs.len());
+            for tx in undo_txs.iter().rev() {
+                let mut step_ops: Vec<ForwardItem> = Vec::with_capacity(tx.entries.len());
+                for entry in tx.entries.iter().rev() {
+                    let after = self.capture_forward_op_from_cursor(
+                        entry,
+                        &wb_base,
+                        &base_bound,
+                        &base_verbatim,
+                    );
+                    let before_merges = match entry {
+                        LocalUndoEntry::SheetMerges { prev_merges, .. } => {
+                            Some(prev_merges.clone())
+                        }
+                        _ => None,
+                    };
+                    self.rollback_entry_on_cursor(
+                        entry,
+                        &mut wb_base,
+                        &mut base_bound,
+                        &mut base_verbatim,
+                        &mut next_vfid,
+                    );
+                    step_ops.push((after, before_merges));
+                }
+                step_ops.reverse();
+                forward_steps.push(step_ops);
+            }
+            forward_steps.reverse();
+
+            // Roll back any baseline entries that were evicted past `MAX_DEPTH` (`128` steps)
+            // or undone after intermediate edits so `wb_base` matches load state `S_0` 100%,
+            // emitting an `evicted_base_ops` entry whenever the post-undo-rollback cursor `after`
+            // still differs from `S_0` (`before`).
+            let mut evicted_base_ops: Vec<ForwardItem> = Vec::new();
+            for entry in self.local_undo.baseline_entries().iter().rev() {
+                let after = self.capture_forward_op_from_cursor(
+                    entry,
+                    &wb_base,
+                    &base_bound,
+                    &base_verbatim,
+                );
+                let before_merges = match entry {
+                    LocalUndoEntry::SheetMerges { prev_merges, .. } => Some(prev_merges.clone()),
+                    _ => None,
+                };
+                self.rollback_entry_on_cursor(
+                    entry,
+                    &mut wb_base,
+                    &mut base_bound,
+                    &mut base_verbatim,
+                    &mut next_vfid,
+                );
+                let before = self.capture_forward_op_from_cursor(
+                    entry,
+                    &wb_base,
+                    &base_bound,
+                    &base_verbatim,
+                );
+                if after != before {
+                    evicted_base_ops.push((after, before_merges));
+                }
+            }
+            evicted_base_ops.reverse();
+
+            // Restore load-time freeze panes on `wb_base` before bootstrapping the CRDT replica.
+            for (&sheet_id, &(prev_rows, prev_cols)) in self.local_undo.baseline_freezes() {
+                if let Some(store) = wb_base.sheet_mut(sheet_id) {
+                    store.frozen_rows = prev_rows;
+                    store.frozen_cols = prev_cols;
+                }
+            }
+
+            let mut sheet_order: HashMap<SheetId, usize> =
+                HashMap::with_capacity(wb_base.sheets.len());
+            for (idx, sh) in wb_base.sheets.iter().enumerate() {
+                sheet_order.insert(sh.id, idx);
+            }
+            let mut base_formula_coords: Vec<CellCoord> = base_bound.keys().copied().collect();
+            for &c in base_verbatim.keys() {
+                if !base_bound.contains_key(&c) {
+                    base_formula_coords.push(c);
+                }
+            }
+            base_formula_coords.sort_unstable_by_key(|c| {
+                let s_pos = sheet_order.get(&c.sheet).copied().unwrap_or(usize::MAX);
+                let (r_pos, c_pos) = wb_base
+                    .sheet(c.sheet)
+                    .map(|sh| {
+                        (
+                            sh.rows.index_of(c.row).unwrap_or(u32::MAX),
+                            sh.cols.index_of(c.col).unwrap_or(u32::MAX),
+                        )
+                    })
+                    .unwrap_or((u32::MAX, u32::MAX));
+                (s_pos, r_pos, c_pos, c.sheet.0, c.row.0, c.col.0)
+            });
+
+            let mut replica = Self::build_collab_replica_from_wb(
+                &wb_base,
+                &self.calc,
+                peer_id,
+                &base_formula_coords,
+                &base_bound,
+                &base_verbatim,
+                self.xf0_style.as_ref(),
+            )
+            .unwrap_or_else(|_| {
+                let mut fallback = CollabReplica::new(peer_id);
+                fallback.bootstrap_from_workbook(&wb_base, 0);
+                fallback
+            });
+            if unbounded_drift {
+                replica = replica.without_drift_limit();
+            }
+
+            let base_ts = sanitize_now_ms(self.last_now_ms).max(2);
+            let mut ts_cursor = base_ts;
+
+            // Defer projection once across all replayed transactions so `defer_projection_depth`
+            // returns cleanly to `0` after the single `replica.flush_projection(&mut wb_base)` below!
+            replica.defer_projection();
+
+            if !evicted_base_ops.is_empty() {
+                replica.begin_transaction();
+                for (op, before_m) in &evicted_base_ops {
+                    self.apply_forward_op_to_replica(
+                        &mut replica,
+                        &mut wb_base,
+                        op,
+                        before_m.as_deref(),
+                        ts_cursor,
+                    );
+                }
+                replica.commit_transaction();
+                ts_cursor = ts_cursor.saturating_add(1);
+            }
+
+            // Replay each committed local Undo transaction as its own atomic CRDT transaction.
+            for step_ops in &forward_steps {
+                if step_ops.is_empty() {
+                    continue;
+                }
+                replica.begin_transaction();
+                for (op, before_m) in step_ops {
+                    self.apply_forward_op_to_replica(
+                        &mut replica,
+                        &mut wb_base,
+                        op,
+                        before_m.as_deref(),
+                        ts_cursor,
+                    );
+                }
+                replica.commit_transaction();
+                ts_cursor = ts_cursor.saturating_add(1);
+            }
+
+            if !active_forward_step.is_empty() {
+                replica.begin_transaction();
+                for (op, before_m) in &active_forward_step {
+                    self.apply_forward_op_to_replica(
+                        &mut replica,
+                        &mut wb_base,
+                        op,
+                        before_m.as_deref(),
+                        ts_cursor,
+                    );
+                }
+                replica.commit_transaction();
+                ts_cursor = ts_cursor.saturating_add(1);
+            }
+
+            // Emit `SetFreeze` if freeze panes changed since load (`SetFreeze` does not push to Undo stack).
+            for sh in &self.wb.sheets {
+                if let Some(base_sh) = wb_base.sheet(sh.id) {
+                    if sh.frozen_rows != base_sh.frozen_rows || sh.frozen_cols != base_sh.frozen_cols
+                    {
+                        let _ = replica.try_apply_local_mutation(
+                            &mut wb_base,
+                            LocalMutation::SetFreeze {
+                                sheet: sh.id,
+                                freeze: FreezePanes {
+                                    rows: sh.frozen_rows,
+                                    cols: sh.frozen_cols,
+                                },
+                            },
+                            ts_cursor,
+                        );
+                    }
+                }
+            }
+            replica.flush_projection(&mut wb_base);
+            replica
         };
+
         if unbounded_drift {
             built = built.without_drift_limit();
         }
+        built
+    }
+
+    #[cfg(feature = "collab")]
+    pub(crate) fn ensure_collab_bootstrapped(&mut self) {
+        if self.collab_bootstrapped {
+            return;
+        }
+        let _ = self.upgrade_bound_formulas_pending_tails_any_mode();
+        let cached = self.lazy_collab_cache.get_mut().take();
+        let mut built = match cached {
+            Some(c) => {
+                if self.collab.max_drift_ms() == u64::MAX {
+                    c.without_drift_limit()
+                } else {
+                    c
+                }
+            }
+            None => {
+                if !self.local_undo.has_local_changes() {
+                    let peer_id = self.collab.peer_id();
+                    let unbounded_drift = self.collab.max_drift_ms() == u64::MAX;
+                    let ghost_coords = self.collect_live_spill_ghost_coords();
+                    let mut saved_ghosts: Vec<(CellCoord, CellValue)> =
+                        Vec::with_capacity(ghost_coords.len());
+                    for g in ghost_coords {
+                        if let Some(sheet) = self.wb.sheet_mut(g.sheet) {
+                            let prev = sheet.get_value(g.row, g.col);
+                            if !prev.is_empty() {
+                                saved_ghosts.push((g, prev));
+                                sheet.set_value(g.row, g.col, CellValue::Empty);
+                            }
+                        }
+                    }
+                    let formula_coords = self.sorted_live_formula_coords();
+                    let mut replica = Self::build_collab_replica_from_wb(
+                        &self.wb,
+                        &self.calc,
+                        peer_id,
+                        &formula_coords,
+                        &self.bound_formulas,
+                        &self.verbatim_formulas,
+                        self.xf0_style.as_ref(),
+                    )
+                    .unwrap_or_else(|_| {
+                        let mut fallback = CollabReplica::new(peer_id);
+                        fallback.bootstrap_from_workbook(&self.wb, 0);
+                        fallback
+                    });
+                    for (g, val) in saved_ghosts {
+                        if let Some(sheet) = self.wb.sheet_mut(g.sheet) {
+                            sheet.set_value(g.row, g.col, val);
+                        }
+                    }
+                    if unbounded_drift {
+                        replica = replica.without_drift_limit();
+                    }
+                    replica
+                } else {
+                    self.build_replica_from_baseline_and_local_edits()
+                }
+            }
+        };
+        let open_group_depth = self.local_undo.clear_and_take_group_depth();
+        for _ in 0..open_group_depth {
+            built.begin_transaction();
+            built.defer_projection();
+        }
         self.collab = built;
-        self.pending_bootstrap_formula_coords.clear();
         self.attached_epoch = self.collab.projection_epoch();
         self.attached_rule_epoch = self.collab.incremental_rule_epoch();
         self.collab_bootstrapped = true;
@@ -2498,25 +3760,7 @@ impl WorkbookEngine {
         }
         let mut slot = self.lazy_collab_cache.borrow_mut();
         if slot.is_none() {
-            let peer_id = self.collab.peer_id();
-            let unbounded_drift = self.collab.max_drift_ms() == u64::MAX;
-            let mut built = Self::build_collab_replica_from_wb(
-                &self.wb,
-                peer_id,
-                &self.pending_bootstrap_formula_coords,
-                &self.bound_formulas,
-                &self.verbatim_formulas,
-                self.xf0_style.as_ref(),
-            )
-            .unwrap_or_else(|_| {
-                let mut fallback = CollabReplica::new(peer_id);
-                fallback.bootstrap_from_workbook(&self.wb, 0);
-                fallback
-            });
-            if unbounded_drift {
-                built = built.without_drift_limit();
-            }
-            *slot = Some(built);
+            *slot = Some(self.build_replica_from_baseline_and_local_edits());
         }
         match slot.as_ref() {
             Some(replica) => f(replica),
@@ -2556,6 +3800,58 @@ impl WorkbookEngine {
         Ok(bytes)
     }
 
+    /// Pure-Rust native equivalent of [`Self::export_rswb`]: serializes `(Workbook, Vec<DeferredFormula>, xf0_style)`
+    /// into a flat `RSWB\x01` buffer so native hosts can write `.xlsx` off-thread with 100% round-trip fidelity.
+    #[must_use]
+    pub fn export_rswb_native(&self) -> Vec<u8> {
+        let adapter = CalcFormulaExportAdapter {
+            wb: &self.wb,
+            calc: &self.calc,
+            bound_formulas: &self.bound_formulas,
+            verbatim_formulas: &self.verbatim_formulas,
+        };
+        let mut coords: Vec<(CellCoord, FormulaId)> = Vec::with_capacity(
+            self.bound_formulas.len() + self.verbatim_formulas.len(),
+        );
+        for (&coord, rec) in &self.bound_formulas {
+            coords.push((coord, rec.fid));
+        }
+        for (&coord, vrec) in &self.verbatim_formulas {
+            if !self.bound_formulas.contains_key(&coord) {
+                coords.push((coord, vrec.fid));
+            }
+        }
+        coords.sort_unstable_by_key(|&(c, _)| (c.sheet.0, c.row.0, c.col.0));
+
+        let mut deferred = Vec::with_capacity(coords.len());
+        for (coord, fid) in coords {
+            let live_matches = self
+                .wb
+                .sheet(coord.sheet)
+                .is_some_and(|sh| sh.get_formula(coord.row, coord.col) == Some(fid));
+            if !live_matches {
+                continue;
+            }
+            if let Some(exp) = adapter.formula_for_cell(coord, fid) {
+                let array_ref = exp
+                    .spill_ref
+                    .as_deref()
+                    .and_then(parse_a1_spill_ref_to_visual_rect);
+                deferred.push(DeferredFormula {
+                    coord,
+                    formula_id: fid,
+                    formula: exp.xml_formula.clone(),
+                    raw_xml_formula: exp.xml_formula,
+                    is_dynamic_array: exp.is_dynamic_array,
+                    array_ref,
+                    shared_group_index: None,
+                    needs_recalc: false,
+                });
+            }
+        }
+        encode_hydrated_xlsx_bundle(&self.wb, &deferred, self.xf0_style.as_ref())
+    }
+
     /// Pure-Rust native equivalent of [`Self::set_cell_input`].
     pub fn set_cell_input_native(
         &mut self,
@@ -2573,26 +3869,36 @@ impl WorkbookEngine {
         self.update_calc_clock(now_ms);
         let now_u64 = sanitize_now_ms(now_ms);
 
-
         #[cfg(not(feature = "collab"))]
         let pre_snap = self.capture_fallback_snapshot();
 
         #[cfg(feature = "collab")]
-        {
-            self.ensure_collab_bootstrapped();
+        let started_bootstrapped = self.use_collab_for_mutation();
+        #[cfg(feature = "collab")]
+        if started_bootstrapped {
             self.collab.begin_transaction();
+        } else {
+            self.local_undo.begin_group();
         }
 
         let result = self.apply_single_cell_edit(sheet_id, row, col, input, now_u64, false);
 
         #[cfg(feature = "collab")]
-        self.collab.commit_transaction();
+        if self.collab_bootstrapped {
+            if started_bootstrapped {
+                self.collab.commit_transaction();
+            }
+        } else {
+            self.local_undo.end_group();
+        }
 
         let coord = match result {
             Ok(c) => c,
             Err(err) => {
                 #[cfg(feature = "collab")]
-                self.reconcile_formulas_if_rematerialized();
+                if self.collab_bootstrapped {
+                    self.reconcile_formulas_if_rematerialized();
+                }
                 self.sync_spatials_if_dimensions_grew();
                 return Err(err);
             }
@@ -2600,6 +3906,13 @@ impl WorkbookEngine {
 
         #[cfg(not(feature = "collab"))]
         self.fallback_undo.record(pre_snap);
+
+        let trimmed = input.trim();
+        if !trimmed.is_empty() && !trimmed.starts_with('=') {
+            self.recent_flash_seeds.record(coord);
+        } else {
+            self.recent_flash_seeds.remove(coord);
+        }
 
         self.resync_formulas_and_recalc(&[(coord.sheet, coord.row, coord.col)]);
         self.sync_spatials_if_dimensions_grew();
@@ -2711,7 +4024,9 @@ impl WorkbookEngine {
 
         if let Err(err) = batch_res {
             #[cfg(feature = "collab")]
-            self.reconcile_formulas_if_rematerialized();
+            if self.collab_bootstrapped {
+                self.reconcile_formulas_if_rematerialized();
+            }
             self.sync_spatials_if_dimensions_grew();
             return Err(err);
         }
@@ -2780,6 +4095,8 @@ impl WorkbookEngine {
         if engine.wb.sheets.is_empty() {
             return Err(WasmEngineError::Collab("the room sent no worksheet".to_owned()));
         }
+        engine.ensure_min_grid();
+        engine.ensure_spatials_synced();
         engine.refresh_external_link_state();
         Ok(engine)
     }
@@ -2949,8 +4266,6 @@ impl WorkbookEngine {
         now_u64: u64,
         fallback_bad_formula_to_text: bool,
     ) -> Result<CellCoord, WasmEngineError> {
-        #[cfg(feature = "collab")]
-        self.ensure_collab_bootstrapped();
         self.apply_single_cell_edit_inner(
             sheet_id,
             row,
@@ -2998,6 +4313,14 @@ impl WorkbookEngine {
             fallback_bad_formula_to_text,
         );
 
+        if let ClassifiedCellInput::Formula(_) = &classified {
+            #[cfg(feature = "collab")]
+            let _ = self.use_collab_for_mutation();
+        } else {
+            #[cfg(feature = "collab")]
+            let _ = self.use_collab_for_mutation();
+        }
+
         match classified {
             ClassifiedCellInput::Formula(raw_formula) => {
                 // Validate every external workbook `[n]` index BEFORE mutating `CalcGraph`
@@ -3006,28 +4329,40 @@ impl WorkbookEngine {
                 // downgraded to text or corrupting an existing formula on `coord`).
                 self.validate_external_links_in_formula(sheet_id, &raw_formula)?;
 
+                #[cfg(feature = "collab")]
+                let _ = self.use_collab_for_mutation();
+
+                #[cfg(feature = "collab")]
+                let pending_prev = (!self.collab_bootstrapped
+                    && self.local_undo.needs_capture_cell_content(coord))
+                .then(|| self.capture_cell_content_for_local_undo(coord));
+
                 match self.bind_formula_with_locale_fallback(coord, &raw_formula, true) {
                     Ok(mut rec) => {
+                        #[cfg(feature = "collab")]
+                        if !self.collab_bootstrapped {
+                            if let Some(prev) = pending_prev {
+                                self.local_undo
+                                    .record_entry(LocalUndoEntry::CellContent { coord, prev });
+                            }
+                        }
                         self.remove_verbatim_formula_entry(coord);
                         rec.is_cse_array = is_cse_array;
                         let fid = rec.fid;
                         #[cfg(feature = "collab")]
-                        let collab_src = rec.collab_src.clone();
-                        #[cfg(feature = "collab")]
-                        let unreg_axes = find_unregistered_live_axes(
-                            &self.wb,
-                            &self.collab,
-                            sheet_id,
-                            &rec.anchored_ast,
-                        );
-                        self.bound_formulas.insert(coord, rec);
-                        if let Some(store) = self.wb.sheet_mut(sheet_id) {
-                            store.set_formula(rid, cid, Some(fid));
-                            #[cfg(not(feature = "collab"))]
-                            store.set_value(rid, cid, CellValue::Empty);
-                        }
-                        #[cfg(feature = "collab")]
-                        {
+                        if self.collab_bootstrapped {
+                            let collab_src = rec.ensure_collab_src(&self.wb, &self.calc).to_string();
+                            let anchored_ref = rec.ensure_anchored_ast(&self.wb, &self.calc);
+                            let unreg_axes = find_unregistered_live_axes(
+                                &self.wb,
+                                &self.collab,
+                                sheet_id,
+                                anchored_ref,
+                            );
+                            self.bound_formulas.insert(coord, rec);
+                            if let Some(store) = self.wb.sheet_mut(sheet_id) {
+                                store.set_formula(rid, cid, Some(fid));
+                            }
                             for (ref_sid, miss_r, miss_c) in unreg_axes {
                                 if let Some(r_unreg) = miss_r {
                                     if let Some(metric) = self
@@ -3089,9 +4424,30 @@ impl WorkbookEngine {
                                 mutation,
                                 now_u64,
                             )?;
+                        } else {
+                            self.bound_formulas.insert(coord, rec);
+                            if let Some(store) = self.wb.sheet_mut(sheet_id) {
+                                store.set_formula(rid, cid, Some(fid));
+                                store.set_value(rid, cid, CellValue::Empty);
+                            }
+                        }
+                        #[cfg(not(feature = "collab"))]
+                        {
+                            self.bound_formulas.insert(coord, rec);
+                            if let Some(store) = self.wb.sheet_mut(sheet_id) {
+                                store.set_formula(rid, cid, Some(fid));
+                                store.set_value(rid, cid, CellValue::Empty);
+                            }
                         }
                     }
                     Err(_) if fallback_bad_formula_to_text => {
+                        #[cfg(feature = "collab")]
+                        if !self.collab_bootstrapped {
+                            if let Some(prev) = pending_prev {
+                                self.local_undo
+                                    .record_entry(LocalUndoEntry::CellContent { coord, prev });
+                            }
+                        }
                         self.retire_formula_if_present(coord);
                         let sid = self.wb.strings.intern(&raw_formula);
                         self.write_plain_cell_value(
@@ -3105,6 +4461,8 @@ impl WorkbookEngine {
                 }
             }
             ClassifiedCellInput::Empty => {
+                #[cfg(feature = "collab")]
+                self.record_local_undo_cell_content_if_unbootstrapped(coord);
                 self.retire_formula_if_present(coord);
                 self.write_plain_cell_value(coord, CellValue::Empty, None, now_u64)?;
             }
@@ -3112,6 +4470,8 @@ impl WorkbookEngine {
                 value,
                 auto_format,
             } => {
+                #[cfg(feature = "collab")]
+                self.record_local_undo_cell_content_if_unbootstrapped(coord);
                 self.retire_formula_if_present(coord);
                 let style_override = if let Some((fmt_id, code)) = auto_format {
                     if cur_style.num_fmt_id == 0 && cur_style.num_fmt_code.is_none() {
@@ -3133,10 +4493,14 @@ impl WorkbookEngine {
                 )?;
             }
             ClassifiedCellInput::Bool(b) => {
+                #[cfg(feature = "collab")]
+                self.record_local_undo_cell_content_if_unbootstrapped(coord);
                 self.retire_formula_if_present(coord);
                 self.write_plain_cell_value(coord, CellValue::Bool(b), None, now_u64)?;
             }
             ClassifiedCellInput::Error(err) => {
+                #[cfg(feature = "collab")]
+                self.record_local_undo_cell_content_if_unbootstrapped(coord);
                 self.retire_formula_if_present(coord);
                 self.write_plain_cell_value(coord, CellValue::Error(err), None, now_u64)?;
             }
@@ -3144,6 +4508,8 @@ impl WorkbookEngine {
                 text,
                 force_text_format,
             } => {
+                #[cfg(feature = "collab")]
+                self.record_local_undo_cell_content_if_unbootstrapped(coord);
                 self.retire_formula_if_present(coord);
                 let style_override = if force_text_format && !is_text_cell {
                     let mut next = cur_style;
@@ -3170,30 +4536,42 @@ impl WorkbookEngine {
     ) -> Result<(), WasmEngineError> {
         #[cfg(feature = "collab")]
         {
-            self.ensure_collab_bootstrapped();
-            let crdt_val = CrdtValue::from_model(&value, &self.wb);
-            self.collab.try_apply_local_mutation(
-                &mut self.wb,
-                LocalMutation::SetCell {
-                    sheet: coord.sheet,
-                    row: coord.row,
-                    col: coord.col,
-                    value: crdt_val,
-                    formula: None,
-                },
-                now_u64,
-            )?;
-            if let Some(style) = style_override {
+            if self.use_collab_for_mutation() {
+                let crdt_val = CrdtValue::from_model(&value, &self.wb);
                 self.collab.try_apply_local_mutation(
                     &mut self.wb,
-                    LocalMutation::SetStyle {
+                    LocalMutation::SetCell {
                         sheet: coord.sheet,
                         row: coord.row,
                         col: coord.col,
-                        style,
+                        value: crdt_val,
+                        formula: None,
                     },
                     now_u64,
                 )?;
+                if let Some(style) = style_override {
+                    self.collab.try_apply_local_mutation(
+                        &mut self.wb,
+                        LocalMutation::SetStyle {
+                            sheet: coord.sheet,
+                            row: coord.row,
+                            col: coord.col,
+                            style,
+                        },
+                        now_u64,
+                    )?;
+                }
+            } else {
+                self.record_local_undo_cell_content_if_unbootstrapped(coord);
+                if style_override.is_some() {
+                    self.record_local_undo_cell_style_if_unbootstrapped(coord);
+                }
+                let new_style_id = style_override.map(|st| self.wb.styles.intern(st));
+                if let Some(store) = self.wb.sheet_mut(coord.sheet) {
+                    let st_id =
+                        new_style_id.unwrap_or_else(|| store.get_style(coord.row, coord.col));
+                    store.set_cell(coord.row, coord.col, value, None, st_id);
+                }
             }
         }
 
@@ -3240,11 +4618,16 @@ impl WorkbookEngine {
             }
         }
         #[cfg(feature = "collab")]
-        let anchored_ast = self
+        let mut anchored_ast = self
             .calc
             .ast_of(fid)
             .map(|ast| detach_ast_for_collab(&self.wb, ast))
             .unwrap_or(ExprAst::OmittedArg);
+        #[cfg(feature = "collab")]
+        if !self.collab_bootstrapped {
+            let _ =
+                upgrade_anchored_ast_pending_tails(&self.wb, None, coord.sheet, &mut anchored_ast);
+        }
         #[cfg(not(feature = "collab"))]
         let mut anchored_ast = self
             .calc
@@ -3253,15 +4636,15 @@ impl WorkbookEngine {
             .unwrap_or(ExprAst::OmittedArg);
         #[cfg(not(feature = "collab"))]
         let _ = upgrade_anchored_ast_pending_tails(&self.wb, coord.sheet, &mut anchored_ast);
-        let collab_src = encode_anchored_formula(&self.wb, &anchored_ast);
         let installed_a1 = Self::canonical_formula_from_calc(&self.calc, &self.wb, coord.sheet, fid)
             .unwrap_or_else(|| formula_src.to_string());
         Ok(BoundFormulaRecord {
             fid,
-            collab_src,
-            anchored_ast,
-            installed_a1,
+            collab_src: None,
+            anchored_ast: Some(anchored_ast),
+            installed_a1: Some(installed_a1),
             is_cse_array: false,
+            is_legacy_implicit: false,
             loaded_is_dynamic_array: false,
             loaded_array_ref: None,
         })
@@ -3439,8 +4822,21 @@ impl WorkbookEngine {
             store.ensure_cell_ids(row, col)?
         };
         let coord = CellCoord::new(sheet_id, rid, cid);
+        #[cfg(feature = "collab")]
+        let _ = self.use_collab_for_mutation();
+        #[cfg(feature = "collab")]
+        let pending_prev = (!self.collab_bootstrapped
+            && self.local_undo.needs_capture_cell_content(coord))
+        .then(|| self.capture_cell_content_for_local_undo(coord));
         match self.bind_formula_with_locale_fallback(coord, formula_src, true) {
             Ok(mut rec) => {
+                #[cfg(feature = "collab")]
+                if !self.collab_bootstrapped {
+                    if let Some(prev) = pending_prev {
+                        self.local_undo
+                            .record_entry(LocalUndoEntry::CellContent { coord, prev });
+                    }
+                }
                 self.remove_verbatim_formula_entry(coord);
                 rec.is_cse_array = is_cse_array;
                 rec.loaded_is_dynamic_array = loaded_is_dynamic_array;
@@ -3457,19 +4853,19 @@ impl WorkbookEngine {
                     CellValue::Empty
                 };
                 #[cfg(feature = "collab")]
-                let collab_src = rec.collab_src.clone();
-                #[cfg(feature = "collab")]
-                let unreg_axes =
-                    find_unregistered_live_axes(&self.wb, &self.collab, sheet_id, &rec.anchored_ast);
-                self.bound_formulas.insert(coord, rec);
-                if let Some(store) = self.wb.sheet_mut(sheet_id) {
-                    store.set_formula(rid, cid, Some(fid));
-                    #[cfg(not(feature = "collab"))]
-                    store.set_value(rid, cid, seed_val.clone());
-                }
-                #[cfg(feature = "collab")]
-                {
-                    self.ensure_collab_bootstrapped();
+                if self.collab_bootstrapped {
+                    let collab_src = rec.ensure_collab_src(&self.wb, &self.calc).to_string();
+                    let anchored_ref = rec.ensure_anchored_ast(&self.wb, &self.calc);
+                    let unreg_axes = find_unregistered_live_axes(
+                        &self.wb,
+                        &self.collab,
+                        sheet_id,
+                        anchored_ref,
+                    );
+                    self.bound_formulas.insert(coord, rec);
+                    if let Some(store) = self.wb.sheet_mut(sheet_id) {
+                        store.set_formula(rid, cid, Some(fid));
+                    }
                     for (ref_sid, miss_r, miss_c) in unreg_axes {
                         if let Some(r_unreg) = miss_r {
                             if let Some(metric) =
@@ -3528,9 +4924,30 @@ impl WorkbookEngine {
                     if let Some(store) = self.wb.sheet_mut(sheet_id) {
                         store.set_formula(rid, cid, Some(fid));
                     }
+                } else {
+                    self.bound_formulas.insert(coord, rec);
+                    if let Some(store) = self.wb.sheet_mut(sheet_id) {
+                        store.set_formula(rid, cid, Some(fid));
+                        store.set_value(rid, cid, seed_val);
+                    }
+                }
+                #[cfg(not(feature = "collab"))]
+                {
+                    self.bound_formulas.insert(coord, rec);
+                    if let Some(store) = self.wb.sheet_mut(sheet_id) {
+                        store.set_formula(rid, cid, Some(fid));
+                        store.set_value(rid, cid, seed_val.clone());
+                    }
                 }
             }
             Err(_) => {
+                #[cfg(feature = "collab")]
+                if !self.collab_bootstrapped {
+                    if let Some(prev) = pending_prev {
+                        self.local_undo
+                            .record_entry(LocalUndoEntry::CellContent { coord, prev });
+                    }
+                }
                 self.write_verbatim_formula_cell_with_meta(
                     coord,
                     formula_src,
@@ -3558,6 +4975,10 @@ impl WorkbookEngine {
         unshifted: bool,
         now_u64: u64,
     ) -> Result<(), WasmEngineError> {
+        #[cfg(feature = "collab")]
+        let _ = self.use_collab_for_mutation();
+        #[cfg(feature = "collab")]
+        self.record_local_undo_cell_content_if_unbootstrapped(coord);
         self.retire_formula_if_present(coord);
         let fid = self.register_verbatim_formula(
             coord,
@@ -3569,39 +4990,43 @@ impl WorkbookEngine {
         );
         #[cfg(feature = "collab")]
         {
-            self.ensure_collab_bootstrapped();
-            let crdt_val = CrdtValue::from_model(&cached_value, &self.wb);
-            let stored_formula = self.verbatim_formulas.get(&coord).map(|v| {
-                rspreadsheet_model::formula_refs::encode_crdt_array_formula_meta(
-                    &v.display_formula,
-                    v.is_dynamic_array,
-                    v.array_ref,
-                )
-            });
-            let mutation = if is_cse_array {
-                LocalMutation::SetCellContent {
-                    sheet: coord.sheet,
-                    row: coord.row,
-                    col: coord.col,
-                    content: CellContent {
+            if self.collab_bootstrapped {
+                let crdt_val = CrdtValue::from_model(&cached_value, &self.wb);
+                let stored_formula = self.verbatim_formulas.get(&coord).map(|v| {
+                    rspreadsheet_model::formula_refs::encode_crdt_array_formula_meta(
+                        &v.display_formula,
+                        v.is_dynamic_array,
+                        v.array_ref,
+                    )
+                });
+                let mutation = if is_cse_array {
+                    LocalMutation::SetCellContent {
+                        sheet: coord.sheet,
+                        row: coord.row,
+                        col: coord.col,
+                        content: CellContent {
+                            value: crdt_val,
+                            formula: stored_formula,
+                            is_cse_array: true,
+                        },
+                    }
+                } else {
+                    LocalMutation::SetCell {
+                        sheet: coord.sheet,
+                        row: coord.row,
+                        col: coord.col,
                         value: crdt_val,
                         formula: stored_formula,
-                        is_cse_array: true,
-                    },
+                    }
+                };
+                self.collab
+                    .try_apply_local_mutation(&mut self.wb, mutation, now_u64)?;
+                if let (Some(vfid), Some(store)) = (fid, self.wb.sheet_mut(coord.sheet)) {
+                    store.set_formula(coord.row, coord.col, Some(vfid));
                 }
-            } else {
-                LocalMutation::SetCell {
-                    sheet: coord.sheet,
-                    row: coord.row,
-                    col: coord.col,
-                    value: crdt_val,
-                    formula: stored_formula,
-                }
-            };
-            self.collab
-                .try_apply_local_mutation(&mut self.wb, mutation, now_u64)?;
-            if let (Some(vfid), Some(store)) = (fid, self.wb.sheet_mut(coord.sheet)) {
-                store.set_formula(coord.row, coord.col, Some(vfid));
+            } else if let Some(store) = self.wb.sheet_mut(coord.sheet) {
+                let st_id = store.get_style(coord.row, coord.col);
+                store.set_cell(coord.row, coord.col, cached_value, fid, st_id);
             }
         }
         #[cfg(not(feature = "collab"))]
@@ -3616,6 +5041,7 @@ impl WorkbookEngine {
     }
 
     fn mark_verbatim_formulas_unshifted_for_axis_edit(&mut self, edited_sheet: SheetId) {
+        self.recent_flash_seeds.clear_sheet(edited_sheet);
         if self.verbatim_formulas.is_empty() {
             return;
         }
@@ -3679,15 +5105,20 @@ impl WorkbookEngine {
     fn retire_formula_if_present(&mut self, coord: CellCoord) {
         self.remove_verbatim_formula_entry(coord);
         if let Some(rec) = self.bound_formulas.remove(&coord) {
-            let (unwrapped_src, _, _) =
-                rspreadsheet_model::formula_refs::decode_crdt_array_formula_meta(&rec.collab_src);
-            if !is_encoded_crdt_formula(unwrapped_src) {
-                if let Some(live_canonical) =
-                    Self::canonical_formula_from_calc(&self.calc, &self.wb, coord.sheet, rec.fid)
-                {
-                    if live_canonical != unwrapped_src {
-                        self.retired_formula_remap
-                            .insert((coord, unwrapped_src.to_string()), live_canonical);
+            if let Some(raw_collab) = rec.collab_src.as_deref() {
+                #[cfg(feature = "collab")]
+                let (unwrapped_src, _, _, _) = decode_crdt_formula_envelope(raw_collab);
+                #[cfg(not(feature = "collab"))]
+                let (unwrapped_src, _, _) =
+                    rspreadsheet_model::formula_refs::decode_crdt_array_formula_meta(raw_collab);
+                if !is_encoded_crdt_formula(unwrapped_src) {
+                    if let Some(live_canonical) =
+                        Self::canonical_formula_from_calc(&self.calc, &self.wb, coord.sheet, rec.fid)
+                    {
+                        if live_canonical != unwrapped_src {
+                            self.retired_formula_remap
+                                .insert((coord, unwrapped_src.to_string()), live_canonical);
+                        }
                     }
                 }
             }
@@ -3696,32 +5127,75 @@ impl WorkbookEngine {
         }
     }
 
-    /// Upgrades any `BoundAxis::PendingTail` coordinates in [`Self::bound_formulas`] in non-CRDT
-    /// (`--no-default-features`) mode once their target sheets expand to cover those indices.
-    #[cfg(not(feature = "collab"))]
-    fn upgrade_bound_formulas_pending_tails(&mut self) -> bool {
-        let mut any_changed = false;
+    /// Upgrades any `BoundAxis::PendingTail` coordinates in [`Self::bound_formulas`] whenever
+    /// their target sheets expand to cover those indices in unbootstrapped or non-CRDT mode.
+    fn upgrade_bound_formulas_pending_tails_any_mode(&mut self) -> bool {
+        let mut upgraded_coords: Vec<CellCoord> = Vec::new();
         for (&coord, rec) in &mut self.bound_formulas {
-            if upgrade_anchored_ast_pending_tails(&self.wb, coord.sheet, &mut rec.anchored_ast) {
-                any_changed = true;
+            let anchored_ref = rec.ensure_anchored_ast(&self.wb, &self.calc);
+            #[cfg(feature = "collab")]
+            let upgraded =
+                upgrade_anchored_ast_pending_tails(&self.wb, None, coord.sheet, anchored_ref);
+            #[cfg(not(feature = "collab"))]
+            let upgraded =
+                upgrade_anchored_ast_pending_tails(&self.wb, coord.sheet, anchored_ref);
+            if upgraded {
+                rec.collab_src = None;
+                upgraded_coords.push(coord);
             }
         }
-        any_changed
+        for coord in &upgraded_coords {
+            let Some((anchored_ast, is_legacy_implicit)) = self
+                .bound_formulas
+                .get(coord)
+                .and_then(|r| r.anchored_ast.clone().map(|a| (a, r.is_legacy_implicit)))
+            else {
+                continue;
+            };
+            #[cfg(feature = "collab")]
+            let projected_a1 = project_anchored_ast(&self.wb, None, coord.sheet, &anchored_ast);
+            #[cfg(not(feature = "collab"))]
+            let projected_a1 = project_anchored_ast(&self.wb, coord.sheet, &anchored_ast);
+            let tuple = (coord.sheet, coord.row, coord.col);
+            if let Ok(new_fid) = self.calc.parse_and_bind(&self.wb, tuple, &projected_a1) {
+                self.calc
+                    .set_legacy_implicit_intersection(new_fid, is_legacy_implicit);
+                if let Some(store) = self.wb.sheet_mut(coord.sheet) {
+                    store.set_formula(coord.row, coord.col, Some(new_fid));
+                }
+                if let Some(rec) = self.bound_formulas.get_mut(coord) {
+                    rec.fid = new_fid;
+                    rec.installed_a1 = Some(projected_a1);
+                }
+            }
+        }
+        !upgraded_coords.is_empty()
+    }
+
+    #[cfg(not(feature = "collab"))]
+    fn upgrade_bound_formulas_pending_tails(&mut self) -> bool {
+        self.upgrade_bound_formulas_pending_tails_any_mode()
     }
 
     /// Re-projects every live formula's un-shrunk `StableId`-anchored [`ExprAst`] onto the current
-    /// `self.wb` (and purely from converged `self.collab` CRDT state when `collab` is enabled) and
-    /// re-binds into `self.calc` so row/col insertions, range shrinking on deletions, and range
+    /// `self.wb` (and purely from converged `self.collab` CRDT state when `collab` is bootstrapped)
+    /// and re-binds into `self.calc` so row/col insertions, range shrinking on deletions, and range
     /// restorations on `undo()`/`redo()` remain 100% deterministic across all peers.
     fn reproject_all_live_formulas(&mut self) {
+        for rec in self.bound_formulas.values_mut() {
+            let _ = rec.ensure_anchored_ast(&self.wb, &self.calc);
+        }
         let coords: Vec<CellCoord> = self.bound_formulas.keys().copied().collect();
         #[cfg(feature = "collab")]
-        let mut proj_ctx = CollabProjectionCtx::new(&self.wb, Some(&self.collab));
+        let mut proj_ctx = CollabProjectionCtx::new(
+            &self.wb,
+            self.collab_bootstrapped.then_some(&self.collab),
+        );
         for coord in coords {
-            let Some(anchored_ast) = self
+            let Some((anchored_ast, is_legacy_implicit)) = self
                 .bound_formulas
                 .get(&coord)
-                .map(|r| r.anchored_ast.clone())
+                .and_then(|r| r.anchored_ast.clone().map(|a| (a, r.is_legacy_implicit)))
             else {
                 continue;
             };
@@ -3731,9 +5205,11 @@ impl WorkbookEngine {
             let projected_a1 = project_anchored_ast(&self.wb, coord.sheet, &anchored_ast);
             let tuple = (coord.sheet, coord.row, coord.col);
             if let Ok(new_fid) = self.calc.parse_and_bind(&self.wb, tuple, &projected_a1) {
+                self.calc
+                    .set_legacy_implicit_intersection(new_fid, is_legacy_implicit);
                 if let Some(rec) = self.bound_formulas.get_mut(&coord) {
                     rec.fid = new_fid;
-                    rec.installed_a1 = projected_a1;
+                    rec.installed_a1 = Some(projected_a1);
                 }
             }
         }
@@ -3762,11 +5238,14 @@ impl WorkbookEngine {
         if self.bound_formulas.is_empty() && self.verbatim_formulas.is_empty() {
             #[cfg(feature = "collab")]
             {
-                if self.attached_epoch != self.collab.projection_epoch()
-                    || !self.formula_axes_unchanged()
+                if self.collab_bootstrapped
+                    && (self.attached_epoch != self.collab.projection_epoch()
+                        || !self.formula_axes_unchanged())
                 {
                     sync_wb_axis_watermarks_with_collab(&mut self.wb, &self.collab);
                     self.attached_epoch = self.collab.projection_epoch();
+                    self.formula_axis_stamps = Self::capture_formula_axis_stamps(&self.wb);
+                } else if !self.collab_bootstrapped && !self.formula_axes_unchanged() {
                     self.formula_axis_stamps = Self::capture_formula_axis_stamps(&self.wb);
                 }
             }
@@ -3777,7 +5256,8 @@ impl WorkbookEngine {
         }
 
         #[cfg(feature = "collab")]
-        let mut rematerialized = self.attached_epoch != self.collab.projection_epoch();
+        let mut rematerialized =
+            self.collab_bootstrapped && self.attached_epoch != self.collab.projection_epoch();
         #[cfg(not(feature = "collab"))]
         let mut rematerialized = false;
         // Writing a formula cell detaches its handle even when the workbook was patched in place.
@@ -3804,6 +5284,11 @@ impl WorkbookEngine {
             self.invalidate_rules_for_recalc(dirty_seeds, &report.changed_cells);
             self.reapply_all_active_local_filter_views();
             return;
+        }
+
+        #[cfg(feature = "collab")]
+        if !self.collab_bootstrapped {
+            let _ = self.upgrade_bound_formulas_pending_tails_any_mode();
         }
 
         let mut orphaned = Vec::new();
@@ -3844,7 +5329,9 @@ impl WorkbookEngine {
 
         if rematerialized {
             #[cfg(feature = "collab")]
-            sync_wb_axis_watermarks_with_collab(&mut self.wb, &self.collab);
+            if self.collab_bootstrapped {
+                sync_wb_axis_watermarks_with_collab(&mut self.wb, &self.collab);
+            }
             self.ensure_min_grid();
             #[cfg(not(feature = "collab"))]
             let _ = self.upgrade_bound_formulas_pending_tails();
@@ -3862,7 +5349,7 @@ impl WorkbookEngine {
             let _ = self.calc.recalculate_all(&mut self.wb);
             self.rule_cache.clear();
             #[cfg(feature = "collab")]
-            {
+            if self.collab_bootstrapped {
                 self.attached_epoch = self.collab.projection_epoch();
                 self.attached_rule_epoch = self.collab.incremental_rule_epoch();
             }
@@ -4080,13 +5567,15 @@ impl WorkbookEngine {
             let Some(source) = self.collab.cell_formula(coord) else {
                 continue;
             };
-            let (unwrapped_src, _, _) =
-                rspreadsheet_model::formula_refs::decode_crdt_array_formula_meta(source);
+            let (unwrapped_src, _, _, _) = decode_crdt_formula_envelope(source);
             let is_cse_array = self.collab.cell_is_cse_array(coord);
             let known = self
                 .bound_formulas
-                .get(&coord)
-                .is_some_and(|rec| rec.collab_src == source && rec.is_cse_array == is_cse_array);
+                .get_mut(&coord)
+                .is_some_and(|rec| {
+                    rec.ensure_collab_src(&self.wb, &self.calc) == source
+                        && rec.is_cse_array == is_cse_array
+                });
             if known || !is_encoded_crdt_formula(unwrapped_src) {
                 continue;
             }
@@ -4110,12 +5599,11 @@ impl WorkbookEngine {
                     self.retire_formula_if_present(coord);
                 }
                 Some(collab_owned) => {
-                    let (decoded_src, meta_is_da, meta_array_ref) =
-                        rspreadsheet_model::formula_refs::decode_crdt_array_formula_meta(
-                            &collab_owned,
-                        );
-                    let unchanged_bound = self.bound_formulas.get(&coord).is_some_and(|rec| {
-                        rec.collab_src == collab_owned && rec.is_cse_array == collab_is_cse
+                    let (decoded_src, meta_is_da, meta_array_ref, meta_is_legacy_implicit) =
+                        decode_crdt_formula_envelope(&collab_owned);
+                    let unchanged_bound = self.bound_formulas.get_mut(&coord).is_some_and(|rec| {
+                        rec.ensure_collab_src(&self.wb, &self.calc) == collab_owned
+                            && rec.is_cse_array == collab_is_cse
                     });
                     let unchanged_verbatim =
                         self.verbatim_formulas.get(&coord).is_some_and(|vrec| {
@@ -4132,14 +5620,19 @@ impl WorkbookEngine {
                                 if let Ok(fid) =
                                     self.calc.parse_and_bind(&self.wb, tuple, &projected_a1)
                                 {
+                                    self.calc.set_legacy_implicit_intersection(
+                                        fid,
+                                        meta_is_legacy_implicit,
+                                    );
                                     self.bound_formulas.insert(
                                         coord,
                                         BoundFormulaRecord {
                                             fid,
-                                            collab_src: collab_owned,
-                                            anchored_ast,
-                                            installed_a1: projected_a1,
+                                            collab_src: Some(collab_owned),
+                                            anchored_ast: Some(anchored_ast),
+                                            installed_a1: Some(projected_a1),
                                             is_cse_array: collab_is_cse,
+                                            is_legacy_implicit: meta_is_legacy_implicit,
                                             loaded_is_dynamic_array: meta_is_da,
                                             loaded_array_ref: meta_array_ref,
                                         },
@@ -4156,8 +5649,13 @@ impl WorkbookEngine {
                                 &effective_src,
                                 false,
                             ) {
-                                rec.collab_src = collab_owned;
+                                self.calc.set_legacy_implicit_intersection(
+                                    rec.fid,
+                                    meta_is_legacy_implicit,
+                                );
+                                rec.collab_src = Some(collab_owned);
                                 rec.is_cse_array = collab_is_cse;
+                                rec.is_legacy_implicit = meta_is_legacy_implicit;
                                 rec.loaded_is_dynamic_array = meta_is_da;
                                 rec.loaded_array_ref = meta_array_ref;
                                 self.bound_formulas.insert(coord, rec);
@@ -4503,8 +6001,536 @@ impl WorkbookEngine {
     }
 
     #[cfg(feature = "collab")]
+    fn capture_cell_content_for_local_undo(&self, coord: CellCoord) -> SavedCellContent {
+        let cur_val = self
+            .wb
+            .sheet(coord.sheet)
+            .map_or(CellValue::Empty, |s| s.get_value(coord.row, coord.col));
+        if let Some(rec) = self.bound_formulas.get(&coord) {
+            let formula_a1 =
+                Self::canonical_formula_from_calc(&self.calc, &self.wb, coord.sheet, rec.fid)
+                    .or_else(|| rec.installed_a1.clone())
+                    .unwrap_or_default();
+            return SavedCellContent::BoundFormula {
+                formula_a1,
+                cached_value: cur_val,
+                is_cse_array: rec.is_cse_array,
+                is_legacy_implicit: rec.is_legacy_implicit,
+                loaded_is_dynamic_array: rec.loaded_is_dynamic_array,
+                loaded_array_ref: rec.loaded_array_ref,
+            };
+        }
+        if let Some(vrec) = self.verbatim_formulas.get(&coord) {
+            return SavedCellContent::VerbatimFormula {
+                display_formula: vrec.display_formula.clone(),
+                cached_value: cur_val,
+                is_dynamic_array: vrec.is_dynamic_array,
+                is_cse_array: vrec.is_cse_array,
+                array_ref: vrec.array_ref,
+                unshifted: vrec.unshifted,
+            };
+        }
+        let is_ghost = self
+            .calc
+            .is_spill_ghost((coord.sheet, coord.row, coord.col))
+            .is_some()
+            || self.pending_loaded_spill_ghosts.contains(&coord);
+        SavedCellContent::Plain(if is_ghost { CellValue::Empty } else { cur_val })
+    }
+
+    #[cfg(feature = "collab")]
+    fn record_local_undo_cell_content_if_unbootstrapped(&mut self, coord: CellCoord) {
+        if self.collab_bootstrapped || !self.local_undo.needs_capture_cell_content(coord) {
+            return;
+        }
+        let prev = self.capture_cell_content_for_local_undo(coord);
+        self.local_undo
+            .record_entry(LocalUndoEntry::CellContent { coord, prev });
+    }
+
+    #[cfg(feature = "collab")]
+    fn record_local_undo_cell_style_if_unbootstrapped(&mut self, coord: CellCoord) {
+        if self.collab_bootstrapped {
+            return;
+        }
+        let prev_style = self
+            .wb
+            .sheet(coord.sheet)
+            .map_or(StyleId::DEFAULT, |s| s.get_style(coord.row, coord.col));
+        self.local_undo
+            .record_entry(LocalUndoEntry::CellStyle { coord, prev_style });
+    }
+
+    #[cfg(feature = "collab")]
+    pub(crate) fn apply_edit_local_unbootstrapped(
+        &mut self,
+        edit: ui::SheetEdit,
+    ) -> Result<(), WasmEngineError> {
+        let sheet_id = match &edit {
+            ui::SheetEdit::Style(at, _) => {
+                self.record_local_undo_cell_style_if_unbootstrapped(*at);
+                at.sheet
+            }
+            ui::SheetEdit::Comment(at, _) => {
+                let prev_comment = self
+                    .wb
+                    .sheet(at.sheet)
+                    .and_then(|s| s.get_comment(at.row, at.col).cloned());
+                self.local_undo.record_entry(LocalUndoEntry::CellComment {
+                    coord: *at,
+                    prev_comment,
+                });
+                at.sheet
+            }
+            ui::SheetEdit::Hyperlink(at, _) => {
+                let prev_link = self
+                    .wb
+                    .sheet(at.sheet)
+                    .and_then(|s| s.get_hyperlink(at.row, at.col).cloned());
+                self.local_undo.record_entry(LocalUndoEntry::CellHyperlink {
+                    coord: *at,
+                    prev_link,
+                });
+                at.sheet
+            }
+            ui::SheetEdit::Row(s, row, _) => {
+                if let Some(store) = self.wb.sheet(*s) {
+                    self.local_undo.record_entry(LocalUndoEntry::RowMetric {
+                        sheet: *s,
+                        row: *row,
+                        prev_metric: store.rows.metric_of(*row),
+                    });
+                }
+                *s
+            }
+            ui::SheetEdit::Col(s, col, _) => {
+                if let Some(store) = self.wb.sheet(*s) {
+                    self.local_undo.record_entry(LocalUndoEntry::ColMetric {
+                        sheet: *s,
+                        col: *col,
+                        prev_metric: store.cols.metric_of(*col),
+                    });
+                }
+                *s
+            }
+            ui::SheetEdit::Freeze(s, ..) => {
+                // Freeze panes is a shared view setting (never enters Undo history, matching Excel &
+                // `CollabReplica`), but we record its load-time baseline so turning on LAN syncs it!
+                if let Some(store) = self.wb.sheet(*s) {
+                    self.local_undo.record_baseline_freeze(
+                        *s,
+                        store.frozen_rows,
+                        store.frozen_cols,
+                    );
+                }
+                *s
+            }
+            ui::SheetEdit::AutoFilter(s, _) => {
+                if let Some(store) = self.wb.sheet(*s) {
+                    self.local_undo.record_entry(LocalUndoEntry::AutoFilter {
+                        sheet: *s,
+                        prev_filter: store.auto_filter.clone(),
+                    });
+                }
+                *s
+            }
+            ui::SheetEdit::Merge(s, _) | ui::SheetEdit::Unmerge(s, _) => {
+                if let Some(store) = self.wb.sheet(*s) {
+                    self.local_undo.record_entry(LocalUndoEntry::SheetMerges {
+                        sheet: *s,
+                        prev_merges: store.merges.clone(),
+                    });
+                }
+                *s
+            }
+            ui::SheetEdit::ConditionalFormat(s, id, _) => {
+                if let Some(store) = self.wb.sheet(*s) {
+                    let prev_rule = store
+                        .conditional_formats
+                        .iter()
+                        .enumerate()
+                        .find(|(_, r)| r.id == *id)
+                        .map(|(idx, r)| (idx, r.clone()));
+                    self.local_undo
+                        .record_entry(LocalUndoEntry::ConditionalFormat {
+                            sheet: *s,
+                            id: *id,
+                            prev_rule,
+                        });
+                }
+                *s
+            }
+            ui::SheetEdit::Validation(s, id, _) => {
+                if let Some(store) = self.wb.sheet(*s) {
+                    let prev_rule = store
+                        .data_validations
+                        .iter()
+                        .enumerate()
+                        .find(|(_, r)| r.id == *id)
+                        .map(|(idx, r)| (idx, r.clone()));
+                    self.local_undo
+                        .record_entry(LocalUndoEntry::DataValidation {
+                            sheet: *s,
+                            id: *id,
+                            prev_rule,
+                        });
+                }
+                *s
+            }
+            ui::SheetEdit::Name(scope, name, defined) => {
+                let lower_name = name.to_lowercase();
+                let prev_defined = self
+                    .wb
+                    .defined_names
+                    .iter()
+                    .enumerate()
+                    .find(|(_, n)| n.scope == *scope && n.name.to_lowercase() == lower_name)
+                    .map(|(idx, n)| (idx, n.clone()));
+                self.local_undo.record_entry(LocalUndoEntry::DefinedName {
+                    scope: *scope,
+                    lower_name: lower_name.clone(),
+                    prev_defined,
+                });
+                self.wb
+                    .defined_names
+                    .retain(|n| n.scope != *scope || n.name.to_lowercase() != lower_name);
+                self.wb.defined_names.extend(defined.clone());
+                match scope {
+                    Some(sid) => self.rule_cache.invalidate_sheet(*sid),
+                    None => self.rule_cache.clear(),
+                }
+                return Ok(());
+            }
+        };
+
+        let style_id = match &edit {
+            ui::SheetEdit::Style(_, style) => self.wb.styles.intern(style.clone()),
+            _ => StyleId::DEFAULT,
+        };
+        let Some(store) = self.wb.sheet_mut(sheet_id) else {
+            return Ok(());
+        };
+        match edit {
+            ui::SheetEdit::Style(at, _) => store.set_style(at.row, at.col, style_id),
+            ui::SheetEdit::Row(_, row, metric) => {
+                store.rows.set_metric(row, metric);
+            }
+            ui::SheetEdit::Col(_, col, metric) => {
+                store.cols.set_metric(col, metric);
+            }
+            ui::SheetEdit::Freeze(_, rows, cols) => {
+                store.frozen_rows = rows;
+                store.frozen_cols = cols;
+            }
+            ui::SheetEdit::AutoFilter(_, filter) => store.auto_filter = filter,
+            ui::SheetEdit::Comment(at, comment) => store.set_comment(at.row, at.col, comment),
+            ui::SheetEdit::Hyperlink(at, link) => store.set_hyperlink(at.row, at.col, link),
+            ui::SheetEdit::ConditionalFormat(_, id, rule) => {
+                store.conditional_formats.retain(|r| r.id != id);
+                store.conditional_formats.extend(rule);
+            }
+            ui::SheetEdit::Validation(_, id, rule) => {
+                store.data_validations.retain(|r| r.id != id);
+                store.data_validations.extend(rule);
+            }
+            ui::SheetEdit::Name(..) => {}
+            ui::SheetEdit::Merge(_, region) => {
+                let _ = store.add_merge(region);
+            }
+            ui::SheetEdit::Unmerge(_, m) => {
+                let range = StableRange::new(m.top_row, m.left_col, m.bottom_row, m.right_col);
+                if let Some(rect) = resolve_stable_range(&range, &store.rows, &store.cols) {
+                    store.unmerge_intersecting(rect);
+                }
+            }
+        }
+        self.rule_cache.invalidate_sheet(sheet_id);
+        Ok(())
+    }
+
+    #[cfg(feature = "collab")]
+    fn apply_local_undo_tx(&mut self, tx: LocalUndoTx) -> LocalUndoTx {
+        let mut inverse_entries = Vec::with_capacity(tx.entries.len());
+        let mut dirty_seeds: Vec<(SheetId, RowId, ColId)> = Vec::new();
+        let mut touched_sheets: HashSet<SheetId> = HashSet::new();
+        let mut clear_all_rules = false;
+
+        for entry in tx.entries.into_iter().rev() {
+            match entry {
+                LocalUndoEntry::CellContent { coord, prev } => {
+                    self.recent_flash_seeds.remove(coord);
+                    let cur = self.capture_cell_content_for_local_undo(coord);
+                    inverse_entries.push(LocalUndoEntry::CellContent { coord, prev: cur });
+                    self.retire_formula_if_present(coord);
+                    match prev {
+                        SavedCellContent::Plain(val) => {
+                            if let Some(store) = self.wb.sheet_mut(coord.sheet) {
+                                let st_id = store.get_style(coord.row, coord.col);
+                                store.set_cell(coord.row, coord.col, val, None, st_id);
+                            }
+                        }
+                        SavedCellContent::BoundFormula {
+                            formula_a1,
+                            cached_value,
+                            is_cse_array,
+                            is_legacy_implicit,
+                            loaded_is_dynamic_array,
+                            loaded_array_ref,
+                        } => {
+                            if let Ok(mut rec) =
+                                self.bind_formula_with_locale_fallback(coord, &formula_a1, true)
+                            {
+                                rec.is_cse_array = is_cse_array;
+                                rec.is_legacy_implicit = is_legacy_implicit;
+                                rec.loaded_is_dynamic_array = loaded_is_dynamic_array;
+                                rec.loaded_array_ref = loaded_array_ref;
+                                let fid = rec.fid;
+                                self.calc
+                                    .set_legacy_implicit_intersection(fid, is_legacy_implicit);
+                                let keep_cached = !cached_value.is_empty()
+                                    && self.calc.ast_of(fid).is_some_and(|ast| {
+                                        self.calc.ast_has_uncached_or_unparseable_dep(
+                                            &self.wb,
+                                            coord.sheet,
+                                            ast,
+                                        )
+                                    });
+                                self.bound_formulas.insert(coord, rec);
+                                if let Some(store) = self.wb.sheet_mut(coord.sheet) {
+                                    store.set_formula(coord.row, coord.col, Some(fid));
+                                    store.set_value(
+                                        coord.row,
+                                        coord.col,
+                                        if keep_cached {
+                                            cached_value
+                                        } else {
+                                            CellValue::Empty
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                        SavedCellContent::VerbatimFormula {
+                            display_formula,
+                            cached_value,
+                            is_dynamic_array,
+                            is_cse_array,
+                            array_ref,
+                            unshifted,
+                        } => {
+                            let fid = self.register_verbatim_formula(
+                                coord,
+                                display_formula,
+                                is_dynamic_array,
+                                is_cse_array,
+                                array_ref,
+                                unshifted,
+                            );
+                            if let Some(store) = self.wb.sheet_mut(coord.sheet) {
+                                let st_id = store.get_style(coord.row, coord.col);
+                                store.set_cell(coord.row, coord.col, cached_value, fid, st_id);
+                            }
+                        }
+                    }
+                    dirty_seeds.push((coord.sheet, coord.row, coord.col));
+                    touched_sheets.insert(coord.sheet);
+                }
+                LocalUndoEntry::CellStyle { coord, prev_style } => {
+                    if let Some(store) = self.wb.sheet_mut(coord.sheet) {
+                        let cur_style = store.get_style(coord.row, coord.col);
+                        inverse_entries.push(LocalUndoEntry::CellStyle {
+                            coord,
+                            prev_style: cur_style,
+                        });
+                        store.set_style(coord.row, coord.col, prev_style);
+                        touched_sheets.insert(coord.sheet);
+                    }
+                }
+                LocalUndoEntry::CellComment {
+                    coord,
+                    prev_comment,
+                } => {
+                    if let Some(store) = self.wb.sheet_mut(coord.sheet) {
+                        let cur = store.get_comment(coord.row, coord.col).cloned();
+                        inverse_entries.push(LocalUndoEntry::CellComment {
+                            coord,
+                            prev_comment: cur,
+                        });
+                        store.set_comment(coord.row, coord.col, prev_comment);
+                        touched_sheets.insert(coord.sheet);
+                    }
+                }
+                LocalUndoEntry::CellHyperlink { coord, prev_link } => {
+                    if let Some(store) = self.wb.sheet_mut(coord.sheet) {
+                        let cur = store.get_hyperlink(coord.row, coord.col).cloned();
+                        inverse_entries.push(LocalUndoEntry::CellHyperlink {
+                            coord,
+                            prev_link: cur,
+                        });
+                        store.set_hyperlink(coord.row, coord.col, prev_link);
+                        touched_sheets.insert(coord.sheet);
+                    }
+                }
+                LocalUndoEntry::RowMetric {
+                    sheet,
+                    row,
+                    prev_metric,
+                } => {
+                    if let Some(store) = self.wb.sheet_mut(sheet) {
+                        let cur = store.rows.metric_of(row);
+                        inverse_entries.push(LocalUndoEntry::RowMetric {
+                            sheet,
+                            row,
+                            prev_metric: cur,
+                        });
+                        store.rows.set_metric(row, prev_metric);
+                        touched_sheets.insert(sheet);
+                    }
+                }
+                LocalUndoEntry::ColMetric {
+                    sheet,
+                    col,
+                    prev_metric,
+                } => {
+                    if let Some(store) = self.wb.sheet_mut(sheet) {
+                        let cur = store.cols.metric_of(col);
+                        inverse_entries.push(LocalUndoEntry::ColMetric {
+                            sheet,
+                            col,
+                            prev_metric: cur,
+                        });
+                        store.cols.set_metric(col, prev_metric);
+                        touched_sheets.insert(sheet);
+                    }
+                }
+                LocalUndoEntry::AutoFilter { sheet, prev_filter } => {
+                    if let Some(store) = self.wb.sheet_mut(sheet) {
+                        let cur = std::mem::replace(&mut store.auto_filter, prev_filter);
+                        inverse_entries.push(LocalUndoEntry::AutoFilter {
+                            sheet,
+                            prev_filter: cur,
+                        });
+                        touched_sheets.insert(sheet);
+                    }
+                }
+                LocalUndoEntry::SheetMerges { sheet, prev_merges } => {
+                    if let Some(store) = self.wb.sheet_mut(sheet) {
+                        let cur = store.merges.clone();
+                        inverse_entries.push(LocalUndoEntry::SheetMerges {
+                            sheet,
+                            prev_merges: cur,
+                        });
+                        store.merges.clear();
+                        for m in prev_merges {
+                            let _ = store.add_merge(m);
+                        }
+                        touched_sheets.insert(sheet);
+                    }
+                }
+                LocalUndoEntry::ConditionalFormat {
+                    sheet,
+                    id,
+                    prev_rule,
+                } => {
+                    if let Some(store) = self.wb.sheet_mut(sheet) {
+                        let cur = store
+                            .conditional_formats
+                            .iter()
+                            .enumerate()
+                            .find(|(_, r)| r.id == id)
+                            .map(|(idx, r)| (idx, r.clone()));
+                        inverse_entries.push(LocalUndoEntry::ConditionalFormat {
+                            sheet,
+                            id,
+                            prev_rule: cur,
+                        });
+                        store.conditional_formats.retain(|r| r.id != id);
+                        if let Some((idx, rule)) = prev_rule {
+                            let pos = idx.min(store.conditional_formats.len());
+                            store.conditional_formats.insert(pos, rule);
+                        }
+                        touched_sheets.insert(sheet);
+                    }
+                }
+                LocalUndoEntry::DataValidation {
+                    sheet,
+                    id,
+                    prev_rule,
+                } => {
+                    if let Some(store) = self.wb.sheet_mut(sheet) {
+                        let cur = store
+                            .data_validations
+                            .iter()
+                            .enumerate()
+                            .find(|(_, r)| r.id == id)
+                            .map(|(idx, r)| (idx, r.clone()));
+                        inverse_entries.push(LocalUndoEntry::DataValidation {
+                            sheet,
+                            id,
+                            prev_rule: cur,
+                        });
+                        store.data_validations.retain(|r| r.id != id);
+                        if let Some((idx, rule)) = prev_rule {
+                            let pos = idx.min(store.data_validations.len());
+                            store.data_validations.insert(pos, rule);
+                        }
+                        touched_sheets.insert(sheet);
+                    }
+                }
+                LocalUndoEntry::DefinedName {
+                    scope,
+                    lower_name,
+                    prev_defined,
+                } => {
+                    let cur = self
+                        .wb
+                        .defined_names
+                        .iter()
+                        .enumerate()
+                        .find(|(_, n)| n.scope == scope && n.name.to_lowercase() == lower_name)
+                        .map(|(idx, n)| (idx, n.clone()));
+                    inverse_entries.push(LocalUndoEntry::DefinedName {
+                        scope,
+                        lower_name: lower_name.clone(),
+                        prev_defined: cur,
+                    });
+                    self.wb
+                        .defined_names
+                        .retain(|n| n.scope != scope || n.name.to_lowercase() != lower_name);
+                    if let Some((idx, dn)) = prev_defined {
+                        let pos = idx.min(self.wb.defined_names.len());
+                        self.wb.defined_names.insert(pos, dn);
+                    }
+                    self.reproject_all_live_formulas();
+                    let _ = self.calc.recalculate_all(&mut self.wb);
+                    clear_all_rules = true;
+                }
+            }
+        }
+
+        // Reverse `inverse_entries` so when `apply_local_undo_tx` iterates `.rev()` on redo,
+        // mutations execute in their original forward order.
+        inverse_entries.reverse();
+
+        if !dirty_seeds.is_empty() {
+            self.resync_formulas_and_recalc(&dirty_seeds);
+        }
+        if clear_all_rules {
+            self.rule_cache.clear();
+        } else if !touched_sheets.is_empty() {
+            self.rule_cache.invalidate_sheets(touched_sheets);
+        }
+        self.ensure_min_grid();
+        self.ensure_spatials_synced();
+
+        LocalUndoTx {
+            entries: inverse_entries,
+        }
+    }
+
+    #[cfg(feature = "collab")]
     fn reconcile_formulas_if_rematerialized(&mut self) {
-        if self.attached_epoch == self.collab.projection_epoch() {
+        if !self.collab_bootstrapped || self.attached_epoch == self.collab.projection_epoch() {
             return;
         }
         self.reconcile_formulas_from_collab(&[]);
@@ -4516,11 +6542,13 @@ impl WorkbookEngine {
         for (&coord, rec) in &self.bound_formulas {
             let live = self
                 .canonical_formula_for_sheet(coord.sheet, rec.fid)
-                .unwrap_or_else(|| rec.installed_a1.clone());
+                .or_else(|| rec.installed_a1.clone())
+                .unwrap_or_default();
             formulas.push((
                 coord,
                 live,
                 rec.is_cse_array,
+                rec.is_legacy_implicit,
                 rec.loaded_is_dynamic_array,
                 rec.loaded_array_ref,
             ));
@@ -4605,26 +6633,31 @@ impl WorkbookEngine {
         self.bound_formulas.clear();
         self.verbatim_formulas.clear();
         self.verbatim_fid_to_coord.clear();
-        for (coord, src, is_cse_array, loaded_is_dynamic_array, loaded_array_ref) in snap.formulas {
+        for (
+            coord,
+            src,
+            is_cse_array,
+            is_legacy_implicit,
+            loaded_is_dynamic_array,
+            loaded_array_ref,
+        ) in snap.formulas
+        {
             let tuple = (coord.sheet, coord.row, coord.col);
             if let Ok(fid) = self.calc.parse_and_bind(&self.wb, tuple, &src) {
+                self.calc
+                    .set_legacy_implicit_intersection(fid, is_legacy_implicit);
                 if let Some(store) = self.wb.sheet_mut(coord.sheet) {
                     store.set_formula(coord.row, coord.col, Some(fid));
                 }
-                let anchored_ast = self
-                    .calc
-                    .ast_of(fid)
-                    .map(|ast| detach_ast_strings(&self.wb, ast))
-                    .unwrap_or(ExprAst::OmittedArg);
-                let collab_src = encode_anchored_formula(&self.wb, &anchored_ast);
                 self.bound_formulas.insert(
                     coord,
                     BoundFormulaRecord {
                         fid,
-                        collab_src,
-                        anchored_ast,
-                        installed_a1: src,
+                        collab_src: None,
+                        anchored_ast: None,
+                        installed_a1: Some(src),
                         is_cse_array,
+                        is_legacy_implicit,
                         loaded_is_dynamic_array,
                         loaded_array_ref,
                     },
@@ -4651,6 +6684,18 @@ impl WorkbookEngine {
 }
 
 enum LoadSessionKind {
+    Accumulating {
+        buf: Vec<u8>,
+        expected_bytes: u64,
+        recalculate: bool,
+    },
+    RswbStreaming {
+        decoder: Option<Box<RswbStreamDecoder>>,
+        received_bytes: u64,
+        expected_bytes: u64,
+        recalculate: bool,
+        chunks_finished: bool,
+    },
     Xlsx {
         loader: Option<Box<XlsxStreamLoader>>,
         recalculate: bool,
@@ -4665,9 +6710,9 @@ enum LoadSessionKind {
     },
 }
 
-/// Incremental, resumable `.xlsx`/`.csv` load session exported to WebAssembly so browser and
-/// Desktop UI threads can step parsing in ~16–24 ms slices, report exact byte progress, and
-/// remain 100% interactive without freezing or duplicating WASM linear memory.
+/// Incremental, resumable `.xlsx`/`.csv`/`RSWB` load session exported to WebAssembly so browser
+/// and Desktop UI threads can stream input in bounded chunks (`0` `160 MiB` double-buffering!),
+/// step parsing in ~16–24 ms slices, report exact byte progress, and remain 100% interactive.
 #[wasm_bindgen]
 pub struct WorkbookLoadSession {
     kind: LoadSessionKind,
@@ -4678,6 +6723,30 @@ impl WorkbookLoadSession {
     /// Validates headers and initializes an incremental load session for `bytes`.
     pub fn start(bytes: &[u8], recalculate: bool) -> Result<WorkbookLoadSession, JsValue> {
         Self::start_native(bytes, recalculate).map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    /// Pre-allocates a single contiguous WASM buffer of `expected_bytes` so callers can stream
+    /// `2–4 MiB` slices via [`Self::push_chunk`] + [`Self::finish_chunks`] without ever holding
+    /// two full-file copies simultaneously in WASM32 linear memory.
+    pub fn begin_chunked(
+        expected_bytes: u32,
+        recalculate: bool,
+    ) -> Result<WorkbookLoadSession, JsValue> {
+        Self::begin_chunked_native(expected_bytes as usize, recalculate)
+            .map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    /// Appends a slice (`<= MAX_WASM_INPUT_BYTES` total) into a chunked load session.
+    pub fn push_chunk(&mut self, chunk: &[u8]) -> Result<(), JsValue> {
+        self.push_chunk_native(chunk)
+            .map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    /// Finalizes chunk ingestion without cloning the accumulated buffer and transitions the
+    /// session into `RSWB`, `.xlsx`, or `.csv` decoding.
+    pub fn finish_chunks(&mut self) -> Result<(), JsValue> {
+        self.finish_chunks_native()
+            .map_err(|err| JsValue::from_str(&err.to_string()))
     }
 
     /// Processes up to `max_items` shared strings or worksheet rows, returning `true` when ready
@@ -4724,49 +6793,295 @@ impl WorkbookLoadSession {
 }
 
 impl WorkbookLoadSession {
-    /// Pure-Rust native equivalent of [`Self::start`].
-    pub fn start_native(bytes: &[u8], recalculate: bool) -> Result<Self, WasmEngineError> {
+    /// Pure-Rust native equivalent of [`Self::begin_chunked`].
+    ///
+    /// Allocates `0` bytes upfront: `RSWB\x01` payloads stream directly through
+    /// [`RswbStreamDecoder`] on each [`Self::push_chunk_native`] call without ever holding a
+    /// full-file `Vec<u8>` in WASM32 linear memory, while `.xlsx`/`.csv` payloads reserve their
+    /// buffer only after magic-byte classification on the first chunk.
+    pub fn begin_chunked_native(
+        expected_bytes: usize,
+        recalculate: bool,
+    ) -> Result<Self, WasmEngineError> {
+        if expected_bytes == 0 {
+            return Err(WasmEngineError::EmptyInput);
+        }
+        if expected_bytes > MAX_RSWB_INPUT_BYTES {
+            return Err(WasmEngineError::InputTooLarge {
+                size: expected_bytes,
+                max: MAX_RSWB_INPUT_BYTES,
+            });
+        }
+        Ok(Self {
+            kind: LoadSessionKind::Accumulating {
+                buf: Vec::new(),
+                expected_bytes: (expected_bytes as u64).max(1),
+                recalculate,
+            },
+        })
+    }
+
+    /// Pure-Rust native equivalent of [`Self::push_chunk`].
+    pub fn push_chunk_native(&mut self, chunk: &[u8]) -> Result<(), WasmEngineError> {
+        match &mut self.kind {
+            LoadSessionKind::RswbStreaming {
+                decoder,
+                received_bytes,
+                chunks_finished,
+                ..
+            } => {
+                if *chunks_finished || decoder.is_none() {
+                    return Err(WasmEngineError::Io(
+                        "WorkbookLoadSession is not in chunk-accumulation state".to_string(),
+                    ));
+                }
+                if chunk.is_empty() {
+                    return Ok(());
+                }
+                let next_len = received_bytes.saturating_add(chunk.len() as u64);
+                if next_len > MAX_RSWB_INPUT_BYTES as u64 {
+                    return Err(WasmEngineError::InputTooLarge {
+                        size: usize::try_from(next_len).unwrap_or(usize::MAX),
+                        max: MAX_RSWB_INPUT_BYTES,
+                    });
+                }
+                if let Some(dec) = decoder.as_mut() {
+                    dec.push_chunk(chunk)?;
+                }
+                *received_bytes = next_len;
+                Ok(())
+            }
+            LoadSessionKind::Accumulating {
+                buf,
+                expected_bytes,
+                recalculate,
+            } => {
+                if chunk.is_empty() {
+                    return Ok(());
+                }
+                // Determine whether the accumulated header starts with `RSWB\x01`.
+                let mut head = [0u8; 5];
+                let have = buf.len().min(5);
+                head[..have].copy_from_slice(&buf[..have]);
+                let need = 5 - have;
+                let from_chunk = chunk.len().min(need);
+                head[have..have + from_chunk].copy_from_slice(&chunk[..from_chunk]);
+                let known_len = have + from_chunk;
+                let is_rswb = known_len == 5 && head == RSWB_MAGIC;
+                let could_still_be_rswb =
+                    known_len < 5 && head[..known_len] == RSWB_MAGIC[..known_len];
+
+                if is_rswb {
+                    let next_len = (buf.len() as u64).saturating_add(chunk.len() as u64);
+                    if next_len > MAX_RSWB_INPUT_BYTES as u64 {
+                        return Err(WasmEngineError::InputTooLarge {
+                            size: usize::try_from(next_len).unwrap_or(usize::MAX),
+                            max: MAX_RSWB_INPUT_BYTES,
+                        });
+                    }
+                    let prefix = std::mem::take(buf);
+                    let exp = *expected_bytes;
+                    let recalc = *recalculate;
+                    let mut dec = Box::new(RswbStreamDecoder::new());
+                    if !prefix.is_empty() {
+                        dec.push_chunk(&prefix)?;
+                    }
+                    drop(prefix);
+                    dec.push_chunk(chunk)?;
+                    self.kind = LoadSessionKind::RswbStreaming {
+                        decoder: Some(dec),
+                        received_bytes: next_len,
+                        expected_bytes: exp.max(next_len),
+                        recalculate: recalc,
+                        chunks_finished: false,
+                    };
+                    return Ok(());
+                }
+
+                if could_still_be_rswb {
+                    buf.extend_from_slice(chunk);
+                    return Ok(());
+                }
+
+                if (*expected_bytes as usize) > MAX_WASM_INPUT_BYTES {
+                    return Err(WasmEngineError::InputTooLarge {
+                        size: *expected_bytes as usize,
+                        max: MAX_WASM_INPUT_BYTES,
+                    });
+                }
+                let next_len = buf.len().saturating_add(chunk.len());
+                if next_len > MAX_WASM_INPUT_BYTES {
+                    return Err(WasmEngineError::InputTooLarge {
+                        size: next_len,
+                        max: MAX_WASM_INPUT_BYTES,
+                    });
+                }
+                let target = (*expected_bytes as usize).min(MAX_WASM_INPUT_BYTES);
+                if buf.capacity() < target && target > buf.len() {
+                    buf.reserve_exact(target - buf.len());
+                }
+                buf.extend_from_slice(chunk);
+                Ok(())
+            }
+            _ => Err(WasmEngineError::Io(
+                "WorkbookLoadSession is not in chunk-accumulation state".to_string(),
+            )),
+        }
+    }
+
+    /// Pure-Rust native equivalent of [`Self::finish_chunks`].
+    pub fn finish_chunks_native(&mut self) -> Result<(), WasmEngineError> {
+        match &mut self.kind {
+            LoadSessionKind::RswbStreaming {
+                received_bytes,
+                expected_bytes,
+                chunks_finished,
+                ..
+            } if !*chunks_finished => {
+                if *received_bytes == 0 {
+                    return Err(WasmEngineError::EmptyInput);
+                }
+                *expected_bytes = (*received_bytes).max(1);
+                *chunks_finished = true;
+                Ok(())
+            }
+            LoadSessionKind::Accumulating {
+                buf, recalculate, ..
+            } => {
+                let owned = std::mem::take(buf);
+                let recalc = *recalculate;
+                self.kind = Self::kind_from_owned_bytes(owned, recalc)?;
+                Ok(())
+            }
+            _ => Err(WasmEngineError::Io(
+                "WorkbookLoadSession is not in chunk-accumulation state".to_string(),
+            )),
+        }
+    }
+
+    fn kind_from_owned_bytes(
+        bytes: Vec<u8>,
+        recalculate: bool,
+    ) -> Result<LoadSessionKind, WasmEngineError> {
         if bytes.is_empty() {
             return Err(WasmEngineError::EmptyInput);
         }
-        if bytes.len() > MAX_WASM_INPUT_BYTES {
+        let is_rswb = bytes.starts_with(&RSWB_MAGIC);
+        let max_allowed = if is_rswb {
+            MAX_RSWB_INPUT_BYTES
+        } else {
+            MAX_WASM_INPUT_BYTES
+        };
+        if bytes.len() > max_allowed {
             return Err(WasmEngineError::InputTooLarge {
                 size: bytes.len(),
-                max: MAX_WASM_INPUT_BYTES,
+                max: max_allowed,
             });
         }
-        match detect_format_magic(bytes) {
+        if is_rswb {
+            let total_bytes = (bytes.len() as u64).max(1);
+            let mut dec = Box::new(RswbStreamDecoder::new());
+            dec.push_chunk(&bytes)?;
+            drop(bytes);
+            return Ok(LoadSessionKind::RswbStreaming {
+                decoder: Some(dec),
+                received_bytes: total_bytes,
+                expected_bytes: total_bytes,
+                recalculate,
+                chunks_finished: true,
+            });
+        }
+        match detect_format_magic(&bytes) {
             SpreadsheetFileFormat::Xls => Err(WasmEngineError::LegacyXlsDetected),
             SpreadsheetFileFormat::Xlsx => {
                 let opts = LoadOptions {
                     recalculate_on_load: recalculate,
                     ..LoadOptions::default()
                 };
-                let loader = XlsxStreamLoader::start(bytes.to_vec(), opts)?;
-                Ok(Self {
-                    kind: LoadSessionKind::Xlsx {
-                        loader: Some(Box::new(loader)),
-                        recalculate,
-                    },
+                let loader = XlsxStreamLoader::start(bytes, opts)?;
+                Ok(LoadSessionKind::Xlsx {
+                    loader: Some(Box::new(loader)),
+                    recalculate,
                 })
             }
-            SpreadsheetFileFormat::Csv => Ok(Self {
-                kind: LoadSessionKind::Csv {
-                    total_bytes: (bytes.len() as u64).max(1),
-                    bytes: Some(bytes.to_vec()),
-                },
+            SpreadsheetFileFormat::Csv => Ok(LoadSessionKind::Csv {
+                total_bytes: (bytes.len() as u64).max(1),
+                bytes: Some(bytes),
             }),
         }
+    }
+
+    /// Pure-Rust native equivalent of [`Self::start`].
+    pub fn start_native(bytes: &[u8], recalculate: bool) -> Result<Self, WasmEngineError> {
+        if bytes.is_empty() {
+            return Err(WasmEngineError::EmptyInput);
+        }
+        let is_rswb = bytes.starts_with(&RSWB_MAGIC);
+        let max_allowed = if is_rswb {
+            MAX_RSWB_INPUT_BYTES
+        } else {
+            MAX_WASM_INPUT_BYTES
+        };
+        if bytes.len() > max_allowed {
+            return Err(WasmEngineError::InputTooLarge {
+                size: bytes.len(),
+                max: max_allowed,
+            });
+        }
+        if is_rswb {
+            let total_bytes = (bytes.len() as u64).max(1);
+            let (wb, deferred, xf0_style) = decode_hydrated_xlsx_bundle(bytes)?;
+            let engine =
+                WorkbookEngine::finalize_loaded_xlsx_with_xf0(wb, deferred, recalculate, xf0_style)?;
+            return Ok(Self {
+                kind: LoadSessionKind::Ready {
+                    engine: Some(Box::new(engine)),
+                    total_bytes,
+                },
+            });
+        }
+        Ok(Self {
+            kind: Self::kind_from_owned_bytes(bytes.to_vec(), recalculate)?,
+        })
     }
 
     /// Pure-Rust native equivalent of [`Self::step`].
     pub fn step_native(&mut self, max_items: usize) -> Result<bool, WasmEngineError> {
         match &mut self.kind {
+            LoadSessionKind::Accumulating { .. } => {
+                self.finish_chunks_native()?;
+                self.step_native(max_items)
+            }
             LoadSessionKind::Ready { .. } => Ok(true),
+            LoadSessionKind::RswbStreaming {
+                decoder,
+                received_bytes,
+                recalculate,
+                chunks_finished,
+                ..
+            } => {
+                *chunks_finished = true;
+                let total = (*received_bytes).max(1);
+                let recalc = *recalculate;
+                let Some(dec) = decoder.take() else {
+                    return Err(WasmEngineError::Io(
+                        "RSWB stream decoder already consumed".to_string(),
+                    ));
+                };
+                let (wb, deferred, xf0_style) = dec.finish()?;
+                let engine =
+                    WorkbookEngine::finalize_loaded_xlsx_with_xf0(wb, deferred, recalc, xf0_style)?;
+                self.kind = LoadSessionKind::Ready {
+                    engine: Some(Box::new(engine)),
+                    total_bytes: total,
+                };
+                Ok(true)
+            }
             LoadSessionKind::Csv { bytes, total_bytes } => {
                 let raw = bytes.take().unwrap_or_default();
-                let engine = WorkbookEngine::load_csv_internal(&raw)?;
                 let total = *total_bytes;
+                let engine = WorkbookEngine::load_csv_internal(&raw)?;
+                drop(raw);
                 self.kind = LoadSessionKind::Ready {
                     engine: Some(Box::new(engine)),
                     total_bytes: total,
@@ -4818,6 +7133,29 @@ impl WorkbookLoadSession {
 
     fn progress_parts(&self) -> (u64, u64, XlsxLoadPhase) {
         match &self.kind {
+            LoadSessionKind::Accumulating {
+                buf,
+                expected_bytes,
+                ..
+            } => (
+                (buf.len() as u64).min(*expected_bytes),
+                *expected_bytes,
+                XlsxLoadPhase::SharedStrings,
+            ),
+            LoadSessionKind::RswbStreaming {
+                received_bytes,
+                expected_bytes,
+                chunks_finished,
+                ..
+            } => {
+                let total = (*expected_bytes).max(*received_bytes).max(1);
+                let phase = if *chunks_finished {
+                    XlsxLoadPhase::Finalizing
+                } else {
+                    XlsxLoadPhase::Worksheets
+                };
+                ((*received_bytes).min(total), total, phase)
+            }
             LoadSessionKind::Xlsx { loader, .. } => match loader {
                 Some(l) => l.progress(),
                 None => (1, 1, XlsxLoadPhase::Done),
@@ -4827,6 +7165,57 @@ impl WorkbookLoadSession {
                 (*total_bytes, *total_bytes, XlsxLoadPhase::Done)
             }
         }
+    }
+}
+
+fn parse_simple_a1_coord(cell_ref: &str) -> Option<(u32, u32)> {
+    let trimmed = cell_ref.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    if bytes.get(i) == Some(&b'$') {
+        i += 1;
+    }
+    let col_start = i;
+    let mut col_1based: u32 = 0;
+    while let Some(&b) = bytes.get(i) {
+        if b.is_ascii_alphabetic() {
+            let digit = u32::from(b.to_ascii_uppercase() - b'A') + 1;
+            col_1based = col_1based.checked_mul(26)?.checked_add(digit)?;
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if i == col_start || col_1based == 0 {
+        return None;
+    }
+    if bytes.get(i) == Some(&b'$') {
+        i += 1;
+    }
+    let row_str = trimmed.get(i..)?;
+    if row_str.is_empty() || !row_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let row_1based: u32 = row_str.parse().ok()?;
+    let row = row_1based.checked_sub(1)?;
+    let col = col_1based.checked_sub(1)?;
+    if row >= EXCEL_MAX_ROWS || col >= EXCEL_MAX_COLS {
+        return None;
+    }
+    Some((row, col))
+}
+
+fn parse_a1_spill_ref_to_visual_rect(spill_ref: &str) -> Option<VisualRect> {
+    if let Some((a, b)) = spill_ref.split_once(':') {
+        let (r1, c1) = parse_simple_a1_coord(a)?;
+        let (r2, c2) = parse_simple_a1_coord(b)?;
+        Some(VisualRect::normalized(r1, c1, r2, c2))
+    } else {
+        let (r, c) = parse_simple_a1_coord(spill_ref)?;
+        Some(VisualRect::normalized(r, c, r, c))
     }
 }
 

@@ -2088,20 +2088,9 @@ fn r4_l1_and_r4_l2_four_replica_crdt_convergence_witness_purity_and_row_metric_r
                 ExprAst::FuncCall { args: a1, .. },
                 ExprAst::FuncCall { args: a2, .. },
             ) => match (&a1[0], &a2[0]) {
-                (
-                    ExprAst::RangeRef {
-                        row_witness: rw1,
-                        col_witness: cw1,
-                        ..
-                    },
-                    ExprAst::RangeRef {
-                        row_witness: rw2,
-                        col_witness: cw2,
-                        ..
-                    },
-                ) => {
-                    assert!(rw1.is_empty() && cw1.is_empty());
-                    assert!(rw2.is_empty() && cw2.is_empty());
+                (ExprAst::RangeRef(r1), ExprAst::RangeRef(r2)) => {
+                    assert!(r1.row_witness.is_empty() && r1.col_witness.is_empty());
+                    assert!(r2.row_witness.is_empty() && r2.col_witness.is_empty());
                 }
                 _ => panic!("expected RangeRef"),
             },
@@ -3910,5 +3899,38 @@ fn bug6_wasm_engine_exposes_unsupported_content_json_and_clear_across_eager_and_
         r#"{"hasUnsupported":false,"protectedSheets":[],"externalFormulaCount":0,"externalFormulaSheets":[],"controlCount":0,"controlSheets":[],"oleObjectCount":0,"oleObjectSheets":[],"unshiftedFormulaCount":0,"unshiftedFormulaSheets":[]}"#
     );
 }
+
+#[test]
+fn bug3_default_1000x26_grid_and_elastic_ensure_grid_emit_zero_trailing_blank_rows() {
+    let mut eng = WorkbookEngine::new("vi-VN");
+    // WasmBackendAdapter applies the Google Sheets `1,000 × 26` (`A..Z`) virtual viewport floor via `ensure_grid`:
+    eng.ensure_grid(0, 1_000, 26);
+    let metrics = eng.sheet_metrics(0);
+    assert_eq!(metrics[0], 1000.0, "ensure_grid(0, 1000, 26) must materialize 1,000 virtual rows like Google Sheets");
+    assert_eq!(metrics[1], 26.0, "blank WorkbookEngine must materialize 26 cols (A..Z)");
+
+    eng.set_cell_input_native(0, 1, 0, "Thành phẩm ệộữẳ", 1000.0)
+        .unwrap();
+    // Elastic scroll expansion to 2,500 x 40
+    eng.ensure_grid(0, 2_500, 40);
+    let expanded_metrics = eng.sheet_metrics(0);
+    assert_eq!(expanded_metrics[0], 2500.0);
+    assert_eq!(expanded_metrics[1], 40.0);
+
+    // 1. CSV export must emit ONLY rows 1..2 (0 trailing blank rows out of 2,500!)
+    let csv_bytes = eng.save_csv(0, b',', false);
+    let csv_str = std::str::from_utf8(&csv_bytes).unwrap();
+    assert_eq!(csv_str, "\r\nThành phẩm ệộữẳ\r\n");
+
+    // 2. XLSX export must NOT materialize trailing blank rows `<row r="1000"` or `<row r="2500"`!
+    let xlsx_bytes = eng.save_xlsx_native().unwrap();
+    let archive = OpcArchive::read(&xlsx_bytes).unwrap();
+    let sheet_xml = std::str::from_utf8(archive.get("xl/worksheets/sheet1.xml").unwrap()).unwrap();
+    assert!(sheet_xml.contains(r#"<row r="2""#));
+    assert!(!sheet_xml.contains(r#"<row r="3""#));
+    assert!(!sheet_xml.contains(r#"<row r="1000""#));
+    assert!(!sheet_xml.contains(r#"<row r="2500""#));
+}
+
 
 

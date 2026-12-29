@@ -507,3 +507,29 @@ fn set_hidden_clamps_u32_max_without_wrapping_to_row_zero() {
         .unwrap();
     assert!(e.is_row_hidden(0, 0));
 }
+
+#[test]
+fn aggregates_skip_rows_hidden_by_autofilter_or_manual_hide_matching_subtotal_109() {
+    let mut e = engine();
+    e.set_cell_input_native(0, 0, 0, "Brand", NOW).unwrap();
+    e.set_cell_input_native(0, 0, 1, "Amount", NOW).unwrap();
+    let rows = [("NIKE", "100"), ("ADIDAS", "250"), ("NIKE", "400"), ("PUMA", "50")];
+    for (idx, (brand, amt)) in rows.iter().enumerate() {
+        let r = (idx + 1) as u32;
+        e.set_cell_input_native(0, r, 0, brand, NOW).unwrap();
+        e.set_cell_input_native(0, r, 1, amt, NOW).unwrap();
+    }
+
+    // Unfiltered B2:B5: count=4, numeric=4, sum=800, min=50, max=400
+    assert_eq!(e.aggregates(0, &[1, 1, 4, 1]), vec![4.0, 4.0, 800.0, 50.0, 400.0]);
+
+    // Filter Brand == "NIKE" (hides ADIDAS=250 & PUMA=50) -> Status Bar must show count=2, sum=500!
+    e.set_auto_filter_native(0, &[0, 0, 4, 1], NOW).unwrap();
+    e.set_filter_condition_native(0, 0, &["equal\tNIKE".to_string()], false, NOW)
+        .unwrap();
+    assert_eq!(e.aggregates(0, &[1, 1, 4, 1]), vec![2.0, 2.0, 500.0, 100.0, 400.0]);
+
+    // Also hide row 1 (NIKE=100) by hand -> Status Bar must show count=1, sum=400!
+    e.set_hidden_native(0, false, &[1, 1], true, NOW).unwrap();
+    assert_eq!(e.aggregates(0, &[1, 1, 4, 1]), vec![1.0, 1.0, 400.0, 400.0, 400.0]);
+}

@@ -28,9 +28,76 @@ use super::{
 };
 
 const MAX_FLASH_SOURCE_COLS: usize = 16;
+const MAX_FLASH_SEED_COLS: usize = 32;
+const MAX_FLASH_SEEDS_PER_COL: usize = 64;
 const MAX_TEMPLATE_TARGET_BYTES: usize = 256;
 const MAX_VERIFY_UNFILLED_SAMPLES: usize = 64;
 const FLASH_DELIMITERS: [char; 8] = [' ', '-', '_', '/', '.', ',', '@', ':'];
+const FLASH_BRACKET_PAIRS: [(char, char); 8] = [
+    ('(', ')'),
+    ('[', ']'),
+    ('<', '>'),
+    ('{', '}'),
+    ('"', '"'),
+    ('/', '/'),
+    ('-', '-'),
+    ('_', '_'),
+];
+
+/// Tracks recently manually typed non-formula cells per `(SheetId, ColId)` so Flash Fill (`Ctrl+E`)
+/// knows which rows are user-entered examples even when overwriting an already-populated column.
+#[derive(Default)]
+pub(crate) struct RecentFlashSeeds {
+    by_col: HashMap<(SheetId, ColId), Vec<RowId>>,
+}
+
+impl RecentFlashSeeds {
+    pub(crate) fn record(&mut self, coord: CellCoord) {
+        let key = (coord.sheet, coord.col);
+        if !self.by_col.contains_key(&key) && self.by_col.len() >= MAX_FLASH_SEED_COLS {
+            if let Some(evict) = self.by_col.keys().next().copied() {
+                self.by_col.remove(&evict);
+            }
+        }
+        let rows = self.by_col.entry(key).or_default();
+        if let Some(pos) = rows.iter().position(|&r| r == coord.row) {
+            rows.remove(pos);
+        }
+        rows.push(coord.row);
+        if rows.len() > MAX_FLASH_SEEDS_PER_COL {
+            rows.remove(0);
+        }
+    }
+
+    pub(crate) fn remove(&mut self, coord: CellCoord) {
+        let key = (coord.sheet, coord.col);
+        if let Some(rows) = self.by_col.get_mut(&key) {
+            if let Some(pos) = rows.iter().position(|&r| r == coord.row) {
+                rows.remove(pos);
+            }
+            if rows.is_empty() {
+                self.by_col.remove(&key);
+            }
+        }
+    }
+
+    pub(crate) fn clear_col(&mut self, sheet: SheetId, col: ColId) {
+        self.by_col.remove(&(sheet, col));
+    }
+
+    pub(crate) fn clear_sheet(&mut self, sheet: SheetId) {
+        self.by_col.retain(|&(s, _), _| s != sheet);
+    }
+
+    #[cfg(not(feature = "collab"))]
+    pub(crate) fn clear_all(&mut self) {
+        self.by_col.clear();
+    }
+
+    fn rows_for_col(&self, sheet: SheetId, col: ColId) -> Option<&[RowId]> {
+        self.by_col.get(&(sheet, col)).map(Vec::as_slice)
+    }
+}
 
 /* ============================================================================
  * Local Filter View State (strictly local — never serialized into CRDT ops)
@@ -494,6 +561,187 @@ enum TokenRangeKind {
     MiddleWords,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DateParseOrder {
+    Iso,
+    Dmy,
+    Mdy,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DateFormatKind {
+    YyMmDd,
+    YyyyMmDd,
+    YyyyDashMmDashDd,
+    YyyySlashMmSlashDd,
+    YyyyUnderMmUnderDd,
+    DdSlashMmSlashYyyy,
+    DdDashMmDashYyyy,
+    MmSlashDdSlashYyyy,
+    MmDashDdDashYyyy,
+    YyyyDashMm,
+    MmSlashYyyy,
+    MmDashYyyy,
+    DdSlashMm,
+    DdMmYyyy,
+    DdMmYy,
+    Yyyy,
+    Yy,
+    Mm,
+    Dd,
+}
+
+impl DateFormatKind {
+    const ALL: [Self; 19] = [
+        Self::YyMmDd,
+        Self::YyyyMmDd,
+        Self::YyyyDashMmDashDd,
+        Self::YyyySlashMmSlashDd,
+        Self::YyyyUnderMmUnderDd,
+        Self::DdSlashMmSlashYyyy,
+        Self::DdDashMmDashYyyy,
+        Self::MmSlashDdSlashYyyy,
+        Self::MmDashDdDashYyyy,
+        Self::YyyyDashMm,
+        Self::MmSlashYyyy,
+        Self::MmDashYyyy,
+        Self::DdSlashMm,
+        Self::DdMmYyyy,
+        Self::DdMmYy,
+        Self::Yyyy,
+        Self::Yy,
+        Self::Mm,
+        Self::Dd,
+    ];
+
+    fn format(self, y: u32, m: u32, d: u32) -> String {
+        let yy = y % 100;
+        match self {
+            Self::YyMmDd => format!("{yy:02}{m:02}{d:02}"),
+            Self::YyyyMmDd => format!("{y:04}{m:02}{d:02}"),
+            Self::YyyyDashMmDashDd => format!("{y:04}-{m:02}-{d:02}"),
+            Self::YyyySlashMmSlashDd => format!("{y:04}/{m:02}/{d:02}"),
+            Self::YyyyUnderMmUnderDd => format!("{y:04}_{m:02}_{d:02}"),
+            Self::DdSlashMmSlashYyyy => format!("{d:02}/{m:02}/{y:04}"),
+            Self::DdDashMmDashYyyy => format!("{d:02}-{m:02}-{y:04}"),
+            Self::MmSlashDdSlashYyyy => format!("{m:02}/{d:02}/{y:04}"),
+            Self::MmDashDdDashYyyy => format!("{m:02}-{d:02}-{y:04}"),
+            Self::YyyyDashMm => format!("{y:04}-{m:02}"),
+            Self::MmSlashYyyy => format!("{m:02}/{y:04}"),
+            Self::MmDashYyyy => format!("{m:02}-{y:04}"),
+            Self::DdSlashMm => format!("{d:02}/{m:02}"),
+            Self::DdMmYyyy => format!("{d:02}{m:02}{y:04}"),
+            Self::DdMmYy => format!("{d:02}{m:02}{yy:02}"),
+            Self::Yyyy => format!("{y:04}"),
+            Self::Yy => format!("{yy:02}"),
+            Self::Mm => format!("{m:02}"),
+            Self::Dd => format!("{d:02}"),
+        }
+    }
+}
+
+fn parse_flash_date_ymd(raw: &str, order: DateParseOrder) -> Option<(u32, u32, u32)> {
+    let trimmed = raw.trim();
+    // Strip optional time portion (`2026-11-30 14:30:00` or `2026-11-30T14:30:00`)
+    let date_part = trimmed
+        .split([' ', 'T'])
+        .next()
+        .unwrap_or(trimmed);
+    let sep = if date_part.contains('-') {
+        '-'
+    } else if date_part.contains('/') {
+        '/'
+    } else if date_part.contains('.') {
+        '.'
+    } else {
+        return None;
+    };
+    let mut parts = date_part.split(sep);
+    let p0 = parts.next()?;
+    let p1 = parts.next()?;
+    let p2 = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if !p0.bytes().all(|b| b.is_ascii_digit())
+        || !p1.bytes().all(|b| b.is_ascii_digit())
+        || !p2.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let a: u32 = p0.parse().ok()?;
+    let b: u32 = p1.parse().ok()?;
+    let c: u32 = p2.parse().ok()?;
+    let (y, m, d) = match order {
+        DateParseOrder::Iso => {
+            if p0.len() != 4 || !(1..=2).contains(&p1.len()) || !(1..=2).contains(&p2.len()) {
+                return None;
+            }
+            (a, b, c)
+        }
+        DateParseOrder::Dmy => {
+            if !(1..=2).contains(&p0.len()) || !(1..=2).contains(&p1.len()) || p2.len() != 4 {
+                return None;
+            }
+            (c, b, a)
+        }
+        DateParseOrder::Mdy => {
+            if !(1..=2).contains(&p0.len()) || !(1..=2).contains(&p1.len()) || p2.len() != 4 {
+                return None;
+            }
+            (c, a, b)
+        }
+    };
+    if !(1900..=2999).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    Some((y, m, d))
+}
+
+fn extract_digit_runs(s: &str) -> Vec<&str> {
+    let mut runs = Vec::new();
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            runs.push(&s[start..i]);
+        } else {
+            i += 1;
+        }
+    }
+    runs
+}
+
+fn extract_alpha_runs(s: &str) -> Vec<&str> {
+    let mut runs = Vec::new();
+    let mut start: Option<usize> = None;
+    for (idx, ch) in s.char_indices() {
+        if ch.is_alphabetic() {
+            if start.is_none() {
+                start = Some(idx);
+            }
+        } else if let Some(st) = start.take() {
+            runs.push(&s[st..idx]);
+        }
+    }
+    if let Some(st) = start {
+        runs.push(&s[st..]);
+    }
+    runs
+}
+
+fn extract_between_delimiters(s: &str, open: char, close: char) -> Option<&str> {
+    let start_idx = s.find(open)?;
+    let after_open = &s[start_idx + open.len_utf8()..];
+    let end_rel = after_open.find(close)?;
+    let inner = after_open[..end_rel].trim();
+    (!inner.is_empty()).then_some(inner)
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum AtomicExtractor {
     WholeCol {
@@ -516,6 +764,32 @@ enum AtomicExtractor {
     DigitsOnly {
         col: usize,
     },
+    DateReformat {
+        col: usize,
+        order: DateParseOrder,
+        format: DateFormatKind,
+    },
+    NumericPadOrUnpad {
+        col: usize,
+        min_width: Option<usize>,
+    },
+    BetweenDelimiters {
+        col: usize,
+        open: char,
+        close: char,
+        case: FlashCase,
+    },
+    DigitRunSlice {
+        col: usize,
+        run_index: i32,
+        start: i32,
+        len: usize,
+    },
+    AlphaRun {
+        col: usize,
+        run_index: i32,
+        case: FlashCase,
+    },
     Initials {
         col: usize,
         sep: String,
@@ -532,6 +806,14 @@ enum AtomicExtractor {
         col: usize,
         delim: char,
         kind: TokenRangeKind,
+        case: FlashCase,
+    },
+    TokenCharSlice {
+        col: usize,
+        delim: char,
+        index: i32,
+        start: i32,
+        len: usize,
         case: FlashCase,
     },
     FirstChar {
@@ -615,6 +897,31 @@ fn extract_initials(s: &str, sep: &str, trailing_sep: bool, case: FlashCase) -> 
 }
 
 impl AtomicExtractor {
+    #[inline]
+    fn used_col(&self) -> usize {
+        match *self {
+            Self::WholeCol { col, .. }
+            | Self::EmailUser { col, .. }
+            | Self::EmailDomain { col, .. }
+            | Self::EmailDomainHost { col, .. }
+            | Self::DigitsOnly { col }
+            | Self::DateReformat { col, .. }
+            | Self::NumericPadOrUnpad { col, .. }
+            | Self::BetweenDelimiters { col, .. }
+            | Self::DigitRunSlice { col, .. }
+            | Self::AlphaRun { col, .. }
+            | Self::Initials { col, .. }
+            | Self::Token { col, .. }
+            | Self::TokenRange { col, .. }
+            | Self::TokenCharSlice { col, .. }
+            | Self::FirstChar { col, .. }
+            | Self::TokenFirstChar { col, .. }
+            | Self::StripAffix { col, .. }
+            | Self::WrapAffix { col, .. }
+            | Self::CharSlice { col, .. } => col,
+        }
+    }
+
     fn eval(&self, sources: &[String]) -> Option<String> {
         match self {
             Self::WholeCol { col, trim, case } => {
@@ -646,6 +953,79 @@ impl AtomicExtractor {
                 let raw = sources.get(*col)?;
                 let digits: String = raw.chars().filter(char::is_ascii_digit).collect();
                 (!digits.is_empty()).then_some(digits)
+            }
+            Self::DateReformat { col, order, format } => {
+                let raw = sources.get(*col)?;
+                let (y, m, d) = parse_flash_date_ymd(raw, *order)?;
+                Some(format.format(y, m, d))
+            }
+            Self::NumericPadOrUnpad { col, min_width } => {
+                let raw = sources.get(*col)?.trim();
+                if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                let stripped = raw.trim_start_matches('0');
+                let canonical = if stripped.is_empty() { "0" } else { stripped };
+                match *min_width {
+                    None => Some(canonical.to_string()),
+                    Some(w) => {
+                        if canonical.len() >= w {
+                            Some(canonical.to_string())
+                        } else {
+                            let mut out = String::with_capacity(w);
+                            for _ in 0..(w - canonical.len()) {
+                                out.push('0');
+                            }
+                            out.push_str(canonical);
+                            Some(out)
+                        }
+                    }
+                }
+            }
+            Self::BetweenDelimiters {
+                col,
+                open,
+                close,
+                case,
+            } => {
+                let raw = sources.get(*col)?;
+                let inner = extract_between_delimiters(raw, *open, *close)?;
+                Some(case.apply(inner))
+            }
+            Self::DigitRunSlice {
+                col,
+                run_index,
+                start,
+                len,
+            } => {
+                let raw = sources.get(*col)?;
+                let runs = extract_digit_runs(raw);
+                let run = pick_token(&runs, *run_index)?;
+                if *len == 0 {
+                    return Some(run.to_string());
+                }
+                let rlen = run.len();
+                let begin = if *start >= 0 {
+                    usize::try_from(*start).ok()?
+                } else {
+                    let back = usize::try_from(start.unsigned_abs()).ok()?;
+                    rlen.checked_sub(back)?
+                };
+                let end = begin.checked_add(*len)?;
+                if end > rlen {
+                    return None;
+                }
+                Some(run[begin..end].to_string())
+            }
+            Self::AlphaRun {
+                col,
+                run_index,
+                case,
+            } => {
+                let raw = sources.get(*col)?;
+                let runs = extract_alpha_runs(raw);
+                let run = pick_token(&runs, *run_index)?;
+                Some(case.apply(run))
             }
             Self::Initials {
                 col,
@@ -687,6 +1067,31 @@ impl AtomicExtractor {
                 };
                 let join_str = delim.to_string();
                 Some(case.apply(&slice.join(&join_str)))
+            }
+            Self::TokenCharSlice {
+                col,
+                delim,
+                index,
+                start,
+                len,
+                case,
+            } => {
+                let raw = sources.get(*col)?;
+                let tokens = split_tokens(raw, *delim);
+                let tok = pick_token(&tokens, *index)?;
+                let chars: Vec<char> = tok.chars().collect();
+                let begin = if *start >= 0 {
+                    usize::try_from(*start).ok()?
+                } else {
+                    let back = usize::try_from(start.unsigned_abs()).ok()?;
+                    chars.len().checked_sub(back)?
+                };
+                let end = begin.checked_add(*len)?;
+                if end > chars.len() {
+                    return None;
+                }
+                let sliced: String = chars[begin..end].iter().collect();
+                Some(case.apply(&sliced))
             }
             Self::FirstChar { col, case } => {
                 let raw = sources.get(*col)?.trim();
@@ -758,13 +1163,18 @@ impl AtomicExtractor {
             Self::EmailUser { case, .. }
             | Self::EmailDomain { case, .. }
             | Self::EmailDomainHost { case, .. } => 14 + case.cost_penalty(),
+            Self::DateReformat { .. } => 16,
             Self::Token { index, case, .. } => {
                 let idx_pen = if matches!(*index, 0 | -1) { 0 } else { 6 };
                 18 + idx_pen + case.cost_penalty()
             }
             Self::TokenRange { case, .. } => 20 + case.cost_penalty(),
+            Self::BetweenDelimiters { case, .. } => 21 + case.cost_penalty(),
             Self::Initials { case, .. } => 22 + case.cost_penalty(),
+            Self::NumericPadOrUnpad { .. } => 22,
             Self::DigitsOnly { .. } => 24,
+            Self::DigitRunSlice { len, .. } => if *len == 0 { 26 } else { 30 },
+            Self::AlphaRun { case, .. } => 28 + case.cost_penalty(),
             Self::FirstChar { case, .. } => 34 + case.cost_penalty(),
             Self::TokenFirstChar { index, case, .. } => {
                 let idx_pen = if matches!(*index, 0 | -1) { 0 } else { 4 };
@@ -774,6 +1184,7 @@ impl AtomicExtractor {
                 26 + case.cost_penalty()
             }
             Self::CharSlice { case, .. } => 45 + case.cost_penalty(),
+            Self::TokenCharSlice { case, .. } => 48 + case.cost_penalty(),
         }
     }
 
@@ -791,12 +1202,18 @@ impl AtomicExtractor {
             Self::WholeCol { .. } => "case",
             Self::EmailUser { .. } => "email-user",
             Self::EmailDomain { .. } | Self::EmailDomainHost { .. } => "email-domain",
-            Self::DigitsOnly { .. } => "digits",
+            Self::DateReformat { .. } => "date-reformat",
+            Self::NumericPadOrUnpad { .. } => "number-format",
+            Self::BetweenDelimiters { .. } => "between",
+            Self::DigitsOnly { .. } | Self::DigitRunSlice { .. } => "digits",
+            Self::AlphaRun { .. } => "letters",
             Self::Initials { .. }
             | Self::FirstChar { .. }
             | Self::TokenFirstChar { .. } => "initials",
             Self::Token { .. } | Self::TokenRange { .. } => "split",
-            Self::StripAffix { .. } | Self::CharSlice { .. } => "extract",
+            Self::StripAffix { .. }
+            | Self::CharSlice { .. }
+            | Self::TokenCharSlice { .. } => "extract",
             Self::WrapAffix { .. } => "wrap",
         }
     }
@@ -839,19 +1256,34 @@ impl FlashProgram {
             Self::Template(_) => "combine",
         }
     }
+
+    fn used_cols(&self) -> Vec<usize> {
+        let mut cols = Vec::new();
+        match self {
+            Self::Single(ext) => cols.push(ext.used_col()),
+            Self::Template(parts) => {
+                for p in parts {
+                    if let TemplatePart::Dynamic(ext) = p {
+                        let c = ext.used_col();
+                        if !cols.contains(&c) {
+                            cols.push(c);
+                        }
+                    }
+                }
+            }
+        }
+        cols
+    }
 }
 
-fn sample_unfilled_sources(unfilled_rows: &[(u32, Vec<String>)]) -> Vec<Vec<String>> {
-    let n = unfilled_rows.len();
+fn sample_row_indices(rows: &[u32]) -> Vec<u32> {
+    let n = rows.len();
     if n <= MAX_VERIFY_UNFILLED_SAMPLES {
-        return unfilled_rows.iter().map(|(_, s)| s.clone()).collect();
+        return rows.to_vec();
     }
     let denom = MAX_VERIFY_UNFILLED_SAMPLES - 1;
     (0..MAX_VERIFY_UNFILLED_SAMPLES)
-        .map(|i| {
-            let idx = (i * (n - 1)) / denom;
-            unfilled_rows[idx].1.clone()
-        })
+        .map(|i| rows[(i * (n - 1)) / denom])
         .collect()
 }
 
@@ -995,6 +1427,27 @@ fn synthesize_flash_program_pass(
         }
     }
 
+    // Tier 2.5: Date reformat (`2026-11-30` -> `261130`, `30/11/2026`, `20261130`, `2026`, ...)
+    for col in 0..num_cols {
+        for order in [DateParseOrder::Iso, DateParseOrder::Dmy, DateParseOrder::Mdy] {
+            if examples
+                .iter()
+                .all(|(s, _)| parse_flash_date_ymd(&s[col], order).is_some())
+            {
+                for format in DateFormatKind::ALL {
+                    let prog = FlashProgram::Single(AtomicExtractor::DateReformat {
+                        col,
+                        order,
+                        format,
+                    });
+                    if matches(&prog) {
+                        return Some(prog);
+                    }
+                }
+            }
+        }
+    }
+
     // Tier 3: Delimited token extraction (prioritize 0 & -1 over 1, -2, ...) and token ranges
     let token_indices = [0i32, -1, 1, -2, 2, -3, 3, -4];
     for &delim in &FLASH_DELIMITERS {
@@ -1034,6 +1487,50 @@ fn synthesize_flash_program_pass(
         }
     }
 
+    // Tier 3.5: BetweenDelimiters (`(...)`, `[...]`, `<...>`, `"..."`) & Numeric zero-pad/unpad
+    for col in 0..num_cols {
+        for &(open, close) in &FLASH_BRACKET_PAIRS {
+            if examples
+                .iter()
+                .all(|(s, _)| extract_between_delimiters(&s[col], open, close).is_some())
+            {
+                for case in std_cases {
+                    let prog = FlashProgram::Single(AtomicExtractor::BetweenDelimiters {
+                        col,
+                        open,
+                        close,
+                        case,
+                    });
+                    if matches(&prog) {
+                        return Some(prog);
+                    }
+                }
+            }
+        }
+        if examples.iter().all(|(s, _)| {
+            let t = s[col].trim();
+            !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit())
+        }) {
+            let unpad = FlashProgram::Single(AtomicExtractor::NumericPadOrUnpad {
+                col,
+                min_width: None,
+            });
+            if matches(&unpad) {
+                return Some(unpad);
+            }
+            let target_w = examples[0].1.len();
+            if (2..=16).contains(&target_w) && examples[0].1.bytes().all(|b| b.is_ascii_digit()) {
+                let pad = FlashProgram::Single(AtomicExtractor::NumericPadOrUnpad {
+                    col,
+                    min_width: Some(target_w),
+                });
+                if matches(&pad) {
+                    return Some(pad);
+                }
+            }
+        }
+    }
+
     // Tier 4: Prefix/Suffix strip on a single column
     for col in 0..num_cols {
         if let Some(prog) = try_synthesize_strip_affix(
@@ -1044,6 +1541,27 @@ fn synthesize_flash_program_pass(
             &std_cases,
         ) {
             return Some(prog);
+        }
+    }
+
+    // Tier 4.5: Digit-run slice (`SO26113000375` -> `261130`) & Alpha-run (`SO26113000375` -> `SO`)
+    for col in 0..num_cols {
+        if let Some(prog) =
+            try_synthesize_digit_run_slice(col, examples, unfilled_sources, require_all_unfilled)
+        {
+            return Some(prog);
+        }
+        for run_index in [0i32, -1, 1, -2] {
+            for case in std_cases {
+                let prog = FlashProgram::Single(AtomicExtractor::AlphaRun {
+                    col,
+                    run_index,
+                    case,
+                });
+                if matches(&prog) {
+                    return Some(prog);
+                }
+            }
         }
     }
 
@@ -1068,7 +1586,7 @@ fn synthesize_flash_program_pass(
         }
     }
 
-    // Tier 7: Fixed character slice (from start or from end)
+    // Tier 7: Fixed character slice (whole cell or inside a delimited token)
     for col in 0..num_cols {
         if let Some(prog) = try_synthesize_char_slice(
             col,
@@ -1079,8 +1597,124 @@ fn synthesize_flash_program_pass(
         ) {
             return Some(prog);
         }
+        if let Some(prog) = try_synthesize_token_char_slice(
+            col,
+            examples,
+            unfilled_sources,
+            require_all_unfilled,
+            &std_cases,
+        ) {
+            return Some(prog);
+        }
     }
 
+    None
+}
+
+fn try_synthesize_digit_run_slice(
+    col: usize,
+    examples: &[(Vec<String>, String)],
+    unfilled_sources: &[Vec<String>],
+    require_all_unfilled: bool,
+) -> Option<FlashProgram> {
+    let (srcs0, target0) = &examples[0];
+    if target0.is_empty() || !target0.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let runs0 = extract_digit_runs(&srcs0[col]);
+    if runs0.is_empty() {
+        return None;
+    }
+    let tlen = target0.len();
+    for run_index in [0i32, -1, 1, -2] {
+        let Some(run0) = pick_token(&runs0, run_index) else {
+            continue;
+        };
+        // Full digit run
+        if run0 == target0.as_str() {
+            let prog = FlashProgram::Single(AtomicExtractor::DigitRunSlice {
+                col,
+                run_index,
+                start: 0,
+                len: 0,
+            });
+            if verify_program(&prog, examples, unfilled_sources, require_all_unfilled) {
+                return Some(prog);
+            }
+        }
+        if tlen >= run0.len() {
+            continue;
+        }
+        // Prefix of run, suffix of run, then interior offsets (interior requires >= 2 examples or tlen >= 2)
+        let mut starts = vec![0i32, -(tlen as i32)];
+        if examples.len() >= 2 || tlen >= 2 {
+            for off in 1..=(run0.len() - tlen) {
+                if &run0[off..off + tlen] == target0.as_str() {
+                    starts.push(off as i32);
+                }
+            }
+        }
+        for start in starts {
+            let prog = FlashProgram::Single(AtomicExtractor::DigitRunSlice {
+                col,
+                run_index,
+                start,
+                len: tlen,
+            });
+            if verify_program(&prog, examples, unfilled_sources, require_all_unfilled) {
+                return Some(prog);
+            }
+        }
+    }
+    None
+}
+
+fn try_synthesize_token_char_slice(
+    col: usize,
+    examples: &[(Vec<String>, String)],
+    unfilled_sources: &[Vec<String>],
+    require_all_unfilled: bool,
+    cases: &[FlashCase],
+) -> Option<FlashProgram> {
+    let (srcs0, target0) = &examples[0];
+    let target_len = target0.chars().count();
+    if target_len < 2 {
+        return None;
+    }
+    for &delim in &FLASH_DELIMITERS {
+        let toks0 = split_tokens(&srcs0[col], delim);
+        if toks0.len() < 2 {
+            continue;
+        }
+        for index in [0i32, -1, 1, -2] {
+            let Some(tok0) = pick_token(&toks0, index) else {
+                continue;
+            };
+            let tchars: Vec<char> = tok0.chars().collect();
+            if target_len >= tchars.len() {
+                continue;
+            }
+            let mut starts = vec![0i32, -(target_len as i32)];
+            for off in 1..=(tchars.len() - target_len) {
+                starts.push(off as i32);
+            }
+            for start in starts {
+                for &case in cases {
+                    let prog = FlashProgram::Single(AtomicExtractor::TokenCharSlice {
+                        col,
+                        delim,
+                        index,
+                        start,
+                        len: target_len,
+                        case,
+                    });
+                    if verify_program(&prog, examples, unfilled_sources, require_all_unfilled) {
+                        return Some(prog);
+                    }
+                }
+            }
+        }
+    }
     None
 }
 
@@ -1180,8 +1814,10 @@ fn try_synthesize_char_slice(
 
     // Try from start (start = 0) and from end (start = -(len)) first, then arbitrary offsets.
     let mut candidate_starts: Vec<i32> = vec![0, -(target_len as i32)];
-    for offset in 1..=(src_chars.len() - target_len) {
-        candidate_starts.push(offset as i32);
+    if examples.len() >= 2 || target_len >= 2 {
+        for offset in 1..=(src_chars.len() - target_len) {
+            candidate_starts.push(offset as i32);
+        }
     }
     for &start in &candidate_starts {
         for &case in cases {
@@ -1239,6 +1875,34 @@ fn synthesize_template_program(
             }
         }
         candidates.push(AtomicExtractor::DigitsOnly { col });
+        for run_index in [0i32, -1] {
+            candidates.push(AtomicExtractor::DigitRunSlice {
+                col,
+                run_index,
+                start: 0,
+                len: 0,
+            });
+            for case in [FlashCase::Preserve, FlashCase::Upper, FlashCase::Lower] {
+                candidates.push(AtomicExtractor::AlphaRun {
+                    col,
+                    run_index,
+                    case,
+                });
+            }
+        }
+        for &(open, close) in &FLASH_BRACKET_PAIRS[..5] {
+            if examples
+                .iter()
+                .all(|(s, _)| extract_between_delimiters(&s[col], open, close).is_some())
+            {
+                candidates.push(AtomicExtractor::BetweenDelimiters {
+                    col,
+                    open,
+                    close,
+                    case: FlashCase::Preserve,
+                });
+            }
+        }
         for sep in ["", "."] {
             for trailing_sep in [false, true] {
                 if sep.is_empty() && trailing_sep {
@@ -2347,18 +3011,41 @@ impl WorkbookEngine {
                 .any(|(_, m)| m.contains(r, c) && !(r == m.top_row && c == m.left_col))
         };
 
+        let cell_non_empty_fast = |s: &SheetStore, r: u32, c: u32| -> bool {
+            match s.get_value_at(r, c) {
+                CellValue::Empty => false,
+                CellValue::Text(sid) => !self.wb.strings.get(sid).is_empty(),
+                _ => true,
+            }
+        };
+        let row_has_any_fast = |s: &SheetStore, r: u32, cols: &[u32]| -> bool {
+            cols.iter().any(|&c| cell_non_empty_fast(s, r, c))
+        };
         let cell_text = |s: &SheetStore, r: u32, c: u32| -> String { self.display_at(s, r, c) };
-        let row_has_any = |s: &SheetStore, r: u32, cols: &[u32]| -> bool {
-            cols.iter().any(|&c| !cell_text(s, r, c).is_empty())
+        let is_protected_target = |s: &SheetStore, r: u32, c: u32| -> bool {
+            if is_merged_slave(r, c) {
+                return true;
+            }
+            if let Some((rid, cid)) = s.cell_ids_at(r, c) {
+                let coord = CellCoord::new(sheet_id, rid, cid);
+                if s.get_formula(rid, cid).is_some()
+                    || self.calc.is_spill_ghost((sheet_id, rid, cid)).is_some()
+                    || self.pending_loaded_spill_ghosts.contains(&coord)
+                {
+                    return true;
+                }
+            }
+            false
         };
 
         // 1. Determine target column.
         let target_col = if sel.left_col == sel.right_col {
             sel.left_col
         } else {
+            let probe_end = sel.bottom_row.min(sel.top_row.saturating_add(512));
             let count_non_empty = |c: u32| -> u32 {
-                (sel.top_row..=sel.bottom_row)
-                    .filter(|&r| !cell_text(store, r, c).is_empty())
+                (sel.top_row..=probe_end)
+                    .filter(|&r| cell_non_empty_fast(store, r, c))
                     .count() as u32
             };
             let left_n = count_non_empty(sel.left_col);
@@ -2370,182 +3057,434 @@ impl WorkbookEngine {
             }
         };
 
-        // 2. Locate adjacent contiguous non-empty source columns (left first, else right).
+        // 2. Locate source columns on BOTH left and right of `target_col` (allowing up to 1 blank
+        //    column gap), interleaved by proximity to `target_col` (left preferred on ties).
         let probe_top = sel.top_row.saturating_sub(1);
-        let probe_bottom = sel.bottom_row.min(used.bottom_row);
+        let probe_bottom = sel
+            .bottom_row
+            .min(sel.top_row.saturating_add(64))
+            .min(used.bottom_row);
         let col_has_data_in_probe = |c: u32| -> bool {
             probe_top <= probe_bottom
-                && (probe_top..=probe_bottom).any(|r| !cell_text(store, r, c).is_empty())
+                && (probe_top..=probe_bottom).any(|r| cell_non_empty_fast(store, r, c))
         };
 
-        let mut source_cols: Vec<u32> = Vec::new();
+        let mut left_cols: Vec<u32> = Vec::new();
         if target_col > 0 {
             let mut c = target_col - 1;
+            let mut blank_streak = 0u8;
             loop {
-                if !col_has_data_in_probe(c) || source_cols.len() >= MAX_FLASH_SOURCE_COLS {
-                    break;
+                if col_has_data_in_probe(c) {
+                    left_cols.push(c);
+                    blank_streak = 0;
+                    if left_cols.len() >= 8 {
+                        break;
+                    }
+                } else {
+                    blank_streak += 1;
+                    if blank_streak > 1 {
+                        break;
+                    }
                 }
-                source_cols.push(c);
                 if c == 0 {
                     break;
                 }
                 c -= 1;
             }
-            source_cols.reverse();
         }
-        if source_cols.is_empty() && target_col + 1 < EXCEL_MAX_COLS {
+        let mut right_cols: Vec<u32> = Vec::new();
+        if target_col < used.right_col {
             let mut c = target_col + 1;
-            while c < EXCEL_MAX_COLS && source_cols.len() < MAX_FLASH_SOURCE_COLS {
-                if !col_has_data_in_probe(c) {
-                    break;
+            let mut blank_streak = 0u8;
+            while c <= used.right_col && right_cols.len() < 8 {
+                if col_has_data_in_probe(c) {
+                    right_cols.push(c);
+                    blank_streak = 0;
+                } else {
+                    blank_streak += 1;
+                    if blank_streak > 1 {
+                        break;
+                    }
                 }
-                source_cols.push(c);
                 c += 1;
+            }
+        }
+        let mut source_cols: Vec<u32> = Vec::with_capacity(MAX_FLASH_SOURCE_COLS);
+        // If multi-column selection, include any non-empty columns inside `sel` first.
+        if sel.left_col < sel.right_col {
+            for c in sel.left_col..=sel.right_col {
+                if c != target_col && col_has_data_in_probe(c) && !source_cols.contains(&c) {
+                    source_cols.push(c);
+                }
+            }
+        }
+        let max_side = left_cols.len().max(right_cols.len());
+        for i in 0..max_side {
+            if let Some(&lc) = left_cols.get(i) {
+                if !source_cols.contains(&lc) && source_cols.len() < 10 {
+                    source_cols.push(lc);
+                }
+            }
+            if let Some(&rc) = right_cols.get(i) {
+                if !source_cols.contains(&rc) && source_cols.len() < 10 {
+                    source_cols.push(rc);
+                }
             }
         }
         if source_cols.is_empty() {
             return String::from("{\"filled\":0,\"pattern\":\"\",\"appliedRange\":null}");
         }
 
-        // 3. Determine contiguous source row band `[band_top..=band_bottom]`.
         let max_used_row = used.bottom_row;
-
-        let mut band_top = sel.top_row;
-        let mut band_bottom = sel.bottom_row;
-
-        if sel.top_row == sel.bottom_row {
-            // Single-row cursor: expand along contiguous non-empty source rows above & below.
-            let seed = if row_has_any(store, sel.top_row, &source_cols) {
-                sel.top_row
-            } else if sel.top_row > 0 && row_has_any(store, sel.top_row - 1, &source_cols) {
-                sel.top_row - 1
-            } else {
-                return String::from("{\"filled\":0,\"pattern\":\"\",\"appliedRange\":null}");
-            };
-            band_top = seed;
-            while band_top > 0 && row_has_any(store, band_top - 1, &source_cols) {
-                band_top -= 1;
-            }
-            band_bottom = seed;
-            while band_bottom < max_used_row && row_has_any(store, band_bottom + 1, &source_cols) {
-                band_bottom += 1;
-            }
-        } else {
-            // Multi-row selection: if all selected target rows are already populated (user
-            // selected only the example cells), expand downward along contiguous source rows.
-            let has_blank_in_sel = (sel.top_row..=sel.bottom_row).any(|r| {
-                !is_merged_slave(r, target_col)
-                    && row_has_any(store, r, &source_cols)
-                    && cell_text(store, r, target_col).is_empty()
-            });
-            if !has_blank_in_sel {
-                while band_bottom < max_used_row
-                    && row_has_any(store, band_bottom + 1, &source_cols)
-                {
-                    band_bottom += 1;
-                }
-            }
-        }
-
-        // 4. Gather examples (in `[band_top..=band_bottom]`, or contiguous populated rows right above).
         let read_sources = |s: &SheetStore, r: u32| -> Vec<String> {
             source_cols.iter().map(|&c| cell_text(s, r, c)).collect()
         };
 
-        let mut example_rows: Vec<(u32, Vec<String>, String)> = Vec::new();
-        for r in band_top..=band_bottom {
-            if is_merged_slave(r, target_col) || !row_has_any(store, r, &source_cols) {
-                continue;
-            }
-            let tgt = cell_text(store, r, target_col);
-            if !tgt.is_empty() {
-                example_rows.push((r, read_sources(store, r), tgt));
-            }
-        }
-        if example_rows.is_empty() && band_top > 0 {
-            let mut r = band_top - 1;
-            loop {
-                if is_merged_slave(r, target_col) {
-                    break;
+        // Resolve any recently manually typed seed rows in `target_col` to current visual indices.
+        let mut recent_seed_vrows: HashSet<u32> = HashSet::new();
+        if let Some(target_cid) = store.cols.id_at(target_col) {
+            if let Some(rids) = self.recent_flash_seeds.rows_for_col(sheet_id, target_cid) {
+                for &rid in rids {
+                    if let Some(vr) = store.rows.index_of(rid) {
+                        if cell_non_empty_fast(store, vr, target_col)
+                            && !is_protected_target(store, vr, target_col)
+                            && row_has_any_fast(store, vr, &source_cols)
+                        {
+                            recent_seed_vrows.insert(vr);
+                        }
+                    }
                 }
-                let tgt = cell_text(store, r, target_col);
-                if tgt.is_empty() || !row_has_any(store, r, &source_cols) {
-                    break;
-                }
-                example_rows.push((r, read_sources(store, r), tgt));
-                if r == 0 {
-                    break;
-                }
-                r -= 1;
             }
-            example_rows.reverse();
-        }
-        if example_rows.is_empty() {
-            return String::from("{\"filled\":0,\"pattern\":\"\",\"appliedRange\":null}");
         }
 
-        // Collect remaining unfilled target rows up-front so synthesis prefers programs that
-        // generalize cleanly across the rows to be filled (preventing single-example overfitting),
-        // while strictly skipping merged slave cells, formulas, and spill ghosts.
-        let mut unfilled_rows: Vec<(u32, Vec<String>)> = Vec::new();
-        for r in band_top..=band_bottom {
-            if is_merged_slave(r, target_col)
-                || !row_has_any(store, r, &source_cols)
-                || !cell_text(store, r, target_col).is_empty()
-            {
-                continue;
+        let expand_band_down = |from_row: u32| -> u32 {
+            let mut b = from_row;
+            while b < max_used_row && row_has_any_fast(store, b + 1, &source_cols) {
+                b += 1;
             }
-            if let Some((rid, cid)) = store.cell_ids_at(r, target_col) {
-                let coord = CellCoord::new(sheet_id, rid, cid);
-                if store.get_formula(rid, cid).is_some()
-                    || self.calc.is_spill_ghost((sheet_id, rid, cid)).is_some()
-                    || self.pending_loaded_spill_ghosts.contains(&coord)
-                {
+            b
+        };
+        let expand_band_up = |from_row: u32| -> u32 {
+            let mut t = from_row;
+            while t > 0 && row_has_any_fast(store, t - 1, &source_cols) {
+                t -= 1;
+            }
+            t
+        };
+
+        // 3. Determine `(program, target_rows, examples_are_numeric, overwrite_mode)`.
+        let mut chosen: Option<(FlashProgram, Vec<u32>, bool, bool)> = None;
+
+        // Helper: try blank-target synthesis on `[b_top..=b_bot]`.
+        let try_blank_mode = |b_top: u32, b_bot: u32| -> Option<(FlashProgram, Vec<u32>, bool, bool)> {
+            let mut example_rows: Vec<(u32, Vec<String>, String)> = Vec::new();
+            let mut unfilled_vrows: Vec<u32> = Vec::new();
+            for r in b_top..=b_bot {
+                if is_merged_slave(r, target_col) || !row_has_any_fast(store, r, &source_cols) {
                     continue;
                 }
+                if cell_non_empty_fast(store, r, target_col) {
+                    if example_rows.len() < 64 {
+                        example_rows.push((r, read_sources(store, r), cell_text(store, r, target_col)));
+                    }
+                } else if !is_protected_target(store, r, target_col) {
+                    unfilled_vrows.push(r);
+                }
             }
-            unfilled_rows.push((r, read_sources(store, r)));
-        }
-        if unfilled_rows.is_empty() {
-            return String::from("{\"filled\":0,\"pattern\":\"\",\"appliedRange\":null}");
-        }
-        let unfilled_samples = sample_unfilled_sources(&unfilled_rows);
-
-        // 5. Synthesize transformation program (if first row looks like a table header and blocks
-        //    synthesis across all examples, retry excluding that header row when >= 2 examples exist).
-        let pairs_all: Vec<(Vec<String>, String)> = example_rows
-            .iter()
-            .map(|(_, s, t)| (s.clone(), t.clone()))
-            .collect();
-
-        let (program, used_examples) =
-            if let Some(p) = synthesize_flash_program(&pairs_all, &unfilled_samples) {
-                (p, &example_rows[..])
-            } else if example_rows.len() >= 2 && example_rows[0].0 == band_top {
-                let pairs_no_hdr: Vec<(Vec<String>, String)> = example_rows[1..]
-                    .iter()
-                    .map(|(_, s, t)| (s.clone(), t.clone()))
-                    .collect();
-                let Some(p) = synthesize_flash_program(&pairs_no_hdr, &unfilled_samples) else {
-                    return String::from("{\"filled\":0,\"pattern\":\"\",\"appliedRange\":null}");
+            if example_rows.is_empty() && b_top > 0 {
+                let mut r = b_top - 1;
+                loop {
+                    if is_merged_slave(r, target_col) || !row_has_any_fast(store, r, &source_cols) {
+                        break;
+                    }
+                    if !cell_non_empty_fast(store, r, target_col) {
+                        break;
+                    }
+                    example_rows.push((r, read_sources(store, r), cell_text(store, r, target_col)));
+                    if r == 0 || example_rows.len() >= 32 {
+                        break;
+                    }
+                    r -= 1;
+                }
+                example_rows.reverse();
+            }
+            if example_rows.is_empty() || unfilled_vrows.is_empty() {
+                return None;
+            }
+            let sample_indices = sample_row_indices(&unfilled_vrows);
+            let unfilled_samples: Vec<Vec<String>> = sample_indices
+                .iter()
+                .map(|&r| read_sources(store, r))
+                .collect();
+            let pairs_all: Vec<(Vec<String>, String)> = example_rows
+                .iter()
+                .map(|(_, s, t)| (s.clone(), t.clone()))
+                .collect();
+            let (program, used_ex) =
+                if let Some(p) = synthesize_flash_program(&pairs_all, &unfilled_samples) {
+                    (p, &example_rows[..])
+                } else if example_rows.len() >= 2 && example_rows[0].0 == b_top {
+                    let pairs_no_hdr: Vec<(Vec<String>, String)> = example_rows[1..]
+                        .iter()
+                        .map(|(_, s, t)| (s.clone(), t.clone()))
+                        .collect();
+                    let p = synthesize_flash_program(&pairs_no_hdr, &unfilled_samples)?;
+                    (p, &example_rows[1..])
+                } else {
+                    return None;
                 };
-                (p, &example_rows[1..])
+            let examples_are_numeric = used_ex.iter().all(|&(r, _, _)| {
+                matches!(store.get_value_at(r, target_col), CellValue::Number(_))
+            });
+            Some((program, unfilled_vrows, examples_are_numeric, false))
+        };
+
+        // Helper: try overwrite synthesis using explicit seed rows + target rows.
+        let try_seed_overwrite =
+            |seed_vrows: &[u32], target_vrows: Vec<u32>| -> Option<(FlashProgram, Vec<u32>, bool, bool)> {
+                if seed_vrows.is_empty() || target_vrows.is_empty() {
+                    return None;
+                }
+                let take_n = seed_vrows.len().min(32);
+                let ex_rows: Vec<(u32, Vec<String>, String)> = seed_vrows[..take_n]
+                    .iter()
+                    .map(|&r| (r, read_sources(store, r), cell_text(store, r, target_col)))
+                    .collect();
+                let sample_indices = sample_row_indices(&target_vrows);
+                let samples: Vec<Vec<String>> = sample_indices
+                    .iter()
+                    .map(|&r| read_sources(store, r))
+                    .collect();
+                let pairs: Vec<(Vec<String>, String)> =
+                    ex_rows.iter().map(|(_, s, t)| (s.clone(), t.clone())).collect();
+                let prog = synthesize_flash_program(&pairs, &samples)?;
+                let any_differs = sample_indices.iter().zip(samples.iter()).any(|(&r, srcs)| {
+                    prog.apply(srcs)
+                        .is_some_and(|v| !v.is_empty() && v != cell_text(store, r, target_col))
+                });
+                if !any_differs {
+                    return None;
+                }
+                let examples_are_numeric = ex_rows.iter().all(|&(r, _, _)| {
+                    matches!(store.get_value_at(r, target_col), CellValue::Number(_))
+                });
+                Some((prog, target_vrows, examples_are_numeric, true))
+            };
+
+        // Helper: automatic prefix cutpoint inference on a populated row window (no typing history needed).
+        let try_prefix_overwrite = |win_rows: &[u32]| -> Option<(FlashProgram, Vec<u32>, bool, bool)> {
+            if win_rows.len() < 2 {
+                return None;
+            }
+            let max_offset = if win_rows.len() >= 3 { 1usize } else { 0usize };
+            for offset in 0..=max_offset {
+                let slice = &win_rows[offset..];
+                let avail = slice.len();
+                if avail < 2 {
+                    continue;
+                }
+                let max_k = avail.saturating_sub(1).min(16);
+                // Prefer largest valid prefix k >= 2 so all consecutive examples (e.g. H2:H4) are used.
+                for k in (2..=max_k).rev() {
+                    let ex_vrows = &slice[..k];
+                    let rest_vrows = &slice[k..];
+                    let sample_indices = sample_row_indices(rest_vrows);
+                    let samples: Vec<Vec<String>> = sample_indices
+                        .iter()
+                        .map(|&r| read_sources(store, r))
+                        .collect();
+                    let pairs: Vec<(Vec<String>, String)> = ex_vrows
+                        .iter()
+                        .map(|&r| (read_sources(store, r), cell_text(store, r, target_col)))
+                        .collect();
+                    let Some(prog) = synthesize_flash_program(&pairs, &samples) else {
+                        continue;
+                    };
+                    let any_differs = sample_indices.iter().zip(samples.iter()).any(|(&r, srcs)| {
+                        prog.apply(srcs)
+                            .is_some_and(|v| !v.is_empty() && v != cell_text(store, r, target_col))
+                    });
+                    if !any_differs {
+                        continue;
+                    }
+                    let examples_are_numeric = ex_vrows.iter().all(|&r| {
+                        matches!(store.get_value_at(r, target_col), CellValue::Number(_))
+                    });
+                    return Some((prog, rest_vrows.to_vec(), examples_are_numeric, true));
+                }
+                // High-confidence k = 1 fallback (must match all sampled rows & produce non-constant differing values).
+                {
+                    let ex_r = slice[0];
+                    let rest_vrows = &slice[1..];
+                    let sample_indices = sample_row_indices(rest_vrows);
+                    let samples: Vec<Vec<String>> = sample_indices
+                        .iter()
+                        .map(|&r| read_sources(store, r))
+                        .collect();
+                    let pairs = vec![(read_sources(store, ex_r), cell_text(store, ex_r, target_col))];
+                    if let Some(prog) = synthesize_flash_program_pass(&pairs, &samples, true) {
+                        let mut outputs = HashSet::new();
+                        let mut any_differs = false;
+                        for (&r, srcs) in sample_indices.iter().zip(samples.iter()) {
+                            if let Some(v) = prog.apply(srcs) {
+                                if !v.is_empty() {
+                                    if v != cell_text(store, r, target_col) {
+                                        any_differs = true;
+                                    }
+                                    outputs.insert(v);
+                                }
+                            }
+                        }
+                        if any_differs && (outputs.len() >= 2 || rest_vrows.len() == 1) {
+                            let examples_are_numeric = matches!(
+                                store.get_value_at(ex_r, target_col),
+                                CellValue::Number(_)
+                            );
+                            return Some((prog, rest_vrows.to_vec(), examples_are_numeric, true));
+                        }
+                    }
+                }
+            }
+            None
+        };
+
+        if sel.top_row == sel.bottom_row {
+            // Single-row cursor: expand along contiguous non-empty source rows above & below.
+            let seed_row = if row_has_any_fast(store, sel.top_row, &source_cols) {
+                sel.top_row
+            } else if sel.top_row > 0 && row_has_any_fast(store, sel.top_row - 1, &source_cols) {
+                sel.top_row - 1
             } else {
                 return String::from("{\"filled\":0,\"pattern\":\"\",\"appliedRange\":null}");
             };
+            let b_top = expand_band_up(seed_row);
+            let b_bot = expand_band_down(seed_row);
 
-        // Check whether all example cells in target_col were stored as plain numbers (so numeric
-        // extractions like `"INV-42"` -> `42` preserve numeric type, while IDs/phones stay Text).
-        let examples_are_numeric = used_examples.iter().all(|&(r, _, _)| {
-            matches!(store.get_value_at(r, target_col), CellValue::Number(_))
-        });
+            // First try classic blank-target mode if any blank target rows exist in the band.
+            chosen = try_blank_mode(b_top, b_bot);
 
-        // 6. Compute outputs for all remaining empty rows in `[band_top..=band_bottom]`.
-        let mut to_fill: Vec<(u32, String)> = Vec::new();
-        for (r, srcs) in &unfilled_rows {
-            if let Some(val) = program.apply(srcs) {
+            // If target column is already populated, use recent manual seeds or prefix cutpoint!
+            if chosen.is_none() {
+                let mut seeds_in_band: Vec<u32> = recent_seed_vrows
+                    .iter()
+                    .copied()
+                    .filter(|&r| r >= b_top && r <= b_bot)
+                    .collect();
+                seeds_in_band.sort_unstable();
+                if !seeds_in_band.is_empty() {
+                    let first_seed = seeds_in_band[0];
+                    let target_vrows: Vec<u32> = (first_seed..=b_bot)
+                        .filter(|&r| {
+                            !recent_seed_vrows.contains(&r)
+                                && !is_protected_target(store, r, target_col)
+                                && row_has_any_fast(store, r, &source_cols)
+                        })
+                        .collect();
+                    chosen = try_seed_overwrite(&seeds_in_band, target_vrows);
+                }
+            }
+            if chosen.is_none() {
+                let win_rows: Vec<u32> = (b_top..=b_bot)
+                    .filter(|&r| {
+                        !is_protected_target(store, r, target_col)
+                            && row_has_any_fast(store, r, &source_cols)
+                            && cell_non_empty_fast(store, r, target_col)
+                    })
+                    .collect();
+                chosen = try_prefix_overwrite(&win_rows);
+            }
+        } else {
+            // Multi-row selection: respect selection bounds whenever `sel` contains target rows to fill/overwrite!
+            let has_blank_in_sel = (sel.top_row..=sel.bottom_row).any(|r| {
+                !is_protected_target(store, r, target_col)
+                    && row_has_any_fast(store, r, &source_cols)
+                    && !cell_non_empty_fast(store, r, target_col)
+            });
+
+            if has_blank_in_sel {
+                // Classic blank-target fill STRICTLY inside `sel`.
+                chosen = try_blank_mode(sel.top_row, sel.bottom_row);
+            } else {
+                // Every eligible row inside `sel` is already populated.
+                let eligible_in_sel: Vec<u32> = (sel.top_row..=sel.bottom_row)
+                    .filter(|&r| {
+                        !is_protected_target(store, r, target_col)
+                            && row_has_any_fast(store, r, &source_cols)
+                    })
+                    .collect();
+                let mut seeds_in_sel: Vec<u32> = eligible_in_sel
+                    .iter()
+                    .copied()
+                    .filter(|r| recent_seed_vrows.contains(r))
+                    .collect();
+                seeds_in_sel.sort_unstable();
+
+                // (a) Partial manual seeds inside `sel` (e.g. H2:H4 typed, user selected H2:H17) -> overwrite ONLY H5:H17!
+                if !seeds_in_sel.is_empty() && seeds_in_sel.len() < eligible_in_sel.len() {
+                    let first_seed = seeds_in_sel[0];
+                    let target_vrows: Vec<u32> = eligible_in_sel
+                        .iter()
+                        .copied()
+                        .filter(|&r| r >= first_seed && !recent_seed_vrows.contains(&r))
+                        .collect();
+                    chosen = try_seed_overwrite(&seeds_in_sel, target_vrows);
+                }
+
+                // (b) No partial manual seeds -> try automatic prefix cutpoint STRICTLY inside `sel`
+                //     (unless every row in `sel` is a freshly typed seed like H2:H4!).
+                if chosen.is_none()
+                    && (seeds_in_sel.is_empty() || seeds_in_sel.len() < eligible_in_sel.len())
+                {
+                    chosen = try_prefix_overwrite(&eligible_in_sel);
+                }
+
+                // (c) User selected ONLY the example cells (e.g. H2:H4) -> expand downward along contiguous source rows!
+                if chosen.is_none() {
+                    let b_bot = expand_band_down(sel.bottom_row);
+                    if b_bot > sel.bottom_row {
+                        // First try filling blank rows below `sel` (classic `select examples -> Ctrl+E`).
+                        chosen = try_blank_mode(sel.top_row, b_bot);
+                        // If rows below `sel` are also populated (e.g. old `"0001"`), overwrite them using `sel` as examples!
+                        if chosen.is_none() && !eligible_in_sel.is_empty() {
+                            let target_vrows: Vec<u32> = (sel.bottom_row + 1..=b_bot)
+                                .filter(|&r| {
+                                    !is_protected_target(store, r, target_col)
+                                        && row_has_any_fast(store, r, &source_cols)
+                                })
+                                .collect();
+                            chosen = try_seed_overwrite(&eligible_in_sel, target_vrows);
+                        }
+                    }
+                }
+            }
+        }
+
+        let Some((program, target_vrows, examples_are_numeric, overwrite_mode)) = chosen else {
+            return String::from("{\"filled\":0,\"pattern\":\"\",\"appliedRange\":null}");
+        };
+
+        // 4. Compute outputs streaming over `target_vrows`, reading ONLY the source column(s)
+        //    actually referenced by `program` (fast even on 227,704 rows).
+        let used_src_indices = program.used_cols();
+        let mut to_fill: Vec<(u32, String)> = Vec::with_capacity(target_vrows.len().min(65_536));
+        let mut row_srcs: Vec<String> = vec![String::new(); source_cols.len()];
+        for &r in &target_vrows {
+            for &si in &used_src_indices {
+                row_srcs[si] = cell_text(store, r, source_cols[si]);
+            }
+            if let Some(val) = program.apply(&row_srcs) {
                 if !val.is_empty() {
-                    to_fill.push((*r, val));
+                    if overwrite_mode && val == cell_text(store, r, target_col) {
+                        let same_kind = if examples_are_numeric {
+                            matches!(store.get_value_at(r, target_col), CellValue::Number(_))
+                        } else {
+                            matches!(store.get_value_at(r, target_col), CellValue::Text(_))
+                        };
+                        if same_kind {
+                            continue;
+                        }
+                    }
+                    to_fill.push((r, val));
                 }
             }
         }
@@ -2554,8 +3493,8 @@ impl WorkbookEngine {
             return String::from("{\"filled\":0,\"pattern\":\"\",\"appliedRange\":null}");
         }
 
-        let first_filled = to_fill.first().map_or(band_top, |&(r, _)| r);
-        let last_filled = to_fill.last().map_or(band_bottom, |&(r, _)| r);
+        let first_filled = to_fill.first().map_or(sel.top_row, |&(r, _)| r);
+        let last_filled = to_fill.last().map_or(sel.bottom_row, |&(r, _)| r);
         let filled_count = to_fill.len() as u32;
         let pattern_desc = program.pattern_label();
         let now_ms = self.last_now_ms;
@@ -2589,6 +3528,9 @@ impl WorkbookEngine {
 
         if write_res.is_err() {
             return String::from("{\"filled\":0,\"pattern\":\"\",\"appliedRange\":null}");
+        }
+        if let Some(target_cid) = self.wb.sheets[sheet_u16 as usize].cols.id_at(target_col) {
+            self.recent_flash_seeds.clear_col(sheet_id, target_cid);
         }
 
         let mut out = String::new();
@@ -3477,7 +4419,6 @@ impl WorkbookEngine {
         }
     }
 
-    /* ---------------------------------------------------------------- Local Filter Views */
 
     /// Lists all local filter views saved on `sheet` as JSON:
     /// `[{"id": string, "name": string, "active": bool, "criteriaCount": number, "hiddenCount": number}]`.

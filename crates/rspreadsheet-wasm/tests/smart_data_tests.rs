@@ -1068,3 +1068,237 @@ fn remove_duplicates_matches_cleanup_suggestions_and_currency_plus_col_indices()
         "{cs_sugg}"
     );
 }
+
+#[test]
+fn flash_fill_overwrites_existing_column_worknv_screenshot_all_selection_modes_and_undo() {
+    use rspreadsheet_xlsx::{EmptyFormulaSource, write_xlsx_bytes};
+
+    // Reproduce exact user WorkNV layout:
+    // Col 2 (C): 客户下单日期 ("2026-11-30", ...)
+    // Col 5 (F): 客户单号 ("IVL2611250093", ...)
+    // Col 6 (G): 销售单号 ("SO26113000375", ...)
+    // Col 7 (H): 销售项次 (pre-populated with "'0001" across rows 1..=19!)
+    // Col 8 (I): 生产通知单号 ("CO26113001180", ...)
+    let sample_dates = [
+        "2026-11-30",
+        "2026-11-25",
+        "2026-11-27",
+        "2026-11-16",
+        "2026-11-30",
+        "2026-11-19",
+        "2026-12-01",
+        "2026-12-02",
+        "2026-12-03",
+        "2026-12-04",
+        "2026-12-05",
+        "2026-12-06",
+        "2026-12-07",
+        "2026-12-08",
+        "2026-12-09",
+        "2026-12-10",
+        "2026-12-11",
+        "2026-12-12",
+        "2026-12-13",
+    ];
+    let build_worknv_xlsx = |pre_seed_h2_h4: bool| -> Vec<u8> {
+        let mut wb = rspreadsheet_model::Workbook::empty();
+        let mut sh = rspreadsheet_model::SheetStore::with_dimensions(
+            rspreadsheet_model::SheetId(0),
+            "Sheet1",
+            25,
+            10,
+        );
+        let headers = [
+            (0, "公司"),
+            (2, "客户下单日期"),
+            (5, "客户单号"),
+            (6, "销售单号"),
+            (7, "销售项次"),
+            (8, "生产通知单号"),
+        ];
+        let r0 = sh.rows.id_at(0).unwrap();
+        for (c, txt) in headers {
+            let cid = sh.cols.id_at(c).unwrap();
+            let sid = wb.strings.intern(txt);
+            sh.set_value(r0, cid, rspreadsheet_model::CellValue::Text(sid));
+        }
+        let s0001 = wb.strings.intern("0001");
+        for (idx, dt) in sample_dates.iter().enumerate() {
+            let r = (idx + 1) as u32;
+            let rid = sh.rows.id_at(r).unwrap();
+            let yymmdd = format!("{}{}{}", &dt[2..4], &dt[5..7], &dt[8..10]);
+            let s_co = wb.strings.intern("VN");
+            let s_dt = wb.strings.intern(dt);
+            let s_po = wb.strings.intern(&format!("IVL{yymmdd}00{:02}", idx + 1));
+            let s_so = wb.strings.intern(&format!("SO{yymmdd}00{:03}", idx + 375));
+            let s_mo = wb.strings.intern(&format!("CO{yymmdd}01{:03}", idx + 180));
+            sh.set_value(rid, sh.cols.id_at(0).unwrap(), rspreadsheet_model::CellValue::Text(s_co));
+            sh.set_value(rid, sh.cols.id_at(2).unwrap(), rspreadsheet_model::CellValue::Text(s_dt));
+            sh.set_value(rid, sh.cols.id_at(5).unwrap(), rspreadsheet_model::CellValue::Text(s_po));
+            sh.set_value(rid, sh.cols.id_at(6).unwrap(), rspreadsheet_model::CellValue::Text(s_so));
+            if pre_seed_h2_h4 && idx < 3 {
+                let n: f64 = yymmdd.parse().unwrap();
+                sh.set_value(rid, sh.cols.id_at(7).unwrap(), rspreadsheet_model::CellValue::Number(n));
+            } else {
+                sh.set_value(rid, sh.cols.id_at(7).unwrap(), rspreadsheet_model::CellValue::Text(s0001));
+            }
+            sh.set_value(rid, sh.cols.id_at(8).unwrap(), rspreadsheet_model::CellValue::Text(s_mo));
+        }
+        wb.push_sheet(sh).unwrap();
+        write_xlsx_bytes(&wb, &EmptyFormulaSource).unwrap()
+    };
+
+    let raw_xlsx = build_worknv_xlsx(false);
+
+    // Mode A: User types H2=261130, H3=261125, H4=261127, selects H2:H17 (rows 1..=16), presses Ctrl+E!
+    {
+        let mut e = WorkbookEngine::load_bytes_native(&raw_xlsx, false).unwrap();
+        e.set_cell_input_native(0, 1, 7, "261130", NOW).unwrap();
+        e.set_cell_input_native(0, 2, 7, "261125", NOW + 1.0).unwrap();
+        e.set_cell_input_native(0, 3, 7, "261127", NOW + 2.0).unwrap();
+
+        let res = e.flash_fill(0, 1, 7, 16, 7);
+        assert!(res.contains("\"filled\":13"), "Mode A H2:H17 failed: {res}");
+        // Header H1 untouched!
+        assert_eq!(e.get_cell_display(0, 0, 7), "销售项次");
+        // H5..H17 filled as numbers matching G5..G17!
+        assert_eq!(e.get_cell_display(0, 4, 7), "261116");
+        assert!(e.cell_snapshot(0, 4, 7).contains("\"valueKind\":\"number\""));
+        assert_eq!(e.get_cell_display(0, 5, 7), "261130");
+        assert_eq!(e.get_cell_display(0, 6, 7), "261119");
+        assert_eq!(e.get_cell_display(0, 16, 7), "261210");
+        // Rows BELOW selection H18..H20 MUST stay untouched ("0001")!
+        assert_eq!(e.get_cell_display(0, 17, 7), "0001");
+        assert_eq!(e.get_cell_display(0, 18, 7), "0001");
+        assert_eq!(e.get_cell_display(0, 19, 7), "0001");
+
+        // Single Undo restores H5:H17 back to "0001" while keeping H2:H4!
+        assert!(e.undo(NOW + 10.0));
+        assert_eq!(e.get_cell_display(0, 1, 7), "261130");
+        assert_eq!(e.get_cell_display(0, 4, 7), "0001");
+        assert_eq!(e.get_cell_display(0, 16, 7), "0001");
+    }
+
+    // Mode B: User types H2:H4, selects ONLY H2:H4 (rows 1..=3), presses Ctrl+E -> expands down to H20!
+    {
+        let mut e = WorkbookEngine::load_bytes_native(&raw_xlsx, false).unwrap();
+        e.set_cell_input_native(0, 1, 7, "261130", NOW).unwrap();
+        e.set_cell_input_native(0, 2, 7, "261125", NOW + 1.0).unwrap();
+        e.set_cell_input_native(0, 3, 7, "261127", NOW + 2.0).unwrap();
+
+        let res = e.flash_fill(0, 1, 7, 3, 7);
+        assert!(res.contains("\"filled\":16"), "Mode B H2:H4 failed: {res}");
+        assert_eq!(e.get_cell_display(0, 0, 7), "销售项次");
+        assert_eq!(e.get_cell_display(0, 4, 7), "261116");
+        assert_eq!(e.get_cell_display(0, 19, 7), "261213");
+    }
+
+    // Mode C: User types H2:H4, single cursor on H4 (or H5), presses Ctrl+E -> expands down to H20!
+    for cursor_row in [3u32, 4u32] {
+        let mut e = WorkbookEngine::load_bytes_native(&raw_xlsx, false).unwrap();
+        e.set_cell_input_native(0, 1, 7, "261130", NOW).unwrap();
+        e.set_cell_input_native(0, 2, 7, "261125", NOW + 1.0).unwrap();
+        e.set_cell_input_native(0, 3, 7, "261127", NOW + 2.0).unwrap();
+
+        let res = e.flash_fill(0, cursor_row, 7, cursor_row, 7);
+        assert!(
+            res.contains("\"filled\":16"),
+            "Mode C cursor row {cursor_row} failed: {res}"
+        );
+        assert_eq!(e.get_cell_display(0, 0, 7), "销售项次");
+        assert_eq!(e.get_cell_display(0, 4, 7), "261116");
+        assert_eq!(e.get_cell_display(0, 19, 7), "261213");
+    }
+
+    // Mode D: NO manual typing history (H2:H4 already saved in file above H5:H20="0001") -> prefix cutpoint!
+    {
+        let preseeded_xlsx = build_worknv_xlsx(true);
+        let mut e = WorkbookEngine::load_bytes_native(&preseeded_xlsx, false).unwrap();
+        let res = e.flash_fill(0, 1, 7, 16, 7);
+        assert!(res.contains("\"filled\":13"), "Mode D prefix inference failed: {res}");
+        assert_eq!(e.get_cell_display(0, 4, 7), "261116");
+        assert_eq!(e.get_cell_display(0, 16, 7), "261210");
+        assert_eq!(e.get_cell_display(0, 17, 7), "0001");
+    }
+}
+
+#[test]
+fn flash_fill_date_reformat_right_neighbor_gap_brackets_padding_and_variable_prefix_digits() {
+    // 1. Date reformat (YYYY-MM-DD -> YYMMDD & DD/MM/YYYY)
+    let mut e_date = seeded_engine(
+        "vi-VN",
+        &[
+            &["2026-11-30", "261130", "30/11/2026"],
+            &["2026-11-25", "", ""],
+            &["2026-01-05", "", ""],
+        ],
+    );
+    let r1 = e_date.flash_fill(0, 0, 1, 2, 1);
+    assert!(r1.contains("\"filled\":2"), "{r1}");
+    assert!(r1.contains("\"pattern\":\"date-reformat\""), "{r1}");
+    assert_eq!(e_date.get_cell_display(0, 1, 1), "261125");
+    assert_eq!(e_date.get_cell_display(0, 2, 1), "260105");
+
+    let r2 = e_date.flash_fill(0, 0, 2, 2, 2);
+    assert!(r2.contains("\"filled\":2"), "{r2}");
+    assert_eq!(e_date.get_cell_display(0, 1, 2), "25/11/2026");
+    assert_eq!(e_date.get_cell_display(0, 2, 2), "05/01/2026");
+
+    // 2. Right-side source column works EVEN WHEN left column is populated with unrelated data!
+    let mut e_lr = seeded_engine(
+        "vi-VN",
+        &[
+            &["noise-A", "01180", "CO26113001180"],
+            &["noise-B", "", "CO26112501691"],
+            &["noise-C", "", "CO26112701070"],
+        ],
+    );
+    let r_lr = e_lr.flash_fill(0, 0, 1, 2, 1);
+    assert!(r_lr.contains("\"filled\":2"), "{r_lr}");
+    assert_eq!(e_lr.get_cell_display(0, 1, 1), "01691");
+    assert_eq!(e_lr.get_cell_display(0, 2, 1), "01070");
+
+    // 3. Stepping across 1 blank column (Col A -> blank Col B -> Target Col C)
+    let mut e_gap = seeded_engine(
+        "vi-VN",
+        &[
+            &["Áo thun (SKU-101)", "", "SKU-101"],
+            &["Quần jean (SKU-205)", "", ""],
+            &["Giày thể thao (SKU-309)", "", ""],
+        ],
+    );
+    let r_gap = e_gap.flash_fill(0, 0, 2, 2, 2);
+    assert!(r_gap.contains("\"filled\":2"), "{r_gap}");
+    assert!(r_gap.contains("\"pattern\":\"between\""), "{r_gap}");
+    assert_eq!(e_gap.get_cell_display(0, 1, 2), "SKU-205");
+    assert_eq!(e_gap.get_cell_display(0, 2, 2), "SKU-309");
+
+    // 4. Zero-padding ("1" -> "'0001") & unpadding ("'0001" -> "1")
+    let mut e_pad = seeded_engine(
+        "vi-VN",
+        &[
+            &["1", "'0001"],
+            &["12", ""],
+            &["345", ""],
+        ],
+    );
+    let r_pad = e_pad.flash_fill(0, 0, 1, 2, 1);
+    assert!(r_pad.contains("\"filled\":2"), "{r_pad}");
+    assert_eq!(e_pad.get_cell_display(0, 1, 1), "0012");
+    assert_eq!(e_pad.get_cell_display(0, 2, 1), "0345");
+
+    // 5. Variable-length alpha prefix digit-run slice ("SO26113000375", "ORD26112500489" -> "261130", "261125")
+    let mut e_var = seeded_engine(
+        "vi-VN",
+        &[
+            &["SO26113000375", "261130"],
+            &["ORD26112500489", "261125"],
+            &["X26112700159", ""],
+            &["ORDER26111600183", ""],
+        ],
+    );
+    let r_var = e_var.flash_fill(0, 0, 1, 3, 1);
+    assert!(r_var.contains("\"filled\":2"), "{r_var}");
+    assert_eq!(e_var.get_cell_display(0, 2, 1), "261127");
+    assert_eq!(e_var.get_cell_display(0, 3, 1), "261116");
+}
