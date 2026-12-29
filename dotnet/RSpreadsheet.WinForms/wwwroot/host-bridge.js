@@ -525,8 +525,8 @@ async function bootstrap() {
     if (unsub) {
       try {
         unsub();
-      } catch {
-        // Best-effort unsubscribe
+      } catch (err) {
+        console.debug('[rspreadsheet-winforms] Collab unsubscribe failed during teardown:', err);
       }
     }
 
@@ -534,22 +534,22 @@ async function bootstrap() {
     if (isCurrent && detach) {
       try {
         detach();
-      } catch {
-        // Best-effort detach
+      } catch (err) {
+        console.debug('[rspreadsheet-winforms] Collab detach failed during teardown:', err);
       }
     }
 
     if (client) {
       try {
         await client.disconnect();
-      } catch {
-        // Ignore transport error during teardown
+      } catch (err) {
+        console.debug('[rspreadsheet-winforms] Collab disconnect failed during teardown:', err);
       } finally {
         if (typeof client.dispose === 'function') {
           try {
             await client.dispose();
-          } catch {
-            // Ignore disposal error during teardown
+          } catch (err) {
+            console.debug('[rspreadsheet-winforms] Collab dispose failed during teardown:', err);
           }
         }
       }
@@ -565,50 +565,12 @@ async function bootstrap() {
   }
 
   async function disconnectCollabInternal(emitDisconnected = true) {
-    const client = activeCollabSession;
-    const unsub = unsubCollabCallbacks;
-    const detach = detachCollabFromElement;
-    activeCollabSession = null;
-    unsubCollabCallbacks = null;
-    detachCollabFromElement = null;
-
-    if (unsub) {
-      try {
-        unsub();
-      } catch {
-        // Best-effort unsubscribe
-      }
-    }
-    if (detach) {
-      try {
-        detach();
-      } catch {
-        // Best-effort detach
-      }
-    }
-    if (client) {
-      try {
-        await client.disconnect();
-      } catch {
-        // Ignore transport error during teardown
-      } finally {
-        if (typeof client.dispose === 'function') {
-          try {
-            await client.dispose();
-          } catch {
-            // Ignore disposal error during teardown
-          }
-        }
-      }
-    }
-
-    if (emitDisconnected) {
-      postEvent('rs-collab-state-change', {
-        state: 'disconnected',
-        peerCount: 0,
-        errorMessage: null,
-      });
-    }
+    return cleanupCollabSession(
+      activeCollabSession,
+      unsubCollabCallbacks,
+      detachCollabFromElement,
+      emitDisconnected,
+    );
   }
 
   function applyConfig(params) {
@@ -1195,8 +1157,8 @@ async function bootstrap() {
       } finally {
         try {
           webview.releaseBuffer(sharedBuf);
-        } catch {
-          // Ignore if host already closed buffer
+        } catch (releaseErr) {
+          console.debug('[rspreadsheet-winforms] SharedBuffer already closed by host:', releaseErr);
         }
       }
 

@@ -61,28 +61,28 @@ Mọi tỉ lệ tương phản dưới đây tính bằng công thức WCAG 2.1:
 
 | Token CSS | Canvas Key | Light Mode | Dark Mode | Tỉ lệ tương phản WCAG (đã tính đo) | Vai trò sử dụng |
 |---|---|---:|---:|---|---|
-| `--rs-bg-page` | `pageBg` | `#FAF8F5` | `#221F1C` | — | Nền trang ngoài thẻ lưới (`ContentSurface`). |
-| `--rs-bg-surface` | `cellBg` | `#FFFFFF` | `#2B2724` | — | Nền ô mặc định, thẻ, thanh công cụ, popup (`CardSurface`). |
-| `--rs-bg-header` | `headerBg` | `#F6F3EF` | `#322E29` | — | Nền header cột/dòng (`GridSheetHeaderBg`). |
-| `--rs-bg-subtle` | `footerBg` | `#FBFAF8` | `#262320` | — | Nền chân thẻ, dòng xen kẽ kiểu Table, ô chọn trên ribbon. |
-| `--rs-bg-hover` | `hoverBg` | `#F4F1EC` | `#332E2A` | — | Nền rê chuột cho nút, mục menu, hàng bộ lọc. |
-| `--rs-bg-active` | `pressedBg` | `#EDE9E2` | `#3B362F` | — | Nền lúc nhấn giữ nút / trạng thái bật trung tính. |
-| `--rs-text-primary` | `cellText` | `#22252A` | `#EDE9E4` | **L: 15,37:1** · **D: 12,25:1** *(trên surface)* | Chữ dữ liệu ô, tiêu đề, chữ header kiểu Table. |
-| `--rs-text-label` | `labelText` | `#4A4F56` | `#C5BFB6` | **L: 8,25:1** · **D: 8,11:1** | Nhãn nút thứ cấp, biểu tượng mặc định, tiêu đề mục popup. |
-| `--rs-text-secondary` | `secondaryText` | `#565B62` | `#B3ACA3` | **L: 6,84:1** · **D: 6,59:1** | Văn bản mô tả, chú giải trạng thái. |
-| `--rs-text-muted` | `headerText` | `#6B6F76` | `#A49E96` | **L: 5,05:1** (surface), **4,56:1** (header) · **D: 5,58:1** (surface), **5,08:1** (header) | Chữ header cột `A/B/C`, số dòng, phụ đề, phím tắt, placeholder. |
-| `--rs-text-disabled` | `disabledText` | `#A3A7AD` | `#6E6961` | *(WCAG miễn cho phần tử khóa)* | Chữ & biểu tượng trạng thái không khả dụng (`disabled`). |
-| `--rs-gridline` | `gridLine` | `#EFECE7` | `#3B362F` | Trang trí *(dịu mắt)* | Đường kẻ giữa các ô dữ liệu. |
-| `--rs-border` | `headBorder` | `#E8E4DE` | `#3B362F` | Trang trí | Viền đáy header cột, viền phải header dòng, viền thẻ/popup. |
-| `--rs-border-strong` | `borderStrong` | `#D8D2C9` | `#4A443C` | Phân tách mạnh | Viền nút thứ cấp, viền hộp nhóm. |
-| `--rs-border-control` | `controlBorder` | `#8F8980` | `#7A736A` | **L: 3,47:1** · **D: 3,16:1** *(≥ 3:1)* | Viền ô nhập liệu (`input`), hộp kiểm (`checkbox`), công tắc chưa bật. |
-| `--rs-separator` | `separator` | `#EFEBE4` | `#37322B` | Trang trí | Đường ngăn giữa các nhóm ribbon và nhóm menu ngữ cảnh. |
-| `--rs-accent` | `accent` | `#4295F5` | `#4295F5` | **L: 3,07:1** · **D: 4,83:1** *(≥ 3:1 đồ họa)* | **Màu nhấn duy nhất:** viền vùng chọn, thanh nhấn header, fill-handle, vòng `focus-visible`. |
-| `--rs-accent-strong` | `accentStrong` | `#1D6AD0` | `#1D6AD0` | **5,22:1** với chữ `#FFFFFF` *(Hover `#1757B0`: 6,94:1)* | Nền nút hành động chính (Xuất Excel, Áp dụng, OK) mang chữ trắng. |
-| `--rs-accent-text` | `accentText` | `#306EC3` | `#6EB0F8` | **L: 5,07:1** (surface), **4,52:1** (soft) · **D: 6,51:1** (surface), **4,85:1** (soft) | Chữ liên kết, chữ header đang chọn, chữ nút bật (`Active`), biểu tượng phễu lọc đang bật. |
-| `--rs-accent-indicator` | `accentIndicator` | `#2E7DE0` | `#4295F5` | **L: 3,66:1** (soft), **4,10:1** (surface) · **D: 4,83:1** | Vòng focus bàn phím trên nền soft, chỉ báo mũi tên sắp xếp đang bật. |
-| `--rs-accent-soft` | `selectedHeaderBg` | `#EAF3FE` | `#303D4E` | — | Nền header cột/dòng đang chọn, nền dòng chọn kiểu Table, nền nút bật. |
-| `--rs-on-accent` | `onAccent` | `#FFFFFF` | `#FFFFFF` | **5,22:1** trên `--rs-accent-strong` | Chữ/biểu tượng trên nền `--rs-accent-strong` và thẻ tên đồng đội. |
+| `--rs-bg-page` | `pageBg` | `#F8F9FA` | `#181A1D` | — | Nền trang ngoài thẻ lưới (`ContentSurface`). |
+| `--rs-bg-surface` | `cellBg` | `#FFFFFF` | `#1E2024` | — | Nền ô mặc định, thẻ, thanh công cụ, popup (`CardSurface`). |
+| `--rs-bg-header` | `headerBg` | `#F8F9FA` | `#26292E` | — | Nền header cột/dòng (`GridSheetHeaderBg`). |
+| `--rs-bg-subtle` | `footerBg` | `#F8F9FA` | `#1B1D21` | — | Nền chân thẻ, dòng xen kẽ kiểu Table, ô chọn trên ribbon. |
+| `--rs-bg-hover` | `hoverBg` | `#EDF2FA` | `#2A2E35` | — | Nền rê chuột cho nút, mục menu, hàng bộ lọc. |
+| `--rs-bg-active` | `pressedBg` | `#E4E7EB` | `#32363E` | — | Nền lúc nhấn giữ nút / trạng thái bật trung tính. |
+| `--rs-text-primary` | `cellText` | `#1F1F1F` | `#F1F3F5` | **L: 16,48:1** · **D: 14,67:1** *(trên surface)* | Chữ dữ liệu ô sắc nét ClearType, tiêu đề, chữ header kiểu Table. |
+| `--rs-text-label` | `labelText` | `#30343A` | `#D5D8DF` | **L: 12,56:1** · **D: 11,40:1** | Nhãn nút thứ cấp, biểu tượng mặc định, tiêu đề mục popup. |
+| `--rs-text-secondary` | `secondaryText` | `#444746` | `#B8BCC4` | **L: 9,50:1** · **D: 8,60:1** | Văn bản mô tả, chú giải trạng thái. |
+| `--rs-text-muted` | `headerText` | `#3C4043` | `#C4C7CE` | **L: 10,50:1** (surface), **9,97:1** (header) · **D: 9,68:1** (surface), **8,53:1** (header) | Chữ header cột `A/B/C`, số dòng `1..N` rõ nét chuẩn Google Sheets/Excel. |
+| `--rs-text-disabled` | `disabledText` | `#80868B` | `#6E737D` | *(WCAG miễn cho phần tử khóa)* | Chữ & biểu tượng trạng thái không khả dụng (`disabled`). |
+| `--rs-gridline` | `gridLine` | `#DCDFE4` | `#32363E` | Trang trí *(tách bạch rõ ô)* | Đường kẻ giữa các ô dữ liệu. |
+| `--rs-border` | `headBorder` | `#C7CBD1` | `#383D47` | Trang trí | Viền đáy header cột, viền phải header dòng, viền thẻ/popup. |
+| `--rs-border-strong` | `borderStrong` | `#B8BEC6` | `#484E5A` | Phân tách mạnh | Viền nút thứ cấp, viền hộp nhóm. |
+| `--rs-border-control` | `controlBorder` | `#747775` | `#828894` | **L: 4,53:1** · **D: 4,60:1** *(≥ 3:1)* | Viền ô nhập liệu (`input`), hộp kiểm (`checkbox`), công tắc chưa bật. |
+| `--rs-separator` | `separator` | `#E1E3E6` | `#2F333B` | Trang trí | Đường ngăn giữa các nhóm ribbon và nhóm menu ngữ cảnh. |
+| `--rs-accent` | `accent` | `#1A73E8` | `#4C8DF6` | **L: 4,50:1** · **D: 5,14:1** *(≥ 3:1 đồ họa)* | **Màu nhấn duy nhất:** viền vùng chọn, thanh nhấn header, fill-handle, vòng `focus-visible`. |
+| `--rs-accent-strong` | `accentStrong` | `#1557B0` | `#1557B0` | **6,95:1** với chữ `#FFFFFF` *(Hover `#174EA6`: 7,89:1)* | Nền nút hành động chính (Xuất Excel, Áp dụng, OK) mang chữ trắng. |
+| `--rs-accent-text` | `accentText` | `#0B57D0` | `#8AB4F8` | **L: 6,39:1** (surface), **4,92:1** (soft) · **D: 8,04:1** (surface), **6,49:1** (soft) | Chữ liên kết, chữ header đang chọn, chữ nút bật (`Active`), biểu tượng phễu lọc đang bật. |
+| `--rs-accent-indicator` | `accentIndicator` | `#1A73E8` | `#669DF6` | **L: 3,47:1** (soft), **4,50:1** (surface) · **D: 5,02:1** | Vòng focus bàn phím trên nền soft, chỉ báo mũi tên sắp xếp đang bật. |
+| `--rs-accent-soft` | `selectedHeaderBg` | `#D3E3FD` | `#1F3047` | — | Nền header cột/dòng đang chọn (`#D3E3FD` chuẩn Google Sheets), nền nút bật. |
+| `--rs-on-accent` | `onAccent` | `#FFFFFF` | `#FFFFFF` | **6,95:1** trên `--rs-accent-strong` | Chữ/biểu tượng trên nền `--rs-accent-strong` và thẻ tên đồng đội. |
 
 ### 3.2. Màu trạng thái ngữ nghĩa (luôn đi kèm chữ hoặc biểu tượng)
 
@@ -105,7 +105,7 @@ Mọi tỉ lệ tương phản dưới đây tính bằng công thức WCAG 2.1:
 | **Lead Corner Triangle** | `#CFC8BF` | `#4A443D` | Tam giác phẳng `8×8px` góc dưới-phải ô chọn tất cả, cách mép `4px`. |
 | **Marching Ants (Copy/Cut)** | Nét `#22252A` (`2px`, dash `[4, 4]`), lót `#FFFFFF` (`4px`) | Nét `#EDE9E4` (`2px`, dash `[4, 4]`), lót `#2B2724` (`4px`) | Tương phản **L: 15,37:1** / **D: 12,25:1**. Lớp lót `MarchingAntsGapColor` vẽ trước để nét đứt không bị chìm vào viền chọn xanh. Tốc độ pha ~`10fps` (dừng khi `prefers-reduced-motion`). |
 | **Frozen Edge Shadow** | `linear-gradient`: `rgba(34, 30, 26, 0.14)` → `rgba(34, 30, 26, 0)` (`6px`) | `linear-gradient`: `rgba(0, 0, 0, 0.42)` → `rgba(0, 0, 0, 0)` (`6px`) | **Không** vẽ đường kẻ xám cứng. Chỉ vẽ bên phải cột cố định khi `scrollX > 0` (chỉ kéo dài tới đáy hàng cuối) và bên dưới hàng cố định khi `scrollY > 0`. |
-| **Floating Scrollbar Thumb** | `#D6D0C8` (hover `#B8B1A7`) | `#4A443D` (hover `#6E675E`) | Dày `6px` bo `3px`, cách mép lưới `3px`, nổi trên ô (có tuỳ chọn `docked` rãnh `10px` để không che ô cuối). |
+| **Docked Scrollbar Gutter & Pill Thumb** | Rãnh `#F8F9FA` (viền `#E1E3E1`), con trượt `#C4C7C5` (hover `#9AA0A6`, kéo `#80868B`) | Rãnh `#1B1F24` (viền `#2D333B`), con trượt `#5F6368` (hover `#80868B`, kéo `#BDC1C6`) | Rãnh chuyên biệt `14px` tách rời không che ô; con trượt viên thuốc dày `8px` (hover/kéo nở `10px`), dài tối thiểu dọc `40px` / ngang `48px`, `cursor: default`. |
 | **Find Match Wash (trên ô)** | `rgba(245, 158, 11, 0.19)` (ô khớp hiện tại `0.34` + viền `#D97706`) | `rgba(243, 188, 99, 0.22)` (ô khớp hiện tại `0.38` + viền `#F3BC63`) | Phủ dưới chữ ô để không che nội dung. |
 
 ### 3.4. Quy tắc `CellInkMap` cho Dark Mode (hiển thị không làm hỏng dữ liệu `.xlsx`)
@@ -189,8 +189,12 @@ Bảng 12 sắc màu hiện diện cộng tác chuẩn bảng tính Warm Stone, 
   --rs-marching-ants: #22252A;
   --rs-marching-ants-gap: #FFFFFF;
   --rs-frozen-shadow: rgba(34, 30, 26, 0.14);
-  --rs-scroll-thumb: #D6D0C8;
-  --rs-scroll-thumb-hover: #B8B1A7;
+  --rs-scrollbar-gutter: 14px;
+  --rs-scroll-track: #F8F9FA;
+  --rs-scroll-track-border: #E1E3E1;
+  --rs-scroll-thumb: #C4C7C5;
+  --rs-scroll-thumb-hover: #9AA0A6;
+  --rs-scroll-thumb-active: #80868B;
   --rs-lead-triangle: #CFC8BF;
 
   --rs-radius-sm: 6px;
@@ -244,8 +248,12 @@ Bảng 12 sắc màu hiện diện cộng tác chuẩn bảng tính Warm Stone, 
   --rs-marching-ants: #EDE9E4;
   --rs-marching-ants-gap: #2B2724;
   --rs-frozen-shadow: rgba(0, 0, 0, 0.42);
-  --rs-scroll-thumb: #4A443D;
-  --rs-scroll-thumb-hover: #6E675E;
+  --rs-scrollbar-gutter: 14px;
+  --rs-scroll-track: #1B1F24;
+  --rs-scroll-track-border: #2D333B;
+  --rs-scroll-thumb: #5F6368;
+  --rs-scroll-thumb-hover: #80868B;
+  --rs-scroll-thumb-active: #BDC1C6;
   --rs-lead-triangle: #4A443D;
 
   --rs-shadow-e1: 0 1px 3px rgba(0, 0, 0, 0.35), 0 1px 2px rgba(0, 0, 0, 0.20);
@@ -283,8 +291,11 @@ export interface CanvasThemeTokens {
   marchingAnts: string;
   marchingAntsGap: string;
   frozenShadow: string;
+  scrollTrack: string;
+  scrollTrackBorder: string;
   scrollThumb: string;
   scrollThumbHover: string;
+  scrollThumbActive: string;
   inkOnLightFill: string;
   inkOnDarkFill: string;
 }
@@ -310,13 +321,15 @@ export interface CanvasThemeTokens {
 | **Cột dữ liệu (`Column`)** | Rộng mặc định `120px` (tối thiểu `36px`) | Vùng bắt kéo giãn cột `±4px` tại mép phải header; nháy đúp tự động auto-fit cộng đệm + nút lọc. |
 | **Header cột (`Column Header`)** | Cao `28px` (Sheet) · `32px` (Table) | Chữ `12px/600`; Sheet căn giữa (`A, B, C`), Table căn trái đệm `10px`; nút phễu lọc `18×18px` bo `4px` cách mép phải `4px`. |
 | **Header dòng (`Row Header`)** | Rộng `44px` (Sheet) · `40px` (Table) | Chữ `11px/600` `tabular-nums` căn giữa; tự mở rộng khi số dòng vượt 5 chữ số (`>= 100.000`). Ô góc `44×28px` chứa tam giác `8px` cách mép `4px`. |
-| **Thanh tiêu đề (`Header Strip`)** | Cao `64px` (chế độ ứng dụng đầy đủ) | Lề ngang `24px`; biểu tượng sổ `36×36px` bo `8px`; nút hành động cao `36px` bo `8px`, cách nhau `12px`; chồng avatar `32px` vòng `2px` chồng `8px`. |
-| **Thanh công cụ (`Toolbar / Ribbon`)** | `96px` (Ribbon 2 hàng nhóm) hoặc `40px` (Compact 1 hàng khi nhúng) | Nút định dạng cao `28px` bo `6px` (tối thiểu `28×28px` với chuột); nút tách (*split button* màu/viền) rộng `42px = 28px + 14px`; thanh màu swatch dưới biểu tượng `14×3px`; vạch ngăn nhóm `1px` cao hết cụm. |
-| **Thanh công thức (`Formula Bar`)** | Cao `48px` (1 dòng; kéo giãn 1–3 dòng) | Lề ngang `16px`, đệm trên/dưới `8px`, khoảng cách `8px`; Name Box rộng `88×32px` bo `8px`; ký hiệu `fx` `28×32px`; ô công thức cao `32px` bo `8px` (tự tăng theo chiều cao dòng khi kéo tay nắm `6px` ở mép dưới). |
+| **Thanh đỉnh Tầng 1 (`Desktop Topbar`)** | Cao `40px`, lề ngang `12px` | Logo `24×24px` (chữ `RSpreadsheet` chỉ hiện ở trạng thái `0`-tab) + nút `Mẫu mới` cao `28px` + dải tab tài liệu rộng (`flex: 1`, thẻ cao `32px`, thẻ đang chọn `33px` nền `--rs-bg-subtle` nối liền Tầng 2) + nút `+` `28×28px` + cụm phải (`Ngôn ngữ` `28px` + `Giao diện Sáng/Tối` `28×28px`). Không lặp lại các nút Tệp/Lưu/In/LAN của Tầng 2. |
+| **Thanh điều hướng Tầng 2 (`Ribbon Bar`)** | Cao `36px`, lề ngang `12px`, nền `--rs-bg-subtle` | Cụm trái Quick Access (`≡ Tệp` + vạch `1×16px` + 5 nút `28×28px`: `Lưu`, `Lưu thành`, `In & PDF`, `Hoàn tác`, `Thực hiện lại`) + 6 thẻ danh mục `<div role="tab">` (`Trang đầu`, `Chèn`, `Bố cục trang`, `Công thức`, `Dữ liệu`, `Xem`, gạch chân `2px` `--rs-accent`) + cụm phải (`Tìm kiếm` `28×28px`, nút CTA duy nhất `Chia sẻ LAN` cao `28px` màu `--rs-accent-strong` / `--rs-success-soft` khi đang chia sẻ, nút thu gọn Ribbon `^`/`v` `28×28px`). |
+| **Thẻ Ribbon nhóm lệnh Tầng 3 (`Grouped Ribbon Card`)** | Cao `78px` (`margin: 0 12px 6px 12px`, `padding: 8px 12px`), bo `8px`, nền `--rs-bg-surface`, viền `1px`, bóng `E1` | Luật đối xứng vàng `60px`: mọi nhóm lệnh cao đúng `60px`, kết hợp nút lớn dọc (`.rs-rb-tile` cao `60px`, icon `20×20px` + nhãn `11px/600`) và ma trận 2 hàng (`.rs-rb-matrix`: hàng 1 `28px` + khe `4px` + hàng 2 `28px` = `60px`, tổng chiều rộng Hàng 1 == Hàng 2 không lệch pixel); vạch ngăn nhóm `1×48px`. Chỉ mount DOM của tab đang chọn; khi bật `compact-toolbar` thu gọn còn 1 dòng `40px`. |
+| **Thanh công thức Tầng 4 (`Formula Bar`)** | Cao `36px` (`padding: 0 12px 6px 12px`, kéo giãn 1–3 dòng), nền `--rs-bg-subtle` | Thẳng trục dọc tuyệt đối `12px` trái/phải với `.rs-ribbon-card` phía trên: `Name Box` `96×30px` bo `6px` nền `--rs-bg-surface` + viên nang công thức hợp nhất `.rs-formula-capsule` (`flex: 1`, cao tối thiểu `30px`, bo `6px`, chứa nhãn `fx` `30×28px` có vạch dọc `1px` + ô nhập công thức + huy hiệu trạng thái); tay nắm kéo giãn `5px` ở mép dưới. |
 | **Thanh thẻ trang tính & Chân thẻ (`Sheet Tabs & Footer`)** | Chân thẻ cao `32px`, thẻ cao `30px` | Lề trái `8px`: nút Danh sách tất cả `28×28px`, `<` `>` `22×28px`, dải thẻ (mỗi thẻ đệm ngang `12px`, rộng tối đa `200px`, chấm hiện diện `6px` tối đa 3 chấm + `+N`), nút `+` `28×28px`. Góc phải: trạng thái đồng bộ + `Đếm | Tổng | Trung bình` ngăn bằng vạch `1×14px`. |
 | **Menu ngữ cảnh (`Context Menu`)** | Rộng tối thiểu `188px`, hàng cao `32px` | Đệm khung `4px`, bo góc `10px`, bóng E2, không cột check dư thừa; đệm hàng ngang `8px`, bo `6px` khi hover, biểu tượng `16px` cách chữ `12px`, phím tắt căn phải màu `--rs-text-muted`, vạch ngăn cao `9px` (đường `1px` ở giữa). Mục xóa dùng `--rs-error`. |
 | **Bảng lọc cột (`Filter Popup`)** | Rộng `296px`, mở cách header `4px` | Bo `8px`, bóng E2; cụm Sắp xếp & Xóa lọc (hàng `32px`); ô tìm kiếm `32px` bo `6px` kèm nút xóa `20×20px`; danh sách ảo hóa `4–8` hàng hiển thị (mỗi hàng `28px`, checkbox `16×16px` bo `4px`, số đếm bên phải `tabular-nums`, thanh cuộn `6px` cách mép `2px`); chân popup đệm `12px` chứa nút `Hủy` / `OK` cao `30px`, rộng tối thiểu `76px` bo `6px`. |
-| **Vùng chạm (Hit Target)** | Chuột `>= 24×24px` · Cảm ứng `>= 44×44px` | Mọi nút công cụ, đóng mở tab, nút lọc đều giữ vùng bấm tối thiểu theo chuẩn thiết bị. |
+| **Màn hình Bắt đầu & Kho Mẫu (`Start Screen`)** | Cột trái `280px` + Vùng lưới mẫu `repeat(auto-fill, minmax(216px, 1fr))` | Hiển thị mặc định khi mở lạnh `0` tab (`0` WASM engine) hoặc khi đóng hết tab; có thể mở như lớp phủ qua nút `Mẫu mới` (`#btn-template-gallery`). Cột trái `Gần đây` lưu bền vững tối đa `15` tệp (`recent-files.json`), mỗi hàng cao `52px` bo `6px` kèm nhãn định dạng và nút gỡ `24×24px`, đáy gắn cố định nút `Mở bảng tính khác...` (`Ctrl+O`). Vùng phải hiển thị 8 thẻ mẫu, mỗi thẻ chứa khung lưới bảng tính thu nhỏ thực tế tỷ lệ `16:10` (thanh cột `A..D`, số dòng `1..7`, cột số `tabular-nums`; thẻ `Bảng tính trống` có khung nền nhấn `--rs-accent-soft` và ô `A1` viền `2px` + fill-handle). |
+| **Vùng chạm (Hit Target)** | Chuột `>= 24×24px` · Cảm ứng `>= 44×44px` | Mọi nút công cụ, đóng mở tab, nút lọc, thẻ mẫu và nút gỡ tệp gần đây đều giữ vùng bấm tối thiểu theo chuẩn thiết bị. |
 
 ### 4.3. Chiều sâu & Kính mờ
 - **Thứ bậc tạo lớp:** khác biệt màu nền → viền mảnh `1px` → bóng đổ nhiều lớp cùng hướng sáng từ trên xuống (E1 thẻ lưới, E2 popup/menu/filter, E3 hộp thoại).

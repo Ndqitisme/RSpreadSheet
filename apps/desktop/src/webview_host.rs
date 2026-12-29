@@ -24,9 +24,10 @@ use wry::{
 };
 
 use crate::document_manager::{
-    CompletedDiskSave, CompletedLanRecovery, DocumentError, PreparedFileOpen, PreparedLanReload,
-    TabId, execute_disk_save, execute_lan_session_restore, prepare_file_for_open,
-    prepare_lan_reload_from_disk, resolve_default_app_data_dir,
+    CompletedDiskSave, CompletedLanRecovery, DocumentError, MAX_DESKTOP_OPEN_FILE_BYTES,
+    PreparedFileOpen, PreparedLanReload, TabId, execute_disk_save, execute_lan_session_restore,
+    prepare_file_for_open, prepare_file_for_open_hydrated, prepare_lan_reload_from_disk,
+    resolve_default_app_data_dir,
 };
 use crate::ipc_router::{
     BinaryRecoveryOutcome, HostSideEffect, IpcDispatchOutcome, IpcResponse, IpcRouter,
@@ -44,6 +45,7 @@ use crate::win_webview2::{
     DEFAULT_SHARED_BUFFER_TTL, MAX_SHARED_BUFFER_BYTES, SHARED_BUFFER_REAP_INTERVAL,
     SharedBufferRegistry, focus_window_or_active_popup, open_address, pick_open_spreadsheet_files,
     pick_save_file, post_json_to_webview, restore_and_focus_window, show_system_print_dialog,
+    trim_host_process_memory,
 };
 
 /// Embedded multi-resolution brand icon (`16/24/32/48` DIB + `256` PNG) kept in strict single-source sync
@@ -63,12 +65,33 @@ pub const CUSTOM_PROTOCOL_ENTRY_URL: &str = "rspreadsheet://localhost/index.html
 /// Binary custom-protocol IPC endpoint for zero-Base64 crash-recovery uploads (`POST ?tabId=<id>`).
 pub const BINARY_RECOVERY_SAVE_PATH: &str = "/__ipc/recovery-save";
 
-/// Default WebView2 browser arguments used by `wry 0.58` when `autoplay` is enabled (the default)
-/// and no proxy is configured. Preserved when appending debug-only CDP flags via
-/// `with_additional_browser_args` so mini-menu / PDF OOUI / SmartScreen suppression stays intact.
-#[cfg(debug_assertions)]
-pub const WRY_DEFAULT_WEBVIEW2_ARGS: &str =
-    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required";
+/// Binary custom-protocol IPC endpoint staging raw `RSWB\x01`/`.xlsx` bytes for `file.save` / `lan.start` (`0` Base64).
+pub const BINARY_STAGE_PAYLOAD_PATH: &str = "/__ipc/stage-payload";
+
+/// Streamlined WebView2 browser arguments combining `wry 0.58`'s defaults (`msWebOOUI`, `msPdfOOUI`,
+/// `msSmartScreenProtection`, `autoplay-policy`) with safe single-window low-RAM flags:
+/// - `--renderer-process-limit=1 --process-per-site`: consolidates the single-window shell & hidden
+///   print iframe into 1 renderer process and prevents idle spare-renderer spawning (`~40–60 MiB` saved).
+/// - Disables unused background browser services (`SpareRendererForSitePerProcess`, `BackForwardCache`,
+///   `Translate`, `OptimizationHints`, `MediaRouter`, `DialMediaRouteProvider`, background networking/sync)
+///   while preserving 100% of V8 WebAssembly Liftoff/TurboFan JIT, `PrintToPdf`, Clipboard & `SharedBuffer`.
+pub const WRY_DEFAULT_WEBVIEW2_ARGS: &str = concat!(
+    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,",
+    "SpareRendererForSitePerProcess,BackForwardCache,Translate,OptimizationHints,",
+    "MediaRouter,DialMediaRouteProvider,CalculateNativeWinOcclusion ",
+    "--autoplay-policy=no-user-gesture-required ",
+    "--renderer-process-limit=1 ",
+    "--process-per-site ",
+    "--js-flags=--expose-gc ",
+    "--disable-gpu ",
+    "--disable-gpu-compositing ",
+    "--disable-software-rasterizer ",
+    "--disable-background-networking ",
+    "--disable-component-update ",
+    "--disable-domain-reliability ",
+    "--disable-sync ",
+    "--no-pings"
+);
 
 /// Strictly validates a debug-only `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` value of the exact form
 /// `--remote-debugging-port=<1..=65535>` (whitespace-trimmed, rejecting port `0`, leading zeros,
@@ -229,6 +252,12 @@ pub fn is_binary_recovery_save_uri(raw_uri: &str) -> bool {
     normalize_protocol_path(raw_uri) == BINARY_RECOVERY_SAVE_PATH
 }
 
+/// Returns `true` when `raw_uri` targets the binary payload staging endpoint (`/__ipc/stage-payload`).
+#[inline]
+pub fn is_binary_stage_payload_uri(raw_uri: &str) -> bool {
+    normalize_protocol_path(raw_uri) == BINARY_STAGE_PAYLOAD_PATH
+}
+
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -240,15 +269,13 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Validates an incoming binary custom-protocol recovery upload request
-/// (`POST /__ipc/recovery-save?tabId=<id>[&seq=<n>]`) against method, per-launch `X-RS-IPC-Token`,
-/// `tabId` and optional monotonic `seq` query parameters, and safe payload size bounds.
-pub fn validate_binary_recovery_request_with_seq(
+fn validate_binary_ipc_request_with_limit(
     method: &Method,
     raw_uri: &str,
     headers: &HeaderMap,
     expected_token: &str,
     body_len: usize,
+    max_body_bytes: usize,
 ) -> Result<(TabId, Option<u64>), (StatusCode, &'static str)> {
     if *method != Method::POST {
         return Err((
@@ -313,7 +340,7 @@ pub fn validate_binary_recovery_request_with_seq(
             "Nội dung bản sao phục hồi rỗng (0 byte).",
         ));
     }
-    if body_len > MAX_SHARED_BUFFER_BYTES {
+    if body_len > max_body_bytes {
         return Err((
             StatusCode::PAYLOAD_TOO_LARGE,
             "Bản sao phục hồi vượt quá giới hạn kích thước an toàn.",
@@ -321,6 +348,71 @@ pub fn validate_binary_recovery_request_with_seq(
     }
 
     Ok((TabId(tab_id), seq_val))
+}
+
+/// Validates an incoming binary custom-protocol recovery upload request
+/// (`POST /__ipc/recovery-save?tabId=<id>[&seq=<n>]`) against method, per-launch `X-RS-IPC-Token`,
+/// `tabId` and optional monotonic `seq` query parameters, and the `128 MiB` compressed `.xlsx` cap.
+pub fn validate_binary_recovery_request_with_seq(
+    method: &Method,
+    raw_uri: &str,
+    headers: &HeaderMap,
+    expected_token: &str,
+    body_len: usize,
+) -> Result<(TabId, Option<u64>), (StatusCode, &'static str)> {
+    validate_binary_ipc_request_with_limit(
+        method,
+        raw_uri,
+        headers,
+        expected_token,
+        body_len,
+        MAX_DESKTOP_OPEN_FILE_BYTES as usize,
+    )
+}
+
+/// Validates an incoming binary custom-protocol payload upload (`/recovery-save` or `/stage-payload`),
+/// permitting verified internal flat hydrated `RSWB\x01` bundles up to `MAX_SHARED_BUFFER_BYTES` (`768 MiB`)
+/// while keeping non-RSWB raw `.xlsx` payloads capped at `MAX_DESKTOP_OPEN_FILE_BYTES` (`128 MiB`).
+pub fn validate_binary_ipc_payload_header(
+    method: &Method,
+    raw_uri: &str,
+    headers: &HeaderMap,
+    expected_token: &str,
+    body_prefix: &[u8],
+    body_len: usize,
+) -> Result<(TabId, Option<u64>), (StatusCode, &'static str)> {
+    let max_bytes = if body_prefix.starts_with(&rspreadsheet_xlsx::RSWB_MAGIC) {
+        MAX_SHARED_BUFFER_BYTES
+    } else {
+        MAX_DESKTOP_OPEN_FILE_BYTES as usize
+    };
+    validate_binary_ipc_request_with_limit(
+        method,
+        raw_uri,
+        headers,
+        expected_token,
+        body_len,
+        max_bytes,
+    )
+}
+
+/// Validates a full binary IPC payload slice (`/recovery-save` or `/stage-payload`).
+pub fn validate_binary_ipc_payload_request(
+    method: &Method,
+    raw_uri: &str,
+    headers: &HeaderMap,
+    expected_token: &str,
+    body: &[u8],
+) -> Result<(TabId, Option<u64>), (StatusCode, &'static str)> {
+    let prefix_len = body.len().min(rspreadsheet_xlsx::RSWB_MAGIC.len());
+    validate_binary_ipc_payload_header(
+        method,
+        raw_uri,
+        headers,
+        expected_token,
+        &body[..prefix_len],
+        body.len(),
+    )
 }
 
 /// Validates an incoming binary custom-protocol recovery upload request (`POST /__ipc/recovery-save?tabId=<id>`)
@@ -338,8 +430,8 @@ pub fn validate_binary_recovery_request(
 
 /// Processes a validated binary recovery upload through [`IpcRouter`] and builds its HTTP JSON response:
 /// - `200 OK` `{ ok: true, staleIgnored: false, recovery, previousWriteError }` when accepted
-/// - `200 OK` `{ ok: true, staleIgnored: true, receivedSeq, latestSeq }` when superseded (`#44-4`)
-/// - `410 GONE` `{ ok: false, error: { code: "TAB_NOT_FOUND", message } }` when tab was closed (`#44-8`)
+/// - `200 OK` `{ ok: true, staleIgnored: true, receivedSeq, latestSeq }` when superseded
+/// - `410 GONE` `{ ok: false, error: { code: "TAB_NOT_FOUND", message } }` when tab was closed
 /// - `400`/`500` with structured `error.code` for format / I/O failures.
 pub fn build_binary_recovery_http_response(
     router: &mut IpcRouter,
@@ -388,6 +480,47 @@ pub fn build_binary_recovery_http_response(
                 }
                 DocumentError::Io { .. } => (StatusCode::INTERNAL_SERVER_ERROR, "FILE_IO_ERROR"),
                 _ => (StatusCode::INTERNAL_SERVER_ERROR, "RECOVERY_SAVE_FAILED"),
+            };
+            build_http_response(
+                status,
+                "application/json; charset=utf-8",
+                json!({
+                    "ok": false,
+                    "error": {
+                        "code": code,
+                        "message": err.to_string(),
+                    }
+                })
+                .to_string()
+                .into_bytes(),
+            )
+        }
+    }
+}
+
+/// Stages a raw binary workbook payload (`RSWB\x01` or `.xlsx`) into [`IpcRouter`] and builds its HTTP JSON response.
+pub fn build_binary_stage_payload_http_response(
+    router: &mut IpcRouter,
+    tab_id: TabId,
+    seq: Option<u64>,
+    payload_bytes: Vec<u8>,
+) -> Response<Vec<u8>> {
+    let byte_len = payload_bytes.len();
+    match router.stage_client_payload(tab_id, seq, payload_bytes) {
+        Ok(()) => build_http_response(
+            StatusCode::OK,
+            "application/json; charset=utf-8",
+            json!({
+                "ok": true,
+                "stagedBytes": byte_len,
+            })
+            .to_string()
+            .into_bytes(),
+        ),
+        Err(err) => {
+            let (status, code) = match err {
+                DocumentError::TabNotFound(_) => (StatusCode::GONE, "TAB_NOT_FOUND"),
+                _ => (StatusCode::INTERNAL_SERVER_ERROR, "STAGE_PAYLOAD_FAILED"),
             };
             build_http_response(
                 status,
@@ -643,7 +776,7 @@ impl ProtocolAssetCache {
 }
 
 /// Coordinates cross-thread COM file dialogs (`IFileOpenDialog` / `IFileSaveDialog`) and async
-/// `PrintToPdf` exports with `CloseRequested`, `SingleInstanceWake`, and file-drop events (`#24-5`, `#44-3`, `#44-9a`):
+/// `PrintToPdf` exports with `CloseRequested`, `SingleInstanceWake`, and file-drop events:
 /// - Blocks window destruction while `rs-file-dialog` holds `owner_hwnd` inside `dialog.Show(owner_hwnd)`.
 /// - Tracks overlapping async PDF exports with a reference count (`usize`) so one completion never clears another.
 /// - Queues incoming `SingleInstanceWake` & dropped files until the modal dialog (and any Light-Paper
@@ -813,7 +946,7 @@ fn extract_ipc_method_name(raw_json: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Decision produced when evaluating the `CloseRequested` watchdog timer at `now` (`#44-3`).
+/// Decision produced when evaluating the `CloseRequested` watchdog timer at `now`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CloseWatchdogDecision {
     /// No close handshake active, or watchdog deadline is still in the future.
@@ -825,7 +958,7 @@ pub enum CloseWatchdogDecision {
     ForceExit,
 }
 
-/// Evaluates the `CloseRequested` watchdog state at `now` (`#44-3`):
+/// Evaluates the `CloseRequested` watchdog state at `now`:
 /// - Clears `*close_state = None` whenever a COM dialog is in flight (`!can_accept_close_request()`).
 /// - Clears `*close_state = None` and returns [`CloseWatchdogDecision::ForceExit`] when `now >= dl`.
 pub fn evaluate_close_watchdog(
@@ -847,7 +980,7 @@ pub fn evaluate_close_watchdog(
     }
 }
 
-/// Computes the next `ControlFlow::WaitUntil` deadline for an active close watchdog (`#44-3`).
+/// Computes the next `ControlFlow::WaitUntil` deadline for an active close watchdog.
 /// Never returns a past deadline (`dl <= now`) or a dialog-blocked deadline (clearing `close_state`
 /// when a dialog is in flight so the event loop parks in `ControlFlow::Wait` at 0% CPU).
 pub fn next_close_watchdog_deadline(
@@ -865,7 +998,7 @@ pub fn next_close_watchdog_deadline(
     }
 }
 
-/// Resolves `HostSideEffect::ExitApplication` against `lifecycle` and `close_state` (`#44-3`).
+/// Resolves `HostSideEffect::ExitApplication` against `lifecycle` and `close_state`.
 /// Always resets `*close_state = None` (even when deferred due to `dialog_in_flight`) so subsequent
 /// `CloseRequested` / `Alt+F4` events are never permanently ignored after the dialog closes.
 pub fn evaluate_exit_application(
@@ -891,8 +1024,8 @@ pub fn apply_close_handshake_in_progress(
     }
 }
 
-/// Gates entering a Win32 COM file dialog against both an already-active close handshake (`#44-3`)
-/// and an already-open modal dialog (`#24-5`).
+/// Gates entering a Win32 COM file dialog against both an already-active close handshake
+/// and an already-open modal dialog.
 pub fn try_begin_file_dialog_guarded(
     lifecycle: &mut DialogLifecycleGuard,
     close_state: Option<Option<Instant>>,
@@ -913,7 +1046,7 @@ pub fn try_begin_file_dialog_guarded(
 }
 
 /// Gates starting an explicit-`outputPath` `ExportPdf` request against active close handshakes,
-/// open COM dialogs, and in-flight PDF exports (`#44-9a`).
+/// open COM dialogs, and in-flight PDF exports.
 pub fn check_explicit_pdf_export_allowed(
     lifecycle: &DialogLifecycleGuard,
     close_state: Option<Option<Instant>>,
@@ -933,7 +1066,7 @@ pub fn check_explicit_pdf_export_allowed(
     Ok(())
 }
 
-/// RAII unwind drop guard for dedicated COM file-dialog worker threads (`rs-file-dialog`, `#44-9a`).
+/// RAII unwind drop guard for dedicated COM file-dialog worker threads (`rs-file-dialog`).
 /// Guarantees a cancelled [`FileDialogOutcome`] is always delivered to the UI event loop even if the
 /// COM dialog call panics/unwinds, preventing permanent `dialog_in_flight` deadlock.
 pub struct FileDialogCompletionGuard<F: FnOnce(FileDialogOutcome)> {
@@ -1151,6 +1284,8 @@ pub enum AsyncHostOpOutcome {
         request_id: String,
         tab_id: u64,
         discard_recovery: bool,
+        client_loaded_tabs: Vec<TabId>,
+        client_creates_blank: bool,
         prev_reload: Option<(u64, Box<PreparedLanReload>)>,
         prev_wal_dir: Option<PathBuf>,
     },
@@ -1175,11 +1310,18 @@ pub enum AsyncHostOpOutcome {
 pub enum DesktopUserEvent {
     /// Raw JSON-RPC request string posted from JavaScript `window.ipc.postMessage(...)`.
     IpcMessage(String),
-    /// Raw binary `.xlsx` recovery upload via `POST rspreadsheet://localhost/__ipc/recovery-save?tabId=<id>[&seq=<n>]`.
+    /// Raw binary `.xlsx` / `RSWB\x01` recovery upload via `POST rspreadsheet://localhost/__ipc/recovery-save?tabId=<id>[&seq=<n>]`.
     BinaryRecoverySave {
         tab_id: TabId,
         seq: Option<u64>,
         xlsx_bytes: Vec<u8>,
+        responder: RequestAsyncResponder,
+    },
+    /// Raw binary `RSWB\x01` / `.xlsx` payload staging via `POST rspreadsheet://localhost/__ipc/stage-payload?tabId=<id>[&seq=<n>]`.
+    StageBinaryPayload {
+        tab_id: TabId,
+        seq: Option<u64>,
+        payload_bytes: Vec<u8>,
         responder: RequestAsyncResponder,
     },
     /// Files dropped onto the window from Windows Explorer.
@@ -1220,6 +1362,17 @@ impl fmt::Debug for DesktopUserEvent {
                 .field("tab_id", tab_id)
                 .field("seq", seq)
                 .field("byte_len", &xlsx_bytes.len())
+                .finish(),
+            Self::StageBinaryPayload {
+                tab_id,
+                seq,
+                payload_bytes,
+                ..
+            } => f
+                .debug_struct("StageBinaryPayload")
+                .field("tab_id", tab_id)
+                .field("seq", seq)
+                .field("byte_len", &payload_bytes.len())
                 .finish(),
             Self::FilesDropped(paths) => f.debug_tuple("FilesDropped").field(paths).finish(),
             Self::SingleInstanceWake(wake) => {
@@ -1298,14 +1451,48 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
         IpcRouter::new(&app_data_dir, static_ui_dir, use_shared_buffer).map_err(|e| e.to_string())?;
     router.async_file_open = true;
 
-    // Always start with 1 instant blank tab so the window paints in <100 ms; any CLI files are
-    // opened asynchronously off the UI thread right after `app.getEnv` (`ui_ready`), replacing
-    // this clean blank tab on success or surfacing a clear localized error if rejected (e.g. >128 MiB).
-    router
-        .docs
-        .create_blank_tab(None)
-        .map_err(|e| e.to_string())?;
-    let pending_cli_files_rc: Rc<RefCell<Vec<PathBuf>>> = Rc::new(RefCell::new(initial_files));
+    // Cold launch without CLI files starts in 0-tab Start Screen mode (`0` blank tabs and `0` WASM
+    // engines allocated up front). When CLI files are passed, pre-parse them at `t = 0 ms` on the
+    // blocking pool (overlapping 100% with WebView2 startup) and commit them right on `ui_ready`.
+    let mut initial_async_tracker = AsyncOpenTracker::default();
+    let cli_first_name: Option<String> = if initial_files.is_empty() {
+        None
+    } else {
+        let cli_open_gen = initial_async_tracker.begin_async_open();
+        let first_name = initial_files
+            .first()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let rt = router.tokio_handle();
+        let use_hydrated = router.use_shared_buffer_transport;
+        let cb_proxy = proxy.clone();
+        rt.spawn_blocking(move || {
+            let mut results = Vec::with_capacity(initial_files.len());
+            for path in initial_files {
+                let res = if use_hydrated {
+                    prepare_file_for_open_hydrated(&path)
+                } else {
+                    prepare_file_for_open(&path)
+                };
+                results.push((path, res));
+            }
+            let _ = cb_proxy.send_event(DesktopUserEvent::ExternalFilesPrepared {
+                open_gen: cli_open_gen,
+                request_id: None,
+                is_open_path_rpc: false,
+                replace_clean_initial_blank: true,
+                results,
+            });
+        });
+        Some(first_name)
+    };
+    let pending_cli_load_banner_rc: Rc<RefCell<Option<String>>> =
+        Rc::new(RefCell::new(cli_first_name));
+    #[allow(clippy::type_complexity)]
+    let deferred_cli_prepared_rc: Rc<
+        RefCell<Option<(u64, Vec<(PathBuf, Result<PreparedFileOpen, DocumentError>)>)>>,
+    > = Rc::new(RefCell::new(None));
 
     let window_builder = WindowBuilder::new()
         .with_title("RSpreadsheet")
@@ -1337,36 +1524,45 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
     let protocol_ipc_token = router.ipc_token().to_string();
     let protocol_rt = router.tokio_handle();
 
-    // Warm Stone Light page background `(250, 248, 245, 255)` = `#FAF8F5` prevents white flash.
+    // Crisp Neutral Studio Light page background `(248, 249, 250, 255)` = `#F8F9FA` prevents white flash.
     let builder = WebViewBuilder::new_with_web_context(&mut web_context)
-        .with_background_color((250, 248, 245, 255))
+        .with_background_color((248, 249, 250, 255))
         .with_clipboard(true)
         .with_asynchronous_custom_protocol(
             CUSTOM_PROTOCOL_NAME.to_string(),
             move |_webview_id, request, responder| {
                 let uri_str = request.uri().to_string();
 
-                if is_binary_recovery_save_uri(&uri_str) {
-                    match validate_binary_recovery_request_with_seq(
+                if is_binary_recovery_save_uri(&uri_str) || is_binary_stage_payload_uri(&uri_str) {
+                    let is_stage = is_binary_stage_payload_uri(&uri_str);
+                    match validate_binary_ipc_payload_request(
                         request.method(),
                         &uri_str,
                         request.headers(),
                         &protocol_ipc_token,
-                        request.body().len(),
+                        request.body(),
                     ) {
                         Ok((tab_id, seq)) => {
-                            let send_res = protocol_proxy.send_event(
+                            let ev = if is_stage {
+                                DesktopUserEvent::StageBinaryPayload {
+                                    tab_id,
+                                    seq,
+                                    payload_bytes: request.into_body(),
+                                    responder,
+                                }
+                            } else {
                                 DesktopUserEvent::BinaryRecoverySave {
                                     tab_id,
                                     seq,
                                     xlsx_bytes: request.into_body(),
                                     responder,
-                                },
-                            );
-                            if let Err(EventLoopClosed(DesktopUserEvent::BinaryRecoverySave {
-                                responder,
-                                ..
-                            })) = send_res
+                                }
+                            };
+                            let send_res = protocol_proxy.send_event(ev);
+                            if let Err(EventLoopClosed(
+                                DesktopUserEvent::BinaryRecoverySave { responder, .. }
+                                | DesktopUserEvent::StageBinaryPayload { responder, .. },
+                            )) = send_res
                             {
                                 responder.respond(build_http_response(
                                     StatusCode::SERVICE_UNAVAILABLE,
@@ -1442,25 +1638,18 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
     #[cfg(windows)]
     let builder = {
         use wry::{Theme, WebViewBuilderExtWindows};
+        #[cfg(debug_assertions)]
+        let browser_args = env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")
+            .ok()
+            .and_then(|raw| parse_debug_cdp_browser_args(&raw))
+            .unwrap_or_else(|| WRY_DEFAULT_WEBVIEW2_ARGS.to_string());
+        #[cfg(not(debug_assertions))]
+        let browser_args = WRY_DEFAULT_WEBVIEW2_ARGS.to_string();
+
         builder
             .with_theme(Theme::Light)
             .with_browser_extensions_enabled(false)
-    };
-
-    // WebView2 Runtime ignores `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` under elevated tokens
-    // (e.g. GitHub Actions `windows-latest` `runneradmin`), so forward a strictly validated CDP
-    // port flag programmatically in debug builds only (compiled completely out of Release builds).
-    #[cfg(all(windows, debug_assertions))]
-    let builder = {
-        use wry::WebViewBuilderExtWindows;
-        if let Some(args) = env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")
-            .ok()
-            .and_then(|raw| parse_debug_cdp_browser_args(&raw))
-        {
-            builder.with_additional_browser_args(args)
-        } else {
-            builder
-        }
+            .with_additional_browser_args(browser_args)
     };
 
     let webview = builder
@@ -1471,9 +1660,11 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
     let shared_buffers_rc = Rc::new(RefCell::new(SharedBufferRegistry::new()));
     let shared_buffer_next_reap_rc: Rc<RefCell<Option<Instant>>> = Rc::new(RefCell::new(None));
     let lifecycle_rc = Rc::new(RefCell::new(DialogLifecycleGuard::default()));
-    let async_open_tracker_rc = Rc::new(RefCell::new(AsyncOpenTracker::default()));
+    let async_open_tracker_rc = Rc::new(RefCell::new(initial_async_tracker));
     #[cfg(windows)]
     let webview_low_memory_rc = Rc::new(RefCell::new(false));
+    #[cfg(windows)]
+    let reclaim_restore_deadline_rc: Rc<RefCell<Option<Instant>>> = Rc::new(RefCell::new(None));
     let ui_ready_rc = Rc::new(RefCell::new(false));
     let host_window_focused_rc = Rc::new(RefCell::new(true));
     // Tracks pending `CloseRequested` state: `Some(Some(deadline))` while waiting for JS handshake,
@@ -1502,9 +1693,24 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
                 }
                 drop(sb);
 
+                #[cfg(windows)]
+                {
+                    let due = reclaim_restore_deadline_rc
+                        .borrow()
+                        .is_some_and(|dl| now >= dl);
+                    if due {
+                        *reclaim_restore_deadline_rc.borrow_mut() = None;
+                        if !*webview_low_memory_rc.borrow() {
+                            use wry::{MemoryUsageLevel, WebViewExtWindows};
+                            let _ = webview.set_memory_usage_level(MemoryUsageLevel::Normal);
+                        }
+                        trim_host_process_memory();
+                    }
+                }
+
                 // Watchdog fallback if WebView failed to respond to `CloseRequested`:
                 // clears `close_state` immediately when a dialog is in flight so the event loop never
-                // spins on a past deadline or surprise-kills the app on dialog close (`#44-3`).
+                // spins on a past deadline or surprise-kills the app on dialog close.
                 if evaluate_close_watchdog(
                     &lifecycle_rc.borrow(),
                     &mut close_state_rc.borrow_mut(),
@@ -1604,7 +1810,7 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
                 ..
             } => {
                 // Never destroy `owner_hwnd` or exit the event loop while `rs-file-dialog` holds
-                // `owner_hwnd` inside COM `dialog.Show(owner_hwnd)` (`#24-5`).
+                // `owner_hwnd` inside COM `dialog.Show(owner_hwnd)`.
                 if !lifecycle_rc.borrow().can_accept_close_request() {
                     *close_state_rc.borrow_mut() = None;
                     if let Some(h) = owner_hwnd {
@@ -1655,6 +1861,8 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
 
                     let ipc_method = extract_ipc_method_name(&raw_json);
                     let is_get_env = ipc_method.as_deref() == Some("app.getEnv");
+                    let is_tab_close = ipc_method.as_deref() == Some("tab.close");
+                    let is_reclaim_mem = ipc_method.as_deref() == Some("app.reclaimMemory");
                     let outcome = router_rc.borrow_mut().handle_raw_json(&raw_json);
                     if ipc_method
                         .as_deref()
@@ -1682,28 +1890,61 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
                         &should_exit_rc,
                         outcome,
                     );
+                    if is_tab_close || is_reclaim_mem {
+                        #[cfg(windows)]
+                        if is_reclaim_mem && !*webview_low_memory_rc.borrow() {
+                            use wry::{MemoryUsageLevel, WebViewExtWindows};
+                            if webview
+                                .set_memory_usage_level(MemoryUsageLevel::Low)
+                                .is_ok()
+                            {
+                                *reclaim_restore_deadline_rc.borrow_mut() =
+                                    Some(Instant::now() + Duration::from_millis(200));
+                            }
+                        }
+                        trim_host_process_memory();
+                    }
 
                     if is_get_env && !*ui_ready_rc.borrow() {
                         *ui_ready_rc.borrow_mut() = true;
                         if !*host_window_focused_rc.borrow() {
                             let _ = webview.evaluate_script("window.__rsHostSetFocused?.(false);");
                         }
-                        // Kick off any initial CLI files asynchronously off the UI thread so large
-                        // files show the >300 ms progress box and oversized files surface localized errors!
-                        // When CLI files are queued, skip sending the redundant blank placeholder tab
-                        // buffer so it cannot race with the incoming CLI file's loading indicator.
-                        let cli_files = std::mem::take(&mut *pending_cli_files_rc.borrow_mut());
-                        if !cli_files.is_empty() {
-                            spawn_async_open_files(
-                                &webview,
-                                &proxy,
-                                &router_rc,
-                                &async_open_tracker_rc,
-                                cli_files,
-                                None,
-                                false,
-                                true,
-                            );
+                        // Commit pre-spawned CLI files immediately if they already finished parsing
+                        // during WebView2 startup, or emit `desktop-load-start` while awaiting them
+                        // so large files show the >300 ms progress box and skip the redundant blank
+                        // placeholder tab buffer.
+                        if let Some(first_name) = pending_cli_load_banner_rc.borrow_mut().take() {
+                            let start_ev = json!({
+                                "type": "event",
+                                "event": "desktop-load-start",
+                                "payload": {
+                                    "fileName": first_name,
+                                }
+                            });
+                            let _ = post_json_to_webview(&webview, &start_ev.to_string());
+                            if let Some((open_gen, results)) =
+                                deferred_cli_prepared_rc.borrow_mut().take()
+                            {
+                                handle_prepared_external_files(
+                                    &window,
+                                    &webview,
+                                    owner_hwnd,
+                                    &proxy,
+                                    &router_rc,
+                                    &shared_buffers_rc,
+                                    &shared_buffer_next_reap_rc,
+                                    &lifecycle_rc,
+                                    &async_open_tracker_rc,
+                                    &close_state_rc,
+                                    &should_exit_rc,
+                                    open_gen,
+                                    None,
+                                    false,
+                                    true,
+                                    results,
+                                );
+                            }
                         } else {
                             // Push active initial tab bytes right after UI bootstraps
                             let active_opt = {
@@ -1719,7 +1960,7 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
                                     &router_rc,
                                     &shared_buffers_rc,
                                     &shared_buffer_next_reap_rc,
-                                    &opened,
+                                    opened,
                                     false,
                                 );
                             }
@@ -1754,6 +1995,23 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
                         tab_id,
                         seq,
                         &xlsx_bytes,
+                    );
+                    drop(xlsx_bytes);
+                    responder.respond(resp);
+                    trim_host_process_memory();
+                }
+
+                DesktopUserEvent::StageBinaryPayload {
+                    tab_id,
+                    seq,
+                    payload_bytes,
+                    responder,
+                } => {
+                    let resp = build_binary_stage_payload_http_response(
+                        &mut router_rc.borrow_mut(),
+                        tab_id,
+                        seq,
+                        payload_bytes,
                     );
                     responder.respond(resp);
                 }
@@ -1839,24 +2097,32 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
                     replace_clean_initial_blank,
                     results,
                 } => {
-                    handle_prepared_external_files(
-                        &window,
-                        &webview,
-                        owner_hwnd,
-                        &proxy,
-                        &router_rc,
-                        &shared_buffers_rc,
-                        &shared_buffer_next_reap_rc,
-                        &lifecycle_rc,
-                        &async_open_tracker_rc,
-                        &close_state_rc,
-                        &should_exit_rc,
-                        open_gen,
-                        request_id,
-                        is_open_path_rpc,
-                        replace_clean_initial_blank,
-                        results,
-                    );
+                    if !*ui_ready_rc.borrow()
+                        && request_id.is_none()
+                        && !is_open_path_rpc
+                        && replace_clean_initial_blank
+                    {
+                        *deferred_cli_prepared_rc.borrow_mut() = Some((open_gen, results));
+                    } else {
+                        handle_prepared_external_files(
+                            &window,
+                            &webview,
+                            owner_hwnd,
+                            &proxy,
+                            &router_rc,
+                            &shared_buffers_rc,
+                            &shared_buffer_next_reap_rc,
+                            &lifecycle_rc,
+                            &async_open_tracker_rc,
+                            &close_state_rc,
+                            &should_exit_rc,
+                            open_gen,
+                            request_id,
+                            is_open_path_rpc,
+                            replace_clean_initial_blank,
+                            results,
+                        );
+                    }
                 }
 
                 DesktopUserEvent::AsyncHostOpCompleted(op_outcome) => {
@@ -1874,6 +2140,7 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
                         &should_exit_rc,
                         *op_outcome,
                     );
+                    trim_host_process_memory();
                 }
 
                 DesktopUserEvent::PdfExportCompleted {
@@ -1958,6 +2225,25 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
                 next_wake = Some(dl);
             } else {
                 *shared_buffer_next_reap_rc.borrow_mut() = None;
+            }
+            #[cfg(windows)]
+            {
+                let due = reclaim_restore_deadline_rc
+                    .borrow()
+                    .is_some_and(|dl| now >= dl);
+                if due {
+                    *reclaim_restore_deadline_rc.borrow_mut() = None;
+                    if !*webview_low_memory_rc.borrow() {
+                        use wry::{MemoryUsageLevel, WebViewExtWindows};
+                        let _ = webview.set_memory_usage_level(MemoryUsageLevel::Normal);
+                    }
+                    trim_host_process_memory();
+                } else if let Some(dl) = *reclaim_restore_deadline_rc.borrow() {
+                    next_wake = Some(match next_wake {
+                        Some(cur) => cur.min(dl),
+                        None => dl,
+                    });
+                }
             }
             if let Some(dl) = next_close_watchdog_deadline(
                 &lifecycle_rc.borrow(),
@@ -2112,6 +2398,7 @@ fn apply_dispatch_outcome(
             title,
             format_badge,
             bytes,
+            journal_ops,
             from_async_open,
         } => {
             window.set_title(&format!("{title} — RSpreadsheet"));
@@ -2123,8 +2410,20 @@ fn apply_dispatch_outcome(
                 &title,
                 &format_badge,
                 &bytes,
+                &journal_ops,
                 from_async_open,
             );
+            drop(bytes);
+            drop(journal_ops);
+            trim_host_process_memory();
+        }
+
+        HostSideEffect::UpdateWindowTitle { title } => {
+            if title.trim().is_empty() {
+                window.set_title("RSpreadsheet");
+            } else {
+                window.set_title(&format!("{title} — RSpreadsheet"));
+            }
         }
 
         HostSideEffect::CloseSharedBuffer { transfer_id } => {
@@ -2392,6 +2691,8 @@ fn apply_dispatch_outcome(
             request_id,
             tab_id,
             discard_recovery,
+            client_loaded_tabs,
+            client_creates_blank,
         } => {
             let mut lan = router_rc.borrow().lan.clone();
             let rt = router_rc.borrow().tokio_handle();
@@ -2421,6 +2722,8 @@ fn apply_dispatch_outcome(
                         request_id,
                         tab_id,
                         discard_recovery,
+                        client_loaded_tabs,
+                        client_creates_blank,
                         prev_reload,
                         prev_wal_dir,
                     },
@@ -2553,8 +2856,8 @@ fn apply_dispatch_outcome(
 
         HostSideEffect::SetWindowTheme { theme } => {
             let (bg, tao_theme) = match theme {
-                ActiveUiTheme::Light => ((250, 248, 245, 255), TaoTheme::Light), // #FAF8F5
-                ActiveUiTheme::Dark => ((34, 31, 28, 255), TaoTheme::Dark),      // #221F1C
+                ActiveUiTheme::Light => ((248, 249, 250, 255), TaoTheme::Light), // #F8F9FA
+                ActiveUiTheme::Dark => ((24, 26, 29, 255), TaoTheme::Dark),      // #181A1D
             };
             window.set_theme(Some(tao_theme));
             let _ = webview.set_background_color(bg);
@@ -2803,6 +3106,8 @@ fn handle_async_host_op_completed(
             request_id,
             tab_id,
             discard_recovery,
+            client_loaded_tabs,
+            client_creates_blank,
             prev_reload,
             prev_wal_dir,
         } => {
@@ -2817,11 +3122,15 @@ fn handle_async_host_op_completed(
                     .borrow()
                     .remove_lan_session_wal_dir_if_scoped(prev_wal_dir);
             }
-            let outcome = router_rc.borrow_mut().finish_tab_close_for_host(
-                request_id,
-                TabId(tab_id),
-                discard_recovery,
-            );
+            let outcome = router_rc
+                .borrow_mut()
+                .finish_tab_close_for_host_with_client(
+                    request_id,
+                    TabId(tab_id),
+                    discard_recovery,
+                    &client_loaded_tabs,
+                    client_creates_blank,
+                );
             if outcome.immediate_response.as_ref().is_some_and(|r| r.ok) {
                 async_open_tracker_rc
                     .borrow_mut()
@@ -2891,19 +3200,24 @@ fn handle_async_host_op_completed(
                         r.record_tab_snapshot_commit(TabId(tab_id), snapshot_seq);
                     }
                     window.set_title(&format!("{} — RSpreadsheet", info.title));
-                    let tabs = router_rc.borrow().docs.list_tabs();
+                    let (tabs, recent_files) = {
+                        let r = router_rc.borrow();
+                        (r.docs.list_tabs(), r.docs.list_recent_files().to_vec())
+                    };
                     let body = if from_save_dialog {
                         json!({
                             "cancelled": false,
                             "saved": true,
                             "tab": info,
                             "tabs": tabs,
+                            "recentFiles": recent_files,
                         })
                     } else {
                         json!({
                             "saved": true,
                             "tab": info,
                             "tabs": tabs,
+                            "recentFiles": recent_files,
                         })
                     };
                     IpcResponse::ok(request_id, body)
@@ -3020,11 +3334,16 @@ fn spawn_async_open_files(
     let _ = post_json_to_webview(webview, &start_ev.to_string());
 
     let rt = router_rc.borrow().tokio_handle();
+    let use_hydrated = router_rc.borrow().use_shared_buffer_transport;
     let cb_proxy = proxy.clone();
     rt.spawn_blocking(move || {
         let mut results = Vec::with_capacity(paths.len());
         for path in paths {
-            let res = prepare_file_for_open(&path);
+            let res = if use_hydrated {
+                prepare_file_for_open_hydrated(&path)
+            } else {
+                prepare_file_for_open(&path)
+            };
             results.push((path, res));
         }
         let _ = cb_proxy.send_event(DesktopUserEvent::ExternalFilesPrepared {
@@ -3047,9 +3366,13 @@ fn emit_desktop_load_end(webview: &WebView) {
 }
 
 fn emit_desktop_tabs_changed(webview: &WebView, router_rc: &Rc<RefCell<IpcRouter>>) {
-    let (tabs, active_id) = {
+    let (tabs, active_id, recent_files) = {
         let r = router_rc.borrow();
-        (r.docs.list_tabs(), r.docs.active_tab_id().map(|t| t.0))
+        (
+            r.docs.list_tabs(),
+            r.docs.active_tab_id().map(|t| t.0),
+            r.docs.list_recent_files().to_vec(),
+        )
     };
     let sync_ev = json!({
         "type": "event",
@@ -3057,6 +3380,7 @@ fn emit_desktop_tabs_changed(webview: &WebView, router_rc: &Rc<RefCell<IpcRouter
         "payload": {
             "tabs": tabs,
             "activeTabId": active_id,
+            "recentFiles": recent_files,
         }
     });
     let _ = post_json_to_webview(webview, &sync_ev.to_string());
@@ -3197,7 +3521,7 @@ fn handle_prepared_external_files(
     }
 
     if activate {
-        if let Some(ref opened) = last_opened {
+        if let Some(opened) = last_opened.take() {
             deliver_opened_tab_to_ui(
                 window,
                 webview,
@@ -3211,10 +3535,12 @@ fn handle_prepared_external_files(
             emit_desktop_load_end(webview);
         }
     } else {
+        drop(last_opened);
         if opened_count > 0 {
             emit_desktop_tabs_changed(webview, router_rc);
         }
         emit_desktop_load_end(webview);
+        trim_host_process_memory();
     }
 
     if let Some(rid) = request_id {
@@ -3244,26 +3570,31 @@ fn deliver_opened_tab_to_ui(
     router_rc: &Rc<RefCell<IpcRouter>>,
     shared_buffers_rc: &Rc<RefCell<SharedBufferRegistry>>,
     shared_buffer_next_reap_rc: &Rc<RefCell<Option<Instant>>>,
-    opened: &crate::document_manager::OpenedTabPayload,
+    opened: crate::document_manager::OpenedTabPayload,
     from_async_open: bool,
 ) {
-    let tab_id = opened.info.tab_id;
-    let title = &opened.info.title;
-    let format_badge = &opened.info.format_badge;
-    let xlsx_bytes = &opened.transfer_xlsx_bytes;
-    window.set_title(&format!("{title} — RSpreadsheet"));
+    let crate::document_manager::OpenedTabPayload {
+        info,
+        transfer_xlsx_bytes,
+        journal_ops,
+    } = opened;
+    window.set_title(&format!("{} — RSpreadsheet", info.title));
     emit_desktop_tabs_changed(webview, router_rc);
 
     deliver_bytes_via_shared_buffer_or_fallback(
         webview,
         shared_buffers_rc,
         shared_buffer_next_reap_rc,
-        tab_id,
-        title,
-        format_badge,
-        xlsx_bytes,
+        info.tab_id,
+        &info.title,
+        &info.format_badge,
+        &transfer_xlsx_bytes,
+        &journal_ops,
         from_async_open,
     );
+    drop(transfer_xlsx_bytes);
+    drop(journal_ops);
+    trim_host_process_memory();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3275,13 +3606,22 @@ fn deliver_bytes_via_shared_buffer_or_fallback(
     title: &str,
     format_badge: &str,
     bytes: &[u8],
+    journal_ops: &[serde_json::Value],
     from_async_open: bool,
 ) {
     #[cfg(windows)]
     {
         if shared_buffers_rc
             .borrow_mut()
-            .post_bytes_to_webview(webview, tab_id, title, format_badge, bytes, from_async_open)
+            .post_bytes_to_webview(
+                webview,
+                tab_id,
+                title,
+                format_badge,
+                bytes,
+                journal_ops,
+                from_async_open,
+            )
             .is_ok()
         {
             let mut next_reap = shared_buffer_next_reap_rc.borrow_mut();
@@ -3295,16 +3635,20 @@ fn deliver_bytes_via_shared_buffer_or_fallback(
     let _ = (shared_buffers_rc, shared_buffer_next_reap_rc);
 
     // Safe inline Base64 fallback if SharedBuffer is unavailable
+    let mut payload = json!({
+        "tabId": tab_id,
+        "title": title,
+        "formatBadge": format_badge,
+        "xlsxBase64": crate::ipc_router::encode_base64(bytes),
+        "fromAsyncOpen": from_async_open,
+    });
+    if !journal_ops.is_empty() {
+        payload["journalOps"] = json!(journal_ops);
+    }
     let fallback_ev = json!({
         "type": "event",
         "event": "desktop-tab-bytes",
-        "payload": {
-            "tabId": tab_id,
-            "title": title,
-            "formatBadge": format_badge,
-            "xlsxBase64": crate::ipc_router::encode_base64(bytes),
-            "fromAsyncOpen": from_async_open,
-        }
+        "payload": payload,
     });
     let _ = post_json_to_webview(webview, &fallback_ev.to_string());
 }

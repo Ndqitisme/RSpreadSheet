@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 
 namespace RSpreadsheet.WinForms;
@@ -122,13 +123,13 @@ internal static class AtomicFileWriter
                 File.Delete(tempPath);
             }
         }
-        catch (IOException)
+        catch (IOException ex)
         {
-            // Best-effort cleanup; original write/replace exception takes precedence.
+            Debug.WriteLine($"[AtomicFileWriter] Failed to remove temporary file '{tempPath}': {ex.Message}");
         }
-        catch (UnauthorizedAccessException)
+        catch (UnauthorizedAccessException ex)
         {
-            // Best-effort cleanup; original write/replace exception takes precedence.
+            Debug.WriteLine($"[AtomicFileWriter] Access denied removing temporary file '{tempPath}': {ex.Message}");
         }
     }
 }

@@ -11,10 +11,14 @@
  */
 
 import {
+  EmptyPlaceholderBackend,
+  WORKBOOK_TEMPLATES,
   WasmBackendAdapter,
+  applyWorkbookTemplate,
   defineSpreadsheetElement,
   formatCollabProtocolMismatchError,
   getChromeMessages,
+  pickLocalizedTemplateText,
 } from '@rspreadsheet/core';
 import { LanCollabClient } from '@rspreadsheet/collab';
 
@@ -211,6 +215,29 @@ const DESKTOP_MESSAGES = {
     joinedLan: (id) => `Đã kết nối phòng cộng tác "${id}".`,
     errJoinLan: 'Mã PIN không đúng hoặc phòng đã đóng. Kiểm tra lại mã PIN 6 số.',
     errBootstrap: (msg) => `Không khởi tạo được giao diện bảng tính: ${msg}`,
+    templateBtnLabel: 'Mẫu mới',
+    templateBtnTitle: 'Mở kho mẫu bảng tính',
+    startRecentHeading: 'Gần đây',
+    startRecentEmptyTitle: 'Chưa có bảng tính mở gần đây',
+    startRecentEmptyHint: 'Các tệp .xlsx, .xls và .csv đã mở hoặc lưu sẽ xuất hiện tại đây.',
+    startOpenOtherLabel: 'Mở bảng tính khác...',
+    startHeading: 'Tạo bảng tính mới',
+    startSubtitle: 'Chọn bảng tính trống hoặc mẫu nghiệp vụ tích hợp sẵn công thức Excel.',
+    startBackLabel: 'Quay lại bảng tính (Esc)',
+    startDonateLabel: 'Ủng hộ tác giả',
+    startDonateTitle: 'Giới thiệu & Ủng hộ tác giả',
+    aboutDonateMenu: 'Giới thiệu & Ủng hộ tác giả…',
+    donateDialogTitle: 'Giới thiệu & Ủng hộ tác giả',
+    aboutDesc:
+      'Ứng dụng bảng tính độc lập mã nguồn mở chạy bằng nhân Rust & WebAssembly, tương thích công thức Excel và chia sẻ mạng nội bộ.',
+    vietQrCaption: 'Quét VietQR · NAPAS 247',
+    copiedAccountHolder: 'Đã sao chép tên chủ tài khoản.',
+    copiedAccountNumber: 'Đã sao chép số tài khoản.',
+    recentRemoveAria: (title) => `Xóa "${title}" khỏi danh sách Gần đây`,
+    errRecentFileMissing: (filePath) =>
+      filePath
+        ? `Không tìm thấy tệp "${filePath}" trên ổ đĩa. Mục này đã được xóa khỏi danh sách Gần đây.`
+        : 'Không tìm thấy tệp trên ổ đĩa. Mục này đã được xóa khỏi danh sách Gần đây.',
   },
   'en-US': {
     tabsAria: 'Open spreadsheets',
@@ -395,6 +422,29 @@ const DESKTOP_MESSAGES = {
     joinedLan: (id) => `Connected to collaboration room "${id}".`,
     errJoinLan: 'Invalid PIN or room is closed. Check the 6-digit PIN.',
     errBootstrap: (msg) => `Failed to initialize spreadsheet UI: ${msg}`,
+    templateBtnLabel: 'Templates',
+    templateBtnTitle: 'Open workbook template gallery',
+    startRecentHeading: 'Recent',
+    startRecentEmptyTitle: 'No recent workbooks',
+    startRecentEmptyHint: 'Workbooks you open or save (.xlsx, .xls, .csv) appear here.',
+    startOpenOtherLabel: 'Open Other Workbooks...',
+    startHeading: 'Create a new workbook',
+    startSubtitle: 'Start with a blank grid or a business template pre-built with live Excel formulas.',
+    startBackLabel: 'Back to workbook (Esc)',
+    startDonateLabel: 'Support Author',
+    startDonateTitle: 'About & Support Author',
+    aboutDonateMenu: 'About & Support Author…',
+    donateDialogTitle: 'About & Support Author',
+    aboutDesc:
+      'Open-source standalone spreadsheet powered by a Rust & WebAssembly engine, with Excel formula compatibility and local network collaboration.',
+    vietQrCaption: 'Scan VietQR · NAPAS 247',
+    copiedAccountHolder: 'Copied account holder name.',
+    copiedAccountNumber: 'Copied account number.',
+    recentRemoveAria: (title) => `Remove "${title}" from Recent`,
+    errRecentFileMissing: (filePath) =>
+      filePath
+        ? `File "${filePath}" was moved or deleted on disk. Removed from Recent.`
+        : 'File was moved or deleted on disk. Removed from Recent.',
   },
   'zh-CN': {
     tabsAria: '已打开的工作簿',
@@ -572,27 +622,53 @@ const DESKTOP_MESSAGES = {
     joinedLan: (id) => `已连接至协作房间“${id}”。`,
     errJoinLan: 'PIN 码错误或房间已关闭，请核对 6 位 PIN 码。',
     errBootstrap: (msg) => `初始化表格界面失败：${msg}`,
+    templateBtnLabel: '新建模板',
+    templateBtnTitle: '打开工作簿模板库',
+    startRecentHeading: '最近使用',
+    startRecentEmptyTitle: '暂无最近打开的工作簿',
+    startRecentEmptyHint: '打开或保存的 .xlsx、.xls、.csv 文件将显示在此处。',
+    startOpenOtherLabel: '打开其他工作簿...',
+    startHeading: '新建工作簿',
+    startSubtitle: '选择空白网格或内置实时 Excel 公式的业务模板。',
+    startBackLabel: '返回工作簿 (Esc)',
+    startDonateLabel: '支持作者',
+    startDonateTitle: '关于与支持作者',
+    aboutDonateMenu: '关于与支持作者…',
+    donateDialogTitle: '关于与支持作者',
+    aboutDesc:
+      '基于 Rust 与 WebAssembly 引擎的开源独立电子表格软件，兼容 Excel 公式并支持局域网实时协作。',
+    vietQrCaption: '扫描 VietQR · NAPAS 247',
+    copiedAccountHolder: '已复制收款人姓名。',
+    copiedAccountNumber: '已复制收款账号。',
+    recentRemoveAria: (title) => `从最近使用列表中移除“${title}”`,
+    errRecentFileMissing: (filePath) =>
+      filePath
+        ? `磁盘上未找到文件“${filePath}”，已从最近使用列表中移除。`
+        : '磁盘上未找到该文件，已从最近使用列表中移除。',
   },
 };
 
-function detectInitialDesktopLocale(hostEl) {
+function tryDesktopProbe(probe, fallback = null) {
   try {
-    if (typeof URLSearchParams === 'function' && typeof window.location?.search === 'string') {
-      const param = new URLSearchParams(window.location.search).get('locale');
-      if (param && param.trim().length > 0) {
-        return normalizeDesktopLocale(param);
-      }
-    }
+    return probe();
   } catch {
-    // Ignore URLSearchParams errors in restricted environments
+    return fallback;
   }
-  try {
-    const saved = window.localStorage?.getItem(DESKTOP_LOCALE_STORAGE_KEY);
-    if (saved && saved.trim().length > 0) {
-      return normalizeDesktopLocale(saved);
+}
+
+function detectInitialDesktopLocale(hostEl) {
+  const param = tryDesktopProbe(() => {
+    if (typeof URLSearchParams === 'function' && typeof window.location?.search === 'string') {
+      return new URLSearchParams(window.location.search).get('locale');
     }
-  } catch {
-    // Ignore unavailable localStorage
+    return null;
+  });
+  if (param && param.trim().length > 0) {
+    return normalizeDesktopLocale(param);
+  }
+  const saved = tryDesktopProbe(() => window.localStorage?.getItem(DESKTOP_LOCALE_STORAGE_KEY));
+  if (saved && saved.trim().length > 0) {
+    return normalizeDesktopLocale(saved);
   }
   return normalizeDesktopLocale(hostEl?.getAttribute?.('locale') || 'vi-VN');
 }
@@ -656,52 +732,116 @@ function callHostRpc(method, params = {}, timeoutMs = 30000) {
   });
 }
 
-async function createDesktopWasmBackend(localeId) {
-  try {
-    const wasmMod = await import('@rspreadsheet/wasm');
-    const initOut = typeof wasmMod.default === 'function' ? await wasmMod.default() : null;
-    const memory = wasmMod?.memory ?? initOut?.memory ?? null;
-    if (!wasmMod?.WorkbookEngine || !memory) {
-      return null;
+let cachedDesktopWasmBinding = null;
+let desktopWasmBindingPromise = null;
+let desktopPerTabWasmReady = false;
+
+function createDesktopXlsLazyLoader() {
+  // Legacy `.xls` BIFF8/BIFF5 conversion runs in native Rust (`rspreadsheet-io-xls`) on Desktop
+  // and falls back to the lazy `@rspreadsheet/wasm-xls` WASM chunk for browser LAN colleagues.
+  return async (ole2Bytes) => {
+    if (isNativeDesktopHost) {
+      const res = await callHostRpc('file.convertXlsBase64', {
+        base64: uint8ToBase64(ole2Bytes),
+      });
+      return {
+        kind: 'xlsx-bytes',
+        bytes: base64ToUint8(res.xlsxBase64),
+      };
     }
+    const xlsMod = await import('@rspreadsheet/wasm-xls');
+    if (typeof xlsMod.default === 'function') {
+      await xlsMod.default();
+    }
+    if (typeof xlsMod.convertXlsToXlsx === 'function') {
+      const bytes = await xlsMod.convertXlsToXlsx(ole2Bytes);
+      return { kind: 'xlsx-bytes', bytes };
+    }
+    if (typeof xlsMod.decodeXlsSheetsTsv === 'function') {
+      const sheets = await xlsMod.decodeXlsSheetsTsv(ole2Bytes);
+      return { kind: 'sheets-tsv', sheets };
+    }
+    const xlsErr = new Error('Legacy .xls decoder unavailable');
+    xlsErr.code = 'XLS_LOADER_FAILED';
+    throw xlsErr;
+  };
+}
 
-    // Legacy `.xls` BIFF8/BIFF5 conversion runs in native Rust (`rspreadsheet-io-xls`) on Desktop
-    // and falls back to the lazy `@rspreadsheet/wasm-xls` WASM chunk for browser LAN colleagues.
-    const xlsLazyLoader = async (ole2Bytes) => {
-      if (isNativeDesktopHost) {
-        const res = await callHostRpc('file.convertXlsBase64', {
-          base64: uint8ToBase64(ole2Bytes),
-        });
-        return {
-          kind: 'xlsx-bytes',
-          bytes: base64ToUint8(res.xlsxBase64),
-        };
-      }
-      const xlsMod = await import('@rspreadsheet/wasm-xls');
-      if (typeof xlsMod.default === 'function') {
-        await xlsMod.default();
-      }
-      if (typeof xlsMod.convertXlsToXlsx === 'function') {
-        const bytes = await xlsMod.convertXlsToXlsx(ole2Bytes);
-        return { kind: 'xlsx-bytes', bytes };
-      }
-      if (typeof xlsMod.decodeXlsSheetsTsv === 'function') {
-        const sheets = await xlsMod.decodeXlsSheetsTsv(ole2Bytes);
-        return { kind: 'sheets-tsv', sheets };
-      }
-      const xlsErr = new Error('Legacy .xls decoder unavailable');
-      xlsErr.code = 'XLS_LOADER_FAILED';
-      throw xlsErr;
-    };
+let cachedDesktopWasmPkg = null;
 
-    const adapter = new WasmBackendAdapter({
-      localeId,
-      wasmModule: {
+async function ensureDesktopWasmPkg() {
+  if (!cachedDesktopWasmPkg) {
+    cachedDesktopWasmPkg = await import('@rspreadsheet/wasm');
+  }
+  return cachedDesktopWasmPkg;
+}
+
+async function ensureDesktopWasmBinding() {
+  if (cachedDesktopWasmBinding && !cachedDesktopWasmBinding.isStale?.()) {
+    return cachedDesktopWasmBinding;
+  }
+  if (!desktopWasmBindingPromise) {
+    desktopWasmBindingPromise = (async () => {
+      const wasmMod = await ensureDesktopWasmPkg();
+      const initOut = typeof wasmMod?.default === 'function' ? await wasmMod.default() : null;
+      const memory = wasmMod?.memory ?? initOut?.memory ?? null;
+      if (!wasmMod?.WorkbookEngine || !memory) {
+        return null;
+      }
+      cachedDesktopWasmBinding = {
         WorkbookEngine: wasmMod.WorkbookEngine,
         WorkbookLoadSession: wasmMod.WorkbookLoadSession,
         memory,
-      },
-      xlsLazyLoader,
+        ...(typeof wasmMod.isStale === 'function' ? { isStale: wasmMod.isStale } : {}),
+      };
+      return cachedDesktopWasmBinding;
+    })()
+      .catch(() => null)
+      .finally(() => {
+        desktopWasmBindingPromise = null;
+      });
+  }
+  return desktopWasmBindingPromise;
+}
+
+function createPlaceholderBackend(localeId) {
+  return typeof EmptyPlaceholderBackend === 'function'
+    ? new EmptyPlaceholderBackend({ localeId, mode: 'sheet' })
+    : null;
+}
+
+function listWorkbookTemplates() {
+  return typeof WORKBOOK_TEMPLATES !== 'undefined' && Array.isArray(WORKBOOK_TEMPLATES)
+    ? WORKBOOK_TEMPLATES
+    : [];
+}
+
+function resolveLocalizedTemplateCopy(copy, localeId) {
+  if (typeof pickLocalizedTemplateText === 'function') {
+    return pickLocalizedTemplateText(copy, localeId);
+  }
+  if (typeof copy === 'string') return copy;
+  if (!copy || typeof copy !== 'object') return '';
+  if (localeId === 'zh-CN') return copy.zh || copy.en || copy.vi || '';
+  if (localeId === 'en-US') return copy.en || copy.vi || '';
+  return copy.vi || copy.en || '';
+}
+
+async function createDesktopWasmBackend(localeId) {
+  try {
+    const wasmMod = await ensureDesktopWasmPkg();
+    const binding =
+      typeof wasmMod?.createIsolatedWasmModule === 'function'
+        ? await wasmMod.createIsolatedWasmModule()
+        : await ensureDesktopWasmBinding();
+    if (!binding) {
+      return null;
+    }
+    desktopPerTabWasmReady = true;
+    const adapter = new WasmBackendAdapter({
+      localeId,
+      wasmModule: binding,
+      xlsLazyLoader: createDesktopXlsLazyLoader(),
     });
     await adapter.init();
     return adapter;
@@ -739,6 +879,15 @@ async function bootstrap() {
   const saveWarningDialog = document.getElementById('rs-save-warning-dialog');
   const saveWarningList = document.getElementById('save-warning-list');
   const localeSelectEl = document.getElementById('rs-locale-select');
+  const startScreenEl = document.getElementById('rs-start-screen');
+  const recentListEl = document.getElementById('rs-recent-list');
+  const recentEmptyEl = document.getElementById('rs-recent-empty');
+  const templateGridEl = document.getElementById('rs-template-grid');
+  const templateTriggerBtn = document.getElementById('btn-template-gallery');
+  const startBackBtn = document.getElementById('btn-start-back');
+  const startDonateBtn = document.getElementById('btn-start-donate');
+  const donateDialog = document.getElementById('rs-donate-dialog');
+  const donateQrBox = document.getElementById('donate-vietqr-box');
 
   let currentLocale = detectInitialDesktopLocale(el);
   const l10n = () => DESKTOP_MESSAGES[currentLocale] || DESKTOP_MESSAGES['vi-VN'];
@@ -768,15 +917,372 @@ async function bootstrap() {
   let closeInFlight = false;
   let recoverableSessions = [];
   let recoverableLanSessions = [];
+  let recentFiles = [];
+  let startScreenOverlayOpen = false;
+  let templateCreationBusy = false;
   let ipcToken = null;
   let lastExportMs = 0;
   const tabSavedContentVersion = new Map();
   const tabSnapshotSeq = new Map();
   const tabUnsupportedReports = new Map();
   const tabViewFlagsSnapshot = new Map();
+  const tabStagedJournalOps = new Map();
+  /** Live per-tab `{ tabId, backend: WasmBackendAdapter, viewState }` registry (`< 5 ms` tab switch, 0 reload). */
+  const tabSessions = new Map();
+  let disposedTabEngineCount = 0;
   let activeSaveWarningReport = null;
   let activeSaveWarningCancel = null;
   let inFlightRecoveryUpload = null; // { tabId, seq, versionAtExport, controller, promise }
+
+  function canManagePerTabWasmSessions() {
+    return (
+      desktopPerTabWasmReady ||
+      Boolean(cachedDesktopWasmBinding && !cachedDesktopWasmBinding.isStale?.())
+    );
+  }
+
+  async function ensurePerTabWasmSupport() {
+    if (canManagePerTabWasmSessions()) return true;
+    const binding = await ensureDesktopWasmBinding();
+    if (binding) {
+      desktopPerTabWasmReady = true;
+      return true;
+    }
+    return false;
+  }
+
+  function getBackendForTab(tabId = activeTabId) {
+    if (typeof tabId === 'number') {
+      const session = tabSessions.get(tabId);
+      if (session?.backend) {
+        return session.backend;
+      }
+    }
+    const mountedTabId = loadedTabId !== null ? loadedTabId : activeTabId;
+    if (tabId === null || tabId === mountedTabId || (tabSessions.size === 0 && tabId === activeTabId)) {
+      return el?.backend ?? null;
+    }
+    return null;
+  }
+
+  function getTabStagedOps(tabId) {
+    if (typeof tabId !== 'number') return [];
+    let list = tabStagedJournalOps.get(tabId);
+    if (!list) {
+      list = [];
+      tabStagedJournalOps.set(tabId, list);
+    }
+    return list;
+  }
+
+  function clearTabStagedOps(tabId) {
+    if (typeof tabId === 'number') {
+      tabStagedJournalOps.delete(tabId);
+    }
+  }
+
+  function saveActiveTabViewState(targetTabId = loadedTabId !== null ? loadedTabId : activeTabId) {
+    if (typeof targetTabId !== 'number') return;
+    const session = tabSessions.get(targetTabId);
+    if (!session || el?.backend !== session.backend) return;
+    if (typeof el?.captureViewState === 'function') {
+      session.viewState = el.captureViewState();
+    }
+  }
+
+  function isBackendTrackedByLiveTabSession(backendInstance) {
+    if (!backendInstance) return false;
+    for (const session of tabSessions.values()) {
+      if (session?.backend === backendInstance) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function attachElementToBackend(nextBackend, viewState = null) {
+    if (!el || !nextBackend) return;
+    const prevMounted = el.backend ?? null;
+    if (typeof el.attachBackend === 'function') {
+      el.attachBackend(nextBackend, viewState);
+    } else {
+      el.backend = nextBackend;
+    }
+    if (
+      prevMounted &&
+      prevMounted !== nextBackend &&
+      !isBackendTrackedByLiveTabSession(prevMounted)
+    ) {
+      disposeBackendInstanceSafely(prevMounted);
+    }
+  }
+
+  let reclaimMemoryTimer = null;
+  function scheduleHostMemoryReclaim() {
+    if (reclaimMemoryTimer !== null) return;
+    reclaimMemoryTimer = setTimeout(() => {
+      reclaimMemoryTimer = null;
+      if (typeof window.gc === 'function') {
+        tryDesktopProbe(() => window.gc());
+      }
+      if (isNativeDesktopHost) {
+        void callHostRpc('app.reclaimMemory', {}, 0).catch(() => {});
+      }
+    }, 60);
+  }
+
+  function disposeBackendInstanceSafely(backendInstance) {
+    if (!backendInstance || backendInstance.isDisposed) return;
+    if (el?.backend === backendInstance) return;
+    if (typeof backendInstance.dispose === 'function') {
+      backendInstance.dispose();
+      disposedTabEngineCount += 1;
+    }
+  }
+
+  function disposeTabSession(targetTabId) {
+    if (typeof targetTabId !== 'number') return;
+    const session = tabSessions.get(targetTabId);
+    tabSessions.delete(targetTabId);
+    clearTabStagedOps(targetTabId);
+    tabSavedContentVersion.delete(targetTabId);
+    tabSnapshotSeq.delete(targetTabId);
+    tabUnsupportedReports.delete(targetTabId);
+    tabViewFlagsSnapshot.delete(targetTabId);
+    if (session?.backend) {
+      disposeBackendInstanceSafely(session.backend);
+      scheduleHostMemoryReclaim();
+    }
+  }
+
+  function pruneOrphanedTabSessions() {
+    if (!Array.isArray(tabs) || tabSessions.size === 0) return;
+    const liveIds = new Set(
+      tabs.map((t) => t?.tabId).filter((id) => typeof id === 'number'),
+    );
+    for (const [tid, session] of [...tabSessions.entries()]) {
+      if (!liveIds.has(tid) && el?.backend !== session?.backend) {
+        disposeTabSession(tid);
+      }
+    }
+  }
+
+  window.__rsGetMultiTabDiagnostics = () => ({
+    activeTabId,
+    loadedTabId,
+    liveSessionTabIds: [...tabSessions.keys()],
+    liveSessionCount: tabSessions.size,
+    disposedTabEngineCount,
+    wasmLoaded: Boolean(desktopPerTabWasmReady || cachedDesktopWasmPkg || cachedDesktopWasmBinding),
+    startScreenVisible: Boolean(startScreenEl && !startScreenEl.hidden),
+    recentCount: recentFiles.length,
+  });
+
+  function syncWorkspaceChromeState() {
+    const hasOpenTabs = tabs.length > 0 && activeTabId !== null;
+    if (!hasOpenTabs) {
+      startScreenOverlayOpen = false;
+    }
+    const showStart = !hasOpenTabs || startScreenOverlayOpen;
+    const topbarEl = document.getElementById('rs-desktop-topbar');
+    if (topbarEl) {
+      topbarEl.setAttribute?.('data-has-tabs', hasOpenTabs ? 'true' : 'false');
+    }
+    for (const id of ['btn-save-file', 'btn-save-as', 'btn-print-pdf', 'btn-share-lan']) {
+      const btn = document.getElementById(id);
+      if (btn) btn.disabled = !hasOpenTabs;
+    }
+    if (startScreenEl) {
+      startScreenEl.hidden = !showStart;
+    }
+    if (startBackBtn) {
+      startBackBtn.hidden = !hasOpenTabs;
+    }
+    if (templateTriggerBtn) {
+      templateTriggerBtn.dataset.active = showStart ? 'true' : 'false';
+      templateTriggerBtn.setAttribute?.('aria-expanded', showStart ? 'true' : 'false');
+    }
+    if (el) {
+      if (showStart) {
+        el.setAttribute?.('aria-hidden', 'true');
+      } else {
+        el.removeAttribute?.('aria-hidden');
+      }
+    }
+  }
+
+  function buildRecentFileIconSvg() {
+    return '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4M8 13h2M14 13h2M8 17h2M14 17h2"/></svg>';
+  }
+
+  function renderRecentFilesList() {
+    if (!recentListEl || !recentEmptyEl) return;
+    recentListEl.innerHTML = '';
+    if (!Array.isArray(recentFiles) || recentFiles.length === 0) {
+      recentListEl.hidden = true;
+      recentEmptyEl.hidden = false;
+      return;
+    }
+    recentListEl.hidden = false;
+    recentEmptyEl.hidden = true;
+    const m = l10n();
+
+    for (const entry of recentFiles) {
+      const row = document.createElement('div');
+      row.className = 'rs-recent-item';
+      row.setAttribute?.('role', 'listitem');
+
+      const openBtn = document.createElement('button');
+      openBtn.type = 'button';
+      openBtn.className = 'rs-recent-open-btn';
+      openBtn.dataset.recentPath = entry.path;
+      openBtn.title = entry.path;
+
+      const iconWrap = document.createElement('span');
+      iconWrap.className = 'rs-recent-file-icon';
+      iconWrap.dataset.format = entry.formatBadge || 'XLSX';
+      iconWrap.innerHTML = buildRecentFileIconSvg();
+
+      const meta = document.createElement('span');
+      meta.className = 'rs-recent-meta';
+
+      const nameRow = document.createElement('span');
+      nameRow.className = 'rs-recent-name-row';
+      const nameSpan = document.createElement('span');
+      nameSpan.className = 'rs-recent-name';
+      nameSpan.textContent = entry.title || entry.path;
+      const badgeSpan = document.createElement('span');
+      badgeSpan.className = 'rs-recent-badge';
+      badgeSpan.textContent = entry.formatBadge || 'XLSX';
+      nameRow.append(nameSpan, badgeSpan);
+
+      const folderSpan = document.createElement('span');
+      folderSpan.className = 'rs-recent-folder';
+      folderSpan.textContent = entry.folderDisplay || entry.path;
+      meta.append(nameRow, folderSpan);
+      openBtn.append(iconWrap, meta);
+      openBtn.addEventListener('click', () => {
+        if (!dialogInFlight) void handleOpenRecentFile(entry.path);
+      });
+
+      const removeBtn = document.createElement('button');
+      removeBtn.type = 'button';
+      removeBtn.className = 'rs-recent-remove-btn';
+      const rmLabel = m.recentRemoveAria(entry.title || entry.path);
+      removeBtn.title = rmLabel;
+      removeBtn.setAttribute?.('aria-label', rmLabel);
+      removeBtn.innerHTML =
+        '<svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>';
+      removeBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        if (!dialogInFlight) void handleRemoveRecentFile(entry.path);
+      });
+
+      row.append(openBtn, removeBtn);
+      recentListEl.appendChild(row);
+    }
+  }
+
+  function buildMiniGridTableElement(preview) {
+    const cols = preview.columns || ['A', 'B', 'C'];
+    const table = document.createElement('table');
+    table.className = 'rs-mini-table';
+    table.dataset.cols = String(cols.length);
+    table.setAttribute?.('aria-hidden', 'true');
+    if (preview.headerBg && table.style?.setProperty) {
+      table.style.setProperty('--rs-tpl-header-bg', preview.headerBg);
+    }
+
+    const thead = document.createElement('thead');
+    const htr = document.createElement('tr');
+    const corner = document.createElement('th');
+    corner.className = 'rs-mini-corner';
+    htr.appendChild(corner);
+    for (const colLetter of cols) {
+      const th = document.createElement('th');
+      th.className = 'rs-mini-col-hdr';
+      th.textContent = colLetter;
+      htr.appendChild(th);
+    }
+    thead.appendChild(htr);
+    table.appendChild(thead);
+
+    const tbody = document.createElement('tbody');
+    const activeCell = preview.activeCell || null;
+    (preview.rows || []).forEach((rowCellsSpec, rIdx) => {
+      const tr = document.createElement('tr');
+      const rth = document.createElement('th');
+      rth.className = 'rs-mini-row-hdr';
+      rth.textContent = String(rIdx + 1);
+      tr.appendChild(rth);
+
+      let logicalCol = 0;
+      for (const cellSpec of rowCellsSpec) {
+        const td = document.createElement('td');
+        td.className = 'rs-mini-cell';
+        if (cellSpec.span && cellSpec.span > 1) {
+          td.colSpan = cellSpec.span;
+          td.setAttribute?.('colspan', String(cellSpec.span));
+        }
+        if (cellSpec.align) td.dataset.align = cellSpec.align;
+        if (cellSpec.tone) td.dataset.tone = cellSpec.tone;
+        td.textContent = resolveLocalizedTemplateCopy(cellSpec.text, currentLocale);
+        if (activeCell && activeCell[0] === rIdx && activeCell[1] === logicalCol) {
+          td.dataset.activeCell = 'true';
+          const handle = document.createElement('span');
+          handle.className = 'rs-mini-fill-handle';
+          td.appendChild(handle);
+        }
+        tr.appendChild(td);
+        logicalCol += cellSpec.span || 1;
+      }
+      tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    return table;
+  }
+
+  function renderTemplateGallery() {
+    if (!templateGridEl) return;
+    templateGridEl.innerHTML = '';
+    const catalog = listWorkbookTemplates();
+    for (const spec of catalog) {
+      const card = document.createElement('button');
+      card.type = 'button';
+      card.id = `rs-template-card-${spec.id}`;
+      card.className = 'rs-template-card';
+      card.dataset.templateId = spec.id;
+      card.setAttribute?.('role', 'listitem');
+
+      const frame = document.createElement('div');
+      frame.className = 'rs-template-preview-frame';
+      if (spec.preview?.featuredBlankFrame) {
+        frame.dataset.featured = 'true';
+      }
+      const sheetBox = document.createElement('div');
+      sheetBox.className = 'rs-mini-sheet';
+      sheetBox.appendChild(buildMiniGridTableElement(spec.preview || { columns: ['A', 'B', 'C'], rows: [] }));
+      frame.appendChild(sheetBox);
+
+      const caption = document.createElement('div');
+      caption.className = 'rs-template-caption';
+      const nameEl = document.createElement('span');
+      nameEl.className = 'rs-template-name';
+      const localizedName = resolveLocalizedTemplateCopy(spec.name, currentLocale);
+      nameEl.textContent = localizedName;
+      const subEl = document.createElement('span');
+      subEl.className = 'rs-template-sub';
+      subEl.textContent = resolveLocalizedTemplateCopy(spec.subtitle, currentLocale);
+      caption.append(nameEl, subEl);
+
+      card.setAttribute?.('aria-label', localizedName);
+      card.append(frame, caption);
+      card.addEventListener('click', () => {
+        if (!dialogInFlight) void handleCreateFromTemplate(spec.id);
+      });
+      templateGridEl.appendChild(card);
+    }
+  }
 
   function mergeSheetLists(a, b) {
     const out = [];
@@ -828,7 +1334,13 @@ async function bootstrap() {
 
   function snapshotTabUnsupportedReport(tabId) {
     if (typeof tabId !== 'number') return;
-    const live = el.getUnsupportedContent?.();
+    const targetBackend = getBackendForTab(tabId);
+    const live =
+      targetBackend && typeof targetBackend.getUnsupportedContent === 'function'
+        ? targetBackend.getUnsupportedContent()
+        : tabId === activeTabId
+          ? el.getUnsupportedContent?.()
+          : null;
     if (live?.hasUnsupported) {
       const merged = mergeUnsupportedReports(tabUnsupportedReports.get(tabId) || null, live);
       if (merged?.hasUnsupported) {
@@ -837,13 +1349,14 @@ async function bootstrap() {
     }
   }
 
-  function snapshotActiveViewFlags() {
+  function snapshotActiveViewFlags(tabId = activeTabId) {
     try {
-      const sheets = el.backend?.listSheets?.();
+      const targetBackend = getBackendForTab(tabId);
+      const sheets = targetBackend?.listSheets?.();
       if (!Array.isArray(sheets)) return '';
       return sheets
         .map((s) => {
-          const flags = el.backend?.getSheetViewFlags?.(s.index) || {
+          const flags = targetBackend?.getSheetViewFlags?.(s.index) || {
             showGridlines: true,
             showFormulas: false,
           };
@@ -865,8 +1378,9 @@ async function bootstrap() {
     syncAnimationsPaused();
   };
 
-  function currentContentVersion() {
-    const v = el.backend?.getContentVersion?.();
+  function currentContentVersion(tabId = activeTabId) {
+    const targetBackend = getBackendForTab(tabId);
+    const v = targetBackend?.getContentVersion?.();
     return typeof v === 'number' && Number.isFinite(v) ? v : null;
   }
 
@@ -886,26 +1400,27 @@ async function bootstrap() {
     return next;
   }
 
+  async function tryAsyncBestEffort(task) {
+    try {
+      await task();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async function settleInFlightRecoveryUpload({ tabId = null, abort = false } = {}) {
     const active = inFlightRecoveryUpload;
     if (!active) return;
     if (tabId !== null && active.tabId !== tabId) return;
     if (abort) {
-      try {
-        active.controller?.abort();
-      } catch {
-        // Ignore abort errors
-      }
+      tryDesktopProbe(() => active.controller?.abort());
     }
-    try {
-      await active.promise;
-    } catch {
-      // Ignore aborted or failed background upload
-    }
+    await tryAsyncBestEffort(() => active.promise);
   }
 
   function hasUnsavedVersionChange(tabId) {
-    const ver = currentContentVersion();
+    const ver = currentContentVersion(tabId);
     if (ver === null) return true;
     return tabSavedContentVersion.get(tabId) !== ver;
   }
@@ -960,6 +1475,11 @@ async function bootstrap() {
     if (el && el.getAttribute?.('locale') !== currentLocale) {
       el.setAttribute('locale', currentLocale);
     }
+    for (const session of tabSessions.values()) {
+      if (session?.backend && session.backend !== el?.backend) {
+        session.backend.setLocale?.(currentLocale);
+      }
+    }
     if (document.documentElement) {
       document.documentElement.lang = currentLocale;
     }
@@ -969,11 +1489,7 @@ async function bootstrap() {
       localeSelectEl.title = m.localeAria;
     }
     if (persist) {
-      try {
-        window.localStorage?.setItem(DESKTOP_LOCALE_STORAGE_KEY, currentLocale);
-      } catch {
-        // Ignore unavailable localStorage
-      }
+      tryDesktopProbe(() => window.localStorage?.setItem(DESKTOP_LOCALE_STORAGE_KEY, currentLocale));
     }
     if (notifyHost && isNativeDesktopHost) {
       void callHostRpc('app.setLocale', { locale: currentLocale }, 0).catch(() => {});
@@ -986,6 +1502,33 @@ async function bootstrap() {
       newTabBtn.title = m.newTabTitle;
       newTabBtn.setAttribute?.('aria-label', m.newTabAria);
     }
+    if (templateTriggerBtn) {
+      templateTriggerBtn.title = m.templateBtnTitle;
+      templateTriggerBtn.setAttribute?.('aria-label', m.templateBtnLabel);
+    }
+    setElementText('rs-template-trigger-label', m.templateBtnLabel);
+    setElementText('rs-recent-heading', m.startRecentHeading);
+    setElementText('rs-recent-empty-title', m.startRecentEmptyTitle);
+    setElementText('rs-recent-empty-hint', m.startRecentEmptyHint);
+    setElementText('rs-open-other-label', m.startOpenOtherLabel);
+    const openOtherBtn = document.getElementById('btn-start-open-other');
+    if (openOtherBtn) openOtherBtn.title = m.openTitle;
+    setElementText('rs-start-donate-label', m.startDonateLabel);
+    if (startDonateBtn) startDonateBtn.title = m.startDonateTitle;
+    setElementText('donate-dialog-title', m.donateDialogTitle);
+    setElementText('rs-about-desc', m.aboutDesc);
+    setElementText('btn-copy-donate-holder', m.copy);
+    setElementText('btn-copy-donate-account', m.copy);
+    setElementText('donate-vietqr-caption', m.vietQrCaption);
+    setElementText('btn-donate-close', m.close);
+    if (el && !window.location?.pathname?.startsWith?.('/s/')) {
+      el.hostFileMenuItems = [
+        { action: 'about-donate', label: m.aboutDonateMenu, icon: 'heart' },
+      ];
+    }
+    setElementText('rs-start-heading', m.startHeading);
+    setElementText('rs-start-subtitle', m.startSubtitle);
+    setElementText('rs-start-back-label', m.startBackLabel);
     setButtonLabelAndTitle('btn-open-file', m.openLabel, m.openTitle);
     setButtonLabelAndTitle('btn-save-file', m.saveLabel, m.saveTitle);
     setButtonLabelAndTitle('btn-save-as', m.saveAsLabel, m.saveAsTitle);
@@ -1084,6 +1627,9 @@ async function bootstrap() {
     }
 
     renderTabBar();
+    renderRecentFilesList();
+    renderTemplateGallery();
+    syncWorkspaceChromeState();
     updateRecoveryBanner();
     updateLanRecoveryBanner();
     updateLanUi(lastLanStatus || { active: false });
@@ -1104,9 +1650,9 @@ async function bootstrap() {
   if (el && el.getAttribute?.('locale') !== currentLocale) {
     el.setAttribute('locale', currentLocale);
   }
-  const wasmBackend = await createDesktopWasmBackend(currentLocale);
-  if (wasmBackend) {
-    el.backend = wasmBackend;
+  const initialPlaceholder = createPlaceholderBackend(currentLocale);
+  if (initialPlaceholder && !el?.backend) {
+    el.backend = initialPlaceholder;
   }
   applyLocale(currentLocale, false, false);
   syncAnimationsPaused();
@@ -1186,6 +1732,10 @@ async function bootstrap() {
     }
     if (code === 'OPEN_FILE_FAILED') {
       return { text: m.errOpenFile, persistent: false };
+    }
+    if (code === 'RECENT_FILE_MISSING') {
+      const missingPath = typeof details?.path === 'string' ? details.path : '';
+      return { text: m.errRecentFileMissing(missingPath), persistent: false };
     }
     if (code === 'SAVE_FAILED') {
       return { text: m.errSaveFile, persistent: false };
@@ -1493,20 +2043,154 @@ async function bootstrap() {
     activeBtn?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
   }
 
-  async function exportCurrentXlsxBytes() {
+  function canUseIncrementalJournal(tabId = activeTabId) {
+    const targetBackend = getBackendForTab(tabId);
+    return typeof targetBackend?.drainRecoveryJournal === 'function';
+  }
+
+  function canUseHydratedRswbExport(tabId = activeTabId) {
+    const targetBackend = getBackendForTab(tabId);
+    const hasExporter =
+      typeof targetBackend?.exportRswb === 'function' ||
+      (tabId === activeTabId && typeof el.exportRswb === 'function');
+    return Boolean(
+      ipcToken &&
+        typeof fetch === 'function' &&
+        window.location?.protocol !== 'file:' &&
+        hasExporter,
+    );
+  }
+
+  async function exportCurrentXlsxBytes(tabId = activeTabId) {
     const now =
       typeof performance !== 'undefined' && typeof performance.now === 'function'
         ? () => performance.now()
         : () => Date.now();
     const t0 = now();
-    const bytes = await el.saveXlsx();
+    const session = typeof tabId === 'number' ? tabSessions.get(tabId) : null;
+    const bytes =
+      session?.backend && typeof session.backend.saveXlsx === 'function'
+        ? await session.backend.saveXlsx()
+        : await el.saveXlsx();
     lastExportMs = Math.max(0, now() - t0);
     return bytes;
   }
 
-  async function exportCurrentXlsxBase64() {
-    const bytes = await exportCurrentXlsxBytes();
+  async function exportCurrentRswbOrXlsxBytes(tabId = activeTabId) {
+    const now =
+      typeof performance !== 'undefined' && typeof performance.now === 'function'
+        ? () => performance.now()
+        : () => Date.now();
+    const t0 = now();
+    const session = typeof tabId === 'number' ? tabSessions.get(tabId) : null;
+    let bytes;
+    if (session?.backend) {
+      bytes =
+        typeof session.backend.exportRswb === 'function'
+          ? await session.backend.exportRswb()
+          : await session.backend.saveXlsx();
+    } else {
+      bytes =
+        typeof el.exportRswb === 'function' ? await el.exportRswb() : await el.saveXlsx();
+    }
+    lastExportMs = Math.max(0, now() - t0);
+    return bytes;
+  }
+
+  async function exportCurrentXlsxBase64(tabId = activeTabId) {
+    const bytes = await exportCurrentXlsxBytes(tabId);
     return uint8ToBase64(bytes);
+  }
+
+  /**
+   * Exports flat hydrated `RSWB\x01` bytes (0 DEFLATE on UI thread!) and stages them via binary
+   * `POST /__ipc/stage-payload` (0 Base64 / 0 JSON-RPC bloat!), falling back to `xlsxBase64`
+   * automatically in headless/mock environments.
+   */
+  async function exportRpcWorkbookPayloadParams(tabId, seq) {
+    if (canUseHydratedRswbExport(tabId)) {
+      try {
+        const rswbBytes = await exportCurrentRswbOrXlsxBytes(tabId);
+        const url = `/__ipc/stage-payload?tabId=${encodeURIComponent(String(tabId))}&seq=${encodeURIComponent(String(seq))}`;
+        const resp = await fetch(url, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/octet-stream',
+            'X-RS-IPC-Token': ipcToken,
+          },
+          body: rswbBytes,
+        });
+        if (resp.ok) {
+          return { useStagedPayload: true };
+        }
+      } catch {
+        return { xlsxBase64: await exportCurrentXlsxBase64(tabId) };
+      }
+    }
+    return { xlsxBase64: await exportCurrentXlsxBase64(tabId) };
+  }
+
+  async function flushIncrementalOrSnapshotRecovery(tabId, seq, versionAtExport = null) {
+    const targetBackend = getBackendForTab(tabId);
+    if (!canUseIncrementalJournal(tabId) || !targetBackend) {
+      const bytes = await exportCurrentXlsxBytes(tabId);
+      if (seq < (tabSnapshotSeq.get(tabId) || 0)) {
+        return { staleIgnored: true };
+      }
+      return uploadRecoveryBytes(tabId, bytes, seq, versionAtExport);
+    }
+
+    const drained = targetBackend.drainRecoveryJournal();
+    if (!drained.complete) {
+      clearTabStagedOps(tabId);
+      const bytes = await exportCurrentRswbOrXlsxBytes(tabId);
+      if (seq < (tabSnapshotSeq.get(tabId) || 0)) {
+        return { staleIgnored: true };
+      }
+      const res = await uploadRecoveryBytes(tabId, bytes, seq, versionAtExport);
+      if (!res?.staleIgnored) {
+        targetBackend.resetRecoveryJournal?.();
+      }
+      return res;
+    }
+
+    const stagedOps = getTabStagedOps(tabId);
+    if (drained.ops.length > 0) {
+      stagedOps.push(...drained.ops);
+    }
+    if (stagedOps.length === 0) {
+      return { ok: true, staleIgnored: false, emptyIgnored: true };
+    }
+
+    const batchToSend = stagedOps.slice();
+    clearTabStagedOps(tabId);
+    const activeSheetIndex =
+      typeof targetBackend.getActiveSheetIndex === 'function'
+        ? targetBackend.getActiveSheetIndex()
+        : 0;
+
+    const uploadPromise = callHostRpc('recovery.appendJournal', {
+      tabId,
+      snapshotSeq: seq,
+      activeSheetIndex,
+      ops: batchToSend,
+    }).catch((err) => {
+      if (tabs.some((t) => t.tabId === tabId) && err?.code !== 'TAB_NOT_FOUND') {
+        const existing = getTabStagedOps(tabId);
+        tabStagedJournalOps.set(tabId, batchToSend.concat(existing));
+      }
+      throw err;
+    });
+
+    const entry = { tabId, seq, versionAtExport, controller: null, promise: uploadPromise };
+    inFlightRecoveryUpload = entry;
+    try {
+      return await uploadPromise;
+    } finally {
+      if (inFlightRecoveryUpload === entry) {
+        inFlightRecoveryUpload = null;
+      }
+    }
   }
 
   async function uploadRecoveryBytes(tabId, bytes, seq, versionAtExport = null) {
@@ -1543,8 +2227,8 @@ async function bootstrap() {
             tabGoneErr.isHttpFailure = true;
             throw tabGoneErr;
           }
-          // Fall back to JSON-RPC `recovery.save` ONLY when the binary endpoint itself is absent
-          // (plain non-IPC 404/405/501 without a structured IPC error code — `#44-8`).
+          // Fall back to JSON-RPC `recovery.save` only when the binary endpoint itself is absent
+          // (plain non-IPC 404/405/501 without a structured IPC error code).
           const isMissingEndpoint =
             !errCode && (resp.status === 404 || resp.status === 405 || resp.status === 501);
           if (!isMissingEndpoint) {
@@ -1588,35 +2272,119 @@ async function bootstrap() {
   async function flushActiveTabRecoveryIfChanged(targetTabId) {
     if (!isNativeDesktopHost || targetTabId === null) return false;
     snapshotTabUnsupportedReport(targetTabId);
-    cancelScheduledAutosave();
+    if (targetTabId === activeTabId) {
+      cancelScheduledAutosave();
+    }
     if (inFlightRecoveryUpload && inFlightRecoveryUpload.tabId === targetTabId) {
       const sameVersion =
         inFlightRecoveryUpload.versionAtExport !== null &&
-        inFlightRecoveryUpload.versionAtExport === currentContentVersion();
+        inFlightRecoveryUpload.versionAtExport === currentContentVersion(targetTabId);
       await settleInFlightRecoveryUpload({ tabId: targetTabId, abort: !sameVersion });
     }
     const tab = tabs.find((t) => t.tabId === targetTabId);
-    if (!tab || !tab.dirty || !hasUnsavedVersionChange(targetTabId)) {
+    const hasPendingStaged = (tabStagedJournalOps.get(targetTabId)?.length ?? 0) > 0;
+    if (!tab || (!tab.dirty && !hasPendingStaged) || (!hasUnsavedVersionChange(targetTabId) && !hasPendingStaged)) {
       return false;
     }
-    const versionAtExport = currentContentVersion();
+    const versionAtExport = currentContentVersion(targetTabId);
     const seq = nextTabSnapshotSeq(targetTabId);
-    const bytes = await exportCurrentXlsxBytes();
-    if (seq < (tabSnapshotSeq.get(targetTabId) || 0)) {
-      return false;
-    }
-    const res = await uploadRecoveryBytes(targetTabId, bytes, seq, versionAtExport);
+    const res = await flushIncrementalOrSnapshotRecovery(targetTabId, seq, versionAtExport);
     if (!res?.staleIgnored && versionAtExport !== null) {
       advanceTabSavedContentVersion(targetTabId, versionAtExport);
     }
     return true;
   }
 
-  async function performLoadWorkbookBytesIntoGrid(bytes, tabId, expectedGen) {
-    if (expectedGen !== tabLoadGeneration) {
-      return;
+  function applyLoadedTabPostState(tabId, journalOps) {
+    clearTabStagedOps(tabId);
+    if (Array.isArray(journalOps) && journalOps.length > 0) {
+      if (typeof el.replayRecoveryJournal === 'function') {
+        el.replayRecoveryJournal(journalOps);
+      } else {
+        el.backend?.replayRecoveryJournal?.(journalOps);
+      }
+    } else {
+      el.backend?.resetRecoveryJournal?.();
     }
-    // Cancel any open overwrite warning modal if an external open replaces the active grid!
+    lastPersistentErrorPayload = null;
+    if (typeof tabId === 'number') {
+      activeTabId = tabId;
+      loadedTabId = tabId;
+      const ver = currentContentVersion(tabId);
+      if (ver !== null) {
+        tabSavedContentVersion.set(tabId, ver);
+      }
+      snapshotTabUnsupportedReport(tabId);
+      tabViewFlagsSnapshot.set(tabId, snapshotActiveViewFlags(tabId));
+    }
+    renderTabBar();
+  }
+
+  function activateLiveTabSession(nextTabId) {
+    if (typeof nextTabId !== 'number') return false;
+    const session = tabSessions.get(nextTabId);
+    if (!session || !session.backend || session.backend.isDisposed) return false;
+    suppressDirtyDepth += 1;
+    try {
+      if (el.backend !== session.backend) {
+        attachElementToBackend(session.backend, session.viewState);
+      }
+      lastPersistentErrorPayload = null;
+      activeTabId = nextTabId;
+      loadedTabId = nextTabId;
+      if (!tabSavedContentVersion.has(nextTabId)) {
+        const ver = currentContentVersion(nextTabId);
+        if (ver !== null) {
+          tabSavedContentVersion.set(nextTabId, ver);
+        }
+      }
+      if (!tabViewFlagsSnapshot.has(nextTabId)) {
+        tabViewFlagsSnapshot.set(nextTabId, snapshotActiveViewFlags(nextTabId));
+      }
+      renderTabBar();
+      return true;
+    } finally {
+      suppressDirtyDepth = Math.max(0, suppressDirtyDepth - 1);
+    }
+  }
+
+  async function attachFreshBlankTabSession(nextTabId, templateId = 'blank') {
+    await ensurePerTabWasmSupport();
+    if (typeof nextTabId !== 'number' || !canManagePerTabWasmSessions()) return false;
+    const freshBackend = await createDesktopWasmBackend(currentLocale);
+    if (!freshBackend) return false;
+    const prevSameTab = tabSessions.get(nextTabId);
+    tabSessions.set(nextTabId, {
+      tabId: nextTabId,
+      backend: freshBackend,
+      viewState: null,
+    });
+    suppressDirtyDepth += 1;
+    try {
+      let targetCell = null;
+      if (templateId && templateId !== 'blank' && typeof applyWorkbookTemplate === 'function') {
+        applyWorkbookTemplate(freshBackend, templateId, currentLocale);
+        targetCell = freshBackend.getOverlayState?.()?.selection?.activeCell ?? null;
+      }
+      attachElementToBackend(freshBackend, null);
+      if (targetCell && (targetCell.row !== 0 || targetCell.col !== 0)) {
+        el?.inputController?.selectCell?.(targetCell.row, targetCell.col);
+      }
+      applyLoadedTabPostState(nextTabId, null);
+    } finally {
+      suppressDirtyDepth = Math.max(0, suppressDirtyDepth - 1);
+    }
+    if (prevSameTab?.backend && prevSameTab.backend !== freshBackend) {
+      disposeBackendInstanceSafely(prevSameTab.backend);
+    }
+    startScreenOverlayOpen = false;
+    syncWorkspaceChromeState();
+    pruneOrphanedTabSessions();
+    el?.focus?.();
+    return true;
+  }
+
+  async function prepareGridBeforeSwappingTab(tabId, expectedGen) {
     if (
       activeSaveWarningCancel &&
       typeof tabId === 'number' &&
@@ -1624,8 +2392,10 @@ async function bootstrap() {
     ) {
       activeSaveWarningCancel();
     }
-    // Preserve unsaved edits and unsupported-content flags of the previously loaded tab before swapping bytes
     const prevLoadedId = loadedTabId !== null ? loadedTabId : activeTabId;
+    if (prevLoadedId !== null && typeof tabId === 'number' && tabId !== prevLoadedId) {
+      saveActiveTabViewState(prevLoadedId);
+    }
     if (
       isNativeDesktopHost &&
       prevLoadedId !== null &&
@@ -1640,12 +2410,10 @@ async function bootstrap() {
         presentDesktopError(flushErr, l10n().errSaveRecovery);
       }
       if (expectedGen !== tabLoadGeneration) {
-        return;
+        return false;
       }
     }
 
-    // If switching away from a LAN-shared tab on Desktop, detach the grid's live WS binding
-    // so remote deltas for the shared tab never mutate another tab's view!
     if (
       isNativeDesktopHost &&
       lanSharedSession &&
@@ -1655,33 +2423,13 @@ async function bootstrap() {
     ) {
       await disconnectLocalCollabClient();
       if (expectedGen !== tabLoadGeneration) {
-        return;
+        return false;
       }
     }
+    return true;
+  }
 
-    suppressDirtyDepth += 1;
-    try {
-      await el.loadBytes(bytes, false);
-      if (expectedGen !== tabLoadGeneration) {
-        return;
-      }
-      lastPersistentErrorPayload = null;
-      if (typeof tabId === 'number') {
-        activeTabId = tabId;
-        loadedTabId = tabId;
-        const ver = currentContentVersion();
-        if (ver !== null) {
-          tabSavedContentVersion.set(tabId, ver);
-        }
-        snapshotTabUnsupportedReport(tabId);
-        tabViewFlagsSnapshot.set(tabId, snapshotActiveViewFlags());
-      }
-      renderTabBar();
-    } finally {
-      suppressDirtyDepth = Math.max(0, suppressDirtyDepth - 1);
-    }
-
-    // Re-attach live LAN session when switching back to the actively shared tab
+  async function reconnectLanIfActiveSharedTab() {
     if (
       isNativeDesktopHost &&
       lanSharedSession &&
@@ -1705,9 +2453,229 @@ async function bootstrap() {
     }
   }
 
-  function loadWorkbookBytesIntoGrid(bytes, tabId) {
+  async function performLoadWorkbookBytesIntoGrid(bytes, tabId, expectedGen, journalOps = null) {
+    if (expectedGen !== tabLoadGeneration) {
+      return;
+    }
+    if (!(await prepareGridBeforeSwappingTab(tabId, expectedGen))) {
+      return;
+    }
+    await ensurePerTabWasmSupport();
+    if (expectedGen !== tabLoadGeneration) {
+      return;
+    }
+
+    if (typeof tabId === 'number' && canManagePerTabWasmSessions()) {
+      const targetBackend = await createDesktopWasmBackend(currentLocale);
+      if (targetBackend) {
+        if (expectedGen !== tabLoadGeneration) {
+          targetBackend.dispose?.();
+          disposedTabEngineCount += 1;
+          return;
+        }
+        let indicatorStarted = false;
+        if (typeof el.beginLoadingIndicator === 'function') {
+          indicatorStarted = true;
+          el.beginLoadingIndicator();
+        }
+        try {
+          await targetBackend.loadBytes(bytes, false, {
+            onProgress: (info) => {
+              if (expectedGen === tabLoadGeneration) {
+                el.updateLoadingProgress?.(info.progress, info.phase);
+              }
+            },
+          });
+        } catch (err) {
+          targetBackend.dispose?.();
+          disposedTabEngineCount += 1;
+          throw err;
+        } finally {
+          if (indicatorStarted) {
+            el.endLoadingIndicator?.(false);
+          }
+        }
+        if (expectedGen !== tabLoadGeneration) {
+          targetBackend.dispose?.();
+          disposedTabEngineCount += 1;
+          return;
+        }
+        const prevSameTab = tabSessions.get(tabId);
+        tabSessions.set(tabId, {
+          tabId,
+          backend: targetBackend,
+          viewState: null,
+        });
+        suppressDirtyDepth += 1;
+        try {
+          attachElementToBackend(targetBackend, null);
+          applyLoadedTabPostState(tabId, journalOps);
+        } finally {
+          suppressDirtyDepth = Math.max(0, suppressDirtyDepth - 1);
+        }
+        if (prevSameTab?.backend && prevSameTab.backend !== targetBackend) {
+          disposeBackendInstanceSafely(prevSameTab.backend);
+        }
+        pruneOrphanedTabSessions();
+        startScreenOverlayOpen = false;
+        syncWorkspaceChromeState();
+        await reconnectLanIfActiveSharedTab();
+        return;
+      }
+    }
+
+    suppressDirtyDepth += 1;
+    try {
+      await el.loadBytes(bytes, false);
+      if (expectedGen !== tabLoadGeneration) {
+        return;
+      }
+      applyLoadedTabPostState(tabId, journalOps);
+    } finally {
+      suppressDirtyDepth = Math.max(0, suppressDirtyDepth - 1);
+    }
+
+    startScreenOverlayOpen = false;
+    syncWorkspaceChromeState();
+    await reconnectLanIfActiveSharedTab();
+  }
+
+  async function performLoadSharedBufferIntoGrid(
+    sharedBuf,
+    byteLength,
+    releaseOnce,
+    tabId,
+    expectedGen,
+    journalOps = null,
+  ) {
+    try {
+      if (expectedGen !== tabLoadGeneration) {
+        sharedBuf = null;
+        releaseOnce();
+        return;
+      }
+      if (!(await prepareGridBeforeSwappingTab(tabId, expectedGen))) {
+        sharedBuf = null;
+        releaseOnce();
+        return;
+      }
+      await ensurePerTabWasmSupport();
+      if (expectedGen !== tabLoadGeneration) {
+        sharedBuf = null;
+        releaseOnce();
+        return;
+      }
+
+      if (typeof tabId === 'number' && canManagePerTabWasmSessions()) {
+        const targetBackend = await createDesktopWasmBackend(currentLocale);
+        if (targetBackend && typeof targetBackend.loadSharedBufferChunks === 'function') {
+          if (expectedGen !== tabLoadGeneration) {
+            sharedBuf = null;
+            releaseOnce();
+            targetBackend.dispose?.();
+            disposedTabEngineCount += 1;
+            return;
+          }
+          let indicatorStarted = false;
+          if (typeof el.beginLoadingIndicator === 'function') {
+            indicatorStarted = true;
+            el.beginLoadingIndicator();
+          }
+          try {
+            const bufToConsume = sharedBuf;
+            sharedBuf = null;
+            await targetBackend.loadSharedBufferChunks(
+              bufToConsume,
+              byteLength,
+              releaseOnce,
+              false,
+              {
+                onProgress: (info) => {
+                  if (expectedGen === tabLoadGeneration) {
+                    el.updateLoadingProgress?.(info.progress, info.phase);
+                  }
+                },
+              },
+            );
+          } catch (err) {
+            releaseOnce();
+            targetBackend.dispose?.();
+            disposedTabEngineCount += 1;
+            throw err;
+          } finally {
+            // Guarantee OS SharedBuffer section + Host ICoreWebView2SharedBuffer handle are released
+            // BEFORE attaching UI state or awaiting LAN reconnection!
+            releaseOnce();
+            if (indicatorStarted) {
+              el.endLoadingIndicator?.(false);
+            }
+          }
+          if (expectedGen !== tabLoadGeneration) {
+            targetBackend.dispose?.();
+            disposedTabEngineCount += 1;
+            return;
+          }
+          const prevSameTab = tabSessions.get(tabId);
+          tabSessions.set(tabId, {
+            tabId,
+            backend: targetBackend,
+            viewState: null,
+          });
+          suppressDirtyDepth += 1;
+          try {
+            attachElementToBackend(targetBackend, null);
+            applyLoadedTabPostState(tabId, journalOps);
+          } finally {
+            suppressDirtyDepth = Math.max(0, suppressDirtyDepth - 1);
+          }
+          if (prevSameTab?.backend && prevSameTab.backend !== targetBackend) {
+            disposeBackendInstanceSafely(prevSameTab.backend);
+          }
+          pruneOrphanedTabSessions();
+          startScreenOverlayOpen = false;
+          syncWorkspaceChromeState();
+          await reconnectLanIfActiveSharedTab();
+          return;
+        }
+      }
+
+      suppressDirtyDepth += 1;
+      try {
+        const bufToConsume = sharedBuf;
+        sharedBuf = null;
+        try {
+          await el.loadSharedBufferChunks(bufToConsume, byteLength, releaseOnce, false);
+        } finally {
+          releaseOnce();
+        }
+        if (expectedGen !== tabLoadGeneration) {
+          return;
+        }
+        applyLoadedTabPostState(tabId, journalOps);
+      } finally {
+        suppressDirtyDepth = Math.max(0, suppressDirtyDepth - 1);
+      }
+
+      startScreenOverlayOpen = false;
+      syncWorkspaceChromeState();
+      await reconnectLanIfActiveSharedTab();
+    } finally {
+      releaseOnce();
+    }
+  }
+
+  function loadWorkbookBytesIntoGrid(bytes, tabId, journalOps = null) {
     const gen = ++tabLoadGeneration;
-    return enqueueTabTransition(() => performLoadWorkbookBytesIntoGrid(bytes, tabId, gen));
+    return enqueueTabTransition(() =>
+      performLoadWorkbookBytesIntoGrid(bytes, tabId, gen, journalOps),
+    );
+  }
+
+  function loadSharedBufferIntoGrid(sharedBuf, byteLength, releaseOnce, tabId, journalOps = null) {
+    const gen = ++tabLoadGeneration;
+    return enqueueTabTransition(() =>
+      performLoadSharedBufferIntoGrid(sharedBuf, byteLength, releaseOnce, tabId, gen, journalOps),
+    );
   }
 
   function switchToTab(nextTabId) {
@@ -1717,7 +2685,16 @@ async function bootstrap() {
       if (dialogInFlight || switchGen !== tabLoadGeneration) return;
       try {
         const prevTabId = activeTabId;
+        if (
+          prevTabId === nextTabId &&
+          typeof nextTabId === 'number' &&
+          tabSessions.has(nextTabId) &&
+          el.backend === tabSessions.get(nextTabId)?.backend
+        ) {
+          return;
+        }
         if (prevTabId !== null && prevTabId !== nextTabId) {
+          saveActiveTabViewState(prevTabId);
           snapshotTabUnsupportedReport(prevTabId);
           try {
             await flushActiveTabRecoveryIfChanged(prevTabId);
@@ -1728,20 +2705,41 @@ async function bootstrap() {
             return;
           }
           if (switchGen !== tabLoadGeneration) return;
+          if (
+            lanSharedSession &&
+            typeof nextTabId === 'number' &&
+            nextTabId !== lanSharedSession.tabId &&
+            activeCollabClient
+          ) {
+            await disconnectLocalCollabClient();
+            if (switchGen !== tabLoadGeneration) return;
+          }
         }
+        const hasLiveSession = typeof nextTabId === 'number' && tabSessions.has(nextTabId);
         const switchParams = { tabId: nextTabId };
+        if (hasLiveSession) {
+          switchParams.clientHasLiveSession = true;
+        }
         if (prevTabId !== null && prevTabId !== nextTabId && tabSnapshotSeq.has(prevTabId)) {
           switchParams.previousTabId = prevTabId;
           switchParams.previousSnapshotSeq = tabSnapshotSeq.get(prevTabId);
         }
         const res = await callHostRpc('tab.switch', switchParams);
         if (switchGen !== tabLoadGeneration) return;
+        startScreenOverlayOpen = false;
         syncTabStateFromResult(res);
+        if (res.delivery === 'already-loaded' && typeof res.activeTabId === 'number') {
+          if (activateLiveTabSession(res.activeTabId)) {
+            await reconnectLanIfActiveSharedTab();
+          }
+          return;
+        }
         if (res.delivery === 'inline-base64' && res.xlsxBase64) {
           await performLoadWorkbookBytesIntoGrid(
             base64ToUint8(res.xlsxBase64),
             res.activeTabId,
             switchGen,
+            res.journalOps,
           );
         }
       } catch (err) {
@@ -1757,47 +2755,109 @@ async function bootstrap() {
       const ok = window.confirm(l10n().confirmCloseTab(tab.title));
       if (!ok) return;
     }
-    try {
-      if (targetTabId === activeTabId) {
-        cancelScheduledAutosave();
+    const closeGen = ++tabLoadGeneration;
+    return enqueueTabTransition(async () => {
+      if (dialogInFlight) return;
+      try {
+        const prevActiveTabId = activeTabId;
+        const closingActive = targetTabId === prevActiveTabId;
+        if (closingActive) {
+          cancelScheduledAutosave();
+        }
+        clearTabStagedOps(targetTabId);
+        await settleInFlightRecoveryUpload({ tabId: targetTabId, abort: true });
+        if (closingActive && loadedTabId === targetTabId) {
+          loadedTabId = null;
+        }
+        const closingLanSharedTab =
+          Boolean(lanSharedSession && lanSharedSession.tabId === targetTabId);
+        if (closingLanSharedTab) {
+          lanSharedSession = null;
+          await disconnectLocalCollabClient();
+        }
+        const loadedTabIds = [...tabSessions.keys()].filter((id) => id !== targetTabId);
+        const closeParams = {
+          tabId: targetTabId,
+          discardRecovery: true,
+        };
+        if (loadedTabIds.length > 0) {
+          closeParams.loadedTabIds = loadedTabIds;
+        }
+        if (canManagePerTabWasmSessions()) {
+          closeParams.clientCreatesBlankSession = true;
+        }
+        const res = await callHostRpc('tab.close', closeParams);
+        if (closingLanSharedTab) {
+          updateLanUi({ active: false });
+        }
+        syncTabStateFromResult(res, true);
+
+        if (res.delivery === 'already-loaded' && typeof res.activeTabId === 'number') {
+          if (!closingActive && res.activeTabId === prevActiveTabId) {
+            // Closed a background tab: keep active screen/scroll/edit 100% undisturbed (`0 ms`)!
+            disposeTabSession(targetTabId);
+          } else {
+            activateLiveTabSession(res.activeTabId);
+            disposeTabSession(targetTabId);
+            await reconnectLanIfActiveSharedTab();
+          }
+          pruneOrphanedTabSessions();
+          return;
+        }
+
+        if (res.delivery === 'no-tabs' || tabs.length === 0) {
+          activeTabId = null;
+          loadedTabId = null;
+          startScreenOverlayOpen = false;
+          const placeholder = createPlaceholderBackend(currentLocale);
+          if (placeholder) {
+            attachElementToBackend(placeholder, null);
+          } else if (el) {
+            el.backend = null;
+          }
+          disposeTabSession(targetTabId);
+          pruneOrphanedTabSessions();
+          syncWorkspaceChromeState();
+          document.getElementById('rs-template-card-blank')?.focus?.();
+          return;
+        }
+
+        if (res.delivery === 'client-blank' && typeof res.activeTabId === 'number') {
+          await attachFreshBlankTabSession(res.activeTabId);
+          disposeTabSession(targetTabId);
+          pruneOrphanedTabSessions();
+          return;
+        }
+
+        if (res.delivery === 'inline-base64' && res.xlsxBase64) {
+          await performLoadWorkbookBytesIntoGrid(
+            base64ToUint8(res.xlsxBase64),
+            res.activeTabId,
+            closeGen,
+            res.journalOps,
+          );
+        }
+        disposeTabSession(targetTabId);
+        pruneOrphanedTabSessions();
+      } catch (err) {
+        presentDesktopError(err, l10n().errCloseTab);
       }
-      await settleInFlightRecoveryUpload({ tabId: targetTabId, abort: true });
-      if (loadedTabId === targetTabId) {
-        loadedTabId = null;
-      }
-      const closingLanSharedTab =
-        Boolean(lanSharedSession && lanSharedSession.tabId === targetTabId);
-      if (closingLanSharedTab) {
-        lanSharedSession = null;
-        await disconnectLocalCollabClient();
-      }
-      const res = await callHostRpc('tab.close', {
-        tabId: targetTabId,
-        discardRecovery: true,
-      });
-      tabSavedContentVersion.delete(targetTabId);
-      tabSnapshotSeq.delete(targetTabId);
-      tabUnsupportedReports.delete(targetTabId);
-      tabViewFlagsSnapshot.delete(targetTabId);
-      if (closingLanSharedTab) {
-        updateLanUi({ active: false });
-      }
-      syncTabStateFromResult(res);
-      if (res.delivery === 'inline-base64' && res.xlsxBase64) {
-        await loadWorkbookBytesIntoGrid(base64ToUint8(res.xlsxBase64), res.activeTabId);
-      }
-    } catch (err) {
-      presentDesktopError(err, l10n().errCloseTab);
-    }
+    });
   }
 
-  function syncTabStateFromResult(res) {
+  function syncTabStateFromResult(res, skipPrune = false) {
     if (!res || typeof res !== 'object') return;
     const prevActive = activeTabId;
+    if (Array.isArray(res.recentFiles)) {
+      recentFiles = res.recentFiles;
+      renderRecentFilesList();
+    }
     if (Array.isArray(res.tabs)) {
       tabs = res.tabs;
     }
-    if (typeof res.activeTabId === 'number') {
+    if (res.activeTabId === null || tabs.length === 0) {
+      activeTabId = null;
+    } else if (typeof res.activeTabId === 'number') {
       activeTabId = res.activeTabId;
     } else if (res.tab && typeof res.tab.tabId === 'number') {
       activeTabId = res.tab.tabId;
@@ -1805,28 +2865,49 @@ async function bootstrap() {
     if (activeSaveWarningCancel && activeTabId !== prevActive) {
       activeSaveWarningCancel();
     }
+    if (!skipPrune) {
+      pruneOrphanedTabSessions();
+    }
     renderTabBar();
+    syncWorkspaceChromeState();
   }
 
   function scheduleCrashRecoveryAutosave() {
     if (!isNativeDesktopHost || activeTabId === null) return;
     cancelScheduledAutosave();
     const scheduledTabId = activeTabId;
-    const delayMs = Math.min(10000, Math.max(1800, Math.round(lastExportMs * 25)));
+    const delayMs = canUseIncrementalJournal()
+      ? 600
+      : Math.min(10000, Math.max(1800, Math.round(lastExportMs * 25)));
     autosaveTimer = setTimeout(() => {
       autosaveTimer = null;
       const runCheckpoint = async () => {
         autosaveIdleId = null;
         if (activeTabId !== scheduledTabId || closeInFlight || dialogInFlight) return;
-        if (!hasUnsavedVersionChange(scheduledTabId)) return;
+        const pendingStagedLen = tabStagedJournalOps.get(scheduledTabId)?.length ?? 0;
+        if (!hasUnsavedVersionChange(scheduledTabId) && pendingStagedLen === 0) {
+          return;
+        }
         try {
-          const versionAtExport = currentContentVersion();
+          const versionAtExport = currentContentVersion(scheduledTabId);
           const seq = nextTabSnapshotSeq(scheduledTabId);
-          const bytes = await exportCurrentXlsxBytes();
-          if (activeTabId !== scheduledTabId || closeInFlight || dialogInFlight) return;
-          if (seq < (tabSnapshotSeq.get(scheduledTabId) || 0)) return;
-          if (!hasUnsavedVersionChange(scheduledTabId)) return;
-          const res = await uploadRecoveryBytes(scheduledTabId, bytes, seq, versionAtExport);
+          if (!canUseIncrementalJournal(scheduledTabId)) {
+            const bytes = await exportCurrentXlsxBytes(scheduledTabId);
+            if (activeTabId !== scheduledTabId || closeInFlight || dialogInFlight) return;
+            if (seq < (tabSnapshotSeq.get(scheduledTabId) || 0)) return;
+            if (!hasUnsavedVersionChange(scheduledTabId)) return;
+            const res = await uploadRecoveryBytes(scheduledTabId, bytes, seq, versionAtExport);
+            consecutiveAutosaveFailures = 0;
+            if (!res?.staleIgnored && versionAtExport !== null) {
+              advanceTabSavedContentVersion(scheduledTabId, versionAtExport);
+            }
+            return;
+          }
+          const res = await flushIncrementalOrSnapshotRecovery(
+            scheduledTabId,
+            seq,
+            versionAtExport,
+          );
           consecutiveAutosaveFailures = 0;
           if (!res?.staleIgnored && versionAtExport !== null) {
             advanceTabSavedContentVersion(scheduledTabId, versionAtExport);
@@ -1860,32 +2941,71 @@ async function bootstrap() {
     closeInFlight = true;
     try {
       const hadPendingUpload = inFlightRecoveryUpload !== null;
+      const closingTabId = activeTabId;
+      const activeStagedLen =
+        typeof closingTabId === 'number' ? (tabStagedJournalOps.get(closingTabId)?.length ?? 0) : 0;
       const hadPendingDebounce =
-        autosaveTimer !== null || autosaveIdleId !== null || hadPendingUpload;
+        autosaveTimer !== null ||
+        autosaveIdleId !== null ||
+        hadPendingUpload ||
+        activeStagedLen > 0;
       cancelScheduledAutosave();
       await settleInFlightRecoveryUpload({ abort: true });
 
-      const closingTabId = activeTabId;
-      const currentTab = tabs.find((t) => t.tabId === closingTabId);
-      const activeIsDirty = Boolean((currentTab && currentTab.dirty) || hadPendingDebounce);
-      const snapshotSeq = closingTabId !== null ? nextTabSnapshotSeq(closingTabId) : null;
-      let latestB64 = null;
-      if (activeIsDirty && closingTabId !== null) {
-        try {
-          latestB64 = await exportCurrentXlsxBase64();
-        } catch {
-          latestB64 = null;
+      // Flush any background dirty tab sessions before building the final close handshake.
+      for (const otherTabId of [...tabSessions.keys()]) {
+        if (otherTabId !== closingTabId) {
+          await tryAsyncBestEffort(() => flushActiveTabRecoveryIfChanged(otherTabId));
         }
       }
 
+      const currentTab = tabs.find((t) => t.tabId === closingTabId);
+      const activeIsDirty = Boolean((currentTab && currentTab.dirty) || hadPendingDebounce);
+      const snapshotSeq = closingTabId !== null ? nextTabSnapshotSeq(closingTabId) : null;
       const prepParams = {
         tabId: closingTabId,
         dirty: activeIsDirty,
-        xlsxBase64: latestB64,
       };
       if (snapshotSeq !== null) {
         prepParams.snapshotSeq = snapshotSeq;
       }
+
+      if (activeIsDirty && closingTabId !== null) {
+        const closingBackend = getBackendForTab(closingTabId);
+        if (canUseIncrementalJournal(closingTabId) && closingBackend) {
+          const drained = closingBackend.drainRecoveryJournal();
+          if (drained.complete) {
+            const opsToClose = getTabStagedOps(closingTabId).concat(drained.ops);
+            clearTabStagedOps(closingTabId);
+            if (opsToClose.length > 0) {
+              prepParams.journalOps = opsToClose;
+              prepParams.activeSheetIndex =
+                typeof closingBackend.getActiveSheetIndex === 'function'
+                  ? closingBackend.getActiveSheetIndex()
+                  : 0;
+            }
+          } else {
+            clearTabStagedOps(closingTabId);
+            try {
+              Object.assign(
+                prepParams,
+                await exportRpcWorkbookPayloadParams(closingTabId, snapshotSeq || 1),
+              );
+            } catch {
+              prepParams.xlsxBase64 = null;
+            }
+          }
+        } else {
+          try {
+            prepParams.xlsxBase64 = await exportCurrentXlsxBase64(closingTabId);
+          } catch {
+            prepParams.xlsxBase64 = null;
+          }
+        }
+      } else {
+        prepParams.xlsxBase64 = null;
+      }
+
       const prep = await callHostRpc('app.prepareClose', prepParams);
 
       if (prep?.canCloseImmediately) {
@@ -1910,16 +3030,14 @@ async function bootstrap() {
         discardRecovery: false,
       });
     } catch {
-      try {
+      await tryAsyncBestEffort(async () => {
         const anyDirty = tabs.some((t) => t.dirty);
         const ok = !anyDirty || window.confirm(l10n().confirmCloseFallback);
         await callHostRpc('app.confirmClose', {
           confirm: Boolean(ok),
           discardRecovery: false,
         });
-      } catch {
-        // Host watchdog handles fatal transport disconnect
-      }
+      });
     } finally {
       closeInFlight = false;
     }
@@ -1967,19 +3085,113 @@ async function bootstrap() {
 
   /* --- File Operations --- */
 
-  async function handleNewTab() {
-    if (dialogInFlight) return;
+  async function applyInlineTemplateFallbackIfNeeded(templateId) {
+    if (templateId === 'blank' || typeof applyWorkbookTemplate !== 'function' || !el?.backend) {
+      return;
+    }
+    suppressDirtyDepth += 1;
     try {
-      if (activeTabId !== null) {
-        await flushActiveTabRecoveryIfChanged(activeTabId);
-      }
-      const res = await callHostRpc('tab.new', {});
+      applyWorkbookTemplate(el.backend, templateId, currentLocale);
+    } finally {
+      suppressDirtyDepth = Math.max(0, suppressDirtyDepth - 1);
+    }
+  }
+
+  async function executeCreateFromTemplate(templateId, newGen) {
+    if (dialogInFlight || newGen !== tabLoadGeneration) return;
+    if (activeTabId !== null) {
+      saveActiveTabViewState(activeTabId);
+      await flushActiveTabRecoveryIfChanged(activeTabId);
+    }
+    if (lanSharedSession && activeCollabClient) {
+      await disconnectLocalCollabClient();
+    }
+    await ensurePerTabWasmSupport();
+    const spec = listWorkbookTemplates().find((t) => t.id === templateId) || null;
+    const customTitle =
+      spec && templateId !== 'blank'
+        ? resolveLocalizedTemplateCopy(spec.suggestedFileName, currentLocale)
+        : null;
+    const newParams = {};
+    if (canManagePerTabWasmSessions()) {
+      newParams.clientCreatesBlankSession = true;
+    }
+    if (customTitle) {
+      newParams.title = customTitle;
+    }
+    const res = await callHostRpc('tab.new', newParams);
+    if (newGen !== tabLoadGeneration) return;
+    startScreenOverlayOpen = false;
+    syncTabStateFromResult(res);
+    if (res.delivery === 'client-blank' && typeof res.activeTabId === 'number') {
+      await attachFreshBlankTabSession(res.activeTabId, templateId);
+      return;
+    }
+    if (res.delivery === 'inline-base64' && res.xlsxBase64) {
+      await performLoadWorkbookBytesIntoGrid(
+        base64ToUint8(res.xlsxBase64),
+        res.activeTabId,
+        newGen,
+        res.journalOps,
+      );
+      await applyInlineTemplateFallbackIfNeeded(templateId);
+    }
+  }
+
+  async function handleCreateFromTemplate(templateId = 'blank') {
+    if (dialogInFlight || templateCreationBusy) return;
+    templateCreationBusy = true;
+    const newGen = ++tabLoadGeneration;
+    try {
+      await enqueueTabTransition(async () => {
+        try {
+          await executeCreateFromTemplate(templateId, newGen);
+        } catch (err) {
+          presentDesktopError(err, l10n().errNewTab);
+        }
+      });
+    } finally {
+      templateCreationBusy = false;
+    }
+  }
+
+  async function handleNewTab() {
+    return handleCreateFromTemplate('blank');
+  }
+
+  async function handleOpenRecentFile(filePath) {
+    if (!isNativeDesktopHost || dialogInFlight || !filePath) return;
+    try {
+      await ensurePerTabWasmSupport();
+      const res = await callHostRpc('file.openRecent', { path: filePath });
+      startScreenOverlayOpen = false;
       syncTabStateFromResult(res);
-      if (res.delivery === 'inline-base64' && res.xlsxBase64) {
-        await loadWorkbookBytesIntoGrid(base64ToUint8(res.xlsxBase64), res.activeTabId);
+      if (res?.delivery === 'inline-base64' && res.xlsxBase64) {
+        await loadWorkbookBytesIntoGrid(
+          base64ToUint8(res.xlsxBase64),
+          res.activeTabId,
+          res.journalOps,
+        );
       }
     } catch (err) {
-      presentDesktopError(err, l10n().errNewTab);
+      if (Array.isArray(err?.details?.recentFiles)) {
+        recentFiles = err.details.recentFiles;
+        renderRecentFilesList();
+      }
+      presentDesktopError(err, l10n().errOpenFile);
+    }
+  }
+
+  async function handleRemoveRecentFile(filePath) {
+    if (!isNativeDesktopHost || dialogInFlight || !filePath) return;
+    try {
+      const res = await callHostRpc('file.removeRecent', { path: filePath });
+      if (Array.isArray(res?.recentFiles)) {
+        recentFiles = res.recentFiles;
+        renderRecentFilesList();
+      }
+    } catch (err) {
+      presentDesktopError(err, l10n().errGenericApp);
     }
   }
 
@@ -1990,6 +3202,7 @@ async function bootstrap() {
     try {
       const res = await callHostRpc('file.openDialog', {}, 0);
       if (!res.cancelled) {
+        startScreenOverlayOpen = false;
         syncTabStateFromResult(res);
       }
     } catch (err) {
@@ -2053,20 +3266,22 @@ async function bootstrap() {
       }
       const versionAtExport = currentContentVersion();
       const snapshotSeq = nextTabSnapshotSeq(savingTabId);
-      const xlsxBase64 = await exportCurrentXlsxBase64();
+      const payloadParams = await exportRpcWorkbookPayloadParams(savingTabId, snapshotSeq);
       if (activeTabId !== savingTabId || (loadedTabId !== null && loadedTabId !== savingTabId)) {
         return false;
       }
       const method = forceSaveAs ? 'file.saveAs' : 'file.save';
       const params = forceSaveAs
-        ? { tabId: savingTabId, xlsxBase64, snapshotSeq }
-        : { tabId: savingTabId, xlsxBase64, snapshotSeq, promptIfSaveAsRequired: true };
+        ? { tabId: savingTabId, ...payloadParams, snapshotSeq }
+        : { tabId: savingTabId, ...payloadParams, snapshotSeq, promptIfSaveAsRequired: true };
       const res = await callHostRpc(method, params, 0);
       if (res && res.saved) {
         didSave = true;
+        clearTabStagedOps(savingTabId);
+        getBackendForTab(savingTabId)?.resetRecoveryJournal?.();
         el.clearUnsupportedContent?.();
         tabUnsupportedReports.delete(savingTabId);
-        tabViewFlagsSnapshot.set(savingTabId, snapshotActiveViewFlags());
+        tabViewFlagsSnapshot.set(savingTabId, snapshotActiveViewFlags(savingTabId));
         if (versionAtExport !== null) {
           advanceTabSavedContentVersion(savingTabId, versionAtExport);
         }
@@ -2081,6 +3296,31 @@ async function bootstrap() {
     }
     return didSave;
   }
+
+  window.__rsSaveActiveTabAsPath = async (destPath) => {
+    if (!isNativeDesktopHost || activeTabId === null || !destPath) return false;
+    const savingTabId = activeTabId;
+    cancelScheduledAutosave();
+    await settleInFlightRecoveryUpload({ tabId: savingTabId, abort: true });
+    const versionAtExport = currentContentVersion();
+    const snapshotSeq = nextTabSnapshotSeq(savingTabId);
+    const payloadParams = await exportRpcWorkbookPayloadParams(savingTabId, snapshotSeq);
+    const res = await callHostRpc(
+      'file.saveAs',
+      { tabId: savingTabId, path: destPath, ...payloadParams, snapshotSeq },
+      0,
+    );
+    if (res && res.saved) {
+      clearTabStagedOps(savingTabId);
+      getBackendForTab(savingTabId)?.resetRecoveryJournal?.();
+      if (versionAtExport !== null) {
+        advanceTabSavedContentVersion(savingTabId, versionAtExport);
+      }
+      syncTabStateFromResult(res);
+      return true;
+    }
+    return false;
+  };
 
   /* --- Vector Print Preview & Light-Paper PDF Export --- */
 
@@ -2287,24 +3527,16 @@ async function bootstrap() {
     }
   }
 
-  /* --- 1-Click LAN Collaboration --- */
-
   async function disconnectLocalCollabClient() {
     if (detachCollabFn) {
-      try {
-        detachCollabFn();
-      } catch {
-        // Ignore
-      }
+      const detach = detachCollabFn;
       detachCollabFn = null;
+      tryDesktopProbe(() => detach());
     }
     if (activeCollabClient) {
-      try {
-        await activeCollabClient.disconnect();
-      } catch {
-        // Ignore
-      }
+      const client = activeCollabClient;
       activeCollabClient = null;
+      await tryAsyncBestEffort(() => client.disconnect());
     }
   }
 
@@ -2328,6 +3560,7 @@ async function bootstrap() {
   function updateLanUi(status) {
     lastLanStatus = status || { active: false };
     const isActive = Boolean(status?.active);
+    el?.setHostLanState?.({ active: isActive, peers: status?.activePeers ?? 0 });
     if (lanBtn) {
       lanBtn.dataset.lanActive = isActive ? 'true' : 'false';
     }
@@ -2459,16 +3692,18 @@ async function bootstrap() {
         return;
       }
       const snapshotSeq = nextTabSnapshotSeq(sharedTabId);
-      const xlsxBase64 = await exportCurrentXlsxBase64();
+      const payloadParams = await exportRpcWorkbookPayloadParams(sharedTabId, snapshotSeq);
       if (activeTabId !== sharedTabId || (loadedTabId !== null && loadedTabId !== sharedTabId)) {
         return;
       }
       const lanParams = {
         tabId: sharedTabId,
-        xlsxBase64,
+        ...payloadParams,
         snapshotSeq,
       };
       const status = await callHostRpc('lan.start', lanParams);
+      clearTabStagedOps(sharedTabId);
+      getBackendForTab(sharedTabId)?.resetRecoveryJournal?.();
       lanSharedSession = status?.active
         ? {
             tabId: status.tabId ?? sharedTabId,
@@ -2511,10 +3746,20 @@ async function bootstrap() {
     const stopBtn = document.getElementById('btn-lan-stop');
     if (stopBtn) stopBtn.disabled = true;
     try {
+      const prevLanTabId = lanSharedSession?.tabId ?? null;
       lanSharedSession = null;
       await disconnectLocalCollabClient();
       const res = await callHostRpc('lan.stop', {});
       syncTabStateFromResult(res);
+      if (
+        typeof prevLanTabId === 'number' &&
+        prevLanTabId !== activeTabId &&
+        tabSessions.has(prevLanTabId)
+      ) {
+        // LAN session stopped while viewing another tab: drop the background tab's pre-stop
+        // session so clicking back hydrates the final colleague-merged `.xlsx` cleanly.
+        disposeTabSession(prevLanTabId);
+      }
       if (res?.delivery === 'inline-base64' && res.xlsxBase64) {
         await loadWorkbookBytesIntoGrid(base64ToUint8(res.xlsxBase64), res.activeTabId);
       }
@@ -2574,6 +3819,7 @@ async function bootstrap() {
             void loadWorkbookBytesIntoGrid(
               base64ToUint8(msg.payload.xlsxBase64),
               msg.payload.tabId,
+              msg.payload.journalOps,
             )
               .catch((err) => {
                 presentDesktopError(err, l10n().errOpenFile);
@@ -2622,30 +3868,58 @@ async function bootstrap() {
       const transferId = typeof meta?.transferId === 'string' ? meta.transferId : '';
       const tabId = typeof meta?.tabId === 'number' ? meta.tabId : activeTabId;
       const fromAsyncOpen = meta?.fromAsyncOpen === true;
-      const sharedBuf = ev.getBuffer();
-      let copied = null;
+      const journalOps = Array.isArray(meta?.journalOps) ? meta.journalOps : null;
+      let sharedBuf = ev.getBuffer();
+      const len =
+        typeof meta?.byteLength === 'number' && meta.byteLength >= 0
+          ? Math.min(meta.byteLength, sharedBuf.byteLength)
+          : sharedBuf.byteLength;
 
-      try {
-        const len =
-          typeof meta?.byteLength === 'number' && meta.byteLength >= 0
-            ? Math.min(meta.byteLength, sharedBuf.byteLength)
-            : sharedBuf.byteLength;
-        copied = new Uint8Array(len);
-        copied.set(new Uint8Array(sharedBuf, 0, len));
-      } finally {
-        try {
-          webview.releaseBuffer(sharedBuf);
-        } catch {
-          // Ignore if already closed
+      let released = false;
+      const releaseOnce = () => {
+        if (released) return;
+        released = true;
+        const bufToRelease = sharedBuf;
+        sharedBuf = null;
+        if (bufToRelease) {
+          tryDesktopProbe(() => webview.releaseBuffer(bufToRelease));
         }
         if (transferId && isNativeDesktopHost) {
           void callHostRpc('file.ackSharedBuffer', { transferId }).catch(() => {});
         }
+      };
+
+      if (len <= 0) {
+        releaseOnce();
+        if (fromAsyncOpen) releaseHostLoadingIndicator(false);
+        return;
+      }
+
+      if (typeof el.loadSharedBufferChunks === 'function') {
+        try {
+          const bufToPass = sharedBuf;
+          await loadSharedBufferIntoGrid(bufToPass, len, releaseOnce, tabId, journalOps);
+        } catch (err) {
+          releaseOnce();
+          presentDesktopError(err, l10n().errSharedBuf);
+        } finally {
+          releaseOnce();
+          if (fromAsyncOpen) releaseHostLoadingIndicator(false);
+        }
+        return;
+      }
+
+      let copied = null;
+      try {
+        copied = new Uint8Array(len);
+        copied.set(new Uint8Array(sharedBuf, 0, len));
+      } finally {
+        releaseOnce();
       }
 
       if (copied && copied.byteLength > 0) {
         try {
-          await loadWorkbookBytesIntoGrid(copied, tabId);
+          await loadWorkbookBytesIntoGrid(copied, tabId, journalOps);
         } catch (err) {
           presentDesktopError(err, l10n().errSharedBuf);
         } finally {
@@ -2661,6 +3935,66 @@ async function bootstrap() {
 
   document.getElementById('btn-new-tab')?.addEventListener('click', () => void handleNewTab());
   document.getElementById('btn-open-file')?.addEventListener('click', () => void handleOpenDialog());
+  document.getElementById('btn-start-open-other')?.addEventListener('click', () => void handleOpenDialog());
+
+  function openDonateDialog() {
+    if (!donateDialog || dialogInFlight) return;
+    if (!donateDialog.open) {
+      donateDialog.showModal?.();
+    }
+  }
+
+  startDonateBtn?.addEventListener('click', () => openDonateDialog());
+  donateDialog?.addEventListener('click', (ev) => {
+    if (ev.target === donateDialog) {
+      donateDialog.close?.();
+    }
+  });
+  templateTriggerBtn?.addEventListener('click', () => {
+    if (dialogInFlight) return;
+    if (tabs.length === 0 || activeTabId === null) {
+      document.getElementById('rs-template-card-blank')?.focus?.();
+      return;
+    }
+    startScreenOverlayOpen = !startScreenOverlayOpen;
+    syncWorkspaceChromeState();
+    if (startScreenOverlayOpen) {
+      document.getElementById('rs-template-card-blank')?.focus?.();
+    } else {
+      el?.focus?.();
+    }
+  });
+  startBackBtn?.addEventListener('click', () => {
+    if (tabs.length > 0 && activeTabId !== null) {
+      startScreenOverlayOpen = false;
+      syncWorkspaceChromeState();
+      el?.focus?.();
+    }
+  });
+  templateGridEl?.addEventListener('keydown', (ev) => {
+    const cards = Array.from(templateGridEl.querySelectorAll?.('.rs-template-card') || []);
+    if (cards.length === 0) return;
+    const curIdx = cards.indexOf(document.activeElement);
+    if (curIdx < 0) return;
+    const firstTop = cards[0]?.getBoundingClientRect?.()?.top ?? 0;
+    let cols = 0;
+    for (const c of cards) {
+      const top = c.getBoundingClientRect?.()?.top ?? 0;
+      if (Math.abs(top - firstTop) <= 4) cols += 1;
+      else break;
+    }
+    const stepCols = Math.max(1, cols);
+    let nextIdx = curIdx;
+    if (ev.key === 'ArrowRight') nextIdx = Math.min(cards.length - 1, curIdx + 1);
+    else if (ev.key === 'ArrowLeft') nextIdx = Math.max(0, curIdx - 1);
+    else if (ev.key === 'ArrowDown') nextIdx = Math.min(cards.length - 1, curIdx + stepCols);
+    else if (ev.key === 'ArrowUp') nextIdx = Math.max(0, curIdx - stepCols);
+    else if (ev.key === 'Home') nextIdx = 0;
+    else if (ev.key === 'End') nextIdx = cards.length - 1;
+    else return;
+    ev.preventDefault();
+    cards[nextIdx]?.focus?.();
+  });
   document.getElementById('btn-save-file')?.addEventListener('click', () => void handleSave(false));
   document.getElementById('btn-save-as')?.addEventListener('click', () => void handleSave(true));
   document.getElementById('btn-print-pdf')?.addEventListener('click', () => openPrintDialog());
@@ -2677,14 +4011,13 @@ async function bootstrap() {
   document.getElementById('btn-lan-stop')?.addEventListener('click', () => void handleLanStop());
 
   async function copyTextToClipboard(text) {
-    try {
-      if (typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function') {
-        await navigator.clipboard.writeText(text);
-        return true;
+    const wroteNative = await tryAsyncBestEffort(async () => {
+      if (typeof navigator === 'undefined' || typeof navigator.clipboard?.writeText !== 'function') {
+        throw new Error('Clipboard API unavailable');
       }
-    } catch {
-      // Fall through to legacy textarea copy fallback
-    }
+      await navigator.clipboard.writeText(text);
+    });
+    if (wroteNative) return true;
     try {
       const ta = document.createElement('textarea');
       ta.value = text;
@@ -2718,6 +4051,26 @@ async function bootstrap() {
       showToast(ok ? l10n().copiedLanPin : l10n().errCopyClipboard, ok ? 'success' : 'error', ok ? 2200 : 4000);
     })();
   });
+  document.getElementById('btn-copy-donate-holder')?.addEventListener('click', () => {
+    void (async () => {
+      const ok = await copyTextToClipboard('NGUYEN DUC QUI');
+      showToast(
+        ok ? l10n().copiedAccountHolder : l10n().errCopyClipboard,
+        ok ? 'success' : 'error',
+        ok ? 2200 : 4000,
+      );
+    })();
+  });
+  document.getElementById('btn-copy-donate-account')?.addEventListener('click', () => {
+    void (async () => {
+      const ok = await copyTextToClipboard('106875866606');
+      showToast(
+        ok ? l10n().copiedAccountNumber : l10n().errCopyClipboard,
+        ok ? 'success' : 'error',
+        ok ? 2200 : 4000,
+      );
+    })();
+  });
 
   for (const id of [
     'print-paper-size',
@@ -2748,7 +4101,11 @@ async function bootstrap() {
       const res = await callHostRpc('recovery.restore', { tabId: first.tabId });
       syncTabStateFromResult(res);
       if (res.delivery === 'inline-base64' && res.xlsxBase64) {
-        await loadWorkbookBytesIntoGrid(base64ToUint8(res.xlsxBase64), res.activeTabId);
+        await loadWorkbookBytesIntoGrid(
+          base64ToUint8(res.xlsxBase64),
+          res.activeTabId,
+          res.journalOps,
+        );
       }
       recoverableSessions.shift();
       updateRecoveryBanner();
@@ -2760,11 +4117,7 @@ async function bootstrap() {
 
   document.getElementById('btn-recovery-discard')?.addEventListener('click', async () => {
     for (const s of recoverableSessions) {
-      try {
-        await callHostRpc('recovery.discard', { tabId: s.tabId });
-      } catch {
-        // Best effort
-      }
+      await tryAsyncBestEffort(() => callHostRpc('recovery.discard', { tabId: s.tabId }));
     }
     recoverableSessions = [];
     updateRecoveryBanner();
@@ -2801,7 +4154,11 @@ async function bootstrap() {
       const res = await callHostRpc('lanRecovery.restore', { sessionId: targetSessionId });
       syncTabStateFromResult(res);
       if (res.delivery === 'inline-base64' && res.xlsxBase64) {
-        await loadWorkbookBytesIntoGrid(base64ToUint8(res.xlsxBase64), res.activeTabId);
+        await loadWorkbookBytesIntoGrid(
+          base64ToUint8(res.xlsxBase64),
+          res.activeTabId,
+          res.journalOps,
+        );
       }
       recoverableLanSessions = recoverableLanSessions.filter((s) => s.sessionId !== targetSessionId);
       updateLanRecoveryBanner();
@@ -2850,15 +4207,55 @@ async function bootstrap() {
     lanRecoveryBanner.hidden = false;
   }
 
-  // Intercept cancelable `rs-print-request` from `<r-spreadsheet>` (Ctrl+P or print action)
-  // so Desktop opens ONLY `#rs-print-dialog` and never duplicates core's internal print modal.
+  // Intercept cancelable `rs-print-request` and `rs-host-action` from `<r-spreadsheet>` Tier 2 Ribbon
+  // so Desktop routes File / Save / Print / LAN actions directly into native Rust IPC with 0 duplicate buttons.
   el.addEventListener('rs-print-request', (ev) => {
     ev.preventDefault();
     openPrintDialog();
   });
 
-  // Global Desktop Keyboard Accelerators (Ctrl+O, Ctrl+S, Ctrl+Shift+S, Ctrl+N, Ctrl+P, Ctrl+W, Ctrl+Tab)
+  el.addEventListener('rs-host-action', (ev) => {
+    const action = ev?.detail?.action;
+    if (!action) return;
+    ev.preventDefault?.();
+    if (dialogInFlight) return;
+    if (action === 'new-workbook') {
+      void handleNewTab();
+    } else if (action === 'open-templates') {
+      startScreenOverlayOpen = true;
+      syncWorkspaceChromeState();
+      document.getElementById('rs-template-card-blank')?.focus?.();
+    } else if (action === 'open-file') {
+      void handleOpenDialog();
+    } else if (action === 'save-file') {
+      if (activeTabId !== null) void handleSave(false);
+    } else if (action === 'save-as') {
+      if (activeTabId !== null) void handleSave(true);
+    } else if (action === 'print') {
+      if (activeTabId !== null) openPrintDialog();
+    } else if (action === 'share-lan') {
+      if (activeTabId !== null) lanDialog?.showModal();
+    } else if (action === 'about-donate') {
+      openDonateDialog();
+    }
+  });
+
+  // Global Desktop Keyboard Accelerators (Ctrl+O, Ctrl+S, Ctrl+Shift+S, Ctrl+N, Ctrl+P, Ctrl+W, Ctrl+Tab, Esc)
   window.addEventListener('keydown', (ev) => {
+    if (
+      ev.key === 'Escape' &&
+      !dialogInFlight &&
+      startScreenOverlayOpen &&
+      tabs.length > 0 &&
+      activeTabId !== null &&
+      !document.documentElement.classList.contains('rs-print-mode')
+    ) {
+      ev.preventDefault();
+      startScreenOverlayOpen = false;
+      syncWorkspaceChromeState();
+      el?.focus?.();
+      return;
+    }
     const ctrl = ev.ctrlKey || ev.metaKey;
     if (!ctrl || dialogInFlight) return;
     const key = ev.key.toLowerCase();
@@ -2866,13 +4263,13 @@ async function bootstrap() {
     if (key === 'o' && isNativeDesktopHost) {
       ev.preventDefault();
       void handleOpenDialog();
-    } else if (key === 's' && isNativeDesktopHost) {
+    } else if (key === 's' && isNativeDesktopHost && activeTabId !== null) {
       ev.preventDefault();
       void handleSave(ev.shiftKey);
     } else if (key === 'n' && isNativeDesktopHost) {
       ev.preventDefault();
       void handleNewTab();
-    } else if (key === 'p') {
+    } else if (key === 'p' && activeTabId !== null) {
       ev.preventDefault();
       if (!printDialog?.open) {
         openPrintDialog();
@@ -2898,6 +4295,16 @@ async function bootstrap() {
     ipcToken = typeof envInfo.ipcToken === 'string' && envInfo.ipcToken.length > 0
       ? envInfo.ipcToken
       : null;
+    if (typeof envInfo.version === 'string' && envInfo.version.trim().length > 0) {
+      setElementText('rs-about-version', `v${envInfo.version.trim()}`);
+    }
+    if (
+      donateQrBox &&
+      typeof envInfo.donateVietQrSvg === 'string' &&
+      envInfo.donateVietQrSvg.startsWith('<svg')
+    ) {
+      donateQrBox.innerHTML = envInfo.donateVietQrSvg;
+    }
     if (typeof envInfo.locale === 'string' && envInfo.locale.trim().length > 0) {
       applyLocale(envInfo.locale, false, false);
     } else {
@@ -2905,6 +4312,23 @@ async function bootstrap() {
     }
     applyTheme(envInfo.theme || 'light', false);
     syncTabStateFromResult(envInfo);
+    if (tabs.length > 0 && typeof activeTabId === 'number' && !tabSessions.has(activeTabId)) {
+      const initWasmBackend = await createDesktopWasmBackend(currentLocale);
+      if (initWasmBackend) {
+        el.backend = initWasmBackend;
+        tabSessions.set(activeTabId, {
+          tabId: activeTabId,
+          backend: initWasmBackend,
+          viewState: null,
+        });
+        loadedTabId = activeTabId;
+        const initVer = currentContentVersion(activeTabId);
+        if (initVer !== null) {
+          tabSavedContentVersion.set(activeTabId, initVer);
+        }
+        tabViewFlagsSnapshot.set(activeTabId, snapshotActiveViewFlags(activeTabId));
+      }
+    }
     recoverableSessions = Array.isArray(envInfo.recoverableSessions)
       ? envInfo.recoverableSessions
       : [];
@@ -2926,13 +4350,29 @@ async function bootstrap() {
       showToast(l10n().errInvalidLanRoomUrl, 'error', 6000);
       return;
     }
-    for (const id of ['btn-new-tab', 'btn-open-file', 'btn-save-file', 'btn-save-as', 'btn-share-lan']) {
+    el?.removeAttribute?.('host-actions');
+    if (el) el.hostFileMenuItems = [];
+    for (const id of [
+      'btn-template-gallery',
+      'btn-new-tab',
+      'btn-open-file',
+      'btn-save-file',
+      'btn-save-as',
+      'btn-share-lan',
+      'btn-start-donate',
+    ]) {
       const btn = document.getElementById(id);
       if (btn) btn.hidden = true;
     }
+    const colleagueWasmBackend = await createDesktopWasmBackend(currentLocale);
+    if (colleagueWasmBackend) {
+      el.backend = colleagueWasmBackend;
+    }
     tabs = [{ tabId: 1, title: l10n().lanRoomTitle(roomId), formatBadge: 'LAN', dirty: false }];
     activeTabId = 1;
+    startScreenOverlayOpen = false;
     renderTabBar();
+    syncWorkspaceChromeState();
 
     const joinDialog = document.getElementById('rs-join-lan-dialog');
     const joinForm = document.getElementById('form-join-lan');
@@ -2962,6 +4402,9 @@ async function bootstrap() {
         }
       }
     });
+  }
+  if (document.documentElement?.dataset) {
+    document.documentElement.dataset.rsDesktopReady = 'true';
   }
 }
 

@@ -35,11 +35,11 @@
 </head>
 <body>
   <div id="rs-app-shell">
-    <!-- Top Desktop Chrome: Brand + Multi-Document Tab Bar + Operational Actions -->
-    <header id="rs-desktop-topbar" role="banner">
+    <!-- Tier 1 Top Desktop Chrome (40px): Brand + Templates + Wide Multi-Document Tab Bar + Locale/Theme -->
+    <header id="rs-desktop-topbar" role="banner" data-has-tabs="false">
       <div class="rs-brand" aria-label="RSpreadsheet">
         <span class="rs-brand-mark" aria-hidden="true">
-          <svg xmlns="http://www.w3.org/2000/svg" width="28" height="28" viewBox="0 0 64 64">
+          <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 64 64">
             <defs>
               <linearGradient id="rs-brand-bg" x1="0" y1="0" x2="0.16" y2="1">
                 <stop offset="0%" stop-color="#E25D2E" />
@@ -65,6 +65,16 @@
         <span class="rs-brand-title">RSpreadsheet</span>
       </div>
 
+      <button id="btn-template-gallery" type="button" class="rs-action-btn rs-template-trigger-btn" title="Mở kho mẫu bảng tính" aria-label="Mẫu mới" aria-expanded="true">
+        <svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3" y="3" width="7" height="7" rx="1.5" />
+          <rect x="14" y="3" width="7" height="7" rx="1.5" />
+          <rect x="3" y="14" width="7" height="7" rx="1.5" />
+          <rect x="14" y="14" width="7" height="7" rx="1.5" />
+        </svg>
+        <span id="rs-template-trigger-label">Mẫu mới</span>
+      </button>
+
       <!-- Multi-Document Tab Strip (1 single window / 1 shared CoreWebView2Environment) -->
       <div class="rs-doc-tabs-wrap">
         <div id="rs-doc-tabs" class="rs-doc-tabs" role="tablist" aria-label="Các bảng tính đang mở"></div>
@@ -75,47 +85,8 @@
         </button>
       </div>
 
-      <!-- File, Print/PDF, LAN Share & Theme Controls -->
+      <!-- Compact Global Controls (File/Save/Print/LAN actions live once inside Tier 2 Ribbon below) -->
       <nav id="rs-desktop-actions" class="rs-desktop-actions" aria-label="Thao tác tệp và cộng tác">
-        <button id="btn-open-file" type="button" class="rs-action-btn" title="Mở tệp .xlsx, .xls, .csv (Ctrl+O)">
-          <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2" />
-          </svg>
-          <span>Mở tệp</span>
-        </button>
-
-        <button id="btn-save-file" type="button" class="rs-action-btn" title="Lưu bảng tính (Ctrl+S)">
-          <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z" />
-            <path d="M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7M7 3v4a1 1 0 0 0 1 1h7" />
-          </svg>
-          <span>Lưu</span>
-        </button>
-
-        <button id="btn-save-as" type="button" class="rs-action-btn" title="Lưu thành tệp mới .xlsx hoặc .csv (Ctrl+Shift+S)">
-          <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3" />
-          </svg>
-          <span>Lưu thành...</span>
-        </button>
-
-        <span class="rs-divider" aria-hidden="true"></span>
-
-        <button id="btn-print-pdf" type="button" class="rs-action-btn" title="Thiết lập trang in và xuất PDF Vector (Ctrl+P)">
-          <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2M6 9V3a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v6M7 14h10a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1Z" />
-          </svg>
-          <span>In &amp; PDF</span>
-        </button>
-
-        <button id="btn-share-lan" type="button" class="rs-action-btn rs-lan-btn" title="Chia sẻ cộng tác trực tiếp trong mạng LAN">
-          <span id="lan-live-dot" class="rs-lan-dot" hidden aria-hidden="true"></span>
-          <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M17 16h4a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1h-4a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1ZM3 16h4a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1ZM10 2h4a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1h-4a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1ZM5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3M12 12V8" />
-          </svg>
-          <span id="lan-btn-label">Chia sẻ LAN</span>
-        </button>
-
         <select id="rs-locale-select" class="rs-locale-select" aria-label="Ngôn ngữ" title="Ngôn ngữ">
           <option value="vi-VN" selected>VI</option>
           <option value="en-US">EN</option>
@@ -160,7 +131,59 @@
 
     <!-- Core Spreadsheet Surface (@rspreadsheet/core + @rspreadsheet/wasm 506 Excel & Google Sheets functions) -->
     <main class="rs-workspace" role="main">
-      <r-spreadsheet id="rs-host" theme="light" locale="vi-VN" mode="sheet" hide-app-actions flat></r-spreadsheet>
+      <section id="rs-start-screen" class="rs-start-screen" aria-labelledby="rs-start-heading">
+        <aside class="rs-start-recent" aria-labelledby="rs-recent-heading">
+          <div class="rs-start-recent-header">
+            <h2 id="rs-recent-heading" class="rs-start-recent-title">Gần đây</h2>
+          </div>
+
+          <div id="rs-recent-list" class="rs-recent-list" role="list"></div>
+
+          <div id="rs-recent-empty" class="rs-recent-empty">
+            <p id="rs-recent-empty-title" class="rs-recent-empty-title">Chưa có bảng tính mở gần đây</p>
+            <p id="rs-recent-empty-hint" class="rs-recent-empty-hint">Các tệp .xlsx, .xls và .csv đã mở hoặc lưu sẽ xuất hiện tại đây.</p>
+          </div>
+
+          <div class="rs-start-recent-footer">
+            <button id="btn-start-open-other" type="button" class="rs-start-open-other-btn" title="Mở tệp .xlsx, .xls, .csv (Ctrl+O)">
+              <span class="rs-open-other-main">
+                <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2" />
+                </svg>
+                <span id="rs-open-other-label">Mở bảng tính khác...</span>
+              </span>
+              <kbd class="rs-kbd-hint">Ctrl+O</kbd>
+            </button>
+            <button id="btn-start-donate" type="button" class="rs-start-donate-btn" title="Giới thiệu &amp; Ủng hộ tác giả">
+              <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z" />
+              </svg>
+              <span id="rs-start-donate-label">Ủng hộ tác giả</span>
+            </button>
+          </div>
+        </aside>
+
+        <div class="rs-start-main">
+          <div class="rs-start-stage">
+            <div class="rs-start-header">
+              <div class="rs-start-title-group">
+                <h1 id="rs-start-heading" class="rs-start-title">Tạo bảng tính mới</h1>
+                <p id="rs-start-subtitle" class="rs-start-subtitle">Chọn bảng tính trống hoặc mẫu nghiệp vụ tích hợp sẵn công thức Excel.</p>
+              </div>
+              <button id="btn-start-back" type="button" class="rs-action-btn rs-start-back-btn" hidden>
+                <svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="m15 18-6-6 6-6" />
+                </svg>
+                <span id="rs-start-back-label">Quay lại bảng tính (Esc)</span>
+              </button>
+            </div>
+
+            <div id="rs-template-grid" class="rs-template-grid" role="list" aria-labelledby="rs-start-heading"></div>
+          </div>
+        </div>
+      </section>
+
+      <r-spreadsheet id="rs-host" theme="light" locale="vi-VN" mode="sheet" hide-app-actions host-actions flat></r-spreadsheet>
     </main>
   </div>
 
@@ -344,6 +367,85 @@
       <button id="btn-save-warning-cancel" type="button" class="rs-action-btn">Hủy</button>
       <button id="btn-save-warning-continue" type="button" class="rs-action-btn">Tiếp tục</button>
       <button id="btn-save-warning-save-as" type="button" class="rs-primary-btn">Lưu bản khác</button>
+    </div>
+  </dialog>
+
+  <!-- About & Support Author Modal (100% offline VietQR NAPAS 247 + Wise / Remitly details) -->
+  <dialog id="rs-donate-dialog" class="rs-dialog rs-donate-dialog" aria-labelledby="donate-dialog-title">
+    <div class="rs-dialog-header">
+      <div class="rs-donate-title-wrap">
+        <span class="rs-brand-mark" aria-hidden="true">
+          <svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 64 64">
+            <rect x="3" y="3" width="58" height="58" rx="13" fill="#C2410C" />
+            <rect x="3" y="3" width="58" height="13" rx="13" fill="#7C2D12" fill-opacity="0.42" />
+            <path d="M3 16H61M3 31H61M3 46H61M15 3V61M38 3V61" stroke="#FFF7ED" stroke-opacity="0.26" stroke-width="1.8" />
+            <rect x="3.75" y="3.75" width="56.5" height="56.5" rx="12.25" fill="none" stroke="#FFF7ED" stroke-opacity="0.28" stroke-width="1.5" />
+            <path d="M19.8 22.8H34.2C40.5 22.8 44.7 26.5 44.7 32.1C44.7 36.5 42 39.7 37.7 40.9L45.4 53.8H37.8L30.9 41.7H26.6V53.8H19.8V22.8ZM26.6 28.4V36.2H33.6C36.5 36.2 38.2 34.7 38.2 32.3C38.2 29.9 36.5 28.4 33.6 28.4H26.6Z" fill="#FFFDFB" />
+          </svg>
+        </span>
+        <h2 id="donate-dialog-title">Giới thiệu &amp; Ủng hộ tác giả</h2>
+      </div>
+      <button type="button" class="rs-icon-btn" data-close-dialog="rs-donate-dialog" aria-label="Đóng hộp thoại">
+        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M18 6 6 18M6 6l12 12" />
+        </svg>
+      </button>
+    </div>
+
+    <div class="rs-dialog-body">
+      <div class="rs-about-meta">
+        <div class="rs-about-headline">
+          <strong>RSpreadsheet</strong>
+          <span id="rs-about-version" class="rs-about-badge rs-mono rs-tabular">v0.1.0</span>
+          <span class="rs-about-license rs-mono">MIT OR Apache-2.0</span>
+        </div>
+        <p id="rs-about-desc" class="rs-about-desc">
+          Ứng dụng bảng tính độc lập mã nguồn mở chạy bằng nhân Rust &amp; WebAssembly, tương thích công thức Excel và chia sẻ mạng nội bộ.
+        </p>
+      </div>
+
+      <section class="rs-donate-card" aria-labelledby="donate-section-heading">
+        <h3 id="donate-section-heading" class="rs-donate-section-title">Donate via Wise / Remitly (Vietnam Bank Transfer)</h3>
+        <div class="rs-donate-grid">
+          <dl class="rs-donate-dl">
+            <div class="rs-donate-row">
+              <dt>Recipient's Currency:</dt>
+              <dd><code class="rs-mono">VND</code> (Vietnamese Dong)</dd>
+            </div>
+            <div class="rs-donate-row">
+              <dt>Account Holder Name:</dt>
+              <dd class="rs-donate-copy-dd">
+                <code id="donate-holder-val" class="rs-mono">NGUYEN DUC QUI</code>
+                <button id="btn-copy-donate-holder" type="button" class="rs-action-btn rs-btn-xs">Sao chép</button>
+              </dd>
+            </div>
+            <div class="rs-donate-row">
+              <dt>Bank Name:</dt>
+              <dd><code class="rs-mono">VietinBank</code> (Vietnam Joint Stock Commercial Bank for Industry and Trade)</dd>
+            </div>
+            <div class="rs-donate-row">
+              <dt>Account Number:</dt>
+              <dd class="rs-donate-copy-dd">
+                <code id="donate-account-val" class="rs-mono rs-tabular">106875866606</code>
+                <button id="btn-copy-donate-account" type="button" class="rs-action-btn rs-btn-xs">Sao chép</button>
+              </dd>
+            </div>
+            <div class="rs-donate-row">
+              <dt>Reference / Message:</dt>
+              <dd>Your name or message</dd>
+            </div>
+          </dl>
+
+          <div class="rs-donate-qr-col">
+            <div id="donate-vietqr-box" class="rs-donate-qr" aria-label="VietQR NAPAS 247"></div>
+            <span id="donate-vietqr-caption" class="rs-donate-qr-caption">Quét VietQR · NAPAS 247</span>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <div class="rs-dialog-footer">
+      <button id="btn-donate-close" type="button" class="rs-action-btn" data-close-dialog="rs-donate-dialog">Đóng</button>
     </div>
   </dialog>
 

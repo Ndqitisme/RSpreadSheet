@@ -23,8 +23,9 @@ pub const DEFAULT_SHARED_BUFFER_TTL: Duration = Duration::from_secs(30);
 /// Periodic event-loop sweep interval while unacknowledged `SharedBuffer` handles are pending (`0%` CPU when idle).
 pub const SHARED_BUFFER_REAP_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Maximum file payload transferred via `SharedBuffer` (`128 MiB`, matching `@rspreadsheet/wasm`).
-pub const MAX_SHARED_BUFFER_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum payload transferred via `SharedBuffer` or `/__ipc/stage-payload` (`768 MiB`, matching
+/// `@rspreadsheet/wasm`'s `MAX_RSWB_INPUT_BYTES` for hydrated `RSWB\x01` bundles of 80–150+ MB workbooks).
+pub const MAX_SHARED_BUFFER_BYTES: usize = 768 * 1024 * 1024;
 
 /// Actionable error from WebView2 COM or Win32 dialog calls.
 #[derive(Debug)]
@@ -123,6 +124,9 @@ impl SharedBufferRegistry {
     pub fn close_transfer(&mut self, transfer_id: &str) -> bool {
         if let Some((_, tracked)) = self.active.remove(transfer_id) {
             tracked.close_now();
+            if self.active.is_empty() {
+                trim_host_process_memory();
+            }
             true
         } else {
             false
@@ -155,23 +159,34 @@ impl SharedBufferRegistry {
 
     /// Closes all tracked `SharedBuffer` handles immediately.
     pub fn close_all(&mut self) {
+        let had_active = !self.active.is_empty();
         for (_, (_, tracked)) in self.active.drain() {
             tracked.close_now();
         }
+        if had_active {
+            trim_host_process_memory();
+        }
     }
 
-    /// Creates a zero-copy `ICoreWebView2SharedBuffer`, copies `payload` into shared memory,
+    /// Creates a zero-copy `ICoreWebView2SharedBuffer` of `byte_len` bytes, invokes `write_into`
+    /// directly on the OS shared-memory slice (avoiding an extra `Vec<u8>` allocation on the Host heap),
     /// posts it to JavaScript via `PostSharedBufferToScript` (`READ_ONLY`), and registers it for `.Close()`.
     #[cfg(windows)]
-    pub fn post_bytes_to_webview(
+    #[allow(clippy::too_many_arguments)]
+    pub fn post_writer_to_webview<F>(
         &mut self,
         webview: &wry::WebView,
         tab_id: u64,
         title: &str,
         format_badge: &str,
-        payload: &[u8],
+        byte_len: usize,
+        write_into: F,
+        journal_ops: &[serde_json::Value],
         from_async_open: bool,
-    ) -> Result<String, WinWebViewError> {
+    ) -> Result<String, WinWebViewError>
+    where
+        F: FnOnce(&mut [u8]) -> Result<(), String>,
+    {
         use webview2_com::Microsoft::Web::WebView2::Win32::{
             COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_ONLY, ICoreWebView2_17,
             ICoreWebView2Environment12,
@@ -181,12 +196,12 @@ impl SharedBufferRegistry {
 
         self.reap_expired(DEFAULT_SHARED_BUFFER_TTL);
 
-        if payload.is_empty() {
+        if byte_len == 0 {
             return Err(WinWebViewError::EmptyBuffer);
         }
-        if payload.len() > MAX_SHARED_BUFFER_BYTES {
+        if byte_len > MAX_SHARED_BUFFER_BYTES {
             return Err(WinWebViewError::BufferTooLarge {
-                requested: payload.len(),
+                requested: byte_len,
                 max: MAX_SHARED_BUFFER_BYTES,
             });
         }
@@ -205,8 +220,8 @@ impl SharedBufferRegistry {
                 detail: e.to_string(),
             })?;
 
-        // SAFETY: `CreateSharedBuffer` allocates a pagefile-backed shared memory section of `payload.len()` bytes.
-        let shared_buf = unsafe { env12.CreateSharedBuffer(payload.len() as u64) }.map_err(|e| {
+        // SAFETY: `CreateSharedBuffer` allocates a pagefile-backed shared memory section of `byte_len` bytes.
+        let shared_buf = unsafe { env12.CreateSharedBuffer(byte_len as u64) }.map_err(|e| {
             WinWebViewError::Com {
                 operation: "CreateSharedBuffer",
                 detail: e.to_string(),
@@ -235,23 +250,36 @@ impl SharedBufferRegistry {
             });
         }
 
-        // SAFETY: `CreateSharedBuffer(payload.len())` guarantees at least `payload.len()` writable bytes at `raw_ptr`,
-        // non-overlapping with Rust slice `payload`.
-        unsafe {
-            std::ptr::copy_nonoverlapping(payload.as_ptr(), raw_ptr, payload.len());
+        // SAFETY: `CreateSharedBuffer(byte_len)` guarantees `byte_len` writable initialized bytes at `raw_ptr`,
+        // uniquely borrowed before `PostSharedBufferToScript` shares it read-only with WebView2.
+        let write_res = unsafe {
+            let dst = std::slice::from_raw_parts_mut(raw_ptr, byte_len);
+            write_into(dst)
+        };
+        if let Err(detail) = write_res {
+            unsafe {
+                let _ = shared_buf.Close();
+            }
+            return Err(WinWebViewError::Com {
+                operation: "write ICoreWebView2SharedBuffer",
+                detail,
+            });
         }
 
         let transfer_id = self.next_transfer_id();
-        let meta_json = serde_json::json!({
+        let mut meta_obj = serde_json::json!({
             "transferId": transfer_id,
             "tabId": tab_id,
             "title": title,
             "formatBadge": format_badge,
-            "byteLength": payload.len(),
+            "byteLength": byte_len,
             "recalculate": false,
             "fromAsyncOpen": from_async_open,
-        })
-        .to_string();
+        });
+        if !journal_ops.is_empty() {
+            meta_obj["journalOps"] = serde_json::json!(journal_ops);
+        }
+        let meta_json = meta_obj.to_string();
         let meta_hstr = HSTRING::from(meta_json);
 
         // SAFETY: posts read-only view of `shared_buf` with valid UTF-16 JSON metadata to the WebView2 script context.
@@ -278,11 +306,71 @@ impl SharedBufferRegistry {
         );
         Ok(transfer_id)
     }
+
+    /// Creates a zero-copy `ICoreWebView2SharedBuffer`, copies `payload` into shared memory,
+    /// posts it to JavaScript via `PostSharedBufferToScript` (`READ_ONLY`), and registers it for `.Close()`.
+    #[cfg(windows)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn post_bytes_to_webview(
+        &mut self,
+        webview: &wry::WebView,
+        tab_id: u64,
+        title: &str,
+        format_badge: &str,
+        payload: &[u8],
+        journal_ops: &[serde_json::Value],
+        from_async_open: bool,
+    ) -> Result<String, WinWebViewError> {
+        self.post_writer_to_webview(
+            webview,
+            tab_id,
+            title,
+            format_badge,
+            payload.len(),
+            |dst| {
+                dst.copy_from_slice(payload);
+                Ok(())
+            },
+            journal_ops,
+            from_async_open,
+        )
+    }
 }
 
 impl Drop for SharedBufferRegistry {
     fn drop(&mut self) {
         self.close_all();
+    }
+}
+
+/// Compacts the Windows NT process heap (`HeapCompact(GetProcessHeap(), 0)`) and trims unreferenced
+/// private/mapped pages from `rspreadsheet.exe`'s Working Set (`K32EmptyWorkingSet(GetCurrentProcess())`)
+/// after transient multi-hundred-MB open/save/close allocations have been dropped, returning the
+/// native Host process in Task Manager to `~8–18 MiB` without touching live allocations.
+pub fn trim_host_process_memory() {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetProcessHeap() -> *mut core::ffi::c_void;
+            fn HeapCompact(h_heap: *mut core::ffi::c_void, dw_flags: u32) -> usize;
+            fn GetCurrentProcess() -> *mut core::ffi::c_void;
+            fn K32EmptyWorkingSet(h_process: *mut core::ffi::c_void) -> i32;
+        }
+
+        // SAFETY: `GetProcessHeap` and `GetCurrentProcess` return process-lifetime Win32 handles;
+        // `HeapCompact(..., 0)` coalesces free heap blocks using internal heap serialization, and
+        // `K32EmptyWorkingSet` safely trims idle pages from the current process working set.
+        unsafe {
+            let heap = GetProcessHeap();
+            if !heap.is_null() {
+                let _ = HeapCompact(heap, 0);
+            }
+            let current_proc = GetCurrentProcess();
+            if !current_proc.is_null() {
+                let _ = K32EmptyWorkingSet(current_proc);
+            }
+        }
     }
 }
 

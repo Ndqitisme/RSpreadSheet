@@ -20,6 +20,7 @@ RSpreadsheet is an embeddable spreadsheet engine and grid component written in R
 - [Development](#development)
 - [Documentation](#documentation)
 - [Contributing](#contributing)
+- [Supporting the project](#supporting-the-project)
 - [License](#license)
 
 ## Features
@@ -301,6 +302,18 @@ pnpm --filter rspreadsheet-e2e run windows    # WinForms control and desktop app
 ## Contributing
 
 Bug reports and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for the development setup and required checks.
+
+## Supporting the project
+
+RSpreadsheet is free, open-source software maintained independently. If it saves you time or supports your work, you can contribute to ongoing development via Wise or Remitly:
+
+**Donate via Wise / Remitly (Vietnam Bank Transfer)**
+
+- **Recipient's Currency:** `VND` (Vietnamese Dong)
+- **Account Holder Name:** `NGUYEN DUC QUI`
+- **Bank Name:** `VietinBank` (Vietnam Joint Stock Commercial Bank for Industry and Trade)
+- **Account Number:** `106875866606`
+- **Reference / Message:** Your name or message
 
 ## License
 

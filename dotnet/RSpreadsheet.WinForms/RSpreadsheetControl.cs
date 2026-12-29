@@ -110,9 +110,9 @@ public class RSpreadsheetControl : UserControl
             SystemEvents.UserPreferenceChanged += OnSystemUserPreferenceChanged;
             _systemEventsSubscribed = true;
         }
-        catch
+        catch (Exception ex)
         {
-            // Non-interactive environments without system event broadcast support
+            Debug.WriteLine($"[RSpreadsheetControl] SystemEvents subscription unavailable: {ex.Message}");
         }
     }
 
@@ -1006,9 +1006,9 @@ public class RSpreadsheetControl : UserControl
                     {
                         SystemEvents.UserPreferenceChanged -= OnSystemUserPreferenceChanged;
                     }
-                    catch
+                    catch (Exception ex)
                     {
-                        // Ignore during teardown
+                        Debug.WriteLine($"[RSpreadsheetControl] SystemEvents detach ignored during teardown: {ex.Message}");
                     }
                 }
 
@@ -1038,9 +1038,9 @@ public class RSpreadsheetControl : UserControl
             {
                 _runtime.DetachEvents();
             }
-            catch
+            catch (Exception ex)
             {
-                // Best-effort COM detach so managed bridge resources are always disposed
+                Debug.WriteLine($"[RSpreadsheetControl] COM detach failed during teardown: {ex.Message}");
             }
         });
 
@@ -1065,9 +1065,9 @@ public class RSpreadsheetControl : UserControl
         {
             gate.Release();
         }
-        catch (ObjectDisposedException)
+        catch (ObjectDisposedException ex)
         {
-            // Control was disposed while an async operation was unwinding.
+            Debug.WriteLine($"[RSpreadsheetControl] Semaphore already disposed during release: {ex.Message}");
         }
     }
 
@@ -1142,35 +1142,28 @@ public class RSpreadsheetControl : UserControl
         }
     }
 
-    private object BuildCurrentConfigPayload(bool includeActiveSheetIndex = false) =>
-        includeActiveSheetIndex
-            ? new
-            {
-                theme = RSpreadsheetBridgeProtocol.ToProtocolTheme(_theme),
-                displayMode = RSpreadsheetBridgeProtocol.ToProtocolDisplayMode(_displayMode),
-                culture = _culture,
-                readOnly = _readOnly,
-                showFormulaBar = _showFormulaBar,
-                showToolbar = _showToolbar,
-                compactToolbar = _compactToolbar,
-                showSheetTabs = _showSheetTabs,
-                showStatusBar = _showStatusBar,
-                maxTransferBytes = _maxTransferBytes,
-                activeSheetIndex = _activeSheetIndex,
-            }
-            : new
-            {
-                theme = RSpreadsheetBridgeProtocol.ToProtocolTheme(_theme),
-                displayMode = RSpreadsheetBridgeProtocol.ToProtocolDisplayMode(_displayMode),
-                culture = _culture,
-                readOnly = _readOnly,
-                showFormulaBar = _showFormulaBar,
-                showToolbar = _showToolbar,
-                compactToolbar = _compactToolbar,
-                showSheetTabs = _showSheetTabs,
-                showStatusBar = _showStatusBar,
-                maxTransferBytes = _maxTransferBytes,
-            };
+    private object BuildCurrentConfigPayload(bool includeActiveSheetIndex = false)
+    {
+        var payload = new Dictionary<string, object>
+        {
+            ["theme"] = RSpreadsheetBridgeProtocol.ToProtocolTheme(_theme),
+            ["displayMode"] = RSpreadsheetBridgeProtocol.ToProtocolDisplayMode(_displayMode),
+            ["culture"] = _culture,
+            ["readOnly"] = _readOnly,
+            ["showFormulaBar"] = _showFormulaBar,
+            ["showToolbar"] = _showToolbar,
+            ["compactToolbar"] = _compactToolbar,
+            ["showSheetTabs"] = _showSheetTabs,
+            ["showStatusBar"] = _showStatusBar,
+            ["maxTransferBytes"] = _maxTransferBytes,
+        };
+        if (includeActiveSheetIndex)
+        {
+            payload["activeSheetIndex"] = _activeSheetIndex;
+        }
+
+        return payload;
+    }
 
     private static object BuildPrintPayload(
         RSpreadsheetPrintOptions opts,
@@ -1242,9 +1235,9 @@ public class RSpreadsheetControl : UserControl
         {
             await _rpcChannel.SendRequestRawAsync(method, payload, _bridgeTimeout, CancellationToken.None);
         }
-        catch (ObjectDisposedException)
+        catch (ObjectDisposedException ex)
         {
-            // Control disposed while property sync was in flight.
+            Debug.WriteLine($"[RSpreadsheetControl] Control disposed while config sync was in flight: {ex.Message}");
         }
         catch (Exception ex)
         {
@@ -1292,9 +1285,9 @@ public class RSpreadsheetControl : UserControl
                 timeout: TimeSpan.FromSeconds(3),
                 cancellationToken: CancellationToken.None);
         }
-        catch
+        catch (Exception ex)
         {
-            // Best-effort cleanup after connect timeout/cancellation
+            Debug.WriteLine($"[RSpreadsheetControl] Best-effort collab disconnect ignored: {ex.Message}");
         }
     }
 
@@ -1386,6 +1379,29 @@ public class RSpreadsheetControl : UserControl
             return true;
         });
 
+    private async Task ExecuteMarshaledAsync<T>(Func<Task<T>> asyncFunc, TaskCompletionSource<T> tcs)
+    {
+        if (_disposed || IsDisposed || Disposing)
+        {
+            tcs.TrySetException(new ObjectDisposedException(nameof(RSpreadsheetControl)));
+            return;
+        }
+
+        try
+        {
+            T res = await asyncFunc();
+            tcs.TrySetResult(res);
+        }
+        catch (OperationCanceledException oce)
+        {
+            tcs.TrySetCanceled(oce.CancellationToken);
+        }
+        catch (Exception ex)
+        {
+            tcs.TrySetException(ex);
+        }
+    }
+
     internal Task<T> InvokeOnUiThreadAsync<T>(Func<Task<T>> asyncFunc)
     {
         ThrowIfDisposed();
@@ -1400,28 +1416,7 @@ public class RSpreadsheetControl : UserControl
             var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
             try
             {
-                BeginInvoke(new Action(async () =>
-                {
-                    if (_disposed || IsDisposed || Disposing)
-                    {
-                        tcs.TrySetException(new ObjectDisposedException(nameof(RSpreadsheetControl)));
-                        return;
-                    }
-
-                    try
-                    {
-                        T res = await asyncFunc();
-                        tcs.TrySetResult(res);
-                    }
-                    catch (OperationCanceledException oce)
-                    {
-                        tcs.TrySetCanceled(oce.CancellationToken);
-                    }
-                    catch (Exception ex)
-                    {
-                        tcs.TrySetException(ex);
-                    }
-                }));
+                BeginInvoke(new Action(() => _ = ExecuteMarshaledAsync(asyncFunc, tcs)));
             }
             catch (InvalidOperationException ex) when (_disposed || IsDisposed || Disposing || !IsHandleCreated)
             {
@@ -1445,28 +1440,7 @@ public class RSpreadsheetControl : UserControl
         if (ctx is not null)
         {
             var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
-            ctx.Post(async _ =>
-            {
-                if (_disposed || IsDisposed || Disposing)
-                {
-                    tcs.TrySetException(new ObjectDisposedException(nameof(RSpreadsheetControl)));
-                    return;
-                }
-
-                try
-                {
-                    T res = await asyncFunc();
-                    tcs.TrySetResult(res);
-                }
-                catch (OperationCanceledException oce)
-                {
-                    tcs.TrySetCanceled(oce.CancellationToken);
-                }
-                catch (Exception ex)
-                {
-                    tcs.TrySetException(ex);
-                }
-            }, null);
+            ctx.Post(_ => _ = ExecuteMarshaledAsync(asyncFunc, tcs), null);
             return tcs.Task;
         }
 
@@ -1518,15 +1492,15 @@ public class RSpreadsheetControl : UserControl
                     {
                         action();
                     }
-                    catch
+                    catch (Exception ex)
                     {
-                        // Best-effort cleanup
+                        Debug.WriteLine($"[RSpreadsheetControl] Deferred UI cleanup failed: {ex.Message}");
                     }
                 }, null);
             }
-            catch
+            catch (Exception ex)
             {
-                // Best-effort cleanup
+                Debug.WriteLine($"[RSpreadsheetControl] Posting UI cleanup failed: {ex.Message}");
             }
         }
     }
@@ -1964,13 +1938,13 @@ public class RSpreadsheetControl : UserControl
                         action();
                     }));
                 }
-                catch (ObjectDisposedException)
+                catch (ObjectDisposedException ex)
                 {
-                    // Control disposed concurrently
+                    Debug.WriteLine($"[RSpreadsheetControl] Control disposed during UI dispatch: {ex.Message}");
                 }
-                catch (InvalidOperationException)
+                catch (InvalidOperationException ex)
                 {
-                    // Handle destroyed concurrently
+                    Debug.WriteLine($"[RSpreadsheetControl] Handle destroyed during UI dispatch: {ex.Message}");
                 }
             }
             else

@@ -66,7 +66,7 @@ public sealed class AtomicSaveAndBridgeTests
                 Assert.NotNull(lockEx);
                 Assert.True(
                     lockEx is IOException or UnauthorizedAccessException,
-                    $"Expected IOException or UnauthorizedAccessException, got {lockEx!.GetType().Name}");
+                    $"Expected IOException or UnauthorizedAccessException, got {lockEx?.GetType().Name}");
             }
 
             Assert.Equal(originalBytes, File.ReadAllBytes(targetPath));

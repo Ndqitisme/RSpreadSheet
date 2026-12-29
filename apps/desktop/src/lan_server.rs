@@ -615,6 +615,42 @@ pub fn generate_qr_svg(payload: &str) -> Result<String, LanShareError> {
     ))
 }
 
+/// Computes standard EMVCo / VietQR CRC-16/CCITT-FALSE (`poly = 0x1021`, `init = 0xFFFF`,
+/// `refin = false`, `refout = false`, `xorout = 0x0000`).
+pub fn crc16_ccitt_false(bytes: &[u8]) -> u16 {
+    let mut crc: u16 = 0xFFFF;
+    for &b in bytes {
+        crc ^= u16::from(b) << 8;
+        for _ in 0..8 {
+            if (crc & 0x8000) != 0 {
+                crc = (crc << 1) ^ 0x1021;
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+    crc
+}
+
+/// Builds the static EMVCo VietQR NAPAS 247 (`QRIBFTTA`) payload for VietinBank (`BIN 970415`)
+/// account `106875866606` (`VND 704`, `VN`), containing zero branch, province, or SWIFT fields.
+pub fn build_author_vietqr_payload() -> String {
+    const PREFIX_WITH_CRC_TAG: &str =
+        "00020101021138560010A0000007270126000697041501121068758666060208QRIBFTTA53037045802VN6304";
+    let crc = crc16_ccitt_false(PREFIX_WITH_CRC_TAG.as_bytes());
+    format!("{PREFIX_WITH_CRC_TAG}{crc:04X}")
+}
+
+/// Renders the 100% offline ISO/IEC 18004 vector `<svg>` for [`build_author_vietqr_payload`].
+pub fn generate_author_vietqr_svg() -> Result<String, LanShareError> {
+    let payload = build_author_vietqr_payload();
+    let raw_svg = generate_qr_svg(&payload)?;
+    Ok(raw_svg.replace(
+        "aria-label=\"QR Chia sẻ LAN\"",
+        "aria-label=\"VietQR NAPAS 247\"",
+    ))
+}
+
 /// Encodes raw bytes into a square `N x N` boolean QR module matrix (`true` = dark module).
 pub fn encode_qr_matrix(bytes: &[u8]) -> Result<Vec<Vec<bool>>, LanShareError> {
     // Select smallest QR version 1..=8 (Byte mode: 4-bit mode `0100` + 8-bit length + 8*N bits).

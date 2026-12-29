@@ -573,11 +573,101 @@ fn r2_26_desktop_ui_html_css_copy_and_bridge_regressions() {
     let css_src = fs::read_to_string(roots.ui_dir.join("desktop.css")).unwrap();
     let js_path = roots.ui_dir.join("desktop-bridge.js");
 
-    // 1. Desktop HTML mounts `<r-spreadsheet id="rs-host" ... hide-app-actions flat>`
+    // 1. Desktop HTML mounts `<r-spreadsheet id="rs-host" ... hide-app-actions host-actions flat>`
+    //    with 0 duplicate Save/Open/Print/LAN buttons inside `#rs-desktop-topbar`.
     assert!(
-        html_src.contains(r#"<r-spreadsheet id="rs-host" theme="light" locale="vi-VN" mode="sheet" hide-app-actions flat>"#),
-        "apps/desktop/ui/index.html must set hide-app-actions flat on <r-spreadsheet id=\"rs-host\">"
+        html_src.contains(r#"<r-spreadsheet id="rs-host" theme="light" locale="vi-VN" mode="sheet" hide-app-actions host-actions flat>"#),
+        "apps/desktop/ui/index.html must set hide-app-actions host-actions flat on <r-spreadsheet id=\"rs-host\">"
     );
+    for removed_dup in ["btn-open-file", "btn-save-file", "btn-save-as", "btn-print-pdf", "btn-share-lan"] {
+        assert!(
+            !html_src.contains(&format!("id=\"{removed_dup}\"")),
+            "Tier 1 #rs-desktop-topbar must not duplicate Tier 2 Ribbon action {removed_dup}"
+        );
+    }
+
+    // 1b. R6 About & Support Author dialog lives ONLY in `apps/desktop/ui/` with the exact 5
+    //     Wise/Remitly lines and STRICTLY ZERO branch name, province/city, or SWIFT code.
+    assert!(
+        html_src.contains(r#"id="btn-start-donate""#) && html_src.contains(r#"id="rs-donate-dialog""#),
+        "Desktop Start Screen and modal layer must include #btn-start-donate and #rs-donate-dialog"
+    );
+    for required_line in [
+        "Donate via Wise / Remitly (Vietnam Bank Transfer)",
+        "Recipient's Currency:",
+        "VND",
+        "(Vietnamese Dong)",
+        "Account Holder Name:",
+        "NGUYEN DUC QUI",
+        "Bank Name:",
+        "VietinBank",
+        "(Vietnam Joint Stock Commercial Bank for Industry and Trade)",
+        "Account Number:",
+        "106875866606",
+        "Reference / Message:",
+        "Your name or message",
+    ] {
+        assert!(
+            html_src.contains(required_line),
+            "apps/desktop/ui/index.html #rs-donate-dialog missing required verbatim line: {required_line}"
+        );
+    }
+    let html_lower = html_src.to_ascii_lowercase();
+    for forbidden in [
+        "swift",
+        "icbvvnvx",
+        "bic code",
+        "branch",
+        "chi nhánh",
+        "chi nhanh",
+        "province",
+        "hanoi",
+        "ha noi",
+        "ho chi minh",
+        "saigon",
+    ] {
+        assert!(
+            !html_lower.contains(forbidden),
+            "apps/desktop/ui/index.html must contain ZERO branch/city/SWIFT strings (found {forbidden})"
+        );
+    }
+
+    // Verify @rspreadsheet/core, @rspreadsheet/viewer, and dotnet stay 100% free of donate/bank strings.
+    if let Some(repo_root) = roots.ui_dir.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
+        for clean_dir in [
+            repo_root.join("packages").join("core").join("src"),
+            repo_root.join("packages").join("viewer").join("src"),
+            repo_root.join("dotnet"),
+        ] {
+            if !clean_dir.is_dir() {
+                continue;
+            }
+            let mut stack = vec![clean_dir];
+            while let Some(dir) = stack.pop() {
+                for entry in fs::read_dir(&dir).unwrap().flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                        if !matches!(name, "bin" | "obj" | "dist" | "node_modules") {
+                            stack.push(path);
+                        }
+                    } else if matches!(
+                        path.extension().and_then(|e| e.to_str()),
+                        Some("ts" | "js" | "cs")
+                    ) {
+                        let content = fs::read_to_string(&path).unwrap_or_default();
+                        for leaked in ["106875866606", "NGUYEN DUC QUI", "VietinBank", "VietQR"] {
+                            assert!(
+                                !content.contains(leaked),
+                                "{} must remain 100% free of Desktop donate/bank string {leaked}",
+                                path.display()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     // 2. Vanilla HTML example also sets `hide-app-actions flat` & `rs-print-request`
     if let Some(repo_root) = roots.ui_dir.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
@@ -712,7 +802,9 @@ for (const id of [
   'btn-print-pdf', 'btn-toggle-theme', 'btn-lan-start', 'btn-lan-stop',
   'btn-export-pdf', 'btn-system-print', 'btn-recovery-restore', 'btn-recovery-discard',
   'rs-join-lan-dialog', 'form-join-lan', 'join-lan-error',
-  'icon-theme-sun', 'icon-theme-moon', 'print-gridlines', 'print-headings'
+  'icon-theme-sun', 'icon-theme-moon', 'print-gridlines', 'print-headings',
+  'btn-start-donate', 'rs-donate-dialog', 'donate-vietqr-box', 'rs-about-version',
+  'btn-copy-donate-holder', 'btn-copy-donate-account'
 ]) makeEl(id);
 
 let contentVer = 1;
@@ -763,8 +855,10 @@ const win = {
         let result = {};
         if (req.method === 'app.getEnv') {
           result = {
+            version: '0.1.0',
             theme: 'light',
             ipcToken: 'deadbeef0123456789abcdef',
+            donateVietQrSvg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 41 41"><rect width="41" height="41" fill="white"/></svg>',
             tabs: [
               { tabId: 1, title: 'Tab1.xlsx', formatBadge: 'XLSX', dirty: false },
               { tabId: 2, title: 'Tab2.xlsx', formatBadge: 'XLSX', dirty: false },
@@ -887,9 +981,15 @@ if (!keyPrevented || printDlg.showModalCount !== 1) {
 }
 printDlg.close();
 
-// (b) Marching Ants pause around Open File Dialog + `window.__rsHostSetFocused`
+// (b) Marching Ants pause around Open File Dialog (both legacy `#btn-open-file` and Ribbon `rs-host-action`) + `window.__rsHostSetFocused`
 pauseLog.length = 0;
-elements.get('btn-open-file').click();
+let hostOpenPrevented = false;
+rsHost.dispatchEvent({
+  type: 'rs-host-action',
+  detail: { action: 'open-file' },
+  preventDefault: () => { hostOpenPrevented = true; },
+});
+if (!hostOpenPrevented) throw new Error('rs-host-action listener must call preventDefault()');
 await sleep(10);
 if (pauseLog.at(-1) !== true) {
   throw new Error(`Expected setAnimationsPaused(true) while Open dialog in flight, log=${JSON.stringify(pauseLog)}`);
@@ -971,6 +1071,24 @@ await sleep(40);
 if (saveXlsxCalls !== 1) {
   throw new Error(`Unchanged tab switch must NOT call saveXlsx again, got total ${saveXlsxCalls}`);
 }
+
+// (d) Verify Tier 2 File menu host slot (`about-donate`) + offline VietQR SVG injection + modal open
+if (!Array.isArray(rsHost.hostFileMenuItems) || rsHost.hostFileMenuItems[0]?.action !== 'about-donate') {
+  throw new Error(`Expected rsHost.hostFileMenuItems to register about-donate, got ${JSON.stringify(rsHost.hostFileMenuItems)}`);
+}
+if (!elements.get('donate-vietqr-box').innerHTML.startsWith('<svg')) {
+  throw new Error('Expected app.getEnv donateVietQrSvg to populate #donate-vietqr-box');
+}
+const donateDlg = elements.get('rs-donate-dialog');
+rsHost.dispatchEvent({
+  type: 'rs-host-action',
+  detail: { action: 'about-donate' },
+  preventDefault: () => {},
+});
+if (!donateDlg.open || donateDlg.showModalCount !== 1) {
+  throw new Error(`Expected about-donate host action to open #rs-donate-dialog once, got open=${donateDlg.open} count=${donateDlg.showModalCount}`);
+}
+donateDlg.close();
 
 console.log('R2_DESKTOP_UI_BRIDGE_OK');
 "#;

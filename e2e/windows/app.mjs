@@ -37,7 +37,7 @@ function dumpLogIfPresent(data, reason) {
 }
 
 /** `data` stands in for `%LOCALAPPDATA%`, so the test never touches the user's own files. */
-export async function startApp(t, command, data) {
+export async function startApp(t, command, data, options = {}) {
   const port = await freePort();
   const isCi = Boolean(process.env.CI) && !/^(0|false)$/i.test(String(process.env.CI).trim());
   const psArgs = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', here('hidden.ps1'), '-Command', command];
@@ -110,7 +110,46 @@ export async function startApp(t, command, data) {
 
   try {
     const page = browser.contexts()[0].pages()[0] ?? (await browser.contexts()[0].waitForEvent('page'));
-    await page.waitForFunction(() => document.querySelector('r-spreadsheet')?.backend?.engine, null, { timeout: 30_000 });
+    if (options.stayOnStartScreen) {
+      await page.waitForFunction(
+        () =>
+          document.documentElement?.dataset?.rsDesktopReady === 'true' ||
+          Boolean(document.querySelector('r-spreadsheet')?.backend?.engine),
+        null,
+        { timeout: 30_000 },
+      );
+    } else {
+      await page.waitForFunction(
+        () =>
+          Boolean(document.querySelector('r-spreadsheet')?.backend?.engine) ||
+          document.documentElement?.dataset?.rsDesktopReady === 'true',
+        null,
+        { timeout: 30_000 },
+      );
+      const actionNeeded = await page.evaluate(() => {
+        if (document.querySelector('r-spreadsheet')?.backend?.engine) return 'ready';
+        const recBanner = document.getElementById('rs-recovery-banner');
+        const lanBanner = document.getElementById('rs-lan-recovery-banner');
+        if ((recBanner && !recBanner.hidden) || (lanBanner && !lanBanner.hidden)) {
+          return 'recovery-visible';
+        }
+        return document.getElementById('rs-template-card-blank') ? 'click-blank' : 'wait-engine';
+      });
+      if (actionNeeded === 'click-blank') {
+        await page.locator('#rs-template-card-blank').click();
+        await page.waitForFunction(
+          () => Boolean(document.querySelector('r-spreadsheet')?.backend?.engine),
+          null,
+          { timeout: 30_000 },
+        );
+      } else if (actionNeeded === 'wait-engine') {
+        await page.waitForFunction(
+          () => Boolean(document.querySelector('r-spreadsheet')?.backend?.engine),
+          null,
+          { timeout: 30_000 },
+        );
+      }
+    }
     return Object.assign(new Sheet(page, page.locator('r-spreadsheet').first()), { stop });
   } catch (error) {
     dumpLogIfPresent(data, 'WebView2 page initialization failed');
