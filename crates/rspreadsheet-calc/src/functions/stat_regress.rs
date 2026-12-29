@@ -27,9 +27,7 @@ pub fn try_eval_eager(
     }
 }
 
-// ============================================================================
 // Householder QR Least-Squares Solver
-// ============================================================================
 
 struct LeastSquares {
     beta: Vec<f64>,
@@ -145,9 +143,7 @@ fn solve_least_squares(
     }
 }
 
-// ============================================================================
 // Data Extraction & Orientation
-// ============================================================================
 
 #[derive(Clone, Copy)]
 enum Orientation {
@@ -320,9 +316,7 @@ fn collect_prediction_points(
     pts.ok_or(CellError::Ref)
 }
 
-// ============================================================================
 // Core Regression & Output Builders
-// ============================================================================
 
 struct RegResult {
     /// Coefficients in Excel output order: `[m_p, ..., m_1, b]`.

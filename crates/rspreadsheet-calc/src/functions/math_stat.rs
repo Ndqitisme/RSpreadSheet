@@ -1242,9 +1242,7 @@ fn fn_min_or_max(
     }
 }
 
-// ============================================================================
 // Conditional Aggregations (`COUNTIF`, `COUNTIFS`, `SUMIF`, `AVERAGEIF`, `SUMIFS`, `AVERAGEIFS`, `MINIFS`, `MAXIFS`)
-// ============================================================================
 
 enum RangeOrArray<'a> {
     Ref(ResolvedArea),
@@ -1475,6 +1473,74 @@ impl<'a> RangeOrArray<'a> {
         }
         None
     }
+
+    fn local_1d_rect(&self) -> Option<(rspreadsheet_model::SheetId, rspreadsheet_model::VisualRect)> {
+        if let Self::Ref(area) = self {
+            if let SheetTarget::Local(sid) = area.target {
+                if area.rect.left_col == area.rect.right_col
+                    || area.rect.top_row == area.rect.bottom_row
+                {
+                    return Some((sid, area.rect));
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Checks whether all `(roa, crit)` pairs are numeric range inequalities (`<`, `<=`, `>`, `>=`) on
+/// the SAME 1D local worksheet range, returning tightened `(sid, rect, low_bound, high_bound)`.
+#[allow(clippy::type_complexity)]
+fn extract_numeric_inequality_window(
+    roas: &[RangeOrArray<'_>],
+    crits: &[CompiledCriteria],
+) -> Option<(
+    rspreadsheet_model::SheetId,
+    rspreadsheet_model::VisualRect,
+    Option<(f64, bool)>,
+    Option<(f64, bool)>,
+)> {
+    if roas.is_empty() || roas.len() != crits.len() {
+        return None;
+    }
+    let (sid, rect) = roas[0].local_1d_rect()?;
+    let mut low: Option<(f64, bool)> = None;
+    let mut high: Option<(f64, bool)> = None;
+
+    for (roa, crit) in roas.iter().zip(crits.iter()) {
+        if roa.local_1d_rect()? != (sid, rect) {
+            return None;
+        }
+        let CompiledCriteria::Numeric { op, target } = *crit else {
+            return None;
+        };
+        match op {
+            crate::criteria::CmpOp::Gt | crate::criteria::CmpOp::Ge => {
+                let inc = op == crate::criteria::CmpOp::Ge;
+                low = Some(match low {
+                    None => (target, inc),
+                    Some((cur, cur_inc)) => match excel_float_cmp(target, cur) {
+                        Ordering::Greater => (target, inc),
+                        Ordering::Less => (cur, cur_inc),
+                        Ordering::Equal => (cur, cur_inc && inc),
+                    },
+                });
+            }
+            crate::criteria::CmpOp::Lt | crate::criteria::CmpOp::Le => {
+                let inc = op == crate::criteria::CmpOp::Le;
+                high = Some(match high {
+                    None => (target, inc),
+                    Some((cur, cur_inc)) => match excel_float_cmp(target, cur) {
+                        Ordering::Less => (target, inc),
+                        Ordering::Greater => (cur, cur_inc),
+                        Ordering::Equal => (cur, cur_inc && inc),
+                    },
+                });
+            }
+            _ => return None,
+        }
+    }
+    Some((sid, rect, low, high))
 }
 
 /// Pre-resolved fast reader for a `RangeOrArray` avoiding per-row `Workbook::sheet(sid)` and
@@ -1709,6 +1775,32 @@ fn eval_countifs_single(
     date1904: bool,
 ) -> EvalScalar {
     let (r_span, c_span) = dims;
+
+    // Per-recalc-pass sorted-column `O(log N)` fast path for numeric inequality criteria (`<, <=, >, >=`)
+    if let Some((sid, rect, low, high)) = extract_numeric_inequality_window(roas, crits) {
+        if let Some(Ok(sorted)) = session.cached_sorted_numbers_in_local_area(sid, rect) {
+            let n = sorted.len();
+            let lo = match low {
+                None => 0,
+                Some((v, true)) => {
+                    sorted.partition_point(|&k| excel_float_cmp(k, v) == Ordering::Less)
+                }
+                Some((v, false)) => {
+                    sorted.partition_point(|&k| excel_float_cmp(k, v) != Ordering::Greater)
+                }
+            };
+            let hi = match high {
+                None => n,
+                Some((v, true)) => {
+                    sorted.partition_point(|&k| excel_float_cmp(k, v) != Ordering::Greater)
+                }
+                Some((v, false)) => {
+                    sorted.partition_point(|&k| excel_float_cmp(k, v) == Ordering::Less)
+                }
+            };
+            return EvalScalar::Number(hi.saturating_sub(lo) as f64);
+        }
+    }
 
     // Per-recalc-pass exact criteria posting-list fast path (`O(|min_matches|)`!).
     if r_span == 1 || c_span == 1 {
@@ -2181,6 +2273,36 @@ fn eval_sumif_or_averageif_single(
     is_average: bool,
     date1904: bool,
 ) -> EvalScalar {
+    // Per-recalc-pass sorted prefix-sum `O(log N)` fast path for numeric inequality criteria!
+    if let (Some((c_sid, c_rect)), Some((t_sid, t_rect))) =
+        (crit_roa.local_1d_rect(), val_roa.local_1d_rect())
+    {
+        if let CompiledCriteria::Numeric { op, target } = *crit {
+            let bounds = match op {
+                crate::criteria::CmpOp::Gt => Some((Some((target, false)), None)),
+                crate::criteria::CmpOp::Ge => Some((Some((target, true)), None)),
+                crate::criteria::CmpOp::Lt => Some((None, Some((target, false)))),
+                crate::criteria::CmpOp::Le => Some((None, Some((target, true)))),
+                _ => None,
+            };
+            if let Some((low, high)) = bounds {
+                if let Some((sum, cnt, _, _)) = session.query_sorted_agg_pair_local_1d(
+                    c_sid, c_rect, t_sid, t_rect, low, high,
+                ) {
+                    return if is_average {
+                        if cnt == 0 {
+                            EvalScalar::Error(CellError::Div0)
+                        } else {
+                            EvalScalar::from_f64(sum / (cnt as f64))
+                        }
+                    } else {
+                        EvalScalar::from_f64(sum)
+                    };
+                }
+            }
+        }
+    }
+
     // Per-recalc-pass exact criteria posting-list fast path!
     if dims.0 == 1 || dims.1 == 1 {
         let is_vertical = dims.1 == 1;
@@ -2356,6 +2478,43 @@ fn eval_multi_ifs_single(
     op: IfsOp,
     date1904: bool,
 ) -> EvalScalar {
+    // Per-recalc-pass sorted prefix/suffix `O(log N)` fast path for numeric inequality criteria!
+    if let (Some((c_sid, c_rect, low, high)), Some((t_sid, t_rect))) = (
+        extract_numeric_inequality_window(roas, crits),
+        val_roa.local_1d_rect(),
+    ) {
+        if let Some((sum, cnt, min_opt, max_opt)) =
+            session.query_sorted_agg_pair_local_1d(c_sid, c_rect, t_sid, t_rect, low, high)
+        {
+            match op {
+                IfsOp::Sum => return EvalScalar::from_f64(sum),
+                IfsOp::Average => {
+                    return if cnt == 0 {
+                        EvalScalar::Error(CellError::Div0)
+                    } else {
+                        EvalScalar::from_f64(sum / (cnt as f64))
+                    };
+                }
+                IfsOp::Min => {
+                    if cnt == 0 {
+                        return EvalScalar::Number(0.0);
+                    }
+                    if let Some(m) = min_opt {
+                        return EvalScalar::from_f64(m);
+                    }
+                }
+                IfsOp::Max => {
+                    if cnt == 0 {
+                        return EvalScalar::Number(0.0);
+                    }
+                    if let Some(m) = max_opt {
+                        return EvalScalar::from_f64(m);
+                    }
+                }
+            }
+        }
+    }
+
     // Per-recalc-pass exact criteria posting-list fast path (`O(|min_matches|)`!).
     if dims.0 == 1 || dims.1 == 1 {
         let is_vertical = dims.1 == 1;
@@ -2582,9 +2741,7 @@ fn fn_multi_ifs(session: &mut EvalSession<'_>, args: &[EvalValue], op: IfsOp) ->
     EvalValue::Array(Array2D::new(out_rows, out_cols, values))
 }
 
-// ============================================================================
 // `SUBTOTAL` & `AGGREGATE`
-// ============================================================================
 
 fn fn_subtotal(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if args.len() < 2 {
@@ -2904,9 +3061,7 @@ fn eval_subtotal_core(
     }
 }
 
-// ============================================================================
 // Matrix & `SUMPRODUCT`
-// ============================================================================
 
 fn fn_sumproduct(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if args.is_empty() {
@@ -3028,9 +3183,7 @@ fn fn_munit(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     EvalValue::Array(Array2D::new(n, n, out))
 }
 
-// ============================================================================
 // Order Statistics, Variance, Regression & Normal Distribution
-// ============================================================================
 
 fn compute_median(nums: &mut [f64]) -> EvalValue {
     if nums.is_empty() {
@@ -3143,51 +3296,69 @@ fn compute_kth(nums: &mut [f64], k_f: f64, largest: bool) -> EvalValue {
     EvalValue::Scalar(EvalScalar::from_f64(*nth))
 }
 
-fn compute_percentile(nums: &mut [f64], k: f64, exclusive: bool) -> EvalValue {
-    if nums.is_empty() {
-        return EvalValue::error(CellError::Num);
+fn compute_percentile_sorted_scalar(sorted: &[f64], k: f64, exclusive: bool) -> EvalScalar {
+    if sorted.is_empty() || !k.is_finite() {
+        return EvalScalar::Error(CellError::Num);
     }
-    nums.sort_by(|a, b| excel_float_cmp(*a, *b));
-    let n = nums.len();
+    let n = sorted.len();
     if !exclusive {
         if !(0.0..=1.0).contains(&k) {
-            return EvalValue::error(CellError::Num);
+            return EvalScalar::Error(CellError::Num);
         }
         if n == 1 {
-            return EvalValue::Scalar(EvalScalar::from_f64(nums[0]));
+            return EvalScalar::from_f64(sorted[0]);
         }
         let pos = k * ((n - 1) as f64);
         let lo = pos.floor() as usize;
         let hi = (lo + 1).min(n - 1);
         let frac = pos - (lo as f64);
-        EvalValue::Scalar(EvalScalar::from_f64(nums[lo] + frac * (nums[hi] - nums[lo])))
+        EvalScalar::from_f64(sorted[lo] + frac * (sorted[hi] - sorted[lo]))
     } else {
         let min_k = 1.0 / ((n + 1) as f64);
         let max_k = (n as f64) / ((n + 1) as f64);
         if k < min_k || k > max_k || excel_float_eq(k, 0.0) || excel_float_eq(k, 1.0) {
-            return EvalValue::error(CellError::Num);
+            return EvalScalar::Error(CellError::Num);
         }
         let pos = k * ((n + 1) as f64) - 1.0;
         let lo = (pos.floor().max(0.0)) as usize;
         let hi = (lo + 1).min(n - 1);
         let frac = pos - (lo as f64);
-        EvalValue::Scalar(EvalScalar::from_f64(nums[lo] + frac * (nums[hi] - nums[lo])))
+        EvalScalar::from_f64(sorted[lo] + frac * (sorted[hi] - sorted[lo]))
     }
 }
 
-fn compute_quartile(nums: &mut [f64], q_f: f64, exclusive: bool) -> EvalValue {
+fn compute_quartile_sorted_scalar(sorted: &[f64], q_f: f64, exclusive: bool) -> EvalScalar {
+    if !q_f.is_finite() {
+        return EvalScalar::Error(CellError::Num);
+    }
     let q = q_f.trunc() as i64;
     if exclusive {
         if !(1..=3).contains(&q) {
-            return EvalValue::error(CellError::Num);
+            return EvalScalar::Error(CellError::Num);
         }
-        compute_percentile(nums, (q as f64) * 0.25, true)
+        compute_percentile_sorted_scalar(sorted, (q as f64) * 0.25, true)
     } else {
         if !(0..=4).contains(&q) {
-            return EvalValue::error(CellError::Num);
+            return EvalScalar::Error(CellError::Num);
         }
-        compute_percentile(nums, (q as f64) * 0.25, false)
+        compute_percentile_sorted_scalar(sorted, (q as f64) * 0.25, false)
     }
+}
+
+fn compute_percentile(nums: &mut [f64], k: f64, exclusive: bool) -> EvalValue {
+    if nums.is_empty() {
+        return EvalValue::error(CellError::Num);
+    }
+    nums.sort_by(|a, b| excel_float_cmp(*a, *b));
+    EvalValue::Scalar(compute_percentile_sorted_scalar(nums, k, exclusive))
+}
+
+fn compute_quartile(nums: &mut [f64], q_f: f64, exclusive: bool) -> EvalValue {
+    if nums.is_empty() {
+        return EvalValue::error(CellError::Num);
+    }
+    nums.sort_by(|a, b| excel_float_cmp(*a, *b));
+    EvalValue::Scalar(compute_quartile_sorted_scalar(nums, q_f, exclusive))
 }
 
 fn compute_var_or_stdev(nums: &[f64], sample: bool, is_stdev: bool) -> EvalValue {
@@ -3346,23 +3517,75 @@ fn fn_frequency(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
     EvalValue::Array(Array2D::new(out_len, 1, out))
 }
 
+/// Attempts to fetch a per-pass cached sorted ascending `Arc<Vec<f64>>` for a single local
+/// reference area, returning `None` for non-local/multi-area/uncached arguments.
+fn try_cached_sorted_numbers_for_arg(
+    session: &mut EvalSession<'_>,
+    arg: &EvalValue,
+) -> Option<Result<std::sync::Arc<Vec<f64>>, CellError>> {
+    let EvalValue::Reference(rref) = arg else {
+        return None;
+    };
+    if rref.areas.len() != 1 {
+        return None;
+    }
+    let area = &rref.areas[0];
+    let SheetTarget::Local(sid) = area.target else {
+        return None;
+    };
+    session.cached_sorted_numbers_in_local_area(sid, area.rect)
+}
+
+/// Fetches a cached sorted ascending `Arc<Vec<f64>>` for a single local reference area, or collects
+/// and sorts numbers once if uncached / multi-area / inline array.
+fn get_sorted_numbers_for_arg(
+    session: &mut EvalSession<'_>,
+    arg: &EvalValue,
+) -> Result<std::sync::Arc<Vec<f64>>, CellError> {
+    if let Some(res) = try_cached_sorted_numbers_for_arg(session, arg) {
+        return res;
+    }
+    let mut nums = collect_numbers_vec(session, std::slice::from_ref(arg))?;
+    nums.sort_by(|a, b| excel_float_cmp(*a, *b));
+    Ok(std::sync::Arc::new(nums))
+}
+
 fn fn_large_or_small(session: &mut EvalSession<'_>, args: &[EvalValue], largest: bool) -> EvalValue {
     if args.len() != 2 {
         return EvalValue::error(CellError::Value);
     }
+    let date1904 = session.date1904();
+    if let Some(res) = try_cached_sorted_numbers_for_arg(session, &args[0]) {
+        let sorted = match res {
+            Ok(s) => s,
+            Err(e) => return EvalValue::error(e),
+        };
+        let n = sorted.len();
+        let n_f64 = n as f64;
+        return session.lift_unary(&args[1], |k_sc| match k_sc.to_number(date1904) {
+            Ok(k_f) => {
+                if n == 0 || !k_f.is_finite() || k_f < 1.0 || k_f > n_f64 {
+                    EvalScalar::Error(CellError::Num)
+                } else {
+                    let k = (k_f.trunc() as usize) - 1;
+                    let idx = if largest { n - 1 - k } else { k };
+                    EvalScalar::from_f64(sorted[idx])
+                }
+            }
+            Err(e) => EvalScalar::Error(e),
+        });
+    }
+
     let mut nums = match collect_numbers_vec(session, &args[0..1]) {
         Ok(v) => v,
         Err(e) => return EvalValue::error(e),
     };
-    let date1904 = session.date1904();
-    // Single-scalar `k`: `O(N)` selection without sorting the whole slice.
     if let Some(k_sc) = session.try_as_fast_scalar(&args[1]) {
         return match k_sc.to_number(date1904) {
             Ok(k) => compute_kth(&mut nums, k, largest),
             Err(e) => EvalValue::error(e),
         };
     }
-    // Array-lifted `k`: sort `nums` ONCE (`O(N log N)`), then answer every `k` in `O(1)`!
     nums.sort_by(|a, b| {
         if largest {
             excel_float_cmp(*b, *a)
@@ -3388,28 +3611,47 @@ fn fn_percentile(session: &mut EvalSession<'_>, args: &[EvalValue], exclusive: b
     if args.len() != 2 {
         return EvalValue::error(CellError::Value);
     }
-    let mut nums = match collect_numbers_vec(session, &args[0..1]) {
+    let sorted = match get_sorted_numbers_for_arg(session, &args[0]) {
         Ok(v) => v,
         Err(e) => return EvalValue::error(e),
     };
-    match session.to_scalar(&args[1]).to_number(session.date1904()) {
-        Ok(k) => compute_percentile(&mut nums, k, exclusive),
-        Err(e) => EvalValue::error(e),
-    }
+    let date1904 = session.date1904();
+    session.lift_unary(&args[1], |k_sc| match k_sc.to_number(date1904) {
+        Ok(k) => compute_percentile_sorted_scalar(&sorted, k, exclusive),
+        Err(e) => EvalScalar::Error(e),
+    })
 }
 
 fn fn_quartile(session: &mut EvalSession<'_>, args: &[EvalValue], exclusive: bool) -> EvalValue {
     if args.len() != 2 {
         return EvalValue::error(CellError::Value);
     }
-    let mut nums = match collect_numbers_vec(session, &args[0..1]) {
+    let sorted = match get_sorted_numbers_for_arg(session, &args[0]) {
         Ok(v) => v,
         Err(e) => return EvalValue::error(e),
     };
-    match session.to_scalar(&args[1]).to_number(session.date1904()) {
-        Ok(q) => compute_quartile(&mut nums, q, exclusive),
-        Err(e) => EvalValue::error(e),
+    let date1904 = session.date1904();
+    session.lift_unary(&args[1], |q_sc| match q_sc.to_number(date1904) {
+        Ok(q) => compute_quartile_sorted_scalar(&sorted, q, exclusive),
+        Err(e) => EvalScalar::Error(e),
+    })
+}
+
+#[inline]
+fn rank_in_sorted(sorted: &[f64], target: f64, ascending: bool, avg_ties: bool) -> EvalScalar {
+    let lo = sorted.partition_point(|&x| excel_float_cmp(x, target) == Ordering::Less);
+    let hi = sorted.partition_point(|&x| excel_float_cmp(x, target) != Ordering::Greater);
+    let ties = hi.saturating_sub(lo);
+    if ties == 0 {
+        return EvalScalar::Error(CellError::NA);
     }
+    let strictly_ahead = if ascending { lo } else { sorted.len() - hi };
+    let rank = if !avg_ties {
+        (strictly_ahead + 1) as f64
+    } else {
+        (strictly_ahead + 1) as f64 + ((ties - 1) as f64) * 0.5
+    };
+    EvalScalar::Number(rank)
 }
 
 fn fn_rank(session: &mut EvalSession<'_>, args: &[EvalValue], avg_ties: bool) -> EvalValue {
@@ -3417,11 +3659,7 @@ fn fn_rank(session: &mut EvalSession<'_>, args: &[EvalValue], avg_ties: bool) ->
         return EvalValue::error(CellError::Value);
     }
     let date1904 = session.date1904();
-    let target = match session.to_scalar(&args[0]).to_number(date1904) {
-        Ok(n) => n,
-        Err(e) => return EvalValue::error(e),
-    };
-    let nums = match collect_numbers_vec(session, &args[1..2]) {
+    let sorted = match get_sorted_numbers_for_arg(session, &args[1]) {
         Ok(v) => v,
         Err(e) => return EvalValue::error(e),
     };
@@ -3433,26 +3671,10 @@ fn fn_rank(session: &mut EvalSession<'_>, args: &[EvalValue], avg_ties: bool) ->
         },
     };
     let ascending = order != 0;
-
-    let mut strictly_ahead = 0usize;
-    let mut ties = 0usize;
-    for &x in &nums {
-        match excel_float_cmp(x, target) {
-            Ordering::Equal => ties += 1,
-            Ordering::Greater if !ascending => strictly_ahead += 1,
-            Ordering::Less if ascending => strictly_ahead += 1,
-            _ => {}
-        }
-    }
-    if ties == 0 {
-        return EvalValue::error(CellError::NA);
-    }
-    let rank = if !avg_ties {
-        (strictly_ahead + 1) as f64
-    } else {
-        (strictly_ahead + 1) as f64 + ((ties - 1) as f64) * 0.5
-    };
-    EvalValue::number(rank)
+    session.lift_unary(&args[0], |num_sc| match num_sc.to_number(date1904) {
+        Ok(target) => rank_in_sorted(&sorted, target, ascending, avg_ties),
+        Err(e) => EvalScalar::Error(e),
+    })
 }
 
 fn fn_var_or_stdev(
@@ -3775,9 +3997,7 @@ fn fn_norm_inv(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     }
 }
 
-// ============================================================================
 // Rounding, Ceiling/Floor, Logarithm, Combinatorics, Bitwise & Base Conversion
-// ============================================================================
 
 #[derive(Clone, Copy)]
 enum RoundMode {

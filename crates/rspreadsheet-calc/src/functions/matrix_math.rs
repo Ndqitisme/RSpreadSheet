@@ -30,9 +30,7 @@ pub fn try_eval_eager(
     }
 }
 
-// ============================================================================
 // Matrix LU Decomposition (`MDETERM`, `MINVERSE`)
-// ============================================================================
 
 fn extract_square_matrix(
     session: &mut EvalSession<'_>,
@@ -212,9 +210,7 @@ fn fn_minverse(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     EvalValue::Array(Array2D::new(n, n, values))
 }
 
-// ============================================================================
 // Pairwise Vector Square Sums (`SUMX2MY2`, `SUMX2PY2`, `SUMXMY2`)
-// ============================================================================
 
 #[derive(Clone, Copy)]
 enum PairSumOp {
@@ -266,9 +262,7 @@ fn fn_sum_xy_pair(
     EvalValue::Scalar(EvalScalar::from_f64(acc))
 }
 
-// ============================================================================
 // `ISO.CEILING` & `ECMA.CEILING`
-// ============================================================================
 
 fn fn_iso_or_ecma_ceiling(
     session: &mut EvalSession<'_>,
@@ -302,9 +296,7 @@ fn fn_iso_or_ecma_ceiling(
     })
 }
 
-// ============================================================================
 // `ROMAN(number, [form])`
-// ============================================================================
 
 fn encode_roman_classic(mut n: u32) -> String {
     const TABLE: &[(u32, &str)] = &[
@@ -423,9 +415,7 @@ fn fn_roman(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     })
 }
 
-// ============================================================================
 // `SERIESSUM(x, n, m, coefficients)`
-// ============================================================================
 
 fn strict_numeric_no_bool(sc: &EvalScalar, date1904: bool) -> Result<f64, CellError> {
     if matches!(sc, EvalScalar::Bool(_)) {

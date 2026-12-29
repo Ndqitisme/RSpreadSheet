@@ -1061,12 +1061,8 @@ impl<'a> Parser<'a> {
                     loop {
                         if self.peek().kind == TokenKind::Hash {
                             self.bump();
-                            if let ExprAst::CellRef {
-                                ref mut spill_range,
-                                ..
-                            } = expr
-                            {
-                                *spill_range = true;
+                            if let ExprAst::CellRef(ref mut cr) = expr {
+                                cr.spill_range = true;
                             } else {
                                 expr = ExprAst::FuncCall {
                                     func: BuiltinOrLambda::Named("ANCHORARRAY".into()),
@@ -1486,12 +1482,8 @@ impl<'a> Parser<'a> {
                 ));
             }
             let mut target = args.pop().unwrap();
-            if let ExprAst::CellRef {
-                ref mut spill_range,
-                ..
-            } = target
-            {
-                *spill_range = true;
+            if let ExprAst::CellRef(ref mut cr) = target {
+                cr.spill_range = true;
                 return Ok(target);
             }
             return Ok(ExprAst::FuncCall {
@@ -1664,12 +1656,12 @@ impl<'a> Parser<'a> {
                     } else {
                         false
                     };
-                    return Ok(ExprAst::CellRef {
+                    return Ok(ExprAst::CellRef(Box::new(crate::ast::CellRefNode {
                         sheet: BoundSheet::Current,
                         row,
                         col,
                         spill_range,
-                    });
+                    })));
                 }
 
                 // Case 6: Defined name or eta-reduced function name
@@ -1695,12 +1687,12 @@ impl<'a> Parser<'a> {
         match next.kind {
             TokenKind::Error(CellError::Ref) => {
                 self.bump();
-                Ok(ExprAst::CellRef {
+                Ok(ExprAst::CellRef(Box::new(crate::ast::CellRefNode {
                     sheet: bound_sheet,
                     row: BoundAxis::Deleted,
                     col: BoundAxis::Deleted,
                     spill_range: false,
-                })
+                })))
             }
             TokenKind::Error(err) => {
                 self.bump();
@@ -1767,12 +1759,12 @@ impl<'a> Parser<'a> {
                     } else {
                         false
                     };
-                    return Ok(ExprAst::CellRef {
+                    return Ok(ExprAst::CellRef(Box::new(crate::ast::CellRefNode {
                         sheet: bound_sheet,
                         row,
                         col,
                         spill_range,
-                    });
+                    })));
                 }
                 // Sheet-scoped external defined name (`[1]Sheet1!ExtPrice`, `'[2]Sheet 1'!RateTable`).
                 if matches!(bound_sheet, BoundSheet::External(_))
@@ -1908,7 +1900,7 @@ impl<'a> Parser<'a> {
                     abs_row: ar2,
                     abs_col: ac2,
                 },
-            ) => Ok(ExprAst::RangeRef {
+            ) => Ok(ExprAst::RangeRef(Box::new(crate::ast::RangeRefNode {
                 sheet,
                 r1: BoundAxis::bind_on_axis(r_ax, r1, ar1, EXCEL_MAX_ROWS),
                 c1: BoundAxis::bind_on_axis(c_ax, c1, ac1, EXCEL_MAX_COLS),
@@ -1916,7 +1908,7 @@ impl<'a> Parser<'a> {
                 c2: BoundAxis::bind_on_axis(c_ax, c2, ac2, EXCEL_MAX_COLS),
                 row_witness: AxisSpanWitness::capture(r_ax, r1, r2),
                 col_witness: AxisSpanWitness::capture(c_ax, c1, c2),
-            }),
+            }))),
             (
                 EndpointKind::Col {
                     col: c1,
@@ -1926,7 +1918,7 @@ impl<'a> Parser<'a> {
                     col: c2,
                     abs_col: ac2,
                 },
-            ) => Ok(ExprAst::RangeRef {
+            ) => Ok(ExprAst::RangeRef(Box::new(crate::ast::RangeRefNode {
                 sheet,
                 r1: BoundAxis::WholeAxis,
                 c1: BoundAxis::bind_on_axis(c_ax, c1, ac1, EXCEL_MAX_COLS),
@@ -1934,7 +1926,7 @@ impl<'a> Parser<'a> {
                 c2: BoundAxis::bind_on_axis(c_ax, c2, ac2, EXCEL_MAX_COLS),
                 row_witness: AxisSpanWitness::default(),
                 col_witness: AxisSpanWitness::capture(c_ax, c1, c2),
-            }),
+            }))),
             (
                 EndpointKind::Row {
                     row: r1,
@@ -1944,7 +1936,7 @@ impl<'a> Parser<'a> {
                     row: r2,
                     abs_row: ar2,
                 },
-            ) => Ok(ExprAst::RangeRef {
+            ) => Ok(ExprAst::RangeRef(Box::new(crate::ast::RangeRefNode {
                 sheet,
                 r1: BoundAxis::bind_on_axis(r_ax, r1, ar1, EXCEL_MAX_ROWS),
                 c1: BoundAxis::WholeAxis,
@@ -1952,7 +1944,7 @@ impl<'a> Parser<'a> {
                 c2: BoundAxis::WholeAxis,
                 row_witness: AxisSpanWitness::capture(r_ax, r1, r2),
                 col_witness: AxisSpanWitness::default(),
-            }),
+            }))),
             _ => Err(ParseError::new(
                 offset,
                 "mismatched range endpoints (must be Cell:Cell, Col:Col, or Row:Row)",
@@ -1966,53 +1958,47 @@ impl<'a> Parser<'a> {
         rhs: ExprAst,
         colon_offset: usize,
     ) -> Result<ExprAst, ParseError> {
-        if let (
-            ExprAst::CellRef {
-                sheet: ref s1,
-                row: r1,
-                col: c1,
-                spill_range: false,
-            },
-            ExprAst::CellRef {
-                sheet: ref s2,
-                row: r2,
-                col: c2,
-                spill_range: false,
-            },
-        ) = (&lhs, &rhs)
-        {
-            if !self.bound_sheets_compatible(s1, s2) {
-                return Err(ParseError::new(
-                    colon_offset,
-                    "cross-sheet range endpoints must belong to the same worksheet",
-                ));
+        if let (ExprAst::CellRef(cr1), ExprAst::CellRef(cr2)) = (&lhs, &rhs) {
+            if !cr1.spill_range && !cr2.spill_range {
+                let s1 = &cr1.sheet;
+                let s2 = &cr2.sheet;
+                let r1 = &cr1.row;
+                let c1 = &cr1.col;
+                let r2 = &cr2.row;
+                let c2 = &cr2.col;
+                if !self.bound_sheets_compatible(s1, s2) {
+                    return Err(ParseError::new(
+                        colon_offset,
+                        "cross-sheet range endpoints must belong to the same worksheet",
+                    ));
+                }
+                let st = self.resolve_sheet_store(s1);
+                let r_ax = st.map(|s| &s.rows);
+                let c_ax = st.map(|s| &s.cols);
+                let row_witness = match (
+                    r1.resolve_index(r_ax, EXCEL_MAX_ROWS),
+                    r2.resolve_index(r_ax, EXCEL_MAX_ROWS),
+                ) {
+                    (Some((vr1, _)), Some((vr2, _))) => AxisSpanWitness::capture(r_ax, vr1, vr2),
+                    _ => AxisSpanWitness::default(),
+                };
+                let col_witness = match (
+                    c1.resolve_index(c_ax, EXCEL_MAX_COLS),
+                    c2.resolve_index(c_ax, EXCEL_MAX_COLS),
+                ) {
+                    (Some((vc1, _)), Some((vc2, _))) => AxisSpanWitness::capture(c_ax, vc1, vc2),
+                    _ => AxisSpanWitness::default(),
+                };
+                return Ok(ExprAst::RangeRef(Box::new(crate::ast::RangeRefNode {
+                    sheet: s1.clone(),
+                    r1: r1.clone(),
+                    c1: c1.clone(),
+                    r2: r2.clone(),
+                    c2: c2.clone(),
+                    row_witness,
+                    col_witness,
+                })));
             }
-            let st = self.resolve_sheet_store(s1);
-            let r_ax = st.map(|s| &s.rows);
-            let c_ax = st.map(|s| &s.cols);
-            let row_witness = match (
-                r1.resolve_index(r_ax, EXCEL_MAX_ROWS),
-                r2.resolve_index(r_ax, EXCEL_MAX_ROWS),
-            ) {
-                (Some((vr1, _)), Some((vr2, _))) => AxisSpanWitness::capture(r_ax, vr1, vr2),
-                _ => AxisSpanWitness::default(),
-            };
-            let col_witness = match (
-                c1.resolve_index(c_ax, EXCEL_MAX_COLS),
-                c2.resolve_index(c_ax, EXCEL_MAX_COLS),
-            ) {
-                (Some((vc1, _)), Some((vc2, _))) => AxisSpanWitness::capture(c_ax, vc1, vc2),
-                _ => AxisSpanWitness::default(),
-            };
-            return Ok(ExprAst::RangeRef {
-                sheet: s1.clone(),
-                r1: *r1,
-                c1: *c1,
-                r2: *r2,
-                c2: *c2,
-                row_witness,
-                col_witness,
-            });
         }
         Ok(ExprAst::BinaryOp {
             op: BinaryOp::Range,
@@ -2080,16 +2066,18 @@ impl<'a> Parser<'a> {
                 }
                 None => None,
             };
-            return Ok(ExprAst::StructuredRef {
-                table_name: tbl.name.clone().into_boxed_str(),
-                table_sheet: Some(sh.id),
-                table_id: Some(tbl.id),
-                item_spec,
-                col_start_name: col_start_name.map(String::into_boxed_str),
-                col_start_id,
-                col_end_name: col_end_name.map(String::into_boxed_str),
-                col_end_id,
-            });
+            return Ok(ExprAst::StructuredRef(Box::new(
+                crate::ast::StructuredRefNode {
+                    table_name: tbl.name.clone().into_boxed_str(),
+                    table_sheet: Some(sh.id),
+                    table_id: Some(tbl.id),
+                    item_spec,
+                    col_start_name: col_start_name.map(String::into_boxed_str),
+                    col_start_id,
+                    col_end_name: col_end_name.map(String::into_boxed_str),
+                    col_end_id,
+                },
+            )));
         }
 
         // Unqualified structured reference (`[@Gia]`, `[[#This Row],[Gia]]`, `[Gia]`, ...):
@@ -2133,16 +2121,18 @@ impl<'a> Parser<'a> {
         } else {
             (None, None, None)
         };
-        Ok(ExprAst::StructuredRef {
-            table_name: Box::from(""),
-            table_sheet: Some(sh.id),
-            table_id,
-            item_spec,
-            col_start_name: col_start_name.map(String::into_boxed_str),
-            col_start_id,
-            col_end_name: col_end_name.map(String::into_boxed_str),
-            col_end_id,
-        })
+        Ok(ExprAst::StructuredRef(Box::new(
+            crate::ast::StructuredRefNode {
+                table_name: Box::from(""),
+                table_sheet: Some(sh.id),
+                table_id,
+                item_spec,
+                col_start_name: col_start_name.map(String::into_boxed_str),
+                col_start_id,
+                col_end_name: col_end_name.map(String::into_boxed_str),
+                col_end_id,
+            },
+        )))
     }
 
     fn bound_sheets_compatible(&self, s1: &BoundSheet, s2: &BoundSheet) -> bool {
@@ -2379,9 +2369,9 @@ fn is_valid_param_name(raw: &str) -> bool {
 fn is_ref_expr(expr: &ExprAst) -> bool {
     matches!(
         expr,
-        ExprAst::CellRef { .. }
-            | ExprAst::RangeRef { .. }
-            | ExprAst::StructuredRef { .. }
+        ExprAst::CellRef(_)
+            | ExprAst::RangeRef(_)
+            | ExprAst::StructuredRef(_)
             | ExprAst::NameRef(_)
             | ExprAst::ExternalName { .. }
             | ExprAst::FuncCall { .. }

@@ -315,9 +315,7 @@ fn collect_variadic_complex(
     Ok((items, merged_suffix.unwrap_or(Suffix::I)))
 }
 
-// ============================================================================
 // 26 Complex Number Functions
-// ============================================================================
 
 pub(super) fn fn_complex(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if !(2..=3).contains(&args.len()) {

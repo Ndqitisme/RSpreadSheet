@@ -39,6 +39,12 @@ fn eval_single(formula: &str) -> EvalScalar {
     eval_formula(&mut wb, &mut graph, 0, 0, formula)
 }
 
+fn eval_single_zh_cn(formula: &str) -> EvalScalar {
+    let mut wb = Workbook::new();
+    let mut graph = CalcGraph::with_culture(rspreadsheet_locale::NumberCulture::ZH_CN);
+    eval_formula(&mut wb, &mut graph, 0, 0, formula)
+}
+
 fn assert_num_close(actual: &EvalScalar, expected: f64, tol: f64, ctx: &str) {
     match actual {
         EvalScalar::Number(v) => assert!(
@@ -425,45 +431,76 @@ fn text_asc_encodeurl_findb_searchb_replaceb() {
         EvalScalar::text("https%3A%2F%2Fexample.com%2Fa%20b%3Fq%3DPh%E1%BB%9F%26x%3D1~2_3-4.5")
     );
 
-    // FINDB / SEARCHB / REPLACEB on UTF-8 multibyte text ("Phở bò": 'P'=1, 'h'=1, 'ở'=3, ' '=1, 'b'=1, 'ò'=2 -> 9 bytes)
+    // FINDB / SEARCHB / REPLACEB gate DBCS 2-byte widths on DBCS locales (zh-CN),
+    // while SBCS locales (en-US, vi-VN) match Excel en-US (1 byte per char).
     assert_num_close(
         &eval_single("=FINDB(\"b\", \"Phở bò\")"),
-        7.0,
+        5.0,
         1e-12,
-        "FINDB multibyte byte offset",
+        "FINDB en-US Latin/Vietnamese offset",
     );
     assert_eq!(
         eval_single("=FINDB(\"B\", \"Phở bò\")"),
         EvalScalar::Error(CellError::Value)
     );
-    // Start inside 3-byte 'ở' (byte 4) must not panic and still finds 'b' at byte 7
+    // en-US (SBCS): "a中文b" has 4 chars -> 'b' at 4, LENB = 4
     assert_num_close(
-        &eval_single("=FINDB(\"b\", \"Phở bò\", 4)"),
-        7.0,
+        &eval_single("=FINDB(\"b\", \"a中文b\")"),
+        4.0,
         1e-12,
-        "FINDB mid-codepoint start safe",
+        "FINDB en-US SBCS CJK 1-byte offset",
+    );
+    assert_num_close(
+        &eval_single("=LENB(\"销售订单明细\")"),
+        6.0,
+        1e-12,
+        "LENB en-US SBCS",
+    );
+    assert_eq!(
+        eval_single("=REPLACEB(\"Phở bò\", 3, 1, \"o\")"),
+        EvalScalar::text("Pho bò")
+    );
+    assert_eq!(
+        eval_single("=REPLACEB(\"a中文b\", 2, 2, \"X\")"),
+        EvalScalar::text("aXb")
+    );
+
+    // zh-CN (DBCS CP936): CJK/full-width chars count as 2 bytes ("a中文b": 1+2+2+1 -> 'b' at byte 6)
+    assert_num_close(
+        &eval_single_zh_cn("=FINDB(\"b\", \"a中文b\")"),
+        6.0,
+        1e-12,
+        "FINDB zh-CN DBCS CJK 2-byte offset",
+    );
+    assert_num_close(
+        &eval_single_zh_cn("=LENB(\"销售订单明细\")"),
+        12.0,
+        1e-12,
+        "LENB zh-CN DBCS",
+    );
+    // Start inside 2-byte '中' (byte 3) must not panic and still finds 'b' at byte 6
+    assert_num_close(
+        &eval_single_zh_cn("=FINDB(\"b\", \"a中文b\", 3)"),
+        6.0,
+        1e-12,
+        "FINDB zh-CN mid-DBCS start safe",
     );
     assert_num_close(
         &eval_single("=SEARCHB(\"B?\", \"Phở bò\")"),
-        7.0,
+        5.0,
         1e-12,
-        "SEARCHB case-insensitive wildcard byte offset",
+        "SEARCHB case-insensitive wildcard offset",
     );
     assert_num_close(
-        &eval_single("=SEARCHB(\"b\", \"Phở bò\", 4)"),
-        7.0,
+        &eval_single_zh_cn("=SEARCHB(\"B\", \"a中文b\", 3)"),
+        6.0,
         1e-12,
-        "SEARCHB mid-codepoint start safe",
+        "SEARCHB zh-CN mid-DBCS start safe",
     );
-    // Replace 'ở' (bytes 3..6, 3 bytes) with 'o' -> "Pho bò"
+    // Replace '中文' (4 DBCS bytes at pos 2..6 in zh-CN) with "X" -> "aXb"
     assert_eq!(
-        eval_single("=REPLACEB(\"Phở bò\", 3, 3, \"o\")"),
-        EvalScalar::text("Pho bò")
-    );
-    // Mid-codepoint start (byte 4 inside 3-byte 'ở') advances to byte 5 (' ') and replaces 2 bytes (" b")
-    assert_eq!(
-        eval_single("=REPLACEB(\"Phở bò\", 4, 2, \"X\")"),
-        EvalScalar::text("PhởXò")
+        eval_single_zh_cn("=REPLACEB(\"a中文b\", 2, 4, \"X\")"),
+        EvalScalar::text("aXb")
     );
 }
 

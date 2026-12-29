@@ -1,9 +1,9 @@
 //! Deterministic `StableId`-anchored CRDT formula AST codec (`\x1fRSF1:...`) and
 //! `(FracKey, StableAxisId)` range projection onto materialized [`Workbook`] instances.
 //!
-//! Ensures 100% commutative CRDT convergence across concurrent formula edits + structural
-//! row/column insertions & deletions (`L1`), as well as 100% lossless formula restoration
-//! when `delete_rows` / `delete_cols` / `delete_sheet` are undone via `undo()` / `redo()` (`L2`).
+//! Ensures 100% commutative CRDT convergence across concurrent formula edits and structural
+//! row/column insertions or deletions, as well as lossless formula restoration when
+//! `delete_rows` / `delete_cols` / `delete_sheet` are undone via `undo()` / `redo()`.
 //!
 //! All traversals use explicit heap worklists (zero call-stack recursion, zero unsafe code,
 //! and zero fallible unwraps or panics).
@@ -97,66 +97,32 @@ fn detach_ast_strings_inner(wb: &Workbook, root: &ExprAst, clear_witnesses: bool
                 ExprAst::TextLiteral(s) => vals.push(ExprAst::TextLiteral(s.clone())),
                 ExprAst::OmittedArg => vals.push(ExprAst::OmittedArg),
                 ExprAst::ArrayLiteral(rows) => vals.push(ExprAst::ArrayLiteral(rows.clone())),
-                ExprAst::CellRef {
-                    sheet,
-                    row,
-                    col,
-                    spill_range,
-                } => vals.push(ExprAst::CellRef {
-                    sheet: sheet.clone(),
-                    row: *row,
-                    col: *col,
-                    spill_range: *spill_range,
-                }),
-                ExprAst::RangeRef {
-                    sheet,
-                    r1,
-                    c1,
-                    r2,
-                    c2,
-                    row_witness,
-                    col_witness,
-                } => vals.push(ExprAst::RangeRef {
-                    sheet: sheet.clone(),
-                    r1: *r1,
-                    c1: *c1,
-                    r2: *r2,
-                    c2: *c2,
-                    row_witness: if clear_witnesses {
-                        AxisSpanWitness::default()
-                    } else {
-                        row_witness.clone()
+                ExprAst::CellRef(cr) => vals.push(ExprAst::CellRef(cr.clone())),
+                ExprAst::RangeRef(rr) => vals.push(ExprAst::RangeRef(Box::new(
+                    crate::ast::RangeRefNode {
+                        sheet: rr.sheet.clone(),
+                        r1: rr.r1.clone(),
+                        c1: rr.c1.clone(),
+                        r2: rr.r2.clone(),
+                        c2: rr.c2.clone(),
+                        row_witness: if clear_witnesses {
+                            AxisSpanWitness::default()
+                        } else {
+                            rr.row_witness.clone()
+                        },
+                        col_witness: if clear_witnesses {
+                            AxisSpanWitness::default()
+                        } else {
+                            rr.col_witness.clone()
+                        },
                     },
-                    col_witness: if clear_witnesses {
-                        AxisSpanWitness::default()
-                    } else {
-                        col_witness.clone()
-                    },
-                }),
+                ))),
                 ExprAst::NameRef(s) => vals.push(ExprAst::NameRef(s.clone())),
                 ExprAst::ExternalName { sheet, name } => vals.push(ExprAst::ExternalName {
                     sheet: sheet.clone(),
                     name: name.clone(),
                 }),
-                ExprAst::StructuredRef {
-                    table_name,
-                    table_sheet,
-                    table_id,
-                    item_spec,
-                    col_start_name,
-                    col_start_id,
-                    col_end_name,
-                    col_end_id,
-                } => vals.push(ExprAst::StructuredRef {
-                    table_name: table_name.clone(),
-                    table_sheet: *table_sheet,
-                    table_id: *table_id,
-                    item_spec: *item_spec,
-                    col_start_name: col_start_name.clone(),
-                    col_start_id: *col_start_id,
-                    col_end_name: col_end_name.clone(),
-                    col_end_id: *col_end_id,
-                }),
+                ExprAst::StructuredRef(sr) => vals.push(ExprAst::StructuredRef(sr.clone())),
                 ExprAst::UnaryOp { op, expr } => {
                     tasks.push(MapTask::BuildUnary(*op));
                     tasks.push(MapTask::Visit(expr));
@@ -286,32 +252,20 @@ pub fn encode_anchored_formula(wb: &Workbook, root: &ExprAst) -> String {
                     }
                 }
             }
-            ExprAst::CellRef {
-                sheet,
-                row,
-                col,
-                spill_range,
-            } => {
+            ExprAst::CellRef(cr) => {
                 out.push('C');
-                encode_bound_sheet(&mut out, sheet);
-                encode_bound_axis(&mut out, row);
-                encode_bound_axis(&mut out, col);
-                out.push(if *spill_range { '1' } else { '0' });
+                encode_bound_sheet(&mut out, &cr.sheet);
+                encode_bound_axis(&mut out, &cr.row);
+                encode_bound_axis(&mut out, &cr.col);
+                out.push(if cr.spill_range { '1' } else { '0' });
             }
-            ExprAst::RangeRef {
-                sheet,
-                r1,
-                c1,
-                r2,
-                c2,
-                ..
-            } => {
+            ExprAst::RangeRef(rr) => {
                 out.push('R');
-                encode_bound_sheet(&mut out, sheet);
-                encode_bound_axis(&mut out, r1);
-                encode_bound_axis(&mut out, c1);
-                encode_bound_axis(&mut out, r2);
-                encode_bound_axis(&mut out, c2);
+                encode_bound_sheet(&mut out, &rr.sheet);
+                encode_bound_axis(&mut out, &rr.r1);
+                encode_bound_axis(&mut out, &rr.c1);
+                encode_bound_axis(&mut out, &rr.r2);
+                encode_bound_axis(&mut out, &rr.c2);
             }
             ExprAst::NameRef(name) => push_len_prefixed_str(&mut out, 'M', name),
             ExprAst::ExternalName { sheet, name } => {
@@ -321,18 +275,9 @@ pub fn encode_anchored_formula(wb: &Workbook, root: &ExprAst) -> String {
                 out.push(':');
                 out.push_str(name);
             }
-            ExprAst::StructuredRef {
-                table_name,
-                table_sheet,
-                table_id,
-                item_spec,
-                col_start_name,
-                col_start_id,
-                col_end_name,
-                col_end_id,
-            } => {
-                push_len_prefixed_str(&mut out, 'T', table_name);
-                match table_sheet {
+            ExprAst::StructuredRef(sr) => {
+                push_len_prefixed_str(&mut out, 'T', &sr.table_name);
+                match sr.table_sheet {
                     Some(sid) => {
                         out.push('1');
                         push_hex_u64(&mut out, sid.0 as u64);
@@ -340,17 +285,17 @@ pub fn encode_anchored_formula(wb: &Workbook, root: &ExprAst) -> String {
                     }
                     None => out.push('0'),
                 }
-                match table_id {
+                match sr.table_id {
                     Some(tid) => {
                         out.push('1');
-                        push_hex_u64(&mut out, *tid as u64);
+                        push_hex_u64(&mut out, tid as u64);
                         out.push(';');
                     }
                     None => out.push('0'),
                 }
-                push_hex_u64(&mut out, item_spec.0 as u64);
+                push_hex_u64(&mut out, sr.item_spec.0 as u64);
                 out.push(';');
-                match col_start_name.as_deref() {
+                match sr.col_start_name.as_deref() {
                     Some(s) => {
                         out.push('1');
                         push_dec_usize(&mut out, s.len());
@@ -359,7 +304,7 @@ pub fn encode_anchored_formula(wb: &Workbook, root: &ExprAst) -> String {
                     }
                     None => out.push('0'),
                 }
-                match col_start_id {
+                match sr.col_start_id {
                     Some(cid) => {
                         out.push('1');
                         push_hex_u64(&mut out, cid.raw());
@@ -367,7 +312,7 @@ pub fn encode_anchored_formula(wb: &Workbook, root: &ExprAst) -> String {
                     }
                     None => out.push('0'),
                 }
-                match col_end_name.as_deref() {
+                match sr.col_end_name.as_deref() {
                     Some(s) => {
                         out.push('1');
                         push_dec_usize(&mut out, s.len());
@@ -376,7 +321,7 @@ pub fn encode_anchored_formula(wb: &Workbook, root: &ExprAst) -> String {
                     }
                     None => out.push('0'),
                 }
-                match col_end_id {
+                match sr.col_end_id {
                     Some(cid) => {
                         out.push('1');
                         push_hex_u64(&mut out, cid.raw());
@@ -457,36 +402,28 @@ fn encode_bound_axis<Id: StableAxisId>(out: &mut String, axis: &BoundAxis<Id>) {
             push_hex_u64(out, id.raw());
             out.push(';');
         }
-        BoundAxis::PendingTail {
-            visual_idx,
-            anchor_before,
-            base_p0_seq,
-            base_epoch,
-            base_live_p0,
-            base_other_dead,
-            absolute,
-        } => {
+        BoundAxis::PendingTail(pt) => {
             out.push('p');
-            out.push(if *absolute { '1' } else { '0' });
-            push_hex_u64(out, *visual_idx as u64);
+            out.push(if pt.absolute { '1' } else { '0' });
+            push_hex_u64(out, pt.visual_idx as u64);
             out.push(';');
-            match anchor_before {
+            match pt.anchor_before {
                 Some((aid, aidx)) => {
                     out.push('1');
                     push_hex_u64(out, aid.raw());
                     out.push(';');
-                    push_hex_u64(out, *aidx as u64);
+                    push_hex_u64(out, aidx as u64);
                     out.push(';');
                 }
                 None => out.push('0'),
             }
-            push_hex_u64(out, *base_p0_seq);
+            push_hex_u64(out, pt.base_p0_seq);
             out.push(';');
-            push_hex_u64(out, *base_epoch);
+            push_hex_u64(out, pt.base_epoch);
             out.push(';');
-            push_hex_u64(out, *base_live_p0 as u64);
+            push_hex_u64(out, pt.base_live_p0 as u64);
             out.push(';');
-            push_hex_u64(out, *base_other_dead as u64);
+            push_hex_u64(out, pt.base_other_dead as u64);
             out.push(';');
         }
         BoundAxis::WholeAxis => out.push('w'),
@@ -719,7 +656,7 @@ impl<'a> Decoder<'a> {
                 let base_epoch = self.read_hex_u64_until(b';')?;
                 let base_live_p0 = u32::try_from(self.read_hex_u64_until(b';')?).ok()?;
                 let base_other_dead = u32::try_from(self.read_hex_u64_until(b';')?).ok()?;
-                Some(BoundAxis::PendingTail {
+                Some(BoundAxis::pending_tail(
                     visual_idx,
                     anchor_before,
                     base_p0_seq,
@@ -727,7 +664,7 @@ impl<'a> Decoder<'a> {
                     base_live_p0,
                     base_other_dead,
                     absolute,
-                })
+                ))
             }
             b'w' => Some(BoundAxis::WholeAxis),
             b'd' => Some(BoundAxis::Deleted),
@@ -834,12 +771,12 @@ pub fn decode_anchored_formula(encoded: &str) -> Option<ExprAst> {
                         let row = dec.read_bound_axis::<RowId>()?;
                         let col = dec.read_bound_axis::<ColId>()?;
                         let spill_range = dec.read_bool_flag()?;
-                        vals.push(ExprAst::CellRef {
+                        vals.push(ExprAst::CellRef(Box::new(crate::ast::CellRefNode {
                             sheet,
                             row,
                             col,
                             spill_range,
-                        });
+                        })));
                     }
                     b'R' => {
                         let sheet = dec.read_bound_sheet(&mut remaining_str_bytes)?;
@@ -847,7 +784,7 @@ pub fn decode_anchored_formula(encoded: &str) -> Option<ExprAst> {
                         let c1 = dec.read_bound_axis::<ColId>()?;
                         let r2 = dec.read_bound_axis::<RowId>()?;
                         let c2 = dec.read_bound_axis::<ColId>()?;
-                        vals.push(ExprAst::RangeRef {
+                        vals.push(ExprAst::RangeRef(Box::new(crate::ast::RangeRefNode {
                             sheet,
                             r1,
                             c1,
@@ -855,7 +792,7 @@ pub fn decode_anchored_formula(encoded: &str) -> Option<ExprAst> {
                             c2,
                             row_witness: AxisSpanWitness::default(),
                             col_witness: AxisSpanWitness::default(),
-                        });
+                        })));
                     }
                     b'M' => {
                         let name = dec.read_len_prefixed_str()?;
@@ -912,16 +849,18 @@ pub fn decode_anchored_formula(encoded: &str) -> Option<ExprAst> {
                         } else {
                             None
                         };
-                        vals.push(ExprAst::StructuredRef {
-                            table_name: table_name.into(),
-                            table_sheet,
-                            table_id,
-                            item_spec,
-                            col_start_name,
-                            col_start_id,
-                            col_end_name,
-                            col_end_id,
-                        });
+                        vals.push(ExprAst::StructuredRef(Box::new(
+                            crate::ast::StructuredRefNode {
+                                table_name: table_name.into(),
+                                table_sheet,
+                                table_id,
+                                item_spec,
+                                col_start_name,
+                                col_start_id,
+                                col_end_name,
+                                col_end_id,
+                            },
+                        )));
                     }
                     b'U' => {
                         let op = decode_unary_op(dec.next_byte()?)?;
@@ -1066,10 +1005,8 @@ pub fn collect_pending_tail_grid_expansion(
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         match node {
-            ExprAst::CellRef {
-                sheet, row, col, ..
-            } => {
-                let Some(sid) = resolve_target_sheet_id(wb, owner_sheet, sheet) else {
+            ExprAst::CellRef(cr) => {
+                let Some(sid) = resolve_target_sheet_id(wb, owner_sheet, &cr.sheet) else {
                     continue;
                 };
                 let Some(st) = wb.sheet(sid) else {
@@ -1077,15 +1014,15 @@ pub fn collect_pending_tail_grid_expansion(
                 };
                 let mut need_r = 0u32;
                 let mut need_c = 0u32;
-                if matches!(row, BoundAxis::PendingTail { .. }) {
-                    if let Some((vr, _)) = row.resolve_index(Some(&st.rows), EXCEL_MAX_ROWS) {
+                if matches!(cr.row, BoundAxis::PendingTail(_)) {
+                    if let Some((vr, _)) = cr.row.resolve_index(Some(&st.rows), EXCEL_MAX_ROWS) {
                         if vr < MAX_EAGER_FORMULA_TAIL_ROWS && vr + 1 > st.rows.len() {
                             need_r = vr + 1;
                         }
                     }
                 }
-                if matches!(col, BoundAxis::PendingTail { .. }) {
-                    if let Some((vc, _)) = col.resolve_index(Some(&st.cols), EXCEL_MAX_COLS) {
+                if matches!(cr.col, BoundAxis::PendingTail(_)) {
+                    if let Some((vc, _)) = cr.col.resolve_index(Some(&st.cols), EXCEL_MAX_COLS) {
                         if vc < MAX_EAGER_FORMULA_TAIL_COLS && vc + 1 > st.cols.len() {
                             need_c = vc + 1;
                         }
@@ -1093,15 +1030,8 @@ pub fn collect_pending_tail_grid_expansion(
                 }
                 record(sid, need_r, need_c);
             }
-            ExprAst::RangeRef {
-                sheet,
-                r1,
-                c1,
-                r2,
-                c2,
-                ..
-            } => {
-                let Some(sid) = resolve_target_sheet_id(wb, owner_sheet, sheet) else {
+            ExprAst::RangeRef(rr) => {
+                let Some(sid) = resolve_target_sheet_id(wb, owner_sheet, &rr.sheet) else {
                     continue;
                 };
                 let Some(st) = wb.sheet(sid) else {
@@ -1109,8 +1039,8 @@ pub fn collect_pending_tail_grid_expansion(
                 };
                 let mut need_r = 0u32;
                 let mut need_c = 0u32;
-                for r in [r1, r2] {
-                    if matches!(r, BoundAxis::PendingTail { .. }) {
+                for r in [&rr.r1, &rr.r2] {
+                    if matches!(r, BoundAxis::PendingTail(_)) {
                         if let Some((vr, _)) = r.resolve_index(Some(&st.rows), EXCEL_MAX_ROWS) {
                             if vr < MAX_EAGER_FORMULA_TAIL_ROWS && vr + 1 > st.rows.len() {
                                 need_r = need_r.max(vr + 1);
@@ -1118,8 +1048,8 @@ pub fn collect_pending_tail_grid_expansion(
                         }
                     }
                 }
-                for c in [c1, c2] {
-                    if matches!(c, BoundAxis::PendingTail { .. }) {
+                for c in [&rr.c1, &rr.c2] {
+                    if matches!(c, BoundAxis::PendingTail(_)) {
                         if let Some((vc, _)) = c.resolve_index(Some(&st.cols), EXCEL_MAX_COLS) {
                             if vc < MAX_EAGER_FORMULA_TAIL_COLS && vc + 1 > st.cols.len() {
                                 need_c = need_c.max(vc + 1);
@@ -1164,30 +1094,27 @@ fn try_upgrade_axis_with_reg<Id: StableAxisId>(
     is_registered: impl Fn(Id) -> bool,
 ) -> bool {
     if just_attached_named_sheet {
-        if let BoundAxis::PendingTail {
-            visual_idx,
-            anchor_before: None,
-            base_p0_seq: 0,
-            absolute,
-            ..
-        } = *bound
-        {
-            if let Some(id) = axis.id_at(visual_idx) {
-                if is_registered(id) {
-                    *bound = BoundAxis::Live { id, absolute };
+        if let BoundAxis::PendingTail(pt) = bound {
+            if pt.anchor_before.is_none() && pt.base_p0_seq == 0 {
+                let visual_idx = pt.visual_idx;
+                let absolute = pt.absolute;
+                if let Some(id) = axis.id_at(visual_idx) {
+                    if is_registered(id) {
+                        *bound = BoundAxis::Live { id, absolute };
+                        return true;
+                    }
+                }
+                let rebound = BoundAxis::bind_on_axis(Some(axis), visual_idx, absolute, max_limit);
+                if *bound != rebound {
+                    *bound = rebound;
                     return true;
                 }
+                return false;
             }
-            let rebound = BoundAxis::bind_on_axis(Some(axis), visual_idx, absolute, max_limit);
-            if *bound != rebound {
-                *bound = rebound;
-                return true;
-            }
-            return false;
         }
     }
 
-    if matches!(bound, BoundAxis::PendingTail { .. }) {
+    if matches!(bound, BoundAxis::PendingTail(_)) {
         if let Some((v_idx, absolute)) = bound.resolve_index(Some(axis), max_limit) {
             if let Some(id) = axis.id_at(v_idx) {
                 if is_registered(id) {
@@ -1215,21 +1142,19 @@ pub fn upgrade_anchored_ast_pending_tails(
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         match node {
-            ExprAst::CellRef {
-                sheet, row, col, ..
-            } => {
+            ExprAst::CellRef(cr) => {
                 let mut attached_named = false;
-                if let BoundSheet::Named(ref name) = sheet {
+                if let BoundSheet::Named(ref name) = cr.sheet {
                     if let Some(sid) = wb.sheet_id_by_name(name) {
-                        *sheet = BoundSheet::Local(sid);
+                        cr.sheet = BoundSheet::Local(sid);
                         attached_named = true;
                         changed = true;
                     }
                 }
-                if let Some(sid) = resolve_target_sheet_id(wb, owner_sheet, sheet) {
+                if let Some(sid) = resolve_target_sheet_id(wb, owner_sheet, &cr.sheet) {
                     if let Some(st) = wb.sheet(sid) {
                         if try_upgrade_axis_with_reg(
-                            row,
+                            &mut cr.row,
                             &st.rows,
                             EXCEL_MAX_ROWS,
                             attached_named,
@@ -1248,7 +1173,7 @@ pub fn upgrade_anchored_ast_pending_tails(
                             changed = true;
                         }
                         if try_upgrade_axis_with_reg(
-                            col,
+                            &mut cr.col,
                             &st.cols,
                             EXCEL_MAX_COLS,
                             attached_named,
@@ -1269,25 +1194,18 @@ pub fn upgrade_anchored_ast_pending_tails(
                     }
                 }
             }
-            ExprAst::RangeRef {
-                sheet,
-                r1,
-                c1,
-                r2,
-                c2,
-                ..
-            } => {
+            ExprAst::RangeRef(rr) => {
                 let mut attached_named = false;
-                if let BoundSheet::Named(ref name) = sheet {
+                if let BoundSheet::Named(ref name) = rr.sheet {
                     if let Some(sid) = wb.sheet_id_by_name(name) {
-                        *sheet = BoundSheet::Local(sid);
+                        rr.sheet = BoundSheet::Local(sid);
                         attached_named = true;
                         changed = true;
                     }
                 }
-                if let Some(sid) = resolve_target_sheet_id(wb, owner_sheet, sheet) {
+                if let Some(sid) = resolve_target_sheet_id(wb, owner_sheet, &rr.sheet) {
                     if let Some(st) = wb.sheet(sid) {
-                        for r in [r1, r2] {
+                        for r in [&mut rr.r1, &mut rr.r2] {
                             if try_upgrade_axis_with_reg(
                                 r,
                                 &st.rows,
@@ -1309,7 +1227,7 @@ pub fn upgrade_anchored_ast_pending_tails(
                                 changed = true;
                             }
                         }
-                        for c in [c1, c2] {
+                        for c in [&mut rr.c1, &mut rr.c2] {
                             if try_upgrade_axis_with_reg(
                                 c,
                                 &st.cols,
@@ -1384,12 +1302,10 @@ pub fn find_unregistered_live_axes(
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         match node {
-            ExprAst::CellRef {
-                sheet, row, col, ..
-            } => {
-                if let Some(sid) = resolve_target_sheet_id(wb, owner_sheet, sheet) {
+            ExprAst::CellRef(cr) => {
+                if let Some(sid) = resolve_target_sheet_id(wb, owner_sheet, &cr.sheet) {
                     if let Some(st) = wb.sheet(sid) {
-                        let miss_r = match row {
+                        let miss_r = match &cr.row {
                             BoundAxis::Live { id, .. }
                                 if st.rows.contains(*id)
                                     && collab.row_frackey(sid, *id).is_none() =>
@@ -1398,7 +1314,7 @@ pub fn find_unregistered_live_axes(
                             }
                             _ => None,
                         };
-                        let miss_c = match col {
+                        let miss_c = match &cr.col {
                             BoundAxis::Live { id, .. }
                                 if st.cols.contains(*id)
                                     && collab.col_frackey(sid, *id).is_none() =>
@@ -1411,24 +1327,17 @@ pub fn find_unregistered_live_axes(
                     }
                 }
             }
-            ExprAst::RangeRef {
-                sheet,
-                r1,
-                c1,
-                r2,
-                c2,
-                ..
-            } => {
-                if let Some(sid) = resolve_target_sheet_id(wb, owner_sheet, sheet) {
+            ExprAst::RangeRef(rr) => {
+                if let Some(sid) = resolve_target_sheet_id(wb, owner_sheet, &rr.sheet) {
                     if let Some(st) = wb.sheet(sid) {
-                        for r in [r1, r2] {
+                        for r in [&rr.r1, &rr.r2] {
                             if let BoundAxis::Live { id, .. } = r {
                                 if st.rows.contains(*id) && collab.row_frackey(sid, *id).is_none() {
                                     record(sid, Some(*id), None);
                                 }
                             }
                         }
-                        for c in [c1, c2] {
+                        for c in [&rr.c1, &rr.c2] {
                             if let BoundAxis::Live { id, .. } = c {
                                 if st.cols.contains(*id) && collab.col_frackey(sid, *id).is_none() {
                                     record(sid, None, Some(*id));
@@ -1588,15 +1497,15 @@ fn pin_projected_axis_at<Id: StableAxisId>(
         let last_idx = axis.len() - 1;
         axis.id_at(last_idx).map(|id| (id, last_idx))
     };
-    BoundAxis::PendingTail {
+    BoundAxis::pending_tail(
         visual_idx,
         anchor_before,
-        base_p0_seq: u64::MAX,
-        base_epoch: axis.layout_epoch(),
-        base_live_p0: 0,
-        base_other_dead: 0,
+        u64::MAX,
+        axis.layout_epoch(),
+        0,
+        0,
         absolute,
-    }
+    )
 }
 
 #[cfg(feature = "collab")]
@@ -1746,13 +1655,13 @@ fn shrink_dead_row_range_via_collab(
     let prefix = slice.get(..reg_live_len)?;
     let sheet_crdt = snap.and_then(|s| s.sheets.get(&sheet_id));
 
-    match (*r1, *r2) {
+    match (r1, r2) {
         (
-            BoundAxis::Live {
+            &BoundAxis::Live {
                 id: id1,
                 absolute: abs1,
             },
-            BoundAxis::Live {
+            &BoundAxis::Live {
                 id: id2,
                 absolute: abs2,
             },
@@ -1822,7 +1731,7 @@ fn shrink_dead_row_range_via_collab(
             }
         }
         (
-            BoundAxis::Live {
+            &BoundAxis::Live {
                 id: dead_id,
                 absolute: dead_abs,
             },
@@ -1830,7 +1739,7 @@ fn shrink_dead_row_range_via_collab(
         )
         | (
             other,
-            BoundAxis::Live {
+            &BoundAxis::Live {
                 id: dead_id,
                 absolute: dead_abs,
             },
@@ -1887,13 +1796,13 @@ fn shrink_dead_col_range_via_collab(
     let prefix = slice.get(..reg_live_len)?;
     let sheet_crdt = snap.and_then(|s| s.sheets.get(&sheet_id));
 
-    match (*c1, *c2) {
+    match (c1, c2) {
         (
-            BoundAxis::Live {
+            &BoundAxis::Live {
                 id: id1,
                 absolute: abs1,
             },
-            BoundAxis::Live {
+            &BoundAxis::Live {
                 id: id2,
                 absolute: abs2,
             },
@@ -1963,7 +1872,7 @@ fn shrink_dead_col_range_via_collab(
             }
         }
         (
-            BoundAxis::Live {
+            &BoundAxis::Live {
                 id: dead_id,
                 absolute: dead_abs,
             },
@@ -1971,7 +1880,7 @@ fn shrink_dead_col_range_via_collab(
         )
         | (
             other,
-            BoundAxis::Live {
+            &BoundAxis::Live {
                 id: dead_id,
                 absolute: dead_abs,
             },
@@ -2100,16 +2009,16 @@ impl<'a> CollabProjectionCtx<'a> {
         is_named_sheet: bool,
         bound: BoundAxis<RowId>,
     ) -> BoundAxis<RowId> {
-        let BoundAxis::PendingTail {
+        let BoundAxis::PendingTail(pt) = bound else {
+            return bound;
+        };
+        let crate::ast::PendingTailAxis {
             visual_idx,
             anchor_before,
             base_p0_seq,
             absolute,
             ..
-        } = bound
-        else {
-            return bound;
-        };
+        } = *pt;
 
         let target_p0_seq = if is_named_sheet && anchor_before.is_none() && base_p0_seq == 0 {
             let init_map = self.ensure_named_initial_axes(rep);
@@ -2158,16 +2067,16 @@ impl<'a> CollabProjectionCtx<'a> {
         is_named_sheet: bool,
         bound: BoundAxis<ColId>,
     ) -> BoundAxis<ColId> {
-        let BoundAxis::PendingTail {
+        let BoundAxis::PendingTail(pt) = bound else {
+            return bound;
+        };
+        let crate::ast::PendingTailAxis {
             visual_idx,
             anchor_before,
             base_p0_seq,
             absolute,
             ..
-        } = bound
-        else {
-            return bound;
-        };
+        } = *pt;
 
         let target_p0_seq = if is_named_sheet && anchor_before.is_none() && base_p0_seq == 0 {
             let init_map = self.ensure_named_initial_axes(rep);
@@ -2227,49 +2136,37 @@ impl<'a> CollabProjectionCtx<'a> {
                     ExprAst::TextLiteral(s) => vals.push(ExprAst::TextLiteral(s.clone())),
                     ExprAst::OmittedArg => vals.push(ExprAst::OmittedArg),
                     ExprAst::ArrayLiteral(rows) => vals.push(ExprAst::ArrayLiteral(rows.clone())),
-                    ExprAst::CellRef {
-                        sheet,
-                        row,
-                        col,
-                        spill_range,
-                    } => {
-                        let mut proj_row = *row;
-                        let mut proj_col = *col;
+                    ExprAst::CellRef(cr) => {
+                        let mut proj_row = cr.row.clone();
+                        let mut proj_col = cr.col.clone();
                         if let (Some(rep), Some(target_sid)) =
-                            (collab, resolve_target_sheet_id(wb, owner_sheet, sheet))
+                            (collab, resolve_target_sheet_id(wb, owner_sheet, &cr.sheet))
                         {
                             if let Some(st) = wb.sheet(target_sid) {
-                                let is_named = matches!(sheet, BoundSheet::Named(_));
+                                let is_named = matches!(cr.sheet, BoundSheet::Named(_));
                                 proj_row =
                                     self.project_row_axis(rep, st, target_sid, is_named, proj_row);
                                 proj_col =
                                     self.project_col_axis(rep, st, target_sid, is_named, proj_col);
                             }
                         }
-                        vals.push(ExprAst::CellRef {
-                            sheet: sheet.clone(),
+                        vals.push(ExprAst::CellRef(Box::new(crate::ast::CellRefNode {
+                            sheet: cr.sheet.clone(),
                             row: proj_row,
                             col: proj_col,
-                            spill_range: *spill_range,
-                        });
+                            spill_range: cr.spill_range,
+                        })));
                     }
-                    ExprAst::RangeRef {
-                        sheet,
-                        r1,
-                        c1,
-                        r2,
-                        c2,
-                        ..
-                    } => {
-                        let mut pr1 = *r1;
-                        let mut pr2 = *r2;
-                        let mut pc1 = *c1;
-                        let mut pc2 = *c2;
+                    ExprAst::RangeRef(rr) => {
+                        let mut pr1 = rr.r1.clone();
+                        let mut pr2 = rr.r2.clone();
+                        let mut pc1 = rr.c1.clone();
+                        let mut pc2 = rr.c2.clone();
                         if let (Some(rep), Some(target_sid)) =
-                            (collab, resolve_target_sheet_id(wb, owner_sheet, sheet))
+                            (collab, resolve_target_sheet_id(wb, owner_sheet, &rr.sheet))
                         {
                             if let Some(st) = wb.sheet(target_sid) {
-                                let is_named = matches!(sheet, BoundSheet::Named(_));
+                                let is_named = matches!(rr.sheet, BoundSheet::Named(_));
                                 pr1 = self.project_row_axis(rep, st, target_sid, is_named, pr1);
                                 pr2 = self.project_row_axis(rep, st, target_sid, is_named, pr2);
                                 pc1 = self.project_col_axis(rep, st, target_sid, is_named, pc1);
@@ -2325,40 +2222,22 @@ impl<'a> CollabProjectionCtx<'a> {
                                 }
                             }
                         }
-                        vals.push(ExprAst::RangeRef {
-                            sheet: sheet.clone(),
+                        vals.push(ExprAst::RangeRef(Box::new(crate::ast::RangeRefNode {
+                            sheet: rr.sheet.clone(),
                             r1: pr1,
                             c1: pc1,
                             r2: pr2,
                             c2: pc2,
                             row_witness: AxisSpanWitness::default(),
                             col_witness: AxisSpanWitness::default(),
-                        });
+                        })));
                     }
                     ExprAst::NameRef(s) => vals.push(ExprAst::NameRef(s.clone())),
                     ExprAst::ExternalName { sheet, name } => vals.push(ExprAst::ExternalName {
                         sheet: sheet.clone(),
                         name: name.clone(),
                     }),
-                    ExprAst::StructuredRef {
-                        table_name,
-                        table_sheet,
-                        table_id,
-                        item_spec,
-                        col_start_name,
-                        col_start_id,
-                        col_end_name,
-                        col_end_id,
-                    } => vals.push(ExprAst::StructuredRef {
-                        table_name: table_name.clone(),
-                        table_sheet: *table_sheet,
-                        table_id: *table_id,
-                        item_spec: *item_spec,
-                        col_start_name: col_start_name.clone(),
-                        col_start_id: *col_start_id,
-                        col_end_name: col_end_name.clone(),
-                        col_end_id: *col_end_id,
-                    }),
+                    ExprAst::StructuredRef(sr) => vals.push(ExprAst::StructuredRef(sr.clone())),
                     ExprAst::UnaryOp { op, expr } => {
                         tasks.push(MapTask::BuildUnary(*op));
                         tasks.push(MapTask::Visit(expr));
@@ -2461,60 +2340,14 @@ pub fn project_anchored_ast(
                     ExprAst::TextLiteral(s) => vals.push(ExprAst::TextLiteral(s.clone())),
                     ExprAst::OmittedArg => vals.push(ExprAst::OmittedArg),
                     ExprAst::ArrayLiteral(rows) => vals.push(ExprAst::ArrayLiteral(rows.clone())),
-                    ExprAst::CellRef {
-                        sheet,
-                        row,
-                        col,
-                        spill_range,
-                    } => vals.push(ExprAst::CellRef {
-                        sheet: sheet.clone(),
-                        row: *row,
-                        col: *col,
-                        spill_range: *spill_range,
-                    }),
-                    ExprAst::RangeRef {
-                        sheet,
-                        r1,
-                        c1,
-                        r2,
-                        c2,
-                        row_witness,
-                        col_witness,
-                    } => {
-                        vals.push(ExprAst::RangeRef {
-                            sheet: sheet.clone(),
-                            r1: *r1,
-                            c1: *c1,
-                            r2: *r2,
-                            c2: *c2,
-                            row_witness: row_witness.clone(),
-                            col_witness: col_witness.clone(),
-                        });
-                    }
+                    ExprAst::CellRef(cr) => vals.push(ExprAst::CellRef(cr.clone())),
+                    ExprAst::RangeRef(rr) => vals.push(ExprAst::RangeRef(rr.clone())),
                     ExprAst::NameRef(s) => vals.push(ExprAst::NameRef(s.clone())),
                     ExprAst::ExternalName { sheet, name } => vals.push(ExprAst::ExternalName {
                         sheet: sheet.clone(),
                         name: name.clone(),
                     }),
-                    ExprAst::StructuredRef {
-                        table_name,
-                        table_sheet,
-                        table_id,
-                        item_spec,
-                        col_start_name,
-                        col_start_id,
-                        col_end_name,
-                        col_end_id,
-                    } => vals.push(ExprAst::StructuredRef {
-                        table_name: table_name.clone(),
-                        table_sheet: *table_sheet,
-                        table_id: *table_id,
-                        item_spec: *item_spec,
-                        col_start_name: col_start_name.clone(),
-                        col_start_id: *col_start_id,
-                        col_end_name: col_end_name.clone(),
-                        col_end_id: *col_end_id,
-                    }),
+                    ExprAst::StructuredRef(sr) => vals.push(ExprAst::StructuredRef(sr.clone())),
                     ExprAst::UnaryOp { op, expr } => {
                         tasks.push(MapTask::BuildUnary(*op));
                         tasks.push(MapTask::Visit(expr));
@@ -2612,8 +2445,8 @@ fn ast_is_dynamic_array(root: &ExprAst) -> bool {
                 stack.push(rhs);
                 stack.push(lhs);
             }
-            ExprAst::CellRef { spill_range, .. } => {
-                if *spill_range {
+            ExprAst::CellRef(cr) => {
+                if cr.spill_range {
                     return true;
                 }
             }

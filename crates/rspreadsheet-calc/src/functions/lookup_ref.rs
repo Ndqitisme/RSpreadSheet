@@ -255,41 +255,109 @@ pub(crate) fn search_vector_1d(
         // Non-text needle with match_mode=2 falls back to exact match
     }
 
-    // Binary search (`search_mode == 2` ascending, `search_mode == -2` descending)
+    // Binary search (`search_mode == 2` ascending, `search_mode == -2` descending).
+    // Trims trailing empty slots (`filled_len`) and probes past interior blanks/errors/type-mismatches
+    // inside `[lo, hi)` without falling back to `O(N)` linear scan; resolves exact first (`2`) or
+    // last (`-2`) index when duplicate keys exist.
     if matches!(search_mode, 2 | -2) {
         let ascending = search_mode == 2;
+        let filled_len = vec.iter().rposition(|x| !x.is_empty()).map_or(0, |p| p + 1);
+        let slice = &vec[..filled_len];
         let mut lo = 0usize;
-        let mut hi = vec.len();
+        let mut hi = slice.len();
+        let mut exact_hit: Option<usize> = None;
         let mut floor_candidate: Option<usize> = None; // largest <= needle
-        let mut ceil_candidate: Option<usize> = None;  // smallest >= needle
+        let mut ceil_candidate: Option<usize> = None; // smallest >= needle
+
+        let is_comparable = |item: &EvalScalar| -> bool {
+            item.as_error().is_none() && !item.is_empty() && same_comparable_category(needle, item)
+        };
 
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let item = &vec[mid];
-            if item.as_error().is_some() || item.is_empty() || !same_comparable_category(needle, item) {
-                // Fallback to linear scan over valid items if array has mixed types/blanks/errors
-                return linear_search_1d(needle, vec, match_mode, if ascending { 1 } else { -1 });
-            }
-            let ord = excel_scalar_cmp(item, needle).unwrap_or(Ordering::Greater);
+            let valid_opt = if is_comparable(&slice[mid]) {
+                Some(mid)
+            } else {
+                // Probe outward inside `[lo, hi)` for the nearest comparable element.
+                let mut l = mid;
+                let mut r = mid + 1;
+                let mut found = None;
+                while l > lo || r < hi {
+                    if l > lo {
+                        l -= 1;
+                        if is_comparable(&slice[l]) {
+                            found = Some(l);
+                            break;
+                        }
+                    }
+                    if r < hi {
+                        if is_comparable(&slice[r]) {
+                            found = Some(r);
+                            break;
+                        }
+                        r += 1;
+                    }
+                }
+                found
+            };
+            let Some(pos) = valid_opt else {
+                break;
+            };
+            let ord = excel_scalar_cmp(&slice[pos], needle).unwrap_or(Ordering::Greater);
             match ord {
-                Ordering::Equal => return Ok(Some(mid)),
-                Ordering::Less => {
-                    floor_candidate = Some(mid);
+                Ordering::Equal => {
+                    exact_hit = Some(pos);
+                    // Narrow toward first duplicate (`ascending`) or last duplicate (`descending`).
                     if ascending {
-                        lo = mid + 1;
+                        hi = pos;
                     } else {
-                        hi = mid;
+                        lo = pos + 1;
+                    }
+                }
+                Ordering::Less => {
+                    floor_candidate = match floor_candidate {
+                        None => Some(pos),
+                        Some(prev) => {
+                            if excel_scalar_cmp(&slice[pos], &slice[prev]) == Ok(Ordering::Greater)
+                                || (excel_scalar_cmp(&slice[pos], &slice[prev]) == Ok(Ordering::Equal)
+                                    && ((ascending && pos < prev) || (!ascending && pos > prev)))
+                            {
+                                Some(pos)
+                            } else {
+                                Some(prev)
+                            }
+                        }
+                    };
+                    if ascending {
+                        lo = pos.max(mid) + 1;
+                    } else {
+                        hi = pos.min(mid);
                     }
                 }
                 Ordering::Greater => {
-                    ceil_candidate = Some(mid);
+                    ceil_candidate = match ceil_candidate {
+                        None => Some(pos),
+                        Some(prev) => {
+                            if excel_scalar_cmp(&slice[pos], &slice[prev]) == Ok(Ordering::Less)
+                                || (excel_scalar_cmp(&slice[pos], &slice[prev]) == Ok(Ordering::Equal)
+                                    && ((ascending && pos < prev) || (!ascending && pos > prev)))
+                            {
+                                Some(pos)
+                            } else {
+                                Some(prev)
+                            }
+                        }
+                    };
                     if ascending {
-                        hi = mid;
+                        hi = pos.min(mid);
                     } else {
-                        lo = mid + 1;
+                        lo = pos.max(mid) + 1;
                     }
                 }
             }
+        }
+        if let Some(hit) = exact_hit {
+            return Ok(Some(hit));
         }
         return Ok(match match_mode {
             0 | 2 => None,
@@ -1127,10 +1195,17 @@ fn fn_match(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
                 },
             };
             let mut lazy_vec: Option<Vec<EvalScalar>> = None;
-            let mut eval_one = |sess: &mut EvalSession<'_>, needle: &EvalScalar| -> EvalScalar {
-                if let Some(e) = needle.as_error() {
+            let mut eval_one = |sess: &mut EvalSession<'_>, raw_needle: &EvalScalar| -> EvalScalar {
+                if let Some(e) = raw_needle.as_error() {
                     return EvalScalar::Error(e);
                 }
+                // Classic MATCH coerces Empty lookup_value -> 0.0 (unlike XMATCH/XLOOKUP).
+                let coerced_zero = EvalScalar::Number(0.0);
+                let needle = if raw_needle.is_empty() {
+                    &coerced_zero
+                } else {
+                    raw_needle
+                };
                 if match_type == 0 {
                     let mode = if has_wildcard_chars(needle) { 2 } else { 0 };
                     match search_1d_area(
@@ -1208,10 +1283,16 @@ fn fn_match(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     };
 
     let culture = *session.culture;
-    session.lift_unary(&args[0], |needle| {
-        if let Some(e) = needle.as_error() {
+    session.lift_unary(&args[0], |raw_needle| {
+        if let Some(e) = raw_needle.as_error() {
             return EvalScalar::Error(e);
         }
+        let coerced_zero = EvalScalar::Number(0.0);
+        let needle = if raw_needle.is_empty() {
+            &coerced_zero
+        } else {
+            raw_needle
+        };
         if match_type == 0 {
             // Classic `MATCH(..., 0)` supports `*` / `?` wildcards automatically on text needles!
             let mode = if has_wildcard_chars(needle) { 2 } else { 0 };
@@ -1237,82 +1318,88 @@ fn fn_match(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
 }
 
 fn classic_approx_match(needle: &EvalScalar, vec: &[EvalScalar], ascending: bool) -> Option<usize> {
-    if vec.is_empty() {
+    // Trim trailing blanks first (`filled_len`) so full-column ranges (`A:A`, `A:B`) skip empty tails.
+    let filled_len = vec.iter().rposition(|x| !x.is_empty()).map_or(0, |p| p + 1);
+    let slice = &vec[..filled_len];
+    if slice.is_empty() {
         return None;
     }
-    // `O(log N)` upper-bound binary search for sorted homogeneous vectors (returns the rightmost
-    // index satisfying `<= needle` for ascending / `>= needle` for descending, matching Excel ties).
-    // Falls back seamlessly to linear scan if mixed types, blanks, or errors are encountered.
-    if vec.len() >= 16 {
-        let first = &vec[0];
-        let last = &vec[vec.len() - 1];
-        if !first.is_empty()
-            && first.as_error().is_none()
-            && same_comparable_category(needle, first)
-            && !last.is_empty()
-            && last.as_error().is_none()
-            && same_comparable_category(needle, last)
-        {
-            let mut lo = 0usize;
-            let mut hi = vec.len();
-            let mut clean = true;
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2;
-                let item = &vec[mid];
-                if item.is_empty()
-                    || item.as_error().is_some()
-                    || !same_comparable_category(needle, item)
-                {
-                    clean = false;
-                    break;
-                }
-                let Ok(ord) = excel_scalar_cmp(item, needle) else {
-                    clean = false;
-                    break;
-                };
-                let keep_right = if ascending {
-                    ord != Ordering::Greater
-                } else {
-                    ord != Ordering::Less
-                };
-                if keep_right {
-                    lo = mid + 1;
-                } else {
-                    hi = mid;
-                }
-            }
-            if clean {
-                return lo.checked_sub(1);
-            }
-        }
-    }
-    classic_approx_match_linear(needle, vec, ascending)
-}
 
-fn classic_approx_match_linear(
-    needle: &EvalScalar,
-    vec: &[EvalScalar],
-    ascending: bool,
-) -> Option<usize> {
+    // `O(log N)` binary search that skips interior blanks, errors, and non-comparable types
+    // (e.g. a text header at row 0 when looking up numbers).
+    // - `ascending == true` (`MATCH(..., 1)` / `VLOOKUP(..., TRUE)`): returns the rightmost index
+    //   satisfying `<= needle` (last duplicate on exact ties).
+    // - `ascending == false` (`MATCH(..., -1)`): returns the FIRST (leftmost) index on exact ties
+    //   (matching Excel 2013/365 `MATCH(50, {100,80,50,50,30}, -1) == 3`), or the rightmost index
+    //   strictly `> needle` (smallest value `>= needle`) when no exact match exists.
+    let is_comparable = |item: &EvalScalar| -> bool {
+        !item.is_empty() && item.as_error().is_none() && same_comparable_category(needle, item)
+    };
+    let mut lo = 0usize;
+    let mut hi = slice.len();
     let mut best: Option<usize> = None;
-    for (idx, item) in vec.iter().enumerate() {
-        if item.is_empty() || item.as_error().is_some() || !same_comparable_category(needle, item) {
-            continue;
-        }
-        let ord = excel_scalar_cmp(item, needle).ok()?;
+    let mut desc_exact: Option<usize> = None;
+
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let valid_opt = if is_comparable(&slice[mid]) {
+            Some(mid)
+        } else {
+            let mut l = mid;
+            let mut r = mid + 1;
+            let mut found = None;
+            while l > lo || r < hi {
+                if r < hi {
+                    if is_comparable(&slice[r]) {
+                        found = Some(r);
+                        break;
+                    }
+                    r += 1;
+                }
+                if l > lo {
+                    l -= 1;
+                    if is_comparable(&slice[l]) {
+                        found = Some(l);
+                        break;
+                    }
+                }
+            }
+            found
+        };
+        let Some(pos) = valid_opt else {
+            break;
+        };
+        let Ok(ord) = excel_scalar_cmp(&slice[pos], needle) else {
+            break;
+        };
         if ascending {
             if ord != Ordering::Greater {
-                best = Some(idx);
+                best = Some(best.map_or(pos, |prev| prev.max(pos)));
+                lo = pos.max(mid) + 1;
             } else {
-                break;
+                hi = pos.min(mid);
             }
-        } else if ord != Ordering::Less {
-            best = Some(idx);
         } else {
-            break;
+            match ord {
+                Ordering::Equal => {
+                    desc_exact = Some(desc_exact.map_or(pos, |prev| prev.min(pos)));
+                    hi = pos.min(mid);
+                }
+                Ordering::Greater => {
+                    best = Some(best.map_or(pos, |prev| prev.max(pos)));
+                    lo = pos.max(mid) + 1;
+                }
+                Ordering::Less => {
+                    hi = pos.min(mid);
+                }
+            }
         }
     }
-    best
+    if ascending {
+        best
+    } else {
+        desc_exact.or(best)
+    }
 }
 
 fn fn_vlookup_or_hlookup(
@@ -1380,10 +1467,17 @@ fn fn_vlookup_or_hlookup(
             };
 
             let mut lazy_keys: Option<Vec<EvalScalar>> = None;
-            let mut eval_one = |sess: &mut EvalSession<'_>, needle: &EvalScalar| -> EvalScalar {
-                if let Some(e) = needle.as_error() {
+            let mut eval_one = |sess: &mut EvalSession<'_>, raw_needle: &EvalScalar| -> EvalScalar {
+                if let Some(e) = raw_needle.as_error() {
                     return EvalScalar::Error(e);
                 }
+                // Classic VLOOKUP/HLOOKUP coerces Empty lookup_value -> 0.0 (unlike XLOOKUP).
+                let coerced_zero = EvalScalar::Number(0.0);
+                let needle = if raw_needle.is_empty() {
+                    &coerced_zero
+                } else {
+                    raw_needle
+                };
                 let hit = if !range_lookup {
                     let mode = if has_wildcard_chars(needle) { 2 } else { 0 };
                     match search_1d_area(
@@ -1492,10 +1586,16 @@ fn fn_vlookup_or_hlookup(
 
     let target_off = index_usize - 1;
     let culture = *session.culture;
-    session.lift_unary(&args[0], |needle| {
-        if let Some(e) = needle.as_error() {
+    session.lift_unary(&args[0], |raw_needle| {
+        if let Some(e) = raw_needle.as_error() {
             return EvalScalar::Error(e);
         }
+        let coerced_zero = EvalScalar::Number(0.0);
+        let needle = if raw_needle.is_empty() {
+            &coerced_zero
+        } else {
+            raw_needle
+        };
         let hit = if !range_lookup {
             let mode = if has_wildcard_chars(needle) { 2 } else { 0 };
             match search_vector_1d(needle, &key_vec, mode, 1, &culture) {
@@ -1917,7 +2017,7 @@ fn fn_indirect(
     // Only allow reference-producing ASTs in `INDIRECT` (not arbitrary arithmetic like `"1+2"`)!
     if !matches!(
         parsed,
-        ExprAst::CellRef { .. } | ExprAst::RangeRef { .. } | ExprAst::NameRef(_)
+        ExprAst::CellRef(_) | ExprAst::RangeRef(_) | ExprAst::NameRef(_)
     ) {
         return EvalValue::error(CellError::Ref);
     }

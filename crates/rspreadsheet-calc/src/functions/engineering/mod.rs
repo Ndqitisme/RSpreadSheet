@@ -14,7 +14,7 @@ use rspreadsheet_model::CellError;
 
 use crate::eval::EvalSession;
 use crate::functions::special_math;
-use crate::value::{EvalScalar, EvalValue};
+use crate::value::EvalValue;
 
 /// Dispatches an eagerly-evaluated Engineering function call.
 pub fn try_eval_eager(
@@ -87,23 +87,7 @@ pub fn try_eval_eager(
     Some(res)
 }
 
-/// Coerces an argument to `f64`, rejecting booleans with `#VALUE!` (standard for Engineering functions).
-pub(super) fn arg_num_no_bool(
-    session: &mut EvalSession<'_>,
-    val: &EvalValue,
-) -> Result<f64, CellError> {
-    let sc = session.to_scalar(val);
-    match sc {
-        EvalScalar::Error(e) => Err(e),
-        EvalScalar::Bool(_) => Err(CellError::Value),
-        other => other.to_number(session.date1904()),
-    }
-}
-
-/// Coerces an argument to `f64`, allowing boolean coercion (used by `COMPLEX` and `CONVERT`).
-pub(super) fn arg_num(session: &mut EvalSession<'_>, val: &EvalValue) -> Result<f64, CellError> {
-    session.to_scalar(val).to_number(session.date1904())
-}
+pub(super) use super::{arg_num, arg_num_no_bool, finite_or_num};
 
 /// Coerces an argument to text string, propagating errors cleanly.
 pub(super) fn arg_text(
@@ -111,16 +95,6 @@ pub(super) fn arg_text(
     val: &EvalValue,
 ) -> Result<String, CellError> {
     session.to_scalar(val).to_text(session.culture)
-}
-
-/// Returns `EvalValue::number(v)` if finite (normalizing `-0.0`), else `#NUM!`.
-#[inline]
-pub(super) fn finite_or_num(v: f64) -> EvalValue {
-    if v.is_finite() {
-        EvalValue::number(if v == 0.0 { 0.0 } else { v })
-    } else {
-        EvalValue::error(CellError::Num)
-    }
 }
 
 /// Rounds `x` to 15 significant decimal digits (Excel IEEE 754 display/comparison precision).
@@ -137,9 +111,7 @@ pub(super) fn round_sig_15(x: f64) -> f64 {
     }
 }
 
-// ============================================================================
 // DELTA, GESTEP, ERF, ERF.PRECISE, ERFC, ERFC.PRECISE
-// ============================================================================
 
 fn fn_delta(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if !(1..=2).contains(&args.len()) {

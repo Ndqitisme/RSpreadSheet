@@ -11,7 +11,8 @@ use rspreadsheet_model::CellError;
 
 use crate::eval::EvalSession;
 use crate::functions::date_fin::yearfrac_fraction;
-use crate::value::{EvalScalar, EvalValue};
+use crate::functions::{arg_num, arg_num_no_bool, finite_or_num};
+use crate::value::EvalValue;
 
 /// Proleptic Gregorian days between `1899-12-30` and `1970-01-01`.
 const EXCEL_1900_UNIX_OFFSET: i64 = 25_569;
@@ -69,9 +70,7 @@ pub fn try_eval_eager(
     }
 }
 
-// ============================================================================
 // Pure-Rust Financial Calendar Arithmetic (1900 & 1904 Date Systems)
-// ============================================================================
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FinDay {
@@ -323,23 +322,7 @@ fn days_between_acc(
     }
 }
 
-// ============================================================================
 // Argument Coercion & Validation Helpers
-// ============================================================================
-
-#[inline]
-fn arg_num(session: &mut EvalSession<'_>, arg: &EvalValue) -> Result<f64, CellError> {
-    session.to_scalar(arg).to_number(session.date1904())
-}
-
-#[inline]
-fn arg_num_no_bool(session: &mut EvalSession<'_>, arg: &EvalValue) -> Result<f64, CellError> {
-    let sc = session.to_scalar(arg);
-    if matches!(sc, EvalScalar::Bool(_)) {
-        return Err(CellError::Value);
-    }
-    sc.to_number(session.date1904())
-}
 
 #[inline]
 fn arg_date_no_bool(session: &mut EvalSession<'_>, arg: &EvalValue) -> Result<i64, CellError> {
@@ -384,18 +367,7 @@ fn parse_basis_opt(
     }
 }
 
-#[inline]
-fn finite_or_num(val: f64) -> EvalValue {
-    if val.is_finite() {
-        EvalValue::Scalar(EvalScalar::from_f64(val))
-    } else {
-        EvalValue::error(CellError::Num)
-    }
-}
-
-// ============================================================================
 // Coupon Schedule Engine (`COUP*`)
-// ============================================================================
 
 fn find_pcd_ncd(
     settlement: i64,
@@ -606,9 +578,7 @@ fn fn_couppcd(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     }
 }
 
-// ============================================================================
 // Standard Bond Pricing, Yield, Duration & Accrued Interest
-// ============================================================================
 
 struct BondTerms {
     settlement: i64,
@@ -878,9 +848,7 @@ fn fn_mduration(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
     }
 }
 
-// ============================================================================
 // Odd-First & Odd-Last Coupon Bonds (`ODDF*`, `ODDL*`)
-// ============================================================================
 
 struct OddFirstTerms {
     settlement: i64,
@@ -1227,9 +1195,7 @@ fn fn_oddlyield(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
     }
 }
 
-// ============================================================================
 // Accrued Interest (`ACCRINT`, `ACCRINTM`)
-// ============================================================================
 
 fn acc_find_pcd_ncd(
     start: FinDay,
@@ -1444,9 +1410,7 @@ fn fn_accrintm(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     }
 }
 
-// ============================================================================
 // Discount / Maturity Securities & Treasury Bills (10 functions)
-// ============================================================================
 
 fn mat_factors(
     issue: i64,
@@ -1847,9 +1811,7 @@ fn fn_tbillyield(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue
     finite_or_num((100.0 - pr) * 360.0 / (pr * ((mat - set) as f64)))
 }
 
-// ============================================================================
 // Depreciation & Interest (`ISPMT`, `VDB`, `AMORLINC`, `AMORDEGRC`)
-// ============================================================================
 
 fn fn_ispmt(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if args.len() != 4 {

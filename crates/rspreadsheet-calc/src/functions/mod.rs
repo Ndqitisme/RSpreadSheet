@@ -25,7 +25,37 @@ pub mod text_regex;
 use rspreadsheet_model::{CellError, SheetId};
 
 use crate::eval::EvalSession;
-use crate::value::EvalValue;
+use crate::value::{EvalScalar, EvalValue};
+
+/// Coerces an argument to `f64`, allowing Excel boolean coercion (`TRUE` = 1, `FALSE` = 0).
+#[inline]
+pub(super) fn arg_num(session: &mut EvalSession<'_>, arg: &EvalValue) -> Result<f64, CellError> {
+    session.to_scalar(arg).to_number(session.date1904())
+}
+
+/// Coerces an argument to `f64`, rejecting booleans with `#VALUE!` (standard for statistical,
+/// bond, and engineering functions).
+#[inline]
+pub(super) fn arg_num_no_bool(
+    session: &mut EvalSession<'_>,
+    arg: &EvalValue,
+) -> Result<f64, CellError> {
+    let sc = session.to_scalar(arg);
+    if matches!(sc, EvalScalar::Bool(_)) {
+        return Err(CellError::Value);
+    }
+    sc.to_number(session.date1904())
+}
+
+/// Returns `EvalValue::Scalar(EvalScalar::from_f64(val))` if finite (normalizing `-0.0`), else `#NUM!`.
+#[inline]
+pub(super) fn finite_or_num(val: f64) -> EvalValue {
+    if val.is_finite() {
+        EvalValue::Scalar(EvalScalar::from_f64(val))
+    } else {
+        EvalValue::error(CellError::Num)
+    }
+}
 
 /// Complete globally-sorted catalog of built-in uppercase Excel & Excel 365 functions implemented in `rspreadsheet-calc`.
 pub const SUPPORTED_FUNCTIONS: &[&str] = &[

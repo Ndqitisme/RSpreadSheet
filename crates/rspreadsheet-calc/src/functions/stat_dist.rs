@@ -9,6 +9,7 @@ use rspreadsheet_model::CellError;
 
 use crate::eval::EvalSession;
 use crate::functions::math_stat;
+use crate::functions::{arg_num, arg_num_no_bool, finite_or_num};
 use crate::functions::special_math::{
     beta_density, binomial_cdf, binomial_pmf, cauchy_upper_quantile, f_cdf, f_density, f_inverse,
     gamma_density, hypergeometric_cdf, hypergeometric_pmf, incomplete_beta, incomplete_gamma,
@@ -116,36 +117,11 @@ pub fn try_eval_eager(
     }
 }
 
-// ============================================================================
 // Common Scalar / Sample Helpers
-// ============================================================================
-
-#[inline]
-fn arg_num(session: &mut EvalSession<'_>, arg: &EvalValue) -> Result<f64, CellError> {
-    session.to_scalar(arg).to_number(session.date1904())
-}
-
-#[inline]
-fn arg_num_no_bool(session: &mut EvalSession<'_>, arg: &EvalValue) -> Result<f64, CellError> {
-    let sc = session.to_scalar(arg);
-    if matches!(sc, EvalScalar::Bool(_)) {
-        return Err(CellError::Value);
-    }
-    sc.to_number(session.date1904())
-}
 
 #[inline]
 fn arg_bool(session: &mut EvalSession<'_>, arg: &EvalValue) -> Result<bool, CellError> {
     session.to_scalar(arg).to_bool()
-}
-
-#[inline]
-fn finite_or_num(val: f64) -> EvalValue {
-    if val.is_finite() {
-        EvalValue::Scalar(EvalScalar::from_f64(val))
-    } else {
-        EvalValue::error(CellError::Num)
-    }
 }
 
 fn collect_numeric_sample(
@@ -243,9 +219,7 @@ fn sample_mean_and_var(xs: &[f64]) -> (f64, f64) {
     (mean, var)
 }
 
-// ============================================================================
 // Beta Distribution (`BETA.DIST`, `BETADIST`, `BETA.INV`)
-// ============================================================================
 
 fn fn_beta_dist(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if !(4..=6).contains(&args.len()) {
@@ -348,9 +322,7 @@ fn fn_beta_inv(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     finite_or_num(x)
 }
 
-// ============================================================================
 // Binomial & Negative Binomial
-// ============================================================================
 
 fn fn_binom_dist(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if args.len() != 4 {
@@ -516,9 +488,7 @@ fn fn_negbinomdist_compat(session: &mut EvalSession<'_>, args: &[EvalValue]) -> 
     fn_negbinom_dist(session, &forwarded)
 }
 
-// ============================================================================
 // Chi-Squared Distribution & Test
-// ============================================================================
 
 fn fn_chisq_dist(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if args.len() != 3 {
@@ -643,9 +613,7 @@ fn fn_chisq_test(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue
     finite_or_num(incomplete_gamma(0.5 * (df as f64), 0.5 * chi2).1)
 }
 
-// ============================================================================
 // Confidence Intervals, Exponential, Weibull, Fisher, F Distribution
-// ============================================================================
 
 fn fn_confidence_norm(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if args.len() != 3 {
@@ -919,9 +887,7 @@ fn fn_f_test(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     finite_or_num(p)
 }
 
-// ============================================================================
 // Gamma, Normal Helpers, Log-Normal, Hypergeometric, Poisson
-// ============================================================================
 
 fn fn_gamma(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if args.len() != 1 {
@@ -1220,9 +1186,7 @@ fn fn_poisson_dist(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalVal
     finite_or_num(res)
 }
 
-// ============================================================================
 // Student's t Distribution & T.TEST
-// ============================================================================
 
 fn fn_t_dist(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if args.len() != 3 {
@@ -1475,9 +1439,7 @@ fn fn_t_test(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     finite_or_num(p)
 }
 
-// ============================================================================
 // Z.TEST, PROB, PERCENTRANK.*, SKEW, SKEW.P, KURT, STDEVA/STDEVPA/VARA/VARPA
-// ============================================================================
 
 fn fn_z_test(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if !(2..=3).contains(&args.len()) {

@@ -135,26 +135,27 @@ pub fn scan_raw_external_workbook_indices(formula: &str) -> Vec<u32> {
     out
 }
 
+/// Heap-boxed state for [`BoundAxis::PendingTail`] so [`BoundAxis`] stays compact (`16 B`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct PendingTailAxis<Id> {
+    pub visual_idx: u32,
+    pub anchor_before: Option<(Id, u32)>,
+    pub base_p0_seq: u64,
+    pub base_epoch: u64,
+    pub base_live_p0: u32,
+    pub base_other_dead: u32,
+    pub absolute: bool,
+}
+
 /// Axis coordinate bound to a stable `RowId` or `ColId` so concurrent row/column
 /// insertions, deletions, and moves automatically shift A1 addresses without string rewriting.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum BoundAxis<Id> {
     /// Anchored directly to a live `StableId` on the target worksheet's axis.
     Live { id: Id, absolute: bool },
     /// Coordinate beyond the target worksheet's currently materialized sparse axis tail
-    /// at immutable `parse_and_bind(&Workbook)` time. Tracks `anchor_before`, `base_p0_seq`,
-    /// `base_epoch`, and `base_live_p0` so explicit mid-insertions/deletions (including
-    /// `insert_rows_at(..., peer_id = 0)` followed by deleting that row!) shift `visual_idx`
-    /// accurately while pure natural tail appends leave `visual_idx` unchanged.
-    PendingTail {
-        visual_idx: u32,
-        anchor_before: Option<(Id, u32)>,
-        base_p0_seq: u64,
-        base_epoch: u64,
-        base_live_p0: u32,
-        base_other_dead: u32,
-        absolute: bool,
-    },
+    /// at immutable `parse_and_bind(&Workbook)` time. Boxed so [`BoundAxis`] stays `16 B`.
+    PendingTail(Box<PendingTailAxis<Id>>),
     /// Full-column (`D:D`) or full-row (`5:5`) wildcard on the orthogonal axis.
     WholeAxis,
     /// Deleted row/column target (`#REF!`).
@@ -294,7 +295,7 @@ impl<Id: StableAxisId> BoundAxis<Id> {
                     let (base_p0_seq, base_other_dead, _) = probe_minted_watermarks(ax);
                     let base_epoch = ax.layout_epoch();
                     let base_live_p0 = count_live_peer0_up_to(ax, base_p0_seq);
-                    Self::PendingTail {
+                    Self::PendingTail(Box::new(PendingTailAxis {
                         visual_idx,
                         anchor_before,
                         base_p0_seq,
@@ -302,10 +303,10 @@ impl<Id: StableAxisId> BoundAxis<Id> {
                         base_live_p0,
                         base_other_dead,
                         absolute,
-                    }
+                    }))
                 }
             }
-            None => Self::PendingTail {
+            None => Self::PendingTail(Box::new(PendingTailAxis {
                 visual_idx,
                 anchor_before: None,
                 base_p0_seq: 0,
@@ -313,20 +314,38 @@ impl<Id: StableAxisId> BoundAxis<Id> {
                 base_live_p0: 0,
                 base_other_dead: 0,
                 absolute,
-            },
+            })),
         }
+    }
+
+    /// Convenience constructor for [`Self::PendingTail`].
+    #[inline]
+    pub fn pending_tail(
+        visual_idx: u32,
+        anchor_before: Option<(Id, u32)>,
+        base_p0_seq: u64,
+        base_epoch: u64,
+        base_live_p0: u32,
+        base_other_dead: u32,
+        absolute: bool,
+    ) -> Self {
+        Self::PendingTail(Box::new(PendingTailAxis {
+            visual_idx,
+            anchor_before,
+            base_p0_seq,
+            base_epoch,
+            base_live_p0,
+            base_other_dead,
+            absolute,
+        }))
     }
 
     /// For a `PendingTail`, returns the current visual index where the post-capture tail begins on `ax`.
     fn pending_tail_start(&self, ax: &AxisIndex<Id>) -> Option<u32> {
-        match *self {
-            Self::PendingTail {
-                anchor_before,
-                base_p0_seq,
-                ..
-            } => {
+        match self {
+            Self::PendingTail(pt) => {
                 let (_, tail_start, _) =
-                    resolve_pending_tail_prefix(ax, anchor_before, base_p0_seq);
+                    resolve_pending_tail_prefix(ax, pt.anchor_before, pt.base_p0_seq);
                 u32::try_from(tail_start).ok()
             }
             _ => None,
@@ -339,7 +358,10 @@ impl<Id: StableAxisId> BoundAxis<Id> {
         max_limit: u32,
         policy: DeletedTargetPolicy,
     ) -> Option<u32> {
-        let Self::PendingTail {
+        let Self::PendingTail(pt) = self else {
+            return None;
+        };
+        let PendingTailAxis {
             visual_idx,
             anchor_before,
             base_p0_seq,
@@ -347,10 +369,7 @@ impl<Id: StableAxisId> BoundAxis<Id> {
             base_live_p0,
             base_other_dead,
             ..
-        } = *self
-        else {
-            return None;
-        };
+        } = **pt;
         let (prefix_delta, tail_start, old_prefix_len) =
             resolve_pending_tail_prefix(ax, anchor_before, base_p0_seq);
         let mut target = (visual_idx as i64) + prefix_delta;
@@ -381,8 +400,8 @@ impl<Id: StableAxisId> BoundAxis<Id> {
     /// Resolves this bound axis coordinate to `(visual_idx, absolute)` against `axis`.
     /// Returns `None` if deleted or out of Excel bounds.
     pub fn resolve_index(&self, axis: Option<&AxisIndex<Id>>, max_limit: u32) -> Option<(u32, bool)> {
-        match *self {
-            Self::Live { id, absolute } => {
+        match self {
+            &Self::Live { id, absolute } => {
                 let ax = axis?;
                 let idx = ax.index_of(id)?;
                 if idx < max_limit {
@@ -391,11 +410,9 @@ impl<Id: StableAxisId> BoundAxis<Id> {
                     None
                 }
             }
-            Self::PendingTail {
-                visual_idx,
-                absolute,
-                ..
-            } => {
+            Self::PendingTail(pt) => {
+                let visual_idx = pt.visual_idx;
+                let absolute = pt.absolute;
                 let Some(ax) = axis else {
                     return (visual_idx < max_limit).then_some((visual_idx, absolute));
                 };
@@ -414,7 +431,7 @@ impl<Id: StableAxisId> BoundAxis<Id> {
     /// or refreshes `PendingTail` checkpoint (`visual_idx`, `anchor_before`, `base_p0_seq`)
     /// if the axis grew partially toward `visual_idx`.
     pub fn try_upgrade_in_place(&mut self, axis: &AxisIndex<Id>, max_limit: u32) {
-        if matches!(self, Self::PendingTail { .. }) {
+        if matches!(self, Self::PendingTail(_)) {
             if let Some((idx, absolute)) = self.resolve_index(Some(axis), max_limit) {
                 if let Some(id) = axis.id_at(idx) {
                     *self = Self::Live { id, absolute };
@@ -428,9 +445,10 @@ impl<Id: StableAxisId> BoundAxis<Id> {
     }
 
     #[inline]
-    pub const fn absolute_flag(&self) -> bool {
-        match *self {
-            Self::Live { absolute, .. } | Self::PendingTail { absolute, .. } => absolute,
+    pub fn absolute_flag(&self) -> bool {
+        match self {
+            Self::Live { absolute, .. } => *absolute,
+            Self::PendingTail(pt) => pt.absolute,
             Self::WholeAxis | Self::Deleted => false,
         }
     }
@@ -946,21 +964,16 @@ pub fn resolve_range_axis_pair<Id: StableAxisId>(
                 extend(w_min, w_max);
             }
             match (a1, a2) {
-                (BoundAxis::Live { .. }, BoundAxis::PendingTail { .. }) => {
+                (BoundAxis::Live { .. }, BoundAxis::PendingTail(_)) => {
                     if let Some(t_start) = a2.pending_tail_start(ax) {
                         if t_start <= v2 {
                             extend(t_start, v2);
                         }
                     }
                 }
-                (
-                    BoundAxis::PendingTail {
-                        visual_idx: orig1, ..
-                    },
-                    BoundAxis::PendingTail {
-                        visual_idx: orig2, ..
-                    },
-                ) => {
+                (BoundAxis::PendingTail(pt1), BoundAxis::PendingTail(pt2)) => {
+                    let orig1 = pt1.visual_idx;
+                    let orig2 = pt2.visual_idx;
                     if orig1 <= orig2 {
                         if let Some(fwd) = a1.resolve_pending_with_policy(
                             ax,
@@ -981,7 +994,7 @@ pub fn resolve_range_axis_pair<Id: StableAxisId>(
                         }
                     }
                 }
-                (BoundAxis::PendingTail { .. }, BoundAxis::Live { .. }) => {
+                (BoundAxis::PendingTail(_), BoundAxis::Live { .. }) => {
                     if let Some(bwd) = a1.resolve_pending_with_policy(
                         ax,
                         max_limit,
@@ -1018,14 +1031,14 @@ pub fn resolve_range_axis_pair<Id: StableAxisId>(
                 extend(w_min, w_max);
             }
             match (a1, a2) {
-                (BoundAxis::PendingTail { .. }, BoundAxis::Live { .. }) => {
+                (BoundAxis::PendingTail(_), BoundAxis::Live { .. }) => {
                     if let Some(t_start) = a1.pending_tail_start(ax) {
                         if t_start <= v1 {
                             extend(t_start, v1);
                         }
                     }
                 }
-                (BoundAxis::Live { .. }, BoundAxis::PendingTail { .. }) => {
+                (BoundAxis::Live { .. }, BoundAxis::PendingTail(_)) => {
                     if let Some(bwd) = a2.resolve_pending_with_policy(
                         ax,
                         max_limit,
@@ -1036,14 +1049,9 @@ pub fn resolve_range_axis_pair<Id: StableAxisId>(
                         }
                     }
                 }
-                (
-                    BoundAxis::PendingTail {
-                        visual_idx: orig1, ..
-                    },
-                    BoundAxis::PendingTail {
-                        visual_idx: orig2, ..
-                    },
-                ) => {
+                (BoundAxis::PendingTail(pt1), BoundAxis::PendingTail(pt2)) => {
+                    let orig1 = pt1.visual_idx;
+                    let orig2 = pt2.visual_idx;
                     if orig1 <= orig2 {
                         if let Some(bwd) = a2.resolve_pending_with_policy(
                             ax,
@@ -1090,15 +1098,12 @@ pub fn resolve_range_axis_pair<Id: StableAxisId>(
                 extend(w_min, w_max);
             }
             match (a1, a2) {
-                (
-                    BoundAxis::PendingTail {
-                        visual_idx: orig1, ..
-                    },
-                    BoundAxis::PendingTail {
-                        visual_idx: orig2, ..
-                    },
-                ) => {
-                    let (lo_pt, hi_pt) = if orig1 <= orig2 { (a1, a2) } else { (a2, a1) };
+                (BoundAxis::PendingTail(pt1), BoundAxis::PendingTail(pt2)) => {
+                    let (lo_pt, hi_pt) = if pt1.visual_idx <= pt2.visual_idx {
+                        (a1, a2)
+                    } else {
+                        (a2, a1)
+                    };
                     if let (Some(f), Some(b)) = (
                         lo_pt.resolve_pending_with_policy(
                             ax,
@@ -1116,7 +1121,7 @@ pub fn resolve_range_axis_pair<Id: StableAxisId>(
                         }
                     }
                 }
-                (BoundAxis::Live { .. }, BoundAxis::PendingTail { .. }) => {
+                (BoundAxis::Live { .. }, BoundAxis::PendingTail(_)) => {
                     if let (Some(t_start), Some(b)) = (
                         a2.pending_tail_start(ax),
                         a2.resolve_pending_with_policy(
@@ -1130,7 +1135,7 @@ pub fn resolve_range_axis_pair<Id: StableAxisId>(
                         }
                     }
                 }
-                (BoundAxis::PendingTail { .. }, BoundAxis::Live { .. }) => {
+                (BoundAxis::PendingTail(_), BoundAxis::Live { .. }) => {
                     if let (Some(t_start), Some(b)) = (
                         a1.pending_tail_start(ax),
                         a1.resolve_pending_with_policy(
@@ -1384,6 +1389,59 @@ impl StructuredItemSpec {
 ///
 /// Implements iterative `Drop`, spine-iterative `Clone` and `PartialEq`, and heap-stack walkers
 /// so deep expression trees never overflow constrained `1 MiB` WASM / worker call stacks.
+/// Heap-boxed payload for [`ExprAst::CellRef`].
+#[derive(Clone, PartialEq, Debug)]
+pub struct CellRefNode {
+    pub sheet: BoundSheet,
+    pub row: BoundAxis<RowId>,
+    pub col: BoundAxis<ColId>,
+    pub spill_range: bool,
+}
+
+/// Heap-boxed payload for [`ExprAst::RangeRef`].
+#[derive(Clone, Debug)]
+pub struct RangeRefNode {
+    pub sheet: BoundSheet,
+    pub r1: BoundAxis<RowId>,
+    pub c1: BoundAxis<ColId>,
+    pub r2: BoundAxis<RowId>,
+    pub c2: BoundAxis<ColId>,
+    pub row_witness: AxisSpanWitness<RowId>,
+    pub col_witness: AxisSpanWitness<ColId>,
+}
+
+impl PartialEq for RangeRefNode {
+    fn eq(&self, other: &Self) -> bool {
+        self.sheet == other.sheet
+            && self.r1 == other.r1
+            && self.c1 == other.c1
+            && self.r2 == other.r2
+            && self.c2 == other.c2
+    }
+}
+
+/// Heap-boxed payload for [`ExprAst::StructuredRef`].
+#[derive(Clone, PartialEq, Debug)]
+pub struct StructuredRefNode {
+    /// Target table name (`""` when unqualified inside the containing table, e.g. `[@Gia]`).
+    pub table_name: Box<str>,
+    /// Worksheet containing the bound table (if resolved at bind time).
+    pub table_sheet: Option<SheetId>,
+    /// Stable `TableDef::id` on `table_sheet` (if resolved at bind time).
+    pub table_id: Option<u32>,
+    /// Item specifier bitmask (`#All`, `#Headers`, `#Data`, `#Totals`, `#This Row` / `@`).
+    pub item_spec: StructuredItemSpec,
+    /// Start column name (unescaped) when a column or column range is referenced.
+    pub col_start_name: Option<Box<str>>,
+    /// Stable `ColId` of `col_start_name` if resolved at bind time.
+    pub col_start_id: Option<ColId>,
+    /// End column name (unescaped) for a multi-column span `[Col1]:[Col2]`.
+    pub col_end_name: Option<Box<str>>,
+    /// Stable `ColId` of `col_end_name` if resolved at bind time.
+    pub col_end_id: Option<ColId>,
+}
+
+/// Parsed, `StableId`-bound Excel formula AST node (`<= 48 B` on x86_64, `<= 40 B` on wasm32).
 #[derive(Debug)]
 pub enum ExprAst {
     /// Numeric, boolean, error, or interned cell literal.
@@ -1395,22 +1453,9 @@ pub enum ExprAst {
     /// Constant 2D array literal (`{1,2;3,4}`).
     ArrayLiteral(Vec<Vec<ArrayLiteralItem>>),
     /// Single cell reference (`A1`, `$B$2`, `'Kho hàng'!C3`, `A1#`, `Kho!#REF!`).
-    CellRef {
-        sheet: BoundSheet,
-        row: BoundAxis<RowId>,
-        col: BoundAxis<ColId>,
-        spill_range: bool,
-    },
+    CellRef(Box<CellRefNode>),
     /// Rectangular cell/row/column range reference (`A1:B10`, `D:D`, `5:5`, `'Kho hàng'!$A$1:$C$20`).
-    RangeRef {
-        sheet: BoundSheet,
-        r1: BoundAxis<RowId>,
-        c1: BoundAxis<ColId>,
-        r2: BoundAxis<RowId>,
-        c2: BoundAxis<ColId>,
-        row_witness: AxisSpanWitness<RowId>,
-        col_witness: AxisSpanWitness<ColId>,
-    },
+    RangeRef(Box<RangeRefNode>),
     /// Defined name, `LET`/`LAMBDA` lexical variable, or eta-reduced function identifier (`SUM`).
     NameRef(Box<str>),
     /// External workbook or sheet-qualified defined name (`[1]!GlobalRate`, `[1]Sheet1!ExtPrice`).
@@ -1419,24 +1464,7 @@ pub enum ExprAst {
         name: Box<str>,
     },
     /// Structured Excel Table reference (`Bang1[Gia]`, `Bang1[[#This Row],[Gia]]`, `[@Gia]`, `Bang1[#Totals]`).
-    StructuredRef {
-        /// Target table name (`""` when unqualified inside the containing table, e.g. `[@Gia]`).
-        table_name: Box<str>,
-        /// Worksheet containing the bound table (if resolved at bind time).
-        table_sheet: Option<SheetId>,
-        /// Stable `TableDef::id` on `table_sheet` (if resolved at bind time).
-        table_id: Option<u32>,
-        /// Item specifier bitmask (`#All`, `#Headers`, `#Data`, `#Totals`, `#This Row` / `@`).
-        item_spec: StructuredItemSpec,
-        /// Start column name (unescaped) when a column or column range is referenced.
-        col_start_name: Option<Box<str>>,
-        /// Stable `ColId` of `col_start_name` if resolved at bind time.
-        col_start_id: Option<ColId>,
-        /// End column name (unescaped) for a multi-column span `[Col1]:[Col2]`.
-        col_end_name: Option<Box<str>>,
-        /// Stable `ColId` of `col_end_name` if resolved at bind time.
-        col_end_id: Option<ColId>,
-    },
+    StructuredRef(Box<StructuredRefNode>),
     /// Prefix/postfix unary operation (`+`, `-`, `%`, `@`).
     UnaryOp {
         op: UnaryOp,
@@ -1539,58 +1567,14 @@ impl Clone for ExprAst {
                     Self::TextLiteral(s) => vals.push(Self::TextLiteral(s.clone())),
                     Self::OmittedArg => vals.push(Self::OmittedArg),
                     Self::ArrayLiteral(rows) => vals.push(Self::ArrayLiteral(rows.clone())),
-                    Self::CellRef {
-                        sheet,
-                        row,
-                        col,
-                        spill_range,
-                    } => vals.push(Self::CellRef {
-                        sheet: sheet.clone(),
-                        row: *row,
-                        col: *col,
-                        spill_range: *spill_range,
-                    }),
-                    Self::RangeRef {
-                        sheet,
-                        r1,
-                        c1,
-                        r2,
-                        c2,
-                        row_witness,
-                        col_witness,
-                    } => vals.push(Self::RangeRef {
-                        sheet: sheet.clone(),
-                        r1: *r1,
-                        c1: *c1,
-                        r2: *r2,
-                        c2: *c2,
-                        row_witness: row_witness.clone(),
-                        col_witness: col_witness.clone(),
-                    }),
+                    Self::CellRef(cr) => vals.push(Self::CellRef(cr.clone())),
+                    Self::RangeRef(rr) => vals.push(Self::RangeRef(rr.clone())),
                     Self::NameRef(s) => vals.push(Self::NameRef(s.clone())),
                     Self::ExternalName { sheet, name } => vals.push(Self::ExternalName {
                         sheet: sheet.clone(),
                         name: name.clone(),
                     }),
-                    Self::StructuredRef {
-                        table_name,
-                        table_sheet,
-                        table_id,
-                        item_spec,
-                        col_start_name,
-                        col_start_id,
-                        col_end_name,
-                        col_end_id,
-                    } => vals.push(Self::StructuredRef {
-                        table_name: table_name.clone(),
-                        table_sheet: *table_sheet,
-                        table_id: *table_id,
-                        item_spec: *item_spec,
-                        col_start_name: col_start_name.clone(),
-                        col_start_id: *col_start_id,
-                        col_end_name: col_end_name.clone(),
-                        col_end_id: *col_end_id,
-                    }),
+                    Self::StructuredRef(sr) => vals.push(Self::StructuredRef(sr.clone())),
                     Self::UnaryOp { op, expr } => {
                         tasks.push(CloneTask::BuildUnary(*op));
                         tasks.push(CloneTask::Visit(expr));
@@ -1675,43 +1659,13 @@ impl PartialEq for ExprAst {
                         return false;
                     }
                 }
-                (
-                    Self::CellRef {
-                        sheet: s1,
-                        row: r1,
-                        col: c1,
-                        spill_range: sp1,
-                    },
-                    Self::CellRef {
-                        sheet: s2,
-                        row: r2,
-                        col: c2,
-                        spill_range: sp2,
-                    },
-                ) => {
-                    if s1 != s2 || r1 != r2 || c1 != c2 || sp1 != sp2 {
+                (Self::CellRef(c1), Self::CellRef(c2)) => {
+                    if c1 != c2 {
                         return false;
                     }
                 }
-                (
-                    Self::RangeRef {
-                        sheet: s1,
-                        r1: ar1,
-                        c1: ac1,
-                        r2: ar2,
-                        c2: ac2,
-                        ..
-                    },
-                    Self::RangeRef {
-                        sheet: s2,
-                        r1: br1,
-                        c1: bc1,
-                        r2: br2,
-                        c2: bc2,
-                        ..
-                    },
-                ) => {
-                    if s1 != s2 || ar1 != br1 || ac1 != bc1 || ar2 != br2 || ac2 != bc2 {
+                (Self::RangeRef(r1), Self::RangeRef(r2)) => {
+                    if r1 != r2 {
                         return false;
                     }
                 }
@@ -1734,37 +1688,8 @@ impl PartialEq for ExprAst {
                         return false;
                     }
                 }
-                (
-                    Self::StructuredRef {
-                        table_name: tn1,
-                        table_sheet: ts1,
-                        table_id: ti1,
-                        item_spec: is1,
-                        col_start_name: csn1,
-                        col_start_id: csi1,
-                        col_end_name: cen1,
-                        col_end_id: cei1,
-                    },
-                    Self::StructuredRef {
-                        table_name: tn2,
-                        table_sheet: ts2,
-                        table_id: ti2,
-                        item_spec: is2,
-                        col_start_name: csn2,
-                        col_start_id: csi2,
-                        col_end_name: cen2,
-                        col_end_id: cei2,
-                    },
-                ) => {
-                    if tn1 != tn2
-                        || ts1 != ts2
-                        || ti1 != ti2
-                        || is1 != is2
-                        || csn1 != csn2
-                        || csi1 != csi2
-                        || cen1 != cen2
-                        || cei1 != cei2
-                    {
+                (Self::StructuredRef(s1), Self::StructuredRef(s2)) => {
+                    if s1 != s2 {
                         return false;
                     }
                 }
@@ -1861,7 +1786,7 @@ impl ExprAst {
         let mut stack = vec![self];
         while let Some(node) = stack.pop() {
             match node {
-                Self::StructuredRef { .. } => return true,
+                Self::StructuredRef(_) => return true,
                 Self::UnaryOp { expr, .. } => stack.push(expr),
                 Self::BinaryOp { lhs, rhs, .. } => {
                     stack.push(rhs);
@@ -1887,23 +1812,17 @@ impl ExprAst {
         let mut stack = vec![self];
         while let Some(node) = stack.pop() {
             match node {
-                Self::CellRef {
-                    sheet: BoundSheet::External(_),
-                    ..
-                }
-                | Self::RangeRef {
-                    sheet: BoundSheet::External(_),
-                    ..
-                }
-                | Self::ExternalName { .. } => return true,
+                Self::CellRef(cr) if matches!(cr.sheet, BoundSheet::External(_)) => return true,
+                Self::RangeRef(rr) if matches!(rr.sheet, BoundSheet::External(_)) => return true,
+                Self::ExternalName { .. } => return true,
                 Self::Literal(_)
                 | Self::TextLiteral(_)
                 | Self::OmittedArg
                 | Self::ArrayLiteral(_)
-                | Self::CellRef { .. }
-                | Self::RangeRef { .. }
+                | Self::CellRef(_)
+                | Self::RangeRef(_)
                 | Self::NameRef(_)
-                | Self::StructuredRef { .. } => {}
+                | Self::StructuredRef(_) => {}
                 Self::UnaryOp { expr, .. } => stack.push(expr),
                 Self::BinaryOp { lhs, rhs, .. } => {
                     stack.push(rhs);
@@ -1962,15 +1881,25 @@ impl ExprAst {
         let mut stack = vec![self];
         while let Some(node) = stack.pop() {
             match node {
-                Self::CellRef {
-                    sheet: BoundSheet::External(raw),
-                    ..
+                Self::CellRef(cr) => {
+                    if let BoundSheet::External(ref raw) = cr.sheet {
+                        match parse_external_workbook_index(raw) {
+                            Some(idx) if idx >= 1 && idx <= max_links => {}
+                            Some(idx) => return Some(idx),
+                            None => return Some(0),
+                        }
+                    }
                 }
-                | Self::RangeRef {
-                    sheet: BoundSheet::External(raw),
-                    ..
+                Self::RangeRef(rr) => {
+                    if let BoundSheet::External(ref raw) = rr.sheet {
+                        match parse_external_workbook_index(raw) {
+                            Some(idx) if idx >= 1 && idx <= max_links => {}
+                            Some(idx) => return Some(idx),
+                            None => return Some(0),
+                        }
+                    }
                 }
-                | Self::ExternalName {
+                Self::ExternalName {
                     sheet: BoundSheet::External(raw),
                     ..
                 } => match parse_external_workbook_index(raw) {
@@ -1982,11 +1911,9 @@ impl ExprAst {
                 | Self::TextLiteral(_)
                 | Self::OmittedArg
                 | Self::ArrayLiteral(_)
-                | Self::CellRef { .. }
-                | Self::RangeRef { .. }
                 | Self::NameRef(_)
                 | Self::ExternalName { .. }
-                | Self::StructuredRef { .. } => {}
+                | Self::StructuredRef(_) => {}
                 Self::UnaryOp { expr, .. } => stack.push(expr),
                 Self::BinaryOp { lhs, rhs, .. } => {
                     stack.push(rhs);
@@ -2014,11 +1941,11 @@ impl ExprAst {
                 | Self::TextLiteral(_)
                 | Self::OmittedArg
                 | Self::ArrayLiteral(_)
-                | Self::CellRef { .. }
-                | Self::RangeRef { .. }
+                | Self::CellRef(_)
+                | Self::RangeRef(_)
                 | Self::NameRef(_)
                 | Self::ExternalName { .. }
-                | Self::StructuredRef { .. } => {}
+                | Self::StructuredRef(_) => {}
                 Self::UnaryOp { expr, .. } => stack.push(expr),
                 Self::BinaryOp { lhs, rhs, .. } => {
                     stack.push(rhs);
@@ -2051,17 +1978,17 @@ impl ExprAst {
                 | Self::OmittedArg
                 | Self::ArrayLiteral(_)
                 | Self::ExternalName { .. } => {}
-                Self::CellRef { spill_range, .. } => {
-                    if *spill_range {
+                Self::CellRef(cr) => {
+                    if cr.spill_range {
                         return true;
                     }
                 }
-                Self::RangeRef { sheet, .. } => {
-                    if !matches!(sheet, BoundSheet::External(_)) {
+                Self::RangeRef(rr) => {
+                    if !matches!(rr.sheet, BoundSheet::External(_)) {
                         return true;
                     }
                 }
-                Self::NameRef(_) | Self::StructuredRef { .. } => return true,
+                Self::NameRef(_) | Self::StructuredRef(_) => return true,
                 Self::UnaryOp { expr, .. } => stack.push(expr),
                 Self::BinaryOp { lhs, rhs, .. } => {
                     stack.push(rhs);
@@ -2114,18 +2041,18 @@ impl ExprAst {
         while let Some(node) = stack.pop() {
             match node {
                 Self::ArrayLiteral(_) => return true,
-                Self::CellRef { spill_range, .. } => {
-                    if *spill_range {
+                Self::CellRef(cr) => {
+                    if cr.spill_range {
                         return true;
                     }
                 }
                 Self::Literal(_)
                 | Self::TextLiteral(_)
                 | Self::OmittedArg
-                | Self::RangeRef { .. }
+                | Self::RangeRef(_)
                 | Self::NameRef(_)
                 | Self::ExternalName { .. }
-                | Self::StructuredRef { .. } => {}
+                | Self::StructuredRef(_) => {}
                 Self::UnaryOp { op, expr } => {
                     if *op != UnaryOp::ImplicitIntersection {
                         stack.push(expr);
@@ -2271,39 +2198,34 @@ fn fmt_step<'a>(
             }
             out.push('}');
         }
-        ExprAst::CellRef {
-            sheet,
-            row,
-            col,
-            spill_range,
-        } => {
-            if openxml && *spill_range {
+        ExprAst::CellRef(cr) => {
+            if openxml && cr.spill_range {
                 out.push_str("_xlfn.ANCHORARRAY(");
-                fmt_cell_ref_core(wb, owner_sheet, sheet, row, col, false, out);
+                fmt_cell_ref_core(wb, owner_sheet, &cr.sheet, &cr.row, &cr.col, false, out);
                 out.push(')');
             } else {
-                fmt_cell_ref_core(wb, owner_sheet, sheet, row, col, *spill_range, out);
+                fmt_cell_ref_core(
+                    wb,
+                    owner_sheet,
+                    &cr.sheet,
+                    &cr.row,
+                    &cr.col,
+                    cr.spill_range,
+                    out,
+                );
             }
         }
-        ExprAst::RangeRef {
-            sheet,
-            r1,
-            c1,
-            r2,
-            c2,
-            row_witness,
-            col_witness,
-        } => {
+        ExprAst::RangeRef(rr) => {
             fmt_range_ref(
                 wb,
                 owner_sheet,
-                sheet,
-                r1,
-                c1,
-                r2,
-                c2,
-                row_witness,
-                col_witness,
+                &rr.sheet,
+                &rr.r1,
+                &rr.c1,
+                &rr.r2,
+                &rr.c2,
+                &rr.row_witness,
+                &rr.col_witness,
                 out,
             );
         }
@@ -2331,28 +2253,19 @@ fn fmt_step<'a>(
             }
             out.push_str(name);
         }
-        ExprAst::StructuredRef {
-            table_name,
-            table_sheet,
-            table_id,
-            item_spec,
-            col_start_name,
-            col_start_id,
-            col_end_name,
-            col_end_id,
-        } => {
+        ExprAst::StructuredRef(sr) => {
             fmt_structured_ref(
                 wb,
                 owner_sheet,
                 openxml,
-                table_name,
-                *table_sheet,
-                *table_id,
-                *item_spec,
-                col_start_name.as_deref(),
-                *col_start_id,
-                col_end_name.as_deref(),
-                *col_end_id,
+                &sr.table_name,
+                sr.table_sheet,
+                sr.table_id,
+                sr.item_spec,
+                sr.col_start_name.as_deref(),
+                sr.col_start_id,
+                sr.col_end_name.as_deref(),
+                sr.col_end_id,
                 out,
             );
         }
@@ -3374,4 +3287,33 @@ fn fmt_structured_ref(
         }
     }
     out.push(']');
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::*;
+
+    #[test]
+    fn expr_ast_and_bound_axis_stay_compact() {
+        let bound_row = std::mem::size_of::<BoundAxis<RowId>>();
+        let bound_col = std::mem::size_of::<BoundAxis<ColId>>();
+        let expr_size = std::mem::size_of::<ExprAst>();
+        assert!(
+            bound_row <= 16,
+            "BoundAxis<RowId> grew to {bound_row} B (budget <= 16 B)"
+        );
+        assert!(
+            bound_col <= 16,
+            "BoundAxis<ColId> grew to {bound_col} B (budget <= 16 B)"
+        );
+        assert!(
+            expr_size <= 48,
+            "ExprAst grew to {expr_size} B (budget <= 48 B on 64-bit)"
+        );
+        #[cfg(target_arch = "wasm32")]
+        assert!(
+            expr_size <= 40,
+            "ExprAst grew to {expr_size} B (budget <= 40 B on wasm32)"
+        );
+    }
 }

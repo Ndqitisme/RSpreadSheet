@@ -13,7 +13,7 @@ use rspreadsheet_locale::{
     try_format_excel_value,
 };
 use rspreadsheet_model::CellError;
-use rspreadsheet_model::utf8::{prefix_at_most_bytes, starts_with_ascii_ignore_case};
+use rspreadsheet_model::utf8::starts_with_ascii_ignore_case;
 
 use crate::MAX_EXCEL_TEXT_CHARS;
 use crate::criteria::WildcardMatcher;
@@ -492,68 +492,36 @@ fn fn_join(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     EvalValue::text(out)
 }
 
-fn fn_text_before_or_after(
-    session: &mut EvalSession<'_>,
-    args: &[EvalValue],
+#[allow(clippy::too_many_arguments)]
+fn eval_text_before_or_after_scalar(
+    sc_text: &EvalScalar,
+    delims: &[String],
+    instance_num: i64,
+    match_mode: i64,
+    match_end: i64,
+    fallback: Option<&EvalScalar>,
     is_before: bool,
-) -> EvalValue {
-    if args.len() < 2 || args.len() > 6 {
-        return EvalValue::error(CellError::Value);
-    }
-    let date1904 = session.date1904();
-    let text = match session.to_scalar(&args[0]).to_text(session.culture) {
+    culture: &NumberCulture,
+) -> EvalScalar {
+    let text = match sc_text.to_text(culture) {
         Ok(s) => s,
-        Err(e) => return EvalValue::error(e),
+        Err(e) => return EvalScalar::Error(e),
     };
-    let Some(delims) = (match collect_delimiter_list(session, args.get(1)) {
-        Ok(d) => d,
-        Err(e) => return EvalValue::error(e),
-    }) else {
-        return EvalValue::error(CellError::Value);
-    };
-
-    let instance_num = match args.get(2) {
-        None | Some(EvalValue::Omitted) => 1i64,
-        Some(v) => match session.to_scalar(v).to_i64_trunc(date1904) {
-            Ok(0) => return EvalValue::error(CellError::Value),
-            Ok(i) => i,
-            Err(e) => return EvalValue::error(e),
-        },
-    };
-    let match_mode = match args.get(3) {
-        None | Some(EvalValue::Omitted) => 0i64,
-        Some(v) => match session.to_scalar(v).to_i64_trunc(date1904) {
-            Ok(m) if m == 0 || m == 1 => m,
-            Ok(_) => return EvalValue::error(CellError::Value),
-            Err(e) => return EvalValue::error(e),
-        },
-    };
-    let match_end = match args.get(4) {
-        None | Some(EvalValue::Omitted) => 0i64,
-        Some(v) => match session.to_scalar(v).to_i64_trunc(date1904) {
-            Ok(m) if m == 0 || m == 1 => m,
-            Ok(_) => return EvalValue::error(CellError::Value),
-            Err(e) => return EvalValue::error(e),
-        },
-    };
-
-    // Empty delimiter rule in Excel: positive instance returns `""` (TEXTBEFORE) or `text` (TEXTAFTER);
-    // negative instance returns `text` (TEXTBEFORE) or `""` (TEXTAFTER).
     if delims.iter().any(|d| d.is_empty()) {
         return if (is_before && instance_num > 0) || (!is_before && instance_num < 0) {
-            EvalValue::text("")
+            EvalScalar::text("")
         } else {
-            EvalValue::text(text)
+            EvalScalar::text(text)
         };
     }
 
     let ci = match_mode == 1;
-    let mut matches: Vec<(usize /* start_byte */, usize /* end_byte */)> = Vec::new();
+    let mut matches: Vec<(usize, usize)> = Vec::new();
     let mut pos = 0usize;
     while pos < text.len() {
         let rem = &text[pos..];
         let mut best_len: Option<usize> = None;
-        for d in &delims {
+        for d in delims {
             if !d.is_empty() && matches_prefix(rem, d, ci) {
                 let b_len = matched_prefix_byte_len(rem, d, ci);
                 if best_len.map_or(true, |p| b_len > p) {
@@ -590,16 +558,77 @@ fn fn_text_before_or_after(
     match target_match {
         Some((s_byte, e_byte)) => {
             if is_before {
-                EvalValue::text(&text[..s_byte])
+                EvalScalar::text(&text[..s_byte])
             } else {
-                EvalValue::text(&text[e_byte..])
+                EvalScalar::text(&text[e_byte..])
             }
         }
-        None => match args.get(5) {
-            None | Some(EvalValue::Omitted) => EvalValue::error(CellError::NA),
+        None => match fallback {
+            None => EvalScalar::Error(CellError::NA),
             Some(fb) => fb.clone(),
         },
     }
+}
+
+fn fn_text_before_or_after(
+    session: &mut EvalSession<'_>,
+    args: &[EvalValue],
+    is_before: bool,
+) -> EvalValue {
+    if args.len() < 2 || args.len() > 6 {
+        return EvalValue::error(CellError::Value);
+    }
+    let date1904 = session.date1904();
+    let culture = *session.culture;
+    let Some(delims) = (match collect_delimiter_list(session, args.get(1)) {
+        Ok(d) => d,
+        Err(e) => return EvalValue::error(e),
+    }) else {
+        return EvalValue::error(CellError::Value);
+    };
+
+    let instance_num = match args.get(2) {
+        None | Some(EvalValue::Omitted) => 1i64,
+        Some(v) => match session.to_scalar(v).to_i64_trunc(date1904) {
+            Ok(0) => return EvalValue::error(CellError::Value),
+            Ok(i) => i,
+            Err(e) => return EvalValue::error(e),
+        },
+    };
+    let match_mode = match args.get(3) {
+        None | Some(EvalValue::Omitted) => 0i64,
+        Some(v) => match session.to_scalar(v).to_i64_trunc(date1904) {
+            Ok(m) if m == 0 || m == 1 => m,
+            Ok(_) => return EvalValue::error(CellError::Value),
+            Err(e) => return EvalValue::error(e),
+        },
+    };
+    let match_end = match args.get(4) {
+        None | Some(EvalValue::Omitted) => 0i64,
+        Some(v) => match session.to_scalar(v).to_i64_trunc(date1904) {
+            Ok(m) if m == 0 || m == 1 => m,
+            Ok(_) => return EvalValue::error(CellError::Value),
+            Err(e) => return EvalValue::error(e),
+        },
+    };
+
+    let fallback_scalar = match args.get(5) {
+        None | Some(EvalValue::Omitted) => None,
+        Some(fb) => Some(session.to_scalar(fb)),
+    };
+
+    session.lift_unary(&args[0], |sc_text| {
+        eval_text_before_or_after_scalar(
+            sc_text,
+            &delims,
+            instance_num,
+            match_mode,
+            match_end,
+            fallback_scalar.as_ref(),
+            is_before,
+            &culture,
+        )
+    })
 }
 
 fn fn_concat(session: &mut EvalSession<'_>, args: &[EvalValue], flatten_ranges: bool) -> EvalValue {
@@ -639,6 +668,110 @@ fn fn_concat(session: &mut EvalSession<'_>, args: &[EvalValue], flatten_ranges: 
     EvalValue::text(out)
 }
 
+/// Returns `true` when the active workbook locale uses DBCS 2-byte character widths
+/// (`zh-CN` / CJK editing language). Under `en-US` and `vi-VN`, Excel's `*B` functions
+/// (`LENB`/`LEFTB`/`RIGHTB`/`MIDB`/`FINDB`/`SEARCHB`/`REPLACEB`) count 1 byte per character.
+#[inline]
+fn is_dbcs_culture(culture: &NumberCulture) -> bool {
+    matches!(culture.locale, rspreadsheet_locale::LocaleId::ZhCn)
+}
+
+/// Excel DBCS (CP936/CP932/CP949/CP950) byte width: `2` for full-width/CJK/East-Asian wide
+/// characters, `1` for ASCII, Latin, Vietnamese diacritics, and half-width characters.
+#[inline]
+fn dbcs_char_width(ch: char) -> usize {
+    let cp = ch as u32;
+    if (0x1100..=0x115F).contains(&cp)
+        || (0x2E80..=0xA4CF).contains(&cp)
+        || (0xAC00..=0xD7A3).contains(&cp)
+        || (0xF900..=0xFAFF).contains(&cp)
+        || (0xFE10..=0xFE19).contains(&cp)
+        || (0xFE30..=0xFE6F).contains(&cp)
+        || (0xFF00..=0xFF60).contains(&cp)
+        || (0xFFE0..=0xFFE6).contains(&cp)
+        || (0x20000..=0x3FFFD).contains(&cp)
+    {
+        2
+    } else {
+        1
+    }
+}
+
+#[inline]
+fn dbcs_byte_len(s: &str) -> usize {
+    s.chars().map(dbcs_char_width).sum()
+}
+
+fn dbcs_left(s: &str, max_bytes: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in s.chars() {
+        let w = dbcs_char_width(ch);
+        if used + w > max_bytes {
+            // Half of a 2-byte DBCS char straddling the cut boundary becomes a single space.
+            if used < max_bytes {
+                out.push(' ');
+            }
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out
+}
+
+fn dbcs_right(s: &str, max_bytes: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut used = 0usize;
+    let mut start = chars.len();
+    let mut pad_leading_space = false;
+    for (idx, &ch) in chars.iter().enumerate().rev() {
+        let w = dbcs_char_width(ch);
+        if used + w > max_bytes {
+            // Half of a 2-byte DBCS char straddling the cut boundary becomes a single space.
+            pad_leading_space = used < max_bytes;
+            break;
+        }
+        used += w;
+        start = idx;
+    }
+    let mut out = String::new();
+    if pad_leading_space {
+        out.push(' ');
+    }
+    out.extend(chars[start..].iter());
+    out
+}
+
+fn dbcs_mid(s: &str, start_1: usize, num_bytes: usize) -> String {
+    if num_bytes == 0 {
+        return String::new();
+    }
+    let start_0 = start_1 - 1;
+    let end_0 = start_0.saturating_add(num_bytes);
+    let mut out = String::new();
+    let mut cur = 0usize;
+    for ch in s.chars() {
+        let w = dbcs_char_width(ch);
+        let next = cur + w;
+        if next <= start_0 {
+            cur = next;
+            continue;
+        }
+        if cur >= end_0 {
+            break;
+        }
+        if cur >= start_0 && next <= end_0 {
+            out.push(ch);
+        } else {
+            // Half of a 2-byte DBCS char straddling start or end boundary becomes a single space.
+            out.push(' ');
+        }
+        cur = next;
+    }
+    out
+}
+
 fn fn_left_or_right(
     session: &mut EvalSession<'_>,
     args: &[EvalValue],
@@ -650,6 +783,7 @@ fn fn_left_or_right(
     }
     let date1904 = session.date1904();
     let culture = *session.culture;
+    let dbcs_mode = byte_mode && is_dbcs_culture(&culture);
     let count_arg = args.get(1).cloned().unwrap_or(EvalValue::number(1.0));
     let count_val = if count_arg.is_omitted() {
         EvalValue::number(1.0)
@@ -667,7 +801,7 @@ fn fn_left_or_right(
             Ok(_) => return EvalScalar::Error(CellError::Value),
             Err(e) => return EvalScalar::Error(e),
         };
-        if !byte_mode {
+        if !dbcs_mode {
             let chars: Vec<char> = s.chars().collect();
             let take = n.min(chars.len());
             let slice = if is_left {
@@ -676,18 +810,10 @@ fn fn_left_or_right(
                 &chars[chars.len() - take..]
             };
             EvalScalar::text(slice.iter().collect::<String>())
+        } else if is_left {
+            EvalScalar::text(dbcs_left(&s, n))
         } else {
-            // Safe UTF-8 boundary clamp for `*B` variants
-            let take = n.min(s.len());
-            if is_left {
-                EvalScalar::text(prefix_at_most_bytes(&s, take))
-            } else {
-                let mut start = s.len() - take;
-                while start < s.len() && !s.is_char_boundary(start) {
-                    start += 1;
-                }
-                EvalScalar::text(&s[start..])
-            }
+            EvalScalar::text(dbcs_right(&s, n))
         }
     })
 }
@@ -715,7 +841,7 @@ fn eval_mid_scalar(
         Err(e) => return EvalScalar::Error(e),
     };
 
-    if !byte_mode {
+    if !(byte_mode && is_dbcs_culture(culture)) {
         let chars: Vec<char> = s.chars().collect();
         let st = start_1 - 1;
         if st >= chars.len() || num_chars == 0 {
@@ -724,15 +850,7 @@ fn eval_mid_scalar(
         let end = st.saturating_add(num_chars).min(chars.len());
         EvalScalar::text(chars[st..end].iter().collect::<String>())
     } else {
-        let mut st = (start_1 - 1).min(s.len());
-        while st < s.len() && !s.is_char_boundary(st) {
-            st += 1;
-        }
-        let mut end = st.saturating_add(num_chars).min(s.len());
-        while end > st && !s.is_char_boundary(end) {
-            end -= 1;
-        }
-        EvalScalar::text(&s[st..end])
+        EvalScalar::text(dbcs_mid(&s, start_1, num_chars))
     }
 }
 
@@ -791,10 +909,11 @@ fn fn_len(session: &mut EvalSession<'_>, args: &[EvalValue], byte_mode: bool) ->
         return EvalValue::error(CellError::Value);
     }
     let culture = *session.culture;
+    let dbcs_mode = byte_mode && is_dbcs_culture(&culture);
     session.lift_unary(&args[0], |sc| match sc.to_text(&culture) {
         Ok(s) => {
-            let n = if byte_mode {
-                s.len()
+            let n = if dbcs_mode {
+                dbcs_byte_len(&s)
             } else {
                 s.chars().count()
             };
@@ -1055,7 +1174,7 @@ fn eval_replace_scalar(
         Err(e) => return EvalScalar::Error(e),
     };
 
-    if !byte_mode {
+    if !(byte_mode && is_dbcs_culture(culture)) {
         let chars: Vec<char> = old_text.chars().collect();
         let st = (start_1 - 1).min(chars.len());
         let end = st.saturating_add(num_units).min(chars.len());
@@ -1071,26 +1190,40 @@ fn eval_replace_scalar(
         out.extend(&chars[end..]);
         EvalScalar::text(out)
     } else {
-        let mut st = (start_1 - 1).min(old_text.len());
-        while st < old_text.len() && !old_text.is_char_boundary(st) {
-            st += 1;
+        let start_0 = start_1 - 1;
+        let end_0 = start_0.saturating_add(num_units);
+        let mut prefix = String::new();
+        let mut suffix = String::new();
+        let mut cur = 0usize;
+        for ch in old_text.chars() {
+            let w = dbcs_char_width(ch);
+            let next = cur + w;
+            if next <= start_0 {
+                prefix.push(ch);
+            } else if cur >= end_0 {
+                suffix.push(ch);
+            } else if cur < start_0 && next > start_0 {
+                prefix.push(' ');
+                if next > end_0 {
+                    suffix.push(' ');
+                }
+            } else if cur < end_0 && next > end_0 {
+                suffix.push(' ');
+            }
+            cur = next;
         }
-        let mut end = st.saturating_add(num_units).min(old_text.len());
-        while end > st && !old_text.is_char_boundary(end) {
-            end -= 1;
-        }
-        let result_chars = old_text[..st]
+        let result_chars = prefix
             .chars()
             .count()
-            .saturating_add(old_text[end..].chars().count())
-            .saturating_add(new_text.chars().count());
+            .saturating_add(new_text.chars().count())
+            .saturating_add(suffix.chars().count());
         if result_chars > crate::value::MAX_EXCEL_TEXT_CHARS {
             return EvalScalar::Error(CellError::Value);
         }
-        let mut out = String::with_capacity(old_text.len().saturating_add(new_text.len()));
-        out.push_str(&old_text[..st]);
+        let mut out = String::with_capacity(prefix.len() + new_text.len() + suffix.len());
+        out.push_str(&prefix);
         out.push_str(&new_text);
-        out.push_str(&old_text[end..]);
+        out.push_str(&suffix);
         EvalScalar::text(out)
     }
 }
@@ -1199,37 +1332,41 @@ fn eval_find_or_search_scalar(
     };
     let start_0 = start_1 - 1;
 
-    if byte_mode {
-        if start_0 > haystack.len() || (start_0 == haystack.len() && !needle.is_empty()) {
+    if byte_mode && is_dbcs_culture(culture) {
+        let total_dbcs = dbcs_byte_len(&haystack);
+        if start_0 > total_dbcs || (start_0 == total_dbcs && !needle.is_empty()) {
             return EvalScalar::Error(CellError::Value);
         }
         if needle.is_empty() {
             return EvalScalar::Number(start_1 as f64);
         }
-        let mut byte_start = start_0;
-        while byte_start < haystack.len() && !haystack.is_char_boundary(byte_start) {
-            byte_start += 1;
+        let hay_chars: Vec<char> = haystack.chars().collect();
+        let mut dbcs_prefix: Vec<usize> = Vec::with_capacity(hay_chars.len() + 1);
+        let mut acc = 0usize;
+        dbcs_prefix.push(0);
+        for &ch in &hay_chars {
+            acc += dbcs_char_width(ch);
+            dbcs_prefix.push(acc);
         }
+        let start_char_idx = dbcs_prefix.partition_point(|&b| b < start_0);
         if case_sensitive_no_wildcards {
-            return match haystack[byte_start..].find(&needle) {
-                Some(rel) => EvalScalar::Number((byte_start + rel + 1) as f64),
-                None => EvalScalar::Error(CellError::Value),
-            };
+            let needle_chars: Vec<char> = needle.chars().collect();
+            if needle_chars.len() + start_char_idx <= hay_chars.len() {
+                for pos in start_char_idx..=(hay_chars.len() - needle_chars.len()) {
+                    if hay_chars[pos..pos + needle_chars.len()] == needle_chars[..] {
+                        return EvalScalar::Number((dbcs_prefix[pos] + 1) as f64);
+                    }
+                }
+            }
+            return EvalScalar::Error(CellError::Value);
         }
-        let start_char_idx = haystack[..byte_start].chars().count();
         let found_char = match precompiled_search {
             Some(matcher) => matcher.find_substring_char_pos(&haystack, start_char_idx, false),
             None => WildcardMatcher::compile(&needle, false)
                 .find_substring_char_pos(&haystack, start_char_idx, false),
         };
         return match found_char {
-            Some(ci) => {
-                let byte_pos = haystack
-                    .char_indices()
-                    .nth(ci)
-                    .map_or(haystack.len(), |(b, _)| b);
-                EvalScalar::Number((byte_pos + 1) as f64)
-            }
+            Some(ci) => EvalScalar::Number((dbcs_prefix[ci] + 1) as f64),
             None => EvalScalar::Error(CellError::Value),
         };
     }
@@ -1506,6 +1643,9 @@ fn fn_exact(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     }
     let culture = *session.culture;
     session.lift_binary(&args[0], &args[1], |a, b| {
+        if let (EvalScalar::Number(x), EvalScalar::Number(y)) = (a, b) {
+            return EvalScalar::Bool(rspreadsheet_locale::excel_float_eq(*x, *y));
+        }
         match (a.to_text(&culture), b.to_text(&culture)) {
             (Ok(sa), Ok(sb)) => EvalScalar::Bool(sa == sb),
             (Err(e), _) | (_, Err(e)) => EvalScalar::Error(e),

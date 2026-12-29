@@ -148,7 +148,6 @@ fn cody_erf_core(x: f64, complementary: bool) -> f64 {
 }
 
 /// Gauss error function $\operatorname{erf}(x) = \frac{2}{\sqrt{\pi}} \int_0^x e^{-t^2} dt$.
-#[allow(dead_code)]
 #[inline]
 pub(crate) fn erf(x: f64) -> f64 {
     cody_erf_core(x, false)
@@ -264,9 +263,7 @@ pub(crate) fn std_norm_inv(p: f64) -> Option<f64> {
     Some(if q < 0.0 { -z } else { z })
 }
 
-// ============================================================================
 // Gamma & Log-Gamma (Lanczos g = 7 + Reflection, 0 external deps)
-// ============================================================================
 
 const LANCZOS_P: [f64; 9] = [
     0.999_999_999_999_809_9,
@@ -447,9 +444,7 @@ pub(crate) fn ln_gamma_1p(a: f64) -> f64 {
     a * (ONE_MINUS_EULER + a * series) - a.ln_1p()
 }
 
-// ============================================================================
 // Regularized Incomplete Gamma P(a, x), Q(a, x) and Inverse
-// ============================================================================
 
 #[rustfmt::skip]
 #[allow(clippy::excessive_precision)]
@@ -768,9 +763,7 @@ pub(crate) fn inverse_incomplete_gamma(a: f64, p: f64, q: f64) -> f64 {
     x
 }
 
-// ============================================================================
 // Regularized Incomplete Beta I_x(a, b) and Inverse (Algorithm 708)
-// ============================================================================
 
 #[inline]
 fn beta_peak_distance(a: f64, b: f64, x: f64, y: f64) -> f64 {
@@ -1101,9 +1094,7 @@ pub(crate) fn inverse_incomplete_beta(a: f64, b: f64, p: f64, q: f64) -> (f64, f
     }
 }
 
-// ============================================================================
 // Distribution Helpers (Binomial, Hypergeometric, Student's t, F)
-// ============================================================================
 
 /// Binomial PMF $C(n, k) p^k (1 - p)^{n - k}$.
 #[inline]

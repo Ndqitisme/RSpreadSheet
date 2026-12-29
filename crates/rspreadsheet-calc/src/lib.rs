@@ -18,9 +18,10 @@ pub mod value;
 pub mod xlfn;
 
 pub use ast::{
-    ArrayLiteralItem, AxisSpanWitness, BinaryOp, BoundAxis, BoundSheet, BuiltinOrLambda, ExprAst,
-    FormulaDialect, FormulaExport, SheetReferenceResolver, StructuredItemSpec, TrimRefMode,
-    UnaryOp, find_table_column_by_name, find_table_for_structured_ref, format_expr_ast,
+    ArrayLiteralItem, AxisSpanWitness, BinaryOp, BoundAxis, BoundSheet, BuiltinOrLambda,
+    CellRefNode, ExprAst, FormulaDialect, FormulaExport, PendingTailAxis, RangeRefNode,
+    SheetReferenceResolver, StructuredItemSpec, StructuredRefNode, TrimRefMode, UnaryOp,
+    find_table_column_by_name, find_table_for_structured_ref, format_expr_ast,
     live_table_header_text, parse_external_workbook_index, resolve_structured_ref_rect,
     resolve_table_column_live_name, resolve_table_visual_rect, scan_raw_external_workbook_indices,
 };

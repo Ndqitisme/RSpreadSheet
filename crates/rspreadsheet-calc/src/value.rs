@@ -123,7 +123,7 @@ impl EvalScalar {
             CellValue::Empty => Self::Empty,
             CellValue::Number(n) => Self::from_f64(n),
             CellValue::Bool(b) => Self::Bool(b),
-            CellValue::Text(sid) => Self::Text(strings.get_arc(sid)),
+            CellValue::Text(sid) => Self::Text(Arc::from(strings.get(sid))),
             CellValue::Error(e) => Self::Error(e),
         }
     }
@@ -228,14 +228,171 @@ impl EvalScalar {
     }
 }
 
-/// Parses a formula text value (`"12.5"`, `" -3.5e2 "`, `"25%"`, `"2026-12-25"`) into `f64`.
+/// Parses a standalone Excel time string (`"12:30"`, `"24:00:00"`, `"23:60:00"`, `"3:30 PM"`,
+/// `"12:00:30.5 AM"`) into its numeric serial fraction (may be `>= 1.0` for overflowed hours such as
+/// `"25:30"` -> `1.0625`, matching Excel coercion and `TIMEVALUE`).
+pub fn parse_standalone_time_serial(s: &str) -> Option<f64> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() || !trimmed.contains(':') {
+        return None;
+    }
+    let (core, am_pm) = {
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(prefix) = lower.strip_suffix("am") {
+            let cut = prefix.len();
+            (&trimmed[..cut], Some(false))
+        } else if let Some(prefix) = lower.strip_suffix("pm") {
+            let cut = prefix.len();
+            (&trimmed[..cut], Some(true))
+        } else {
+            (trimmed, None)
+        }
+    };
+    let core = core.trim();
+    let parts: Vec<&str> = core.split(':').collect();
+    if parts.len() < 2 || parts.len() > 3 {
+        return None;
+    }
+    if parts[0].is_empty()
+        || !parts[0].bytes().all(|b| b.is_ascii_digit())
+        || parts[1].is_empty()
+        || !parts[1].bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let mut hours: u64 = parts[0].parse().ok()?;
+    let mins: u64 = parts[1].parse().ok()?;
+    let secs: f64 = if let Some(sp) = parts.get(2) {
+        if sp.is_empty() || sp.starts_with('+') || sp.starts_with('-') {
+            return None;
+        }
+        let v: f64 = sp.parse().ok()?;
+        if !v.is_finite() || v < 0.0 {
+            return None;
+        }
+        v
+    } else {
+        0.0
+    };
+    if hours > 9999 || mins > 9999 || secs > 9999.0 {
+        return None;
+    }
+    if let Some(is_pm) = am_pm {
+        if hours > 12 {
+            return None;
+        }
+        if is_pm {
+            if hours < 12 {
+                hours += 12;
+            }
+        } else if hours == 12 {
+            hours = 0;
+        }
+    }
+    let total_secs = (hours as f64) * 3600.0 + (mins as f64) * 60.0 + secs;
+    if !total_secs.is_finite() || total_secs < 0.0 {
+        return None;
+    }
+    Some(total_secs / 86_400.0)
+}
+
+/// Strips optional currency symbol (`$`, `€`, `£`, `¥`, `₫`), optional accounting parentheses
+/// `($1,234.50)`, and strictly valid US 3-digit thousands separators (`1,234,567.89`).
+fn try_parse_currency_or_grouped_number(trimmed: &str) -> Option<f64> {
+    let mut s = trimmed;
+    let mut negative = false;
+    if s.starts_with('(') && s.ends_with(')') && s.len() >= 3 {
+        negative = true;
+        s = s[1..s.len() - 1].trim();
+    }
+    if let Some(rest) = s.strip_prefix('-') {
+        negative = !negative;
+        s = rest.trim();
+    } else if let Some(rest) = s.strip_prefix('+') {
+        s = rest.trim();
+    }
+    let is_currency = |ch: char| matches!(ch, '$' | '€' | '£' | '¥' | '₫');
+    let mut had_currency = false;
+    if let Some(first) = s.chars().next() {
+        if is_currency(first) {
+            had_currency = true;
+            s = s[first.len_utf8()..].trim();
+        }
+    }
+    if !had_currency {
+        if let Some(last) = s.chars().next_back() {
+            if is_currency(last) {
+                had_currency = true;
+                s = s[..s.len() - last.len_utf8()].trim();
+            }
+        }
+    }
+    if !had_currency && !s.contains(',') {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix('-') {
+        negative = !negative;
+        s = rest.trim();
+    } else if let Some(rest) = s.strip_prefix('+') {
+        s = rest.trim();
+    }
+    let (int_part, frac_and_exp) = match s.find(['.', 'e', 'E']) {
+        Some(idx) => (&s[..idx], &s[idx..]),
+        None => (s, ""),
+    };
+    if int_part.is_empty() && frac_and_exp.is_empty() {
+        return None;
+    }
+    let mut cleaned = String::with_capacity(s.len() + 1);
+    if negative {
+        cleaned.push('-');
+    }
+    if int_part.contains(',') {
+        let groups: Vec<&str> = int_part.split(',').collect();
+        if groups.len() < 2
+            || groups[0].is_empty()
+            || groups[0].len() > 3
+            || !groups[0].bytes().all(|b| b.is_ascii_digit())
+            || groups[1..]
+                .iter()
+                .any(|g| g.len() != 3 || !g.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return None;
+        }
+        for g in groups {
+            cleaned.push_str(g);
+        }
+    } else {
+        if !int_part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        cleaned.push_str(int_part);
+    }
+    if frac_and_exp.contains(',') {
+        return None;
+    }
+    cleaned.push_str(frac_and_exp);
+    let v = cleaned.parse::<f64>().ok()?;
+    if v.is_finite() {
+        Some(if v == 0.0 { 0.0 } else { v })
+    } else {
+        None
+    }
+}
+
+/// Parses a formula text value (`"12.5"`, `" -3.5e2 "`, `"25%"`, `"$1,234.50"`, `"12:30"`,
+/// `"2026-12-25"`) into `f64`.
 pub fn parse_scalar_text_to_number(s: &str, date1904: bool) -> Option<f64> {
     let trimmed = s.trim();
     if trimmed.is_empty() {
         return None;
     }
     if let Some(without_pct) = trimmed.strip_suffix('%') {
-        let base = without_pct.trim().parse::<f64>().ok()?;
+        let base_str = without_pct.trim();
+        let base = base_str
+            .parse::<f64>()
+            .ok()
+            .or_else(|| try_parse_currency_or_grouped_number(base_str))?;
         if base.is_finite() {
             return Some(round_15_significant(base / 100.0));
         }
@@ -249,6 +406,12 @@ pub fn parse_scalar_text_to_number(s: &str, date1904: bool) -> Option<f64> {
         if v.is_finite() {
             return Some(v);
         }
+    }
+    if let Some(v) = try_parse_currency_or_grouped_number(trimmed) {
+        return Some(v);
+    }
+    if let Some(t) = parse_standalone_time_serial(trimmed) {
+        return Some(t);
     }
     parse_date_input(trimmed, date1904)
 }

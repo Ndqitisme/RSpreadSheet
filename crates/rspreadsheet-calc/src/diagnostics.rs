@@ -256,21 +256,16 @@ fn find_upstream_error_precedent_inner(
     // Note: expanded defined-name ASTs are inspected in a second phase to keep borrows clean.
     while let Some((ctx_sheet, node)) = stack.pop() {
         match node {
-            ExprAst::CellRef {
-                sheet,
-                row,
-                col,
-                spill_range,
-            } => {
-                let Some(target_sid) = resolve_local_sheet(wb, ctx_sheet, sheet) else {
+            ExprAst::CellRef(cr) => {
+                let Some(target_sid) = resolve_local_sheet(wb, ctx_sheet, &cr.sheet) else {
                     continue;
                 };
                 let Some(sh) = wb.sheet(target_sid) else {
                     continue;
                 };
                 let (Some((vr, _)), Some((vc, _))) = (
-                    row.resolve_index(Some(&sh.rows), EXCEL_MAX_ROWS),
-                    col.resolve_index(Some(&sh.cols), EXCEL_MAX_COLS),
+                    cr.row.resolve_index(Some(&sh.rows), EXCEL_MAX_ROWS),
+                    cr.col.resolve_index(Some(&sh.cols), EXCEL_MAX_COLS),
                 ) else {
                     continue;
                 };
@@ -278,7 +273,7 @@ fn find_upstream_error_precedent_inner(
                     continue;
                 };
                 let anchor = CellCoord::new(target_sid, rid, cid);
-                if *spill_range {
+                if cr.spill_range {
                     if let Some(rect) = graph.active_spill_rect_for_eval(wb, anchor) {
                         scan_rect_for_error(
                             wb,
@@ -305,32 +300,36 @@ fn find_upstream_error_precedent_inner(
                     }
                 }
             }
-            ExprAst::RangeRef {
-                sheet,
-                r1,
-                c1,
-                r2,
-                c2,
-                row_witness,
-                col_witness,
-            } => {
-                let Some(target_sid) = resolve_local_sheet(wb, ctx_sheet, sheet) else {
+            ExprAst::RangeRef(rr) => {
+                let Some(target_sid) = resolve_local_sheet(wb, ctx_sheet, &rr.sheet) else {
                     continue;
                 };
                 let Some(sh) = wb.sheet(target_sid) else {
                     continue;
                 };
-                let whole_cols = r1.is_whole_axis() && r2.is_whole_axis();
-                let whole_rows = c1.is_whole_axis() && c2.is_whole_axis();
+                let whole_cols = rr.r1.is_whole_axis() && rr.r2.is_whole_axis();
+                let whole_rows = rr.c1.is_whole_axis() && rr.c2.is_whole_axis();
                 let vr_pair = if whole_cols {
                     Some(((0, false), (sh.rows.len().saturating_sub(1), false)))
                 } else {
-                    resolve_range_axis_pair(r1, r2, row_witness, Some(&sh.rows), EXCEL_MAX_ROWS)
+                    resolve_range_axis_pair(
+                        &rr.r1,
+                        &rr.r2,
+                        &rr.row_witness,
+                        Some(&sh.rows),
+                        EXCEL_MAX_ROWS,
+                    )
                 };
                 let vc_pair = if whole_rows {
                     Some(((0, false), (sh.cols.len().saturating_sub(1), false)))
                 } else {
-                    resolve_range_axis_pair(c1, c2, col_witness, Some(&sh.cols), EXCEL_MAX_COLS)
+                    resolve_range_axis_pair(
+                        &rr.c1,
+                        &rr.c2,
+                        &rr.col_witness,
+                        Some(&sh.cols),
+                        EXCEL_MAX_COLS,
+                    )
                 };
                 if let (Some(((vr1, _), (vr2, _))), Some(((vc1, _), (vc2, _)))) =
                     (vr_pair, vc_pair)
@@ -401,28 +400,19 @@ fn find_upstream_error_precedent_inner(
                     stack.push((ctx_sheet, callee));
                 }
             }
-            ExprAst::StructuredRef {
-                table_name,
-                table_sheet,
-                table_id,
-                item_spec,
-                col_start_name,
-                col_start_id,
-                col_end_name,
-                col_end_id,
-            } => {
+            ExprAst::StructuredRef(sr) => {
                 let owner = CellCoord::new(ctx_sheet, cur.row, cur.col);
                 if let Ok((target_sid, rect)) = resolve_structured_ref_rect(
                     wb,
                     owner,
-                    table_name,
-                    *table_sheet,
-                    *table_id,
-                    *item_spec,
-                    col_start_name.as_deref(),
-                    *col_start_id,
-                    col_end_name.as_deref(),
-                    *col_end_id,
+                    &sr.table_name,
+                    sr.table_sheet,
+                    sr.table_id,
+                    sr.item_spec,
+                    sr.col_start_name.as_deref(),
+                    sr.col_start_id,
+                    sr.col_end_name.as_deref(),
+                    sr.col_end_id,
                 ) {
                     scan_rect_for_error(
                         wb,
@@ -724,16 +714,18 @@ fn find_missing_sheet_name(wb: &Workbook, ast: &ExprAst) -> Option<String> {
     let mut stack = vec![ast];
     while let Some(node) = stack.pop() {
         match node {
-            ExprAst::CellRef {
-                sheet: BoundSheet::Named(name),
-                ..
+            ExprAst::CellRef(cr) => {
+                if let BoundSheet::Named(ref name) = cr.sheet {
+                    if wb.sheet_id_by_name(name).is_none() {
+                        return Some(name.to_string());
+                    }
+                }
             }
-            | ExprAst::RangeRef {
-                sheet: BoundSheet::Named(name),
-                ..
-            } => {
-                if wb.sheet_id_by_name(name).is_none() {
-                    return Some(name.to_string());
+            ExprAst::RangeRef(rr) => {
+                if let BoundSheet::Named(ref name) = rr.sheet {
+                    if wb.sheet_id_by_name(name).is_none() {
+                        return Some(name.to_string());
+                    }
                 }
             }
             ExprAst::UnaryOp { expr, .. } => stack.push(expr),
