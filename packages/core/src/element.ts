@@ -7497,6 +7497,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     menu.style.top = `${top}px`;
     // It opens out of the point or button it belongs to, also where the window's edge pushed it aside.
     menu.style.setProperty('--rs-origin', `${Math.round(point.x - left)}px ${Math.round(point.y - top)}px`);
+    if (top < point.y) menu.style.setProperty('--rs-rise', '3px');
     if (!this.inputController?.canPointModeAcceptReference()) {
       if ('x' in at) {
         // Like Excel, a menu opened on the grid highlights nothing until an arrow key or the pointer picks.

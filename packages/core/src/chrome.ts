@@ -5247,7 +5247,7 @@ export function buildSpreadsheetShadowCss(): string {
 @keyframes rs-popup-in {
   from {
     opacity: 0;
-    transform: translateY(-3px) scale(0.97);
+    transform: translateY(var(--rs-rise, -3px)) scale(0.97);
   }
 }
 @keyframes rs-dialog-in {
