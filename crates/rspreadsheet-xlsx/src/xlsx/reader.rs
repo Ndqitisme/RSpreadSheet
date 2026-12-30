@@ -1072,6 +1072,7 @@ fn parse_preserved_table_anchor(
     let mut buf = Vec::new();
     let mut initial_ref: Option<VisualRect> = None;
     let mut initial_autofilter_ref: Option<VisualRect> = None;
+    let mut table_is_filtered = false;
     let mut table_id: u32 = 1;
     let mut table_name = String::new();
     let mut table_display_name = String::new();
@@ -1120,6 +1121,8 @@ fn parse_preserved_table_anchor(
                         initial_autofilter_ref = parse_a1_range_or_cell(&af_str);
                     }
                 }
+                // One without criteria is an empty element.
+                "filterColumn" => table_is_filtered = true,
                 "tableColumns" => {
                     in_table_columns = true;
                 }
@@ -1319,6 +1322,10 @@ fn parse_preserved_table_anchor(
                 totals_row_formula: raw.totals_row_formula,
             });
         }
+    }
+
+    if let (true, Some(af)) = (table_is_filtered, initial_autofilter_ref) {
+        mark_rows_hidden_by_filter(sheet, af);
     }
 
     let auto_filter = initial_autofilter_ref.and_then(|af| {
@@ -5240,6 +5247,7 @@ fn parse_auto_filter_section<R: BufRead>(
 
     let mut column_filters: Vec<ColumnFilter> = Vec::new();
     let mut sort_specs: Vec<SortSpec> = Vec::new();
+    let mut is_filtered = false;
     let mut buf = Vec::new();
 
     loop {
@@ -5250,6 +5258,7 @@ fn parse_auto_filter_section<R: BufRead>(
         {
             Event::Start(e) => match e.local_name().as_ref() {
                 "filterColumn" => {
+                    is_filtered = true;
                     let col_offset = attr_local(&e, "colId")?
                         .and_then(|s| s.trim().parse::<u32>().ok())
                         .unwrap_or(0);
@@ -5286,12 +5295,34 @@ fn parse_auto_filter_section<R: BufRead>(
         }
     }
 
-    sheet_mut_or_err(wb, sheet_id)?.auto_filter = Some(AutoFilterState {
+    let sheet = sheet_mut_or_err(wb, sheet_id)?;
+    if is_filtered {
+        mark_rows_hidden_by_filter(sheet, rect);
+    }
+    sheet.auto_filter = Some(AutoFilterState {
         range,
         column_filters,
         sort_specs,
     });
     Ok(())
+}
+
+/// Files store one `hidden` flag per row. Under the header of a filter in use the filter set it, which is
+/// what `SUBTOTAL(9, ...)` has to know.
+fn mark_rows_hidden_by_filter(sheet: &mut SheetStore, filter: VisualRect) {
+    let filtered: Vec<_> = sheet
+        .rows
+        .iter()
+        .skip_while(|(row, _)| *row <= filter.top_row)
+        .take_while(|(row, _)| *row <= filter.bottom_row)
+        .map(|(_, id)| (id, sheet.rows.metric_of(id)))
+        .filter(|(_, metric)| metric.hidden)
+        .collect();
+    for (id, mut metric) in filtered {
+        metric.hidden_by_hand = false;
+        metric.hidden_by_filter = true;
+        sheet.rows.set_metric(id, metric);
+    }
 }
 
 fn parse_filter_column_inner<R: BufRead>(

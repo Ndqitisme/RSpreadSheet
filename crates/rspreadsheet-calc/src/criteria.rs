@@ -191,8 +191,10 @@ pub enum CmpOp {
 /// Compiled Excel `SUMIF`/`COUNTIF`/`*IFS` predicate.
 #[derive(Clone, Debug)]
 pub enum CompiledCriteria {
-    /// `""` or omitted criteria: matches `Empty` cells AND cells containing `""`.
+    /// `""`: matches `Empty` cells AND cells containing `""`.
     EmptyOrEmptyString,
+    /// `">"`, `"<"`, `">="` or `"<="` with nothing after it: matches no cell.
+    Nothing,
     /// `"="`: matches strictly `Empty` cells only.
     StrictlyEmpty,
     /// `"<>"`: matches any non-`Empty` cell (including `""` formula results).
@@ -218,7 +220,11 @@ impl CompiledCriteria {
     /// Compiles a criteria argument (`EvalScalar`) following Excel `COUNTIF` / `SUMIFS` rules.
     pub fn compile(crit: &EvalScalar, date1904: bool) -> Self {
         match crit {
-            EvalScalar::Empty => Self::EmptyOrEmptyString,
+            // A blank criteria cell stands for zero.
+            EvalScalar::Empty => Self::Numeric {
+                op: CmpOp::Eq,
+                target: 0.0,
+            },
             EvalScalar::Number(n) => Self::Numeric {
                 op: CmpOp::Eq,
                 target: *n,
@@ -259,11 +265,7 @@ impl CompiledCriteria {
             return match op {
                 CmpOp::Eq => Self::StrictlyEmpty,
                 CmpOp::Ne => Self::NotStrictlyEmpty,
-                _ => Self::Text {
-                    op,
-                    raw: String::new(),
-                    matcher: WildcardMatcher::compile("", false),
-                },
+                _ => Self::Nothing,
             };
         }
 
@@ -310,15 +312,16 @@ impl CompiledCriteria {
                 EvalScalar::Text(s) => s.is_empty(),
                 _ => false,
             },
+            Self::Nothing => false,
             Self::StrictlyEmpty => cell.is_empty(),
             Self::NotStrictlyEmpty => !cell.is_empty(),
             Self::Numeric { op, target } => {
                 // In Excel COUNTIF/SUMIF:
                 // - `<>` against non-numeric/empty cells returns TRUE!
-                // - `=`, `<`, `<=`, `>`, `>=` only match numeric cells (or numeric-parseable text on `=`/`<>`).
+                // - `=`, `<`, `<=`, `>`, `>=` only match numeric cells, but `=` also reads numeric text.
                 let cell_num_opt = match cell {
                     EvalScalar::Number(n) => Some(*n),
-                    EvalScalar::Text(s) if matches!(op, CmpOp::Eq | CmpOp::Ne) => {
+                    EvalScalar::Text(s) if *op == CmpOp::Eq => {
                         parse_scalar_text_to_number(s, date1904)
                     }
                     _ => None,

@@ -11,7 +11,7 @@ use rspreadsheet_model::CellError;
 use crate::eval::EvalSession;
 use crate::value::{EvalScalar, EvalValue};
 
-use super::{arg_num, arg_num_no_bool, arg_text, finite_or_num, round_sig_15};
+use super::{arg_num_no_bool, finite_or_num, round_sig_15};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Suffix {
@@ -187,28 +187,29 @@ fn arg_complex(session: &mut EvalSession<'_>, val: &EvalValue) -> Result<Complex
     parse_complex_scalar(&sc)
 }
 
-/// Formats a single real/imag component to Excel-compatible compact precision
-/// (fixed decimal across `[1e-16, 1e21)`, scientific with explicit `E+`/`E-` outside).
+/// Longest plain decimal Excel writes for a number below 1; longer ones turn scientific.
+const MAX_PLAIN_CHARS: usize = 20;
+
+/// Formats a single real/imag component as Excel turns a number into text: all 15 digits, plain
+/// (`0.000000000000000001`) as long as that fits, else scientific (`1E-20`, `1.2E-45`).
 fn format_component(v: f64) -> String {
-    if v == 0.0 {
-        return String::from("0");
-    }
-    let av = v.abs();
-    if !(1e-16..1e21).contains(&av) {
-        let s = format!("{v:E}");
-        if let Some(pos) = s.find('E') {
-            let exp = &s[pos + 1..];
-            if !exp.starts_with('-') && !exp.starts_with('+') {
-                let mut out = String::with_capacity(s.len() + 1);
-                out.push_str(&s[..=pos]);
-                out.push('+');
-                out.push_str(exp);
-                return out;
-            }
+    let magnitude = v.abs();
+    if magnitude < 1e21 {
+        let plain = format!("{v}");
+        if magnitude >= 1.0 || plain.trim_start_matches('-').len() <= MAX_PLAIN_CHARS {
+            return plain;
         }
-        s
-    } else {
-        format!("{v}")
+    }
+    let scientific = format!("{v:E}");
+    match scientific.split_once('E') {
+        Some((mantissa, exponent)) => {
+            let (sign, digits) = match exponent.strip_prefix('-') {
+                Some(digits) => ('-', digits),
+                None => ('+', exponent),
+            };
+            format!("{mantissa}E{sign}{digits:0>2}")
+        }
+        None => scientific,
     }
 }
 
@@ -268,7 +269,8 @@ fn complex_div(a: f64, b: f64, c: f64, d: f64) -> Option<(f64, f64)> {
 }
 
 /// Collects complex operands from variadic arguments, expanding ranges/arrays and skipping blank
-/// cells inside ranges (matching Excel's `IMSUM` / `IMPRODUCT` behavior).
+/// cells inside ranges (matching Excel's `IMSUM` / `IMPRODUCT` behavior). A blank cell given on its
+/// own is zero.
 fn collect_variadic_complex(
     session: &mut EvalSession<'_>,
     args: &[EvalValue],
@@ -289,7 +291,9 @@ fn collect_variadic_complex(
                     items.push(c);
                 }
             }
-            EvalValue::Reference(rref) => {
+            EvalValue::Reference(rref)
+                if rref.areas.len() > 1 || !rref.areas.iter().all(|a| a.rect.is_single_cell()) =>
+            {
                 for area in &rref.areas {
                     if session.record_active_cycles_in_area(&area.target, area.rect) {
                         return Err(CellError::Calc);
@@ -321,21 +325,22 @@ pub(super) fn fn_complex(session: &mut EvalSession<'_>, args: &[EvalValue]) -> E
     if !(2..=3).contains(&args.len()) {
         return EvalValue::error(CellError::Value);
     }
-    let re = match arg_num(session, &args[0]) {
+    let re = match arg_num_no_bool(session, &args[0]) {
         Ok(v) => v,
         Err(e) => return EvalValue::error(e),
     };
-    let im = match arg_num(session, &args[1]) {
+    let im = match arg_num_no_bool(session, &args[1]) {
         Ok(v) => v,
         Err(e) => return EvalValue::error(e),
     };
     let suffix = match args.get(2) {
         None | Some(EvalValue::Omitted) => Suffix::I,
-        Some(v) => match arg_text(session, v) {
-            Ok(s) if s == "i" => Suffix::I,
-            Ok(s) if s == "j" => Suffix::J,
-            Ok(_) => return EvalValue::error(CellError::Value),
-            Err(e) => return EvalValue::error(e),
+        Some(v) => match session.to_scalar(v) {
+            EvalScalar::Empty => Suffix::I,
+            EvalScalar::Text(s) if matches!(s.as_ref(), "" | "i") => Suffix::I,
+            EvalScalar::Text(s) if s.as_ref() == "j" => Suffix::J,
+            EvalScalar::Error(e) => return EvalValue::error(e),
+            _ => return EvalValue::error(CellError::Value),
         },
     };
     format_complex(re, im, suffix)
@@ -619,26 +624,27 @@ pub(super) fn fn_imtan(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Eva
         Ok(z) => z,
         Err(e) => return EvalValue::error(e),
     };
-    let ay = z.im.abs();
-    if ay > 20.0 {
-        // tan(x + i*y) = (sin(2x) + i*sinh(2y)) / (cos(2x) + cosh(2y)).
-        // For |y| > 20, cosh(2y) = 0.5*exp(2|y|) and tanh(2y) = sign(y) to full f64 precision;
-        // exp(-2|y|) avoids cosh overflow while keeping the real part exact up to |y| <= 355.
-        let re = if ay > 355.0 {
-            0.0
-        } else {
-            2.0 * (2.0 * z.re).sin() * (-2.0 * ay).exp()
-        };
-        return format_complex(re, z.im.signum(), z.resolved_suffix());
-    }
-    let sin_re = z.re.sin() * z.im.cosh();
-    let sin_im = z.re.cos() * z.im.sinh();
-    let cos_re = z.re.cos() * z.im.cosh();
-    let cos_im = -z.re.sin() * z.im.sinh();
-    match complex_div(sin_re, sin_im, cos_re, cos_im) {
+    // tan(x + iy) = (sin(2x) + i sinh(2y)) / (cos(2x) + cosh(2y)), written without the
+    // cancellation that dividing sin by cos brings.
+    let cos_re = z.re.cos();
+    let sinh_im = z.im.sinh();
+    let denominator = 2.0 * (cos_re * cos_re + sinh_im * sinh_im);
+    match double_angle_quotient(z, denominator) {
         Some((re, im)) => format_complex(re, im, z.resolved_suffix()),
         None => EvalValue::error(CellError::Num),
     }
+}
+
+/// `(sin(2x), sinh(2y)) / denominator`: the parts of `tan(z)`, and of `cot(z)` up to the sign.
+fn double_angle_quotient(z: ComplexNum, denominator: f64) -> Option<(f64, f64)> {
+    if z.im.abs() > 20.0 {
+        // sinh(2y) and the denominator are both exp(2|y|)/2 to full precision and may overflow.
+        let re = 2.0 * (2.0 * z.re).sin() * (-2.0 * z.im.abs()).exp();
+        return Some((re, z.im.signum()));
+    }
+    let re = (2.0 * z.re).sin() / denominator;
+    let im = (2.0 * z.im).sinh() / denominator;
+    (re.is_finite() && im.is_finite()).then_some((re, im))
 }
 
 pub(super) fn fn_imcot(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
@@ -649,22 +655,12 @@ pub(super) fn fn_imcot(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Eva
         Ok(z) => z,
         Err(e) => return EvalValue::error(e),
     };
-    let ay = z.im.abs();
-    if ay > 20.0 {
-        // cot(x + i*y) = (sin(2x) - i*sinh(2y)) / (cosh(2y) - cos(2x)).
-        let re = if ay > 355.0 {
-            0.0
-        } else {
-            2.0 * (2.0 * z.re).sin() * (-2.0 * ay).exp()
-        };
-        return format_complex(re, -z.im.signum(), z.resolved_suffix());
-    }
-    let sin_re = z.re.sin() * z.im.cosh();
-    let sin_im = z.re.cos() * z.im.sinh();
-    let cos_re = z.re.cos() * z.im.cosh();
-    let cos_im = -z.re.sin() * z.im.sinh();
-    match complex_div(cos_re, cos_im, sin_re, sin_im) {
-        Some((re, im)) => format_complex(re, im, z.resolved_suffix()),
+    // cot(x + iy) = (sin(2x) - i sinh(2y)) / (cosh(2y) - cos(2x)).
+    let sin_re = z.re.sin();
+    let sinh_im = z.im.sinh();
+    let denominator = 2.0 * (sin_re * sin_re + sinh_im * sinh_im);
+    match double_angle_quotient(z, denominator) {
+        Some((re, im)) => format_complex(re, -im, z.resolved_suffix()),
         None => EvalValue::error(CellError::Num),
     }
 }

@@ -1,6 +1,8 @@
 //! Excel 1900 (with Lotus 1-2-3 fake leap day `1900-02-29 == 60`) and 1904 serial date systems,
 //! plus date/time input parsing (`dd/mm/yyyy` and ISO `yyyy-mm-dd`).
 
+use crate::culture::LocaleId;
+
 const SECONDS_PER_DAY: f64 = 86_400.0;
 const SECONDS_PER_DAY_I64: i64 = 86_400;
 /// Proleptic Gregorian days between `1899-12-30` and `1970-01-01`.
@@ -365,4 +367,275 @@ pub fn parse_date_input(text: &str, date1904: bool) -> Option<f64> {
 
     let day_serial = ymd_to_serial(year, month, day, date1904)?;
     Some(day_serial + time_frac)
+}
+
+/// Parses a time as Excel reads it from formula text: `h:mm`, `h:mm:ss`, `h:mm:ss.0`, each with an
+/// optional `AM`/`PM`, or an hour with `AM`/`PM` alone (`"4 pm"`). Spaces around `:` are allowed.
+///
+/// The result is a fraction of a day and reaches `1.0` or more for `"24:00"` and `"25:30"`.
+pub fn parse_time_text(text: &str) -> Option<f64> {
+    let trimmed = text.trim();
+    let (core, is_pm) = match trimmed.len().checked_sub(2).and_then(|cut| {
+        let (core, suffix) = (trimmed.get(..cut)?, trimmed.get(cut..)?);
+        if suffix.eq_ignore_ascii_case("am") {
+            Some((core, false))
+        } else if suffix.eq_ignore_ascii_case("pm") {
+            Some((core, true))
+        } else {
+            None
+        }
+    }) {
+        Some((core, pm)) => (core.trim_end(), Some(pm)),
+        None => (trimmed, None),
+    };
+
+    let mut parts = core.split(':').map(str::trim);
+    let whole = |part: &str| -> Option<f64> {
+        if part.is_empty() || part.len() > 4 || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        part.parse().ok()
+    };
+    let mut hours = whole(parts.next()?)?;
+    let minutes = match parts.next() {
+        Some(part) => whole(part)?,
+        None if is_pm.is_some() => 0.0,
+        None => return None,
+    };
+    let seconds = match parts.next() {
+        Some(part) => {
+            let (int, frac) = part.split_once('.').unwrap_or((part, "0"));
+            if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            whole(int)?;
+            part.parse::<f64>().ok()?
+        }
+        None => 0.0,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    if let Some(pm) = is_pm {
+        if hours > 12.0 {
+            return None;
+        }
+        hours = hours % 12.0 + if pm { 12.0 } else { 0.0 };
+    }
+    Some((hours * 3600.0 + minutes * 60.0 + seconds) / SECONDS_PER_DAY)
+}
+
+/// One run of digits or a month name inside a written date.
+#[derive(Clone, Copy)]
+enum DatePart {
+    Number { value: u32, digits: usize },
+    Month(u32),
+}
+
+impl DatePart {
+    fn day_or_month(self) -> Option<u32> {
+        match self {
+            Self::Number { value, digits } if digits <= 2 => Some(value),
+            Self::Number { .. } => None,
+            Self::Month(month) => Some(month),
+        }
+    }
+
+    /// Two-digit years `00..=29` belong to the 2000s and `30..=99` to the 1900s, as in Excel.
+    fn year(self) -> Option<i32> {
+        match self {
+            Self::Number { value, digits: 4 } => Some(value as i32),
+            Self::Number { value, digits } if digits <= 2 => {
+                Some(value as i32 + if value < 30 { 2000 } else { 1900 })
+            }
+            _ => None,
+        }
+    }
+
+    fn is_four_digit_year(self) -> bool {
+        matches!(self, Self::Number { digits: 4, .. })
+    }
+}
+
+fn month_from_name(name: &str) -> Option<u32> {
+    const MONTHS: [&str; 12] = [
+        "january",
+        "february",
+        "march",
+        "april",
+        "may",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
+    ];
+    if name.eq_ignore_ascii_case("sept") {
+        return Some(9);
+    }
+    let index = MONTHS.iter().position(|full| {
+        full.eq_ignore_ascii_case(name)
+            || (name.len() == 3 && full[..3].eq_ignore_ascii_case(name))
+    })?;
+    Some(index as u32 + 1)
+}
+
+/// Splits `"25/12/2026"`, `"22-May-2011"` or `"Jan 5, 2026"` into two or three parts plus the
+/// separator in front of the second and third one (`' '` when only spaces or nothing stand there).
+fn split_date_parts(text: &str) -> Option<([DatePart; 3], [u8; 2], usize)> {
+    let bytes = text.as_bytes();
+    let mut parts = [DatePart::Month(0); 3];
+    let mut separators = [b' '; 2];
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let start = i;
+        let part = if bytes[i].is_ascii_digit() {
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i - start > 4 {
+                return None;
+            }
+            DatePart::Number {
+                value: text.get(start..i)?.parse().ok()?,
+                digits: i - start,
+            }
+        } else if bytes[i].is_ascii_alphabetic() {
+            while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            DatePart::Month(month_from_name(text.get(start..i)?)?)
+        } else {
+            return None;
+        };
+        *parts.get_mut(count)? = part;
+        count += 1;
+
+        let mut separator = b' ';
+        while i < bytes.len() && !bytes[i].is_ascii_alphanumeric() {
+            match bytes[i] {
+                b' ' => {}
+                b @ (b'/' | b'-' | b',') if separator == b' ' => separator = b,
+                _ => return None,
+            }
+            i += 1;
+        }
+        if i < bytes.len() {
+            *separators.get_mut(count - 1)? = separator;
+        } else if separator != b' ' {
+            return None;
+        }
+    }
+    (count >= 2).then_some((parts, separators, count))
+}
+
+fn parse_calendar_date(
+    text: &str,
+    locale: LocaleId,
+    date1904: bool,
+    current_year: Option<i32>,
+) -> Option<f64> {
+    let (parts, separators, count) = split_date_parts(text)?;
+    let numeric = matches!(separators, [b'/', _] | [b'-', _])
+        && (count == 2 || separators[0] == separators[1]);
+    let [a, b, c] = parts;
+    let (year, month, day) = match (a, b, c, count) {
+        (DatePart::Number { .. }, DatePart::Number { .. }, DatePart::Number { .. }, 3) => {
+            if !numeric {
+                return None;
+            }
+            let year_first = a.is_four_digit_year()
+                || (locale == LocaleId::ZhCn && !c.is_four_digit_year());
+            if year_first {
+                (a.year()?, b, c)
+            } else if locale == LocaleId::ViVn {
+                (c.year()?, b, a)
+            } else {
+                (c.year()?, a, b)
+            }
+        }
+        (DatePart::Number { .. }, DatePart::Month(_), DatePart::Number { .. }, 3) => {
+            if a.is_four_digit_year() {
+                if separators == *b"  " {
+                    return None;
+                }
+                (a.year()?, b, c)
+            } else {
+                (c.year()?, b, a)
+            }
+        }
+        (DatePart::Month(_), DatePart::Number { .. }, DatePart::Number { .. }, 3) => {
+            // `"June 22 2000"` is no date to Excel: the day needs its comma.
+            if separators[1] == b' ' {
+                return None;
+            }
+            (c.year()?, a, b)
+        }
+        (DatePart::Month(_), DatePart::Month(_), _, 2) => return None,
+        (_, _, _, 2) => {
+            let first = DatePart::Number {
+                value: 1,
+                digits: 1,
+            };
+            let named = !matches!((a, b), (DatePart::Number { .. }, DatePart::Number { .. }));
+            if !named && (!numeric || current_year.is_none()) {
+                return None;
+            }
+            let day_first = matches!(b, DatePart::Month(_)) || (!named && locale == LocaleId::ViVn);
+            if a.is_four_digit_year() {
+                (a.year()?, b, first)
+            } else if b.is_four_digit_year() {
+                (b.year()?, a, first)
+            } else if day_first {
+                (current_year?, b, a)
+            } else {
+                (current_year?, a, b)
+            }
+        }
+        _ => return None,
+    };
+    ymd_to_serial(year, month.day_or_month()?, day.day_or_month()?, date1904)
+}
+
+/// Parses a date, optionally followed by a time, the way Excel reads text in a formula.
+///
+/// The order of an all-number date follows `locale`: `dd/mm/yyyy` for `vi-VN`, `mm/dd/yyyy` for
+/// `en-US`, year first for `zh-CN`; a four-digit year in front always means year, month, day.
+/// English month names are read in every locale. Text without a year (`"5-Jul"`) takes
+/// `current_year`, and is not a date when that is `None`.
+pub fn parse_date_text(
+    text: &str,
+    locale: LocaleId,
+    date1904: bool,
+    current_year: Option<i32>,
+) -> Option<f64> {
+    let trimmed = text.trim();
+    let bytes = trimmed.as_bytes();
+    // Most text that reaches this point is no date at all, so turn it away before any real work.
+    if !bytes.first()?.is_ascii_alphanumeric() || !bytes.iter().any(u8::is_ascii_digit) {
+        return None;
+    }
+    if !trimmed.is_ascii() {
+        return parse_date_input(trimmed, date1904);
+    }
+    if let Some(serial) = parse_calendar_date(trimmed, locale, date1904, current_year) {
+        return Some(serial);
+    }
+    for (i, &byte) in bytes.iter().enumerate() {
+        let iso_mark = matches!(byte, b'T' | b't')
+            && i > 0
+            && bytes[i - 1].is_ascii_digit()
+            && bytes.get(i + 1).is_some_and(u8::is_ascii_digit);
+        if byte != b' ' && !iso_mark {
+            continue;
+        }
+        if let Some(time) = parse_time_text(&trimmed[i + 1..]) {
+            let date = trimmed[..i].trim_end();
+            return parse_calendar_date(date, locale, date1904, current_year).map(|d| d + time);
+        }
+    }
+    None
 }

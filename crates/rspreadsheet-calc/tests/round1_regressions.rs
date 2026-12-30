@@ -573,7 +573,7 @@ fn regression_v1_rejects_3d_and_mismatched_cross_sheet_ranges() {
 
 #[test]
 fn regression_v2_groupby_and_pivotby_4_edge_cases() {
-    // (1) GROUPBY 2 key cols + total_depth=2 with `#N/A` in col 1 -> single combined `#N/A | Total | 30`
+    // (1) GROUPBY 2 key cols + total_depth=2 with `#N/A` in col 1 -> single combined `#N/A | "" | 30`
     {
         let mut wb = Workbook::new();
         let s0 = wb.active_sheet;
@@ -589,20 +589,21 @@ fn regression_v2_groupby_and_pivotby_4_edge_cases() {
         calc.recalculate_dirty(&mut wb, &[]);
         // Sorted order (`Text < Error`):
         // Row 0: "A", "z", 30
-        // Row 1: "A", "Total", 30
+        // Row 1: "A", "", 30        (Excel repeats the key and leaves the rest blank, see
+        //                            ablebits.com/office-addins-blog/excel-groupby-pivotby-conditional-formatting)
         // Row 2: #N/A, "x", 10
         // Row 3: #N/A, "y", 20
-        // Row 4: #N/A, "Total", 30  (single combined subtotal!)
-        // Row 5: "Total", "", 60    (secondary label col is "" NOT 0!)
+        // Row 4: #N/A, "", 30       (single combined subtotal!)
+        // Row 5: "Grand Total", "", 60    (secondary label col is "" NOT 0!)
         assert_eq!(str_at(&wb, s0, 0, 0), "A");
-        assert_eq!(str_at(&wb, s0, 1, 1), "Total");
+        assert_eq!(str_at(&wb, s0, 1, 1), "");
         assert_eq!(num_at(&wb, s0, 1, 2), 30.0);
         assert_eq!(val_at(&wb, s0, 2, 0), CellValue::Error(CellError::NA));
         assert_eq!(val_at(&wb, s0, 3, 0), CellValue::Error(CellError::NA));
         assert_eq!(val_at(&wb, s0, 4, 0), CellValue::Error(CellError::NA));
-        assert_eq!(str_at(&wb, s0, 4, 1), "Total");
+        assert_eq!(str_at(&wb, s0, 4, 1), "");
         assert_eq!(num_at(&wb, s0, 4, 2), 30.0);
-        assert_eq!(str_at(&wb, s0, 5, 0), "Total");
+        assert_eq!(str_at(&wb, s0, 5, 0), "Grand Total");
         assert_eq!(str_at(&wb, s0, 5, 1), "");
         assert_eq!(num_at(&wb, s0, 5, 2), 60.0);
     }

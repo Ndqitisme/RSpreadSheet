@@ -97,12 +97,16 @@ test('a pivot table with two levels of rows shows a total for each group', async
   await dialog.getByLabel('Cách tính').selectOption('Đếm');
   await s.keys.press('Enter');
   await dialog.waitFor({ state: 'detached' });
-  assert.deepEqual(await table(s, 5, 3), [
+  // Excel marks the total of a group with its key and an empty second column.
+  assert.deepEqual(await table(s, 8, 3), [
     ['Kho', 'Hàng', 'Tiền'],
     ['Bắc', 'Đinh', '1'],
     ['Bắc', 'Ốc', '1'],
-    ['Bắc', 'Tổng', '2'],
+    ['Bắc', '', '2'],
     ['Nam', 'Đinh', '1'],
+    ['Nam', 'Ốc', '1'],
+    ['Nam', '', '2'],
+    ['Tổng Cuối', '', '4'],
   ]);
   await s.keys.press('Control+z');
   assert.equal((await s.call('listSheets')).length, 1);

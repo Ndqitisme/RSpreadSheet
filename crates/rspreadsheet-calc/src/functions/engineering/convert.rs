@@ -6,7 +6,7 @@ use rspreadsheet_model::CellError;
 use crate::eval::EvalSession;
 use crate::value::EvalValue;
 
-use super::{arg_num, arg_text, finite_or_num};
+use super::{arg_num_no_bool, arg_text, finite_or_num};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UnitGroup {
@@ -157,7 +157,7 @@ const fn u(symbol: &'static str, group: UnitGroup, factor: f64, prefix: PrefixSc
 const UNITS: &[UnitSpec] = &[
     // Weight & mass (base: gram)
     u("g", UnitGroup::Weight, 1.0, PrefixScale::Linear),
-    u("sg", UnitGroup::Weight, 14_593.902_937_206_4, PrefixScale::None),
+    u("sg", UnitGroup::Weight, 14593.902937206365, PrefixScale::None),
     u("lbm", UnitGroup::Weight, 453.592_37, PrefixScale::None),
     u("u", UnitGroup::Weight, 1.660_538_782e-24, PrefixScale::Linear),
     u("ozm", UnitGroup::Weight, 28.349_523_125, PrefixScale::None),
@@ -166,6 +166,7 @@ const UNITS: &[UnitSpec] = &[
     u("shweight", UnitGroup::Weight, 45_359.237, PrefixScale::None),
     u("uk_cwt", UnitGroup::Weight, 50_802.345_44, PrefixScale::None),
     u("lcwt", UnitGroup::Weight, 50_802.345_44, PrefixScale::None),
+    u("hweight", UnitGroup::Weight, 50_802.345_44, PrefixScale::None),
     u("stone", UnitGroup::Weight, 6_350.293_18, PrefixScale::None),
     u("ton", UnitGroup::Weight, 907_184.74, PrefixScale::None),
     u("brton", UnitGroup::Weight, 1_016_046.908_8, PrefixScale::None),
@@ -181,12 +182,12 @@ const UNITS: &[UnitSpec] = &[
     u("ang", UnitGroup::Distance, 1e-10, PrefixScale::Linear),
     u("ell", UnitGroup::Distance, 1.143, PrefixScale::None),
     u("ly", UnitGroup::Distance, 9_460_730_472_580_800.0, PrefixScale::Linear),
-    u("parsec", UnitGroup::Distance, 30_856_775_812_815_500.0, PrefixScale::Linear),
-    u("pc", UnitGroup::Distance, 30_856_775_812_815_500.0, PrefixScale::Linear),
-    u("Picapt", UnitGroup::Distance, 0.000_352_777_777_777_777_8, PrefixScale::None),
-    u("Pica", UnitGroup::Distance, 0.000_352_777_777_777_777_8, PrefixScale::None),
-    u("pica", UnitGroup::Distance, 0.004_233_333_333_333_333, PrefixScale::None),
-    u("survey_mi", UnitGroup::Distance, 1_609.347_218_694_44, PrefixScale::None),
+    u("parsec", UnitGroup::Distance, 3.085_677_581_281_553_2e16, PrefixScale::Linear),
+    u("pc", UnitGroup::Distance, 3.085_677_581_281_553_2e16, PrefixScale::Linear),
+    u("Picapt", UnitGroup::Distance, 0.00035277777777777776, PrefixScale::None),
+    u("Pica", UnitGroup::Distance, 0.00035277777777777776, PrefixScale::None),
+    u("pica", UnitGroup::Distance, 0.004233333333333334, PrefixScale::None),
+    u("survey_mi", UnitGroup::Distance, 1609.3472186944373, PrefixScale::None),
     // Time (base: second)
     u("yr", UnitGroup::Time, 31_557_600.0, PrefixScale::None),
     u("day", UnitGroup::Time, 86_400.0, PrefixScale::None),
@@ -202,8 +203,8 @@ const UNITS: &[UnitSpec] = &[
     u("atm", UnitGroup::Pressure, 101_325.0, PrefixScale::Linear),
     u("at", UnitGroup::Pressure, 101_325.0, PrefixScale::Linear),
     u("mmHg", UnitGroup::Pressure, 133.322, PrefixScale::Linear),
-    u("psi", UnitGroup::Pressure, 6_894.757_293_168_36, PrefixScale::None),
-    u("Torr", UnitGroup::Pressure, 133.322_368_421_053, PrefixScale::None),
+    u("psi", UnitGroup::Pressure, 6894.757293168362, PrefixScale::None),
+    u("Torr", UnitGroup::Pressure, 133.32236842105263, PrefixScale::None),
     // Force (base: Newton)
     u("N", UnitGroup::Force, 1.0, PrefixScale::Linear),
     u("dyn", UnitGroup::Force, 1e-5, PrefixScale::Linear),
@@ -217,16 +218,16 @@ const UNITS: &[UnitSpec] = &[
     u("cal", UnitGroup::Energy, 4.1868, PrefixScale::Linear),
     u("eV", UnitGroup::Energy, 1.602_176_487e-19, PrefixScale::Linear),
     u("ev", UnitGroup::Energy, 1.602_176_487e-19, PrefixScale::Linear),
-    u("HPh", UnitGroup::Energy, 2_684_519.537_696_17, PrefixScale::None),
-    u("hh", UnitGroup::Energy, 2_684_519.537_696_17, PrefixScale::None),
+    u("HPh", UnitGroup::Energy, 2684519.537696173, PrefixScale::None),
+    u("hh", UnitGroup::Energy, 2684519.537696173, PrefixScale::None),
     u("Wh", UnitGroup::Energy, 3_600.0, PrefixScale::Linear),
     u("wh", UnitGroup::Energy, 3_600.0, PrefixScale::Linear),
-    u("flb", UnitGroup::Energy, 1.355_817_948_331_4, PrefixScale::None),
+    u("flb", UnitGroup::Energy, 1.3558179483314003, PrefixScale::None),
     u("BTU", UnitGroup::Energy, 1_055.055_852_62, PrefixScale::None),
     u("btu", UnitGroup::Energy, 1_055.055_852_62, PrefixScale::None),
     // Power (base: Watt)
-    u("HP", UnitGroup::Power, 745.699_871_582_27, PrefixScale::None),
-    u("h", UnitGroup::Power, 745.699_871_582_27, PrefixScale::None),
+    u("HP", UnitGroup::Power, 745.6998715822702, PrefixScale::None),
+    u("h", UnitGroup::Power, 745.6998715822702, PrefixScale::None),
     u("PS", UnitGroup::Power, 735.498_75, PrefixScale::None),
     u("W", UnitGroup::Power, 1.0, PrefixScale::Linear),
     u("w", UnitGroup::Power, 1.0, PrefixScale::Linear),
@@ -266,26 +267,26 @@ const UNITS: &[UnitSpec] = &[
     u("ft^3", UnitGroup::Volume, 0.028_316_846_592, PrefixScale::None),
     u("in3", UnitGroup::Volume, 0.000_016_387_064, PrefixScale::None),
     u("in^3", UnitGroup::Volume, 0.000_016_387_064, PrefixScale::None),
-    u("ly3", UnitGroup::Volume, 8.467_866_646_237_15e47, PrefixScale::None),
-    u("ly^3", UnitGroup::Volume, 8.467_866_646_237_15e47, PrefixScale::None),
+    u("ly3", UnitGroup::Volume, 8.467866646237152e47, PrefixScale::None),
+    u("ly^3", UnitGroup::Volume, 8.467866646237152e47, PrefixScale::None),
     u("m3", UnitGroup::Volume, 1.0, PrefixScale::Cubed),
     u("m^3", UnitGroup::Volume, 1.0, PrefixScale::Cubed),
-    u("mi3", UnitGroup::Volume, 4_168_181_825.440_58, PrefixScale::None),
-    u("mi^3", UnitGroup::Volume, 4_168_181_825.440_58, PrefixScale::None),
+    u("mi3", UnitGroup::Volume, 4168181825.4405794, PrefixScale::None),
+    u("mi^3", UnitGroup::Volume, 4168181825.4405794, PrefixScale::None),
     u("yd3", UnitGroup::Volume, 0.764_554_857_984, PrefixScale::None),
     u("yd^3", UnitGroup::Volume, 0.764_554_857_984, PrefixScale::None),
     u("Nmi3", UnitGroup::Volume, 6_352_182_208.0, PrefixScale::None),
     u("Nmi^3", UnitGroup::Volume, 6_352_182_208.0, PrefixScale::None),
-    u("Picapt3", UnitGroup::Volume, 4.390_395_661_865_57e-11, PrefixScale::None),
-    u("Picapt^3", UnitGroup::Volume, 4.390_395_661_865_57e-11, PrefixScale::None),
-    u("Pica3", UnitGroup::Volume, 4.390_395_661_865_57e-11, PrefixScale::None),
-    u("Pica^3", UnitGroup::Volume, 4.390_395_661_865_57e-11, PrefixScale::None),
+    u("Picapt3", UnitGroup::Volume, 4.390395661865569e-11, PrefixScale::None),
+    u("Picapt^3", UnitGroup::Volume, 4.390395661865569e-11, PrefixScale::None),
+    u("Pica3", UnitGroup::Volume, 4.390395661865569e-11, PrefixScale::None),
+    u("Pica^3", UnitGroup::Volume, 4.390395661865569e-11, PrefixScale::None),
     u("GRT", UnitGroup::Volume, 2.831_684_659_2, PrefixScale::None),
     u("regton", UnitGroup::Volume, 2.831_684_659_2, PrefixScale::None),
     u("MTON", UnitGroup::Volume, 1.132_673_863_68, PrefixScale::None),
     // Area (base: square meter)
     u("uk_acre", UnitGroup::Area, 4_046.856_422_4, PrefixScale::None),
-    u("us_acre", UnitGroup::Area, 4_046.872_609_874_25, PrefixScale::None),
+    u("us_acre", UnitGroup::Area, 4046.872609874252, PrefixScale::None),
     u("ang2", UnitGroup::Area, 1e-20, PrefixScale::Squared),
     u("ang^2", UnitGroup::Area, 1e-20, PrefixScale::Squared),
     u("ar", UnitGroup::Area, 100.0, PrefixScale::Linear),
@@ -294,8 +295,8 @@ const UNITS: &[UnitSpec] = &[
     u("ha", UnitGroup::Area, 10_000.0, PrefixScale::None),
     u("in2", UnitGroup::Area, 0.000_645_16, PrefixScale::None),
     u("in^2", UnitGroup::Area, 0.000_645_16, PrefixScale::None),
-    u("ly2", UnitGroup::Area, 8.950_542_107_481_89e31, PrefixScale::None),
-    u("ly^2", UnitGroup::Area, 8.950_542_107_481_89e31, PrefixScale::None),
+    u("ly2", UnitGroup::Area, 8.950542107481893e31, PrefixScale::None),
+    u("ly^2", UnitGroup::Area, 8.950542107481893e31, PrefixScale::None),
     u("m2", UnitGroup::Area, 1.0, PrefixScale::Squared),
     u("m^2", UnitGroup::Area, 1.0, PrefixScale::Squared),
     u("Morgen", UnitGroup::Area, 2_500.0, PrefixScale::None),
@@ -313,8 +314,8 @@ const UNITS: &[UnitSpec] = &[
     u("bit", UnitGroup::Information, 1.0, PrefixScale::Linear),
     u("byte", UnitGroup::Information, 8.0, PrefixScale::Linear),
     // Speed (base: m/s)
-    u("admkn", UnitGroup::Speed, 0.514_773_333_333_333, PrefixScale::None),
-    u("kn", UnitGroup::Speed, 0.514_444_444_444_444, PrefixScale::None),
+    u("admkn", UnitGroup::Speed, 0.5147733333333333, PrefixScale::None),
+    u("kn", UnitGroup::Speed, 0.5144444444444445, PrefixScale::None),
     u("m/h", UnitGroup::Speed, 2.777_777_777_777_778e-4, PrefixScale::Linear),
     u("m/hr", UnitGroup::Speed, 2.777_777_777_777_778e-4, PrefixScale::Linear),
     u("m/s", UnitGroup::Speed, 1.0, PrefixScale::Linear),
@@ -370,7 +371,7 @@ pub(super) fn fn_convert(session: &mut EvalSession<'_>, args: &[EvalValue]) -> E
     if args.len() != 3 {
         return EvalValue::error(CellError::Value);
     }
-    let value = match arg_num(session, &args[0]) {
+    let value = match arg_num_no_bool(session, &args[0]) {
         Ok(v) => v,
         Err(e) => return EvalValue::error(e),
     };

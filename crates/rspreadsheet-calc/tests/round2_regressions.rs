@@ -688,16 +688,16 @@ fn regression_r1_groupby_hierarchy_subtotals_field_relationship_and_filter_heade
         // Expected hierarchy (East total 110 > West total 50; within East: A 100 > B 10):
         // F1: East, A, 100
         // F2: East, B, 10
-        // F3: East, Total/Tổng, 110 (single subtotal!)
+        // F3: East, "", 110 (single subtotal!)
         // F4: West, A, 50
-        // F5: West, Total/Tổng, 50
-        // F6: Total/Tổng, "", 160
+        // F5: West, "", 50
+        // F6: Grand Total/Tổng Cuối, "", 160
         let mut east_subtotal_rows = 0;
         for r in 0..10 {
             if val_at(&wb, s0, r, 5) != CellValue::Empty
                 && str_at(&wb, s0, r, 5) == "East"
                 && val_at(&wb, s0, r, 6) != CellValue::Empty
-                && matches!(str_at(&wb, s0, r, 6).as_str(), "Total" | "Tổng")
+                && str_at(&wb, s0, r, 6).is_empty()
             {
                 east_subtotal_rows += 1;
                 assert_eq!(num_at(&wb, s0, r, 7), 110.0);
@@ -738,7 +738,7 @@ fn regression_r1_groupby_hierarchy_subtotals_field_relationship_and_filter_heade
         set_formula(&mut wb, &mut calc, s0, 0, 5, "=GROUPBY(A2:C4,D2:D4,SUM,0,2)");
         calc.recalculate_dirty(&mut wb, &[]);
 
-        // Level-2 subtotal for (E, X, Total) = 30, level-1 subtotal for (E, Total, "") = 60, Grand = 60
+        // Level-2 subtotal for (E, X, "") = 30, level-1 subtotal for (E, "", "") = 60, Grand = 60
         let mut found_ex_sub = false;
         let mut found_e_sub = false;
         for r in 0..10 {
@@ -752,10 +752,10 @@ fn regression_r1_groupby_hierarchy_subtotals_field_relationship_and_filter_heade
                 } else {
                     String::new()
                 };
-                if s1 == "X" && matches!(s2.as_str(), "Total" | "Tổng") {
+                if s1 == "X" && s2.is_empty() {
                     assert_eq!(num_at(&wb, s0, r, 8), 30.0);
                     found_ex_sub = true;
-                } else if matches!(s1.as_str(), "Total" | "Tổng") && s2.is_empty() {
+                } else if s1.is_empty() && s2.is_empty() {
                     assert_eq!(num_at(&wb, s0, r, 8), 60.0);
                     found_e_sub = true;
                 }
@@ -873,13 +873,13 @@ fn regression_r1_pivotby_subtotals_sort_by_value_out_of_range_and_percentof_rela
         );
         calc.recalculate_dirty(&mut wb, &[]);
 
-        // Find R1 subtotal row (col 6 = "R1", col 7 = Total/Tổng) and C1 subtotal col (row 0 = "C1", row 1 = Total/Tổng)
+        // Find R1 subtotal row (col 6 = "R1", col 7 = "") and C1 subtotal col (row 0 = "C1", row 1 = "")
         let mut found_r1_sub = false;
         for r in 2..12 {
             if val_at(&wb, s0, r, 6) != CellValue::Empty
                 && str_at(&wb, s0, r, 6) == "R1"
                 && val_at(&wb, s0, r, 7) != CellValue::Empty
-                && matches!(str_at(&wb, s0, r, 7).as_str(), "Total" | "Tổng")
+                && str_at(&wb, s0, r, 7).is_empty()
             {
                 found_r1_sub = true;
             }
@@ -889,7 +889,7 @@ fn regression_r1_pivotby_subtotals_sort_by_value_out_of_range_and_percentof_rela
             if val_at(&wb, s0, 0, c) != CellValue::Empty
                 && str_at(&wb, s0, 0, c) == "C1"
                 && val_at(&wb, s0, 1, c) != CellValue::Empty
-                && matches!(str_at(&wb, s0, 1, c).as_str(), "Total" | "Tổng")
+                && str_at(&wb, s0, 1, c).is_empty()
             {
                 found_c1_sub = true;
             }

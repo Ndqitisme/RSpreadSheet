@@ -24,12 +24,16 @@ use crate::ast::{
 };
 use crate::criteria::{CmpOp, CompiledCriteria};
 use crate::functions;
+use crate::functions::lambda_agg::{LambdaSource, callable_for, is_nested_array, single_result};
 use crate::graph::CalcGraph;
 use crate::value::{
     Array2D, CustomEvalContext, EvalScalar, EvalValue, LambdaCallable, LexicalEnv, ResolvedArea,
-    ResolvedRef, ScalarKey, SheetTarget, excel_scalar_cmp, excel_scalar_eq,
+    ResolvedRef, ScalarKey, SheetTarget, TextInputLocaleScope, excel_scalar_cmp, excel_scalar_eq,
     fold_unicode_lowercase, parse_scalar_text_to_number,
 };
+
+/// Most areas an intersection of unions may produce.
+const MAX_INTERSECTION_AREAS: usize = 4096;
 
 /// Maximum nested formula / recursive `LAMBDA` call depth before returning `#CALC!` safely.
 pub const MAX_EVAL_DEPTH: usize = 256;
@@ -239,7 +243,7 @@ struct ChooseMultiState<'b> {
 
 struct MapVmState {
     callable: LambdaCallable,
-    input_arrays: Vec<Array2D>,
+    sources: Vec<LambdaSource>,
     rows: usize,
     cols: usize,
     next_idx: usize,
@@ -250,7 +254,7 @@ struct MapVmState {
 
 struct ReduceScanVmState {
     callable: LambdaCallable,
-    arr: Array2D,
+    source: LambdaSource,
     acc: EvalValue,
     next_idx: usize,
     is_scan: bool,
@@ -268,7 +272,7 @@ struct MakeArrayVmState {
 
 struct ByAxisVmState {
     callable: LambdaCallable,
-    arr: Array2D,
+    source: LambdaSource,
     by_row: bool,
     next_idx: usize,
     total: usize,
@@ -457,6 +461,7 @@ pub struct EvalSession<'a> {
     pub(crate) legacy_implicit_intersection: bool,
     /// Reusable value stacks for nested `eval_expr` invocations (avoids per-eval `Vec` churn).
     pub(crate) vm_vals_pool: Vec<Vec<EvalValue>>,
+    pub(crate) _text_input_locale: TextInputLocaleScope,
 }
 
 impl<'a> EvalSession<'a> {
@@ -2336,6 +2341,10 @@ impl<'a> EvalSession<'a> {
                     }
                 }
             }
+            // A formula without dynamic-array metadata shows the first value of an array.
+            EvalValue::Array(arr) if self.legacy_implicit_intersection && !arr.is_single() => {
+                EvalValue::Scalar(arr.get(0, 0).clone())
+            }
             other => other,
         }
     }
@@ -3272,7 +3281,13 @@ impl<'a> EvalSession<'a> {
                             BuiltinOrLambda::Named(raw_name) => {
                                 if !env.is_empty() {
                                     let lower = raw_name.to_lowercase();
-                                    if let Some(bound) = env.get(&lower) {
+                                    // A variable that holds no function leaves the built-in of the same name
+                                    // callable: `LET(sum, 5, SUM(sum, 1))`.
+                                    let bound = env.get(&lower).filter(|b| {
+                                        matches!(b, EvalValue::Callable(_))
+                                            || !functions::is_known_builtin(&ascii_upper_cow(raw_name))
+                                    });
+                                    if let Some(bound) = bound {
                                         if let EvalValue::Callable(LambdaCallable::EtaBuiltin(
                                             ref eta_upper,
                                         )) = bound
@@ -3659,38 +3674,34 @@ impl<'a> EvalSession<'a> {
             vm.vals.push(EvalValue::error(CellError::Value));
             return None;
         }
-        let callable = match functions::lambda_agg::extract_callable(&eval_args[eval_args.len() - 1]) {
-            Ok(c) => c.clone(),
+        let array_count = eval_args.len() - 1;
+        let callable = match callable_for(&eval_args[array_count], array_count) {
+            Ok(c) => c,
             Err(e) => {
                 vm.vals.push(EvalValue::error(e));
                 return None;
             }
         };
-        let mut input_arrays = Vec::with_capacity(eval_args.len() - 1);
-        let mut rows = 1usize;
-        let mut cols = 1usize;
-        for (idx, arg) in eval_args[..eval_args.len() - 1].iter().enumerate() {
-            let arr = match self.to_array(arg) {
-                Ok(a) => a,
+        let mut sources = Vec::with_capacity(array_count);
+        for arg in &eval_args[..array_count] {
+            match LambdaSource::from_arg(self, arg) {
+                Ok(source) => sources.push(source),
                 Err(e) => {
                     vm.vals.push(EvalValue::error(e));
                     return None;
                 }
-            };
-            if idx == 0 {
-                rows = arr.rows;
-                cols = arr.cols;
-            } else if arr.rows != rows || arr.cols != cols {
-                vm.vals.push(EvalValue::error(CellError::Value));
-                return None;
             }
-            input_arrays.push(arr);
+        }
+        let (rows, cols) = (sources[0].rows(), sources[0].cols());
+        if sources.iter().any(|s| s.rows() != rows || s.cols() != cols) {
+            vm.vals.push(EvalValue::error(CellError::Value));
+            return None;
         }
         let total = rows * cols;
-        let call_args = vec![EvalValue::Omitted; input_arrays.len()];
+        let call_args = vec![EvalValue::Omitted; sources.len()];
         let state = Box::new(MapVmState {
             callable,
-            input_arrays,
+            sources,
             rows,
             cols,
             next_idx: 0,
@@ -3709,19 +3720,15 @@ impl<'a> EvalSession<'a> {
         vm: &mut EvalVm<'b>,
     ) -> Option<VmStep> {
         if let Some(res) = incoming {
-            if matches!(&res, EvalValue::Array(a) if !a.is_single()) {
-                state.out.push(EvalScalar::Error(CellError::Calc));
-            } else {
-                state.out.push(self.to_scalar(&res));
-            }
+            state.out.push(single_result(self, &res));
         }
         while state.next_idx < state.total {
             let idx = state.next_idx;
             state.next_idx += 1;
             let r = idx / state.cols;
             let c = idx % state.cols;
-            for (k, arr) in state.input_arrays.iter().enumerate() {
-                state.call_args[k] = EvalValue::Scalar(arr.get(r, c).clone());
+            for (k, source) in state.sources.iter().enumerate() {
+                state.call_args[k] = source.cell(r, c);
             }
             let task_mark = vm.tasks.len();
             if let Some(step) = self.prepare_callable_for_vm(&state.callable, &state.call_args, vm)
@@ -3730,11 +3737,7 @@ impl<'a> EvalSession<'a> {
                 return Some(step);
             }
             let res = vm.vals.pop().expect("immediate MAP callable result");
-            if matches!(&res, EvalValue::Array(a) if !a.is_single()) {
-                state.out.push(EvalScalar::Error(CellError::Calc));
-            } else {
-                state.out.push(self.to_scalar(&res));
-            }
+            state.out.push(single_result(self, &res));
         }
         if state.rows == 1 && state.cols == 1 {
             vm.vals.push(EvalValue::Scalar(state.out.pop().unwrap()));
@@ -3756,19 +3759,15 @@ impl<'a> EvalSession<'a> {
             vm.vals.push(EvalValue::error(CellError::Value));
             return None;
         }
-        let arr = match self.to_array(&eval_args[1]) {
-            Ok(a) => a,
+        let source = match LambdaSource::from_arg(self, &eval_args[1]) {
+            Ok(source) => source,
             Err(e) => {
                 vm.vals.push(EvalValue::error(e));
                 return None;
             }
         };
-        if arr.values.is_empty() {
-            vm.vals.push(EvalValue::error(CellError::Calc));
-            return None;
-        }
-        let callable = match functions::lambda_agg::extract_callable(&eval_args[2]) {
-            Ok(c) => c.clone(),
+        let callable = match callable_for(&eval_args[2], 2) {
+            Ok(c) => c,
             Err(e) => {
                 vm.vals.push(EvalValue::error(e));
                 return None;
@@ -3776,14 +3775,14 @@ impl<'a> EvalSession<'a> {
         };
         let has_init = !eval_args[0].is_omitted();
         let mut out = if is_scan {
-            Vec::with_capacity(arr.values.len())
+            Vec::with_capacity(source.rows() * source.cols())
         } else {
             Vec::new()
         };
         let (acc, next_idx) = if has_init {
             (eval_args[0].clone(), 0usize)
         } else {
-            let first = EvalValue::Scalar(arr.values[0].clone());
+            let first = source.cell(0, 0);
             if is_scan {
                 out.push(self.to_scalar(&first));
             }
@@ -3791,7 +3790,7 @@ impl<'a> EvalSession<'a> {
         };
         let state = Box::new(ReduceScanVmState {
             callable,
-            arr,
+            source,
             acc,
             next_idx,
             is_scan,
@@ -3810,17 +3809,14 @@ impl<'a> EvalSession<'a> {
         if let Some(res) = incoming {
             state.acc = res;
             if state.is_scan {
-                if matches!(&state.acc, EvalValue::Array(a) if !a.is_single()) {
-                    state.out.push(EvalScalar::Error(CellError::Calc));
-                } else {
-                    state.out.push(self.to_scalar(&state.acc));
-                }
+                state.out.push(single_result(self, &state.acc));
             }
         }
-        while state.next_idx < state.arr.values.len() {
-            let item = state.arr.values[state.next_idx].clone();
+        let cols = state.source.cols();
+        while state.next_idx < state.source.rows() * cols {
+            let item = state.source.cell(state.next_idx / cols, state.next_idx % cols);
             state.next_idx += 1;
-            let call_pair = [state.acc.clone(), EvalValue::Scalar(item)];
+            let call_pair = [state.acc.clone(), item];
             let task_mark = vm.tasks.len();
             if let Some(step) = self.prepare_callable_for_vm(&state.callable, &call_pair, vm) {
                 vm.tasks
@@ -3830,17 +3826,13 @@ impl<'a> EvalSession<'a> {
             let res = vm.vals.pop().expect("immediate REDUCE/SCAN callable result");
             state.acc = res;
             if state.is_scan {
-                if matches!(&state.acc, EvalValue::Array(a) if !a.is_single()) {
-                    state.out.push(EvalScalar::Error(CellError::Calc));
-                } else {
-                    state.out.push(self.to_scalar(&state.acc));
-                }
+                state.out.push(single_result(self, &state.acc));
             }
         }
         if state.is_scan {
             vm.vals.push(EvalValue::Array(Array2D::new(
-                state.arr.rows,
-                state.arr.cols,
+                state.source.rows(),
+                state.source.cols(),
                 state.out,
             )));
         } else {
@@ -3898,8 +3890,8 @@ impl<'a> EvalSession<'a> {
             vm.vals.push(EvalValue::error(CellError::Num));
             return None;
         };
-        let callable = match functions::lambda_agg::extract_callable(&eval_args[2]) {
-            Ok(c) => c.clone(),
+        let callable = match callable_for(&eval_args[2], 2) {
+            Ok(c) => c,
             Err(e) => {
                 vm.vals.push(EvalValue::error(e));
                 return None;
@@ -3924,11 +3916,7 @@ impl<'a> EvalSession<'a> {
         vm: &mut EvalVm<'b>,
     ) -> Option<VmStep> {
         if let Some(res) = incoming {
-            if matches!(&res, EvalValue::Array(a) if !a.is_single()) {
-                state.out.push(EvalScalar::Error(CellError::Calc));
-            } else {
-                state.out.push(self.to_scalar(&res));
-            }
+            state.out.push(single_result(self, &res));
         }
         while state.next_idx < state.total {
             let idx = state.next_idx;
@@ -3943,11 +3931,7 @@ impl<'a> EvalSession<'a> {
                 return Some(step);
             }
             let res = vm.vals.pop().expect("immediate MAKEARRAY callable result");
-            if matches!(&res, EvalValue::Array(a) if !a.is_single()) {
-                state.out.push(EvalScalar::Error(CellError::Calc));
-            } else {
-                state.out.push(self.to_scalar(&res));
-            }
+            state.out.push(single_result(self, &res));
         }
         vm.vals
             .push(EvalValue::Array(Array2D::new(state.rows, state.cols, state.out)));
@@ -3965,28 +3949,29 @@ impl<'a> EvalSession<'a> {
             vm.vals.push(EvalValue::error(CellError::Value));
             return None;
         }
-        let arr = match self.to_array(&eval_args[0]) {
-            Ok(a) => a,
-            Err(e) => {
-                vm.vals.push(EvalValue::error(e));
-                return None;
-            }
-        };
         if eval_args.len() == 1 || eval_args[1].is_omitted() {
-            vm.vals.push(EvalValue::Array(arr));
+            let rows = self.to_array(&eval_args[0]);
+            vm.vals.push(rows.map_or_else(EvalValue::error, EvalValue::Array));
             return None;
         }
-        let callable = match functions::lambda_agg::extract_callable(&eval_args[1]) {
-            Ok(c) => c.clone(),
+        let source = match LambdaSource::from_arg(self, &eval_args[0]) {
+            Ok(source) => source,
             Err(e) => {
                 vm.vals.push(EvalValue::error(e));
                 return None;
             }
         };
-        let total = if by_row { arr.rows } else { arr.cols };
+        let callable = match callable_for(&eval_args[1], 1) {
+            Ok(c) => c,
+            Err(e) => {
+                vm.vals.push(EvalValue::error(e));
+                return None;
+            }
+        };
+        let total = if by_row { source.rows() } else { source.cols() };
         let state = Box::new(ByAxisVmState {
             callable,
-            arr,
+            source,
             by_row,
             next_idx: 0,
             total,
@@ -4003,34 +3988,28 @@ impl<'a> EvalSession<'a> {
         vm: &mut EvalVm<'b>,
     ) -> Option<VmStep> {
         if let Some(res) = incoming {
-            if matches!(&res, EvalValue::Array(a) if !a.is_single()) {
+            if is_nested_array(&res) {
                 vm.vals.push(EvalValue::error(CellError::Calc));
                 return None;
             }
             state.out.push(self.to_scalar(&res));
         }
+        let (rows, cols) = (state.source.rows(), state.source.cols());
         while state.next_idx < state.total {
             let idx = state.next_idx;
             state.next_idx += 1;
-            let slice_val = if state.by_row {
-                let slice: Vec<EvalScalar> = (0..state.arr.cols)
-                    .map(|c| state.arr.get(idx, c).clone())
-                    .collect();
-                EvalValue::Array(Array2D::new(1, state.arr.cols, slice))
+            let single_arg = [if state.by_row {
+                state.source.block(idx, 0, 1, cols)
             } else {
-                let slice: Vec<EvalScalar> = (0..state.arr.rows)
-                    .map(|r| state.arr.get(r, idx).clone())
-                    .collect();
-                EvalValue::Array(Array2D::new(state.arr.rows, 1, slice))
-            };
-            let single_arg = [slice_val];
+                state.source.block(0, idx, rows, 1)
+            }];
             let task_mark = vm.tasks.len();
             if let Some(step) = self.prepare_callable_for_vm(&state.callable, &single_arg, vm) {
                 vm.tasks.insert(task_mark, VmTask::ContinueByAxis(state));
                 return Some(step);
             }
             let res = vm.vals.pop().expect("immediate BYROW/BYCOL callable result");
-            if matches!(&res, EvalValue::Array(a) if !a.is_single()) {
+            if is_nested_array(&res) {
                 vm.vals.push(EvalValue::error(CellError::Calc));
                 return None;
             }
@@ -4038,10 +4017,10 @@ impl<'a> EvalSession<'a> {
         }
         if state.by_row {
             vm.vals
-                .push(EvalValue::Array(Array2D::new(state.arr.rows, 1, state.out)));
+                .push(EvalValue::Array(Array2D::new(rows, 1, state.out)));
         } else {
             vm.vals
-                .push(EvalValue::Array(Array2D::new(1, state.arr.cols, state.out)));
+                .push(EvalValue::Array(Array2D::new(1, cols, state.out)));
         }
         None
     }
@@ -4096,20 +4075,21 @@ impl<'a> EvalSession<'a> {
                 env,
                 owner_sheet,
             } => {
-                if eval_args.len() > params.len() {
-                    vm.vals.push(EvalValue::error(CellError::Value));
-                    return None;
+                match LambdaCallable::bind_args(params, eval_args, env) {
+                    Ok(scope) => Some(VmStep::EvalDeferred(Box::new(DeferredAstCall {
+                        sheet: *owner_sheet,
+                        ast: Arc::clone(body),
+                        env: scope,
+                    }))),
+                    Err(e) => {
+                        vm.vals.push(EvalValue::error(e));
+                        None
+                    }
                 }
-                let mut child_map = (**env).clone();
-                for (idx, param_name) in params.iter().enumerate() {
-                    let val = eval_args.get(idx).cloned().unwrap_or(EvalValue::Omitted);
-                    child_map.insert(param_name.to_lowercase(), val);
-                }
-                Some(VmStep::EvalDeferred(Box::new(DeferredAstCall {
-                    sheet: *owner_sheet,
-                    ast: Arc::clone(body),
-                    env: Arc::new(child_map),
-                })))
+            }
+            LambdaCallable::Row(_) => {
+                vm.vals.push(EvalValue::error(CellError::Value));
+                None
             }
         }
     }
@@ -4161,8 +4141,7 @@ impl<'a> EvalSession<'a> {
             Ok(a) => a,
             Err(e) => Array2D::single(EvalScalar::Error(e)),
         };
-        let rows = cond_arr.rows.max(t_arr.rows).max(f_arr.rows);
-        let cols = cond_arr.cols.max(t_arr.cols).max(f_arr.cols);
+        let (rows, cols) = Array2D::broadcast_shape(&[&cond_arr, &t_arr, &f_arr]);
         let mut out = Vec::with_capacity(rows * cols);
         for r in 0..rows {
             for c in 0..cols {
@@ -4589,8 +4568,7 @@ impl<'a> EvalSession<'a> {
             Ok(b) => b,
             Err(e) => return EvalValue::error(e),
         };
-        let out_rows = arr_a.rows.max(arr_b.rows);
-        let out_cols = arr_a.cols.max(arr_b.cols);
+        let (out_rows, out_cols) = Array2D::broadcast_shape(&[&arr_a, &arr_b]);
         let date1904 = self.date1904();
         let culture = *self.culture;
         let mut values = Vec::with_capacity(out_rows * out_cols);
@@ -4682,19 +4660,35 @@ impl<'a> EvalSession<'a> {
         let (EvalValue::Reference(r1), EvalValue::Reference(r2)) = (lhs, rhs) else {
             return EvalValue::error(CellError::Value);
         };
-        let (Some(a1), Some(a2)) = (r1.first_area(), r2.first_area()) else {
-            return EvalValue::error(CellError::Ref);
-        };
-        if a1.target != a2.target || !a1.rect.intersects(a2.rect) {
+        // Every area of a union takes part: `(A1:A9,C1:C9) A3:F3` is `(A3,C3)`.
+        let mut areas = Vec::new();
+        for a1 in &r1.areas {
+            for a2 in &r2.areas {
+                if a1.target != a2.target {
+                    return EvalValue::error(CellError::Value);
+                }
+                if a1.rect.intersects(a2.rect) {
+                    if areas.len() >= MAX_INTERSECTION_AREAS {
+                        return EvalValue::error(CellError::Value);
+                    }
+                    areas.push(ResolvedArea {
+                        target: a1.target.clone(),
+                        rect: VisualRect {
+                            top_row: a1.rect.top_row.max(a2.rect.top_row),
+                            left_col: a1.rect.left_col.max(a2.rect.left_col),
+                            bottom_row: a1.rect.bottom_row.min(a2.rect.bottom_row),
+                            right_col: a1.rect.right_col.min(a2.rect.right_col),
+                        },
+                        whole_row_span: false,
+                        whole_col_span: false,
+                    });
+                }
+            }
+        }
+        if areas.is_empty() {
             return EvalValue::error(CellError::Null);
         }
-        let rect = VisualRect {
-            top_row: a1.rect.top_row.max(a2.rect.top_row),
-            left_col: a1.rect.left_col.max(a2.rect.left_col),
-            bottom_row: a1.rect.bottom_row.min(a2.rect.bottom_row),
-            right_col: a1.rect.right_col.min(a2.rect.right_col),
-        };
-        EvalValue::Reference(ResolvedRef::single(a1.target.clone(), rect, false, false))
+        EvalValue::Reference(ResolvedRef { areas })
     }
 
     fn eval_ref_union(&self, lhs: EvalValue, rhs: EvalValue) -> EvalValue {
@@ -4739,17 +4733,12 @@ impl<'a> EvalSession<'a> {
                 env,
                 owner_sheet,
             } => {
-                if args.len() > params.len() {
-                    return EvalValue::error(CellError::Value);
+                match LambdaCallable::bind_args(params, args, env) {
+                    Ok(scope) => self.eval_expr(*owner_sheet, body, &scope),
+                    Err(e) => EvalValue::error(e),
                 }
-                let mut child_map = (**env).clone();
-                for (idx, param_name) in params.iter().enumerate() {
-                    let val = args.get(idx).cloned().unwrap_or(EvalValue::Omitted);
-                    child_map.insert(param_name.to_lowercase(), val);
-                }
-                let child_env = Arc::new(child_map);
-                self.eval_expr(*owner_sheet, body, &child_env)
             }
+            LambdaCallable::Row(_) => EvalValue::error(CellError::Value),
         }
     }
 
@@ -4811,8 +4800,7 @@ impl<'a> EvalSession<'a> {
             Ok(v) => v,
             Err(e) => return EvalValue::error(e),
         };
-        let rows = arr_a.rows.max(arr_b.rows);
-        let cols = arr_a.cols.max(arr_b.cols);
+        let (rows, cols) = Array2D::broadcast_shape(&[&arr_a, &arr_b]);
         let mut values = Vec::with_capacity(rows * cols);
         for r in 0..rows {
             for c in 0..cols {
@@ -4991,6 +4979,17 @@ fn eval_scalar_binary_op(
         return EvalScalar::Error(e);
     }
     if let Some(e) = b.as_error() {
+        // Arithmetic reads its operands from left to right: text on the left is `#VALUE!` before the
+        // error on the right counts.
+        let arithmetic = matches!(
+            op,
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Pow
+        );
+        if arithmetic {
+            if let Err(left) = a.to_number(date1904) {
+                return EvalScalar::Error(left);
+            }
+        }
         return EvalScalar::Error(e);
     }
 
@@ -5071,7 +5070,8 @@ fn eval_scalar_binary_op(
 /// Evaluates Excel power `x ^ y`:
 /// - `0 ^ 0` -> `#NUM!`
 /// - `0 ^ (y < 0)` -> `#DIV/0!`
-/// - `(x < 0) ^ (p / q)` for reduced odd denominator `q` (e.g. `(-8)^(1/3) = -2`, `(-8)^(2/3) = 4`)
+/// - `(x < 0) ^ (1 / q)` for odd `q` (e.g. `(-8)^(1/3) = -2`); any other fraction is `#NUM!`, even
+///   where a real root exists (`(-2)^0.8`)
 /// - Overflow with `y < 0` (e.g. `0.5^-2000`) -> `#DIV/0!`, otherwise `#NUM!`
 pub(crate) fn eval_excel_pow(x: f64, y: f64) -> EvalScalar {
     if excel_float_eq(x, 0.0) {
@@ -5084,11 +5084,8 @@ pub(crate) fn eval_excel_pow(x: f64, y: f64) -> EvalScalar {
         return EvalScalar::Number(0.0);
     }
     let res = if x < 0.0 && y.fract() != 0.0 {
-        if let Some((num, den)) = approx_odd_denom_rational(y) {
-            let mag = (-x).powf(y);
-            let sign = if num % 2 == 0 { 1.0 } else { -1.0 };
-            let _ = den;
-            sign * mag
+        if let Some((1 | -1, _)) = approx_odd_denom_rational(y) {
+            -(-x).powf(y)
         } else {
             return EvalScalar::Error(CellError::Num);
         }
@@ -5165,6 +5162,13 @@ fn default_platform_unix_ms() -> f64 {
 #[cfg(target_arch = "wasm32")]
 fn default_platform_unix_ms() -> f64 {
     1_798_156_800_000.0
+}
+
+/// Year on the user's wall clock, for dates written without one.
+pub(crate) fn local_calendar_year(now_unix_ms: Option<f64>, tz_offset_minutes: i32) -> i32 {
+    let unix_ms = now_unix_ms.unwrap_or_else(default_platform_unix_ms);
+    let local_ms = unix_ms + f64::from(tz_offset_minutes) * 60_000.0;
+    civil_from_unix_days((local_ms / 86_400_000.0).floor() as i64).0
 }
 
 const fn civil_from_unix_days(days_since_unix: i64) -> (i32, u32, u32) {
