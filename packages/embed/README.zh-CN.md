@@ -28,6 +28,8 @@ wwwroot/lib/rspreadsheet/
 | `rspreadsheet_wasm_bg.<hash>.wasm.gz` / `.wasm` | 编辑器 WebAssembly 内核 | 编辑页首次加载 |
 | `rspreadsheet-xls-loader.<hash>.js` + `rspreadsheet_xls_bg.<hash>.wasm.gz` | 旧版 `.xls`（BIFF8/BIFF5）转换模块 | **仅打开 `.xls` 时按需加载** |
 | `rspreadsheet-full-loader.<hash>.js` | 预览页遇到缺少缓存值的公式时按需重算 | **仅在需要时按需加载** |
+| `rspreadsheet-editor-extras.<hash>.js` | 编辑页的数据工具对话框、图表绘制与图表对话框 | **仅在打开相应对话框或工作表含图表时按需加载** |
+| `rspreadsheet-charts.<hash>.js` | 预览页的图表绘制 | **仅在文件含图表时按需加载** |
 | `VERSION.json` | 版本号、构建提交号（含是否 dirty 标记）与文件 SHA-256 清单 | 运维核对 |
 | `LICENSE-MIT`、`LICENSE-APACHE` | 开源许可声明 | 保留在部署目录 |
 

@@ -16,13 +16,15 @@ Built with `rspreadsheet-viewer-wasm` (`[profile.viewer-wasm]` + `wasm-opt -Oz -
 
 Lazy sibling chunks incur **0 KB** on normal `.xlsx` startup and are fetched only when required:
 - Legacy `.xls` converter: `rspreadsheet-xls-loader.js` (`6.7 KiB`) + `rspreadsheet_xls_bg.wasm.gz` (`464.6 KiB`)
+- Charts, when a file has one: `rspreadsheet-charts.js` (`35.9 KiB`)
 - Uncached-formula recalculator: `rspreadsheet-full-loader.js` (`39.7 KiB`) + `rspreadsheet_wasm_bg.wasm.gz` (`1,273.7 KiB`)
 
 ## Features
 
 - **Single `<script>` + 1 call**: `RSpreadsheetViewer.preview(container, source, options)` or `RSpreadsheetViewer.mount(container, options)` accepting `ArrayBuffer`, `Uint8Array`, `ArrayBufferView`, `Blob`, `File`, and URL strings.
 - **Chromeless viewer layout**: full-frame canvas grid with sheet tabs (respecting hidden sheets), zoom (`25%`–`400%`), Light/Dark theme, and `Ctrl+F` search — no toolbar or formula bar.
-- **Embedded drawings and media**: renders PNG/JPEG/BMP/GIF/WebP images (magic-byte sniffed, even without extensions), preset shapes, textboxes, connectors, `srcRect` crop, rotation, flip, and labeled placeholders for EMF, WMF, and charts using a viewport-bounded LRU `ImageBitmap` cache.
+- **Embedded drawings and media**: renders PNG/JPEG/BMP/GIF/WebP images (magic-byte sniffed, even without extensions), preset shapes, textboxes, connectors, `srcRect` crop, rotation, flip, and labeled placeholders for EMF and WMF using a viewport-bounded LRU `ImageBitmap` cache.
+- **Charts**: draws column, bar, line, area, pie, doughnut, scatter, and combined charts from the cells; other kinds, or a missing `rspreadsheet-charts.js`, leave a labeled placeholder.
 - **Pre-compressed `.wasm.gz` delivery**: automatically resolves sibling assets relative to `document.currentScript.src` and inflates `.wasm.gz` in the browser via native `DecompressionStream('gzip')` (falling back to raw `.wasm` when unavailable).
 - **Zero-config `.xls` auto-detection**: sniffs OLE2 magic bytes (`D0 CF 11 E0 A1 B1 1A E1`) by content (not file extension) and lazily loads the `.xls` converter.
 - **Uncached formula support**: detects formulas lacking cached `<v>` results (`has_uncached_formulas()`) and lazily evaluates them via the full engine when needed.
