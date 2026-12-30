@@ -115,9 +115,13 @@ flowchart TD
 
 Toàn bộ **12 crate dưới `crates/`** và **`apps/cli`** bật `#![forbid(unsafe_code)]` (chỉ `apps/desktop` gọi FFI Windows COM và `bindings/ffi` xuất C-ABI có phạm vi rõ ràng). Các profile tối ưu tại `Cargo.toml` gốc:
 - `[profile.release]`: `opt-level = 3`, `lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = "debuginfo"`.
-- `[profile.wasm-release]`: kế thừa `release` với `opt-level = "z"`, riêng `rspreadsheet-calc` và `rspreadsheet-model` ở mức `2`, `miniz_oxide` ở mức `3`: nhanh hơn khoảng 1,5 lần, đổi lại `.wasm` nén gzip lớn hơn 21% (mức `3` cho mọi crate lớn hơn 52%).
+- `[profile.wasm-release]`: kế thừa `release` với `opt-level = "z"`, riêng `rspreadsheet-calc` và `rspreadsheet-model` ở mức `2`, `miniz_oxide` ở mức `3`: nhanh hơn khoảng 1,5 lần, đổi lại `.wasm` nén gzip lớn hơn khoảng 18% (mức `3` cho mọi crate lớn hơn 52%).
 - `[profile.wasm-compact]`: cùng engine với `opt-level = "z"` (trừ `miniz_oxide`), chỉ dùng cho `packages/embed` vì gói editor phải khởi động với tối đa 2,2 MiB. `build:wasm` của `@rspreadsheet/wasm` tạo cả hai bản (`packages/wasm/dist/pkg` và `packages/wasm/compact/pkg`) và kiểm tra glue JS của chúng giống hệt nhau.
 - `[profile.viewer-wasm]`: kế thừa `release` với `opt-level = "z"`, `strip = true`, kết hợp `wasm-opt -Oz --converge`.
+
+Để `.wasm` không phình to, engine sắp xếp danh sách bằng `CompactSort` của `rspreadsheet-model` (một bản mã sắp xếp dùng chung) thay cho `slice::sort*`, vốn được biên dịch lại cho từng kiểu dữ liệu. Chỉ những danh sách rất dài và được sắp xếp thường xuyên mới dùng `slice::sort*`.
+
+Trong một lượt tính lại, các công thức cùng đọc một cột dùng chung chỉ mục và tổng dồn của cột đó (`crates/rspreadsheet-calc/src/column_index.rs`). Đo tốc độ trên bản build thật: `node scripts/bench/engine-bench.mjs`, thêm `--root <thư mục bản khác>` và `--compare <số đo cũ>.json` để so hai bản.
 
 | Crate | MSRV | Phụ thuộc nội bộ | Trách nhiệm cốt lõi |
 |---|---:|---|---|

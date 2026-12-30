@@ -24,8 +24,7 @@ use rspreadsheet_collab::{
 };
 use rspreadsheet_locale::NumberCulture;
 #[cfg(feature = "collab")]
-use rspreadsheet_model::CompactSort;
-use rspreadsheet_model::SheetStore;
+use rspreadsheet_model::{CompactSort, SheetStore};
 use rspreadsheet_model::{
     CellError, CellValue, ColId, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, RowId, SheetId, StableAxisId,
     Workbook,

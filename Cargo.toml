@@ -47,7 +47,7 @@ codegen-units = 1
 panic = "abort"
 strip = "debuginfo"
 
-# Formulas, cell storage and compression run about 1.5 times faster this way, for a download 21%
+# Formulas, cell storage and compression run about 1.5 times faster this way, for a download 18%
 # larger. Level 3 for every crate would make it 52% larger (docs/ARCHITECTURE.md).
 [profile.wasm-release.package.rspreadsheet-calc]
 opt-level = 2
