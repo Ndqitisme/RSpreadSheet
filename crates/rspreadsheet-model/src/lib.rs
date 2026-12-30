@@ -19,9 +19,10 @@ pub mod workbook;
 pub mod xlfn;
 
 pub use axis::{
-    AxisError, AxisIndex, AxisMetric, DEFAULT_COL_WIDTH_PX, DEFAULT_ROW_HEIGHT_PX,
-    MIN_COL_WIDTH_PX, MIN_ROW_HEIGHT_PX, SHEET_COL_HEADER_HEIGHT_PX, SHEET_ROW_HEADER_WIDTH_PX,
-    TABLE_COL_HEADER_HEIGHT_PX, TABLE_ROW_HEADER_WIDTH_PX,
+    index_without_runs, surviving_span, AxisError, AxisIndex, AxisMetric, IndexRun,
+    DEFAULT_COL_WIDTH_PX, DEFAULT_ROW_HEIGHT_PX, MIN_COL_WIDTH_PX, MIN_ROW_HEIGHT_PX,
+    SHEET_COL_HEADER_HEIGHT_PX, SHEET_ROW_HEADER_WIDTH_PX, TABLE_COL_HEADER_HEIGHT_PX,
+    TABLE_ROW_HEADER_WIDTH_PX,
 };
 pub use drawing::{
     AnchorPoint, DrawingAnchor, DrawingEditAs, DrawingHAlign, DrawingKind, DrawingVAlign,

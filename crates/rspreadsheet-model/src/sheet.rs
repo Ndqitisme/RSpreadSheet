@@ -4,7 +4,9 @@
 use std::fmt;
 use std::sync::{Arc, RwLock};
 
-use crate::axis::{AxisError, AxisIndex, DEFAULT_COL_WIDTH_PX, DEFAULT_ROW_HEIGHT_PX};
+use crate::axis::{
+    surviving_span, AxisError, AxisIndex, IndexRun, DEFAULT_COL_WIDTH_PX, DEFAULT_ROW_HEIGHT_PX,
+};
 use crate::drawing::SheetDrawing;
 use crate::features::{
     AutoFilterState, CellComment, ConditionalFormatRule, DataBarExt, DataValidationRule,
@@ -12,8 +14,8 @@ use crate::features::{
 };
 use crate::hash::CoordHashMap;
 use crate::ids::{
-    ColId, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, FormulaId, RowId, SheetId, StableRange, StringId,
-    StyleId, VisualRect,
+    ColId, FormulaId, RowId, SheetId, StableAxisId, StableRange, StringId, StyleId, VisualRect,
+    EXCEL_MAX_COLS, EXCEL_MAX_ROWS,
 };
 use crate::style::RichTextRun;
 use crate::value::{CellError, CellValue};
@@ -1454,6 +1456,34 @@ impl fmt::Debug for ActiveMergesCacheSlot {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct UsedBoundsCache {
+    rows_layout_epoch: u64,
+    cols_layout_epoch: u64,
+    merges_fingerprint: u64,
+    bounds: Option<VisualRect>,
+}
+
+#[derive(Default)]
+struct UsedBoundsCacheSlot {
+    inner: RwLock<Option<UsedBoundsCache>>,
+}
+
+impl Clone for UsedBoundsCacheSlot {
+    fn clone(&self) -> Self {
+        let snap = self.inner.read().ok().and_then(|g| *g);
+        Self {
+            inner: RwLock::new(snap),
+        }
+    }
+}
+
+impl fmt::Debug for UsedBoundsCacheSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("UsedBoundsCacheSlot")
+    }
+}
+
 /// Borrowed single-row accessor fetched once per row (`O(1)` `row_slots` lookup amortized across
 /// all columns read on that row — used by viewport rendering and multi-column formula scans).
 #[derive(Clone, Copy)]
@@ -1600,6 +1630,8 @@ pub struct SheetStore {
     extra_cols_by_row: CoordHashMap<RowId, Vec<ColId>>,
     cached_col_span: Option<(u32, u64, Arc<[ColId]>)>,
     active_merges_cache: ActiveMergesCacheSlot,
+    used_bounds_cache: UsedBoundsCacheSlot,
+    merges_epoch: u64,
     formula_clear_epoch: u64,
 }
 
@@ -1669,6 +1701,8 @@ impl SheetStore {
             extra_cols_by_row: CoordHashMap::default(),
             cached_col_span: None,
             active_merges_cache: ActiveMergesCacheSlot::default(),
+            used_bounds_cache: UsedBoundsCacheSlot::default(),
+            merges_epoch: 1,
             formula_clear_epoch: 1,
         }
     }
@@ -1924,6 +1958,7 @@ impl SheetStore {
         start_visual_col: u32,
         values: &[f64],
     ) -> Result<(), GridBoundsError> {
+        self.invalidate_used_bounds_cache();
         if values.is_empty() {
             self.release_row_slot(row);
             return Ok(());
@@ -1969,6 +2004,7 @@ impl SheetStore {
         start_visual_col: u32,
         values: &[Option<f64>],
     ) -> Result<(), GridBoundsError> {
+        self.invalidate_used_bounds_cache();
         if values.iter().all(Option::is_none) {
             self.release_row_slot(row);
             return Ok(());
@@ -2007,6 +2043,7 @@ impl SheetStore {
         values: &[f64],
         styles: &[StyleId],
     ) -> Result<(), GridBoundsError> {
+        self.invalidate_used_bounds_cache();
         if values.is_empty() {
             self.release_row_slot(row);
             return Ok(());
@@ -2043,6 +2080,7 @@ impl SheetStore {
         values: &[Option<f64>],
         styles: &[StyleId],
     ) -> Result<(), GridBoundsError> {
+        self.invalidate_used_bounds_cache();
         if values.iter().all(Option::is_none) {
             self.release_row_slot(row);
             return Ok(());
@@ -2105,6 +2143,7 @@ impl SheetStore {
         row: RowId,
         cells: &mut [(u32, CellValue, Option<FormulaId>, StyleId)],
     ) -> Result<(), GridBoundsError> {
+        self.invalidate_used_bounds_cache();
         let mut max_col_plus_one: u32 = 0;
         let mut min_populated_col: u32 = u32::MAX;
         let mut max_populated_col: u32 = 0;
@@ -2403,6 +2442,7 @@ impl SheetStore {
         default_style: StyleId,
         other_styles: Box<[(u32, StyleId)]>,
     ) -> Result<(), GridBoundsError> {
+        self.invalidate_used_bounds_cache();
         let len = values.len();
         if len == 0 {
             self.release_row_slot(row);
@@ -2518,6 +2558,7 @@ impl SheetStore {
         other_styles: Box<[(u32, StyleId)]>,
         formulas: Box<[(u32, FormulaId)]>,
     ) -> Result<(), GridBoundsError> {
+        self.invalidate_used_bounds_cache();
         let len = words.len();
         if len == 0 {
             self.release_row_slot(row);
@@ -2656,6 +2697,7 @@ impl SheetStore {
         other_styles: Box<[(u32, StyleId)]>,
         formulas: Box<[(u32, FormulaId)]>,
     ) -> Result<(), GridBoundsError> {
+        self.invalidate_used_bounds_cache();
         let len = tags.len();
         if len == 0 || len != payloads.len() {
             self.release_row_slot(row);
@@ -2930,6 +2972,11 @@ impl SheetStore {
     /// when clearing any cell (both inside and outside the dense span!); promotes to sparse cell
     /// storage only when assigning non-numeric values or non-empty numbers outside the dense span.
     pub fn set_value(&mut self, row: RowId, col: ColId, value: CellValue) {
+        self.set_value_inner(row, col, value);
+        self.notify_used_bounds_cell_after_write(row, col);
+    }
+
+    fn set_value_inner(&mut self, row: RowId, col: ColId, value: CellValue) {
         let value = value.normalized();
 
         if let Some(&slot) = self.row_slots.get(&row) {
@@ -3006,6 +3053,11 @@ impl SheetStore {
 
     /// Sets or clears the [`FormulaId`] of `(row, col)`.
     pub fn set_formula(&mut self, row: RowId, col: ColId, formula: Option<FormulaId>) {
+        self.set_formula_inner(row, col, formula);
+        self.notify_used_bounds_cell_after_write(row, col);
+    }
+
+    fn set_formula_inner(&mut self, row: RowId, col: ColId, formula: Option<FormulaId>) {
         if let Some(&slot) = self.row_slots.get(&row) {
             let chunk_idx = slot as usize / CHUNK_ROWS;
             let in_chunk = slot as usize % CHUNK_ROWS;
@@ -3049,6 +3101,11 @@ impl SheetStore {
 
     /// Sets the [`StyleId`] of `(row, col)`.
     pub fn set_style(&mut self, row: RowId, col: ColId, style: StyleId) {
+        self.set_style_inner(row, col, style);
+        self.notify_used_bounds_cell_after_write(row, col);
+    }
+
+    fn set_style_inner(&mut self, row: RowId, col: ColId, style: StyleId) {
         if let Some(&slot) = self.row_slots.get(&row) {
             let chunk_idx = slot as usize / CHUNK_ROWS;
             let in_chunk = slot as usize % CHUNK_ROWS;
@@ -3082,6 +3139,18 @@ impl SheetStore {
 
     /// Atomically sets value, formula, and style for `(row, col)` (normalizing `NaN`/`±Inf` to `#NUM!`).
     pub fn set_cell(
+        &mut self,
+        row: RowId,
+        col: ColId,
+        value: CellValue,
+        formula: Option<FormulaId>,
+        style: StyleId,
+    ) {
+        self.set_cell_inner(row, col, value, formula, style);
+        self.notify_used_bounds_cell_after_write(row, col);
+    }
+
+    fn set_cell_inner(
         &mut self,
         row: RowId,
         col: ColId,
@@ -3134,7 +3203,7 @@ impl SheetStore {
                 }
             }
         } else if formula.is_none() && style.is_default() {
-            self.set_value(row, col, value);
+            self.set_value_inner(row, col, value);
             return;
         }
         if value.is_empty() && formula.is_none() && style.is_default() {
@@ -3201,10 +3270,16 @@ impl SheetStore {
         } else if !existed {
             self.extra_cols_by_row.entry(row).or_default().push(col);
         }
+        self.notify_used_bounds_cell_after_write(row, col);
     }
 
     /// Clears value, formula, style, and all rich attachments on `(row, col)`.
     pub fn clear_cell(&mut self, row: RowId, col: ColId) {
+        self.clear_cell_inner(row, col);
+        self.notify_used_bounds_cell_after_write(row, col);
+    }
+
+    fn clear_cell_inner(&mut self, row: RowId, col: ColId) {
         self.remove_extra_entry(row, col);
         if let Some(&slot) = self.row_slots.get(&row) {
             let chunk_idx = slot as usize / CHUNK_ROWS;
@@ -3248,6 +3323,7 @@ impl SheetStore {
 
     /// Clears all cell data and attachments stored on `row` in `O(extras_on_row)`.
     pub fn clear_row_data(&mut self, row: RowId) {
+        self.invalidate_used_bounds_cache();
         let had_formula = match self.row_storage(row) {
             Some(RowStorage::Sparse(sp)) => sp.cells.iter().any(|(_, c)| c.formula().is_some()),
             Some(RowStorage::DenseMixed(m)) => !m.formulas.is_empty(),
@@ -3267,6 +3343,7 @@ impl SheetStore {
     /// Clears all cell data and attachments stored across all rows for `col`
     /// without promoting any [`DenseNumericRow`] whose span does not cover `col`.
     pub fn clear_col_data(&mut self, col: ColId) {
+        self.invalidate_used_bounds_cache();
         let extra_rows_with_col: Vec<RowId> = self
             .extras
             .keys()
@@ -3277,7 +3354,7 @@ impl SheetStore {
         }
         let row_ids: Vec<RowId> = self.row_slots.keys().copied().collect();
         for rid in row_ids {
-            self.clear_cell(rid, col);
+            self.clear_cell_inner(rid, col);
         }
     }
 
@@ -3414,6 +3491,7 @@ impl SheetStore {
         self.merges = kept;
         if !removed.is_empty() {
             self.invalidate_active_merges_cache();
+            self.invalidate_used_bounds_cache();
         }
         removed
     }
@@ -3425,11 +3503,96 @@ impl SheetStore {
             .is_some_and(|af| !af.column_filters.is_empty())
     }
 
+    /// Monotonic counter incremented whenever merged regions are added, removed, shrunk, or sanitized.
+    #[inline]
+    pub fn merges_epoch(&self) -> u64 {
+        self.merges_epoch
+    }
+
     /// Invalidates the cached resolved active merges list.
     #[inline]
     fn invalidate_active_merges_cache(&mut self) {
+        self.merges_epoch = self.merges_epoch.wrapping_add(1);
         if let Ok(mut guard) = self.active_merges_cache.inner.write() {
             *guard = None;
+        }
+    }
+
+    #[inline]
+    fn compute_merges_fingerprint(&self) -> u64 {
+        if self.merges.is_empty() {
+            return 0;
+        }
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (self.merges.len() as u64);
+        for m in &self.merges {
+            for word in [m.top_row.0, m.left_col.0, m.bottom_row.0, m.right_col.0] {
+                h ^= word;
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        h
+    }
+
+    #[inline]
+    fn invalidate_used_bounds_cache(&mut self) {
+        if let Ok(slot) = self.used_bounds_cache.inner.get_mut() {
+            *slot = None;
+        } else if let Ok(mut guard) = self.used_bounds_cache.inner.write() {
+            *guard = None;
+        }
+    }
+
+    #[inline]
+    fn notify_used_bounds_cell_after_write(&mut self, row: RowId, col: ColId) {
+        let rows_epoch = self.rows.layout_epoch();
+        let cols_epoch = self.cols.layout_epoch();
+        let merges_fp = self.compute_merges_fingerprint();
+        let Some(cached_opt) = self.used_bounds_cache.inner.get_mut().ok().and_then(|s| *s) else {
+            return;
+        };
+        if cached_opt.rows_layout_epoch != rows_epoch
+            || cached_opt.cols_layout_epoch != cols_epoch
+            || cached_opt.merges_fingerprint != merges_fp
+        {
+            self.invalidate_used_bounds_cache();
+            return;
+        }
+        let view = self.get_cell(row, col);
+        let populated = !view.value.is_empty()
+            || view.formula.is_some()
+            || !view.style.is_default()
+            || view.has_extra;
+        if populated {
+            if let (Some(vr), Some(vc)) = (self.rows.index_of(row), self.cols.index_of(col)) {
+                let expanded = Some(match cached_opt.bounds {
+                    Some(b) => VisualRect {
+                        top_row: b.top_row.min(vr),
+                        left_col: b.left_col.min(vc),
+                        bottom_row: b.bottom_row.max(vr),
+                        right_col: b.right_col.max(vc),
+                    },
+                    None => VisualRect {
+                        top_row: vr,
+                        left_col: vc,
+                        bottom_row: vr,
+                        right_col: vc,
+                    },
+                });
+                if let Ok(slot) = self.used_bounds_cache.inner.get_mut() {
+                    if let Some(entry) = slot.as_mut() {
+                        entry.bounds = expanded;
+                    }
+                }
+            }
+        } else if let Some(b) = cached_opt.bounds {
+            match (self.rows.index_of(row), self.cols.index_of(col)) {
+                (Some(vr), Some(vc))
+                    if vr > b.top_row
+                        && vr < b.bottom_row
+                        && vc > b.left_col
+                        && vc < b.right_col => {}
+                _ => self.invalidate_used_bounds_cache(),
+            }
         }
     }
 
@@ -3498,6 +3661,27 @@ impl SheetStore {
         };
         self.merges.push(normalized);
         self.invalidate_active_merges_cache();
+        let rows_epoch = self.rows.layout_epoch();
+        let cols_epoch = self.cols.layout_epoch();
+        let next_fp = self.compute_merges_fingerprint();
+        if let Ok(slot) = self.used_bounds_cache.inner.get_mut() {
+            if let Some(entry) = slot.as_mut() {
+                if entry.rows_layout_epoch == rows_epoch && entry.cols_layout_epoch == cols_epoch {
+                    entry.bounds = Some(match entry.bounds {
+                        Some(b) => VisualRect {
+                            top_row: b.top_row.min(rect.top_row),
+                            left_col: b.left_col.min(rect.left_col),
+                            bottom_row: b.bottom_row.max(rect.bottom_row),
+                            right_col: b.right_col.max(rect.right_col),
+                        },
+                        None => rect,
+                    });
+                    entry.merges_fingerprint = next_fp;
+                } else {
+                    *slot = None;
+                }
+            }
+        }
         Ok(normalized)
     }
 
@@ -3534,111 +3718,136 @@ impl SheetStore {
         });
         if !removed.is_empty() {
             self.invalidate_active_merges_cache();
+            let rows_epoch = self.rows.layout_epoch();
+            let cols_epoch = self.cols.layout_epoch();
+            let next_fp = self.compute_merges_fingerprint();
+            if let Ok(slot) = self.used_bounds_cache.inner.get_mut() {
+                if let Some(entry) = slot.as_mut() {
+                    let touches_edge = match entry.bounds {
+                        None => true,
+                        Some(b) => {
+                            target_rect.top_row <= b.top_row
+                                || target_rect.bottom_row >= b.bottom_row
+                                || target_rect.left_col <= b.left_col
+                                || target_rect.right_col >= b.right_col
+                        }
+                    };
+                    if touches_edge
+                        || entry.rows_layout_epoch != rows_epoch
+                        || entry.cols_layout_epoch != cols_epoch
+                    {
+                        *slot = None;
+                    } else {
+                        entry.merges_fingerprint = next_fp;
+                    }
+                }
+            }
         }
         removed
     }
 
-    /// Removes `row` from the worksheet, shrinking any [`MergedRegion`] whose boundary or interior
-    /// contains `row` (e.g. a `3x3` merge loses its `top_row` and shrinks cleanly to `2x3`, or
-    /// dissolves if reduced to `1x1`, leaving zero zombie entries in `self.merges`) and clearing `row`'s cell data.
+    /// Removes `row`: a one-row [`Self::remove_rows`]. Returns the index it had.
     pub fn remove_row(&mut self, row: RowId) -> Option<u32> {
-        let v_row = self.rows.index_of(row)?;
-        let mut updated_merges = Vec::with_capacity(self.merges.len());
+        let at = self.rows.index_of(row)?;
+        self.remove_rows(&[row]);
+        Some(at)
+    }
 
-        for mut m in self.merges.drain(..) {
-            let Some(rect) = m.resolve_visual(&self.rows, &self.cols) else {
-                continue;
+    /// Removes `rows` with their cells in one pass. Merges, tables, rules, the filter and the print
+    /// setup keep what is left of them: a `3x3` merge that loses its top row becomes `2x3`, and one
+    /// left with a single cell is dissolved.
+    pub fn remove_rows(&mut self, rows: &[RowId]) {
+        let runs = self.rows.runs_of(rows);
+        if runs.is_empty() {
+            return;
+        }
+        let (axis, cols) = (&self.rows, &self.cols);
+        let span = |first, last| surviving_span(&runs, first, last);
+        let pair = |ends| shrink_pair(axis, &runs, ends, (RowId::FIRST, RowId::LAST));
+        let shrink = |range: &mut StableRange| match pair((range.start_row, range.end_row)) {
+            Some(ends) => {
+                (range.start_row, range.end_row) = ends;
+                true
+            }
+            None => false,
+        };
+
+        self.merges.retain_mut(|m| {
+            let Some(rect) = m.resolve_visual(axis, cols) else {
+                return false;
             };
-            if v_row < rect.top_row || v_row > rect.bottom_row {
-                if !rect.is_single_cell() {
-                    updated_merges.push(m);
-                }
-                continue;
+            let Some((top, bottom)) = span(rect.top_row, rect.bottom_row) else {
+                return false;
+            };
+            if let (true, Some(id)) = (top != rect.top_row, axis.id_at(top)) {
+                m.top_row = id;
             }
-            if rect.top_row == rect.bottom_row {
-                // Single-row horizontal merge deleted completely with this row.
-                continue;
+            if let (true, Some(id)) = (bottom != rect.bottom_row, axis.id_at(bottom)) {
+                m.bottom_row = id;
             }
-            if v_row == rect.top_row {
-                let new_top_idx = rect.top_row + 1;
-                if new_top_idx == rect.bottom_row && rect.left_col == rect.right_col {
-                    // Shrunk to 1x1 -> dissolve merge.
-                    continue;
-                }
-                if let Some(next_top_id) = self.rows.id_at(new_top_idx) {
-                    m.top_row = next_top_id;
-                    updated_merges.push(m);
-                }
-            } else if v_row == rect.bottom_row {
-                let new_bot_idx = rect.bottom_row - 1;
-                if rect.top_row == new_bot_idx && rect.left_col == rect.right_col {
-                    // Shrunk to 1x1 -> dissolve merge.
-                    continue;
-                }
-                if let Some(prev_bot_id) = self.rows.id_at(new_bot_idx) {
-                    m.bottom_row = prev_bot_id;
-                    updated_merges.push(m);
-                }
-            } else {
-                // Interior row of a >= 3-row merge removed; top and bottom anchors remain valid.
-                updated_merges.push(m);
+            top != bottom || rect.left_col != rect.right_col
+        });
+        self.tables.retain_mut(|table| {
+            let ends = (table.range.start_row, table.range.end_row);
+            let (Some(first), Some(last)) = (axis.index_of(ends.0), axis.index_of(ends.1)) else {
+                return true;
+            };
+            let Some((top, bottom)) = span(first.min(last), first.max(last)) else {
+                return false;
+            };
+            // A table without its header row is a plain range.
+            if top != first.min(last) && table.header_row_count > 0 {
+                return false;
             }
-        }
+            if bottom != first.max(last) {
+                table.totals_row_count = 0;
+            }
+            shrink(&mut table.range)
+        });
+        self.conditional_formats.retain_mut(|rule| {
+            rule.ranges.retain_mut(shrink);
+            !rule.ranges.is_empty()
+        });
+        self.data_validations.retain_mut(|rule| {
+            rule.ranges.retain_mut(shrink);
+            !rule.ranges.is_empty()
+        });
+        let setup = &mut self.page_setup;
+        setup.print_area = setup
+            .print_area
+            .and_then(|mut area| shrink(&mut area).then_some(area));
+        setup.print_title_rows = setup.print_title_rows.and_then(pair);
+        setup
+            .manual_row_breaks
+            .retain(|&row| axis.index_of(row).map_or(true, |at| span(at, at).is_some()));
+        // Without its header row there is no filter.
+        self.auto_filter = self.auto_filter.take().filter(|filter| {
+            let at = |id, edge| {
+                if id == edge {
+                    Some(0)
+                } else {
+                    axis.index_of(id)
+                }
+            };
+            let first = at(filter.range.start_row, RowId::FIRST);
+            let last = match filter.range.end_row {
+                RowId::LAST => axis.len().checked_sub(1),
+                id => axis.index_of(id),
+            };
+            first
+                .zip(last)
+                .is_some_and(|(a, b)| span(a.min(b), a.min(b)).is_some())
+        });
+        self.auto_filter = self
+            .auto_filter
+            .take()
+            .and_then(|mut filter| shrink(&mut filter.range).then_some(filter));
 
-        self.merges = updated_merges;
         self.invalidate_active_merges_cache();
-
-        if !self.tables.is_empty() {
-            let mut updated_tables = Vec::with_capacity(self.tables.len());
-            for mut tbl in self.tables.drain(..) {
-                match (
-                    self.rows.index_of(tbl.range.start_row),
-                    self.rows.index_of(tbl.range.end_row),
-                ) {
-                    (Some(r1), Some(r2)) => {
-                        let (top, bot) = (r1.min(r2), r1.max(r2));
-                        if v_row < top || v_row > bot {
-                            updated_tables.push(tbl);
-                        } else if top == bot {
-                            // Last surviving row of the table was removed.
-                        } else if v_row == top {
-                            if tbl.header_row_count > 0 {
-                                // Deleting the table header row detaches the table.
-                            } else if let Some(next_id) = self.rows.id_at(top + 1) {
-                                if tbl.range.start_row == row {
-                                    tbl.range.start_row = next_id;
-                                }
-                                if tbl.range.end_row == row {
-                                    tbl.range.end_row = next_id;
-                                }
-                                updated_tables.push(tbl);
-                            }
-                        } else if v_row == bot {
-                            if let Some(prev_id) = self.rows.id_at(bot - 1) {
-                                if tbl.range.start_row == row {
-                                    tbl.range.start_row = prev_id;
-                                }
-                                if tbl.range.end_row == row {
-                                    tbl.range.end_row = prev_id;
-                                }
-                                if tbl.totals_row_count > 0 {
-                                    tbl.totals_row_count = 0;
-                                }
-                                updated_tables.push(tbl);
-                            }
-                        } else {
-                            updated_tables.push(tbl);
-                        }
-                    }
-                    _ => updated_tables.push(tbl),
-                }
-            }
-            self.tables = updated_tables;
+        for &row in rows {
+            self.clear_row_data(row);
         }
-
-        self.clear_row_data(row);
-        self.page_setup.manual_row_breaks.retain(|&r| r != row);
-        self.rows.remove_id(row)
+        self.rows.remove_runs(&runs);
     }
 
     /// Removes the row at `visual_row` (shrinking/dissolving affected merges) and returns its [`RowId`].
@@ -3648,99 +3857,76 @@ impl SheetStore {
         Some(rid)
     }
 
-    /// Removes `col` from the worksheet, shrinking any [`MergedRegion`] whose boundary or interior
-    /// contains `col` (or dissolving it if reduced to `1x1`, leaving zero zombies) and clearing `col`'s cell data.
+    /// Removes `col`: a one-column [`Self::remove_cols`]. Returns the index it had.
     pub fn remove_col(&mut self, col: ColId) -> Option<u32> {
-        let v_col = self.cols.index_of(col)?;
-        let mut updated_merges = Vec::with_capacity(self.merges.len());
+        let at = self.cols.index_of(col)?;
+        self.remove_cols(&[col]);
+        Some(at)
+    }
 
-        for mut m in self.merges.drain(..) {
-            let Some(rect) = m.resolve_visual(&self.rows, &self.cols) else {
-                continue;
+    /// Removes `cols` with their cells in one pass; the counterpart of [`Self::remove_rows`].
+    pub fn remove_cols(&mut self, cols: &[ColId]) {
+        let runs = self.cols.runs_of(cols);
+        if runs.is_empty() {
+            return;
+        }
+        let (rows, axis) = (&self.rows, &self.cols);
+        let span = |first, last| surviving_span(&runs, first, last);
+        let pair = |ends| shrink_pair(axis, &runs, ends, (ColId::FIRST, ColId::LAST));
+        let shrink = |range: &mut StableRange| match pair((range.start_col, range.end_col)) {
+            Some(ends) => {
+                (range.start_col, range.end_col) = ends;
+                true
+            }
+            None => false,
+        };
+
+        self.merges.retain_mut(|m| {
+            let Some(rect) = m.resolve_visual(rows, axis) else {
+                return false;
             };
-            if v_col < rect.left_col || v_col > rect.right_col {
-                if !rect.is_single_cell() {
-                    updated_merges.push(m);
-                }
-                continue;
+            let Some((left, right)) = span(rect.left_col, rect.right_col) else {
+                return false;
+            };
+            if let (true, Some(id)) = (left != rect.left_col, axis.id_at(left)) {
+                m.left_col = id;
             }
-            if rect.left_col == rect.right_col {
-                // Single-column vertical merge deleted completely with this column.
-                continue;
+            if let (true, Some(id)) = (right != rect.right_col, axis.id_at(right)) {
+                m.right_col = id;
             }
-            if v_col == rect.left_col {
-                let new_left_idx = rect.left_col + 1;
-                if new_left_idx == rect.right_col && rect.top_row == rect.bottom_row {
-                    continue;
-                }
-                if let Some(next_left_id) = self.cols.id_at(new_left_idx) {
-                    m.left_col = next_left_id;
-                    updated_merges.push(m);
-                }
-            } else if v_col == rect.right_col {
-                let new_right_idx = rect.right_col - 1;
-                if rect.left_col == new_right_idx && rect.top_row == rect.bottom_row {
-                    continue;
-                }
-                if let Some(prev_right_id) = self.cols.id_at(new_right_idx) {
-                    m.right_col = prev_right_id;
-                    updated_merges.push(m);
-                }
-            } else {
-                updated_merges.push(m);
-            }
-        }
+            left != right || rect.top_row != rect.bottom_row
+        });
+        self.tables.retain_mut(|table| {
+            table.columns.retain(|c| !cols.contains(&c.col));
+            axis.index_of(table.range.start_col).is_none()
+                || axis.index_of(table.range.end_col).is_none()
+                || shrink(&mut table.range)
+        });
+        self.conditional_formats.retain_mut(|rule| {
+            rule.ranges.retain_mut(shrink);
+            !rule.ranges.is_empty()
+        });
+        self.data_validations.retain_mut(|rule| {
+            rule.ranges.retain_mut(shrink);
+            !rule.ranges.is_empty()
+        });
+        let setup = &mut self.page_setup;
+        setup.print_area = setup
+            .print_area
+            .and_then(|mut area| shrink(&mut area).then_some(area));
+        setup.print_title_cols = setup.print_title_cols.and_then(pair);
+        setup.manual_col_breaks.retain(|col| !cols.contains(col));
+        self.auto_filter = self.auto_filter.take().and_then(|mut filter| {
+            filter.column_filters.retain(|f| !cols.contains(&f.col));
+            filter.sort_specs.retain(|s| !cols.contains(&s.col));
+            shrink(&mut filter.range).then_some(filter)
+        });
 
-        self.merges = updated_merges;
         self.invalidate_active_merges_cache();
-
-        if !self.tables.is_empty() {
-            let mut updated_tables = Vec::with_capacity(self.tables.len());
-            for mut tbl in self.tables.drain(..) {
-                tbl.columns.retain(|c| c.col != col);
-                match (
-                    self.cols.index_of(tbl.range.start_col),
-                    self.cols.index_of(tbl.range.end_col),
-                ) {
-                    (Some(c1), Some(c2)) => {
-                        let (left, right) = (c1.min(c2), c1.max(c2));
-                        if v_col < left || v_col > right {
-                            updated_tables.push(tbl);
-                        } else if left == right {
-                            // Last surviving column of the table was removed.
-                        } else if v_col == left {
-                            if let Some(next_id) = self.cols.id_at(left + 1) {
-                                if tbl.range.start_col == col {
-                                    tbl.range.start_col = next_id;
-                                }
-                                if tbl.range.end_col == col {
-                                    tbl.range.end_col = next_id;
-                                }
-                                updated_tables.push(tbl);
-                            }
-                        } else if v_col == right {
-                            if let Some(prev_id) = self.cols.id_at(right - 1) {
-                                if tbl.range.start_col == col {
-                                    tbl.range.start_col = prev_id;
-                                }
-                                if tbl.range.end_col == col {
-                                    tbl.range.end_col = prev_id;
-                                }
-                                updated_tables.push(tbl);
-                            }
-                        } else {
-                            updated_tables.push(tbl);
-                        }
-                    }
-                    _ => updated_tables.push(tbl),
-                }
-            }
-            self.tables = updated_tables;
+        for &col in cols {
+            self.clear_col_data(col);
         }
-
-        self.clear_col_data(col);
-        self.page_setup.manual_col_breaks.retain(|&c| c != col);
-        self.cols.remove_id(col)
+        self.cols.remove_runs(&runs);
     }
 
     /// Removes the column at `visual_col` (shrinking/dissolving affected merges) and returns its [`ColId`].
@@ -4085,12 +4271,23 @@ impl SheetStore {
         }
 
         let row_slice = self.rows.as_slice();
+        let has_any_extras = !self.extra_cols_by_row.is_empty();
         for v_row in r_start..=r_end {
             let rid = row_slice[v_row as usize];
-            if !self.row_slots.contains_key(&rid) && !self.extra_cols_by_row.contains_key(&rid) {
+            let storage = self.row_storage(rid);
+            let row_has_extras = has_any_extras && self.extra_cols_by_row.contains_key(&rid);
+            if storage.is_none() && !row_has_extras {
                 continue;
             }
-            self.emit_row_cells_in_col_window(v_row, rid, c_start, c_end, f);
+            self.emit_row_cells_in_col_window_inner(
+                v_row,
+                rid,
+                storage,
+                row_has_extras,
+                c_start,
+                c_end,
+                f,
+            );
         }
     }
 
@@ -4102,11 +4299,34 @@ impl SheetStore {
         c_end: u32,
         f: &mut dyn FnMut(u32, u32, RowId, ColId, CellView),
     ) {
-        let row_has_extras = self.extra_cols_by_row.contains_key(&rid);
+        let row_has_extras =
+            !self.extra_cols_by_row.is_empty() && self.extra_cols_by_row.contains_key(&rid);
+        self.emit_row_cells_in_col_window_inner(
+            v_row,
+            rid,
+            self.row_storage(rid),
+            row_has_extras,
+            c_start,
+            c_end,
+            f,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_row_cells_in_col_window_inner(
+        &self,
+        v_row: u32,
+        rid: RowId,
+        storage: Option<&RowStorage>,
+        row_has_extras: bool,
+        c_start: u32,
+        c_end: u32,
+        f: &mut dyn FnMut(u32, u32, RowId, ColId, CellView),
+    ) {
         let col_span = (c_end - c_start + 1) as usize;
         let col_slice = self.cols.as_slice();
 
-        match self.row_storage(rid) {
+        match storage {
             None | Some(RowStorage::Empty) => {
                 if !row_has_extras {
                     return;
@@ -4641,7 +4861,40 @@ impl SheetStore {
     }
 
     /// Computes the bounding [`VisualRect`] of all populated cells and valid merged regions on this sheet.
+    ///
+    /// Served from an `O(1)` dirty-horizon cache validated against row/column layout epochs and
+    /// active merges: non-empty cell and merge writes expand the cached horizon in `O(1)`, and
+    /// clearing an interior cell leaves the outer boundary untouched; full lazy rescan runs only
+    /// when an outer-edge witness cell/merge is cleared or axis layout shifts.
     pub fn used_visual_bounds(&self) -> Option<VisualRect> {
+        let rows_epoch = self.rows.layout_epoch();
+        let cols_epoch = self.cols.layout_epoch();
+        let merges_fp = self.compute_merges_fingerprint();
+
+        if let Ok(guard) = self.used_bounds_cache.inner.read() {
+            if let Some(cached) = *guard {
+                if cached.rows_layout_epoch == rows_epoch
+                    && cached.cols_layout_epoch == cols_epoch
+                    && cached.merges_fingerprint == merges_fp
+                {
+                    return cached.bounds;
+                }
+            }
+        }
+
+        let bounds = self.compute_used_visual_bounds_uncached();
+        if let Ok(mut guard) = self.used_bounds_cache.inner.write() {
+            *guard = Some(UsedBoundsCache {
+                rows_layout_epoch: rows_epoch,
+                cols_layout_epoch: cols_epoch,
+                merges_fingerprint: merges_fp,
+                bounds,
+            });
+        }
+        bounds
+    }
+
+    fn compute_used_visual_bounds_uncached(&self) -> Option<VisualRect> {
         let mut min_r = u32::MAX;
         let mut min_c = u32::MAX;
         let mut max_r = 0u32;
@@ -4777,6 +5030,233 @@ impl SheetStore {
             None
         }
     }
+
+    /// Fast row-major visible-cell aggregation over `rect`, checking `is_row_hidden(visual_row, row_id)`
+    /// once per row (instead of once per cell) and scanning [`DenseNumericRow`] / [`DenseMixedRow`]
+    /// contiguous slices directly without constructing per-cell [`CellView`] snapshots.
+    #[allow(clippy::too_many_arguments)]
+    pub fn aggregate_visual_rect_visible<H>(
+        &self,
+        rect: VisualRect,
+        is_row_hidden: H,
+        filled: &mut f64,
+        numeric: &mut f64,
+        sum: &mut f64,
+        min: &mut f64,
+        max: &mut f64,
+    ) where
+        H: Fn(u32, RowId) -> bool,
+    {
+        if self.rows.is_empty() || self.cols.is_empty() || self.row_slots.is_empty() {
+            return;
+        }
+        let max_r = self.rows.len() - 1;
+        let max_c = self.cols.len() - 1;
+        if rect.top_row > max_r || rect.left_col > max_c {
+            return;
+        }
+        let top = rect.top_row;
+        let bot = rect.bottom_row.min(max_r);
+        let left = rect.left_col;
+        let right = rect.right_col.min(max_c);
+        if top > bot || left > right {
+            return;
+        }
+        let cols_epoch = self.cols.layout_epoch();
+
+        let mut visit_visible_row = |rid: RowId| {
+            let Some(storage) = self.row_storage(rid) else {
+                return;
+            };
+            match storage {
+                RowStorage::Empty => {}
+                RowStorage::DenseNumeric(dense) => {
+                    if dense.is_empty() {
+                        return;
+                    }
+                    if dense.cols_epoch == cols_epoch {
+                        let d_start = dense.start_visual_col;
+                        let d_end_excl = d_start.saturating_add(dense.len() as u32);
+                        let c_lo = left.max(d_start);
+                        let c_hi_excl = (right + 1).min(d_end_excl);
+                        if c_lo >= c_hi_excl {
+                            return;
+                        }
+                        let lo_off = (c_lo - d_start) as usize;
+                        let hi_off = (c_hi_excl - d_start) as usize;
+                        let w_lo = lo_off / 64;
+                        let w_hi = (hi_off - 1) / 64;
+                        for w in w_lo..=w_hi {
+                            let mut bits = dense.valid_bits[w];
+                            if w == w_lo {
+                                bits &= !0u64 << (lo_off % 64);
+                            }
+                            if w == w_hi && (hi_off % 64) != 0 {
+                                bits &= (1u64 << (hi_off % 64)) - 1;
+                            }
+                            if bits == u64::MAX {
+                                let base = w * 64;
+                                let slice = &dense.values[base..base + 64];
+                                *filled += 64.0;
+                                *numeric += 64.0;
+                                for &n in slice {
+                                    *sum += n;
+                                    if n < *min {
+                                        *min = n;
+                                    }
+                                    if n > *max {
+                                        *max = n;
+                                    }
+                                }
+                            } else {
+                                let base = w * 64;
+                                while bits != 0 {
+                                    let tz = bits.trailing_zeros() as usize;
+                                    bits &= bits - 1;
+                                    let n = dense.values[base + tz];
+                                    *filled += 1.0;
+                                    *numeric += 1.0;
+                                    *sum += n;
+                                    if n < *min {
+                                        *min = n;
+                                    }
+                                    if n > *max {
+                                        *max = n;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for vc in left..=right {
+                            if let Some(cid) = self.cols.id_at(vc) {
+                                if let Some(n) = dense.get_number(cid, &self.cols) {
+                                    *filled += 1.0;
+                                    *numeric += 1.0;
+                                    *sum += n;
+                                    *min = min.min(n);
+                                    *max = max.max(n);
+                                }
+                            }
+                        }
+                    }
+                }
+                RowStorage::DenseMixed(mixed) => {
+                    if mixed.is_empty() {
+                        return;
+                    }
+                    if mixed.cols_epoch == cols_epoch {
+                        let m_start = mixed.start_visual_col;
+                        let m_end_excl = m_start.saturating_add(mixed.len() as u32);
+                        let c_lo = left.max(m_start);
+                        let c_hi_excl = (right + 1).min(m_end_excl);
+                        if c_lo >= c_hi_excl {
+                            return;
+                        }
+                        let lo_off = (c_lo - m_start) as usize;
+                        let hi_off = (c_hi_excl - m_start) as usize;
+                        for off in lo_off..hi_off {
+                            let tag = packed_word_tag(mixed.words[off]);
+                            if tag == DENSE_MIXED_PACKED_ABSENT || tag == DENSE_MIXED_PACKED_EMPTY {
+                                continue;
+                            }
+                            *filled += 1.0;
+                            if let CellValue::Number(n) = mixed.value_at(off) {
+                                *numeric += 1.0;
+                                *sum += n;
+                                if n < *min {
+                                    *min = n;
+                                }
+                                if n > *max {
+                                    *max = n;
+                                }
+                            }
+                        }
+                    } else {
+                        for vc in left..=right {
+                            if let Some(cid) = self.cols.id_at(vc) {
+                                let val = mixed.get_value(cid, &self.cols);
+                                if !val.is_empty() {
+                                    *filled += 1.0;
+                                    if let CellValue::Number(n) = val {
+                                        *numeric += 1.0;
+                                        *sum += n;
+                                        *min = min.min(n);
+                                        *max = max.max(n);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                RowStorage::Sparse(sparse) => {
+                    let span_cols = (right - left + 1) as usize;
+                    if sparse.cells.len() <= span_cols {
+                        let mut row_hits: Vec<(u32, &CellValue)> =
+                            Vec::with_capacity(sparse.cells.len());
+                        for (cid, cell) in &sparse.cells {
+                            if !cell.value.is_empty() {
+                                if let Some(vc) = self.cols.index_of(*cid) {
+                                    if vc >= left && vc <= right {
+                                        row_hits.push((vc, &cell.value));
+                                    }
+                                }
+                            }
+                        }
+                        row_hits.sort_unstable_by_key(|&(vc, _)| vc);
+                        for (_, val) in row_hits {
+                            *filled += 1.0;
+                            if let CellValue::Number(n) = *val {
+                                *numeric += 1.0;
+                                *sum += n;
+                                *min = min.min(n);
+                                *max = max.max(n);
+                            }
+                        }
+                    } else {
+                        for vc in left..=right {
+                            if let Some(cid) = self.cols.id_at(vc) {
+                                if let Some(cell) = sparse.get(cid) {
+                                    if !cell.value.is_empty() {
+                                        *filled += 1.0;
+                                        if let CellValue::Number(n) = cell.value {
+                                            *numeric += 1.0;
+                                            *sum += n;
+                                            *min = min.min(n);
+                                            *max = max.max(n);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        let row_span = (bot - top + 1) as usize;
+        if self.row_slots.len().saturating_mul(4) < row_span {
+            let mut populated_rows: Vec<(u32, RowId)> = self
+                .row_slots
+                .keys()
+                .filter_map(|&rid| {
+                    let vr = self.rows.index_of(rid)?;
+                    (vr >= top && vr <= bot && !is_row_hidden(vr, rid)).then_some((vr, rid))
+                })
+                .collect();
+            populated_rows.sort_unstable_by_key(|&(vr, _)| vr);
+            for (_, rid) in populated_rows {
+                visit_visible_row(rid);
+            }
+        } else {
+            let row_slice = &self.rows.as_slice()[top as usize..=bot as usize];
+            for (offset, &rid) in row_slice.iter().enumerate() {
+                let vr = top + offset as u32;
+                if !is_row_hidden(vr, rid) {
+                    visit_visible_row(rid);
+                }
+            }
+        }
+    }
 }
 
 #[inline]
@@ -4790,6 +5270,41 @@ const fn map_moved_index(idx: u32, from: u32, to: u32) -> u32 {
     } else {
         idx
     }
+}
+
+/// `ends` of a range of rows or columns after `runs` are removed; `None` when nothing is left of it.
+fn shrink_pair<Id: StableAxisId>(
+    axis: &AxisIndex<Id>,
+    runs: &[IndexRun],
+    ends: (Id, Id),
+    (first_id, last_id): (Id, Id),
+) -> Option<(Id, Id)> {
+    if ends == (first_id, last_id) {
+        return Some(ends);
+    }
+    let at = |id| match id {
+        id if id == first_id => Some(0),
+        id if id == last_id => axis.len().checked_sub(1),
+        id => axis.index_of(id),
+    };
+    let (a, b) = (at(ends.0)?, at(ends.1)?);
+    let (first, last) = (a.min(b), a.max(b));
+    let (start, end) = surviving_span(runs, first, last)?;
+    if (start, end) == (first, last) {
+        return Some(ends);
+    }
+    Some((
+        if ends.0 == first_id {
+            first_id
+        } else {
+            axis.id_at(start)?
+        },
+        if ends.1 == last_id {
+            last_id
+        } else {
+            axis.id_at(end)?
+        },
+    ))
 }
 
 #[cfg(test)]
@@ -4849,5 +5364,129 @@ mod bulk_load_cells_tests {
         let mut oob = vec![(EXCEL_MAX_COLS, CellValue::Number(1.0), None, StyleId::DEFAULT)];
         let err = sheet.try_bulk_load_row_cells(r1, &mut oob).unwrap_err();
         assert!(matches!(err, GridBoundsError::ColOutOfBounds { .. }));
+    }
+
+    #[test]
+    fn bug3_remove_row_and_col_shrink_page_setup_print_area_titles_and_breaks() {
+        use crate::resolve_stable_range;
+
+        let mut sheet = SheetStore::with_dimensions(SheetId(0), "PageSetupTest", 45, 12);
+        sheet.page_setup.print_area = sheet.stable_range(VisualRect::normalized(0, 0, 39, 7)); // A1:H40
+        sheet.page_setup.print_title_rows =
+            Some((sheet.rows.id_at(0).unwrap(), sheet.rows.id_at(2).unwrap())); // rows 1..=3
+        sheet.page_setup.print_title_cols =
+            Some((sheet.cols.id_at(0).unwrap(), sheet.cols.id_at(1).unwrap())); // cols A..=B
+        let brk_r = sheet.rows.id_at(10).unwrap();
+        let dead_r = sheet.rows.id_at(39).unwrap();
+        sheet.page_setup.manual_row_breaks = vec![brk_r, dead_r];
+
+        // Delete row 40 (visual 39) -> printArea must shrink from A1:H40 to A1:H39, NOT become None!
+        assert_eq!(sheet.remove_row_at(39), Some(dead_r));
+        assert_eq!(
+            resolve_stable_range(
+                sheet.page_setup.print_area.as_ref().expect("print_area must survive boundary row delete"),
+                &sheet.rows,
+                &sheet.cols
+            ),
+            Some(VisualRect::normalized(0, 0, 38, 7))
+        );
+        assert_eq!(sheet.page_setup.manual_row_breaks, vec![brk_r]);
+
+        // Delete row 1 (visual 0) -> print_title_rows (0..=2) must shrink to 2 rows (0..=1), and print_area to 0..=37!
+        assert!(sheet.remove_row_at(0).is_some());
+        let (tr0, tr1) = sheet
+            .page_setup
+            .print_title_rows
+            .expect("print_title_rows must shrink from 3 to 2 rows");
+        assert_eq!(
+            (sheet.rows.index_of(tr0), sheet.rows.index_of(tr1)),
+            (Some(0), Some(1))
+        );
+        assert_eq!(
+            resolve_stable_range(
+                sheet.page_setup.print_area.as_ref().unwrap(),
+                &sheet.rows,
+                &sheet.cols
+            ),
+            Some(VisualRect::normalized(0, 0, 37, 7))
+        );
+
+        // Delete col H (visual 7) and col A (visual 0) -> print_area shrinks to 0..=5, print_title_cols to 0..=0
+        assert!(sheet.remove_col_at(7).is_some());
+        assert!(sheet.remove_col_at(0).is_some());
+        let (tc0, tc1) = sheet
+            .page_setup
+            .print_title_cols
+            .expect("print_title_cols must shrink from 2 to 1 col");
+        assert_eq!(
+            (sheet.cols.index_of(tc0), sheet.cols.index_of(tc1)),
+            (Some(0), Some(0))
+        );
+        assert_eq!(
+            resolve_stable_range(
+                sheet.page_setup.print_area.as_ref().unwrap(),
+                &sheet.rows,
+                &sheet.cols
+            ),
+            Some(VisualRect::normalized(0, 0, 37, 5))
+        );
+    }
+
+    #[test]
+    fn used_visual_bounds_o1_cache_stays_exact_across_interior_boundary_merge_and_axis_ops() {
+        let mut sheet = SheetStore::with_dimensions(SheetId(0), "BoundsCache", 50, 20);
+        assert_eq!(sheet.used_visual_bounds(), None);
+
+        // 1. Expand O(1) via exterior cell writes
+        sheet.set_value_at(2, 3, CellValue::Number(10.0)).unwrap();
+        assert_eq!(sheet.used_visual_bounds(), Some(VisualRect::normalized(2, 3, 2, 3)));
+        sheet.set_value_at(20, 12, CellValue::Number(99.0)).unwrap();
+        assert_eq!(sheet.used_visual_bounds(), Some(VisualRect::normalized(2, 3, 20, 12)));
+
+        // 2. Interior write + interior clear keep outer horizon (2,3)..(20,12) intact
+        sheet.set_value_at(10, 7, CellValue::Number(55.0)).unwrap();
+        assert_eq!(sheet.used_visual_bounds(), Some(VisualRect::normalized(2, 3, 20, 12)));
+        let (r10, c7) = sheet.cell_ids_at(10, 7).unwrap();
+        sheet.clear_cell(r10, c7);
+        assert_eq!(sheet.used_visual_bounds(), Some(VisualRect::normalized(2, 3, 20, 12)));
+
+        // 3. Clearing outer bottom-right witness shrinks accurately back to (2,3)..(2,3)
+        let (r20, c12) = sheet.cell_ids_at(20, 12).unwrap();
+        sheet.set_value(r20, c12, CellValue::Empty);
+        assert_eq!(sheet.used_visual_bounds(), Some(VisualRect::normalized(2, 3, 2, 3)));
+
+        // 4. Merge expands horizon and unmerge shrinks back
+        let m = MergedRegion::new(
+            sheet.rows.id_at(30).unwrap(),
+            sheet.cols.id_at(15).unwrap(),
+            sheet.rows.id_at(32).unwrap(),
+            sheet.cols.id_at(17).unwrap(),
+        );
+        sheet.add_merge(m).unwrap();
+        assert_eq!(sheet.used_visual_bounds(), Some(VisualRect::normalized(2, 3, 32, 17)));
+        sheet.unmerge_intersecting(VisualRect::normalized(30, 15, 32, 17));
+        assert_eq!(sheet.used_visual_bounds(), Some(VisualRect::normalized(2, 3, 2, 3)));
+
+        // 5. Row insertion shifts (2,3) -> (4,3)
+        sheet.insert_rows_at(0, 2, 0).unwrap();
+        assert_eq!(sheet.used_visual_bounds(), Some(VisualRect::normalized(4, 3, 4, 3)));
+
+        // 6. aggregate_visual_rect_visible matches full scan and skips hidden rows
+        let r5 = sheet.rows.id_at(5).unwrap();
+        let r6 = sheet.rows.id_at(6).unwrap();
+        sheet.bulk_load_row_numbers(r5, 0, &[10.0, 20.0, 30.0]);
+        sheet.bulk_load_row_numbers(r6, 0, &[100.0, 200.0, 300.0]);
+        let (mut filled, mut numeric, mut sum, mut min, mut max) =
+            (0.0, 0.0, 0.0, f64::INFINITY, f64::NEG_INFINITY);
+        sheet.aggregate_visual_rect_visible(
+            VisualRect::normalized(0, 0, 50, 19),
+            |vr, _| vr == 6, // hide row 6
+            &mut filled,
+            &mut numeric,
+            &mut sum,
+            &mut min,
+            &mut max,
+        );
+        assert_eq!((filled, numeric, sum, min, max), (4.0, 4.0, 70.0, 10.0, 30.0));
     }
 }

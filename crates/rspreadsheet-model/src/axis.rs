@@ -269,6 +269,95 @@ impl<Id: Copy + Eq + Hash> AxisIndex<Id> {
         self.metric_epoch = self.metric_epoch.wrapping_add(1);
     }
 
+    /// Batch-inserts a slice of known `ids` at `visual_idx` in a single `O(len)` pass (skipping any
+    /// IDs already present on the axis to preserve bijection invariance).
+    pub fn insert_raw_ids(&mut self, visual_idx: u32, ids: &[Id]) {
+        if ids.is_empty() {
+            return;
+        }
+        if ids.len() == 1 {
+            self.insert_raw_id(visual_idx, ids[0]);
+            return;
+        }
+        let fresh: Vec<Id> = ids
+            .iter()
+            .copied()
+            .filter(|id| !self.pos_of.contains_key(id))
+            .collect();
+        if fresh.is_empty() {
+            return;
+        }
+        let idx = (visual_idx as usize).min(self.order.len());
+        let shifted_existing = idx < self.order.len();
+        self.order.splice(idx..idx, fresh);
+        for (pos, &item) in self.order[idx..].iter().enumerate() {
+            self.pos_of.insert(item, (idx + pos) as u32);
+        }
+        if shifted_existing {
+            self.layout_epoch = self.layout_epoch.wrapping_add(1);
+        }
+        self.metric_epoch = self.metric_epoch.wrapping_add(1);
+    }
+
+    /// The runs the rows or columns `ids` lie in; ids not on this axis are left out.
+    pub fn runs_of(&self, ids: &[Id]) -> Vec<IndexRun> {
+        let mut at: Vec<u32> = ids.iter().filter_map(|&id| self.index_of(id)).collect();
+        at.sort_unstable();
+        at.dedup();
+        let mut runs: Vec<IndexRun> = Vec::new();
+        for i in at {
+            match runs.last_mut() {
+                Some((_, end)) if *end == i => *end += 1,
+                _ => runs.push((i, i + 1)),
+            }
+        }
+        runs
+    }
+
+    /// Removes the ids in `runs` in a single pass over the axis.
+    pub fn remove_runs(&mut self, runs: &[IndexRun]) {
+        let Some(&(first, _)) = runs.first() else {
+            return;
+        };
+        for &(start, end) in runs {
+            for id in &self.order[start as usize..end as usize] {
+                self.pos_of.remove(id);
+                self.metrics.remove(id);
+            }
+        }
+        let mut at = 0u32;
+        self.order.retain(|_| {
+            at += 1;
+            run_at(runs, at - 1).is_none()
+        });
+        self.reindex_from(first);
+    }
+
+    /// Puts `ids` back so that they fill `runs` again: the reverse of [`Self::remove_runs`].
+    pub fn insert_runs(&mut self, runs: &[IndexRun], ids: &[Id]) {
+        let Some(&(first, _)) = runs.first() else {
+            return;
+        };
+        let first = first.min(self.len());
+        let tail = self.order.split_off(first as usize);
+        let (mut ids, mut tail) = (ids.iter().copied(), tail.into_iter());
+        for &(start, end) in runs {
+            let gap = (start as usize).saturating_sub(self.order.len());
+            self.order.extend(tail.by_ref().take(gap));
+            self.order.extend(ids.by_ref().take((end - start) as usize));
+        }
+        self.order.extend(tail);
+        self.reindex_from(first);
+    }
+
+    fn reindex_from(&mut self, first: u32) {
+        for (pos, &id) in (first..).zip(&self.order[first as usize..]) {
+            self.pos_of.insert(id, pos);
+        }
+        self.layout_epoch = self.layout_epoch.wrapping_add(1);
+        self.metric_epoch = self.metric_epoch.wrapping_add(1);
+    }
+
     /// Removes `id` from the axis, returning its former visual index if it was present.
     pub fn remove_id(&mut self, id: Id) -> Option<u32> {
         let idx = self.pos_of.remove(&id)?;
@@ -580,4 +669,28 @@ impl<Id: StableAxisId> AxisIndex<Id> {
         self.try_ensure_len_for_peer(min_len, peer_id)
             .unwrap_or_else(|e| panic!("{e}"));
     }
+}
+
+/// Neighbouring rows or columns by index: `(start, end)`, without `end`. Lists of runs are sorted and
+/// do not touch each other.
+pub type IndexRun = (u32, u32);
+
+fn run_at(runs: &[IndexRun], index: u32) -> Option<IndexRun> {
+    let run = *runs.get(runs.partition_point(|&(_, end)| end <= index))?;
+    (run.0 <= index).then_some(run)
+}
+
+/// What is left of `first..=last` once `runs` are removed, by the indices before the removal.
+pub fn surviving_span(runs: &[IndexRun], first: u32, last: u32) -> Option<(u32, u32)> {
+    let first = run_at(runs, first).map_or(first, |(_, end)| end);
+    let last = run_at(runs, last).map_or(Some(last), |(start, _)| start.checked_sub(1))?;
+    (first <= last).then_some((first, last))
+}
+
+/// Index of the row or column `index` after `runs` are removed, and `true`; for a removed one, the
+/// index of the next that is left, and `false`.
+pub fn index_without_runs(runs: &[IndexRun], index: u32) -> (u32, bool) {
+    let before = |&(start, end): &IndexRun| end.min(index).saturating_sub(start);
+    let removed: u32 = runs.iter().map(before).sum();
+    (index - removed, run_at(runs, index).is_none())
 }
