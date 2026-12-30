@@ -657,6 +657,8 @@ fn parse_override_meta(val: Option<&JsonVal>) -> ParsedPrintOverride {
         "titleCols",
         "repeatHeaderRows",
         "repeatHeaderCols",
+        "manualRowBreaks",
+        "manualColBreaks",
         "headerTemplate",
         "footerTemplate",
     ]
@@ -693,6 +695,10 @@ fn apply_page_setup_patch(
             ps.paper_size = PaperSize::A3;
         } else if paper_str.eq_ignore_ascii_case("Legal") {
             ps.paper_size = PaperSize::Legal;
+        } else if paper_str.eq_ignore_ascii_case("A5") {
+            ps.paper_size = PaperSize::A5;
+        } else if paper_str.eq_ignore_ascii_case("B5") {
+            ps.paper_size = PaperSize::B5;
         } else if paper_str.eq_ignore_ascii_case("Custom") {
             let (cur_w, cur_h) = ps.paper_size.dimensions_mm();
             let w = val
@@ -865,6 +871,13 @@ fn apply_page_setup_patch(
         }
     }
 
+    if let Some(rows) = val.get("manualRowBreaks").and_then(parse_index_list) {
+        ps.manual_row_breaks = rows.filter_map(|r| store.rows.id_at(r)).collect();
+    }
+    if let Some(cols) = val.get("manualColBreaks").and_then(parse_index_list) {
+        ps.manual_col_breaks = cols.filter_map(|c| store.cols.id_at(c)).collect();
+    }
+
     if let Some(hv) = val.get("headerTemplate") {
         match hv {
             JsonVal::Null => {
@@ -902,6 +915,8 @@ fn serialize_page_setup_json(store: Option<&SheetStore>, ps: &PageSetup) -> Stri
         PaperSize::Letter => ("Letter", ps.paper_size.dimensions_mm()),
         PaperSize::A3 => ("A3", ps.paper_size.dimensions_mm()),
         PaperSize::Legal => ("Legal", ps.paper_size.dimensions_mm()),
+        size if size == PaperSize::A5 => ("A5", size.dimensions_mm()),
+        size if size == PaperSize::B5 => ("B5", size.dimensions_mm()),
         PaperSize::CustomMm { .. } => ("Custom", ps.paper_size.dimensions_mm()),
     };
     push_json_str(json.key("paperSize"), paper_str);
@@ -997,6 +1012,19 @@ fn serialize_page_setup_json(store: Option<&SheetStore>, ps: &PageSetup) -> Stri
     let _ = write!(json.key("repeatHeaderRows"), "{rep_rows}");
     let _ = write!(json.key("repeatHeaderCols"), "{rep_cols}");
 
+    let (mut row_breaks, mut col_breaks) = store.map_or_else(Default::default, |st| {
+        let rows = ps.manual_row_breaks.iter();
+        let cols = ps.manual_col_breaks.iter();
+        (
+            rows.filter_map(|&id| st.rows.index_of(id)).collect::<Vec<u32>>(),
+            cols.filter_map(|&id| st.cols.index_of(id)).collect::<Vec<u32>>(),
+        )
+    });
+    row_breaks.sort_unstable();
+    col_breaks.sort_unstable();
+    push_u32_array(json.key("manualRowBreaks"), &row_breaks);
+    push_u32_array(json.key("manualColBreaks"), &col_breaks);
+
     let hf = &ps.header_footer;
     let has_non_empty =
         |opt: &Option<String>| opt.as_deref().is_some_and(|s| !s.trim().is_empty());
@@ -1052,12 +1080,14 @@ fn serialize_print_plan_with_totals(
     push_opt_rect(json.key("explicitPrintArea"), plan.explicit_print_area);
     push_u32_array(json.key("rowBreaks"), &plan.row_breaks);
     push_u32_array(json.key("colBreaks"), &plan.col_breaks);
+    push_u32_array(json.key("manualRowBreaks"), &plan.manual_row_breaks);
+    push_u32_array(json.key("manualColBreaks"), &plan.manual_col_breaks);
     json.close();
     out
 }
 
 fn empty_plan_json() -> String {
-    "{\"totalPages\":1,\"rawTotalPages\":0,\"scale\":1,\"paperWidthMm\":210,\"paperHeightMm\":297,\"printableWidthPx\":659.3,\"printableHeightPx\":978.5,\"printArea\":null,\"explicitPrintArea\":null,\"rowBreaks\":[],\"colBreaks\":[]}".to_string()
+    "{\"totalPages\":1,\"rawTotalPages\":0,\"scale\":1,\"paperWidthMm\":210,\"paperHeightMm\":297,\"printableWidthPx\":659.3,\"printableHeightPx\":978.5,\"printArea\":null,\"explicitPrintArea\":null,\"rowBreaks\":[],\"colBreaks\":[],\"manualRowBreaks\":[],\"manualColBreaks\":[]}".to_string()
 }
 
 fn parse_rect_json(val: &JsonVal) -> Option<VisualRect> {
@@ -1087,6 +1117,13 @@ fn parse_pair_json(val: &JsonVal, max_idx: u32) -> Option<(u32, u32)> {
             let b = items[1].as_u32()?.min(max_idx);
             Some((a.min(b), a.max(b)))
         }
+        _ => None,
+    }
+}
+
+fn parse_index_list(val: &JsonVal) -> Option<impl Iterator<Item = u32> + '_> {
+    match val {
+        JsonVal::Arr(items) => Some(items.iter().filter_map(JsonVal::as_u32)),
         _ => None,
     }
 }

@@ -14,6 +14,7 @@
 
 import { LIGHT_CANVAS_TOKENS, argbToHex, cssColorToArgb, relativeLuminance } from '@rspreadsheet/theme';
 import type { CellRange } from '@rspreadsheet/plugin-sdk';
+import { isAxisFitted } from './page-breaks.js';
 import { colIndexToLetters, normalizeRange } from './clipboard.js';
 import { escapeHtml } from './html-escape.js';
 import type {
@@ -34,7 +35,7 @@ import {
   sortDrawingsByZOrder,
 } from './drawing-layer.js';
 
-export type PrintPaperSize = 'A4' | 'Letter' | 'A3' | 'Legal' | 'Custom';
+export type PrintPaperSize = 'A4' | 'A5' | 'B5' | 'Letter' | 'A3' | 'Legal' | 'Custom';
 export type PrintOrientation = 'portrait' | 'landscape';
 export type PrintFitMode = 'actual' | 'fit-columns' | 'fit-rows' | 'fit-sheet' | 'fit-custom';
 export type PrintScope = 'active-sheet' | 'selection' | 'workbook';
@@ -80,6 +81,10 @@ export interface PrintPageSetup {
   readonly titleRows?: readonly [number, number] | null;
   /** Explicit repeated column span `[startCol, endCol]` (0-based inclusive), if loaded from `.xlsx`. */
   readonly titleCols?: readonly [number, number] | null;
+  /** Rows (0-based) a new page starts at because the user said so. */
+  readonly manualRowBreaks?: readonly number[];
+  /** Columns (0-based) a new page starts at because the user said so. */
+  readonly manualColBreaks?: readonly number[];
   readonly showGridlines: boolean;
   readonly showHeadings: boolean;
   readonly blackAndWhite?: boolean;
@@ -112,6 +117,9 @@ export interface PrintPlanSummary {
   readonly explicitPrintArea: CellRange | null;
   readonly rowBreaks: readonly number[];
   readonly colBreaks: readonly number[];
+  /** Manual breaks as they fall on the sheet, off merged cells and hidden rows, inside the area or not. */
+  readonly manualRowBreaks: readonly number[];
+  readonly manualColBreaks: readonly number[];
 }
 
 export const EMPTY_PRINT_PLAN_SUMMARY: PrintPlanSummary = Object.freeze({
@@ -126,12 +134,16 @@ export const EMPTY_PRINT_PLAN_SUMMARY: PrintPlanSummary = Object.freeze({
   explicitPrintArea: null,
   rowBreaks: Object.freeze([]),
   colBreaks: Object.freeze([]),
+  manualRowBreaks: Object.freeze([]),
+  manualColBreaks: Object.freeze([]),
 });
 
 export const PAPER_DIMENSIONS_MM: Readonly<
   Record<PrintPaperSize, { readonly widthMm: number; readonly heightMm: number }>
 > = Object.freeze({
   A4: Object.freeze({ widthMm: 210, heightMm: 297 }),
+  A5: Object.freeze({ widthMm: 148, heightMm: 210 }),
+  B5: Object.freeze({ widthMm: 182, heightMm: 257 }),
   Letter: Object.freeze({ widthMm: 215.9, heightMm: 279.4 }),
   A3: Object.freeze({ widthMm: 297, heightMm: 420 }),
   Legal: Object.freeze({ widthMm: 215.9, heightMm: 355.6 }),
@@ -140,6 +152,8 @@ export const PAPER_DIMENSIONS_MM: Readonly<
 
 export const PRINT_PAPER_SIZE_OPTIONS: readonly (readonly [PrintPaperSize, string])[] = Object.freeze([
   ['A4', 'A4 (210 × 297 mm)'],
+  ['A5', 'A5 (148 × 210 mm)'],
+  ['B5', 'B5 (182 × 257 mm)'],
   ['Letter', 'Letter (8.5 × 11 in)'],
   ['A3', 'A3 (297 × 420 mm)'],
   ['Legal', 'Legal (8.5 × 14 in)'],
@@ -223,6 +237,32 @@ export function parseTupleRange(raw: unknown): CellRange | null {
   return null;
 }
 
+/** Repeated rows and columns are held as a span and as a count from the first one: a patch sets both. */
+function repeatedTitles(patch: Partial<PrintPageSetup>): Partial<PrintPageSetup> {
+  const both = (
+    span: readonly [number, number] | null | undefined,
+    count: number | undefined,
+  ): readonly [readonly [number, number] | null, number] | null => {
+    if (span !== undefined) return [span, span?.[0] === 0 ? span[1] + 1 : 0];
+    if (count !== undefined) return [count > 0 ? [0, count - 1] : null, count];
+    return null;
+  };
+  const rows = both(patch.titleRows, patch.repeatHeaderRows);
+  const cols = both(patch.titleCols, patch.repeatHeaderCols);
+  return {
+    ...(rows && { titleRows: rows[0], repeatHeaderRows: rows[1] }),
+    ...(cols && { titleCols: cols[0], repeatHeaderCols: cols[1] }),
+  };
+}
+
+/** The rows repeated on every page as the ribbon lists them: `4` for rows 1–4, `5-6` for rows 5–6. */
+export function repeatedRowsChoice(setup: PrintPageSetup): { readonly value: string; readonly label: string } {
+  const [first, last] = setup.titleRows ?? [0, Math.trunc(setup.repeatHeaderRows) - 1];
+  if (last < first) return { value: '0', label: '0' };
+  const label = first === last ? String(first + 1) : `${first + 1}–${last + 1}`;
+  return { value: first === 0 ? String(last + 1) : `${first + 1}-${last + 1}`, label };
+}
+
 export function mergePrintPageSetup(
   base: PrintPageSetup,
   patch: Partial<PrintPageSetup>,
@@ -230,6 +270,7 @@ export function mergePrintPageSetup(
   return {
     ...base,
     ...patch,
+    ...repeatedTitles(patch),
     marginsMm: patch.marginsMm ? { ...base.marginsMm, ...patch.marginsMm } : base.marginsMm,
   };
 }
@@ -329,6 +370,7 @@ function sliceAxisWholeCells(
   sizeOf: (idx: number) => number,
   maxBudgetPx: number,
   mergedSpans: readonly { readonly start: number; readonly end: number }[],
+  manualBreaks: readonly number[],
 ): number[][] {
   if (indices.length === 0) {
     return [[]];
@@ -343,6 +385,7 @@ function sliceAxisWholeCells(
 
     while (i < indices.length) {
       const idx = indices[i]!;
+      if (page.length > 0 && manualBreaks.includes(idx)) break;
       const itemSize = Math.max(1, sizeOf(idx));
 
       // Check if `idx` starts a merged span along this axis; if so, prefer keeping the entire merge together!
@@ -533,14 +576,16 @@ export function paginateSheetForPrint(
     return { start: nm.startCol, end: nm.endCol };
   });
 
+  const manualOn = (axis: 'row' | 'col', breaks: readonly number[] | undefined): readonly number[] =>
+    isAxisFitted(setup, axis) ? [] : (breaks ?? []);
   const colPages =
     bodyColCandidates.length === 0
       ? [[]]
-      : sliceAxisWholeCells(bodyColCandidates, colSize, unscaledColBudget, colMergeSpans);
+      : sliceAxisWholeCells(bodyColCandidates, colSize, unscaledColBudget, colMergeSpans, manualOn('col', setup.manualColBreaks));
   const rowPages =
     bodyRowCandidates.length === 0
       ? [[]]
-      : sliceAxisWholeCells(bodyRowCandidates, rowSize, unscaledRowBudget, rowMergeSpans);
+      : sliceAxisWholeCells(bodyRowCandidates, rowSize, unscaledRowBudget, rowMergeSpans, manualOn('row', setup.manualRowBreaks));
 
   const rawSlices: Omit<PrintPageSlice, 'pageNumber' | 'totalPages'>[] = [];
   const pushBandPair = (colGroup: number[], rowGroup: number[]): void => {
@@ -668,6 +713,8 @@ export function computePrintPlanFromSnapshot(
     explicitPrintArea: explicitArea,
     rowBreaks: [...rowBreakSet].sort((a, b) => a - b),
     colBreaks: [...colBreakSet].sort((a, b) => a - b),
+    manualRowBreaks: effectiveSetup.manualRowBreaks ?? [],
+    manualColBreaks: effectiveSetup.manualColBreaks ?? [],
   };
 }
 

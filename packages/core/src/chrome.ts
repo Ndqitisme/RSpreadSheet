@@ -271,6 +271,14 @@ export interface ChromeMessages {
   readonly clearPrintArea: string;
   readonly selectPrintArea: string;
   readonly tilePageBreaks: string;
+  readonly insertPageBreak: string;
+  readonly removePageBreak: string;
+  readonly resetPageBreaks: string;
+  readonly showPageBreaks: string;
+  readonly pageBreakNoPlace: string;
+  readonly pageBreakScaled: string;
+  readonly repeatSelectedRows: string;
+  readonly repeatRowsFrom: string;
   readonly tileGridlines: string;
   readonly tilePrintGridlines: string;
   readonly printScope: string;
@@ -651,6 +659,14 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
   clearPrintArea: 'Xóa vùng in',
   selectPrintArea: 'Chọn vùng in ({0})',
   tilePageBreaks: 'Ngắt trang',
+  insertPageBreak: 'Chèn ngắt trang',
+  removePageBreak: 'Xóa ngắt trang',
+  resetPageBreaks: 'Đặt lại tất cả ngắt trang',
+  showPageBreaks: 'Hiện đường ngắt trang',
+  pageBreakNoPlace: 'Chọn ô bên dưới hoặc bên phải vị trí cần ngắt trong vùng in, sau đó bấm "Chèn ngắt trang" để áp dụng.',
+  pageBreakScaled: 'Tỉ lệ in đã chuyển sang {0}% theo vị trí ngắt trang.',
+  repeatSelectedRows: 'Lặp dòng tiêu đề: vùng chọn',
+  repeatRowsFrom: 'Bắt đầu từ dòng',
   tileGridlines: 'Đường lưới',
   tilePrintGridlines: 'In lưới',
   printScope: 'Phạm vi in',
@@ -1033,6 +1049,14 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
   clearPrintArea: 'Clear Print Area',
   selectPrintArea: 'Select Print Area ({0})',
   tilePageBreaks: 'Page Breaks',
+  insertPageBreak: 'Insert Page Break',
+  removePageBreak: 'Remove Page Break',
+  resetPageBreaks: 'Reset All Page Breaks',
+  showPageBreaks: 'Show Page Breaks',
+  pageBreakNoPlace: 'Select a cell below or to the right of the break position inside the print area, then choose "Insert Page Break".',
+  pageBreakScaled: 'The print scale is now {0}% to match the page break.',
+  repeatSelectedRows: 'Repeat Header Rows: Selection',
+  repeatRowsFrom: 'Starting at Row',
   tileGridlines: 'Gridlines',
   tilePrintGridlines: 'Print Grid',
   printScope: 'Print Scope',
@@ -1416,6 +1440,14 @@ export const ZH_CN_MESSAGES: ChromeMessages = Object.freeze({
   clearPrintArea: '清除打印区域',
   selectPrintArea: '选中打印区域 ({0})',
   tilePageBreaks: '分页符',
+  insertPageBreak: '插入分页符',
+  removePageBreak: '删除分页符',
+  resetPageBreaks: '重置所有分页符',
+  showPageBreaks: '显示分页线',
+  pageBreakNoPlace: '请在打印区域内选择分页位置下方或右侧的单元格，然后点击“插入分页符”。',
+  pageBreakScaled: '打印比例已按分页位置调整为 {0}%。',
+  repeatSelectedRows: '重复标题行：选区',
+  repeatRowsFrom: '起始行',
   tileGridlines: '网格线',
   tilePrintGridlines: '打印网格线',
   printScope: '打印范围',

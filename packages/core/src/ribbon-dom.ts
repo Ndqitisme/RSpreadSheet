@@ -126,7 +126,8 @@ export interface RibbonRenderContext {
   onAddSheet(): void;
   onUpdatePrintSetup(patch: Partial<PrintPageSetup>): void;
   onOpenPrintAreaMenu(anchorBtn: HTMLButtonElement): void;
-  onTogglePageBreaks(): void;
+  onOpenPageBreaksMenu(btn: HTMLButtonElement): void;
+  onRepeatSelectedRows(): void;
   onSetZoomPercent(pct: number): void;
   onTogglePrintGridlines(): void;
   onOpenFind(replaceMode: boolean): void;

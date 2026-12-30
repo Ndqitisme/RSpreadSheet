@@ -225,13 +225,21 @@ function buildMarginsSection(f: PrintFormHelpers, host: MountPrintDialogHost, s0
 
 function buildSheetSection(f: PrintFormHelpers, host: MountPrintDialogHost, s0: PrintPageSetup, onRefresh: () => void): HTMLElement {
   const msg = host.messages;
-  const repR = f.num(msg.repeatRows, s0.repeatHeaderRows, 0, 50, 1, (v) => (host.updatePrintSetup({ repeatHeaderRows: Math.trunc(v) }), onRefresh()));
+  const [firstTitle, lastTitle] = s0.titleRows ?? [0, s0.repeatHeaderRows - 1];
+  const applyTitleRows = (): void => {
+    const count = Math.trunc(Number(repR.input.value));
+    const first = Math.trunc(Number(fromR.input.value)) - 1;
+    host.updatePrintSetup({ titleRows: count > 0 ? [first, first + count - 1] : null });
+    onRefresh();
+  };
+  const repR = f.num(msg.repeatRows, lastTitle - firstTitle + 1, 0, 50, 1, applyTitleRows);
+  const fromR = f.num(msg.repeatRowsFrom, firstTitle + 1, 1, 1_048_576, 1, applyTitleRows);
   const repC = f.num(msg.repeatCols, s0.repeatHeaderCols, 0, 26, 1, (v) => (host.updatePrintSetup({ repeatHeaderCols: Math.trunc(v) }), onRefresh()));
   const order = f.select(msg.pageOrderLabel, [['down-then-over', msg.orderDownOver], ['over-then-down', msg.orderOverDown]], s0.pageOrder ?? 'down-then-over', (v) => (host.updatePrintSetup({ pageOrder: v as PrintPageOrder }), onRefresh()));
   const gCb = f.check(msg.showGridlines, s0.showGridlines, (v) => (host.updatePrintSetup({ showGridlines: v }), onRefresh()));
   const hCb = f.check(msg.showHeadings, s0.showHeadings, (v) => (host.updatePrintSetup({ showHeadings: v }), onRefresh()));
   const bwCb = f.check(msg.blackAndWhite, Boolean(s0.blackAndWhite), (v) => (host.updatePrintSetup({ blackAndWhite: v }), onRefresh()));
-  return f.section(f.grid(2, repR.wrap, repC.wrap), order.wrap, gCb.wrap, hCb.wrap, bwCb.wrap);
+  return f.section(f.grid(2, repR.wrap, fromR.wrap), f.grid(2, repC.wrap, order.wrap), gCb.wrap, hCb.wrap, bwCb.wrap);
 }
 
 function buildHfSection(f: PrintFormHelpers, host: MountPrintDialogHost, s0: PrintPageSetup, onRefresh: () => void): HTMLElement {

@@ -35,7 +35,7 @@ import {
   type SupportedLocaleId,
 } from './clipboard.js';
 import { PASTE_ALL, type Axis, type AxisSpan, type FillMode, type PasteNotice, type PasteOptions, type SheetBackend, type SheetDrawingItem } from './backend.js';
-import type { CanvasViewportRenderer } from './canvas-renderer.js';
+import type { CanvasViewportRenderer, PageBreakGridOverlay } from './canvas-renderer.js';
 import {
   drawingAt,
   drawingFrame,
@@ -57,6 +57,7 @@ import {
   stepInsideMultiCellSelection,
   stepVisibleGridAxis,
 } from './grid-selection-utils.js';
+import { areaSpan, type PageBreakDrop, type PageBreakGrip } from './page-breaks.js';
 import type { ValidationAlert } from './rules.js';
 import {
   SCROLLBAR_GUTTER_PX,
@@ -478,7 +479,29 @@ type Handle =
   | { readonly kind: 'col-edge'; readonly col: number }
   | { readonly kind: 'row-edge'; readonly row: number }
   | { readonly kind: 'fill'; readonly range: CellRange }
+  | { readonly kind: 'page'; readonly grip: PageBreakGrip }
   | { readonly kind: 'move'; readonly range: CellRange };
+
+function pageBreakCursor(grip: PageBreakGrip): string {
+  if (grip.kind === 'break') return grip.axis === 'row' ? 'row-resize' : 'col-resize';
+  if (!grip.row) return 'ew-resize';
+  if (!grip.col) return 'ns-resize';
+  return (grip.row === 'endRow') === (grip.col === 'endCol') ? 'nwse-resize' : 'nesw-resize';
+}
+
+type EdgeScrollKind = Parameters<typeof computeDragEdgeAutoScrollStep>[0]['dragKind'];
+
+/** Which way the grid scrolls by itself while the pointer is held at its edge. */
+function edgeScrollKind(
+  drag: { readonly kind: EdgeScrollKind | 'ref-edit' | 'drawing' } | { readonly kind: 'page'; readonly grip: PageBreakGrip },
+): EdgeScrollKind {
+  if (drag.kind === 'page') {
+    const { grip } = drag;
+    const [moves, across] = grip.kind === 'break' ? [grip.axis === 'row', grip.axis === 'col'] : [grip.row, grip.col];
+    return moves && across ? 'cells' : moves ? 'rows' : 'cols';
+  }
+  return drag.kind === 'ref-edit' || drag.kind === 'drawing' ? 'cells' : drag.kind;
+}
 
 const MIN_COL_PX = 36;
 const MIN_ROW_PX = 20;
@@ -541,6 +564,8 @@ export interface InputControllerCallbacks {
     },
     proceed: () => void,
   ): void;
+  /** A page break or an edge of the printed area was dropped in the page break preview. */
+  onPageBreakDrop?(drop: PageBreakDrop): void;
   /** Optional RefEdit interceptor (`P0-9`): when returning `true`, grid drag/click populates an open dialog's range input. */
   onRefEditPointerRange?(range: CellRange, phase: 'start' | 'move' | 'end'): boolean;
   onSheetSwitched?(sheetIndex: number): void;
@@ -669,6 +694,13 @@ export class SpreadsheetInputController {
         readonly initialSizes: readonly { readonly index: number; readonly size: number }[];
       }
     | { readonly kind: 'fill-handle'; readonly sourceRange: CellRange }
+    | {
+        readonly kind: 'page';
+        readonly grip: PageBreakGrip;
+        /** The page breaks as they were drawn before the drag. */
+        readonly before: PageBreakGridOverlay;
+        drop: PageBreakDrop | null;
+      }
     | {
         readonly kind: 'drawing';
         readonly item: SheetDrawingItem;
@@ -3122,6 +3154,8 @@ export class SpreadsheetInputController {
       this.syncSelectionToBackend();
     } else if (drag.kind === 'drawing') {
       this.selectDrawing(drag.item.id);
+    } else if (drag.kind === 'page') {
+      this.renderer?.setPageBreakOverlay(drag.before);
     } else if (drag.kind === 'move-selection') {
       this.renderer?.setDragMovePreview(null);
       this.activeCell = { ...drag.initialActiveCell };
@@ -3174,8 +3208,11 @@ export class SpreadsheetInputController {
       if (this.backend.getRowHeightPx(sheetIdx, row) - offsetPx <= 4) return { kind: 'row-edge', row };
       if (offsetPx <= 4 && row > 0) return { kind: 'row-edge', row: row - 1 };
     }
+    if (x < headerW || y < headerH) return null;
+    const grip = this.pageBreakGripAt(sheetIdx, m, x, y, scrollX, scrollY);
+    const pageHandle: Handle | null = grip && { kind: 'page', grip };
     const range = this.currentPrimaryRange;
-    if (!range || x < headerW || y < headerH) return null;
+    if (!range) return pageHandle;
     const left =
       headerW +
       this.backend.getColOffsetPx(sheetIdx, range.startCol) -
@@ -3197,6 +3234,7 @@ export class SpreadsheetInputController {
     if (Math.abs(x - right) <= 5.5 && Math.abs(y - bottom) <= 5.5) {
       return { kind: 'fill', range };
     }
+    if (pageHandle) return pageHandle;
     const inFillCornerZone = Math.abs(x - right) <= 7 && Math.abs(y - bottom) <= 7;
     if (
       this.selectionScope === 'cells' &&
@@ -3213,6 +3251,80 @@ export class SpreadsheetInputController {
       return { kind: 'move', range };
     }
     return null;
+  }
+
+  /** The page break or edge of the printed area at a point of the page break preview. */
+  private pageBreakGripAt(
+    sheetIdx: number,
+    m: ReturnType<SheetBackend['getSheetMetrics']>,
+    x: number,
+    y: number,
+    scrollX: number,
+    scrollY: number,
+  ): PageBreakGrip | null {
+    const shown = this.renderer?.pageBreaks;
+    const area = shown?.explicitPrintArea ?? shown?.printArea;
+    if (!shown || !area || shown.mode !== 'page-break' || shown.sheetIndex !== sheetIdx) return null;
+    const at = this.sheetPointAt(m, x, y, scrollX, scrollY);
+    const reach = 4 / (this.renderer?.viewport.zoom ?? 1);
+    const rowTop = (row: number): number => this.backend.getRowOffsetPx(sheetIdx, row);
+    const colLeft = (col: number): number => this.backend.getColOffsetPx(sheetIdx, col);
+    const [top, left] = [rowTop(area.startRow), colLeft(area.startCol)];
+    const bottom = rowTop(area.endRow) + this.backend.getRowHeightPx(sheetIdx, area.endRow);
+    const right = colLeft(area.endCol) + this.backend.getColWidthPx(sheetIdx, area.endCol);
+    if (at.x < left - reach || at.x > right + reach || at.y < top - reach || at.y > bottom + reach) return null;
+
+    const near = (a: number, b: number): boolean => Math.abs(a - b) <= reach;
+    const row = near(at.y, bottom) ? 'endRow' : near(at.y, top) ? 'startRow' : null;
+    const col = near(at.x, right) ? 'endCol' : near(at.x, left) ? 'startCol' : null;
+    if (row || col) return { kind: 'area', row, col };
+    const rowBreak = shown.rowBreaks.find((b) => near(at.y, rowTop(b)));
+    if (rowBreak !== undefined) return { kind: 'break', axis: 'row', index: rowBreak };
+    const colBreak = shown.colBreaks.find((b) => near(at.x, colLeft(b)));
+    if (colBreak !== undefined) return { kind: 'break', axis: 'col', index: colBreak };
+    return null;
+  }
+
+  /** The row or column whose leading edge is nearest to a point; hidden ones are passed over. */
+  private nearestBoundary(sheetIdx: number, axis: Axis, contentPx: number): number {
+    const b = this.backend;
+    if (axis === 'row') {
+      const { row, offsetPx } = b.rowAtContentY(sheetIdx, contentPx);
+      const height = b.getRowHeightPx(sheetIdx, row);
+      if (offsetPx <= height / 2) return row;
+      return Math.max(row + 1, b.rowAtContentY(sheetIdx, b.getRowOffsetPx(sheetIdx, row) + height + 0.5).row);
+    }
+    const { col, offsetPx } = b.colAtContentX(sheetIdx, contentPx);
+    const width = b.getColWidthPx(sheetIdx, col);
+    if (offsetPx <= width / 2) return col;
+    return Math.max(col + 1, b.colAtContentX(sheetIdx, b.getColOffsetPx(sheetIdx, col) + width + 0.5).col);
+  }
+
+  private dragPageBreak(
+    drag: { readonly grip: PageBreakGrip; readonly before: PageBreakGridOverlay; drop: PageBreakDrop | null },
+    sheetIdx: number,
+    at: { readonly x: number; readonly y: number },
+  ): void {
+    const area = drag.before.explicitPrintArea ?? drag.before.printArea;
+    if (!area) return;
+    const { grip } = drag;
+    if (grip.kind === 'break') {
+      const [first, last] = areaSpan(area, grip.axis);
+      const boundary = this.nearestBoundary(sheetIdx, grip.axis, grip.axis === 'row' ? at.y : at.x);
+      const to = boundary > first && boundary <= last ? boundary : null;
+      drag.drop = { kind: 'break', axis: grip.axis, from: grip.index, to };
+      this.renderer?.setPageBreakOverlay({ ...drag.before, dragged: { axis: grip.axis, from: grip.index, to } });
+      return;
+    }
+    const range = { ...area };
+    const row = this.nearestBoundary(sheetIdx, 'row', at.y);
+    const col = this.nearestBoundary(sheetIdx, 'col', at.x);
+    if (grip.row === 'startRow') range.startRow = Math.min(row, area.endRow);
+    if (grip.row === 'endRow') range.endRow = Math.max(row - 1, area.startRow);
+    if (grip.col === 'startCol') range.startCol = Math.min(col, area.endCol);
+    if (grip.col === 'endCol') range.endCol = Math.max(col - 1, area.startCol);
+    drag.drop = { kind: 'area', range };
+    this.renderer?.setPageBreakOverlay({ ...drag.before, printArea: range, explicitPrintArea: range });
   }
 
   /** Point of the sheet, in its own pixels, that is drawn at (`x`, `y`). */
@@ -3307,6 +3419,7 @@ export class SpreadsheetInputController {
       return ev.ctrlKey || ev.metaKey ? 'copy' : 'move';
     }
     if (this.dragMode?.kind === 'drawing') return drawingCursor(this.dragMode.handle);
+    if (this.dragMode?.kind === 'page') return pageBreakCursor(this.dragMode.grip);
     const sheetIdx = this.backend.getActiveSheetIndex();
     const metrics = this.backend.getSheetMetrics(sheetIdx);
     const sb = this.getCurrentScrollbarLayout(metrics);
@@ -3322,6 +3435,7 @@ export class SpreadsheetInputController {
     const handle = this.handleAt(x, y);
     if (handle) {
       if (handle.kind === 'move') return ev.ctrlKey || ev.metaKey ? 'copy' : 'move';
+      if (handle.kind === 'page') return pageBreakCursor(handle.grip);
       return { 'col-edge': 'col-resize', 'row-edge': 'row-resize', fill: 'crosshair' }[handle.kind];
     }
     if (x < metrics.rowHeaderWidthPx || y < metrics.colHeaderHeightPx) {
@@ -3808,6 +3922,17 @@ export class SpreadsheetInputController {
       return;
     }
 
+    if (handle?.kind === 'page') {
+      const before = this.renderer?.pageBreaks;
+      if (!before) return;
+      this.textarea.focus({ preventScroll: true });
+      this.downPointerCss = { x: offsetX, y: offsetY };
+      this.lastDragPointerCss = { x: offsetX, y: offsetY };
+      this.hasDraggedMove = false;
+      this.dragMode = { kind: 'page', grip: handle.grip, before, drop: null };
+      return;
+    }
+
     // 5. Cell Body (Filter Button, Checkbox, Double-Click Edit, or Selection)
     const hit = this.hitTestGridCoord(sheetIdx, metrics, x, y, vp.scrollX, vp.scrollY);
     const cellOffX = hit.col < metrics.frozenCols ? 0 : vp.scrollX;
@@ -3969,6 +4094,11 @@ export class SpreadsheetInputController {
       this.selectDrawing(item.id, this.dragMode.placement);
       return;
     }
+    if (this.dragMode.kind === 'page') {
+      if (!this.hasDraggedMove) return;
+      this.dragPageBreak(this.dragMode, sheetIdx, this.sheetPointAt(metrics, logicalX, logicalY, scrollX, scrollY));
+      return;
+    }
     const hit = this.hitTestGridCoord(sheetIdx, metrics, logicalX, logicalY, scrollX, scrollY);
 
     if (this.dragMode.kind === 'point-mode') {
@@ -4098,6 +4228,7 @@ export class SpreadsheetInputController {
       kind !== 'ref-edit' &&
       kind !== 'fill-handle' &&
       kind !== 'drawing' &&
+      kind !== 'page' &&
       kind !== 'move-selection'
     ) {
       return;
@@ -4115,6 +4246,7 @@ export class SpreadsheetInputController {
         curKind !== 'ref-edit' &&
         curKind !== 'fill-handle' &&
         curKind !== 'drawing' &&
+        curKind !== 'page' &&
         curKind !== 'move-selection'
       ) {
         return;
@@ -4126,7 +4258,7 @@ export class SpreadsheetInputController {
       const step = computeDragEdgeAutoScrollStep({
         pointerXCss: this.lastDragPointerCss.x,
         pointerYCss: this.lastDragPointerCss.y,
-        dragKind: curKind === 'ref-edit' || curKind === 'drawing' ? 'cells' : curKind,
+        dragKind: edgeScrollKind(this.dragMode),
         metrics,
         sb,
         scrollX: vp.scrollX,
@@ -4298,8 +4430,7 @@ export class SpreadsheetInputController {
     const step = computeDragEdgeAutoScrollStep({
       pointerXCss: ev.offsetX,
       pointerYCss: ev.offsetY,
-      dragKind:
-        this.dragMode.kind === 'ref-edit' || this.dragMode.kind === 'drawing' ? 'cells' : this.dragMode.kind,
+      dragKind: edgeScrollKind(this.dragMode),
       metrics,
       sb,
       scrollX: vp.scrollX,
@@ -4399,6 +4530,9 @@ export class SpreadsheetInputController {
       if (grown) this.fill(src, dest, ev?.ctrlKey ? 'inverted' : 'auto');
     } else if (drag.kind === 'drawing') {
       if (drag.placement) this.placeDrawing(drag.item, drag.placement);
+    } else if (drag.kind === 'page') {
+      this.renderer?.setPageBreakOverlay(drag.before);
+      if (drag.drop) this.callbacks.onPageBreakDrop?.(drag.drop);
     } else if (drag.kind === 'move-selection') {
       this.renderer?.setDragMovePreview(null);
       const src = drag.sourceRange;

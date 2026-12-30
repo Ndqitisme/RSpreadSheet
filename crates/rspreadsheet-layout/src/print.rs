@@ -166,6 +166,10 @@ pub struct PrintPlan {
     pub row_breaks: Vec<u32>,
     /// Visual column indices inside `print_area` before which a vertical page break occurs.
     pub col_breaks: Vec<u32>,
+    /// Rows a manual break stands before, sorted, moved off merged cells and hidden rows.
+    pub manual_row_breaks: Vec<u32>,
+    /// Columns a manual break stands before, sorted, moved off merged cells and hidden columns.
+    pub manual_col_breaks: Vec<u32>,
     pub active_merges: Vec<VisualRect>,
     pub setup: PageSetup,
 }
@@ -198,6 +202,8 @@ pub fn compute_print_plan(
             band_pairs: Vec::new(),
             row_breaks: Vec::new(),
             col_breaks: Vec::new(),
+            manual_row_breaks: Vec::new(),
+            manual_col_breaks: Vec::new(),
             active_merges: Vec::new(),
             setup: default_setup,
         };
@@ -243,6 +249,8 @@ pub fn compute_print_plan(
             band_pairs: Vec::new(),
             row_breaks: Vec::new(),
             col_breaks: Vec::new(),
+            manual_row_breaks: Vec::new(),
+            manual_col_breaks: Vec::new(),
             active_merges: Vec::new(),
             setup,
         };
@@ -270,6 +278,8 @@ pub fn compute_print_plan(
             band_pairs: Vec::new(),
             row_breaks: Vec::new(),
             col_breaks: Vec::new(),
+            manual_row_breaks: Vec::new(),
+            manual_col_breaks: Vec::new(),
             active_merges: Vec::new(),
             setup,
         };
@@ -317,6 +327,8 @@ pub fn compute_print_plan(
             band_pairs: Vec::new(),
             row_breaks: Vec::new(),
             col_breaks: Vec::new(),
+            manual_row_breaks: Vec::new(),
+            manual_col_breaks: Vec::new(),
             active_merges: Vec::new(),
             setup,
         };
@@ -346,6 +358,8 @@ pub fn compute_print_plan(
             band_pairs: Vec::new(),
             row_breaks: Vec::new(),
             col_breaks: Vec::new(),
+            manual_row_breaks: Vec::new(),
+            manual_col_breaks: Vec::new(),
             active_merges: Vec::new(),
             setup,
         };
@@ -393,14 +407,16 @@ pub fn compute_print_plan(
         setup
             .manual_row_breaks
             .iter()
-            .filter_map(|&rid| sheet.rows.index_of(rid)),
+            .filter_map(|&rid| sheet.rows.index_of(rid))
+            .map(|r| row_plan.shown_from(r)),
         &row_merge_clusters,
     );
     let manual_col_breaks = resolve_safe_manual_breaks(
         setup
             .manual_col_breaks
             .iter()
-            .filter_map(|&cid| sheet.cols.index_of(cid)),
+            .filter_map(|&cid| sheet.cols.index_of(cid))
+            .map(|c| col_plan.shown_from(c)),
         &col_merge_clusters,
     );
 
@@ -472,6 +488,8 @@ pub fn compute_print_plan(
         band_pairs,
         row_breaks,
         col_breaks,
+        manual_row_breaks: sorted_breaks(&manual_row_breaks),
+        manual_col_breaks: sorted_breaks(&manual_col_breaks),
         active_merges,
         setup,
     }
@@ -854,6 +872,12 @@ fn build_merge_clusters(mut spans: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
     merged
 }
 
+fn sorted_breaks(breaks: &HashSet<u32>) -> Vec<u32> {
+    let mut out: Vec<u32> = breaks.iter().copied().collect();
+    out.sort_unstable();
+    out
+}
+
 fn resolve_safe_manual_breaks<I: Iterator<Item = u32>>(
     raw_breaks: I,
     merge_clusters: &[(u32, u32)],
@@ -1124,6 +1148,20 @@ impl AxisTitleMode {
                 sorted_slice_intersects_span(all_items, lo, hi)
                     || sorted_slice_intersects_span(titles, lo, hi)
             }
+        }
+    }
+
+    /// The first printed index at or after `idx`, so that a break before a hidden row or column still
+    /// breaks there. `idx` itself when nothing printed follows it, or when it lies before the area.
+    fn shown_from(&self, idx: u32) -> u32 {
+        let items = match self {
+            Self::None { items, .. } => items,
+            Self::RepeatAllBands { post_body, .. } => post_body,
+            Self::PreambleThenRepeat { all_items, .. } => all_items,
+        };
+        match items.partition_point(|&v| v < idx) {
+            0 => idx,
+            pos => items.get(pos).copied().unwrap_or(idx),
         }
     }
 

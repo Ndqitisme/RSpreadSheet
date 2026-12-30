@@ -91,10 +91,20 @@ import {
   EMPTY_PRINT_PLAN_SUMMARY,
   formatPrintAreaA1,
   mergePrintPageSetup,
+  repeatedRowsChoice,
   type PrintPageSetup,
   type PrintPlanSummary,
   type PrintRenderOverride,
 } from './print.js';
+import {
+  NO_MANUAL_BREAKS,
+  hasManualBreaks,
+  insertPageBreaks,
+  movePageBreak,
+  removePageBreaks,
+  type PageBreakDrop,
+  type SetupPatch,
+} from './page-breaks.js';
 import { mountExcelPrintPreviewDialog } from './print-dialog.js';
 import {
   EXCEL_STANDARD_SWATCHES,
@@ -3184,6 +3194,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
             },
           });
         },
+        onPageBreakDrop: (drop) => this.applyPageBreakDrop(drop),
         onRefEditPointerRange: (range, phase) => this.applyRefEditPointerRange(range, phase),
         onRequestFilterPopup: (col, rect) => {
           if (this.readOnly) return;
@@ -4958,8 +4969,11 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         this.syncToolbarActiveStates();
       },
       onOpenPrintAreaMenu: (btn) => this.showPrintAreaMenu(btn),
-      onTogglePageBreaks: () => {
-        this.setActiveSheetShowPageBreaks(!this.isActiveSheetShowingPageBreaks());
+      onOpenPageBreaksMenu: (btn) => this.openMenu(this.pageBreaksMenuItems(), btn),
+      onRepeatSelectedRows: () => {
+        const { startRow, endRow } = selectedRange();
+        this.lastRibbonStateKey = '';
+        this.applyPrintSetup({ titleRows: [startRow, endRow] });
       },
       onSetZoomPercent: (pct) => this.setZoomPercent(pct),
       onTogglePrintGridlines: () => {
@@ -5009,7 +5023,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       `${isMerged ? 1 : 0}|${hasFilter ? 1 : 0}|${isPainting ? 1 : 0}${isPainterLocked ? 1 : 0}|` +
       `${(viewFlags?.showGridlines ?? true) ? 1 : 0}${(viewFlags?.showFormulas ?? false) ? 1 : 0}|` +
       `${this.focusCrosshairEnabled ? 1 : 0}|${showBreaks ? 1 : 0}|${this.currentViewMode}|` +
-      `${ps.paperSize}|${ps.orientation}|${ps.fitMode}|${ps.repeatHeaderRows}|${ps.showGridlines ? 1 : 0}|${paKey}|${zoomPct}`;
+      `${ps.paperSize}|${ps.orientation}|${ps.fitMode}|${repeatedRowsChoice(ps).value}|${ps.showGridlines ? 1 : 0}|${paKey}|${zoomPct}`;
 
     if (stateKey === this.lastRibbonStateKey) {
       this.syncPageBreakOverlay();
@@ -5096,20 +5110,20 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     show('ribbon-fit-mode', ps.fitMode, this.controller.messages.fitCustom);
     const repSel = this.toolbarCmdSelects.get('ribbon-repeat-rows');
     if (repSel) {
-      const repN = Math.max(0, Math.trunc(ps.repeatHeaderRows));
+      const repeated = repeatedRowsChoice(ps);
       let opt = repSel.querySelector<HTMLOptionElement>('option[data-custom-repeat="true"]');
-      if (repN > 2) {
+      if (!['0', '1', '2'].includes(repeated.value)) {
         if (!opt) {
           opt = document.createElement('option');
           opt.setAttribute('data-custom-repeat', 'true');
           repSel.appendChild(opt);
         }
-        opt.value = String(repN);
-        opt.textContent = `${this.controller.messages.repeatRows}: 1–${repN}`;
+        opt.value = repeated.value;
+        opt.textContent = `${this.controller.messages.repeatRows}: ${repeated.label}`;
       } else if (opt) {
         opt.remove();
       }
-      repSel.value = String(repN);
+      repSel.value = repeated.value;
     }
     syncZoomSelectValue(
       this.toolbarCmdSelects.get('ribbon-zoom'),
@@ -7340,6 +7354,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       }
     } else {
       items.push(...this.editMenuItems(target, this.backend.getActiveSheetIndex(), row, col, host, copyEntry));
+      if (this.currentViewMode === 'page-break') items.unshift(...this.pageBreakEditItems(), 'separator');
     }
 
     const ctx = this.buildUiSlotContext();
@@ -8129,7 +8144,8 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       `${ps.paperSize}:${ps.customPaperWidthMm ?? ps.customWidthMm ?? 0}x${ps.customPaperHeightMm ?? ps.customHeightMm ?? 0}|` +
       `${ps.orientation}|${ps.fitMode}:${ps.scalePercent}:${ps.fitToWidth ?? 0}x${ps.fitToHeight ?? 0}|` +
       `${ps.marginsMm.top},${ps.marginsMm.right},${ps.marginsMm.bottom},${ps.marginsMm.left},${ps.marginsMm.header},${ps.marginsMm.footer}|` +
-      `${ps.headerTemplate ? 1 : 0}:${ps.footerTemplate ? 1 : 0}|${ps.repeatHeaderRows}:${ps.repeatHeaderCols}|` +
+      `${ps.headerTemplate ? 1 : 0}:${ps.footerTemplate ? 1 : 0}|${ps.showHeadings ? 1 : 0}|` +
+      `${JSON.stringify([ps.titleRows, ps.titleCols, ps.repeatHeaderRows, ps.repeatHeaderCols, ps.manualRowBreaks, ps.manualColBreaks])}|` +
       `${ps.printArea ? `${ps.printArea.startRow},${ps.printArea.startCol}:${ps.printArea.endRow},${ps.printArea.endCol}` : ''}`;
 
     if (verFallback >= 0 && this.cachedPageBreakPlan?.key === planKey) {
@@ -8167,6 +8183,8 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       explicitPrintArea: plan.explicitPrintArea,
       rowBreaks: plan.rowBreaks,
       colBreaks: plan.colBreaks,
+      manualRowBreaks: plan.manualRowBreaks,
+      manualColBreaks: plan.manualColBreaks,
       mode: overlayMode,
       pageOrder: ps.pageOrder,
       pageWatermarkTemplate: watermarkTpl,
@@ -8379,6 +8397,81 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     }
     const ac = this.inputController?.currentActiveCell ?? { row: 0, col: 0 };
     return { startRow: ac.row, startCol: ac.col, endRow: ac.row, endCol: ac.col };
+  }
+
+  /** Stores a change of the page setup as one step of the history. */
+  private applyPrintSetup(patch: SetupPatch): void {
+    this.edit(() => {
+      this.controller.updatePrintSetup(patch);
+    });
+    this.syncToolbarActiveStates();
+  }
+
+  private applyPageBreaks(patch: SetupPatch | null): void {
+    if (!patch) return;
+    const before = this.controller.printSetup;
+    this.applyPrintSetup(patch);
+    if (!this.isActiveSheetShowingPageBreaks()) this.setActiveSheetShowPageBreaks(true);
+    const { fitMode, scalePercent } = this.controller.printSetup;
+    if (fitMode === before.fitMode && scalePercent === before.scalePercent) return;
+    this.showNotice(this.controller.messages.pageBreakScaled.replace('{0}', String(scalePercent)));
+  }
+
+  private applyPageBreakDrop(drop: PageBreakDrop): void {
+    if (drop.kind === 'area') {
+      this.applyPrintSetup({ printArea: drop.range });
+      return;
+    }
+    const plan = this.controller.computePrintPlan();
+    this.applyPageBreaks(
+      movePageBreak(this.controller.printSetup, plan, drop.axis, drop.from, drop.to, (override) =>
+        this.controller.computePrintPlan(override),
+      ),
+    );
+  }
+
+  /** Insert, remove and reset, for the selected cell, rows or columns. */
+  private pageBreakEditItems(): MenuItem[] {
+    const msg = this.controller.messages;
+    const setup = this.controller.printSetup;
+    const plan = this.controller.computePrintPlan();
+    const { startRow, startCol } = this.currentSelectionRangeForPrint();
+    const scope = this.inputController?.currentScope ?? 'cells';
+    const at = {
+      row: scope === 'whole-cols' || scope === 'all' ? null : startRow,
+      col: scope === 'whole-rows' || scope === 'all' ? null : startCol,
+    };
+    const removal = removePageBreaks(plan, at);
+    return [
+      {
+        icon: 'plus',
+        label: msg.insertPageBreak,
+        run: () => {
+          const patch = insertPageBreaks(setup, plan, at);
+          if (patch) this.applyPageBreaks(patch);
+          else this.showNotice(msg.pageBreakNoPlace);
+        },
+      },
+      { icon: 'delete', label: msg.removePageBreak, disabled: !removal, run: () => this.applyPageBreaks(removal) },
+      {
+        icon: 'undo',
+        label: msg.resetPageBreaks,
+        disabled: !hasManualBreaks(setup),
+        run: () => this.applyPageBreaks(NO_MANUAL_BREAKS),
+      },
+    ];
+  }
+
+  private pageBreaksMenuItems(): MenuEntry[] {
+    const shown = this.isActiveSheetShowingPageBreaks();
+    const toggle: MenuItem = {
+      icon: 'eye',
+      label: this.controller.messages.showPageBreaks,
+      checked: shown,
+      disabled: this.currentViewMode === 'page-break',
+      run: () => this.setActiveSheetShowPageBreaks(!shown),
+    };
+    return this.readOnly ? [toggle] : [...this.pageBreakEditItems(), 'separator', toggle];
   }
 
   private showPrintAreaMenu(anchorBtn: HTMLButtonElement): void {

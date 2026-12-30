@@ -14,6 +14,7 @@ import {
   formatPrintAreaA1,
   type PrintFitMode,
   type PrintOrientation,
+  repeatedRowsChoice,
   type PrintPaperSize,
 } from './print.js';
 import type { RibbonDomHelpers, RibbonRenderContext } from './ribbon-dom.js';
@@ -212,9 +213,19 @@ function buildPageSetupMatrix(ctx: RibbonRenderContext, h: RibbonDomHelpers): HT
     ['actual', msg.actualSize],
   ];
   const fitOpts = setup.fitMode === 'fit-custom' ? [...baseFits, ['fit-custom', msg.fitCustom] as const] : baseFits;
-  const repN = Math.max(0, Math.trunc(setup.repeatHeaderRows));
-  const baseReps: readonly (readonly [string, string])[] = [['0', `${msg.repeatRows}: 0`], ['1', `${msg.repeatRows}: 1`], ['2', `${msg.repeatRows}: 1–2`]];
-  const repOpts = repN > 2 ? [...baseReps, [String(repN), `${msg.repeatRows}: 1–${repN}`] as const] : baseReps;
+  const repeated = repeatedRowsChoice(setup);
+  const baseReps: readonly (readonly [string, string])[] = [
+    ['0', `${msg.repeatRows}: 0`],
+    ['1', `${msg.repeatRows}: 1`],
+    ['2', `${msg.repeatRows}: 1–2`],
+    ['selection', msg.repeatSelectedRows],
+  ];
+  const isListed = baseReps.some(([value]) => value === repeated.value);
+  const repOpts = isListed ? baseReps : [...baseReps, [repeated.value, `${msg.repeatRows}: ${repeated.label}`] as const];
+  const pickRepeat = (val: string): void => {
+    if (val === 'selection') ctx.onRepeatSelectedRows();
+    else if (/^\d+$/.test(val)) ctx.onUpdatePrintSetup({ repeatHeaderRows: Number(val) });
+  };
   return h.matrix([
     [
       h.selectEl(msg.paperSize, PRINT_PAPER_SIZE_OPTIONS, setup.paperSize, (val) => ctx.onUpdatePrintSetup({ paperSize: val as PrintPaperSize }), 'ribbon-paper-size', 'rs-rb-page-sel-a'),
@@ -222,7 +233,7 @@ function buildPageSetupMatrix(ctx: RibbonRenderContext, h: RibbonDomHelpers): HT
     ],
     [
       h.selectEl(msg.fitMode, fitOpts, setup.fitMode, (val) => ctx.onUpdatePrintSetup({ fitMode: val as PrintFitMode }), 'ribbon-fit-mode', 'rs-rb-page-sel-a'),
-      h.selectEl(msg.repeatRows, repOpts, String(repN), (val) => ctx.onUpdatePrintSetup({ repeatHeaderRows: Number(val) }), 'ribbon-repeat-rows', 'rs-rb-page-sel-b'),
+      h.selectEl(msg.repeatRows, repOpts, repeated.value, pickRepeat, 'ribbon-repeat-rows', 'rs-rb-page-sel-b'),
     ],
   ]);
 }
@@ -249,7 +260,8 @@ function buildPageLayoutTabGroups(ctx: RibbonRenderContext, h: RibbonDomHelpers)
     caption: msg.tilePageBreaks,
     ariaLabel: msg.tilePageBreaks,
     cmdId: 'toggle-page-breaks',
-    onClick: () => ctx.onTogglePageBreaks(),
+    hasPopup: true,
+    onClick: (btn) => ctx.onOpenPageBreaksMenu(btn),
   });
   pageBreaksBtn.setAttribute('aria-pressed', ctx.showPageBreaks ? 'true' : 'false');
 

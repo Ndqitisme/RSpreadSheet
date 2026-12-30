@@ -751,7 +751,21 @@ pub enum PaperSize {
     CustomMm { width_mm: f32, height_mm: f32 },
 }
 
+/// Sizes with an OpenXML code that the model holds as `CustomMm`: `(code, width_mm, height_mm)`.
+const CODED_CUSTOM_SIZES: [(u16, f32, f32); 3] =
+    [(11, 148.0, 210.0), (12, 257.0, 364.0), (13, 182.0, 257.0)];
+
 impl PaperSize {
+    pub const A5: Self = Self::CustomMm {
+        width_mm: 148.0,
+        height_mm: 210.0,
+    };
+    /// JIS B5, the B5 of Excel.
+    pub const B5: Self = Self::CustomMm {
+        width_mm: 182.0,
+        height_mm: 257.0,
+    };
+
     /// Physical paper dimensions `(width_mm, height_mm)` in portrait orientation.
     #[inline]
     pub const fn dimensions_mm(self) -> (f32, f32) {
@@ -769,24 +783,36 @@ impl PaperSize {
 
     /// OpenXML `paperSize` code if standard.
     #[inline]
-    pub const fn openxml_code(self) -> Option<u16> {
+    pub fn openxml_code(self) -> Option<u16> {
         match self {
             Self::Letter => Some(1),
             Self::Legal => Some(5),
             Self::A3 => Some(8),
             Self::A4 => Some(9),
-            Self::CustomMm { .. } => None,
+            Self::CustomMm {
+                width_mm,
+                height_mm,
+            } => CODED_CUSTOM_SIZES
+                .iter()
+                .find(|(_, w, h)| (w - width_mm).abs() < 0.5 && (h - height_mm).abs() < 0.5)
+                .map(|&(code, ..)| code),
         }
     }
 
     #[inline]
-    pub const fn from_openxml_code(code: u16) -> Option<Self> {
+    pub fn from_openxml_code(code: u16) -> Option<Self> {
         match code {
             1 => Some(Self::Letter),
             5 => Some(Self::Legal),
             8 => Some(Self::A3),
             9 => Some(Self::A4),
-            _ => None,
+            _ => CODED_CUSTOM_SIZES
+                .iter()
+                .find(|(c, ..)| *c == code)
+                .map(|&(_, width_mm, height_mm)| Self::CustomMm {
+                    width_mm,
+                    height_mm,
+                }),
         }
     }
 }

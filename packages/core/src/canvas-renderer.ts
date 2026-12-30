@@ -70,6 +70,11 @@ export interface PageBreakGridOverlay {
   readonly explicitPrintArea: CellRange | null;
   readonly rowBreaks: readonly number[];
   readonly colBreaks: readonly number[];
+  /** The breaks among `rowBreaks` and `colBreaks` the user set: drawn solid, the automatic ones dashed. */
+  readonly manualRowBreaks?: readonly number[];
+  readonly manualColBreaks?: readonly number[];
+  /** Where a break being dragged would land; `null` over a place that removes it. */
+  readonly dragged?: { readonly axis: 'row' | 'col'; readonly from: number; readonly to: number | null };
   /** `'page-break'` renders Excel Page Break Preview (exterior gray mask, 2px blue frame, and centered `Trang X` watermarks). */
   readonly mode?: 'normal-breaks' | 'page-break';
   readonly pageOrder?: 'down-then-over' | 'over-then-down';
@@ -818,6 +823,10 @@ export class CanvasViewportRenderer {
   }
 
   /** Sets Excel Print Area border & dashed automatic page-break lines in the overlay pass (0 grid cache bust!). */
+  get pageBreaks(): PageBreakGridOverlay | null {
+    return this.pageBreakOverlay;
+  }
+
   setPageBreakOverlay(overlay: PageBreakGridOverlay | null): void {
     if (this.pageBreakOverlay === null && overlay === null) return;
     this.pageBreakOverlay = overlay;
@@ -3079,25 +3088,47 @@ export class CanvasViewportRenderer {
       }
     }
 
-    // 2. Inner dashed automatic page-break boundaries
-    if ((overlay.rowBreaks.length > 0 || overlay.colBreaks.length > 0) && spanX2 > spanX1 && spanY2 > spanY1) {
+    // 2. Page-break boundaries: automatic ones dashed, manual ones solid, the dragged one thick
+    if (spanX2 > spanX1 && spanY2 > spanY1) {
+      const { dragged } = overlay;
+      const dash = isPageBreakView ? [6, 4] : [5, 4];
+      const lineWidth = isPageBreakView ? 1.5 : Math.max(1, crispHairlineWidth(dpr));
+      const strokeBreaks = (
+        axis: 'row' | 'col',
+        breaks: readonly number[],
+        style: { readonly width: number; readonly dash: number[] },
+      ): void => {
+        const isRow = axis === 'row';
+        const [first, last] = isRow ? [area.startRow, area.endRow] : [area.startCol, area.endCol];
+        const [minVis, maxVis] = isRow ? [minVisRow, maxVisRow] : [minVisCol, maxVisCol];
+        ctx.lineWidth = style.width;
+        ctx.setLineDash(style.dash);
+        ctx.beginPath();
+        for (let i = lowerBoundIndex(breaks, Math.max(first + 1, minVis)); i < breaks.length; i++) {
+          const brk = breaks[i]!;
+          if (brk > maxVis || brk > last) break;
+          if (isRow) {
+            const y = crispLine(headerH + this.backend.getRowOffsetPx(sheetIdx, brk) - offY, dpr);
+            if (y >= cy1 - 1 && y <= cy2 + 1) (ctx.moveTo(spanX1, y), ctx.lineTo(spanX2, y));
+          } else {
+            const x = crispLine(headerW + this.backend.getColOffsetPx(sheetIdx, brk) - offX, dpr);
+            if (x >= cx1 - 1 && x <= cx2 + 1) (ctx.moveTo(x, spanY1), ctx.lineTo(x, spanY2));
+          }
+        }
+        ctx.stroke();
+      };
       ctx.strokeStyle = breakStroke;
-      ctx.lineWidth = isPageBreakView ? 1.5 : Math.max(1, crispHairlineWidth(dpr));
-      ctx.setLineDash(isPageBreakView ? [6, 4] : [5, 4]);
-      ctx.beginPath();
-      for (let i = lowerBoundIndex(overlay.rowBreaks, Math.max(area.startRow + 1, minVisRow)); i < overlay.rowBreaks.length; i++) {
-        const brkRow = overlay.rowBreaks[i]!;
-        if (brkRow > maxVisRow || brkRow > area.endRow) break;
-        const y = crispLine(headerH + this.backend.getRowOffsetPx(sheetIdx, brkRow) - offY, dpr);
-        if (y >= cy1 - 1 && y <= cy2 + 1) (ctx.moveTo(spanX1, y), ctx.lineTo(spanX2, y));
+      for (const axis of ['row', 'col'] as const) {
+        const all = (axis === 'row' ? overlay.rowBreaks : overlay.colBreaks).filter(
+          (b) => dragged?.axis !== axis || b !== dragged.from,
+        );
+        const manual = new Set(axis === 'row' ? overlay.manualRowBreaks : overlay.manualColBreaks);
+        const automatic = all.filter((b) => !manual.has(b));
+        const own = all.filter((b) => manual.has(b));
+        if (automatic.length > 0) strokeBreaks(axis, automatic, { width: lineWidth, dash });
+        if (own.length > 0) strokeBreaks(axis, own, { width: isPageBreakView ? 2 : lineWidth, dash: [] });
       }
-      for (let i = lowerBoundIndex(overlay.colBreaks, Math.max(area.startCol + 1, minVisCol)); i < overlay.colBreaks.length; i++) {
-        const brkCol = overlay.colBreaks[i]!;
-        if (brkCol > maxVisCol || brkCol > area.endCol) break;
-        const x = crispLine(headerW + this.backend.getColOffsetPx(sheetIdx, brkCol) - offX, dpr);
-        if (x >= cx1 - 1 && x <= cx2 + 1) (ctx.moveTo(x, spanY1), ctx.lineTo(x, spanY2));
-      }
-      ctx.stroke();
+      if (dragged && dragged.to !== null) strokeBreaks(dragged.axis, [dragged.to], { width: 3, dash: [] });
     }
 
     // 3. Outer Print Area perimeter (2px solid Excel blue in page-break view; 1.5px solid when explicit Print Area is set)

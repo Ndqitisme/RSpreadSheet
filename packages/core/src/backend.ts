@@ -2097,7 +2097,7 @@ function parseWasmPageSetupJson(rawJson: string, _localeId: string): PrintPageSe
   const ef = Boolean(p['hasExplicitFooter']);
   const dm = DEFAULT_PRINT_MARGINS_MM;
   const paperSize =
-    rp === 'Letter' || rp === 'A3' || rp === 'Legal' || rp === 'Custom' ? rp : 'A4';
+    rp === 'Letter' || rp === 'A3' || rp === 'A5' || rp === 'B5' || rp === 'Legal' || rp === 'Custom' ? rp : 'A4';
   const cw = n(p['customPaperWidthMm'] ?? p['customWidthMm'], 210);
   const ch = n(p['customPaperHeightMm'] ?? p['customHeightMm'], 297);
   return {
@@ -2130,6 +2130,8 @@ function parseWasmPageSetupJson(rawJson: string, _localeId: string): PrintPageSe
     repeatHeaderCols: Math.max(0, Math.trunc(n(p['repeatHeaderCols'], 0))),
     titleRows: pair(p['titleRows']),
     titleCols: pair(p['titleCols']),
+    manualRowBreaks: numberList(p['manualRowBreaks']),
+    manualColBreaks: numberList(p['manualColBreaks']),
     showGridlines: Boolean(p['showGridlines']),
     showHeadings: Boolean(p['showHeadings']),
     blackAndWhite: Boolean(p['blackAndWhite']),
@@ -2139,6 +2141,10 @@ function parseWasmPageSetupJson(rawJson: string, _localeId: string): PrintPageSe
     headerTemplate: typeof p['headerTemplate'] === 'string' ? p['headerTemplate'] : '',
     footerTemplate: typeof p['footerTemplate'] === 'string' ? p['footerTemplate'] : '',
   };
+}
+
+function numberList(v: unknown): number[] {
+  return Array.isArray(v) ? v.map(Number).filter(Number.isFinite) : [];
 }
 
 function flattenRange(range: CellRange | null): number[] {
@@ -5090,7 +5096,6 @@ export class WasmBackendAdapter implements SheetBackend {
     const overrideJson = this.serializePrintOverrideJson(override);
     try {
       const parsed = JSON.parse(engine.compute_print_plan_json(sheet, overrideJson)) as Record<string, unknown>;
-      const toNumArr = (v: unknown): number[] => (Array.isArray(v) ? v.map(Number).filter(Number.isFinite) : []);
       const totalPages = Math.max(1, Math.trunc(Number(parsed['totalPages'] ?? 1)));
       const rawTotalPages = Math.max(0, Math.trunc(Number(parsed['rawTotalPages'] ?? totalPages)));
       return {
@@ -5103,8 +5108,10 @@ export class WasmBackendAdapter implements SheetBackend {
         printableHeightPx: Number(parsed['printableHeightPx'] ?? 978.5) || 978.5,
         printArea: parseTupleRange(parsed['printArea']),
         explicitPrintArea: parseTupleRange(parsed['explicitPrintArea']),
-        rowBreaks: toNumArr(parsed['rowBreaks']),
-        colBreaks: toNumArr(parsed['colBreaks']),
+        rowBreaks: numberList(parsed['rowBreaks']),
+        colBreaks: numberList(parsed['colBreaks']),
+        manualRowBreaks: numberList(parsed['manualRowBreaks']),
+        manualColBreaks: numberList(parsed['manualColBreaks']),
       };
     } catch {
       return EMPTY_PRINT_PLAN_SUMMARY;
